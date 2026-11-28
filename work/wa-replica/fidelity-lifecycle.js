@@ -42,6 +42,27 @@
       <label class="lc-inline-select"><span>客户状态</span><select class="fid-select" data-lc-status="${esc(c.id)}" aria-label="客户状态">${option('', '未标记', lcCustomerStatus(c))}${LC_CUSTOMER_STATUSES.map(([id, label]) => option(id, label, lcCustomerStatus(c))).join('')}</select></label>`;
   }
 
+  const LC_SOURCES = ['未知来源', '广告投流', '网站询盘', '老客转介绍', '社媒自然流', '展会或其他'];
+  const LC_CLOSE_REASONS = [
+    ['已成交下单', 'converted', '已成交', true],
+    ['预算不符', 'abandoned', '弃单', false],
+    ['暂无采购计划', '', '', false],
+    ['多次未回冷处理', '', '', false],
+    ['无效或同行号码', 'abandoned', '弃单', false],
+  ];
+  const lcSourceOptions = current => {
+    const cur = String(current || '未知来源').trim() || '未知来源';
+    const list = LC_SOURCES.includes(cur) ? LC_SOURCES : [cur, ...LC_SOURCES];
+    return list.map(s => option(s, s, cur)).join('');
+  };
+  function lcCloseChipsHTML(prefix = '') {
+    const chips = LC_CLOSE_REASONS.map(([reason, status, label, checked]) =>
+      `<button type="button" class="lc-reason-chip" data-lc-close-reason="${esc(reason)}" data-lc-close-status="${esc(status)}" data-lc-close-check="${checked ? '1' : '0'}">${esc(reason)}${label ? `<small>${esc(label)}</small>` : ''}</button>`
+    ).join('');
+    return `<div class="lc-reason-chips" role="group" aria-label="快捷结束原因">${chips}</div>
+      <label class="lc-close-status-link"><input type="checkbox" id="${prefix}lc-close-sync-status" name="syncStatus" value="1"><span>同步将客户状态更新为</span><select class="fid-select" id="${prefix}lc-close-status-val" name="closeCustomerStatus" aria-label="联动客户状态">${LC_CUSTOMER_STATUSES.map(([id, label]) => option(id, label, 'converted')).join('')}</select></label>`;
+  }
+
   const lcState = {
     followTab: 'todo',
     followTags: [],
@@ -52,6 +73,7 @@
     dossierTab: 'overview',
     timelineFilter: 'all',
     orderOpen: [],
+    wakeDismissed: false,
   };
 
   function lcSeed() {
@@ -93,7 +115,7 @@
   // ============================================================================
   // Engagement health signals
   // ============================================================================
-  const lcNextTask = cid => data.tasks.filter(t => t.customer === cid && !t.done).sort((a, b) => new Date(a.due) - new Date(b.due))[0] || null;
+  const lcNextTask = cid => data.tasks.filter(t => t.customer === cid && !t.done).sort((a, b) => (lcTaskStartMs(a.due) || 0) - (lcTaskStartMs(b.due) || 0))[0] || null;
 
   // A customer has a follow-up status only where a person made one: an unfinished to-do (`planned`), or a
   // follow-up that was ended by hand (`closed`). Without either, `primary` is null and the page shows nothing
@@ -139,7 +161,7 @@
     if (c) c.updatedAt = entry.createdAt;
   }
 
-  function lcCreateTask({ customerId, title, dueIso, priority = 'normal' }) {
+  function lcCreateTask({ customerId, title, dueIso, priority = 'normal', scheduledAt = Date.now() }) {
     const c = customer(customerId);
     if (!c || !title) return null;
     const due = dueIso || new Date(Date.now() + 86400000).toISOString();
@@ -151,6 +173,7 @@
       due,
       priority,
       done: false,
+      scheduledAt,
     };
     data.tasks.push(t);
     const next = lcNextTask(c.id);
@@ -224,12 +247,14 @@
   }[id] || 'FileText');
 
   menuHTML = function(mobile = false) {
-    // The follow-up centre holds what people entered by hand; its entry in the menu counts the viewer's to-dos
-    // that are past their day.
+    // The follow-up centre holds what people entered by hand; its menu badge counts overdue, due-today and recontact.
     const late = myTasks().filter(t => !t.done && beforeToday(t.due)).length;
+    const dueToday = myTasks().filter(t => !t.done && !beforeToday(t.due) && sameDay(t.due)).length;
+    const recontact = myCustomers().filter(c => lcIsClosed(c) && c.unread > 0).length;
+    const followCount = late + dueToday + recontact;
     const renderItem = (id, label) => {
-      const badge = id === 'followups' && late && !mobile
-        ? `<span class="nav-count" title="已逾期待办">${late}</span>`
+      const badge = id === 'followups' && followCount && !mobile
+        ? `<span class="nav-count" title="今日到期 ${dueToday} · 已逾期 ${late} · 复联待处理 ${recontact}">${followCount}</span>`
         : '';
       return `<a class="nav-item ${ui.view === id ? 'active' : ''}" href="#${id}" data-nav="${id}" aria-label="${esc(label)}" title="${esc(label)}" ${ui.view === id ? 'aria-current="page"' : ''}>${icon(viewIcon(id))}<span class="nav-label">${esc(label)}</span>${badge}</a>`;
     };
@@ -335,7 +360,7 @@
             ${fidButton('设置标签', 'assignTags', 'Plus', 'slim', fidActionID(c.id))}
           </div>
           <div class="tag-row" style="margin-bottom:12px">${tagsHTML(c, 99, true) || '<span class="muted">暂未打标（可在标签管理自定义分组标签）</span>'}</div>
-          <div class="info-row"><span>进线渠道</span><span><strong>${esc(c.source)}</strong>${c.campaign ? ' · ' + esc(c.campaign) : ''}</span></div>
+          <div class="info-row"><span>进线渠道</span><span><select class="fid-select lc-source-select" data-lc-source="${esc(c.id)}" aria-label="客户来源">${lcSourceOptions(c.source)}</select>${c.campaign ? ' · ' + esc(c.campaign) : ''}</span></div>
           <div class="info-row"><span>广告素材 / 证据</span><span>${esc(c.ad || '—')}</span></div>
           <div class="info-row"><span>负责聊手 / 接待号</span><span>${esc(m?.name || '未分配')} · ${esc(a?.name || '—')}</span></div>
           ${duplicateNotice}
@@ -404,7 +429,7 @@
         <div class="lc-card-block">
           <div class="lc-block-head"><h3>${icon('MessageCircle')}首次联系</h3></div>
           <div class="info-row"><span>首次联系时间</span><span><strong>${esc(fidDate(c.createdAt))}</strong></span></div>
-          <div class="info-row"><span>进线渠道</span><span>${esc(c.source || '—')}</span></div>
+          <div class="info-row"><span>进线渠道</span><span><select class="fid-select lc-source-select" data-lc-source="${esc(c.id)}" aria-label="客户来源">${lcSourceOptions(c.source)}</select></span></div>
         </div>
         ${orderSections || `<div class="lc-card-block">
           <div class="lc-block-head"><h3>${icon('ClipboardList')}订单与物流</h3></div>
@@ -419,7 +444,7 @@
             <button type="submit" class="fid-btn slim blue">${icon('Plus')}添加订单</button>
           </div>
           <div class="lc-qual-grid">
-            <label class="lc-field"><span>订单号</span><input class="fid-input" name="number" required maxlength="40" placeholder="如 ORD-202611-105"></label>
+            <label class="lc-field"><span>订单号</span><input class="fid-input" type="text" data-text-input name="number" required maxlength="40" placeholder="如 ORD-202611-105 / 1Z999AA"></label>
             <label class="lc-field"><span>下单时间</span><input class="fid-input" type="datetime-local" name="placedAt" required value="${inputDate(new Date().toISOString())}"></label>
           </div>
           <div id="form-error" class="form-error" role="alert"></div>
@@ -803,29 +828,64 @@
   // A green dot in every row of the list read as "this customer is online", which WhatsApp does not tell this
   // number. The dot is about the employee's number: it is drawn only when that number is not connected.
   const lcNumberDot = a => (a?.state === 'online' ? '' : `<span class="state-dot ${a?.state === 'pending' ? 'offline' : 'warning'}"></span>`);
-  // Whether this customer's latest message came from the customer, has not been replied to, and was not acknowledged.
+  // Whether this customer's latest message came from the customer, has not been replied to, was not acknowledged,
+  // and is not snoozed into a future follow-up scheduled after that inbound message.
   function lcAwaitingReply(c) {
     if (!c || lcIsClosed(c)) return false;
     const list = data.messages[c.id];
     const ackAt = Number(c.ackAt) || 0;
+    const next = lcNextTask(c.id);
     if (Array.isArray(list)) {
       const last = list.at(-1);
       if (!last || last.side !== 'in') return false;
       const at = Number(last.at || c.lastAt || 0);
       if (ackAt > 0 && at > 0 && at <= ackAt) return false;
+      if (lcAwaitingTaskSuppressed(next, at)) return false;
       return true;
     }
-    return Boolean(c.preview && c.preview !== '新建客户档案' && !(ackAt > 0 && Number(c.lastAt || 0) <= ackAt));
+    const at = Number(c.lastAt || 0);
+    if (ackAt > 0 && at <= ackAt) return false;
+    if (lcAwaitingTaskSuppressed(next, at)) return false;
+    return Boolean(c.preview && c.preview !== '新建客户档案');
+  }
+  // Whether this customer has an unfinished follow-up due today or overdue (covers outbound quote follow-ups too).
+  function lcNeedsFollowupNow(c) {
+    if (!c || lcIsClosed(c)) return false;
+    const next = lcNextTask(c.id);
+    return Boolean(next && lcTaskIsDue(next.due));
+  }
+  function lcFollowBadgeHTML(c) {
+    if (!c || lcIsClosed(c)) return '';
+    const next = lcNextTask(c.id);
+    if (!next || !lcTaskIsDue(next.due)) return '';
+    if (lcTaskIsOverdue(next.due)) {
+      const days = Math.max(1, Math.ceil((Date.now() - lcTaskOverdueMs(next.due)) / 86400000));
+      return `<span class="lc-wait-pill is-urgent" title="跟进已逾期：${esc(dateLabel(next.due))}">逾期 ${days}d</span>`;
+    }
+    return `<span class="lc-wait-pill is-warn" title="今日到期跟进：${esc(next.title)}">今日跟进</span>`;
   }
   function lcWaitBadgeHTML(c) {
-    if (!lcAwaitingReply(c)) return '';
+    const follow = lcFollowBadgeHTML(c);
+    if (ui.conversationFilter === 'followup' && follow) return follow;
+    if (!lcAwaitingReply(c)) return follow;
     const last = (data.messages[c.id] || []).at(-1);
     const isCall = last?.type === 'call';
     const mins = c.lastAt ? Math.max(0, Math.floor((Date.now() - c.lastAt) / 60000)) : 0;
     const wait = !c.lastAt ? '待回' : mins < 1 ? '待回' : mins < 60 ? `等 ${mins}m` : mins < 1440 ? `等 ${Math.floor(mins / 60)}h` : `等 ${Math.floor(mins / 1440)}d`;
     const label = isCall ? (c.lastAt ? `未接来电 · ${wait}` : '未接来电') : wait;
     const tone = isCall || mins >= 240 ? 'is-urgent' : mins >= 30 ? 'is-warn' : '';
-    return `<span class="lc-wait-pill ${tone}" title="${isCall ? '客户来电尚未回拨或回复' : '客户发来最后一条消息后已等待时间'}">${label}</span>`;
+    return `<span class="lc-wait-pill ${tone}" title="${isCall ? '客户来电尚未回拨或回复' : '客户发来最后一条消息后已等待时间'}">${label}</span>${follow ? follow : ''}`;
+  }
+  function lcWakeBannerHTML() {
+    if (lcState.wakeDismissed) return '';
+    const customers = myCustomers();
+    const dueNow = customers.filter(lcNeedsFollowupNow).length;
+    const recontact = customers.filter(c => lcIsClosed(c) && c.unread > 0).length;
+    if (!dueNow && !recontact) return '';
+    const parts = [];
+    if (dueNow) parts.push(`${dueNow} 位客户待跟进`);
+    if (recontact) parts.push(`${recontact} 位复联待处理`);
+    return `<div class="lc-wake-banner" role="status"><span>${icon('Bell')}你有 ${parts.join('，')}</span><button type="button" class="link" data-action="lcWakeAction" data-id="${dueNow ? 'followup' : 'recontact'}">立即查看</button><button type="button" class="lc-wake-close" data-action="lcWakeDismiss" aria-label="关闭提醒" title="本次会话不再提醒">×</button></div>`;
   }
   conversationRows = function() {
     return filteredConversations().map(c => {
@@ -845,14 +905,14 @@
     }).join('') || empty('没有匹配会话', '切换筛选，或清空搜索后再试。');
   };
 
-  // ---- pinning chats (plan 061) & accurate "待我回复" filtering ----
+  // ---- pinning chats (plan 061) & accurate "待我回复" / "待跟进" filtering ----
   const lcFilteredConversations = filteredConversations;
   filteredConversations = function() {
     let list;
-    if (ui.conversationFilter === 'reply') {
+    if (ui.conversationFilter === 'reply' || ui.conversationFilter === 'followup') {
       const prev = ui.conversationFilter;
       ui.conversationFilter = 'all';
-      list = lcFilteredConversations().filter(lcAwaitingReply);
+      list = lcFilteredConversations().filter(prev === 'reply' ? lcAwaitingReply : lcNeedsFollowupNow);
       ui.conversationFilter = prev;
     } else list = lcFilteredConversations();
     return [...list.filter(c => c.pinned), ...list.filter(c => !c.pinned)];
@@ -935,9 +995,25 @@
   chatHTML = function(c) {
     let html = lcPrevChatHTML(c);
     const h = lcHealth(c);
+    const cid = esc(c.id);
+    const snoozeBar = h.nextTask
+      ? `<div class="lc-snooze-bar" role="group" aria-label="当前跟进操作">
+          <button type="button" class="lc-snooze-chip ${h.overdue ? 'is-overdue' : 'is-scheduled'}" data-action="lcTrackFollow" data-id="${cid}" title="在跟进闭环中查看">${h.overdue ? '已逾期：' : '跟进：'}${esc(lcShortDueLabel(h.nextTask.due))}</button>
+          <button type="button" class="lc-snooze-chip" data-action="lcSnooze" data-id="tomorrow" data-customer="${cid}" title="将当前待办顺延至明天">顺延明天</button>
+          <button type="button" class="lc-snooze-chip is-primary" data-action="taskDone" data-id="${esc(h.nextTask.id)}">完成/结案</button>
+        </div>`
+      : !h.closed
+        ? `<div class="lc-snooze-bar" role="group" aria-label="快捷跟进排期">
+            <span class="lc-snooze-label">跟进:</span>
+            <button type="button" class="lc-snooze-chip" data-action="lcSnooze" data-id="tomorrow" data-customer="${cid}" title="一键安排明天跟进">明天</button>
+            <button type="button" class="lc-snooze-chip" data-action="lcSnooze" data-id="3days" data-customer="${cid}" title="一键安排3天后跟进">3天后</button>
+            <button type="button" class="lc-snooze-chip" data-action="lcSnooze" data-id="nextMonday" data-customer="${cid}" title="一键安排下周一跟进">下周一</button>
+            <button type="button" class="lc-snooze-chip is-muted" data-action="lcSnoozePick" data-id="${cid}" title="自选日期与简短备忘">选日期</button>
+          </div>`
+        : '';
     const strip = `<div class="lc-chat-strip" aria-label="客户跟进协同栏">
       ${h.primary ? `<button type="button" class="lc-pill lc-pill-link ${h.primary.tone}" data-action="lcTrackFollow" ${fidActionID(c.id)} title="在跟进闭环中查看此客户">${icon(h.primary.icon)}${esc(h.primary.label)}</button>` : ''}
-      ${h.nextTask ? `<button type="button" class="lc-pill lc-pill-link info" data-action="lcTrackFollow" ${fidActionID(c.id)} title="在跟进闭环中查看此客户">${icon('CalendarClock')}下次跟进 ${esc(dateLabel(h.nextTask.due))}</button>` : ''}
+      ${snoozeBar}
       ${lcGradeControls(c)}
       <span class="tag-row">${tagsHTML(c, 3)}</span>
       <div class="lc-chat-strip-right">
@@ -1031,7 +1107,8 @@
          </div>
        </div>
        <div class="lc-card-block" id="lc-complete-close-block" style="background:var(--color-surface-alt)" hidden>
-         <label class="lc-field full"><span>结束原因</span><input class="fid-input" name="closeReason" maxlength="80" placeholder="如：预算暂缓，下季度再联系"></label>
+         ${lcCloseChipsHTML('complete-')}
+         <label class="lc-field full" style="margin-top:8px"><span>结束原因</span><input class="fid-input" id="lc-close-reason-input" name="closeReason" maxlength="80" placeholder="点选上方常用原因，或手填补充说明"></label>
        </div>`,
       '确认完成并闭环',
       { wide: true }
@@ -1047,7 +1124,8 @@
       'lc-close-engagement',
       `<input type="hidden" name="customerId" value="${esc(c.id)}">
        <p class="fid-field-help" style="margin:0 0 12px">结束后不再提醒跟进${pendingCount ? `，该客户名下 ${pendingCount} 条未完成待办会自动结清` : ''}。聊天、备注与轨迹全部保留；客户再次来信时会提示「复联待处理」，可随时重新跟进。</p>
-       ${fidFormRow('结束原因', `<input class="fid-input" style="width:100%" name="closeReason" required maxlength="80" placeholder="如：预算暂缓，下季度再联系">`, '', true)}
+       ${lcCloseChipsHTML('close-')}
+       ${fidFormRow('结束原因', `<input class="fid-input" style="width:100%" id="lc-close-reason-input" name="closeReason" required maxlength="80" placeholder="点选上方常用原因，或手填补充说明">`, '', true)}
        ${lcTagDetails(c)}`,
       '确认结束跟进',
       { wide: true }
@@ -1066,7 +1144,7 @@
        ${fidFormRow('归属接待号', `<select class="fid-select" style="width:100%" name="account">${accounts.map(a => option(a.id, a.name, accounts[0].id)).join('')}</select>`)}
        ${fidFormRow('沟通语言', `<select class="fid-select" style="width:100%" name="language">${fidOption([['', '英语（默认）'], ...AI_CUSTOMER_LANGUAGES.map(language => [language, language]), ['none', '不翻译（发原文）']], '')}</select>`)}
        ${fidFormRow('国家地区', `<select class="fid-select" style="width:100%" name="country">${fidOption([['US', '美国'], ['PR', '波多黎各'], ['OTHER', '其他地区']], 'US')}</select>`)}
-       ${fidFormRow('来源渠道', `<select class="fid-select" style="width:100%" name="source">${fidOption(['Facebook 广告', 'Instagram 广告', '客户转介绍', '网站咨询', '手动添加'], 'Facebook 广告')}</select>`)}
+       ${fidFormRow('来源渠道', `<select class="fid-select" style="width:100%" name="source">${fidOption(LC_SOURCES, '广告投流')}</select>`)}
        ${fidFormRow('初步需求', `<input class="fid-input" style="width:100%" name="demand" placeholder="记录客户首句来意或咨询重点">`)}`,
       '创建并纳入跟进闭环',
       { wide: true }
@@ -1247,6 +1325,94 @@
       render();
       lcRefreshOpenDossier(id);
     },
+    lcSnooze: (kind, btn) => {
+      const c = customer(btn?.dataset?.customer || ui.customer);
+      if (!c || !myCustomers().includes(c)) return;
+      const due = lcSnoozeDate(kind);
+      const now = Date.now();
+      const existing = lcNextTask(c.id);
+      if (existing) {
+        const prevDue = existing.due, prevScheduled = existing.scheduledAt, prevFollow = c.followup;
+        existing.due = due;
+        existing.scheduledAt = now;
+        c.followup = lcNextTask(c.id)?.due || due;
+        lcLog(c.id, 'followup', `快捷顺延跟进至 ${dateLabel(due)}`);
+        persist();
+        render();
+        toast(`已将跟进顺延至 ${dateLabel(due)}。`, () => {
+          existing.due = prevDue;
+          existing.scheduledAt = prevScheduled;
+          c.followup = prevFollow;
+          persist();
+          render();
+          toast('已撤销顺延。');
+        });
+      } else {
+        if (lcIsClosed(c)) lcReopenEngagement(c);
+        const created = lcCreateTask({ customerId: c.id, title: '跟进客户', dueIso: due, scheduledAt: now });
+        lcLog(c.id, 'followup', `快捷安排跟进：跟进客户（${dateLabel(due)}）`);
+        persist();
+        render();
+        toast(`已安排 ${dateLabel(due)} 跟进（点击撤销可取消）。`, () => {
+          data.tasks = data.tasks.filter(t => t !== created);
+          c.followup = lcNextTask(c.id)?.due || null;
+          persist();
+          render();
+          toast('已撤销快捷跟进。');
+        });
+      }
+    },
+    lcSnoozePick: id => {
+      const c = customer(id);
+      if (!c || !myCustomers().includes(c)) return;
+      const tomorrow = lcSnoozeDate('tomorrow');
+      fidForm(`安排跟进日期 · ${c.name}`, 'lc-snooze', `<input type="hidden" name="customer" value="${esc(c.id)}">
+        ${fidFormRow('跟进日期', `<input class="fid-input" style="width:100%" type="date" name="due" required value="${tomorrow}" min="${lcLocalDateStr()}">`, '', true)}
+        ${fidFormRow('一句话备忘', `<input class="fid-input" style="width:100%" name="title" maxlength="80" placeholder="选填，默认：跟进客户">`)}`, '确 定');
+    },
+    lcWakeAction: kind => {
+      if (kind === 'followup') {
+        ui.conversationFilter = 'followup';
+        if (ui.view !== 'inbox') navigate('inbox');
+        else render();
+      } else {
+        lcState.followTab = 'closed';
+        navigate('followups');
+      }
+    },
+    lcWakeDismiss: () => {
+      lcState.wakeDismissed = true;
+      render();
+    },
+    saveNote: (id, btn) => {
+      const c = customer(id);
+      if (!c || !myCustomers().includes(c)) return;
+      const field = btn?.closest('.customer-profile')?.querySelector('.profile-note');
+      if (!field) return;
+      c.notes = field.value;
+      delete ui.noteDrafts[c.id];
+      lcLog(c.id, 'profile', '更新客户备注');
+      persist();
+      render();
+      lcRefreshOpenDossier(c.id);
+      toast('客户备注已保存。');
+    },
+    removeTag: (id, btn) => {
+      const c = customer(btn?.dataset?.customer), removed = tag(id);
+      if (!c || !myCustomers().includes(c)) return;
+      c.tags = c.tags.filter(t => t !== id);
+      lcLog(c.id, 'profile', `移除标签「${removed?.name || ''}」`);
+      persist();
+      render();
+      lcRefreshOpenDossier(c.id);
+      toast(`已移除标签「${removed?.name || ''}」。`, () => {
+        if (!c.tags.includes(id)) c.tags.push(id);
+        lcLog(c.id, 'profile', `撤销移除标签「${removed?.name || ''}」`);
+        persist();
+        render();
+        lcRefreshOpenDossier(c.id);
+      });
+    },
     lcQuickDue: hours => {
       const input = $('#lc-due-input');
       if (input) input.value = inputDate(new Date(Date.now() + Number(hours) * 3600000).toISOString());
@@ -1257,7 +1423,7 @@
     'lc-qual-form': (f, v) => {
       const c = customer(v('customerId'));
       if (!c) return;
-      c.intentLevel = v('intentLevel') || c.intentLevel;
+      c.intentLevel = v('intentLevel');
       Object.assign(c.qualification, {
         demand: v('demand'),
         volume: v('volume'),
@@ -1311,6 +1477,29 @@
       toast('跟进计划已建立，跟进状态已更新。');
     },
 
+    'lc-snooze-form': (f, v) => {
+      const c = customer(v('customer'));
+      const due = v('due');
+      if (!c || !LC_PURE_DATE.test(due)) return error('请选择有效的跟进日期。');
+      const title = v('title') || '跟进客户';
+      const now = Date.now();
+      const existing = lcNextTask(c.id);
+      if (existing) {
+        existing.due = due;
+        existing.title = title;
+        existing.scheduledAt = now;
+        c.followup = lcNextTask(c.id)?.due || due;
+      } else {
+        if (lcIsClosed(c)) lcReopenEngagement(c);
+        lcCreateTask({ customerId: c.id, title, dueIso: due, scheduledAt: now });
+      }
+      lcLog(c.id, 'followup', `安排跟进：${title}（${dateLabel(due)}）`);
+      persist();
+      close();
+      render();
+      toast(`已安排 ${dateLabel(due)} 跟进。`);
+    },
+
     'lc-complete-task-form': (f, v) => {
       const t = data.tasks.find(x => x.id === v('taskId'));
       if (!t) return;
@@ -1325,8 +1514,16 @@
       t.completedAt = new Date().toISOString();
       lcLog(c.id, 'followup', `完成跟进「${t.title}」· 结果：${t.outcome}`);
       lcApplyFormTags(c, f);
-      if (closing) lcCloseEngagement(c, v('closeReason'));
-      else lcCreateTask({ customerId: c.id, title: v('nextTitle'), dueIso: due.toISOString(), priority: v('nextPriority') || 'normal' });
+      if (closing) {
+        if (v('syncStatus') === '1' && LC_CUSTOMER_STATUSES.some(([id]) => id === v('closeCustomerStatus'))) {
+          const nextStatus = v('closeCustomerStatus');
+          if (nextStatus !== lcCustomerStatus(c)) {
+            c.customerStatus = nextStatus;
+            lcLog(c.id, 'profile', `结案联动客户状态 → ${lcCustomerStatusLabel(c)}`);
+          }
+        }
+        lcCloseEngagement(c, v('closeReason'));
+      } else lcCreateTask({ customerId: c.id, title: v('nextTitle'), dueIso: due.toISOString(), priority: v('nextPriority') || 'normal', scheduledAt: Date.now() });
       persist();
       close();
       render();
@@ -1338,6 +1535,13 @@
       if (!c || lcIsClosed(c)) return;
       if (!v('closeReason')) return error('请填写结束跟进的原因。');
       lcApplyFormTags(c, f);
+      if (v('syncStatus') === '1' && LC_CUSTOMER_STATUSES.some(([id]) => id === v('closeCustomerStatus'))) {
+        const nextStatus = v('closeCustomerStatus');
+        if (nextStatus !== lcCustomerStatus(c)) {
+          c.customerStatus = nextStatus;
+          lcLog(c.id, 'profile', `结案联动客户状态 → ${lcCustomerStatusLabel(c)}`);
+        }
+      }
       lcCloseEngagement(c, v('closeReason'));
       persist();
       close();
@@ -1443,4 +1647,37 @@
       render();
       lcRefreshOpenDossier(c.id);
     }
+    if (t.dataset.lcSource) {
+      const c = customer(t.dataset.lcSource);
+      if (!c || !myCustomers().includes(c)) return;
+      const next = String(t.value || '未知来源').trim() || '未知来源';
+      if (next === (c.source || '未知来源')) return;
+      const before = c.source || '未知来源';
+      c.source = next;
+      lcLog(c.id, 'profile', `客户来源：${before} → ${next}`);
+      persist();
+      render();
+      lcRefreshOpenDossier(c.id);
+      toast(`已将 ${c.name} 的客户来源设为「${next}」。`);
+    }
+  });
+  document.addEventListener('click', e => {
+    const chip = e.target.closest?.('[data-lc-close-reason]');
+    if (!chip) return;
+    const form = chip.closest('form');
+    if (!form) return;
+    const input = form.querySelector('input[name="closeReason"]');
+    if (input) { input.value = chip.dataset.lcCloseReason; input.focus(); }
+    const syncBox = form.querySelector('input[name="syncStatus"]');
+    const statusSel = form.querySelector('select[name="closeCustomerStatus"]');
+    const status = chip.dataset.lcCloseStatus || '';
+    if (syncBox && statusSel) {
+      if (status) {
+        statusSel.value = status;
+        syncBox.checked = chip.dataset.lcCloseCheck === '1';
+      } else {
+        syncBox.checked = false;
+      }
+    }
+    for (const btn of form.querySelectorAll('[data-lc-close-reason]')) btn.classList.toggle('active', btn === chip);
   });

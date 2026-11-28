@@ -461,11 +461,12 @@
     const scopedChats = myCustomers().filter(c => ui.account === 'all' || c.account === ui.account);
     const hasChat = scopedChats.length > 0;
     const replyCount = scopedChats.filter(lcAwaitingReply).length;
+    const followCount = scopedChats.filter(lcNeedsFollowupNow).length;
     const unreadChats = scopedChats.filter(c => c.unread > 0).length;
     const visibleUnread = filteredConversations().filter(c => c.unread > 0).length;
     const isNarrowed = Boolean(ui.query.trim() || ui.conversationFilter !== 'all');
     const clearLabel = `${isNarrowed ? '清当前未读' : '清未读'} (${visibleUnread})`;
-    const filterPills = hasChat ? `<div class="fid-wa-filters" role="group" aria-label="会话筛选">${[['all', '全部', 0], ['reply', '待我回复', replyCount], ['unread', '未读', unreadChats], ['star', '星标', 0]].map(([id, label, count]) => `<button type="button" class="fid-wa-filter-chip${ui.conversationFilter === id ? ' active' : ''}" data-action="conversationFilter" data-id="${id}" aria-pressed="${ui.conversationFilter === id}">${label}${count ? `<b>${count}</b>` : ''}</button>`).join('')}${visibleUnread ? `<button type="button" class="fid-wa-clear-unread" data-action="fidClearAllUnread" title="${isNarrowed ? '仅清空当前筛选可见会话的本地未读（不影响手机端）' : '清空当前账号下全部会话的本地未读（不影响手机端）'}">${clearLabel}</button>` : ''}</div>` : '';
+    const filterPills = hasChat ? `<div class="fid-wa-filters" role="group" aria-label="会话筛选">${[['all', '全部', 0], ['reply', '待我回复', replyCount], ['followup', '待跟进', followCount], ['unread', '未读', unreadChats], ['star', '星标', 0]].map(([id, label, count]) => `<button type="button" class="fid-wa-filter-chip${ui.conversationFilter === id ? ' active' : ''}" data-action="conversationFilter" data-id="${id}" aria-pressed="${ui.conversationFilter === id}">${label}${count ? `<b>${count}</b>` : ''}</button>`).join('')}</div>` : '';
     const blank = scope.length
       ? (hasChat ? '选择左侧的会话开始聊天' : '这个号码还没有会话') : '扫码绑定后开始聊天';
     const blankBanner = !c ? openwaConnBannerHTML(null) : '';
@@ -474,11 +475,15 @@
     return `<section class="inbox-page fid-wa"><h1 class="sr-only">WhatsApp API 在线聊天</h1>
       <div class="inbox-layout ${ui.mobileChat&&c?'mobile-chat':'mobile-list'}">
         <section class="conversation-pane" aria-label="会话列表"><div class="conversation-top">
+          ${lcWakeBannerHTML()}
           <select class="fid-select fid-wa-select" id="account-filter" aria-label="按 WhatsApp 账号查看">
             ${option('all',scope.length?(manager()?'全部团队号码':'我的全部号码'):'还没有号码',ui.account)}
             ${scope.map(a=>option(a.id,a.name+(a.state==='online'?'':' · '+openwaState(a)),ui.account)).join('')}
           </select>
-          <input class="fid-input fid-wa-search" id="conversation-search" aria-label="搜索会话" placeholder="搜索号码或名字" value="${esc(ui.query)}" ${hasChat?'':'disabled'}>
+          <div class="fid-wa-search-row">
+            <input class="fid-input fid-wa-search" id="conversation-search" aria-label="搜索会话" placeholder="搜索号码或名字" value="${esc(ui.query)}" ${hasChat?'':'disabled'}>
+            ${hasChat && visibleUnread ? `<button type="button" class="fid-wa-clear-unread" data-action="fidClearAllUnread" title="${isNarrowed ? '仅清空当前筛选可见会话的本地未读（不影响手机端）' : '清空当前账号下全部会话的本地未读（不影响手机端）'}">${clearLabel}</button>` : ''}
+          </div>
           ${filterPills}
           <div class="fid-wa-conversation-actions">${fidButton('新建会话','addCustomer','SquarePen','',scope.length?'':'disabled')}${fidButton('模板','quickAll','FileText','',scope.length?'':'disabled')}</div>
           ${!hasChat&&a&&a.state!=='online'?`<div class="openwa-empty-action">${fidButton(a.state==='reconnect'?'重新连接':'扫码绑定','connect','RefreshCw','tint',fidActionID(a.id))}</div>`:''}

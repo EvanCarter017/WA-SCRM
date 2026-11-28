@@ -27,10 +27,14 @@ for (const [name, hash] of Object.entries(baseline)) {
 }
 
 let js = read(base, 'app.js');
+const taskDatesCode = read(__dirname, 'task-dates.cjs').replace(/\nif \(typeof module !== 'undefined'[\s\S]*$/, '');
 function swap(from, to) {
   assert(js.includes(from), 'Missing prototype source anchor: ' + from.slice(0, 80));
   js = js.replace(from, () => to);
 }
+swap("  const sameDay=(a,b=new Date())=>new Date(a).toDateString()===b.toDateString();\n  const beforeToday=a=>{const d=new Date();d.setHours(0,0,0,0);return new Date(a)<d};\n  function dateLabel(a,includeTime=true){if(!a)return '未设置';const d=new Date(a);if(Number.isNaN(d.getTime()))return '未设置';return (sameDay(a)?'今天':new Intl.DateTimeFormat('zh-CN',{month:'numeric',day:'numeric'}).format(d))+(includeTime?' '+d.toLocaleTimeString('zh-CN',{hour:'2-digit',minute:'2-digit',hour12:false}):'')}",
+  taskDatesCode + "\n  const sameDay=(a,b=new Date())=>{const ms=lcTaskStartMs(a);return Number.isFinite(ms)&&new Date(ms).toDateString()===b.toDateString()};\n  const beforeToday=a=>lcTaskIsOverdue(a);\n  function dateLabel(a,includeTime=true){if(!a)return '未设置';const pure=LC_PURE_DATE.test(String(a).trim());const ms=lcTaskStartMs(a);if(!Number.isFinite(ms))return '未设置';const d=new Date(ms);const day=sameDay(a)?'今天':new Intl.DateTimeFormat('zh-CN',{month:'numeric',day:'numeric'}).format(d)+(pure?'（周'+LC_WEEKDAYS[d.getDay()]+'）':'');return pure||!includeTime?day:day+' '+d.toLocaleTimeString('zh-CN',{hour:'2-digit',minute:'2-digit',hour12:false})}");
+swap("root.querySelectorAll('input[name=\"phone\"],input[name=\"number\"]').forEach(t=>{t.type='tel';t.inputMode='tel'});", "root.querySelectorAll('input[name=\"phone\"],input[name=\"number\"]:not([data-text-input])').forEach(t=>{t.type='tel';t.inputMode='tel'});");
 swap("const KEY='wa-desk-replica-ui-v01';", "const KEY='wa-desk-scrm-lifecycle-v06';");
 swap('[1,2,3,4].includes(saved?.version)', '[6].includes(saved?.version)');
 swap('{version:4,data,requirements:req,persona:ui.persona,', '{version:6,data,requirements:req,');
