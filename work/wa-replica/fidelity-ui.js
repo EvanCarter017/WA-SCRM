@@ -15,7 +15,7 @@
   const fidPerms = ['账号列表','WhatsApp API','客户列表','标签管理','跟进记录'];
   const fidMemberRole = m => m?.roleGroup || (m?.role==='manager'?'lead':'agent');
   const fidRole = id => data.roleGroups.find(r=>r.id===id);
-  const fidGroupList = () => data.tagGroups.filter(g=>g.scope==='team'||g.owner===ui.persona||manager());
+  const fidGroupList = () => [...fidSharedTagGroups(), ...data.tagGroups.filter(g=>g.scope==='team'||g.owner===ui.persona||manager())];
   const fidBaseTags=tagsHTML;
   tagsHTML=function(c,max=99,remove=false){const allowed=new Set(myTags().map(t=>t.id));return fidBaseTags({...c,tags:c.tags.filter(id=>allowed.has(id))},max,remove);};
   function fidMigrateTags() {
@@ -115,22 +115,22 @@
     const tags=myTags(), customers=myCustomers();
     const list=tags.filter(t=>(ui.tagGroup==='all'||ui.tagGroup===t.group)&&fidMatch(t.name,ui.tagQuery));
     const selected=group(ui.tagGroup), candidate=fidGroupForCreate(), editable=candidate&&canEditGroup(candidate);
-    const gRow=(id,label,g)=>`<div class="fid-group-row ${ui.tagGroup===id?'active':''}"><button data-action="fidGroupSelect" ${fidActionID(id)} aria-pressed="${ui.tagGroup===id}" title="${esc(label)}">${esc(label)}</button>${g&&canEditGroup(g)?fidIcon('编辑分组'+g.name,'fidGroupEdit','SquarePen',g.id)+fidIcon('删除分组'+g.name,'fidGroupDelete','Trash2',g.id,'fid-danger'):''}</div>`;
+    const gRow=(id,label,g)=>`<div class="fid-group-row ${ui.tagGroup===id?'active':''}"><button data-action="fidGroupSelect" ${fidActionID(id)} aria-pressed="${ui.tagGroup===id}" title="${esc(label)}">${esc(label)}${g?.shared?' <span class="fid-shared-badge">团队</span>':''}</button>${g&&canEditGroup(g)?fidIcon('编辑分组'+g.name,'fidGroupEdit','SquarePen',g.id)+fidIcon('删除分组'+g.name,'fidGroupDelete','Trash2',g.id,'fid-danger'):''}</div>`;
     const rows=paged(list,'tags').map(t=>{
       const g=group(t.group), canEdit=canEditGroup(g);
       return `<tr>
         <td><input type="checkbox" data-fid-tag-select="${esc(t.id)}" aria-label="选择标签${esc(t.name)}" ${fid.tagChecked.has(t.id)?'checked':''} ${canEdit?'':'disabled'}></td>
-        <td><button class="tag ${esc(t.color)}" data-action="fidTagCustomers" ${fidActionID(t.id)}>${esc(t.name)}</button></td>
+        <td><button class="tag ${esc(t.color)}" data-action="fidTagCustomers" ${fidActionID(t.id)}>${esc(t.name)}</button>${t.shared?' <span class="fid-shared-badge">团队</span>':''}</td>
         <td>${esc(g.name)}</td>
         <td><button class="fid-link" data-action="fidTagCustomers" ${fidActionID(t.id)} aria-label="查看${esc(t.name)}客户">${fidTagCount(t.id,customers)}</button></td>
-        <td><div class="fid-icon-actions">${canEdit?fidIcon('编辑标签'+t.name,'fidTagEdit','SquarePen',t.id)+fidIcon('删除标签'+t.name,'fidTagDelete','Trash2',t.id,'fid-danger'):'<span class="muted">仅查看</span>'}</div></td>
+        <td><div class="fid-icon-actions">${canEdit?fidIcon('编辑标签'+t.name,'fidTagEdit','SquarePen',t.id)+fidIcon('删除标签'+t.name,'fidTagDelete','Trash2',t.id,'fid-danger'):`<span class="muted">${t.shared?'团队标准（不可修改）':'仅查看'}</span>`}</div></td>
       </tr>`;
     }).join('');
     const columns=['<input id="fid-tag-all" type="checkbox" aria-label="全选可维护标签">','标签','分组','客户数','操作'];
     return `<section class="fid-page"><div class="fid-panel">
       ${fidHead('标签管理')}
       <div class="fid-filter-row fid-tag-query"><input class="fid-input" id="replica-tag-search" placeholder="搜索标签" aria-label="搜索标签" value="${esc(ui.tagQuery)}">${fidButton('搜索','queryTags','Search','blue')}${fidButton('重选','fidTagReset','RotateCw')}</div>
-      <div class="fid-actions fid-tag-actions">${fidButton('添加标签','fidTagAdd','Plus','tint',editable?'':'disabled title="请选择可维护的分组"')}${fidButton('批量删除','fidTagBatchDelete','Trash2','',fid.tagChecked.size?'':'disabled')}${selected?.scope==='private'?'<span class="fid-small-note">个人分组</span>':''}</div>
+      <div class="fid-actions fid-tag-actions">${fidButton('添加标签','fidTagAdd','Plus','tint',editable?'':'disabled title="请选择个人可维护分组"')}${fidButton('批量删除','fidTagBatchDelete','Trash2','',fid.tagChecked.size?'':'disabled')}${selected?.shared?'<span class="fid-small-note">团队标准标签（主站统一维护，全站共用同一标签 ID）</span>':selected?.scope==='private'?'<span class="fid-small-note">个人分组</span>':''}</div>
       <div class="fid-tag-layout"><aside class="fid-tag-groups" aria-label="标签分组">
         ${gRow('all','全部分组',null)}${groups.map(g=>gRow(g.id,`${g.name} (${tags.filter(t=>t.group===g.id).length})`,g)).join('')}
         <button class="fid-btn fid-group-add" data-action="fidGroupAdd">${icon('Plus')}添加分组</button>
@@ -181,7 +181,7 @@
         <input type="checkbox" name="tags" value="${esc(t.id)}" ${checked.includes(t.id)?'checked':''}>
         <span class="tag ${esc(t.color)}">${esc(t.name)}</span>
       </label>`).join('');
-      return values?`<section><h3>${esc(g.name)}</h3>${values}</section>`:'';
+      return values?`<section><h3>${esc(g.name)}${g.shared?' <span class="fid-shared-badge">团队标准</span>':''}</h3>${values}</section>`:'';
     }).join('');
   }
   function fidOpenTagPicker(title,formId,checked,{ids=[],submit}={}) {

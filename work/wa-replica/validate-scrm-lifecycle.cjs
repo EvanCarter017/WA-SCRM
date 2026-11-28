@@ -262,7 +262,7 @@ for (const required of ["new DatabaseSync(path.join(dir, 'ai-translations.db'))"
 }
 assert(appJs.includes('shown=m.translated&&showTranslation;') && appJs.includes("(shown?'<div class=\"message-translation\">") && !appJs.includes("m.side==='in'&&m.translated"), 'a translation must be shown below a message of either side');
 const bootSource = read(path.join(__dirname, 'fidelity-boot.js'));
-for (const call of bootSource.match(/request\('[^']*'/g) || []) assert(/^request\('\/api\/(site\/(status|report)|auth\/(session|login|logout|password)|data)'$/.test(call), `fidelity-boot.js calls an unexpected address: ${call}`);
+for (const call of bootSource.match(/request\('[^']*'/g) || []) assert(/^request\('\/api\/(site\/(status|report|shared)|auth\/(session|login|logout|password)|data)'$/.test(call), `fidelity-boot.js calls an unexpected address: ${call}`);
 assert(!/\bfetch\s*\(\s*['"`]/.test(bootSource), 'fidelity-boot.js must send every request through its request helper');
 
 // 20. The page signs in and keeps its data on the server; no fictional data set is shipped or loaded
@@ -356,11 +356,10 @@ const masterSource = read(path.join(__dirname, 'fidelity-master.js'));
 assert.equal(read(path.join(out, 'master.js')), masterSource, 'master.js must be the built copy of fidelity-master.js');
 assert(indexHtml.includes('<main id="master" class="fid-master" aria-label="主管视图" hidden></main>') && indexHtml.includes('<script src="app.js"></script><script src="master.js"></script><script src="boot.js"></script>'), 'index.html must hold the supervisor page and load master.js before boot.js');
 assert(bootSource.includes("if (user.role !== 'agent') {") && bootSource.includes('return window.WA_MASTER(user);') && !bootSource.includes('主管与管理员入口尚未开放'), 'fidelity-boot.js must hand a supervisor over to the supervisor page');
-assert.deepEqual([...new Set(masterSource.match(/'\/api\/[^']*'/g))].sort(), ["'/api/auth/logout'", "'/api/auth/sites'", "'/api/auth/users'", "'/api/auth/users/disable'", "'/api/auth/users/enable'", "'/api/auth/users/remove'", "'/api/auth/users/reset'", "'/api/data'", "'/api/data?fields=accounts,customers,tasks'", "'/api/wa/media?account='", "'/api/wa/status'"], 'the supervisor page asks an unexpected address');
-// What the page changes goes through one helper, and only to the addresses of accounts and of signing out —
-// never to a sub-site, which it only reads.
-assert.deepEqual(masterSource.match(/method: '[A-Z]+'/g), ["method: 'POST'"], 'the supervisor page must send its changes through one helper');
-assert.deepEqual([...new Set(masterSource.match(/\bpost\([^,]+,/g))].sort(), ["post('/api/auth/logout',", "post('/api/auth/users',", "post('/api/auth/users/remove',", "post('/api/auth/users/reset',", "post(on ? '/api/auth/users/enable' : '/api/auth/users/disable',"], 'the supervisor page must change accounts only, and sign out');
+assert.deepEqual([...new Set(masterSource.match(/'\/api\/[^']*'/g))].sort(), ["'/api/auth/logout'", "'/api/auth/sites/overview'", "'/api/auth/users'", "'/api/auth/users/disable'", "'/api/auth/users/enable'", "'/api/auth/users/handover'", "'/api/auth/users/remove'", "'/api/auth/users/reset'", "'/api/data'", "'/api/site/shared'", "'/api/wa/media?account='", "'/api/wa/status'"], 'the supervisor page asks an unexpected address');
+// What the page changes goes through audited helpers only: accounts/logout (POST) and master shared assets (PUT/DELETE /api/site/shared) — never to a sub-site, which it only reads.
+assert.deepEqual(masterSource.match(/method: '[A-Z]+'/g), ["method: 'POST'"], 'the supervisor page must send account/logout changes through one helper');
+assert.deepEqual([...new Set(masterSource.match(/\bpost\([^,]+,/g))].sort(), ["post('/api/auth/logout',", "post('/api/auth/users',", "post('/api/auth/users/handover',", "post('/api/auth/users/remove',", "post('/api/auth/users/reset',", "post(on ? '/api/auth/users/enable' : '/api/auth/users/disable',"], 'the supervisor page must change accounts only, and sign out');
 assert(masterSource.includes("const at = (site, path) => '/site/' + encodeURIComponent(site) + path;") && !/fetch\(at\(/.test(masterSource), 'the supervisor page must ask each sub-site under its own name, and only ask');
 for (const required of ["'GET /api/auth/users': req => {", "'POST /api/auth/users': async req => {", "if (body.role !== 'supervisor' && !(body.role === 'agent' && workspaces)) throw problem('invalid-role');", "if (target.username === actor.username) throw problem('own-account');", "if (target.role !== 'agent' && actor.role !== 'admin') throw problem('forbidden');", 'console.log(`site account created by=${actor.username} user=${user.username} role=${user.role}`);']) {
   assert(siteSources['site-api.cjs'].includes(required), `site-api.cjs is missing ${required}`);
@@ -455,7 +454,7 @@ assert(masterSource.includes("if (form.elements.confirm.value.trim().toLowerCase
 assert(!/演示|原型|评审|本机|示例|体验/.test(masterSource) && !/WA_SITE|localStorage|sessionStorage/.test(masterSource), 'the supervisor page must not speak of a demonstration, nor touch the app or the browser\'s storage');
 // Under a sub-site's name the server gives its data and its WhatsApp link only; the supervisor page takes what a
 // sub-site saved where it has the expected shape; a name every object has touches nothing but the document.
-assert(masterSource.includes("const rows = value => (Array.isArray(value) ? value.filter(item => item && typeof item === 'object') : []);") && masterSource.includes('const drawn = entry.reached ? guarded(() => ({ f: figures(entry), list: numbers(entry) }), null) : null;') && !masterSource.includes("esc(c.color"), 'the supervisor page must not be stopped by one sub-site\'s odd data');
+assert(masterSource.includes("const rows = value => (Array.isArray(value) ? value.filter(item => item && typeof item === 'object') : []);") && masterSource.includes('guarded(() => siteRowHTML(entry),') && !masterSource.includes("esc(c.color"), 'the supervisor page must not be stopped by one sub-site\'s odd data');
 assert(siteSources['site-data.cjs'].includes('const own = (target, name, value) => Object.defineProperty(target, name, { value, enumerable: true, writable: true, configurable: true });') && !siteSources['site-data.cjs'].includes('(data[field] ??= {})[id]'), 'reading the document must set nothing but properties of the document');
 for (const required of ["const named = site ? '/site/' + site.siteId : null;", "if (named && (pathname === named + '/api/data' || pathname.startsWith(named + '/api/wa/'))) pathname = pathname.slice(named.length);"]) {
   assert(read(path.join(__dirname, 'serve.cjs')).includes(required), `serve.cjs is missing ${required}`);

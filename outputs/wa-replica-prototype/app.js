@@ -37,12 +37,14 @@ window.WA_START = () => {
   const member=id=>data.members.find(m=>m.id===id);
   const account=id=>data.accounts.find(a=>a.id===id);
   const customer=id=>data.customers.find(c=>c.id===id);
-  const group=id=>data.tagGroups.find(g=>g.id===id);
-  const tag=id=>data.tags.find(t=>t.id===id);
+  const fidSharedTagGroups=()=>Array.isArray(window.WA_SITE?.shared?.tagGroups)?window.WA_SITE.shared.tagGroups.filter(g=>g&&typeof g==='object'&&typeof g.id==='string').map(g=>({id:g.id,name:g.name,scope:'team',owner:null,shared:true,tags:Array.isArray(g.tags)?g.tags:[]})):[];
+  const fidSharedTags=()=>fidSharedTagGroups().flatMap(g=>g.tags.filter(t=>t&&typeof t==='object'&&typeof t.id==='string').map(t=>({id:t.id,name:t.name,group:g.id,color:t.color||'blue',shared:true})));
+  const group=id=>fidSharedTagGroups().find(g=>g.id===id)||data.tagGroups.find(g=>g.id===id);
+  const tag=id=>fidSharedTags().find(t=>t.id===id)||data.tags.find(t=>t.id===id);
   const myAccounts=()=>data.accounts.filter(a=>manager()||a.owner===ui.persona);
   const myCustomers=()=>data.customers.filter(c=>manager()||c.owner===ui.persona);
   const myTasks=()=>data.tasks.filter(t=>manager()||t.owner===ui.persona);
-  const myTags=()=>data.tags.filter(t=>{const g=group(t.group);return g&&(g.scope==='team'||g.owner===ui.persona||manager())});
+  const myTags=()=>[...fidSharedTags(),...data.tags.filter(t=>{const g=group(t.group);return g&&!g.shared&&(g.scope==='team'||g.owner===ui.persona||manager())})];
   const nextId=prefix=>prefix+Date.now().toString(36)+Math.random().toString(36).slice(2,6);
   const initial=s=>String(s||'新').split(/\s+/).map(p=>p[0]).slice(0,2).join('').toUpperCase();
   const avatar=(c,classes='')=>'<span class="avatar '+esc(c.color||'jade')+' '+classes+'">'+esc(c.initials||c.initial||initial(c.name))+openwaAvatar(c)+'</span>';
@@ -223,7 +225,7 @@ function lcShortDueLabel(due, now = Date.now()) {
     const groups=visibleTagGroups();if(ui.tagGroup!=='all'&&!groups.some(g=>g.id===ui.tagGroup))ui.tagGroup='all';const editable=ui.tagScope==='private'||manager(),list=filteredTags();
     return '<section class="section-page"><div class="replica-panel"><div class="section-heading"><h1>标签管理</h1><p>按分组维护标签，给客户添加工作标记。</p></div><div class="scope-tabs">'+[['team','公共标签'],['private','个人标签']].map(([id,label])=>'<button class="'+(ui.tagScope===id?'active':'')+'" data-action="tagScope" data-id="'+id+'" aria-pressed="'+(ui.tagScope===id)+'">'+label+'</button>').join('')+'</div><div class="filter-row"><label class="filter-control wide">查找标签<input id="replica-tag-search" aria-label="搜索标签" value="'+esc(ui.tagQuery)+'" placeholder="输入标签名称…"></label><div class="filter-actions"><button class="button primary" data-action="queryTags">'+icon('Search')+'查询</button><button class="button" data-action="resetTags">'+icon('RotateCcw')+'清除筛选</button></div></div><div class="action-toolbar"><button class="button" data-action="addTag"'+(ui.tagGroup!=='all'?' data-group="'+ui.tagGroup+'"':'')+(!editable?' disabled title="公共标签暂由主管维护"':'')+'>'+icon('Plus')+'添加标签</button><span class="toolbar-note">'+(ui.tagScope==='team'?'公共标签暂由主管维护，聊手可使用。':'个人标签仅当前成员维护。')+'</span></div><div class="tag-layout"><aside class="tag-group-list" aria-label="标签分组"><button class="tag-group-choice '+(ui.tagGroup==='all'?'active':'')+'" data-action="tagGroupSelect" data-id="all"><span>全部分组</span><small>'+groups.length+'</small></button>'+groups.map(g=>'<button class="tag-group-choice '+(ui.tagGroup===g.id?'active':'')+'" data-action="tagGroupSelect" data-id="'+g.id+'"><span>'+esc(g.name)+'</span><small>'+data.tags.filter(t=>t.group===g.id).length+'</small></button>').join('')+'<button class="button" data-action="addTagGroup">'+icon('Plus')+'新增分组</button></aside><div class="tag-table-area"><div class="table-wrap"><table class="data-table"><thead><tr><th>标签名称</th><th>标签预览</th><th>所属分组</th><th>客户数</th><th>操作</th></tr></thead><tbody>'+tagRows()+'</tbody></table></div><div class="table-bottom"><span>当前 '+list.length+' 个标签</span>'+pagerHTML(list.length,'tags')+'</div></div></div></div></section>';
   }
-  const canEditGroup=g=>manager()||(g.scope==='private'&&g.owner===ui.persona);
+  const canEditGroup=g=>Boolean(g)&&!g.shared&&(manager()||(g.scope==='private'&&g.owner===ui.persona));
   function renderFollowups() {
     const all=myTasks(),pending=all.filter(t=>!t.done),today=pending.filter(t=>sameDay(t.due)),done=all.filter(t=>t.done),list=(ui.taskFilter==='done'?done:ui.taskFilter==='today'?today:pending).sort((a,b)=>new Date(a.due)-new Date(b.due));
     return '<section class="section-page"><div class="replica-panel"><div class="section-heading"><h1>跟进管理</h1><p>查看提醒与完成状态，操作记录保留在客户资料中。</p></div><div class="scope-tabs">'+[['pending','待跟进',pending.length],['today','今天',today.length],['done','已完成',done.length]].map(([id,name,n])=>'<button class="'+(ui.taskFilter===id?'active':'')+'" data-action="taskFilter" data-id="'+id+'" aria-pressed="'+(ui.taskFilter===id)+'">'+name+' '+n+'</button>').join('')+'</div><div class="action-toolbar"><button class="button primary" data-action="newTask">'+icon('Plus')+'安排跟进</button><span class="toolbar-note">按浏览器本地时间显示</span></div><div class="table-wrap"><table class="data-table followup-table"><thead><tr><th>客户</th><th>跟进事项</th><th>负责人</th><th>账号</th><th>提醒时间</th><th>优先级</th><th>状态</th><th>操作</th></tr></thead><tbody>'+paged(list,'followups').map(t=>{const c=customer(t.customer);return '<tr><td><button class="link customer-link" data-action="openConversation" data-id="'+c.id+'">'+esc(c.name)+'</button></td><td><span class="task-title '+(t.done?'completed':'')+'">'+esc(t.title)+'</span></td><td>'+esc(member(t.owner)?.name)+'</td><td>'+esc(account(c.account)?.name)+'</td><td><span class="task-time '+(!t.done&&beforeToday(t.due)?'overdue':'')+'">'+dateLabel(t.due)+(!t.done&&beforeToday(t.due)?'<br>逾期未完成':'')+'</span></td><td>'+(t.priority==='high'?'<span class="priority-badge">重点</span>':'普通')+'</td><td><span class="table-status '+(t.done?'done':'')+'">'+icon(t.done?'CircleCheck':'Clock3')+(t.done?'已完成':'待处理')+'</span></td><td><div class="task-actions"><button class="button small" data-action="taskDone" data-id="'+t.id+'" aria-label="'+(t.done?'重新打开':'完成')+esc(t.title)+'">'+icon(t.done?'RotateCcw':'Check')+(t.done?'重新打开':'完成')+'</button><button class="icon-button" data-action="profile" data-id="'+c.id+'" aria-label="查看'+esc(c.name)+'资料">'+icon('ContactRound')+'</button></div></td></tr>'}).join('')+(!list.length?'<tr><td colspan="8">'+empty('当前没有待处理记录','切换其他状态，或安排一次跟进。')+'</td></tr>':'')+'</tbody></table></div><div class="table-bottom"><span>共 '+list.length+' 条跟进</span>'+pagerHTML(list.length,'followups')+'</div></div></section>';
@@ -398,7 +400,7 @@ function lcShortDueLabel(due, now = Date.now()) {
   const fidPerms = ['账号列表','WhatsApp API','客户列表','标签管理','跟进记录'];
   const fidMemberRole = m => m?.roleGroup || (m?.role==='manager'?'lead':'agent');
   const fidRole = id => data.roleGroups.find(r=>r.id===id);
-  const fidGroupList = () => data.tagGroups.filter(g=>g.scope==='team'||g.owner===ui.persona||manager());
+  const fidGroupList = () => [...fidSharedTagGroups(), ...data.tagGroups.filter(g=>g.scope==='team'||g.owner===ui.persona||manager())];
   const fidBaseTags=tagsHTML;
   tagsHTML=function(c,max=99,remove=false){const allowed=new Set(myTags().map(t=>t.id));return fidBaseTags({...c,tags:c.tags.filter(id=>allowed.has(id))},max,remove);};
   function fidMigrateTags() {
@@ -498,22 +500,22 @@ function lcShortDueLabel(due, now = Date.now()) {
     const tags=myTags(), customers=myCustomers();
     const list=tags.filter(t=>(ui.tagGroup==='all'||ui.tagGroup===t.group)&&fidMatch(t.name,ui.tagQuery));
     const selected=group(ui.tagGroup), candidate=fidGroupForCreate(), editable=candidate&&canEditGroup(candidate);
-    const gRow=(id,label,g)=>`<div class="fid-group-row ${ui.tagGroup===id?'active':''}"><button data-action="fidGroupSelect" ${fidActionID(id)} aria-pressed="${ui.tagGroup===id}" title="${esc(label)}">${esc(label)}</button>${g&&canEditGroup(g)?fidIcon('编辑分组'+g.name,'fidGroupEdit','SquarePen',g.id)+fidIcon('删除分组'+g.name,'fidGroupDelete','Trash2',g.id,'fid-danger'):''}</div>`;
+    const gRow=(id,label,g)=>`<div class="fid-group-row ${ui.tagGroup===id?'active':''}"><button data-action="fidGroupSelect" ${fidActionID(id)} aria-pressed="${ui.tagGroup===id}" title="${esc(label)}">${esc(label)}${g?.shared?' <span class="fid-shared-badge">团队</span>':''}</button>${g&&canEditGroup(g)?fidIcon('编辑分组'+g.name,'fidGroupEdit','SquarePen',g.id)+fidIcon('删除分组'+g.name,'fidGroupDelete','Trash2',g.id,'fid-danger'):''}</div>`;
     const rows=paged(list,'tags').map(t=>{
       const g=group(t.group), canEdit=canEditGroup(g);
       return `<tr>
         <td><input type="checkbox" data-fid-tag-select="${esc(t.id)}" aria-label="选择标签${esc(t.name)}" ${fid.tagChecked.has(t.id)?'checked':''} ${canEdit?'':'disabled'}></td>
-        <td><button class="tag ${esc(t.color)}" data-action="fidTagCustomers" ${fidActionID(t.id)}>${esc(t.name)}</button></td>
+        <td><button class="tag ${esc(t.color)}" data-action="fidTagCustomers" ${fidActionID(t.id)}>${esc(t.name)}</button>${t.shared?' <span class="fid-shared-badge">团队</span>':''}</td>
         <td>${esc(g.name)}</td>
         <td><button class="fid-link" data-action="fidTagCustomers" ${fidActionID(t.id)} aria-label="查看${esc(t.name)}客户">${fidTagCount(t.id,customers)}</button></td>
-        <td><div class="fid-icon-actions">${canEdit?fidIcon('编辑标签'+t.name,'fidTagEdit','SquarePen',t.id)+fidIcon('删除标签'+t.name,'fidTagDelete','Trash2',t.id,'fid-danger'):'<span class="muted">仅查看</span>'}</div></td>
+        <td><div class="fid-icon-actions">${canEdit?fidIcon('编辑标签'+t.name,'fidTagEdit','SquarePen',t.id)+fidIcon('删除标签'+t.name,'fidTagDelete','Trash2',t.id,'fid-danger'):`<span class="muted">${t.shared?'团队标准（不可修改）':'仅查看'}</span>`}</div></td>
       </tr>`;
     }).join('');
     const columns=['<input id="fid-tag-all" type="checkbox" aria-label="全选可维护标签">','标签','分组','客户数','操作'];
     return `<section class="fid-page"><div class="fid-panel">
       ${fidHead('标签管理')}
       <div class="fid-filter-row fid-tag-query"><input class="fid-input" id="replica-tag-search" placeholder="搜索标签" aria-label="搜索标签" value="${esc(ui.tagQuery)}">${fidButton('搜索','queryTags','Search','blue')}${fidButton('重选','fidTagReset','RotateCw')}</div>
-      <div class="fid-actions fid-tag-actions">${fidButton('添加标签','fidTagAdd','Plus','tint',editable?'':'disabled title="请选择可维护的分组"')}${fidButton('批量删除','fidTagBatchDelete','Trash2','',fid.tagChecked.size?'':'disabled')}${selected?.scope==='private'?'<span class="fid-small-note">个人分组</span>':''}</div>
+      <div class="fid-actions fid-tag-actions">${fidButton('添加标签','fidTagAdd','Plus','tint',editable?'':'disabled title="请选择个人可维护分组"')}${fidButton('批量删除','fidTagBatchDelete','Trash2','',fid.tagChecked.size?'':'disabled')}${selected?.shared?'<span class="fid-small-note">团队标准标签（主站统一维护，全站共用同一标签 ID）</span>':selected?.scope==='private'?'<span class="fid-small-note">个人分组</span>':''}</div>
       <div class="fid-tag-layout"><aside class="fid-tag-groups" aria-label="标签分组">
         ${gRow('all','全部分组',null)}${groups.map(g=>gRow(g.id,`${g.name} (${tags.filter(t=>t.group===g.id).length})`,g)).join('')}
         <button class="fid-btn fid-group-add" data-action="fidGroupAdd">${icon('Plus')}添加分组</button>
@@ -564,7 +566,7 @@ function lcShortDueLabel(due, now = Date.now()) {
         <input type="checkbox" name="tags" value="${esc(t.id)}" ${checked.includes(t.id)?'checked':''}>
         <span class="tag ${esc(t.color)}">${esc(t.name)}</span>
       </label>`).join('');
-      return values?`<section><h3>${esc(g.name)}</h3>${values}</section>`:'';
+      return values?`<section><h3>${esc(g.name)}${g.shared?' <span class="fid-shared-badge">团队标准</span>':''}</h3>${values}</section>`:'';
     }).join('');
   }
   function fidOpenTagPicker(title,formId,checked,{ids=[],submit}={}) {
@@ -4773,8 +4775,18 @@ function lcShortDueLabel(due, now = Date.now()) {
   // that translating before sending can be switched off and is recorded like every other AI call.
   const aiOldFillQuick = fillQuick;
   fillQuick = function(id) {
-    const q = data.quickReplies.find(item => item.id === id), c = selectedCustomer();
-    aiOldFillQuick(id);
+    const q = aiVisibleQuick().find(item => item.id === id), c = selectedCustomer();
+    if (!q || !c) return;
+    if (data.quickReplies.some(item => item.id === id)) {
+      aiOldFillQuick(id);
+    } else {
+      ui.drafts[c.id] = { text: q.zh, translated: '', source: q.zh };
+      persist();
+      if ($('#dialog').open) close();
+      if (ui.view !== 'inbox') navigate('inbox');
+      else { const box = $('.chat-pane'); if (box) { box.outerHTML = chatHTML(c); paintIcons(); scrollMessages(); } }
+      $('#composer-text')?.focus();
+    }
     aiResizeComposer();
     const filled = c && ui.drafts[c.id];
     if (!q || !filled || filled.source !== q.zh) return;
@@ -5436,7 +5448,14 @@ function lcShortDueLabel(due, now = Date.now()) {
     { title: '发货与单号说明', scope: '履约', zh: '您的订单已经安排处理，发货后我会第一时间把物流单号和照片发给您，请放心。' },
     { title: '售后安抚处理', scope: '售后', zh: '非常抱歉给您带来不便！请把具体情况和照片发给我，我立刻为您核实并尽快给出妥善解决方案。' },
   ];
-  const aiVisibleQuick = () => (data.quickReplies || []).filter(q => !q.owner || q.owner === ui.persona || manager());
+  // Personal quick replies come first (priority on same title); team shared quick replies follow with a read-only badge.
+  const aiSharedQuick = () => (Array.isArray(window.WA_SITE?.shared?.quickReplies) ? window.WA_SITE.shared.quickReplies : [])
+    .filter(q => q && typeof q === 'object' && q.id && q.zh)
+    .map(q => ({ ...q, shared: true }));
+  const aiVisibleQuick = () => {
+    const personal = (data.quickReplies || []).filter(q => !q.owner || q.owner === ui.persona || manager());
+    return [...personal, ...aiSharedQuick()];
+  };
   let aiSlashActive = 0, aiSlashDismissed = false;
   function aiSlashClose() {
     $('#ai-slash-menu')?.remove();
@@ -5465,26 +5484,32 @@ function lcShortDueLabel(due, now = Date.now()) {
     }
     if (list.length) {
       menu.innerHTML = `<div class="ai-slash-head"><span>快捷回复（↑↓ 选择，Enter 插入，Esc 关闭）</span><button type="button" class="link" data-action="quickAll">管理</button></div>`
-        + list.map((item, idx) => `<button type="button" class="ai-slash-item${idx === aiSlashActive ? ' active' : ''}" role="option" aria-selected="${idx === aiSlashActive}" data-ai-slash-pick="${esc(item.id)}"><strong>${esc(item.title)}${item.scope ? `<small>${esc(item.scope)}</small>` : ''}</strong><span>${esc(item.zh)}</span></button>`).join('');
+        + list.map((item, idx) => `<button type="button" class="ai-slash-item${idx === aiSlashActive ? ' active' : ''}" role="option" aria-selected="${idx === aiSlashActive}" data-ai-slash-pick="${esc(item.id)}"><strong>${esc(item.title)}${item.shared ? '<span class="fid-shared-badge">团队</span>' : ''}${item.scope ? `<small>${esc(item.scope)}</small>` : ''}</strong><span>${esc(item.zh)}</span></button>`).join('');
     } else {
       const hasAny = aiVisibleQuick().length > 0;
       menu.innerHTML = `<div class="ai-slash-empty">${hasAny ? `没有匹配「${esc(q)}」的快捷回复` : '还没有快捷回复模板'}<div class="ai-slash-empty-actions">${fidButton('新增快捷回复', 'aiQuickAdd', 'Plus', 'slim blue')}${hasAny ? '' : fidButton('导入常用外贸模板', 'aiQuickImportStarter', 'Sparkles', 'slim')}</div></div>`;
       paintIcons(menu);
     }
   }
+  function aiQuickCardHTML(item) {
+    const ops = item.shared
+      ? `<button type="button" class="fid-btn slim" data-action="aiQuickCopy" data-id="${esc(item.id)}" title="复制为个人话术以便微调">${icon('Copy')}复制为个人</button>`
+      : `${fidIcon('编辑快捷回复', 'aiQuickEdit', 'SquarePen', item.id)}${fidIcon('删除快捷回复', 'aiQuickDelete', 'Trash2', item.id, 'fid-danger')}`;
+    return `<div class="quick-card-row"><button type="button" class="quick-card" data-action="quick" data-id="${esc(item.id)}"><strong>${esc(item.title)}${item.shared ? '<span class="fid-shared-badge">团队</span>' : ''}<small>${esc(item.scope || '常用')}</small></strong><p>${esc(item.zh)}</p></button><div class="quick-card-ops">${ops}</div></div>`;
+  }
   function aiQuickDialog(query = '') {
     const q = query.trim().toLowerCase();
     const all = aiVisibleQuick();
     const list = all.filter(item => !q || `${item.title} ${item.scope || ''} ${item.zh || ''}`.toLowerCase().includes(q));
-    const cards = list.map(item => `<div class="quick-card-row"><button type="button" class="quick-card" data-action="quick" data-id="${esc(item.id)}"><strong>${esc(item.title)}<small>${esc(item.scope || '常用')}</small></strong><p>${esc(item.zh)}</p></button><div class="quick-card-ops">${fidIcon('编辑快捷回复', 'aiQuickEdit', 'SquarePen', item.id)}${fidIcon('删除快捷回复', 'aiQuickDelete', 'Trash2', item.id, 'fid-danger')}</div></div>`).join('');
+    const cards = list.map(aiQuickCardHTML).join('');
     const emptyBox = `<div class="quick-empty"><p>${all.length ? '没有匹配的快捷回复。' : '还没有快捷回复。点击下方新增，或一键导入 6 条常用外贸模板（之后可自由修改）。'}</p>${all.length ? '' : fidButton('一键导入 6 条常用外贸模板', 'aiQuickImportStarter', 'Sparkles', 'blue')}</div>`;
     fidDialog('快捷回复', `<div class="modal-body quick-modal">
       <div class="quick-toolbar">
         <input type="search" class="fid-input" id="ai-quick-search" placeholder="搜索标题、分类或话术…" value="${esc(query)}">
         ${fidButton('新增', 'aiQuickAdd', 'Plus', 'blue')}
-        ${all.length ? '' : fidButton('导入常用模板', 'aiQuickImportStarter', 'Sparkles')}
+        ${(data.quickReplies || []).length ? '' : fidButton('导入常用模板', 'aiQuickImportStarter', 'Sparkles')}
       </div>
-      <p class="fid-field-help">点击任意一条即可填入消息框并自动译为客户语言；在消息框输入 <code>/</code> 也可快速调出。</p>
+      <p class="fid-field-help">点击任意一条即可填入消息框并自动译为客户语言；团队公共话术可直接使用或一键复制为个人话术微调。</p>
       <div class="quick-list" id="ai-quick-list">${cards || emptyBox}</div>
     </div>`, fidButton('关 闭', 'close'), true);
     $('#ai-quick-search')?.focus();
@@ -5512,6 +5537,16 @@ function lcShortDueLabel(due, now = Date.now()) {
     quickAll: () => { aiSlashClose(); aiQuickDialog(); },
     aiQuickAdd: () => { aiSlashClose(); aiQuickEdit(''); },
     aiQuickEdit: id => aiQuickEdit(id),
+    aiQuickCopy: id => {
+      const src = aiSharedQuick().find(q => q.id === id);
+      if (!src) return;
+      data.quickReplies ||= [];
+      const copy = { id: nextId('qr'), title: String(src.title || '').slice(0, 30), scope: String(src.scope || '常用').slice(0, 16), zh: String(src.zh || '').slice(0, 600), owner: ui.persona };
+      data.quickReplies.unshift(copy);
+      persist();
+      aiQuickEdit(copy.id);
+      toast('已复制为个人话术，可自由修改口吻。');
+    },
     aiQuickDelete: id => {
       data.quickReplies = (data.quickReplies || []).filter(q => q.id !== id);
       persist();
@@ -5542,7 +5577,7 @@ function lcShortDueLabel(due, now = Date.now()) {
       const list = aiVisibleQuick().filter(item => !q || `${item.title} ${item.scope || ''} ${item.zh || ''}`.toLowerCase().includes(q));
       const host = $('#ai-quick-list');
       if (host) {
-        host.innerHTML = list.map(item => `<div class="quick-card-row"><button type="button" class="quick-card" data-action="quick" data-id="${esc(item.id)}"><strong>${esc(item.title)}<small>${esc(item.scope || '常用')}</small></strong><p>${esc(item.zh)}</p></button><div class="quick-card-ops">${fidIcon('编辑快捷回复', 'aiQuickEdit', 'SquarePen', item.id)}${fidIcon('删除快捷回复', 'aiQuickDelete', 'Trash2', item.id, 'fid-danger')}</div></div>`).join('') || '<div class="quick-empty"><p>没有匹配的快捷回复。</p></div>';
+        host.innerHTML = list.map(aiQuickCardHTML).join('') || '<div class="quick-empty"><p>没有匹配的快捷回复。</p></div>';
         paintIcons(host);
       }
     }
@@ -5634,13 +5669,22 @@ function lcShortDueLabel(due, now = Date.now()) {
     'no-prices': '文件里没有找到价格列：价格一列的内容应为数字。',
   };
   const PRICE_QUOTE_ROWS = 50;
-  const priceView = { query: '', quote: '', pending: null, picked: [] };
+  const priceView = { query: '', quote: '', pending: null, picked: [], source: 'shared' };
   ui.pageSizes.prices ||= 20;
 
-  // The list in use: { file, at, by, columns: { code, name, spec, prices: [..] }, rows: [{ code, name, spec, prices }] }.
+  // Personal list of this sub-site, and read-only team standard list published on master.
+  const priceValidList = list => (list && Array.isArray(list.rows) && Array.isArray(list.columns?.prices) ? list : null);
   function priceList() {
-    const list = data.priceList;
-    return list && Array.isArray(list.rows) && Array.isArray(list.columns?.prices) ? list : null;
+    return priceValidList(data.priceList);
+  }
+  function sharedPriceList() {
+    return priceValidList(window.WA_SITE?.shared?.priceList);
+  }
+  function activeQuoteList() {
+    const shared = sharedPriceList(), mine = priceList();
+    if (priceView.source === 'shared' && shared) return shared;
+    if (priceView.source === 'personal' && mine) return mine;
+    return shared || mine || null;
   }
   // Letters and digits only, in lower case: "PRD-A 01" is found by "prda01".
   const priceFold = value => String(value ?? '').toLowerCase().replace(/[\s\-_./]+/g, '');
@@ -5737,12 +5781,16 @@ function lcShortDueLabel(due, now = Date.now()) {
     return fidTable('price-table', heads, rows, list ? '没有匹配的产品' : '还没有价格表。请上传 Excel（.xlsx）或 CSV 文件。', true, 'FileText') + fidPager(found.length, 'prices', [20, 50, 100]);
   }
   function renderPriceList() {
-    const list = priceList();
+    const list = priceList(), shared = sharedPriceList();
+    const sharedNote = shared
+      ? `<div class="price-shared-banner"><strong>团队标准价格表已启用</strong><span>${esc(shared.file || '团队价格表')} · 共 ${shared.rows.length} 个产品${shared.currency ? `（${esc(priceCurrencyLabel(shared.currency))}）` : ''}。聊天报价时默认使用团队标准表；你也可以在下方上传本子站个人表按需切换。</span></div>`
+      : '';
     const about = list
-      ? `当前价格表：${list.file || '未命名文件'}，共 ${list.rows.length} 个产品${list.currency === undefined ? '' : list.currency ? `，售价币种 ${priceCurrencyLabel(list.currency)}` : '，售价不显示币种'}，${fidDate(list.at)} 由 ${member(list.by)?.name || list.by || '—'} 上传`
-      : '尚未上传价格表';
+      ? `个人价格表：${list.file || '未命名文件'}，共 ${list.rows.length} 个产品${list.currency === undefined ? '' : list.currency ? `，售价币种 ${priceCurrencyLabel(list.currency)}` : '，售价不显示币种'}，${fidDate(list.at)} 由 ${member(list.by)?.name || list.by || '—'} 上传`
+      : '尚未上传个人价格表';
     return `<section class="fid-page"><div class="fid-panel price-panel">
       ${fidHead('价格表', '上传一份 Excel（.xlsx）或 CSV 文件作为价格表。在聊天界面点击消息框旁的「报价」，即可查找产品并把价格放入消息框；消息仍由你确认后发送。')}
+      ${sharedNote}
       <div class="fid-actions price-toolbar">
         ${fidButton('上传价格表', 'priceUpload', 'File', 'blue')}
         <input type="file" id="price-file" accept=".xlsx,.csv,text/csv,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" hidden>
@@ -5750,7 +5798,7 @@ function lcShortDueLabel(due, now = Date.now()) {
         ${list ? fidButton('彻底删除价格表', 'priceClear', 'Trash2') : ''}
         <span class="fid-small-note" id="price-about">${esc(about)}</span>
       </div>
-      <p class="price-note">文件要求：一张表，第一行为表头；内容为数字的列会被识别为价格（可以有多列），其余各列从左到右依次为产品简称、名称、规格。新上传的文件会替换当前价格表。</p>
+      <p class="price-note">文件要求：一张表，第一行为表头；内容为数字的列会被识别为价格（可以有多列），其余各列从左到右依次为产品简称、名称、规格。新上传的文件会替换当前个人价格表。</p>
       <div class="fid-table-card" id="price-table-card">${priceTableHTML()}</div>
     </div></section>`;
   }
@@ -5790,7 +5838,7 @@ function lcShortDueLabel(due, now = Date.now()) {
     return `<button type="button" class="price-quote-button" data-action="priceQuote" aria-label="报价" title="从价格表选择产品，把价格放入消息框">${icon('ListOrdered')}<span>报价</span></button>`;
   }
   function priceQuoteRows() {
-    const list = priceList();
+    const list = activeQuoteList();
     if (!list) return `<div class="price-quote-empty"><p>还没有价格表。</p>${fidButton('去上传价格表', 'priceOpenPage', 'File', 'blue')}</div>`;
     const found = priceMatches(priceView.quote, list);
     if (!found.length) return '<div class="price-quote-empty"><p>没有匹配的产品</p></div>';
@@ -5810,12 +5858,19 @@ function lcShortDueLabel(due, now = Date.now()) {
     if (count) count.textContent = `已选 ${priceView.picked.length} 项`;
     if (button) button.disabled = !priceView.picked.length;
   }
-  // The list to tick products in, with the ticks and the search as they are (opened anew, or back from the confirm
-  // window). priceView.picked holds the ticked products in the order ticked: { row, at, qty, price } — the price
-  // column and, as typed, the quantity and the unit price.
+  // Segmented tabs when both team standard list and personal list exist; switching clears picks to prevent cross-table mixing.
   function priceQuoteShow() {
+    const shared = sharedPriceList(), mine = priceList(), active = activeQuoteList();
+    const isShared = active === shared && Boolean(shared);
+    const switcher = shared && mine
+      ? `<div class="price-source-tabs" role="tablist" aria-label="价格表来源">
+          <button type="button" role="tab" class="price-source-tab${isShared ? ' active' : ''}" data-action="priceSource" data-id="shared" aria-selected="${isShared}">团队标准表 (${shared.rows.length})</button>
+          <button type="button" role="tab" class="price-source-tab${!isShared ? ' active' : ''}" data-action="priceSource" data-id="personal" aria-selected="${!isShared}">我的个人表 (${mine.rows.length})</button>
+        </div>`
+      : shared ? `<p class="price-source-tag"><span class="fid-shared-badge">团队标准表</span> ${esc(shared.file || '')}（共 ${shared.rows.length} 个产品）</p>` : '';
     fidDialog('报价', `<div class="modal-body price-quote">
-      <input type="search" class="fid-input" id="price-quote-search" aria-label="查找产品" placeholder="输入产品简称或名称查找" value="${esc(priceView.quote)}" ${priceList() ? '' : 'disabled'}>
+      ${switcher}
+      <input type="search" class="fid-input" id="price-quote-search" aria-label="查找产品" placeholder="输入产品简称或名称查找" value="${esc(priceView.quote)}" ${active ? '' : 'disabled'}>
       <p class="price-note">勾选左侧方框选择产品，可以多选；查找其他产品时，已选的保留。点击「确认」后核对数量和单价，再放入消息框，不会自动发送。</p>
       <div id="price-quote-rows">${priceQuoteRows()}</div>
     </div>`, `<span class="fid-small-note" id="price-quote-count">已选 ${priceView.picked.length} 项</span>${fidButton('确认', 'priceConfirm', '', 'blue', `id="price-quote-confirm" ${priceView.picked.length ? '' : 'disabled'}`)}${fidButton('关 闭', 'close')}`, true);
@@ -5823,14 +5878,13 @@ function lcShortDueLabel(due, now = Date.now()) {
   }
   function priceQuoteOpen() {
     if (!selectedCustomer() || !$('#composer-text')) return;
-    Object.assign(priceView, { quote: '', picked: [] });
+    Object.assign(priceView, { quote: '', picked: [], source: sharedPriceList() ? 'shared' : 'personal' });
     priceQuoteShow();
   }
   // The confirm window (plan 080): the ticked products in the order ticked, each with its quantity, its unit price
-  // — and, when the list has several price columns, the column — its amount, and the total. A product can be
-  // deleted; 返回列表 goes back to the ticks; 放入消息框 needs a valid quantity and unit price for every product.
+  // — and, when the list has several price columns, the column — its amount, and the total.
   function priceConfirmOpen() {
-    const list = priceList();
+    const list = activeQuoteList();
     priceView.picked = priceView.picked.filter(item => list?.rows[item.row]?.prices[item.at]);
     const items = priceView.picked, several = list && list.columns.prices.length > 1, ready = items.length > 0 && items.every(priceValid);
     const rows = items.map((item, i) => {
@@ -5850,7 +5904,7 @@ function lcShortDueLabel(due, now = Date.now()) {
   }
   // The amounts, the total and 放入消息框 follow what is typed in the confirm window.
   function priceConfirmTotals() {
-    const list = priceList(), items = priceView.picked, ready = items.length > 0 && items.every(priceValid);
+    const list = activeQuoteList(), items = priceView.picked, ready = items.length > 0 && items.every(priceValid);
     items.forEach((item, i) => { const cell = $(`#price-amount-${i}`); if (cell) cell.textContent = priceValid(item) ? priceShown(list, item.at, priceFigure(priceAmount(item))) : '—'; });
     const total = $('#price-confirm-total');
     if (total) total.textContent = priceTotalText(list, items);
@@ -5882,6 +5936,13 @@ function lcShortDueLabel(due, now = Date.now()) {
       toast('价格表已彻底删除，没有留下记录。');
     },
     priceQuote: priceQuoteOpen,
+    priceSource: src => {
+      if (src !== 'shared' && src !== 'personal') return;
+      if (priceView.source === src) return;
+      priceView.source = src;
+      priceView.picked = [];
+      priceQuoteShow();
+    },
     priceOpenPage: () => { close(); navigate('prices'); },
     priceConfirm: () => { if (priceView.picked.length) priceConfirmOpen(); },
     priceBack: priceQuoteShow,
@@ -5892,7 +5953,7 @@ function lcShortDueLabel(due, now = Date.now()) {
     // Puts one line per product — "Product Alpha PRDA01: $40 x 10 = $400" — and the total at the end of the message
     // box, in the order the products were ticked (plan 080). The message is not sent.
     priceInsert: () => {
-      const list = priceList(), box = $('#composer-text'), items = priceView.picked;
+      const list = activeQuoteList(), box = $('#composer-text'), items = priceView.picked;
       if (!list || !box || !items.length || !items.every(item => priceValid(item) && list.rows[item.row]?.prices[item.at])) return;
       const lines = items.map(item => `${priceLine(list, list.rows[item.row], item.at, priceUnitFigure(Number(item.price)))} x ${Number(item.qty)} = ${priceShown(list, item.at, priceFigure(priceAmount(item)))}`);
       const total = priceTotalText(list, items);
@@ -5934,7 +5995,7 @@ function lcShortDueLabel(due, now = Date.now()) {
   // A product ticked or unticked in the list (it starts with quantity 1 and the price of its first price column), or
   // another price column chosen for a product in the confirm window (its unit price becomes that column's).
   document.addEventListener('change', event => {
-    const input = event.target, list = priceList();
+    const input = event.target, list = activeQuoteList();
     if (input.dataset?.pricePick !== undefined) {
       const row = Number(input.dataset.pricePick), entry = list?.rows[row], at = entry ? entry.prices.findIndex(Boolean) : -1;
       priceView.picked = priceView.picked.filter(item => item.row !== row);

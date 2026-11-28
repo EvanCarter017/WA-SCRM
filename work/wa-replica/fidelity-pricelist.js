@@ -16,13 +16,22 @@
     'no-prices': '文件里没有找到价格列：价格一列的内容应为数字。',
   };
   const PRICE_QUOTE_ROWS = 50;
-  const priceView = { query: '', quote: '', pending: null, picked: [] };
+  const priceView = { query: '', quote: '', pending: null, picked: [], source: 'shared' };
   ui.pageSizes.prices ||= 20;
 
-  // The list in use: { file, at, by, columns: { code, name, spec, prices: [..] }, rows: [{ code, name, spec, prices }] }.
+  // Personal list of this sub-site, and read-only team standard list published on master.
+  const priceValidList = list => (list && Array.isArray(list.rows) && Array.isArray(list.columns?.prices) ? list : null);
   function priceList() {
-    const list = data.priceList;
-    return list && Array.isArray(list.rows) && Array.isArray(list.columns?.prices) ? list : null;
+    return priceValidList(data.priceList);
+  }
+  function sharedPriceList() {
+    return priceValidList(window.WA_SITE?.shared?.priceList);
+  }
+  function activeQuoteList() {
+    const shared = sharedPriceList(), mine = priceList();
+    if (priceView.source === 'shared' && shared) return shared;
+    if (priceView.source === 'personal' && mine) return mine;
+    return shared || mine || null;
   }
   // Letters and digits only, in lower case: "PRD-A 01" is found by "prda01".
   const priceFold = value => String(value ?? '').toLowerCase().replace(/[\s\-_./]+/g, '');
@@ -119,12 +128,16 @@
     return fidTable('price-table', heads, rows, list ? '没有匹配的产品' : '还没有价格表。请上传 Excel（.xlsx）或 CSV 文件。', true, 'FileText') + fidPager(found.length, 'prices', [20, 50, 100]);
   }
   function renderPriceList() {
-    const list = priceList();
+    const list = priceList(), shared = sharedPriceList();
+    const sharedNote = shared
+      ? `<div class="price-shared-banner"><strong>团队标准价格表已启用</strong><span>${esc(shared.file || '团队价格表')} · 共 ${shared.rows.length} 个产品${shared.currency ? `（${esc(priceCurrencyLabel(shared.currency))}）` : ''}。聊天报价时默认使用团队标准表；你也可以在下方上传本子站个人表按需切换。</span></div>`
+      : '';
     const about = list
-      ? `当前价格表：${list.file || '未命名文件'}，共 ${list.rows.length} 个产品${list.currency === undefined ? '' : list.currency ? `，售价币种 ${priceCurrencyLabel(list.currency)}` : '，售价不显示币种'}，${fidDate(list.at)} 由 ${member(list.by)?.name || list.by || '—'} 上传`
-      : '尚未上传价格表';
+      ? `个人价格表：${list.file || '未命名文件'}，共 ${list.rows.length} 个产品${list.currency === undefined ? '' : list.currency ? `，售价币种 ${priceCurrencyLabel(list.currency)}` : '，售价不显示币种'}，${fidDate(list.at)} 由 ${member(list.by)?.name || list.by || '—'} 上传`
+      : '尚未上传个人价格表';
     return `<section class="fid-page"><div class="fid-panel price-panel">
       ${fidHead('价格表', '上传一份 Excel（.xlsx）或 CSV 文件作为价格表。在聊天界面点击消息框旁的「报价」，即可查找产品并把价格放入消息框；消息仍由你确认后发送。')}
+      ${sharedNote}
       <div class="fid-actions price-toolbar">
         ${fidButton('上传价格表', 'priceUpload', 'File', 'blue')}
         <input type="file" id="price-file" accept=".xlsx,.csv,text/csv,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" hidden>
@@ -132,7 +145,7 @@
         ${list ? fidButton('彻底删除价格表', 'priceClear', 'Trash2') : ''}
         <span class="fid-small-note" id="price-about">${esc(about)}</span>
       </div>
-      <p class="price-note">文件要求：一张表，第一行为表头；内容为数字的列会被识别为价格（可以有多列），其余各列从左到右依次为产品简称、名称、规格。新上传的文件会替换当前价格表。</p>
+      <p class="price-note">文件要求：一张表，第一行为表头；内容为数字的列会被识别为价格（可以有多列），其余各列从左到右依次为产品简称、名称、规格。新上传的文件会替换当前个人价格表。</p>
       <div class="fid-table-card" id="price-table-card">${priceTableHTML()}</div>
     </div></section>`;
   }
@@ -172,7 +185,7 @@
     return `<button type="button" class="price-quote-button" data-action="priceQuote" aria-label="报价" title="从价格表选择产品，把价格放入消息框">${icon('ListOrdered')}<span>报价</span></button>`;
   }
   function priceQuoteRows() {
-    const list = priceList();
+    const list = activeQuoteList();
     if (!list) return `<div class="price-quote-empty"><p>还没有价格表。</p>${fidButton('去上传价格表', 'priceOpenPage', 'File', 'blue')}</div>`;
     const found = priceMatches(priceView.quote, list);
     if (!found.length) return '<div class="price-quote-empty"><p>没有匹配的产品</p></div>';
@@ -192,12 +205,19 @@
     if (count) count.textContent = `已选 ${priceView.picked.length} 项`;
     if (button) button.disabled = !priceView.picked.length;
   }
-  // The list to tick products in, with the ticks and the search as they are (opened anew, or back from the confirm
-  // window). priceView.picked holds the ticked products in the order ticked: { row, at, qty, price } — the price
-  // column and, as typed, the quantity and the unit price.
+  // Segmented tabs when both team standard list and personal list exist; switching clears picks to prevent cross-table mixing.
   function priceQuoteShow() {
+    const shared = sharedPriceList(), mine = priceList(), active = activeQuoteList();
+    const isShared = active === shared && Boolean(shared);
+    const switcher = shared && mine
+      ? `<div class="price-source-tabs" role="tablist" aria-label="价格表来源">
+          <button type="button" role="tab" class="price-source-tab${isShared ? ' active' : ''}" data-action="priceSource" data-id="shared" aria-selected="${isShared}">团队标准表 (${shared.rows.length})</button>
+          <button type="button" role="tab" class="price-source-tab${!isShared ? ' active' : ''}" data-action="priceSource" data-id="personal" aria-selected="${!isShared}">我的个人表 (${mine.rows.length})</button>
+        </div>`
+      : shared ? `<p class="price-source-tag"><span class="fid-shared-badge">团队标准表</span> ${esc(shared.file || '')}（共 ${shared.rows.length} 个产品）</p>` : '';
     fidDialog('报价', `<div class="modal-body price-quote">
-      <input type="search" class="fid-input" id="price-quote-search" aria-label="查找产品" placeholder="输入产品简称或名称查找" value="${esc(priceView.quote)}" ${priceList() ? '' : 'disabled'}>
+      ${switcher}
+      <input type="search" class="fid-input" id="price-quote-search" aria-label="查找产品" placeholder="输入产品简称或名称查找" value="${esc(priceView.quote)}" ${active ? '' : 'disabled'}>
       <p class="price-note">勾选左侧方框选择产品，可以多选；查找其他产品时，已选的保留。点击「确认」后核对数量和单价，再放入消息框，不会自动发送。</p>
       <div id="price-quote-rows">${priceQuoteRows()}</div>
     </div>`, `<span class="fid-small-note" id="price-quote-count">已选 ${priceView.picked.length} 项</span>${fidButton('确认', 'priceConfirm', '', 'blue', `id="price-quote-confirm" ${priceView.picked.length ? '' : 'disabled'}`)}${fidButton('关 闭', 'close')}`, true);
@@ -205,14 +225,13 @@
   }
   function priceQuoteOpen() {
     if (!selectedCustomer() || !$('#composer-text')) return;
-    Object.assign(priceView, { quote: '', picked: [] });
+    Object.assign(priceView, { quote: '', picked: [], source: sharedPriceList() ? 'shared' : 'personal' });
     priceQuoteShow();
   }
   // The confirm window (plan 080): the ticked products in the order ticked, each with its quantity, its unit price
-  // — and, when the list has several price columns, the column — its amount, and the total. A product can be
-  // deleted; 返回列表 goes back to the ticks; 放入消息框 needs a valid quantity and unit price for every product.
+  // — and, when the list has several price columns, the column — its amount, and the total.
   function priceConfirmOpen() {
-    const list = priceList();
+    const list = activeQuoteList();
     priceView.picked = priceView.picked.filter(item => list?.rows[item.row]?.prices[item.at]);
     const items = priceView.picked, several = list && list.columns.prices.length > 1, ready = items.length > 0 && items.every(priceValid);
     const rows = items.map((item, i) => {
@@ -232,7 +251,7 @@
   }
   // The amounts, the total and 放入消息框 follow what is typed in the confirm window.
   function priceConfirmTotals() {
-    const list = priceList(), items = priceView.picked, ready = items.length > 0 && items.every(priceValid);
+    const list = activeQuoteList(), items = priceView.picked, ready = items.length > 0 && items.every(priceValid);
     items.forEach((item, i) => { const cell = $(`#price-amount-${i}`); if (cell) cell.textContent = priceValid(item) ? priceShown(list, item.at, priceFigure(priceAmount(item))) : '—'; });
     const total = $('#price-confirm-total');
     if (total) total.textContent = priceTotalText(list, items);
@@ -264,6 +283,13 @@
       toast('价格表已彻底删除，没有留下记录。');
     },
     priceQuote: priceQuoteOpen,
+    priceSource: src => {
+      if (src !== 'shared' && src !== 'personal') return;
+      if (priceView.source === src) return;
+      priceView.source = src;
+      priceView.picked = [];
+      priceQuoteShow();
+    },
     priceOpenPage: () => { close(); navigate('prices'); },
     priceConfirm: () => { if (priceView.picked.length) priceConfirmOpen(); },
     priceBack: priceQuoteShow,
@@ -274,7 +300,7 @@
     // Puts one line per product — "Product Alpha PRDA01: $40 x 10 = $400" — and the total at the end of the message
     // box, in the order the products were ticked (plan 080). The message is not sent.
     priceInsert: () => {
-      const list = priceList(), box = $('#composer-text'), items = priceView.picked;
+      const list = activeQuoteList(), box = $('#composer-text'), items = priceView.picked;
       if (!list || !box || !items.length || !items.every(item => priceValid(item) && list.rows[item.row]?.prices[item.at])) return;
       const lines = items.map(item => `${priceLine(list, list.rows[item.row], item.at, priceUnitFigure(Number(item.price)))} x ${Number(item.qty)} = ${priceShown(list, item.at, priceFigure(priceAmount(item)))}`);
       const total = priceTotalText(list, items);
@@ -316,7 +342,7 @@
   // A product ticked or unticked in the list (it starts with quantity 1 and the price of its first price column), or
   // another price column chosen for a product in the confirm window (its unit price becomes that column's).
   document.addEventListener('change', event => {
-    const input = event.target, list = priceList();
+    const input = event.target, list = activeQuoteList();
     if (input.dataset?.pricePick !== undefined) {
       const row = Number(input.dataset.pricePick), entry = list?.rows[row], at = entry ? entry.prices.findIndex(Boolean) : -1;
       priceView.picked = priceView.picked.filter(item => item.row !== row);

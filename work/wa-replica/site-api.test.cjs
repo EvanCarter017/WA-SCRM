@@ -910,3 +910,119 @@ test('split customers/chatArchives physically delete legacy whole keys and remov
     inspect.close();
   }
 });
+
+test('P2-b: cross-site split overview, master-only shared assets, and atomic account handover with session revocation', async () => {
+  const { DatabaseSync } = require('node:sqlite');
+  const dir = path.join(tmp, 'p2b-suite');
+  const nowMs = new Date(2026, 10, 30, 14, 0, 0, 0).getTime(); // Mon Nov 30, 2026 14:00 local
+  const masterApi = siteApi.create({ dir, siteId: 'master', now: () => nowMs });
+  const srv = http.createServer((req, res) => masterApi.handle(req, res, new URL(req.url, 'http://localhost').pathname));
+  await new Promise(r => srv.listen(0, '127.0.0.1', r));
+  const base = `http://127.0.0.1:${srv.address().port}`;
+  try {
+    await masterApi.auth.createUser({ username: 'boss', name: 'Boss', role: 'admin', password: PASSWORD, mustChange: false });
+    await masterApi.auth.createUser({ username: 'lead1', name: 'Lead', role: 'supervisor', password: PASSWORD, mustChange: false });
+    await masterApi.auth.createUser({ username: 'lead2', name: 'Lead Two', role: 'supervisor', password: PASSWORD, mustChange: false });
+    await masterApi.auth.createUser({ username: 'emp1', name: 'Old Agent', role: 'agent', site: 'emp1', password: PASSWORD, mustChange: false });
+    await masterApi.auth.createUser({ username: 'idle1', name: 'Idle Agent', role: 'agent', site: 'idle1', password: PASSWORD, mustChange: false });
+
+    const loginAs = async (u, p = PASSWORD) => cookieOf(await call('/api/auth/login', { base, method: 'POST', body: { username: u, password: p } }));
+    const bossCookie = await loginAs('boss');
+    const leadCookie = await loginAs('lead1');
+    const empCookie = await loginAs('emp1');
+
+    // Seed emp1 with split customers, today pure-date task (not overdue!), overdue task, awaiting reply >30m, and web sent count.
+    const empSite = siteApi.create({ dir, siteId: 'emp1', now: () => nowMs });
+    empSite.data.write({
+      baseVersion: 0,
+      set: {
+        accounts: [{ id: 'a1', name: 'Line 1', state: 'online', linked: true }],
+        'customers/c1': { id: 'c1', name: 'Waiting VIP', createdAt: new Date(nowMs - 3600000).toISOString(), lastAt: nowMs - 45 * 60000, engagement: 'open' },
+        'customers/c2': { id: 'c2', name: 'Snoozed OK', createdAt: new Date(nowMs - 3 * 86400000).toISOString(), lastAt: nowMs - 2 * 3600000, engagement: 'open' },
+        'messages/c1': [{ id: 'm1', side: 'in', text: 'Need quote', at: nowMs - 45 * 60000 }],
+        'messages/c2': [{ id: 'm2', side: 'in', text: 'Ping next week', at: nowMs - 2 * 3600000 }, { id: 'm3', side: 'out', text: 'Noted', at: nowMs - 30 * 60000 }],
+        tasks: [
+          { id: 't_today', customer: 'c1', title: 'Due today', due: '2026-11-30', done: false, scheduledAt: nowMs - 86400000 },
+          { id: 't_late', customer: 'c2', title: 'Overdue', due: '2026-11-28', done: false, scheduledAt: nowMs - 3 * 86400000 },
+        ],
+      },
+      by: 'emp1',
+    });
+    empSite.close();
+    const wdb = new DatabaseSync(path.join(dir, 'wa-emp1.db'));
+    wdb.exec(`
+      CREATE TABLE account (id TEXT PRIMARY KEY, session TEXT, hook TEXT, at TEXT);
+      CREATE TABLE event (seq INTEGER PRIMARY KEY AUTOINCREMENT, key TEXT, account TEXT, name TEXT, at TEXT, body TEXT);
+      CREATE TABLE sent (request TEXT PRIMARY KEY, digest TEXT, outcome TEXT, at TEXT);
+    `);
+    wdb.prepare('INSERT INTO account VALUES (?, ?, ?, ?)').run('a1', 's1', 'h1', new Date(nowMs).toISOString());
+    wdb.prepare('INSERT INTO event (key, account, name, at, body) VALUES (?, ?, ?, ?, ?)').run('k1', 'a1', 'session.authenticated', new Date(nowMs).toISOString(), '{}');
+    wdb.prepare('INSERT INTO sent VALUES (?, ?, ?, ?)').run('r1', 'd1', JSON.stringify({ status: 200, messageId: 'wa1' }), new Date(nowMs - 10 * 60000).toISOString());
+    wdb.close();
+
+    // 1. Overview: agent forbidden, supervisor/admin gets accurate split counts & local pure-date overdue split.
+    assert.equal((await call('/api/auth/sites/overview', { base, cookie: empCookie })).status, 403);
+    const ov = await call('/api/auth/sites/overview', { base, cookie: leadCookie });
+    assert.equal(ov.status, 200);
+    const empOv = ov.json.sites.find(s => s.siteId === 'emp1');
+    assert.equal(empOv.waStatus, 'online');
+    assert.equal(empOv.totalCustomers, 2);
+    assert.equal(empOv.todayNewCustomers, 1);
+    assert.equal(empOv.awaitingReplyCount, 1);
+    assert.equal(empOv.awaitingOver30mCount, 1);
+    assert.equal(empOv.awaitingOver4hCount, 0);
+    assert.equal(empOv.todayDueTasks, 1, 'pure date 2026-11-30 at 14:00 local must be todayDueTasks, not overdue');
+    assert.equal(empOv.overdueTasks, 1);
+    assert.equal(empOv.todayInMessages, 2);
+    assert.equal(empOv.todayOutMessages, 1);
+    assert.equal(empOv.todayWebSentCount, 1);
+
+    // 2. Shared assets: agent can GET (read-only), cannot PUT/DELETE; supervisor writes to site-master.db with optimistic lock.
+    assert.equal((await call('/api/site/shared', { base, cookie: empCookie })).status, 200);
+    assert.equal((await call('/api/site/shared', { base, method: 'PUT', cookie: empCookie, body: { baseVersion: 0, set: { sharedQuickReplies: [] } } })).status, 403);
+    assert.equal((await call('/api/site/shared', { base, method: 'DELETE', cookie: empCookie, body: { baseVersion: 0, field: 'sharedPriceList' } })).status, 403);
+    const put1 = await call('/api/site/shared', {
+      base, method: 'PUT', cookie: leadCookie,
+      body: {
+        baseVersion: 0,
+        set: {
+          sharedPriceList: { file: 'team.csv', currency: 'USD', columns: { code: 'SKU', name: 'Name', spec: '', prices: ['USD'] }, rows: [{ code: 'A1', name: 'Box', spec: '', prices: ['12'] }] },
+          sharedQuickReplies: [{ id: 'pub_qr1', title: '开场', scope: '开场', zh: '您好，欢迎咨询！' }],
+          sharedTagGroups: [{ id: 'pub_g1', name: '阶段', tags: [{ id: 'pub_t1', name: '高意向', color: 'purple' }] }],
+        },
+      },
+    });
+    assert.equal(put1.status, 200);
+    assert.equal((await call('/api/site/shared', { base, method: 'PUT', cookie: leadCookie, body: { baseVersion: 0, set: { sharedQuickReplies: [] } } })).status, 409, 'stale baseVersion rejected');
+    const sharedRead = await call('/api/site/shared', { base, cookie: empCookie });
+    assert.equal(sharedRead.json.priceList.rows.length, 1);
+    assert.equal(sharedRead.json.quickReplies[0].id, 'pub_qr1');
+    assert.equal(sharedRead.json.tagGroups[0].id, 'pub_g1');
+    const del1 = await call('/api/site/shared', { base, method: 'DELETE', cookie: leadCookie, body: { baseVersion: put1.json.version, field: 'sharedPriceList' } });
+    assert.equal(del1.status, 200);
+    assert.equal((await call('/api/site/shared', { base, cookie: empCookie })).json.priceList, null);
+
+    // 3. Handover: supervisor cannot handover another supervisor (403); handover agent kicks old session immediately & keeps site!
+    assert.equal((await call('/api/auth/users/handover', { base, method: 'POST', cookie: leadCookie, body: { username: 'lead2', name: 'Stolen' } })).status, 403);
+    const ho = await call('/api/auth/users/handover', { base, method: 'POST', cookie: leadCookie, body: { username: 'emp1', name: 'New Successor', newUsername: 'emp1_new' } });
+    assert.equal(ho.status, 200);
+    assert.equal(ho.json.user.username, 'emp1_new');
+    assert.equal(ho.json.user.name, 'New Successor');
+    assert.equal(ho.json.user.site, 'emp1', 'sub-site binding must stay unchanged');
+    assert.ok(ho.json.password && ho.json.password.length >= 8);
+    // Old session cookie MUST be revoked immediately.
+    assert.equal((await call('/api/auth/me', { base, cookie: empCookie })).status, 401, 'old employee session kicked immediately');
+    // Successor can log in with handover password and is required to change password.
+    const nextLogin = await call('/api/auth/login', { base, method: 'POST', body: { username: 'emp1_new', password: ho.json.password } });
+    assert.equal(nextLogin.status, 200);
+    assert.equal(nextLogin.json.user.mustChangePassword, true);
+    assert.equal(nextLogin.json.user.site, 'emp1');
+    // Admin can handover a supervisor.
+    const bossHo = await call('/api/auth/users/handover', { base, method: 'POST', cookie: bossCookie, body: { username: 'lead2', name: 'Lead Two Replaced' } });
+    assert.equal(bossHo.status, 200);
+  } finally {
+    srv.closeAllConnections();
+    srv.close();
+    masterApi.close();
+  }
+});

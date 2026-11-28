@@ -167,6 +167,38 @@ function openAuth(file, { now = () => Date.now() } = {}) {
     return publicUser(byName(row.username));
   }
 
+  // Hand over an account to a successor: updates display name (and optional username while keeping site unchanged),
+  // sets a new initial password (must_change = 1), re-enables if disabled, and deletes every active session at once.
+  async function handoverUser(username, { name, newUsername, password } = {}) {
+    const row = byName(username);
+    if (!row) throw problem('unknown-user');
+    const cleanName = String(name || '').trim();
+    if (!cleanName) throw problem('invalid-name');
+    const nextUsername = newUsername !== undefined && String(newUsername).trim()
+      ? String(newUsername).trim().toLowerCase()
+      : row.username;
+    if (!USERNAME.test(nextUsername)) throw problem('invalid-username');
+    if (nextUsername !== row.username && byName(nextUsername)) throw problem('username-taken');
+    const initial = password === undefined || password === '' ? temporaryPassword() : password;
+    if (!validPassword(initial)) throw problem('invalid-password');
+    const hashed = await hashPassword(initial);
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      db.prepare('UPDATE users SET username = ?, name = ?, password = ?, must_change = 1, disabled = 0 WHERE id = ?')
+        .run(nextUsername, cleanName, hashed, row.id);
+      db.prepare('DELETE FROM sessions WHERE user_id = ?').run(row.id);
+      db.exec('COMMIT');
+    } catch (error) {
+      db.exec('ROLLBACK');
+      throw error;
+    }
+    failures.delete(row.username);
+    failures.delete('pw:' + row.username);
+    failures.delete(nextUsername);
+    failures.delete('pw:' + nextUsername);
+    return { user: publicUser(byName(nextUsername)), password: initial, oldUsername: row.username };
+  }
+
   // An account deleted for good: with it its sessions (the table deletes them with the account) and what was
   // counted of its sign-ins.
   function deleteUser(username) {
@@ -215,7 +247,7 @@ function openAuth(file, { now = () => Date.now() } = {}) {
   }
 
   const listUsers = () => db.prepare('SELECT * FROM users ORDER BY username').all().map(publicUser);
-  return { createUser, resetPassword, changePassword, setRole, setDisabled, deleteUser, signIn, sessionUser, signOut, listUsers, close: () => { try { db.exec('PRAGMA wal_checkpoint(TRUNCATE)'); } catch {} db.close(); } };
+  return { createUser, resetPassword, changePassword, setRole, setDisabled, handoverUser, deleteUser, signIn, sessionUser, signOut, listUsers, close: () => { try { db.exec('PRAGMA wal_checkpoint(TRUNCATE)'); } catch {} db.close(); } };
 }
 
 module.exports = { openAuth, validPassword, ROLES, PASSWORD_MIN, SESSION_IDLE_MS, SESSION_MAX_MS, LOCK_AFTER, LOCK_MS };

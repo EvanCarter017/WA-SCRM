@@ -37,12 +37,15 @@ const { DatabaseSync } = require('node:sqlite');
 const { openAuth, validPassword } = require('./site-auth.cjs');
 const { openData } = require('./site-data.cjs');
 const { RESERVED } = require('./site-provisioner.cjs');
+const { lcTaskStartMs, lcTaskIsOverdue, lcTaskIsToday, lcLocalDateStr, lcAwaitingTaskSuppressed } = require('./task-dates.cjs');
 
 const COOKIE = 'scrm_sid';
 const SITE_COOKIE = 'scrm_site';
 const MAX_BODY = 8 * 1024 * 1024;
 // The fields that can be taken out for good, leaving no trace (see purge in site-data.cjs).
 const PURGEABLE = ['priceList'];
+const SHARED_KEYS = ['sharedPriceList', 'sharedQuickReplies', 'sharedTagGroups'];
+const SHARED_PURGEABLE = ['sharedPriceList'];
 const SITE_ID = /^[a-z0-9][a-z0-9-]{0,39}$/;
 const FIELD = /^[A-Za-z][A-Za-z0-9]{0,39}$/;
 const NAME_MAX = 60;
@@ -114,6 +117,141 @@ function create({ dir, siteId = 'default', now, workspaces = null }) {
   fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
   const auth = openAuth(path.join(dir, 'auth.db'), { now });
   const data = openData(path.join(dir, `site-${siteId}.db`), { now });
+  // Team public assets live exclusively in site-master.db so sub-site databases are never touched by managers.
+  let sharedStore = siteId === 'master' ? data : null;
+  function sharedData() {
+    if (!sharedStore) sharedStore = openData(path.join(dir, 'site-master.db'), { now });
+    return sharedStore;
+  }
+  const currentTime = () => (typeof now === 'function' ? now() : Date.now());
+  // Read-only cross-site summary compatible with both split (customers/<id>) and legacy monolithic doc rows.
+  function readSiteSnapshot(id) {
+    const t = currentTime();
+    const dayStart = new Date(t);
+    dayStart.setHours(0, 0, 0, 0);
+    const dayStartMs = dayStart.getTime();
+    const todayLocal = lcLocalDateStr(dayStart);
+    const result = {
+      waStatus: 'unlinked',
+      totalCustomers: 0,
+      todayNewCustomers: 0,
+      awaitingReplyCount: 0,
+      awaitingOver30mCount: 0,
+      awaitingOver4hCount: 0,
+      todayDueTasks: 0,
+      overdueTasks: 0,
+      todayInMessages: 0,
+      todayOutMessages: 0,
+      todayWebSentCount: 0,
+      lastActiveAt: 0,
+    };
+    const siteFile = path.join(dir, `site-${id}.db`);
+    if (fs.existsSync(siteFile)) {
+      let sdb = null;
+      try {
+        sdb = new DatabaseSync(siteFile, { readOnly: true });
+        sdb.exec('PRAGMA busy_timeout = 5000');
+        const customers = [];
+        let tasks = [], accounts = [];
+        const messages = new Map();
+        for (const { key, json } of sdb.prepare("SELECT key, json FROM doc WHERE key IN ('customers', 'tasks', 'accounts') OR key LIKE 'customers/%' OR key LIKE 'messages/%'").all()) {
+          let parsed;
+          try { parsed = JSON.parse(json); } catch { continue; }
+          if (key === 'customers' && Array.isArray(parsed)) customers.push(...parsed);
+          else if (key.startsWith('customers/') && parsed && typeof parsed === 'object') customers.push(parsed);
+          else if (key === 'tasks' && Array.isArray(parsed)) tasks = parsed;
+          else if (key === 'accounts' && Array.isArray(parsed)) accounts = parsed;
+          else if (key.startsWith('messages/') && Array.isArray(parsed)) messages.set(key.slice(9), parsed);
+        }
+        const openTasksByCustomer = new Map();
+        for (const task of tasks) {
+          if (!task || task.done) continue;
+          if (lcTaskIsOverdue(task.due, t)) result.overdueTasks += 1;
+          else if (lcTaskIsToday(task.due, t)) result.todayDueTasks += 1;
+          if (task.customer) {
+            const list = openTasksByCustomer.get(task.customer) || [];
+            list.push(task);
+            openTasksByCustomer.set(task.customer, list);
+          }
+        }
+        for (const list of openTasksByCustomer.values()) list.sort((a, b) => (lcTaskStartMs(a.due) || 0) - (lcTaskStartMs(b.due) || 0));
+        result.totalCustomers = customers.length;
+        for (const c of customers) {
+          if (!c || typeof c !== 'object') continue;
+          if (c.createdAt) {
+            const cMs = Date.parse(c.createdAt);
+            if (Number.isFinite(cMs) && lcLocalDateStr(new Date(cMs)) === todayLocal) result.todayNewCustomers += 1;
+          }
+          if (Number.isFinite(c.lastAt) && c.lastAt > result.lastActiveAt) result.lastActiveAt = c.lastAt;
+          const mlist = messages.get(c.id) || [];
+          for (const m of mlist) {
+            if (!m || m.revoked) continue;
+            const at = Number(m.at) || 0;
+            if (at >= dayStartMs) {
+              if (m.side === 'out') result.todayOutMessages += 1;
+              else if (m.side === 'in') result.todayInMessages += 1;
+            }
+          }
+          if (c.engagement === 'closed') continue;
+          const last = mlist.at(-1);
+          if (!last || last.side !== 'in') continue;
+          const lastAt = Number(last.at || c.lastAt || 0);
+          const ackAt = Number(c.ackAt) || 0;
+          if (ackAt > 0 && lastAt > 0 && lastAt <= ackAt) continue;
+          const nextTask = (openTasksByCustomer.get(c.id) || [])[0] || null;
+          if (lcAwaitingTaskSuppressed(nextTask, lastAt, t)) continue;
+          result.awaitingReplyCount += 1;
+          if (lastAt > 0) {
+            const waitMs = t - lastAt;
+            if (waitMs >= 30 * 60000) result.awaitingOver30mCount += 1;
+            if (waitMs >= 4 * 3600000) result.awaitingOver4hCount += 1;
+          }
+        }
+        if (accounts.some(a => a && a.state === 'online')) result.waStatus = 'online';
+        else if (accounts.some(a => a && a.state === 'reconnect')) result.waStatus = 'reconnect';
+        else if (accounts.some(a => a && a.linked)) result.waStatus = 'reconnect';
+        else if (accounts.some(a => a && a.state === 'pending')) result.waStatus = 'unlinked';
+      } catch {}
+      finally { try { sdb?.close(); } catch {} }
+    }
+    const waFile = path.join(dir, `wa-${id}.db`);
+    if (fs.existsSync(waFile)) {
+      let wdb = null;
+      try {
+        wdb = new DatabaseSync(waFile, { readOnly: true });
+        wdb.exec('PRAGMA busy_timeout = 5000');
+        const hasAccount = wdb.prepare("SELECT COUNT(*) AS n FROM account").get().n > 0;
+        const latestState = wdb.prepare("SELECT name, body FROM event WHERE name IN ('session.status', 'session.authenticated', 'session.disconnected') ORDER BY seq DESC LIMIT 1").get();
+        if (latestState) {
+          if (latestState.name === 'session.authenticated') result.waStatus = 'online';
+          else if (latestState.name === 'session.disconnected') result.waStatus = 'reconnect';
+          else {
+            try {
+              const st = String(JSON.parse(latestState.body).status || '').toLowerCase();
+              if (st === 'working' || st === 'authenticated' || st === 'ready') result.waStatus = 'online';
+              else if (st === 'qr_ready' || st === 'scan_qr_code' || st === 'starting' || st === 'initializing') result.waStatus = 'scan';
+              else if (hasAccount) result.waStatus = 'reconnect';
+            } catch {}
+          }
+        } else if (hasAccount && result.waStatus === 'unlinked') {
+          result.waStatus = 'scan';
+        }
+        const dayIso = new Date(dayStartMs).toISOString();
+        const sentRows = wdb.prepare('SELECT outcome FROM sent WHERE at >= ?').all(dayIso);
+        let webCount = 0;
+        for (const r of sentRows) {
+          if (!r.outcome) continue;
+          try {
+            const parsed = JSON.parse(r.outcome);
+            if (parsed && (parsed.status === 200 || parsed.messageId)) webCount += 1;
+          } catch {}
+        }
+        result.todayWebSentCount = webCount;
+      } catch {}
+      finally { try { wdb?.close(); } catch {} }
+    }
+    return result;
+  }
 
   const authenticate = req => auth.sessionUser(cookieToken(req));
   // May this request use the other services of the server (the AI relay)? Signed in, and no password change pending.
@@ -344,6 +482,32 @@ function create({ dir, siteId = 'default', now, workspaces = null }) {
       const state = site => (made ? { state: made.sites.find(entry => entry.id === site)?.state || 'missing' } : {});
       return { body: { sites: [...sites].sort(([a], [b]) => (a < b ? -1 : 1)).map(([site, employees]) => ({ site, employees, ...state(site) })), ...(workspaces ? { provisioned: true } : {}) } };
     },
+    // Lightweight cross-site operations summary for supervisors and administrators (split-compatible, read-only).
+    'GET /api/auth/sites/overview': async req => {
+      const actor = manager(req);
+      const grouped = new Map();
+      for (const account of auth.listUsers()) {
+        if (account.role !== 'agent') continue;
+        if (!grouped.has(account.site)) grouped.set(account.site, []);
+        grouped.get(account.site).push({ username: account.username, name: account.name, disabled: account.disabled });
+      }
+      const made = workspaces ? await workspaces.list().catch(() => null) : null;
+      const sites = [...grouped].sort(([a], [b]) => (a < b ? -1 : 1)).map(([id, employees]) => {
+        const active = employees.filter(e => !e.disabled);
+        const shown = active.length ? active : employees;
+        const ws = made ? (made.sites.find(entry => entry.id === id)?.state || 'missing') : null;
+        return {
+          siteId: id,
+          agentName: shown.map(e => e.name + (e.disabled ? '（已停用）' : '')).join('、'),
+          employees,
+          disabled: active.length === 0,
+          ...(ws ? { workspaceState: ws } : {}),
+          ...readSiteSnapshot(id),
+        };
+      });
+      console.log(`site overview read user=${actor.username} sites=${sites.length}`);
+      return { body: { sites, ...(workspaces ? { provisioned: true } : {}) } };
+    },
     // Accounts, managed from the supervisor page.
     'GET /api/auth/users': req => {
       manager(req);
@@ -382,6 +546,47 @@ function create({ dir, siteId = 'default', now, workspaces = null }) {
       auth.setDisabled(target.username, false);
       console.log(`site account enabled by=${actor.username} user=${target.username}`);
       return { body: { ok: true, ...workspace } };
+    },
+    // Atomic handover of an account to a successor while keeping the sub-site and its WhatsApp container intact.
+    'POST /api/auth/users/handover': async req => {
+      const actor = manager(req), body = await readJson(req);
+      const target = managed(actor, body.username);
+      if (typeof body.name !== 'string' || !body.name.trim() || body.name.trim().length > NAME_MAX) throw problem('invalid-name');
+      if (body.newUsername !== undefined && typeof body.newUsername !== 'string') throw problem('invalid-request');
+      if (body.password !== undefined && typeof body.password !== 'string') throw problem('invalid-password');
+      const result = await auth.handoverUser(target.username, { name: body.name, newUsername: body.newUsername, password: body.password });
+      console.log(`site account handover by=${actor.username} from=${result.oldUsername} to=${result.user.username} site=${result.user.site || '-'}`);
+      return { body: { user: { ...brief(result.user), site: result.user.site }, password: result.password } };
+    },
+    // Team public assets stored exclusively in site-master.db: readable by every signed-in user, writable by managers only.
+    'GET /api/site/shared': req => {
+      signedIn(req);
+      const doc = sharedData().read(SHARED_KEYS);
+      return {
+        body: {
+          version: doc.version,
+          priceList: doc.data.sharedPriceList || null,
+          quickReplies: Array.isArray(doc.data.sharedQuickReplies) ? doc.data.sharedQuickReplies : [],
+          tagGroups: Array.isArray(doc.data.sharedTagGroups) ? doc.data.sharedTagGroups : [],
+        },
+      };
+    },
+    'PUT /api/site/shared': async req => {
+      const actor = manager(req), body = await readJson(req);
+      const setKeys = body.set && typeof body.set === 'object' && !Array.isArray(body.set) ? Object.keys(body.set) : null;
+      const removeKeys = body.remove === undefined ? [] : Array.isArray(body.remove) ? body.remove : null;
+      if (!setKeys || !removeKeys || [...setKeys, ...removeKeys].some(key => !SHARED_KEYS.includes(key))) throw problem('invalid-request');
+      const saved = sharedData().write({ baseVersion: body.baseVersion, set: body.set, remove: removeKeys, by: actor.username, saveId: body.saveId });
+      console.log(`site shared updated by=${actor.username} keys=${[...setKeys, ...removeKeys].join(',')}`);
+      return { body: saved };
+    },
+    'DELETE /api/site/shared': async req => {
+      const actor = manager(req), body = await readJson(req);
+      const field = body.field;
+      if (!SHARED_PURGEABLE.includes(field)) throw problem('invalid-request');
+      const saved = sharedData().purge({ baseVersion: body.baseVersion, field, by: actor.username });
+      console.log(`site shared purged by=${actor.username} field=${field}`);
+      return { body: saved };
     },
     // An account deleted for good, with its sessions — and an employee's sub-site with it (workspaceRemove).
     'POST /api/auth/users/remove': async req => {
@@ -456,7 +661,7 @@ function create({ dir, siteId = 'default', now, workspaces = null }) {
     }
   }
 
-  return { handle, authenticate, allows, auth, data, siteId, close: () => { auth.close(); data.close(); } };
+  return { handle, authenticate, allows, auth, data, siteId, close: () => { auth.close(); data.close(); if (sharedStore && sharedStore !== data) sharedStore.close(); } };
 }
 
 module.exports = { create, COOKIE, SITE_COOKIE };

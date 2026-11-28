@@ -341,8 +341,18 @@
   // that translating before sending can be switched off and is recorded like every other AI call.
   const aiOldFillQuick = fillQuick;
   fillQuick = function(id) {
-    const q = data.quickReplies.find(item => item.id === id), c = selectedCustomer();
-    aiOldFillQuick(id);
+    const q = aiVisibleQuick().find(item => item.id === id), c = selectedCustomer();
+    if (!q || !c) return;
+    if (data.quickReplies.some(item => item.id === id)) {
+      aiOldFillQuick(id);
+    } else {
+      ui.drafts[c.id] = { text: q.zh, translated: '', source: q.zh };
+      persist();
+      if ($('#dialog').open) close();
+      if (ui.view !== 'inbox') navigate('inbox');
+      else { const box = $('.chat-pane'); if (box) { box.outerHTML = chatHTML(c); paintIcons(); scrollMessages(); } }
+      $('#composer-text')?.focus();
+    }
     aiResizeComposer();
     const filled = c && ui.drafts[c.id];
     if (!q || !filled || filled.source !== q.zh) return;
@@ -1004,7 +1014,14 @@
     { title: '发货与单号说明', scope: '履约', zh: '您的订单已经安排处理，发货后我会第一时间把物流单号和照片发给您，请放心。' },
     { title: '售后安抚处理', scope: '售后', zh: '非常抱歉给您带来不便！请把具体情况和照片发给我，我立刻为您核实并尽快给出妥善解决方案。' },
   ];
-  const aiVisibleQuick = () => (data.quickReplies || []).filter(q => !q.owner || q.owner === ui.persona || manager());
+  // Personal quick replies come first (priority on same title); team shared quick replies follow with a read-only badge.
+  const aiSharedQuick = () => (Array.isArray(window.WA_SITE?.shared?.quickReplies) ? window.WA_SITE.shared.quickReplies : [])
+    .filter(q => q && typeof q === 'object' && q.id && q.zh)
+    .map(q => ({ ...q, shared: true }));
+  const aiVisibleQuick = () => {
+    const personal = (data.quickReplies || []).filter(q => !q.owner || q.owner === ui.persona || manager());
+    return [...personal, ...aiSharedQuick()];
+  };
   let aiSlashActive = 0, aiSlashDismissed = false;
   function aiSlashClose() {
     $('#ai-slash-menu')?.remove();
@@ -1033,26 +1050,32 @@
     }
     if (list.length) {
       menu.innerHTML = `<div class="ai-slash-head"><span>快捷回复（↑↓ 选择，Enter 插入，Esc 关闭）</span><button type="button" class="link" data-action="quickAll">管理</button></div>`
-        + list.map((item, idx) => `<button type="button" class="ai-slash-item${idx === aiSlashActive ? ' active' : ''}" role="option" aria-selected="${idx === aiSlashActive}" data-ai-slash-pick="${esc(item.id)}"><strong>${esc(item.title)}${item.scope ? `<small>${esc(item.scope)}</small>` : ''}</strong><span>${esc(item.zh)}</span></button>`).join('');
+        + list.map((item, idx) => `<button type="button" class="ai-slash-item${idx === aiSlashActive ? ' active' : ''}" role="option" aria-selected="${idx === aiSlashActive}" data-ai-slash-pick="${esc(item.id)}"><strong>${esc(item.title)}${item.shared ? '<span class="fid-shared-badge">团队</span>' : ''}${item.scope ? `<small>${esc(item.scope)}</small>` : ''}</strong><span>${esc(item.zh)}</span></button>`).join('');
     } else {
       const hasAny = aiVisibleQuick().length > 0;
       menu.innerHTML = `<div class="ai-slash-empty">${hasAny ? `没有匹配「${esc(q)}」的快捷回复` : '还没有快捷回复模板'}<div class="ai-slash-empty-actions">${fidButton('新增快捷回复', 'aiQuickAdd', 'Plus', 'slim blue')}${hasAny ? '' : fidButton('导入常用外贸模板', 'aiQuickImportStarter', 'Sparkles', 'slim')}</div></div>`;
       paintIcons(menu);
     }
   }
+  function aiQuickCardHTML(item) {
+    const ops = item.shared
+      ? `<button type="button" class="fid-btn slim" data-action="aiQuickCopy" data-id="${esc(item.id)}" title="复制为个人话术以便微调">${icon('Copy')}复制为个人</button>`
+      : `${fidIcon('编辑快捷回复', 'aiQuickEdit', 'SquarePen', item.id)}${fidIcon('删除快捷回复', 'aiQuickDelete', 'Trash2', item.id, 'fid-danger')}`;
+    return `<div class="quick-card-row"><button type="button" class="quick-card" data-action="quick" data-id="${esc(item.id)}"><strong>${esc(item.title)}${item.shared ? '<span class="fid-shared-badge">团队</span>' : ''}<small>${esc(item.scope || '常用')}</small></strong><p>${esc(item.zh)}</p></button><div class="quick-card-ops">${ops}</div></div>`;
+  }
   function aiQuickDialog(query = '') {
     const q = query.trim().toLowerCase();
     const all = aiVisibleQuick();
     const list = all.filter(item => !q || `${item.title} ${item.scope || ''} ${item.zh || ''}`.toLowerCase().includes(q));
-    const cards = list.map(item => `<div class="quick-card-row"><button type="button" class="quick-card" data-action="quick" data-id="${esc(item.id)}"><strong>${esc(item.title)}<small>${esc(item.scope || '常用')}</small></strong><p>${esc(item.zh)}</p></button><div class="quick-card-ops">${fidIcon('编辑快捷回复', 'aiQuickEdit', 'SquarePen', item.id)}${fidIcon('删除快捷回复', 'aiQuickDelete', 'Trash2', item.id, 'fid-danger')}</div></div>`).join('');
+    const cards = list.map(aiQuickCardHTML).join('');
     const emptyBox = `<div class="quick-empty"><p>${all.length ? '没有匹配的快捷回复。' : '还没有快捷回复。点击下方新增，或一键导入 6 条常用外贸模板（之后可自由修改）。'}</p>${all.length ? '' : fidButton('一键导入 6 条常用外贸模板', 'aiQuickImportStarter', 'Sparkles', 'blue')}</div>`;
     fidDialog('快捷回复', `<div class="modal-body quick-modal">
       <div class="quick-toolbar">
         <input type="search" class="fid-input" id="ai-quick-search" placeholder="搜索标题、分类或话术…" value="${esc(query)}">
         ${fidButton('新增', 'aiQuickAdd', 'Plus', 'blue')}
-        ${all.length ? '' : fidButton('导入常用模板', 'aiQuickImportStarter', 'Sparkles')}
+        ${(data.quickReplies || []).length ? '' : fidButton('导入常用模板', 'aiQuickImportStarter', 'Sparkles')}
       </div>
-      <p class="fid-field-help">点击任意一条即可填入消息框并自动译为客户语言；在消息框输入 <code>/</code> 也可快速调出。</p>
+      <p class="fid-field-help">点击任意一条即可填入消息框并自动译为客户语言；团队公共话术可直接使用或一键复制为个人话术微调。</p>
       <div class="quick-list" id="ai-quick-list">${cards || emptyBox}</div>
     </div>`, fidButton('关 闭', 'close'), true);
     $('#ai-quick-search')?.focus();
@@ -1080,6 +1103,16 @@
     quickAll: () => { aiSlashClose(); aiQuickDialog(); },
     aiQuickAdd: () => { aiSlashClose(); aiQuickEdit(''); },
     aiQuickEdit: id => aiQuickEdit(id),
+    aiQuickCopy: id => {
+      const src = aiSharedQuick().find(q => q.id === id);
+      if (!src) return;
+      data.quickReplies ||= [];
+      const copy = { id: nextId('qr'), title: String(src.title || '').slice(0, 30), scope: String(src.scope || '常用').slice(0, 16), zh: String(src.zh || '').slice(0, 600), owner: ui.persona };
+      data.quickReplies.unshift(copy);
+      persist();
+      aiQuickEdit(copy.id);
+      toast('已复制为个人话术，可自由修改口吻。');
+    },
     aiQuickDelete: id => {
       data.quickReplies = (data.quickReplies || []).filter(q => q.id !== id);
       persist();
@@ -1110,7 +1143,7 @@
       const list = aiVisibleQuick().filter(item => !q || `${item.title} ${item.scope || ''} ${item.zh || ''}`.toLowerCase().includes(q));
       const host = $('#ai-quick-list');
       if (host) {
-        host.innerHTML = list.map(item => `<div class="quick-card-row"><button type="button" class="quick-card" data-action="quick" data-id="${esc(item.id)}"><strong>${esc(item.title)}<small>${esc(item.scope || '常用')}</small></strong><p>${esc(item.zh)}</p></button><div class="quick-card-ops">${fidIcon('编辑快捷回复', 'aiQuickEdit', 'SquarePen', item.id)}${fidIcon('删除快捷回复', 'aiQuickDelete', 'Trash2', item.id, 'fid-danger')}</div></div>`).join('') || '<div class="quick-empty"><p>没有匹配的快捷回复。</p></div>';
+        host.innerHTML = list.map(aiQuickCardHTML).join('') || '<div class="quick-empty"><p>没有匹配的快捷回复。</p></div>';
         paintIcons(host);
       }
     }

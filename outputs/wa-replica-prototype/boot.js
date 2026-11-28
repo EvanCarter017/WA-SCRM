@@ -86,15 +86,21 @@
       $('.skip-link').hidden = true;
       return window.WA_MASTER(user);
     }
-    let loaded;
+    let loaded, sharedRes;
     try {
-      loaded = await request('/api/data');
+      [loaded, sharedRes] = await Promise.all([
+        request('/api/data'),
+        request('/api/site/shared').catch(() => ({ status: 0, body: {} })),
+      ]);
     } catch {
       return show('无法连接服务器', '请稍后刷新重试。');
     }
     if (loaded.status === 403) return show('无法进入这个子站', '当前账号不属于这个子站，请联系管理员。', null, { leave: true });
     if (loaded.status !== 200) return show('无法读取数据', '请稍后刷新重试。', null, { leave: true });
-    return start(user, site, loaded.body);
+    const shared = sharedRes?.status === 200 && sharedRes.body && typeof sharedRes.body === 'object'
+      ? { version: sharedRes.body.version || 0, priceList: sharedRes.body.priceList || null, quickReplies: Array.isArray(sharedRes.body.quickReplies) ? sharedRes.body.quickReplies : [], tagGroups: Array.isArray(sharedRes.body.tagGroups) ? sharedRes.body.tagGroups : [] }
+      : { version: 0, priceList: null, quickReplies: [], tagGroups: [] };
+    return start(user, site, loaded.body, shared);
   }
 
   // One [key, value] per saved part: a whole top-level field, or one entry of a split map / ID-keyed list.
@@ -117,7 +123,7 @@
   // the WhatsApp feed last — a page that is closed halfway reads the feed again from the position that was saved.
   const order = key => (key === 'waCursor' ? 2 : key.includes('/') ? 1 : 0);
 
-  function start(user, site, { version, data }) {
+  function start(user, site, { version, data }, shared = { version: 0, priceList: null, quickReplies: [], tagGroups: [] }) {
     // What the server holds, as text per key; a save sends what differs from it.
     const synced = new Map(parts(data).map(([key, value]) => [key, JSON.stringify(value)]));
     for (const [field, empty] of Object.entries({ version: 1, members: [], accounts: [], tagGroups: [], tags: [], customers: [], messages: {}, activities: {}, tasks: [], quickReplies: [] })) data[field] ??= empty;
@@ -290,7 +296,23 @@
     // halt stops this page with a notice; the app uses it when another page takes over the sub-site. halted tells
     // whether the page was stopped: from then on the app draws nothing behind the notice and reads no more of the
     // WhatsApp feed, since nothing done on a stopped page could be saved (plan 072).
+    async function refreshShared() {
+      try {
+        const res = await request('/api/site/shared');
+        if (res.status === 200 && res.body && typeof res.body === 'object') {
+          Object.assign(shared, {
+            version: res.body.version || 0,
+            priceList: res.body.priceList || null,
+            quickReplies: Array.isArray(res.body.quickReplies) ? res.body.quickReplies : [],
+            tagGroups: Array.isArray(res.body.tagGroups) ? res.body.tagGroups : [],
+          });
+        }
+      } catch {}
+      return shared;
+    }
     window.WA_SITE = { user, site, data, save, idle, signOut, halt: stop, halted: () => stopped, purge };
+    window.WA_SITE.shared = shared;
+    window.WA_SITE.refreshShared = refreshShared;
     $('#subsite-login').hidden = true;
     $('#app-shell').hidden = false;
     $('.skip-link').hidden = false;
