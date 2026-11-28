@@ -803,6 +803,20 @@
   // A green dot in every row of the list read as "this customer is online", which WhatsApp does not tell this
   // number. The dot is about the employee's number: it is drawn only when that number is not connected.
   const lcNumberDot = a => (a?.state === 'online' ? '' : `<span class="state-dot ${a?.state === 'pending' ? 'offline' : 'warning'}"></span>`);
+  // Whether this customer's latest message came from the customer and has not been replied to yet.
+  function lcAwaitingReply(c) {
+    if (!c || lcIsClosed(c)) return false;
+    const list = data.messages[c.id];
+    if (Array.isArray(list)) return list.length > 0 && list.at(-1)?.side === 'in';
+    return Boolean(c.preview && c.preview !== '新建客户档案');
+  }
+  function lcWaitBadgeHTML(c) {
+    if (!lcAwaitingReply(c) || !c.lastAt) return '';
+    const mins = Math.max(0, Math.floor((Date.now() - c.lastAt) / 60000));
+    const label = mins < 1 ? '待回' : mins < 60 ? `等 ${mins}m` : mins < 1440 ? `等 ${Math.floor(mins / 60)}h` : `等 ${Math.floor(mins / 1440)}d`;
+    const tone = mins >= 240 ? 'is-urgent' : mins >= 30 ? 'is-warn' : '';
+    return `<span class="lc-wait-pill ${tone}" title="客户发来最后一条消息后已等待时间">${label}</span>`;
+  }
   conversationRows = function() {
     return filteredConversations().map(c => {
       const a = account(c.account);
@@ -813,7 +827,7 @@
           <span class="conversation-line"><strong>${esc(c.name)}${lcTier(c) ? ' ' + lcTierBadge(c) : ''}</strong><time>${esc(openwaLastLabel(c))}</time>${c.pinned ? `<span class="conversation-pin" title="已置顶">${icon('Pin')}</span>` : ''}</span>
           <span class="conversation-preview"><span>${esc(c.preview)}</span>${c.unread ? `<span class="unread">${c.unread}</span>` : ''}</span>
           <span class="conversation-account">
-            <span>${lcNumberDot(a)}${esc(ui.account === 'all' ? a?.name : aiLanguageLabel(c))}</span>
+            <span>${lcNumberDot(a)}${esc(ui.account === 'all' ? a?.name : aiLanguageLabel(c))}</span>${lcWaitBadgeHTML(c)}
           </span>
           ${lcConversationTags(c)}
         </span>
@@ -821,14 +835,16 @@
     }).join('') || empty('没有匹配会话', '切换筛选，或清空搜索后再试。');
   };
 
-  // ---- pinning chats (plan 061) ----
-  // A right-click on a chat in the list (or the menu key while the chat has the focus) opens a small menu with
-  // 置顶 or 取消置顶. A pinned chat stays at the top of the list, whatever the filter or the search, and is
-  // marked with a pin; pinned chats keep the order of their last message among themselves. The pin is kept with
-  // the customer (pinned: true) in this workspace only: WhatsApp on the phone is not changed.
+  // ---- pinning chats (plan 061) & accurate "待我回复" filtering ----
   const lcFilteredConversations = filteredConversations;
   filteredConversations = function() {
-    const list = lcFilteredConversations();
+    let list;
+    if (ui.conversationFilter === 'reply') {
+      const prev = ui.conversationFilter;
+      ui.conversationFilter = 'all';
+      list = lcFilteredConversations().filter(lcAwaitingReply);
+      ui.conversationFilter = prev;
+    } else list = lcFilteredConversations();
     return [...list.filter(c => c.pinned), ...list.filter(c => !c.pinned)];
   };
   const lcChatMenuClose = () => document.querySelector('.chat-menu')?.remove();
@@ -1015,7 +1031,7 @@
       `${fidFormRow('客户称呼', `<input class="fid-input" style="width:100%" name="name" required maxlength="50" placeholder="客户姓名或备注称呼">`, '', true)}
        ${fidFormRow('WhatsApp号', `<input class="fid-input" style="width:100%" name="phone" required placeholder="含国家区号，如 +1 (512) 555-0192">`, '', true)}
        ${fidFormRow('归属接待号', `<select class="fid-select" style="width:100%" name="account">${accounts.map(a => option(a.id, a.name, accounts[0].id)).join('')}</select>`)}
-       ${fidFormRow('沟通语言', `<select class="fid-select" style="width:100%" name="language">${fidOption([['', '未选择'], ...AI_CUSTOMER_LANGUAGES.map(language => [language, language])], '')}</select>`)}
+       ${fidFormRow('沟通语言', `<select class="fid-select" style="width:100%" name="language">${fidOption([...AI_CUSTOMER_LANGUAGES.map(language => [language, language]), ['none', '不翻译（发原文）']], '英语')}</select>`)}
        ${fidFormRow('国家地区', `<select class="fid-select" style="width:100%" name="country">${fidOption([['US', '美国'], ['PR', '波多黎各'], ['OTHER', '其他地区']], 'US')}</select>`)}
        ${fidFormRow('来源渠道', `<select class="fid-select" style="width:100%" name="source">${fidOption(['Facebook 广告', 'Instagram 广告', '客户转介绍', '网站咨询', '手动添加'], 'Facebook 广告')}</select>`)}
        ${fidFormRow('初步需求', `<input class="fid-input" style="width:100%" name="demand" placeholder="记录客户首句来意或咨询重点">`)}`,
@@ -1174,6 +1190,19 @@
     followup: id => openFollowup(id),
     newTask: () => openFollowup(),
     addCustomer: openLifecycleCustomerForm,
+    fidClearAllUnread: () => {
+      const list = myCustomers().filter(c => (ui.account === 'all' || c.account === ui.account) && c.unread > 0);
+      if (!list.length) return;
+      const before = list.map(c => [c, c.unread]);
+      for (const c of list) c.unread = 0;
+      persist();
+      render();
+      toast(`已清空 ${list.length} 个会话的本地未读（不影响手机 WhatsApp）。`, () => {
+        for (const [c, n] of before) c.unread = n;
+        persist();
+        render();
+      });
+    },
     profile: (id, btn) => openProfile(id, btn?.dataset?.tab || ''),
     profileNote: id => openProfile(id, 'notes'),
     star: id => {

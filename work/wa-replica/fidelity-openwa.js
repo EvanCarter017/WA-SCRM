@@ -411,7 +411,11 @@
     const scope = myAccounts();
     const c = fid.chatOpen ? selectedCustomer() : null;
     const a = openwaVisibleAccount(ui.account);
-    const hasChat = myCustomers().some(c => ui.account === 'all' || c.account === ui.account);
+    const scopedChats = myCustomers().filter(c => ui.account === 'all' || c.account === ui.account);
+    const hasChat = scopedChats.length > 0;
+    const replyCount = scopedChats.filter(lcAwaitingReply).length;
+    const unreadChats = scopedChats.filter(c => c.unread > 0).length;
+    const filterPills = hasChat ? `<div class="fid-wa-filters" role="group" aria-label="会话筛选">${[['all', '全部', 0], ['reply', '待我回复', replyCount], ['unread', '未读', unreadChats], ['star', '星标', 0]].map(([id, label, count]) => `<button type="button" class="fid-wa-filter-chip${ui.conversationFilter === id ? ' active' : ''}" data-action="conversationFilter" data-id="${id}" aria-pressed="${ui.conversationFilter === id}">${label}${count ? `<b>${count}</b>` : ''}</button>`).join('')}${unreadChats ? `<button type="button" class="fid-wa-clear-unread" data-action="fidClearAllUnread" title="清空当前列表的本地未读红点（不影响手机端）">清未读</button>` : ''}</div>` : '';
     const blank = scope.length
       ? (hasChat ? '选择左侧的会话开始聊天' : '这个号码还没有会话') : '扫码绑定后开始聊天';
     const rows = hasChat ? conversationRows() : (scope.length ? '<div class="fid-wa-empty">还没有会话</div>'
@@ -424,8 +428,8 @@
             ${scope.map(a=>option(a.id,a.name+(a.state==='online'?'':' · '+openwaState(a)),ui.account)).join('')}
           </select>
           <input class="fid-input fid-wa-search" id="conversation-search" aria-label="搜索会话" placeholder="搜索号码或名字" value="${esc(ui.query)}" ${hasChat?'':'disabled'}>
-          ${ui.conversationFilter!=='all'?`<div class="fid-wa-active-filter"><span>${esc(fidConversationFilters[ui.conversationFilter])}会话</span>${fidIcon('清除会话筛选','fidClearChatFilter','X')}</div>`:''}
-          <div class="fid-wa-conversation-actions">${fidButton('新建会话','addCustomer','SquarePen','',scope.length?'':'disabled')}${fidButton('模板','quickAll','FileText','',hasChat?'':'disabled')}</div>
+          ${filterPills}
+          <div class="fid-wa-conversation-actions">${fidButton('新建会话','addCustomer','SquarePen','',scope.length?'':'disabled')}${fidButton('模板','quickAll','FileText','',scope.length?'':'disabled')}</div>
           ${!hasChat&&a&&a.state!=='online'?`<div class="openwa-empty-action">${fidButton(a.state==='reconnect'?'重新连接':'扫码绑定','connect','RefreshCw','tint',fidActionID(a.id))}</div>`:''}
         </div><div class="conversation-list" id="conversation-list">${rows}</div></section>
         ${c?chatHTML(c):`<section class="chat-pane fid-chat-blank"><div>${icon('MessageCircle')}<span>${blank}</span><small>客户给你的号码发消息后，会话会显示在这里</small></div></section>`}
@@ -652,7 +656,7 @@
   function openwaNewCustomer(a, e) {
     const name = e.name || (e.phone ? '+' + e.phone : 'WhatsApp 客户'), nowIso = new Date().toISOString();
     const c = { id: nextId('c'), name, initials: initial(name), color: 'blue', phone: e.phone ? '+' + e.phone : '', waChat: e.chat,
-      country: a.country || '', city: '', timezone: '', language: '', owner: a.owner || ui.persona, account: a.id, tags: [], engagement: 'open',
+      country: a.country || '', city: '', timezone: '', language: '英语', owner: a.owner || ui.persona, account: a.id, tags: [], engagement: 'open',
       source: '未知来源', campaign: '', ad: '', unread: 0, star: false, last: '', preview: '', translation: '', followup: null, notes: '',
       contactRefs: [{ account: a.id, owner: a.owner || ui.persona }], createdAt: nowIso, updatedAt: nowIso, clientType: '新增线索-实时', reactivatedCount: 0 };
     // The engagement module notes the first message in the customer's history on the next render. Not for what
@@ -791,7 +795,8 @@
       const before = c ? c.phone + '|' + c.unread : '';
       c ||= openwaNewCustomer(a, { ...e, history: true });
       if (!c.phone && e.phone) c.phone = '+' + e.phone;
-      c.unread = Math.max(Number(c.unread) || 0, e.unread);
+      const lastMsg = (data.messages[c.id] || []).at(-1);
+      c.unread = e.unread === 0 && lastMsg?.side === 'out' ? 0 : Math.max(Number(c.unread) || 0, e.unread);
       return before !== c.phone + '|' + c.unread;
     }
     c ||= openwaNewCustomer(a, e);
@@ -828,6 +833,8 @@
       const closed = lcIsClosed(c);
       c.unread = (Number(c.unread) || 0) + 1;
       if (closed) lcLog(c.id, 'inbound', '已结束跟进的客户主动发来新消息（触发复联信号）');
+    } else if (e.fromMe && !e.history && (Number(c.unread) || 0) > 0) {
+      c.unread = 0;
     }
     if (!e.history && e.type === 'text' && e.text) aiTranslateInbound(c, message);
     return true;

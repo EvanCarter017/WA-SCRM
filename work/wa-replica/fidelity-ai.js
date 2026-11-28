@@ -5,7 +5,7 @@
   const AI_CAPABILITIES = [
     { id: 'translate.inbound', name: '会话消息翻译', description: '把会话里的消息译为所选的译文语言，显示在原文下方。每条消息只翻译一次，译文保存后不再重复翻译；打开会话时补译还没有译文的消息。' },
     { id: 'translate.outbound', name: '发送前翻译', description: '把你输入的回复和快捷回复译为客户的语言，发送前可预览。' },
-    { id: 'voice.transcribe', name: '语音转文字', description: '点击语音消息下方的「转文字」，把语音转成文字显示在语音下方；客户发来的语音还会译为所选的译文语言。' },
+    { id: 'voice.transcribe', name: '语音转文字', description: '打开会话时自动将最新语音转成文字并译为所选的译文语言；历史语音也可点击「转文字」手动转写。' },
     { id: 'reply.rewrite', name: '改写回复', description: '点击消息框上方的「改写」，按你的要求、以所选人设的身份和口吻改写输入的回复，并写成客户的语言；改写结果和它的意思显示在消息框上方，确认后再发送。' },
   ];
   // The provider answers run(capabilityId, input) with a Promise of { text } (a rewrite also with its preview): the
@@ -18,15 +18,16 @@
   const AI_CUSTOMER_LANGUAGES = ['英语', '西班牙语', '葡萄牙语', '法语', '德语', '意大利语', '荷兰语', '波兰语', '俄语', '土耳其语', '阿拉伯语', '印地语', '印尼语', '马来语', '越南语', '泰语', '菲律宾语', '日语', '韩语', '中文'];
   // A language name as the relay accepts it: letters of any script, spaces and a few separators.
   const AI_LANGUAGE_NAME = /^[\p{L}\p{M} ()·-]{1,40}$/u;
-  // The customer's language, or '' while none is chosen. Nothing presets it: a customer made from a WhatsApp
-  // chat has none until someone chooses one in the conversation. ('其他' is how older records say "none".)
-  // Function declarations, because the follow-up module, which comes first in the page, reads a language while
-  // it starts up.
+  // Default customer language is English (owner decision 2026-11-28); agents can switch any chat to another
+  // language or to 'none' (send original text without translation). Legacy '' / '其他' map to the default.
+  const AI_DEFAULT_LANGUAGE = '英语';
+  const AI_NO_LANGUAGE = 'none';
   function aiCustomerLanguage(c) {
-    return c?.language && c.language !== '其他' ? c.language : '';
+    if (!c || c.language === AI_NO_LANGUAGE) return '';
+    return c.language && c.language !== '其他' ? c.language : AI_DEFAULT_LANGUAGE;
   }
   function aiLanguageLabel(c) {
-    return aiCustomerLanguage(c) || '未选语言';
+    return aiCustomerLanguage(c) || '原文发送';
   }
   // Languages offered for the translation shown below incoming messages.
   const AI_READ_LANGUAGES = ['中文', 'English', 'Español', 'Português', 'Français', 'Deutsch', 'Русский', 'العربية', '日本語', '한국어', 'Tiếng Việt', 'Bahasa Indonesia'];
@@ -171,8 +172,11 @@
   let aiOnTheWay = 0, aiFailuresInARow = 0, aiPausedUntil = 0;
 
   // Whether a message has words to translate: not the note that stands for a picture or a file, not a
-  // withdrawn message, not a text without letters.
+  // withdrawn message, not a text without letters. A transcribed incoming voice note translates its transcript.
+  const aiVoiceText = m => ((m.type === 'voice' || m.type === 'audio') && m.transcript ? String(m.transcript).trim() : '');
   function aiTranslatable(message) {
+    const voice = aiVoiceText(message);
+    if (voice) return !message.revoked && message.side === 'in' && !aiGuardNeutral(voice);
     const text = String(message.text || '').trim();
     return Boolean(text) && !message.revoked && text !== openwaMediaText[message.type] && text !== '[消息]' && !aiGuardNeutral(text);
   }
@@ -192,12 +196,12 @@
   }
   function aiTranslateNext() {
     while (aiOnTheWay < AI_TRANSLATE_AT_ONCE && aiWaiting.length) {
-      const [c, message] = aiWaiting.shift(), text = message.text, language = aiSettings().readLanguage;
+      const [c, message] = aiWaiting.shift(), voice = aiVoiceText(message), text = voice || message.text, language = aiSettings().readLanguage;
       aiOnTheWay += 1;
       aiRun('translate.inbound', { text, to: language }, { customerId: c.id }).then(result => {
         aiOnTheWay -= 1;
         aiAsked.delete(message.id);
-        if (result.ok && !message.revoked && message.text === text) {
+        if (result.ok && !message.revoked && (voice ? aiVoiceText(message) === text : message.text === text)) {
           aiFailuresInARow = 0;
           message.translatedTo = language;
           if (result.text.trim() === text.trim()) delete message.translated;
@@ -571,19 +575,25 @@
     if (aiRuntime.provider !== 'server' || data.ai?.enabled?.['reply.rewrite'] === false) return '';
     return `<button type="button" class="composer-chip" data-ai-rewrite aria-label="改写回复" title="按你的要求和人设改写输入的回复">${icon('Sparkles')}<span>改写</span></button>`;
   }
-  // The dialog of the chip: the persona, which starts on the chat's own, and the instruction.
+  // The dialog of the chip: the persona, which starts on the chat's own, three quick instruction chips, and the instruction.
+  const AI_REWRITE_CHIPS = [
+    ['更地道礼貌', '改写得更地道、自然礼貌，保持原意不变'],
+    ['简短催单', '改写得更简短友好，温和提醒客户确认下单'],
+    ['售后安抚', '语气更真诚体贴，先安抚客户情绪并清晰说明处理方案'],
+  ];
   function aiRewriteOpen() {
     const c = selectedCustomer(), box = $('#composer-text'), text = box ? box.value.trim() : '';
     if (!c) return;
     if (aiRuntime.provider !== 'server') return toast('没有可用的 AI 服务，无法改写。');
-    if (!aiCustomerLanguage(c)) return toast('请先在上方选择客户语言。');
+    if (!aiCustomerLanguage(c)) return toast('当前会话已设为发原文，请先在上方选择目标语言。');
     if (!text) return toast('请先在消息框输入要改写的回复。');
     if (aiDraftPending.has(c.id)) return toast('正在处理上一个请求，请稍候。');
     const settings = aiSettings(), chosen = aiChatPersona(c)?.id || 'none';
     const personas = settings.personas.map(persona => option(persona.id, persona.id === settings.defaultPersona ? `${persona.name}（默认）` : persona.name, chosen)).join('');
+    const chips = AI_REWRITE_CHIPS.map(([label, prompt]) => `<button type="button" class="ai-rewrite-chip" data-ai-rewrite-chip="${esc(prompt)}">${esc(label)}</button>`).join('');
     fidForm('改写回复', 'ai-rewrite', `<input type="hidden" name="customer" value="${esc(c.id)}">
       ${fidFormRow('人设', `<select class="fid-select" id="ai-rewrite-persona" name="persona" style="width:100%">${personas}${option('none', '不使用人设', chosen)}</select><span class="fid-field-help">${settings.personas.length ? '按所选人设的身份和口吻来写；这个会话会记住你的选择。' : '还没有人设，可在「AI 能力」页面添加。'}</span>`, 'ai-rewrite-persona')}
-      ${fidFormRow('改写要求', `<input class="fid-input" style="width:100%" id="ai-rewrite-instruction" name="instruction" maxlength="${AI_INSTRUCTION_MAX}" placeholder="例如：更热情一点、更简短、语气更正式">`, 'ai-rewrite-instruction', true)}
+      ${fidFormRow('改写要求', `<div class="ai-rewrite-chips" role="group" aria-label="快捷改写指令">${chips}</div><input class="fid-input" style="width:100%" id="ai-rewrite-instruction" name="instruction" maxlength="${AI_INSTRUCTION_MAX}" placeholder="点选上方常用指令，或自行输入：例如更热情一点、更简短">`, 'ai-rewrite-instruction', true)}
       <p class="fid-field-help">改写结果会写成${esc(aiCustomerLanguage(c))}，连同它的意思显示在消息框上方，确认后再发送；消息框里输入的内容保持不变。</p>`, '改 写');
   }
   fidForms['ai-rewrite-form'] = (f, v) => {
@@ -622,10 +632,10 @@
   // Above the message box a rewrite shows as such, with what it means below it.
   const aiBasePreview = previewHTML;
   previewHTML = function(c) {
-    const d = draft(c), html = aiBasePreview(c);
+    const d = draft(c), html = aiBasePreview(c), lang = aiCustomerLanguage(c);
     if (!d.translated || d.rewritten !== d.translated) return html;
-    return html.replace(`<small>发送前预览 · ${esc(c.language)}译文</small>${esc(d.translated)}</div>`,
-      () => `<small>改写后 · ${esc(c.language)}</small>${esc(d.translated)}${d.meaning ? `<span class="ai-rewrite-meaning"><b>意思</b>${esc(d.meaning)}</span>` : ''}</div>`);
+    return html.replace(`<small>发送前预览 · ${esc(lang)}译文</small>${esc(d.translated)}</div>`,
+      () => `<small>改写后 · ${esc(lang)}</small>${esc(d.translated)}${d.meaning ? `<span class="ai-rewrite-meaning"><b>意思</b>${esc(d.meaning)}</span>` : ''}</div>`);
   };
 
   // The personas on the AI page: a table that names the default, and the dialog that adds or edits one. The first
@@ -736,24 +746,30 @@
   }
 
   // ---- the customer's language ----
-  // The choice in the strip above a conversation: none, one of the listed languages, or any other by name.
+  // The choice in the toolbar of a conversation: defaults to English, switchable to any listed language, custom, or no translation.
   function aiLanguagePicker(c) {
     const current = aiCustomerLanguage(c);
     const listed = !current || AI_CUSTOMER_LANGUAGES.includes(current) ? AI_CUSTOMER_LANGUAGES : [current, ...AI_CUSTOMER_LANGUAGES];
-    return `<label class="ai-language-pick" title="客户语言">${icon('Languages')}<span class="sr-only">客户语言</span><select class="fid-select" data-ai-language="${esc(c.id)}" aria-label="客户语言">${option('', '客户语言：未选', current)}${listed.map(language => option(language, language, current)).join('')}${option('__other', '其他语言…', current)}</select></label>${aiShortcutGear()}`;
+    return `<label class="ai-language-pick" title="客户语言（默认英语，可随时切换）">${icon('Languages')}<span class="sr-only">客户语言</span><select class="fid-select" data-ai-language="${esc(c.id)}" aria-label="客户语言">${listed.map(language => option(language, language, current)).join('')}${option(AI_NO_LANGUAGE, '不翻译（发原文）', current ? '' : AI_NO_LANGUAGE)}${option('__other', '其他语言…', '')}</select></label>${aiShortcutGear()}`;
   }
-  // Sets the customer's language ('' for none). A translation made for another language no longer fits the
-  // draft, so the draft goes back to what was typed.
+  // Sets the customer's language ('none' for explicit opt-out). A translation made for another language no longer
+  // fits the draft, so the draft goes back to what was typed.
   function aiSetLanguage(c, language) {
-    if (aiCustomerLanguage(c) === language) return;
-    c.language = language;
+    const next = !language || language === AI_NO_LANGUAGE ? AI_NO_LANGUAGE : language;
+    const effective = next === AI_NO_LANGUAGE ? '' : next;
+    if (aiCustomerLanguage(c) === effective && c.language === next) return;
+    c.language = next;
     const d = ui.drafts[c.id];
-    if (d) Object.assign(d, { translated: '', source: '' });
+    if (d) {
+      Object.assign(d, { translated: '', source: '' });
+      delete d.rewritten;
+      delete d.meaning;
+    }
     aiDraftPending.delete(c.id);
-    lcLog(c.id, 'profile', language ? `客户语言设为${language}` : '取消客户语言');
+    lcLog(c.id, 'profile', effective ? `客户语言设为${effective}` : '客户语言设为不翻译（发原文）');
     persist();
     render();
-    toast(language ? `客户语言已设为${language}，回复会先译为${language}。` : '已取消客户语言，回复按原文发送。');
+    toast(effective ? `客户语言已设为${effective}，回复会先译为${effective}。` : '已设为不翻译，回复将按原文直接发送。');
   }
   fidForms['ai-language-form'] = (f, v) => {
     const c = customer(v('customer')), language = v('language').replace(/\s+/g, ' ').trim();
@@ -805,9 +821,13 @@
     toast(`${capability.name}已${on ? '启用' : '停用'}。`);
   });
 
-  // ---- voice notes into text ----
-  // Messages whose words are being asked for right now.
+  // ---- voice notes into text (auto-transcribe latest voice notes on open + manual click) ----
+  // Messages whose words are being asked for right now, failed ids not auto-retried, and sequential auto-queue.
+  const AI_VOICE_AUTO_LIMIT = 5;
   const aiTranscribing = new Set();
+  const aiVoiceFailed = new Set();
+  const aiVoiceQueue = [];
+  let aiVoiceBusy = false;
   // Under a voice note or sound file: its words once they are known, otherwise a button that asks for them.
   // c is the customer, or a record of the chat archive, which only shows words that were known when it was made.
   function aiTranscriptHTML(c, m) {
@@ -831,48 +851,237 @@
     if (atBottom) openwaShowEnd();
     else box.scrollTop = box.scrollHeight - fromEnd;
   }
-  // Turns a voice note of the open conversation into text and keeps the text on the message. The words of a
-  // voice note the customer sent are then translated like an incoming text.
-  function aiTranscribe(messageId) {
-    const c = selectedCustomer(), message = c && (data.messages[c.id] || []).find(m => m.id === messageId);
-    if (!message || !message.wa || !c.waChat || aiTranscribing.has(messageId)) return;
-    aiTranscribing.add(messageId);
+  // Turns one voice note into text and keeps the text on the message. Incoming voice transcripts are translated
+  // into the reading language right away.
+  function aiTranscribeMessage(c, message, { silent = false } = {}) {
+    if (!c || !message || !message.wa || !c.waChat || message.revoked || aiTranscribing.has(message.id)) return Promise.resolve(false);
+    aiTranscribing.add(message.id);
     aiRedraw(c);
-    aiRun('voice.transcribe', { account: c.account, chat: c.waChat, id: message.wa }, { customerId: c.id }).then(result => {
-      aiTranscribing.delete(messageId);
-      if (result.ok) {
+    return aiRun('voice.transcribe', { account: c.account, chat: c.waChat, id: message.wa }, { customerId: c.id }).then(result => {
+      aiTranscribing.delete(message.id);
+      if (result.ok && !message.revoked) {
+        aiVoiceFailed.delete(message.id);
         message.transcript = result.text;
         persist();
-      } else if (!result.skipped) toast('这条语音未能转成文字，请稍后再试。');
+      } else {
+        aiVoiceFailed.add(message.id);
+        if (!silent && !result.skipped) toast('这条语音未能转成文字，请稍后再试。');
+      }
       aiRedraw(c);
-      if (!result.ok || message.side !== 'in') return;
-      aiRun('translate.inbound', { text: result.text, to: aiSettings().readLanguage }, { customerId: c.id }).then(translated => {
-        if (!translated.ok || translated.text.trim() === result.text.trim()) return;
-        message.translated = translated.text;
+      if (!result.ok || message.revoked || message.side !== 'in') return result.ok;
+      const readLang = aiSettings().readLanguage;
+      return aiRun('translate.inbound', { text: result.text, to: aiSettings().readLanguage }, { customerId: c.id }).then(translated => {
+        if (!translated.ok || message.revoked) return true;
+        message.translatedTo = readLang;
+        if (translated.text.trim() !== result.text.trim()) message.translated = translated.text;
         persist();
         aiRedraw(c);
+        return true;
       });
     });
   }
+  function aiTranscribe(messageId) {
+    const c = selectedCustomer(), message = c && (data.messages[c.id] || []).find(m => m.id === messageId);
+    if (!message) return;
+    aiVoiceFailed.delete(messageId);
+    aiTranscribeMessage(c, message, { silent: false });
+  }
+  function aiVoicePump() {
+    if (aiVoiceBusy || !aiVoiceQueue.length) return;
+    const [c, message] = aiVoiceQueue.shift();
+    if (!message || message.transcript || message.revoked || aiTranscribing.has(message.id) || aiVoiceFailed.has(message.id)) return aiVoicePump();
+    aiVoiceBusy = true;
+    aiTranscribeMessage(c, message, { silent: true }).finally(() => {
+      aiVoiceBusy = false;
+      aiVoicePump();
+    });
+  }
+  function aiAutoTranscribeConversation(c) {
+    if (!c?.waChat || !aiSettings().enabled['voice.transcribe'] || !aiRuntime.provider || !aiRuntime.status?.voice?.configured) return;
+    const queued = new Set(aiVoiceQueue.map(([, m]) => m.id));
+    const list = (data.messages[c.id] || []).filter(m => (m.type === 'voice' || m.type === 'audio') && m.wa && !m.transcript && !m.revoked && !aiTranscribing.has(m.id) && !aiVoiceFailed.has(m.id) && !queued.has(m.id));
+    for (const m of list.slice(-AI_VOICE_AUTO_LIMIT).reverse()) aiVoiceQueue.push([c, m]);
+    aiVoicePump();
+  }
+
+  // ---- quick replies: CRUD, opt-in starter templates, and inline "/" trigger ----
+  const AI_STARTER_QUICK = [
+    { title: '初次问候', scope: '开场', zh: '您好！感谢联系我们，请问您对哪款产品感兴趣，大约需要多少数量？' },
+    { title: '确认规格与数量', scope: '询盘', zh: '好的，请问您需要的具体型号、规格以及预计采购数量是多少？我马上为您核算报价。' },
+    { title: '确认收货地址算运费', scope: '报价', zh: '方便提供您的收货国家、城市和邮编吗？我一起帮您核算产品报价和最快运费。' },
+    { title: '报价后礼貌跟进', scope: '跟进', zh: '您好，请问之前发给您的报价和产品详情您看过了吗？如有任何疑问或需要调整方案，随时告诉我。' },
+    { title: '发货与单号说明', scope: '履约', zh: '您的订单已经安排处理，发货后我会第一时间把物流单号和照片发给您，请放心。' },
+    { title: '售后安抚处理', scope: '售后', zh: '非常抱歉给您带来不便！请把具体情况和照片发给我，我立刻为您核实并尽快给出妥善解决方案。' },
+  ];
+  const aiVisibleQuick = () => (data.quickReplies || []).filter(q => !q.owner || q.owner === ui.persona || manager());
+  let aiSlashActive = 0, aiSlashDismissed = false;
+  function aiSlashClose() {
+    $('#ai-slash-menu')?.remove();
+    aiSlashActive = 0;
+  }
+  function aiSlashUpdate() {
+    const box = $('#composer-text'), composer = box?.closest('.composer');
+    if (!box || !composer || ui.view !== 'inbox') return aiSlashClose();
+    const val = box.value;
+    if (!val.startsWith('/') || val.includes('\n')) {
+      aiSlashDismissed = false;
+      return aiSlashClose();
+    }
+    if (aiSlashDismissed) return aiSlashClose();
+    const q = val.slice(1).trim().toLowerCase();
+    const list = aiVisibleQuick().filter(item => !q || `${item.title} ${item.scope || ''} ${item.zh || ''}`.toLowerCase().includes(q)).slice(0, 8);
+    aiSlashActive = Math.min(aiSlashActive, Math.max(0, list.length - 1));
+    let menu = $('#ai-slash-menu');
+    if (!menu) {
+      menu = document.createElement('div');
+      menu.id = 'ai-slash-menu';
+      menu.className = 'ai-slash-menu';
+      menu.setAttribute('role', 'listbox');
+      menu.setAttribute('aria-label', '快捷回复列表');
+      composer.append(menu);
+    }
+    if (list.length) {
+      menu.innerHTML = `<div class="ai-slash-head"><span>快捷回复（↑↓ 选择，Enter 插入，Esc 关闭）</span><button type="button" class="link" data-action="quickAll">管理</button></div>`
+        + list.map((item, idx) => `<button type="button" class="ai-slash-item${idx === aiSlashActive ? ' active' : ''}" role="option" aria-selected="${idx === aiSlashActive}" data-ai-slash-pick="${esc(item.id)}"><strong>${esc(item.title)}${item.scope ? `<small>${esc(item.scope)}</small>` : ''}</strong><span>${esc(item.zh)}</span></button>`).join('');
+    } else {
+      const hasAny = aiVisibleQuick().length > 0;
+      menu.innerHTML = `<div class="ai-slash-empty">${hasAny ? `没有匹配「${esc(q)}」的快捷回复` : '还没有快捷回复模板'}<div class="ai-slash-empty-actions">${fidButton('新增快捷回复', 'aiQuickAdd', 'Plus', 'slim blue')}${hasAny ? '' : fidButton('导入常用外贸模板', 'aiQuickImportStarter', 'Sparkles', 'slim')}</div></div>`;
+      paintIcons(menu);
+    }
+  }
+  function aiQuickDialog(query = '') {
+    const q = query.trim().toLowerCase();
+    const all = aiVisibleQuick();
+    const list = all.filter(item => !q || `${item.title} ${item.scope || ''} ${item.zh || ''}`.toLowerCase().includes(q));
+    const cards = list.map(item => `<div class="quick-card-row"><button type="button" class="quick-card" data-action="quick" data-id="${esc(item.id)}"><strong>${esc(item.title)}<small>${esc(item.scope || '常用')}</small></strong><p>${esc(item.zh)}</p></button><div class="quick-card-ops">${fidIcon('编辑快捷回复', 'aiQuickEdit', 'SquarePen', item.id)}${fidIcon('删除快捷回复', 'aiQuickDelete', 'Trash2', item.id, 'fid-danger')}</div></div>`).join('');
+    const emptyBox = `<div class="quick-empty"><p>${all.length ? '没有匹配的快捷回复。' : '还没有快捷回复。点击下方新增，或一键导入 6 条常用外贸模板（之后可自由修改）。'}</p>${all.length ? '' : fidButton('一键导入 6 条常用外贸模板', 'aiQuickImportStarter', 'Sparkles', 'blue')}</div>`;
+    fidDialog('快捷回复', `<div class="modal-body quick-modal">
+      <div class="quick-toolbar">
+        <input type="search" class="fid-input" id="ai-quick-search" placeholder="搜索标题、分类或话术…" value="${esc(query)}">
+        ${fidButton('新增', 'aiQuickAdd', 'Plus', 'blue')}
+        ${all.length ? '' : fidButton('导入常用模板', 'aiQuickImportStarter', 'Sparkles')}
+      </div>
+      <p class="fid-field-help">点击任意一条即可填入消息框并自动译为客户语言；在消息框输入 <code>/</code> 也可快速调出。</p>
+      <div class="quick-list" id="ai-quick-list">${cards || emptyBox}</div>
+    </div>`, fidButton('关 闭', 'close'), true);
+    $('#ai-quick-search')?.focus();
+  }
+  function aiQuickEdit(id = '') {
+    const item = (data.quickReplies || []).find(q => q.id === id);
+    fidForm(item ? '编辑快捷回复' : '新增快捷回复', 'ai-quick', `<input type="hidden" name="id" value="${esc(item?.id || '')}">
+      ${fidFormRow('标题', `<input class="fid-input" style="width:100%" name="title" required maxlength="30" placeholder="例如：确认规格与数量" value="${esc(item?.title || '')}">`, '', true)}
+      ${fidFormRow('分类', `<input class="fid-input" style="width:100%" name="scope" maxlength="16" placeholder="例如：开场 / 报价 / 跟进 / 售后" value="${esc(item?.scope || '常用')}">`)}
+      ${fidFormRow('话术内容', `<textarea class="fid-input" style="width:100%" name="zh" rows="4" required maxlength="600" placeholder="输入中文或原文话术，插入时会自动按客户语言翻译">${esc(item?.zh || '')}</textarea>`, '', true)}`, '保 存');
+  }
+  fidForms['ai-quick-form'] = (f, v) => {
+    const id = v('id'), title = v('title'), scope = v('scope') || '常用', zh = v('zh');
+    if (!title || !zh) return error('请填写标题和话术内容。');
+    data.quickReplies ||= [];
+    const existing = id ? data.quickReplies.find(q => q.id === id) : null;
+    if (existing) Object.assign(existing, { title: title.slice(0, 30), scope: scope.slice(0, 16), zh: zh.slice(0, 600) });
+    else data.quickReplies.unshift({ id: nextId('qr'), title: title.slice(0, 30), scope: scope.slice(0, 16), zh: zh.slice(0, 600), owner: ui.persona });
+    persist();
+    close();
+    aiQuickDialog();
+    toast(existing ? '快捷回复已更新。' : '快捷回复已添加。');
+  };
+  Object.assign(fidActions, {
+    quickAll: () => { aiSlashClose(); aiQuickDialog(); },
+    aiQuickAdd: () => { aiSlashClose(); aiQuickEdit(''); },
+    aiQuickEdit: id => aiQuickEdit(id),
+    aiQuickDelete: id => {
+      data.quickReplies = (data.quickReplies || []).filter(q => q.id !== id);
+      persist();
+      aiQuickDialog($('#ai-quick-search')?.value || '');
+      toast('已删除快捷回复。');
+    },
+    aiQuickImportStarter: () => {
+      data.quickReplies ||= [];
+      const titles = new Set(data.quickReplies.map(q => q.title));
+      let added = 0;
+      for (const tpl of AI_STARTER_QUICK) {
+        if (titles.has(tpl.title)) continue;
+        data.quickReplies.push({ id: nextId('qr'), ...tpl, owner: ui.persona });
+        added += 1;
+      }
+      persist();
+      aiSlashClose();
+      if ($('#dialog')?.open) aiQuickDialog($('#ai-quick-search')?.value || '');
+      else aiSlashUpdate();
+      toast(added ? `已导入 ${added} 条常用外贸模板，输入 / 即可快速使用。` : '常用模板已在列表中。');
+    },
+  });
+
+  document.addEventListener('input', event => {
+    if (event.target.id === 'composer-text') aiSlashUpdate();
+    if (event.target.id === 'ai-quick-search') {
+      const q = event.target.value.trim().toLowerCase();
+      const list = aiVisibleQuick().filter(item => !q || `${item.title} ${item.scope || ''} ${item.zh || ''}`.toLowerCase().includes(q));
+      const host = $('#ai-quick-list');
+      if (host) {
+        host.innerHTML = list.map(item => `<div class="quick-card-row"><button type="button" class="quick-card" data-action="quick" data-id="${esc(item.id)}"><strong>${esc(item.title)}<small>${esc(item.scope || '常用')}</small></strong><p>${esc(item.zh)}</p></button><div class="quick-card-ops">${fidIcon('编辑快捷回复', 'aiQuickEdit', 'SquarePen', item.id)}${fidIcon('删除快捷回复', 'aiQuickDelete', 'Trash2', item.id, 'fid-danger')}</div></div>`).join('') || '<div class="quick-empty"><p>没有匹配的快捷回复。</p></div>';
+        paintIcons(host);
+      }
+    }
+  });
+  document.addEventListener('keydown', event => {
+    const menu = $('#ai-slash-menu');
+    if (!menu || event.target.id !== 'composer-text') return;
+    const items = [...menu.querySelectorAll('[data-ai-slash-pick]')];
+    if (event.key === 'Escape') {
+      event.preventDefault();
+      event.stopPropagation();
+      aiSlashDismissed = true;
+      return aiSlashClose();
+    }
+    if (!items.length) return;
+    if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+      event.preventDefault();
+      event.stopPropagation();
+      aiSlashActive = (aiSlashActive + (event.key === 'ArrowDown' ? 1 : items.length - 1)) % items.length;
+      items.forEach((el, idx) => { el.classList.toggle('active', idx === aiSlashActive); el.setAttribute('aria-selected', String(idx === aiSlashActive)); });
+      items[aiSlashActive]?.scrollIntoView({ block: 'nearest' });
+    } else if ((event.key === 'Enter' && !event.shiftKey && !event.isComposing) || event.key === 'Tab') {
+      event.preventDefault();
+      event.stopPropagation();
+      const id = items[aiSlashActive]?.dataset.aiSlashPick;
+      aiSlashClose();
+      if (id) fillQuick(id);
+    }
+  }, true);
 
   document.addEventListener('click', event => {
     if (event.target.closest?.('[data-ai-guard]')) aiSetGuard(!aiGuardOn());
     if (event.target.closest?.('[data-ai-shortcut]')) aiShortcutOpen();
     if (event.target.closest?.('[data-ai-rewrite]')) aiRewriteOpen();
+    const chip = event.target.closest?.('[data-ai-rewrite-chip]');
+    if (chip) {
+      const input = $('#ai-rewrite-instruction');
+      if (input) {
+        input.value = chip.dataset.aiRewriteChip;
+        input.focus();
+      }
+    }
+    const pick = event.target.closest?.('[data-ai-slash-pick]');
+    if (pick) {
+      aiSlashClose();
+      fillQuick(pick.dataset.aiSlashPick);
+    } else if ($('#ai-slash-menu') && !event.target.closest?.('#ai-slash-menu, #composer-text')) {
+      aiSlashClose();
+    }
     if (event.target.closest?.('[data-ai-shortcut-default]')) aiShortcutShow(AI_SHORTCUT_DEFAULT);
     if (event.target.id === 'ai-shortcut-key') aiShortcutRecord(true);
     const ask = event.target.closest?.('[data-ai-transcribe]');
     if (ask) aiTranscribe(ask.dataset.aiTranscribe);
   });
 
-  // Every time the page is drawn with a conversation on screen, the messages of that conversation that carry no
-  // translation yet are put in the line. What is marked or already in the line is passed over, so a redraw
-  // costs nothing.
+  // Every time the page is drawn with a conversation on screen, untranslated messages and latest voice notes are queued.
   const aiDraw = render;
   render = function() {
     aiDraw();
     const box = $('#messages'), c = ui.view === 'inbox' && box ? customer(box.dataset.customer) : null;
     if (c) aiTranslateConversation(c);
+    if (c) aiAutoTranscribeConversation(c);
   };
 
   aiDetectRelay();
