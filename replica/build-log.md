@@ -869,3 +869,11 @@ WhatsApp 在 11 月下旬改动了网页版：未登录的浏览器会被转到�
 - **导航与报价精度**：修复首页「号码管理」跳转失效（改用 `#numbers` 路由）；收紧单价数字解析（区间价格不再拼成错误数字）、小额单价保留最多 6 位小数、按行金额求和消除 `Total` 舍入漂移、禁止旧表多币种直接相加；修复首行单列标题 CSV 的分隔符误判。
 - **聊天、翻译与主站并发防护**：修复输入时丢弃改写状态或卡在「翻译中…」、切语言后异步译文串写、`$&`/`$$` 替换注入及撤回消息残留媒体/转写；所有时间展示统一动态计算（跨午夜不再停留旧时刻）；修复登录/改密重复提交与模态框遮挡「刷新页面」；主管页加入请求序号防旧响应覆盖，并补全密码重置时的按钮防重与权限收紧（仅管理员可管理主管与管理员账号，新增 `site-admin.cjs user role`）。
 - **后端 SQLite、认证与升级安全**：为 `ai-translations.db`、`site-*.db`、`wa-*.db` 全部补齐 `PRAGMA busy_timeout = 5000`；`ai-relay.cjs` 修复省略 `[Message]` 或正文含 `[Preview]` 时的改写解析，不再因偶发锁库永久停用缓存；`site-auth.cjs` 限制密码上限、改用 LRU/过期驱逐替代 `failures.clear()`、修复并发失败计数竞态并为改密加入失败限流；`serve.cjs` 区分 400/404/500 并优雅响应 `SIGTERM`/`SIGINT` 关闭数据库使 WAL 落盘；`deploy/upgrade.sh` 升级子站前检查 OpenWA 存活并优雅停机，不再吞掉 `nginx -s reload` 失败。
+
+## P0-b 持久层分片、幂等保存与补拉防漏消息 · 2026-11-28
+
+消除数据增长后的保存瓶颈与消息漏收隐患：
+
+- **客户列表与归档按 ID 自动分片**：`site-data.cjs` 与 `fidelity-boot.js` 将 `customers` 与 `chatArchives` 自动拆分为 `customers/<id>`、`chatArchives/<id>` 独立行保存（读取时透明还原为数组，零停机兼容现有子站库），彻底消除每次修改 1 位客户都要整包重写 200+ KB 并撞破浏览器 `keepalive` 64 KB 上限的问题。
+- **UTF-8 字节分批、`saveId` 幂等与 413 退出不卡死**：改用准确 UTF-8 字节计算请求大小并在 `pagehide` 下严格限制在 60 KB 内；为 `PUT /api/data` 增加客户端 `saveId` 幂等重试，避免 200 响应在弱网/VPN 丢包后重发触发误报 `409`；`413` 不再无限重试阻塞退出登录；`purge('priceList')` 增加并发上传保护。
+- **Webhook 补拉防漏消息与语音转写保护**：`openwa-link.cjs` 不再因 Webhook 到来提前推高 `chat.stamp`，改为记录 `seen_message` 去重并在周期补拉时核对活跃会话历史，彻底恢复早于或同秒丢失的 Webhook 消息且零重复事件；历史媒体批量拉取回落（`mediaFetch`）写缓存时保留已有 `.json` 中的语音转写 `transcript`，不再覆盖清空已付费转写结果。

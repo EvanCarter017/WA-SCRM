@@ -169,20 +169,29 @@ test('data: saved by key with a version; a save based on an old version is refus
   assert.equal((await call('/api/data', { cookie })).json.data.customers.length, 1, 'a refused save changes nothing');
   assert.deepEqual((await put({ baseVersion: 1, set: { 'messages/c1': [{ id: 'm1', text: 'Hola' }, { id: 'm2', text: 'Gracias' }] }, remove: ['messages/c2', 'settings'] })).json, { version: 2 });
   assert.deepEqual((await call('/api/data', { cookie })).json.data, { customers: [{ id: 'c1', name: '张伟' }], messages: { c1: [{ id: 'm1', text: 'Hola' }, { id: 'm2', text: 'Gracias' }] } });
-  assert.deepEqual((await put({ baseVersion: 2, set: { 'customers/c9': {} } })).json, { error: 'key-conflict' }, 'a list cannot be saved in parts');
-  assert.deepEqual((await put({ baseVersion: 2, set: { messages: {} } })).json, { version: 3 }, 'a whole value replaces the parts');
+  // ID-keyed lists (customers) can be split per customer id and read back as an array; generic lists cannot
+  assert.deepEqual((await put({ baseVersion: 2, set: { 'customers/c9': { id: 'c9', name: '李四' } } })).json, { version: 3 });
+  assert.deepEqual((await call('/api/data', { cookie })).json.data.customers, [{ id: 'c1', name: '张伟' }, { id: 'c9', name: '李四' }]);
+  assert.deepEqual((await put({ baseVersion: 3, remove: ['customers/c9'] })).json, { version: 4 });
+  assert.deepEqual((await call('/api/data', { cookie })).json.data.customers, [{ id: 'c1', name: '张伟' }]);
+  assert.deepEqual((await put({ baseVersion: 4, set: { tags: [{ id: 't1' }] } })).json, { version: 5 });
+  assert.deepEqual((await put({ baseVersion: 5, set: { 'tags/t9': {} } })).json, { error: 'key-conflict' }, 'a generic list cannot be saved in parts');
+  // saveId makes retrying the exact same write idempotent when a 200 response dropped, while still rejecting true concurrent conflicts
+  assert.deepEqual((await put({ baseVersion: 5, saveId: 'save-idem-0001', set: { messages: {} } })).json, { version: 6 }, 'a whole value replaces the parts');
+  assert.deepEqual((await put({ baseVersion: 5, saveId: 'save-idem-0001', set: { messages: {} } })).json, { version: 6 }, 'retrying the same saveId replays version 6 instead of 409');
   assert.deepEqual((await call('/api/data', { cookie })).json.data.messages, {});
-  assert.deepEqual((await put({ baseVersion: 3, remove: ['messages'] })).json, { version: 4 });
+  assert.deepEqual((await put({ baseVersion: 6, remove: ['messages', 'tags'] })).json, { version: 7 });
+  assert.equal((await put({ baseVersion: 5, saveId: 'save-idem-0001', set: { messages: {} } })).status, 409, 'once another write moves version forward, the old saveId conflicts');
   assert.equal('messages' in (await call('/api/data', { cookie })).json.data, false);
   // a map that was saved whole is split when one of its parts is saved or removed
-  assert.deepEqual((await put({ baseVersion: 4, set: { activities: { c1: ['a'], c2: ['b'], c3: ['c'] } } })).json, { version: 5 });
-  assert.deepEqual((await put({ baseVersion: 5, set: { 'activities/c2': ['b', 'b2'] } })).json, { version: 6 });
-  assert.deepEqual((await put({ baseVersion: 6, remove: ['activities/c3'] })).json, { version: 7 });
+  assert.deepEqual((await put({ baseVersion: 7, set: { activities: { c1: ['a'], c2: ['b'], c3: ['c'] } } })).json, { version: 8 });
+  assert.deepEqual((await put({ baseVersion: 8, set: { 'activities/c2': ['b', 'b2'] } })).json, { version: 9 });
+  assert.deepEqual((await put({ baseVersion: 9, remove: ['activities/c3'] })).json, { version: 10 });
   assert.deepEqual((await call('/api/data', { cookie })).json.data.activities, { c1: ['a'], c2: ['b', 'b2'] });
-  assert.deepEqual((await put({ baseVersion: 7, set: { odd: { 'not a key': 1 } } })).json, { version: 8 });
-  assert.deepEqual((await put({ baseVersion: 8, set: { 'odd/x': 1 } })).json, { error: 'key-conflict' }, 'entry names that cannot be keys keep the field whole');
-  assert.deepEqual((await put({ baseVersion: 8, remove: ['odd', 'activities'] })).json, { version: 9 });
-  assert.deepEqual(site.data.lastSaves(2).map(save => [save.version, save.by, save.keys]), [[9, 'eli', 'odd activities'], [8, 'eli', 'odd']]);
+  assert.deepEqual((await put({ baseVersion: 10, set: { odd: { 'not a key': 1 } } })).json, { version: 11 });
+  assert.deepEqual((await put({ baseVersion: 11, set: { 'odd/x': 1 } })).json, { error: 'key-conflict' }, 'entry names that cannot be keys keep the field whole');
+  assert.deepEqual((await put({ baseVersion: 11, remove: ['odd', 'activities'] })).json, { version: 12 });
+  assert.deepEqual(site.data.lastSaves(2).map(save => [save.version, save.by, save.keys]), [[12, 'eli', 'odd activities'], [11, 'eli', 'odd']]);
 });
 
 test('data: the price list can be taken out for good — its rows, its name in the log of saves and what it left in the files; only the sub-site\'s employee may, and only for a field meant for it', async () => {

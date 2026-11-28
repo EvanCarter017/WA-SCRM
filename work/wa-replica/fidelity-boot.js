@@ -4,12 +4,17 @@
 (() => {
   'use strict';
   const $ = selector => document.querySelector(selector);
-  // Fields that are maps by customer id; each entry is saved on its own.
+  // Fields that are maps by customer id, and ID-keyed arrays (customers, chatArchives); each entry is saved on its own.
   const SPLIT = ['messages', 'activities'];
+  const SPLIT_LIST = ['customers', 'chatArchives'];
+  const PART_ID = /^[A-Za-z0-9_.-]{1,80}$/;
   const SAVE_DELAY = 400;
-  // One save request carries at most this many characters (one value that is larger goes alone); a larger change
-  // goes in several requests, one after another. Small enough for a proxy that allows 1 MB a request.
+  // One save request carries at most this many UTF-8 bytes (one value that is larger goes alone); a larger change
+  // goes in several requests, one after another. Keepalive saves stay under the browser's 64 KB cap.
   const SAVE_PART = 256 * 1024;
+  const SAVE_KEEPALIVE_MAX = 60 * 1024;
+  const utf8Bytes = text => new TextEncoder().encode(text).length;
+  const nextSaveId = () => (globalThis.crypto?.randomUUID ? crypto.randomUUID() : 's_' + Date.now().toString(36) + '_' + Math.random().toString(36).slice(2, 12));
   // A save that has had no answer after this long is given up and tried again (plan 067): a request that never
   // ends must not hold back every later save.
   const SAVE_TIMEOUT = 30000;
@@ -92,12 +97,19 @@
     return start(user, site, loaded.body);
   }
 
-  // One [key, value] per saved part: a whole top-level field, or one entry of a split field.
+  // One [key, value] per saved part: a whole top-level field, or one entry of a split map / ID-keyed list.
   function parts(data) {
     const list = [];
     for (const [field, value] of Object.entries(data)) {
-      if (SPLIT.includes(field) && value && typeof value === 'object' && !Array.isArray(value)) for (const [id, part] of Object.entries(value)) list.push([field + '/' + id, part]);
-      else list.push([field, value]);
+      if (SPLIT.includes(field) && value && typeof value === 'object' && !Array.isArray(value)) {
+        for (const [id, part] of Object.entries(value)) list.push([field + '/' + id, part]);
+      } else if (SPLIT_LIST.includes(field) && Array.isArray(value)) {
+        const seen = new Set();
+        const splittable = value.every(item => item && typeof item === 'object' && typeof item.id === 'string' && PART_ID.test(item.id) && !seen.has(item.id) && seen.add(item.id));
+        if (splittable) {
+          for (const item of value) list.push([field + '/' + item.id, item]);
+        } else list.push([field, value]);
+      } else list.push([field, value]);
     }
     return list;
   }
@@ -111,7 +123,7 @@
     for (const [field, empty] of Object.entries({ version: 1, members: [], accounts: [], tagGroups: [], tags: [], customers: [], messages: {}, activities: {}, tasks: [], quickReplies: [] })) data[field] ??= empty;
     if (!data.members.some(member => member.id === user.username)) data.members.push({ id: user.username, name: user.name, initial: [...user.name].at(-1) || '', role: 'agent', team: '', color: 'jade' });
 
-    let timer = 0, saving = false, pending = null, failures = 0, stopped = false;
+    let timer = 0, saving = false, pending = null, retryBatch = null, failures = 0, stopped = false, blocked = false;
     const note = text => {
       const toast = $('#toast');
       toast.textContent = text;
@@ -138,48 +150,76 @@
     async function saveNow({ keepalive = false } = {}) {
       clearTimeout(timer);
       timer = 0;
-      if (saving || stopped || !pending) return;
-      const current = new Map(parts(pending).map(([key, value]) => [key, JSON.stringify(value)]));
-      const set = {}, remove = [...synced.keys()].filter(key => !current.has(key));
-      const changed = [...current].filter(([key, json]) => synced.get(key) !== json).sort(([a], [b]) => order(a) - order(b));
-      let size = 0, rest = false;
-      for (const [key, json] of changed) {
-        if (size && size + json.length > SAVE_PART) {
-          rest = true;
-          break;
+      if (saving || stopped || (!pending && !retryBatch)) return;
+      let batch, replaying = false;
+      if (retryBatch && retryBatch.baseVersion === version) {
+        batch = retryBatch;
+        replaying = true;
+      } else {
+        retryBatch = null;
+        const current = new Map(parts(pending).map(([key, value]) => [key, JSON.stringify(value)]));
+        const set = {}, remove = [...synced.keys()].filter(key => !current.has(key));
+        const changed = [...current].filter(([key, json]) => synced.get(key) !== json).sort(([a], [b]) => order(a) - order(b));
+        const limit = keepalive ? SAVE_KEEPALIVE_MAX : SAVE_PART;
+        let size = 0, rest = false;
+        for (const [key, json] of changed) {
+          const bytes = utf8Bytes(json) + key.length + 12;
+          if (keepalive && !size && bytes > SAVE_KEEPALIVE_MAX) return;
+          if (size && size + bytes > limit) {
+            rest = true;
+            break;
+          }
+          set[key] = JSON.parse(json);
+          size += bytes;
         }
-        set[key] = JSON.parse(json);
-        size += json.length;
+        if (!rest) pending = null;
+        if (!Object.keys(set).length && !remove.length) return;
+        batch = { saveId: nextSaveId(), baseVersion: version, set, remove, snapshot: current, rest };
       }
-      if (!rest) pending = null;
-      if (!Object.keys(set).length && !remove.length) return;
+      const payload = { baseVersion: batch.baseVersion, saveId: batch.saveId, set: batch.set, remove: batch.remove };
+      if (keepalive && utf8Bytes(JSON.stringify(payload)) > SAVE_KEEPALIVE_MAX) {
+        if (!replaying) pending ??= window.WA_SITE.data;
+        return;
+      }
       saving = true;
       let answer;
       try {
-        answer = await request('/api/data', { method: 'PUT', keepalive, timeout: SAVE_TIMEOUT, body: { baseVersion: version, set, remove } });
+        answer = await request('/api/data', { method: 'PUT', keepalive, timeout: SAVE_TIMEOUT, body: payload });
       } catch (error) {
         answer = { status: 0, body: {}, error };
       }
       saving = false;
-      // Saved only with the new version in the answer: an answer cut off on its way is tried again.
+      // Saved only with the new version in the answer: an answer cut off on its way is tried again with the same saveId.
       if (answer.status === 200 && typeof answer.body.version === 'number') {
         version = answer.body.version;
-        for (const key of Object.keys(set)) synced.set(key, current.get(key));
-        for (const key of remove) synced.delete(key);
+        retryBatch = null;
+        blocked = false;
+        for (const key of Object.keys(batch.set)) synced.set(key, batch.snapshot.get(key));
+        for (const key of batch.remove) synced.delete(key);
         if (failures) note('');
         failures = 0;
-        if (pending) timer = setTimeout(flush, rest ? 0 : SAVE_DELAY);
+        if (batch.rest) pending ??= window.WA_SITE.data;
+        if (pending) timer = setTimeout(flush, batch.rest || replaying ? 0 : SAVE_DELAY);
       } else if (answer.status === 409) {
+        retryBatch = null;
         stop('数据已在别处更新', '这个子站的数据刚刚在另一个页面或设备上被修改。请刷新后继续；本页最近一次修改没有保存。');
       } else if (answer.status === 401) {
+        retryBatch = null;
         stop('登录已失效', '请刷新页面后重新登录；本页最近一次修改没有保存。');
-      } else {
-        // The server could not be reached or had trouble: keep the changes and try again, more slowly each time.
+      } else if (answer.status === 413) {
+        retryBatch = null;
+        blocked = true;
         pending ??= window.WA_SITE.data;
         failures += 1;
-        // Refused as too large (by this server or by a proxy in front of it): trying again only helps once an
-        // administrator has raised the limit, so the notice says what is wrong.
-        note(answer.status === 413 ? '修改未能保存：内容超过服务器允许的大小，请联系管理员。' : '修改暂未保存到服务器，正在重试…');
+        // Refused as too large (by this server or by a proxy in front of it): pause automatic retries so sign-out never hangs.
+        note('修改未能保存：内容超过服务器允许的大小，请联系管理员。');
+        tell('refused', 413, answer.error);
+      } else {
+        // The server could not be reached or had trouble: keep the batch (and saveId) and try again, more slowly each time.
+        if (answer.status === 0 || answer.status >= 500) retryBatch = batch;
+        pending ??= window.WA_SITE.data;
+        failures += 1;
+        note('修改暂未保存到服务器，正在重试…');
         tell(answer.error?.name === 'TimeoutError' ? 'timeout' : answer.status ? 'refused' : 'unreachable', answer.status, answer.error);
         timer = setTimeout(flush, Math.min(30000, 1000 * 2 ** failures));
       }
@@ -201,6 +241,7 @@
     }
     function save(data) {
       if (stopped) return;
+      blocked = false;
       pending = data;
       clearTimeout(timer);
       timer = setTimeout(flush, SAVE_DELAY);
@@ -209,11 +250,12 @@
     // still waiting is saved first; afterwards the field is gone here too, without a save that would name it.
     // Answers whether it was done.
     async function purge(field) {
-      for (let rounds = 0; (saving || pending || timer) && rounds < 400 && !stopped && !failures; rounds += 1) {
+      for (let rounds = 0; (saving || pending || retryBatch || timer) && rounds < 400 && !stopped && !failures; rounds += 1) {
         if (saving) await new Promise(resolve => setTimeout(resolve, 50));
         else await flush();
       }
-      if (saving || pending || stopped || failures) return false;
+      if (saving || pending || retryBatch || stopped || failures) return false;
+      const beforeRef = data[field];
       saving = true;
       let answer;
       try {
@@ -227,14 +269,14 @@
       if (answer.status === 200) {
         version = answer.body.version;
         for (const key of [...synced.keys()]) if (key === field || key.startsWith(field + '/')) synced.delete(key);
-        delete data[field];
+        if (data[field] === beforeRef) delete data[field];
       }
-      if (pending && !timer && !stopped) timer = setTimeout(flush, SAVE_DELAY);
+      if ((pending || retryBatch) && !timer && !stopped) timer = setTimeout(flush, SAVE_DELAY);
       return answer.status === 200;
     }
     // Resolves when everything is saved (used before signing out, and by tests).
     const idle = () => new Promise(resolve => {
-      const check = () => (stopped || (!timer && !saving && !pending) ? resolve() : setTimeout(check, 50));
+      const check = () => (stopped || blocked || (!timer && !saving && !pending && !retryBatch) ? resolve() : setTimeout(check, 50));
       check();
     });
     async function signOut() {

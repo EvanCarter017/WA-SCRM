@@ -253,6 +253,7 @@ function openStore(file, now) {
     CREATE TABLE IF NOT EXISTS event (seq INTEGER PRIMARY KEY AUTOINCREMENT, key TEXT NOT NULL UNIQUE, account TEXT NOT NULL, name TEXT NOT NULL, at TEXT NOT NULL, body TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS sent (request TEXT PRIMARY KEY, digest TEXT NOT NULL, outcome TEXT, at TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS chat (account TEXT NOT NULL, chat TEXT NOT NULL, stamp INTEGER NOT NULL, imported INTEGER NOT NULL, PRIMARY KEY (account, chat));
+    CREATE TABLE IF NOT EXISTS seen_message (account TEXT NOT NULL, id TEXT NOT NULL, PRIMARY KEY (account, id));
   `);
   const stamp = () => new Date(now()).toISOString();
   return {
@@ -263,7 +264,10 @@ function openStore(file, now) {
     removeAccount: id => {
       db.prepare('DELETE FROM account WHERE id = ?').run(id);
       db.prepare('DELETE FROM chat WHERE account = ?').run(id);
+      db.prepare('DELETE FROM seen_message WHERE account = ?').run(id);
     },
+    markMessage: (account, id) => db.prepare('INSERT OR IGNORE INTO seen_message (account, id) VALUES (?, ?)').run(account, id),
+    hasMessage: (account, id) => Boolean(db.prepare('SELECT 1 FROM seen_message WHERE account = ? AND id = ?').get(account, id)),
     // What is known of a chat: the time of its newest message here, and whether its messages were fetched once.
     chat: (account, chat) => db.prepare('SELECT stamp, imported FROM chat WHERE account = ? AND chat = ?').get(account, chat),
     keepChat: (account, chat, stamp, imported) => db.prepare('INSERT INTO chat (account, chat, stamp, imported) VALUES (?, ?, ?, ?) ON CONFLICT(account, chat) DO UPDATE SET stamp = MAX(stamp, excluded.stamp), imported = MAX(imported, excluded.imported)').run(account, chat, stamp, imported ? 1 : 0),
@@ -380,10 +384,16 @@ function create({ dir, siteId, site, now = () => Date.now(), sync = { every: SYN
     }
   }
   // The note is written last: a file without its note counts as not kept and is fetched again.
+  // Any transcript already saved beside the file is preserved so a history fallback never wipes it.
   function mediaKeep(key, { mime, name, bytes }) {
     fs.mkdirSync(mediaDir, { recursive: true, mode: 0o700 });
+    let prev = null;
+    try {
+      prev = JSON.parse(fs.readFileSync(path.join(mediaDir, key + '.json'), 'utf8'));
+    } catch {}
     fs.writeFileSync(path.join(mediaDir, key + '.bin'), bytes, { mode: 0o600 });
-    fs.writeFileSync(path.join(mediaDir, key + '.json'), JSON.stringify({ mime, name }), { mode: 0o600 });
+    const note = { mime, name, ...(typeof prev?.transcript === 'string' && prev.transcript ? { transcript: prev.transcript } : {}) };
+    fs.writeFileSync(path.join(mediaDir, key + '.json'), JSON.stringify(note), { mode: 0o600 });
   }
   // The words of a kept voice note go into its note.
   function mediaKeepText(key, { mime, name }, transcript) {
@@ -853,8 +863,9 @@ function create({ dir, siteId, site, now = () => Date.now(), sync = { every: SYN
       if (stored) {
         console.log(`wa hook stored event=${delivery.event} account=${row.id}`);
         wake();
-        // A message that came through the hook needs no fetching later; a number that came online is caught up.
-        if ((delivery.event === 'message.received' || delivery.event === 'message.sent') && CHAT.test(String(data.chatId || '')) && Number(data.timestamp) > 0) store.keepChat(row.id, String(data.chatId), Number(data.timestamp), false);
+        // Record webhook message IDs for deduplication without advancing chat.stamp, so the next catch-up still verifies
+        // history and recovers any earlier or same-second message whose webhook dropped.
+        if ((delivery.event === 'message.received' || delivery.event === 'message.sent') && typeof data.id === 'string' && data.id) store.markMessage(row.id, data.id);
         if (delivery.event === 'session.authenticated' || delivery.event === 'session.disconnected' || (delivery.event === 'session.status' && ['ready', 'disconnected', 'failed', 'stopped'].includes(data.status))) clearScanTimer(row.id);
         if (delivery.event === 'session.authenticated' || (delivery.event === 'session.status' && data.status === 'ready')) syncSoon(row.id);
       }
@@ -917,8 +928,12 @@ function create({ dir, siteId, site, now = () => Date.now(), sync = { every: SYN
         store.addEvent({ key: `chat_${account}_${id}_${stamp}`, account, name: 'sync.chat', at, body: JSON.stringify({ chatId: id, name: String(chat.name || ''), phone, unread: Number(chat.unreadCount) || 0, timestamp: stamp }) });
         for (const m of history.body) {
           if (!m || typeof m.id !== 'string' || !m.id || SYNC_SKIP.includes(m.type)) continue;
+          if (store.hasMessage(account, m.id)) continue;
           if (m.media && typeof m.media === 'object') delete m.media.data;
-          if (store.addEvent({ key: `hist_${account}_${m.id}`, account, name: 'sync.message', at, body: JSON.stringify({ ...m, body: String(m.body || '').slice(0, MAX_TEXT) }) })) messages += 1;
+          if (store.addEvent({ key: `hist_${account}_${m.id}`, account, name: 'sync.message', at, body: JSON.stringify({ ...m, body: String(m.body || '').slice(0, MAX_TEXT) }) })) {
+            store.markMessage(account, m.id);
+            messages += 1;
+          }
         }
         store.keepChat(account, id, stamp, true);
         chats += 1;

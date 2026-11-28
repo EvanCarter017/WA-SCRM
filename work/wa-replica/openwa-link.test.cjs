@@ -563,25 +563,32 @@ test('catching up again fetches only what is new; what the hook delivered is not
   assert.deepEqual([historyCalls(), link.store.lastEvent()], [1, last + 2], 'the chat with something newer is read once');
   assert.deepEqual(link.store.eventsAfter(last, 5).map(r => r.name), ['sync.chat', 'sync.message'], 'its state, and the one message that was not known');
   last += 2;
-  // a message the hook delivered: the list of chats shows it too, and it is not fetched
+  // a webhook does not advance chat.stamp: catch-up verifies history, recovers any earlier missed message, and does not duplicate the webhook message
   assert.equal((await deliver(session.id, 'message.received', { ...base, id: `false_${bo}_L1`, chatId: bo, body: 'live', timestamp: t + 30 })).json.stored, true);
   gw.chats.get(session.id)[1].timestamp = t + 30;
-  gw.history.get(bo).push({ ...base, id: `false_${bo}_L1`, chatId: bo, body: 'live', timestamp: t + 30 });
+  gw.history.get(bo).push(
+    { ...base, id: `false_${bo}_MISSED`, chatId: bo, body: 'dropped before live', timestamp: t + 25 },
+    { ...base, id: `false_${bo}_L1`, chatId: bo, body: 'live', timestamp: t + 30 },
+  );
   await link.sync('a6');
-  assert.deepEqual([historyCalls(), link.store.lastEvent()], [1, last + 1], 'only the delivery itself is in the feed');
-  last += 1;
-  // a chat that is new on the number and already got a message through the hook is still read once
+  assert.deepEqual([historyCalls(), link.store.eventsAfter(last + 1, 9).map(r => r.name)], [2, ['sync.chat', 'sync.message']], 'recovers MISSED without duplicating L1');
+  assert.equal(JSON.parse(link.store.eventsAfter(last + 1, 9)[1].body).id, `false_${bo}_MISSED`);
+  await link.sync('a6');
+  assert.equal(historyCalls(), 2, 'once verified by sync, bo is not fetched again until newer');
+  last = link.store.lastEvent();
+  // a chat that is new on the number and already got a message through the hook is still read once, recovering earlier history without duplicating L1
   assert.equal((await deliver(session.id, 'message.received', { ...base, id: `false_${cy}_L1`, chatId: cy, body: 'first contact', timestamp: t + 40 })).json.stored, true);
   gw.chats.get(session.id).push({ id: cy, name: 'Cy', isGroup: false, kind: 'individual', unreadCount: 1, timestamp: t + 40 });
   gw.history.set(cy, [{ ...base, id: `false_${cy}_L0`, chatId: cy, body: 'before the link', timestamp: t - 500 }, { ...base, id: `false_${cy}_L1`, chatId: cy, body: 'first contact', timestamp: t + 40 }]);
   await link.sync('a6');
-  assert.deepEqual([historyCalls(), link.store.eventsAfter(last + 1, 9).map(r => r.name)], [2, ['sync.chat', 'sync.message', 'sync.message']]);
+  assert.deepEqual([historyCalls(), link.store.eventsAfter(last + 1, 9).map(r => r.name)], [3, ['sync.chat', 'sync.message']]);
+  assert.equal(JSON.parse(link.store.eventsAfter(last + 1, 9)[1].body).id, `false_${cy}_L0`);
   await link.sync('a6');
-  assert.equal(historyCalls(), 2, 'and not again');
+  assert.equal(historyCalls(), 3, 'and not again');
   // two runs at once are one run; a number that is not connected is left alone; so is a number nobody knows
   gw.chats.get(session.id)[0].timestamp = t + 50;
   await Promise.all([link.sync('a6'), link.sync('a6')]);
-  assert.equal(historyCalls(), 3);
+  assert.equal(historyCalls(), 4);
   session.status = 'disconnected';
   gw.chats.get(session.id)[0].timestamp = t + 60;
   gw.calls.length = 0;
@@ -696,7 +703,12 @@ test('the words of a voice note: the speech service is asked once and the text k
     const first = await ask(1);
     assert.deepEqual([first.status, first.json], [200, { text: 'Hola, quiero dos cajas.' }]);
     assert.deepEqual(speech.calls, [{ auth: 'Bearer voice-key-for-the-link-tests', file: 'voice.ogg', bytes: ogg(1).length }]);
-    // kept: asked again, the same text without a second call — also after the service has gone
+    // kept: asked again, the same text without a second call — also after the service has gone or a history fallback re-caches chat media
+    gw.history.set(chat, [
+      { id: `false_${chat}_S1`, chatId: chat, type: 'voice', body: '', timestamp: 1795200100, fromMe: false, media: { mimetype: 'audio/ogg; codecs=opus', filename: 'ptt.ogg', data: ogg(1).toString('base64') } },
+      { id: `false_${chat}_S9`, chatId: chat, type: 'image', body: '', timestamp: 1795200101, fromMe: false, media: { mimetype: 'image/jpeg', filename: 'later.jpg', data: jpeg.toString('base64') } },
+    ]);
+    assert.equal((await fetch(`http://127.0.0.1:${port}/api/wa/media?account=a8&chat=${encodeURIComponent(chat)}&id=${encodeURIComponent(`false_${chat}_S9`)}`, { headers: { Cookie: lin } })).status, 200);
     speech.mode = 'error';
     assert.deepEqual([(await ask(1)).json, speech.calls.length], [{ text: 'Hola, quiero dos cajas.' }, 1]);
     const note = fs.readdirSync(path.join(tmp, 'main', 'wa-media-s1')).filter(name => name.endsWith('.json')).map(name => JSON.parse(fs.readFileSync(path.join(tmp, 'main', 'wa-media-s1', name), 'utf8'))).filter(n => n.transcript);

@@ -6,6 +6,8 @@
 const { DatabaseSync } = require('node:sqlite');
 
 const KEY = /^[A-Za-z][A-Za-z0-9]{0,39}(\/[A-Za-z0-9_.-]{1,80})?$/;
+const SAVE_ID = /^[A-Za-z0-9_-]{8,64}$/;
+const SPLIT_LISTS = new Set(['customers', 'chatArchives']);
 const MAX_VALUE = 2 * 1024 * 1024;
 const SAVES_KEPT = 10000;
 
@@ -22,6 +24,7 @@ function openData(file, { now = () => Date.now() } = {}) {
     PRAGMA journal_mode = WAL;
     CREATE TABLE IF NOT EXISTS doc (key TEXT PRIMARY KEY, json TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS saves (version INTEGER PRIMARY KEY, at TEXT NOT NULL, by TEXT NOT NULL, keys TEXT NOT NULL);
+    CREATE TABLE IF NOT EXISTS save_ids (id TEXT PRIMARY KEY, version INTEGER NOT NULL);
   `);
   const version = () => db.prepare('SELECT COALESCE(MAX(version), 0) AS v FROM saves').get().v;
 
@@ -32,7 +35,10 @@ function openData(file, { now = () => Date.now() } = {}) {
       const [field, id] = key.split('/');
       if (fields && !fields.includes(field)) continue;
       if (id === undefined) own(data, field, JSON.parse(json));
-      else {
+      else if (SPLIT_LISTS.has(field)) {
+        if (!Object.hasOwn(data, field)) own(data, field, []);
+        if (Array.isArray(data[field])) data[field].push(JSON.parse(json));
+      } else {
         if (!Object.hasOwn(data, field)) own(data, field, {});
         if (data[field] && typeof data[field] === 'object') own(data[field], id, JSON.parse(json));
       }
@@ -44,11 +50,19 @@ function openData(file, { now = () => Date.now() } = {}) {
     const current = version();
     const put = db.prepare('INSERT INTO doc (key, json) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET json = excluded.json');
     // A field is stored either whole or split into parts. Before a part is saved or removed, a field that is
-    // still stored whole is split; it must be a map whose entry names can be keys.
+    // still stored whole is split; maps split by property name, and known ID-keyed lists (customers, chatArchives)
+    // split by each element's unique id.
     const split = field => {
       const whole = db.prepare('SELECT json FROM doc WHERE key = ?').get(field);
       if (!whole) return;
       const value = JSON.parse(whole.json);
+      if (SPLIT_LISTS.has(field) && Array.isArray(value)) {
+        const seen = new Set();
+        if (value.some(item => !item || typeof item !== 'object' || typeof item.id !== 'string' || !KEY.test(field + '/' + item.id) || seen.has(item.id) || !seen.add(item.id))) throw problem('key-conflict');
+        db.prepare('DELETE FROM doc WHERE key = ?').run(field);
+        for (const item of value) put.run(field + '/' + item.id, JSON.stringify(item));
+        return;
+      }
       if (!value || typeof value !== 'object' || Array.isArray(value) || Object.keys(value).some(id => !KEY.test(field + '/' + id))) throw problem('key-conflict');
       db.prepare('DELETE FROM doc WHERE key = ?').run(field);
       for (const [id, part] of Object.entries(value)) put.run(field + '/' + id, JSON.stringify(part));
@@ -84,20 +98,31 @@ function openData(file, { now = () => Date.now() } = {}) {
   }
 
   // Saves the named keys. baseVersion must be the version the caller last read.
-  function write({ baseVersion, set = {}, remove = [], by }) {
+  // An optional saveId makes retries idempotent when the previous 200 response dropped in transit.
+  function write({ baseVersion, set = {}, remove = [], by, saveId }) {
     if (!set || typeof set !== 'object' || Array.isArray(set) || !Array.isArray(remove)) throw problem('invalid-request');
+    if (saveId !== undefined && (typeof saveId !== 'string' || !SAVE_ID.test(saveId))) throw problem('invalid-request');
     const keys = [...Object.keys(set), ...remove];
     if (!Number.isInteger(baseVersion) || !keys.length || keys.some(key => typeof key !== 'string' || !KEY.test(key)) || new Set(keys).size !== keys.length) throw problem('invalid-request');
     const rows = Object.entries(set).map(([key, value]) => {
       const json = JSON.stringify(value);
       if (json === undefined) throw problem('invalid-request');
-      if (json.length > MAX_VALUE) throw problem('too-long');
+      if (Buffer.byteLength(json, 'utf8') > MAX_VALUE) throw problem('too-long');
       return [key, json];
     });
     return transaction(() => {
       const current = version();
+      if (saveId) {
+        const prior = db.prepare('SELECT version FROM save_ids WHERE id = ?').get(saveId);
+        if (prior && prior.version === current) return { version: current };
+      }
       if (baseVersion !== current) throw problem('version-conflict', { version: current });
-      return { version: apply(rows, remove, by) };
+      const next = apply(rows, remove, by);
+      if (saveId) {
+        db.prepare('INSERT OR REPLACE INTO save_ids (id, version) VALUES (?, ?)').run(saveId, next);
+        if (next % 1000 === 0) db.prepare('DELETE FROM save_ids WHERE version <= ?').run(next - SAVES_KEPT);
+      }
+      return { version: next };
     });
   }
 
@@ -106,6 +131,7 @@ function openData(file, { now = () => Date.now() } = {}) {
     if (!data || typeof data !== 'object' || Array.isArray(data) || Object.keys(data).some(key => !KEY.test(key) || key.includes('/'))) throw problem('invalid-request');
     return transaction(() => {
       db.exec('DELETE FROM doc');
+      db.exec('DELETE FROM save_ids');
       return { version: apply(Object.entries(data).map(([key, value]) => [key, JSON.stringify(value)]), [], by) };
     });
   }
@@ -120,6 +146,7 @@ function openData(file, { now = () => Date.now() } = {}) {
       const current = version();
       if (baseVersion !== current) throw problem('version-conflict', { version: current });
       db.prepare('DELETE FROM doc WHERE key = ? OR substr(key, 1, ?) = ?').run(field, field.length + 1, field + '/');
+      db.exec('DELETE FROM save_ids');
       for (const row of db.prepare('SELECT version, keys FROM saves').all()) {
         const keys = row.keys.split(' '), rest = keys.filter(key => key !== field && !key.startsWith(field + '/'));
         if (rest.length === keys.length) continue;

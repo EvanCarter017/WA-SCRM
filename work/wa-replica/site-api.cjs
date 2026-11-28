@@ -418,7 +418,7 @@ function create({ dir, siteId = 'default', now, workspaces = null }) {
       if (!mayRead(user)) throw problem('forbidden');
       if (!mayWrite(user)) throw problem('read-only');
       const body = await readJson(req);
-      const saved = data.write({ baseVersion: body.baseVersion, set: body.set, remove: body.remove, by: user.username });
+      const saved = data.write({ baseVersion: body.baseVersion, set: body.set, remove: body.remove, by: user.username, saveId: body.saveId });
       return { body: saved };
     },
     // Nothing of it is written to the log: what was removed is not to be told anywhere.
