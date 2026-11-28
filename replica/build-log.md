@@ -915,3 +915,12 @@ WhatsApp 在 11 月下旬改动了网页版：未登录的浏览器会被转到�
 - **主管只读详情补全**：员工巡检页补齐渲染语音原声 `transcript` + 中文 `translated`、客户等级 `tier`、状态 `customerStatus`、来源 `source`、需求画像 `qualification`、订单追踪 `orders`、团队标准标签解析及「归档」快照巡检视图。
 - **主站公共资产零冲突下发（`/api/site/shared` → `site-master.db`）**：主管页新增「团队公共资产」Tab，可视化管理团队标准价格表（`.xlsx`/`.csv`）、公共快捷话术与统一 `pub_` 标准标签组；员工子站启动只读拉取——报价弹窗提供「团队标准表 / 我的个人表」分段切换（严禁混表）、快捷话术合并展示并支持「复制为个人」、标准标签统一 `pub_` ID 全站共用不可删改。
 - **账号一键过户交接与停用/销毁隔离（`POST /api/auth/users/handover`）**：原子更新接手人姓名/可选登录名并置首次改密、立即物理踢出原员工全部活跃会话，原客户资产与在线 WhatsApp 容器零中断移交；界面严格区分「停用封存」与「彻底销毁账号与容器」，并附短期请假无痕/独立 Profile 提示。
+
+## P3-a 跨时区对齐、公共资产热刷新、优雅关库与索引加固 · 2026-11-29
+
+针对生产环境长期挂机与容器 UTC 时区边界补齐 4 项底层稳定性加固：
+
+- **跨时区日界线双保险**：`task-dates.cjs` 与 `GET /api/auth/sites/overview?tzOffset=...` 按请求端时区偏移精确切分「今日新进 / 今日出站 / 网页发信 / 今日与逾期待办」，彻底消除北京时间 `00:00–07:59` 与 UTC 容器跨日错位；同时在 `deploy/compose.yml` 与 `site-provisioner.cjs` 注入 `TZ=Asia/Shanghai` 默认容器时区。
+- **不刷 `F5` 热更新团队公共资产**：`fidelity-boot.js` 封装带 60 秒节流的 `refreshShared(force)` 并监听 `visibilitychange` 切回前台自动刷新；员工打开「报价」弹窗或「快捷回复」弹窗时静默强制拉取最新 `/api/site/shared`，若主站已改价或新增话术立即热更新弹窗并清空旧勾选。
+- **优雅退场 WAL 截断与 6 小时低频自洁**：修复 `serve.cjs` 在 25 秒长轮询占用连接时 5 秒兜底退出跳过 `close()` 的问题（1.5 秒引流后关闭长连接，兜底退出前亦强制调用 `closeResources()`）；`site-data.cjs` 与 `openwa-link.cjs` 新增每 6 小时低频 `PRAGMA wal_checkpoint(TRUNCATE)` 定时自洁。
+- **`wa-*.db` `event` 表二级索引**：新建 `idx_event_account_name_seq (account, name, seq)` 与 `idx_event_name_seq (name, seq)`，消除高水位回执查询与状态扫描的全表扫描。

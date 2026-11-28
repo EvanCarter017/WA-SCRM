@@ -254,8 +254,12 @@ function openStore(file, now) {
     CREATE TABLE IF NOT EXISTS sent (request TEXT PRIMARY KEY, digest TEXT NOT NULL, outcome TEXT, at TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS chat (account TEXT NOT NULL, chat TEXT NOT NULL, stamp INTEGER NOT NULL, imported INTEGER NOT NULL, PRIMARY KEY (account, chat));
     CREATE TABLE IF NOT EXISTS seen_message (account TEXT NOT NULL, id TEXT NOT NULL, PRIMARY KEY (account, id));
+    CREATE INDEX IF NOT EXISTS idx_event_account_name_seq ON event(account, name, seq);
+    CREATE INDEX IF NOT EXISTS idx_event_name_seq ON event(name, seq);
   `);
   const stamp = () => new Date(now()).toISOString();
+  const walTimer = setInterval(() => { try { db.exec('PRAGMA wal_checkpoint(TRUNCATE)'); } catch {} }, 6 * 60 * 60 * 1000);
+  walTimer.unref();
   return {
     accounts: () => db.prepare('SELECT id, session, hook FROM account ORDER BY at, id').all(),
     account: id => db.prepare('SELECT id, session, hook FROM account WHERE id = ?').get(id),
@@ -289,7 +293,7 @@ function openStore(file, now) {
     request: id => db.prepare('SELECT request, digest, outcome FROM sent WHERE request = ?').get(id),
     addRequest: (id, digest) => db.prepare('INSERT INTO sent (request, digest, at) VALUES (?, ?, ?)').run(id, digest, stamp()),
     finishRequest: (id, outcome) => db.prepare('UPDATE sent SET outcome = ? WHERE request = ?').run(JSON.stringify(outcome), id),
-    close: () => { try { db.exec('PRAGMA wal_checkpoint(TRUNCATE)'); } catch {} db.close(); },
+    close: () => { clearInterval(walTimer); try { db.exec('PRAGMA wal_checkpoint(TRUNCATE)'); } catch {} db.close(); },
   };
 }
 

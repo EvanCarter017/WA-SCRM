@@ -58,3 +58,25 @@ test('Snooze suppresses awaiting-reply while future, breaks immediately on early
   assert.equal(lcAwaitingTaskSuppressed(task, fridayMsg, mondayStart), false, 'due day 00:00 ends suppression automatically');
   assert.equal(lcAwaitingTaskSuppressed({ ...task, done: true }, fridayMsg, fridayNoon + 60000), false, 'done task never suppresses');
 });
+
+test('explicit tzOffsetMinutes aligns day boundary and overdue across UTC vs UTC+8 (00:00-07:59 Beijing)', () => {
+  // 2026-11-28T18:00:00Z == 2026-11-29 02:00 Beijing (UTC+8, tzOffset = -480)
+  const utcEvening = Date.UTC(2026, 10, 28, 18, 0, 0, 0);
+  assert.equal(lcLocalDateStr(utcEvening, -480), '2026-11-29');
+  assert.equal(lcLocalDateStr(utcEvening, 0), '2026-11-28');
+
+  // In Beijing (UTC+8), 2026-11-28 is already overdue and 2026-11-29 is today (not overdue).
+  assert.equal(lcTaskIsOverdue('2026-11-28', utcEvening, -480), true);
+  assert.equal(lcTaskIsToday('2026-11-29', utcEvening, -480), true);
+  assert.equal(lcTaskIsOverdue('2026-11-29', utcEvening, -480), false);
+
+  // In UTC (tzOffset = 0), 2026-11-28 is still today (not overdue) and 2026-11-29 is tomorrow.
+  assert.equal(lcTaskIsOverdue('2026-11-28', utcEvening, 0), false);
+  assert.equal(lcTaskIsToday('2026-11-28', utcEvening, 0), true);
+  assert.equal(lcTaskIsDue('2026-11-29', utcEvening, 0), false);
+
+  // Snooze task for 2026-11-29 stops suppressing at 2026-11-28T16:00:00Z (Beijing 00:00), not UTC 00:00.
+  const task = { id: 't_tz', due: '2026-11-29', scheduledAt: Date.UTC(2026, 10, 27, 10, 0, 0), done: false };
+  assert.equal(lcAwaitingTaskSuppressed(task, Date.UTC(2026, 10, 27, 9, 0, 0), utcEvening, -480), false);
+  assert.equal(lcAwaitingTaskSuppressed(task, Date.UTC(2026, 10, 27, 9, 0, 0), utcEvening, 0), true);
+});

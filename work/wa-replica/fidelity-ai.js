@@ -1036,6 +1036,10 @@
       return aiSlashClose();
     }
     if (aiSlashDismissed) return aiSlashClose();
+    const before = window.WA_SITE?.shared?.version ?? -1;
+    window.WA_SITE?.refreshShared?.(false)?.then(() => {
+      if ((window.WA_SITE?.shared?.version ?? -1) !== before && $('#ai-slash-menu')) aiSlashUpdate();
+    });
     const q = val.slice(1).trim().toLowerCase();
     const list = aiVisibleQuick().filter(item => !q || `${item.title} ${item.scope || ''} ${item.zh || ''}`.toLowerCase().includes(q)).slice(0, 8);
     aiSlashActive = Math.min(aiSlashActive, Math.max(0, list.length - 1));
@@ -1100,7 +1104,16 @@
     toast(existing ? '快捷回复已更新。' : '快捷回复已添加。');
   };
   Object.assign(fidActions, {
-    quickAll: () => { aiSlashClose(); aiQuickDialog(); },
+    quickAll: () => {
+      aiSlashClose();
+      aiQuickDialog();
+      const before = window.WA_SITE?.shared?.version ?? -1;
+      window.WA_SITE?.refreshShared?.(true)?.then(() => {
+        if ((window.WA_SITE?.shared?.version ?? -1) === before) return;
+        if (!$('#dialog')?.open || !$('#ai-quick-list')) return;
+        aiQuickDialog($('#ai-quick-search')?.value || '');
+      });
+    },
     aiQuickAdd: () => { aiSlashClose(); aiQuickEdit(''); },
     aiQuickEdit: id => aiQuickEdit(id),
     aiQuickCopy: id => {

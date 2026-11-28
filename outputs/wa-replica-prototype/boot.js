@@ -296,20 +296,34 @@
     // halt stops this page with a notice; the app uses it when another page takes over the sub-site. halted tells
     // whether the page was stopped: from then on the app draws nothing behind the notice and reads no more of the
     // WhatsApp feed, since nothing done on a stopped page could be saved (plan 072).
-    async function refreshShared() {
-      try {
-        const res = await request('/api/site/shared');
-        if (res.status === 200 && res.body && typeof res.body === 'object') {
-          Object.assign(shared, {
-            version: res.body.version || 0,
-            priceList: res.body.priceList || null,
-            quickReplies: Array.isArray(res.body.quickReplies) ? res.body.quickReplies : [],
-            tagGroups: Array.isArray(res.body.tagGroups) ? res.body.tagGroups : [],
-          });
-        }
-      } catch {}
-      return shared;
+    let sharedFetchedAt = Date.now(), sharedInflight = null;
+    async function refreshShared(force = false) {
+      if (stopped) return shared;
+      if (!force && Date.now() - sharedFetchedAt < 60000) return shared;
+      if (sharedInflight) return sharedInflight;
+      sharedInflight = (async () => {
+        try {
+          const prevVersion = shared.version;
+          const res = await request('/api/site/shared');
+          sharedFetchedAt = Date.now();
+          if (res.status === 200 && res.body && typeof res.body === 'object') {
+            Object.assign(shared, {
+              version: res.body.version || 0,
+              priceList: res.body.priceList || null,
+              quickReplies: Array.isArray(res.body.quickReplies) ? res.body.quickReplies : [],
+              tagGroups: Array.isArray(res.body.tagGroups) ? res.body.tagGroups : [],
+            });
+            if (shared.version !== prevVersion) window.dispatchEvent(new CustomEvent('wa-shared-updated'));
+          }
+        } catch {}
+        finally { sharedInflight = null; }
+        return shared;
+      })();
+      return sharedInflight;
     }
+    document.addEventListener('visibilitychange', () => {
+      if (document.visibilityState === 'visible' && !stopped) refreshShared(false);
+    });
     window.WA_SITE = { user, site, data, save, idle, signOut, halt: stop, halted: () => stopped, purge };
     window.WA_SITE.shared = shared;
     window.WA_SITE.refreshShared = refreshShared;

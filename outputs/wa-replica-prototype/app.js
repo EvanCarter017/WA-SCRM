@@ -55,43 +55,54 @@ window.WA_START = () => {
 const LC_PURE_DATE = /^(\d{4})-(\d{2})-(\d{2})$/;
 const LC_WEEKDAYS = ['日', '一', '二', '三', '四', '五', '六'];
 
-// Start of a task's active window in local time: pure YYYY-MM-DD activates at local 00:00:00.000;
+// Start of a task's active window: pure YYYY-MM-DD activates at 00:00:00.000 in the target timezone
+// (runtime local when tzOffsetMinutes is omitted, or explicit UTC-minus-local minutes such as -480 for UTC+8);
 // full timestamps activate at their exact millisecond.
-function lcTaskStartMs(due) {
+function lcTaskStartMs(due, tzOffsetMinutes) {
   if (!due) return NaN;
   const m = LC_PURE_DATE.exec(String(due).trim());
-  if (m) return new Date(Number(m[1]), Number(m[2]) - 1, Number(m[3]), 0, 0, 0, 0).getTime();
+  if (m) {
+    if (Number.isFinite(tzOffsetMinutes)) return Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3]), 0, 0, 0, 0) + tzOffsetMinutes * 60000;
+    return new Date(Number(m[1]), Number(m[2]) - 1, Number(m[3]), 0, 0, 0, 0).getTime();
+  }
   return new Date(due).getTime();
 }
 
-// Overdue cutoff of a task in local time: pure YYYY-MM-DD stays "due today" until local 23:59:59.999
-// (never falsely overdue at UTC midnight / 08:00 local); timestamps use their exact millisecond.
-function lcTaskOverdueMs(due) {
+// Overdue cutoff of a task: pure YYYY-MM-DD stays "due today" until 23:59:59.999 in the target timezone
+// (never falsely overdue at UTC midnight / 08:00 UTC+8); timestamps use their exact millisecond.
+function lcTaskOverdueMs(due, tzOffsetMinutes) {
   if (!due) return NaN;
   const m = LC_PURE_DATE.exec(String(due).trim());
-  if (m) return new Date(Number(m[1]), Number(m[2]) - 1, Number(m[3]), 23, 59, 59, 999).getTime();
+  if (m) {
+    if (Number.isFinite(tzOffsetMinutes)) return Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3]), 23, 59, 59, 999) + tzOffsetMinutes * 60000;
+    return new Date(Number(m[1]), Number(m[2]) - 1, Number(m[3]), 23, 59, 59, 999).getTime();
+  }
   return new Date(due).getTime();
 }
 
-function lcTaskIsOverdue(due, now = Date.now()) {
-  const ms = lcTaskOverdueMs(due);
+function lcTaskIsOverdue(due, now = Date.now(), tzOffsetMinutes) {
+  const ms = lcTaskOverdueMs(due, tzOffsetMinutes);
   return Number.isFinite(ms) && now > ms;
 }
 
-function lcTaskIsToday(due, now = Date.now()) {
-  const start = lcTaskStartMs(due);
-  if (!Number.isFinite(start)) return false;
-  const d = new Date(now), s = new Date(start);
-  return s.getFullYear() === d.getFullYear() && s.getMonth() === d.getMonth() && s.getDate() === d.getDate();
-}
-
-function lcTaskIsDue(due, now = Date.now()) {
-  return lcTaskIsOverdue(due, now) || lcTaskIsToday(due, now);
-}
-
-function lcLocalDateStr(date = new Date()) {
-  const d = date instanceof Date ? date : new Date(date);
+function lcLocalDateStr(date = new Date(), tzOffsetMinutes) {
+  const ms = date instanceof Date ? date.getTime() : Number(date);
+  if (Number.isFinite(tzOffsetMinutes)) {
+    const shifted = new Date(ms - tzOffsetMinutes * 60000);
+    return `${shifted.getUTCFullYear()}-${String(shifted.getUTCMonth() + 1).padStart(2, '0')}-${String(shifted.getUTCDate()).padStart(2, '0')}`;
+  }
+  const d = new Date(ms);
   return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+}
+
+function lcTaskIsToday(due, now = Date.now(), tzOffsetMinutes) {
+  const start = lcTaskStartMs(due, tzOffsetMinutes);
+  if (!Number.isFinite(start)) return false;
+  return lcLocalDateStr(start, tzOffsetMinutes) === lcLocalDateStr(now, tzOffsetMinutes);
+}
+
+function lcTaskIsDue(due, now = Date.now(), tzOffsetMinutes) {
+  return lcTaskIsOverdue(due, now, tzOffsetMinutes) || lcTaskIsToday(due, now, tzOffsetMinutes);
 }
 
 function lcSnoozeDate(kind, now = Date.now()) {
@@ -109,9 +120,9 @@ function lcSnoozeDate(kind, now = Date.now()) {
 
 // A future follow-up task suppresses a customer from the immediate "待我回复" queue ONLY while
 // the task has not reached its active day/time AND no newer inbound message arrived after scheduling.
-function lcAwaitingTaskSuppressed(task, lastInboundAt, now = Date.now()) {
+function lcAwaitingTaskSuppressed(task, lastInboundAt, now = Date.now(), tzOffsetMinutes) {
   if (!task || task.done) return false;
-  const startMs = lcTaskStartMs(task.due);
+  const startMs = lcTaskStartMs(task.due, tzOffsetMinutes);
   if (!Number.isFinite(startMs) || startMs <= now) return false;
   const scheduledAt = Number(task.scheduledAt) || 0;
   const inboundAt = Number(lastInboundAt) || 0;
@@ -5470,6 +5481,10 @@ function lcShortDueLabel(due, now = Date.now()) {
       return aiSlashClose();
     }
     if (aiSlashDismissed) return aiSlashClose();
+    const before = window.WA_SITE?.shared?.version ?? -1;
+    window.WA_SITE?.refreshShared?.(false)?.then(() => {
+      if ((window.WA_SITE?.shared?.version ?? -1) !== before && $('#ai-slash-menu')) aiSlashUpdate();
+    });
     const q = val.slice(1).trim().toLowerCase();
     const list = aiVisibleQuick().filter(item => !q || `${item.title} ${item.scope || ''} ${item.zh || ''}`.toLowerCase().includes(q)).slice(0, 8);
     aiSlashActive = Math.min(aiSlashActive, Math.max(0, list.length - 1));
@@ -5534,7 +5549,16 @@ function lcShortDueLabel(due, now = Date.now()) {
     toast(existing ? '快捷回复已更新。' : '快捷回复已添加。');
   };
   Object.assign(fidActions, {
-    quickAll: () => { aiSlashClose(); aiQuickDialog(); },
+    quickAll: () => {
+      aiSlashClose();
+      aiQuickDialog();
+      const before = window.WA_SITE?.shared?.version ?? -1;
+      window.WA_SITE?.refreshShared?.(true)?.then(() => {
+        if ((window.WA_SITE?.shared?.version ?? -1) === before) return;
+        if (!$('#dialog')?.open || !$('#ai-quick-list')) return;
+        aiQuickDialog($('#ai-quick-search')?.value || '');
+      });
+    },
     aiQuickAdd: () => { aiSlashClose(); aiQuickEdit(''); },
     aiQuickEdit: id => aiQuickEdit(id),
     aiQuickCopy: id => {
@@ -5880,7 +5904,18 @@ function lcShortDueLabel(due, now = Date.now()) {
     if (!selectedCustomer() || !$('#composer-text')) return;
     Object.assign(priceView, { quote: '', picked: [], source: sharedPriceList() ? 'shared' : 'personal' });
     priceQuoteShow();
+    const before = window.WA_SITE?.shared?.version ?? -1;
+    window.WA_SITE?.refreshShared?.(true)?.then(() => {
+      if ((window.WA_SITE?.shared?.version ?? -1) === before) return;
+      if (!$('#dialog')?.open || !$('#price-quote-rows')) return;
+      const keepSource = priceView.source === 'personal' && priceList() ? 'personal' : (sharedPriceList() ? 'shared' : 'personal');
+      Object.assign(priceView, { picked: [], source: keepSource });
+      priceQuoteShow();
+    });
   }
+  window.addEventListener('wa-shared-updated', () => {
+    if (!$('#dialog')?.open && (ui.view === 'prices' || ui.view === 'tags')) render();
+  });
   // The confirm window (plan 080): the ticked products in the order ticked, each with its quantity, its unit price
   // — and, when the list has several price columns, the column — its amount, and the total.
   function priceConfirmOpen() {

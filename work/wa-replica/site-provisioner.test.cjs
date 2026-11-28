@@ -178,7 +178,7 @@ test('a new sub-site: its OpenWA with a key of the platform\'s choice, a restric
   });
   assert.deepEqual(containers.get('wa-scrm-site-t1').spec, {
     Image: 'wa-scrm-server:test', Cmd: ['node', 'work/wa-replica/serve.cjs', '8080'], User: config.runAs,
-    Env: ['WA_SCRM_DATA_DIR=/data', 'WA_SCRM_SITE_ID=t1', 'WA_SCRM_OPENWA_ENV=/data/openwa-t1.env', 'WA_SCRM_LISTEN=0.0.0.0', 'WA_SCRM_AI_ENV=/run/wa-scrm/ai.env'],
+    Env: ['WA_SCRM_DATA_DIR=/data', 'WA_SCRM_SITE_ID=t1', 'WA_SCRM_OPENWA_ENV=/data/openwa-t1.env', 'WA_SCRM_LISTEN=0.0.0.0', 'TZ=Asia/Shanghai', 'WA_SCRM_AI_ENV=/run/wa-scrm/ai.env'],
     Labels: { 'wa-scrm.site': 't1', 'wa-scrm.part': 'server' },
     HostConfig: {
       NetworkMode: 'wa-scrm', RestartPolicy: { Name: 'unless-stopped' }, Memory: 256 * 1048576, PidsLimit: 256, ReadonlyRootfs: true, Init: true,

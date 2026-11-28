@@ -227,7 +227,18 @@
     if (!selectedCustomer() || !$('#composer-text')) return;
     Object.assign(priceView, { quote: '', picked: [], source: sharedPriceList() ? 'shared' : 'personal' });
     priceQuoteShow();
+    const before = window.WA_SITE?.shared?.version ?? -1;
+    window.WA_SITE?.refreshShared?.(true)?.then(() => {
+      if ((window.WA_SITE?.shared?.version ?? -1) === before) return;
+      if (!$('#dialog')?.open || !$('#price-quote-rows')) return;
+      const keepSource = priceView.source === 'personal' && priceList() ? 'personal' : (sharedPriceList() ? 'shared' : 'personal');
+      Object.assign(priceView, { picked: [], source: keepSource });
+      priceQuoteShow();
+    });
   }
+  window.addEventListener('wa-shared-updated', () => {
+    if (!$('#dialog')?.open && (ui.view === 'prices' || ui.view === 'tags')) render();
+  });
   // The confirm window (plan 080): the ticked products in the order ticked, each with its quantity, its unit price
   // — and, when the list has several price columns, the column — its amount, and the total.
   function priceConfirmOpen() {

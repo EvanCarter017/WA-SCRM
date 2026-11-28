@@ -55,6 +55,7 @@ services:
       - WA_SCRM_PROVISIONER_URL=http://wa-scrm-provisioner:8090
       - WA_SCRM_PROVISIONER_SECRET_FILE=/run/wa-scrm/provisioner.secret
       - WA_SCRM_COOKIE_SECURE=${WA_SCRM_COOKIE_SECURE:-0}
+      - TZ=${WA_SCRM_TZ:-Asia/Shanghai}
     volumes:
       - ${WA_SCRM_HOST_DATA_DIR:?}:/data
       - ${WA_SCRM_HOST_AI_ENV:?}:/run/wa-scrm/ai.env:ro
@@ -101,6 +102,7 @@ services:
       - WA_SCRM_MIN_FREE_MB=${WA_SCRM_MIN_FREE_MB:-1400}
       - WA_SCRM_OPENWA_MEMORY_MB=${WA_SCRM_OPENWA_MEMORY_MB:-1536}
       - WA_SCRM_SERVER_MEMORY_MB=${WA_SCRM_SERVER_MEMORY_MB:-512}
+      - TZ=${WA_SCRM_TZ:-Asia/Shanghai}
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock
       - ${WA_SCRM_HOST_DATA_DIR:?}:/data

@@ -1026,3 +1026,70 @@ test('P2-b: cross-site split overview, master-only shared assets, and atomic acc
     masterApi.close();
   }
 });
+
+test('P3-a: overview honors tzOffset across UTC/UTC+8 midnight boundary and wa event table builds secondary indexes', async () => {
+  const { DatabaseSync } = require('node:sqlite');
+  const openwaLink = require('./openwa-link.cjs');
+  const dir = path.join(tmp, 'p3a-suite');
+  // Fixed instant: 2026-11-28T18:00:00Z == 2026-11-29 02:00 Beijing (UTC+8, tzOffset=-480).
+  const fixedNow = Date.UTC(2026, 10, 28, 18, 0, 0, 0);
+  const masterApi = siteApi.create({ dir, siteId: 'master', now: () => fixedNow });
+  const srv = http.createServer((req, res) => masterApi.handle(req, res, new URL(req.url, 'http://localhost').pathname));
+  await new Promise(resolve => srv.listen(0, '127.0.0.1', resolve));
+  const base = `http://127.0.0.1:${srv.address().port}`;
+  try {
+    await masterApi.auth.createUser({ username: 'lead', name: 'Lead', role: 'supervisor', password: 'LeadPassword123', mustChange: false });
+    await masterApi.auth.createUser({ username: 'night', name: 'NightShift', role: 'agent', site: 'night', password: 'NightPassword123', mustChange: false });
+    const leadCookie = cookieOf(await call('/api/auth/login', { base, method: 'POST', body: { username: 'lead', password: 'LeadPassword123' } }));
+
+    // Seed night subsite: customer & message at 2026-11-28T17:30:00Z (Beijing 2026-11-29 01:30).
+    const nightStore = openData(path.join(dir, 'site-night.db'), { now: () => fixedNow });
+    const nightAt = Date.UTC(2026, 10, 28, 17, 30, 0, 0);
+    nightStore.write({
+      baseVersion: 0, by: 'night',
+      set: {
+        accounts: [{ id: 'a1', name: 'Night WA', state: 'online', linked: true }],
+        'customers/c1': { id: 'c1', name: 'Night Lead', createdAt: new Date(nightAt).toISOString(), lastAt: nightAt },
+        'messages/c1': [{ id: 'm1', side: 'out', text: 'Hi', at: nightAt }],
+        tasks: [
+          { id: 't_prev', customer: 'c1', title: 'Yesterday', due: '2026-11-28', done: false },
+          { id: 't_bj_today', customer: 'c1', title: 'Beijing today', due: '2026-11-29', done: false },
+        ],
+      },
+    });
+    nightStore.close();
+
+    // Open wa-night.db via openwa-link so indexes are created, and insert a sent row at 17:30Z.
+    const waLink = openwaLink.create({ dir, siteId: 'night', site: masterApi, now: () => fixedNow, sync: { every: 0 } });
+    waLink.store.addRequest('req_night_1', 'digest_1');
+    waLink.store.finishRequest('req_night_1', { status: 200, messageId: 'wamid_night_1' });
+    waLink.close();
+    const wdb = new DatabaseSync(path.join(dir, 'wa-night.db'));
+    wdb.prepare('UPDATE sent SET at = ? WHERE request = ?').run(new Date(nightAt).toISOString(), 'req_night_1');
+    const idxNames = wdb.prepare("PRAGMA index_list('event')").all().map(r => r.name);
+    wdb.close();
+    assert.ok(idxNames.includes('idx_event_account_name_seq'), 'event(account, name, seq) index must exist');
+    assert.ok(idxNames.includes('idx_event_name_seq'), 'event(name, seq) index must exist');
+
+    // Request with Beijing tzOffset=-480: 2026-11-28 is overdue, 2026-11-29 is today, 17:30Z counts as Beijing today.
+    const bj = await call('/api/auth/sites/overview?tzOffset=-480', { base, cookie: leadCookie });
+    assert.equal(bj.status, 200);
+    const bjSite = bj.json.sites.find(s => s.siteId === 'night');
+    assert.equal(bjSite.todayNewCustomers, 1);
+    assert.equal(bjSite.todayOutMessages, 1);
+    assert.equal(bjSite.todayWebSentCount, 1);
+    assert.equal(bjSite.overdueTasks, 1);
+    assert.equal(bjSite.todayDueTasks, 1);
+
+    // Same instant with UTC tzOffset=0: 2026-11-28 is still today (0 overdue), 2026-11-29 is tomorrow.
+    const utc = await call('/api/auth/sites/overview?tzOffset=0', { base, cookie: leadCookie });
+    assert.equal(utc.status, 200);
+    const utcSite = utc.json.sites.find(s => s.siteId === 'night');
+    assert.equal(utcSite.overdueTasks, 0);
+    assert.equal(utcSite.todayDueTasks, 1);
+  } finally {
+    srv.closeAllConnections();
+    srv.close();
+    masterApi.close();
+  }
+});

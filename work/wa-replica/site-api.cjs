@@ -125,12 +125,10 @@ function create({ dir, siteId = 'default', now, workspaces = null }) {
   }
   const currentTime = () => (typeof now === 'function' ? now() : Date.now());
   // Read-only cross-site summary compatible with both split (customers/<id>) and legacy monolithic doc rows.
-  function readSiteSnapshot(id) {
+  function readSiteSnapshot(id, tzOffset) {
     const t = currentTime();
-    const dayStart = new Date(t);
-    dayStart.setHours(0, 0, 0, 0);
-    const dayStartMs = dayStart.getTime();
-    const todayLocal = lcLocalDateStr(dayStart);
+    const todayLocal = lcLocalDateStr(t, tzOffset);
+    const dayStartMs = lcTaskStartMs(todayLocal, tzOffset);
     const result = {
       waStatus: 'unlinked',
       totalCustomers: 0,
@@ -166,21 +164,21 @@ function create({ dir, siteId = 'default', now, workspaces = null }) {
         const openTasksByCustomer = new Map();
         for (const task of tasks) {
           if (!task || task.done) continue;
-          if (lcTaskIsOverdue(task.due, t)) result.overdueTasks += 1;
-          else if (lcTaskIsToday(task.due, t)) result.todayDueTasks += 1;
+          if (lcTaskIsOverdue(task.due, t, tzOffset)) result.overdueTasks += 1;
+          else if (lcTaskIsToday(task.due, t, tzOffset)) result.todayDueTasks += 1;
           if (task.customer) {
             const list = openTasksByCustomer.get(task.customer) || [];
             list.push(task);
             openTasksByCustomer.set(task.customer, list);
           }
         }
-        for (const list of openTasksByCustomer.values()) list.sort((a, b) => (lcTaskStartMs(a.due) || 0) - (lcTaskStartMs(b.due) || 0));
+        for (const list of openTasksByCustomer.values()) list.sort((a, b) => (lcTaskStartMs(a.due, tzOffset) || 0) - (lcTaskStartMs(b.due, tzOffset) || 0));
         result.totalCustomers = customers.length;
         for (const c of customers) {
           if (!c || typeof c !== 'object') continue;
           if (c.createdAt) {
             const cMs = Date.parse(c.createdAt);
-            if (Number.isFinite(cMs) && lcLocalDateStr(new Date(cMs)) === todayLocal) result.todayNewCustomers += 1;
+            if (Number.isFinite(cMs) && lcLocalDateStr(cMs, tzOffset) === todayLocal) result.todayNewCustomers += 1;
           }
           if (Number.isFinite(c.lastAt) && c.lastAt > result.lastActiveAt) result.lastActiveAt = c.lastAt;
           const mlist = messages.get(c.id) || [];
@@ -199,7 +197,7 @@ function create({ dir, siteId = 'default', now, workspaces = null }) {
           const ackAt = Number(c.ackAt) || 0;
           if (ackAt > 0 && lastAt > 0 && lastAt <= ackAt) continue;
           const nextTask = (openTasksByCustomer.get(c.id) || [])[0] || null;
-          if (lcAwaitingTaskSuppressed(nextTask, lastAt, t)) continue;
+          if (lcAwaitingTaskSuppressed(nextTask, lastAt, t, tzOffset)) continue;
           result.awaitingReplyCount += 1;
           if (lastAt > 0) {
             const waitMs = t - lastAt;
@@ -485,6 +483,9 @@ function create({ dir, siteId = 'default', now, workspaces = null }) {
     // Lightweight cross-site operations summary for supervisors and administrators (split-compatible, read-only).
     'GET /api/auth/sites/overview': async req => {
       const actor = manager(req);
+      const rawTz = new URL(req.url || '/', 'http://localhost').searchParams.get('tzOffset');
+      const parsedTz = rawTz !== null && /^-?\d+$/.test(rawTz.trim()) ? Number(rawTz.trim()) : undefined;
+      const tzOffset = Number.isFinite(parsedTz) && parsedTz >= -840 && parsedTz <= 840 ? parsedTz : undefined;
       const grouped = new Map();
       for (const account of auth.listUsers()) {
         if (account.role !== 'agent') continue;
@@ -502,7 +503,7 @@ function create({ dir, siteId = 'default', now, workspaces = null }) {
           employees,
           disabled: active.length === 0,
           ...(ws ? { workspaceState: ws } : {}),
-          ...readSiteSnapshot(id),
+          ...readSiteSnapshot(id, tzOffset),
         };
       });
       console.log(`site overview read user=${actor.username} sites=${sites.length}`);

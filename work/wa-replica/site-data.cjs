@@ -164,7 +164,10 @@ function openData(file, { now = () => Date.now() } = {}) {
   }
 
   const lastSaves = (count = 20) => db.prepare('SELECT version, at, by, keys FROM saves ORDER BY version DESC LIMIT ?').all(count);
-  return { read, write, replace, purge, lastSaves, close: () => { try { db.exec('PRAGMA wal_checkpoint(TRUNCATE)'); } catch {} db.close(); } };
+  // Low-frequency periodic WAL checkpoint keeps long-running sub-sites from accumulating multi-MB -wal files.
+  const walTimer = setInterval(() => { try { db.exec('PRAGMA wal_checkpoint(TRUNCATE)'); } catch {} }, 6 * 60 * 60 * 1000);
+  walTimer.unref();
+  return { read, write, replace, purge, lastSaves, close: () => { clearInterval(walTimer); try { db.exec('PRAGMA wal_checkpoint(TRUNCATE)'); } catch {} db.close(); } };
 }
 
 module.exports = { openData, KEY, MAX_VALUE };

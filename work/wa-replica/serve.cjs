@@ -122,15 +122,26 @@ server.listen(port, process.env.WA_SCRM_LISTEN || '127.0.0.1', () => {
   console.log('PREVIEW_URL=http://127.0.0.1:' + server.address().port);
 });
 let closing = false;
+let closed = false;
+function closeResources() {
+  if (closed) return;
+  closed = true;
+  try { waLink?.close?.(); } catch {}
+  try { site?.close?.(); } catch {}
+  try { aiRelay.close?.(); } catch {}
+}
 function shutdown() {
   if (closing) return;
   closing = true;
-  const force = setTimeout(() => process.exit(0), 5000);
+  // Close active long-poll connections after a brief drain so SQLite WAL truncation runs cleanly within docker stop.
+  const drain = setTimeout(() => { server.closeAllConnections?.(); }, 1500);
+  drain.unref();
+  const force = setTimeout(() => { closeResources(); process.exit(0); }, 5000);
   force.unref();
   server.close(() => {
-    try { waLink?.close?.(); } catch {}
-    try { site?.close?.(); } catch {}
-    try { aiRelay.close?.(); } catch {}
+    clearTimeout(drain);
+    clearTimeout(force);
+    closeResources();
     process.exit(0);
   });
   server.closeIdleConnections?.();

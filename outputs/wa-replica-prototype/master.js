@@ -133,7 +133,7 @@
       render();
     }
     const [list, accounts, sharedRes] = await Promise.all([
-      get('/api/auth/sites/overview'),
+      get('/api/auth/sites/overview' + '?tzOffset=' + new Date().getTimezoneOffset()),
       get('/api/auth/users'),
       get('/api/site/shared'),
     ]);
