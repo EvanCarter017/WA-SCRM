@@ -568,9 +568,9 @@ test('employees from the supervisor page, where the platform makes sub-sites: th
     // which is that account's: a new employee of that name is refused before the provisioner is asked
     asked.length = 0;
     assert.deepEqual([(await send('/api/auth/users', ivo, { username: 'nowhere', name: 'Nowhere', role: 'agent' })).json, asked], [{ error: 'workspace-exists' }, []]);
-    // a supervisor: the account only
+    // a supervisor: managed by an administrator only, touches no workspace
     asked.length = 0;
-    assert.deepEqual([(await send('/api/auth/users/disable', ivo, { username: 'sven' })).json, (await send('/api/auth/users/enable', ivo, { username: 'sven' })).json, asked], [{ ok: true }, { ok: true }, []]);
+    assert.deepEqual([(await send('/api/auth/users/disable', joy, { username: 'sven' })).json, (await send('/api/auth/users/enable', joy, { username: 'sven' })).json, asked], [{ ok: true }, { ok: true }, []]);
     // the provisioner does not answer: the list is there without the states, and no employee is made
     reachable = false;
     const blind = await sites();
