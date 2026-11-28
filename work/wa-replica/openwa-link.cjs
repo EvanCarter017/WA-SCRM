@@ -9,6 +9,7 @@
 //   GET  /api/wa/status                          is the link set up and reachable; the numbers and their state
 //   POST /api/wa/link    { account, fresh? }     creates the number's session if needed and starts it; with fresh,
 //                                                a session that waits for the scan is started anew (a new QR code)
+//   POST /api/wa/link/stop { account }           stops a session that is still waiting for a scan (aligns with WhatsApp Web)
 //   GET  /api/wa/link?account=<id>               the number's state; while it waits for the scan, the QR code
 //   POST /api/wa/unlink  { account }             unlinks the phone and removes the session
 //   POST /api/wa/send    { account, to, text, requestId }
@@ -49,6 +50,9 @@ const SYNC_EVERY_MS = Number(process.env.WA_SCRM_OPENWA_SYNC_MS) || 15 * 60 * 10
 const SYNC_PAUSE_MS = process.env.WA_SCRM_OPENWA_SYNC_PAUSE_MS === undefined ? 1000 : Number(process.env.WA_SCRM_OPENWA_SYNC_PAUSE_MS);
 const SYNC_MESSAGES = 50;
 const SYNC_SKIP = ['unknown', 'masked', 'revoked'];
+// How long a session waiting for a QR scan may stay running before the server stops it automatically, so OpenWA
+// does not keep renewing QR codes against WhatsApp forever (aligned with WhatsApp Web's ~3 min pause).
+const QR_IDLE_MS = process.env.WA_SCRM_OPENWA_QR_IDLE_MS === undefined ? 210000 : Number(process.env.WA_SCRM_OPENWA_QR_IDLE_MS);
 // Media: the largest file taken over, how long OpenWA may take, how many of a chat's latest messages are read
 // again for the media of one that OpenWA holds no copy of, and how long a file that could not be had is not
 // asked for again.
@@ -86,7 +90,7 @@ const CHAT = /^[0-9]{5,20}@(c\.us|lid)$/;
 // What OpenWA is asked to deliver. Group, call, presence and QR events are not used.
 const EVENTS = ['message.received', 'message.sent', 'message.ack', 'message.revoked', 'message.edited', 'session.status', 'session.authenticated', 'session.disconnected', 'session.restriction'];
 // OpenWA's session states in this project's words.
-const STATES = { created: 'starting', initializing: 'starting', qr_ready: 'scan', authenticating: 'verifying', ready: 'online', disconnected: 'offline', action_required: 'attention', failed: 'failed' };
+const STATES = { created: 'starting', initializing: 'starting', qr_ready: 'scan', authenticating: 'verifying', ready: 'online', disconnected: 'offline', stopped: 'offline', action_required: 'attention', failed: 'failed' };
 const RECEIPTS = ['sent', 'delivered', 'read', 'played', 'failed'];
 // The receipts that say more than "sent", from the least to the most. A message of the number is given the best
 // of them that reached the link before the message itself did.
@@ -287,10 +291,56 @@ function openStore(file, now) {
 // site is what site-api.cjs's create() returned; it says who is signed in.
 // sync says how the link catches up: every (milliseconds between two rounds; 0 for none), pause (between two
 // chats), delay (before a run that something triggered).
-function create({ dir, siteId, site, now = () => Date.now(), sync = { every: SYNC_EVERY_MS, pause: SYNC_PAUSE_MS, delay: 3000 } }) {
+function create({ dir, siteId, site, now = () => Date.now(), sync = { every: SYNC_EVERY_MS, pause: SYNC_PAUSE_MS, delay: 3000 }, qrIdleMs = QR_IDLE_MS }) {
   const store = openStore(path.join(dir, `wa-${siteId}.db`), now);
   const waiting = new Set();
   const wake = () => { for (const release of [...waiting]) release(); };
+  const scanTimers = new Map();
+  const clearScanTimer = account => {
+    const timer = scanTimers.get(account);
+    if (!timer) return;
+    clearTimeout(timer);
+    scanTimers.delete(account);
+  };
+  async function stopIdleQr(account, reason = 'qr-timeout') {
+    clearScanTimer(account);
+    const config = loadConfig(), row = store.account(account);
+    if (!config.configured || !row) return { ok: true, stopped: false };
+    const session = await ask(config, 'GET', `/api/sessions/${row.session}`);
+    if (session.status !== 200) return { ok: true, stopped: false };
+    if (!['created', 'initializing', 'qr_ready'].includes(session.body?.status)) return { ok: true, stopped: false };
+    const stopped = await ask(config, 'POST', `/api/sessions/${row.session}/stop`);
+    if (stopped.status === 200 || stopped.status === 400) {
+      console.log(`wa link stop account=${row.id} reason=${reason}`);
+      return { ok: true, stopped: stopped.status === 200 };
+    }
+    return { ok: true, stopped: false };
+  }
+  function armScanTimer(account, { reset = false } = {}) {
+    if (qrIdleMs <= 0) return;
+    if (!reset && scanTimers.has(account)) return;
+    clearScanTimer(account);
+    const timer = setTimeout(() => {
+      scanTimers.delete(account);
+      stopIdleQr(account, 'qr-timeout').catch(() => {});
+    }, qrIdleMs);
+    timer.unref();
+    scanTimers.set(account, timer);
+  }
+  async function sweepIdleQr() {
+    if (qrIdleMs <= 0) return;
+    const config = loadConfig();
+    if (!config.configured) return;
+    const rows = store.accounts();
+    if (!rows.length) return;
+    const list = await ask(config, 'GET', '/api/sessions');
+    if (list.status !== 200 || !Array.isArray(list.body)) return;
+    for (const row of rows) {
+      const session = list.body.find(s => s.id === row.session);
+      if (session?.status === 'qr_ready') armScanTimer(row.id, { reset: false });
+      else if (session && session.status !== 'created' && session.status !== 'initializing') clearScanTimer(row.id);
+    }
+  }
   // The page that reads the event feed. Another page that claims the feed takes it over.
   let holder = null;
 
@@ -608,14 +658,23 @@ function create({ dir, siteId, site, now = () => Date.now(), sync = { every: SYN
         session = await ask(config, 'GET', `/api/sessions/${row.session}`);
         if (session.status !== 200) throw problem('gateway-failed');
       }
-      if (['created', 'disconnected', 'failed'].includes(session.body.status)) {
+      if (['created', 'disconnected', 'stopped', 'failed'].includes(session.body.status)) {
         const started = await ask(config, 'POST', `/api/sessions/${row.session}/start`);
         session = started.status === 200 ? started : await ask(config, 'GET', `/api/sessions/${row.session}`);
         if (session.status !== 200) throw problem('gateway-failed');
       }
       const result = await linkView(config, row, session.body);
+      if (['starting', 'scan'].includes(result.state)) armScanTimer(account, { reset: true });
+      else clearScanTimer(account);
       console.log(`wa link ok account=${account} state=${result.state}`);
       return result;
+    },
+    'POST /api/wa/link/stop': async req => {
+      employee(req);
+      settings();
+      const { account } = await readJson(req);
+      if (typeof account !== 'string' || !ACCOUNT.test(account)) throw problem('invalid-request');
+      return stopIdleQr(account, 'client-stop');
     },
     'GET /api/wa/link': async (req, url) => {
       employee(req);
@@ -623,9 +682,15 @@ function create({ dir, siteId, site, now = () => Date.now(), sync = { every: SYN
       const row = store.account(url.searchParams.get('account') || '');
       if (!row) throw problem('unknown-account');
       const session = await ask(config, 'GET', `/api/sessions/${row.session}`);
-      if (session.status === 404) return view(row.id, null);
+      if (session.status === 404) {
+        clearScanTimer(row.id);
+        return view(row.id, null);
+      }
       if (session.status !== 200) throw problem('gateway-failed');
-      return linkView(config, row, session.body);
+      const result = await linkView(config, row, session.body);
+      if (['starting', 'scan'].includes(result.state)) armScanTimer(row.id, { reset: false });
+      else clearScanTimer(row.id);
+      return result;
     },
     'POST /api/wa/unlink': async req => {
       employee(req);
@@ -633,6 +698,7 @@ function create({ dir, siteId, site, now = () => Date.now(), sync = { every: SYN
       const { account } = await readJson(req);
       const row = store.account(typeof account === 'string' ? account : '');
       if (!row) throw problem('unknown-account');
+      clearScanTimer(row.id);
       // Logging out fails for a session that is not running; removing the session is what counts.
       await ask(config, 'POST', `/api/sessions/${row.session}/logout`);
       const removed = await ask(config, 'DELETE', `/api/sessions/${row.session}`);
@@ -788,6 +854,7 @@ function create({ dir, siteId, site, now = () => Date.now(), sync = { every: SYN
         wake();
         // A message that came through the hook needs no fetching later; a number that came online is caught up.
         if ((delivery.event === 'message.received' || delivery.event === 'message.sent') && CHAT.test(String(data.chatId || '')) && Number(data.timestamp) > 0) store.keepChat(row.id, String(data.chatId), Number(data.timestamp), false);
+        if (delivery.event === 'session.authenticated' || delivery.event === 'session.disconnected' || (delivery.event === 'session.status' && ['ready', 'disconnected', 'failed', 'stopped'].includes(data.status))) clearScanTimer(row.id);
         if (delivery.event === 'session.authenticated' || (delivery.event === 'session.status' && data.status === 'ready')) syncSoon(row.id);
       }
       return { ok: true, stored };
@@ -864,7 +931,7 @@ function create({ dir, siteId, site, now = () => Date.now(), sync = { every: SYN
       if (chats) console.log(`wa sync ok account=${account} chats=${chats} messages=${messages}`);
     }
   }
-  const syncAll = async () => { for (const row of store.accounts()) await syncAccount(row.id); };
+  const syncAll = async () => { await sweepIdleQr().catch(() => {}); for (const row of store.accounts()) await syncAccount(row.id); };
   const timers = new Set();
   // Runs soon, not at once: a number that just came online settles first, and several triggers become one run.
   function syncSoon(account) {
@@ -879,7 +946,7 @@ function create({ dir, siteId, site, now = () => Date.now(), sync = { every: SYN
     timers.add(every);
   }
 
-  return { handle, store, sync: syncAccount, close: () => { for (const timer of timers) clearTimeout(timer); wake(); store.close(); } };
+  return { handle, store, sync: syncAccount, sweepIdleQr, close: () => { for (const timer of timers) clearTimeout(timer); for (const timer of scanTimers.values()) clearTimeout(timer); scanTimers.clear(); wake(); store.close(); } };
 }
 
 module.exports = { create, loadConfig, present, signed, mediaKind, sendForm, EVENTS, STATES };

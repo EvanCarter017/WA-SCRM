@@ -6,7 +6,7 @@ const assert = require('node:assert/strict');
 
 const root = path.resolve(__dirname, '../..');
 const out = path.join(root, 'outputs/wa-replica-prototype');
-const read = p => fs.readFileSync(p, 'utf8').replace(/^\uFEFF/, '');
+const read = p => fs.readFileSync(p, 'utf8').replace(/^\uFEFF/, '').replace(/\r\n/g, '\n');
 const json = p => JSON.parse(read(p));
 
 // 1. Verify historical baseline files remain untouched when present locally
@@ -218,7 +218,7 @@ for (const required of ["fetch('/api/ai/reply', {", 'function aiTranslateDraft(c
 for (const required of ["const ACTIONS = { '/api/ai/translate': ['translate', translate], '/api/ai/reply': ['reply', reply], '/api/ai/rewrite': ['rewrite', rewrite] };", 'function replyPrompt({ to, tone, business })', 'const MAX_CONTEXT_MESSAGES = 6;']) {
   assert(relaySource.includes(required), `ai-relay.cjs is missing ${required}`);
 }
-for (const required of ["aiDraftHint(c)+'</span>'+aiGuardHTML(c)+priceQuoteButton()", "<span class=\"composer-keys\">'+icon('Keyboard')+aiEnterHint(c)+'</span>"]) {
+for (const required of ['aiDraftBadge(c)', '<span class="composer-keys"']) {
   assert(appJs.includes(required), `the message box must take its hint, guard switch and Enter line from the AI module (${required})`);
 }
 assert(!appJs.includes("'发送译文':'发送原文'"), 'the fixed hint texts of the baseline must be replaced');
@@ -494,7 +494,7 @@ for (const required of ['function aiCustomerLanguage(c) {', 'function aiLanguage
 assert(!/language: '其他'/.test(read(path.join(__dirname, 'fidelity-openwa.js'))), 'a customer made from a WhatsApp chat must not get a preset language');
 assert(read(path.join(__dirname, 'fidelity-openwa.js')).includes("const chosenFrom = document.activeElement?.tagName === 'SELECT' && document.activeElement.closest('.lc-chat-strip, .source-strip, .composer-tools');"), 'a refresh must not draw the page again under a list box that is being chosen from');
 assert.equal((appJs.match(/\.language (===|!==) '其他'/g) || []).length, 1, 'whether a customer has a language is asked through aiCustomerLanguage, the only place that knows the old value');
-assert(appJs.includes("<div class=\"composer-tools\">'+aiLanguagePicker(c)+'<span class=\"language-hint\">'") && appJs.includes("esc(aiLanguageLabel(c))+' · '+aiDraftHint(c)"), 'the message box must offer the choice of the customer\'s language and show it (plan 090: in its toolbar)');
+assert(appJs.includes("<div class=\"composer-tools\">'+aiLanguagePicker(c)+aiGuardHTML(c)") && appJs.includes('aiSyncDraftHint(c);'), 'the message box must offer the choice of the customer\'s language (aligned with WhatsApp Web)');
 // The price list: a file a person uploads is read in the browser by pricefile.js — the built copy of
 // fidelity-pricefile.js, which the page loads before the app. Neither the reader nor the page module calls a
 // server or runs what a file holds, and the button "报价" puts a price into the message box without sending.
@@ -508,7 +508,7 @@ assert(!/\bsend\s*\(/.test(pricePage), 'the price list must not send a message')
 for (const required of ['function priceQuoteButton() {', 'function renderPriceList() {', 'window.WA_PRICE_FILE.read(new Uint8Array(await file.arrayBuffer()))', "fidButton('确认使用', 'priceUse', '', 'blue')", 'priceInsert: () => {', "box.dispatchEvent(new Event('input', { bubbles: true }));"]) {
   assert(pricePage.includes(required), `fidelity-pricelist.js is missing ${required}`);
 }
-for (const required of ["+aiGuardHTML(c)+priceQuoteButton()+'<button type=\"button\" class=\"composer-chip\" data-action=\"quickAll\"", "ai:'AI 能力',prices:'价格表'}", 'ai:renderAiPage,prices:renderPriceList}', "renderItem('prices', views.prices)"]) {
+for (const required of ["+aiGuardHTML(c)+'<span class=\"composer-tools-sep\" aria-hidden=\"true\"></span>'+priceQuoteButton()+aiRewriteButton()", "ai:'AI 能力',prices:'价格表'}", 'ai:renderAiPage,prices:renderPriceList}', "renderItem('prices', views.prices)"]) {
   assert(appJs.includes(required), `app.js is missing ${required}`);
 }
 // In the rows of the list of conversations the dot of the number is drawn only when the number is not connected.
@@ -646,10 +646,14 @@ assert(read(path.join(__dirname, 'fidelity.css')).includes('background:var(--col
 const keptColumns = [...read(path.join(__dirname, 'fidelity-lifecycle.css')).matchAll(/\.fid-customer-table col:nth-child\((\d+)\) \{ width: ([\d.]+)%; \}/g)];
 assert.equal(keptColumns.length, 13, 'the customer list must give its thirteen columns a width each');
 assert.equal(Math.round(keptColumns.reduce((sum, m) => sum + Number(m[2]), 0) * 10) / 10, 100, 'the customer list\'s columns must add up to 100%');
-// The QR dialog (plan 091): while a code waits to be scanned it asks every ten seconds and for three minutes at most,
-// then offers 刷新二维码; a scan that went through is told by the feed whenever it comes.
-for (const required of ['const OPENWA_SCAN_POLL_MS = 10000, OPENWA_BUSY_POLL_MS = 2000, OPENWA_SCAN_LIMIT_MS = 180000;', "pair.timer = setTimeout(() => openwaPoll(pair), pair.phase === 'scan' ? OPENWA_SCAN_POLL_MS : OPENWA_BUSY_POLL_MS);", 'Date.now() - pair.scanSince > OPENWA_SCAN_LIMIT_MS', "fidButton(pair.expired ? '刷新二维码' : '重试','openwaRetry'", "if (e.kind === 'state' && e.state === 'online') {"]) {
-  assert(appJs.includes(required), `the QR dialog must ask the server less often (plan 091): ${required}`);
+// The QR dialog (plan 091 + WhatsApp Web server auto-stop alignment): while a code waits to be scanned it asks
+// every ten seconds and for three minutes at most, stops the OpenWA scan session on expiry/close, and offers
+// 刷新二维码; a scan that went through is told by the feed whenever it comes (for both new and existing accounts).
+for (const required of ['const OPENWA_SCAN_POLL_MS = 10000, OPENWA_BUSY_POLL_MS = 2000, OPENWA_SCAN_LIMIT_MS = 180000, OPENWA_PAIR_ERROR_MAX = 5;', 'openwaStopScan(pair.accountId);', 'Date.now() - pair.scanSince > OPENWA_SCAN_LIMIT_MS', "fidButton(pair.expired ? '刷新二维码' : '重试','openwaRetry'", "if (e.kind === 'state' && e.state === 'online') {"]) {
+  assert(appJs.includes(required), `the QR dialog must align with WhatsApp Web: ${required}`);
+}
+for (const required of ["'POST /api/wa/link/stop': async req => {", 'function armScanTimer(account,', 'async function stopIdleQr(account,']) {
+  assert(read(path.join(__dirname, 'openwa-link.cjs')).includes(required), `openwa-link.cjs must stop idle QR sessions: ${required}`);
 }
 assert(!appJs.includes('setTimeout(() => openwaPoll(pair), 2000)'), 'the QR dialog must not ask every two seconds while a code waits to be scanned');
 // The WhatsApp API page (plan 090): 号码管理 is a page of its own in the place of 账号列表 — in the menu, among the tabs
@@ -679,7 +683,7 @@ for (const required of ["'/api/ai/rewrite': ['rewrite', rewrite]", 'function rew
   assert(relaySource.includes(required), `ai-relay.cjs is missing ${required}`);
 }
 assert(!/persona/i.test(relaySource.slice(relaySource.indexOf('function replyPrompt('), relaySource.indexOf('function replyTurn('))) && !/persona/i.test(aiSource.slice(aiSource.indexOf('function aiOutboundInput('), aiSource.indexOf('// Send guard.'))), 'translating a reply must not use a persona');
-assert(appJs.includes("<span>快捷回复</span></button>'+aiRewriteButton()+'<span class=\"composer-keys\">"), 'the 改写 chip must sit in the toolbar of the message box');
+assert(appJs.includes('priceQuoteButton()+aiRewriteButton()'), 'the 改写 chip must sit in the toolbar of the message box');
 const summary = {
   version: req.version,
   status: 'passed',

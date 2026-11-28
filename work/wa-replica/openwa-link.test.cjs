@@ -215,7 +215,7 @@ test('without settings the link says so; every route but the hook needs the sub-
   assert.deepEqual([(await call('/api/wa/status', { cookie: other })).status, (await post('/api/wa/link', { account: 'a1' }, other)).status], [403, 403]);
   const boss = await member('boss', 'supervisor', null);
   assert.deepEqual((await call('/api/wa/status', { cookie: boss })).json, { configured: true, reachable: true, accounts: [] }, 'a supervisor reads the status');
-  for (const [pathname, body] of [['/api/wa/link', { account: 'a1' }], ['/api/wa/unlink', { account: 'a1' }], ['/api/wa/send', { account: 'a1', to: '15550001111@c.us', text: 'x', requestId: 'req-00000000' }], ['/api/wa/claim', { client: 'client-0001' }]]) {
+  for (const [pathname, body] of [['/api/wa/link', { account: 'a1' }], ['/api/wa/link/stop', { account: 'a1' }], ['/api/wa/unlink', { account: 'a1' }], ['/api/wa/send', { account: 'a1', to: '15550001111@c.us', text: 'x', requestId: 'req-00000000' }], ['/api/wa/claim', { client: 'client-0001' }]]) {
     assert.deepEqual((await post(pathname, body, boss)).json, { error: 'read-only' }, pathname);
   }
   assert.deepEqual((await call('/api/wa/events?after=0&client=client-0001', { cookie: boss })).json, { error: 'read-only' });
@@ -279,7 +279,60 @@ test('a fresh QR code on request: a number that waits for the scan is started an
   assert.deepEqual((await call('/api/wa/link?account=a5', { cookie: lin })).json.qr, QR + '2');
   Object.assign(session, { status: 'ready', phone: '15550005555' });
   assert.deepEqual([(await post('/api/wa/link', { account: 'a5', fresh: true })).json.state, stops()], ['online', 1], 'a linked number is never stopped');
+  assert.deepEqual((await post('/api/wa/link/stop', { account: 'a5' })).json, { ok: true, stopped: false }, 'link/stop never stops an online number');
+  assert.equal(stops(), 1);
   assert.equal((await post('/api/wa/unlink', { account: 'a5' })).status, 200);
+});
+
+test('idle QR sessions are stopped on request and automatically after qrIdleMs, never while online', async () => {
+  // Explicit stop from the page (expired QR dialog or closed reconnect dialog).
+  const first = await post('/api/wa/link', { account: 'a6' });
+  assert.equal(first.json.state, 'scan');
+  const s6 = gwSessionOf('a6');
+  const stopped = await post('/api/wa/link/stop', { account: 'a6' });
+  assert.deepEqual([stopped.status, stopped.json, s6.status], [200, { ok: true, stopped: true }, 'disconnected']);
+  assert.deepEqual((await post('/api/wa/link/stop', { account: 'a6' })).json, { ok: true, stopped: false }, 'already stopped is a safe no-op');
+  assert.equal((await post('/api/wa/link/stop', { account: 'bad-id' })).status, 400);
+  // Clicking 刷新二维码 starts it again cleanly.
+  assert.equal((await post('/api/wa/link', { account: 'a6', fresh: true })).json.state, 'scan');
+  assert.equal((await post('/api/wa/unlink', { account: 'a6' })).status, 200);
+
+  // Automatic server-side timeout stops an unattended qr_ready session (e.g. closed tab), and GET polling does not extend it.
+  const shortDir = path.join(tmp, 'qr-idle');
+  const shortSite = siteApi.create({ dir: shortDir, siteId: 's2', now: () => clock });
+  const shortLink = openwaLink.create({ dir: shortDir, siteId: 's2', site: shortSite, now: () => clock, sync: { every: 0, pause: 0, delay: 20 }, qrIdleMs: 120 });
+  const shortServer = http.createServer((req, res) => {
+    const pathname = new URL(req.url, 'http://localhost').pathname;
+    return pathname.startsWith('/api/wa/') ? shortLink.handle(req, res, pathname) : shortSite.handle(req, res, pathname);
+  });
+  let shortPort;
+  await new Promise(resolve => shortServer.listen(0, '127.0.0.1', () => { shortPort = shortServer.address().port; resolve(); }));
+  try {
+    const base = `http://127.0.0.1:${shortPort}`;
+    const { password } = await shortSite.auth.createUser({ username: 'bob', role: 'agent', name: 'Bob', site: 's2' });
+    const login = await fetch(`${base}/api/auth/login`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ username: 'bob', password }) });
+    const cookie = cookieOf({ setCookie: login.headers.get('set-cookie') });
+    assert.equal((await call('/api/auth/password', { method: 'POST', cookie, base, body: { current: password, next: PASSWORD } })).status, 200);
+
+    const linked = await call('/api/wa/link', { method: 'POST', cookie, base, body: { account: 'q1' } });
+    assert.equal(linked.json.state, 'scan');
+    const sq = [...gw.sessions.values()].find(s => s.name === 's2-q1');
+    assert.equal(sq.status, 'qr_ready');
+    // Polling GET /api/wa/link halfway through must not push back the timeout.
+    await new Promise(resolve => setTimeout(resolve, 50));
+    assert.equal((await call('/api/wa/link?account=q1', { cookie, base })).json.state, 'scan');
+    await new Promise(resolve => setTimeout(resolve, 140));
+    assert.equal(sq.status, 'disconnected', 'unattended QR session is stopped automatically');
+
+    // Restarting via sweepIdleQr also catches a pre-existing qr_ready session and stops it after qrIdleMs.
+    Object.assign(sq, { status: 'qr_ready', engineLoaded: true });
+    await shortLink.sweepIdleQr();
+    await new Promise(resolve => setTimeout(resolve, 180));
+    assert.equal(sq.status, 'disconnected', 'sweepIdleQr arms auto-stop for lingering QR sessions');
+  } finally {
+    shortServer.close(); shortServer.closeAllConnections();
+    shortLink.close(); shortSite.close();
+  }
 });
 
 test('OpenWA down, or refusing the key: the status says so and nothing is half-done', async () => {

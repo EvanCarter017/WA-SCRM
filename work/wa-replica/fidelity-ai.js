@@ -231,10 +231,19 @@
     if (ui.view !== 'inbox' || !preview || $('#messages')?.dataset.customer !== c.id) return;
     preview.innerHTML = previewHTML(c);
     paintIcons(preview);
+    aiSyncDraftHint(c);
+  }
+  function aiDraftBadge(c) {
+    const state = aiDraftHint(c);
+    return state === '发送原文' ? '' : state;
+  }
+  function aiSyncDraftHint(c) {
     const hint = $('.language-hint');
     if (!hint) return;
-    hint.innerHTML = icon('Languages') + esc(aiLanguageLabel(c)) + ' · ' + aiDraftHint(c);
-    paintIcons(hint);
+    const badge = aiDraftBadge(c);
+    hint.textContent = badge;
+    hint.dataset.state = badge;
+    hint.hidden = !badge;
   }
 
   // What the relay gets for a reply: the text, the customer's language, the tone, the business description
@@ -281,6 +290,10 @@
     if (shortcut === 'Shift+Enter') return `${enter}；${named}`;
     return `${keys}；${named}`;
   }
+  function aiKeysShort(c) {
+    if (aiShortcutReady(c) && aiShortcut() === 'Enter') return 'Enter 翻译';
+    return aiGuardActive(c) ? 'Enter 先翻译' : 'Enter 发送';
+  }
   // The switch of the send guard, beside the message box. Shown only while the relay is in use.
   function aiGuardHTML(c) {
     if (aiRuntime.provider !== 'server' || !aiCustomerLanguage(c)) return '';
@@ -297,7 +310,7 @@
       paintIcons($('.composer-tools'));
       aiRefreshDraftPreview(c);
       const enter = $('.composer-keys');
-      if (enter) { enter.innerHTML = icon('Keyboard') + aiEnterHint(c); paintIcons(enter); }
+      if (enter) { enter.textContent = aiKeysShort(c); enter.title = aiEnterHint(c); }
     }
     toast(on ? '发送保护已开启。' : '发送保护已关闭，回复按原文直接发送。');
   }
@@ -718,7 +731,7 @@
   function aiLanguagePicker(c) {
     const current = aiCustomerLanguage(c);
     const listed = !current || AI_CUSTOMER_LANGUAGES.includes(current) ? AI_CUSTOMER_LANGUAGES : [current, ...AI_CUSTOMER_LANGUAGES];
-    return `<label class="ai-language-pick">${icon('Languages')}<span>客户语言</span><select class="fid-select" data-ai-language="${esc(c.id)}" aria-label="客户语言">${option('', '未选择（发送原文）', current)}${listed.map(language => option(language, language, current)).join('')}${option('__other', '其他语言…', current)}</select></label>${aiShortcutGear()}`;
+    return `<label class="ai-language-pick" title="客户语言">${icon('Languages')}<span class="sr-only">客户语言</span><select class="fid-select" data-ai-language="${esc(c.id)}" aria-label="客户语言">${option('', '客户语言：未选', current)}${listed.map(language => option(language, language, current)).join('')}${option('__other', '其他语言…', current)}</select></label>${aiShortcutGear()}`;
   }
   // Sets the customer's language ('' for none). A translation made for another language no longer fits the
   // draft, so the draft goes back to what was typed.

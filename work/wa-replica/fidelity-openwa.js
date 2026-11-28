@@ -13,7 +13,7 @@
   // every twenty — and for three minutes at most; then it says the code has expired and offers a new one, as
   // WhatsApp Web does (plan 091). While the code is being prepared or checked it asks every two seconds. A scan
   // that went through is told by the feed at once in either case.
-  const OPENWA_SCAN_POLL_MS = 10000, OPENWA_BUSY_POLL_MS = 2000, OPENWA_SCAN_LIMIT_MS = 180000;
+  const OPENWA_SCAN_POLL_MS = 10000, OPENWA_BUSY_POLL_MS = 2000, OPENWA_SCAN_LIMIT_MS = 180000, OPENWA_PAIR_ERROR_MAX = 5;
 
   async function openwaCall(method, path, body) {
     try {
@@ -24,6 +24,10 @@
     } catch (e) {
       return { status: 0, body: {} };
     }
+  }
+  function openwaStopScan(accountId, { keepalive = false } = {}) {
+    if (!accountId) return;
+    fetch('/api/wa/link/stop', { method: 'POST', keepalive, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ account: accountId }) }).catch(() => {});
   }
   const openwaProblem = answer => answer.status === 0 ? '无法连接服务器，请检查网络后重试。'
     : answer.status === 503 ? '服务器尚未接入 WhatsApp 连接，请联系管理员。'
@@ -270,36 +274,67 @@
   }
 
   function openwaNextPoll(pair) {
-    pair.timer = setTimeout(() => openwaPoll(pair), pair.phase === 'scan' ? OPENWA_SCAN_POLL_MS : OPENWA_BUSY_POLL_MS);
+    clearTimeout(pair.timer);
+    const delay = pair.pollErrors ? Math.min(30000, OPENWA_BUSY_POLL_MS * 2 ** pair.pollErrors)
+      : (pair.phase === 'scan' ? OPENWA_SCAN_POLL_MS : OPENWA_BUSY_POLL_MS);
+    pair.timer = setTimeout(() => openwaPoll(pair), delay);
   }
 
   async function openwaPoll(pair) {
-    if (openwaPairing !== pair) return;
-    const answer = await openwaCall('GET', 'link?account=' + encodeURIComponent(pair.accountId));
-    if (openwaPairing !== pair) return;
-    if (answer.status === 200) openwaPairStep(pair, answer.body);
-    else if (answer.status === 404) openwaPairStep(pair, { state: 'missing' });
-    if (openwaPairing !== pair) return;
-    if (pair.phase === 'scan' && (Date.now() - pair.qrAt > openwaQrLife || Date.now() - pair.scanSince > OPENWA_SCAN_LIMIT_MS)) {
-      // The code is no longer renewed, or three minutes have passed: the dialog stops asking. "刷新二维码" asks the
-      // server for a new one.
-      Object.assign(pair, { phase: 'error', qr: '', error: '二维码已过期，请点击「刷新二维码」获取新的二维码。', expired: true });
-      return openwaShowPairing();
+    if (openwaPairing !== pair || pair.polling) return;
+    pair.polling = true;
+    try {
+      const answer = await openwaCall('GET', 'link?account=' + encodeURIComponent(pair.accountId));
+      if (openwaPairing !== pair) return;
+      if (answer.status === 200) {
+        pair.pollErrors = 0;
+        openwaPairStep(pair, answer.body);
+      } else if (answer.status === 404) {
+        pair.pollErrors = 0;
+        openwaPairStep(pair, { state: 'missing' });
+      } else {
+        pair.pollErrors = (pair.pollErrors || 0) + 1;
+        if (pair.pollErrors >= OPENWA_PAIR_ERROR_MAX || Date.now() - (pair.startedAt || 0) > OPENWA_SCAN_LIMIT_MS) {
+          Object.assign(pair, { phase: 'error', qr: '', error: openwaProblem(answer) });
+          return openwaShowPairing();
+        }
+      }
+      if (openwaPairing !== pair) return;
+      const qrStale = pair.qr && pair.qrAt && Date.now() - pair.qrAt > openwaQrLife;
+      const scanTimedOut = pair.scanSince && Date.now() - pair.scanSince > OPENWA_SCAN_LIMIT_MS;
+      if (pair.phase === 'scan' && (qrStale || scanTimedOut)) {
+        // The code is no longer renewed, or three minutes have passed: stop polling and stop the OpenWA scan session
+        // so it does not keep requesting QR codes from WhatsApp in the background.
+        Object.assign(pair, { phase: 'error', qr: '', error: '二维码已过期，请点击「刷新二维码」获取新的二维码。', expired: true });
+        openwaStopScan(pair.accountId);
+        return openwaShowPairing();
+      }
+      if ((pair.phase === 'starting' || pair.phase === 'verifying') && Date.now() - (pair.startedAt || 0) > OPENWA_SCAN_LIMIT_MS) {
+        Object.assign(pair, { phase: 'error', qr: '', error: '二维码等待超时，请点击「刷新二维码」重试。', expired: true });
+        openwaStopScan(pair.accountId);
+        return openwaShowPairing();
+      }
+      if (pair.phase !== 'error') openwaNextPoll(pair);
+    } finally {
+      pair.polling = false;
     }
-    if (pair.phase !== 'error') openwaNextPoll(pair);
   }
 
   function openwaBeginPairing(mode, a) {
     if (openwaServer && !openwaServer.configured) return toast('服务器尚未接入 WhatsApp 连接，请联系管理员。');
-    const pair = openwaPairing = { mode, accountId: a?.id || nextId('a'), label: a ? a.name + (fidPhoneDigits(a.number).length >= 7 ? ' · ' + a.number : '') : '', phase: 'starting', qr: '', error: '', held: [] };
+    if (openwaPairing) openwaAbandon(openwaPairing);
+    const pair = openwaPairing = { mode, accountId: a?.id || nextId('a'), label: a ? a.name + (fidPhoneDigits(a.number).length >= 7 ? ' · ' + a.number : '') : '', phase: 'starting', qr: '', error: '', held: [], startedAt: Date.now(), scanSince: 0, qrAt: 0, pollErrors: 0, polling: false };
     openwaShowPairing();
     openwaRequestLink(pair);
   }
 
-  // The dialog was closed before the number came online. A number that was never linked leaves nothing behind.
+  // The dialog was closed before the number came online. A number that was never linked leaves nothing behind;
+  // an existing number stops waiting for a scan so OpenWA does not keep refreshing QR codes.
   function openwaAbandon(pair) {
     clearTimeout(pair.timer);
-    if (!pair.done && !account(pair.accountId)?.linked) openwaCall('POST', 'unlink', { account: pair.accountId });
+    if (pair.done) return;
+    if (!account(pair.accountId)?.linked) openwaCall('POST', 'unlink', { account: pair.accountId });
+    else openwaStopScan(pair.accountId);
   }
 
   function openwaFinish(pair, link) {
@@ -691,7 +726,16 @@
       }
       return false;
     }
-    if (e.kind === 'state') return openwaSetState(a, e);
+    if (e.kind === 'state') {
+      const changed = openwaSetState(a, e);
+      if (e.state === 'online' && openwaPairing?.accountId === e.account) {
+        const pair = openwaPairing;
+        clearTimeout(pair.timer);
+        pair.timer = 0;
+        openwaPoll(pair);
+      }
+      return changed;
+    }
     if (e.kind === 'restriction') {
       a.restricted = e.active;
       if (e.active) toast(`WhatsApp 限制了 ${a.name} 的使用，请在手机上查看。`);
@@ -902,7 +946,7 @@
     openwaRetry:()=>{
       const pair = openwaPairing;
       if (pair?.phase !== 'error') return;
-      Object.assign(pair, { phase: 'starting', qr: '', error: '', scanSince: 0 });
+      Object.assign(pair, { phase: 'starting', qr: '', error: '', scanSince: 0, qrAt: 0, startedAt: Date.now(), pollErrors: 0 });
       openwaShowPairing();
       openwaRequestLink(pair);
     },
@@ -951,5 +995,8 @@
     if (openwaDialog.open || !openwaPairing) return;
     openwaAbandon(openwaPairing);
     openwaPairing = null;
+  });
+  addEventListener('pagehide', () => {
+    if (openwaPairing && !openwaPairing.done) openwaStopScan(openwaPairing.accountId, { keepalive: true });
   });
   setTimeout(openwaListen, 0);

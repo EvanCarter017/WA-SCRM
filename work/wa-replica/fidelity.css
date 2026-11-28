@@ -572,17 +572,17 @@
 .ai-transcribe[disabled] { color:var(--color-text-muted); cursor:default; }
 .ai-transcript { margin:0 0 6px; }
 
-/* The choice of a customer's language, at the right of the strip above a conversation (plan 038). Where the
-   conversation is narrow, the list box of the choice narrows before anything sticks out of the strip. */
-.source-strip .ai-language-pick { margin-left:auto; display:inline-flex; align-items:center; gap:6px; min-width:0; color:var(--color-text-muted); font-size:12px; white-space:nowrap; }
+/* The choice of a customer's language (plan 038, moved into the message box toolbar in plan 090). */
+.ai-language-pick { display:inline-flex; align-items:center; gap:5px; min-width:0; color:var(--color-text-muted); font-size:12px; white-space:nowrap; }
+.source-strip .ai-language-pick { margin-left:auto; }
 .source-strip .ai-shortcut-gear { width:28px; height:28px; margin-left:2px; color:var(--color-text-muted); }
 .source-strip .ai-shortcut-gear .icon { width:16px; height:16px; }
 .ai-shortcut-about { margin:0 0 14px; }
 .ai-shortcut-key { width:100%; cursor:pointer; caret-color:transparent; font-weight:600; }
 #ai-shortcut-form .fid-btn.slim { margin-top:8px; }
-.ai-language-pick svg { width:14px; height:14px; flex:none; }
-.ai-language-pick span { flex:none; }
-.ai-language-pick .fid-select { height:28px; min-width:0; flex:0 1 auto; padding:0 8px; font-size:12px; }
+.ai-language-pick .icon,.ai-language-pick svg { width:14px; height:14px; flex:none; }
+.ai-language-pick span:not(.sr-only) { flex:none; }
+.ai-language-pick .fid-select { height:26px; min-width:0; flex:0 1 auto; padding:0 8px; font-size:12px; }
 
 /* The price list (plan 037): its page, the button "报价" beside the message box and the dialog it opens. */
 .price-toolbar #price-search { width:240px; }
@@ -739,27 +739,40 @@
 .fidelity .message-meta .icon { width:14px; height:14px; }
 .fidelity .day-separator { width:max-content; margin:6px auto; padding:2px 10px; border-radius:7px; background:var(--color-surface); }
 .fidelity .day-separator::before,.fidelity .day-separator::after { display:none; }
-.fidelity .fid-wa .composer { display:grid; gap:6px; padding:6px 14px 10px; }
-.fidelity .fid-wa .composer-tools { display:flex; flex-wrap:wrap; align-items:center; gap:4px 8px; min-width:0; font-size:12px; }
+.fidelity .fid-wa .composer { display:grid; gap:6px; padding:7px 14px 10px; background:var(--fid-disabled); border-top:1px solid var(--fid-frame); }
+.fidelity .fid-wa #translation-preview:empty { display:none; }
+.fidelity .fid-wa #translation-preview .translation-preview { margin-bottom:2px; border-radius:12px; }
+.fidelity .fid-wa .composer-tools { display:flex; flex-wrap:wrap; align-items:center; gap:5px 6px; min-width:0; min-height:26px; font-size:12px; }
 .fidelity .fid-wa .composer-tools>* { flex:none; margin:0; }
-.fidelity .fid-wa .composer-tools .ai-language-pick { margin:0; }
-.fidelity .fid-wa .composer-tools .ai-language-pick .fid-select { width:auto; max-width:120px; }
-.fidelity .fid-wa .composer-tools .language-hint { max-width:none; }
-.fidelity .fid-wa .composer-tools .ai-shortcut-gear { width:26px; height:26px; color:var(--color-text-muted); }
-.fidelity .fid-wa .composer-tools .ai-shortcut-gear .icon { width:15px; height:15px; }
+.fidelity .fid-wa .composer-tools .ai-language-pick { display:inline-flex; align-items:center; gap:5px; margin:0; padding:0 2px 0 6px; height:26px; border:1px solid var(--fid-frame); border-radius:999px; background:var(--color-surface); color:var(--color-text-muted); }
+.fidelity .fid-wa .composer-tools .ai-language-pick .fid-select { height:24px; width:auto; max-width:124px; border:0; border-radius:999px; background:transparent; padding:0 6px 0 2px; font-size:12px; color:var(--color-text); }
+.fidelity .fid-wa .composer-tools .ai-language-pick .fid-select:focus { outline:none; }
+.fidelity .fid-wa .composer-tools .ai-language-pick:focus-within { border-color:var(--fid-mint); }
+.fidelity .fid-wa .composer-tools .ai-shortcut-gear { width:26px; height:26px; border-radius:50%; color:var(--color-text-muted); }
+.fidelity .fid-wa .composer-tools .ai-shortcut-gear:hover { background:var(--color-surface); color:var(--color-text); }
+.fidelity .fid-wa .composer-tools .ai-shortcut-gear .icon { width:14px; height:14px; }
+.fidelity .fid-wa .composer-tools .ai-guard,.fidelity .fid-wa .composer-tools .price-quote-button,.fidelity .fid-wa .composer-tools .composer-chip { height:26px; padding:0 9px; border-radius:999px; line-height:24px; font-size:12px; }
+.fidelity .fid-wa .composer-tools .ai-guard.on { border-color:color-mix(in srgb,var(--fid-mint) 45%,var(--fid-frame)); background:var(--fid-mint-bg); color:var(--color-success); }
+.composer-tools-sep { width:1px; height:14px; background:var(--fid-inbox); }
 .composer-chip { display:inline-flex; align-items:center; gap:4px; padding:2px 8px; border:1px solid var(--fid-frame); border-radius:999px; background:var(--color-surface); color:var(--fid-ink); font:inherit; font-size:12px; cursor:pointer; }
 .composer-chip:hover { border-color:var(--color-accent); color:var(--color-accent); }
 .composer-chip:focus-visible { outline:2px solid var(--color-accent); outline-offset:1px; }
 .composer-chip .icon { width:14px; height:14px; }
-.fidelity .fid-wa .composer-tools .composer-keys { flex:1 1 0; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; text-align:right; color:var(--color-text-muted); }
-.composer-keys .icon { width:13px; height:13px; margin-right:3px; vertical-align:-2px; }
-.fidelity .fid-wa .composer-input { display:flex; align-items:flex-end; gap:8px; padding:0; border:0; background:none; box-shadow:none; }
-.fidelity .fid-wa .composer-input [data-action="openwaAttach"] { width:42px; height:42px; border-radius:50%; flex:none; }
-.fidelity .fid-wa .composer-input textarea { flex:1; min-width:0; min-height:42px; height:42px; max-height:140px; field-sizing:content; padding:10px 16px; border:1px solid var(--color-border-input); border-radius:21px; background:var(--color-surface); resize:none; font-size:14px; line-height:20px; }
-.fidelity .fid-wa .composer-input textarea:focus-visible { outline:2px solid var(--color-accent); outline-offset:1px; }
-.fidelity .fid-wa .send-button { width:42px; height:42px; min-height:0; padding:0; border-radius:50%; display:grid; place-items:center; flex:none; }
-.fidelity .fid-wa .send-button .icon { display:block; width:18px; height:18px; }
-@media(max-width:760px) { .fidelity .fid-wa .composer-tools .composer-keys { display:none; } }
+.fidelity .fid-wa .composer-tools .language-hint { margin-left:auto; max-width:none; padding:0 8px; height:22px; line-height:22px; border-radius:999px; background:var(--color-accent-soft); color:var(--color-accent); font-size:11px; font-weight:500; }
+.fidelity .fid-wa .composer-tools .language-hint[hidden] { display:none; }
+.fidelity .fid-wa .composer-tools .composer-keys { margin-left:auto; flex:0 1 auto; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; text-align:right; color:var(--fid-quiet); font-size:11px; }
+.fidelity .fid-wa .composer-tools .language-hint:not([hidden]) + .composer-keys { margin-left:2px; }
+.fidelity .fid-wa .composer-input { display:flex; align-items:flex-end; gap:4px; padding:4px 5px 4px 6px; border:1px solid var(--fid-frame); border-radius:24px; background:var(--color-surface); box-shadow:0 1px 2px var(--fid-shadow); transition:border-color 140ms ease,box-shadow 140ms ease; }
+.fidelity .fid-wa .composer-input:focus-within { outline:none; border-color:color-mix(in srgb,var(--fid-mint) 55%,var(--fid-frame)); box-shadow:0 1px 4px var(--fid-shadow); }
+.fidelity .fid-wa .composer-input [data-action="openwaAttach"] { width:36px; height:36px; border-radius:50%; color:var(--color-text-muted); flex:none; }
+.fidelity .fid-wa .composer-input [data-action="openwaAttach"]:hover { background:var(--fid-disabled); color:var(--color-text); }
+.fidelity .fid-wa .composer-input textarea { flex:1; min-width:0; min-height:36px; height:36px; max-height:140px; field-sizing:content; padding:8px 6px; border:0; border-radius:0; background:transparent; outline:none; box-shadow:none; resize:none; font-size:14px; line-height:20px; color:var(--color-text); }
+.fidelity .fid-wa .composer-input textarea:focus-visible { outline:none; }
+.fidelity .fid-wa .send-button { width:36px; height:36px; min-height:0; padding:0; border:0; border-radius:50%; display:grid; place-items:center; flex:none; background:var(--fid-mint); color:var(--color-surface); transition:background-color 140ms ease,color 140ms ease; }
+.fidelity .fid-wa .send-button:hover:not(:disabled) { background:color-mix(in srgb,var(--fid-mint) 88%,var(--color-text)); border-color:transparent; }
+.fidelity .fid-wa .send-button:disabled { background:transparent; color:var(--fid-quiet); border-color:transparent; opacity:1; }
+.fidelity .fid-wa .send-button .icon { display:block; width:17px; height:17px; }
+@media(max-width:760px) { .fidelity .fid-wa .composer-tools .composer-keys,.fidelity .fid-wa .composer-tools .composer-tools-sep { display:none; } }
 
 /* 改写 (plan 092): what a rewritten reply means, under it above the message box; the personas on the AI page. */
 .fidelity .ai-rewrite-meaning { display:block; margin-top:4px; padding-top:4px; border-top:1px dashed var(--fid-frame); color:var(--color-text-muted); }

@@ -114,7 +114,7 @@ window.WA_START = () => {
   }
   function composerHTML(c) {
     const d=draft(c),online=account(c.account)?.state==='online',enabled=online&&(d.text.trim()||ui.attachment);
-    return '<div class="composer"><div id="translation-preview">'+previewHTML(c)+'</div><div class="composer-tools">'+aiLanguagePicker(c)+'<span class="language-hint">'+icon('Languages')+esc(aiLanguageLabel(c))+' · '+aiDraftHint(c)+'</span>'+aiGuardHTML(c)+priceQuoteButton()+'<button type="button" class="composer-chip" data-action="quickAll" aria-label="选择快捷回复">'+icon('MessageSquareText')+'<span>快捷回复</span></button>'+aiRewriteButton()+'<span class="composer-keys">'+icon('Keyboard')+aiEnterHint(c)+'</span></div><div class="composer-input">'+openwaAttachButton()+'<textarea id="composer-text" aria-label="消息内容" placeholder="输入消息…">'+esc(d.text)+'</textarea><button class="send-button" data-action="send" aria-label="发送消息"'+(!enabled?' disabled':'')+'>'+icon('Send')+'</button></div></div>';
+    return '<div class="composer"><div id="translation-preview">'+previewHTML(c)+'</div><div class="composer-tools">'+aiLanguagePicker(c)+aiGuardHTML(c)+'<span class="composer-tools-sep" aria-hidden="true"></span>'+priceQuoteButton()+aiRewriteButton()+(data.quickReplies?.length?'<button type="button" class="composer-chip" data-action="quickAll" aria-label="选择快捷回复">'+icon('MessageSquareText')+'<span>快捷回复</span></button>':'')+'<span class="language-hint" data-state="'+esc(aiDraftBadge(c))+'"'+(aiDraftBadge(c)?'':' hidden')+'>'+esc(aiDraftBadge(c))+'</span><span class="composer-keys" title="'+esc(aiEnterHint(c))+'">'+esc(aiKeysShort(c))+'</span></div><div class="composer-input">'+openwaAttachButton()+'<textarea id="composer-text" rows="1" aria-label="消息内容" placeholder="输入消息…">'+esc(d.text)+'</textarea><button class="send-button" data-action="send" aria-label="发送消息"'+(!enabled?' disabled':'')+'>'+icon('Send')+'</button></div></div>';
   }
   function previewHTML(c){const d=draft(c);if(!d.translated&&!ui.attachment)return '';return (d.translated?'<div class="translation-preview"><small>发送前预览 · '+esc(c.language)+'译文</small>'+esc(d.translated)+'</div>':'')+(ui.attachment?'<div class="translation-preview"><small>附件</small>'+esc(ui.attachment)+' <button class="link" data-action="removeAttachment">移除</button></div>':'')}
   function localTime(c){try{return new Intl.DateTimeFormat('zh-CN',{hour:'2-digit',minute:'2-digit',hour12:false,timeZone:c.timezone}).format(new Date())}catch(e){return '—'}}
@@ -264,7 +264,7 @@ window.WA_START = () => {
     const t=e.target;
     if(t.id==='conversation-search'){ui.query=t.value;$('#conversation-list').innerHTML=conversationRows();paintIcons($('#conversation-list'))}
     if(t.id==='customer-search'&&!t.closest('.fid-customer-filter')){ui.customerQuery=t.value;ui.selected.clear();updateCustomerRows()}
-    if(t.id==='composer-text'){const c=selectedCustomer();const old=draft(c);ui.drafts[c.id]={text:t.value,translated:old.source===t.value?old.translated:'',source:old.source};$('#translation-preview').innerHTML=previewHTML(c);paintIcons($('#translation-preview'));persist();updateSendState(c);const hint=$('.language-hint');if(hint){hint.innerHTML=icon('Languages')+esc(aiLanguageLabel(c))+' · '+aiDraftHint(c);paintIcons(hint)}}
+    if(t.id==='composer-text'){const c=selectedCustomer();const old=draft(c);ui.drafts[c.id]={text:t.value,translated:old.source===t.value?old.translated:'',source:old.source};$('#translation-preview').innerHTML=previewHTML(c);paintIcons($('#translation-preview'));persist();updateSendState(c);const hint=$('.language-hint');if(hint){aiSyncDraftHint(c);paintIcons(hint)}}
     if(t.dataset.noteCustomer){ui.noteDrafts[t.dataset.noteCustomer]=t.value;persist();t.closest('.customer-profile').querySelector('.note-save span').textContent='未保存的修改'}
   });
   function updateCustomerRows() {
@@ -1390,7 +1390,7 @@ window.WA_START = () => {
   // every twenty — and for three minutes at most; then it says the code has expired and offers a new one, as
   // WhatsApp Web does (plan 091). While the code is being prepared or checked it asks every two seconds. A scan
   // that went through is told by the feed at once in either case.
-  const OPENWA_SCAN_POLL_MS = 10000, OPENWA_BUSY_POLL_MS = 2000, OPENWA_SCAN_LIMIT_MS = 180000;
+  const OPENWA_SCAN_POLL_MS = 10000, OPENWA_BUSY_POLL_MS = 2000, OPENWA_SCAN_LIMIT_MS = 180000, OPENWA_PAIR_ERROR_MAX = 5;
 
   async function openwaCall(method, path, body) {
     try {
@@ -1401,6 +1401,10 @@ window.WA_START = () => {
     } catch (e) {
       return { status: 0, body: {} };
     }
+  }
+  function openwaStopScan(accountId, { keepalive = false } = {}) {
+    if (!accountId) return;
+    fetch('/api/wa/link/stop', { method: 'POST', keepalive, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ account: accountId }) }).catch(() => {});
   }
   const openwaProblem = answer => answer.status === 0 ? '无法连接服务器，请检查网络后重试。'
     : answer.status === 503 ? '服务器尚未接入 WhatsApp 连接，请联系管理员。'
@@ -1647,36 +1651,67 @@ window.WA_START = () => {
   }
 
   function openwaNextPoll(pair) {
-    pair.timer = setTimeout(() => openwaPoll(pair), pair.phase === 'scan' ? OPENWA_SCAN_POLL_MS : OPENWA_BUSY_POLL_MS);
+    clearTimeout(pair.timer);
+    const delay = pair.pollErrors ? Math.min(30000, OPENWA_BUSY_POLL_MS * 2 ** pair.pollErrors)
+      : (pair.phase === 'scan' ? OPENWA_SCAN_POLL_MS : OPENWA_BUSY_POLL_MS);
+    pair.timer = setTimeout(() => openwaPoll(pair), delay);
   }
 
   async function openwaPoll(pair) {
-    if (openwaPairing !== pair) return;
-    const answer = await openwaCall('GET', 'link?account=' + encodeURIComponent(pair.accountId));
-    if (openwaPairing !== pair) return;
-    if (answer.status === 200) openwaPairStep(pair, answer.body);
-    else if (answer.status === 404) openwaPairStep(pair, { state: 'missing' });
-    if (openwaPairing !== pair) return;
-    if (pair.phase === 'scan' && (Date.now() - pair.qrAt > openwaQrLife || Date.now() - pair.scanSince > OPENWA_SCAN_LIMIT_MS)) {
-      // The code is no longer renewed, or three minutes have passed: the dialog stops asking. "刷新二维码" asks the
-      // server for a new one.
-      Object.assign(pair, { phase: 'error', qr: '', error: '二维码已过期，请点击「刷新二维码」获取新的二维码。', expired: true });
-      return openwaShowPairing();
+    if (openwaPairing !== pair || pair.polling) return;
+    pair.polling = true;
+    try {
+      const answer = await openwaCall('GET', 'link?account=' + encodeURIComponent(pair.accountId));
+      if (openwaPairing !== pair) return;
+      if (answer.status === 200) {
+        pair.pollErrors = 0;
+        openwaPairStep(pair, answer.body);
+      } else if (answer.status === 404) {
+        pair.pollErrors = 0;
+        openwaPairStep(pair, { state: 'missing' });
+      } else {
+        pair.pollErrors = (pair.pollErrors || 0) + 1;
+        if (pair.pollErrors >= OPENWA_PAIR_ERROR_MAX || Date.now() - (pair.startedAt || 0) > OPENWA_SCAN_LIMIT_MS) {
+          Object.assign(pair, { phase: 'error', qr: '', error: openwaProblem(answer) });
+          return openwaShowPairing();
+        }
+      }
+      if (openwaPairing !== pair) return;
+      const qrStale = pair.qr && pair.qrAt && Date.now() - pair.qrAt > openwaQrLife;
+      const scanTimedOut = pair.scanSince && Date.now() - pair.scanSince > OPENWA_SCAN_LIMIT_MS;
+      if (pair.phase === 'scan' && (qrStale || scanTimedOut)) {
+        // The code is no longer renewed, or three minutes have passed: stop polling and stop the OpenWA scan session
+        // so it does not keep requesting QR codes from WhatsApp in the background.
+        Object.assign(pair, { phase: 'error', qr: '', error: '二维码已过期，请点击「刷新二维码」获取新的二维码。', expired: true });
+        openwaStopScan(pair.accountId);
+        return openwaShowPairing();
+      }
+      if ((pair.phase === 'starting' || pair.phase === 'verifying') && Date.now() - (pair.startedAt || 0) > OPENWA_SCAN_LIMIT_MS) {
+        Object.assign(pair, { phase: 'error', qr: '', error: '二维码等待超时，请点击「刷新二维码」重试。', expired: true });
+        openwaStopScan(pair.accountId);
+        return openwaShowPairing();
+      }
+      if (pair.phase !== 'error') openwaNextPoll(pair);
+    } finally {
+      pair.polling = false;
     }
-    if (pair.phase !== 'error') openwaNextPoll(pair);
   }
 
   function openwaBeginPairing(mode, a) {
     if (openwaServer && !openwaServer.configured) return toast('服务器尚未接入 WhatsApp 连接，请联系管理员。');
-    const pair = openwaPairing = { mode, accountId: a?.id || nextId('a'), label: a ? a.name + (fidPhoneDigits(a.number).length >= 7 ? ' · ' + a.number : '') : '', phase: 'starting', qr: '', error: '', held: [] };
+    if (openwaPairing) openwaAbandon(openwaPairing);
+    const pair = openwaPairing = { mode, accountId: a?.id || nextId('a'), label: a ? a.name + (fidPhoneDigits(a.number).length >= 7 ? ' · ' + a.number : '') : '', phase: 'starting', qr: '', error: '', held: [], startedAt: Date.now(), scanSince: 0, qrAt: 0, pollErrors: 0, polling: false };
     openwaShowPairing();
     openwaRequestLink(pair);
   }
 
-  // The dialog was closed before the number came online. A number that was never linked leaves nothing behind.
+  // The dialog was closed before the number came online. A number that was never linked leaves nothing behind;
+  // an existing number stops waiting for a scan so OpenWA does not keep refreshing QR codes.
   function openwaAbandon(pair) {
     clearTimeout(pair.timer);
-    if (!pair.done && !account(pair.accountId)?.linked) openwaCall('POST', 'unlink', { account: pair.accountId });
+    if (pair.done) return;
+    if (!account(pair.accountId)?.linked) openwaCall('POST', 'unlink', { account: pair.accountId });
+    else openwaStopScan(pair.accountId);
   }
 
   function openwaFinish(pair, link) {
@@ -2068,7 +2103,16 @@ window.WA_START = () => {
       }
       return false;
     }
-    if (e.kind === 'state') return openwaSetState(a, e);
+    if (e.kind === 'state') {
+      const changed = openwaSetState(a, e);
+      if (e.state === 'online' && openwaPairing?.accountId === e.account) {
+        const pair = openwaPairing;
+        clearTimeout(pair.timer);
+        pair.timer = 0;
+        openwaPoll(pair);
+      }
+      return changed;
+    }
     if (e.kind === 'restriction') {
       a.restricted = e.active;
       if (e.active) toast(`WhatsApp 限制了 ${a.name} 的使用，请在手机上查看。`);
@@ -2279,7 +2323,7 @@ window.WA_START = () => {
     openwaRetry:()=>{
       const pair = openwaPairing;
       if (pair?.phase !== 'error') return;
-      Object.assign(pair, { phase: 'starting', qr: '', error: '', scanSince: 0 });
+      Object.assign(pair, { phase: 'starting', qr: '', error: '', scanSince: 0, qrAt: 0, startedAt: Date.now(), pollErrors: 0 });
       openwaShowPairing();
       openwaRequestLink(pair);
     },
@@ -2328,6 +2372,9 @@ window.WA_START = () => {
     if (openwaDialog.open || !openwaPairing) return;
     openwaAbandon(openwaPairing);
     openwaPairing = null;
+  });
+  addEventListener('pagehide', () => {
+    if (openwaPairing && !openwaPairing.done) openwaStopScan(openwaPairing.accountId, { keepalive: true });
   });
   setTimeout(openwaListen, 0);
 
@@ -4125,10 +4172,19 @@ window.WA_START = () => {
     if (ui.view !== 'inbox' || !preview || $('#messages')?.dataset.customer !== c.id) return;
     preview.innerHTML = previewHTML(c);
     paintIcons(preview);
+    aiSyncDraftHint(c);
+  }
+  function aiDraftBadge(c) {
+    const state = aiDraftHint(c);
+    return state === '发送原文' ? '' : state;
+  }
+  function aiSyncDraftHint(c) {
     const hint = $('.language-hint');
     if (!hint) return;
-    hint.innerHTML = icon('Languages') + esc(aiLanguageLabel(c)) + ' · ' + aiDraftHint(c);
-    paintIcons(hint);
+    const badge = aiDraftBadge(c);
+    hint.textContent = badge;
+    hint.dataset.state = badge;
+    hint.hidden = !badge;
   }
 
   // What the relay gets for a reply: the text, the customer's language, the tone, the business description
@@ -4175,6 +4231,10 @@ window.WA_START = () => {
     if (shortcut === 'Shift+Enter') return `${enter}；${named}`;
     return `${keys}；${named}`;
   }
+  function aiKeysShort(c) {
+    if (aiShortcutReady(c) && aiShortcut() === 'Enter') return 'Enter 翻译';
+    return aiGuardActive(c) ? 'Enter 先翻译' : 'Enter 发送';
+  }
   // The switch of the send guard, beside the message box. Shown only while the relay is in use.
   function aiGuardHTML(c) {
     if (aiRuntime.provider !== 'server' || !aiCustomerLanguage(c)) return '';
@@ -4191,7 +4251,7 @@ window.WA_START = () => {
       paintIcons($('.composer-tools'));
       aiRefreshDraftPreview(c);
       const enter = $('.composer-keys');
-      if (enter) { enter.innerHTML = icon('Keyboard') + aiEnterHint(c); paintIcons(enter); }
+      if (enter) { enter.textContent = aiKeysShort(c); enter.title = aiEnterHint(c); }
     }
     toast(on ? '发送保护已开启。' : '发送保护已关闭，回复按原文直接发送。');
   }
@@ -4612,7 +4672,7 @@ window.WA_START = () => {
   function aiLanguagePicker(c) {
     const current = aiCustomerLanguage(c);
     const listed = !current || AI_CUSTOMER_LANGUAGES.includes(current) ? AI_CUSTOMER_LANGUAGES : [current, ...AI_CUSTOMER_LANGUAGES];
-    return `<label class="ai-language-pick">${icon('Languages')}<span>客户语言</span><select class="fid-select" data-ai-language="${esc(c.id)}" aria-label="客户语言">${option('', '未选择（发送原文）', current)}${listed.map(language => option(language, language, current)).join('')}${option('__other', '其他语言…', current)}</select></label>${aiShortcutGear()}`;
+    return `<label class="ai-language-pick" title="客户语言">${icon('Languages')}<span class="sr-only">客户语言</span><select class="fid-select" data-ai-language="${esc(c.id)}" aria-label="客户语言">${option('', '客户语言：未选', current)}${listed.map(language => option(language, language, current)).join('')}${option('__other', '其他语言…', current)}</select></label>${aiShortcutGear()}`;
   }
   // Sets the customer's language ('' for none). A translation made for another language no longer fits the
   // draft, so the draft goes back to what was typed.

@@ -1013,17 +1013,17 @@ dialog>#toast,dialog>#toast.show{transform:none}
 .ai-transcribe[disabled] { color:var(--color-text-muted); cursor:default; }
 .ai-transcript { margin:0 0 var(--fid-px-6); }
 
-/* The choice of a customer's language, at the right of the strip above a conversation (plan 038). Where the
-   conversation is narrow, the list box of the choice narrows before anything sticks out of the strip. */
-.source-strip .ai-language-pick { margin-left:auto; display:inline-flex; align-items:center; gap:var(--fid-px-6); min-width:0; color:var(--color-text-muted); font-size:var(--fid-px-12); white-space:nowrap; }
+/* The choice of a customer's language (plan 038, moved into the message box toolbar in plan 090). */
+.ai-language-pick { display:inline-flex; align-items:center; gap:var(--fid-px-5); min-width:0; color:var(--color-text-muted); font-size:var(--fid-px-12); white-space:nowrap; }
+.source-strip .ai-language-pick { margin-left:auto; }
 .source-strip .ai-shortcut-gear { width:var(--fid-px-28); height:var(--fid-px-28); margin-left:var(--fid-px-2); color:var(--color-text-muted); }
 .source-strip .ai-shortcut-gear .icon { width:var(--fid-px-16); height:var(--fid-px-16); }
 .ai-shortcut-about { margin:0 0 var(--fid-px-14); }
 .ai-shortcut-key { width:100%; cursor:pointer; caret-color:transparent; font-weight:600; }
 #ai-shortcut-form .fid-btn.slim { margin-top:var(--fid-px-8); }
-.ai-language-pick svg { width:var(--fid-px-14); height:var(--fid-px-14); flex:none; }
-.ai-language-pick span { flex:none; }
-.ai-language-pick .fid-select { height:var(--fid-px-28); min-width:0; flex:0 1 auto; padding:0 var(--fid-px-8); font-size:var(--fid-px-12); }
+.ai-language-pick .icon,.ai-language-pick svg { width:var(--fid-px-14); height:var(--fid-px-14); flex:none; }
+.ai-language-pick span:not(.sr-only) { flex:none; }
+.ai-language-pick .fid-select { height:var(--fid-px-26); min-width:0; flex:0 1 auto; padding:0 var(--fid-px-8); font-size:var(--fid-px-12); }
 
 /* The price list (plan 037): its page, the button "报价" beside the message box and the dialog it opens. */
 .price-toolbar #price-search { width:var(--fid-px-240); }
@@ -1180,27 +1180,40 @@ dialog>#toast,dialog>#toast.show{transform:none}
 .fidelity .message-meta .icon { width:var(--fid-px-14); height:var(--fid-px-14); }
 .fidelity .day-separator { width:max-content; margin:var(--fid-px-6) auto; padding:var(--fid-px-2) var(--fid-px-10); border-radius:var(--fid-px-7); background:var(--color-surface); }
 .fidelity .day-separator::before,.fidelity .day-separator::after { display:none; }
-.fidelity .fid-wa .composer { display:grid; gap:var(--fid-px-6); padding:var(--fid-px-6) var(--fid-px-14) var(--fid-px-10); }
-.fidelity .fid-wa .composer-tools { display:flex; flex-wrap:wrap; align-items:center; gap:var(--fid-px-4) var(--fid-px-8); min-width:0; font-size:var(--fid-px-12); }
+.fidelity .fid-wa .composer { display:grid; gap:var(--fid-px-6); padding:var(--fid-px-7) var(--fid-px-14) var(--fid-px-10); background:var(--fid-disabled); border-top:var(--fid-px-1) solid var(--fid-frame); }
+.fidelity .fid-wa #translation-preview:empty { display:none; }
+.fidelity .fid-wa #translation-preview .translation-preview { margin-bottom:var(--fid-px-2); border-radius:var(--fid-px-12); }
+.fidelity .fid-wa .composer-tools { display:flex; flex-wrap:wrap; align-items:center; gap:var(--fid-px-5) var(--fid-px-6); min-width:0; min-height:var(--fid-px-26); font-size:var(--fid-px-12); }
 .fidelity .fid-wa .composer-tools>* { flex:none; margin:0; }
-.fidelity .fid-wa .composer-tools .ai-language-pick { margin:0; }
-.fidelity .fid-wa .composer-tools .ai-language-pick .fid-select { width:auto; max-width:var(--fid-px-120); }
-.fidelity .fid-wa .composer-tools .language-hint { max-width:none; }
-.fidelity .fid-wa .composer-tools .ai-shortcut-gear { width:var(--fid-px-26); height:var(--fid-px-26); color:var(--color-text-muted); }
-.fidelity .fid-wa .composer-tools .ai-shortcut-gear .icon { width:var(--fid-px-15); height:var(--fid-px-15); }
+.fidelity .fid-wa .composer-tools .ai-language-pick { display:inline-flex; align-items:center; gap:var(--fid-px-5); margin:0; padding:0 var(--fid-px-2) 0 var(--fid-px-6); height:var(--fid-px-26); border:var(--fid-px-1) solid var(--fid-frame); border-radius:var(--fid-px-999); background:var(--color-surface); color:var(--color-text-muted); }
+.fidelity .fid-wa .composer-tools .ai-language-pick .fid-select { height:var(--fid-px-24); width:auto; max-width:var(--fid-px-124); border:0; border-radius:var(--fid-px-999); background:transparent; padding:0 var(--fid-px-6) 0 var(--fid-px-2); font-size:var(--fid-px-12); color:var(--color-text); }
+.fidelity .fid-wa .composer-tools .ai-language-pick .fid-select:focus { outline:none; }
+.fidelity .fid-wa .composer-tools .ai-language-pick:focus-within { border-color:var(--fid-mint); }
+.fidelity .fid-wa .composer-tools .ai-shortcut-gear { width:var(--fid-px-26); height:var(--fid-px-26); border-radius:50%; color:var(--color-text-muted); }
+.fidelity .fid-wa .composer-tools .ai-shortcut-gear:hover { background:var(--color-surface); color:var(--color-text); }
+.fidelity .fid-wa .composer-tools .ai-shortcut-gear .icon { width:var(--fid-px-14); height:var(--fid-px-14); }
+.fidelity .fid-wa .composer-tools .ai-guard,.fidelity .fid-wa .composer-tools .price-quote-button,.fidelity .fid-wa .composer-tools .composer-chip { height:var(--fid-px-26); padding:0 var(--fid-px-9); border-radius:var(--fid-px-999); line-height:var(--fid-px-24); font-size:var(--fid-px-12); }
+.fidelity .fid-wa .composer-tools .ai-guard.on { border-color:color-mix(in srgb,var(--fid-mint) 45%,var(--fid-frame)); background:var(--fid-mint-bg); color:var(--color-success); }
+.composer-tools-sep { width:var(--fid-px-1); height:var(--fid-px-14); background:var(--fid-inbox); }
 .composer-chip { display:inline-flex; align-items:center; gap:var(--fid-px-4); padding:var(--fid-px-2) var(--fid-px-8); border:var(--fid-px-1) solid var(--fid-frame); border-radius:var(--fid-px-999); background:var(--color-surface); color:var(--fid-ink); font:inherit; font-size:var(--fid-px-12); cursor:pointer; }
 .composer-chip:hover { border-color:var(--color-accent); color:var(--color-accent); }
 .composer-chip:focus-visible { outline:var(--fid-px-2) solid var(--color-accent); outline-offset:var(--fid-px-1); }
 .composer-chip .icon { width:var(--fid-px-14); height:var(--fid-px-14); }
-.fidelity .fid-wa .composer-tools .composer-keys { flex:1 1 0; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; text-align:right; color:var(--color-text-muted); }
-.composer-keys .icon { width:var(--fid-px-13); height:var(--fid-px-13); margin-right:var(--fid-px-3); vertical-align:var(--fid-px-neg-2); }
-.fidelity .fid-wa .composer-input { display:flex; align-items:flex-end; gap:var(--fid-px-8); padding:0; border:0; background:none; box-shadow:none; }
-.fidelity .fid-wa .composer-input [data-action="openwaAttach"] { width:var(--fid-px-42); height:var(--fid-px-42); border-radius:50%; flex:none; }
-.fidelity .fid-wa .composer-input textarea { flex:1; min-width:0; min-height:var(--fid-px-42); height:var(--fid-px-42); max-height:var(--fid-px-140); field-sizing:content; padding:var(--fid-px-10) var(--fid-px-16); border:var(--fid-px-1) solid var(--color-border-input); border-radius:var(--fid-px-21); background:var(--color-surface); resize:none; font-size:var(--fid-px-14); line-height:var(--fid-px-20); }
-.fidelity .fid-wa .composer-input textarea:focus-visible { outline:var(--fid-px-2) solid var(--color-accent); outline-offset:var(--fid-px-1); }
-.fidelity .fid-wa .send-button { width:var(--fid-px-42); height:var(--fid-px-42); min-height:0; padding:0; border-radius:50%; display:grid; place-items:center; flex:none; }
-.fidelity .fid-wa .send-button .icon { display:block; width:var(--fid-px-18); height:var(--fid-px-18); }
-@media(max-width:760px) { .fidelity .fid-wa .composer-tools .composer-keys { display:none; } }
+.fidelity .fid-wa .composer-tools .language-hint { margin-left:auto; max-width:none; padding:0 var(--fid-px-8); height:var(--fid-px-22); line-height:var(--fid-px-22); border-radius:var(--fid-px-999); background:var(--color-accent-soft); color:var(--color-accent); font-size:var(--fid-px-11); font-weight:500; }
+.fidelity .fid-wa .composer-tools .language-hint[hidden] { display:none; }
+.fidelity .fid-wa .composer-tools .composer-keys { margin-left:auto; flex:0 1 auto; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; text-align:right; color:var(--fid-quiet); font-size:var(--fid-px-11); }
+.fidelity .fid-wa .composer-tools .language-hint:not([hidden]) + .composer-keys { margin-left:var(--fid-px-2); }
+.fidelity .fid-wa .composer-input { display:flex; align-items:flex-end; gap:var(--fid-px-4); padding:var(--fid-px-4) var(--fid-px-5) var(--fid-px-4) var(--fid-px-6); border:var(--fid-px-1) solid var(--fid-frame); border-radius:var(--fid-px-24); background:var(--color-surface); box-shadow:0 var(--fid-px-1) var(--fid-px-2) var(--fid-shadow); transition:border-color 140ms ease,box-shadow 140ms ease; }
+.fidelity .fid-wa .composer-input:focus-within { outline:none; border-color:color-mix(in srgb,var(--fid-mint) 55%,var(--fid-frame)); box-shadow:0 var(--fid-px-1) var(--fid-px-4) var(--fid-shadow); }
+.fidelity .fid-wa .composer-input [data-action="openwaAttach"] { width:var(--fid-px-36); height:var(--fid-px-36); border-radius:50%; color:var(--color-text-muted); flex:none; }
+.fidelity .fid-wa .composer-input [data-action="openwaAttach"]:hover { background:var(--fid-disabled); color:var(--color-text); }
+.fidelity .fid-wa .composer-input textarea { flex:1; min-width:0; min-height:var(--fid-px-36); height:var(--fid-px-36); max-height:var(--fid-px-140); field-sizing:content; padding:var(--fid-px-8) var(--fid-px-6); border:0; border-radius:0; background:transparent; outline:none; box-shadow:none; resize:none; font-size:var(--fid-px-14); line-height:var(--fid-px-20); color:var(--color-text); }
+.fidelity .fid-wa .composer-input textarea:focus-visible { outline:none; }
+.fidelity .fid-wa .send-button { width:var(--fid-px-36); height:var(--fid-px-36); min-height:0; padding:0; border:0; border-radius:50%; display:grid; place-items:center; flex:none; background:var(--fid-mint); color:var(--color-surface); transition:background-color 140ms ease,color 140ms ease; }
+.fidelity .fid-wa .send-button:hover:not(:disabled) { background:color-mix(in srgb,var(--fid-mint) 88%,var(--color-text)); border-color:transparent; }
+.fidelity .fid-wa .send-button:disabled { background:transparent; color:var(--fid-quiet); border-color:transparent; opacity:1; }
+.fidelity .fid-wa .send-button .icon { display:block; width:var(--fid-px-17); height:var(--fid-px-17); }
+@media(max-width:760px) { .fidelity .fid-wa .composer-tools .composer-keys,.fidelity .fid-wa .composer-tools .composer-tools-sep { display:none; } }
 
 /* 改写 (plan 092): what a rewritten reply means, under it above the message box; the personas on the AI page. */
 .fidelity .ai-rewrite-meaning { display:block; margin-top:var(--fid-px-4); padding-top:var(--fid-px-4); border-top:var(--fid-px-1) dashed var(--fid-frame); color:var(--color-text-muted); }
