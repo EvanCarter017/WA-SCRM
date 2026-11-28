@@ -135,12 +135,12 @@ function create({ dir, siteId = 'default', now, workspaces = null }) {
     if (user.role === 'agent') throw problem('forbidden');
     return user;
   }
-  // The account a manager acts on: another one than their own, and an administrator's only for an administrator.
+  // The account a manager acts on: another one than their own; supervisors manage agents only, administrators manage all.
   function managed(actor, username) {
     const target = auth.listUsers().find(user => user.username === String(username || '').trim().toLowerCase());
     if (!target) throw problem('unknown-user');
     if (target.username === actor.username) throw problem('own-account');
-    if (target.role === 'admin' && actor.role !== 'admin') throw problem('forbidden');
+    if (target.role !== 'agent' && actor.role !== 'admin') throw problem('forbidden');
     return target;
   }
   const brief = user => ({ username: user.username, name: user.name, role: user.role });

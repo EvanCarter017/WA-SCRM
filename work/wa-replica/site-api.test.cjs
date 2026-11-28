@@ -426,11 +426,14 @@ test('accounts from the supervisor page: the list; a new supervisor with a tempo
       [{ error: 'own-account' }, { error: 'forbidden' }, { error: 'unknown-user' }, { error: 'unknown-user' }, { error: 'forbidden' }, 401], pathname);
   }
   assert.deepEqual([(await call('/api/auth/me', { cookie: ivo })).status, (await call('/api/auth/me', { cookie: joy })).status, (await call('/api/auth/login', { method: 'POST', body: { username: 'max', password: PASSWORD } })).status], [200, 200, 200], 'none of the refused did anything');
-  // a supervisor acts on another supervisor, an administrator on a supervisor
-  assert.deepEqual([(await send('/api/auth/users/disable', ivo, { username: 'quin' })).status, (await call('/api/auth/me', { cookie: cookieOf(quin) })).status, (await send('/api/auth/users/enable', joy, { username: 'quin' })).status], [200, 401, 200]);
+  // a supervisor cannot manage another supervisor; only an administrator can
+  assert.deepEqual([(await send('/api/auth/users/disable', ivo, { username: 'quin' })).status, (await call('/api/auth/me', { cookie: cookieOf(quin) })).status, (await send('/api/auth/users/disable', joy, { username: 'quin' })).status, (await call('/api/auth/me', { cookie: cookieOf(quin) })).status, (await send('/api/auth/users/enable', joy, { username: 'quin' })).status], [403, 200, 200, 401, 200]);
+  // setRole promotes and demotes an account cleanly
+  assert.equal(site.auth.setRole('quin', 'admin').role, 'admin');
+  assert.equal(site.auth.setRole('quin', 'supervisor').role, 'supervisor');
   // every action is in the log with who did it; no password is
   const lines = logged.filter(line => line.startsWith('site account '));
-  for (const line of ['site account created by=ivo user=pia role=supervisor', 'site account created by=joy user=quin role=supervisor', 'site account reset by=ivo user=gus', 'site account disabled by=ivo user=max', 'site account enabled by=ivo user=max', 'site account disabled by=ivo user=quin', 'site account enabled by=joy user=quin']) assert(lines.includes(line), line + '\n' + lines.join('\n'));
+  for (const line of ['site account created by=ivo user=pia role=supervisor', 'site account created by=joy user=quin role=supervisor', 'site account reset by=ivo user=gus', 'site account disabled by=ivo user=max', 'site account enabled by=ivo user=max', 'site account disabled by=joy user=quin', 'site account enabled by=joy user=quin']) assert(lines.includes(line), line + '\n' + lines.join('\n'));
   for (const secret of [made.json.password, reset.json.password, 'quin-own-password']) assert(!logged.join('\n').includes(secret), 'a password in the log');
 });
 
@@ -670,13 +673,13 @@ test('deleting an account: for supervisors and administrators, never one\'s own,
     // a sub-site the provisioner does not know, and a name no sub-site can have: the account only
     asked.length = 0;
     assert.deepEqual([(await send(ivo, 'drift')).json, (await send(ivo, 'odd')).json, exists('drift'), exists('odd'), asked], [{ ok: true }, { ok: true }, false, false, ['remove nobody-knows']]);
-    // a server that makes no sub-sites deletes no employee's account — the data would stay behind — but a supervisor's
+    // a server that makes no sub-sites deletes no employee's account — the data would stay behind — and only an administrator removes a supervisor
     await member('ulla', 'agent', 'ulla');
     await member('quint', 'supervisor');
-    assert.deepEqual([(await call('/api/auth/users/remove', { method: 'POST', cookie: ivo, body: { username: 'ulla' } })).json, exists('ulla'), (await call('/api/auth/users/remove', { method: 'POST', cookie: ivo, body: { username: 'quint' } })).json, exists('quint')], [{ error: 'workspace-unavailable' }, true, { ok: true }, false]);
+    assert.deepEqual([(await call('/api/auth/users/remove', { method: 'POST', cookie: ivo, body: { username: 'ulla' } })).json, exists('ulla'), (await call('/api/auth/users/remove', { method: 'POST', cookie: ivo, body: { username: 'quint' } })).json, exists('quint'), (await call('/api/auth/users/remove', { method: 'POST', cookie: joy, body: { username: 'quint' } })).json, exists('quint')], [{ error: 'workspace-unavailable' }, true, { error: 'forbidden' }, true, { ok: true }, false]);
     // every step in the log, with who did it; no password
     const lines = logged.filter(line => /^site (account removed|workspace (remove|translations))/.test(line));
-    for (const line of ['site account removed by=joy user=zara role=supervisor', 'site account removed by=ivo user=tim role=agent', 'site workspace remove failed by=ivo site=pair error=workspace-busy', 'site workspace remove ok by=ivo site=pair', 'site workspace remove ok by=ivo site=rosa', 'site workspace translations removed site=rosa rows=5', 'site account removed by=ivo user=rosa role=agent', 'site account removed by=ivo user=quint role=supervisor']) assert(lines.includes(line), line + '\n' + lines.join('\n'));
+    for (const line of ['site account removed by=joy user=zara role=supervisor', 'site account removed by=ivo user=tim role=agent', 'site workspace remove failed by=ivo site=pair error=workspace-busy', 'site workspace remove ok by=ivo site=pair', 'site workspace remove ok by=ivo site=rosa', 'site workspace translations removed site=rosa rows=5', 'site account removed by=ivo user=rosa role=agent', 'site account removed by=joy user=quint role=supervisor']) assert(lines.includes(line), line + '\n' + lines.join('\n'));
     assert(!logged.join('\n').includes(PASSWORD), 'a password in the log');
   } finally {
     store.close();

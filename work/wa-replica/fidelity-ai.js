@@ -197,7 +197,7 @@
       aiRun('translate.inbound', { text, to: language }, { customerId: c.id }).then(result => {
         aiOnTheWay -= 1;
         aiAsked.delete(message.id);
-        if (result.ok && message.text === text) {
+        if (result.ok && !message.revoked && message.text === text) {
           aiFailuresInARow = 0;
           message.translatedTo = language;
           if (result.text.trim() === text.trim()) delete message.translated;
@@ -327,15 +327,18 @@
     filled.translated = '';
     persist();
     // Without a model service, or for a customer without a chosen language, the original is sent.
-    if (!aiRuntime.provider || !aiCustomerLanguage(c)) return aiRefreshDraftPreview(c);
+    const targetLang = aiCustomerLanguage(c);
+    if (!aiRuntime.provider || !targetLang) return aiRefreshDraftPreview(c);
     const request = {};
     aiDraftPending.set(c.id, request);
     aiRefreshDraftPreview(c);
     aiRun('translate.outbound', aiOutboundInput(c, q.zh), { customerId: c.id }).then(result => {
       if (aiDraftPending.get(c.id) === request) aiDraftPending.delete(c.id);
       const current = ui.drafts[c.id];
-      if (result.ok && current && current.source === q.zh && current.text === q.zh) {
+      if (result.ok && current && current.source === q.zh && current.text === q.zh && aiCustomerLanguage(c) === targetLang) {
         current.translated = result.text;
+        delete current.rewritten;
+        delete current.meaning;
         persist();
       } else if (!result.ok && !result.skipped) {
         toast('未能取得译文，草稿保持原文。');
@@ -348,13 +351,14 @@
   // in the customer's language: it asks for the translation, shows it above the box, and the next Enter sends
   // it. A text the relay returns unchanged already is in the customer's language and is sent as typed.
   function aiTranslateDraft(c, text) {
+    const targetLang = aiCustomerLanguage(c);
     const request = {};
     aiDraftPending.set(c.id, request);
     aiRefreshDraftPreview(c);
     aiRun('translate.outbound', aiOutboundInput(c, text), { customerId: c.id }).then(result => {
       if (aiDraftPending.get(c.id) === request) aiDraftPending.delete(c.id);
       const current = ui.drafts[c.id];
-      const unchanged = current && current.text.trim() === text;
+      const unchanged = current && current.text.trim() === text && aiCustomerLanguage(c) === targetLang;
       if (!result.ok) {
         if (!result.skipped) toast('未能取得译文，消息未发送。可再按 Enter 重试，或关闭发送保护后按原文发送。');
       } else if (unchanged && aiSameText(result.text, text)) {
@@ -363,8 +367,10 @@
       } else if (unchanged) {
         current.translated = result.text;
         current.source = text;
+        delete current.rewritten;
+        delete current.meaning;
         persist();
-        toast(`已译为${c.language}，确认后再按 Enter 发送。`);
+        toast(`已译为${targetLang}，确认后再按 Enter 发送。`);
       }
       aiRefreshDraftPreview(c);
     });
@@ -483,22 +489,25 @@
     if (aiDraftPending.has(c.id)) return toast('正在翻译，请稍候。');
     const d = draft(c);
     if (d.translated && d.source === text) return toast(aiEnterTaken() ? '译文已在消息框上方，点击「发送」即可发出。' : '译文已在消息框上方，按 Enter 发送。');
+    const targetLang = aiCustomerLanguage(c);
     const request = {};
     aiDraftPending.set(c.id, request);
     aiRefreshDraftPreview(c);
     aiRun('translate.outbound', aiOutboundInput(c, text), { customerId: c.id }).then(result => {
       if (aiDraftPending.get(c.id) === request) aiDraftPending.delete(c.id);
       const current = ui.drafts[c.id];
-      const unchanged = current && current.text.trim() === text;
+      const unchanged = current && current.text.trim() === text && aiCustomerLanguage(c) === targetLang;
       if (!result.ok) {
         if (!result.skipped) toast('未能取得译文，请稍后再试。');
       } else if (unchanged && aiSameText(result.text, text)) {
-        toast(`这段内容已是${c.language}，${aiEnterTaken() ? '点击「发送」直接发出' : '按 Enter 直接发送'}。`);
+        toast(`这段内容已是${targetLang}，${aiEnterTaken() ? '点击「发送」直接发出' : '按 Enter 直接发送'}。`);
       } else if (unchanged) {
         current.translated = result.text;
         current.source = text;
+        delete current.rewritten;
+        delete current.meaning;
         persist();
-        toast(`已译为${c.language}，${aiEnterTaken() ? '点击「发送」发出译文' : '按 Enter 发送译文'}。`);
+        toast(`已译为${targetLang}，${aiEnterTaken() ? '点击「发送」发出译文' : '按 Enter 发送译文'}。`);
       }
       aiRefreshDraftPreview(c);
     });
@@ -592,21 +601,21 @@
   };
   // Has what was typed rewritten. A result that comes back after the box was changed is not used.
   function aiRewriteDraft(c, instruction, persona) {
-    const text = draft(c).text.trim();
-    if (!text) return;
+    const text = draft(c).text.trim(), targetLang = aiCustomerLanguage(c);
+    if (!text || !targetLang) return;
     const request = { rewrite: true };
     aiDraftPending.set(c.id, request);
     aiRefreshDraftPreview(c);
-    aiRun('reply.rewrite', { text, to: aiCustomerLanguage(c), instruction, persona: persona?.text || '', previewLanguage: aiSettings().readLanguage }, { customerId: c.id }).then(result => {
+    aiRun('reply.rewrite', { text, to: targetLang, instruction, persona: persona?.text || '', previewLanguage: aiSettings().readLanguage }, { customerId: c.id }).then(result => {
       if (aiDraftPending.get(c.id) === request) aiDraftPending.delete(c.id);
       const current = ui.drafts[c.id];
       if (!result.ok) {
         if (!result.skipped) toast('未能改写，消息框的内容保持不变。请稍后再试。');
-      } else if (current && current.text.trim() === text) {
+      } else if (current && current.text.trim() === text && aiCustomerLanguage(c) === targetLang) {
         Object.assign(current, { translated: result.text, source: text, rewritten: result.text, meaning: result.preview || '' });
         persist();
-        toast(`已改写为${aiCustomerLanguage(c)}，${aiEnterTaken() ? '确认后点击「发送」发出' : '确认后按 Enter 发送'}。`);
-      } else toast('消息框的内容已改动，改写结果没有使用。');
+        toast(`已改写为${targetLang}，${aiEnterTaken() ? '确认后点击「发送」发出' : '确认后按 Enter 发送'}。`);
+      } else toast('消息框的内容或客户语言已改动，改写结果没有使用。');
       aiRefreshDraftPreview(c);
     });
   }
@@ -616,7 +625,7 @@
     const d = draft(c), html = aiBasePreview(c);
     if (!d.translated || d.rewritten !== d.translated) return html;
     return html.replace(`<small>发送前预览 · ${esc(c.language)}译文</small>${esc(d.translated)}</div>`,
-      `<small>改写后 · ${esc(c.language)}</small>${esc(d.translated)}${d.meaning ? `<span class="ai-rewrite-meaning"><b>意思</b>${esc(d.meaning)}</span>` : ''}</div>`);
+      () => `<small>改写后 · ${esc(c.language)}</small>${esc(d.translated)}${d.meaning ? `<span class="ai-rewrite-meaning"><b>意思</b>${esc(d.meaning)}</span>` : ''}</div>`);
   };
 
   // The personas on the AI page: a table that names the default, and the dialog that adds or edits one. The first

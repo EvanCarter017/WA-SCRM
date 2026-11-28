@@ -82,6 +82,26 @@ function openAuth(file, { now = () => Date.now() } = {}) {
   // The hash a sign-in is compared with when the account does not exist, so that it takes as long as a real one.
   const decoy = hashPassword(crypto.randomBytes(16).toString('hex'));
 
+  function recordFailure(key) {
+    const t = now(), latest = failures.get(key);
+    const count = (latest && latest.lockedUntil <= t && latest.count >= LOCK_AFTER ? 0 : latest?.count || 0) + 1;
+    // Evict expired or oldest unlocked entries instead of clearing the whole map, so made-up names cannot reset a lock.
+    if (!failures.has(key) && failures.size >= 5000) {
+      for (const [k, entry] of failures) {
+        if (entry.lockedUntil && entry.lockedUntil <= t) failures.delete(k);
+        if (failures.size < 5000) break;
+      }
+      if (failures.size >= 5000) {
+        for (const [k, entry] of failures) {
+          if (entry.lockedUntil <= t) { failures.delete(k); break; }
+        }
+      }
+      if (failures.size >= 5000) failures.delete(failures.keys().next().value);
+    }
+    failures.delete(key);
+    failures.set(key, { count, lockedUntil: count >= LOCK_AFTER ? t + LOCK_MS : 0 });
+  }
+
   // mustChange: the account's owner has to set a password of their own at the first sign-in. It is so unless
   // whoever makes the account gives it the password it is to keep.
   async function createUser({ username, name, role, site = null, password, mustChange = true }) {
@@ -112,11 +132,31 @@ function openAuth(file, { now = () => Date.now() } = {}) {
   // The owner's own change. Ends every other session of the account.
   async function changePassword(userId, current, next, keepToken) {
     const row = db.prepare('SELECT * FROM users WHERE id = ?').get(userId);
-    if (!row || !(await checkPassword(String(current || ''), row.password))) throw problem('invalid-credentials');
+    if (!row) throw problem('invalid-credentials');
+    const pwKey = 'pw:' + row.username;
+    const failed = failures.get(pwKey);
+    if (failed && failed.lockedUntil > now()) throw Object.assign(problem('too-many-attempts'), { retryAfter: Math.ceil((failed.lockedUntil - now()) / 1000) });
+    const overlong = typeof current !== 'string' || current.length > PASSWORD_MAX;
+    const ok = await checkPassword(overlong ? '' : current, row.password);
+    if (overlong || !ok) {
+      recordFailure(pwKey);
+      throw problem('invalid-credentials');
+    }
+    failures.delete(pwKey);
     if (!validPassword(next) || next === current) throw problem('invalid-password');
     db.prepare('UPDATE users SET password = ?, must_change = 0 WHERE id = ?').run(await hashPassword(next), row.id);
     db.prepare('DELETE FROM sessions WHERE user_id = ? AND token_hash <> ?').run(row.id, keepToken ? tokenHash(keepToken) : '');
     return publicUser(db.prepare('SELECT * FROM users WHERE id = ?').get(userId));
+  }
+
+  function setRole(username, role) {
+    const row = byName(username);
+    if (!row) throw problem('unknown-user');
+    if (!ROLES.includes(role)) throw problem('invalid-role');
+    if (role === 'agent' && !row.site) throw problem('site-required');
+    db.prepare('UPDATE users SET role = ?, site = ? WHERE id = ?').run(role, role === 'agent' ? row.site : null, row.id);
+    if (role !== row.role && role !== 'admin') db.prepare('DELETE FROM sessions WHERE user_id = ?').run(row.id);
+    return publicUser(byName(row.username));
   }
 
   function setDisabled(username, disabled) {
@@ -134,6 +174,7 @@ function openAuth(file, { now = () => Date.now() } = {}) {
     if (!row) throw problem('unknown-user');
     db.prepare('DELETE FROM users WHERE id = ?').run(row.id);
     failures.delete(row.username);
+    failures.delete('pw:' + row.username);
     return publicUser(row);
   }
 
@@ -143,11 +184,10 @@ function openAuth(file, { now = () => Date.now() } = {}) {
     const failed = failures.get(key);
     if (failed && failed.lockedUntil > now()) throw Object.assign(problem('too-many-attempts'), { retryAfter: Math.ceil((failed.lockedUntil - now()) / 1000) });
     const row = byName(key);
-    const matches = await checkPassword(String(password || ''), row ? row.password : await decoy);
-    if (!row || !matches || row.disabled) {
-      const count = (failed && failed.lockedUntil <= now() && failed.count >= LOCK_AFTER ? 0 : failed?.count || 0) + 1;
-      if (failures.size > 5000) failures.clear(); // made-up names must not fill the memory
-      failures.set(key, { count, lockedUntil: count >= LOCK_AFTER ? now() + LOCK_MS : 0 });
+    const overlong = typeof password !== 'string' || password.length > PASSWORD_MAX;
+    const matches = await checkPassword(overlong ? '' : password, row ? row.password : await decoy);
+    if (!row || overlong || !matches || row.disabled) {
+      recordFailure(key);
       throw problem('invalid-credentials');
     }
     failures.delete(key);
@@ -175,7 +215,7 @@ function openAuth(file, { now = () => Date.now() } = {}) {
   }
 
   const listUsers = () => db.prepare('SELECT * FROM users ORDER BY username').all().map(publicUser);
-  return { createUser, resetPassword, changePassword, setDisabled, deleteUser, signIn, sessionUser, signOut, listUsers, close: () => db.close() };
+  return { createUser, resetPassword, changePassword, setRole, setDisabled, deleteUser, signIn, sessionUser, signOut, listUsers, close: () => db.close() };
 }
 
 module.exports = { openAuth, validPassword, ROLES, PASSWORD_MIN, SESSION_IDLE_MS, SESSION_MAX_MS, LOCK_AFTER, LOCK_MS };

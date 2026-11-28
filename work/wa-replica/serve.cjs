@@ -49,7 +49,16 @@ async function serveFile(req, res, pathname) {
     res.writeHead(403);
     return res.end();
   }
-  const body = await fs.readFile(file);
+  let body;
+  try {
+    body = await fs.readFile(file);
+  } catch (error) {
+    if (error.code === 'ENOENT' || error.code === 'EISDIR' || error.code === 'ENOTDIR') {
+      res.writeHead(404);
+      return res.end('Not found');
+    }
+    throw error;
+  }
   // The page's own files are kept by the browser, which asks each time whether they changed, by a tag of their
   // content (plan 069): when they did not, the answer is an empty 304. A gateway that compresses the answer marks the
   // tag as weak (W/), which counts the same.
@@ -76,7 +85,12 @@ const server = http.createServer(async (req, res) => {
     // backslash written as %2F or %5C, an empty part, or a part of dots. Nobody asks so in earnest.
     const raw = req.url.split('?')[0];
     if (/\\|%2f|%5c|\/\//i.test(raw) || raw.split('/').some(part => /^(\.|%2e){1,2}$/i.test(part))) return sendJson(res, 400, { error: 'invalid-request' });
-    let pathname = decodeURIComponent(new URL(req.url, 'http://localhost').pathname);
+    let pathname;
+    try {
+      pathname = decodeURIComponent(new URL(req.url, 'http://localhost').pathname);
+    } catch {
+      return sendJson(res, 400, { error: 'invalid-request' });
+    }
     if (named && (pathname === named + '/api/data' || pathname.startsWith(named + '/api/wa/'))) pathname = pathname.slice(named.length);
     if (isSiteRoute(pathname)) {
       if (site) await site.handle(req, res, pathname);
@@ -92,9 +106,13 @@ const server = http.createServer(async (req, res) => {
       else if (pathname === '/api/wa/status') sendJson(res, 200, { configured: false, reason: 'not-enabled' });
       else sendJson(res, 503, { error: 'not-enabled' });
     } else await serveFile(req, res, pathname);
-  } catch {
-    if (!res.headersSent) res.writeHead(404);
-    res.end('Not found');
+  } catch (error) {
+    console.error('server error:', error?.code || error?.message || error);
+    if (!res.headersSent) {
+      if ((req.url || '').startsWith('/api/') || /^\/site\/[^/]+\/api\//.test(req.url || '')) return sendJson(res, 500, { error: 'internal' });
+      res.writeHead(500);
+    }
+    res.end('Internal server error');
   }
 });
 
@@ -103,4 +121,19 @@ const server = http.createServer(async (req, res) => {
 server.listen(port, process.env.WA_SCRM_LISTEN || '127.0.0.1', () => {
   console.log('PREVIEW_URL=http://127.0.0.1:' + server.address().port);
 });
-process.on('SIGINT', () => server.close(() => process.exit(0)));
+let closing = false;
+function shutdown() {
+  if (closing) return;
+  closing = true;
+  const force = setTimeout(() => process.exit(0), 5000);
+  force.unref();
+  server.close(() => {
+    try { waLink?.close?.(); } catch {}
+    try { site?.close?.(); } catch {}
+    try { aiRelay.close?.(); } catch {}
+    process.exit(0);
+  });
+  server.closeIdleConnections?.();
+}
+process.on('SIGINT', shutdown);
+process.on('SIGTERM', shutdown);

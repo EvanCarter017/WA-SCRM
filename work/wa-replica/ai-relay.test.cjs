@@ -78,6 +78,7 @@ test.before(async () => {
   process.env.WA_SCRM_AI_ENV = envFile;
 });
 test.after(() => {
+  relay.close();
   upstreamServer.closeAllConnections(); upstreamServer.close();
   relayServer.closeAllConnections(); relayServer.close();
   fs.rmSync(tmp, { recursive: true, force: true });
@@ -493,6 +494,21 @@ test('translate: a translation made once is kept and given again without asking 
   upstream.calls.length = 0;
   for (let i = 0; i < 2; i++) assert.deepEqual((await ask('Kept once: do you ship to Ponce?')).json, { text: translation });
   assert.equal(upstream.calls.length, 2);
+});
+
+test('rewrite: parses [Preview] even when [Message] is omitted and preserves inline [Preview] inside the message', async () => {
+  configure();
+  upstream.mode = 'ok';
+  try {
+    upstream.answer = 'Hola, sale hoy.\n[Preview]\n你好，今天发出。';
+    let r = await call('/api/ai/rewrite', { body: { text: '今天发', to: 'Español', instruction: '更礼貌', previewLanguage: '中文' } });
+    assert.deepEqual([r.status, r.json], [200, { text: 'Hola, sale hoy.', preview: '你好，今天发出。' }]);
+    upstream.answer = '[Message]\nClick [Preview] before sending.\n[Preview]\n发送前点击 [Preview]。';
+    r = await call('/api/ai/rewrite', { body: { text: '先点预览', to: 'English', instruction: '简短', previewLanguage: '中文' } });
+    assert.deepEqual([r.status, r.json], [200, { text: 'Click [Preview] before sending.', preview: '发送前点击 [Preview]。' }]);
+  } finally {
+    upstream.answer = null;
+  }
 });
 
 test('the log never holds the key or message text', () => {

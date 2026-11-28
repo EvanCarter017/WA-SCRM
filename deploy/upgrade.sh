@@ -9,7 +9,7 @@ set -euo pipefail
 SETTINGS=$(realpath "${1:?usage: bash deploy/upgrade.sh <settings file>}")
 cd "$(dirname "$0")/.."
 COMPOSE=(docker compose -f deploy/compose.yml --env-file "$SETTINGS")
-IMAGE=$(sed -n 's/^WA_SCRM_SERVER_IMAGE=//p' "$SETTINGS")
+IMAGE=$(sed -n 's/^WA_SCRM_SERVER_IMAGE=//p' "$SETTINGS" | tr -d '\r' | sed 's/^["'\'']//;s/["'\'']$//')
 IMAGE=${IMAGE:-wa-scrm-server:current}
 # The gateway's configuration is tried before anything is changed: one with an error stops the upgrade here.
 GATEWAY_IMAGE=$(sed -n 's/^    image: \(nginx:[^ ]*\)$/\1/p' deploy/compose.yml)
@@ -23,7 +23,7 @@ if ! docker exec wa-scrm-gateway cat /etc/nginx/nginx.conf | cmp -s - deploy/gat
   echo "the gateway gets its new configuration"
   "${COMPOSE[@]}" up -d --force-recreate gateway
 else
-  docker exec wa-scrm-gateway nginx -s reload || echo "the gateway could NOT read its configuration again" >&2
+  docker exec wa-scrm-gateway nginx -s reload || { echo "the gateway could NOT read its configuration again" >&2; exit 1; }
 fi
 healthy() { [ "$(docker inspect -f '{{.State.Health.Status}}' wa-scrm-provisioner 2> /dev/null)" = healthy ]; }
 for i in $(seq 1 60); do
@@ -44,6 +44,14 @@ answers() { [ "$(docker inspect -f '{{if .State.Health}}{{.State.Health.Status}}
 LEFT=0
 while read -r SITE STATE; do
   [[ "$SITE" =~ ^[a-z0-9][a-z0-9-]{0,39}$ ]] || continue
+  if [ "$STATE" = running ] || [ "$STATE" = restarting ]; then
+    if ! docker inspect -f '{{.State.Running}}' "wa-scrm-openwa-$SITE" 2> /dev/null | grep -q true; then
+      echo "sub-site $SITE: its OpenWA is no longer running; skipping site renewal" >&2
+      LEFT=1
+      continue
+    fi
+  fi
+  docker stop -t 10 "wa-scrm-site-$SITE" > /dev/null 2>&1 || true
   docker rm -f "wa-scrm-site-$SITE" > /dev/null 2>&1 || true
   # A server that could not be taken away would be started again as it is, with the old image.
   if docker inspect "wa-scrm-site-$SITE" > /dev/null 2>&1; then echo "sub-site $SITE: its old server could NOT be removed" >&2; LEFT=1; continue; fi

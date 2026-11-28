@@ -36,6 +36,7 @@
 
   // Shows the screen before the app: a title, an optional notice, and one of the two forms or none.
   function show(title, notice = '', form = null, { leave = false } = {}) {
+    if ($('#dialog')?.open) $('#dialog').close();
     $('#app-shell').hidden = true;
     $('.skip-link').hidden = true;
     $('#subsite-login').hidden = false;
@@ -257,19 +258,27 @@
     save(data);
   }
 
+  let signingIn = false;
   screen.signIn.addEventListener('submit', async event => {
     event.preventDefault();
+    if (signingIn) return;
     const form = screen.signIn, username = form.elements.username.value.trim(), password = form.elements.password.value;
     if (!username || !password) return fail(form, '请输入用户名和密码。');
+    signingIn = true;
     busy(form, true);
     let answer;
     try {
       answer = await request('/api/auth/login', { method: 'POST', body: { username, password } });
+      if (answer.status === 200) {
+        await begin();
+        return;
+      }
     } catch {
       answer = { status: 0, body: {} };
+    } finally {
+      signingIn = false;
+      busy(form, false);
     }
-    busy(form, false);
-    if (answer.status === 200) return begin();
     form.elements.password.value = '';
     form.elements.password.focus();
     if (answer.status === 429) return fail(form, `尝试次数过多，请 ${Math.max(1, Math.ceil((answer.body.retryAfter || 60) / 60))} 分钟后再试。`);
@@ -279,18 +288,25 @@
 
   screen.password.addEventListener('submit', async event => {
     event.preventDefault();
+    if (signingIn) return;
     const form = screen.password, current = form.elements.current.value, next = form.elements.next.value;
     if (next.length < 8) return fail(form, '新密码至少 8 位。');
     if (next !== form.elements.repeat.value) return fail(form, '两次输入的新密码不一致。');
+    signingIn = true;
     busy(form, true);
     let answer;
     try {
       answer = await request('/api/auth/password', { method: 'POST', body: { current, next } });
+      if (answer.status === 200) {
+        await begin();
+        return;
+      }
     } catch {
       answer = { status: 0, body: {} };
+    } finally {
+      signingIn = false;
+      busy(form, false);
     }
-    busy(form, false);
-    if (answer.status === 200) return begin();
     if (answer.status === 401) return fail(form, '当前密码不正确。');
     if (answer.status === 400) return fail(form, '新密码至少 8 位，且不能与当前密码相同。');
     return fail(form, '暂时无法修改密码，请稍后再试。');

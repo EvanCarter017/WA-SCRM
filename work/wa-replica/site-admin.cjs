@@ -3,6 +3,7 @@
 //   node site-admin.cjs user add <username> <agent|supervisor|admin> <display name>
 //   node site-admin.cjs user reset <username>        a new temporary password; ends the account's sessions
 //   node site-admin.cjs user disable <username>      user enable <username>
+//   node site-admin.cjs user role <username> <agent|supervisor|admin>
 //   node site-admin.cjs user list
 //   node site-admin.cjs data export <file>           data import <file>
 // Environment: WA_SCRM_DATA_DIR (required), WA_SCRM_SITE_ID (the sub-site an agent is created for and whose
@@ -33,6 +34,10 @@ async function main([area, action, ...rest]) {
         const user = auth.setDisabled(rest[0], action === 'disable');
         return console.log(`${user.username} is ${user.disabled ? 'disabled' : 'enabled'}`);
       }
+      if (action === 'role') {
+        const user = auth.setRole(rest[0], rest[1]);
+        return console.log(`${user.username} role is now ${user.role}`);
+      }
       if (action === 'list') {
         for (const user of auth.listUsers()) console.log([user.username, user.role, user.site || '-', user.disabled ? 'disabled' : 'active', user.mustChangePassword ? 'temporary password' : 'own password', user.name].join('\t'));
         return;
@@ -58,7 +63,7 @@ async function main([area, action, ...rest]) {
       data.close();
     }
   }
-  throw new Error('usage: site-admin.cjs user add|reset|disable|enable|list … | data export|import <file>');
+  throw new Error('usage: site-admin.cjs user add|reset|disable|enable|role|list … | data export|import <file>');
 }
 
 main(process.argv.slice(2)).catch(error => {

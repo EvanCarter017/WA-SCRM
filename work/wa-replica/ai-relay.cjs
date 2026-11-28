@@ -65,14 +65,20 @@ const failure = (status, code, extra = {}) => Object.assign(new Error(code), { s
 // used, nothing is kept and every request goes to the service. A row holds a fingerprint of the language and
 // the text — never the text itself — and the translation.
 let kept = null;
+function close() {
+  try { kept?.close?.(); } catch {}
+  kept = null;
+}
 function translationStore() {
   const dir = process.env.WA_SCRM_DATA_DIR;
   if (!dir) return null;
   if (kept?.dir === dir) return kept;
+  close();
   try {
     const { DatabaseSync } = require('node:sqlite');
     const db = new DatabaseSync(path.join(dir, 'ai-translations.db'));
     db.exec(`
+      PRAGMA busy_timeout = 5000;
       PRAGMA journal_mode = WAL;
       CREATE TABLE IF NOT EXISTS translations (key TEXT PRIMARY KEY, text TEXT NOT NULL, at TEXT NOT NULL);
     `);
@@ -82,9 +88,10 @@ function translationStore() {
       dir,
       get(key) { try { return get.get(key)?.text; } catch { return undefined; } },
       put(key, text) { try { put.run(key, text, new Date().toISOString()); } catch {} },
+      close: () => db.close(),
     };
   } catch {
-    kept = { dir, get: () => undefined, put: () => {} };
+    return null;
   }
   return kept;
 }
@@ -344,10 +351,13 @@ async function rewrite(input, config) {
   if (!text || !instruction || !LANGUAGE.test(to) || !LANGUAGE.test(previewLanguage) || typeof persona !== 'string') throw failure(400, 'invalid-request');
   if (text.length > MAX_TEXT || instruction.length > MAX_INSTRUCTION || persona.length > MAX_PERSONA) throw failure(413, 'too-long');
   const answer = await askModel(config, rewritePrompt({ to, persona: persona.trim(), previewLanguage }), `Current message:\n${text}\n\nSeller's instruction: ${instruction}`);
-  const parts = /\[Message\]([\s\S]*?)(?:\[Preview\]([\s\S]*))?$/i.exec(answer);
-  const message = (parts ? parts[1] : answer.split(/\[Preview\]/i)[0]).trim();
+  const msgMatch = /(?:^|\r?\n)\s*\[Message\](?:[ \t]+|\r?\n|$)/i.exec(answer);
+  const afterMsg = msgMatch ? answer.slice(msgMatch.index + msgMatch[0].length) : answer;
+  const previewMatch = /(?:^|\r?\n)\s*\[Preview\](?:[ \t]+|\r?\n|$)/i.exec(afterMsg);
+  const message = (previewMatch ? afterMsg.slice(0, previewMatch.index) : afterMsg).trim();
+  const preview = previewMatch ? afterMsg.slice(previewMatch.index + previewMatch[0].length).trim() : '';
   if (!message) throw failure(502, 'empty-result');
-  return { text: message, preview: (parts?.[2] || '').trim(), inputChars: text.length };
+  return { text: message, preview, inputChars: text.length };
 }
 
 const ACTIONS = { '/api/ai/translate': ['translate', translate], '/api/ai/reply': ['reply', reply], '/api/ai/rewrite': ['rewrite', rewrite] };
@@ -395,4 +405,4 @@ async function handle(req, res, pathname) {
   return sendJson(res, 404, { error: 'not-found' });
 }
 
-module.exports = { handle, loadConfig, loadVoiceConfig, parseEnv, transcribeAudio, translationPrompt, replyPrompt, rewritePrompt };
+module.exports = { handle, close, loadConfig, loadVoiceConfig, parseEnv, transcribeAudio, translationPrompt, replyPrompt, rewritePrompt };

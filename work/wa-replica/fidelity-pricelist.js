@@ -83,13 +83,32 @@
     const column = list.columns.prices.length > 1 ? priceColumnName(label) : '';
     return `${[entry.name, entry.code].filter(Boolean).join(' ')}${entry.spec ? ` (${entry.spec})` : ''}: ${priceShown(list, at, value)}${column ? ` (${column})` : ''}`;
   }
-  // Figures of the confirm window (plan 080): a price of the file as a number ("1,200.50" is 1200.5; none is NaN),
-  // a number as the page writes it (at most two decimals, none when whole: 400, 37.5), a quantity (a whole number,
-  // at least 1) and a unit price (a number) as typed, and the amount of a product.
-  const priceNumber = value => { const text = String(value ?? '').replace(/[^\d.]/g, ''); return text ? Number(text) : NaN; };
-  const priceFigure = number => (Number.isFinite(number) ? String(Number(number.toFixed(2))) : '');
+  // Figures of the confirm window (plan 080): a single price of the file as a number ("1,200.50" is 1200.5; ranges
+  // like "$10-20" or notes are NaN so the agent enters the confirmed unit price), unit prices keep up to 6 decimals
+  // without trailing zeros ($0.004 stays $0.004), line amounts round cleanly and Total sums the displayed line amounts.
+  const PRICE_SINGLE = /^[-+]?(?:US\$|HK\$|[$€£¥₹₽₩₫฿]\s?)?(\d{1,3}(?:,\d{3})+|\d+)(?:\.(\d+))?(?:\s?(?:US\$|HK\$|[$€£¥₹₽₩₫฿]))?$/;
+  const priceNumber = value => {
+    const m = PRICE_SINGLE.exec(String(value ?? '').trim());
+    if (!m) return NaN;
+    return Number(m[1].replace(/,/g, '') + (m[2] ? '.' + m[2] : ''));
+  };
+  const priceUnitFigure = number => (Number.isFinite(number) ? String(Number(number.toFixed(6))) : '');
+  const priceFigure = number => (Number.isFinite(number) ? String(Number(number.toFixed(number > 0 && number < 0.01 ? 4 : 2))) : '');
   const priceValid = item => /^\d+$/.test(item.qty) && Number(item.qty) >= 1 && /^\d+(\.\d+)?$/.test(item.price);
-  const priceAmount = item => Number(item.qty) * Number(item.price);
+  const priceAmount = item => {
+    const raw = Number(item.qty) * Number(item.price);
+    return Number.isFinite(raw) ? Number(raw.toFixed(raw > 0 && raw < 0.01 ? 4 : 2)) : NaN;
+  };
+  const priceMixedCurrencies = (list, items) => {
+    if (!list || list.currency !== undefined || items.length < 2) return false;
+    const seen = new Set(items.map(item => priceHeaderCurrency(list.columns.prices[item.at] || '')));
+    return seen.size > 1;
+  };
+  const priceTotalText = (list, items) => {
+    if (!items.length || !items.every(priceValid) || priceMixedCurrencies(list, items)) return '—';
+    const sum = items.reduce((acc, item) => acc + Math.round(priceAmount(item) * 10000), 0) / 10000;
+    return priceShown(list, items[0].at, priceFigure(sum));
+  };
 
   // ---- page: #prices (价格表) ----
   function priceTableHTML() {
@@ -205,7 +224,7 @@
         <td id="price-amount-${i}">${esc(priceValid(item) ? priceShown(list, item.at, priceFigure(priceAmount(item))) : '—')}</td>
         <td>${fidButton('删除', 'priceDrop', '', 'slim', fidActionID(String(i)))}</td></tr>`;
     }).join('');
-    const total = ready ? priceShown(list, items[0].at, priceFigure(items.reduce((sum, item) => sum + priceAmount(item), 0))) : '—';
+    const total = priceTotalText(list, items);
     fidDialog('确认报价', `<div class="modal-body price-quote">${items.length
       ? `<div class="fid-table-scroll"><table class="fid-table price-confirm-table"><colgroup><col><col><col><col><col></colgroup><thead><tr><th scope="col">产品</th><th scope="col">数量</th><th scope="col">单价</th><th scope="col">金额</th><th scope="col"><span class="sr-only">删除</span></th></tr></thead><tbody>${rows}</tbody><tfoot><tr><th scope="row" colspan="3">合计</th><td id="price-confirm-total">${esc(total)}</td><td></td></tr></tfoot></table></div>
       <p class="price-note">数量与单价可以修改，金额与合计随之计算。放入消息框后不会自动发送。</p>`
@@ -216,7 +235,7 @@
     const list = priceList(), items = priceView.picked, ready = items.length > 0 && items.every(priceValid);
     items.forEach((item, i) => { const cell = $(`#price-amount-${i}`); if (cell) cell.textContent = priceValid(item) ? priceShown(list, item.at, priceFigure(priceAmount(item))) : '—'; });
     const total = $('#price-confirm-total');
-    if (total) total.textContent = ready ? priceShown(list, items[0].at, priceFigure(items.reduce((sum, item) => sum + priceAmount(item), 0))) : '—';
+    if (total) total.textContent = priceTotalText(list, items);
     const button = $('#price-confirm-insert');
     if (button) button.disabled = !ready;
   }
@@ -257,8 +276,9 @@
     priceInsert: () => {
       const list = priceList(), box = $('#composer-text'), items = priceView.picked;
       if (!list || !box || !items.length || !items.every(item => priceValid(item) && list.rows[item.row]?.prices[item.at])) return;
-      const lines = items.map(item => `${priceLine(list, list.rows[item.row], item.at, priceFigure(Number(item.price)))} x ${item.qty} = ${priceShown(list, item.at, priceFigure(priceAmount(item)))}`);
-      lines.push(`Total: ${priceShown(list, items[0].at, priceFigure(items.reduce((sum, item) => sum + priceAmount(item), 0)))}`);
+      const lines = items.map(item => `${priceLine(list, list.rows[item.row], item.at, priceUnitFigure(Number(item.price)))} x ${Number(item.qty)} = ${priceShown(list, item.at, priceFigure(priceAmount(item)))}`);
+      const total = priceTotalText(list, items);
+      if (total !== '—') lines.push(`Total: ${total}`);
       close();
       priceView.picked = [];
       const before = box.value.replace(/\s+$/, '');
@@ -300,12 +320,12 @@
     if (input.dataset?.pricePick !== undefined) {
       const row = Number(input.dataset.pricePick), entry = list?.rows[row], at = entry ? entry.prices.findIndex(Boolean) : -1;
       priceView.picked = priceView.picked.filter(item => item.row !== row);
-      if (input.checked && at >= 0) priceView.picked.push({ row, at, qty: '1', price: priceFigure(priceNumber(entry.prices[at])) });
+      if (input.checked && at >= 0) priceView.picked.push({ row, at, qty: '1', price: priceUnitFigure(priceNumber(entry.prices[at])) });
       priceQuoteCount();
     } else if (input.dataset?.priceTier !== undefined) {
       const item = priceView.picked[Number(input.dataset.priceTier)], at = Number(input.value), value = item && list?.rows[item.row]?.prices[at];
       if (!value) return;
-      Object.assign(item, { at, price: priceFigure(priceNumber(value)) });
+      Object.assign(item, { at, price: priceUnitFigure(priceNumber(value)) });
       priceConfirmOpen();
     }
   });

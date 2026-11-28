@@ -28,7 +28,7 @@
   // makes sub-sites, so that an employee can be made here.
   // open: the sub-site that is being looked at, { site, name, data, customer, query, chat } — or null for the list.
   // atEnd, endTop: whether the conversation shows its latest message, and where the page last put it there.
-  const state = { user: null, sites: [], users: [], provisioned: false, loading: true, failed: false, open: null, atEnd: true, endTop: -1 };
+  const state = { user: null, sites: [], users: [], provisioned: false, loading: true, failed: false, open: null, atEnd: true, endTop: -1, loadSeq: 0, openSeq: 0 };
 
   function paintIcons(root) {
     for (const el of root.querySelectorAll('[data-icon]:empty')) {
@@ -90,16 +90,18 @@
   // quiet: asked in passing, while a sub-site is being made or started — what is shown stays until the answer is
   // there, and a sub-site that was read already and is as it was is not read again.
   async function load(quiet = false) {
+    const seq = ++state.loadSeq;
     if (!quiet) {
       state.loading = true;
       render();
     }
     const before = new Map(quiet ? state.sites.map(entry => [entry.site, entry]) : []);
     const [list, accounts] = await Promise.all([get('/api/auth/sites'), get('/api/auth/users')]);
+    if (seq !== state.loadSeq) return;
     state.failed = list.status !== 200;
     state.users = accounts.status === 200 ? rows(accounts.body.users) : [];
     state.provisioned = !state.failed && list.body.provisioned === true;
-    state.sites = state.failed ? [] : await Promise.all(list.body.sites.map(async entry => {
+    const loadedSites = state.failed ? [] : await Promise.all(list.body.sites.map(async entry => {
       // A sub-site that does not run has nobody to answer for it.
       if (entry.state && entry.state !== 'ready') return { ...entry, reached: false, data: {}, link: null };
       const known = before.get(entry.site);
@@ -107,6 +109,8 @@
       const [doc, link] = await Promise.all([get(at(entry.site, '/api/data?fields=accounts,customers,tasks')), get(at(entry.site, '/api/wa/status'))]);
       return { ...entry, reached: doc.status === 200, data: doc.status === 200 && doc.body.data && typeof doc.body.data === 'object' ? doc.body.data : {}, link: link.status === 200 ? link.body : null };
     }));
+    if (seq !== state.loadSeq) return;
+    state.sites = loadedSites;
     state.loading = false;
     // What was asked in passing does not draw over an employee's conversations that were opened meanwhile.
     if (!quiet || !state.open) render();
@@ -168,7 +172,7 @@
   // elsewhere their data would stay behind.
   function accountActs(account) {
     if (account.username === state.user.username) return '<span class="fid-master-quiet">当前账号</span>';
-    if (account.role === 'admin' && state.user.role !== 'admin') return '<span class="fid-master-quiet">由管理员管理</span>';
+    if ((account.role || 'agent') !== 'agent' && state.user.role !== 'admin') return '<span class="fid-master-quiet">由管理员管理</span>';
     const id = esc(account.username);
     return `<button type="button" class="link" data-master="reset" data-id="${id}">重置密码</button>` + (account.disabled ? `<button type="button" class="link" data-master="enable" data-id="${id}">启用</button>` : `<button type="button" class="link" data-master="disable" data-id="${id}">停用</button>`)
       + ((account.role || 'agent') !== 'agent' || state.provisioned ? `<button type="button" class="link danger" data-master="remove" data-id="${id}">删除</button>` : '');
@@ -230,7 +234,13 @@
     load();
   }
   async function resetAccount(username) {
+    const asking = $('#dialog').open ? $('#dialog-content').firstElementChild : null;
+    for (const button of $('#dialog').querySelectorAll('button')) button.disabled = true;
     const answer = await post('/api/auth/users/reset', { username });
+    if (asking && !asking.isConnected && $('#dialog').open) {
+      say(answer.status === 200 ? '密码已重置' : problemText(answer));
+      return load();
+    }
     if (answer.status !== 200) return showDialog('重置密码', `<p>${esc(problemText(answer))}</p>`, DONE);
     showDialog('密码已重置', `<p>登录名：<strong>${esc(username)}</strong></p>${secretHTML(answer.body.password)}`, DONE);
     load();
@@ -340,11 +350,12 @@
       <div class="fid-master-messages" id="master-messages" tabindex="0" aria-label="${esc(c.name)}的会话">${messages || '<p class="fid-master-note">还没有会话消息</p>'}</div>`;
   }
   async function openSite(site, keep = '') {
+    const seq = ++state.openSeq;
     const entry = state.sites.find(e => e.site === site);
     state.open = { site, name: entry ? names(entry) : site, data: null, customer: '', query: '', chat: false, failed: false };
     render();
     const doc = await get(at(site, '/api/data'));
-    if (state.open?.site !== site) return;
+    if (seq !== state.openSeq || state.open?.site !== site) return;
     if (doc.status !== 200) state.open.failed = true;
     else {
       // Only what has the expected shape is kept (see rows above).

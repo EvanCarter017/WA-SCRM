@@ -121,8 +121,10 @@
 
   // ---- .csv: text with one line per row; commas, semicolons or tabs between cells ----
   function csvTable(source) {
-    const first = source.split(/\r?\n/).find(line => line.trim()) || '';
-    const mark = ['\t', ';', ','].map(m => [m, first.split(m).length]).sort((a, b) => b[1] - a[1])[0][0];
+    const sample = source.split(/\r?\n/).filter(line => line.trim()).slice(0, 10);
+    const marks = [',', ';', '\t'];
+    const probe = sample.find(line => marks.some(m => line.split(m).length >= 2)) || sample[0] || '';
+    const mark = marks.map(m => [m, probe.split(m).length]).sort((a, b) => b[1] - a[1])[0][0];
     const table = [];
     let row = [], cell = '', quoted = false;
     const endRow = () => {

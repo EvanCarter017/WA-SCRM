@@ -264,7 +264,7 @@ window.WA_START = () => {
     const t=e.target;
     if(t.id==='conversation-search'){ui.query=t.value;$('#conversation-list').innerHTML=conversationRows();paintIcons($('#conversation-list'))}
     if(t.id==='customer-search'&&!t.closest('.fid-customer-filter')){ui.customerQuery=t.value;ui.selected.clear();updateCustomerRows()}
-    if(t.id==='composer-text'){const c=selectedCustomer();const old=draft(c);ui.drafts[c.id]={text:t.value,translated:old.source===t.value?old.translated:'',source:old.source};$('#translation-preview').innerHTML=previewHTML(c);paintIcons($('#translation-preview'));persist();updateSendState(c);const hint=$('.language-hint');if(hint){aiSyncDraftHint(c);paintIcons(hint)}}
+    if(t.id==='composer-text'){const c=selectedCustomer();const old=draft(c);const same=old.source===t.value.trim();ui.drafts[c.id]={text:t.value,translated:same?old.translated:'',source:same?old.source:'',...(same&&old.rewritten?{rewritten:old.rewritten,meaning:old.meaning||''}:{})};aiDraftPending.delete(c.id);$('#translation-preview').innerHTML=previewHTML(c);paintIcons($('#translation-preview'));persist();updateSendState(c);const hint=$('.language-hint');if(hint){aiSyncDraftHint(c);paintIcons(hint)}}
     if(t.dataset.noteCustomer){ui.noteDrafts[t.dataset.noteCustomer]=t.value;persist();t.closest('.customer-profile').querySelector('.note-save span').textContent='未保存的修改'}
   });
   function updateCustomerRows() {
@@ -1773,7 +1773,7 @@ window.WA_START = () => {
     // The number, its state, and where the customer came from go into the line under the customer's name (plan
     // 090), so that no rows of their own stand above the messages.
     const source = `<span class="separator"></span><span>${esc(c.source || '未知来源')}${c.campaign ? ' · ' + esc(c.campaign) : ''}</span>`;
-    chat = chat.replace('</span></div></div><div class="chat-heading-actions">', `</span><span class="separator"></span><span class="openwa-chat-number">${esc(a.number)}</span>${state}${source}</div></div><div class="chat-heading-actions">`);
+    chat = chat.replace('</span></div></div><div class="chat-heading-actions">', () => `</span><span class="separator"></span><span class="openwa-chat-number">${esc(a.number)}</span>${state}${source}</div></div><div class="chat-heading-actions">`);
     if (a.state !== 'online') {
       chat = chat.replace(`${esc(a.name)} 待连接`, '发送已暂停')
         .replace('当前草稿会保留，连接后可继续处理。','草稿和聊天记录已保留。');
@@ -1902,7 +1902,7 @@ window.WA_START = () => {
     if (!held) return html;
     const files = held.list.map((item, at) => `<span class="openwa-attached-file">${item.url ? `<img class="openwa-attached" src="${item.url}" alt="">` : ''}<span>${esc(item.file.name || '文件')} · ${openwaFileSize(item.file.size)}</span>${held.sending ? '' : `<button class="link" data-action="removeAttachment" ${fidActionID(at)} aria-label="移除 ${esc(item.file.name || '文件')}">移除</button>`}</span>`).join('');
     return html.replace(`<small>附件</small>${esc(ui.attachments[c.id])} <button class="link" data-action="removeAttachment">移除</button>`,
-      `<small>附件${held.list.length > 1 ? `（${held.list.length} 个，逐个发出）` : ''}</small><span class="openwa-attached-list">${files}</span>${held.sending ? '<span class="openwa-attached-busy" role="status">发送中…</span>' : ''}`);
+      () => `<small>附件${held.list.length > 1 ? `（${held.list.length} 个，逐个发出）` : ''}</small><span class="openwa-attached-list">${files}</span>${held.sending ? '<span class="openwa-attached-busy" role="status">发送中…</span>' : ''}`);
   };
   const openwaBaseSendState = updateSendState;
   updateSendState = function(c) {
@@ -2128,9 +2128,17 @@ window.WA_START = () => {
     if (e.kind === 'revoked' || e.kind === 'edited') {
       const [c, m] = openwaFindMessage(a.id, e.id);
       if (!m) return false;
-      Object.assign(m, e.kind === 'revoked' ? { text: '此消息已撤回', revoked: true, translated: '' } : { text: e.text, edited: true, translated: '' });
-      delete m.translatedTo;
-      if ((data.messages[c.id] || []).at(-1) === m) c.preview = m.text;
+      if (e.kind === 'revoked') {
+        Object.assign(m, { text: '此消息已撤回', revoked: true, translated: '', type: 'text' });
+        for (const field of ['file', 'media', 'transcript', 'translatedTo']) delete m[field];
+      } else {
+        Object.assign(m, { text: e.text, edited: true, translated: '' });
+        delete m.translatedTo;
+      }
+      if ((data.messages[c.id] || []).at(-1) === m) {
+        c.preview = m.text;
+        c.translation = '';
+      }
       if (e.kind === 'edited') aiTranslateInbound(c, m);
       return true;
     }
@@ -2384,7 +2392,7 @@ window.WA_START = () => {
   let dashboardFollowFilter = 'all';
 
   function dashboardTabLink(tab) {
-    return `href="?tab=${tab}#inbox" data-dashboard-tab="${tab}"`;
+    return tab === 'numbers' ? 'href="#numbers" data-nav="numbers"' : 'href="#inbox" data-nav="inbox" data-dashboard-tab="chat"';
   }
 
   function dashboardMetric({label, glyph, value, detail, tone='', action, tab}) {
@@ -2449,7 +2457,7 @@ window.WA_START = () => {
       <button class="dash-unread-row" type="button" data-action="openConversation" ${fidActionID(c.id)} aria-label="打开${esc(c.name)}的会话，${c.unread}条未读">
         ${avatar(c,'small')}
         <span class="dash-row-copy"><strong>${esc(c.name)}</strong><small>${esc(c.preview||'有未读消息')}</small></span>
-        <span class="dash-unread-meta"><span>${esc(c.last||'')}</span><b class="dash-unread-count">${dashboardNumberFormat.format(c.unread)}</b></span>
+        <span class="dash-unread-meta"><span>${esc(openwaLastLabel(c) || '')}</span><b class="dash-unread-count">${dashboardNumberFormat.format(c.unread)}</b></span>
       </button>
     </li>`).join('');
     return `<section class="dash-panel" aria-labelledby="dash-unread-title">
@@ -2525,11 +2533,9 @@ window.WA_START = () => {
 
   document.addEventListener('click',event=>{
     const link=event.target.closest('a[data-dashboard-tab]');
-    if (!link||event.defaultPrevented||event.altKey||event.ctrlKey||event.metaKey||event.shiftKey||link.search!==location.search) return;
-    // A same-document anchor keeps the current prototype state, including its selected WhatsApp tab.
+    if (!link||event.defaultPrevented||event.altKey||event.ctrlKey||event.metaKey||event.shiftKey) return;
     if (link.dataset.dashboardTab==='chat') dashboardChatList('all');
-    else fid.waTab='numbers';
-  });
+  }, true);
 
   Object.assign(fidActions, {
     dashboardFollowFilter:id=>{
@@ -3026,7 +3032,7 @@ window.WA_START = () => {
       <div class="lc-dossier-kpis">
         ${h.primary ? `<div class="lc-mini-kpi"><span>当前跟进状态</span><strong style="font-size:12px">${esc(h.primary.label)}</strong></div>
         <div class="lc-mini-kpi"><span>下次跟进</span><strong>${h.nextTask ? esc(dateLabel(h.nextTask.due)) : '未安排'}</strong></div>` : ''}
-        <div class="lc-mini-kpi"><span>最近互动</span><strong>${esc(c.last || '—')}</strong></div>
+        <div class="lc-mini-kpi"><span>最近互动</span><strong>${esc(openwaLastLabel(c) || '—')}</strong></div>
         ${h.primary ? `<div class="lc-mini-kpi"><span>重新跟进次数</span><strong>${c.reactivatedCount || 0} 次</strong></div>` : ''}
       </div>
       <div class="lc-dossier-tabs" role="tablist" aria-label="客户档案分栏">
@@ -3236,7 +3242,7 @@ window.WA_START = () => {
         <td><button type="button" class="fid-link fid-tag-cell" data-action="fidViewCustomerTags" ${fidActionID(c.id)} aria-label="查看${esc(c.name)}的标签，共 ${assigned.length} 个">${tagPreview}${tagDetail}</button></td>
         <td>${esc(c.phone)}<span class="fid-cell-detail">${esc(country(c))} · ${esc(aiLanguageLabel(c))}</span></td>
         <td>${h.primary ? `<span class="lc-pill ${h.primary.tone}">${icon(h.primary.icon)}${esc(h.primary.label)}</span><span class="fid-cell-detail">${h.nextTask ? esc(dateLabel(h.nextTask.due)) : '无待办'}</span>` : '—'}</td>
-        <td>${esc(c.last || '—')}${c.unread ? `<span class="fid-cell-detail">${c.unread} 条未读</span>` : ''}</td>
+        <td>${esc(openwaLastLabel(c) || '—')}${c.unread ? `<span class="fid-cell-detail">${c.unread} 条未读</span>` : ''}</td>
         <td>${esc(fidDate(c.createdAt))}<span class="fid-cell-detail">更新 ${esc(fidDate(c.updatedAt))}</span></td>
         <td><div class="fid-icon-actions">${fidIcon('打开' + c.name + '会话', 'openConversation', 'MessageCircle', c.id)}${fidIcon('360° 客户档案：' + c.name, 'profile', 'ContactRound', c.id)}${fidIcon('安排跟进：' + c.name, 'followup', 'CalendarPlus', c.id)}</div></td>
       </tr>`;
@@ -3302,7 +3308,7 @@ window.WA_START = () => {
   fidActions.fidExportCustomers = function() {
     const safe = v => '"' + (/^[=+\-@\t\r]/.test(String(v ?? '')) ? "'" : '') + String(v ?? '').replaceAll('"', '""') + '"';
     const rows = [['主账号', '联系人', '手机号', '客户等级', '客户状态', '跟进状态', '最近互动', '客户类型', '国家', '标签'],
-      ...filteredCustomers().map(c => [account(c.account)?.name, c.name, c.phone, lcTier(c) || '未评级', lcCustomerStatusLabel(c), lcHealth(c).primary?.label || '', c.last, c.clientType, country(c), c.tags.map(tag).filter(t => t && myTags().includes(t)).map(t => t.name).join('、')])];
+      ...filteredCustomers().map(c => [account(c.account)?.name, c.name, c.phone, lcTier(c) || '未评级', lcCustomerStatusLabel(c), lcHealth(c).primary?.label || '', openwaLastLabel(c), c.clientType, country(c), c.tags.map(tag).filter(t => t && myTags().includes(t)).map(t => t.name).join('、')])];
     const url = URL.createObjectURL(new Blob(['\uFEFF' + rows.map(r => r.map(safe).join(',')).join('\r\n')], { type: 'text/csv;charset=utf-8' }));
     const a = document.createElement('a');
     a.href = url;
@@ -3367,7 +3373,7 @@ window.WA_START = () => {
       return `<button type="button" class="conversation ${selected}" aria-label="打开${esc(c.name)}的会话${c.pinned ? '（已置顶）' : ''}" data-action="openConversation" data-id="${esc(c.id)}">
         ${avatar(c)}
         <span class="conversation-main">
-          <span class="conversation-line"><strong>${esc(c.name)}${lcTier(c) ? ' ' + lcTierBadge(c) : ''}</strong><time>${esc(c.last)}</time>${c.pinned ? `<span class="conversation-pin" title="已置顶">${icon('Pin')}</span>` : ''}</span>
+          <span class="conversation-line"><strong>${esc(c.name)}${lcTier(c) ? ' ' + lcTierBadge(c) : ''}</strong><time>${esc(openwaLastLabel(c))}</time>${c.pinned ? `<span class="conversation-pin" title="已置顶">${icon('Pin')}</span>` : ''}</span>
           <span class="conversation-preview"><span>${esc(c.preview)}</span>${c.unread ? `<span class="unread">${c.unread}</span>` : ''}</span>
           <span class="conversation-account">
             <span>${lcNumberDot(a)}${esc(ui.account === 'all' ? a?.name : aiLanguageLabel(c))}</span>
@@ -4138,7 +4144,7 @@ window.WA_START = () => {
       aiRun('translate.inbound', { text, to: language }, { customerId: c.id }).then(result => {
         aiOnTheWay -= 1;
         aiAsked.delete(message.id);
-        if (result.ok && message.text === text) {
+        if (result.ok && !message.revoked && message.text === text) {
           aiFailuresInARow = 0;
           message.translatedTo = language;
           if (result.text.trim() === text.trim()) delete message.translated;
@@ -4268,15 +4274,18 @@ window.WA_START = () => {
     filled.translated = '';
     persist();
     // Without a model service, or for a customer without a chosen language, the original is sent.
-    if (!aiRuntime.provider || !aiCustomerLanguage(c)) return aiRefreshDraftPreview(c);
+    const targetLang = aiCustomerLanguage(c);
+    if (!aiRuntime.provider || !targetLang) return aiRefreshDraftPreview(c);
     const request = {};
     aiDraftPending.set(c.id, request);
     aiRefreshDraftPreview(c);
     aiRun('translate.outbound', aiOutboundInput(c, q.zh), { customerId: c.id }).then(result => {
       if (aiDraftPending.get(c.id) === request) aiDraftPending.delete(c.id);
       const current = ui.drafts[c.id];
-      if (result.ok && current && current.source === q.zh && current.text === q.zh) {
+      if (result.ok && current && current.source === q.zh && current.text === q.zh && aiCustomerLanguage(c) === targetLang) {
         current.translated = result.text;
+        delete current.rewritten;
+        delete current.meaning;
         persist();
       } else if (!result.ok && !result.skipped) {
         toast('未能取得译文，草稿保持原文。');
@@ -4289,13 +4298,14 @@ window.WA_START = () => {
   // in the customer's language: it asks for the translation, shows it above the box, and the next Enter sends
   // it. A text the relay returns unchanged already is in the customer's language and is sent as typed.
   function aiTranslateDraft(c, text) {
+    const targetLang = aiCustomerLanguage(c);
     const request = {};
     aiDraftPending.set(c.id, request);
     aiRefreshDraftPreview(c);
     aiRun('translate.outbound', aiOutboundInput(c, text), { customerId: c.id }).then(result => {
       if (aiDraftPending.get(c.id) === request) aiDraftPending.delete(c.id);
       const current = ui.drafts[c.id];
-      const unchanged = current && current.text.trim() === text;
+      const unchanged = current && current.text.trim() === text && aiCustomerLanguage(c) === targetLang;
       if (!result.ok) {
         if (!result.skipped) toast('未能取得译文，消息未发送。可再按 Enter 重试，或关闭发送保护后按原文发送。');
       } else if (unchanged && aiSameText(result.text, text)) {
@@ -4304,8 +4314,10 @@ window.WA_START = () => {
       } else if (unchanged) {
         current.translated = result.text;
         current.source = text;
+        delete current.rewritten;
+        delete current.meaning;
         persist();
-        toast(`已译为${c.language}，确认后再按 Enter 发送。`);
+        toast(`已译为${targetLang}，确认后再按 Enter 发送。`);
       }
       aiRefreshDraftPreview(c);
     });
@@ -4424,22 +4436,25 @@ window.WA_START = () => {
     if (aiDraftPending.has(c.id)) return toast('正在翻译，请稍候。');
     const d = draft(c);
     if (d.translated && d.source === text) return toast(aiEnterTaken() ? '译文已在消息框上方，点击「发送」即可发出。' : '译文已在消息框上方，按 Enter 发送。');
+    const targetLang = aiCustomerLanguage(c);
     const request = {};
     aiDraftPending.set(c.id, request);
     aiRefreshDraftPreview(c);
     aiRun('translate.outbound', aiOutboundInput(c, text), { customerId: c.id }).then(result => {
       if (aiDraftPending.get(c.id) === request) aiDraftPending.delete(c.id);
       const current = ui.drafts[c.id];
-      const unchanged = current && current.text.trim() === text;
+      const unchanged = current && current.text.trim() === text && aiCustomerLanguage(c) === targetLang;
       if (!result.ok) {
         if (!result.skipped) toast('未能取得译文，请稍后再试。');
       } else if (unchanged && aiSameText(result.text, text)) {
-        toast(`这段内容已是${c.language}，${aiEnterTaken() ? '点击「发送」直接发出' : '按 Enter 直接发送'}。`);
+        toast(`这段内容已是${targetLang}，${aiEnterTaken() ? '点击「发送」直接发出' : '按 Enter 直接发送'}。`);
       } else if (unchanged) {
         current.translated = result.text;
         current.source = text;
+        delete current.rewritten;
+        delete current.meaning;
         persist();
-        toast(`已译为${c.language}，${aiEnterTaken() ? '点击「发送」发出译文' : '按 Enter 发送译文'}。`);
+        toast(`已译为${targetLang}，${aiEnterTaken() ? '点击「发送」发出译文' : '按 Enter 发送译文'}。`);
       }
       aiRefreshDraftPreview(c);
     });
@@ -4533,21 +4548,21 @@ window.WA_START = () => {
   };
   // Has what was typed rewritten. A result that comes back after the box was changed is not used.
   function aiRewriteDraft(c, instruction, persona) {
-    const text = draft(c).text.trim();
-    if (!text) return;
+    const text = draft(c).text.trim(), targetLang = aiCustomerLanguage(c);
+    if (!text || !targetLang) return;
     const request = { rewrite: true };
     aiDraftPending.set(c.id, request);
     aiRefreshDraftPreview(c);
-    aiRun('reply.rewrite', { text, to: aiCustomerLanguage(c), instruction, persona: persona?.text || '', previewLanguage: aiSettings().readLanguage }, { customerId: c.id }).then(result => {
+    aiRun('reply.rewrite', { text, to: targetLang, instruction, persona: persona?.text || '', previewLanguage: aiSettings().readLanguage }, { customerId: c.id }).then(result => {
       if (aiDraftPending.get(c.id) === request) aiDraftPending.delete(c.id);
       const current = ui.drafts[c.id];
       if (!result.ok) {
         if (!result.skipped) toast('未能改写，消息框的内容保持不变。请稍后再试。');
-      } else if (current && current.text.trim() === text) {
+      } else if (current && current.text.trim() === text && aiCustomerLanguage(c) === targetLang) {
         Object.assign(current, { translated: result.text, source: text, rewritten: result.text, meaning: result.preview || '' });
         persist();
-        toast(`已改写为${aiCustomerLanguage(c)}，${aiEnterTaken() ? '确认后点击「发送」发出' : '确认后按 Enter 发送'}。`);
-      } else toast('消息框的内容已改动，改写结果没有使用。');
+        toast(`已改写为${targetLang}，${aiEnterTaken() ? '确认后点击「发送」发出' : '确认后按 Enter 发送'}。`);
+      } else toast('消息框的内容或客户语言已改动，改写结果没有使用。');
       aiRefreshDraftPreview(c);
     });
   }
@@ -4557,7 +4572,7 @@ window.WA_START = () => {
     const d = draft(c), html = aiBasePreview(c);
     if (!d.translated || d.rewritten !== d.translated) return html;
     return html.replace(`<small>发送前预览 · ${esc(c.language)}译文</small>${esc(d.translated)}</div>`,
-      `<small>改写后 · ${esc(c.language)}</small>${esc(d.translated)}${d.meaning ? `<span class="ai-rewrite-meaning"><b>意思</b>${esc(d.meaning)}</span>` : ''}</div>`);
+      () => `<small>改写后 · ${esc(c.language)}</small>${esc(d.translated)}${d.meaning ? `<span class="ai-rewrite-meaning"><b>意思</b>${esc(d.meaning)}</span>` : ''}</div>`);
   };
 
   // The personas on the AI page: a table that names the default, and the dialog that adds or edits one. The first
@@ -4894,13 +4909,32 @@ window.WA_START = () => {
     const column = list.columns.prices.length > 1 ? priceColumnName(label) : '';
     return `${[entry.name, entry.code].filter(Boolean).join(' ')}${entry.spec ? ` (${entry.spec})` : ''}: ${priceShown(list, at, value)}${column ? ` (${column})` : ''}`;
   }
-  // Figures of the confirm window (plan 080): a price of the file as a number ("1,200.50" is 1200.5; none is NaN),
-  // a number as the page writes it (at most two decimals, none when whole: 400, 37.5), a quantity (a whole number,
-  // at least 1) and a unit price (a number) as typed, and the amount of a product.
-  const priceNumber = value => { const text = String(value ?? '').replace(/[^\d.]/g, ''); return text ? Number(text) : NaN; };
-  const priceFigure = number => (Number.isFinite(number) ? String(Number(number.toFixed(2))) : '');
+  // Figures of the confirm window (plan 080): a single price of the file as a number ("1,200.50" is 1200.5; ranges
+  // like "$10-20" or notes are NaN so the agent enters the confirmed unit price), unit prices keep up to 6 decimals
+  // without trailing zeros ($0.004 stays $0.004), line amounts round cleanly and Total sums the displayed line amounts.
+  const PRICE_SINGLE = /^[-+]?(?:US\$|HK\$|[$€£¥₹₽₩₫฿]\s?)?(\d{1,3}(?:,\d{3})+|\d+)(?:\.(\d+))?(?:\s?(?:US\$|HK\$|[$€£¥₹₽₩₫฿]))?$/;
+  const priceNumber = value => {
+    const m = PRICE_SINGLE.exec(String(value ?? '').trim());
+    if (!m) return NaN;
+    return Number(m[1].replace(/,/g, '') + (m[2] ? '.' + m[2] : ''));
+  };
+  const priceUnitFigure = number => (Number.isFinite(number) ? String(Number(number.toFixed(6))) : '');
+  const priceFigure = number => (Number.isFinite(number) ? String(Number(number.toFixed(number > 0 && number < 0.01 ? 4 : 2))) : '');
   const priceValid = item => /^\d+$/.test(item.qty) && Number(item.qty) >= 1 && /^\d+(\.\d+)?$/.test(item.price);
-  const priceAmount = item => Number(item.qty) * Number(item.price);
+  const priceAmount = item => {
+    const raw = Number(item.qty) * Number(item.price);
+    return Number.isFinite(raw) ? Number(raw.toFixed(raw > 0 && raw < 0.01 ? 4 : 2)) : NaN;
+  };
+  const priceMixedCurrencies = (list, items) => {
+    if (!list || list.currency !== undefined || items.length < 2) return false;
+    const seen = new Set(items.map(item => priceHeaderCurrency(list.columns.prices[item.at] || '')));
+    return seen.size > 1;
+  };
+  const priceTotalText = (list, items) => {
+    if (!items.length || !items.every(priceValid) || priceMixedCurrencies(list, items)) return '—';
+    const sum = items.reduce((acc, item) => acc + Math.round(priceAmount(item) * 10000), 0) / 10000;
+    return priceShown(list, items[0].at, priceFigure(sum));
+  };
 
   // ---- page: #prices (价格表) ----
   function priceTableHTML() {
@@ -5016,7 +5050,7 @@ window.WA_START = () => {
         <td id="price-amount-${i}">${esc(priceValid(item) ? priceShown(list, item.at, priceFigure(priceAmount(item))) : '—')}</td>
         <td>${fidButton('删除', 'priceDrop', '', 'slim', fidActionID(String(i)))}</td></tr>`;
     }).join('');
-    const total = ready ? priceShown(list, items[0].at, priceFigure(items.reduce((sum, item) => sum + priceAmount(item), 0))) : '—';
+    const total = priceTotalText(list, items);
     fidDialog('确认报价', `<div class="modal-body price-quote">${items.length
       ? `<div class="fid-table-scroll"><table class="fid-table price-confirm-table"><colgroup><col><col><col><col><col></colgroup><thead><tr><th scope="col">产品</th><th scope="col">数量</th><th scope="col">单价</th><th scope="col">金额</th><th scope="col"><span class="sr-only">删除</span></th></tr></thead><tbody>${rows}</tbody><tfoot><tr><th scope="row" colspan="3">合计</th><td id="price-confirm-total">${esc(total)}</td><td></td></tr></tfoot></table></div>
       <p class="price-note">数量与单价可以修改，金额与合计随之计算。放入消息框后不会自动发送。</p>`
@@ -5027,7 +5061,7 @@ window.WA_START = () => {
     const list = priceList(), items = priceView.picked, ready = items.length > 0 && items.every(priceValid);
     items.forEach((item, i) => { const cell = $(`#price-amount-${i}`); if (cell) cell.textContent = priceValid(item) ? priceShown(list, item.at, priceFigure(priceAmount(item))) : '—'; });
     const total = $('#price-confirm-total');
-    if (total) total.textContent = ready ? priceShown(list, items[0].at, priceFigure(items.reduce((sum, item) => sum + priceAmount(item), 0))) : '—';
+    if (total) total.textContent = priceTotalText(list, items);
     const button = $('#price-confirm-insert');
     if (button) button.disabled = !ready;
   }
@@ -5068,8 +5102,9 @@ window.WA_START = () => {
     priceInsert: () => {
       const list = priceList(), box = $('#composer-text'), items = priceView.picked;
       if (!list || !box || !items.length || !items.every(item => priceValid(item) && list.rows[item.row]?.prices[item.at])) return;
-      const lines = items.map(item => `${priceLine(list, list.rows[item.row], item.at, priceFigure(Number(item.price)))} x ${item.qty} = ${priceShown(list, item.at, priceFigure(priceAmount(item)))}`);
-      lines.push(`Total: ${priceShown(list, items[0].at, priceFigure(items.reduce((sum, item) => sum + priceAmount(item), 0)))}`);
+      const lines = items.map(item => `${priceLine(list, list.rows[item.row], item.at, priceUnitFigure(Number(item.price)))} x ${Number(item.qty)} = ${priceShown(list, item.at, priceFigure(priceAmount(item)))}`);
+      const total = priceTotalText(list, items);
+      if (total !== '—') lines.push(`Total: ${total}`);
       close();
       priceView.picked = [];
       const before = box.value.replace(/\s+$/, '');
@@ -5111,12 +5146,12 @@ window.WA_START = () => {
     if (input.dataset?.pricePick !== undefined) {
       const row = Number(input.dataset.pricePick), entry = list?.rows[row], at = entry ? entry.prices.findIndex(Boolean) : -1;
       priceView.picked = priceView.picked.filter(item => item.row !== row);
-      if (input.checked && at >= 0) priceView.picked.push({ row, at, qty: '1', price: priceFigure(priceNumber(entry.prices[at])) });
+      if (input.checked && at >= 0) priceView.picked.push({ row, at, qty: '1', price: priceUnitFigure(priceNumber(entry.prices[at])) });
       priceQuoteCount();
     } else if (input.dataset?.priceTier !== undefined) {
       const item = priceView.picked[Number(input.dataset.priceTier)], at = Number(input.value), value = item && list?.rows[item.row]?.prices[at];
       if (!value) return;
-      Object.assign(item, { at, price: priceFigure(priceNumber(value)) });
+      Object.assign(item, { at, price: priceUnitFigure(priceNumber(value)) });
       priceConfirmOpen();
     }
   });

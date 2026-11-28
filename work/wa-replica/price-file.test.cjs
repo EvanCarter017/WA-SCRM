@@ -210,6 +210,12 @@ test('a text file in Chinese with a currency in the header', async () => {
   assert.deepEqual(list.rows[1], { code: 'A2', name: '阿尔法', spec: '20 件', prices: ['50'] });
 });
 
+test('a CSV with a single-cell title row above comma-separated columns still detects commas', async () => {
+  const list = await read(csv('Product Quotation 2026\ncode,name,spec,Price ($)\nPRDA01,Alpha,100 Units,0.004\n'));
+  assert.deepEqual(list.columns, { code: 'code', name: 'name', spec: 'spec', prices: ['Price ($)'] });
+  assert.deepEqual(list.rows, [{ code: 'PRDA01', name: 'Alpha', spec: '100 Units', prices: ['0.004'] }]);
+});
+
 test('files that are not a price list are refused with a reason', async () => {
   await refused(new Uint8Array([0xd0, 0xcf, 0x11, 0xe0, 0xa1, 0xb1, 0x1a, 0xe1, 0, 0]), 'old-excel');
   await refused(new Uint8Array([0x50, 0x4b, 0x03, 0x04, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22]), 'unreadable');

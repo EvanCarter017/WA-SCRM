@@ -241,6 +241,7 @@ swap(`<div class="message-bubble"><div class="message-text">'+esc(m.text)+'</div
 swap("<span>'+esc(c.language)+'</span></div></div><div class=\"chat-heading-acti", "<span>'+esc(aiLanguageLabel(c))+'</span></div></div><div class=\"chat-heading-acti");
 swap("<span class=\"language-hint\">'+icon('Languages')+esc(c.language)+' · '+aiDraftHint(c)+'</span>'", "<span class=\"language-hint\">'+icon('Languages')+esc(aiLanguageLabel(c))+' · '+aiDraftHint(c)+'</span>'");
 swap("hint.innerHTML=icon('Languages')+esc(c.language)+' · '+aiDraftHint(c);", "aiSyncDraftHint(c);");
+swap("ui.drafts[c.id]={text:t.value,translated:old.source===t.value?old.translated:'',source:old.source};", "const same=old.source===t.value.trim();ui.drafts[c.id]={text:t.value,translated:same?old.translated:'',source:same?old.source:'',...(same&&old.rewritten?{rewritten:old.rewritten,meaning:old.meaning||''}:{})};aiDraftPending.delete(c.id);");
 // The price list (plan 037): the message box gets the button "报价" from fidelity-pricelist.js, after the button of
 // the quick replies.
 swap("+icon('MessageSquareText')+'</button><span class=\"language-hint\">'", "+icon('MessageSquareText')+'</button>'+priceQuoteButton()+'<span class=\"language-hint\">'");

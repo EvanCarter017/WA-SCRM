@@ -4,7 +4,7 @@
   let dashboardFollowFilter = 'all';
 
   function dashboardTabLink(tab) {
-    return `href="?tab=${tab}#inbox" data-dashboard-tab="${tab}"`;
+    return tab === 'numbers' ? 'href="#numbers" data-nav="numbers"' : 'href="#inbox" data-nav="inbox" data-dashboard-tab="chat"';
   }
 
   function dashboardMetric({label, glyph, value, detail, tone='', action, tab}) {
@@ -69,7 +69,7 @@
       <button class="dash-unread-row" type="button" data-action="openConversation" ${fidActionID(c.id)} aria-label="打开${esc(c.name)}的会话，${c.unread}条未读">
         ${avatar(c,'small')}
         <span class="dash-row-copy"><strong>${esc(c.name)}</strong><small>${esc(c.preview||'有未读消息')}</small></span>
-        <span class="dash-unread-meta"><span>${esc(c.last||'')}</span><b class="dash-unread-count">${dashboardNumberFormat.format(c.unread)}</b></span>
+        <span class="dash-unread-meta"><span>${esc(openwaLastLabel(c) || '')}</span><b class="dash-unread-count">${dashboardNumberFormat.format(c.unread)}</b></span>
       </button>
     </li>`).join('');
     return `<section class="dash-panel" aria-labelledby="dash-unread-title">
@@ -145,11 +145,9 @@
 
   document.addEventListener('click',event=>{
     const link=event.target.closest('a[data-dashboard-tab]');
-    if (!link||event.defaultPrevented||event.altKey||event.ctrlKey||event.metaKey||event.shiftKey||link.search!==location.search) return;
-    // A same-document anchor keeps the current prototype state, including its selected WhatsApp tab.
+    if (!link||event.defaultPrevented||event.altKey||event.ctrlKey||event.metaKey||event.shiftKey) return;
     if (link.dataset.dashboardTab==='chat') dashboardChatList('all');
-    else fid.waTab='numbers';
-  });
+  }, true);
 
   Object.assign(fidActions, {
     dashboardFollowFilter:id=>{

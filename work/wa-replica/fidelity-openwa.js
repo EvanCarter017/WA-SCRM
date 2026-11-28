@@ -396,7 +396,7 @@
     // The number, its state, and where the customer came from go into the line under the customer's name (plan
     // 090), so that no rows of their own stand above the messages.
     const source = `<span class="separator"></span><span>${esc(c.source || '未知来源')}${c.campaign ? ' · ' + esc(c.campaign) : ''}</span>`;
-    chat = chat.replace('</span></div></div><div class="chat-heading-actions">', `</span><span class="separator"></span><span class="openwa-chat-number">${esc(a.number)}</span>${state}${source}</div></div><div class="chat-heading-actions">`);
+    chat = chat.replace('</span></div></div><div class="chat-heading-actions">', () => `</span><span class="separator"></span><span class="openwa-chat-number">${esc(a.number)}</span>${state}${source}</div></div><div class="chat-heading-actions">`);
     if (a.state !== 'online') {
       chat = chat.replace(`${esc(a.name)} 待连接`, '发送已暂停')
         .replace('当前草稿会保留，连接后可继续处理。','草稿和聊天记录已保留。');
@@ -525,7 +525,7 @@
     if (!held) return html;
     const files = held.list.map((item, at) => `<span class="openwa-attached-file">${item.url ? `<img class="openwa-attached" src="${item.url}" alt="">` : ''}<span>${esc(item.file.name || '文件')} · ${openwaFileSize(item.file.size)}</span>${held.sending ? '' : `<button class="link" data-action="removeAttachment" ${fidActionID(at)} aria-label="移除 ${esc(item.file.name || '文件')}">移除</button>`}</span>`).join('');
     return html.replace(`<small>附件</small>${esc(ui.attachments[c.id])} <button class="link" data-action="removeAttachment">移除</button>`,
-      `<small>附件${held.list.length > 1 ? `（${held.list.length} 个，逐个发出）` : ''}</small><span class="openwa-attached-list">${files}</span>${held.sending ? '<span class="openwa-attached-busy" role="status">发送中…</span>' : ''}`);
+      () => `<small>附件${held.list.length > 1 ? `（${held.list.length} 个，逐个发出）` : ''}</small><span class="openwa-attached-list">${files}</span>${held.sending ? '<span class="openwa-attached-busy" role="status">发送中…</span>' : ''}`);
   };
   const openwaBaseSendState = updateSendState;
   updateSendState = function(c) {
@@ -751,9 +751,17 @@
     if (e.kind === 'revoked' || e.kind === 'edited') {
       const [c, m] = openwaFindMessage(a.id, e.id);
       if (!m) return false;
-      Object.assign(m, e.kind === 'revoked' ? { text: '此消息已撤回', revoked: true, translated: '' } : { text: e.text, edited: true, translated: '' });
-      delete m.translatedTo;
-      if ((data.messages[c.id] || []).at(-1) === m) c.preview = m.text;
+      if (e.kind === 'revoked') {
+        Object.assign(m, { text: '此消息已撤回', revoked: true, translated: '', type: 'text' });
+        for (const field of ['file', 'media', 'transcript', 'translatedTo']) delete m[field];
+      } else {
+        Object.assign(m, { text: e.text, edited: true, translated: '' });
+        delete m.translatedTo;
+      }
+      if ((data.messages[c.id] || []).at(-1) === m) {
+        c.preview = m.text;
+        c.translation = '';
+      }
       if (e.kind === 'edited') aiTranslateInbound(c, m);
       return true;
     }
