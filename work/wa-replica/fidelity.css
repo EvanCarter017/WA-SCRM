@@ -739,31 +739,31 @@
 .fidelity .message-meta .icon { width:14px; height:14px; }
 .fidelity .day-separator { width:max-content; margin:6px auto; padding:2px 10px; border-radius:7px; background:var(--color-surface); }
 .fidelity .day-separator::before,.fidelity .day-separator::after { display:none; }
-.fidelity .fid-wa .composer { display:grid; gap:6px; padding:7px 14px 10px; background:var(--fid-disabled); border-top:1px solid var(--fid-frame); }
+.fidelity .fid-wa .composer { display:grid; gap:6px; padding:4px 14px 12px; background:transparent; border-top:0; }
 .fidelity .fid-wa #translation-preview:empty { display:none; }
 .fidelity .fid-wa #translation-preview .translation-preview { margin-bottom:2px; border-radius:12px; }
 .fidelity .fid-wa .composer-tools { display:flex; flex-wrap:wrap; align-items:center; gap:5px 6px; min-width:0; min-height:26px; font-size:12px; }
 .fidelity .fid-wa .composer-tools>* { flex:none; margin:0; }
-.fidelity .fid-wa .composer-tools .ai-language-pick { display:inline-flex; align-items:center; gap:5px; margin:0; padding:0 2px 0 6px; height:26px; border:1px solid var(--fid-frame); border-radius:999px; background:var(--color-surface); color:var(--color-text-muted); }
+.fidelity .fid-wa .composer-tools .ai-language-pick { display:inline-flex; align-items:center; gap:5px; margin:0; padding:0 2px 0 6px; height:26px; border:1px solid color-mix(in srgb,var(--color-text) 10%,transparent); border-radius:999px; background:var(--color-surface); color:var(--color-text-muted); box-shadow:0 1px 2px var(--fid-shadow); }
 .fidelity .fid-wa .composer-tools .ai-language-pick .fid-select { height:24px; width:auto; max-width:124px; border:0; border-radius:999px; background:transparent; padding:0 6px 0 2px; font-size:12px; color:var(--color-text); }
 .fidelity .fid-wa .composer-tools .ai-language-pick .fid-select:focus { outline:none; }
 .fidelity .fid-wa .composer-tools .ai-language-pick:focus-within { border-color:var(--fid-mint); }
 .fidelity .fid-wa .composer-tools .ai-shortcut-gear { width:26px; height:26px; border-radius:50%; color:var(--color-text-muted); }
-.fidelity .fid-wa .composer-tools .ai-shortcut-gear:hover { background:var(--color-surface); color:var(--color-text); }
+.fidelity .fid-wa .composer-tools .ai-shortcut-gear:hover { background:color-mix(in srgb,var(--color-surface) 75%,transparent); color:var(--color-text); }
 .fidelity .fid-wa .composer-tools .ai-shortcut-gear .icon { width:14px; height:14px; }
-.fidelity .fid-wa .composer-tools .ai-guard,.fidelity .fid-wa .composer-tools .price-quote-button,.fidelity .fid-wa .composer-tools .composer-chip { height:26px; padding:0 9px; border-radius:999px; line-height:24px; font-size:12px; }
-.fidelity .fid-wa .composer-tools .ai-guard.on { border-color:color-mix(in srgb,var(--fid-mint) 45%,var(--fid-frame)); background:var(--fid-mint-bg); color:var(--color-success); }
-.composer-tools-sep { width:1px; height:14px; background:var(--fid-inbox); }
+.fidelity .fid-wa .composer-tools .ai-guard,.fidelity .fid-wa .composer-tools .price-quote-button,.fidelity .fid-wa .composer-tools .composer-chip { height:26px; padding:0 9px; border-color:color-mix(in srgb,var(--color-text) 10%,transparent); border-radius:999px; line-height:24px; font-size:12px; box-shadow:0 1px 2px var(--fid-shadow); }
+.fidelity .fid-wa .composer-tools .ai-guard.on { border-color:color-mix(in srgb,var(--fid-mint) 45%,transparent); background:var(--fid-mint-bg); color:var(--color-success); }
+.composer-tools-sep { width:1px; height:14px; background:color-mix(in srgb,var(--color-text) 14%,transparent); }
 .composer-chip { display:inline-flex; align-items:center; gap:4px; padding:2px 8px; border:1px solid var(--fid-frame); border-radius:999px; background:var(--color-surface); color:var(--fid-ink); font:inherit; font-size:12px; cursor:pointer; }
 .composer-chip:hover { border-color:var(--color-accent); color:var(--color-accent); }
 .composer-chip:focus-visible { outline:2px solid var(--color-accent); outline-offset:1px; }
 .composer-chip .icon { width:14px; height:14px; }
-.fidelity .fid-wa .composer-tools .language-hint { margin-left:auto; max-width:none; padding:0 8px; height:22px; line-height:22px; border-radius:999px; background:var(--color-accent-soft); color:var(--color-accent); font-size:11px; font-weight:500; }
+.fidelity .fid-wa .composer-tools .language-hint { margin-left:auto; max-width:none; padding:0 8px; height:22px; line-height:22px; border-radius:999px; background:var(--color-surface); color:var(--color-accent); font-size:11px; font-weight:500; box-shadow:0 1px 2px var(--fid-shadow); }
 .fidelity .fid-wa .composer-tools .language-hint[hidden] { display:none; }
-.fidelity .fid-wa .composer-tools .composer-keys { margin-left:auto; flex:0 1 auto; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; text-align:right; color:var(--fid-quiet); font-size:11px; }
+.fidelity .fid-wa .composer-tools .composer-keys { margin-left:auto; flex:0 1 auto; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; text-align:right; color:var(--color-text-muted); font-size:11px; }
 .fidelity .fid-wa .composer-tools .language-hint:not([hidden]) + .composer-keys { margin-left:2px; }
-.fidelity .fid-wa .composer-input { display:flex; align-items:flex-end; gap:4px; padding:4px 5px 4px 6px; border:1px solid var(--fid-frame); border-radius:24px; background:var(--color-surface); box-shadow:0 1px 2px var(--fid-shadow); transition:border-color 140ms ease,box-shadow 140ms ease; }
-.fidelity .fid-wa .composer-input:focus-within { outline:none; border-color:color-mix(in srgb,var(--fid-mint) 55%,var(--fid-frame)); box-shadow:0 1px 4px var(--fid-shadow); }
+.fidelity .fid-wa .composer-input { display:flex; align-items:flex-end; gap:4px; padding:4px 5px 4px 6px; border:1px solid color-mix(in srgb,var(--color-text) 8%,transparent); border-radius:24px; background:var(--color-surface); box-shadow:0 1px 3px color-mix(in srgb,var(--color-text) 8%,transparent); transition:border-color 140ms ease,box-shadow 140ms ease; }
+.fidelity .fid-wa .composer-input:focus-within { outline:none; border-color:color-mix(in srgb,var(--fid-mint) 55%,transparent); box-shadow:0 2px 6px color-mix(in srgb,var(--color-text) 10%,transparent); }
 .fidelity .fid-wa .composer-input [data-action="openwaAttach"] { width:36px; height:36px; border-radius:50%; color:var(--color-text-muted); flex:none; }
 .fidelity .fid-wa .composer-input [data-action="openwaAttach"]:hover { background:var(--fid-disabled); color:var(--color-text); }
 .fidelity .fid-wa .composer-input textarea { flex:1; min-width:0; min-height:36px; height:36px; max-height:140px; field-sizing:content; padding:8px 6px; border:0; border-radius:0; background:transparent; outline:none; box-shadow:none; resize:none; font-size:14px; line-height:20px; color:var(--color-text); }
