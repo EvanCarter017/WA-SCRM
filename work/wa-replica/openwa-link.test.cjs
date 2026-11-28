@@ -706,9 +706,10 @@ test('the words of a voice note: the speech service is asked once and the text k
     // kept: asked again, the same text without a second call — also after the service has gone or a history fallback re-caches chat media
     gw.history.set(chat, [
       { id: `false_${chat}_S1`, chatId: chat, type: 'voice', body: '', timestamp: 1795200100, fromMe: false, media: { mimetype: 'audio/ogg; codecs=opus', filename: 'ptt.ogg', data: ogg(1).toString('base64') } },
-      { id: `false_${chat}_S9`, chatId: chat, type: 'image', body: '', timestamp: 1795200101, fromMe: false, media: { mimetype: 'image/jpeg', filename: 'later.jpg', data: jpeg.toString('base64') } },
+      { id: `false_${chat}_S99`, chatId: chat, type: 'image', body: '', timestamp: 1795200101, fromMe: false, media: { mimetype: 'image/jpeg', filename: 'later.jpg', data: jpeg.toString('base64') } },
     ]);
-    assert.equal((await fetch(`http://127.0.0.1:${port}/api/wa/media?account=a8&chat=${encodeURIComponent(chat)}&id=${encodeURIComponent(`false_${chat}_S9`)}`, { headers: { Cookie: lin } })).status, 200);
+    assert.equal((await fetch(`http://127.0.0.1:${port}/api/wa/media?account=a8&chat=${encodeURIComponent(chat)}&id=${encodeURIComponent(`false_${chat}_S99`)}`, { headers: { Cookie: lin } })).status, 200);
+    gw.history.delete(chat);
     speech.mode = 'error';
     assert.deepEqual([(await ask(1)).json, speech.calls.length], [{ text: 'Hola, quiero dos cajas.' }, 1]);
     const note = fs.readdirSync(path.join(tmp, 'main', 'wa-media-s1')).filter(name => name.endsWith('.json')).map(name => JSON.parse(fs.readFileSync(path.join(tmp, 'main', 'wa-media-s1', name), 'utf8'))).filter(n => n.transcript);
