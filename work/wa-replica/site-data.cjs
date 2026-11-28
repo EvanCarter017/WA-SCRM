@@ -164,7 +164,7 @@ function openData(file, { now = () => Date.now() } = {}) {
   }
 
   const lastSaves = (count = 20) => db.prepare('SELECT version, at, by, keys FROM saves ORDER BY version DESC LIMIT ?').all(count);
-  return { read, write, replace, purge, lastSaves, close: () => db.close() };
+  return { read, write, replace, purge, lastSaves, close: () => { try { db.exec('PRAGMA wal_checkpoint(TRUNCATE)'); } catch {} db.close(); } };
 }
 
 module.exports = { openData, KEY, MAX_VALUE };

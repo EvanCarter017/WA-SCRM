@@ -88,7 +88,7 @@ function translationStore() {
       dir,
       get(key) { try { return get.get(key)?.text; } catch { return undefined; } },
       put(key, text) { try { put.run(key, text, new Date().toISOString()); } catch {} },
-      close: () => db.close(),
+      close: () => { try { db.exec('PRAGMA wal_checkpoint(TRUNCATE)'); } catch {} db.close(); },
     };
   } catch {
     return null;

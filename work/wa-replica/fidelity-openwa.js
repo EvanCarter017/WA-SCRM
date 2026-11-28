@@ -16,12 +16,18 @@
   const OPENWA_SCAN_POLL_MS = 10000, OPENWA_BUSY_POLL_MS = 2000, OPENWA_SCAN_LIMIT_MS = 180000, OPENWA_PAIR_ERROR_MAX = 5;
 
   async function openwaCall(method, path, body) {
+    const isFeed = path === 'status' || path === 'claim' || path.startsWith('events?');
     try {
       const response = await fetch('/api/wa/' + path, { method, headers: body ? { 'Content-Type': 'application/json' } : {}, body: body ? JSON.stringify(body) : undefined });
       let answer = {};
       try { answer = await response.json(); } catch (e) {}
+      if (isFeed) {
+        if (response.status === 200) openwaConnOk();
+        else if (response.status !== 401 && response.status !== 409) openwaConnFail();
+      }
       return { status: response.status, body: answer };
     } catch (e) {
+      if (isFeed) openwaConnFail();
       return { status: 0, body: {} };
     }
   }
@@ -384,6 +390,44 @@
     openwaBeginPairing(a.state === 'pending' ? 'bind' : 'reconnect', a);
   }
 
+  const OPENWA_OFFLINE_MS = 15000;
+  const openwaConn = { downSince: 0, offline: false, timer: 0 };
+  function openwaConnOk() {
+    clearTimeout(openwaConn.timer);
+    openwaConn.timer = 0;
+    const was = openwaConn.offline;
+    openwaConn.downSince = 0;
+    openwaConn.offline = false;
+    if (was && ui.view === 'inbox') openwaRefresh();
+  }
+  function openwaConnFail() {
+    if (!openwaConn.downSince) openwaConn.downSince = Date.now();
+    if (openwaConn.offline) return;
+    const left = OPENWA_OFFLINE_MS - (Date.now() - openwaConn.downSince);
+    if (left <= 0) {
+      openwaConn.offline = true;
+      if (ui.view === 'inbox') openwaRefresh();
+    } else if (!openwaConn.timer) {
+      openwaConn.timer = setTimeout(() => {
+        openwaConn.timer = 0;
+        if (openwaConn.downSince && !openwaConn.offline && !window.WA_SITE?.halted?.()) {
+          openwaConn.offline = true;
+          if (ui.view === 'inbox') openwaRefresh();
+        }
+      }, left);
+    }
+  }
+  function openwaConnBannerHTML(c) {
+    if (openwaConn.offline || (openwaServer?.configured && !openwaServer.reachable)) {
+      return `<div class="openwa-conn-banner is-error" role="alert"><span>${icon('TriangleAlert')}与服务器的消息连接已中断，正在自动重连…</span><a class="fid-btn slim" href="#numbers" data-nav="numbers">前往号码管理</a></div>`;
+    }
+    if (!c) {
+      const dropped = myAccounts().find(a => a.state === 'reconnect' || a.state === 'missing');
+      if (dropped) return `<div class="openwa-conn-banner is-warn" role="alert"><span>${icon('TriangleAlert')}号码「${esc(dropped.name)}」已断开连接，请及时重连以免漏消息。</span><a class="fid-btn slim" href="#numbers" data-nav="numbers">去扫码重连</a></div>`;
+    }
+    return '';
+  }
+
   const openwaBaseChat = chatHTML;
   chatHTML = function(c) {
     const a = account(c.account);
@@ -400,8 +444,11 @@
     if (a.state !== 'online') {
       chat = chat.replace(`${esc(a.name)} 待连接`, '发送已暂停')
         .replace('当前草稿会保留，连接后可继续处理。','草稿和聊天记录已保留。');
-      if (a.state === 'pending') chat = chat.replace('>重新连接</button>', '>扫码绑定</button>');
+      const label = a.state === 'pending' ? '扫码绑定' : '重新连接';
+      chat = chat.replace('>重新连接</button>', `>${label}</button><a class="fid-btn slim" href="#numbers" data-nav="numbers">前往号码管理</a>`);
     }
+    const connBanner = openwaConnBannerHTML(c);
+    if (connBanner) chat = chat.replace('<div class="messages"', () => connBanner + '<div class="messages"');
     // While a file is on its way the send button waits.
     if (openwaFiles.get(c.id)?.sending) chat = chat.replace('data-action="send" aria-label="发送消息">', 'data-action="send" aria-label="发送消息" disabled>');
     return chat;
@@ -415,9 +462,13 @@
     const hasChat = scopedChats.length > 0;
     const replyCount = scopedChats.filter(lcAwaitingReply).length;
     const unreadChats = scopedChats.filter(c => c.unread > 0).length;
-    const filterPills = hasChat ? `<div class="fid-wa-filters" role="group" aria-label="会话筛选">${[['all', '全部', 0], ['reply', '待我回复', replyCount], ['unread', '未读', unreadChats], ['star', '星标', 0]].map(([id, label, count]) => `<button type="button" class="fid-wa-filter-chip${ui.conversationFilter === id ? ' active' : ''}" data-action="conversationFilter" data-id="${id}" aria-pressed="${ui.conversationFilter === id}">${label}${count ? `<b>${count}</b>` : ''}</button>`).join('')}${unreadChats ? `<button type="button" class="fid-wa-clear-unread" data-action="fidClearAllUnread" title="清空当前列表的本地未读红点（不影响手机端）">清未读</button>` : ''}</div>` : '';
+    const visibleUnread = filteredConversations().filter(c => c.unread > 0).length;
+    const isNarrowed = Boolean(ui.query.trim() || ui.conversationFilter !== 'all');
+    const clearLabel = `${isNarrowed ? '清当前未读' : '清未读'} (${visibleUnread})`;
+    const filterPills = hasChat ? `<div class="fid-wa-filters" role="group" aria-label="会话筛选">${[['all', '全部', 0], ['reply', '待我回复', replyCount], ['unread', '未读', unreadChats], ['star', '星标', 0]].map(([id, label, count]) => `<button type="button" class="fid-wa-filter-chip${ui.conversationFilter === id ? ' active' : ''}" data-action="conversationFilter" data-id="${id}" aria-pressed="${ui.conversationFilter === id}">${label}${count ? `<b>${count}</b>` : ''}</button>`).join('')}${visibleUnread ? `<button type="button" class="fid-wa-clear-unread" data-action="fidClearAllUnread" title="${isNarrowed ? '仅清空当前筛选可见会话的本地未读（不影响手机端）' : '清空当前账号下全部会话的本地未读（不影响手机端）'}">${clearLabel}</button>` : ''}</div>` : '';
     const blank = scope.length
       ? (hasChat ? '选择左侧的会话开始聊天' : '这个号码还没有会话') : '扫码绑定后开始聊天';
+    const blankBanner = !c ? openwaConnBannerHTML(null) : '';
     const rows = hasChat ? conversationRows() : (scope.length ? '<div class="fid-wa-empty">还没有会话</div>'
       : `<div class="fid-wa-empty">${fidButton('前往号码管理','fidWaTab','Smartphone','tint',fidActionID('numbers'))}</div>`);
     return `<section class="inbox-page fid-wa"><h1 class="sr-only">WhatsApp API 在线聊天</h1>
@@ -432,7 +483,7 @@
           <div class="fid-wa-conversation-actions">${fidButton('新建会话','addCustomer','SquarePen','',scope.length?'':'disabled')}${fidButton('模板','quickAll','FileText','',scope.length?'':'disabled')}</div>
           ${!hasChat&&a&&a.state!=='online'?`<div class="openwa-empty-action">${fidButton(a.state==='reconnect'?'重新连接':'扫码绑定','connect','RefreshCw','tint',fidActionID(a.id))}</div>`:''}
         </div><div class="conversation-list" id="conversation-list">${rows}</div></section>
-        ${c?chatHTML(c):`<section class="chat-pane fid-chat-blank"><div>${icon('MessageCircle')}<span>${blank}</span><small>客户给你的号码发消息后，会话会显示在这里</small></div></section>`}
+        ${c?chatHTML(c):`<section class="chat-pane fid-chat-blank">${blankBanner}<div>${icon('MessageCircle')}<span>${blank}</span><small>客户给你的号码发消息后，会话会显示在这里</small></div></section>`}
         ${toolsRailHTML(c)}
       </div></section>`;
   };
@@ -656,7 +707,7 @@
   function openwaNewCustomer(a, e) {
     const name = e.name || (e.phone ? '+' + e.phone : 'WhatsApp 客户'), nowIso = new Date().toISOString();
     const c = { id: nextId('c'), name, initials: initial(name), color: 'blue', phone: e.phone ? '+' + e.phone : '', waChat: e.chat,
-      country: a.country || '', city: '', timezone: '', language: '英语', owner: a.owner || ui.persona, account: a.id, tags: [], engagement: 'open',
+      country: a.country || '', city: '', timezone: '', language: '', owner: a.owner || ui.persona, account: a.id, tags: [], engagement: 'open',
       source: '未知来源', campaign: '', ad: '', unread: 0, star: false, last: '', preview: '', translation: '', followup: null, notes: '',
       contactRefs: [{ account: a.id, owner: a.owner || ui.persona }], createdAt: nowIso, updatedAt: nowIso, clientType: '新增线索-实时', reactivatedCount: 0 };
     // The engagement module notes the first message in the customer's history on the next render. Not for what
@@ -669,7 +720,7 @@
 
   // Two records of one person on one number: one made by hand and known by its phone number, one made from a
   // message and known by the chat id WhatsApp uses (often a privacy id). The one made by hand stays: it takes
-  // over the conversation, the to-dos and the history of the other.
+  // over the conversation, orders, qualification, tier/status, language, persona, draft, to-dos and history losslessly.
   function openwaJoin(keep, drop) {
     const order = ['sending', 'unknown', 'failed', 'sent', 'delivered', 'read', 'played'];
     const list = data.messages[keep.id] ??= conversationMessages(keep);
@@ -680,8 +731,38 @@
     }
     list.sort((x, y) => (x.at || 0) - (y.at || 0));
     const last = list.at(-1);
-    Object.assign(keep, { waChat: drop.waChat, unread: Math.max(Number(keep.unread) || 0, Number(drop.unread) || 0), star: keep.star || drop.star, pinned: keep.pinned || drop.pinned,
-      tags: [...new Set([...keep.tags, ...drop.tags])], notes: keep.notes || drop.notes, ...(last?.at ? { preview: last.text, translation: '', last: last.time, lastAt: last.at } : {}) });
+    // Merge orders without duplicates (by normalized order number, falling back to id).
+    const mergedOrders = [...(Array.isArray(keep.orders) ? keep.orders : [])];
+    const orderKeys = new Set(mergedOrders.map(o => String(o?.number || o?.id || '').trim().toLowerCase()).filter(Boolean));
+    for (const o of Array.isArray(drop.orders) ? drop.orders : []) {
+      const key = String(o?.number || o?.id || '').trim().toLowerCase();
+      if (!key || !orderKeys.has(key)) { mergedOrders.push(o); if (key) orderKeys.add(key); }
+    }
+    // Field-level non-empty merge for qualification.
+    const qual = { demand: '', volume: '', deliveryRegion: '', objection: '', commWindow: '' };
+    for (const k of Object.keys(qual)) qual[k] = String(keep.qualification?.[k] || '').trim() || String(drop.qualification?.[k] || '').trim();
+    const notes = keep.notes && drop.notes && keep.notes !== drop.notes ? `${keep.notes}\n${drop.notes}` : (keep.notes || drop.notes || '');
+    const ackAt = Math.max(Number(keep.ackAt) || 0, Number(drop.ackAt) || 0);
+    const keepClosed = keep.engagement === 'closed';
+    const inheritClosed = !keepClosed && drop.engagement === 'closed' && !data.tasks.some(t => t.customer === keep.id && !t.done);
+    Object.assign(keep, {
+      waChat: drop.waChat,
+      unread: Math.max(Number(keep.unread) || 0, Number(drop.unread) || 0),
+      star: keep.star || drop.star, pinned: keep.pinned || drop.pinned,
+      tags: [...new Set([...(keep.tags || []), ...(drop.tags || [])])],
+      notes,
+      tier: keep.tier || drop.tier || '',
+      customerStatus: keep.customerStatus || drop.customerStatus || '',
+      qualification: qual,
+      language: aiExplicitLanguage(keep) || aiExplicitLanguage(drop),
+      ...(mergedOrders.length ? { orders: mergedOrders } : {}),
+      ...(keep.aiPersona || drop.aiPersona ? { aiPersona: keep.aiPersona || drop.aiPersona } : {}),
+      ...(ackAt ? { ackAt } : {}),
+      ...(inheritClosed ? { engagement: 'closed', closedAt: drop.closedAt, closedReason: drop.closedReason } : {}),
+      ...(last?.at ? { preview: last.text, translation: '', last: last.time, lastAt: last.at } : {}),
+    });
+    if (!ui.drafts[keep.id]?.text && ui.drafts[drop.id]?.text) ui.drafts[keep.id] = ui.drafts[drop.id];
+    delete ui.drafts[drop.id];
     for (const t of data.tasks) if (t.customer === drop.id) t.customer = keep.id;
     for (const record of data.chatArchives || []) if (record.customerId === drop.id) record.customerId = keep.id;
     if (data.activities[drop.id]) data.activities[keep.id] = [...data.activities[drop.id], ...(data.activities[keep.id] || [])];
@@ -919,36 +1000,47 @@
       if (window.WA_SITE.halted()) return;
       if (answer.status === 409 && answer.body.error === 'taken-over') return window.WA_SITE.halt('已在其他页面打开', '这个子站刚刚在另一个页面或设备上打开，新消息改由那里接收。需要在本页继续时，请刷新页面。');
       if (answer.status === 401) return window.WA_SITE.halt('登录已失效', '请刷新页面后重新登录。');
-      if (answer.status !== 200) {
+      if (answer.status !== 200 || !Array.isArray(answer.body?.events)) {
+        openwaConnFail();
         failures += 1;
         await openwaWait(Math.min(30000, 1000 * 2 ** failures));
         continue;
       }
       failures = 0;
-      let applied = false;
-      for (const e of answer.body.events) applied = openwaApply(e) || applied;
-      if (openwaJoinTwins()) {
-        applied = true;
-        persist();
-      }
-      if (answer.body.last > (Number(data.waCursor) || 0)) {
-        data.waCursor = answer.body.last;
-        persist();
-      }
-      if (!caughtUp && !answer.body.events.length) {
-        caughtUp = true;
-        const now = await openwaCall('GET', 'status');
-        if (now.status === 200 && now.body.reachable) {
-          openwaServer = { configured: true, reachable: true };
-          for (const a of data.accounts) {
-            const link = now.body.accounts.find(x => x.account === a.id);
-            if (link ? openwaSetState(a, link) : a.linked && openwaSetState(a, { state: 'missing' })) applied = true;
-          }
-          if (applied) persist();
+      try {
+        let applied = false;
+        for (const e of answer.body.events) {
+          try { applied = openwaApply(e) || applied; } catch {}
         }
-        applied = true;
+        if (openwaJoinTwins()) {
+          applied = true;
+          persist();
+        }
+        if (answer.body.last > (Number(data.waCursor) || 0)) {
+          data.waCursor = answer.body.last;
+          persist();
+        }
+        if (!caughtUp && !answer.body.events.length) {
+          caughtUp = true;
+          const now = await openwaCall('GET', 'status');
+          if (now.status === 200) {
+            openwaServer = { configured: true, reachable: Boolean(now.body.reachable) };
+            if (now.body.reachable) {
+              for (const a of data.accounts) {
+                const link = now.body.accounts.find(x => x.account === a.id);
+                if (link ? openwaSetState(a, link) : a.linked && openwaSetState(a, { state: 'missing' })) applied = true;
+              }
+              if (applied) persist();
+            }
+          }
+          applied = true;
+        }
+        if (applied) openwaRefresh();
+      } catch {
+        openwaConnFail();
+        failures += 1;
+        await openwaWait(Math.min(30000, 1000 * 2 ** failures));
       }
-      if (applied) openwaRefresh();
     }
   }
 

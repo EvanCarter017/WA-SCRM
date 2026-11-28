@@ -289,7 +289,7 @@ function openStore(file, now) {
     request: id => db.prepare('SELECT request, digest, outcome FROM sent WHERE request = ?').get(id),
     addRequest: (id, digest) => db.prepare('INSERT INTO sent (request, digest, at) VALUES (?, ?, ?)').run(id, digest, stamp()),
     finishRequest: (id, outcome) => db.prepare('UPDATE sent SET outcome = ? WHERE request = ?').run(JSON.stringify(outcome), id),
-    close: () => db.close(),
+    close: () => { try { db.exec('PRAGMA wal_checkpoint(TRUNCATE)'); } catch {} db.close(); },
   };
 }
 

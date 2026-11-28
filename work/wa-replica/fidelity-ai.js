@@ -18,10 +18,15 @@
   const AI_CUSTOMER_LANGUAGES = ['英语', '西班牙语', '葡萄牙语', '法语', '德语', '意大利语', '荷兰语', '波兰语', '俄语', '土耳其语', '阿拉伯语', '印地语', '印尼语', '马来语', '越南语', '泰语', '菲律宾语', '日语', '韩语', '中文'];
   // A language name as the relay accepts it: letters of any script, spaces and a few separators.
   const AI_LANGUAGE_NAME = /^[\p{L}\p{M} ()·-]{1,40}$/u;
-  // Default customer language is English (owner decision 2026-11-28); agents can switch any chat to another
-  // language or to 'none' (send original text without translation). Legacy '' / '其他' map to the default.
+  // Default customer language is English at read time (owner decision 2026-11-28); unset chats keep language ''
+  // so merges never confuse a fallback with a human choice. Agents can switch any chat or pick 'none' (original).
   const AI_DEFAULT_LANGUAGE = '英语';
   const AI_NO_LANGUAGE = 'none';
+  const AI_LEGACY_OTHER = '其他';
+  function aiExplicitLanguage(c) {
+    const raw = String(c?.language || '').trim();
+    return raw && raw !== AI_LEGACY_OTHER ? raw : '';
+  }
   function aiCustomerLanguage(c) {
     if (!c || c.language === AI_NO_LANGUAGE) return '';
     return c.language && c.language !== '其他' ? c.language : AI_DEFAULT_LANGUAGE;
@@ -50,6 +55,12 @@
   const aiDraftPending = new Map();
   const AI_USAGE_KEPT = 200;
   const AI_USAGE_SHOWN = 20;
+  const aiHalted = () => Boolean(window.WA_SITE?.halted?.());
+  function aiStopQueues() {
+    for (const [, waiting] of aiWaiting.splice(0)) aiAsked.delete(waiting.id);
+    aiVoiceQueue.length = 0;
+    if (aiVoiceTimer) { clearTimeout(aiVoiceTimer); aiVoiceTimer = 0; }
+  }
 
   // The translation settings dialog held the only switch for showing translations below incoming messages
   // and was removed on 2026-11-20. A translation a message carries is now always shown; whether new
@@ -93,6 +104,7 @@
   // A capability that is switched off, and every capability while no model service is connected, is not run
   // and leaves no usage record.
   function aiRun(capabilityId, input, meta = {}) {
+    if (aiHalted()) { aiStopQueues(); return Promise.resolve({ ok: false, text: '', skipped: true }); }
     const settings = aiSettings();
     if (!settings.enabled[capabilityId] || !aiRuntime.provider) return Promise.resolve({ ok: false, text: '', skipped: true });
     const providerId = aiRuntime.provider;
@@ -100,6 +112,7 @@
       .then(() => AI_PROVIDERS[providerId].run(capabilityId, input))
       .then(output => ({ text: String(output?.text || ''), kept: output?.cached === true, preview: String(output?.preview || '') }), () => ({ text: '', kept: false, preview: '' }))
       .then(({ text, kept, preview }) => {
+        if (aiHalted()) { aiStopQueues(); return { ok: false, text: '', skipped: true }; }
         const result = { ok: Boolean(text), text };
         // A translation the server had kept was not made again: it is no call to the model service.
         if (!kept) aiRecordUsage(capabilityId, providerId, input, result, meta);
@@ -186,6 +199,7 @@
   // Puts messages of a customer in the line. `first` puts them in front of what waits already: the conversation
   // on screen comes before messages that arrive elsewhere.
   function aiTranslateSoon(c, messages, first = false) {
+    if (aiHalted()) return aiStopQueues();
     const settings = aiSettings();
     if (!settings.enabled['translate.inbound'] || !aiRuntime.provider || Date.now() < aiPausedUntil) return;
     const pairs = messages.filter(message => aiWantsTranslation(message, settings.readLanguage)).map(message => [c, message]);
@@ -195,12 +209,15 @@
     aiTranslateNext();
   }
   function aiTranslateNext() {
+    if (aiHalted()) return aiStopQueues();
     while (aiOnTheWay < AI_TRANSLATE_AT_ONCE && aiWaiting.length) {
+      if (aiHalted()) return aiStopQueues();
       const [c, message] = aiWaiting.shift(), voice = aiVoiceText(message), text = voice || message.text, language = aiSettings().readLanguage;
       aiOnTheWay += 1;
       aiRun('translate.inbound', { text, to: language }, { customerId: c.id }).then(result => {
         aiOnTheWay -= 1;
         aiAsked.delete(message.id);
+        if (aiHalted()) return aiStopQueues();
         if (result.ok && !message.revoked && (voice ? aiVoiceText(message) === text : message.text === text)) {
           aiFailuresInARow = 0;
           message.translatedTo = language;
@@ -326,6 +343,7 @@
   fillQuick = function(id) {
     const q = data.quickReplies.find(item => item.id === id), c = selectedCustomer();
     aiOldFillQuick(id);
+    aiResizeComposer();
     const filled = c && ui.drafts[c.id];
     if (!q || !filled || filled.source !== q.zh) return;
     filled.translated = '';
@@ -383,10 +401,11 @@
   send = function() {
     const c = selectedCustomer(), box = $('#composer-text');
     const text = box ? box.value.trim() : '';
-    if (!c || !text || account(c.account)?.state !== 'online' || !aiGuardActive(c)) return aiOldSend();
+    if (!c || !text || account(c.account)?.state !== 'online') return aiOldSend();
+    if (aiDraftPending.has(c.id)) return toast(aiDraftPending.get(c.id).rewrite ? '正在改写，请稍候。' : '正在翻译，请稍候。');
+    if (!aiGuardActive(c)) return aiOldSend();
     const d = draft(c);
     if ((d.translated && d.source === text) || aiGuardNeutral(text)) return aiOldSend();
-    if (aiDraftPending.has(c.id)) return toast('正在翻译，请稍候。');
     aiTranslateDraft(c, text);
   };
 
@@ -746,18 +765,59 @@
   }
 
   // ---- the customer's language ----
-  // The choice in the toolbar of a conversation: defaults to English, switchable to any listed language, custom, or no translation.
+  // The choice in the toolbar of a conversation: defaults to English at read time, switchable to any language or no translation.
   function aiLanguagePicker(c) {
+    const explicit = aiExplicitLanguage(c);
     const current = aiCustomerLanguage(c);
     const listed = !current || AI_CUSTOMER_LANGUAGES.includes(current) ? AI_CUSTOMER_LANGUAGES : [current, ...AI_CUSTOMER_LANGUAGES];
-    return `<label class="ai-language-pick" title="客户语言（默认英语，可随时切换）">${icon('Languages')}<span class="sr-only">客户语言</span><select class="fid-select" data-ai-language="${esc(c.id)}" aria-label="客户语言">${listed.map(language => option(language, language, current)).join('')}${option(AI_NO_LANGUAGE, '不翻译（发原文）', current ? '' : AI_NO_LANGUAGE)}${option('__other', '其他语言…', '')}</select></label>${aiShortcutGear()}`;
+    const defaultOpt = !explicit ? option('', '英语（默认）', '') : '';
+    const opts = listed.map(language => option(language, language, explicit ? current : '')).join('');
+    return `<label class="ai-language-pick" title="客户语言（默认英语，可随时切换）">${icon('Languages')}<span class="sr-only">客户语言</span><select class="fid-select" data-ai-language="${esc(c.id)}" aria-label="客户语言">${defaultOpt}${opts}${option(AI_NO_LANGUAGE, '不翻译（发原文）', current ? '' : AI_NO_LANGUAGE)}${option('__other', '其他语言…', '')}</select></label>${aiShortcutGear()}`;
   }
-  // Sets the customer's language ('none' for explicit opt-out). A translation made for another language no longer
-  // fits the draft, so the draft goes back to what was typed.
+  // Lightweight non-blocking mismatch hint for chats still on unlocked default English when the customer writes in
+  // Chinese or another clear non-English language. Clicking either button locks the chat's language and dismisses it.
+  const AI_SPANISH_WORDS = /\b(hola|gracias|buenos|buenas|saludos|disculpa|quiero|necesito|cuanto|cuánto|precio|envio|envío|pueden|puede|por\s+favor|nevera|tengo|estoy|tambien|también|donde|dónde|como|cómo|querida|querido|feliz|navidad|están|estan|para|pero|siempre|cuando)\b/gi;
+  const AI_PORTUGUESE_WORDS = /\b(olá|ola|obrigado|obrigada|você|voce|preço|bom\s+dia|boa\s+tarde|tudo\s+bem|quanto\s+custa|preciso|entrega)\b/gi;
+  const AI_FRENCH_WORDS = /\b(bonjour|bonsoir|merci|combien|livraison|voudrais|besoin|pouvez|tarif|commande|salut|aujourd'hui|ça)\b/gi;
+  const AI_GERMAN_WORDS = /\b(guten\s+tag|hallo|danke|bitte|wie\s+viel|können|möchte|lieferung|bestellung|versand)\b/gi;
+  function aiDetectMismatch(c) {
+    if (!c || aiExplicitLanguage(c)) return null;
+    const list = (data.messages[c.id] || []).slice(-12).reverse();
+    let snippet = '';
+    for (const m of list) {
+      if (m.side !== 'in' || m.revoked) continue;
+      const raw = aiVoiceText(m) || String(m.text || '').trim();
+      if (!raw || raw === openwaMediaText[m.type] || raw === '[消息]' || aiGuardNeutral(raw)) continue;
+      snippet = raw;
+      break;
+    }
+    if (!snippet) return null;
+    const count = rx => (snippet.match(rx) || []).length;
+    const distinct = rx => new Set((snippet.match(rx) || []).map(w => w.toLowerCase())).size;
+    if (count(/[\u3040-\u30FF]/g) >= 2) return { label: '疑似日语消息', target: '日语', action: '切为日语' };
+    if (count(/[\uAC00-\uD7AF]/g) >= 2) return { label: '疑似韩语消息', target: '韩语', action: '切为韩语' };
+    if (count(/[\u4E00-\u9FFF]/g) >= 2) return { label: '对方发的是中文', target: AI_NO_LANGUAGE, action: '切为发原文' };
+    if (count(/[\u0400-\u04FF]/g) >= 3) return { label: '疑似俄语消息', target: '俄语', action: '切为俄语' };
+    if (count(/[\u0600-\u06FF]/g) >= 3) return { label: '疑似阿拉伯语消息', target: '阿拉伯语', action: '切为阿拉伯语' };
+    const ptHits = distinct(AI_PORTUGUESE_WORDS);
+    if (/[ãõÃÕ]/.test(snippet) || (/[çÇ]/.test(snippet) && ptHits >= 1) || ptHits >= 2) return { label: '疑似葡萄牙语消息', target: '葡萄牙语', action: '切为葡萄牙语' };
+    const esHits = distinct(AI_SPANISH_WORDS);
+    if (/[¿¡ñÑ]/.test(snippet) || (/[áéíóúüÁÉÍÓÚÜ]/.test(snippet) && esHits >= 1) || esHits >= 2) return { label: '疑似西班牙语消息', target: '西班牙语', action: '切为西班牙语' };
+    if (distinct(AI_FRENCH_WORDS) >= 2) return { label: '疑似法语消息', target: '法语', action: '切为法语' };
+    if (/ß/.test(snippet) || distinct(AI_GERMAN_WORDS) >= 2) return { label: '疑似德语消息', target: '德语', action: '切为德语' };
+    return null;
+  }
+  function aiLanguageMismatchHTML(c) {
+    const hit = aiDetectMismatch(c);
+    if (!hit) return '';
+    return `<div class="ai-lang-mismatch" role="status"><span>${icon('Languages')}${esc(hit.label)}，当前默认按英语回复</span><button type="button" class="ai-mismatch-btn is-primary" data-ai-lang-quick="${esc(hit.target)}" data-customer="${esc(c.id)}">${esc(hit.action)}</button><button type="button" class="ai-mismatch-btn" data-ai-lang-quick="${AI_DEFAULT_LANGUAGE}" data-customer="${esc(c.id)}">保持英语</button></div>`;
+  }
+  // Sets the customer's language ('none' for explicit opt-out, '' for read-time default). A translation made for another
+  // language no longer fits the draft, so the draft goes back to what was typed.
   function aiSetLanguage(c, language) {
-    const next = !language || language === AI_NO_LANGUAGE ? AI_NO_LANGUAGE : language;
-    const effective = next === AI_NO_LANGUAGE ? '' : next;
-    if (aiCustomerLanguage(c) === effective && c.language === next) return;
+    const next = language === AI_NO_LANGUAGE ? AI_NO_LANGUAGE : String(language || '').trim();
+    const effective = next === AI_NO_LANGUAGE ? '' : (next || AI_DEFAULT_LANGUAGE);
+    if (c.language === next && aiCustomerLanguage(c) === effective) return;
     c.language = next;
     const d = ui.drafts[c.id];
     if (d) {
@@ -766,10 +826,10 @@
       delete d.meaning;
     }
     aiDraftPending.delete(c.id);
-    lcLog(c.id, 'profile', effective ? `客户语言设为${effective}` : '客户语言设为不翻译（发原文）');
+    lcLog(c.id, 'profile', next === AI_NO_LANGUAGE ? '客户语言设为不翻译（发原文）' : `客户语言设为${effective}`);
     persist();
     render();
-    toast(effective ? `客户语言已设为${effective}，回复会先译为${effective}。` : '已设为不翻译，回复将按原文直接发送。');
+    toast(next === AI_NO_LANGUAGE ? '已设为不翻译，回复将按原文直接发送。' : `客户语言已设为${effective}，回复会先译为${effective}。`);
   }
   fidForms['ai-language-form'] = (f, v) => {
     const c = customer(v('customer')), language = v('language').replace(/\s+/g, ' ').trim();
@@ -821,20 +881,19 @@
     toast(`${capability.name}已${on ? '启用' : '停用'}。`);
   });
 
-  // ---- voice notes into text (auto-transcribe latest voice notes on open + manual click) ----
-  // Messages whose words are being asked for right now, failed ids not auto-retried, and sequential auto-queue.
+  // ---- voice notes into text (auto-transcribe latest incoming voice notes after 600ms dwell + manual click) ----
   const AI_VOICE_AUTO_LIMIT = 5;
+  const AI_VOICE_DWELL_MS = 600;
   const aiTranscribing = new Set();
   const aiVoiceFailed = new Set();
   const aiVoiceQueue = [];
-  let aiVoiceBusy = false;
-  // Under a voice note or sound file: its words once they are known, otherwise a button that asks for them.
-  // c is the customer, or a record of the chat archive, which only shows words that were known when it was made.
+  let aiVoiceBusy = false, aiVoiceTimer = 0, aiVoiceChat = '', aiVoiceDwelt = '';
+  // Under a voice note or sound file: its words once they are known, otherwise inline busy/failed/retry status.
   function aiTranscriptHTML(c, m) {
     if (m.transcript) return `<div class="message-translation ai-transcript"><span class="translation-label">${icon('FileText')}转写</span><div>${esc(m.transcript)}</div></div>`;
     if (!c.waChat || !aiSettings().enabled['voice.transcribe'] || !aiRuntime.provider || !aiRuntime.status?.voice?.configured) return '';
-    const busy = aiTranscribing.has(m.id);
-    return `<button type="button" class="fid-link ai-transcribe" data-ai-transcribe="${esc(m.id)}" ${busy ? 'disabled' : ''}>${icon('FileText')}${busy ? '正在转文字…' : '转文字'}</button>`;
+    const busy = aiTranscribing.has(m.id), failed = aiVoiceFailed.has(m.id);
+    return `<button type="button" class="fid-link ai-transcribe${failed ? ' is-failed' : ''}" data-ai-transcribe="${esc(m.id)}" ${busy ? 'disabled' : ''}>${icon('FileText')}${busy ? '语音转写中…' : failed ? '未转出 · 点击重试' : '转文字'}</button>`;
   }
   // Draws the open conversation again when it is this customer's.
   function aiRedraw(c) {
@@ -845,6 +904,8 @@
       box.innerHTML = messagesHTML(c);
     });
     paintIcons(box);
+    const mismatch = $('#ai-lang-mismatch');
+    if (mismatch) { mismatch.innerHTML = aiLanguageMismatchHTML(c); paintIcons(mismatch); }
     // At its end the conversation stays at its end: scrolled there now and noted as the page's own move (plan 071),
     // so that a picture that takes its height a moment later keeps it there instead of reading as someone scrolling
     // away. Further up, what is being read stays where it is while translations come in above it.
@@ -854,11 +915,13 @@
   // Turns one voice note into text and keeps the text on the message. Incoming voice transcripts are translated
   // into the reading language right away.
   function aiTranscribeMessage(c, message, { silent = false } = {}) {
+    if (aiHalted()) { aiStopQueues(); return Promise.resolve(false); }
     if (!c || !message || !message.wa || !c.waChat || message.revoked || aiTranscribing.has(message.id)) return Promise.resolve(false);
     aiTranscribing.add(message.id);
     aiRedraw(c);
     return aiRun('voice.transcribe', { account: c.account, chat: c.waChat, id: message.wa }, { customerId: c.id }).then(result => {
       aiTranscribing.delete(message.id);
+      if (aiHalted()) { aiStopQueues(); return false; }
       if (result.ok && !message.revoked) {
         aiVoiceFailed.delete(message.id);
         message.transcript = result.text;
@@ -871,7 +934,7 @@
       if (!result.ok || message.revoked || message.side !== 'in') return result.ok;
       const readLang = aiSettings().readLanguage;
       return aiRun('translate.inbound', { text: result.text, to: aiSettings().readLanguage }, { customerId: c.id }).then(translated => {
-        if (!translated.ok || message.revoked) return true;
+        if (aiHalted() || !translated.ok || message.revoked) return true;
         message.translatedTo = readLang;
         if (translated.text.trim() !== result.text.trim()) message.translated = translated.text;
         persist();
@@ -887,21 +950,49 @@
     aiTranscribeMessage(c, message, { silent: false });
   }
   function aiVoicePump() {
+    if (aiHalted()) return aiStopQueues();
     if (aiVoiceBusy || !aiVoiceQueue.length) return;
     const [c, message] = aiVoiceQueue.shift();
     if (!message || message.transcript || message.revoked || aiTranscribing.has(message.id) || aiVoiceFailed.has(message.id)) return aiVoicePump();
     aiVoiceBusy = true;
     aiTranscribeMessage(c, message, { silent: true }).finally(() => {
       aiVoiceBusy = false;
-      aiVoicePump();
+      if (!aiHalted()) aiVoicePump();
     });
   }
-  function aiAutoTranscribeConversation(c) {
-    if (!c?.waChat || !aiSettings().enabled['voice.transcribe'] || !aiRuntime.provider || !aiRuntime.status?.voice?.configured) return;
+  function aiEnqueueVoice(c) {
+    if (aiHalted() || !c?.waChat || !aiSettings().enabled['voice.transcribe'] || !aiRuntime.provider || !aiRuntime.status?.voice?.configured) return;
     const queued = new Set(aiVoiceQueue.map(([, m]) => m.id));
-    const list = (data.messages[c.id] || []).filter(m => (m.type === 'voice' || m.type === 'audio') && m.wa && !m.transcript && !m.revoked && !aiTranscribing.has(m.id) && !aiVoiceFailed.has(m.id) && !queued.has(m.id));
+    // Auto-transcribe incoming customer voice notes only; outgoing voice keeps manual click.
+    const list = (data.messages[c.id] || []).filter(m => (m.type === 'voice' || m.type === 'audio') && m.side === 'in' && m.wa && !m.transcript && !m.revoked && !aiTranscribing.has(m.id) && !aiVoiceFailed.has(m.id) && !queued.has(m.id));
     for (const m of list.slice(-AI_VOICE_AUTO_LIMIT).reverse()) aiVoiceQueue.push([c, m]);
     aiVoicePump();
+  }
+  function aiAutoTranscribeConversation(c) {
+    if (aiHalted()) return aiStopQueues();
+    if (!c?.waChat || !aiSettings().enabled['voice.transcribe'] || !aiRuntime.provider || !aiRuntime.status?.voice?.configured) return;
+    if (c.id !== aiVoiceChat) {
+      for (let i = aiVoiceQueue.length - 1; i >= 0; i--) if (aiVoiceQueue[i][0].id !== c.id) aiVoiceQueue.splice(i, 1);
+      clearTimeout(aiVoiceTimer);
+      aiVoiceChat = c.id;
+      aiVoiceDwelt = '';
+      aiVoiceTimer = setTimeout(() => {
+        aiVoiceTimer = 0;
+        if (aiHalted() || ui.view !== 'inbox' || $('#messages')?.dataset.customer !== c.id) return;
+        aiVoiceDwelt = c.id;
+        aiEnqueueVoice(c);
+      }, AI_VOICE_DWELL_MS);
+    } else if (aiVoiceDwelt === c.id) {
+      aiEnqueueVoice(c);
+    }
+  }
+  // Auto-grows the message textarea between 36px and 140px as multi-line quotes or quick replies are typed/inserted.
+  function aiResizeComposer(box = $('#composer-text')) {
+    if (!box) return;
+    box.style.height = 'auto';
+    const next = Math.min(140, Math.max(36, box.scrollHeight));
+    box.style.height = next + 'px';
+    box.style.overflowY = box.scrollHeight > 140 ? 'auto' : 'hidden';
   }
 
   // ---- quick replies: CRUD, opt-in starter templates, and inline "/" trigger ----
@@ -1013,7 +1104,7 @@
   });
 
   document.addEventListener('input', event => {
-    if (event.target.id === 'composer-text') aiSlashUpdate();
+    if (event.target.id === 'composer-text') { aiResizeComposer(event.target); aiSlashUpdate(); }
     if (event.target.id === 'ai-quick-search') {
       const q = event.target.value.trim().toLowerCase();
       const list = aiVisibleQuick().filter(item => !q || `${item.title} ${item.scope || ''} ${item.zh || ''}`.toLowerCase().includes(q));
@@ -1054,6 +1145,11 @@
     if (event.target.closest?.('[data-ai-guard]')) aiSetGuard(!aiGuardOn());
     if (event.target.closest?.('[data-ai-shortcut]')) aiShortcutOpen();
     if (event.target.closest?.('[data-ai-rewrite]')) aiRewriteOpen();
+    const langQuick = event.target.closest?.('[data-ai-lang-quick]');
+    if (langQuick) {
+      const c = customer(langQuick.dataset.customer);
+      if (c) aiSetLanguage(c, langQuick.dataset.aiLangQuick);
+    }
     const chip = event.target.closest?.('[data-ai-rewrite-chip]');
     if (chip) {
       const input = $('#ai-rewrite-instruction');
@@ -1079,6 +1175,8 @@
   const aiDraw = render;
   render = function() {
     aiDraw();
+    if (ui.view === 'inbox') aiResizeComposer();
+    if (aiHalted()) return aiStopQueues();
     const box = $('#messages'), c = ui.view === 'inbox' && box ? customer(box.dataset.customer) : null;
     if (c) aiTranslateConversation(c);
     if (c) aiAutoTranscribeConversation(c);

@@ -803,19 +803,29 @@
   // A green dot in every row of the list read as "this customer is online", which WhatsApp does not tell this
   // number. The dot is about the employee's number: it is drawn only when that number is not connected.
   const lcNumberDot = a => (a?.state === 'online' ? '' : `<span class="state-dot ${a?.state === 'pending' ? 'offline' : 'warning'}"></span>`);
-  // Whether this customer's latest message came from the customer and has not been replied to yet.
+  // Whether this customer's latest message came from the customer, has not been replied to, and was not acknowledged.
   function lcAwaitingReply(c) {
     if (!c || lcIsClosed(c)) return false;
     const list = data.messages[c.id];
-    if (Array.isArray(list)) return list.length > 0 && list.at(-1)?.side === 'in';
-    return Boolean(c.preview && c.preview !== '新建客户档案');
+    const ackAt = Number(c.ackAt) || 0;
+    if (Array.isArray(list)) {
+      const last = list.at(-1);
+      if (!last || last.side !== 'in') return false;
+      const at = Number(last.at || c.lastAt || 0);
+      if (ackAt > 0 && at > 0 && at <= ackAt) return false;
+      return true;
+    }
+    return Boolean(c.preview && c.preview !== '新建客户档案' && !(ackAt > 0 && Number(c.lastAt || 0) <= ackAt));
   }
   function lcWaitBadgeHTML(c) {
-    if (!lcAwaitingReply(c) || !c.lastAt) return '';
-    const mins = Math.max(0, Math.floor((Date.now() - c.lastAt) / 60000));
-    const label = mins < 1 ? '待回' : mins < 60 ? `等 ${mins}m` : mins < 1440 ? `等 ${Math.floor(mins / 60)}h` : `等 ${Math.floor(mins / 1440)}d`;
-    const tone = mins >= 240 ? 'is-urgent' : mins >= 30 ? 'is-warn' : '';
-    return `<span class="lc-wait-pill ${tone}" title="客户发来最后一条消息后已等待时间">${label}</span>`;
+    if (!lcAwaitingReply(c)) return '';
+    const last = (data.messages[c.id] || []).at(-1);
+    const isCall = last?.type === 'call';
+    const mins = c.lastAt ? Math.max(0, Math.floor((Date.now() - c.lastAt) / 60000)) : 0;
+    const wait = !c.lastAt ? '待回' : mins < 1 ? '待回' : mins < 60 ? `等 ${mins}m` : mins < 1440 ? `等 ${Math.floor(mins / 60)}h` : `等 ${Math.floor(mins / 1440)}d`;
+    const label = isCall ? (c.lastAt ? `未接来电 · ${wait}` : '未接来电') : wait;
+    const tone = isCall || mins >= 240 ? 'is-urgent' : mins >= 30 ? 'is-warn' : '';
+    return `<span class="lc-wait-pill ${tone}" title="${isCall ? '客户来电尚未回拨或回复' : '客户发来最后一条消息后已等待时间'}">${label}</span>`;
   }
   conversationRows = function() {
     return filteredConversations().map(c => {
@@ -855,7 +865,8 @@
     menu.className = 'chat-menu';
     menu.setAttribute('role', 'menu');
     menu.setAttribute('aria-label', `${c.name}的会话`);
-    menu.innerHTML = `<button type="button" class="chat-menu-item" role="menuitem" data-pin-chat="${esc(c.id)}">${icon(c.pinned ? 'PinOff' : 'Pin')}${c.pinned ? '取消置顶' : '置顶'}</button>`;
+    menu.innerHTML = `<button type="button" class="chat-menu-item" role="menuitem" data-pin-chat="${esc(c.id)}">${icon(c.pinned ? 'PinOff' : 'Pin')}${c.pinned ? '取消置顶' : '置顶'}</button>`
+      + (lcAwaitingReply(c) ? `<button type="button" class="chat-menu-item" role="menuitem" data-ack-chat="${esc(c.id)}">${icon('Check')}标为无需回复</button>` : '');
     document.body.append(menu);
     paintIcons(menu);
     const box = menu.getBoundingClientRect();
@@ -873,6 +884,25 @@
     render();
     toast(c.pinned ? `已置顶「${c.name}」。` : `已取消置顶「${c.name}」。`);
   }
+  function lcAckReply(id) {
+    const c = customer(id);
+    lcChatMenuClose();
+    if (!c || !myCustomers().includes(c) || !lcAwaitingReply(c)) return;
+    const prevAck = c.ackAt, prevUnread = c.unread;
+    const lastAt = Number((data.messages[c.id] || []).at(-1)?.at || c.lastAt || 0);
+    c.ackAt = Math.max(Date.now(), lastAt);
+    c.unread = 0;
+    persist();
+    render();
+    toast(`已将「${c.name}」移出待我回复（客户下次来信自动恢复）。`, () => {
+      if (prevAck) c.ackAt = prevAck;
+      else delete c.ackAt;
+      c.unread = prevUnread;
+      persist();
+      render();
+      toast('已撤销，恢复至待我回复。');
+    });
+  }
   document.addEventListener('contextmenu', event => {
     const row = event.target.closest?.('#conversation-list .conversation[data-id]'), c = row && customer(row.dataset.id);
     if (!c) return;
@@ -884,6 +914,8 @@
   document.addEventListener('click', event => {
     const item = event.target.closest?.('[data-pin-chat]');
     if (item) return lcPinChat(item.dataset.pinChat);
+    const ack = event.target.closest?.('[data-ack-chat]');
+    if (ack) return lcAckReply(ack.dataset.ackChat);
     if (!event.target.closest?.('.chat-menu')) lcChatMenuClose();
   });
   // Escape closes the menu and gives the focus back to the chat; scrolling, resizing or leaving the page closes it.
@@ -909,6 +941,7 @@
       ${lcGradeControls(c)}
       <span class="tag-row">${tagsHTML(c, 3)}</span>
       <div class="lc-chat-strip-right">
+        ${lcAwaitingReply(c) ? fidButton('无需回复', 'lcAckReply', 'Check', 'slim lc-ack-btn', fidActionID(c.id) + ' title="标为已处理并移出「待我回复」，客户下次来信自动恢复"') : ''}
         ${fidButton(h.closed ? '重新跟进' : '安排跟进', 'followup', 'CalendarPlus', h.closed ? 'slim blue' : 'slim tint', fidActionID(c.id) + ` title="${h.closed ? '重新跟进' : '安排跟进'}"`)}
         ${fidButton('设置标签', 'assignTags', 'Tags', 'slim', fidActionID(c.id) + ' title="设置标签"')}
         ${fidButton('移入聊天记录', 'fidArchiveOpen', 'Archive', 'slim', fidActionID(c.id) + ' title="移入聊天记录"')}
@@ -1031,7 +1064,7 @@
       `${fidFormRow('客户称呼', `<input class="fid-input" style="width:100%" name="name" required maxlength="50" placeholder="客户姓名或备注称呼">`, '', true)}
        ${fidFormRow('WhatsApp号', `<input class="fid-input" style="width:100%" name="phone" required placeholder="含国家区号，如 +1 (512) 555-0192">`, '', true)}
        ${fidFormRow('归属接待号', `<select class="fid-select" style="width:100%" name="account">${accounts.map(a => option(a.id, a.name, accounts[0].id)).join('')}</select>`)}
-       ${fidFormRow('沟通语言', `<select class="fid-select" style="width:100%" name="language">${fidOption([...AI_CUSTOMER_LANGUAGES.map(language => [language, language]), ['none', '不翻译（发原文）']], '英语')}</select>`)}
+       ${fidFormRow('沟通语言', `<select class="fid-select" style="width:100%" name="language">${fidOption([['', '英语（默认）'], ...AI_CUSTOMER_LANGUAGES.map(language => [language, language]), ['none', '不翻译（发原文）']], '')}</select>`)}
        ${fidFormRow('国家地区', `<select class="fid-select" style="width:100%" name="country">${fidOption([['US', '美国'], ['PR', '波多黎各'], ['OTHER', '其他地区']], 'US')}</select>`)}
        ${fidFormRow('来源渠道', `<select class="fid-select" style="width:100%" name="source">${fidOption(['Facebook 广告', 'Instagram 广告', '客户转介绍', '网站咨询', '手动添加'], 'Facebook 广告')}</select>`)}
        ${fidFormRow('初步需求', `<input class="fid-input" style="width:100%" name="demand" placeholder="记录客户首句来意或咨询重点">`)}`,
@@ -1190,14 +1223,15 @@
     followup: id => openFollowup(id),
     newTask: () => openFollowup(),
     addCustomer: openLifecycleCustomerForm,
+    lcAckReply: id => lcAckReply(id),
     fidClearAllUnread: () => {
-      const list = myCustomers().filter(c => (ui.account === 'all' || c.account === ui.account) && c.unread > 0);
+      const list = filteredConversations().filter(c => c.unread > 0);
       if (!list.length) return;
       const before = list.map(c => [c, c.unread]);
       for (const c of list) c.unread = 0;
       persist();
       render();
-      toast(`已清空 ${list.length} 个会话的本地未读（不影响手机 WhatsApp）。`, () => {
+      toast(`已清空 ${list.length} 个可见会话的本地未读（不影响手机 WhatsApp）。`, () => {
         for (const [c, n] of before) c.unread = n;
         persist();
         render();

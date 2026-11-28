@@ -248,6 +248,7 @@
 .lc-wait-pill { display:inline-flex; align-items:center; margin-left:auto; padding:0 5px; height:16px; border-radius:999px; font-size:10px; font-weight:600; background:var(--fid-disabled); color:var(--color-text-muted); white-space:nowrap; }
 .lc-wait-pill.is-warn { background:#fef3c7; color:var(--fid-amber); }
 .lc-wait-pill.is-urgent { background:#fee2e2; color:#b91c1c; }
+.fidelity .fid-wa .lc-chat-strip-right .fid-btn.lc-ack-btn { width:auto; padding:0 8px; gap:4px; font-size:12px; }
 .fid-wa-conversation-actions { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:6px; }
 .fid-wa-conversation-actions .fid-btn { min-height:32px; padding:0 4px; border-radius:7px; font-size:12px; }
 .fidelity .fid-wa .conversation { min-height:74px; margin:0; border-radius:0; padding:10px 12px; }
@@ -287,6 +288,12 @@
 .openwa-chat-status>span:first-child { display:inline-flex; align-items:center; gap:5px; font-size:12px; color:var(--fid-ink); }
 .openwa-chat-status .icon { width:14px; height:14px; }
 .openwa-chat-status .fid-btn { margin-left:auto; }
+.openwa-conn-banner { display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:8px; width:100%; padding:7px 14px; font-size:12px; font-weight:500; flex-shrink:0; border-bottom:1px solid var(--fid-frame); }
+.openwa-conn-banner>span { display:inline-flex; align-items:center; gap:6px; }
+.openwa-conn-banner .icon { width:14px; height:14px; flex:none; }
+.openwa-conn-banner.is-error { background:#fef2f2; color:#b91c1c; border-bottom-color:#fecaca; }
+.openwa-conn-banner.is-warn { background:#fffbeb; color:#b45309; border-bottom-color:#fde68a; }
+.fid-chat-blank .openwa-conn-banner { align-self:start; }
 .fidelity #dialog.openwa-pair-dialog .modal-head { padding-bottom:8px; }
 .openwa-pair-body { display:grid; justify-items:center; text-align:center; gap:13px; }
 .openwa-pair-copy strong { color:var(--color-text); font-size:15px; }
@@ -750,12 +757,20 @@
 .fidelity .day-separator { width:max-content; margin:6px auto; padding:2px 10px; border-radius:7px; background:var(--color-surface); }
 .fidelity .day-separator::before,.fidelity .day-separator::after { display:none; }
 .fidelity .fid-wa .composer { position:relative; display:grid; gap:6px; padding:4px 14px 12px; background:transparent; border-top:0; }
-.fidelity .fid-wa #translation-preview:empty { display:none; }
+.fidelity .fid-wa #ai-lang-mismatch:empty,.fidelity .fid-wa #translation-preview:empty { display:none; }
+.ai-lang-mismatch { display:flex; align-items:center; flex-wrap:wrap; gap:6px; padding:5px 10px; border:1px solid #fde68a; border-radius:10px; background:#fffbeb; color:#92400e; font-size:12px; box-shadow:0 1px 2px var(--fid-shadow); }
+.ai-lang-mismatch>span { display:inline-flex; align-items:center; gap:5px; }
+.ai-lang-mismatch .icon { width:13px; height:13px; flex:none; }
+.ai-mismatch-btn { height:22px; padding:0 8px; border:1px solid #fcd34d; border-radius:999px; background:var(--color-surface); color:#92400e; font:inherit; font-size:11px; cursor:pointer; }
+.ai-mismatch-btn:hover { background:#fef3c7; }
+.ai-mismatch-btn.is-primary { border-color:var(--color-accent); background:var(--color-accent); color:#fff; }
+.ai-mismatch-btn.is-primary:hover { opacity:.92; }
+.ai-transcribe.is-failed { color:#b45309; }
 .fidelity .fid-wa #translation-preview .translation-preview { margin-bottom:2px; border-radius:12px; }
 .fidelity .fid-wa .composer-tools { display:flex; flex-wrap:wrap; align-items:center; gap:5px 6px; min-width:0; min-height:26px; font-size:12px; }
 .fidelity .fid-wa .composer-tools>* { flex:none; margin:0; }
 .fidelity .fid-wa .composer-tools .ai-language-pick { display:inline-flex; align-items:center; gap:5px; margin:0; padding:0 2px 0 6px; height:26px; border:1px solid color-mix(in srgb,var(--color-text) 10%,transparent); border-radius:999px; background:var(--color-surface); color:var(--color-text-muted); box-shadow:0 1px 2px var(--fid-shadow); }
-.fidelity .fid-wa .composer-tools .ai-language-pick .fid-select { height:24px; width:auto; max-width:124px; border:0; border-radius:999px; background:transparent; padding:0 6px 0 2px; font-size:12px; color:var(--color-text); }
+.fidelity .fid-wa .composer-tools .ai-language-pick .fid-select { height:24px; width:auto; max-width:136px; border:0; border-radius:999px; background:transparent; padding:0 6px 0 2px; font-size:12px; color:var(--color-text); }
 .fidelity .fid-wa .composer-tools .ai-language-pick .fid-select:focus { outline:none; }
 .fidelity .fid-wa .composer-tools .ai-language-pick:focus-within { border-color:var(--fid-mint); }
 .fidelity .fid-wa .composer-tools .ai-shortcut-gear { width:26px; height:26px; border-radius:50%; color:var(--color-text-muted); }
@@ -776,7 +791,7 @@
 .fidelity .fid-wa .composer-input:focus-within { outline:none; border-color:color-mix(in srgb,var(--fid-mint) 55%,transparent); box-shadow:0 2px 6px color-mix(in srgb,var(--color-text) 10%,transparent); }
 .fidelity .fid-wa .composer-input [data-action="openwaAttach"] { width:36px; height:36px; border-radius:50%; color:var(--color-text-muted); flex:none; }
 .fidelity .fid-wa .composer-input [data-action="openwaAttach"]:hover { background:var(--fid-disabled); color:var(--color-text); }
-.fidelity .fid-wa .composer-input textarea { flex:1; min-width:0; min-height:36px; height:36px; max-height:140px; field-sizing:content; padding:8px 6px; border:0; border-radius:0; background:transparent; outline:none; box-shadow:none; resize:none; font-size:14px; line-height:20px; color:var(--color-text); }
+.fidelity .fid-wa .composer-input textarea { flex:1; min-width:0; min-height:36px; height:auto; max-height:140px; overflow-y:hidden; padding:8px 6px; border:0; border-radius:0; background:transparent; outline:none; box-shadow:none; resize:none; font-size:14px; line-height:20px; color:var(--color-text); }
 .fidelity .fid-wa .composer-input textarea:focus-visible { outline:none; }
 .fidelity .fid-wa .send-button { width:36px; height:36px; min-height:0; padding:0; border:0; border-radius:50%; display:grid; place-items:center; flex:none; background:var(--fid-mint); color:var(--color-surface); transition:background-color 140ms ease,color 140ms ease; }
 .fidelity .fid-wa .send-button:hover:not(:disabled) { background:color-mix(in srgb,var(--fid-mint) 88%,var(--color-text)); border-color:transparent; }

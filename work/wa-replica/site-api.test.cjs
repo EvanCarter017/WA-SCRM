@@ -867,3 +867,46 @@ test('the preview server: without a data folder the routes are off; with one, th
     on.child.kill();
   }
 });
+
+test('split customers/chatArchives physically delete legacy whole keys and removed entries with no ghost resurrection, and close() truncates WAL', async () => {
+  const { DatabaseSync } = require('node:sqlite');
+  const dir = path.join(tmp, 'split-delete');
+  const store = siteApi.create({ dir, siteId: 'ghost' });
+  try {
+    // 1. Seed legacy monolithic customers and chatArchives arrays.
+    const v1 = store.data.write({
+      baseVersion: 0,
+      set: {
+        customers: [{ id: 'c1', name: 'Keep' }, { id: 'c2', name: 'Drop' }],
+        chatArchives: [{ id: 'ar1', customerId: 'c1' }, { id: 'ar2', customerId: 'c2' }],
+      },
+      by: 'tester',
+    }).version;
+    assert.equal(v1, 1);
+    // 2. Simulate openwaJoin merging c2 into c1 (updating customers/c1 and removing customers/c2) and removing ar2.
+    const v2 = store.data.write({
+      baseVersion: v1,
+      set: { 'customers/c1': { id: 'c1', name: 'Keep', merged: true } },
+      remove: ['customers/c2', 'chatArchives/ar2'],
+      by: 'tester',
+    }).version;
+    assert.equal(v2, 2);
+    // 3. Re-read via API: c2 and ar2 must not resurrect.
+    const doc = store.data.read();
+    assert.deepEqual(doc.data.customers, [{ id: 'c1', name: 'Keep', merged: true }]);
+    assert.deepEqual(doc.data.chatArchives, [{ id: 'ar1', customerId: 'c1' }]);
+  } finally {
+    store.close();
+  }
+  // 4. Inspect SQLite rows directly: legacy whole keys and deleted split rows must be physically absent, and WAL truncated.
+  const dbPath = path.join(dir, 'site-ghost.db');
+  const walPath = dbPath + '-wal';
+  if (fs.existsSync(walPath)) assert.equal(fs.statSync(walPath).size, 0, 'WAL should be truncated on close()');
+  const inspect = new DatabaseSync(dbPath, { readOnly: true });
+  try {
+    const keys = inspect.prepare('SELECT key FROM doc ORDER BY key').all().map(r => r.key);
+    assert.deepEqual(keys, ['chatArchives/ar1', 'customers/c1']);
+  } finally {
+    inspect.close();
+  }
+});

@@ -114,7 +114,7 @@ window.WA_START = () => {
   }
   function composerHTML(c) {
     const d=draft(c),online=account(c.account)?.state==='online',enabled=online&&(d.text.trim()||ui.attachment);
-    return '<div class="composer"><div id="translation-preview">'+previewHTML(c)+'</div><div class="composer-tools">'+aiLanguagePicker(c)+aiGuardHTML(c)+'<span class="composer-tools-sep" aria-hidden="true"></span>'+priceQuoteButton()+aiRewriteButton()+'<button type="button" class="composer-chip" data-action="quickAll" aria-label="选择快捷回复" title="快捷回复（输入框输入 / 也可快速触发）">'+icon('MessageSquareText')+'<span>快捷回复</span></button><span class="language-hint" data-state="'+esc(aiDraftBadge(c))+'"'+(aiDraftBadge(c)?'':' hidden')+'>'+esc(aiDraftBadge(c))+'</span><span class="composer-keys" title="'+esc(aiEnterHint(c))+'">'+esc(aiKeysShort(c))+'</span></div><div class="composer-input">'+openwaAttachButton()+'<textarea id="composer-text" rows="1" aria-label="消息内容" placeholder="输入消息，或输入 / 调出快捷回复…">'+esc(d.text)+'</textarea><button class="send-button" data-action="send" aria-label="发送消息"'+(!enabled?' disabled':'')+'>'+icon('Send')+'</button></div></div>';
+    return '<div class="composer"><div id="ai-lang-mismatch">'+aiLanguageMismatchHTML(c)+'</div><div id="translation-preview">'+previewHTML(c)+'</div><div class="composer-tools">'+aiLanguagePicker(c)+aiGuardHTML(c)+'<span class="composer-tools-sep" aria-hidden="true"></span>'+priceQuoteButton()+aiRewriteButton()+'<button type="button" class="composer-chip" data-action="quickAll" aria-label="选择快捷回复" title="快捷回复（输入框输入 / 也可快速触发）">'+icon('MessageSquareText')+'<span>快捷回复</span></button><span class="language-hint" data-state="'+esc(aiDraftBadge(c))+'"'+(aiDraftBadge(c)?'':' hidden')+'>'+esc(aiDraftBadge(c))+'</span><span class="composer-keys" title="'+esc(aiEnterHint(c))+'">'+esc(aiKeysShort(c))+'</span></div><div class="composer-input">'+openwaAttachButton()+'<textarea id="composer-text" rows="1" aria-label="消息内容" placeholder="输入消息，或输入 / 调出快捷回复…">'+esc(d.text)+'</textarea><button class="send-button" data-action="send" aria-label="发送消息"'+(!enabled?' disabled':'')+'>'+icon('Send')+'</button></div></div>';
   }
   function previewHTML(c){const d=draft(c);if(!d.translated&&!ui.attachment)return '';return (d.translated?'<div class="translation-preview"><small>发送前预览 · '+esc(aiCustomerLanguage(c))+'译文</small>'+esc(d.translated)+'</div>':'')+(ui.attachment?'<div class="translation-preview"><small>附件</small>'+esc(ui.attachment)+' <button class="link" data-action="removeAttachment">移除</button></div>':'')}
   function localTime(c){try{return new Intl.DateTimeFormat('zh-CN',{hour:'2-digit',minute:'2-digit',hour12:false,timeZone:c.timezone}).format(new Date())}catch(e){return '—'}}
@@ -1393,12 +1393,18 @@ window.WA_START = () => {
   const OPENWA_SCAN_POLL_MS = 10000, OPENWA_BUSY_POLL_MS = 2000, OPENWA_SCAN_LIMIT_MS = 180000, OPENWA_PAIR_ERROR_MAX = 5;
 
   async function openwaCall(method, path, body) {
+    const isFeed = path === 'status' || path === 'claim' || path.startsWith('events?');
     try {
       const response = await fetch('/api/wa/' + path, { method, headers: body ? { 'Content-Type': 'application/json' } : {}, body: body ? JSON.stringify(body) : undefined });
       let answer = {};
       try { answer = await response.json(); } catch (e) {}
+      if (isFeed) {
+        if (response.status === 200) openwaConnOk();
+        else if (response.status !== 401 && response.status !== 409) openwaConnFail();
+      }
       return { status: response.status, body: answer };
     } catch (e) {
+      if (isFeed) openwaConnFail();
       return { status: 0, body: {} };
     }
   }
@@ -1761,6 +1767,44 @@ window.WA_START = () => {
     openwaBeginPairing(a.state === 'pending' ? 'bind' : 'reconnect', a);
   }
 
+  const OPENWA_OFFLINE_MS = 15000;
+  const openwaConn = { downSince: 0, offline: false, timer: 0 };
+  function openwaConnOk() {
+    clearTimeout(openwaConn.timer);
+    openwaConn.timer = 0;
+    const was = openwaConn.offline;
+    openwaConn.downSince = 0;
+    openwaConn.offline = false;
+    if (was && ui.view === 'inbox') openwaRefresh();
+  }
+  function openwaConnFail() {
+    if (!openwaConn.downSince) openwaConn.downSince = Date.now();
+    if (openwaConn.offline) return;
+    const left = OPENWA_OFFLINE_MS - (Date.now() - openwaConn.downSince);
+    if (left <= 0) {
+      openwaConn.offline = true;
+      if (ui.view === 'inbox') openwaRefresh();
+    } else if (!openwaConn.timer) {
+      openwaConn.timer = setTimeout(() => {
+        openwaConn.timer = 0;
+        if (openwaConn.downSince && !openwaConn.offline && !window.WA_SITE?.halted?.()) {
+          openwaConn.offline = true;
+          if (ui.view === 'inbox') openwaRefresh();
+        }
+      }, left);
+    }
+  }
+  function openwaConnBannerHTML(c) {
+    if (openwaConn.offline || (openwaServer?.configured && !openwaServer.reachable)) {
+      return `<div class="openwa-conn-banner is-error" role="alert"><span>${icon('TriangleAlert')}与服务器的消息连接已中断，正在自动重连…</span><a class="fid-btn slim" href="#numbers" data-nav="numbers">前往号码管理</a></div>`;
+    }
+    if (!c) {
+      const dropped = myAccounts().find(a => a.state === 'reconnect' || a.state === 'missing');
+      if (dropped) return `<div class="openwa-conn-banner is-warn" role="alert"><span>${icon('TriangleAlert')}号码「${esc(dropped.name)}」已断开连接，请及时重连以免漏消息。</span><a class="fid-btn slim" href="#numbers" data-nav="numbers">去扫码重连</a></div>`;
+    }
+    return '';
+  }
+
   const openwaBaseChat = chatHTML;
   chatHTML = function(c) {
     const a = account(c.account);
@@ -1777,8 +1821,11 @@ window.WA_START = () => {
     if (a.state !== 'online') {
       chat = chat.replace(`${esc(a.name)} 待连接`, '发送已暂停')
         .replace('当前草稿会保留，连接后可继续处理。','草稿和聊天记录已保留。');
-      if (a.state === 'pending') chat = chat.replace('>重新连接</button>', '>扫码绑定</button>');
+      const label = a.state === 'pending' ? '扫码绑定' : '重新连接';
+      chat = chat.replace('>重新连接</button>', `>${label}</button><a class="fid-btn slim" href="#numbers" data-nav="numbers">前往号码管理</a>`);
     }
+    const connBanner = openwaConnBannerHTML(c);
+    if (connBanner) chat = chat.replace('<div class="messages"', () => connBanner + '<div class="messages"');
     // While a file is on its way the send button waits.
     if (openwaFiles.get(c.id)?.sending) chat = chat.replace('data-action="send" aria-label="发送消息">', 'data-action="send" aria-label="发送消息" disabled>');
     return chat;
@@ -1792,9 +1839,13 @@ window.WA_START = () => {
     const hasChat = scopedChats.length > 0;
     const replyCount = scopedChats.filter(lcAwaitingReply).length;
     const unreadChats = scopedChats.filter(c => c.unread > 0).length;
-    const filterPills = hasChat ? `<div class="fid-wa-filters" role="group" aria-label="会话筛选">${[['all', '全部', 0], ['reply', '待我回复', replyCount], ['unread', '未读', unreadChats], ['star', '星标', 0]].map(([id, label, count]) => `<button type="button" class="fid-wa-filter-chip${ui.conversationFilter === id ? ' active' : ''}" data-action="conversationFilter" data-id="${id}" aria-pressed="${ui.conversationFilter === id}">${label}${count ? `<b>${count}</b>` : ''}</button>`).join('')}${unreadChats ? `<button type="button" class="fid-wa-clear-unread" data-action="fidClearAllUnread" title="清空当前列表的本地未读红点（不影响手机端）">清未读</button>` : ''}</div>` : '';
+    const visibleUnread = filteredConversations().filter(c => c.unread > 0).length;
+    const isNarrowed = Boolean(ui.query.trim() || ui.conversationFilter !== 'all');
+    const clearLabel = `${isNarrowed ? '清当前未读' : '清未读'} (${visibleUnread})`;
+    const filterPills = hasChat ? `<div class="fid-wa-filters" role="group" aria-label="会话筛选">${[['all', '全部', 0], ['reply', '待我回复', replyCount], ['unread', '未读', unreadChats], ['star', '星标', 0]].map(([id, label, count]) => `<button type="button" class="fid-wa-filter-chip${ui.conversationFilter === id ? ' active' : ''}" data-action="conversationFilter" data-id="${id}" aria-pressed="${ui.conversationFilter === id}">${label}${count ? `<b>${count}</b>` : ''}</button>`).join('')}${visibleUnread ? `<button type="button" class="fid-wa-clear-unread" data-action="fidClearAllUnread" title="${isNarrowed ? '仅清空当前筛选可见会话的本地未读（不影响手机端）' : '清空当前账号下全部会话的本地未读（不影响手机端）'}">${clearLabel}</button>` : ''}</div>` : '';
     const blank = scope.length
       ? (hasChat ? '选择左侧的会话开始聊天' : '这个号码还没有会话') : '扫码绑定后开始聊天';
+    const blankBanner = !c ? openwaConnBannerHTML(null) : '';
     const rows = hasChat ? conversationRows() : (scope.length ? '<div class="fid-wa-empty">还没有会话</div>'
       : `<div class="fid-wa-empty">${fidButton('前往号码管理','fidWaTab','Smartphone','tint',fidActionID('numbers'))}</div>`);
     return `<section class="inbox-page fid-wa"><h1 class="sr-only">WhatsApp API 在线聊天</h1>
@@ -1809,7 +1860,7 @@ window.WA_START = () => {
           <div class="fid-wa-conversation-actions">${fidButton('新建会话','addCustomer','SquarePen','',scope.length?'':'disabled')}${fidButton('模板','quickAll','FileText','',scope.length?'':'disabled')}</div>
           ${!hasChat&&a&&a.state!=='online'?`<div class="openwa-empty-action">${fidButton(a.state==='reconnect'?'重新连接':'扫码绑定','connect','RefreshCw','tint',fidActionID(a.id))}</div>`:''}
         </div><div class="conversation-list" id="conversation-list">${rows}</div></section>
-        ${c?chatHTML(c):`<section class="chat-pane fid-chat-blank"><div>${icon('MessageCircle')}<span>${blank}</span><small>客户给你的号码发消息后，会话会显示在这里</small></div></section>`}
+        ${c?chatHTML(c):`<section class="chat-pane fid-chat-blank">${blankBanner}<div>${icon('MessageCircle')}<span>${blank}</span><small>客户给你的号码发消息后，会话会显示在这里</small></div></section>`}
         ${toolsRailHTML(c)}
       </div></section>`;
   };
@@ -2033,7 +2084,7 @@ window.WA_START = () => {
   function openwaNewCustomer(a, e) {
     const name = e.name || (e.phone ? '+' + e.phone : 'WhatsApp 客户'), nowIso = new Date().toISOString();
     const c = { id: nextId('c'), name, initials: initial(name), color: 'blue', phone: e.phone ? '+' + e.phone : '', waChat: e.chat,
-      country: a.country || '', city: '', timezone: '', language: '英语', owner: a.owner || ui.persona, account: a.id, tags: [], engagement: 'open',
+      country: a.country || '', city: '', timezone: '', language: '', owner: a.owner || ui.persona, account: a.id, tags: [], engagement: 'open',
       source: '未知来源', campaign: '', ad: '', unread: 0, star: false, last: '', preview: '', translation: '', followup: null, notes: '',
       contactRefs: [{ account: a.id, owner: a.owner || ui.persona }], createdAt: nowIso, updatedAt: nowIso, clientType: '新增线索-实时', reactivatedCount: 0 };
     // The engagement module notes the first message in the customer's history on the next render. Not for what
@@ -2046,7 +2097,7 @@ window.WA_START = () => {
 
   // Two records of one person on one number: one made by hand and known by its phone number, one made from a
   // message and known by the chat id WhatsApp uses (often a privacy id). The one made by hand stays: it takes
-  // over the conversation, the to-dos and the history of the other.
+  // over the conversation, orders, qualification, tier/status, language, persona, draft, to-dos and history losslessly.
   function openwaJoin(keep, drop) {
     const order = ['sending', 'unknown', 'failed', 'sent', 'delivered', 'read', 'played'];
     const list = data.messages[keep.id] ??= conversationMessages(keep);
@@ -2057,8 +2108,38 @@ window.WA_START = () => {
     }
     list.sort((x, y) => (x.at || 0) - (y.at || 0));
     const last = list.at(-1);
-    Object.assign(keep, { waChat: drop.waChat, unread: Math.max(Number(keep.unread) || 0, Number(drop.unread) || 0), star: keep.star || drop.star, pinned: keep.pinned || drop.pinned,
-      tags: [...new Set([...keep.tags, ...drop.tags])], notes: keep.notes || drop.notes, ...(last?.at ? { preview: last.text, translation: '', last: last.time, lastAt: last.at } : {}) });
+    // Merge orders without duplicates (by normalized order number, falling back to id).
+    const mergedOrders = [...(Array.isArray(keep.orders) ? keep.orders : [])];
+    const orderKeys = new Set(mergedOrders.map(o => String(o?.number || o?.id || '').trim().toLowerCase()).filter(Boolean));
+    for (const o of Array.isArray(drop.orders) ? drop.orders : []) {
+      const key = String(o?.number || o?.id || '').trim().toLowerCase();
+      if (!key || !orderKeys.has(key)) { mergedOrders.push(o); if (key) orderKeys.add(key); }
+    }
+    // Field-level non-empty merge for qualification.
+    const qual = { demand: '', volume: '', deliveryRegion: '', objection: '', commWindow: '' };
+    for (const k of Object.keys(qual)) qual[k] = String(keep.qualification?.[k] || '').trim() || String(drop.qualification?.[k] || '').trim();
+    const notes = keep.notes && drop.notes && keep.notes !== drop.notes ? `${keep.notes}\n${drop.notes}` : (keep.notes || drop.notes || '');
+    const ackAt = Math.max(Number(keep.ackAt) || 0, Number(drop.ackAt) || 0);
+    const keepClosed = keep.engagement === 'closed';
+    const inheritClosed = !keepClosed && drop.engagement === 'closed' && !data.tasks.some(t => t.customer === keep.id && !t.done);
+    Object.assign(keep, {
+      waChat: drop.waChat,
+      unread: Math.max(Number(keep.unread) || 0, Number(drop.unread) || 0),
+      star: keep.star || drop.star, pinned: keep.pinned || drop.pinned,
+      tags: [...new Set([...(keep.tags || []), ...(drop.tags || [])])],
+      notes,
+      tier: keep.tier || drop.tier || '',
+      customerStatus: keep.customerStatus || drop.customerStatus || '',
+      qualification: qual,
+      language: aiExplicitLanguage(keep) || aiExplicitLanguage(drop),
+      ...(mergedOrders.length ? { orders: mergedOrders } : {}),
+      ...(keep.aiPersona || drop.aiPersona ? { aiPersona: keep.aiPersona || drop.aiPersona } : {}),
+      ...(ackAt ? { ackAt } : {}),
+      ...(inheritClosed ? { engagement: 'closed', closedAt: drop.closedAt, closedReason: drop.closedReason } : {}),
+      ...(last?.at ? { preview: last.text, translation: '', last: last.time, lastAt: last.at } : {}),
+    });
+    if (!ui.drafts[keep.id]?.text && ui.drafts[drop.id]?.text) ui.drafts[keep.id] = ui.drafts[drop.id];
+    delete ui.drafts[drop.id];
     for (const t of data.tasks) if (t.customer === drop.id) t.customer = keep.id;
     for (const record of data.chatArchives || []) if (record.customerId === drop.id) record.customerId = keep.id;
     if (data.activities[drop.id]) data.activities[keep.id] = [...data.activities[drop.id], ...(data.activities[keep.id] || [])];
@@ -2296,36 +2377,47 @@ window.WA_START = () => {
       if (window.WA_SITE.halted()) return;
       if (answer.status === 409 && answer.body.error === 'taken-over') return window.WA_SITE.halt('已在其他页面打开', '这个子站刚刚在另一个页面或设备上打开，新消息改由那里接收。需要在本页继续时，请刷新页面。');
       if (answer.status === 401) return window.WA_SITE.halt('登录已失效', '请刷新页面后重新登录。');
-      if (answer.status !== 200) {
+      if (answer.status !== 200 || !Array.isArray(answer.body?.events)) {
+        openwaConnFail();
         failures += 1;
         await openwaWait(Math.min(30000, 1000 * 2 ** failures));
         continue;
       }
       failures = 0;
-      let applied = false;
-      for (const e of answer.body.events) applied = openwaApply(e) || applied;
-      if (openwaJoinTwins()) {
-        applied = true;
-        persist();
-      }
-      if (answer.body.last > (Number(data.waCursor) || 0)) {
-        data.waCursor = answer.body.last;
-        persist();
-      }
-      if (!caughtUp && !answer.body.events.length) {
-        caughtUp = true;
-        const now = await openwaCall('GET', 'status');
-        if (now.status === 200 && now.body.reachable) {
-          openwaServer = { configured: true, reachable: true };
-          for (const a of data.accounts) {
-            const link = now.body.accounts.find(x => x.account === a.id);
-            if (link ? openwaSetState(a, link) : a.linked && openwaSetState(a, { state: 'missing' })) applied = true;
-          }
-          if (applied) persist();
+      try {
+        let applied = false;
+        for (const e of answer.body.events) {
+          try { applied = openwaApply(e) || applied; } catch {}
         }
-        applied = true;
+        if (openwaJoinTwins()) {
+          applied = true;
+          persist();
+        }
+        if (answer.body.last > (Number(data.waCursor) || 0)) {
+          data.waCursor = answer.body.last;
+          persist();
+        }
+        if (!caughtUp && !answer.body.events.length) {
+          caughtUp = true;
+          const now = await openwaCall('GET', 'status');
+          if (now.status === 200) {
+            openwaServer = { configured: true, reachable: Boolean(now.body.reachable) };
+            if (now.body.reachable) {
+              for (const a of data.accounts) {
+                const link = now.body.accounts.find(x => x.account === a.id);
+                if (link ? openwaSetState(a, link) : a.linked && openwaSetState(a, { state: 'missing' })) applied = true;
+              }
+              if (applied) persist();
+            }
+          }
+          applied = true;
+        }
+        if (applied) openwaRefresh();
+      } catch {
+        openwaConnFail();
+        failures += 1;
+        await openwaWait(Math.min(30000, 1000 * 2 ** failures));
       }
-      if (applied) openwaRefresh();
     }
   }
 
@@ -3373,19 +3465,29 @@ window.WA_START = () => {
   // A green dot in every row of the list read as "this customer is online", which WhatsApp does not tell this
   // number. The dot is about the employee's number: it is drawn only when that number is not connected.
   const lcNumberDot = a => (a?.state === 'online' ? '' : `<span class="state-dot ${a?.state === 'pending' ? 'offline' : 'warning'}"></span>`);
-  // Whether this customer's latest message came from the customer and has not been replied to yet.
+  // Whether this customer's latest message came from the customer, has not been replied to, and was not acknowledged.
   function lcAwaitingReply(c) {
     if (!c || lcIsClosed(c)) return false;
     const list = data.messages[c.id];
-    if (Array.isArray(list)) return list.length > 0 && list.at(-1)?.side === 'in';
-    return Boolean(c.preview && c.preview !== '新建客户档案');
+    const ackAt = Number(c.ackAt) || 0;
+    if (Array.isArray(list)) {
+      const last = list.at(-1);
+      if (!last || last.side !== 'in') return false;
+      const at = Number(last.at || c.lastAt || 0);
+      if (ackAt > 0 && at > 0 && at <= ackAt) return false;
+      return true;
+    }
+    return Boolean(c.preview && c.preview !== '新建客户档案' && !(ackAt > 0 && Number(c.lastAt || 0) <= ackAt));
   }
   function lcWaitBadgeHTML(c) {
-    if (!lcAwaitingReply(c) || !c.lastAt) return '';
-    const mins = Math.max(0, Math.floor((Date.now() - c.lastAt) / 60000));
-    const label = mins < 1 ? '待回' : mins < 60 ? `等 ${mins}m` : mins < 1440 ? `等 ${Math.floor(mins / 60)}h` : `等 ${Math.floor(mins / 1440)}d`;
-    const tone = mins >= 240 ? 'is-urgent' : mins >= 30 ? 'is-warn' : '';
-    return `<span class="lc-wait-pill ${tone}" title="客户发来最后一条消息后已等待时间">${label}</span>`;
+    if (!lcAwaitingReply(c)) return '';
+    const last = (data.messages[c.id] || []).at(-1);
+    const isCall = last?.type === 'call';
+    const mins = c.lastAt ? Math.max(0, Math.floor((Date.now() - c.lastAt) / 60000)) : 0;
+    const wait = !c.lastAt ? '待回' : mins < 1 ? '待回' : mins < 60 ? `等 ${mins}m` : mins < 1440 ? `等 ${Math.floor(mins / 60)}h` : `等 ${Math.floor(mins / 1440)}d`;
+    const label = isCall ? (c.lastAt ? `未接来电 · ${wait}` : '未接来电') : wait;
+    const tone = isCall || mins >= 240 ? 'is-urgent' : mins >= 30 ? 'is-warn' : '';
+    return `<span class="lc-wait-pill ${tone}" title="${isCall ? '客户来电尚未回拨或回复' : '客户发来最后一条消息后已等待时间'}">${label}</span>`;
   }
   conversationRows = function() {
     return filteredConversations().map(c => {
@@ -3425,7 +3527,8 @@ window.WA_START = () => {
     menu.className = 'chat-menu';
     menu.setAttribute('role', 'menu');
     menu.setAttribute('aria-label', `${c.name}的会话`);
-    menu.innerHTML = `<button type="button" class="chat-menu-item" role="menuitem" data-pin-chat="${esc(c.id)}">${icon(c.pinned ? 'PinOff' : 'Pin')}${c.pinned ? '取消置顶' : '置顶'}</button>`;
+    menu.innerHTML = `<button type="button" class="chat-menu-item" role="menuitem" data-pin-chat="${esc(c.id)}">${icon(c.pinned ? 'PinOff' : 'Pin')}${c.pinned ? '取消置顶' : '置顶'}</button>`
+      + (lcAwaitingReply(c) ? `<button type="button" class="chat-menu-item" role="menuitem" data-ack-chat="${esc(c.id)}">${icon('Check')}标为无需回复</button>` : '');
     document.body.append(menu);
     paintIcons(menu);
     const box = menu.getBoundingClientRect();
@@ -3443,6 +3546,25 @@ window.WA_START = () => {
     render();
     toast(c.pinned ? `已置顶「${c.name}」。` : `已取消置顶「${c.name}」。`);
   }
+  function lcAckReply(id) {
+    const c = customer(id);
+    lcChatMenuClose();
+    if (!c || !myCustomers().includes(c) || !lcAwaitingReply(c)) return;
+    const prevAck = c.ackAt, prevUnread = c.unread;
+    const lastAt = Number((data.messages[c.id] || []).at(-1)?.at || c.lastAt || 0);
+    c.ackAt = Math.max(Date.now(), lastAt);
+    c.unread = 0;
+    persist();
+    render();
+    toast(`已将「${c.name}」移出待我回复（客户下次来信自动恢复）。`, () => {
+      if (prevAck) c.ackAt = prevAck;
+      else delete c.ackAt;
+      c.unread = prevUnread;
+      persist();
+      render();
+      toast('已撤销，恢复至待我回复。');
+    });
+  }
   document.addEventListener('contextmenu', event => {
     const row = event.target.closest?.('#conversation-list .conversation[data-id]'), c = row && customer(row.dataset.id);
     if (!c) return;
@@ -3454,6 +3576,8 @@ window.WA_START = () => {
   document.addEventListener('click', event => {
     const item = event.target.closest?.('[data-pin-chat]');
     if (item) return lcPinChat(item.dataset.pinChat);
+    const ack = event.target.closest?.('[data-ack-chat]');
+    if (ack) return lcAckReply(ack.dataset.ackChat);
     if (!event.target.closest?.('.chat-menu')) lcChatMenuClose();
   });
   // Escape closes the menu and gives the focus back to the chat; scrolling, resizing or leaving the page closes it.
@@ -3479,6 +3603,7 @@ window.WA_START = () => {
       ${lcGradeControls(c)}
       <span class="tag-row">${tagsHTML(c, 3)}</span>
       <div class="lc-chat-strip-right">
+        ${lcAwaitingReply(c) ? fidButton('无需回复', 'lcAckReply', 'Check', 'slim lc-ack-btn', fidActionID(c.id) + ' title="标为已处理并移出「待我回复」，客户下次来信自动恢复"') : ''}
         ${fidButton(h.closed ? '重新跟进' : '安排跟进', 'followup', 'CalendarPlus', h.closed ? 'slim blue' : 'slim tint', fidActionID(c.id) + ` title="${h.closed ? '重新跟进' : '安排跟进'}"`)}
         ${fidButton('设置标签', 'assignTags', 'Tags', 'slim', fidActionID(c.id) + ' title="设置标签"')}
         ${fidButton('移入聊天记录', 'fidArchiveOpen', 'Archive', 'slim', fidActionID(c.id) + ' title="移入聊天记录"')}
@@ -3601,7 +3726,7 @@ window.WA_START = () => {
       `${fidFormRow('客户称呼', `<input class="fid-input" style="width:100%" name="name" required maxlength="50" placeholder="客户姓名或备注称呼">`, '', true)}
        ${fidFormRow('WhatsApp号', `<input class="fid-input" style="width:100%" name="phone" required placeholder="含国家区号，如 +1 (512) 555-0192">`, '', true)}
        ${fidFormRow('归属接待号', `<select class="fid-select" style="width:100%" name="account">${accounts.map(a => option(a.id, a.name, accounts[0].id)).join('')}</select>`)}
-       ${fidFormRow('沟通语言', `<select class="fid-select" style="width:100%" name="language">${fidOption([...AI_CUSTOMER_LANGUAGES.map(language => [language, language]), ['none', '不翻译（发原文）']], '英语')}</select>`)}
+       ${fidFormRow('沟通语言', `<select class="fid-select" style="width:100%" name="language">${fidOption([['', '英语（默认）'], ...AI_CUSTOMER_LANGUAGES.map(language => [language, language]), ['none', '不翻译（发原文）']], '')}</select>`)}
        ${fidFormRow('国家地区', `<select class="fid-select" style="width:100%" name="country">${fidOption([['US', '美国'], ['PR', '波多黎各'], ['OTHER', '其他地区']], 'US')}</select>`)}
        ${fidFormRow('来源渠道', `<select class="fid-select" style="width:100%" name="source">${fidOption(['Facebook 广告', 'Instagram 广告', '客户转介绍', '网站咨询', '手动添加'], 'Facebook 广告')}</select>`)}
        ${fidFormRow('初步需求', `<input class="fid-input" style="width:100%" name="demand" placeholder="记录客户首句来意或咨询重点">`)}`,
@@ -3760,14 +3885,15 @@ window.WA_START = () => {
     followup: id => openFollowup(id),
     newTask: () => openFollowup(),
     addCustomer: openLifecycleCustomerForm,
+    lcAckReply: id => lcAckReply(id),
     fidClearAllUnread: () => {
-      const list = myCustomers().filter(c => (ui.account === 'all' || c.account === ui.account) && c.unread > 0);
+      const list = filteredConversations().filter(c => c.unread > 0);
       if (!list.length) return;
       const before = list.map(c => [c, c.unread]);
       for (const c of list) c.unread = 0;
       persist();
       render();
-      toast(`已清空 ${list.length} 个会话的本地未读（不影响手机 WhatsApp）。`, () => {
+      toast(`已清空 ${list.length} 个可见会话的本地未读（不影响手机 WhatsApp）。`, () => {
         for (const [c, n] of before) c.unread = n;
         persist();
         render();
@@ -4001,10 +4127,15 @@ window.WA_START = () => {
   const AI_CUSTOMER_LANGUAGES = ['英语', '西班牙语', '葡萄牙语', '法语', '德语', '意大利语', '荷兰语', '波兰语', '俄语', '土耳其语', '阿拉伯语', '印地语', '印尼语', '马来语', '越南语', '泰语', '菲律宾语', '日语', '韩语', '中文'];
   // A language name as the relay accepts it: letters of any script, spaces and a few separators.
   const AI_LANGUAGE_NAME = /^[\p{L}\p{M} ()·-]{1,40}$/u;
-  // Default customer language is English (owner decision 2026-11-28); agents can switch any chat to another
-  // language or to 'none' (send original text without translation). Legacy '' / '其他' map to the default.
+  // Default customer language is English at read time (owner decision 2026-11-28); unset chats keep language ''
+  // so merges never confuse a fallback with a human choice. Agents can switch any chat or pick 'none' (original).
   const AI_DEFAULT_LANGUAGE = '英语';
   const AI_NO_LANGUAGE = 'none';
+  const AI_LEGACY_OTHER = '其他';
+  function aiExplicitLanguage(c) {
+    const raw = String(c?.language || '').trim();
+    return raw && raw !== AI_LEGACY_OTHER ? raw : '';
+  }
   function aiCustomerLanguage(c) {
     if (!c || c.language === AI_NO_LANGUAGE) return '';
     return c.language && c.language !== '其他' ? c.language : AI_DEFAULT_LANGUAGE;
@@ -4033,6 +4164,12 @@ window.WA_START = () => {
   const aiDraftPending = new Map();
   const AI_USAGE_KEPT = 200;
   const AI_USAGE_SHOWN = 20;
+  const aiHalted = () => Boolean(window.WA_SITE?.halted?.());
+  function aiStopQueues() {
+    for (const [, waiting] of aiWaiting.splice(0)) aiAsked.delete(waiting.id);
+    aiVoiceQueue.length = 0;
+    if (aiVoiceTimer) { clearTimeout(aiVoiceTimer); aiVoiceTimer = 0; }
+  }
 
   // The translation settings dialog held the only switch for showing translations below incoming messages
   // and was removed on 2026-11-20. A translation a message carries is now always shown; whether new
@@ -4076,6 +4213,7 @@ window.WA_START = () => {
   // A capability that is switched off, and every capability while no model service is connected, is not run
   // and leaves no usage record.
   function aiRun(capabilityId, input, meta = {}) {
+    if (aiHalted()) { aiStopQueues(); return Promise.resolve({ ok: false, text: '', skipped: true }); }
     const settings = aiSettings();
     if (!settings.enabled[capabilityId] || !aiRuntime.provider) return Promise.resolve({ ok: false, text: '', skipped: true });
     const providerId = aiRuntime.provider;
@@ -4083,6 +4221,7 @@ window.WA_START = () => {
       .then(() => AI_PROVIDERS[providerId].run(capabilityId, input))
       .then(output => ({ text: String(output?.text || ''), kept: output?.cached === true, preview: String(output?.preview || '') }), () => ({ text: '', kept: false, preview: '' }))
       .then(({ text, kept, preview }) => {
+        if (aiHalted()) { aiStopQueues(); return { ok: false, text: '', skipped: true }; }
         const result = { ok: Boolean(text), text };
         // A translation the server had kept was not made again: it is no call to the model service.
         if (!kept) aiRecordUsage(capabilityId, providerId, input, result, meta);
@@ -4169,6 +4308,7 @@ window.WA_START = () => {
   // Puts messages of a customer in the line. `first` puts them in front of what waits already: the conversation
   // on screen comes before messages that arrive elsewhere.
   function aiTranslateSoon(c, messages, first = false) {
+    if (aiHalted()) return aiStopQueues();
     const settings = aiSettings();
     if (!settings.enabled['translate.inbound'] || !aiRuntime.provider || Date.now() < aiPausedUntil) return;
     const pairs = messages.filter(message => aiWantsTranslation(message, settings.readLanguage)).map(message => [c, message]);
@@ -4178,12 +4318,15 @@ window.WA_START = () => {
     aiTranslateNext();
   }
   function aiTranslateNext() {
+    if (aiHalted()) return aiStopQueues();
     while (aiOnTheWay < AI_TRANSLATE_AT_ONCE && aiWaiting.length) {
+      if (aiHalted()) return aiStopQueues();
       const [c, message] = aiWaiting.shift(), voice = aiVoiceText(message), text = voice || message.text, language = aiSettings().readLanguage;
       aiOnTheWay += 1;
       aiRun('translate.inbound', { text, to: language }, { customerId: c.id }).then(result => {
         aiOnTheWay -= 1;
         aiAsked.delete(message.id);
+        if (aiHalted()) return aiStopQueues();
         if (result.ok && !message.revoked && (voice ? aiVoiceText(message) === text : message.text === text)) {
           aiFailuresInARow = 0;
           message.translatedTo = language;
@@ -4309,6 +4452,7 @@ window.WA_START = () => {
   fillQuick = function(id) {
     const q = data.quickReplies.find(item => item.id === id), c = selectedCustomer();
     aiOldFillQuick(id);
+    aiResizeComposer();
     const filled = c && ui.drafts[c.id];
     if (!q || !filled || filled.source !== q.zh) return;
     filled.translated = '';
@@ -4366,10 +4510,11 @@ window.WA_START = () => {
   send = function() {
     const c = selectedCustomer(), box = $('#composer-text');
     const text = box ? box.value.trim() : '';
-    if (!c || !text || account(c.account)?.state !== 'online' || !aiGuardActive(c)) return aiOldSend();
+    if (!c || !text || account(c.account)?.state !== 'online') return aiOldSend();
+    if (aiDraftPending.has(c.id)) return toast(aiDraftPending.get(c.id).rewrite ? '正在改写，请稍候。' : '正在翻译，请稍候。');
+    if (!aiGuardActive(c)) return aiOldSend();
     const d = draft(c);
     if ((d.translated && d.source === text) || aiGuardNeutral(text)) return aiOldSend();
-    if (aiDraftPending.has(c.id)) return toast('正在翻译，请稍候。');
     aiTranslateDraft(c, text);
   };
 
@@ -4729,18 +4874,59 @@ window.WA_START = () => {
   }
 
   // ---- the customer's language ----
-  // The choice in the toolbar of a conversation: defaults to English, switchable to any listed language, custom, or no translation.
+  // The choice in the toolbar of a conversation: defaults to English at read time, switchable to any language or no translation.
   function aiLanguagePicker(c) {
+    const explicit = aiExplicitLanguage(c);
     const current = aiCustomerLanguage(c);
     const listed = !current || AI_CUSTOMER_LANGUAGES.includes(current) ? AI_CUSTOMER_LANGUAGES : [current, ...AI_CUSTOMER_LANGUAGES];
-    return `<label class="ai-language-pick" title="客户语言（默认英语，可随时切换）">${icon('Languages')}<span class="sr-only">客户语言</span><select class="fid-select" data-ai-language="${esc(c.id)}" aria-label="客户语言">${listed.map(language => option(language, language, current)).join('')}${option(AI_NO_LANGUAGE, '不翻译（发原文）', current ? '' : AI_NO_LANGUAGE)}${option('__other', '其他语言…', '')}</select></label>${aiShortcutGear()}`;
+    const defaultOpt = !explicit ? option('', '英语（默认）', '') : '';
+    const opts = listed.map(language => option(language, language, explicit ? current : '')).join('');
+    return `<label class="ai-language-pick" title="客户语言（默认英语，可随时切换）">${icon('Languages')}<span class="sr-only">客户语言</span><select class="fid-select" data-ai-language="${esc(c.id)}" aria-label="客户语言">${defaultOpt}${opts}${option(AI_NO_LANGUAGE, '不翻译（发原文）', current ? '' : AI_NO_LANGUAGE)}${option('__other', '其他语言…', '')}</select></label>${aiShortcutGear()}`;
   }
-  // Sets the customer's language ('none' for explicit opt-out). A translation made for another language no longer
-  // fits the draft, so the draft goes back to what was typed.
+  // Lightweight non-blocking mismatch hint for chats still on unlocked default English when the customer writes in
+  // Chinese or another clear non-English language. Clicking either button locks the chat's language and dismisses it.
+  const AI_SPANISH_WORDS = /\b(hola|gracias|buenos|buenas|saludos|disculpa|quiero|necesito|cuanto|cuánto|precio|envio|envío|pueden|puede|por\s+favor|nevera|tengo|estoy|tambien|también|donde|dónde|como|cómo|querida|querido|feliz|navidad|están|estan|para|pero|siempre|cuando)\b/gi;
+  const AI_PORTUGUESE_WORDS = /\b(olá|ola|obrigado|obrigada|você|voce|preço|bom\s+dia|boa\s+tarde|tudo\s+bem|quanto\s+custa|preciso|entrega)\b/gi;
+  const AI_FRENCH_WORDS = /\b(bonjour|bonsoir|merci|combien|livraison|voudrais|besoin|pouvez|tarif|commande|salut|aujourd'hui|ça)\b/gi;
+  const AI_GERMAN_WORDS = /\b(guten\s+tag|hallo|danke|bitte|wie\s+viel|können|möchte|lieferung|bestellung|versand)\b/gi;
+  function aiDetectMismatch(c) {
+    if (!c || aiExplicitLanguage(c)) return null;
+    const list = (data.messages[c.id] || []).slice(-12).reverse();
+    let snippet = '';
+    for (const m of list) {
+      if (m.side !== 'in' || m.revoked) continue;
+      const raw = aiVoiceText(m) || String(m.text || '').trim();
+      if (!raw || raw === openwaMediaText[m.type] || raw === '[消息]' || aiGuardNeutral(raw)) continue;
+      snippet = raw;
+      break;
+    }
+    if (!snippet) return null;
+    const count = rx => (snippet.match(rx) || []).length;
+    const distinct = rx => new Set((snippet.match(rx) || []).map(w => w.toLowerCase())).size;
+    if (count(/[\u3040-\u30FF]/g) >= 2) return { label: '疑似日语消息', target: '日语', action: '切为日语' };
+    if (count(/[\uAC00-\uD7AF]/g) >= 2) return { label: '疑似韩语消息', target: '韩语', action: '切为韩语' };
+    if (count(/[\u4E00-\u9FFF]/g) >= 2) return { label: '对方发的是中文', target: AI_NO_LANGUAGE, action: '切为发原文' };
+    if (count(/[\u0400-\u04FF]/g) >= 3) return { label: '疑似俄语消息', target: '俄语', action: '切为俄语' };
+    if (count(/[\u0600-\u06FF]/g) >= 3) return { label: '疑似阿拉伯语消息', target: '阿拉伯语', action: '切为阿拉伯语' };
+    const ptHits = distinct(AI_PORTUGUESE_WORDS);
+    if (/[ãõÃÕ]/.test(snippet) || (/[çÇ]/.test(snippet) && ptHits >= 1) || ptHits >= 2) return { label: '疑似葡萄牙语消息', target: '葡萄牙语', action: '切为葡萄牙语' };
+    const esHits = distinct(AI_SPANISH_WORDS);
+    if (/[¿¡ñÑ]/.test(snippet) || (/[áéíóúüÁÉÍÓÚÜ]/.test(snippet) && esHits >= 1) || esHits >= 2) return { label: '疑似西班牙语消息', target: '西班牙语', action: '切为西班牙语' };
+    if (distinct(AI_FRENCH_WORDS) >= 2) return { label: '疑似法语消息', target: '法语', action: '切为法语' };
+    if (/ß/.test(snippet) || distinct(AI_GERMAN_WORDS) >= 2) return { label: '疑似德语消息', target: '德语', action: '切为德语' };
+    return null;
+  }
+  function aiLanguageMismatchHTML(c) {
+    const hit = aiDetectMismatch(c);
+    if (!hit) return '';
+    return `<div class="ai-lang-mismatch" role="status"><span>${icon('Languages')}${esc(hit.label)}，当前默认按英语回复</span><button type="button" class="ai-mismatch-btn is-primary" data-ai-lang-quick="${esc(hit.target)}" data-customer="${esc(c.id)}">${esc(hit.action)}</button><button type="button" class="ai-mismatch-btn" data-ai-lang-quick="${AI_DEFAULT_LANGUAGE}" data-customer="${esc(c.id)}">保持英语</button></div>`;
+  }
+  // Sets the customer's language ('none' for explicit opt-out, '' for read-time default). A translation made for another
+  // language no longer fits the draft, so the draft goes back to what was typed.
   function aiSetLanguage(c, language) {
-    const next = !language || language === AI_NO_LANGUAGE ? AI_NO_LANGUAGE : language;
-    const effective = next === AI_NO_LANGUAGE ? '' : next;
-    if (aiCustomerLanguage(c) === effective && c.language === next) return;
+    const next = language === AI_NO_LANGUAGE ? AI_NO_LANGUAGE : String(language || '').trim();
+    const effective = next === AI_NO_LANGUAGE ? '' : (next || AI_DEFAULT_LANGUAGE);
+    if (c.language === next && aiCustomerLanguage(c) === effective) return;
     c.language = next;
     const d = ui.drafts[c.id];
     if (d) {
@@ -4749,10 +4935,10 @@ window.WA_START = () => {
       delete d.meaning;
     }
     aiDraftPending.delete(c.id);
-    lcLog(c.id, 'profile', effective ? `客户语言设为${effective}` : '客户语言设为不翻译（发原文）');
+    lcLog(c.id, 'profile', next === AI_NO_LANGUAGE ? '客户语言设为不翻译（发原文）' : `客户语言设为${effective}`);
     persist();
     render();
-    toast(effective ? `客户语言已设为${effective}，回复会先译为${effective}。` : '已设为不翻译，回复将按原文直接发送。');
+    toast(next === AI_NO_LANGUAGE ? '已设为不翻译，回复将按原文直接发送。' : `客户语言已设为${effective}，回复会先译为${effective}。`);
   }
   fidForms['ai-language-form'] = (f, v) => {
     const c = customer(v('customer')), language = v('language').replace(/\s+/g, ' ').trim();
@@ -4804,20 +4990,19 @@ window.WA_START = () => {
     toast(`${capability.name}已${on ? '启用' : '停用'}。`);
   });
 
-  // ---- voice notes into text (auto-transcribe latest voice notes on open + manual click) ----
-  // Messages whose words are being asked for right now, failed ids not auto-retried, and sequential auto-queue.
+  // ---- voice notes into text (auto-transcribe latest incoming voice notes after 600ms dwell + manual click) ----
   const AI_VOICE_AUTO_LIMIT = 5;
+  const AI_VOICE_DWELL_MS = 600;
   const aiTranscribing = new Set();
   const aiVoiceFailed = new Set();
   const aiVoiceQueue = [];
-  let aiVoiceBusy = false;
-  // Under a voice note or sound file: its words once they are known, otherwise a button that asks for them.
-  // c is the customer, or a record of the chat archive, which only shows words that were known when it was made.
+  let aiVoiceBusy = false, aiVoiceTimer = 0, aiVoiceChat = '', aiVoiceDwelt = '';
+  // Under a voice note or sound file: its words once they are known, otherwise inline busy/failed/retry status.
   function aiTranscriptHTML(c, m) {
     if (m.transcript) return `<div class="message-translation ai-transcript"><span class="translation-label">${icon('FileText')}转写</span><div>${esc(m.transcript)}</div></div>`;
     if (!c.waChat || !aiSettings().enabled['voice.transcribe'] || !aiRuntime.provider || !aiRuntime.status?.voice?.configured) return '';
-    const busy = aiTranscribing.has(m.id);
-    return `<button type="button" class="fid-link ai-transcribe" data-ai-transcribe="${esc(m.id)}" ${busy ? 'disabled' : ''}>${icon('FileText')}${busy ? '正在转文字…' : '转文字'}</button>`;
+    const busy = aiTranscribing.has(m.id), failed = aiVoiceFailed.has(m.id);
+    return `<button type="button" class="fid-link ai-transcribe${failed ? ' is-failed' : ''}" data-ai-transcribe="${esc(m.id)}" ${busy ? 'disabled' : ''}>${icon('FileText')}${busy ? '语音转写中…' : failed ? '未转出 · 点击重试' : '转文字'}</button>`;
   }
   // Draws the open conversation again when it is this customer's.
   function aiRedraw(c) {
@@ -4828,6 +5013,8 @@ window.WA_START = () => {
       box.innerHTML = messagesHTML(c);
     });
     paintIcons(box);
+    const mismatch = $('#ai-lang-mismatch');
+    if (mismatch) { mismatch.innerHTML = aiLanguageMismatchHTML(c); paintIcons(mismatch); }
     // At its end the conversation stays at its end: scrolled there now and noted as the page's own move (plan 071),
     // so that a picture that takes its height a moment later keeps it there instead of reading as someone scrolling
     // away. Further up, what is being read stays where it is while translations come in above it.
@@ -4837,11 +5024,13 @@ window.WA_START = () => {
   // Turns one voice note into text and keeps the text on the message. Incoming voice transcripts are translated
   // into the reading language right away.
   function aiTranscribeMessage(c, message, { silent = false } = {}) {
+    if (aiHalted()) { aiStopQueues(); return Promise.resolve(false); }
     if (!c || !message || !message.wa || !c.waChat || message.revoked || aiTranscribing.has(message.id)) return Promise.resolve(false);
     aiTranscribing.add(message.id);
     aiRedraw(c);
     return aiRun('voice.transcribe', { account: c.account, chat: c.waChat, id: message.wa }, { customerId: c.id }).then(result => {
       aiTranscribing.delete(message.id);
+      if (aiHalted()) { aiStopQueues(); return false; }
       if (result.ok && !message.revoked) {
         aiVoiceFailed.delete(message.id);
         message.transcript = result.text;
@@ -4854,7 +5043,7 @@ window.WA_START = () => {
       if (!result.ok || message.revoked || message.side !== 'in') return result.ok;
       const readLang = aiSettings().readLanguage;
       return aiRun('translate.inbound', { text: result.text, to: aiSettings().readLanguage }, { customerId: c.id }).then(translated => {
-        if (!translated.ok || message.revoked) return true;
+        if (aiHalted() || !translated.ok || message.revoked) return true;
         message.translatedTo = readLang;
         if (translated.text.trim() !== result.text.trim()) message.translated = translated.text;
         persist();
@@ -4870,21 +5059,49 @@ window.WA_START = () => {
     aiTranscribeMessage(c, message, { silent: false });
   }
   function aiVoicePump() {
+    if (aiHalted()) return aiStopQueues();
     if (aiVoiceBusy || !aiVoiceQueue.length) return;
     const [c, message] = aiVoiceQueue.shift();
     if (!message || message.transcript || message.revoked || aiTranscribing.has(message.id) || aiVoiceFailed.has(message.id)) return aiVoicePump();
     aiVoiceBusy = true;
     aiTranscribeMessage(c, message, { silent: true }).finally(() => {
       aiVoiceBusy = false;
-      aiVoicePump();
+      if (!aiHalted()) aiVoicePump();
     });
   }
-  function aiAutoTranscribeConversation(c) {
-    if (!c?.waChat || !aiSettings().enabled['voice.transcribe'] || !aiRuntime.provider || !aiRuntime.status?.voice?.configured) return;
+  function aiEnqueueVoice(c) {
+    if (aiHalted() || !c?.waChat || !aiSettings().enabled['voice.transcribe'] || !aiRuntime.provider || !aiRuntime.status?.voice?.configured) return;
     const queued = new Set(aiVoiceQueue.map(([, m]) => m.id));
-    const list = (data.messages[c.id] || []).filter(m => (m.type === 'voice' || m.type === 'audio') && m.wa && !m.transcript && !m.revoked && !aiTranscribing.has(m.id) && !aiVoiceFailed.has(m.id) && !queued.has(m.id));
+    // Auto-transcribe incoming customer voice notes only; outgoing voice keeps manual click.
+    const list = (data.messages[c.id] || []).filter(m => (m.type === 'voice' || m.type === 'audio') && m.side === 'in' && m.wa && !m.transcript && !m.revoked && !aiTranscribing.has(m.id) && !aiVoiceFailed.has(m.id) && !queued.has(m.id));
     for (const m of list.slice(-AI_VOICE_AUTO_LIMIT).reverse()) aiVoiceQueue.push([c, m]);
     aiVoicePump();
+  }
+  function aiAutoTranscribeConversation(c) {
+    if (aiHalted()) return aiStopQueues();
+    if (!c?.waChat || !aiSettings().enabled['voice.transcribe'] || !aiRuntime.provider || !aiRuntime.status?.voice?.configured) return;
+    if (c.id !== aiVoiceChat) {
+      for (let i = aiVoiceQueue.length - 1; i >= 0; i--) if (aiVoiceQueue[i][0].id !== c.id) aiVoiceQueue.splice(i, 1);
+      clearTimeout(aiVoiceTimer);
+      aiVoiceChat = c.id;
+      aiVoiceDwelt = '';
+      aiVoiceTimer = setTimeout(() => {
+        aiVoiceTimer = 0;
+        if (aiHalted() || ui.view !== 'inbox' || $('#messages')?.dataset.customer !== c.id) return;
+        aiVoiceDwelt = c.id;
+        aiEnqueueVoice(c);
+      }, AI_VOICE_DWELL_MS);
+    } else if (aiVoiceDwelt === c.id) {
+      aiEnqueueVoice(c);
+    }
+  }
+  // Auto-grows the message textarea between 36px and 140px as multi-line quotes or quick replies are typed/inserted.
+  function aiResizeComposer(box = $('#composer-text')) {
+    if (!box) return;
+    box.style.height = 'auto';
+    const next = Math.min(140, Math.max(36, box.scrollHeight));
+    box.style.height = next + 'px';
+    box.style.overflowY = box.scrollHeight > 140 ? 'auto' : 'hidden';
   }
 
   // ---- quick replies: CRUD, opt-in starter templates, and inline "/" trigger ----
@@ -4996,7 +5213,7 @@ window.WA_START = () => {
   });
 
   document.addEventListener('input', event => {
-    if (event.target.id === 'composer-text') aiSlashUpdate();
+    if (event.target.id === 'composer-text') { aiResizeComposer(event.target); aiSlashUpdate(); }
     if (event.target.id === 'ai-quick-search') {
       const q = event.target.value.trim().toLowerCase();
       const list = aiVisibleQuick().filter(item => !q || `${item.title} ${item.scope || ''} ${item.zh || ''}`.toLowerCase().includes(q));
@@ -5037,6 +5254,11 @@ window.WA_START = () => {
     if (event.target.closest?.('[data-ai-guard]')) aiSetGuard(!aiGuardOn());
     if (event.target.closest?.('[data-ai-shortcut]')) aiShortcutOpen();
     if (event.target.closest?.('[data-ai-rewrite]')) aiRewriteOpen();
+    const langQuick = event.target.closest?.('[data-ai-lang-quick]');
+    if (langQuick) {
+      const c = customer(langQuick.dataset.customer);
+      if (c) aiSetLanguage(c, langQuick.dataset.aiLangQuick);
+    }
     const chip = event.target.closest?.('[data-ai-rewrite-chip]');
     if (chip) {
       const input = $('#ai-rewrite-instruction');
@@ -5062,6 +5284,8 @@ window.WA_START = () => {
   const aiDraw = render;
   render = function() {
     aiDraw();
+    if (ui.view === 'inbox') aiResizeComposer();
+    if (aiHalted()) return aiStopQueues();
     const box = $('#messages'), c = ui.view === 'inbox' && box ? customer(box.dataset.customer) : null;
     if (c) aiTranslateConversation(c);
     if (c) aiAutoTranscribeConversation(c);
