@@ -593,7 +593,7 @@ dialog>#toast,dialog>#toast.show{transform:none}
 .fid-tag-table col:nth-child(4),.fid-tag-table col:nth-child(5) { width:17%; }
 .fid-tag-table .tag { max-width:100%; white-space:normal; overflow-wrap:anywhere; }
 
-.fid-customer-filter { padding:var(--fid-px-18) var(--fid-px-20) var(--fid-px-12); }
+.fid-customer-filter { padding:var(--fid-px-18) var(--fid-px-20) var(--fid-px-16); }
 .fid-customer-platform { display:flex; align-items:center; gap:var(--fid-px-12); height:var(--fid-px-26); margin-bottom:var(--fid-px-10); }
 .fid-customer-platform .fid-platform { min-height:var(--fid-px-26); color:var(--color-surface); background:var(--fid-gradient); border:0; font-weight:400; }
 .fid-customer-filter .fid-input,.fid-customer-filter .fid-select,.fid-customer-filter .fid-btn { height:var(--fid-px-36); border-radius:var(--fid-px-8); }
@@ -3654,8 +3654,8 @@ dialog#wa-lightbox.wa-lightbox::backdrop { background:rgba(11,20,26,.88); backdr
 }
 .lc-customer-facets {
   display: grid;
-  gap: var(--fid-px-8);
-  margin: 0 0 var(--fid-px-12);
+  gap: var(--fid-px-10);
+  margin: var(--fid-px-14) 0;
 }
 .lc-facet-label {
   align-self: center;
