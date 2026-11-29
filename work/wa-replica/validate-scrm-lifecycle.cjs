@@ -329,17 +329,33 @@ assert(appJs.includes("${t('刷新视图', 'refreshUI', 'RefreshCw')}\n    </asi
 const emojiFontDir = path.join(__dirname, 'fonts');
 const emojiParts = Array.from({ length: 11 }, (_, n) => `noto-color-emoji-v50-${n}.woff2`);
 const emojiFiles = [...emojiParts, 'noto-color-emoji-OFL.txt'].sort();
-assert.deepEqual(fs.readdirSync(emojiFontDir).sort(), emojiFiles, 'work/wa-replica/fonts must hold the eleven parts of the emoji font and its licence');
-assert.deepEqual(fs.readdirSync(path.join(out, 'fonts')).sort(), emojiFiles, 'the built fonts folder must hold the same files');
-for (const file of emojiFiles) assert(fs.readFileSync(path.join(out, 'fonts', file)).equals(fs.readFileSync(path.join(emojiFontDir, file))), `fonts/${file} must be the built copy`);
+// The text in HarmonyOS Sans SC (plan 081): Huawei's own files, unmodified as their licence asks — the bytes of
+// HarmonyOS-Sans.zip from developer.huawei.com — with the licence beside them and the notice on the sign-in screen.
+const textFont = {
+  'HarmonyOS_Sans_SC_Regular.ttf': '297b088424be212207df2ce8b98e335468b782aa6b96832af0b8b773d711e2b1',
+  'HarmonyOS_Sans_SC_Bold.ttf': '43a424b85e47fb53a17b3b32026a71801f86f8e022ca6798d186b47d39fa5f01',
+  'HarmonyOS-Sans-LICENSE.txt': 'b2ffec0e6269ee41c3b5fc0345ab37600b46d66ebea6c9c58ff37f517bdfa164',
+};
+const fontFiles = [...emojiFiles, ...Object.keys(textFont)].sort();
+assert.deepEqual(fs.readdirSync(emojiFontDir).sort(), fontFiles, 'work/wa-replica/fonts must hold the eleven parts of the emoji font, the text font and their licences');
+assert.deepEqual(fs.readdirSync(path.join(out, 'fonts')).sort(), fontFiles, 'the built fonts folder must hold the same files');
+for (const [file, hash] of Object.entries(textFont)) assert.equal(crypto.createHash('sha256').update(fs.readFileSync(path.join(emojiFontDir, file))).digest('hex'), hash, `fonts/${file} must be Huawei's file, unmodified`);
+for (const file of fontFiles) assert(fs.readFileSync(path.join(out, 'fonts', file)).equals(fs.readFileSync(path.join(emojiFontDir, file))), `fonts/${file} must be the built copy`);
 assert(read(path.join(emojiFontDir, 'noto-color-emoji-OFL.txt')).includes('SIL Open Font License, Version 1.1'), 'the licence of the emoji font must be shipped');
 const builtCss = read(path.join(out, 'app.css'));
 for (const file of emojiParts) assert(builtCss.includes(`src:url("fonts/${file}") format("woff2") tech(color-COLRv1); unicode-range:U+`), `app.css must name ${file}`);
 assert.equal((builtCss.match(/font-family:"SCRM Emoji"/g) || []).length, 11, 'app.css must have the eleven parts of the emoji font');
-assert(builtCss.includes('font-family:system-ui,-apple-system,"Segoe UI","Microsoft YaHei","SCRM Emoji",sans-serif;'), 'the emoji font must come after the fonts of the text');
-for (const required of ["'.woff2': 'font/woff2',", "'Cache-Control': pathname.startsWith('/fonts/') && pathname.endsWith('.woff2') ? 'public, max-age=31536000, immutable' : 'no-cache',"]) {
+for (const [weight, file] of [[400, 'HarmonyOS_Sans_SC_Regular.ttf'], [700, 'HarmonyOS_Sans_SC_Bold.ttf']]) {
+  assert(builtCss.includes(`@font-face { font-family:"HarmonyOS Sans SC"; font-style:normal; font-weight:${weight}; font-display:swap; src:url("fonts/${file}") format("truetype"); }`), `app.css must name ${file}`);
+}
+assert(builtCss.includes('font-family:"HarmonyOS Sans SC",system-ui,-apple-system,"Segoe UI","Microsoft YaHei","SCRM Emoji",sans-serif;'), 'the text font must come first, the emoji font after the fonts of the text');
+for (const page of [path.join(__dirname, 'fidelity-index.html'), path.join(out, 'index.html')]) {
+  assert(read(page).includes('<p class="fid-sign-in-font">本系统使用 HarmonyOS Sans 字体</p>'), 'the sign-in screen must say that HarmonyOS Sans is used, as its licence asks');
+}
+for (const required of ["'.woff2': 'font/woff2',", "'.ttf': 'font/ttf',", "'Cache-Control': pathname.startsWith('/fonts/') && /\\.(woff2|ttf)$/.test(pathname) ? 'public, max-age=31536000, immutable' : 'no-cache',"]) {
   assert(read(path.join(__dirname, 'serve.cjs')).includes(required), `serve.cjs is missing ${required}`);
 }
+assert(read(path.join(__dirname, '../../deploy/gateway.conf')).includes('gzip_types text/css application/javascript application/json text/plain font/ttf;'), 'the gateway must compress the TrueType text font');
 // A page whose saving goes wrong keeps trying and says so (plan 067): every save has a time limit, a guard catches
 // whatever goes wrong in the save, a save counts only with the new version in the answer, and the server's log is
 // told once for each kind of trouble — with the first plain words of the error, never data.
@@ -396,7 +412,7 @@ assert(!/log_format[^;]*\$(request|request_uri|args|query_string)\b/.test(deploy
 // A lighter page (plan 069): the gateway compresses what goes out as text, also through a proxy or a VPN; the server
 // lets the browser keep the page's files and answers an empty 304, by a tag of their content, when they did not
 // change — a weak tag from a compressing gateway counts the same.
-for (const required of ['gzip on;', 'gzip_proxied any;', 'gzip_vary on;', 'gzip_types text/css application/javascript application/json text/plain;']) {
+for (const required of ['gzip on;', 'gzip_proxied any;', 'gzip_vary on;', 'gzip_types text/css application/javascript application/json text/plain font/ttf;']) {
   assert(deploy('gateway.conf').includes(required), `deploy/gateway.conf is missing ${required}`);
 }
 for (const required of ["const tag = '\"' + crypto.createHash('sha256').update(body).digest('base64url').slice(0, 32) + '\"';", "if (String(req.headers['if-none-match'] || '').split(',').some(asked => asked.trim().replace(/^W\\//, '') === tag)) {", 'res.writeHead(304, kept);']) {
