@@ -27,7 +27,7 @@ for (const level of ['log', 'error']) {
 }
 
 // ---- the stand-in for OpenWA ----
-const gw = { sessions: new Map(), hooks: new Map(), sends: [], files: [], reacts: [], pins: [], pinLimit: false, calls: [], sendMode: 'ok', replies: new Map(), chats: new Map(), history: new Map(), contacts: new Map(), media: new Map(), pictures: new Map() };
+const gw = { sessions: new Map(), hooks: new Map(), sends: [], files: [], reacts: [], pins: [], pinLimit: false, calls: [], sendMode: 'ok', replies: new Map(), chats: new Map(), history: new Map(), contacts: new Map(), registered: new Map(), media: new Map(), pictures: new Map() };
 const uuid = () => crypto.randomUUID();
 const gwSession = name => ({ id: uuid(), name, status: 'created', phone: null, pushName: null, connectedAt: null, lastActive: null, createdAt: new Date(clock).toISOString(), updatedAt: new Date(clock).toISOString(), lastError: null, restriction: null, engineLoaded: false });
 const publicHook = ({ secret, ...hook }) => hook;
@@ -113,6 +113,13 @@ const gateway = http.createServer((req, res) => {
       const picture = gw.pictures.get(decodeURIComponent(third));
       if (picture === 'unknown') return fail(503, 'Service Unavailable', 'The engine could not answer');
       return answer(200, { url: Buffer.isBuffer(picture) ? `http://127.0.0.1:${gwPort}/pictures/${third}` : picture || null });
+    }
+    if (action === 'contacts' && third === 'check' && fourth) {
+      if (!started) return fail(400, 'Bad Request', 'Session is not started. Call POST /sessions/:sessionId/start first.');
+      if (session.status !== 'ready') return fail(409, 'Conflict', 'Session is not connected. The WhatsApp client is not ready.');
+      const num = decodeURIComponent(fourth).replace(/\D/g, '');
+      const wid = gw.registered.get(num) ?? null;
+      return answer(200, { number: num, exists: wid !== null, whatsappId: wid });
     }
     if (action === 'contacts') return gw.contacts.has(decodeURIComponent(third)) ? answer(200, gw.contacts.get(decodeURIComponent(third))) : fail(404, 'Not Found', 'Contact not found');
     if (action === 'messages' && /^send-(text|image|video|audio|document)$/.test(third) && !fourth) {
@@ -1169,4 +1176,72 @@ test('CTWA adReferral metadata passes cleanly from webhook to feed with platform
   assert.equal(evs[0].adReferral?.sourceUrl, 'https://fb.me/demoAd1');
   assert.equal(evs[1].adReferral?.platform, 'instagram');
   assert.equal(evs[1].adReferral?.sourceUrl, undefined, 'javascript: URLs must be stripped');
+});
+
+test('POST /api/wa/check-number verifies registration, enriches profile, caches, throttles, and never logs phone digits', async () => {
+  const session = gwSessionOf('a1');
+  session.status = 'ready';
+  const okNum = '13039444124', okWid = `${okNum}@c.us`;
+  const missNum = '13035550199';
+  gw.registered.set(okNum, okWid);
+  gw.contacts.set(okWid, { id: okWid, pushName: 'Alex Rivera', isBusiness: true });
+  gw.calls.length = 0;
+  const logStart = logged.length;
+
+  // 1. Registered number returns exists=true, canonical whatsappId, nickname, business flag, safe avatar URL
+  const r1 = await post('/api/wa/check-number', { account: 'a1', number: '+1 (303) 944-4124' });
+  assert.equal(r1.status, 200);
+  assert.deepEqual(r1.json, {
+    ok: true,
+    exists: true,
+    whatsappId: okWid,
+    name: 'Alex Rivera',
+    isBusiness: true,
+    avatarUrl: `/api/wa/avatar?account=a1&chat=${encodeURIComponent(okWid)}`,
+    cached: false,
+  });
+
+  // 2. Second lookup hits cache without calling OpenWA again
+  const callsAfter1 = gw.calls.length;
+  const r1Cached = await post('/api/wa/check-number', { account: 'a1', number: '13039444124' });
+  assert.equal(r1Cached.status, 200);
+  assert.equal(r1Cached.json.cached, true);
+  assert.equal(r1Cached.json.whatsappId, okWid);
+  assert.equal(gw.calls.length, callsAfter1, 'cached lookup must not hit OpenWA');
+
+  // 3. Unregistered number returns exists=false
+  const r2 = await post('/api/wa/check-number', { account: 'a1', number: '+1 (303) 555-0199' });
+  assert.equal(r2.status, 200);
+  assert.deepEqual(r2.json, { ok: true, exists: false, whatsappId: null, name: '', isBusiness: false, avatarUrl: '', cached: false });
+
+  // 4. Invalid numbers and unknown accounts rejected
+  assert.equal((await post('/api/wa/check-number', { account: 'a1', number: '12345' })).status, 400);
+  assert.equal((await post('/api/wa/check-number', { account: 'a1', number: '1'.repeat(18) })).status, 400);
+  assert.equal((await post('/api/wa/check-number', { account: 'zz', number: okNum })).status, 404);
+
+  // 5. Disconnected session returns 409 not-connected
+  session.status = 'disconnected';
+  const rOff = await post('/api/wa/check-number', { account: 'a1', number: '14155550101' });
+  assert.deepEqual([rOff.status, rOff.json], [409, { error: 'not-connected' }]);
+  session.status = 'ready';
+
+  // 6. Logs never leak phone numbers or contact names
+  const newLogs = logged.slice(logStart).join('\n');
+  assert(newLogs.includes('wa check ok account=a1 exists=1'));
+  assert(newLogs.includes('wa check ok account=a1 exists=0'));
+  assert(!newLogs.includes(okNum), 'phone digits must never appear in logs');
+  assert(!newLogs.includes('Alex Rivera'), 'contact name must never appear in logs');
+
+  // 7. Rate limit protects session against bulk scraping (20 live queries/min)
+  clock += 61 * 1000;
+  for (let i = 0; i < 20; i++) {
+    const res = await post('/api/wa/check-number', { account: 'a1', number: `1500555${String(1000 + i)}` });
+    assert.equal(res.status, 200);
+  }
+  const limited = await post('/api/wa/check-number', { account: 'a1', number: '15005559999' });
+  assert.deepEqual([limited.status, limited.json], [429, { error: 'rate-limited' }]);
+  // Cached number still succeeds even while rate-limited
+  const stillCached = await post('/api/wa/check-number', { account: 'a1', number: okNum });
+  assert.equal(stillCached.status, 200);
+  assert.equal(stillCached.json.cached, true);
 });

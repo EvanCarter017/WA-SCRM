@@ -391,8 +391,8 @@
 .fidelity .fid-dialog .modal-footer .fid-btn { min-width:70px; }
 #fid-tag-form .fid-form-row:last-of-type { margin-bottom:0; }
 .fid-tag-group-label { display:flex; align-items:center; min-height:34px; overflow-wrap:anywhere; }
-.fid-form-row { display:grid; grid-template-columns:80px minmax(0,1fr); gap:12px; align-items:start; margin-bottom:18px; }
-.fid-form-row>label,.fid-form-row>.fid-form-label { line-height:34px; text-align:right; color:var(--fid-ink); font-size:14px; }
+.fid-form-row { display:grid; grid-template-columns:112px minmax(0,1fr); gap:12px; align-items:start; margin-bottom:18px; }
+.fid-form-row>label,.fid-form-row>.fid-form-label { line-height:34px; text-align:right; color:var(--fid-ink); font-size:14px; white-space:nowrap; }
 .fid-required { color:var(--color-danger); font-weight:400; margin-right:4px; }
 .fid-count-field { position:relative; min-width:0; display:block; }
 .fid-count-field>.fid-input { width:100%; padding-right:57px; }
@@ -1376,6 +1376,33 @@ dialog#wa-lightbox.wa-lightbox::backdrop { background:rgba(11,20,26,.88); backdr
 .wa-tz-r-phase.is-morning { background:#e0f2fe; color:#0369a1; }
 .wa-tz-r-phase.is-late { background:#f1f5f9; color:#475569; }
 .wa-tz-r-phase.is-night { background:#f1f5f9; color:#94a3b8; }
+.lc-phone-row { display:flex; align-items:center; gap:8px; min-width:0; }
+.lc-dial-select { width:128px; flex:none; }
+.lc-phone-input { flex:1; min-width:0; font-variant-numeric:tabular-nums; }
+.lc-wa-check-btn { height:34px; min-height:34px; padding:0 12px; flex:none; white-space:nowrap; }
+.lc-wa-check-btn .icon { width:14px; height:14px; }
+.lc-wa-check-result { margin-top:8px; }
+.lc-wa-check-result[hidden] { display:none; }
+.lc-wa-check-card { display:flex; align-items:center; gap:8px; padding:7px 10px; border-radius:8px; font-size:12.5px; line-height:1.4; border:1px solid #e2e8f0; background:#f8fafc; color:#334155; }
+.lc-wa-check-card>.icon { width:16px; height:16px; flex:none; }
+.lc-wa-check-card.is-ok { background:#f0fdf4; border-color:#bbf7d0; color:#166534; }
+.lc-wa-check-card.is-miss { background:#fef2f2; border-color:#fecaca; color:#b91c1c; }
+.lc-wa-check-card.is-warn { background:#fffbeb; border-color:#fde68a; color:#92400e; }
+.lc-wa-check-card.is-loading { background:#eff6ff; border-color:#bfdbfe; color:#1d4ed8; }
+.lc-wa-check-card.is-loading>.icon svg { animation:openwa-spin 1s linear infinite; }
+.lc-wa-check-avatar { width:28px; height:28px; border-radius:50%; object-fit:cover; flex:none; border:1px solid rgba(22,101,52,.18); }
+.lc-wa-check-body { min-width:0; flex:1; display:flex; flex-wrap:wrap; align-items:center; gap:3px 8px; }
+.lc-wa-check-title { font-weight:650; }
+.lc-wa-check-nick { color:#0f172a; font-weight:600; }
+.lc-wa-check-biz { display:inline-flex; align-items:center; padding:1px 6px; border-radius:999px; background:#dcfce7; color:#15803d; font-size:11px; font-weight:600; }
+.lc-wa-check-dup { color:#b45309; font-size:12px; }
+.lc-wa-check-use { margin-left:auto; flex:none; height:24px; padding:0 9px; border-radius:6px; border:1px solid #86efac; background:#ffffff; color:#15803d; font:inherit; font-size:12px; font-weight:600; cursor:pointer; white-space:nowrap; transition:background .12s ease; }
+.lc-wa-check-use:hover { background:#dcfce7; }
+@media(max-width:760px) {
+  .lc-phone-row { flex-wrap:wrap; }
+  .lc-dial-select { width:120px; }
+  .lc-wa-check-btn { width:100%; }
+}
 @media(max-width:1080px) {
   .wa-tz-clock { padding:0 8px; gap:5px; }
   .wa-tz-abbr { display:none; }

@@ -18,6 +18,7 @@
 //   POST /api/wa/hook                            deliveries from OpenWA, stored before they are acknowledged
 //   GET  /api/wa/media?account=<id>&chat=<chat>&id=<message>[&download=1]
 //                                                the picture, voice note, video or file of a message
+//   POST /api/wa/check-number { account, number } checks whether a phone number is registered on WhatsApp
 //   POST /api/wa/transcribe { account, chat, id }
 //                                                the words of a voice note or sound file, by the speech service
 // The link also catches up by itself: when a number comes online it fetches the number's chats with one person
@@ -81,6 +82,11 @@ const SEND_AS = { 'image/jpeg': 'image', 'image/png': 'image', 'video/mp4': 'vid
 // else at its start, or holds pictures in H.265, AV1 or VP9, would never finish loading in WhatsApp Web.
 const SEND_VIDEO_KINDS = ['isom', 'iso2', 'iso4', 'iso5', 'iso6', 'mp41', 'mp42', 'avc1', 'M4V ', 'mmp4'];
 const SEND_VIDEO_OTHER = ['hvc1', 'hev1', 'av01', 'vp09'];
+// Number registration check: cache answers briefly per account and cap live queries per minute to protect the WhatsApp session.
+const CHECK_CACHE_MS = 5 * 60 * 1000;
+const CHECK_CACHE_MAX = 200;
+const CHECK_WINDOW_MS = 60 * 1000;
+const CHECK_MAX_PER_MIN = 20;
 const SENT = Symbol('answered');
 const ACCOUNT = /^[A-Za-z0-9]{1,24}$/;
 const MESSAGE = /^[A-Za-z0-9_@.:-]{3,160}$/;
@@ -97,7 +103,7 @@ const RECEIPTS = ['sent', 'delivered', 'read', 'played', 'failed'];
 const RECEIPTS_BEFORE = ['delivered', 'read', 'played'];
 const STATUS = {
   'invalid-request': 400, 'send-refused': 400, 'not-signed-in': 401, 'bad-signature': 401, 'password-change-required': 403, 'forbidden': 403,
-  'read-only': 403, 'unknown-account': 404, 'media-unavailable': 404, 'not-connected': 409, 'not-audio': 415, 'no-speech': 422, 'transcription-failed': 502, 'request-conflict': 409, 'outcome-unknown': 409, 'taken-over': 409,
+  'read-only': 403, 'unknown-account': 404, 'media-unavailable': 404, 'not-connected': 409, 'not-audio': 415, 'no-speech': 422, 'rate-limited': 429, 'transcription-failed': 502, 'request-conflict': 409, 'outcome-unknown': 409, 'taken-over': 409,
   'too-long': 413, 'gateway-refused': 502, 'gateway-unreachable': 502, 'gateway-failed': 502, 'not-configured': 503,
 };
 const problem = (code, extra = {}) => Object.assign(new Error(code), { code, ...extra });
@@ -763,6 +769,7 @@ function create({ dir, siteId, site, now = () => Date.now(), sync = { every: SYN
       const removed = await ask(config, 'DELETE', `/api/sessions/${row.session}`);
       if (removed.status !== 204 && removed.status !== 404) throw problem('gateway-failed');
       store.removeAccount(row.id);
+      for (const k of checkCache.keys()) if (k.startsWith(row.id + ':')) checkCache.delete(k);
       console.log(`wa unlink ok account=${row.id}`);
       return { ok: true };
     },
@@ -936,6 +943,50 @@ function create({ dir, siteId, site, now = () => Date.now(), sync = { every: SYN
       syncAll().catch(() => {});
       return { ok: true, started: true };
     },
+    'POST /api/wa/check-number': async req => {
+      employee(req);
+      const config = settings();
+      const body = await readJson(req);
+      const account = typeof body.account === 'string' ? body.account : '';
+      const numDigits = typeof body.number === 'string' ? digits(body.number) : '';
+      if (!ACCOUNT.test(account) || numDigits.length < 7 || numDigits.length > 15) throw problem('invalid-request');
+      const row = store.account(account);
+      if (!row) throw problem('unknown-account');
+      const t = now(), cacheKey = `${row.id}:${numDigits}`, hit = checkCache.get(cacheKey);
+      if (hit && t - hit.at < CHECK_CACHE_MS) return { ...hit.result, cached: true };
+      while (checkTimestamps.length && t - checkTimestamps[0] >= CHECK_WINDOW_MS) checkTimestamps.shift();
+      if (checkTimestamps.length >= CHECK_MAX_PER_MIN) throw problem('rate-limited');
+      checkTimestamps.push(t);
+      const answer = await ask(config, 'GET', `/api/sessions/${row.session}/contacts/check/${numDigits}`);
+      if (answer.status === 409 || (answer.status === 400 && /not started|not connected|not ready/i.test(String(answer.body?.message || '')))) throw problem('not-connected');
+      if (answer.status === 400) throw problem('invalid-request');
+      if (answer.status !== 200) throw problem('gateway-failed');
+      const exists = Boolean(answer.body?.exists);
+      const whatsappId = exists && typeof answer.body?.whatsappId === 'string' && CHAT.test(answer.body.whatsappId)
+        ? answer.body.whatsappId : null;
+      let name = '', isBusiness = false;
+      if (exists && whatsappId) {
+        try {
+          const profile = await ask(config, 'GET', `/api/sessions/${row.session}/contacts/${encodeURIComponent(whatsappId)}`);
+          if (profile.status === 200 && profile.body && typeof profile.body === 'object') {
+            const raw = String(profile.body.pushName || profile.body.pushname || profile.body.verifiedName || profile.body.name || profile.body.shortName || '').trim();
+            if (raw && digits(raw) !== numDigits) name = raw.slice(0, 60);
+            isBusiness = Boolean(profile.body.isBusiness);
+          }
+        } catch {}
+      }
+      const avatarUrl = exists && whatsappId
+        ? `/api/wa/avatar?account=${encodeURIComponent(row.id)}&chat=${encodeURIComponent(whatsappId)}`
+        : '';
+      const result = { ok: true, exists, whatsappId, name, isBusiness, avatarUrl };
+      if (checkCache.size >= CHECK_CACHE_MAX) {
+        const oldest = checkCache.keys().next().value;
+        if (oldest !== undefined) checkCache.delete(oldest);
+      }
+      checkCache.set(cacheKey, { at: t, result });
+      console.log(`wa check ok account=${row.id} exists=${exists ? 1 : 0}`);
+      return { ...result, cached: false };
+    },
     'GET /api/wa/media': media,
     'GET /api/wa/avatar': avatar,
     'POST /api/wa/transcribe': transcribe,
@@ -1010,6 +1061,8 @@ function create({ dir, siteId, site, now = () => Date.now(), sync = { every: SYN
   // so that the number is not kept busy.
   const syncing = new Set();
   let lastManualSyncAt = 0;
+  const checkCache = new Map();
+  const checkTimestamps = [];
   async function syncAccount(account) {
     const config = loadConfig();
     const row = store.account(account);
