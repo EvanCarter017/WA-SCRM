@@ -616,21 +616,25 @@
     }, true);
   })();
 
-  // Global site-wide display & scheduling timezone controller (Beijing / US West / US East, auto DST).
+  // Global site-wide display & scheduling timezone controller (6 switchable regions, 3 quick shortcuts, UTC±N, auto DST).
   (function installTimezoneController() {
     const STORAGE_KEY = 'wa-scrm-tz';
-    const ZONES = [
-      { id: 'Asia/Shanghai', label: '北京时间', short: '北京' },
-      { id: 'America/Los_Angeles', label: '美西时间', short: '美西' },
-      { id: 'America/New_York', label: '美东时间', short: '美东' },
+    const ALL_ZONES = [
+      { id: 'Asia/Shanghai', label: '北京时间', short: '北京', fixed: true, home: true },
+      { id: 'America/Los_Angeles', label: '美西时间', short: '美西', fixed: false },
+      { id: 'America/Denver', label: '美山时间', short: '美山', fixed: false },
+      { id: 'America/Chicago', label: '美中时间', short: '美中', fixed: false },
+      { id: 'America/New_York', label: '美东时间', short: '美东', fixed: false },
+      { id: 'America/Puerto_Rico', label: '波多黎各时间', short: '波多黎各', fixed: true },
     ];
+    const QUICK_ZONES = [ALL_ZONES[0], ALL_ZONES[1], ALL_ZONES[4]];
     const WEEKDAYS = ['日', '一', '二', '三', '四', '五', '六'];
     const WEEKDAY_IDX = { Sun: 0, Mon: 1, Tue: 2, Wed: 3, Thu: 4, Fri: 5, Sat: 6 };
     const dtfCache = new Map();
-    const validZone = id => (ZONES.some(z => z.id === id) ? id : ZONES[0].id);
+    const validZone = id => (ALL_ZONES.some(z => z.id === id) ? id : ALL_ZONES[0].id);
 
-    let activeZone = ZONES[0].id;
-    try { activeZone = validZone(localStorage.getItem(STORAGE_KEY) || ZONES[0].id); } catch {}
+    let activeZone = ALL_ZONES[0].id;
+    try { activeZone = validZone(localStorage.getItem(STORAGE_KEY) || ALL_ZONES[0].id); } catch {}
 
     const getDtf = tz => {
       let fmt = dtfCache.get(tz);
@@ -679,12 +683,9 @@
       return utc;
     };
     const abbr = (ms = Date.now(), tz = activeZone) => {
-      if (tz === 'Asia/Shanghai') return 'UTC+8';
       const off = offset(ms, tz);
-      if (tz === 'America/Los_Angeles') return off === 420 ? 'PDT' : 'PST';
-      if (tz === 'America/New_York') return off === 240 ? 'EDT' : 'EST';
-      const sign = off <= 0 ? '+' : '-';
-      return 'UTC' + sign + String(Math.abs(off) / 60);
+      const hrs = -off / 60;
+      return hrs >= 0 ? `UTC+${hrs}` : `UTC-${Math.abs(hrs)}`;
     };
     const clock = (ms = Date.now(), tz = activeZone) => {
       const t = ms instanceof Date ? ms.getTime() : Number(ms);
@@ -723,31 +724,21 @@
       const p = parts(ms, tz);
       return `${p.year}年${p.month}月${p.day}日星期${WEEKDAYS[p.weekday]}`;
     };
-    const info = () => ZONES.find(z => z.id === activeZone) || ZONES[0];
-    const indexOf = () => Math.max(0, ZONES.findIndex(z => z.id === activeZone));
+    const info = () => ALL_ZONES.find(z => z.id === activeZone) || ALL_ZONES[0];
+    const quickIndex = () => QUICK_ZONES.findIndex(z => z.id === activeZone);
 
-    const BOARD_ZONES = [
-      { id: 'Asia/Shanghai', name: '北京', fixed: true, switchable: true, home: true },
-      { id: 'America/Los_Angeles', name: '美西', fixed: false, switchable: true },
-      { id: 'America/Denver', name: '美山', fixed: false, switchable: false },
-      { id: 'America/Chicago', name: '美中', fixed: false, switchable: false },
-      { id: 'America/New_York', name: '美东', fixed: false, switchable: true },
-      { id: 'America/Puerto_Rico', name: '波多黎各', fixed: true, switchable: false },
-    ];
     let popEl = null, popAnchor = null, popPinned = false, popTimer = 0, popHideTimer = 0;
 
     const formatFullTs = (ms, tz) => {
       const p = parts(ms, tz);
       return `${p.year}-${String(p.month).padStart(2, '0')}-${String(p.day).padStart(2, '0')} ${String(p.hour).padStart(2, '0')}:${String(p.minute).padStart(2, '0')}:${String(p.second).padStart(2, '0')}`;
     };
-    const metaOf = (ms, z) => {
-      const off = offset(ms, z.id);
-      const hrs = -off / 60;
-      const utc = hrs >= 0 ? `UTC+${hrs}` : `UTC-${Math.abs(hrs)}`;
-      if (z.fixed) return `${utc} · 全年恒定`;
+    const metaParts = (ms, z) => {
+      const utc = abbr(ms, z.id);
+      if (z.fixed) return [utc, '全年恒定'];
       const p = parts(ms, z.id);
       const winterOff = offset(Date.UTC(p.year, 0, 15, 12), z.id);
-      return `${utc} · ${off < winterOff ? '夏令时' : '冬令时'}`;
+      return [utc, offset(ms, z.id) < winterOff ? '夏令时' : '冬令时'];
     };
     const phaseOf = (z, hour) => {
       if (z.home) return ['国内作业时段', 'home'];
@@ -761,27 +752,29 @@
     function renderPop() {
       if (!popEl || popEl.hidden) return;
       const now = Date.now();
-      const rows = BOARD_ZONES.map(z => {
+      const rows = ALL_ZONES.map(z => {
         const p = parts(now, z.id);
         const [phaseText, phaseTone] = phaseOf(z, p.hour);
+        const [utc, dstLabel] = metaParts(now, z);
         const active = z.id === activeZone;
-        const tag = z.switchable ? 'button' : 'div';
-        const attrs = z.switchable ? `type="button" data-wa-tz="${z.id}" title="点击切换全站至${z.name}时间"` : '';
-        return `<${tag} class="wa-tz-row${active ? ' is-active' : ''}${z.switchable ? ' is-pickable' : ''}" ${attrs}>` +
-          `<span class="wa-tz-r-name">${active ? '<i class="wa-tz-dot" aria-hidden="true"></i>' : ''}${z.name}</span>` +
+        return `<button type="button" class="wa-tz-row is-pickable${active ? ' is-active' : ''}" data-wa-tz="${z.id}" title="点击切换全站至${z.label}（${utc}）">` +
+          `<span class="wa-tz-r-name"><i class="wa-tz-dot" aria-hidden="true"></i><span>${z.short}</span></span>` +
           `<span class="wa-tz-r-dt">${formatFullTs(now, z.id)}</span>` +
-          `<span class="wa-tz-r-meta">${metaOf(now, z)}</span>` +
+          `<span class="wa-tz-r-meta"><span class="wa-tz-r-utc">${utc}</span><span class="wa-tz-r-sep" aria-hidden="true">·</span><span class="wa-tz-r-dst">${dstLabel}</span></span>` +
           `<span class="wa-tz-r-phase is-${phaseTone}">${phaseText}</span>` +
-        `</${tag}>`;
+        `</button>`;
       }).join('');
       popEl.innerHTML = rows;
     }
     function positionPop(anchor) {
       if (!popEl || !anchor) return;
-      const rect = anchor.getBoundingClientRect();
-      popEl.style.top = `${Math.round(rect.bottom + 8)}px`;
-      const width = popEl.offsetWidth || 476;
-      const left = Math.max(12, Math.min(window.innerWidth - width - 12, Math.round(rect.right - width)));
+      const host = anchor.closest('[data-wa-tz-host]') || anchor;
+      const hRect = host.getBoundingClientRect();
+      const aRect = anchor.getBoundingClientRect();
+      popEl.style.top = `${Math.round(Math.max(aRect.bottom, hRect.bottom) + 6)}px`;
+      popEl.style.minWidth = `${Math.round(hRect.width)}px`;
+      const width = popEl.offsetWidth || 452;
+      const left = Math.max(12, Math.min(window.innerWidth - width - 12, Math.round(hRect.right - width)));
       popEl.style.left = `${left}px`;
     }
     function ensurePop() {
@@ -833,25 +826,28 @@
       if (!host) return;
       if (!host.querySelector('.wa-tz-slider')) {
         host.innerHTML =
-          '<button type="button" class="wa-tz-clock" data-wa-tz-clock aria-haspopup="true" aria-expanded="false" title="查看多时区实时对照">' +
+          '<button type="button" class="wa-tz-clock" data-wa-tz-clock aria-haspopup="true" aria-expanded="false" title="展开多时区实时对照与切换">' +
             '<svg class="wa-tz-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><polyline points="12 7 12 12 15.5 14"/></svg>' +
+            '<span class="wa-tz-zone"></span>' +
             '<strong class="wa-tz-now"></strong>' +
             '<span class="wa-tz-abbr"></span>' +
             '<svg class="wa-tz-caret" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="6 9 12 15 18 9"/></svg>' +
           '</button>' +
-          '<div class="wa-tz-slider" role="radiogroup" aria-label="站内显示时区" data-index="0">' +
+          `<div class="wa-tz-slider" role="radiogroup" aria-label="常用时区快捷切换" data-index="${quickIndex()}">` +
             '<span class="wa-tz-thumb" aria-hidden="true"></span>' +
-            ZONES.map(z => `<button type="button" class="wa-tz-opt" role="radio" aria-checked="false" data-wa-tz="${z.id}"><span class="wa-tz-full">${z.label}</span><span class="wa-tz-short">${z.short}</span></button>`).join('') +
+            QUICK_ZONES.map(z => `<button type="button" class="wa-tz-opt" role="radio" aria-checked="false" data-wa-tz="${z.id}"><span class="wa-tz-full">${z.label}</span><span class="wa-tz-short">${z.short}</span></button>`).join('') +
           '</div>';
       }
-      const idx = indexOf(), now = Date.now(), ab = abbr(now), tm = clock(now);
+      const qIdx = quickIndex(), now = Date.now(), ab = abbr(now), tm = clock(now), cur = info();
       const slider = host.querySelector('.wa-tz-slider');
-      if (slider) slider.dataset.index = String(idx);
+      if (slider) slider.dataset.index = String(qIdx);
       for (const btn of host.querySelectorAll('.wa-tz-opt')) {
         const on = btn.dataset.waTz === activeZone;
         btn.classList.toggle('active', on);
         btn.setAttribute('aria-checked', on ? 'true' : 'false');
       }
+      const zoneEl = host.querySelector('.wa-tz-zone');
+      if (zoneEl) zoneEl.textContent = cur.short;
       const nowEl = host.querySelector('.wa-tz-now');
       if (nowEl) nowEl.textContent = tm;
       const abbrEl = host.querySelector('.wa-tz-abbr');
@@ -859,7 +855,10 @@
     }
     const syncAll = () => {
       for (const host of document.querySelectorAll('[data-wa-tz-host]')) syncHost(host);
-      if (popEl && !popEl.hidden) renderPop();
+      if (popEl && !popEl.hidden) {
+        renderPop();
+        if (popAnchor) positionPop(popAnchor);
+      }
     };
     function set(nextZone) {
       const next = validZone(nextZone);
@@ -914,7 +913,8 @@
     setInterval(syncAll, 15000);
 
     window.WA_TZ = {
-      ZONES,
+      ZONES: ALL_ZONES,
+      QUICK_ZONES,
       zone: () => activeZone,
       info,
       label: () => info().label,
