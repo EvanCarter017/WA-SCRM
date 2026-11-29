@@ -1615,12 +1615,14 @@
   overflow: hidden;
 }
 .conversation-tags .tag {
-  display: block;
+  display: inline-block;
   flex: 0 1 auto;
   min-width: 0;
   max-width: 96px;
-  padding: 1px 6px;
+  padding: 1px 8px;
+  border-radius: 999px;
   font-size: 11px;
+  font-weight: 500;
   line-height: 16px;
   white-space: nowrap;
   overflow: hidden;

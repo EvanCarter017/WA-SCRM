@@ -1,10 +1,24 @@
   // Presentation and demo interactions for the measured reference layout.
   const fid = { tagChecked:new Set(), accountChecked:new Set(), customerTags:[],
+    waSelectMode:false, waChecked:new Set(),
     customerCountry:'all', customerType:'all', customerField:'name', customerStart:'',customerEnd:'',customerPlatform:true,
     accountField:'name',accountPlatform:true,accountChannel:'all',
     orgOpen:true, operationsOpen:true, roleState:'all', memberFilter:{id:'',name:'',role:'all',status:'all'},
     waTab:new URLSearchParams(location.search).get('tab')==='numbers'?'numbers':'chat', chatOpen:false, followMode:'history',
     logFilter:{start:'',end:'',app:'all',field:'customer',query:''} };
+  const WA_LIST_COLORS = [
+    ['purple','紫色'], ['rose','玫红'], ['peach','橙色'], ['crimson','红色'],
+    ['indigo','浅紫'], ['brown','棕色'], ['blue','靛蓝'], ['jade','翠绿'],
+  ];
+  const WA_LIST_PRESETS = [
+    { name:'已付款', color:'purple' },
+    { name:'新顾客', color:'rose' },
+    { name:'新订单', color:'peach' },
+    { name:'待付款', color:'crimson' },
+    { name:'跟进', color:'indigo' },
+    { name:'订单已完成', color:'brown' },
+    { name:'潜在客户', color:'blue' },
+  ];
   const oldFollowupView = renderFollowups;
   const customerMenu = ['customers','chat-records','tags','tag-stats','followups'];
   // Empty while the materials screen is hidden (plan 032): it comes back with real files.
@@ -137,12 +151,40 @@
       </aside><div>${fidTable('fid-tag-table',columns,rows,ui.tagQuery?'没有匹配的标签':'此分组还没有标签')}${fidPager(list.length,'tags')}</div></div>
     </div></section>`;
   };
+  function fidEnsurePersonalTagGroup() {
+    const editable = data.tagGroups.find(g => g.scope === 'private' && canEditGroup(g))
+      || fidGroupList().find(canEditGroup);
+    if (editable) return editable;
+    const id = nextId('g');
+    const created = { id, name: '我的列表', scope: 'private', owner: ui.persona };
+    data.tagGroups.push(created);
+    if (ui.tagGroup === 'all') ui.tagGroup = id;
+    return created;
+  }
+  function fidCreateQuickTag(rawName, rawColor = '') {
+    const name = String(rawName || '').trim().slice(0, 30);
+    if (!name) return { error: '请输入列表名称。' };
+    const existing = myTags().find(t => t.name.trim().toLowerCase() === name.toLowerCase());
+    if (existing) return { tag: existing, reused: true };
+    const g = fidEnsurePersonalTagGroup();
+    const validColors = WA_LIST_COLORS.map(([c]) => c);
+    const groupTags = data.tags.filter(x => x.group === g.id);
+    const color = validColors.includes(rawColor) ? rawColor : validColors[groupTags.length % validColors.length];
+    const created = { id: nextId('tag'), name, group: g.id, color };
+    data.tags.push(created);
+    return { tag: created, reused: false };
+  }
+  function fidColorDotsHTML(name, selected) {
+    const pick = WA_LIST_COLORS.some(([c]) => c === selected) ? selected : WA_LIST_COLORS[0][0];
+    return `<div class="wa-color-dots" role="radiogroup" aria-label="列表颜色">${WA_LIST_COLORS.map(([c, label]) => `<label class="wa-color-choice" title="${label}"><input type="radio" name="${esc(name)}" value="${esc(c)}" ${c === pick ? 'checked' : ''}><span class="wa-list-dot ${esc(c)}"></span></label>`).join('')}</div>`;
+  }
   function fidTagEdit(id) {
     const t=tag(id),g=id?group(t?.group):fidGroupForCreate();
     if(!g||!canEditGroup(g)) return toast('选择可维护的分组后再添加标签。');
     fidForm(t?'编辑标签':'添加标签','fid-tag',`<input type="hidden" name="id" value="${esc(t?.id||'')}"><input type="hidden" name="group" value="${esc(g.id)}">
       ${fidFormRow('所属分组',`<span class="fid-tag-group-label">${esc(g.name)}</span>`)}
-      ${fidFormRow('标签',fidCountField('fid-tag-name','name',t?.name||'',30,'输入标签内容',true),'fid-tag-name',true)}`,'保存');
+      ${fidFormRow('标签',fidCountField('fid-tag-name','name',t?.name||'',30,'输入标签内容',true),'fid-tag-name',true)}
+      ${fidFormRow('颜色',fidColorDotsHTML('color', t?.color || WA_LIST_COLORS[data.tags.filter(x=>x.group===g.id).length % WA_LIST_COLORS.length][0]))}`,'保存');
   }
   function fidGroupEdit(id) {
     const g=group(id);if(g&&!canEditGroup(g))return;
@@ -163,6 +205,7 @@
     data.tags=data.tags.filter(t=>!removed.has(t.id));
     fid.customerTags=fid.customerTags.filter(id=>!removed.has(id));
     if (removed.has(ui.customerTag)) ui.customerTag='all';
+    if (ui.conversationFilter.startsWith('tag:') && removed.has(ui.conversationFilter.slice(4))) ui.conversationFilter='all';
     fid.tagChecked.clear();
     persist();close();render();
     toast('已删除 '+selected.length+' 个标签。',()=>{
@@ -197,9 +240,81 @@
   function fidOpenTagFilter() {
     fidOpenTagPicker('按标签筛选客户','fid-tag-filter',fid.customerTags,{submit:'筛选'});
   }
+  function fidOpenWaListDialog(records) {
+    const tags = myTags();
+    const existingNames = new Set(tags.map(t => t.name.trim().toLowerCase()));
+    const single = records.length === 1;
+    const starAll = records.length > 0 && records.every(c => Boolean(c.star));
+    const starSome = records.some(c => Boolean(c.star));
+    const starMixed = !single && starSome && !starAll;
+    const existingRows = tags.map(t => {
+      const allHave = records.length > 0 && records.every(c => c.tags.includes(t.id));
+      const someHave = records.some(c => c.tags.includes(t.id));
+      const mixed = !single && someHave && !allHave;
+      return `<label class="wa-list-row" data-wa-list-name="${esc(t.name.toLowerCase())}">
+        <span class="wa-list-dot ${esc(t.color || 'blue')}"></span>
+        <span class="wa-list-label">${esc(t.name)}${t.shared ? ' <em class="fid-shared-badge">团队</em>' : ''}</span>
+        <input type="checkbox" class="wa-list-check" name="tags" value="${esc(t.id)}" ${allHave ? 'checked' : ''} ${mixed ? 'data-mixed="1"' : ''}>
+      </label>`;
+    }).join('');
+    const presetRows = WA_LIST_PRESETS.map((p, idx) => existingNames.has(p.name.toLowerCase()) ? '' : `<label class="wa-list-row is-preset" data-wa-list-name="${esc(p.name.toLowerCase())}" data-wa-preset-name="${esc(p.name.toLowerCase())}">
+      <span class="wa-list-dot ${esc(p.color)}"></span>
+      <span class="wa-list-label">${esc(p.name)}</span>
+      <input type="checkbox" class="wa-list-check" name="preset_tags" value="${idx}">
+    </label>`).filter(Boolean).join('');
+    const subtitle = single ? esc(records[0].name) : records.length > 1 ? `已选 ${records.length} 位客户` : '创建后将出现在会话筛选栏与标签管理中';
+    const starRow = records.length ? `<label class="wa-list-row is-star">
+      <span class="wa-list-star-ico">${icon('Star')}</span>
+      <span class="wa-list-label">特别关注</span>
+      <input type="checkbox" class="wa-list-check" name="wa_star" value="1" ${starAll ? 'checked' : ''} ${starMixed ? 'data-mixed="1"' : ''}>
+    </label>` : '';
+    const searchBar = tags.length > 8 ? `<div class="wa-list-search-wrap"><input class="fid-input wa-list-search" id="wa-list-search" aria-label="搜索列表" placeholder="搜索列表或标签"></div>` : '';
+    const newColorDefault = WA_LIST_COLORS[tags.length % WA_LIST_COLORS.length][0];
+    const body = `<form id="fid-tag-assign-form" class="wa-list-form" novalidate>
+      <input type="hidden" name="ids" value="${esc(records.map(c => c.id).join(','))}">
+      <div class="wa-list-sub">${subtitle}</div>
+      <div class="modal-body wa-list-body">
+        ${searchBar}
+        <button type="button" class="wa-list-new-btn" id="wa-new-list-toggle" data-action="waToggleNewList">
+          <span class="wa-list-plus-circle">${icon('Plus')}</span>
+          <span>新列表</span>
+        </button>
+        <div class="wa-list-creator" id="wa-list-creator" hidden>
+          <div class="wa-list-creator-row">
+            <input class="fid-input" id="wa-new-list-name" maxlength="30" placeholder="输入列表名称，如：VIP 复购、待发货" aria-label="新列表名称">
+            <button type="button" class="wa-list-create-btn" data-action="waCreateQuickList">创建</button>
+          </div>
+          ${fidColorDotsHTML('new_list_color', newColorDefault)}
+          <div class="wa-list-creator-err" id="wa-list-creator-err" role="alert"></div>
+        </div>
+        <div class="wa-list-scroll">
+          ${starRow}
+          <div class="wa-list-section" id="wa-list-existing">${existingRows}</div>
+          ${presetRows ? `<div class="wa-list-group-title" id="wa-list-preset-title">推荐</div><div class="wa-list-section" id="wa-list-presets">${presetRows}</div>` : ''}
+        </div>
+        <div id="form-error" class="form-error" role="alert"></div>
+      </div>
+      <div class="modal-footer wa-list-footer">
+        <a class="wa-list-manage-link" href="#tags" data-nav="tags">${icon('Settings2')}管理标签</a>
+        <div class="wa-list-footer-actions">
+          <button type="button" class="wa-list-cancel" data-action="close">取消</button>
+          <button type="submit" class="wa-list-done">${records.length ? '完成' : '保存'}</button>
+        </div>
+      </div>
+    </form>`;
+    fidDialog(records.length ? '选择列表' : '管理 / 新建列表', body);
+    const dlg = $('#dialog');
+    dlg.classList.add('wa-list-dialog');
+    for (const box of dlg.querySelectorAll('input[data-mixed="1"]')) box.indeterminate = true;
+    paintIcons(dlg);
+    if (!records.length) {
+      const box = $('#wa-list-creator');
+      if (box) { box.hidden = false; $('#wa-new-list-name')?.focus(); }
+    }
+  }
   openTagAssign = function(ids) {
     const records=ids.map(customer).filter(c=>c&&myCustomers().includes(c));if(!records.length)return toast('请先选择客户。');
-    fidOpenTagPicker(records.length===1?'设置客户标签':'批量打标签','fid-tag-assign',records.length===1?records[0].tags:[],{ids:records.map(c=>c.id),submit:'保存'});
+    fidOpenWaListDialog(records);
   };
 
   function fidViewCustomerTags(id) {
@@ -368,7 +483,7 @@
   }
 
   function fidResetExtras() {
-    fid.tagChecked.clear();fid.accountChecked.clear();fid.customerTags=[];fid.chatOpen=false;fid.waTab='chat';fid.followMode='history';resetCustomerPages();resetOperationsView();fidSeed();
+    fid.tagChecked.clear();fid.accountChecked.clear();fid.customerTags=[];fid.waSelectMode=false;fid.waChecked.clear();fid.chatOpen=false;fid.waTab='chat';fid.followMode='history';resetCustomerPages();resetOperationsView();fidSeed();
   }
   function fidRenderNavInDialog() {
     renderNav();const mobile=$('#dialog .mobile-menu');if($('#dialog').open&&mobile)mobile.innerHTML=menuHTML(true);paintIcons();
@@ -425,9 +540,52 @@
     fidTasks:()=>{fid.followMode='todo';ui.pages.followups=0;navigate('followups');},
     fidLogHistory:()=>{fid.followMode='history';ui.pages.followups=0;render();},
     fidWaTab:id=>navigate(id==='numbers'?'numbers':'inbox'),
-    fidChatFilters:()=>fidDialog('会话筛选','<div class="modal-body fid-conversation-filters">'+Object.entries(fidConversationFilters).map(([id,label])=>fidButton(label,'fidChatFilter','',ui.conversationFilter===id?'blue':'',`${fidActionID(id)} aria-pressed="${ui.conversationFilter===id}"`)).join('')+'</div>'),
+    fidChatFilters:()=>{
+      const builtIn = Object.entries(fidConversationFilters).map(([id,label])=>fidButton(label,'fidChatFilter','',ui.conversationFilter===id?'blue':'',`${fidActionID(id)} aria-pressed="${ui.conversationFilter===id}"`)).join('');
+      const tagButtons = myTags().map(t=>`<button type="button" class="fid-btn ${ui.conversationFilter==='tag:'+t.id?'blue':''}" data-action="fidChatFilter" data-id="tag:${esc(t.id)}" aria-pressed="${ui.conversationFilter==='tag:'+t.id}"><span class="wa-list-dot ${esc(t.color||'blue')}"></span>${esc(t.name)}</button>`).join('');
+      fidDialog('会话筛选',`<div class="modal-body"><div class="fid-conversation-filters">${builtIn}</div>${tagButtons?`<div class="wa-list-group-title" style="margin-top:12px">我的列表 / 标签</div><div class="fid-conversation-filters">${tagButtons}</div>`:''}</div>`);
+    },
     fidChatFilter:id=>{ui.conversationFilter=id;close();render();},
     fidClearChatFilter:()=>{ui.conversationFilter='all';render();$('#conversation-search')?.focus({preventScroll:true});},
+    waOpenCreateList:()=>fidOpenWaListDialog([]),
+    waToggleNewList:()=>{
+      const box = $('#wa-list-creator');
+      if (!box) return;
+      box.hidden = !box.hidden;
+      if (!box.hidden) $('#wa-new-list-name')?.focus();
+    },
+    waCreateQuickList:()=>{
+      const form = $('#fid-tag-assign-form'), input = $('#wa-new-list-name'), errEl = $('#wa-list-creator-err');
+      if (!form || !input) return;
+      const color = form.querySelector('input[name="new_list_color"]:checked')?.value || 'purple';
+      const result = fidCreateQuickTag(input.value, color);
+      if (result.error) { if (errEl) errEl.textContent = result.error; input.focus(); return; }
+      if (errEl) errEl.textContent = '';
+      const t = result.tag;
+      const list = $('#wa-list-existing');
+      if (list) {
+        const prev = list.querySelector(`input[name="tags"][value="${CSS.escape(t.id)}"]`);
+        if (prev) {
+          prev.indeterminate = false;
+          prev.checked = true;
+          prev.dataset.touched = '1';
+        } else {
+          const row = document.createElement('label');
+          row.className = 'wa-list-row';
+          row.dataset.waListName = t.name.toLowerCase();
+          row.innerHTML = `<span class="wa-list-dot ${esc(t.color || 'blue')}"></span><span class="wa-list-label">${esc(t.name)}</span><input type="checkbox" class="wa-list-check" name="tags" value="${esc(t.id)}" checked data-touched="1">`;
+          list.prepend(row);
+        }
+      }
+      const dupPreset = form.querySelector(`[data-wa-preset-name="${CSS.escape(t.name.toLowerCase())}"]`);
+      if (dupPreset) dupPreset.remove();
+      const presetsBox = $('#wa-list-presets');
+      if (presetsBox && !presetsBox.children.length) { $('#wa-list-preset-title')?.remove(); presetsBox.remove(); }
+      input.value = '';
+      persist();
+      render();
+      toast(result.reused ? `已勾选已有列表「${t.name}」。` : `已新建列表「${t.name}」。`);
+    },
     fidRoleAdd:()=>fidRoleEdit(),fidRoleEdit,
     fidRoleDetails:id=>{if(!manager())return;const g=fidRole(id);if(g)fidDialog('权限详情 · '+g.name,'<div class="modal-body">'+fidPermissionTree(g,true)+'</div>',fidButton('关闭','close'));},
     fidRoleDelete:id=>{if(!manager())return;const g=fidRole(id);if(!g||g.builtIn)return;if(data.members.some(m=>fidMemberRole(m)===id))return toast('请先迁移此权限组下的子账号。');fidConfirm('删除权限组','删除此权限组？','fidDoRoleDelete',id);},
@@ -458,11 +616,21 @@
       }
       t.form.querySelector('.fid-tag-no-match').hidden=sections.some(section=>!section.hidden);
     }
+    if(t.id==='wa-list-search'){
+      const q=t.value.trim().toLowerCase(), form=t.form;
+      if(form){
+        for(const row of form.querySelectorAll('[data-wa-list-name]')) row.hidden=!row.dataset.waListName.includes(q);
+      }
+    }
   });
-  document.addEventListener('keydown',e=>{if(e.key==='Enter'&&e.target.id==='replica-tag-search'){e.preventDefault();fidActions.queryTags();}});
+  document.addEventListener('keydown',e=>{
+    if(e.key==='Enter'&&e.target.id==='replica-tag-search'){e.preventDefault();fidActions.queryTags();}
+    if(e.key==='Enter'&&e.target.id==='wa-new-list-name'){e.preventDefault();fidActions.waCreateQuickList();}
+  });
   document.addEventListener('change',e=>{
     const t=e.target;
-    if(t.id==='account-filter'){fid.chatOpen=false;ui.mobileChat=false;}
+    if(t.matches?.('#fid-tag-assign-form .wa-list-check')){t.dataset.touched='1';}
+    if(t.id==='account-filter'){fid.chatOpen=false;ui.mobileChat=false;fid.waSelectMode=false;fid.waChecked.clear();}
     if(t.id==='fid-role-state'){fid.roleState=t.value;render();return;}
     if(t.dataset.fidPerm!==undefined){const matching=[...t.form.querySelectorAll('[data-fid-perm]')].find(x=>x!==t&&x.dataset.fidPerm===t.dataset.fidPerm);if(matching){if(t.name==='write'&&t.checked)matching.checked=true;if(t.name==='view'&&!t.checked)matching.checked=false;}}
     for(const key of ['tag','account']){
@@ -482,11 +650,9 @@
       if(!name)return error('请输入标签内容。');
       const groupTags=data.tags.filter(x=>x.group===g.id);
       if(groupTags.some(x=>x!==t&&x.name.trim().toLowerCase()===name.toLowerCase()))return error('同一分组已存在此标签。');
-      if(t)t.name=name;
-      else{
-        const colors=['blue','jade','gold','purple','peach'];
-        data.tags.push({id:nextId('tag'),name,group:g.id,color:colors[groupTags.length%colors.length]});
-      }
+      const validColors=WA_LIST_COLORS.map(([c])=>c), chosenColor=validColors.includes(v('color'))?v('color'):validColors[groupTags.length%validColors.length];
+      if(t){t.name=name;t.color=chosenColor;}
+      else data.tags.push({id:nextId('tag'),name,group:g.id,color:chosenColor});
       ui.tagGroup=g.id;ui.tagQuery='';fid.tagChecked.clear();persist();close();render();toast('标签已保存。');
     },
     'fid-group-form':(f,v)=>{
@@ -497,15 +663,53 @@
     },
     'fid-tag-filter-form':f=>{fid.customerTags=f.getAll('tags').map(String).filter(id=>myTags().some(t=>t.id===id));ui.customerTag='all';ui.selected.clear();ui.pages.customers=0;close();render();},
     'fid-tag-assign-form':(f,v)=>{
-      const ids=v('ids').split(','),allowed=new Set(myTags().map(t=>t.id)),chosen=f.getAll('tags').map(String).filter(t=>allowed.has(t));
-      for (const id of ids) {
-        const c=customer(id);
-        if (!c||!myCustomers().includes(c)) continue;
-        const retained=ids.length===1?c.tags.filter(t=>!allowed.has(t)):c.tags;
-        c.tags=[...new Set([...retained,...chosen])];
-        addActivity(c.id,'更新客户标签');
+      const form = $('#fid-tag-assign-form');
+      const pendingNew = $('#wa-new-list-name')?.value?.trim();
+      const createdPresetIds = [];
+      if (pendingNew) {
+        const color = form?.querySelector('input[name="new_list_color"]:checked')?.value || 'purple';
+        const res = fidCreateQuickTag(pendingNew, color);
+        if (!res.error && res.tag) createdPresetIds.push(res.tag.id);
       }
-      persist();close();render();toast('客户标签已更新。');
+      for (const idxStr of f.getAll('preset_tags')) {
+        const preset = WA_LIST_PRESETS[Number(idxStr)];
+        if (!preset) continue;
+        const res = fidCreateQuickTag(preset.name, preset.color);
+        if (!res.error && res.tag) createdPresetIds.push(res.tag.id);
+      }
+      const rawIds = v('ids');
+      const ids = rawIds ? rawIds.split(',').filter(Boolean) : [];
+      if (!ids.length) {
+        persist();close();render();
+        toast(createdPresetIds.length ? `已添加 ${createdPresetIds.length} 个列表。` : '列表设置已保存。');
+        return;
+      }
+      const allowed = new Set(myTags().map(t => t.id));
+      const boxes = [...(form?.querySelectorAll('input[name="tags"]') || [])];
+      const addIds = new Set(createdPresetIds.filter(id => allowed.has(id)));
+      const removeIds = new Set();
+      for (const box of boxes) {
+        if (!allowed.has(box.value) || box.indeterminate) continue;
+        if (box.checked) addIds.add(box.value);
+        else removeIds.add(box.value);
+      }
+      const starBox = form?.querySelector('input[name="wa_star"]');
+      const updateStar = Boolean(starBox && !starBox.indeterminate && (ids.length === 1 || starBox.dataset.touched === '1'));
+      const starVal = Boolean(starBox?.checked);
+      let updated = 0;
+      for (const id of ids) {
+        const c = customer(id);
+        if (!c || !myCustomers().includes(c)) continue;
+        const next = c.tags.filter(t => !removeIds.has(t));
+        for (const t of addIds) if (!next.includes(t)) next.push(t);
+        c.tags = next;
+        if (updateStar) c.star = starVal;
+        addActivity(c.id, '更新客户列表/标签');
+        updated += 1;
+      }
+      if (fid.waSelectMode) { fid.waSelectMode = false; fid.waChecked.clear(); }
+      persist();close();render();
+      toast(updated > 1 ? `已更新 ${updated} 位客户的列表。` : '客户列表已更新。');
     },
     'fid-customer-search-form':fidApplyCustomerSearch,
     'fid-account-search-form':()=>{Object.assign(fid,{accountField:$('#fid-account-field').value,accountChannel:$('#fid-account-channel').value});ui.accountQuery=$('#account-query').value;ui.accountStatus=$('#account-state').value;fid.accountChecked.clear();ui.pages.accounts=0;render();},
@@ -535,6 +739,7 @@
 
   const fidOldRender=render;
   render=function(){
+    if(ui.view!=='inbox'&&fid.waSelectMode){fid.waSelectMode=false;fid.waChecked.clear();}
     fidOldRender();
     if(ui.view==='tags')fidSyncCheck('tag');
     if(ui.view==='accounts')fidSyncCheck('account');

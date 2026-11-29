@@ -464,7 +464,8 @@
     // The number, its state, and where the customer came from go into the line under the customer's name (plan
     // 090), so that no rows of their own stand above the messages.
     const source = `<span class="separator"></span><span>${esc(c.source || '未知来源')}${c.campaign ? ' · ' + esc(c.campaign) : ''}</span>`;
-    chat = chat.replace('</span></div></div><div class="chat-heading-actions">', () => `</span><span class="separator"></span><span class="openwa-chat-number">${esc(a.number)}</span>${state}${source}</div></div><div class="chat-heading-actions">`);
+    const listBtn = `<button type="button" class="wa-head-list-btn" data-action="assignTags" data-id="${esc(c.id)}" title="添加到列表 / 设置标签">${icon('Tags')}<span>添加到列表</span>${icon('ChevronDown')}</button>`;
+    chat = chat.replace('</span></div></div><div class="chat-heading-actions">', () => `</span><span class="separator"></span><span class="openwa-chat-number">${esc(a.number)}</span>${state}${source}</div></div><div class="chat-heading-actions">${listBtn}`);
     if (a.state !== 'online') {
       chat = chat.replace(`${esc(a.name)} 待连接`, '发送已暂停')
         .replace('当前草稿会保留，连接后可继续处理。','草稿和聊天记录已保留。');
@@ -478,19 +479,200 @@
     return chat;
   };
 
+  function waListMenuClose() {
+    document.querySelector('.wa-list-popover')?.remove();
+    const trigger = $('#wa-list-more-btn');
+    if (trigger) trigger.setAttribute('aria-expanded', 'false');
+  }
+  function waListMenuOpen(anchor) {
+    const existing = document.querySelector('.wa-list-popover');
+    if (existing) { waListMenuClose(); return; }
+    const scopedChats = myCustomers().filter(x => ui.account === 'all' || x.account === ui.account);
+    const replyCount = scopedChats.filter(lcAwaitingReply).length;
+    const followCount = scopedChats.filter(lcNeedsFollowupNow).length;
+    const unreadChats = scopedChats.filter(x => x.unread > 0).length;
+    const starCount = scopedChats.filter(x => x.star).length;
+    const visibleTags = myTags();
+    const tagCounts = new Map();
+    for (const t of visibleTags) tagCounts.set(t.id, 0);
+    for (const chat of scopedChats) {
+      for (const tid of (chat.tags || [])) if (tagCounts.has(tid)) tagCounts.set(tid, tagCounts.get(tid) + 1);
+    }
+    const builtIn = [
+      ['all', '全部会话', scopedChats.length],
+      ['unread', '未读', unreadChats],
+      ['reply', '待我回复', replyCount],
+      ['followup', '待跟进', followCount],
+      ['star', '特别关注', starCount],
+    ];
+    const pop = document.createElement('div');
+    pop.className = 'wa-list-popover';
+    pop.setAttribute('role', 'menu');
+    pop.setAttribute('aria-label', '选择筛选列表');
+    pop.innerHTML = `<div class="wa-list-pop-group">
+        ${builtIn.map(([id, label, count]) => `<button type="button" class="wa-list-pop-item${ui.conversationFilter === id ? ' active' : ''}" role="menuitemradio" aria-checked="${ui.conversationFilter === id}" data-wa-filter="${id}">
+          <span class="wa-list-pop-name">${label}</span>
+          ${count ? `<span class="wa-list-pop-count">${count}</span>` : ''}
+          ${ui.conversationFilter === id ? `<span class="wa-list-pop-check">${icon('Check')}</span>` : ''}
+        </button>`).join('')}
+      </div>
+      <div class="wa-list-pop-sep"></div>
+      <div class="wa-list-pop-head">我的列表 / 标签</div>
+      <div class="wa-list-pop-group wa-list-pop-tags">
+        ${visibleTags.length ? visibleTags.map(t => {
+          const fidKey = 'tag:' + t.id;
+          const cnt = tagCounts.get(t.id) || 0;
+          const active = ui.conversationFilter === fidKey;
+          return `<button type="button" class="wa-list-pop-item${active ? ' active' : ''}" role="menuitemradio" aria-checked="${active}" data-wa-filter="${esc(fidKey)}">
+            <span class="wa-list-dot ${esc(t.color || 'blue')}"></span>
+            <span class="wa-list-pop-name">${esc(t.name)}</span>
+            ${cnt ? `<span class="wa-list-pop-count">${cnt}</span>` : ''}
+            ${active ? `<span class="wa-list-pop-check">${icon('Check')}</span>` : ''}
+          </button>`;
+        }).join('') : `<div class="wa-list-pop-empty">还没有自定义列表，点击下方快速创建</div>`}
+      </div>
+      <div class="wa-list-pop-sep"></div>
+      <div class="wa-list-pop-actions">
+        <button type="button" class="wa-list-pop-item is-action" role="menuitem" data-action="waOpenCreateList">${icon('Plus')}<span>新建列表 / 推荐预设</span></button>
+        ${scopedChats.length ? `<button type="button" class="wa-list-pop-item is-action" role="menuitem" data-action="waEnterSelect">${icon('CheckCircle2')}<span>多选会话加入列表</span></button>` : ''}
+        <a class="wa-list-pop-item is-action" role="menuitem" href="#tags" data-nav="tags">${icon('Settings2')}<span>管理全部标签</span></a>
+      </div>`;
+    document.body.append(pop);
+    paintIcons(pop);
+    if (anchor) {
+      anchor.setAttribute('aria-expanded', 'true');
+      const r = anchor.getBoundingClientRect();
+      const box = pop.getBoundingClientRect();
+      const left = Math.max(8, Math.min(r.left, innerWidth - box.width - 8));
+      const top = r.bottom + 6 + box.height > innerHeight - 8
+        ? Math.max(8, r.top - box.height - 6)
+        : r.bottom + 6;
+      pop.style.left = `${left}px`;
+      pop.style.top = `${top}px`;
+    }
+    pop.querySelector('button')?.focus();
+  }
+  document.addEventListener('click', event => {
+    const pick = event.target.closest?.('.wa-list-popover [data-wa-filter]');
+    if (pick) {
+      event.preventDefault();
+      ui.conversationFilter = pick.dataset.waFilter;
+      waListMenuClose();
+      render();
+      return;
+    }
+    const popAction = event.target.closest?.('.wa-list-popover [data-action], .wa-list-popover [data-nav]');
+    if (popAction) { waListMenuClose(); return; }
+    const trigger = event.target.closest?.('[data-action="waListMenuToggle"]');
+    if (trigger) {
+      event.preventDefault();
+      event.stopImmediatePropagation();
+      waListMenuOpen(trigger);
+      return;
+    }
+    if (!event.target.closest?.('.wa-list-popover')) waListMenuClose();
+  }, true);
+  document.addEventListener('keydown', event => {
+    if (event.key === 'Escape') {
+      if (document.querySelector('.wa-list-popover')) {
+        event.preventDefault();
+        waListMenuClose();
+        $('#wa-list-more-btn')?.focus();
+        return;
+      }
+      if (fid.waSelectMode && !$('#dialog').open) {
+        event.preventDefault();
+        fid.waSelectMode = false;
+        fid.waChecked.clear();
+        render();
+      }
+    }
+  });
+  addEventListener('resize', waListMenuClose);
+
+  Object.assign(fidActions, {
+    waEnterSelect: () => {
+      fid.waSelectMode = true;
+      fid.waChecked.clear();
+      render();
+    },
+    waExitSelect: () => {
+      fid.waSelectMode = false;
+      fid.waChecked.clear();
+      render();
+    },
+    waToggleSelect: id => {
+      if (!id) return;
+      if (fid.waChecked.has(id)) fid.waChecked.delete(id);
+      else fid.waChecked.add(id);
+      render();
+    },
+    waSelectAll: () => {
+      const visible = filteredConversations();
+      const allChecked = visible.length > 0 && visible.every(x => fid.waChecked.has(x.id));
+      if (allChecked) for (const x of visible) fid.waChecked.delete(x.id);
+      else for (const x of visible) fid.waChecked.add(x.id);
+      render();
+    },
+    waBatchAssignList: () => {
+      const ids = [...fid.waChecked].filter(id => customer(id) && myCustomers().includes(customer(id)));
+      if (!ids.length) return toast('请先勾选至少一个会话。');
+      openTagAssign(ids);
+    },
+  });
+
   renderInbox = function() {
+    waListMenuClose();
     const scope = myAccounts();
     const c = fid.chatOpen ? selectedCustomer() : null;
     const a = openwaVisibleAccount(ui.account);
     const scopedChats = myCustomers().filter(c => ui.account === 'all' || c.account === ui.account);
     const hasChat = scopedChats.length > 0;
+    if (!hasChat && fid.waSelectMode) { fid.waSelectMode = false; fid.waChecked.clear(); }
     const replyCount = scopedChats.filter(lcAwaitingReply).length;
     const followCount = scopedChats.filter(lcNeedsFollowupNow).length;
     const unreadChats = scopedChats.filter(c => c.unread > 0).length;
-    const visibleUnread = filteredConversations().filter(c => c.unread > 0).length;
+    const starCount = scopedChats.filter(c => c.star).length;
+    const visibleList = hasChat ? filteredConversations() : [];
+    const visibleUnread = visibleList.filter(c => c.unread > 0).length;
     const isNarrowed = Boolean(ui.query.trim() || ui.conversationFilter !== 'all');
     const clearLabel = `${isNarrowed ? '清当前未读' : '清未读'} (${visibleUnread})`;
-    const filterPills = hasChat ? `<div class="fid-wa-filters" role="group" aria-label="会话筛选">${[['all', '全部', 0], ['reply', '待我回复', replyCount], ['followup', '待跟进', followCount], ['unread', '未读', unreadChats], ['star', '星标', 0]].map(([id, label, count]) => `<button type="button" class="fid-wa-filter-chip${ui.conversationFilter === id ? ' active' : ''}" data-action="conversationFilter" data-id="${id}" aria-pressed="${ui.conversationFilter === id}">${label}${count ? `<b>${count}</b>` : ''}</button>`).join('')}</div>` : '';
+    const visibleTags = myTags();
+    const tagCounts = new Map();
+    for (const t of visibleTags) tagCounts.set(t.id, 0);
+    for (const chat of scopedChats) {
+      for (const tid of (chat.tags || [])) if (tagCounts.has(tid)) tagCounts.set(tid, tagCounts.get(tid) + 1);
+    }
+    const activeTagId = ui.conversationFilter.startsWith('tag:') ? ui.conversationFilter.slice(4) : '';
+    const sortedTags = [...visibleTags].sort((x, y) => {
+      if (x.id === activeTagId) return -1;
+      if (y.id === activeTagId) return 1;
+      return (tagCounts.get(y.id) || 0) - (tagCounts.get(x.id) || 0);
+    });
+    const MAX_INLINE_TAGS = 4;
+    const inlineTags = sortedTags.slice(0, MAX_INLINE_TAGS);
+    const hiddenTags = Math.max(0, sortedTags.length - inlineTags.length);
+    const builtInChips = [['all', '全部', 0], ['unread', '未读', unreadChats], ['reply', '待我回复', replyCount], ['followup', '待跟进', followCount], ['star', '特别关注', starCount]].map(([id, label, count]) => `<button type="button" class="fid-wa-filter-chip${ui.conversationFilter === id ? ' active' : ''}" data-action="conversationFilter" data-id="${id}" aria-pressed="${ui.conversationFilter === id}">${label}${count ? `<b>${count}</b>` : ''}</button>`).join('');
+    const tagChips = inlineTags.map(t => {
+      const key = 'tag:' + t.id;
+      const cnt = tagCounts.get(t.id) || 0;
+      const active = ui.conversationFilter === key;
+      return `<button type="button" class="fid-wa-filter-chip is-list${active ? ' active' : ''}" data-action="conversationFilter" data-id="${esc(key)}" aria-pressed="${active}" title="列表：${esc(t.name)}"><span class="wa-list-dot ${esc(t.color || 'blue')}"></span><span class="wa-filter-name">${esc(t.name)}</span>${cnt ? `<b>${cnt}</b>` : ''}</button>`;
+    }).join('');
+    const moreChip = `<button type="button" class="fid-wa-filter-chip fid-wa-filter-more${hiddenTags ? ' has-more' : ''}" id="wa-list-more-btn" data-action="waListMenuToggle" aria-haspopup="menu" aria-expanded="false" title="${visibleTags.length ? '全部列表与标签' : '新建或选择列表'}">${hiddenTags ? `<small>+${hiddenTags}</small>` : ''}${icon('ChevronDown')}</button>`;
+    const filterPills = hasChat ? `<div class="fid-wa-filters" role="group" aria-label="会话筛选">${builtInChips}${tagChips}${moreChip}</div>` : '';
+    const scopedIds = new Set(scopedChats.map(x => x.id));
+    for (const id of [...fid.waChecked]) if (!scopedIds.has(id)) fid.waChecked.delete(id);
+    const checkedCount = fid.waChecked.size;
+    const allVisibleChecked = visibleList.length > 0 && visibleList.every(x => fid.waChecked.has(x.id));
+    const actionBar = fid.waSelectMode && hasChat
+      ? `<div class="wa-select-bar" role="region" aria-label="批量选择会话">
+          <button type="button" class="wa-select-close" data-action="waExitSelect" aria-label="退出多选" title="退出多选">${icon('X')}</button>
+          <span class="wa-select-count">已选 ${checkedCount} 项</span>
+          <button type="button" class="wa-select-all" data-action="waSelectAll">${allVisibleChecked ? '取消全选' : '全选'}</button>
+          <button type="button" class="wa-select-add" data-action="waBatchAssignList" ${checkedCount ? '' : 'disabled'} title="添加到列表">${icon('Tags')}<span>加入列表</span></button>
+        </div>`
+      : `<div class="fid-wa-conversation-actions">${fidButton('新建会话','addCustomer','SquarePen','',scope.length?'':'disabled')}${fidButton('模板','quickAll','FileText','',scope.length?'':'disabled')}${fidButton('多选','waEnterSelect','CheckCircle2','wa-batch-trigger',hasChat?'title="多选会话加入列表"':'disabled')}</div>`;
     const blank = scope.length
       ? (hasChat ? '选择左侧的会话开始聊天' : '这个号码还没有会话') : '扫码绑定后开始聊天';
     const blankBanner = !c ? openwaConnBannerHTML(null) : '';
@@ -509,7 +691,7 @@
             ${hasChat && visibleUnread ? `<button type="button" class="fid-wa-clear-unread" data-action="fidClearAllUnread" title="${isNarrowed ? '仅清空当前筛选可见会话的本地未读（不影响手机端）' : '清空当前账号下全部会话的本地未读（不影响手机端）'}">${clearLabel}</button>` : ''}
           </div>
           ${filterPills}
-          <div class="fid-wa-conversation-actions">${fidButton('新建会话','addCustomer','SquarePen','',scope.length?'':'disabled')}${fidButton('模板','quickAll','FileText','',scope.length?'':'disabled')}</div>
+          ${actionBar}
           ${!hasChat&&a&&a.state!=='online'?`<div class="openwa-empty-action">${fidButton(a.state==='reconnect'?'重新连接':'扫码绑定','connect','RefreshCw','tint',fidActionID(a.id))}</div>`:''}
         </div><div class="conversation-list" id="conversation-list">${rows}</div></section>
         ${c?chatHTML(c):`<section class="chat-pane fid-chat-blank">${blankBanner}<div>${icon('MessageCircle')}<span>${blank}</span><small>客户给你的号码发消息后，会话会显示在这里</small></div></section>`}

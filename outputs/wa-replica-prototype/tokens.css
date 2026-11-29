@@ -419,6 +419,7 @@
   --fid-px-800:800px;
   --fid-px-400:400px;
   --fid-px-52:52px;
+  --fid-px-136:136px;
   --fid-px-999:999px;
   --fid-px-116:116px;
   --fid-px-74:74px;
@@ -463,7 +464,6 @@
   --fid-px-1p5:1.5px;
   --fid-px-560:560px;
   --fid-px-neg-4:-4px;
-  --fid-px-136:136px;
   --fid-px-140:140px;
   --fid-px-420:420px;
   --fid-px-11p5:11.5px;
@@ -484,6 +484,10 @@
   --fid-px-236:236px;
   --fid-px-neg-34:-34px;
   --fid-px-296:296px;
+  --fid-px-neg-1:-1px;
+  --fid-px-380:380px;
+  --fid-px-330:330px;
+  --fid-px-29:29px;
   --fid-px-1440:1440px;
   --fid-px-109:109px;
   --fid-px-59:59px;

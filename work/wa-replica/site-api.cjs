@@ -72,7 +72,7 @@ const plainWords = text => String(text ?? '').split(/["'`]/)[0].replace(/[^A-Za-
 
 const SHARED_ID = /^[A-Za-z0-9_-]{1,64}$/;
 const PUB_ID = /^pub_[A-Za-z0-9_-]{1,48}$/;
-const SHARED_COLORS = new Set(['blue', 'purple', 'jade', 'gold', 'peach', 'slate']);
+const SHARED_COLORS = new Set(['blue', 'purple', 'jade', 'gold', 'peach', 'slate', 'rose', 'crimson', 'indigo', 'brown']);
 const SHARED_CURRENCIES = new Set(['', 'USD', 'EUR', 'GBP', 'CNY', 'JPY', 'HKD', 'AUD', 'CAD', 'SGD', 'MXN', 'BRL', 'INR', 'AED', 'SAR', 'RUB', 'KRW', 'VND', 'THB']);
 const MEDIA_FILE = { 'image/jpeg': 'jpg', 'image/png': 'png', 'image/gif': 'gif', 'image/webp': 'webp', 'audio/ogg': 'ogg', 'audio/mpeg': 'mp3', 'audio/aac': 'aac', 'audio/mp4': 'm4a', 'audio/wav': 'wav', 'audio/webm': 'webm', 'video/mp4': 'mp4', 'video/webm': 'webm' };
 const SENT = Symbol('answered');

@@ -910,13 +910,18 @@
     return `<div class="lc-wake-banner" role="status"><span>${icon('Bell')}你有 ${parts.join('，')}</span><button type="button" class="link" data-action="lcWakeAction" data-id="${dueNow ? 'followup' : 'recontact'}">立即查看</button><button type="button" class="lc-wake-close" data-action="lcWakeDismiss" aria-label="关闭提醒" title="本次会话不再提醒">×</button></div>`;
   }
   conversationRows = function() {
+    const selecting = Boolean(fid.waSelectMode);
     return filteredConversations().map(c => {
       const a = account(c.account);
-      const selected = fid.chatOpen && c.id === ui.customer ? 'selected' : '';
-      return `<button type="button" class="conversation ${selected}" aria-label="打开${esc(c.name)}的会话${c.pinned ? '（已置顶）' : ''}" data-action="openConversation" data-id="${esc(c.id)}">
+      const selected = !selecting && fid.chatOpen && c.id === ui.customer ? 'selected' : '';
+      const checked = selecting && fid.waChecked.has(c.id);
+      const action = selecting ? 'waToggleSelect' : 'openConversation';
+      const checkEl = selecting ? `<span class="wa-row-check${checked ? ' checked' : ''}" aria-hidden="true">${checked ? icon('Check') : ''}</span>` : '';
+      return `<button type="button" class="conversation ${selected}${selecting ? ' is-select-mode' : ''}${checked ? ' is-checked' : ''}" aria-label="${selecting ? (checked ? '取消选择' : '选择') : '打开'}${esc(c.name)}的会话${c.pinned ? '（已置顶）' : ''}" ${selecting ? `aria-pressed="${checked}"` : ''} data-action="${action}" data-id="${esc(c.id)}">
+        ${checkEl}
         ${avatar(c)}
         <span class="conversation-main">
-          <span class="conversation-line"><strong>${esc(c.name)}${lcTier(c) ? ' ' + lcTierBadge(c) : ''}</strong><time>${esc(openwaLastLabel(c))}</time>${c.pinned ? `<span class="conversation-pin" title="已置顶">${icon('Pin')}</span>` : ''}</span>
+          <span class="conversation-line"><strong>${esc(c.name)}${lcTier(c) ? ' ' + lcTierBadge(c) : ''}${c.star ? `<span class="conversation-star" title="特别关注">${icon('Star')}</span>` : ''}</strong><time>${esc(openwaLastLabel(c))}</time>${c.pinned ? `<span class="conversation-pin" title="已置顶">${icon('Pin')}</span>` : ''}</span>
           <span class="conversation-preview"><span>${esc(c.preview)}</span>${c.unread ? `<span class="unread">${c.unread}</span>` : ''}</span>
           <span class="conversation-account">
             <span>${lcNumberDot(a)}${esc(ui.account === 'all' ? a?.name : aiLanguageLabel(c))}</span>${lcWaitBadgeHTML(c)}
@@ -927,11 +932,22 @@
     }).join('') || empty('没有匹配会话', '切换筛选，或清空搜索后再试。');
   };
 
-  // ---- pinning chats (plan 061) & accurate "待我回复" / "待跟进" filtering ----
+  // ---- pinning chats (plan 061) & accurate "待我回复" / "待跟进" / list-tag filtering ----
   const lcFilteredConversations = filteredConversations;
   filteredConversations = function() {
     let list;
-    if (ui.conversationFilter === 'reply' || ui.conversationFilter === 'followup') {
+    if (ui.conversationFilter.startsWith('tag:')) {
+      const tagId = ui.conversationFilter.slice(4);
+      const prev = ui.conversationFilter;
+      ui.conversationFilter = 'all';
+      const base = lcFilteredConversations();
+      if (myTags().some(t => t.id === tagId)) {
+        ui.conversationFilter = prev;
+        list = base.filter(c => Array.isArray(c.tags) && c.tags.includes(tagId));
+      } else {
+        list = base;
+      }
+    } else if (ui.conversationFilter === 'reply' || ui.conversationFilter === 'followup') {
       const prev = ui.conversationFilter;
       ui.conversationFilter = 'all';
       list = lcFilteredConversations().filter(prev === 'reply' ? lcAwaitingReply : lcNeedsFollowupNow);
@@ -947,7 +963,9 @@
     menu.className = 'chat-menu';
     menu.setAttribute('role', 'menu');
     menu.setAttribute('aria-label', `${c.name}的会话`);
-    menu.innerHTML = `<button type="button" class="chat-menu-item" role="menuitem" data-pin-chat="${esc(c.id)}">${icon(c.pinned ? 'PinOff' : 'Pin')}${c.pinned ? '取消置顶' : '置顶'}</button>`
+    menu.innerHTML = `<button type="button" class="chat-menu-item" role="menuitem" data-list-chat="${esc(c.id)}">${icon('Tags')}添加到列表</button>`
+      + `<button type="button" class="chat-menu-item" role="menuitem" data-pin-chat="${esc(c.id)}">${icon(c.pinned ? 'PinOff' : 'Pin')}${c.pinned ? '取消置顶' : '置顶'}</button>`
+      + `<button type="button" class="chat-menu-item" role="menuitem" data-select-chat="${esc(c.id)}">${icon('CheckCircle2')}多选会话</button>`
       + (lcAwaitingReply(c) || lcIsRecontact(c) ? `<button type="button" class="chat-menu-item" role="menuitem" data-ack-chat="${esc(c.id)}">${icon('Check')}标为无需回复</button>` : '');
     document.body.append(menu);
     paintIcons(menu);
@@ -1004,6 +1022,10 @@
     lcChatMenuOpen(c, event.clientX || event.clientY ? event.clientX : place.left + 24, event.clientX || event.clientY ? event.clientY : place.top + place.height / 2);
   });
   document.addEventListener('click', event => {
+    const listItem = event.target.closest?.('[data-list-chat]');
+    if (listItem) { const id = listItem.dataset.listChat; lcChatMenuClose(); openTagAssign([id]); return; }
+    const selectItem = event.target.closest?.('[data-select-chat]');
+    if (selectItem) { const id = selectItem.dataset.selectChat; lcChatMenuClose(); fid.waSelectMode = true; fid.waChecked.add(id); render(); return; }
     const item = event.target.closest?.('[data-pin-chat]');
     if (item) return lcPinChat(item.dataset.pinChat);
     const ack = event.target.closest?.('[data-ack-chat]');
