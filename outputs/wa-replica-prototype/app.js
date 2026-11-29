@@ -5642,10 +5642,10 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
       : !h.closed
         ? `<div class="lc-snooze-bar" role="group" aria-label="快捷跟进排期">
             <span class="lc-snooze-label">跟进:</span>
-            <button type="button" class="lc-snooze-chip" data-action="lcSnooze" data-id="tomorrow" data-customer="${cid}" title="一键安排明天跟进">明天</button>
-            <button type="button" class="lc-snooze-chip" data-action="lcSnooze" data-id="3days" data-customer="${cid}" title="一键安排3天后跟进">3天后</button>
-            <button type="button" class="lc-snooze-chip" data-action="lcSnooze" data-id="nextMonday" data-customer="${cid}" title="一键安排下周一跟进">下周一</button>
-            <button type="button" class="lc-snooze-chip is-muted" data-action="lcSnoozePick" data-id="${cid}" title="自选日期与简短备忘">选日期</button>
+            <button type="button" class="lc-snooze-chip" data-action="lcSnooze" data-id="tomorrow" data-customer="${cid}" title="安排明天跟进并填写内容">明天</button>
+            <button type="button" class="lc-snooze-chip" data-action="lcSnooze" data-id="3days" data-customer="${cid}" title="安排3天后跟进并填写内容">3天后</button>
+            <button type="button" class="lc-snooze-chip" data-action="lcSnooze" data-id="nextMonday" data-customer="${cid}" title="安排下周一跟进并填写内容">下周一</button>
+            <button type="button" class="lc-snooze-chip is-muted" data-action="lcSnoozePick" data-id="${cid}" title="自选日期并填写跟进内容">选日期</button>
           </div>`
         : '';
     const strip = `<div class="lc-chat-strip" aria-label="客户跟进协同栏">
@@ -5767,6 +5767,20 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
     );
   }
 
+  function openSnoozeForm(c, due, heading = '安排跟进') {
+    const existing = lcNextTask(c.id);
+    const tzName = window.WA_TZ?.label?.() || '当前时区';
+    const tzAbbr = window.WA_TZ?.abbr?.() || '';
+    const presetTitle = existing?.title && existing.title !== '跟进客户' ? existing.title : '';
+    fidForm(`${heading} · ${c.name}`, 'lc-snooze', `<input type="hidden" name="customer" value="${esc(c.id)}">
+      ${fidFormRow('跟进日期', `<input class="fid-input" style="width:100%" type="date" name="due" required value="${esc(due)}" min="${lcLocalDateStr()}"><span class="fid-field-help">按 ${esc(tzName)}${tzAbbr ? `（${esc(tzAbbr)}）` : ''} 排期</span>`, '', true)}
+      ${fidFormRow('跟进内容', `<input class="fid-input" style="width:100%" name="title" required maxlength="100" value="${esc(presetTitle)}" placeholder="输入要跟进的具体内容，如：确认报价反馈 / 跟进付款进度">`, '', true)}`, '确定安排');
+    const titleInput = $('#lc-snooze-form input[name="title"]');
+    if (titleInput) {
+      titleInput.focus();
+      if (presetTitle) titleInput.select();
+    }
+  }
   // New customers join the engagement loop with optional name (defaults to formatted phone), dial-code formatting, and OpenWA check.
   const LC_COUNTRY_OPTIONS = [
     ...LC_DIAL_CODES.filter(z => z.country !== 'OTHER').map(z => [z.country, z.label.replace(/\s*\+\d+$/, '')]),
@@ -5981,46 +5995,14 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
       const c = customer(btn?.dataset?.customer || ui.customer);
       if (!c || !myCustomers().includes(c)) return;
       const due = lcSnoozeDate(kind);
-      const now = lcScheduledNow(c);
       const existing = lcNextTask(c.id);
-      if (existing) {
-        const prevDue = existing.due, prevScheduled = existing.scheduledAt, prevFollow = c.followup;
-        existing.due = due;
-        existing.scheduledAt = now;
-        c.followup = lcNextTask(c.id)?.due || due;
-        lcLog(c.id, 'followup', `快捷顺延跟进至 ${dateLabel(due)}`);
-        persist();
-        render();
-        toast(`已将跟进顺延至 ${dateLabel(due)}。`, () => {
-          existing.due = prevDue;
-          existing.scheduledAt = prevScheduled;
-          c.followup = prevFollow;
-          persist();
-          render();
-          toast('已撤销顺延。');
-        });
-      } else {
-        if (lcIsClosed(c)) lcReopenEngagement(c);
-        const created = lcCreateTask({ customerId: c.id, title: '跟进客户', dueIso: due, scheduledAt: now });
-        lcLog(c.id, 'followup', `快捷安排跟进：跟进客户（${dateLabel(due)}）`);
-        persist();
-        render();
-        toast(`已安排 ${dateLabel(due)} 跟进（点击撤销可取消）。`, () => {
-          data.tasks = data.tasks.filter(t => t !== created);
-          c.followup = lcNextTask(c.id)?.due || null;
-          persist();
-          render();
-          toast('已撤销快捷跟进。');
-        });
-      }
+      const labels = { tomorrow: '明天跟进', '3days': '3 天后跟进', nextMonday: '下周一跟进' };
+      openSnoozeForm(c, due, existing ? '顺延跟进' : (labels[kind] || '安排跟进'));
     },
     lcSnoozePick: id => {
       const c = customer(id);
       if (!c || !myCustomers().includes(c)) return;
-      const tomorrow = lcSnoozeDate('tomorrow');
-      fidForm(`安排跟进日期 · ${c.name}`, 'lc-snooze', `<input type="hidden" name="customer" value="${esc(c.id)}">
-        ${fidFormRow(`跟进日期（${window.WA_TZ?.shortLabel?.() || '当前时区'}）`, `<input class="fid-input" style="width:100%" type="date" name="due" required value="${tomorrow}" min="${lcLocalDateStr()}">`, '', true)}
-        ${fidFormRow('一句话备忘', `<input class="fid-input" style="width:100%" name="title" maxlength="80" placeholder="选填，默认：跟进客户">`)}`, '确 定');
+      openSnoozeForm(c, lcSnoozeDate('tomorrow'), '自选日期跟进');
     },
     lcWakeAction: kind => {
       if (kind === 'followup') {
@@ -6151,23 +6133,44 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
       const c = customer(v('customer'));
       const due = v('due');
       if (!c || !LC_PURE_DATE.test(due)) return error('请选择有效的跟进日期。');
-      const title = v('title') || '跟进客户';
+      const title = v('title');
+      if (!title) return error('请输入要跟进的内容。');
       const now = lcScheduledNow(c);
       const existing = lcNextTask(c.id);
       if (existing) {
+        const prevDue = existing.due, prevTitle = existing.title, prevScheduled = existing.scheduledAt, prevFollow = c.followup;
         existing.due = due;
         existing.title = title;
         existing.scheduledAt = now;
         c.followup = lcNextTask(c.id)?.due || due;
+        lcLog(c.id, 'followup', `更新跟进：${title}（${dateLabel(due)}）`);
+        persist();
+        close();
+        render();
+        toast(`已安排 ${dateLabel(due)} 跟进：${title}`, () => {
+          existing.due = prevDue;
+          existing.title = prevTitle;
+          existing.scheduledAt = prevScheduled;
+          c.followup = prevFollow;
+          persist();
+          render();
+          toast('已撤销本次修改。');
+        });
       } else {
         if (lcIsClosed(c)) lcReopenEngagement(c);
-        lcCreateTask({ customerId: c.id, title, dueIso: due, scheduledAt: now });
+        const created = lcCreateTask({ customerId: c.id, title, dueIso: due, scheduledAt: now });
+        lcLog(c.id, 'followup', `安排跟进：${title}（${dateLabel(due)}）`);
+        persist();
+        close();
+        render();
+        toast(`已安排 ${dateLabel(due)} 跟进：${title}`, () => {
+          data.tasks = data.tasks.filter(t => t !== created);
+          c.followup = lcNextTask(c.id)?.due || null;
+          persist();
+          render();
+          toast('已撤销本次跟进。');
+        });
       }
-      lcLog(c.id, 'followup', `安排跟进：${title}（${dateLabel(due)}）`);
-      persist();
-      close();
-      render();
-      toast(`已安排 ${dateLabel(due)} 跟进。`);
     },
 
     'lc-complete-task-form': (f, v) => {
