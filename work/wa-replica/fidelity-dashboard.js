@@ -120,7 +120,7 @@
     return `<section class="fid-page dash" aria-labelledby="dashboard-title">
       <div class="dash-content">
         <header class="dash-header">
-          <div><h1 id="dashboard-title">工作台概览</h1><p>${dashboardDateFormat.format(now)}<span class="dash-meta-dot">·</span>${manager()?'团队工作范围':'我的工作范围'}</p></div>
+          <div><h1 id="dashboard-title">工作台概览</h1><p>${esc(window.WA_TZ ? `${window.WA_TZ.fullDate(now)} · ${window.WA_TZ.label()}（${window.WA_TZ.abbr(now)}）` : dashboardDateFormat.format(now))}<span class="dash-meta-dot">·</span>${manager()?'团队工作范围':'我的工作范围'}</p></div>
           <div class="dash-header-actions">${fidButton('新增客户','addCustomer','UserRoundPlus','dash-secondary')}
             <a ${dashboardTabLink('chat')} class="fid-btn dash-primary">${icon('MessagesSquare')}在线聊天${icon('ChevronRight')}</a>
           </div>

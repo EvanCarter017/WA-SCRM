@@ -1772,6 +1772,35 @@ dialog#wa-lightbox.wa-lightbox::backdrop { background:rgba(11,20,26,.88); backdr
   .wa-lb-zoom-val { display:none; }
 }
 
+/* ---- Global Topbar Timezone Switcher Slider (Beijing / US West / US East) ---- */
+.wa-tz-switcher { display:inline-flex; align-items:center; gap:var(--fid-px-8); flex:none; }
+.wa-tz-clock { display:inline-flex; align-items:center; gap:var(--fid-px-5); height:var(--fid-px-32); padding:0 var(--fid-px-10); border-radius:var(--fid-px-999); background:#f4f6fa; border:var(--fid-px-1) solid #e2e7f0; color:#1f2937; font-size:var(--fid-px-12); line-height:1; white-space:nowrap; user-select:none; }
+.wa-tz-ico { width:var(--fid-px-13); height:var(--fid-px-13); color:var(--fid-royal); flex:none; }
+.wa-tz-now { font-weight:700; font-variant-numeric:tabular-nums; letter-spacing:.01em; color:#111827; }
+.wa-tz-abbr { font-size:var(--fid-px-10p5); font-weight:600; color:#64748b; padding:var(--fid-px-1) var(--fid-px-5); border-radius:var(--fid-px-999); background:#ffffff; border:var(--fid-px-1) solid #e5e9f2; }
+.wa-tz-slider { position:relative; display:grid; grid-template-columns:repeat(3, minmax(0, 1fr)); align-items:center; height:var(--fid-px-32); padding:var(--fid-px-3); border-radius:var(--fid-px-999); background:#eef1f6; border:var(--fid-px-1) solid #dfe4ee; user-select:none; }
+.wa-tz-thumb { position:absolute; top:var(--fid-px-3); bottom:var(--fid-px-3); left:var(--fid-px-3); width:calc((100% - var(--fid-px-6)) / 3); border-radius:var(--fid-px-999); background:#ffffff; box-shadow:0 var(--fid-px-1) var(--fid-px-4) rgba(23,32,57,.14), 0 0 0 var(--fid-px-1) rgba(59,130,246,.16); transition:transform .22s cubic-bezier(.22,1,.36,1); pointer-events:none; }
+.wa-tz-slider[data-index="0"] .wa-tz-thumb { transform:translateX(0%); }
+.wa-tz-slider[data-index="1"] .wa-tz-thumb { transform:translateX(100%); }
+.wa-tz-slider[data-index="2"] .wa-tz-thumb { transform:translateX(200%); }
+.wa-tz-opt { position:relative; z-index:1; height:var(--fid-px-24); padding:0 var(--fid-px-11); border:0; border-radius:var(--fid-px-999); background:transparent; color:#526074; font:inherit; font-size:var(--fid-px-12); font-weight:500; line-height:var(--fid-px-24); cursor:pointer; white-space:nowrap; text-align:center; transition:color .16s ease; }
+.wa-tz-opt:hover { color:#111827; }
+.wa-tz-opt.active { color:var(--fid-royal); font-weight:650; }
+.wa-tz-opt:focus-visible { outline:var(--fid-px-2) solid var(--fid-royal); outline-offset:var(--fid-px-1); }
+.wa-tz-short { display:none; }
+@media(max-width:1080px) {
+  .wa-tz-clock { padding:0 var(--fid-px-8); }
+  .wa-tz-abbr { display:none; }
+  .wa-tz-opt { padding:0 var(--fid-px-8); }
+}
+@media(max-width:760px) {
+  .wa-tz-switcher { gap:var(--fid-px-4); }
+  .wa-tz-clock { display:none; }
+  .wa-tz-full { display:none; }
+  .wa-tz-short { display:inline; }
+  .wa-tz-opt { padding:0 var(--fid-px-7); font-size:var(--fid-px-11); }
+}
+
 .dash {
   --dash-ink: var(--color-text);
   --dash-muted: var(--color-text-muted);

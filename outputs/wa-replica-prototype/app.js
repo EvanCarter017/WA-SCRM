@@ -49,80 +49,208 @@ window.WA_START = () => {
   const initial=s=>String(s||'新').split(/\s+/).map(p=>p[0]).slice(0,2).join('').toUpperCase();
   const avatar=(c,classes='')=>'<span class="avatar '+esc(c.color||'jade')+' '+classes+'">'+esc(c.initials||c.initial||initial(c.name))+openwaAvatar(c)+'</span>';
   const country=c=>c.country==='PR'?'波多黎各':c.country==='US'?'美国':c.country;
-// Shared follow-up due date parsing and Snooze suppression helpers.
+// Shared timezone & follow-up due date parsing / Snooze suppression helpers.
 // Used identically by the sub-site app (inlined by build-fidelity.cjs), the master page,
 // the server overview aggregator (site-api.cjs), and unit tests.
 const LC_PURE_DATE = /^(\d{4})-(\d{2})-(\d{2})$/;
+const LC_LOCAL_DT = /^(\d{4})-(\d{2})-(\d{2})[T ](\d{2}):(\d{2})(?::(\d{2})(?:\.(\d{1,3}))?)?$/;
 const LC_WEEKDAYS = ['日', '一', '二', '三', '四', '五', '六'];
+const LC_WEEKDAY_IDX = { Sun: 0, Mon: 1, Tue: 2, Wed: 3, Thu: 4, Fri: 5, Sat: 6 };
+const lcDtfCache = new Map();
+
+function lcGetDtf(timeZone) {
+  let fmt = lcDtfCache.get(timeZone);
+  if (!fmt) {
+    fmt = new Intl.DateTimeFormat('en-US', {
+      timeZone,
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+      hour: '2-digit',
+      minute: '2-digit',
+      second: '2-digit',
+      hourCycle: 'h23',
+      weekday: 'short',
+    });
+    lcDtfCache.set(timeZone, fmt);
+  }
+  return fmt;
+}
+
+function lcTzParts(ms, timeZone) {
+  const parts = lcGetDtf(timeZone).formatToParts(new Date(ms));
+  let year = 0, month = 0, day = 0, hour = 0, minute = 0, second = 0, weekday = 0;
+  for (const p of parts) {
+    if (p.type === 'year') year = Number(p.value);
+    else if (p.type === 'month') month = Number(p.value);
+    else if (p.type === 'day') day = Number(p.value);
+    else if (p.type === 'hour') hour = Number(p.value) % 24;
+    else if (p.type === 'minute') minute = Number(p.value);
+    else if (p.type === 'second') second = Number(p.value);
+    else if (p.type === 'weekday') weekday = LC_WEEKDAY_IDX[p.value] ?? 0;
+  }
+  return { year, month, day, hour, minute, second, weekday };
+}
+
+// UTC minus local offset in minutes at epoch `ms` for an IANA timezone (same sign as Date#getTimezoneOffset: -480 for UTC+8, +480 for PST, +420 for PDT).
+function lcTzOffsetAt(ms, timeZone) {
+  const p = lcTzParts(ms, timeZone);
+  const asUtc = Date.UTC(p.year, p.month - 1, p.day, p.hour, p.minute, p.second);
+  return Math.round((ms - asUtc) / 60000);
+}
+
+// Converts a wall-clock time in an IANA timezone to exact UTC epoch milliseconds (two-pass DST safe).
+function lcTzWallToUtcMs(year, month, day, hour, minute, second, msPart, timeZone) {
+  const guess = Date.UTC(year, month - 1, day, hour, minute, second, msPart);
+  const off1 = lcTzOffsetAt(guess, timeZone);
+  let utc = guess + off1 * 60000;
+  const off2 = lcTzOffsetAt(utc, timeZone);
+  if (off2 !== off1) utc = guess + off2 * 60000;
+  return utc;
+}
+
+function lcResolveTz(tz) {
+  if (typeof tz === 'number' && Number.isFinite(tz)) return { kind: 'offset', offset: tz };
+  if (typeof tz === 'string' && tz) return { kind: 'iana', zone: tz };
+  if (tz === undefined && typeof globalThis !== 'undefined' && globalThis.WA_TZ && typeof globalThis.WA_TZ.zone === 'function') {
+    const active = globalThis.WA_TZ.zone();
+    if (active) return { kind: 'iana', zone: active };
+  }
+  return { kind: 'local' };
+}
+
+function lcPartsIn(ms, tz) {
+  const r = lcResolveTz(tz);
+  if (r.kind === 'iana') return lcTzParts(ms, r.zone);
+  if (r.kind === 'offset') {
+    const shifted = new Date(ms - r.offset * 60000);
+    return {
+      year: shifted.getUTCFullYear(),
+      month: shifted.getUTCMonth() + 1,
+      day: shifted.getUTCDate(),
+      hour: shifted.getUTCHours(),
+      minute: shifted.getUTCMinutes(),
+      second: shifted.getUTCSeconds(),
+      weekday: shifted.getUTCDay(),
+    };
+  }
+  const d = new Date(ms);
+  return {
+    year: d.getFullYear(),
+    month: d.getMonth() + 1,
+    day: d.getDate(),
+    hour: d.getHours(),
+    minute: d.getMinutes(),
+    second: d.getSeconds(),
+    weekday: d.getDay(),
+  };
+}
+
+function lcWallMs(year, month, day, hour, minute, second, msPart, tz) {
+  const r = lcResolveTz(tz);
+  if (r.kind === 'iana') return lcTzWallToUtcMs(year, month, day, hour, minute, second, msPart, r.zone);
+  if (r.kind === 'offset') return Date.UTC(year, month - 1, day, hour, minute, second, msPart) + r.offset * 60000;
+  return new Date(year, month - 1, day, hour, minute, second, msPart).getTime();
+}
 
 // Start of a task's active window: pure YYYY-MM-DD activates at 00:00:00.000 in the target timezone
-// (runtime local when tzOffsetMinutes is omitted, or explicit UTC-minus-local minutes such as -480 for UTC+8);
+// (active site timezone in browser, runtime local in Node when tz is omitted, or explicit IANA zone / UTC-minus-local offset);
 // full timestamps activate at their exact millisecond.
-function lcTaskStartMs(due, tzOffsetMinutes) {
+function lcTaskStartMs(due, tz) {
   if (!due) return NaN;
   const m = LC_PURE_DATE.exec(String(due).trim());
-  if (m) {
-    if (Number.isFinite(tzOffsetMinutes)) return Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3]), 0, 0, 0, 0) + tzOffsetMinutes * 60000;
-    return new Date(Number(m[1]), Number(m[2]) - 1, Number(m[3]), 0, 0, 0, 0).getTime();
-  }
+  if (m) return lcWallMs(Number(m[1]), Number(m[2]), Number(m[3]), 0, 0, 0, 0, tz);
   return new Date(due).getTime();
 }
 
 // Overdue cutoff of a task: pure YYYY-MM-DD stays "due today" until 23:59:59.999 in the target timezone
-// (never falsely overdue at UTC midnight / 08:00 UTC+8); timestamps use their exact millisecond.
-function lcTaskOverdueMs(due, tzOffsetMinutes) {
+// (never falsely overdue at UTC midnight); timestamps use their exact millisecond.
+function lcTaskOverdueMs(due, tz) {
   if (!due) return NaN;
   const m = LC_PURE_DATE.exec(String(due).trim());
-  if (m) {
-    if (Number.isFinite(tzOffsetMinutes)) return Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3]), 23, 59, 59, 999) + tzOffsetMinutes * 60000;
-    return new Date(Number(m[1]), Number(m[2]) - 1, Number(m[3]), 23, 59, 59, 999).getTime();
-  }
+  if (m) return lcWallMs(Number(m[1]), Number(m[2]), Number(m[3]), 23, 59, 59, 999, tz);
   return new Date(due).getTime();
 }
 
-function lcTaskIsOverdue(due, now = Date.now(), tzOffsetMinutes) {
-  const ms = lcTaskOverdueMs(due, tzOffsetMinutes);
+function lcTaskIsOverdue(due, now = Date.now(), tz) {
+  const ms = lcTaskOverdueMs(due, tz);
   return Number.isFinite(ms) && now > ms;
 }
 
-function lcLocalDateStr(date = new Date(), tzOffsetMinutes) {
+function lcLocalDateStr(date = new Date(), tz) {
   const ms = date instanceof Date ? date.getTime() : Number(date);
-  if (Number.isFinite(tzOffsetMinutes)) {
-    const shifted = new Date(ms - tzOffsetMinutes * 60000);
-    return `${shifted.getUTCFullYear()}-${String(shifted.getUTCMonth() + 1).padStart(2, '0')}-${String(shifted.getUTCDate()).padStart(2, '0')}`;
-  }
-  const d = new Date(ms);
-  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+  if (!Number.isFinite(ms)) return '';
+  const p = lcPartsIn(ms, tz);
+  return `${p.year}-${String(p.month).padStart(2, '0')}-${String(p.day).padStart(2, '0')}`;
 }
 
-function lcTaskIsToday(due, now = Date.now(), tzOffsetMinutes) {
-  const start = lcTaskStartMs(due, tzOffsetMinutes);
+function lcPrevDateStr(date = Date.now(), tz) {
+  const ms = date instanceof Date ? date.getTime() : Number(date);
+  if (!Number.isFinite(ms)) return '';
+  const p = lcPartsIn(ms, tz);
+  const prev = new Date(Date.UTC(p.year, p.month - 1, p.day - 1));
+  return `${prev.getUTCFullYear()}-${String(prev.getUTCMonth() + 1).padStart(2, '0')}-${String(prev.getUTCDate()).padStart(2, '0')}`;
+}
+
+function lcFormatClock(date = Date.now(), tz) {
+  const ms = date instanceof Date ? date.getTime() : Number(date);
+  if (!Number.isFinite(ms)) return '';
+  const p = lcPartsIn(ms, tz);
+  return `${String(p.hour).padStart(2, '0')}:${String(p.minute).padStart(2, '0')}`;
+}
+
+function lcFormatDateTime(value, tz) {
+  if (!value) return '—';
+  const ms = value instanceof Date ? value.getTime() : (typeof value === 'number' ? value : Date.parse(value));
+  if (!Number.isFinite(ms)) return String(value);
+  const p = lcPartsIn(ms, tz);
+  return `${p.year}-${String(p.month).padStart(2, '0')}-${String(p.day).padStart(2, '0')} ${String(p.hour).padStart(2, '0')}:${String(p.minute).padStart(2, '0')}`;
+}
+
+function lcFormatDateTimeInput(value, tz) {
+  const ms = value ? (value instanceof Date ? value.getTime() : (typeof value === 'number' ? value : Date.parse(value))) : (Date.now() + 3600000);
+  const safe = Number.isFinite(ms) ? ms : (Date.now() + 3600000);
+  const p = lcPartsIn(safe, tz);
+  return `${p.year}-${String(p.month).padStart(2, '0')}-${String(p.day).padStart(2, '0')}T${String(p.hour).padStart(2, '0')}:${String(p.minute).padStart(2, '0')}`;
+}
+
+// Parses a <input type="datetime-local"> value in the active timezone, or an ISO/timestamp string directly.
+function lcParseDateTimeInput(value, tz) {
+  const raw = String(value ?? '').trim();
+  if (!raw) return NaN;
+  const local = LC_LOCAL_DT.exec(raw);
+  if (local) {
+    return lcWallMs(Number(local[1]), Number(local[2]), Number(local[3]), Number(local[4]), Number(local[5]), Number(local[6] || 0), Number(String(local[7] || '0').padEnd(3, '0')), tz);
+  }
+  if (LC_PURE_DATE.test(raw)) return lcTaskStartMs(raw, tz);
+  return Date.parse(raw);
+}
+
+function lcTaskIsToday(due, now = Date.now(), tz) {
+  const start = lcTaskStartMs(due, tz);
   if (!Number.isFinite(start)) return false;
-  return lcLocalDateStr(start, tzOffsetMinutes) === lcLocalDateStr(now, tzOffsetMinutes);
+  return lcLocalDateStr(start, tz) === lcLocalDateStr(now, tz);
 }
 
-function lcTaskIsDue(due, now = Date.now(), tzOffsetMinutes) {
-  return lcTaskIsOverdue(due, now, tzOffsetMinutes) || lcTaskIsToday(due, now, tzOffsetMinutes);
+function lcTaskIsDue(due, now = Date.now(), tz) {
+  return lcTaskIsOverdue(due, now, tz) || lcTaskIsToday(due, now, tz);
 }
 
-function lcSnoozeDate(kind, now = Date.now()) {
-  const d = new Date(now);
-  d.setHours(0, 0, 0, 0);
-  if (kind === 'tomorrow') d.setDate(d.getDate() + 1);
-  else if (kind === '3days') d.setDate(d.getDate() + 3);
-  else if (kind === 'nextMonday') {
-    const day = d.getDay();
-    const delta = day === 1 ? 7 : (8 - day) % 7;
-    d.setDate(d.getDate() + delta);
-  }
-  return lcLocalDateStr(d);
+function lcSnoozeDate(kind, now = Date.now(), tz) {
+  const p = lcPartsIn(now, tz);
+  let delta = 0;
+  if (kind === 'tomorrow') delta = 1;
+  else if (kind === '3days') delta = 3;
+  else if (kind === 'nextMonday') delta = p.weekday === 1 ? 7 : (8 - p.weekday) % 7;
+  const target = new Date(Date.UTC(p.year, p.month - 1, p.day + delta));
+  return `${target.getUTCFullYear()}-${String(target.getUTCMonth() + 1).padStart(2, '0')}-${String(target.getUTCDate()).padStart(2, '0')}`;
 }
 
 // A future follow-up task suppresses a customer from the immediate "待我回复" queue ONLY while
 // the task has not reached its active day/time AND no newer inbound message arrived after scheduling.
-function lcAwaitingTaskSuppressed(task, lastInboundAt, now = Date.now(), tzOffsetMinutes) {
+function lcAwaitingTaskSuppressed(task, lastInboundAt, now = Date.now(), tz) {
   if (!task || task.done) return false;
-  const startMs = lcTaskStartMs(task.due, tzOffsetMinutes);
+  const startMs = lcTaskStartMs(task.due, tz);
   if (!Number.isFinite(startMs) || startMs <= now) return false;
   const scheduledAt = Number(task.scheduledAt) || 0;
   const inboundAt = Number(lastInboundAt) || 0;
@@ -130,21 +258,21 @@ function lcAwaitingTaskSuppressed(task, lastInboundAt, now = Date.now(), tzOffse
   return scheduledAt > 0 || inboundAt === 0;
 }
 
-function lcShortDueLabel(due, now = Date.now()) {
-  const start = lcTaskStartMs(due);
+function lcShortDueLabel(due, now = Date.now(), tz) {
+  const start = lcTaskStartMs(due, tz);
   if (!Number.isFinite(start)) return '未设置';
-  const d = new Date(start);
-  const mm = String(d.getMonth() + 1).padStart(2, '0');
-  const dd = String(d.getDate()).padStart(2, '0');
-  const wk = LC_WEEKDAYS[d.getDay()];
-  if (lcTaskIsToday(due, now)) return LC_PURE_DATE.test(String(due).trim()) ? '今天' : `今天 ${d.toTimeString().slice(0, 5)}`;
+  const p = lcPartsIn(start, tz);
+  const mm = String(p.month).padStart(2, '0');
+  const dd = String(p.day).padStart(2, '0');
+  const wk = LC_WEEKDAYS[p.weekday];
+  if (lcTaskIsToday(due, now, tz)) return LC_PURE_DATE.test(String(due).trim()) ? '今天' : `今天 ${lcFormatClock(start, tz)}`;
   return `${mm}-${dd}（周${wk}）`;
 }
 
-  const sameDay=(a,b=new Date())=>{const ms=lcTaskStartMs(a);return Number.isFinite(ms)&&new Date(ms).toDateString()===b.toDateString()};
+  const sameDay=(a,b=new Date())=>{const ms=lcTaskStartMs(a),bm=b instanceof Date?b.getTime():Number(b);return Number.isFinite(ms)&&Number.isFinite(bm)&&lcLocalDateStr(ms)===lcLocalDateStr(bm)};
   const beforeToday=a=>lcTaskIsOverdue(a);
-  function dateLabel(a,includeTime=true){if(!a)return '未设置';const pure=LC_PURE_DATE.test(String(a).trim());const ms=lcTaskStartMs(a);if(!Number.isFinite(ms))return '未设置';const d=new Date(ms);const day=sameDay(a)?'今天':new Intl.DateTimeFormat('zh-CN',{month:'numeric',day:'numeric'}).format(d)+(pure?'（周'+LC_WEEKDAYS[d.getDay()]+'）':'');return pure||!includeTime?day:day+' '+d.toLocaleTimeString('zh-CN',{hour:'2-digit',minute:'2-digit',hour12:false})}
-  const inputDate=a=>{const d=a?new Date(a):new Date(Date.now()+3600000);return new Date(d.getTime()-d.getTimezoneOffset()*60000).toISOString().slice(0,16)};
+  function dateLabel(a,includeTime=true){if(!a)return '未设置';const pure=LC_PURE_DATE.test(String(a).trim());const ms=lcTaskStartMs(a);if(!Number.isFinite(ms))return '未设置';const p=lcPartsIn(ms);const day=sameDay(a)?'今天':(p.month+'月'+p.day+'日')+(pure?'（周'+LC_WEEKDAYS[p.weekday]+'）':'');return pure||!includeTime?day:day+' '+lcFormatClock(ms)}
+  const inputDate=a=>lcFormatDateTimeInput(a);
   const option=(value,label,selected)=>'<option value="'+esc(value)+'"'+(value===selected?' selected':'')+'>'+esc(label)+'</option>';
   const stateText=a=>'<span class="state-text '+(a.state==='reconnect'?'warn':'')+'"><span class="state-dot '+(a.state==='reconnect'?'warning':a.state==='pending'?'offline':'')+'"></span>'+(a.state==='online'?'在线':a.state==='reconnect'?'需重新连接':'待连接')+'</span>';
   function tagsHTML(c,max=99,remove=false){return c.tags.filter(id=>tag(id)).slice(0,max).map(id=>{const t=tag(id);return '<span class="tag '+esc(t.color)+'">'+esc(t.name)+(remove?'<button class="icon-button" aria-label="移除标签'+esc(t.name)+'" data-action="removeTag" data-customer="'+esc(c.id)+'" data-id="'+esc(t.id)+'">'+icon('X')+'</button>':'')+'</span>'}).join('')}
@@ -211,7 +339,7 @@ function lcShortDueLabel(due, now = Date.now()) {
     return '<div class="composer"><div id="ai-lang-mismatch">'+aiLanguageMismatchHTML(c)+'</div><div id="translation-preview">'+previewHTML(c)+'</div><div class="composer-tools">'+aiLanguagePicker(c)+aiGuardHTML(c)+'<span class="composer-tools-sep" aria-hidden="true"></span>'+priceQuoteButton()+aiRewriteButton()+materialsPickerButton()+'<button type="button" class="composer-chip" data-action="assignTags" data-id="'+esc(c.id)+'" aria-label="设置标签" title="设置标签 / 选择列表">'+icon('Tags')+'<span>设置标签</span></button><button type="button" class="composer-chip" data-action="profile" data-id="'+esc(c.id)+'" aria-label="客户 360° 档案" title="查看客户 360° 档案">'+icon('ContactRound')+'<span>360° 档案</span></button><span class="language-hint" data-state="'+esc(aiDraftBadge(c))+'"'+(aiDraftBadge(c)?'':' hidden')+'>'+esc(aiDraftBadge(c))+'</span><span class="composer-keys" title="'+esc(aiEnterHint(c))+'">'+esc(aiKeysShort(c))+'</span></div><div class="composer-input">'+openwaAttachButton()+'<textarea id="composer-text" rows="1" aria-label="消息内容" placeholder="输入消息，或输入 / 调出快捷回复…">'+esc(d.text)+'</textarea>'+openwaEmojiButton()+'<button class="send-button" data-action="send" aria-label="发送消息"'+(!enabled?' disabled':'')+'>'+icon('Send')+'</button></div></div>';
   }
   function previewHTML(c){const d=draft(c);if(!d.translated&&!ui.attachment)return '';return (d.translated?'<div class="translation-preview"><small>发送前预览 · '+esc(aiCustomerLanguage(c))+'译文</small>'+esc(d.translated)+'</div>':'')+(ui.attachment?'<div class="translation-preview"><small>附件</small>'+esc(ui.attachment)+' <button class="link" data-action="removeAttachment">移除</button></div>':'')}
-  function localTime(c){try{return new Intl.DateTimeFormat('zh-CN',{hour:'2-digit',minute:'2-digit',hour12:false,timeZone:c.timezone}).format(new Date())}catch(e){return '—'}}
+  function localTime(c){const tz=c?.timezone||window.WA_TZ?.zone?.()||'';try{return tz?new Intl.DateTimeFormat('zh-CN',{hour:'2-digit',minute:'2-digit',hour12:false,timeZone:tz}).format(new Date()):lcFormatClock()}catch(e){return lcFormatClock()}}
   function profileHTML(c,drawer=false) {
     const m=member(c.owner),a=account(c.account),task=data.tasks.filter(t=>t.customer===c.id&&!t.done).sort((a,b)=>new Date(a.due)-new Date(b.due))[0],dirty=Object.hasOwn(ui.noteDrafts,c.id);
     const details='<section class="profile-section"><h3>客户标签<button class="link" data-action="assignTags" data-id="'+c.id+'">'+icon('Plus')+'添加</button></h3><div class="tag-row">'+(tagsHTML(c,99,true)||'<span class="muted">还没有标签</span>')+'</div></section><section class="profile-section"><h3>客户归属'+(manager()?'<button class="link" data-action="transfer" data-id="'+c.id+'">转交</button>':'')+'</h3><div class="info-row"><span>负责人</span><span class="small-avatar">'+avatar(m||{name:'未分配'},'small')+esc(m?.name||'未分配')+'</span></div><div class="info-row"><span>聊天账号</span><span>'+esc(a?.name)+'</span></div>'+(c.contactRefs.length>1?'<button class="duplicate-note" data-action="duplicate" data-id="'+c.id+'">'+icon('Copy')+'另有 '+(c.contactRefs.length-1)+' 个账号接触记录'+icon('ChevronRight')+'</button>':'')+'</section><section class="profile-section"><h3>来源信息</h3><div class="profile-origin">'+icon('Target')+esc(c.source)+'</div><div class="origin-details">'+esc(c.campaign||'未关联广告活动')+'<br>'+esc(c.ad||'来源详情待补充')+'</div></section><div class="profile-permission">归属及可见范围为待确认方案。</div>';
@@ -419,7 +547,7 @@ function lcShortDueLabel(due, now = Date.now()) {
   const customerMenu = ['customers','chat-records','tags','tag-stats','followups'];
   // Empty while the materials screen is hidden (plan 032): it comes back with real files.
   const operationsMenu = [];
-  const fidDate = v => !v ? '—' : Number.isNaN(new Date(v).getTime()) ? String(v) : new Date(v).toLocaleString('sv-SE').slice(0,16);
+  const fidDate = v => lcFormatDateTime(v);
   const fidDay = (offset=0) => new Date(Date.now()+offset*86400000).toISOString();
   const fidStages = ['新客户','跟进中','已报价','已成交','培育中'];
   const fidPerms = ['账号列表','WhatsApp API','客户列表','标签管理','跟进记录'];
@@ -2212,14 +2340,14 @@ function lcShortDueLabel(due, now = Date.now()) {
   const openwaVisibleAccount = id => myAccounts().find(a => a.id === id);
   const openwaLinkStates = { scan: '需要重新扫码', attention: '需要在手机上处理', failed: '连接失败', missing: '需要重新绑定' };
   const openwaState = a => a.state === 'online' ? '在线' : a.state === 'reconnect' ? openwaLinkStates[a.linkState] || '已掉线' : '待绑定';
-  const openwaClock = (at = Date.now()) => new Date(at).toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit', hour12: false });
-  const openwaDayOf = at => new Date(at).toLocaleDateString('sv-SE');
+  const openwaClock = (at = Date.now()) => lcFormatClock(at);
+  const openwaDayOf = at => lcLocalDateStr(at);
   // How a message's day and time are shown. Messages from before the real connection carry a text only.
   const openwaDayLabel = m => !m.at ? (m.time.startsWith('昨天') ? '昨天' : '今天')
-    : openwaDayOf(m.at) === openwaDayOf(Date.now()) ? '今天' : openwaDayOf(m.at) === openwaDayOf(Date.now() - 86400000) ? '昨天' : openwaDayOf(m.at);
+    : openwaDayOf(m.at) === openwaDayOf(Date.now()) ? '今天' : openwaDayOf(m.at) === lcPrevDateStr(Date.now()) ? '昨天' : openwaDayOf(m.at);
   const openwaTimeLabel = m => m.at ? openwaClock(m.at) : m.time.replace('昨天 ', '');
   const openwaLastLabel = c => !c.lastAt ? c.last
-    : openwaDayOf(c.lastAt) === openwaDayOf(Date.now()) ? openwaClock(c.lastAt) : openwaDayOf(c.lastAt) === openwaDayOf(Date.now() - 86400000) ? '昨天' : openwaDayOf(c.lastAt).slice(5);
+    : openwaDayOf(c.lastAt) === openwaDayOf(Date.now()) ? openwaClock(c.lastAt) : openwaDayOf(c.lastAt) === lcPrevDateStr(Date.now()) ? '昨天' : openwaDayOf(c.lastAt).slice(5);
   // The conversation with the latest message comes first; conversations without a real message keep their order after them.
   const openwaOrder = list => list.map((c, i) => [c, i]).sort((x, y) => (y[0].lastAt || 0) - (x[0].lastAt || 0) || x[1] - y[1]).map(x => x[0]);
   const openwaMediaText = { image: '[图片]', video: '[视频]', audio: '[语音]', voice: '[语音]', document: '[文件]', sticker: '[贴图]', location: '[位置]', contact: '[名片]', poll: '[投票]', call: '[通话]' };
@@ -4190,7 +4318,7 @@ function lcShortDueLabel(due, now = Date.now()) {
     return `<section class="fid-page dash" aria-labelledby="dashboard-title">
       <div class="dash-content">
         <header class="dash-header">
-          <div><h1 id="dashboard-title">工作台概览</h1><p>${dashboardDateFormat.format(now)}<span class="dash-meta-dot">·</span>${manager()?'团队工作范围':'我的工作范围'}</p></div>
+          <div><h1 id="dashboard-title">工作台概览</h1><p>${esc(window.WA_TZ ? `${window.WA_TZ.fullDate(now)} · ${window.WA_TZ.label()}（${window.WA_TZ.abbr(now)}）` : dashboardDateFormat.format(now))}<span class="dash-meta-dot">·</span>${manager()?'团队工作范围':'我的工作范围'}</p></div>
           <div class="dash-header-actions">${fidButton('新增客户','addCustomer','UserRoundPlus','dash-secondary')}
             <a ${dashboardTabLink('chat')} class="fid-btn dash-primary">${icon('MessagesSquare')}在线聊天${icon('ChevronRight')}</a>
           </div>
@@ -4655,7 +4783,7 @@ function lcShortDueLabel(due, now = Date.now()) {
             ? filtered.map(item => {
                 const cat = item.category || 'profile';
                 return `<div class="lc-timeline-item cat-${esc(cat)}">
-                  <div class="lc-timeline-top"><strong>${esc(item.by)}</strong><span>${esc(item.time || fidDate(item.createdAt))}</span></div>
+                  <div class="lc-timeline-top"><strong>${esc(item.by)}</strong><span>${esc(item.createdAt ? fidDate(item.createdAt) : (item.time || '—'))}</span></div>
                   <div class="lc-timeline-text">${esc(item.text)}</div>
                 </div>`;
               }).join('')
@@ -4716,7 +4844,7 @@ function lcShortDueLabel(due, now = Date.now()) {
           </div>
           <div class="lc-qual-grid">
             <label class="lc-field"><span>订单号</span><input class="fid-input" type="text" data-text-input name="number" required maxlength="40" placeholder="如 ORD-202611-105 / 1Z999AA"></label>
-            <label class="lc-field"><span>下单时间</span><input class="fid-input" type="datetime-local" name="placedAt" required value="${inputDate(new Date().toISOString())}"></label>
+            <label class="lc-field"><span>下单时间（${esc(window.WA_TZ?.shortLabel?.() || '本地')}）</span><input class="fid-input" type="datetime-local" name="placedAt" required value="${inputDate(new Date().toISOString())}"></label>
           </div>
           <div id="form-error" class="form-error" role="alert"></div>
         </form>`;
@@ -5356,7 +5484,7 @@ function lcShortDueLabel(due, now = Date.now()) {
       `${fidFormRow('目标客户', `<select class="fid-select" style="width:100%" name="customer">${list.map(x => option(x.id, `${x.name}（${account(x.account)?.name || '未绑号'}${lcIsClosed(x) ? ' · 已结束跟进' : ''}）`, c?.id)).join('')}</select>`, '', true)}
        ${closed ? '<p class="fid-field-help" style="margin:0 0 12px">该客户已结束跟进。保存后重新纳入跟进闭环，历史记录全部保留。</p>' : ''}
        ${fidFormRow('跟进事项', `<input class="fid-input" style="width:100%" name="title" required maxlength="100" value="${esc(closed ? '重新联系并了解最新需求' : '跟进客户最新反馈')}" placeholder="写清本次跟进要达成的具体目标">`, '', true)}
-       ${fidFormRow('提醒时间', `<input class="fid-input" style="width:100%" type="datetime-local" id="lc-due-input" name="due" required value="${inputDate(new Date(Date.now() + 24 * 3600000).toISOString())}">
+       ${fidFormRow(`提醒时间（${window.WA_TZ?.shortLabel?.() || '本地'}）`, `<input class="fid-input" style="width:100%" type="datetime-local" id="lc-due-input" name="due" required value="${inputDate(new Date(Date.now() + 24 * 3600000).toISOString())}">
          <div class="lc-quick-dates">
            <button type="button" data-action="lcQuickDue" data-id="2">2小时后</button>
            <button type="button" data-action="lcQuickDue" data-id="24">明天此时</button>
@@ -5403,7 +5531,7 @@ function lcShortDueLabel(due, now = Date.now()) {
        <div class="lc-card-block" id="lc-complete-next-block" style="background:var(--color-surface-alt)">
          <div class="lc-qual-grid">
            <label class="lc-field full"><span>下次跟进事项</span><input class="fid-input" name="nextTitle" required value="跟进客户最新反馈"></label>
-           <label class="lc-field"><span>下次提醒时间</span><input class="fid-input" type="datetime-local" id="lc-due-input" name="nextDue" value="${inputDate(new Date(Date.now() + 48 * 3600000).toISOString())}"></label>
+           <label class="lc-field"><span>下次提醒时间（${esc(window.WA_TZ?.shortLabel?.() || '本地')}）</span><input class="fid-input" type="datetime-local" id="lc-due-input" name="nextDue" value="${inputDate(new Date(Date.now() + 48 * 3600000).toISOString())}"></label>
            <label class="lc-field"><span>优先级</span><select class="fid-select" name="nextPriority">${fidOption([['normal', '普通'], ['high', '重点优先']], 'normal')}</select></label>
          </div>
        </div>
@@ -5668,7 +5796,7 @@ function lcShortDueLabel(due, now = Date.now()) {
       if (!c || !myCustomers().includes(c)) return;
       const tomorrow = lcSnoozeDate('tomorrow');
       fidForm(`安排跟进日期 · ${c.name}`, 'lc-snooze', `<input type="hidden" name="customer" value="${esc(c.id)}">
-        ${fidFormRow('跟进日期', `<input class="fid-input" style="width:100%" type="date" name="due" required value="${tomorrow}" min="${lcLocalDateStr()}">`, '', true)}
+        ${fidFormRow(`跟进日期（${window.WA_TZ?.label?.() || '当前时区'}）`, `<input class="fid-input" style="width:100%" type="date" name="due" required value="${tomorrow}" min="${lcLocalDateStr()}">`, '', true)}
         ${fidFormRow('一句话备忘', `<input class="fid-input" style="width:100%" name="title" maxlength="80" placeholder="选填，默认：跟进客户">`)}`, '确 定');
     },
     lcWakeAction: kind => {
@@ -5743,7 +5871,7 @@ function lcShortDueLabel(due, now = Date.now()) {
       const c = customer(v('customerId'));
       if (!c || !myCustomers().includes(c)) return;
       const number = v('number');
-      const placed = new Date(v('placedAt'));
+      const placed = new Date(lcParseDateTimeInput(v('placedAt')));
       if (!number) return error('请填写订单号。');
       if (Number.isNaN(placed.getTime())) return error('请填写有效的下单时间。');
       if (placed.getTime() > Date.now()) return error('下单时间不能晚于当前时间。');
@@ -5762,7 +5890,7 @@ function lcShortDueLabel(due, now = Date.now()) {
     'lc-followup-form': (f, v) => {
       const c = customer(v('customer'));
       if (!c || !v('title') || !v('due')) return error('请填写完整的客户、事项和计划时间。');
-      const due = new Date(v('due'));
+      const due = new Date(lcParseDateTimeInput(v('due')));
       if (Number.isNaN(due.getTime())) return error('请填写有效的跟进时间。');
       if (lcIsClosed(c)) lcReopenEngagement(c);
       lcCreateTask({
@@ -5807,7 +5935,7 @@ function lcShortDueLabel(due, now = Date.now()) {
       const c = customer(t.customer);
       if (!c) return;
       const closing = v('nextAction') === 'close';
-      const due = new Date(v('nextDue'));
+      const due = new Date(lcParseDateTimeInput(v('nextDue')));
       if (closing && !v('closeReason')) return error('请填写结束跟进的原因。');
       if (!closing && (!v('nextTitle') || Number.isNaN(due.getTime()))) return error('请填写下次跟进事项和提醒时间，或选择结束跟进。');
       t.done = true;
@@ -5981,6 +6109,14 @@ function lcShortDueLabel(due, now = Date.now()) {
       }
     }
     for (const btn of form.querySelectorAll('[data-lc-close-reason]')) btn.classList.toggle('active', btn === chip);
+  });
+  window.addEventListener('wa-tz-changed', e => {
+    if (ui.view === 'inbox' && typeof openwaRefresh === 'function') openwaRefresh();
+    else render();
+    if ($('#dialog')?.open && $('#dialog .lc-dossier')) lcRefreshOpenDossier(ui.customer);
+    const label = e.detail?.info?.label || window.WA_TZ?.label?.() || '';
+    const ab = window.WA_TZ?.abbr?.() || '';
+    if (label) toast(`已切换至${label}${ab ? `（${ab}）` : ''}，全站时间已同步`);
   });
 
   // AI capabilities: the single integration point for every AI feature (translation today).

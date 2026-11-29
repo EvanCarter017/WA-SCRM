@@ -23,33 +23,34 @@
   const tone = c => String(c.color || '').replace(/[^a-z]/g, '') || 'jade';
   const nextPubId = prefix => 'pub_' + prefix + Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
 
-  // Unified task-date & overdue rules (identical to task-dates.cjs / sub-site app / server overview).
+  // Unified task-date & overdue rules (bound to window.WA_TZ; identical to task-dates.cjs / sub-site app / server overview).
   const PURE_DATE = /^(\d{4})-(\d{2})-(\d{2})$/;
   const WEEKDAYS = ['日', '一', '二', '三', '四', '五', '六'];
   const taskStartMs = due => {
     if (!due) return NaN;
     const m = PURE_DATE.exec(String(due).trim());
-    return m ? new Date(Number(m[1]), Number(m[2]) - 1, Number(m[3]), 0, 0, 0, 0).getTime() : new Date(due).getTime();
+    if (m) return window.WA_TZ ? window.WA_TZ.wallToUtc(Number(m[1]), Number(m[2]), Number(m[3]), 0, 0, 0, 0) : new Date(Number(m[1]), Number(m[2]) - 1, Number(m[3]), 0, 0, 0, 0).getTime();
+    return new Date(due).getTime();
   };
   const taskOverdueMs = due => {
     if (!due) return NaN;
     const m = PURE_DATE.exec(String(due).trim());
-    return m ? new Date(Number(m[1]), Number(m[2]) - 1, Number(m[3]), 23, 59, 59, 999).getTime() : new Date(due).getTime();
+    if (m) return window.WA_TZ ? window.WA_TZ.wallToUtc(Number(m[1]), Number(m[2]), Number(m[3]), 23, 59, 59, 999) : new Date(Number(m[1]), Number(m[2]) - 1, Number(m[3]), 23, 59, 59, 999).getTime();
+    return new Date(due).getTime();
   };
   const taskIsOverdue = (due, now = Date.now()) => { const ms = taskOverdueMs(due); return Number.isFinite(ms) && now > ms; };
   const taskIsToday = (due, now = Date.now()) => {
     const start = taskStartMs(due);
     if (!Number.isFinite(start)) return false;
-    const d = new Date(now), s = new Date(start);
-    return s.getFullYear() === d.getFullYear() && s.getMonth() === d.getMonth() && s.getDate() === d.getDate();
+    return dayOf(start) === dayOf(now);
   };
   const taskIsDue = (due, now = Date.now()) => taskIsOverdue(due, now) || taskIsToday(due, now);
   const taskShortDue = due => {
     const start = taskStartMs(due);
     if (!Number.isFinite(start)) return '未设置';
-    const d = new Date(start);
     if (taskIsToday(due)) return PURE_DATE.test(String(due).trim()) ? '今天' : `今天 ${clock(start)}`;
-    return `${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}（周${WEEKDAYS[d.getDay()]}）`;
+    const p = window.WA_TZ ? window.WA_TZ.parts(start) : (() => { const d = new Date(start); return { month: d.getMonth() + 1, day: d.getDate(), weekday: d.getDay() }; })();
+    return `${String(p.month).padStart(2, '0')}-${String(p.day).padStart(2, '0')}（周${WEEKDAYS[p.weekday]}）`;
   };
   const awaitingSuppressed = (task, lastInboundAt, now = Date.now()) => {
     if (!task || task.done) return false;
@@ -97,13 +98,14 @@
     }
   }
 
-  // ---- days and times ----
-  const dayOf = at => new Date(at).toLocaleDateString('sv-SE');
-  const clock = at => new Date(at).toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit', hour12: false });
-  const dayWord = at => (dayOf(at) === dayOf(Date.now()) ? '今天' : dayOf(at) === dayOf(Date.now() - 86400000) ? '昨天' : dayOf(at));
+  // ---- days and times (bound to window.WA_TZ) ----
+  const dayOf = at => (window.WA_TZ ? window.WA_TZ.day(at) : new Date(at).toLocaleDateString('sv-SE'));
+  const prevDayOf = at => (window.WA_TZ ? window.WA_TZ.prevDay(at) : dayOf(at - 86400000));
+  const clock = at => (window.WA_TZ ? window.WA_TZ.clock(at) : new Date(at).toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit', hour12: false }));
+  const dayWord = at => (window.WA_TZ ? window.WA_TZ.dayWord(at) : (dayOf(at) === dayOf(Date.now()) ? '今天' : dayOf(at) === prevDayOf(Date.now()) ? '昨天' : dayOf(at)));
   const time = value => (Number.isFinite(value) ? value : 0);
-  const fullDate = value => (!value || Number.isNaN(new Date(value).getTime()) ? '—' : new Date(value).toLocaleString('sv-SE').slice(0, 16));
-  const lastLabel = c => (!time(c.lastAt) ? c.last || '' : dayOf(c.lastAt) === dayOf(Date.now()) ? clock(c.lastAt) : dayOf(c.lastAt) === dayOf(Date.now() - 86400000) ? '昨天' : dayOf(c.lastAt).slice(5));
+  const fullDate = value => (window.WA_TZ ? window.WA_TZ.dateTime(value) : (!value || Number.isNaN(new Date(value).getTime()) ? '—' : new Date(value).toLocaleString('sv-SE').slice(0, 16)));
+  const lastLabel = c => (!time(c.lastAt) ? c.last || '' : dayOf(c.lastAt) === dayOf(Date.now()) ? clock(c.lastAt) : dayOf(c.lastAt) === prevDayOf(Date.now()) ? '昨天' : dayOf(c.lastAt).slice(5));
   const messageDay = m => (time(m.at) ? dayWord(m.at) : String(m.time || '').startsWith('昨天') ? '昨天' : '今天');
   const messageTime = m => (time(m.at) ? clock(m.at) : String(m.time || '').replace('昨天 ', ''));
   const ordered = list => list.map((c, i) => [c, i]).sort((x, y) => time(y[0].lastAt) - time(x[0].lastAt) || x[1] - y[1]).map(x => x[0]);
@@ -142,8 +144,9 @@
       state.loading = true;
       render();
     }
+    const tzOff = window.WA_TZ ? window.WA_TZ.offset() : new Date().getTimezoneOffset();
     const [list, accounts, sharedRes, matRes] = await Promise.all([
-      get('/api/auth/sites/overview' + '?tzOffset=' + new Date().getTimezoneOffset()),
+      get('/api/auth/sites/overview' + '?tzOffset=' + tzOff),
       get('/api/auth/users'),
       get('/api/site/shared'),
       get('/api/site/materials'),
@@ -948,9 +951,10 @@
         : state.tab === 'materials'
           ? `<div class="fid-master-bar"><h1>素材管理</h1><button type="button" class="fid-btn" data-master="reload">${icon('RefreshCw')}刷新</button><p>统一管理公共素材区与各员工文件夹；所有成员均可全局查看、预览并在聊天中一键发送。</p></div>${masterMaterialsHTML()}`
           : `<div class="fid-master-bar"><h1>今日作战总览</h1>${state.provisioned || state.user?.role === 'admin' ? `<button type="button" class="fid-btn blue" data-master="create">${icon('UserRoundPlus')}新建账号</button>` : ''}<button type="button" class="fid-btn" data-master="reload">${icon('RefreshCw')}刷新</button><p>实时汇总各子站号码健康度、超时未回、待办逾期与网页发送占比。异常号码自动标红置顶，点击数字或「查看」可只读穿透巡检。</p></div>${listHTML()}${managersHTML()}${openwaMonitorHTML()}`;
-    root.innerHTML = `<header class="fid-master-top"><div class="fid-sign-in-brand" translate="no"><span class="brand-symbol" data-icon="MessagesSquare"></span><strong>WA Desk SCRM</strong></div><span class="fid-master-title">主管视图</span>${navTabs}<span class="fid-master-user">已登录：${esc(state.user.name)}（${esc(state.user.username)}）</span><button type="button" class="fid-btn" data-master="leave">${icon('LogOut')}退出登录</button></header>
+    root.innerHTML = `<header class="fid-master-top"><div class="fid-sign-in-brand" translate="no"><span class="brand-symbol" data-icon="MessagesSquare"></span><strong>WA Desk SCRM</strong></div><span class="fid-master-title">主管视图</span>${navTabs}<div class="wa-tz-switcher" data-wa-tz-host="master"></div><span class="fid-master-user">已登录：${esc(state.user.name)}（${esc(state.user.username)}）</span><button type="button" class="fid-btn" data-master="leave">${icon('LogOut')}退出登录</button></header>
       <div class="fid-master-body">${mainBody}</div>`;
     paintIcons(root);
+    window.WA_TZ?.mount(root.querySelector('[data-wa-tz-host]'));
     showEnd();
   }
   function showEnd() {
@@ -1207,6 +1211,11 @@
       if (box.id === 'master-messages' && box.scrollTop !== state.endTop) state.atEnd = box.scrollHeight - box.scrollTop - box.clientHeight < 40;
     }, true);
     root.addEventListener('load', event => { if (state.atEnd && event.target.tagName === 'IMG' && event.target.closest('#master-messages')) showEnd(); }, true);
+    window.addEventListener('wa-tz-changed', () => {
+      if (!state.user) return;
+      render();
+      load(true);
+    });
     return load();
   };
 })();

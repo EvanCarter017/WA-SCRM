@@ -406,7 +406,7 @@
             ? filtered.map(item => {
                 const cat = item.category || 'profile';
                 return `<div class="lc-timeline-item cat-${esc(cat)}">
-                  <div class="lc-timeline-top"><strong>${esc(item.by)}</strong><span>${esc(item.time || fidDate(item.createdAt))}</span></div>
+                  <div class="lc-timeline-top"><strong>${esc(item.by)}</strong><span>${esc(item.createdAt ? fidDate(item.createdAt) : (item.time || '—'))}</span></div>
                   <div class="lc-timeline-text">${esc(item.text)}</div>
                 </div>`;
               }).join('')
@@ -467,7 +467,7 @@
           </div>
           <div class="lc-qual-grid">
             <label class="lc-field"><span>订单号</span><input class="fid-input" type="text" data-text-input name="number" required maxlength="40" placeholder="如 ORD-202611-105 / 1Z999AA"></label>
-            <label class="lc-field"><span>下单时间</span><input class="fid-input" type="datetime-local" name="placedAt" required value="${inputDate(new Date().toISOString())}"></label>
+            <label class="lc-field"><span>下单时间（${esc(window.WA_TZ?.shortLabel?.() || '本地')}）</span><input class="fid-input" type="datetime-local" name="placedAt" required value="${inputDate(new Date().toISOString())}"></label>
           </div>
           <div id="form-error" class="form-error" role="alert"></div>
         </form>`;
@@ -1107,7 +1107,7 @@
       `${fidFormRow('目标客户', `<select class="fid-select" style="width:100%" name="customer">${list.map(x => option(x.id, `${x.name}（${account(x.account)?.name || '未绑号'}${lcIsClosed(x) ? ' · 已结束跟进' : ''}）`, c?.id)).join('')}</select>`, '', true)}
        ${closed ? '<p class="fid-field-help" style="margin:0 0 12px">该客户已结束跟进。保存后重新纳入跟进闭环，历史记录全部保留。</p>' : ''}
        ${fidFormRow('跟进事项', `<input class="fid-input" style="width:100%" name="title" required maxlength="100" value="${esc(closed ? '重新联系并了解最新需求' : '跟进客户最新反馈')}" placeholder="写清本次跟进要达成的具体目标">`, '', true)}
-       ${fidFormRow('提醒时间', `<input class="fid-input" style="width:100%" type="datetime-local" id="lc-due-input" name="due" required value="${inputDate(new Date(Date.now() + 24 * 3600000).toISOString())}">
+       ${fidFormRow(`提醒时间（${window.WA_TZ?.shortLabel?.() || '本地'}）`, `<input class="fid-input" style="width:100%" type="datetime-local" id="lc-due-input" name="due" required value="${inputDate(new Date(Date.now() + 24 * 3600000).toISOString())}">
          <div class="lc-quick-dates">
            <button type="button" data-action="lcQuickDue" data-id="2">2小时后</button>
            <button type="button" data-action="lcQuickDue" data-id="24">明天此时</button>
@@ -1154,7 +1154,7 @@
        <div class="lc-card-block" id="lc-complete-next-block" style="background:var(--color-surface-alt)">
          <div class="lc-qual-grid">
            <label class="lc-field full"><span>下次跟进事项</span><input class="fid-input" name="nextTitle" required value="跟进客户最新反馈"></label>
-           <label class="lc-field"><span>下次提醒时间</span><input class="fid-input" type="datetime-local" id="lc-due-input" name="nextDue" value="${inputDate(new Date(Date.now() + 48 * 3600000).toISOString())}"></label>
+           <label class="lc-field"><span>下次提醒时间（${esc(window.WA_TZ?.shortLabel?.() || '本地')}）</span><input class="fid-input" type="datetime-local" id="lc-due-input" name="nextDue" value="${inputDate(new Date(Date.now() + 48 * 3600000).toISOString())}"></label>
            <label class="lc-field"><span>优先级</span><select class="fid-select" name="nextPriority">${fidOption([['normal', '普通'], ['high', '重点优先']], 'normal')}</select></label>
          </div>
        </div>
@@ -1419,7 +1419,7 @@
       if (!c || !myCustomers().includes(c)) return;
       const tomorrow = lcSnoozeDate('tomorrow');
       fidForm(`安排跟进日期 · ${c.name}`, 'lc-snooze', `<input type="hidden" name="customer" value="${esc(c.id)}">
-        ${fidFormRow('跟进日期', `<input class="fid-input" style="width:100%" type="date" name="due" required value="${tomorrow}" min="${lcLocalDateStr()}">`, '', true)}
+        ${fidFormRow(`跟进日期（${window.WA_TZ?.label?.() || '当前时区'}）`, `<input class="fid-input" style="width:100%" type="date" name="due" required value="${tomorrow}" min="${lcLocalDateStr()}">`, '', true)}
         ${fidFormRow('一句话备忘', `<input class="fid-input" style="width:100%" name="title" maxlength="80" placeholder="选填，默认：跟进客户">`)}`, '确 定');
     },
     lcWakeAction: kind => {
@@ -1494,7 +1494,7 @@
       const c = customer(v('customerId'));
       if (!c || !myCustomers().includes(c)) return;
       const number = v('number');
-      const placed = new Date(v('placedAt'));
+      const placed = new Date(lcParseDateTimeInput(v('placedAt')));
       if (!number) return error('请填写订单号。');
       if (Number.isNaN(placed.getTime())) return error('请填写有效的下单时间。');
       if (placed.getTime() > Date.now()) return error('下单时间不能晚于当前时间。');
@@ -1513,7 +1513,7 @@
     'lc-followup-form': (f, v) => {
       const c = customer(v('customer'));
       if (!c || !v('title') || !v('due')) return error('请填写完整的客户、事项和计划时间。');
-      const due = new Date(v('due'));
+      const due = new Date(lcParseDateTimeInput(v('due')));
       if (Number.isNaN(due.getTime())) return error('请填写有效的跟进时间。');
       if (lcIsClosed(c)) lcReopenEngagement(c);
       lcCreateTask({
@@ -1558,7 +1558,7 @@
       const c = customer(t.customer);
       if (!c) return;
       const closing = v('nextAction') === 'close';
-      const due = new Date(v('nextDue'));
+      const due = new Date(lcParseDateTimeInput(v('nextDue')));
       if (closing && !v('closeReason')) return error('请填写结束跟进的原因。');
       if (!closing && (!v('nextTitle') || Number.isNaN(due.getTime()))) return error('请填写下次跟进事项和提醒时间，或选择结束跟进。');
       t.done = true;
@@ -1732,4 +1732,12 @@
       }
     }
     for (const btn of form.querySelectorAll('[data-lc-close-reason]')) btn.classList.toggle('active', btn === chip);
+  });
+  window.addEventListener('wa-tz-changed', e => {
+    if (ui.view === 'inbox' && typeof openwaRefresh === 'function') openwaRefresh();
+    else render();
+    if ($('#dialog')?.open && $('#dialog .lc-dossier')) lcRefreshOpenDossier(ui.customer);
+    const label = e.detail?.info?.label || window.WA_TZ?.label?.() || '';
+    const ab = window.WA_TZ?.abbr?.() || '';
+    if (label) toast(`已切换至${label}${ab ? `（${ab}）` : ''}，全站时间已同步`);
   });

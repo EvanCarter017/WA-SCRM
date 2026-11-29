@@ -23,7 +23,7 @@
   const customerMenu = ['customers','chat-records','tags','tag-stats','followups'];
   // Empty while the materials screen is hidden (plan 032): it comes back with real files.
   const operationsMenu = [];
-  const fidDate = v => !v ? '—' : Number.isNaN(new Date(v).getTime()) ? String(v) : new Date(v).toLocaleString('sv-SE').slice(0,16);
+  const fidDate = v => lcFormatDateTime(v);
   const fidDay = (offset=0) => new Date(Date.now()+offset*86400000).toISOString();
   const fidStages = ['新客户','跟进中','已报价','已成交','培育中'];
   const fidPerms = ['账号列表','WhatsApp API','客户列表','标签管理','跟进记录'];

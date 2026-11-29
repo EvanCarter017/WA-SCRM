@@ -607,5 +607,195 @@
     }, true);
   })();
 
+  // Global site-wide display & scheduling timezone controller (Beijing / US West / US East, auto DST).
+  (function installTimezoneController() {
+    const STORAGE_KEY = 'wa-scrm-tz';
+    const ZONES = [
+      { id: 'Asia/Shanghai', label: '北京时间', short: '北京' },
+      { id: 'America/Los_Angeles', label: '美西时间', short: '美西' },
+      { id: 'America/New_York', label: '美东时间', short: '美东' },
+    ];
+    const WEEKDAYS = ['日', '一', '二', '三', '四', '五', '六'];
+    const WEEKDAY_IDX = { Sun: 0, Mon: 1, Tue: 2, Wed: 3, Thu: 4, Fri: 5, Sat: 6 };
+    const dtfCache = new Map();
+    const validZone = id => (ZONES.some(z => z.id === id) ? id : ZONES[0].id);
+
+    let activeZone = ZONES[0].id;
+    try { activeZone = validZone(localStorage.getItem(STORAGE_KEY) || ZONES[0].id); } catch {}
+
+    const getDtf = tz => {
+      let fmt = dtfCache.get(tz);
+      if (!fmt) {
+        fmt = new Intl.DateTimeFormat('en-US', {
+          timeZone: tz,
+          year: 'numeric',
+          month: '2-digit',
+          day: '2-digit',
+          hour: '2-digit',
+          minute: '2-digit',
+          second: '2-digit',
+          hourCycle: 'h23',
+          weekday: 'short',
+        });
+        dtfCache.set(tz, fmt);
+      }
+      return fmt;
+    };
+    const parts = (ms = Date.now(), tz = activeZone) => {
+      const t = ms instanceof Date ? ms.getTime() : Number(ms);
+      const list = getDtf(tz).formatToParts(new Date(Number.isFinite(t) ? t : Date.now()));
+      let year = 0, month = 0, day = 0, hour = 0, minute = 0, second = 0, weekday = 0;
+      for (const p of list) {
+        if (p.type === 'year') year = Number(p.value);
+        else if (p.type === 'month') month = Number(p.value);
+        else if (p.type === 'day') day = Number(p.value);
+        else if (p.type === 'hour') hour = Number(p.value) % 24;
+        else if (p.type === 'minute') minute = Number(p.value);
+        else if (p.type === 'second') second = Number(p.value);
+        else if (p.type === 'weekday') weekday = WEEKDAY_IDX[p.value] ?? 0;
+      }
+      return { year, month, day, hour, minute, second, weekday };
+    };
+    const offset = (ms = Date.now(), tz = activeZone) => {
+      const t = ms instanceof Date ? ms.getTime() : Number(ms);
+      const p = parts(t, tz);
+      return Math.round((t - Date.UTC(p.year, p.month - 1, p.day, p.hour, p.minute, p.second)) / 60000);
+    };
+    const wallToUtc = (year, month, day, hour, minute, second, msPart, tz = activeZone) => {
+      const guess = Date.UTC(year, month - 1, day, hour, minute, second, msPart);
+      const off1 = offset(guess, tz);
+      let utc = guess + off1 * 60000;
+      const off2 = offset(utc, tz);
+      if (off2 !== off1) utc = guess + off2 * 60000;
+      return utc;
+    };
+    const abbr = (ms = Date.now(), tz = activeZone) => {
+      if (tz === 'Asia/Shanghai') return 'UTC+8';
+      const off = offset(ms, tz);
+      if (tz === 'America/Los_Angeles') return off === 420 ? 'PDT' : 'PST';
+      if (tz === 'America/New_York') return off === 240 ? 'EDT' : 'EST';
+      const sign = off <= 0 ? '+' : '-';
+      return 'UTC' + sign + String(Math.abs(off) / 60);
+    };
+    const clock = (ms = Date.now(), tz = activeZone) => {
+      const t = ms instanceof Date ? ms.getTime() : Number(ms);
+      if (!Number.isFinite(t)) return '';
+      const p = parts(t, tz);
+      return `${String(p.hour).padStart(2, '0')}:${String(p.minute).padStart(2, '0')}`;
+    };
+    const day = (ms = Date.now(), tz = activeZone) => {
+      const t = ms instanceof Date ? ms.getTime() : Number(ms);
+      if (!Number.isFinite(t)) return '';
+      const p = parts(t, tz);
+      return `${p.year}-${String(p.month).padStart(2, '0')}-${String(p.day).padStart(2, '0')}`;
+    };
+    const prevDay = (ms = Date.now(), tz = activeZone) => {
+      const t = ms instanceof Date ? ms.getTime() : Number(ms);
+      if (!Number.isFinite(t)) return '';
+      const p = parts(t, tz);
+      const d = new Date(Date.UTC(p.year, p.month - 1, p.day - 1));
+      return `${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, '0')}-${String(d.getUTCDate()).padStart(2, '0')}`;
+    };
+    const dayWord = (ms, now = Date.now(), tz = activeZone) => {
+      const d = day(ms, tz);
+      if (!d) return '';
+      if (d === day(now, tz)) return '今天';
+      if (d === prevDay(now, tz)) return '昨天';
+      return d;
+    };
+    const dateTime = (value, tz = activeZone) => {
+      if (!value) return '—';
+      const t = value instanceof Date ? value.getTime() : (typeof value === 'number' ? value : Date.parse(value));
+      if (!Number.isFinite(t)) return String(value);
+      const p = parts(t, tz);
+      return `${p.year}-${String(p.month).padStart(2, '0')}-${String(p.day).padStart(2, '0')} ${String(p.hour).padStart(2, '0')}:${String(p.minute).padStart(2, '0')}`;
+    };
+    const fullDate = (ms = Date.now(), tz = activeZone) => {
+      const p = parts(ms, tz);
+      return `${p.year}年${p.month}月${p.day}日星期${WEEKDAYS[p.weekday]}`;
+    };
+    const info = () => ZONES.find(z => z.id === activeZone) || ZONES[0];
+    const indexOf = () => Math.max(0, ZONES.findIndex(z => z.id === activeZone));
+
+    function syncHost(host) {
+      if (!host) return;
+      if (!host.querySelector('.wa-tz-slider')) {
+        host.innerHTML =
+          '<span class="wa-tz-clock" title="">' +
+            '<svg class="wa-tz-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><polyline points="12 7 12 12 15.5 14"/></svg>' +
+            '<strong class="wa-tz-now"></strong>' +
+            '<span class="wa-tz-abbr"></span>' +
+          '</span>' +
+          '<div class="wa-tz-slider" role="radiogroup" aria-label="站内显示时区" data-index="0">' +
+            '<span class="wa-tz-thumb" aria-hidden="true"></span>' +
+            ZONES.map(z => `<button type="button" class="wa-tz-opt" role="radio" aria-checked="false" data-wa-tz="${z.id}"><span class="wa-tz-full">${z.label}</span><span class="wa-tz-short">${z.short}</span></button>`).join('') +
+          '</div>';
+      }
+      const idx = indexOf(), cur = info(), now = Date.now(), ab = abbr(now), tm = clock(now), dt = day(now), wk = WEEKDAYS[parts(now).weekday];
+      const slider = host.querySelector('.wa-tz-slider');
+      if (slider) slider.dataset.index = String(idx);
+      for (const btn of host.querySelectorAll('.wa-tz-opt')) {
+        const on = btn.dataset.waTz === activeZone;
+        btn.classList.toggle('active', on);
+        btn.setAttribute('aria-checked', on ? 'true' : 'false');
+      }
+      const nowEl = host.querySelector('.wa-tz-now');
+      if (nowEl) nowEl.textContent = tm;
+      const abbrEl = host.querySelector('.wa-tz-abbr');
+      if (abbrEl) abbrEl.textContent = ab;
+      const clockEl = host.querySelector('.wa-tz-clock');
+      if (clockEl) clockEl.title = `${cur.label}（${ab}） · ${dt} 周${wk} ${tm}`;
+    }
+    const syncAll = () => {
+      for (const host of document.querySelectorAll('[data-wa-tz-host]')) syncHost(host);
+    };
+    function set(nextZone) {
+      const next = validZone(nextZone);
+      if (next === activeZone) return;
+      activeZone = next;
+      try { localStorage.setItem(STORAGE_KEY, activeZone); } catch {}
+      syncAll();
+      window.dispatchEvent(new CustomEvent('wa-tz-changed', { detail: { zone: activeZone, info: info() } }));
+    }
+
+    document.addEventListener('click', event => {
+      const btn = event.target.closest?.('[data-wa-tz]');
+      if (!btn) return;
+      event.preventDefault();
+      set(btn.dataset.waTz);
+    });
+    window.addEventListener('storage', event => {
+      if (event.key !== STORAGE_KEY || !event.newValue) return;
+      const next = validZone(event.newValue);
+      if (next === activeZone) return;
+      activeZone = next;
+      syncAll();
+      window.dispatchEvent(new CustomEvent('wa-tz-changed', { detail: { zone: activeZone, info: info() } }));
+    });
+    setInterval(syncAll, 15000);
+
+    window.WA_TZ = {
+      ZONES,
+      zone: () => activeZone,
+      info,
+      label: () => info().label,
+      shortLabel: () => info().short,
+      parts,
+      offset,
+      wallToUtc,
+      abbr,
+      clock,
+      day,
+      prevDay,
+      dayWord,
+      dateTime,
+      fullDate,
+      set,
+      mount: syncHost,
+      sync: syncAll,
+    };
+    syncAll();
+  })();
+
   begin();
 })();

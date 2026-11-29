@@ -1,14 +1,21 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const {
+  lcTzOffsetAt,
   lcTaskStartMs,
   lcTaskOverdueMs,
   lcTaskIsOverdue,
   lcTaskIsToday,
   lcTaskIsDue,
   lcLocalDateStr,
+  lcPrevDateStr,
+  lcFormatClock,
+  lcFormatDateTime,
+  lcFormatDateTimeInput,
+  lcParseDateTimeInput,
   lcSnoozeDate,
   lcAwaitingTaskSuppressed,
+  lcShortDueLabel,
 } = require('./task-dates.cjs');
 
 test('pure YYYY-MM-DD dates use local midnight activation and local 23:59:59.999 overdue cutoff (never UTC midnight)', () => {
@@ -79,4 +86,67 @@ test('explicit tzOffsetMinutes aligns day boundary and overdue across UTC vs UTC
   const task = { id: 't_tz', due: '2026-11-29', scheduledAt: Date.UTC(2026, 10, 27, 10, 0, 0), done: false };
   assert.equal(lcAwaitingTaskSuppressed(task, Date.UTC(2026, 10, 27, 9, 0, 0), utcEvening, -480), false);
   assert.equal(lcAwaitingTaskSuppressed(task, Date.UTC(2026, 10, 27, 9, 0, 0), utcEvening, 0), true);
+});
+
+test('IANA timezones (Beijing / US West / US East) handle cross-day formatting, Snooze, overdue and DST accurately', () => {
+  // 2026-11-29T19:00:00Z == Mon 2026-11-30 03:00 Beijing == Sun 2026-11-29 11:00 LA (PST) == Sun 2026-11-29 14:00 NY (EST)
+  const winterInstant = Date.UTC(2026, 10, 29, 19, 0, 0, 0);
+  assert.equal(lcTzOffsetAt(winterInstant, 'Asia/Shanghai'), -480);
+  assert.equal(lcTzOffsetAt(winterInstant, 'America/Los_Angeles'), 480);
+  assert.equal(lcTzOffsetAt(winterInstant, 'America/New_York'), 300);
+
+  // Summer DST check: 2026-07-15T19:00:00Z == LA PDT (+420, 12:00) == NY EDT (+240, 15:00)
+  const summerInstant = Date.UTC(2026, 6, 15, 19, 0, 0, 0);
+  assert.equal(lcTzOffsetAt(summerInstant, 'America/Los_Angeles'), 420);
+  assert.equal(lcTzOffsetAt(summerInstant, 'America/New_York'), 240);
+  assert.equal(lcFormatClock(summerInstant, 'America/Los_Angeles'), '12:00');
+  assert.equal(lcFormatClock(summerInstant, 'America/New_York'), '15:00');
+
+  // Same instant formats to different dates & clocks across the 3 zones
+  assert.equal(lcFormatDateTime(winterInstant, 'Asia/Shanghai'), '2026-11-30 03:00');
+  assert.equal(lcFormatDateTime(winterInstant, 'America/Los_Angeles'), '2026-11-29 11:00');
+  assert.equal(lcFormatDateTime(winterInstant, 'America/New_York'), '2026-11-29 14:00');
+  assert.equal(lcPrevDateStr(winterInstant, 'Asia/Shanghai'), '2026-11-29');
+  assert.equal(lcPrevDateStr(winterInstant, 'America/Los_Angeles'), '2026-11-28');
+
+  // Snooze buttons reflect the active timezone's weekday (Monday in Beijing vs Sunday in US West)
+  assert.equal(lcSnoozeDate('tomorrow', winterInstant, 'Asia/Shanghai'), '2026-12-01');
+  assert.equal(lcSnoozeDate('nextMonday', winterInstant, 'Asia/Shanghai'), '2026-12-07');
+  assert.equal(lcSnoozeDate('tomorrow', winterInstant, 'America/Los_Angeles'), '2026-11-30');
+  assert.equal(lcSnoozeDate('nextMonday', winterInstant, 'America/Los_Angeles'), '2026-11-30');
+
+  // Overdue / due-today boundaries follow the selected timezone
+  assert.equal(lcTaskIsOverdue('2026-11-29', winterInstant, 'Asia/Shanghai'), true);
+  assert.equal(lcTaskIsOverdue('2026-11-29', winterInstant, 'America/Los_Angeles'), false);
+  assert.equal(lcTaskIsToday('2026-11-29', winterInstant, 'America/Los_Angeles'), true);
+  assert.equal(lcShortDueLabel('2026-11-29', winterInstant, 'America/Los_Angeles'), '今天');
+  assert.equal(lcShortDueLabel('2026-11-29', winterInstant, 'Asia/Shanghai'), '11-29（周日）');
+
+  // datetime-local format & parse round-trip in both winter and summer DST
+  for (const [instant, tz] of [
+    [winterInstant, 'Asia/Shanghai'],
+    [winterInstant, 'America/Los_Angeles'],
+    [winterInstant, 'America/New_York'],
+    [summerInstant, 'America/Los_Angeles'],
+    [summerInstant, 'America/New_York'],
+  ]) {
+    const inputVal = lcFormatDateTimeInput(instant, tz);
+    assert.equal(lcParseDateTimeInput(inputVal, tz), instant, `round-trip failed for ${tz} (${inputVal})`);
+  }
+
+  // Omitting tz picks up globalThis.WA_TZ.zone() automatically (browser runtime behavior)
+  const prevTz = globalThis.WA_TZ;
+  try {
+    globalThis.WA_TZ = { zone: () => 'America/New_York' };
+    assert.equal(lcFormatClock(winterInstant), '14:00');
+    assert.equal(lcLocalDateStr(winterInstant), '2026-11-29');
+    assert.equal(lcSnoozeDate('tomorrow', winterInstant), '2026-11-30');
+    globalThis.WA_TZ = { zone: () => 'Asia/Shanghai' };
+    assert.equal(lcFormatClock(winterInstant), '03:00');
+    assert.equal(lcLocalDateStr(winterInstant), '2026-11-30');
+    assert.equal(lcSnoozeDate('tomorrow', winterInstant), '2026-12-01');
+  } finally {
+    if (prevTz === undefined) delete globalThis.WA_TZ;
+    else globalThis.WA_TZ = prevTz;
+  }
 });
