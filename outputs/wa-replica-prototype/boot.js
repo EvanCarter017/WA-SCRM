@@ -726,21 +726,125 @@
     const info = () => ZONES.find(z => z.id === activeZone) || ZONES[0];
     const indexOf = () => Math.max(0, ZONES.findIndex(z => z.id === activeZone));
 
+    const BOARD_ZONES = [
+      { id: 'Asia/Shanghai', name: '北京', fixed: true, switchable: true, home: true },
+      { id: 'America/Los_Angeles', name: '美西', fixed: false, switchable: true },
+      { id: 'America/Denver', name: '美山', fixed: false, switchable: false },
+      { id: 'America/Chicago', name: '美中', fixed: false, switchable: false },
+      { id: 'America/New_York', name: '美东', fixed: false, switchable: true },
+      { id: 'America/Puerto_Rico', name: '波多黎各', fixed: true, switchable: false },
+    ];
+    let popEl = null, popAnchor = null, popPinned = false, popTimer = 0, popHideTimer = 0;
+
+    const formatFullTs = (ms, tz) => {
+      const p = parts(ms, tz);
+      return `${p.year}-${String(p.month).padStart(2, '0')}-${String(p.day).padStart(2, '0')} ${String(p.hour).padStart(2, '0')}:${String(p.minute).padStart(2, '0')}:${String(p.second).padStart(2, '0')}`;
+    };
+    const metaOf = (ms, z) => {
+      const off = offset(ms, z.id);
+      const hrs = -off / 60;
+      const utc = hrs >= 0 ? `UTC+${hrs}` : `UTC-${Math.abs(hrs)}`;
+      if (z.fixed) return `${utc} · 全年恒定`;
+      const p = parts(ms, z.id);
+      const winterOff = offset(Date.UTC(p.year, 0, 15, 12), z.id);
+      return `${utc} · ${off < winterOff ? '夏令时' : '冬令时'}`;
+    };
+    const phaseOf = (z, hour) => {
+      if (z.home) return ['国内作业时段', 'home'];
+      if (hour < 6) return ['深夜休息', 'night'];
+      if (hour < 9) return ['清晨刚醒', 'morning'];
+      if (hour < 18) return ['日间活跃', 'active'];
+      if (hour < 22) return ['晚间黄金', 'prime'];
+      return ['睡前时段', 'late'];
+    };
+
+    function renderPop() {
+      if (!popEl || popEl.hidden) return;
+      const now = Date.now();
+      const rows = BOARD_ZONES.map(z => {
+        const p = parts(now, z.id);
+        const [phaseText, phaseTone] = phaseOf(z, p.hour);
+        const active = z.id === activeZone;
+        const tag = z.switchable ? 'button' : 'div';
+        const attrs = z.switchable ? `type="button" data-wa-tz="${z.id}" title="点击切换全站至${z.name}时间"` : '';
+        return `<${tag} class="wa-tz-row${active ? ' is-active' : ''}${z.switchable ? ' is-pickable' : ''}" ${attrs}>` +
+          `<span class="wa-tz-r-name">${active ? '<i class="wa-tz-dot" aria-hidden="true"></i>' : ''}${z.name}</span>` +
+          `<span class="wa-tz-r-dt">${formatFullTs(now, z.id)}</span>` +
+          `<span class="wa-tz-r-meta">${metaOf(now, z)}</span>` +
+          `<span class="wa-tz-r-phase is-${phaseTone}">${phaseText}</span>` +
+        `</${tag}>`;
+      }).join('');
+      popEl.innerHTML = rows;
+    }
+    function positionPop(anchor) {
+      if (!popEl || !anchor) return;
+      const rect = anchor.getBoundingClientRect();
+      popEl.style.top = `${Math.round(rect.bottom + 8)}px`;
+      const width = popEl.offsetWidth || 476;
+      const left = Math.max(12, Math.min(window.innerWidth - width - 12, Math.round(rect.right - width)));
+      popEl.style.left = `${left}px`;
+    }
+    function ensurePop() {
+      if (popEl) return popEl;
+      popEl = document.createElement('div');
+      popEl.id = 'wa-tz-pop';
+      popEl.className = 'wa-tz-pop';
+      popEl.setAttribute('role', 'region');
+      popEl.setAttribute('aria-label', '多时区实时对照');
+      popEl.hidden = true;
+      popEl.addEventListener('pointerenter', () => { clearTimeout(popHideTimer); });
+      popEl.addEventListener('pointerleave', () => { if (!popPinned) scheduleHidePop(); });
+      document.body.appendChild(popEl);
+      return popEl;
+    }
+    function openPop(anchor, pin = false) {
+      clearTimeout(popHideTimer);
+      const box = ensurePop();
+      popAnchor = anchor;
+      if (pin) popPinned = true;
+      box.hidden = false;
+      renderPop();
+      positionPop(anchor);
+      for (const el of document.querySelectorAll('[data-wa-tz-clock]')) {
+        const isCurrent = el === anchor;
+        el.classList.toggle('is-open', isCurrent);
+        el.setAttribute('aria-expanded', isCurrent ? 'true' : 'false');
+      }
+      if (!popTimer) popTimer = setInterval(renderPop, 1000);
+    }
+    function closePop() {
+      clearTimeout(popHideTimer);
+      clearInterval(popTimer);
+      popTimer = 0;
+      popPinned = false;
+      popAnchor = null;
+      if (popEl) popEl.hidden = true;
+      for (const el of document.querySelectorAll('[data-wa-tz-clock]')) {
+        el.classList.remove('is-open');
+        el.setAttribute('aria-expanded', 'false');
+      }
+    }
+    function scheduleHidePop() {
+      clearTimeout(popHideTimer);
+      popHideTimer = setTimeout(() => { if (!popPinned) closePop(); }, 160);
+    }
+
     function syncHost(host) {
       if (!host) return;
       if (!host.querySelector('.wa-tz-slider')) {
         host.innerHTML =
-          '<span class="wa-tz-clock" title="">' +
+          '<button type="button" class="wa-tz-clock" data-wa-tz-clock aria-haspopup="true" aria-expanded="false" title="查看多时区实时对照">' +
             '<svg class="wa-tz-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><polyline points="12 7 12 12 15.5 14"/></svg>' +
             '<strong class="wa-tz-now"></strong>' +
             '<span class="wa-tz-abbr"></span>' +
-          '</span>' +
+            '<svg class="wa-tz-caret" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="6 9 12 15 18 9"/></svg>' +
+          '</button>' +
           '<div class="wa-tz-slider" role="radiogroup" aria-label="站内显示时区" data-index="0">' +
             '<span class="wa-tz-thumb" aria-hidden="true"></span>' +
             ZONES.map(z => `<button type="button" class="wa-tz-opt" role="radio" aria-checked="false" data-wa-tz="${z.id}"><span class="wa-tz-full">${z.label}</span><span class="wa-tz-short">${z.short}</span></button>`).join('') +
           '</div>';
       }
-      const idx = indexOf(), cur = info(), now = Date.now(), ab = abbr(now), tm = clock(now), dt = day(now), wk = WEEKDAYS[parts(now).weekday];
+      const idx = indexOf(), now = Date.now(), ab = abbr(now), tm = clock(now);
       const slider = host.querySelector('.wa-tz-slider');
       if (slider) slider.dataset.index = String(idx);
       for (const btn of host.querySelectorAll('.wa-tz-opt')) {
@@ -752,11 +856,10 @@
       if (nowEl) nowEl.textContent = tm;
       const abbrEl = host.querySelector('.wa-tz-abbr');
       if (abbrEl) abbrEl.textContent = ab;
-      const clockEl = host.querySelector('.wa-tz-clock');
-      if (clockEl) clockEl.title = `${cur.label}（${ab}） · ${dt} 周${wk} ${tm}`;
     }
     const syncAll = () => {
       for (const host of document.querySelectorAll('[data-wa-tz-host]')) syncHost(host);
+      if (popEl && !popEl.hidden) renderPop();
     };
     function set(nextZone) {
       const next = validZone(nextZone);
@@ -767,11 +870,38 @@
       window.dispatchEvent(new CustomEvent('wa-tz-changed', { detail: { zone: activeZone, info: info() } }));
     }
 
+    document.addEventListener('pointerover', event => {
+      const clockBtn = event.target.closest?.('[data-wa-tz-clock]');
+      if (!clockBtn) return;
+      openPop(clockBtn, false);
+    });
+    document.addEventListener('pointerout', event => {
+      const clockBtn = event.target.closest?.('[data-wa-tz-clock]');
+      if (!clockBtn) return;
+      if (clockBtn.contains(event.relatedTarget) || popEl?.contains(event.relatedTarget)) return;
+      if (!popPinned) scheduleHidePop();
+    });
     document.addEventListener('click', event => {
+      const clockBtn = event.target.closest?.('[data-wa-tz-clock]');
+      if (clockBtn) {
+        event.preventDefault();
+        if (popEl && !popEl.hidden && popPinned && popAnchor === clockBtn) closePop();
+        else openPop(clockBtn, true);
+        return;
+      }
       const btn = event.target.closest?.('[data-wa-tz]');
-      if (!btn) return;
-      event.preventDefault();
-      set(btn.dataset.waTz);
+      if (btn) {
+        event.preventDefault();
+        set(btn.dataset.waTz);
+        return;
+      }
+      if (popEl && !popEl.hidden && !popEl.contains(event.target)) closePop();
+    });
+    document.addEventListener('keydown', event => {
+      if (event.key === 'Escape' && popEl && !popEl.hidden) closePop();
+    });
+    window.addEventListener('resize', () => {
+      if (popEl && !popEl.hidden && popAnchor) positionPop(popAnchor);
     });
     window.addEventListener('storage', event => {
       if (event.key !== STORAGE_KEY || !event.newValue) return;
