@@ -101,7 +101,7 @@ const gateway = http.createServer((req, res) => {
       return res.end(stored.bytes);
     }
     // What is on the number: its chats, the latest messages of one chat, and the contact behind a privacy id.
-    if (action === 'chats' || (action === 'messages' && fourth === 'history')) {
+    if ((action === 'chats' && !third) || (action === 'messages' && fourth === 'history')) {
       if (session.status !== 'ready') return fail(409, 'Conflict', 'Session is not connected. The WhatsApp client is not ready.');
       if (action === 'chats') return answer(200, gw.chats.get(sessionId) || []);
       const limit = Number(new URL(req.url, 'http://localhost').searchParams.get('limit')) || 50;
