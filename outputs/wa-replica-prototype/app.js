@@ -1577,9 +1577,9 @@ function lcShortDueLabel(due, now = Date.now()) {
       fidFormRow('素材类型', `<select class="fid-select" id="mat-item-type" name="type" style="width:100%">${MAT_EDIT_TYPES.map(([k, v]) => option(k, v, defaultType)).join('')}</select>`, 'mat-item-type', true) +
       fidFormRow('素材名称', `<input class="fid-input" id="mat-item-title" name="title" maxlength="80" style="width:100%" value="${esc(item?.title || '')}" placeholder="例如：TR30 批次 COA 检测报告、西林瓶包装实拍" required>`, 'mat-item-title', true) +
       `<div id="mat-file-row"${isText ? ' hidden' : ''}>` +
-        fidFormRow('上传文件（最大 16 MB）', `<input class="fid-input" id="mat-item-file" type="file" name="file" accept="${esc(acceptFor(defaultType))}" style="width:100%;padding:6px 8px">${existingNote}<div id="mat-file-preview" class="mat-file-preview"></div>`, 'mat-item-file', !item) +
+        fidFormRow('上传文件', `<input class="fid-input" id="mat-item-file" type="file" name="file" accept="${esc(acceptFor(defaultType))}" style="width:100%;height:auto;min-height:34px;padding:5px 8px"><span class="fid-field-help">支持图片、PDF、音视频及常见文档，单个文件最大 16 MB。</span>${existingNote}<div id="mat-file-preview" class="mat-file-preview"></div>`, 'mat-item-file', !item) +
       `</div>` +
-      fidFormRow(isText ? '文本内容' : '附带文案 / 备注（可选，发送文件时可一并作为说明）', `<textarea class="fid-input" id="mat-item-body" name="body" rows="4" maxlength="4000" style="width:100%" placeholder="${isText ? '输入常用话术或文本素材内容' : '选填：图片/PDF 发送时自动带上的文字说明'}">${esc(item?.body || '')}</textarea>`, 'mat-item-body', isText),
+      fidFormRow(isText ? '文本内容' : '附带文案', `<textarea class="fid-input" id="mat-item-body" name="body" rows="4" maxlength="4000" style="width:100%" placeholder="${isText ? '输入常用话术或文本素材内容' : '选填：图片/PDF 发送时自动带上的文字说明'}">${esc(item?.body || '')}</textarea><span class="fid-field-help" id="mat-body-help">${isText ? '必填；在聊天中选择此素材时可直接填入输入框。' : '选填；发送文件时可一并作为说明文字发出。'}</span>`, 'mat-item-body', isText),
       item ? '保存修改' : '上传并保存', { wide: true });
   }
 
@@ -1927,6 +1927,12 @@ function lcShortDueLabel(due, now = Date.now()) {
       if (fRow) fRow.hidden = isText;
       const fInput = $('#mat-item-file');
       if (fInput) fInput.accept = input.value === 'image' || input.value === 'rich' ? 'image/jpeg,image/png,image/gif,image/webp' : input.value === 'video' ? 'video/mp4,video/webm' : input.value === 'audio' ? 'audio/*' : '';
+      const bodyLabel = document.querySelector('#dialog label[for="mat-item-body"]');
+      if (bodyLabel) bodyLabel.innerHTML = isText ? '<b class="fid-required">*</b>文本内容' : '附带文案';
+      const bodyHelp = $('#mat-body-help');
+      if (bodyHelp) bodyHelp.textContent = isText ? '必填；在聊天中选择此素材时可直接填入输入框。' : '选填；发送文件时可一并作为说明文字发出。';
+      const bodyTa = $('#mat-item-body');
+      if (bodyTa) bodyTa.placeholder = isText ? '输入常用话术或文本素材内容' : '选填：图片/PDF 发送时自动带上的文字说明';
       return;
     }
     if (input.id === 'mat-item-file') {
