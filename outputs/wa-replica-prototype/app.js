@@ -41,10 +41,10 @@ window.WA_START = () => {
   const fidSharedTags=()=>fidSharedTagGroups().flatMap(g=>g.tags.filter(t=>t&&typeof t==='object'&&typeof t.id==='string').map(t=>({id:t.id,name:t.name,group:g.id,color:t.color||'blue',shared:true})));
   const group=id=>fidSharedTagGroups().find(g=>g.id===id)||data.tagGroups.find(g=>g.id===id);
   const tag=id=>fidSharedTags().find(t=>t.id===id)||data.tags.find(t=>t.id===id);
-  const myAccounts=()=>data.accounts.filter(a=>manager()||a.owner===ui.persona);
-  const myCustomers=()=>data.customers.filter(c=>manager()||c.owner===ui.persona);
-  const myTasks=()=>data.tasks.filter(t=>manager()||t.owner===ui.persona);
-  const myTags=()=>[...fidSharedTags(),...data.tags.filter(t=>{const g=group(t.group);return g&&!g.shared&&(g.scope==='team'||g.owner===ui.persona||manager())})];
+  const myAccounts=()=>data.accounts;
+  const myCustomers=()=>data.customers;
+  const myTasks=()=>data.tasks;
+  const myTags=()=>[...fidSharedTags(),...data.tags.filter(t=>{const g=group(t.group);return g&&!g.shared})];
   const nextId=prefix=>prefix+Date.now().toString(36)+Math.random().toString(36).slice(2,6);
   const initial=s=>String(s||'新').split(/\s+/).map(p=>p[0]).slice(0,2).join('').toUpperCase();
   const avatar=(c,classes='')=>'<span class="avatar '+esc(c.color||'jade')+' '+classes+'">'+esc(c.initials||c.initial||initial(c.name))+openwaAvatar(c)+'</span>';
@@ -147,15 +147,15 @@ function lcShortDueLabel(due, now = Date.now()) {
   const inputDate=a=>{const d=a?new Date(a):new Date(Date.now()+3600000);return new Date(d.getTime()-d.getTimezoneOffset()*60000).toISOString().slice(0,16)};
   const option=(value,label,selected)=>'<option value="'+esc(value)+'"'+(value===selected?' selected':'')+'>'+esc(label)+'</option>';
   const stateText=a=>'<span class="state-text '+(a.state==='reconnect'?'warn':'')+'"><span class="state-dot '+(a.state==='reconnect'?'warning':a.state==='pending'?'offline':'')+'"></span>'+(a.state==='online'?'在线':a.state==='reconnect'?'需重新连接':'待连接')+'</span>';
-  function tagsHTML(c,max=99,remove=false){return c.tags.filter(id=>tag(id)).slice(0,max).map(id=>{const t=tag(id);return '<span class="tag '+esc(t.color)+'">'+esc(t.name)+(remove?'<button class="icon-button" aria-label="移除标签'+esc(t.name)+'" data-action="removeTag" data-customer="'+c.id+'" data-id="'+t.id+'">'+icon('X')+'</button>':'')+'</span>'}).join('')}
+  function tagsHTML(c,max=99,remove=false){return c.tags.filter(id=>tag(id)).slice(0,max).map(id=>{const t=tag(id);return '<span class="tag '+esc(t.color)+'">'+esc(t.name)+(remove?'<button class="icon-button" aria-label="移除标签'+esc(t.name)+'" data-action="removeTag" data-customer="'+esc(c.id)+'" data-id="'+esc(t.id)+'">'+icon('X')+'</button>':'')+'</span>'}).join('')}
   const unreadCount=()=>myCustomers().reduce((n,c)=>n+c.unread,0);
   const pendingTasks=()=>myTasks().filter(t=>!t.done);
   const draft=c=>ui.drafts[c.id]||{text:'',translated:'',source:''};
   function persist(){try{localStorage.setItem(UI_KEY,JSON.stringify({version:6,receiveTranslation:ui.receiveTranslation,drafts:ui.drafts,noteDrafts:ui.noteDrafts,attachments:ui.attachments,openTabs:ui.openTabs,navCollapsed:ui.navCollapsed}))}catch(e){}window.WA_SITE.save(data)}
   function toast(message,undo=null) {
     const box=$('#toast'),host=$('#dialog').open?$('#dialog'):document.body;if(box.parentElement!==host)host.append(box);box.dataset.dismissOnClose=undo&&$('#dialog').open?'1':'';box.replaceChildren(document.createTextNode(message));
-    if(undo){const button=document.createElement('button');button.type='button';button.textContent='撤销';button.addEventListener('click',()=>{undo();box.classList.remove('show')},{once:true});box.append(button)}
-    box.classList.add('show');clearTimeout(toastTimer);if(!undo)toastTimer=setTimeout(()=>box.classList.remove('show'),3800);
+    if(undo){const button=document.createElement('button');button.type='button';button.textContent='撤销';button.addEventListener('click',()=>{clearTimeout(toastTimer);undo();box.classList.remove('show')},{once:true});box.append(button);const dismiss=document.createElement('button');dismiss.type='button';dismiss.className='toast-close';dismiss.setAttribute('aria-label','关闭提示');dismiss.textContent='×';dismiss.addEventListener('click',()=>{clearTimeout(toastTimer);box.classList.remove('show')},{once:true});box.append(dismiss)}
+    box.classList.add('show');clearTimeout(toastTimer);toastTimer=setTimeout(()=>box.classList.remove('show'),undo?6000:3800);
   }
   function addActivity(id,text){(data.activities[id]??=[]).unshift({text,by:me().name,time:'刚刚',createdAt:new Date().toISOString()});const c=customer(id);if(c)c.updatedAt=new Date().toISOString()}
   function navigate(view,historyMode='push') {
@@ -197,18 +197,18 @@ function lcShortDueLabel(due, now = Date.now()) {
     return '<section class="inbox-page"><div class="workspace-switch" aria-label="WhatsApp 工作区"><a class="active" href="#inbox" data-nav="inbox">'+icon('MessagesSquare')+'聚合会话</a><a href="#accounts" data-nav="accounts">'+icon('PanelsTopLeft')+'账号列表</a></div><div class="inbox-layout '+(ui.mobileChat?'mobile-chat':'mobile-list')+'"><section class="conversation-pane" aria-label="会话列表"><div class="conversation-top"><div class="conversation-title"><h1>客户会话 <span>'+myCustomers().filter(c=>ui.account==='all'||c.account===ui.account).length+'</span></h1><button class="icon-button" data-action="addCustomer" aria-label="新增客户">'+icon('SquarePen')+'</button></div><div class="account-select">'+icon('MessageCircle')+'<select id="account-filter" aria-label="按 WhatsApp 账号查看">'+option('all',manager()?'全部团队账号':'我的全部账号',ui.account)+myAccounts().map(a=>option(a.id,a.name+(a.state!=='online'?' · 待连接':''),ui.account)).join('')+'</select>'+icon('ChevronDown')+'</div><label class="search-field">'+icon('Search')+'<input id="conversation-search" aria-label="搜索会话" placeholder="搜索客户或号码…" value="'+esc(ui.query)+'"></label><div class="chips" role="group" aria-label="会话筛选">'+[['all','全部'],['unread','未读'],['reply','待回复'],['star','星标']].map(([id,title])=>'<button class="chip '+(ui.conversationFilter===id?'active':'')+'" data-action="conversationFilter" data-id="'+id+'" aria-pressed="'+(ui.conversationFilter===id)+'">'+title+'</button>').join('')+'</div></div><div class="conversation-list" id="conversation-list">'+conversationRows()+'</div><div class="conversation-footer">'+icon('ShieldCheck')+(manager()?'当前为团队视角':'当前为我的工作范围')+'</div></section>'+(c?chatHTML(c):'<section class="chat-pane"><div class="chat-empty">'+empty('选择客户后继续沟通','也可以新建一位客户。')+'</div></section>')+toolsRailHTML(c)+'</div></section>';
   }
   function chatHTML(c) {
-    const a=account(c.account),online=a?.state==='online';return '<section class="chat-pane" aria-label="'+esc(c.name)+'的会话"><div class="chat-heading"><button class="icon-button back-list" data-action="backList" aria-label="返回会话列表">'+icon('ArrowLeft')+'</button>'+avatar(c)+'<div class="chat-person"><h2>'+esc(c.name)+'</h2><div class="customer-sub"><span>'+esc(a?.name)+'</span><span class="separator"></span><span>'+esc(aiLanguageLabel(c))+'</span></div></div><div class="chat-heading-actions"><button class="icon-button star-action '+(c.star?'active':'')+'" data-action="star" data-id="'+c.id+'" aria-label="'+(c.star?'取消星标':'星标客户')+'" aria-pressed="'+c.star+'">'+icon('Star')+'</button><button class="button small" data-action="followup" data-id="'+c.id+'">'+icon('CalendarPlus')+'安排跟进</button><button class="icon-button mobile-profile" data-action="profile" data-id="'+c.id+'" aria-label="查看客户资料">'+icon('ContactRound')+'</button><button class="icon-button mobile-tools" data-action="chatTools" data-id="'+c.id+'" aria-label="更多会话工具">'+icon('EllipsisVertical')+'</button></div></div><div class="source-strip">'+icon(c.source==='Facebook 广告'?'Target':'Link')+'<strong>'+esc(c.source)+'</strong><span>'+esc(c.campaign||'客户来源')+'</span></div>'+(online?'':'<div class="connection-banner">'+icon('WifiOff')+'<div><strong>'+esc(a?.name||'账号')+' 待连接</strong><span>当前草稿会保留，连接后可继续处理。</span></div><button class="button small" data-action="connect" data-id="'+c.account+'">重新连接</button></div>')+'<div class="messages" id="messages" data-customer="'+c.id+'" role="log" aria-label="会话消息" tabindex="0">'+messagesHTML(c)+'</div>'+composerHTML(c)+'</section>';
+    const a=account(c.account),online=a?.state==='online';return '<section class="chat-pane" aria-label="'+esc(c.name)+'的会话"><div class="chat-heading"><button class="icon-button back-list" data-action="backList" aria-label="返回会话列表">'+icon('ArrowLeft')+'</button>'+avatar(c)+'<div class="chat-person"><h2>'+esc(c.name)+'</h2><div class="customer-sub"><span>'+esc(a?.name)+'</span><span class="separator"></span><span>'+esc(aiLanguageLabel(c))+'</span></div></div><div class="chat-heading-actions"><button class="icon-button star-action '+(c.star?'active':'')+'" data-action="star" data-id="'+esc(c.id)+'" aria-label="'+(c.star?'取消星标':'星标客户')+'" aria-pressed="'+Boolean(c.star)+'">'+icon('Star')+'</button><button class="button small" data-action="followup" data-id="'+esc(c.id)+'">'+icon('CalendarPlus')+'安排跟进</button><button class="icon-button mobile-profile" data-action="profile" data-id="'+esc(c.id)+'" aria-label="查看客户资料">'+icon('ContactRound')+'</button><button class="icon-button mobile-tools" data-action="chatTools" data-id="'+esc(c.id)+'" aria-label="更多会话工具">'+icon('EllipsisVertical')+'</button></div></div><div class="source-strip">'+icon(c.source==='Facebook 广告'?'Target':'Link')+'<strong>'+esc(c.source)+'</strong><span>'+esc(c.campaign||'客户来源')+'</span></div>'+(online?'':'<div class="connection-banner">'+icon('WifiOff')+'<div><strong>'+esc(a?.name||'账号')+' 待连接</strong><span>当前草稿会保留，连接后可继续处理。</span></div><button class="button small" data-action="connect" data-id="'+esc(c.account||'')+'">重新连接</button></div>')+'<div class="messages" id="messages" data-customer="'+esc(c.id)+'" role="log" aria-label="会话消息" tabindex="0">'+messagesHTML(c)+'</div>'+composerHTML(c)+'</section>';
   }
   function conversationMessages(c) {
     return data.messages[c.id]||(c.preview==='新建客户档案'?[]:[{id:'seed'+c.id,side:'in',text:c.preview,translated:c.translation,time:c.last}]);
   }
   function messagesHTML(c,{list=conversationMessages(c),showTranslation=ui.receiveTranslation,emptyHint='输入消息，或选择快捷回复开始。'}={}) {
     if(!list.length)return empty('还没有会话消息',emptyHint);
-    let lastDay='';return list.map(m=>{const day=openwaDayLabel(m),separator=day!==lastDay?'<div class="day-separator">'+day+'</div>':'';lastDay=day;const meta='<span class="message-meta">'+esc(openwaTimeLabel(m))+(m.side==='out'?openwaMessageMark(m):'')+'</span>',caption=openwaCaption(c,m),shown=m.translated&&showTranslation;return separator+'<div class="message-row '+(m.side==='out'?'out':'')+'"><div><div class="message-bubble">'+openwaMediaHTML(c,m)+(caption?'<div class="message-text">'+esc(caption)+(shown?'':meta)+'</div>':'')+(m.attachment?'<div class="attachment">'+icon('File')+esc(m.attachment)+'</div>':'')+(shown?'<div class="message-translation"><span class="translation-label">'+icon('Languages')+'译文</span><div>'+esc(m.translated)+meta+'</div></div>':'')+(caption||shown?'':meta)+'</div></div></div>'}).join('');
+    let lastDay='';return list.map(m=>{const day=openwaDayLabel(m),separator=day!==lastDay?'<div class="day-separator">'+day+'</div>':'';lastDay=day;const meta='<span class="message-meta">'+esc(openwaTimeLabel(m))+(m.side==='out'?openwaMessageMark(m):'')+'</span>',caption=openwaCaption(c,m),shown=m.translated&&showTranslation;return separator+'<div class="message-row '+(m.side==='out'?'out':'')+'" data-msg-id="'+esc(m.id||'')+'"'+(m.wa?' data-wa-id="'+esc(m.wa)+'"':'')+'><div><div class="message-bubble">'+openwaMediaHTML(c,m)+(caption?'<div class="message-text">'+esc(caption)+(shown?'':meta)+'</div>':'')+(m.attachment?'<div class="attachment">'+icon('File')+esc(m.attachment)+'</div>':'')+(shown?'<div class="message-translation"><span class="translation-label">'+icon('Languages')+'译文</span><div>'+esc(m.translated)+meta+'</div></div>':'')+(caption||shown?'':meta)+'</div>'+openwaReactionsHTML(m)+'</div></div>'}).join('');
   }
   function composerHTML(c) {
     const d=draft(c),online=account(c.account)?.state==='online',enabled=online&&(d.text.trim()||ui.attachment);
-    return '<div class="composer"><div id="ai-lang-mismatch">'+aiLanguageMismatchHTML(c)+'</div><div id="translation-preview">'+previewHTML(c)+'</div><div class="composer-tools">'+aiLanguagePicker(c)+aiGuardHTML(c)+'<span class="composer-tools-sep" aria-hidden="true"></span>'+priceQuoteButton()+aiRewriteButton()+'<button type="button" class="composer-chip" data-action="quickAll" aria-label="选择快捷回复" title="快捷回复（输入框输入 / 也可快速触发）">'+icon('MessageSquareText')+'<span>快捷回复</span></button><span class="language-hint" data-state="'+esc(aiDraftBadge(c))+'"'+(aiDraftBadge(c)?'':' hidden')+'>'+esc(aiDraftBadge(c))+'</span><span class="composer-keys" title="'+esc(aiEnterHint(c))+'">'+esc(aiKeysShort(c))+'</span></div><div class="composer-input">'+openwaAttachButton()+'<textarea id="composer-text" rows="1" aria-label="消息内容" placeholder="输入消息，或输入 / 调出快捷回复…">'+esc(d.text)+'</textarea><button class="send-button" data-action="send" aria-label="发送消息"'+(!enabled?' disabled':'')+'>'+icon('Send')+'</button></div></div>';
+    return '<div class="composer"><div id="ai-lang-mismatch">'+aiLanguageMismatchHTML(c)+'</div><div id="translation-preview">'+previewHTML(c)+'</div><div class="composer-tools">'+aiLanguagePicker(c)+aiGuardHTML(c)+'<span class="composer-tools-sep" aria-hidden="true"></span>'+priceQuoteButton()+aiRewriteButton()+'<button type="button" class="composer-chip" data-action="quickAll" aria-label="选择快捷回复" title="快捷回复（输入框输入 / 也可快速触发）">'+icon('MessageSquareText')+'<span>快捷回复</span></button><span class="language-hint" data-state="'+esc(aiDraftBadge(c))+'"'+(aiDraftBadge(c)?'':' hidden')+'>'+esc(aiDraftBadge(c))+'</span><span class="composer-keys" title="'+esc(aiEnterHint(c))+'">'+esc(aiKeysShort(c))+'</span></div><div class="composer-input">'+openwaAttachButton()+'<textarea id="composer-text" rows="1" aria-label="消息内容" placeholder="输入消息，或输入 / 调出快捷回复…">'+esc(d.text)+'</textarea>'+openwaEmojiButton()+'<button class="send-button" data-action="send" aria-label="发送消息"'+(!enabled?' disabled':'')+'>'+icon('Send')+'</button></div></div>';
   }
   function previewHTML(c){const d=draft(c);if(!d.translated&&!ui.attachment)return '';return (d.translated?'<div class="translation-preview"><small>发送前预览 · '+esc(aiCustomerLanguage(c))+'译文</small>'+esc(d.translated)+'</div>':'')+(ui.attachment?'<div class="translation-preview"><small>附件</small>'+esc(ui.attachment)+' <button class="link" data-action="removeAttachment">移除</button></div>':'')}
   function localTime(c){try{return new Intl.DateTimeFormat('zh-CN',{hour:'2-digit',minute:'2-digit',hour12:false,timeZone:c.timezone}).format(new Date())}catch(e){return '—'}}
@@ -236,7 +236,7 @@ function lcShortDueLabel(due, now = Date.now()) {
     const groups=visibleTagGroups();if(ui.tagGroup!=='all'&&!groups.some(g=>g.id===ui.tagGroup))ui.tagGroup='all';const editable=ui.tagScope==='private'||manager(),list=filteredTags();
     return '<section class="section-page"><div class="replica-panel"><div class="section-heading"><h1>标签管理</h1><p>按分组维护标签，给客户添加工作标记。</p></div><div class="scope-tabs">'+[['team','公共标签'],['private','个人标签']].map(([id,label])=>'<button class="'+(ui.tagScope===id?'active':'')+'" data-action="tagScope" data-id="'+id+'" aria-pressed="'+(ui.tagScope===id)+'">'+label+'</button>').join('')+'</div><div class="filter-row"><label class="filter-control wide">查找标签<input id="replica-tag-search" aria-label="搜索标签" value="'+esc(ui.tagQuery)+'" placeholder="输入标签名称…"></label><div class="filter-actions"><button class="button primary" data-action="queryTags">'+icon('Search')+'查询</button><button class="button" data-action="resetTags">'+icon('RotateCcw')+'清除筛选</button></div></div><div class="action-toolbar"><button class="button" data-action="addTag"'+(ui.tagGroup!=='all'?' data-group="'+ui.tagGroup+'"':'')+(!editable?' disabled title="公共标签暂由主管维护"':'')+'>'+icon('Plus')+'添加标签</button><span class="toolbar-note">'+(ui.tagScope==='team'?'公共标签暂由主管维护，聊手可使用。':'个人标签仅当前成员维护。')+'</span></div><div class="tag-layout"><aside class="tag-group-list" aria-label="标签分组"><button class="tag-group-choice '+(ui.tagGroup==='all'?'active':'')+'" data-action="tagGroupSelect" data-id="all"><span>全部分组</span><small>'+groups.length+'</small></button>'+groups.map(g=>'<button class="tag-group-choice '+(ui.tagGroup===g.id?'active':'')+'" data-action="tagGroupSelect" data-id="'+g.id+'"><span>'+esc(g.name)+'</span><small>'+data.tags.filter(t=>t.group===g.id).length+'</small></button>').join('')+'<button class="button" data-action="addTagGroup">'+icon('Plus')+'新增分组</button></aside><div class="tag-table-area"><div class="table-wrap"><table class="data-table"><thead><tr><th>标签名称</th><th>标签预览</th><th>所属分组</th><th>客户数</th><th>操作</th></tr></thead><tbody>'+tagRows()+'</tbody></table></div><div class="table-bottom"><span>当前 '+list.length+' 个标签</span>'+pagerHTML(list.length,'tags')+'</div></div></div></div></section>';
   }
-  const canEditGroup=g=>Boolean(g)&&!g.shared&&(manager()||(g.scope==='private'&&g.owner===ui.persona));
+  const canEditGroup=g=>Boolean(g)&&!g.shared;
   function renderFollowups() {
     const all=myTasks(),pending=all.filter(t=>!t.done),today=pending.filter(t=>sameDay(t.due)),done=all.filter(t=>t.done),list=(ui.taskFilter==='done'?done:ui.taskFilter==='today'?today:pending).sort((a,b)=>new Date(a.due)-new Date(b.due));
     return '<section class="section-page"><div class="replica-panel"><div class="section-heading"><h1>跟进管理</h1><p>查看提醒与完成状态，操作记录保留在客户资料中。</p></div><div class="scope-tabs">'+[['pending','待跟进',pending.length],['today','今天',today.length],['done','已完成',done.length]].map(([id,name,n])=>'<button class="'+(ui.taskFilter===id?'active':'')+'" data-action="taskFilter" data-id="'+id+'" aria-pressed="'+(ui.taskFilter===id)+'">'+name+' '+n+'</button>').join('')+'</div><div class="action-toolbar"><button class="button primary" data-action="newTask">'+icon('Plus')+'安排跟进</button><span class="toolbar-note">按浏览器本地时间显示</span></div><div class="table-wrap"><table class="data-table followup-table"><thead><tr><th>客户</th><th>跟进事项</th><th>负责人</th><th>账号</th><th>提醒时间</th><th>优先级</th><th>状态</th><th>操作</th></tr></thead><tbody>'+paged(list,'followups').map(t=>{const c=customer(t.customer);return '<tr><td><button class="link customer-link" data-action="openConversation" data-id="'+c.id+'">'+esc(c.name)+'</button></td><td><span class="task-title '+(t.done?'completed':'')+'">'+esc(t.title)+'</span></td><td>'+esc(member(t.owner)?.name)+'</td><td>'+esc(account(c.account)?.name)+'</td><td><span class="task-time '+(!t.done&&beforeToday(t.due)?'overdue':'')+'">'+dateLabel(t.due)+(!t.done&&beforeToday(t.due)?'<br>逾期未完成':'')+'</span></td><td>'+(t.priority==='high'?'<span class="priority-badge">重点</span>':'普通')+'</td><td><span class="table-status '+(t.done?'done':'')+'">'+icon(t.done?'CircleCheck':'Clock3')+(t.done?'已完成':'待处理')+'</span></td><td><div class="task-actions"><button class="button small" data-action="taskDone" data-id="'+t.id+'" aria-label="'+(t.done?'重新打开':'完成')+esc(t.title)+'">'+icon(t.done?'RotateCcw':'Check')+(t.done?'重新打开':'完成')+'</button><button class="icon-button" data-action="profile" data-id="'+c.id+'" aria-label="查看'+esc(c.name)+'资料">'+icon('ContactRound')+'</button></div></td></tr>'}).join('')+(!list.length?'<tr><td colspan="8">'+empty('当前没有待处理记录','切换其他状态，或安排一次跟进。')+'</td></tr>':'')+'</tbody></table></div><div class="table-bottom"><span>共 '+list.length+' 条跟进</span>'+pagerHTML(list.length,'followups')+'</div></div></section>';
@@ -287,13 +287,13 @@ function lcShortDueLabel(due, now = Date.now()) {
   function menuHTML(){const open=ui.customerNavOpen;return '<div class="nav-caption">工作空间</div>'+menuLink('inbox','聚合会话')+menuLink('accounts','WhatsApp账号')+'<div class="nav-caption">客户运营</div><button class="nav-group-button '+(['customers','tags','followups'].includes(ui.view)?'group-active':'')+'" data-action="toggleCustomerNav" aria-expanded="'+open+'">'+icon('ContactRound')+'<span class="nav-label">客户管理</span>'+icon(open?'ChevronUp':'ChevronDown')+'</button><div class="submenu"'+(!open?' hidden':'')+'>'+menuLink('customers','客户列表',true)+menuLink('tags','标签管理',true)+menuLink('followups','跟进管理',true)+'</div>'+(manager()?'<div class="nav-caption">团队协作</div>'+menuLink('team','团队与权限'):'')+'<div class="nav-caption">内部使用</div>'}
   function toolsRailHTML(c){const id=c?.id||'';return '<aside class="tool-rail" aria-label="会话工具"><button class="icon-button" data-action="profile" data-id="'+id+'" aria-label="查看客户资料"'+(!c?' disabled':'')+'>'+icon('ContactRound')+'</button><button class="icon-button" data-action="quickAll" aria-label="选择快捷回复"'+(!c?' disabled':'')+'>'+icon('MessageSquareText')+'</button><button class="icon-button" data-action="followup" data-id="'+id+'" aria-label="安排客户跟进"'+(!c?' disabled':'')+'>'+icon('CalendarPlus')+'</button><button class="icon-button" data-action="profileNote" data-id="'+id+'" aria-label="查看客户备注"'+(!c?' disabled':'')+'>'+icon('NotebookPen')+'</button><span class="tool-separator"></span><a class="icon-button" href="#accounts" data-nav="accounts" aria-label="管理WhatsApp账号" title="管理WhatsApp账号">'+icon('Settings2')+'</a><button class="icon-button" data-action="refreshUI" aria-label="刷新视图">'+icon('RefreshCw')+'</button></aside>'}
   function filteredAccounts(){const q=ui.accountQuery.trim().toLowerCase();return myAccounts().filter(a=>(ui.accountStatus==='all'||a.state===ui.accountStatus)&&(!q||[a.name,a.number,a.note,member(a.owner)?.name].join(' ').toLowerCase().includes(q)))}
-  function visibleTagGroups(){return data.tagGroups.filter(g=>g.scope===ui.tagScope&&(g.scope==='team'||g.owner===ui.persona||manager()))}
+  function visibleTagGroups(){return data.tagGroups.filter(g=>g.scope===ui.tagScope)}
   function filteredTags(){const groups=visibleTagGroups(),q=ui.tagQuery.trim().toLowerCase();return data.tags.filter(t=>groups.some(g=>g.id===t.group)&&(ui.tagGroup==='all'||t.group===ui.tagGroup)&&(!q||t.name.toLowerCase().includes(q)))}
   function tagRows(){const list=filteredTags();return paged(list,'tags').map(t=>'<tr><td>'+esc(t.name)+'</td><td><button class="tag '+esc(t.color)+'" data-action="tagCustomers" data-id="'+t.id+'">'+esc(t.name)+'</button></td><td>'+esc(group(t.group)?.name)+'</td><td>'+myCustomers().filter(c=>c.tags.includes(t.id)).length+'</td><td><div class="task-actions"><button class="link" data-action="tagCustomers" data-id="'+t.id+'">查看客户</button>'+(canEditGroup(group(t.group))?'<button class="icon-button" data-action="editTag" data-id="'+t.id+'" aria-label="编辑标签'+esc(t.name)+'">'+icon('Pencil')+'</button>':'')+'</div></td></tr>').join('')||'<tr><td colspan="5">'+empty('没有匹配标签','选择其他分组，或在有权限的范围添加标签。')+'</td></tr>'}
   function paged(list,view){const size=ui.pageSizes[view]||10,max=Math.max(0,Math.ceil(list.length/size)-1);ui.pages[view]=Math.min(max,Math.max(0,ui.pages[view]||0));return list.slice(ui.pages[view]*size,(ui.pages[view]+1)*size)}
   function rowNumber(view,i){return (ui.pages[view]||0)*(ui.pageSizes[view]||10)+i+1}
   function pagerHTML(total,view){const size=ui.pageSizes[view]||10,max=Math.max(1,Math.ceil(total/size)),page=Math.min(max,(ui.pages[view]||0)+1);return '<div class="pagination" id="'+view+'-pager"><span class="total-count">共 '+total+' 条</span><select data-page-size="'+view+'" aria-label="'+views[view]+'每页数量">'+[10,20,50].map(n=>option(String(n),n+'条/页',String(size))).join('')+'</select><button class="icon-button" data-action="turnPage" data-id="-1" data-view="'+view+'" aria-label="'+views[view]+'上一页"'+(page===1?' disabled':'')+'>'+icon('ChevronLeft')+'</button><span class="page-current">'+page+'</span><button class="icon-button" data-action="turnPage" data-id="1" data-view="'+view+'" aria-label="'+views[view]+'下一页"'+(page===max?' disabled':'')+'>'+icon('ChevronRight')+'</button><span class="jump-label">前往</span><input type="number" min="1" max="'+max+'" value="'+page+'" data-page-jump="'+view+'" aria-label="'+views[view]+'页码"><span class="jump-label">页</span></div>'}
-  function openChatTools(id){modal('会话工具','<div class="modal-body"><div class="mobile-tool-menu"><button data-action="profile" data-id="'+id+'">'+icon('ContactRound')+'客户资料</button><button data-action="quickAll">'+icon('MessageSquareText')+'快捷回复</button><button data-action="followup" data-id="'+id+'">'+icon('CalendarPlus')+'安排跟进</button><button data-action="profileNote" data-id="'+id+'">'+icon('NotebookPen')+'客户备注</button><a href="#numbers" data-nav="numbers">'+icon('Smartphone')+'号码管理</a></div></div>')}
+  function openChatTools(id){const sid=esc(id);modal('会话工具','<div class="modal-body"><div class="mobile-tool-menu"><button data-action="profile" data-id="'+sid+'">'+icon('ContactRound')+'客户资料</button><button data-action="quickAll">'+icon('MessageSquareText')+'快捷回复</button><button data-action="followup" data-id="'+sid+'">'+icon('CalendarPlus')+'安排跟进</button><button data-action="profileNote" data-id="'+sid+'">'+icon('NotebookPen')+'客户备注</button><a href="#numbers" data-nav="numbers">'+icon('Smartphone')+'号码管理</a></div></div>')}
   
   document.addEventListener('click',e=>{
     const nav=e.target.closest('[data-nav]');if(nav){if(e.ctrlKey||e.metaKey||e.shiftKey||e.altKey)return;e.preventDefault();if($('#dialog').open)close();if(customerMenu.includes(nav.dataset.nav))ui.customerNavOpen=true;if(operationsMenu.includes(nav.dataset.nav))fid.operationsOpen=true;navigate(nav.dataset.nav);return}
@@ -411,7 +411,7 @@ function lcShortDueLabel(due, now = Date.now()) {
   const fidPerms = ['账号列表','WhatsApp API','客户列表','标签管理','跟进记录'];
   const fidMemberRole = m => m?.roleGroup || (m?.role==='manager'?'lead':'agent');
   const fidRole = id => data.roleGroups.find(r=>r.id===id);
-  const fidGroupList = () => [...fidSharedTagGroups(), ...data.tagGroups.filter(g=>g.scope==='team'||g.owner===ui.persona||manager())];
+  const fidGroupList = () => [...fidSharedTagGroups(), ...data.tagGroups];
   const fidBaseTags=tagsHTML;
   tagsHTML=function(c,max=99,remove=false){const allowed=new Set(myTags().map(t=>t.id));return fidBaseTags({...c,tags:c.tags.filter(id=>allowed.has(id))},max,remove);};
   function fidMigrateTags() {
@@ -944,7 +944,7 @@ function lcShortDueLabel(due, now = Date.now()) {
   let statsTagId = '';
 
   const chatArchives = () => (data.chatArchives ??= []);
-  const myArchives = () => chatArchives().filter(record => manager() || record.ownerId === ui.persona);
+  const myArchives = () => chatArchives();
 
   function resetRecordFilters() {
     Object.assign(recordView, { recordId: '', listQuery: '', messageQuery: '', limit: 200, step: 'archives' });
@@ -960,9 +960,9 @@ function lcShortDueLabel(due, now = Date.now()) {
   function archiveConversation(c, reason) {
     const record = {
       id: nextId('ar'),
-      customerId: c.id, customerName: c.name, customerPhone: c.phone, language: c.language,
+      customerId: c.id, customerName: c.name, customerPhone: c.phone, waChat: c.waChat || '', language: c.language,
       accountId: c.account, accountName: account(c.account)?.name || '',
-      ownerId: c.owner, ownerName: member(c.owner)?.name || '',
+      ownerId: ui.persona, ownerName: me()?.name || '',
       movedBy: me()?.name || '', movedAt: new Date().toISOString(), reason,
       messages: conversationMessages(c).map(message => ({ ...message })),
     };
@@ -1866,9 +1866,10 @@ function lcShortDueLabel(due, now = Date.now()) {
   function openwaConnOk() {
     clearTimeout(openwaConn.timer);
     openwaConn.timer = 0;
-    const was = openwaConn.offline;
+    const was = openwaConn.offline || Boolean(openwaServer?.configured && !openwaServer.reachable);
     openwaConn.downSince = 0;
     openwaConn.offline = false;
+    if (openwaServer?.configured) openwaServer.reachable = true;
     if (was && ui.view === 'inbox') openwaRefresh();
   }
   function openwaConnFail() {
@@ -2008,6 +2009,224 @@ function lcShortDueLabel(due, now = Date.now()) {
   function openwaAttachButton() {
     return `<button class="icon-button" type="button" data-action="openwaAttach" aria-label="添加文件" title="添加图片、视频、音频或文件，也可以粘贴或拖到会话里；一次最多 ${OPENWA_FILES_MAX} 个">${icon('Plus')}</button><input type="file" id="openwa-file" multiple hidden>`;
   }
+
+  // ---- Emoji picker & WhatsApp message bubble reactions ----
+  const OPENWA_EMOJI_RECENT_KEY = 'wa-scrm-recent-emoji-v1';
+  const OPENWA_QUICK_REACTIONS = ['👍', '❤️', '😂', '😮', '😢', '🙏', '🎉', '🔥'];
+  const OPENWA_EMOJI_GROUPS = [
+    ['common', '常用', ['😊', '👍', '🙏', '❤️', '😂', '🤝', '🎉', '👌', '🔥', '✅', '📦', '🚀', '💵', '⭐', '💯', '👏', '😉', '😅', '😍', '🥺', '😢', '😮', '🤔', '😎']],
+    ['faces', '表情', ['😀', '😃', '😄', '😁', '😆', '😅', '😂', '🤣', '😊', '😇', '🙂', '🙃', '😉', '😌', '😍', '🥰', '😘', '😗', '😙', '😚', '😋', '😛', '😝', '😜', '🤪', '🤨', '🧐', '🤓', '😎', '🤩', '🥳', '😏', '😒', '😞', '😔', '😟', '😕', '🙁', '😣', '😖', '😫', '😩', '🥺', '😢', '😭', '😤', '😠', '😡', '🤯', '😳', '🥵', '🥶', '😱', '😨', '😰', '😓', '🤗', '🤔', '🤭', '🤫', '🤥', '😶', '😐', '😑', '😬', '🙄', '😯', '😦', '😧', '😮', '😲', '🥱', '😴', '🤤', '😪', '😵', '🤐', '🥴', '🤢', '🤮', '🤧', '😷', '🤒', '🤕']],
+    ['hands', '手势', ['👋', '🤚', '🖐️', '✋', '🖖', '👌', '🤌', '🤏', '✌️', '🤞', '🤟', '🤘', '🤙', '👈', '👉', '👆', '🖕', '👇', '☝️', '👍', '👎', '✊', '👊', '🤛', '🤜', '👏', '🙌', '👐', '🤲', '🤝', '🙏', '✍️', '💅', '💪']],
+    ['trade', '商贸', ['📦', '🚚', '✈️', '🚢', '🏭', '🏢', '💼', '📄', '📋', '📑', '📊', '📈', '📉', '🧾', '💰', '💵', '💶', '💷', '💳', '🪙', '🏦', '🏷️', '🛒', '🛍️', '🎁', '🔖', '📌', '📎', '📏', '📐', '⏰', '⏳', '📅', '📆', '📞', '📱', '💻', '🖥️', '🖨️', '📷', '🔍', '🔑', '🔒', '✅', '❌', '⚠️', '❗', '❓', '‼️', '💯', '🆕', '🆓', '🆗', '🆘']],
+    ['hearts', '心形', ['❤️', '🧡', '💛', '💚', '💙', '💜', '🖤', '🤍', '🤎', '💔', '❤️‍🔥', '💕', '💞', '💓', '💗', '💖', '💘', '💝', '💟', '✨', '🌟', '⭐', '💫', '🔥', '⚡', '💥', '🎉', '🎊', '🎈', '🏆', '🥇', '🎯', '🌹', '🌸', '💐', '☕', '🍵', '🥂', '🍾']],
+  ];
+  let openwaEmojiTab = 'common', openwaEmojiCtx = null;
+  function openwaRecentEmojis() {
+    try {
+      const raw = JSON.parse(localStorage.getItem(OPENWA_EMOJI_RECENT_KEY) || '[]');
+      return Array.isArray(raw) ? raw.filter(x => typeof x === 'string' && x.length <= 16).slice(0, 16) : [];
+    } catch { return []; }
+  }
+  function openwaRememberEmoji(emoji) {
+    if (!emoji) return;
+    const next = [emoji, ...openwaRecentEmojis().filter(x => x !== emoji)].slice(0, 16);
+    try { localStorage.setItem(OPENWA_EMOJI_RECENT_KEY, JSON.stringify(next)); } catch {}
+  }
+  function openwaEmojiButton() {
+    return '<button class="icon-button openwa-emoji-btn" type="button" data-action="openwaEmoji" aria-label="插入表情" title="插入表情符号"><span class="icon" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"></circle><path d="M8 14s1.5 2 4 2 4-2 4-2"></path><line x1="9" y1="9" x2="9.01" y2="9"></line><line x1="15" y1="9" x2="15.01" y2="9"></line></svg></span></button>';
+  }
+  function openwaReactionsHTML(m) {
+    if (!m?.reactions || typeof m.reactions !== 'object') return '';
+    const counts = new Map();
+    for (const [actor, emoji] of Object.entries(m.reactions)) {
+      const e = String(emoji || '').trim();
+      if (!e) continue;
+      const entry = counts.get(e) || { emoji: e, count: 0, mine: false };
+      entry.count += 1;
+      if (actor === 'me') entry.mine = true;
+      counts.set(e, entry);
+    }
+    if (!counts.size) return '';
+    const pills = [...counts.values()].map(({ emoji, count, mine }) =>
+      `<button type="button" class="message-react-pill${mine ? ' is-mine' : ''}" data-wa-react-pill="${esc(emoji)}" title="${mine ? '点击取消你的回应' : '点击同样回应此表情'}"><span>${esc(emoji)}</span>${count > 1 ? `<small>${count}</small>` : ''}</button>`
+    ).join('');
+    return `<div class="message-reactions" aria-label="消息表情回应">${pills}</div>`;
+  }
+  const openwaEmojiClose = () => { $('#openwa-emoji-pop')?.remove(); openwaEmojiCtx = null; };
+  const openwaReactBarClose = () => { $('.msg-react-bar')?.remove(); };
+  function openwaInsertEmoji(emoji, keepOpen = false) {
+    const box = $('#composer-text');
+    if (!box) return openwaEmojiClose();
+    const start = typeof box.selectionStart === 'number' ? box.selectionStart : box.value.length;
+    const end = typeof box.selectionEnd === 'number' ? box.selectionEnd : start;
+    box.value = box.value.slice(0, start) + emoji + box.value.slice(end);
+    const pos = start + emoji.length;
+    box.dispatchEvent(new Event('input', { bubbles: true }));
+    openwaRememberEmoji(emoji);
+    if (!keepOpen) openwaEmojiClose();
+    box.focus();
+    try { box.setSelectionRange(pos, pos); } catch {}
+  }
+  function openwaEmojiRenderBody(pop) {
+    const recent = openwaRecentEmojis();
+    const tabs = OPENWA_EMOJI_GROUPS.map(([id, label]) =>
+      `<button type="button" class="openwa-emoji-tab${openwaEmojiTab === id ? ' active' : ''}" data-emoji-tab="${id}">${label}</button>`
+    ).join('');
+    const current = OPENWA_EMOJI_GROUPS.find(([id]) => id === openwaEmojiTab) || OPENWA_EMOJI_GROUPS[0];
+    const recentHTML = openwaEmojiTab === 'common' && recent.length
+      ? `<div class="openwa-emoji-sec"><span>最近使用</span><div class="openwa-emoji-grid">${recent.map(e => `<button type="button" class="openwa-emoji-cell" data-emoji-pick="${esc(e)}" aria-label="${esc(e)}">${esc(e)}</button>`).join('')}</div></div>`
+      : '';
+    pop.innerHTML = `<div class="openwa-emoji-tabs" role="tablist" aria-label="表情分类">${tabs}</div><div class="openwa-emoji-body">${recentHTML}<div class="openwa-emoji-sec">${openwaEmojiTab === 'common' && recent.length ? '<span>常用推荐</span>' : ''}<div class="openwa-emoji-grid">${current[2].map(e => `<button type="button" class="openwa-emoji-cell" data-emoji-pick="${esc(e)}" aria-label="${esc(e)}">${esc(e)}</button>`).join('')}</div></div></div>`;
+  }
+  function openwaEmojiOpen({ mode = 'composer', anchor = null, customer: targetCustomer = null, message = null } = {}) {
+    const wasSame = $('#openwa-emoji-pop') && openwaEmojiCtx?.mode === mode && (!message || openwaEmojiCtx?.message?.id === message.id);
+    openwaEmojiClose();
+    if (wasSame) return;
+    openwaEmojiCtx = { mode, customer: targetCustomer, message };
+    const pop = document.createElement('div');
+    pop.id = 'openwa-emoji-pop';
+    pop.className = 'openwa-emoji-pop';
+    pop.setAttribute('role', 'dialog');
+    pop.setAttribute('aria-label', mode === 'react' ? '选择表情回应' : '选择表情');
+    openwaEmojiRenderBody(pop);
+    document.body.append(pop);
+    const box = pop.getBoundingClientRect();
+    const rect = anchor?.getBoundingClientRect?.() || $('.openwa-emoji-btn')?.getBoundingClientRect?.();
+    let left = rect ? rect.right - box.width : innerWidth - box.width - 24;
+    let top = rect ? rect.top - box.height - 8 : innerHeight - box.height - 80;
+    if (top < 8 && rect) top = rect.bottom + 8;
+    left = Math.max(8, Math.min(left, innerWidth - box.width - 8));
+    top = Math.max(8, Math.min(top, innerHeight - box.height - 8));
+    pop.style.left = `${left}px`;
+    pop.style.top = `${top}px`;
+  }
+  async function openwaReactMessage(c, m, emoji) {
+    if (!c || !m) return;
+    if (!c.waChat || !m.wa) return toast('这条消息尚未关联 WhatsApp 消息 ID，无法添加回应。');
+    if (account(c.account)?.state !== 'online') return toast('号码尚未连接，暂时无法添加表情回应。');
+    const prev = m.reactions && typeof m.reactions === 'object' ? { ...m.reactions } : null;
+    const nextEmoji = prev?.me === emoji ? '' : String(emoji || '').trim();
+    const updated = { ...(prev || {}) };
+    if (nextEmoji) updated.me = nextEmoji;
+    else delete updated.me;
+    if (Object.keys(updated).length) m.reactions = updated;
+    else delete m.reactions;
+    if (nextEmoji) openwaRememberEmoji(nextEmoji);
+    persist();
+    openwaRefresh();
+    const answer = await openwaCall('POST', 'react', { account: c.account, chat: c.waChat, id: m.wa, emoji: nextEmoji });
+    if (answer.status !== 200) {
+      if (prev && Object.keys(prev).length) m.reactions = prev;
+      else delete m.reactions;
+      persist();
+      openwaRefresh();
+      return toast(openwaProblem(answer));
+    }
+  }
+  function openwaReactBarOpen(c, m, x, y, bubbleEl) {
+    openwaReactBarClose();
+    openwaEmojiClose();
+    const mine = m.reactions?.me || '';
+    const bar = document.createElement('div');
+    bar.className = 'msg-react-bar';
+    bar.setAttribute('role', 'menu');
+    bar.setAttribute('aria-label', '快速表情回应');
+    bar.dataset.customer = c.id;
+    bar.dataset.msgId = m.id;
+    const copyText = openwaCaption(c, m) || m.transcript || '';
+    bar.innerHTML = OPENWA_QUICK_REACTIONS.map(e =>
+      `<button type="button" class="msg-react-btn${mine === e ? ' active' : ''}" data-react-pick="${esc(e)}" aria-label="${mine === e ? '取消 ' : ''}${esc(e)}" title="${mine === e ? '再次点击取消回应' : '点击回应 ' + esc(e)}">${esc(e)}</button>`
+    ).join('')
+      + '<button type="button" class="msg-react-btn msg-react-more" data-react-more="1" aria-label="更多表情" title="更多表情">+</button>'
+      + (copyText ? '<span class="msg-react-sep" aria-hidden="true"></span><button type="button" class="msg-react-copy" data-react-copy="1" title="复制消息文字">复制</button>' : '');
+    document.body.append(bar);
+    const box = bar.getBoundingClientRect();
+    const rect = bubbleEl?.getBoundingClientRect?.();
+    let left = (x || (rect ? rect.left + rect.width / 2 : innerWidth / 2)) - box.width / 2;
+    let top = (y || (rect ? rect.top : innerHeight / 2)) - box.height - 10;
+    if (top < 8) top = (rect ? rect.bottom : y) + 8;
+    left = Math.max(8, Math.min(left, innerWidth - box.width - 8));
+    top = Math.max(8, Math.min(top, innerHeight - box.height - 8));
+    bar.style.left = `${left}px`;
+    bar.style.top = `${top}px`;
+    bar.querySelector('button')?.focus();
+  }
+  document.addEventListener('contextmenu', event => {
+    const bubble = event.target.closest?.('#messages .message-row[data-wa-id] .message-bubble');
+    if (!bubble) return;
+    if (window.getSelection()?.toString().trim()) return;
+    const row = bubble.closest('.message-row'), c = selectedCustomer();
+    const m = c && (data.messages[c.id] || []).find(item => item.id === row?.dataset.msgId || item.wa === row?.dataset.waId);
+    if (!c || !m || !m.wa || m.revoked) return;
+    event.preventDefault();
+    openwaReactBarOpen(c, m, event.clientX, event.clientY, bubble);
+  });
+  document.addEventListener('click', event => {
+    const tab = event.target.closest?.('#openwa-emoji-pop [data-emoji-tab]');
+    if (tab) {
+      openwaEmojiTab = tab.dataset.emojiTab;
+      const pop = $('#openwa-emoji-pop');
+      if (pop) openwaEmojiRenderBody(pop);
+      return;
+    }
+    const emojiPick = event.target.closest?.('#openwa-emoji-pop [data-emoji-pick]');
+    if (emojiPick) {
+      const emoji = emojiPick.dataset.emojiPick;
+      if (openwaEmojiCtx?.mode === 'react' && openwaEmojiCtx.customer && openwaEmojiCtx.message) {
+        const { customer: tc, message: tm } = openwaEmojiCtx;
+        openwaEmojiClose();
+        return openwaReactMessage(tc, tm, emoji);
+      }
+      return openwaInsertEmoji(emoji, event.shiftKey);
+    }
+    const reactPick = event.target.closest?.('.msg-react-bar [data-react-pick]');
+    if (reactPick) {
+      const bar = reactPick.closest('.msg-react-bar');
+      const c = customer(bar?.dataset.customer), m = c && (data.messages[c.id] || []).find(item => item.id === bar?.dataset.msgId);
+      openwaReactBarClose();
+      if (c && m) openwaReactMessage(c, m, reactPick.dataset.reactPick);
+      return;
+    }
+    const reactMore = event.target.closest?.('.msg-react-bar [data-react-more]');
+    if (reactMore) {
+      const bar = reactMore.closest('.msg-react-bar');
+      const c = customer(bar?.dataset.customer), m = c && (data.messages[c.id] || []).find(item => item.id === bar?.dataset.msgId);
+      const anchor = bar;
+      openwaReactBarClose();
+      if (c && m) openwaEmojiOpen({ mode: 'react', anchor, customer: c, message: m });
+      return;
+    }
+    const reactCopy = event.target.closest?.('.msg-react-bar [data-react-copy]');
+    if (reactCopy) {
+      const bar = reactCopy.closest('.msg-react-bar');
+      const c = customer(bar?.dataset.customer), m = c && (data.messages[c.id] || []).find(item => item.id === bar?.dataset.msgId);
+      const text = c && m ? (openwaCaption(c, m) || m.transcript || '') : '';
+      openwaReactBarClose();
+      if (text && navigator.clipboard?.writeText) navigator.clipboard.writeText(text).then(() => toast('已复制消息文字。'), () => {});
+      return;
+    }
+    const pill = event.target.closest?.('#messages .message-row[data-wa-id] [data-wa-react-pill]');
+    if (pill) {
+      const row = pill.closest('.message-row'), c = selectedCustomer();
+      const m = c && (data.messages[c.id] || []).find(item => item.id === row?.dataset.msgId || item.wa === row?.dataset.waId);
+      if (c && m) openwaReactMessage(c, m, pill.dataset.waReactPill);
+      return;
+    }
+    if ($('#openwa-emoji-pop') && !event.target.closest?.('#openwa-emoji-pop, [data-action="openwaEmoji"], .msg-react-bar')) openwaEmojiClose();
+    if ($('.msg-react-bar') && !event.target.closest?.('.msg-react-bar')) openwaReactBarClose();
+  });
+  document.addEventListener('keydown', event => {
+    if (event.key !== 'Escape') return;
+    if ($('#openwa-emoji-pop')) { event.preventDefault(); openwaEmojiClose(); }
+    if ($('.msg-react-bar')) { event.preventDefault(); openwaReactBarClose(); }
+  });
+  addEventListener('scroll', event => {
+    if (event.target?.closest?.('#openwa-emoji-pop')) return;
+    openwaReactBarClose();
+    openwaEmojiClose();
+  }, true);
+  addEventListener('resize', () => { openwaReactBarClose(); openwaEmojiClose(); });
+  addEventListener('blur', () => { openwaReactBarClose(); openwaEmojiClose(); });
   // Draws the line above the message box and the send button again, as the page does while a message is typed.
   // The line takes room from the conversation: one that showed its end goes on showing it.
   function openwaShowFile(c) {
@@ -2183,9 +2402,9 @@ function lcShortDueLabel(due, now = Date.now()) {
   function openwaNewCustomer(a, e) {
     const name = e.name || (e.phone ? '+' + e.phone : 'WhatsApp 客户'), nowIso = new Date().toISOString();
     const c = { id: nextId('c'), name, initials: initial(name), color: 'blue', phone: e.phone ? '+' + e.phone : '', waChat: e.chat,
-      country: a.country || '', city: '', timezone: '', language: '', owner: a.owner || ui.persona, account: a.id, tags: [], engagement: 'open',
+      country: a.country || '', city: '', timezone: '', language: '', owner: ui.persona, account: a.id, tags: [], engagement: 'open',
       source: '未知来源', campaign: '', ad: '', unread: 0, star: false, last: '', preview: '', translation: '', followup: null, notes: '',
-      contactRefs: [{ account: a.id, owner: a.owner || ui.persona }], createdAt: nowIso, updatedAt: nowIso, clientType: '新增线索-实时', reactivatedCount: 0 };
+      contactRefs: [{ account: a.id, owner: ui.persona }], createdAt: nowIso, updatedAt: nowIso, clientType: '新增线索-实时', reactivatedCount: 0 };
     // The engagement module notes the first message in the customer's history on the next render. Not for what
     // was fetched while catching up: those conversations are not new.
     if (!e.fromMe && !e.history) c.needsFirstReply = true;
@@ -2203,7 +2422,10 @@ function lcShortDueLabel(due, now = Date.now()) {
     for (const m of data.messages[drop.id] || []) {
       const same = m.wa && list.find(x => x.wa === m.wa);
       if (!same) list.push(m);
-      else if (order.indexOf(m.status) > order.indexOf(same.status)) same.status = m.status;
+      else {
+        if (order.indexOf(m.status) > order.indexOf(same.status)) same.status = m.status;
+        if (m.reactions && typeof m.reactions === 'object') same.reactions = { ...(same.reactions || {}), ...m.reactions };
+      }
     }
     list.sort((x, y) => (x.at || 0) - (y.at || 0));
     const last = list.at(-1);
@@ -2307,6 +2529,18 @@ function lcShortDueLabel(due, now = Date.now()) {
       const order = ['sending', 'unknown', 'sent', 'delivered', 'read', 'played'];
       if (!m || m.side !== 'out' || (e.status !== 'failed' && order.indexOf(e.status) <= order.indexOf(m.status))) return false;
       m.status = e.status;
+      return true;
+    }
+    if (e.kind === 'reaction') {
+      const [, m] = openwaFindMessage(a.id, e.id);
+      if (!m) return false;
+      const actor = e.fromMe ? 'me' : String(e.sender || e.chat || 'peer');
+      const next = m.reactions && typeof m.reactions === 'object' ? { ...m.reactions } : {};
+      const nextEmoji = String(e.emoji || '').trim();
+      if (nextEmoji) next[actor] = nextEmoji;
+      else delete next[actor];
+      if (Object.keys(next).length) m.reactions = next;
+      else delete m.reactions;
       return true;
     }
     if (e.kind === 'revoked' || e.kind === 'edited') {
@@ -2566,6 +2800,7 @@ function lcShortDueLabel(due, now = Date.now()) {
       openwaDeliver(c, m);
     },
     openwaAttach:()=>$('#openwa-file')?.click(),
+    openwaEmoji:(_, btn)=>openwaEmojiOpen({ mode: 'composer', anchor: btn }),
     removeAttachment:id=>{
       const c = selectedCustomer(), held = c && openwaFiles.get(c.id);
       if (!held || held.sending || !held.list[Number(id)]) return;
@@ -2690,7 +2925,7 @@ function lcShortDueLabel(due, now = Date.now()) {
     const tasks = pendingTasks().filter(t=>customerIndex.has(t.customer)).map(task=>({
       task, customer:customerIndex.get(task.customer),
       period:beforeToday(task.due)?'overdue':sameDay(task.due,now)?'today':'later',
-    })).sort((a,b)=>new Date(a.task.due)-new Date(b.task.due));
+    })).sort((a,b)=>(Number.isFinite(lcTaskStartMs(a.task.due))?lcTaskStartMs(a.task.due):Infinity)-(Number.isFinite(lcTaskStartMs(b.task.due))?lcTaskStartMs(b.task.due):Infinity));
     const overdue = tasks.filter(item=>item.period==='overdue').length;
     const today = tasks.filter(item=>item.period==='today').length;
     const online = accounts.filter(a=>a.state==='online').length;
@@ -2698,6 +2933,10 @@ function lcShortDueLabel(due, now = Date.now()) {
     const waiting = accounts.filter(a=>a.state==='pending').length;
     const unreadMessages = unread.reduce((sum,c)=>sum+Number(c.unread),0);
     const count = value => dashboardNumberFormat.format(value);
+    const srcCounts = new Map();
+    for (const c of customers) if (c.source && c.source !== '未知来源') srcCounts.set(c.source, (srcCounts.get(c.source) || 0) + 1);
+    const topSrc = [...srcCounts.entries()].sort((a, b) => b[1] - a[1])[0];
+    const customerSub = topSrc ? `${count(topSrc[1])} 位来自 ${topSrc[0]}` : '可在 360° 档案补充客户来源';
 
     return `<section class="fid-page dash" aria-labelledby="dashboard-title">
       <div class="dash-content">
@@ -2711,7 +2950,7 @@ function lcShortDueLabel(due, now = Date.now()) {
           ${dashboardMetric({label:'未读会话',glyph:'MessageSquare',value:count(unread.length),detail:unreadMessages?`${count(unreadMessages)} 条未读消息`:'没有未读消息',tone:'is-unread',action:'dashboardUnread'})}
           ${dashboardMetric({label:'待跟进',glyph:'ClipboardList',value:count(tasks.length),detail:`${count(overdue)} 项逾期 · ${count(today)} 项今天`,tone:overdue?'has-overdue':'',action:'dashboardTasks'})}
           ${dashboardMetric({label:'在线号码',glyph:'Smartphone',value:`${count(online)} <span>/ ${count(accounts.length)}</span>`,detail:dropped||waiting?[dropped?`${count(dropped)} 个掉线`:'',waiting?`${count(waiting)} 个待绑定`:''].filter(Boolean).join(' · '):accounts.length?'全部号码在线':'还没有绑定号码',tone:dropped?'has-overdue':'',tab:'numbers'})}
-          ${dashboardMetric({label:'客户总数',glyph:'UsersRound',value:count(customers.length),detail:`${count(customers.filter(c=>c.source==='Facebook 广告').length)} 位来自 Facebook 广告`,action:'dashboardCustomers'})}
+          ${dashboardMetric({label:'客户总数',glyph:'UsersRound',value:count(customers.length),detail:customerSub,action:'dashboardCustomers'})}
         </div>
         <div class="dash-grid">
           ${dashboardFollowups(tasks)}
@@ -2856,7 +3095,7 @@ function lcShortDueLabel(due, now = Date.now()) {
       lcMigrateEngagement(c);
       c.reactivatedCount ??= 0;
       c.qualification = { demand: '', volume: '', deliveryRegion: '', objection: '', commWindow: '', ...(c.qualification || {}) };
-      const pending = data.tasks.filter(t => t.customer === c.id && !t.done).sort((a, b) => new Date(a.due) - new Date(b.due));
+      const pending = data.tasks.filter(t => t.customer === c.id && !t.done).sort((a, b) => lcTaskSortMs(a.due) - lcTaskSortMs(b.due));
       c.followup = pending[0]?.due || null;
     }
   }
@@ -2876,7 +3115,25 @@ function lcShortDueLabel(due, now = Date.now()) {
   // ============================================================================
   // Engagement health signals
   // ============================================================================
-  const lcNextTask = cid => data.tasks.filter(t => t.customer === cid && !t.done).sort((a, b) => (lcTaskStartMs(a.due) || 0) - (lcTaskStartMs(b.due) || 0))[0] || null;
+  const lcTaskSortMs = due => { const ms = lcTaskStartMs(due); return Number.isFinite(ms) ? ms : Infinity; };
+  const lcNextTask = cid => data.tasks.filter(t => t.customer === cid && !t.done).sort((a, b) => lcTaskSortMs(a.due) - lcTaskSortMs(b.due))[0] || null;
+  const lcScheduledNow = c => Math.max(Date.now(), Number((data.messages[c?.id] || []).at(-1)?.at || c?.lastAt || 0));
+
+  // A closed customer who wrote back stays in "复联待处理" even after reading or clearing unread,
+  // until the agent replies, reopens follow-up, or explicitly marks "无需回复".
+  function lcIsRecontact(c) {
+    if (!lcIsClosed(c)) return false;
+    if (c.unread > 0) return true;
+    const closedMs = c.closedAt ? Date.parse(c.closedAt) : NaN;
+    if (!Number.isFinite(closedMs)) return false;
+    const list = data.messages[c.id];
+    const last = Array.isArray(list) ? list.at(-1) : null;
+    if (!last || last.side !== 'in') return false;
+    const lastMs = Number(last.at || c.lastAt || 0);
+    if (lastMs <= closedMs) return false;
+    const ackMs = Number(c.recontactAckAt || c.ackAt || 0);
+    return ackMs < lastMs;
+  }
 
   // A customer has a follow-up status only where a person made one: an unfinished to-do (`planned`), or a
   // follow-up that was ended by hand (`closed`). Without either, `primary` is null and the page shows nothing
@@ -2886,7 +3143,7 @@ function lcShortDueLabel(due, now = Date.now()) {
     const nextTask = lcNextTask(c.id);
     const planned = !closed && Boolean(nextTask);
     const awaitingReply = planned && c.unread > 0;
-    const recontact = closed && c.unread > 0;
+    const recontact = lcIsRecontact(c);
     const overdue = planned && beforeToday(nextTask.due);
 
     let primary = planned ? { key: 'healthy', label: '跟进正常', tone: 'ok', icon: 'BadgeCheck' } : null;
@@ -2922,10 +3179,11 @@ function lcShortDueLabel(due, now = Date.now()) {
     if (c) c.updatedAt = entry.createdAt;
   }
 
-  function lcCreateTask({ customerId, title, dueIso, priority = 'normal', scheduledAt = Date.now() }) {
+  function lcCreateTask({ customerId, title, dueIso, priority = 'normal', scheduledAt }) {
     const c = customer(customerId);
     if (!c || !title) return null;
     const due = dueIso || new Date(Date.now() + 86400000).toISOString();
+    const clampedScheduledAt = Math.max(Number(scheduledAt) || 0, lcScheduledNow(c));
     const t = {
       id: nextId('t'),
       customer: c.id,
@@ -2934,7 +3192,7 @@ function lcShortDueLabel(due, now = Date.now()) {
       due,
       priority,
       done: false,
-      scheduledAt,
+      scheduledAt: clampedScheduledAt,
     };
     data.tasks.push(t);
     const next = lcNextTask(c.id);
@@ -2947,7 +3205,8 @@ function lcShortDueLabel(due, now = Date.now()) {
   function lcCloseEngagement(c, reason) {
     c.engagement = 'closed';
     c.closedReason = reason;
-    c.closedAt = new Date().toISOString();
+    c.closedAt = new Date(lcScheduledNow(c)).toISOString();
+    delete c.recontactAckAt;
     for (const t of data.tasks) {
       if (t.customer === c.id && !t.done) {
         t.done = true;
@@ -2966,6 +3225,7 @@ function lcShortDueLabel(due, now = Date.now()) {
     c.engagement = 'open';
     c.reactivatedCount = (c.reactivatedCount || 0) + 1;
     c.unread = 0;
+    delete c.recontactAckAt;
     lcLog(c.id, 'followup', `重新跟进（第 ${c.reactivatedCount} 次）· 此前结束原因：${c.closedReason || '未记录'}`);
   }
 
@@ -3011,7 +3271,7 @@ function lcShortDueLabel(due, now = Date.now()) {
     // The follow-up centre holds what people entered by hand; its menu badge counts overdue, due-today and recontact.
     const late = myTasks().filter(t => !t.done && beforeToday(t.due)).length;
     const dueToday = myTasks().filter(t => !t.done && !beforeToday(t.due) && sameDay(t.due)).length;
-    const recontact = myCustomers().filter(c => lcIsClosed(c) && c.unread > 0).length;
+    const recontact = myCustomers().filter(lcIsRecontact).length;
     const followCount = late + dueToday + recontact;
     const renderItem = (id, label) => {
       const badge = id === 'followups' && followCount && !mobile
@@ -3316,7 +3576,7 @@ function lcShortDueLabel(due, now = Date.now()) {
     const allTasks = myTasks().filter(t => inScope(customer(t.customer)));
     const pending = allTasks.filter(t => !t.done);
     const overdue = pending.filter(t => beforeToday(t.due));
-    const today = pending.filter(t => sameDay(t.due));
+    const today = pending.filter(t => !beforeToday(t.due) && sameDay(t.due));
     const done = allTasks.filter(t => t.done);
     const customers = myCustomers().filter(inScope);
     const closedList = customers.filter(lcIsClosed);
@@ -3382,7 +3642,7 @@ function lcShortDueLabel(due, now = Date.now()) {
 
     const filterKey = ui.taskFilter || 'pending';
     const list = (filterKey === 'done' ? done : filterKey === 'overdue' ? overdue : filterKey === 'today' ? today : pending)
-      .slice().sort((a, b) => new Date(a.due) - new Date(b.due));
+      .slice().sort((a, b) => lcTaskSortMs(a.due) - lcTaskSortMs(b.due));
     if (focus?.task && !focus.placed) {
       const at = list.findIndex(t => t.id === focus.task);
       if (at >= 0) ui.pages.followups = Math.floor(at / (ui.pageSizes.followups || 10));
@@ -3641,7 +3901,7 @@ function lcShortDueLabel(due, now = Date.now()) {
     if (lcState.wakeDismissed) return '';
     const customers = myCustomers();
     const dueNow = customers.filter(lcNeedsFollowupNow).length;
-    const recontact = customers.filter(c => lcIsClosed(c) && c.unread > 0).length;
+    const recontact = customers.filter(lcIsRecontact).length;
     if (!dueNow && !recontact) return '';
     const parts = [];
     if (dueNow) parts.push(`${dueNow} 位客户待跟进`);
@@ -3687,7 +3947,7 @@ function lcShortDueLabel(due, now = Date.now()) {
     menu.setAttribute('role', 'menu');
     menu.setAttribute('aria-label', `${c.name}的会话`);
     menu.innerHTML = `<button type="button" class="chat-menu-item" role="menuitem" data-pin-chat="${esc(c.id)}">${icon(c.pinned ? 'PinOff' : 'Pin')}${c.pinned ? '取消置顶' : '置顶'}</button>`
-      + (lcAwaitingReply(c) ? `<button type="button" class="chat-menu-item" role="menuitem" data-ack-chat="${esc(c.id)}">${icon('Check')}标为无需回复</button>` : '');
+      + (lcAwaitingReply(c) || lcIsRecontact(c) ? `<button type="button" class="chat-menu-item" role="menuitem" data-ack-chat="${esc(c.id)}">${icon('Check')}标为无需回复</button>` : '');
     document.body.append(menu);
     paintIcons(menu);
     const box = menu.getBoundingClientRect();
@@ -3708,20 +3968,24 @@ function lcShortDueLabel(due, now = Date.now()) {
   function lcAckReply(id) {
     const c = customer(id);
     lcChatMenuClose();
-    if (!c || !myCustomers().includes(c) || !lcAwaitingReply(c)) return;
-    const prevAck = c.ackAt, prevUnread = c.unread;
-    const lastAt = Number((data.messages[c.id] || []).at(-1)?.at || c.lastAt || 0);
-    c.ackAt = Math.max(Date.now(), lastAt);
+    const isRecontact = lcIsRecontact(c);
+    if (!c || !myCustomers().includes(c) || (!lcAwaitingReply(c) && !isRecontact)) return;
+    const prevAck = c.ackAt, prevRecontactAck = c.recontactAckAt, prevUnread = c.unread;
+    const ackTime = lcScheduledNow(c);
+    c.ackAt = ackTime;
+    if (isRecontact) c.recontactAckAt = ackTime;
     c.unread = 0;
     persist();
     render();
-    toast(`已将「${c.name}」移出待我回复（客户下次来信自动恢复）。`, () => {
+    toast(isRecontact ? `已将「${c.name}」的复联标为无需回复（客户下次来信自动恢复）。` : `已将「${c.name}」移出待我回复（客户下次来信自动恢复）。`, () => {
       if (prevAck) c.ackAt = prevAck;
       else delete c.ackAt;
+      if (prevRecontactAck) c.recontactAckAt = prevRecontactAck;
+      else delete c.recontactAckAt;
       c.unread = prevUnread;
       persist();
       render();
-      toast('已撤销，恢复至待我回复。');
+      toast(isRecontact ? '已撤销，恢复复联待处理。' : '已撤销，恢复至待我回复。');
     });
   }
   document.addEventListener('contextmenu', event => {
@@ -3778,7 +4042,7 @@ function lcShortDueLabel(due, now = Date.now()) {
       ${lcGradeControls(c)}
       <span class="tag-row">${tagsHTML(c, 3)}</span>
       <div class="lc-chat-strip-right">
-        ${lcAwaitingReply(c) ? fidButton('无需回复', 'lcAckReply', 'Check', 'slim lc-ack-btn', fidActionID(c.id) + ' title="标为已处理并移出「待我回复」，客户下次来信自动恢复"') : ''}
+        ${lcAwaitingReply(c) || h.recontact ? fidButton('无需回复', 'lcAckReply', 'Check', 'slim lc-ack-btn', fidActionID(c.id) + ' title="标为已处理并移出提醒，客户下次来信自动恢复"') : ''}
         ${fidButton(h.closed ? '重新跟进' : '安排跟进', 'followup', 'CalendarPlus', h.closed ? 'slim blue' : 'slim tint', fidActionID(c.id) + ` title="${h.closed ? '重新跟进' : '安排跟进'}"`)}
         ${fidButton('设置标签', 'assignTags', 'Tags', 'slim', fidActionID(c.id) + ' title="设置标签"')}
         ${fidButton('移入聊天记录', 'fidArchiveOpen', 'Archive', 'slim', fidActionID(c.id) + ' title="移入聊天记录"')}
@@ -4021,12 +4285,12 @@ function lcShortDueLabel(due, now = Date.now()) {
     // the to-dos that are left, and the removal is noted in the customer's history.
     lcTaskDelete: id => {
       const t = data.tasks.find(x => x.id === id);
-      if (!t || (!manager() && t.owner !== ui.persona)) return;
+      if (!t) return;
       fidConfirm('删除待办', `删除待办「${t.title}」？删除后不能恢复。`, 'lcTaskDeleteDo', id);
     },
     lcTaskDeleteDo: id => {
       const t = data.tasks.find(x => x.id === id);
-      if (!t || (!manager() && t.owner !== ui.persona)) return;
+      if (!t) return;
       const c = customer(t.customer);
       data.tasks = data.tasks.filter(x => x !== t);
       if (c) {
@@ -4090,7 +4354,7 @@ function lcShortDueLabel(due, now = Date.now()) {
       const c = customer(btn?.dataset?.customer || ui.customer);
       if (!c || !myCustomers().includes(c)) return;
       const due = lcSnoozeDate(kind);
-      const now = Date.now();
+      const now = lcScheduledNow(c);
       const existing = lcNextTask(c.id);
       if (existing) {
         const prevDue = existing.due, prevScheduled = existing.scheduledAt, prevFollow = c.followup;
@@ -4243,7 +4507,7 @@ function lcShortDueLabel(due, now = Date.now()) {
       const due = v('due');
       if (!c || !LC_PURE_DATE.test(due)) return error('请选择有效的跟进日期。');
       const title = v('title') || '跟进客户';
-      const now = Date.now();
+      const now = lcScheduledNow(c);
       const existing = lcNextTask(c.id);
       if (existing) {
         existing.due = due;
@@ -4794,8 +5058,12 @@ function lcShortDueLabel(due, now = Date.now()) {
       ui.drafts[c.id] = { text: q.zh, translated: '', source: q.zh };
       persist();
       if ($('#dialog').open) close();
+      fid.waTab = 'chat';
+      fid.chatOpen = true;
+      ui.mobileChat = true;
       if (ui.view !== 'inbox') navigate('inbox');
-      else { const box = $('.chat-pane'); if (box) { box.outerHTML = chatHTML(c); paintIcons(); scrollMessages(); } }
+      else if (!$('.chat-pane') || !$('#composer-text')) render();
+      else { const box = $('.chat-pane'); box.outerHTML = chatHTML(c); paintIcons(); scrollMessages(); }
       $('#composer-text')?.focus();
     }
     aiResizeComposer();
@@ -4998,6 +5266,7 @@ function lcShortDueLabel(due, now = Date.now()) {
     const id = event.target.id;
     if (id === 'composer-text') {
       if (event.isComposing || event.keyCode === 229) return void (aiLone.spoiled = true);
+      if ($('#ai-slash-menu')) return;
       aiLoneDown(event);
       if (aiShortcutOf(event) !== aiShortcut()) return;
       event.preventDefault();
@@ -5192,7 +5461,7 @@ function lcShortDueLabel(due, now = Date.now()) {
         <td>${total.calls}</td><td>${total.inputChars}</td><td>${total.outputChars}</td>
       </tr>`;
     }).join('');
-    const usageRows = settings.usage.filter(entry => manager() || entry.by === ui.persona).slice(0, AI_USAGE_SHOWN).map(entry => `<tr>
+    const usageRows = settings.usage.slice(0, AI_USAGE_SHOWN).map(entry => `<tr>
         <td>${esc(fidDate(entry.at))}</td><td>${esc(capabilityName(entry.capability))}</td>
         <td>${esc(customer(entry.customerId)?.name || '—')}</td><td>${esc(member(entry.by)?.name || '—')}</td>
         <td>${entry.inputChars}</td><td>${entry.outputChars}</td>
@@ -5300,7 +5569,7 @@ function lcShortDueLabel(due, now = Date.now()) {
       if (!c) return;
       if (value !== '__other') return aiSetLanguage(c, value);
       // Another language: asked for by name; the choice shows the current language again until it is given.
-      event.target.value = aiCustomerLanguage(c);
+      event.target.value = aiExplicitLanguage(c);
       fidForm('其他语言', 'ai-language', `<input type="hidden" name="customer" value="${esc(c.id)}">${fidFormRow('语言名称', `<input class="fid-input" style="width:100%" name="language" maxlength="40" placeholder="例如 希腊语">`)}<p class="fid-field-help">回复会先译为这种语言，确认后再发送。</p>`);
       return;
     }
@@ -5387,8 +5656,11 @@ function lcShortDueLabel(due, now = Date.now()) {
       }
       aiRedraw(c);
       if (!result.ok || message.revoked || message.side !== 'in') return result.ok;
+      if (aiGuardNeutral(result.text) || aiAsked.has(message.id)) return true;
       const readLang = aiSettings().readLanguage;
+      aiAsked.add(message.id);
       return aiRun('translate.inbound', { text: result.text, to: aiSettings().readLanguage }, { customerId: c.id }).then(translated => {
+        aiAsked.delete(message.id);
         if (aiHalted() || !translated.ok || message.revoked) return true;
         message.translatedTo = readLang;
         if (translated.text.trim() !== result.text.trim()) message.translated = translated.text;
@@ -5423,8 +5695,14 @@ function lcShortDueLabel(due, now = Date.now()) {
     for (const m of list.slice(-AI_VOICE_AUTO_LIMIT).reverse()) aiVoiceQueue.push([c, m]);
     aiVoicePump();
   }
+  function aiResetVoiceDwell() {
+    clearTimeout(aiVoiceTimer);
+    aiVoiceTimer = 0;
+    aiVoiceChat = '';
+    aiVoiceDwelt = '';
+  }
   function aiAutoTranscribeConversation(c) {
-    if (aiHalted()) return aiStopQueues();
+    if (aiHalted()) { aiResetVoiceDwell(); return aiStopQueues(); }
     if (!c?.waChat || !aiSettings().enabled['voice.transcribe'] || !aiRuntime.provider || !aiRuntime.status?.voice?.configured) return;
     if (c.id !== aiVoiceChat) {
       for (let i = aiVoiceQueue.length - 1; i >= 0; i--) if (aiVoiceQueue[i][0].id !== c.id) aiVoiceQueue.splice(i, 1);
@@ -5433,7 +5711,10 @@ function lcShortDueLabel(due, now = Date.now()) {
       aiVoiceDwelt = '';
       aiVoiceTimer = setTimeout(() => {
         aiVoiceTimer = 0;
-        if (aiHalted() || ui.view !== 'inbox' || $('#messages')?.dataset.customer !== c.id) return;
+        if (aiHalted() || ui.view !== 'inbox' || $('#messages')?.dataset.customer !== c.id) {
+          if (aiVoiceChat === c.id) aiVoiceChat = '';
+          return;
+        }
         aiVoiceDwelt = c.id;
         aiEnqueueVoice(c);
       }, AI_VOICE_DWELL_MS);
@@ -5464,7 +5745,7 @@ function lcShortDueLabel(due, now = Date.now()) {
     .filter(q => q && typeof q === 'object' && q.id && q.zh)
     .map(q => ({ ...q, shared: true }));
   const aiVisibleQuick = () => {
-    const personal = (data.quickReplies || []).filter(q => !q.owner || q.owner === ui.persona || manager());
+    const personal = Array.isArray(data.quickReplies) ? data.quickReplies : [];
     return [...personal, ...aiSharedQuick()];
   };
   let aiSlashActive = 0, aiSlashDismissed = false;
@@ -5613,6 +5894,7 @@ function lcShortDueLabel(due, now = Date.now()) {
     if (event.key === 'Escape') {
       event.preventDefault();
       event.stopPropagation();
+      event.stopImmediatePropagation();
       aiSlashDismissed = true;
       return aiSlashClose();
     }
@@ -5620,12 +5902,14 @@ function lcShortDueLabel(due, now = Date.now()) {
     if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
       event.preventDefault();
       event.stopPropagation();
+      event.stopImmediatePropagation();
       aiSlashActive = (aiSlashActive + (event.key === 'ArrowDown' ? 1 : items.length - 1)) % items.length;
       items.forEach((el, idx) => { el.classList.toggle('active', idx === aiSlashActive); el.setAttribute('aria-selected', String(idx === aiSlashActive)); });
       items[aiSlashActive]?.scrollIntoView({ block: 'nearest' });
-    } else if ((event.key === 'Enter' && !event.shiftKey && !event.isComposing) || event.key === 'Tab') {
+    } else if (!event.ctrlKey && !event.altKey && !event.metaKey && ((event.key === 'Enter' && !event.shiftKey && !event.isComposing) || event.key === 'Tab')) {
       event.preventDefault();
       event.stopPropagation();
+      event.stopImmediatePropagation();
       const id = items[aiSlashActive]?.dataset.aiSlashPick;
       aiSlashClose();
       if (id) fillQuick(id);
@@ -5667,8 +5951,10 @@ function lcShortDueLabel(due, now = Date.now()) {
   render = function() {
     aiDraw();
     if (ui.view === 'inbox') aiResizeComposer();
-    if (aiHalted()) return aiStopQueues();
+    else aiResetVoiceDwell();
+    if (aiHalted()) { aiResetVoiceDwell(); return aiStopQueues(); }
     const box = $('#messages'), c = ui.view === 'inbox' && box ? customer(box.dataset.customer) : null;
+    if (!c) aiResetVoiceDwell();
     if (c) aiTranslateConversation(c);
     if (c) aiAutoTranscribeConversation(c);
   };
@@ -5693,7 +5979,7 @@ function lcShortDueLabel(due, now = Date.now()) {
     'no-prices': '文件里没有找到价格列：价格一列的内容应为数字。',
   };
   const PRICE_QUOTE_ROWS = 50;
-  const priceView = { query: '', quote: '', pending: null, picked: [], source: 'shared' };
+  const priceView = { query: '', quote: '', pending: null, picked: [], source: 'shared', quoteList: null };
   ui.pageSizes.prices ||= 20;
 
   // Personal list of this sub-site, and read-only team standard list published on master.
@@ -5709,6 +5995,10 @@ function lcShortDueLabel(due, now = Date.now()) {
     if (priceView.source === 'shared' && shared) return shared;
     if (priceView.source === 'personal' && mine) return mine;
     return shared || mine || null;
+  }
+  // Snapshot of the list currently displayed in an open quote dialog so background refreshes never shift row indexes.
+  function priceQuoteList() {
+    return priceValidList(priceView.quoteList) || activeQuoteList();
   }
   // Letters and digits only, in lower case: "PRD-A 01" is found by "prda01".
   const priceFold = value => String(value ?? '').toLowerCase().replace(/[\s\-_./]+/g, '');
@@ -5862,7 +6152,7 @@ function lcShortDueLabel(due, now = Date.now()) {
     return `<button type="button" class="price-quote-button" data-action="priceQuote" aria-label="报价" title="从价格表选择产品，把价格放入消息框">${icon('ListOrdered')}<span>报价</span></button>`;
   }
   function priceQuoteRows() {
-    const list = activeQuoteList();
+    const list = priceQuoteList();
     if (!list) return `<div class="price-quote-empty"><p>还没有价格表。</p>${fidButton('去上传价格表', 'priceOpenPage', 'File', 'blue')}</div>`;
     const found = priceMatches(priceView.quote, list);
     if (!found.length) return '<div class="price-quote-empty"><p>没有匹配的产品</p></div>';
@@ -5884,8 +6174,8 @@ function lcShortDueLabel(due, now = Date.now()) {
   }
   // Segmented tabs when both team standard list and personal list exist; switching clears picks to prevent cross-table mixing.
   function priceQuoteShow() {
-    const shared = sharedPriceList(), mine = priceList(), active = activeQuoteList();
-    const isShared = active === shared && Boolean(shared);
+    const shared = sharedPriceList(), mine = priceList(), active = priceQuoteList();
+    const isShared = priceView.source === 'shared' && Boolean(shared);
     const switcher = shared && mine
       ? `<div class="price-source-tabs" role="tablist" aria-label="价格表来源">
           <button type="button" role="tab" class="price-source-tab${isShared ? ' active' : ''}" data-action="priceSource" data-id="shared" aria-selected="${isShared}">团队标准表 (${shared.rows.length})</button>
@@ -5903,23 +6193,31 @@ function lcShortDueLabel(due, now = Date.now()) {
   function priceQuoteOpen() {
     if (!selectedCustomer() || !$('#composer-text')) return;
     Object.assign(priceView, { quote: '', picked: [], source: sharedPriceList() ? 'shared' : 'personal' });
+    priceView.quoteList = activeQuoteList();
     priceQuoteShow();
     const before = window.WA_SITE?.shared?.version ?? -1;
     window.WA_SITE?.refreshShared?.(true)?.then(() => {
       if ((window.WA_SITE?.shared?.version ?? -1) === before) return;
-      if (!$('#dialog')?.open || !$('#price-quote-rows')) return;
-      const keepSource = priceView.source === 'personal' && priceList() ? 'personal' : (sharedPriceList() ? 'shared' : 'personal');
+      if (!$('#dialog')?.open || !$('#price-quote-rows') || priceView.picked.length > 0) return;
+      if (priceView.source === 'personal' && priceList()) return;
+      const keepSource = sharedPriceList() ? 'shared' : 'personal';
       Object.assign(priceView, { picked: [], source: keepSource });
+      priceView.quoteList = activeQuoteList();
       priceQuoteShow();
     });
   }
   window.addEventListener('wa-shared-updated', () => {
-    if (!$('#dialog')?.open && (ui.view === 'prices' || ui.view === 'tags')) render();
+    if ($('#dialog')?.open) return;
+    if (ui.view === 'inbox') {
+      if (!$('#ai-slash-menu')) openwaRefresh();
+    } else if (['prices', 'tags', 'customers', 'followups', 'tag-stats'].includes(ui.view)) {
+      render();
+    }
   });
   // The confirm window (plan 080): the ticked products in the order ticked, each with its quantity, its unit price
   // — and, when the list has several price columns, the column — its amount, and the total.
   function priceConfirmOpen() {
-    const list = activeQuoteList();
+    const list = priceQuoteList();
     priceView.picked = priceView.picked.filter(item => list?.rows[item.row]?.prices[item.at]);
     const items = priceView.picked, several = list && list.columns.prices.length > 1, ready = items.length > 0 && items.every(priceValid);
     const rows = items.map((item, i) => {
@@ -5939,7 +6237,7 @@ function lcShortDueLabel(due, now = Date.now()) {
   }
   // The amounts, the total and 放入消息框 follow what is typed in the confirm window.
   function priceConfirmTotals() {
-    const list = activeQuoteList(), items = priceView.picked, ready = items.length > 0 && items.every(priceValid);
+    const list = priceQuoteList(), items = priceView.picked, ready = items.length > 0 && items.every(priceValid);
     items.forEach((item, i) => { const cell = $(`#price-amount-${i}`); if (cell) cell.textContent = priceValid(item) ? priceShown(list, item.at, priceFigure(priceAmount(item))) : '—'; });
     const total = $('#price-confirm-total');
     if (total) total.textContent = priceTotalText(list, items);
@@ -5976,6 +6274,7 @@ function lcShortDueLabel(due, now = Date.now()) {
       if (priceView.source === src) return;
       priceView.source = src;
       priceView.picked = [];
+      priceView.quoteList = activeQuoteList();
       priceQuoteShow();
     },
     priceOpenPage: () => { close(); navigate('prices'); },
@@ -5988,13 +6287,14 @@ function lcShortDueLabel(due, now = Date.now()) {
     // Puts one line per product — "Product Alpha PRDA01: $40 x 10 = $400" — and the total at the end of the message
     // box, in the order the products were ticked (plan 080). The message is not sent.
     priceInsert: () => {
-      const list = activeQuoteList(), box = $('#composer-text'), items = priceView.picked;
+      const list = priceQuoteList(), box = $('#composer-text'), items = priceView.picked;
       if (!list || !box || !items.length || !items.every(item => priceValid(item) && list.rows[item.row]?.prices[item.at])) return;
       const lines = items.map(item => `${priceLine(list, list.rows[item.row], item.at, priceUnitFigure(Number(item.price)))} x ${Number(item.qty)} = ${priceShown(list, item.at, priceFigure(priceAmount(item)))}`);
       const total = priceTotalText(list, items);
       if (total !== '—') lines.push(`Total: ${total}`);
       close();
       priceView.picked = [];
+      priceView.quoteList = null;
       const before = box.value.replace(/\s+$/, '');
       box.value = (before ? before + '\n' : '') + lines.join('\n');
       box.dispatchEvent(new Event('input', { bubbles: true }));
@@ -6030,7 +6330,7 @@ function lcShortDueLabel(due, now = Date.now()) {
   // A product ticked or unticked in the list (it starts with quantity 1 and the price of its first price column), or
   // another price column chosen for a product in the confirm window (its unit price becomes that column's).
   document.addEventListener('change', event => {
-    const input = event.target, list = activeQuoteList();
+    const input = event.target, list = priceQuoteList();
     if (input.dataset?.pricePick !== undefined) {
       const row = Number(input.dataset.pricePick), entry = list?.rows[row], at = entry ? entry.prices.findIndex(Boolean) : -1;
       priceView.picked = priceView.picked.filter(item => item.row !== row);

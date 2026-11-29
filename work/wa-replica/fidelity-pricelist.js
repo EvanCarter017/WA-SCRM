@@ -16,7 +16,7 @@
     'no-prices': '文件里没有找到价格列：价格一列的内容应为数字。',
   };
   const PRICE_QUOTE_ROWS = 50;
-  const priceView = { query: '', quote: '', pending: null, picked: [], source: 'shared' };
+  const priceView = { query: '', quote: '', pending: null, picked: [], source: 'shared', quoteList: null };
   ui.pageSizes.prices ||= 20;
 
   // Personal list of this sub-site, and read-only team standard list published on master.
@@ -32,6 +32,10 @@
     if (priceView.source === 'shared' && shared) return shared;
     if (priceView.source === 'personal' && mine) return mine;
     return shared || mine || null;
+  }
+  // Snapshot of the list currently displayed in an open quote dialog so background refreshes never shift row indexes.
+  function priceQuoteList() {
+    return priceValidList(priceView.quoteList) || activeQuoteList();
   }
   // Letters and digits only, in lower case: "PRD-A 01" is found by "prda01".
   const priceFold = value => String(value ?? '').toLowerCase().replace(/[\s\-_./]+/g, '');
@@ -185,7 +189,7 @@
     return `<button type="button" class="price-quote-button" data-action="priceQuote" aria-label="报价" title="从价格表选择产品，把价格放入消息框">${icon('ListOrdered')}<span>报价</span></button>`;
   }
   function priceQuoteRows() {
-    const list = activeQuoteList();
+    const list = priceQuoteList();
     if (!list) return `<div class="price-quote-empty"><p>还没有价格表。</p>${fidButton('去上传价格表', 'priceOpenPage', 'File', 'blue')}</div>`;
     const found = priceMatches(priceView.quote, list);
     if (!found.length) return '<div class="price-quote-empty"><p>没有匹配的产品</p></div>';
@@ -207,8 +211,8 @@
   }
   // Segmented tabs when both team standard list and personal list exist; switching clears picks to prevent cross-table mixing.
   function priceQuoteShow() {
-    const shared = sharedPriceList(), mine = priceList(), active = activeQuoteList();
-    const isShared = active === shared && Boolean(shared);
+    const shared = sharedPriceList(), mine = priceList(), active = priceQuoteList();
+    const isShared = priceView.source === 'shared' && Boolean(shared);
     const switcher = shared && mine
       ? `<div class="price-source-tabs" role="tablist" aria-label="价格表来源">
           <button type="button" role="tab" class="price-source-tab${isShared ? ' active' : ''}" data-action="priceSource" data-id="shared" aria-selected="${isShared}">团队标准表 (${shared.rows.length})</button>
@@ -226,23 +230,31 @@
   function priceQuoteOpen() {
     if (!selectedCustomer() || !$('#composer-text')) return;
     Object.assign(priceView, { quote: '', picked: [], source: sharedPriceList() ? 'shared' : 'personal' });
+    priceView.quoteList = activeQuoteList();
     priceQuoteShow();
     const before = window.WA_SITE?.shared?.version ?? -1;
     window.WA_SITE?.refreshShared?.(true)?.then(() => {
       if ((window.WA_SITE?.shared?.version ?? -1) === before) return;
-      if (!$('#dialog')?.open || !$('#price-quote-rows')) return;
-      const keepSource = priceView.source === 'personal' && priceList() ? 'personal' : (sharedPriceList() ? 'shared' : 'personal');
+      if (!$('#dialog')?.open || !$('#price-quote-rows') || priceView.picked.length > 0) return;
+      if (priceView.source === 'personal' && priceList()) return;
+      const keepSource = sharedPriceList() ? 'shared' : 'personal';
       Object.assign(priceView, { picked: [], source: keepSource });
+      priceView.quoteList = activeQuoteList();
       priceQuoteShow();
     });
   }
   window.addEventListener('wa-shared-updated', () => {
-    if (!$('#dialog')?.open && (ui.view === 'prices' || ui.view === 'tags')) render();
+    if ($('#dialog')?.open) return;
+    if (ui.view === 'inbox') {
+      if (!$('#ai-slash-menu')) openwaRefresh();
+    } else if (['prices', 'tags', 'customers', 'followups', 'tag-stats'].includes(ui.view)) {
+      render();
+    }
   });
   // The confirm window (plan 080): the ticked products in the order ticked, each with its quantity, its unit price
   // — and, when the list has several price columns, the column — its amount, and the total.
   function priceConfirmOpen() {
-    const list = activeQuoteList();
+    const list = priceQuoteList();
     priceView.picked = priceView.picked.filter(item => list?.rows[item.row]?.prices[item.at]);
     const items = priceView.picked, several = list && list.columns.prices.length > 1, ready = items.length > 0 && items.every(priceValid);
     const rows = items.map((item, i) => {
@@ -262,7 +274,7 @@
   }
   // The amounts, the total and 放入消息框 follow what is typed in the confirm window.
   function priceConfirmTotals() {
-    const list = activeQuoteList(), items = priceView.picked, ready = items.length > 0 && items.every(priceValid);
+    const list = priceQuoteList(), items = priceView.picked, ready = items.length > 0 && items.every(priceValid);
     items.forEach((item, i) => { const cell = $(`#price-amount-${i}`); if (cell) cell.textContent = priceValid(item) ? priceShown(list, item.at, priceFigure(priceAmount(item))) : '—'; });
     const total = $('#price-confirm-total');
     if (total) total.textContent = priceTotalText(list, items);
@@ -299,6 +311,7 @@
       if (priceView.source === src) return;
       priceView.source = src;
       priceView.picked = [];
+      priceView.quoteList = activeQuoteList();
       priceQuoteShow();
     },
     priceOpenPage: () => { close(); navigate('prices'); },
@@ -311,13 +324,14 @@
     // Puts one line per product — "Product Alpha PRDA01: $40 x 10 = $400" — and the total at the end of the message
     // box, in the order the products were ticked (plan 080). The message is not sent.
     priceInsert: () => {
-      const list = activeQuoteList(), box = $('#composer-text'), items = priceView.picked;
+      const list = priceQuoteList(), box = $('#composer-text'), items = priceView.picked;
       if (!list || !box || !items.length || !items.every(item => priceValid(item) && list.rows[item.row]?.prices[item.at])) return;
       const lines = items.map(item => `${priceLine(list, list.rows[item.row], item.at, priceUnitFigure(Number(item.price)))} x ${Number(item.qty)} = ${priceShown(list, item.at, priceFigure(priceAmount(item)))}`);
       const total = priceTotalText(list, items);
       if (total !== '—') lines.push(`Total: ${total}`);
       close();
       priceView.picked = [];
+      priceView.quoteList = null;
       const before = box.value.replace(/\s+$/, '');
       box.value = (before ? before + '\n' : '') + lines.join('\n');
       box.dispatchEvent(new Event('input', { bubbles: true }));
@@ -353,7 +367,7 @@
   // A product ticked or unticked in the list (it starts with quantity 1 and the price of its first price column), or
   // another price column chosen for a product in the confirm window (its unit price becomes that column's).
   document.addEventListener('change', event => {
-    const input = event.target, list = activeQuoteList();
+    const input = event.target, list = priceQuoteList();
     if (input.dataset?.pricePick !== undefined) {
       const row = Number(input.dataset.pricePick), entry = list?.rows[row], at = entry ? entry.prices.findIndex(Boolean) : -1;
       priceView.picked = priceView.picked.filter(item => item.row !== row);

@@ -349,8 +349,12 @@
       ui.drafts[c.id] = { text: q.zh, translated: '', source: q.zh };
       persist();
       if ($('#dialog').open) close();
+      fid.waTab = 'chat';
+      fid.chatOpen = true;
+      ui.mobileChat = true;
       if (ui.view !== 'inbox') navigate('inbox');
-      else { const box = $('.chat-pane'); if (box) { box.outerHTML = chatHTML(c); paintIcons(); scrollMessages(); } }
+      else if (!$('.chat-pane') || !$('#composer-text')) render();
+      else { const box = $('.chat-pane'); box.outerHTML = chatHTML(c); paintIcons(); scrollMessages(); }
       $('#composer-text')?.focus();
     }
     aiResizeComposer();
@@ -553,6 +557,7 @@
     const id = event.target.id;
     if (id === 'composer-text') {
       if (event.isComposing || event.keyCode === 229) return void (aiLone.spoiled = true);
+      if ($('#ai-slash-menu')) return;
       aiLoneDown(event);
       if (aiShortcutOf(event) !== aiShortcut()) return;
       event.preventDefault();
@@ -747,7 +752,7 @@
         <td>${total.calls}</td><td>${total.inputChars}</td><td>${total.outputChars}</td>
       </tr>`;
     }).join('');
-    const usageRows = settings.usage.filter(entry => manager() || entry.by === ui.persona).slice(0, AI_USAGE_SHOWN).map(entry => `<tr>
+    const usageRows = settings.usage.slice(0, AI_USAGE_SHOWN).map(entry => `<tr>
         <td>${esc(fidDate(entry.at))}</td><td>${esc(capabilityName(entry.capability))}</td>
         <td>${esc(customer(entry.customerId)?.name || '—')}</td><td>${esc(member(entry.by)?.name || '—')}</td>
         <td>${entry.inputChars}</td><td>${entry.outputChars}</td>
@@ -855,7 +860,7 @@
       if (!c) return;
       if (value !== '__other') return aiSetLanguage(c, value);
       // Another language: asked for by name; the choice shows the current language again until it is given.
-      event.target.value = aiCustomerLanguage(c);
+      event.target.value = aiExplicitLanguage(c);
       fidForm('其他语言', 'ai-language', `<input type="hidden" name="customer" value="${esc(c.id)}">${fidFormRow('语言名称', `<input class="fid-input" style="width:100%" name="language" maxlength="40" placeholder="例如 希腊语">`)}<p class="fid-field-help">回复会先译为这种语言，确认后再发送。</p>`);
       return;
     }
@@ -942,8 +947,11 @@
       }
       aiRedraw(c);
       if (!result.ok || message.revoked || message.side !== 'in') return result.ok;
+      if (aiGuardNeutral(result.text) || aiAsked.has(message.id)) return true;
       const readLang = aiSettings().readLanguage;
+      aiAsked.add(message.id);
       return aiRun('translate.inbound', { text: result.text, to: aiSettings().readLanguage }, { customerId: c.id }).then(translated => {
+        aiAsked.delete(message.id);
         if (aiHalted() || !translated.ok || message.revoked) return true;
         message.translatedTo = readLang;
         if (translated.text.trim() !== result.text.trim()) message.translated = translated.text;
@@ -978,8 +986,14 @@
     for (const m of list.slice(-AI_VOICE_AUTO_LIMIT).reverse()) aiVoiceQueue.push([c, m]);
     aiVoicePump();
   }
+  function aiResetVoiceDwell() {
+    clearTimeout(aiVoiceTimer);
+    aiVoiceTimer = 0;
+    aiVoiceChat = '';
+    aiVoiceDwelt = '';
+  }
   function aiAutoTranscribeConversation(c) {
-    if (aiHalted()) return aiStopQueues();
+    if (aiHalted()) { aiResetVoiceDwell(); return aiStopQueues(); }
     if (!c?.waChat || !aiSettings().enabled['voice.transcribe'] || !aiRuntime.provider || !aiRuntime.status?.voice?.configured) return;
     if (c.id !== aiVoiceChat) {
       for (let i = aiVoiceQueue.length - 1; i >= 0; i--) if (aiVoiceQueue[i][0].id !== c.id) aiVoiceQueue.splice(i, 1);
@@ -988,7 +1002,10 @@
       aiVoiceDwelt = '';
       aiVoiceTimer = setTimeout(() => {
         aiVoiceTimer = 0;
-        if (aiHalted() || ui.view !== 'inbox' || $('#messages')?.dataset.customer !== c.id) return;
+        if (aiHalted() || ui.view !== 'inbox' || $('#messages')?.dataset.customer !== c.id) {
+          if (aiVoiceChat === c.id) aiVoiceChat = '';
+          return;
+        }
         aiVoiceDwelt = c.id;
         aiEnqueueVoice(c);
       }, AI_VOICE_DWELL_MS);
@@ -1019,7 +1036,7 @@
     .filter(q => q && typeof q === 'object' && q.id && q.zh)
     .map(q => ({ ...q, shared: true }));
   const aiVisibleQuick = () => {
-    const personal = (data.quickReplies || []).filter(q => !q.owner || q.owner === ui.persona || manager());
+    const personal = Array.isArray(data.quickReplies) ? data.quickReplies : [];
     return [...personal, ...aiSharedQuick()];
   };
   let aiSlashActive = 0, aiSlashDismissed = false;
@@ -1168,6 +1185,7 @@
     if (event.key === 'Escape') {
       event.preventDefault();
       event.stopPropagation();
+      event.stopImmediatePropagation();
       aiSlashDismissed = true;
       return aiSlashClose();
     }
@@ -1175,12 +1193,14 @@
     if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
       event.preventDefault();
       event.stopPropagation();
+      event.stopImmediatePropagation();
       aiSlashActive = (aiSlashActive + (event.key === 'ArrowDown' ? 1 : items.length - 1)) % items.length;
       items.forEach((el, idx) => { el.classList.toggle('active', idx === aiSlashActive); el.setAttribute('aria-selected', String(idx === aiSlashActive)); });
       items[aiSlashActive]?.scrollIntoView({ block: 'nearest' });
-    } else if ((event.key === 'Enter' && !event.shiftKey && !event.isComposing) || event.key === 'Tab') {
+    } else if (!event.ctrlKey && !event.altKey && !event.metaKey && ((event.key === 'Enter' && !event.shiftKey && !event.isComposing) || event.key === 'Tab')) {
       event.preventDefault();
       event.stopPropagation();
+      event.stopImmediatePropagation();
       const id = items[aiSlashActive]?.dataset.aiSlashPick;
       aiSlashClose();
       if (id) fillQuick(id);
@@ -1222,8 +1242,10 @@
   render = function() {
     aiDraw();
     if (ui.view === 'inbox') aiResizeComposer();
-    if (aiHalted()) return aiStopQueues();
+    else aiResetVoiceDwell();
+    if (aiHalted()) { aiResetVoiceDwell(); return aiStopQueues(); }
     const box = $('#messages'), c = ui.view === 'inbox' && box ? customer(box.dataset.customer) : null;
+    if (!c) aiResetVoiceDwell();
     if (c) aiTranslateConversation(c);
     if (c) aiAutoTranscribeConversation(c);
   };

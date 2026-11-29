@@ -88,7 +88,7 @@ const CLIENT = /^[A-Za-z0-9_-]{8,64}$/;
 // A chat with one person: a phone number, or the privacy id WhatsApp shows instead of it.
 const CHAT = /^[0-9]{5,20}@(c\.us|lid)$/;
 // What OpenWA is asked to deliver. Group, call, presence and QR events are not used.
-const EVENTS = ['message.received', 'message.sent', 'message.ack', 'message.revoked', 'message.edited', 'session.status', 'session.authenticated', 'session.disconnected', 'session.restriction'];
+const EVENTS = ['message.received', 'message.sent', 'message.ack', 'message.revoked', 'message.edited', 'message.reaction', 'session.status', 'session.authenticated', 'session.disconnected', 'session.restriction'];
 // OpenWA's session states in this project's words.
 const STATES = { created: 'starting', initializing: 'starting', qr_ready: 'scan', authenticating: 'verifying', ready: 'online', disconnected: 'offline', stopped: 'offline', action_required: 'attention', failed: 'failed' };
 const RECEIPTS = ['sent', 'delivered', 'read', 'played', 'failed'];
@@ -236,6 +236,11 @@ function present({ seq, account, name, at, body }) {
   if (name === 'message.revoked') return { ...event, kind: 'revoked', id: String(d.revokedId || d.id || ''), chat: String(d.chatId || '') };
   // An edit that leaves no text (WhatsApp sends one for some pictures) says nothing the page could show.
   if (name === 'message.edited') return d.body ? { ...event, kind: 'edited', id: String(d.messageId || ''), chat: String(d.chatId || ''), text: String(d.body) } : null;
+  if (name === 'message.reaction') {
+    const mid = String(d.messageId || d.msgId || d.id || '');
+    if (!mid) return null;
+    return { ...event, kind: 'reaction', id: mid, chat: String(d.chatId || ''), emoji: String(d.emoji ?? d.reaction ?? '').slice(0, 16), fromMe: Boolean(d.fromMe), sender: String(d.senderId || d.sender || '') };
+  }
   if (name === 'session.status') return { ...event, kind: 'state', state: STATES[d.status] || 'offline' };
   if (name === 'session.authenticated') return { ...event, kind: 'state', state: 'online', phone: digits(d.phone), name: String(d.pushName || '') };
   if (name === 'session.disconnected') return { ...event, kind: 'state', state: 'offline', reason: String(d.reason || '') };
@@ -256,6 +261,8 @@ function openStore(file, now) {
     CREATE TABLE IF NOT EXISTS seen_message (account TEXT NOT NULL, id TEXT NOT NULL, PRIMARY KEY (account, id));
     CREATE INDEX IF NOT EXISTS idx_event_account_name_seq ON event(account, name, seq);
     CREATE INDEX IF NOT EXISTS idx_event_name_seq ON event(name, seq);
+    CREATE INDEX IF NOT EXISTS idx_event_ack_msg ON event(name, COALESCE(json_extract(body, '$.messageId'), json_extract(body, '$.id')), seq) WHERE name = 'message.ack';
+    CREATE INDEX IF NOT EXISTS idx_sent_at ON sent(at);
   `);
   const stamp = () => new Date(now()).toISOString();
   const walTimer = setInterval(() => { try { db.exec('PRAGMA wal_checkpoint(TRUNCATE)'); } catch {} }, 6 * 60 * 60 * 1000);
@@ -828,7 +835,7 @@ function create({ dir, siteId, site, now = () => Date.now(), sync = { every: SYN
         return { events, last: rows.at(-1).seq };
       };
       let found = read();
-      if (!found && wait > 0) {
+      if (!found && wait > 0 && !draining) {
         await new Promise(resolve => {
           const release = () => {
             clearTimeout(timer);
@@ -840,9 +847,28 @@ function create({ dir, siteId, site, now = () => Date.now(), sync = { every: SYN
           waiting.add(release);
           req.on('close', release);
         });
+        // Re-verify session after long-poll wait so revoked/handed-over sessions never receive newly arrived events.
+        employee(req);
+        if (draining) return { events: [], last: after };
         found = read();
       }
       return found || { events: [], last: after };
+    },
+    'POST /api/wa/react': async req => {
+      employee(req);
+      const config = settings();
+      const body = await readJson(req);
+      const account = typeof body.account === 'string' ? body.account : '';
+      const chat = typeof body.chat === 'string' ? body.chat : '';
+      const id = typeof body.id === 'string' ? body.id : '';
+      const emoji = typeof body.emoji === 'string' ? body.emoji.trim() : null;
+      if (!ACCOUNT.test(account) || !CHAT.test(chat) || !MESSAGE.test(id) || emoji === null || emoji.length > 16) throw problem('invalid-request');
+      const row = store.account(account);
+      if (!row) throw problem('unknown-account');
+      const answer = await ask(config, 'POST', `/api/sessions/${row.session}/messages/react`, { chatId: chat, messageId: id, emoji });
+      if (answer.status === 200 || answer.status === 201) return { ok: true, emoji };
+      const code = answer.status === 400 ? 'send-refused' : answer.status === 404 ? 'media-unavailable' : answer.status === 409 ? 'not-connected' : 'gateway-failed';
+      throw problem(code);
     },
     'GET /api/wa/media': media,
     'GET /api/wa/avatar': avatar,
@@ -883,8 +909,10 @@ function create({ dir, siteId, site, now = () => Date.now(), sync = { every: SYN
       const known = Object.keys(routes).some(key => key.endsWith(' ' + pathname));
       return sendJson(res, known ? 405 : 404, { error: known ? 'method-not-allowed' : 'not-found' });
     }
-    // A page of another site must not act with this site's cookie: browsers mark such requests.
-    if (pathname !== '/api/wa/hook' && req.method !== 'GET' && req.headers['sec-fetch-site'] === 'cross-site') {
+    // A page of another site must not act with this site's cookie: check Sec-Fetch-Site and Origin against Host.
+    const origin = req.headers.origin;
+    const badOrigin = origin && (() => { try { return new URL(origin).host !== req.headers.host; } catch { return true; } })();
+    if (pathname !== '/api/wa/hook' && req.method !== 'GET' && (req.headers['sec-fetch-site'] === 'cross-site' || badOrigin)) {
       req.resume();
       return sendJson(res, 403, { error: 'forbidden' });
     }
@@ -966,7 +994,14 @@ function create({ dir, siteId, site, now = () => Date.now(), sync = { every: SYN
     timers.add(every);
   }
 
-  return { handle, store, sync: syncAccount, sweepIdleQr, close: () => { for (const timer of timers) clearTimeout(timer); for (const timer of scanTimers.values()) clearTimeout(timer); scanTimers.clear(); wake(); store.close(); } };
+  let draining = false;
+  function drain() {
+    draining = true;
+    for (const timer of timers) clearTimeout(timer);
+    timers.clear();
+    wake();
+  }
+  return { handle, store, sync: syncAccount, sweepIdleQr, drain, close: () => { drain(); for (const timer of scanTimers.values()) clearTimeout(timer); scanTimers.clear(); store.close(); } };
 }
 
 module.exports = { create, loadConfig, present, signed, mediaKind, sendForm, EVENTS, STATES };

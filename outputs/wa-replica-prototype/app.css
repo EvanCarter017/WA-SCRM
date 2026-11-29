@@ -1330,6 +1330,46 @@ dialog>#toast,dialog>#toast.show{transform:none}
 .fid-master-tag-head>div { margin-left:auto; display:flex; gap:var(--fid-px-10); }
 .fid-master-tag-pills { display:flex; flex-wrap:wrap; gap:var(--fid-px-6); }
 .fid-master-tag-x { margin-left:var(--fid-px-4); border:0; background:transparent; color:inherit; font-size:var(--fid-px-13); cursor:pointer; padding:0 var(--fid-px-2); }
+.fid-master-import-list { list-style:none; margin:var(--fid-px-12) 0 0; padding:0; display:flex; flex-direction:column; gap:var(--fid-px-8); }
+.fid-master-import-row { display:flex; align-items:center; justify-content:space-between; gap:var(--fid-px-12); padding:var(--fid-px-10) var(--fid-px-12); border:var(--fid-px-1) solid var(--fid-frame); border-radius:var(--fid-px-8); background:var(--color-surface-alt); }
+.fid-master-import-row strong { display:block; font-size:var(--fid-px-13); }
+.fid-master-import-row small { display:block; font-size:var(--fid-px-12); color:var(--color-text-muted); margin-top:var(--fid-px-2); }
+
+/* ---- Toast polish: sits above composer input & supports manual close ---- */
+body > #toast { bottom:var(--fid-px-84); max-width:min(var(--fid-px-560), calc(100vw - var(--fid-px-32))); padding:var(--fid-px-10) var(--fid-px-14); gap:var(--fid-px-12); z-index:60; }
+#toast .toast-close { min-width:var(--fid-px-24); min-height:var(--fid-px-24); padding:0 var(--fid-px-4); margin-left:var(--fid-px-neg-4); text-decoration:none; font-size:var(--fid-px-16); line-height:1; opacity:.78; border-radius:var(--fid-px-4); }
+#toast .toast-close:hover { opacity:1; background:color-mix(in srgb, #ffffff 14%, transparent); }
+
+/* ---- Composer Emoji button & floating Emoji picker ---- */
+.fidelity .fid-wa .composer-input .openwa-emoji-btn { width:var(--fid-px-36); height:var(--fid-px-36); border-radius:50%; color:var(--color-text-muted); flex:none; }
+.fidelity .fid-wa .composer-input .openwa-emoji-btn:hover { background:var(--fid-disabled); color:var(--color-text); }
+.openwa-emoji-pop { position:fixed; z-index:80; width:var(--fid-px-316); max-width:calc(100vw - var(--fid-px-16)); background:var(--color-surface); border:var(--fid-px-1) solid var(--fid-frame); border-radius:var(--fid-px-12); box-shadow:0 var(--fid-px-12) var(--fid-px-32) rgba(23,32,57,.16); overflow:hidden; display:flex; flex-direction:column; }
+.openwa-emoji-tabs { display:flex; border-bottom:var(--fid-px-1) solid var(--fid-frame); background:var(--color-surface-alt); padding:var(--fid-px-4); gap:var(--fid-px-2); }
+.openwa-emoji-tab { flex:1; border:0; background:transparent; padding:var(--fid-px-6) var(--fid-px-4); font-size:var(--fid-px-12); font-weight:500; color:var(--color-text-muted); border-radius:var(--fid-px-7); cursor:pointer; }
+.openwa-emoji-tab:hover { background:var(--fid-disabled); color:var(--color-text); }
+.openwa-emoji-tab.active { background:var(--color-surface); color:var(--fid-royal); box-shadow:0 var(--fid-px-1) var(--fid-px-2) rgba(23,32,57,.08); }
+.openwa-emoji-body { max-height:var(--fid-px-236); overflow-y:auto; padding:var(--fid-px-8); display:flex; flex-direction:column; gap:var(--fid-px-8); }
+.openwa-emoji-sec > span { display:block; font-size:var(--fid-px-11); color:var(--color-text-muted); margin:0 0 var(--fid-px-4) var(--fid-px-2); }
+.openwa-emoji-grid { display:grid; grid-template-columns:repeat(8, 1fr); gap:var(--fid-px-2); }
+.openwa-emoji-cell { width:var(--fid-px-34); height:var(--fid-px-34); border:0; background:transparent; border-radius:var(--fid-px-7); font-size:var(--fid-px-20); line-height:1; cursor:pointer; display:inline-flex; align-items:center; justify-content:center; padding:0; }
+.openwa-emoji-cell:hover { background:var(--fid-disabled); transform:scale(1.14); }
+
+/* ---- Message bubble reactions & right-click quick reaction bar ---- */
+.message-reactions { display:inline-flex; flex-wrap:wrap; gap:var(--fid-px-4); margin-top:var(--fid-px-neg-6); padding:0 var(--fid-px-6); position:relative; z-index:2; }
+.fidelity .message-row.out .message-reactions, .fid-master-msg.out .message-reactions { justify-content:flex-end; display:flex; }
+.message-react-pill { display:inline-flex; align-items:center; gap:var(--fid-px-3); padding:var(--fid-px-1) var(--fid-px-7); border-radius:var(--fid-px-999); border:var(--fid-px-1) solid var(--fid-frame); background:var(--color-surface); box-shadow:0 var(--fid-px-1) var(--fid-px-3) rgba(23,32,57,.1); font-size:var(--fid-px-13); line-height:1.35; cursor:pointer; color:var(--color-text); }
+.message-react-pill:hover { border-color:var(--fid-royal); }
+.message-react-pill.is-mine { border-color:var(--fid-mint); background:var(--fid-mint-bg); }
+.message-react-pill small { font-size:var(--fid-px-11); color:var(--color-text-muted); font-weight:600; }
+span.message-react-pill { cursor:default; }
+.msg-react-bar { position:fixed; z-index:85; display:inline-flex; align-items:center; gap:var(--fid-px-2); padding:var(--fid-px-5) var(--fid-px-8); border-radius:var(--fid-px-999); background:var(--color-surface); border:var(--fid-px-1) solid var(--fid-frame); box-shadow:0 var(--fid-px-10) var(--fid-px-28) rgba(23,32,57,.18); max-width:calc(100vw - var(--fid-px-16)); }
+.msg-react-btn { width:var(--fid-px-34); height:var(--fid-px-34); border:0; border-radius:50%; background:transparent; font-size:var(--fid-px-20); line-height:1; cursor:pointer; display:inline-flex; align-items:center; justify-content:center; padding:0; transition:transform .12s ease, background .12s ease; }
+.msg-react-btn:hover { background:var(--fid-disabled); transform:scale(1.22); }
+.msg-react-btn.active { background:var(--fid-mint-bg); box-shadow:inset 0 0 0 var(--fid-px-1p5) var(--fid-mint); }
+.msg-react-more { font-size:var(--fid-px-18); font-weight:600; color:var(--color-text-muted); }
+.msg-react-sep { width:var(--fid-px-1); height:var(--fid-px-18); background:var(--fid-frame); margin:0 var(--fid-px-4); }
+.msg-react-copy { border:0; background:transparent; padding:var(--fid-px-5) var(--fid-px-8); border-radius:var(--fid-px-999); font-size:var(--fid-px-12); color:var(--color-text-muted); cursor:pointer; white-space:nowrap; }
+.msg-react-copy:hover { background:var(--fid-disabled); color:var(--color-text); }
 
 .dash {
   --dash-ink: var(--color-text);

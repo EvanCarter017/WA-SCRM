@@ -924,3 +924,12 @@ WhatsApp 在 11 月下旬改动了网页版：未登录的浏览器会被转到�
 - **不刷 `F5` 热更新团队公共资产**：`fidelity-boot.js` 封装带 60 秒节流的 `refreshShared(force)` 并监听 `visibilitychange` 切回前台自动刷新；员工打开「报价」弹窗或「快捷回复」弹窗时静默强制拉取最新 `/api/site/shared`，若主站已改价或新增话术立即热更新弹窗并清空旧勾选。
 - **优雅退场 WAL 截断与 6 小时低频自洁**：修复 `serve.cjs` 在 25 秒长轮询占用连接时 5 秒兜底退出跳过 `close()` 的问题（1.5 秒引流后关闭长连接，兜底退出前亦强制调用 `closeResources()`）；`site-data.cjs` 与 `openwa-link.cjs` 新增每 6 小时低频 `PRAGMA wal_checkpoint(TRUNCATE)` 定时自洁。
 - **`wa-*.db` `event` 表二级索引**：新建 `idx_event_account_name_seq (account, name, seq)` 与 `idx_event_name_seq (name, seq)`，消除高水位回执查询与状态扫描的全表扫描。
+
+## P3-fix 最终稳定化收口、撤销提示条修复与表情面板 / 气泡回应 · 2026-11-29
+
+完成 Post-P3a 全面验收收口并落地一线高频表情交互能力：
+
+- **过户数据完全可见与停用封存闭环**：子站单租户视角彻底放开 `myAccounts`/`myCustomers`/`myTasks`/`myTags`/`canEditGroup`/聊天记录/AI 用量/快捷话术的旧 `owner === ui.persona` 过滤，接手人登录后完整继承原全部资产且保持不变量⑤（主站绝不写员工子站库）；停用封存账号一键过户时自动拉起工作区并拦截保留名与跨站名冲突；主站新增 `GET /api/auth/sites/data` 与 `GET /api/auth/sites/media` 只读直查接口，已停用封存子站仍可由主管点「查看」浏览全部历史消息与本地缓存媒体，并支持从任意子站一键导入个人价格表为「团队标准价格表」及导出 CSV 备份。
+- **纵深安全与基础架构加固**：`PUT /api/site/shared` 新增严格 Schema/长度/颜色/`pub_` ID 校验（阻断畸形负载 XSS）；`POST /api/auth/users` 收紧主管角色仅限管理员创建；`/api/auth/*`、`/api/ai/*`、`/api/wa/*` 全面补齐动态 `Origin`/`Sec-Fetch-Site` 同源 CSRF 校验；`/api/wa/events` 长轮询唤醒时复核会话有效性且优雅关停即时唤醒；`serve.cjs` 与 `gateway.conf` 补齐 HTML CSP、`X-Content-Type-Options: nosniff`、`X-Frame-Options: SAMEORIGIN`、`server_tokens off`，拦截历史遗留 `.md`/`design.html`/`interaction-validation.json` 暴露；网关升级并锁定至 `nginx:1.30-alpine` 官方摘要；`auth.db` 补 `idx_sessions_user`、`wa-*.db` 补 `idx_event_ack_msg` 与 `idx_sent_at` 索引，全库统一 6 小时定时 WAL 截断。
+- **高频交互缺陷与撤销提示条修复**：修复带「撤销」按钮的提示条永不自动关闭并长期遮挡 `#composer-text` 的问题（抬高至输入框上方 + 6 秒自动消失 + 手动 `×` 关闭按钮）；「复联待处理」改为按 `closedAt` 与最新入站时间判定，不再因点击「清未读」或已读丢失；报价弹窗锁定快照防止后台热刷新错行，斜杠菜单与翻译快捷键防冲突，语音转写防重复翻译与停留计时器重置，主站列表先秒开总览再异步刷新各子站在线态。
+- **输入框 Emoji 表情面板与右键消息气泡回应**：消息框右侧新增笑脸按钮，提供常用/表情/手势/商贸/心形 5 大分类与持久化「最近使用」表情面板；右键任意已同步 WhatsApp 消息气泡弹出悬浮快捷回应栏（`👍 ❤️ 😂 😮 😢 🙏 🎉 🔥 + 复制`），经 `POST /api/wa/react` 对接 OpenWA 原生 `messages/react` 发送或再次点击取消回应，同步监听 `message.reaction` 并在气泡底角展示 WhatsApp 风格回应胶囊。

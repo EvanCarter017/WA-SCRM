@@ -69,7 +69,7 @@ function openData(file, { now = () => Date.now() } = {}) {
     };
     for (const [key, json] of set) {
       const [field, id] = key.split('/');
-      if (id === undefined) db.prepare('DELETE FROM doc WHERE key LIKE ?').run(field + '/%');
+      if (id === undefined) db.prepare('DELETE FROM doc WHERE key GLOB ?').run(field + '/*');
       else split(field);
       put.run(key, json);
     }
@@ -77,7 +77,7 @@ function openData(file, { now = () => Date.now() } = {}) {
       const [field, id] = key.split('/');
       if (id !== undefined) split(field);
       db.prepare('DELETE FROM doc WHERE key = ?').run(key);
-      if (id === undefined) db.prepare('DELETE FROM doc WHERE key LIKE ?').run(key + '/%');
+      if (id === undefined) db.prepare('DELETE FROM doc WHERE key GLOB ?').run(key + '/*');
     }
     const keys = [...set.map(([key]) => key), ...remove];
     db.prepare('INSERT INTO saves (version, at, by, keys) VALUES (?, ?, ?, ?)').run(current + 1, new Date(now()).toISOString(), String(by), keys.join(' '));
@@ -145,7 +145,7 @@ function openData(file, { now = () => Date.now() } = {}) {
     const saved = transaction(() => {
       const current = version();
       if (baseVersion !== current) throw problem('version-conflict', { version: current });
-      db.prepare('DELETE FROM doc WHERE key = ? OR substr(key, 1, ?) = ?').run(field, field.length + 1, field + '/');
+      db.prepare('DELETE FROM doc WHERE key = ? OR key GLOB ?').run(field, field + '/*');
       db.exec('DELETE FROM save_ids');
       for (const row of db.prepare('SELECT version, keys FROM saves').all()) {
         const keys = row.keys.split(' '), rest = keys.filter(key => key !== field && !key.startsWith(field + '/'));

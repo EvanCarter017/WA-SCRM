@@ -2,7 +2,7 @@
 
 > **What this is.** A dense, verified description of the WA-SCRM system for an AI agent that has to understand, change, review or extend it: how the system works today, what must stay true, how it is built, verified and delivered, how it got here, what the owner decided, and what is still open. It is written to be shared: it contains no machine addresses, workspace or account names, keys, settings values or customer data.
 >
-> **Stamp.** Refreshed 2026-11-26 for the code as of commit `40ea119` (plan 080; later commits change only `plans/`); sections 12 and 13 also record plans 081 (the text font, commit `7ff5165`) 082 (the colour world, commit `f895056`) 083 (the chat page's room, commit `6f1c473`) 084 (dialogs and the profile, commit `3dfdd1a`) 085 (home and follow-ups, commit `74c0b45`), 086 (tables, commit `8d8fda8`) and 087 (the supervisor page, commit `49478db`) — the UI upgrade — and 088 (its rollback, commit `fce3245`); sections 6.4, 12, 13 and 14 also record plan 089 (a WhatsApp Web build for every new OpenWA, commit `77196df`); sections 4.3, 4.4, 12, 13 and 15 also record plans 091 (the QR dialog asks less often, commit `6ba9d27`) and 090 (the WhatsApp API page, commit `4db818a`); sections 4.5, 5.1, 6.1, 12, 13, 14 and 15 also record plan 092 (personas and 改写, commit `bafef6e`). Every concrete claim in sections 1–11 — about 440 of them: names, paths, routes, settings, numbers, data fields, behaviours — was re-checked against that code by two read-only checker agents, and each correction was confirmed in the code by the advisor before it was written here. First written 2026-11-25 (commit `17da196`) with the *improve — deep* framework: recon by the advisor, an audit by eight parallel read-only agents, every ranked finding vetted by the advisor.
+> **Stamp.** Refreshed 2026-11-29 through `P3-fix` + Emoji Picker & Bubble Reactions (post-`a476eba`): includes `P0`–`P3-a` (local pure-date `task-dates.cjs`, default-English + mismatch hint, auto voice transcription, Master overview/shared assets/handover, `tzOffset`, WAL checkpoints, `event` secondary indexes) AND `P3-fix` (single-tenant handover visibility, admin-only supervisor creation, stopped-site read-only direct DB & cached media fallback, strict `/api/site/shared` Schema/XSS sanitizer + `ETag`/`304`, dynamic `Origin` CSRF guard, HTML CSP & security headers, NGINX `1.30-alpine` digest + legacy doc blocking, recontact persistence, undo toast auto-dismiss + close button, composer Emoji picker & right-click WhatsApp bubble reactions via `POST /api/wa/react` + `message.reaction`). Where this document and the code disagree, **the code wins**.
 >
 > **How to read it.** Sections 1–3 for orientation; 4–7 before touching code in that area; 8–10 before any change at all; 11 before planning work; 12 for how the project got here; **13 before proposing anything** (decisions not to undo); 14 for what is open; 15 for the Chinese UI words. Where this document and the code disagree, **the code wins** — record the drift.
 
@@ -37,7 +37,7 @@ Core capabilities, as built:
 ## 2. Architecture
 
 ```
- browser ──HTTP──▶ gateway (nginx 1.27, port 8141)
+ browser ──HTTP──▶ gateway (nginx 1.30, port 8141, server_tokens off)
                       │  /, static files, /api/auth/*, /api/site/*, /api/ai/* ─▶ master  (serve.cjs, site "master")
                       │  /api/data, /api/wa/* with cookie scrm_site=<id> ───────▶ wa-scrm-site-<id> (serve.cjs)
                       │  /site/<id>/api/(data|wa/*) (supervisor page) ──────────▶ wa-scrm-site-<id>

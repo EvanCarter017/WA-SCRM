@@ -160,7 +160,7 @@ function create({ config, docker, freeMb, openwaUrl = openwaAddress, wait = slee
     Image: config.serverImage,
     Cmd: ['node', 'work/wa-replica/serve.cjs', '8080'],
     User: config.runAs,
-    Env: ['WA_SCRM_DATA_DIR=/data', `WA_SCRM_SITE_ID=${id}`, `WA_SCRM_OPENWA_ENV=/data/${names(id).settings}`, 'WA_SCRM_LISTEN=0.0.0.0', 'TZ=Asia/Shanghai', ...(config.hostAiEnv ? ['WA_SCRM_AI_ENV=/run/wa-scrm/ai.env'] : [])],
+    Env: ['WA_SCRM_DATA_DIR=/data', `WA_SCRM_SITE_ID=${id}`, `WA_SCRM_OPENWA_ENV=/data/${names(id).settings}`, 'WA_SCRM_LISTEN=0.0.0.0', `TZ=${process.env.WA_SCRM_TZ || process.env.TZ || 'Asia/Shanghai'}`, ...(config.hostAiEnv ? ['WA_SCRM_AI_ENV=/run/wa-scrm/ai.env'] : [])],
     Labels: labels(id, 'server'),
     HostConfig: {
       NetworkMode: config.network, RestartPolicy: { Name: 'unless-stopped' }, Memory: config.serverMemoryMb * 1048576, PidsLimit: 256, ReadonlyRootfs: true, Init: true,

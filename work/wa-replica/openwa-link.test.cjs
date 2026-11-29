@@ -27,7 +27,7 @@ for (const level of ['log', 'error']) {
 }
 
 // ---- the stand-in for OpenWA ----
-const gw = { sessions: new Map(), hooks: new Map(), sends: [], files: [], calls: [], sendMode: 'ok', replies: new Map(), chats: new Map(), history: new Map(), contacts: new Map(), media: new Map(), pictures: new Map() };
+const gw = { sessions: new Map(), hooks: new Map(), sends: [], files: [], reacts: [], calls: [], sendMode: 'ok', replies: new Map(), chats: new Map(), history: new Map(), contacts: new Map(), media: new Map(), pictures: new Map() };
 const uuid = () => crypto.randomUUID();
 const gwSession = name => ({ id: uuid(), name, status: 'created', phone: null, pushName: null, connectedAt: null, lastActive: null, createdAt: new Date(clock).toISOString(), updatedAt: new Date(clock).toISOString(), lastError: null, restriction: null, engineLoaded: false });
 const publicHook = ({ secret, ...hook }) => hook;
@@ -127,6 +127,12 @@ const gateway = http.createServer((req, res) => {
       if (gw.sendMode === 'reused') return answer(422, { message: 'key reused', error: 'Unprocessable Entity', statusCode: 422, code: 'IDEMPOTENCY_KEY_REUSED' });
       if (!gw.replies.has(key)) gw.replies.set(key, { messageId: `true_${body.chatId}_3EB0${gw.replies.size}`, timestamp: Math.floor(clock / 1000) });
       return answer(201, gw.replies.get(key));
+    }
+    if (action === 'messages' && third === 'react' && !fourth) {
+      if (!started) return fail(400, 'Bad Request', `Session '${sessionId}' is not active`);
+      if (session.status !== 'ready') return fail(409, 'Conflict', 'Session is not connected. The WhatsApp client is not ready.');
+      gw.reacts.push({ sessionId, body });
+      return answer(200, { ok: true });
     }
     return fail(404, 'Not Found', 'Cannot ' + req.method + ' ' + req.url);
   });
@@ -1001,4 +1007,52 @@ test('the preview server: /api/wa/ is off without a data folder and asks for sig
   } finally {
     on.child.kill();
   }
+});
+
+test('P3-fix & reactions: POST /api/wa/react, incoming message.reaction webhook, secondary indexes, and long-poll 401 on session revoke', async () => {
+  const { DatabaseSync } = require('node:sqlite');
+  // 1. Secondary indexes on event (ack expression index) and sent (at)
+  const wdb = new DatabaseSync(path.join(tmp, 'main', 'wa-s1.db'), { readOnly: true });
+  const eventIdxs = wdb.prepare("PRAGMA index_list('event')").all().map(r => r.name);
+  const sentIdxs = wdb.prepare("PRAGMA index_list('sent')").all().map(r => r.name);
+  wdb.close();
+  assert.ok(eventIdxs.includes('idx_event_ack_msg'), 'idx_event_ack_msg must exist');
+  assert.ok(sentIdxs.includes('idx_sent_at'), 'idx_sent_at must exist');
+
+  // 2. Outgoing POST /api/wa/react (add + remove) & Origin CSRF check
+  const session = gwSessionOf('a1');
+  session.status = 'ready';
+  gw.reacts.length = 0;
+  const chat = '15550001111@c.us', msgId = 'false_15550001111@c.us_REACT1';
+  const r1 = await post('/api/wa/react', { account: 'a1', chat, id: msgId, emoji: '👍' });
+  assert.deepEqual([r1.status, r1.json], [200, { ok: true, emoji: '👍' }]);
+  const r2 = await post('/api/wa/react', { account: 'a1', chat, id: msgId, emoji: '' });
+  assert.deepEqual([r2.status, r2.json], [200, { ok: true, emoji: '' }]);
+  assert.deepEqual(gw.reacts, [
+    { sessionId: session.id, body: { chatId: chat, messageId: msgId, emoji: '👍' } },
+    { sessionId: session.id, body: { chatId: chat, messageId: msgId, emoji: '' } },
+  ]);
+  assert.equal((await post('/api/wa/react', { account: 'a1', chat: '120363@g.us', id: msgId, emoji: '👍' })).status, 400);
+  const evilReact = await call('/api/wa/react', { method: 'POST', cookie: lin, headers: { Origin: 'https://evil.example' }, body: { account: 'a1', chat, id: msgId, emoji: '👍' } });
+  assert.equal(evilReact.status, 403);
+
+  // 3. Incoming message.reaction webhook presents kind='reaction' on feed
+  const beforeSeq = link.store.lastEvent();
+  const hookRes = await deliver(session.id, 'message.reaction', { id: 'react_evt_1', messageId: msgId, chatId: chat, emoji: '🔥', fromMe: false, senderId: chat, timestamp: Math.floor(clock / 1000) });
+  assert.deepEqual([hookRes.status, hookRes.json], [200, { ok: true, stored: true }]);
+  await post('/api/wa/claim', { client: 'client-react-01' });
+  const evs = (await feed('client-react-01', beforeSeq)).json.events;
+  assert.equal(evs.length, 1);
+  assert.deepEqual([evs[0].kind, evs[0].id, evs[0].emoji, evs[0].fromMe], ['reaction', msgId, '🔥', false]);
+
+  // 4. Long-poll /api/wa/events re-checks session on wakeup and returns 401 when revoked (no message leak)
+  const tempCookie = await member('pollrev', 'agent', 's1');
+  await call('/api/wa/claim', { method: 'POST', cookie: tempCookie, body: { client: 'client-revoke-01' } });
+  const tail = link.store.lastEvent();
+  const waiting = call(`/api/wa/events?after=${tail}&client=client-revoke-01&wait=5`, { cookie: tempCookie });
+  await new Promise(resolve => setTimeout(resolve, 60));
+  site.auth.setDisabled('pollrev', true);
+  await deliver(session.id, 'message.received', { id: 'false_15550001111@c.us_LEAK1', from: chat, to: '15550000000@c.us', chatId: chat, body: 'must-not-leak', type: 'text', timestamp: Math.floor(clock / 1000), fromMe: false, isGroup: false, kind: 'individual' });
+  const woken = await waiting;
+  assert.equal(woken.status, 401, 'revoked session must get 401 on long-poll wakeup');
 });

@@ -104,7 +104,7 @@
     const tasks = pendingTasks().filter(t=>customerIndex.has(t.customer)).map(task=>({
       task, customer:customerIndex.get(task.customer),
       period:beforeToday(task.due)?'overdue':sameDay(task.due,now)?'today':'later',
-    })).sort((a,b)=>new Date(a.task.due)-new Date(b.task.due));
+    })).sort((a,b)=>(Number.isFinite(lcTaskStartMs(a.task.due))?lcTaskStartMs(a.task.due):Infinity)-(Number.isFinite(lcTaskStartMs(b.task.due))?lcTaskStartMs(b.task.due):Infinity));
     const overdue = tasks.filter(item=>item.period==='overdue').length;
     const today = tasks.filter(item=>item.period==='today').length;
     const online = accounts.filter(a=>a.state==='online').length;
@@ -112,6 +112,10 @@
     const waiting = accounts.filter(a=>a.state==='pending').length;
     const unreadMessages = unread.reduce((sum,c)=>sum+Number(c.unread),0);
     const count = value => dashboardNumberFormat.format(value);
+    const srcCounts = new Map();
+    for (const c of customers) if (c.source && c.source !== '未知来源') srcCounts.set(c.source, (srcCounts.get(c.source) || 0) + 1);
+    const topSrc = [...srcCounts.entries()].sort((a, b) => b[1] - a[1])[0];
+    const customerSub = topSrc ? `${count(topSrc[1])} 位来自 ${topSrc[0]}` : '可在 360° 档案补充客户来源';
 
     return `<section class="fid-page dash" aria-labelledby="dashboard-title">
       <div class="dash-content">
@@ -125,7 +129,7 @@
           ${dashboardMetric({label:'未读会话',glyph:'MessageSquare',value:count(unread.length),detail:unreadMessages?`${count(unreadMessages)} 条未读消息`:'没有未读消息',tone:'is-unread',action:'dashboardUnread'})}
           ${dashboardMetric({label:'待跟进',glyph:'ClipboardList',value:count(tasks.length),detail:`${count(overdue)} 项逾期 · ${count(today)} 项今天`,tone:overdue?'has-overdue':'',action:'dashboardTasks'})}
           ${dashboardMetric({label:'在线号码',glyph:'Smartphone',value:`${count(online)} <span>/ ${count(accounts.length)}</span>`,detail:dropped||waiting?[dropped?`${count(dropped)} 个掉线`:'',waiting?`${count(waiting)} 个待绑定`:''].filter(Boolean).join(' · '):accounts.length?'全部号码在线':'还没有绑定号码',tone:dropped?'has-overdue':'',tab:'numbers'})}
-          ${dashboardMetric({label:'客户总数',glyph:'UsersRound',value:count(customers.length),detail:`${count(customers.filter(c=>c.source==='Facebook 广告').length)} 位来自 Facebook 广告`,action:'dashboardCustomers'})}
+          ${dashboardMetric({label:'客户总数',glyph:'UsersRound',value:count(customers.length),detail:customerSub,action:'dashboardCustomers'})}
         </div>
         <div class="dash-grid">
           ${dashboardFollowups(tasks)}

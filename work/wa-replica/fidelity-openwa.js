@@ -395,9 +395,10 @@
   function openwaConnOk() {
     clearTimeout(openwaConn.timer);
     openwaConn.timer = 0;
-    const was = openwaConn.offline;
+    const was = openwaConn.offline || Boolean(openwaServer?.configured && !openwaServer.reachable);
     openwaConn.downSince = 0;
     openwaConn.offline = false;
+    if (openwaServer?.configured) openwaServer.reachable = true;
     if (was && ui.view === 'inbox') openwaRefresh();
   }
   function openwaConnFail() {
@@ -537,6 +538,224 @@
   function openwaAttachButton() {
     return `<button class="icon-button" type="button" data-action="openwaAttach" aria-label="添加文件" title="添加图片、视频、音频或文件，也可以粘贴或拖到会话里；一次最多 ${OPENWA_FILES_MAX} 个">${icon('Plus')}</button><input type="file" id="openwa-file" multiple hidden>`;
   }
+
+  // ---- Emoji picker & WhatsApp message bubble reactions ----
+  const OPENWA_EMOJI_RECENT_KEY = 'wa-scrm-recent-emoji-v1';
+  const OPENWA_QUICK_REACTIONS = ['👍', '❤️', '😂', '😮', '😢', '🙏', '🎉', '🔥'];
+  const OPENWA_EMOJI_GROUPS = [
+    ['common', '常用', ['😊', '👍', '🙏', '❤️', '😂', '🤝', '🎉', '👌', '🔥', '✅', '📦', '🚀', '💵', '⭐', '💯', '👏', '😉', '😅', '😍', '🥺', '😢', '😮', '🤔', '😎']],
+    ['faces', '表情', ['😀', '😃', '😄', '😁', '😆', '😅', '😂', '🤣', '😊', '😇', '🙂', '🙃', '😉', '😌', '😍', '🥰', '😘', '😗', '😙', '😚', '😋', '😛', '😝', '😜', '🤪', '🤨', '🧐', '🤓', '😎', '🤩', '🥳', '😏', '😒', '😞', '😔', '😟', '😕', '🙁', '😣', '😖', '😫', '😩', '🥺', '😢', '😭', '😤', '😠', '😡', '🤯', '😳', '🥵', '🥶', '😱', '😨', '😰', '😓', '🤗', '🤔', '🤭', '🤫', '🤥', '😶', '😐', '😑', '😬', '🙄', '😯', '😦', '😧', '😮', '😲', '🥱', '😴', '🤤', '😪', '😵', '🤐', '🥴', '🤢', '🤮', '🤧', '😷', '🤒', '🤕']],
+    ['hands', '手势', ['👋', '🤚', '🖐️', '✋', '🖖', '👌', '🤌', '🤏', '✌️', '🤞', '🤟', '🤘', '🤙', '👈', '👉', '👆', '🖕', '👇', '☝️', '👍', '👎', '✊', '👊', '🤛', '🤜', '👏', '🙌', '👐', '🤲', '🤝', '🙏', '✍️', '💅', '💪']],
+    ['trade', '商贸', ['📦', '🚚', '✈️', '🚢', '🏭', '🏢', '💼', '📄', '📋', '📑', '📊', '📈', '📉', '🧾', '💰', '💵', '💶', '💷', '💳', '🪙', '🏦', '🏷️', '🛒', '🛍️', '🎁', '🔖', '📌', '📎', '📏', '📐', '⏰', '⏳', '📅', '📆', '📞', '📱', '💻', '🖥️', '🖨️', '📷', '🔍', '🔑', '🔒', '✅', '❌', '⚠️', '❗', '❓', '‼️', '💯', '🆕', '🆓', '🆗', '🆘']],
+    ['hearts', '心形', ['❤️', '🧡', '💛', '💚', '💙', '💜', '🖤', '🤍', '🤎', '💔', '❤️‍🔥', '💕', '💞', '💓', '💗', '💖', '💘', '💝', '💟', '✨', '🌟', '⭐', '💫', '🔥', '⚡', '💥', '🎉', '🎊', '🎈', '🏆', '🥇', '🎯', '🌹', '🌸', '💐', '☕', '🍵', '🥂', '🍾']],
+  ];
+  let openwaEmojiTab = 'common', openwaEmojiCtx = null;
+  function openwaRecentEmojis() {
+    try {
+      const raw = JSON.parse(localStorage.getItem(OPENWA_EMOJI_RECENT_KEY) || '[]');
+      return Array.isArray(raw) ? raw.filter(x => typeof x === 'string' && x.length <= 16).slice(0, 16) : [];
+    } catch { return []; }
+  }
+  function openwaRememberEmoji(emoji) {
+    if (!emoji) return;
+    const next = [emoji, ...openwaRecentEmojis().filter(x => x !== emoji)].slice(0, 16);
+    try { localStorage.setItem(OPENWA_EMOJI_RECENT_KEY, JSON.stringify(next)); } catch {}
+  }
+  function openwaEmojiButton() {
+    return '<button class="icon-button openwa-emoji-btn" type="button" data-action="openwaEmoji" aria-label="插入表情" title="插入表情符号"><span class="icon" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"></circle><path d="M8 14s1.5 2 4 2 4-2 4-2"></path><line x1="9" y1="9" x2="9.01" y2="9"></line><line x1="15" y1="9" x2="15.01" y2="9"></line></svg></span></button>';
+  }
+  function openwaReactionsHTML(m) {
+    if (!m?.reactions || typeof m.reactions !== 'object') return '';
+    const counts = new Map();
+    for (const [actor, emoji] of Object.entries(m.reactions)) {
+      const e = String(emoji || '').trim();
+      if (!e) continue;
+      const entry = counts.get(e) || { emoji: e, count: 0, mine: false };
+      entry.count += 1;
+      if (actor === 'me') entry.mine = true;
+      counts.set(e, entry);
+    }
+    if (!counts.size) return '';
+    const pills = [...counts.values()].map(({ emoji, count, mine }) =>
+      `<button type="button" class="message-react-pill${mine ? ' is-mine' : ''}" data-wa-react-pill="${esc(emoji)}" title="${mine ? '点击取消你的回应' : '点击同样回应此表情'}"><span>${esc(emoji)}</span>${count > 1 ? `<small>${count}</small>` : ''}</button>`
+    ).join('');
+    return `<div class="message-reactions" aria-label="消息表情回应">${pills}</div>`;
+  }
+  const openwaEmojiClose = () => { $('#openwa-emoji-pop')?.remove(); openwaEmojiCtx = null; };
+  const openwaReactBarClose = () => { $('.msg-react-bar')?.remove(); };
+  function openwaInsertEmoji(emoji, keepOpen = false) {
+    const box = $('#composer-text');
+    if (!box) return openwaEmojiClose();
+    const start = typeof box.selectionStart === 'number' ? box.selectionStart : box.value.length;
+    const end = typeof box.selectionEnd === 'number' ? box.selectionEnd : start;
+    box.value = box.value.slice(0, start) + emoji + box.value.slice(end);
+    const pos = start + emoji.length;
+    box.dispatchEvent(new Event('input', { bubbles: true }));
+    openwaRememberEmoji(emoji);
+    if (!keepOpen) openwaEmojiClose();
+    box.focus();
+    try { box.setSelectionRange(pos, pos); } catch {}
+  }
+  function openwaEmojiRenderBody(pop) {
+    const recent = openwaRecentEmojis();
+    const tabs = OPENWA_EMOJI_GROUPS.map(([id, label]) =>
+      `<button type="button" class="openwa-emoji-tab${openwaEmojiTab === id ? ' active' : ''}" data-emoji-tab="${id}">${label}</button>`
+    ).join('');
+    const current = OPENWA_EMOJI_GROUPS.find(([id]) => id === openwaEmojiTab) || OPENWA_EMOJI_GROUPS[0];
+    const recentHTML = openwaEmojiTab === 'common' && recent.length
+      ? `<div class="openwa-emoji-sec"><span>最近使用</span><div class="openwa-emoji-grid">${recent.map(e => `<button type="button" class="openwa-emoji-cell" data-emoji-pick="${esc(e)}" aria-label="${esc(e)}">${esc(e)}</button>`).join('')}</div></div>`
+      : '';
+    pop.innerHTML = `<div class="openwa-emoji-tabs" role="tablist" aria-label="表情分类">${tabs}</div><div class="openwa-emoji-body">${recentHTML}<div class="openwa-emoji-sec">${openwaEmojiTab === 'common' && recent.length ? '<span>常用推荐</span>' : ''}<div class="openwa-emoji-grid">${current[2].map(e => `<button type="button" class="openwa-emoji-cell" data-emoji-pick="${esc(e)}" aria-label="${esc(e)}">${esc(e)}</button>`).join('')}</div></div></div>`;
+  }
+  function openwaEmojiOpen({ mode = 'composer', anchor = null, customer: targetCustomer = null, message = null } = {}) {
+    const wasSame = $('#openwa-emoji-pop') && openwaEmojiCtx?.mode === mode && (!message || openwaEmojiCtx?.message?.id === message.id);
+    openwaEmojiClose();
+    if (wasSame) return;
+    openwaEmojiCtx = { mode, customer: targetCustomer, message };
+    const pop = document.createElement('div');
+    pop.id = 'openwa-emoji-pop';
+    pop.className = 'openwa-emoji-pop';
+    pop.setAttribute('role', 'dialog');
+    pop.setAttribute('aria-label', mode === 'react' ? '选择表情回应' : '选择表情');
+    openwaEmojiRenderBody(pop);
+    document.body.append(pop);
+    const box = pop.getBoundingClientRect();
+    const rect = anchor?.getBoundingClientRect?.() || $('.openwa-emoji-btn')?.getBoundingClientRect?.();
+    let left = rect ? rect.right - box.width : innerWidth - box.width - 24;
+    let top = rect ? rect.top - box.height - 8 : innerHeight - box.height - 80;
+    if (top < 8 && rect) top = rect.bottom + 8;
+    left = Math.max(8, Math.min(left, innerWidth - box.width - 8));
+    top = Math.max(8, Math.min(top, innerHeight - box.height - 8));
+    pop.style.left = `${left}px`;
+    pop.style.top = `${top}px`;
+  }
+  async function openwaReactMessage(c, m, emoji) {
+    if (!c || !m) return;
+    if (!c.waChat || !m.wa) return toast('这条消息尚未关联 WhatsApp 消息 ID，无法添加回应。');
+    if (account(c.account)?.state !== 'online') return toast('号码尚未连接，暂时无法添加表情回应。');
+    const prev = m.reactions && typeof m.reactions === 'object' ? { ...m.reactions } : null;
+    const nextEmoji = prev?.me === emoji ? '' : String(emoji || '').trim();
+    const updated = { ...(prev || {}) };
+    if (nextEmoji) updated.me = nextEmoji;
+    else delete updated.me;
+    if (Object.keys(updated).length) m.reactions = updated;
+    else delete m.reactions;
+    if (nextEmoji) openwaRememberEmoji(nextEmoji);
+    persist();
+    openwaRefresh();
+    const answer = await openwaCall('POST', 'react', { account: c.account, chat: c.waChat, id: m.wa, emoji: nextEmoji });
+    if (answer.status !== 200) {
+      if (prev && Object.keys(prev).length) m.reactions = prev;
+      else delete m.reactions;
+      persist();
+      openwaRefresh();
+      return toast(openwaProblem(answer));
+    }
+  }
+  function openwaReactBarOpen(c, m, x, y, bubbleEl) {
+    openwaReactBarClose();
+    openwaEmojiClose();
+    const mine = m.reactions?.me || '';
+    const bar = document.createElement('div');
+    bar.className = 'msg-react-bar';
+    bar.setAttribute('role', 'menu');
+    bar.setAttribute('aria-label', '快速表情回应');
+    bar.dataset.customer = c.id;
+    bar.dataset.msgId = m.id;
+    const copyText = openwaCaption(c, m) || m.transcript || '';
+    bar.innerHTML = OPENWA_QUICK_REACTIONS.map(e =>
+      `<button type="button" class="msg-react-btn${mine === e ? ' active' : ''}" data-react-pick="${esc(e)}" aria-label="${mine === e ? '取消 ' : ''}${esc(e)}" title="${mine === e ? '再次点击取消回应' : '点击回应 ' + esc(e)}">${esc(e)}</button>`
+    ).join('')
+      + '<button type="button" class="msg-react-btn msg-react-more" data-react-more="1" aria-label="更多表情" title="更多表情">+</button>'
+      + (copyText ? '<span class="msg-react-sep" aria-hidden="true"></span><button type="button" class="msg-react-copy" data-react-copy="1" title="复制消息文字">复制</button>' : '');
+    document.body.append(bar);
+    const box = bar.getBoundingClientRect();
+    const rect = bubbleEl?.getBoundingClientRect?.();
+    let left = (x || (rect ? rect.left + rect.width / 2 : innerWidth / 2)) - box.width / 2;
+    let top = (y || (rect ? rect.top : innerHeight / 2)) - box.height - 10;
+    if (top < 8) top = (rect ? rect.bottom : y) + 8;
+    left = Math.max(8, Math.min(left, innerWidth - box.width - 8));
+    top = Math.max(8, Math.min(top, innerHeight - box.height - 8));
+    bar.style.left = `${left}px`;
+    bar.style.top = `${top}px`;
+    bar.querySelector('button')?.focus();
+  }
+  document.addEventListener('contextmenu', event => {
+    const bubble = event.target.closest?.('#messages .message-row[data-wa-id] .message-bubble');
+    if (!bubble) return;
+    if (window.getSelection()?.toString().trim()) return;
+    const row = bubble.closest('.message-row'), c = selectedCustomer();
+    const m = c && (data.messages[c.id] || []).find(item => item.id === row?.dataset.msgId || item.wa === row?.dataset.waId);
+    if (!c || !m || !m.wa || m.revoked) return;
+    event.preventDefault();
+    openwaReactBarOpen(c, m, event.clientX, event.clientY, bubble);
+  });
+  document.addEventListener('click', event => {
+    const tab = event.target.closest?.('#openwa-emoji-pop [data-emoji-tab]');
+    if (tab) {
+      openwaEmojiTab = tab.dataset.emojiTab;
+      const pop = $('#openwa-emoji-pop');
+      if (pop) openwaEmojiRenderBody(pop);
+      return;
+    }
+    const emojiPick = event.target.closest?.('#openwa-emoji-pop [data-emoji-pick]');
+    if (emojiPick) {
+      const emoji = emojiPick.dataset.emojiPick;
+      if (openwaEmojiCtx?.mode === 'react' && openwaEmojiCtx.customer && openwaEmojiCtx.message) {
+        const { customer: tc, message: tm } = openwaEmojiCtx;
+        openwaEmojiClose();
+        return openwaReactMessage(tc, tm, emoji);
+      }
+      return openwaInsertEmoji(emoji, event.shiftKey);
+    }
+    const reactPick = event.target.closest?.('.msg-react-bar [data-react-pick]');
+    if (reactPick) {
+      const bar = reactPick.closest('.msg-react-bar');
+      const c = customer(bar?.dataset.customer), m = c && (data.messages[c.id] || []).find(item => item.id === bar?.dataset.msgId);
+      openwaReactBarClose();
+      if (c && m) openwaReactMessage(c, m, reactPick.dataset.reactPick);
+      return;
+    }
+    const reactMore = event.target.closest?.('.msg-react-bar [data-react-more]');
+    if (reactMore) {
+      const bar = reactMore.closest('.msg-react-bar');
+      const c = customer(bar?.dataset.customer), m = c && (data.messages[c.id] || []).find(item => item.id === bar?.dataset.msgId);
+      const anchor = bar;
+      openwaReactBarClose();
+      if (c && m) openwaEmojiOpen({ mode: 'react', anchor, customer: c, message: m });
+      return;
+    }
+    const reactCopy = event.target.closest?.('.msg-react-bar [data-react-copy]');
+    if (reactCopy) {
+      const bar = reactCopy.closest('.msg-react-bar');
+      const c = customer(bar?.dataset.customer), m = c && (data.messages[c.id] || []).find(item => item.id === bar?.dataset.msgId);
+      const text = c && m ? (openwaCaption(c, m) || m.transcript || '') : '';
+      openwaReactBarClose();
+      if (text && navigator.clipboard?.writeText) navigator.clipboard.writeText(text).then(() => toast('已复制消息文字。'), () => {});
+      return;
+    }
+    const pill = event.target.closest?.('#messages .message-row[data-wa-id] [data-wa-react-pill]');
+    if (pill) {
+      const row = pill.closest('.message-row'), c = selectedCustomer();
+      const m = c && (data.messages[c.id] || []).find(item => item.id === row?.dataset.msgId || item.wa === row?.dataset.waId);
+      if (c && m) openwaReactMessage(c, m, pill.dataset.waReactPill);
+      return;
+    }
+    if ($('#openwa-emoji-pop') && !event.target.closest?.('#openwa-emoji-pop, [data-action="openwaEmoji"], .msg-react-bar')) openwaEmojiClose();
+    if ($('.msg-react-bar') && !event.target.closest?.('.msg-react-bar')) openwaReactBarClose();
+  });
+  document.addEventListener('keydown', event => {
+    if (event.key !== 'Escape') return;
+    if ($('#openwa-emoji-pop')) { event.preventDefault(); openwaEmojiClose(); }
+    if ($('.msg-react-bar')) { event.preventDefault(); openwaReactBarClose(); }
+  });
+  addEventListener('scroll', event => {
+    if (event.target?.closest?.('#openwa-emoji-pop')) return;
+    openwaReactBarClose();
+    openwaEmojiClose();
+  }, true);
+  addEventListener('resize', () => { openwaReactBarClose(); openwaEmojiClose(); });
+  addEventListener('blur', () => { openwaReactBarClose(); openwaEmojiClose(); });
   // Draws the line above the message box and the send button again, as the page does while a message is typed.
   // The line takes room from the conversation: one that showed its end goes on showing it.
   function openwaShowFile(c) {
@@ -712,9 +931,9 @@
   function openwaNewCustomer(a, e) {
     const name = e.name || (e.phone ? '+' + e.phone : 'WhatsApp 客户'), nowIso = new Date().toISOString();
     const c = { id: nextId('c'), name, initials: initial(name), color: 'blue', phone: e.phone ? '+' + e.phone : '', waChat: e.chat,
-      country: a.country || '', city: '', timezone: '', language: '', owner: a.owner || ui.persona, account: a.id, tags: [], engagement: 'open',
+      country: a.country || '', city: '', timezone: '', language: '', owner: ui.persona, account: a.id, tags: [], engagement: 'open',
       source: '未知来源', campaign: '', ad: '', unread: 0, star: false, last: '', preview: '', translation: '', followup: null, notes: '',
-      contactRefs: [{ account: a.id, owner: a.owner || ui.persona }], createdAt: nowIso, updatedAt: nowIso, clientType: '新增线索-实时', reactivatedCount: 0 };
+      contactRefs: [{ account: a.id, owner: ui.persona }], createdAt: nowIso, updatedAt: nowIso, clientType: '新增线索-实时', reactivatedCount: 0 };
     // The engagement module notes the first message in the customer's history on the next render. Not for what
     // was fetched while catching up: those conversations are not new.
     if (!e.fromMe && !e.history) c.needsFirstReply = true;
@@ -732,7 +951,10 @@
     for (const m of data.messages[drop.id] || []) {
       const same = m.wa && list.find(x => x.wa === m.wa);
       if (!same) list.push(m);
-      else if (order.indexOf(m.status) > order.indexOf(same.status)) same.status = m.status;
+      else {
+        if (order.indexOf(m.status) > order.indexOf(same.status)) same.status = m.status;
+        if (m.reactions && typeof m.reactions === 'object') same.reactions = { ...(same.reactions || {}), ...m.reactions };
+      }
     }
     list.sort((x, y) => (x.at || 0) - (y.at || 0));
     const last = list.at(-1);
@@ -836,6 +1058,18 @@
       const order = ['sending', 'unknown', 'sent', 'delivered', 'read', 'played'];
       if (!m || m.side !== 'out' || (e.status !== 'failed' && order.indexOf(e.status) <= order.indexOf(m.status))) return false;
       m.status = e.status;
+      return true;
+    }
+    if (e.kind === 'reaction') {
+      const [, m] = openwaFindMessage(a.id, e.id);
+      if (!m) return false;
+      const actor = e.fromMe ? 'me' : String(e.sender || e.chat || 'peer');
+      const next = m.reactions && typeof m.reactions === 'object' ? { ...m.reactions } : {};
+      const nextEmoji = String(e.emoji || '').trim();
+      if (nextEmoji) next[actor] = nextEmoji;
+      else delete next[actor];
+      if (Object.keys(next).length) m.reactions = next;
+      else delete m.reactions;
       return true;
     }
     if (e.kind === 'revoked' || e.kind === 'edited') {
@@ -1095,6 +1329,7 @@
       openwaDeliver(c, m);
     },
     openwaAttach:()=>$('#openwa-file')?.click(),
+    openwaEmoji:(_, btn)=>openwaEmojiOpen({ mode: 'composer', anchor: btn }),
     removeAttachment:id=>{
       const c = selectedCustomer(), held = c && openwaFiles.get(c.id);
       if (!held || held.sending || !held.list[Number(id)]) return;

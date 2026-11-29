@@ -74,7 +74,10 @@ function openAuth(file, { now = () => Date.now() } = {}) {
       created_at INTEGER NOT NULL,
       last_seen INTEGER NOT NULL
     );
+    CREATE INDEX IF NOT EXISTS idx_sessions_user ON sessions(user_id);
   `);
+  const walTimer = setInterval(() => { try { db.exec('PRAGMA wal_checkpoint(TRUNCATE)'); } catch {} }, 6 * 60 * 60 * 1000);
+  walTimer.unref();
   const failures = new Map(); // username → { count, lockedUntil }
   const iso = () => new Date(now()).toISOString();
   const publicUser = row => row && { id: row.id, username: row.username, name: row.name, role: row.role, site: row.site, mustChangePassword: Boolean(row.must_change), disabled: Boolean(row.disabled) };
@@ -184,12 +187,17 @@ function openAuth(file, { now = () => Date.now() } = {}) {
     const hashed = await hashPassword(initial);
     db.exec('BEGIN IMMEDIATE');
     try {
-      db.prepare('UPDATE users SET username = ?, name = ?, password = ?, must_change = 1, disabled = 0 WHERE id = ?')
+      const fresh = db.prepare('SELECT id, username FROM users WHERE id = ?').get(row.id);
+      if (!fresh) throw problem('unknown-user');
+      if (nextUsername !== fresh.username && byName(nextUsername)) throw problem('username-taken');
+      const changed = db.prepare('UPDATE users SET username = ?, name = ?, password = ?, must_change = 1, disabled = 0 WHERE id = ?')
         .run(nextUsername, cleanName, hashed, row.id);
+      if (!changed.changes) throw problem('unknown-user');
       db.prepare('DELETE FROM sessions WHERE user_id = ?').run(row.id);
       db.exec('COMMIT');
     } catch (error) {
-      db.exec('ROLLBACK');
+      try { db.exec('ROLLBACK'); } catch {}
+      if (String(error?.message || '').includes('UNIQUE')) throw problem('username-taken');
       throw error;
     }
     failures.delete(row.username);
@@ -247,7 +255,7 @@ function openAuth(file, { now = () => Date.now() } = {}) {
   }
 
   const listUsers = () => db.prepare('SELECT * FROM users ORDER BY username').all().map(publicUser);
-  return { createUser, resetPassword, changePassword, setRole, setDisabled, handoverUser, deleteUser, signIn, sessionUser, signOut, listUsers, close: () => { try { db.exec('PRAGMA wal_checkpoint(TRUNCATE)'); } catch {} db.close(); } };
+  return { createUser, resetPassword, changePassword, setRole, setDisabled, handoverUser, deleteUser, signIn, sessionUser, signOut, listUsers, close: () => { clearInterval(walTimer); try { db.exec('PRAGMA wal_checkpoint(TRUNCATE)'); } catch {} db.close(); } };
 }
 
 module.exports = { openAuth, validPassword, ROLES, PASSWORD_MIN, SESSION_IDLE_MS, SESSION_MAX_MS, LOCK_AFTER, LOCK_MS };

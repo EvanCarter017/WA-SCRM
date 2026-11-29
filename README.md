@@ -90,9 +90,12 @@ node work/wa-replica/build-fidelity.cjs
 node work/wa-replica/validate-scrm-lifecycle.cjs
 node --test work/wa-replica/ai-relay.test.cjs   # AI 中转接口的测试（使用本地替身，不调用真实服务）
 node --test work/wa-replica/site-api.test.cjs   # 账号、会话与数据接口的测试（需要 Node 22.13 或更新版本）
-node --test work/wa-replica/openwa-link.test.cjs   # OpenWA 连接接口的测试（使用本地替身，不连接真实 OpenWA；需要 Node 22.13 或更新版本）
-node --test work/wa-replica/price-file.test.cjs   # 价格表文件读取的测试（需要 Node 22.13 或更新版本）
+node --test work/wa-replica/openwa-link.test.cjs   # OpenWA 连接接口的测试（含表情回应与长轮询会话吊销；需要 Node 22.13+）
+node --test work/wa-replica/price-file.test.cjs    # 价格表文件读取的测试（需要 Node 22.13 或更新版本）
+node --test work/wa-replica/task-dates.test.cjs    # 跨时区本地纯日期与逾期口径测试
 ```
+
+> **近期关键能力更新（P1–P3-fix）**：所有会话默认按英语开启发前翻译并带非英语错配提示；支持「待我回复 / 待跟进」精准筛选、快捷 Snooze 排期、复联锁存与一键「无需回复」；消息框内置**常用外贸 Emoji 表情面板**与**右键消息气泡快捷打表情回应**（基于 OpenWA 原生 `/messages/react`）；主站提供「今日作战总览」「团队公共资产（含从子站一键导入价格表与 CSV 导出）」「停用封存子站只读直查」「账号一键过户交接」及完整 CSP / CSRF / Schema 校验安全加固。
 
 ---
 

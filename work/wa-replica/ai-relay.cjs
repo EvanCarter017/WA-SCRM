@@ -74,9 +74,10 @@ function translationStore() {
   if (!dir) return null;
   if (kept?.dir === dir) return kept;
   close();
+  let db = null;
   try {
     const { DatabaseSync } = require('node:sqlite');
-    const db = new DatabaseSync(path.join(dir, 'ai-translations.db'));
+    db = new DatabaseSync(path.join(dir, 'ai-translations.db'));
     db.exec(`
       PRAGMA busy_timeout = 5000;
       PRAGMA journal_mode = WAL;
@@ -84,13 +85,16 @@ function translationStore() {
     `);
     const get = db.prepare('SELECT text FROM translations WHERE key = ?');
     const put = db.prepare('INSERT INTO translations (key, text, at) VALUES (?, ?, ?) ON CONFLICT(key) DO UPDATE SET text = excluded.text, at = excluded.at');
+    const walTimer = setInterval(() => { try { db.exec('PRAGMA wal_checkpoint(TRUNCATE)'); } catch {} }, 6 * 60 * 60 * 1000);
+    walTimer.unref();
     kept = {
       dir,
       get(key) { try { return get.get(key)?.text; } catch { return undefined; } },
       put(key, text) { try { put.run(key, text, new Date().toISOString()); } catch {} },
-      close: () => { try { db.exec('PRAGMA wal_checkpoint(TRUNCATE)'); } catch {} db.close(); },
+      close: () => { clearInterval(walTimer); try { db.exec('PRAGMA wal_checkpoint(TRUNCATE)'); } catch {} db.close(); },
     };
   } catch {
+    try { db?.close(); } catch {}
     return null;
   }
   return kept;
@@ -382,6 +386,11 @@ async function handle(req, res, pathname) {
     if (req.method !== 'POST') {
       res.setHeader('Allow', 'POST');
       return sendJson(res, 405, { error: 'method-not-allowed' });
+    }
+    const origin = req.headers.origin;
+    if (req.headers['sec-fetch-site'] === 'cross-site' || (origin && (() => { try { return new URL(origin).host !== req.headers.host; } catch { return true; } })())) {
+      req.resume();
+      return sendJson(res, 403, { error: 'forbidden' });
     }
     if ((req.headers['content-type'] || '').split(';')[0].trim().toLowerCase() !== 'application/json') {
       req.resume();

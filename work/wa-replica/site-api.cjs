@@ -68,8 +68,89 @@ const problem = (code, extra = {}) => Object.assign(new Error(code), { code, ...
 const REPORT_KINDS = ['timeout', 'unreachable', 'refused', 'error'];
 const plainWords = text => String(text ?? '').split(/["'`]/)[0].replace(/[^A-Za-z .:>-]+/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 120) || '-';
 
+const SHARED_ID = /^[A-Za-z0-9_-]{1,64}$/;
+const PUB_ID = /^pub_[A-Za-z0-9_-]{1,48}$/;
+const SHARED_COLORS = new Set(['blue', 'purple', 'jade', 'gold', 'peach', 'slate']);
+const SHARED_CURRENCIES = new Set(['', 'USD', 'EUR', 'GBP', 'CNY', 'JPY', 'HKD', 'AUD', 'CAD', 'SGD', 'MXN', 'BRL', 'INR', 'AED', 'SAR', 'RUB', 'KRW', 'VND', 'THB']);
+const MEDIA_FILE = { 'image/jpeg': 'jpg', 'image/png': 'png', 'image/gif': 'gif', 'image/webp': 'webp', 'audio/ogg': 'ogg', 'audio/mpeg': 'mp3', 'audio/aac': 'aac', 'audio/mp4': 'm4a', 'audio/wav': 'wav', 'audio/webm': 'webm', 'video/mp4': 'mp4', 'video/webm': 'webm' };
+const SENT = Symbol('answered');
+const SEC_HEADERS = { 'X-Content-Type-Options': 'nosniff', 'X-Frame-Options': 'SAMEORIGIN', 'Referrer-Policy': 'same-origin' };
+
+function sameOriginOk(req) {
+  if (req.headers['sec-fetch-site'] === 'cross-site') return false;
+  const origin = req.headers.origin;
+  if (!origin) return true;
+  try { return new URL(origin).host === req.headers.host; } catch { return false; }
+}
+
+function validateSharedSet(set) {
+  const clean = {};
+  if (Object.hasOwn(set, 'sharedPriceList')) {
+    const pl = set.sharedPriceList;
+    if (pl === null) clean.sharedPriceList = null;
+    else {
+      if (!pl || typeof pl !== 'object' || Array.isArray(pl)) throw problem('invalid-request');
+      if (!pl.columns || typeof pl.columns !== 'object' || Array.isArray(pl.columns) || !Array.isArray(pl.columns.prices) || !pl.columns.prices.length || pl.columns.prices.length > 12) throw problem('invalid-request');
+      if (!Array.isArray(pl.rows) || pl.rows.length > 5000) throw problem('invalid-request');
+      const currency = typeof pl.currency === 'string' ? pl.currency : '';
+      if (!SHARED_CURRENCIES.has(currency)) throw problem('invalid-request');
+      const cols = {
+        code: String(pl.columns.code || '').slice(0, 80),
+        name: String(pl.columns.name || '').slice(0, 80),
+        spec: String(pl.columns.spec || '').slice(0, 80),
+        prices: pl.columns.prices.map(p => String(p ?? '').slice(0, 80)),
+      };
+      const rows = pl.rows.map(r => {
+        if (!r || typeof r !== 'object' || Array.isArray(r) || !Array.isArray(r.prices)) throw problem('invalid-request');
+        return {
+          code: String(r.code ?? '').slice(0, 120),
+          name: String(r.name ?? '').slice(0, 200),
+          spec: String(r.spec ?? '').slice(0, 200),
+          prices: r.prices.slice(0, cols.prices.length).map(v => String(v ?? '').slice(0, 40)),
+        };
+      });
+      clean.sharedPriceList = {
+        file: String(pl.file || '').slice(0, 120),
+        at: typeof pl.at === 'string' ? pl.at.slice(0, 40) : new Date().toISOString(),
+        by: String(pl.by || '').slice(0, 60),
+        currency,
+        columns: cols,
+        rows,
+      };
+    }
+  }
+  if (Object.hasOwn(set, 'sharedQuickReplies')) {
+    const qrs = set.sharedQuickReplies;
+    if (!Array.isArray(qrs) || qrs.length > 500) throw problem('invalid-request');
+    clean.sharedQuickReplies = qrs.map(q => {
+      if (!q || typeof q !== 'object' || Array.isArray(q) || typeof q.id !== 'string' || !SHARED_ID.test(q.id)) throw problem('invalid-request');
+      const title = String(q.title || '').trim().slice(0, 60), zh = String(q.zh || '').trim().slice(0, 800);
+      if (!title || !zh) throw problem('invalid-request');
+      return { id: q.id, title, scope: String(q.scope || '常用').trim().slice(0, 30) || '常用', zh };
+    });
+  }
+  if (Object.hasOwn(set, 'sharedTagGroups')) {
+    const groups = set.sharedTagGroups;
+    if (!Array.isArray(groups) || groups.length > 100) throw problem('invalid-request');
+    clean.sharedTagGroups = groups.map(g => {
+      if (!g || typeof g !== 'object' || Array.isArray(g) || typeof g.id !== 'string' || !PUB_ID.test(g.id)) throw problem('invalid-request');
+      const name = String(g.name || '').trim().slice(0, 40);
+      if (!name || !Array.isArray(g.tags) || g.tags.length > 200) throw problem('invalid-request');
+      const tags = g.tags.map(t => {
+        if (!t || typeof t !== 'object' || Array.isArray(t) || typeof t.id !== 'string' || !PUB_ID.test(t.id)) throw problem('invalid-request');
+        const tname = String(t.name || '').trim().slice(0, 32);
+        const color = SHARED_COLORS.has(t.color) ? t.color : 'blue';
+        if (!tname) throw problem('invalid-request');
+        return { id: t.id, name: tname, color };
+      });
+      return { id: g.id, name, tags };
+    });
+  }
+  return clean;
+}
+
 function sendJson(res, status, body, headers = {}) {
-  res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store', ...headers });
+  res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store', ...SEC_HEADERS, ...headers });
   res.end(JSON.stringify(body));
 }
 
@@ -108,7 +189,7 @@ function cookieHeader(req, token, maxAgeSeconds, name = COOKIE) {
   return `${name}=${token}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${maxAgeSeconds}${secure ? '; Secure' : ''}`;
 }
 // The cookie that names an employee's sub-site, for as long as a session lasts at most; anyone else's is taken away.
-const siteCookie = (req, user) => (user?.role === 'agent' ? cookieHeader(req, user.site, 30 * 24 * 60 * 60, SITE_COOKIE) : cookieHeader(req, '', 0, SITE_COOKIE));
+const siteCookie = (req, user) => (user?.role === 'agent' && SITE_ID.test(String(user.site || '')) ? cookieHeader(req, user.site, 30 * 24 * 60 * 60, SITE_COOKIE) : cookieHeader(req, '', 0, SITE_COOKIE));
 
 function create({ dir, siteId = 'default', now, workspaces = null }) {
   if (!SITE_ID.test(siteId)) throw new Error('WA_SCRM_SITE_ID must be lower-case letters, digits and hyphens');
@@ -124,11 +205,42 @@ function create({ dir, siteId = 'default', now, workspaces = null }) {
     return sharedStore;
   }
   const currentTime = () => (typeof now === 'function' ? now() : Date.now());
+  const overviewCache = new Map(); // `${id}:${tzOffset}` -> { at, value }
+  const OVERVIEW_CACHE_MS = 3000;
+  // Read-only sub-site document assembly compatible with split (customers/*, chatArchives/*, messages/*) and legacy keys.
+  function readSubsiteDocReadOnly(id, fields = null) {
+    const siteFile = path.join(dir, `site-${id}.db`);
+    if (!fs.existsSync(siteFile)) return { version: 0, data: {} };
+    let sdb = null;
+    try {
+      sdb = new DatabaseSync(siteFile, { readOnly: true });
+      sdb.exec('PRAGMA busy_timeout = 5000');
+      const dataObj = {};
+      const splitLists = new Set(['customers', 'chatArchives']);
+      const setOwn = (target, name, value) => Object.defineProperty(target, name, { value, enumerable: true, writable: true, configurable: true });
+      for (const { key, json } of sdb.prepare('SELECT key, json FROM doc ORDER BY key').all()) {
+        const [field, partId] = key.split('/');
+        if (fields && !fields.includes(field)) continue;
+        let parsed;
+        try { parsed = JSON.parse(json); } catch { continue; }
+        if (partId === undefined) setOwn(dataObj, field, parsed);
+        else if (splitLists.has(field)) {
+          if (!Object.hasOwn(dataObj, field)) setOwn(dataObj, field, []);
+          if (Array.isArray(dataObj[field])) dataObj[field].push(parsed);
+        } else {
+          if (!Object.hasOwn(dataObj, field)) setOwn(dataObj, field, {});
+          if (dataObj[field] && typeof dataObj[field] === 'object') setOwn(dataObj[field], partId, parsed);
+        }
+      }
+      const ver = sdb.prepare('SELECT COALESCE(MAX(version), 0) AS v FROM saves').get().v;
+      return { version: ver, data: dataObj };
+    } finally {
+      try { sdb?.close(); } catch {}
+    }
+  }
   // Read-only cross-site summary compatible with both split (customers/<id>) and legacy monolithic doc rows.
   function readSiteSnapshot(id, tzOffset) {
     const t = currentTime();
-    const todayLocal = lcLocalDateStr(t, tzOffset);
-    const dayStartMs = lcTaskStartMs(todayLocal, tzOffset);
     const result = {
       waStatus: 'unlinked',
       totalCustomers: 0,
@@ -142,7 +254,15 @@ function create({ dir, siteId = 'default', now, workspaces = null }) {
       todayOutMessages: 0,
       todayWebSentCount: 0,
       lastActiveAt: 0,
+      priceListSummary: null,
+      snapshotError: false,
     };
+    if (!SITE_ID.test(id)) return result;
+    const cacheKey = `${id}:${tzOffset ?? 'local'}`;
+    const cached = overviewCache.get(cacheKey);
+    if (cached && t - cached.at >= 0 && t - cached.at < OVERVIEW_CACHE_MS) return cached.value;
+    const todayLocal = lcLocalDateStr(t, tzOffset);
+    const dayStartMs = lcTaskStartMs(todayLocal, tzOffset);
     const siteFile = path.join(dir, `site-${id}.db`);
     if (fs.existsSync(siteFile)) {
       let sdb = null;
@@ -152,16 +272,22 @@ function create({ dir, siteId = 'default', now, workspaces = null }) {
         const customers = [];
         let tasks = [], accounts = [];
         const messages = new Map();
-        for (const { key, json } of sdb.prepare("SELECT key, json FROM doc WHERE key IN ('customers', 'tasks', 'accounts') OR key LIKE 'customers/%' OR key LIKE 'messages/%'").all()) {
+        for (const { key, json } of sdb.prepare("SELECT key, json FROM doc WHERE key IN ('customers', 'tasks', 'accounts', 'messages', 'priceList') OR key GLOB 'customers/*' OR key GLOB 'messages/*'").all()) {
           let parsed;
           try { parsed = JSON.parse(json); } catch { continue; }
           if (key === 'customers' && Array.isArray(parsed)) customers.push(...parsed);
           else if (key.startsWith('customers/') && parsed && typeof parsed === 'object') customers.push(parsed);
           else if (key === 'tasks' && Array.isArray(parsed)) tasks = parsed;
           else if (key === 'accounts' && Array.isArray(parsed)) accounts = parsed;
-          else if (key.startsWith('messages/') && Array.isArray(parsed)) messages.set(key.slice(9), parsed);
+          else if (key === 'messages' && parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+            for (const [cid, list] of Object.entries(parsed)) if (Array.isArray(list)) messages.set(cid, list);
+          } else if (key.startsWith('messages/') && Array.isArray(parsed)) messages.set(key.slice(9), parsed);
+          else if (key === 'priceList' && parsed && Array.isArray(parsed.rows) && parsed.rows.length) {
+            result.priceListSummary = { file: String(parsed.file || ''), rows: parsed.rows.length, currency: String(parsed.currency || '') };
+          }
         }
         const openTasksByCustomer = new Map();
+        const sortMs = due => { const ms = lcTaskStartMs(due, tzOffset); return Number.isFinite(ms) ? ms : Infinity; };
         for (const task of tasks) {
           if (!task || task.done) continue;
           if (lcTaskIsOverdue(task.due, t, tzOffset)) result.overdueTasks += 1;
@@ -172,7 +298,7 @@ function create({ dir, siteId = 'default', now, workspaces = null }) {
             openTasksByCustomer.set(task.customer, list);
           }
         }
-        for (const list of openTasksByCustomer.values()) list.sort((a, b) => (lcTaskStartMs(a.due, tzOffset) || 0) - (lcTaskStartMs(b.due, tzOffset) || 0));
+        for (const list of openTasksByCustomer.values()) list.sort((a, b) => sortMs(a.due) - sortMs(b.due));
         result.totalCustomers = customers.length;
         for (const c of customers) {
           if (!c || typeof c !== 'object') continue;
@@ -209,8 +335,10 @@ function create({ dir, siteId = 'default', now, workspaces = null }) {
         else if (accounts.some(a => a && a.state === 'reconnect')) result.waStatus = 'reconnect';
         else if (accounts.some(a => a && a.linked)) result.waStatus = 'reconnect';
         else if (accounts.some(a => a && a.state === 'pending')) result.waStatus = 'unlinked';
-      } catch {}
-      finally { try { sdb?.close(); } catch {} }
+      } catch (err) {
+        result.snapshotError = true;
+        console.error(`site overview site-db error site=${id} error=${err?.code || err?.name || 'unknown'}`);
+      } finally { try { sdb?.close(); } catch {} }
     }
     const waFile = path.join(dir, `wa-${id}.db`);
     if (fs.existsSync(waFile)) {
@@ -218,21 +346,29 @@ function create({ dir, siteId = 'default', now, workspaces = null }) {
       try {
         wdb = new DatabaseSync(waFile, { readOnly: true });
         wdb.exec('PRAGMA busy_timeout = 5000');
-        const hasAccount = wdb.prepare("SELECT COUNT(*) AS n FROM account").get().n > 0;
-        const latestState = wdb.prepare("SELECT name, body FROM event WHERE name IN ('session.status', 'session.authenticated', 'session.disconnected') ORDER BY seq DESC LIMIT 1").get();
-        if (latestState) {
-          if (latestState.name === 'session.authenticated') result.waStatus = 'online';
-          else if (latestState.name === 'session.disconnected') result.waStatus = 'reconnect';
-          else {
-            try {
-              const st = String(JSON.parse(latestState.body).status || '').toLowerCase();
-              if (st === 'working' || st === 'authenticated' || st === 'ready') result.waStatus = 'online';
-              else if (st === 'qr_ready' || st === 'scan_qr_code' || st === 'starting' || st === 'initializing') result.waStatus = 'scan';
-              else if (hasAccount) result.waStatus = 'reconnect';
-            } catch {}
+        const activeIds = wdb.prepare('SELECT id FROM account').all().map(r => r.id);
+        if (!activeIds.length) {
+          result.waStatus = 'unlinked';
+        } else {
+          const accStmt = wdb.prepare("SELECT name, body FROM event WHERE account = ? AND name IN ('session.status', 'session.authenticated', 'session.disconnected') ORDER BY seq DESC LIMIT 1");
+          const states = [];
+          for (const accId of activeIds) {
+            const latestState = accStmt.get(accId);
+            if (!latestState) { states.push('scan'); continue; }
+            if (latestState.name === 'session.authenticated') states.push('online');
+            else if (latestState.name === 'session.disconnected') states.push('reconnect');
+            else {
+              try {
+                const st = String(JSON.parse(latestState.body).status || '').toLowerCase();
+                if (st === 'working' || st === 'authenticated' || st === 'ready') states.push('online');
+                else if (st === 'qr_ready' || st === 'scan_qr_code' || st === 'starting' || st === 'initializing' || st === 'created' || st === 'authenticating') states.push('scan');
+                else states.push('reconnect');
+              } catch { states.push('reconnect'); }
+            }
           }
-        } else if (hasAccount && result.waStatus === 'unlinked') {
-          result.waStatus = 'scan';
+          if (states.includes('online')) result.waStatus = 'online';
+          else if (states.includes('scan')) result.waStatus = 'scan';
+          else result.waStatus = 'reconnect';
         }
         const dayIso = new Date(dayStartMs).toISOString();
         const sentRows = wdb.prepare('SELECT outcome FROM sent WHERE at >= ?').all(dayIso);
@@ -245,9 +381,12 @@ function create({ dir, siteId = 'default', now, workspaces = null }) {
           } catch {}
         }
         result.todayWebSentCount = webCount;
-      } catch {}
-      finally { try { wdb?.close(); } catch {} }
+      } catch (err) {
+        result.snapshotError = true;
+        console.error(`site overview wa-db error site=${id} error=${err?.code || err?.name || 'unknown'}`);
+      } finally { try { wdb?.close(); } catch {} }
     }
+    overviewCache.set(cacheKey, { at: t, value: result });
     return result;
   }
 
@@ -509,6 +648,53 @@ function create({ dir, siteId = 'default', now, workspaces = null }) {
       console.log(`site overview read user=${actor.username} sites=${sites.length}`);
       return { body: { sites, ...(workspaces ? { provisioned: true } : {}) } };
     },
+    // Read-only direct inspection of any sub-site DB (including stopped/archived workspaces) from master.
+    'GET /api/auth/sites/data': req => {
+      const actor = manager(req);
+      const url = new URL(req.url || '/', 'http://localhost');
+      const targetSite = url.searchParams.get('site') || '';
+      if (!SITE_ID.test(targetSite) || RESERVED.includes(targetSite)) throw problem('invalid-request');
+      const asked = url.searchParams.get('fields');
+      const fields = asked === null ? null : asked.split(',');
+      if (fields && (fields.length > 20 || !fields.every(field => FIELD.test(field)))) throw problem('invalid-request');
+      console.log(`site data read user=${actor.username} role=${actor.role} site=${targetSite} fields=${fields ? fields.join(',') : 'all'}`);
+      return { body: readSubsiteDocReadOnly(targetSite, fields) };
+    },
+    // Read-only cached media reader on master for archived/stopped sub-sites (/data/wa-media-<site>).
+    'GET /api/auth/sites/media': (req, res) => {
+      manager(req);
+      const url = new URL(req.url || '/', 'http://localhost');
+      const targetSite = url.searchParams.get('site') || '';
+      const account = url.searchParams.get('account') || '';
+      const chat = url.searchParams.get('chat') || '';
+      const msgId = url.searchParams.get('id') || '';
+      if (!SITE_ID.test(targetSite) || RESERVED.includes(targetSite) || !account || !chat || !msgId) throw problem('invalid-request');
+      const key = crypto.createHash('sha256').update(`${account}\n${chat}\n${msgId}`).digest('hex');
+      const mdir = path.join(dir, `wa-media-${targetSite}`);
+      let note, bytes;
+      try {
+        note = JSON.parse(fs.readFileSync(path.join(mdir, key + '.json'), 'utf8'));
+        bytes = fs.readFileSync(path.join(mdir, key + '.bin'));
+      } catch {
+        res.writeHead(404, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store', ...SEC_HEADERS });
+        res.end(JSON.stringify({ error: 'media-unavailable' }));
+        return SENT;
+      }
+      const { mediaKind } = require('./openwa-link.cjs');
+      const kind = mediaKind(bytes, note.mime);
+      const shown = Boolean(kind) && url.searchParams.get('download') !== '1';
+      const name = note.name || (kind ? 'whatsapp.' + MEDIA_FILE[kind] : 'whatsapp-file');
+      res.writeHead(200, {
+        'Content-Type': shown ? kind : 'application/octet-stream',
+        'Content-Length': bytes.length,
+        'Content-Disposition': shown ? 'inline' : `attachment; filename*=UTF-8''${encodeURIComponent(name)}`,
+        'X-Content-Type-Options': 'nosniff',
+        'Content-Security-Policy': "sandbox; default-src 'none'",
+        'Cache-Control': 'private, max-age=31536000, immutable',
+      });
+      res.end(bytes);
+      return SENT;
+    },
     // Accounts, managed from the supervisor page.
     'GET /api/auth/users': req => {
       manager(req);
@@ -519,6 +705,7 @@ function create({ dir, siteId = 'default', now, workspaces = null }) {
       if (typeof body.username !== 'string' || typeof body.name !== 'string') throw problem('invalid-request');
       // A supervisor's account — or, where the platform makes sub-sites, an employee's, which comes with one.
       if (body.role !== 'supervisor' && !(body.role === 'agent' && workspaces)) throw problem('invalid-role');
+      if (body.role === 'supervisor' && actor.role !== 'admin') throw problem('forbidden');
       if (body.name.trim().length > NAME_MAX) throw problem('invalid-name');
       if (body.password !== undefined && typeof body.password !== 'string') throw problem('invalid-password');
       // A password that is given is the account's own. Without one a temporary password is made, which its
@@ -538,6 +725,7 @@ function create({ dir, siteId = 'default', now, workspaces = null }) {
     'POST /api/auth/users/disable': async req => {
       const actor = manager(req), target = managed(actor, (await readJson(req)).username);
       auth.setDisabled(target.username, true);
+      overviewCache.clear();
       console.log(`site account disabled by=${actor.username} user=${target.username}`);
       return { body: { ok: true, ...(await workspaceOff(actor, target)) } };
     },
@@ -545,6 +733,7 @@ function create({ dir, siteId = 'default', now, workspaces = null }) {
       const actor = manager(req), target = managed(actor, (await readJson(req)).username);
       const workspace = await workspaceOn(actor, target);
       auth.setDisabled(target.username, false);
+      overviewCache.clear();
       console.log(`site account enabled by=${actor.username} user=${target.username}`);
       return { body: { ok: true, ...workspace } };
     },
@@ -555,15 +744,27 @@ function create({ dir, siteId = 'default', now, workspaces = null }) {
       if (typeof body.name !== 'string' || !body.name.trim() || body.name.trim().length > NAME_MAX) throw problem('invalid-name');
       if (body.newUsername !== undefined && typeof body.newUsername !== 'string') throw problem('invalid-request');
       if (body.password !== undefined && typeof body.password !== 'string') throw problem('invalid-password');
+      const nextLogin = body.newUsername !== undefined && body.newUsername.trim() ? body.newUsername.trim().toLowerCase() : target.username;
+      if (RESERVED.includes(nextLogin) || nextLogin === siteId) throw problem('invalid-username');
+      if (target.role === 'agent' && nextLogin !== target.username && auth.listUsers().some(u => u.site === nextLogin && u.site !== target.site)) throw problem('username-taken');
+      const workspace = target.role === 'agent' && target.disabled ? await workspaceOn(actor, target) : {};
       const result = await auth.handoverUser(target.username, { name: body.name, newUsername: body.newUsername, password: body.password });
+      overviewCache.clear();
       console.log(`site account handover by=${actor.username} from=${result.oldUsername} to=${result.user.username} site=${result.user.site || '-'}`);
-      return { body: { user: { ...brief(result.user), site: result.user.site }, password: result.password } };
+      return { body: { user: { ...brief(result.user), site: result.user.site }, password: result.password, ...workspace } };
     },
     // Team public assets stored exclusively in site-master.db: readable by every signed-in user, writable by managers only.
-    'GET /api/site/shared': req => {
+    'GET /api/site/shared': (req, res) => {
       signedIn(req);
       const doc = sharedData().read(SHARED_KEYS);
+      const etag = `"shared-v${doc.version}"`;
+      if (String(req.headers['if-none-match'] || '').split(',').some(t => t.trim().replace(/^W\//, '') === etag)) {
+        res.writeHead(304, { ETag: etag, 'Cache-Control': 'no-cache', ...SEC_HEADERS });
+        res.end();
+        return SENT;
+      }
       return {
+        headers: { ETag: etag },
         body: {
           version: doc.version,
           priceList: doc.data.sharedPriceList || null,
@@ -577,7 +778,8 @@ function create({ dir, siteId = 'default', now, workspaces = null }) {
       const setKeys = body.set && typeof body.set === 'object' && !Array.isArray(body.set) ? Object.keys(body.set) : null;
       const removeKeys = body.remove === undefined ? [] : Array.isArray(body.remove) ? body.remove : null;
       if (!setKeys || !removeKeys || [...setKeys, ...removeKeys].some(key => !SHARED_KEYS.includes(key))) throw problem('invalid-request');
-      const saved = sharedData().write({ baseVersion: body.baseVersion, set: body.set, remove: removeKeys, by: actor.username, saveId: body.saveId });
+      const cleanSet = validateSharedSet(body.set);
+      const saved = sharedData().write({ baseVersion: body.baseVersion, set: cleanSet, remove: removeKeys, by: actor.username, saveId: body.saveId });
       console.log(`site shared updated by=${actor.username} keys=${[...setKeys, ...removeKeys].join(',')}`);
       return { body: saved };
     },
@@ -644,14 +846,15 @@ function create({ dir, siteId = 'default', now, workspaces = null }) {
       const known = Object.keys(routes).some(key => key.endsWith(' ' + pathname));
       return sendJson(res, known ? 405 : 404, { error: known ? 'method-not-allowed' : 'not-found' });
     }
-    // A page of another site must not act with this site's cookie: browsers mark such requests.
-    if (req.method !== 'GET' && req.headers['sec-fetch-site'] === 'cross-site') {
+    // A page of another site must not act with this site's cookie: verify Sec-Fetch-Site and Origin against Host.
+    if (req.method !== 'GET' && !sameOriginOk(req)) {
       req.resume();
       return sendJson(res, 403, { error: 'forbidden' });
     }
     try {
-      const { body, headers } = await route(req);
-      return sendJson(res, 200, body, headers);
+      const answer = await route(req, res);
+      if (answer === SENT) return;
+      return sendJson(res, 200, answer.body, answer.headers);
     } catch (error) {
       if (!error.code || !Object.hasOwn(STATUS, error.code)) {
         console.error(`site request failed route=${req.method} ${pathname} error=${error.code || error.name}`);

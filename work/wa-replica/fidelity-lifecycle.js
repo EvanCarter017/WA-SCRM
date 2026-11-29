@@ -95,7 +95,7 @@
       lcMigrateEngagement(c);
       c.reactivatedCount ??= 0;
       c.qualification = { demand: '', volume: '', deliveryRegion: '', objection: '', commWindow: '', ...(c.qualification || {}) };
-      const pending = data.tasks.filter(t => t.customer === c.id && !t.done).sort((a, b) => new Date(a.due) - new Date(b.due));
+      const pending = data.tasks.filter(t => t.customer === c.id && !t.done).sort((a, b) => lcTaskSortMs(a.due) - lcTaskSortMs(b.due));
       c.followup = pending[0]?.due || null;
     }
   }
@@ -115,7 +115,25 @@
   // ============================================================================
   // Engagement health signals
   // ============================================================================
-  const lcNextTask = cid => data.tasks.filter(t => t.customer === cid && !t.done).sort((a, b) => (lcTaskStartMs(a.due) || 0) - (lcTaskStartMs(b.due) || 0))[0] || null;
+  const lcTaskSortMs = due => { const ms = lcTaskStartMs(due); return Number.isFinite(ms) ? ms : Infinity; };
+  const lcNextTask = cid => data.tasks.filter(t => t.customer === cid && !t.done).sort((a, b) => lcTaskSortMs(a.due) - lcTaskSortMs(b.due))[0] || null;
+  const lcScheduledNow = c => Math.max(Date.now(), Number((data.messages[c?.id] || []).at(-1)?.at || c?.lastAt || 0));
+
+  // A closed customer who wrote back stays in "复联待处理" even after reading or clearing unread,
+  // until the agent replies, reopens follow-up, or explicitly marks "无需回复".
+  function lcIsRecontact(c) {
+    if (!lcIsClosed(c)) return false;
+    if (c.unread > 0) return true;
+    const closedMs = c.closedAt ? Date.parse(c.closedAt) : NaN;
+    if (!Number.isFinite(closedMs)) return false;
+    const list = data.messages[c.id];
+    const last = Array.isArray(list) ? list.at(-1) : null;
+    if (!last || last.side !== 'in') return false;
+    const lastMs = Number(last.at || c.lastAt || 0);
+    if (lastMs <= closedMs) return false;
+    const ackMs = Number(c.recontactAckAt || c.ackAt || 0);
+    return ackMs < lastMs;
+  }
 
   // A customer has a follow-up status only where a person made one: an unfinished to-do (`planned`), or a
   // follow-up that was ended by hand (`closed`). Without either, `primary` is null and the page shows nothing
@@ -125,7 +143,7 @@
     const nextTask = lcNextTask(c.id);
     const planned = !closed && Boolean(nextTask);
     const awaitingReply = planned && c.unread > 0;
-    const recontact = closed && c.unread > 0;
+    const recontact = lcIsRecontact(c);
     const overdue = planned && beforeToday(nextTask.due);
 
     let primary = planned ? { key: 'healthy', label: '跟进正常', tone: 'ok', icon: 'BadgeCheck' } : null;
@@ -161,10 +179,11 @@
     if (c) c.updatedAt = entry.createdAt;
   }
 
-  function lcCreateTask({ customerId, title, dueIso, priority = 'normal', scheduledAt = Date.now() }) {
+  function lcCreateTask({ customerId, title, dueIso, priority = 'normal', scheduledAt }) {
     const c = customer(customerId);
     if (!c || !title) return null;
     const due = dueIso || new Date(Date.now() + 86400000).toISOString();
+    const clampedScheduledAt = Math.max(Number(scheduledAt) || 0, lcScheduledNow(c));
     const t = {
       id: nextId('t'),
       customer: c.id,
@@ -173,7 +192,7 @@
       due,
       priority,
       done: false,
-      scheduledAt,
+      scheduledAt: clampedScheduledAt,
     };
     data.tasks.push(t);
     const next = lcNextTask(c.id);
@@ -186,7 +205,8 @@
   function lcCloseEngagement(c, reason) {
     c.engagement = 'closed';
     c.closedReason = reason;
-    c.closedAt = new Date().toISOString();
+    c.closedAt = new Date(lcScheduledNow(c)).toISOString();
+    delete c.recontactAckAt;
     for (const t of data.tasks) {
       if (t.customer === c.id && !t.done) {
         t.done = true;
@@ -205,6 +225,7 @@
     c.engagement = 'open';
     c.reactivatedCount = (c.reactivatedCount || 0) + 1;
     c.unread = 0;
+    delete c.recontactAckAt;
     lcLog(c.id, 'followup', `重新跟进（第 ${c.reactivatedCount} 次）· 此前结束原因：${c.closedReason || '未记录'}`);
   }
 
@@ -250,7 +271,7 @@
     // The follow-up centre holds what people entered by hand; its menu badge counts overdue, due-today and recontact.
     const late = myTasks().filter(t => !t.done && beforeToday(t.due)).length;
     const dueToday = myTasks().filter(t => !t.done && !beforeToday(t.due) && sameDay(t.due)).length;
-    const recontact = myCustomers().filter(c => lcIsClosed(c) && c.unread > 0).length;
+    const recontact = myCustomers().filter(lcIsRecontact).length;
     const followCount = late + dueToday + recontact;
     const renderItem = (id, label) => {
       const badge = id === 'followups' && followCount && !mobile
@@ -555,7 +576,7 @@
     const allTasks = myTasks().filter(t => inScope(customer(t.customer)));
     const pending = allTasks.filter(t => !t.done);
     const overdue = pending.filter(t => beforeToday(t.due));
-    const today = pending.filter(t => sameDay(t.due));
+    const today = pending.filter(t => !beforeToday(t.due) && sameDay(t.due));
     const done = allTasks.filter(t => t.done);
     const customers = myCustomers().filter(inScope);
     const closedList = customers.filter(lcIsClosed);
@@ -621,7 +642,7 @@
 
     const filterKey = ui.taskFilter || 'pending';
     const list = (filterKey === 'done' ? done : filterKey === 'overdue' ? overdue : filterKey === 'today' ? today : pending)
-      .slice().sort((a, b) => new Date(a.due) - new Date(b.due));
+      .slice().sort((a, b) => lcTaskSortMs(a.due) - lcTaskSortMs(b.due));
     if (focus?.task && !focus.placed) {
       const at = list.findIndex(t => t.id === focus.task);
       if (at >= 0) ui.pages.followups = Math.floor(at / (ui.pageSizes.followups || 10));
@@ -880,7 +901,7 @@
     if (lcState.wakeDismissed) return '';
     const customers = myCustomers();
     const dueNow = customers.filter(lcNeedsFollowupNow).length;
-    const recontact = customers.filter(c => lcIsClosed(c) && c.unread > 0).length;
+    const recontact = customers.filter(lcIsRecontact).length;
     if (!dueNow && !recontact) return '';
     const parts = [];
     if (dueNow) parts.push(`${dueNow} 位客户待跟进`);
@@ -926,7 +947,7 @@
     menu.setAttribute('role', 'menu');
     menu.setAttribute('aria-label', `${c.name}的会话`);
     menu.innerHTML = `<button type="button" class="chat-menu-item" role="menuitem" data-pin-chat="${esc(c.id)}">${icon(c.pinned ? 'PinOff' : 'Pin')}${c.pinned ? '取消置顶' : '置顶'}</button>`
-      + (lcAwaitingReply(c) ? `<button type="button" class="chat-menu-item" role="menuitem" data-ack-chat="${esc(c.id)}">${icon('Check')}标为无需回复</button>` : '');
+      + (lcAwaitingReply(c) || lcIsRecontact(c) ? `<button type="button" class="chat-menu-item" role="menuitem" data-ack-chat="${esc(c.id)}">${icon('Check')}标为无需回复</button>` : '');
     document.body.append(menu);
     paintIcons(menu);
     const box = menu.getBoundingClientRect();
@@ -947,20 +968,24 @@
   function lcAckReply(id) {
     const c = customer(id);
     lcChatMenuClose();
-    if (!c || !myCustomers().includes(c) || !lcAwaitingReply(c)) return;
-    const prevAck = c.ackAt, prevUnread = c.unread;
-    const lastAt = Number((data.messages[c.id] || []).at(-1)?.at || c.lastAt || 0);
-    c.ackAt = Math.max(Date.now(), lastAt);
+    const isRecontact = lcIsRecontact(c);
+    if (!c || !myCustomers().includes(c) || (!lcAwaitingReply(c) && !isRecontact)) return;
+    const prevAck = c.ackAt, prevRecontactAck = c.recontactAckAt, prevUnread = c.unread;
+    const ackTime = lcScheduledNow(c);
+    c.ackAt = ackTime;
+    if (isRecontact) c.recontactAckAt = ackTime;
     c.unread = 0;
     persist();
     render();
-    toast(`已将「${c.name}」移出待我回复（客户下次来信自动恢复）。`, () => {
+    toast(isRecontact ? `已将「${c.name}」的复联标为无需回复（客户下次来信自动恢复）。` : `已将「${c.name}」移出待我回复（客户下次来信自动恢复）。`, () => {
       if (prevAck) c.ackAt = prevAck;
       else delete c.ackAt;
+      if (prevRecontactAck) c.recontactAckAt = prevRecontactAck;
+      else delete c.recontactAckAt;
       c.unread = prevUnread;
       persist();
       render();
-      toast('已撤销，恢复至待我回复。');
+      toast(isRecontact ? '已撤销，恢复复联待处理。' : '已撤销，恢复至待我回复。');
     });
   }
   document.addEventListener('contextmenu', event => {
@@ -1017,7 +1042,7 @@
       ${lcGradeControls(c)}
       <span class="tag-row">${tagsHTML(c, 3)}</span>
       <div class="lc-chat-strip-right">
-        ${lcAwaitingReply(c) ? fidButton('无需回复', 'lcAckReply', 'Check', 'slim lc-ack-btn', fidActionID(c.id) + ' title="标为已处理并移出「待我回复」，客户下次来信自动恢复"') : ''}
+        ${lcAwaitingReply(c) || h.recontact ? fidButton('无需回复', 'lcAckReply', 'Check', 'slim lc-ack-btn', fidActionID(c.id) + ' title="标为已处理并移出提醒，客户下次来信自动恢复"') : ''}
         ${fidButton(h.closed ? '重新跟进' : '安排跟进', 'followup', 'CalendarPlus', h.closed ? 'slim blue' : 'slim tint', fidActionID(c.id) + ` title="${h.closed ? '重新跟进' : '安排跟进'}"`)}
         ${fidButton('设置标签', 'assignTags', 'Tags', 'slim', fidActionID(c.id) + ' title="设置标签"')}
         ${fidButton('移入聊天记录', 'fidArchiveOpen', 'Archive', 'slim', fidActionID(c.id) + ' title="移入聊天记录"')}
@@ -1260,12 +1285,12 @@
     // the to-dos that are left, and the removal is noted in the customer's history.
     lcTaskDelete: id => {
       const t = data.tasks.find(x => x.id === id);
-      if (!t || (!manager() && t.owner !== ui.persona)) return;
+      if (!t) return;
       fidConfirm('删除待办', `删除待办「${t.title}」？删除后不能恢复。`, 'lcTaskDeleteDo', id);
     },
     lcTaskDeleteDo: id => {
       const t = data.tasks.find(x => x.id === id);
-      if (!t || (!manager() && t.owner !== ui.persona)) return;
+      if (!t) return;
       const c = customer(t.customer);
       data.tasks = data.tasks.filter(x => x !== t);
       if (c) {
@@ -1329,7 +1354,7 @@
       const c = customer(btn?.dataset?.customer || ui.customer);
       if (!c || !myCustomers().includes(c)) return;
       const due = lcSnoozeDate(kind);
-      const now = Date.now();
+      const now = lcScheduledNow(c);
       const existing = lcNextTask(c.id);
       if (existing) {
         const prevDue = existing.due, prevScheduled = existing.scheduledAt, prevFollow = c.followup;
@@ -1482,7 +1507,7 @@
       const due = v('due');
       if (!c || !LC_PURE_DATE.test(due)) return error('请选择有效的跟进日期。');
       const title = v('title') || '跟进客户';
-      const now = Date.now();
+      const now = lcScheduledNow(c);
       const existing = lcNextTask(c.id);
       if (existing) {
         existing.due = due;

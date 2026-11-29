@@ -66,6 +66,7 @@
     provisioned: false,
     loading: true,
     failed: false,
+    sharedBusy: false,
     open: null,
     atEnd: true,
     endTop: -1,
@@ -120,11 +121,12 @@
       if (states.includes('online')) return 'online';
       if (states.some(s => s === 'scan' || s === 'starting' || s === 'verifying')) return 'scan';
       if (states.length) return 'reconnect';
+      return 'unlinked';
     }
     return entry.waStatus || 'unlinked';
   }
   const isIdleSite = entry => !entry.disabled && entry.totalCustomers === 0 && effectiveWaStatus(entry) === 'unlinked' && (!entry.workspaceState || entry.workspaceState === 'ready');
-  const isAlertSite = entry => !entry.disabled && (effectiveWaStatus(entry) === 'reconnect' || effectiveWaStatus(entry) === 'scan');
+  const isAlertSite = entry => !entry.disabled && entry.workspaceState !== 'stopped' && (effectiveWaStatus(entry) === 'reconnect' || effectiveWaStatus(entry) === 'scan');
 
   async function load(quiet = false) {
     const seq = ++state.loadSeq;
@@ -150,19 +152,22 @@
       };
     }
     const baseSites = state.failed ? [] : rows(list.body.sites);
-    const enriched = await Promise.all(baseSites.map(async entry => {
-      if (entry.workspaceState && entry.workspaceState !== 'ready') return { ...entry, site: entry.siteId, state: entry.workspaceState, link: null };
-      if (entry.disabled) return { ...entry, site: entry.siteId, state: entry.workspaceState, link: null };
-      const link = await get(at(entry.siteId, '/api/wa/status'));
-      return { ...entry, site: entry.siteId, state: entry.workspaceState, link: link.status === 200 ? link.body : null };
-    }));
-    if (seq !== state.loadSeq) return;
-    state.sites = enriched;
+    state.sites = baseSites.map(entry => ({ ...entry, site: entry.siteId, state: entry.workspaceState, link: null }));
     state.loading = false;
     if (!quiet || !state.open) render();
     const line = $('#master-workspace'), made = line && state.sites.find(entry => entry.siteId === line.dataset.id);
     if (made?.workspaceState) line.textContent = workspaceText(made.workspaceState);
     watch();
+    // Hydrate live OpenWA status asynchronously per ready sub-site so one slow sub-site never blocks first paint.
+    const liveTargets = state.sites.filter(entry => (!entry.workspaceState || entry.workspaceState === 'ready') && !entry.disabled);
+    if (!liveTargets.length) return;
+    await Promise.all(liveTargets.map(async entry => {
+      const link = await get(at(entry.siteId, '/api/wa/status'));
+      if (seq !== state.loadSeq) return;
+      entry.link = link.status === 200 ? link.body : null;
+    }));
+    if (seq !== state.loadSeq) return;
+    if (!state.open && state.tab === 'overview') render();
   }
   function watch() {
     clearTimeout(watch.timer);
@@ -172,6 +177,15 @@
   function siteRowHTML(entry) {
     const who = `<strong>${esc(names(entry))}</strong><small>${esc(entry.employees.map(e => e.username).join('、'))}</small>`;
     const acts = `<div class="fid-master-acts">${entry.employees.map(e => `<span>${entry.employees.length > 1 ? esc(e.username) + (e.disabled ? '（已停用）' : '') + '：' : ''}${accountActs(e)}</span>`).join('')}</div>`;
+    if (entry.workspaceState === 'stopped') {
+      return `<tr>
+        <td class="fid-master-who">${who}</td>
+        <td><span class="fid-master-badge is-muted fid-master-stopped-badge">已停用封存</span></td>
+        <td><strong>${entry.totalCustomers || 0}</strong></td>
+        <td colspan="3" class="fid-master-quiet">工作区已停机封存（历史客户与已缓存媒体完整保留，支持只读查阅）</td>
+        <td><button type="button" class="fid-btn tint slim" data-master="open" data-id="${esc(entry.siteId)}">${icon('MessagesSquare')}查看</button>${acts}</td>
+      </tr>`;
+    }
     if (entry.workspaceState && entry.workspaceState !== 'ready') {
       return `<tr><td class="fid-master-who">${who}</td><td colspan="5" class="fid-master-quiet">${esc(workspaceText(entry.workspaceState))}</td><td>${acts}</td></tr>`;
     }
@@ -255,15 +269,24 @@
     if (!box.open) box.showModal();
   }
   function closeDialog() {
-    if ($('#dialog').open) $('#dialog').close();
+    const dlg = $('#dialog'), toast = $('#toast');
+    if (toast && toast.parentElement === dlg) document.body.append(toast);
+    if (dlg.open) dlg.close();
     $('#dialog-content').innerHTML = '';
   }
   function say(text) {
-    const toast = $('#toast');
+    const toast = $('#toast'), dlg = $('#dialog'), host = dlg?.open ? dlg : document.body;
+    if (toast.parentElement !== host) host.append(toast);
     toast.textContent = text;
     toast.classList.add('show');
     clearTimeout(say.timer);
     say.timer = setTimeout(() => toast.classList.remove('show'), 2800);
+  }
+  function setDialogProblem(text) {
+    const el = $('#dialog .fid-master-problem');
+    if (!el) return say(text);
+    el.textContent = text;
+    el.hidden = !text;
   }
   const askFirst = (title, text, word, action, username, note = '') => showDialog(title, `<p>${esc(text)}</p>${note ? `<p class="fid-master-tip">${esc(note)}</p>` : ''}`, `<button type="button" class="fid-btn" data-master="close">取消</button><button type="button" class="fid-btn blue" data-master="${action}" data-id="${esc(username)}">${word}</button>`);
   const secretHTML = password => `<div class="fid-master-secret"><span>初始临时密码</span><input id="master-secret" readonly value="${esc(password)}" aria-label="初始临时密码"><button type="button" class="fid-btn" data-master="copy">复制</button></div><p class="fid-master-quiet">密码只显示这一次。接手人首次登录时必须修改为自己的密码。</p>`;
@@ -271,12 +294,15 @@
   const SHORT_LEAVE_TIP = '提示：若仅短期请假需由同事临时兼看两个子站，无需过户，请让同事使用浏览器「无痕窗口」或独立浏览器 Profile 登录第二个账号，避免同域名会话 Cookie 互顶。';
 
   function createForm(problem = '', values = {}) {
-    const kind = state.provisioned
+    const isAdmin = state.user?.role === 'admin';
+    const kind = state.provisioned && isAdmin
       ? `<fieldset class="fid-master-kinds"><legend>类型</legend>
           <label><input type="radio" name="role" value="agent" ${values.role === 'supervisor' ? '' : 'checked'}>员工：独立工作区 + WhatsApp 号码</label>
           <label><input type="radio" name="role" value="supervisor" ${values.role === 'supervisor' ? 'checked' : ''}>主管：只读查看全部员工，并可管理账号与公共资产</label>
         </fieldset>`
-      : '<p class="fid-master-kind">类型：主管（只读查看全部员工，并可管理账号与公共资产）</p>';
+      : state.provisioned
+        ? '<p class="fid-master-kind">类型：员工（独立工作区 + WhatsApp 号码）</p><input type="hidden" name="role" value="agent">'
+        : '<p class="fid-master-kind">类型：主管（只读查看全部员工，并可管理账号与公共资产）</p><input type="hidden" name="role" value="supervisor">';
     showDialog('新建账号', `<form id="master-create" class="fid-master-form" novalidate>
         ${kind}
         <label class="field">登录名<input name="username" autocomplete="off" autocapitalize="none" spellcheck="false" value="${esc(values.username)}"></label>
@@ -287,7 +313,7 @@
     $('#master-create [name="username"]').focus();
   }
   async function createAccount(form) {
-    const values = { role: form.elements.role?.value || 'supervisor', username: form.elements.username.value.trim().toLowerCase(), name: form.elements.name.value.trim(), password: form.elements.password.value };
+    const values = { role: form.elements.role?.value || (state.provisioned ? 'agent' : 'supervisor'), username: form.elements.username.value.trim().toLowerCase(), name: form.elements.name.value.trim(), password: form.elements.password.value };
     for (const button of $('#dialog').querySelectorAll('button')) button.disabled = true;
     const answer = await post('/api/auth/users', values);
     if (answer.status !== 200) return createForm(problemText(answer, values.role), values);
@@ -383,20 +409,65 @@
   // ---- team shared public assets (stored in site-master.db via /api/site/shared) ----
   const CURRENCIES = [['USD', '美元'], ['EUR', '欧元'], ['CNY', '人民币'], ['GBP', '英镑'], ['HKD', '港币'], ['AUD', '澳元'], ['CAD', '加元'], ['MXN', '墨西哥比索'], ['BRL', '巴西雷亚尔'], ['AED', '阿联酋迪拉姆']];
   const TAG_COLORS = [['blue', '蓝'], ['purple', '紫'], ['jade', '青'], ['gold', '金'], ['peach', '橙'], ['slate', '灰']];
-  async function saveShared(setObj, okMsg) {
-    const res = await sharedWrite('PUT', { baseVersion: state.shared.version, set: setObj });
-    if (res.status !== 200) {
-      say(problemText(res));
-      await load(true);
-      return false;
+  async function saveShared(setObj, okMsg, { inDialog = false } = {}) {
+    if (state.sharedBusy) return false;
+    state.sharedBusy = true;
+    const buttons = inDialog ? [...$('#dialog').querySelectorAll('button')] : [];
+    for (const button of buttons) button.disabled = true;
+    try {
+      const res = await sharedWrite('PUT', { baseVersion: state.shared.version, set: setObj });
+      if (res.status !== 200) {
+        const msg = problemText(res);
+        if (inDialog) setDialogProblem(msg);
+        else say(msg);
+        await load(true);
+        return false;
+      }
+      state.shared.version = res.body.version;
+      if (Object.hasOwn(setObj, 'sharedPriceList')) state.shared.priceList = setObj.sharedPriceList;
+      if (Object.hasOwn(setObj, 'sharedQuickReplies')) state.shared.quickReplies = setObj.sharedQuickReplies;
+      if (Object.hasOwn(setObj, 'sharedTagGroups')) state.shared.tagGroups = setObj.sharedTagGroups;
+      if (inDialog) closeDialog();
+      say(okMsg);
+      render();
+      return true;
+    } finally {
+      state.sharedBusy = false;
+      for (const button of buttons) if (button.isConnected) button.disabled = false;
     }
-    state.shared.version = res.body.version;
-    if (Object.hasOwn(setObj, 'sharedPriceList')) state.shared.priceList = setObj.sharedPriceList;
-    if (Object.hasOwn(setObj, 'sharedQuickReplies')) state.shared.quickReplies = setObj.sharedQuickReplies;
-    if (Object.hasOwn(setObj, 'sharedTagGroups')) state.shared.tagGroups = setObj.sharedTagGroups;
-    say(okMsg);
-    render();
-    return true;
+  }
+  function sharedPriceExportCsv() {
+    const pl = state.shared.priceList;
+    if (!pl || !Array.isArray(pl.rows) || !pl.rows.length) return;
+    const cols = pl.columns || { code: '简称', name: '', spec: '', prices: [] };
+    const heads = [cols.code || '简称', ...(cols.name ? [cols.name] : []), ...(cols.spec ? [cols.spec] : []), ...(Array.isArray(cols.prices) ? cols.prices : [])];
+    const cell = v => { const s = String(v ?? ''); return /[",\r\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s; };
+    const lines = [heads.map(cell).join(',')];
+    for (const r of pl.rows) {
+      const vals = [r.code, ...(cols.name ? [r.name] : []), ...(cols.spec ? [r.spec] : []), ...(Array.isArray(r.prices) ? r.prices : [])];
+      lines.push(vals.map(cell).join(','));
+    }
+    const blob = new Blob(['\uFEFF' + lines.join('\r\n')], { type: 'text/csv;charset=utf-8' });
+    const url = URL.createObjectURL(blob), a = document.createElement('a');
+    a.href = url;
+    a.download = (String(pl.file || 'team-price-list').replace(/\.[^.]+$/, '') || 'team-price-list') + '.csv';
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(url), 3000);
+  }
+  function sharedPriceImportDialog() {
+    const candidates = state.sites.filter(s => s.priceListSummary && s.priceListSummary.rows > 0);
+    if (!candidates.length) return say('当前没有检测到包含个人价格表的员工子站。');
+    const items = candidates.map(s => {
+      const sum = s.priceListSummary;
+      return `<li class="fid-master-import-row">
+        <div><strong>${esc(names(s))}（${esc(s.siteId)}）</strong><small>${esc(sum.file || '个人价格表')} · ${sum.rows} 行${sum.currency ? ` · ${esc(sum.currency)}` : ''}</small></div>
+        <button type="button" class="fid-btn blue slim" data-master="sharedPriceImportDo" data-id="${esc(s.siteId)}">导入为团队标准表</button>
+      </li>`;
+    }).join('');
+    showDialog('从现有子站导入团队标准价格表', `<p>选择一个员工子站的个人价格表，直接复制为全团只读共享的「团队标准价格表」（不会修改该子站原有数据）。</p>
+      <ul class="fid-master-import-list">${items}</ul>
+      <p class="fid-master-problem" role="alert" hidden></p>`,
+      '<button type="button" class="fid-btn" data-master="close">关闭</button>');
   }
   async function handleSharedPriceFile(file) {
     if (!file || !window.WA_PRICE_FILE) return;
@@ -414,43 +485,51 @@
     showDialog('发布团队标准价格表', `<p>文件：<strong>${esc(state.pendingPrice.file)}</strong>，共 <strong>${parsed.rows.length}</strong> 个产品。</p>
       <label class="field" style="margin:10px 0">统一币种<select id="master-price-currency" class="fid-select"><option value="USD" selected>USD 美元</option><option value="">不显示币种</option>${CURRENCIES.filter(([c]) => c !== 'USD').map(([c, l]) => `<option value="${c}">${c} ${l}</option>`).join('')}</select></label>
       <div class="fid-table-scroll"><table class="fid-table"><thead><tr>${heads.map(h => `<th>${esc(h)}</th>`).join('')}</tr></thead><tbody>${body}</tbody></table></div>
-      <p class="fid-master-quiet" style="margin-top:8px">发布后所有子站在「报价」弹窗中自动同步生效，不覆盖员工个人上传的价格表。</p>`,
+      <p class="fid-master-quiet" style="margin-top:8px">发布后所有子站在「报价」弹窗中自动同步生效，不覆盖员工个人上传的价格表。</p>
+      <p class="fid-master-problem" role="alert" hidden></p>`,
       '<button type="button" class="fid-btn" data-master="close">取消</button><button type="button" class="fid-btn blue" data-master="sharedPriceCommit">确认发布</button>');
   }
-  function sharedQuickForm(id = '') {
+  function sharedQuickForm(id = '', problem = '') {
     const item = state.shared.quickReplies.find(q => q.id === id);
     showDialog(item ? '编辑公共快捷话术' : '新增公共快捷话术', `<form id="master-shared-qr" class="fid-master-form" data-id="${esc(id)}" novalidate>
       <label class="field">标题<input name="title" required maxlength="30" value="${esc(item?.title || '')}" placeholder="例如：确认规格与数量"></label>
       <label class="field">分类<input name="scope" maxlength="16" value="${esc(item?.scope || '常用')}" placeholder="例如：开场 / 报价 / 跟进 / 售后"></label>
       <label class="field">话术内容<textarea name="zh" rows="4" required maxlength="600" placeholder="全团共享话术内容，员工可直接使用或复制为个人话术微调">${esc(item?.zh || '')}</textarea></label>
+      <p class="fid-master-problem" role="alert" ${problem ? '' : 'hidden'}>${esc(problem)}</p>
     </form>`, '<button type="button" class="fid-btn" data-master="close">取消</button><button type="submit" form="master-shared-qr" class="fid-btn blue">保存并同步</button>');
   }
-  function sharedGroupForm(id = '') {
+  function sharedGroupForm(id = '', problem = '') {
     const g = state.shared.tagGroups.find(x => x.id === id);
     showDialog(g ? '编辑标准标签组' : '新增标准标签组', `<form id="master-shared-group" class="fid-master-form" data-id="${esc(id)}" novalidate>
       <label class="field">分组名称<input name="name" required maxlength="20" value="${esc(g?.name || '')}" placeholder="例如：客户意向阶段"></label>
+      <p class="fid-master-problem" role="alert" ${problem ? '' : 'hidden'}>${esc(problem)}</p>
     </form>`, '<button type="button" class="fid-btn" data-master="close">取消</button><button type="submit" form="master-shared-group" class="fid-btn blue">保存</button>');
   }
-  function sharedTagForm(groupId) {
+  function sharedTagForm(groupId, problem = '') {
     const g = state.shared.tagGroups.find(x => x.id === groupId);
     if (!g) return;
     showDialog(`新增标准标签 · ${g.name}`, `<form id="master-shared-tag" class="fid-master-form" data-group="${esc(groupId)}" novalidate>
       <label class="field">标签名称<input name="name" required maxlength="24" placeholder="例如：高意向大客"></label>
       <label class="field">颜色<select name="color" class="fid-select">${TAG_COLORS.map(([v, l]) => `<option value="${v}">${l}</option>`).join('')}</select></label>
+      <p class="fid-master-problem" role="alert" ${problem ? '' : 'hidden'}>${esc(problem)}</p>
     </form>`, '<button type="button" class="fid-btn" data-master="close">取消</button><button type="submit" form="master-shared-tag" class="fid-btn blue">添加</button>');
   }
   function sharedHTML() {
     const pl = state.shared.priceList, qrs = state.shared.quickReplies, groups = state.shared.tagGroups;
+    const plCount = Array.isArray(pl?.rows) ? pl.rows.length : 0;
+    const hasSubsitePrice = state.sites.some(s => s.priceListSummary && s.priceListSummary.rows > 0);
     const priceSection = `<section class="fid-master-card">
       <div class="fid-master-card-head">
         <div><h2>${icon('FileText')}团队标准价格表</h2><p>存储在主站，全团所有子站实时只读同步，零跨库冲突；不覆盖员工个人表。</p></div>
         <div class="fid-master-card-ops">
           <button type="button" class="fid-btn blue slim" data-master="sharedPricePick">${icon('File')}上传 / 替换价格表</button>
           <input type="file" id="master-price-file" accept=".xlsx,.csv,text/csv,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" hidden>
+          ${hasSubsitePrice ? `<button type="button" class="fid-btn tint slim" data-master="sharedPriceImport">${icon('Copy')}从现有子站导入</button>` : ''}
+          ${pl && plCount ? `<button type="button" class="fid-btn slim" data-master="sharedPriceExport">${icon('Download')}导出 CSV</button>` : ''}
           ${pl ? `<button type="button" class="fid-btn slim" data-master="sharedPriceDelete">${icon('Trash2')}彻底删除</button>` : ''}
         </div>
       </div>
-      ${pl ? `<p class="fid-master-quiet">当前生效：<strong>${esc(pl.file || '团队价格表')}</strong> · 共 <strong>${pl.rows?.length || 0}</strong> 个产品${pl.currency ? ` · 币种 ${esc(pl.currency)}` : ''} · 更新于 ${esc(fullDate(pl.at))}</p>` : '<p class="fid-master-quiet">尚未发布团队标准价格表。</p>'}
+      ${pl ? `<p class="fid-master-quiet">当前生效：<strong>${esc(pl.file || '团队价格表')}</strong> · 共 <strong>${plCount}</strong> 个产品${pl.currency ? ` · 币种 ${esc(pl.currency)}` : ''} · 更新于 ${esc(fullDate(pl.at))}</p>` : '<p class="fid-master-quiet">尚未发布团队标准价格表。</p>'}
     </section>`;
     const qrRows = qrs.map(q => `<tr><td><strong>${esc(q.title)}</strong></td><td>${esc(q.scope || '常用')}</td><td style="text-align:left">${esc(q.zh)}</td><td><button type="button" class="link" data-master="sharedQrEdit" data-id="${esc(q.id)}">编辑</button> <button type="button" class="link danger" data-master="sharedQrDelete" data-id="${esc(q.id)}">删除</button></td></tr>`).join('');
     const qrSection = `<section class="fid-master-card">
@@ -479,7 +558,13 @@
   const WORDS = { image: '[图片]', video: '[视频]', audio: '[语音]', voice: '[语音]', document: '[文件]', sticker: '[贴图]', location: '[位置]', contact: '[名片]', poll: '[投票]', call: '[通话]' };
   const STATUS_MAP = { converted: '已成交', abandoned: '弃单', organic: '自然线索' };
   const SHIP_MAP = { pending: '待发货', shipped: '已发货', delivered: '已签收', problem: '异常' };
-  const mediaUrl = (c, m) => (!m.wa || !SHOWN[m.type] || !c.waChat || !c.account ? '' : at(state.open.site, '/api/wa/media?account=' + encodeURIComponent(c.account) + '&chat=' + encodeURIComponent(c.waChat) + '&id=' + encodeURIComponent(m.wa)));
+  const mediaUrl = (c, m) => {
+    if (!m.wa || !SHOWN[m.type] || !c.waChat || !c.account) return '';
+    if (state.open?.direct) {
+      return '/api/auth/sites/media' + '?site=' + encodeURIComponent(state.open.site) + '&account=' + encodeURIComponent(c.account) + '&chat=' + encodeURIComponent(c.waChat) + '&id=' + encodeURIComponent(m.wa);
+    }
+    return at(state.open.site, '/api/wa/media?account=' + encodeURIComponent(c.account) + '&chat=' + encodeURIComponent(c.waChat) + '&id=' + encodeURIComponent(m.wa));
+  };
   function mediaHTML(c, m) {
     const url = esc(mediaUrl(c, m)), shown = SHOWN[m.type];
     if (!url) return '';
@@ -543,6 +628,16 @@
       <span class="fid-master-row-line"><span class="fid-master-preview">${esc(c.preview)}</span>${c.unread > 0 ? `<span class="fid-master-unread">${Number(c.unread)}</span>` : ''}</span></span>
     </button>`).join('');
   }
+  function masterReactionsHTML(m) {
+    if (!m?.reactions || typeof m.reactions !== 'object') return '';
+    const counts = new Map();
+    for (const emoji of Object.values(m.reactions)) {
+      const e = String(emoji || '').trim();
+      if (e) counts.set(e, (counts.get(e) || 0) + 1);
+    }
+    if (!counts.size) return '';
+    return `<div class="message-reactions">${[...counts.entries()].map(([e, n]) => `<span class="message-react-pill"><span>${esc(e)}</span>${n > 1 ? `<small>${n}</small>` : ''}</span>`).join('')}</div>`;
+  }
   function renderMessageBubbles(c, list) {
     let lastDay = '';
     return list.map(m => {
@@ -550,7 +645,7 @@
       lastDay = day;
       const transcript = m.transcript ? `<div class="fid-master-translation fid-master-transcript">${icon('FileText')}<span>转写：</span>${esc(m.transcript)}</div>` : '';
       const translated = m.translated ? `<div class="fid-master-translation">${icon('Languages')}${esc(m.translated)}</div>` : '';
-      return `${separator}<div class="fid-master-msg ${m.side === 'out' ? 'out' : ''}"><div class="fid-master-bubble">${mediaHTML(c, m)}${caption(c, m) ? `<div class="fid-master-text">${esc(caption(c, m))}</div>` : ''}${transcript}${translated}</div><div class="fid-master-meta"><time>${esc(messageTime(m))}</time>${m.side === 'out' ? mark(m) : ''}</div></div>`;
+      return `${separator}<div class="fid-master-msg ${m.side === 'out' ? 'out' : ''}"><div class="fid-master-bubble">${mediaHTML(c, m)}${caption(c, m) ? `<div class="fid-master-text">${esc(caption(c, m))}</div>` : ''}${transcript}${translated}</div>${masterReactionsHTML(m)}<div class="fid-master-meta"><time>${esc(messageTime(m))}</time>${m.side === 'out' ? mark(m) : ''}</div></div>`;
     }).join('');
   }
   function chatHTML() {
@@ -558,7 +653,8 @@
     if (open.filter === 'archives') {
       const r = selectedArchive();
       if (!r) return '<p class="fid-master-note">选择左侧的归档快照只读查看</p>';
-      const fakeCustomer = { account: r.accountId, waChat: '' };
+      const matched = data.customers.find(c => c.id === r.customerId);
+      const fakeCustomer = { account: r.accountId || matched?.account || '', waChat: r.waChat || matched?.waChat || '' };
       const msgs = renderMessageBubbles(fakeCustomer, rows(r.messages));
       return `<div class="fid-master-chat-head"><button type="button" class="fid-btn fid-master-back" data-master="people" aria-label="返回列表">${icon('ArrowLeft')}</button><span class="avatar blue">${icon('Archive')}</span><div><h2>${esc(r.customerName)} · 归档快照</h2><p>${esc([r.customerPhone, r.ownerName, `移入于 ${fullDate(r.movedAt)}`].filter(Boolean).join(' · '))}</p></div></div>
         <dl class="fid-master-facts"><div><dt>移入原因</dt><dd>${esc(r.reason || '—')}</dd></div><div><dt>移入人</dt><dd>${esc(r.movedBy || '—')}（${rows(r.messages).length} 条消息）</dd></div></dl>
@@ -588,9 +684,19 @@
   async function openSite(site, keep = '', filter = 'all') {
     const seq = ++state.openSeq;
     const entry = state.sites.find(e => e.siteId === site || e.site === site);
-    state.open = { site, name: entry ? names(entry) : site, data: null, customer: '', archive: '', filter, query: '', chat: false, failed: false };
+    const directOnly = entry?.workspaceState === 'stopped';
+    state.open = { site, name: entry ? names(entry) : site, direct: directOnly, data: null, customer: '', archive: '', filter, query: '', chat: false, failed: false };
     render();
-    const doc = await get(at(site, '/api/data'));
+    let doc = directOnly
+      ? await get('/api/auth/sites/data' + '?site=' + encodeURIComponent(site))
+      : await get(at(site, '/api/data'));
+    if (!directOnly && [0, 502, 503, 504].includes(doc.status)) {
+      const fallback = await get('/api/auth/sites/data' + '?site=' + encodeURIComponent(site));
+      if (fallback.status === 200) {
+        doc = fallback;
+        if (state.open?.site === site) state.open.direct = true;
+      }
+    }
     if (seq !== state.openSeq || state.open?.site !== site) return;
     if (doc.status !== 200) state.open.failed = true;
     else {
@@ -605,14 +711,14 @@
       };
       state.open.data = data;
       const visible = ordered(data.customers).filter(matches);
-      state.open.customer = visible.some(c => c.id === keep) ? keep : visible[0]?.id || ordered(data.customers)[0]?.id || '';
+      state.open.customer = visible.some(c => c.id === keep) ? keep : visible[0]?.id || '';
       state.open.archive = data.chatArchives[0]?.id || '';
     }
     render();
   }
   function siteHTML() {
     const open = state.open;
-    const bar = `<div class="fid-master-bar"><button type="button" class="fid-btn" data-master="list">${icon('ArrowLeft')}返回员工总览</button><h1>${esc(open.name)} 的工作区</h1><span class="fid-master-readonly">${icon('LockKeyhole')}只读</span><button type="button" class="fid-btn" data-master="reload">${icon('RefreshCw')}刷新</button><p>全程只读：可查看语音转写、客户画像、订单与归档快照，不会触发 AI 或写入员工数据。</p></div>`;
+    const bar = `<div class="fid-master-bar"><button type="button" class="fid-btn" data-master="list">${icon('ArrowLeft')}返回员工总览</button><h1>${esc(open.name)} 的工作区</h1><span class="fid-master-readonly">${icon('LockKeyhole')}${open.direct ? '封存只读' : '只读'}</span><button type="button" class="fid-btn" data-master="reload">${icon('RefreshCw')}刷新</button><p>${open.direct ? '当前子站已停机封存，正在直接读取封存库与本地缓存媒体（全程只读）。' : '全程只读：可查看语音转写、客户画像、订单与归档快照，不会触发 AI 或写入员工数据。'}</p></div>`;
     if (open.failed) return bar + '<p class="fid-master-note">暂时无法读取这位员工的工作区，请稍后点击「刷新」。</p>';
     if (!open.data) return bar + '<p class="fid-master-note">正在读取…</p>';
     const replyN = open.data.customers.filter(c => masterAwaiting(c, open.data)).length;
@@ -641,7 +747,7 @@
       ? siteHTML()
       : state.tab === 'shared'
         ? `<div class="fid-master-bar"><h1>团队公共资产</h1><button type="button" class="fid-btn" data-master="reload">${icon('RefreshCw')}刷新</button><p>维护团队标准价格表、公共快捷话术与统一标准标签组；所有员工子站实时只读拉取合并展示，零写冲突。</p></div>${sharedHTML()}`
-        : `<div class="fid-master-bar"><h1>今日作战总览</h1><button type="button" class="fid-btn blue" data-master="create">${icon('UserRoundPlus')}新建账号</button><button type="button" class="fid-btn" data-master="reload">${icon('RefreshCw')}刷新</button><p>实时汇总各子站号码健康度、超时未回、待办逾期与网页发送占比。异常号码自动标红置顶，点击数字或「查看」可只读穿透巡检。</p></div>${listHTML()}${managersHTML()}`;
+        : `<div class="fid-master-bar"><h1>今日作战总览</h1>${state.provisioned || state.user?.role === 'admin' ? `<button type="button" class="fid-btn blue" data-master="create">${icon('UserRoundPlus')}新建账号</button>` : ''}<button type="button" class="fid-btn" data-master="reload">${icon('RefreshCw')}刷新</button><p>实时汇总各子站号码健康度、超时未回、待办逾期与网页发送占比。异常号码自动标红置顶，点击数字或「查看」可只读穿透巡检。</p></div>${listHTML()}${managersHTML()}`;
     root.innerHTML = `<header class="fid-master-top"><div class="fid-sign-in-brand" translate="no"><span class="brand-symbol" data-icon="MessagesSquare"></span><strong>WA Desk SCRM</strong></div><span class="fid-master-title">主管视图</span>${navTabs}<span class="fid-master-user">已登录：${esc(state.user.name)}（${esc(state.user.username)}）</span><button type="button" class="fid-btn" data-master="leave">${icon('LogOut')}退出登录</button></header>
       <div class="fid-master-body">${mainBody}</div>`;
     paintIcons(root);
@@ -697,23 +803,57 @@
     enable: username => switchAccount(username, true),
     remove: username => removeForm(username),
     sharedPricePick: () => $('#master-price-file')?.click(),
+    sharedPriceImport: () => sharedPriceImportDialog(),
+    sharedPriceImportDo: async site => {
+      if (!site || state.sharedBusy) return;
+      const buttons = [...$('#dialog').querySelectorAll('button')];
+      for (const b of buttons) b.disabled = true;
+      const doc = await get('/api/auth/sites/data' + '?site=' + encodeURIComponent(site) + '&fields=priceList');
+      for (const b of buttons) if (b.isConnected) b.disabled = false;
+      const pl = doc.status === 200 ? doc.body?.data?.priceList : null;
+      if (!pl || !Array.isArray(pl.rows) || !pl.rows.length || !Array.isArray(pl.columns?.prices)) {
+        return setDialogProblem('无法从该子站读取有效的价格表数据，请稍后重试。');
+      }
+      const payload = {
+        file: String(pl.file || `${site}-price-list`).slice(0, 120),
+        at: new Date().toISOString(),
+        by: state.user.username,
+        currency: String(pl.currency || ''),
+        columns: pl.columns,
+        rows: pl.rows,
+      };
+      await saveShared({ sharedPriceList: payload }, `已从 ${site} 导入团队标准价格表（${pl.rows.length} 个产品），全站子站实时生效。`, { inDialog: true });
+    },
+    sharedPriceExport: () => sharedPriceExportCsv(),
     sharedPriceCommit: async () => {
       if (!state.pendingPrice) return;
       const currency = $('#master-price-currency')?.value || '';
       const payload = { file: state.pendingPrice.file, at: new Date().toISOString(), by: state.user.username, currency, columns: state.pendingPrice.columns, rows: state.pendingPrice.rows };
-      closeDialog();
-      state.pendingPrice = null;
-      await saveShared({ sharedPriceList: payload }, '团队标准价格表已发布，全站子站实时生效。');
+      const ok = await saveShared({ sharedPriceList: payload }, '团队标准价格表已发布，全站子站实时生效。', { inDialog: true });
+      if (ok) state.pendingPrice = null;
     },
     sharedPriceDelete: () => askFirst('彻底删除团队价格表', '删除后各子站将不再展示团队标准价格表（员工个人表不受影响）。确认删除？', '确认删除', 'sharedPriceDeleteDo', ''),
     sharedPriceDeleteDo: async () => {
-      closeDialog();
-      const res = await sharedWrite('DELETE', { baseVersion: state.shared.version, field: 'sharedPriceList' });
-      if (res.status !== 200) return say(problemText(res));
-      state.shared.version = res.body.version;
-      state.shared.priceList = null;
-      say('团队标准价格表已彻底删除。');
-      render();
+      if (state.sharedBusy) return;
+      state.sharedBusy = true;
+      const buttons = [...$('#dialog').querySelectorAll('button')];
+      for (const b of buttons) b.disabled = true;
+      try {
+        const res = await sharedWrite('DELETE', { baseVersion: state.shared.version, field: 'sharedPriceList' });
+        if (res.status !== 200) {
+          say(problemText(res));
+          await load(true);
+          return;
+        }
+        closeDialog();
+        state.shared.version = res.body.version;
+        state.shared.priceList = null;
+        say('团队标准价格表已彻底删除。');
+        render();
+      } finally {
+        state.sharedBusy = false;
+        for (const b of buttons) if (b.isConnected) b.disabled = false;
+      }
     },
     sharedQrAdd: () => sharedQuickForm(''),
     sharedQrEdit: id => sharedQuickForm(id),
@@ -760,30 +900,27 @@
       if (form.id === 'master-remove') return removeAccount(form);
       if (form.id === 'master-shared-qr') {
         const id = form.dataset.id, title = form.elements.title.value.trim(), scope = form.elements.scope.value.trim() || '常用', zh = form.elements.zh.value.trim();
-        if (!title || !zh) return say('请填写标题和话术内容。');
+        if (!title || !zh) return setDialogProblem('请填写标题和话术内容。');
         const next = state.shared.quickReplies.slice();
         const idx = id ? next.findIndex(q => q.id === id) : -1;
         if (idx >= 0) next[idx] = { ...next[idx], title: title.slice(0, 30), scope: scope.slice(0, 16), zh: zh.slice(0, 600) };
         else next.unshift({ id: nextPubId('qr_'), title: title.slice(0, 30), scope: scope.slice(0, 16), zh: zh.slice(0, 600) });
-        closeDialog();
-        return saveShared({ sharedQuickReplies: next }, '公共快捷话术已同步全站。');
+        return saveShared({ sharedQuickReplies: next }, '公共快捷话术已同步全站。', { inDialog: true });
       }
       if (form.id === 'master-shared-group') {
         const id = form.dataset.id, name = form.elements.name.value.trim();
-        if (!name) return say('请填写分组名称。');
+        if (!name) return setDialogProblem('请填写分组名称。');
         const next = state.shared.tagGroups.slice();
         const idx = id ? next.findIndex(g => g.id === id) : -1;
         if (idx >= 0) next[idx] = { ...next[idx], name: name.slice(0, 20) };
         else next.push({ id: nextPubId('g_'), name: name.slice(0, 20), tags: [] });
-        closeDialog();
-        return saveShared({ sharedTagGroups: next }, '标准标签分组已同步全站。');
+        return saveShared({ sharedTagGroups: next }, '标准标签分组已同步全站。', { inDialog: true });
       }
       if (form.id === 'master-shared-tag') {
         const gid = form.dataset.group, name = form.elements.name.value.trim(), color = form.elements.color.value || 'blue';
-        if (!name) return say('请填写标签名称。');
+        if (!name) return setDialogProblem('请填写标签名称。');
         const next = state.shared.tagGroups.map(g => g.id === gid ? { ...g, tags: [...rows(g.tags), { id: nextPubId('t_'), name: name.slice(0, 24), color }] } : g);
-        closeDialog();
-        return saveShared({ sharedTagGroups: next }, '标准标签已添加并同步全站。');
+        return saveShared({ sharedTagGroups: next }, '标准标签已添加并同步全站。', { inDialog: true });
       }
     });
     $('#dialog').addEventListener('close', closeDialog);

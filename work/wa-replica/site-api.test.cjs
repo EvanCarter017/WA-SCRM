@@ -383,8 +383,10 @@ test('accounts from the supervisor page: the list; a new supervisor with a tempo
   assert(!list.raw.includes('scrypt') && !/"(password|id|token)[a-z_]*":/i.test(list.raw), 'no password, no hash, no number of a row');
   assert.deepEqual((await call('/api/auth/users', { cookie: joy })).json, list.json, 'an administrator gets the same');
   assert.deepEqual([(await call('/api/auth/users', { cookie: gus })).json, (await call('/api/auth/users')).status], [{ error: 'forbidden' }, 401]);
+  // only an administrator may create a supervisor; a supervisor trying gets 403
+  assert.deepEqual([(await send('/api/auth/users', ivo, { username: 'pia', name: 'Pia P', role: 'supervisor' })).status, (await send('/api/auth/users', ivo, { username: 'pia', name: 'Pia P', role: 'supervisor' })).json], [403, { error: 'forbidden' }]);
   // a new supervisor without a password: a temporary one comes back, once, and has to be changed
-  const made = await send('/api/auth/users', ivo, { username: ' Pia ', name: ' Pia P ', role: 'supervisor' });
+  const made = await send('/api/auth/users', joy, { username: ' Pia ', name: ' Pia P ', role: 'supervisor' });
   assert.deepEqual([made.status, made.json.user, made.json.password.length], [200, { username: 'pia', name: 'Pia P', role: 'supervisor' }, 16]);
   const first = await call('/api/auth/login', { method: 'POST', body: { username: 'pia', password: made.json.password } });
   assert.deepEqual([first.status, first.json.user.mustChangePassword, first.json.user.site, first.json.user.role], [200, true, null, 'supervisor']);
@@ -409,11 +411,11 @@ test('accounts from the supervisor page: the list; a new supervisor with a tempo
     [{ username: ['rita'], name: 'Rita', role: 'supervisor' }, 'invalid-request', 400],
     [{ username: 'rita', name: { a: 1 }, role: 'supervisor' }, 'invalid-request', 400],
   ]) {
-    const answer = await send('/api/auth/users', ivo, body);
+    const answer = await send('/api/auth/users', joy, body);
     assert.deepEqual([answer.status, answer.json], [status, { error }], JSON.stringify(body));
   }
   assert.deepEqual([(await send('/api/auth/users', gus, { username: 'rita', name: 'Rita', role: 'supervisor' })).json, (await call('/api/auth/users', { method: 'POST', body: { username: 'rita', name: 'Rita', role: 'supervisor' } })).status], [{ error: 'forbidden' }, 401]);
-  const crossSite = await call('/api/auth/users', { method: 'POST', cookie: ivo, body: { username: 'rita', name: 'Rita', role: 'supervisor' }, headers: { 'Sec-Fetch-Site': 'cross-site' } });
+  const crossSite = await call('/api/auth/users', { method: 'POST', cookie: joy, body: { username: 'rita', name: 'Rita', role: 'supervisor' }, headers: { 'Sec-Fetch-Site': 'cross-site' } });
   assert.deepEqual([crossSite.status, await count()], [403, before], 'a page of another site makes no account with a supervisor\'s cookie');
   // a new temporary password: the old password and the sessions end
   const reset = await send('/api/auth/users/reset', ivo, { username: ' GUS ' });
@@ -442,7 +444,7 @@ test('accounts from the supervisor page: the list; a new supervisor with a tempo
   assert.equal(site.auth.setRole('quin', 'supervisor').role, 'supervisor');
   // every action is in the log with who did it; no password is
   const lines = logged.filter(line => line.startsWith('site account '));
-  for (const line of ['site account created by=ivo user=pia role=supervisor', 'site account created by=joy user=quin role=supervisor', 'site account reset by=ivo user=gus', 'site account disabled by=ivo user=max', 'site account enabled by=ivo user=max', 'site account disabled by=joy user=quin', 'site account enabled by=joy user=quin']) assert(lines.includes(line), line + '\n' + lines.join('\n'));
+  for (const line of ['site account created by=joy user=pia role=supervisor', 'site account created by=joy user=quin role=supervisor', 'site account reset by=ivo user=gus', 'site account disabled by=ivo user=max', 'site account enabled by=ivo user=max', 'site account disabled by=joy user=quin', 'site account enabled by=joy user=quin']) assert(lines.includes(line), line + '\n' + lines.join('\n'));
   for (const secret of [made.json.password, reset.json.password, 'quin-own-password']) assert(!logged.join('\n').includes(secret), 'a password in the log');
 });
 
@@ -497,9 +499,10 @@ test('employees from the supervisor page, where the platform makes sub-sites: th
     // with a password of their own: it does not come back, and need not be changed
     const own = await send('/api/auth/users', joy, { username: 'mia-2', name: 'Mia', role: 'agent', password: 'mia-own-password' });
     assert.deepEqual([own.status, own.json, (await account('mia-2')).mustChangePassword, (await account('mia-2')).site], [200, { user: { username: 'mia-2', name: 'Mia', role: 'agent' } }, false, 'mia-2']);
-    // a supervisor is made as before, and the provisioner is not asked
+    // a supervisor is made only by an administrator, and the provisioner is not asked
     asked.length = 0;
-    assert.deepEqual([(await send('/api/auth/users', ivo, { username: 'sven', name: 'Sven', role: 'supervisor' })).status, asked, (await account('sven')).site], [200, [], null]);
+    assert.equal((await send('/api/auth/users', ivo, { username: 'sven', name: 'Sven', role: 'supervisor' })).status, 403);
+    assert.deepEqual([(await send('/api/auth/users', joy, { username: 'sven', name: 'Sven', role: 'supervisor' })).status, asked, (await account('sven')).site], [200, [], null]);
     // what would stop the account is found before anything is asked of the provisioner
     const before = await count();
     for (const [body, error, status] of [
@@ -792,6 +795,15 @@ test('the preview server: the page\'s files are kept by the browser and asked fo
       await other.arrayBuffer();
     }
     assert.equal(tags.size, 4, 'each file has a tag of its own');
+    // P3-fix security headers & blocked legacy artifacts
+    const rootRes = await fetch(base + '/');
+    assert.equal(rootRes.headers.get('x-content-type-options'), 'nosniff');
+    assert.equal(rootRes.headers.get('x-frame-options'), 'SAMEORIGIN');
+    assert.equal(rootRes.headers.get('referrer-policy'), 'same-origin');
+    assert.match(rootRes.headers.get('content-security-policy') || '', /default-src 'self'/);
+    for (const blocked of ['/README.md', '/design.html', '/interaction-validation.json']) {
+      assert.equal((await fetch(base + blocked)).status, 404, blocked + ' must return 404');
+    }
   } finally {
     child.kill();
   }
@@ -1087,6 +1099,116 @@ test('P3-a: overview honors tzOffset across UTC/UTC+8 midnight boundary and wa e
     const utcSite = utc.json.sites.find(s => s.siteId === 'night');
     assert.equal(utcSite.overdueTasks, 0);
     assert.equal(utcSite.todayDueTasks, 1);
+  } finally {
+    srv.closeAllConnections();
+    srv.close();
+    masterApi.close();
+  }
+});
+
+test('P3-fix: stopped-site read-only data & cached media, handover of disabled agent, shared schema/ETag, Origin CSRF & sessions index', async () => {
+  const dir = path.join(tmp, 'p3fix-suite');
+  const fixedNow = Date.UTC(2026, 10, 29, 10, 0, 0, 0);
+  const startedSites = [];
+  const workspaces = {
+    list: async () => ({ sites: [{ id: 'arch', state: 'stopped' }, { id: 'mango', state: 'ready' }], room: { max: 8, running: 1, freeMb: 2000, minFreeMb: 400, canStart: true } }),
+    start: async id => { startedSites.push(id); return { id, state: 'starting' }; },
+    stop: async id => ({ id, state: 'stopped' }),
+  };
+  const masterApi = siteApi.create({ dir, siteId: 'master', now: () => fixedNow, workspaces });
+  const srv = http.createServer((req, res) => masterApi.handle(req, res, new URL(req.url, 'http://localhost').pathname));
+  await new Promise(resolve => srv.listen(0, '127.0.0.1', resolve));
+  const base = `http://127.0.0.1:${srv.address().port}`;
+  try {
+    await masterApi.auth.createUser({ username: 'admin1', name: 'Admin', role: 'admin', password: 'AdminPassword123', mustChange: false });
+    await masterApi.auth.createUser({ username: 'sup1', name: 'Sup', role: 'supervisor', password: 'SupPassword123', mustChange: false });
+    await masterApi.auth.createUser({ username: 'arch', name: 'Archived Agent', role: 'agent', site: 'arch', password: 'ArchPassword123', mustChange: false });
+    await masterApi.auth.createUser({ username: 'mango', name: 'Mango Agent', role: 'agent', site: 'mango', password: 'MangoPassword123', mustChange: false });
+    masterApi.auth.setDisabled('arch', true);
+
+    const supCookie = cookieOf(await call('/api/auth/login', { base, method: 'POST', body: { username: 'sup1', password: 'SupPassword123' } }));
+    const mangoCookie = cookieOf(await call('/api/auth/login', { base, method: 'POST', body: { username: 'mango', password: 'MangoPassword123' } }));
+
+    // Verify idx_sessions_user exists in auth.db
+    const adb = new DatabaseSync(path.join(dir, 'auth.db'), { readOnly: true });
+    const sessIdxs = adb.prepare("PRAGMA index_list('sessions')").all().map(r => r.name);
+    adb.close();
+    assert.ok(sessIdxs.includes('idx_sessions_user'), 'auth.db sessions(username) index must exist');
+
+    // Seed stopped site with legacy monolithic messages + priceList + cached media JPEG
+    const archStore = openData(path.join(dir, 'site-arch.db'), { now: () => fixedNow });
+    archStore.write({
+      baseVersion: 0, by: 'arch',
+      set: {
+        accounts: [{ id: 'a1', name: 'Arch WA', state: 'online', linked: true }],
+        customers: [{ id: 'c1', name: 'Old Client', phone: '+12125550101', waChat: '12125550101@c.us', lastAt: fixedNow - 60000 }],
+        messages: { c1: [{ id: 'm1', side: 'in', type: 'image', wa: 'wamid_arch_1', text: '[图片]', at: fixedNow - 60000 }] },
+        priceList: { file: 'arch-prices.csv', currency: 'USD', columns: { code: 'SKU', name: 'Name', spec: '', prices: ['USD'] }, rows: [{ code: 'P1', name: 'Item', spec: '', prices: ['19'] }] },
+      },
+    });
+    archStore.close();
+    const mediaDir = path.join(dir, 'wa-media-arch');
+    fs.mkdirSync(mediaDir, { recursive: true });
+    const mediaKey = crypto.createHash('sha256').update('a1\n12125550101@c.us\nwamid_arch_1').digest('hex');
+    const jpeg = Buffer.concat([Buffer.from([0xff, 0xd8, 0xff, 0xe0]), Buffer.alloc(64, 9)]);
+    fs.writeFileSync(path.join(mediaDir, mediaKey + '.bin'), jpeg);
+    fs.writeFileSync(path.join(mediaDir, mediaKey + '.json'), JSON.stringify({ mime: 'image/jpeg', name: 'sample.jpg', size: jpeg.length }));
+
+    // 1. Overview reads legacy monolithic messages & priceListSummary
+    const ov = await call('/api/auth/sites/overview?tzOffset=-480', { base, cookie: supCookie });
+    assert.equal(ov.status, 200);
+    const archOv = ov.json.sites.find(s => s.siteId === 'arch');
+    assert.equal(archOv.totalCustomers, 1);
+    assert.equal(archOv.todayInMessages, 1);
+    assert.deepEqual(archOv.priceListSummary, { file: 'arch-prices.csv', rows: 1, currency: 'USD' });
+
+    // 2. Direct read-only site data & cached media endpoints
+    assert.equal((await call('/api/auth/sites/data?site=arch', { base, cookie: mangoCookie })).status, 403);
+    assert.equal((await call('/api/auth/sites/data?site=../etc', { base, cookie: supCookie })).status, 400);
+    const directData = await call('/api/auth/sites/data?site=arch', { base, cookie: supCookie });
+    assert.equal(directData.status, 200);
+    assert.equal(directData.json.data.customers[0].name, 'Old Client');
+    assert.equal(directData.json.data.messages.c1.length, 1);
+    const priceOnly = await call('/api/auth/sites/data?site=arch&fields=priceList', { base, cookie: supCookie });
+    assert.equal(priceOnly.status, 200);
+    assert.equal(priceOnly.json.data.priceList.rows.length, 1);
+
+    const mediaForbidden = await fetch(`${base}/api/auth/sites/media?site=arch&account=a1&chat=12125550101%40c.us&id=wamid_arch_1`, { headers: { Cookie: mangoCookie } });
+    assert.equal(mediaForbidden.status, 403);
+    const mediaOk = await fetch(`${base}/api/auth/sites/media?site=arch&account=a1&chat=12125550101%40c.us&id=wamid_arch_1`, { headers: { Cookie: supCookie } });
+    assert.equal(mediaOk.status, 200);
+    assert.equal(mediaOk.headers.get('content-type'), 'image/jpeg');
+    assert.equal(mediaOk.headers.get('content-security-policy'), "sandbox; default-src 'none'");
+    assert.equal(mediaOk.headers.get('x-content-type-options'), 'nosniff');
+    assert.ok(Buffer.from(await mediaOk.arrayBuffer()).equals(jpeg));
+
+    // 3. Shared assets schema validation + ETag/304
+    const badXss = await call('/api/site/shared', { base, method: 'PUT', cookie: supCookie, body: { baseVersion: 0, set: { sharedPriceList: { file: 'x.csv', columns: { code: 'A', prices: ['P'] }, rows: { length: '<img src=x onerror=alert(1)>' } } } } });
+    assert.equal(badXss.status, 400);
+    const badTag = await call('/api/site/shared', { base, method: 'PUT', cookie: supCookie, body: { baseVersion: 0, set: { sharedTagGroups: [{ id: 'not_pub', name: 'Bad', tags: [] }] } } });
+    assert.equal(badTag.status, 400);
+    const goodShared = await call('/api/site/shared', { base, method: 'PUT', cookie: supCookie, body: { baseVersion: 0, set: { sharedQuickReplies: [{ id: 'pub_qr_a', title: 'Hi', scope: '常用', zh: 'Hello' }] } } });
+    assert.equal(goodShared.status, 200);
+    const shared1 = await fetch(`${base}/api/site/shared`, { headers: { Cookie: mangoCookie } });
+    assert.equal(shared1.status, 200);
+    const etag = shared1.headers.get('etag');
+    assert.ok(etag, 'GET /api/site/shared must emit ETag');
+    const shared304 = await fetch(`${base}/api/site/shared`, { headers: { Cookie: mangoCookie, 'If-None-Match': etag } });
+    assert.equal(shared304.status, 304);
+
+    // 4. Handover of disabled agent blocks reserved/colliding usernames and wakes stopped workspace
+    assert.equal((await call('/api/auth/users/handover', { base, method: 'POST', cookie: supCookie, body: { username: 'arch', name: 'Bad', newUsername: 'gateway' } })).status, 400);
+    assert.equal((await call('/api/auth/users/handover', { base, method: 'POST', cookie: supCookie, body: { username: 'arch', name: 'Collision', newUsername: 'mango' } })).status, 409);
+    const ho = await call('/api/auth/users/handover', { base, method: 'POST', cookie: supCookie, body: { username: 'arch', name: 'Reborn Agent', newUsername: 'arch2' } });
+    assert.equal(ho.status, 200);
+    assert.deepEqual(startedSites, ['arch'], 'handing over a disabled agent must start its stopped workspace');
+    assert.equal(masterApi.auth.listUsers().find(u => u.username === 'arch2').disabled, false);
+
+    // 5. Dynamic Origin CSRF check on POST /api/auth/logout
+    const evilLogout = await call('/api/auth/logout', { base, method: 'POST', cookie: mangoCookie, headers: { Origin: 'https://evil.example' }, body: {} });
+    assert.equal(evilLogout.status, 403);
+    const okLogout = await call('/api/auth/logout', { base, method: 'POST', cookie: mangoCookie, headers: { Origin: base }, body: {} });
+    assert.equal(okLogout.status, 200);
   } finally {
     srv.closeAllConnections();
     srv.close();

@@ -30,8 +30,16 @@ const mime = {
   '.woff2': 'font/woff2',
 };
 
+const SEC_HEADERS = {
+  'X-Content-Type-Options': 'nosniff',
+  'X-Frame-Options': 'SAMEORIGIN',
+  'Referrer-Policy': 'same-origin',
+};
+const PAGE_CSP = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' data: blob:; font-src 'self' data:; connect-src 'self'; frame-ancestors 'sameorigin'";
+const BLOCKED_STATIC = /^\/(.*\.md|design\.html|interaction-validation\.json)$/i;
+
 function sendJson(res, status, body) {
-  res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
+  res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store', ...SEC_HEADERS });
   res.end(JSON.stringify(body));
 }
 
@@ -43,6 +51,10 @@ async function serveFile(req, res, pathname) {
   if (pathname === '/favicon.ico') {
     res.writeHead(204);
     return res.end();
+  }
+  if (BLOCKED_STATIC.test(pathname)) {
+    res.writeHead(404, SEC_HEADERS);
+    return res.end('Not found');
   }
   const file = path.resolve(root, '.' + (pathname === '/' ? '/index.html' : pathname));
   if (!file.startsWith(root + path.sep)) {
@@ -67,6 +79,8 @@ async function serveFile(req, res, pathname) {
     // The parts of the emoji font never change under their name (plan 068): the browser keeps them without asking.
     'Cache-Control': pathname.startsWith('/fonts/') && pathname.endsWith('.woff2') ? 'public, max-age=31536000, immutable' : 'no-cache',
     ETag: tag,
+    ...SEC_HEADERS,
+    ...(path.extname(file) === '.html' ? { 'Content-Security-Policy': PAGE_CSP } : {}),
   };
   if (String(req.headers['if-none-match'] || '').split(',').some(asked => asked.trim().replace(/^W\//, '') === tag)) {
     res.writeHead(304, kept);
@@ -133,10 +147,11 @@ function closeResources() {
 function shutdown() {
   if (closing) return;
   closing = true;
-  // Close active long-poll connections after a brief drain so SQLite WAL truncation runs cleanly within docker stop.
-  const drain = setTimeout(() => { server.closeAllConnections?.(); }, 1500);
+  // Release parked /api/wa/events long-poll waiters immediately while letting in-flight sends/saves finish up to 7.5s.
+  try { waLink?.drain?.(); } catch {}
+  const drain = setTimeout(() => { server.closeAllConnections?.(); }, 7500);
   drain.unref();
-  const force = setTimeout(() => { closeResources(); process.exit(0); }, 5000);
+  const force = setTimeout(() => { closeResources(); process.exit(0); }, 9000);
   force.unref();
   server.close(() => {
     clearTimeout(drain);

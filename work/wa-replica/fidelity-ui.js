@@ -15,7 +15,7 @@
   const fidPerms = ['账号列表','WhatsApp API','客户列表','标签管理','跟进记录'];
   const fidMemberRole = m => m?.roleGroup || (m?.role==='manager'?'lead':'agent');
   const fidRole = id => data.roleGroups.find(r=>r.id===id);
-  const fidGroupList = () => [...fidSharedTagGroups(), ...data.tagGroups.filter(g=>g.scope==='team'||g.owner===ui.persona||manager())];
+  const fidGroupList = () => [...fidSharedTagGroups(), ...data.tagGroups];
   const fidBaseTags=tagsHTML;
   tagsHTML=function(c,max=99,remove=false){const allowed=new Set(myTags().map(t=>t.id));return fidBaseTags({...c,tags:c.tags.filter(id=>allowed.has(id))},max,remove);};
   function fidMigrateTags() {

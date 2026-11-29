@@ -5,7 +5,7 @@
   let statsTagId = '';
 
   const chatArchives = () => (data.chatArchives ??= []);
-  const myArchives = () => chatArchives().filter(record => manager() || record.ownerId === ui.persona);
+  const myArchives = () => chatArchives();
 
   function resetRecordFilters() {
     Object.assign(recordView, { recordId: '', listQuery: '', messageQuery: '', limit: 200, step: 'archives' });
@@ -21,9 +21,9 @@
   function archiveConversation(c, reason) {
     const record = {
       id: nextId('ar'),
-      customerId: c.id, customerName: c.name, customerPhone: c.phone, language: c.language,
+      customerId: c.id, customerName: c.name, customerPhone: c.phone, waChat: c.waChat || '', language: c.language,
       accountId: c.account, accountName: account(c.account)?.name || '',
-      ownerId: c.owner, ownerName: member(c.owner)?.name || '',
+      ownerId: ui.persona, ownerName: me()?.name || '',
       movedBy: me()?.name || '', movedAt: new Date().toISOString(), reason,
       messages: conversationMessages(c).map(message => ({ ...message })),
     };

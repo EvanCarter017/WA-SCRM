@@ -97,10 +97,11 @@
     }
     if (loaded.status === 403) return show('无法进入这个子站', '当前账号不属于这个子站，请联系管理员。', null, { leave: true });
     if (loaded.status !== 200) return show('无法读取数据', '请稍后刷新重试。', null, { leave: true });
-    const shared = sharedRes?.status === 200 && sharedRes.body && typeof sharedRes.body === 'object'
+    const sharedOk = sharedRes?.status === 200 && sharedRes.body && typeof sharedRes.body === 'object';
+    const shared = sharedOk
       ? { version: sharedRes.body.version || 0, priceList: sharedRes.body.priceList || null, quickReplies: Array.isArray(sharedRes.body.quickReplies) ? sharedRes.body.quickReplies : [], tagGroups: Array.isArray(sharedRes.body.tagGroups) ? sharedRes.body.tagGroups : [] }
       : { version: 0, priceList: null, quickReplies: [], tagGroups: [] };
-    return start(user, site, loaded.body, shared);
+    return start(user, site, loaded.body, shared, sharedOk);
   }
 
   // One [key, value] per saved part: a whole top-level field, or one entry of a split map / ID-keyed list.
@@ -123,11 +124,14 @@
   // the WhatsApp feed last — a page that is closed halfway reads the feed again from the position that was saved.
   const order = key => (key === 'waCursor' ? 2 : key.includes('/') ? 1 : 0);
 
-  function start(user, site, { version, data }, shared = { version: 0, priceList: null, quickReplies: [], tagGroups: [] }) {
+  function start(user, site, { version, data }, shared = { version: 0, priceList: null, quickReplies: [], tagGroups: [] }, sharedLoaded = true) {
     // What the server holds, as text per key; a save sends what differs from it.
     const synced = new Map(parts(data).map(([key, value]) => [key, JSON.stringify(value)]));
     for (const [field, empty] of Object.entries({ version: 1, members: [], accounts: [], tagGroups: [], tags: [], customers: [], messages: {}, activities: {}, tasks: [], quickReplies: [] })) data[field] ??= empty;
-    if (!data.members.some(member => member.id === user.username)) data.members.push({ id: user.username, name: user.name, initial: [...user.name].at(-1) || '', role: 'agent', team: '', color: 'jade' });
+    const existingMember = data.members.find(member => member.id === user.username);
+    const nextInitial = [...String(user.name || '')].at(-1) || '';
+    if (existingMember) Object.assign(existingMember, { name: user.name, initial: nextInitial });
+    else data.members.push({ id: user.username, name: user.name, initial: nextInitial, role: 'agent', team: '', color: 'jade' });
 
     let timer = 0, saving = false, pending = null, retryBatch = null, failures = 0, stopped = false, blocked = false;
     const note = text => {
@@ -220,6 +224,13 @@
         // Refused as too large (by this server or by a proxy in front of it): pause automatic retries so sign-out never hangs.
         note('修改未能保存：内容超过服务器允许的大小，请联系管理员。');
         tell('refused', 413, answer.error);
+      } else if (answer.status === 400 || answer.status === 403) {
+        retryBatch = null;
+        blocked = true;
+        pending ??= window.WA_SITE.data;
+        failures += 1;
+        note('修改未能保存：当前请求被服务器拒绝，请刷新页面后再试。');
+        tell('refused', answer.status, answer.error);
       } else {
         // The server could not be reached or had trouble: keep the batch (and saveId) and try again, more slowly each time.
         if (answer.status === 0 || answer.status >= 500) retryBatch = batch;
@@ -286,9 +297,9 @@
       check();
     });
     async function signOut() {
-      await flush();
-      await idle();
-      await request('/api/auth/logout', { method: 'POST', body: {} }).catch(() => {});
+      await flush().catch(() => {});
+      await Promise.race([idle(), new Promise(resolve => setTimeout(resolve, 3000))]);
+      await request('/api/auth/logout', { method: 'POST', timeout: 5000, body: {} }).catch(() => {});
       location.reload();
     }
     addEventListener('pagehide', () => { flush({ keepalive: true }); });
@@ -296,17 +307,17 @@
     // halt stops this page with a notice; the app uses it when another page takes over the sub-site. halted tells
     // whether the page was stopped: from then on the app draws nothing behind the notice and reads no more of the
     // WhatsApp feed, since nothing done on a stopped page could be saved (plan 072).
-    let sharedFetchedAt = Date.now(), sharedInflight = null;
+    let sharedFetchedAt = sharedLoaded ? Date.now() : 0, sharedInflight = null;
     async function refreshShared(force = false) {
       if (stopped) return shared;
-      if (!force && Date.now() - sharedFetchedAt < 60000) return shared;
+      if (!force && sharedFetchedAt && Date.now() - sharedFetchedAt < 60000) return shared;
       if (sharedInflight) return sharedInflight;
       sharedInflight = (async () => {
         try {
           const prevVersion = shared.version;
-          const res = await request('/api/site/shared');
-          sharedFetchedAt = Date.now();
+          const res = await request('/api/site/shared', { timeout: SAVE_TIMEOUT });
           if (res.status === 200 && res.body && typeof res.body === 'object') {
+            sharedFetchedAt = Date.now();
             Object.assign(shared, {
               version: res.body.version || 0,
               priceList: res.body.priceList || null,
@@ -314,6 +325,8 @@
               tagGroups: Array.isArray(res.body.tagGroups) ? res.body.tagGroups : [],
             });
             if (shared.version !== prevVersion) window.dispatchEvent(new CustomEvent('wa-shared-updated'));
+          } else if (res.status === 304) {
+            sharedFetchedAt = Date.now();
           }
         } catch {}
         finally { sharedInflight = null; }
