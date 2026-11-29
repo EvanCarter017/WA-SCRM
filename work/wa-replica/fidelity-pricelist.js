@@ -21,7 +21,7 @@
   const priceView = { query: '', quote: '', pending: null, picked: [], source: 'shared', quoteList: null };
   ui.pageSizes.prices ||= 20;
 
-  // Personal list of this sub-site, and read-only team standard list published on master.
+  // Personal override of this sub-site, and universal team price list published on master (personal overrides shared).
   const priceValidList = list => (list && Array.isArray(list.rows) && Array.isArray(list.columns?.prices) ? list : null);
   function priceList() {
     return priceValidList(data.priceList);
@@ -29,11 +29,14 @@
   function sharedPriceList() {
     return priceValidList(window.WA_SITE?.shared?.priceList);
   }
+  function effectivePriceList() {
+    return priceList() || sharedPriceList() || null;
+  }
   function activeQuoteList() {
     const shared = sharedPriceList(), mine = priceList();
-    if (priceView.source === 'shared' && shared) return shared;
     if (priceView.source === 'personal' && mine) return mine;
-    return shared || mine || null;
+    if (priceView.source === 'shared' && shared) return shared;
+    return mine || shared || null;
   }
   // Snapshot of the list currently displayed in an open quote dialog so background refreshes never shift row indexes.
   function priceQuoteList() {
@@ -127,31 +130,35 @@
 
   // ---- page: #prices (价格表) ----
   function priceTableHTML() {
-    const list = priceList();
+    const list = effectivePriceList();
     const found = priceMatches(priceView.query, list);
     const heads = ['序号', ...(list ? priceHeads(list) : ['简称', '名称', '规格', '价格'])].map(esc);
     const rows = paged(found, 'prices').map((entry, i) => `<tr><td>${rowNumber('prices', i)}</td>${priceCells(list, entry).map(cell => `<td>${esc(cell || '—')}</td>`).join('')}</tr>`).join('');
-    return fidTable('price-table', heads, rows, list ? '没有匹配的产品' : '还没有价格表。请上传 Excel（.xlsx）或 CSV 文件。', true, 'FileText') + fidPager(found.length, 'prices', [20, 50, 100]);
+    return fidTable('price-table', heads, rows, list ? '没有匹配的产品' : '还没有价格表。请在主管主站上传全站通用价格表，或在此上传本子站专属价格表。', true, 'FileText') + fidPager(found.length, 'prices', [20, 50, 100]);
   }
   function renderPriceList() {
-    const list = priceList(), shared = sharedPriceList();
-    const sharedNote = shared
-      ? `<div class="price-shared-banner"><strong>团队标准价格表已启用</strong><span>${esc(shared.file || '团队价格表')} · 共 ${shared.rows.length} 个产品${shared.currency ? `（${esc(priceCurrencyLabel(shared.currency))}）` : ''}。聊天报价时默认使用团队标准表；你也可以在下方上传本子站个人表按需切换。</span></div>`
-      : '';
+    const list = priceList(), shared = sharedPriceList(), active = effectivePriceList();
+    const sharedNote = list && shared
+      ? `<div class="price-shared-banner is-override"><strong>本子站已使用个人价格表覆盖全站通用表</strong><span>当前聊天自动识别产品价格与「报价」默认按本子站个人表生效（共 ${list.rows.length} 项）；彻底删除个人表后将自动恢复全站通用表（${esc(shared.file || '全站通用价格表')} · ${shared.rows.length} 项）。</span></div>`
+      : shared
+        ? `<div class="price-shared-banner"><strong>当前使用全站通用价格表</strong><span>${esc(shared.file || '全站通用价格表')} · 共 ${shared.rows.length} 个产品${shared.currency ? `（${esc(priceCurrencyLabel(shared.currency))}）` : ''}。全站所有子站自动生效；如需单独调整本子站报价，可在下方上传个人表进行覆盖。</span></div>`
+        : '';
     const about = list
-      ? `个人价格表：${list.file || '未命名文件'}，共 ${list.rows.length} 个产品${list.currency === undefined ? '' : list.currency ? `，售价币种 ${priceCurrencyLabel(list.currency)}` : '，售价不显示币种'}，${fidDate(list.at)} 由 ${member(list.by)?.name || list.by || '—'} 上传`
-      : '尚未上传个人价格表';
+      ? `本子站覆盖表：${list.file || '未命名文件'}，共 ${list.rows.length} 个产品${list.currency === undefined ? '' : list.currency ? `，售价币种 ${priceCurrencyLabel(list.currency)}` : '，售价不显示币种'}，${fidDate(list.at)} 由 ${member(list.by)?.name || list.by || '—'} 上传`
+      : shared
+        ? `当前生效：全站通用表（${shared.rows.length} 个产品，未设置本子站覆盖）`
+        : '尚未上传价格表';
     return `<section class="fid-page"><div class="fid-panel price-panel">
-      ${fidHead('价格表', '上传一份 Excel（.xlsx）或 CSV 文件作为价格表。在聊天界面点击消息框旁的「报价」，即可查找产品并把价格放入消息框；消息仍由你确认后发送。')}
+      ${fidHead('价格表', '全站通用价格表由主站统一维护并自动覆盖全站子站；如需为本子站单独调整价格，可上传一份 Excel（.xlsx）或 CSV 文件进行覆盖。')}
       ${sharedNote}
       <div class="fid-actions price-toolbar">
-        ${fidButton('上传价格表', 'priceUpload', 'File', 'blue')}
+        ${fidButton(shared && !list ? '上传覆盖价格表' : '上传价格表', 'priceUpload', 'File', 'blue')}
         <input type="file" id="price-file" accept=".xlsx,.csv,text/csv,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" hidden>
-        <input type="search" class="fid-input" id="price-search" aria-label="搜索价格表" placeholder="搜索简称 / 名称 / 规格" value="${esc(priceView.query)}" ${list ? '' : 'disabled'}>
+        <input type="search" class="fid-input" id="price-search" aria-label="搜索价格表" placeholder="搜索简称 / 名称 / 规格" value="${esc(priceView.query)}" ${active ? '' : 'disabled'}>
         ${list ? fidButton('彻底删除价格表', 'priceClear', 'Trash2') : ''}
         <span class="fid-small-note" id="price-about">${esc(about)}</span>
       </div>
-      <p class="price-note">文件要求：一张表，第一行为表头；内容为数字的列会被识别为价格（可以有多列），其余各列从左到右依次为产品简称、名称、规格。新上传的文件会替换当前个人价格表。</p>
+      <p class="price-note">文件要求：一张表，第一行为表头；内容为数字的列会被识别为价格（可以有多列），其余各列从左到右依次为产品简称、名称、规格。上传个人表会覆盖当前子站报价，删除个人表后自动恢复全站通用表。</p>
       <div class="fid-table-card" id="price-table-card">${priceTableHTML()}</div>
     </div></section>`;
   }
@@ -190,16 +197,12 @@
   function priceQuoteButton() {
     return `<button type="button" class="price-quote-button" data-action="priceQuote" aria-label="报价" title="从价格表选择产品，把价格放入消息框">${icon('ListOrdered')}<span>报价</span></button>`;
   }
+  // Sub-site personal price list overrides the universal team price list when uploaded.
   function priceMatchSources() {
-    const shared = sharedPriceList(), mine = priceList();
-    if (!shared && !mine) return [];
-    const preferred = priceView.source === 'personal' && mine ? 'personal' : (shared ? 'shared' : 'personal');
-    const out = [];
-    if (preferred === 'shared' && shared) out.push({ src: 'shared', list: shared });
-    if (preferred === 'personal' && mine) out.push({ src: 'personal', list: mine });
-    if (shared && preferred !== 'shared') out.push({ src: 'shared', list: shared });
-    if (mine && preferred !== 'personal') out.push({ src: 'personal', list: mine });
-    return out;
+    const mine = priceList(), shared = sharedPriceList();
+    if (mine) return [{ src: 'personal', list: mine }];
+    if (shared) return [{ src: 'shared', list: shared }];
+    return [];
   }
   function priceMatchDollar(list, at, value) {
     const shown = priceShown(list, at, value);
@@ -265,16 +268,16 @@
     if (count) count.textContent = `已选 ${priceView.picked.length} 项`;
     if (button) button.disabled = !priceView.picked.length;
   }
-  // Segmented tabs when both team standard list and personal list exist; switching clears picks to prevent cross-table mixing.
+  // Segmented tabs when both personal override and universal list exist; personal override takes default priority.
   function priceQuoteShow() {
     const shared = sharedPriceList(), mine = priceList(), active = priceQuoteList();
-    const isShared = priceView.source === 'shared' && Boolean(shared);
+    const isPersonal = priceView.source === 'personal' && Boolean(mine);
     const switcher = shared && mine
       ? `<div class="price-source-tabs" role="tablist" aria-label="价格表来源">
-          <button type="button" role="tab" class="price-source-tab${isShared ? ' active' : ''}" data-action="priceSource" data-id="shared" aria-selected="${isShared}">团队标准表 (${shared.rows.length})</button>
-          <button type="button" role="tab" class="price-source-tab${!isShared ? ' active' : ''}" data-action="priceSource" data-id="personal" aria-selected="${!isShared}">我的个人表 (${mine.rows.length})</button>
+          <button type="button" role="tab" class="price-source-tab${isPersonal ? ' active' : ''}" data-action="priceSource" data-id="personal" aria-selected="${isPersonal}">本子站覆盖表 (${mine.rows.length})</button>
+          <button type="button" role="tab" class="price-source-tab${!isPersonal ? ' active' : ''}" data-action="priceSource" data-id="shared" aria-selected="${!isPersonal}">全站通用表 (${shared.rows.length})</button>
         </div>`
-      : shared ? `<p class="price-source-tag"><span class="fid-shared-badge">团队标准表</span> ${esc(shared.file || '')}（共 ${shared.rows.length} 个产品）</p>` : '';
+      : shared ? `<p class="price-source-tag"><span class="fid-shared-badge">全站通用表</span> ${esc(shared.file || '')}（共 ${shared.rows.length} 个产品）</p>` : '';
     fidDialog('报价', `<div class="modal-body price-quote">
       ${switcher}
       <input type="search" class="fid-input" id="price-quote-search" aria-label="查找产品" placeholder="输入产品简称或名称查找" value="${esc(priceView.quote)}" ${active ? '' : 'disabled'}>
@@ -285,7 +288,7 @@
   }
   function priceQuoteOpen() {
     if (!selectedCustomer() || !$('#composer-text')) return;
-    Object.assign(priceView, { quote: '', picked: [], source: sharedPriceList() ? 'shared' : 'personal' });
+    Object.assign(priceView, { quote: '', picked: [], source: priceList() ? 'personal' : 'shared' });
     priceView.quoteList = activeQuoteList();
     priceQuoteShow();
     const before = window.WA_SITE?.shared?.version ?? -1;
@@ -293,7 +296,7 @@
       if ((window.WA_SITE?.shared?.version ?? -1) === before) return;
       if (!$('#dialog')?.open || !$('#price-quote-rows') || priceView.picked.length > 0) return;
       if (priceView.source === 'personal' && priceList()) return;
-      const keepSource = sharedPriceList() ? 'shared' : 'personal';
+      const keepSource = priceList() ? 'personal' : 'shared';
       Object.assign(priceView, { picked: [], source: keepSource });
       priceView.quoteList = activeQuoteList();
       priceQuoteShow();
@@ -303,7 +306,7 @@
     if ($('#dialog')?.open) return;
     if (ui.view === 'inbox') {
       if (!$('#ai-slash-menu')) openwaRefresh();
-    } else if (['prices', 'tags', 'customers', 'followups', 'tag-stats'].includes(ui.view)) {
+    } else if (['prices', 'ai', 'tags', 'customers', 'followups', 'tag-stats'].includes(ui.view)) {
       render();
     }
   });

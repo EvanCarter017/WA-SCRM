@@ -99,8 +99,15 @@
     if (loaded.status !== 200) return show('无法读取数据', '请稍后刷新重试。', null, { leave: true });
     const sharedOk = sharedRes?.status === 200 && sharedRes.body && typeof sharedRes.body === 'object';
     const shared = sharedOk
-      ? { version: sharedRes.body.version || 0, priceList: sharedRes.body.priceList || null, quickReplies: Array.isArray(sharedRes.body.quickReplies) ? sharedRes.body.quickReplies : [], tagGroups: Array.isArray(sharedRes.body.tagGroups) ? sharedRes.body.tagGroups : [] }
-      : { version: 0, priceList: null, quickReplies: [], tagGroups: [] };
+      ? {
+          version: sharedRes.body.version || 0,
+          priceList: sharedRes.body.priceList || null,
+          quickReplies: Array.isArray(sharedRes.body.quickReplies) ? sharedRes.body.quickReplies : [],
+          tagGroups: Array.isArray(sharedRes.body.tagGroups) ? sharedRes.body.tagGroups : [],
+          personas: Array.isArray(sharedRes.body.personas) ? sharedRes.body.personas : [],
+          defaultPersona: typeof sharedRes.body.defaultPersona === 'string' ? sharedRes.body.defaultPersona : '',
+        }
+      : { version: 0, priceList: null, quickReplies: [], tagGroups: [], personas: [], defaultPersona: '' };
     return start(user, site, loaded.body, shared, sharedOk);
   }
 
@@ -124,7 +131,7 @@
   // the WhatsApp feed last — a page that is closed halfway reads the feed again from the position that was saved.
   const order = key => (key === 'waCursor' ? 2 : key.includes('/') ? 1 : 0);
 
-  function start(user, site, { version, data }, shared = { version: 0, priceList: null, quickReplies: [], tagGroups: [] }, sharedLoaded = true) {
+  function start(user, site, { version, data }, shared = { version: 0, priceList: null, quickReplies: [], tagGroups: [], personas: [], defaultPersona: '' }, sharedLoaded = true) {
     // What the server holds, as text per key; a save sends what differs from it.
     const synced = new Map(parts(data).map(([key, value]) => [key, JSON.stringify(value)]));
     for (const [field, empty] of Object.entries({ version: 1, members: [], accounts: [], tagGroups: [], tags: [], customers: [], messages: {}, activities: {}, tasks: [], quickReplies: [] })) data[field] ??= empty;
@@ -323,6 +330,8 @@
               priceList: res.body.priceList || null,
               quickReplies: Array.isArray(res.body.quickReplies) ? res.body.quickReplies : [],
               tagGroups: Array.isArray(res.body.tagGroups) ? res.body.tagGroups : [],
+              personas: Array.isArray(res.body.personas) ? res.body.personas : [],
+              defaultPersona: typeof res.body.defaultPersona === 'string' ? res.body.defaultPersona : '',
             });
             if (shared.version !== prevVersion) window.dispatchEvent(new CustomEvent('wa-shared-updated'));
           } else if (res.status === 304) {

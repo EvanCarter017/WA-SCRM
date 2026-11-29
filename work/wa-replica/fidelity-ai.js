@@ -610,10 +610,27 @@
   // rewrite), idempotent direct send (sticky requestId), explicit cancel, and auto-cancel on the next active send.
   const aiCandidates = new Map();
   let aiCandidateSeq = 0;
+  function aiSharedPersonas() {
+    const raw = Array.isArray(window.WA_SITE?.shared?.personas) ? window.WA_SITE.shared.personas : [];
+    const list = raw.filter(p => p && typeof p === 'object' && p.id && p.name && p.text);
+    const def = typeof window.WA_SITE?.shared?.defaultPersona === 'string' ? window.WA_SITE.shared.defaultPersona : '';
+    return { list, defaultId: list.some(p => p.id === def) ? def : (list[0]?.id || '') };
+  }
+  // Universal team personas apply to every sub-site by default; adding sub-site personas overrides them.
+  function aiEffectivePersonas(settings = aiSettings()) {
+    const shared = aiSharedPersonas();
+    if (settings.personas.length > 0) {
+      return { source: 'personal', list: settings.personas, defaultId: settings.defaultPersona, sharedCount: shared.list.length };
+    }
+    if (shared.list.length > 0) {
+      return { source: 'shared', list: shared.list, defaultId: shared.defaultId, sharedCount: shared.list.length };
+    }
+    return { source: 'none', list: [], defaultId: '', sharedCount: 0 };
+  }
   function aiChatPersona(c) {
-    const settings = aiSettings();
+    const effective = aiEffectivePersonas();
     if (c.aiPersona === 'none') return null;
-    return settings.personas.find(persona => persona.id === c.aiPersona) || settings.personas.find(persona => persona.id === settings.defaultPersona) || null;
+    return effective.list.find(persona => persona.id === c.aiPersona) || effective.list.find(persona => persona.id === effective.defaultId) || null;
   }
   function aiRewriteContext(c) {
     return conversationMessages(c)
@@ -663,15 +680,18 @@
     if (aiRuntime.provider !== 'server') return toast('没有可用的 AI 服务，无法改写。');
     if (!aiCustomerLanguage(c)) return toast('当前会话已设为发原文，请先在上方选择目标语言。');
     if (aiCandidates.get(c.id)?.sending) return toast('候选回复正在发送，请稍候。');
-    const settings = aiSettings(), chosen = aiChatPersona(c)?.id || 'none';
-    const personas = settings.personas.map(persona => option(persona.id, persona.id === settings.defaultPersona ? `${persona.name}（默认）` : persona.name, chosen)).join('');
+    const effective = aiEffectivePersonas(), chosen = aiChatPersona(c)?.id || 'none';
+    const personas = effective.list.map(persona => option(persona.id, persona.id === effective.defaultId ? `${persona.name}（默认）` : persona.name, chosen)).join('');
     const chips = AI_REWRITE_CHIPS.map(([label, prompt]) => `<button type="button" class="ai-rewrite-chip" data-ai-rewrite-chip="${esc(prompt)}">${esc(label)}</button>`).join('');
     const prevBatch = aiCandidates.get(c.id);
     const intro = text
       ? `将基于输入框内容生成 3 条${aiCustomerLanguage(c)}候选草稿气泡显示在聊天区底部，附中文意思，选定后可修改或直接发送。`
       : `输入框为空：将结合最近聊天记录生成 3 条${aiCustomerLanguage(c)}候选回复气泡显示在聊天区底部，选定后可修改或直接发送。`;
+    const personaHelp = effective.list.length
+      ? `${effective.source === 'shared' ? '当前使用全站通用人设；' : '当前使用本子站覆盖人设；'}按所选人设的身份和口吻来写，这个会话会记住你的选择。`
+      : '还没有人设，可在主管主站设置全站通用人设，或在「AI 能力」页面添加。';
     fidForm('改写回复', 'ai-rewrite', `<input type="hidden" name="customer" value="${esc(c.id)}">
-      ${fidFormRow('人设', `<select class="fid-select" id="ai-rewrite-persona" name="persona" style="width:100%">${personas}${option('none', '不使用人设', chosen)}</select><span class="fid-field-help">${settings.personas.length ? '按所选人设的身份和口吻来写；这个会话会记住你的选择。' : '还没有人设，可在「AI 能力」页面添加。'}</span>`, 'ai-rewrite-persona')}
+      ${fidFormRow('人设', `<select class="fid-select" id="ai-rewrite-persona" name="persona" style="width:100%">${personas}${option('none', '不使用人设', chosen)}</select><span class="fid-field-help">${personaHelp}</span>`, 'ai-rewrite-persona')}
       ${fidFormRow('改写要求', `<div class="ai-rewrite-chips" role="group" aria-label="快捷改写指令">${chips}</div><input class="fid-input" style="width:100%" id="ai-rewrite-instruction" name="instruction" maxlength="${AI_INSTRUCTION_MAX}" value="${esc(prevBatch?.instruction || '')}" placeholder="点选上方常用指令，或自行输入：例如更热情一点、更简短">`, 'ai-rewrite-instruction', true)}
       <p class="fid-field-help">${esc(intro)}</p>`, '生成候选');
   }
@@ -679,7 +699,7 @@
     const c = customer(v('customer')), instruction = v('instruction').replace(/\s+/g, ' ');
     if (!c) return;
     if (!instruction) return error('请填写改写要求，例如：更热情一点。');
-    const persona = aiSettings().personas.find(item => item.id === v('persona')) || null;
+    const persona = aiEffectivePersonas().list.find(item => item.id === v('persona')) || null;
     if ((persona?.id || 'none') !== (aiChatPersona(c)?.id || 'none')) {
       c.aiPersona = persona?.id || 'none';
       persist();
@@ -908,7 +928,7 @@
     if (!how) { $('#ai-ghost-edit-how')?.focus(); return; }
     const text = String(opt.text || '').trim();
     if (!text) return toast('当前候选内容为空，无法让 AI 修改。');
-    const persona = aiSettings().personas.find(item => item.id === batch.personaId) || null;
+    const persona = aiEffectivePersonas().list.find(item => item.id === batch.personaId) || null;
     const seq = batch.seq;
     batch.editPending = true;
     batch.editError = '';
@@ -984,7 +1004,7 @@
   function aiGhostRegenerate(c) {
     const batch = c && aiCandidates.get(c.id);
     if (!batch || batch.sending || batch.editPending) return;
-    const persona = aiSettings().personas.find(item => item.id === batch.personaId) || null;
+    const persona = aiEffectivePersonas().list.find(item => item.id === batch.personaId) || null;
     aiGenerateCandidates(c, { text: batch.sourceText, instruction: batch.instruction, persona });
   }
 
@@ -1008,6 +1028,15 @@
   // persona becomes the default; when the default is deleted the first of the others takes its place, and a chat
   // that had chosen a deleted persona writes as the default.
   function aiPersonaRows(settings) {
+    const effective = aiEffectivePersonas(settings);
+    if (effective.source === 'shared') {
+      return effective.list.map(persona => `<tr>
+        <td><strong>${esc(persona.name)}</strong> <span class="fid-shared-badge">全站通用</span></td>
+        <td><span class="fid-ai-persona-text">${esc(persona.text.replace(/\s+/g, ' ').slice(0, 120))}</span></td>
+        <td>${persona.id === effective.defaultId ? '<span class="lc-pill ok">默认</span>' : '<span class="fid-small-note">—</span>'}</td>
+        <td>${fidButton('复制为覆盖', 'aiPersonaCopyShared', 'Copy', 'slim', fidActionID(persona.id))}</td>
+      </tr>`).join('');
+    }
     return settings.personas.map(persona => `<tr>
         <td><strong>${esc(persona.name)}</strong></td>
         <td><span class="fid-ai-persona-text">${esc(persona.text.replace(/\s+/g, ' ').slice(0, 120))}</span></td>
@@ -1041,6 +1070,32 @@
   Object.assign(fidActions, {
     aiPersonaAdd: () => aiPersonaEdit(''),
     aiPersonaEdit,
+    aiPersonaCopyShared: id => {
+      const settings = aiSettings(), shared = aiSharedPersonas().list.find(item => item.id === id);
+      if (!shared) return;
+      if (settings.personas.length >= AI_PERSONAS_MAX) return toast(`最多可以建 ${AI_PERSONAS_MAX} 个人设。`);
+      const copy = { id: nextId('persona'), name: shared.name.slice(0, AI_PERSONA_NAME_MAX), text: shared.text.slice(0, AI_PERSONA_MAX) };
+      settings.personas.push(copy);
+      if (!settings.defaultPersona) settings.defaultPersona = copy.id;
+      persist();
+      render();
+      aiPersonaEdit(copy.id);
+      toast(`已复制「${shared.name}」为本子站覆盖人设，可按需修改。`);
+    },
+    aiPersonaResetShared: () => {
+      const shared = aiSharedPersonas();
+      if (!aiSettings().personas.length || !shared.list.length) return;
+      fidConfirm('恢复使用全站通用人设', `将清空本子站自定义的 ${aiSettings().personas.length} 个人设，并自动恢复使用全站通用人设（共 ${shared.list.length} 个）。确认恢复？`, 'aiPersonaResetSharedDo', '', 'danger');
+    },
+    aiPersonaResetSharedDo: () => {
+      const settings = aiSettings();
+      close();
+      settings.personas = [];
+      settings.defaultPersona = '';
+      persist();
+      render();
+      toast('已清空本子站覆盖，恢复使用全站通用人设。');
+    },
     aiPersonaDefault: id => {
       const settings = aiSettings(), persona = settings.personas.find(item => item.id === id);
       if (!persona) return;
@@ -1061,7 +1116,7 @@
       if (settings.defaultPersona === persona.id) settings.defaultPersona = settings.personas[0]?.id || '';
       persist();
       render();
-      toast(`人设「${persona.name}」已删除。`);
+      toast(`人设「${persona.name}」已删除${!settings.personas.length && aiSharedPersonas().list.length ? '，已自动恢复全站通用人设' : ''}。`);
     },
   });
 
@@ -1099,9 +1154,19 @@
       <div class="fid-ai-provider fid-ai-business"><strong>业务说明</strong><textarea class="fid-input" data-ai-setting="business" aria-label="业务说明" maxlength="${AI_BUSINESS_MAX}" rows="2" placeholder="选填，例如：我们向美国和波多黎各的小型餐饮企业销售厨房设备。">${esc(settings.business)}</textarea><span>选填。翻译回复时一并提供给模型，让用词贴合你的业务；同时提供的还有该会话最近 6 条消息。</span></div>
       <div class="fid-ai-provider"><strong>发送保护</strong><label class="fid-ai-switch"><input type="checkbox" role="switch" data-ai-setting="sendGuard" ${settings.sendGuard ? 'checked' : ''} aria-label="发送保护">${settings.sendGuard ? '已开启' : '已关闭'}</label><span>开启后，不是客户语言的回复不会直接发出：第一次按 Enter 先翻译，确认译文后再按一次发送。也可在输入框旁切换。</span></div>
       <h2>人设</h2>
-      <p class="fid-field-help">点击消息框上方的「改写」，AI 以所选人设的身份和口吻在聊天区生成 3 条候选草稿气泡。可以建多个人设，改写时为会话选择；没有选择过的会话使用默认人设。翻译回复不使用人设。</p>
-      ${fidTable('fid-ai-personas', ['名称', '内容', '默认', '操作'], aiPersonaRows(settings), '还没有人设。点击「添加人设」，按模板写下你是谁、提供什么、怎样沟通。')}
-      <div class="fid-actions">${fidButton('添加人设', 'aiPersonaAdd', 'Plus', 'tint', settings.personas.length >= AI_PERSONAS_MAX ? 'disabled' : '')}</div>
+      ${(() => {
+        const eff = aiEffectivePersonas(settings);
+        if (eff.source === 'shared') {
+          return `<div class="price-shared-banner"><strong>当前使用全站通用人设</strong><span>由主站统一维护（共 ${eff.list.length} 个），全站所有子站自动生效；如需在本子站单独微调，可点击右侧「复制为覆盖」或下方「添加本子站覆盖人设」。</span></div>`;
+        }
+        if (eff.source === 'personal' && eff.sharedCount > 0) {
+          return `<div class="price-shared-banner is-override"><strong>本子站已使用自定义人设覆盖全站通用人设</strong><span>当前「改写」按下方本子站人设生效（共 ${eff.list.length} 个）；清空全部个人人设后将自动恢复全站通用人设（共 ${eff.sharedCount} 个）。</span></div>`;
+        }
+        return '';
+      })()}
+      <p class="fid-field-help">点击消息框上方的「改写」，AI 以所选人设的身份和口吻在聊天区生成 3 条候选草稿气泡。全站通用人设默认对所有子站生效，子站也可自建人设进行覆盖。翻译回复不使用人设。</p>
+      ${fidTable('fid-ai-personas', ['名称', '内容', '默认', '操作'], aiPersonaRows(settings), '还没有人设。可在主管主站设置全站通用人设，或点击「添加人设」创建本子站专属人设。')}
+      <div class="fid-actions">${fidButton(aiEffectivePersonas(settings).source === 'shared' ? '添加本子站覆盖人设' : '添加人设', 'aiPersonaAdd', 'Plus', 'tint', settings.personas.length >= AI_PERSONAS_MAX ? 'disabled' : '')}${settings.personas.length > 0 && aiSharedPersonas().list.length > 0 ? fidButton('恢复全站通用人设', 'aiPersonaResetShared', 'RotateCcw') : ''}</div>
       <h2>能力清单</h2>
       ${fidTable('fid-ai-capabilities', ['能力', '说明', '状态', '调用次数', '输入字符', '输出字符'], capabilityRows)}
       <p class="fid-field-help">停用后该能力不再被调用，也不产生用量记录。</p>

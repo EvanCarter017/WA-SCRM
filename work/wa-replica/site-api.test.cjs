@@ -1004,6 +1004,7 @@ test('P2-b: cross-site split overview, master-only shared assets, and atomic acc
           sharedPriceList: { file: 'team.csv', currency: 'USD', columns: { code: 'SKU', name: 'Name', spec: '', prices: ['USD'] }, rows: [{ code: 'A1', name: 'Box', spec: '', prices: ['12'] }] },
           sharedQuickReplies: [{ id: 'pub_qr1', title: '开场', scope: '开场', zh: '您好，欢迎咨询！' }],
           sharedTagGroups: [{ id: 'pub_g1', name: '阶段', tags: [{ id: 'pub_t1', name: '高意向', color: 'purple' }] }],
+          sharedPersonas: { list: [{ id: 'pub_p1', name: '标准客服', text: '我是品牌顾问，专业亲切回复客户。' }], defaultId: 'pub_p1' },
         },
       },
     });
@@ -1013,6 +1014,9 @@ test('P2-b: cross-site split overview, master-only shared assets, and atomic acc
     assert.equal(sharedRead.json.priceList.rows.length, 1);
     assert.equal(sharedRead.json.quickReplies[0].id, 'pub_qr1');
     assert.equal(sharedRead.json.tagGroups[0].id, 'pub_g1');
+    assert.equal(sharedRead.json.personas.length, 1);
+    assert.equal(sharedRead.json.personas[0].id, 'pub_p1');
+    assert.equal(sharedRead.json.defaultPersona, 'pub_p1');
     const del1 = await call('/api/site/shared', { base, method: 'DELETE', cookie: leadCookie, body: { baseVersion: put1.json.version, field: 'sharedPriceList' } });
     assert.equal(del1.status, 200);
     assert.equal((await call('/api/site/shared', { base, cookie: empCookie })).json.priceList, null);

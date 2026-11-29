@@ -66,7 +66,7 @@
     tab: 'overview', // 'overview' | 'shared' | 'materials'
     sites: [],
     users: [],
-    shared: { version: 0, priceList: null, quickReplies: [], tagGroups: [] },
+    shared: { version: 0, priceList: null, quickReplies: [], tagGroups: [], personas: [], defaultPersona: '' },
     materials: { loaded: false, zones: [], groups: [], items: [], zone: 'public', type: 'all', group: '', query: '' },
     pendingPrice: null,
     idleExpanded: false,
@@ -161,6 +161,8 @@
         priceList: sharedRes.body.priceList || null,
         quickReplies: rows(sharedRes.body.quickReplies),
         tagGroups: rows(sharedRes.body.tagGroups),
+        personas: rows(sharedRes.body.personas),
+        defaultPersona: typeof sharedRes.body.defaultPersona === 'string' ? sharedRes.body.defaultPersona : '',
       };
     }
     if (matRes.status === 200 && matRes.body && typeof matRes.body === 'object') {
@@ -510,6 +512,10 @@
       if (Object.hasOwn(setObj, 'sharedPriceList')) state.shared.priceList = setObj.sharedPriceList;
       if (Object.hasOwn(setObj, 'sharedQuickReplies')) state.shared.quickReplies = setObj.sharedQuickReplies;
       if (Object.hasOwn(setObj, 'sharedTagGroups')) state.shared.tagGroups = setObj.sharedTagGroups;
+      if (Object.hasOwn(setObj, 'sharedPersonas')) {
+        state.shared.personas = rows(setObj.sharedPersonas?.list);
+        state.shared.defaultPersona = typeof setObj.sharedPersonas?.defaultId === 'string' ? setObj.sharedPersonas.defaultId : (state.shared.personas[0]?.id || '');
+      }
       if (inDialog) closeDialog();
       say(okMsg);
       render();
@@ -597,13 +603,40 @@
       <p class="fid-master-problem" role="alert" ${problem ? '' : 'hidden'}>${esc(problem)}</p>
     </form>`, '<button type="button" class="fid-btn" data-master="close">取消</button><button type="submit" form="master-shared-tag" class="fid-btn blue">添加</button>');
   }
+  const MASTER_PERSONA_TEMPLATE = ['我是谁：', '我提供什么：', '产品详情与政策（具体报价请用「报价」选择）：', '优势与案例：', '沟通目标（例如：弄清需求、给出报价、约电话）：', '语气：', '需要避免的说法或承诺：', '参考回复（可选）：'].join('\n');
+  function sharedPersonaForm(id = '', problem = '') {
+    const item = state.shared.personas.find(p => p.id === id);
+    if (!item && state.shared.personas.length >= 20) return say('全站通用人设最多可建 20 个。');
+    showDialog(item ? '编辑全站通用人设' : '新增全站通用人设', `<form id="master-shared-persona" class="fid-master-form" data-id="${esc(id)}" novalidate>
+      <label class="field">人设名称<input name="name" required maxlength="30" value="${esc(item?.name || '')}" placeholder="例如：外贸顾问 / 品牌客服"></label>
+      <label class="field">人设内容<textarea name="text" rows="12" required maxlength="4000" placeholder="全站子站默认通用的人设提示词">${esc(item ? item.text : MASTER_PERSONA_TEMPLATE)}</textarea></label>
+      <p class="fid-master-quiet">保存后全站所有子站「AI 改写」自动生效；个别子站可在「AI 能力」中添加个人人设进行覆盖。</p>
+      <p class="fid-master-problem" role="alert" ${problem ? '' : 'hidden'}>${esc(problem)}</p>
+    </form>`, '<button type="button" class="fid-btn" data-master="close">取消</button><button type="submit" form="master-shared-persona" class="fid-btn blue">保存并同步</button>');
+  }
+  function sharedPersonaImportDialog() {
+    const candidates = state.sites.filter(s => s.personasSummary && s.personasSummary.count > 0);
+    if (!candidates.length) return say('当前没有检测到包含个人人设的员工子站。');
+    const items = candidates.map(s => {
+      const sum = s.personasSummary;
+      return `<li class="fid-master-import-row">
+        <div><strong>${esc(names(s))}（${esc(s.siteId)}）</strong><small>${sum.count} 个人设：${esc((sum.names || []).join('、'))}</small></div>
+        <button type="button" class="fid-btn blue slim" data-master="sharedPersonaImportDo" data-id="${esc(s.siteId)}">导入为全站通用人设</button>
+      </li>`;
+    }).join('');
+    showDialog('从现有子站导入全站通用人设', `<p>选择一个员工子站的 AI 人设，直接复制发布为全站通用人设（所有子站默认生效，子站仍可单独覆盖）。</p>
+      <ul class="fid-master-import-list">${items}</ul>
+      <p class="fid-master-problem" role="alert" hidden></p>`,
+      '<button type="button" class="fid-btn" data-master="close">关闭</button>');
+  }
   function sharedHTML() {
-    const pl = state.shared.priceList, qrs = state.shared.quickReplies, groups = state.shared.tagGroups;
+    const pl = state.shared.priceList, qrs = state.shared.quickReplies, groups = state.shared.tagGroups, personas = state.shared.personas;
     const plCount = Array.isArray(pl?.rows) ? pl.rows.length : 0;
     const hasSubsitePrice = state.sites.some(s => s.priceListSummary && s.priceListSummary.rows > 0);
+    const hasSubsitePersonas = state.sites.some(s => s.personasSummary && s.personasSummary.count > 0);
     const priceSection = `<section class="fid-master-card">
       <div class="fid-master-card-head">
-        <div><h2>${icon('FileText')}团队标准价格表</h2><p>存储在主站，全团所有子站实时只读同步，零跨库冲突；不覆盖员工个人表。</p></div>
+        <div><h2>${icon('FileText')}全站通用价格表</h2><p>存储在主站，全站所有子站自动生效（聊天自动识别产品价格 + 报价弹窗）；各子站可单独上传个人表覆盖。</p></div>
         <div class="fid-master-card-ops">
           <button type="button" class="fid-btn blue slim" data-master="sharedPricePick">${icon('File')}上传 / 替换价格表</button>
           <input type="file" id="master-price-file" accept=".xlsx,.csv,text/csv,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" hidden>
@@ -612,7 +645,18 @@
           ${pl ? `<button type="button" class="fid-btn slim" data-master="sharedPriceDelete">${icon('Trash2')}彻底删除</button>` : ''}
         </div>
       </div>
-      ${pl ? `<p class="fid-master-quiet">当前生效：<strong>${esc(pl.file || '团队价格表')}</strong> · 共 <strong>${plCount}</strong> 个产品${pl.currency ? ` · 币种 ${esc(pl.currency)}` : ''} · 更新于 ${esc(fullDate(pl.at))}</p>` : '<p class="fid-master-quiet">尚未发布团队标准价格表。</p>'}
+      ${pl ? `<p class="fid-master-quiet">当前生效：<strong>${esc(pl.file || '全站通用价格表')}</strong> · 共 <strong>${plCount}</strong> 个产品${pl.currency ? ` · 币种 ${esc(pl.currency)}` : ''} · 更新于 ${esc(fullDate(pl.at))}</p>` : '<p class="fid-master-quiet">尚未发布全站通用价格表。</p>'}
+    </section>`;
+    const personaRows = personas.map(p => `<tr><td><strong>${esc(p.name)}</strong></td><td style="text-align:left"><span class="fid-ai-persona-text">${esc(String(p.text || '').replace(/\s+/g, ' ').slice(0, 140))}</span></td><td>${p.id === state.shared.defaultPersona ? '<span class="lc-pill ok">默认</span>' : `<button type="button" class="fid-btn slim" data-master="sharedPersonaDefault" data-id="${esc(p.id)}">设为默认</button>`}</td><td><button type="button" class="link" data-master="sharedPersonaEdit" data-id="${esc(p.id)}">编辑</button> <button type="button" class="link danger" data-master="sharedPersonaDelete" data-id="${esc(p.id)}">删除</button></td></tr>`).join('');
+    const personaSection = `<section class="fid-master-card">
+      <div class="fid-master-card-head">
+        <div><h2>${icon('Sparkles')}全站通用 AI 人设</h2><p>存储在主站，全站所有子站「AI 改写」默认自动生效；各子站可在「AI 能力」中添加个人人设进行覆盖。</p></div>
+        <div class="fid-master-card-ops">
+          <button type="button" class="fid-btn blue slim" data-master="sharedPersonaAdd">${icon('Plus')}新增通用人设</button>
+          ${hasSubsitePersonas ? `<button type="button" class="fid-btn tint slim" data-master="sharedPersonaImport">${icon('Copy')}从现有子站导入</button>` : ''}
+        </div>
+      </div>
+      ${personas.length ? `<div class="fid-table-scroll"><table class="fid-table"><thead><tr><th>名称</th><th>人设内容</th><th>默认</th><th>操作</th></tr></thead><tbody>${personaRows}</tbody></table></div>` : '<p class="fid-master-quiet">尚未发布全站通用 AI 人设。</p>'}
     </section>`;
     const qrRows = qrs.map(q => `<tr><td><strong>${esc(q.title)}</strong></td><td>${esc(q.scope || '常用')}</td><td style="text-align:left">${esc(q.zh)}</td><td><button type="button" class="link" data-master="sharedQrEdit" data-id="${esc(q.id)}">编辑</button> <button type="button" class="link danger" data-master="sharedQrDelete" data-id="${esc(q.id)}">删除</button></td></tr>`).join('');
     const qrSection = `<section class="fid-master-card">
@@ -633,7 +677,7 @@
       </div>
       ${groupCards || '<p class="fid-master-quiet">暂无团队标准标签组。</p>'}
     </section>`;
-    return `<div class="fid-master-shared">${priceSection}${qrSection}${tagSection}</div>`;
+    return `<div class="fid-master-shared">${priceSection}${personaSection}${qrSection}${tagSection}</div>`;
   }
 
   // ---- supervisor materials library tab (public zone + all employee folders) ----
@@ -1070,6 +1114,34 @@
         for (const b of buttons) if (b.isConnected) b.disabled = false;
       }
     },
+    sharedPersonaAdd: () => sharedPersonaForm(''),
+    sharedPersonaEdit: id => sharedPersonaForm(id),
+    sharedPersonaImport: () => sharedPersonaImportDialog(),
+    sharedPersonaImportDo: async site => {
+      if (!site || state.sharedBusy) return;
+      const buttons = [...$('#dialog').querySelectorAll('button')];
+      for (const b of buttons) b.disabled = true;
+      const doc = await get('/api/auth/sites/data' + '?site=' + encodeURIComponent(site) + '&fields=ai');
+      for (const b of buttons) if (b.isConnected) b.disabled = false;
+      const ai = doc.status === 200 ? doc.body?.data?.ai : null;
+      const list = rows(ai?.personas).filter(p => p.id && p.name && p.text).slice(0, 20).map(p => ({
+        id: String(p.id).replace(/[^A-Za-z0-9_-]/g, '').slice(0, 64) || nextPubId('p_'),
+        name: String(p.name).trim().slice(0, 30),
+        text: String(p.text).trim().slice(0, 4000),
+      }));
+      if (!list.length) return setDialogProblem('无法从该子站读取有效的 AI 人设，请稍后重试。');
+      const defaultId = list.some(p => p.id === ai?.defaultPersona) ? ai.defaultPersona : list[0].id;
+      await saveShared({ sharedPersonas: { list, defaultId } }, `已从 ${site} 导入全站通用 AI 人设（${list.length} 个），全站子站实时生效。`, { inDialog: true });
+    },
+    sharedPersonaDefault: async id => {
+      if (!state.shared.personas.some(p => p.id === id)) return;
+      await saveShared({ sharedPersonas: { list: state.shared.personas, defaultId: id } }, '已更新全站默认人设。');
+    },
+    sharedPersonaDelete: async id => {
+      const next = state.shared.personas.filter(p => p.id !== id);
+      const defaultId = next.some(p => p.id === state.shared.defaultPersona) ? state.shared.defaultPersona : (next[0]?.id || '');
+      await saveShared({ sharedPersonas: { list: next, defaultId } }, '全站通用人设已删除。');
+    },
     sharedQrAdd: () => sharedQuickForm(''),
     sharedQrEdit: id => sharedQuickForm(id),
     sharedQrDelete: async id => {
@@ -1130,6 +1202,20 @@
       if (form.id === 'master-create') return createAccount(form);
       if (form.id === 'master-handover') return handoverAccount(form);
       if (form.id === 'master-remove') return removeAccount(form);
+      if (form.id === 'master-shared-persona') {
+        const id = form.dataset.id, name = form.elements.name.value.trim(), text = form.elements.text.value.trim();
+        if (!name || !text) return setDialogProblem('请填写人设名称和内容。');
+        const next = state.shared.personas.slice();
+        const idx = id ? next.findIndex(p => p.id === id) : -1;
+        if (next.some((p, i) => i !== idx && p.name.toLowerCase() === name.toLowerCase())) return setDialogProblem('已有同名的全站通用人设，请换一个名称。');
+        if (idx >= 0) next[idx] = { ...next[idx], name: name.slice(0, 30), text: text.slice(0, 4000) };
+        else {
+          if (next.length >= 20) return setDialogProblem('最多可建 20 个全站通用人设。');
+          next.push({ id: nextPubId('p_'), name: name.slice(0, 30), text: text.slice(0, 4000) });
+        }
+        const defaultId = next.some(p => p.id === state.shared.defaultPersona) ? state.shared.defaultPersona : (next[0]?.id || '');
+        return saveShared({ sharedPersonas: { list: next, defaultId } }, '全站通用人设已同步全站。', { inDialog: true });
+      }
       if (form.id === 'master-shared-qr') {
         const id = form.dataset.id, title = form.elements.title.value.trim(), scope = form.elements.scope.value.trim() || '常用', zh = form.elements.zh.value.trim();
         if (!title || !zh) return setDialogProblem('请填写标题和话术内容。');

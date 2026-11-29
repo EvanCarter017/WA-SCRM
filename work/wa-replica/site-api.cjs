@@ -46,7 +46,7 @@ const SITE_COOKIE = 'scrm_site';
 const MAX_BODY = 8 * 1024 * 1024;
 // The fields that can be taken out for good, leaving no trace (see purge in site-data.cjs).
 const PURGEABLE = ['priceList'];
-const SHARED_KEYS = ['sharedPriceList', 'sharedQuickReplies', 'sharedTagGroups'];
+const SHARED_KEYS = ['sharedPriceList', 'sharedQuickReplies', 'sharedTagGroups', 'sharedPersonas'];
 const SHARED_PURGEABLE = ['sharedPriceList'];
 const SITE_ID = /^[a-z0-9][a-z0-9-]{0,39}$/;
 const FIELD = /^[A-Za-z][A-Za-z0-9]{0,39}$/;
@@ -154,6 +154,21 @@ function validateSharedSet(set) {
       });
       return { id: g.id, name, tags };
     });
+  }
+  if (Object.hasOwn(set, 'sharedPersonas')) {
+    const sp = set.sharedPersonas;
+    if (!sp || typeof sp !== 'object' || Array.isArray(sp) || !Array.isArray(sp.list) || sp.list.length > 20) throw problem('invalid-request');
+    const seen = new Set();
+    const list = sp.list.map(p => {
+      if (!p || typeof p !== 'object' || Array.isArray(p) || typeof p.id !== 'string' || !SHARED_ID.test(p.id) || seen.has(p.id)) throw problem('invalid-request');
+      seen.add(p.id);
+      const name = String(p.name || '').trim().slice(0, 30);
+      const text = String(p.text || '').trim().slice(0, 4000);
+      if (!name || !text) throw problem('invalid-request');
+      return { id: p.id, name, text };
+    });
+    const def = typeof sp.defaultId === 'string' && list.some(p => p.id === sp.defaultId) ? sp.defaultId : (list[0]?.id || '');
+    clean.sharedPersonas = { list, defaultId: def };
   }
   return clean;
 }
@@ -297,6 +312,7 @@ function create({ dir, siteId = 'default', now, workspaces = null }) {
       todayWebSentCount: 0,
       lastActiveAt: 0,
       priceListSummary: null,
+      personasSummary: null,
       snapshotError: false,
     };
     if (!SITE_ID.test(id)) return result;
@@ -314,7 +330,7 @@ function create({ dir, siteId = 'default', now, workspaces = null }) {
         const customers = [];
         let tasks = [], accounts = [];
         const messages = new Map();
-        for (const { key, json } of sdb.prepare("SELECT key, json FROM doc WHERE key IN ('customers', 'tasks', 'accounts', 'messages', 'priceList') OR key GLOB 'customers/*' OR key GLOB 'messages/*'").all()) {
+        for (const { key, json } of sdb.prepare("SELECT key, json FROM doc WHERE key IN ('customers', 'tasks', 'accounts', 'messages', 'priceList', 'ai') OR key GLOB 'customers/*' OR key GLOB 'messages/*'").all()) {
           let parsed;
           try { parsed = JSON.parse(json); } catch { continue; }
           if (key === 'customers' && Array.isArray(parsed)) customers.push(...parsed);
@@ -326,6 +342,8 @@ function create({ dir, siteId = 'default', now, workspaces = null }) {
           } else if (key.startsWith('messages/') && Array.isArray(parsed)) messages.set(key.slice(9), parsed);
           else if (key === 'priceList' && parsed && Array.isArray(parsed.rows) && parsed.rows.length) {
             result.priceListSummary = { file: String(parsed.file || ''), rows: parsed.rows.length, currency: String(parsed.currency || '') };
+          } else if (key === 'ai' && parsed && Array.isArray(parsed.personas) && parsed.personas.length) {
+            result.personasSummary = { count: parsed.personas.length, names: parsed.personas.slice(0, 5).map(p => String(p?.name || '')).filter(Boolean) };
           }
         }
         const openTasksByCustomer = new Map();
@@ -816,6 +834,9 @@ function create({ dir, siteId = 'default', now, workspaces = null }) {
         res.end();
         return SENT;
       }
+      const sp = doc.data.sharedPersonas && typeof doc.data.sharedPersonas === 'object' ? doc.data.sharedPersonas : null;
+      const sharedPersonas = Array.isArray(sp?.list) ? sp.list : [];
+      const sharedDefaultPersona = sharedPersonas.some(p => p.id === sp?.defaultId) ? sp.defaultId : (sharedPersonas[0]?.id || '');
       return {
         headers: { ETag: etag },
         body: {
@@ -823,6 +844,8 @@ function create({ dir, siteId = 'default', now, workspaces = null }) {
           priceList: doc.data.sharedPriceList || null,
           quickReplies: Array.isArray(doc.data.sharedQuickReplies) ? doc.data.sharedQuickReplies : [],
           tagGroups: Array.isArray(doc.data.sharedTagGroups) ? doc.data.sharedTagGroups : [],
+          personas: sharedPersonas,
+          defaultPersona: sharedDefaultPersona,
         },
       };
     },

@@ -6731,10 +6731,27 @@ function lcShortDueLabel(due, now = Date.now(), tz) {
   // rewrite), idempotent direct send (sticky requestId), explicit cancel, and auto-cancel on the next active send.
   const aiCandidates = new Map();
   let aiCandidateSeq = 0;
+  function aiSharedPersonas() {
+    const raw = Array.isArray(window.WA_SITE?.shared?.personas) ? window.WA_SITE.shared.personas : [];
+    const list = raw.filter(p => p && typeof p === 'object' && p.id && p.name && p.text);
+    const def = typeof window.WA_SITE?.shared?.defaultPersona === 'string' ? window.WA_SITE.shared.defaultPersona : '';
+    return { list, defaultId: list.some(p => p.id === def) ? def : (list[0]?.id || '') };
+  }
+  // Universal team personas apply to every sub-site by default; adding sub-site personas overrides them.
+  function aiEffectivePersonas(settings = aiSettings()) {
+    const shared = aiSharedPersonas();
+    if (settings.personas.length > 0) {
+      return { source: 'personal', list: settings.personas, defaultId: settings.defaultPersona, sharedCount: shared.list.length };
+    }
+    if (shared.list.length > 0) {
+      return { source: 'shared', list: shared.list, defaultId: shared.defaultId, sharedCount: shared.list.length };
+    }
+    return { source: 'none', list: [], defaultId: '', sharedCount: 0 };
+  }
   function aiChatPersona(c) {
-    const settings = aiSettings();
+    const effective = aiEffectivePersonas();
     if (c.aiPersona === 'none') return null;
-    return settings.personas.find(persona => persona.id === c.aiPersona) || settings.personas.find(persona => persona.id === settings.defaultPersona) || null;
+    return effective.list.find(persona => persona.id === c.aiPersona) || effective.list.find(persona => persona.id === effective.defaultId) || null;
   }
   function aiRewriteContext(c) {
     return conversationMessages(c)
@@ -6784,15 +6801,18 @@ function lcShortDueLabel(due, now = Date.now(), tz) {
     if (aiRuntime.provider !== 'server') return toast('没有可用的 AI 服务，无法改写。');
     if (!aiCustomerLanguage(c)) return toast('当前会话已设为发原文，请先在上方选择目标语言。');
     if (aiCandidates.get(c.id)?.sending) return toast('候选回复正在发送，请稍候。');
-    const settings = aiSettings(), chosen = aiChatPersona(c)?.id || 'none';
-    const personas = settings.personas.map(persona => option(persona.id, persona.id === settings.defaultPersona ? `${persona.name}（默认）` : persona.name, chosen)).join('');
+    const effective = aiEffectivePersonas(), chosen = aiChatPersona(c)?.id || 'none';
+    const personas = effective.list.map(persona => option(persona.id, persona.id === effective.defaultId ? `${persona.name}（默认）` : persona.name, chosen)).join('');
     const chips = AI_REWRITE_CHIPS.map(([label, prompt]) => `<button type="button" class="ai-rewrite-chip" data-ai-rewrite-chip="${esc(prompt)}">${esc(label)}</button>`).join('');
     const prevBatch = aiCandidates.get(c.id);
     const intro = text
       ? `将基于输入框内容生成 3 条${aiCustomerLanguage(c)}候选草稿气泡显示在聊天区底部，附中文意思，选定后可修改或直接发送。`
       : `输入框为空：将结合最近聊天记录生成 3 条${aiCustomerLanguage(c)}候选回复气泡显示在聊天区底部，选定后可修改或直接发送。`;
+    const personaHelp = effective.list.length
+      ? `${effective.source === 'shared' ? '当前使用全站通用人设；' : '当前使用本子站覆盖人设；'}按所选人设的身份和口吻来写，这个会话会记住你的选择。`
+      : '还没有人设，可在主管主站设置全站通用人设，或在「AI 能力」页面添加。';
     fidForm('改写回复', 'ai-rewrite', `<input type="hidden" name="customer" value="${esc(c.id)}">
-      ${fidFormRow('人设', `<select class="fid-select" id="ai-rewrite-persona" name="persona" style="width:100%">${personas}${option('none', '不使用人设', chosen)}</select><span class="fid-field-help">${settings.personas.length ? '按所选人设的身份和口吻来写；这个会话会记住你的选择。' : '还没有人设，可在「AI 能力」页面添加。'}</span>`, 'ai-rewrite-persona')}
+      ${fidFormRow('人设', `<select class="fid-select" id="ai-rewrite-persona" name="persona" style="width:100%">${personas}${option('none', '不使用人设', chosen)}</select><span class="fid-field-help">${personaHelp}</span>`, 'ai-rewrite-persona')}
       ${fidFormRow('改写要求', `<div class="ai-rewrite-chips" role="group" aria-label="快捷改写指令">${chips}</div><input class="fid-input" style="width:100%" id="ai-rewrite-instruction" name="instruction" maxlength="${AI_INSTRUCTION_MAX}" value="${esc(prevBatch?.instruction || '')}" placeholder="点选上方常用指令，或自行输入：例如更热情一点、更简短">`, 'ai-rewrite-instruction', true)}
       <p class="fid-field-help">${esc(intro)}</p>`, '生成候选');
   }
@@ -6800,7 +6820,7 @@ function lcShortDueLabel(due, now = Date.now(), tz) {
     const c = customer(v('customer')), instruction = v('instruction').replace(/\s+/g, ' ');
     if (!c) return;
     if (!instruction) return error('请填写改写要求，例如：更热情一点。');
-    const persona = aiSettings().personas.find(item => item.id === v('persona')) || null;
+    const persona = aiEffectivePersonas().list.find(item => item.id === v('persona')) || null;
     if ((persona?.id || 'none') !== (aiChatPersona(c)?.id || 'none')) {
       c.aiPersona = persona?.id || 'none';
       persist();
@@ -7029,7 +7049,7 @@ function lcShortDueLabel(due, now = Date.now(), tz) {
     if (!how) { $('#ai-ghost-edit-how')?.focus(); return; }
     const text = String(opt.text || '').trim();
     if (!text) return toast('当前候选内容为空，无法让 AI 修改。');
-    const persona = aiSettings().personas.find(item => item.id === batch.personaId) || null;
+    const persona = aiEffectivePersonas().list.find(item => item.id === batch.personaId) || null;
     const seq = batch.seq;
     batch.editPending = true;
     batch.editError = '';
@@ -7105,7 +7125,7 @@ function lcShortDueLabel(due, now = Date.now(), tz) {
   function aiGhostRegenerate(c) {
     const batch = c && aiCandidates.get(c.id);
     if (!batch || batch.sending || batch.editPending) return;
-    const persona = aiSettings().personas.find(item => item.id === batch.personaId) || null;
+    const persona = aiEffectivePersonas().list.find(item => item.id === batch.personaId) || null;
     aiGenerateCandidates(c, { text: batch.sourceText, instruction: batch.instruction, persona });
   }
 
@@ -7129,6 +7149,15 @@ function lcShortDueLabel(due, now = Date.now(), tz) {
   // persona becomes the default; when the default is deleted the first of the others takes its place, and a chat
   // that had chosen a deleted persona writes as the default.
   function aiPersonaRows(settings) {
+    const effective = aiEffectivePersonas(settings);
+    if (effective.source === 'shared') {
+      return effective.list.map(persona => `<tr>
+        <td><strong>${esc(persona.name)}</strong> <span class="fid-shared-badge">全站通用</span></td>
+        <td><span class="fid-ai-persona-text">${esc(persona.text.replace(/\s+/g, ' ').slice(0, 120))}</span></td>
+        <td>${persona.id === effective.defaultId ? '<span class="lc-pill ok">默认</span>' : '<span class="fid-small-note">—</span>'}</td>
+        <td>${fidButton('复制为覆盖', 'aiPersonaCopyShared', 'Copy', 'slim', fidActionID(persona.id))}</td>
+      </tr>`).join('');
+    }
     return settings.personas.map(persona => `<tr>
         <td><strong>${esc(persona.name)}</strong></td>
         <td><span class="fid-ai-persona-text">${esc(persona.text.replace(/\s+/g, ' ').slice(0, 120))}</span></td>
@@ -7162,6 +7191,32 @@ function lcShortDueLabel(due, now = Date.now(), tz) {
   Object.assign(fidActions, {
     aiPersonaAdd: () => aiPersonaEdit(''),
     aiPersonaEdit,
+    aiPersonaCopyShared: id => {
+      const settings = aiSettings(), shared = aiSharedPersonas().list.find(item => item.id === id);
+      if (!shared) return;
+      if (settings.personas.length >= AI_PERSONAS_MAX) return toast(`最多可以建 ${AI_PERSONAS_MAX} 个人设。`);
+      const copy = { id: nextId('persona'), name: shared.name.slice(0, AI_PERSONA_NAME_MAX), text: shared.text.slice(0, AI_PERSONA_MAX) };
+      settings.personas.push(copy);
+      if (!settings.defaultPersona) settings.defaultPersona = copy.id;
+      persist();
+      render();
+      aiPersonaEdit(copy.id);
+      toast(`已复制「${shared.name}」为本子站覆盖人设，可按需修改。`);
+    },
+    aiPersonaResetShared: () => {
+      const shared = aiSharedPersonas();
+      if (!aiSettings().personas.length || !shared.list.length) return;
+      fidConfirm('恢复使用全站通用人设', `将清空本子站自定义的 ${aiSettings().personas.length} 个人设，并自动恢复使用全站通用人设（共 ${shared.list.length} 个）。确认恢复？`, 'aiPersonaResetSharedDo', '', 'danger');
+    },
+    aiPersonaResetSharedDo: () => {
+      const settings = aiSettings();
+      close();
+      settings.personas = [];
+      settings.defaultPersona = '';
+      persist();
+      render();
+      toast('已清空本子站覆盖，恢复使用全站通用人设。');
+    },
     aiPersonaDefault: id => {
       const settings = aiSettings(), persona = settings.personas.find(item => item.id === id);
       if (!persona) return;
@@ -7182,7 +7237,7 @@ function lcShortDueLabel(due, now = Date.now(), tz) {
       if (settings.defaultPersona === persona.id) settings.defaultPersona = settings.personas[0]?.id || '';
       persist();
       render();
-      toast(`人设「${persona.name}」已删除。`);
+      toast(`人设「${persona.name}」已删除${!settings.personas.length && aiSharedPersonas().list.length ? '，已自动恢复全站通用人设' : ''}。`);
     },
   });
 
@@ -7220,9 +7275,19 @@ function lcShortDueLabel(due, now = Date.now(), tz) {
       <div class="fid-ai-provider fid-ai-business"><strong>业务说明</strong><textarea class="fid-input" data-ai-setting="business" aria-label="业务说明" maxlength="${AI_BUSINESS_MAX}" rows="2" placeholder="选填，例如：我们向美国和波多黎各的小型餐饮企业销售厨房设备。">${esc(settings.business)}</textarea><span>选填。翻译回复时一并提供给模型，让用词贴合你的业务；同时提供的还有该会话最近 6 条消息。</span></div>
       <div class="fid-ai-provider"><strong>发送保护</strong><label class="fid-ai-switch"><input type="checkbox" role="switch" data-ai-setting="sendGuard" ${settings.sendGuard ? 'checked' : ''} aria-label="发送保护">${settings.sendGuard ? '已开启' : '已关闭'}</label><span>开启后，不是客户语言的回复不会直接发出：第一次按 Enter 先翻译，确认译文后再按一次发送。也可在输入框旁切换。</span></div>
       <h2>人设</h2>
-      <p class="fid-field-help">点击消息框上方的「改写」，AI 以所选人设的身份和口吻在聊天区生成 3 条候选草稿气泡。可以建多个人设，改写时为会话选择；没有选择过的会话使用默认人设。翻译回复不使用人设。</p>
-      ${fidTable('fid-ai-personas', ['名称', '内容', '默认', '操作'], aiPersonaRows(settings), '还没有人设。点击「添加人设」，按模板写下你是谁、提供什么、怎样沟通。')}
-      <div class="fid-actions">${fidButton('添加人设', 'aiPersonaAdd', 'Plus', 'tint', settings.personas.length >= AI_PERSONAS_MAX ? 'disabled' : '')}</div>
+      ${(() => {
+        const eff = aiEffectivePersonas(settings);
+        if (eff.source === 'shared') {
+          return `<div class="price-shared-banner"><strong>当前使用全站通用人设</strong><span>由主站统一维护（共 ${eff.list.length} 个），全站所有子站自动生效；如需在本子站单独微调，可点击右侧「复制为覆盖」或下方「添加本子站覆盖人设」。</span></div>`;
+        }
+        if (eff.source === 'personal' && eff.sharedCount > 0) {
+          return `<div class="price-shared-banner is-override"><strong>本子站已使用自定义人设覆盖全站通用人设</strong><span>当前「改写」按下方本子站人设生效（共 ${eff.list.length} 个）；清空全部个人人设后将自动恢复全站通用人设（共 ${eff.sharedCount} 个）。</span></div>`;
+        }
+        return '';
+      })()}
+      <p class="fid-field-help">点击消息框上方的「改写」，AI 以所选人设的身份和口吻在聊天区生成 3 条候选草稿气泡。全站通用人设默认对所有子站生效，子站也可自建人设进行覆盖。翻译回复不使用人设。</p>
+      ${fidTable('fid-ai-personas', ['名称', '内容', '默认', '操作'], aiPersonaRows(settings), '还没有人设。可在主管主站设置全站通用人设，或点击「添加人设」创建本子站专属人设。')}
+      <div class="fid-actions">${fidButton(aiEffectivePersonas(settings).source === 'shared' ? '添加本子站覆盖人设' : '添加人设', 'aiPersonaAdd', 'Plus', 'tint', settings.personas.length >= AI_PERSONAS_MAX ? 'disabled' : '')}${settings.personas.length > 0 && aiSharedPersonas().list.length > 0 ? fidButton('恢复全站通用人设', 'aiPersonaResetShared', 'RotateCcw') : ''}</div>
       <h2>能力清单</h2>
       ${fidTable('fid-ai-capabilities', ['能力', '说明', '状态', '调用次数', '输入字符', '输出字符'], capabilityRows)}
       <p class="fid-field-help">停用后该能力不再被调用，也不产生用量记录。</p>
@@ -7804,7 +7869,7 @@ function lcShortDueLabel(due, now = Date.now(), tz) {
   const priceView = { query: '', quote: '', pending: null, picked: [], source: 'shared', quoteList: null };
   ui.pageSizes.prices ||= 20;
 
-  // Personal list of this sub-site, and read-only team standard list published on master.
+  // Personal override of this sub-site, and universal team price list published on master (personal overrides shared).
   const priceValidList = list => (list && Array.isArray(list.rows) && Array.isArray(list.columns?.prices) ? list : null);
   function priceList() {
     return priceValidList(data.priceList);
@@ -7812,11 +7877,14 @@ function lcShortDueLabel(due, now = Date.now(), tz) {
   function sharedPriceList() {
     return priceValidList(window.WA_SITE?.shared?.priceList);
   }
+  function effectivePriceList() {
+    return priceList() || sharedPriceList() || null;
+  }
   function activeQuoteList() {
     const shared = sharedPriceList(), mine = priceList();
-    if (priceView.source === 'shared' && shared) return shared;
     if (priceView.source === 'personal' && mine) return mine;
-    return shared || mine || null;
+    if (priceView.source === 'shared' && shared) return shared;
+    return mine || shared || null;
   }
   // Snapshot of the list currently displayed in an open quote dialog so background refreshes never shift row indexes.
   function priceQuoteList() {
@@ -7910,31 +7978,35 @@ function lcShortDueLabel(due, now = Date.now(), tz) {
 
   // ---- page: #prices (价格表) ----
   function priceTableHTML() {
-    const list = priceList();
+    const list = effectivePriceList();
     const found = priceMatches(priceView.query, list);
     const heads = ['序号', ...(list ? priceHeads(list) : ['简称', '名称', '规格', '价格'])].map(esc);
     const rows = paged(found, 'prices').map((entry, i) => `<tr><td>${rowNumber('prices', i)}</td>${priceCells(list, entry).map(cell => `<td>${esc(cell || '—')}</td>`).join('')}</tr>`).join('');
-    return fidTable('price-table', heads, rows, list ? '没有匹配的产品' : '还没有价格表。请上传 Excel（.xlsx）或 CSV 文件。', true, 'FileText') + fidPager(found.length, 'prices', [20, 50, 100]);
+    return fidTable('price-table', heads, rows, list ? '没有匹配的产品' : '还没有价格表。请在主管主站上传全站通用价格表，或在此上传本子站专属价格表。', true, 'FileText') + fidPager(found.length, 'prices', [20, 50, 100]);
   }
   function renderPriceList() {
-    const list = priceList(), shared = sharedPriceList();
-    const sharedNote = shared
-      ? `<div class="price-shared-banner"><strong>团队标准价格表已启用</strong><span>${esc(shared.file || '团队价格表')} · 共 ${shared.rows.length} 个产品${shared.currency ? `（${esc(priceCurrencyLabel(shared.currency))}）` : ''}。聊天报价时默认使用团队标准表；你也可以在下方上传本子站个人表按需切换。</span></div>`
-      : '';
+    const list = priceList(), shared = sharedPriceList(), active = effectivePriceList();
+    const sharedNote = list && shared
+      ? `<div class="price-shared-banner is-override"><strong>本子站已使用个人价格表覆盖全站通用表</strong><span>当前聊天自动识别产品价格与「报价」默认按本子站个人表生效（共 ${list.rows.length} 项）；彻底删除个人表后将自动恢复全站通用表（${esc(shared.file || '全站通用价格表')} · ${shared.rows.length} 项）。</span></div>`
+      : shared
+        ? `<div class="price-shared-banner"><strong>当前使用全站通用价格表</strong><span>${esc(shared.file || '全站通用价格表')} · 共 ${shared.rows.length} 个产品${shared.currency ? `（${esc(priceCurrencyLabel(shared.currency))}）` : ''}。全站所有子站自动生效；如需单独调整本子站报价，可在下方上传个人表进行覆盖。</span></div>`
+        : '';
     const about = list
-      ? `个人价格表：${list.file || '未命名文件'}，共 ${list.rows.length} 个产品${list.currency === undefined ? '' : list.currency ? `，售价币种 ${priceCurrencyLabel(list.currency)}` : '，售价不显示币种'}，${fidDate(list.at)} 由 ${member(list.by)?.name || list.by || '—'} 上传`
-      : '尚未上传个人价格表';
+      ? `本子站覆盖表：${list.file || '未命名文件'}，共 ${list.rows.length} 个产品${list.currency === undefined ? '' : list.currency ? `，售价币种 ${priceCurrencyLabel(list.currency)}` : '，售价不显示币种'}，${fidDate(list.at)} 由 ${member(list.by)?.name || list.by || '—'} 上传`
+      : shared
+        ? `当前生效：全站通用表（${shared.rows.length} 个产品，未设置本子站覆盖）`
+        : '尚未上传价格表';
     return `<section class="fid-page"><div class="fid-panel price-panel">
-      ${fidHead('价格表', '上传一份 Excel（.xlsx）或 CSV 文件作为价格表。在聊天界面点击消息框旁的「报价」，即可查找产品并把价格放入消息框；消息仍由你确认后发送。')}
+      ${fidHead('价格表', '全站通用价格表由主站统一维护并自动覆盖全站子站；如需为本子站单独调整价格，可上传一份 Excel（.xlsx）或 CSV 文件进行覆盖。')}
       ${sharedNote}
       <div class="fid-actions price-toolbar">
-        ${fidButton('上传价格表', 'priceUpload', 'File', 'blue')}
+        ${fidButton(shared && !list ? '上传覆盖价格表' : '上传价格表', 'priceUpload', 'File', 'blue')}
         <input type="file" id="price-file" accept=".xlsx,.csv,text/csv,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" hidden>
-        <input type="search" class="fid-input" id="price-search" aria-label="搜索价格表" placeholder="搜索简称 / 名称 / 规格" value="${esc(priceView.query)}" ${list ? '' : 'disabled'}>
+        <input type="search" class="fid-input" id="price-search" aria-label="搜索价格表" placeholder="搜索简称 / 名称 / 规格" value="${esc(priceView.query)}" ${active ? '' : 'disabled'}>
         ${list ? fidButton('彻底删除价格表', 'priceClear', 'Trash2') : ''}
         <span class="fid-small-note" id="price-about">${esc(about)}</span>
       </div>
-      <p class="price-note">文件要求：一张表，第一行为表头；内容为数字的列会被识别为价格（可以有多列），其余各列从左到右依次为产品简称、名称、规格。新上传的文件会替换当前个人价格表。</p>
+      <p class="price-note">文件要求：一张表，第一行为表头；内容为数字的列会被识别为价格（可以有多列），其余各列从左到右依次为产品简称、名称、规格。上传个人表会覆盖当前子站报价，删除个人表后自动恢复全站通用表。</p>
       <div class="fid-table-card" id="price-table-card">${priceTableHTML()}</div>
     </div></section>`;
   }
@@ -7973,16 +8045,12 @@ function lcShortDueLabel(due, now = Date.now(), tz) {
   function priceQuoteButton() {
     return `<button type="button" class="price-quote-button" data-action="priceQuote" aria-label="报价" title="从价格表选择产品，把价格放入消息框">${icon('ListOrdered')}<span>报价</span></button>`;
   }
+  // Sub-site personal price list overrides the universal team price list when uploaded.
   function priceMatchSources() {
-    const shared = sharedPriceList(), mine = priceList();
-    if (!shared && !mine) return [];
-    const preferred = priceView.source === 'personal' && mine ? 'personal' : (shared ? 'shared' : 'personal');
-    const out = [];
-    if (preferred === 'shared' && shared) out.push({ src: 'shared', list: shared });
-    if (preferred === 'personal' && mine) out.push({ src: 'personal', list: mine });
-    if (shared && preferred !== 'shared') out.push({ src: 'shared', list: shared });
-    if (mine && preferred !== 'personal') out.push({ src: 'personal', list: mine });
-    return out;
+    const mine = priceList(), shared = sharedPriceList();
+    if (mine) return [{ src: 'personal', list: mine }];
+    if (shared) return [{ src: 'shared', list: shared }];
+    return [];
   }
   function priceMatchDollar(list, at, value) {
     const shown = priceShown(list, at, value);
@@ -8048,16 +8116,16 @@ function lcShortDueLabel(due, now = Date.now(), tz) {
     if (count) count.textContent = `已选 ${priceView.picked.length} 项`;
     if (button) button.disabled = !priceView.picked.length;
   }
-  // Segmented tabs when both team standard list and personal list exist; switching clears picks to prevent cross-table mixing.
+  // Segmented tabs when both personal override and universal list exist; personal override takes default priority.
   function priceQuoteShow() {
     const shared = sharedPriceList(), mine = priceList(), active = priceQuoteList();
-    const isShared = priceView.source === 'shared' && Boolean(shared);
+    const isPersonal = priceView.source === 'personal' && Boolean(mine);
     const switcher = shared && mine
       ? `<div class="price-source-tabs" role="tablist" aria-label="价格表来源">
-          <button type="button" role="tab" class="price-source-tab${isShared ? ' active' : ''}" data-action="priceSource" data-id="shared" aria-selected="${isShared}">团队标准表 (${shared.rows.length})</button>
-          <button type="button" role="tab" class="price-source-tab${!isShared ? ' active' : ''}" data-action="priceSource" data-id="personal" aria-selected="${!isShared}">我的个人表 (${mine.rows.length})</button>
+          <button type="button" role="tab" class="price-source-tab${isPersonal ? ' active' : ''}" data-action="priceSource" data-id="personal" aria-selected="${isPersonal}">本子站覆盖表 (${mine.rows.length})</button>
+          <button type="button" role="tab" class="price-source-tab${!isPersonal ? ' active' : ''}" data-action="priceSource" data-id="shared" aria-selected="${!isPersonal}">全站通用表 (${shared.rows.length})</button>
         </div>`
-      : shared ? `<p class="price-source-tag"><span class="fid-shared-badge">团队标准表</span> ${esc(shared.file || '')}（共 ${shared.rows.length} 个产品）</p>` : '';
+      : shared ? `<p class="price-source-tag"><span class="fid-shared-badge">全站通用表</span> ${esc(shared.file || '')}（共 ${shared.rows.length} 个产品）</p>` : '';
     fidDialog('报价', `<div class="modal-body price-quote">
       ${switcher}
       <input type="search" class="fid-input" id="price-quote-search" aria-label="查找产品" placeholder="输入产品简称或名称查找" value="${esc(priceView.quote)}" ${active ? '' : 'disabled'}>
@@ -8068,7 +8136,7 @@ function lcShortDueLabel(due, now = Date.now(), tz) {
   }
   function priceQuoteOpen() {
     if (!selectedCustomer() || !$('#composer-text')) return;
-    Object.assign(priceView, { quote: '', picked: [], source: sharedPriceList() ? 'shared' : 'personal' });
+    Object.assign(priceView, { quote: '', picked: [], source: priceList() ? 'personal' : 'shared' });
     priceView.quoteList = activeQuoteList();
     priceQuoteShow();
     const before = window.WA_SITE?.shared?.version ?? -1;
@@ -8076,7 +8144,7 @@ function lcShortDueLabel(due, now = Date.now(), tz) {
       if ((window.WA_SITE?.shared?.version ?? -1) === before) return;
       if (!$('#dialog')?.open || !$('#price-quote-rows') || priceView.picked.length > 0) return;
       if (priceView.source === 'personal' && priceList()) return;
-      const keepSource = sharedPriceList() ? 'shared' : 'personal';
+      const keepSource = priceList() ? 'personal' : 'shared';
       Object.assign(priceView, { picked: [], source: keepSource });
       priceView.quoteList = activeQuoteList();
       priceQuoteShow();
@@ -8086,7 +8154,7 @@ function lcShortDueLabel(due, now = Date.now(), tz) {
     if ($('#dialog')?.open) return;
     if (ui.view === 'inbox') {
       if (!$('#ai-slash-menu')) openwaRefresh();
-    } else if (['prices', 'tags', 'customers', 'followups', 'tag-stats'].includes(ui.view)) {
+    } else if (['prices', 'ai', 'tags', 'customers', 'followups', 'tag-stats'].includes(ui.view)) {
       render();
     }
   });

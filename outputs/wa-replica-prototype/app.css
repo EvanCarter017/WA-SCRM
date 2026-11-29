@@ -1391,6 +1391,8 @@ dialog>#toast,dialog>#toast.show{transform:none}
 .fid-shared-badge { display:inline-flex; align-items:center; padding:0 var(--fid-px-5); height:var(--fid-px-16); border-radius:var(--fid-px-999); background:var(--fid-disabled); color:var(--color-text-muted); font-size:var(--fid-px-10); font-weight:600; margin-left:var(--fid-px-4); vertical-align:middle; }
 .price-shared-banner { display:flex; flex-wrap:wrap; align-items:center; gap:var(--fid-px-8); padding:var(--fid-px-10) var(--fid-px-12); margin-bottom:var(--fid-px-12); border:var(--fid-px-1) solid color-mix(in srgb,var(--color-accent) 28%,transparent); border-radius:var(--fid-px-10); background:var(--color-accent-soft); color:var(--fid-ink); font-size:var(--fid-px-12); }
 .price-shared-banner strong { color:var(--fid-royal); }
+.price-shared-banner.is-override { border-color:#fcd34d; background:#fffbeb; }
+.price-shared-banner.is-override strong { color:#b45309; }
 .price-source-tabs { display:inline-flex; gap:var(--fid-px-4); padding:var(--fid-px-3); margin-bottom:var(--fid-px-10); border:var(--fid-px-1) solid var(--fid-frame); border-radius:var(--fid-px-9); background:var(--color-surface-alt); }
 .price-source-tab { height:var(--fid-px-28); padding:0 var(--fid-px-12); border:0; border-radius:var(--fid-px-7); background:transparent; color:var(--fid-ink); font:inherit; font-size:var(--fid-px-12); cursor:pointer; }
 .price-source-tab.active { background:var(--color-surface); color:var(--fid-royal); font-weight:650; box-shadow:0 var(--fid-px-1) var(--fid-px-2) var(--fid-shadow); }
