@@ -215,7 +215,7 @@ function sendForm(bytes, declared = '') {
 function present({ seq, account, name, at, body }) {
   const d = JSON.parse(body);
   const event = { seq, account };
-  if (name === 'sync.chat') return { ...event, kind: 'chat', chat: String(d.chatId || ''), name: String(d.name || ''), phone: digits(d.phone), unread: Number(d.unread) || 0, at: Number(d.timestamp) > 0 ? Number(d.timestamp) * 1000 : Date.parse(at) };
+  if (name === 'sync.chat') return { ...event, kind: 'chat', chat: String(d.chatId || ''), name: String(d.name || ''), phone: digits(d.phone), unread: Number(d.unread) || 0, at: Number(d.timestamp) > 0 ? Number(d.timestamp) * 1000 : Date.parse(at), ...(typeof d.pinned === 'boolean' ? { pinned: d.pinned } : {}) };
   if (name === 'message.received' || name === 'message.sent' || name === 'sync.message') {
     // Only chats with one person; groups, channels, status posts and broadcast lists are left out.
     if ((d.kind || 'individual') !== 'individual' || d.isGroup || d.isStatusBroadcast) return null;
@@ -264,6 +264,7 @@ function openStore(file, now) {
     CREATE INDEX IF NOT EXISTS idx_event_ack_msg ON event(name, COALESCE(json_extract(body, '$.messageId'), json_extract(body, '$.id')), seq) WHERE name = 'message.ack';
     CREATE INDEX IF NOT EXISTS idx_sent_at ON sent(at);
   `);
+  try { db.exec('ALTER TABLE chat ADD COLUMN pinned INTEGER'); } catch {}
   const stamp = () => new Date(now()).toISOString();
   const walTimer = setInterval(() => { try { db.exec('PRAGMA wal_checkpoint(TRUNCATE)'); } catch {} }, 6 * 60 * 60 * 1000);
   walTimer.unref();
@@ -279,9 +280,10 @@ function openStore(file, now) {
     },
     markMessage: (account, id) => db.prepare('INSERT OR IGNORE INTO seen_message (account, id) VALUES (?, ?)').run(account, id),
     hasMessage: (account, id) => Boolean(db.prepare('SELECT 1 FROM seen_message WHERE account = ? AND id = ?').get(account, id)),
-    // What is known of a chat: the time of its newest message here, and whether its messages were fetched once.
-    chat: (account, chat) => db.prepare('SELECT stamp, imported FROM chat WHERE account = ? AND chat = ?').get(account, chat),
-    keepChat: (account, chat, stamp, imported) => db.prepare('INSERT INTO chat (account, chat, stamp, imported) VALUES (?, ?, ?, ?) ON CONFLICT(account, chat) DO UPDATE SET stamp = MAX(stamp, excluded.stamp), imported = MAX(imported, excluded.imported)').run(account, chat, stamp, imported ? 1 : 0),
+    // What is known of a chat: the time of its newest message here, whether its messages were fetched once, and its WhatsApp pin state.
+    chat: (account, chat) => db.prepare('SELECT stamp, imported, pinned FROM chat WHERE account = ? AND chat = ?').get(account, chat),
+    keepChat: (account, chat, stamp, imported, pinned = null) => db.prepare('INSERT INTO chat (account, chat, stamp, imported, pinned) VALUES (?, ?, ?, ?, ?) ON CONFLICT(account, chat) DO UPDATE SET stamp = MAX(stamp, excluded.stamp), imported = MAX(imported, excluded.imported), pinned = COALESCE(excluded.pinned, chat.pinned)').run(account, chat, stamp, imported ? 1 : 0, pinned === null ? null : (pinned ? 1 : 0)),
+    setChatPinned: (account, chat, pinned) => db.prepare('UPDATE chat SET pinned = ? WHERE account = ? AND chat = ?').run(pinned ? 1 : 0, account, chat),
     // Stores a delivery once; false when its key is already there.
     addEvent({ key, account, name, at, body }) {
       if (db.prepare('SELECT 1 FROM event WHERE key = ?').get(key)) return false;
@@ -870,6 +872,35 @@ function create({ dir, siteId, site, now = () => Date.now(), sync = { every: SYN
       const code = answer.status === 400 ? 'send-refused' : answer.status === 404 ? 'media-unavailable' : answer.status === 409 ? 'not-connected' : 'gateway-failed';
       throw problem(code);
     },
+    'POST /api/wa/pin': async req => {
+      employee(req);
+      const config = settings();
+      const body = await readJson(req);
+      const account = typeof body.account === 'string' ? body.account : '';
+      const chat = typeof body.chat === 'string' ? body.chat : '';
+      const pin = body.pin;
+      if (!ACCOUNT.test(account) || !CHAT.test(chat) || typeof pin !== 'boolean') throw problem('invalid-request');
+      const row = store.account(account);
+      if (!row) throw problem('unknown-account');
+      const answer = await ask(config, 'POST', `/api/sessions/${row.session}/chats/pin`, { chatId: chat, pin });
+      if (answer.status === 200 || answer.status === 201) {
+        const synced = answer.body?.success !== false;
+        if (synced) store.setChatPinned(row.id, chat, pin);
+        console.log(`wa pin ok account=${row.id} pin=${pin ? 1 : 0} synced=${synced ? 1 : 0}`);
+        return { ok: true, pin, synced, ...(synced ? {} : { reason: 'pin-limit' }) };
+      }
+      const code = answer.status === 400 ? 'send-refused' : answer.status === 404 ? 'media-unavailable' : answer.status === 409 ? 'not-connected' : 'gateway-failed';
+      throw problem(code);
+    },
+    'POST /api/wa/sync': async req => {
+      employee(req);
+      settings();
+      const t = now();
+      if (t - lastManualSyncAt < 15000) return { ok: true, started: false };
+      lastManualSyncAt = t;
+      syncAll().catch(() => {});
+      return { ok: true, started: true };
+    },
     'GET /api/wa/media': media,
     'GET /api/wa/avatar': avatar,
     'POST /api/wa/transcribe': transcribe,
@@ -943,6 +974,7 @@ function create({ dir, siteId, site, now = () => Date.now(), sync = { every: SYN
   // chats that hold something newer than what is known here. Chats are read one after the other, with a pause,
   // so that the number is not kept busy.
   const syncing = new Set();
+  let lastManualSyncAt = 0;
   async function syncAccount(account) {
     const config = loadConfig();
     const row = store.account(account);
@@ -956,7 +988,17 @@ function create({ dir, siteId, site, now = () => Date.now(), sync = { every: SYN
         const id = String(chat.id || ''), stamp = Number(chat.timestamp) || 0;
         if (chat.isGroup || (chat.kind || 'individual') !== 'individual' || !CHAT.test(id)) continue;
         const known = store.chat(account, id);
-        if (known?.imported && stamp <= known.stamp) continue;
+        const pinned = chat.pinned ? 1 : 0;
+        const pinChanged = Boolean(known?.imported) && ((known.pinned === 1) !== Boolean(pinned));
+        if (known?.imported && stamp <= known.stamp) {
+          if (!pinChanged) continue;
+          const at = new Date(now()).toISOString();
+          const phone = id.endsWith('@c.us') ? id.split('@')[0] : '';
+          store.addEvent({ key: `chat_pin_${account}_${id}_${pinned}_${now()}`, account, name: 'sync.chat', at, body: JSON.stringify({ chatId: id, name: String(chat.name || ''), phone, unread: Number(chat.unreadCount) || 0, timestamp: stamp, pinned: Boolean(pinned) }) });
+          store.keepChat(account, id, stamp, true, pinned);
+          wake();
+          continue;
+        }
         const history = await ask(config, 'GET', `/api/sessions/${row.session}/messages/${encodeURIComponent(id)}/history?limit=${SYNC_MESSAGES}`);
         // A number that is no longer connected ends the run; any other refusal only skips this chat.
         if (history.status === 409 || history.status === 503) break;
@@ -965,7 +1007,8 @@ function create({ dir, siteId, site, now = () => Date.now(), sync = { every: SYN
         const contact = id.endsWith('@lid') ? await ask(config, 'GET', `/api/sessions/${row.session}/contacts/${encodeURIComponent(id)}`) : null;
         const phone = contact ? digits(contact.status === 200 ? contact.body?.number : '') : id.split('@')[0];
         const at = new Date(now()).toISOString();
-        store.addEvent({ key: `chat_${account}_${id}_${stamp}`, account, name: 'sync.chat', at, body: JSON.stringify({ chatId: id, name: String(chat.name || ''), phone, unread: Number(chat.unreadCount) || 0, timestamp: stamp }) });
+        const pinField = pinned ? { pinned: true } : known?.pinned === 1 ? { pinned: false } : {};
+        store.addEvent({ key: `chat_${account}_${id}_${stamp}`, account, name: 'sync.chat', at, body: JSON.stringify({ chatId: id, name: String(chat.name || ''), phone, unread: Number(chat.unreadCount) || 0, timestamp: stamp, ...pinField }) });
         for (const m of history.body) {
           if (!m || typeof m.id !== 'string' || !m.id || SYNC_SKIP.includes(m.type)) continue;
           if (store.hasMessage(account, m.id)) continue;
@@ -975,7 +1018,7 @@ function create({ dir, siteId, site, now = () => Date.now(), sync = { every: SYN
             messages += 1;
           }
         }
-        store.keepChat(account, id, stamp, true);
+        store.keepChat(account, id, stamp, true, pinned);
         chats += 1;
         wake();
         if (sync.pause) await new Promise(resolve => setTimeout(resolve, sync.pause));

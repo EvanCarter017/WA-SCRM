@@ -961,9 +961,15 @@
     if (!c) return;
     if (c.pinned) delete c.pinned;
     else c.pinned = true;
+    const pinned = Boolean(c.pinned);
+    if (!pinned) delete c.waPinned;
     persist();
     render();
-    toast(c.pinned ? `已置顶「${c.name}」。` : `已取消置顶「${c.name}」。`);
+    if (c.waChat && account(c.account)?.state === 'online' && typeof openwaPinChat === 'function') {
+      openwaPinChat(c, pinned);
+    } else {
+      toast(pinned ? `已置顶「${c.name}」（仅 SCRM 本地置顶）。` : `已取消置顶「${c.name}」。`);
+    }
   }
   function lcAckReply(id) {
     const c = customer(id);

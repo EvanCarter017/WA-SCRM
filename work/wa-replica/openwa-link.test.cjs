@@ -27,7 +27,7 @@ for (const level of ['log', 'error']) {
 }
 
 // ---- the stand-in for OpenWA ----
-const gw = { sessions: new Map(), hooks: new Map(), sends: [], files: [], reacts: [], calls: [], sendMode: 'ok', replies: new Map(), chats: new Map(), history: new Map(), contacts: new Map(), media: new Map(), pictures: new Map() };
+const gw = { sessions: new Map(), hooks: new Map(), sends: [], files: [], reacts: [], pins: [], pinLimit: false, calls: [], sendMode: 'ok', replies: new Map(), chats: new Map(), history: new Map(), contacts: new Map(), media: new Map(), pictures: new Map() };
 const uuid = () => crypto.randomUUID();
 const gwSession = name => ({ id: uuid(), name, status: 'created', phone: null, pushName: null, connectedAt: null, lastActive: null, createdAt: new Date(clock).toISOString(), updatedAt: new Date(clock).toISOString(), lastError: null, restriction: null, engineLoaded: false });
 const publicHook = ({ secret, ...hook }) => hook;
@@ -133,6 +133,13 @@ const gateway = http.createServer((req, res) => {
       if (session.status !== 'ready') return fail(409, 'Conflict', 'Session is not connected. The WhatsApp client is not ready.');
       gw.reacts.push({ sessionId, body });
       return answer(200, { ok: true });
+    }
+    if (action === 'chats' && third === 'pin' && !fourth) {
+      if (!started) return fail(400, 'Bad Request', `Session '${sessionId}' is not active`);
+      if (session.status !== 'ready') return fail(409, 'Conflict', 'Session is not connected. The WhatsApp client is not ready.');
+      gw.pins.push({ sessionId, body });
+      const ok = !body.pin || !gw.pinLimit;
+      return answer(200, { success: ok });
     }
     return fail(404, 'Not Found', 'Cannot ' + req.method + ' ' + req.url);
   });
@@ -1055,4 +1062,59 @@ test('P3-fix & reactions: POST /api/wa/react, incoming message.reaction webhook,
   await deliver(session.id, 'message.received', { id: 'false_15550001111@c.us_LEAK1', from: chat, to: '15550000000@c.us', chatId: chat, body: 'must-not-leak', type: 'text', timestamp: Math.floor(clock / 1000), fromMe: false, isGroup: false, kind: 'individual' });
   const woken = await waiting;
   assert.equal(woken.status, 401, 'revoked session must get 401 on long-poll wakeup');
+});
+
+test('bidirectional chat pinning: POST /api/wa/pin (with 3-pin cap fallback), phone pin/unpin sync without history refetch, and POST /api/wa/sync throttle', async () => {
+  const session = gwSessionOf('a1');
+  session.status = 'ready';
+  const chat = '15550001111@c.us';
+  gw.pins.length = 0;
+  gw.pinLimit = false;
+  // 1. SCRM -> WhatsApp pin & unpin
+  const p1 = await post('/api/wa/pin', { account: 'a1', chat, pin: true });
+  assert.deepEqual([p1.status, p1.json], [200, { ok: true, pin: true, synced: true }]);
+  gw.pinLimit = true;
+  const pLimit = await post('/api/wa/pin', { account: 'a1', chat, pin: true });
+  assert.deepEqual([pLimit.status, pLimit.json], [200, { ok: true, pin: true, synced: false, reason: 'pin-limit' }]);
+  gw.pinLimit = false;
+  const pUn = await post('/api/wa/pin', { account: 'a1', chat, pin: false });
+  assert.deepEqual([pUn.status, pUn.json], [200, { ok: true, pin: false, synced: true }]);
+  assert.equal((await post('/api/wa/pin', { account: 'a1', chat: '120363@g.us', pin: true })).status, 400);
+  assert.equal((await post('/api/wa/pin', { account: 'a1', chat, pin: 'yes' })).status, 400);
+  assert.deepEqual(gw.pins.map(x => x.body), [
+    { chatId: chat, pin: true },
+    { chatId: chat, pin: true },
+    { chatId: chat, pin: false },
+  ]);
+
+  // 2. WhatsApp -> SCRM pin & unpin sync without re-fetching history when timestamp is unchanged
+  const t = 1795200000;
+  gw.chats.set(session.id, [{ id: chat, name: 'Pin Test', isGroup: false, kind: 'individual', unreadCount: 0, timestamp: t, pinned: false }]);
+  gw.history.set(chat, []);
+  await link.sync('a1');
+  const historyBefore = gw.calls.filter(c => c.includes('/history')).length;
+  let cursor = link.store.lastEvent();
+  // Phone pins the chat (timestamp unchanged)
+  gw.chats.get(session.id)[0].pinned = true;
+  clock += 1000;
+  await link.sync('a1');
+  assert.equal(gw.calls.filter(c => c.includes('/history')).length, historyBefore, 'pin-only change must not refetch history');
+  await post('/api/wa/claim', { client: 'client-pin-01' });
+  const pinnedEvs = (await feed('client-pin-01', cursor)).json.events;
+  assert.equal(pinnedEvs.length, 1);
+  assert.deepEqual([pinnedEvs[0].kind, pinnedEvs[0].chat, pinnedEvs[0].pinned], ['chat', chat, true]);
+  cursor = link.store.lastEvent();
+  // Phone unpins the chat (timestamp unchanged)
+  gw.chats.get(session.id)[0].pinned = false;
+  clock += 1000;
+  await link.sync('a1');
+  assert.equal(gw.calls.filter(c => c.includes('/history')).length, historyBefore, 'unpin-only change must not refetch history');
+  const unpinnedEvs = (await feed('client-pin-01', cursor)).json.events;
+  assert.equal(unpinnedEvs.length, 1);
+  assert.deepEqual([unpinnedEvs[0].kind, unpinnedEvs[0].chat, unpinnedEvs[0].pinned], ['chat', chat, false]);
+
+  // 3. POST /api/wa/sync triggers once and throttles within 15s
+  const s1 = await post('/api/wa/sync', {});
+  const s2 = await post('/api/wa/sync', {});
+  assert.deepEqual([s1.status, s1.json, s2.status, s2.json], [200, { ok: true, started: true }, 200, { ok: true, started: false }]);
 });

@@ -2156,6 +2156,25 @@ function lcShortDueLabel(due, now = Date.now()) {
       return toast(openwaProblem(answer));
     }
   }
+  // Syncs chat pin/unpin with WhatsApp (up to WhatsApp's 3-pin cap; extra pins stay safely as SCRM-local pins).
+  async function openwaPinChat(c, pinned) {
+    if (!c?.waChat || !c.account) return;
+    const answer = await openwaCall('POST', 'pin', { account: c.account, chat: c.waChat, pin: Boolean(pinned) });
+    if (pinned) {
+      if (answer.status === 200 && answer.body?.synced) {
+        if (c.pinned) { c.waPinned = true; persist(); }
+        return toast(`已置顶「${c.name}」（已同步到 WhatsApp）。`);
+      }
+      delete c.waPinned;
+      persist();
+      if (answer.status === 200 && answer.body?.reason === 'pin-limit') {
+        return toast(`已置顶「${c.name}」（WhatsApp 已满 3 个置顶上限，已仅在 SCRM 本地置顶）。`);
+      }
+      return toast(`已置顶「${c.name}」（暂未同步到手机，已仅在 SCRM 本地置顶）。`);
+    }
+    if (answer.status === 200 && answer.body?.synced) return toast(`已取消置顶「${c.name}」（已同步到 WhatsApp）。`);
+    toast(`已取消置顶「${c.name}」。`);
+  }
   function openwaReactBarOpen(c, m, x, y, bubbleEl) {
     openwaReactBarClose();
     openwaReactDetailClose();
@@ -2579,6 +2598,7 @@ function lcShortDueLabel(due, now = Date.now()) {
       waChat: drop.waChat,
       unread: Math.max(Number(keep.unread) || 0, Number(drop.unread) || 0),
       star: keep.star || drop.star, pinned: keep.pinned || drop.pinned,
+      ...(keep.waPinned || drop.waPinned ? { waPinned: true } : {}),
       tags: [...new Set([...(keep.tags || []), ...(drop.tags || [])])],
       notes,
       tier: keep.tier || drop.tier || '',
@@ -2714,13 +2734,20 @@ function lcShortDueLabel(due, now = Date.now()) {
     if (c && !c.phone && e.phone) c.phone = '+' + e.phone;
     if (e.kind === 'chat') {
       // A chat that is on the number, found while catching up: its customer, the number where WhatsApp tells it,
-      // and how many messages are unread there.
-      const before = c ? c.phone + '|' + c.unread : '';
+      // how many messages are unread there, and its WhatsApp pin state (preserving extra SCRM-only local pins).
+      const before = c ? `${c.phone}|${c.unread}|${Boolean(c.pinned)}|${Boolean(c.waPinned)}` : '';
       c ||= openwaNewCustomer(a, { ...e, history: true });
       if (!c.phone && e.phone) c.phone = '+' + e.phone;
       const lastMsg = (data.messages[c.id] || []).at(-1);
       c.unread = e.unread === 0 && lastMsg?.side === 'out' ? 0 : Math.max(Number(c.unread) || 0, e.unread);
-      return before !== c.phone + '|' + c.unread;
+      if (e.pinned === true) {
+        c.pinned = true;
+        c.waPinned = true;
+      } else if (e.pinned === false && c.waPinned) {
+        delete c.pinned;
+        delete c.waPinned;
+      }
+      return before !== `${c.phone}|${c.unread}|${Boolean(c.pinned)}|${Boolean(c.waPinned)}`;
     }
     c ||= openwaNewCustomer(a, e);
     const list = data.messages[c.id] ??= conversationMessages(c);
@@ -2873,6 +2900,7 @@ function lcShortDueLabel(due, now = Date.now()) {
                 if (link ? openwaSetState(a, link) : a.linked && openwaSetState(a, { state: 'missing' })) applied = true;
               }
               if (applied) persist();
+              openwaCall('POST', 'sync', {}).catch(() => {});
             }
           }
           applied = true;
@@ -2948,6 +2976,11 @@ function lcShortDueLabel(due, now = Date.now()) {
   });
   addEventListener('pagehide', () => {
     if (openwaPairing && !openwaPairing.done) openwaStopScan(openwaPairing.accountId, { keepalive: true });
+  });
+  document.addEventListener('click', event => {
+    if (event.target.closest?.('[data-action="refreshUI"]') && openwaServer?.configured) {
+      openwaCall('POST', 'sync', {}).catch(() => {});
+    }
   });
   setTimeout(openwaListen, 0);
 
@@ -4093,9 +4126,15 @@ function lcShortDueLabel(due, now = Date.now()) {
     if (!c) return;
     if (c.pinned) delete c.pinned;
     else c.pinned = true;
+    const pinned = Boolean(c.pinned);
+    if (!pinned) delete c.waPinned;
     persist();
     render();
-    toast(c.pinned ? `已置顶「${c.name}」。` : `已取消置顶「${c.name}」。`);
+    if (c.waChat && account(c.account)?.state === 'online' && typeof openwaPinChat === 'function') {
+      openwaPinChat(c, pinned);
+    } else {
+      toast(pinned ? `已置顶「${c.name}」（仅 SCRM 本地置顶）。` : `已取消置顶「${c.name}」。`);
+    }
   }
   function lcAckReply(id) {
     const c = customer(id);
