@@ -189,7 +189,7 @@ const serveSource = read(path.join(__dirname, 'serve.cjs'));
 for (const required of ["server: { name: '服务器中转', run: (capabilityId, input) => capabilityId === 'voice.transcribe' ? aiRelayTranscribe(input) : capabilityId === 'reply.rewrite' ? aiRelayRewrite(input) : capabilityId === 'translate.outbound' ? aiRelayReply(input) : aiRelayTranslate(input) },", "fetch('/api/ai/translate', {", "fetch('/api/ai/status')", 'const providerId = aiRuntime.provider;', "to: aiSettings().readLanguage }", 'data-ai-setting="readLanguage"', 'aiDetectRelay();']) {
   assert(aiSource.includes(required), `fidelity-ai.js is missing ${required}`);
 }
-for (const required of ['process.env.WA_SCRM_AI_ENV', "Authorization: 'Bearer ' + config.key", 'module.exports = { handle, close, loadConfig, loadVoiceConfig, parseEnv, transcribeAudio, translationPrompt, replyPrompt, rewritePrompt };', "gemini: { name: 'Google Gemini', baseUrl: 'https://generativelanguage.googleapis.com/v1beta', model: 'gemini-3.5-transcribe', native: 'gemini' },", "headers: { 'Content-Type': 'application/json', 'x-goog-api-key': config.key }", "const REASONING_EFFORTS = ['none', 'minimal', 'low', 'medium', 'high'];", '...(config.reasoning ? { reasoning_effort: config.reasoning } : {}),', 'if (bytes.length > (gemini ? GEMINI_VOICE_MAX : MAX_VOICE_BYTES)) throw failure(413, \'too-long\');']) {
+for (const required of ['process.env.WA_SCRM_AI_ENV', "Authorization: 'Bearer ' + config.key", 'module.exports = { handle, close, loadConfig, loadVoiceConfig, parseEnv, transcribeAudio, translationPrompt, replyPrompt, rewritePrompt, rewriteOptionsPrompt, parseRewriteOptions };', "gemini: { name: 'Google Gemini', baseUrl: 'https://generativelanguage.googleapis.com/v1beta', model: 'gemini-3.5-transcribe', native: 'gemini' },", "headers: { 'Content-Type': 'application/json', 'x-goog-api-key': config.key }", "const REASONING_EFFORTS = ['none', 'minimal', 'low', 'medium', 'high'];", '...(config.reasoning ? { reasoning_effort: config.reasoning } : {}),', 'if (bytes.length > (gemini ? GEMINI_VOICE_MAX : MAX_VOICE_BYTES)) throw failure(413, \'too-long\');']) {
   assert(relaySource.includes(required), `ai-relay.cjs is missing ${required}`);
 }
 assert(!/console\.(log|error)\([^\n]*(config\.key|\.text\b(?!\.length)|input\b)/.test(relaySource), 'the relay must not log the key or message text');
@@ -687,14 +687,17 @@ const whatsappCss = read(path.join(__dirname, 'fidelity.css'));
 for (const required of ['.fidelity:has(#view .inbox-page) #workspace-tabs { display:none; }', '.fidelity .fid-wa .inbox-layout { height:calc(100dvh - 92px);', '.fidelity:has(#view .inbox-page) #dialog.fid-dialog::backdrop { clip-path:inset(56px 0 0 240px); }', '.fidelity .message-meta { float:right;', '.fidelity .fid-wa .send-button .icon { display:block;']) {
   assert(whatsappCss.includes(required), `fidelity.css is missing ${required}`);
 }
-// 改写 (plan 092): personas as in the wa-translation browser plugin — several, named, written to its template, one the
-// default; a chat writes as the persona chosen for it, otherwise as the default; the 改写 chip has a typed reply
-// rewritten on an instruction, as the persona, in the customer's language, shown with what it means and sent by
-// Enter like a translation; translating replies does not use personas.
-for (const required of ["{ id: 'reply.rewrite', name: '改写回复',", "capabilityId === 'reply.rewrite' ? aiRelayRewrite(input)", "fetch('/api/ai/rewrite', {", 'if (!Array.isArray(settings.personas)) settings.personas = [];', 'function aiChatPersona(c) {', "if (c.aiPersona === 'none') return null;", "fidForms['ai-rewrite-form'] = (f, v) => {", "fidForms['ai-persona-form'] = (f, v) => {", "Object.assign(current, { translated: result.text, source: text, rewritten: result.text, meaning: result.preview || '' });", "if (!d.translated || d.rewritten !== d.translated) return html;"]) {
+// 改写 (plan 092 + 3-option ghost bubbles): personas on the AI page — several, named, written to its template,
+// one the default; a chat writes as the persona chosen for it, otherwise as the default; the 改写 chip opens the
+// modal and generates 3 high-distinction candidate ghost bubbles in #messages with inline edit (manual + AI 改),
+// idempotent direct send (sticky requestId), explicit cancel, and auto-cancel on the next active send.
+for (const required of ["{ id: 'reply.rewrite', name: '改写回复',", "capabilityId === 'reply.rewrite' ? aiRelayRewrite(input)", "fetch('/api/ai/rewrite', {", 'if (!Array.isArray(settings.personas)) settings.personas = [];', 'function aiChatPersona(c) {', "if (c.aiPersona === 'none') return null;", "fidForms['ai-rewrite-form'] = (f, v) => {", "fidForms['ai-persona-form'] = (f, v) => {", 'function aiGenerateCandidates(c, { text, instruction, persona }) {', 'function aiGhostAiEdit(c) {', 'async function aiGhostSend(c) {', 'function aiClearCandidates(customerId, redraw = true) {', '<div id="ai-candidates-slot"']) {
   assert(aiSource.includes(required), `fidelity-ai.js is missing ${required}`);
 }
-for (const required of ["'/api/ai/rewrite': ['rewrite', rewrite]", 'function rewritePrompt({ to, persona, previewLanguage })', 'const MAX_INSTRUCTION = 300;', 'const MAX_PERSONA = 4000;', "result.preview === undefined ? { text: result.text } : { text: result.text, preview: result.preview }"]) {
+for (const required of ['async function openwaSendDirect(c, { text, requestId, preview = \'\', zhStale = false, sourceText = \'\' }) {', 'if (typeof aiClearCandidates === \'function\') aiClearCandidates(c.id, false);']) {
+  assert(openwaSource.includes(required), `fidelity-openwa.js is missing ${required}`);
+}
+for (const required of ["'/api/ai/rewrite': ['rewrite', rewrite]", 'function rewritePrompt({ to, persona, previewLanguage })', 'function rewriteOptionsPrompt({ to, persona, previewLanguage, hasDraft })', 'function parseRewriteOptions(answer)', 'const MAX_INSTRUCTION = 300;', 'const MAX_PERSONA = 4000;', "result.preview === undefined ? { text: result.text } : { text: result.text, preview: result.preview }"]) {
   assert(relaySource.includes(required), `ai-relay.cjs is missing ${required}`);
 }
 assert(!/persona/i.test(relaySource.slice(relaySource.indexOf('function replyPrompt('), relaySource.indexOf('function replyTurn('))) && !/persona/i.test(aiSource.slice(aiSource.indexOf('function aiOutboundInput('), aiSource.indexOf('// Send guard.'))), 'translating a reply must not use a persona');

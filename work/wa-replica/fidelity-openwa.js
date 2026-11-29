@@ -540,6 +540,65 @@
     openwaRefresh();
   }
 
+  // Idempotent direct send used by AI candidate ghost bubbles: uses the caller's sticky requestId so retries
+  // after network or outcome-unknown failures hit the exact same server/OpenWA idempotency key and never send twice.
+  async function openwaSendDirect(c, { text, requestId, preview = '', zhStale = false, sourceText = '' }) {
+    if (!c || !text || !requestId) return { ok: false, error: 'invalid-request', message: '发送内容不能为空。' };
+    if (account(c.account)?.state !== 'online') return { ok: false, error: 'not-connected', message: '号码尚未连接，候选气泡已保留。' };
+    const digits = fidPhoneDigits(c.phone);
+    if (!c.waChat && digits.length < 7) return { ok: false, error: 'no-number', message: '这位客户没有可用的 WhatsApp 号码。' };
+    const answer = await openwaCall('POST', 'send', {
+      account: c.account,
+      to: c.waChat || digits + '@c.us',
+      text,
+      requestId,
+    });
+    if (answer.status !== 200) {
+      const open = answer.status === 0 || answer.status === 502 || answer.body?.error === 'outcome-unknown';
+      const errCode = answer.body?.error || 'network';
+      const list = data.messages[c.id] || [];
+      const already = list.find(m => m.side === 'out' && m.request === requestId && m.wa);
+      if (already) {
+        if (preview && !zhStale) {
+          already.translated = preview;
+          already.translatedTo = aiSettings().readLanguage;
+        }
+        if (sourceText && draft(c).text.trim() === sourceText) ui.drafts[c.id] = { text: '', translated: '', source: '' };
+        persist();
+        return { ok: true, message: already, reconciled: true };
+      }
+      const message = open ? '发送结果待确认。可再点「发送」沿用同一幂等单号重试，不会重复发出。'
+        : errCode === 'not-connected' ? '号码未连接，消息没有发出。'
+        : errCode === 'request-conflict' ? '内容已变更，请重新点击「发送」。'
+        : '消息没有发出，可稍后再点「发送」重试。';
+      return { ok: false, error: errCode, open, message };
+    }
+    const sent = answer.body;
+    const list = data.messages[c.id] ??= conversationMessages(c);
+    let message = list.find(m => m.wa === sent.messageId) || list.find(m => m.side === 'out' && m.request === requestId);
+    if (!message) {
+      message = { id: nextId('m'), side: 'out', text, time: openwaClock(sent.timestamp), at: sent.timestamp, wa: sent.messageId, request: requestId, status: 'sent' };
+      list.push(message);
+      list.sort((x, y) => (x.at || 0) - (y.at || 0));
+    } else {
+      const order = ['sending', 'unknown', 'failed', 'sent', 'delivered', 'read', 'played'];
+      const nextStatus = order.indexOf(message.status) > order.indexOf('sent') ? message.status : 'sent';
+      Object.assign(message, { text, wa: sent.messageId, at: sent.timestamp || message.at, request: requestId, status: nextStatus });
+    }
+    if (preview && !zhStale) {
+      message.translated = preview;
+      message.translatedTo = aiSettings().readLanguage;
+    } else {
+      for (const field of ['translatedTo', 'translated']) delete message[field];
+    }
+    if (list.at(-1) === message) Object.assign(c, { preview: text, translation: '', last: message.time, lastAt: message.at });
+    c.unread = 0;
+    if (sourceText && draft(c).text.trim() === sourceText) ui.drafts[c.id] = { text: '', translated: '', source: '' };
+    persist();
+    if (!message.translated && !message.translatedTo) aiTranslateInbound(c, message);
+    return { ok: true, message };
+  }
+
   // ---- sending files ----
   // Files can be attached to a conversation, ten at most: with the "+" button, by pasting them into the message
   // box, or by dropping them on the conversation. They go out one after the other, each as a message of its own
@@ -1008,6 +1067,7 @@
     const digits = fidPhoneDigits(c.phone);
     if (!c.waChat && digits.length < 7) return toast('这位客户没有可用的 WhatsApp 号码。');
     if (caption.length > OPENWA_CAPTION_MAX) return toast(`带文件发送时，文字最多 ${OPENWA_CAPTION_MAX} 个字符。`);
+    if (typeof aiClearCandidates === 'function') aiClearCandidates(c.id, false);
     held.sending = true;
     openwaShowFile(c);
     let failed = '';
@@ -1069,6 +1129,8 @@
     const d = draft(c), outgoing = d.translated && d.source === text ? d.translated : text;
     // With files attached, the text is the caption of the first: they go out together.
     if (held) return openwaSendFiles(c, held, text, outgoing);
+    // Any active outgoing message auto-cancels pending AI candidate ghost bubbles for this chat.
+    if (typeof aiClearCandidates === 'function') aiClearCandidates(c.id, false);
     // What the employee sends from here as it was typed is marked as read in the reading language and never asked
     // for. A reply that was put into the customer's language is translated back into the reading language after
     // it is sent, like a message sent from the phone (plan 066): what shows under it is what the customer reads.
@@ -1147,6 +1209,7 @@
     });
     if (!ui.drafts[keep.id]?.text && ui.drafts[drop.id]?.text) ui.drafts[keep.id] = ui.drafts[drop.id];
     delete ui.drafts[drop.id];
+    if (typeof aiTransferCandidates === 'function') aiTransferCandidates(drop.id, keep.id);
     for (const t of data.tasks) if (t.customer === drop.id) t.customer = keep.id;
     for (const record of data.chatArchives || []) if (record.customerId === drop.id) record.customerId = keep.id;
     if (data.activities[drop.id]) data.activities[keep.id] = [...data.activities[drop.id], ...(data.activities[keep.id] || [])];
@@ -1253,7 +1316,7 @@
     // WhatsApp uses for that person: the customer who holds that message is the one of this chat. Also when the
     // message's outcome was open (结果待确认; plan 075), as below.
     if (!c && e.kind === 'message' && e.fromMe) {
-      c = data.customers.find(x => x.account === a.id && !x.waChat && (data.messages[x.id] || []).some(m => m.side === 'out' && (m.wa ? m.wa === e.id : ['sending', 'unknown'].includes(m.status) && m.text === e.text)));
+      c = data.customers.find(x => x.account === a.id && !x.waChat && ((data.messages[x.id] || []).some(m => m.side === 'out' && (m.wa ? m.wa === e.id : ['sending', 'unknown'].includes(m.status) && m.text === e.text)) || (typeof aiSendingCandidateInfo === 'function' && aiSendingCandidateInfo(x.id)?.text?.trim() === String(e.text || '').trim())));
     }
     // The same for a file on its way to such a customer: no message of it exists yet, so the customer is the one
     // this number is sending a file to right now.
@@ -1309,6 +1372,8 @@
     // A file this page is sending comes through the feed before the server has answered: it is the page's own
     // message, marked like everything the page sends.
     if (e.fromMe && openwaFiles.get(c.id)?.sending) message.translatedTo = aiSettings().readLanguage;
+    const sendingGhost = e.fromMe && typeof aiSendingCandidateInfo === 'function' ? aiSendingCandidateInfo(c.id) : null;
+    if (sendingGhost && sendingGhost.text.trim() === String(e.text || '').trim()) message.request = sendingGhost.requestId;
     list.push(message);
     list.sort((x, y) => (x.at || 0) - (y.at || 0));
     if (list.at(-1) === message) Object.assign(c, { preview: text, translation: '', last: message.time, lastAt: e.at });
@@ -1317,8 +1382,10 @@
       const closed = lcIsClosed(c);
       c.unread = (Number(c.unread) || 0) + 1;
       if (closed) lcLog(c.id, 'inbound', '已结束跟进的客户主动发来新消息（触发复联信号）');
-    } else if (e.fromMe && !e.history && (Number(c.unread) || 0) > 0) {
-      c.unread = 0;
+      if (typeof aiMarkCandidatesStale === 'function') aiMarkCandidatesStale(c.id);
+    } else if (e.fromMe && !e.history) {
+      if ((Number(c.unread) || 0) > 0) c.unread = 0;
+      if (!sendingGhost && typeof aiClearCandidates === 'function') aiClearCandidates(c.id, false);
     }
     if (!e.history && e.type === 'text' && e.text) aiTranslateInbound(c, message);
     return true;

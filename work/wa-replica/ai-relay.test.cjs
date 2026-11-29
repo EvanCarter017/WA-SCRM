@@ -326,6 +326,10 @@ test('rewrite: bad requests are refused before the service is called', async () 
   await refused({ body: { ...ok, text: 'x'.repeat(4001) } }, 413, 'too-long');
   await refused({ body: { ...ok, instruction: 'x'.repeat(301) } }, 413, 'too-long');
   await refused({ body: { ...ok, persona: 'x'.repeat(4001) } }, 413, 'too-long');
+  await refused({ body: { ...ok, count: 2 } }, 400, 'invalid-request');
+  await refused({ body: { ...ok, count: '3' } }, 400, 'invalid-request');
+  await refused({ body: { ...ok, count: 3, notes: 'x'.repeat(601) } }, 413, 'too-long');
+  await refused({ body: { ...ok, count: 3, context: [{ from: 'other', text: 'hi' }] } }, 400, 'invalid-request');
   await refused({ body: 'text=hi', type: 'text/plain' }, 415, 'invalid-request');
   await refused({ method: 'GET' }, 405, 'method-not-allowed');
   assert.equal(upstream.calls.length, 0);
@@ -341,6 +345,63 @@ test('rewrite: bad requests are refused before the service is called', async () 
   writeEnv(['AI_PROVIDER=openai', 'AI_MODEL=m']);
   const off = await call('/api/ai/rewrite', { body: ok });
   assert.deepEqual([off.status, off.json], [503, { error: 'not-configured', reason: 'missing-key' }]);
+});
+
+test('rewrite options (count=3): returns 3 distinct options with strategy labels, context and notes, and allows empty draft', async () => {
+  configure();
+  upstream.mode = 'ok'; upstream.calls.length = 0;
+  upstream.answer = [
+    '[Option 1 | 自然推进]',
+    '¡Con gusto, Gianna! Si necesitas algo más, escríbeme cuando quieras 😊',
+    '[Preview]',
+    '不客气 Gianna！如果还需要什么随时找我 😊',
+    '[Option 2 | 简短亲切]',
+    '¡De nada! Aquí estoy para lo que necesites.',
+    '[Preview]',
+    '不客气！有需要随时告诉我。',
+    '[Option 3 | 温和跟进]',
+    '¡Un placer ayudarte! Avísame cuando quieras revisar tu próximo pedido.',
+    '[Preview]',
+    '很乐意帮你！下次准备下单时随时告诉我。',
+  ].join('\n');
+  try {
+    const result = await call('/api/ai/rewrite', {
+      body: {
+        count: 3,
+        text: '',
+        to: '西班牙语',
+        instruction: '更地道礼貌',
+        persona: '我是谁：外贸销售',
+        previewLanguage: '中文',
+        notes: '老客户，常复购',
+        context: [{ from: 'customer', text: 'Querida gracias.' }],
+      },
+    });
+    assert.equal(result.status, 200);
+    assert.equal(result.json.options.length, 3);
+    assert.deepEqual(result.json.options[0], {
+      label: '自然推进',
+      text: '¡Con gusto, Gianna! Si necesitas algo más, escríbeme cuando quieras 😊',
+      preview: '不客气 Gianna！如果还需要什么随时找我 😊',
+    });
+    assert.equal(result.json.text, result.json.options[0].text);
+    assert.equal(result.json.preview, result.json.options[0].preview);
+    const [system, user] = upstream.calls[0].body.messages;
+    assert(system.content.includes('=== Seller persona ===\n我是谁：外贸销售\n=== End ==='));
+    assert(system.content.includes('3 clearly DIFFERENT ready-to-send WhatsApp replies'));
+    assert(system.content.includes('do not add product prices or price placeholders, also not from the persona'));
+    assert(user.content.includes('老客户，常复购'));
+    assert(user.content.includes('Customer: Querida gracias.'));
+    assert(user.content.includes("Seller's instruction: 更地道礼貌"));
+    // Parser also handles Chinese brackets and single-message fallback cleanly.
+    const cnParsed = relay.parseRewriteOptions('【回复1｜热情】\nHola!\n【中文】\n你好！\n【回复2｜简短】\nHey!\n【中文】\n嗨！');
+    assert.equal(cnParsed.length, 2);
+    assert.equal(cnParsed[0].label, '热情');
+    const fallbackParsed = relay.parseRewriteOptions('[Message]\nJust one\n[Preview]\n只有一条');
+    assert.deepEqual(fallbackParsed, [{ label: '推荐方案', text: 'Just one', preview: '只有一条' }]);
+  } finally {
+    upstream.answer = null;
+  }
 });
 
 test('speech to text: the voice settings, what is sent to the service, and its answers as text or plain error codes', async () => {
