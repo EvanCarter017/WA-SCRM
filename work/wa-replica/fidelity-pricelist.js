@@ -16,6 +16,8 @@
     'no-prices': '文件里没有找到价格列：价格一列的内容应为数字。',
   };
   const PRICE_QUOTE_ROWS = 50;
+  const PRICE_MATCH_VISIBLE = 3;
+  const priceMatchExpanded = new Set();
   const priceView = { query: '', quote: '', pending: null, picked: [], source: 'shared', quoteList: null };
   ui.pageSizes.prices ||= 20;
 
@@ -183,10 +185,64 @@
     </div>`, fidButton('确认使用', 'priceUse', '', 'blue') + fidButton('取 消', 'close'), true);
   }
 
-  // ---- conversation: the button "报价" and its dialog ----
+  // ---- conversation: the button "报价", its dialog, and inline bubble quote match box ----
   // Called by the message box (see build-fidelity.cjs); a function declaration, so it exists from the start.
   function priceQuoteButton() {
     return `<button type="button" class="price-quote-button" data-action="priceQuote" aria-label="报价" title="从价格表选择产品，把价格放入消息框">${icon('ListOrdered')}<span>报价</span></button>`;
+  }
+  function priceMatchSources() {
+    const shared = sharedPriceList(), mine = priceList();
+    if (!shared && !mine) return [];
+    const preferred = priceView.source === 'personal' && mine ? 'personal' : (shared ? 'shared' : 'personal');
+    const out = [];
+    if (preferred === 'shared' && shared) out.push({ src: 'shared', list: shared });
+    if (preferred === 'personal' && mine) out.push({ src: 'personal', list: mine });
+    if (shared && preferred !== 'shared') out.push({ src: 'shared', list: shared });
+    if (mine && preferred !== 'personal') out.push({ src: 'personal', list: mine });
+    return out;
+  }
+  function priceMatchDollar(list, at, value) {
+    const shown = priceShown(list, at, value);
+    if (!shown) return '';
+    return /[$€£¥₹₽₩₫฿]|^[A-Z]{2,3}\s/.test(shown) ? shown : `$${shown}`;
+  }
+  function priceMatchMessageText(c, m) {
+    if (!m || m.revoked) return '';
+    const body = typeof openwaCaption === 'function' ? openwaCaption(c, m) : (m.text || '');
+    return String(body || m.transcript || '').trim();
+  }
+  // Renders a compact quote card beside both inbound and outbound bubbles when message text matches catalog items.
+  function priceMatchSideHTML(c, m) {
+    const matcher = window.WA_PRICE_FILE?.match;
+    if (typeof matcher !== 'function') return '';
+    const text = priceMatchMessageText(c, m);
+    if (!text) return '';
+    const sources = priceMatchSources();
+    if (!sources.length) return '';
+    const found = [], seen = new Set();
+    for (const { src, list } of sources) {
+      for (const hit of matcher(text, list, { limit: 16 })) {
+        const key = priceFold(hit.code || hit.name);
+        if (!key || seen.has(key)) continue;
+        seen.add(key);
+        const priceText = priceMatchDollar(list, hit.at, hit.price);
+        if (!priceText) continue;
+        found.push({ src, hit, priceText });
+      }
+    }
+    if (!found.length) return '';
+    const msgKey = String(m.id || m.wa || `${m.side || ''}:${m.at || ''}:${text.slice(0, 24)}`);
+    const expanded = priceMatchExpanded.has(msgKey);
+    const shown = expanded ? found : found.slice(0, PRICE_MATCH_VISIBLE);
+    const rest = found.length - shown.length;
+    const rows = shown.map(({ src, hit, priceText }) => {
+      const tip = [hit.name && hit.name !== hit.code ? hit.name : '', hit.spec, priceText].filter(Boolean).join(' · ');
+      return `<div class="wa-pm-item" title="${esc(tip || hit.code)}"><strong class="wa-pm-code">${esc(hit.code)}</strong><span class="wa-pm-price">${esc(priceText)}</span><button type="button" class="wa-pm-fill" data-action="priceMatchFill" data-src="${src}" data-row="${hit.row}" data-at="${hit.at}" aria-label="填入 ${esc(hit.code)} 报价">填入</button></div>`;
+    }).join('');
+    const toggle = found.length > PRICE_MATCH_VISIBLE
+      ? `<button type="button" class="wa-pm-more" data-action="priceMatchExpand" data-id="${esc(msgKey)}">${expanded ? '收起' : `展开其余 ${rest} 项`}</button>`
+      : '';
+    return `<aside class="wa-price-match-box" aria-label="匹配报价">${rows}${toggle}</aside>`;
   }
   function priceQuoteRows() {
     const list = priceQuoteList();
@@ -337,6 +393,32 @@
       box.dispatchEvent(new Event('input', { bubbles: true }));
       box.focus();
       box.setSelectionRange(box.value.length, box.value.length);
+    },
+    priceMatchFill: (id, btn) => {
+      const box = $('#composer-text');
+      if (!box || !btn) return;
+      const src = btn.dataset.src;
+      const list = src === 'shared' ? sharedPriceList() : priceList();
+      const entry = list?.rows?.[Number(btn.dataset.row)];
+      const at = Number(btn.dataset.at);
+      const rawValue = entry?.prices?.[at];
+      if (!entry || !rawValue) return toast('未找到对应报价，请刷新后重试。');
+      const shown = priceShown(list, at, rawValue);
+      const formatted = /[$€£¥₹₽₩₫฿]|^[A-Z]{2,3}\s/.test(shown) ? rawValue : priceMatchDollar(list, at, rawValue);
+      const line = priceLine(list, entry, at, formatted);
+      const before = box.value.replace(/\s+$/, '');
+      box.value = (before ? before + '\n' : '') + line;
+      box.dispatchEvent(new Event('input', { bubbles: true }));
+      box.focus();
+      box.setSelectionRange(box.value.length, box.value.length);
+      toast(`已填入 ${entry.code || entry.name} 报价`);
+    },
+    priceMatchExpand: id => {
+      if (!id) return;
+      if (priceMatchExpanded.has(id)) priceMatchExpanded.delete(id);
+      else priceMatchExpanded.add(id);
+      if (typeof openwaRefresh === 'function') openwaRefresh();
+      else render();
     },
   });
 

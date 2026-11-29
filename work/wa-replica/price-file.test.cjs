@@ -253,3 +253,147 @@ test('a part that unpacks to more than the limit is refused, whatever size the a
   await refused(honest, 'unreadable');
   await refused(zip({ 'xl/workbook.xml': '<workbook/>', 'xl/worksheets/sheet1.xml': huge }, { lie: 1000 }), 'unreadable');
 });
+
+// ---- message product matching (code, full name, alias, substring + dosage narrowing) ----
+const { match } = require('./fidelity-pricefile.js');
+
+const SAMPLE_LIST = {
+  currency: 'USD',
+  columns: { code: '简称', name: '名称', spec: '规格', prices: ['售价'] },
+  rows: [
+    { code: 'TR10', name: 'Tirzepatide', spec: '10mg*10 vials', prices: ['40'] },
+    { code: 'TR20', name: 'Tirzepatide', spec: '20mg*10 vials', prices: ['70'] },
+    { code: 'TR30', name: 'Tirzepatide', spec: '30mg*10 vials', prices: ['100'] },
+    { code: 'TR60', name: 'Tirzepatide', spec: '60mg*10 vials', prices: ['185'] },
+    { code: 'TR100', name: 'Tirzepatide', spec: '100mg*10 vials', prices: ['290'] },
+    { code: 'RT20', name: 'Retatrutide', spec: '20mg*10 vials', prices: ['80'] },
+    { code: 'RT40', name: 'Retatrutide', spec: '40mg*10 vials', prices: ['140'] },
+    { code: 'RT60', name: 'Retatrutide', spec: '60mg*10 vials', prices: ['195'] },
+    { code: 'SM2', name: 'Semaglutide', spec: '2mg*10 vials', prices: ['22'] },
+    { code: 'SM20', name: 'Semaglutide', spec: '20mg*10 vials', prices: ['68'] },
+    { code: 'CU50', name: 'GHK-CU', spec: '50mg*10 vials', prices: ['35'] },
+    { code: 'CU100', name: 'GHK-CU', spec: '100mg*10 vials', prices: ['58'] },
+    { code: 'BC5', name: 'BPC 157', spec: '5mg*10 vials', prices: ['30'] },
+    { code: 'BC10', name: 'BPC 157', spec: '10mg*10 vials', prices: ['52'] },
+    { code: 'TB5(BT)', name: 'TB500(Thymosin B4 Acetate)', spec: '5mg*10 vials', prices: ['45'] },
+    { code: 'TB10(BT)', name: 'TB500(Thymosin B4 Acetate)', spec: '10mg*10 vials', prices: ['78'] },
+    { code: 'BB10', name: 'BPC-157 + TB-500', spec: '5mg+5mg*10 vials', prices: ['66'] },
+    { code: 'MT-2', name: 'Melanotan II', spec: '10mg*10 vials', prices: ['32'] },
+    { code: 'KLOW80', name: 'KLOW Blend', spec: '80mg*10 vials', prices: ['115'] },
+    { code: 'GLOW70', name: 'GLOW Blend', spec: '70mg*10 vials', prices: ['95'] },
+    { code: 'Lipo-C', name: 'Lipo-C', spec: '10ml*10 vials', prices: ['55'] },
+    { code: 'TR20/RT40', name: 'Tirz+Reta Combo', spec: '60mg*10 vials', prices: ['175'] },
+    { code: 'NJ500', name: 'NAD+', spec: '500mg*10 vials', prices: ['62'] },
+    { code: 'KP10', name: 'LYSINE-PROLINE-VALINE(KPV)', spec: '10mg*10 vials', prices: ['44'] },
+    { code: 'G10k', name: 'HCG', spec: '10000iu*10 vials', prices: ['88'] },
+    { code: 'CJC5N', name: 'CJC-1295 no DAC', spec: '5mg*10 vials', prices: ['56'] },
+    { code: 'CJC5W', name: 'CJC-1295 with DAC', spec: '5mg*10 vials', prices: ['68'] },
+    { code: 'TI', name: 'Titanium Vial Cap', spec: '100pcs', prices: ['12'] },
+    { code: 'LB', name: 'Lemon Bottle', spec: '10ml*5 vials', prices: ['48'] },
+    { code: '322', name: 'Special Vial 322', spec: '10ml', prices: ['25'] },
+    { code: '10AM', name: '5-amino-1mg', spec: '10mg*10 vials', prices: ['54'] },
+    { code: '50AM', name: '5-amino-1mg', spec: '50mg*10 vials', prices: ['120'] },
+    { code: 'WA10', name: 'bac.water', spec: '10ml*10 vials', prices: ['18'] },
+  ],
+};
+
+const codes = (text, list = SAMPLE_LIST) => match(text, list).map(m => m.code);
+
+test('match finds exact product codes regardless of case, spacing, hyphen or parenthetical suffix', () => {
+  assert.deepEqual(codes('Tr60'), ['TR60']);
+  assert.deepEqual(codes('tr20'), ['TR20']);
+  assert.deepEqual(codes('Hi, price for TR-60 and RT 40?'), ['TR60', 'RT40']);
+  assert.deepEqual(codes('有TR60mg现货吗？'), ['TR60']);
+  assert.deepEqual(codes('MT2 please'), ['MT-2']);
+  assert.deepEqual(codes('Need TB5 and LipoC'), ['TB5(BT)', 'Lipo-C']);
+  assert.deepEqual(codes('Quote TR20+RT40'), ['TR20/RT40']);
+  assert.deepEqual(codes('TR100 only'), ['TR100']);
+  assert.deepEqual(codes('SM20 price'), ['SM20']);
+});
+
+test('match resolves full names, parenthetical aliases and narrows cleanly by dosage', () => {
+  assert.deepEqual(codes('How much is Tirzepatide 30mg?'), ['TR30']);
+  assert.deepEqual(codes('GHK-Cu 50 price'), ['CU50']);
+  assert.deepEqual(codes('BPC-157 10mg please'), ['BC10']);
+  assert.deepEqual(codes('BPC-157 + TB-500 10mg'), ['BB10']);
+  assert.deepEqual(codes('NAD+ 500'), ['NJ500']);
+  assert.deepEqual(codes('Do you sell KPV?'), ['KP10']);
+  assert.deepEqual(codes('CJC-1295 no DAC 5mg'), ['CJC5N']);
+  assert.deepEqual(codes('HCG 10000iu'), ['G10k']);
+  assert.deepEqual(codes('bac water 10ml'), ['WA10']);
+  assert.deepEqual(codes('Lemon Bottle price?'), ['LB']);
+});
+
+test('match supports substring and prefix queries with dosage narrowing (including Spanish connectors)', () => {
+  assert.deepEqual(codes('What is the minimum order quantity?hola me interesa  Reta de 40 cuánto cuesta'), ['RT40']);
+  assert.deepEqual(codes('Reta 40 is $139.6'), ['RT40']);
+  assert.deepEqual(codes('Reta40多少钱'), ['RT40']);
+  assert.deepEqual(codes('Tirz 60 and Reta 20'), ['TR60', 'RT20']);
+  assert.deepEqual(codes('Reta 40 and 60'), ['RT40', 'RT60']);
+  assert.deepEqual(codes('KLOW price?'), ['KLOW80']);
+  assert.deepEqual(codes('GLOW 70mg'), ['GLOW70']);
+  assert.deepEqual(codes('BPC 10mg'), ['BC10']);
+  assert.deepEqual(codes('Tirzepatide'), ['TR10', 'TR20', 'TR30', 'TR60', 'TR100']);
+});
+
+test('match subsumes broad family name when outbound quote line already carries exact SKU code', () => {
+  assert.deepEqual(codes('Tirzepatide TR10 (10mg*10 vials): $40 x 1 = $40'), ['TR10']);
+  assert.deepEqual(codes('Tirzepatide TR10 (10mg*10 vials): $40\nRetatrutide RT40 (40mg*10 vials): $140'), ['TR10', 'RT40']);
+  assert.deepEqual(codes('a 30 mg vial of Tirze'), ['TR30']);
+  const extra = {
+    ...SAMPLE_LIST,
+    rows: [
+      ...SAMPLE_LIST.rows,
+      { code: 'MS40', name: 'MOTS-C', spec: '40mg*10 vials', prices: ['120'] },
+      { code: 'MS10', name: 'MOTS-C', spec: '10mg*10 vials', prices: ['45'] },
+      { code: 'CA20', name: 'Cardiogen', spec: '20mg*10 vials', prices: ['60'] },
+      { code: 'LC216', name: 'Lipo-C with vitamins B12', spec: '10mg*10 vials', prices: ['52'] },
+    ],
+  };
+  assert.deepEqual(codes('Mots=C 40 mg / 1 box', extra), ['MS40']);
+  assert.deepEqual(codes('LC216 · Lipo-C with vitamin B12 · 10mg*20 vials: $104', extra), ['LC216']);
+  assert.deepEqual(codes('30 y 60 minutos antes de hacer cardio.', extra), []);
+});
+
+test('match guards against false positives on casual chat, phone numbers, Spanish, clock times and short codes', () => {
+  for (const noise of [
+    'Hi',
+    'What are you up to?',
+    "I'm eating",
+    "Actually, I was just thinking of you! We have a few best-selling items right now that are super popular with our customers.",
+    'Español. Estoy en Puerto Rico',
+    'Hola, esto es para ti amigo',
+    'De nada, querida Gianna. No llega nadie me a llamado.',
+    'Call me at +1 (322) 555-0375 please',
+    'See you at 10am tomorrow',
+    'Package weighs 2 lb',
+    'I like lemon water every morning',
+    'Your skin will glow nicely',
+    'Retail store caretaker',
+    '[图片]',
+    'https://example.com/tr60-promo',
+  ]) {
+    assert.deepEqual(codes(noise), [], `unexpected match on: ${noise}`);
+  }
+  // Explicit short/numeric/time-like codes still match when clearly intended
+  assert.deepEqual(codes('Price for TI?'), ['TI']);
+  assert.deepEqual(codes('322'), ['322']);
+  assert.deepEqual(codes('code 322'), ['322']);
+  assert.deepEqual(codes('10AM'), ['10AM']);
+  assert.deepEqual(codes('50am'), ['50AM']);
+});
+
+test('match supports Chinese product names and substrings', () => {
+  const zhList = {
+    currency: 'USD',
+    columns: { code: '简称', name: '名称', spec: '规格', prices: ['售价'] },
+    rows: [
+      { code: 'SM10', name: '司美格鲁肽', spec: '10mg*10支', prices: ['45'] },
+      { code: 'TR30', name: '替尔泊肽', spec: '30mg*10支', prices: ['100'] },
+      { code: 'TR60', name: '替尔泊肽', spec: '60mg*10支', prices: ['185'] },
+    ],
+  };
+  assert.deepEqual(codes('替尔泊肽30mg多少钱', zhList), ['TR30']);
+  assert.deepEqual(codes('司美有货吗', zhList), ['SM10']);
+  assert.deepEqual(codes('你好，请问价格表发一下', zhList), []);
+});
