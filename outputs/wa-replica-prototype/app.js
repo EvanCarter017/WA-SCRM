@@ -2840,7 +2840,7 @@ function lcShortDueLabel(due, now = Date.now()) {
           <button type="button" class="wa-select-all" data-action="waSelectAll">${allVisibleChecked ? '取消全选' : '全选'}</button>
           <button type="button" class="wa-select-add" data-action="waBatchAssignList" ${checkedCount ? '' : 'disabled'} title="添加到列表">${icon('Tags')}<span>加入列表</span></button>
         </div>`
-      : `<div class="fid-wa-conversation-actions">${fidButton('新建会话','addCustomer','SquarePen','',scope.length?'':'disabled')}${fidButton('模板','quickAll','FileText','',scope.length?'':'disabled')}${fidButton('多选','waEnterSelect','CheckCircle2','wa-batch-trigger',hasChat?'title="多选会话加入列表"':'disabled')}</div>`;
+      : `<div class="fid-wa-conversation-actions">${fidButton('新建会话','addCustomer','SquarePen','',scope.length?'':'disabled')}${fidButton('多选','waEnterSelect','CheckCircle2','wa-batch-trigger',hasChat?'title="多选会话加入列表"':'disabled')}</div>`;
     const blank = scope.length
       ? (hasChat ? '选择左侧的会话开始聊天' : '这个号码还没有会话') : '扫码绑定后开始聊天';
     const blankBanner = !c ? openwaConnBannerHTML(null) : '';

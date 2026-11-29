@@ -727,9 +727,9 @@ dialog>#toast,dialog>#toast.show{transform:none}
 .lc-close-status-link { display:flex; align-items:center; flex-wrap:wrap; gap:var(--fid-px-6); font-size:var(--fid-px-12); color:var(--fid-ink); margin-bottom:var(--fid-px-6); cursor:pointer; }
 .lc-close-status-link .fid-select { height:var(--fid-px-26); width:auto; font-size:var(--fid-px-12); }
 .lc-source-select { height:var(--fid-px-26); width:auto; min-width:var(--fid-px-116); font-size:var(--fid-px-12); }
-.fid-wa-conversation-actions { display:grid; grid-template-columns:minmax(0,1fr) minmax(0,1fr) auto; gap:var(--fid-px-6); }
+.fid-wa-conversation-actions { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:var(--fid-px-6); }
 .fid-wa-conversation-actions .fid-btn { min-height:var(--fid-px-32); padding:0 var(--fid-px-8); border-radius:var(--fid-px-7); font-size:var(--fid-px-12); }
-.fid-wa-conversation-actions .wa-batch-trigger { padding:0 var(--fid-px-9); color:var(--color-text-muted); }
+.fid-wa-conversation-actions .wa-batch-trigger { color:var(--color-text-muted); }
 .fid-wa-conversation-actions .wa-batch-trigger:hover { color:#008069; border-color:#a8e2be; background:#f2fbf5; }
 .fidelity .fid-wa .conversation { min-height:var(--fid-px-74); margin:0; border-radius:0; padding:var(--fid-px-10) var(--fid-px-12); }
 .fidelity .fid-wa .conversation .avatar { width:var(--fid-px-34); height:var(--fid-px-34); }

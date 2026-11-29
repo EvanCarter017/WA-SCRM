@@ -286,9 +286,9 @@
 .lc-close-status-link { display:flex; align-items:center; flex-wrap:wrap; gap:6px; font-size:12px; color:var(--fid-ink); margin-bottom:6px; cursor:pointer; }
 .lc-close-status-link .fid-select { height:26px; width:auto; font-size:12px; }
 .lc-source-select { height:26px; width:auto; min-width:116px; font-size:12px; }
-.fid-wa-conversation-actions { display:grid; grid-template-columns:minmax(0,1fr) minmax(0,1fr) auto; gap:6px; }
+.fid-wa-conversation-actions { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:6px; }
 .fid-wa-conversation-actions .fid-btn { min-height:32px; padding:0 8px; border-radius:7px; font-size:12px; }
-.fid-wa-conversation-actions .wa-batch-trigger { padding:0 9px; color:var(--color-text-muted); }
+.fid-wa-conversation-actions .wa-batch-trigger { color:var(--color-text-muted); }
 .fid-wa-conversation-actions .wa-batch-trigger:hover { color:#008069; border-color:#a8e2be; background:#f2fbf5; }
 .fidelity .fid-wa .conversation { min-height:74px; margin:0; border-radius:0; padding:10px 12px; }
 .fidelity .fid-wa .conversation .avatar { width:34px; height:34px; }
