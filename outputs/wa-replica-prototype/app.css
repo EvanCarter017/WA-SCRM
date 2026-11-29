@@ -1514,8 +1514,10 @@ dialog>#toast,dialog>#toast.show{transform:none}
 .fid-master-import-row strong { display:block; font-size:var(--fid-px-13); }
 .fid-master-import-row small { display:block; font-size:var(--fid-px-12); color:var(--color-text-muted); margin-top:var(--fid-px-2); }
 
-/* ---- Toast polish: sits above composer input & supports manual close ---- */
-body > #toast { bottom:var(--fid-px-84); max-width:min(var(--fid-px-560), calc(100vw - var(--fid-px-32))); padding:var(--fid-px-10) var(--fid-px-14); gap:var(--fid-px-12); z-index:60; }
+/* ---- Toast polish: sits cleanly in the empty center of the top header bar (never blocks composer or chat) ---- */
+body > #toast { top:var(--fid-px-10); bottom:auto; transform:translateX(-50%) translateY(var(--fid-px-neg-8)); max-width:min(var(--fid-px-520), calc(100vw - var(--fid-px-32))); padding:var(--fid-px-7) var(--fid-px-14); gap:var(--fid-px-10); border-radius:var(--fid-px-999); font-size:var(--fid-px-13); box-shadow:0 var(--fid-px-4) var(--fid-px-16) rgba(17,24,39,.18); z-index:60; }
+body > #toast.show { transform:translateX(-50%) translateY(0); }
+@media(max-width:760px) { body > #toast { top:var(--fid-px-62); } }
 #toast .toast-close { min-width:var(--fid-px-24); min-height:var(--fid-px-24); padding:0 var(--fid-px-4); margin-left:var(--fid-px-neg-4); text-decoration:none; font-size:var(--fid-px-16); line-height:1; opacity:.78; border-radius:var(--fid-px-4); }
 #toast .toast-close:hover { opacity:1; background:color-mix(in srgb, #ffffff 14%, transparent); }
 
