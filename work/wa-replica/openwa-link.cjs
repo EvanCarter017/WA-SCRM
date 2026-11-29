@@ -211,6 +211,39 @@ function sendForm(bytes, declared = '') {
   return { type, mime: type !== 'document' ? kind : named ? declared : kind || 'application/octet-stream' };
 }
 
+function normalizeAdReferral(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const str = (v, max) => (typeof v === 'string' ? v.trim().slice(0, max) : '');
+  const sourceApp = str(raw.sourceApp, 60);
+  const sourceType = str(raw.sourceType, 60);
+  const rawUrl = str(raw.sourceUrl, 400);
+  const sourceUrl = /^https?:\/\//i.test(rawUrl) ? rawUrl : '';
+  const sourceId = str(raw.sourceId, 80);
+  const title = str(raw.title, 200);
+  const description = str(raw.description, 400);
+  const greeting = str(raw.greeting || raw.greetingMessageBody, 300);
+  const ctwaClid = str(raw.ctwaClid, 200);
+  let platform = str(raw.platform, 20).toLowerCase();
+  if (!['facebook', 'instagram', 'meta'].includes(platform)) {
+    const hay = `${sourceApp} ${sourceType} ${sourceUrl}`.toLowerCase();
+    if (/\b(instagram|ig|ig_ad|ig_post|ig_story|ig_reel)\b/.test(hay) || /instagram\.com|ig\.me/.test(hay)) platform = 'instagram';
+    else if (/\b(facebook|fb|fb_ad|fb_post|fb_page|ctwa_ad)\b/.test(hay) || /facebook\.com|fb\.me/.test(hay)) platform = 'facebook';
+    else if (sourceId || title || ctwaClid || sourceUrl) platform = 'meta';
+    else platform = '';
+  }
+  const out = {};
+  if (platform) out.platform = platform;
+  if (sourceApp) out.sourceApp = sourceApp;
+  if (sourceType) out.sourceType = sourceType;
+  if (sourceUrl) out.sourceUrl = sourceUrl;
+  if (sourceId) out.sourceId = sourceId;
+  if (title) out.title = title;
+  if (description) out.description = description;
+  if (greeting) out.greeting = greeting;
+  if (ctwaClid) out.ctwaClid = ctwaClid;
+  return Object.keys(out).length ? out : null;
+}
+
 // One stored delivery in this project's own form, or null when the page has no use for it.
 function present({ seq, account, name, at, body }) {
   const d = JSON.parse(body);
@@ -222,12 +255,14 @@ function present({ seq, account, name, at, body }) {
     const fromMe = Boolean(d.fromMe);
     const chat = String(d.chatId || (fromMe ? d.to : d.from) || '');
     const number = /^([0-9]{5,20})@c\.us$/.exec(chat);
+    const adReferral = normalizeAdReferral(d.adReferral || d.referral || d.ctwaContext);
     return {
       ...event, kind: 'message', id: String(d.id || ''), chat, fromMe, type: String(d.type || 'text'), text: String(d.body || ''),
       at: Number(d.timestamp) > 0 ? Number(d.timestamp) * 1000 : Date.parse(at),
       name: fromMe ? '' : String(d.contact?.name || d.contact?.pushName || ''),
       phone: digits(fromMe ? '' : d.senderPhone) || (number ? number[1] : ''),
       media: d.media ? { mime: String(d.media.mimetype || ''), name: String(d.media.filename || ''), size: Number(d.media.sizeBytes) || 0 } : null,
+      ...(adReferral ? { adReferral } : {}),
       // Fetched while catching up, not delivered as it happened: the page takes it over without treating it as news.
       ...(name === 'sync.message' ? { history: true } : {}),
     };

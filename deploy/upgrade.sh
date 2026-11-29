@@ -32,9 +32,19 @@ for i in $(seq 1 60); do
 done
 # Nothing of a sub-site is touched unless the provisioner is there to put it right again.
 healthy || { echo "the provisioner is not healthy: the sub-sites are left as they are" >&2; exit 1; }
-# The provisioner makes containers, it fetches no image: the one of OpenWA is fetched here when it is missing.
+# The provisioner makes containers, it fetches no image: build the thin CTWA-patched OpenWA image when configured,
+# or pull the upstream image when it is missing.
 OPENWA=$(docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' wa-scrm-provisioner | sed -n 's/^WA_SCRM_OPENWA_IMAGE=//p')
-docker image inspect "$OPENWA" > /dev/null 2>&1 || { echo "fetching $OPENWA"; docker pull -q "$OPENWA" > /dev/null; }
+if [[ "$OPENWA" == wa-scrm-openwa:* ]]; then
+  echo "building $OPENWA"
+  docker build -q -f deploy/openwa-ctwa/Dockerfile -t "$OPENWA" . > /dev/null
+else
+  docker image inspect "$OPENWA" > /dev/null 2>&1 || { echo "fetching $OPENWA"; docker pull -q "$OPENWA" > /dev/null; }
+fi
+# Optional explicit OpenWA rollout: pass --renew-openwa [site] to recreate running OpenWA container(s) onto the
+# new patched image while keeping their named Docker volume (WhatsApp auth session stays signed in, zero QR re-scan).
+RENEW_OPENWA="${2:-}"
+RENEW_SITE="${3:-}"
 # The sub-sites, each known by its OpenWA. Where that runs, the server is made anew by the provisioner — also a
 # server that an earlier run of this script took away and could not bring back. Where it is stopped, the server
 # is only removed and gets the new image when the sub-site is started the next time. A sub-site that cannot be
@@ -44,6 +54,10 @@ answers() { [ "$(docker inspect -f '{{if .State.Health}}{{.State.Health.Status}}
 LEFT=0
 while read -r SITE STATE; do
   [[ "$SITE" =~ ^[a-z0-9][a-z0-9-]{0,39}$ ]] || continue
+  WANT_OPENWA_RENEW=0
+  if [ "$RENEW_OPENWA" = "--renew-openwa" ] && ([ -z "$RENEW_SITE" ] || [ "$SITE" = "$RENEW_SITE" ]); then
+    WANT_OPENWA_RENEW=1
+  fi
   if [ "$STATE" = running ] || [ "$STATE" = restarting ]; then
     if ! docker inspect -f '{{.State.Running}}' "wa-scrm-openwa-$SITE" 2> /dev/null | grep -q true; then
       echo "sub-site $SITE: its OpenWA is no longer running; skipping site renewal" >&2
@@ -55,12 +69,20 @@ while read -r SITE STATE; do
   docker rm -f "wa-scrm-site-$SITE" > /dev/null 2>&1 || true
   # A server that could not be taken away would be started again as it is, with the old image.
   if docker inspect "wa-scrm-site-$SITE" > /dev/null 2>&1; then echo "sub-site $SITE: its old server could NOT be removed" >&2; LEFT=1; continue; fi
+  if [ "$WANT_OPENWA_RENEW" = 1 ]; then
+    echo "renewing openwa for sub-site $SITE -> $OPENWA"
+    docker stop -t 15 "wa-scrm-openwa-$SITE" > /dev/null 2>&1 || true
+    docker rm -f "wa-scrm-openwa-$SITE" > /dev/null 2>&1 || true
+    if docker inspect "wa-scrm-openwa-$SITE" > /dev/null 2>&1; then echo "sub-site $SITE: its old OpenWA could NOT be removed" >&2; LEFT=1; continue; fi
+  fi
   if [ "$STATE" != running ] && [ "$STATE" != restarting ]; then
     echo "sub-site $SITE is stopped; it gets the new image when it is started"
     continue
   fi
   docker exec -e SITE="$SITE" wa-scrm-master node -e "const secret=require('fs').readFileSync('/run/wa-scrm/provisioner.secret','utf8').trim();fetch('http://wa-scrm-provisioner:8090/sites/'+process.env.SITE+'/start',{method:'POST',headers:{Authorization:'Bearer '+secret}}).then(r=>{if(r.status!==202)console.error('sub-site',process.env.SITE,'was NOT started: the provisioner answered',r.status);process.exit(r.status===202?0:1)},()=>{console.error('sub-site',process.env.SITE,'was NOT started: the provisioner did not answer');process.exit(1)})" < /dev/null || { LEFT=1; continue; }
-  for i in $(seq 1 90); do
+  WAIT_LOOPS=90
+  [ "$WANT_OPENWA_RENEW" = 1 ] && WAIT_LOOPS=130
+  for i in $(seq 1 "$WAIT_LOOPS"); do
     answers "$SITE" && break
     sleep 2
   done

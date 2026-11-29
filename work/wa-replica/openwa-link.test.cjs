@@ -1118,3 +1118,55 @@ test('bidirectional chat pinning: POST /api/wa/pin (with 3-pin cap fallback), ph
   const s2 = await post('/api/wa/sync', {});
   assert.deepEqual([s1.status, s1.json, s2.status, s2.json], [200, { ok: true, started: true }, 200, { ok: true, started: false }]);
 });
+
+test('CTWA adReferral metadata passes cleanly from webhook to feed with platform detection and URL safety', async () => {
+  const session = gwSessionOf('a1');
+  session.status = 'ready';
+  const chat = '15550007777@c.us';
+  let cursor = link.store.lastEvent();
+  await deliver(session.id, 'message.received', {
+    id: 'false_15550007777@c.us_ADFB1',
+    from: chat,
+    to: '15550000000@c.us',
+    chatId: chat,
+    body: 'What is the minimum order quantity?',
+    type: 'text',
+    timestamp: Math.floor(clock / 1000),
+    fromMe: false,
+    isGroup: false,
+    kind: 'individual',
+    adReferral: {
+      sourceApp: 'facebook',
+      sourceType: 'ad',
+      sourceUrl: 'https://fb.me/demoAd1',
+      sourceId: '12021000000001',
+      title: 'Black Friday Wholesale',
+      greeting: 'Hello! Ask us directly.',
+    },
+  });
+  await deliver(session.id, 'message.received', {
+    id: 'false_15550007777@c.us_ADIG1',
+    from: chat,
+    to: '15550000000@c.us',
+    chatId: chat,
+    body: 'Saw your IG reel',
+    type: 'text',
+    timestamp: Math.floor(clock / 1000) + 1,
+    fromMe: false,
+    isGroup: false,
+    kind: 'individual',
+    adReferral: {
+      sourceApp: 'instagram',
+      sourceUrl: 'javascript:alert(1)',
+      title: 'IG Promo',
+    },
+  });
+  await post('/api/wa/claim', { client: 'client-ctwa-01' });
+  const evs = (await feed('client-ctwa-01', cursor)).json.events;
+  assert.equal(evs.length, 2);
+  assert.equal(evs[0].adReferral?.platform, 'facebook');
+  assert.equal(evs[0].adReferral?.title, 'Black Friday Wholesale');
+  assert.equal(evs[0].adReferral?.sourceUrl, 'https://fb.me/demoAd1');
+  assert.equal(evs[1].adReferral?.platform, 'instagram');
+  assert.equal(evs[1].adReferral?.sourceUrl, undefined, 'javascript: URLs must be stripped');
+});

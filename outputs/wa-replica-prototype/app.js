@@ -2234,14 +2234,53 @@ function lcShortDueLabel(due, now = Date.now()) {
     if (!m.wa || !openwaMediaShown[m.type] || !owner?.waChat || !owner.account) return '';
     return '/api/wa/media?account=' + encodeURIComponent(owner.account) + '&chat=' + encodeURIComponent(owner.waChat) + '&id=' + encodeURIComponent(m.wa);
   }
+  function openwaAdCardHTML(m) {
+    const ad = m?.adReferral;
+    if (!ad || typeof ad !== 'object') return '';
+    const plat = ad.platform === 'instagram' ? 'instagram' : ad.platform === 'facebook' ? 'facebook' : 'meta';
+    const label = plat === 'instagram' ? 'Instagram 广告' : plat === 'facebook' ? 'Facebook 广告' : 'Meta 广告';
+    const safeUrl = typeof ad.sourceUrl === 'string' && /^https?:\/\//i.test(ad.sourceUrl) ? ad.sourceUrl : '';
+    const title = String(ad.title || '').trim();
+    const sub = String(ad.description || ad.greeting || '').trim();
+    const link = safeUrl ? `<a class="wa-ad-card-link" href="${esc(safeUrl)}" target="_blank" rel="noopener noreferrer">查看详情</a>` : '';
+    return `<div class="wa-ad-card is-${plat}">
+      <div class="wa-ad-card-head"><span class="wa-ad-card-badge">${icon('Target')}${label}</span>${link}</div>
+      ${title ? `<div class="wa-ad-card-title">${esc(title)}</div>` : ''}
+      ${sub ? `<div class="wa-ad-card-sub">${esc(sub)}</div>` : ''}
+    </div>`;
+  }
+  function openwaApplyAdReferral(c, ad) {
+    if (!c || !ad || typeof ad !== 'object') return false;
+    let changed = false;
+    const nextSource = ad.platform === 'instagram' ? 'Instagram 广告' : ad.platform === 'facebook' ? 'Facebook 广告' : '广告投流';
+    if (!c.source || c.source === '未知来源') {
+      c.source = nextSource;
+      changed = true;
+      if (typeof lcLog === 'function') lcLog(c.id, 'inbound', `自动识别客户来源：${nextSource}${ad.title ? `（${ad.title}）` : ''}`);
+    }
+    if (!c.campaign && (ad.title || ad.sourceId)) {
+      c.campaign = ad.title || `Ad #${ad.sourceId}`;
+      changed = true;
+    }
+    if (!c.ad && (ad.description || ad.sourceUrl)) {
+      c.ad = ad.description || ad.sourceUrl;
+      changed = true;
+    }
+    if (!c.adReferral) {
+      c.adReferral = ad;
+      changed = true;
+    }
+    return changed;
+  }
   // What a message shows above its text. A picture opens in a new tab; a file is a download.
   function openwaMediaHTML(c, m) {
+    const adCard = openwaAdCardHTML(m);
     const url = esc(openwaMediaUrl(c, m)), shown = openwaMediaShown[m.type];
-    if (!url) return '';
-    if (shown === 'image') return `<a class="openwa-media" href="${url}" target="_blank" rel="noopener" aria-label="在新标签页查看${m.type === 'sticker' ? '贴图' : '图片'}"><img src="${url}" alt="${m.type === 'sticker' ? '贴图' : '图片'}" loading="lazy"></a>`;
-    if (shown === 'video') return `<div class="openwa-media"><video src="${url}" controls preload="none" aria-label="视频"></video></div>`;
-    if (shown === 'audio') return `<div class="openwa-media"><audio src="${url}" controls preload="none" aria-label="语音"></audio></div>` + aiTranscriptHTML(c, m);
-    return `<a class="openwa-file" href="${url}&amp;download=1" download>${icon('FileDown')}<span>${esc(m.file || '文件')}</span></a>`;
+    if (!url) return adCard;
+    if (shown === 'image') return adCard + `<a class="openwa-media" href="${url}" target="_blank" rel="noopener" aria-label="在新标签页查看${m.type === 'sticker' ? '贴图' : '图片'}"><img src="${url}" alt="${m.type === 'sticker' ? '贴图' : '图片'}" loading="lazy"></a>`;
+    if (shown === 'video') return adCard + `<div class="openwa-media"><video src="${url}" controls preload="none" aria-label="视频"></video></div>`;
+    if (shown === 'audio') return adCard + `<div class="openwa-media"><audio src="${url}" controls preload="none" aria-label="语音"></audio></div>` + aiTranscriptHTML(c, m);
+    return adCard + `<a class="openwa-file" href="${url}&amp;download=1" download>${icon('FileDown')}<span>${esc(m.file || '文件')}</span></a>`;
   }
   // The text under the media: the words that only stood for the media ("[图片]") are left out when it is shown.
   const openwaCaption = (c, m) => (openwaMediaUrl(c, m) && m.text === openwaMediaText[m.type] ? '' : m.text);
@@ -3786,6 +3825,11 @@ function lcShortDueLabel(due, now = Date.now()) {
     // receipt that came first found no message here and was left aside.
     const known = e.id && list.find(m => m.wa === e.id);
     if (known) {
+      if (e.adReferral && !known.adReferral) {
+        known.adReferral = e.adReferral;
+        openwaApplyAdReferral(c, e.adReferral);
+        if (known.side !== 'out' || !e.status) return true;
+      }
       const order = ['sending', 'unknown', 'sent', 'delivered', 'read', 'played'];
       if (known.side !== 'out' || !e.status || order.indexOf(e.status) <= order.indexOf(known.status)) return named;
       known.status = e.status;
@@ -3799,10 +3843,15 @@ function lcShortDueLabel(due, now = Date.now()) {
       const mine = list.find(m => m.side === 'out' && !m.wa && ['sending', 'unknown'].includes(m.status) && m.text === e.text);
       if (mine) {
         Object.assign(mine, { wa: e.id, status: e.status || 'sent' });
+        if (e.adReferral) {
+          mine.adReferral = e.adReferral;
+          openwaApplyAdReferral(c, e.adReferral);
+        }
         return true;
       }
     }
-    const message = { id: nextId('m'), side: e.fromMe ? 'out' : 'in', text, time: openwaClock(e.at), at: e.at, wa: e.id, type: e.type, ...(e.media?.name ? { file: e.media.name } : {}), ...(e.fromMe ? { status: e.status || 'sent' } : {}) };
+    const message = { id: nextId('m'), side: e.fromMe ? 'out' : 'in', text, time: openwaClock(e.at), at: e.at, wa: e.id, type: e.type, ...(e.media?.name ? { file: e.media.name } : {}), ...(e.adReferral ? { adReferral: e.adReferral } : {}), ...(e.fromMe ? { status: e.status || 'sent' } : {}) };
+    if (e.adReferral) openwaApplyAdReferral(c, e.adReferral);
     // A file this page is sending comes through the feed before the server has answered: it is the page's own
     // message, marked like everything the page sends.
     if (e.fromMe && openwaFiles.get(c.id)?.sending) message.translatedTo = aiSettings().readLanguage;
@@ -4242,7 +4291,7 @@ function lcShortDueLabel(due, now = Date.now()) {
       <label class="lc-inline-select"><span>客户状态</span><select class="fid-select" data-lc-status="${esc(c.id)}" aria-label="客户状态">${option('', '未标记', lcCustomerStatus(c))}${LC_CUSTOMER_STATUSES.map(([id, label]) => option(id, label, lcCustomerStatus(c))).join('')}</select></label>`;
   }
 
-  const LC_SOURCES = ['未知来源', '广告投流', '网站询盘', '老客转介绍', '社媒自然流', '展会或其他'];
+  const LC_SOURCES = ['未知来源', 'Facebook 广告', 'Instagram 广告', '广告投流', '网站询盘', '老客转介绍', '社媒自然流', '展会或其他'];
   const LC_CLOSE_REASONS = [
     ['已成交下单', 'converted', '已成交', true],
     ['预算不符', 'abandoned', '弃单', false],

@@ -70,6 +70,8 @@
     pendingPrice: null,
     idleExpanded: false,
     provisioned: false,
+    openwaMonitor: null,
+    openwaMonitorBusy: false,
     loading: true,
     failed: false,
     sharedBusy: false,
@@ -173,6 +175,7 @@
     const line = $('#master-workspace'), made = line && state.sites.find(entry => entry.siteId === line.dataset.id);
     if (made?.workspaceState) line.textContent = workspaceText(made.workspaceState);
     watch();
+    if (!state.openwaMonitor && !state.openwaMonitorBusy) loadOpenwaMonitor(false);
     // Hydrate live OpenWA status asynchronously per ready sub-site so one slow sub-site never blocks first paint.
     const liveTargets = state.sites.filter(entry => (!entry.workspaceState || entry.workspaceState === 'ready') && !entry.disabled);
     if (!liveTargets.length) return;
@@ -182,6 +185,20 @@
       entry.link = link.status === 200 ? link.body : null;
     }));
     if (seq !== state.loadSeq) return;
+    if (!state.open && state.tab === 'overview') render();
+  }
+  async function loadOpenwaMonitor(force = false) {
+    if (state.openwaMonitorBusy) return;
+    state.openwaMonitorBusy = true;
+    if (force && !state.open && state.tab === 'overview') render();
+    const res = await get('/api/auth/openwa-monitor' + (force ? '?refresh=1' : ''));
+    state.openwaMonitorBusy = false;
+    if (res.status === 200 && res.body && typeof res.body === 'object') {
+      state.openwaMonitor = res.body;
+      if (force) say(res.body.ok ? `OpenWA 上游检查完成：最新 ${res.body.latestTag || ''}` : '暂无法连接 GitHub，已保留上次缓存状态。');
+    } else if (force) {
+      say('检查 OpenWA 上游版本失败，请稍后重试。');
+    }
     if (!state.open && state.tab === 'overview') render();
   }
   function watch() {
@@ -276,6 +293,54 @@
     if (state.loading || state.failed || !list.length) return '';
     const body = list.map(user => `<tr><td class="fid-master-who"><strong>${esc(user.name)}</strong><small>${esc(user.username)}</small></td><td>${ROLE[user.role] || ''}</td><td>${user.disabled ? '<span class="fid-master-warn">已停用</span>' : user.mustChangePassword ? '使用临时密码' : '正常'}</td><td><div class="fid-master-acts">${accountActs(user)}</div></td></tr>`).join('');
     return `<h2 class="fid-master-sub">主管与管理员账号</h2><div class="fid-table-scroll" tabindex="0" aria-label="主管与管理员账号表格"><table class="fid-table fid-master-table fid-master-accounts"><thead><tr>${['账号', '类型', '状态', '操作'].map(title => `<th scope="col">${title}</th>`).join('')}</tr></thead><tbody>${body}</tbody></table></div>`;
+  }
+  function openwaMonitorHTML() {
+    if (state.loading || state.failed) return '';
+    const m = state.openwaMonitor;
+    const busy = state.openwaMonitorBusy;
+    if (!m) {
+      return `<section class="fid-master-openwa-card" aria-label="OpenWA 上游版本监控"><div class="fid-master-openwa-head"><div><h2>${icon('ShieldCheck')}OpenWA 网关补丁与上游监控</h2><p>正在检查上游 <code>rmyndharis/OpenWA</code> 最新发布版与补丁兼容性…</p></div><button type="button" class="fid-btn slim" data-master="openwaCheck" ${busy ? 'disabled' : ''}>${icon('RefreshCw')}${busy ? '检查中…' : '立即检查'}</button></div></section>`;
+    }
+    const effective = m.ok ? m : (m.stale || m);
+    const badgeMap = {
+      'up-to-date': ['已是最新', 'on'],
+      'update-low-risk': ['有新版 · 低风险', 'warn'],
+      'upstream-native': ['上游可能已原生支持', 'on'],
+      'update-needs-repatch': ['需 AI 适配新补丁', 'danger'],
+    };
+    const [badgeText, badgeTone] = !m.ok
+      ? [m.error === 'github-rate-limited' ? 'GitHub 限流' : '暂无法连 GitHub', 'muted']
+      : (badgeMap[m.status] || ['已检查', 'muted']);
+    const watchedHtml = Array.isArray(effective.touchedWatched) && effective.touchedWatched.length
+      ? `<div class="fid-master-openwa-alert">${icon('TriangleAlert')}<span>补丁敏感文件发生变更：<code>${esc(effective.touchedWatched.join('、'))}</code></span></div>`
+      : '';
+    const promptBtn = effective.aiPrompt
+      ? `<button type="button" class="fid-btn blue slim" data-master="openwaCopyPrompt">${icon('Copy')}复制 AI 重做补丁指令</button>`
+      : '';
+    const relLink = effective.latestUrl && /^https?:\/\//i.test(effective.latestUrl)
+      ? `<a class="fid-btn slim" href="${esc(effective.latestUrl)}" target="_blank" rel="noopener noreferrer">查看 Release</a>`
+      : '';
+    return `<section class="fid-master-openwa-card is-${badgeTone}" aria-label="OpenWA 上游版本监控">
+      <div class="fid-master-openwa-head">
+        <div>
+          <h2>${icon('ShieldCheck')}OpenWA 网关补丁与上游监控 <span class="fid-master-badge is-${badgeTone}"><span class="fid-master-dot ${badgeTone === 'on' ? 'on' : badgeTone === 'danger' ? 'danger' : 'warn'}"></span>${esc(badgeText)}</span></h2>
+          <p>${esc(m.ok ? m.summary : '当前服务器暂时无法直连 GitHub API，可稍后点击「立即检查」或在命令行运行监控脚本。')}</p>
+        </div>
+        <div class="fid-master-openwa-btns">
+          ${promptBtn}
+          ${relLink}
+          <button type="button" class="fid-btn slim" data-master="openwaCheck" ${busy ? 'disabled' : ''}>${icon('RefreshCw')}${busy ? '检查中…' : '立即检查'}</button>
+        </div>
+      </div>
+      ${watchedHtml}
+      <div class="fid-master-openwa-meta">
+        <span>当前基线：<strong>${esc(m.pinnedTag || 'v0.31.0')}</strong></span>
+        <span>补丁版本：<code>${esc(m.patchVersion || 'ctwa-referral-v1')}</code></span>
+        <span>配置镜像：<code>${esc(m.configuredImage || 'wa-scrm-openwa:0.31.0-ctwa')}</code></span>
+        ${effective.latestTag ? `<span>上游最新：<strong>${esc(effective.latestTag)}</strong>${effective.latestPublishedAt ? `（${esc(String(effective.latestPublishedAt).slice(0, 10))}）` : ''}</span>` : ''}
+        <span>上次检查：${esc(fullDate(m.checkedAt))}${m.cached ? '（缓存）' : ''}</span>
+      </div>
+    </section>`;
   }
   function showDialog(title, body, footer) {
     const box = $('#dialog');
@@ -882,7 +947,7 @@
         ? `<div class="fid-master-bar"><h1>团队公共资产</h1><button type="button" class="fid-btn" data-master="reload">${icon('RefreshCw')}刷新</button><p>维护团队标准价格表、公共快捷话术与统一标准标签组；所有员工子站实时只读拉取合并展示，零写冲突。</p></div>${sharedHTML()}`
         : state.tab === 'materials'
           ? `<div class="fid-master-bar"><h1>素材管理</h1><button type="button" class="fid-btn" data-master="reload">${icon('RefreshCw')}刷新</button><p>统一管理公共素材区与各员工文件夹；所有成员均可全局查看、预览并在聊天中一键发送。</p></div>${masterMaterialsHTML()}`
-          : `<div class="fid-master-bar"><h1>今日作战总览</h1>${state.provisioned || state.user?.role === 'admin' ? `<button type="button" class="fid-btn blue" data-master="create">${icon('UserRoundPlus')}新建账号</button>` : ''}<button type="button" class="fid-btn" data-master="reload">${icon('RefreshCw')}刷新</button><p>实时汇总各子站号码健康度、超时未回、待办逾期与网页发送占比。异常号码自动标红置顶，点击数字或「查看」可只读穿透巡检。</p></div>${listHTML()}${managersHTML()}`;
+          : `<div class="fid-master-bar"><h1>今日作战总览</h1>${state.provisioned || state.user?.role === 'admin' ? `<button type="button" class="fid-btn blue" data-master="create">${icon('UserRoundPlus')}新建账号</button>` : ''}<button type="button" class="fid-btn" data-master="reload">${icon('RefreshCw')}刷新</button><p>实时汇总各子站号码健康度、超时未回、待办逾期与网页发送占比。异常号码自动标红置顶，点击数字或「查看」可只读穿透巡检。</p></div>${listHTML()}${managersHTML()}${openwaMonitorHTML()}`;
     root.innerHTML = `<header class="fid-master-top"><div class="fid-sign-in-brand" translate="no"><span class="brand-symbol" data-icon="MessagesSquare"></span><strong>WA Desk SCRM</strong></div><span class="fid-master-title">主管视图</span>${navTabs}<span class="fid-master-user">已登录：${esc(state.user.name)}（${esc(state.user.username)}）</span><button type="button" class="fid-btn" data-master="leave">${icon('LogOut')}退出登录</button></header>
       <div class="fid-master-body">${mainBody}</div>`;
     paintIcons(root);
@@ -925,6 +990,17 @@
       location.reload();
     },
     create: () => createForm(),
+    openwaCheck: () => loadOpenwaMonitor(true),
+    openwaCopyPrompt: async () => {
+      const text = state.openwaMonitor?.aiPrompt || state.openwaMonitor?.stale?.aiPrompt || '';
+      if (!text) return say('当前已是最新版本，无需重做补丁。');
+      try {
+        await navigator.clipboard.writeText(text);
+        say('已复制 AI 补丁更新指令，直接粘贴发给 AI 即可。');
+      } catch {
+        showDialog('AI 补丁更新指令', `<textarea id="master-openwa-prompt" class="fid-input" rows="9" readonly style="width:100%;height:auto;padding:10px;font-family:monospace;font-size:12px">${esc(text)}</textarea>`, DONE);
+      }
+    },
     handover: username => handoverForm(username),
     close: closeDialog,
     copy: () => {

@@ -39,6 +39,7 @@ const { openData } = require('./site-data.cjs');
 const { openMaterials, MAX_FILE_BYTES: MAX_MATERIAL_BYTES } = require('./materials-store.cjs');
 const { RESERVED } = require('./site-provisioner.cjs');
 const { lcTaskStartMs, lcTaskIsOverdue, lcTaskIsToday, lcLocalDateStr, lcAwaitingTaskSuppressed } = require('./task-dates.cjs');
+const { checkOpenwaUpstream, readManifest: readOpenwaManifest } = require('./check-openwa-upstream.cjs');
 
 const COOKIE = 'scrm_sid';
 const SITE_COOKIE = 'scrm_site';
@@ -737,6 +738,17 @@ function create({ dir, siteId = 'default', now, workspaces = null }) {
       return SENT;
     },
     // Accounts, managed from the supervisor page.
+    'GET /api/auth/openwa-monitor': async (req, url) => {
+      manager(req);
+      const force = url.searchParams.get('refresh') === '1';
+      const result = await checkOpenwaUpstream({
+        cacheFile: path.join(dir, 'openwa-upstream-cache.json'),
+        force,
+        token: process.env.WA_SCRM_GITHUB_TOKEN || process.env.GITHUB_TOKEN || '',
+        openwaImage: process.env.WA_SCRM_OPENWA_IMAGE || readOpenwaManifest().patchedImage,
+      });
+      return { body: result };
+    },
     'GET /api/auth/users': req => {
       manager(req);
       return { body: { users: auth.listUsers().map(({ username, name, role, site, mustChangePassword, disabled }) => ({ username, name, role, site, mustChangePassword, disabled })) } };

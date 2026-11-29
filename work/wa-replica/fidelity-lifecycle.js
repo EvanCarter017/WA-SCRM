@@ -42,7 +42,7 @@
       <label class="lc-inline-select"><span>客户状态</span><select class="fid-select" data-lc-status="${esc(c.id)}" aria-label="客户状态">${option('', '未标记', lcCustomerStatus(c))}${LC_CUSTOMER_STATUSES.map(([id, label]) => option(id, label, lcCustomerStatus(c))).join('')}</select></label>`;
   }
 
-  const LC_SOURCES = ['未知来源', '广告投流', '网站询盘', '老客转介绍', '社媒自然流', '展会或其他'];
+  const LC_SOURCES = ['未知来源', 'Facebook 广告', 'Instagram 广告', '广告投流', '网站询盘', '老客转介绍', '社媒自然流', '展会或其他'];
   const LC_CLOSE_REASONS = [
     ['已成交下单', 'converted', '已成交', true],
     ['预算不符', 'abandoned', '弃单', false],
