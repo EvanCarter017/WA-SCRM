@@ -753,23 +753,29 @@
   function aiCandidatesHTML(c) {
     const batch = c && aiCandidates.get(c.id);
     if (!batch) return '';
-    const personaTag = batch.personaName ? `<span class="ai-ghost-meta-pill">人设 · ${esc(batch.personaName)}</span>` : '';
-    const langTag = `<span class="ai-ghost-meta-pill">${esc(batch.targetLang)}</span>`;
+    const selfAv = typeof openwaSelfAvatar === 'function' ? openwaSelfAvatar(c, 'msg-avatar') : '';
+    const personaNote = batch.personaName ? ` · ${esc(batch.personaName)}` : '';
     if (batch.loading) {
       return `<div class="ai-ghost-wrap is-loading" data-ai-ghost="${esc(c.id)}" role="region" aria-label="AI 候选回复生成中">
-        <div class="ai-ghost-head">
-          <div class="ai-ghost-title">${icon('Sparkles')}<span>AI 候选草稿 · 未发送</span>${langTag}${personaTag}</div>
-          <button type="button" class="ai-ghost-link" data-ai-ghost-act="cancel">取消</button>
+        <div class="ai-ghost-row">
+          ${selfAv}
+          <div class="ai-ghost-card is-loading-card">
+            <div class="ai-ghost-loading-body"><span class="ai-ghost-dot" aria-hidden="true"></span><span>正在生成 3 条${esc(batch.targetLang)}草稿气泡…</span></div>
+          </div>
         </div>
-        <div class="ai-ghost-loading-body"><span class="ai-ghost-dot" aria-hidden="true"></span><span>正在按要求生成 3 条${esc(batch.targetLang)}候选气泡…</span></div>
+        <div class="ai-ghost-actions">
+          <button type="button" class="ai-ghost-btn ghost" data-ai-ghost-act="cancel">${icon('X')}<span>取消</span></button>
+        </div>
       </div>`;
     }
     if (batch.error || !batch.options.length) {
       return `<div class="ai-ghost-wrap is-error" data-ai-ghost="${esc(c.id)}" role="region" aria-label="AI 候选回复生成失败">
-        <div class="ai-ghost-head">
-          <div class="ai-ghost-title">${icon('Sparkles')}<span>AI 候选草稿 · 未发送</span>${langTag}${personaTag}</div>
+        <div class="ai-ghost-row">
+          ${selfAv}
+          <div class="ai-ghost-card is-error-card">
+            <div class="ai-ghost-err">${esc(batch.error || '未能生成候选回复，请重试。')}</div>
+          </div>
         </div>
-        <div class="ai-ghost-err">${esc(batch.error || '未能生成候选回复，请重试。')}</div>
         <div class="ai-ghost-actions">
           <button type="button" class="ai-ghost-btn" data-ai-ghost-act="retry">${icon('RefreshCw')}<span>重试</span></button>
           <button type="button" class="ai-ghost-btn ghost" data-ai-ghost-act="cancel">${icon('X')}<span>取消</span></button>
@@ -778,15 +784,16 @@
     }
     const selIdx = Math.max(0, Math.min(batch.selected, batch.options.length - 1));
     batch.selected = selIdx;
+    const busy = batch.sending || batch.editPending;
     const staleBanner = batch.hasNewInbound
-      ? `<div class="ai-ghost-stale" role="status">${icon('AlertCircle')}<span>客户刚发来新消息，可点「重新生成」结合最新内容，或继续发送当前方案。</span></div>`
+      ? `<div class="ai-ghost-stale" role="status">${icon('AlertCircle')}<span>客户刚发来新消息，可点「重新生成」或直接发送当前方案</span></div>`
       : '';
     const cards = batch.options.map((opt, idx) => {
       const active = idx === selIdx;
       const isEditing = active && batch.editing;
-      const numLabel = idx === 0 ? `方案 1 · 推荐` : `方案 ${idx + 1}`;
+      const numLabel = idx === 0 ? '方案 1 · 推荐' : `方案 ${idx + 1}`;
       const previewBlock = opt.preview
-        ? `<div class="ai-ghost-preview${opt.zhStale ? ' is-stale' : ''}"><span class="ai-ghost-preview-tag">${opt.zhStale ? '改前译文' : '译文'}</span><span>${esc(opt.preview)}</span></div>`
+        ? `<div class="ai-ghost-preview${opt.zhStale ? ' is-stale' : ''}"><span class="ai-ghost-preview-label">${icon('Languages')}${opt.zhStale ? '改前译文' : '译文'}</span><div class="ai-ghost-preview-text">${esc(opt.preview)}</div></div>`
         : '';
       const bodyHTML = isEditing
         ? `<div class="ai-ghost-editor">
@@ -799,33 +806,32 @@
             ${batch.editError ? `<div class="ai-ghost-edit-err">${esc(batch.editError)}</div>` : ''}
           </div>`
         : `<div class="ai-ghost-text">${esc(opt.text)}</div>${previewBlock}`;
-      return `<div class="ai-ghost-card${active ? ' is-selected' : ''}${isEditing ? ' is-editing' : ''}" data-ai-ghost-opt="${idx}" role="radio" aria-checked="${active}" tabindex="${batch.sending ? '-1' : '0'}">
-        <div class="ai-ghost-card-head">
-          <span class="ai-ghost-radio" aria-hidden="true">${active ? '✓' : ''}</span>
-          <span class="ai-ghost-opt-num">${numLabel}</span>
-          <span class="ai-ghost-opt-label">${esc(opt.label)}</span>
-          <span class="ai-ghost-draft-pill">${active ? '已选 · 草稿' : '草稿 · 未发'}</span>
+      return `<div class="ai-ghost-row${isEditing ? ' is-editing' : ''}">
+        ${selfAv}
+        <div class="ai-ghost-card${active ? ' is-selected' : ''}${isEditing ? ' is-editing' : ''}" data-ai-ghost-opt="${idx}" role="radio" aria-checked="${active}" tabindex="${batch.sending ? '-1' : '0'}">
+          <div class="ai-ghost-card-head">
+            <span class="ai-ghost-radio" aria-hidden="true">${active ? '✓' : ''}</span>
+            <span class="ai-ghost-opt-num">${numLabel}</span>
+            <span class="ai-ghost-opt-label">${esc(opt.label)}</span>
+            <span class="ai-ghost-draft-pill">${active ? '已选草稿' : '未发送'}</span>
+          </div>
+          ${bodyHTML}
         </div>
-        ${bodyHTML}
       </div>`;
     }).join('');
-    const errHTML = batch.sendError ? `<div class="ai-ghost-err" role="alert">${esc(batch.sendError)}</div>` : '';
-    const busy = batch.sending || batch.editPending;
+    const errHTML = batch.sendError ? `<div class="ai-ghost-err ai-ghost-send-err" role="alert">${esc(batch.sendError)}</div>` : '';
     return `<div class="ai-ghost-wrap" data-ai-ghost="${esc(c.id)}" role="region" aria-label="AI 候选草稿气泡（未发送）">
-      <div class="ai-ghost-head">
-        <div class="ai-ghost-title">${icon('Sparkles')}<span>AI 候选草稿 · 未发送</span>${langTag}${personaTag}</div>
+      <div class="ai-ghost-bar">
+        <span class="ai-ghost-bar-note">${icon('Sparkles')}<span>AI 候选草稿（未发送）· ${esc(batch.targetLang)}${personaNote}</span></span>
         <button type="button" class="ai-ghost-link" data-ai-ghost-act="retry" ${busy ? 'disabled' : ''}>重新生成</button>
       </div>
       ${staleBanner}
       <div class="ai-ghost-list" role="radiogroup" aria-label="选择一条候选回复">${cards}</div>
       ${errHTML}
-      <div class="ai-ghost-actions">
-        <span class="ai-ghost-hint">草稿预览，不会写入聊天记录；下一次主动发消息时自动取消</span>
-        <div class="ai-ghost-btns">
-          <button type="button" class="ai-ghost-btn" data-ai-ghost-act="${batch.editing ? 'edit-done' : 'edit'}" ${busy ? 'disabled' : ''}>${icon(batch.editing ? 'Check' : 'SquarePen')}<span>${batch.editing ? '完成修改' : '修改'}</span></button>
-          <button type="button" class="ai-ghost-btn ghost" data-ai-ghost-act="cancel" ${batch.sending ? 'disabled' : ''}>${icon('X')}<span>取消</span></button>
-          <button type="button" class="ai-ghost-btn send" data-ai-ghost-act="send" ${busy ? 'disabled' : ''}>${icon('Send')}<span>${batch.sending ? '发送中…' : `发送方案 ${selIdx + 1}`}</span></button>
-        </div>
+      <div class="ai-ghost-actions" title="下一次主动发送消息时自动取消候选草稿">
+        <button type="button" class="ai-ghost-btn" data-ai-ghost-act="${batch.editing ? 'edit-done' : 'edit'}" ${busy ? 'disabled' : ''}>${icon(batch.editing ? 'Check' : 'SquarePen')}<span>${batch.editing ? '完成修改' : '修改'}</span></button>
+        <button type="button" class="ai-ghost-btn send" data-ai-ghost-act="send" ${busy ? 'disabled' : ''}>${icon('Send')}<span>${batch.sending ? '发送中…' : `发送方案 ${selIdx + 1}`}</span></button>
+        <button type="button" class="ai-ghost-btn ghost" data-ai-ghost-act="cancel" ${batch.sending ? 'disabled' : ''}>${icon('X')}<span>取消</span></button>
       </div>
     </div>`;
   }
