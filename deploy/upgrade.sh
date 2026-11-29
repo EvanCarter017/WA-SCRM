@@ -50,16 +50,19 @@ RENEW_SITE="${3:-}"
 # is only removed and gets the new image when the sub-site is started the next time. A sub-site that cannot be
 # started does not keep the others waiting: the script then ends with an error, and can be run again.
 # A new server counts once it answers, as the image's own health check finds.
-answers() { [ "$(docker inspect -f '{{if .State.Health}}{{.State.Health.Status}}{{end}}' "wa-scrm-site-$1" 2> /dev/null)" = healthy ]; }
+answers() { [ "$(docker container inspect -f '{{if .State.Health}}{{.State.Health.Status}}{{end}}' "wa-scrm-site-$1" 2> /dev/null)" = healthy ]; }
 LEFT=0
 while read -r SITE STATE; do
   [[ "$SITE" =~ ^[a-z0-9][a-z0-9-]{0,39}$ ]] || continue
   WANT_OPENWA_RENEW=0
-  if [ "$RENEW_OPENWA" = "--renew-openwa" ] && ([ -z "$RENEW_SITE" ] || [ "$SITE" = "$RENEW_SITE" ]); then
+  if [ "$RENEW_OPENWA" = "--renew-openwa" ]; then
+    if [ -n "$RENEW_SITE" ] && [ "$SITE" != "$RENEW_SITE" ]; then
+      continue
+    fi
     WANT_OPENWA_RENEW=1
   fi
   if [ "$STATE" = running ] || [ "$STATE" = restarting ]; then
-    if ! docker inspect -f '{{.State.Running}}' "wa-scrm-openwa-$SITE" 2> /dev/null | grep -q true; then
+    if ! docker container inspect -f '{{.State.Running}}' "wa-scrm-openwa-$SITE" 2> /dev/null | grep -q true; then
       echo "sub-site $SITE: its OpenWA is no longer running; skipping site renewal" >&2
       LEFT=1
       continue
@@ -68,12 +71,12 @@ while read -r SITE STATE; do
   docker stop -t 10 "wa-scrm-site-$SITE" > /dev/null 2>&1 || true
   docker rm -f "wa-scrm-site-$SITE" > /dev/null 2>&1 || true
   # A server that could not be taken away would be started again as it is, with the old image.
-  if docker inspect "wa-scrm-site-$SITE" > /dev/null 2>&1; then echo "sub-site $SITE: its old server could NOT be removed" >&2; LEFT=1; continue; fi
+  if docker container inspect "wa-scrm-site-$SITE" > /dev/null 2>&1; then echo "sub-site $SITE: its old server could NOT be removed" >&2; LEFT=1; continue; fi
   if [ "$WANT_OPENWA_RENEW" = 1 ]; then
     echo "renewing openwa for sub-site $SITE -> $OPENWA"
     docker stop -t 15 "wa-scrm-openwa-$SITE" > /dev/null 2>&1 || true
     docker rm -f "wa-scrm-openwa-$SITE" > /dev/null 2>&1 || true
-    if docker inspect "wa-scrm-openwa-$SITE" > /dev/null 2>&1; then echo "sub-site $SITE: its old OpenWA could NOT be removed" >&2; LEFT=1; continue; fi
+    if docker container inspect "wa-scrm-openwa-$SITE" > /dev/null 2>&1; then echo "sub-site $SITE: its old OpenWA could NOT be removed" >&2; LEFT=1; continue; fi
   fi
   if [ "$STATE" != running ] && [ "$STATE" != restarting ]; then
     echo "sub-site $SITE is stopped; it gets the new image when it is started"
