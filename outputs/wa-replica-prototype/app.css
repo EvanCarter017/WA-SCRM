@@ -1818,10 +1818,8 @@ dialog#wa-lightbox.wa-lightbox::backdrop { background:rgba(11,20,26,.88); backdr
 .wa-tz-r-phase.is-late { background:#f1f5f9; color:#475569; }
 .wa-tz-r-phase.is-night { background:#f1f5f9; color:#94a3b8; }
 .lc-phone-row { display:flex; align-items:center; gap:var(--fid-px-8); min-width:0; }
-.lc-dial-select { width:var(--fid-px-128); flex:none; }
+.lc-dial-select { width:var(--fid-px-132); flex:none; }
 .lc-phone-input { flex:1; min-width:0; font-variant-numeric:tabular-nums; }
-.lc-wa-check-btn { height:var(--fid-px-34); min-height:var(--fid-px-34); padding:0 var(--fid-px-12); flex:none; white-space:nowrap; }
-.lc-wa-check-btn .icon { width:var(--fid-px-14); height:var(--fid-px-14); }
 .lc-wa-check-result { margin-top:var(--fid-px-8); }
 .lc-wa-check-result[hidden] { display:none; }
 .lc-wa-check-card { display:flex; align-items:center; gap:var(--fid-px-8); padding:var(--fid-px-7) var(--fid-px-10); border-radius:var(--fid-px-8); font-size:var(--fid-px-12p5); line-height:1.4; border:var(--fid-px-1) solid #e2e8f0; background:#f8fafc; color:#334155; }
@@ -1836,13 +1834,13 @@ dialog#wa-lightbox.wa-lightbox::backdrop { background:rgba(11,20,26,.88); backdr
 .lc-wa-check-title { font-weight:650; }
 .lc-wa-check-nick { color:#0f172a; font-weight:600; }
 .lc-wa-check-biz { display:inline-flex; align-items:center; padding:var(--fid-px-1) var(--fid-px-6); border-radius:var(--fid-px-999); background:#dcfce7; color:#15803d; font-size:var(--fid-px-11); font-weight:600; }
-.lc-wa-check-dup { color:#b45309; font-size:var(--fid-px-12); }
 .lc-wa-check-use { margin-left:auto; flex:none; height:var(--fid-px-24); padding:0 var(--fid-px-9); border-radius:var(--fid-px-6); border:var(--fid-px-1) solid #86efac; background:#ffffff; color:#15803d; font:inherit; font-size:var(--fid-px-12); font-weight:600; cursor:pointer; white-space:nowrap; transition:background .12s ease; }
 .lc-wa-check-use:hover { background:#dcfce7; }
+.lc-wa-check-use.is-warn { border-color:#fcd34d; color:#92400e; }
+.lc-wa-check-use.is-warn:hover { background:#fef3c7; }
 @media(max-width:760px) {
   .lc-phone-row { flex-wrap:wrap; }
   .lc-dial-select { width:var(--fid-px-120); }
-  .lc-wa-check-btn { width:100%; }
 }
 @media(max-width:1080px) {
   .wa-tz-clock { padding:0 var(--fid-px-8); gap:var(--fid-px-5); }

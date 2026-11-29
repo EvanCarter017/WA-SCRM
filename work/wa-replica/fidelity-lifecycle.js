@@ -1197,7 +1197,6 @@
       <div class="lc-phone-row">
         <select class="fid-select lc-dial-select" name="dialCode" aria-label="国际电话区号">${dialOptions}</select>
         <input class="fid-input lc-phone-input" name="phone" required maxlength="24" autocomplete="off" placeholder="${esc(lcDialSpec('US').placeholder)}" data-lc-phone-input="1">
-        <button type="button" class="fid-btn lc-wa-check-btn" data-lc-wa-check="1" title="通过当前接待号查询该手机号是否已注册 WhatsApp">${icon('Search')}<span>检测 WA</span></button>
       </div>
       <input type="hidden" name="verifiedChat" value="">
       <input type="hidden" name="verifiedDigits" value="">
@@ -1216,6 +1215,9 @@
       '创建并纳入跟进闭环',
       { wide: true }
     );
+    const form = $('#lc-new-customer-form');
+    lcSyncNewCustomerSubmit(form);
+    form?.elements?.phone?.focus();
   }
 
   // ============================================================================
@@ -1633,12 +1635,13 @@
       if (spec.style === 'nanp' && digits.length !== 11) return error('北美 (+1) 号码需输入完整 10 位本地号码，如 (512) 555-0192。');
       const dup = data.customers.find(x => fidPhoneDigits(x.phone) === digits);
       if (dup) return error(`该号码已存在于客户「${dup.name}」，请直接前往其档案跟进避免撞单。`);
+      const verifiedChat = v('verifiedDigits') === digits && /^[0-9]{5,20}@(c\.us|lid)$/.test(v('verifiedChat')) ? v('verifiedChat') : '';
+      if (!verifiedChat) return error('需等待该手机号通过 WhatsApp 注册检测后才可创建客户档案。');
       const a = account(v('account'));
       const rawName = v('name');
       const finalName = rawName || fullPhone;
       const nowIso = new Date().toISOString();
       const id = nextId('c');
-      const verifiedChat = v('verifiedDigits') === digits && /^[0-9]{5,20}@(c\.us|lid)$/.test(v('verifiedChat')) ? v('verifiedChat') : '';
       const c = {
         id, name: finalName, initials: rawName ? initial(finalName) : digits.slice(-2), color: 'jade',
         phone: fullPhone, ...(verifiedChat ? { waChat: verifiedChat } : {}),
@@ -1758,19 +1761,101 @@
     }
     for (const btn of form.querySelectorAll('[data-lc-close-reason]')) btn.classList.toggle('active', btn === chip);
   });
-  // Live international phone formatting + OpenWA registration check inside #lc-new-customer-form.
-  function lcResetWaCheck(form) {
+  // Live international phone formatting + automatic OpenWA registration check (required before create).
+  let lcWaCheckTimer = 0;
+  function lcSyncNewCustomerSubmit(form) {
     if (!form) return;
+    const submitBtn = form.querySelector('button[type="submit"]');
+    if (!submitBtn) return;
+    const dialId = form.elements.dialCode?.value || 'US';
+    const e164 = lcPhoneE164Digits(dialId, form.elements.phone?.value || '');
+    const verified = Boolean(
+      e164 &&
+      form.elements.verifiedDigits?.value === e164 &&
+      /^[0-9]{5,20}@(c\.us|lid)$/.test(form.elements.verifiedChat?.value || '') &&
+      !data.customers.some(x => fidPhoneDigits(x.phone) === e164)
+    );
+    submitBtn.disabled = !verified;
+    submitBtn.title = verified ? '' : '请输入完整手机号并等待 WhatsApp 注册检测通过';
+  }
+  function lcResetWaCheck(form) {
+    clearTimeout(lcWaCheckTimer);
+    lcWaCheckTimer = 0;
+    if (!form) return;
+    form.dataset.lcCheckReq = '';
     if (form.elements.verifiedChat) form.elements.verifiedChat.value = '';
     if (form.elements.verifiedDigits) form.elements.verifiedDigits.value = '';
     const box = form.querySelector('#lc-wa-check-result');
     if (box) { box.hidden = true; box.innerHTML = ''; }
+    lcSyncNewCustomerSubmit(form);
   }
   function lcSetWaCheckCard(form, tone, html) {
     const box = form?.querySelector('#lc-wa-check-result');
     if (!box) return;
     box.hidden = false;
     box.innerHTML = `<div class="lc-wa-check-card is-${tone}">${html}</div>`;
+  }
+  async function lcRunWaCheck(form) {
+    if (!form || !form.isConnected || !$('#dialog')?.open) return;
+    const dialId = form.elements.dialCode?.value || 'US';
+    const readyInfo = lcPhoneReadyForCheck(dialId, form.elements.phone?.value || '');
+    if (!readyInfo.ready) return lcResetWaCheck(form);
+    const e164 = readyInfo.e164;
+    const dup = data.customers.find(x => fidPhoneDigits(x.phone) === e164);
+    if (dup) {
+      if (form.elements.verifiedChat) form.elements.verifiedChat.value = '';
+      if (form.elements.verifiedDigits) form.elements.verifiedDigits.value = '';
+      lcSyncNewCustomerSubmit(form);
+      lcSetWaCheckCard(form, 'warn', `${icon('TriangleAlert')}<div class="lc-wa-check-body"><span class="lc-wa-check-title">本地已有档案「${esc(dup.name)}」</span><span>无需重复创建，可直接进入会话。</span></div><button type="button" class="lc-wa-check-use is-warn" data-lc-wa-open-dup="${esc(dup.id)}">打开会话</button>`);
+      return;
+    }
+    const accountId = form.elements.account?.value || '';
+    const a = account(accountId);
+    if (!a) return;
+    const reqTag = `${accountId}:${e164}:${Date.now()}`;
+    form.dataset.lcCheckReq = reqTag;
+    if (form.elements.verifiedChat) form.elements.verifiedChat.value = '';
+    if (form.elements.verifiedDigits) form.elements.verifiedDigits.value = '';
+    lcSyncNewCustomerSubmit(form);
+    lcSetWaCheckCard(form, 'loading', `${icon('LoaderCircle')}<div class="lc-wa-check-body"><span>正在自动检测该手机号是否已注册 WhatsApp…</span></div>`);
+    const answer = typeof openwaCall === 'function'
+      ? await openwaCall('POST', 'check-number', { account: accountId, number: e164 })
+      : { status: 503, body: {} };
+    if (!form.isConnected || form.dataset.lcCheckReq !== reqTag) return;
+    if (answer.status === 200 && answer.body?.exists && /^[0-9]{5,20}@(c\.us|lid)$/.test(answer.body.whatsappId || '')) {
+      if (form.elements.verifiedChat) form.elements.verifiedChat.value = answer.body.whatsappId;
+      if (form.elements.verifiedDigits) form.elements.verifiedDigits.value = e164;
+      lcSyncNewCustomerSubmit(form);
+      const avatar = answer.body.avatarUrl ? `<img class="openwa-avatar lc-wa-check-avatar" src="${esc(answer.body.avatarUrl)}" alt="">` : icon('CheckCircle2');
+      const nick = answer.body.name ? `<span class="lc-wa-check-nick">${esc(answer.body.name)}</span>` : '';
+      const biz = answer.body.isBusiness ? '<span class="lc-wa-check-biz">企业号</span>' : '';
+      const fillHtml = answer.body.name
+        ? `<button type="button" class="lc-wa-check-use" data-lc-wa-fill-name="${esc(answer.body.name)}">填入称呼</button>`
+        : '';
+      lcSetWaCheckCard(form, 'ok', `${avatar}<div class="lc-wa-check-body"><span class="lc-wa-check-title">已注册 WhatsApp</span>${nick}${biz}</div>${fillHtml}`);
+    } else if (answer.status === 200) {
+      lcSyncNewCustomerSubmit(form);
+      lcSetWaCheckCard(form, 'miss', `${icon('TriangleAlert')}<div class="lc-wa-check-body"><span class="lc-wa-check-title">未注册 WhatsApp</span><span>该手机号未开通 WhatsApp，无法创建客户档案。</span></div>`);
+    } else {
+      lcSyncNewCustomerSubmit(form);
+      const reason = answer.status === 409
+        ? `当前接待号「${esc(a.name)}」未在线，请先在「号码管理」连接后再检测。`
+        : answer.status === 404
+          ? '当前接待号尚未绑定 WhatsApp，请先在「号码管理」扫码绑定。'
+          : answer.status === 429
+            ? '检测过于频繁，请稍等片刻后重试（保护 WhatsApp 账号安全）。'
+            : '暂无法连接 WhatsApp 检测服务，请稍后重试。';
+      lcSetWaCheckCard(form, 'warn', `${icon('TriangleAlert')}<div class="lc-wa-check-body"><span>${reason}</span></div><button type="button" class="lc-wa-check-use is-warn" data-lc-wa-retry="1">重新检测</button>`);
+    }
+  }
+  function lcScheduleWaCheck(form, immediate = false) {
+    if (!form) return;
+    lcResetWaCheck(form);
+    const dialId = form.elements.dialCode?.value || 'US';
+    const readyInfo = lcPhoneReadyForCheck(dialId, form.elements.phone?.value || '');
+    if (!readyInfo.ready) return;
+    const delay = immediate ? 0 : (readyInfo.exact ? 300 : 650);
+    lcWaCheckTimer = setTimeout(() => { lcWaCheckTimer = 0; lcRunWaCheck(form); }, delay);
   }
   document.addEventListener('input', e => {
     const input = e.target;
@@ -1779,11 +1864,12 @@
     if (!form) return;
     const dialSel = form.elements.dialCode;
     const curDial = dialSel?.value || 'US';
+    const prevDigits = input.dataset.lcPrevDigits || '';
     const res = lcApplyPhoneEdit({
       rawValue: input.value,
       selectionStart: input.selectionStart,
       prevValue: input.dataset.lcPrevVal || '',
-      prevDigits: input.dataset.lcPrevDigits || '',
+      prevDigits,
       inputType: e.inputType || '',
       dialId: curDial,
     });
@@ -1799,9 +1885,9 @@
       input.value = res.formatted;
       try { input.setSelectionRange(res.caret, res.caret); } catch {}
     }
-    if (input.dataset.lcPrevDigits !== res.localDigits) lcResetWaCheck(form);
     input.dataset.lcPrevVal = res.formatted;
     input.dataset.lcPrevDigits = res.localDigits;
+    if (prevDigits !== res.localDigits || res.dialId !== curDial) lcScheduleWaCheck(form);
   });
   document.addEventListener('change', e => {
     const el = e.target;
@@ -1821,12 +1907,12 @@
       if (form.elements.country && [...form.elements.country.options].some(o => o.value === spec.country)) {
         form.elements.country.value = spec.country;
       }
-      lcResetWaCheck(form);
+      lcScheduleWaCheck(form);
     } else if (el.name === 'account') {
-      lcResetWaCheck(form);
+      lcScheduleWaCheck(form, true);
     }
   });
-  document.addEventListener('click', async e => {
+  document.addEventListener('click', e => {
     const fillBtn = e.target.closest?.('[data-lc-wa-fill-name]');
     if (fillBtn) {
       const form = fillBtn.closest('#lc-new-customer-form');
@@ -1838,55 +1924,22 @@
       }
       return;
     }
-    const checkBtn = e.target.closest?.('[data-lc-wa-check]');
-    if (!checkBtn) return;
-    const form = checkBtn.closest('#lc-new-customer-form');
-    if (!form) return;
-    const dialId = form.elements.dialCode?.value || 'US';
-    const spec = lcDialSpec(dialId);
-    const e164 = lcPhoneE164Digits(dialId, form.elements.phone?.value || '');
-    const accountId = form.elements.account?.value || '';
-    if (!e164 || e164.length < 7 || e164.length > 15) {
-      return lcSetWaCheckCard(form, 'warn', `${icon('TriangleAlert')}<div class="lc-wa-check-body"><span>请先输入完整的手机号码（含区号 7–15 位）。</span></div>`);
+    const openDupBtn = e.target.closest?.('[data-lc-wa-open-dup]');
+    if (openDupBtn) {
+      const dupId = openDupBtn.dataset.lcWaOpenDup || '';
+      const target = customer(dupId);
+      if (target) {
+        ui.customer = target.id;
+        close();
+        if (ui.view !== 'inbox') navigate('inbox');
+        else render();
+      }
+      return;
     }
-    if (spec.style === 'nanp' && e164.length !== 11) {
-      return lcSetWaCheckCard(form, 'warn', `${icon('TriangleAlert')}<div class="lc-wa-check-body"><span>北美 (+1) 号码需输入完整 10 位本地号码，再点击检测。</span></div>`);
-    }
-    const a = account(accountId);
-    if (!a) return;
-    const reqTag = `${accountId}:${e164}:${Date.now()}`;
-    form.dataset.lcCheckReq = reqTag;
-    checkBtn.disabled = true;
-    lcSetWaCheckCard(form, 'loading', `${icon('LoaderCircle')}<div class="lc-wa-check-body"><span>正在通过「${esc(a.name)}」检测 WhatsApp 注册状态…</span></div>`);
-    const answer = typeof openwaCall === 'function'
-      ? await openwaCall('POST', 'check-number', { account: accountId, number: e164 })
-      : { status: 503, body: {} };
-    checkBtn.disabled = false;
-    if (!form.isConnected || form.dataset.lcCheckReq !== reqTag) return;
-    if (answer.status === 200 && answer.body?.exists) {
-      if (form.elements.verifiedChat) form.elements.verifiedChat.value = answer.body.whatsappId || '';
-      if (form.elements.verifiedDigits) form.elements.verifiedDigits.value = e164;
-      const dup = data.customers.find(x => fidPhoneDigits(x.phone) === e164);
-      const avatar = answer.body.avatarUrl ? `<img class="openwa-avatar lc-wa-check-avatar" src="${esc(answer.body.avatarUrl)}" alt="">` : icon('CheckCircle2');
-      const nick = answer.body.name ? `<span class="lc-wa-check-nick">${esc(answer.body.name)}</span>` : '';
-      const biz = answer.body.isBusiness ? '<span class="lc-wa-check-biz">企业号</span>' : '';
-      const dupHtml = dup ? `<span class="lc-wa-check-dup">· 本地已有档案「${esc(dup.name)}」</span>` : '';
-      const fillHtml = answer.body.name
-        ? `<button type="button" class="lc-wa-check-use" data-lc-wa-fill-name="${esc(answer.body.name)}">填入称呼</button>`
-        : '';
-      lcSetWaCheckCard(form, 'ok', `${avatar}<div class="lc-wa-check-body"><span class="lc-wa-check-title">已注册 WhatsApp</span>${nick}${biz}${dupHtml}</div>${fillHtml}`);
-    } else if (answer.status === 200) {
-      if (form.elements.verifiedChat) form.elements.verifiedChat.value = '';
-      if (form.elements.verifiedDigits) form.elements.verifiedDigits.value = '';
-      lcSetWaCheckCard(form, 'miss', `${icon('TriangleAlert')}<div class="lc-wa-check-body"><span class="lc-wa-check-title">未注册 WhatsApp</span><span>请核对区号与号码位数，避免向空号或座机发送。</span></div>`);
-    } else if (answer.status === 409) {
-      lcSetWaCheckCard(form, 'warn', `${icon('TriangleAlert')}<div class="lc-wa-check-body"><span>当前接待号「${esc(a.name)}」未在线，请先在「号码管理」连接后再检测。</span></div>`);
-    } else if (answer.status === 404) {
-      lcSetWaCheckCard(form, 'warn', `${icon('TriangleAlert')}<div class="lc-wa-check-body"><span>当前接待号尚未绑定 WhatsApp，请先在「号码管理」扫码绑定。</span></div>`);
-    } else if (answer.status === 429) {
-      lcSetWaCheckCard(form, 'warn', `${icon('TriangleAlert')}<div class="lc-wa-check-body"><span>检测过于频繁，请稍等片刻再试（保护 WhatsApp 账号安全）。</span></div>`);
-    } else {
-      lcSetWaCheckCard(form, 'warn', `${icon('TriangleAlert')}<div class="lc-wa-check-body"><span>暂无法连接 WhatsApp 检测服务，仍可直接创建客户档案。</span></div>`);
+    const retryBtn = e.target.closest?.('[data-lc-wa-retry]');
+    if (retryBtn) {
+      const form = retryBtn.closest('#lc-new-customer-form');
+      if (form) lcScheduleWaCheck(form, true);
     }
   });
   window.addEventListener('wa-tz-changed', e => {

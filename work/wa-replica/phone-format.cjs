@@ -1,28 +1,28 @@
 // International dial-code catalog and per-region phone number formatter.
 // Shared between the browser bundle (embedded by build-fidelity.cjs) and Node unit tests.
 const LC_DIAL_CODES = [
-  { id: 'US', code: '1', label: '美国 +1', short: '+1 美国', country: 'US', tz: 'America/New_York', max: 10, placeholder: '(512) 555-0192', style: 'nanp' },
-  { id: 'PR', code: '1', label: '波多黎各 +1', short: '+1 波多黎各', country: 'PR', tz: 'America/Puerto_Rico', max: 10, placeholder: '(787) 555-0192', style: 'nanp' },
-  { id: 'CA', code: '1', label: '加拿大 +1', short: '+1 加拿大', country: 'CA', tz: 'America/New_York', max: 10, placeholder: '(416) 555-0192', style: 'nanp' },
-  { id: 'GB', code: '44', label: '英国 +44', short: '+44 英国', country: 'GB', tz: 'Europe/London', max: 10, placeholder: '7911 123456', groups: [4, 6] },
-  { id: 'AU', code: '61', label: '澳大利亚 +61', short: '+61 澳洲', country: 'AU', tz: 'Australia/Sydney', max: 9, placeholder: '412 345 678', groups: [3, 3, 3] },
-  { id: 'DE', code: '49', label: '德国 +49', short: '+49 德国', country: 'DE', tz: 'Europe/Berlin', max: 11, placeholder: '151 2345 6789', groups: [3, 4, 4] },
-  { id: 'FR', code: '33', label: '法国 +33', short: '+33 法国', country: 'FR', tz: 'Europe/Paris', max: 9, placeholder: '6 12 34 56 78', groups: [1, 2, 2, 2, 2] },
-  { id: 'ES', code: '34', label: '西班牙 +34', short: '+34 西班牙', country: 'ES', tz: 'Europe/Madrid', max: 9, placeholder: '612 345 678', groups: [3, 3, 3] },
-  { id: 'IT', code: '39', label: '意大利 +39', short: '+39 意大利', country: 'IT', tz: 'Europe/Rome', max: 10, placeholder: '312 345 6789', groups: [3, 3, 4] },
-  { id: 'NL', code: '31', label: '荷兰 +31', short: '+31 荷兰', country: 'NL', tz: 'Europe/Amsterdam', max: 9, placeholder: '6 1234 5678', groups: [1, 4, 4] },
-  { id: 'MX', code: '52', label: '墨西哥 +52', short: '+52 墨西哥', country: 'MX', tz: 'America/Mexico_City', max: 10, placeholder: '55 1234 5678', groups: [2, 4, 4] },
-  { id: 'BR', code: '55', label: '巴西 +55', short: '+55 巴西', country: 'BR', tz: 'America/Sao_Paulo', max: 11, placeholder: '(11) 91234-5678', style: 'br' },
-  { id: 'AE', code: '971', label: '阿联酋 +971', short: '+971 阿联酋', country: 'AE', tz: 'Asia/Dubai', max: 9, placeholder: '50 123 4567', groups: [2, 3, 4] },
-  { id: 'SA', code: '966', label: '沙特 +966', short: '+966 沙特', country: 'SA', tz: 'Asia/Riyadh', max: 9, placeholder: '50 123 4567', groups: [2, 3, 4] },
-  { id: 'SG', code: '65', label: '新加坡 +65', short: '+65 新加坡', country: 'SG', tz: 'Asia/Singapore', max: 8, placeholder: '8123 4567', groups: [4, 4] },
-  { id: 'MY', code: '60', label: '马来西亚 +60', short: '+60 马来', country: 'MY', tz: 'Asia/Kuala_Lumpur', max: 10, placeholder: '12 345 6789', groups: [2, 3, 5] },
-  { id: 'JP', code: '81', label: '日本 +81', short: '+81 日本', country: 'JP', tz: 'Asia/Tokyo', max: 10, placeholder: '90-1234-5678', groups: [2, 4, 4], sep: '-' },
-  { id: 'KR', code: '82', label: '韩国 +82', short: '+82 韩国', country: 'KR', tz: 'Asia/Seoul', max: 10, placeholder: '10-1234-5678', groups: [2, 4, 4], sep: '-' },
-  { id: 'HK', code: '852', label: '中国香港 +852', short: '+852 香港', country: 'HK', tz: 'Asia/Hong_Kong', max: 8, placeholder: '9123 4567', groups: [4, 4] },
-  { id: 'TW', code: '886', label: '中国台湾 +886', short: '+886 台湾', country: 'TW', tz: 'Asia/Taipei', max: 9, placeholder: '912 345 678', groups: [3, 3, 3] },
-  { id: 'CN', code: '86', label: '中国大陆 +86', short: '+86 中国', country: 'CN', tz: 'Asia/Shanghai', max: 11, placeholder: '138 0013 8000', groups: [3, 4, 4] },
-  { id: 'OTHER', code: '', label: '其他区号', short: '其他 +', country: 'OTHER', tz: '', max: 15, placeholder: '如 +41 79 123 45 67', style: 'other' },
+  { id: 'US', code: '1', label: '美国 +1', short: '+1 美国', country: 'US', tz: 'America/New_York', min: 10, max: 10, placeholder: '(512) 555-0192', style: 'nanp' },
+  { id: 'PR', code: '1', label: '波多黎各 +1', short: '+1 波多黎各', country: 'PR', tz: 'America/Puerto_Rico', min: 10, max: 10, placeholder: '(787) 555-0192', style: 'nanp' },
+  { id: 'CA', code: '1', label: '加拿大 +1', short: '+1 加拿大', country: 'CA', tz: 'America/New_York', min: 10, max: 10, placeholder: '(416) 555-0192', style: 'nanp' },
+  { id: 'GB', code: '44', label: '英国 +44', short: '+44 英国', country: 'GB', tz: 'Europe/London', min: 10, max: 10, placeholder: '7911 123456', groups: [4, 6] },
+  { id: 'AU', code: '61', label: '澳大利亚 +61', short: '+61 澳洲', country: 'AU', tz: 'Australia/Sydney', min: 9, max: 9, placeholder: '412 345 678', groups: [3, 3, 3] },
+  { id: 'DE', code: '49', label: '德国 +49', short: '+49 德国', country: 'DE', tz: 'Europe/Berlin', min: 10, max: 11, placeholder: '151 2345 6789', groups: [3, 4, 4] },
+  { id: 'FR', code: '33', label: '法国 +33', short: '+33 法国', country: 'FR', tz: 'Europe/Paris', min: 9, max: 9, placeholder: '6 12 34 56 78', groups: [1, 2, 2, 2, 2] },
+  { id: 'ES', code: '34', label: '西班牙 +34', short: '+34 西班牙', country: 'ES', tz: 'Europe/Madrid', min: 9, max: 9, placeholder: '612 345 678', groups: [3, 3, 3] },
+  { id: 'IT', code: '39', label: '意大利 +39', short: '+39 意大利', country: 'IT', tz: 'Europe/Rome', min: 9, max: 10, placeholder: '312 345 6789', groups: [3, 3, 4] },
+  { id: 'NL', code: '31', label: '荷兰 +31', short: '+31 荷兰', country: 'NL', tz: 'Europe/Amsterdam', min: 9, max: 9, placeholder: '6 1234 5678', groups: [1, 4, 4] },
+  { id: 'MX', code: '52', label: '墨西哥 +52', short: '+52 墨西哥', country: 'MX', tz: 'America/Mexico_City', min: 10, max: 10, placeholder: '55 1234 5678', groups: [2, 4, 4] },
+  { id: 'BR', code: '55', label: '巴西 +55', short: '+55 巴西', country: 'BR', tz: 'America/Sao_Paulo', min: 10, max: 11, placeholder: '(11) 91234-5678', style: 'br' },
+  { id: 'AE', code: '971', label: '阿联酋 +971', short: '+971 阿联酋', country: 'AE', tz: 'Asia/Dubai', min: 9, max: 9, placeholder: '50 123 4567', groups: [2, 3, 4] },
+  { id: 'SA', code: '966', label: '沙特 +966', short: '+966 沙特', country: 'SA', tz: 'Asia/Riyadh', min: 9, max: 9, placeholder: '50 123 4567', groups: [2, 3, 4] },
+  { id: 'SG', code: '65', label: '新加坡 +65', short: '+65 新加坡', country: 'SG', tz: 'Asia/Singapore', min: 8, max: 8, placeholder: '8123 4567', groups: [4, 4] },
+  { id: 'MY', code: '60', label: '马来西亚 +60', short: '+60 马来', country: 'MY', tz: 'Asia/Kuala_Lumpur', min: 9, max: 10, placeholder: '12 345 6789', groups: [2, 3, 5] },
+  { id: 'JP', code: '81', label: '日本 +81', short: '+81 日本', country: 'JP', tz: 'Asia/Tokyo', min: 10, max: 10, placeholder: '90-1234-5678', groups: [2, 4, 4], sep: '-' },
+  { id: 'KR', code: '82', label: '韩国 +82', short: '+82 韩国', country: 'KR', tz: 'Asia/Seoul', min: 9, max: 10, placeholder: '10-1234-5678', groups: [2, 4, 4], sep: '-' },
+  { id: 'HK', code: '852', label: '中国香港 +852', short: '+852 香港', country: 'HK', tz: 'Asia/Hong_Kong', min: 8, max: 8, placeholder: '9123 4567', groups: [4, 4] },
+  { id: 'TW', code: '886', label: '中国台湾 +886', short: '+886 台湾', country: 'TW', tz: 'Asia/Taipei', min: 9, max: 9, placeholder: '912 345 678', groups: [3, 3, 3] },
+  { id: 'CN', code: '86', label: '中国大陆 +86', short: '+86 中国', country: 'CN', tz: 'Asia/Shanghai', min: 11, max: 11, placeholder: '138 0013 8000', groups: [3, 4, 4] },
+  { id: 'OTHER', code: '', label: '其他区号', short: '其他 +', country: 'OTHER', tz: '', min: 8, max: 15, placeholder: '如 +41 79 123 45 67', style: 'other' },
 ];
 const LC_DIAL_BY_PREFIX = LC_DIAL_CODES.filter(x => x.code).slice().sort((a, b) => b.code.length - a.code.length);
 
@@ -145,6 +145,16 @@ function lcComposeFullPhone(dialId, localRaw) {
   return spec.code ? `+${spec.code} ${formatted}` : formatted;
 }
 
+function lcPhoneReadyForCheck(dialId, localRaw) {
+  const spec = lcDialSpec(dialId);
+  const local = String(localRaw || '').replace(/\D/g, '').slice(0, spec.max || 15);
+  const min = spec.min || 7, max = spec.max || 15;
+  const e164 = local ? (spec.code ? spec.code + local : local) : '';
+  const ready = local.length >= min && e164.length >= 7 && e164.length <= 15;
+  const exact = ready && spec.id !== 'OTHER' && local.length === max;
+  return { ready, exact, e164, localLen: local.length, min, max };
+}
+
 if (typeof module !== 'undefined' && module.exports) {
   module.exports = {
     LC_DIAL_CODES,
@@ -154,5 +164,6 @@ if (typeof module !== 'undefined' && module.exports) {
     lcApplyPhoneEdit,
     lcPhoneE164Digits,
     lcComposeFullPhone,
+    lcPhoneReadyForCheck,
   };
 }

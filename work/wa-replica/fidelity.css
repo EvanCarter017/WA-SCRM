@@ -1377,10 +1377,8 @@ dialog#wa-lightbox.wa-lightbox::backdrop { background:rgba(11,20,26,.88); backdr
 .wa-tz-r-phase.is-late { background:#f1f5f9; color:#475569; }
 .wa-tz-r-phase.is-night { background:#f1f5f9; color:#94a3b8; }
 .lc-phone-row { display:flex; align-items:center; gap:8px; min-width:0; }
-.lc-dial-select { width:128px; flex:none; }
+.lc-dial-select { width:132px; flex:none; }
 .lc-phone-input { flex:1; min-width:0; font-variant-numeric:tabular-nums; }
-.lc-wa-check-btn { height:34px; min-height:34px; padding:0 12px; flex:none; white-space:nowrap; }
-.lc-wa-check-btn .icon { width:14px; height:14px; }
 .lc-wa-check-result { margin-top:8px; }
 .lc-wa-check-result[hidden] { display:none; }
 .lc-wa-check-card { display:flex; align-items:center; gap:8px; padding:7px 10px; border-radius:8px; font-size:12.5px; line-height:1.4; border:1px solid #e2e8f0; background:#f8fafc; color:#334155; }
@@ -1395,13 +1393,13 @@ dialog#wa-lightbox.wa-lightbox::backdrop { background:rgba(11,20,26,.88); backdr
 .lc-wa-check-title { font-weight:650; }
 .lc-wa-check-nick { color:#0f172a; font-weight:600; }
 .lc-wa-check-biz { display:inline-flex; align-items:center; padding:1px 6px; border-radius:999px; background:#dcfce7; color:#15803d; font-size:11px; font-weight:600; }
-.lc-wa-check-dup { color:#b45309; font-size:12px; }
 .lc-wa-check-use { margin-left:auto; flex:none; height:24px; padding:0 9px; border-radius:6px; border:1px solid #86efac; background:#ffffff; color:#15803d; font:inherit; font-size:12px; font-weight:600; cursor:pointer; white-space:nowrap; transition:background .12s ease; }
 .lc-wa-check-use:hover { background:#dcfce7; }
+.lc-wa-check-use.is-warn { border-color:#fcd34d; color:#92400e; }
+.lc-wa-check-use.is-warn:hover { background:#fef3c7; }
 @media(max-width:760px) {
   .lc-phone-row { flex-wrap:wrap; }
   .lc-dial-select { width:120px; }
-  .lc-wa-check-btn { width:100%; }
 }
 @media(max-width:1080px) {
   .wa-tz-clock { padding:0 8px; gap:5px; }

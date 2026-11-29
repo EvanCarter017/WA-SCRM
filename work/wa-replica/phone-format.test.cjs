@@ -6,6 +6,7 @@ const {
   lcApplyPhoneEdit,
   lcPhoneE164Digits,
   lcComposeFullPhone,
+  lcPhoneReadyForCheck,
 } = require('./phone-format.cjs');
 
 test('+1 NANP formats progressively: AAA -> (AAA) -> (AAA) BBB -> (AAA) BBB-CCCC', () => {
@@ -74,4 +75,21 @@ test('smart paste auto-detects international dial codes and strips redundant cou
   const pasted = lcApplyPhoneEdit({ rawValue: '+44 7911 123456', dialId: 'US' });
   assert.equal(pasted.dialId, 'GB');
   assert.equal(pasted.formatted, '7911 123456');
+});
+
+test('lcPhoneReadyForCheck triggers auto-check only when dial-code digits are complete', () => {
+  assert.equal(lcPhoneReadyForCheck('US', '(303) 944-412').ready, false);
+  assert.deepEqual(lcPhoneReadyForCheck('US', '(303) 944-4124'), { ready: true, exact: true, e164: '13039444124', localLen: 10, min: 10, max: 10 });
+  assert.equal(lcPhoneReadyForCheck('CN', '138 0013 800').ready, false);
+  assert.deepEqual(lcPhoneReadyForCheck('CN', '138 0013 8000'), { ready: true, exact: true, e164: '8613800138000', localLen: 11, min: 11, max: 11 });
+  // Variable-length countries (DE 10-11, OTHER 8-15) become ready at min without exact until max
+  const de10 = lcPhoneReadyForCheck('DE', '151 2345 678');
+  assert.equal(de10.ready, true);
+  assert.equal(de10.exact, false);
+  const de11 = lcPhoneReadyForCheck('DE', '151 2345 6789');
+  assert.equal(de11.ready, true);
+  assert.equal(de11.exact, true);
+  assert.equal(lcPhoneReadyForCheck('OTHER', '+4179123').ready, false);
+  assert.equal(lcPhoneReadyForCheck('OTHER', '+417912345').ready, true);
+  assert.equal(lcPhoneReadyForCheck('OTHER', '+417912345').exact, false);
 });
