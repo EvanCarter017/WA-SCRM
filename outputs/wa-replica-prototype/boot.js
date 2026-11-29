@@ -408,5 +408,204 @@
     location.reload();
   });
 
+  // In-app lightbox preview for chat images/stickers (both agent and supervisor views) and material images.
+  (function installImageLightbox() {
+    let dlg = null;
+    const st = { items: [], index: 0, scale: 1, rotate: 0, tx: 0, ty: 0, dragging: false, moved: false, startX: 0, startY: 0, baseTx: 0, baseTy: 0 };
+
+    const downloadHref = url => {
+      if (!url) return '';
+      if (/[?&]download=1\b/.test(url)) return url;
+      return url + (url.includes('?') ? '&download=1' : '?download=1');
+    };
+    const clampScale = value => Math.min(4, Math.max(0.5, Math.round(value * 100) / 100));
+
+    function ensureDialog() {
+      if (dlg) return dlg;
+      dlg = document.createElement('dialog');
+      dlg.id = 'wa-lightbox';
+      dlg.className = 'wa-lightbox';
+      dlg.setAttribute('aria-label', '图片预览');
+      dlg.innerHTML =
+        '<div class="wa-lb-bar">' +
+          '<div class="wa-lb-title"><span class="wa-lb-count"></span><span class="wa-lb-label">图片预览</span></div>' +
+          '<div class="wa-lb-actions">' +
+            '<button type="button" class="wa-lb-btn" data-lb="out" title="缩小 (-)" aria-label="缩小"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/><line x1="8" y1="11" x2="14" y2="11"/></svg></button>' +
+            '<button type="button" class="wa-lb-zoom-val" data-lb="reset" title="重置缩放 (0)">100%</button>' +
+            '<button type="button" class="wa-lb-btn" data-lb="in" title="放大 (+)" aria-label="放大"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/><line x1="11" y1="8" x2="11" y2="14"/><line x1="8" y1="11" x2="14" y2="11"/></svg></button>' +
+            '<button type="button" class="wa-lb-btn" data-lb="rotate" title="旋转 90° (R)" aria-label="旋转 90 度"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><polyline points="21 3 21 9 15 9"/></svg></button>' +
+            '<a class="wa-lb-btn wa-lb-download" download title="下载原图" aria-label="下载原图"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg></a>' +
+            '<button type="button" class="wa-lb-btn wa-lb-close" data-lb="close" title="关闭 (Esc)" aria-label="关闭预览"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg></button>' +
+          '</div>' +
+        '</div>' +
+        '<div class="wa-lb-stage">' +
+          '<button type="button" class="wa-lb-nav wa-lb-prev" data-lb="prev" title="上一张 (←)" aria-label="上一张"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><polyline points="15 18 9 12 15 6"/></svg></button>' +
+          '<img class="wa-lb-img" alt="图片预览" draggable="false">' +
+          '<button type="button" class="wa-lb-nav wa-lb-next" data-lb="next" title="下一张 (→)" aria-label="下一张"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><polyline points="9 18 15 12 9 6"/></svg></button>' +
+        '</div>' +
+        '<div class="wa-lb-caption" hidden></div>';
+      document.body.appendChild(dlg);
+
+      const img = dlg.querySelector('.wa-lb-img');
+      const stage = dlg.querySelector('.wa-lb-stage');
+
+      dlg.addEventListener('click', event => {
+        const btn = event.target.closest?.('[data-lb]');
+        if (btn) {
+          const act = btn.dataset.lb;
+          if (act === 'close') dlg.close();
+          else if (act === 'in') setZoom(st.scale + 0.25);
+          else if (act === 'out') setZoom(st.scale - 0.25);
+          else if (act === 'reset') { st.scale = 1; st.rotate = 0; st.tx = 0; st.ty = 0; applyTransform(); }
+          else if (act === 'rotate') { st.rotate = (st.rotate + 90) % 360; applyTransform(); }
+          else if (act === 'prev') showAt(st.index - 1);
+          else if (act === 'next') showAt(st.index + 1);
+          return;
+        }
+        if (event.target === stage || event.target === dlg) {
+          if (st.moved) { st.moved = false; return; }
+          dlg.close();
+        }
+      });
+
+      img.addEventListener('dblclick', event => {
+        event.preventDefault();
+        if (st.scale > 1.05) { st.scale = 1; st.tx = 0; st.ty = 0; }
+        else setZoom(2);
+        applyTransform();
+      });
+
+      stage.addEventListener('wheel', event => {
+        event.preventDefault();
+        setZoom(st.scale + (event.deltaY < 0 ? 0.2 : -0.2));
+      }, { passive: false });
+
+      img.addEventListener('pointerdown', event => {
+        if (event.button !== 0 || st.scale <= 1) return;
+        st.dragging = true;
+        st.moved = false;
+        st.startX = event.clientX;
+        st.startY = event.clientY;
+        st.baseTx = st.tx;
+        st.baseTy = st.ty;
+        img.classList.add('is-dragging');
+        img.setPointerCapture?.(event.pointerId);
+      });
+      img.addEventListener('pointermove', event => {
+        if (!st.dragging) return;
+        const dx = event.clientX - st.startX, dy = event.clientY - st.startY;
+        if (Math.abs(dx) > 3 || Math.abs(dy) > 3) st.moved = true;
+        st.tx = st.baseTx + dx;
+        st.ty = st.baseTy + dy;
+        applyTransform();
+      });
+      const stopDrag = () => {
+        if (!st.dragging) return;
+        st.dragging = false;
+        img.classList.remove('is-dragging');
+      };
+      img.addEventListener('pointerup', stopDrag);
+      img.addEventListener('pointercancel', stopDrag);
+
+      dlg.addEventListener('keydown', event => {
+        if (event.key === 'ArrowLeft') { event.preventDefault(); showAt(st.index - 1); }
+        else if (event.key === 'ArrowRight') { event.preventDefault(); showAt(st.index + 1); }
+        else if (event.key === '+' || event.key === '=') { event.preventDefault(); setZoom(st.scale + 0.25); }
+        else if (event.key === '-') { event.preventDefault(); setZoom(st.scale - 0.25); }
+        else if (event.key === '0') { event.preventDefault(); st.scale = 1; st.rotate = 0; st.tx = 0; st.ty = 0; applyTransform(); }
+        else if (event.key === 'r' || event.key === 'R') { event.preventDefault(); st.rotate = (st.rotate + 90) % 360; applyTransform(); }
+      });
+
+      dlg.addEventListener('close', () => {
+        st.dragging = false;
+        img.classList.remove('is-dragging');
+      });
+
+      return dlg;
+    }
+
+    function applyTransform() {
+      if (!dlg) return;
+      const img = dlg.querySelector('.wa-lb-img');
+      const zoomEl = dlg.querySelector('.wa-lb-zoom-val');
+      if (st.scale <= 1) { st.tx = 0; st.ty = 0; }
+      img.style.transform = `translate(${st.tx}px, ${st.ty}px) scale(${st.scale}) rotate(${st.rotate}deg)`;
+      img.classList.toggle('is-zoomed', st.scale > 1);
+      if (zoomEl) zoomEl.textContent = `${Math.round(st.scale * 100)}%`;
+    }
+    function setZoom(next) {
+      st.scale = clampScale(next);
+      if (st.scale <= 1) { st.tx = 0; st.ty = 0; }
+      applyTransform();
+    }
+    function showAt(idx) {
+      if (!st.items.length || idx < 0 || idx >= st.items.length) return;
+      st.index = idx;
+      st.scale = 1;
+      st.rotate = 0;
+      st.tx = 0;
+      st.ty = 0;
+      const item = st.items[idx];
+      const img = dlg.querySelector('.wa-lb-img');
+      const countEl = dlg.querySelector('.wa-lb-count');
+      const labelEl = dlg.querySelector('.wa-lb-label');
+      const dlEl = dlg.querySelector('.wa-lb-download');
+      const capEl = dlg.querySelector('.wa-lb-caption');
+      const prevBtn = dlg.querySelector('.wa-lb-prev');
+      const nextBtn = dlg.querySelector('.wa-lb-next');
+      img.src = item.url;
+      img.alt = item.alt || '图片';
+      if (countEl) {
+        countEl.textContent = st.items.length > 1 ? `${idx + 1} / ${st.items.length}` : '';
+        countEl.hidden = st.items.length <= 1;
+      }
+      if (labelEl) labelEl.textContent = item.alt || '图片预览';
+      if (dlEl) dlEl.href = downloadHref(item.url);
+      if (capEl) {
+        capEl.textContent = item.caption || '';
+        capEl.hidden = !item.caption;
+      }
+      if (prevBtn) { prevBtn.hidden = st.items.length <= 1; prevBtn.disabled = idx <= 0; }
+      if (nextBtn) { nextBtn.hidden = st.items.length <= 1; nextBtn.disabled = idx >= st.items.length - 1; }
+      applyTransform();
+    }
+
+    function captionFor(node) {
+      const bubble = node.closest?.('.message-bubble, .fid-master-bubble');
+      const textEl = bubble?.querySelector('.message-text');
+      if (!textEl) return '';
+      const clone = textEl.cloneNode(true);
+      clone.querySelectorAll('.message-meta').forEach(el => el.remove());
+      return clone.textContent.replace(/\s+/g, ' ').trim().slice(0, 200);
+    }
+
+    document.addEventListener('click', event => {
+      const trigger = event.target.closest?.('[data-wa-lightbox]');
+      const matImg = !trigger && event.target.tagName === 'IMG' && event.target.closest?.('.mat-preview-media') ? event.target : null;
+      if (!trigger && !matImg) return;
+      event.preventDefault();
+      event.stopPropagation();
+      const box = ensureDialog();
+      if (trigger) {
+        const listRoot = trigger.closest('#messages, #master-messages');
+        const nodes = listRoot ? [...listRoot.querySelectorAll('[data-wa-lightbox]')] : [trigger];
+        st.items = nodes.map(el => ({
+          url: el.dataset.waLightbox || el.querySelector('img')?.getAttribute('src') || '',
+          alt: el.dataset.waLightboxAlt || el.querySelector('img')?.alt || '图片',
+          caption: captionFor(el),
+        })).filter(it => it.url);
+        const at = Math.max(0, nodes.indexOf(trigger));
+        if (!st.items.length) return;
+        showAt(Math.min(at, st.items.length - 1));
+      } else {
+        const url = matImg.currentSrc || matImg.getAttribute('src') || '';
+        if (!url) return;
+        st.items = [{ url, alt: matImg.alt || '图片', caption: matImg.alt || '' }];
+        showAt(0);
+      }
+      if (!box.open) box.showModal();
+    }, true);
+  })();
+
   begin();
 })();

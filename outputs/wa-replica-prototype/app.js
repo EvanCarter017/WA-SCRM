@@ -2272,12 +2272,12 @@ function lcShortDueLabel(due, now = Date.now()) {
     }
     return changed;
   }
-  // What a message shows above its text. A picture opens in a new tab; a file is a download.
+  // What a message shows above its text. Pictures open in the in-app lightbox; files download directly.
   function openwaMediaHTML(c, m) {
     const adCard = openwaAdCardHTML(m);
     const url = esc(openwaMediaUrl(c, m)), shown = openwaMediaShown[m.type];
     if (!url) return adCard;
-    if (shown === 'image') return adCard + `<a class="openwa-media" href="${url}" target="_blank" rel="noopener" aria-label="在新标签页查看${m.type === 'sticker' ? '贴图' : '图片'}"><img src="${url}" alt="${m.type === 'sticker' ? '贴图' : '图片'}" loading="lazy"></a>`;
+    if (shown === 'image') return adCard + `<button type="button" class="openwa-media openwa-media-btn" data-wa-lightbox="${url}" data-wa-lightbox-alt="${m.type === 'sticker' ? '贴图' : '图片'}" aria-label="预览${m.type === 'sticker' ? '贴图' : '图片'}"><img src="${url}" alt="${m.type === 'sticker' ? '贴图' : '图片'}" loading="lazy"></button>`;
     if (shown === 'video') return adCard + `<div class="openwa-media"><video src="${url}" controls preload="none" aria-label="视频"></video></div>`;
     if (shown === 'audio') return adCard + `<div class="openwa-media"><audio src="${url}" controls preload="none" aria-label="语音"></audio></div>` + aiTranscriptHTML(c, m);
     return adCard + `<a class="openwa-file" href="${url}&amp;download=1" download>${icon('FileDown')}<span>${esc(m.file || '文件')}</span></a>`;
