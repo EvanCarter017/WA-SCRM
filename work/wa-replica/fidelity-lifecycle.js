@@ -1073,7 +1073,6 @@
       <div class="lc-chat-strip-right">
         ${lcAwaitingReply(c) || h.recontact ? fidButton('无需回复', 'lcAckReply', 'Check', 'slim lc-ack-btn', fidActionID(c.id) + ' title="标为已处理并移出提醒，客户下次来信自动恢复"') : ''}
         ${fidButton(h.closed ? '重新跟进' : '安排跟进', 'followup', 'CalendarPlus', h.closed ? 'slim blue' : 'slim tint', fidActionID(c.id) + ` title="${h.closed ? '重新跟进' : '安排跟进'}"`)}
-        ${fidButton('设置标签', 'assignTags', 'Tags', 'slim', fidActionID(c.id) + ' title="设置标签"')}
         ${fidButton('移入聊天记录', 'fidArchiveOpen', 'Archive', 'slim', fidActionID(c.id) + ' title="移入聊天记录"')}
       </div>
     </div>`;
