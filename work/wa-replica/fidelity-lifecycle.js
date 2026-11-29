@@ -1075,7 +1075,6 @@
         ${fidButton(h.closed ? '重新跟进' : '安排跟进', 'followup', 'CalendarPlus', h.closed ? 'slim blue' : 'slim tint', fidActionID(c.id) + ` title="${h.closed ? '重新跟进' : '安排跟进'}"`)}
         ${fidButton('设置标签', 'assignTags', 'Tags', 'slim', fidActionID(c.id) + ' title="设置标签"')}
         ${fidButton('移入聊天记录', 'fidArchiveOpen', 'Archive', 'slim', fidActionID(c.id) + ' title="移入聊天记录"')}
-        ${fidButton('360° 档案', 'profile', 'ContactRound', 'slim', fidActionID(c.id) + ' title="360° 档案"')}
       </div>
     </div>`;
     return html.replace('<div class="source-strip">', strip + '<div class="source-strip">');
