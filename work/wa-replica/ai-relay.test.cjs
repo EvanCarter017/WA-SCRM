@@ -389,6 +389,8 @@ test('rewrite options (count=3): returns 3 distinct options with strategy labels
     const [system, user] = upstream.calls[0].body.messages;
     assert(system.content.includes('=== Seller persona ===\n我是谁：外贸销售\n=== End ==='));
     assert(system.content.includes('3 clearly DIFFERENT ready-to-send WhatsApp replies'));
+    assert(system.content.includes('=== What a great reply looks like'));
+    assert(system.content.includes("=== How the seller's favourite sales coach works"));
     assert(system.content.includes('do not add product prices or price placeholders, also not from the persona'));
     assert(user.content.includes('老客户，常复购'));
     assert(user.content.includes('Customer: Querida gracias.'));
