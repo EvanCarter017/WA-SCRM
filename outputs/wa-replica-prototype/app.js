@@ -664,7 +664,11 @@ function lcComposeFullPhone(dialId, localRaw) {
     if(formId==='transfer-form'){if(!manager())return;const ids=val('ids').split(','),owner=val('owner');if(!member(owner))return error('请选择接收成员。');for(const id of ids){const c=customer(id);if(!c)continue;const old=member(c.owner)?.name;c.owner=owner;data.tasks.filter(t=>t.customer===id&&!t.done).forEach(t=>t.owner=owner);addActivity(id,'客户由 '+old+' 转交给 '+member(owner).name+(val('reason')?'：'+val('reason'):''))}persist();close();ui.selected.clear();render();toast('客户与未完成待办已转交。账号归属未改变。')}
   });
   $('#dialog').addEventListener('close',()=>{const d=$('#dialog'),t=$('#toast');if(!d.open){if(t.parentElement===d)document.body.append(t);if(t.dataset.dismissOnClose==='1'){t.classList.remove('show');t.dataset.dismissOnClose=''}}});
-  $('#dialog').addEventListener('click',e=>{if(e.target===$('#dialog')){const r=$('#dialog').getBoundingClientRect();if(e.clientX<r.left||e.clientX>r.right||e.clientY<r.top||e.clientY>r.bottom)close()}});
+  let dialogBackdropDown=null;
+  const dialogOutside=(d,e)=>{const r=d.getBoundingClientRect();return e.clientX<r.left||e.clientX>r.right||e.clientY<r.top||e.clientY>r.bottom};
+  $('#dialog').addEventListener('pointerdown',e=>{const d=$('#dialog');dialogBackdropDown=e.button===0&&e.target===d&&dialogOutside(d,e)?{x:e.clientX,y:e.clientY}:null});
+  $('#dialog').addEventListener('pointercancel',()=>{dialogBackdropDown=null});
+  $('#dialog').addEventListener('click',e=>{const d=$('#dialog'),down=dialogBackdropDown;dialogBackdropDown=null;if(down&&e.target===d&&dialogOutside(d,e)&&Math.hypot(e.clientX-down.x,e.clientY-down.y)<=8)close()});
   window.addEventListener('popstate',()=>{const v=location.hash.slice(1);if(subsiteSignedOut||v==='login')render();else if(v!=='view')navigate(v,'replace')});
   window.addEventListener('hashchange',()=>{const v=location.hash.slice(1);if(subsiteSignedOut||v==='login')render();else if(Object.hasOwn(views,v)&&v!==ui.view)navigate(v,'replace')});
   function updateSendState(c){const b=document.querySelector('[data-action="send"]');if(b&&c)b.disabled=account(c.account)?.state!=='online'||(!draft(c).text.trim()&&!ui.attachment)}

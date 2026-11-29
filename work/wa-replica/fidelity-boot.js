@@ -457,8 +457,17 @@
 
       const img = dlg.querySelector('.wa-lb-img');
       const stage = dlg.querySelector('.wa-lb-stage');
+      let lbBackdropDown = null;
 
+      dlg.addEventListener('pointerdown', event => {
+        lbBackdropDown = event.button === 0 && (event.target === stage || event.target === dlg)
+          ? { x: event.clientX, y: event.clientY }
+          : null;
+      });
+      dlg.addEventListener('pointercancel', () => { lbBackdropDown = null; });
       dlg.addEventListener('click', event => {
+        const down = lbBackdropDown;
+        lbBackdropDown = null;
         const btn = event.target.closest?.('[data-lb]');
         if (btn) {
           const act = btn.dataset.lb;
@@ -471,7 +480,7 @@
           else if (act === 'next') showAt(st.index + 1);
           return;
         }
-        if (event.target === stage || event.target === dlg) {
+        if (down && (event.target === stage || event.target === dlg) && Math.hypot(event.clientX - down.x, event.clientY - down.y) <= 8) {
           if (st.moved) { st.moved = false; return; }
           dlg.close();
         }
