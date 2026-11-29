@@ -1120,6 +1120,49 @@
     return '';
   }
 
+  // Idempotent single-file send used by the shared materials picker ("直接发送"): caller passes a sticky requestId.
+  async function openwaSendMaterialFile(c, file, caption = '', requestId = '') {
+    if (!c || !file || !requestId) return { ok: false, error: 'invalid-request', message: '无效的素材发送请求。' };
+    if (account(c.account)?.state !== 'online') return { ok: false, error: 'not-connected', message: '号码尚未连接，文件没有发出。' };
+    const digits = fidPhoneDigits(c.phone);
+    if (!c.waChat && digits.length < 7) return { ok: false, error: 'no-number', message: '这位客户没有可用的 WhatsApp 号码。' };
+    if (file.size <= 0 || file.size > OPENWA_FILE_MAX) return { ok: false, error: 'too-long', message: '文件超过 16 MB 上限。' };
+    const cleanCaption = String(caption || '').trim().slice(0, OPENWA_CAPTION_MAX);
+    if (typeof aiClearCandidates === 'function') aiClearCandidates(c.id, false);
+    const details = JSON.stringify({ account: c.account, to: c.waChat || digits + '@c.us', requestId, name: file.name, type: file.type || 'application/octet-stream', caption: cleanCaption });
+    let answer;
+    try {
+      const response = await fetch('/api/wa/send-file', { method: 'POST', headers: { 'Content-Type': 'application/octet-stream' }, body: new Blob([details, '\n', file]) });
+      answer = { status: response.status, body: await response.json().catch(() => ({})) };
+    } catch {
+      answer = { status: 0, body: {} };
+    }
+    if (answer.status !== 200) {
+      const open = answer.status === 0 || answer.status === 502 || answer.body?.error === 'outcome-unknown';
+      const err = answer.body?.error || 'network';
+      const message = open ? '发送结果待确认，可再点一次「直接发送」沿用同一幂等单号重试，不会重复发出。'
+        : err === 'not-connected' ? '号码未连接，文件没有发出。'
+        : answer.status === 413 ? '文件超过 16 MB，无法发送。'
+        : '文件没有发出，可重试。';
+      return { ok: false, error: err, message };
+    }
+    const sent = answer.body, shown = cleanCaption || openwaMediaText[sent.type];
+    const list = data.messages[c.id] ??= conversationMessages(c);
+    let message = list.find(m => m.wa === sent.messageId);
+    if (!message) {
+      message = { id: nextId('m'), side: 'out', time: openwaClock(sent.timestamp), at: sent.timestamp, wa: sent.messageId, request: requestId, status: 'sent' };
+      list.push(message);
+      list.sort((x, y) => (x.at || 0) - (y.at || 0));
+    }
+    Object.assign(message, { text: shown, type: sent.type, ...(sent.file ? { file: sent.file } : {}) });
+    if (list.at(-1) === message) Object.assign(c, { preview: shown, last: message.time, lastAt: message.at });
+    c.unread = 0;
+    persist();
+    openwaRefresh();
+    if (ui.view === 'inbox' && selectedCustomer() === c) requestAnimationFrame(openwaShowEnd);
+    return { ok: true, message };
+  }
+
   send = function() {
     const c = selectedCustomer(), el = $('#composer-text');
     if (!c || !el) return;

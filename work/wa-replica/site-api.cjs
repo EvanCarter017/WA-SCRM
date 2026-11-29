@@ -36,6 +36,7 @@ const crypto = require('node:crypto');
 const { DatabaseSync } = require('node:sqlite');
 const { openAuth, validPassword } = require('./site-auth.cjs');
 const { openData } = require('./site-data.cjs');
+const { openMaterials, MAX_FILE_BYTES: MAX_MATERIAL_BYTES } = require('./materials-store.cjs');
 const { RESERVED } = require('./site-provisioner.cjs');
 const { lcTaskStartMs, lcTaskIsOverdue, lcTaskIsToday, lcLocalDateStr, lcAwaitingTaskSuppressed } = require('./task-dates.cjs');
 
@@ -61,6 +62,7 @@ const STATUS = {
   'password-change-required': 403, 'forbidden': 403, 'read-only': 403, 'version-conflict': 409, 'too-long': 413, 'too-many-attempts': 429,
   'invalid-username': 400, 'invalid-name': 400, 'invalid-role': 400, 'own-account': 400, 'unknown-user': 404, 'username-taken': 409,
   'workspace-exists': 409, 'workspace-full': 409, 'workspace-low-memory': 409, 'workspace-busy': 409, 'workspace-unknown-site': 409, 'workspace-unavailable': 503,
+  'not-found': 404, 'group-not-empty': 409, 'duplicate-name': 409, 'limit-reached': 409, 'invalid-file': 400,
 };
 const problem = (code, extra = {}) => Object.assign(new Error(code), { code, ...extra });
 // What a page may report about its saving (plan 067), and the words of an error as the log keeps them: up to the
@@ -180,6 +182,34 @@ async function readJson(req) {
   return body;
 }
 
+async function readMaterialUpload(req) {
+  const ctype = String(req.headers['content-type'] || '').split(';')[0].trim().toLowerCase();
+  if (ctype === 'application/json') return { meta: await readJson(req), fileBytes: null };
+  if (ctype !== 'application/octet-stream') throw problem('invalid-request');
+  const maxTotal = MAX_MATERIAL_BYTES + 16 * 1024;
+  let size = 0;
+  const chunks = [];
+  for await (const chunk of req.iterator({ destroyOnReturn: false })) {
+    size += chunk.length;
+    if (size > maxTotal) {
+      req.resume();
+      throw problem('too-long');
+    }
+    chunks.push(chunk);
+  }
+  const all = Buffer.concat(chunks);
+  const nl = all.indexOf(0x0a);
+  if (nl <= 0 || nl > 16 * 1024) throw problem('invalid-request');
+  let meta = null;
+  try {
+    meta = JSON.parse(all.subarray(0, nl).toString('utf8'));
+  } catch {}
+  if (!meta || typeof meta !== 'object' || Array.isArray(meta)) throw problem('invalid-request');
+  const fileBytes = all.subarray(nl + 1);
+  if (fileBytes.length > MAX_MATERIAL_BYTES) throw problem('too-long');
+  return { meta, fileBytes: fileBytes.length ? fileBytes : null };
+}
+
 function cookieValue(req, name) {
   for (const part of String(req.headers.cookie || '').split(';')) {
     const at = part.indexOf('=');
@@ -209,6 +239,11 @@ function create({ dir, siteId = 'default', now, workspaces = null }) {
   function sharedData() {
     if (!sharedStore) sharedStore = openData(path.join(dir, 'site-master.db'), { now });
     return sharedStore;
+  }
+  let materialsStore = null;
+  function materialsData() {
+    if (!materialsStore) materialsStore = openMaterials({ dir, now });
+    return materialsStore;
   }
   const currentTime = () => (typeof now === 'function' ? now() : Date.now());
   const overviewCache = new Map(); // `${id}:${tzOffset}` -> { at, value }
@@ -797,6 +832,77 @@ function create({ dir, siteId = 'default', now, workspaces = null }) {
       console.log(`site shared purged by=${actor.username} field=${field}`);
       return { body: saved };
     },
+    // Shared materials library: global read/send for every signed-in user; write allowed in public zone, own folder, or for managers.
+    'GET /api/site/materials': (req, res) => {
+      const user = signedIn(req);
+      const store = materialsData();
+      const etag = `"mat-v${store.getVersion()}-${user.username}"`;
+      if (String(req.headers['if-none-match'] || '').split(',').some(t => t.trim().replace(/^W\//, '') === etag)) {
+        res.writeHead(304, { ETag: etag, 'Cache-Control': 'no-cache', ...SEC_HEADERS });
+        res.end();
+        return SENT;
+      }
+      return { headers: { ETag: etag }, body: store.list(user, auth.listUsers()) };
+    },
+    'POST /api/site/materials/groups': async req => {
+      const user = signedIn(req), body = await readJson(req);
+      const saved = materialsData().createGroup(user, body);
+      console.log(`site material group created by=${user.username} zone=${saved.group.zone}`);
+      return { body: saved };
+    },
+    'PUT /api/site/materials/groups': async req => {
+      const user = signedIn(req), body = await readJson(req);
+      const saved = materialsData().updateGroup(user, body);
+      console.log(`site material group updated by=${user.username} zone=${saved.group.zone}`);
+      return { body: saved };
+    },
+    'DELETE /api/site/materials/groups': async req => {
+      const user = signedIn(req), body = await readJson(req);
+      const saved = materialsData().deleteGroup(user, body);
+      console.log(`site material group deleted by=${user.username}`);
+      return { body: saved };
+    },
+    'POST /api/site/materials/item': async req => {
+      const user = signedIn(req);
+      const { meta, fileBytes } = await readMaterialUpload(req);
+      const saved = materialsData().saveItem(user, meta, fileBytes);
+      console.log(`site material saved by=${user.username} zone=${saved.item.zone} type=${saved.item.type} bytes=${saved.item.fileSize}`);
+      return { body: saved };
+    },
+    'POST /api/site/materials/move': async req => {
+      const user = signedIn(req), body = await readJson(req);
+      const saved = materialsData().moveItems(user, body);
+      console.log(`site material moved by=${user.username} count=${saved.moved}`);
+      return { body: saved };
+    },
+    'DELETE /api/site/materials/item': async req => {
+      const user = signedIn(req), body = await readJson(req);
+      const saved = materialsData().deleteItems(user, body);
+      console.log(`site material deleted by=${user.username} count=${saved.deleted}`);
+      return { body: saved };
+    },
+    'GET /api/site/materials/file': (req, res) => {
+      signedIn(req);
+      const query = new URL(req.url, 'http://localhost').searchParams;
+      const file = materialsData().readFile(query.get('id') || '');
+      const download = query.get('download') === '1';
+      const etag = file.sha ? `"matf-${file.sha.slice(0, 32)}"` : '';
+      if (etag && !download && String(req.headers['if-none-match'] || '').split(',').some(t => t.trim().replace(/^W\//, '') === etag)) {
+        res.writeHead(304, { ETag: etag, 'Cache-Control': 'private, max-age=3600', ...SEC_HEADERS });
+        res.end();
+        return SENT;
+      }
+      res.writeHead(200, {
+        'Content-Type': file.mime,
+        'Content-Length': String(file.bytes.length),
+        'Content-Disposition': `${file.inline && !download ? 'inline' : 'attachment'}; filename*=UTF-8''${encodeURIComponent(file.fileName)}`,
+        'Cache-Control': 'private, max-age=3600',
+        ...(etag ? { ETag: etag } : {}),
+        ...SEC_HEADERS,
+      });
+      res.end(file.bytes);
+      return SENT;
+    },
     // An account deleted for good, with its sessions — and an employee's sub-site with it (workspaceRemove).
     'POST /api/auth/users/remove': async req => {
       const actor = manager(req), target = managed(actor, (await readJson(req)).username);
@@ -871,7 +977,7 @@ function create({ dir, siteId = 'default', now, workspaces = null }) {
     }
   }
 
-  return { handle, authenticate, allows, auth, data, siteId, close: () => { auth.close(); data.close(); if (sharedStore && sharedStore !== data) sharedStore.close(); } };
+  return { handle, authenticate, allows, auth, data, siteId, close: () => { auth.close(); data.close(); if (sharedStore && sharedStore !== data) sharedStore.close(); if (materialsStore) materialsStore.close(); } };
 }
 
 module.exports = { create, COOKIE, SITE_COOKIE };

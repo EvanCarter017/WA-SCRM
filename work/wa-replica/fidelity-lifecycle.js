@@ -291,7 +291,8 @@
       (manager() ? '<div class="nav-caption">账户与组织</div>' + navGroup('组织管理', 'Network', 'fidNavOrg', fid.orgOpen, ['team', 'members']) : '') +
       '<div class="nav-caption">工作台设置</div>' +
       renderItem('ai', views.ai) +
-      renderItem('prices', views.prices)
+      renderItem('prices', views.prices) +
+      renderItem('materials', views.materials)
     );
   };
 

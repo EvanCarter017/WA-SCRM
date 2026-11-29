@@ -11,6 +11,11 @@
   const get = path => fetch(path).then(async response => ({ status: response.status, body: await response.json().catch(() => ({})) }), () => ({ status: 0, body: {} }));
   const post = (path, body) => fetch(path, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) }).then(async response => ({ status: response.status, body: await response.json().catch(() => ({})) }), () => ({ status: 0, body: {} }));
   const sharedWrite = (method, body) => fetch('/api/site/shared', { method, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) }).then(async response => ({ status: response.status, body: await response.json().catch(() => ({})) }), () => ({ status: 0, body: {} }));
+  const matWrite = (method, subPath, { json, binary } = {}) => fetch('/api/site/materials' + subPath, {
+    method,
+    headers: binary ? { 'Content-Type': 'application/octet-stream' } : { 'Content-Type': 'application/json' },
+    body: binary ? new Blob([JSON.stringify(binary.meta) + '\n', binary.file]) : JSON.stringify(json),
+  }).then(async response => ({ status: response.status, body: await response.json().catch(() => ({})) }), () => ({ status: 0, body: {} }));
   // The address of a sub-site's own server for read-only GET API calls.
   const at = (site, path) => '/site/' + encodeURIComponent(site) + path;
   const rows = value => (Array.isArray(value) ? value.filter(item => item && typeof item === 'object') : []);
@@ -57,10 +62,11 @@
 
   const state = {
     user: null,
-    tab: 'overview', // 'overview' | 'shared'
+    tab: 'overview', // 'overview' | 'shared' | 'materials'
     sites: [],
     users: [],
     shared: { version: 0, priceList: null, quickReplies: [], tagGroups: [] },
+    materials: { loaded: false, zones: [], groups: [], items: [], zone: 'public', type: 'all', group: '', query: '' },
     pendingPrice: null,
     idleExpanded: false,
     provisioned: false,
@@ -134,10 +140,11 @@
       state.loading = true;
       render();
     }
-    const [list, accounts, sharedRes] = await Promise.all([
+    const [list, accounts, sharedRes, matRes] = await Promise.all([
       get('/api/auth/sites/overview' + '?tzOffset=' + new Date().getTimezoneOffset()),
       get('/api/auth/users'),
       get('/api/site/shared'),
+      get('/api/site/materials'),
     ]);
     if (seq !== state.loadSeq) return;
     state.failed = list.status !== 200;
@@ -150,6 +157,14 @@
         quickReplies: rows(sharedRes.body.quickReplies),
         tagGroups: rows(sharedRes.body.tagGroups),
       };
+    }
+    if (matRes.status === 200 && matRes.body && typeof matRes.body === 'object') {
+      Object.assign(state.materials, {
+        loaded: true,
+        zones: rows(matRes.body.zones),
+        groups: rows(matRes.body.groups),
+        items: rows(matRes.body.items),
+      });
     }
     const baseSites = state.failed ? [] : rows(list.body.sites);
     state.sites = baseSites.map(entry => ({ ...entry, site: entry.siteId, state: entry.workspaceState, link: null }));
@@ -553,6 +568,123 @@
     return `<div class="fid-master-shared">${priceSection}${qrSection}${tagSection}</div>`;
   }
 
+  // ---- supervisor materials library tab (public zone + all employee folders) ----
+  const MAT_TYPE_LABELS = { all: '全部', image: '图片', document: '文档/PDF', rich: '图文', video: '视频', audio: '音频', text: '文本' };
+  const matBytesLabel = n => (!n ? '' : n < 1024 ? `${n} B` : n < 1024 * 1024 ? `${Math.max(1, Math.round(n / 1024))} KB` : `${(n / 1024 / 1024).toFixed(1)} MB`);
+  const matUrl = (item, dl = false) => `/api/site/materials/file?id=${encodeURIComponent(item.id)}${item.fileSha ? `&v=${encodeURIComponent(item.fileSha.slice(0, 12))}` : ''}${dl ? '&download=1' : ''}`;
+  const matZoneTitle = id => {
+    const z = state.materials.zones.find(x => x.id === id);
+    return !z ? id : z.kind === 'public' ? '公共区' : z.ownerName;
+  };
+  const matGrpTitle = gid => (!gid ? '未分组' : state.materials.groups.find(g => g.id === gid)?.name || '未分组');
+  async function reloadMaterials() {
+    const res = await get('/api/site/materials');
+    if (res.status === 200 && res.body) {
+      Object.assign(state.materials, { loaded: true, zones: rows(res.body.zones), groups: rows(res.body.groups), items: rows(res.body.items) });
+      render();
+    }
+  }
+  function masterMaterialsHTML() {
+    const m = state.materials;
+    const activeZone = m.zone;
+    const zoneItems = m.items.filter(x => activeZone === 'all' || x.zone === activeZone);
+    const list = zoneItems.filter(x => {
+      if (m.type !== 'all' && x.type !== m.type) return false;
+      if (m.group === '__none' && x.groupId) return false;
+      if (m.group && m.group !== '__none' && x.groupId !== m.group) return false;
+      if (m.query) {
+        const q = m.query.trim().toLowerCase();
+        if (![x.title, x.body, x.fileName, x.createdByName, matGrpTitle(x.groupId)].join(' ').toLowerCase().includes(q)) return false;
+      }
+      return true;
+    });
+    const zoneTabs = [
+      `<button type="button" class="mat-zone-tab${activeZone === 'all' ? ' active' : ''}" data-master="matZone" data-id="all">${icon('Layers')}<span>全部区域</span><small>${m.items.length}</small></button>`,
+      ...m.zones.map(z => `<button type="button" class="mat-zone-tab${activeZone === z.id ? ' active' : ''}${z.kind === 'public' ? ' is-public' : ''}" data-master="matZone" data-id="${esc(z.id)}">${icon(z.kind === 'public' ? 'UsersRound' : 'UserRound')}<span>${esc(z.kind === 'public' ? '公共素材区' : z.ownerName)}</span><small>${z.itemCount}</small></button>`),
+    ].join('');
+    const typeTabs = Object.entries(MAT_TYPE_LABELS).map(([k, v]) => {
+      const cnt = k === 'all' ? zoneItems.length : zoneItems.filter(x => x.type === k).length;
+      return `<button type="button" class="mat-type-chip${m.type === k ? ' active' : ''}" data-master="matType" data-id="${esc(k)}">${esc(v)}<small>${cnt}</small></button>`;
+    }).join('');
+    const zGroups = activeZone === 'all' ? [] : m.groups.filter(g => g.zone === activeZone);
+    const groupBar = activeZone === 'all' ? '' : `<div class="mat-master-groups">
+      <button type="button" class="mat-type-chip${m.group === '' ? ' active' : ''}" data-master="matGroup" data-id="">全部分组</button>
+      <button type="button" class="mat-type-chip${m.group === '__none' ? ' active' : ''}" data-master="matGroup" data-id="__none">未分组</button>
+      ${zGroups.map(g => `<span class="mat-master-gchip"><button type="button" class="mat-type-chip${m.group === g.id ? ' active' : ''}" data-master="matGroup" data-id="${esc(g.id)}">${esc(g.name)}</button><button type="button" class="mat-master-gx" data-master="matGroupDel" data-id="${esc(g.id)}" title="删除空分组">×</button></span>`).join('')}
+      <button type="button" class="fid-btn slim" data-master="matGroupAdd">${icon('Plus')}新建分组</button>
+    </div>`;
+    const cards = list.map(item => {
+      const thumb = (item.type === 'image' || item.type === 'rich') && item.hasFile
+        ? `<div class="mat-thumb is-img" data-master="matPreview" data-id="${esc(item.id)}"><img src="${esc(matUrl(item))}" alt="${esc(item.title)}" loading="lazy"></div>`
+        : item.type === 'text'
+          ? `<div class="mat-thumb is-text" data-master="matPreview" data-id="${esc(item.id)}"><div class="mat-thumb-quote">${esc(item.body.slice(0, 120))}</div></div>`
+          : `<div class="mat-thumb is-doc" data-master="matPreview" data-id="${esc(item.id)}"><span class="mat-thumb-ext">${icon('FileText')}<span>${esc(MAT_TYPE_LABELS[item.type] || item.type)}</span></span><span class="mat-thumb-fname">${esc(item.fileName || item.title)}</span><small>${esc(matBytesLabel(item.fileSize))}</small></div>`;
+      return `<article class="mat-card">
+        ${thumb}
+        <div class="mat-card-info">
+          <div class="mat-card-title" title="${esc(item.title)}">${esc(item.title)}</div>
+          <div class="mat-card-meta"><span class="mat-badge ${item.zone === 'public' ? 'pub' : 'emp'}">${esc(matZoneTitle(item.zone))}</span>${item.groupId ? `<span class="mat-badge grp">${esc(matGrpTitle(item.groupId))}</span>` : ''}<span class="mat-meta-quiet">${esc(item.createdByName)}</span></div>
+          ${item.body && item.type !== 'text' ? `<p class="mat-card-body">${esc(item.body)}</p>` : ''}
+          <div class="mat-card-actions">
+            <button type="button" class="fid-btn slim" data-master="matPreview" data-id="${esc(item.id)}">预览</button>
+            <button type="button" class="fid-btn slim" data-master="matEdit" data-id="${esc(item.id)}">编辑</button>
+            <button type="button" class="fid-btn slim fid-danger" data-master="matDelete" data-id="${esc(item.id)}">删除</button>
+          </div>
+        </div>
+      </article>`;
+    }).join('');
+    return `<section class="fid-master-card mat-master-panel">
+      <div class="mat-zones">${zoneTabs}</div>
+      <div class="mat-toolbar">
+        <input type="search" id="master-mat-search" class="fid-input" style="flex:1;min-width:200px" value="${esc(m.query)}" placeholder="搜索素材名称、文案、文件名或上传人…">
+        <button type="button" class="fid-btn blue" data-master="matAdd">${icon('Plus')}上传 / 新增素材</button>
+      </div>
+      <div class="mat-type-bar">${typeTabs}</div>
+      ${groupBar}
+      ${cards ? `<div class="mat-grid">${cards}</div>` : '<p class="fid-master-quiet">当前区域暂无素材。</p>'}
+    </section>`;
+  }
+  function masterMatGroupForm() {
+    const z = state.materials.zone === 'all' ? 'public' : state.materials.zone;
+    const opts = state.materials.zones.map(x => `<option value="${esc(x.id)}"${x.id === z ? ' selected' : ''}>${esc(x.name)}</option>`).join('');
+    showDialog('新建素材分组', `<form id="master-mat-group" class="fid-master-form" novalidate>
+      <label class="field"><span>所属区域</span><select name="zone">${opts}</select></label>
+      <label class="field"><span>分组名称</span><input name="name" maxlength="30" required placeholder="例如：COA 检测报告、产品实拍图"></label>
+      <label class="field"><span>备注</span><input name="note" maxlength="120" placeholder="选填"></label>
+      <p id="master-form-error" class="form-error" role="alert"></p>
+    </form>`, '<button type="button" class="fid-btn" data-master="close">取消</button><button type="submit" form="master-mat-group" class="fid-btn blue">保存</button>');
+  }
+  function masterMatItemForm(id = '') {
+    const item = id ? state.materials.items.find(x => x.id === id) : null;
+    const z = item ? item.zone : (state.materials.zone === 'all' ? 'public' : state.materials.zone);
+    const t = item ? item.type : (state.materials.type === 'all' ? 'image' : state.materials.type);
+    const zOpts = state.materials.zones.map(x => `<option value="${esc(x.id)}"${x.id === z ? ' selected' : ''}>${esc(x.name)}</option>`).join('');
+    const gOpts = '<option value="">未分组</option>' + state.materials.groups.filter(g => g.zone === z).map(g => `<option value="${esc(g.id)}"${g.id === item?.groupId ? ' selected' : ''}>${esc(g.name)}</option>`).join('');
+    const tOpts = [['image', '图片'], ['document', '文档/PDF'], ['rich', '图文'], ['video', '视频'], ['audio', '音频'], ['text', '文本']].map(([k, v]) => `<option value="${k}"${k === t ? ' selected' : ''}>${v}</option>`).join('');
+    showDialog(item ? '编辑素材' : '上传 / 新增素材', `<form id="master-mat-item" class="fid-master-form" data-id="${esc(id)}" novalidate>
+      <label class="field"><span>存放区域</span><select id="master-mat-zone-sel" name="zone">${zOpts}</select></label>
+      <label class="field"><span>所属分组</span><select id="master-mat-group-sel" name="groupId">${gOpts}</select></label>
+      <label class="field"><span>素材类型</span><select name="type">${tOpts}</select></label>
+      <label class="field"><span>素材名称</span><input name="title" maxlength="80" required value="${esc(item?.title || '')}" placeholder="输入素材名称"></label>
+      <label class="field"><span>上传文件（≤16 MB，文本类型可不选）</span><input type="file" name="file">${item?.hasFile ? `<small class="fid-master-quiet">当前文件：${esc(item.fileName)}（不重选则保留）</small>` : ''}</label>
+      <label class="field"><span>文案 / 文本内容</span><textarea name="body" rows="4" maxlength="4000">${esc(item?.body || '')}</textarea></label>
+      <p id="master-form-error" class="form-error" role="alert"></p>
+    </form>`, '<button type="button" class="fid-btn" data-master="close">取消</button><button type="submit" form="master-mat-item" class="fid-btn blue">保存</button>');
+  }
+  function masterMatPreview(id) {
+    const item = state.materials.items.find(x => x.id === id);
+    if (!item) return;
+    const url = matUrl(item, false);
+    const media = (item.type === 'image' || item.type === 'rich') && item.hasFile
+      ? `<div class="mat-preview-media"><img src="${esc(url)}" alt="${esc(item.title)}"></div>`
+      : item.type === 'video' && item.hasFile ? `<div class="mat-preview-media"><video src="${esc(url)}" controls></video></div>`
+      : item.type === 'audio' && item.hasFile ? `<div class="mat-preview-media"><audio src="${esc(url)}" controls></audio></div>`
+      : item.type === 'document' && item.hasFile && item.fileMime === 'application/pdf' ? `<iframe class="mat-pdf-frame" src="${esc(url)}" title="${esc(item.title)}"></iframe>`
+      : '';
+    const txt = item.body ? `<pre class="mat-preview-text">${esc(item.body)}</pre>` : '';
+    showDialog(item.title, `<div class="mat-preview-body">${media}${txt}</div>`, `${item.hasFile ? `<a class="fid-btn blue" href="${esc(url)}" target="_blank" rel="noopener">新窗口打开</a><a class="fid-btn" href="${esc(matUrl(item, true))}" download>下载</a>` : ''}<button type="button" class="fid-btn" data-master="close">关闭</button>`);
+  }
+
   // ---- read-only sub-site inspection (customers, messages, voice transcripts, dossier, chatArchives) ----
   const SHOWN = { image: 'image', sticker: 'image', video: 'video', audio: 'audio', voice: 'audio', document: 'file' };
   const WORDS = { image: '[图片]', video: '[视频]', audio: '[语音]', voice: '[语音]', document: '[文件]', sticker: '[贴图]', location: '[位置]', contact: '[名片]', poll: '[投票]', call: '[通话]' };
@@ -741,13 +873,16 @@
       ? `<div class="fid-master-tabs" role="tablist" aria-label="主管工作台切换">
           <button type="button" role="tab" class="fid-master-tab${state.tab === 'overview' ? ' active' : ''}" data-master="tab" data-id="overview" aria-selected="${state.tab === 'overview'}">${icon('ClipboardList')}今日作战总览</button>
           <button type="button" role="tab" class="fid-master-tab${state.tab === 'shared' ? ' active' : ''}" data-master="tab" data-id="shared" aria-selected="${state.tab === 'shared'}">${icon('Tags')}团队公共资产</button>
+          <button type="button" role="tab" class="fid-master-tab${state.tab === 'materials' ? ' active' : ''}" data-master="tab" data-id="materials" aria-selected="${state.tab === 'materials'}">${icon('Images')}素材管理</button>
         </div>`
       : '';
     const mainBody = state.open
       ? siteHTML()
       : state.tab === 'shared'
         ? `<div class="fid-master-bar"><h1>团队公共资产</h1><button type="button" class="fid-btn" data-master="reload">${icon('RefreshCw')}刷新</button><p>维护团队标准价格表、公共快捷话术与统一标准标签组；所有员工子站实时只读拉取合并展示，零写冲突。</p></div>${sharedHTML()}`
-        : `<div class="fid-master-bar"><h1>今日作战总览</h1>${state.provisioned || state.user?.role === 'admin' ? `<button type="button" class="fid-btn blue" data-master="create">${icon('UserRoundPlus')}新建账号</button>` : ''}<button type="button" class="fid-btn" data-master="reload">${icon('RefreshCw')}刷新</button><p>实时汇总各子站号码健康度、超时未回、待办逾期与网页发送占比。异常号码自动标红置顶，点击数字或「查看」可只读穿透巡检。</p></div>${listHTML()}${managersHTML()}`;
+        : state.tab === 'materials'
+          ? `<div class="fid-master-bar"><h1>素材管理</h1><button type="button" class="fid-btn" data-master="reload">${icon('RefreshCw')}刷新</button><p>统一管理公共素材区与各员工文件夹；所有成员均可全局查看、预览并在聊天中一键发送。</p></div>${masterMaterialsHTML()}`
+          : `<div class="fid-master-bar"><h1>今日作战总览</h1>${state.provisioned || state.user?.role === 'admin' ? `<button type="button" class="fid-btn blue" data-master="create">${icon('UserRoundPlus')}新建账号</button>` : ''}<button type="button" class="fid-btn" data-master="reload">${icon('RefreshCw')}刷新</button><p>实时汇总各子站号码健康度、超时未回、待办逾期与网页发送占比。异常号码自动标红置顶，点击数字或「查看」可只读穿透巡检。</p></div>${listHTML()}${managersHTML()}`;
     root.innerHTML = `<header class="fid-master-top"><div class="fid-sign-in-brand" translate="no"><span class="brand-symbol" data-icon="MessagesSquare"></span><strong>WA Desk SCRM</strong></div><span class="fid-master-title">主管视图</span>${navTabs}<span class="fid-master-user">已登录：${esc(state.user.name)}（${esc(state.user.username)}）</span><button type="button" class="fid-btn" data-master="leave">${icon('LogOut')}退出登录</button></header>
       <div class="fid-master-body">${mainBody}</div>`;
     paintIcons(root);
@@ -768,7 +903,7 @@
   }
 
   const actions = {
-    tab: id => { state.tab = id === 'shared' ? 'shared' : 'overview'; render(); },
+    tab: id => { state.tab = ['shared', 'materials'].includes(id) ? id : 'overview'; render(); if (state.tab === 'materials') reloadMaterials(); },
     toggleIdle: () => { state.idleExpanded = !state.idleExpanded; render(); },
     open: id => openSite(id),
     openFilter: (id, el) => openSite(id, '', el?.dataset?.filter || 'all'),
@@ -873,6 +1008,23 @@
       const next = state.shared.tagGroups.map(g => g.id === gid ? { ...g, tags: rows(g.tags).filter(t => t.id !== id) } : g);
       await saveShared({ sharedTagGroups: next }, '标准标签已删除。');
     },
+    matZone: id => { state.materials.zone = id; state.materials.group = ''; render(); },
+    matType: id => { state.materials.type = id; render(); },
+    matGroup: id => { state.materials.group = id; render(); },
+    matGroupAdd: () => masterMatGroupForm(),
+    matGroupDel: async id => {
+      const res = await matWrite('DELETE', '/groups', { json: { id } });
+      if (res.status === 200) { if (state.materials.group === id) state.materials.group = ''; await reloadMaterials(); }
+      else alert('请先移动或删除该分组内的素材。');
+    },
+    matAdd: () => masterMatItemForm(''),
+    matEdit: id => masterMatItemForm(id),
+    matPreview: id => masterMatPreview(id),
+    matDelete: async id => {
+      if (!confirm('确定删除这项素材？删除后无法恢复。')) return;
+      const res = await matWrite('DELETE', '/item', { json: { ids: [id] } });
+      if (res.status === 200) await reloadMaterials();
+    },
   };
 
   window.WA_MASTER = user => {
@@ -922,9 +1074,45 @@
         const next = state.shared.tagGroups.map(g => g.id === gid ? { ...g, tags: [...rows(g.tags), { id: nextPubId('t_'), name: name.slice(0, 24), color }] } : g);
         return saveShared({ sharedTagGroups: next }, '标准标签已添加并同步全站。', { inDialog: true });
       }
+      if (form.id === 'master-mat-group') {
+        const zone = form.elements.zone.value, name = form.elements.name.value.trim(), note = form.elements.note.value.trim();
+        if (!name) return setDialogProblem('请填写分组名称。');
+        const res = await matWrite('POST', '/groups', { json: { zone, name, note } });
+        if (res.status !== 200) return setDialogProblem('保存失败（可能已有同名分组）。');
+        closeDialog();
+        return reloadMaterials();
+      }
+      if (form.id === 'master-mat-item') {
+        const id = form.dataset.id, zone = form.elements.zone.value, groupId = form.elements.groupId.value, type = form.elements.type.value;
+        const title = form.elements.title.value.trim(), body = form.elements.body.value.trim();
+        const file = form.elements.file?.files?.[0] || null;
+        if (!title) return setDialogProblem('请填写素材名称。');
+        if (type === 'text' && !body) return setDialogProblem('请填写文本内容。');
+        if (type !== 'text' && !file && !id) return setDialogProblem('请选择要上传的文件。');
+        const meta = { ...(id ? { id } : {}), zone, groupId, type, title, body, ...(file ? { fileName: file.name, fileType: file.type } : {}) };
+        const res = file && type !== 'text'
+          ? await matWrite('POST', '/item', { binary: { meta, file } })
+          : await matWrite('POST', '/item', { json: meta });
+        if (res.status !== 200) return setDialogProblem('上传或保存失败，请检查文件格式与大小（≤16 MB）。');
+        closeDialog();
+        return reloadMaterials();
+      }
+    });
+    $('#dialog').addEventListener('change', event => {
+      if (event.target.id === 'master-mat-zone-sel') {
+        const gSel = $('#master-mat-group-sel');
+        if (gSel) gSel.innerHTML = '<option value="">未分组</option>' + state.materials.groups.filter(g => g.zone === event.target.value).map(g => `<option value="${esc(g.id)}">${esc(g.name)}</option>`).join('');
+      }
     });
     $('#dialog').addEventListener('close', closeDialog);
     root.addEventListener('input', event => {
+      if (event.target.id === 'master-mat-search') {
+        state.materials.query = event.target.value;
+        render();
+        const inp = $('#master-mat-search');
+        if (inp) { inp.focus(); inp.setSelectionRange(inp.value.length, inp.value.length); }
+        return;
+      }
       if (event.target.id !== 'master-search') return;
       state.open.query = event.target.value;
       $('#master-list').innerHTML = guarded(peopleHTML, UNSHOWN);

@@ -37,10 +37,10 @@ assert.equal(req.modules.find(m => m.id === 'P-MATERIALS')?.decision, '保留');
 
 // 3. Verify app.js has zero external network dependencies and valid JS syntax
 const appJs = read(path.join(out, 'app.js'));
-// The page may call only its own server: the AI relay (/api/ai/*) and the link to OpenWA (/api/wa/*). The server,
-// not the page, talks to the model service and to OpenWA.
+// The page may call only its own server: the AI relay (/api/ai/*), the link to OpenWA (/api/wa/*) and the shared
+// materials library (/api/site/materials*). The server, not the page, talks to the model service and to OpenWA.
 assert(!/\b(WebSocket|XMLHttpRequest)\s*\(/.test(appJs), 'app.js must not open sockets or use XMLHttpRequest');
-for (const call of appJs.match(/\bfetch\s*\([^)]{0,40}/g) || []) assert(/^fetch\('\/api\/(ai|wa)\//.test(call), `app.js may only call the AI relay and the OpenWA link of its own server, found: ${call}`);
+for (const call of appJs.match(/\bfetch\s*\([^)]{0,40}/g) || []) assert(/^fetch\('\/api\/(ai|wa|site\/materials)/.test(call), `app.js may only call the AI relay, OpenWA link and materials API of its own server, found: ${call}`);
 assert(!/S1\s*·\s*undefined/.test(appJs));
 new vm.Script(appJs, { filename: 'app.js' });
 
@@ -372,7 +372,7 @@ const masterSource = read(path.join(__dirname, 'fidelity-master.js'));
 assert.equal(read(path.join(out, 'master.js')), masterSource, 'master.js must be the built copy of fidelity-master.js');
 assert(indexHtml.includes('<main id="master" class="fid-master" aria-label="主管视图" hidden></main>') && indexHtml.includes('<script src="app.js"></script><script src="master.js"></script><script src="boot.js"></script>'), 'index.html must hold the supervisor page and load master.js before boot.js');
 assert(bootSource.includes("if (user.role !== 'agent') {") && bootSource.includes('return window.WA_MASTER(user);') && !bootSource.includes('主管与管理员入口尚未开放'), 'fidelity-boot.js must hand a supervisor over to the supervisor page');
-assert.deepEqual([...new Set(masterSource.match(/'\/api\/[^']*'/g))].sort(), ["'/api/auth/logout'", "'/api/auth/sites/data'", "'/api/auth/sites/media'", "'/api/auth/sites/overview'", "'/api/auth/users'", "'/api/auth/users/disable'", "'/api/auth/users/enable'", "'/api/auth/users/handover'", "'/api/auth/users/remove'", "'/api/auth/users/reset'", "'/api/data'", "'/api/site/shared'", "'/api/wa/media?account='", "'/api/wa/status'"], 'the supervisor page asks an unexpected address');
+assert.deepEqual([...new Set(masterSource.match(/'\/api\/[^']*'/g))].sort(), ["'/api/auth/logout'", "'/api/auth/sites/data'", "'/api/auth/sites/media'", "'/api/auth/sites/overview'", "'/api/auth/users'", "'/api/auth/users/disable'", "'/api/auth/users/enable'", "'/api/auth/users/handover'", "'/api/auth/users/remove'", "'/api/auth/users/reset'", "'/api/data'", "'/api/site/materials'", "'/api/site/shared'", "'/api/wa/media?account='", "'/api/wa/status'"], 'the supervisor page asks an unexpected address');
 // What the page changes goes through audited helpers only: accounts/logout (POST) and master shared assets (PUT/DELETE /api/site/shared) — never to a sub-site, which it only reads.
 assert.deepEqual(masterSource.match(/method: '[A-Z]+'/g), ["method: 'POST'"], 'the supervisor page must send account/logout changes through one helper');
 assert.deepEqual([...new Set(masterSource.match(/\bpost\([^,]+,/g))].sort(), ["post('/api/auth/logout',", "post('/api/auth/users',", "post('/api/auth/users/handover',", "post('/api/auth/users/remove',", "post('/api/auth/users/reset',", "post(on ? '/api/auth/users/enable' : '/api/auth/users/disable',"], 'the supervisor page must change accounts only, and sign out');
@@ -588,14 +588,16 @@ for (const required of ["fetch('/api/wa/' + path, {", "openwaCall('POST', 'link'
 assert(!/openwaDemoQr|openwaScan|openwaDrop|openwaRestore|openwaAddSampleChat|openwaNextNumber|模拟|演示/.test(openwaSource), 'fidelity-openwa.js must not simulate linking, losing or restoring a connection');
 assert(!/lcSimLeadOpen|lcSimReply|openSimLeadModal|lcSimulateCustomerReply|lc-sim-lead|模拟/.test(moduleSource), 'fidelity-lifecycle.js must not simulate leads or replies');
 assert(bootSource.includes('window.WA_SITE = { user, site, data, save, idle, signOut, halt: stop, halted: () => stopped, purge };'), 'fidelity-boot.js must let the app stop the page with a notice and ask whether it was stopped');
-// A release does not speak of a demonstration, a prototype, a review or of saving on this machine (plan 032),
-// and the materials screen is hidden.
+// A release does not speak of a demonstration, a prototype, a review or of saving on this machine (plan 032).
+// Shared materials library (public zone + employee folders) is active with real server-backed storage & composer picker.
 for (const word of ['演示', '原型', '评审', '本机', '示例', '体验']) {
   assert(!appJs.includes(word), `app.js still says ${word}`);
   assert(!indexHtml.includes(word), `index.html still says ${word}`);
 }
-assert(!appJs.includes("materials:'素材管理'") && !appJs.includes('materials:renderMaterials'), 'the materials screen must have no title and no route');
-assert(appJs.includes('const operationsMenu = [];'), 'the materials screen must have no menu entry');
+assert(appJs.includes("materials:'素材管理'") && appJs.includes('materials:renderMaterials'), 'the materials screen must have its title and route');
+assert(appJs.includes("renderItem('materials', views.materials)"), 'the materials screen must appear in the sidebar menu');
+assert(appJs.includes('priceQuoteButton()+aiRewriteButton()+materialsPickerButton()'), 'the 素材 picker chip must sit in the composer toolbar');
+assert(fs.existsSync(path.join(__dirname, 'materials-store.cjs')) && read(path.join(__dirname, 'site-api.cjs')).includes("'GET /api/site/materials':"), 'server-backed materials endpoints must exist');
 for (const gone of ['<span>本地演示</span>', '演示消息', '模拟扫码', '模拟掉线', '模拟新客进线', '模拟对方回复', '模拟客户复联', '添加演示附件', '演示来源', '首响回复', '首次主动触达', '自动建立']) {
   assert(!appJs.includes(gone), `app.js still contains ${gone}`);
 }

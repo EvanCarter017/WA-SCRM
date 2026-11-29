@@ -250,10 +250,7 @@ for (const [from, to] of [
   assert(js.includes(from), 'Missing baseline wording: ' + from);
   js = js.replaceAll(from, to);
 }
-// The materials screen is hidden until files are real (plan 032): it kept the names of files only. Its code stays in
-// fidelity-operations.js; the screen has no title, no route and no menu entry, so old links open the home page.
-swap("materials:'素材管理',", '');
-swap('materials:renderMaterials,', '');
+// Shared materials library (public zone + employee folders) is active with real server-backed file storage.
 assert(!/演示|原型|评审|本机|示例|体验/.test(js), 'the app must not speak of a demonstration, a prototype or a review');
 // A message shows its picture, voice note, video or file (plan 033): fidelity-openwa.js gives the bubble its
 // media and the text under it.
@@ -274,7 +271,7 @@ swap("lastDay=day;return separator+'<div class=\"message-row '+(m.side==='out'?'
 // The message box (aligned with web.whatsapp.com): a clean slim toolbar above one unified white pill input bar
 // (+ for files, the message, emoji picker, round WhatsApp-green send button) on a soft gray bar.
 swap("return '<div class=\"composer\"><div id=\"translation-preview\">'+previewHTML(c)+'</div><div class=\"composer-input\"><textarea id=\"composer-text\" aria-label=\"消息内容\" placeholder=\"输入消息…\">'+esc(d.text)+'</textarea><div class=\"composer-controls\"><div class=\"composer-tools\">'+openwaAttachButton()+'<button class=\"icon-button\" data-action=\"quickAll\" aria-label=\"选择快捷回复\">'+icon('MessageSquareText')+'</button>'+priceQuoteButton()+'<span class=\"language-hint\">'+icon('Languages')+esc(aiLanguageLabel(c))+' · '+aiDraftHint(c)+'</span>'+aiGuardHTML(c)+'</div><button class=\"send-button\" data-action=\"send\" aria-label=\"发送消息\"'+(!enabled?' disabled':'')+'>发送 '+icon('Send')+'</button></div></div><div class=\"composer-foot\"><span>'+icon('Keyboard')+aiEnterHint(c)+'</span><span>'+(online?'草稿自动保存':'号码待连接 · 草稿已保留')+'</span></div></div>';",
-  "return '<div class=\"composer\"><div id=\"ai-lang-mismatch\">'+aiLanguageMismatchHTML(c)+'</div><div id=\"translation-preview\">'+previewHTML(c)+'</div><div class=\"composer-tools\">'+aiLanguagePicker(c)+aiGuardHTML(c)+'<span class=\"composer-tools-sep\" aria-hidden=\"true\"></span>'+priceQuoteButton()+aiRewriteButton()+'<button type=\"button\" class=\"composer-chip\" data-action=\"quickAll\" aria-label=\"选择快捷回复\" title=\"快捷回复（输入框输入 / 也可快速触发）\">'+icon('MessageSquareText')+'<span>快捷回复</span></button><span class=\"language-hint\" data-state=\"'+esc(aiDraftBadge(c))+'\"'+(aiDraftBadge(c)?'':' hidden')+'>'+esc(aiDraftBadge(c))+'</span><span class=\"composer-keys\" title=\"'+esc(aiEnterHint(c))+'\">'+esc(aiKeysShort(c))+'</span></div><div class=\"composer-input\">'+openwaAttachButton()+'<textarea id=\"composer-text\" rows=\"1\" aria-label=\"消息内容\" placeholder=\"输入消息，或输入 / 调出快捷回复…\">'+esc(d.text)+'</textarea>'+openwaEmojiButton()+'<button class=\"send-button\" data-action=\"send\" aria-label=\"发送消息\"'+(!enabled?' disabled':'')+'>'+icon('Send')+'</button></div></div>';");
+  "return '<div class=\"composer\"><div id=\"ai-lang-mismatch\">'+aiLanguageMismatchHTML(c)+'</div><div id=\"translation-preview\">'+previewHTML(c)+'</div><div class=\"composer-tools\">'+aiLanguagePicker(c)+aiGuardHTML(c)+'<span class=\"composer-tools-sep\" aria-hidden=\"true\"></span>'+priceQuoteButton()+aiRewriteButton()+materialsPickerButton()+'<button type=\"button\" class=\"composer-chip\" data-action=\"quickAll\" aria-label=\"选择快捷回复\" title=\"快捷回复（输入框输入 / 也可快速触发）\">'+icon('MessageSquareText')+'<span>快捷回复</span></button><span class=\"language-hint\" data-state=\"'+esc(aiDraftBadge(c))+'\"'+(aiDraftBadge(c)?'':' hidden')+'>'+esc(aiDraftBadge(c))+'</span><span class=\"composer-keys\" title=\"'+esc(aiEnterHint(c))+'\">'+esc(aiKeysShort(c))+'</span></div><div class=\"composer-input\">'+openwaAttachButton()+'<textarea id=\"composer-text\" rows=\"1\" aria-label=\"消息内容\" placeholder=\"输入消息，或输入 / 调出快捷回复…\">'+esc(d.text)+'</textarea>'+openwaEmojiButton()+'<button class=\"send-button\" data-action=\"send\" aria-label=\"发送消息\"'+(!enabled?' disabled':'')+'>'+icon('Send')+'</button></div></div>';");
 // The narrow-screen tools of a conversation lead to 号码管理, which took the place of 账号列表.
 swap("<a href=\"#accounts\" data-nav=\"accounts\">'+icon('Settings2')+'账号管理</a></div></div>')}", "<a href=\"#numbers\" data-nav=\"numbers\">'+icon('Smartphone')+'号码管理</a></div></div>')}");
 new vm.Script(js, {filename:'app.js'});
@@ -362,7 +359,7 @@ requirement.modules.splice(autoIndex+1,0,{
 });
 requirement.modules.splice(autoIndex,0,{
   id:'P-MATERIALS', name:'素材管理', decision:'保留', basis:'用户评审备注确认保留',
-  originalIds:['ops-material'], screens:['materials'], features:['素材分组','素材维护','预览','导入导出'], notes:'素材管理暂不开放：此前只保存文件名，待真实文件收发接入后恢复。',
+  originalIds:['ops-material'], screens:['materials'], features:['公共素材区','员工文件夹区','真实文件上传与预览','聊天页一键发送'], notes:'公共素材区与员工文件夹区全局可达，支持真实图片/PDF/视频/音频/图文/文本管理与聊天页直接发送。',
 }, {
   id:'P-REPLY-MANAGEMENT', name:'快捷回复管理', decision:'本轮不展示', basis:deferredByReview,
   originalIds:['ops-reply'], screens:[], features:['公共快捷回复模板维护'], notes:'运营管理的快捷回复页面暂缓。',
