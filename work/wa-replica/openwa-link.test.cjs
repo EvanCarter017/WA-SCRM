@@ -1124,6 +1124,7 @@ test('bidirectional chat pinning: POST /api/wa/pin (with 3-pin cap fallback), ph
   const s1 = await post('/api/wa/sync', {});
   const s2 = await post('/api/wa/sync', {});
   assert.deepEqual([s1.status, s1.json, s2.status, s2.json], [200, { ok: true, started: true }, 200, { ok: true, started: false }]);
+  await new Promise(resolve => setTimeout(resolve, 60));
 
   // 4. GET /api/wa/pins?live=1 reconciles phone-side pin & unpin authoritatively without refetching message history
   const chat2 = '15550008899@c.us';
