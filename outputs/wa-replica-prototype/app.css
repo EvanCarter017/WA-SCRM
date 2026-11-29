@@ -1040,14 +1040,31 @@ dialog>#toast,dialog>#toast.show{transform:none}
 .openwa-file svg { flex:none; width:var(--fid-px-18); height:var(--fid-px-18); }
 .openwa-media-missing { display:block; margin:0 0 var(--fid-px-6); color:var(--color-text-muted); font-size:var(--fid-px-12); }
 .message-bubble>.openwa-media:last-child,.message-bubble>.openwa-file:last-child,.message-bubble>.openwa-media-missing:last-child { margin-bottom:0; }
-/* A file attached to the message that is being written (plan 043): a picture small beside its name, the note
-   while it is on its way, and the conversation while a file is dragged over it. */
-.openwa-attached { flex:none; height:var(--fid-px-40); max-width:var(--fid-px-64); border-radius:var(--fid-px-6); object-fit:cover; }
-.openwa-attached-busy { color:var(--color-text-muted); }
-/* Several files (plan 047) stand side by side and wrap; many of them scroll instead of pushing the conversation away. */
-.openwa-attached-list { display:flex; flex-wrap:wrap; align-items:center; gap:var(--fid-px-6) var(--fid-px-14); max-height:var(--fid-px-120); overflow:auto; }
-.openwa-attached-file { display:inline-flex; align-items:center; gap:var(--fid-px-6); min-width:0; max-width:100%; }
-.openwa-attached-file>span { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; max-width:var(--fid-px-220); }
+/* WhatsApp-style pending attachment tray above the message box */
+.openwa-attach-tray { display:inline-flex; align-items:center; gap:var(--fid-px-10); width:fit-content; max-width:100%; padding:var(--fid-px-10) var(--fid-px-12) var(--fid-px-8) var(--fid-px-10); border-radius:var(--fid-px-14); border:var(--fid-px-1) solid color-mix(in srgb,var(--color-text) 9%,transparent); background:rgba(255,255,255,.94); box-shadow:0 var(--fid-px-2) var(--fid-px-10) color-mix(in srgb,var(--color-text) 8%,transparent); overflow-x:auto; scrollbar-width:thin; }
+.openwa-att-card { position:relative; flex:none; border-radius:var(--fid-px-10); }
+.openwa-att-card.is-img { width:var(--fid-px-68); height:var(--fid-px-68); }
+.openwa-att-thumb { position:relative; display:block; width:var(--fid-px-68); height:var(--fid-px-68); padding:0; border:var(--fid-px-1) solid color-mix(in srgb,var(--color-text) 10%,transparent); border-radius:var(--fid-px-10); overflow:hidden; background:#f3f4f6; cursor:pointer; }
+.openwa-att-thumb img { width:100%; height:100%; object-fit:cover; display:block; transition:transform 140ms ease; }
+.openwa-att-thumb:hover img { transform:scale(1.04); }
+.openwa-att-size { position:absolute; left:0; right:0; bottom:0; padding:var(--fid-px-8) var(--fid-px-5) var(--fid-px-2); background:linear-gradient(transparent, rgba(17,24,39,.68)); color:#ffffff; font-size:var(--fid-px-10); font-weight:600; text-align:left; line-height:1.2; pointer-events:none; }
+.openwa-att-card.is-file { display:flex; align-items:center; gap:var(--fid-px-9); height:var(--fid-px-68); min-width:var(--fid-px-168); max-width:var(--fid-px-228); padding:var(--fid-px-8) var(--fid-px-26) var(--fid-px-8) var(--fid-px-10); border:var(--fid-px-1) solid color-mix(in srgb,var(--color-text) 10%,transparent); background:#f8fafc; }
+.openwa-att-ext { flex:none; width:var(--fid-px-38); height:var(--fid-px-38); border-radius:var(--fid-px-9); display:grid; place-items:center; font-size:var(--fid-px-10p5); font-weight:800; letter-spacing:.02em; }
+.openwa-att-ext.is-pdf { background:#fee2e2; color:#dc2626; }
+.openwa-att-ext.is-video { background:#f3e8ff; color:#7c3aed; }
+.openwa-att-ext.is-audio { background:#dcfce7; color:#15803d; }
+.openwa-att-ext.is-doc { background:#e0f2fe; color:#0369a1; }
+.openwa-att-info { min-width:0; display:grid; gap:var(--fid-px-2); }
+.openwa-att-info strong { font-size:var(--fid-px-12p5); font-weight:600; color:var(--color-text); overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.openwa-att-info small { font-size:var(--fid-px-11); color:var(--color-text-muted); }
+.openwa-att-rm { position:absolute; top:var(--fid-px-neg-6); right:var(--fid-px-neg-6); z-index:2; width:var(--fid-px-20); height:var(--fid-px-20); padding:0; border:var(--fid-px-1p5) solid #ffffff; border-radius:50%; background:rgba(17,24,39,.78); color:#ffffff; display:grid; place-items:center; cursor:pointer; box-shadow:0 var(--fid-px-1) var(--fid-px-4) rgba(0,0,0,.22); transition:background-color 120ms ease,transform 120ms ease; }
+.openwa-att-rm .icon { width:var(--fid-px-11); height:var(--fid-px-11); }
+.openwa-att-rm:hover { background:#ef4444; transform:scale(1.08); }
+.openwa-att-add { flex:none; width:var(--fid-px-68); height:var(--fid-px-68); padding:0; border:var(--fid-px-1p5) dashed rgba(0,168,132,.48); border-radius:var(--fid-px-10); background:rgba(0,168,132,.04); color:#00a884; display:grid; place-items:center; cursor:pointer; transition:background-color 140ms ease,border-color 140ms ease; }
+.openwa-att-add .icon { width:var(--fid-px-20); height:var(--fid-px-20); }
+.openwa-att-add:hover { background:rgba(0,168,132,.11); border-color:#00a884; }
+.openwa-att-count { flex:none; padding:0 var(--fid-px-8); height:var(--fid-px-22); line-height:var(--fid-px-22); border-radius:var(--fid-px-999); background:#ecfdf5; border:var(--fid-px-1) solid rgba(0,168,132,.28); color:#047857; font-size:var(--fid-px-11); font-weight:700; }
+.openwa-att-busy { flex:none; display:inline-flex; align-items:center; gap:var(--fid-px-6); padding:0 var(--fid-px-10); height:var(--fid-px-26); border-radius:var(--fid-px-999); background:#ecfdf5; color:#047857; font-size:var(--fid-px-12); font-weight:600; }
 .chat-pane.openwa-file-over { outline:var(--fid-px-2) dashed var(--color-accent); outline-offset:var(--fid-px-neg-2); }
 /* With the button for files the tools beside the message box are one more: where the conversation is too narrow
    for one line they take a second one instead of running into the send button. */

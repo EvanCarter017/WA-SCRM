@@ -2967,17 +2967,58 @@ function lcShortDueLabel(due, now = Date.now()) {
     const left = [empty && `${empty} 个空文件`, large && `${large} 个超过 16 MB 的文件`, many && `${many} 个超出数量的文件（一次最多 ${OPENWA_FILES_MAX} 个）`].filter(Boolean);
     if (left.length) toast(`没有添加：${left.join('、')}。`);
   }
-  // The line above the message box lists the attached files, each with its size and — a picture — shown small.
-  // While they are on their way none can be removed. It takes the place of the baseline's own line, which names
-  // one attachment by its label.
+  // WhatsApp-style compact attachment tray above the message box: 68x68 image cards (clickable to preview),
+  // sleek file cards for PDF/video/audio/docs with corner "×" remove badges, and a trailing dashed "+" add tile.
+  const openwaAttachMeta = file => {
+    const name = String(file?.name || '文件');
+    const ext = (/\.([a-z0-9]{1,5})$/i.exec(name)?.[1] || '').toUpperCase();
+    const mime = String(file?.type || '').toLowerCase();
+    if (mime === 'application/pdf' || ext === 'PDF') return { ext: 'PDF', tone: 'pdf' };
+    if (mime.startsWith('video/') || ['MP4', 'MOV', 'WEBM'].includes(ext)) return { ext: ext || 'VIDEO', tone: 'video' };
+    if (mime.startsWith('audio/') || ['MP3', 'OGG', 'M4A', 'WAV', 'AAC'].includes(ext)) return { ext: ext || 'AUDIO', tone: 'audio' };
+    return { ext: ext || 'FILE', tone: 'doc' };
+  };
   const openwaBasePreview = previewHTML;
   previewHTML = function(c) {
     const held = openwaFiles.get(c.id), html = openwaBasePreview(c);
     if (!held) return html;
-    const files = held.list.map((item, at) => `<span class="openwa-attached-file">${item.url ? `<img class="openwa-attached" src="${item.url}" alt="">` : ''}<span>${esc(item.file.name || '文件')} · ${openwaFileSize(item.file.size)}</span>${held.sending ? '' : `<button class="link" data-action="removeAttachment" ${fidActionID(at)} aria-label="移除 ${esc(item.file.name || '文件')}">移除</button>`}</span>`).join('');
-    return html.replace(`<small>附件</small>${esc(ui.attachments[c.id])} <button class="link" data-action="removeAttachment">移除</button>`,
-      () => `<small>附件${held.list.length > 1 ? `（${held.list.length} 个，逐个发出）` : ''}</small><span class="openwa-attached-list">${files}</span>${held.sending ? '<span class="openwa-attached-busy" role="status">发送中…</span>' : ''}`);
+    const cards = held.list.map((item, at) => {
+      const name = item.file.name || '文件', size = openwaFileSize(item.file.size);
+      const rmBtn = held.sending ? '' : `<button type="button" class="openwa-att-rm" data-action="removeAttachment" ${fidActionID(at)} aria-label="移除 ${esc(name)}" title="移除">${icon('X')}</button>`;
+      if (item.url) {
+        return `<div class="openwa-att-card is-img" title="${esc(name)} · ${size}">
+          <button type="button" class="openwa-att-thumb" data-openwa-att-preview="${at}" aria-label="查看大图 ${esc(name)}"><img src="${item.url}" alt="${esc(name)}"><span class="openwa-att-size">${size}</span></button>
+          ${rmBtn}
+        </div>`;
+      }
+      const meta = openwaAttachMeta(item.file);
+      return `<div class="openwa-att-card is-file" title="${esc(name)} · ${size}">
+        <span class="openwa-att-ext is-${meta.tone}">${esc(meta.ext)}</span>
+        <div class="openwa-att-info"><strong>${esc(name)}</strong><small>${size}</small></div>
+        ${rmBtn}
+      </div>`;
+    }).join('');
+    const addTile = !held.sending && held.list.length < OPENWA_FILES_MAX
+      ? `<button type="button" class="openwa-att-add" data-action="openwaAttach" aria-label="继续添加文件" title="继续添加文件（最多 ${OPENWA_FILES_MAX} 个）">${icon('Plus')}</button>`
+      : '';
+    const status = held.sending
+      ? '<span class="openwa-att-busy" role="status"><span class="ai-ghost-dot" aria-hidden="true"></span><span>发送中…</span></span>'
+      : held.list.length > 1
+        ? `<span class="openwa-att-count" title="共 ${held.list.length} 个文件，将依次发出">${held.list.length}/${OPENWA_FILES_MAX}</span>`
+        : '';
+    const tray = `<div class="openwa-attach-tray" role="region" aria-label="待发送附件">${cards}${addTile}${status}</div>`;
+    const legacyFull = `<div class="translation-preview"><small>附件</small>${esc(ui.attachments[c.id])} <button class="link" data-action="removeAttachment">移除</button></div>`;
+    if (html.includes(legacyFull)) return html.replace(legacyFull, () => tray);
+    return html.replace(`<small>附件</small>${esc(ui.attachments[c.id])} <button class="link" data-action="removeAttachment">移除</button>`, () => tray);
   };
+  document.addEventListener('click', event => {
+    const thumb = event.target.closest?.('[data-openwa-att-preview]');
+    if (!thumb) return;
+    const c = selectedCustomer(), held = c && openwaFiles.get(c.id);
+    const item = held?.list?.[Number(thumb.dataset.openwaAttPreview)];
+    if (!item?.url) return;
+    fidDialog(item.file.name || '图片预览', `<div class="modal-body mat-preview-body"><div class="mat-preview-media"><img src="${item.url}" alt="${esc(item.file.name || '')}"></div><p class="mat-preview-meta"><span>大小：${openwaFileSize(item.file.size)}</span><span>待发送附件</span></p></div>`, fidButton('关闭', 'close'), true);
+  });
   const openwaBaseSendState = updateSendState;
   updateSendState = function(c) {
     openwaBaseSendState(c);
