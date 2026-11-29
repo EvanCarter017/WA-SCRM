@@ -970,6 +970,43 @@
       return toast(openwaProblem(answer));
     }
   }
+  let openwaPinsBusy = false;
+  // Reconciles WhatsApp-side pinned chats authoritatively (self-heals missed events & picks up phone pin/unpin quickly).
+  async function openwaSyncPins(live = true) {
+    if (openwaPinsBusy || window.WA_SITE.halted() || !openwaServer?.configured) return false;
+    openwaPinsBusy = true;
+    try {
+      const answer = await openwaCall('GET', live ? 'pins?live=1' : 'pins');
+      if (answer.status !== 200 || !answer.body?.accounts || typeof answer.body.accounts !== 'object') return false;
+      let changed = false;
+      for (const [accId, list] of Object.entries(answer.body.accounts)) {
+        if (!Array.isArray(list)) continue;
+        const pinnedSet = new Set(list);
+        for (const c of data.customers) {
+          if (c.account !== accId || !c.waChat) continue;
+          const isWaPinned = pinnedSet.has(c.waChat);
+          if (isWaPinned) {
+            if (!c.pinned || !c.waPinned) {
+              c.pinned = true;
+              c.waPinned = true;
+              changed = true;
+            }
+          } else if (c.waPinned) {
+            delete c.pinned;
+            delete c.waPinned;
+            changed = true;
+          }
+        }
+      }
+      if (changed) {
+        persist();
+        openwaRefresh();
+      }
+      return changed;
+    } finally {
+      openwaPinsBusy = false;
+    }
+  }
   // Syncs chat pin/unpin with WhatsApp (up to WhatsApp's 3-pin cap; extra pins stay safely as SCRM-local pins).
   async function openwaPinChat(c, pinned) {
     if (!c?.waChat || !c.account) return;
@@ -982,6 +1019,7 @@
       delete c.waPinned;
       persist();
       if (answer.status === 200 && answer.body?.reason === 'pin-limit') {
+        openwaSyncPins(true).catch(() => {});
         return toast(`已置顶「${c.name}」（WhatsApp 已满 3 个置顶上限，已仅在 SCRM 本地置顶）。`);
       }
       return toast(`已置顶「${c.name}」（暂未同步到手机，已仅在 SCRM 本地置顶）。`);
@@ -1816,6 +1854,7 @@
                 if (link ? openwaSetState(a, link) : a.linked && openwaSetState(a, { state: 'missing' })) applied = true;
               }
               if (applied) persist();
+              openwaSyncPins(true).catch(() => {});
               openwaCall('POST', 'sync', {}).catch(() => {});
             }
           }
@@ -1829,6 +1868,12 @@
       }
     }
   }
+  document.addEventListener('visibilitychange', () => {
+    if (!document.hidden) openwaSyncPins(true).catch(() => {});
+  });
+  setInterval(() => {
+    if (!document.hidden) openwaSyncPins(true).catch(() => {});
+  }, 30000);
 
   Object.assign(fidActions, {
     openwaBind:id=>{

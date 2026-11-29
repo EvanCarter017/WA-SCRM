@@ -1486,6 +1486,24 @@
       const input = $('#lc-due-input');
       if (input) input.value = inputDate(new Date(Date.now() + Number(hours) * 3600000).toISOString());
     },
+    lcOpenDupCustomer: id => {
+      const c = customer(id);
+      if (!c || !myCustomers().includes(c)) return;
+      fid.waTab = 'chat';
+      fid.chatOpen = true;
+      ui.customer = c.id;
+      ui.query = '';
+      ui.conversationFilter = 'all';
+      if (ui.account !== 'all' && c.account !== ui.account) ui.account = 'all';
+      ui.mobileChat = true;
+      c.unread = 0;
+      ui.profileTab = 'details';
+      if ($('#dialog')?.open) close();
+      persist();
+      if (ui.view !== 'inbox') navigate('inbox');
+      else render();
+      requestAnimationFrame(() => document.querySelector('.conversation.selected')?.scrollIntoView({ block: 'nearest' }));
+    },
   });
 
   Object.assign(fidForms, {
@@ -1666,10 +1684,18 @@
       data.messages[id] = [];
       lcLog(id, 'profile', '手动建档');
       if (verifiedChat) lcLog(id, 'profile', '已核验 WhatsApp 注册');
-      if (ui.view === 'inbox') ui.customer = id;
+      if (ui.view === 'inbox') {
+        fid.waTab = 'chat';
+        fid.chatOpen = true;
+        ui.customer = id;
+        ui.query = '';
+        ui.conversationFilter = 'all';
+        ui.mobileChat = true;
+      }
       persist();
       close();
       render();
+      requestAnimationFrame(() => document.querySelector('.conversation.selected')?.scrollIntoView({ block: 'nearest' }));
       toast(`客户 ${c.name} 已创建。`);
     },
   });
@@ -1806,7 +1832,7 @@
       if (form.elements.verifiedChat) form.elements.verifiedChat.value = '';
       if (form.elements.verifiedDigits) form.elements.verifiedDigits.value = '';
       lcSyncNewCustomerSubmit(form);
-      lcSetWaCheckCard(form, 'warn', `${icon('TriangleAlert')}<div class="lc-wa-check-body"><span class="lc-wa-check-title">本地已有档案「${esc(dup.name)}」</span><span>无需重复创建，可直接进入会话。</span></div><button type="button" class="lc-wa-check-use is-warn" data-lc-wa-open-dup="${esc(dup.id)}">打开会话</button>`);
+      lcSetWaCheckCard(form, 'warn', `${icon('TriangleAlert')}<div class="lc-wa-check-body"><span class="lc-wa-check-title">本地已有档案「${esc(dup.name)}」</span><span>无需重复创建，可直接进入会话。</span></div><button type="button" class="lc-wa-check-use is-warn" data-action="lcOpenDupCustomer" data-id="${esc(dup.id)}">打开会话</button>`);
       return;
     }
     const accountId = form.elements.account?.value || '';
@@ -1921,18 +1947,6 @@
         form.elements.name.focus();
         fillBtn.textContent = '已填入';
         fillBtn.disabled = true;
-      }
-      return;
-    }
-    const openDupBtn = e.target.closest?.('[data-lc-wa-open-dup]');
-    if (openDupBtn) {
-      const dupId = openDupBtn.dataset.lcWaOpenDup || '';
-      const target = customer(dupId);
-      if (target) {
-        ui.customer = target.id;
-        close();
-        if (ui.view !== 'inbox') navigate('inbox');
-        else render();
       }
       return;
     }

@@ -1124,6 +1124,34 @@ test('bidirectional chat pinning: POST /api/wa/pin (with 3-pin cap fallback), ph
   const s1 = await post('/api/wa/sync', {});
   const s2 = await post('/api/wa/sync', {});
   assert.deepEqual([s1.status, s1.json, s2.status, s2.json], [200, { ok: true, started: true }, 200, { ok: true, started: false }]);
+
+  // 4. GET /api/wa/pins?live=1 reconciles phone-side pin & unpin authoritatively without refetching message history
+  const chat2 = '15550008899@c.us';
+  gw.chats.set(session.id, [
+    { id: chat, name: 'Pin Target', isGroup: false, kind: 'individual', unreadCount: 0, timestamp: t, pinned: true },
+    { id: chat2, name: 'Second Pin', isGroup: false, kind: 'individual', unreadCount: 0, timestamp: t - 10, pinned: true },
+  ]);
+  const histBeforePins = gw.calls.filter(c => c.includes('/history')).length;
+  clock += 11000;
+  const livePins1 = await call('/api/wa/pins?live=1', { cookie: lin });
+  assert.equal(livePins1.status, 200);
+  assert.deepEqual(livePins1.json.accounts.a1, [chat, chat2]);
+  assert.equal(gw.calls.filter(c => c.includes('/history')).length, histBeforePins, 'pins?live=1 must never refetch history');
+  // Phone unpins chat2; after throttle window, GET /api/wa/pins?live=1 drops chat2 and keeps chat
+  gw.chats.set(session.id, [
+    { id: chat, name: 'Pin Target', isGroup: false, kind: 'individual', unreadCount: 0, timestamp: t, pinned: true },
+    { id: chat2, name: 'Second Pin', isGroup: false, kind: 'individual', unreadCount: 0, timestamp: t - 10, pinned: false },
+  ]);
+  clock += 11000;
+  const livePins2 = await call('/api/wa/pins?live=1', { cookie: lin });
+  assert.equal(livePins2.status, 200);
+  assert.deepEqual(livePins2.json.accounts.a1, [chat]);
+  // Stored snapshot (without live=1) matches immediately without calling OpenWA
+  const callsBeforeSnap = gw.calls.length;
+  const snapPins = await call('/api/wa/pins', { cookie: lin });
+  assert.equal(snapPins.status, 200);
+  assert.deepEqual(snapPins.json.accounts.a1, [chat]);
+  assert.equal(gw.calls.length, callsBeforeSnap);
 });
 
 test('CTWA adReferral metadata passes cleanly from webhook to feed with platform detection and URL safety', async () => {

@@ -325,6 +325,13 @@ function openStore(file, now) {
     chat: (account, chat) => db.prepare('SELECT stamp, imported, pinned FROM chat WHERE account = ? AND chat = ?').get(account, chat),
     keepChat: (account, chat, stamp, imported, pinned = null) => db.prepare('INSERT INTO chat (account, chat, stamp, imported, pinned) VALUES (?, ?, ?, ?, ?) ON CONFLICT(account, chat) DO UPDATE SET stamp = MAX(stamp, excluded.stamp), imported = MAX(imported, excluded.imported), pinned = COALESCE(excluded.pinned, chat.pinned)').run(account, chat, stamp, imported ? 1 : 0, pinned === null ? null : (pinned ? 1 : 0)),
     setChatPinned: (account, chat, pinned) => db.prepare('UPDATE chat SET pinned = ? WHERE account = ? AND chat = ?').run(pinned ? 1 : 0, account, chat),
+    pinnedChats: account => db.prepare('SELECT chat FROM chat WHERE account = ? AND pinned = 1').all(account).map(r => r.chat),
+    reconcileAccountPins: (account, pinnedIds) => {
+      const set = new Set(pinnedIds);
+      const current = db.prepare('SELECT chat FROM chat WHERE account = ? AND pinned = 1').all(account).map(r => r.chat);
+      for (const id of current) if (!set.has(id)) db.prepare('UPDATE chat SET pinned = 0 WHERE account = ? AND chat = ?').run(account, id);
+      for (const id of set) db.prepare('UPDATE chat SET pinned = 1 WHERE account = ? AND chat = ?').run(account, id);
+    },
     // Stores a delivery once; false when its key is already there.
     addEvent({ key, account, name, at, body }) {
       if (db.prepare('SELECT 1 FROM event WHERE key = ?').get(key)) return false;
@@ -934,6 +941,32 @@ function create({ dir, siteId, site, now = () => Date.now(), sync = { every: SYN
       const code = answer.status === 400 ? 'send-refused' : answer.status === 404 ? 'media-unavailable' : answer.status === 409 ? 'not-connected' : 'gateway-failed';
       throw problem(code);
     },
+    'GET /api/wa/pins': async (req, url) => {
+      signedIn(req);
+      const config = loadConfig();
+      const accounts = {};
+      const rows = store.accounts();
+      for (const row of rows) accounts[row.id] = store.pinnedChats(row.id);
+      const wantLive = url.searchParams.get('live') === '1';
+      if (wantLive && config.configured && rows.length && now() - lastPinSyncAt >= 10000) {
+        lastPinSyncAt = now();
+        for (const row of rows) {
+          try {
+            const list = await ask(config, 'GET', `/api/sessions/${row.session}/chats?limit=1000`);
+            if (list.status !== 200 || !Array.isArray(list.body)) continue;
+            const livePinned = [];
+            for (const chat of list.body) {
+              const id = String(chat.id || '');
+              if (chat.isGroup || (chat.kind || 'individual') !== 'individual' || !CHAT.test(id)) continue;
+              if (chat.pinned) livePinned.push(id);
+            }
+            store.reconcileAccountPins(row.id, livePinned);
+            accounts[row.id] = livePinned;
+          } catch {}
+        }
+      }
+      return { ok: true, accounts };
+    },
     'POST /api/wa/sync': async req => {
       employee(req);
       settings();
@@ -1061,6 +1094,7 @@ function create({ dir, siteId, site, now = () => Date.now(), sync = { every: SYN
   // so that the number is not kept busy.
   const syncing = new Set();
   let lastManualSyncAt = 0;
+  let lastPinSyncAt = 0;
   const checkCache = new Map();
   const checkTimestamps = [];
   async function syncAccount(account) {

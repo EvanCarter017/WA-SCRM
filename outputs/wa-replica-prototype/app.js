@@ -3427,6 +3427,43 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
       return toast(openwaProblem(answer));
     }
   }
+  let openwaPinsBusy = false;
+  // Reconciles WhatsApp-side pinned chats authoritatively (self-heals missed events & picks up phone pin/unpin quickly).
+  async function openwaSyncPins(live = true) {
+    if (openwaPinsBusy || window.WA_SITE.halted() || !openwaServer?.configured) return false;
+    openwaPinsBusy = true;
+    try {
+      const answer = await openwaCall('GET', live ? 'pins?live=1' : 'pins');
+      if (answer.status !== 200 || !answer.body?.accounts || typeof answer.body.accounts !== 'object') return false;
+      let changed = false;
+      for (const [accId, list] of Object.entries(answer.body.accounts)) {
+        if (!Array.isArray(list)) continue;
+        const pinnedSet = new Set(list);
+        for (const c of data.customers) {
+          if (c.account !== accId || !c.waChat) continue;
+          const isWaPinned = pinnedSet.has(c.waChat);
+          if (isWaPinned) {
+            if (!c.pinned || !c.waPinned) {
+              c.pinned = true;
+              c.waPinned = true;
+              changed = true;
+            }
+          } else if (c.waPinned) {
+            delete c.pinned;
+            delete c.waPinned;
+            changed = true;
+          }
+        }
+      }
+      if (changed) {
+        persist();
+        openwaRefresh();
+      }
+      return changed;
+    } finally {
+      openwaPinsBusy = false;
+    }
+  }
   // Syncs chat pin/unpin with WhatsApp (up to WhatsApp's 3-pin cap; extra pins stay safely as SCRM-local pins).
   async function openwaPinChat(c, pinned) {
     if (!c?.waChat || !c.account) return;
@@ -3439,6 +3476,7 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
       delete c.waPinned;
       persist();
       if (answer.status === 200 && answer.body?.reason === 'pin-limit') {
+        openwaSyncPins(true).catch(() => {});
         return toast(`已置顶「${c.name}」（WhatsApp 已满 3 个置顶上限，已仅在 SCRM 本地置顶）。`);
       }
       return toast(`已置顶「${c.name}」（暂未同步到手机，已仅在 SCRM 本地置顶）。`);
@@ -4273,6 +4311,7 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
                 if (link ? openwaSetState(a, link) : a.linked && openwaSetState(a, { state: 'missing' })) applied = true;
               }
               if (applied) persist();
+              openwaSyncPins(true).catch(() => {});
               openwaCall('POST', 'sync', {}).catch(() => {});
             }
           }
@@ -4286,6 +4325,12 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
       }
     }
   }
+  document.addEventListener('visibilitychange', () => {
+    if (!document.hidden) openwaSyncPins(true).catch(() => {});
+  });
+  setInterval(() => {
+    if (!document.hidden) openwaSyncPins(true).catch(() => {});
+  }, 30000);
 
   Object.assign(fidActions, {
     openwaBind:id=>{
@@ -6024,6 +6069,24 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
       const input = $('#lc-due-input');
       if (input) input.value = inputDate(new Date(Date.now() + Number(hours) * 3600000).toISOString());
     },
+    lcOpenDupCustomer: id => {
+      const c = customer(id);
+      if (!c || !myCustomers().includes(c)) return;
+      fid.waTab = 'chat';
+      fid.chatOpen = true;
+      ui.customer = c.id;
+      ui.query = '';
+      ui.conversationFilter = 'all';
+      if (ui.account !== 'all' && c.account !== ui.account) ui.account = 'all';
+      ui.mobileChat = true;
+      c.unread = 0;
+      ui.profileTab = 'details';
+      if ($('#dialog')?.open) close();
+      persist();
+      if (ui.view !== 'inbox') navigate('inbox');
+      else render();
+      requestAnimationFrame(() => document.querySelector('.conversation.selected')?.scrollIntoView({ block: 'nearest' }));
+    },
   });
 
   Object.assign(fidForms, {
@@ -6204,10 +6267,18 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
       data.messages[id] = [];
       lcLog(id, 'profile', '手动建档');
       if (verifiedChat) lcLog(id, 'profile', '已核验 WhatsApp 注册');
-      if (ui.view === 'inbox') ui.customer = id;
+      if (ui.view === 'inbox') {
+        fid.waTab = 'chat';
+        fid.chatOpen = true;
+        ui.customer = id;
+        ui.query = '';
+        ui.conversationFilter = 'all';
+        ui.mobileChat = true;
+      }
       persist();
       close();
       render();
+      requestAnimationFrame(() => document.querySelector('.conversation.selected')?.scrollIntoView({ block: 'nearest' }));
       toast(`客户 ${c.name} 已创建。`);
     },
   });
@@ -6344,7 +6415,7 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
       if (form.elements.verifiedChat) form.elements.verifiedChat.value = '';
       if (form.elements.verifiedDigits) form.elements.verifiedDigits.value = '';
       lcSyncNewCustomerSubmit(form);
-      lcSetWaCheckCard(form, 'warn', `${icon('TriangleAlert')}<div class="lc-wa-check-body"><span class="lc-wa-check-title">本地已有档案「${esc(dup.name)}」</span><span>无需重复创建，可直接进入会话。</span></div><button type="button" class="lc-wa-check-use is-warn" data-lc-wa-open-dup="${esc(dup.id)}">打开会话</button>`);
+      lcSetWaCheckCard(form, 'warn', `${icon('TriangleAlert')}<div class="lc-wa-check-body"><span class="lc-wa-check-title">本地已有档案「${esc(dup.name)}」</span><span>无需重复创建，可直接进入会话。</span></div><button type="button" class="lc-wa-check-use is-warn" data-action="lcOpenDupCustomer" data-id="${esc(dup.id)}">打开会话</button>`);
       return;
     }
     const accountId = form.elements.account?.value || '';
@@ -6459,18 +6530,6 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
         form.elements.name.focus();
         fillBtn.textContent = '已填入';
         fillBtn.disabled = true;
-      }
-      return;
-    }
-    const openDupBtn = e.target.closest?.('[data-lc-wa-open-dup]');
-    if (openDupBtn) {
-      const dupId = openDupBtn.dataset.lcWaOpenDup || '';
-      const target = customer(dupId);
-      if (target) {
-        ui.customer = target.id;
-        close();
-        if (ui.view !== 'inbox') navigate('inbox');
-        else render();
       }
       return;
     }
