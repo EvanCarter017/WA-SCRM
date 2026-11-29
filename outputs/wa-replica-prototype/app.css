@@ -1549,6 +1549,7 @@ body > #toast.show { transform:translateX(-50%) translateY(0); }
 /* ---- Message bubble hover smiley trigger, reaction pills & WhatsApp "N 个心情" popover ---- */
 .fidelity .message-row > .message-col { position:relative; min-width:0; max-width:100%; }
 .msg-react-trigger { position:absolute; top:50%; right:var(--fid-px-neg-34); transform:translateY(-50%); width:var(--fid-px-28); height:var(--fid-px-28); border-radius:50%; border:var(--fid-px-1) solid var(--fid-frame); background:var(--color-surface); color:var(--color-text-muted); box-shadow:0 var(--fid-px-2) var(--fid-px-6) rgba(23,32,57,.12); display:inline-flex; align-items:center; justify-content:center; cursor:pointer; padding:0; opacity:0; pointer-events:none; transition:opacity .12s ease, background .12s ease, color .12s ease; z-index:3; }
+.msg-react-trigger::before { content:''; position:absolute; inset:var(--fid-px-neg-4) var(--fid-px-neg-8); }
 .fidelity .message-row.out .msg-react-trigger { right:auto; left:var(--fid-px-neg-34); }
 .fidelity .message-row:hover .msg-react-trigger, .fidelity .message-row:focus-within .msg-react-trigger { opacity:1; pointer-events:auto; }
 .msg-react-trigger:hover { background:var(--fid-disabled); color:var(--color-text); }
@@ -1719,23 +1720,18 @@ button.msg-react-detail-row:hover { background:var(--color-surface-alt); }
 .fid-master-openwa-meta code { font-size:var(--fid-px-11p5); background:var(--color-surface-alt); padding:var(--fid-px-1) var(--fid-px-5); border-radius:var(--fid-px-4); color:var(--color-text); }
 
 /* ---- Inline Price Match Side Box (beside both inbound & outbound bubbles) ---- */
-.fidelity .message-row.has-price-match { max-width:min(94%,var(--fid-px-840)); }
-.fidelity .message-row.has-price-match > .message-col { flex:0 1 auto; max-width:var(--fid-px-520); }
-.fidelity .message-row.has-price-match .msg-react-trigger { top:var(--fid-px-neg-11); right:var(--fid-px-4); left:auto; transform:none; }
-.fidelity .message-row.out.has-price-match .msg-react-trigger { left:var(--fid-px-4); right:auto; }
-.wa-price-match-box { flex:0 0 auto; align-self:flex-start; margin-top:var(--fid-px-1); max-width:var(--fid-px-270); padding:var(--fid-px-3) var(--fid-px-7); border-radius:var(--fid-px-9); border:var(--fid-px-1) solid rgba(23,32,57,.11); background:rgba(255,255,255,.94); box-shadow:0 var(--fid-px-1) var(--fid-px-3) rgba(23,32,57,.08); display:flex; flex-direction:column; gap:var(--fid-px-2); }
-.wa-pm-item { display:flex; align-items:center; gap:var(--fid-px-6); min-height:var(--fid-px-24); line-height:1.2; }
+.fidelity .message-row.has-price-match { position:relative; max-width:min(94%,var(--fid-px-840)); }
+.fidelity .message-row.has-price-match > .message-col { position:static; flex:0 1 auto; max-width:var(--fid-px-520); }
+.wa-price-match-box { flex:0 0 auto; align-self:center; max-width:var(--fid-px-230); padding:var(--fid-px-4) var(--fid-px-9); border-radius:var(--fid-px-9); border:var(--fid-px-1) solid rgba(23,32,57,.11); background:rgba(255,255,255,.94); box-shadow:0 var(--fid-px-1) var(--fid-px-3) rgba(23,32,57,.08); display:flex; flex-direction:column; gap:var(--fid-px-2); }
+.wa-pm-item { display:flex; align-items:center; gap:var(--fid-px-8); min-height:var(--fid-px-22); line-height:1.25; }
 .wa-pm-item + .wa-pm-item { border-top:var(--fid-px-1) solid rgba(23,32,57,.07); padding-top:var(--fid-px-3); margin-top:var(--fid-px-1); }
-.wa-pm-code { font-size:var(--fid-px-12); font-weight:700; color:#111b21; white-space:nowrap; max-width:var(--fid-px-118); overflow:hidden; text-overflow:ellipsis; }
+.wa-pm-code { font-size:var(--fid-px-12); font-weight:700; color:#111b21; white-space:nowrap; max-width:var(--fid-px-128); overflow:hidden; text-overflow:ellipsis; }
 .wa-pm-price { font-size:var(--fid-px-12); font-weight:600; color:#007a63; font-variant-numeric:tabular-nums; white-space:nowrap; margin-left:auto; }
-.wa-pm-fill { flex:none; height:var(--fid-px-20); padding:0 var(--fid-px-8); border:var(--fid-px-1) solid rgba(0,128,105,.32); border-radius:var(--fid-px-999); background:#effaf3; color:#007a63; font:inherit; font-size:var(--fid-px-11); font-weight:600; line-height:var(--fid-px-18); cursor:pointer; white-space:nowrap; transition:background .12s ease, border-color .12s ease, color .12s ease; }
-.wa-pm-fill:hover { background:#008069; border-color:#008069; color:#ffffff; }
-.wa-pm-fill:focus-visible { outline:var(--fid-px-2) solid var(--fid-royal); outline-offset:var(--fid-px-1); }
 .wa-pm-more { align-self:flex-start; margin-top:var(--fid-px-2); padding:var(--fid-px-1) var(--fid-px-4); border:0; border-radius:var(--fid-px-4); background:transparent; color:var(--fid-royal); font:inherit; font-size:var(--fid-px-11); font-weight:500; cursor:pointer; }
 .wa-pm-more:hover { background:rgba(59,130,246,.08); text-decoration:underline; }
 @media(max-width:760px) {
   .fidelity .message-row.has-price-match { flex-wrap:wrap; max-width:96%; }
-  .fidelity .message-row.has-price-match > .message-col { max-width:calc(100% - var(--fid-px-38)); }
+  .fidelity .message-row.has-price-match > .message-col { position:relative; max-width:calc(100% - var(--fid-px-38)); }
   .fidelity .message-row.has-price-match .wa-price-match-box { margin-left:var(--fid-px-38); margin-top:var(--fid-px-2); max-width:calc(100% - var(--fid-px-38)); }
   .fidelity .message-row.out.has-price-match .wa-price-match-box { margin-left:0; margin-right:var(--fid-px-38); }
 }

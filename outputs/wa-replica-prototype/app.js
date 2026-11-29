@@ -7882,9 +7882,9 @@ function lcShortDueLabel(due, now = Date.now()) {
     const expanded = priceMatchExpanded.has(msgKey);
     const shown = expanded ? found : found.slice(0, PRICE_MATCH_VISIBLE);
     const rest = found.length - shown.length;
-    const rows = shown.map(({ src, hit, priceText }) => {
+    const rows = shown.map(({ hit, priceText }) => {
       const tip = [hit.name && hit.name !== hit.code ? hit.name : '', hit.spec, priceText].filter(Boolean).join(' · ');
-      return `<div class="wa-pm-item" title="${esc(tip || hit.code)}"><strong class="wa-pm-code">${esc(hit.code)}</strong><span class="wa-pm-price">${esc(priceText)}</span><button type="button" class="wa-pm-fill" data-action="priceMatchFill" data-src="${src}" data-row="${hit.row}" data-at="${hit.at}" aria-label="填入 ${esc(hit.code)} 报价">填入</button></div>`;
+      return `<div class="wa-pm-item" title="${esc(tip || hit.code)}"><strong class="wa-pm-code">${esc(hit.code)}</strong><span class="wa-pm-price">${esc(priceText)}</span></div>`;
     }).join('');
     const toggle = found.length > PRICE_MATCH_VISIBLE
       ? `<button type="button" class="wa-pm-more" data-action="priceMatchExpand" data-id="${esc(msgKey)}">${expanded ? '收起' : `展开其余 ${rest} 项`}</button>`
@@ -8040,25 +8040,6 @@ function lcShortDueLabel(due, now = Date.now()) {
       box.dispatchEvent(new Event('input', { bubbles: true }));
       box.focus();
       box.setSelectionRange(box.value.length, box.value.length);
-    },
-    priceMatchFill: (id, btn) => {
-      const box = $('#composer-text');
-      if (!box || !btn) return;
-      const src = btn.dataset.src;
-      const list = src === 'shared' ? sharedPriceList() : priceList();
-      const entry = list?.rows?.[Number(btn.dataset.row)];
-      const at = Number(btn.dataset.at);
-      const rawValue = entry?.prices?.[at];
-      if (!entry || !rawValue) return toast('未找到对应报价，请刷新后重试。');
-      const shown = priceShown(list, at, rawValue);
-      const formatted = /[$€£¥₹₽₩₫฿]|^[A-Z]{2,3}\s/.test(shown) ? rawValue : priceMatchDollar(list, at, rawValue);
-      const line = priceLine(list, entry, at, formatted);
-      const before = box.value.replace(/\s+$/, '');
-      box.value = (before ? before + '\n' : '') + line;
-      box.dispatchEvent(new Event('input', { bubbles: true }));
-      box.focus();
-      box.setSelectionRange(box.value.length, box.value.length);
-      toast(`已填入 ${entry.code || entry.name} 报价`);
     },
     priceMatchExpand: id => {
       if (!id) return;

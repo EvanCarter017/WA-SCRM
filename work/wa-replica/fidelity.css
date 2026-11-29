@@ -1108,6 +1108,7 @@ body > #toast.show { transform:translateX(-50%) translateY(0); }
 /* ---- Message bubble hover smiley trigger, reaction pills & WhatsApp "N 个心情" popover ---- */
 .fidelity .message-row > .message-col { position:relative; min-width:0; max-width:100%; }
 .msg-react-trigger { position:absolute; top:50%; right:-34px; transform:translateY(-50%); width:28px; height:28px; border-radius:50%; border:1px solid var(--fid-frame); background:var(--color-surface); color:var(--color-text-muted); box-shadow:0 2px 6px rgba(23,32,57,.12); display:inline-flex; align-items:center; justify-content:center; cursor:pointer; padding:0; opacity:0; pointer-events:none; transition:opacity .12s ease, background .12s ease, color .12s ease; z-index:3; }
+.msg-react-trigger::before { content:''; position:absolute; inset:-4px -8px; }
 .fidelity .message-row.out .msg-react-trigger { right:auto; left:-34px; }
 .fidelity .message-row:hover .msg-react-trigger, .fidelity .message-row:focus-within .msg-react-trigger { opacity:1; pointer-events:auto; }
 .msg-react-trigger:hover { background:var(--fid-disabled); color:var(--color-text); }
@@ -1278,23 +1279,18 @@ button.msg-react-detail-row:hover { background:var(--color-surface-alt); }
 .fid-master-openwa-meta code { font-size:11.5px; background:var(--color-surface-alt); padding:1px 5px; border-radius:4px; color:var(--color-text); }
 
 /* ---- Inline Price Match Side Box (beside both inbound & outbound bubbles) ---- */
-.fidelity .message-row.has-price-match { max-width:min(94%,840px); }
-.fidelity .message-row.has-price-match > .message-col { flex:0 1 auto; max-width:520px; }
-.fidelity .message-row.has-price-match .msg-react-trigger { top:-11px; right:4px; left:auto; transform:none; }
-.fidelity .message-row.out.has-price-match .msg-react-trigger { left:4px; right:auto; }
-.wa-price-match-box { flex:0 0 auto; align-self:flex-start; margin-top:1px; max-width:270px; padding:3px 7px; border-radius:9px; border:1px solid rgba(23,32,57,.11); background:rgba(255,255,255,.94); box-shadow:0 1px 3px rgba(23,32,57,.08); display:flex; flex-direction:column; gap:2px; }
-.wa-pm-item { display:flex; align-items:center; gap:6px; min-height:24px; line-height:1.2; }
+.fidelity .message-row.has-price-match { position:relative; max-width:min(94%,840px); }
+.fidelity .message-row.has-price-match > .message-col { position:static; flex:0 1 auto; max-width:520px; }
+.wa-price-match-box { flex:0 0 auto; align-self:center; max-width:230px; padding:4px 9px; border-radius:9px; border:1px solid rgba(23,32,57,.11); background:rgba(255,255,255,.94); box-shadow:0 1px 3px rgba(23,32,57,.08); display:flex; flex-direction:column; gap:2px; }
+.wa-pm-item { display:flex; align-items:center; gap:8px; min-height:22px; line-height:1.25; }
 .wa-pm-item + .wa-pm-item { border-top:1px solid rgba(23,32,57,.07); padding-top:3px; margin-top:1px; }
-.wa-pm-code { font-size:12px; font-weight:700; color:#111b21; white-space:nowrap; max-width:118px; overflow:hidden; text-overflow:ellipsis; }
+.wa-pm-code { font-size:12px; font-weight:700; color:#111b21; white-space:nowrap; max-width:128px; overflow:hidden; text-overflow:ellipsis; }
 .wa-pm-price { font-size:12px; font-weight:600; color:#007a63; font-variant-numeric:tabular-nums; white-space:nowrap; margin-left:auto; }
-.wa-pm-fill { flex:none; height:20px; padding:0 8px; border:1px solid rgba(0,128,105,.32); border-radius:999px; background:#effaf3; color:#007a63; font:inherit; font-size:11px; font-weight:600; line-height:18px; cursor:pointer; white-space:nowrap; transition:background .12s ease, border-color .12s ease, color .12s ease; }
-.wa-pm-fill:hover { background:#008069; border-color:#008069; color:#ffffff; }
-.wa-pm-fill:focus-visible { outline:2px solid var(--fid-royal); outline-offset:1px; }
 .wa-pm-more { align-self:flex-start; margin-top:2px; padding:1px 4px; border:0; border-radius:4px; background:transparent; color:var(--fid-royal); font:inherit; font-size:11px; font-weight:500; cursor:pointer; }
 .wa-pm-more:hover { background:rgba(59,130,246,.08); text-decoration:underline; }
 @media(max-width:760px) {
   .fidelity .message-row.has-price-match { flex-wrap:wrap; max-width:96%; }
-  .fidelity .message-row.has-price-match > .message-col { max-width:calc(100% - 38px); }
+  .fidelity .message-row.has-price-match > .message-col { position:relative; max-width:calc(100% - 38px); }
   .fidelity .message-row.has-price-match .wa-price-match-box { margin-left:38px; margin-top:2px; max-width:calc(100% - 38px); }
   .fidelity .message-row.out.has-price-match .wa-price-match-box { margin-left:0; margin-right:38px; }
 }
