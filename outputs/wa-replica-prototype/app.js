@@ -2032,28 +2032,41 @@ function lcShortDueLabel(due, now = Date.now()) {
     const next = [emoji, ...openwaRecentEmojis().filter(x => x !== emoji)].slice(0, 16);
     try { localStorage.setItem(OPENWA_EMOJI_RECENT_KEY, JSON.stringify(next)); } catch {}
   }
+  const OPENWA_SMILEY_SVG = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"></circle><path d="M8 14s1.5 2 4 2 4-2 4-2"></path><line x1="9" y1="9" x2="9.01" y2="9"></line><line x1="15" y1="9" x2="15.01" y2="9"></line></svg>';
+  const OPENWA_SMILEY_PLUS_SVG = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M22 11v1a10 10 0 1 1-9-10"></path><path d="M8 14s1.5 2 4 2 4-2 4-2"></path><line x1="9" y1="9" x2="9.01" y2="9"></line><line x1="15" y1="9" x2="15.01" y2="9"></line><path d="M16 5h6"></path><path d="M19 2v6"></path></svg>';
   function openwaEmojiButton() {
-    return '<button class="icon-button openwa-emoji-btn" type="button" data-action="openwaEmoji" aria-label="插入表情" title="插入表情符号"><span class="icon" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"></circle><path d="M8 14s1.5 2 4 2 4-2 4-2"></path><line x1="9" y1="9" x2="9.01" y2="9"></line><line x1="15" y1="9" x2="15.01" y2="9"></line></svg></span></button>';
+    return `<button class="icon-button openwa-emoji-btn" type="button" data-action="openwaEmoji" aria-label="插入表情" title="插入表情符号"><span class="icon" aria-hidden="true">${OPENWA_SMILEY_SVG}</span></button>`;
   }
-  function openwaReactionsHTML(m) {
-    if (!m?.reactions || typeof m.reactions !== 'object') return '';
-    const counts = new Map();
+  function openwaReactionEntries(m) {
+    if (!m?.reactions || typeof m.reactions !== 'object') return [];
+    const list = [];
     for (const [actor, emoji] of Object.entries(m.reactions)) {
       const e = String(emoji || '').trim();
-      if (!e) continue;
-      const entry = counts.get(e) || { emoji: e, count: 0, mine: false };
-      entry.count += 1;
-      if (actor === 'me') entry.mine = true;
-      counts.set(e, entry);
+      if (e) list.push({ actor, emoji: e, mine: actor === 'me' });
     }
-    if (!counts.size) return '';
+    return list.sort((a, b) => Number(b.mine) - Number(a.mine));
+  }
+  function openwaReactionsHTML(m) {
+    const trigger = m?.wa && !m.revoked
+      ? `<button type="button" class="msg-react-trigger" data-wa-react-trigger="1" aria-label="添加心情回应" title="添加心情回应"><span class="icon" aria-hidden="true">${OPENWA_SMILEY_SVG}</span></button>`
+      : '';
+    const entries = openwaReactionEntries(m);
+    if (!entries.length) return trigger;
+    const counts = new Map();
+    for (const { emoji, mine } of entries) {
+      const item = counts.get(emoji) || { emoji, count: 0, mine: false };
+      item.count += 1;
+      if (mine) item.mine = true;
+      counts.set(emoji, item);
+    }
     const pills = [...counts.values()].map(({ emoji, count, mine }) =>
-      `<button type="button" class="message-react-pill${mine ? ' is-mine' : ''}" data-wa-react-pill="${esc(emoji)}" title="${mine ? '点击取消你的回应' : '点击同样回应此表情'}"><span>${esc(emoji)}</span>${count > 1 ? `<small>${count}</small>` : ''}</button>`
+      `<button type="button" class="message-react-pill${mine ? ' is-mine' : ''}" data-wa-react-pill="${esc(emoji)}" aria-label="查看心情回应" title="查看心情回应"><span>${esc(emoji)}</span>${count > 1 ? `<small>${count}</small>` : ''}</button>`
     ).join('');
-    return `<div class="message-reactions" aria-label="消息表情回应">${pills}</div>`;
+    return `${trigger}<div class="message-reactions" aria-label="消息心情回应">${pills}</div>`;
   }
   const openwaEmojiClose = () => { $('#openwa-emoji-pop')?.remove(); openwaEmojiCtx = null; };
   const openwaReactBarClose = () => { $('.msg-react-bar')?.remove(); };
+  const openwaReactDetailClose = () => { $('.msg-react-detail')?.remove(); };
   function openwaInsertEmoji(emoji, keepOpen = false) {
     const box = $('#composer-text');
     if (!box) return openwaEmojiClose();
@@ -2081,6 +2094,7 @@ function lcShortDueLabel(due, now = Date.now()) {
   function openwaEmojiOpen({ mode = 'composer', anchor = null, customer: targetCustomer = null, message = null } = {}) {
     const wasSame = $('#openwa-emoji-pop') && openwaEmojiCtx?.mode === mode && (!message || openwaEmojiCtx?.message?.id === message.id);
     openwaEmojiClose();
+    openwaReactDetailClose();
     if (wasSame) return;
     openwaEmojiCtx = { mode, customer: targetCustomer, message };
     const pop = document.createElement('div');
@@ -2091,7 +2105,7 @@ function lcShortDueLabel(due, now = Date.now()) {
     openwaEmojiRenderBody(pop);
     document.body.append(pop);
     const box = pop.getBoundingClientRect();
-    const rect = anchor?.getBoundingClientRect?.() || $('.openwa-emoji-btn')?.getBoundingClientRect?.();
+    const rect = anchor?.getBoundingClientRect ? anchor.getBoundingClientRect() : (anchor?.width || anchor?.height ? anchor : $('.openwa-emoji-btn')?.getBoundingClientRect?.());
     let left = rect ? rect.right - box.width : innerWidth - box.width - 24;
     let top = rect ? rect.top - box.height - 8 : innerHeight - box.height - 80;
     if (top < 8 && rect) top = rect.bottom + 8;
@@ -2105,7 +2119,8 @@ function lcShortDueLabel(due, now = Date.now()) {
     if (!c.waChat || !m.wa) return toast('这条消息尚未关联 WhatsApp 消息 ID，无法添加回应。');
     if (account(c.account)?.state !== 'online') return toast('号码尚未连接，暂时无法添加表情回应。');
     const prev = m.reactions && typeof m.reactions === 'object' ? { ...m.reactions } : null;
-    const nextEmoji = prev?.me === emoji ? '' : String(emoji || '').trim();
+    const requested = String(emoji || '').trim();
+    const nextEmoji = !requested || prev?.me === requested ? '' : requested;
     const updated = { ...(prev || {}) };
     if (nextEmoji) updated.me = nextEmoji;
     else delete updated.me;
@@ -2125,6 +2140,7 @@ function lcShortDueLabel(due, now = Date.now()) {
   }
   function openwaReactBarOpen(c, m, x, y, bubbleEl) {
     openwaReactBarClose();
+    openwaReactDetailClose();
     openwaEmojiClose();
     const mine = m.reactions?.me || '';
     const bar = document.createElement('div');
@@ -2141,7 +2157,7 @@ function lcShortDueLabel(due, now = Date.now()) {
       + (copyText ? '<span class="msg-react-sep" aria-hidden="true"></span><button type="button" class="msg-react-copy" data-react-copy="1" title="复制消息文字">复制</button>' : '');
     document.body.append(bar);
     const box = bar.getBoundingClientRect();
-    const rect = bubbleEl?.getBoundingClientRect?.();
+    const rect = bubbleEl?.getBoundingClientRect ? bubbleEl.getBoundingClientRect() : (bubbleEl?.width || bubbleEl?.height ? bubbleEl : null);
     let left = (x || (rect ? rect.left + rect.width / 2 : innerWidth / 2)) - box.width / 2;
     let top = (y || (rect ? rect.top : innerHeight / 2)) - box.height - 10;
     if (top < 8) top = (rect ? rect.bottom : y) + 8;
@@ -2150,6 +2166,70 @@ function lcShortDueLabel(due, now = Date.now()) {
     bar.style.left = `${left}px`;
     bar.style.top = `${top}px`;
     bar.querySelector('button')?.focus();
+  }
+  // WhatsApp-style "N 个心情" popover when clicking a reaction pill under a message bubble.
+  function openwaReactDetailRender(card, c, m, activeFilter = 'all') {
+    const entries = openwaReactionEntries(m);
+    if (!entries.length) return openwaReactDetailClose();
+    const counts = new Map();
+    for (const { emoji } of entries) counts.set(emoji, (counts.get(emoji) || 0) + 1);
+    const distinct = [...counts.entries()];
+    const filter = activeFilter !== 'all' && counts.has(activeFilter) ? activeFilter : (distinct.length === 1 ? distinct[0][0] : 'all');
+    const tabs = (distinct.length > 1
+      ? `<button type="button" class="msg-react-detail-tab${filter === 'all' ? ' active' : ''}" data-react-detail-tab="all">全部 <span>${entries.length}</span></button>`
+      : '')
+      + distinct.map(([emoji, count]) =>
+        `<button type="button" class="msg-react-detail-tab${filter === emoji ? ' active' : ''}" data-react-detail-tab="${esc(emoji)}"><span>${esc(emoji)}</span><small>${count}</small></button>`
+      ).join('');
+    const shown = filter === 'all' ? entries : entries.filter(item => item.emoji === filter);
+    const rows = shown.map(({ mine, emoji }) => {
+      if (mine) {
+        return `<button type="button" class="msg-react-detail-row is-mine" data-react-detail-remove="1">
+          ${avatar(me() || { name: '你', color: 'jade' }, 'small')}
+          <span class="msg-react-detail-who"><strong>你</strong><small>点击可移除</small></span>
+          <span class="msg-react-detail-emoji">${esc(emoji)}</span>
+        </button>`;
+      }
+      return `<div class="msg-react-detail-row">
+        ${avatar(c, 'small')}
+        <span class="msg-react-detail-who"><strong>${esc(c.name)}</strong></span>
+        <span class="msg-react-detail-emoji">${esc(emoji)}</span>
+      </div>`;
+    }).join('');
+    card.innerHTML = `<div class="msg-react-detail-head">
+        <h3>${entries.length} 个心情</h3>
+        <div class="msg-react-detail-tabs">
+          <button type="button" class="msg-react-detail-add" data-react-detail-add="1" aria-label="更改或添加心情" title="更改或添加心情"><span class="icon" aria-hidden="true">${OPENWA_SMILEY_PLUS_SVG}</span></button>
+          ${tabs}
+        </div>
+      </div>
+      <div class="msg-react-detail-list">${rows}</div>`;
+  }
+  function openwaReactDetailOpen(c, m, anchorEl, initialFilter = 'all') {
+    const existing = $('.msg-react-detail');
+    const wasSame = existing && existing.dataset.msgId === m.id;
+    openwaReactDetailClose();
+    openwaReactBarClose();
+    openwaEmojiClose();
+    if (wasSame) return;
+    if (!openwaReactionEntries(m).length) return;
+    const card = document.createElement('div');
+    card.className = 'msg-react-detail';
+    card.setAttribute('role', 'dialog');
+    card.setAttribute('aria-label', '心情回应详情');
+    card.dataset.customer = c.id;
+    card.dataset.msgId = m.id;
+    openwaReactDetailRender(card, c, m, initialFilter);
+    document.body.append(card);
+    const box = card.getBoundingClientRect();
+    const rect = anchorEl?.getBoundingClientRect?.();
+    let left = rect ? rect.left : innerWidth / 2 - box.width / 2;
+    let top = rect ? rect.top - box.height - 10 : innerHeight / 2 - box.height / 2;
+    if (top < 8 && rect) top = rect.bottom + 8;
+    left = Math.max(8, Math.min(left, innerWidth - box.width - 8));
+    top = Math.max(8, Math.min(top, innerHeight - box.height - 8));
+    card.style.left = `${left}px`;
+    card.style.top = `${top}px`;
   }
   document.addEventListener('contextmenu', event => {
     const bubble = event.target.closest?.('#messages .message-row[data-wa-id] .message-bubble');
@@ -2179,6 +2259,13 @@ function lcShortDueLabel(due, now = Date.now()) {
       }
       return openwaInsertEmoji(emoji, event.shiftKey);
     }
+    const trigger = event.target.closest?.('#messages .message-row[data-wa-id] [data-wa-react-trigger]');
+    if (trigger) {
+      const row = trigger.closest('.message-row'), bubble = row?.querySelector('.message-bubble'), c = selectedCustomer();
+      const m = c && (data.messages[c.id] || []).find(item => item.id === row?.dataset.msgId || item.wa === row?.dataset.waId);
+      if (c && m) openwaReactBarOpen(c, m, 0, 0, bubble || trigger);
+      return;
+    }
     const reactPick = event.target.closest?.('.msg-react-bar [data-react-pick]');
     if (reactPick) {
       const bar = reactPick.closest('.msg-react-bar');
@@ -2191,7 +2278,7 @@ function lcShortDueLabel(due, now = Date.now()) {
     if (reactMore) {
       const bar = reactMore.closest('.msg-react-bar');
       const c = customer(bar?.dataset.customer), m = c && (data.messages[c.id] || []).find(item => item.id === bar?.dataset.msgId);
-      const anchor = bar;
+      const anchor = bar?.getBoundingClientRect?.();
       openwaReactBarClose();
       if (c && m) openwaEmojiOpen({ mode: 'react', anchor, customer: c, message: m });
       return;
@@ -2205,28 +2292,55 @@ function lcShortDueLabel(due, now = Date.now()) {
       if (text && navigator.clipboard?.writeText) navigator.clipboard.writeText(text).then(() => toast('已复制消息文字。'), () => {});
       return;
     }
+    const detailTab = event.target.closest?.('.msg-react-detail [data-react-detail-tab]');
+    if (detailTab) {
+      const card = detailTab.closest('.msg-react-detail');
+      const c = customer(card?.dataset.customer), m = c && (data.messages[c.id] || []).find(item => item.id === card?.dataset.msgId);
+      if (c && m) openwaReactDetailRender(card, c, m, detailTab.dataset.reactDetailTab);
+      return;
+    }
+    const detailAdd = event.target.closest?.('.msg-react-detail [data-react-detail-add]');
+    if (detailAdd) {
+      const card = detailAdd.closest('.msg-react-detail');
+      const c = customer(card?.dataset.customer), m = c && (data.messages[c.id] || []).find(item => item.id === card?.dataset.msgId);
+      const anchor = detailAdd.getBoundingClientRect();
+      openwaReactDetailClose();
+      if (c && m) openwaReactBarOpen(c, m, 0, 0, anchor);
+      return;
+    }
+    const detailRemove = event.target.closest?.('.msg-react-detail [data-react-detail-remove]');
+    if (detailRemove) {
+      const card = detailRemove.closest('.msg-react-detail');
+      const c = customer(card?.dataset.customer), m = c && (data.messages[c.id] || []).find(item => item.id === card?.dataset.msgId);
+      openwaReactDetailClose();
+      if (c && m) openwaReactMessage(c, m, '');
+      return;
+    }
     const pill = event.target.closest?.('#messages .message-row[data-wa-id] [data-wa-react-pill]');
     if (pill) {
       const row = pill.closest('.message-row'), c = selectedCustomer();
       const m = c && (data.messages[c.id] || []).find(item => item.id === row?.dataset.msgId || item.wa === row?.dataset.waId);
-      if (c && m) openwaReactMessage(c, m, pill.dataset.waReactPill);
+      if (c && m) openwaReactDetailOpen(c, m, pill, pill.dataset.waReactPill);
       return;
     }
-    if ($('#openwa-emoji-pop') && !event.target.closest?.('#openwa-emoji-pop, [data-action="openwaEmoji"], .msg-react-bar')) openwaEmojiClose();
-    if ($('.msg-react-bar') && !event.target.closest?.('.msg-react-bar')) openwaReactBarClose();
+    if ($('#openwa-emoji-pop') && !event.target.closest?.('#openwa-emoji-pop, [data-action="openwaEmoji"], .msg-react-bar, .msg-react-detail')) openwaEmojiClose();
+    if ($('.msg-react-bar') && !event.target.closest?.('.msg-react-bar, [data-wa-react-trigger], .msg-react-detail')) openwaReactBarClose();
+    if ($('.msg-react-detail') && !event.target.closest?.('.msg-react-detail, [data-wa-react-pill]')) openwaReactDetailClose();
   });
   document.addEventListener('keydown', event => {
     if (event.key !== 'Escape') return;
     if ($('#openwa-emoji-pop')) { event.preventDefault(); openwaEmojiClose(); }
     if ($('.msg-react-bar')) { event.preventDefault(); openwaReactBarClose(); }
+    if ($('.msg-react-detail')) { event.preventDefault(); openwaReactDetailClose(); }
   });
   addEventListener('scroll', event => {
-    if (event.target?.closest?.('#openwa-emoji-pop')) return;
+    if (event.target?.closest?.('#openwa-emoji-pop, .msg-react-detail')) return;
     openwaReactBarClose();
+    openwaReactDetailClose();
     openwaEmojiClose();
   }, true);
-  addEventListener('resize', () => { openwaReactBarClose(); openwaEmojiClose(); });
-  addEventListener('blur', () => { openwaReactBarClose(); openwaEmojiClose(); });
+  addEventListener('resize', () => { openwaReactBarClose(); openwaReactDetailClose(); openwaEmojiClose(); });
+  addEventListener('blur', () => { openwaReactBarClose(); openwaReactDetailClose(); openwaEmojiClose(); });
   // Draws the line above the message box and the send button again, as the page does while a message is typed.
   // The line takes room from the conversation: one that showed its end goes on showing it.
   function openwaShowFile(c) {

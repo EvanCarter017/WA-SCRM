@@ -913,12 +913,18 @@ body > #toast { bottom:84px; max-width:min(560px, calc(100vw - 32px)); padding:1
 .openwa-emoji-cell { width:34px; height:34px; border:0; background:transparent; border-radius:7px; font-size:20px; line-height:1; cursor:pointer; display:inline-flex; align-items:center; justify-content:center; padding:0; }
 .openwa-emoji-cell:hover { background:var(--fid-disabled); transform:scale(1.14); }
 
-/* ---- Message bubble reactions & right-click quick reaction bar ---- */
-.message-reactions { display:inline-flex; flex-wrap:wrap; gap:4px; margin-top:-6px; padding:0 6px; position:relative; z-index:2; }
+/* ---- Message bubble hover smiley trigger, reaction pills & WhatsApp "N 个心情" popover ---- */
+.fidelity .message-row > div { position:relative; }
+.msg-react-trigger { position:absolute; top:50%; right:-34px; transform:translateY(-50%); width:28px; height:28px; border-radius:50%; border:1px solid var(--fid-frame); background:var(--color-surface); color:var(--color-text-muted); box-shadow:0 2px 6px rgba(23,32,57,.12); display:inline-flex; align-items:center; justify-content:center; cursor:pointer; padding:0; opacity:0; pointer-events:none; transition:opacity .12s ease, background .12s ease, color .12s ease; z-index:3; }
+.fidelity .message-row.out .msg-react-trigger { right:auto; left:-34px; }
+.fidelity .message-row:hover .msg-react-trigger, .fidelity .message-row:focus-within .msg-react-trigger { opacity:1; pointer-events:auto; }
+.msg-react-trigger:hover { background:var(--fid-disabled); color:var(--color-text); }
+.msg-react-trigger .icon { width:16px; height:16px; }
+.message-reactions { display:inline-flex; flex-wrap:wrap; gap:4px; margin-top:-8px; padding:0 8px; position:relative; z-index:2; }
 .fidelity .message-row.out .message-reactions, .fid-master-msg.out .message-reactions { justify-content:flex-end; display:flex; }
-.message-react-pill { display:inline-flex; align-items:center; gap:3px; padding:1px 7px; border-radius:999px; border:1px solid var(--fid-frame); background:var(--color-surface); box-shadow:0 1px 3px rgba(23,32,57,.1); font-size:13px; line-height:1.35; cursor:pointer; color:var(--color-text); }
+.message-react-pill { display:inline-flex; align-items:center; gap:3px; padding:2px 7px; border-radius:999px; border:1px solid rgba(23,32,57,.08); background:var(--color-surface); box-shadow:0 1px 4px rgba(23,32,57,.15); font-size:14px; line-height:1.3; cursor:pointer; color:var(--color-text); }
 .message-react-pill:hover { border-color:var(--fid-royal); }
-.message-react-pill.is-mine { border-color:var(--fid-mint); background:var(--fid-mint-bg); }
+.message-react-pill.is-mine { border-color:rgba(36,185,94,.35); }
 .message-react-pill small { font-size:11px; color:var(--color-text-muted); font-weight:600; }
 span.message-react-pill { cursor:default; }
 .msg-react-bar { position:fixed; z-index:85; display:inline-flex; align-items:center; gap:2px; padding:5px 8px; border-radius:999px; background:var(--color-surface); border:1px solid var(--fid-frame); box-shadow:0 10px 28px rgba(23,32,57,.18); max-width:calc(100vw - 16px); }
@@ -929,3 +935,22 @@ span.message-react-pill { cursor:default; }
 .msg-react-sep { width:1px; height:18px; background:var(--fid-frame); margin:0 4px; }
 .msg-react-copy { border:0; background:transparent; padding:5px 8px; border-radius:999px; font-size:12px; color:var(--color-text-muted); cursor:pointer; white-space:nowrap; }
 .msg-react-copy:hover { background:var(--fid-disabled); color:var(--color-text); }
+.msg-react-detail { position:fixed; z-index:86; width:296px; max-width:calc(100vw - 16px); background:var(--color-surface); border:1px solid var(--fid-frame); border-radius:16px; box-shadow:0 14px 36px rgba(23,32,57,.2); overflow:hidden; }
+.msg-react-detail-head { padding:14px 16px 12px; border-bottom:1px solid var(--fid-frame); }
+.msg-react-detail-head h3 { margin:0 0 10px; font-size:14px; font-weight:600; color:var(--color-text); }
+.msg-react-detail-tabs { display:flex; align-items:center; flex-wrap:wrap; gap:8px; }
+.msg-react-detail-add { width:34px; height:34px; border-radius:50%; border:1px solid var(--fid-frame); background:var(--color-surface); color:var(--color-text); display:inline-flex; align-items:center; justify-content:center; cursor:pointer; padding:0; }
+.msg-react-detail-add:hover { background:var(--fid-disabled); }
+.msg-react-detail-add .icon { width:18px; height:18px; }
+.msg-react-detail-tab { display:inline-flex; align-items:center; gap:5px; height:34px; padding:0 12px; border-radius:999px; border:1px solid var(--fid-frame); background:var(--color-surface); font-size:15px; color:var(--color-text); cursor:pointer; }
+.msg-react-detail-tab:hover { background:var(--color-surface-alt); }
+.msg-react-detail-tab.active { background:var(--fid-disabled); border-color:transparent; font-weight:600; }
+.msg-react-detail-tab small, .msg-react-detail-tab span:last-child { font-size:13px; color:var(--color-text); }
+.msg-react-detail-list { max-height:220px; overflow-y:auto; padding:6px 0; }
+.msg-react-detail-row { width:100%; border:0; background:transparent; display:flex; align-items:center; gap:12px; padding:10px 16px; text-align:left; color:var(--color-text); }
+button.msg-react-detail-row { cursor:pointer; }
+button.msg-react-detail-row:hover { background:var(--color-surface-alt); }
+.msg-react-detail-who { flex:1; min-width:0; display:flex; flex-direction:column; gap:2px; }
+.msg-react-detail-who strong { font-size:14px; font-weight:600; color:var(--color-text); }
+.msg-react-detail-who small { font-size:12px; color:var(--color-text-muted); }
+.msg-react-detail-emoji { font-size:22px; line-height:1; flex:none; }
