@@ -911,7 +911,15 @@ function create({ dir, siteId, site, now = () => Date.now(), sync = { every: SYN
     }
     // A page of another site must not act with this site's cookie: check Sec-Fetch-Site and Origin against Host.
     const origin = req.headers.origin;
-    const badOrigin = origin && (() => { try { return new URL(origin).host !== req.headers.host; } catch { return true; } })();
+    const host = String(req.headers.host || '').trim().toLowerCase();
+    const badOrigin = origin && (() => {
+      if (!host) return true;
+      try {
+        const u = new URL(origin);
+        const hasPort = host.startsWith('[') ? host.includes(']:') : host.includes(':');
+        return hasPort ? u.host.toLowerCase() !== host : u.hostname.toLowerCase() !== host;
+      } catch { return true; }
+    })();
     if (pathname !== '/api/wa/hook' && req.method !== 'GET' && (req.headers['sec-fetch-site'] === 'cross-site' || badOrigin)) {
       req.resume();
       return sendJson(res, 403, { error: 'forbidden' });

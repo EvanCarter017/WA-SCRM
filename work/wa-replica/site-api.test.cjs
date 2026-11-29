@@ -1204,9 +1204,11 @@ test('P3-fix: stopped-site read-only data & cached media, handover of disabled a
     assert.deepEqual(startedSites, ['arch'], 'handing over a disabled agent must start its stopped workspace');
     assert.equal(masterApi.auth.listUsers().find(u => u.username === 'arch2').disabled, false);
 
-    // 5. Dynamic Origin CSRF check on POST /api/auth/logout
+    // 5. Dynamic Origin CSRF check on POST /api/auth/logout (cross-origin & cross-port rejected; exact host:port allowed)
     const evilLogout = await call('/api/auth/logout', { base, method: 'POST', cookie: mangoCookie, headers: { Origin: 'https://evil.example' }, body: {} });
     assert.equal(evilLogout.status, 403);
+    const wrongPortLogout = await call('/api/auth/logout', { base, method: 'POST', cookie: mangoCookie, headers: { Origin: 'http://127.0.0.1:9999' }, body: {} });
+    assert.equal(wrongPortLogout.status, 403);
     const okLogout = await call('/api/auth/logout', { base, method: 'POST', cookie: mangoCookie, headers: { Origin: base }, body: {} });
     assert.equal(okLogout.status, 200);
   } finally {

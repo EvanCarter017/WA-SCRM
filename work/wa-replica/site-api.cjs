@@ -80,7 +80,13 @@ function sameOriginOk(req) {
   if (req.headers['sec-fetch-site'] === 'cross-site') return false;
   const origin = req.headers.origin;
   if (!origin) return true;
-  try { return new URL(origin).host === req.headers.host; } catch { return false; }
+  const host = String(req.headers.host || '').trim().toLowerCase();
+  if (!host) return false;
+  try {
+    const u = new URL(origin);
+    const hasPort = host.startsWith('[') ? host.includes(']:') : host.includes(':');
+    return hasPort ? u.host.toLowerCase() === host : u.hostname.toLowerCase() === host;
+  } catch { return false; }
 }
 
 function validateSharedSet(set) {
