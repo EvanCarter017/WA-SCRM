@@ -1209,8 +1209,10 @@ dialog>#toast,dialog>#toast.show{transform:none}
 .fidelity .fid-wa .chat-person .customer-sub>span { flex:none; }
 .fidelity .fid-wa .chat-person .customer-sub>span:last-child { flex:0 1 auto; min-width:0; overflow:hidden; text-overflow:ellipsis; }
 .fidelity .fid-wa .chat-pane .source-strip { display:none; }
-.fidelity .messages { gap:var(--fid-px-4); padding:var(--fid-px-10) 6% var(--fid-px-8); }
-.fidelity .message-row,.fidelity .message-row.out { max-width:min(65%,var(--fid-px-520)); }
+.fidelity .messages { gap:var(--fid-px-6); padding:var(--fid-px-10) 3% var(--fid-px-8); }
+.fidelity .message-row,.fidelity .message-row.out { display:flex; align-items:flex-start; gap:var(--fid-px-8); max-width:min(70%,var(--fid-px-560)); }
+.fidelity .message-row.out { flex-direction:row-reverse; }
+.fidelity .message-row .msg-avatar { width:var(--fid-px-30); height:var(--fid-px-30); font-size:var(--fid-px-11); flex:none; margin-top:var(--fid-px-2); }
 .fidelity .message-row + .message-row { margin-top:0; }
 .fidelity .message-bubble { padding:var(--fid-px-6) var(--fid-px-9) var(--fid-px-7); border-radius:var(--fid-px-8); display:flow-root; }
 .fidelity .message-row.out .message-bubble { border-radius:var(--fid-px-8); }
@@ -1355,7 +1357,7 @@ body > #toast { bottom:var(--fid-px-84); max-width:min(var(--fid-px-560), calc(1
 .openwa-emoji-cell:hover { background:var(--fid-disabled); transform:scale(1.14); }
 
 /* ---- Message bubble hover smiley trigger, reaction pills & WhatsApp "N 个心情" popover ---- */
-.fidelity .message-row > div { position:relative; }
+.fidelity .message-row > .message-col { position:relative; min-width:0; max-width:100%; }
 .msg-react-trigger { position:absolute; top:50%; right:var(--fid-px-neg-34); transform:translateY(-50%); width:var(--fid-px-28); height:var(--fid-px-28); border-radius:50%; border:var(--fid-px-1) solid var(--fid-frame); background:var(--color-surface); color:var(--color-text-muted); box-shadow:0 var(--fid-px-2) var(--fid-px-6) rgba(23,32,57,.12); display:inline-flex; align-items:center; justify-content:center; cursor:pointer; padding:0; opacity:0; pointer-events:none; transition:opacity .12s ease, background .12s ease, color .12s ease; z-index:3; }
 .fidelity .message-row.out .msg-react-trigger { right:auto; left:var(--fid-px-neg-34); }
 .fidelity .message-row:hover .msg-react-trigger, .fidelity .message-row:focus-within .msg-react-trigger { opacity:1; pointer-events:auto; }

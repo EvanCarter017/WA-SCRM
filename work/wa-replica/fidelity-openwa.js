@@ -96,6 +96,24 @@
     if (!c.account || !account(c.account)?.linked || (!c.waChat && digits.length < 7)) return '';
     return `<img class="openwa-avatar" src="/api/wa/avatar?account=${encodeURIComponent(c.account)}&amp;chat=${encodeURIComponent(c.waChat || digits + '@c.us')}" alt="" loading="lazy">`;
   }
+  function openwaSelfAvatar(c, classes = 'small') {
+    const owner = c?.account ? c : customer(c?.customerId);
+    const a = account(owner?.account || c?.accountId);
+    const digits = fidPhoneDigits(a?.number || a?.phone || '');
+    const base = me() || { name: a?.name || '你', color: 'jade' };
+    return avatar({
+      name: base.name || a?.name || '你',
+      color: a?.color || base.color || 'jade',
+      account: a?.id || '',
+      phone: digits.length >= 7 ? '+' + digits : '',
+      waChat: digits.length >= 7 ? digits + '@c.us' : '',
+    }, classes);
+  }
+  function openwaMessageAvatarHTML(c, m) {
+    if (m?.side === 'out') return openwaSelfAvatar(c, 'msg-avatar');
+    const peer = c?.account ? c : (customer(c?.customerId) || { name: c?.customerName || '客', phone: c?.customerPhone || '', account: c?.accountId || '', waChat: c?.waChat || '', color: 'blue' });
+    return avatar(peer, 'msg-avatar');
+  }
   document.addEventListener('error', event => {
     if (event.target.classList?.contains('openwa-avatar')) event.target.remove();
   }, true);
@@ -714,7 +732,7 @@
     const rows = shown.map(({ mine, emoji }) => {
       if (mine) {
         return `<button type="button" class="msg-react-detail-row is-mine" data-react-detail-remove="1">
-          ${avatar(me() || { name: '你', color: 'jade' }, 'small')}
+          ${openwaSelfAvatar(c, 'small')}
           <span class="msg-react-detail-who"><strong>你</strong><small>点击可移除</small></span>
           <span class="msg-react-detail-emoji">${esc(emoji)}</span>
         </button>`;

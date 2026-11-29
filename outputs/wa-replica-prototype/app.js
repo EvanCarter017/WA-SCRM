@@ -204,7 +204,7 @@ function lcShortDueLabel(due, now = Date.now()) {
   }
   function messagesHTML(c,{list=conversationMessages(c),showTranslation=ui.receiveTranslation,emptyHint='输入消息，或选择快捷回复开始。'}={}) {
     if(!list.length)return empty('还没有会话消息',emptyHint);
-    let lastDay='';return list.map(m=>{const day=openwaDayLabel(m),separator=day!==lastDay?'<div class="day-separator">'+day+'</div>':'';lastDay=day;const meta='<span class="message-meta">'+esc(openwaTimeLabel(m))+(m.side==='out'?openwaMessageMark(m):'')+'</span>',caption=openwaCaption(c,m),shown=m.translated&&showTranslation;return separator+'<div class="message-row '+(m.side==='out'?'out':'')+'" data-msg-id="'+esc(m.id||'')+'"'+(m.wa?' data-wa-id="'+esc(m.wa)+'"':'')+'><div><div class="message-bubble">'+openwaMediaHTML(c,m)+(caption?'<div class="message-text">'+esc(caption)+(shown?'':meta)+'</div>':'')+(m.attachment?'<div class="attachment">'+icon('File')+esc(m.attachment)+'</div>':'')+(shown?'<div class="message-translation"><span class="translation-label">'+icon('Languages')+'译文</span><div>'+esc(m.translated)+meta+'</div></div>':'')+(caption||shown?'':meta)+'</div>'+openwaReactionsHTML(m)+'</div></div>'}).join('');
+    let lastDay='';return list.map(m=>{const day=openwaDayLabel(m),separator=day!==lastDay?'<div class="day-separator">'+day+'</div>':'';lastDay=day;const meta='<span class="message-meta">'+esc(openwaTimeLabel(m))+(m.side==='out'?openwaMessageMark(m):'')+'</span>',caption=openwaCaption(c,m),shown=m.translated&&showTranslation;return separator+'<div class="message-row '+(m.side==='out'?'out':'')+'" data-msg-id="'+esc(m.id||'')+'"'+(m.wa?' data-wa-id="'+esc(m.wa)+'"':'')+'>'+openwaMessageAvatarHTML(c,m)+'<div class="message-col"><div class="message-bubble">'+openwaMediaHTML(c,m)+(caption?'<div class="message-text">'+esc(caption)+(shown?'':meta)+'</div>':'')+(m.attachment?'<div class="attachment">'+icon('File')+esc(m.attachment)+'</div>':'')+(shown?'<div class="message-translation"><span class="translation-label">'+icon('Languages')+'译文</span><div>'+esc(m.translated)+meta+'</div></div>':'')+(caption||shown?'':meta)+'</div>'+openwaReactionsHTML(m)+'</div></div>'}).join('');
   }
   function composerHTML(c) {
     const d=draft(c),online=account(c.account)?.state==='online',enabled=online&&(d.text.trim()||ui.attachment);
@@ -1567,6 +1567,24 @@ function lcShortDueLabel(due, now = Date.now()) {
     if (!c.account || !account(c.account)?.linked || (!c.waChat && digits.length < 7)) return '';
     return `<img class="openwa-avatar" src="/api/wa/avatar?account=${encodeURIComponent(c.account)}&amp;chat=${encodeURIComponent(c.waChat || digits + '@c.us')}" alt="" loading="lazy">`;
   }
+  function openwaSelfAvatar(c, classes = 'small') {
+    const owner = c?.account ? c : customer(c?.customerId);
+    const a = account(owner?.account || c?.accountId);
+    const digits = fidPhoneDigits(a?.number || a?.phone || '');
+    const base = me() || { name: a?.name || '你', color: 'jade' };
+    return avatar({
+      name: base.name || a?.name || '你',
+      color: a?.color || base.color || 'jade',
+      account: a?.id || '',
+      phone: digits.length >= 7 ? '+' + digits : '',
+      waChat: digits.length >= 7 ? digits + '@c.us' : '',
+    }, classes);
+  }
+  function openwaMessageAvatarHTML(c, m) {
+    if (m?.side === 'out') return openwaSelfAvatar(c, 'msg-avatar');
+    const peer = c?.account ? c : (customer(c?.customerId) || { name: c?.customerName || '客', phone: c?.customerPhone || '', account: c?.accountId || '', waChat: c?.waChat || '', color: 'blue' });
+    return avatar(peer, 'msg-avatar');
+  }
   document.addEventListener('error', event => {
     if (event.target.classList?.contains('openwa-avatar')) event.target.remove();
   }, true);
@@ -2185,7 +2203,7 @@ function lcShortDueLabel(due, now = Date.now()) {
     const rows = shown.map(({ mine, emoji }) => {
       if (mine) {
         return `<button type="button" class="msg-react-detail-row is-mine" data-react-detail-remove="1">
-          ${avatar(me() || { name: '你', color: 'jade' }, 'small')}
+          ${openwaSelfAvatar(c, 'small')}
           <span class="msg-react-detail-who"><strong>你</strong><small>点击可移除</small></span>
           <span class="msg-react-detail-emoji">${esc(emoji)}</span>
         </button>`;

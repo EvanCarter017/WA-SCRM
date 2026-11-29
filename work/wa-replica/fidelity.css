@@ -768,8 +768,10 @@
 .fidelity .fid-wa .chat-person .customer-sub>span { flex:none; }
 .fidelity .fid-wa .chat-person .customer-sub>span:last-child { flex:0 1 auto; min-width:0; overflow:hidden; text-overflow:ellipsis; }
 .fidelity .fid-wa .chat-pane .source-strip { display:none; }
-.fidelity .messages { gap:4px; padding:10px 6% 8px; }
-.fidelity .message-row,.fidelity .message-row.out { max-width:min(65%,520px); }
+.fidelity .messages { gap:6px; padding:10px 3% 8px; }
+.fidelity .message-row,.fidelity .message-row.out { display:flex; align-items:flex-start; gap:8px; max-width:min(70%,560px); }
+.fidelity .message-row.out { flex-direction:row-reverse; }
+.fidelity .message-row .msg-avatar { width:30px; height:30px; font-size:11px; flex:none; margin-top:2px; }
 .fidelity .message-row + .message-row { margin-top:0; }
 .fidelity .message-bubble { padding:6px 9px 7px; border-radius:8px; display:flow-root; }
 .fidelity .message-row.out .message-bubble { border-radius:8px; }
@@ -914,7 +916,7 @@ body > #toast { bottom:84px; max-width:min(560px, calc(100vw - 32px)); padding:1
 .openwa-emoji-cell:hover { background:var(--fid-disabled); transform:scale(1.14); }
 
 /* ---- Message bubble hover smiley trigger, reaction pills & WhatsApp "N 个心情" popover ---- */
-.fidelity .message-row > div { position:relative; }
+.fidelity .message-row > .message-col { position:relative; min-width:0; max-width:100%; }
 .msg-react-trigger { position:absolute; top:50%; right:-34px; transform:translateY(-50%); width:28px; height:28px; border-radius:50%; border:1px solid var(--fid-frame); background:var(--color-surface); color:var(--color-text-muted); box-shadow:0 2px 6px rgba(23,32,57,.12); display:inline-flex; align-items:center; justify-content:center; cursor:pointer; padding:0; opacity:0; pointer-events:none; transition:opacity .12s ease, background .12s ease, color .12s ease; z-index:3; }
 .fidelity .message-row.out .msg-react-trigger { right:auto; left:-34px; }
 .fidelity .message-row:hover .msg-react-trigger, .fidelity .message-row:focus-within .msg-react-trigger { opacity:1; pointer-events:auto; }
