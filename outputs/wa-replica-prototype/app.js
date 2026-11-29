@@ -5,7 +5,7 @@ window.WA_START = () => {
   const UI_KEY=KEY+':'+window.WA_SITE.user.username;
   let saved=null;try{saved=JSON.parse(localStorage.getItem(UI_KEY)||'null')}catch(e){}
   let data=window.WA_SITE.data;
-  const views={dashboard:'首页',inbox:'WhatsApp API',numbers:'号码管理',customers:'客户列表',followups:'跟进闭环','chat-records':'聊天记录',tags:'标签管理','tag-stats':'标签统计',materials:'素材管理',team:'组织架构',members:'账号管理',ai:'AI 能力',prices:'价格表'};
+  const views={dashboard:'首页',inbox:'会话管理',numbers:'号码管理',customers:'客户列表',followups:'跟进闭环','chat-records':'聊天记录',tags:'标签管理','tag-stats':'标签统计',materials:'素材管理',team:'组织架构',members:'账号管理',ai:'AI 能力',prices:'价格表'};
   const defaultTab=new URLSearchParams(location.search).get('tab'),defaultView=defaultTab==='numbers'?'numbers':defaultTab==='chat'?'inbox':'dashboard';
   const subsiteMember=data.members.find(m=>m.id===window.WA_SITE.user.username);
   const ui={view:Object.hasOwn(views,location.hash.slice(1))?location.hash.slice(1):defaultView,persona:subsiteMember.id,customer:data.customers[0]?.id||'',account:'all',conversationFilter:'all',query:'',customerQuery:'',customerTag:'all',customerStage:'all',customerOwner:'all',tagScope:'team',taskFilter:'pending',profileTab:'details',mobileChat:false,selected:new Set(),drafts:saved?.drafts||{},noteDrafts:saved?.noteDrafts||{},attachments:saved?.attachments||{},profileOpen:saved?.profileOpen!==false,receiveTranslation:saved?.receiveTranslation!==false,attachment:null};
@@ -711,7 +711,7 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
   const fidDate = v => lcFormatDateTime(v);
   const fidDay = (offset=0) => new Date(Date.now()+offset*86400000).toISOString();
   const fidStages = ['新客户','跟进中','已报价','已成交','培育中'];
-  const fidPerms = ['账号列表','WhatsApp API','客户列表','标签管理','跟进记录'];
+  const fidPerms = ['账号列表','会话管理','客户列表','标签管理','跟进记录'];
   const fidMemberRole = m => m?.roleGroup || (m?.role==='manager'?'lead':'agent');
   const fidRole = id => data.roleGroups.find(r=>r.id===id);
   const fidGroupList = () => [...fidSharedTagGroups(), ...data.tagGroups];
@@ -742,7 +742,7 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
     fidMigrateTags();
     if (!Array.isArray(data.roleGroups)) data.roleGroups=[
       {id:'lead',name:'主管',enabled:true,view:[...fidPerms],write:[...fidPerms],created:fidDay(-7),builtIn:true},
-      {id:'agent',name:'聊手',enabled:true,view:[...fidPerms],write:['WhatsApp API','客户列表','跟进记录'],created:fidDay(-7),builtIn:true},
+      {id:'agent',name:'聊手',enabled:true,view:[...fidPerms],write:['会话管理','客户列表','跟进记录'],created:fidDay(-7),builtIn:true},
     ];
     for (const [i,c] of data.customers.entries()) {
       c.createdAt ||= fidDay(-i-2);
@@ -3174,7 +3174,7 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
     const blankBanner = !c ? openwaConnBannerHTML(null) : '';
     const rows = hasChat ? conversationRows() : (scope.length ? '<div class="fid-wa-empty">还没有会话</div>'
       : `<div class="fid-wa-empty">${fidButton('前往号码管理','fidWaTab','Smartphone','tint',fidActionID('numbers'))}</div>`);
-    return `<section class="inbox-page fid-wa"><h1 class="sr-only">WhatsApp API 在线聊天</h1>
+    return `<section class="inbox-page fid-wa"><h1 class="sr-only">会话管理</h1>
       <div class="inbox-layout ${ui.mobileChat&&c?'mobile-chat':'mobile-list'}">
         <section class="conversation-pane" aria-label="会话列表"><div class="conversation-top">
           ${lcWakeBannerHTML()}

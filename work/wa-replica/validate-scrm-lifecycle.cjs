@@ -677,7 +677,7 @@ assert(!appJs.includes('setTimeout(() => openwaPoll(pair), 2000)'), 'the QR dial
 // and as an address —; the chat page has no switch and no row of page tabs; the number and the source sit in the
 // line under the customer's name; the time of a message is inside its bubble; the message box is a toolbar above
 // one bar.
-assert(appJs.includes("inbox:'WhatsApp API',numbers:'号码管理',") && !appJs.includes("accounts:'账号列表'"), '号码管理 must take the place of 账号列表 among the pages');
+assert(appJs.includes("inbox:'会话管理',numbers:'号码管理',") && !appJs.includes("accounts:'账号列表'"), '号码管理 must take the place of 账号列表 among the pages');
 assert(appJs.includes('numbers:renderOpenwaNumbers,') && appJs.includes("renderItem('numbers', views.numbers)") && appJs.includes("'dashboard','inbox','numbers'"), '号码管理 must be a page of its own, in the menu and among the tabs');
 assert(!appJs.includes('fid-wa-tabs') && !appJs.includes("if (fid.waTab === 'numbers') return renderOpenwaNumbers();"), 'the chat page must have no switch between numbers and chat');
 assert(appJs.includes("fidWaTab:id=>navigate(id==='numbers'?'numbers':'inbox'),"), 'a button that asks for 号码管理 must open its page');

@@ -26,7 +26,7 @@
   const fidDate = v => lcFormatDateTime(v);
   const fidDay = (offset=0) => new Date(Date.now()+offset*86400000).toISOString();
   const fidStages = ['新客户','跟进中','已报价','已成交','培育中'];
-  const fidPerms = ['账号列表','WhatsApp API','客户列表','标签管理','跟进记录'];
+  const fidPerms = ['账号列表','会话管理','客户列表','标签管理','跟进记录'];
   const fidMemberRole = m => m?.roleGroup || (m?.role==='manager'?'lead':'agent');
   const fidRole = id => data.roleGroups.find(r=>r.id===id);
   const fidGroupList = () => [...fidSharedTagGroups(), ...data.tagGroups];
@@ -57,7 +57,7 @@
     fidMigrateTags();
     if (!Array.isArray(data.roleGroups)) data.roleGroups=[
       {id:'lead',name:'主管',enabled:true,view:[...fidPerms],write:[...fidPerms],created:fidDay(-7),builtIn:true},
-      {id:'agent',name:'聊手',enabled:true,view:[...fidPerms],write:['WhatsApp API','客户列表','跟进记录'],created:fidDay(-7),builtIn:true},
+      {id:'agent',name:'聊手',enabled:true,view:[...fidPerms],write:['会话管理','客户列表','跟进记录'],created:fidDay(-7),builtIn:true},
     ];
     for (const [i,c] of data.customers.entries()) {
       c.createdAt ||= fidDay(-i-2);
