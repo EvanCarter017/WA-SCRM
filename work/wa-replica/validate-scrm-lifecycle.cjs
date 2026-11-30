@@ -262,7 +262,7 @@ for (const required of ["new DatabaseSync(path.join(dir, 'ai-translations.db'))"
 }
 assert(appJs.includes('shown=m.translated&&showTranslation;') && appJs.includes("(shown?'<div class=\"message-translation\">") && !appJs.includes("m.side==='in'&&m.translated"), 'a translation must be shown below a message of either side');
 const bootSource = read(path.join(__dirname, 'fidelity-boot.js'));
-for (const call of bootSource.match(/request\('[^']*'/g) || []) assert(/^request\('\/api\/(site\/(status|report|shared)|auth\/(session|login|logout|password)|data)'$/.test(call), `fidelity-boot.js calls an unexpected address: ${call}`);
+for (const call of bootSource.match(/request\('[^']*'/g) || []) assert(/^request\('\/api\/(site\/(status|report|shared)|auth\/(session|login|logout|password|openwa-monitor)|data)'$/.test(call), `fidelity-boot.js calls an unexpected address: ${call}`);
 assert(!/\bfetch\s*\(\s*['"`]/.test(bootSource), 'fidelity-boot.js must send every request through its request helper');
 
 // 20. The page signs in and keeps its data on the server; no fictional data set is shipped or loaded

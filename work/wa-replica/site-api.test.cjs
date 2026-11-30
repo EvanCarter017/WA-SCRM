@@ -1224,3 +1224,72 @@ test('P3-fix: stopped-site read-only data & cached media, handover of disabled a
     masterApi.close();
   }
 });
+
+test('GET /api/auth/openwa-monitor allows signed-in agents & managers, blocks anonymous, and enforces refresh cooldown', async () => {
+  const dir = path.join(tmp, 'openwa-monitor-auth');
+  let clock = Date.UTC(2026, 10, 30, 12, 0, 0);
+  let githubCalls = 0;
+  const fakeFetch = async url => {
+    if (url.includes('/releases')) {
+      githubCalls += 1;
+      return {
+        status: 200,
+        json: async () => [
+          { tag_name: 'v0.33.0', name: 'v0.33.0', draft: false, prerelease: false, published_at: '2026-11-29T12:37:27Z', html_url: 'https://github.com/rmyndharis/OpenWA/releases/tag/v0.33.0', body: 'Engine updates' },
+          { tag_name: 'v0.31.0', name: 'v0.31.0', draft: false, prerelease: false, published_at: '2026-11-20T00:00:00Z', html_url: 'https://github.com/rmyndharis/OpenWA/releases/tag/v0.31.0', body: 'Base' },
+        ],
+      };
+    }
+    return { status: 200, json: async () => ({ files: [] }) };
+  };
+  const api = siteApi.create({ dir, siteId: 'master', now: () => clock, openwaFetch: fakeFetch });
+  const srv = http.createServer((req, res) => api.handle(req, res, new URL(req.url, 'http://localhost').pathname));
+  await new Promise(resolve => srv.listen(0, '127.0.0.1', resolve));
+  const base = `http://127.0.0.1:${srv.address().port}`;
+  try {
+    await api.auth.createUser({ username: 'agent1', name: 'Agent One', role: 'agent', site: 'agent1', password: 'AgentPassword123', mustChange: false });
+    await api.auth.createUser({ username: 'lead1', name: 'Lead One', role: 'supervisor', password: 'LeadPassword123', mustChange: false });
+
+    const anon = await call('/api/auth/openwa-monitor', { base });
+    assert.equal(anon.status, 401);
+
+    const agentCookie = cookieOf(await call('/api/auth/login', { base, method: 'POST', body: { username: 'agent1', password: 'AgentPassword123' } }));
+    const leadCookie = cookieOf(await call('/api/auth/login', { base, method: 'POST', body: { username: 'lead1', password: 'LeadPassword123' } }));
+
+    const r1 = await call('/api/auth/openwa-monitor', { base, cookie: agentCookie });
+    assert.equal(r1.status, 200);
+    assert.equal(r1.json.ok, true);
+    assert.equal(r1.json.pinnedVersion, '0.31.0');
+    assert.equal(r1.json.latestTag, 'v0.33.0');
+    assert.equal(r1.json.releasesBehind, 1);
+    assert.equal(githubCalls, 1);
+
+    // Subsequent call uses cache without hitting GitHub again
+    const r2 = await call('/api/auth/openwa-monitor', { base, cookie: leadCookie });
+    assert.equal(r2.status, 200);
+    assert.equal(r2.json.cached, true);
+    assert.equal(githubCalls, 1);
+
+    // Manual refresh works once, then respects 15s cooldown
+    const r3 = await call('/api/auth/openwa-monitor?refresh=1', { base, cookie: agentCookie });
+    assert.equal(r3.status, 200);
+    assert.equal(r3.json.cached, false);
+    assert.equal(githubCalls, 2);
+
+    clock += 5000;
+    const r4 = await call('/api/auth/openwa-monitor?refresh=1', { base, cookie: agentCookie });
+    assert.equal(r4.status, 200);
+    assert.equal(r4.json.cached, true);
+    assert.equal(githubCalls, 2);
+
+    clock += 15000;
+    const r5 = await call('/api/auth/openwa-monitor?refresh=1', { base, cookie: leadCookie });
+    assert.equal(r5.status, 200);
+    assert.equal(r5.json.cached, false);
+    assert.equal(githubCalls, 3);
+  } finally {
+    srv.closeAllConnections();
+    srv.close();
+    api.close();
+  }
+});

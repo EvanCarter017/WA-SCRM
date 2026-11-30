@@ -244,6 +244,7 @@ function cookieHeader(req, token, maxAgeSeconds, name = COOKIE) {
 const siteCookie = (req, user) => (user?.role === 'agent' && SITE_ID.test(String(user.site || '')) ? cookieHeader(req, user.site, 30 * 24 * 60 * 60, SITE_COOKIE) : cookieHeader(req, '', 0, SITE_COOKIE));
 
 function create({ dir, siteId = 'default', now, workspaces = null }) {
+  const openwaFetch = arguments[0]?.openwaFetch || null;
   if (!SITE_ID.test(siteId)) throw new Error('WA_SCRM_SITE_ID must be lower-case letters, digits and hyphens');
   // The databases hold password hashes and customer data: every file this process creates from now on is private.
   process.umask(0o077);
@@ -264,6 +265,9 @@ function create({ dir, siteId = 'default', now, workspaces = null }) {
   const currentTime = () => (typeof now === 'function' ? now() : Date.now());
   const overviewCache = new Map(); // `${id}:${tzOffset}` -> { at, value }
   const OVERVIEW_CACHE_MS = 3000;
+  const OPENWA_REFRESH_COOLDOWN_MS = 15000;
+  const openwaMonitorInflight = new Map();
+  let openwaLastOkRefreshAt = 0;
   // Read-only sub-site document assembly compatible with split (customers/*, chatArchives/*, messages/*) and legacy keys.
   function readSubsiteDocReadOnly(id, fields = null) {
     const siteFile = path.join(dir, `site-${id}.db`);
@@ -755,16 +759,32 @@ function create({ dir, siteId = 'default', now, workspaces = null }) {
       res.end(bytes);
       return SENT;
     },
-    // Accounts, managed from the supervisor page.
-    'GET /api/auth/openwa-monitor': async (req, url) => {
-      manager(req);
-      const force = url.searchParams.get('refresh') === '1';
-      const result = await checkOpenwaUpstream({
-        cacheFile: path.join(dir, 'openwa-upstream-cache.json'),
-        force,
-        token: process.env.WA_SCRM_GITHUB_TOKEN || process.env.GITHUB_TOKEN || '',
-        openwaImage: process.env.WA_SCRM_OPENWA_IMAGE || readOpenwaManifest().patchedImage,
-      });
+    // OpenWA upstream & patch version tracker (available to all signed-in roles; shared 6h cache + 15s refresh cooldown).
+    'GET /api/auth/openwa-monitor': async req => {
+      signedIn(req);
+      const wantRefresh = new URL(req.url, 'http://localhost').searchParams.get('refresh') === '1';
+      const cacheFile = path.join(dir, 'openwa-upstream-cache.json');
+      const nowMs = currentTime();
+      const force = wantRefresh && (nowMs - openwaLastOkRefreshAt >= OPENWA_REFRESH_COOLDOWN_MS);
+      const key = force ? 'force' : 'cached';
+      let job = openwaMonitorInflight.get(key);
+      if (!job) {
+        job = checkOpenwaUpstream({
+          cacheFile,
+          force,
+          token: process.env.WA_SCRM_GITHUB_TOKEN || process.env.GITHUB_TOKEN || '',
+          openwaImage: process.env.WA_SCRM_OPENWA_IMAGE || readOpenwaManifest().patchedImage,
+          fetchImpl: openwaFetch || globalThis.fetch,
+          now: currentTime,
+        }).then(result => {
+          if (force && result && result.ok) openwaLastOkRefreshAt = currentTime();
+          return result;
+        }).finally(() => {
+          openwaMonitorInflight.delete(key);
+        });
+        openwaMonitorInflight.set(key, job);
+      }
+      const result = await job;
       return { body: result };
     },
     'GET /api/auth/users': req => {
