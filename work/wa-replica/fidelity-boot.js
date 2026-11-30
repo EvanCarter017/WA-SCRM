@@ -134,7 +134,7 @@
   function start(user, site, { version, data }, shared = { version: 0, priceList: null, quickReplies: [], tagGroups: [], personas: [], defaultPersona: '' }, sharedLoaded = true) {
     // What the server holds, as text per key; a save sends what differs from it.
     const synced = new Map(parts(data).map(([key, value]) => [key, JSON.stringify(value)]));
-    for (const [field, empty] of Object.entries({ version: 1, members: [], accounts: [], tagGroups: [], tags: [], customers: [], messages: {}, activities: {}, tasks: [], quickReplies: [] })) data[field] ??= empty;
+    for (const [field, empty] of Object.entries({ version: 1, members: [], accounts: [], tagGroups: [], tags: [], chatGroups: [], customers: [], messages: {}, activities: {}, tasks: [], quickReplies: [] })) data[field] ??= empty;
     const existingMember = data.members.find(member => member.id === user.username);
     const nextInitial = [...String(user.name || '')].at(-1) || '';
     if (existingMember) Object.assign(existingMember, { name: user.name, initial: nextInitial });

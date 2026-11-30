@@ -1605,14 +1605,17 @@
   color: var(--fid-ink);
 }
 
-/* Tags on conversation cards (plan 007) */
+/* Tags on conversation cards (plan 007; inline next to customer name, WhatsApp-style) */
 .conversation-tags {
-  display: flex;
+  display: inline-flex;
   align-items: center;
-  gap: 4px;
+  gap: 3px;
   min-width: 0;
-  margin-top: 6px;
+  flex: 0 0 auto;
   overflow: hidden;
+}
+.conversation-tags.wa-inline-tags {
+  margin-top: 0;
 }
 .conversation-tags .tag {
   display: inline-block;

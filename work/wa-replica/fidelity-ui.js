@@ -7,18 +7,28 @@
     waTab:new URLSearchParams(location.search).get('tab')==='numbers'?'numbers':'chat', chatOpen:false, followMode:'history',
     logFilter:{start:'',end:'',app:'all',field:'customer',query:''} };
   const WA_LIST_COLORS = [
-    ['purple','紫色'], ['rose','玫红'], ['peach','橙色'], ['crimson','红色'],
-    ['indigo','浅紫'], ['brown','棕色'], ['blue','靛蓝'], ['jade','翠绿'],
+    ['crimson','红色'], ['rose','玫红'], ['peach','橙色'], ['jade','翠绿'],
+    ['blue','靛蓝'], ['purple','紫色'], ['indigo','浅紫'], ['brown','棕色'],
   ];
-  const WA_LIST_PRESETS = [
-    { name:'已付款', color:'purple' },
-    { name:'新顾客', color:'rose' },
-    { name:'新订单', color:'peach' },
-    { name:'待付款', color:'crimson' },
-    { name:'跟进', color:'indigo' },
-    { name:'订单已完成', color:'brown' },
-    { name:'潜在客户', color:'blue' },
+  const WA_GROUP_PRESETS = [
+    { name:'已成交 ❤️', color:'crimson' },
+    { name:'老客 ❤️', color:'rose' },
+    { name:'高意向', color:'peach' },
+    { name:'新顾客', color:'blue' },
+    { name:'待付款', color:'purple' },
+    { name:'待发货', color:'jade' },
   ];
+  const WA_TAG_PRESETS = [
+    { name:'重点', color:'crimson' },
+    { name:'待回访', color:'jade' },
+    { name:'未回访', color:'peach' },
+    { name:'已报价', color:'blue' },
+    { name:'催单', color:'purple' },
+    { name:'售后', color:'brown' },
+  ];
+  const myChatGroups = () => (Array.isArray(data.chatGroups) ? data.chatGroups : (data.chatGroups = []));
+  const chatGroup = id => myChatGroups().find(g => g.id === id) || null;
+  const customerGroups = c => (Array.isArray(c?.groups) ? c.groups.map(chatGroup).filter(Boolean) : []);
   const oldFollowupView = renderFollowups;
   const customerMenu = ['customers','chat-records','tags','tag-stats','followups'];
   // Empty while the materials screen is hidden (plan 032): it comes back with real files.
@@ -55,6 +65,7 @@
   }
   function fidSeed() {
     fidMigrateTags();
+    if (!Array.isArray(data.chatGroups)) data.chatGroups = [];
     if (!Array.isArray(data.roleGroups)) data.roleGroups=[
       {id:'lead',name:'主管',enabled:true,view:[...fidPerms],write:[...fidPerms],created:fidDay(-7),builtIn:true},
       {id:'agent',name:'聊手',enabled:true,view:[...fidPerms],write:['会话管理','客户列表','跟进记录'],created:fidDay(-7),builtIn:true},
@@ -151,19 +162,56 @@
       </aside><div>${fidTable('fid-tag-table',columns,rows,ui.tagQuery?'没有匹配的标签':'此分组还没有标签')}${fidPager(list.length,'tags')}</div></div>
     </div></section>`;
   };
+  function fidCreateChatGroup(rawName, rawColor = '') {
+    const name = String(rawName || '').trim().slice(0, 30);
+    if (!name) return { error: '请输入分组名称。' };
+    const groups = myChatGroups();
+    const existing = groups.find(g => g.name.trim().toLowerCase() === name.toLowerCase());
+    if (existing) return { group: existing, reused: true };
+    const validColors = WA_LIST_COLORS.map(([c]) => c);
+    const color = validColors.includes(rawColor) ? rawColor : validColors[groups.length % validColors.length];
+    const created = { id: nextId('cg'), name, color };
+    groups.push(created);
+    return { group: created, reused: false };
+  }
+  function fidDeleteChatGroupById(id) {
+    const g = chatGroup(id);
+    if (!g) return;
+    const beforeGroups = myChatGroups().slice();
+    const removedFrom = [];
+    for (const c of data.customers) {
+      if (Array.isArray(c.groups) && c.groups.includes(id)) {
+        removedFrom.push(c.id);
+        c.groups = c.groups.filter(x => x !== id);
+      }
+    }
+    data.chatGroups = myChatGroups().filter(x => x.id !== id);
+    if (ui.conversationFilter === 'group:' + id) ui.conversationFilter = 'all';
+    persist();
+    render();
+    toast(`已删除分组「${g.name}」。`, () => {
+      data.chatGroups = beforeGroups;
+      for (const cid of removedFrom) {
+        const c = customer(cid);
+        if (c) c.groups = [...new Set([...(Array.isArray(c.groups) ? c.groups : []), id])];
+      }
+      persist();
+      render();
+    });
+  }
   function fidEnsurePersonalTagGroup() {
     const editable = data.tagGroups.find(g => g.scope === 'private' && canEditGroup(g))
       || fidGroupList().find(canEditGroup);
     if (editable) return editable;
     const id = nextId('g');
-    const created = { id, name: '我的列表', scope: 'private', owner: ui.persona };
+    const created = { id, name: '我的标签', scope: 'private', owner: ui.persona };
     data.tagGroups.push(created);
     if (ui.tagGroup === 'all') ui.tagGroup = id;
     return created;
   }
   function fidCreateQuickTag(rawName, rawColor = '') {
     const name = String(rawName || '').trim().slice(0, 30);
-    if (!name) return { error: '请输入列表名称。' };
+    if (!name) return { error: '请输入标签名称。' };
     const existing = myTags().find(t => t.name.trim().toLowerCase() === name.toLowerCase());
     if (existing) return { tag: existing, reused: true };
     const g = fidEnsurePersonalTagGroup();
@@ -240,35 +288,110 @@
   function fidOpenTagFilter() {
     fidOpenTagPicker('按标签筛选客户','fid-tag-filter',fid.customerTags,{submit:'筛选'});
   }
-  function fidOpenWaListDialog(records) {
-    const tags = myTags();
-    const existingNames = new Set(tags.map(t => t.name.trim().toLowerCase()));
+  function fidOpenWaGroupDialog(records) {
+    const groups = myChatGroups();
+    const existingNames = new Set(groups.map(g => g.name.trim().toLowerCase()));
     const single = records.length === 1;
+    const managing = records.length === 0;
     const starAll = records.length > 0 && records.every(c => Boolean(c.star));
     const starSome = records.some(c => Boolean(c.star));
     const starMixed = !single && starSome && !starAll;
-    const existingRows = tags.map(t => {
-      const allHave = records.length > 0 && records.every(c => c.tags.includes(t.id));
-      const someHave = records.some(c => c.tags.includes(t.id));
+    const counts = new Map();
+    for (const c of myCustomers()) for (const gid of (c.groups || [])) counts.set(gid, (counts.get(gid) || 0) + 1);
+    const existingRows = groups.map(g => {
+      const allHave = records.length > 0 && records.every(c => Array.isArray(c.groups) && c.groups.includes(g.id));
+      const someHave = records.some(c => Array.isArray(c.groups) && c.groups.includes(g.id));
       const mixed = !single && someHave && !allHave;
-      return `<label class="wa-list-row" data-wa-list-name="${esc(t.name.toLowerCase())}">
-        <span class="wa-list-dot ${esc(t.color || 'blue')}"></span>
-        <span class="wa-list-label">${esc(t.name)}${t.shared ? ' <em class="fid-shared-badge">团队</em>' : ''}</span>
-        <input type="checkbox" class="wa-list-check" name="tags" value="${esc(t.id)}" ${allHave ? 'checked' : ''} ${mixed ? 'data-mixed="1"' : ''}>
+      const cnt = counts.get(g.id) || 0;
+      if (managing) {
+        return `<div class="wa-list-row is-manage" data-wa-list-name="${esc(g.name.toLowerCase())}">
+          <span class="wa-list-dot ${esc(g.color || 'crimson')}"></span>
+          <span class="wa-list-label"><span class="wa-card-group is-${esc(g.color || 'crimson')}">${esc(g.name)}</span><small class="wa-list-cnt">${cnt} 位客户</small></span>
+          <button type="button" class="icon-button wa-group-del-btn" data-action="waDeleteChatGroup" data-id="${esc(g.id)}" aria-label="删除分组${esc(g.name)}" title="删除分组">${icon('Trash2')}</button>
+        </div>`;
+      }
+      return `<label class="wa-list-row" data-wa-list-name="${esc(g.name.toLowerCase())}">
+        <span class="wa-list-dot ${esc(g.color || 'crimson')}"></span>
+        <span class="wa-list-label"><span class="wa-card-group is-${esc(g.color || 'crimson')}">${esc(g.name)}</span>${cnt ? `<small class="wa-list-cnt">${cnt}</small>` : ''}</span>
+        <input type="checkbox" class="wa-list-check" name="groups" value="${esc(g.id)}" ${allHave ? 'checked' : ''} ${mixed ? 'data-mixed="1"' : ''}>
       </label>`;
     }).join('');
-    const presetRows = WA_LIST_PRESETS.map((p, idx) => existingNames.has(p.name.toLowerCase()) ? '' : `<label class="wa-list-row is-preset" data-wa-list-name="${esc(p.name.toLowerCase())}" data-wa-preset-name="${esc(p.name.toLowerCase())}">
+    const presetRows = WA_GROUP_PRESETS.map((p, idx) => existingNames.has(p.name.toLowerCase()) ? '' : `<label class="wa-list-row is-preset" data-wa-list-name="${esc(p.name.toLowerCase())}" data-wa-preset-name="${esc(p.name.toLowerCase())}">
       <span class="wa-list-dot ${esc(p.color)}"></span>
-      <span class="wa-list-label">${esc(p.name)}</span>
-      <input type="checkbox" class="wa-list-check" name="preset_tags" value="${idx}">
+      <span class="wa-list-label"><span class="wa-card-group is-${esc(p.color)}">${esc(p.name)}</span></span>
+      <input type="checkbox" class="wa-list-check" name="preset_groups" value="${idx}">
     </label>`).filter(Boolean).join('');
-    const subtitle = single ? esc(records[0].name) : records.length > 1 ? `已选 ${records.length} 位客户` : '创建后将出现在会话筛选栏与标签管理中';
+    const subtitle = single ? `${esc(records[0].name)} · 分组显示在会话卡片底部与顶部筛选栏` : records.length > 1 ? `已选 ${records.length} 位客户 · 批量加入分组` : '分组显示在会话筛选栏与客户会话底部（如：已成交 ❤️、老客 ❤️）';
     const starRow = records.length ? `<label class="wa-list-row is-star">
       <span class="wa-list-star-ico">${icon('Star')}</span>
       <span class="wa-list-label">特别关注</span>
       <input type="checkbox" class="wa-list-check" name="wa_star" value="1" ${starAll ? 'checked' : ''} ${starMixed ? 'data-mixed="1"' : ''}>
     </label>` : '';
-    const searchBar = tags.length > 8 ? `<div class="wa-list-search-wrap"><input class="fid-input wa-list-search" id="wa-list-search" aria-label="搜索列表" placeholder="搜索列表或标签"></div>` : '';
+    const searchBar = groups.length > 8 ? `<div class="wa-list-search-wrap"><input class="fid-input wa-list-search" id="wa-list-search" aria-label="搜索分组" placeholder="搜索分组"></div>` : '';
+    const newColorDefault = WA_LIST_COLORS[groups.length % WA_LIST_COLORS.length][0];
+    const body = `<form id="fid-group-assign-form" class="wa-list-form" novalidate>
+      <input type="hidden" name="ids" value="${esc(records.map(c => c.id).join(','))}">
+      <div class="wa-list-sub">${subtitle}</div>
+      <div class="modal-body wa-list-body">
+        ${searchBar}
+        <button type="button" class="wa-list-new-btn" id="wa-new-group-toggle" data-action="waToggleNewGroup">
+          <span class="wa-list-plus-circle">${icon('Plus')}</span>
+          <span>新建分组</span>
+        </button>
+        <div class="wa-list-creator" id="wa-group-creator" hidden>
+          <div class="wa-list-creator-row">
+            <input class="fid-input" id="wa-new-group-name" maxlength="30" placeholder="输入分组名称，如：已成交 ❤️、老客" aria-label="新分组名称">
+            <button type="button" class="wa-list-create-btn" data-action="waCreateQuickGroup">创建</button>
+          </div>
+          ${fidColorDotsHTML('new_group_color', newColorDefault)}
+          <div class="wa-list-creator-err" id="wa-group-creator-err" role="alert"></div>
+        </div>
+        <div class="wa-list-scroll">
+          ${starRow}
+          <div class="wa-list-section" id="wa-group-existing">${existingRows || (managing ? '<div class="wa-list-pop-empty">还没有自定义分组，可直接在上方创建或勾选下方推荐分组</div>' : '')}</div>
+          ${presetRows ? `<div class="wa-list-group-title" id="wa-group-preset-title">推荐分组（勾选即可创建）</div><div class="wa-list-section" id="wa-group-presets">${presetRows}</div>` : ''}
+        </div>
+        <div id="form-error" class="form-error" role="alert"></div>
+      </div>
+      <div class="modal-footer wa-list-footer">
+        ${records.length ? `<button type="button" class="wa-list-manage-link wa-link-btn" data-action="waOpenManageGroups">${icon('Settings2')}管理分组</button>` : `<span class="wa-list-manage-link">共 ${groups.length} 个分组</span>`}
+        <div class="wa-list-footer-actions">
+          <button type="button" class="wa-list-cancel" data-action="close">取消</button>
+          <button type="submit" class="wa-list-done">${records.length ? '完成' : '保存'}</button>
+        </div>
+      </div>
+    </form>`;
+    fidDialog(records.length ? '设置分组' : '管理 / 新建分组', body);
+    const dlg = $('#dialog');
+    dlg.classList.add('wa-list-dialog');
+    for (const box of dlg.querySelectorAll('input[data-mixed="1"]')) box.indeterminate = true;
+    paintIcons(dlg);
+    if (managing) {
+      const box = $('#wa-group-creator');
+      if (box) { box.hidden = false; $('#wa-new-group-name')?.focus(); }
+    }
+  }
+  function fidOpenWaTagDialog(records) {
+    const tags = myTags();
+    const existingNames = new Set(tags.map(t => t.name.trim().toLowerCase()));
+    const single = records.length === 1;
+    const existingRows = tags.map(t => {
+      const allHave = records.length > 0 && records.every(c => c.tags.includes(t.id));
+      const someHave = records.some(c => c.tags.includes(t.id));
+      const mixed = !single && someHave && !allHave;
+      return `<label class="wa-list-row" data-wa-list-name="${esc(t.name.toLowerCase())}">
+        <span class="wa-card-tag is-${esc(t.color || 'blue')}">${esc(t.name)}</span>
+        <span class="wa-list-label">${t.shared ? '<em class="fid-shared-badge">团队</em>' : ''}</span>
+        <input type="checkbox" class="wa-list-check" name="tags" value="${esc(t.id)}" ${allHave ? 'checked' : ''} ${mixed ? 'data-mixed="1"' : ''}>
+      </label>`;
+    }).join('');
+    const presetRows = WA_TAG_PRESETS.map((p, idx) => existingNames.has(p.name.toLowerCase()) ? '' : `<label class="wa-list-row is-preset" data-wa-list-name="${esc(p.name.toLowerCase())}" data-wa-preset-name="${esc(p.name.toLowerCase())}">
+      <span class="wa-card-tag is-${esc(p.color)}">${esc(p.name)}</span>
+      <span class="wa-list-label"></span>
+      <input type="checkbox" class="wa-list-check" name="preset_tags" value="${idx}">
+    </label>`).filter(Boolean).join('');
+    const subtitle = single ? `${esc(records[0].name)} · 标签将高亮显示在会话名称右侧` : records.length > 1 ? `已选 ${records.length} 位客户 · 批量打标签` : '标签显示在客户名称右侧，并同步到「标签管理」与「标签统计」';
+    const searchBar = tags.length > 8 ? `<div class="wa-list-search-wrap"><input class="fid-input wa-list-search" id="wa-list-search" aria-label="搜索标签" placeholder="搜索标签"></div>` : '';
     const newColorDefault = WA_LIST_COLORS[tags.length % WA_LIST_COLORS.length][0];
     const body = `<form id="fid-tag-assign-form" class="wa-list-form" novalidate>
       <input type="hidden" name="ids" value="${esc(records.map(c => c.id).join(','))}">
@@ -277,32 +400,31 @@
         ${searchBar}
         <button type="button" class="wa-list-new-btn" id="wa-new-list-toggle" data-action="waToggleNewList">
           <span class="wa-list-plus-circle">${icon('Plus')}</span>
-          <span>新列表</span>
+          <span>新建标签</span>
         </button>
         <div class="wa-list-creator" id="wa-list-creator" hidden>
           <div class="wa-list-creator-row">
-            <input class="fid-input" id="wa-new-list-name" maxlength="30" placeholder="输入列表名称，如：VIP 复购、待发货" aria-label="新列表名称">
+            <input class="fid-input" id="wa-new-list-name" maxlength="30" placeholder="输入标签名称，如：未回访、待回访、重点" aria-label="新标签名称">
             <button type="button" class="wa-list-create-btn" data-action="waCreateQuickList">创建</button>
           </div>
           ${fidColorDotsHTML('new_list_color', newColorDefault)}
           <div class="wa-list-creator-err" id="wa-list-creator-err" role="alert"></div>
         </div>
         <div class="wa-list-scroll">
-          ${starRow}
           <div class="wa-list-section" id="wa-list-existing">${existingRows}</div>
-          ${presetRows ? `<div class="wa-list-group-title" id="wa-list-preset-title">推荐</div><div class="wa-list-section" id="wa-list-presets">${presetRows}</div>` : ''}
+          ${presetRows ? `<div class="wa-list-group-title" id="wa-list-preset-title">推荐标签（勾选即可创建）</div><div class="wa-list-section" id="wa-list-presets">${presetRows}</div>` : ''}
         </div>
         <div id="form-error" class="form-error" role="alert"></div>
       </div>
       <div class="modal-footer wa-list-footer">
-        <a class="wa-list-manage-link" href="#tags" data-nav="tags">${icon('Settings2')}管理标签</a>
+        <a class="wa-list-manage-link" href="#tags" data-nav="tags">${icon('Settings2')}管理全部标签</a>
         <div class="wa-list-footer-actions">
           <button type="button" class="wa-list-cancel" data-action="close">取消</button>
           <button type="submit" class="wa-list-done">${records.length ? '完成' : '保存'}</button>
         </div>
       </div>
     </form>`;
-    fidDialog(records.length ? '选择列表' : '管理 / 新建列表', body);
+    fidDialog(records.length ? '设置标签' : '新建标签', body);
     const dlg = $('#dialog');
     dlg.classList.add('wa-list-dialog');
     for (const box of dlg.querySelectorAll('input[data-mixed="1"]')) box.indeterminate = true;
@@ -314,7 +436,7 @@
   }
   openTagAssign = function(ids) {
     const records=ids.map(customer).filter(c=>c&&myCustomers().includes(c));if(!records.length)return toast('请先选择客户。');
-    fidOpenWaListDialog(records);
+    fidOpenWaTagDialog(records);
   };
 
   function fidViewCustomerTags(id) {
@@ -542,12 +664,67 @@
     fidWaTab:id=>navigate(id==='numbers'?'numbers':'inbox'),
     fidChatFilters:()=>{
       const builtIn = Object.entries(fidConversationFilters).map(([id,label])=>fidButton(label,'fidChatFilter','',ui.conversationFilter===id?'blue':'',`${fidActionID(id)} aria-pressed="${ui.conversationFilter===id}"`)).join('');
+      const groupButtons = myChatGroups().map(g=>`<button type="button" class="fid-btn ${ui.conversationFilter==='group:'+g.id?'blue':''}" data-action="fidChatFilter" data-id="group:${esc(g.id)}" aria-pressed="${ui.conversationFilter==='group:'+g.id}"><span class="wa-list-dot ${esc(g.color||'crimson')}"></span>${esc(g.name)}</button>`).join('');
       const tagButtons = myTags().map(t=>`<button type="button" class="fid-btn ${ui.conversationFilter==='tag:'+t.id?'blue':''}" data-action="fidChatFilter" data-id="tag:${esc(t.id)}" aria-pressed="${ui.conversationFilter==='tag:'+t.id}"><span class="wa-list-dot ${esc(t.color||'blue')}"></span>${esc(t.name)}</button>`).join('');
-      fidDialog('会话筛选',`<div class="modal-body"><div class="fid-conversation-filters">${builtIn}</div>${tagButtons?`<div class="wa-list-group-title" style="margin-top:12px">我的列表 / 标签</div><div class="fid-conversation-filters">${tagButtons}</div>`:''}</div>`);
+      fidDialog('会话筛选',`<div class="modal-body"><div class="fid-conversation-filters">${builtIn}</div>${groupButtons?`<div class="wa-list-group-title" style="margin-top:12px">客户分组</div><div class="fid-conversation-filters">${groupButtons}</div>`:''}${tagButtons?`<div class="wa-list-group-title" style="margin-top:12px">客户标签</div><div class="fid-conversation-filters">${tagButtons}</div>`:''}</div>`);
     },
     fidChatFilter:id=>{ui.conversationFilter=id;close();render();},
     fidClearChatFilter:()=>{ui.conversationFilter='all';render();$('#conversation-search')?.focus({preventScroll:true});},
-    waOpenCreateList:()=>fidOpenWaListDialog([]),
+    waAssignGroups:id=>{
+      const c = customer(id);
+      if (!c || !myCustomers().includes(c)) return toast('请先选择客户。');
+      fidOpenWaGroupDialog([c]);
+    },
+    waOpenManageGroups:()=>fidOpenWaGroupDialog([]),
+    waOpenCreateList:()=>fidOpenWaGroupDialog([]),
+    waOpenCreateTag:()=>fidOpenWaTagDialog([]),
+    waToggleNewGroup:()=>{
+      const box = $('#wa-group-creator');
+      if (!box) return;
+      box.hidden = !box.hidden;
+      if (!box.hidden) $('#wa-new-group-name')?.focus();
+    },
+    waCreateQuickGroup:()=>{
+      const form = $('#fid-group-assign-form'), input = $('#wa-new-group-name'), errEl = $('#wa-group-creator-err');
+      if (!form || !input) return;
+      const color = form.querySelector('input[name="new_group_color"]:checked')?.value || 'crimson';
+      const result = fidCreateChatGroup(input.value, color);
+      if (result.error) { if (errEl) errEl.textContent = result.error; input.focus(); return; }
+      if (errEl) errEl.textContent = '';
+      const g = result.group;
+      const managing = !form.querySelector('input[name="ids"]')?.value;
+      const list = $('#wa-group-existing');
+      if (list) {
+        list.querySelector('.wa-list-pop-empty')?.remove();
+        const prev = list.querySelector(`input[name="groups"][value="${CSS.escape(g.id)}"]`);
+        if (prev) {
+          prev.indeterminate = false;
+          prev.checked = true;
+          prev.dataset.touched = '1';
+        } else if (!list.querySelector(`[data-wa-list-name="${CSS.escape(g.name.toLowerCase())}"]`)) {
+          const row = document.createElement(managing ? 'div' : 'label');
+          row.className = managing ? 'wa-list-row is-manage' : 'wa-list-row';
+          row.dataset.waListName = g.name.toLowerCase();
+          row.innerHTML = managing
+            ? `<span class="wa-list-dot ${esc(g.color || 'crimson')}"></span><span class="wa-list-label"><span class="wa-card-group is-${esc(g.color || 'crimson')}">${esc(g.name)}</span><small class="wa-list-cnt">0 位客户</small></span><button type="button" class="icon-button wa-group-del-btn" data-action="waDeleteChatGroup" data-id="${esc(g.id)}" aria-label="删除分组${esc(g.name)}" title="删除分组">${icon('Trash2')}</button>`
+            : `<span class="wa-list-dot ${esc(g.color || 'crimson')}"></span><span class="wa-list-label"><span class="wa-card-group is-${esc(g.color || 'crimson')}">${esc(g.name)}</span></span><input type="checkbox" class="wa-list-check" name="groups" value="${esc(g.id)}" checked data-touched="1">`;
+          list.prepend(row);
+          paintIcons(row);
+        }
+      }
+      const dupPreset = form.querySelector(`[data-wa-preset-name="${CSS.escape(g.name.toLowerCase())}"]`);
+      if (dupPreset) dupPreset.remove();
+      const presetsBox = $('#wa-group-presets');
+      if (presetsBox && !presetsBox.children.length) { $('#wa-group-preset-title')?.remove(); presetsBox.remove(); }
+      input.value = '';
+      persist();
+      render();
+      toast(result.reused ? `已选中已有分组「${g.name}」。` : `已新建分组「${g.name}」。`);
+    },
+    waDeleteChatGroup:id=>{
+      fidDeleteChatGroupById(id);
+      if ($('#dialog').open && $('#fid-group-assign-form')) fidOpenWaGroupDialog([]);
+    },
     waToggleNewList:()=>{
       const box = $('#wa-list-creator');
       if (!box) return;
@@ -557,7 +734,7 @@
     waCreateQuickList:()=>{
       const form = $('#fid-tag-assign-form'), input = $('#wa-new-list-name'), errEl = $('#wa-list-creator-err');
       if (!form || !input) return;
-      const color = form.querySelector('input[name="new_list_color"]:checked')?.value || 'purple';
+      const color = form.querySelector('input[name="new_list_color"]:checked')?.value || 'crimson';
       const result = fidCreateQuickTag(input.value, color);
       if (result.error) { if (errEl) errEl.textContent = result.error; input.focus(); return; }
       if (errEl) errEl.textContent = '';
@@ -573,7 +750,7 @@
           const row = document.createElement('label');
           row.className = 'wa-list-row';
           row.dataset.waListName = t.name.toLowerCase();
-          row.innerHTML = `<span class="wa-list-dot ${esc(t.color || 'blue')}"></span><span class="wa-list-label">${esc(t.name)}</span><input type="checkbox" class="wa-list-check" name="tags" value="${esc(t.id)}" checked data-touched="1">`;
+          row.innerHTML = `<span class="wa-card-tag is-${esc(t.color || 'blue')}">${esc(t.name)}</span><span class="wa-list-label"></span><input type="checkbox" class="wa-list-check" name="tags" value="${esc(t.id)}" checked data-touched="1">`;
           list.prepend(row);
         }
       }
@@ -584,7 +761,7 @@
       input.value = '';
       persist();
       render();
-      toast(result.reused ? `已勾选已有列表「${t.name}」。` : `已新建列表「${t.name}」。`);
+      toast(result.reused ? `已勾选已有标签「${t.name}」。` : `已新建标签「${t.name}」。`);
     },
     fidRoleAdd:()=>fidRoleEdit(),fidRoleEdit,
     fidRoleDetails:id=>{if(!manager())return;const g=fidRole(id);if(g)fidDialog('权限详情 · '+g.name,'<div class="modal-body">'+fidPermissionTree(g,true)+'</div>',fidButton('关闭','close'));},
@@ -626,10 +803,11 @@
   document.addEventListener('keydown',e=>{
     if(e.key==='Enter'&&e.target.id==='replica-tag-search'){e.preventDefault();fidActions.queryTags();}
     if(e.key==='Enter'&&e.target.id==='wa-new-list-name'){e.preventDefault();fidActions.waCreateQuickList();}
+    if(e.key==='Enter'&&e.target.id==='wa-new-group-name'){e.preventDefault();fidActions.waCreateQuickGroup();}
   });
   document.addEventListener('change',e=>{
     const t=e.target;
-    if(t.matches?.('#fid-tag-assign-form .wa-list-check')){t.dataset.touched='1';}
+    if(t.matches?.('#fid-tag-assign-form .wa-list-check, #fid-group-assign-form .wa-list-check')){t.dataset.touched='1';}
     if(t.id==='account-filter'){fid.chatOpen=false;ui.mobileChat=false;fid.waSelectMode=false;fid.waChecked.clear();}
     if(t.id==='fid-role-state'){fid.roleState=t.value;render();return;}
     if(t.dataset.fidPerm!==undefined){const matching=[...t.form.querySelectorAll('[data-fid-perm]')].find(x=>x!==t&&x.dataset.fidPerm===t.dataset.fidPerm);if(matching){if(t.name==='write'&&t.checked)matching.checked=true;if(t.name==='view'&&!t.checked)matching.checked=false;}}
@@ -662,31 +840,31 @@
       ui.tagQuery='';fid.tagChecked.clear();persist();close();render();toast('分组已保存。');
     },
     'fid-tag-filter-form':f=>{fid.customerTags=f.getAll('tags').map(String).filter(id=>myTags().some(t=>t.id===id));ui.customerTag='all';ui.selected.clear();ui.pages.customers=0;close();render();},
-    'fid-tag-assign-form':(f,v)=>{
-      const form = $('#fid-tag-assign-form');
-      const pendingNew = $('#wa-new-list-name')?.value?.trim();
-      const createdPresetIds = [];
+    'fid-group-assign-form':(f,v)=>{
+      const form = $('#fid-group-assign-form');
+      const pendingNew = $('#wa-new-group-name')?.value?.trim();
+      const createdIds = [];
       if (pendingNew) {
-        const color = form?.querySelector('input[name="new_list_color"]:checked')?.value || 'purple';
-        const res = fidCreateQuickTag(pendingNew, color);
-        if (!res.error && res.tag) createdPresetIds.push(res.tag.id);
+        const color = form?.querySelector('input[name="new_group_color"]:checked')?.value || 'crimson';
+        const res = fidCreateChatGroup(pendingNew, color);
+        if (!res.error && res.group) createdIds.push(res.group.id);
       }
-      for (const idxStr of f.getAll('preset_tags')) {
-        const preset = WA_LIST_PRESETS[Number(idxStr)];
+      for (const idxStr of f.getAll('preset_groups')) {
+        const preset = WA_GROUP_PRESETS[Number(idxStr)];
         if (!preset) continue;
-        const res = fidCreateQuickTag(preset.name, preset.color);
-        if (!res.error && res.tag) createdPresetIds.push(res.tag.id);
+        const res = fidCreateChatGroup(preset.name, preset.color);
+        if (!res.error && res.group) createdIds.push(res.group.id);
       }
       const rawIds = v('ids');
       const ids = rawIds ? rawIds.split(',').filter(Boolean) : [];
       if (!ids.length) {
         persist();close();render();
-        toast(createdPresetIds.length ? `已添加 ${createdPresetIds.length} 个列表。` : '列表设置已保存。');
+        toast(createdIds.length ? `已添加 ${createdIds.length} 个分组。` : '分组设置已保存。');
         return;
       }
-      const allowed = new Set(myTags().map(t => t.id));
-      const boxes = [...(form?.querySelectorAll('input[name="tags"]') || [])];
-      const addIds = new Set(createdPresetIds.filter(id => allowed.has(id)));
+      const allowed = new Set(myChatGroups().map(g => g.id));
+      const boxes = [...(form?.querySelectorAll('input[name="groups"]') || [])];
+      const addIds = new Set(createdIds.filter(id => allowed.has(id)));
       const removeIds = new Set();
       for (const box of boxes) {
         if (!allowed.has(box.value) || box.indeterminate) continue;
@@ -700,16 +878,63 @@
       for (const id of ids) {
         const c = customer(id);
         if (!c || !myCustomers().includes(c)) continue;
-        const next = c.tags.filter(t => !removeIds.has(t));
-        for (const t of addIds) if (!next.includes(t)) next.push(t);
-        c.tags = next;
+        const prev = Array.isArray(c.groups) ? c.groups : [];
+        const next = prev.filter(gid => allowed.has(gid) && !removeIds.has(gid));
+        for (const gid of addIds) if (!next.includes(gid)) next.push(gid);
+        if (next.length) c.groups = next;
+        else delete c.groups;
         if (updateStar) c.star = starVal;
-        addActivity(c.id, '更新客户列表/标签');
+        addActivity(c.id, '更新客户分组');
         updated += 1;
       }
       if (fid.waSelectMode) { fid.waSelectMode = false; fid.waChecked.clear(); }
       persist();close();render();
-      toast(updated > 1 ? `已更新 ${updated} 位客户的列表。` : '客户列表已更新。');
+      toast(updated > 1 ? `已更新 ${updated} 位客户的分组。` : '客户分组已更新。');
+    },
+    'fid-tag-assign-form':(f,v)=>{
+      const form = $('#fid-tag-assign-form');
+      const pendingNew = $('#wa-new-list-name')?.value?.trim();
+      const createdPresetIds = [];
+      if (pendingNew) {
+        const color = form?.querySelector('input[name="new_list_color"]:checked')?.value || 'crimson';
+        const res = fidCreateQuickTag(pendingNew, color);
+        if (!res.error && res.tag) createdPresetIds.push(res.tag.id);
+      }
+      for (const idxStr of f.getAll('preset_tags')) {
+        const preset = WA_TAG_PRESETS[Number(idxStr)];
+        if (!preset) continue;
+        const res = fidCreateQuickTag(preset.name, preset.color);
+        if (!res.error && res.tag) createdPresetIds.push(res.tag.id);
+      }
+      const rawIds = v('ids');
+      const ids = rawIds ? rawIds.split(',').filter(Boolean) : [];
+      if (!ids.length) {
+        persist();close();render();
+        toast(createdPresetIds.length ? `已添加 ${createdPresetIds.length} 个标签。` : '标签设置已保存。');
+        return;
+      }
+      const allowed = new Set(myTags().map(t => t.id));
+      const boxes = [...(form?.querySelectorAll('input[name="tags"]') || [])];
+      const addIds = new Set(createdPresetIds.filter(id => allowed.has(id)));
+      const removeIds = new Set();
+      for (const box of boxes) {
+        if (!allowed.has(box.value) || box.indeterminate) continue;
+        if (box.checked) addIds.add(box.value);
+        else removeIds.add(box.value);
+      }
+      let updated = 0;
+      for (const id of ids) {
+        const c = customer(id);
+        if (!c || !myCustomers().includes(c)) continue;
+        const next = c.tags.filter(t => !removeIds.has(t));
+        for (const t of addIds) if (!next.includes(t)) next.push(t);
+        c.tags = next;
+        addActivity(c.id, '更新客户标签');
+        updated += 1;
+      }
+      if (fid.waSelectMode) { fid.waSelectMode = false; fid.waChecked.clear(); }
+      persist();close();render();
+      toast(updated > 1 ? `已更新 ${updated} 位客户的标签。` : '客户标签已更新。');
     },
     'fid-customer-search-form':fidApplyCustomerSearch,
     'fid-account-search-form':()=>{Object.assign(fid,{accountField:$('#fid-account-field').value,accountChannel:$('#fid-account-channel').value});ui.accountQuery=$('#account-query').value;ui.accountStatus=$('#account-state').value;fid.accountChecked.clear();ui.pages.accounts=0;render();},

@@ -836,15 +836,24 @@
   // ============================================================================
   // Page: #inbox (WhatsApp 在线聊天与跟进闭环联动)
   // ============================================================================
-  // Tags on a conversation card: the first three the viewer may see, then a count of the rest.
-  // The row never wraps; the full list is in its tooltip. A customer without tags gets no row.
+  // Tags on a conversation card: compact vivid inline pills right beside the customer name (WhatsApp-style).
+  // The row never wraps; the full list is in its tooltip. A customer without tags gets no pills.
   const LC_CARD_TAGS = 3;
   function lcConversationTags(c) {
     const visible = new Set(myTags().map(t => t.id));
-    const names = c.tags.filter(id => visible.has(id)).map(id => tag(id).name);
-    if (!names.length) return '';
-    const more = names.length - LC_CARD_TAGS;
-    return `<span class="conversation-tags" title="${esc('标签：' + names.join('、'))}">${tagsHTML(c, LC_CARD_TAGS)}${more > 0 ? `<span class="conversation-tags-more">+${more}</span>` : ''}</span>`;
+    const list = (c.tags || []).filter(id => visible.has(id)).map(id => tag(id)).filter(Boolean);
+    if (!list.length) return '';
+    const more = list.length - LC_CARD_TAGS;
+    const pills = list.slice(0, LC_CARD_TAGS).map(t => `<span class="wa-card-tag is-${esc(t.color || 'blue')}">${esc(t.name)}</span>`).join('');
+    return `<span class="conversation-tags wa-inline-tags" title="${esc('标签：' + list.map(t => t.name).join('、'))}">${pills}${more > 0 ? `<span class="conversation-tags-more">+${more}</span>` : ''}</span>`;
+  }
+  const LC_CARD_GROUPS = 2;
+  function lcConversationGroups(c) {
+    const list = typeof customerGroups === 'function' ? customerGroups(c) : [];
+    if (!list.length) return '';
+    const more = list.length - LC_CARD_GROUPS;
+    const chips = list.slice(0, LC_CARD_GROUPS).map(g => `<span class="wa-card-group is-${esc(g.color || 'crimson')}">${esc(g.name)}</span>`).join('');
+    return `<span class="wa-card-groups" title="${esc('分组：' + list.map(g => g.name).join('、'))}">${chips}${more > 0 ? `<span class="wa-card-group-more">+${more}</span>` : ''}</span>`;
   }
 
   // A green dot in every row of the list read as "this customer is online", which WhatsApp does not tell this
@@ -921,12 +930,16 @@
         ${checkEl}
         ${avatar(c)}
         <span class="conversation-main">
-          <span class="conversation-line"><strong>${esc(c.name)}${lcTier(c) ? ' ' + lcTierBadge(c) : ''}${c.star ? `<span class="conversation-star" title="特别关注">${icon('Star')}</span>` : ''}</strong><time>${esc(openwaLastLabel(c))}</time>${c.pinned ? `<span class="conversation-pin" title="已置顶">${icon('Pin')}</span>` : ''}</span>
+          <span class="conversation-line">
+            <span class="conversation-title-wrap"><strong class="conversation-name">${esc(c.name)}</strong>${lcTier(c) ? lcTierBadge(c) : ''}${c.star ? `<span class="conversation-star" title="特别关注">${icon('Star')}</span>` : ''}${lcConversationTags(c)}</span>
+            <span class="conversation-time-wrap"><time>${esc(openwaLastLabel(c))}</time>${c.pinned ? `<span class="conversation-pin" title="已置顶">${icon('Pin')}</span>` : ''}</span>
+          </span>
           <span class="conversation-preview"><span>${esc(c.preview)}</span>${c.unread ? `<span class="unread">${c.unread}</span>` : ''}</span>
           <span class="conversation-account">
-            <span>${lcNumberDot(a)}${esc(ui.account === 'all' ? a?.name : aiLanguageLabel(c))}</span>${lcWaitBadgeHTML(c)}
+            ${lcConversationGroups(c)}
+            <span>${lcNumberDot(a)}${esc(ui.account === 'all' ? a?.name : aiLanguageLabel(c))}</span>
+            ${lcWaitBadgeHTML(c)}
           </span>
-          ${lcConversationTags(c)}
         </span>
       </button>`;
     }).join('') || empty('没有匹配会话', '切换筛选，或清空搜索后再试。');
@@ -936,7 +949,18 @@
   const lcFilteredConversations = filteredConversations;
   filteredConversations = function() {
     let list;
-    if (ui.conversationFilter.startsWith('tag:')) {
+    if (ui.conversationFilter.startsWith('group:')) {
+      const groupId = ui.conversationFilter.slice(6);
+      const prev = ui.conversationFilter;
+      ui.conversationFilter = 'all';
+      const base = lcFilteredConversations();
+      if (typeof myChatGroups === 'function' && myChatGroups().some(g => g.id === groupId)) {
+        ui.conversationFilter = prev;
+        list = base.filter(c => Array.isArray(c.groups) && c.groups.includes(groupId));
+      } else {
+        list = base;
+      }
+    } else if (ui.conversationFilter.startsWith('tag:')) {
       const tagId = ui.conversationFilter.slice(4);
       const prev = ui.conversationFilter;
       ui.conversationFilter = 'all';
@@ -963,7 +987,8 @@
     menu.className = 'chat-menu';
     menu.setAttribute('role', 'menu');
     menu.setAttribute('aria-label', `${c.name}的会话`);
-    menu.innerHTML = `<button type="button" class="chat-menu-item" role="menuitem" data-list-chat="${esc(c.id)}">${icon('Tags')}添加到列表</button>`
+    menu.innerHTML = `<button type="button" class="chat-menu-item" role="menuitem" data-group-chat="${esc(c.id)}">${icon('Layers')}设置分组</button>`
+      + `<button type="button" class="chat-menu-item" role="menuitem" data-tag-chat="${esc(c.id)}">${icon('Tag')}设置标签</button>`
       + `<button type="button" class="chat-menu-item" role="menuitem" data-pin-chat="${esc(c.id)}">${icon(c.pinned ? 'PinOff' : 'Pin')}${c.pinned ? '取消置顶' : '置顶'}</button>`
       + `<button type="button" class="chat-menu-item" role="menuitem" data-select-chat="${esc(c.id)}">${icon('CheckCircle2')}多选会话</button>`
       + (lcAwaitingReply(c) || lcIsRecontact(c) ? `<button type="button" class="chat-menu-item" role="menuitem" data-ack-chat="${esc(c.id)}">${icon('Check')}标为无需回复</button>` : '');
@@ -1022,8 +1047,10 @@
     lcChatMenuOpen(c, event.clientX || event.clientY ? event.clientX : place.left + 24, event.clientX || event.clientY ? event.clientY : place.top + place.height / 2);
   });
   document.addEventListener('click', event => {
-    const listItem = event.target.closest?.('[data-list-chat]');
-    if (listItem) { const id = listItem.dataset.listChat; lcChatMenuClose(); openTagAssign([id]); return; }
+    const groupItem = event.target.closest?.('[data-group-chat]');
+    if (groupItem) { const id = groupItem.dataset.groupChat; lcChatMenuClose(); fidActions.waAssignGroups?.(id); return; }
+    const tagItem = event.target.closest?.('[data-tag-chat]');
+    if (tagItem) { const id = tagItem.dataset.tagChat; lcChatMenuClose(); openTagAssign([id]); return; }
     const selectItem = event.target.closest?.('[data-select-chat]');
     if (selectItem) { const id = selectItem.dataset.selectChat; lcChatMenuClose(); fid.waSelectMode = true; fid.waChecked.add(id); render(); return; }
     const item = event.target.closest?.('[data-pin-chat]');

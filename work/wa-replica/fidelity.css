@@ -239,7 +239,11 @@
 .fid-wa-tabs { display:inline-flex; flex-shrink:0; border:1px solid var(--fid-frame); background:var(--color-surface); padding:3px; gap:2px; border-radius:10px; }
 .fid-wa-tabs .fid-btn { min-width:107px; height:36px; border:0; border-radius:8px; font-size:14px; }
 .fid-wa-tabs .fid-btn.gradient { box-shadow:0 2px 5px color-mix(in srgb,var(--fid-royal) 30%,transparent); }
-.fidelity .fid-wa .inbox-layout { height:calc(100dvh - 92px); min-height:400px; grid-template-columns:300px minmax(0,1fr) 52px; background:var(--color-surface); border-radius:15px; border:1px solid var(--fid-frame); overflow:hidden; }
+.fidelity .fid-wa .inbox-layout { height:calc(100dvh - 92px); min-height:400px; grid-template-columns:clamp(300px,var(--wa-list-w,412px),540px) minmax(0,1fr) 52px; background:var(--color-surface); border-radius:15px; border:1px solid var(--fid-frame); overflow:hidden; }
+.fidelity .fid-wa .conversation-pane { position:relative; }
+.wa-pane-resizer { position:absolute; top:0; right:-3px; bottom:0; width:6px; cursor:col-resize; z-index:8; transition:background .14s ease; }
+.wa-pane-resizer::after { content:''; position:absolute; top:0; bottom:0; left:2px; width:2px; background:transparent; transition:background .14s ease; }
+.wa-pane-resizer:hover::after, .wa-pane-resizer.is-dragging::after { background:var(--fid-royal); }
 .fidelity .fid-wa .conversation-top { padding:12px; border-bottom:1px solid var(--fid-frame); }
 .fid-wa-active-filter { display:flex; align-items:center; justify-content:space-between; gap:6px; border-radius:7px; padding:2px 4px 2px 9px; background:var(--color-accent-soft); color:var(--fid-royal); font-size:12px; }
 .fid-wa-active-filter .icon-button { width:26px; height:26px; color:inherit; }
@@ -254,6 +258,7 @@
 .fid-wa-filter-chip b { font-weight:650; font-size:10px; min-width:15px; height:15px; padding:0 4px; border-radius:999px; display:inline-flex; align-items:center; justify-content:center; background:rgba(17,27,33,.08); color:#4b5563; }
 .fid-wa-filter-chip.active b { background:rgba(0,128,105,.16); color:#006c58; }
 .fid-wa-filter-chip .wa-filter-name { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.fid-wa-filter-chip.is-tag-filter .icon { width:12px; height:12px; flex:none; opacity:.82; }
 .fid-wa-filter-chip.fid-wa-filter-more { width:27px; padding:0; justify-content:center; gap:2px; }
 .fid-wa-filter-chip.fid-wa-filter-more.has-more { width:auto; padding:0 8px; }
 .fid-wa-filter-chip.fid-wa-filter-more small { font-size:11px; font-weight:600; }
@@ -428,7 +433,8 @@
   .fidelity #dialog.fid-dialog::backdrop { clip-path:inset(107px 0 0 160px); }
   .fidelity:has(#view .inbox-page) #dialog.fid-dialog::backdrop { clip-path:inset(56px 0 0 160px); }
   .fidelity .brand-name strong { font-size:15px; }
-  .fidelity .fid-wa .inbox-layout { grid-template-columns:230px minmax(0,1fr) 48px; }
+  .fidelity .fid-wa .inbox-layout { grid-template-columns:290px minmax(0,1fr) 48px; }
+  .wa-pane-resizer { display:none; }
 }
 @media(max-width:760px) {
   .fidelity,.fidelity:has(.nav-collapsed) { --fid-sidebar:0px; }
@@ -1167,10 +1173,61 @@ button.msg-react-detail-row:hover { background:var(--color-surface-alt); }
 .wa-list-dot.gold { background:#eab308; }
 .wa-list-dot.slate { background:#64748b; }
 
-/* Chat header "添加到列表 ▾" pill button */
-.wa-head-list-btn { display:inline-flex; align-items:center; gap:5px; height:32px; padding:0 11px; border:1px solid #d9dee6; border-radius:999px; background:#ffffff; color:#1f2937; font:inherit; font-size:12px; font-weight:500; white-space:nowrap; cursor:pointer; transition:background .14s ease, border-color .14s ease, color .14s ease; }
-.wa-head-list-btn:hover { background:#f2fbf5; border-color:#a8e2be; color:#008069; }
-.wa-head-list-btn .icon { width:14px; height:14px; flex:none; }
+/* Chat header "分组 ▾" and "标签 ▾" pill buttons (WhatsApp-style) */
+.wa-head-group-btn, .wa-head-tag-btn { display:inline-flex; align-items:center; gap:5px; height:32px; padding:0 11px; border:1px solid #d9dee6; border-radius:999px; background:#ffffff; color:#1f2937; font:inherit; font-size:12px; font-weight:550; white-space:nowrap; cursor:pointer; transition:background .14s ease, border-color .14s ease, color .14s ease; }
+.wa-head-group-btn:hover, .wa-head-tag-btn:hover { background:#f2fbf5; border-color:#a8e2be; color:#008069; }
+.wa-head-group-btn .icon, .wa-head-tag-btn .icon { width:13px; height:13px; flex:none; }
+.wa-head-group-btn small { font-size:11px; font-weight:650; opacity:.75; }
+.wa-head-group-btn.has-group { border-color:#fecdd3; background:#fff5f6; color:#be123c; }
+.wa-head-group-btn.has-group.is-crimson { border-color:#fecdd3; background:#fff1f2; color:#be123c; }
+.wa-head-group-btn.has-group.is-rose { border-color:#fbcfe8; background:#fdf2f8; color:#be185d; }
+.wa-head-group-btn.has-group.is-peach { border-color:#fed7aa; background:#fff7ed; color:#c2410c; }
+.wa-head-group-btn.has-group.is-jade { border-color:#a7f3d0; background:#ecfdf5; color:#047857; }
+.wa-head-group-btn.has-group.is-blue { border-color:#bfdbfe; background:#eff6ff; color:#1d4ed8; }
+.wa-head-group-btn.has-group.is-purple { border-color:#e9d5ff; background:#faf5ff; color:#7e22ce; }
+.wa-head-group-btn.has-group.is-indigo { border-color:#c7d2fe; background:#eef2ff; color:#4338ca; }
+.wa-head-group-btn.has-group.is-brown { border-color:#fde68a; background:#fefce8; color:#a16207; }
+.wa-head-group-btn.has-group:hover { filter:brightness(.97); }
+.wa-head-tag-btn.has-tags { border-color:#bfdbfe; background:#eff6ff; color:#1d4ed8; }
+.wa-head-tag-btn b { display:inline-flex; align-items:center; justify-content:center; min-width:16px; height:16px; padding:0 4px; border-radius:999px; background:rgba(29,78,216,.14); color:#1d4ed8; font-size:10.5px; font-weight:700; }
+.wa-select-add.is-tag { background:#2563eb; }
+.wa-select-add.is-tag:hover:not(:disabled) { background:#1d4ed8; }
+.wa-list-cnt { margin-left:6px; font-size:11px; color:#64748b; font-weight:500; }
+.wa-group-del-btn { width:28px; height:28px; color:#94a3b8; flex:none; }
+.wa-group-del-btn:hover { color:#dc2626; background:#fef2f2; }
+.wa-link-btn { border:0; background:transparent; padding:0; font:inherit; cursor:pointer; }
+
+/* Inline vivid tag badges (beside customer name) & soft bordered group chips (card bottom) */
+.fidelity .fid-wa .conversation-line { gap:6px; margin-bottom:4px; }
+.conversation-title-wrap { display:flex; align-items:center; gap:4px; min-width:0; flex:1; overflow:hidden; }
+.fidelity .fid-wa .conversation-name { min-width:56px; flex:0 1 auto; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; font-size:13.5px; font-weight:600; color:var(--color-text); }
+.conversation-time-wrap { display:inline-flex; align-items:center; gap:3px; flex:none; margin-left:auto; }
+.conversation-time-wrap time { margin-left:0; }
+.wa-card-tag { display:inline-flex; align-items:center; justify-content:center; flex:none; height:17px; padding:0 5.5px; border-radius:999px; font-size:10px; font-weight:650; line-height:1; white-space:nowrap; color:#ffffff; background:#2563eb; }
+.wa-card-tag.is-crimson { background:#ef4444; }
+.wa-card-tag.is-rose { background:#ec4899; }
+.wa-card-tag.is-peach { background:#f59e0b; }
+.wa-card-tag.is-jade { background:#16a34a; }
+.wa-card-tag.is-blue { background:#2563eb; }
+.wa-card-tag.is-purple { background:#8b5cf6; }
+.wa-card-tag.is-indigo { background:#6366f1; }
+.wa-card-tag.is-brown { background:#b45309; }
+.wa-card-tag.is-gold { background:#ca8a04; }
+.wa-card-tag.is-slate { background:#64748b; }
+.wa-card-groups { display:inline-flex; align-items:center; flex-wrap:wrap; gap:4px; min-width:0; }
+.wa-card-group { display:inline-flex; align-items:center; gap:4px; height:20px; padding:0 7px; border-radius:6px; border:1px solid #fecdd3; background:#fff1f2; color:#e11d48; font-size:11px; font-weight:600; line-height:1; white-space:nowrap; max-width:130px; overflow:hidden; text-overflow:ellipsis; }
+.wa-card-group.is-crimson { border-color:#fecdd3; background:#fff1f2; color:#e11d48; }
+.wa-card-group.is-rose { border-color:#fbcfe8; background:#fdf2f8; color:#be185d; }
+.wa-card-group.is-peach { border-color:#fed7aa; background:#fff7ed; color:#c2410c; }
+.wa-card-group.is-jade { border-color:#a7f3d0; background:#ecfdf5; color:#047857; }
+.wa-card-group.is-blue { border-color:#bfdbfe; background:#eff6ff; color:#1d4ed8; }
+.wa-card-group.is-purple { border-color:#e9d5ff; background:#faf5ff; color:#7e22ce; }
+.wa-card-group.is-indigo { border-color:#c7d2fe; background:#eef2ff; color:#4338ca; }
+.wa-card-group.is-brown { border-color:#fde68a; background:#fefce8; color:#a16207; }
+.wa-card-group-more { font-size:10.5px; color:#64748b; font-weight:600; flex:none; }
+.fidelity .fid-wa .conversation-account { display:flex; align-items:center; flex-wrap:wrap; gap:5px 6px; margin-top:2px; }
+.fidelity .fid-wa .conversation-account > span:not(.wa-card-groups):not(.lc-wait-pill) { display:inline-flex; align-items:center; gap:4px; font-size:11.5px; color:var(--fid-quiet); white-space:nowrap; }
+.wa-card-groups + span:not(.lc-wait-pill) { opacity:.75; }
 
 /* Left chat list multi-select bar & checkboxes */
 .wa-select-bar { display:flex; align-items:center; gap:6px; min-height:32px; padding:3px 6px; border-radius:8px; background:#f0f7f4; border:1px solid #c5e8d3; }
@@ -1251,7 +1308,7 @@ button.msg-react-detail-row:hover { background:var(--color-surface-alt); }
 .wa-list-cancel:hover { background:#f0f7f4; }
 .wa-list-done { height:34px; padding:0 20px; border:0; border-radius:999px; background:#008069; color:#ffffff; font:inherit; font-size:13px; font-weight:600; cursor:pointer; }
 .wa-list-done:hover { background:#006c58; }
-@media(max-width:760px) { .wa-head-list-btn span { display:none; } .wa-head-list-btn { padding:0 8px; } }
+@media(max-width:760px) { .wa-head-group-btn span, .wa-head-tag-btn span { display:none; } .wa-head-group-btn, .wa-head-tag-btn { padding:0 8px; } }
 
 /* ---- CTWA Ad Referral Card inside message bubbles ---- */
 .wa-ad-card { margin:0 0 6px; padding:7px 9px; border-radius:8px; background:rgba(17,27,33,.045); border-left:3px solid #008069; display:flex; flex-direction:column; gap:3px; }
