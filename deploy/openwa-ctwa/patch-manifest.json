@@ -5,9 +5,10 @@
   "baseImage": "ghcr.io/rmyndharis/openwa:0.33.0@sha256:817b2ae9d6f8db9e5abeb7b87b55a0041da52369969f58c9d88dd99134dff8bb",
   "patchedImage": "wa-scrm-openwa:0.33.0-ctwa",
   "patchVersion": "ctwa-referral-v1",
-  "patchSummary": "Passthrough WhatsApp Web ctwaContext / entryPointConversionSource / entryPointConversionApp as message.adReferral on webhook and history responses for Facebook/Instagram CTWA attribution.",
+  "patchSummary": "Passthrough WhatsApp Web ctwaContext / entryPointConversionSource / entryPointConversionApp as message.adReferral on webhook and history responses, and lazy-load WAWebForwardMessageFlow.react before calling WAWebChatForwardMessage.forwardMessages on WhatsApp Web 2.3000+.",
   "patchedDistFiles": [
-    "dist/engine/adapters/message-mapper.js"
+    "dist/engine/adapters/message-mapper.js",
+    "node_modules/whatsapp-web.js/src/util/Injected/Utils.js"
   ],
   "watchedSourceFiles": [
     "src/engine/adapters/message-mapper.ts",

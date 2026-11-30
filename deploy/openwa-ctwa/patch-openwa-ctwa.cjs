@@ -7,7 +7,9 @@ const fs = require('node:fs');
 const assert = require('node:assert/strict');
 
 const TARGET = process.env.OPENWA_MAPPER_PATH || '/app/dist/engine/adapters/message-mapper.js';
+const UTILS_TARGET = process.env.OPENWA_WWEBJS_UTILS_PATH || '/app/node_modules/whatsapp-web.js/src/util/Injected/Utils.js';
 const MARKER = '/* WA-SCRM-CTWA-PATCH:v1 */';
+const FWD_MARKER = '/* WA-SCRM-FORWARD-LAZY-PATCH:v1 */';
 
 const HELPER = `${MARKER}
 function extractAdReferral(msg) {
@@ -150,10 +152,92 @@ function selfTest(filePath = TARGET) {
   assert.equal(badUrl.adReferral?.sourceUrl, undefined, 'non-http(s) sourceUrl must be rejected');
 }
 
-if (require.main === module) {
-  const res = applyPatch(TARGET);
-  selfTest(TARGET);
-  console.log(`openwa-ctwa-patch ok patched=${res.patched ? 1 : 0} already=${res.already ? 1 : 0}`);
+const FWD_ANCHOR = "        return await window.require('WAWebChatForwardMessage').forwardMessages({";
+const FWD_PATCHED = `        ${FWD_MARKER}
+        let fwdMod;
+        try { fwdMod = window.require('WAWebChatForwardMessage'); } catch {}
+        if (!fwdMod || typeof fwdMod.forwardMessages !== 'function') {
+            try {
+                const loader = window.require('WAWebForwardMessageFlowLoadable');
+                if (loader && typeof loader.requireBundle === 'function') await loader.requireBundle();
+            } catch {}
+            try { fwdMod = window.require('WAWebChatForwardMessage'); } catch {}
+        }
+        if (!fwdMod || typeof fwdMod.forwardMessages !== 'function') {
+            try {
+                const rawRes = window.require('JSResourceForInteraction');
+                const jsRes = typeof rawRes === 'function' ? rawRes : rawRes?.default;
+                const ref = typeof jsRes === 'function' ? jsRes('WAWebForwardMessageFlow.react') : null;
+                if (ref && typeof ref.load === 'function') await ref.load();
+            } catch {}
+            try { fwdMod = window.require('WAWebChatForwardMessage'); } catch {}
+        }
+        if (!fwdMod || typeof fwdMod.forwardMessages !== 'function') {
+            try {
+                const bl = window.require('Bootloader');
+                if (bl && typeof bl.loadModules === 'function') {
+                    await new Promise((resolve) => {
+                        const timer = setTimeout(resolve, 10000);
+                        bl.loadModules(['WAWebForwardMessageFlow.react'], () => { clearTimeout(timer); resolve(); }, 'WWebJS.forwardMessage');
+                    });
+                }
+            } catch {}
+            try { fwdMod = window.require('WAWebChatForwardMessage'); } catch {}
+        }
+        if (!fwdMod || typeof fwdMod.forwardMessages !== 'function') {
+            throw new Error('WAWebChatForwardMessage.forwardMessages unavailable');
+        }
+        return await fwdMod.forwardMessages({`;
+
+function applyForwardPatch(filePath = UTILS_TARGET) {
+  let src = fs.readFileSync(filePath, 'utf8');
+  if (src.includes(FWD_MARKER)) return { patched: false, already: true };
+  const idx = src.indexOf(FWD_ANCHOR);
+  assert(idx >= 0, `OpenWA forward lazy-load anchor missing in ${filePath}. Upstream whatsapp-web.js may have changed Utils.js.`);
+  src = src.slice(0, idx) + FWD_PATCHED + src.slice(idx + FWD_ANCHOR.length);
+  fs.writeFileSync(filePath, src, 'utf8');
+  return { patched: true, already: false };
 }
 
-module.exports = { applyPatch, selfTest, MARKER };
+async function selfTestForward(filePath = UTILS_TARGET) {
+  const src = fs.readFileSync(filePath, 'utf8');
+  assert(src.includes(FWD_MARKER), 'forward lazy-load marker missing after patch');
+  const start = src.indexOf('window.WWebJS.forwardMessage = async');
+  assert(start >= 0, 'window.WWebJS.forwardMessage missing');
+  const end = src.indexOf('    };\n', start);
+  assert(end > start, 'window.WWebJS.forwardMessage closing brace missing');
+  const snippet = src.slice(start, end + 7);
+  let loaded = false;
+  const calls = [];
+  const fakeMsg = { id: 'M1' }, fakeChat = { id: 'C2' };
+  const win = {
+    WWebJS: { getChat: async () => fakeChat },
+    require(name) {
+      if (name === 'WAWebCollections') return { Msg: { get: () => fakeMsg } };
+      if (name === 'WAWebChatForwardMessage') return loaded ? { forwardMessages: async opts => { calls.push(opts); return 'OK'; } } : undefined;
+      if (name === 'JSResourceForInteraction') return { default: mod => ({ load: async () => { if (mod === 'WAWebForwardMessageFlow.react') loaded = true; } }) };
+      return undefined;
+    },
+  };
+  new Function('window', snippet)(win);
+  const res = await win.WWebJS.forwardMessage('C2', 'M1');
+  assert.equal(res, 'OK');
+  assert.equal(loaded, true, 'lazy chunk must be loaded on demand');
+  assert.equal(calls.length, 1);
+  assert.deepEqual(calls[0], { chat: fakeChat, msgs: [fakeMsg], multicast: true, includeCaption: true, appendedText: undefined });
+}
+
+if (require.main === module) {
+  (async () => {
+    const res = applyPatch(TARGET);
+    selfTest(TARGET);
+    const fwd = applyForwardPatch(UTILS_TARGET);
+    await selfTestForward(UTILS_TARGET);
+    console.log(`openwa-ctwa-patch ok patched=${res.patched ? 1 : 0} already=${res.already ? 1 : 0} fwdPatched=${fwd.patched ? 1 : 0} fwdAlready=${fwd.already ? 1 : 0}`);
+  })().catch(err => {
+    console.error(err);
+    process.exit(1);
+  });
+}
+
+module.exports = { applyPatch, selfTest, applyForwardPatch, selfTestForward, MARKER, FWD_MARKER };

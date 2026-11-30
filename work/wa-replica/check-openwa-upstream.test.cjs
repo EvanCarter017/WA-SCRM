@@ -5,7 +5,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { checkOpenwaUpstream, compareSemver, bumpKind, readManifest } = require('./check-openwa-upstream.cjs');
-const { applyPatch, selfTest } = require('../../deploy/openwa-ctwa/patch-openwa-ctwa.cjs');
+const { applyPatch, selfTest, applyForwardPatch, selfTestForward } = require('../../deploy/openwa-ctwa/patch-openwa-ctwa.cjs');
 
 test('semver comparison and bump classification handle v-prefixes and prereleases', () => {
   assert.equal(compareSemver('v0.31.0', '0.31.0'), 0);
@@ -96,7 +96,7 @@ test('OpenWA upstream monitor recognizes upstream native CTWA support and gracef
   assert.equal(down.error, 'github-unreachable');
 });
 
-test('CTWA OpenWA patch script patches a message-mapper fixture cleanly and is idempotent', () => {
+test('CTWA OpenWA patch script patches a message-mapper fixture cleanly and is idempotent', async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'wa-ctwa-patch-'));
   const fixture = path.join(dir, 'message-mapper.js');
   fs.writeFileSync(fixture, `"use strict";
@@ -121,5 +121,23 @@ function buildIncomingMessageBase(msg) {
   const r2 = applyPatch(fixture);
   assert.equal(r2.already, true);
   assert.equal(readManifest().patchVersion, 'ctwa-referral-v1');
+
+  const utilsFixture = path.join(dir, 'Utils.js');
+  fs.writeFileSync(utilsFixture, `    window.WWebJS.forwardMessage = async (chatId, msgId) => {
+        const msg =
+            window.require('WAWebCollections').Msg.get(msgId);
+        const chat = await window.WWebJS.getChat(chatId, { getAsModel: false });
+        return await window.require('WAWebChatForwardMessage').forwardMessages({
+            chat: chat,
+            msgs: [msg],
+            multicast: true,
+            includeCaption: true,
+            appendedText: undefined,
+        });
+    };
+`);
+  assert.equal(applyForwardPatch(utilsFixture).patched, true);
+  await selfTestForward(utilsFixture);
+  assert.equal(applyForwardPatch(utilsFixture).already, true);
   fs.rmSync(dir, { recursive: true, force: true });
 });
