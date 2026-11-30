@@ -703,14 +703,6 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
     { name:'待付款', color:'purple' },
     { name:'待发货', color:'jade' },
   ];
-  const WA_TAG_PRESETS = [
-    { name:'重点', color:'crimson' },
-    { name:'待回访', color:'jade' },
-    { name:'未回访', color:'peach' },
-    { name:'已报价', color:'blue' },
-    { name:'催单', color:'purple' },
-    { name:'售后', color:'brown' },
-  ];
   const myChatGroups = () => (Array.isArray(data.chatGroups) ? data.chatGroups : (data.chatGroups = []));
   const chatGroup = id => myChatGroups().find(g => g.id === id) || null;
   const customerGroups = c => (Array.isArray(c?.groups) ? c.groups.map(chatGroup).filter(Boolean) : []);
@@ -1058,7 +1050,6 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
   }
   function fidOpenWaTagDialog(records) {
     const tags = myTags();
-    const existingNames = new Set(tags.map(t => t.name.trim().toLowerCase()));
     const single = records.length === 1;
     const existingRows = tags.map(t => {
       const allHave = records.length > 0 && records.every(c => c.tags.includes(t.id));
@@ -1070,11 +1061,6 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
         <input type="checkbox" class="wa-list-check" name="tags" value="${esc(t.id)}" ${allHave ? 'checked' : ''} ${mixed ? 'data-mixed="1"' : ''}>
       </label>`;
     }).join('');
-    const presetRows = WA_TAG_PRESETS.map((p, idx) => existingNames.has(p.name.toLowerCase()) ? '' : `<label class="wa-list-row is-preset" data-wa-list-name="${esc(p.name.toLowerCase())}" data-wa-preset-name="${esc(p.name.toLowerCase())}">
-      <span class="wa-card-tag is-${esc(p.color)}">${esc(p.name)}</span>
-      <span class="wa-list-label"></span>
-      <input type="checkbox" class="wa-list-check" name="preset_tags" value="${idx}">
-    </label>`).filter(Boolean).join('');
     const subtitle = single ? `${esc(records[0].name)} · 标签将高亮显示在会话名称右侧` : records.length > 1 ? `已选 ${records.length} 位客户 · 批量打标签` : '标签显示在客户名称右侧，并同步到「标签管理」与「标签统计」';
     const searchBar = tags.length > 8 ? `<div class="wa-list-search-wrap"><input class="fid-input wa-list-search" id="wa-list-search" aria-label="搜索标签" placeholder="搜索标签"></div>` : '';
     const newColorDefault = WA_LIST_COLORS[tags.length % WA_LIST_COLORS.length][0];
@@ -1096,8 +1082,7 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
           <div class="wa-list-creator-err" id="wa-list-creator-err" role="alert"></div>
         </div>
         <div class="wa-list-scroll">
-          <div class="wa-list-section" id="wa-list-existing">${existingRows}</div>
-          ${presetRows ? `<div class="wa-list-group-title" id="wa-list-preset-title">推荐标签（勾选即可创建）</div><div class="wa-list-section" id="wa-list-presets">${presetRows}</div>` : ''}
+          <div class="wa-list-section" id="wa-list-existing">${existingRows || '<div class="wa-list-pop-empty">还没有标签，在上方输入名称后点击「创建」即可添加</div>'}</div>
         </div>
         <div id="form-error" class="form-error" role="alert"></div>
       </div>
@@ -1426,6 +1411,7 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
       const t = result.tag;
       const list = $('#wa-list-existing');
       if (list) {
+        list.querySelector('.wa-list-pop-empty')?.remove();
         const prev = list.querySelector(`input[name="tags"][value="${CSS.escape(t.id)}"]`);
         if (prev) {
           prev.indeterminate = false;
@@ -1439,10 +1425,6 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
           list.prepend(row);
         }
       }
-      const dupPreset = form.querySelector(`[data-wa-preset-name="${CSS.escape(t.name.toLowerCase())}"]`);
-      if (dupPreset) dupPreset.remove();
-      const presetsBox = $('#wa-list-presets');
-      if (presetsBox && !presetsBox.children.length) { $('#wa-list-preset-title')?.remove(); presetsBox.remove(); }
       input.value = '';
       persist();
       render();
@@ -1579,28 +1561,22 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
     'fid-tag-assign-form':(f,v)=>{
       const form = $('#fid-tag-assign-form');
       const pendingNew = $('#wa-new-list-name')?.value?.trim();
-      const createdPresetIds = [];
+      const createdIds = [];
       if (pendingNew) {
         const color = form?.querySelector('input[name="new_list_color"]:checked')?.value || 'crimson';
         const res = fidCreateQuickTag(pendingNew, color);
-        if (!res.error && res.tag) createdPresetIds.push(res.tag.id);
-      }
-      for (const idxStr of f.getAll('preset_tags')) {
-        const preset = WA_TAG_PRESETS[Number(idxStr)];
-        if (!preset) continue;
-        const res = fidCreateQuickTag(preset.name, preset.color);
-        if (!res.error && res.tag) createdPresetIds.push(res.tag.id);
+        if (!res.error && res.tag) createdIds.push(res.tag.id);
       }
       const rawIds = v('ids');
       const ids = rawIds ? rawIds.split(',').filter(Boolean) : [];
       if (!ids.length) {
         persist();close();render();
-        toast(createdPresetIds.length ? `已添加 ${createdPresetIds.length} 个标签。` : '标签设置已保存。');
+        toast(createdIds.length ? `已添加 ${createdIds.length} 个标签。` : '标签设置已保存。');
         return;
       }
       const allowed = new Set(myTags().map(t => t.id));
       const boxes = [...(form?.querySelectorAll('input[name="tags"]') || [])];
-      const addIds = new Set(createdPresetIds.filter(id => allowed.has(id)));
+      const addIds = new Set(createdIds.filter(id => allowed.has(id)));
       const removeIds = new Set();
       for (const box of boxes) {
         if (!allowed.has(box.value) || box.indeterminate) continue;
@@ -3259,7 +3235,7 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
       </div>
       <div class="wa-list-pop-sep"></div>
       <div class="wa-list-pop-actions">
-        <button type="button" class="wa-list-pop-item is-action" role="menuitem" data-action="waOpenCreateTag">${icon('Plus')}<span>新建标签 / 推荐预设</span></button>
+        <button type="button" class="wa-list-pop-item is-action" role="menuitem" data-action="waOpenCreateTag">${icon('Plus')}<span>新建标签</span></button>
         <a class="wa-list-pop-item is-action" role="menuitem" href="#tags" data-nav="tags">${icon('Settings2')}<span>管理全部标签</span></a>
       </div>`;
     document.body.append(pop);

@@ -577,7 +577,7 @@
       </div>
       <div class="wa-list-pop-sep"></div>
       <div class="wa-list-pop-actions">
-        <button type="button" class="wa-list-pop-item is-action" role="menuitem" data-action="waOpenCreateTag">${icon('Plus')}<span>新建标签 / 推荐预设</span></button>
+        <button type="button" class="wa-list-pop-item is-action" role="menuitem" data-action="waOpenCreateTag">${icon('Plus')}<span>新建标签</span></button>
         <a class="wa-list-pop-item is-action" role="menuitem" href="#tags" data-nav="tags">${icon('Settings2')}<span>管理全部标签</span></a>
       </div>`;
     document.body.append(pop);
