@@ -167,15 +167,14 @@
 .fid-list-toolbar .fid-btn { min-height:36px; border-radius:8px; }
 .fid-customer-table { min-width:980px; }
 .fid-customer-table th { height:42px; font-size:13px; font-weight:650; }
-.fid-customer-table th,.fid-customer-table td { text-align:left; }
-.fid-customer-table th:first-child,.fid-customer-table td:first-child,.fid-customer-table th:nth-child(2),.fid-customer-table td:nth-child(2) { text-align:center; }
+.fid-customer-table th,.fid-customer-table td { text-align:center; }
 .fid-customer-table td.fid-large-empty { text-align:center; }
 .fid-customer-table td { font-size:13px; }
-.fid-customer-table .fid-icon-actions { justify-content:flex-start; }
+.fid-customer-table .fid-icon-actions { justify-content:center; }
 .fid-customer-table .fid-cell-detail { display:block; color:var(--fid-quiet); font-size:11px; margin-top:3px; }
 .fid-customer-table .fid-cell-note { display:-webkit-box; -webkit-box-orient:vertical; -webkit-line-clamp:2; overflow:hidden; }
-.fid-customer-table .fid-note-link { display:block; width:100%; text-align:left; }
-.fid-customer-table .fid-tag-cell { display:flex; width:100%; min-height:28px; align-items:center; gap:3px; border-radius:5px; color:var(--fid-royal); font-size:12px; text-align:left; }
+.fid-customer-table .fid-note-link { display:block; width:100%; text-align:center; }
+.fid-customer-table .fid-tag-cell { display:flex; width:100%; min-height:28px; align-items:center; justify-content:center; flex-wrap:wrap; gap:3px; border-radius:5px; color:var(--fid-royal); font-size:12px; text-align:center; }
 .fid-customer-table .fid-tag-cell:hover { background:var(--color-accent-soft); }
 .fid-customer-table .fid-tag-cell>.tag { display:block; min-width:0; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; padding-inline:3px; font-size:11px; }
 .fid-customer-table .fid-tag-cell>small { font-size:11px; flex-shrink:0; }
@@ -314,7 +313,7 @@
 .openwa-panel-head .fid-heading { margin:0; }
 .openwa-panel-head .tag { white-space:nowrap; flex-shrink:0; }
 .fid-numbers-table { min-width:690px; }
-.fid-numbers-table th,.fid-numbers-table td { text-align:left; }
+.fid-numbers-table th,.fid-numbers-table td { text-align:center; }
 .fid-numbers-table th { height:39px; font-size:13px; font-weight:650; }
 .fid-numbers-table td { height:64px; }
 .fid-numbers-table td.fid-large-empty { height:175px; text-align:center; }
@@ -324,7 +323,7 @@
 .fid-numbers-table col:nth-child(4) { width:7%; }
 .fid-numbers-table col:nth-child(5) { width:13%; }
 .openwa-row-meta { display:block; color:var(--color-text-muted); margin-top:3px; font-size:12px; }
-.openwa-row-actions { display:flex; gap:5px; flex-wrap:wrap; }
+.openwa-row-actions { display:flex; justify-content:center; align-items:center; gap:5px; flex-wrap:wrap; }
 .openwa-row-actions .fid-btn { min-height:30px; padding:0 8px; font-size:12px; }
 .openwa-row-actions .fid-btn .icon { width:14px; height:14px; }
 .openwa-empty-action { margin-top:8px; }
@@ -367,7 +366,7 @@
 .fid-org-filter .fid-input { width:194px; }
 .fid-org-help { padding:13.5px 14px; border:1px solid var(--fid-frame); border-radius:9px; margin:0 0 14px; color:var(--fid-ink); background:var(--color-accent-soft); font-size:13px; }
 .fid-org-table { min-width:820px; }
-.fid-org-table th,.fid-org-table td { text-align:left; font-size:13px; border-left:0; border-right:0; }
+.fid-org-table th,.fid-org-table td { text-align:center; font-size:13px; border-left:0; border-right:0; }
 .fid-org-table th { height:39px; font-weight:600; }
 .fid-org-table th:first-child,.fid-org-table td:first-child { text-align:center; width:60px; }
 .fid-org-table .fid-large-empty { height:185px; }
@@ -671,7 +670,7 @@
 .price-toolbar #price-search { width:240px; }
 .price-note { margin:10px 0; color:var(--fid-quiet); font-size:12px; line-height:1.6; }
 .price-table { min-width:540px; }
-.price-table th,.price-table td { text-align:left; }
+.price-table th,.price-table td { text-align:center; }
 .price-table col:first-child { width:64px; }
 .price-preview p { margin:0 0 10px; font-size:13px; }
 .price-preview .fid-form-row { margin:4px 0 12px; }
@@ -694,7 +693,7 @@
 .price-confirm-table col:nth-child(2) { width:15%; }
 .price-confirm-table col:nth-child(3) { width:19%; }
 .price-confirm-table col:nth-child(4) { width:15%; }
-.price-confirm-table .fid-input { width:100%; }
+.price-confirm-table .fid-input { width:100%; text-align:center; }
 /* Where the conversation is narrow the button shows its icon only, and stands close to its neighbours. */
 @media(max-width:1000px) {
   .price-quote-button { margin-left:0; padding:2px 4px; }
@@ -723,8 +722,8 @@
 .fid-master-table small { display:block; color:var(--fid-quiet); font-size:12px; }
 .fid-master-table small.fid-master-late { color:var(--color-danger); }
 .fid-master-quiet { color:var(--fid-quiet); }
-.fid-master-number { display:flex; flex-wrap:wrap; align-items:center; gap:2px 6px; }
-.fid-master-number small { flex-basis:100%; padding-left:14px; }
+.fid-master-number { display:flex; flex-wrap:wrap; align-items:center; justify-content:center; gap:2px 6px; }
+.fid-master-number small { flex-basis:100%; padding-left:0; }
 .fid-master-dot { flex:none; width:8px; height:8px; border-radius:50%; background:var(--fid-amber); }
 .fid-master-dot.on { background:var(--fid-mint); }
 .fid-master-site { flex:1; min-height:400px; max-height:calc(100dvh - 190px); display:grid; grid-template-columns:320px minmax(0,1fr); border:1px solid var(--fid-frame); border-radius:14px; background:var(--color-surface); overflow:hidden; }
@@ -881,7 +880,7 @@
 /* 改写 (plan 092): what a rewritten reply means, under it above the message box; the personas on the AI page. */
 .fidelity .ai-rewrite-meaning { display:block; margin-top:4px; padding-top:4px; border-top:1px dashed var(--fid-frame); color:var(--color-text-muted); }
 .fidelity .ai-rewrite-meaning b { margin-right:6px; font-weight:600; }
-.fidelity .fid-ai-persona-text { display:block; max-width:420px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; color:var(--color-text-muted); }
+.fidelity .fid-ai-persona-text { display:block; max-width:420px; margin-inline:auto; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; color:var(--color-text-muted); }
 .fidelity .ai-persona-text { min-height:240px; resize:vertical; line-height:1.6; }
 .ai-rewrite-chips { display:flex; flex-wrap:wrap; gap:6px; margin-bottom:6px; }
 .ai-rewrite-chip { height:26px; padding:0 10px; border:1px solid var(--fid-frame); border-radius:999px; background:var(--color-surface); color:var(--fid-ink); font:inherit; font-size:12px; cursor:pointer; }
@@ -1074,7 +1073,7 @@
 .fid-master-badge.is-warn { background:#fef3c7; color:var(--fid-amber); }
 .fid-master-badge.is-muted { background:var(--fid-disabled); color:var(--color-text-muted); }
 .fid-master-dot.danger { background:#dc2626; }
-.fid-master-metric-link { display:inline-grid; gap:1px; padding:2px 6px; border:0; border-radius:6px; background:transparent; color:inherit; font:inherit; text-align:left; cursor:pointer; }
+.fid-master-metric-link { display:inline-grid; justify-items:center; gap:1px; padding:2px 6px; border:0; border-radius:6px; background:transparent; color:inherit; font:inherit; text-align:center; cursor:pointer; }
 .fid-master-metric-link:hover { background:var(--color-accent-soft); color:var(--fid-royal); }
 .fid-master-subline { display:block; font-size:11px; color:var(--color-text-muted); }
 .fid-master-idle-toggle td { background:var(--color-surface-alt); text-align:center; padding:8px; }

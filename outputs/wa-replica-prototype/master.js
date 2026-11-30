@@ -647,7 +647,7 @@
       </div>
       ${pl ? `<p class="fid-master-quiet">当前生效：<strong>${esc(pl.file || '全站通用价格表')}</strong> · 共 <strong>${plCount}</strong> 个产品${pl.currency ? ` · 币种 ${esc(pl.currency)}` : ''} · 更新于 ${esc(fullDate(pl.at))}</p>` : '<p class="fid-master-quiet">尚未发布全站通用价格表。</p>'}
     </section>`;
-    const personaRows = personas.map(p => `<tr><td><strong>${esc(p.name)}</strong></td><td style="text-align:left"><span class="fid-ai-persona-text">${esc(String(p.text || '').replace(/\s+/g, ' ').slice(0, 140))}</span></td><td>${p.id === state.shared.defaultPersona ? '<span class="lc-pill ok">默认</span>' : `<button type="button" class="fid-btn slim" data-master="sharedPersonaDefault" data-id="${esc(p.id)}">设为默认</button>`}</td><td><button type="button" class="link" data-master="sharedPersonaEdit" data-id="${esc(p.id)}">编辑</button> <button type="button" class="link danger" data-master="sharedPersonaDelete" data-id="${esc(p.id)}">删除</button></td></tr>`).join('');
+    const personaRows = personas.map(p => `<tr><td><strong>${esc(p.name)}</strong></td><td><span class="fid-ai-persona-text">${esc(String(p.text || '').replace(/\s+/g, ' ').slice(0, 140))}</span></td><td>${p.id === state.shared.defaultPersona ? '<span class="lc-pill ok">默认</span>' : `<button type="button" class="fid-btn slim" data-master="sharedPersonaDefault" data-id="${esc(p.id)}">设为默认</button>`}</td><td><button type="button" class="link" data-master="sharedPersonaEdit" data-id="${esc(p.id)}">编辑</button> <button type="button" class="link danger" data-master="sharedPersonaDelete" data-id="${esc(p.id)}">删除</button></td></tr>`).join('');
     const personaSection = `<section class="fid-master-card">
       <div class="fid-master-card-head">
         <div><h2>${icon('Sparkles')}全站通用 AI 人设</h2><p>存储在主站，全站所有子站「AI 改写」默认自动生效；各子站可在「AI 能力」中添加个人人设进行覆盖。</p></div>
@@ -658,7 +658,7 @@
       </div>
       ${personas.length ? `<div class="fid-table-scroll"><table class="fid-table"><thead><tr><th>名称</th><th>人设内容</th><th>默认</th><th>操作</th></tr></thead><tbody>${personaRows}</tbody></table></div>` : '<p class="fid-master-quiet">尚未发布全站通用 AI 人设。</p>'}
     </section>`;
-    const qrRows = qrs.map(q => `<tr><td><strong>${esc(q.title)}</strong></td><td>${esc(q.scope || '常用')}</td><td style="text-align:left">${esc(q.zh)}</td><td><button type="button" class="link" data-master="sharedQrEdit" data-id="${esc(q.id)}">编辑</button> <button type="button" class="link danger" data-master="sharedQrDelete" data-id="${esc(q.id)}">删除</button></td></tr>`).join('');
+    const qrRows = qrs.map(q => `<tr><td><strong>${esc(q.title)}</strong></td><td>${esc(q.scope || '常用')}</td><td>${esc(q.zh)}</td><td><button type="button" class="link" data-master="sharedQrEdit" data-id="${esc(q.id)}">编辑</button> <button type="button" class="link danger" data-master="sharedQrDelete" data-id="${esc(q.id)}">删除</button></td></tr>`).join('');
     const qrSection = `<section class="fid-master-card">
       <div class="fid-master-card-head">
         <div><h2>${icon('MessagesSquare')}公共快捷话术库</h2><p>员工输入 <code>/</code> 或打开快捷回复即可直接调用，也可一键复制为个人话术微调。</p></div>

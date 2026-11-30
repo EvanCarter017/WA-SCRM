@@ -1167,7 +1167,11 @@
 .fid-table td .lc-stage-badge {
   max-width: 100%;
   white-space: normal;
-  text-align: left;
+  text-align: center;
+  justify-content: center;
+}
+.fid-table td .fid-tag-cell {
+  justify-content: center;
 }
 .fid-customer-table {
   min-width: 1260px;
