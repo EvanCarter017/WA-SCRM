@@ -1159,13 +1159,41 @@
     if (!okCount) return toast('星标操作未成功，请重试。');
     toast(targetStar ? `已为 ${okCount} 条消息添加星标。` : `已取消 ${okCount} 条消息的星标。`);
   }
+  function openwaCopyFallback(text) {
+    try {
+      const host = document.querySelector('dialog[open]') || document.body;
+      const ta = document.createElement('textarea');
+      ta.value = text;
+      ta.setAttribute('readonly', '');
+      ta.style.cssText = 'position:fixed;top:-9999px;left:-9999px;opacity:0;pointer-events:none;';
+      host.appendChild(ta);
+      ta.focus({ preventScroll: true });
+      ta.select();
+      ta.setSelectionRange(0, text.length);
+      const ok = document.execCommand('copy');
+      ta.remove();
+      return Boolean(ok);
+    } catch {
+      return false;
+    }
+  }
+  function openwaCopyText(text, okMsg = '已复制消息文字。', failMsg = '复制失败，请手动选中复制。') {
+    if (!text) return;
+    if (window.isSecureContext && navigator.clipboard?.writeText) {
+      navigator.clipboard.writeText(text).then(
+        () => toast(okMsg),
+        () => toast(openwaCopyFallback(text) ? okMsg : failMsg)
+      );
+      return;
+    }
+    toast(openwaCopyFallback(text) ? okMsg : failMsg);
+  }
   function openwaBatchCopy(c, list) {
     const parts = list.map(m => openwaCopyableText(c, m)).filter(Boolean);
     if (!parts.length) return toast('所选消息没有可复制的文字内容。');
     const joined = parts.join('\n\n');
+    openwaCopyText(joined, `已复制 ${parts.length} 条消息文字。`);
     openwaExitMsgSelect(true);
-    if (navigator.clipboard?.writeText) navigator.clipboard.writeText(joined).then(() => toast(`已复制 ${parts.length} 条消息文字。`), () => toast('复制失败，请手动复制。'));
-    else toast(`已准备 ${parts.length} 条消息文字。`);
   }
   function openwaOpenBatchDeleteModal(c, list) {
     if (!c || !list.length) return;
@@ -2152,8 +2180,7 @@
       if (act === 'reply') return openwaStartReply(c, m);
       if (act === 'copy') {
         const text = openwaCopyableText(c, m);
-        if (text && navigator.clipboard?.writeText) navigator.clipboard.writeText(text).then(() => toast('已复制消息文字。'), () => toast('复制失败，请手动选中复制。'));
-        else if (text) toast('已准备复制内容。');
+        if (text) openwaCopyText(text, '已复制消息文字。');
         return;
       }
       if (act === 'react') return openwaEmojiOpen({ mode: 'react', anchor, customer: c, message: m });

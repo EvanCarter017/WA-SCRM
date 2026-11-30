@@ -647,7 +647,9 @@
     opsAssetCopy: id => {
       const item = matStore.items.find(x => x.id === id);
       const txt = item?.body || item?.title || '';
-      if (txt && navigator.clipboard?.writeText) navigator.clipboard.writeText(txt).then(() => toast('已复制素材文案。'), () => toast('复制失败，请手动复制。'));
+      if (!txt) return;
+      if (typeof openwaCopyText === 'function') return openwaCopyText(txt, '已复制素材文案。');
+      if (navigator.clipboard?.writeText) navigator.clipboard.writeText(txt).then(() => toast('已复制素材文案。'), () => toast('复制失败，请手动复制。'));
     },
     opsAssetMove: moveAssets,
     opsAssetDeleteOne: id => {
