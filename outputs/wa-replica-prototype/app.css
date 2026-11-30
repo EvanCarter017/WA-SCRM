@@ -1617,6 +1617,7 @@ span.message-react-pill { cursor:default; }
 .wa-pinned-ico .icon { width:var(--fid-px-15); height:var(--fid-px-15); }
 .wa-pinned-text { flex:1; min-width:0; font-size:var(--fid-px-12p5); color:#3b4a54; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
 .wa-pinned-text strong { font-weight:600; color:#111b21; }
+.wa-pinned-perm { flex:none; padding:var(--fid-px-1) var(--fid-px-6); border-radius:var(--fid-px-999); background:#e7f8ef; color:#008069; font-size:var(--fid-px-10p5); font-weight:650; }
 .wa-pinned-count { flex:none; padding:var(--fid-px-1) var(--fid-px-6); border-radius:var(--fid-px-999); background:#edf2f7; color:#475569; font-size:var(--fid-px-11); font-weight:600; font-variant-numeric:tabular-nums; }
 .wa-pinned-unpin { flex:none; border:var(--fid-px-1) solid #e2e8f0; background:#ffffff; color:#64748b; border-radius:var(--fid-px-999); padding:var(--fid-px-3) var(--fid-px-9); font:inherit; font-size:var(--fid-px-11p5); font-weight:550; cursor:pointer; white-space:nowrap; transition:background .12s ease, color .12s ease, border-color .12s ease; }
 .wa-pinned-unpin:hover { background:#fef2f2; color:#dc2626; border-color:#fecaca; }

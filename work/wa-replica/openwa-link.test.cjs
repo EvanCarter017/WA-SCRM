@@ -1319,10 +1319,13 @@ test('WhatsApp message actions (reply, forward, pin/unpin, star, edit, delete), 
   assert.equal((await post('/api/wa/forward', { account: 'a1', fromChat: chat1, toChats: [chat1, chat1], id: msgId })).status, 400);
   assert.equal((await post('/api/wa/forward', { account: 'a1', fromChat: chat1, toChats: ['15550000001@c.us', '15550000002@c.us', '15550000003@c.us', '15550000004@c.us', '15550000005@c.us', '15550000006@c.us'], id: msgId })).status, 400);
 
-  // 3. Pin (24h / 7d / 30d), unsupported 501 mapping, and Unpin
+  // 3. Pin (24h / 7d / 30d / permanent=0 mapped to WA max 30d), unsupported 501 mapping, and Unpin
   const pin = await post('/api/wa/message/pin', { account: 'a1', chat: chat1, id: msgId, durationSeconds: 604800 });
-  assert.deepEqual([pin.status, pin.json], [200, { ok: true, durationSeconds: 604800 }]);
+  assert.deepEqual([pin.status, pin.json], [200, { ok: true, durationSeconds: 604800, waDurationSeconds: 604800, permanent: false }]);
   assert.deepEqual(gw.msgActions.at(-1).body, { chatId: chat1, messageId: msgId, durationSeconds: 604800 });
+  const pinPerm = await post('/api/wa/message/pin', { account: 'a1', chat: chat1, id: msgId, durationSeconds: 0 });
+  assert.deepEqual([pinPerm.status, pinPerm.json], [200, { ok: true, durationSeconds: 0, waDurationSeconds: 2592000, permanent: true }]);
+  assert.deepEqual(gw.msgActions.at(-1).body, { chatId: chat1, messageId: msgId, durationSeconds: 2592000 });
   assert.equal((await post('/api/wa/message/pin', { account: 'a1', chat: chat1, id: msgId, durationSeconds: 12345 })).status, 400);
   gw.pinUnsupported = true;
   const pinUnsupported = await post('/api/wa/message/pin', { account: 'a1', chat: chat1, id: msgId, durationSeconds: 86400 });

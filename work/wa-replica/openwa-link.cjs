@@ -970,13 +970,15 @@ function create({ dir, siteId, site, now = () => Date.now(), sync = { every: SYN
       const chat = typeof body.chat === 'string' ? body.chat : '';
       const id = typeof body.id === 'string' ? body.id : '';
       const durationSeconds = body.durationSeconds === undefined ? 604800 : Number(body.durationSeconds);
-      if (!ACCOUNT.test(account) || !CHAT.test(chat) || !MESSAGE.test(id) || ![86400, 604800, 2592000].includes(durationSeconds)) throw problem('invalid-request');
+      if (!ACCOUNT.test(account) || !CHAT.test(chat) || !MESSAGE.test(id) || ![0, 86400, 604800, 2592000].includes(durationSeconds)) throw problem('invalid-request');
       const row = store.account(account);
       if (!row) throw problem('unknown-account');
-      const answer = await ask(config, 'POST', `/api/sessions/${row.session}/messages/pin`, { chatId: chat, messageId: id, durationSeconds });
+      // OpenWA v0.33.0 PinMessageDto caps cloud pin duration at 30 days (2592000s); permanent (0) syncs 30d to WhatsApp while SCRM pins indefinitely.
+      const waDurationSeconds = durationSeconds === 0 ? 2592000 : durationSeconds;
+      const answer = await ask(config, 'POST', `/api/sessions/${row.session}/messages/pin`, { chatId: chat, messageId: id, durationSeconds: waDurationSeconds });
       if (answer.status === 200 || answer.status === 201) {
         console.log(`wa msg-pin ok account=${row.id} duration=${durationSeconds}`);
-        return { ok: true, durationSeconds };
+        return { ok: true, durationSeconds, waDurationSeconds, permanent: durationSeconds === 0 };
       }
       const code = answer.status === 501 || (answer.status === 400 && /not supported/i.test(String(answer.body?.message || ''))) ? 'not-supported'
         : answer.status === 400 ? 'send-refused' : answer.status === 404 ? 'media-unavailable' : answer.status === 409 ? 'not-connected' : 'gateway-failed';

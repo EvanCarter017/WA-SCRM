@@ -1050,6 +1050,7 @@
       <button type="button" class="wa-pinned-jump" data-wa-pin-jump="${esc(cur.id)}" title="${pinned.length > 1 ? '点击定位并切换置顶消息' : '点击定位到置顶消息'}">
         <span class="wa-pinned-ico">${icon('Pin')}</span>
         <span class="wa-pinned-text"><strong>${esc(who)}：</strong>${esc(preview)}</span>
+        ${cur.pinPermanent ? '<span class="wa-pinned-perm">永久</span>' : ''}
         ${pinned.length > 1 ? `<span class="wa-pinned-count">${idx + 1}/${pinned.length}</span>` : ''}
       </button>
       <button type="button" class="wa-pinned-unpin" data-wa-pin-unpin="${esc(cur.id)}" aria-label="取消置顶" title="取消置顶">取消置顶</button>
@@ -1157,6 +1158,7 @@
     delete m.pinnedAt;
     delete m.pinUntil;
     delete m.pinSynced;
+    delete m.pinPermanent;
     persist();
     openwaRefresh();
     toast('已取消置顶消息。');
@@ -1172,7 +1174,8 @@
         <div class="wa-pin-options" role="radiogroup" aria-label="选择置顶时长">
           <label class="wa-pin-opt"><input type="radio" name="duration" value="86400"><span><strong>24 小时</strong><small>适合临时地址、验证码或当日报价</small></span></label>
           <label class="wa-pin-opt"><input type="radio" name="duration" value="604800" checked><span><strong>7 天</strong><small>WhatsApp 默认置顶时长</small></span></label>
-          <label class="wa-pin-opt"><input type="radio" name="duration" value="2592000"><span><strong>30 天</strong><small>适合长期订单号、收款或重要约定</small></span></label>
+          <label class="wa-pin-opt"><input type="radio" name="duration" value="2592000"><span><strong>30 天</strong><small>适合阶段性订单号或收款约定</small></span></label>
+          <label class="wa-pin-opt"><input type="radio" name="duration" value="0"><span><strong>永久</strong><small>SCRM 永久置顶直到手动取消 · WhatsApp 端按最长 30 天同步</small></span></label>
         </div>
       </div>
       <div class="modal-footer wa-msg-modal-foot">
@@ -1188,7 +1191,8 @@
     form?.addEventListener('submit', async e => {
       e.preventDefault();
       e.stopPropagation();
-      const dur = Number(form.querySelector('input[name="duration"]:checked')?.value || 604800);
+      const checkedVal = form.querySelector('input[name="duration"]:checked')?.value;
+      const dur = checkedVal === undefined ? 604800 : Number(checkedVal);
       const btn = $('#wa-pin-submit');
       if (btn) { btn.disabled = true; btn.textContent = '置顶中…'; }
       const answer = await openwaCall('POST', 'message/pin', { account: c.account, chat: c.waChat, id: m.wa, durationSeconds: dur });
@@ -1198,19 +1202,30 @@
       }
       const now = Date.now();
       m.pinnedAt = now;
-      m.pinUntil = now + dur * 1000;
+      if (dur === 0) {
+        delete m.pinUntil;
+        m.pinPermanent = true;
+      } else {
+        m.pinUntil = now + dur * 1000;
+        delete m.pinPermanent;
+      }
       m.pinSynced = answer.status === 200;
       const active = (data.messages[c.id] || []).filter(x => x && !x.revoked && x.pinnedAt && (!x.pinUntil || x.pinUntil > now)).sort((a, b) => b.pinnedAt - a.pinnedAt);
       for (const extra of active.slice(3)) {
         delete extra.pinnedAt;
         delete extra.pinUntil;
         delete extra.pinSynced;
+        delete extra.pinPermanent;
       }
       openwaPinCycle.set(c.id, 0);
       persist();
       close();
       openwaRefresh();
-      toast(answer.status === 200 ? '已置顶消息（已同步到 WhatsApp）。' : '已在本会话置顶消息（当前 WhatsApp 引擎暂不支持云端置顶）。');
+      if (dur === 0) {
+        toast(answer.status === 200 ? '已永久置顶消息（SCRM 永久保留，WhatsApp 端已同步最长 30 天）。' : '已在本会话永久置顶消息（当前 WhatsApp 引擎暂不支持云端置顶）。');
+      } else {
+        toast(answer.status === 200 ? '已置顶消息（已同步到 WhatsApp）。' : '已在本会话置顶消息（当前 WhatsApp 引擎暂不支持云端置顶）。');
+      }
     });
   }
   function openwaOpenForwardModal(c, m) {
@@ -1341,7 +1356,7 @@
     }
     if (forEveryone) {
       Object.assign(m, { text: '你撤回了这条消息', revoked: true, translated: '', type: 'text' });
-      for (const field of ['file', 'media', 'transcript', 'translatedTo', 'reactions', 'starred', 'pinnedAt', 'pinUntil', 'pinSynced', 'quoted', 'forwarded']) delete m[field];
+      for (const field of ['file', 'media', 'transcript', 'translatedTo', 'reactions', 'starred', 'pinnedAt', 'pinUntil', 'pinSynced', 'pinPermanent', 'quoted', 'forwarded']) delete m[field];
       if ((data.messages[c.id] || []).at(-1) === m) openwaRefreshCustomerLast(c);
       persist();
       close();
@@ -2276,7 +2291,7 @@
         if (order.indexOf(m.status) > order.indexOf(same.status)) same.status = m.status;
         if (m.reactions && typeof m.reactions === 'object') same.reactions = { ...(same.reactions || {}), ...m.reactions };
         if (m.starred) same.starred = true;
-        if (m.pinnedAt && (!same.pinnedAt || m.pinnedAt > same.pinnedAt)) Object.assign(same, { pinnedAt: m.pinnedAt, pinUntil: m.pinUntil, pinSynced: m.pinSynced });
+        if (m.pinnedAt && (!same.pinnedAt || m.pinnedAt > same.pinnedAt)) Object.assign(same, { pinnedAt: m.pinnedAt, pinUntil: m.pinUntil, pinSynced: m.pinSynced, ...(m.pinPermanent ? { pinPermanent: true } : {}) });
         if (m.quoted && !same.quoted) same.quoted = m.quoted;
         if (m.forwarded) same.forwarded = true;
         if (m.edited) same.edited = true;
@@ -2408,7 +2423,7 @@
       if (!m) return false;
       if (e.kind === 'revoked') {
         Object.assign(m, { text: m.side === 'out' ? '你撤回了这条消息' : '对方撤回了这条消息', revoked: true, translated: '', type: 'text' });
-        for (const field of ['file', 'media', 'transcript', 'translatedTo', 'reactions', 'starred', 'pinnedAt', 'pinUntil', 'pinSynced', 'quoted', 'forwarded']) delete m[field];
+        for (const field of ['file', 'media', 'transcript', 'translatedTo', 'reactions', 'starred', 'pinnedAt', 'pinUntil', 'pinSynced', 'pinPermanent', 'quoted', 'forwarded']) delete m[field];
       } else {
         Object.assign(m, { text: e.text, edited: true, translated: '' });
         delete m.translatedTo;
