@@ -1235,8 +1235,8 @@ test('GET /api/auth/openwa-monitor allows signed-in agents & managers, blocks an
       return {
         status: 200,
         json: async () => [
-          { tag_name: 'v0.33.0', name: 'v0.33.0', draft: false, prerelease: false, published_at: '2026-11-29T12:37:27Z', html_url: 'https://github.com/rmyndharis/OpenWA/releases/tag/v0.33.0', body: 'Engine updates' },
-          { tag_name: 'v0.31.0', name: 'v0.31.0', draft: false, prerelease: false, published_at: '2026-11-20T00:00:00Z', html_url: 'https://github.com/rmyndharis/OpenWA/releases/tag/v0.31.0', body: 'Base' },
+          { tag_name: 'v0.34.0', name: 'v0.34.0', draft: false, prerelease: false, published_at: '2026-12-10T12:37:27Z', html_url: 'https://github.com/rmyndharis/OpenWA/releases/tag/v0.34.0', body: 'Engine updates' },
+          { tag_name: 'v0.33.0', name: 'v0.33.0', draft: false, prerelease: false, published_at: '2026-11-29T12:37:27Z', html_url: 'https://github.com/rmyndharis/OpenWA/releases/tag/v0.33.0', body: 'Base' },
         ],
       };
     }
@@ -1259,8 +1259,8 @@ test('GET /api/auth/openwa-monitor allows signed-in agents & managers, blocks an
     const r1 = await call('/api/auth/openwa-monitor', { base, cookie: agentCookie });
     assert.equal(r1.status, 200);
     assert.equal(r1.json.ok, true);
-    assert.equal(r1.json.pinnedVersion, '0.31.0');
-    assert.equal(r1.json.latestTag, 'v0.33.0');
+    assert.equal(r1.json.pinnedVersion, '0.33.0');
+    assert.equal(r1.json.latestTag, 'v0.34.0');
     assert.equal(r1.json.releasesBehind, 1);
     assert.equal(githubCalls, 1);
 

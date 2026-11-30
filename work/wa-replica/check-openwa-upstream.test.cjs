@@ -25,7 +25,7 @@ test('OpenWA upstream monitor reports up-to-date and caches result within TTL', 
     calls += 1;
     return {
       status: 200,
-      json: async () => [{ tag_name: 'v0.31.0', name: 'OpenWA v0.31.0', draft: false, prerelease: false, published_at: '2026-11-20T00:00:00Z', html_url: 'https://github.com/rmyndharis/OpenWA/releases/tag/v0.31.0', body: 'Bug fixes' }],
+      json: async () => [{ tag_name: 'v0.33.0', name: 'OpenWA v0.33.0', draft: false, prerelease: false, published_at: '2026-11-29T12:37:27Z', html_url: 'https://github.com/rmyndharis/OpenWA/releases/tag/v0.33.0', body: 'Bug fixes' }],
     };
   };
   let clock = 1_700_000_000_000;
@@ -53,8 +53,8 @@ test('OpenWA upstream monitor flags watched-file conflict and generates AI repat
       return {
         status: 200,
         json: async () => [
-          { tag_name: 'v0.32.0', name: 'OpenWA v0.32.0', draft: false, prerelease: false, published_at: '2026-12-15T00:00:00Z', html_url: 'https://github.com/rmyndharis/OpenWA/releases/tag/v0.32.0', body: 'BREAKING: Refactor wwebjs message adapter' },
-          { tag_name: 'v0.31.0', name: 'OpenWA v0.31.0', draft: false, prerelease: false, published_at: '2026-11-20T00:00:00Z', html_url: 'https://github.com/rmyndharis/OpenWA/releases/tag/v0.31.0', body: 'Prev' },
+          { tag_name: 'v0.34.0', name: 'OpenWA v0.34.0', draft: false, prerelease: false, published_at: '2026-12-15T00:00:00Z', html_url: 'https://github.com/rmyndharis/OpenWA/releases/tag/v0.34.0', body: 'BREAKING: Refactor wwebjs message adapter' },
+          { tag_name: 'v0.33.0', name: 'OpenWA v0.33.0', draft: false, prerelease: false, published_at: '2026-11-29T12:37:27Z', html_url: 'https://github.com/rmyndharis/OpenWA/releases/tag/v0.33.0', body: 'Prev' },
         ],
       };
     }
@@ -73,7 +73,7 @@ test('OpenWA upstream monitor flags watched-file conflict and generates AI repat
   assert.equal(r.status, 'update-needs-repatch');
   assert.equal(r.releasesBehind, 1);
   assert.deepEqual(r.touchedWatched, ['src/engine/adapters/message-mapper.ts']);
-  assert.match(r.aiPrompt, /v0\.32\.0/);
+  assert.match(r.aiPrompt, /v0\.34\.0/);
   assert.match(r.aiPrompt, /message-mapper\.ts/);
 });
 
@@ -82,7 +82,7 @@ test('OpenWA upstream monitor recognizes upstream native CTWA support and gracef
     if (url.includes('/releases')) {
       return {
         status: 200,
-        json: async () => [{ tag_name: 'v0.32.0', name: 'v0.32.0', draft: false, prerelease: false, body: 'Added native ctwaContext referral metadata to webhook messages.' }],
+        json: async () => [{ tag_name: 'v0.34.0', name: 'v0.34.0', draft: false, prerelease: false, body: 'Added native ctwaContext referral metadata to webhook messages.' }],
       };
     }
     return { status: 200, json: async () => ({ files: [] }) };

@@ -10,10 +10,10 @@ const CACHE_TTL_MS = 6 * 60 * 60 * 1000;
 const FETCH_TIMEOUT_MS = 8000;
 const FALLBACK_MANIFEST = {
   repo: 'rmyndharis/OpenWA',
-  pinnedVersion: '0.31.0',
-  pinnedTag: 'v0.31.0',
-  baseImage: 'ghcr.io/rmyndharis/openwa:0.31.0@sha256:cfa076443c09d5cb7add0b8b446dc4aee857374e8af8168d376fdacc926d599d',
-  patchedImage: 'wa-scrm-openwa:0.31.0-ctwa',
+  pinnedVersion: '0.33.0',
+  pinnedTag: 'v0.33.0',
+  baseImage: 'ghcr.io/rmyndharis/openwa:0.33.0@sha256:817b2ae9d6f8db9e5abeb7b87b55a0041da52369969f58c9d88dd99134dff8bb',
+  patchedImage: 'wa-scrm-openwa:0.33.0-ctwa',
   patchVersion: 'ctwa-referral-v1',
   patchSummary: 'Passthrough WhatsApp Web ctwaContext / entryPointConversionSource/App as message.adReferral.',
   patchedDistFiles: ['dist/engine/adapters/message-mapper.js'],

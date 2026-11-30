@@ -483,23 +483,26 @@ test('a WhatsApp Web build for the machine: every OpenWA made from then on loads
     assert.equal((await call('/sites', { method: 'POST', body: { id: 'w2' } })).status, 202);
     assert.deepEqual(await settled('w2'), { id: 'w2', state: 'ready' });
     const made = containers.get('wa-scrm-openwa-w2').spec.Env;
-    assert.deepEqual([made.slice(-3, -1), made[made.length - 1].startsWith('API_MASTER_KEY=')], [['RESOLVE_LID_TO_PHONE=true', pin], true]);
+    assert.deepEqual([made.slice(-4, -1), made[made.length - 1].startsWith('API_MASTER_KEY=')], [['RESOLVE_LID_TO_PHONE=true', pin, 'WWEBJS_WEB_VERSION_ALLOW_UNVERIFIED=true'], true]);
     await call('/sites/w2/stop', { method: 'POST' });
     // one that is there is started as it is
     assert.equal((await call('/sites/w1/start', { method: 'POST' })).status, 202);
     assert.deepEqual(await settled('w1'), { id: 'w1', state: 'ready' });
     assert.equal(containers.get('wa-scrm-openwa-w1').spec.Env.includes(pin), false, 'an OpenWA that exists keeps its build');
     await call('/sites/w1/stop', { method: 'POST' });
-    // its container taken away, its data kept: made anew with the build — no key of the platform's choice, no new restricted key
+    // its container taken away, its data kept: made anew with the build + verified SHA-256 — no key of the platform's choice, no new restricted key
+    const sha = '2b7984d1b085b09228ce104d73c6cce41e20cb52453867bb739fe239f1e96ff3';
+    config.openwaWebVersionSha256 = sha;
     containers.delete('wa-scrm-openwa-w1');
     const asked = keys.length;
     assert.equal((await call('/sites/w1/start', { method: 'POST' })).status, 202);
     assert.deepEqual(await settled('w1'), { id: 'w1', state: 'ready' });
     const anew = containers.get('wa-scrm-openwa-w1').spec.Env;
-    assert.deepEqual([anew[anew.length - 1], anew.some(line => line.startsWith('API_MASTER_KEY=')), keys.length], [pin, false, asked]);
+    assert.deepEqual([anew.slice(-2), anew.some(line => line.startsWith('API_MASTER_KEY=')), keys.length], [[pin, `WWEBJS_WEB_VERSION_SHA256=${sha}`], false, asked]);
     await call('/sites/w1/stop', { method: 'POST' });
   } finally {
     delete config.openwaWebVersion;
+    delete config.openwaWebVersionSha256;
   }
 });
 
@@ -507,7 +510,7 @@ test('the settings from the environment: what is needed is asked for, the secret
   const secretFile = path.join(tmp, 'secret');
   fs.writeFileSync(secretFile, SECRET + '\n');
   const env = { WA_SCRM_PROVISIONER_SECRET_FILE: secretFile, WA_SCRM_SERVER_IMAGE: 'server:1', WA_SCRM_OPENWA_IMAGE: 'openwa:1', WA_SCRM_HOST_DATA_DIR: '/host/data', WA_SCRM_DATA_DIR: '/data' };
-  assert.deepEqual(configFromEnv(env), { secret: SECRET, runAs: '1000:1000', serverImage: 'server:1', openwaImage: 'openwa:1', hostDataDir: '/host/data', dataDir: '/data', hostAiEnv: '', network: 'wa-scrm', openwaWebVersion: '', maxSites: 4, minFreeMb: 1400, openwaMemoryMb: 1536, serverMemoryMb: 256 });
+  assert.deepEqual(configFromEnv(env), { secret: SECRET, runAs: '1000:1000', serverImage: 'server:1', openwaImage: 'openwa:1', hostDataDir: '/host/data', dataDir: '/data', hostAiEnv: '', network: 'wa-scrm', openwaWebVersion: '', openwaWebVersionSha256: '', maxSites: 4, minFreeMb: 1400, openwaMemoryMb: 1536, serverMemoryMb: 256 });
   assert.deepEqual(configFromEnv({ ...env, WA_SCRM_MAX_SITES: '3', WA_SCRM_MIN_FREE_MB: '900', WA_SCRM_RUN_AS: '1001:1002', WA_SCRM_NETWORK: 'other', WA_SCRM_HOST_AI_ENV: '/host/ai.env' }).maxSites, 3);
   // a number: a 0 is one and is meant; what is no whole number is refused
   const zero = configFromEnv({ ...env, WA_SCRM_MAX_SITES: '0', WA_SCRM_MIN_FREE_MB: '0', WA_SCRM_OPENWA_MEMORY_MB: '2048' });
@@ -521,6 +524,10 @@ test('the settings from the environment: what is needed is asked for, the secret
   // a WhatsApp Web build: taken as it is written; anything else is refused
   for (const value of ['2.3000.1055837054-alpha', '2.3000.1055837054']) assert.equal(configFromEnv({ ...env, WA_SCRM_OPENWA_WEB_VERSION: value }).openwaWebVersion, value);
   for (const value of ['latest', '2.3000', '2.3000.1055837054 ', '2.3000.1\nAPI_MASTER_KEY=x', 'v2.3000.1', '2.3000.1-ALPHA']) assert.throws(() => configFromEnv({ ...env, WA_SCRM_OPENWA_WEB_VERSION: value }), /WA_SCRM_OPENWA_WEB_VERSION must be a WhatsApp Web build/, JSON.stringify(value));
+  const goodSha = '2b7984d1b085b09228ce104d73c6cce41e20cb52453867bb739fe239f1e96ff3';
+  assert.equal(configFromEnv({ ...env, WA_SCRM_OPENWA_WEB_VERSION: '2.3000.1055837054-alpha', WA_SCRM_OPENWA_WEB_VERSION_SHA256: goodSha.toUpperCase() }).openwaWebVersionSha256, goodSha);
+  assert.throws(() => configFromEnv({ ...env, WA_SCRM_OPENWA_WEB_VERSION: '2.3000.1055837054-alpha', WA_SCRM_OPENWA_WEB_VERSION_SHA256: 'not-a-sha' }), /64-character hex/);
+  assert.throws(() => configFromEnv({ ...env, WA_SCRM_OPENWA_WEB_VERSION_SHA256: goodSha }), /requires WA_SCRM_OPENWA_WEB_VERSION/);
 });
 
 test('the lines name the action, the sub-site and the outcome — never a key or a secret', () => {
