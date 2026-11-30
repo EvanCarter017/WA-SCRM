@@ -27,7 +27,7 @@ for (const level of ['log', 'error']) {
 }
 
 // ---- the stand-in for OpenWA ----
-const gw = { sessions: new Map(), hooks: new Map(), sends: [], files: [], reacts: [], pins: [], pinLimit: false, calls: [], sendMode: 'ok', replies: new Map(), chats: new Map(), history: new Map(), contacts: new Map(), registered: new Map(), media: new Map(), pictures: new Map() };
+const gw = { sessions: new Map(), hooks: new Map(), sends: [], files: [], reacts: [], pins: [], pinLimit: false, msgActions: [], blocks: [], labels: new Map(), labelChats: new Map(), pinUnsupported: false, calls: [], sendMode: 'ok', replies: new Map(), chats: new Map(), history: new Map(), contacts: new Map(), registered: new Map(), media: new Map(), pictures: new Map() };
 const uuid = () => crypto.randomUUID();
 const gwSession = name => ({ id: uuid(), name, status: 'created', phone: null, pushName: null, connectedAt: null, lastActive: null, createdAt: new Date(clock).toISOString(), updatedAt: new Date(clock).toISOString(), lastError: null, restriction: null, engineLoaded: false });
 const publicHook = ({ secret, ...hook }) => hook;
@@ -121,11 +121,23 @@ const gateway = http.createServer((req, res) => {
       const wid = gw.registered.get(num) ?? null;
       return answer(200, { number: num, exists: wid !== null, whatsappId: wid });
     }
+    if (action === 'contacts' && fourth === 'block') {
+      if (!started) return fail(400, 'Bad Request', `Session '${sessionId}' is not active`);
+      if (session.status !== 'ready') return fail(409, 'Conflict', 'Session is not connected. The WhatsApp client is not ready.');
+      gw.blocks.push({ sessionId, method: req.method, contactId: decodeURIComponent(third) });
+      return answer(200, { ok: true });
+    }
     if (action === 'contacts') return gw.contacts.has(decodeURIComponent(third)) ? answer(200, gw.contacts.get(decodeURIComponent(third))) : fail(404, 'Not Found', 'Contact not found');
-    if (action === 'messages' && /^send-(text|image|video|audio|document)$/.test(third) && !fourth) {
+    if (action === 'labels') {
+      if (!started) return fail(400, 'Bad Request', `Session '${sessionId}' is not active`);
+      if (session.status !== 'ready') return fail(409, 'Conflict', 'Session is not connected. The WhatsApp client is not ready.');
+      if (!third) return answer(200, gw.labels.get(sessionId) || []);
+      if (fourth === 'chats') return answer(200, gw.labelChats.get(`${sessionId}:${decodeURIComponent(third)}`) || []);
+    }
+    if (action === 'messages' && /^(send-(text|image|video|audio|document)|reply)$/.test(third) && !fourth) {
       const key = req.headers['idempotency-key'];
       // A text is noted as it is, a file by its route, its fingerprint and what came with it.
-      if (third === 'send-text') gw.sends.push({ sessionId, key, body });
+      if (third === 'send-text' || third === 'reply') gw.sends.push({ sessionId, key, route: third, body });
       else gw.files.push({ route: third, key, chatId: body.chatId, mimetype: body.mimetype, filename: body.filename, caption: body.caption, sha: crypto.createHash('sha256').update(Buffer.from(body.base64, 'base64')).digest('hex') });
       if (!started) return fail(400, 'Bad Request', `Session '${sessionId}' is not active`);
       if (session.status !== 'ready') return fail(409, 'Conflict', 'Session is not connected. The WhatsApp client is not ready.');
@@ -134,6 +146,13 @@ const gateway = http.createServer((req, res) => {
       if (gw.sendMode === 'reused') return answer(422, { message: 'key reused', error: 'Unprocessable Entity', statusCode: 422, code: 'IDEMPOTENCY_KEY_REUSED' });
       if (!gw.replies.has(key)) gw.replies.set(key, { messageId: `true_${body.chatId}_3EB0${gw.replies.size}`, timestamp: Math.floor(clock / 1000) });
       return answer(201, gw.replies.get(key));
+    }
+    if (action === 'messages' && ['forward', 'pin', 'unpin', 'star', 'delete', 'edit'].includes(third) && !fourth) {
+      if (!started) return fail(400, 'Bad Request', `Session '${sessionId}' is not active`);
+      if (session.status !== 'ready') return fail(409, 'Conflict', 'Session is not connected. The WhatsApp client is not ready.');
+      if (third === 'pin' && gw.pinUnsupported) return fail(501, 'Not Implemented', 'Message pinning is not supported by this engine');
+      gw.msgActions.push({ sessionId, action: third, body });
+      return answer(200, { ok: true });
     }
     if (action === 'messages' && third === 'react' && !fourth) {
       if (!started) return fail(400, 'Bad Request', `Session '${sessionId}' is not active`);
@@ -496,7 +515,7 @@ test('sending: one message per request, however often the request is repeated', 
   const request = { account: 'a1', to: '15550001111@c.us', text: 'hello', requestId: 'req-00000001' };
   const sent = await post('/api/wa/send', request);
   assert.deepEqual([sent.status, sent.json], [200, { messageId: 'true_15550001111@c.us_3EB00', timestamp: clock }]);
-  assert.deepEqual(gw.sends, [{ sessionId: gwSessionOf('a1').id, key: 's1-req-00000001', body: { chatId: '15550001111@c.us', text: 'hello' } }]);
+  assert.deepEqual(gw.sends, [{ sessionId: gwSessionOf('a1').id, key: 's1-req-00000001', route: 'send-text', body: { chatId: '15550001111@c.us', text: 'hello' } }]);
   assert.deepEqual((await post('/api/wa/send', request)).json, sent.json);
   assert.equal(gw.sends.length, 1, 'the repeated request does not reach OpenWA');
   assert.deepEqual([(await post('/api/wa/send', { ...request, text: 'other' })).status, (await post('/api/wa/send', { ...request, text: 'other' })).json], [409, { error: 'request-conflict' }]);
@@ -1273,4 +1292,109 @@ test('POST /api/wa/check-number verifies registration, enriches profile, caches,
   const stillCached = await post('/api/wa/check-number', { account: 'a1', number: okNum });
   assert.equal(stillCached.status, 200);
   assert.equal(stillCached.json.cached, true);
+});
+
+test('WhatsApp message actions (reply, forward, pin/unpin, star, edit, delete), contact block, labels, and quoted/forwarded feed fields', async () => {
+  const session = gwSessionOf('a1');
+  session.status = 'ready';
+  const chat1 = '15550001111@c.us', chat2 = '15550002222@c.us';
+  const msgId = `false_${chat1}_MSG100`;
+  gw.sends.length = 0;
+  gw.msgActions.length = 0;
+  gw.blocks.length = 0;
+
+  // 1. Reply via POST /api/wa/send with quotedMessageId routes to /messages/reply and enforces idempotency
+  const rep = await post('/api/wa/send', { account: 'a1', to: chat1, text: 'Got it!', requestId: 'req-reply-0001', quotedMessageId: msgId });
+  assert.equal(rep.status, 200);
+  assert.equal(gw.sends.at(-1).route, 'reply');
+  assert.deepEqual(gw.sends.at(-1).body, { chatId: chat1, quotedMessageId: msgId, text: 'Got it!' });
+  assert.equal((await post('/api/wa/send', { account: 'a1', to: chat1, text: 'Got it!', requestId: 'req-reply-0001', quotedMessageId: 'false_other_999' })).status, 409);
+  assert.equal((await post('/api/wa/send', { account: 'a1', to: chat1, text: 'Bad', requestId: 'req-reply-0002', quotedMessageId: 'x' })).status, 400);
+
+  // 2. Forward to 1..5 targets (rejects >5 or duplicates)
+  const fwd = await post('/api/wa/forward', { account: 'a1', fromChat: chat1, toChats: [chat1, chat2], id: msgId });
+  assert.deepEqual([fwd.status, fwd.json], [200, { ok: true, results: [{ chat: chat1, ok: true }, { chat: chat2, ok: true }] }]);
+  assert.deepEqual(gw.msgActions.slice(-2).map(x => [x.action, x.body.toChatId]), [['forward', chat1], ['forward', chat2]]);
+  assert.equal((await post('/api/wa/forward', { account: 'a1', fromChat: chat1, toChats: [], id: msgId })).status, 400);
+  assert.equal((await post('/api/wa/forward', { account: 'a1', fromChat: chat1, toChats: [chat1, chat1], id: msgId })).status, 400);
+  assert.equal((await post('/api/wa/forward', { account: 'a1', fromChat: chat1, toChats: ['15550000001@c.us', '15550000002@c.us', '15550000003@c.us', '15550000004@c.us', '15550000005@c.us', '15550000006@c.us'], id: msgId })).status, 400);
+
+  // 3. Pin (24h / 7d / 30d), unsupported 501 mapping, and Unpin
+  const pin = await post('/api/wa/message/pin', { account: 'a1', chat: chat1, id: msgId, durationSeconds: 604800 });
+  assert.deepEqual([pin.status, pin.json], [200, { ok: true, durationSeconds: 604800 }]);
+  assert.deepEqual(gw.msgActions.at(-1).body, { chatId: chat1, messageId: msgId, durationSeconds: 604800 });
+  assert.equal((await post('/api/wa/message/pin', { account: 'a1', chat: chat1, id: msgId, durationSeconds: 12345 })).status, 400);
+  gw.pinUnsupported = true;
+  const pinUnsupported = await post('/api/wa/message/pin', { account: 'a1', chat: chat1, id: msgId, durationSeconds: 86400 });
+  assert.deepEqual([pinUnsupported.status, pinUnsupported.json], [501, { error: 'not-supported' }]);
+  gw.pinUnsupported = false;
+  const unpin = await post('/api/wa/message/unpin', { account: 'a1', chat: chat1, id: msgId });
+  assert.deepEqual([unpin.status, unpin.json], [200, { ok: true }]);
+
+  // 4. Star / unstar
+  const star = await post('/api/wa/message/star', { account: 'a1', chat: chat1, id: msgId, star: true });
+  assert.deepEqual([star.status, star.json], [200, { ok: true, star: true }]);
+  assert.deepEqual(gw.msgActions.at(-1).body, { chatId: chat1, messageId: msgId, star: true });
+  assert.equal((await post('/api/wa/message/star', { account: 'a1', chat: chat1, id: msgId, star: 'yes' })).status, 400);
+
+  // 5. Edit & Delete (forEveryone true / false)
+  const edited = await post('/api/wa/message/edit', { account: 'a1', chat: chat1, id: msgId, text: 'Updated text' });
+  assert.deepEqual([edited.status, edited.json], [200, { ok: true, text: 'Updated text' }]);
+  assert.deepEqual(gw.msgActions.at(-1).body, { chatId: chat1, messageId: msgId, body: 'Updated text' });
+  assert.equal((await post('/api/wa/message/edit', { account: 'a1', chat: chat1, id: msgId, text: '   ' })).status, 400);
+  const delAll = await post('/api/wa/message/delete', { account: 'a1', chat: chat1, id: msgId, forEveryone: true });
+  assert.deepEqual([delAll.status, delAll.json], [200, { ok: true, forEveryone: true }]);
+  assert.deepEqual(gw.msgActions.at(-1).body, { chatId: chat1, messageId: msgId, forEveryone: true });
+  const delMe = await post('/api/wa/message/delete', { account: 'a1', chat: chat1, id: msgId, forEveryone: false });
+  assert.deepEqual([delMe.status, delMe.json], [200, { ok: true, forEveryone: false }]);
+
+  // 6. Block / unblock contact
+  const blk = await post('/api/wa/contact/block', { account: 'a1', chat: chat1, block: true });
+  assert.deepEqual([blk.status, blk.json], [200, { ok: true, blocked: true }]);
+  const unblk = await post('/api/wa/contact/block', { account: 'a1', chat: chat1, block: false });
+  assert.deepEqual([unblk.status, unblk.json], [200, { ok: true, blocked: false }]);
+  assert.deepEqual(gw.blocks.map(b => [b.method, b.contactId]), [['POST', chat1], ['DELETE', chat1]]);
+
+  // 7. Labels: filters out WhatsApp built-in \u200e labels and returns user labels with individual chats
+  gw.labels.set(session.id, [
+    { id: '1', name: '\u200e未读', hexColor: 'undefined' },
+    { id: '2', name: '\u200e群组', hexColor: 'undefined' },
+    { id: '4', name: '已付款', hexColor: '#ff0066' },
+    { id: '5', name: '已发货', hexColor: 'undefined' },
+  ]);
+  gw.labelChats.set(`${session.id}:4`, [
+    { id: chat1, isGroup: false, kind: 'individual' },
+    { id: '1203630@g.us', isGroup: true, kind: 'group' },
+  ]);
+  gw.labelChats.set(`${session.id}:5`, [{ id: chat2, isGroup: false, kind: 'individual' }]);
+  const lbl = await call('/api/wa/labels?account=a1', { cookie: lin });
+  assert.deepEqual([lbl.status, lbl.json], [200, {
+    ok: true,
+    labels: [
+      { id: '4', name: '已付款', hexColor: '#ff0066', chats: [chat1] },
+      { id: '5', name: '已发货', hexColor: '', chats: [chat2] },
+    ],
+  }]);
+
+  // 8. Feed present() preserves quotedMessage and isForwarded
+  const cursor = link.store.lastEvent();
+  await deliver(session.id, 'message.received', {
+    id: `false_${chat1}_QF1`,
+    from: chat1,
+    to: '15550000000@c.us',
+    chatId: chat1,
+    body: 'Replying and forwarded',
+    type: 'text',
+    timestamp: Math.floor(clock / 1000),
+    fromMe: false,
+    isGroup: false,
+    kind: 'individual',
+    isForwarded: true,
+    quotedMessage: { id: msgId, body: 'Original question' },
+  });
+  await post('/api/wa/claim', { client: 'client-qf-01' });
+  const evs = (await feed('client-qf-01', cursor)).json.events;
+  assert.equal(evs.length, 1);
+  assert.deepEqual(evs[0].quoted, { id: msgId, body: 'Original question' });
+  assert.equal(evs[0].forwarded, true);
 });

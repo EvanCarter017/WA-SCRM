@@ -326,10 +326,13 @@
       <div class="wa-list-sub">${subtitle}</div>
       <div class="modal-body wa-list-body">
         ${searchBar}
-        <button type="button" class="wa-list-new-btn" id="wa-new-group-toggle" data-action="waToggleNewGroup">
-          <span class="wa-list-plus-circle">${icon('Plus')}</span>
-          <span>新建分组</span>
-        </button>
+        <div class="wa-list-top-actions">
+          <button type="button" class="wa-list-new-btn" id="wa-new-group-toggle" data-action="waToggleNewGroup">
+            <span class="wa-list-plus-circle">${icon('Plus')}</span>
+            <span>新建分组</span>
+          </button>
+          ${myAccounts().some(a => a.state === 'online') ? `<button type="button" class="wa-list-sync-btn" data-action="openwaImportWaLabels" title="从已连接的 WhatsApp Business 手机端导入自定义标签为分组">${icon('RefreshCw')}<span>从 WhatsApp 导入</span></button>` : ''}
+        </div>
         <div class="wa-list-creator" id="wa-group-creator" hidden>
           <div class="wa-list-creator-row">
             <input class="fid-input" id="wa-new-group-name" maxlength="30" placeholder="输入分组名称，如：已成交 ❤️、老客" aria-label="新分组名称">
@@ -554,8 +557,11 @@
   };
 
   toolsRailHTML = function(c) {
-    const t=(label,action,glyph,needs=false)=>`<button class="icon-button" data-action="${action}" ${fidActionID(c?.id||'')} aria-label="${label}" ${needs&&!c?'disabled':''}>${icon(glyph)}</button>`;
-    return `<aside class="tool-rail" aria-label="会话工具">${t('会话筛选','fidChatFilters','Bot')}${t('查看客户资料','profile','ContactRound',true)}${t('安排客户跟进','followup','ListOrdered',true)}${t('客户标签','assignTags','Tags',true)}${t('查看客户备注','profileNote','StickyNote',true)}<span class="tool-separator"></span>${t('刷新视图','refreshUI','RefreshCw')}</aside>`;
+    const t=(label,action,glyph,needs=false,cls='')=>`<button class="icon-button${cls?' '+cls:''}" data-action="${action}" ${fidActionID(c?.id||'')} aria-label="${label}" title="${label}" ${needs&&!c?'disabled':''}>${icon(glyph)}</button>`;
+    const starCount = c ? (data.messages[c.id] || []).filter(m => m.starred && !m.revoked).length : 0;
+    const starBtn = `<button class="icon-button${starCount?' has-dot':''}" data-action="openwaShowStarred" ${fidActionID(c?.id||'')} aria-label="星标消息" title="${starCount ? '星标消息（'+starCount+' 条）' : '星标消息'}" ${!c?'disabled':''}>${icon('Star')}${starCount?`<span class="tool-badge">${starCount>99?'99+':starCount}</span>`:''}</button>`;
+    const blockBtn = t(c?.blocked ? '取消拉黑联系人' : '拉黑联系人','openwaToggleBlock','Ban',true,c?.blocked?'is-danger-active':'');
+    return `<aside class="tool-rail" aria-label="会话工具">${t('会话筛选','fidChatFilters','Bot')}${t('查看客户资料','profile','ContactRound',true)}${t('安排客户跟进','followup','ListOrdered',true)}${t('客户标签','assignTags','Tags',true)}${t('查看客户备注','profileNote','StickyNote',true)}${starBtn}${blockBtn}<span class="tool-separator"></span>${t('刷新视图','refreshUI','RefreshCw')}</aside>`;
   };
   const fidOldFillQuick=fillQuick;
   fillQuick = function(id) {

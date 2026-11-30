@@ -12,7 +12,11 @@
 //   POST /api/wa/link/stop { account }           stops a session that is still waiting for a scan (aligns with WhatsApp Web)
 //   GET  /api/wa/link?account=<id>               the number's state; while it waits for the scan, the QR code
 //   POST /api/wa/unlink  { account }             unlinks the phone and removes the session
-//   POST /api/wa/send    { account, to, text, requestId }
+//   POST /api/wa/send    { account, to, text, requestId, quotedMessageId? }
+//   POST /api/wa/forward { account, fromChat, toChats, id }
+//   POST /api/wa/message/pin|unpin|star|delete|edit
+//   POST /api/wa/contact/block { account, chat, block }
+//   GET  /api/wa/labels?account=<id>             WhatsApp Business labels and their chats
 //   POST /api/wa/claim   { client }              this page takes the event feed over from any other page
 //   GET  /api/wa/events?after=<seq>&client=<id>&wait=<seconds>
 //   POST /api/wa/hook                            deliveries from OpenWA, stored before they are acknowledged
@@ -104,7 +108,7 @@ const RECEIPTS_BEFORE = ['delivered', 'read', 'played'];
 const STATUS = {
   'invalid-request': 400, 'send-refused': 400, 'not-signed-in': 401, 'bad-signature': 401, 'password-change-required': 403, 'forbidden': 403,
   'read-only': 403, 'unknown-account': 404, 'media-unavailable': 404, 'not-connected': 409, 'not-audio': 415, 'no-speech': 422, 'rate-limited': 429, 'transcription-failed': 502, 'request-conflict': 409, 'outcome-unknown': 409, 'taken-over': 409,
-  'too-long': 413, 'gateway-refused': 502, 'gateway-unreachable': 502, 'gateway-failed': 502, 'not-configured': 503,
+  'too-long': 413, 'not-supported': 501, 'gateway-refused': 502, 'gateway-unreachable': 502, 'gateway-failed': 502, 'not-configured': 503,
 };
 const problem = (code, extra = {}) => Object.assign(new Error(code), { code, ...extra });
 const digits = value => String(value || '').replace(/\D/g, '');
@@ -262,6 +266,9 @@ function present({ seq, account, name, at, body }) {
     const chat = String(d.chatId || (fromMe ? d.to : d.from) || '');
     const number = /^([0-9]{5,20})@c\.us$/.exec(chat);
     const adReferral = normalizeAdReferral(d.adReferral || d.referral || d.ctwaContext);
+    const quoted = d.quotedMessage && typeof d.quotedMessage === 'object' && (d.quotedMessage.id || d.quotedMessage.body)
+      ? { id: String(d.quotedMessage.id || ''), body: String(d.quotedMessage.body || '').slice(0, 500) }
+      : null;
     return {
       ...event, kind: 'message', id: String(d.id || ''), chat, fromMe, type: String(d.type || 'text'), text: String(d.body || ''),
       at: Number(d.timestamp) > 0 ? Number(d.timestamp) * 1000 : Date.parse(at),
@@ -269,6 +276,8 @@ function present({ seq, account, name, at, body }) {
       phone: digits(fromMe ? '' : d.senderPhone) || (number ? number[1] : ''),
       media: d.media ? { mime: String(d.media.mimetype || ''), name: String(d.media.filename || ''), size: Number(d.media.sizeBytes) || 0 } : null,
       ...(adReferral ? { adReferral } : {}),
+      ...(quoted ? { quoted } : {}),
+      ...(d.isForwarded === true ? { forwarded: true } : {}),
       // Fetched while catching up, not delivered as it happened: the page takes it over without treating it as news.
       ...(name === 'sync.message' ? { history: true } : {}),
     };
@@ -785,21 +794,25 @@ function create({ dir, siteId, site, now = () => Date.now(), sync = { every: SYN
     'POST /api/wa/send': async req => {
       employee(req);
       const config = settings();
-      const { account, to, text, requestId } = await readJson(req);
+      const { account, to, text, requestId, quotedMessageId } = await readJson(req);
+      const quoteId = quotedMessageId === undefined || quotedMessageId === null || quotedMessageId === '' ? '' : quotedMessageId;
       if (typeof text !== 'string' || !text.trim() || typeof to !== 'string' || !CHAT.test(to) || typeof requestId !== 'string' || !CLIENT.test(requestId)) throw problem('invalid-request');
+      if (quoteId && (typeof quoteId !== 'string' || !MESSAGE.test(quoteId))) throw problem('invalid-request');
       if (text.length > MAX_TEXT) throw problem('too-long');
       const row = store.account(typeof account === 'string' ? account : '');
       if (!row) throw problem('unknown-account');
-      const digest = crypto.createHash('sha256').update(JSON.stringify([row.id, to, text])).digest('hex');
+      const digest = crypto.createHash('sha256').update(JSON.stringify(quoteId ? [row.id, to, text, quoteId] : [row.id, to, text])).digest('hex');
       const earlier = store.request(requestId);
       if (earlier && earlier.digest !== digest) throw problem('request-conflict');
       if (earlier?.outcome) return JSON.parse(earlier.outcome);
       if (!earlier) store.addRequest(requestId, digest);
-      const answer = await ask(config, 'POST', `/api/sessions/${row.session}/messages/send-text`, { chatId: to, text }, { 'Idempotency-Key': `${siteId}-${requestId}` });
-      if (answer.status === 201 && answer.body?.messageId) {
+      const endpoint = quoteId ? `/api/sessions/${row.session}/messages/reply` : `/api/sessions/${row.session}/messages/send-text`;
+      const payload = quoteId ? { chatId: to, quotedMessageId: quoteId, text } : { chatId: to, text };
+      const answer = await ask(config, 'POST', endpoint, payload, { 'Idempotency-Key': `${siteId}-${requestId}` });
+      if ((answer.status === 201 || answer.status === 200) && answer.body?.messageId) {
         const outcome = { messageId: String(answer.body.messageId), timestamp: Number(answer.body.timestamp) > 0 ? Number(answer.body.timestamp) * 1000 : now() };
         store.finishRequest(requestId, outcome);
-        console.log(`wa send ok account=${row.id} chars=${text.length}`);
+        console.log(`wa send ok account=${row.id} chars=${text.length}${quoteId ? ' reply=1' : ''}`);
         return outcome;
       }
       const code = answer.status === 422 ? 'request-conflict' : answer.status === 400 ? 'send-refused' : answer.status === 404 ? 'not-connected'
@@ -920,6 +933,188 @@ function create({ dir, siteId, site, now = () => Date.now(), sync = { every: SYN
       if (answer.status === 200 || answer.status === 201) return { ok: true, emoji };
       const code = answer.status === 400 ? 'send-refused' : answer.status === 404 ? 'media-unavailable' : answer.status === 409 ? 'not-connected' : 'gateway-failed';
       throw problem(code);
+    },
+    'POST /api/wa/forward': async req => {
+      employee(req);
+      const config = settings();
+      const body = await readJson(req);
+      const account = typeof body.account === 'string' ? body.account : '';
+      const fromChat = typeof body.fromChat === 'string' ? body.fromChat : '';
+      const id = typeof body.id === 'string' ? body.id : '';
+      const rawTargets = Array.isArray(body.toChats) ? body.toChats : [];
+      const toChats = [...new Set(rawTargets.filter(t => typeof t === 'string'))];
+      if (!ACCOUNT.test(account) || !CHAT.test(fromChat) || !MESSAGE.test(id) || !toChats.length || toChats.length > 5 || toChats.length !== rawTargets.length || !toChats.every(t => CHAT.test(t))) throw problem('invalid-request');
+      const row = store.account(account);
+      if (!row) throw problem('unknown-account');
+      const results = [];
+      for (const toChat of toChats) {
+        const answer = await ask(config, 'POST', `/api/sessions/${row.session}/messages/forward`, { fromChatId: fromChat, toChatId: toChat, messageId: id });
+        if (answer.status === 200 || answer.status === 201) {
+          results.push({ chat: toChat, ok: true });
+        } else {
+          const code = answer.status === 501 || (answer.status === 400 && /not supported/i.test(String(answer.body?.message || ''))) ? 'not-supported'
+            : answer.status === 400 ? 'send-refused' : answer.status === 404 ? 'media-unavailable' : answer.status === 409 ? 'not-connected' : 'gateway-failed';
+          if (code === 'not-connected') throw problem(code);
+          results.push({ chat: toChat, ok: false, error: code });
+        }
+      }
+      if (results.every(r => !r.ok)) throw problem(results[0].error);
+      console.log(`wa forward ok account=${row.id} sent=${results.filter(r => r.ok).length}/${results.length}`);
+      return { ok: true, results };
+    },
+    'POST /api/wa/message/pin': async req => {
+      employee(req);
+      const config = settings();
+      const body = await readJson(req);
+      const account = typeof body.account === 'string' ? body.account : '';
+      const chat = typeof body.chat === 'string' ? body.chat : '';
+      const id = typeof body.id === 'string' ? body.id : '';
+      const durationSeconds = body.durationSeconds === undefined ? 604800 : Number(body.durationSeconds);
+      if (!ACCOUNT.test(account) || !CHAT.test(chat) || !MESSAGE.test(id) || ![86400, 604800, 2592000].includes(durationSeconds)) throw problem('invalid-request');
+      const row = store.account(account);
+      if (!row) throw problem('unknown-account');
+      const answer = await ask(config, 'POST', `/api/sessions/${row.session}/messages/pin`, { chatId: chat, messageId: id, durationSeconds });
+      if (answer.status === 200 || answer.status === 201) {
+        console.log(`wa msg-pin ok account=${row.id} duration=${durationSeconds}`);
+        return { ok: true, durationSeconds };
+      }
+      const code = answer.status === 501 || (answer.status === 400 && /not supported/i.test(String(answer.body?.message || ''))) ? 'not-supported'
+        : answer.status === 400 ? 'send-refused' : answer.status === 404 ? 'media-unavailable' : answer.status === 409 ? 'not-connected' : 'gateway-failed';
+      throw problem(code);
+    },
+    'POST /api/wa/message/unpin': async req => {
+      employee(req);
+      const config = settings();
+      const body = await readJson(req);
+      const account = typeof body.account === 'string' ? body.account : '';
+      const chat = typeof body.chat === 'string' ? body.chat : '';
+      const id = typeof body.id === 'string' ? body.id : '';
+      if (!ACCOUNT.test(account) || !CHAT.test(chat) || !MESSAGE.test(id)) throw problem('invalid-request');
+      const row = store.account(account);
+      if (!row) throw problem('unknown-account');
+      const answer = await ask(config, 'POST', `/api/sessions/${row.session}/messages/unpin`, { chatId: chat, messageId: id });
+      if (answer.status === 200 || answer.status === 201) {
+        console.log(`wa msg-unpin ok account=${row.id}`);
+        return { ok: true };
+      }
+      const code = answer.status === 501 || (answer.status === 400 && /not supported/i.test(String(answer.body?.message || ''))) ? 'not-supported'
+        : answer.status === 400 ? 'send-refused' : answer.status === 404 ? 'media-unavailable' : answer.status === 409 ? 'not-connected' : 'gateway-failed';
+      throw problem(code);
+    },
+    'POST /api/wa/message/star': async req => {
+      employee(req);
+      const config = settings();
+      const body = await readJson(req);
+      const account = typeof body.account === 'string' ? body.account : '';
+      const chat = typeof body.chat === 'string' ? body.chat : '';
+      const id = typeof body.id === 'string' ? body.id : '';
+      const star = body.star;
+      if (!ACCOUNT.test(account) || !CHAT.test(chat) || !MESSAGE.test(id) || typeof star !== 'boolean') throw problem('invalid-request');
+      const row = store.account(account);
+      if (!row) throw problem('unknown-account');
+      const answer = await ask(config, 'POST', `/api/sessions/${row.session}/messages/star`, { chatId: chat, messageId: id, star });
+      if (answer.status === 200 || answer.status === 201) {
+        console.log(`wa msg-star ok account=${row.id} star=${star ? 1 : 0}`);
+        return { ok: true, star };
+      }
+      const code = answer.status === 501 || (answer.status === 400 && /not supported/i.test(String(answer.body?.message || ''))) ? 'not-supported'
+        : answer.status === 400 ? 'send-refused' : answer.status === 404 ? 'media-unavailable' : answer.status === 409 ? 'not-connected' : 'gateway-failed';
+      throw problem(code);
+    },
+    'POST /api/wa/message/delete': async req => {
+      employee(req);
+      const config = settings();
+      const body = await readJson(req);
+      const account = typeof body.account === 'string' ? body.account : '';
+      const chat = typeof body.chat === 'string' ? body.chat : '';
+      const id = typeof body.id === 'string' ? body.id : '';
+      const forEveryone = body.forEveryone;
+      if (!ACCOUNT.test(account) || !CHAT.test(chat) || !MESSAGE.test(id) || typeof forEveryone !== 'boolean') throw problem('invalid-request');
+      const row = store.account(account);
+      if (!row) throw problem('unknown-account');
+      const answer = await ask(config, 'POST', `/api/sessions/${row.session}/messages/delete`, { chatId: chat, messageId: id, forEveryone });
+      if (answer.status === 200 || answer.status === 201) {
+        console.log(`wa msg-delete ok account=${row.id} everyone=${forEveryone ? 1 : 0}`);
+        return { ok: true, forEveryone };
+      }
+      const code = answer.status === 501 || (answer.status === 400 && /not supported/i.test(String(answer.body?.message || ''))) ? 'not-supported'
+        : answer.status === 400 ? 'send-refused' : answer.status === 404 ? 'media-unavailable' : answer.status === 409 ? 'not-connected' : 'gateway-failed';
+      throw problem(code);
+    },
+    'POST /api/wa/message/edit': async req => {
+      employee(req);
+      const config = settings();
+      const body = await readJson(req);
+      const account = typeof body.account === 'string' ? body.account : '';
+      const chat = typeof body.chat === 'string' ? body.chat : '';
+      const id = typeof body.id === 'string' ? body.id : '';
+      const text = typeof body.text === 'string' ? body.text.trim() : '';
+      if (!ACCOUNT.test(account) || !CHAT.test(chat) || !MESSAGE.test(id) || !text) throw problem('invalid-request');
+      if (text.length > MAX_TEXT) throw problem('too-long');
+      const row = store.account(account);
+      if (!row) throw problem('unknown-account');
+      const answer = await ask(config, 'POST', `/api/sessions/${row.session}/messages/edit`, { chatId: chat, messageId: id, body: text });
+      if (answer.status === 200 || answer.status === 201) {
+        console.log(`wa msg-edit ok account=${row.id} chars=${text.length}`);
+        return { ok: true, text };
+      }
+      const code = answer.status === 501 || (answer.status === 400 && /not supported/i.test(String(answer.body?.message || ''))) ? 'not-supported'
+        : answer.status === 400 ? 'send-refused' : answer.status === 404 ? 'media-unavailable' : answer.status === 409 ? 'not-connected' : 'gateway-failed';
+      throw problem(code);
+    },
+    'POST /api/wa/contact/block': async req => {
+      employee(req);
+      const config = settings();
+      const body = await readJson(req);
+      const account = typeof body.account === 'string' ? body.account : '';
+      const chat = typeof body.chat === 'string' ? body.chat : '';
+      const block = body.block;
+      if (!ACCOUNT.test(account) || !CHAT.test(chat) || typeof block !== 'boolean') throw problem('invalid-request');
+      const row = store.account(account);
+      if (!row) throw problem('unknown-account');
+      const answer = await ask(config, block ? 'POST' : 'DELETE', `/api/sessions/${row.session}/contacts/${encodeURIComponent(chat)}/block`);
+      if (answer.status === 200 || answer.status === 201 || answer.status === 204) {
+        console.log(`wa block ok account=${row.id} block=${block ? 1 : 0}`);
+        return { ok: true, blocked: block };
+      }
+      const code = answer.status === 501 || (answer.status === 400 && /not supported/i.test(String(answer.body?.message || ''))) ? 'not-supported'
+        : answer.status === 400 ? 'send-refused' : answer.status === 404 ? 'media-unavailable' : answer.status === 409 ? 'not-connected' : 'gateway-failed';
+      throw problem(code);
+    },
+    'GET /api/wa/labels': async (req, url) => {
+      employee(req);
+      const config = settings();
+      const account = url.searchParams.get('account') || '';
+      if (!ACCOUNT.test(account)) throw problem('invalid-request');
+      const row = store.account(account);
+      if (!row) throw problem('unknown-account');
+      const list = await ask(config, 'GET', `/api/sessions/${row.session}/labels`);
+      if (list.status !== 200 || !Array.isArray(list.body)) {
+        const code = list.status === 501 || (list.status === 400 && /not supported|business/i.test(String(list.body?.message || ''))) ? 'not-supported'
+          : list.status === 409 ? 'not-connected' : 'gateway-failed';
+        throw problem(code);
+      }
+      const labels = [];
+      for (const raw of list.body.slice(0, 50)) {
+        const id = String(raw?.id || '').trim();
+        const name = String(raw?.name || '');
+        if (!id || !name.trim() || /^[\u200e\u200f]/.test(name)) continue;
+        const cleanName = name.trim().slice(0, 30);
+        const rawHex = String(raw?.hexColor || '').trim();
+        const hexColor = /^#[0-9a-f]{6}$/i.test(rawHex) ? rawHex : '';
+        let chats = [];
+        try {
+          const ch = await ask(config, 'GET', `/api/sessions/${row.session}/labels/${encodeURIComponent(id)}/chats`);
+          if (ch.status === 200 && Array.isArray(ch.body)) {
+            chats = ch.body
+              .filter(c => c && !c.isGroup && (c.kind || 'individual') === 'individual' && typeof c.id === 'string' && CHAT.test(c.id))
+              .map(c => c.id);
+          }
+        } catch {}
+        labels.push({ id, name: cleanName, hexColor, chats });
+      }
+      console.log(`wa labels ok account=${row.id} count=${labels.length}`);
+      return { ok: true, labels };
     },
     'POST /api/wa/pin': async req => {
       employee(req);
