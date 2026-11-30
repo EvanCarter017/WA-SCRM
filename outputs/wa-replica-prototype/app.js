@@ -2716,9 +2716,9 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
   const openwaClock = (at = Date.now()) => lcFormatClock(at);
   const openwaDayOf = at => lcLocalDateStr(at);
   // How a message's day and time are shown. Messages from before the real connection carry a text only.
-  const openwaDayLabel = m => !m.at ? (m.time.startsWith('昨天') ? '昨天' : '今天')
+  const openwaDayLabel = m => !m.at ? (String(m.time || '').startsWith('昨天') ? '昨天' : '今天')
     : openwaDayOf(m.at) === openwaDayOf(Date.now()) ? '今天' : openwaDayOf(m.at) === lcPrevDateStr(Date.now()) ? '昨天' : openwaDayOf(m.at);
-  const openwaTimeLabel = m => m.at ? openwaClock(m.at) : m.time.replace('昨天 ', '');
+  const openwaTimeLabel = m => m.at ? openwaClock(m.at) : String(m.time || '').replace('昨天 ', '');
   const openwaLastLabel = c => !c.lastAt ? c.last
     : openwaDayOf(c.lastAt) === openwaDayOf(Date.now()) ? openwaClock(c.lastAt) : openwaDayOf(c.lastAt) === lcPrevDateStr(Date.now()) ? '昨天' : openwaDayOf(c.lastAt).slice(5);
   // The conversation with the latest message comes first; conversations without a real message keep their order after them.
@@ -4127,7 +4127,7 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
       const targetChat = p.waChat || (fidPhoneDigits(p.phone) + '@c.us');
       const searchKey = `${p.name || ''} ${p.phone || ''}`.toLowerCase();
       return `<label class="wa-fwd-row" data-fwd-search="${esc(searchKey)}">
-        <input type="checkbox" class="wa-list-check wa-fwd-check" name="targets" value="${esc(targetChat)}">
+        <input type="checkbox" class="wa-list-check wa-fwd-check" name="targets" value="${esc(targetChat)}" data-cid="${esc(p.id)}">
         ${avatar(p, 'small')}
         <span class="wa-fwd-info"><strong>${esc(p.name)}${p.id === c.id ? ' <em>当前会话</em>' : ''}</strong><small>${esc(p.phone || targetChat)}</small></span>
       </label>`;
@@ -4171,21 +4171,31 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
     form?.addEventListener('submit', async e => {
       e.preventDefault();
       e.stopPropagation();
-      const targets = [...form.querySelectorAll('.wa-fwd-check:checked')].map(box => box.value);
+      const pickedBoxes = [...form.querySelectorAll('.wa-fwd-check:checked')];
+      const targets = pickedBoxes.map(box => box.value);
+      const targetCids = pickedBoxes.map(box => box.dataset.cid).filter(Boolean);
       if (!targets.length || targets.length > 5) return;
-      if (submitBtn) { submitBtn.disabled = true; submitBtn.textContent = '转发中…'; }
-      const answer = await openwaCall('POST', 'forward', { account: c.account, fromChat: c.waChat, toChats: targets, ids: msgs.map(x => x.wa) });
-      if (answer.status !== 200) {
-        if (submitBtn) { submitBtn.disabled = false; submitBtn.innerHTML = `${icon('Forward')}<span>转发</span>`; paintIcons(submitBtn); }
-        return toast(openwaProblem(answer));
-      }
-      const okCount = Array.isArray(answer.body?.results) ? answer.body.results.filter(r => r.ok).length : targets.length;
+      const jumpTarget = customer(targetCids[targetCids.length - 1]);
+      // Align with WhatsApp Web: close the modal & exit multi-select immediately and jump into the target chat.
       openwaExitMsgSelect(false);
       close();
-      openwaRefresh();
+      if (jumpTarget) {
+        if (ui.account !== 'all' && ui.account !== jumpTarget.account) ui.account = jumpTarget.account;
+        Object.assign(ui, { customer: jumpTarget.id, query: '', conversationFilter: 'all', mobileChat: true });
+        fid.waTab = 'chat';
+        fid.chatOpen = true;
+        jumpTarget.unread = 0;
+      }
+      render();
+      requestAnimationFrame(openwaShowEnd);
+      toast(msgs.length > 1 ? `正在转发 ${msgs.length} 条消息…` : '正在转发消息…');
+      const answer = await openwaCall('POST', 'forward', { account: c.account, fromChat: c.waChat, toChats: targets, ids: msgs.map(x => x.wa) });
+      if (answer.status !== 200) return toast(openwaProblem(answer));
+      const okCount = Array.isArray(answer.body?.results) ? answer.body.results.filter(r => r.ok).length : targets.length;
+      if (selectedCustomer() === jumpTarget) requestAnimationFrame(openwaShowEnd);
       toast(msgs.length > 1
-        ? `已将 ${msgs.length} 条消息转发给 ${okCount} 个会话。`
-        : (okCount === targets.length ? `已转发给 ${okCount} 个会话。` : `已成功转发 ${okCount}/${targets.length} 个会话。`));
+        ? `已将 ${msgs.length} 条消息转发给${targets.length === 1 && jumpTarget ? `「${jumpTarget.name}」` : ` ${okCount} 个会话`}。`
+        : (targets.length === 1 && jumpTarget ? `已转发给「${jumpTarget.name}」。` : `已成功转发 ${okCount}/${targets.length} 个会话。`));
     });
     search?.focus();
   }
