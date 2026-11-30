@@ -1311,10 +1311,15 @@ test('WhatsApp message actions (reply, forward, pin/unpin, star, edit, delete), 
   assert.equal((await post('/api/wa/send', { account: 'a1', to: chat1, text: 'Got it!', requestId: 'req-reply-0001', quotedMessageId: 'false_other_999' })).status, 409);
   assert.equal((await post('/api/wa/send', { account: 'a1', to: chat1, text: 'Bad', requestId: 'req-reply-0002', quotedMessageId: 'x' })).status, 400);
 
-  // 2. Forward to 1..5 targets (rejects >5 or duplicates)
+  // 2. Forward single id or multi-message ids to 1..5 targets (rejects >5 chats, >30 msgs, or duplicates)
   const fwd = await post('/api/wa/forward', { account: 'a1', fromChat: chat1, toChats: [chat1, chat2], id: msgId });
   assert.deepEqual([fwd.status, fwd.json], [200, { ok: true, results: [{ chat: chat1, ok: true }, { chat: chat2, ok: true }] }]);
   assert.deepEqual(gw.msgActions.slice(-2).map(x => [x.action, x.body.toChatId]), [['forward', chat1], ['forward', chat2]]);
+  const msgId2 = `false_${chat1}_MSG101`;
+  const fwdMulti = await post('/api/wa/forward', { account: 'a1', fromChat: chat1, toChats: [chat2], ids: [msgId, msgId2] });
+  assert.deepEqual([fwdMulti.status, fwdMulti.json], [200, { ok: true, results: [{ chat: chat2, ok: true }] }]);
+  assert.deepEqual(gw.msgActions.slice(-2).map(x => [x.body.toChatId, x.body.messageId]), [[chat2, msgId], [chat2, msgId2]]);
+  assert.equal((await post('/api/wa/forward', { account: 'a1', fromChat: chat1, toChats: [chat2], ids: [msgId, msgId] })).status, 400);
   assert.equal((await post('/api/wa/forward', { account: 'a1', fromChat: chat1, toChats: [], id: msgId })).status, 400);
   assert.equal((await post('/api/wa/forward', { account: 'a1', fromChat: chat1, toChats: [chat1, chat1], id: msgId })).status, 400);
   assert.equal((await post('/api/wa/forward', { account: 'a1', fromChat: chat1, toChats: ['15550000001@c.us', '15550000002@c.us', '15550000003@c.us', '15550000004@c.us', '15550000005@c.us', '15550000006@c.us'], id: msgId })).status, 400);

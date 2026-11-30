@@ -489,7 +489,7 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
   }
   function messagesHTML(c,{list=conversationMessages(c),showTranslation=ui.receiveTranslation,emptyHint='输入消息，或选择快捷回复开始。'}={}) {
     if(!list.length)return empty('还没有会话消息',emptyHint);
-    let lastDay='';return list.map(m=>{const day=openwaDayLabel(m),separator=day!==lastDay?'<div class="day-separator">'+day+'</div>':'';lastDay=day;const meta='<span class="message-meta">'+(typeof openwaMessageMetaPrefix==='function'?openwaMessageMetaPrefix(m):'')+esc(openwaTimeLabel(m))+(m.side==='out'?openwaMessageMark(m):'')+'</span>',caption=openwaCaption(c,m),shown=m.translated&&showTranslation;const pm=typeof priceMatchSideHTML==='function'?priceMatchSideHTML(c,m):'';return separator+'<div class="message-row '+(m.side==='out'?'out':'')+(m.revoked?' is-revoked':'')+(pm?' has-price-match':'')+'" data-msg-id="'+esc(m.id||'')+'"'+(m.wa?' data-wa-id="'+esc(m.wa)+'"':'')+'>'+openwaMessageAvatarHTML(c,m)+'<div class="message-col"><div class="message-bubble">'+openwaMediaHTML(c,m)+(caption?'<div class="message-text">'+esc(caption)+(shown?'':meta)+'</div>':'')+(m.attachment?'<div class="attachment">'+icon('File')+esc(m.attachment)+'</div>':'')+(shown?'<div class="message-translation"><span class="translation-label">'+icon('Languages')+'译文</span><div>'+esc(m.translated)+meta+'</div></div>':'')+(caption||shown?'':meta)+'</div>'+openwaReactionsHTML(m)+'</div>'+pm+'</div>'}).join('');
+    let lastDay='';return list.map(m=>{const day=openwaDayLabel(m),separator=day!==lastDay?'<div class="day-separator">'+day+'</div>':'';lastDay=day;const meta='<span class="message-meta">'+(typeof openwaMessageMetaPrefix==='function'?openwaMessageMetaPrefix(m):'')+esc(openwaTimeLabel(m))+(m.side==='out'?openwaMessageMark(m):'')+'</span>',caption=openwaCaption(c,m),shown=m.translated&&showTranslation;const pm=typeof priceMatchSideHTML==='function'?priceMatchSideHTML(c,m):'';return separator+'<div class="message-row '+(m.side==='out'?'out':'')+(m.revoked?' is-revoked':'')+(pm?' has-price-match':'')+(typeof openwaMsgRowClass==='function'?openwaMsgRowClass(c,m):'')+'" data-msg-id="'+esc(m.id||'')+'"'+(m.wa?' data-wa-id="'+esc(m.wa)+'"':'')+'>'+(typeof openwaMsgCheckHTML==='function'?openwaMsgCheckHTML(c,m):'')+openwaMessageAvatarHTML(c,m)+'<div class="message-col"><div class="message-bubble">'+openwaMediaHTML(c,m)+(caption?'<div class="message-text">'+esc(caption)+(shown?'':meta)+'</div>':'')+(m.attachment?'<div class="attachment">'+icon('File')+esc(m.attachment)+'</div>':'')+(shown?'<div class="message-translation"><span class="translation-label">'+icon('Languages')+'译文</span><div>'+esc(m.translated)+meta+'</div></div>':'')+(caption||shown?'':meta)+'</div>'+openwaReactionsHTML(m)+'</div>'+pm+'</div>'}).join('');
   }
   function composerHTML(c) {
     const d=draft(c),online=account(c.account)?.state==='online',enabled=online&&(d.text.trim()||ui.attachment);
@@ -3193,6 +3193,11 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
 
   const openwaBaseChat = chatHTML;
   chatHTML = function(c) {
+    if (openwaMsgSelect.active && openwaMsgSelect.customerId !== c.id) {
+      openwaMsgSelect.active = false;
+      openwaMsgSelect.customerId = '';
+      openwaMsgSelect.ids.clear();
+    }
     const a = account(c.account);
     let chat = openwaBaseChat(c);
     if (!a) return chat;
@@ -3225,6 +3230,12 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
     if (topBanners) chat = chat.replace('<div class="messages"', () => topBanners + '<div class="messages"');
     // While a file is on its way the send button waits.
     if (openwaFiles.get(c.id)?.sending) chat = chat.replace('data-action="send" aria-label="发送消息">', 'data-action="send" aria-label="发送消息" disabled>');
+    if (openwaIsMsgSelectMode(c)) {
+      chat = chat.replace('<section class="chat-pane', '<section class="chat-pane is-msg-selecting');
+      chat = chat.replace('<div class="messages"', '<div class="messages is-msg-select"');
+      const endIdx = chat.lastIndexOf('</section>');
+      if (endIdx >= 0) chat = chat.slice(0, endIdx) + openwaMsgSelectBarHTML(c) + chat.slice(endIdx);
+    }
     return chat;
   };
 
@@ -3692,8 +3703,185 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
   const OPENWA_EMOJI_RECENT_KEY = 'wa-scrm-recent-emoji-v1';
   const OPENWA_QUICK_REACTIONS = ['👍', '❤️', '😂', '😮', '😢', '🙏'];
   const OPENWA_EDIT_WINDOW_MS = 15 * 60 * 1000;
+  const OPENWA_MSG_SELECT_MAX = 30;
   const openwaReplyMap = new Map();
   const openwaPinCycle = new Map();
+  const openwaMsgSelect = { active: false, customerId: '', ids: new Set() };
+  function openwaIsMsgSelectMode(c) {
+    return Boolean(openwaMsgSelect.active && c && openwaMsgSelect.customerId === c.id);
+  }
+  function openwaMsgRowClass(c, m) {
+    if (!openwaIsMsgSelectMode(c) || !m) return '';
+    return openwaMsgSelect.ids.has(m.id) ? ' is-msg-selected' : (m.revoked ? ' is-msg-unselectable' : '');
+  }
+  function openwaMsgCheckHTML(c, m) {
+    if (!openwaIsMsgSelectMode(c) || !m) return '';
+    const checked = openwaMsgSelect.ids.has(m.id);
+    const disabled = Boolean(m.revoked);
+    return `<span class="wa-msg-check-wrap" aria-hidden="true"><span class="wa-msg-check${checked ? ' checked' : ''}${disabled ? ' is-disabled' : ''}">${checked ? icon('Check') : ''}</span></span>`;
+  }
+  function openwaSelectedMessages(c) {
+    if (!c || !openwaIsMsgSelectMode(c)) return [];
+    return (data.messages[c.id] || [])
+      .filter(m => m && !m.revoked && openwaMsgSelect.ids.has(m.id))
+      .sort((a, b) => (a.at || 0) - (b.at || 0));
+  }
+  function openwaMsgSelectBarHTML(c) {
+    const picked = openwaSelectedMessages(c);
+    const count = picked.length;
+    const waCount = picked.filter(m => Boolean(m.wa)).length;
+    const copyCount = picked.filter(m => Boolean(openwaCopyableText(c, m))).length;
+    return `<div class="wa-msg-select-bar" role="region" aria-label="多选消息操作栏">
+      <div class="wa-msg-sel-left">
+        <button type="button" class="icon-button wa-msg-sel-close" data-wa-sel-exit="1" aria-label="取消多选" title="取消多选 (Esc)">${icon('X')}</button>
+        <span class="wa-msg-sel-count" id="wa-msg-sel-count">已选 ${count} 项</span>
+      </div>
+      <div class="wa-msg-sel-actions">
+        <button type="button" class="icon-button wa-msg-sel-btn" data-wa-sel-act="star" aria-label="星标所选消息" title="星标 / 取消星标"${!waCount ? ' disabled' : ''}>${icon('Star')}</button>
+        <button type="button" class="icon-button wa-msg-sel-btn" data-wa-sel-act="copy" aria-label="复制所选文字" title="复制所选文字"${!copyCount ? ' disabled' : ''}>${icon('Copy')}</button>
+        <button type="button" class="icon-button wa-msg-sel-btn is-danger" data-wa-sel-act="delete" aria-label="删除所选消息" title="删除所选消息"${!count ? ' disabled' : ''}>${icon('Trash2')}</button>
+        <button type="button" class="wa-msg-sel-fwd" data-wa-sel-act="forward" aria-label="转发所选消息" title="转发所选消息"${!waCount ? ' disabled' : ''}>${icon('Forward')}<span>转发</span></button>
+      </div>
+    </div>`;
+  }
+  function openwaSyncMsgSelectBar(c) {
+    const bar = $('.wa-msg-select-bar');
+    if (!bar || !c) return;
+    const picked = openwaSelectedMessages(c);
+    const count = picked.length;
+    const waCount = picked.filter(m => Boolean(m.wa)).length;
+    const copyCount = picked.filter(m => Boolean(openwaCopyableText(c, m))).length;
+    const cntEl = $('#wa-msg-sel-count');
+    if (cntEl) cntEl.textContent = `已选 ${count} 项`;
+    const starBtn = bar.querySelector('[data-wa-sel-act="star"]');
+    const copyBtn = bar.querySelector('[data-wa-sel-act="copy"]');
+    const delBtn = bar.querySelector('[data-wa-sel-act="delete"]');
+    const fwdBtn = bar.querySelector('[data-wa-sel-act="forward"]');
+    if (starBtn) starBtn.disabled = !waCount;
+    if (copyBtn) copyBtn.disabled = !copyCount;
+    if (delBtn) delBtn.disabled = !count;
+    if (fwdBtn) fwdBtn.disabled = !waCount;
+  }
+  function openwaEnterMsgSelect(c, initialMsg = null) {
+    if (!c) return;
+    openwaReactBarClose();
+    openwaReactDetailClose();
+    openwaEmojiClose();
+    openwaMsgSelect.active = true;
+    openwaMsgSelect.customerId = c.id;
+    openwaMsgSelect.ids.clear();
+    if (initialMsg && !initialMsg.revoked) openwaMsgSelect.ids.add(initialMsg.id);
+    openwaRefresh();
+  }
+  function openwaExitMsgSelect(shouldRefresh = true) {
+    if (!openwaMsgSelect.active) return;
+    openwaMsgSelect.active = false;
+    openwaMsgSelect.customerId = '';
+    openwaMsgSelect.ids.clear();
+    if (shouldRefresh) openwaRefresh();
+  }
+  function openwaToggleMsgSelect(c, m, rowEl) {
+    if (!c || !m || m.revoked || !openwaIsMsgSelectMode(c)) return;
+    let checked;
+    if (openwaMsgSelect.ids.has(m.id)) {
+      openwaMsgSelect.ids.delete(m.id);
+      checked = false;
+    } else {
+      if (openwaMsgSelect.ids.size >= OPENWA_MSG_SELECT_MAX) return toast(`单次最多同时选择 ${OPENWA_MSG_SELECT_MAX} 条消息。`);
+      openwaMsgSelect.ids.add(m.id);
+      checked = true;
+    }
+    if (rowEl) {
+      rowEl.classList.toggle('is-msg-selected', checked);
+      const box = rowEl.querySelector('.wa-msg-check');
+      if (box) {
+        box.classList.toggle('checked', checked);
+        box.innerHTML = checked ? icon('Check') : '';
+        paintIcons(box);
+      }
+    }
+    openwaSyncMsgSelectBar(c);
+  }
+  async function openwaBatchStar(c, list) {
+    const waMsgs = list.filter(m => m && m.wa && !m.revoked);
+    if (!waMsgs.length) return toast('所选消息无法添加星标。');
+    if (account(c.account)?.state !== 'online') return toast('号码尚未连接，暂时无法操作星标。');
+    const targetStar = !waMsgs.every(m => Boolean(m.starred));
+    const todo = waMsgs.filter(m => Boolean(m.starred) !== targetStar);
+    let okCount = 0;
+    for (const m of todo) {
+      const answer = await openwaCall('POST', 'message/star', { account: c.account, chat: c.waChat, id: m.wa, star: targetStar });
+      if (answer.status === 200) {
+        if (targetStar) m.starred = true;
+        else delete m.starred;
+        okCount += 1;
+      }
+    }
+    openwaExitMsgSelect(false);
+    persist();
+    openwaRefresh();
+    if (!okCount) return toast('星标操作未成功，请重试。');
+    toast(targetStar ? `已为 ${okCount} 条消息添加星标。` : `已取消 ${okCount} 条消息的星标。`);
+  }
+  function openwaBatchCopy(c, list) {
+    const parts = list.map(m => openwaCopyableText(c, m)).filter(Boolean);
+    if (!parts.length) return toast('所选消息没有可复制的文字内容。');
+    const joined = parts.join('\n\n');
+    openwaExitMsgSelect(true);
+    if (navigator.clipboard?.writeText) navigator.clipboard.writeText(joined).then(() => toast(`已复制 ${parts.length} 条消息文字。`), () => toast('复制失败，请手动复制。'));
+    else toast(`已准备 ${parts.length} 条消息文字。`);
+  }
+  function openwaOpenBatchDeleteModal(c, list) {
+    if (!c || !list.length) return;
+    const canRevokeAll = list.every(m => m.side === 'out' && Boolean(m.wa) && !m.revoked && !['sending', 'failed', 'unknown'].includes(m.status));
+    const body = `<div class="modal-body wa-msg-modal-body">
+      <p class="wa-msg-modal-sub">${canRevokeAll ? `将为选中的 ${list.length} 条消息执行删除或全部撤回。` : `选中的 ${list.length} 条消息将从你的 SCRM 会话与你的 WhatsApp 中移除，对方仍可看到。`}</p>
+      <div class="wa-del-actions">
+        ${canRevokeAll ? `<button type="button" class="wa-del-btn is-danger" data-wa-bdel-mode="everyone">为所有人删除（撤回 ${list.length} 条）</button>` : ''}
+        <button type="button" class="wa-del-btn${canRevokeAll ? '' : ' is-danger'}" data-wa-bdel-mode="me">为我删除（${list.length} 条）</button>
+        <button type="button" class="wa-del-btn is-cancel" data-action="close">取消</button>
+      </div>
+    </div>`;
+    fidDialog(`删除 ${list.length} 条消息？`, body);
+    const dlg = $('#dialog');
+    dlg.classList.remove('wa-list-dialog');
+    dlg.classList.add('wa-msg-dialog');
+    for (const btn of dlg.querySelectorAll('[data-wa-bdel-mode]')) {
+      btn.addEventListener('click', async () => {
+        const forEveryone = btn.dataset.waBdelMode === 'everyone';
+        for (const b of dlg.querySelectorAll('[data-wa-bdel-mode]')) b.disabled = true;
+        const online = account(c.account)?.state === 'online';
+        if (forEveryone && !online) {
+          close();
+          return toast('号码尚未连接，暂时无法为所有人撤回消息。');
+        }
+        let okCount = 0;
+        const removed = new Set();
+        for (const m of list) {
+          if (m.wa && c.waChat && online) {
+            const answer = await openwaCall('POST', 'message/delete', { account: c.account, chat: c.waChat, id: m.wa, forEveryone });
+            if (answer.status !== 200 && (forEveryone || (answer.status !== 404 && answer.status !== 501))) continue;
+          }
+          if (forEveryone) {
+            Object.assign(m, { text: '你撤回了这条消息', revoked: true, translated: '', type: 'text' });
+            for (const field of ['file', 'media', 'transcript', 'translatedTo', 'reactions', 'starred', 'pinnedAt', 'pinUntil', 'pinSynced', 'pinPermanent', 'quoted', 'forwarded']) delete m[field];
+          } else {
+            removed.add(m);
+            if (openwaReplyMap.get(c.id)?.localId === m.id) openwaReplyMap.delete(c.id);
+          }
+          okCount += 1;
+        }
+        if (removed.size) data.messages[c.id] = (data.messages[c.id] || []).filter(x => !removed.has(x));
+        openwaRefreshCustomerLast(c);
+        openwaExitMsgSelect(false);
+        persist();
+        close();
+        openwaRefresh();
+        if (!okCount) return toast('删除操作未成功，请重试。');
+        toast(forEveryone ? `已为所有人撤回 ${okCount} 条消息。` : `已为你删除 ${okCount} 条消息。`);
+      });
+    }
+  }
   function openwaActivePinned(c) {
     if (!c) return [];
     const now = Date.now();
@@ -3892,14 +4080,19 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
       }
     });
   }
-  function openwaOpenForwardModal(c, m) {
-    if (!c || !m || !m.wa || m.revoked) return;
+  function openwaOpenForwardModal(c, input) {
+    const msgs = (Array.isArray(input) ? input : [input])
+      .filter(x => x && x.wa && !x.revoked)
+      .sort((a, b) => (a.at || 0) - (b.at || 0));
+    if (!c || !msgs.length) return toast('请选择可转发的消息。');
     if (account(c.account)?.state !== 'online') return toast('号码尚未连接，暂时无法转发消息。');
     const peers = myCustomers()
       .filter(x => x.account === c.account && (x.waChat || fidPhoneDigits(x.phone).length >= 7))
       .sort((a, b) => Number(b.id === c.id) - Number(a.id === c.id) || (b.lastAt || 0) - (a.lastAt || 0));
     if (!peers.length) return toast('当前号码下没有可转发的会话。');
-    const preview = openwaSnippet(c, m);
+    const preview = msgs.length === 1
+      ? `<span>转发内容：</span>${esc(openwaSnippet(c, msgs[0]))}`
+      : `<span>已选 ${msgs.length} 条消息（按时间顺序逐条转发）：</span>${esc(openwaSnippet(c, msgs[0]))} 等 ${msgs.length} 条`;
     const rowsHTML = peers.map(p => {
       const targetChat = p.waChat || (fidPhoneDigits(p.phone) + '@c.us');
       const searchKey = `${p.name || ''} ${p.phone || ''}`.toLowerCase();
@@ -3911,7 +4104,7 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
     }).join('');
     const body = `<form id="wa-fwd-form" class="wa-msg-modal-form" novalidate>
       <div class="modal-body wa-msg-modal-body">
-        <div class="wa-msg-modal-preview"><span>转发内容：</span>${esc(preview)}</div>
+        <div class="wa-msg-modal-preview">${preview}</div>
         <div class="wa-list-search-wrap"><input class="fid-input wa-list-search" id="wa-fwd-search" placeholder="搜索联系人姓名或号码" aria-label="搜索转发目标"></div>
         <div class="wa-fwd-list" id="wa-fwd-list">${rowsHTML}</div>
         <div class="wa-fwd-hint" id="wa-fwd-hint">选择要转发的会话（单次最多 5 个）</div>
@@ -3924,7 +4117,7 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
         </div>
       </div>
     </form>`;
-    fidDialog('转发消息', body);
+    fidDialog(msgs.length > 1 ? `转发 ${msgs.length} 条消息` : '转发消息', body);
     const dlg = $('#dialog');
     dlg.classList.remove('wa-list-dialog');
     dlg.classList.add('wa-msg-dialog');
@@ -3951,14 +4144,18 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
       const targets = [...form.querySelectorAll('.wa-fwd-check:checked')].map(box => box.value);
       if (!targets.length || targets.length > 5) return;
       if (submitBtn) { submitBtn.disabled = true; submitBtn.textContent = '转发中…'; }
-      const answer = await openwaCall('POST', 'forward', { account: c.account, fromChat: c.waChat, toChats: targets, id: m.wa });
+      const answer = await openwaCall('POST', 'forward', { account: c.account, fromChat: c.waChat, toChats: targets, ids: msgs.map(x => x.wa) });
       if (answer.status !== 200) {
         if (submitBtn) { submitBtn.disabled = false; submitBtn.innerHTML = `${icon('Forward')}<span>转发</span>`; paintIcons(submitBtn); }
         return toast(openwaProblem(answer));
       }
       const okCount = Array.isArray(answer.body?.results) ? answer.body.results.filter(r => r.ok).length : targets.length;
+      openwaExitMsgSelect(false);
       close();
-      toast(okCount === targets.length ? `已转发给 ${okCount} 个会话。` : `已成功转发 ${okCount}/${targets.length} 个会话。`);
+      openwaRefresh();
+      toast(msgs.length > 1
+        ? `已将 ${msgs.length} 条消息转发给 ${okCount} 个会话。`
+        : (okCount === targets.length ? `已转发给 ${okCount} 个会话。` : `已成功转发 ${okCount}/${targets.length} 个会话。`));
     });
     search?.focus();
   }
@@ -4500,12 +4697,41 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
     if (!bubble) return;
     if (window.getSelection()?.toString().trim()) return;
     const row = bubble.closest('.message-row'), c = selectedCustomer();
+    if (openwaIsMsgSelectMode(c)) { event.preventDefault(); return; }
     const m = c && (data.messages[c.id] || []).find(item => item.id === row?.dataset.msgId || (row?.dataset.waId && item.wa === row.dataset.waId));
     if (!c || !m) return;
     event.preventDefault();
     openwaReactBarOpen(c, m, event.clientX, event.clientY, bubble);
   });
+  // Capture-phase click interceptor for WhatsApp multi-select message mode: clicking anywhere on a row toggles its checkbox.
   document.addEventListener('click', event => {
+    const selRow = event.target.closest?.('#messages.is-msg-select .message-row');
+    if (!selRow) return;
+    const c = selectedCustomer();
+    if (!openwaIsMsgSelectMode(c)) return;
+    event.preventDefault();
+    event.stopPropagation();
+    const m = (data.messages[c.id] || []).find(item => item.id === selRow.dataset.msgId || (selRow.dataset.waId && item.wa === selRow.dataset.waId));
+    if (m) openwaToggleMsgSelect(c, m, selRow);
+  }, true);
+  document.addEventListener('click', event => {
+    const selExit = event.target.closest?.('[data-wa-sel-exit]');
+    if (selExit) {
+      openwaExitMsgSelect(true);
+      return;
+    }
+    const selAct = event.target.closest?.('.wa-msg-select-bar [data-wa-sel-act]');
+    if (selAct) {
+      const c = selectedCustomer();
+      const picked = openwaSelectedMessages(c);
+      const act = selAct.dataset.waSelAct;
+      if (!c || !picked.length) return;
+      if (act === 'forward') return openwaOpenForwardModal(c, picked);
+      if (act === 'star') return openwaBatchStar(c, picked);
+      if (act === 'copy') return openwaBatchCopy(c, picked);
+      if (act === 'delete') return openwaOpenBatchDeleteModal(c, picked);
+      return;
+    }
     const quoteJump = event.target.closest?.('[data-wa-jump]');
     if (quoteJump) {
       openwaJumpToMessage(quoteJump.dataset.waJump || '', quoteJump.dataset.waJumpWa || '');
@@ -4595,7 +4821,7 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
         return;
       }
       if (act === 'react') return openwaEmojiOpen({ mode: 'react', anchor, customer: c, message: m });
-      if (act === 'forward') return openwaOpenForwardModal(c, m);
+      if (act === 'forward') return openwaEnterMsgSelect(c, m);
       if (act === 'pin') return openwaOpenPinModal(c, m);
       if (act === 'unpin') return openwaUnpinMessage(c, m);
       if (act === 'star') return openwaStarMessage(c, m, !m.starred);
@@ -4644,6 +4870,7 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
     if ($('#openwa-emoji-pop')) { event.preventDefault(); return openwaEmojiClose(); }
     if ($('.msg-action-wrap')) { event.preventDefault(); return openwaReactBarClose(); }
     if ($('.msg-react-detail')) { event.preventDefault(); return openwaReactDetailClose(); }
+    if (!$('#dialog')?.open && openwaMsgSelect.active) { event.preventDefault(); return openwaExitMsgSelect(true); }
     if (document.activeElement?.id === 'composer-text' && selectedCustomer() && openwaReplyMap.has(selectedCustomer().id)) {
       event.preventDefault();
       openwaCancelReply(selectedCustomer());
