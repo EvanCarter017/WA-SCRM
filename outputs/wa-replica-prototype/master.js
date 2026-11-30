@@ -1,8 +1,8 @@
-// The supervisor page: what a supervisor or an administrator sees after signing in. fidelity-boot.js calls
-// window.WA_MASTER(user) instead of starting the app.
+// The supervisor workspace: what a supervisor or an administrator sees after signing in. fidelity-boot.js calls
+// window.WA_MASTER(user) instead of starting the agent app.
 // Of a sub-site it ONLY reads (/site/<id>/api/…, GET only — never writes to any employee sub-site).
 // Mutations go exclusively to master endpoints: accounts (/api/auth/users/*), signing out (/api/auth/logout),
-// and team public assets stored in site-master.db (/api/site/shared).
+// team public assets (/api/site/shared), and shared materials (/api/site/materials/*).
 (() => {
   'use strict';
   const $ = selector => document.querySelector(selector);
@@ -20,8 +20,36 @@
   const at = (site, path) => '/site/' + encodeURIComponent(site) + path;
   const rows = value => (Array.isArray(value) ? value.filter(item => item && typeof item === 'object') : []);
   const guarded = (make, instead) => { try { return make(); } catch { return instead; } };
-  const tone = c => String(c.color || '').replace(/[^a-z]/g, '') || 'jade';
+  const tone = c => String(c?.color || '').replace(/[^a-z]/g, '') || 'jade';
   const nextPubId = prefix => 'pub_' + prefix + Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
+  const lastRealMsg = list => {
+    for (let i = list.length - 1; i >= 0; i--) {
+      const m = list[i];
+      if (m && m.type !== 'handoff' && m.side !== 'sys') return m;
+    }
+    return null;
+  };
+  function masterCopyText(text) {
+    const str = String(text ?? '');
+    if (!str) return false;
+    const host = $('#dialog')?.open ? $('#dialog') : document.body;
+    const ta = document.createElement('textarea');
+    ta.value = str;
+    ta.setAttribute('readonly', '');
+    ta.style.cssText = 'position:fixed;top:-9999px;left:-9999px;opacity:0;';
+    host.append(ta);
+    ta.focus({ preventScroll: true });
+    ta.select();
+    ta.setSelectionRange(0, str.length);
+    let ok = false;
+    try { ok = Boolean(document.execCommand('copy')); } catch {}
+    ta.remove();
+    if (!ok && navigator.clipboard?.writeText) {
+      navigator.clipboard.writeText(str).catch(() => {});
+      return true;
+    }
+    return ok;
+  }
 
   // Unified task-date & overdue rules (bound to window.WA_TZ; identical to task-dates.cjs / sub-site app / server overview).
   const PURE_DATE = /^(\d{4})-(\d{2})-(\d{2})$/;
@@ -60,12 +88,40 @@
     if (inboundAt > 0 && scheduledAt < inboundAt) return false;
     return scheduledAt > 0 || inboundAt === 0;
   };
+  const formatWait = mins => {
+    const m = Math.max(0, Math.floor(Number(mins) || 0));
+    if (m < 60) return `${m} 分钟`;
+    const h = Math.floor(m / 60), rem = m % 60;
+    if (h < 24) return rem ? `${h}h ${rem}m` : `${h} 小时`;
+    const d = Math.floor(h / 24);
+    return `${d} 天+`;
+  };
 
   const state = {
     user: null,
-    tab: 'overview', // 'overview' | 'shared' | 'materials'
+    tab: 'overview', // 'overview' | 'directory' | 'shared' | 'materials' | 'admin'
+    navCollapsed: false,
+    navMobileOpen: false,
     sites: [],
     users: [],
+    overviewSort: 'default', // 'default' | 'wait' | 'overdue' | 'out' | 'customers'
+    overviewQuery: '',
+    directory: {
+      loaded: false,
+      loading: false,
+      failed: false,
+      customers: [],
+      collisions: [],
+      totalCustomers: 0,
+      collisionPhones: 0,
+      filter: 'all', // 'all' | 'collision' | 'wait30m' | 'wait4h' | 'overdue' | 'converted' | 'abandoned' | 'migrated'
+      site: 'all',
+      tier: 'all',
+      query: '',
+      page: 0,
+      pageSize: 25,
+      radarExpanded: true,
+    },
     shared: { version: 0, priceList: null, quickReplies: [], tagGroups: [], personas: [], defaultPersona: '' },
     materials: { loaded: false, zones: [], groups: [], items: [], zone: 'public', type: 'all', group: '', query: '' },
     pendingPrice: null,
@@ -76,10 +132,11 @@
     loading: true,
     failed: false,
     sharedBusy: false,
-    open: null,
+    open: null, // { site, name, direct, returnTab, data, customer, archive, filter, query, msgQuery, dossierOpen, dossierTab, chat, failed }
     atEnd: true,
     endTop: -1,
     loadSeq: 0,
+    dirSeq: 0,
     openSeq: 0,
   };
 
@@ -99,10 +156,10 @@
   }
 
   // ---- days and times (bound to window.WA_TZ) ----
-  const dayOf = at => (window.WA_TZ ? window.WA_TZ.day(at) : new Date(at).toLocaleDateString('sv-SE'));
-  const prevDayOf = at => (window.WA_TZ ? window.WA_TZ.prevDay(at) : dayOf(at - 86400000));
-  const clock = at => (window.WA_TZ ? window.WA_TZ.clock(at) : new Date(at).toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit', hour12: false }));
-  const dayWord = at => (window.WA_TZ ? window.WA_TZ.dayWord(at) : (dayOf(at) === dayOf(Date.now()) ? '今天' : dayOf(at) === prevDayOf(Date.now()) ? '昨天' : dayOf(at)));
+  const dayOf = atMs => (window.WA_TZ ? window.WA_TZ.day(atMs) : new Date(atMs).toLocaleDateString('sv-SE'));
+  const prevDayOf = atMs => (window.WA_TZ ? window.WA_TZ.prevDay(atMs) : dayOf(atMs - 86400000));
+  const clock = atMs => (window.WA_TZ ? window.WA_TZ.clock(atMs) : new Date(atMs).toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit', hour12: false }));
+  const dayWord = atMs => (window.WA_TZ ? window.WA_TZ.dayWord(atMs) : (dayOf(atMs) === dayOf(Date.now()) ? '今天' : dayOf(atMs) === prevDayOf(Date.now()) ? '昨天' : dayOf(atMs)));
   const time = value => (Number.isFinite(value) ? value : 0);
   const fullDate = value => (window.WA_TZ ? window.WA_TZ.dateTime(value) : (!value || Number.isNaN(new Date(value).getTime()) ? '—' : new Date(value).toLocaleString('sv-SE').slice(0, 16)));
   const lastLabel = c => (!time(c.lastAt) ? c.last || '' : dayOf(c.lastAt) === dayOf(Date.now()) ? clock(c.lastAt) : dayOf(c.lastAt) === prevDayOf(Date.now()) ? '昨天' : dayOf(c.lastAt).slice(5));
@@ -137,6 +194,29 @@
   }
   const isIdleSite = entry => !entry.disabled && entry.totalCustomers === 0 && effectiveWaStatus(entry) === 'unlinked' && (!entry.workspaceState || entry.workspaceState === 'ready');
   const isAlertSite = entry => !entry.disabled && entry.workspaceState !== 'stopped' && (effectiveWaStatus(entry) === 'reconnect' || effectiveWaStatus(entry) === 'scan');
+
+  async function loadDirectory(quiet = false) {
+    const seq = ++state.dirSeq;
+    if (!quiet) {
+      state.directory.loading = true;
+      if (!state.open && state.tab === 'directory') render();
+    }
+    const tzOff = window.WA_TZ ? window.WA_TZ.offset() : new Date().getTimezoneOffset();
+    const res = await get('/api/auth/sites/customers' + '?tzOffset=' + tzOff);
+    if (seq !== state.dirSeq) return;
+    state.directory.loading = false;
+    state.directory.failed = res.status !== 200;
+    if (res.status === 200 && res.body && typeof res.body === 'object') {
+      Object.assign(state.directory, {
+        loaded: true,
+        customers: rows(res.body.customers),
+        collisions: rows(res.body.collisions),
+        totalCustomers: Number(res.body.totalCustomers) || 0,
+        collisionPhones: Number(res.body.collisionPhones) || 0,
+      });
+    }
+    if (!state.open && (state.tab === 'directory' || state.tab === 'overview')) render();
+  }
 
   async function load(quiet = false) {
     const seq = ++state.loadSeq;
@@ -181,6 +261,8 @@
     if (made?.workspaceState) line.textContent = workspaceText(made.workspaceState);
     watch();
     if (!state.openwaMonitor && !state.openwaMonitorBusy) loadOpenwaMonitor(false);
+    // Load cross-team directory & collision radar asynchronously so overview paints immediately.
+    loadDirectory(state.tab !== 'directory');
     // Hydrate live OpenWA status asynchronously per ready sub-site so one slow sub-site never blocks first paint.
     const liveTargets = state.sites.filter(entry => (!entry.workspaceState || entry.workspaceState === 'ready') && !entry.disabled);
     if (!liveTargets.length) return;
@@ -190,12 +272,12 @@
       entry.link = link.status === 200 ? link.body : null;
     }));
     if (seq !== state.loadSeq) return;
-    if (!state.open && state.tab === 'overview') render();
+    if (!state.open && (state.tab === 'overview' || state.tab === 'admin')) render();
   }
   async function loadOpenwaMonitor(force = false) {
     if (state.openwaMonitorBusy) return;
     state.openwaMonitorBusy = true;
-    if (force && !state.open && state.tab === 'overview') render();
+    if (force && !state.open && state.tab === 'admin') render();
     const res = await get('/api/auth/openwa-monitor' + (force ? '?refresh=1' : ''));
     state.openwaMonitorBusy = false;
     if (res.status === 200 && res.body && typeof res.body === 'object') {
@@ -204,14 +286,99 @@
     } else if (force) {
       say('检查 OpenWA 上游版本失败，请稍后重试。');
     }
-    if (!state.open && state.tab === 'overview') render();
+    if (!state.open && (state.tab === 'admin' || state.tab === 'overview')) render();
   }
   function watch() {
     clearTimeout(watch.timer);
     if (!state.open && state.sites.some(entry => ['starting', 'stopping', 'removing'].includes(entry.workspaceState))) watch.timer = setTimeout(() => load(true), 4000);
   }
 
-  function siteRowHTML(entry) {
+  // ---- executive KPI cards & alert strip ----
+  function overviewSummary() {
+    let activeSites = 0, onlineSites = 0, alertSites = 0, stoppedSites = 0;
+    let totalCustomers = 0, todayNew = 0, converted = 0, awaiting = 0, over30m = 0, over4h = 0;
+    let todayDue = 0, overdue = 0, todayOut = 0, todayIn = 0, todayWeb = 0;
+    for (const e of state.sites) {
+      totalCustomers += Number(e.totalCustomers) || 0;
+      todayNew += Number(e.todayNewCustomers) || 0;
+      converted += Number(e.convertedCount) || 0;
+      if (e.workspaceState === 'stopped' || e.disabled) { stoppedSites += 1; continue; }
+      activeSites += 1;
+      const st = effectiveWaStatus(e);
+      if (st === 'online') onlineSites += 1;
+      if (isAlertSite(e)) alertSites += 1;
+      awaiting += Number(e.awaitingReplyCount) || 0;
+      over30m += Number(e.awaitingOver30mCount) || 0;
+      over4h += Number(e.awaitingOver4hCount) || 0;
+      todayDue += Number(e.todayDueTasks) || 0;
+      overdue += Number(e.overdueTasks) || 0;
+      todayOut += Number(e.todayOutMessages) || 0;
+      todayIn += Number(e.todayInMessages) || 0;
+      todayWeb += Number(e.todayWebSentCount) || 0;
+    }
+    const webPct = todayOut > 0 ? Math.min(100, Math.round((todayWeb / todayOut) * 100)) : 0;
+    const collisions = state.directory.collisionPhones || 0;
+    return { activeSites, onlineSites, alertSites, stoppedSites, totalCustomers, todayNew, converted, awaiting, over30m, over4h, todayDue, overdue, todayOut, todayIn, todayWeb, webPct, collisions };
+  }
+
+  function alertStripHTML(sum) {
+    if (state.loading || state.failed) return '';
+    const chips = [];
+    const badSites = state.sites.filter(isAlertSite);
+    if (badSites.length) {
+      const first = badSites[0];
+      chips.push(`<button type="button" class="ms-alert-chip is-danger" data-master="open" data-id="${esc(first.siteId)}">${icon('WifiOff')}<span><strong>${badSites.length} 个号码异常</strong>（${esc(badSites.slice(0, 2).map(names).join('、'))}${badSites.length > 2 ? ' 等' : ''}）</span>${icon('ChevronRight')}</button>`);
+    }
+    if (sum.over4h > 0) {
+      chips.push(`<button type="button" class="ms-alert-chip is-danger" data-master="dirJump" data-id="wait4h">${icon('ClockAlert')}<span><strong>${sum.over4h} 位客户</strong> 等待回复超 4 小时</span>${icon('ChevronRight')}</button>`);
+    } else if (sum.over30m > 0) {
+      chips.push(`<button type="button" class="ms-alert-chip is-warn" data-master="dirJump" data-id="wait30m">${icon('Clock3')}<span><strong>${sum.over30m} 位客户</strong> 等待回复超 30 分钟</span>${icon('ChevronRight')}</button>`);
+    }
+    if (sum.overdue > 0) {
+      chips.push(`<button type="button" class="ms-alert-chip is-warn" data-master="dirJump" data-id="overdue">${icon('CalendarClock')}<span><strong>${sum.overdue} 条待办</strong> 已逾期未闭环</span>${icon('ChevronRight')}</button>`);
+    }
+    if (sum.collisions > 0) {
+      chips.push(`<button type="button" class="ms-alert-chip is-info" data-master="dirJump" data-id="collision">${icon('UsersRound')}<span>撞单雷达：发现 <strong>${sum.collisions} 组</strong> 跨员工同号跟进</span>${icon('ChevronRight')}</button>`);
+    }
+    if (!chips.length) return '';
+    return `<section class="ms-alert-strip" aria-label="今日异常与风险告警"><div class="ms-alert-label">${icon('TriangleAlert')}<span>重点关注</span></div><div class="ms-alert-chips">${chips.join('')}</div></section>`;
+  }
+
+  function kpiCardsHTML(sum) {
+    if (state.loading || state.failed) return '';
+    const waTone = sum.alertSites > 0 ? 'is-danger' : sum.onlineSites > 0 ? 'is-ok' : 'is-muted';
+    const waitTone = sum.over4h > 0 ? 'is-danger' : sum.over30m > 0 ? 'is-warn' : 'is-ok';
+    const taskTone = sum.overdue > 0 ? 'is-danger' : sum.todayDue > 0 ? 'is-warn' : 'is-ok';
+    return `<section class="ms-kpi-grid" aria-label="团队核心指标">
+      <div class="ms-kpi-card ${waTone}">
+        <div class="ms-kpi-head"><span>WhatsApp 号码健康</span>${icon('Smartphone')}</div>
+        <div class="ms-kpi-val"><strong>${sum.onlineSites}</strong><small>/ ${sum.activeSites} 在线</small></div>
+        <div class="ms-kpi-sub">${sum.alertSites ? `<span class="is-danger">异常 ${sum.alertSites} 个</span>` : '全部活跃号码正常'}${sum.stoppedSites ? ` · 封存 ${sum.stoppedSites}` : ''}</div>
+      </div>
+      <button type="button" class="ms-kpi-card is-click" data-master="dirJump" data-id="all">
+        <div class="ms-kpi-head"><span>全团客户资产</span>${icon('UsersRound')}</div>
+        <div class="ms-kpi-val"><strong>${sum.totalCustomers}</strong><small>位</small></div>
+        <div class="ms-kpi-sub">今日新增 +${sum.todayNew} · 已成交 ${sum.converted}</div>
+      </button>
+      <button type="button" class="ms-kpi-card is-click ${waitTone}" data-master="dirJump" data-id="${sum.over4h ? 'wait4h' : sum.over30m ? 'wait30m' : 'all'}">
+        <div class="ms-kpi-head"><span>待回复 &amp; 超时 SLA</span>${icon('ClockAlert')}</div>
+        <div class="ms-kpi-val"><strong>${sum.awaiting}</strong><small>位待回</small></div>
+        <div class="ms-kpi-sub">&gt;30m: <b>${sum.over30m}</b> · &gt;4h: <b class="${sum.over4h ? 'is-danger' : ''}">${sum.over4h}</b></div>
+      </button>
+      <button type="button" class="ms-kpi-card is-click ${taskTone}" data-master="dirJump" data-id="overdue">
+        <div class="ms-kpi-head"><span>今日 / 逾期待办</span>${icon('CalendarCheck')}</div>
+        <div class="ms-kpi-val"><strong>${sum.todayDue + sum.overdue}</strong><small>条</small></div>
+        <div class="ms-kpi-sub">逾期 <b class="${sum.overdue ? 'is-danger' : ''}">${sum.overdue}</b> · 今日到期 ${sum.todayDue}</div>
+      </button>
+      <div class="ms-kpi-card">
+        <div class="ms-kpi-head"><span>今日出站 &amp; 网页占比</span>${icon('Send')}</div>
+        <div class="ms-kpi-val"><strong>${sum.todayOut}</strong><small>条出站</small></div>
+        <div class="ms-kpi-sub">入站 ${sum.todayIn} · 网页发出 ${sum.todayWeb}（${sum.webPct}%）</div>
+      </div>
+    </section>`;
+  }
+
+  function siteRowHTML(entry, { compactActs = false } = {}) {
     const who = `<strong>${esc(names(entry))}</strong><small>${esc(entry.employees.map(e => e.username).join('、'))}</small>`;
     const acts = `<div class="fid-master-acts">${entry.employees.map(e => `<span>${entry.employees.length > 1 ? esc(e.username) + (e.disabled ? '（已停用）' : '') + '：' : ''}${accountActs(e)}</span>`).join('')}</div>`;
     if (entry.workspaceState === 'stopped') {
@@ -220,11 +387,11 @@
         <td><span class="fid-master-badge is-muted fid-master-stopped-badge">已停用封存</span></td>
         <td><strong>${entry.totalCustomers || 0}</strong></td>
         <td colspan="3" class="fid-master-quiet">工作区已停机封存（历史客户与已缓存媒体完整保留，支持只读查阅）</td>
-        <td><button type="button" class="fid-btn tint slim" data-master="open" data-id="${esc(entry.siteId)}">${icon('MessagesSquare')}查看</button>${acts}</td>
+        <td><button type="button" class="fid-btn tint slim" data-master="open" data-id="${esc(entry.siteId)}">${icon('MessagesSquare')}只读查看</button>${compactActs ? '' : acts}</td>
       </tr>`;
     }
     if (entry.workspaceState && entry.workspaceState !== 'ready') {
-      return `<tr><td class="fid-master-who">${who}</td><td colspan="5" class="fid-master-quiet">${esc(workspaceText(entry.workspaceState))}</td><td>${acts}</td></tr>`;
+      return `<tr><td class="fid-master-who">${who}</td><td colspan="5" class="fid-master-quiet">${esc(workspaceText(entry.workspaceState))}</td><td>${compactActs ? '<button type="button" class="fid-btn slim" data-master="tab" data-id="admin">账号管理</button>' : acts}</td></tr>`;
     }
     const st = effectiveWaStatus(entry);
     const [stLabel, stTone] = WA_BADGE[st] || WA_BADGE.unlinked;
@@ -239,16 +406,17 @@
     const out = entry.todayOutMessages || 0, web = entry.todayWebSentCount || 0, inn = entry.todayInMessages || 0;
     const pct = out > 0 ? Math.min(100, Math.round((web / out) * 100)) : 0;
     const msgHtml = out || inn
-      ? `<strong>${out}</strong> <small class="fid-master-quiet">（网页 ${pct}%）</small><small class="fid-master-subline">入站 ${inn} · 网页发出 ${web}</small>`
+      ? `<div class="ms-msg-metric"><strong>${out}</strong> <small class="fid-master-quiet">（网页 ${pct}%）</small><div class="ms-mini-bar" aria-hidden="true"><span style="width:${pct}%"></span></div><small class="fid-master-subline">入站 ${inn} · 网页发出 ${web}</small></div>`
       : '<span class="fid-master-quiet">0（入站 0）</span>';
+    const custSub = [entry.todayNewCustomers ? `今日 +${entry.todayNewCustomers}` : '', entry.convertedCount ? `已成交 ${entry.convertedCount}` : ''].filter(Boolean).join(' · ');
     return `<tr${alertCls}>
       <td class="fid-master-who">${who}</td>
       <td><span class="fid-master-badge is-${stTone}"><span class="fid-master-dot ${stTone === 'on' ? 'on' : stTone === 'danger' ? 'danger' : 'warn'}"></span>${esc(stLabel)}</span></td>
-      <td><strong>${entry.totalCustomers}</strong>${entry.todayNewCustomers ? `<small class="fid-master-subline">今日 +${entry.todayNewCustomers}</small>` : ''}</td>
+      <td><strong>${entry.totalCustomers}</strong>${custSub ? `<small class="fid-master-subline">${esc(custSub)}</small>` : ''}</td>
       <td>${waitHtml}</td>
       <td>${followHtml}</td>
       <td>${msgHtml}</td>
-      <td><button type="button" class="fid-btn tint slim" data-master="open" data-id="${esc(entry.siteId)}">${icon('MessagesSquare')}查看</button>${acts}</td>
+      <td><div class="ms-row-ops"><button type="button" class="fid-btn tint slim" data-master="open" data-id="${esc(entry.siteId)}">${icon('MessagesSquare')}巡检</button>${compactActs ? `<button type="button" class="fid-btn slim" data-master="dirBySite" data-id="${esc(entry.siteId)}">客户</button>` : ''}</div>${compactActs ? '' : acts}</td>
     </tr>`;
   }
 
@@ -256,17 +424,180 @@
     if (state.loading) return '<p class="fid-master-note">正在读取…</p>';
     if (state.failed) return '<p class="fid-master-note">暂时无法读取员工总览，请稍后点击「刷新」。</p>';
     if (!state.sites.length) return '<p class="fid-master-note">还没有员工账号。</p>';
-    const alerts = state.sites.filter(isAlertSite);
-    const idle = state.sites.filter(e => !isAlertSite(e) && isIdleSite(e));
-    const active = state.sites.filter(e => !isAlertSite(e) && !isIdleSite(e))
-      .sort((a, b) => (b.awaitingOver30mCount - a.awaitingOver30mCount) || (b.totalCustomers - a.totalCustomers));
-    const safeRow = entry => guarded(() => siteRowHTML(entry), `<tr><td class="fid-master-who"><strong>${esc(entry.siteId || '')}</strong></td><td colspan="6" class="fid-master-quiet">数据读取异常</td></tr>`);
+    const q = state.overviewQuery.trim().toLowerCase();
+    const matchedSites = state.sites.filter(e => !q || `${names(e)} ${e.siteId} ${e.employees.map(x => x.username).join(' ')}`.toLowerCase().includes(q));
+    const alerts = matchedSites.filter(isAlertSite);
+    const idle = matchedSites.filter(e => !isAlertSite(e) && isIdleSite(e));
+    const sorters = {
+      default: (a, b) => (b.awaitingOver4hCount - a.awaitingOver4hCount) || (b.awaitingOver30mCount - a.awaitingOver30mCount) || (b.overdueTasks - a.overdueTasks) || (b.totalCustomers - a.totalCustomers),
+      wait: (a, b) => (b.awaitingReplyCount - a.awaitingReplyCount) || (b.awaitingOver30mCount - a.awaitingOver30mCount),
+      overdue: (a, b) => (b.overdueTasks - a.overdueTasks) || (b.todayDueTasks - a.todayDueTasks),
+      out: (a, b) => (b.todayOutMessages - a.todayOutMessages) || (b.todayInMessages - a.todayInMessages),
+      customers: (a, b) => (b.totalCustomers - a.totalCustomers) || (b.todayNewCustomers - a.todayNewCustomers),
+    };
+    const active = matchedSites.filter(e => !isAlertSite(e) && !isIdleSite(e)).sort(sorters[state.overviewSort] || sorters.default);
+    const safeRow = entry => guarded(() => siteRowHTML(entry, { compactActs: true }), `<tr><td class="fid-master-who"><strong>${esc(entry.siteId || '')}</strong></td><td colspan="6" class="fid-master-quiet">数据读取异常</td></tr>`);
     const mainRows = [...alerts, ...active].map(safeRow).join('');
     const idleToggle = idle.length
       ? `<tr class="fid-master-idle-toggle"><td colspan="7"><button type="button" class="link" data-master="toggleIdle">${icon(state.idleExpanded ? 'ChevronUp' : 'ChevronDown')}未启用空闲子站（${idle.length}）— ${state.idleExpanded ? '点击收起' : '点击展开'}</button></td></tr>`
         + (state.idleExpanded ? idle.map(safeRow).join('') : '')
       : '';
-    return `<div class="fid-table-scroll" tabindex="0" aria-label="今日作战与漏单监控表"><table class="fid-table fid-master-table"><thead><tr>${['员工', 'WhatsApp 状态', '客户数', '待我回复', '今日/逾期待办', '今日出站（网页占比）', '操作'].map(title => `<th scope="col">${title}</th>`).join('')}</tr></thead><tbody>${mainRows}${idleToggle}</tbody></table></div>`;
+    const sortBtns = [['default', '告警优先'], ['wait', '待回最多'], ['overdue', '逾期最多'], ['out', '出站最多'], ['customers', '客户最多']]
+      .map(([k, lbl]) => `<button type="button" class="ms-pill-btn${state.overviewSort === k ? ' active' : ''}" data-master="ovSort" data-id="${k}">${lbl}</button>`).join('');
+    return `<section class="fid-master-card ms-table-card">
+      <div class="ms-card-toolbar">
+        <div class="ms-card-title"><h2>${icon('ClipboardList')}今日作战与漏单监控</h2><span>点击待回 / 待办数字直接穿透查看对应客户</span></div>
+        <div class="ms-card-controls">
+          <div class="ms-sort-pills" role="group" aria-label="排序方式">${sortBtns}</div>
+          <input type="search" id="master-ov-search" class="fid-input ms-mini-search" value="${esc(state.overviewQuery)}" placeholder="筛选员工姓名或登录名…">
+        </div>
+      </div>
+      <div class="fid-table-scroll" tabindex="0" aria-label="今日作战与漏单监控表"><table class="fid-table fid-master-table"><thead><tr>${['员工', 'WhatsApp 状态', '客户数', '待我回复', '今日/逾期待办', '今日出站（网页占比）', '操作'].map(title => `<th scope="col">${title}</th>`).join('')}</tr></thead><tbody>${mainRows || '<tr><td colspan="7" class="fid-master-quiet">没有匹配的员工子站</td></tr>'}${idleToggle}</tbody></table></div>
+    </section>`;
+  }
+
+  // ---- cross-team customer directory & duplicate-phone collision radar ----
+  function filteredDirectoryCustomers() {
+    const d = state.directory;
+    const q = d.query.trim().toLowerCase();
+    const qDigits = q.replace(/\D/g, '');
+    return d.customers.filter(c => {
+      if (d.site !== 'all' && c.siteId !== d.site) return false;
+      if (d.tier === '__none' && c.tier) return false;
+      if (d.tier !== 'all' && d.tier !== '__none' && c.tier !== d.tier) return false;
+      if (d.filter === 'collision' && !c.collision) return false;
+      if (d.filter === 'wait30m' && !(c.awaiting && c.waitMinutes >= 30)) return false;
+      if (d.filter === 'wait4h' && !(c.awaiting && c.waitMinutes >= 240)) return false;
+      if (d.filter === 'overdue' && !(c.overdueTasks > 0)) return false;
+      if (d.filter === 'converted' && c.customerStatus !== 'converted') return false;
+      if (d.filter === 'abandoned' && c.customerStatus !== 'abandoned') return false;
+      if (d.filter === 'migrated' && !c.migrated) return false;
+      if (q) {
+        const hay = [
+          c.name, c.phone, c.agentName, c.siteId, c.accountName, c.notes, c.preview, c.source,
+          ...(c.orderNumbers || []),
+          ...(c.tags || []).map(t => t.name),
+          ...(c.groups || []),
+        ].join(' ').toLowerCase();
+        const hitText = hay.includes(q);
+        const hitDigits = qDigits.length >= 4 && c.phoneDigits && c.phoneDigits.includes(qDigits);
+        if (!hitText && !hitDigits) return false;
+      }
+      return true;
+    });
+  }
+
+  function directoryResultsHTML() {
+    const d = state.directory;
+    if (d.loading && !d.loaded) return '<p class="fid-master-note">正在汇总全团客户与撞单数据…</p>';
+    if (d.failed) return '<p class="fid-master-note">暂时无法读取全团客户目录，请点击右上角「刷新」。</p>';
+    const list = filteredDirectoryCustomers();
+    const maxPage = Math.max(0, Math.ceil(list.length / d.pageSize) - 1);
+    if (d.page > maxPage) d.page = maxPage;
+    const slice = list.slice(d.page * d.pageSize, (d.page + 1) * d.pageSize);
+    const body = slice.map(c => {
+      const stLabel = STATUS_MAP[c.customerStatus] || '';
+      const stCls = c.customerStatus === 'converted' ? 'ok' : c.customerStatus === 'abandoned' ? 'danger' : 'neutral';
+      const tagsHtml = (c.tags || []).slice(0, 3).map(t => `<span class="tag ${esc(String(t.color || 'blue').replace(/[^a-z]/g, '') || 'blue')}">${esc(t.name)}${t.team ? '·团' : ''}</span>`).join('');
+      const moreTags = (c.tags || []).length > 3 ? `<small class="fid-master-quiet">+${c.tags.length - 3}</small>` : '';
+      const collisionHtml = c.collision
+        ? `<div class="ms-col-peers"><span class="ms-col-badge">${icon('TriangleAlert')}撞单 ${c.collisionCount} 人</span>${(c.collisionPeers || []).slice(0, 3).map(p => `<button type="button" class="ms-peer-chip" data-master="openCust" data-id="${esc(p.siteId)}" data-cid="${esc(p.customerId)}" title="切换到 ${esc(p.agentName)} 查看该客户">${esc(p.agentName)}</button>`).join('')}</div>`
+        : '';
+      const signals = [];
+      if (c.awaiting) {
+        const toneCls = c.waitMinutes >= 240 ? 'danger' : c.waitMinutes >= 30 ? 'warn' : 'info';
+        signals.push(`<span class="lc-pill ${toneCls}">待回 ${esc(formatWait(c.waitMinutes))}</span>`);
+      }
+      if (c.overdueTasks > 0) signals.push(`<span class="lc-pill danger">逾期待办 ${c.overdueTasks}</span>`);
+      else if (c.todayTasks > 0) signals.push(`<span class="lc-pill warn">今日待办 ${c.todayTasks}</span>`);
+      if (c.migrated) signals.push('<span class="lc-pill neutral">已换号迁移</span>');
+      const ordersLine = (c.orderNumbers || []).length ? `<small class="fid-master-subline">订单：${esc(c.orderNumbers.slice(0, 2).join('、'))}${c.ordersCount > 2 ? ` 等 ${c.ordersCount} 单` : ''}</small>` : '';
+      return `<tr class="${c.collision ? 'ms-collision-row' : ''}">
+        <td>
+          <div class="ms-dir-cust">
+            <strong>${esc(c.name)}${c.tier ? ` <span class="fid-master-tier">${esc(c.tier)} 级</span>` : ''}</strong>
+            <small>${esc(c.phone || '无手机号')}</small>
+            ${collisionHtml}
+          </div>
+        </td>
+        <td><strong>${esc(c.agentName)}</strong>${c.accountName ? `<small class="fid-master-subline">${esc(c.accountName)}</small>` : ''}</td>
+        <td>
+          <div class="ms-dir-tags">
+            ${stLabel ? `<span class="lc-pill ${stCls}">${esc(stLabel)}</span>` : '<span class="fid-master-quiet">未标记</span>'}
+            ${tagsHtml}${moreTags}
+          </div>
+        </td>
+        <td><div class="ms-dir-tags">${signals.length ? signals.join('') : '<span class="fid-master-quiet">正常</span>'}</div></td>
+        <td>
+          <div class="ms-dir-preview" title="${esc(c.preview || c.notes || '')}">${esc(c.preview || c.notes || '—')}</div>
+          ${ordersLine}
+          <small class="fid-master-subline">${c.lastAt ? esc(lastLabel({ lastAt: c.lastAt })) : '—'}</small>
+        </td>
+        <td><button type="button" class="fid-btn tint slim" data-master="openCust" data-id="${esc(c.siteId)}" data-cid="${esc(c.customerId)}">${icon('MessagesSquare')}巡检会话</button></td>
+      </tr>`;
+    }).join('');
+    const pager = list.length > d.pageSize
+      ? `<div class="ms-dir-pager"><span>共匹配 <strong>${list.length}</strong> 位客户（第 ${d.page + 1} / ${maxPage + 1} 页）</span><div class="ms-pager-btns"><button type="button" class="fid-btn slim" data-master="dirPage" data-id="-1" ${d.page <= 0 ? 'disabled' : ''}>${icon('ChevronLeft')}上一页</button><button type="button" class="fid-btn slim" data-master="dirPage" data-id="1" ${d.page >= maxPage ? 'disabled' : ''}>下一页${icon('ChevronRight')}</button></div></div>`
+      : `<div class="ms-dir-pager"><span>共匹配 <strong>${list.length}</strong> 位客户（全团共 ${d.totalCustomers} 位）</span></div>`;
+    return `<div class="fid-table-scroll" tabindex="0" aria-label="全团客户与撞单检索表"><table class="fid-table fid-master-dir-table"><thead><tr>${['客户 / 撞单标记', '归属员工 / 号码', '状态与标签', 'SLA / 待办信号', '最近消息 / 订单', '操作'].map(t => `<th scope="col">${t}</th>`).join('')}</tr></thead><tbody>${body || '<tr><td colspan="6" class="fid-master-quiet">当前筛选条件下暂无匹配客户</td></tr>'}</tbody></table></div>${pager}`;
+  }
+
+  function directoryHTML() {
+    const d = state.directory;
+    const cntCollision = d.customers.filter(c => c.collision).length;
+    const cntWait30 = d.customers.filter(c => c.awaiting && c.waitMinutes >= 30).length;
+    const cntWait4h = d.customers.filter(c => c.awaiting && c.waitMinutes >= 240).length;
+    const cntOverdue = d.customers.filter(c => c.overdueTasks > 0).length;
+    const cntConv = d.customers.filter(c => c.customerStatus === 'converted').length;
+    const cntAband = d.customers.filter(c => c.customerStatus === 'abandoned').length;
+    const cntMig = d.customers.filter(c => c.migrated).length;
+
+    const radarCard = d.collisions.length
+      ? `<section class="ms-radar-card" aria-label="跨员工撞单雷达">
+          <div class="ms-radar-head">
+            <div>
+              <h2>${icon('TriangleAlert')}跨员工撞单雷达 <span class="fid-master-badge is-danger">${d.collisions.length} 组同手机号</span></h2>
+              <p>以下手机号同时出现在 2 位及以上员工的客户库中；点击任意员工标签可直接只读进入该员工的对应会话核查跟进情况。</p>
+            </div>
+            <button type="button" class="fid-btn slim" data-master="toggleRadar">${icon(d.radarExpanded ? 'ChevronUp' : 'ChevronDown')}${d.radarExpanded ? '收起列表' : '展开列表'}</button>
+          </div>
+          ${d.radarExpanded ? `<div class="ms-radar-grid">${d.collisions.slice(0, 12).map(col => `<div class="ms-radar-item">
+            <div class="ms-radar-phone"><strong>${esc(col.phone)}</strong><span class="ms-col-badge">${col.siteCount} 位员工同时跟进</span></div>
+            <div class="ms-radar-entries">${col.entries.map(en => `<button type="button" class="ms-radar-entry" data-master="openCust" data-id="${esc(en.siteId)}" data-cid="${esc(en.customerId)}">
+              <span><strong>${esc(en.agentName)}</strong> · ${esc(en.name)}${en.tier ? ` (${esc(en.tier)})` : ''}</span>
+              <small>${en.customerStatus ? esc(STATUS_MAP[en.customerStatus] || '') + ' · ' : ''}${en.lastAt ? esc(lastLabel({ lastAt: en.lastAt })) : '无互动'}</small>
+            </button>`).join('')}</div>
+          </div>`).join('')}</div>${d.collisions.length > 12 ? `<p class="fid-master-quiet" style="margin:8px 0 0">仅展示最近活跃的 12 组撞单，完整列表请点下方「跨员工撞单」筛选查看全部 ${cntCollision} 条记录。</p>` : ''}` : ''}
+        </section>`
+      : (d.loaded ? `<section class="ms-radar-clean">${icon('ShieldCheck')}<span>撞单雷达正常：当前未检测到同一手机号被多名员工重复跟进。</span></section>` : '');
+
+    const filterDefs = [
+      ['all', '全部客户', d.totalCustomers, ''],
+      ['collision', '跨员工撞单', cntCollision, cntCollision ? 'is-danger' : ''],
+      ['wait4h', '待回 >4h', cntWait4h, cntWait4h ? 'is-danger' : ''],
+      ['wait30m', '待回 >30m', cntWait30, cntWait30 ? 'is-warn' : ''],
+      ['overdue', '逾期待办', cntOverdue, cntOverdue ? 'is-warn' : ''],
+      ['converted', '已成交', cntConv, ''],
+      ['abandoned', '弃单', cntAband, ''],
+      ['migrated', '已换号迁移', cntMig, ''],
+    ];
+    const filterPills = filterDefs.map(([k, lbl, n, toneCls]) =>
+      `<button type="button" class="ms-pill-btn ${toneCls}${d.filter === k ? ' active' : ''}" data-master="dirFilter" data-id="${k}">${lbl}${n ? `<b>${n}</b>` : ''}</button>`
+    ).join('');
+    const siteOpts = `<option value="all"${d.site === 'all' ? ' selected' : ''}>全部员工（${state.sites.length}）</option>`
+      + state.sites.map(s => `<option value="${esc(s.siteId)}"${d.site === s.siteId ? ' selected' : ''}>${esc(names(s))}（${s.totalCustomers || 0}）</option>`).join('');
+    const tierOpts = [['all', '全部等级'], ['S', 'S 级'], ['A', 'A 级'], ['B', 'B 级'], ['C', 'C 级'], ['D', 'D 级'], ['__none', '未评级']]
+      .map(([v, l]) => `<option value="${v}"${d.tier === v ? ' selected' : ''}>${l}</option>`).join('');
+
+    return `${radarCard}<section class="fid-master-card ms-table-card">
+      <div class="ms-dir-toolbar">
+        <div class="ms-dir-search-wrap">${icon('Search')}<input type="search" id="master-dir-search" class="fid-input" value="${esc(d.query)}" placeholder="一框搜索全团客户姓名、手机号、订单号、备注、标签或员工名…"></div>
+        <select id="master-dir-site" class="fid-select" aria-label="按员工筛选">${siteOpts}</select>
+        <select id="master-dir-tier" class="fid-select" aria-label="按客户等级筛选">${tierOpts}</select>
+      </div>
+      <div class="ms-dir-pills" role="group" aria-label="快捷筛选">${filterPills}</div>
+      <div id="master-dir-results">${directoryResultsHTML()}</div>
+    </section>`;
   }
 
   // ---- accounts: create, handover, reset, archive (disable), enable, destroy (remove) ----
@@ -293,11 +624,27 @@
       + (account.disabled ? `<button type="button" class="link" data-master="enable" data-id="${id}">启用</button>` : `<button type="button" class="link" data-master="disable" data-id="${id}">停用封存</button>`)
       + ((account.role || 'agent') !== 'agent' || state.provisioned ? `<button type="button" class="link danger" data-master="remove" data-id="${id}">彻底销毁</button>` : '');
   }
+  function adminSitesHTML() {
+    if (state.loading) return '<p class="fid-master-note">正在读取…</p>';
+    if (state.failed) return '<p class="fid-master-note">暂时无法读取员工账号列表，请稍后点击「刷新」。</p>';
+    if (!state.sites.length) return '<p class="fid-master-note">还没有员工账号。</p>';
+    const rowsHtml = state.sites.map(entry => guarded(() => siteRowHTML(entry), `<tr><td class="fid-master-who"><strong>${esc(entry.siteId || '')}</strong></td><td colspan="6" class="fid-master-quiet">数据读取异常</td></tr>`)).join('');
+    return `<section class="fid-master-card ms-table-card">
+      <div class="ms-card-toolbar">
+        <div class="ms-card-title"><h2>${icon('UsersRound')}员工账号与独立工作区生命周期</h2><span>支持一键过户交接、重置密码、停用封存（保留全部历史与媒体）及彻底销毁</span></div>
+        ${state.provisioned || state.user?.role === 'admin' ? `<button type="button" class="fid-btn blue slim" data-master="create">${icon('UserRoundPlus')}新建账号</button>` : ''}
+      </div>
+      <div class="fid-table-scroll" tabindex="0" aria-label="员工账号生命周期表"><table class="fid-table fid-master-table"><thead><tr>${['员工', 'WhatsApp 状态', '客户数', '待我回复', '今日/逾期待办', '今日出站（网页占比）', '生命周期操作'].map(title => `<th scope="col">${title}</th>`).join('')}</tr></thead><tbody>${rowsHtml}</tbody></table></div>
+    </section>`;
+  }
   function managersHTML() {
     const list = state.users.filter(user => user.role !== 'agent');
     if (state.loading || state.failed || !list.length) return '';
     const body = list.map(user => `<tr><td class="fid-master-who"><strong>${esc(user.name)}</strong><small>${esc(user.username)}</small></td><td>${ROLE[user.role] || ''}</td><td>${user.disabled ? '<span class="fid-master-warn">已停用</span>' : user.mustChangePassword ? '使用临时密码' : '正常'}</td><td><div class="fid-master-acts">${accountActs(user)}</div></td></tr>`).join('');
-    return `<h2 class="fid-master-sub">主管与管理员账号</h2><div class="fid-table-scroll" tabindex="0" aria-label="主管与管理员账号表格"><table class="fid-table fid-master-table fid-master-accounts"><thead><tr>${['账号', '类型', '状态', '操作'].map(title => `<th scope="col">${title}</th>`).join('')}</tr></thead><tbody>${body}</tbody></table></div>`;
+    return `<section class="fid-master-card ms-table-card">
+      <div class="ms-card-toolbar"><div class="ms-card-title"><h2>${icon('ShieldCheck')}主管与管理员账号</h2><span>主管具备全团只读巡检、公共资产维护与员工账号管理权限</span></div></div>
+      <div class="fid-table-scroll" tabindex="0" aria-label="主管与管理员账号表格"><table class="fid-table fid-master-table fid-master-accounts"><thead><tr>${['账号', '类型', '状态', '操作'].map(title => `<th scope="col">${title}</th>`).join('')}</tr></thead><tbody>${body}</tbody></table></div>
+    </section>`;
   }
   function openwaMonitorHTML() {
     if (state.loading || state.failed) return '';
@@ -347,6 +694,7 @@
       </div>
     </section>`;
   }
+
   function showDialog(title, body, footer) {
     const box = $('#dialog');
     $('#dialog-content').innerHTML = `<div class="modal-head"><h2>${esc(title)}</h2><button type="button" class="icon-button" data-master="close" aria-label="关闭弹窗">${icon('X')}</button></div><div class="modal-body fid-master-dialog">${body}</div><div class="modal-footer">${footer}</div>`;
@@ -797,7 +1145,7 @@
     showDialog(item.title, `<div class="mat-preview-body">${media}${txt}</div>`, `${item.hasFile ? `<a class="fid-btn blue" href="${esc(url)}" target="_blank" rel="noopener">新窗口打开</a><a class="fid-btn" href="${esc(matUrl(item, true))}" download>下载</a>` : ''}<button type="button" class="fid-btn" data-master="close">关闭</button>`);
   }
 
-  // ---- read-only sub-site inspection (customers, messages, voice transcripts, dossier, chatArchives) ----
+  // ---- read-only 3-column sub-site inspection (customers, full WhatsApp thread, 360° dossier & starred messages) ----
   const SHOWN = { image: 'image', sticker: 'image', video: 'video', audio: 'audio', voice: 'audio', document: 'file' };
   const WORDS = { image: '[图片]', video: '[视频]', audio: '[语音]', voice: '[语音]', document: '[文件]', sticker: '[贴图]', location: '[位置]', contact: '[名片]', poll: '[投票]', call: '[通话]' };
   const STATUS_MAP = { converted: '已成交', abandoned: '弃单', organic: '自然线索' };
@@ -812,6 +1160,7 @@
     return at(state.open.site, '/api/wa/media?account=' + encodeURIComponent(acc) + '&chat=' + encodeURIComponent(chat) + '&id=' + encodeURIComponent(m.wa));
   };
   function mediaHTML(c, m) {
+    if (m?.revoked) return '';
     const url = esc(mediaUrl(c, m)), shown = SHOWN[m.type];
     if (!url) return '';
     if (shown === 'image') return `<button type="button" class="openwa-media openwa-media-btn" data-wa-lightbox="${url}" data-wa-lightbox-alt="${m.type === 'sticker' ? '贴图' : '图片'}" aria-label="预览${m.type === 'sticker' ? '贴图' : '图片'}"><img src="${url}" alt="${m.type === 'sticker' ? '贴图' : '图片'}" loading="lazy"></button>`;
@@ -819,22 +1168,28 @@
     if (shown === 'audio') return `<div class="openwa-media"><audio src="${url}" controls preload="none" aria-label="语音"></audio></div>`;
     return `<a class="openwa-file" href="${url}&amp;download=1" download>${icon('FileDown')}<span>${esc(m.file || '文件')}</span></a>`;
   }
-  const caption = (c, m) => (mediaUrl(c, m) && m.text === WORDS[m.type] ? '' : m.text || '');
+  const caption = (c, m) => {
+    if (m?.revoked) return m.side === 'out' ? '员工撤回了这条消息' : '客户撤回了这条消息';
+    return mediaUrl(c, m) && m.text === WORDS[m.type] ? '' : m.text || '';
+  };
+  const snippet = (c, m) => String(caption(c, m) || WORDS[m?.type] || m?.file || '[消息]').replace(/\s+/g, ' ').trim();
   const mark = m => (m.status === 'sending' ? '<span>发送中</span>' : m.status === 'failed' ? '<span class="fid-master-warn">未发送</span>' : m.status === 'unknown' ? '<span class="fid-master-warn">结果待确认</span>'
     : m.status === 'read' || m.status === 'played' ? icon('CheckCheck') + '<span>已读</span>' : icon(m.status === 'delivered' ? 'CheckCheck' : 'Check'));
-  const selected = () => state.open.data.customers.find(c => c.id === state.open.customer);
-  const selectedArchive = () => state.open.data.chatArchives.find(r => r.id === state.open.archive);
-  function masterAwaiting(c, data) {
-    if (!c || c.engagement === 'closed') return false;
+  const selected = () => state.open?.data?.customers.find(c => c.id === state.open.customer);
+  const selectedArchive = () => state.open?.data?.chatArchives.find(r => r.id === state.open.archive);
+
+  function masterWaitInfo(c, data) {
+    if (!c || c.engagement === 'closed') return { awaiting: false, minutes: 0 };
     const list = rows(data.messages[c.id]);
-    const last = list.at(-1);
-    if (!last || last.side !== 'in') return false;
+    const last = lastRealMsg(list);
+    if (!last || last.side !== 'in') return { awaiting: false, minutes: 0 };
     const atMs = Number(last.at || c.lastAt || 0), ackAt = Number(c.ackAt) || 0;
-    if (ackAt > 0 && atMs > 0 && atMs <= ackAt) return false;
+    if (ackAt > 0 && atMs > 0 && atMs <= ackAt) return { awaiting: false, minutes: 0 };
     const next = data.tasks.filter(t => t.customer === c.id && !t.done).sort((a, b) => (taskStartMs(a.due) || 0) - (taskStartMs(b.due) || 0))[0] || null;
-    if (awaitingSuppressed(next, atMs)) return false;
-    return true;
+    if (awaitingSuppressed(next, atMs)) return { awaiting: false, minutes: 0 };
+    return { awaiting: true, minutes: atMs > 0 ? Math.max(0, Math.floor((Date.now() - atMs) / 60000)) : 0 };
   }
+  const masterAwaiting = (c, data) => masterWaitInfo(c, data).awaiting;
   function masterNeedsFollowup(c, data) {
     if (!c || c.engagement === 'closed') return false;
     return data.tasks.some(t => t.customer === c.id && !t.done && taskIsDue(t.due));
@@ -843,17 +1198,18 @@
     const f = state.open.filter || 'all';
     if (f === 'reply' && !masterAwaiting(c, state.open.data)) return false;
     if (f === 'followup' && !masterNeedsFollowup(c, state.open.data)) return false;
+    if (f === 'migrated' && !c.migratedFrom) return false;
     const words = state.open.query.trim().toLowerCase().split(/\s+/).filter(Boolean), text = (c.name + ' ' + c.phone).toLowerCase(), digits = String(c.phone ?? '').replace(/\D/g, '');
     return words.every(word => text.includes(word) || (/^\d+$/.test(word) && digits.includes(word)));
   };
-  function resolveTagName(id, data) {
+  function resolveTag(id, data) {
     const local = data.tags.find(t => t.id === id);
-    if (local) return local.name;
+    if (local) return { name: local.name, color: String(local.color || 'slate').replace(/[^a-z]/g, '') || 'slate', team: false };
     for (const g of state.shared.tagGroups) {
       const hit = rows(g.tags).find(t => t.id === id);
-      if (hit) return `${hit.name}（团队）`;
+      if (hit) return { name: hit.name, color: String(hit.color || 'blue').replace(/[^a-z]/g, '') || 'blue', team: true };
     }
-    return '';
+    return null;
   }
   function peopleHTML() {
     const open = state.open;
@@ -868,11 +1224,18 @@
     }
     const list = ordered(open.data.customers).filter(matches);
     if (!list.length) return `<p class="fid-master-note">${open.data.customers.length ? '没有匹配的客户' : '这位员工还没有客户'}</p>`;
-    return list.map(c => `<button type="button" class="fid-master-row ${c.id === open.customer ? 'selected' : ''}" data-master="customer" data-id="${esc(c.id)}" aria-label="查看${esc(c.name)}的会话">
-      <span class="avatar ${tone(c)}">${esc(c.initials || [...String(c.name || '')].slice(0, 1).join(''))}</span>
-      <span class="fid-master-row-main"><span class="fid-master-row-line"><strong>${esc(c.name)}${c.tier ? ` <span class="fid-master-tier">${esc(c.tier)}</span>` : ''}</strong><time>${esc(lastLabel(c))}</time></span>
-      <span class="fid-master-row-line"><span class="fid-master-preview">${esc(c.preview)}</span>${c.unread > 0 ? `<span class="fid-master-unread">${Number(c.unread)}</span>` : ''}</span></span>
-    </button>`).join('');
+    return list.map(c => {
+      const w = masterWaitInfo(c, open.data);
+      const waitPill = w.awaiting
+        ? `<span class="ms-row-wait ${w.minutes >= 240 ? 'is-danger' : w.minutes >= 30 ? 'is-warn' : ''}">${w.minutes >= 30 ? esc(formatWait(w.minutes)) : '待回'}</span>`
+        : '';
+      const statusBadge = c.customerStatus === 'converted' ? '<span class="ms-mini-status ok">已成交</span>' : c.customerStatus === 'abandoned' ? '<span class="ms-mini-status danger">弃单</span>' : '';
+      return `<button type="button" class="fid-master-row ${c.id === open.customer ? 'selected' : ''}" data-master="customer" data-id="${esc(c.id)}" aria-label="查看${esc(c.name)}的会话">
+        <span class="avatar ${tone(c)}">${esc(c.initials || [...String(c.name || '')].slice(0, 1).join(''))}</span>
+        <span class="fid-master-row-main"><span class="fid-master-row-line"><strong>${esc(c.name)}${c.tier ? ` <span class="fid-master-tier">${esc(c.tier)}</span>` : ''}${statusBadge}</strong><time>${esc(lastLabel(c))}</time></span>
+        <span class="fid-master-row-line"><span class="fid-master-preview">${esc(c.preview)}</span>${waitPill}${c.unread > 0 ? `<span class="fid-master-unread">${Number(c.unread)}</span>` : ''}</span></span>
+      </button>`;
+    }).join('');
   }
   function masterReactionsHTML(m) {
     if (!m?.reactions || typeof m.reactions !== 'object') return '';
@@ -884,9 +1247,35 @@
     if (!counts.size) return '';
     return `<div class="message-reactions">${[...counts.entries()].map(([e, n]) => `<span class="message-react-pill"><span>${esc(e)}</span>${n > 1 ? `<small>${n}</small>` : ''}</span>`).join('')}</div>`;
   }
-  function renderMessageBubbles(c, list) {
+  function masterQuotedHTML(c, m, allMsgs) {
+    if (!m?.quoted || m.revoked) return '';
+    const orig = allMsgs.find(x => (m.quoted.localId && x.id === m.quoted.localId) || (m.quoted.id && x.wa === m.quoted.id));
+    const isSelf = orig ? orig.side === 'out' : m.quoted.side === 'out';
+    const sender = orig ? (orig.side === 'out' ? '员工' : (c?.name || '客户')) : (m.quoted.sender || (isSelf ? '员工' : (c?.name || '客户')));
+    const body = String(m.quoted.body || (orig ? snippet(c, orig) : '') || '[原消息]').trim();
+    return `<button type="button" class="wa-quote-box${isSelf ? ' is-self' : ''}" data-master="jumpMsg" data-id="${esc(orig?.id || '')}" data-wa-id="${esc(m.quoted.id || '')}" title="点击定位到原消息"><span class="wa-quote-sender">${esc(sender)}</span><span class="wa-quote-text">${esc(body)}</span></button>`;
+  }
+  function masterPinnedBannerHTML(c, list) {
+    const now = Date.now();
+    const pinned = list.filter(m => m && m.pinnedAt && !m.revoked && (m.pinPermanent || !m.pinUntil || Number(m.pinUntil) > now)).sort((a, b) => (b.pinnedAt || 0) - (a.pinnedAt || 0));
+    if (!pinned.length) return '';
+    const top = pinned[0];
+    const sender = top.side === 'out' ? '员工' : (c?.name || '客户');
+    return `<div class="wa-pinned-banner ms-pinned-banner" role="region" aria-label="置顶消息">
+      <button type="button" class="wa-pinned-jump" data-master="jumpMsg" data-id="${esc(top.id || '')}" data-wa-id="${esc(top.wa || '')}" title="点击定位到置顶消息">
+        <span class="wa-pinned-ico">${icon('Pin')}</span>
+        <span class="wa-pinned-text"><strong>${esc(sender)}：</strong>${esc(snippet(c, top))}</span>
+        ${top.pinPermanent ? '<span class="wa-pinned-perm">永久</span>' : ''}
+        ${pinned.length > 1 ? `<span class="wa-pinned-count">${pinned.length} 条</span>` : ''}
+      </button>
+    </div>`;
+  }
+  function renderMessageBubbles(c, list, msgQuery = '') {
+    const q = msgQuery.trim().toLowerCase();
+    const shownList = q ? list.filter(m => m && m.type !== 'handoff' && [m.text, m.translated, m.transcript, m.file].join(' ').toLowerCase().includes(q)) : list;
+    if (q && !shownList.length) return '<p class="fid-master-note">当前会话中没有匹配关键词的消息</p>';
     let lastDay = '', prevSide = '', prevLegacy = '';
-    return list.map(m => {
+    return shownList.map(m => {
       const day = messageDay(m), separator = day !== lastDay ? `<div class="fid-master-day">${esc(day)}</div>` : '';
       lastDay = day;
       if (m.type === 'handoff') {
@@ -895,15 +1284,79 @@
         const fromLabel = [h.fromAccountName, h.fromAccountNumber].filter(Boolean).join(' ') || '旧号';
         const toLabel = [h.toAccountName, h.toAccountNumber].filter(Boolean).join(' ') || '新号';
         const stamp = (Number(h.at) || Number(m.at)) ? fullDate(Number(h.at) || Number(m.at)).slice(5, 16) : (m.time || '');
-        return `${separator}<div class="wa-handoff-divider" role="separator" aria-label="账号迁移历史划分线"><span class="wa-handoff-line" aria-hidden="true"></span><span class="wa-handoff-pill">${icon('ArrowRightLeft')}<span class="wa-handoff-text"><strong>以下由新号继续跟进</strong><span class="wa-handoff-sep">·</span><span class="wa-handoff-route">${esc(fromLabel)} → ${esc(toLabel)}</span>${stamp ? `<span class="wa-handoff-sep">·</span><time class="wa-handoff-time">${esc(stamp)}</time>` : ''}</span></span><span class="wa-handoff-line" aria-hidden="true"></span></div>`;
+        return `${separator}<div class="wa-handoff-divider" role="separator" aria-label="账号迁移历史划分线"><span class="wa-handoff-line" aria-hidden="true"></span><span class="wa-handoff-pill">${icon('ArrowRightLeft')}<span class="wa-handoff-text"><strong>以下由新号继续跟进</strong><span class="wa-handoff-sep">·</span><span class="wa-handoff-route">${esc(fromLabel)} → ${esc(toLabel)}</span>${stamp ? `<time class="wa-handoff-time">${esc(stamp)}</time>` : ''}</span></span><span class="wa-handoff-line" aria-hidden="true"></span></div>`;
       }
       const leg = m.legacyAccount || '', cont = !separator && prevSide === m.side && prevLegacy === leg;
       prevSide = m.side; prevLegacy = leg;
-      const transcript = m.transcript ? `<div class="fid-master-translation fid-master-transcript">${icon('FileText')}<span>转写：</span>${esc(m.transcript)}</div>` : '';
-      const translated = m.translated ? `<div class="fid-master-translation">${icon('Languages')}${esc(m.translated)}</div>` : '';
+      const fwd = m.forwarded && !m.revoked ? `<div class="wa-forwarded-label">${icon('Forward')}<span>已转发</span></div>` : '';
+      const quote = masterQuotedHTML(c, m, list);
+      const transcript = !m.revoked && m.transcript ? `<div class="fid-master-translation fid-master-transcript">${icon('FileText')}<span>转写：</span>${esc(m.transcript)}</div>` : '';
+      const translated = !m.revoked && m.translated ? `<div class="fid-master-translation">${icon('Languages')}${esc(m.translated)}</div>` : '';
       const legacyTag = m.legacyAccount ? '<span class="wa-msg-legacy" title="迁移前旧号历史记录">旧号</span>' : '';
-      return `${separator}<div class="fid-master-msg ${m.side === 'out' ? 'out' : ''}${cont ? ' is-group-cont' : ' is-group-first'}"><div class="fid-master-bubble">${mediaHTML(c, m)}${caption(c, m) ? `<div class="fid-master-text">${esc(caption(c, m))}</div>` : ''}${transcript}${translated}</div>${masterReactionsHTML(m)}<div class="fid-master-meta">${legacyTag}<time>${esc(messageTime(m))}</time>${m.side === 'out' ? mark(m) : ''}</div></div>`;
+      const starTag = m.starred && !m.revoked ? '<span class="wa-msg-star" title="已加星标">★</span>' : '';
+      const editTag = m.edited && !m.revoked ? '<span class="wa-msg-edited">已编辑</span>' : '';
+      const copyable = !m.revoked ? [caption(c, m), m.transcript, m.translated].filter(Boolean).join('\n') : '';
+      const copyBtn = copyable ? `<button type="button" class="ms-msg-copy" data-master="copyMsg" data-id="${esc(m.id || '')}" title="复制消息文字" aria-label="复制消息文字">${icon('Copy')}</button>` : '';
+      return `${separator}<div class="fid-master-msg ${m.side === 'out' ? 'out' : ''}${cont ? ' is-group-cont' : ' is-group-first'}${m.revoked ? ' is-revoked' : ''}" data-msg-id="${esc(m.id || '')}"${m.wa ? ` data-wa-id="${esc(m.wa)}"` : ''}><div class="fid-master-bubble">${copyBtn}${fwd}${quote}${mediaHTML(c, m)}${caption(c, m) ? `<div class="fid-master-text">${esc(caption(c, m))}</div>` : ''}${transcript}${translated}<div class="fid-master-meta">${legacyTag}${starTag}${editTag}<time>${esc(messageTime(m))}</time>${m.side === 'out' && !m.revoked ? mark(m) : ''}</div></div>${masterReactionsHTML(m)}</div>`;
     }).join('');
+  }
+  function dossierHTML(c, data, allMsgs) {
+    if (!c) return '';
+    const open = state.open;
+    const starred = allMsgs.filter(m => m && m.starred && !m.revoked).sort((a, b) => (b.at || 0) - (a.at || 0));
+    const tabs = `<div class="ms-dossier-tabs">
+      <button type="button" class="ms-dtab${open.dossierTab !== 'starred' ? ' active' : ''}" data-master="dossierTab" data-id="profile">${icon('ContactRound')}360° 档案</button>
+      <button type="button" class="ms-dtab${open.dossierTab === 'starred' ? ' active' : ''}" data-master="dossierTab" data-id="starred">${icon('Star')}星标${starred.length ? ` <b>${starred.length}</b>` : ''}</button>
+    </div>`;
+    if (open.dossierTab === 'starred') {
+      const items = starred.length
+        ? starred.map(m => `<button type="button" class="ms-starred-card" data-master="jumpMsg" data-id="${esc(m.id || '')}" data-wa-id="${esc(m.wa || '')}">
+            <div class="ms-starred-head"><strong>${m.side === 'out' ? '员工' : esc(c.name)}</strong><time>${esc(m.at ? fullDate(m.at).slice(5, 16) : messageTime(m))}</time></div>
+            <div class="ms-starred-body">${esc(snippet(c, m))}</div>
+          </button>`).join('')
+        : '<p class="fid-master-note">该会话暂无星标消息</p>';
+      return `<aside class="ms-dossier" aria-label="客户 360° 档案与星标">${tabs}<div class="ms-dossier-body">${items}</div></aside>`;
+    }
+    const number = data.accounts.find(a => a.id === c.account);
+    const tagObjs = (Array.isArray(c.tags) ? c.tags : []).map(id => resolveTag(id, data)).filter(Boolean);
+    const groupNames = (Array.isArray(c.groups) ? c.groups : []).map(gid => data.chatGroups.find(g => g.id === gid)?.name).filter(Boolean);
+    const tasks = data.tasks.filter(task => task.customer === c.id && !task.done).sort((a, b) => (taskStartMs(a.due) || 0) - (taskStartMs(b.due) || 0));
+    const qual = c.qualification && typeof c.qualification === 'object' ? c.qualification : {};
+    const qualParts = [['需求', qual.demand], ['规模', qual.volume], ['地区', qual.deliveryRegion], ['时段', qual.commWindow], ['卡点', qual.objection]].filter(([, v]) => String(v || '').trim());
+    const orders = rows(c.orders);
+    const w = masterWaitInfo(c, data);
+    const mig = c.migratedFrom;
+    return `<aside class="ms-dossier" aria-label="客户 360° 档案">
+      ${tabs}
+      <div class="ms-dossier-body">
+        <section class="ms-dsec">
+          <h3>基础画像</h3>
+          <dl class="ms-dl">
+            <div><dt>等级</dt><dd>${c.tier ? `<span class="fid-master-tier">${esc(c.tier)} 级</span>` : '未评级'}</dd></div>
+            <div><dt>状态</dt><dd>${esc(STATUS_MAP[c.customerStatus] || '未标记')}${w.awaiting ? ` · <span class="${w.minutes >= 240 ? 'fid-master-late' : 'fid-master-warn'}">待回 ${esc(formatWait(w.minutes))}</span>` : ''}</dd></div>
+            <div><dt>来源</dt><dd>${esc(c.source || '未知来源')}</dd></div>
+            <div><dt>语言</dt><dd>${esc(c.language === 'none' ? '原文发送' : (c.language || '英语（默认）'))}</dd></div>
+            <div><dt>接待号</dt><dd>${esc(number ? `${number.name}${number.number ? ' · ' + number.number : ''}` : '—')}</dd></div>
+            ${groupNames.length ? `<div><dt>分组</dt><dd>${esc(groupNames.join('、'))}</dd></div>` : ''}
+          </dl>
+        </section>
+        <section class="ms-dsec">
+          <h3>客户标签</h3>
+          <div class="ms-dtags">${tagObjs.length ? tagObjs.map(t => `<span class="tag ${t.color}">${esc(t.name)}${t.team ? ' · 团' : ''}</span>`).join('') : '<span class="fid-master-quiet">暂无标签</span>'}</div>
+        </section>
+        <section class="ms-dsec">
+          <h3>待跟进任务（${tasks.length}）</h3>
+          ${tasks.length ? `<ul class="ms-dlist">${tasks.map(t => `<li class="${taskIsOverdue(t.due) ? 'is-late' : ''}"><strong>${esc(t.title)}</strong><small>${esc(taskShortDue(t.due))}${taskIsOverdue(t.due) ? ' · 已逾期' : ''}</small></li>`).join('')}</ul>` : '<p class="fid-master-quiet">无未完成跟进</p>'}
+        </section>
+        ${qualParts.length ? `<section class="ms-dsec"><h3>需求画像</h3><dl class="ms-dl">${qualParts.map(([k, v]) => `<div><dt>${esc(k)}</dt><dd>${esc(v)}</dd></div>`).join('')}</dl></section>` : ''}
+        ${orders.length ? `<section class="ms-dsec"><h3>订单追踪（${orders.length}）</h3><ul class="ms-dlist">${orders.map(o => `<li><strong>${esc(o.number || '—')}</strong><small>${esc(SHIP_MAP[o.shipping] || o.shipping || '待发货')} · ${esc(fullDate(o.placedAt).slice(0, 10))}</small></li>`).join('')}</ul></section>` : ''}
+        <section class="ms-dsec">
+          <div class="ms-dsec-head"><h3>客户备注</h3>${c.notes ? `<button type="button" class="link" data-master="copyNote">复制</button>` : ''}</div>
+          <p class="ms-dnote">${esc(c.notes || '暂无备注')}</p>
+        </section>
+        ${mig ? `<section class="ms-dsec"><h3>换号迁移记录</h3><p class="ms-dnote">于 ${esc(fullDate(mig.at))} 从旧号「${esc(mig.accountName || mig.accountId)}${mig.accountNumber ? ' ' + esc(mig.accountNumber) : ''}」迁入当前号码。</p></section>` : ''}
+      </div>
+    </aside>`;
   }
   function chatHTML() {
     const open = state.open, data = open.data;
@@ -911,38 +1364,60 @@
       const r = selectedArchive();
       if (!r) return '<p class="fid-master-note">选择左侧的归档快照只读查看</p>';
       const matched = data.customers.find(c => c.id === r.customerId);
-      const fakeCustomer = { account: r.accountId || matched?.account || '', waChat: r.waChat || matched?.waChat || '' };
-      const msgs = renderMessageBubbles(fakeCustomer, rows(r.messages));
-      return `<div class="fid-master-chat-head"><button type="button" class="fid-btn fid-master-back" data-master="people" aria-label="返回列表">${icon('ArrowLeft')}</button><span class="avatar blue">${icon('Archive')}</span><div><h2>${esc(r.customerName)} · 归档快照</h2><p>${esc([r.customerPhone, r.ownerName, `移入于 ${fullDate(r.movedAt)}`].filter(Boolean).join(' · '))}</p></div></div>
-        <dl class="fid-master-facts"><div><dt>移入原因</dt><dd>${esc(r.reason || '—')}</dd></div><div><dt>移入人</dt><dd>${esc(r.movedBy || '—')}（${rows(r.messages).length} 条消息）</dd></div></dl>
+      const fakeCustomer = { account: r.accountId || matched?.account || '', waChat: r.waChat || matched?.waChat || '', name: r.customerName };
+      const msgs = renderMessageBubbles(fakeCustomer, rows(r.messages), open.msgQuery || '');
+      return `<div class="fid-master-chat-head">
+          <button type="button" class="fid-btn fid-master-back" data-master="people" aria-label="返回列表">${icon('ArrowLeft')}</button>
+          <span class="avatar blue">${icon('Archive')}</span>
+          <div class="ms-chat-who"><h2>${esc(r.customerName)} · 归档快照</h2><p>${esc([r.customerPhone, r.ownerName, `移入于 ${fullDate(r.movedAt)}`].filter(Boolean).join(' · '))}</p></div>
+          <div class="ms-chat-head-ops"><input type="search" id="master-msg-search" class="fid-input ms-msg-search" value="${esc(open.msgQuery || '')}" placeholder="搜索本快照消息…"></div>
+        </div>
+        <div class="ms-arch-strip"><span>移入原因：<strong>${esc(r.reason || '—')}</strong></span><span>移入人：${esc(r.movedBy || '—')}（${rows(r.messages).length} 条消息）</span></div>
         <div class="fid-master-messages" id="master-messages" tabindex="0">${msgs || '<p class="fid-master-note">快照内无消息</p>'}</div>`;
     }
     const c = selected();
     if (!c) return '<p class="fid-master-note">选择左侧的客户查看会话</p>';
     const number = data.accounts.find(a => a.id === c.account);
-    const tags = (Array.isArray(c.tags) ? c.tags : []).map(id => resolveTagName(id, data)).filter(Boolean);
-    const tasks = data.tasks.filter(task => task.customer === c.id && !task.done).sort((a, b) => (taskStartMs(a.due) || 0) - (taskStartMs(b.due) || 0));
-    const qual = c.qualification && typeof c.qualification === 'object' ? c.qualification : {};
-    const qualParts = [['需求', qual.demand], ['规模', qual.volume], ['地区', qual.deliveryRegion], ['时段', qual.commWindow], ['卡点', qual.objection]].filter(([, v]) => String(v || '').trim());
-    const orders = rows(c.orders);
-    const ordersText = orders.map(o => `${o.number || '—'}（${SHIP_MAP[o.shipping] || o.shipping || '待发货'} · ${fullDate(o.placedAt).slice(0, 10)}）`).join('；');
-    const messages = renderMessageBubbles(c, rows(data.messages[c.id]));
-    return `<div class="fid-master-chat-head"><button type="button" class="fid-btn fid-master-back" data-master="people" aria-label="返回客户列表">${icon('ArrowLeft')}</button><span class="avatar ${tone(c)}">${esc(c.initials || [...String(c.name || '')].slice(0, 1).join(''))}</span><div><h2>${esc(c.name)}${c.tier ? ` <span class="fid-master-tier">${esc(c.tier)} 级</span>` : ''}</h2><p>${esc([c.phone, number?.name, c.language === 'none' ? '原文发送' : (c.language || '英语（默认）'), c.source || '未知来源'].filter(Boolean).join(' · '))}</p></div></div>
-      <dl class="fid-master-facts">
-        <div><dt>等级与状态</dt><dd>${esc(c.tier ? c.tier + ' 级' : '未评级')} · ${esc(STATUS_MAP[c.customerStatus] || '未标记')} · 来源：${esc(c.source || '未知来源')}</dd></div>
-        <div><dt>标签</dt><dd>${esc(tags.join('、') || '无')}</dd></div>
-        <div><dt>待跟进</dt><dd>${tasks.length ? tasks.map(t => `${esc(t.title)}（${esc(taskShortDue(t.due))}${taskIsOverdue(t.due) ? ' · 已逾期' : ''}）`).join('；') : '无'}</dd></div>
-        ${qualParts.length ? `<div><dt>需求画像</dt><dd>${qualParts.map(([k, v]) => `${esc(k)}：${esc(v)}`).join(' · ')}</dd></div>` : ''}
-        ${orders.length ? `<div><dt>订单追踪</dt><dd>${esc(ordersText)}</dd></div>` : ''}
-        ${c.notes ? `<div><dt>备注</dt><dd>${esc(c.notes)}</dd></div>` : ''}
-      </dl>
+    const allMsgs = rows(data.messages[c.id]);
+    const pinnedHtml = masterPinnedBannerHTML(c, allMsgs);
+    const messages = renderMessageBubbles(c, allMsgs, open.msgQuery || '');
+    return `<div class="fid-master-chat-head">
+        <button type="button" class="fid-btn fid-master-back" data-master="people" aria-label="返回客户列表">${icon('ArrowLeft')}</button>
+        <span class="avatar ${tone(c)}">${esc(c.initials || [...String(c.name || '')].slice(0, 1).join(''))}</span>
+        <div class="ms-chat-who">
+          <h2>${esc(c.name)}${c.tier ? ` <span class="fid-master-tier">${esc(c.tier)} 级</span>` : ''}${c.migratedFrom ? ' <span class="ms-migrated-chip">已换号</span>' : ''}</h2>
+          <p>${esc([c.phone, number?.name, c.language === 'none' ? '原文发送' : (c.language || '英语（默认）'), c.source || '未知来源'].filter(Boolean).join(' · '))}</p>
+        </div>
+        <div class="ms-chat-head-ops">
+          <input type="search" id="master-msg-search" class="fid-input ms-msg-search" value="${esc(open.msgQuery || '')}" placeholder="搜索本会话消息…">
+          <button type="button" class="fid-btn slim${open.dossierOpen ? ' tint' : ''}" data-master="toggleDossier" title="展开/收起右侧 360° 客户档案">${icon('ContactRound')}<span>360° 档案</span></button>
+        </div>
+      </div>
+      ${pinnedHtml}
       <div class="fid-master-messages" id="master-messages" tabindex="0" aria-label="${esc(c.name)}的会话">${messages || '<p class="fid-master-note">还没有会话消息</p>'}</div>`;
   }
-  async function openSite(site, keep = '', filter = 'all') {
+
+  async function openSite(site, keep = '', filter = 'all', returnTab = '') {
     const seq = ++state.openSeq;
     const entry = state.sites.find(e => e.siteId === site || e.site === site);
     const directOnly = entry?.workspaceState === 'stopped';
-    state.open = { site, name: entry ? names(entry) : site, direct: directOnly, data: null, customer: '', archive: '', filter, query: '', chat: false, failed: false };
+    const backTab = returnTab || state.open?.returnTab || state.tab || 'overview';
+    state.open = {
+      site,
+      name: entry ? names(entry) : site,
+      direct: directOnly,
+      returnTab: backTab,
+      data: null,
+      customer: '',
+      archive: '',
+      filter,
+      query: '',
+      msgQuery: '',
+      dossierOpen: true,
+      dossierTab: 'profile',
+      chat: Boolean(keep),
+      failed: false,
+    };
     render();
     let doc = directOnly
       ? await get('/api/auth/sites/data' + '?site=' + encodeURIComponent(site))
@@ -963,53 +1438,136 @@
         customers: rows(saved.customers),
         tasks: rows(saved.tasks),
         tags: rows(saved.tags),
+        chatGroups: rows(saved.chatGroups),
         chatArchives: rows(saved.chatArchives),
         messages: saved.messages && typeof saved.messages === 'object' ? saved.messages : {},
       };
       state.open.data = data;
       const visible = ordered(data.customers).filter(matches);
-      state.open.customer = visible.some(c => c.id === keep) ? keep : visible[0]?.id || '';
+      if (keep && data.customers.some(c => c.id === keep)) {
+        if (!visible.some(c => c.id === keep)) state.open.filter = 'all';
+        state.open.customer = keep;
+      } else {
+        state.open.customer = visible[0]?.id || '';
+      }
       state.open.archive = data.chatArchives[0]?.id || '';
     }
     render();
   }
   function siteHTML() {
     const open = state.open;
-    const bar = `<div class="fid-master-bar"><button type="button" class="fid-btn" data-master="list">${icon('ArrowLeft')}返回员工总览</button><h1>${esc(open.name)} 的工作区</h1><span class="fid-master-readonly">${icon('LockKeyhole')}${open.direct ? '封存只读' : '只读'}</span><button type="button" class="fid-btn" data-master="reload">${icon('RefreshCw')}刷新</button><p>${open.direct ? '当前子站已停机封存，正在直接读取封存库与本地缓存媒体（全程只读）。' : '全程只读：可查看语音转写、客户画像、订单与归档快照，不会触发 AI 或写入员工数据。'}</p></div>`;
+    const empOpts = state.sites.map(s => `<option value="${esc(s.siteId)}"${s.siteId === open.site ? ' selected' : ''}>${esc(names(s))}（${s.totalCustomers || 0} 客户${s.workspaceState === 'stopped' ? ' · 封存' : ''}）</option>`).join('');
+    const backLabel = open.returnTab === 'directory' ? '返回客户检索' : open.returnTab === 'admin' ? '返回账号管理' : '返回作战总览';
+    const bar = `<div class="fid-master-bar ms-inspect-bar">
+      <button type="button" class="fid-btn slim" data-master="list">${icon('ArrowLeft')}${backLabel}</button>
+      <div class="ms-emp-switch-wrap">
+        <label for="master-emp-switch">巡检员工</label>
+        <select id="master-emp-switch" class="fid-select">${empOpts || `<option value="${esc(open.site)}">${esc(open.name)}</option>`}</select>
+      </div>
+      <span class="fid-master-readonly">${icon('LockKeyhole')}${open.direct ? '封存只读' : '全程只读'}</span>
+      <button type="button" class="fid-btn slim" data-master="reload">${icon('RefreshCw')}刷新</button>
+    </div>`;
     if (open.failed) return bar + '<p class="fid-master-note">暂时无法读取这位员工的工作区，请稍后点击「刷新」。</p>';
     if (!open.data) return bar + '<p class="fid-master-note">正在读取…</p>';
     const replyN = open.data.customers.filter(c => masterAwaiting(c, open.data)).length;
     const followN = open.data.customers.filter(c => masterNeedsFollowup(c, open.data)).length;
+    const migN = open.data.customers.filter(c => Boolean(c.migratedFrom)).length;
     const archN = open.data.chatArchives.length;
-    const filters = [['all', '全部', 0], ['reply', '待我回复', replyN], ['followup', '待跟进', followN], ['archives', '归档', archN]].map(([id, label, n]) =>
-      `<button type="button" class="fid-wa-filter-chip${open.filter === id ? ' active' : ''}" data-master="siteFilter" data-id="${id}">${label}${n ? `<b>${n}</b>` : ''}</button>`
+    const filterItems = [['all', '全部', 0], ['reply', '待回', replyN], ['followup', '待跟进', followN], ...(migN ? [['migrated', '已换号', migN]] : []), ['archives', '归档', archN]];
+    const filters = filterItems.map(([id, lbl, n]) =>
+      `<button type="button" class="fid-wa-filter-chip${open.filter === id ? ' active' : ''}" data-master="siteFilter" data-id="${id}">${lbl}${n ? `<b>${n}</b>` : ''}</button>`
     ).join('');
-    return `${bar}<div class="fid-master-site ${open.chat ? 'chat-open' : ''}">
-      <aside class="fid-master-people" aria-label="客户列表"><div class="fid-master-search"><input id="master-search" type="search" placeholder="搜索客户姓名、号码或归档" aria-label="搜索客户" value="${esc(open.query)}"><div class="fid-master-filters">${filters}</div></div><div class="fid-master-list" id="master-list">${guarded(peopleHTML, UNSHOWN)}</div></aside>
+    const c = open.filter === 'archives' ? null : selected();
+    const showDossier = Boolean(c && open.dossierOpen);
+    const allMsgs = c ? rows(open.data.messages[c.id]) : [];
+    return `${bar}<div class="fid-master-site${open.chat ? ' chat-open' : ''}${showDossier ? ' has-dossier' : ''}">
+      <aside class="fid-master-people" aria-label="客户列表">
+        <div class="fid-master-search">
+          <input id="master-search" type="search" placeholder="搜索客户姓名、号码或归档" aria-label="搜索客户" value="${esc(open.query)}">
+          <div class="fid-master-filters">${filters}</div>
+        </div>
+        <div class="fid-master-list" id="master-list">${guarded(peopleHTML, UNSHOWN)}</div>
+      </aside>
       <section class="fid-master-chat" id="master-chat">${guarded(chatHTML, UNSHOWN)}</section>
+      <div id="master-dossier-slot" class="ms-dossier-slot"${showDossier ? '' : ' hidden'}>${showDossier ? guarded(() => dossierHTML(c, open.data, allMsgs), '') : ''}</div>
     </div>`;
   }
 
   const UNSHOWN = '<p class="fid-master-note">这部分内容暂时无法显示</p>';
 
+  function sidebarHTML(sum) {
+    const activeTab = state.open ? (state.open.returnTab || 'overview') : state.tab;
+    const openwaNeedsAttention = state.openwaMonitor?.ok && ['update-needs-repatch', 'update-low-risk'].includes(state.openwaMonitor.status);
+    const ovAlerts = sum.alertSites + (sum.over4h > 0 ? 1 : 0);
+    const navBtn = (id, labelTxt, ico, badge = '', badgeTone = '') =>
+      `<button type="button" class="ms-nav-item${!state.open && activeTab === id ? ' active' : ''}" data-master="tab" data-id="${id}" title="${esc(labelTxt)}" aria-current="${!state.open && activeTab === id ? 'page' : 'false'}">
+        ${icon(ico)}<span class="ms-nav-label">${esc(labelTxt)}</span>
+        ${badge ? `<span class="ms-nav-badge ${badgeTone}">${esc(badge)}</span>` : ''}
+      </button>`;
+    return `<aside class="ms-sidebar${state.navCollapsed ? ' is-collapsed' : ''}${state.navMobileOpen ? ' is-mobile-open' : ''}" aria-label="主管导航栏">
+      <div class="ms-side-brand">
+        <span class="brand-symbol" data-icon="MessagesSquare"></span>
+        <div class="ms-side-brand-text"><strong>WA Desk SCRM</strong><small>主管工作台</small></div>
+      </div>
+      <nav class="ms-nav">
+        <div class="ms-nav-sec">业务监控</div>
+        ${navBtn('overview', '今日作战总览', 'LayoutDashboard', ovAlerts ? String(ovAlerts) : '', 'is-danger')}
+        ${navBtn('directory', '全团客户与撞单', 'UsersRound', sum.collisions ? `撞单 ${sum.collisions}` : '', 'is-warn')}
+        <div class="ms-nav-sec">团队资产</div>
+        ${navBtn('shared', '团队公共资产', 'Tags')}
+        ${navBtn('materials', '素材管理', 'Images')}
+        <div class="ms-nav-sec">组织与系统</div>
+        ${navBtn('admin', '账号与系统运维', 'ShieldCheck', openwaNeedsAttention ? '新版' : '', 'is-info')}
+      </nav>
+      <div class="ms-side-foot">
+        <button type="button" class="ms-nav-collapse" data-master="toggleNav" aria-label="${state.navCollapsed ? '展开侧边栏' : '收起侧边栏'}">${icon(state.navCollapsed ? 'PanelLeftOpen' : 'PanelLeftClose')}<span>${state.navCollapsed ? '展开' : '收起'}</span></button>
+      </div>
+    </aside>`;
+  }
+
   function render() {
     const root = $('#master');
-    const navTabs = !state.open
-      ? `<div class="fid-master-tabs" role="tablist" aria-label="主管工作台切换">
-          <button type="button" role="tab" class="fid-master-tab${state.tab === 'overview' ? ' active' : ''}" data-master="tab" data-id="overview" aria-selected="${state.tab === 'overview'}">${icon('ClipboardList')}今日作战总览</button>
-          <button type="button" role="tab" class="fid-master-tab${state.tab === 'shared' ? ' active' : ''}" data-master="tab" data-id="shared" aria-selected="${state.tab === 'shared'}">${icon('Tags')}团队公共资产</button>
-          <button type="button" role="tab" class="fid-master-tab${state.tab === 'materials' ? ' active' : ''}" data-master="tab" data-id="materials" aria-selected="${state.tab === 'materials'}">${icon('Images')}素材管理</button>
-        </div>`
-      : '';
-    const mainBody = state.open
-      ? siteHTML()
-      : state.tab === 'shared'
-        ? `<div class="fid-master-bar"><h1>团队公共资产</h1><button type="button" class="fid-btn" data-master="reload">${icon('RefreshCw')}刷新</button><p>维护团队标准价格表、公共快捷话术与统一标准标签组；所有员工子站实时只读拉取合并展示，零写冲突。</p></div>${sharedHTML()}`
-        : state.tab === 'materials'
-          ? `<div class="fid-master-bar"><h1>素材管理</h1><button type="button" class="fid-btn" data-master="reload">${icon('RefreshCw')}刷新</button><p>统一管理公共素材区与各员工文件夹；所有成员均可全局查看、预览并在聊天中一键发送。</p></div>${masterMaterialsHTML()}`
-          : `<div class="fid-master-bar"><h1>今日作战总览</h1>${state.provisioned || state.user?.role === 'admin' ? `<button type="button" class="fid-btn blue" data-master="create">${icon('UserRoundPlus')}新建账号</button>` : ''}<button type="button" class="fid-btn" data-master="reload">${icon('RefreshCw')}刷新</button><p>实时汇总各子站号码健康度、超时未回、待办逾期与网页发送占比。异常号码自动标红置顶，点击数字或「查看」可只读穿透巡检。</p></div>${listHTML()}${managersHTML()}${openwaMonitorHTML()}`;
-    root.innerHTML = `<header class="fid-master-top"><div class="fid-sign-in-brand" translate="no"><span class="brand-symbol" data-icon="MessagesSquare"></span><strong>WA Desk SCRM</strong></div><span class="fid-master-title">主管视图</span>${navTabs}<div class="wa-tz-switcher" data-wa-tz-host="master"></div><span class="fid-master-user">已登录：${esc(state.user.name)}（${esc(state.user.username)}）</span><button type="button" class="fid-btn" data-master="leave">${icon('LogOut')}退出登录</button></header>
-      <div class="fid-master-body">${mainBody}</div>`;
+    const sum = overviewSummary();
+    const pageMeta = {
+      overview: ['今日作战总览', '实时汇总全团号码健康度、客户增长、SLA 超时未回、逾期待办与网页发送占比。'],
+      directory: ['全团客户检索与撞单雷达', '一框跨全员检索客户、手机号、订单号与标签，自动识别多人重复跟进的撞单客户。'],
+      shared: ['团队公共资产', '维护全站通用价格表、AI 人设、公共快捷话术与统一标准标签组，所有员工子站实时只读同步。'],
+      materials: ['素材管理', '统一管理公共素材区与各员工文件夹；所有成员均可全局查看、预览并在聊天中一键发送。'],
+      admin: ['账号与系统运维', '管理员工独立工作区生命周期、主管与管理员权限，以及 OpenWA 网关补丁与上游版本监控。'],
+    };
+    const [curTitle, curDesc] = state.open ? [`只读会话巡检 · ${state.open.name}`, ''] : (pageMeta[state.tab] || pageMeta.overview);
+    let mainBody = '';
+    if (state.open) {
+      mainBody = siteHTML();
+    } else if (state.tab === 'directory') {
+      mainBody = `<div class="fid-master-bar"><div><h1>${esc(curTitle)}</h1><p>${esc(curDesc)}</p></div><div class="ms-bar-ops"><button type="button" class="fid-btn" data-master="reload">${icon('RefreshCw')}刷新全团数据</button></div></div>${directoryHTML()}`;
+    } else if (state.tab === 'shared') {
+      mainBody = `<div class="fid-master-bar"><div><h1>${esc(curTitle)}</h1><p>${esc(curDesc)}</p></div><div class="ms-bar-ops"><button type="button" class="fid-btn" data-master="reload">${icon('RefreshCw')}刷新</button></div></div>${sharedHTML()}`;
+    } else if (state.tab === 'materials') {
+      mainBody = `<div class="fid-master-bar"><div><h1>${esc(curTitle)}</h1><p>${esc(curDesc)}</p></div><div class="ms-bar-ops"><button type="button" class="fid-btn" data-master="reload">${icon('RefreshCw')}刷新</button></div></div>${masterMaterialsHTML()}`;
+    } else if (state.tab === 'admin') {
+      mainBody = `<div class="fid-master-bar"><div><h1>${esc(curTitle)}</h1><p>${esc(curDesc)}</p></div><div class="ms-bar-ops">${state.provisioned || state.user?.role === 'admin' ? `<button type="button" class="fid-btn blue" data-master="create">${icon('UserRoundPlus')}新建账号</button>` : ''}<button type="button" class="fid-btn" data-master="reload">${icon('RefreshCw')}刷新</button></div></div><div class="ms-admin-stack">${adminSitesHTML()}${managersHTML()}${openwaMonitorHTML()}</div>`;
+    } else {
+      mainBody = `<div class="fid-master-bar"><div><h1>${esc(curTitle)}</h1><p>${esc(curDesc)}</p></div><div class="ms-bar-ops">${state.provisioned || state.user?.role === 'admin' ? `<button type="button" class="fid-btn blue" data-master="create">${icon('UserRoundPlus')}新建账号</button>` : ''}<button type="button" class="fid-btn" data-master="reload">${icon('RefreshCw')}刷新</button></div></div>${alertStripHTML(sum)}${kpiCardsHTML(sum)}${listHTML()}`;
+    }
+
+    root.innerHTML = `<div class="ms-shell${state.navCollapsed ? ' is-collapsed' : ''}">
+      ${sidebarHTML(sum)}
+      ${state.navMobileOpen ? '<div class="ms-nav-backdrop" data-master="closeMobileNav"></div>' : ''}
+      <div class="ms-main">
+        <header class="fid-master-top">
+          <button type="button" class="icon-button ms-mobile-menu" data-master="toggleMobileNav" aria-label="展开导航">${icon('Menu')}</button>
+          <span class="fid-master-title">${esc(state.user.role === 'admin' ? '管理员视角' : '主管视角')}</span>
+          <span class="ms-top-crumb">${esc(curTitle)}</span>
+          <div class="ms-top-right">
+            <div class="wa-tz-switcher" data-wa-tz-host="master"></div>
+            <span class="fid-master-user">${esc(state.user.name)}（${esc(state.user.username)}）</span>
+            <button type="button" class="fid-btn slim" data-master="leave">${icon('LogOut')}退出登录</button>
+          </div>
+        </header>
+        <div class="fid-master-body${state.open ? ' is-inspect' : ''}">${mainBody}</div>
+      </div>
+    </div>`;
     paintIcons(root);
     window.WA_TZ?.mount(root.querySelector('[data-wa-tz-host]'));
     showEnd();
@@ -1021,52 +1579,132 @@
     Object.assign(state, { atEnd: true, endTop: box.scrollTop });
   }
   function showCustomer() {
+    const open = state.open;
+    if (!open) return;
+    const c = open.filter === 'archives' ? null : selected();
+    const showDossier = Boolean(c && open.dossierOpen);
+    const allMsgs = c ? rows(open.data.messages[c.id]) : [];
     $('#master-list').innerHTML = guarded(peopleHTML, UNSHOWN);
     $('#master-chat').innerHTML = guarded(chatHTML, UNSHOWN);
-    $('.fid-master-site')?.classList.toggle('chat-open', state.open.chat);
+    const slot = $('#master-dossier-slot');
+    if (slot) {
+      slot.hidden = !showDossier;
+      slot.innerHTML = showDossier ? guarded(() => dossierHTML(c, open.data, allMsgs), '') : '';
+    }
+    const siteEl = $('.fid-master-site');
+    if (siteEl) {
+      siteEl.classList.toggle('chat-open', open.chat);
+      siteEl.classList.toggle('has-dossier', showDossier);
+    }
     paintIcons($('#master'));
     showEnd();
   }
+  function jumpToMessage(localId, waId) {
+    const box = $('#master-messages');
+    if (!box) return;
+    const rowsEl = [...box.querySelectorAll('.fid-master-msg')];
+    const target = rowsEl.find(el => (localId && el.dataset.msgId === localId) || (waId && el.dataset.waId === waId));
+    if (!target) return say('原消息不在当前筛选视图中。');
+    target.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    target.classList.remove('is-flash');
+    void target.offsetWidth;
+    target.classList.add('is-flash');
+    setTimeout(() => target.classList.remove('is-flash'), 1600);
+  }
 
   const actions = {
-    tab: id => { state.tab = ['shared', 'materials'].includes(id) ? id : 'overview'; render(); if (state.tab === 'materials') reloadMaterials(); },
+    tab: id => {
+      state.open = null;
+      state.navMobileOpen = false;
+      state.tab = ['overview', 'directory', 'shared', 'materials', 'admin'].includes(id) ? id : 'overview';
+      render();
+      if (state.tab === 'materials') reloadMaterials();
+      if (state.tab === 'directory' && !state.directory.loaded) loadDirectory(false);
+    },
+    toggleNav: () => { state.navCollapsed = !state.navCollapsed; render(); },
+    toggleMobileNav: () => { state.navMobileOpen = !state.navMobileOpen; render(); },
+    closeMobileNav: () => { state.navMobileOpen = false; render(); },
+    ovSort: id => { state.overviewSort = id || 'default'; render(); },
     toggleIdle: () => { state.idleExpanded = !state.idleExpanded; render(); },
-    open: id => openSite(id),
-    openFilter: (id, el) => openSite(id, '', el?.dataset?.filter || 'all'),
+    toggleRadar: () => { state.directory.radarExpanded = !state.directory.radarExpanded; render(); },
+    dirJump: id => {
+      state.open = null;
+      state.tab = 'directory';
+      Object.assign(state.directory, { filter: id || 'all', site: 'all', tier: 'all', page: 0 });
+      render();
+      if (!state.directory.loaded) loadDirectory(false);
+    },
+    dirBySite: siteId => {
+      state.open = null;
+      state.tab = 'directory';
+      Object.assign(state.directory, { filter: 'all', site: siteId || 'all', tier: 'all', page: 0 });
+      render();
+      if (!state.directory.loaded) loadDirectory(false);
+    },
+    dirFilter: id => { state.directory.filter = id || 'all'; state.directory.page = 0; render(); },
+    dirPage: delta => { state.directory.page = Math.max(0, state.directory.page + Number(delta || 0)); render(); },
+    open: id => openSite(id, '', 'all', state.tab),
+    openFilter: (id, el) => openSite(id, '', el?.dataset?.filter || 'all', state.tab),
+    openCust: (id, el) => openSite(id, el?.dataset?.cid || '', 'all', state.tab),
     siteFilter: id => {
       if (!state.open) return;
       state.open.filter = id;
+      state.open.msgQuery = '';
       state.open.chat = false;
       if (id === 'archives') state.open.archive = state.open.data.chatArchives[0]?.id || '';
       else state.open.customer = ordered(state.open.data.customers).filter(matches)[0]?.id || '';
       render();
     },
-    list: () => { state.open = null; load(); },
-    reload: () => (state.open ? openSite(state.open.site, state.open.customer, state.open.filter) : load()),
-    customer: id => { Object.assign(state.open, { customer: id, chat: true }); showCustomer(); },
-    archive: id => { Object.assign(state.open, { archive: id, chat: true }); showCustomer(); },
+    list: () => {
+      const back = state.open?.returnTab || 'overview';
+      state.open = null;
+      state.tab = back;
+      load();
+    },
+    reload: () => {
+      if (state.open) return openSite(state.open.site, state.open.customer, state.open.filter, state.open.returnTab);
+      if (state.tab === 'directory') return loadDirectory(false);
+      if (state.tab === 'materials') return reloadMaterials();
+      return load();
+    },
+    customer: id => { Object.assign(state.open, { customer: id, msgQuery: '', chat: true }); showCustomer(); },
+    archive: id => { Object.assign(state.open, { archive: id, msgQuery: '', chat: true }); showCustomer(); },
     people: () => { state.open.chat = false; showCustomer(); },
+    toggleDossier: () => { if (!state.open) return; state.open.dossierOpen = !state.open.dossierOpen; showCustomer(); },
+    dossierTab: id => { if (!state.open) return; state.open.dossierTab = id === 'starred' ? 'starred' : 'profile'; showCustomer(); },
+    jumpMsg: (id, el) => jumpToMessage(id || '', el?.dataset?.waId || ''),
+    copyMsg: id => {
+      const c = state.open?.filter === 'archives' ? selectedArchive() : selected();
+      const list = state.open?.filter === 'archives' ? rows(c?.messages) : rows(state.open?.data?.messages?.[c?.id]);
+      const m = list.find(x => x.id === id);
+      if (!m) return;
+      const txt = [caption(c, m), m.transcript, m.translated].filter(Boolean).join('\n');
+      say(masterCopyText(txt) ? '已复制消息文字。' : '复制失败，请手动选中复制。');
+    },
+    copyNote: () => {
+      const c = selected();
+      if (!c?.notes) return;
+      say(masterCopyText(c.notes) ? '已复制客户备注。' : '复制失败，请手动选中复制。');
+    },
     leave: async () => {
       await post('/api/auth/logout', {});
       location.reload();
     },
     create: () => createForm(),
     openwaCheck: () => loadOpenwaMonitor(true),
-    openwaCopyPrompt: async () => {
+    openwaCopyPrompt: () => {
       const text = state.openwaMonitor?.aiPrompt || state.openwaMonitor?.stale?.aiPrompt || '';
       if (!text) return say('当前已是最新版本，无需重做补丁。');
-      try {
-        await navigator.clipboard.writeText(text);
-        say('已复制 AI 补丁更新指令，直接粘贴发给 AI 即可。');
-      } catch {
-        showDialog('AI 补丁更新指令', `<textarea id="master-openwa-prompt" class="fid-input" rows="9" readonly style="width:100%;height:auto;padding:10px;font-family:monospace;font-size:12px">${esc(text)}</textarea>`, DONE);
-      }
+      if (masterCopyText(text)) say('已复制 AI 补丁更新指令，直接粘贴发给 AI 即可。');
+      else showDialog('AI 补丁更新指令', `<textarea id="master-openwa-prompt" class="fid-input" rows="9" readonly style="width:100%;height:auto;padding:10px;font-family:monospace;font-size:12px">${esc(text)}</textarea>`, DONE);
     },
     handover: username => handoverForm(username),
     close: closeDialog,
     copy: () => {
-      $('#master-secret').select();
-      $('[data-master="copy"]').textContent = document.execCommand('copy') ? '已复制' : '请手动复制';
+      const input = $('#master-secret');
+      const ok = masterCopyText(input?.value || '');
+      const btn = $('[data-master="copy"]');
+      if (btn) btn.textContent = ok ? '已复制' : '请手动复制';
     },
     reset: username => askFirst('重置密码', `重置「${label(username)}」的密码？对方会被退出登录，需要用新的临时密码重新登录。`, '重置', 'resetDo', username),
     resetDo: resetAccount,
@@ -1180,7 +1818,7 @@
     matGroupDel: async id => {
       const res = await matWrite('DELETE', '/groups', { json: { id } });
       if (res.status === 200) { if (state.materials.group === id) state.materials.group = ''; await reloadMaterials(); }
-      else alert('请先移动或删除该分组内的素材。');
+      else say('请先移动或删除该分组内的素材。');
     },
     matAdd: () => masterMatItemForm(''),
     matEdit: id => masterMatItemForm(id),
@@ -1207,6 +1845,23 @@
         const file = event.target.files?.[0];
         event.target.value = '';
         handleSharedPriceFile(file);
+        return;
+      }
+      if (event.target.id === 'master-emp-switch' && event.target.value) {
+        return openSite(event.target.value, '', 'all', state.open?.returnTab || 'overview');
+      }
+      if (event.target.id === 'master-dir-site') {
+        state.directory.site = event.target.value;
+        state.directory.page = 0;
+        const box = $('#master-dir-results');
+        if (box) { box.innerHTML = directoryResultsHTML(); paintIcons(box); }
+        return;
+      }
+      if (event.target.id === 'master-dir-tier') {
+        state.directory.tier = event.target.value;
+        state.directory.page = 0;
+        const box = $('#master-dir-results');
+        if (box) { box.innerHTML = directoryResultsHTML(); paintIcons(box); }
       }
     });
     $('#dialog').addEventListener('submit', async event => {
@@ -1285,11 +1940,38 @@
     });
     $('#dialog').addEventListener('close', closeDialog);
     root.addEventListener('input', event => {
+      if (event.target.id === 'master-ov-search') {
+        state.overviewQuery = event.target.value;
+        render();
+        const inp = $('#master-ov-search');
+        if (inp) { inp.focus(); inp.setSelectionRange(inp.value.length, inp.value.length); }
+        return;
+      }
+      if (event.target.id === 'master-dir-search') {
+        state.directory.query = event.target.value;
+        state.directory.page = 0;
+        const box = $('#master-dir-results');
+        if (box) { box.innerHTML = directoryResultsHTML(); paintIcons(box); }
+        return;
+      }
       if (event.target.id === 'master-mat-search') {
         state.materials.query = event.target.value;
         render();
         const inp = $('#master-mat-search');
         if (inp) { inp.focus(); inp.setSelectionRange(inp.value.length, inp.value.length); }
+        return;
+      }
+      if (event.target.id === 'master-msg-search' && state.open) {
+        state.open.msgQuery = event.target.value;
+        const box = $('#master-messages');
+        if (box) {
+          const isArch = state.open.filter === 'archives';
+          const target = isArch ? selectedArchive() : selected();
+          const fakeC = isArch ? { account: target?.accountId || '', waChat: target?.waChat || '', name: target?.customerName || '' } : target;
+          const msgs = isArch ? rows(target?.messages) : rows(state.open.data?.messages?.[target?.id]);
+          box.innerHTML = renderMessageBubbles(fakeC, msgs, state.open.msgQuery);
+          paintIcons(box);
+        }
         return;
       }
       if (event.target.id !== 'master-search') return;

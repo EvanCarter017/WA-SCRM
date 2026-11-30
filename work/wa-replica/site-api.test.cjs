@@ -1293,3 +1293,76 @@ test('GET /api/auth/openwa-monitor allows signed-in agents & managers, blocks an
     api.close();
   }
 });
+
+test('supervisor cross-site customer directory, collision radar, and handoff-divider awaiting count', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'wa-scrm-col-'));
+  const fixedNow = Date.UTC(2026, 10, 30, 12, 0, 0);
+  const masterApi = siteApi.create({ dir, siteId: 'master', now: () => fixedNow });
+  const srv = http.createServer((req, res) => masterApi.handle(req, res, new URL(req.url, 'http://localhost').pathname));
+  await new Promise(resolve => srv.listen(0, '127.0.0.1', resolve));
+  const base = `http://127.0.0.1:${srv.address().port}`;
+  try {
+    await masterApi.auth.createUser({ username: 'sup', name: 'Lead Sup', role: 'supervisor', password: 'SupPassword123', mustChange: false });
+    await masterApi.auth.createUser({ username: 'alice', name: 'Alice', role: 'agent', site: 'alice', password: 'EmpPassword123', mustChange: false });
+    await masterApi.auth.createUser({ username: 'bob', name: 'Bob', role: 'agent', site: 'bob', password: 'EmpPassword123', mustChange: false });
+    const supCookie = cookieOf(await call('/api/auth/login', { base, method: 'POST', body: { username: 'sup', password: 'SupPassword123' } }));
+    const aliceCookie = cookieOf(await call('/api/auth/login', { base, method: 'POST', body: { username: 'alice', password: 'EmpPassword123' } }));
+
+    // Seed Alice with a migrated customer (trailing handoff divider after inbound) + colliding phone + order
+    const sAlice = openData(path.join(dir, 'site-alice.db'));
+    sAlice.write({
+      baseVersion: 0, by: 'alice', set: {
+        accounts: [{ id: 'a2', name: 'Alice New', state: 'online', linked: true }],
+        'customers/c_a1': { id: 'c_a1', name: 'Gianna', phone: '+1 (787) 315-6274', account: 'a2', lastAt: fixedNow - 5 * 3600000, customerStatus: 'converted', tier: 'S', orders: [{ number: 'ORD-9001', shipping: 'shipped', placedAt: fixedNow - 86400000 }], migratedFrom: { accountId: 'a1', at: fixedNow - 1000 } },
+        'messages/c_a1': [
+          { id: 'm1', side: 'in', type: 'text', text: 'Need 20 boxes', at: fixedNow - 5 * 3600000, legacyAccount: 'a1' },
+          { id: 'm_div', side: 'sys', type: 'handoff', at: fixedNow - 1000, text: 'handoff' },
+        ],
+      },
+    });
+    sAlice.close();
+
+    // Seed Bob with the exact same phone (formatted differently) so cross-agent collision radar triggers
+    const sBob = openData(path.join(dir, 'site-bob.db'));
+    sBob.write({
+      baseVersion: 0, by: 'bob', set: {
+        accounts: [{ id: 'b1', name: 'Bob Main', state: 'online', linked: true }],
+        'customers/c_b1': { id: 'c_b1', name: 'Gianna PR', phone: '+17873156274', account: 'b1', lastAt: fixedNow - 40 * 60000, customerStatus: 'organic', tier: 'A' },
+        'messages/c_b1': [{ id: 'm1', side: 'in', type: 'text', text: 'Hi Bob', at: fixedNow - 40 * 60000 }],
+      },
+    });
+    sBob.close();
+
+    // Agent cannot access cross-site directory
+    assert.equal((await call('/api/auth/sites/customers', { base, cookie: aliceCookie })).status, 403);
+
+    // Overview counts awaiting reply even when last item in messages is a handoff divider
+    const ov = await call('/api/auth/sites/overview?tzOffset=-480', { base, cookie: supCookie });
+    assert.equal(ov.status, 200);
+    const aOv = ov.json.sites.find(s => s.siteId === 'alice');
+    assert.equal(aOv.awaitingReplyCount, 1);
+    assert.equal(aOv.awaitingOver4hCount, 1);
+    assert.equal(aOv.convertedCount, 1);
+    assert.equal(aOv.migratedCount, 1);
+
+    // Directory aggregates both agents and flags the duplicate phone collision
+    const dirRes = await call('/api/auth/sites/customers?tzOffset=-480', { base, cookie: supCookie });
+    assert.equal(dirRes.status, 200);
+    assert.equal(dirRes.json.totalCustomers, 2);
+    assert.equal(dirRes.json.collisionPhones, 1);
+    assert.equal(dirRes.json.collisions[0].phoneDigits, '17873156274');
+    assert.equal(dirRes.json.collisions[0].siteCount, 2);
+    const aliceRow = dirRes.json.customers.find(c => c.siteId === 'alice' && c.customerId === 'c_a1');
+    assert.equal(aliceRow.collision, true);
+    assert.equal(aliceRow.awaiting, true);
+    assert.ok(aliceRow.waitMinutes >= 300);
+    assert.equal(aliceRow.migrated, true);
+    assert.deepEqual(aliceRow.orderNumbers, ['ORD-9001']);
+    assert.equal(aliceRow.collisionPeers.length, 1);
+    assert.equal(aliceRow.collisionPeers[0].siteId, 'bob');
+  } finally {
+    srv.closeAllConnections();
+    srv.close();
+    masterApi.close();
+  }
+});

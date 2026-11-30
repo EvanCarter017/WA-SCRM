@@ -164,7 +164,7 @@
     const stamp = shownAt ? `${openwaDayOf(shownAt).slice(5)} ${openwaClock(shownAt)}` : (m?.time || '');
     return `<div class="wa-handoff-divider" role="separator" aria-label="账号迁移历史划分线" data-msg-id="${esc(m?.id || '')}">
       <span class="wa-handoff-line" aria-hidden="true"></span>
-      <span class="wa-handoff-pill">${icon('ArrowRightLeft')}<span class="wa-handoff-text"><strong>以下由新号继续跟进</strong><span class="wa-handoff-sep">·</span><span class="wa-handoff-route">${esc(fromLabel)} → ${esc(toLabel)}</span>${stamp ? `<span class="wa-handoff-sep">·</span><time class="wa-handoff-time">${esc(stamp)}</time>` : ''}</span></span>
+      <span class="wa-handoff-pill">${icon('ArrowRightLeft')}<span class="wa-handoff-text"><strong>以下由新号继续跟进</strong><span class="wa-handoff-sep">·</span><span class="wa-handoff-route">${esc(fromLabel)} → ${esc(toLabel)}</span>${stamp ? `<time class="wa-handoff-time">${esc(stamp)}</time>` : ''}</span></span>
       <span class="wa-handoff-line" aria-hidden="true"></span>
     </div>`;
   }

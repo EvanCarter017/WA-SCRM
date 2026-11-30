@@ -264,7 +264,16 @@ function create({ dir, siteId = 'default', now, workspaces = null }) {
   }
   const currentTime = () => (typeof now === 'function' ? now() : Date.now());
   const overviewCache = new Map(); // `${id}:${tzOffset}` -> { at, value }
+  const customersCache = new Map(); // `${tzOffset}` -> { at, value }
   const OVERVIEW_CACHE_MS = 3000;
+  const lastRealMessage = list => {
+    if (!Array.isArray(list)) return null;
+    for (let i = list.length - 1; i >= 0; i--) {
+      const m = list[i];
+      if (m && m.type !== 'handoff' && m.side !== 'sys') return m;
+    }
+    return null;
+  };
   const OPENWA_REFRESH_COOLDOWN_MS = 15000;
   const openwaMonitorInflight = new Map();
   let openwaLastOkRefreshAt = 0;
@@ -314,6 +323,9 @@ function create({ dir, siteId = 'default', now, workspaces = null }) {
       todayInMessages: 0,
       todayOutMessages: 0,
       todayWebSentCount: 0,
+      convertedCount: 0,
+      abandonedCount: 0,
+      migratedCount: 0,
       lastActiveAt: 0,
       priceListSummary: null,
       personasSummary: null,
@@ -366,6 +378,9 @@ function create({ dir, siteId = 'default', now, workspaces = null }) {
         result.totalCustomers = customers.length;
         for (const c of customers) {
           if (!c || typeof c !== 'object') continue;
+          if (c.customerStatus === 'converted') result.convertedCount += 1;
+          else if (c.customerStatus === 'abandoned') result.abandonedCount += 1;
+          if (c.migratedFrom) result.migratedCount += 1;
           if (c.createdAt) {
             const cMs = Date.parse(c.createdAt);
             if (Number.isFinite(cMs) && lcLocalDateStr(cMs, tzOffset) === todayLocal) result.todayNewCustomers += 1;
@@ -373,7 +388,7 @@ function create({ dir, siteId = 'default', now, workspaces = null }) {
           if (Number.isFinite(c.lastAt) && c.lastAt > result.lastActiveAt) result.lastActiveAt = c.lastAt;
           const mlist = messages.get(c.id) || [];
           for (const m of mlist) {
-            if (!m || m.revoked) continue;
+            if (!m || m.revoked || m.type === 'handoff' || m.side === 'sys') continue;
             const at = Number(m.at) || 0;
             if (at >= dayStartMs) {
               if (m.side === 'out') result.todayOutMessages += 1;
@@ -381,7 +396,7 @@ function create({ dir, siteId = 'default', now, workspaces = null }) {
             }
           }
           if (c.engagement === 'closed') continue;
-          const last = mlist.at(-1);
+          const last = lastRealMessage(mlist);
           if (!last || last.side !== 'in') continue;
           const lastAt = Number(last.at || c.lastAt || 0);
           const ackAt = Number(c.ackAt) || 0;
@@ -451,6 +466,192 @@ function create({ dir, siteId = 'default', now, workspaces = null }) {
       } finally { try { wdb?.close(); } catch {} }
     }
     overviewCache.set(cacheKey, { at: t, value: result });
+    return result;
+  }
+
+  // Read-only cross-site customer directory & duplicate-phone collision radar for supervisors and administrators.
+  function readAllSiteCustomers(tzOffset) {
+    const t = currentTime();
+    const cacheKey = `${tzOffset ?? 'local'}`;
+    const cached = customersCache.get(cacheKey);
+    if (cached && t - cached.at >= 0 && t - cached.at < OVERVIEW_CACHE_MS) return cached.value;
+
+    const sharedTags = new Map();
+    try {
+      const sh = sharedData().read(['sharedTagGroups']);
+      for (const g of Array.isArray(sh?.data?.sharedTagGroups) ? sh.data.sharedTagGroups : []) {
+        for (const tg of Array.isArray(g?.tags) ? g.tags : []) {
+          if (tg?.id && tg?.name) sharedTags.set(String(tg.id), { id: String(tg.id), name: String(tg.name), color: String(tg.color || 'blue'), team: true });
+        }
+      }
+    } catch {}
+
+    const grouped = new Map();
+    for (const account of auth.listUsers()) {
+      if (account.role !== 'agent') continue;
+      if (!grouped.has(account.site)) grouped.set(account.site, []);
+      grouped.get(account.site).push({ username: account.username, name: account.name, disabled: account.disabled });
+    }
+
+    const all = [];
+    const byPhone = new Map(); // phoneDigits -> Map<siteId, record[]>
+    for (const [id, employees] of [...grouped].sort(([a], [b]) => (a < b ? -1 : 1))) {
+      if (!SITE_ID.test(id)) continue;
+      const active = employees.filter(e => !e.disabled);
+      const shown = active.length ? active : employees;
+      const agentName = shown.map(e => e.name + (e.disabled ? '（已停用）' : '')).join('、');
+      const siteDisabled = active.length === 0;
+      const siteFile = path.join(dir, `site-${id}.db`);
+      if (!fs.existsSync(siteFile)) continue;
+      let sdb = null;
+      try {
+        sdb = new DatabaseSync(siteFile, { readOnly: true });
+        sdb.exec('PRAGMA busy_timeout = 5000');
+        const customers = [];
+        let tasks = [], accounts = [], localTags = [], chatGroups = [];
+        const messages = new Map();
+        for (const { key, json } of sdb.prepare("SELECT key, json FROM doc WHERE key IN ('customers', 'tasks', 'accounts', 'tags', 'chatGroups', 'messages') OR key GLOB 'customers/*' OR key GLOB 'messages/*'").all()) {
+          let parsed;
+          try { parsed = JSON.parse(json); } catch { continue; }
+          if (key === 'customers' && Array.isArray(parsed)) customers.push(...parsed);
+          else if (key.startsWith('customers/') && parsed && typeof parsed === 'object') customers.push(parsed);
+          else if (key === 'tasks' && Array.isArray(parsed)) tasks = parsed;
+          else if (key === 'accounts' && Array.isArray(parsed)) accounts = parsed;
+          else if (key === 'tags' && Array.isArray(parsed)) localTags = parsed;
+          else if (key === 'chatGroups' && Array.isArray(parsed)) chatGroups = parsed;
+          else if (key === 'messages' && parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+            for (const [cid, list] of Object.entries(parsed)) if (Array.isArray(list)) messages.set(cid, list);
+          } else if (key.startsWith('messages/') && Array.isArray(parsed)) messages.set(key.slice(9), parsed);
+        }
+        const accMap = new Map(accounts.filter(a => a?.id).map(a => [String(a.id), String(a.name || '')]));
+        const tagMap = new Map(localTags.filter(tg => tg?.id).map(tg => [String(tg.id), { id: String(tg.id), name: String(tg.name || ''), color: String(tg.color || 'slate'), team: false }]));
+        const grpMap = new Map(chatGroups.filter(g => g?.id).map(g => [String(g.id), String(g.name || '')]));
+        const openTasksByCustomer = new Map();
+        const sortMs = due => { const ms = lcTaskStartMs(due, tzOffset); return Number.isFinite(ms) ? ms : Infinity; };
+        for (const task of tasks) {
+          if (!task || task.done || !task.customer) continue;
+          const list = openTasksByCustomer.get(task.customer) || [];
+          list.push(task);
+          openTasksByCustomer.set(task.customer, list);
+        }
+        for (const list of openTasksByCustomer.values()) list.sort((a, b) => sortMs(a.due) - sortMs(b.due));
+
+        for (const c of customers) {
+          if (!c || typeof c !== 'object' || !c.id) continue;
+          const mlist = messages.get(c.id) || [];
+          const last = lastRealMessage(mlist);
+          const lastAt = Number(last?.at || c.lastAt || 0);
+          const cTasks = openTasksByCustomer.get(c.id) || [];
+          let overdueTasks = 0, todayTasks = 0;
+          for (const tk of cTasks) {
+            if (lcTaskIsOverdue(tk.due, t, tzOffset)) overdueTasks += 1;
+            else if (lcTaskIsToday(tk.due, t, tzOffset)) todayTasks += 1;
+          }
+          let awaiting = false, waitMinutes = 0;
+          if (c.engagement !== 'closed' && last && last.side === 'in') {
+            const ackAt = Number(c.ackAt) || 0;
+            const nextTask = cTasks[0] || null;
+            if (!(ackAt > 0 && lastAt > 0 && lastAt <= ackAt) && !lcAwaitingTaskSuppressed(nextTask, lastAt, t, tzOffset)) {
+              awaiting = true;
+              waitMinutes = lastAt > 0 ? Math.max(0, Math.floor((t - lastAt) / 60000)) : 0;
+            }
+          }
+          const phone = String(c.phone || '').trim();
+          const phoneDigits = phone.replace(/\D/g, '');
+          const resolvedTags = (Array.isArray(c.tags) ? c.tags : [])
+            .map(tid => tagMap.get(String(tid)) || sharedTags.get(String(tid)))
+            .filter(Boolean);
+          const resolvedGroups = (Array.isArray(c.groups) ? c.groups : [])
+            .map(gid => grpMap.get(String(gid)))
+            .filter(Boolean);
+          const orderNumbers = (Array.isArray(c.orders) ? c.orders : [])
+            .map(o => String(o?.number || '').trim())
+            .filter(Boolean)
+            .slice(0, 12);
+          const rec = {
+            siteId: id,
+            agentName,
+            siteDisabled,
+            customerId: String(c.id),
+            name: String(c.name || '未命名客户'),
+            initials: String(c.initials || ''),
+            color: String(c.color || 'jade').replace(/[^a-z]/g, '') || 'jade',
+            phone,
+            phoneDigits,
+            accountName: accMap.get(String(c.account || '')) || '',
+            language: String(c.language || ''),
+            source: String(c.source || '未知来源'),
+            tier: String(c.tier || ''),
+            customerStatus: String(c.customerStatus || ''),
+            engagement: String(c.engagement || 'open'),
+            tags: resolvedTags,
+            groups: resolvedGroups,
+            notes: String(c.notes || '').replace(/\s+/g, ' ').trim().slice(0, 160),
+            orderNumbers,
+            ordersCount: Array.isArray(c.orders) ? c.orders.length : 0,
+            lastAt,
+            preview: String(c.preview || last?.text || '').replace(/\s+/g, ' ').trim().slice(0, 100),
+            unread: Number(c.unread) || 0,
+            awaiting,
+            waitMinutes,
+            overdueTasks,
+            todayTasks,
+            migrated: Boolean(c.migratedFrom),
+            collision: false,
+            collisionCount: 0,
+            collisionPeers: [],
+          };
+          all.push(rec);
+          if (phoneDigits.length >= 7) {
+            if (!byPhone.has(phoneDigits)) byPhone.set(phoneDigits, new Map());
+            const siteBucket = byPhone.get(phoneDigits);
+            if (!siteBucket.has(id)) siteBucket.set(id, []);
+            siteBucket.get(id).push(rec);
+          }
+        }
+      } catch (err) {
+        console.error(`site customers-dir db error site=${id} error=${err?.code || err?.name || 'unknown'}`);
+      } finally { try { sdb?.close(); } catch {} }
+    }
+
+    const collisions = [];
+    for (const [phoneDigits, siteMap] of byPhone.entries()) {
+      if (siteMap.size < 2) continue;
+      const flat = [];
+      for (const recs of siteMap.values()) flat.push(...recs);
+      flat.sort((a, b) => (b.lastAt || 0) - (a.lastAt || 0));
+      const peersSummary = flat.map(r => ({
+        siteId: r.siteId,
+        agentName: r.agentName,
+        customerId: r.customerId,
+        name: r.name,
+        lastAt: r.lastAt,
+        customerStatus: r.customerStatus,
+        tier: r.tier,
+      }));
+      for (const r of flat) {
+        r.collision = true;
+        r.collisionCount = siteMap.size;
+        r.collisionPeers = peersSummary.filter(p => !(p.siteId === r.siteId && p.customerId === r.customerId));
+      }
+      collisions.push({
+        phone: flat[0].phone || '+' + phoneDigits,
+        phoneDigits,
+        siteCount: siteMap.size,
+        latestAt: flat[0].lastAt || 0,
+        entries: peersSummary,
+      });
+    }
+    collisions.sort((a, b) => (b.siteCount - a.siteCount) || ((b.latestAt || 0) - (a.latestAt || 0)));
+    all.sort((a, b) => (b.lastAt || 0) - (a.lastAt || 0));
+    const result = {
+      customers: all,
+      collisions,
+      totalCustomers: all.length,
+      collisionPhones: collisions.length,
+      generatedAt: t,
+    };
+    customersCache.set(cacheKey, { at: t, value: result });
     return result;
   }
 
@@ -712,6 +913,16 @@ function create({ dir, siteId = 'default', now, workspaces = null }) {
       console.log(`site overview read user=${actor.username} sites=${sites.length}`);
       return { body: { sites, ...(workspaces ? { provisioned: true } : {}) } };
     },
+    // Cross-site read-only customer directory & duplicate-phone collision radar for supervisors and administrators.
+    'GET /api/auth/sites/customers': req => {
+      const actor = manager(req);
+      const rawTz = new URL(req.url || '/', 'http://localhost').searchParams.get('tzOffset');
+      const parsedTz = rawTz !== null && /^-?\d+$/.test(rawTz.trim()) ? Number(rawTz.trim()) : undefined;
+      const tzOffset = Number.isFinite(parsedTz) && parsedTz >= -840 && parsedTz <= 840 ? parsedTz : undefined;
+      const directory = readAllSiteCustomers(tzOffset);
+      console.log(`site customers read user=${actor.username} customers=${directory.totalCustomers} collisions=${directory.collisionPhones}`);
+      return { body: directory };
+    },
     // Read-only direct inspection of any sub-site DB (including stopped/archived workspaces) from master.
     'GET /api/auth/sites/data': req => {
       const actor = manager(req);
@@ -817,6 +1028,7 @@ function create({ dir, siteId = 'default', now, workspaces = null }) {
       const actor = manager(req), target = managed(actor, (await readJson(req)).username);
       auth.setDisabled(target.username, true);
       overviewCache.clear();
+      customersCache.clear();
       console.log(`site account disabled by=${actor.username} user=${target.username}`);
       return { body: { ok: true, ...(await workspaceOff(actor, target)) } };
     },
@@ -825,6 +1037,7 @@ function create({ dir, siteId = 'default', now, workspaces = null }) {
       const workspace = await workspaceOn(actor, target);
       auth.setDisabled(target.username, false);
       overviewCache.clear();
+      customersCache.clear();
       console.log(`site account enabled by=${actor.username} user=${target.username}`);
       return { body: { ok: true, ...workspace } };
     },
@@ -841,6 +1054,7 @@ function create({ dir, siteId = 'default', now, workspaces = null }) {
       const workspace = target.role === 'agent' && target.disabled ? await workspaceOn(actor, target) : {};
       const result = await auth.handoverUser(target.username, { name: body.name, newUsername: body.newUsername, password: body.password });
       overviewCache.clear();
+      customersCache.clear();
       console.log(`site account handover by=${actor.username} from=${result.oldUsername} to=${result.user.username} site=${result.user.site || '-'}`);
       return { body: { user: { ...brief(result.user), site: result.user.site }, password: result.password, ...workspace } };
     },
