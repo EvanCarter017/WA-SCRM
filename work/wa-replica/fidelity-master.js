@@ -803,11 +803,13 @@
   const STATUS_MAP = { converted: '已成交', abandoned: '弃单', organic: '自然线索' };
   const SHIP_MAP = { pending: '待发货', shipped: '已发货', delivered: '已签收', problem: '异常' };
   const mediaUrl = (c, m) => {
-    if (!m.wa || !SHOWN[m.type] || !c.waChat || !c.account) return '';
+    const acc = m.mediaAccount || c.account;
+    const chat = m.mediaChat || c.waChat;
+    if (!m.wa || !SHOWN[m.type] || !chat || !acc) return '';
     if (state.open?.direct) {
-      return '/api/auth/sites/media' + '?site=' + encodeURIComponent(state.open.site) + '&account=' + encodeURIComponent(c.account) + '&chat=' + encodeURIComponent(c.waChat) + '&id=' + encodeURIComponent(m.wa);
+      return '/api/auth/sites/media' + '?site=' + encodeURIComponent(state.open.site) + '&account=' + encodeURIComponent(acc) + '&chat=' + encodeURIComponent(chat) + '&id=' + encodeURIComponent(m.wa);
     }
-    return at(state.open.site, '/api/wa/media?account=' + encodeURIComponent(c.account) + '&chat=' + encodeURIComponent(c.waChat) + '&id=' + encodeURIComponent(m.wa));
+    return at(state.open.site, '/api/wa/media?account=' + encodeURIComponent(acc) + '&chat=' + encodeURIComponent(chat) + '&id=' + encodeURIComponent(m.wa));
   };
   function mediaHTML(c, m) {
     const url = esc(mediaUrl(c, m)), shown = SHOWN[m.type];
@@ -887,9 +889,17 @@
     return list.map(m => {
       const day = messageDay(m), separator = day !== lastDay ? `<div class="fid-master-day">${esc(day)}</div>` : '';
       lastDay = day;
+      if (m.type === 'handoff') {
+        const h = m.handoff || {};
+        const fromLabel = [h.fromAccountName, h.fromAccountNumber].filter(Boolean).join(' ') || '旧号';
+        const toLabel = [h.toAccountName, h.toAccountNumber].filter(Boolean).join(' ') || '新号';
+        const stamp = (Number(h.at) || Number(m.at)) ? fullDate(Number(h.at) || Number(m.at)).slice(5, 16) : (m.time || '');
+        return `${separator}<div class="wa-handoff-divider" role="separator" aria-label="账号迁移历史划分线"><span class="wa-handoff-line" aria-hidden="true"></span><span class="wa-handoff-pill">${icon('ArrowRightLeft')}<span class="wa-handoff-text"><strong>以下由新号继续跟进</strong><span class="wa-handoff-sep">·</span><span class="wa-handoff-route">${esc(fromLabel)} → ${esc(toLabel)}</span>${stamp ? `<span class="wa-handoff-sep">·</span><time class="wa-handoff-time">${esc(stamp)}</time>` : ''}</span></span><span class="wa-handoff-line" aria-hidden="true"></span></div>`;
+      }
       const transcript = m.transcript ? `<div class="fid-master-translation fid-master-transcript">${icon('FileText')}<span>转写：</span>${esc(m.transcript)}</div>` : '';
       const translated = m.translated ? `<div class="fid-master-translation">${icon('Languages')}${esc(m.translated)}</div>` : '';
-      return `${separator}<div class="fid-master-msg ${m.side === 'out' ? 'out' : ''}"><div class="fid-master-bubble">${mediaHTML(c, m)}${caption(c, m) ? `<div class="fid-master-text">${esc(caption(c, m))}</div>` : ''}${transcript}${translated}</div>${masterReactionsHTML(m)}<div class="fid-master-meta"><time>${esc(messageTime(m))}</time>${m.side === 'out' ? mark(m) : ''}</div></div>`;
+      const legacyTag = m.legacyAccount ? '<span class="wa-msg-legacy" title="迁移前旧号历史记录">旧号</span>' : '';
+      return `${separator}<div class="fid-master-msg ${m.side === 'out' ? 'out' : ''}"><div class="fid-master-bubble">${mediaHTML(c, m)}${caption(c, m) ? `<div class="fid-master-text">${esc(caption(c, m))}</div>` : ''}${transcript}${translated}</div>${masterReactionsHTML(m)}<div class="fid-master-meta">${legacyTag}<time>${esc(messageTime(m))}</time>${m.side === 'out' ? mark(m) : ''}</div></div>`;
     }).join('');
   }
   function chatHTML() {

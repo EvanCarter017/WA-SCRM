@@ -117,7 +117,15 @@
   // ============================================================================
   const lcTaskSortMs = due => { const ms = lcTaskStartMs(due); return Number.isFinite(ms) ? ms : Infinity; };
   const lcNextTask = cid => data.tasks.filter(t => t.customer === cid && !t.done).sort((a, b) => lcTaskSortMs(a.due) - lcTaskSortMs(b.due))[0] || null;
-  const lcScheduledNow = c => Math.max(Date.now(), Number((data.messages[c?.id] || []).at(-1)?.at || c?.lastAt || 0));
+  const lcLastRealMsg = list => {
+    if (!Array.isArray(list)) return null;
+    for (let i = list.length - 1; i >= 0; i--) {
+      const m = list[i];
+      if (m && m.type !== 'handoff' && m.side !== 'sys') return m;
+    }
+    return null;
+  };
+  const lcScheduledNow = c => Math.max(Date.now(), Number(lcLastRealMsg(data.messages[c?.id])?.at || c?.lastAt || 0));
 
   // A closed customer who wrote back stays in "复联待处理" even after reading or clearing unread,
   // until the agent replies, reopens follow-up, or explicitly marks "无需回复".
@@ -127,7 +135,7 @@
     const closedMs = c.closedAt ? Date.parse(c.closedAt) : NaN;
     if (!Number.isFinite(closedMs)) return false;
     const list = data.messages[c.id];
-    const last = Array.isArray(list) ? list.at(-1) : null;
+    const last = lcLastRealMsg(list);
     if (!last || last.side !== 'in') return false;
     const lastMs = Number(last.at || c.lastAt || 0);
     if (lastMs <= closedMs) return false;
@@ -867,7 +875,7 @@
     const ackAt = Number(c.ackAt) || 0;
     const next = lcNextTask(c.id);
     if (Array.isArray(list)) {
-      const last = list.at(-1);
+      const last = lcLastRealMsg(list);
       if (!last || last.side !== 'in') return false;
       const at = Number(last.at || c.lastAt || 0);
       if (ackAt > 0 && at > 0 && at <= ackAt) return false;
@@ -899,7 +907,7 @@
     const follow = lcFollowBadgeHTML(c);
     if (ui.conversationFilter === 'followup' && follow) return follow;
     if (!lcAwaitingReply(c)) return follow;
-    const last = (data.messages[c.id] || []).at(-1);
+    const last = lcLastRealMsg(data.messages[c.id]);
     const isCall = last?.type === 'call';
     const mins = c.lastAt ? Math.max(0, Math.floor((Date.now() - c.lastAt) / 60000)) : 0;
     const wait = !c.lastAt ? '待回' : mins < 1 ? '待回' : mins < 60 ? `等 ${mins}m` : mins < 1440 ? `等 ${Math.floor(mins / 60)}h` : `等 ${Math.floor(mins / 1440)}d`;

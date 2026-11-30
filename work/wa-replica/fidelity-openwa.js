@@ -65,6 +65,9 @@
   // The address of a message's media at this server; '' when the message has none or its chat is not known.
   // c is the customer, or a record of the chat archive that names one.
   function openwaMediaUrl(c, m) {
+    if (m.wa && openwaMediaShown[m.type] && m.mediaAccount && m.mediaChat) {
+      return '/api/wa/media?account=' + encodeURIComponent(m.mediaAccount) + '&chat=' + encodeURIComponent(m.mediaChat) + '&id=' + encodeURIComponent(m.wa);
+    }
     const owner = c.waChat ? c : customer(c.customerId);
     if (!m.wa || !openwaMediaShown[m.type] || !owner?.waChat || !owner.account) return '';
     return '/api/wa/media?account=' + encodeURIComponent(owner.account) + '&chat=' + encodeURIComponent(owner.waChat) + '&id=' + encodeURIComponent(m.wa);
@@ -133,9 +136,42 @@
     const body = String(m.quoted.body || (orig ? openwaSnippet(owner, orig) : '') || '[原消息]').trim();
     return `<button type="button" class="wa-quote-box${isSelf ? ' is-self' : ''}" data-wa-jump="${esc(orig?.id || '')}" data-wa-jump-wa="${esc(m.quoted.id || '')}" title="点击定位到原消息"><span class="wa-quote-sender">${esc(sender)}</span><span class="wa-quote-text">${esc(body)}</span></button>`;
   }
+  function openwaIsLegacyMsg(c, m) {
+    return Boolean(m && m.legacyAccount && c && m.legacyAccount !== c.account);
+  }
+  function openwaLastRealMessage(list) {
+    if (!Array.isArray(list)) return null;
+    for (let i = list.length - 1; i >= 0; i--) {
+      const m = list[i];
+      if (m && m.type !== 'handoff' && m.side !== 'sys') return m;
+    }
+    return null;
+  }
+  function openwaAfterHandoffAt(list, ts) {
+    const raw = Number(ts) || Date.now();
+    if (!Array.isArray(list)) return raw;
+    let lastDivAt = 0;
+    for (let i = list.length - 1; i >= 0; i--) {
+      if (list[i]?.type === 'handoff') { lastDivAt = Number(list[i].at) || 0; break; }
+    }
+    return lastDivAt && raw <= lastDivAt && lastDivAt - raw < 300000 ? lastDivAt + 1 : raw;
+  }
+  function openwaHandoffDividerHTML(m) {
+    const h = m?.handoff || {};
+    const fromLabel = [h.fromAccountName, h.fromAccountNumber].filter(Boolean).join(' ') || '旧号';
+    const toLabel = [h.toAccountName, h.toAccountNumber].filter(Boolean).join(' ') || '新号';
+    const shownAt = Number(h.at) || Number(m?.at) || 0;
+    const stamp = shownAt ? `${openwaDayOf(shownAt).slice(5)} ${openwaClock(shownAt)}` : (m?.time || '');
+    return `<div class="wa-handoff-divider" role="separator" aria-label="账号迁移历史划分线" data-msg-id="${esc(m?.id || '')}">
+      <span class="wa-handoff-line" aria-hidden="true"></span>
+      <span class="wa-handoff-pill">${icon('ArrowRightLeft')}<span class="wa-handoff-text"><strong>以下由新号继续跟进</strong><span class="wa-handoff-sep">·</span><span class="wa-handoff-route">${esc(fromLabel)} → ${esc(toLabel)}</span>${stamp ? `<span class="wa-handoff-sep">·</span><time class="wa-handoff-time">${esc(stamp)}</time>` : ''}</span></span>
+      <span class="wa-handoff-line" aria-hidden="true"></span>
+    </div>`;
+  }
   function openwaMessageMetaPrefix(m) {
     if (!m || m.revoked) return '';
-    return (m.starred ? '<span class="wa-msg-star" title="已加星标" aria-label="已加星标">★</span>' : '')
+    return (m.legacyAccount ? '<span class="wa-msg-legacy" title="迁移前旧号历史记录">旧号</span>' : '')
+      + (m.starred ? '<span class="wa-msg-star" title="已加星标" aria-label="已加星标">★</span>' : '')
       + (m.edited ? '<span class="wa-msg-edited">已编辑</span>' : '');
   }
   // What a message shows above its text. Pictures open in the in-app lightbox; files download directly.
@@ -296,10 +332,13 @@
     const chatCounts = new Map();
     for (const c of myCustomers()) chatCounts.set(c.account, (chatCounts.get(c.account) || 0) + 1);
     const rows = list.map(a => {
+      const count = chatCounts.get(a.id) || 0;
+      const migrateBtn = count > 0 ? fidButton('迁移至新号','openwaMigrate','ArrowRightLeft','slim',fidActionID(a.id)) : '';
       const actions = a.state === 'pending'
-        ? fidButton('扫码绑定','openwaBind','QrCode','tint',fidActionID(a.id))
+        ? fidButton('扫码绑定','openwaBind','QrCode','tint',fidActionID(a.id)) + migrateBtn
         : fidButton('进入聊天','openwaOpenChat','MessageCircle',a.state==='online'?'tint':'',fidActionID(a.id)) +
           (a.state==='online' ? '' : fidButton('重新连接','connect','RefreshCw','tint',fidActionID(a.id))) +
+          migrateBtn +
           fidButton('解除绑定','openwaUnlinkAsk','','slim',fidActionID(a.id));
       return `<tr>
         <td><strong>${esc(a.name)}</strong><span class="openwa-row-meta">${esc(a.number)}</span></td>
@@ -322,7 +361,7 @@
   }
 
   function openwaDialogContent(title, body, footer, focus) {
-    if (!openwaDialog.open) {
+    if (!openwaDialog.open || !$('#openwa-dialog-body')) {
       fidDialog(title, body, footer);
       openwaDialog.classList.add('openwa-pair-dialog');
     } else {
@@ -940,7 +979,7 @@
       // The feed may have brought the same message first: keep this one and what the feed learned about it.
       const twin = list.find(m => m !== message && m.wa === answer.body.messageId);
       if (twin) data.messages[c.id] = list.filter(m => m !== twin);
-      Object.assign(message, { wa: answer.body.messageId, at: answer.body.timestamp, status: twin?.status || (message.status === 'sending' ? 'sent' : message.status) });
+      Object.assign(message, { wa: answer.body.messageId, at: openwaAfterHandoffAt(list, answer.body.timestamp), status: twin?.status || (message.status === 'sending' ? 'sent' : message.status) });
       delete message.error;
     } else {
       const open = answer.status === 0 || answer.status === 502 || answer.body.error === 'outcome-unknown';
@@ -990,13 +1029,14 @@
     const list = data.messages[c.id] ??= conversationMessages(c);
     let message = list.find(m => m.wa === sent.messageId) || list.find(m => m.side === 'out' && m.request === requestId);
     if (!message) {
-      message = { id: nextId('m'), side: 'out', text, time: openwaClock(sent.timestamp), at: sent.timestamp, wa: sent.messageId, request: requestId, status: 'sent', ...(activeReply ? { quoted: { id: activeReply.id, localId: activeReply.localId, side: activeReply.side, sender: activeReply.sender, body: activeReply.body } } : {}) };
+      const sentAt = openwaAfterHandoffAt(list, sent.timestamp);
+      message = { id: nextId('m'), side: 'out', text, time: openwaClock(sentAt), at: sentAt, wa: sent.messageId, request: requestId, status: 'sent', ...(activeReply ? { quoted: { id: activeReply.id, localId: activeReply.localId, side: activeReply.side, sender: activeReply.sender, body: activeReply.body } } : {}) };
       list.push(message);
       list.sort((x, y) => (x.at || 0) - (y.at || 0));
     } else {
       const order = ['sending', 'unknown', 'failed', 'sent', 'delivered', 'read', 'played'];
       const nextStatus = order.indexOf(message.status) > order.indexOf('sent') ? message.status : 'sent';
-      Object.assign(message, { text, wa: sent.messageId, at: sent.timestamp || message.at, request: requestId, status: nextStatus, ...(activeReply && !message.quoted ? { quoted: { id: activeReply.id, localId: activeReply.localId, side: activeReply.side, sender: activeReply.sender, body: activeReply.body } } : {}) });
+      Object.assign(message, { text, wa: sent.messageId, at: openwaAfterHandoffAt(list, sent.timestamp || message.at), request: requestId, status: nextStatus, ...(activeReply && !message.quoted ? { quoted: { id: activeReply.id, localId: activeReply.localId, side: activeReply.side, sender: activeReply.sender, body: activeReply.body } } : {}) });
     }
     if (activeReply) openwaReplyMap.delete(c.id);
     if (preview && !zhStale) {
@@ -1059,13 +1099,13 @@
   function openwaSelectedMessages(c) {
     if (!c || !openwaIsMsgSelectMode(c)) return [];
     return (data.messages[c.id] || [])
-      .filter(m => m && !m.revoked && openwaMsgSelect.ids.has(m.id))
+      .filter(m => m && !m.revoked && m.type !== 'handoff' && m.side !== 'sys' && openwaMsgSelect.ids.has(m.id))
       .sort((a, b) => (a.at || 0) - (b.at || 0));
   }
   function openwaMsgSelectBarHTML(c) {
     const picked = openwaSelectedMessages(c);
     const count = picked.length;
-    const waCount = picked.filter(m => Boolean(m.wa)).length;
+    const waCount = picked.filter(m => Boolean(m.wa) && !openwaIsLegacyMsg(c, m)).length;
     const copyCount = picked.filter(m => Boolean(openwaCopyableText(c, m))).length;
     return `<div class="wa-msg-select-bar" role="region" aria-label="多选消息操作栏">
       <div class="wa-msg-sel-left">
@@ -1085,7 +1125,7 @@
     if (!bar || !c) return;
     const picked = openwaSelectedMessages(c);
     const count = picked.length;
-    const waCount = picked.filter(m => Boolean(m.wa)).length;
+    const waCount = picked.filter(m => Boolean(m.wa) && !openwaIsLegacyMsg(c, m)).length;
     const copyCount = picked.filter(m => Boolean(openwaCopyableText(c, m))).length;
     const cntEl = $('#wa-msg-sel-count');
     if (cntEl) cntEl.textContent = `已选 ${count} 项`;
@@ -1139,7 +1179,7 @@
     openwaSyncMsgSelectBar(c);
   }
   async function openwaBatchStar(c, list) {
-    const waMsgs = list.filter(m => m && m.wa && !m.revoked);
+    const waMsgs = list.filter(m => m && m.wa && !m.revoked && !openwaIsLegacyMsg(c, m));
     if (!waMsgs.length) return toast('所选消息无法添加星标。');
     if (account(c.account)?.state !== 'online') return toast('号码尚未连接，暂时无法操作星标。');
     const targetStar = !waMsgs.every(m => Boolean(m.starred));
@@ -1277,14 +1317,14 @@
     return `<div class="wa-blocked-banner" role="status"><span>${icon('Ban')}已拉黑此联系人，对方无法发送新消息。</span><button type="button" class="link" data-action="openwaToggleBlock" data-id="${esc(c.id)}">取消拉黑</button></div>`;
   }
   function openwaCanEdit(m) {
-    if (!m || m.side !== 'out' || !m.wa || m.revoked) return false;
+    if (!m || m.side !== 'out' || !m.wa || m.revoked || m.legacyAccount || m.type === 'handoff') return false;
     if (m.type && m.type !== 'text') return false;
     if (['sending', 'failed', 'unknown'].includes(m.status)) return false;
     return Boolean(m.at && Date.now() - m.at <= OPENWA_EDIT_WINDOW_MS);
   }
   function openwaRefreshCustomerLast(c) {
     const list = data.messages[c.id] || [];
-    const last = list.at(-1);
+    const last = openwaLastRealMessage(list);
     if (last) Object.assign(c, { preview: openwaSnippet(c, last), translation: '', last: last.time || openwaClock(last.at), lastAt: last.at || c.lastAt || 0 });
     else Object.assign(c, { preview: '', translation: '', last: '', lastAt: 0 });
   }
@@ -1446,7 +1486,7 @@
   }
   function openwaOpenForwardModal(c, input) {
     const msgs = (Array.isArray(input) ? input : [input])
-      .filter(x => x && x.wa && !x.revoked)
+      .filter(x => x && x.wa && !x.revoked && !openwaIsLegacyMsg(c, x))
       .sort((a, b) => (a.at || 0) - (b.at || 0));
     if (!c || !msgs.length) return toast('请选择可转发的消息。');
     if (account(c.account)?.state !== 'online') return toast('号码尚未连接，暂时无法转发消息。');
@@ -1580,8 +1620,9 @@
   }
   async function openwaDeleteMessage(c, m, forEveryone) {
     if (!c || !m) return;
-    if (forEveryone && (!m.wa || m.side !== 'out' || m.revoked)) return toast('仅可为所有人撤回自己发出的消息。');
-    if (m.wa && c.waChat && account(c.account)?.state === 'online') {
+    const isLegacy = openwaIsLegacyMsg(c, m);
+    if (forEveryone && (!m.wa || m.side !== 'out' || m.revoked || isLegacy)) return toast('仅可为所有人撤回自己发出的消息。');
+    if (!isLegacy && m.wa && c.waChat && account(c.account)?.state === 'online') {
       const answer = await openwaCall('POST', 'message/delete', { account: c.account, chat: c.waChat, id: m.wa, forEveryone: Boolean(forEveryone) });
       if (answer.status !== 200) {
         if (forEveryone || (answer.status !== 404 && answer.status !== 501)) return toast(openwaProblem(answer));
@@ -1608,7 +1649,7 @@
   }
   function openwaOpenDeleteModal(c, m) {
     if (!c || !m) return;
-    const canRevoke = m.side === 'out' && Boolean(m.wa) && !m.revoked && !['sending', 'failed', 'unknown'].includes(m.status);
+    const canRevoke = m.side === 'out' && Boolean(m.wa) && !m.revoked && !openwaIsLegacyMsg(c, m) && !['sending', 'failed', 'unknown'].includes(m.status);
     const body = `<div class="modal-body wa-msg-modal-body">
       <p class="wa-msg-modal-sub">${canRevoke ? '你可以为所有人撤回此消息，或仅在自己这边删除。' : '此消息将从你的 SCRM 会话与你的 WhatsApp 中移除，对方仍可看到。'}</p>
       <div class="wa-del-actions">
@@ -1804,7 +1845,7 @@
     return list.sort((a, b) => Number(b.mine) - Number(a.mine));
   }
   function openwaReactionsHTML(m) {
-    const canReact = Boolean(m?.wa && !m.revoked);
+    const canReact = Boolean(m?.wa && !m.revoked && !m.legacyAccount);
     const triggers = `<div class="msg-hover-actions" aria-label="消息快捷操作">${
       canReact ? `<button type="button" class="msg-hover-btn" data-wa-react-trigger="1" aria-label="添加心情回应" title="留下心情"><span class="icon" aria-hidden="true">${OPENWA_SMILEY_SVG}</span></button>` : ''
     }<button type="button" class="msg-hover-btn" data-wa-menu-trigger="1" aria-label="更多消息操作" title="消息菜单">${icon('ChevronDown')}</button></div>`;
@@ -1959,7 +2000,8 @@
     openwaReactDetailClose();
     openwaEmojiClose();
     const mine = m.reactions?.me || '';
-    const hasWa = Boolean(m.wa && !m.revoked);
+    const isLegacy = openwaIsLegacyMsg(c, m);
+    const hasWa = Boolean(m.wa && !m.revoked && !isLegacy);
     const copyText = openwaCopyableText(c, m);
     const isPinned = Boolean(m.pinnedAt && (!m.pinUntil || m.pinUntil > Date.now()));
     const canEdit = openwaCanEdit(m);
@@ -1978,12 +2020,13 @@
       copyText ? item('copy', icon('Copy'), '复制') : '',
       hasWa ? item('react', `<span class="icon" aria-hidden="true">${OPENWA_SMILEY_SVG}</span>`, '留下心情') : '',
       hasWa ? item('forward', icon('Forward'), '转发') : '',
-      hasWa ? item(isPinned ? 'unpin' : 'pin', icon(isPinned ? 'PinOff' : 'Pin'), isPinned ? '取消置顶' : '置顶') : '',
+      hasWa ? item(isPinned ? 'unpin' : 'pin', icon(isPinned ? 'PinOff' : 'Pin'), isPinned ? '取消置顶' : '置顶') : (isPinned ? item('unpin', icon('PinOff'), '取消置顶') : ''),
       hasWa ? item('star', icon('Star'), m.starred ? '取消星标' : '添加星标') : '',
       canEdit ? item('edit', icon('Pencil'), '编辑') : '',
       copyText ? item('add-note', icon('StickyNote'), '将文字添加到客户备注') : '',
     ].filter(Boolean);
     const menuCard = `<div class="msg-action-menu" role="menu" aria-label="消息操作">
+      ${isLegacy ? '<div class="msg-menu-note">旧号历史记录 · 仅支持本地操作</div>' : ''}
       ${menuItems.join('')}
       ${menuItems.length ? '<div class="msg-action-sep" role="separator"></div>' : ''}
       ${item('delete', icon('Trash2'), '删除', 'is-danger')}
@@ -2487,7 +2530,8 @@
     const list = data.messages[c.id] ??= conversationMessages(c);
     let message = list.find(m => m.wa === sent.messageId);
     if (!message) {
-      message = { id: nextId('m'), side: 'out', time: openwaClock(sent.timestamp), at: sent.timestamp, wa: sent.messageId, request: requestId, status: 'sent' };
+      const sentAt = openwaAfterHandoffAt(list, sent.timestamp);
+      message = { id: nextId('m'), side: 'out', time: openwaClock(sentAt), at: sentAt, wa: sent.messageId, request: requestId, status: 'sent' };
       list.push(message);
       list.sort((x, y) => (x.at || 0) - (y.at || 0));
     }
@@ -2549,7 +2593,7 @@
     const order = ['sending', 'unknown', 'failed', 'sent', 'delivered', 'read', 'played'];
     const list = data.messages[keep.id] ??= conversationMessages(keep);
     for (const m of data.messages[drop.id] || []) {
-      const same = m.wa && list.find(x => x.wa === m.wa);
+      const same = m.wa && list.find(x => x.wa === m.wa && (x.legacyAccount || '') === (m.legacyAccount || ''));
       if (!same) list.push(m);
       else {
         if (order.indexOf(m.status) > order.indexOf(same.status)) same.status = m.status;
@@ -2560,10 +2604,13 @@
         if (m.forwarded) same.forwarded = true;
         if (m.edited) same.edited = true;
         if (m.revoked) same.revoked = true;
+        if (m.mediaAccount && !same.mediaAccount) same.mediaAccount = m.mediaAccount;
+        if (m.mediaChat && !same.mediaChat) same.mediaChat = m.mediaChat;
+        if (m.legacyAccount && !same.legacyAccount) same.legacyAccount = m.legacyAccount;
       }
     }
     list.sort((x, y) => (x.at || 0) - (y.at || 0));
-    const last = list.at(-1);
+    const last = openwaLastRealMessage(list);
     // Merge orders without duplicates (by normalized order number, falling back to id).
     const mergedOrders = [...(Array.isArray(keep.orders) ? keep.orders : [])];
     const orderKeys = new Set(mergedOrders.map(o => String(o?.number || o?.id || '').trim().toLowerCase()).filter(Boolean));
@@ -2692,7 +2739,7 @@
         Object.assign(m, { text: e.text, edited: true, translated: '' });
         delete m.translatedTo;
       }
-      if ((data.messages[c.id] || []).at(-1) === m) {
+      if (openwaLastRealMessage(data.messages[c.id]) === m) {
         c.preview = m.text;
         c.translation = '';
       }
@@ -2725,7 +2772,7 @@
       const before = c ? `${c.phone}|${c.unread}|${Boolean(c.pinned)}|${Boolean(c.waPinned)}` : '';
       c ||= openwaNewCustomer(a, { ...e, history: true });
       if (!c.phone && e.phone) c.phone = '+' + e.phone;
-      const lastMsg = (data.messages[c.id] || []).at(-1);
+      const lastMsg = openwaLastRealMessage(data.messages[c.id]);
       c.unread = e.unread === 0 && lastMsg?.side === 'out' ? 0 : Math.max(Number(c.unread) || 0, e.unread);
       if (e.pinned === true) {
         c.pinned = true;
@@ -2924,7 +2971,390 @@
     if (!document.hidden) openwaSyncPins(true).catch(() => {});
   }, 30000);
 
+  // ---- Account Handoff Migration (old/banned account -> new account with historical divider & media preservation) ----
+  function openwaMergeMigratedCustomer(keep, drop, fromAcc, toAcc, insertDivider, now) {
+    const order = ['sending', 'unknown', 'failed', 'sent', 'delivered', 'read', 'played'];
+    const keepList = data.messages[keep.id] ??= conversationMessages(keep);
+    const dropList = data.messages[drop.id] ??= conversationMessages(drop);
+    const oldMaxAt = dropList.reduce((mx, m) => Math.max(mx, Number(m?.at) || 0), 0);
+    const newMinAt = keepList.reduce((mn, m) => (m && m.type !== 'handoff' && Number(m.at) > 0 ? Math.min(mn, Number(m.at)) : mn), Infinity);
+    for (const m of dropList) {
+      if (!m) continue;
+      if (m.type === 'handoff') {
+        if (!keepList.some(x => x.id === m.id)) keepList.push(m);
+        continue;
+      }
+      const same = m.wa && keepList.find(x => x.wa === m.wa && (x.legacyAccount || '') === (m.legacyAccount || ''));
+      if (!same) keepList.push(m);
+      else {
+        if (order.indexOf(m.status) > order.indexOf(same.status)) same.status = m.status;
+        if (m.reactions && typeof m.reactions === 'object') same.reactions = { ...(same.reactions || {}), ...m.reactions };
+        if (m.starred) same.starred = true;
+        if (m.mediaAccount && !same.mediaAccount) same.mediaAccount = m.mediaAccount;
+        if (m.mediaChat && !same.mediaChat) same.mediaChat = m.mediaChat;
+        if (m.legacyAccount && !same.legacyAccount) same.legacyAccount = m.legacyAccount;
+      }
+    }
+    if (insertDivider) {
+      const dividerAt = Number.isFinite(newMinAt) && newMinAt > oldMaxAt ? Math.min(now, newMinAt - 1) : Math.max(oldMaxAt + 1, now);
+      keepList.push({
+        id: nextId('m'),
+        side: 'sys',
+        type: 'handoff',
+        at: dividerAt,
+        time: openwaClock(dividerAt),
+        text: `已从旧号「${fromAcc.name}」迁移至新号「${toAcc.name}」`,
+        handoff: {
+          fromAccountId: fromAcc.id,
+          fromAccountName: fromAcc.name,
+          fromAccountNumber: fromAcc.number || '',
+          toAccountId: toAcc.id,
+          toAccountName: toAcc.name,
+          toAccountNumber: toAcc.number || '',
+          at: now,
+        },
+      });
+    }
+    keepList.sort((x, y) => (x.at || 0) - (y.at || 0));
+    const last = openwaLastRealMessage(keepList);
+    const mergedOrders = [...(Array.isArray(keep.orders) ? keep.orders : [])];
+    const orderKeys = new Set(mergedOrders.map(o => String(o?.number || o?.id || '').trim().toLowerCase()).filter(Boolean));
+    for (const o of Array.isArray(drop.orders) ? drop.orders : []) {
+      const key = String(o?.number || o?.id || '').trim().toLowerCase();
+      if (!key || !orderKeys.has(key)) { mergedOrders.push(o); if (key) orderKeys.add(key); }
+    }
+    const qual = { demand: '', volume: '', deliveryRegion: '', objection: '', commWindow: '' };
+    for (const k of Object.keys(qual)) qual[k] = String(keep.qualification?.[k] || '').trim() || String(drop.qualification?.[k] || '').trim();
+    const notes = keep.notes && drop.notes && keep.notes !== drop.notes ? `${keep.notes}\n${drop.notes}` : (keep.notes || drop.notes || '');
+    const ackAt = Math.max(Number(keep.ackAt) || 0, Number(drop.ackAt) || 0);
+    const refs = [...(Array.isArray(keep.contactRefs) ? keep.contactRefs : [])];
+    for (const r of Array.isArray(drop.contactRefs) ? drop.contactRefs : []) {
+      if (r?.account && !refs.some(x => x.account === r.account)) refs.push(r);
+    }
+    if (!refs.some(x => x.account === toAcc.id)) refs.push({ account: toAcc.id, owner: toAcc.owner || ui.persona });
+    const keepSource = keep.source && keep.source !== '未知来源' ? keep.source : (drop.source || '未知来源');
+    Object.assign(keep, {
+      unread: Math.max(Number(keep.unread) || 0, Number(drop.unread) || 0),
+      star: Boolean(keep.star || drop.star),
+      pinned: Boolean(keep.pinned || drop.pinned),
+      tags: [...new Set([...(keep.tags || []), ...(drop.tags || [])])],
+      ...((keep.groups?.length || drop.groups?.length) ? { groups: [...new Set([...(keep.groups || []), ...(drop.groups || [])])] } : {}),
+      notes,
+      tier: keep.tier || drop.tier || '',
+      customerStatus: keep.customerStatus || drop.customerStatus || '',
+      qualification: qual,
+      source: keepSource,
+      campaign: keep.campaign || drop.campaign || '',
+      ad: keep.ad || drop.ad || '',
+      ...(keep.adReferral || drop.adReferral ? { adReferral: keep.adReferral || drop.adReferral } : {}),
+      language: aiExplicitLanguage(keep) || aiExplicitLanguage(drop),
+      contactRefs: refs,
+      migratedFrom: { accountId: fromAcc.id, accountName: fromAcc.name, accountNumber: fromAcc.number || '', at: now },
+      ...(mergedOrders.length ? { orders: mergedOrders } : {}),
+      ...(keep.aiPersona || drop.aiPersona ? { aiPersona: keep.aiPersona || drop.aiPersona } : {}),
+      ...(ackAt ? { ackAt } : {}),
+      ...(last ? { preview: openwaSnippet(keep, last), translation: '', last: last.time || openwaClock(last.at), lastAt: last.at || keep.lastAt || 0 } : {}),
+    });
+    if (!ui.drafts[keep.id]?.text && ui.drafts[drop.id]?.text) ui.drafts[keep.id] = ui.drafts[drop.id];
+    delete ui.drafts[drop.id];
+    for (const t of data.tasks) if (t.customer === drop.id) t.customer = keep.id;
+    for (const record of data.chatArchives || []) if (record.customerId === drop.id) record.customerId = keep.id;
+    if (data.activities[drop.id]) data.activities[keep.id] = [...data.activities[drop.id], ...(data.activities[keep.id] || [])];
+    delete data.activities[drop.id];
+    delete data.messages[drop.id];
+    data.customers = data.customers.filter(x => x !== drop);
+    if (ui.customer === drop.id) ui.customer = keep.id;
+    if (typeof addActivity === 'function') addActivity(keep.id, `账号换号迁移并合并：旧号「${fromAcc.name}」→ 新号「${toAcc.name}」`);
+  }
+
+  async function openwaExecuteMigrate({ fromAcc, toAcc, selectedCustomers, insertDivider, unlinkOld }) {
+    if (!fromAcc || !toAcc || fromAcc.id === toAcc.id || !selectedCustomers.length) return;
+    const now = Date.now();
+    const targetByPhone = new Map();
+    for (const x of data.customers) {
+      if (x.account !== toAcc.id) continue;
+      const d = fidPhoneDigits(x.phone);
+      if (d.length >= 7 && !targetByPhone.has(d)) targetByPhone.set(d, x);
+    }
+    let movedCount = 0, mergedCount = 0;
+    for (const c of selectedCustomers) {
+      if (c.account !== fromAcc.id) continue;
+      const msgs = data.messages[c.id] ??= conversationMessages(c);
+      for (const m of msgs) {
+        if (!m || m.type === 'handoff' || m.side === 'sys') continue;
+        if (!m.legacyAccount) m.legacyAccount = fromAcc.id;
+        if (!m.mediaAccount && m.wa && openwaMediaShown[m.type] && c.waChat) {
+          m.mediaAccount = fromAcc.id;
+          m.mediaChat = c.waChat;
+        }
+        if (m.pinnedAt) m.pinSynced = false;
+      }
+      const d = fidPhoneDigits(c.phone);
+      const twin = d.length >= 7 ? targetByPhone.get(d) : null;
+      if (twin) {
+        openwaMergeMigratedCustomer(twin, c, fromAcc, toAcc, insertDivider, now);
+        mergedCount += 1;
+        movedCount += 1;
+        continue;
+      }
+      c.account = toAcc.id;
+      delete c.waChat;
+      delete c.waPinned;
+      delete c.blocked;
+      const refs = Array.isArray(c.contactRefs) ? c.contactRefs : [];
+      if (!refs.some(r => r.account === fromAcc.id)) refs.push({ account: fromAcc.id, owner: fromAcc.owner || ui.persona });
+      if (!refs.some(r => r.account === toAcc.id)) refs.push({ account: toAcc.id, owner: toAcc.owner || ui.persona });
+      c.contactRefs = refs;
+      c.migratedFrom = { accountId: fromAcc.id, accountName: fromAcc.name, accountNumber: fromAcc.number || '', at: now };
+      if (insertDivider) {
+        const lastReal = openwaLastRealMessage(msgs);
+        const dividerAt = Math.max((Number(lastReal?.at) || 0) + 1, now);
+        msgs.push({
+          id: nextId('m'),
+          side: 'sys',
+          type: 'handoff',
+          at: dividerAt,
+          time: openwaClock(dividerAt),
+          text: `已从旧号「${fromAcc.name}」迁移至新号「${toAcc.name}」`,
+          handoff: {
+            fromAccountId: fromAcc.id,
+            fromAccountName: fromAcc.name,
+            fromAccountNumber: fromAcc.number || '',
+            toAccountId: toAcc.id,
+            toAccountName: toAcc.name,
+            toAccountNumber: toAcc.number || '',
+            at: now,
+          },
+        });
+      }
+      openwaRefreshCustomerLast(c);
+      if (d.length >= 7) targetByPhone.set(d, c);
+      if (typeof addActivity === 'function') addActivity(c.id, `账号换号迁移：旧号「${fromAcc.name}」→ 新号「${toAcc.name}」`);
+      movedCount += 1;
+    }
+    const remainingOnOld = data.customers.filter(x => x.account === fromAcc.id).length;
+    let unlinked = false;
+    if (unlinkOld && remainingOnOld === 0 && fromAcc.linked) {
+      const res = await openwaCall('POST', 'unlink', { account: fromAcc.id });
+      if (res.status === 200 || res.status === 404) {
+        Object.assign(fromAcc, { state: 'pending', linked: false, linkState: '', lastSync: '已迁出并解绑' });
+        unlinked = true;
+      }
+    }
+    persist();
+    close();
+    if (movedCount > 0) openwaOpenChat(toAcc.id);
+    else render();
+    const parts = [`已迁移 ${movedCount} 位客户至「${toAcc.name}」`];
+    if (mergedCount) parts.push(`其中 ${mergedCount} 位已与新号同号会话合并`);
+    if (insertDivider) parts.push('已插入历史划分线');
+    if (unlinked) parts.push('旧号已解绑');
+    toast(parts.join('，') + '。');
+  }
+
+  function openwaOpenMigrateModal(fromAccountId) {
+    const fromAcc = openwaVisibleAccount(fromAccountId);
+    if (!fromAcc) return;
+    const fromCustomers = openwaOrder(myCustomers().filter(c => c.account === fromAcc.id));
+    if (!fromCustomers.length) return toast('当前号码下暂无可迁移的客户。');
+    const targets = myAccounts()
+      .filter(a => a.id !== fromAcc.id)
+      .sort((a, b) => Number(b.state === 'online') - Number(a.state === 'online'));
+    if (!targets.length) {
+      fidDialog(`迁移「${fromAcc.name}」的数据`, `<div class="modal-body wa-msg-modal-body">
+        <p class="wa-msg-modal-sub">当前还没有可迁入的目标新号。请先点击「扫码绑定」上线新的 WhatsApp 号码，再把「${esc(fromAcc.name)}」下的 <strong>${fromCustomers.length}</strong> 位客户与历史记录迁入新号。</p>
+      </div>`, fidButton('去扫码绑定新号', 'openwaBind', 'QrCode', 'blue') + fidButton('关闭', 'close'));
+      const dlg = $('#dialog');
+      dlg.classList.remove('wa-list-dialog');
+      dlg.classList.add('wa-msg-dialog');
+      return;
+    }
+    const targetCounts = new Map();
+    for (const c of myCustomers()) targetCounts.set(c.account, (targetCounts.get(c.account) || 0) + 1);
+    const targetOpts = targets.map(a => {
+      const st = openwaState(a);
+      const cnt = targetCounts.get(a.id) || 0;
+      return `<option value="${esc(a.id)}">${esc(a.name)}${a.number ? ` (${esc(a.number)})` : ''} · ${st} · 现有 ${cnt} 会话</option>`;
+    }).join('');
+    const groupList = Array.isArray(data.chatGroups) ? data.chatGroups : [];
+    const groupCounts = new Map();
+    let ungroupedCount = 0;
+    for (const c of fromCustomers) {
+      const gs = Array.isArray(c.groups) ? c.groups.filter(id => groupList.some(g => g.id === id)) : [];
+      if (!gs.length) ungroupedCount += 1;
+      for (const gid of gs) groupCounts.set(gid, (groupCounts.get(gid) || 0) + 1);
+    }
+    const groupChipsHTML = [
+      ...groupList.filter(g => groupCounts.get(g.id) > 0).map(g =>
+        `<label class="wa-mig-gchip"><input type="checkbox" name="mig_group" value="${esc(g.id)}"><span class="wa-list-dot ${esc(g.color || 'crimson')}"></span><span>${esc(g.name)}</span><small>${groupCounts.get(g.id)}</small></label>`
+      ),
+      ungroupedCount > 0 ? `<label class="wa-mig-gchip"><input type="checkbox" name="mig_group" value="__none__"><span class="wa-list-dot slate"></span><span>未分组</span><small>${ungroupedCount}</small></label>` : '',
+    ].filter(Boolean).join('');
+    const customerRowsHTML = fromCustomers.map(c => {
+      const d = fidPhoneDigits(c.phone);
+      const hasPhone = d.length >= 7;
+      const msgCount = (data.messages[c.id] || []).filter(m => m && m.type !== 'handoff' && m.side !== 'sys').length;
+      const gNames = (Array.isArray(c.groups) ? c.groups : []).map(gid => groupList.find(g => g.id === gid)).filter(Boolean);
+      const searchKey = `${c.name || ''} ${c.phone || ''} ${gNames.map(g => g.name).join(' ')}`.toLowerCase();
+      return `<label class="wa-mig-row" data-mig-search="${esc(searchKey)}" data-cid="${esc(c.id)}">
+        <input type="checkbox" class="wa-list-check wa-mig-check" value="${esc(c.id)}" checked>
+        ${avatar(c, 'small')}
+        <span class="wa-mig-info">
+          <strong>${esc(c.name)}${gNames.slice(0, 2).map(g => `<span class="wa-card-group is-${esc(g.color || 'crimson')}">${esc(g.name)}</span>`).join('')}</strong>
+          <small>${hasPhone ? esc(c.phone) : '<em class="wa-mig-nophone">无手机号 · 仅迁历史档案</em>'} · ${msgCount} 条记录</small>
+        </span>
+      </label>`;
+    }).join('');
+    const body = `<form id="wa-mig-form" class="wa-msg-modal-form" novalidate>
+      <div class="modal-body wa-msg-modal-body wa-mig-body">
+        <div class="wa-mig-field">
+          <label for="wa-mig-target">迁移到哪个新号</label>
+          <select id="wa-mig-target" class="fid-select">${targetOpts}</select>
+        </div>
+        <div class="wa-mig-field">
+          <span>迁移范围</span>
+          <div class="wa-mig-modes" role="tablist" aria-label="迁移范围模式">
+            <button type="button" class="wa-mig-mode active" data-mig-mode="all">整号全迁 (${fromCustomers.length})</button>
+            <button type="button" class="wa-mig-mode" data-mig-mode="group">按分组筛选</button>
+            <button type="button" class="wa-mig-mode" data-mig-mode="custom">自定义勾选</button>
+          </div>
+        </div>
+        <div class="wa-mig-group-box" id="wa-mig-group-box" hidden>
+          ${groupChipsHTML || '<div class="wa-mig-empty">旧号下的客户暂未设置分组，可切换到「自定义勾选」挑选。</div>'}
+        </div>
+        <div class="wa-mig-picker" id="wa-mig-picker" hidden>
+          <div class="wa-mig-picker-bar">
+            <input class="fid-input wa-list-search" id="wa-mig-search" placeholder="搜索客户名称、手机号或分组" aria-label="搜索待迁移客户">
+            <button type="button" class="wa-mig-mini-btn" id="wa-mig-sel-all">全选</button>
+            <button type="button" class="wa-mig-mini-btn" id="wa-mig-sel-none">清空</button>
+          </div>
+          <div class="wa-mig-list" id="wa-mig-list">${customerRowsHTML}</div>
+        </div>
+        <div class="wa-mig-summary" id="wa-mig-summary" role="status"></div>
+        <div class="wa-mig-opts">
+          <label class="wa-mig-opt"><input type="checkbox" id="wa-mig-divider" checked><span>在每个会话插入<strong>历史记录划分线</strong>（分隔旧号历史与新号对话，旧号已缓存图片/语音保持可看）</span></label>
+          ${fromAcc.linked ? `<label class="wa-mig-opt" id="wa-mig-unlink-row"><input type="checkbox" id="wa-mig-unlink"><span>全部客户迁出后，自动解除旧号「${esc(fromAcc.name)}」绑定</span></label>` : ''}
+        </div>
+      </div>
+      <div class="modal-footer wa-msg-modal-foot">
+        <button type="button" class="wa-list-cancel" data-action="close">取消</button>
+        <button type="submit" class="wa-list-done" id="wa-mig-submit">${icon('ArrowRightLeft')}<span class="wa-mig-submit-label">确认迁移</span></button>
+      </div>
+    </form>`;
+    fidDialog(`换号数据迁移 · ${fromAcc.name}`, body);
+    const dlg = $('#dialog');
+    dlg.classList.remove('wa-list-dialog');
+    dlg.classList.add('wa-msg-dialog', 'wa-mig-dialog');
+    paintIcons(dlg);
+
+    const form = $('#wa-mig-form');
+    const targetSel = $('#wa-mig-target');
+    const groupBox = $('#wa-mig-group-box');
+    const pickerBox = $('#wa-mig-picker');
+    const searchInput = $('#wa-mig-search');
+    const summaryEl = $('#wa-mig-summary');
+    const unlinkRow = $('#wa-mig-unlink-row');
+    const unlinkBox = $('#wa-mig-unlink');
+    const submitBtn = $('#wa-mig-submit');
+    let mode = 'all';
+
+    const getChecks = () => [...form.querySelectorAll('.wa-mig-check')];
+    const applyGroupSelection = () => {
+      const pickedGroups = new Set([...form.querySelectorAll('input[name="mig_group"]:checked')].map(x => x.value));
+      for (const box of getChecks()) {
+        const c = fromCustomers.find(x => x.id === box.value);
+        if (!c) continue;
+        const gs = Array.isArray(c.groups) ? c.groups.filter(id => groupList.some(g => g.id === id)) : [];
+        box.checked = gs.length ? gs.some(gid => pickedGroups.has(gid)) : pickedGroups.has('__none__');
+      }
+    };
+    const updateSummary = () => {
+      const targetId = targetSel.value;
+      const targetPhones = new Set(myCustomers().filter(x => x.account === targetId).map(x => fidPhoneDigits(x.phone)).filter(d => d.length >= 7));
+      const pickedIds = new Set(getChecks().filter(b => b.checked).map(b => b.value));
+      const picked = fromCustomers.filter(c => pickedIds.has(c.id));
+      let sendable = 0, mergeable = 0, historyOnly = 0;
+      for (const c of picked) {
+        const d = fidPhoneDigits(c.phone);
+        if (d.length >= 7) {
+          sendable += 1;
+          if (targetPhones.has(d)) mergeable += 1;
+        } else {
+          historyOnly += 1;
+        }
+      }
+      summaryEl.innerHTML = `
+        <div class="wa-mig-stat"><span>待迁移客户</span><strong>${picked.length} 位</strong></div>
+        <div class="wa-mig-stat is-ok"><span>新号直接发信</span><strong>${sendable} 位</strong></div>
+        <div class="wa-mig-stat is-info"><span>同号自动合并</span><strong>${mergeable} 位</strong></div>
+        ${historyOnly ? `<div class="wa-mig-stat is-warn"><span>无手机号仅迁历史</span><strong>${historyOnly} 位</strong></div>` : ''}
+      `;
+      if (submitBtn) {
+        submitBtn.disabled = picked.length === 0;
+        const span = submitBtn.querySelector('.wa-mig-submit-label');
+        if (span) span.textContent = picked.length ? `确认迁移（${picked.length} 位）` : '请选择待迁移客户';
+      }
+      if (unlinkRow && unlinkBox) {
+        const allPicked = picked.length === fromCustomers.length;
+        unlinkBox.disabled = !allPicked;
+        if (!allPicked) unlinkBox.checked = false;
+        unlinkRow.classList.toggle('is-disabled', !allPicked);
+      }
+    };
+    const setMode = next => {
+      mode = next;
+      for (const btn of form.querySelectorAll('.wa-mig-mode')) btn.classList.toggle('active', btn.dataset.migMode === mode);
+      groupBox.hidden = mode !== 'group';
+      pickerBox.hidden = mode === 'all';
+      if (mode === 'all') {
+        for (const box of getChecks()) box.checked = true;
+      } else if (mode === 'group') {
+        applyGroupSelection();
+      }
+      updateSummary();
+    };
+    for (const btn of form.querySelectorAll('.wa-mig-mode')) {
+      btn.addEventListener('click', () => setMode(btn.dataset.migMode));
+    }
+    groupBox?.addEventListener('change', () => {
+      if (mode === 'group') applyGroupSelection();
+      updateSummary();
+    });
+    pickerBox?.addEventListener('change', updateSummary);
+    targetSel?.addEventListener('change', updateSummary);
+    searchInput?.addEventListener('input', () => {
+      const q = searchInput.value.trim().toLowerCase();
+      for (const row of form.querySelectorAll('.wa-mig-row')) row.hidden = Boolean(q && !row.dataset.migSearch.includes(q));
+    });
+    $('#wa-mig-sel-all')?.addEventListener('click', () => {
+      for (const row of form.querySelectorAll('.wa-mig-row')) if (!row.hidden) row.querySelector('.wa-mig-check').checked = true;
+      updateSummary();
+    });
+    $('#wa-mig-sel-none')?.addEventListener('click', () => {
+      for (const row of form.querySelectorAll('.wa-mig-row')) if (!row.hidden) row.querySelector('.wa-mig-check').checked = false;
+      updateSummary();
+    });
+    form?.addEventListener('submit', async e => {
+      e.preventDefault();
+      e.stopPropagation();
+      const toAcc = openwaVisibleAccount(targetSel.value);
+      const pickedIds = new Set(getChecks().filter(b => b.checked).map(b => b.value));
+      const selectedCustomers = fromCustomers.filter(c => pickedIds.has(c.id));
+      if (!toAcc || !selectedCustomers.length) return;
+      if (submitBtn) { submitBtn.disabled = true; const sp = submitBtn.querySelector('.wa-mig-submit-label'); if (sp) sp.textContent = '迁移中…'; }
+      await openwaExecuteMigrate({
+        fromAcc,
+        toAcc,
+        selectedCustomers,
+        insertDivider: Boolean($('#wa-mig-divider')?.checked),
+        unlinkOld: Boolean(unlinkBox?.checked && !unlinkBox.disabled),
+      });
+    });
+    updateSummary();
+  }
+
   Object.assign(fidActions, {
+    openwaMigrate: id => openwaOpenMigrateModal(id),
     openwaBind:id=>{
       const a = openwaVisibleAccount(id);
       if (id && a?.state !== 'pending') return;
