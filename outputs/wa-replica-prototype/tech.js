@@ -266,7 +266,7 @@
       </tr>`;
     }).join('');
 
-    return `<section class="ms-kpi-grid">
+    return `<section class="ms-kpi-grid tech-kpi-4">
       <div class="ms-kpi-card${textAi.configured ? '' : ' is-danger'}">
         <span class="ms-kpi-label">文本模型接入</span>
         <strong class="ms-kpi-val tech-kpi-sm">${esc(textAi.configured ? textAi.provider : '未配置')}</strong>
@@ -375,7 +375,7 @@
       <td>${fmtNum(s.inputChars)} / ${fmtNum(s.outputChars)}</td>
     </tr>`).join('');
 
-    return `<section class="ms-kpi-grid">
+    return `<section class="ms-kpi-grid tech-kpi-4">
       <div class="ms-kpi-card"><span class="ms-kpi-label">累计总调用</span><strong class="ms-kpi-val">${fmtNum(u.totalCalls)}</strong><span class="ms-kpi-sub">覆盖 ${(u.bySite || []).length} 个子站</span></div>
       <div class="ms-kpi-card"><span class="ms-kpi-label">累计输入字符</span><strong class="ms-kpi-val">${fmtNum(u.totalInputChars)}</strong><span class="ms-kpi-sub">跨全部 AI 能力</span></div>
       <div class="ms-kpi-card"><span class="ms-kpi-label">累计输出字符</span><strong class="ms-kpi-val">${fmtNum(u.totalOutputChars)}</strong><span class="ms-kpi-sub">不含命中缓存复用的译文</span></div>
@@ -572,6 +572,26 @@
     </section>`;
   }
 
+  function techRingSVG(pct, color, label, subLabel = '') {
+    const clamped = Math.max(0, Math.min(100, Number(pct) || 0));
+    const r = 26, circ = 2 * Math.PI * r;
+    const offset = (circ * (1 - clamped / 100)).toFixed(2);
+    const txtHtml = subLabel
+      ? `<text class="tech-ring-txt" x="32" y="27" text-anchor="middle" dominant-baseline="central">${esc(label)}</text>
+      <text class="tech-ring-sub" x="32" y="41" text-anchor="middle" dominant-baseline="central">${esc(subLabel)}</text>`
+      : `<text class="tech-ring-txt" x="32" y="32" text-anchor="middle" dominant-baseline="central">${esc(label)}</text>`;
+    return `<svg class="tech-viz-ring" viewBox="0 0 64 64" width="64" height="64" aria-hidden="true">
+      <circle class="tech-ring-bg" cx="32" cy="32" r="${r}" fill="none" stroke-width="5.5"/>
+      <circle class="tech-ring-fg" cx="32" cy="32" r="${r}" fill="none" stroke="${color}" stroke-width="5.5" stroke-linecap="round" stroke-dasharray="${circ.toFixed(2)}" stroke-dashoffset="${offset}" transform="rotate(-90 32 32)"/>
+      ${txtHtml}
+    </svg>`;
+  }
+  function fmtGb(mb) {
+    const v = Math.max(0, Number(mb) || 0);
+    if (v >= 1024) return `${(v / 1024).toFixed(1)} GB`;
+    return `${Math.round(v)} MB`;
+  }
+
   function opsTabHTML() {
     if (state.loading) return '<p class="fid-master-note">正在读取引擎与子站运行态…</p>';
     if (state.failed || !state.data) return '<p class="fid-master-note">暂时无法读取运维数据，请点击「刷新」。</p>';
@@ -579,9 +599,14 @@
     const totalChats = sites.reduce((s, x) => s + (x.totalChats || 0), 0);
     const totalDeep = sites.reduce((s, x) => s + (x.deepSyncedChats || 0), 0);
     const totalSeen = sites.reduce((s, x) => s + (x.seenMessages || 0), 0);
+    const totalSiteDb = sites.reduce((s, x) => s + (x.siteDbBytes || 0), 0);
+    const totalWaDb = sites.reduce((s, x) => s + (x.waDbBytes || 0), 0);
+    const totalDbBytes = totalSiteDb + totalWaDb;
     const waOnline = sites.filter(x => x.waStatus === 'online' || x.waStatus === 'partial').length;
     const totalAccs = sites.reduce((s, x) => s + (x.accountCount || 0), 0);
     const onlineAccs = sites.reduce((s, x) => s + (x.onlineAccounts ?? (x.waStatus === 'online' ? (x.accountCount || 0) : 0)), 0);
+    const hasReconnect = sites.some(x => x.waStatus === 'reconnect');
+    const hasPartial = sites.some(x => x.waStatus === 'partial' || x.waStatus === 'scan');
     const wsBadge = ws => {
       if (!ws) return '<span class="fid-master-badge is-muted">手动部署</span>';
       const map = { ready: ['运行中', 'on'], starting: ['启动中', 'warn'], stopping: ['停止中', 'warn'], stopped: ['已停机', 'muted'], failed: ['异常', 'danger'], missing: ['未创建', 'muted'] };
@@ -610,27 +635,144 @@
       </tr>`;
     }).join('');
 
-    return `<section class="ms-kpi-grid">
-      <div class="ms-kpi-card">
-        <span class="ms-kpi-label">子站容器配额</span>
-        <strong class="ms-kpi-val">${room ? `${room.running} / ${room.max}` : String(sites.length)}</strong>
-        <span class="ms-kpi-sub">${room ? (room.canStart ? '配额充足，可新建子站' : '配额或内存已近上限') : '未接入编排器'}</span>
-      </div>
-      <div class="ms-kpi-card${room && room.freeMb < room.minFreeMb ? ' is-danger' : ''}">
-        <span class="ms-kpi-label">宿主机可用内存</span>
-        <strong class="ms-kpi-val">${room ? `${fmtNum(room.freeMb)} MB` : '—'}</strong>
-        <span class="ms-kpi-sub">${room ? `最低保留阈值 ${fmtNum(room.minFreeMb)} MB` : '宿主机内存由编排器上报'}</span>
-      </div>
-      <div class="ms-kpi-card">
-        <span class="ms-kpi-label">WhatsApp 在线子站 / 号码</span>
-        <strong class="ms-kpi-val">${waOnline} / ${sites.length} · ${onlineAccs}/${totalAccs} 号</strong>
-        <span class="ms-kpi-sub">已入库单聊消息 ${fmtNum(totalSeen)} 条</span>
-      </div>
-      <div class="ms-kpi-card">
-        <span class="ms-kpi-label">静默全量历史回填</span>
-        <strong class="ms-kpi-val">${totalChats > 0 ? `${Math.round((totalDeep / totalChats) * 100)}%` : '100%'}</strong>
-        <span class="ms-kpi-sub">已完成 ${fmtNum(totalDeep)} / ${fmtNum(totalChats)} 个会话</span>
-      </div>
+    // Card 1: Container Quota telemetry
+    const quotaMax = room ? Math.max(1, Number(room.max) || 0) : Math.max(1, sites.length);
+    const quotaUsed = room ? Math.max(0, Number(room.running) || 0) : sites.length;
+    const quotaFree = room ? Math.max(0, quotaMax - quotaUsed) : 0;
+    const quotaPct = room ? Math.min(100, Math.round((quotaUsed / quotaMax) * 100)) : 100;
+    const quotaTone = !room ? 'is-muted' : (!room.canStart ? 'is-danger' : quotaPct >= 85 ? 'is-warn' : 'is-indigo');
+    const quotaColor = quotaTone === 'is-danger' ? '#ef4444' : quotaTone === 'is-warn' ? '#f59e0b' : '#4f46e5';
+    const quotaPill = !room ? ['手动部署', 'muted'] : (!room.canStart ? ['近上限', 'danger'] : [`可扩容 +${quotaFree}`, 'info']);
+    const runningSites = sites.filter(s => ['ready', 'starting', 'stopping'].includes(s.workspaceState));
+    const slotCount = room ? Math.min(16, quotaMax) : Math.min(16, Math.max(1, sites.length));
+    const slotsHtml = room && quotaMax > 16
+      ? `<div class="tech-mem-track"><span class="tech-mem-used" style="width:${quotaPct}%;background:${quotaColor}"></span></div>`
+      : `<div class="tech-slot-bar">${Array.from({ length: slotCount }, (_, idx) => {
+          if (idx < quotaUsed) {
+            const st = runningSites[idx];
+            const cls = st?.workspaceState === 'starting' ? ' is-warn' : st?.workspaceState === 'failed' ? ' is-danger' : ' is-used';
+            const tip = st ? `${st.siteId} · ${st.workspaceState === 'ready' ? '运行中' : st.workspaceState}` : `已占用槽位 #${idx + 1}`;
+            return `<span class="tech-slot${cls}" title="${esc(tip)}"></span>`;
+          }
+          return `<span class="tech-slot is-free" title="空闲配额槽位 #${idx + 1}"></span>`;
+        }).join('')}</div>`;
+
+    // Card 2: Host Memory telemetry
+    const freeMb = room ? Math.max(0, Number(room.freeMb) || 0) : 0;
+    const minFreeMb = room ? Math.max(0, Number(room.minFreeMb) || 0) : 0;
+    const totalMb = room && Number(room.totalMb) > freeMb ? Number(room.totalMb) : 0;
+    const usedMb = totalMb > 0 ? Math.max(0, totalMb - freeMb) : 0;
+    const availPct = !room ? 0 : (totalMb > 0 ? Math.min(100, Math.round((freeMb / totalMb) * 100)) : Math.min(100, Math.round((freeMb / Math.max(freeMb + minFreeMb, 1)) * 100)));
+    const usedPct = totalMb > 0 ? Math.max(0, Math.min(100, Math.round((usedMb / totalMb) * 100))) : 0;
+    const memLimitPct = totalMb > 0 ? Math.max(6, Math.min(94, Math.round(((totalMb - minFreeMb) / totalMb) * 100))) : 86;
+    const memTone = !room ? 'is-muted' : (freeMb < minFreeMb ? 'is-danger' : freeMb < minFreeMb * 2 ? 'is-warn' : 'is-sky');
+    const memColor = memTone === 'is-danger' ? '#ef4444' : memTone === 'is-warn' ? '#f59e0b' : '#0284c7';
+    const memPill = !room ? ['未接入', 'muted'] : (freeMb < minFreeMb ? ['低于阈值', 'danger'] : freeMb < minFreeMb * 2 ? ['偏紧', 'warn'] : ['充裕', 'on']);
+
+    // Card 3: WhatsApp Live Online telemetry
+    const waPct = totalAccs > 0 ? Math.min(100, Math.round((onlineAccs / totalAccs) * 100)) : 0;
+    const waTone = totalAccs === 0 ? 'is-muted' : (onlineAccs === 0 || hasReconnect ? 'is-danger' : hasPartial || onlineAccs < totalAccs ? 'is-warn' : 'is-emerald');
+    const waColor = waTone === 'is-danger' ? '#ef4444' : waTone === 'is-warn' ? '#f59e0b' : waTone === 'is-muted' ? '#94a3b8' : '#10b981';
+    const waPill = totalAccs === 0 ? ['未绑定', 'muted'] : (onlineAccs === totalAccs && !hasReconnect ? ['全员在线', 'on'] : hasReconnect ? ['有待重连', 'danger'] : ['部分在线', 'warn']);
+    const visibleChips = sites.slice(0, 6).map(s => {
+      const chipTone = s.waStatus === 'online' ? 'is-on' : s.waStatus === 'reconnect' ? 'is-danger' : (s.waStatus === 'partial' || s.waStatus === 'scan') ? 'is-warn' : 'is-muted';
+      const accTxt = s.accountCount > 0 ? `<b>${s.onlineAccounts ?? (s.waStatus === 'online' ? s.accountCount : 0)}/${s.accountCount}</b>` : '';
+      const tip = `${s.siteId}: ${s.waStatus === 'online' ? '在线' : s.waStatus === 'partial' ? '部分在线' : s.waStatus === 'reconnect' ? '待重连' : s.waStatus === 'scan' ? '待扫码' : '未绑定'}`;
+      return `<span class="tech-site-chip ${chipTone}" title="${esc(tip)}"><i class="tech-dot"></i><code>${esc(s.siteId)}</code>${accTxt}</span>`;
+    }).join('') + (sites.length > 6 ? `<span class="tech-site-chip is-muted">+${sites.length - 6}</span>` : '');
+
+    // Card 4: Silent Full History Backfill telemetry
+    const syncPct = totalChats > 0 ? Math.min(100, Math.round((totalDeep / totalChats) * 100)) : 100;
+    const syncTone = totalChats === 0 ? 'is-muted' : (syncPct >= 100 ? 'is-teal' : 'is-sky');
+    const syncColor = syncTone === 'is-teal' ? '#0d9488' : syncTone === 'is-sky' ? '#0284c7' : '#94a3b8';
+    const syncPill = totalChats === 0 ? ['待同步', 'muted'] : (syncPct >= 100 ? ['已全部同步', 'on'] : ['回填中', 'info']);
+    const activeChatSites = sites.filter(s => (s.totalChats || 0) > 0).sort((a, b) => (b.totalChats || 0) - (a.totalChats || 0));
+    const maxSiteChats = activeChatSites[0]?.totalChats || 1;
+    const miniBarsHtml = activeChatSites.length
+      ? activeChatSites.slice(0, 3).map(s => {
+          const sharePct = Math.max(10, Math.round((s.totalChats / maxSiteChats) * 100));
+          const donePct = s.totalChats > 0 ? Math.min(100, Math.round((s.deepSyncedChats / s.totalChats) * 100)) : 100;
+          return `<div class="tech-mini-row" title="${esc(`${s.siteId}: 已回填 ${s.deepSyncedChats} / ${s.totalChats} 个会话（${donePct}%）`)}">
+            <code>${esc(s.siteId)}</code>
+            <div class="tech-mini-track"><span style="width:${sharePct}%"><i style="width:${donePct}%"></i></span></div>
+            <small>${fmtNum(s.totalChats)}</small>
+          </div>`;
+        }).join('')
+      : '<div class="tech-viz-empty">尚无已同步会话记录</div>';
+
+    return `<section class="tech-viz-grid" aria-label="运维关键指标可视化">
+      <article class="tech-viz-card ${quotaTone}">
+        <div class="tech-viz-head">
+          <span class="tech-viz-title">${icon('Server')}子站容器配额</span>
+          <span class="tech-viz-pill is-${quotaPill[1]}">${esc(quotaPill[0])}</span>
+        </div>
+        <div class="tech-viz-body">
+          <div class="tech-viz-num">
+            <div class="tech-viz-val-row"><strong>${quotaUsed}</strong><small>${room ? `/ ${quotaMax} 槽位` : '个子站'}</small></div>
+            <span class="tech-viz-sub">${room ? (room.canStart ? `空闲 ${quotaFree} 槽，支持直接扩容` : '配额或内存已近上限') : '未接入自动编排器'}</span>
+          </div>
+          ${techRingSVG(quotaPct, quotaColor, `${quotaPct}%`, '占用')}
+        </div>
+        <div class="tech-viz-foot">
+          ${slotsHtml}
+          <div class="tech-viz-legend"><span>运行中 ${quotaUsed}</span><span>${room ? `空闲 ${quotaFree} / 上限 ${quotaMax}` : `总计 ${sites.length}`}</span></div>
+        </div>
+      </article>
+
+      <article class="tech-viz-card ${memTone}">
+        <div class="tech-viz-head">
+          <span class="tech-viz-title">${icon('Activity')}宿主机内存水位</span>
+          <span class="tech-viz-pill is-${memPill[1]}">${esc(memPill[0])}</span>
+        </div>
+        <div class="tech-viz-body">
+          <div class="tech-viz-num">
+            <div class="tech-viz-val-row" title="${room ? `可用 ${fmtNum(freeMb)} MB${totalMb ? ` / 总计 ${fmtNum(totalMb)} MB` : ''}` : ''}"><strong>${room ? esc(fmtGb(freeMb)) : '—'}</strong><small>${room ? '可用' : ''}</small></div>
+            <span class="tech-viz-sub">${room ? (totalMb > 0 ? `已用 ${fmtGb(usedMb)} / 共 ${fmtGb(totalMb)}` : `最低保留阈值 ${fmtGb(minFreeMb)}`) : '宿主机内存由编排器上报'}</span>
+          </div>
+          ${techRingSVG(room ? (totalMb > 0 ? usedPct : availPct) : 0, memColor, room ? `${totalMb > 0 ? usedPct : availPct}%` : '—', room ? (totalMb > 0 ? '已用' : '可用') : '')}
+        </div>
+        <div class="tech-viz-foot">
+          <div class="tech-mem-track" title="${room ? `已用 ${usedPct}% · 最低保留阈值 ${fmtGb(minFreeMb)}` : '未上报'}">
+            <span class="tech-mem-used" style="width:${room ? (totalMb > 0 ? usedPct : Math.max(8, 100 - availPct)) : 0}%;background:${memColor}"></span>
+            ${room ? `<i class="tech-mem-limit" style="left:${memLimitPct}%" title="最低保留内存红线（预留 ${fmtGb(minFreeMb)}）"></i>` : ''}
+          </div>
+          <div class="tech-viz-legend"><span>${room && totalMb > 0 ? `已用 ${usedPct}%` : '可用水位'}</span><span>${room ? `红线预留 ${fmtGb(minFreeMb)}` : '—'}</span></div>
+        </div>
+      </article>
+
+      <article class="tech-viz-card ${waTone}">
+        <div class="tech-viz-head">
+          <span class="tech-viz-title">${icon('Phone')}WhatsApp 实时在线</span>
+          <span class="tech-viz-pill is-${waPill[1]}">${esc(waPill[0])}</span>
+        </div>
+        <div class="tech-viz-body">
+          <div class="tech-viz-num">
+            <div class="tech-viz-val-row"><strong>${onlineAccs}</strong><small>/ ${totalAccs} 号</small></div>
+            <span class="tech-viz-sub">${waOnline} / ${sites.length} 子站在线 · 入库 ${fmtNum(totalSeen)} 条</span>
+          </div>
+          ${techRingSVG(waPct, waColor, totalAccs > 0 ? `${waPct}%` : '—', totalAccs > 0 ? '在线' : '')}
+        </div>
+        <div class="tech-viz-foot">
+          <div class="tech-site-dots">${visibleChips || '<span class="tech-viz-empty">暂无子站</span>'}</div>
+        </div>
+      </article>
+
+      <article class="tech-viz-card ${syncTone}">
+        <div class="tech-viz-head">
+          <span class="tech-viz-title">${icon('Database')}静默全量历史回填</span>
+          <span class="tech-viz-pill is-${syncPill[1]}">${esc(syncPill[0])}</span>
+        </div>
+        <div class="tech-viz-body">
+          <div class="tech-viz-num">
+            <div class="tech-viz-val-row"><strong>${syncPct}%</strong><small>${fmtNum(totalDeep)} / ${fmtNum(totalChats)}</small></div>
+            <span class="tech-viz-sub">全站库 ${fmtBytes(totalDbBytes)}（业务 ${fmtBytes(totalSiteDb)}）</span>
+          </div>
+          ${techRingSVG(syncPct, syncColor, `${syncPct}%`, '完成')}
+        </div>
+        <div class="tech-viz-foot">
+          <div class="tech-mini-bars">${miniBarsHtml}</div>
+        </div>
+      </article>
     </section>
     <section class="fid-master-card ms-table-card">
       <div class="ms-card-toolbar"><div class="ms-card-title"><h2>${icon('Server')}子站容器、引擎与全量历史回填状态</h2><span>每 30 秒自动刷新 · 仅展示技术指标与数据库体量，不含任何业务内容</span></div></div>

@@ -73,7 +73,7 @@ const openwaAddress = id => `http://wa-scrm-openwa-${id}:2785`;
 // memory. openwaUrl: id → the address of a sub-site's OpenWA; wait, healthWaitMs and signOutWaitMs: how the
 // provisioner waits for an OpenWA to come up, and for a number's connection when it is deleted; signOutBudgetMs:
 // how long the signing out may take in all (all replaceable for tests).
-function create({ config, docker, freeMb, openwaUrl = openwaAddress, wait = sleep, healthWaitMs = HEALTH_WAIT_MS, signOutWaitMs = SIGN_OUT_WAIT_MS, signOutBudgetMs = SIGN_OUT_BUDGET_MS }) {
+function create({ config, docker, freeMb, totalMb = null, openwaUrl = openwaAddress, wait = sleep, healthWaitMs = HEALTH_WAIT_MS, signOutWaitMs = SIGN_OUT_WAIT_MS, signOutBudgetMs = SIGN_OUT_BUDGET_MS }) {
   const names = id => ({ server: `wa-scrm-site-${id}`, openwa: `wa-scrm-openwa-${id}`, volume: `wa-scrm-openwa-${id}`, settings: `openwa-${id}.env` });
   const labels = (id, part) => ({ 'wa-scrm.site': id, 'wa-scrm.part': part });
   // What is being made or started right now ('working'), what is being stopped ('stopping') or deleted
@@ -115,10 +115,10 @@ function create({ config, docker, freeMb, openwaUrl = openwaAddress, wait = slee
   async function list() {
     const sites = await containers();
     for (const id of work.keys()) if (!sites.has(id)) sites.set(id, {});
-    const running = taken(sites), free = Math.floor(freeMb());
+    const running = taken(sites), free = Math.floor(freeMb()), total = typeof totalMb === 'function' ? Math.floor(totalMb()) : 0;
     return {
       sites: [...sites].sort(([a], [b]) => (a < b ? -1 : 1)).map(([id, parts]) => ({ id, state: stateOf(id, parts), ...(work.has(id) && !busy(id) ? { reason: work.get(id) } : {}) })),
-      room: { max: config.maxSites, running, freeMb: free, minFreeMb: config.minFreeMb, canStart: running < config.maxSites && free >= config.minFreeMb },
+      room: { max: config.maxSites, running, freeMb: free, ...(total > 0 ? { totalMb: total } : {}), minFreeMb: config.minFreeMb, canStart: running < config.maxSites && free >= config.minFreeMb },
     };
   }
   // Refuses when the sub-site would be one too many, or would leave the host with too little memory. The place
@@ -479,12 +479,16 @@ function configFromEnv(env = process.env) {
     maxSites: number('WA_SCRM_MAX_SITES', 4), minFreeMb: number('WA_SCRM_MIN_FREE_MB', 1400), openwaMemoryMb: number('WA_SCRM_OPENWA_MEMORY_MB', 1536), serverMemoryMb: number('WA_SCRM_SERVER_MEMORY_MB', 256),
   };
 }
-// The host's free memory in MB, as the kernel reckons what can be had without swapping.
+// The host's free and total memory in MB, as the kernel reckons what can be had without swapping.
 const hostFreeMb = () => Number(fs.readFileSync('/proc/meminfo', 'utf8').match(/^MemAvailable:\s+(\d+) kB/m)[1]) / 1024;
+const hostTotalMb = () => {
+  const m = fs.readFileSync('/proc/meminfo', 'utf8').match(/^MemTotal:\s+(\d+) kB/m);
+  return m ? Number(m[1]) / 1024 : 0;
+};
 
 if (require.main === module) {
   const config = configFromEnv();
-  const provisioner = create({ config, docker: engine(process.env.WA_SCRM_DOCKER_SOCKET || '/var/run/docker.sock'), freeMb: hostFreeMb });
+  const provisioner = create({ config, docker: engine(process.env.WA_SCRM_DOCKER_SOCKET || '/var/run/docker.sock'), freeMb: hostFreeMb, totalMb: hostTotalMb });
   const server = http.createServer(provisioner.handle);
   server.listen(Number(process.env.WA_SCRM_PROVISIONER_PORT) || 8090, '0.0.0.0', () => console.log('provisioner listening port=' + server.address().port));
   for (const signal of ['SIGINT', 'SIGTERM']) process.on(signal, () => server.close(() => process.exit(0)));
