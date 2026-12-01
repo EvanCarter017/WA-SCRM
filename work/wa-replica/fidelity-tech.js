@@ -9,7 +9,7 @@
 
   const CAPS = [
     { id: 'translate.inbound', name: '会话消息自动翻译', desc: '客户发来的消息自动译为全站统一译文语言并显示在原文下方' },
-    { id: 'translate.outbound', name: '发送前自动翻译', desc: '员工输入草稿或快捷话术按 Enter / 快捷键译为客户语言后发送' },
+    { id: 'translate.outbound', name: '发送前自动翻译', desc: '员工输入草稿按 Enter / 快捷键译为客户语言后发送' },
     { id: 'voice.transcribe', name: '语音消息转文字', desc: '自动与手动调用语音模型将客户语音消息转为文字并译文展示' },
     { id: 'reply.rewrite', name: 'AI 改写（候选气泡）', desc: '聊天框「改写」按全站人设生成 3 条差异化候选回复气泡' },
   ];

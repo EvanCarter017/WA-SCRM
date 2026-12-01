@@ -1019,21 +1019,6 @@
 .ai-ghost-btn.send:hover:not(:disabled) { background:#008f70; border-color:#008f70; color:#ffffff; }
 .ai-ghost-btn:disabled { opacity:.55; cursor:default; }
 @media(max-width:760px) { .ai-ghost-row,.ai-ghost-row.is-editing { max-width:94%; } .ai-ghost-bar,.ai-ghost-actions { padding-right:0; } .ai-ghost-stale,.ai-ghost-send-err { margin-right:0; max-width:100%; } }
-.ai-slash-menu { position:absolute; left:14px; right:14px; bottom:calc(100% + 2px); z-index:20; max-height:260px; overflow:auto; border:1px solid var(--fid-frame); border-radius:12px; background:var(--color-surface); box-shadow:0 8px 24px color-mix(in srgb,var(--color-text) 14%,transparent); padding:4px; }
-.ai-slash-head { display:flex; align-items:center; justify-content:space-between; padding:4px 8px 6px; font-size:11px; color:var(--color-text-muted); border-bottom:1px solid var(--fid-frame); }
-.ai-slash-item { display:grid; gap:2px; width:100%; text-align:left; padding:7px 9px; border:0; border-radius:8px; background:transparent; color:var(--color-text); font:inherit; cursor:pointer; }
-.ai-slash-item:hover,.ai-slash-item.active { background:var(--color-accent-soft); }
-.ai-slash-item strong { display:flex; align-items:center; gap:6px; font-size:13px; }
-.ai-slash-item strong small { font-weight:500; font-size:11px; color:var(--color-text-muted); }
-.ai-slash-item span { font-size:12px; color:var(--color-text-muted); overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
-.ai-slash-empty { padding:10px 12px; font-size:12px; color:var(--color-text-muted); display:flex; align-items:center; justify-content:space-between; gap:8px; flex-wrap:wrap; }
-.ai-slash-empty-actions { display:flex; gap:6px; }
-.quick-modal .quick-toolbar { display:flex; gap:8px; align-items:center; margin-bottom:8px; }
-.quick-modal .quick-toolbar .fid-input { flex:1; min-width:0; }
-.quick-card-row { display:flex; align-items:stretch; gap:6px; }
-.quick-card-row .quick-card { flex:1; min-width:0; }
-.quick-card-ops { display:flex; flex-direction:column; justify-content:center; gap:4px; }
-.quick-empty { padding:16px 8px; text-align:center; color:var(--color-text-muted); font-size:13px; display:grid; justify-items:center; gap:10px; }
 .fid-shared-badge { display:inline-flex; align-items:center; padding:0 5px; height:16px; border-radius:999px; background:var(--fid-disabled); color:var(--color-text-muted); font-size:10px; font-weight:600; margin-left:4px; vertical-align:middle; }
 .price-shared-banner { display:flex; flex-wrap:wrap; align-items:center; gap:8px; padding:10px 12px; margin-bottom:12px; border:1px solid color-mix(in srgb,var(--color-accent) 28%,transparent); border-radius:10px; background:var(--color-accent-soft); color:var(--fid-ink); font-size:12px; }
 .price-shared-banner strong { color:var(--fid-royal); }

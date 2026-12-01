@@ -305,7 +305,7 @@
   window.addEventListener('wa-shared-updated', () => {
     if ($('#dialog')?.open) return;
     if (ui.view === 'inbox') {
-      if (!$('#ai-slash-menu')) openwaRefresh();
+      openwaRefresh();
     } else if (['prices', 'ai', 'tags', 'customers', 'followups', 'tag-stats'].includes(ui.view)) {
       render();
     }

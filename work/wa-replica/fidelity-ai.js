@@ -4,7 +4,7 @@
   // Every provider call leaves one usage record in data.ai.usage and adds to the totals of its capability.
   const AI_CAPABILITIES = [
     { id: 'translate.inbound', name: '会话消息翻译', description: '把会话里的消息译为所选的译文语言，显示在原文下方。每条消息只翻译一次，译文保存后不再重复翻译；打开会话时补译还没有译文的消息。' },
-    { id: 'translate.outbound', name: '发送前翻译', description: '把你输入的回复和快捷回复译为客户的语言，发送前可预览。' },
+    { id: 'translate.outbound', name: '发送前翻译', description: '把你输入的回复译为客户的语言，发送前可预览。' },
     { id: 'voice.transcribe', name: '语音转文字', description: '打开会话时自动将最新语音转成文字并译为所选的译文语言；历史语音也可点击「转文字」手动转写。' },
     { id: 'reply.rewrite', name: '改写回复', description: '点击消息框上方的「改写」，按你的要求与所选人设在聊天区生成 3 条候选草稿气泡（附译文），可点选、原地手动或 AI 微调后一键发送。' },
   ];
@@ -405,53 +405,6 @@
     toast(on ? '发送保护已开启。' : '发送保护已关闭，回复按原文直接发送。');
   }
 
-  // Quick replies: the earlier layers fill the draft together with a prepared translation from the stored
-  // quick-reply data. Take it off the draft and ask the integration point for a real translation instead, so
-  // that translating before sending can be switched off and is recorded like every other AI call.
-  const aiOldFillQuick = fillQuick;
-  fillQuick = function(id) {
-    const q = aiVisibleQuick().find(item => item.id === id), c = selectedCustomer();
-    if (!q || !c) return;
-    if (data.quickReplies.some(item => item.id === id)) {
-      aiOldFillQuick(id);
-    } else {
-      ui.drafts[c.id] = { text: q.zh, translated: '', source: q.zh };
-      persist();
-      if ($('#dialog').open) close();
-      fid.waTab = 'chat';
-      fid.chatOpen = true;
-      ui.mobileChat = true;
-      if (ui.view !== 'inbox') navigate('inbox');
-      else if (!$('.chat-pane') || !$('#composer-text')) render();
-      else { const box = $('.chat-pane'); box.outerHTML = chatHTML(c); paintIcons(); scrollMessages(); }
-      $('#composer-text')?.focus();
-    }
-    aiResizeComposer();
-    const filled = c && ui.drafts[c.id];
-    if (!q || !filled || filled.source !== q.zh) return;
-    filled.translated = '';
-    persist();
-    // Without a model service, or for a customer without a chosen language, the original is sent.
-    const targetLang = aiCustomerLanguage(c);
-    if (!aiRuntime.provider || !targetLang) return aiRefreshDraftPreview(c);
-    const request = {};
-    aiDraftPending.set(c.id, request);
-    aiRefreshDraftPreview(c);
-    aiRun('translate.outbound', aiOutboundInput(c, q.zh), { customerId: c.id }).then(result => {
-      if (aiDraftPending.get(c.id) === request) aiDraftPending.delete(c.id);
-      const current = ui.drafts[c.id];
-      if (result.ok && current && current.source === q.zh && current.text === q.zh && aiCustomerLanguage(c) === targetLang) {
-        current.translated = result.text;
-        delete current.rewritten;
-        delete current.meaning;
-        persist();
-      } else if (!result.ok && !result.skipped) {
-        toast('未能取得译文，草稿保持原文。');
-      }
-      aiRefreshDraftPreview(c);
-    });
-  };
-
   // A reply typed into the message box. With the send guard active, Enter does not send a text that is not
   // in the customer's language: it asks for the translation, shows it above the box, and the next Enter sends
   // it. A text the relay returns unchanged already is in the customer's language and is sent as typed.
@@ -626,7 +579,6 @@
     const id = event.target.id;
     if (id === 'composer-text') {
       if (event.isComposing || event.keyCode === 229) return void (aiLone.spoiled = true);
-      if ($('#ai-slash-menu')) return;
       aiLoneDown(event);
       if (aiShortcutOf(event) !== aiShortcut()) return;
       event.preventDefault();
@@ -1493,190 +1445,9 @@
     box.style.overflowY = box.scrollHeight > 140 ? 'auto' : 'hidden';
   }
 
-  // ---- quick replies: CRUD, opt-in starter templates, and inline "/" trigger ----
-  const AI_STARTER_QUICK = [
-    { title: '初次问候', scope: '开场', zh: '您好！感谢联系我们，请问您对哪款产品感兴趣，大约需要多少数量？' },
-    { title: '确认规格与数量', scope: '询盘', zh: '好的，请问您需要的具体型号、规格以及预计采购数量是多少？我马上为您核算报价。' },
-    { title: '确认收货地址算运费', scope: '报价', zh: '方便提供您的收货国家、城市和邮编吗？我一起帮您核算产品报价和最快运费。' },
-    { title: '报价后礼貌跟进', scope: '跟进', zh: '您好，请问之前发给您的报价和产品详情您看过了吗？如有任何疑问或需要调整方案，随时告诉我。' },
-    { title: '发货与单号说明', scope: '履约', zh: '您的订单已经安排处理，发货后我会第一时间把物流单号和照片发给您，请放心。' },
-    { title: '售后安抚处理', scope: '售后', zh: '非常抱歉给您带来不便！请把具体情况和照片发给我，我立刻为您核实并尽快给出妥善解决方案。' },
-  ];
-  // Personal quick replies come first (priority on same title); team shared quick replies follow with a read-only badge.
-  const aiSharedQuick = () => (Array.isArray(window.WA_SITE?.shared?.quickReplies) ? window.WA_SITE.shared.quickReplies : [])
-    .filter(q => q && typeof q === 'object' && q.id && q.zh)
-    .map(q => ({ ...q, shared: true }));
-  const aiVisibleQuick = () => {
-    const personal = Array.isArray(data.quickReplies) ? data.quickReplies : [];
-    return [...personal, ...aiSharedQuick()];
-  };
-  let aiSlashActive = 0, aiSlashDismissed = false;
-  function aiSlashClose() {
-    $('#ai-slash-menu')?.remove();
-    aiSlashActive = 0;
-  }
-  function aiSlashUpdate() {
-    const box = $('#composer-text'), composer = box?.closest('.composer');
-    if (!box || !composer || ui.view !== 'inbox') return aiSlashClose();
-    const val = box.value;
-    if (!val.startsWith('/') || val.includes('\n')) {
-      aiSlashDismissed = false;
-      return aiSlashClose();
-    }
-    if (aiSlashDismissed) return aiSlashClose();
-    const before = window.WA_SITE?.shared?.version ?? -1;
-    window.WA_SITE?.refreshShared?.(false)?.then(() => {
-      if ((window.WA_SITE?.shared?.version ?? -1) !== before && $('#ai-slash-menu')) aiSlashUpdate();
-    });
-    const q = val.slice(1).trim().toLowerCase();
-    const list = aiVisibleQuick().filter(item => !q || `${item.title} ${item.scope || ''} ${item.zh || ''}`.toLowerCase().includes(q)).slice(0, 8);
-    aiSlashActive = Math.min(aiSlashActive, Math.max(0, list.length - 1));
-    let menu = $('#ai-slash-menu');
-    if (!menu) {
-      menu = document.createElement('div');
-      menu.id = 'ai-slash-menu';
-      menu.className = 'ai-slash-menu';
-      menu.setAttribute('role', 'listbox');
-      menu.setAttribute('aria-label', '快捷回复列表');
-      composer.append(menu);
-    }
-    if (list.length) {
-      menu.innerHTML = `<div class="ai-slash-head"><span>快捷回复（↑↓ 选择，Enter 插入，Esc 关闭）</span><button type="button" class="link" data-action="quickAll">管理</button></div>`
-        + list.map((item, idx) => `<button type="button" class="ai-slash-item${idx === aiSlashActive ? ' active' : ''}" role="option" aria-selected="${idx === aiSlashActive}" data-ai-slash-pick="${esc(item.id)}"><strong>${esc(item.title)}${item.shared ? '<span class="fid-shared-badge">团队</span>' : ''}${item.scope ? `<small>${esc(item.scope)}</small>` : ''}</strong><span>${esc(item.zh)}</span></button>`).join('');
-    } else {
-      const hasAny = aiVisibleQuick().length > 0;
-      menu.innerHTML = `<div class="ai-slash-empty">${hasAny ? `没有匹配「${esc(q)}」的快捷回复` : '还没有快捷回复模板'}<div class="ai-slash-empty-actions">${fidButton('新增快捷回复', 'aiQuickAdd', 'Plus', 'slim blue')}${hasAny ? '' : fidButton('导入常用外贸模板', 'aiQuickImportStarter', 'Sparkles', 'slim')}</div></div>`;
-      paintIcons(menu);
-    }
-  }
-  function aiQuickCardHTML(item) {
-    const ops = item.shared
-      ? `<button type="button" class="fid-btn slim" data-action="aiQuickCopy" data-id="${esc(item.id)}" title="复制为个人话术以便微调">${icon('Copy')}复制为个人</button>`
-      : `${fidIcon('编辑快捷回复', 'aiQuickEdit', 'SquarePen', item.id)}${fidIcon('删除快捷回复', 'aiQuickDelete', 'Trash2', item.id, 'fid-danger')}`;
-    return `<div class="quick-card-row"><button type="button" class="quick-card" data-action="quick" data-id="${esc(item.id)}"><strong>${esc(item.title)}${item.shared ? '<span class="fid-shared-badge">团队</span>' : ''}<small>${esc(item.scope || '常用')}</small></strong><p>${esc(item.zh)}</p></button><div class="quick-card-ops">${ops}</div></div>`;
-  }
-  function aiQuickDialog(query = '') {
-    const q = query.trim().toLowerCase();
-    const all = aiVisibleQuick();
-    const list = all.filter(item => !q || `${item.title} ${item.scope || ''} ${item.zh || ''}`.toLowerCase().includes(q));
-    const cards = list.map(aiQuickCardHTML).join('');
-    const emptyBox = `<div class="quick-empty"><p>${all.length ? '没有匹配的快捷回复。' : '还没有快捷回复。点击下方新增，或一键导入 6 条常用外贸模板（之后可自由修改）。'}</p>${all.length ? '' : fidButton('一键导入 6 条常用外贸模板', 'aiQuickImportStarter', 'Sparkles', 'blue')}</div>`;
-    fidDialog('快捷回复', `<div class="modal-body quick-modal">
-      <div class="quick-toolbar">
-        <input type="search" class="fid-input" id="ai-quick-search" placeholder="搜索标题、分类或话术…" value="${esc(query)}">
-        ${fidButton('新增', 'aiQuickAdd', 'Plus', 'blue')}
-        ${(data.quickReplies || []).length ? '' : fidButton('导入常用模板', 'aiQuickImportStarter', 'Sparkles')}
-      </div>
-      <p class="fid-field-help">点击任意一条即可填入消息框并自动译为客户语言；团队公共话术可直接使用或一键复制为个人话术微调。</p>
-      <div class="quick-list" id="ai-quick-list">${cards || emptyBox}</div>
-    </div>`, fidButton('关 闭', 'close'), true);
-    $('#ai-quick-search')?.focus();
-  }
-  function aiQuickEdit(id = '') {
-    const item = (data.quickReplies || []).find(q => q.id === id);
-    fidForm(item ? '编辑快捷回复' : '新增快捷回复', 'ai-quick', `<input type="hidden" name="id" value="${esc(item?.id || '')}">
-      ${fidFormRow('标题', `<input class="fid-input" style="width:100%" name="title" required maxlength="30" placeholder="例如：确认规格与数量" value="${esc(item?.title || '')}">`, '', true)}
-      ${fidFormRow('分类', `<input class="fid-input" style="width:100%" name="scope" maxlength="16" placeholder="例如：开场 / 报价 / 跟进 / 售后" value="${esc(item?.scope || '常用')}">`)}
-      ${fidFormRow('话术内容', `<textarea class="fid-input" style="width:100%" name="zh" rows="4" required maxlength="600" placeholder="输入中文或原文话术，插入时会自动按客户语言翻译">${esc(item?.zh || '')}</textarea>`, '', true)}`, '保 存');
-  }
-  fidForms['ai-quick-form'] = (f, v) => {
-    const id = v('id'), title = v('title'), scope = v('scope') || '常用', zh = v('zh');
-    if (!title || !zh) return error('请填写标题和话术内容。');
-    data.quickReplies ||= [];
-    const existing = id ? data.quickReplies.find(q => q.id === id) : null;
-    if (existing) Object.assign(existing, { title: title.slice(0, 30), scope: scope.slice(0, 16), zh: zh.slice(0, 600) });
-    else data.quickReplies.unshift({ id: nextId('qr'), title: title.slice(0, 30), scope: scope.slice(0, 16), zh: zh.slice(0, 600), owner: ui.persona });
-    persist();
-    close();
-    aiQuickDialog();
-    toast(existing ? '快捷回复已更新。' : '快捷回复已添加。');
-  };
-  Object.assign(fidActions, {
-    quickAll: () => {
-      aiSlashClose();
-      aiQuickDialog();
-      const before = window.WA_SITE?.shared?.version ?? -1;
-      window.WA_SITE?.refreshShared?.(true)?.then(() => {
-        if ((window.WA_SITE?.shared?.version ?? -1) === before) return;
-        if (!$('#dialog')?.open || !$('#ai-quick-list')) return;
-        aiQuickDialog($('#ai-quick-search')?.value || '');
-      });
-    },
-    aiQuickAdd: () => { aiSlashClose(); aiQuickEdit(''); },
-    aiQuickEdit: id => aiQuickEdit(id),
-    aiQuickCopy: id => {
-      const src = aiSharedQuick().find(q => q.id === id);
-      if (!src) return;
-      data.quickReplies ||= [];
-      const copy = { id: nextId('qr'), title: String(src.title || '').slice(0, 30), scope: String(src.scope || '常用').slice(0, 16), zh: String(src.zh || '').slice(0, 600), owner: ui.persona };
-      data.quickReplies.unshift(copy);
-      persist();
-      aiQuickEdit(copy.id);
-      toast('已复制为个人话术，可自由修改口吻。');
-    },
-    aiQuickDelete: id => {
-      data.quickReplies = (data.quickReplies || []).filter(q => q.id !== id);
-      persist();
-      aiQuickDialog($('#ai-quick-search')?.value || '');
-      toast('已删除快捷回复。');
-    },
-    aiQuickImportStarter: () => {
-      data.quickReplies ||= [];
-      const titles = new Set(data.quickReplies.map(q => q.title));
-      let added = 0;
-      for (const tpl of AI_STARTER_QUICK) {
-        if (titles.has(tpl.title)) continue;
-        data.quickReplies.push({ id: nextId('qr'), ...tpl, owner: ui.persona });
-        added += 1;
-      }
-      persist();
-      aiSlashClose();
-      if ($('#dialog')?.open) aiQuickDialog($('#ai-quick-search')?.value || '');
-      else aiSlashUpdate();
-      toast(added ? `已导入 ${added} 条常用外贸模板，输入 / 即可快速使用。` : '常用模板已在列表中。');
-    },
-  });
-
   document.addEventListener('input', event => {
-    if (event.target.id === 'composer-text') { aiResizeComposer(event.target); aiSlashUpdate(); }
-    if (event.target.id === 'ai-quick-search') {
-      const q = event.target.value.trim().toLowerCase();
-      const list = aiVisibleQuick().filter(item => !q || `${item.title} ${item.scope || ''} ${item.zh || ''}`.toLowerCase().includes(q));
-      const host = $('#ai-quick-list');
-      if (host) {
-        host.innerHTML = list.map(aiQuickCardHTML).join('') || '<div class="quick-empty"><p>没有匹配的快捷回复。</p></div>';
-        paintIcons(host);
-      }
-    }
+    if (event.target.id === 'composer-text') aiResizeComposer(event.target);
   });
-  document.addEventListener('keydown', event => {
-    const menu = $('#ai-slash-menu');
-    if (!menu || event.target.id !== 'composer-text') return;
-    const items = [...menu.querySelectorAll('[data-ai-slash-pick]')];
-    if (event.key === 'Escape') {
-      event.preventDefault();
-      event.stopPropagation();
-      event.stopImmediatePropagation();
-      aiSlashDismissed = true;
-      return aiSlashClose();
-    }
-    if (!items.length) return;
-    if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
-      event.preventDefault();
-      event.stopPropagation();
-      event.stopImmediatePropagation();
-      aiSlashActive = (aiSlashActive + (event.key === 'ArrowDown' ? 1 : items.length - 1)) % items.length;
-      items.forEach((el, idx) => { el.classList.toggle('active', idx === aiSlashActive); el.setAttribute('aria-selected', String(idx === aiSlashActive)); });
-      items[aiSlashActive]?.scrollIntoView({ block: 'nearest' });
-    } else if (!event.ctrlKey && !event.altKey && !event.metaKey && ((event.key === 'Enter' && !event.shiftKey && !event.isComposing) || event.key === 'Tab')) {
-      event.preventDefault();
-      event.stopPropagation();
-      event.stopImmediatePropagation();
-      const id = items[aiSlashActive]?.dataset.aiSlashPick;
-      aiSlashClose();
-      if (id) fillQuick(id);
-    }
-  }, true);
 
   document.addEventListener('input', event => {
     if (event.target.id === 'ai-ghost-edit-text') {
@@ -1767,13 +1538,6 @@
         input.value = chip.dataset.aiRewriteChip;
         input.focus();
       }
-    }
-    const pick = event.target.closest?.('[data-ai-slash-pick]');
-    if (pick) {
-      aiSlashClose();
-      fillQuick(pick.dataset.aiSlashPick);
-    } else if ($('#ai-slash-menu') && !event.target.closest?.('#ai-slash-menu, #composer-text')) {
-      aiSlashClose();
     }
     if (event.target.closest?.('[data-ai-shortcut-default]')) aiShortcutShow(AI_SHORTCUT_DEFAULT);
     if (event.target.id === 'ai-shortcut-key') aiShortcutRecord(true);

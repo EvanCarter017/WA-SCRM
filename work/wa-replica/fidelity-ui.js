@@ -563,10 +563,6 @@
     const blockBtn = t(c?.blocked ? '取消拉黑联系人' : '拉黑联系人','openwaToggleBlock','Ban',true,c?.blocked?'is-danger-active':'');
     return `<aside class="tool-rail" aria-label="会话工具">${t('会话筛选','fidChatFilters','Bot')}${t('查看客户资料','profile','ContactRound',true)}${t('安排客户跟进','followup','ListOrdered',true)}${t('客户标签','assignTags','Tags',true)}${t('查看客户备注','profileNote','StickyNote',true)}${starBtn}${blockBtn}<span class="tool-separator"></span>${t('刷新视图','refreshUI','RefreshCw')}</aside>`;
   };
-  const fidOldFillQuick=fillQuick;
-  fillQuick = function(id) {
-    fid.waTab='chat';fid.chatOpen=true;ui.mobileChat=true;if(ui.view==='inbox')render();fidOldFillQuick(id);
-  };
 
   function fidOrgHead(title,desc,action,button,glyph) {
     return `<header class="fid-org-header"><div><h1>${icon(glyph)}${title}</h1><p>${desc}</p></div>${fidButton(button,action,'Plus','gradient')}</header>`;

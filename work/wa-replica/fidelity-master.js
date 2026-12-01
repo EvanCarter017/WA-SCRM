@@ -934,15 +934,6 @@
       <p class="fid-master-problem" role="alert" hidden></p>`,
       '<button type="button" class="fid-btn" data-master="close">取消</button><button type="button" class="fid-btn blue" data-master="sharedPriceCommit">确认发布</button>');
   }
-  function sharedQuickForm(id = '', problem = '') {
-    const item = state.shared.quickReplies.find(q => q.id === id);
-    showDialog(item ? '编辑公共快捷话术' : '新增公共快捷话术', `<form id="master-shared-qr" class="fid-master-form" data-id="${esc(id)}" novalidate>
-      <label class="field">标题<input name="title" required maxlength="30" value="${esc(item?.title || '')}" placeholder="例如：确认规格与数量"></label>
-      <label class="field">分类<input name="scope" maxlength="16" value="${esc(item?.scope || '常用')}" placeholder="例如：开场 / 报价 / 跟进 / 售后"></label>
-      <label class="field">话术内容<textarea name="zh" rows="4" required maxlength="600" placeholder="全团共享话术内容，员工可直接使用或复制为个人话术微调">${esc(item?.zh || '')}</textarea></label>
-      <p class="fid-master-problem" role="alert" ${problem ? '' : 'hidden'}>${esc(problem)}</p>
-    </form>`, '<button type="button" class="fid-btn" data-master="close">取消</button><button type="submit" form="master-shared-qr" class="fid-btn blue">保存并同步</button>');
-  }
   function sharedGroupForm(id = '', problem = '') {
     const g = state.shared.tagGroups.find(x => x.id === id);
     showDialog(g ? '编辑标准标签组' : '新增标准标签组', `<form id="master-shared-group" class="fid-master-form" data-id="${esc(id)}" novalidate>
@@ -986,7 +977,7 @@
       '<button type="button" class="fid-btn" data-master="close">关闭</button>');
   }
   function sharedHTML() {
-    const pl = state.shared.priceList, qrs = state.shared.quickReplies, groups = state.shared.tagGroups, personas = state.shared.personas;
+    const pl = state.shared.priceList, groups = state.shared.tagGroups, personas = state.shared.personas;
     const plCount = Array.isArray(pl?.rows) ? pl.rows.length : 0;
     const hasSubsitePrice = state.sites.some(s => s.priceListSummary && s.priceListSummary.rows > 0);
     const hasSubsitePersonas = state.sites.some(s => s.personasSummary && s.personasSummary.count > 0);
@@ -1006,21 +997,13 @@
     const personaRows = personas.map(p => `<tr><td><strong>${esc(p.name)}</strong></td><td><span class="fid-ai-persona-text">${esc(String(p.text || '').replace(/\s+/g, ' ').slice(0, 140))}</span></td><td>${p.id === state.shared.defaultPersona ? '<span class="lc-pill ok">默认</span>' : `<button type="button" class="fid-btn slim" data-master="sharedPersonaDefault" data-id="${esc(p.id)}">设为默认</button>`}</td><td><button type="button" class="link" data-master="sharedPersonaEdit" data-id="${esc(p.id)}">编辑</button> <button type="button" class="link danger" data-master="sharedPersonaDelete" data-id="${esc(p.id)}">删除</button></td></tr>`).join('');
     const personaSection = `<section class="fid-master-card">
       <div class="fid-master-card-head">
-        <div><h2>${icon('Sparkles')}全站通用 AI 人设</h2><p>存储在主站，全站所有子站「AI 改写」默认自动生效；各子站可在「AI 能力」中添加个人人设进行覆盖。</p></div>
+        <div><h2>${icon('Sparkles')}全站通用 AI 人设</h2><p>存储在主站，全站所有子站「AI 改写」默认自动生效；也可由技术运维在「Tech Ops」中统一维护。</p></div>
         <div class="fid-master-card-ops">
           <button type="button" class="fid-btn blue slim" data-master="sharedPersonaAdd">${icon('Plus')}新增通用人设</button>
           ${hasSubsitePersonas ? `<button type="button" class="fid-btn tint slim" data-master="sharedPersonaImport">${icon('Copy')}从现有子站导入</button>` : ''}
         </div>
       </div>
       ${personas.length ? `<div class="fid-table-scroll"><table class="fid-table"><thead><tr><th>名称</th><th>人设内容</th><th>默认</th><th>操作</th></tr></thead><tbody>${personaRows}</tbody></table></div>` : '<p class="fid-master-quiet">尚未发布全站通用 AI 人设。</p>'}
-    </section>`;
-    const qrRows = qrs.map(q => `<tr><td><strong>${esc(q.title)}</strong></td><td>${esc(q.scope || '常用')}</td><td>${esc(q.zh)}</td><td><button type="button" class="link" data-master="sharedQrEdit" data-id="${esc(q.id)}">编辑</button> <button type="button" class="link danger" data-master="sharedQrDelete" data-id="${esc(q.id)}">删除</button></td></tr>`).join('');
-    const qrSection = `<section class="fid-master-card">
-      <div class="fid-master-card-head">
-        <div><h2>${icon('MessagesSquare')}公共快捷话术库</h2><p>员工输入 <code>/</code> 或打开快捷回复即可直接调用，也可一键复制为个人话术微调。</p></div>
-        <button type="button" class="fid-btn blue slim" data-master="sharedQrAdd">${icon('Plus')}新增公共话术</button>
-      </div>
-      ${qrs.length ? `<div class="fid-table-scroll"><table class="fid-table"><thead><tr><th>标题</th><th>分类</th><th>内容</th><th>操作</th></tr></thead><tbody>${qrRows}</tbody></table></div>` : '<p class="fid-master-quiet">暂无公共快捷话术。</p>'}
     </section>`;
     const groupCards = groups.map(g => `<div class="fid-master-tag-group">
       <div class="fid-master-tag-head"><strong>${esc(g.name)}</strong><small>ID: ${esc(g.id)}</small><div><button type="button" class="link" data-master="sharedTagAdd" data-id="${esc(g.id)}">+ 添加标签</button> <button type="button" class="link" data-master="sharedGroupEdit" data-id="${esc(g.id)}">改名</button> <button type="button" class="link danger" data-master="sharedGroupDelete" data-id="${esc(g.id)}">删除分组</button></div></div>
@@ -1033,7 +1016,7 @@
       </div>
       ${groupCards || '<p class="fid-master-quiet">暂无团队标准标签组。</p>'}
     </section>`;
-    return `<div class="fid-master-shared">${priceSection}${personaSection}${qrSection}${tagSection}</div>`;
+    return `<div class="fid-master-shared">${priceSection}${personaSection}${tagSection}</div>`;
   }
 
   // ---- supervisor materials library tab (public zone + all employee folders) ----
@@ -1540,7 +1523,7 @@
     const pageMeta = {
       overview: ['今日作战总览', '实时汇总全团号码健康度、客户增长、SLA 超时未回、逾期待办与网页发送占比。'],
       directory: ['全团客户检索与撞单雷达', '一框跨全员检索客户、手机号、订单号与标签，自动识别多人重复跟进的撞单客户。'],
-      shared: ['团队公共资产', '维护全站通用价格表、AI 人设、公共快捷话术与统一标准标签组，所有员工子站实时只读同步。'],
+      shared: ['团队公共资产', '维护全站通用价格表、AI 人设与统一标准标签组，所有员工子站实时只读同步。'],
       materials: ['素材管理', '统一管理公共素材区与各员工文件夹；所有成员均可全局查看、预览并在聊天中一键发送。'],
       admin: ['账号与系统运维', '管理员工独立工作区生命周期、主管与管理员权限，以及 OpenWA 网关补丁与上游版本监控。'],
     };
@@ -1827,12 +1810,6 @@
       const defaultId = next.some(p => p.id === state.shared.defaultPersona) ? state.shared.defaultPersona : (next[0]?.id || '');
       await saveShared({ sharedPersonas: { list: next, defaultId } }, '全站通用人设已删除。');
     },
-    sharedQrAdd: () => sharedQuickForm(''),
-    sharedQrEdit: id => sharedQuickForm(id),
-    sharedQrDelete: async id => {
-      const next = state.shared.quickReplies.filter(q => q.id !== id);
-      await saveShared({ sharedQuickReplies: next }, '公共快捷话术已删除。');
-    },
     sharedGroupAdd: () => sharedGroupForm(''),
     sharedGroupEdit: id => sharedGroupForm(id),
     sharedGroupDelete: async id => {
@@ -1917,15 +1894,6 @@
         }
         const defaultId = next.some(p => p.id === state.shared.defaultPersona) ? state.shared.defaultPersona : (next[0]?.id || '');
         return saveShared({ sharedPersonas: { list: next, defaultId } }, '全站通用人设已同步全站。', { inDialog: true });
-      }
-      if (form.id === 'master-shared-qr') {
-        const id = form.dataset.id, title = form.elements.title.value.trim(), scope = form.elements.scope.value.trim() || '常用', zh = form.elements.zh.value.trim();
-        if (!title || !zh) return setDialogProblem('请填写标题和话术内容。');
-        const next = state.shared.quickReplies.slice();
-        const idx = id ? next.findIndex(q => q.id === id) : -1;
-        if (idx >= 0) next[idx] = { ...next[idx], title: title.slice(0, 30), scope: scope.slice(0, 16), zh: zh.slice(0, 600) };
-        else next.unshift({ id: nextPubId('qr_'), title: title.slice(0, 30), scope: scope.slice(0, 16), zh: zh.slice(0, 600) });
-        return saveShared({ sharedQuickReplies: next }, '公共快捷话术已同步全站。', { inDialog: true });
       }
       if (form.id === 'master-shared-group') {
         const id = form.dataset.id, name = form.elements.name.value.trim();

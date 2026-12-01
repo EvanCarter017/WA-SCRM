@@ -487,13 +487,13 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
   function conversationMessages(c) {
     return data.messages[c.id]||(c.preview==='新建客户档案'?[]:[{id:'seed'+c.id,side:'in',text:c.preview,translated:c.translation,time:c.last}]);
   }
-  function messagesHTML(c,{list=conversationMessages(c),showTranslation=ui.receiveTranslation,emptyHint='输入消息，或选择快捷回复开始。'}={}) {
+  function messagesHTML(c,{list=conversationMessages(c),showTranslation=ui.receiveTranslation,emptyHint='输入消息开始对话。'}={}) {
     if(!list.length)return empty('还没有会话消息',emptyHint);
     let lastDay='',prevSide='',prevLegacy='';return list.map(m=>{const day=openwaDayLabel(m),separator=day!==lastDay?'<div class="day-separator">'+day+'</div>':'';lastDay=day;if(m.type==='handoff'&&typeof openwaHandoffDividerHTML==='function'){prevSide='';prevLegacy='';return separator+openwaHandoffDividerHTML(m);}const leg=m.legacyAccount||'',cont=!separator&&prevSide===m.side&&prevLegacy===leg;prevSide=m.side;prevLegacy=leg;const meta='<span class="message-meta">'+(typeof openwaMessageMetaPrefix==='function'?openwaMessageMetaPrefix(m):'')+esc(openwaTimeLabel(m))+(m.side==='out'?openwaMessageMark(m):'')+'</span>',caption=openwaCaption(c,m),shown=m.translated&&showTranslation;const pm=typeof priceMatchSideHTML==='function'?priceMatchSideHTML(c,m):'';return separator+'<div class="message-row '+(m.side==='out'?'out':'')+(cont?' is-group-cont':' is-group-first')+(m.revoked?' is-revoked':'')+(pm?' has-price-match':'')+(typeof openwaMsgRowClass==='function'?openwaMsgRowClass(c,m):'')+'" data-msg-id="'+esc(m.id||'')+'"'+(m.wa?' data-wa-id="'+esc(m.wa)+'"':'')+'>'+(typeof openwaMsgCheckHTML==='function'?openwaMsgCheckHTML(c,m):'')+openwaMessageAvatarHTML(c,m)+'<div class="message-col"><div class="message-bubble">'+openwaMediaHTML(c,m)+(caption?'<div class="message-text">'+esc(caption)+(shown?'':meta)+'</div>':'')+(m.attachment?'<div class="attachment">'+icon('File')+esc(m.attachment)+'</div>':'')+(shown?'<div class="message-translation"><span class="translation-label">'+icon('Languages')+'译文</span><div>'+esc(m.translated)+meta+'</div></div>':'')+(caption||shown?'':meta)+(shown?'':(typeof aiTranslationPendingHTML==='function'?aiTranslationPendingHTML(c,m):''))+'</div>'+openwaReactionsHTML(m)+'</div>'+pm+'</div>'}).join('');
   }
   function composerHTML(c) {
     const d=draft(c),online=account(c.account)?.state==='online',enabled=online&&(d.text.trim()||ui.attachment);
-    return '<div class="composer"><div id="ai-lang-mismatch">'+aiLanguageMismatchHTML(c)+'</div><div id="translation-preview">'+previewHTML(c)+'</div><div class="composer-tools">'+aiLanguagePicker(c)+aiGuardHTML(c)+'<span class="composer-tools-sep" aria-hidden="true"></span>'+priceQuoteButton()+aiRewriteButton()+materialsPickerButton()+'<button type="button" class="composer-chip" data-action="assignTags" data-id="'+esc(c.id)+'" aria-label="设置标签" title="设置标签 / 选择列表">'+icon('Tags')+'<span>设置标签</span></button><button type="button" class="composer-chip" data-action="profile" data-id="'+esc(c.id)+'" aria-label="客户 360° 档案" title="查看客户 360° 档案">'+icon('ContactRound')+'<span>360° 档案</span></button><span class="language-hint" data-state="'+esc(aiDraftBadge(c))+'"'+(aiDraftBadge(c)?'':' hidden')+'>'+esc(aiDraftBadge(c))+'</span><span class="composer-keys" title="'+esc(aiEnterHint(c))+'">'+esc(aiKeysShort(c))+'</span></div><div class="composer-input">'+openwaAttachButton()+'<textarea id="composer-text" rows="1" aria-label="消息内容" placeholder="输入消息，或输入 / 调出快捷回复…">'+esc(d.text)+'</textarea>'+openwaEmojiButton()+'<button class="send-button" data-action="send" aria-label="发送消息"'+(!enabled?' disabled':'')+'>'+icon('Send')+'</button></div></div>';
+    return '<div class="composer"><div id="ai-lang-mismatch">'+aiLanguageMismatchHTML(c)+'</div><div id="translation-preview">'+previewHTML(c)+'</div><div class="composer-tools">'+aiLanguagePicker(c)+aiGuardHTML(c)+'<span class="composer-tools-sep" aria-hidden="true"></span>'+priceQuoteButton()+aiRewriteButton()+materialsPickerButton()+'<button type="button" class="composer-chip" data-action="assignTags" data-id="'+esc(c.id)+'" aria-label="设置标签" title="设置标签 / 选择列表">'+icon('Tags')+'<span>设置标签</span></button><button type="button" class="composer-chip" data-action="profile" data-id="'+esc(c.id)+'" aria-label="客户 360° 档案" title="查看客户 360° 档案">'+icon('ContactRound')+'<span>360° 档案</span></button><span class="language-hint" data-state="'+esc(aiDraftBadge(c))+'"'+(aiDraftBadge(c)?'':' hidden')+'>'+esc(aiDraftBadge(c))+'</span><span class="composer-keys" title="'+esc(aiEnterHint(c))+'">'+esc(aiKeysShort(c))+'</span></div><div class="composer-input">'+openwaAttachButton()+'<textarea id="composer-text" rows="1" aria-label="消息内容" placeholder="输入消息…">'+esc(d.text)+'</textarea>'+openwaEmojiButton()+'<button class="send-button" data-action="send" aria-label="发送消息"'+(!enabled?' disabled':'')+'>'+icon('Send')+'</button></div></div>';
   }
   function previewHTML(c){const d=draft(c);if(!d.translated&&!ui.attachment)return '';return (d.translated?'<div class="translation-preview"><small>发送前预览 · '+esc(aiCustomerLanguage(c))+'译文</small>'+esc(d.translated)+'</div>':'')+(ui.attachment?'<div class="translation-preview"><small>附件</small>'+esc(ui.attachment)+' <button class="link" data-action="removeAttachment">移除</button></div>':'')}
   function localTime(c){const tz=c?.timezone||window.WA_TZ?.zone?.()||'';try{return tz?new Intl.DateTimeFormat('zh-CN',{hour:'2-digit',minute:'2-digit',hour12:false,timeZone:tz}).format(new Date()):lcFormatClock()}catch(e){return lcFormatClock()}}
@@ -553,8 +553,6 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
   function openMemberAccounts(id){if(!manager())return;const m=member(id);formModal('为 '+m.name+' 分配账号','member-accounts-form','<input type="hidden" name="member" value="'+id+'"><p class="modal-description">选择后将改变账号负责人；客户归属本轮保持独立，客户转交需单独处理。</p><div class="choice-list">'+data.accounts.map(a=>'<label class="choice-option" style="width:100%;justify-content:space-between"><span><input type="checkbox" name="accounts" value="'+a.id+'"'+(a.owner===id?' checked':'')+'> '+esc(a.name)+'</span><small>当前：'+esc(member(a.owner)?.name||'未分配')+'</small></label>').join('')+'</div><p class="transfer-note">取消此成员已分配的账号会将它改为未分配。账号转交时的历史访问范围仍待确认。</p>','保存分配')}
   function openTransfer(ids){if(!manager())return;const list=ids.map(customer).filter(Boolean);if(!list.length)return toast('请先选择客户。');formModal('转交客户','transfer-form','<input name="ids" type="hidden" value="'+list.map(c=>c.id).join(',')+'"><p class="modal-description">把 '+list.map(c=>esc(c.name)).join('、')+' 转给新的负责人。只改变客户与未完成跟进的负责人，不移动账号。</p><label class="field">接收成员<select name="owner">'+data.members.filter(m=>m.role==='agent').map(m=>option(m.id,m.name+(m.id===list[0].owner?'（当前负责人）':''),'')).join('')+'</select></label><label class="field" style="margin-top:18px">交接说明<textarea name="reason" placeholder="写明客户现状与下一步事项"></textarea></label><p class="transfer-note">转交后的消息访问、历史档案、个人标签和账号授权之间的关系，需要进一步确定。</p>','确认转交')}
   function openDuplicate(id){const c=customer(id);modal('跨账号接触记录','<div class="modal-body"><p class="modal-description">'+esc(c.name)+' 在多个账号下有接触记录。这里只做提示，不会自动合并、抢单或改归属。</p>'+c.contactRefs.map(r=>{const mine=manager()||r.owner===ui.persona;return '<div class="duplicate-item">'+icon(mine?'MessageCircle':'LockKeyhole')+'<div><strong>'+esc(mine?account(r.account)?.name:'其他成员负责的账号')+'</strong><small>'+esc(mine?member(r.owner)?.name:'当前视角不展示对方客户资料')+'</small></div></div>'}).join('')+'<p class="review-hint">同一位客户由谁跟进，请在团队内约定。</p></div>','<button class="button primary" data-action="close">知道了</button>')}
-  function openQuick(){modal('快捷回复','<div class="modal-body"><p class="modal-description">选择一条填入输入框，可修改后再发送。</p><div class="quick-list">'+data.quickReplies.filter(q=>!q.owner||q.owner===ui.persona||manager()).map(q=>'<button class="quick-card" data-action="quick" data-id="'+q.id+'"><strong>'+esc(q.title)+'<small>'+esc(q.scope)+'</small></strong><p>'+esc(q.zh)+'</p></button>').join('')+'</div></div>','',{eyebrow:'QUICK REPLIES'})}
-  function fillQuick(id){const q=data.quickReplies.find(q=>q.id===id),c=selectedCustomer();if(!q||!c)return;ui.drafts[c.id]={text:q.zh,translated:c.language==='西班牙语'?q.es:q.en,source:q.zh};persist();if($('#dialog').open)close();if(ui.view!=='inbox')navigate('inbox');else{const box=$('.chat-pane');box.outerHTML=chatHTML(c);paintIcons();scrollMessages()}$('#composer-text')?.focus()}
   function send() {}
   function refreshInboxProfiles(c) {
     const profile=$('#dialog .customer-profile');if($('#dialog').open&&profile){profile.outerHTML=profileHTML(c,true);paintIcons($('#dialog'));if($('#conversation-list')){$('#conversation-list').innerHTML=conversationRows();paintIcons($('#conversation-list'))}return}render();
@@ -570,7 +568,7 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
   function viewIcon(id){return {inbox:'MessagesSquare',accounts:'PanelsTopLeft',customers:'ContactRound',tags:'Tags',followups:'ClipboardList',team:'UsersRound',scope:'SlidersHorizontal'}[id]||'FileText'}
   function menuLink(id,label,child=false){return '<a class="nav-item '+(ui.view===id?'active':'')+'" href="#'+id+'" data-nav="'+id+'" aria-label="'+views[id]+'" title="'+views[id]+'"'+(ui.view===id?' aria-current="page"':'')+'>'+icon(viewIcon(id))+'<span class="nav-label">'+label+'</span>'+(id==='inbox'&&unreadCount()?'<span class="nav-count">'+unreadCount()+'</span>':'')+'</a>'}
   function menuHTML(){const open=ui.customerNavOpen;return '<div class="nav-caption">工作空间</div>'+menuLink('inbox','聚合会话')+menuLink('accounts','WhatsApp账号')+'<div class="nav-caption">客户运营</div><button class="nav-group-button '+(['customers','tags','followups'].includes(ui.view)?'group-active':'')+'" data-action="toggleCustomerNav" aria-expanded="'+open+'">'+icon('ContactRound')+'<span class="nav-label">客户管理</span>'+icon(open?'ChevronUp':'ChevronDown')+'</button><div class="submenu"'+(!open?' hidden':'')+'>'+menuLink('customers','客户列表',true)+menuLink('tags','标签管理',true)+menuLink('followups','跟进管理',true)+'</div>'+(manager()?'<div class="nav-caption">团队协作</div>'+menuLink('team','团队与权限'):'')+'<div class="nav-caption">内部使用</div>'}
-  function toolsRailHTML(c){const id=c?.id||'';return '<aside class="tool-rail" aria-label="会话工具"><button class="icon-button" data-action="profile" data-id="'+id+'" aria-label="查看客户资料"'+(!c?' disabled':'')+'>'+icon('ContactRound')+'</button><button class="icon-button" data-action="quickAll" aria-label="选择快捷回复"'+(!c?' disabled':'')+'>'+icon('MessageSquareText')+'</button><button class="icon-button" data-action="followup" data-id="'+id+'" aria-label="安排客户跟进"'+(!c?' disabled':'')+'>'+icon('CalendarPlus')+'</button><button class="icon-button" data-action="profileNote" data-id="'+id+'" aria-label="查看客户备注"'+(!c?' disabled':'')+'>'+icon('NotebookPen')+'</button><span class="tool-separator"></span><a class="icon-button" href="#accounts" data-nav="accounts" aria-label="管理WhatsApp账号" title="管理WhatsApp账号">'+icon('Settings2')+'</a><button class="icon-button" data-action="refreshUI" aria-label="刷新视图">'+icon('RefreshCw')+'</button></aside>'}
+  function toolsRailHTML(c){const id=c?.id||'';return '<aside class="tool-rail" aria-label="会话工具"><button class="icon-button" data-action="profile" data-id="'+id+'" aria-label="查看客户资料"'+(!c?' disabled':'')+'>'+icon('ContactRound')+'</button><button class="icon-button" data-action="followup" data-id="'+id+'" aria-label="安排客户跟进"'+(!c?' disabled':'')+'>'+icon('CalendarPlus')+'</button><button class="icon-button" data-action="profileNote" data-id="'+id+'" aria-label="查看客户备注"'+(!c?' disabled':'')+'>'+icon('NotebookPen')+'</button><span class="tool-separator"></span><a class="icon-button" href="#accounts" data-nav="accounts" aria-label="管理WhatsApp账号" title="管理WhatsApp账号">'+icon('Settings2')+'</a><button class="icon-button" data-action="refreshUI" aria-label="刷新视图">'+icon('RefreshCw')+'</button></aside>'}
   function filteredAccounts(){const q=ui.accountQuery.trim().toLowerCase();return myAccounts().filter(a=>(ui.accountStatus==='all'||a.state===ui.accountStatus)&&(!q||[a.name,a.number,a.note,member(a.owner)?.name].join(' ').toLowerCase().includes(q)))}
   function visibleTagGroups(){return data.tagGroups.filter(g=>g.scope===ui.tagScope)}
   function filteredTags(){const groups=visibleTagGroups(),q=ui.tagQuery.trim().toLowerCase();return data.tags.filter(t=>groups.some(g=>g.id===t.group)&&(ui.tagGroup==='all'||t.group===ui.tagGroup)&&(!q||t.name.toLowerCase().includes(q)))}
@@ -578,7 +576,7 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
   function paged(list,view){const size=ui.pageSizes[view]||10,max=Math.max(0,Math.ceil(list.length/size)-1);ui.pages[view]=Math.min(max,Math.max(0,ui.pages[view]||0));return list.slice(ui.pages[view]*size,(ui.pages[view]+1)*size)}
   function rowNumber(view,i){return (ui.pages[view]||0)*(ui.pageSizes[view]||10)+i+1}
   function pagerHTML(total,view){const size=ui.pageSizes[view]||10,max=Math.max(1,Math.ceil(total/size)),page=Math.min(max,(ui.pages[view]||0)+1);return '<div class="pagination" id="'+view+'-pager"><span class="total-count">共 '+total+' 条</span><select data-page-size="'+view+'" aria-label="'+views[view]+'每页数量">'+[10,20,50].map(n=>option(String(n),n+'条/页',String(size))).join('')+'</select><button class="icon-button" data-action="turnPage" data-id="-1" data-view="'+view+'" aria-label="'+views[view]+'上一页"'+(page===1?' disabled':'')+'>'+icon('ChevronLeft')+'</button><span class="page-current">'+page+'</span><button class="icon-button" data-action="turnPage" data-id="1" data-view="'+view+'" aria-label="'+views[view]+'下一页"'+(page===max?' disabled':'')+'>'+icon('ChevronRight')+'</button><span class="jump-label">前往</span><input type="number" min="1" max="'+max+'" value="'+page+'" data-page-jump="'+view+'" aria-label="'+views[view]+'页码"><span class="jump-label">页</span></div>'}
-  function openChatTools(id){const sid=esc(id);modal('会话工具','<div class="modal-body"><div class="mobile-tool-menu"><button data-action="profile" data-id="'+sid+'">'+icon('ContactRound')+'客户资料</button><button data-action="quickAll">'+icon('MessageSquareText')+'快捷回复</button><button data-action="followup" data-id="'+sid+'">'+icon('CalendarPlus')+'安排跟进</button><button data-action="profileNote" data-id="'+sid+'">'+icon('NotebookPen')+'客户备注</button><a href="#numbers" data-nav="numbers">'+icon('Smartphone')+'号码管理</a></div></div>')}
+  function openChatTools(id){const sid=esc(id);modal('会话工具','<div class="modal-body"><div class="mobile-tool-menu"><button data-action="profile" data-id="'+sid+'">'+icon('ContactRound')+'客户资料</button><button data-action="followup" data-id="'+sid+'">'+icon('CalendarPlus')+'安排跟进</button><button data-action="profileNote" data-id="'+sid+'">'+icon('NotebookPen')+'客户备注</button><a href="#numbers" data-nav="numbers">'+icon('Smartphone')+'号码管理</a></div></div>')}
   
   document.addEventListener('click',e=>{
     const nav=e.target.closest('[data-nav]');if(nav){if(e.ctrlKey||e.metaKey||e.shiftKey||e.altKey)return;e.preventDefault();if($('#dialog').open)close();if(customerMenu.includes(nav.dataset.nav))ui.customerNavOpen=true;if(operationsMenu.includes(nav.dataset.nav))fid.operationsOpen=true;navigate(nav.dataset.nav);return}
@@ -633,8 +631,6 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
       case 'transfer':openTransfer([id]);break;
       case 'batchTransfer':openTransfer([...ui.selected]);break;
       case 'duplicate':openDuplicate(id);break;
-      case 'quickAll':openQuick();break;
-      case 'quick':fillQuick(id);break;
       case 'send':send();break;
       case 'removeAttachment':ui.attachment=null;persist();updateSendState(selectedCustomer());$('#translation-preview').innerHTML=previewHTML(selectedCustomer());paintIcons();break;
     }
@@ -1247,10 +1243,6 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
     const starBtn = `<button class="icon-button${starCount?' has-dot':''}" data-action="openwaShowStarred" ${fidActionID(c?.id||'')} aria-label="星标消息" title="${starCount ? '星标消息（'+starCount+' 条）' : '星标消息'}" ${!c?'disabled':''}>${icon('Star')}${starCount?`<span class="tool-badge">${starCount>99?'99+':starCount}</span>`:''}</button>`;
     const blockBtn = t(c?.blocked ? '取消拉黑联系人' : '拉黑联系人','openwaToggleBlock','Ban',true,c?.blocked?'is-danger-active':'');
     return `<aside class="tool-rail" aria-label="会话工具">${t('会话筛选','fidChatFilters','Bot')}${t('查看客户资料','profile','ContactRound',true)}${t('安排客户跟进','followup','ListOrdered',true)}${t('客户标签','assignTags','Tags',true)}${t('查看客户备注','profileNote','StickyNote',true)}${starBtn}${blockBtn}<span class="tool-separator"></span>${t('刷新视图','refreshUI','RefreshCw')}</aside>`;
-  };
-  const fidOldFillQuick=fillQuick;
-  fillQuick = function(id) {
-    fid.waTab='chat';fid.chatOpen=true;ui.mobileChat=true;if(ui.view==='inbox')render();fidOldFillQuick(id);
   };
 
   function fidOrgHead(title,desc,action,button,glyph) {
@@ -8416,7 +8408,7 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
   // Every provider call leaves one usage record in data.ai.usage and adds to the totals of its capability.
   const AI_CAPABILITIES = [
     { id: 'translate.inbound', name: '会话消息翻译', description: '把会话里的消息译为所选的译文语言，显示在原文下方。每条消息只翻译一次，译文保存后不再重复翻译；打开会话时补译还没有译文的消息。' },
-    { id: 'translate.outbound', name: '发送前翻译', description: '把你输入的回复和快捷回复译为客户的语言，发送前可预览。' },
+    { id: 'translate.outbound', name: '发送前翻译', description: '把你输入的回复译为客户的语言，发送前可预览。' },
     { id: 'voice.transcribe', name: '语音转文字', description: '打开会话时自动将最新语音转成文字并译为所选的译文语言；历史语音也可点击「转文字」手动转写。' },
     { id: 'reply.rewrite', name: '改写回复', description: '点击消息框上方的「改写」，按你的要求与所选人设在聊天区生成 3 条候选草稿气泡（附译文），可点选、原地手动或 AI 微调后一键发送。' },
   ];
@@ -8817,53 +8809,6 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
     toast(on ? '发送保护已开启。' : '发送保护已关闭，回复按原文直接发送。');
   }
 
-  // Quick replies: the earlier layers fill the draft together with a prepared translation from the stored
-  // quick-reply data. Take it off the draft and ask the integration point for a real translation instead, so
-  // that translating before sending can be switched off and is recorded like every other AI call.
-  const aiOldFillQuick = fillQuick;
-  fillQuick = function(id) {
-    const q = aiVisibleQuick().find(item => item.id === id), c = selectedCustomer();
-    if (!q || !c) return;
-    if (data.quickReplies.some(item => item.id === id)) {
-      aiOldFillQuick(id);
-    } else {
-      ui.drafts[c.id] = { text: q.zh, translated: '', source: q.zh };
-      persist();
-      if ($('#dialog').open) close();
-      fid.waTab = 'chat';
-      fid.chatOpen = true;
-      ui.mobileChat = true;
-      if (ui.view !== 'inbox') navigate('inbox');
-      else if (!$('.chat-pane') || !$('#composer-text')) render();
-      else { const box = $('.chat-pane'); box.outerHTML = chatHTML(c); paintIcons(); scrollMessages(); }
-      $('#composer-text')?.focus();
-    }
-    aiResizeComposer();
-    const filled = c && ui.drafts[c.id];
-    if (!q || !filled || filled.source !== q.zh) return;
-    filled.translated = '';
-    persist();
-    // Without a model service, or for a customer without a chosen language, the original is sent.
-    const targetLang = aiCustomerLanguage(c);
-    if (!aiRuntime.provider || !targetLang) return aiRefreshDraftPreview(c);
-    const request = {};
-    aiDraftPending.set(c.id, request);
-    aiRefreshDraftPreview(c);
-    aiRun('translate.outbound', aiOutboundInput(c, q.zh), { customerId: c.id }).then(result => {
-      if (aiDraftPending.get(c.id) === request) aiDraftPending.delete(c.id);
-      const current = ui.drafts[c.id];
-      if (result.ok && current && current.source === q.zh && current.text === q.zh && aiCustomerLanguage(c) === targetLang) {
-        current.translated = result.text;
-        delete current.rewritten;
-        delete current.meaning;
-        persist();
-      } else if (!result.ok && !result.skipped) {
-        toast('未能取得译文，草稿保持原文。');
-      }
-      aiRefreshDraftPreview(c);
-    });
-  };
-
   // A reply typed into the message box. With the send guard active, Enter does not send a text that is not
   // in the customer's language: it asks for the translation, shows it above the box, and the next Enter sends
   // it. A text the relay returns unchanged already is in the customer's language and is sent as typed.
@@ -9038,7 +8983,6 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
     const id = event.target.id;
     if (id === 'composer-text') {
       if (event.isComposing || event.keyCode === 229) return void (aiLone.spoiled = true);
-      if ($('#ai-slash-menu')) return;
       aiLoneDown(event);
       if (aiShortcutOf(event) !== aiShortcut()) return;
       event.preventDefault();
@@ -9905,190 +9849,9 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
     box.style.overflowY = box.scrollHeight > 140 ? 'auto' : 'hidden';
   }
 
-  // ---- quick replies: CRUD, opt-in starter templates, and inline "/" trigger ----
-  const AI_STARTER_QUICK = [
-    { title: '初次问候', scope: '开场', zh: '您好！感谢联系我们，请问您对哪款产品感兴趣，大约需要多少数量？' },
-    { title: '确认规格与数量', scope: '询盘', zh: '好的，请问您需要的具体型号、规格以及预计采购数量是多少？我马上为您核算报价。' },
-    { title: '确认收货地址算运费', scope: '报价', zh: '方便提供您的收货国家、城市和邮编吗？我一起帮您核算产品报价和最快运费。' },
-    { title: '报价后礼貌跟进', scope: '跟进', zh: '您好，请问之前发给您的报价和产品详情您看过了吗？如有任何疑问或需要调整方案，随时告诉我。' },
-    { title: '发货与单号说明', scope: '履约', zh: '您的订单已经安排处理，发货后我会第一时间把物流单号和照片发给您，请放心。' },
-    { title: '售后安抚处理', scope: '售后', zh: '非常抱歉给您带来不便！请把具体情况和照片发给我，我立刻为您核实并尽快给出妥善解决方案。' },
-  ];
-  // Personal quick replies come first (priority on same title); team shared quick replies follow with a read-only badge.
-  const aiSharedQuick = () => (Array.isArray(window.WA_SITE?.shared?.quickReplies) ? window.WA_SITE.shared.quickReplies : [])
-    .filter(q => q && typeof q === 'object' && q.id && q.zh)
-    .map(q => ({ ...q, shared: true }));
-  const aiVisibleQuick = () => {
-    const personal = Array.isArray(data.quickReplies) ? data.quickReplies : [];
-    return [...personal, ...aiSharedQuick()];
-  };
-  let aiSlashActive = 0, aiSlashDismissed = false;
-  function aiSlashClose() {
-    $('#ai-slash-menu')?.remove();
-    aiSlashActive = 0;
-  }
-  function aiSlashUpdate() {
-    const box = $('#composer-text'), composer = box?.closest('.composer');
-    if (!box || !composer || ui.view !== 'inbox') return aiSlashClose();
-    const val = box.value;
-    if (!val.startsWith('/') || val.includes('\n')) {
-      aiSlashDismissed = false;
-      return aiSlashClose();
-    }
-    if (aiSlashDismissed) return aiSlashClose();
-    const before = window.WA_SITE?.shared?.version ?? -1;
-    window.WA_SITE?.refreshShared?.(false)?.then(() => {
-      if ((window.WA_SITE?.shared?.version ?? -1) !== before && $('#ai-slash-menu')) aiSlashUpdate();
-    });
-    const q = val.slice(1).trim().toLowerCase();
-    const list = aiVisibleQuick().filter(item => !q || `${item.title} ${item.scope || ''} ${item.zh || ''}`.toLowerCase().includes(q)).slice(0, 8);
-    aiSlashActive = Math.min(aiSlashActive, Math.max(0, list.length - 1));
-    let menu = $('#ai-slash-menu');
-    if (!menu) {
-      menu = document.createElement('div');
-      menu.id = 'ai-slash-menu';
-      menu.className = 'ai-slash-menu';
-      menu.setAttribute('role', 'listbox');
-      menu.setAttribute('aria-label', '快捷回复列表');
-      composer.append(menu);
-    }
-    if (list.length) {
-      menu.innerHTML = `<div class="ai-slash-head"><span>快捷回复（↑↓ 选择，Enter 插入，Esc 关闭）</span><button type="button" class="link" data-action="quickAll">管理</button></div>`
-        + list.map((item, idx) => `<button type="button" class="ai-slash-item${idx === aiSlashActive ? ' active' : ''}" role="option" aria-selected="${idx === aiSlashActive}" data-ai-slash-pick="${esc(item.id)}"><strong>${esc(item.title)}${item.shared ? '<span class="fid-shared-badge">团队</span>' : ''}${item.scope ? `<small>${esc(item.scope)}</small>` : ''}</strong><span>${esc(item.zh)}</span></button>`).join('');
-    } else {
-      const hasAny = aiVisibleQuick().length > 0;
-      menu.innerHTML = `<div class="ai-slash-empty">${hasAny ? `没有匹配「${esc(q)}」的快捷回复` : '还没有快捷回复模板'}<div class="ai-slash-empty-actions">${fidButton('新增快捷回复', 'aiQuickAdd', 'Plus', 'slim blue')}${hasAny ? '' : fidButton('导入常用外贸模板', 'aiQuickImportStarter', 'Sparkles', 'slim')}</div></div>`;
-      paintIcons(menu);
-    }
-  }
-  function aiQuickCardHTML(item) {
-    const ops = item.shared
-      ? `<button type="button" class="fid-btn slim" data-action="aiQuickCopy" data-id="${esc(item.id)}" title="复制为个人话术以便微调">${icon('Copy')}复制为个人</button>`
-      : `${fidIcon('编辑快捷回复', 'aiQuickEdit', 'SquarePen', item.id)}${fidIcon('删除快捷回复', 'aiQuickDelete', 'Trash2', item.id, 'fid-danger')}`;
-    return `<div class="quick-card-row"><button type="button" class="quick-card" data-action="quick" data-id="${esc(item.id)}"><strong>${esc(item.title)}${item.shared ? '<span class="fid-shared-badge">团队</span>' : ''}<small>${esc(item.scope || '常用')}</small></strong><p>${esc(item.zh)}</p></button><div class="quick-card-ops">${ops}</div></div>`;
-  }
-  function aiQuickDialog(query = '') {
-    const q = query.trim().toLowerCase();
-    const all = aiVisibleQuick();
-    const list = all.filter(item => !q || `${item.title} ${item.scope || ''} ${item.zh || ''}`.toLowerCase().includes(q));
-    const cards = list.map(aiQuickCardHTML).join('');
-    const emptyBox = `<div class="quick-empty"><p>${all.length ? '没有匹配的快捷回复。' : '还没有快捷回复。点击下方新增，或一键导入 6 条常用外贸模板（之后可自由修改）。'}</p>${all.length ? '' : fidButton('一键导入 6 条常用外贸模板', 'aiQuickImportStarter', 'Sparkles', 'blue')}</div>`;
-    fidDialog('快捷回复', `<div class="modal-body quick-modal">
-      <div class="quick-toolbar">
-        <input type="search" class="fid-input" id="ai-quick-search" placeholder="搜索标题、分类或话术…" value="${esc(query)}">
-        ${fidButton('新增', 'aiQuickAdd', 'Plus', 'blue')}
-        ${(data.quickReplies || []).length ? '' : fidButton('导入常用模板', 'aiQuickImportStarter', 'Sparkles')}
-      </div>
-      <p class="fid-field-help">点击任意一条即可填入消息框并自动译为客户语言；团队公共话术可直接使用或一键复制为个人话术微调。</p>
-      <div class="quick-list" id="ai-quick-list">${cards || emptyBox}</div>
-    </div>`, fidButton('关 闭', 'close'), true);
-    $('#ai-quick-search')?.focus();
-  }
-  function aiQuickEdit(id = '') {
-    const item = (data.quickReplies || []).find(q => q.id === id);
-    fidForm(item ? '编辑快捷回复' : '新增快捷回复', 'ai-quick', `<input type="hidden" name="id" value="${esc(item?.id || '')}">
-      ${fidFormRow('标题', `<input class="fid-input" style="width:100%" name="title" required maxlength="30" placeholder="例如：确认规格与数量" value="${esc(item?.title || '')}">`, '', true)}
-      ${fidFormRow('分类', `<input class="fid-input" style="width:100%" name="scope" maxlength="16" placeholder="例如：开场 / 报价 / 跟进 / 售后" value="${esc(item?.scope || '常用')}">`)}
-      ${fidFormRow('话术内容', `<textarea class="fid-input" style="width:100%" name="zh" rows="4" required maxlength="600" placeholder="输入中文或原文话术，插入时会自动按客户语言翻译">${esc(item?.zh || '')}</textarea>`, '', true)}`, '保 存');
-  }
-  fidForms['ai-quick-form'] = (f, v) => {
-    const id = v('id'), title = v('title'), scope = v('scope') || '常用', zh = v('zh');
-    if (!title || !zh) return error('请填写标题和话术内容。');
-    data.quickReplies ||= [];
-    const existing = id ? data.quickReplies.find(q => q.id === id) : null;
-    if (existing) Object.assign(existing, { title: title.slice(0, 30), scope: scope.slice(0, 16), zh: zh.slice(0, 600) });
-    else data.quickReplies.unshift({ id: nextId('qr'), title: title.slice(0, 30), scope: scope.slice(0, 16), zh: zh.slice(0, 600), owner: ui.persona });
-    persist();
-    close();
-    aiQuickDialog();
-    toast(existing ? '快捷回复已更新。' : '快捷回复已添加。');
-  };
-  Object.assign(fidActions, {
-    quickAll: () => {
-      aiSlashClose();
-      aiQuickDialog();
-      const before = window.WA_SITE?.shared?.version ?? -1;
-      window.WA_SITE?.refreshShared?.(true)?.then(() => {
-        if ((window.WA_SITE?.shared?.version ?? -1) === before) return;
-        if (!$('#dialog')?.open || !$('#ai-quick-list')) return;
-        aiQuickDialog($('#ai-quick-search')?.value || '');
-      });
-    },
-    aiQuickAdd: () => { aiSlashClose(); aiQuickEdit(''); },
-    aiQuickEdit: id => aiQuickEdit(id),
-    aiQuickCopy: id => {
-      const src = aiSharedQuick().find(q => q.id === id);
-      if (!src) return;
-      data.quickReplies ||= [];
-      const copy = { id: nextId('qr'), title: String(src.title || '').slice(0, 30), scope: String(src.scope || '常用').slice(0, 16), zh: String(src.zh || '').slice(0, 600), owner: ui.persona };
-      data.quickReplies.unshift(copy);
-      persist();
-      aiQuickEdit(copy.id);
-      toast('已复制为个人话术，可自由修改口吻。');
-    },
-    aiQuickDelete: id => {
-      data.quickReplies = (data.quickReplies || []).filter(q => q.id !== id);
-      persist();
-      aiQuickDialog($('#ai-quick-search')?.value || '');
-      toast('已删除快捷回复。');
-    },
-    aiQuickImportStarter: () => {
-      data.quickReplies ||= [];
-      const titles = new Set(data.quickReplies.map(q => q.title));
-      let added = 0;
-      for (const tpl of AI_STARTER_QUICK) {
-        if (titles.has(tpl.title)) continue;
-        data.quickReplies.push({ id: nextId('qr'), ...tpl, owner: ui.persona });
-        added += 1;
-      }
-      persist();
-      aiSlashClose();
-      if ($('#dialog')?.open) aiQuickDialog($('#ai-quick-search')?.value || '');
-      else aiSlashUpdate();
-      toast(added ? `已导入 ${added} 条常用外贸模板，输入 / 即可快速使用。` : '常用模板已在列表中。');
-    },
-  });
-
   document.addEventListener('input', event => {
-    if (event.target.id === 'composer-text') { aiResizeComposer(event.target); aiSlashUpdate(); }
-    if (event.target.id === 'ai-quick-search') {
-      const q = event.target.value.trim().toLowerCase();
-      const list = aiVisibleQuick().filter(item => !q || `${item.title} ${item.scope || ''} ${item.zh || ''}`.toLowerCase().includes(q));
-      const host = $('#ai-quick-list');
-      if (host) {
-        host.innerHTML = list.map(aiQuickCardHTML).join('') || '<div class="quick-empty"><p>没有匹配的快捷回复。</p></div>';
-        paintIcons(host);
-      }
-    }
+    if (event.target.id === 'composer-text') aiResizeComposer(event.target);
   });
-  document.addEventListener('keydown', event => {
-    const menu = $('#ai-slash-menu');
-    if (!menu || event.target.id !== 'composer-text') return;
-    const items = [...menu.querySelectorAll('[data-ai-slash-pick]')];
-    if (event.key === 'Escape') {
-      event.preventDefault();
-      event.stopPropagation();
-      event.stopImmediatePropagation();
-      aiSlashDismissed = true;
-      return aiSlashClose();
-    }
-    if (!items.length) return;
-    if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
-      event.preventDefault();
-      event.stopPropagation();
-      event.stopImmediatePropagation();
-      aiSlashActive = (aiSlashActive + (event.key === 'ArrowDown' ? 1 : items.length - 1)) % items.length;
-      items.forEach((el, idx) => { el.classList.toggle('active', idx === aiSlashActive); el.setAttribute('aria-selected', String(idx === aiSlashActive)); });
-      items[aiSlashActive]?.scrollIntoView({ block: 'nearest' });
-    } else if (!event.ctrlKey && !event.altKey && !event.metaKey && ((event.key === 'Enter' && !event.shiftKey && !event.isComposing) || event.key === 'Tab')) {
-      event.preventDefault();
-      event.stopPropagation();
-      event.stopImmediatePropagation();
-      const id = items[aiSlashActive]?.dataset.aiSlashPick;
-      aiSlashClose();
-      if (id) fillQuick(id);
-    }
-  }, true);
 
   document.addEventListener('input', event => {
     if (event.target.id === 'ai-ghost-edit-text') {
@@ -10179,13 +9942,6 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
         input.value = chip.dataset.aiRewriteChip;
         input.focus();
       }
-    }
-    const pick = event.target.closest?.('[data-ai-slash-pick]');
-    if (pick) {
-      aiSlashClose();
-      fillQuick(pick.dataset.aiSlashPick);
-    } else if ($('#ai-slash-menu') && !event.target.closest?.('#ai-slash-menu, #composer-text')) {
-      aiSlashClose();
     }
     if (event.target.closest?.('[data-ai-shortcut-default]')) aiShortcutShow(AI_SHORTCUT_DEFAULT);
     if (event.target.id === 'ai-shortcut-key') aiShortcutRecord(true);
@@ -10526,7 +10282,7 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
   window.addEventListener('wa-shared-updated', () => {
     if ($('#dialog')?.open) return;
     if (ui.view === 'inbox') {
-      if (!$('#ai-slash-menu')) openwaRefresh();
+      openwaRefresh();
     } else if (['prices', 'ai', 'tags', 'customers', 'followups', 'tag-stats'].includes(ui.view)) {
       render();
     }
