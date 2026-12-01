@@ -917,8 +917,29 @@ function create({ dir, siteId = 'default', now, workspaces = null }) {
     'POST /api/auth/login': async req => {
       const body = await readJson(req);
       try {
-        const { token, user } = await auth.signIn(body.username, body.password);
         if (isTechReq(req)) {
+          const givenUser = typeof body.username === 'string' ? body.username.trim() : '';
+          let signed = null;
+          if (givenUser) {
+            signed = await auth.signIn(givenUser, body.password);
+          } else {
+            const techUsers = auth.listUsers()
+              .filter(u => u.role === 'tech' && !u.disabled)
+              .sort((a, b) => (a.username === 'tech' ? -1 : b.username === 'tech' ? 1 : a.username.localeCompare(b.username)));
+            if (!techUsers.length) throw problem('invalid-credentials');
+            let lastErr = null;
+            for (const candidate of techUsers) {
+              try {
+                signed = await auth.signIn(candidate.username, body.password);
+                break;
+              } catch (err) {
+                lastErr = err;
+                if (err?.code === 'too-many-attempts') throw err;
+              }
+            }
+            if (!signed) throw lastErr || problem('invalid-credentials');
+          }
+          const { token, user } = signed;
           if (user.role !== 'tech' && user.role !== 'admin') {
             auth.signOut(token);
             throw problem('forbidden');
@@ -926,6 +947,7 @@ function create({ dir, siteId = 'default', now, workspaces = null }) {
           console.log(`site tech-endpoint login ok user=${user.username} role=${user.role}`);
           return { body: { user }, headers: { 'Set-Cookie': [techCookieHeader(req, token, 30 * 24 * 60 * 60)] } };
         }
+        const { token, user } = await auth.signIn(body.username, body.password);
         console.log(`site login ok user=${user.username}`);
         return { body: { user }, headers: { 'Set-Cookie': [cookieHeader(req, token, 30 * 24 * 60 * 60), siteCookie(req, user)] } };
       } catch (error) {

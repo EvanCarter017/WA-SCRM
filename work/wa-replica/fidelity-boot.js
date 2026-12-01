@@ -21,6 +21,16 @@
   const screen = { title: $('#subsite-login-title'), notice: $('#site-notice'), signIn: $('#site-sign-in'), password: $('#site-password'), leave: $('#site-leave') };
   const TECH_ENDPOINT = location.pathname === '/tech' || location.pathname === '/tech/';
   const apiPrefix = TECH_ENDPOINT ? '/tech' : '';
+  if (TECH_ENDPOINT && screen.signIn) {
+    const userField = screen.signIn.elements.username?.closest('.field');
+    if (userField) userField.hidden = true;
+    const passInput = screen.signIn.elements.password;
+    const passLabel = passInput?.closest('.field');
+    if (passLabel && passLabel.firstChild?.nodeType === 3) passLabel.firstChild.nodeValue = '运维密码';
+    if (passInput) passInput.placeholder = '请输入 Tech 运维密码';
+    const submitBtn = screen.signIn.querySelector('button[type="submit"]');
+    if (submitBtn) submitBtn.textContent = '进入运维中心';
+  }
 
   const request = (path, { method = 'GET', body, keepalive = false, timeout = 0 } = {}) =>
     fetch(apiPrefix + path, { method, keepalive, ...(timeout ? { signal: AbortSignal.timeout(timeout) } : {}), headers: body === undefined ? {} : { 'Content-Type': 'application/json' }, body: body === undefined ? undefined : JSON.stringify(body) })
@@ -56,7 +66,12 @@
     for (const line of document.querySelectorAll('.fid-sign-in-error')) line.hidden = true;
     for (const input of document.querySelectorAll('#subsite-login input[type="password"]')) input.value = '';
     paintIcons($('#subsite-login'));
-    (form ? (form === 'signIn' ? screen.signIn : screen.password).querySelector('input') : screen.title).focus();
+    const focusEl = form === 'signIn'
+      ? (TECH_ENDPOINT ? screen.signIn.elements.password : screen.signIn.querySelector('input'))
+      : form === 'password'
+        ? screen.password.querySelector('input')
+        : screen.title;
+    focusEl?.focus();
   }
   function fail(form, text) {
     const line = form.querySelector('.fid-sign-in-error');
@@ -383,12 +398,16 @@
     event.preventDefault();
     if (signingIn) return;
     const form = screen.signIn, username = form.elements.username.value.trim(), password = form.elements.password.value;
-    if (!username || !password) return fail(form, '请输入用户名和密码。');
+    if (TECH_ENDPOINT) {
+      if (!password) return fail(form, '请输入运维密码。');
+    } else if (!username || !password) {
+      return fail(form, '请输入用户名和密码。');
+    }
     signingIn = true;
     busy(form, true);
     let answer;
     try {
-      answer = await request('/api/auth/login', { method: 'POST', body: { username, password } });
+      answer = await request('/api/auth/login', { method: 'POST', body: TECH_ENDPOINT ? { password } : { username, password } });
       if (answer.status === 200) {
         await begin();
         return;
@@ -403,7 +422,7 @@
     form.elements.password.focus();
     if (answer.status === 429) return fail(form, `尝试次数过多，请 ${Math.max(1, Math.ceil((answer.body.retryAfter || 60) / 60))} 分钟后再试。`);
     if (answer.status === 403 && TECH_ENDPOINT) return fail(form, '该入口仅限 Tech 运维与管理员账号，不会影响您的正常业务登录。');
-    if (answer.status === 401) return fail(form, '用户名或密码不正确。');
+    if (answer.status === 401) return fail(form, TECH_ENDPOINT ? '运维密码不正确。' : '用户名或密码不正确。');
     return fail(form, '暂时无法登录，请稍后再试。');
   });
 

@@ -1570,9 +1570,13 @@ test('isolated /tech/api/* endpoint keeps tech session completely separate from 
     assert.equal(preTechSess.json.user, null);
     assert.equal(preTechSess.json.techScope, true);
 
-    // 4. Tech logs in via /tech/api/auth/login -> sets ONLY scrm_tech_sid with Path=/tech
-    const techLogin = await call('/tech/api/auth/login', { base, method: 'POST', cookie: agentCookie, body: { username: 'tech1', password: 'TechPassword123' } });
+    // 4. Tech logs in password-only via /tech/api/auth/login -> wrong password 401, right password sets ONLY scrm_tech_sid with Path=/tech
+    const wrongPass = await call('/tech/api/auth/login', { base, method: 'POST', cookie: agentCookie, body: { password: 'WrongPassword123' } });
+    assert.equal(wrongPass.status, 401);
+    assert.equal(wrongPass.cookies.length, 0);
+    const techLogin = await call('/tech/api/auth/login', { base, method: 'POST', cookie: agentCookie, body: { password: 'TechPassword123' } });
     assert.equal(techLogin.status, 200);
+    assert.equal(techLogin.json.user.username, 'tech1');
     const setCookies = techLogin.cookies;
     assert.equal(setCookies.length, 1);
     assert(setCookies[0].startsWith('scrm_tech_sid=') && setCookies[0].includes('Path=/tech; HttpOnly; SameSite=Lax;'), `unexpected tech cookie: ${setCookies[0]}`);
