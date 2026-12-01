@@ -170,12 +170,17 @@
   async function loadOpenwaMonitor(force = false) {
     if (state.openwaBusy) return;
     state.openwaBusy = true;
+    renderOpenwaPillAndPop();
     if (state.tab === 'ops') render();
     const res = await req('/api/auth/openwa-monitor' + (force ? '?refresh=1' : ''), { timeout: 30000 });
     state.openwaBusy = false;
-    if (res.status === 200 && res.body) state.openwaMonitor = res.body;
-    if (force) say(res.status === 200 && res.body?.ok ? 'OpenWA 上游版本状态已更新。' : '暂无法直连 GitHub，已保留上次缓存状态。');
+    if (res.status === 200 && res.body) {
+      state.openwaMonitor = res.body;
+      state.openwaLastFetchedAt = Date.now();
+    }
+    if (force) say(res.status === 200 && res.body?.ok ? `OpenWA 上游检查完成：最新 ${res.body.latestTag || ''}` : '暂无法直连 GitHub，已保留上次缓存状态。');
     render();
+    renderOpenwaPop();
   }
 
   async function saveAiPatch(patch, okMsg) {
@@ -391,12 +396,144 @@
     </section>`;
   }
 
+  // ---- Tech-only Topbar OpenWA Version & Upstream Release Tracker ----
+  const safeHttpUrl = u => (typeof u === 'string' && /^https?:\/\//i.test(u.trim()) ? u.trim() : '');
+  let owPopEl = null, owPopAnchor = null, owPopPinned = false, owPopHideTimer = 0, owCopied = false, owCopiedTimer = 0;
+  const owEffective = m => (!m || typeof m !== 'object' ? null : (m.ok ? m : (m.stale && typeof m.stale === 'object' ? m.stale : m)));
+  function owClassify(m) {
+    const busy = state.openwaBusy;
+    if (!m) return { tone: busy ? 'loading' : 'muted', pillState: busy ? '检查中…' : '待检测', badge: busy ? '检查中' : '未检查' };
+    const eff = owEffective(m);
+    if (!m.ok && !m.stale) {
+      return { tone: 'muted', pillState: m.error === 'github-rate-limited' ? 'GitHub 限流' : '检测失败', badge: m.error === 'github-rate-limited' ? 'GitHub 限流' : '暂无法连 GitHub' };
+    }
+    const st = eff?.status || '', latestTag = eff?.latestTag || '', behind = Number(eff?.releasesBehind) || 0;
+    if (st === 'up-to-date' || behind === 0) return { tone: 'ok', pillState: '已是最新', badge: '已是最新' };
+    if (st === 'upstream-native') return { tone: 'info', pillState: latestTag ? `新版 ${latestTag}` : '有新版', badge: '上游疑似原生支持' };
+    if (st === 'update-low-risk') return { tone: 'info', pillState: latestTag ? `新版 ${latestTag}` : '有新版', badge: '有新版 · 低风险' };
+    return { tone: 'warn', pillState: latestTag ? `新版 ${latestTag}` : '有新版', badge: '有新版 · 需适配补丁' };
+  }
+  function openwaTopbarPillHTML() {
+    const m = state.openwaMonitor, cls = owClassify(m), eff = owEffective(m);
+    const pinnedTag = eff?.pinnedTag || (eff?.pinnedVersion ? `v${eff.pinnedVersion}` : '');
+    const stateText = state.openwaBusy && m ? '检查中…' : cls.pillState;
+    const toneClass = state.openwaBusy && !m ? 'is-loading' : `is-${cls.tone}`;
+    const openNow = Boolean(owPopEl && !owPopEl.hidden);
+    const titleText = eff?.summary || '查看当前 OpenWA 基线版本与上游更新';
+    return `<div class="wa-openwa-tracker" data-wa-openwa-host="tech">
+      <button type="button" class="wa-openwa-pill ${toneClass}${openNow ? ' is-open' : ''}" data-tech-openwa-btn aria-haspopup="true" aria-expanded="${openNow}" title="${esc(titleText)}">
+        <i class="wa-ow-dot" aria-hidden="true"></i>
+        <span class="wa-ow-label">OpenWA</span>
+        ${pinnedTag ? `<strong class="wa-ow-ver">${esc(pinnedTag)}</strong>` : ''}
+        <span class="wa-ow-state">${esc(stateText)}</span>
+        <svg class="wa-ow-caret" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="6 9 12 15 18 9"/></svg>
+      </button>
+    </div>`;
+  }
+  function renderOpenwaPop() {
+    if (!owPopEl || owPopEl.hidden) return;
+    const m = state.openwaMonitor, eff = owEffective(m), cls = owClassify(m), busy = state.openwaBusy;
+    const pinnedTag = eff?.pinnedTag || (eff?.pinnedVersion ? `v${eff.pinnedVersion}` : '—');
+    const latestTag = eff?.latestTag || (eff?.latestVersion ? `v${eff.latestVersion}` : '—');
+    const behind = Number(eff?.releasesBehind) || 0;
+    const patchText = eff?.isPatchedImage ? `CTWA 补丁 (${eff.patchVersion || 'ctwa-referral-v1'})` : '官方原版镜像';
+    const pubDate = eff?.latestPublishedAt ? String(eff.latestPublishedAt).slice(0, 10) : '';
+    const latestSub = !eff?.latestTag
+      ? (busy ? '正在查询 GitHub Release…' : '暂无上游版本数据')
+      : behind > 0 ? `${pubDate ? `${pubDate} · ` : ''}落后 ${behind} 个版本` : `${pubDate ? `${pubDate} · ` : ''}与当前一致`;
+    const rightMeta = (eff?.repo || 'rmyndharis/OpenWA') + (eff?.bump && eff.bump !== 'same' && eff.bump !== 'unknown' ? ` · ${eff.bump}` : '');
+    const rightTone = !eff?.latestTag ? '' : behind > 0 ? (cls.tone === 'warn' ? 'is-warn' : 'is-info') : 'is-ok';
+    const summaryText = !m
+      ? '正在从 GitHub 查询 OpenWA 最新正式版本…'
+      : m.ok ? (m.summary || '已完成检查。')
+        : m.stale ? `本次直连 GitHub 失败（${m.error || 'network'}），以下展示最近一次缓存结果：${m.stale.summary || ''}`
+          : (m.error === 'github-rate-limited' ? 'GitHub API 触发临时限流，请稍后再点击「立即检查」。' : '当前服务器暂时无法直连 GitHub API，请稍后再点击「立即检查」。');
+    const signals = Array.isArray(eff?.breakingSignals) ? eff.breakingSignals.filter(Boolean) : [];
+    const watched = Array.isArray(eff?.touchedWatched) ? eff.touchedWatched.filter(Boolean) : [];
+    const signalsHtml = signals.length ? `<div class="wa-ow-signals">${signals.map(s => `<span class="wa-ow-signal">${esc(s)}</span>`).join('')}</div>` : '';
+    const watchedHtml = watched.length ? `<div class="wa-ow-watched">涉及补丁依赖文件改动：${watched.map(f => `<code>${esc(f)}</code>`).join(' ')}</div>` : '';
+    const releaseUrl = safeHttpUrl(eff?.latestUrl || eff?.repoUrl);
+    const hasPrompt = Boolean(eff?.aiPrompt);
+    owPopEl.innerHTML =
+      `<div class="wa-ow-pop-head">` +
+        `<div class="wa-ow-pop-title"><span>OpenWA 版本追踪</span><span class="wa-ow-pop-badge is-${cls.tone}">${esc(cls.badge)}</span></div>` +
+        `<button type="button" class="wa-ow-refresh${busy ? ' is-busy' : ''}" data-tech="openwaCheck" ${busy ? 'disabled' : ''}>` +
+          `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><polyline points="21 3 21 9 15 9"/></svg>` +
+          `<span>${busy ? '检查中…' : '立即检查'}</span>` +
+        `</button>` +
+      `</div>` +
+      `<div class="wa-ow-pop-grid">` +
+        `<div class="wa-ow-card"><span class="wa-ow-card-k">当前系统基线</span><strong class="wa-ow-card-v">${esc(pinnedTag)}</strong><span class="wa-ow-card-sub" title="${esc(patchText)}">${esc(patchText)}</span>${eff?.configuredImage ? `<span class="wa-ow-card-code" title="${esc(eff.configuredImage)}">${esc(eff.configuredImage)}</span>` : ''}</div>` +
+        `<div class="wa-ow-card ${rightTone}"><span class="wa-ow-card-k">上游最新版本</span><strong class="wa-ow-card-v">${esc(latestTag)}</strong><span class="wa-ow-card-sub" title="${esc(latestSub)}">${esc(latestSub)}</span><span class="wa-ow-card-code" title="${esc(rightMeta)}">${esc(rightMeta)}</span></div>` +
+      `</div>` +
+      `<div class="wa-ow-pop-summary is-${cls.tone}">${esc(summaryText)}${signalsHtml}${watchedHtml}</div>` +
+      `<div class="wa-ow-pop-foot">` +
+        `<span class="wa-ow-checked">上次检查：${esc(fmtDate(m?.checkedAt))}${m?.cached ? '（缓存）' : ''}</span>` +
+        `<div class="wa-ow-actions">` +
+          (state.tab !== 'ops' ? `<button type="button" class="wa-ow-act" data-tech="openwaGotoOps">引擎运维</button>` : '') +
+          (releaseUrl ? `<a class="wa-ow-act" href="${esc(releaseUrl)}" target="_blank" rel="noopener noreferrer">查看 Release</a>` : '') +
+          (hasPrompt ? `<button type="button" class="wa-ow-act is-primary" data-tech="openwaCopyPrompt">${owCopied ? '已复制' : '复制升级指令'}</button>` : '') +
+        `</div>` +
+      `</div>`;
+    if (owPopAnchor) positionOpenwaPop(owPopAnchor);
+  }
+  function renderOpenwaPillAndPop() {
+    const host = $('[data-wa-openwa-host="tech"]');
+    if (host) host.outerHTML = openwaTopbarPillHTML();
+    renderOpenwaPop();
+  }
+  function positionOpenwaPop(anchor) {
+    if (!owPopEl || !anchor || !anchor.isConnected) return;
+    const rect = anchor.getBoundingClientRect();
+    owPopEl.style.top = `${Math.round(rect.bottom + 6)}px`;
+    const width = owPopEl.offsetWidth || 428;
+    const left = Math.max(12, Math.min(window.innerWidth - width - 12, Math.round(rect.left)));
+    owPopEl.style.left = `${left}px`;
+  }
+  function ensureOpenwaPop() {
+    if (owPopEl) return owPopEl;
+    owPopEl = document.createElement('div');
+    owPopEl.id = 'wa-openwa-pop';
+    owPopEl.className = 'wa-openwa-pop';
+    owPopEl.setAttribute('role', 'region');
+    owPopEl.setAttribute('aria-label', 'OpenWA 版本追踪详情');
+    owPopEl.hidden = true;
+    owPopEl.addEventListener('pointerenter', () => { clearTimeout(owPopHideTimer); });
+    owPopEl.addEventListener('pointerleave', () => { if (!owPopPinned) scheduleHideOpenwaPop(); });
+    document.body.appendChild(owPopEl);
+    return owPopEl;
+  }
+  function openOpenwaPop(anchor, pin = false) {
+    clearTimeout(owPopHideTimer);
+    const box = ensureOpenwaPop();
+    owPopAnchor = anchor;
+    if (pin) owPopPinned = true;
+    box.hidden = false;
+    renderOpenwaPop();
+    positionOpenwaPop(anchor);
+    const btn = $('[data-tech-openwa-btn]');
+    if (btn) { btn.classList.add('is-open'); btn.setAttribute('aria-expanded', 'true'); }
+    if (!state.openwaMonitor && !state.openwaBusy) loadOpenwaMonitor(false);
+  }
+  function closeOpenwaPop() {
+    clearTimeout(owPopHideTimer);
+    owPopPinned = false;
+    owPopAnchor = null;
+    if (owPopEl) owPopEl.hidden = true;
+    const btn = $('[data-tech-openwa-btn]');
+    if (btn) { btn.classList.remove('is-open'); btn.setAttribute('aria-expanded', 'false'); }
+  }
+  function scheduleHideOpenwaPop() {
+    clearTimeout(owPopHideTimer);
+    owPopHideTimer = setTimeout(() => { if (!owPopPinned) closeOpenwaPop(); }, 180);
+  }
+
   function openwaMonitorHTML() {
     const m = state.openwaMonitor, busy = state.openwaBusy;
     if (!m) {
       return `<section class="fid-master-openwa-card"><div class="fid-master-openwa-head"><div><h2>${icon('ShieldCheck')}OpenWA 网关补丁与上游监控</h2><p>正在检查上游 <code>rmyndharis/OpenWA</code> 最新发布版与补丁兼容性…</p></div><button type="button" class="fid-btn slim" data-tech="openwaCheck" ${busy ? 'disabled' : ''}>${icon('RefreshCw')}${busy ? '检查中…' : '立即检查'}</button></div></section>`;
     }
-    const eff = m.ok ? m : (m.stale || m);
+    const eff = owEffective(m);
     const badgeMap = {
       'up-to-date': ['已是最新', 'on'],
       'update-low-risk': ['有新版 · 低风险', 'warn'],
@@ -406,8 +543,13 @@
     const [badgeText, badgeTone] = !m.ok ? [m.error === 'github-rate-limited' ? 'GitHub 限流' : '暂无法连 GitHub', 'muted'] : (badgeMap[m.status] || ['已检查', 'muted']);
     const watchedHtml = Array.isArray(eff.touchedWatched) && eff.touchedWatched.length
       ? `<div class="fid-master-openwa-alert">${icon('TriangleAlert')}<span>补丁敏感文件发生变更：<code>${esc(eff.touchedWatched.join('、'))}</code></span></div>` : '';
+    const signals = Array.isArray(eff.breakingSignals) ? eff.breakingSignals.filter(Boolean) : [];
+    const signalsHtml = signals.length
+      ? `<div class="wa-ow-signals" style="margin-top:8px">${signals.map(s => `<span class="wa-ow-signal">${esc(s)}</span>`).join('')}</div>` : '';
+    const notesHtml = eff.latestNotes
+      ? `<details class="tech-ow-notes"><summary>展开上游更新摘要（${esc(eff.latestTag || '最新')}）</summary><pre>${esc(eff.latestNotes)}</pre></details>` : '';
     const promptBtn = eff.aiPrompt ? `<button type="button" class="fid-btn blue slim" data-tech="openwaCopyPrompt">${icon('Copy')}复制 AI 重做补丁指令</button>` : '';
-    const relLink = eff.latestUrl && /^https?:\/\//i.test(eff.latestUrl) ? `<a class="fid-btn slim" href="${esc(eff.latestUrl)}" target="_blank" rel="noopener noreferrer">查看 Release</a>` : '';
+    const relLink = safeHttpUrl(eff.latestUrl) ? `<a class="fid-btn slim" href="${esc(safeHttpUrl(eff.latestUrl))}" target="_blank" rel="noopener noreferrer">查看 Release</a>` : '';
     return `<section class="fid-master-openwa-card is-${badgeTone}">
       <div class="fid-master-openwa-head">
         <div>
@@ -417,6 +559,7 @@
         <div class="fid-master-openwa-btns">${promptBtn}${relLink}<button type="button" class="fid-btn slim" data-tech="openwaCheck" ${busy ? 'disabled' : ''}>${icon('RefreshCw')}${busy ? '检查中…' : '立即检查'}</button></div>
       </div>
       ${watchedHtml}
+      ${signalsHtml}
       <div class="fid-master-openwa-meta">
         <span>当前基线：<strong>${esc(m.pinnedTag || 'v0.33.0')}</strong></span>
         <span>补丁版本：<code>${esc(m.patchVersion || 'ctwa-referral-v1')}</code></span>
@@ -424,6 +567,7 @@
         ${eff.latestTag ? `<span>上游最新：<strong>${esc(eff.latestTag)}</strong>${eff.latestPublishedAt ? `（${esc(String(eff.latestPublishedAt).slice(0, 10))}）` : ''}</span>` : ''}
         <span>上次检查：${esc(fmtDate(m.checkedAt))}${m.cached ? '（缓存）' : ''}</span>
       </div>
+      ${notesHtml}
     </section>`;
   }
 
@@ -575,6 +719,7 @@
           <button type="button" class="icon-button ms-mobile-menu" data-tech="toggleMobileNav" aria-label="展开导航">${icon('Menu')}</button>
           <span class="fid-master-title tech-role-pill">Tech 运维视角</span>
           <span class="ms-top-crumb">${esc(title)}</span>
+          ${openwaTopbarPillHTML()}
           <div class="ms-top-right">
             <div class="wa-tz-switcher" data-wa-tz-host="tech"></div>
             <div class="wa-notify-host" data-wa-notify-host="tech"></div>
@@ -598,10 +743,42 @@
   function wire() {
     if (wired) return;
     wired = true;
+    document.addEventListener('pointerover', event => {
+      if (!state.active) return;
+      const btn = event.target.closest?.('[data-tech-openwa-btn]');
+      if (!btn) return;
+      openOpenwaPop(btn, false);
+    });
+    document.addEventListener('pointerout', event => {
+      if (!state.active) return;
+      const btn = event.target.closest?.('[data-tech-openwa-btn]');
+      if (!btn) return;
+      if (btn.contains(event.relatedTarget) || owPopEl?.contains(event.relatedTarget)) return;
+      if (!owPopPinned) scheduleHideOpenwaPop();
+    });
+    document.addEventListener('keydown', event => {
+      if (state.active && event.key === 'Escape' && owPopEl && !owPopEl.hidden) closeOpenwaPop();
+    });
+    window.addEventListener('resize', () => {
+      if (state.active && owPopEl && !owPopEl.hidden && owPopAnchor) positionOpenwaPop(owPopAnchor);
+    });
+    window.addEventListener('wa-tz-changed', () => {
+      if (state.active && owPopEl && !owPopEl.hidden) renderOpenwaPop();
+    });
     document.addEventListener('click', async event => {
       if (!state.active) return;
+      const owBtn = event.target.closest?.('[data-tech-openwa-btn]');
+      if (owBtn) {
+        event.preventDefault();
+        if (owPopEl && !owPopEl.hidden && owPopPinned) closeOpenwaPop();
+        else openOpenwaPop(owBtn, true);
+        return;
+      }
       const btn = event.target.closest?.('[data-tech]');
-      if (!btn) return;
+      if (!btn) {
+        if (owPopEl && !owPopEl.hidden && !owPopEl.contains(event.target)) closeOpenwaPop();
+        return;
+      }
       const act = btn.dataset.tech, id = btn.dataset.id;
       if (act === 'tab') {
         state.tab = id || 'ai';
@@ -626,10 +803,18 @@
         return;
       }
       if (act === 'openwaCheck') { loadOpenwaMonitor(true); return; }
+      if (act === 'openwaGotoOps') { closeOpenwaPop(); state.tab = 'ops'; render(); return; }
       if (act === 'openwaCopyPrompt') {
         const text = state.openwaMonitor?.aiPrompt || state.openwaMonitor?.stale?.aiPrompt || '';
         if (!text) return say('当前已是最新版本，无需重做补丁。');
-        say(copyText(text) ? '已复制 AI 补丁适配指令。' : '复制失败，请手动复制。');
+        const ok = copyText(text);
+        if (ok) {
+          owCopied = true;
+          renderOpenwaPop();
+          clearTimeout(owCopiedTimer);
+          owCopiedTimer = setTimeout(() => { owCopied = false; renderOpenwaPop(); }, 2000);
+        }
+        say(ok ? '已复制 AI 补丁适配指令。' : '复制失败，请手动复制。');
         return;
       }
       if (act === 'personaAdd') { personaModal(null); return; }
@@ -719,6 +904,7 @@
 
   function stop() {
     state.active = false;
+    closeOpenwaPop();
     if (state.timer) { clearInterval(state.timer); state.timer = null; }
   }
 

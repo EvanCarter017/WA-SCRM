@@ -2542,6 +2542,9 @@ button.ms-kpi-card.is-click:hover { border-color:#93c5fd; box-shadow:0 var(--fid
 .tech-policy-list li { padding:var(--fid-px-9) var(--fid-px-12); border-radius:var(--fid-px-9); border:var(--fid-px-1) solid #e2e8f0; background:#f8fafc; color:#334155; }
 .tech-policy-list li.is-allow { background:#ecfdf5; border-color:#bbf7d0; color:#065f46; }
 .tech-policy-list li.is-deny { background:#fef2f2; border-color:#fecaca; color:#991b1b; }
+.tech-ow-notes { margin-top:var(--fid-px-10); border-top:var(--fid-px-1) dashed var(--fid-frame); padding-top:var(--fid-px-8); font-size:var(--fid-px-12); color:#475569; }
+.tech-ow-notes summary { cursor:pointer; font-weight:600; color:#334155; user-select:none; }
+.tech-ow-notes pre { margin:var(--fid-px-8) 0 0; padding:var(--fid-px-10) var(--fid-px-12); border-radius:var(--fid-px-8); background:#f8fafc; border:var(--fid-px-1) solid #e2e8f0; white-space:pre-wrap; word-break:break-word; font-family:ui-monospace,SFMono-Regular,Consolas,monospace; font-size:var(--fid-px-11p5); line-height:1.5; max-height:var(--fid-px-240); overflow:auto; color:#1e293b; }
 @media(max-width:1100px) {
   .tech-grid-2 { grid-template-columns:minmax(0, 1fr); }
 }

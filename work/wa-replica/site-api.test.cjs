@@ -1225,7 +1225,7 @@ test('P3-fix: stopped-site read-only data & cached media, handover of disabled a
   }
 });
 
-test('GET /api/auth/openwa-monitor allows signed-in agents & managers, blocks anonymous, and enforces refresh cooldown', async () => {
+test('GET /api/auth/openwa-monitor restricts access to tech & admin, blocks agent/supervisor/anonymous, and enforces refresh cooldown', async () => {
   const dir = path.join(tmp, 'openwa-monitor-auth');
   let clock = Date.UTC(2026, 10, 30, 12, 0, 0);
   let githubCalls = 0;
@@ -1249,14 +1249,23 @@ test('GET /api/auth/openwa-monitor allows signed-in agents & managers, blocks an
   try {
     await api.auth.createUser({ username: 'agent1', name: 'Agent One', role: 'agent', site: 'agent1', password: 'AgentPassword123', mustChange: false });
     await api.auth.createUser({ username: 'lead1', name: 'Lead One', role: 'supervisor', password: 'LeadPassword123', mustChange: false });
+    await api.auth.createUser({ username: 'tech1', name: 'Tech One', role: 'tech', password: 'TechPassword123', mustChange: false });
+    await api.auth.createUser({ username: 'boss1', name: 'Boss One', role: 'admin', password: 'BossPassword123', mustChange: false });
 
     const anon = await call('/api/auth/openwa-monitor', { base });
     assert.equal(anon.status, 401);
 
     const agentCookie = cookieOf(await call('/api/auth/login', { base, method: 'POST', body: { username: 'agent1', password: 'AgentPassword123' } }));
     const leadCookie = cookieOf(await call('/api/auth/login', { base, method: 'POST', body: { username: 'lead1', password: 'LeadPassword123' } }));
+    const techCookie = cookieOf(await call('/api/auth/login', { base, method: 'POST', body: { username: 'tech1', password: 'TechPassword123' } }));
+    const adminCookie = cookieOf(await call('/api/auth/login', { base, method: 'POST', body: { username: 'boss1', password: 'BossPassword123' } }));
 
-    const r1 = await call('/api/auth/openwa-monitor', { base, cookie: agentCookie });
+    // Agents and supervisors are forbidden (OpenWA tracking lives exclusively in Tech Ops)
+    assert.equal((await call('/api/auth/openwa-monitor', { base, cookie: agentCookie })).status, 403);
+    assert.equal((await call('/api/auth/openwa-monitor', { base, cookie: leadCookie })).status, 403);
+    assert.equal(githubCalls, 0);
+
+    const r1 = await call('/api/auth/openwa-monitor', { base, cookie: techCookie });
     assert.equal(r1.status, 200);
     assert.equal(r1.json.ok, true);
     assert.equal(r1.json.pinnedVersion, '0.33.0');
@@ -1265,25 +1274,25 @@ test('GET /api/auth/openwa-monitor allows signed-in agents & managers, blocks an
     assert.equal(githubCalls, 1);
 
     // Subsequent call uses cache without hitting GitHub again
-    const r2 = await call('/api/auth/openwa-monitor', { base, cookie: leadCookie });
+    const r2 = await call('/api/auth/openwa-monitor', { base, cookie: adminCookie });
     assert.equal(r2.status, 200);
     assert.equal(r2.json.cached, true);
     assert.equal(githubCalls, 1);
 
     // Manual refresh works once, then respects 15s cooldown
-    const r3 = await call('/api/auth/openwa-monitor?refresh=1', { base, cookie: agentCookie });
+    const r3 = await call('/api/auth/openwa-monitor?refresh=1', { base, cookie: techCookie });
     assert.equal(r3.status, 200);
     assert.equal(r3.json.cached, false);
     assert.equal(githubCalls, 2);
 
     clock += 5000;
-    const r4 = await call('/api/auth/openwa-monitor?refresh=1', { base, cookie: agentCookie });
+    const r4 = await call('/api/auth/openwa-monitor?refresh=1', { base, cookie: techCookie });
     assert.equal(r4.status, 200);
     assert.equal(r4.json.cached, true);
     assert.equal(githubCalls, 2);
 
     clock += 15000;
-    const r5 = await call('/api/auth/openwa-monitor?refresh=1', { base, cookie: leadCookie });
+    const r5 = await call('/api/auth/openwa-monitor?refresh=1', { base, cookie: adminCookie });
     assert.equal(r5.status, 200);
     assert.equal(r5.json.cached, false);
     assert.equal(githubCalls, 3);

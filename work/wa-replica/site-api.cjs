@@ -1026,9 +1026,9 @@ function create({ dir, siteId = 'default', now, workspaces = null }) {
       res.end(bytes);
       return SENT;
     },
-    // OpenWA upstream & patch version tracker (available to all signed-in roles; shared 6h cache + 15s refresh cooldown).
+    // OpenWA upstream & patch version tracker (tech ops & admin only; shared 6h cache + 15s refresh cooldown).
     'GET /api/auth/openwa-monitor': async req => {
-      signedIn(req);
+      techOperator(req);
       const wantRefresh = new URL(req.url, 'http://localhost').searchParams.get('refresh') === '1';
       const cacheFile = path.join(dir, 'openwa-upstream-cache.json');
       const nowMs = currentTime();

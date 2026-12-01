@@ -127,8 +127,6 @@
     pendingPrice: null,
     idleExpanded: false,
     provisioned: false,
-    openwaMonitor: null,
-    openwaMonitorBusy: false,
     loading: true,
     failed: false,
     sharedBusy: false,
@@ -261,7 +259,6 @@
     const line = $('#master-workspace'), made = line && state.sites.find(entry => entry.siteId === line.dataset.id);
     if (made?.workspaceState) line.textContent = workspaceText(made.workspaceState);
     watch();
-    if (!state.openwaMonitor && !state.openwaMonitorBusy) loadOpenwaMonitor(false);
     // Load cross-team directory & collision radar asynchronously so overview paints immediately.
     loadDirectory(state.tab !== 'directory');
     // Hydrate live OpenWA status asynchronously per ready sub-site so one slow sub-site never blocks first paint.
@@ -274,20 +271,6 @@
     }));
     if (seq !== state.loadSeq) return;
     if (!state.open && (state.tab === 'overview' || state.tab === 'admin')) render();
-  }
-  async function loadOpenwaMonitor(force = false) {
-    if (state.openwaMonitorBusy) return;
-    state.openwaMonitorBusy = true;
-    if (force && !state.open && state.tab === 'admin') render();
-    const res = await get('/api/auth/openwa-monitor' + (force ? '?refresh=1' : ''));
-    state.openwaMonitorBusy = false;
-    if (res.status === 200 && res.body && typeof res.body === 'object') {
-      state.openwaMonitor = res.body;
-      if (force) say(res.body.ok ? `OpenWA 上游检查完成：最新 ${res.body.latestTag || ''}` : '暂无法连接 GitHub，已保留上次缓存状态。');
-    } else if (force) {
-      say('检查 OpenWA 上游版本失败，请稍后重试。');
-    }
-    if (!state.open && (state.tab === 'admin' || state.tab === 'overview')) render();
   }
   function watch() {
     clearTimeout(watch.timer);
@@ -645,54 +628,6 @@
     return `<section class="fid-master-card ms-table-card">
       <div class="ms-card-toolbar"><div class="ms-card-title"><h2>${icon('ShieldCheck')}主管、运维与管理员账号</h2><span>主管负责全团只读巡检与业务资产；Tech 运维专管 AI 与系统配置（不可看业务聊天）；管理员可统筹全部角色</span></div></div>
       <div class="fid-table-scroll" tabindex="0" aria-label="主管与管理员账号表格"><table class="fid-table fid-master-table fid-master-accounts"><thead><tr>${['账号', '类型', '状态', '操作'].map(title => `<th scope="col">${title}</th>`).join('')}</tr></thead><tbody>${body}</tbody></table></div>
-    </section>`;
-  }
-  function openwaMonitorHTML() {
-    if (state.loading || state.failed) return '';
-    const m = state.openwaMonitor;
-    const busy = state.openwaMonitorBusy;
-    if (!m) {
-      return `<section class="fid-master-openwa-card" aria-label="OpenWA 上游版本监控"><div class="fid-master-openwa-head"><div><h2>${icon('ShieldCheck')}OpenWA 网关补丁与上游监控</h2><p>正在检查上游 <code>rmyndharis/OpenWA</code> 最新发布版与补丁兼容性…</p></div><button type="button" class="fid-btn slim" data-master="openwaCheck" ${busy ? 'disabled' : ''}>${icon('RefreshCw')}${busy ? '检查中…' : '立即检查'}</button></div></section>`;
-    }
-    const effective = m.ok ? m : (m.stale || m);
-    const badgeMap = {
-      'up-to-date': ['已是最新', 'on'],
-      'update-low-risk': ['有新版 · 低风险', 'warn'],
-      'upstream-native': ['上游可能已原生支持', 'on'],
-      'update-needs-repatch': ['需 AI 适配新补丁', 'danger'],
-    };
-    const [badgeText, badgeTone] = !m.ok
-      ? [m.error === 'github-rate-limited' ? 'GitHub 限流' : '暂无法连 GitHub', 'muted']
-      : (badgeMap[m.status] || ['已检查', 'muted']);
-    const watchedHtml = Array.isArray(effective.touchedWatched) && effective.touchedWatched.length
-      ? `<div class="fid-master-openwa-alert">${icon('TriangleAlert')}<span>补丁敏感文件发生变更：<code>${esc(effective.touchedWatched.join('、'))}</code></span></div>`
-      : '';
-    const promptBtn = effective.aiPrompt
-      ? `<button type="button" class="fid-btn blue slim" data-master="openwaCopyPrompt">${icon('Copy')}复制 AI 重做补丁指令</button>`
-      : '';
-    const relLink = effective.latestUrl && /^https?:\/\//i.test(effective.latestUrl)
-      ? `<a class="fid-btn slim" href="${esc(effective.latestUrl)}" target="_blank" rel="noopener noreferrer">查看 Release</a>`
-      : '';
-    return `<section class="fid-master-openwa-card is-${badgeTone}" aria-label="OpenWA 上游版本监控">
-      <div class="fid-master-openwa-head">
-        <div>
-          <h2>${icon('ShieldCheck')}OpenWA 网关补丁与上游监控 <span class="fid-master-badge is-${badgeTone}"><span class="fid-master-dot ${badgeTone === 'on' ? 'on' : badgeTone === 'danger' ? 'danger' : 'warn'}"></span>${esc(badgeText)}</span></h2>
-          <p>${esc(m.ok ? m.summary : '当前服务器暂时无法直连 GitHub API，可稍后点击「立即检查」或在命令行运行监控脚本。')}</p>
-        </div>
-        <div class="fid-master-openwa-btns">
-          ${promptBtn}
-          ${relLink}
-          <button type="button" class="fid-btn slim" data-master="openwaCheck" ${busy ? 'disabled' : ''}>${icon('RefreshCw')}${busy ? '检查中…' : '立即检查'}</button>
-        </div>
-      </div>
-      ${watchedHtml}
-      <div class="fid-master-openwa-meta">
-        <span>当前基线：<strong>${esc(m.pinnedTag || 'v0.33.0')}</strong></span>
-        <span>补丁版本：<code>${esc(m.patchVersion || 'ctwa-referral-v1')}</code></span>
-        <span>配置镜像：<code>${esc(m.configuredImage || 'wa-scrm-openwa:0.33.0-ctwa')}</code></span>
-        ${effective.latestTag ? `<span>上游最新：<strong>${esc(effective.latestTag)}</strong>${effective.latestPublishedAt ? `（${esc(String(effective.latestPublishedAt).slice(0, 10))}）` : ''}</span>` : ''}
-        <span>上次检查：${esc(fullDate(m.checkedAt))}${m.cached ? '（缓存）' : ''}</span>
-      </div>
     </section>`;
   }
 
@@ -1488,7 +1423,6 @@
 
   function sidebarHTML(sum) {
     const activeTab = state.open ? (state.open.returnTab || 'overview') : state.tab;
-    const openwaNeedsAttention = state.openwaMonitor?.ok && ['update-needs-repatch', 'update-low-risk'].includes(state.openwaMonitor.status);
     const ovAlerts = sum.alertSites + (sum.over4h > 0 ? 1 : 0);
     const navBtn = (id, labelTxt, ico, badge = '', badgeTone = '') =>
       `<button type="button" class="ms-nav-item${!state.open && activeTab === id ? ' active' : ''}" data-master="tab" data-id="${id}" title="${esc(labelTxt)}" aria-current="${!state.open && activeTab === id ? 'page' : 'false'}">
@@ -1508,7 +1442,7 @@
         ${navBtn('shared', '团队公共资产', 'Tags')}
         ${navBtn('materials', '素材管理', 'Images')}
         <div class="ms-nav-sec">组织与系统</div>
-        ${navBtn('admin', '账号与系统运维', 'ShieldCheck', openwaNeedsAttention ? '新版' : '', 'is-info')}
+        ${navBtn('admin', '账号与权限管理', 'ShieldCheck')}
         ${state.user?.role === 'admin' && typeof window.WA_TECH === 'function' ? `<button type="button" class="ms-nav-item" data-master="openTech" title="切换至 Tech 运维中心">${icon('Settings')}<span class="ms-nav-label">Tech 运维中心</span></button>` : ''}
       </nav>
       <div class="ms-side-foot">
@@ -1525,7 +1459,7 @@
       directory: ['全团客户检索与撞单雷达', '一框跨全员检索客户、手机号、订单号与标签，自动识别多人重复跟进的撞单客户。'],
       shared: ['团队公共资产', '维护全站通用价格表、AI 人设与统一标准标签组，所有员工子站实时只读同步。'],
       materials: ['素材管理', '统一管理公共素材区与各员工文件夹；所有成员均可全局查看、预览并在聊天中一键发送。'],
-      admin: ['账号与系统运维', '管理员工独立工作区生命周期、主管与管理员权限，以及 OpenWA 网关补丁与上游版本监控。'],
+      admin: ['账号与权限管理', '管理员工独立工作区生命周期、主管、运维与管理员账号权限。'],
     };
     const [curTitle, curDesc] = state.open ? [`只读会话巡检 · ${state.open.name}`, ''] : (pageMeta[state.tab] || pageMeta.overview);
     let mainBody = '';
@@ -1538,7 +1472,7 @@
     } else if (state.tab === 'materials') {
       mainBody = `<div class="fid-master-bar"><div><h1>${esc(curTitle)}</h1><p>${esc(curDesc)}</p></div><div class="ms-bar-ops"><button type="button" class="fid-btn" data-master="reload">${icon('RefreshCw')}刷新</button></div></div>${masterMaterialsHTML()}`;
     } else if (state.tab === 'admin') {
-      mainBody = `<div class="fid-master-bar"><div><h1>${esc(curTitle)}</h1><p>${esc(curDesc)}</p></div><div class="ms-bar-ops">${state.provisioned || state.user?.role === 'admin' ? `<button type="button" class="fid-btn blue" data-master="create">${icon('UserRoundPlus')}新建账号</button>` : ''}<button type="button" class="fid-btn" data-master="reload">${icon('RefreshCw')}刷新</button></div></div><div class="ms-admin-stack">${adminSitesHTML()}${managersHTML()}${openwaMonitorHTML()}</div>`;
+      mainBody = `<div class="fid-master-bar"><div><h1>${esc(curTitle)}</h1><p>${esc(curDesc)}</p></div><div class="ms-bar-ops">${state.provisioned || state.user?.role === 'admin' ? `<button type="button" class="fid-btn blue" data-master="create">${icon('UserRoundPlus')}新建账号</button>` : ''}<button type="button" class="fid-btn" data-master="reload">${icon('RefreshCw')}刷新</button></div></div><div class="ms-admin-stack">${adminSitesHTML()}${managersHTML()}</div>`;
     } else {
       mainBody = `<div class="fid-master-bar"><div><h1>${esc(curTitle)}</h1><p>${esc(curDesc)}</p></div><div class="ms-bar-ops">${state.provisioned || state.user?.role === 'admin' ? `<button type="button" class="fid-btn blue" data-master="create">${icon('UserRoundPlus')}新建账号</button>` : ''}<button type="button" class="fid-btn" data-master="reload">${icon('RefreshCw')}刷新</button></div></div>${alertStripHTML(sum)}${kpiCardsHTML(sum)}${listHTML()}`;
     }
@@ -1708,13 +1642,6 @@
       window.WA_TECH(state.user, { onBack: () => window.WA_MASTER(state.user) });
     },
     create: () => createForm(),
-    openwaCheck: () => loadOpenwaMonitor(true),
-    openwaCopyPrompt: () => {
-      const text = state.openwaMonitor?.aiPrompt || state.openwaMonitor?.stale?.aiPrompt || '';
-      if (!text) return say('当前已是最新版本，无需重做补丁。');
-      if (masterCopyText(text)) say('已复制 AI 补丁更新指令，直接粘贴发给 AI 即可。');
-      else showDialog('AI 补丁更新指令', `<textarea id="master-openwa-prompt" class="fid-input" rows="9" readonly style="width:100%;height:auto;padding:10px;font-family:monospace;font-size:12px">${esc(text)}</textarea>`, DONE);
-    },
     handover: username => handoverForm(username),
     close: closeDialog,
     copy: () => {
