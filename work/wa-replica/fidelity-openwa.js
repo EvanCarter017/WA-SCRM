@@ -1077,6 +1077,16 @@
 
   // ---- Emoji picker, WhatsApp unified message menu & message actions ----
   const OPENWA_EMOJI_RECENT_KEY = 'wa-scrm-recent-emoji-v1';
+  const OPENWA_EMOJI_TONE_KEY = 'wa-scrm-emoji-tone-v1';
+  const OPENWA_SKIN_TONES = ['\u{1F3FB}', '\u{1F3FC}', '\u{1F3FD}', '\u{1F3FE}', '\u{1F3FF}'];
+  const OPENWA_TONE_SWATCHES = [
+    [0, '默认肤色', '#ffcc22'],
+    [1, '浅肤色', '#fadcbc'],
+    [2, '偏浅肤色', '#e0bb95'],
+    [3, '中等肤色', '#bf8f68'],
+    [4, '偏深肤色', '#9b643d'],
+    [5, '深肤色', '#594539'],
+  ];
   const OPENWA_QUICK_REACTIONS = ['👍', '❤️', '😂', '😮', '😢', '🙏'];
   const OPENWA_EDIT_WINDOW_MS = 15 * 60 * 1000;
   const OPENWA_MSG_SELECT_MAX = 30;
@@ -1811,27 +1821,115 @@
       if (again) again.disabled = false;
     }
   }
-  const OPENWA_EMOJI_GROUPS = [
-    ['common', '常用', ['😊', '👍', '🙏', '❤️', '😂', '🤝', '🎉', '👌', '🔥', '✅', '📦', '🚀', '💵', '⭐', '💯', '👏', '😉', '😅', '😍', '🥺', '😢', '😮', '🤔', '😎']],
-    ['faces', '表情', ['😀', '😃', '😄', '😁', '😆', '😅', '😂', '🤣', '😊', '😇', '🙂', '🙃', '😉', '😌', '😍', '🥰', '😘', '😗', '😙', '😚', '😋', '😛', '😝', '😜', '🤪', '🤨', '🧐', '🤓', '😎', '🤩', '🥳', '😏', '😒', '😞', '😔', '😟', '😕', '🙁', '😣', '😖', '😫', '😩', '🥺', '😢', '😭', '😤', '😠', '😡', '🤯', '😳', '🥵', '🥶', '😱', '😨', '😰', '😓', '🤗', '🤔', '🤭', '🤫', '🤥', '😶', '😐', '😑', '😬', '🙄', '😯', '😦', '😧', '😮', '😲', '🥱', '😴', '🤤', '😪', '😵', '🤐', '🥴', '🤢', '🤮', '🤧', '😷', '🤒', '🤕']],
-    ['hands', '手势', ['👋', '🤚', '🖐️', '✋', '🖖', '👌', '🤌', '🤏', '✌️', '🤞', '🤟', '🤘', '🤙', '👈', '👉', '👆', '🖕', '👇', '☝️', '👍', '👎', '✊', '👊', '🤛', '🤜', '👏', '🙌', '👐', '🤲', '🤝', '🙏', '✍️', '💅', '💪']],
-    ['trade', '商贸', ['📦', '🚚', '✈️', '🚢', '🏭', '🏢', '💼', '📄', '📋', '📑', '📊', '📈', '📉', '🧾', '💰', '💵', '💶', '💷', '💳', '🪙', '🏦', '🏷️', '🛒', '🛍️', '🎁', '🔖', '📌', '📎', '📏', '📐', '⏰', '⏳', '📅', '📆', '📞', '📱', '💻', '🖥️', '🖨️', '📷', '🔍', '🔑', '🔒', '✅', '❌', '⚠️', '❗', '❓', '‼️', '💯', '🆕', '🆓', '🆗', '🆘']],
-    ['hearts', '心形', ['❤️', '🧡', '💛', '💚', '💙', '💜', '🖤', '🤍', '🤎', '💔', '❤️‍🔥', '💕', '💞', '💓', '💗', '💖', '💘', '💝', '💟', '✨', '🌟', '⭐', '💫', '🔥', '⚡', '💥', '🎉', '🎊', '🎈', '🏆', '🥇', '🎯', '🌹', '🌸', '💐', '☕', '🍵', '🥂', '🍾']],
+  // Full WhatsApp-style Emoji Picker: 9 category icon tabs (Recent + 8 Unicode 16.0 categories),
+  // instant Chinese/English keyword search, scroll-spy, hover preview, and global + right-click skin tones.
+  const OPENWA_EMOJI_CAT_ICONS = {
+    recent: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"></circle><polyline points="12 7 12 12 15.5 14"></polyline></svg>',
+    smileys: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"></circle><path d="M8.5 14.5s1.4 2 3.5 2 3.5-2 3.5-2"></path><circle cx="9.2" cy="10" r="1" fill="currentColor" stroke="none"></circle><circle cx="14.8" cy="10" r="1" fill="currentColor" stroke="none"></circle></svg>',
+    animals: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="7.5" cy="9" r="1.7"></circle><circle cx="16.5" cy="9" r="1.7"></circle><circle cx="10.5" cy="6.2" r="1.6"></circle><circle cx="13.5" cy="6.2" r="1.6"></circle><path d="M12 12c-3 0-5.2 2.2-5.2 4.6 0 1.4 1.1 2.4 2.6 2.4 1 0 1.7-.4 2.6-.4s1.6.4 2.6.4c1.5 0 2.6-1 2.6-2.4C17.2 14.2 15 12 12 12z"></path></svg>',
+    food: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 10h12v5a5 5 0 0 1-5 5H9a5 5 0 0 1-5-5v-5z"></path><path d="M16 11h2a2.5 2.5 0 0 1 0 5h-2"></path><path d="M7.5 6.5c0-1 .8-1.5.8-2.5"></path><path d="M11.5 6.5c0-1 .8-1.5.8-2.5"></path></svg>',
+    activities: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"></circle><path d="M3.2 12h17.6"></path><path d="M12 3.2v17.6"></path><path d="M5.6 5.6a10 10 0 0 1 0 12.8"></path><path d="M18.4 5.6a10 10 0 0 0 0 12.8"></path></svg>',
+    travel: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12l1.6-4.4A2 2 0 0 1 8.5 6.3h7a2 2 0 0 1 1.9 1.3L19 12"></path><rect x="3.5" y="12" width="17" height="5.5" rx="1.8"></rect><circle cx="7.5" cy="14.8" r="1"></circle><circle cx="16.5" cy="14.8" r="1"></circle><path d="M6 17.5V19"></path><path d="M18 17.5V19"></path></svg>',
+    objects: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M9 18h6"></path><path d="M10 21h4"></path><path d="M12 3a6 6 0 0 0-3.8 10.6c.7.6 1.3 1.4 1.5 2.4h4.6c.2-1 .8-1.8 1.5-2.4A6 6 0 0 0 12 3z"></path></svg>',
+    symbols: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M5 6h6"></path><path d="M5 9h6"></path><path d="M8 9v5"></path><path d="M15 6v6a1.5 1.5 0 1 1-1.5-1.5"></path><path d="M15 6l4-1v5.5a1.5 1.5 0 1 1-1.5-1.5"></path><path d="M14 19l5-5"></path><circle cx="14.5" cy="14.5" r=".8" fill="currentColor" stroke="none"></circle><circle cx="18.5" cy="18.5" r=".8" fill="currentColor" stroke="none"></circle><path d="M10 19l-3.5-3.5a1.6 1.6 0 1 1 2.2-2.2L6.5 16.5a1.8 1.8 0 0 0 2.5 2.5"></path></svg>',
+    flags: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M5 21V4"></path><path d="M5 4h11l-2 4.5 2 4.5H5"></path></svg>',
+  };
+  const OPENWA_EMOJI_FALLBACK_CATS = [
+    ['smileys', '表情符号与人物'],
+    ['animals', '动物与自然'],
+    ['food', '食物与饮料'],
+    ['activities', '活动'],
+    ['travel', '旅行与地点'],
+    ['objects', '物品'],
+    ['symbols', '符号'],
+    ['flags', '旗帜'],
   ];
-  let openwaEmojiTab = 'common', openwaEmojiCtx = null;
+  const OPENWA_EMOJI_FALLBACK_ITEMS = [
+    ['😀', 0, '嘿嘿', '笑 开心 grin smile'], ['😃', 0, '哈哈', '笑 开心 smile'], ['😄', 0, '大笑', '笑 开心 laugh'],
+    ['😁', 0, '嘻嘻', '露齿笑 grin'], ['😆', 0, '斜眼笑', '大笑 haha'], ['😅', 0, '苦笑', '尴尬 汗 sweat'],
+    ['😂', 0, '笑哭', '哈哈 搞笑 lol'], ['🤣', 0, '笑得满地打滚', '笑死 哈哈 rofl'], ['😊', 0, '微笑', '开心 愉快 blush'],
+    ['😇', 0, '微笑天使', '天使 halo'], ['🙂', 0, '呵呵', '微笑'], ['😉', 0, '眨眼', 'wink'],
+    ['😍', 0, '花痴', '喜欢 爱心 love'], ['🥰', 0, '喜笑颜开', '爱心 喜欢'], ['😘', 0, '飞吻', '亲亲 kiss'],
+    ['😋', 0, '好吃', '美味 yum'], ['😎', 0, '墨镜笑脸', '酷 cool'], ['🥳', 0, '聚会笑脸', '庆祝 party'],
+    ['🤔', 0, '想一想', '思考 think'], ['🥺', 0, '恳求的脸', '委屈 可怜'], ['😢', 0, '哭', '难过 泪 cry'],
+    ['😭', 0, '放声大哭', '大哭 sob'], ['😮', 0, '吃惊', '惊讶 wow'], ['😱', 0, '吓死了', '震惊 scream'],
+    ['👍', 0, '拇指向上', '赞 点赞 棒 ok', 1], ['👎', 0, '拇指向下', '踩 差', 1], ['👌', 0, 'OK', '好的 没问题', 1],
+    ['👏', 0, '鼓掌', '拍手 clap', 1], ['🙏', 0, '双手合十', '谢谢 感谢 拜托 pray', 1], ['🤝', 0, '握手', '合作 成交 handshake', 1],
+    ['👋', 0, '挥手', '你好 再见 wave', 1], ['💪', 0, '肌肉', '加油 strong', 1], ['🖕', 0, '竖中指', '中指', 1],
+    ['❤️', 0, '红心', '爱心 喜欢 heart love'], ['🔥', 1, '火焰', '火 热卖 fire'], ['⭐', 1, '星星', '星 star'],
+    ['🌹', 1, '玫瑰', '花 rose'], ['☕', 2, '热饮', '咖啡 茶 coffee'], ['🥂', 2, '碰杯', '干杯 庆祝 cheers'],
+    ['🎉', 3, '拉炮彩带', '庆祝 恭喜 礼花 party'], ['🏆', 3, '奖杯', '冠军 trophy'], ['🚀', 4, '火箭', '起飞 冲 rocket'],
+    ['✈️', 4, '飞机', '空运 航班 plane'], ['🚢', 4, '船', '海运 货船 ship'], ['🚚', 4, '货车', '物流 快递 truck'],
+    ['📦', 5, '包裹', '发货 快递 装箱 package'], ['💰', 5, '钱袋', '钱 报价 美元 money'], ['💵', 5, '美元', '美金 钱 dollar'],
+    ['📱', 5, '手机', '电话 phone'], ['💻', 5, '笔记本电脑', '电脑 laptop'], ['✅', 6, '勾号按钮', '对勾 确认 完成 ok check'],
+    ['❌', 6, '叉号', '取消 错误 cross'], ['💯', 6, '一百分', '满分 完美 100'], ['⚠️', 6, '警告', '注意 warning'],
+    ['🇨🇳', 7, '中国', 'china cn'], ['🇺🇸', 7, '美国', 'usa us'], ['🇬🇧', 7, '英国', 'uk'], ['🇪🇺', 7, '欧盟', 'eu'],
+  ];
+  let openwaEmojiCatalog = null, openwaEmojiLoading = null;
+  let openwaEmojiTab = 'recent', openwaEmojiCtx = null, openwaEmojiQuery = '';
+  let openwaEmojiTone = (() => {
+    try {
+      const n = Number(localStorage.getItem(OPENWA_EMOJI_TONE_KEY) || 0);
+      return Number.isInteger(n) && n >= 0 && n <= 5 ? n : 0;
+    } catch { return 0; }
+  })();
+  function openwaCompileEmojiCatalog(raw) {
+    const cats = Array.isArray(raw?.c) && raw.c.length ? raw.c : OPENWA_EMOJI_FALLBACK_CATS;
+    const rows = Array.isArray(raw?.e) && raw.e.length ? raw.e : OPENWA_EMOJI_FALLBACK_ITEMS;
+    const items = rows.map((r, idx) => {
+      const emoji = r[0], g = r[1], name = r[2] || '', kw = r[3] || '', skin = r[4] || 0;
+      const nameLower = name.toLowerCase();
+      const kwLower = kw.toLowerCase();
+      const tokens = new Set((nameLower + ' ' + kwLower).split(' ').filter(Boolean));
+      return { idx, emoji, g, name, nameLower, kwLower, tokens, skin };
+    });
+    const byCat = cats.map(() => []);
+    for (const item of items) if (byCat[item.g]) byCat[item.g].push(item);
+    return { cats, items, byCat };
+  }
+  function openwaEnsureEmojiCatalog() {
+    if (openwaEmojiCatalog) return Promise.resolve(openwaEmojiCatalog);
+    if (openwaEmojiLoading) return openwaEmojiLoading;
+    if (location.protocol === 'file:') {
+      openwaEmojiCatalog = openwaCompileEmojiCatalog(null);
+      return Promise.resolve(openwaEmojiCatalog);
+    }
+    openwaEmojiLoading = fetch('/emoji-data.json')
+      .then(r => (r.ok ? r.json() : null))
+      .catch(() => null)
+      .then(raw => {
+        openwaEmojiCatalog = openwaCompileEmojiCatalog(raw);
+        openwaEmojiLoading = null;
+        return openwaEmojiCatalog;
+      });
+    return openwaEmojiLoading;
+  }
+  function openwaApplySkinTone(item, tone) {
+    if (!item || !tone || !item.skin) return item?.emoji || '';
+    if (Array.isArray(item.skin)) return item.skin[tone - 1] || item.emoji;
+    const cps = [...item.emoji];
+    if (cps[1] === '\uFE0F') cps.splice(1, 1, OPENWA_SKIN_TONES[tone - 1]);
+    else cps.splice(1, 0, OPENWA_SKIN_TONES[tone - 1]);
+    return cps.join('');
+  }
   function openwaRecentEmojis() {
     try {
       const raw = JSON.parse(localStorage.getItem(OPENWA_EMOJI_RECENT_KEY) || '[]');
-      return Array.isArray(raw) ? raw.filter(x => typeof x === 'string' && x.length <= 16).slice(0, 16) : [];
+      return Array.isArray(raw) ? raw.filter(x => typeof x === 'string' && x.length <= 24).slice(0, 33) : [];
     } catch { return []; }
   }
   function openwaRememberEmoji(emoji) {
     if (!emoji) return;
-    const next = [emoji, ...openwaRecentEmojis().filter(x => x !== emoji)].slice(0, 16);
+    const next = [emoji, ...openwaRecentEmojis().filter(x => x !== emoji)].slice(0, 33);
     try { localStorage.setItem(OPENWA_EMOJI_RECENT_KEY, JSON.stringify(next)); } catch {}
+  }
+  function openwaSetEmojiTone(tone) {
+    openwaEmojiTone = Number.isInteger(tone) && tone >= 0 && tone <= 5 ? tone : 0;
+    try { localStorage.setItem(OPENWA_EMOJI_TONE_KEY, String(openwaEmojiTone)); } catch {}
   }
   const OPENWA_SMILEY_SVG = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"></circle><path d="M8 14s1.5 2 4 2 4-2 4-2"></path><line x1="9" y1="9" x2="9.01" y2="9"></line><line x1="15" y1="9" x2="15.01" y2="9"></line></svg>';
   const OPENWA_SMILEY_PLUS_SVG = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M22 11v1a10 10 0 1 1-9-10"></path><path d="M8 14s1.5 2 4 2 4-2 4-2"></path><line x1="9" y1="9" x2="9.01" y2="9"></line><line x1="15" y1="9" x2="15.01" y2="9"></line><path d="M16 5h6"></path><path d="M19 2v6"></path></svg>';
+  const OPENWA_SEARCH_SVG = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="7"></circle><line x1="20" y1="20" x2="16.2" y2="16.2"></line></svg>';
   function openwaEmojiButton() {
     return `<button class="icon-button openwa-emoji-btn" type="button" data-action="openwaEmoji" aria-label="插入表情" title="插入表情符号"><span class="icon" aria-hidden="true">${OPENWA_SMILEY_SVG}</span></button>`;
   }
@@ -1863,10 +1961,30 @@
     ).join('');
     return `${triggers}<div class="message-reactions" aria-label="消息心情回应">${pills}</div>`;
   }
-  const openwaEmojiClose = () => { $('#openwa-emoji-pop')?.remove(); openwaEmojiCtx = null; };
+  const openwaEmojiToneClose = () => { $('#openwa-emoji-tone-pop')?.remove(); };
+  const openwaEmojiClose = () => { openwaEmojiToneClose(); $('#openwa-emoji-pop')?.remove(); openwaEmojiCtx = null; openwaEmojiQuery = ''; };
   const openwaReactBarClose = () => { $('.msg-action-wrap')?.remove(); $('.msg-react-bar')?.remove(); };
   const openwaReactDetailClose = () => { $('.msg-react-detail')?.remove(); };
-  function openwaInsertEmoji(emoji, keepOpen = false) {
+  function openwaEmojiRefreshRecentInPlace() {
+    const pop = $('#openwa-emoji-pop');
+    if (!pop || openwaEmojiQuery.trim()) return;
+    const recent = openwaRecentEmojis();
+    const grid = pop.querySelector('[data-emoji-sec="recent"] .openwa-emoji-grid');
+    const html = recent.map(e => `<button type="button" class="openwa-emoji-cell" data-emoji-pick="${esc(e)}" aria-label="${esc(e)}">${esc(e)}</button>`).join('');
+    if (grid) {
+      grid.innerHTML = html;
+      return;
+    }
+    const body = pop.querySelector('.openwa-emoji-body');
+    if (body && recent.length) {
+      const sec = document.createElement('section');
+      sec.className = 'openwa-emoji-sec';
+      sec.dataset.emojiSec = 'recent';
+      sec.innerHTML = `<h4 class="openwa-emoji-sec-title">最近</h4><div class="openwa-emoji-grid">${html}</div>`;
+      body.prepend(sec);
+    }
+  }
+  function openwaInsertEmoji(emoji, keepOpen = true) {
     const box = $('#composer-text');
     if (!box) return openwaEmojiClose();
     const start = typeof box.selectionStart === 'number' ? box.selectionStart : box.value.length;
@@ -1875,20 +1993,105 @@
     const pos = start + emoji.length;
     box.dispatchEvent(new Event('input', { bubbles: true }));
     openwaRememberEmoji(emoji);
+    openwaEmojiToneClose();
     if (!keepOpen) openwaEmojiClose();
+    else openwaEmojiRefreshRecentInPlace();
     box.focus();
     try { box.setSelectionRange(pos, pos); } catch {}
   }
-  function openwaEmojiRenderBody(pop) {
+  function openwaEmojiSetActiveTab(pop, id) {
+    openwaEmojiTab = id;
+    pop.querySelectorAll('[data-emoji-tab]').forEach(btn => {
+      const on = btn.dataset.emojiTab === id;
+      btn.classList.toggle('active', on);
+      btn.setAttribute('aria-selected', on ? 'true' : 'false');
+    });
+  }
+  function openwaEmojiCellHTML(item) {
+    const ch = openwaApplySkinTone(item, openwaEmojiTone);
+    return `<button type="button" class="openwa-emoji-cell${item.skin ? ' has-skin' : ''}" data-emoji-pick="${esc(ch)}" data-emoji-idx="${item.idx}" title="${esc(item.name)}" aria-label="${esc(item.name || ch)}">${esc(ch)}</button>`;
+  }
+  function openwaEmojiSearch(cat, query) {
+    const words = query.trim().toLowerCase().split(/\s+/).filter(Boolean);
+    if (!words.length) return [];
+    const scored = [];
+    for (const item of cat.items) {
+      let ok = true, score = 0;
+      for (const w of words) {
+        if (item.nameLower === w) score += 4;
+        else if (item.tokens.has(w)) score += 3;
+        else if (item.nameLower.includes(w)) score += 2;
+        else if (item.kwLower.includes(w)) score += 1;
+        else { ok = false; break; }
+      }
+      if (ok) scored.push([score, item]);
+    }
+    scored.sort((a, b) => b[0] - a[0] || a[1].idx - b[1].idx);
+    return scored.slice(0, 160).map(x => x[1]);
+  }
+  function openwaEmojiRenderList(pop, { preserveScroll = false } = {}) {
+    const body = pop.querySelector('.openwa-emoji-body');
+    if (!body) return;
+    const prevTop = preserveScroll ? body.scrollTop : 0;
+    const cat = openwaEmojiCatalog;
+    if (!cat) {
+      body.innerHTML = '<div class="openwa-emoji-empty">正在加载完整表情库…</div>';
+      return;
+    }
+    const q = openwaEmojiQuery.trim();
+    if (q) {
+      const hits = openwaEmojiSearch(cat, q);
+      if (!hits.length) {
+        body.innerHTML = `<div class="openwa-emoji-empty">未找到与「${esc(q)}」相关的表情符号</div>`;
+      } else {
+        body.innerHTML = `<section class="openwa-emoji-sec" data-emoji-sec="search"><h4 class="openwa-emoji-sec-title">搜索结果 (${hits.length})</h4><div class="openwa-emoji-grid">${hits.map(openwaEmojiCellHTML).join('')}</div></section>`;
+      }
+      body.scrollTop = 0;
+      return;
+    }
     const recent = openwaRecentEmojis();
-    const tabs = OPENWA_EMOJI_GROUPS.map(([id, label]) =>
-      `<button type="button" class="openwa-emoji-tab${openwaEmojiTab === id ? ' active' : ''}" data-emoji-tab="${id}">${label}</button>`
+    const sections = [];
+    if (recent.length) {
+      sections.push(`<section class="openwa-emoji-sec" data-emoji-sec="recent"><h4 class="openwa-emoji-sec-title">最近</h4><div class="openwa-emoji-grid">${recent.map(e => `<button type="button" class="openwa-emoji-cell" data-emoji-pick="${esc(e)}" aria-label="${esc(e)}">${esc(e)}</button>`).join('')}</div></section>`);
+    }
+    cat.cats.forEach(([id, label], idx) => {
+      const list = cat.byCat[idx] || [];
+      if (!list.length) return;
+      sections.push(`<section class="openwa-emoji-sec" data-emoji-sec="${esc(id)}"><h4 class="openwa-emoji-sec-title">${esc(label)}</h4><div class="openwa-emoji-grid">${list.map(openwaEmojiCellHTML).join('')}</div></section>`);
+    });
+    body.innerHTML = sections.join('');
+    if (preserveScroll) body.scrollTop = prevTop;
+    else openwaEmojiSetActiveTab(pop, recent.length ? 'recent' : 'smileys');
+  }
+  function openwaEmojiRenderFooter(pop) {
+    const foot = pop.querySelector('.openwa-emoji-foot');
+    if (!foot) return;
+    const swatches = OPENWA_TONE_SWATCHES.map(([t, label, color]) =>
+      `<button type="button" class="openwa-emoji-tone-dot${openwaEmojiTone === t ? ' active' : ''}" data-emoji-tone="${t}" style="--tone-c:${color}" title="${label}" aria-label="${label}" aria-pressed="${openwaEmojiTone === t}"></button>`
     ).join('');
-    const current = OPENWA_EMOJI_GROUPS.find(([id]) => id === openwaEmojiTab) || OPENWA_EMOJI_GROUPS[0];
-    const recentHTML = openwaEmojiTab === 'common' && recent.length
-      ? `<div class="openwa-emoji-sec"><span>最近使用</span><div class="openwa-emoji-grid">${recent.map(e => `<button type="button" class="openwa-emoji-cell" data-emoji-pick="${esc(e)}" aria-label="${esc(e)}">${esc(e)}</button>`).join('')}</div></div>`
-      : '';
-    pop.innerHTML = `<div class="openwa-emoji-tabs" role="tablist" aria-label="表情分类">${tabs}</div><div class="openwa-emoji-body">${recentHTML}<div class="openwa-emoji-sec">${openwaEmojiTab === 'common' && recent.length ? '<span>常用推荐</span>' : ''}<div class="openwa-emoji-grid">${current[2].map(e => `<button type="button" class="openwa-emoji-cell" data-emoji-pick="${esc(e)}" aria-label="${esc(e)}">${esc(e)}</button>`).join('')}</div></div></div>`;
+    foot.innerHTML = `<div class="openwa-emoji-preview" id="openwa-emoji-preview"><span class="openwa-emoji-hint">支持中英文搜索 · 右键人物/手势可选单次肤色</span></div><div class="openwa-emoji-tones" role="group" aria-label="默认肤色">${swatches}</div>`;
+  }
+  function openwaEmojiOpenTonePop(cell, item) {
+    openwaEmojiToneClose();
+    if (!item?.skin) return;
+    const pop = document.createElement('div');
+    pop.id = 'openwa-emoji-tone-pop';
+    pop.className = 'openwa-emoji-tone-pop';
+    pop.setAttribute('role', 'dialog');
+    pop.setAttribute('aria-label', `${item.name || '表情'}肤色选择`);
+    pop.innerHTML = [0, 1, 2, 3, 4, 5].map(t => {
+      const ch = openwaApplySkinTone(item, t);
+      return `<button type="button" class="openwa-emoji-tone-opt" data-emoji-pick="${esc(ch)}" title="${esc(OPENWA_TONE_SWATCHES[t][1])}" aria-label="${esc(OPENWA_TONE_SWATCHES[t][1])}">${esc(ch)}</button>`;
+    }).join('');
+    document.body.append(pop);
+    const rect = cell.getBoundingClientRect();
+    const box = pop.getBoundingClientRect();
+    let left = rect.left + rect.width / 2 - box.width / 2;
+    let top = rect.top - box.height - 6;
+    if (top < 8) top = rect.bottom + 6;
+    left = Math.max(8, Math.min(left, innerWidth - box.width - 8));
+    pop.style.left = `${left}px`;
+    pop.style.top = `${top}px`;
   }
   function openwaEmojiOpen({ mode = 'composer', anchor = null, customer: targetCustomer = null, message = null } = {}) {
     const wasSame = $('#openwa-emoji-pop') && openwaEmojiCtx?.mode === mode && (!message || openwaEmojiCtx?.message?.id === message.id);
@@ -1896,22 +2099,98 @@
     openwaReactDetailClose();
     if (wasSame) return;
     openwaEmojiCtx = { mode, customer: targetCustomer, message };
+    openwaEmojiQuery = '';
+    const recent = openwaRecentEmojis();
+    openwaEmojiTab = recent.length ? 'recent' : 'smileys';
     const pop = document.createElement('div');
     pop.id = 'openwa-emoji-pop';
     pop.className = 'openwa-emoji-pop';
     pop.setAttribute('role', 'dialog');
-    pop.setAttribute('aria-label', mode === 'react' ? '选择表情回应' : '选择表情');
-    openwaEmojiRenderBody(pop);
+    pop.setAttribute('aria-label', mode === 'react' ? '选择表情回应' : '选择表情符号');
+    const allTabs = [['recent', '最近'], ...OPENWA_EMOJI_FALLBACK_CATS];
+    const tabsHTML = allTabs.map(([id, label]) =>
+      `<button type="button" class="openwa-emoji-tab${openwaEmojiTab === id ? ' active' : ''}" role="tab" aria-selected="${openwaEmojiTab === id}" data-emoji-tab="${id}" title="${esc(label)}" aria-label="${esc(label)}"><span class="openwa-emoji-tab-ic" aria-hidden="true">${OPENWA_EMOJI_CAT_ICONS[id] || ''}</span></button>`
+    ).join('');
+    pop.innerHTML = `<div class="openwa-emoji-tabs" role="tablist" aria-label="表情分类">${tabsHTML}</div>
+      <div class="openwa-emoji-search-wrap"><span class="openwa-emoji-search-ic" aria-hidden="true">${OPENWA_SEARCH_SVG}</span><input type="text" id="openwa-emoji-search" class="openwa-emoji-search" placeholder="搜索表情符号" autocomplete="off" spellcheck="false" aria-label="搜索表情符号"><button type="button" class="openwa-emoji-search-clear" data-emoji-search-clear aria-label="清空搜索" hidden>×</button></div>
+      <div class="openwa-emoji-body" id="openwa-emoji-body"></div>
+      <div class="openwa-emoji-foot"></div>`;
+    openwaEmojiRenderList(pop);
+    openwaEmojiRenderFooter(pop);
     document.body.append(pop);
     const box = pop.getBoundingClientRect();
     const rect = anchor?.getBoundingClientRect ? anchor.getBoundingClientRect() : (anchor?.width || anchor?.height ? anchor : $('.openwa-emoji-btn')?.getBoundingClientRect?.());
     let left = rect ? rect.right - box.width : innerWidth - box.width - 24;
-    let top = rect ? rect.top - box.height - 8 : innerHeight - box.height - 80;
-    if (top < 8 && rect) top = rect.bottom + 8;
+    let top = rect ? rect.top - box.height - 10 : innerHeight - box.height - 80;
+    if (top < 8 && rect) top = rect.bottom + 10;
     left = Math.max(8, Math.min(left, innerWidth - box.width - 8));
     top = Math.max(8, Math.min(top, innerHeight - box.height - 8));
     pop.style.left = `${left}px`;
     pop.style.top = `${top}px`;
+
+    // Wire search input, scroll-spy, hover preview, and right-click skin-tone menu
+    const searchEl = pop.querySelector('#openwa-emoji-search');
+    const clearBtn = pop.querySelector('[data-emoji-search-clear]');
+    const bodyEl = pop.querySelector('#openwa-emoji-body');
+    searchEl?.addEventListener('input', () => {
+      openwaEmojiQuery = searchEl.value;
+      if (clearBtn) clearBtn.hidden = !openwaEmojiQuery;
+      openwaEmojiToneClose();
+      openwaEmojiRenderList(pop);
+    });
+    searchEl?.addEventListener('keydown', ev => {
+      if (ev.key === 'Enter') {
+        const first = bodyEl?.querySelector('[data-emoji-pick]');
+        if (first) { ev.preventDefault(); first.click(); }
+      } else if (ev.key === 'Escape' && searchEl.value) {
+        ev.preventDefault();
+        ev.stopPropagation();
+        searchEl.value = '';
+        openwaEmojiQuery = '';
+        if (clearBtn) clearBtn.hidden = true;
+        openwaEmojiRenderList(pop);
+      }
+    });
+    let spyTick = 0;
+    bodyEl?.addEventListener('scroll', () => {
+      openwaEmojiToneClose();
+      if (openwaEmojiQuery.trim() || spyTick) return;
+      spyTick = requestAnimationFrame(() => {
+        spyTick = 0;
+        const secs = bodyEl.querySelectorAll('[data-emoji-sec]');
+        let active = secs[0]?.dataset.emojiSec || 'smileys';
+        const offset = bodyEl.scrollTop + 28;
+        for (const s of secs) {
+          if (s.offsetTop <= offset) active = s.dataset.emojiSec;
+          else break;
+        }
+        if (active && active !== openwaEmojiTab) openwaEmojiSetActiveTab(pop, active);
+      });
+    }, { passive: true });
+    bodyEl?.addEventListener('mouseover', ev => {
+      const cell = ev.target.closest?.('.openwa-emoji-cell');
+      if (!cell) return;
+      const pv = pop.querySelector('#openwa-emoji-preview');
+      if (!pv) return;
+      const idx = cell.dataset.emojiIdx;
+      const item = idx != null && openwaEmojiCatalog ? openwaEmojiCatalog.items[Number(idx)] : null;
+      const ch = cell.dataset.emojiPick || '';
+      const label = item?.name || '';
+      pv.innerHTML = `<span class="openwa-emoji-pv-ch">${esc(ch)}</span><span class="openwa-emoji-pv-name">${esc(label || '最近使用')}</span>${item?.skin ? '<span class="openwa-emoji-pv-tip">右键换肤色</span>' : ''}`;
+    });
+    bodyEl?.addEventListener('contextmenu', ev => {
+      const cell = ev.target.closest?.('.openwa-emoji-cell[data-emoji-idx]');
+      if (!cell || !openwaEmojiCatalog) return;
+      const item = openwaEmojiCatalog.items[Number(cell.dataset.emojiIdx)];
+      if (!item?.skin) return;
+      ev.preventDefault();
+      openwaEmojiOpenTonePop(cell, item);
+    });
+    if (!openwaEmojiCatalog) {
+      openwaEnsureEmojiCatalog().then(() => {
+        if ($('#openwa-emoji-pop') === pop) openwaEmojiRenderList(pop);
+      });
+    }
   }
   async function openwaReactMessage(c, m, emoji) {
     if (!c || !m) return;
@@ -2183,12 +2462,47 @@
     }
     const tab = event.target.closest?.('#openwa-emoji-pop [data-emoji-tab]');
     if (tab) {
-      openwaEmojiTab = tab.dataset.emojiTab;
       const pop = $('#openwa-emoji-pop');
-      if (pop) openwaEmojiRenderBody(pop);
+      if (pop) {
+        const targetId = tab.dataset.emojiTab;
+        const searchEl = pop.querySelector('#openwa-emoji-search');
+        const clearBtn = pop.querySelector('[data-emoji-search-clear]');
+        if (openwaEmojiQuery) {
+          openwaEmojiQuery = '';
+          if (searchEl) searchEl.value = '';
+          if (clearBtn) clearBtn.hidden = true;
+          openwaEmojiRenderList(pop);
+        }
+        openwaEmojiToneClose();
+        openwaEmojiSetActiveTab(pop, targetId);
+        const body = pop.querySelector('#openwa-emoji-body');
+        const sec = body?.querySelector(`[data-emoji-sec="${targetId}"]`);
+        if (body && sec) body.scrollTo({ top: Math.max(0, sec.offsetTop - 6), behavior: 'smooth' });
+        else if (body && targetId === 'recent') body.scrollTo({ top: 0, behavior: 'smooth' });
+      }
       return;
     }
-    const emojiPick = event.target.closest?.('#openwa-emoji-pop [data-emoji-pick]');
+    const clearSearch = event.target.closest?.('#openwa-emoji-pop [data-emoji-search-clear]');
+    if (clearSearch) {
+      const pop = $('#openwa-emoji-pop');
+      const searchEl = pop?.querySelector('#openwa-emoji-search');
+      openwaEmojiQuery = '';
+      if (searchEl) { searchEl.value = ''; searchEl.focus(); }
+      clearSearch.hidden = true;
+      if (pop) openwaEmojiRenderList(pop);
+      return;
+    }
+    const toneBtn = event.target.closest?.('#openwa-emoji-pop [data-emoji-tone]');
+    if (toneBtn) {
+      const pop = $('#openwa-emoji-pop');
+      openwaSetEmojiTone(Number(toneBtn.dataset.emojiTone));
+      if (pop) {
+        openwaEmojiRenderList(pop, { preserveScroll: true });
+        openwaEmojiRenderFooter(pop);
+      }
+      return;
+    }
+    const emojiPick = event.target.closest?.('#openwa-emoji-pop [data-emoji-pick], #openwa-emoji-tone-pop [data-emoji-pick]');
     if (emojiPick) {
       const emoji = emojiPick.dataset.emojiPick;
       if (openwaEmojiCtx?.mode === 'react' && openwaEmojiCtx.customer && openwaEmojiCtx.message) {
@@ -2196,7 +2510,7 @@
         openwaEmojiClose();
         return openwaReactMessage(tc, tm, emoji);
       }
-      return openwaInsertEmoji(emoji, event.shiftKey);
+      return openwaInsertEmoji(emoji, true);
     }
     const trigger = event.target.closest?.('#messages .message-row [data-wa-react-trigger], #messages .message-row [data-wa-menu-trigger]');
     if (trigger) {
@@ -2277,12 +2591,14 @@
       if (c && m) openwaReactDetailOpen(c, m, pill, pill.dataset.waReactPill);
       return;
     }
-    if ($('#openwa-emoji-pop') && !event.target.closest?.('#openwa-emoji-pop, [data-action="openwaEmoji"], .msg-action-wrap, .msg-react-detail')) openwaEmojiClose();
+    if ($('#openwa-emoji-tone-pop') && !event.target.closest?.('#openwa-emoji-tone-pop')) openwaEmojiToneClose();
+    if ($('#openwa-emoji-pop') && !event.target.closest?.('#openwa-emoji-pop, #openwa-emoji-tone-pop, [data-action="openwaEmoji"], .msg-action-wrap, .msg-react-detail')) openwaEmojiClose();
     if ($('.msg-action-wrap') && !event.target.closest?.('.msg-action-wrap, [data-wa-react-trigger], [data-wa-menu-trigger], .msg-react-detail')) openwaReactBarClose();
     if ($('.msg-react-detail') && !event.target.closest?.('.msg-react-detail, [data-wa-react-pill]')) openwaReactDetailClose();
   });
   document.addEventListener('keydown', event => {
     if (event.key !== 'Escape') return;
+    if ($('#openwa-emoji-tone-pop')) { event.preventDefault(); return openwaEmojiToneClose(); }
     if ($('#openwa-emoji-pop')) { event.preventDefault(); return openwaEmojiClose(); }
     if ($('.msg-action-wrap')) { event.preventDefault(); return openwaReactBarClose(); }
     if ($('.msg-react-detail')) { event.preventDefault(); return openwaReactDetailClose(); }
@@ -2293,7 +2609,7 @@
     }
   });
   addEventListener('scroll', event => {
-    if (event.target?.closest?.('#openwa-emoji-pop, .msg-react-detail, .msg-action-wrap')) return;
+    if (event.target?.closest?.('#openwa-emoji-pop, #openwa-emoji-tone-pop, .msg-react-detail, .msg-action-wrap')) return;
     openwaReactBarClose();
     openwaReactDetailClose();
     openwaEmojiClose();
@@ -2550,6 +2866,7 @@
     if (account(c.account)?.state !== 'online') return toast('号码尚未连接，草稿会保留。');
     const text = el.value.trim(), held = openwaFiles.get(c.id);
     if (!text && !held) return;
+    openwaEmojiClose();
     const d = draft(c), outgoing = d.translated && d.source === text ? d.translated : text;
     // With files attached, the text is the caption of the first: they go out together.
     if (held) return openwaSendFiles(c, held, text, outgoing);

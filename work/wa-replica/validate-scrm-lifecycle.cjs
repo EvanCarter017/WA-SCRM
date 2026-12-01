@@ -37,10 +37,15 @@ assert.equal(req.modules.find(m => m.id === 'P-MATERIALS')?.decision, '保留');
 
 // 3. Verify app.js has zero external network dependencies and valid JS syntax
 const appJs = read(path.join(out, 'app.js'));
-// The page may call only its own server: the AI relay (/api/ai/*), the link to OpenWA (/api/wa/*) and the shared
-// materials library (/api/site/materials*). The server, not the page, talks to the model service and to OpenWA.
+// The page may call only its own server: the AI relay (/api/ai/*), the link to OpenWA (/api/wa/*), the shared
+// materials library (/api/site/materials*), and its own static emoji catalog (/emoji-data.json).
 assert(!/\b(WebSocket|XMLHttpRequest)\s*\(/.test(appJs), 'app.js must not open sockets or use XMLHttpRequest');
-for (const call of appJs.match(/\bfetch\s*\([^)]{0,40}/g) || []) assert(/^fetch\('\/api\/(ai|wa|site\/materials)/.test(call), `app.js may only call the AI relay, OpenWA link and materials API of its own server, found: ${call}`);
+for (const call of appJs.match(/\bfetch\s*\([^)]{0,40}/g) || []) assert(/^fetch\('(\/api\/(ai|wa|site\/materials)|\/emoji-data\.json')/.test(call), `app.js may only call the AI relay, OpenWA link, materials API or static emoji catalog of its own server, found: ${call}`);
+const emojiDataSrc = read(path.join(__dirname, 'emoji-data.json'));
+assert.equal(read(path.join(out, 'emoji-data.json')), emojiDataSrc, 'emoji-data.json must be the built copy');
+const emojiCatalog = JSON.parse(emojiDataSrc);
+assert.equal(emojiCatalog.c.length, 8, 'emoji-data.json must have all 8 WhatsApp emoji categories');
+assert(emojiCatalog.e.length >= 1800, 'emoji-data.json must hold the full Unicode emoji catalog');
 assert(!/S1\s*·\s*undefined/.test(appJs));
 new vm.Script(appJs, { filename: 'app.js' });
 
