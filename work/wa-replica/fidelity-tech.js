@@ -580,7 +580,7 @@
       ? `<text class="tech-ring-txt" x="32" y="27" text-anchor="middle" dominant-baseline="central">${esc(label)}</text>
       <text class="tech-ring-sub" x="32" y="41" text-anchor="middle" dominant-baseline="central">${esc(subLabel)}</text>`
       : `<text class="tech-ring-txt" x="32" y="32" text-anchor="middle" dominant-baseline="central">${esc(label)}</text>`;
-    return `<svg class="tech-viz-ring" viewBox="0 0 64 64" width="64" height="64" aria-hidden="true">
+    return `<svg class="tech-viz-ring" viewBox="0 0 64 64" width="72" height="72" aria-hidden="true">
       <circle class="tech-ring-bg" cx="32" cy="32" r="${r}" fill="none" stroke-width="5.5"/>
       <circle class="tech-ring-fg" cx="32" cy="32" r="${r}" fill="none" stroke="${color}" stroke-width="5.5" stroke-linecap="round" stroke-dasharray="${circ.toFixed(2)}" stroke-dashoffset="${offset}" transform="rotate(-90 32 32)"/>
       ${txtHtml}
