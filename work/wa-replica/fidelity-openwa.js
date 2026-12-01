@@ -2773,7 +2773,8 @@
       c ||= openwaNewCustomer(a, { ...e, history: true });
       if (!c.phone && e.phone) c.phone = '+' + e.phone;
       const lastMsg = openwaLastRealMessage(data.messages[c.id]);
-      c.unread = e.unread === 0 && lastMsg?.side === 'out' ? 0 : Math.max(Number(c.unread) || 0, e.unread);
+      const viewing = openwaIsOpenVisibleChat(c);
+      c.unread = viewing || (e.unread === 0 && lastMsg?.side === 'out') ? 0 : Math.max(Number(c.unread) || 0, e.unread);
       if (e.pinned === true) {
         c.pinned = true;
         c.waPinned = true;
@@ -2829,7 +2830,21 @@
     // What was fetched while catching up is not news: no unread count of its own, no signal, no translation.
     if (!e.fromMe && !e.history) {
       const closed = lcIsClosed(c);
-      c.unread = (Number(c.unread) || 0) + 1;
+      const visibleHere = openwaIsOpenVisibleChat(c);
+      if (visibleHere) {
+        if ((Number(c.unread) || 0) > 0) c.unread = 0;
+      } else {
+        c.unread = (Number(c.unread) || 0) + 1;
+      }
+      if (!visibleHere || !document.hasFocus()) {
+        const body = openwaSnippet(c, message) || text || '发来了一条新消息';
+        window.WA_NOTIFY?.notify({
+          title: closed ? `${c.name}（复联来信）` : (c.name || '新客户消息'),
+          body,
+          tag: 'wa-msg-' + c.id,
+          onClick: () => openwaFocusCustomer(c.id),
+        });
+      }
       if (closed) lcLog(c.id, 'inbound', '已结束跟进的客户主动发来新消息（触发复联信号）');
       if (typeof aiMarkCandidatesStale === 'function') aiMarkCandidatesStale(c.id);
     } else if (e.fromMe && !e.history) {
@@ -3426,4 +3441,93 @@
       openwaCall('POST', 'sync', {}).catch(() => {});
     }
   });
+
+  // ---- WhatsApp-aligned auto-read, dynamic tab unread badge & due-task desktop alerts ----
+  function openwaIsOpenVisibleChat(c) {
+    if (!c || ui.view !== 'inbox' || !fid.chatOpen) return false;
+    if (selectedCustomer() !== c) return false;
+    if (document.visibilityState !== 'visible') return false;
+    const box = $('#messages');
+    if (box && box.dataset.customer === c.id) {
+      return box.scrollHeight - box.clientHeight - box.scrollTop <= 180;
+    }
+    return true;
+  }
+  function openwaFocusCustomer(customerId) {
+    const c = customer(customerId);
+    if (!c || !myCustomers().includes(c)) return;
+    if (ui.account !== 'all' && ui.account !== c.account) ui.account = 'all';
+    ui.customer = c.id;
+    ui.mobileChat = true;
+    fid.waTab = 'chat';
+    fid.chatOpen = true;
+    if ((Number(c.unread) || 0) > 0) {
+      c.unread = 0;
+      persist();
+    }
+    navigate('inbox');
+    openwaSyncBadges();
+    requestAnimationFrame(openwaShowEnd);
+  }
+  function openwaSyncBadges() {
+    const unreadChats = myCustomers().filter(c => (Number(c.unread) || 0) > 0).length;
+    window.WA_NOTIFY?.setBadge(unreadChats, { baseTitle: 'WA Desk SCRM', tone: 'unread' });
+  }
+  function openwaMarkActiveRead() {
+    if (ui.view !== 'inbox' || !fid.chatOpen || document.visibilityState !== 'visible') return;
+    const c = selectedCustomer();
+    if (!c || !(Number(c.unread) || 0)) return;
+    c.unread = 0;
+    persist();
+    openwaSyncBadges();
+    openwaRefresh();
+  }
+  window.addEventListener('focus', () => openwaMarkActiveRead());
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'visible') openwaMarkActiveRead();
+  });
+  document.addEventListener('pointerdown', event => {
+    if (event.target.closest?.('.chat-pane')) openwaMarkActiveRead();
+  }, true);
+  document.addEventListener('focusin', event => {
+    if (event.target?.id === 'composer-text') openwaMarkActiveRead();
+  });
+
+  const openwaRenderForBadges = render;
+  render = function() {
+    openwaRenderForBadges();
+    openwaSyncBadges();
+  };
+
+  const openwaNotifiedTasks = new Set();
+  let openwaTaskNotifyBooted = false;
+  function openwaCheckDueTaskNotify() {
+    if (window.WA_SITE?.halted?.()) return;
+    const nowMs = Date.now();
+    const tasks = Array.isArray(data.tasks) ? data.tasks : [];
+    for (const t of tasks) {
+      if (!t || t.done || !t.id || !t.due) continue;
+      const dueMs = typeof lcTaskStartMs === 'function' ? lcTaskStartMs(t.due) : Date.parse(t.due);
+      if (!Number.isFinite(dueMs)) continue;
+      if (!openwaTaskNotifyBooted) {
+        // On page boot, skip stale tasks already past due by > 10 minutes so reload never spams old alerts.
+        if (dueMs < nowMs - 10 * 60 * 1000) { openwaNotifiedTasks.add(t.id); continue; }
+      }
+      if (dueMs <= nowMs && !openwaNotifiedTasks.has(t.id)) {
+        openwaNotifiedTasks.add(t.id);
+        const c = customer(t.customer);
+        window.WA_NOTIFY?.notify({
+          title: `跟进提醒 · ${c?.name || '客户待办'}`,
+          body: t.title || '有一项计划跟进已到时间',
+          tag: 'wa-task-' + t.id,
+          urgent: t.priority === 'high',
+          onClick: () => navigate('followups'),
+        });
+      }
+    }
+    openwaTaskNotifyBooted = true;
+  }
+  setTimeout(openwaCheckDueTaskNotify, 4000);
+  setInterval(openwaCheckDueTaskNotify, 60000);
+  setTimeout(openwaSyncBadges, 0);
   setTimeout(openwaListen, 0);

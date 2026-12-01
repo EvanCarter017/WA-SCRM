@@ -194,7 +194,19 @@
   const AI_TRANSLATE_PAUSE_MS = 60000;   // … and nothing more is asked for this long
   const aiWaiting = [];                  // [customer, message] pairs waiting for their turn
   const aiAsked = new Set();             // ids of the messages that wait or are on their way
+  const aiTranslateFailed = new Set();   // ids of messages whose automatic translation failed (offers retry)
   let aiOnTheWay = 0, aiFailuresInARow = 0, aiPausedUntil = 0;
+
+  function aiTranslationPendingHTML(c, m) {
+    if (!m || m.revoked || m.translated || !ui.receiveTranslation) return '';
+    if (aiAsked.has(m.id)) {
+      return `<div class="message-translation is-pending" role="status"><span class="translation-label">${icon('LoaderCircle')}正在翻译…</span><span class="ai-trans-dots" aria-hidden="true"><i></i><i></i><i></i></span></div>`;
+    }
+    if (aiTranslateFailed.has(m.id)) {
+      return `<div class="message-translation is-failed"><button type="button" class="fid-link ai-trans-retry" data-ai-retranslate="${esc(m.id)}">${icon('RotateCw')}译文获取失败 · 点击重试</button></div>`;
+    }
+    return '';
+  }
 
   // Whether a message has words to translate: not the note that stands for a picture or a file, not a
   // withdrawn message, not a text without letters. A transcribed incoming voice note translates its transcript.
@@ -215,9 +227,12 @@
     const settings = aiSettings();
     if (!settings.enabled['translate.inbound'] || !aiRuntime.provider || Date.now() < aiPausedUntil) return;
     const pairs = messages.filter(message => aiWantsTranslation(message, settings.readLanguage)).map(message => [c, message]);
-    for (const [, message] of pairs) aiAsked.add(message.id);
+    for (const [, message] of pairs) { aiTranslateFailed.delete(message.id); aiAsked.add(message.id); }
     if (first) aiWaiting.unshift(...pairs);
     else aiWaiting.push(...pairs);
+    if (pairs.length && ui.view === 'inbox' && $('#messages')?.dataset.customer === c.id) {
+      queueMicrotask(() => aiRedraw(c));
+    }
     aiTranslateNext();
   }
   function aiTranslateNext() {
@@ -232,22 +247,38 @@
         if (aiHalted()) return aiStopQueues();
         if (result.ok && !message.revoked && (voice ? aiVoiceText(message) === text : message.text === text)) {
           aiFailuresInARow = 0;
+          aiTranslateFailed.delete(message.id);
           message.translatedTo = language;
           if (result.text.trim() === text.trim()) delete message.translated;
           else message.translated = result.text;
           if (message.translated && c.preview === text) c.translation = message.translated;
           persist();
           aiRedraw(c);
-        } else if (!result.ok && !result.skipped && ++aiFailuresInARow >= AI_TRANSLATE_GIVE_UP) {
-          // The service does not answer: what waits is let go, and asked for again when its conversation is
-          // drawn after the pause.
-          for (const [, waiting] of aiWaiting.splice(0)) aiAsked.delete(waiting.id);
-          aiFailuresInARow = 0;
-          aiPausedUntil = Date.now() + AI_TRANSLATE_PAUSE_MS;
+        } else {
+          if (!result.ok && !result.skipped) {
+            aiTranslateFailed.add(message.id);
+            if (++aiFailuresInARow >= AI_TRANSLATE_GIVE_UP) {
+              // The service does not answer: what waits is let go, and asked for again when its conversation is
+              // drawn after the pause.
+              for (const [, waiting] of aiWaiting.splice(0)) aiAsked.delete(waiting.id);
+              aiFailuresInARow = 0;
+              aiPausedUntil = Date.now() + AI_TRANSLATE_PAUSE_MS;
+            }
+          }
+          aiRedraw(c);
         }
         aiTranslateNext();
       });
     }
+  }
+  function aiRetryTranslate(messageId) {
+    const c = selectedCustomer(), message = c && (data.messages[c.id] || []).find(m => m.id === messageId);
+    if (!c || !message) return;
+    aiPausedUntil = 0;
+    aiFailuresInARow = 0;
+    aiTranslateFailed.delete(message.id);
+    delete message.translatedTo;
+    aiTranslateSoon(c, [message], true);
   }
   // One message that has just arrived or was changed.
   function aiTranslateInbound(c, message) {
@@ -265,6 +296,8 @@
     preview.innerHTML = previewHTML(c);
     paintIcons(preview);
     aiSyncDraftHint(c);
+    const sendBtn = document.querySelector('[data-action="send"]');
+    if (sendBtn) sendBtn.classList.toggle('is-translating', aiDraftPending.has(c.id));
   }
   function aiDraftBadge(c) {
     const state = aiDraftHint(c);
@@ -1018,7 +1051,12 @@
   // Legacy translation-preview hook kept clean for normal outbound translations.
   const aiBasePreview = previewHTML;
   previewHTML = function(c) {
-    const d = draft(c), html = aiBasePreview(c), lang = aiCustomerLanguage(c);
+    const pending = c && aiDraftPending.get(c.id);
+    const lang = aiCustomerLanguage(c);
+    if (pending) {
+      return `<div class="translation-preview is-pending" role="status" aria-live="polite"><small>${icon('LoaderCircle')}<span>${pending.rewrite ? `正在改写为${esc(lang || '目标语言')}…` : `正在翻译为${esc(lang || '目标语言')}…`}</span></small><div class="ai-trans-skeleton" aria-hidden="true"><span></span><span></span></div></div>`;
+    }
+    const d = draft(c), html = aiBasePreview(c);
     if (!d.translated || d.rewritten !== d.translated) return html;
     return html.replace(`<small>发送前预览 · ${esc(lang)}译文</small>${esc(d.translated)}</div>`,
       () => `<small>改写后 · ${esc(lang)}</small>${esc(d.translated)}${d.meaning ? `<span class="ai-rewrite-meaning"><b>意思</b>${esc(d.meaning)}</span>` : ''}</div>`);
@@ -1347,12 +1385,18 @@
       if (aiGuardNeutral(result.text) || aiAsked.has(message.id)) return true;
       const readLang = aiSettings().readLanguage;
       aiAsked.add(message.id);
+      aiRedraw(c);
       return aiRun('translate.inbound', { text: result.text, to: aiSettings().readLanguage }, { customerId: c.id }).then(translated => {
         aiAsked.delete(message.id);
-        if (aiHalted() || !translated.ok || message.revoked) return true;
-        message.translatedTo = readLang;
-        if (translated.text.trim() !== result.text.trim()) message.translated = translated.text;
-        persist();
+        if (aiHalted() || message.revoked) return true;
+        if (translated.ok) {
+          aiTranslateFailed.delete(message.id);
+          message.translatedTo = readLang;
+          if (translated.text.trim() !== result.text.trim()) message.translated = translated.text;
+          persist();
+        } else if (!translated.skipped) {
+          aiTranslateFailed.add(message.id);
+        }
         aiRedraw(c);
         return true;
       });
@@ -1705,6 +1749,8 @@
     if (event.target.id === 'ai-shortcut-key') aiShortcutRecord(true);
     const ask = event.target.closest?.('[data-ai-transcribe]');
     if (ask) aiTranscribe(ask.dataset.aiTranscribe);
+    const retryTrans = event.target.closest?.('[data-ai-retranslate]');
+    if (retryTrans) aiRetryTranslate(retryTrans.dataset.aiRetranslate);
   });
 
   // Every time the page is drawn with a conversation on screen, untranslated messages and latest voice notes are queued.
@@ -1715,6 +1761,8 @@
       aiResizeComposer();
       const ghostTa = $('#ai-ghost-edit-text');
       if (ghostTa) ghostTa.style.height = Math.min(220, Math.max(66, ghostTa.scrollHeight + 4)) + 'px';
+      const activeC = selectedCustomer(), sendBtn = document.querySelector('[data-action="send"]');
+      if (sendBtn) sendBtn.classList.toggle('is-translating', Boolean(activeC && aiDraftPending.has(activeC.id)));
     } else aiResetVoiceDwell();
     if (aiHalted()) { aiResetVoiceDwell(); return aiStopQueues(); }
     const box = $('#messages'), c = ui.view === 'inbox' && box ? customer(box.dataset.customer) : null;

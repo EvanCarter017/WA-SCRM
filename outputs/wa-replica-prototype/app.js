@@ -489,7 +489,7 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
   }
   function messagesHTML(c,{list=conversationMessages(c),showTranslation=ui.receiveTranslation,emptyHint='输入消息，或选择快捷回复开始。'}={}) {
     if(!list.length)return empty('还没有会话消息',emptyHint);
-    let lastDay='',prevSide='',prevLegacy='';return list.map(m=>{const day=openwaDayLabel(m),separator=day!==lastDay?'<div class="day-separator">'+day+'</div>':'';lastDay=day;if(m.type==='handoff'&&typeof openwaHandoffDividerHTML==='function'){prevSide='';prevLegacy='';return separator+openwaHandoffDividerHTML(m);}const leg=m.legacyAccount||'',cont=!separator&&prevSide===m.side&&prevLegacy===leg;prevSide=m.side;prevLegacy=leg;const meta='<span class="message-meta">'+(typeof openwaMessageMetaPrefix==='function'?openwaMessageMetaPrefix(m):'')+esc(openwaTimeLabel(m))+(m.side==='out'?openwaMessageMark(m):'')+'</span>',caption=openwaCaption(c,m),shown=m.translated&&showTranslation;const pm=typeof priceMatchSideHTML==='function'?priceMatchSideHTML(c,m):'';return separator+'<div class="message-row '+(m.side==='out'?'out':'')+(cont?' is-group-cont':' is-group-first')+(m.revoked?' is-revoked':'')+(pm?' has-price-match':'')+(typeof openwaMsgRowClass==='function'?openwaMsgRowClass(c,m):'')+'" data-msg-id="'+esc(m.id||'')+'"'+(m.wa?' data-wa-id="'+esc(m.wa)+'"':'')+'>'+(typeof openwaMsgCheckHTML==='function'?openwaMsgCheckHTML(c,m):'')+openwaMessageAvatarHTML(c,m)+'<div class="message-col"><div class="message-bubble">'+openwaMediaHTML(c,m)+(caption?'<div class="message-text">'+esc(caption)+(shown?'':meta)+'</div>':'')+(m.attachment?'<div class="attachment">'+icon('File')+esc(m.attachment)+'</div>':'')+(shown?'<div class="message-translation"><span class="translation-label">'+icon('Languages')+'译文</span><div>'+esc(m.translated)+meta+'</div></div>':'')+(caption||shown?'':meta)+'</div>'+openwaReactionsHTML(m)+'</div>'+pm+'</div>'}).join('');
+    let lastDay='',prevSide='',prevLegacy='';return list.map(m=>{const day=openwaDayLabel(m),separator=day!==lastDay?'<div class="day-separator">'+day+'</div>':'';lastDay=day;if(m.type==='handoff'&&typeof openwaHandoffDividerHTML==='function'){prevSide='';prevLegacy='';return separator+openwaHandoffDividerHTML(m);}const leg=m.legacyAccount||'',cont=!separator&&prevSide===m.side&&prevLegacy===leg;prevSide=m.side;prevLegacy=leg;const meta='<span class="message-meta">'+(typeof openwaMessageMetaPrefix==='function'?openwaMessageMetaPrefix(m):'')+esc(openwaTimeLabel(m))+(m.side==='out'?openwaMessageMark(m):'')+'</span>',caption=openwaCaption(c,m),shown=m.translated&&showTranslation;const pm=typeof priceMatchSideHTML==='function'?priceMatchSideHTML(c,m):'';return separator+'<div class="message-row '+(m.side==='out'?'out':'')+(cont?' is-group-cont':' is-group-first')+(m.revoked?' is-revoked':'')+(pm?' has-price-match':'')+(typeof openwaMsgRowClass==='function'?openwaMsgRowClass(c,m):'')+'" data-msg-id="'+esc(m.id||'')+'"'+(m.wa?' data-wa-id="'+esc(m.wa)+'"':'')+'>'+(typeof openwaMsgCheckHTML==='function'?openwaMsgCheckHTML(c,m):'')+openwaMessageAvatarHTML(c,m)+'<div class="message-col"><div class="message-bubble">'+openwaMediaHTML(c,m)+(caption?'<div class="message-text">'+esc(caption)+(shown?'':meta)+'</div>':'')+(m.attachment?'<div class="attachment">'+icon('File')+esc(m.attachment)+'</div>':'')+(shown?'<div class="message-translation"><span class="translation-label">'+icon('Languages')+'译文</span><div>'+esc(m.translated)+meta+'</div></div>':'')+(caption||shown?'':meta)+(shown?'':(typeof aiTranslationPendingHTML==='function'?aiTranslationPendingHTML(c,m):''))+'</div>'+openwaReactionsHTML(m)+'</div>'+pm+'</div>'}).join('');
   }
   function composerHTML(c) {
     const d=draft(c),online=account(c.account)?.state==='online',enabled=online&&(d.text.trim()||ui.attachment);
@@ -5439,7 +5439,8 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
       c ||= openwaNewCustomer(a, { ...e, history: true });
       if (!c.phone && e.phone) c.phone = '+' + e.phone;
       const lastMsg = openwaLastRealMessage(data.messages[c.id]);
-      c.unread = e.unread === 0 && lastMsg?.side === 'out' ? 0 : Math.max(Number(c.unread) || 0, e.unread);
+      const viewing = openwaIsOpenVisibleChat(c);
+      c.unread = viewing || (e.unread === 0 && lastMsg?.side === 'out') ? 0 : Math.max(Number(c.unread) || 0, e.unread);
       if (e.pinned === true) {
         c.pinned = true;
         c.waPinned = true;
@@ -5495,7 +5496,21 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
     // What was fetched while catching up is not news: no unread count of its own, no signal, no translation.
     if (!e.fromMe && !e.history) {
       const closed = lcIsClosed(c);
-      c.unread = (Number(c.unread) || 0) + 1;
+      const visibleHere = openwaIsOpenVisibleChat(c);
+      if (visibleHere) {
+        if ((Number(c.unread) || 0) > 0) c.unread = 0;
+      } else {
+        c.unread = (Number(c.unread) || 0) + 1;
+      }
+      if (!visibleHere || !document.hasFocus()) {
+        const body = openwaSnippet(c, message) || text || '发来了一条新消息';
+        window.WA_NOTIFY?.notify({
+          title: closed ? `${c.name}（复联来信）` : (c.name || '新客户消息'),
+          body,
+          tag: 'wa-msg-' + c.id,
+          onClick: () => openwaFocusCustomer(c.id),
+        });
+      }
       if (closed) lcLog(c.id, 'inbound', '已结束跟进的客户主动发来新消息（触发复联信号）');
       if (typeof aiMarkCandidatesStale === 'function') aiMarkCandidatesStale(c.id);
     } else if (e.fromMe && !e.history) {
@@ -6092,6 +6107,95 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
       openwaCall('POST', 'sync', {}).catch(() => {});
     }
   });
+
+  // ---- WhatsApp-aligned auto-read, dynamic tab unread badge & due-task desktop alerts ----
+  function openwaIsOpenVisibleChat(c) {
+    if (!c || ui.view !== 'inbox' || !fid.chatOpen) return false;
+    if (selectedCustomer() !== c) return false;
+    if (document.visibilityState !== 'visible') return false;
+    const box = $('#messages');
+    if (box && box.dataset.customer === c.id) {
+      return box.scrollHeight - box.clientHeight - box.scrollTop <= 180;
+    }
+    return true;
+  }
+  function openwaFocusCustomer(customerId) {
+    const c = customer(customerId);
+    if (!c || !myCustomers().includes(c)) return;
+    if (ui.account !== 'all' && ui.account !== c.account) ui.account = 'all';
+    ui.customer = c.id;
+    ui.mobileChat = true;
+    fid.waTab = 'chat';
+    fid.chatOpen = true;
+    if ((Number(c.unread) || 0) > 0) {
+      c.unread = 0;
+      persist();
+    }
+    navigate('inbox');
+    openwaSyncBadges();
+    requestAnimationFrame(openwaShowEnd);
+  }
+  function openwaSyncBadges() {
+    const unreadChats = myCustomers().filter(c => (Number(c.unread) || 0) > 0).length;
+    window.WA_NOTIFY?.setBadge(unreadChats, { baseTitle: 'WA Desk SCRM', tone: 'unread' });
+  }
+  function openwaMarkActiveRead() {
+    if (ui.view !== 'inbox' || !fid.chatOpen || document.visibilityState !== 'visible') return;
+    const c = selectedCustomer();
+    if (!c || !(Number(c.unread) || 0)) return;
+    c.unread = 0;
+    persist();
+    openwaSyncBadges();
+    openwaRefresh();
+  }
+  window.addEventListener('focus', () => openwaMarkActiveRead());
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'visible') openwaMarkActiveRead();
+  });
+  document.addEventListener('pointerdown', event => {
+    if (event.target.closest?.('.chat-pane')) openwaMarkActiveRead();
+  }, true);
+  document.addEventListener('focusin', event => {
+    if (event.target?.id === 'composer-text') openwaMarkActiveRead();
+  });
+
+  const openwaRenderForBadges = render;
+  render = function() {
+    openwaRenderForBadges();
+    openwaSyncBadges();
+  };
+
+  const openwaNotifiedTasks = new Set();
+  let openwaTaskNotifyBooted = false;
+  function openwaCheckDueTaskNotify() {
+    if (window.WA_SITE?.halted?.()) return;
+    const nowMs = Date.now();
+    const tasks = Array.isArray(data.tasks) ? data.tasks : [];
+    for (const t of tasks) {
+      if (!t || t.done || !t.id || !t.due) continue;
+      const dueMs = typeof lcTaskStartMs === 'function' ? lcTaskStartMs(t.due) : Date.parse(t.due);
+      if (!Number.isFinite(dueMs)) continue;
+      if (!openwaTaskNotifyBooted) {
+        // On page boot, skip stale tasks already past due by > 10 minutes so reload never spams old alerts.
+        if (dueMs < nowMs - 10 * 60 * 1000) { openwaNotifiedTasks.add(t.id); continue; }
+      }
+      if (dueMs <= nowMs && !openwaNotifiedTasks.has(t.id)) {
+        openwaNotifiedTasks.add(t.id);
+        const c = customer(t.customer);
+        window.WA_NOTIFY?.notify({
+          title: `跟进提醒 · ${c?.name || '客户待办'}`,
+          body: t.title || '有一项计划跟进已到时间',
+          tag: 'wa-task-' + t.id,
+          urgent: t.priority === 'high',
+          onClick: () => navigate('followups'),
+        });
+      }
+    }
+    openwaTaskNotifyBooted = true;
+  }
+  setTimeout(openwaCheckDueTaskNotify, 4000);
+  setInterval(openwaCheckDueTaskNotify, 60000);
+  setTimeout(openwaSyncBadges, 0);
   setTimeout(openwaListen, 0);
 
   const dashboardFollowFilters = { all:'全部', overdue:'逾期', today:'今天', later:'以后' };
@@ -8478,7 +8582,19 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
   const AI_TRANSLATE_PAUSE_MS = 60000;   // … and nothing more is asked for this long
   const aiWaiting = [];                  // [customer, message] pairs waiting for their turn
   const aiAsked = new Set();             // ids of the messages that wait or are on their way
+  const aiTranslateFailed = new Set();   // ids of messages whose automatic translation failed (offers retry)
   let aiOnTheWay = 0, aiFailuresInARow = 0, aiPausedUntil = 0;
+
+  function aiTranslationPendingHTML(c, m) {
+    if (!m || m.revoked || m.translated || !ui.receiveTranslation) return '';
+    if (aiAsked.has(m.id)) {
+      return `<div class="message-translation is-pending" role="status"><span class="translation-label">${icon('LoaderCircle')}正在翻译…</span><span class="ai-trans-dots" aria-hidden="true"><i></i><i></i><i></i></span></div>`;
+    }
+    if (aiTranslateFailed.has(m.id)) {
+      return `<div class="message-translation is-failed"><button type="button" class="fid-link ai-trans-retry" data-ai-retranslate="${esc(m.id)}">${icon('RotateCw')}译文获取失败 · 点击重试</button></div>`;
+    }
+    return '';
+  }
 
   // Whether a message has words to translate: not the note that stands for a picture or a file, not a
   // withdrawn message, not a text without letters. A transcribed incoming voice note translates its transcript.
@@ -8499,9 +8615,12 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
     const settings = aiSettings();
     if (!settings.enabled['translate.inbound'] || !aiRuntime.provider || Date.now() < aiPausedUntil) return;
     const pairs = messages.filter(message => aiWantsTranslation(message, settings.readLanguage)).map(message => [c, message]);
-    for (const [, message] of pairs) aiAsked.add(message.id);
+    for (const [, message] of pairs) { aiTranslateFailed.delete(message.id); aiAsked.add(message.id); }
     if (first) aiWaiting.unshift(...pairs);
     else aiWaiting.push(...pairs);
+    if (pairs.length && ui.view === 'inbox' && $('#messages')?.dataset.customer === c.id) {
+      queueMicrotask(() => aiRedraw(c));
+    }
     aiTranslateNext();
   }
   function aiTranslateNext() {
@@ -8516,22 +8635,38 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
         if (aiHalted()) return aiStopQueues();
         if (result.ok && !message.revoked && (voice ? aiVoiceText(message) === text : message.text === text)) {
           aiFailuresInARow = 0;
+          aiTranslateFailed.delete(message.id);
           message.translatedTo = language;
           if (result.text.trim() === text.trim()) delete message.translated;
           else message.translated = result.text;
           if (message.translated && c.preview === text) c.translation = message.translated;
           persist();
           aiRedraw(c);
-        } else if (!result.ok && !result.skipped && ++aiFailuresInARow >= AI_TRANSLATE_GIVE_UP) {
-          // The service does not answer: what waits is let go, and asked for again when its conversation is
-          // drawn after the pause.
-          for (const [, waiting] of aiWaiting.splice(0)) aiAsked.delete(waiting.id);
-          aiFailuresInARow = 0;
-          aiPausedUntil = Date.now() + AI_TRANSLATE_PAUSE_MS;
+        } else {
+          if (!result.ok && !result.skipped) {
+            aiTranslateFailed.add(message.id);
+            if (++aiFailuresInARow >= AI_TRANSLATE_GIVE_UP) {
+              // The service does not answer: what waits is let go, and asked for again when its conversation is
+              // drawn after the pause.
+              for (const [, waiting] of aiWaiting.splice(0)) aiAsked.delete(waiting.id);
+              aiFailuresInARow = 0;
+              aiPausedUntil = Date.now() + AI_TRANSLATE_PAUSE_MS;
+            }
+          }
+          aiRedraw(c);
         }
         aiTranslateNext();
       });
     }
+  }
+  function aiRetryTranslate(messageId) {
+    const c = selectedCustomer(), message = c && (data.messages[c.id] || []).find(m => m.id === messageId);
+    if (!c || !message) return;
+    aiPausedUntil = 0;
+    aiFailuresInARow = 0;
+    aiTranslateFailed.delete(message.id);
+    delete message.translatedTo;
+    aiTranslateSoon(c, [message], true);
   }
   // One message that has just arrived or was changed.
   function aiTranslateInbound(c, message) {
@@ -8549,6 +8684,8 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
     preview.innerHTML = previewHTML(c);
     paintIcons(preview);
     aiSyncDraftHint(c);
+    const sendBtn = document.querySelector('[data-action="send"]');
+    if (sendBtn) sendBtn.classList.toggle('is-translating', aiDraftPending.has(c.id));
   }
   function aiDraftBadge(c) {
     const state = aiDraftHint(c);
@@ -9302,7 +9439,12 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
   // Legacy translation-preview hook kept clean for normal outbound translations.
   const aiBasePreview = previewHTML;
   previewHTML = function(c) {
-    const d = draft(c), html = aiBasePreview(c), lang = aiCustomerLanguage(c);
+    const pending = c && aiDraftPending.get(c.id);
+    const lang = aiCustomerLanguage(c);
+    if (pending) {
+      return `<div class="translation-preview is-pending" role="status" aria-live="polite"><small>${icon('LoaderCircle')}<span>${pending.rewrite ? `正在改写为${esc(lang || '目标语言')}…` : `正在翻译为${esc(lang || '目标语言')}…`}</span></small><div class="ai-trans-skeleton" aria-hidden="true"><span></span><span></span></div></div>`;
+    }
+    const d = draft(c), html = aiBasePreview(c);
     if (!d.translated || d.rewritten !== d.translated) return html;
     return html.replace(`<small>发送前预览 · ${esc(lang)}译文</small>${esc(d.translated)}</div>`,
       () => `<small>改写后 · ${esc(lang)}</small>${esc(d.translated)}${d.meaning ? `<span class="ai-rewrite-meaning"><b>意思</b>${esc(d.meaning)}</span>` : ''}</div>`);
@@ -9631,12 +9773,18 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
       if (aiGuardNeutral(result.text) || aiAsked.has(message.id)) return true;
       const readLang = aiSettings().readLanguage;
       aiAsked.add(message.id);
+      aiRedraw(c);
       return aiRun('translate.inbound', { text: result.text, to: aiSettings().readLanguage }, { customerId: c.id }).then(translated => {
         aiAsked.delete(message.id);
-        if (aiHalted() || !translated.ok || message.revoked) return true;
-        message.translatedTo = readLang;
-        if (translated.text.trim() !== result.text.trim()) message.translated = translated.text;
-        persist();
+        if (aiHalted() || message.revoked) return true;
+        if (translated.ok) {
+          aiTranslateFailed.delete(message.id);
+          message.translatedTo = readLang;
+          if (translated.text.trim() !== result.text.trim()) message.translated = translated.text;
+          persist();
+        } else if (!translated.skipped) {
+          aiTranslateFailed.add(message.id);
+        }
         aiRedraw(c);
         return true;
       });
@@ -9989,6 +10137,8 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
     if (event.target.id === 'ai-shortcut-key') aiShortcutRecord(true);
     const ask = event.target.closest?.('[data-ai-transcribe]');
     if (ask) aiTranscribe(ask.dataset.aiTranscribe);
+    const retryTrans = event.target.closest?.('[data-ai-retranslate]');
+    if (retryTrans) aiRetryTranslate(retryTrans.dataset.aiRetranslate);
   });
 
   // Every time the page is drawn with a conversation on screen, untranslated messages and latest voice notes are queued.
@@ -9999,6 +10149,8 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
       aiResizeComposer();
       const ghostTa = $('#ai-ghost-edit-text');
       if (ghostTa) ghostTa.style.height = Math.min(220, Math.max(66, ghostTa.scrollHeight + 4)) + 'px';
+      const activeC = selectedCustomer(), sendBtn = document.querySelector('[data-action="send"]');
+      if (sendBtn) sendBtn.classList.toggle('is-translating', Boolean(activeC && aiDraftPending.has(activeC.id)));
     } else aiResetVoiceDwell();
     if (aiHalted()) { aiResetVoiceDwell(); return aiStopQueues(); }
     const box = $('#messages'), c = ui.view === 'inbox' && box ? customer(box.dataset.customer) : null;

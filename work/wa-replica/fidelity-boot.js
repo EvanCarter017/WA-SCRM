@@ -354,6 +354,7 @@
     $('.skip-link').hidden = false;
     $('.fid-sign-out').title = `已登录：${user.name}（${user.username}）`;
     window.WA_OPENWA_TRACKER?.init();
+    window.WA_NOTIFY?.mount(document.querySelector('[data-wa-notify-host="app"]'));
     window.WA_START();
     // A new sub-site, or one with a new member entry, is saved right away.
     save(data);
@@ -1263,6 +1264,382 @@
       init,
       refresh,
       get: () => data,
+    };
+  })();
+
+  // ============================================================================
+  // Brand Logo, Dynamic Tab Badge Favicon & Windows Desktop Notification Engine
+  // ============================================================================
+  (() => {
+    const PREF_KEY = 'wa_scrm_notify_prefs_v1';
+    const DEFAULT_BASE_TITLE = 'WA Desk SCRM';
+    const BRAND_SVG_RAW = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 40 40"><defs><linearGradient id="g" x1="4" y1="3" x2="36" y2="37" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="#10b981"/><stop offset="52%" stop-color="#0d9488"/><stop offset="100%" stop-color="#2563eb"/></linearGradient></defs><rect width="40" height="40" rx="11" fill="url(#g)"/><path d="M20 8.5C13.37 8.5 8 13.42 8 19.5c0 2.48.9 4.77 2.42 6.62L9.2 31.3a.85.85 0 0 0 1.07 1.02l5.26-1.56c1.38.48 2.89.74 4.47.74 6.63 0 12-4.92 12-11S26.63 8.5 20 8.5Z" fill="#ffffff"/><path d="M13.5 16.5l2.55 6.8 3.95-5.15 3.95 5.15 2.55-6.8" fill="none" stroke="url(#g)" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/><circle cx="30.5" cy="9.5" r="3.2" fill="#34d399" stroke="#ffffff" stroke-width="1.6"/></svg>`;
+    const BRAND_SVG_URI = 'data:image/svg+xml,' + encodeURIComponent(BRAND_SVG_RAW);
+
+    function loadPrefs() {
+      try {
+        const raw = JSON.parse(localStorage.getItem(PREF_KEY) || '{}');
+        return { desktop: raw.desktop !== false, sound: raw.sound !== false };
+      } catch {
+        return { desktop: true, sound: true };
+      }
+    }
+    let prefs = loadPrefs();
+    function savePrefs() {
+      try { localStorage.setItem(PREF_KEY, JSON.stringify(prefs)); } catch {}
+    }
+
+    const escHtml = text => String(text ?? '').replace(/[&<>"']/g, ch => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[ch]);
+    const canNotifyAPI = () => Boolean(typeof Notification === 'function' && window.isSecureContext);
+    const permState = () => (canNotifyAPI() ? Notification.permission : 'insecure');
+
+    // Offscreen 64x64 brand bitmap cached for crisp Canvas favicon badges & Windows Notification icons.
+    let baseImgPromise = null;
+    let basePngUrl = '';
+    function loadBaseImage() {
+      if (baseImgPromise) return baseImgPromise;
+      baseImgPromise = new Promise(resolve => {
+        const img = new Image();
+        img.onload = () => {
+          try {
+            const c = document.createElement('canvas');
+            c.width = 64;
+            c.height = 64;
+            const ctx = c.getContext('2d');
+            if (ctx) {
+              ctx.drawImage(img, 0, 0, 64, 64);
+              basePngUrl = c.toDataURL('image/png');
+            }
+          } catch {}
+          resolve(img);
+        };
+        img.onerror = () => resolve(null);
+        img.src = BRAND_SVG_URI;
+      });
+      return baseImgPromise;
+    }
+
+    function ensureFaviconLink() {
+      let link = document.getElementById('wa-favicon') || document.querySelector('link[rel~="icon"]');
+      if (!link) {
+        link = document.createElement('link');
+        link.id = 'wa-favicon';
+        link.rel = 'icon';
+        document.head.appendChild(link);
+      }
+      return link;
+    }
+
+    let lastBadgeKey = '';
+    function drawFavicon(count, tone) {
+      const link = ensureFaviconLink();
+      if (!count) {
+        link.type = 'image/svg+xml';
+        link.href = BRAND_SVG_URI;
+        return;
+      }
+      loadBaseImage().then(img => {
+        try {
+          const c = document.createElement('canvas');
+          c.width = 64;
+          c.height = 64;
+          const ctx = c.getContext('2d');
+          if (!ctx) return;
+          if (img) ctx.drawImage(img, 0, 0, 64, 64);
+          const label = count > 99 ? '99+' : String(count);
+          const fill = tone === 'danger' ? '#ef4444' : '#25d366';
+          const pillW = label.length >= 3 ? 44 : label.length === 2 ? 36 : 28;
+          const pillH = 28;
+          const rx = 64 - pillW - 1;
+          const ry = 1;
+          const r = pillH / 2;
+          ctx.beginPath();
+          ctx.moveTo(rx + r, ry);
+          ctx.arcTo(rx + pillW, ry, rx + pillW, ry + pillH, r);
+          ctx.arcTo(rx + pillW, ry + pillH, rx, ry + pillH, r);
+          ctx.arcTo(rx, ry + pillH, rx, ry, r);
+          ctx.arcTo(rx, ry, rx + pillW, ry, r);
+          ctx.closePath();
+          ctx.fillStyle = fill;
+          ctx.fill();
+          ctx.lineWidth = 3.2;
+          ctx.strokeStyle = '#ffffff';
+          ctx.stroke();
+          ctx.fillStyle = '#ffffff';
+          ctx.font = `800 ${label.length >= 3 ? 15 : 18}px system-ui, -apple-system, sans-serif`;
+          ctx.textAlign = 'center';
+          ctx.textBaseline = 'middle';
+          ctx.fillText(label, rx + pillW / 2, ry + pillH / 2 + 1);
+          link.type = 'image/png';
+          link.href = c.toDataURL('image/png');
+        } catch {}
+      });
+    }
+
+    function setBadge(rawCount, { baseTitle = DEFAULT_BASE_TITLE, tone = 'unread' } = {}) {
+      const count = Math.max(0, Math.floor(Number(rawCount) || 0));
+      const key = `${count}|${tone}|${baseTitle}`;
+      if (key === lastBadgeKey) return;
+      lastBadgeKey = key;
+      document.title = count > 0 ? `(${count > 99 ? '99+' : count}) ${baseTitle}` : baseTitle;
+      drawFavicon(count, tone);
+    }
+
+    // Gentle synthesized notification chime (no external audio asset required).
+    let audioCtx = null;
+    let lastChimeAt = 0;
+    function unlockAudio() {
+      try {
+        const Ctx = window.AudioContext || window.webkitAudioContext;
+        if (!Ctx) return;
+        if (!audioCtx) audioCtx = new Ctx();
+        if (audioCtx.state === 'suspended') audioCtx.resume().catch(() => {});
+      } catch {}
+    }
+    ['pointerdown', 'keydown'].forEach(ev => document.addEventListener(ev, unlockAudio, { once: true, passive: true }));
+
+    function playChime(urgent = false) {
+      if (!prefs.sound) return;
+      const now = Date.now();
+      if (now - lastChimeAt < 1400) return;
+      lastChimeAt = now;
+      try {
+        const Ctx = window.AudioContext || window.webkitAudioContext;
+        if (!Ctx) return;
+        if (!audioCtx) audioCtx = new Ctx();
+        if (audioCtx.state === 'suspended') audioCtx.resume().catch(() => {});
+        const t0 = audioCtx.currentTime;
+        const notes = urgent ? [784, 1046.5] : [659.25, 880];
+        notes.forEach((freq, i) => {
+          const osc = audioCtx.createOscillator();
+          const gain = audioCtx.createGain();
+          osc.type = 'sine';
+          osc.frequency.setValueAtTime(freq, t0 + i * 0.11);
+          gain.gain.setValueAtTime(0.0001, t0 + i * 0.11);
+          gain.gain.exponentialRampToValueAtTime(0.075, t0 + i * 0.11 + 0.018);
+          gain.gain.exponentialRampToValueAtTime(0.0001, t0 + i * 0.11 + 0.24);
+          osc.connect(gain);
+          gain.connect(audioCtx.destination);
+          osc.start(t0 + i * 0.11);
+          osc.stop(t0 + i * 0.11 + 0.26);
+        });
+      } catch {}
+    }
+
+    function showToast(msg) {
+      const el = $('#toast');
+      if (!el) return;
+      el.textContent = msg;
+      el.classList.add('show');
+      clearTimeout(showToast.timer);
+      showToast.timer = setTimeout(() => el.classList.remove('show'), 3200);
+    }
+
+    const activeNotes = new Map();
+    function notify({ title, body = '', tag = '', onClick = null, urgent = false, forceDesktop = false } = {}) {
+      if (!title) return false;
+      playChime(urgent);
+      if (!prefs.desktop && !forceDesktop) return false;
+      if (!canNotifyAPI() || Notification.permission !== 'granted') return false;
+      try {
+        if (tag && activeNotes.has(tag)) {
+          try { activeNotes.get(tag).close(); } catch {}
+          activeNotes.delete(tag);
+        }
+        const n = new Notification(String(title).slice(0, 80), {
+          body: String(body || '').slice(0, 180),
+          tag: tag || undefined,
+          icon: basePngUrl || BRAND_SVG_URI,
+          badge: basePngUrl || BRAND_SVG_URI,
+          silent: false,
+        });
+        if (tag) activeNotes.set(tag, n);
+        n.onclick = () => {
+          try { window.focus(); } catch {}
+          try { n.close(); } catch {}
+          if (typeof onClick === 'function') onClick();
+        };
+        n.onclose = () => { if (tag && activeNotes.get(tag) === n) activeNotes.delete(tag); };
+        setTimeout(() => { try { n.close(); } catch {} }, urgent ? 12000 : 8000);
+        return true;
+      } catch {
+        return false;
+      }
+    }
+
+    async function requestPermission({ sendConfirm = true } = {}) {
+      if (!canNotifyAPI()) {
+        showToast('当前为 HTTP 协议，绑定 HTTPS 域名后即可自动开启 Windows 右下角通知。');
+        renderAllControls();
+        return 'insecure';
+      }
+      try {
+        const res = await Notification.requestPermission();
+        if (res === 'granted') {
+          prefs.desktop = true;
+          savePrefs();
+          if (sendConfirm) {
+            notify({ title: 'WA Desk SCRM 桌面通知已开启', body: '有新客户消息或待办提醒时，将在 Windows 右下角弹出提示。', tag: 'wa-notify-welcome', forceDesktop: true });
+          }
+          showToast('Windows 桌面通知已开启。');
+        } else if (res === 'denied') {
+          showToast('浏览器已拦截通知权限，请点击地址栏左侧图标设为「允许」。');
+        }
+        renderAllControls();
+        return res;
+      } catch {
+        return permState();
+      }
+    }
+
+    let popEl = null;
+    let popAnchor = null;
+    const mountedHosts = new Set();
+
+    function statusMeta() {
+      const p = permState();
+      if (p === 'granted' && prefs.desktop) return { cls: 'is-on', label: '桌面通知已开', tip: 'Windows 右下角弹窗已开启，点击管理通知与提示音' };
+      if (p === 'default' && prefs.desktop) return { cls: 'is-ask', label: '开启桌面通知', tip: '点击授权 Windows 右下角系统通知' };
+      if (p === 'denied') return { cls: 'is-warn', label: '通知被拦截', tip: '浏览器已阻止通知，请点击查看恢复说明' };
+      if (p === 'insecure') return { cls: prefs.sound ? 'is-http' : 'is-off', label: prefs.sound ? '提示音已开' : '通知已静音', tip: '绑定 HTTPS 域名后自动启用 Windows 桌面弹窗，点击查看设置' };
+      return { cls: 'is-off', label: '通知已暂停', tip: '桌面通知已关闭，点击重新开启' };
+    }
+
+    function renderHost(host) {
+      if (!host || !host.isConnected) { mountedHosts.delete(host); return; }
+      const st = statusMeta();
+      host.innerHTML = `<button type="button" class="wa-notify-pill ${st.cls}" data-wa-notify-toggle="1" title="${escHtml(st.tip)}" aria-haspopup="dialog" aria-expanded="${Boolean(popEl && !popEl.hidden && popAnchor === host.firstElementChild)}"><span class="wa-notify-dot" aria-hidden="true"></span><span>${escHtml(st.label)}</span></button>`;
+    }
+    function renderAllControls() {
+      for (const h of [...mountedHosts]) renderHost(h);
+      if (popEl && !popEl.hidden) renderPopover();
+    }
+
+    function ensurePopover() {
+      if (popEl && popEl.isConnected) return popEl;
+      popEl = document.createElement('div');
+      popEl.id = 'wa-notify-pop';
+      popEl.className = 'wa-notify-pop';
+      popEl.setAttribute('role', 'dialog');
+      popEl.setAttribute('aria-label', '桌面通知与提示音设置');
+      popEl.hidden = true;
+      document.body.appendChild(popEl);
+      return popEl;
+    }
+
+    function positionPopover(anchor) {
+      if (!popEl || !anchor) return;
+      const r = anchor.getBoundingClientRect();
+      const w = popEl.offsetWidth || 320;
+      const left = Math.max(10, Math.min(window.innerWidth - w - 10, r.right - w));
+      popEl.style.left = `${left}px`;
+      popEl.style.top = `${Math.min(window.innerHeight - 160, r.bottom + 8)}px`;
+    }
+
+    function renderPopover() {
+      const box = ensurePopover();
+      const p = permState();
+      const stateBadge = p === 'granted'
+        ? '<span class="wa-notify-tag is-on">已授权</span>'
+        : p === 'default'
+          ? '<span class="wa-notify-tag is-ask">待授权</span>'
+          : p === 'denied'
+            ? '<span class="wa-notify-tag is-warn">已拦截</span>'
+            : '<span class="wa-notify-tag is-http">等待 HTTPS</span>';
+      const hint = p === 'insecure'
+        ? `<div class="wa-notify-hint">浏览器规定 Windows 原生桌面通知仅在 <strong>HTTPS 域名</strong> 或 <code>localhost</code> 下生效。绑定域名启用 HTTPS 后会自动直通；若需在当前 HTTP 地址提前验证，可在 Chrome/Edge 打开 <code>chrome://flags/#unsafely-treat-insecure-origin-as-secure</code> 加入 <code>${escHtml(location.origin)}</code>。</div>`
+        : p === 'denied'
+          ? '<div class="wa-notify-hint">当前站点通知权限已被浏览器拒绝。请点击浏览器地址栏左侧图标，将「通知」切换为「允许」后刷新。</div>'
+          : p === 'default'
+            ? '<div class="wa-notify-hint">点击下方「立即授权桌面通知」，新客户来信或待办到期时将在 Windows 右下角自动弹窗提醒。</div>'
+            : '<div class="wa-notify-hint">已就绪：切到其他窗口或标签页时，收到新消息、复联提醒与待办到期均会弹出 Windows 右下角通知，点击可直达对应会话。</div>';
+      box.innerHTML = `<div class="wa-notify-head"><strong>桌面通知与提醒</strong>${stateBadge}</div>
+        <label class="wa-notify-row"><span><strong>Windows 桌面弹窗</strong><small>新消息 / 待办到期 / 异常预警</small></span><input type="checkbox" data-wa-notify-pref="desktop" ${prefs.desktop ? 'checked' : ''}></label>
+        <label class="wa-notify-row"><span><strong>新消息提示音</strong><small>后台来信时播放轻柔提示音</small></span><input type="checkbox" data-wa-notify-pref="sound" ${prefs.sound ? 'checked' : ''}></label>
+        ${hint}
+        <div class="wa-notify-foot">
+          ${p === 'default' ? '<button type="button" class="fid-btn blue slim" data-wa-notify-ask="1">立即授权桌面通知</button>' : ''}
+          <button type="button" class="fid-btn slim" data-wa-notify-test="1">发送测试通知</button>
+        </div>`;
+    }
+
+    function openPopover(anchor) {
+      const box = ensurePopover();
+      popAnchor = anchor;
+      renderPopover();
+      box.hidden = false;
+      positionPopover(anchor);
+      renderAllControls();
+    }
+    function closePopover() {
+      if (popEl) popEl.hidden = true;
+      popAnchor = null;
+      renderAllControls();
+    }
+
+    document.addEventListener('click', event => {
+      const btn = event.target.closest?.('[data-wa-notify-toggle]');
+      if (btn) {
+        event.preventDefault();
+        if (permState() === 'default' && (!popEl || popEl.hidden)) {
+          void requestPermission({ sendConfirm: true });
+          return;
+        }
+        if (popEl && !popEl.hidden && popAnchor === btn) closePopover();
+        else openPopover(btn);
+        return;
+      }
+      if (event.target.closest?.('[data-wa-notify-ask]')) {
+        event.preventDefault();
+        void requestPermission({ sendConfirm: true });
+        return;
+      }
+      if (event.target.closest?.('[data-wa-notify-test]')) {
+        event.preventDefault();
+        unlockAudio();
+        const sent = notify({ title: 'WA Desk SCRM · 通知测试', body: '这是一条来自工作台的 Windows 桌面通知，点击可切回窗口。', tag: 'wa-notify-test', forceDesktop: true });
+        if (!sent) {
+          if (permState() === 'default') void requestPermission({ sendConfirm: true });
+          else if (permState() === 'insecure') showToast('已播放提示音；绑定 HTTPS 域名后将同步弹出 Windows 右下角桌面卡片。');
+          else showToast('浏览器未授予桌面通知权限，请检查地址栏通知设置。');
+        } else {
+          showToast('已发送 Windows 桌面测试通知。');
+        }
+        return;
+      }
+      if (popEl && !popEl.hidden && !popEl.contains(event.target)) closePopover();
+    });
+    document.addEventListener('change', event => {
+      const key = event.target?.dataset?.waNotifyPref;
+      if (!key) return;
+      prefs[key] = Boolean(event.target.checked);
+      savePrefs();
+      if (key === 'desktop' && prefs.desktop && permState() === 'default') void requestPermission({ sendConfirm: true });
+      renderAllControls();
+    });
+    document.addEventListener('keydown', event => {
+      if (event.key === 'Escape' && popEl && !popEl.hidden) closePopover();
+    });
+    window.addEventListener('resize', () => {
+      if (popEl && !popEl.hidden && popAnchor) positionPopover(popAnchor);
+    });
+
+    function mount(host) {
+      if (!host) return;
+      mountedHosts.add(host);
+      renderHost(host);
+      void loadBaseImage();
+    }
+
+    window.WA_NOTIFY = {
+      mount,
+      setBadge,
+      notify,
+      requestPermission,
+      playChime,
+      getPrefs: () => ({ ...prefs }),
+      permission: permState,
+      brandSvg: BRAND_SVG_RAW,
     };
   })();
 

@@ -138,6 +138,7 @@
     loadSeq: 0,
     dirSeq: 0,
     openSeq: 0,
+    lastAlertCount: -1,
   };
 
   function paintIcons(root) {
@@ -1506,7 +1507,7 @@
       </button>`;
     return `<aside class="ms-sidebar${state.navCollapsed ? ' is-collapsed' : ''}${state.navMobileOpen ? ' is-mobile-open' : ''}" aria-label="主管导航栏">
       <div class="ms-side-brand">
-        <span class="brand-symbol" data-icon="MessagesSquare"></span>
+        <span class="brand-symbol is-custom-logo"><svg class="wa-brand-svg" viewBox="0 0 40 40" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true"><defs><linearGradient id="waDeskGradM" x1="4" y1="3" x2="36" y2="37" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="#10b981"/><stop offset="52%" stop-color="#0d9488"/><stop offset="100%" stop-color="#2563eb"/></linearGradient></defs><rect width="40" height="40" rx="11" fill="url(#waDeskGradM)"/><path d="M20 8.5C13.37 8.5 8 13.42 8 19.5c0 2.48.9 4.77 2.42 6.62L9.2 31.3a.85.85 0 0 0 1.07 1.02l5.26-1.56c1.38.48 2.89.74 4.47.74 6.63 0 12-4.92 12-11S26.63 8.5 20 8.5Z" fill="#ffffff" fill-opacity="0.97"/><path d="M13.5 16.5l2.55 6.8 3.95-5.15 3.95 5.15 2.55-6.8" stroke="url(#waDeskGradM)" stroke-width="2.55" stroke-linecap="round" stroke-linejoin="round"/><circle cx="30.5" cy="9.5" r="3.2" fill="#34d399" stroke="#ffffff" stroke-width="1.6"/></svg></span>
         <div class="ms-side-brand-text"><strong>WA Desk SCRM</strong><small>主管工作台</small></div>
       </div>
       <nav class="ms-nav">
@@ -1561,6 +1562,7 @@
           <span class="ms-top-crumb">${esc(curTitle)}</span>
           <div class="ms-top-right">
             <div class="wa-tz-switcher" data-wa-tz-host="master"></div>
+            <div class="wa-notify-host" data-wa-notify-host="master"></div>
             <span class="fid-master-user">${esc(state.user.name)}（${esc(state.user.username)}）</span>
             <button type="button" class="fid-btn slim" data-master="leave">${icon('LogOut')}退出登录</button>
           </div>
@@ -1570,6 +1572,24 @@
     </div>`;
     paintIcons(root);
     window.WA_TZ?.mount(root.querySelector('[data-wa-tz-host]'));
+    window.WA_NOTIFY?.mount(root.querySelector('[data-wa-notify-host]'));
+    const alertTotal = sum.alertSites + sum.over4h;
+    window.WA_NOTIFY?.setBadge(alertTotal, { baseTitle: 'WA Desk SCRM · 主管工作台', tone: 'danger' });
+    if (!state.loading && !state.failed) {
+      if (state.lastAlertCount >= 0 && alertTotal > state.lastAlertCount) {
+        const parts = [];
+        if (sum.alertSites) parts.push(`${sum.alertSites} 个号码异常`);
+        if (sum.over4h) parts.push(`${sum.over4h} 位客户超 4h 未回`);
+        window.WA_NOTIFY?.notify({
+          title: '主管预警 · 团队状态变动',
+          body: parts.join('，') || '有新的团队 SLA 预警需要关注',
+          tag: 'wa-master-alert',
+          urgent: true,
+          onClick: () => { state.open = null; state.tab = 'overview'; render(); },
+        });
+      }
+      state.lastAlertCount = alertTotal;
+    }
     showEnd();
   }
   function showEnd() {
