@@ -579,16 +579,18 @@
     const totalChats = sites.reduce((s, x) => s + (x.totalChats || 0), 0);
     const totalDeep = sites.reduce((s, x) => s + (x.deepSyncedChats || 0), 0);
     const totalSeen = sites.reduce((s, x) => s + (x.seenMessages || 0), 0);
-    const waOnline = sites.filter(x => x.waStatus === 'online').length;
+    const waOnline = sites.filter(x => x.waStatus === 'online' || x.waStatus === 'partial').length;
+    const totalAccs = sites.reduce((s, x) => s + (x.accountCount || 0), 0);
+    const onlineAccs = sites.reduce((s, x) => s + (x.onlineAccounts ?? (x.waStatus === 'online' ? (x.accountCount || 0) : 0)), 0);
     const wsBadge = ws => {
       if (!ws) return '<span class="fid-master-badge is-muted">手动部署</span>';
       const map = { ready: ['运行中', 'on'], starting: ['启动中', 'warn'], stopping: ['停止中', 'warn'], stopped: ['已停机', 'muted'], failed: ['异常', 'danger'], missing: ['未创建', 'muted'] };
       const [txt, tone] = map[ws] || [ws, 'muted'];
       return `<span class="fid-master-badge is-${tone}">${esc(txt)}</span>`;
     };
-    const waBadge = st => {
-      const map = { online: ['在线', 'on'], scan: ['待扫码', 'warn'], reconnect: ['待重连', 'danger'], unlinked: ['未绑定', 'muted'] };
-      const [txt, tone] = map[st] || ['未知', 'muted'];
+    const waBadge = s => {
+      const map = { online: ['在线', 'on'], partial: [`部分在线 (${s.onlineAccounts}/${s.accountCount})`, 'warn'], scan: ['待扫码', 'warn'], reconnect: ['待重连', 'danger'], unlinked: ['未绑定', 'muted'] };
+      const [txt, tone] = map[s.waStatus] || ['未知', 'muted'];
       return `<span class="fid-master-badge is-${tone}">${esc(txt)}</span>`;
     };
     const rows = sites.map(s => {
@@ -599,8 +601,8 @@
       return `<tr>
         <td><strong><code>${esc(s.siteId)}</code></strong>${s.disabled ? ' <span class="fid-master-badge is-muted">已封存</span>' : ''}</td>
         <td>${wsBadge(s.workspaceState)}</td>
-        <td>${waBadge(s.waStatus)}</td>
-        <td>${s.accountCount}</td>
+        <td>${waBadge(s)}</td>
+        <td>${s.accountCount > 0 ? `${s.onlineAccounts ?? (s.waStatus === 'online' ? s.accountCount : 0)} / ${s.accountCount}` : '0'}</td>
         <td>${syncCell}</td>
         <td>${fmtNum(s.seenMessages)}</td>
         <td>${fmtNum(s.eventCount)}</td>
@@ -620,8 +622,8 @@
         <span class="ms-kpi-sub">${room ? `最低保留阈值 ${fmtNum(room.minFreeMb)} MB` : '宿主机内存由编排器上报'}</span>
       </div>
       <div class="ms-kpi-card">
-        <span class="ms-kpi-label">WhatsApp 在线子站</span>
-        <strong class="ms-kpi-val">${waOnline} / ${sites.length}</strong>
+        <span class="ms-kpi-label">WhatsApp 在线子站 / 号码</span>
+        <strong class="ms-kpi-val">${waOnline} / ${sites.length} · ${onlineAccs}/${totalAccs} 号</strong>
         <span class="ms-kpi-sub">已入库单聊消息 ${fmtNum(totalSeen)} 条</span>
       </div>
       <div class="ms-kpi-card">

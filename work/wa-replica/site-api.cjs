@@ -1265,34 +1265,16 @@ function create({ dir, siteId = 'default', now, workspaces = null }) {
         }
         usageBySite.push({ siteId: id, disabled, calls: sCalls, inputChars: sIn, outputChars: sOut, byCapability: siteCaps });
 
-        // 2. Numeric-only OpenWA & deep-history backfill telemetry from wa-<id>.db (zero JIDs / phone numbers).
-        let waStatus = 'unlinked', accountCount = 0, totalChats = 0, importedChats = 0, deepSyncedChats = 0, seenMessages = 0, eventCount = 0;
+        // 2. Numeric-only OpenWA & deep-history backfill telemetry (live OpenWA /api/sessions probe + wa-<id>.db stats; zero JIDs / phone numbers).
+        let waStatus = 'unlinked', accountCount = 0, onlineAccounts = 0, totalChats = 0, importedChats = 0, deepSyncedChats = 0, seenMessages = 0, eventCount = 0;
+        let activeAccounts = [];
         if (fs.existsSync(waFile)) {
           let wdb = null;
           try {
             wdb = new DatabaseSync(waFile, { readOnly: true });
             wdb.exec('PRAGMA busy_timeout = 5000');
-            const activeIds = wdb.prepare('SELECT id FROM account').all().map(r => r.id);
-            accountCount = activeIds.length;
-            if (activeIds.length) {
-              const accStmt = wdb.prepare("SELECT name, body FROM event WHERE account = ? AND name IN ('session.status', 'session.authenticated', 'session.disconnected') ORDER BY seq DESC LIMIT 1");
-              const states = [];
-              for (const accId of activeIds) {
-                const latest = accStmt.get(accId);
-                if (!latest) { states.push('scan'); continue; }
-                if (latest.name === 'session.authenticated') states.push('online');
-                else if (latest.name === 'session.disconnected') states.push('reconnect');
-                else {
-                  try {
-                    const st = String(JSON.parse(latest.body).status || '').toLowerCase();
-                    if (st === 'working' || st === 'authenticated' || st === 'ready') states.push('online');
-                    else if (['qr_ready', 'scan_qr_code', 'starting', 'initializing', 'created', 'authenticating'].includes(st)) states.push('scan');
-                    else states.push('reconnect');
-                  } catch { states.push('reconnect'); }
-                }
-              }
-              waStatus = states.includes('online') ? 'online' : states.includes('scan') ? 'scan' : 'reconnect';
-            }
+            activeAccounts = wdb.prepare('SELECT id, session FROM account').all();
+            accountCount = activeAccounts.length;
             const cols = wdb.prepare('PRAGMA table_info(chat)').all().map(c => c.name);
             const hasDeep = cols.includes('deep_synced');
             const chatStats = wdb.prepare(`SELECT COUNT(*) AS total, COALESCE(SUM(CASE WHEN imported = 1 THEN 1 ELSE 0 END), 0) AS imp${hasDeep ? ', COALESCE(SUM(CASE WHEN deep_synced = 1 THEN 1 ELSE 0 END), 0) AS deep' : ', 0 AS deep'} FROM chat`).get();
@@ -1309,6 +1291,7 @@ function create({ dir, siteId = 'default', now, workspaces = null }) {
           ...(ws ? { workspaceState: ws } : {}),
           waStatus,
           accountCount,
+          onlineAccounts,
           totalChats,
           importedChats,
           deepSyncedChats,
@@ -1316,8 +1299,88 @@ function create({ dir, siteId = 'default', now, workspaces = null }) {
           eventCount,
           siteDbBytes: fileSize(siteFile),
           waDbBytes: fileSize(waFile),
+          _activeAccounts: activeAccounts,
+          _waFile: waFile,
         });
       }
+
+      // Probe live OpenWA session status in parallel for all sites with bound accounts (avoids stale/out-of-order webhook retries).
+      const mapLiveSession = st => {
+        const s = String(st || '').toLowerCase();
+        if (s === 'ready' || s === 'working' || s === 'authenticated') return 'online';
+        if (['qr_ready', 'scan_qr_code', 'starting', 'initializing', 'created', 'authenticating'].includes(s)) return 'scan';
+        return 'reconnect';
+      };
+      const readEnvKV = file => {
+        try {
+          const out = {};
+          for (const line of fs.readFileSync(file, 'utf8').split(/\r?\n/)) {
+            const trimmed = line.trim();
+            if (!trimmed || trimmed.startsWith('#')) continue;
+            const eq = trimmed.indexOf('=');
+            if (eq > 0) out[trimmed.slice(0, eq).trim()] = trimmed.slice(eq + 1).trim();
+          }
+          return out;
+        } catch { return null; }
+      };
+      await Promise.all(opsSites.map(async entry => {
+        const accs = entry._activeAccounts;
+        const waFile = entry._waFile;
+        delete entry._activeAccounts;
+        delete entry._waFile;
+        if (!accs.length) return;
+
+        let states = null;
+        const envPath = path.join(dir, `openwa-${entry.siteId}.env`);
+        const env = (!entry.disabled && (!entry.workspaceState || entry.workspaceState === 'ready')) ? readEnvKV(envPath) : null;
+        if (env?.OPENWA_BASE_URL && env?.OPENWA_API_KEY) {
+          try {
+            const res = await fetch(`${env.OPENWA_BASE_URL.replace(/\/$/, '')}/api/sessions`, {
+              headers: { 'X-API-Key': env.OPENWA_API_KEY },
+              signal: AbortSignal.timeout(2500),
+            });
+            if (res.ok) {
+              const list = await res.json();
+              if (Array.isArray(list)) {
+                const byId = new Map(list.map(s => [s.id, s]));
+                states = accs.map(a => mapLiveSession(byId.get(a.session)?.status));
+              }
+            }
+          } catch {}
+        }
+
+        // Fallback to local wa-<id>.db events when OpenWA container is stopped or unreachable (e.g. local/unit tests).
+        if (!states && fs.existsSync(waFile)) {
+          let wdb = null;
+          try {
+            wdb = new DatabaseSync(waFile, { readOnly: true });
+            wdb.exec('PRAGMA busy_timeout = 5000');
+            const accStmt = wdb.prepare("SELECT seq, name, body FROM event WHERE account = ? AND name IN ('session.status', 'session.authenticated', 'session.disconnected') ORDER BY seq DESC LIMIT 1");
+            const msgStmt = wdb.prepare("SELECT MAX(seq) AS seq FROM event WHERE account = ? AND name IN ('message.received', 'message.sent')");
+            states = [];
+            for (const a of accs) {
+              const latest = accStmt.get(a.id);
+              const lastMsgSeq = Number(msgStmt.get(a.id)?.seq) || 0;
+              if (!latest) { states.push(lastMsgSeq > 0 ? 'online' : 'scan'); continue; }
+              let st = 'reconnect';
+              if (latest.name === 'session.authenticated') st = 'online';
+              else if (latest.name === 'session.status') {
+                try { st = mapLiveSession(JSON.parse(latest.body).status); } catch { st = 'reconnect'; }
+              }
+              if (st === 'reconnect' && lastMsgSeq > latest.seq) st = 'online';
+              states.push(st);
+            }
+          } catch {} finally { try { wdb?.close(); } catch {} }
+        }
+
+        if (Array.isArray(states) && states.length) {
+          entry.onlineAccounts = states.filter(s => s === 'online').length;
+          if (entry.onlineAccounts === states.length) entry.waStatus = 'online';
+          else if (entry.onlineAccounts > 0) entry.waStatus = 'partial';
+          else if (states.includes('scan')) entry.waStatus = 'scan';
+          else entry.waStatus = 'reconnect';
+        }
+      }));
 
       console.log(`site tech overview read user=${actor.username} sites=${opsSites.length}`);
       return {
