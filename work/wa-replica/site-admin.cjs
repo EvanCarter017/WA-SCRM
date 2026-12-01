@@ -1,9 +1,9 @@
 // Administration tool for the accounts and the data of a sub-site. Run it on the server, as the user that runs
 // the service:
-//   node site-admin.cjs user add <username> <agent|supervisor|admin> <display name>
+//   node site-admin.cjs user add <username> <agent|supervisor|admin|tech> <display name>
 //   node site-admin.cjs user reset <username>        a new temporary password; ends the account's sessions
 //   node site-admin.cjs user disable <username>      user enable <username>
-//   node site-admin.cjs user role <username> <agent|supervisor|admin>
+//   node site-admin.cjs user role <username> <agent|supervisor|admin|tech>
 //   node site-admin.cjs user list
 //   node site-admin.cjs data export <file>           data import <file>
 // Environment: WA_SCRM_DATA_DIR (required), WA_SCRM_SITE_ID (the sub-site an agent is created for and whose

@@ -40,14 +40,18 @@ const { openMaterials, MAX_FILE_BYTES: MAX_MATERIAL_BYTES } = require('./materia
 const { RESERVED } = require('./site-provisioner.cjs');
 const { lcTaskStartMs, lcTaskIsOverdue, lcTaskIsToday, lcLocalDateStr, lcAwaitingTaskSuppressed } = require('./task-dates.cjs');
 const { checkOpenwaUpstream, readManifest: readOpenwaManifest } = require('./check-openwa-upstream.cjs');
+const aiRelay = require('./ai-relay.cjs');
 
 const COOKIE = 'scrm_sid';
 const SITE_COOKIE = 'scrm_site';
 const MAX_BODY = 8 * 1024 * 1024;
 // The fields that can be taken out for good, leaving no trace (see purge in site-data.cjs).
 const PURGEABLE = ['priceList'];
-const SHARED_KEYS = ['sharedPriceList', 'sharedQuickReplies', 'sharedTagGroups', 'sharedPersonas'];
+const SHARED_KEYS = ['sharedPriceList', 'sharedQuickReplies', 'sharedTagGroups', 'sharedPersonas', 'sharedAiConfig'];
 const SHARED_PURGEABLE = ['sharedPriceList'];
+const SHARED_AI_CAPS = ['translate.inbound', 'translate.outbound', 'voice.transcribe', 'reply.rewrite'];
+const SHARED_AI_LANGS = new Set(['中文', 'English', 'Español', 'Português', 'Français', 'Deutsch', 'Русский', 'العربية', '日本語', '한국어', 'Tiếng Việt', 'Bahasa Indonesia']);
+const SHARED_AI_TONES = new Set(['casual', 'friendly']);
 const SITE_ID = /^[a-z0-9][a-z0-9-]{0,39}$/;
 const FIELD = /^[A-Za-z][A-Za-z0-9]{0,39}$/;
 const NAME_MAX = 60;
@@ -170,7 +174,47 @@ function validateSharedSet(set) {
     const def = typeof sp.defaultId === 'string' && list.some(p => p.id === sp.defaultId) ? sp.defaultId : (list[0]?.id || '');
     clean.sharedPersonas = { list, defaultId: def };
   }
+  if (Object.hasOwn(set, 'sharedAiConfig')) {
+    const cfg = set.sharedAiConfig;
+    if (!cfg || typeof cfg !== 'object' || Array.isArray(cfg)) throw problem('invalid-request');
+    const rawEnabled = cfg.enabled && typeof cfg.enabled === 'object' && !Array.isArray(cfg.enabled) ? cfg.enabled : {};
+    const enabled = {};
+    for (const cap of SHARED_AI_CAPS) {
+      if (rawEnabled[cap] !== undefined && typeof rawEnabled[cap] !== 'boolean') throw problem('invalid-request');
+      enabled[cap] = rawEnabled[cap] !== false;
+    }
+    const readLanguage = typeof cfg.readLanguage === 'string' && SHARED_AI_LANGS.has(cfg.readLanguage.trim()) ? cfg.readLanguage.trim() : '中文';
+    const tone = typeof cfg.tone === 'string' && SHARED_AI_TONES.has(cfg.tone.trim()) ? cfg.tone.trim() : 'casual';
+    if (cfg.business !== undefined && typeof cfg.business !== 'string') throw problem('invalid-request');
+    const business = String(cfg.business || '').trim().slice(0, 600);
+    if (cfg.sendGuard !== undefined && typeof cfg.sendGuard !== 'boolean') throw problem('invalid-request');
+    const sendGuard = cfg.sendGuard !== false;
+    clean.sharedAiConfig = {
+      enabled,
+      readLanguage,
+      tone,
+      business,
+      sendGuard,
+      updatedAt: typeof cfg.updatedAt === 'string' ? cfg.updatedAt.slice(0, 40) : new Date().toISOString(),
+      updatedBy: String(cfg.updatedBy || '').slice(0, 60),
+    };
+  }
   return clean;
+}
+
+function normalizeSharedAiConfig(raw) {
+  const src = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {};
+  const enabled = {};
+  for (const cap of SHARED_AI_CAPS) enabled[cap] = src.enabled?.[cap] !== false;
+  return {
+    enabled,
+    readLanguage: typeof src.readLanguage === 'string' && SHARED_AI_LANGS.has(src.readLanguage) ? src.readLanguage : '中文',
+    tone: typeof src.tone === 'string' && SHARED_AI_TONES.has(src.tone) ? src.tone : 'casual',
+    business: typeof src.business === 'string' ? src.business.slice(0, 600) : '',
+    sendGuard: src.sendGuard !== false,
+    updatedAt: typeof src.updatedAt === 'string' ? src.updatedAt : '',
+    updatedBy: typeof src.updatedBy === 'string' ? src.updatedBy : '',
+  };
 }
 
 function sendJson(res, status, body, headers = {}) {
@@ -658,8 +702,8 @@ function create({ dir, siteId = 'default', now, workspaces = null }) {
   const authenticate = req => auth.sessionUser(cookieToken(req));
   // May this request use the other services of the server (the AI relay)? Signed in, and no password change pending.
   const allows = req => { const user = authenticate(req); return Boolean(user && !user.mustChangePassword); };
-  // Who may read this sub-site's data: its own employee, and every supervisor and administrator.
-  const mayRead = user => user.role !== 'agent' || user.site === siteId;
+  // Who may read this sub-site's data: its own employee, and every supervisor and administrator (never tech ops).
+  const mayRead = user => (user.role === 'supervisor' || user.role === 'admin') || (user.role === 'agent' && user.site === siteId);
   const mayWrite = user => user.role === 'agent' && user.site === siteId;
 
   function signedIn(req, { allowPendingPassword = false } = {}) {
@@ -669,10 +713,22 @@ function create({ dir, siteId = 'default', now, workspaces = null }) {
     return user;
   }
 
-  // Who manages accounts: a supervisor or an administrator.
+  // Who manages business accounts & inspects business data: a supervisor or an administrator (never tech ops).
   function manager(req) {
     const user = signedIn(req);
-    if (user.role === 'agent') throw problem('forbidden');
+    if (user.role !== 'supervisor' && user.role !== 'admin') throw problem('forbidden');
+    return user;
+  }
+  // Who manages system / AI configuration & engine telemetry: tech ops or administrator.
+  function techOperator(req) {
+    const user = signedIn(req);
+    if (user.role !== 'tech' && user.role !== 'admin') throw problem('forbidden');
+    return user;
+  }
+  // Non-tech business roles (agents, supervisors, admins) for sales materials.
+  function businessUser(req) {
+    const user = signedIn(req);
+    if (user.role === 'tech') throw problem('forbidden');
     return user;
   }
   // The account a manager acts on: another one than their own; supervisors manage agents only, administrators manage all.
@@ -872,7 +928,7 @@ function create({ dir, siteId = 'default', now, workspaces = null }) {
     },
     // The sub-sites and the employees of each, from the accounts: what the supervisor page lists.
     'GET /api/auth/sites': async req => {
-      if (signedIn(req).role === 'agent') throw problem('forbidden');
+      manager(req);
       const sites = new Map();
       for (const account of auth.listUsers()) {
         if (account.role !== 'agent') continue;
@@ -1005,9 +1061,10 @@ function create({ dir, siteId = 'default', now, workspaces = null }) {
     'POST /api/auth/users': async req => {
       const actor = manager(req), body = await readJson(req);
       if (typeof body.username !== 'string' || typeof body.name !== 'string') throw problem('invalid-request');
-      // A supervisor's account — or, where the platform makes sub-sites, an employee's, which comes with one.
-      if (body.role !== 'supervisor' && !(body.role === 'agent' && workspaces)) throw problem('invalid-role');
-      if (body.role === 'supervisor' && actor.role !== 'admin') throw problem('forbidden');
+      // A supervisor or tech ops account (admin only) — or, where the platform makes sub-sites, an employee's.
+      const isOpsOrSup = body.role === 'supervisor' || body.role === 'tech';
+      if (!isOpsOrSup && !(body.role === 'agent' && workspaces)) throw problem('invalid-role');
+      if (isOpsOrSup && actor.role !== 'admin') throw problem('forbidden');
       if (body.name.trim().length > NAME_MAX) throw problem('invalid-name');
       if (body.password !== undefined && typeof body.password !== 'string') throw problem('invalid-password');
       // A password that is given is the account's own. Without one a temporary password is made, which its
@@ -1080,6 +1137,197 @@ function create({ dir, siteId = 'default', now, workspaces = null }) {
           tagGroups: Array.isArray(doc.data.sharedTagGroups) ? doc.data.sharedTagGroups : [],
           personas: sharedPersonas,
           defaultPersona: sharedDefaultPersona,
+          aiConfig: doc.data.sharedAiConfig ? normalizeSharedAiConfig(doc.data.sharedAiConfig) : null,
+        },
+      };
+    },
+    // Tech Ops Console endpoints (tech & admin only; strictly zero customer PII, phone numbers, or chat content).
+    'GET /api/site/tech/overview': async req => {
+      const actor = techOperator(req);
+      const t = currentTime();
+      const doc = sharedData().read(['sharedAiConfig', 'sharedPersonas']);
+      const sp = doc.data.sharedPersonas && typeof doc.data.sharedPersonas === 'object' ? doc.data.sharedPersonas : null;
+      const sharedPersonas = Array.isArray(sp?.list) ? sp.list : [];
+      const sharedDefaultPersona = sharedPersonas.some(p => p.id === sp?.defaultId) ? sp.defaultId : (sharedPersonas[0]?.id || '');
+      const aiConfig = normalizeSharedAiConfig(doc.data.sharedAiConfig);
+      const textCfg = aiRelay.loadConfig(), voiceCfg = aiRelay.loadVoiceConfig();
+
+      const grouped = new Map();
+      for (const account of auth.listUsers()) {
+        if (account.role !== 'agent') continue;
+        if (!grouped.has(account.site)) grouped.set(account.site, []);
+        grouped.get(account.site).push({ disabled: account.disabled });
+      }
+      const made = workspaces ? await workspaces.list().catch(() => null) : null;
+      const fileSize = fp => { try { return fs.statSync(fp).size; } catch { return 0; } };
+
+      const totals = Object.fromEntries(SHARED_AI_CAPS.map(id => [id, { calls: 0, inputChars: 0, outputChars: 0 }]));
+      let totalCalls = 0, totalInputChars = 0, totalOutputChars = 0, recentCount = 0, recentOk = 0;
+      const usageBySite = [];
+      const opsSites = [];
+
+      for (const [id, emps] of [...grouped].sort(([a], [b]) => (a < b ? -1 : 1))) {
+        if (!SITE_ID.test(id)) continue;
+        const disabled = emps.every(e => e.disabled);
+        const siteFile = path.join(dir, `site-${id}.db`);
+        const waFile = path.join(dir, `wa-${id}.db`);
+        const ws = made ? (made.sites.find(entry => entry.id === id)?.state || 'missing') : null;
+
+        // 1. Aggregate numeric-only AI usage counters from doc.key = 'ai' (zero customer/message data read).
+        const siteCaps = Object.fromEntries(SHARED_AI_CAPS.map(c => [c, { calls: 0, inputChars: 0, outputChars: 0 }]));
+        let sCalls = 0, sIn = 0, sOut = 0;
+        if (fs.existsSync(siteFile)) {
+          let sdb = null;
+          try {
+            sdb = new DatabaseSync(siteFile, { readOnly: true });
+            sdb.exec('PRAGMA busy_timeout = 5000');
+            const aiRow = sdb.prepare("SELECT json FROM doc WHERE key = 'ai'").get();
+            if (aiRow?.json) {
+              const parsed = JSON.parse(aiRow.json);
+              if (parsed?.totals && typeof parsed.totals === 'object') {
+                for (const cap of SHARED_AI_CAPS) {
+                  const rec = parsed.totals[cap];
+                  if (!rec || typeof rec !== 'object') continue;
+                  const c = Math.max(0, Number(rec.calls) || 0);
+                  const ic = Math.max(0, Number(rec.inputChars) || 0);
+                  const oc = Math.max(0, Number(rec.outputChars) || 0);
+                  siteCaps[cap] = { calls: c, inputChars: ic, outputChars: oc };
+                  totals[cap].calls += c;
+                  totals[cap].inputChars += ic;
+                  totals[cap].outputChars += oc;
+                  sCalls += c; sIn += ic; sOut += oc;
+                  totalCalls += c; totalInputChars += ic; totalOutputChars += oc;
+                }
+              }
+              if (Array.isArray(parsed?.usage)) {
+                for (const u of parsed.usage) {
+                  if (!u || typeof u !== 'object') continue;
+                  recentCount += 1;
+                  if (u.ok) recentOk += 1;
+                }
+              }
+            }
+          } catch {} finally { try { sdb?.close(); } catch {} }
+        }
+        usageBySite.push({ siteId: id, disabled, calls: sCalls, inputChars: sIn, outputChars: sOut, byCapability: siteCaps });
+
+        // 2. Numeric-only OpenWA & deep-history backfill telemetry from wa-<id>.db (zero JIDs / phone numbers).
+        let waStatus = 'unlinked', accountCount = 0, totalChats = 0, importedChats = 0, deepSyncedChats = 0, seenMessages = 0, eventCount = 0;
+        if (fs.existsSync(waFile)) {
+          let wdb = null;
+          try {
+            wdb = new DatabaseSync(waFile, { readOnly: true });
+            wdb.exec('PRAGMA busy_timeout = 5000');
+            const activeIds = wdb.prepare('SELECT id FROM account').all().map(r => r.id);
+            accountCount = activeIds.length;
+            if (activeIds.length) {
+              const accStmt = wdb.prepare("SELECT name, body FROM event WHERE account = ? AND name IN ('session.status', 'session.authenticated', 'session.disconnected') ORDER BY seq DESC LIMIT 1");
+              const states = [];
+              for (const accId of activeIds) {
+                const latest = accStmt.get(accId);
+                if (!latest) { states.push('scan'); continue; }
+                if (latest.name === 'session.authenticated') states.push('online');
+                else if (latest.name === 'session.disconnected') states.push('reconnect');
+                else {
+                  try {
+                    const st = String(JSON.parse(latest.body).status || '').toLowerCase();
+                    if (st === 'working' || st === 'authenticated' || st === 'ready') states.push('online');
+                    else if (['qr_ready', 'scan_qr_code', 'starting', 'initializing', 'created', 'authenticating'].includes(st)) states.push('scan');
+                    else states.push('reconnect');
+                  } catch { states.push('reconnect'); }
+                }
+              }
+              waStatus = states.includes('online') ? 'online' : states.includes('scan') ? 'scan' : 'reconnect';
+            }
+            const cols = wdb.prepare('PRAGMA table_info(chat)').all().map(c => c.name);
+            const hasDeep = cols.includes('deep_synced');
+            const chatStats = wdb.prepare(`SELECT COUNT(*) AS total, COALESCE(SUM(CASE WHEN imported = 1 THEN 1 ELSE 0 END), 0) AS imp${hasDeep ? ', COALESCE(SUM(CASE WHEN deep_synced = 1 THEN 1 ELSE 0 END), 0) AS deep' : ', 0 AS deep'} FROM chat`).get();
+            totalChats = Number(chatStats?.total) || 0;
+            importedChats = Number(chatStats?.imp) || 0;
+            deepSyncedChats = Number(chatStats?.deep) || 0;
+            seenMessages = Number(wdb.prepare('SELECT COUNT(*) AS c FROM seen_message').get()?.c) || 0;
+            eventCount = Number(wdb.prepare('SELECT COUNT(*) AS c FROM event').get()?.c) || 0;
+          } catch {} finally { try { wdb?.close(); } catch {} }
+        }
+        opsSites.push({
+          siteId: id,
+          disabled,
+          ...(ws ? { workspaceState: ws } : {}),
+          waStatus,
+          accountCount,
+          totalChats,
+          importedChats,
+          deepSyncedChats,
+          seenMessages,
+          eventCount,
+          siteDbBytes: fileSize(siteFile),
+          waDbBytes: fileSize(waFile),
+        });
+      }
+
+      console.log(`site tech overview read user=${actor.username} sites=${opsSites.length}`);
+      return {
+        body: {
+          ai: {
+            text: textCfg.configured ? { configured: true, provider: textCfg.name, model: textCfg.model, ...(textCfg.reasoning ? { reasoning: textCfg.reasoning } : {}) } : { configured: false, reason: textCfg.reason },
+            voice: voiceCfg.configured ? { configured: true, provider: voiceCfg.name, model: voiceCfg.model } : { configured: false, reason: voiceCfg.reason },
+          },
+          sharedVersion: doc.version,
+          aiConfig,
+          personas: sharedPersonas,
+          defaultPersona: sharedDefaultPersona,
+          usage: {
+            totals,
+            totalCalls,
+            totalInputChars,
+            totalOutputChars,
+            recentCount,
+            recentOk,
+            bySite: usageBySite,
+          },
+          ops: {
+            provisioned: Boolean(workspaces),
+            room: made?.room || null,
+            sites: opsSites,
+          },
+          runtime: {
+            siteId,
+            nodeVersion: process.version,
+            uptimeSec: Math.floor(process.uptime()),
+            cookieSecure: process.env.WA_SCRM_COOKIE_SECURE === '1',
+            tz: process.env.TZ || Intl.DateTimeFormat().resolvedOptions().timeZone || '',
+            aiTranslationsDbBytes: fileSize(path.join(dir, 'ai-translations.db')),
+            deepSyncLimit: process.env.WA_SCRM_OPENWA_DEEP_LIMIT === undefined ? 2000 : Number(process.env.WA_SCRM_OPENWA_DEEP_LIMIT),
+            deepSyncPauseMs: process.env.WA_SCRM_OPENWA_DEEP_PAUSE_MS === undefined ? 4500 : Number(process.env.WA_SCRM_OPENWA_DEEP_PAUSE_MS),
+          },
+          generatedAt: t,
+        },
+      };
+    },
+    'PUT /api/site/tech/ai-config': async req => {
+      const actor = techOperator(req), body = await readJson(req);
+      const rawSet = {};
+      if (Object.hasOwn(body, 'aiConfig')) {
+        if (!body.aiConfig || typeof body.aiConfig !== 'object' || Array.isArray(body.aiConfig)) throw problem('invalid-request');
+        rawSet.sharedAiConfig = { ...body.aiConfig, updatedAt: new Date(currentTime()).toISOString(), updatedBy: actor.username };
+      }
+      if (Object.hasOwn(body, 'personas')) {
+        rawSet.sharedPersonas = { list: body.personas, defaultId: typeof body.defaultPersona === 'string' ? body.defaultPersona : '' };
+      }
+      if (!Object.keys(rawSet).length) throw problem('invalid-request');
+      const cleanSet = validateSharedSet(rawSet);
+      const saved = sharedData().write({ baseVersion: body.baseVersion, set: cleanSet, remove: [], by: actor.username, saveId: body.saveId });
+      console.log(`site tech ai-config updated by=${actor.username} keys=${Object.keys(cleanSet).join(',')}`);
+      const fresh = sharedData().read(['sharedAiConfig', 'sharedPersonas']);
+      const sp = fresh.data.sharedPersonas && typeof fresh.data.sharedPersonas === 'object' ? fresh.data.sharedPersonas : null;
+      const sharedPersonas = Array.isArray(sp?.list) ? sp.list : [];
+      const sharedDefaultPersona = sharedPersonas.some(p => p.id === sp?.defaultId) ? sp.defaultId : (sharedPersonas[0]?.id || '');
+      return {
+        body: {
+          version: saved.version,
+          aiConfig: normalizeSharedAiConfig(fresh.data.sharedAiConfig),
+          personas: sharedPersonas,
+          defaultPersona: sharedDefaultPersona,
         },
       };
     },
@@ -1101,9 +1349,9 @@ function create({ dir, siteId = 'default', now, workspaces = null }) {
       console.log(`site shared purged by=${actor.username} field=${field}`);
       return { body: saved };
     },
-    // Shared materials library: global read/send for every signed-in user; write allowed in public zone, own folder, or for managers.
+    // Shared materials library: global read/send for business roles (agents/supervisors/admins); tech ops excluded.
     'GET /api/site/materials': (req, res) => {
-      const user = signedIn(req);
+      const user = businessUser(req);
       const store = materialsData();
       const etag = `"mat-v${store.getVersion()}-${user.username}"`;
       if (String(req.headers['if-none-match'] || '').split(',').some(t => t.trim().replace(/^W\//, '') === etag)) {
@@ -1114,44 +1362,44 @@ function create({ dir, siteId = 'default', now, workspaces = null }) {
       return { headers: { ETag: etag }, body: store.list(user, auth.listUsers()) };
     },
     'POST /api/site/materials/groups': async req => {
-      const user = signedIn(req), body = await readJson(req);
+      const user = businessUser(req), body = await readJson(req);
       const saved = materialsData().createGroup(user, body);
       console.log(`site material group created by=${user.username} zone=${saved.group.zone}`);
       return { body: saved };
     },
     'PUT /api/site/materials/groups': async req => {
-      const user = signedIn(req), body = await readJson(req);
+      const user = businessUser(req), body = await readJson(req);
       const saved = materialsData().updateGroup(user, body);
       console.log(`site material group updated by=${user.username} zone=${saved.group.zone}`);
       return { body: saved };
     },
     'DELETE /api/site/materials/groups': async req => {
-      const user = signedIn(req), body = await readJson(req);
+      const user = businessUser(req), body = await readJson(req);
       const saved = materialsData().deleteGroup(user, body);
       console.log(`site material group deleted by=${user.username}`);
       return { body: saved };
     },
     'POST /api/site/materials/item': async req => {
-      const user = signedIn(req);
+      const user = businessUser(req);
       const { meta, fileBytes } = await readMaterialUpload(req);
       const saved = materialsData().saveItem(user, meta, fileBytes);
       console.log(`site material saved by=${user.username} zone=${saved.item.zone} type=${saved.item.type} bytes=${saved.item.fileSize}`);
       return { body: saved };
     },
     'POST /api/site/materials/move': async req => {
-      const user = signedIn(req), body = await readJson(req);
+      const user = businessUser(req), body = await readJson(req);
       const saved = materialsData().moveItems(user, body);
       console.log(`site material moved by=${user.username} count=${saved.moved}`);
       return { body: saved };
     },
     'DELETE /api/site/materials/item': async req => {
-      const user = signedIn(req), body = await readJson(req);
+      const user = businessUser(req), body = await readJson(req);
       const saved = materialsData().deleteItems(user, body);
       console.log(`site material deleted by=${user.username} count=${saved.deleted}`);
       return { body: saved };
     },
     'GET /api/site/materials/file': (req, res) => {
-      signedIn(req);
+      businessUser(req);
       const query = new URL(req.url, 'http://localhost').searchParams;
       const file = materialsData().readFile(query.get('id') || '');
       const download = query.get('download') === '1';

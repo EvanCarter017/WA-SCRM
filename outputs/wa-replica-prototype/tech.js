@@ -1,0 +1,745 @@
+// Dedicated Tech Ops Console for 'tech' (and optionally 'admin' via switcher).
+// Strictly zero business PII: manages global AI capability switches/defaults/personas,
+// anonymized cross-site AI usage telemetry, OpenWA engine monitor, container capacity,
+// and silent deep-history backfill progress.
+(() => {
+  const $ = (selector, parent = document) => parent.querySelector(selector);
+  const esc = value => String(value ?? '').replace(/[&<>"']/g, ch => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[ch]));
+  const icon = name => `<span class="icon" data-icon="${name}" aria-hidden="true"></span>`;
+
+  const CAPS = [
+    { id: 'translate.inbound', name: '会话消息自动翻译', desc: '客户发来的消息自动译为全站统一译文语言并显示在原文下方' },
+    { id: 'translate.outbound', name: '发送前自动翻译', desc: '员工输入草稿或快捷话术按 Enter / 快捷键译为客户语言后发送' },
+    { id: 'voice.transcribe', name: '语音消息转文字', desc: '自动与手动调用语音模型将客户语音消息转为文字并译文展示' },
+    { id: 'reply.rewrite', name: 'AI 改写（候选气泡）', desc: '聊天框「改写」按全站人设生成 3 条差异化候选回复气泡' },
+  ];
+  const READ_LANGUAGES = ['中文', 'English', 'Español', 'Português', 'Français', 'Deutsch', 'Русский', 'العربية', '日本語', '한국어', 'Tiếng Việt', 'Bahasa Indonesia'];
+  const TONES = [['casual', '轻松随意（口语化）'], ['friendly', '亲切专业（顾问感）']];
+  const PERSONA_TEMPLATE = ['我是谁：', '我提供什么：', '产品详情与政策（具体报价请用「报价」选择）：', '优势与案例：', '沟通目标（例如：弄清需求、给出报价、约电话）：', '语气：', '需要避免的说法或承诺：', '参考回复（可选）：'].join('\n');
+
+  const state = {
+    user: null,
+    onBack: null,
+    tab: 'ai',
+    navCollapsed: false,
+    navMobileOpen: false,
+    loading: true,
+    failed: false,
+    saving: false,
+    data: null,
+    draft: null,
+    dirty: false,
+    openwaMonitor: null,
+    openwaBusy: false,
+    timer: null,
+    active: false,
+  };
+
+  function paintIcons(root = document) {
+    const pool = window.WA_ICONS || {};
+    for (const el of root.querySelectorAll('[data-icon]')) {
+      const nodes = pool[el.dataset.icon];
+      if (!nodes) continue;
+      el.innerHTML = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">${nodes.map(([tag, attrs]) => `<${tag} ${Object.entries(attrs).map(([k, v]) => `${k}="${esc(v)}"`).join(' ')}/>`).join('')}</svg>`;
+    }
+  }
+
+  async function req(url, options = {}) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), options.timeout || 25000);
+    try {
+      const res = await fetch(url, {
+        method: options.method || 'GET',
+        credentials: 'same-origin',
+        headers: options.body === undefined ? {} : { 'Content-Type': 'application/json' },
+        body: options.body === undefined ? undefined : JSON.stringify(options.body),
+        signal: controller.signal,
+      });
+      return { status: res.status, body: await res.json().catch(() => ({})) };
+    } catch {
+      return { status: 0, body: {} };
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  function say(text) {
+    const toast = $('#toast'), dlg = $('#dialog'), host = dlg?.open ? dlg : document.body;
+    if (toast && toast.parentElement !== host) host.append(toast);
+    if (!toast) return;
+    toast.textContent = text;
+    toast.classList.add('show');
+    clearTimeout(say.timer);
+    say.timer = setTimeout(() => toast.classList.remove('show'), 2800);
+  }
+
+  function copyText(text) {
+    const raw = String(text ?? '');
+    if (!raw) return false;
+    try {
+      if (navigator.clipboard && window.isSecureContext) {
+        navigator.clipboard.writeText(raw).catch(() => {});
+        return true;
+      }
+    } catch {}
+    try {
+      const ta = document.createElement('textarea');
+      ta.value = raw;
+      ta.setAttribute('readonly', '');
+      ta.style.cssText = 'position:fixed;left:-9999px;top:-9999px;opacity:0';
+      document.body.appendChild(ta);
+      ta.select();
+      const ok = document.execCommand('copy');
+      ta.remove();
+      return Boolean(ok);
+    } catch {
+      return false;
+    }
+  }
+
+  function fmtBytes(n) {
+    const v = Number(n) || 0;
+    if (v <= 0) return '0 B';
+    if (v < 1024) return `${v} B`;
+    if (v < 1024 * 1024) return `${(v / 1024).toFixed(1)} KB`;
+    return `${(v / (1024 * 1024)).toFixed(2)} MB`;
+  }
+  function fmtUptime(sec) {
+    const s = Math.max(0, Math.floor(Number(sec) || 0));
+    const d = Math.floor(s / 86400), h = Math.floor((s % 86400) / 3600), m = Math.floor((s % 3600) / 60);
+    if (d > 0) return `${d} 天 ${h} 小时 ${m} 分`;
+    if (h > 0) return `${h} 小时 ${m} 分`;
+    return `${m} 分钟`;
+  }
+  function fmtDate(iso) {
+    if (!iso) return '—';
+    const d = new Date(iso);
+    if (Number.isNaN(d.getTime())) return '—';
+    const tz = window.WA_TZ?.zone?.();
+    try {
+      return new Intl.DateTimeFormat('zh-CN', { ...(tz ? { timeZone: tz } : {}), year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hour12: false }).format(d);
+    } catch {
+      return d.toLocaleString('zh-CN', { hour12: false });
+    }
+  }
+  function fmtNum(n) {
+    return (Number(n) || 0).toLocaleString('zh-CN');
+  }
+
+  function cloneConfig(cfg) {
+    const enabled = {};
+    for (const c of CAPS) enabled[c.id] = cfg?.enabled?.[c.id] !== false;
+    return {
+      enabled,
+      readLanguage: cfg?.readLanguage || '中文',
+      tone: cfg?.tone || 'casual',
+      business: String(cfg?.business || ''),
+      sendGuard: cfg?.sendGuard !== false,
+    };
+  }
+
+  function showDialog(title, body, footer) {
+    const box = $('#dialog');
+    $('#dialog-content').innerHTML = `<div class="modal-head"><h2>${esc(title)}</h2><button type="button" class="icon-button" data-tech="close" aria-label="关闭弹窗">${icon('X')}</button></div><div class="modal-body fid-master-dialog">${body}</div><div class="modal-footer">${footer}</div>`;
+    paintIcons(box);
+    if (!box.open) box.showModal();
+  }
+  function closeDialog() {
+    const dlg = $('#dialog'), toast = $('#toast');
+    if (toast && toast.parentElement === dlg) document.body.append(toast);
+    if (dlg.open) dlg.close();
+    $('#dialog-content').innerHTML = '';
+  }
+
+  async function loadOverview({ silent = false } = {}) {
+    if (!silent) { state.loading = true; state.failed = false; render(); }
+    const res = await req('/api/site/tech/overview');
+    if (res.status === 401) { location.reload(); return; }
+    state.loading = false;
+    if (res.status !== 200 || !res.body?.ai) {
+      if (!silent) state.failed = true;
+      render();
+      return;
+    }
+    state.failed = false;
+    state.data = res.body;
+    if (!state.dirty || !state.draft) state.draft = cloneConfig(res.body.aiConfig);
+    render();
+  }
+
+  async function loadOpenwaMonitor(force = false) {
+    if (state.openwaBusy) return;
+    state.openwaBusy = true;
+    if (state.tab === 'ops') render();
+    const res = await req('/api/auth/openwa-monitor' + (force ? '?refresh=1' : ''), { timeout: 30000 });
+    state.openwaBusy = false;
+    if (res.status === 200 && res.body) state.openwaMonitor = res.body;
+    if (force) say(res.status === 200 && res.body?.ok ? 'OpenWA 上游版本状态已更新。' : '暂无法直连 GitHub，已保留上次缓存状态。');
+    render();
+  }
+
+  async function saveAiPatch(patch, okMsg) {
+    if (state.saving || !state.data) return false;
+    state.saving = true;
+    render();
+    const res = await req('/api/site/tech/ai-config', {
+      method: 'PUT',
+      body: { baseVersion: state.data.sharedVersion, ...patch },
+    });
+    state.saving = false;
+    if (res.status === 401) { location.reload(); return false; }
+    if (res.status === 409) {
+      say('配置刚在别处被修改，已自动刷新最新版本。');
+      state.dirty = false;
+      await loadOverview({ silent: true });
+      return false;
+    }
+    if (res.status !== 200) {
+      say(res.body?.error === 'invalid-request' ? '配置参数格式有误，请检查后重试。' : '保存失败，请稍后重试。');
+      render();
+      return false;
+    }
+    state.data.sharedVersion = res.body.version;
+    state.data.aiConfig = res.body.aiConfig;
+    state.data.personas = res.body.personas;
+    state.data.defaultPersona = res.body.defaultPersona;
+    if (Object.hasOwn(patch, 'aiConfig')) {
+      state.draft = cloneConfig(res.body.aiConfig);
+      state.dirty = false;
+    }
+    say(okMsg);
+    render();
+    return true;
+  }
+
+  function personaModal(editing = null) {
+    const isEdit = Boolean(editing);
+    showDialog(isEdit ? '编辑全站通用 AI 人设' : '新增全站通用 AI 人设',
+      `<form id="tech-persona-form" class="fid-master-form" novalidate>
+        <input type="hidden" name="id" value="${esc(editing?.id || '')}">
+        <label class="field">人设名称（最多 30 字）<input name="name" maxlength="30" required placeholder="例如：北美外贸销售顾问" value="${esc(editing?.name || '')}"></label>
+        <label class="field">人设说明与口吻（最多 4000 字）<textarea name="text" rows="10" maxlength="4000" required style="height:auto;padding:10px;line-height:1.55">${esc(editing?.text || PERSONA_TEMPLATE)}</textarea></label>
+        <p class="fid-master-quiet">保存后实时下发全站所有员工聊天框「AI 改写」功能，员工无需配置参数即可直接选用。</p>
+      </form>`,
+      `<button type="button" class="fid-btn" data-tech="close">取消</button><button type="submit" form="tech-persona-form" class="fid-btn blue">${isEdit ? '保存修改' : '添加并同步全站'}</button>`);
+    $('#tech-persona-form [name="name"]')?.focus();
+  }
+
+  function aiTabHTML() {
+    if (state.loading) return '<p class="fid-master-note">正在读取系统 AI 配置…</p>';
+    if (state.failed || !state.data) return '<p class="fid-master-note">暂时无法读取系统配置，请点击右上角「刷新」。</p>';
+    const d = state.data, cfg = state.draft || cloneConfig(d.aiConfig);
+    const textAi = d.ai?.text || {}, voiceAi = d.ai?.voice || {};
+    const personas = Array.isArray(d.personas) ? d.personas : [];
+    const defPersona = personas.find(p => p.id === d.defaultPersona)?.name || '未设置';
+    const rate = d.usage?.recentCount ? `${Math.round((d.usage.recentOk / d.usage.recentCount) * 100)}%` : '—';
+    const updatedMeta = d.aiConfig?.updatedAt ? `最近下发：${fmtDate(d.aiConfig.updatedAt)}${d.aiConfig.updatedBy ? `（${d.aiConfig.updatedBy}）` : ''}` : '当前使用系统默认全局参数（首次保存后即全站接管）';
+
+    const capCards = CAPS.map(cap => {
+      const on = cfg.enabled[cap.id] !== false;
+      const tot = d.usage?.totals?.[cap.id] || { calls: 0 };
+      return `<label class="tech-cap-row">
+        <div class="tech-cap-info">
+          <strong>${esc(cap.name)} <code>${esc(cap.id)}</code></strong>
+          <small>${esc(cap.desc)} · 累计调用 ${fmtNum(tot.calls)} 次</small>
+        </div>
+        <span class="wa-switch-ctl">
+          <input type="checkbox" data-tech-cap="${esc(cap.id)}" ${on ? 'checked' : ''} ${state.saving ? 'disabled' : ''}>
+          <span class="wa-notify-track" aria-hidden="true"><span class="wa-notify-thumb"></span></span>
+        </span>
+      </label>`;
+    }).join('');
+
+    const personaRows = personas.map(p => {
+      const isDef = p.id === d.defaultPersona;
+      return `<tr>
+        <td><strong>${esc(p.name)}</strong></td>
+        <td class="tech-cell-wrap">${esc(String(p.text || '').slice(0, 120))}${String(p.text || '').length > 120 ? '…' : ''}</td>
+        <td>${isDef ? '<span class="fid-master-badge is-on">全站默认</span>' : `<button type="button" class="link" data-tech="personaDefault" data-id="${esc(p.id)}">设为默认</button>`}</td>
+        <td><div class="fid-master-acts"><button type="button" class="link" data-tech="personaEdit" data-id="${esc(p.id)}">编辑</button><button type="button" class="link danger" data-tech="personaDelete" data-id="${esc(p.id)}">删除</button></div></td>
+      </tr>`;
+    }).join('');
+
+    return `<section class="ms-kpi-grid">
+      <div class="ms-kpi-card${textAi.configured ? '' : ' is-danger'}">
+        <span class="ms-kpi-label">文本模型接入</span>
+        <strong class="ms-kpi-val tech-kpi-sm">${esc(textAi.configured ? textAi.provider : '未配置')}</strong>
+        <span class="ms-kpi-sub">${esc(textAi.configured ? `${textAi.model}${textAi.reasoning ? ` · ${textAi.reasoning}` : ''}` : `原因：${textAi.reason || '未连接'}`)}</span>
+      </div>
+      <div class="ms-kpi-card${voiceAi.configured ? '' : ' is-warn'}">
+        <span class="ms-kpi-label">语音转写服务</span>
+        <strong class="ms-kpi-val tech-kpi-sm">${esc(voiceAi.configured ? voiceAi.provider : '未配置')}</strong>
+        <span class="ms-kpi-sub">${esc(voiceAi.configured ? voiceAi.model : `原因：${voiceAi.reason || '未连接'}`)}</span>
+      </div>
+      <div class="ms-kpi-card">
+        <span class="ms-kpi-label">全站累计 AI 调用</span>
+        <strong class="ms-kpi-val">${fmtNum(d.usage?.totalCalls)}</strong>
+        <span class="ms-kpi-sub">近期成功率 ${esc(rate)} · 缓存库 ${fmtBytes(d.runtime?.aiTranslationsDbBytes)}</span>
+      </div>
+      <div class="ms-kpi-card">
+        <span class="ms-kpi-label">全站通用人设</span>
+        <strong class="ms-kpi-val">${personas.length}</strong>
+        <span class="ms-kpi-sub">默认人设：${esc(defPersona)}</span>
+      </div>
+    </section>
+
+    <div class="tech-grid-2">
+      <section class="fid-master-card">
+        <div class="ms-card-toolbar">
+          <div class="ms-card-title"><h2>${icon('Sparkles')}全局 AI 能力总开关</h2><span>关闭任意一项后，全部员工子站即刻停用该能力且不再产生调用</span></div>
+        </div>
+        <div class="tech-cap-list">
+          ${capCards}
+          <label class="tech-cap-row">
+            <div class="tech-cap-info">
+              <strong>全站默认开启「发送保护」 <code>sendGuard</code></strong>
+              <small>默认拦截非客户语言草稿（第一次 Enter 先译文确认、第二次再发送）；员工仍可在聊天框旁临时切换</small>
+            </div>
+            <span class="wa-switch-ctl">
+              <input type="checkbox" data-tech-guard="1" ${cfg.sendGuard ? 'checked' : ''} ${state.saving ? 'disabled' : ''}>
+              <span class="wa-notify-track" aria-hidden="true"><span class="wa-notify-thumb"></span></span>
+            </span>
+          </label>
+        </div>
+      </section>
+
+      <section class="fid-master-card">
+        <div class="ms-card-toolbar">
+          <div class="ms-card-title"><h2>${icon('Settings')}全站默认翻译参数</h2><span>统一控制所有员工子站的译文语言、回复语气与业务上下文</span></div>
+        </div>
+        <form id="tech-ai-params" class="tech-params-form" novalidate>
+          <div class="tech-params-row">
+            <label class="field">全站译文语言
+              <select class="fid-select" name="readLanguage">
+                ${READ_LANGUAGES.map(lang => `<option value="${esc(lang)}" ${cfg.readLanguage === lang ? 'selected' : ''}>${esc(lang)}</option>`).join('')}
+              </select>
+            </label>
+            <label class="field">出站翻译默认语气
+              <select class="fid-select" name="tone">
+                ${TONES.map(([val, lbl]) => `<option value="${esc(val)}" ${cfg.tone === val ? 'selected' : ''}>${esc(lbl)}</option>`).join('')}
+              </select>
+            </label>
+          </div>
+          <label class="field">全站业务背景说明（选填，最多 600 字）
+            <textarea class="fid-input" name="business" rows="4" maxlength="600" style="height:auto;padding:10px;line-height:1.5" placeholder="例如：我们主营面向北美与欧洲客户的跨境产品，报价以美元计价，强调物流时效与专业售后。">${esc(cfg.business)}</textarea>
+          </label>
+          <div class="tech-params-foot">
+            <span class="fid-master-quiet">${esc(updatedMeta)}</span>
+            <button type="submit" class="fid-btn blue" ${state.saving ? 'disabled' : ''}>${state.saving ? '保存中…' : '保存并同步全站'}</button>
+          </div>
+        </form>
+      </section>
+    </div>
+
+    <section class="fid-master-card ms-table-card">
+      <div class="ms-card-toolbar">
+        <div class="ms-card-title"><h2>${icon('Sparkles')}全站通用 AI 人设库</h2><span>统一维护后，所有员工子站在聊天区点击「改写」即可直接选用，无需各自维护参数</span></div>
+        <button type="button" class="fid-btn blue slim" data-tech="personaAdd" ${personas.length >= 20 ? 'disabled' : ''}>${icon('Plus')}新增人设</button>
+      </div>
+      <div class="fid-table-scroll"><table class="fid-table fid-master-table">
+        <thead><tr><th>名称</th><th>人设摘要</th><th>默认状态</th><th>操作</th></tr></thead>
+        <tbody>${personaRows || '<tr><td colspan="4" class="fid-master-quiet">暂未配置全站通用人设，点击右上角「新增人设」立即添加。</td></tr>'}</tbody>
+      </table></div>
+    </section>`;
+  }
+
+  function usageTabHTML() {
+    if (state.loading) return '<p class="fid-master-note">正在汇总全站脱敏用量…</p>';
+    if (state.failed || !state.data) return '<p class="fid-master-note">暂时无法读取用量数据，请点击「刷新」。</p>';
+    const u = state.data.usage || {}, cfg = state.data.aiConfig || {};
+    const rate = u.recentCount ? `${Math.round((u.recentOk / u.recentCount) * 100)}%` : '—';
+    const capRows = CAPS.map(c => {
+      const t = u.totals?.[c.id] || { calls: 0, inputChars: 0, outputChars: 0 };
+      const on = cfg.enabled?.[c.id] !== false;
+      return `<tr>
+        <td><strong>${esc(c.name)}</strong><br><small><code>${esc(c.id)}</code></small></td>
+        <td><span class="fid-master-badge ${on ? 'is-on' : 'is-muted'}">${on ? '全局启用' : '全局停用'}</span></td>
+        <td>${fmtNum(t.calls)}</td>
+        <td>${fmtNum(t.inputChars)}</td>
+        <td>${fmtNum(t.outputChars)}</td>
+      </tr>`;
+    }).join('');
+    const siteRows = (u.bySite || []).map(s => `<tr>
+      <td><strong><code>${esc(s.siteId)}</code></strong>${s.disabled ? ' <span class="fid-master-badge is-muted">已封存</span>' : ''}</td>
+      <td>${fmtNum(s.calls)}</td>
+      <td>${fmtNum(s.byCapability?.['translate.inbound']?.calls)}</td>
+      <td>${fmtNum(s.byCapability?.['translate.outbound']?.calls)}</td>
+      <td>${fmtNum(s.byCapability?.['voice.transcribe']?.calls)}</td>
+      <td>${fmtNum(s.byCapability?.['reply.rewrite']?.calls)}</td>
+      <td>${fmtNum(s.inputChars)} / ${fmtNum(s.outputChars)}</td>
+    </tr>`).join('');
+
+    return `<section class="ms-kpi-grid">
+      <div class="ms-kpi-card"><span class="ms-kpi-label">累计总调用</span><strong class="ms-kpi-val">${fmtNum(u.totalCalls)}</strong><span class="ms-kpi-sub">覆盖 ${(u.bySite || []).length} 个子站</span></div>
+      <div class="ms-kpi-card"><span class="ms-kpi-label">累计输入字符</span><strong class="ms-kpi-val">${fmtNum(u.totalInputChars)}</strong><span class="ms-kpi-sub">跨全部 AI 能力</span></div>
+      <div class="ms-kpi-card"><span class="ms-kpi-label">累计输出字符</span><strong class="ms-kpi-val">${fmtNum(u.totalOutputChars)}</strong><span class="ms-kpi-sub">不含命中缓存复用的译文</span></div>
+      <div class="ms-kpi-card"><span class="ms-kpi-label">近期调用成功率</span><strong class="ms-kpi-val">${esc(rate)}</strong><span class="ms-kpi-sub">样本 ${fmtNum(u.recentCount)} 条 · 翻译缓存 ${fmtBytes(state.data.runtime?.aiTranslationsDbBytes)}</span></div>
+    </section>
+    <section class="fid-master-card ms-table-card">
+      <div class="ms-card-toolbar"><div class="ms-card-title"><h2>${icon('Sparkles')}按能力累计用量</h2><span>仅汇总脱敏计数，不采集任何客户身份与聊天正文</span></div></div>
+      <div class="fid-table-scroll"><table class="fid-table fid-master-table">
+        <thead><tr><th>能力</th><th>全局状态</th><th>调用次数</th><th>输入字符</th><th>输出字符</th></tr></thead>
+        <tbody>${capRows}</tbody>
+      </table></div>
+    </section>
+    <section class="fid-master-card ms-table-card">
+      <div class="ms-card-toolbar"><div class="ms-card-title"><h2>${icon('Server')}各子站用量分布（脱敏）</h2><span>按子站 ID 统计 AI 调用与吞吐，便于成本核算与异常排查</span></div></div>
+      <div class="fid-table-scroll"><table class="fid-table fid-master-table">
+        <thead><tr><th>子站 ID</th><th>总调用</th><th>收信翻译</th><th>发信翻译</th><th>语音转写</th><th>AI 改写</th><th>输入 / 输出字符</th></tr></thead>
+        <tbody>${siteRows || '<tr><td colspan="7" class="fid-master-quiet">暂无子站数据</td></tr>'}</tbody>
+      </table></div>
+    </section>`;
+  }
+
+  function openwaMonitorHTML() {
+    const m = state.openwaMonitor, busy = state.openwaBusy;
+    if (!m) {
+      return `<section class="fid-master-openwa-card"><div class="fid-master-openwa-head"><div><h2>${icon('ShieldCheck')}OpenWA 网关补丁与上游监控</h2><p>正在检查上游 <code>rmyndharis/OpenWA</code> 最新发布版与补丁兼容性…</p></div><button type="button" class="fid-btn slim" data-tech="openwaCheck" ${busy ? 'disabled' : ''}>${icon('RefreshCw')}${busy ? '检查中…' : '立即检查'}</button></div></section>`;
+    }
+    const eff = m.ok ? m : (m.stale || m);
+    const badgeMap = {
+      'up-to-date': ['已是最新', 'on'],
+      'update-low-risk': ['有新版 · 低风险', 'warn'],
+      'upstream-native': ['上游可能已原生支持', 'on'],
+      'update-needs-repatch': ['需 AI 适配新补丁', 'danger'],
+    };
+    const [badgeText, badgeTone] = !m.ok ? [m.error === 'github-rate-limited' ? 'GitHub 限流' : '暂无法连 GitHub', 'muted'] : (badgeMap[m.status] || ['已检查', 'muted']);
+    const watchedHtml = Array.isArray(eff.touchedWatched) && eff.touchedWatched.length
+      ? `<div class="fid-master-openwa-alert">${icon('TriangleAlert')}<span>补丁敏感文件发生变更：<code>${esc(eff.touchedWatched.join('、'))}</code></span></div>` : '';
+    const promptBtn = eff.aiPrompt ? `<button type="button" class="fid-btn blue slim" data-tech="openwaCopyPrompt">${icon('Copy')}复制 AI 重做补丁指令</button>` : '';
+    const relLink = eff.latestUrl && /^https?:\/\//i.test(eff.latestUrl) ? `<a class="fid-btn slim" href="${esc(eff.latestUrl)}" target="_blank" rel="noopener noreferrer">查看 Release</a>` : '';
+    return `<section class="fid-master-openwa-card is-${badgeTone}">
+      <div class="fid-master-openwa-head">
+        <div>
+          <h2>${icon('ShieldCheck')}OpenWA 网关补丁与上游监控 <span class="fid-master-badge is-${badgeTone}"><span class="fid-master-dot ${badgeTone === 'on' ? 'on' : badgeTone === 'danger' ? 'danger' : 'warn'}"></span>${esc(badgeText)}</span></h2>
+          <p>${esc(m.ok ? m.summary : '当前服务器暂时无法直连 GitHub API，可稍后点击「立即检查」。')}</p>
+        </div>
+        <div class="fid-master-openwa-btns">${promptBtn}${relLink}<button type="button" class="fid-btn slim" data-tech="openwaCheck" ${busy ? 'disabled' : ''}>${icon('RefreshCw')}${busy ? '检查中…' : '立即检查'}</button></div>
+      </div>
+      ${watchedHtml}
+      <div class="fid-master-openwa-meta">
+        <span>当前基线：<strong>${esc(m.pinnedTag || 'v0.33.0')}</strong></span>
+        <span>补丁版本：<code>${esc(m.patchVersion || 'ctwa-referral-v1')}</code></span>
+        <span>配置镜像：<code>${esc(m.configuredImage || 'wa-scrm-openwa:0.33.0-ctwa')}</code></span>
+        ${eff.latestTag ? `<span>上游最新：<strong>${esc(eff.latestTag)}</strong>${eff.latestPublishedAt ? `（${esc(String(eff.latestPublishedAt).slice(0, 10))}）` : ''}</span>` : ''}
+        <span>上次检查：${esc(fmtDate(m.checkedAt))}${m.cached ? '（缓存）' : ''}</span>
+      </div>
+    </section>`;
+  }
+
+  function opsTabHTML() {
+    if (state.loading) return '<p class="fid-master-note">正在读取引擎与子站运行态…</p>';
+    if (state.failed || !state.data) return '<p class="fid-master-note">暂时无法读取运维数据，请点击「刷新」。</p>';
+    const ops = state.data.ops || {}, room = ops.room, sites = Array.isArray(ops.sites) ? ops.sites : [];
+    const totalChats = sites.reduce((s, x) => s + (x.totalChats || 0), 0);
+    const totalDeep = sites.reduce((s, x) => s + (x.deepSyncedChats || 0), 0);
+    const totalSeen = sites.reduce((s, x) => s + (x.seenMessages || 0), 0);
+    const waOnline = sites.filter(x => x.waStatus === 'online').length;
+    const wsBadge = ws => {
+      if (!ws) return '<span class="fid-master-badge is-muted">手动部署</span>';
+      const map = { ready: ['运行中', 'on'], starting: ['启动中', 'warn'], stopping: ['停止中', 'warn'], stopped: ['已停机', 'muted'], failed: ['异常', 'danger'], missing: ['未创建', 'muted'] };
+      const [txt, tone] = map[ws] || [ws, 'muted'];
+      return `<span class="fid-master-badge is-${tone}">${esc(txt)}</span>`;
+    };
+    const waBadge = st => {
+      const map = { online: ['在线', 'on'], scan: ['待扫码', 'warn'], reconnect: ['待重连', 'danger'], unlinked: ['未绑定', 'muted'] };
+      const [txt, tone] = map[st] || ['未知', 'muted'];
+      return `<span class="fid-master-badge is-${tone}">${esc(txt)}</span>`;
+    };
+    const rows = sites.map(s => {
+      const pct = s.totalChats > 0 ? Math.min(100, Math.round((s.deepSyncedChats / s.totalChats) * 100)) : 100;
+      const syncCell = s.totalChats > 0
+        ? `<div class="tech-progress"><div class="tech-progress-bar"><span style="width:${pct}%"></span></div><small>${s.deepSyncedChats} / ${s.totalChats}（${pct}%）</small></div>`
+        : '<span class="fid-master-quiet">—</span>';
+      return `<tr>
+        <td><strong><code>${esc(s.siteId)}</code></strong>${s.disabled ? ' <span class="fid-master-badge is-muted">已封存</span>' : ''}</td>
+        <td>${wsBadge(s.workspaceState)}</td>
+        <td>${waBadge(s.waStatus)}</td>
+        <td>${s.accountCount}</td>
+        <td>${syncCell}</td>
+        <td>${fmtNum(s.seenMessages)}</td>
+        <td>${fmtNum(s.eventCount)}</td>
+        <td>${fmtBytes(s.siteDbBytes)} / ${fmtBytes(s.waDbBytes)}</td>
+      </tr>`;
+    }).join('');
+
+    return `<section class="ms-kpi-grid">
+      <div class="ms-kpi-card">
+        <span class="ms-kpi-label">子站容器配额</span>
+        <strong class="ms-kpi-val">${room ? `${room.running} / ${room.max}` : String(sites.length)}</strong>
+        <span class="ms-kpi-sub">${room ? (room.canStart ? '配额充足，可新建子站' : '配额或内存已近上限') : '未接入编排器'}</span>
+      </div>
+      <div class="ms-kpi-card${room && room.freeMb < room.minFreeMb ? ' is-danger' : ''}">
+        <span class="ms-kpi-label">宿主机可用内存</span>
+        <strong class="ms-kpi-val">${room ? `${fmtNum(room.freeMb)} MB` : '—'}</strong>
+        <span class="ms-kpi-sub">${room ? `最低保留阈值 ${fmtNum(room.minFreeMb)} MB` : '宿主机内存由编排器上报'}</span>
+      </div>
+      <div class="ms-kpi-card">
+        <span class="ms-kpi-label">WhatsApp 在线子站</span>
+        <strong class="ms-kpi-val">${waOnline} / ${sites.length}</strong>
+        <span class="ms-kpi-sub">已入库单聊消息 ${fmtNum(totalSeen)} 条</span>
+      </div>
+      <div class="ms-kpi-card">
+        <span class="ms-kpi-label">静默全量历史回填</span>
+        <strong class="ms-kpi-val">${totalChats > 0 ? `${Math.round((totalDeep / totalChats) * 100)}%` : '100%'}</strong>
+        <span class="ms-kpi-sub">已完成 ${fmtNum(totalDeep)} / ${fmtNum(totalChats)} 个会话</span>
+      </div>
+    </section>
+    <section class="fid-master-card ms-table-card">
+      <div class="ms-card-toolbar"><div class="ms-card-title"><h2>${icon('Server')}子站容器、引擎与全量历史回填状态</h2><span>每 30 秒自动刷新 · 仅展示技术指标与数据库体量，不含任何业务内容</span></div></div>
+      <div class="fid-table-scroll"><table class="fid-table fid-master-table">
+        <thead><tr><th>子站 ID</th><th>容器状态</th><th>WA 状态</th><th>绑定号</th><th>全量历史回填进度</th><th>已同步消息</th><th>事件队列</th><th>业务库 / WA库</th></tr></thead>
+        <tbody>${rows || '<tr><td colspan="8" class="fid-master-quiet">暂无子站</td></tr>'}</tbody>
+      </table></div>
+    </section>
+    ${openwaMonitorHTML()}`;
+  }
+
+  function systemTabHTML() {
+    if (state.loading) return '<p class="fid-master-note">正在读取运行基线…</p>';
+    if (state.failed || !state.data) return '<p class="fid-master-note">暂时无法读取系统信息，请点击「刷新」。</p>';
+    const rt = state.data.runtime || {};
+    const items = [
+      ['主站实例标识', `<code>${esc(rt.siteId || 'master')}</code>`],
+      ['Node.js 运行时', `<code>${esc(rt.nodeVersion || '—')}</code>`],
+      ['进程已运行时长', esc(fmtUptime(rt.uptimeSec))],
+      ['容器时区（TZ）', `<code>${esc(rt.tz || 'UTC')}</code>`],
+      ['HTTPS 安全 Cookie', rt.cookieSecure ? '<span class="fid-master-badge is-on">已启用（Secure）</span>' : '<span class="fid-master-badge is-warn">未启用（HTTP 模式）</span>'],
+      ['容器自动编排器', state.data.ops?.provisioned ? '<span class="fid-master-badge is-on">已接入</span>' : '<span class="fid-master-badge is-muted">未启用</span>'],
+      ['后台历史回填策略', `单会话上限 ${fmtNum(rt.deepSyncLimit)} 条 · 节流间隔 ${fmtNum(rt.deepSyncPauseMs)} ms`],
+      ['共享翻译缓存库', `<code>ai-translations.db</code>（${fmtBytes(rt.aiTranslationsDbBytes)}）`],
+    ];
+    return `<div class="tech-grid-2">
+      <section class="fid-master-card">
+        <div class="ms-card-toolbar"><div class="ms-card-title"><h2>${icon('Settings')}运行时与安全基线</h2><span>关键配置来源于服务端只读环境变量与运行态探针</span></div></div>
+        <dl class="tech-kv-list">${items.map(([k, v]) => `<div><dt>${esc(k)}</dt><dd>${v}</dd></div>`).join('')}</dl>
+      </section>
+      <section class="fid-master-card">
+        <div class="ms-card-toolbar"><div class="ms-card-title"><h2>${icon('ShieldCheck')}Tech 运维角色权限隔离边界</h2><span>后端强制最小权限校验，确保系统运维与业务数据物理隔离</span></div></div>
+        <ul class="tech-policy-list">
+          <li class="is-allow"><strong>允许</strong>：全局 AI 能力启停开关、默认译文语言/语气/业务说明、全站通用 AI 人设库</li>
+          <li class="is-allow"><strong>允许</strong>：全站脱敏 AI 调用计数、宿主机容器配额、OpenWA 上游补丁监控与静默回填进度</li>
+          <li class="is-deny"><strong>后端硬隔离（403）</strong>：所有员工子站业务文档 <code>/api/data</code>、主管客户列表与撞单雷达</li>
+          <li class="is-deny"><strong>后端硬隔离（403）</strong>：所有聊天记录明细、客户手机号、聊天图片/语音媒体、团队素材库与业务报价单</li>
+          <li class="is-deny"><strong>后端硬隔离（403）</strong>：账号创建、停用封存、过户交接与销毁（仅管理员 / 主管按权限执行）</li>
+        </ul>
+      </section>
+    </div>`;
+  }
+
+  function sidebarHTML() {
+    const openwaWarn = state.openwaMonitor?.ok && ['update-needs-repatch', 'update-low-risk'].includes(state.openwaMonitor.status);
+    const navBtn = (id, labelTxt, ico, badge = '', badgeTone = '') =>
+      `<button type="button" class="ms-nav-item${state.tab === id ? ' active' : ''}" data-tech="tab" data-id="${id}" title="${esc(labelTxt)}" aria-current="${state.tab === id ? 'page' : 'false'}">
+        ${icon(ico)}<span class="ms-nav-label">${esc(labelTxt)}</span>
+        ${badge ? `<span class="ms-nav-badge ${badgeTone}">${esc(badge)}</span>` : ''}
+      </button>`;
+    return `<aside class="ms-sidebar${state.navCollapsed ? ' is-collapsed' : ''}${state.navMobileOpen ? ' is-mobile-open' : ''}" aria-label="Tech 运维导航">
+      <div class="ms-side-brand">
+        <span class="brand-symbol is-custom-logo"><svg class="wa-brand-svg" viewBox="0 0 40 40" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true"><defs><linearGradient id="waDeskGradT" x1="4" y1="3" x2="36" y2="37" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="#0ea5e9"/><stop offset="52%" stop-color="#0d9488"/><stop offset="100%" stop-color="#2563eb"/></linearGradient></defs><rect width="40" height="40" rx="11" fill="url(#waDeskGradT)"/><path d="M20 8.5C13.37 8.5 8 13.42 8 19.5c0 2.48.9 4.77 2.42 6.62L9.2 31.3a.85.85 0 0 0 1.07 1.02l5.26-1.56c1.38.48 2.89.74 4.47.74 6.63 0 12-4.92 12-11S26.63 8.5 20 8.5Z" fill="#ffffff" fill-opacity="0.97"/><path d="M13.5 16.5l2.55 6.8 3.95-5.15 3.95 5.15 2.55-6.8" stroke="url(#waDeskGradT)" stroke-width="2.55" stroke-linecap="round" stroke-linejoin="round"/><circle cx="30.5" cy="9.5" r="3.2" fill="#38bdf8" stroke="#ffffff" stroke-width="1.6"/></svg></span>
+        <div class="ms-side-brand-text"><strong>WA Desk SCRM</strong><small>Tech 运维中心</small></div>
+      </div>
+      <nav class="ms-nav">
+        <div class="ms-nav-sec">AI 聚合配置</div>
+        ${navBtn('ai', 'AI 能力与参数', 'Sparkles')}
+        ${navBtn('usage', 'AI 用量监控', 'BarChart3')}
+        <div class="ms-nav-sec">引擎与基础设施</div>
+        ${navBtn('ops', 'OpenWA 与子站运维', 'Server', openwaWarn ? '新版' : '', 'is-info')}
+        ${navBtn('system', '系统基线与隔离', 'ShieldCheck')}
+        ${state.onBack ? `<div class="ms-nav-sec">视图切换</div><button type="button" class="ms-nav-item" data-tech="backMaster" title="返回主管/管理员工作台">${icon('ArrowLeft')}<span class="ms-nav-label">返回管理工作台</span></button>` : ''}
+      </nav>
+      <div class="ms-side-foot">
+        <button type="button" class="ms-nav-collapse" data-tech="toggleNav" aria-label="${state.navCollapsed ? '展开侧边栏' : '收起侧边栏'}">${icon(state.navCollapsed ? 'PanelLeftOpen' : 'PanelLeftClose')}<span>${state.navCollapsed ? '展开' : '收起'}</span></button>
+      </div>
+    </aside>`;
+  }
+
+  function render() {
+    if (!state.active) return;
+    const root = $('#master');
+    if (!root) return;
+    const meta = {
+      ai: ['AI 能力与参数配置', '统一管理全站 AI 能力总开关、默认译文语言、语气、业务背景说明与全站通用 AI 人设，实时下发至所有员工子站。'],
+      usage: ['全站 AI 用量监控', '汇总各能力与各子站的脱敏调用次数与字符吞吐，不含任何客户信息与聊天原文。'],
+      ops: ['OpenWA 引擎与子站运维', '监控宿主机容器配额与内存、WhatsApp 在线态、后台静默全量历史回填进度及 OpenWA 上游补丁版本。'],
+      system: ['系统安全基线与权限隔离', '查看运行时参数、HTTPS 安全策略及 Tech 运维角色的数据隔离边界。'],
+    };
+    const [title, desc] = meta[state.tab] || meta.ai;
+    const body = state.tab === 'usage' ? usageTabHTML() : state.tab === 'ops' ? opsTabHTML() : state.tab === 'system' ? systemTabHTML() : aiTabHTML();
+
+    root.innerHTML = `<div class="ms-shell${state.navCollapsed ? ' is-collapsed' : ''}">
+      ${sidebarHTML()}
+      ${state.navMobileOpen ? '<div class="ms-nav-backdrop" data-tech="closeMobileNav"></div>' : ''}
+      <div class="ms-main">
+        <header class="fid-master-top">
+          <button type="button" class="icon-button ms-mobile-menu" data-tech="toggleMobileNav" aria-label="展开导航">${icon('Menu')}</button>
+          <span class="fid-master-title tech-role-pill">Tech 运维视角</span>
+          <span class="ms-top-crumb">${esc(title)}</span>
+          <div class="ms-top-right">
+            <div class="wa-tz-switcher" data-wa-tz-host="tech"></div>
+            <div class="wa-notify-host" data-wa-notify-host="tech"></div>
+            <span class="fid-master-user">${esc(state.user.name)}（${esc(state.user.username)}）</span>
+            <button type="button" class="fid-btn slim" data-tech="leave">${icon('LogOut')}退出登录</button>
+          </div>
+        </header>
+        <div class="fid-master-body">
+          <div class="fid-master-bar"><div><h1>${esc(title)}</h1><p>${esc(desc)}</p></div><div class="ms-bar-ops"><button type="button" class="fid-btn" data-tech="reload">${icon('RefreshCw')}刷新</button></div></div>
+          <div class="ms-admin-stack">${body}</div>
+        </div>
+      </div>
+    </div>`;
+    paintIcons(root);
+    window.WA_TZ?.mount(root.querySelector('[data-wa-tz-host]'));
+    window.WA_NOTIFY?.mount(root.querySelector('[data-wa-notify-host]'));
+    window.WA_NOTIFY?.setBadge(0, { baseTitle: 'WA Desk SCRM · Tech 运维中心' });
+  }
+
+  let wired = false;
+  function wire() {
+    if (wired) return;
+    wired = true;
+    document.addEventListener('click', async event => {
+      if (!state.active) return;
+      const btn = event.target.closest?.('[data-tech]');
+      if (!btn) return;
+      const act = btn.dataset.tech, id = btn.dataset.id;
+      if (act === 'tab') {
+        state.tab = id || 'ai';
+        state.navMobileOpen = false;
+        render();
+        if (state.tab === 'ops' && !state.openwaMonitor) loadOpenwaMonitor(false);
+        return;
+      }
+      if (act === 'toggleNav') { state.navCollapsed = !state.navCollapsed; render(); return; }
+      if (act === 'toggleMobileNav') { state.navMobileOpen = !state.navMobileOpen; render(); return; }
+      if (act === 'closeMobileNav') { state.navMobileOpen = false; render(); return; }
+      if (act === 'reload') { await loadOverview(); if (state.tab === 'ops') loadOpenwaMonitor(false); return; }
+      if (act === 'close') { closeDialog(); return; }
+      if (act === 'leave') {
+        await req('/api/auth/logout', { method: 'POST', body: {} });
+        location.reload();
+        return;
+      }
+      if (act === 'backMaster' && typeof state.onBack === 'function') {
+        stop();
+        state.onBack();
+        return;
+      }
+      if (act === 'openwaCheck') { loadOpenwaMonitor(true); return; }
+      if (act === 'openwaCopyPrompt') {
+        const text = state.openwaMonitor?.aiPrompt || state.openwaMonitor?.stale?.aiPrompt || '';
+        if (!text) return say('当前已是最新版本，无需重做补丁。');
+        say(copyText(text) ? '已复制 AI 补丁适配指令。' : '复制失败，请手动复制。');
+        return;
+      }
+      if (act === 'personaAdd') { personaModal(null); return; }
+      if (act === 'personaEdit') {
+        const p = (state.data?.personas || []).find(item => item.id === id);
+        if (p) personaModal(p);
+        return;
+      }
+      if (act === 'personaDefault') {
+        const list = state.data?.personas || [];
+        if (!list.some(p => p.id === id)) return;
+        await saveAiPatch({ personas: list, defaultPersona: id }, '已更新全站默认 AI 人设。');
+        return;
+      }
+      if (act === 'personaDelete') {
+        const list = state.data?.personas || [];
+        const target = list.find(p => p.id === id);
+        if (!target) return;
+        const next = list.filter(p => p.id !== id);
+        const nextDef = state.data.defaultPersona === id ? (next[0]?.id || '') : state.data.defaultPersona;
+        await saveAiPatch({ personas: next, defaultPersona: nextDef }, `已删除全站人设「${target.name}」。`);
+      }
+    });
+
+    document.addEventListener('change', async event => {
+      if (!state.active || !state.data) return;
+      const cap = event.target?.dataset?.techCap;
+      if (cap) {
+        const next = cloneConfig(state.draft || state.data.aiConfig);
+        next.enabled[cap] = Boolean(event.target.checked);
+        state.draft = next;
+        await saveAiPatch({ aiConfig: next }, `${CAPS.find(c => c.id === cap)?.name || cap} 已${next.enabled[cap] ? '全局开启' : '全局停用'}。`);
+        return;
+      }
+      if (event.target?.dataset?.techGuard) {
+        const next = cloneConfig(state.draft || state.data.aiConfig);
+        next.sendGuard = Boolean(event.target.checked);
+        state.draft = next;
+        await saveAiPatch({ aiConfig: next }, `全站默认发送保护已${next.sendGuard ? '开启' : '关闭'}。`);
+        return;
+      }
+      if (event.target.closest?.('#tech-ai-params')) {
+        state.dirty = true;
+      }
+    });
+
+    document.addEventListener('input', event => {
+      if (!state.active) return;
+      if (event.target.closest?.('#tech-ai-params')) state.dirty = true;
+    });
+
+    document.addEventListener('submit', async event => {
+      if (!state.active) return;
+      if (event.target?.id === 'tech-ai-params') {
+        event.preventDefault();
+        const form = event.target;
+        const next = cloneConfig(state.draft || state.data?.aiConfig);
+        next.readLanguage = form.elements.readLanguage.value;
+        next.tone = form.elements.tone.value;
+        next.business = form.elements.business.value.trim().slice(0, 600);
+        state.draft = next;
+        await saveAiPatch({ aiConfig: next }, '全站 AI 默认参数已保存并实时下发。');
+        return;
+      }
+      if (event.target?.id === 'tech-persona-form') {
+        event.preventDefault();
+        const form = event.target;
+        const editId = form.elements.id.value.trim();
+        const name = form.elements.name.value.trim().slice(0, 30);
+        const text = form.elements.text.value.trim().slice(0, 4000);
+        if (!name || !text) return say('请完整填写人设名称和内容。');
+        const list = (state.data?.personas || []).slice();
+        let next, def = state.data?.defaultPersona || '';
+        if (editId && list.some(p => p.id === editId)) {
+          next = list.map(p => (p.id === editId ? { ...p, name, text } : p));
+        } else {
+          if (list.length >= 20) return say('最多支持 20 个全站人设。');
+          const id = 'sp_' + Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
+          next = [...list, { id, name, text }];
+          if (!def) def = id;
+        }
+        const ok = await saveAiPatch({ personas: next, defaultPersona: def }, editId ? '全站人设已更新。' : '已添加全站通用人设并实时生效。');
+        if (ok) closeDialog();
+      }
+    });
+  }
+
+  function stop() {
+    state.active = false;
+    if (state.timer) { clearInterval(state.timer); state.timer = null; }
+  }
+
+  window.WA_TECH = function openTechConsole(user, { onBack = null } = {}) {
+    wire();
+    stop();
+    state.user = user;
+    state.onBack = onBack;
+    state.active = true;
+    state.tab = 'ai';
+    state.dirty = false;
+    state.draft = null;
+    const root = $('#master');
+    $('#app-shell').hidden = true;
+    $('#subsite-login').hidden = true;
+    root.setAttribute('aria-label', 'Tech 运维中心');
+    root.hidden = false;
+    loadOverview();
+    loadOpenwaMonitor(false);
+    state.timer = setInterval(() => {
+      if (state.active && !document.hidden && !$('#dialog')?.open && !state.dirty) loadOverview({ silent: true });
+    }, 30000);
+  };
+})();

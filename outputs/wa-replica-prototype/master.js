@@ -602,7 +602,7 @@
   }
 
   // ---- accounts: create, handover, reset, archive (disable), enable, destroy (remove) ----
-  const ROLE = { agent: '员工', supervisor: '主管', admin: '管理员' };
+  const ROLE = { agent: '员工', supervisor: '主管', admin: '管理员', tech: 'Tech 运维' };
   const PROBLEM = {
     'invalid-username': '登录名需为 3–32 位：小写字母、数字、点、下划线或连字符，并以字母或数字开头。', 'username-taken': '这个登录名已经有人使用。', 'invalid-name': '请填写显示名称（最多 60 个字）。',
     'invalid-password': '密码至少 8 位；留空则生成临时密码。', 'own-account': '不能在这里操作自己的账号。', forbidden: '当前账号不能执行这个操作。', 'unknown-user': '这个账号已不存在，请刷新后再试。',
@@ -643,7 +643,7 @@
     if (state.loading || state.failed || !list.length) return '';
     const body = list.map(user => `<tr><td class="fid-master-who"><strong>${esc(user.name)}</strong><small>${esc(user.username)}</small></td><td>${ROLE[user.role] || ''}</td><td>${user.disabled ? '<span class="fid-master-warn">已停用</span>' : user.mustChangePassword ? '使用临时密码' : '正常'}</td><td><div class="fid-master-acts">${accountActs(user)}</div></td></tr>`).join('');
     return `<section class="fid-master-card ms-table-card">
-      <div class="ms-card-toolbar"><div class="ms-card-title"><h2>${icon('ShieldCheck')}主管与管理员账号</h2><span>主管具备全团只读巡检、公共资产维护与员工账号管理权限</span></div></div>
+      <div class="ms-card-toolbar"><div class="ms-card-title"><h2>${icon('ShieldCheck')}主管、运维与管理员账号</h2><span>主管负责全团只读巡检与业务资产；Tech 运维专管 AI 与系统配置（不可看业务聊天）；管理员可统筹全部角色</span></div></div>
       <div class="fid-table-scroll" tabindex="0" aria-label="主管与管理员账号表格"><table class="fid-table fid-master-table fid-master-accounts"><thead><tr>${['账号', '类型', '状态', '操作'].map(title => `<th scope="col">${title}</th>`).join('')}</tr></thead><tbody>${body}</tbody></table></div>
     </section>`;
   }
@@ -729,14 +729,21 @@
 
   function createForm(problem = '', values = {}) {
     const isAdmin = state.user?.role === 'admin';
-    const kind = state.provisioned && isAdmin
-      ? `<fieldset class="fid-master-kinds"><legend>类型</legend>
-          <label><input type="radio" name="role" value="agent" ${values.role === 'supervisor' ? '' : 'checked'}>员工：独立工作区 + WhatsApp 号码</label>
-          <label><input type="radio" name="role" value="supervisor" ${values.role === 'supervisor' ? 'checked' : ''}>主管：只读查看全部员工，并可管理账号与公共资产</label>
-        </fieldset>`
-      : state.provisioned
-        ? '<p class="fid-master-kind">类型：员工（独立工作区 + WhatsApp 号码）</p><input type="hidden" name="role" value="agent">'
-        : '<p class="fid-master-kind">类型：主管（只读查看全部员工，并可管理账号与公共资产）</p><input type="hidden" name="role" value="supervisor">';
+    const picked = values.role || (state.provisioned ? 'agent' : 'supervisor');
+    const kind = state.provisioned
+      ? (isAdmin
+        ? `<fieldset class="fid-master-kinds"><legend>类型</legend>
+            <label><input type="radio" name="role" value="agent" ${picked === 'agent' ? 'checked' : ''}>员工：独立工作区 + WhatsApp 号码</label>
+            <label><input type="radio" name="role" value="supervisor" ${picked === 'supervisor' ? 'checked' : ''}>主管：只读查看全部员工，并可管理账号与公共资产</label>
+            <label><input type="radio" name="role" value="tech" ${picked === 'tech' ? 'checked' : ''}>Tech 运维：专管 AI 全局配置与系统/引擎监控（不可访问客户与聊天数据）</label>
+          </fieldset>`
+        : '<p class="fid-master-kind">类型：员工（独立工作区 + WhatsApp 号码）</p><input type="hidden" name="role" value="agent">')
+      : (isAdmin
+        ? `<fieldset class="fid-master-kinds"><legend>类型</legend>
+            <label><input type="radio" name="role" value="supervisor" ${picked === 'tech' ? '' : 'checked'}>主管：只读查看全部员工，并可管理账号与公共资产</label>
+            <label><input type="radio" name="role" value="tech" ${picked === 'tech' ? 'checked' : ''}>Tech 运维：专管 AI 全局配置与系统/引擎监控（不可访问客户与聊天数据）</label>
+          </fieldset>`
+        : '<p class="fid-master-kind">类型：主管（只读查看全部员工，并可管理账号与公共资产）</p><input type="hidden" name="role" value="supervisor">');
     showDialog('新建账号', `<form id="master-create" class="fid-master-form" novalidate>
         ${kind}
         <label class="field">登录名<input name="username" autocomplete="off" autocapitalize="none" spellcheck="false" value="${esc(values.username)}"></label>
@@ -1519,6 +1526,7 @@
         ${navBtn('materials', '素材管理', 'Images')}
         <div class="ms-nav-sec">组织与系统</div>
         ${navBtn('admin', '账号与系统运维', 'ShieldCheck', openwaNeedsAttention ? '新版' : '', 'is-info')}
+        ${state.user?.role === 'admin' && typeof window.WA_TECH === 'function' ? `<button type="button" class="ms-nav-item" data-master="openTech" title="切换至 Tech 运维中心">${icon('Settings')}<span class="ms-nav-label">Tech 运维中心</span></button>` : ''}
       </nav>
       <div class="ms-side-foot">
         <button type="button" class="ms-nav-collapse" data-master="toggleNav" aria-label="${state.navCollapsed ? '展开侧边栏' : '收起侧边栏'}">${icon(state.navCollapsed ? 'PanelLeftOpen' : 'PanelLeftClose')}<span>${state.navCollapsed ? '展开' : '收起'}</span></button>
@@ -1709,6 +1717,12 @@
     leave: async () => {
       await post('/api/auth/logout', {});
       location.reload();
+    },
+    openTech: () => {
+      if (state.user?.role !== 'admin' || typeof window.WA_TECH !== 'function') return;
+      if (state.timer) { clearInterval(state.timer); state.timer = null; }
+      if (state.poll) { clearInterval(state.poll); state.poll = null; }
+      window.WA_TECH(state.user, { onBack: () => window.WA_MASTER(state.user) });
     },
     create: () => createForm(),
     openwaCheck: () => loadOpenwaMonitor(true),

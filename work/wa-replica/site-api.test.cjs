@@ -1366,3 +1366,166 @@ test('supervisor cross-site customer directory, collision radar, and handoff-div
     masterApi.close();
   }
 });
+
+test('tech role: legacy auth.db migrates cleanly, strict zero-PII isolation (403 on business APIs), and global AI config propagation', async () => {
+  const { DatabaseSync } = require('node:sqlite');
+  const dir = path.join(tmp, 'tech-role-suite');
+  fs.mkdirSync(dir, { recursive: true });
+  // 1. Seed a legacy auth.db with the old 3-role CHECK constraint + an active user/session to prove lossless migration.
+  const legacyDb = new DatabaseSync(path.join(dir, 'auth.db'));
+  legacyDb.exec(`
+    CREATE TABLE users (
+      id INTEGER PRIMARY KEY,
+      username TEXT NOT NULL UNIQUE,
+      name TEXT NOT NULL,
+      role TEXT NOT NULL CHECK (role IN ('agent', 'supervisor', 'admin')),
+      site TEXT,
+      password TEXT NOT NULL,
+      must_change INTEGER NOT NULL DEFAULT 1,
+      disabled INTEGER NOT NULL DEFAULT 0,
+      created_at TEXT NOT NULL
+    );
+    CREATE TABLE sessions (
+      token_hash TEXT PRIMARY KEY,
+      user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      created_at INTEGER NOT NULL,
+      last_seen INTEGER NOT NULL
+    );
+  `);
+  legacyDb.close();
+
+  const fixedNow = Date.parse('2026-12-01T12:00:00Z');
+  const masterApi = siteApi.create({ dir, siteId: 'master', now: () => fixedNow });
+  const srv = http.createServer((req, res) => masterApi.handle(req, res, new URL(req.url, 'http://localhost').pathname));
+  await new Promise(r => srv.listen(0, '127.0.0.1', r));
+  const base = `http://127.0.0.1:${srv.address().port}`;
+  try {
+    await masterApi.auth.createUser({ username: 'rootadmin', name: 'Admin', role: 'admin', password: PASSWORD, mustChange: false });
+    await masterApi.auth.createUser({ username: 'sup1', name: 'Supervisor', role: 'supervisor', password: PASSWORD, mustChange: false });
+    await masterApi.auth.createUser({ username: 'agent1', name: 'Agent One', role: 'agent', site: 'agent1', password: PASSWORD, mustChange: false });
+    const loginAs = async (u, p = PASSWORD) => cookieOf(await call('/api/auth/login', { base, method: 'POST', body: { username: u, password: p } }));
+    const adminCookie = await loginAs('rootadmin');
+    const supCookie = await loginAs('sup1');
+    const agentCookie = await loginAs('agent1');
+
+    // Supervisor cannot create tech account; admin can create tech account
+    assert.equal((await call('/api/auth/users', { base, method: 'POST', cookie: supCookie, body: { username: 'tech1', name: 'Tech Ops', role: 'tech', password: PASSWORD } })).status, 403);
+    const createdTech = await call('/api/auth/users', { base, method: 'POST', cookie: adminCookie, body: { username: 'tech1', name: 'Tech Ops', role: 'tech', password: PASSWORD } });
+    assert.equal(createdTech.status, 200);
+    assert.equal(createdTech.json.user.role, 'tech');
+    const techCookie = await loginAs('tech1');
+
+    // Seed agent1 with private customer PII + AI usage totals + wa-agent1.db deep_synced counts
+    const s1 = siteApi.create({ dir, siteId: 'agent1', now: () => fixedNow });
+    s1.data.write({
+      baseVersion: 0,
+      by: 'agent1',
+      set: {
+        'customers/c1': { id: 'c1', name: 'Secret VIP Client', phone: '+19995551234', notes: 'Confidential deal' },
+        'messages/c1': [{ id: 'm1', side: 'in', text: 'Top secret chat message', at: fixedNow }],
+        ai: {
+          enabled: { 'translate.inbound': true },
+          totals: {
+            'translate.inbound': { calls: 12, inputChars: 480, outputChars: 320 },
+            'translate.outbound': { calls: 5, inputChars: 150, outputChars: 210 },
+            'voice.transcribe': { calls: 2, inputChars: 0, outputChars: 90 },
+            'reply.rewrite': { calls: 3, inputChars: 120, outputChars: 400 },
+          },
+          usage: [{ id: 'u1', ok: true }, { id: 'u2', ok: true }, { id: 'u3', ok: false }],
+        },
+      },
+    });
+    s1.close();
+    const wdb = new DatabaseSync(path.join(dir, 'wa-agent1.db'));
+    wdb.exec(`
+      CREATE TABLE account (id TEXT PRIMARY KEY, session TEXT, hook TEXT, at TEXT);
+      CREATE TABLE event (seq INTEGER PRIMARY KEY AUTOINCREMENT, key TEXT, account TEXT, name TEXT, at TEXT, body TEXT);
+      CREATE TABLE chat (account TEXT, chat TEXT, stamp INTEGER, imported INTEGER, deep_synced INTEGER DEFAULT 0, PRIMARY KEY (account, chat));
+      CREATE TABLE seen_message (account TEXT, id TEXT, PRIMARY KEY (account, id));
+    `);
+    wdb.prepare('INSERT INTO account VALUES (?, ?, ?, ?)').run('a1', 's1', 'h1', new Date(fixedNow).toISOString());
+    wdb.prepare('INSERT INTO event (key, account, name, at, body) VALUES (?, ?, ?, ?, ?)').run('k1', 'a1', 'session.authenticated', new Date(fixedNow).toISOString(), '{}');
+    wdb.prepare('INSERT INTO chat VALUES (?, ?, ?, ?, ?)').run('a1', '19995551234@c.us', 1796000000, 1, 1);
+    wdb.prepare('INSERT INTO chat VALUES (?, ?, ?, ?, ?)').run('a1', '19995559999@c.us', 1796000100, 1, 0);
+    wdb.prepare('INSERT INTO seen_message VALUES (?, ?)').run('a1', 'm_wa_1');
+    wdb.close();
+
+    // 2. Strict data isolation: tech receives 403 on ALL business customer/chat/user/materials endpoints
+    for (const [method, url, body] of [
+      ['GET', '/api/data'],
+      ['PUT', '/api/data', { baseVersion: 0, set: { notes: 'x' } }],
+      ['GET', '/api/auth/sites'],
+      ['GET', '/api/auth/sites/overview'],
+      ['GET', '/api/auth/sites/customers'],
+      ['GET', '/api/auth/sites/data?site=agent1'],
+      ['GET', '/api/auth/sites/media?site=agent1&account=a1&chat=19995551234@c.us&id=m1'],
+      ['GET', '/api/auth/users'],
+      ['GET', '/api/site/materials'],
+      ['PUT', '/api/site/shared', { baseVersion: 0, set: { sharedQuickReplies: [] } }],
+    ]) {
+      const r = await call(url, { base, method, cookie: techCookie, body });
+      assert.equal(r.status, 403, `tech must be forbidden on ${method} ${url}`);
+    }
+
+    // 3. Tech Ops endpoints: agent & supervisor forbidden; tech & admin allowed; zero PII in payload
+    assert.equal((await call('/api/site/tech/overview', { base, cookie: agentCookie })).status, 403);
+    assert.equal((await call('/api/site/tech/overview', { base, cookie: supCookie })).status, 403);
+    const ov = await call('/api/site/tech/overview', { base, cookie: techCookie });
+    assert.equal(ov.status, 200);
+    const rawText = JSON.stringify(ov.json);
+    assert(!rawText.includes('Secret VIP Client') && !rawText.includes('19995551234') && !rawText.includes('Top secret chat'), 'tech overview must contain zero customer PII');
+    assert.equal(ov.json.usage.totalCalls, 22);
+    assert.equal(ov.json.usage.recentCount, 3);
+    assert.equal(ov.json.usage.recentOk, 2);
+    const sOps = ov.json.ops.sites.find(x => x.siteId === 'agent1');
+    assert.equal(sOps.waStatus, 'online');
+    assert.equal(sOps.totalChats, 2);
+    assert.equal(sOps.deepSyncedChats, 1);
+    assert.equal(sOps.seenMessages, 1);
+
+    // 4. Tech saves global AI config + personas; optimistic lock works; agent receives it via /api/site/shared
+    const saved = await call('/api/site/tech/ai-config', {
+      base,
+      method: 'PUT',
+      cookie: techCookie,
+      body: {
+        baseVersion: ov.json.sharedVersion,
+        aiConfig: {
+          enabled: { 'translate.inbound': true, 'translate.outbound': false, 'voice.transcribe': true, 'reply.rewrite': true },
+          readLanguage: '中文',
+          tone: 'friendly',
+          business: 'Cross-border wholesale team',
+          sendGuard: true,
+        },
+        personas: [{ id: 'sp_global_1', name: 'Global Advisor', text: 'Warm and concise sales advisor.' }],
+        defaultPersona: 'sp_global_1',
+      },
+    });
+    assert.equal(saved.status, 200);
+    assert.equal(saved.json.aiConfig.enabled['translate.outbound'], false);
+    assert.equal(saved.json.aiConfig.tone, 'friendly');
+    assert.equal(saved.json.aiConfig.updatedBy, 'tech1');
+
+    // Stale version returns 409
+    const stale = await call('/api/site/tech/ai-config', {
+      base,
+      method: 'PUT',
+      cookie: techCookie,
+      body: { baseVersion: ov.json.sharedVersion, aiConfig: saved.json.aiConfig },
+    });
+    assert.equal(stale.status, 409);
+
+    // Agent sub-site immediately reads global aiConfig + personas from /api/site/shared
+    const sh = await call('/api/site/shared', { base, cookie: agentCookie });
+    assert.equal(sh.status, 200);
+    assert.equal(sh.json.aiConfig.enabled['translate.outbound'], false);
+    assert.equal(sh.json.aiConfig.tone, 'friendly');
+    assert.equal(sh.json.aiConfig.business, 'Cross-border wholesale team');
+    assert.equal(sh.json.personas.length, 1);
+    assert.equal(sh.json.defaultPersona, 'sp_global_1');
+  } finally {
+    srv.closeAllConnections();
+    srv.close();
+    masterApi.close();
+  }
+});

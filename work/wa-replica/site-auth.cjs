@@ -5,7 +5,7 @@
 const { DatabaseSync } = require('node:sqlite');
 const crypto = require('node:crypto');
 
-const ROLES = ['agent', 'supervisor', 'admin'];
+const ROLES = ['agent', 'supervisor', 'admin', 'tech'];
 const USERNAME = /^[a-z0-9][a-z0-9._-]{2,31}$/;
 // Eight characters since 2026-11-23, on the owner's decision: the system is used internally for now. To be
 // raised again (it was ten) before it is opened to outside services.
@@ -61,7 +61,7 @@ function openAuth(file, { now = () => Date.now() } = {}) {
       id INTEGER PRIMARY KEY,
       username TEXT NOT NULL UNIQUE,
       name TEXT NOT NULL,
-      role TEXT NOT NULL CHECK (role IN ('agent', 'supervisor', 'admin')),
+      role TEXT NOT NULL CHECK (role IN ('agent', 'supervisor', 'admin', 'tech')),
       site TEXT,
       password TEXT NOT NULL,
       must_change INTEGER NOT NULL DEFAULT 1,
@@ -76,6 +76,36 @@ function openAuth(file, { now = () => Date.now() } = {}) {
     );
     CREATE INDEX IF NOT EXISTS idx_sessions_user ON sessions(user_id);
   `);
+  // Idempotent migration for existing auth.db databases created before the 'tech' role existed.
+  const usersDdl = String(db.prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'users'").get()?.sql || '');
+  if (usersDdl && !usersDdl.includes("'tech'")) {
+    db.exec('PRAGMA foreign_keys = OFF; BEGIN IMMEDIATE;');
+    try {
+      db.exec(`
+        CREATE TABLE users_v2 (
+          id INTEGER PRIMARY KEY,
+          username TEXT NOT NULL UNIQUE,
+          name TEXT NOT NULL,
+          role TEXT NOT NULL CHECK (role IN ('agent', 'supervisor', 'admin', 'tech')),
+          site TEXT,
+          password TEXT NOT NULL,
+          must_change INTEGER NOT NULL DEFAULT 1,
+          disabled INTEGER NOT NULL DEFAULT 0,
+          created_at TEXT NOT NULL
+        );
+        INSERT INTO users_v2 (id, username, name, role, site, password, must_change, disabled, created_at)
+          SELECT id, username, name, role, site, password, must_change, disabled, created_at FROM users;
+        DROP TABLE users;
+        ALTER TABLE users_v2 RENAME TO users;
+        COMMIT;
+      `);
+    } catch (err) {
+      try { db.exec('ROLLBACK'); } catch {}
+      throw err;
+    } finally {
+      db.exec('PRAGMA foreign_keys = ON;');
+    }
+  }
   const walTimer = setInterval(() => { try { db.exec('PRAGMA wal_checkpoint(TRUNCATE)'); } catch {} }, 6 * 60 * 60 * 1000);
   walTimer.unref();
   const failures = new Map(); // username → { count, lockedUntil }

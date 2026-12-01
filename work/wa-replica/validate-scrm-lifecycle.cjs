@@ -369,15 +369,20 @@ for (const required of ["const REPORT_KINDS = ['timeout', 'unreachable', 'refuse
 // a supervisor or an administrator over to it. The page only reads: the addresses it asks are these, each of a
 // sub-site under the sub-site's name, and its one request that is not a GET signs out.
 const masterSource = read(path.join(__dirname, 'fidelity-master.js'));
+const techSource = read(path.join(__dirname, 'fidelity-tech.js'));
 assert.equal(read(path.join(out, 'master.js')), masterSource, 'master.js must be the built copy of fidelity-master.js');
-assert(indexHtml.includes('<main id="master" class="fid-master" aria-label="主管视图" hidden></main>') && indexHtml.includes('<script src="app.js"></script><script src="master.js"></script><script src="boot.js"></script>'), 'index.html must hold the supervisor page and load master.js before boot.js');
+assert.equal(read(path.join(out, 'tech.js')), techSource, 'tech.js must be the built copy of fidelity-tech.js');
+assert(indexHtml.includes('<main id="master" class="fid-master" aria-label="主管视图" hidden></main>') && indexHtml.includes('<script src="app.js"></script><script src="master.js"></script><script src="tech.js"></script><script src="boot.js"></script>'), 'index.html must hold the supervisor/tech shell and load master.js and tech.js before boot.js');
+assert(bootSource.includes("if (user.role === 'tech') {") && bootSource.includes('return window.WA_TECH(user);'), 'fidelity-boot.js must hand tech ops over to the dedicated Tech Ops Console');
 assert(bootSource.includes("if (user.role !== 'agent') {") && bootSource.includes('return window.WA_MASTER(user);') && !bootSource.includes('主管与管理员入口尚未开放'), 'fidelity-boot.js must hand a supervisor over to the supervisor page');
+assert.deepEqual([...new Set(techSource.match(/'\/api\/[^']*'/g))].sort(), ["'/api/auth/logout'", "'/api/auth/openwa-monitor'", "'/api/site/tech/ai-config'", "'/api/site/tech/overview'"], 'Tech Ops Console must never touch business customer/chat/media routes');
+assert(!moduleSource.includes("renderItem('ai', views.ai)"), 'agent sidebar must not expose the AI capability config page');
 assert.deepEqual([...new Set(masterSource.match(/'\/api\/[^']*'/g))].sort(), ["'/api/auth/logout'", "'/api/auth/openwa-monitor'", "'/api/auth/sites/customers'", "'/api/auth/sites/data'", "'/api/auth/sites/media'", "'/api/auth/sites/overview'", "'/api/auth/users'", "'/api/auth/users/disable'", "'/api/auth/users/enable'", "'/api/auth/users/handover'", "'/api/auth/users/remove'", "'/api/auth/users/reset'", "'/api/data'", "'/api/site/materials'", "'/api/site/shared'", "'/api/wa/media?account='", "'/api/wa/status'"], 'the supervisor page asks an unexpected address');
 // What the page changes goes through audited helpers only: accounts/logout (POST) and master shared assets (PUT/DELETE /api/site/shared) — never to a sub-site, which it only reads.
 assert.deepEqual(masterSource.match(/method: '[A-Z]+'/g), ["method: 'POST'"], 'the supervisor page must send account/logout changes through one helper');
 assert.deepEqual([...new Set(masterSource.match(/\bpost\([^,]+,/g))].sort(), ["post('/api/auth/logout',", "post('/api/auth/users',", "post('/api/auth/users/handover',", "post('/api/auth/users/remove',", "post('/api/auth/users/reset',", "post(on ? '/api/auth/users/enable' : '/api/auth/users/disable',"], 'the supervisor page must change accounts only, and sign out');
 assert(masterSource.includes("const at = (site, path) => '/site/' + encodeURIComponent(site) + path;") && !/fetch\(at\(/.test(masterSource), 'the supervisor page must ask each sub-site under its own name, and only ask');
-for (const required of ["'GET /api/auth/users': req => {", "'POST /api/auth/users': async req => {", "if (body.role !== 'supervisor' && !(body.role === 'agent' && workspaces)) throw problem('invalid-role');", "if (target.username === actor.username) throw problem('own-account');", "if (target.role !== 'agent' && actor.role !== 'admin') throw problem('forbidden');", 'console.log(`site account created by=${actor.username} user=${user.username} role=${user.role}`);']) {
+for (const required of ["'GET /api/auth/users': req => {", "'POST /api/auth/users': async req => {", "const isOpsOrSup = body.role === 'supervisor' || body.role === 'tech';", "if (target.username === actor.username) throw problem('own-account');", "if (target.role !== 'agent' && actor.role !== 'admin') throw problem('forbidden');", 'console.log(`site account created by=${actor.username} user=${user.username} role=${user.role}`);']) {
   assert(siteSources['site-api.cjs'].includes(required), `site-api.cjs is missing ${required}`);
 }
 assert(siteSources['site-auth.cjs'].includes('async function createUser({ username, name, role, site = null, password, mustChange = true }) {'), 'an account made with a given password must be able to keep it');
@@ -475,7 +480,7 @@ assert(siteSources['site-data.cjs'].includes('const own = (target, name, value) 
 for (const required of ["const named = site ? '/site/' + site.siteId : null;", "if (named && (pathname === named + '/api/data' || pathname.startsWith(named + '/api/wa/'))) pathname = pathname.slice(named.length);"]) {
   assert(read(path.join(__dirname, 'serve.cjs')).includes(required), `serve.cjs is missing ${required}`);
 }
-for (const required of ["'GET /api/auth/sites': async req => {", "if (signedIn(req).role === 'agent') throw problem('forbidden');", "if (user.role !== 'agent') console.log(`site data read user=${user.username} role=${user.role} site=${siteId} fields=${fields ? fields.join(',') : 'all'}`);", 'return { body: data.read(fields) };']) {
+for (const required of ["'GET /api/auth/sites': async req => {", "if (user.role !== 'supervisor' && user.role !== 'admin') throw problem('forbidden');", "if (user.role !== 'tech' && user.role !== 'admin') throw problem('forbidden');", "if (user.role !== 'agent') console.log(`site data read user=${user.username} role=${user.role} site=${siteId} fields=${fields ? fields.join(',') : 'all'}`);", 'return { body: data.read(fields) };']) {
   assert(siteSources['site-api.cjs'].includes(required), `site-api.cjs is missing ${required}`);
 }
 assert(siteSources['site-api.cjs'].includes('process.umask(0o077);') && siteSources['site-admin.cjs'].includes('process.umask(0o077);'), 'the files of the data folder must be created private');

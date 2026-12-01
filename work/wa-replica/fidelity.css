@@ -2056,3 +2056,39 @@ button.ms-kpi-card.is-click:hover { border-color:#93c5fd; box-shadow:0 6px 18px 
   .ms-kpi-grid { grid-template-columns:minmax(0,1fr); }
   .fid-master-site { height:calc(100dvh - 148px); }
 }
+
+/* ---- Tech Ops Console (fidelity-tech.js) ---- */
+.tech-role-pill { background:rgba(14,165,233,.12); color:#0369a1; padding:3px 10px; border-radius:999px; font-size:12px; font-weight:650; }
+.tech-kpi-sm { font-size:20px; line-height:1.25; }
+.tech-grid-2 { display:grid; grid-template-columns:repeat(2, minmax(0, 1fr)); gap:16px; }
+.tech-cap-list { display:flex; flex-direction:column; gap:10px; padding:14px 18px 18px; }
+.tech-cap-row { display:flex; align-items:center; justify-content:space-between; gap:14px; padding:11px 14px; border-radius:10px; background:#f8fafc; border:1px solid #e8edf4; cursor:pointer; transition:border-color .14s ease, background .14s ease; }
+.tech-cap-row:hover { border-color:#cbd5e1; background:#f1f5f9; }
+.tech-cap-info { display:flex; flex-direction:column; gap:3px; min-width:0; }
+.tech-cap-info strong { font-size:13px; color:#0f172a; display:flex; align-items:center; flex-wrap:wrap; gap:6px; }
+.tech-cap-info code { font-size:11px; padding:1px 6px; border-radius:5px; background:#e2e8f0; color:#334155; font-weight:500; }
+.tech-cap-info small { font-size:11.5px; color:#64748b; line-height:1.45; }
+.tech-params-form { display:flex; flex-direction:column; gap:14px; padding:14px 18px 18px; }
+.tech-params-row { display:grid; grid-template-columns:repeat(2, minmax(0, 1fr)); gap:12px; }
+.tech-params-form .field { display:flex; flex-direction:column; gap:6px; font-size:12.5px; font-weight:600; color:#334155; }
+.tech-params-form .fid-select, .tech-params-form .fid-input { width:100%; }
+.tech-params-foot { display:flex; align-items:center; justify-content:space-between; gap:12px; flex-wrap:wrap; padding-top:4px; }
+.tech-cell-wrap { max-width:420px; white-space:normal !important; word-break:break-word; text-align:left !important; line-height:1.45; font-size:12px; color:#475569; }
+.tech-progress { display:inline-flex; flex-direction:column; align-items:center; gap:4px; min-width:118px; }
+.tech-progress-bar { width:100%; height:6px; border-radius:999px; background:#e2e8f0; overflow:hidden; }
+.tech-progress-bar > span { display:block; height:100%; border-radius:999px; background:linear-gradient(90deg, #0d9488, #10b981); transition:width .25s ease; }
+.tech-progress small { font-size:11px; color:#475569; font-variant-numeric:tabular-nums; }
+.tech-kv-list { margin:0; padding:12px 18px 18px; display:flex; flex-direction:column; gap:10px; }
+.tech-kv-list > div { display:flex; align-items:center; justify-content:space-between; gap:12px; padding:9px 12px; border-radius:9px; background:#f8fafc; border:1px solid #eef2f6; font-size:12.5px; }
+.tech-kv-list dt { color:#64748b; font-weight:550; }
+.tech-kv-list dd { margin:0; color:#0f172a; font-weight:600; text-align:right; }
+.tech-policy-list { list-style:none; margin:0; padding:12px 18px 18px; display:flex; flex-direction:column; gap:9px; font-size:12.5px; line-height:1.5; }
+.tech-policy-list li { padding:9px 12px; border-radius:9px; border:1px solid #e2e8f0; background:#f8fafc; color:#334155; }
+.tech-policy-list li.is-allow { background:#ecfdf5; border-color:#bbf7d0; color:#065f46; }
+.tech-policy-list li.is-deny { background:#fef2f2; border-color:#fecaca; color:#991b1b; }
+@media(max-width:1100px) {
+  .tech-grid-2 { grid-template-columns:minmax(0, 1fr); }
+}
+@media(max-width:640px) {
+  .tech-params-row { grid-template-columns:minmax(0, 1fr); }
+}

@@ -79,6 +79,12 @@
 
   async function enter(user, site) {
     if (user.mustChangePassword) return show('请先修改临时密码', `${user.name}，你正在使用管理员发放的临时密码。设置自己的密码后才能进入工作台。`, 'password', { leave: true });
+    // Tech ops lands in the dedicated isolated Tech Ops Console (zero customer/chat access).
+    if (user.role === 'tech') {
+      $('#subsite-login').hidden = true;
+      $('.skip-link').hidden = true;
+      return window.WA_TECH(user);
+    }
     // A supervisor or an administrator gets the supervisor page (master.js) instead of the app: the employees
     // and, read-only, their customers and conversations.
     if (user.role !== 'agent') {
@@ -106,8 +112,9 @@
           tagGroups: Array.isArray(sharedRes.body.tagGroups) ? sharedRes.body.tagGroups : [],
           personas: Array.isArray(sharedRes.body.personas) ? sharedRes.body.personas : [],
           defaultPersona: typeof sharedRes.body.defaultPersona === 'string' ? sharedRes.body.defaultPersona : '',
+          aiConfig: sharedRes.body.aiConfig && typeof sharedRes.body.aiConfig === 'object' ? sharedRes.body.aiConfig : null,
         }
-      : { version: 0, priceList: null, quickReplies: [], tagGroups: [], personas: [], defaultPersona: '' };
+      : { version: 0, priceList: null, quickReplies: [], tagGroups: [], personas: [], defaultPersona: '', aiConfig: null };
     return start(user, site, loaded.body, shared, sharedOk);
   }
 
@@ -332,6 +339,7 @@
               tagGroups: Array.isArray(res.body.tagGroups) ? res.body.tagGroups : [],
               personas: Array.isArray(res.body.personas) ? res.body.personas : [],
               defaultPersona: typeof res.body.defaultPersona === 'string' ? res.body.defaultPersona : '',
+              aiConfig: res.body.aiConfig && typeof res.body.aiConfig === 'object' ? res.body.aiConfig : null,
             });
             if (shared.version !== prevVersion) window.dispatchEvent(new CustomEvent('wa-shared-updated'));
           } else if (res.status === 304) {

@@ -2498,6 +2498,42 @@ button.ms-kpi-card.is-click:hover { border-color:#93c5fd; box-shadow:0 var(--fid
   .fid-master-site { height:calc(100dvh - var(--fid-px-148)); }
 }
 
+/* ---- Tech Ops Console (fidelity-tech.js) ---- */
+.tech-role-pill { background:rgba(14,165,233,.12); color:#0369a1; padding:var(--fid-px-3) var(--fid-px-10); border-radius:var(--fid-px-999); font-size:var(--fid-px-12); font-weight:650; }
+.tech-kpi-sm { font-size:var(--fid-px-20); line-height:1.25; }
+.tech-grid-2 { display:grid; grid-template-columns:repeat(2, minmax(0, 1fr)); gap:var(--fid-px-16); }
+.tech-cap-list { display:flex; flex-direction:column; gap:var(--fid-px-10); padding:var(--fid-px-14) var(--fid-px-18) var(--fid-px-18); }
+.tech-cap-row { display:flex; align-items:center; justify-content:space-between; gap:var(--fid-px-14); padding:var(--fid-px-11) var(--fid-px-14); border-radius:var(--fid-px-10); background:#f8fafc; border:var(--fid-px-1) solid #e8edf4; cursor:pointer; transition:border-color .14s ease, background .14s ease; }
+.tech-cap-row:hover { border-color:#cbd5e1; background:#f1f5f9; }
+.tech-cap-info { display:flex; flex-direction:column; gap:var(--fid-px-3); min-width:0; }
+.tech-cap-info strong { font-size:var(--fid-px-13); color:#0f172a; display:flex; align-items:center; flex-wrap:wrap; gap:var(--fid-px-6); }
+.tech-cap-info code { font-size:var(--fid-px-11); padding:var(--fid-px-1) var(--fid-px-6); border-radius:var(--fid-px-5); background:#e2e8f0; color:#334155; font-weight:500; }
+.tech-cap-info small { font-size:var(--fid-px-11p5); color:#64748b; line-height:1.45; }
+.tech-params-form { display:flex; flex-direction:column; gap:var(--fid-px-14); padding:var(--fid-px-14) var(--fid-px-18) var(--fid-px-18); }
+.tech-params-row { display:grid; grid-template-columns:repeat(2, minmax(0, 1fr)); gap:var(--fid-px-12); }
+.tech-params-form .field { display:flex; flex-direction:column; gap:var(--fid-px-6); font-size:var(--fid-px-12p5); font-weight:600; color:#334155; }
+.tech-params-form .fid-select, .tech-params-form .fid-input { width:100%; }
+.tech-params-foot { display:flex; align-items:center; justify-content:space-between; gap:var(--fid-px-12); flex-wrap:wrap; padding-top:var(--fid-px-4); }
+.tech-cell-wrap { max-width:var(--fid-px-420); white-space:normal !important; word-break:break-word; text-align:left !important; line-height:1.45; font-size:var(--fid-px-12); color:#475569; }
+.tech-progress { display:inline-flex; flex-direction:column; align-items:center; gap:var(--fid-px-4); min-width:var(--fid-px-118); }
+.tech-progress-bar { width:100%; height:var(--fid-px-6); border-radius:var(--fid-px-999); background:#e2e8f0; overflow:hidden; }
+.tech-progress-bar > span { display:block; height:100%; border-radius:var(--fid-px-999); background:linear-gradient(90deg, #0d9488, #10b981); transition:width .25s ease; }
+.tech-progress small { font-size:var(--fid-px-11); color:#475569; font-variant-numeric:tabular-nums; }
+.tech-kv-list { margin:0; padding:var(--fid-px-12) var(--fid-px-18) var(--fid-px-18); display:flex; flex-direction:column; gap:var(--fid-px-10); }
+.tech-kv-list > div { display:flex; align-items:center; justify-content:space-between; gap:var(--fid-px-12); padding:var(--fid-px-9) var(--fid-px-12); border-radius:var(--fid-px-9); background:#f8fafc; border:var(--fid-px-1) solid #eef2f6; font-size:var(--fid-px-12p5); }
+.tech-kv-list dt { color:#64748b; font-weight:550; }
+.tech-kv-list dd { margin:0; color:#0f172a; font-weight:600; text-align:right; }
+.tech-policy-list { list-style:none; margin:0; padding:var(--fid-px-12) var(--fid-px-18) var(--fid-px-18); display:flex; flex-direction:column; gap:var(--fid-px-9); font-size:var(--fid-px-12p5); line-height:1.5; }
+.tech-policy-list li { padding:var(--fid-px-9) var(--fid-px-12); border-radius:var(--fid-px-9); border:var(--fid-px-1) solid #e2e8f0; background:#f8fafc; color:#334155; }
+.tech-policy-list li.is-allow { background:#ecfdf5; border-color:#bbf7d0; color:#065f46; }
+.tech-policy-list li.is-deny { background:#fef2f2; border-color:#fecaca; color:#991b1b; }
+@media(max-width:1100px) {
+  .tech-grid-2 { grid-template-columns:minmax(0, 1fr); }
+}
+@media(max-width:640px) {
+  .tech-params-row { grid-template-columns:minmax(0, 1fr); }
+}
+
 .dash {
   --dash-ink: var(--color-text);
   --dash-muted: var(--color-text-muted);

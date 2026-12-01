@@ -434,6 +434,7 @@ function create({ dir, siteId, site, now = () => Date.now(), sync = { every: SYN
     const user = site.authenticate(req);
     if (!user) throw problem('not-signed-in');
     if (user.mustChangePassword) throw problem('password-change-required');
+    if (user.role === 'tech') throw problem('forbidden');
     if (user.role === 'agent' && user.site !== siteId) throw problem('forbidden');
     return user;
   }

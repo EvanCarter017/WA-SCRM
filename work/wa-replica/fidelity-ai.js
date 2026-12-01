@@ -67,16 +67,33 @@
   // messages get one is decided by the switch of the capability translate.inbound on the AI page.
   ui.receiveTranslation = true;
 
+  function aiSharedConfig() {
+    const cfg = window.WA_SITE?.shared?.aiConfig;
+    return cfg && typeof cfg === 'object' && !Array.isArray(cfg) ? cfg : null;
+  }
+  function aiCapEnabled(id) {
+    const shared = aiSharedConfig();
+    if (shared?.enabled && typeof shared.enabled[id] === 'boolean') return shared.enabled[id];
+    return data.ai?.enabled?.[id] !== false;
+  }
+
   function aiSettings() {
     const settings = (data.ai ??= { enabled: {}, totals: {}, usage: [] });
+    const shared = aiSharedConfig();
     for (const { id } of AI_CAPABILITIES) {
-      settings.enabled[id] ??= true;
+      if (shared?.enabled && typeof shared.enabled[id] === 'boolean') settings.enabled[id] = shared.enabled[id];
+      else settings.enabled[id] ??= true;
       settings.totals[id] ??= { calls: 0, inputChars: 0, outputChars: 0 };
+    }
+    if (shared) {
+      if (AI_READ_LANGUAGES.includes(shared.readLanguage)) settings.readLanguage = shared.readLanguage;
+      if (AI_TONES.some(tone => tone[0] === shared.tone)) settings.tone = shared.tone;
+      if (typeof shared.business === 'string') settings.business = shared.business;
     }
     if (!AI_READ_LANGUAGES.includes(settings.readLanguage)) settings.readLanguage = AI_READ_LANGUAGES[0];
     if (!AI_TONES.some(tone => tone[0] === settings.tone)) settings.tone = AI_TONES[0][0];
     if (typeof settings.business !== 'string') settings.business = '';
-    if (typeof settings.sendGuard !== 'boolean') settings.sendGuard = true;
+    if (typeof settings.sendGuard !== 'boolean') settings.sendGuard = shared ? shared.sendGuard !== false : true;
     // Personas (plan 092): [{ id, name, text }]; while there are any, the default is one of them.
     if (!Array.isArray(settings.personas)) settings.personas = [];
     if (!settings.personas.some(persona => persona.id === settings.defaultPersona)) settings.defaultPersona = settings.personas[0]?.id || '';
@@ -224,8 +241,8 @@
   // on screen comes before messages that arrive elsewhere.
   function aiTranslateSoon(c, messages, first = false) {
     if (aiHalted()) return aiStopQueues();
-    const settings = aiSettings();
-    if (!settings.enabled['translate.inbound'] || !aiRuntime.provider || Date.now() < aiPausedUntil) return;
+    aiSettings();
+    if (!aiCapEnabled('translate.inbound') || !aiRuntime.provider || Date.now() < aiPausedUntil) return;
     const pairs = messages.filter(message => aiWantsTranslation(message, settings.readLanguage)).map(message => [c, message]);
     for (const [, message] of pairs) { aiTranslateFailed.delete(message.id); aiAsked.add(message.id); }
     if (first) aiWaiting.unshift(...pairs);
@@ -325,9 +342,14 @@
   // Send guard. While the relay is in use, a reply that is not in the customer's language is translated first
   // and sent only after a second Enter. A customer without a chosen language is not guarded.
   // These helpers run while the page is drawn, so they read the saved settings without creating them.
-  const aiGuardOn = () => data.ai?.sendGuard !== false;
+  const aiGuardOn = () => {
+    if (data.ai?.sendGuardLocal === true) return data.ai.sendGuard !== false;
+    const shared = aiSharedConfig();
+    if (shared && typeof shared.sendGuard === 'boolean') return shared.sendGuard;
+    return data.ai?.sendGuard !== false;
+  };
   function aiGuardActive(c) {
-    return aiRuntime.provider === 'server' && aiGuardOn() && data.ai?.enabled?.['translate.outbound'] !== false && Boolean(aiCustomerLanguage(c));
+    return aiRuntime.provider === 'server' && aiGuardOn() && aiCapEnabled('translate.outbound') && Boolean(aiCustomerLanguage(c));
   }
   // Text that needs no translation in any language: no letters at all (numbers, emoji, links), or ok / no.
   function aiGuardNeutral(text) {
@@ -367,7 +389,9 @@
     return `<button class="ai-guard${on ? ' on' : ''}" type="button" data-ai-guard aria-pressed="${on}" title="${on ? '发送保护已开启：不是客户语言的回复先翻译，确认后再发送' : '发送保护已关闭：回复按原文直接发送'}">${icon('ShieldCheck')}发送保护${on ? '开' : '关'}</button>`;
   }
   function aiSetGuard(on) {
-    aiSettings().sendGuard = on;
+    const settings = aiSettings();
+    settings.sendGuard = on;
+    settings.sendGuardLocal = true;
     persist();
     if (ui.view === 'ai') render();
     const c = selectedCustomer(), button = $('[data-ai-guard]');
@@ -518,7 +542,7 @@
   const aiEnterTaken = () => aiShortcut() === 'Enter';
   // Whether the shortcut can translate for this customer: the relay is in use, translating replies is switched
   // on, and the customer has a language.
-  const aiShortcutReady = c => aiRuntime.provider === 'server' && data.ai?.enabled?.['translate.outbound'] !== false && Boolean(aiCustomerLanguage(c));
+  const aiShortcutReady = c => aiRuntime.provider === 'server' && aiCapEnabled('translate.outbound') && Boolean(aiCustomerLanguage(c));
   // The gear beside the customer's language. Shown only while the relay is in use, like the send guard's switch.
   function aiShortcutGear() {
     if (aiRuntime.provider !== 'server') return '';
@@ -566,7 +590,7 @@
     const c = selectedCustomer(), box = $('#composer-text'), text = box ? box.value.trim() : '';
     if (!c || !text) return;
     if (aiRuntime.provider !== 'server') return toast('没有可用的翻译服务，无法翻译。');
-    if (data.ai?.enabled?.['translate.outbound'] === false) return toast('「发送前翻译」已在 AI 能力页面停用。');
+    if (!aiCapEnabled('translate.outbound')) return toast('「发送前翻译」已由技术运维停用。');
     if (!aiCustomerLanguage(c)) return toast('请先在上方选择客户语言。');
     if (aiDraftPending.has(c.id)) return toast('正在翻译，请稍候。');
     const d = draft(c);
@@ -698,7 +722,7 @@
   }
   // The chip in the toolbar of the message box. Shown while the relay is in use and 改写回复 is switched on.
   function aiRewriteButton() {
-    if (aiRuntime.provider !== 'server' || data.ai?.enabled?.['reply.rewrite'] === false) return '';
+    if (aiRuntime.provider !== 'server' || !aiCapEnabled('reply.rewrite')) return '';
     return `<button type="button" class="composer-chip" data-ai-rewrite aria-label="改写回复" title="按你的要求和人设生成 3 条候选回复气泡">${icon('Sparkles')}<span>改写</span></button>`;
   }
   // The dialog of the chip: keeps persona selector (managed in AI 能力), quick chips, and instruction.
@@ -721,8 +745,8 @@
       ? `将基于输入框内容生成 3 条${aiCustomerLanguage(c)}候选草稿气泡显示在聊天区底部，附中文意思，选定后可修改或直接发送。`
       : `输入框为空：将结合最近聊天记录生成 3 条${aiCustomerLanguage(c)}候选回复气泡显示在聊天区底部，选定后可修改或直接发送。`;
     const personaHelp = effective.list.length
-      ? `${effective.source === 'shared' ? '当前使用全站通用人设；' : '当前使用本子站覆盖人设；'}按所选人设的身份和口吻来写，这个会话会记住你的选择。`
-      : '还没有人设，可在主管主站设置全站通用人设，或在「AI 能力」页面添加。';
+      ? `${effective.source === 'shared' ? '当前使用全站通用人设（由技术运维与主管统一维护）；' : '当前使用本子站覆盖人设；'}按所选人设的身份和口吻来写，这个会话会记住你的选择。`
+      : '还没有全站人设，请联系技术运维在 Tech 运维中心统一配置。';
     fidForm('改写回复', 'ai-rewrite', `<input type="hidden" name="customer" value="${esc(c.id)}">
       ${fidFormRow('人设', `<select class="fid-select" id="ai-rewrite-persona" name="persona" style="width:100%">${personas}${option('none', '不使用人设', chosen)}</select><span class="fid-field-help">${personaHelp}</span>`, 'ai-rewrite-persona')}
       ${fidFormRow('改写要求', `<div class="ai-rewrite-chips" role="group" aria-label="快捷改写指令">${chips}</div><input class="fid-input" style="width:100%" id="ai-rewrite-instruction" name="instruction" maxlength="${AI_INSTRUCTION_MAX}" value="${esc(prevBatch?.instruction || '')}" placeholder="点选上方常用指令，或自行输入：例如更热情一点、更简短">`, 'ai-rewrite-instruction', true)}
@@ -1159,6 +1183,12 @@
   });
 
   function renderAiPage() {
+    // AI configuration moved out of the agent workspace into the dedicated Tech Ops Console.
+    if (window.WA_SITE?.user?.role === 'agent') {
+      if (Array.isArray(ui.tabs)) ui.tabs = ui.tabs.filter(tab => tab !== 'ai');
+      setTimeout(() => navigate('inbox', 'replace'), 0);
+      return '';
+    }
     const settings = aiSettings();
     const capabilityName = id => AI_CAPABILITIES.find(item => item.id === id)?.name || id;
     const relay = aiRuntime.provider === 'server';
@@ -1341,7 +1371,7 @@
   // Under a voice note or sound file: its words once they are known, otherwise inline busy/failed/retry status.
   function aiTranscriptHTML(c, m) {
     if (m.transcript) return `<div class="message-translation ai-transcript"><span class="translation-label">${icon('FileText')}转写</span><div>${esc(m.transcript)}</div></div>`;
-    if (!c.waChat || !aiSettings().enabled['voice.transcribe'] || !aiRuntime.provider || !aiRuntime.status?.voice?.configured) return '';
+    if (!c.waChat || !aiCapEnabled('voice.transcribe') || !aiRuntime.provider || !aiRuntime.status?.voice?.configured) return '';
     const busy = aiTranscribing.has(m.id), failed = aiVoiceFailed.has(m.id);
     return `<button type="button" class="fid-link ai-transcribe${failed ? ' is-failed' : ''}" data-ai-transcribe="${esc(m.id)}" ${busy ? 'disabled' : ''}>${icon('FileText')}${busy ? '语音转写中…' : failed ? '未转出 · 点击重试' : '转文字'}</button>`;
   }
@@ -1420,7 +1450,7 @@
     });
   }
   function aiEnqueueVoice(c) {
-    if (aiHalted() || !c?.waChat || !aiSettings().enabled['voice.transcribe'] || !aiRuntime.provider || !aiRuntime.status?.voice?.configured) return;
+    if (aiHalted() || !c?.waChat || !aiCapEnabled('voice.transcribe') || !aiRuntime.provider || !aiRuntime.status?.voice?.configured) return;
     const queued = new Set(aiVoiceQueue.map(([, m]) => m.id));
     // Auto-transcribe incoming customer voice notes only; outgoing voice keeps manual click.
     const list = (data.messages[c.id] || []).filter(m => (m.type === 'voice' || m.type === 'audio') && m.side === 'in' && m.wa && !m.transcript && !m.revoked && !aiTranscribing.has(m.id) && !aiVoiceFailed.has(m.id) && !queued.has(m.id));
@@ -1435,7 +1465,7 @@
   }
   function aiAutoTranscribeConversation(c) {
     if (aiHalted()) { aiResetVoiceDwell(); return aiStopQueues(); }
-    if (!c?.waChat || !aiSettings().enabled['voice.transcribe'] || !aiRuntime.provider || !aiRuntime.status?.voice?.configured) return;
+    if (!c?.waChat || !aiCapEnabled('voice.transcribe') || !aiRuntime.provider || !aiRuntime.status?.voice?.configured) return;
     if (c.id !== aiVoiceChat) {
       for (let i = aiVoiceQueue.length - 1; i >= 0; i--) if (aiVoiceQueue[i][0].id !== c.id) aiVoiceQueue.splice(i, 1);
       clearTimeout(aiVoiceTimer);
@@ -1756,6 +1786,10 @@
   // Every time the page is drawn with a conversation on screen, untranslated messages and latest voice notes are queued.
   const aiDraw = render;
   render = function() {
+    if (window.WA_SITE?.user?.role === 'agent') {
+      if (Array.isArray(ui.tabs) && ui.tabs.includes('ai')) ui.tabs = ui.tabs.filter(tab => tab !== 'ai');
+      if (ui.view === 'ai') ui.view = 'inbox';
+    }
     aiDraw();
     if (ui.view === 'inbox') {
       aiResizeComposer();
