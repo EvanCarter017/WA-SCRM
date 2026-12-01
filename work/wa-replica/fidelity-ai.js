@@ -241,7 +241,7 @@
   // on screen comes before messages that arrive elsewhere.
   function aiTranslateSoon(c, messages, first = false) {
     if (aiHalted()) return aiStopQueues();
-    aiSettings();
+    const settings = aiSettings();
     if (!aiCapEnabled('translate.inbound') || !aiRuntime.provider || Date.now() < aiPausedUntil) return;
     const pairs = messages.filter(message => aiWantsTranslation(message, settings.readLanguage)).map(message => [c, message]);
     for (const [, message] of pairs) { aiTranslateFailed.delete(message.id); aiAsked.add(message.id); }
