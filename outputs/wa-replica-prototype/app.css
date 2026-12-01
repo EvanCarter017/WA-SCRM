@@ -1627,7 +1627,8 @@ body > #toast.show { transform:translateX(-50%) translateY(0); }
 .openwa-emoji-search-clear[hidden] { display:none; }
 .openwa-emoji-search-clear:hover { background:#d1d7db; color:#111b21; }
 .openwa-emoji-body { flex:1; min-height:0; overflow-y:auto; padding:var(--fid-px-4) var(--fid-px-10) var(--fid-px-10); display:flex; flex-direction:column; gap:var(--fid-px-10); scrollbar-width:thin; scrollbar-color:#cfd5d9 transparent; position:relative; }
-.openwa-emoji-sec { content-visibility:auto; contain-intrinsic-size:auto var(--fid-px-220); }
+.openwa-emoji-sec { contain:layout style; }
+.openwa-emoji-recent-empty { margin:0 0 var(--fid-px-2) var(--fid-px-4); font-size:var(--fid-px-12); color:#8696a0; }
 .openwa-emoji-sec-title { margin:var(--fid-px-4) 0 var(--fid-px-6) var(--fid-px-4); font-size:var(--fid-px-12p5); font-weight:500; color:#667781; line-height:1.3; }
 .openwa-emoji-grid { display:grid; grid-template-columns:repeat(11, minmax(0, 1fr)); gap:var(--fid-px-2); }
 .openwa-emoji-cell { position:relative; width:100%; aspect-ratio:1 / 1; max-height:var(--fid-px-38); border:0; background:transparent; border-radius:var(--fid-px-8); font-size:var(--fid-px-24); line-height:1; font-family:'SCRM Emoji','Apple Color Emoji','Segoe UI Emoji','Noto Color Emoji',sans-serif; cursor:pointer; display:inline-flex; align-items:center; justify-content:center; padding:0; transition:background .1s ease, transform .1s ease; }

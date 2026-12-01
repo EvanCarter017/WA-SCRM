@@ -4524,7 +4524,7 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
     ['🇨🇳', 7, '中国', 'china cn'], ['🇺🇸', 7, '美国', 'usa us'], ['🇬🇧', 7, '英国', 'uk'], ['🇪🇺', 7, '欧盟', 'eu'],
   ];
   let openwaEmojiCatalog = null, openwaEmojiLoading = null;
-  let openwaEmojiTab = 'recent', openwaEmojiCtx = null, openwaEmojiQuery = '';
+  let openwaEmojiTab = 'recent', openwaEmojiCtx = null, openwaEmojiQuery = '', openwaEmojiSpyLock = 0;
   let openwaEmojiTone = (() => {
     try {
       const n = Number(localStorage.getItem(OPENWA_EMOJI_TONE_KEY) || 0);
@@ -4627,19 +4627,18 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
     const pop = $('#openwa-emoji-pop');
     if (!pop || openwaEmojiQuery.trim()) return;
     const recent = openwaRecentEmojis();
-    const grid = pop.querySelector('[data-emoji-sec="recent"] .openwa-emoji-grid');
-    const html = recent.map(e => `<button type="button" class="openwa-emoji-cell" data-emoji-pick="${esc(e)}" aria-label="${esc(e)}">${esc(e)}</button>`).join('');
-    if (grid) {
-      grid.innerHTML = html;
-      return;
-    }
+    const sec = pop.querySelector('[data-emoji-sec="recent"]');
+    const html = recent.length
+      ? `<h4 class="openwa-emoji-sec-title">最近</h4><div class="openwa-emoji-grid">${recent.map(e => `<button type="button" class="openwa-emoji-cell" data-emoji-pick="${esc(e)}" aria-label="${esc(e)}">${esc(e)}</button>`).join('')}</div>`
+      : '<h4 class="openwa-emoji-sec-title">最近</h4><p class="openwa-emoji-recent-empty">点击任意表情后会自动记录在这里</p>';
+    if (sec) { sec.innerHTML = html; return; }
     const body = pop.querySelector('.openwa-emoji-body');
-    if (body && recent.length) {
-      const sec = document.createElement('section');
-      sec.className = 'openwa-emoji-sec';
-      sec.dataset.emojiSec = 'recent';
-      sec.innerHTML = `<h4 class="openwa-emoji-sec-title">最近</h4><div class="openwa-emoji-grid">${html}</div>`;
-      body.prepend(sec);
+    if (body) {
+      const el = document.createElement('section');
+      el.className = 'openwa-emoji-sec';
+      el.dataset.emojiSec = 'recent';
+      el.innerHTML = html;
+      body.prepend(el);
     }
   }
   function openwaInsertEmoji(emoji, keepOpen = true) {
@@ -4708,10 +4707,11 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
       return;
     }
     const recent = openwaRecentEmojis();
-    const sections = [];
-    if (recent.length) {
-      sections.push(`<section class="openwa-emoji-sec" data-emoji-sec="recent"><h4 class="openwa-emoji-sec-title">最近</h4><div class="openwa-emoji-grid">${recent.map(e => `<button type="button" class="openwa-emoji-cell" data-emoji-pick="${esc(e)}" aria-label="${esc(e)}">${esc(e)}</button>`).join('')}</div></section>`);
-    }
+    const sections = [
+      recent.length
+        ? `<section class="openwa-emoji-sec" data-emoji-sec="recent"><h4 class="openwa-emoji-sec-title">最近</h4><div class="openwa-emoji-grid">${recent.map(e => `<button type="button" class="openwa-emoji-cell" data-emoji-pick="${esc(e)}" aria-label="${esc(e)}">${esc(e)}</button>`).join('')}</div></section>`
+        : '<section class="openwa-emoji-sec" data-emoji-sec="recent"><h4 class="openwa-emoji-sec-title">最近</h4><p class="openwa-emoji-recent-empty">点击任意表情后会自动记录在这里</p></section>',
+    ];
     cat.cats.forEach(([id, label], idx) => {
       const list = cat.byCat[idx] || [];
       if (!list.length) return;
@@ -4719,7 +4719,7 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
     });
     body.innerHTML = sections.join('');
     if (preserveScroll) body.scrollTop = prevTop;
-    else openwaEmojiSetActiveTab(pop, recent.length ? 'recent' : 'smileys');
+    else openwaEmojiSetActiveTab(pop, 'recent');
   }
   function openwaEmojiRenderFooter(pop) {
     const foot = pop.querySelector('.openwa-emoji-foot');
@@ -4812,15 +4812,21 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
     let spyTick = 0;
     bodyEl?.addEventListener('scroll', () => {
       openwaEmojiToneClose();
-      if (openwaEmojiQuery.trim() || spyTick) return;
+      if (openwaEmojiQuery.trim() || spyTick || performance.now() < openwaEmojiSpyLock) return;
       spyTick = requestAnimationFrame(() => {
         spyTick = 0;
+        if (performance.now() < openwaEmojiSpyLock) return;
         const secs = bodyEl.querySelectorAll('[data-emoji-sec]');
-        let active = secs[0]?.dataset.emojiSec || 'smileys';
-        const offset = bodyEl.scrollTop + 28;
-        for (const s of secs) {
-          if (s.offsetTop <= offset) active = s.dataset.emojiSec;
-          else break;
+        if (!secs.length) return;
+        const bodyTop = bodyEl.getBoundingClientRect().top;
+        let active = secs[0].dataset.emojiSec;
+        if (bodyEl.scrollTop + bodyEl.clientHeight >= bodyEl.scrollHeight - 4) {
+          active = secs[secs.length - 1].dataset.emojiSec;
+        } else {
+          for (const s of secs) {
+            if (s.getBoundingClientRect().top - bodyTop <= 24) active = s.dataset.emojiSec;
+            else break;
+          }
         }
         if (active && active !== openwaEmojiTab) openwaEmojiSetActiveTab(pop, active);
       });
@@ -5132,11 +5138,16 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
           openwaEmojiRenderList(pop);
         }
         openwaEmojiToneClose();
+        openwaEmojiSpyLock = performance.now() + 180;
         openwaEmojiSetActiveTab(pop, targetId);
         const body = pop.querySelector('#openwa-emoji-body');
         const sec = body?.querySelector(`[data-emoji-sec="${targetId}"]`);
-        if (body && sec) body.scrollTo({ top: Math.max(0, sec.offsetTop - 6), behavior: 'smooth' });
-        else if (body && targetId === 'recent') body.scrollTo({ top: 0, behavior: 'smooth' });
+        if (body && sec) {
+          const top = sec.getBoundingClientRect().top - body.getBoundingClientRect().top + body.scrollTop - 4;
+          body.scrollTop = Math.max(0, top);
+        } else if (body && targetId === 'recent') {
+          body.scrollTop = 0;
+        }
       }
       return;
     }
