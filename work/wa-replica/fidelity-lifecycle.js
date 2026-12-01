@@ -503,7 +503,10 @@
           <div class="lc-dossier-person">
             ${avatar(c, 'large')}
             <div>
-              <h2>${esc(c.name)}</h2>
+              <div class="chat-name-row is-dossier" data-chat-name-row="${esc(c.id)}">
+                <h2 class="chat-name-text" data-wa-edit-name="${esc(c.id)}" title="点击修改客户备注名">${esc(c.name)}</h2>
+                <button type="button" class="chat-name-edit-btn" data-wa-edit-name="${esc(c.id)}" aria-label="修改客户备注名" title="点击修改客户备注名">${icon('Pencil')}</button>
+              </div>
               <div class="lc-dossier-meta">
                 <span>${esc(c.phone)}</span>
                 <span>·</span>

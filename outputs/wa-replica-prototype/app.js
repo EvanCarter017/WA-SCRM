@@ -3234,7 +3234,12 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
     const a = account(c.account);
     let chat = openwaBaseChat(c);
     if (!a) return chat;
-    chat = chat.replace('<div class="chat-person"><h2>', '<div class="chat-person"><h2 tabindex="-1">');
+    const showPhonePill = Boolean(c.phone && String(c.name || '').trim() !== String(c.phone || '').trim());
+    const nameTitle = c.waName && c.waName !== c.name
+      ? `原 WhatsApp 名称：${c.waName}（点击修改备注名）`
+      : '点击修改客户备注名';
+    const nameRowHTML = `<div class="chat-name-row" data-chat-name-row="${esc(c.id)}"><h2 tabindex="-1" class="chat-name-text" data-wa-edit-name="${esc(c.id)}" title="${esc(nameTitle)}">${esc(c.name)}</h2>${showPhonePill ? `<span class="chat-name-phone">${esc(c.phone)}</span>` : ''}<button type="button" class="chat-name-edit-btn" data-wa-edit-name="${esc(c.id)}" aria-label="修改客户备注名" title="点击修改客户备注名">${icon('Pencil')}</button></div>`;
+    chat = chat.replace('<div class="chat-person"><h2>' + esc(c.name) + '</h2>', () => '<div class="chat-person">' + nameRowHTML);
     // Beside a conversation, "online" reads as if the customer were online — which WhatsApp does not tell this
     // number. So the state of the employee's number is said here only when it is not connected.
     const state = a.state === 'online' ? '' : `<span class="state-text ${a.state==='reconnect'?'warn':''}" role="status"><span class="state-dot ${a.state==='reconnect'?'warning':'offline'}"></span>${openwaState(a)}</span>`;
@@ -5074,7 +5079,92 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
     const m = (data.messages[c.id] || []).find(item => item.id === selRow.dataset.msgId || (selRow.dataset.waId && item.wa === selRow.dataset.waId));
     if (m) openwaToggleMsgSelect(c, m, selRow);
   }, true);
+  function openwaCommitCustomerName(c, rawValue) {
+    if (!c) return false;
+    const prev = String(c.name || '').trim();
+    const next = String(rawValue || '').trim().slice(0, 60);
+    if (!c.waName && prev) c.waName = prev;
+    let target = next;
+    let restored = false;
+    if (!target) {
+      target = String(c.waName || c.phone || 'WhatsApp 客户').trim();
+      delete c.nameManual;
+      restored = true;
+    }
+    if (target === prev) return false;
+    c.name = target;
+    c.initials = initial(target);
+    if (!restored) c.nameManual = true;
+    c.updatedAt = new Date().toISOString();
+    if (typeof addActivity === 'function') {
+      addActivity(c.id, restored ? `恢复默认客户名称：「${prev}」→「${target}」` : `修改客户备注名：「${prev}」→「${target}」`);
+    }
+    persist();
+    render();
+    if ($('#dialog')?.open && $('#dialog .profile-dialog')) {
+      $('#dialog .profile-dialog').innerHTML = profileHTML(c, true);
+      paintIcons($('#dialog'));
+    }
+    toast(restored ? `已恢复默认客户名称「${target}」。` : `客户备注名已更新为「${target}」。`);
+    return true;
+  }
+  function openwaStartEditCustomerName(cid, hostRow) {
+    const c = customer(cid);
+    if (!c || !hostRow || hostRow.querySelector('#chat-name-input')) return;
+    const savedHTML = hostRow.innerHTML;
+    hostRow.classList.add('is-editing');
+    hostRow.innerHTML = `<div class="chat-name-edit-wrap">
+      <input type="text" class="chat-name-input" id="chat-name-input" value="${esc(c.name || '')}" maxlength="60" placeholder="输入客户备注名（留空恢复默认）" aria-label="修改客户备注名">
+      <button type="button" class="chat-name-op is-save" data-chat-name-save aria-label="保存备注名" title="保存（Enter）">${icon('Check')}</button>
+      <button type="button" class="chat-name-op is-cancel" data-chat-name-cancel aria-label="取消修改" title="取消（Esc）">${icon('X')}</button>
+    </div>`;
+    paintIcons(hostRow);
+    const input = hostRow.querySelector('#chat-name-input');
+    const saveBtn = hostRow.querySelector('[data-chat-name-save]');
+    const cancelBtn = hostRow.querySelector('[data-chat-name-cancel]');
+    let done = false;
+    const restore = () => {
+      hostRow.classList.remove('is-editing');
+      hostRow.innerHTML = savedHTML;
+      paintIcons(hostRow);
+      if (openwaStale) openwaRefresh();
+    };
+    const commit = () => {
+      if (done) return;
+      done = true;
+      const val = input.value;
+      const changed = openwaCommitCustomerName(c, val);
+      if (!changed) restore();
+    };
+    const cancel = () => {
+      if (done) return;
+      done = true;
+      restore();
+    };
+    saveBtn?.addEventListener('mousedown', ev => ev.preventDefault());
+    cancelBtn?.addEventListener('mousedown', ev => ev.preventDefault());
+    saveBtn?.addEventListener('click', commit);
+    cancelBtn?.addEventListener('click', cancel);
+    input?.addEventListener('keydown', ev => {
+      if (ev.isComposing || ev.keyCode === 229) return;
+      if (ev.key === 'Enter') { ev.preventDefault(); ev.stopPropagation(); commit(); }
+      else if (ev.key === 'Escape') { ev.preventDefault(); ev.stopPropagation(); cancel(); }
+    });
+    input?.addEventListener('blur', () => {
+      if (!done) commit();
+    });
+    input?.focus();
+    input?.select();
+  }
+
   document.addEventListener('click', event => {
+    const editNameBtn = event.target.closest?.('[data-wa-edit-name]');
+    if (editNameBtn) {
+      event.preventDefault();
+      const row = editNameBtn.closest('[data-chat-name-row]');
+      if (row) openwaStartEditCustomerName(editNameBtn.dataset.waEditName, row);
+      return;
+    }
     const selExit = event.target.closest?.('[data-wa-sel-exit]');
     if (selExit) {
       openwaExitMsgSelect(true);
@@ -5617,6 +5707,8 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
       star: keep.star || drop.star, pinned: keep.pinned || drop.pinned,
       ...(keep.waPinned || drop.waPinned ? { waPinned: true } : {}),
       ...(keep.blocked || drop.blocked ? { blocked: true } : {}),
+      ...(keep.waName || drop.waName ? { waName: keep.waName || drop.waName } : {}),
+      ...(keep.nameManual ? { nameManual: true } : {}),
       tags: [...new Set([...(keep.tags || []), ...(drop.tags || [])])],
       ...((keep.groups?.length || drop.groups?.length) ? { groups: [...new Set([...(keep.groups || []), ...(drop.groups || [])])] } : {}),
       notes,
@@ -5857,7 +5949,7 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
     });
   }
   function openwaRefresh() {
-    if (openwaComposing) return void (openwaStale = true);
+    if (openwaComposing || document.activeElement?.id === 'chat-name-input') return void (openwaStale = true);
     const chosenFrom = document.activeElement?.tagName === 'SELECT' && document.activeElement.closest('.lc-chat-strip, .source-strip, .composer-tools');
     if (chosenFrom && openwaHold !== -1) {
       openwaHold ||= setTimeout(() => {
@@ -7227,7 +7319,10 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
           <div class="lc-dossier-person">
             ${avatar(c, 'large')}
             <div>
-              <h2>${esc(c.name)}</h2>
+              <div class="chat-name-row is-dossier" data-chat-name-row="${esc(c.id)}">
+                <h2 class="chat-name-text" data-wa-edit-name="${esc(c.id)}" title="点击修改客户备注名">${esc(c.name)}</h2>
+                <button type="button" class="chat-name-edit-btn" data-wa-edit-name="${esc(c.id)}" aria-label="修改客户备注名" title="点击修改客户备注名">${icon('Pencil')}</button>
+              </div>
               <div class="lc-dossier-meta">
                 <span>${esc(c.phone)}</span>
                 <span>·</span>
