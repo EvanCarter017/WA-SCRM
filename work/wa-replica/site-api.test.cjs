@@ -1538,3 +1538,72 @@ test('tech role: legacy auth.db migrates cleanly, strict zero-PII isolation (403
     masterApi.close();
   }
 });
+
+test('isolated /tech/api/* endpoint keeps tech session completely separate from main browser login', async () => {
+  const dir = path.join(tmp, 'tech-isolated-endpoint');
+  const api = siteApi.create({ dir, siteId: 'master' });
+  const srv = http.createServer((req, res) => api.handle(req, res, new URL(req.url, 'http://localhost').pathname));
+  await new Promise(resolve => srv.listen(0, '127.0.0.1', resolve));
+  const base = `http://127.0.0.1:${srv.address().port}`;
+  try {
+    await api.auth.createUser({ username: 'agent1', name: 'Agent One', role: 'agent', site: 'agent1', password: 'AgentPassword123', mustChange: false });
+    await api.auth.createUser({ username: 'lead1', name: 'Lead One', role: 'supervisor', password: 'LeadPassword123', mustChange: false });
+    await api.auth.createUser({ username: 'tech1', name: 'Tech Ops', role: 'tech', password: 'TechPassword123', mustChange: false });
+
+    // 1. Agent logs in normally on / -> receives scrm_sid (Path=/) + scrm_site (Path=/)
+    const agentLogin = await call('/api/auth/login', { base, method: 'POST', body: { username: 'agent1', password: 'AgentPassword123' } });
+    assert.equal(agentLogin.status, 200);
+    const agentCookie = cookieOf(agentLogin);
+    assert(agentCookie.startsWith('scrm_sid='));
+
+    // 2. Agent and supervisor cannot log in via /tech/api/auth/login, and no cookies are overwritten
+    const badAgent = await call('/tech/api/auth/login', { base, method: 'POST', cookie: agentCookie, body: { username: 'agent1', password: 'AgentPassword123' } });
+    assert.equal(badAgent.status, 403);
+    assert.equal(badAgent.cookies.length, 0);
+    const badLead = await call('/tech/api/auth/login', { base, method: 'POST', cookie: agentCookie, body: { username: 'lead1', password: 'LeadPassword123' } });
+    assert.equal(badLead.status, 403);
+    assert.equal(badLead.cookies.length, 0);
+
+    // 3. Even with agent's scrm_sid sent on /tech/api/auth/session, /tech ignores scrm_sid and reports user: null
+    const preTechSess = await call('/tech/api/auth/session', { base, cookie: agentCookie });
+    assert.equal(preTechSess.status, 200);
+    assert.equal(preTechSess.json.user, null);
+    assert.equal(preTechSess.json.techScope, true);
+
+    // 4. Tech logs in via /tech/api/auth/login -> sets ONLY scrm_tech_sid with Path=/tech
+    const techLogin = await call('/tech/api/auth/login', { base, method: 'POST', cookie: agentCookie, body: { username: 'tech1', password: 'TechPassword123' } });
+    assert.equal(techLogin.status, 200);
+    const setCookies = techLogin.cookies;
+    assert.equal(setCookies.length, 1);
+    assert(setCookies[0].startsWith('scrm_tech_sid=') && setCookies[0].includes('Path=/tech; HttpOnly; SameSite=Lax;'), `unexpected tech cookie: ${setCookies[0]}`);
+    const techCookie = setCookies[0].split(';')[0];
+
+    // 5. Same browser holds BOTH cookies simultaneously: / sees agent1, /tech sees tech1!
+    const bothCookies = `${agentCookie}; ${techCookie}`;
+    const mainSess = await call('/api/auth/session', { base, cookie: agentCookie });
+    assert.equal(mainSess.json.user.username, 'agent1');
+    const techSess = await call('/tech/api/auth/session', { base, cookie: bothCookies });
+    assert.equal(techSess.json.user.username, 'tech1');
+
+    // 6. Tech ops APIs succeed under /tech/api/* while business routes are 404 (not exposed at all)
+    assert.equal((await call('/tech/api/site/tech/overview', { base, cookie: bothCookies })).status, 200);
+    assert.equal((await call('/tech/api/data', { base, cookie: bothCookies })).status, 404);
+    assert.equal((await call('/tech/api/auth/sites/overview', { base, cookie: bothCookies })).status, 404);
+    assert.equal((await call('/tech/api/auth/users', { base, cookie: bothCookies })).status, 404);
+
+    // 7. Logging out of /tech clears ONLY scrm_tech_sid (Path=/tech) and leaves agent1's main session intact
+    const techOut = await call('/tech/api/auth/logout', { base, method: 'POST', cookie: bothCookies, body: {} });
+    assert.equal(techOut.status, 200);
+    const outCookies = techOut.cookies;
+    assert.equal(outCookies.length, 1);
+    assert(outCookies[0].startsWith('scrm_tech_sid=;') && outCookies[0].includes('Path=/tech;') && outCookies[0].includes('Max-Age=0'));
+    const mainAfter = await call('/api/auth/session', { base, cookie: agentCookie });
+    assert.equal(mainAfter.json.user.username, 'agent1');
+    const techAfter = await call('/tech/api/auth/session', { base, cookie: bothCookies });
+    assert.equal(techAfter.json.user, null);
+  } finally {
+    srv.closeAllConnections();
+    srv.close();
+    api.close();
+  }
+});

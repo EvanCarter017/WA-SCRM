@@ -20,6 +20,7 @@
   const state = {
     user: null,
     onBack: null,
+    apiPrefix: '',
     tab: 'ai',
     navCollapsed: false,
     navMobileOpen: false,
@@ -48,7 +49,7 @@
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), options.timeout || 25000);
     try {
-      const res = await fetch(url, {
+      const res = await fetch((state.apiPrefix || '') + url, {
         method: options.method || 'GET',
         credentials: 'same-origin',
         headers: options.body === undefined ? {} : { 'Content-Type': 'application/json' },
@@ -718,6 +719,7 @@
         <header class="fid-master-top">
           <button type="button" class="icon-button ms-mobile-menu" data-tech="toggleMobileNav" aria-label="展开导航">${icon('Menu')}</button>
           <span class="fid-master-title tech-role-pill">Tech 运维视角</span>
+          ${state.apiPrefix === '/tech' ? '<span class="fid-master-badge is-on" title="独立会话 Cookie（Path=/tech），与主站业务账号互不干扰">独立通道 /tech</span>' : ''}
           <span class="ms-top-crumb">${esc(title)}</span>
           ${openwaTopbarPillHTML()}
           <div class="ms-top-right">
@@ -908,11 +910,12 @@
     if (state.timer) { clearInterval(state.timer); state.timer = null; }
   }
 
-  window.WA_TECH = function openTechConsole(user, { onBack = null } = {}) {
+  window.WA_TECH = function openTechConsole(user, { onBack = null, apiPrefix = '' } = {}) {
     wire();
     stop();
     state.user = user;
     state.onBack = onBack;
+    state.apiPrefix = apiPrefix || '';
     state.active = true;
     state.tab = 'ai';
     state.dirty = false;

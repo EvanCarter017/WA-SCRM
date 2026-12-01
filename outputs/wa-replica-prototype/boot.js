@@ -19,9 +19,11 @@
   // ends must not hold back every later save.
   const SAVE_TIMEOUT = 30000;
   const screen = { title: $('#subsite-login-title'), notice: $('#site-notice'), signIn: $('#site-sign-in'), password: $('#site-password'), leave: $('#site-leave') };
+  const TECH_ENDPOINT = location.pathname === '/tech' || location.pathname === '/tech/';
+  const apiPrefix = TECH_ENDPOINT ? '/tech' : '';
 
   const request = (path, { method = 'GET', body, keepalive = false, timeout = 0 } = {}) =>
-    fetch(path, { method, keepalive, ...(timeout ? { signal: AbortSignal.timeout(timeout) } : {}), headers: body === undefined ? {} : { 'Content-Type': 'application/json' }, body: body === undefined ? undefined : JSON.stringify(body) })
+    fetch(apiPrefix + path, { method, keepalive, ...(timeout ? { signal: AbortSignal.timeout(timeout) } : {}), headers: body === undefined ? {} : { 'Content-Type': 'application/json' }, body: body === undefined ? undefined : JSON.stringify(body) })
       .then(async response => ({ status: response.status, body: await response.json().catch(() => ({})) }));
 
   function paintIcons(root) {
@@ -73,12 +75,21 @@
       return show('无法连接服务器', '请通过工作台的服务器地址打开本页面；如果服务器正在重启，请稍后刷新。');
     }
     if (me.status !== 200) return show('无法连接服务器', '请稍后刷新重试。');
-    if (!me.body.user) return show('登录', '', 'signIn');
+    if (!me.body.user) {
+      if (TECH_ENDPOINT) return show('Tech 运维中心登录', '独立运维入口（/tech）· 使用独立会话，不影响主站正常业务登录。', 'signIn');
+      return show('登录', '', 'signIn');
+    }
     return enter(me.body.user, me.body.site);
   }
 
   async function enter(user, site) {
     if (user.mustChangePassword) return show('请先修改临时密码', `${user.name}，你正在使用管理员发放的临时密码。设置自己的密码后才能进入工作台。`, 'password', { leave: true });
+    if (TECH_ENDPOINT) {
+      if (user.role !== 'tech' && user.role !== 'admin') return show('无权访问独立运维入口', '当前账号不是 Tech 运维或管理员，不会影响主站正常账号。', null, { leave: true });
+      $('#subsite-login').hidden = true;
+      $('.skip-link').hidden = true;
+      return window.WA_TECH(user, { apiPrefix: '/tech' });
+    }
     // Tech ops lands in the dedicated isolated Tech Ops Console (zero customer/chat access).
     if (user.role === 'tech') {
       $('#subsite-login').hidden = true;
@@ -391,6 +402,7 @@
     form.elements.password.value = '';
     form.elements.password.focus();
     if (answer.status === 429) return fail(form, `尝试次数过多，请 ${Math.max(1, Math.ceil((answer.body.retryAfter || 60) / 60))} 分钟后再试。`);
+    if (answer.status === 403 && TECH_ENDPOINT) return fail(form, '该入口仅限 Tech 运维与管理员账号，不会影响您的正常业务登录。');
     if (answer.status === 401) return fail(form, '用户名或密码不正确。');
     return fail(form, '暂时无法登录，请稍后再试。');
   });

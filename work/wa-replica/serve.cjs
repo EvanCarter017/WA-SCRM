@@ -57,7 +57,11 @@ async function serveFile(req, res, pathname) {
     res.writeHead(404, SEC_HEADERS);
     return res.end('Not found');
   }
-  const file = path.resolve(root, '.' + (pathname === '/' ? '/index.html' : pathname));
+  if (pathname === '/tech/') {
+    res.writeHead(302, { Location: '/tech', 'Cache-Control': 'no-store', ...SEC_HEADERS });
+    return res.end();
+  }
+  const file = path.resolve(root, '.' + (pathname === '/' || pathname === '/tech' ? '/index.html' : pathname));
   if (!file.startsWith(root + path.sep)) {
     res.writeHead(403);
     return res.end();
@@ -92,7 +96,7 @@ async function serveFile(req, res, pathname) {
   res.end(req.method === 'HEAD' ? undefined : body);
 }
 
-const isSiteRoute = pathname => pathname.startsWith('/api/site/') || pathname.startsWith('/api/auth/') || pathname === '/api/data';
+const isSiteRoute = pathname => pathname.startsWith('/api/site/') || pathname.startsWith('/api/auth/') || pathname === '/api/data' || pathname.startsWith('/tech/api/');
 
 const server = http.createServer(async (req, res) => {
   try {
@@ -110,7 +114,7 @@ const server = http.createServer(async (req, res) => {
     if (named && (pathname === named + '/api/data' || pathname.startsWith(named + '/api/wa/'))) pathname = pathname.slice(named.length);
     if (isSiteRoute(pathname)) {
       if (site) await site.handle(req, res, pathname);
-      else if (pathname === '/api/site/status') sendJson(res, 200, { enabled: false });
+      else if (pathname === '/api/site/status' || pathname === '/tech/api/site/status') sendJson(res, 200, { enabled: false });
       else sendJson(res, 503, { error: 'not-enabled' });
     } else if (pathname.startsWith('/api/ai/')) {
       if (site && !site.allows(req)) {
@@ -125,7 +129,7 @@ const server = http.createServer(async (req, res) => {
   } catch (error) {
     console.error('server error:', error?.code || error?.message || error);
     if (!res.headersSent) {
-      if ((req.url || '').startsWith('/api/') || /^\/site\/[^/]+\/api\//.test(req.url || '')) return sendJson(res, 500, { error: 'internal' });
+      if ((req.url || '').startsWith('/api/') || (req.url || '').startsWith('/tech/api/') || /^\/site\/[^/]+\/api\//.test(req.url || '')) return sendJson(res, 500, { error: 'internal' });
       res.writeHead(500);
     }
     res.end('Internal server error');

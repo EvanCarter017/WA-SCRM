@@ -43,7 +43,20 @@ const { checkOpenwaUpstream, readManifest: readOpenwaManifest } = require('./che
 const aiRelay = require('./ai-relay.cjs');
 
 const COOKIE = 'scrm_sid';
+const TECH_COOKIE = 'scrm_tech_sid';
 const SITE_COOKIE = 'scrm_site';
+// Only these ops/auth routes are exposed on the isolated /tech/api/* endpoint (strictly zero business data routes).
+const TECH_SCOPED_ROUTES = new Set([
+  'GET /api/site/status',
+  'POST /api/auth/login',
+  'POST /api/auth/logout',
+  'GET /api/auth/me',
+  'GET /api/auth/session',
+  'POST /api/auth/password',
+  'GET /api/auth/openwa-monitor',
+  'GET /api/site/tech/overview',
+  'PUT /api/site/tech/ai-config',
+]);
 const MAX_BODY = 8 * 1024 * 1024;
 // The fields that can be taken out for good, leaving no trace (see purge in site-data.cjs).
 const PURGEABLE = ['priceList'];
@@ -277,12 +290,17 @@ function cookieValue(req, name) {
   }
   return '';
 }
-const cookieToken = req => cookieValue(req, COOKIE);
+const isTechReq = req => Boolean(req?._techScope);
+const cookieToken = req => cookieValue(req, isTechReq(req) ? TECH_COOKIE : COOKIE);
 
 // A cookie is marked Secure when the request came in over HTTPS, or when WA_SCRM_COOKIE_SECURE=1.
 function cookieHeader(req, token, maxAgeSeconds, name = COOKIE) {
   const secure = process.env.WA_SCRM_COOKIE_SECURE === '1' || req.headers['x-forwarded-proto'] === 'https';
   return `${name}=${token}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${maxAgeSeconds}${secure ? '; Secure' : ''}`;
+}
+function techCookieHeader(req, token, maxAgeSeconds) {
+  const secure = process.env.WA_SCRM_COOKIE_SECURE === '1' || req.headers['x-forwarded-proto'] === 'https';
+  return `${TECH_COOKIE}=${token}; Path=/tech; HttpOnly; SameSite=Lax; Max-Age=${maxAgeSeconds}${secure ? '; Secure' : ''}`;
 }
 // The cookie that names an employee's sub-site, for as long as a session lasts at most; anyone else's is taken away.
 const siteCookie = (req, user) => (user?.role === 'agent' && SITE_ID.test(String(user.site || '')) ? cookieHeader(req, user.site, 30 * 24 * 60 * 60, SITE_COOKIE) : cookieHeader(req, '', 0, SITE_COOKIE));
@@ -900,6 +918,14 @@ function create({ dir, siteId = 'default', now, workspaces = null }) {
       const body = await readJson(req);
       try {
         const { token, user } = await auth.signIn(body.username, body.password);
+        if (isTechReq(req)) {
+          if (user.role !== 'tech' && user.role !== 'admin') {
+            auth.signOut(token);
+            throw problem('forbidden');
+          }
+          console.log(`site tech-endpoint login ok user=${user.username} role=${user.role}`);
+          return { body: { user }, headers: { 'Set-Cookie': [techCookieHeader(req, token, 30 * 24 * 60 * 60)] } };
+        }
         console.log(`site login ok user=${user.username}`);
         return { body: { user }, headers: { 'Set-Cookie': [cookieHeader(req, token, 30 * 24 * 60 * 60), siteCookie(req, user)] } };
       } catch (error) {
@@ -909,11 +935,17 @@ function create({ dir, siteId = 'default', now, workspaces = null }) {
     },
     'POST /api/auth/logout': req => {
       auth.signOut(cookieToken(req));
+      if (isTechReq(req)) {
+        return { body: { ok: true }, headers: { 'Set-Cookie': [techCookieHeader(req, '', 0)] } };
+      }
       return { body: { ok: true }, headers: { 'Set-Cookie': [cookieHeader(req, '', 0), siteCookie(req, null)] } };
     },
     'GET /api/auth/me': req => ({ body: { user: signedIn(req, { allowPendingPassword: true }), site: siteId } }),
     'GET /api/auth/session': req => {
       const user = authenticate(req);
+      if (isTechReq(req)) {
+        return { body: { user, site: siteId, techScope: true } };
+      }
       // An employee whose request does not name their sub-site — the cookie is gone, or is another account's —
       // gets it again: the page asks this first, so what it asks next goes to the right sub-site.
       const named = user?.role !== 'agent' || cookieValue(req, SITE_COOKIE) === user.site;
@@ -1470,9 +1502,18 @@ function create({ dir, siteId = 'default', now, workspaces = null }) {
   };
 
   async function handle(req, res, pathname) {
-    const route = routes[`${req.method} ${pathname}`];
+    let effectivePath = pathname;
+    if (pathname.startsWith('/tech/api/')) {
+      req._techScope = true;
+      effectivePath = pathname.slice('/tech'.length);
+      if (!TECH_SCOPED_ROUTES.has(`${req.method} ${effectivePath}`)) {
+        const known = [...TECH_SCOPED_ROUTES].some(key => key.endsWith(' ' + effectivePath));
+        return sendJson(res, known ? 405 : 404, { error: known ? 'method-not-allowed' : 'not-found' });
+      }
+    }
+    const route = routes[`${req.method} ${effectivePath}`];
     if (!route) {
-      const known = Object.keys(routes).some(key => key.endsWith(' ' + pathname));
+      const known = Object.keys(routes).some(key => key.endsWith(' ' + effectivePath));
       return sendJson(res, known ? 405 : 404, { error: known ? 'method-not-allowed' : 'not-found' });
     }
     // A page of another site must not act with this site's cookie: verify Sec-Fetch-Site and Origin against Host.
@@ -1497,4 +1538,4 @@ function create({ dir, siteId = 'default', now, workspaces = null }) {
   return { handle, authenticate, allows, auth, data, siteId, close: () => { auth.close(); data.close(); if (sharedStore && sharedStore !== data) sharedStore.close(); if (materialsStore) materialsStore.close(); } };
 }
 
-module.exports = { create, COOKIE, SITE_COOKIE };
+module.exports = { create, COOKIE, TECH_COOKIE, SITE_COOKIE };
