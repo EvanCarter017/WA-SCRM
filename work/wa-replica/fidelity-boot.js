@@ -1493,22 +1493,40 @@
     }
 
     let popEl = null;
-    let popAnchor = null;
+    let popHost = null;
     const mountedHosts = new Set();
 
     function statusMeta() {
       const p = permState();
-      if (p === 'granted' && prefs.desktop) return { cls: 'is-on', label: '桌面通知已开', tip: 'Windows 右下角弹窗已开启，点击管理通知与提示音' };
-      if (p === 'default' && prefs.desktop) return { cls: 'is-ask', label: '开启桌面通知', tip: '点击授权 Windows 右下角系统通知' };
-      if (p === 'denied') return { cls: 'is-warn', label: '通知被拦截', tip: '浏览器已阻止通知，请点击查看恢复说明' };
-      if (p === 'insecure') return { cls: prefs.sound ? 'is-http' : 'is-off', label: prefs.sound ? '提示音已开' : '通知已静音', tip: '绑定 HTTPS 域名后自动启用 Windows 桌面弹窗，点击查看设置' };
-      return { cls: 'is-off', label: '通知已暂停', tip: '桌面通知已关闭，点击重新开启' };
+      if (p === 'granted') {
+        return prefs.desktop
+          ? { cls: 'is-on', checked: true, label: '桌面通知', tip: '桌面通知已开启，点击关闭' }
+          : { cls: 'is-off', checked: false, label: '桌面通知', tip: '桌面通知已关闭，点击开启' };
+      }
+      if (p === 'default') {
+        return { cls: 'is-off', checked: false, label: '桌面通知', tip: '点击开启 Windows 桌面通知（需浏览器授权）' };
+      }
+      if (p === 'denied') {
+        return { cls: 'is-warn', checked: false, label: '通知已拦截', tip: '浏览器已拦截通知权限，点击查看恢复说明' };
+      }
+      return prefs.sound
+        ? { cls: 'is-on is-http', checked: true, label: '提示音', tip: '提示音已开启，点击关闭（HTTPS 域名下启用桌面弹窗）' }
+        : { cls: 'is-off is-http', checked: false, label: '提示音', tip: '提示音已关闭，点击开启' };
     }
 
     function renderHost(host) {
       if (!host || !host.isConnected) { mountedHosts.delete(host); return; }
       const st = statusMeta();
-      host.innerHTML = `<button type="button" class="wa-notify-pill ${st.cls}" data-wa-notify-toggle="1" title="${escHtml(st.tip)}" aria-haspopup="dialog" aria-expanded="${Boolean(popEl && !popEl.hidden && popAnchor === host.firstElementChild)}"><span class="wa-notify-dot" aria-hidden="true"></span><span>${escHtml(st.label)}</span></button>`;
+      const popOpen = Boolean(popEl && !popEl.hidden && popHost === host);
+      host.innerHTML = `<div class="wa-notify-group ${st.cls}">
+        <button type="button" class="wa-notify-switch" role="switch" aria-checked="${st.checked ? 'true' : 'false'}" data-wa-notify-switch="1" title="${escHtml(st.tip)}">
+          <span class="wa-notify-label">${escHtml(st.label)}</span>
+          <span class="wa-notify-track" aria-hidden="true"><span class="wa-notify-thumb"></span></span>
+        </button>
+        <button type="button" class="wa-notify-more" data-wa-notify-more="1" title="通知设置与测试" aria-label="通知设置与测试" aria-haspopup="dialog" aria-expanded="${popOpen ? 'true' : 'false'}">
+          <svg viewBox="0 0 12 12" width="11" height="11" fill="none" aria-hidden="true"><path d="M3 4.5 6 7.5 9 4.5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>
+        </button>
+      </div>`;
     }
     function renderAllControls() {
       for (const h of [...mountedHosts]) renderHost(h);
@@ -1527,8 +1545,9 @@
       return popEl;
     }
 
-    function positionPopover(anchor) {
-      if (!popEl || !anchor) return;
+    function positionPopover(host) {
+      if (!popEl || !host) return;
+      const anchor = host.firstElementChild || host;
       const r = anchor.getBoundingClientRect();
       const w = popEl.offsetWidth || 320;
       const left = Math.max(10, Math.min(window.innerWidth - w - 10, r.right - w));
@@ -1539,10 +1558,11 @@
     function renderPopover() {
       const box = ensurePopover();
       const p = permState();
+      const desktopOn = p === 'granted' && prefs.desktop;
       const stateBadge = p === 'granted'
-        ? '<span class="wa-notify-tag is-on">已授权</span>'
+        ? (prefs.desktop ? '<span class="wa-notify-tag is-on">已开启</span>' : '<span class="wa-notify-tag is-off">已关闭</span>')
         : p === 'default'
-          ? '<span class="wa-notify-tag is-ask">待授权</span>'
+          ? '<span class="wa-notify-tag is-ask">未开启</span>'
           : p === 'denied'
             ? '<span class="wa-notify-tag is-warn">已拦截</span>'
             : '<span class="wa-notify-tag is-http">等待 HTTPS</span>';
@@ -1551,42 +1571,72 @@
         : p === 'denied'
           ? '<div class="wa-notify-hint">当前站点通知权限已被浏览器拒绝。请点击浏览器地址栏左侧图标，将「通知」切换为「允许」后刷新。</div>'
           : p === 'default'
-            ? '<div class="wa-notify-hint">点击下方「立即授权桌面通知」，新客户来信或待办到期时将在 Windows 右下角自动弹窗提醒。</div>'
-            : '<div class="wa-notify-hint">已就绪：切到其他窗口或标签页时，收到新消息、复联提醒与待办到期均会弹出 Windows 右下角通知，点击可直达对应会话。</div>';
+            ? '<div class="wa-notify-hint">打开上方「Windows 桌面弹窗」开关并授权后，新客户来信或待办到期时将在桌面右下角自动弹出提醒。</div>'
+            : desktopOn
+              ? '<div class="wa-notify-hint">已开启：切到其他窗口或标签页时，收到新消息、复联提醒与待办到期均会弹出桌面通知，点击可直达对应会话。</div>'
+              : '<div class="wa-notify-hint">已关闭桌面弹窗；重新打开开关即可恢复提醒。</div>';
       box.innerHTML = `<div class="wa-notify-head"><strong>桌面通知与提醒</strong>${stateBadge}</div>
-        <label class="wa-notify-row"><span><strong>Windows 桌面弹窗</strong><small>新消息 / 待办到期 / 异常预警</small></span><input type="checkbox" data-wa-notify-pref="desktop" ${prefs.desktop ? 'checked' : ''}></label>
-        <label class="wa-notify-row"><span><strong>新消息提示音</strong><small>后台来信时播放轻柔提示音</small></span><input type="checkbox" data-wa-notify-pref="sound" ${prefs.sound ? 'checked' : ''}></label>
+        <label class="wa-notify-row"><span><strong>Windows 桌面弹窗</strong><small>新消息 / 待办到期 / 异常预警</small></span><span class="wa-switch-ctl"><input type="checkbox" data-wa-notify-pref="desktop" ${desktopOn ? 'checked' : ''}><span class="wa-notify-track" aria-hidden="true"><span class="wa-notify-thumb"></span></span></span></label>
+        <label class="wa-notify-row"><span><strong>新消息提示音</strong><small>后台来信时播放轻柔提示音</small></span><span class="wa-switch-ctl"><input type="checkbox" data-wa-notify-pref="sound" ${prefs.sound ? 'checked' : ''}><span class="wa-notify-track" aria-hidden="true"><span class="wa-notify-thumb"></span></span></span></label>
         ${hint}
         <div class="wa-notify-foot">
-          ${p === 'default' ? '<button type="button" class="fid-btn blue slim" data-wa-notify-ask="1">立即授权桌面通知</button>' : ''}
+          ${p === 'default' ? '<button type="button" class="fid-btn blue slim" data-wa-notify-ask="1">立即授权开启</button>' : ''}
           <button type="button" class="fid-btn slim" data-wa-notify-test="1">发送测试通知</button>
         </div>`;
     }
 
-    function openPopover(anchor) {
+    function openPopover(host) {
       const box = ensurePopover();
-      popAnchor = anchor;
+      popHost = host;
       renderPopover();
       box.hidden = false;
-      positionPopover(anchor);
+      positionPopover(host);
       renderAllControls();
     }
     function closePopover() {
       if (popEl) popEl.hidden = true;
-      popAnchor = null;
+      popHost = null;
+      renderAllControls();
+    }
+
+    async function toggleDesktopSwitch(host) {
+      const p = permState();
+      if (p === 'insecure') {
+        prefs.sound = !prefs.sound;
+        savePrefs();
+        if (prefs.sound) unlockAudio();
+        showToast(prefs.sound ? '新消息提示音已开启。' : '新消息提示音已关闭。');
+        renderAllControls();
+        return;
+      }
+      if (p === 'denied') {
+        showToast('浏览器已拦截通知权限，请点击地址栏左侧图标设为「允许」。');
+        if (host) openPopover(host);
+        return;
+      }
+      if (p === 'default') {
+        await requestPermission({ sendConfirm: true });
+        return;
+      }
+      prefs.desktop = !prefs.desktop;
+      savePrefs();
+      showToast(prefs.desktop ? '桌面通知已开启。' : '桌面通知已关闭。');
       renderAllControls();
     }
 
     document.addEventListener('click', event => {
-      const btn = event.target.closest?.('[data-wa-notify-toggle]');
-      if (btn) {
+      const sw = event.target.closest?.('[data-wa-notify-switch]');
+      if (sw) {
         event.preventDefault();
-        if (permState() === 'default' && (!popEl || popEl.hidden)) {
-          void requestPermission({ sendConfirm: true });
-          return;
-        }
-        if (popEl && !popEl.hidden && popAnchor === btn) closePopover();
-        else openPopover(btn);
+        void toggleDesktopSwitch(sw.closest('.wa-notify-host'));
+        return;
+      }
+      const more = event.target.closest?.('[data-wa-notify-more]');
+      if (more) {
+        event.preventDefault();
+        const host = more.closest('.wa-notify-host');
+        if (popEl && !popEl.hidden && popHost === host) closePopover();
+        else openPopover(host);
         return;
       }
       if (event.target.closest?.('[data-wa-notify-ask]')) {
@@ -1612,16 +1662,38 @@
     document.addEventListener('change', event => {
       const key = event.target?.dataset?.waNotifyPref;
       if (!key) return;
-      prefs[key] = Boolean(event.target.checked);
+      const want = Boolean(event.target.checked);
+      if (key === 'desktop') {
+        const p = permState();
+        if (want && p === 'denied') {
+          showToast('浏览器已拦截通知权限，请点击地址栏左侧图标设为「允许」。');
+          renderAllControls();
+          return;
+        }
+        if (want && p === 'insecure') {
+          showToast('当前为 HTTP 协议，绑定 HTTPS 域名后即可开启桌面弹窗。');
+          renderAllControls();
+          return;
+        }
+        if (want && p === 'default') {
+          void requestPermission({ sendConfirm: true });
+          return;
+        }
+        prefs.desktop = want;
+        savePrefs();
+        showToast(want ? '桌面通知已开启。' : '桌面通知已关闭。');
+        renderAllControls();
+        return;
+      }
+      prefs[key] = want;
       savePrefs();
-      if (key === 'desktop' && prefs.desktop && permState() === 'default') void requestPermission({ sendConfirm: true });
       renderAllControls();
     });
     document.addEventListener('keydown', event => {
       if (event.key === 'Escape' && popEl && !popEl.hidden) closePopover();
     });
     window.addEventListener('resize', () => {
-      if (popEl && !popEl.hidden && popAnchor) positionPopover(popAnchor);
+      if (popEl && !popEl.hidden && popHost) positionPopover(popHost);
     });
 
     function mount(host) {
