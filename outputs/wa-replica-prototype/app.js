@@ -5552,10 +5552,17 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
     const el = document.activeElement, id = $('#view').contains(el) ? el.id : '';
     const range = id && typeof el.selectionStart === 'number' ? [el.selectionStart, el.selectionEnd] : null;
     const box = $('#messages'), atBottom = !box || box.scrollHeight - box.clientHeight - box.scrollTop <= 40, top = box?.scrollTop;
+    const prevHeight = box?.scrollHeight || 0, prevCustomer = box?.dataset?.customer || '';
     const listTop = $('#conversation-list')?.scrollTop;
     render();
     if ($('#conversation-list') && listTop) $('#conversation-list').scrollTop = listTop;
-    if (!atBottom && $('#messages')) requestAnimationFrame(() => { const again = $('#messages'); if (again) again.scrollTop = top; });
+    if (!atBottom && $('#messages')) requestAnimationFrame(() => {
+      const again = $('#messages');
+      if (!again) return;
+      // Preserve exact viewport anchor when silent background history prepends older messages above current view.
+      const delta = prevCustomer && again.dataset.customer === prevCustomer ? Math.max(0, again.scrollHeight - prevHeight) : 0;
+      again.scrollTop = top + delta;
+    });
     const again = id && document.getElementById(id);
     if (again) {
       if (again !== document.activeElement) again.focus({ preventScroll: true });
@@ -5609,11 +5616,25 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
       failures = 0;
       try {
         let applied = false;
+        let visibleApplied = false;
+        const openCust = ui.view === 'inbox' && fid.chatOpen ? data.customers.find(x => x.id === ui.customer) : null;
         for (const e of answer.body.events) {
-          try { applied = openwaApply(e) || applied; } catch {}
+          const prevCust = e.kind === 'message' && e.history === true
+            ? data.customers.find(x => x.account === e.account && x.waChat === e.chat)
+            : null;
+          const prevLastAt = prevCust ? Number(prevCust.lastAt) || 0 : -1;
+          let changed = false;
+          try { changed = openwaApply(e); } catch {}
+          if (changed) {
+            applied = true;
+            const sameOrder = prevCust && (Number(prevCust.lastAt) || 0) === prevLastAt;
+            const silentOtherHistory = e.kind === 'message' && e.history === true && sameOrder && ui.view === 'inbox' && (!openCust || openCust.waChat !== e.chat || openCust.account !== e.account);
+            if (!silentOtherHistory) visibleApplied = true;
+          }
         }
         if (openwaJoinTwins()) {
           applied = true;
+          visibleApplied = true;
           persist();
         }
         if (answer.body.last > (Number(data.waCursor) || 0)) {
@@ -5628,7 +5649,10 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
             if (now.body.reachable) {
               for (const a of data.accounts) {
                 const link = now.body.accounts.find(x => x.account === a.id);
-                if (link ? openwaSetState(a, link) : a.linked && openwaSetState(a, { state: 'missing' })) applied = true;
+                if (link ? openwaSetState(a, link) : a.linked && openwaSetState(a, { state: 'missing' })) {
+                  applied = true;
+                  visibleApplied = true;
+                }
               }
               if (applied) persist();
               openwaSyncPins(true).catch(() => {});
@@ -5636,8 +5660,9 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
             }
           }
           applied = true;
+          visibleApplied = true;
         }
-        if (applied) openwaRefresh();
+        if (applied && visibleApplied) openwaRefresh();
       } catch {
         openwaConnFail();
         failures += 1;

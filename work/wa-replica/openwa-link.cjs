@@ -47,7 +47,7 @@ const MAX_HOOK_BODY = 4 * 1024 * 1024;
 const MAX_TEXT = 4096;
 const MAX_WAIT_SECONDS = 25;
 const FEED_PAGE = 200;
-const EVENTS_KEPT = 50000;
+const EVENTS_KEPT = 200000;
 const TIMEOUT_MS = Number(process.env.WA_SCRM_OPENWA_TIMEOUT_MS) || 20000;
 // Catching up: how often, how long to wait between two chats, how many of a chat's latest messages, and which
 // kinds of message are not taken over (what WhatsApp shows as a notice of its own, or has taken back).
@@ -55,6 +55,14 @@ const SYNC_EVERY_MS = Number(process.env.WA_SCRM_OPENWA_SYNC_MS) || 15 * 60 * 10
 const SYNC_PAUSE_MS = process.env.WA_SCRM_OPENWA_SYNC_PAUSE_MS === undefined ? 1000 : Number(process.env.WA_SCRM_OPENWA_SYNC_PAUSE_MS);
 const SYNC_MESSAGES = 50;
 const SYNC_SKIP = ['unknown', 'masked', 'revoked'];
+// Silent async full-history backfill: after fast initial sync (latest 50 messages per chat), gradually fetches
+// older messages (up to OpenWA's 2000-message deep ceiling, metadata-only) one chat at a time in the background,
+// newest active chats first, with gentle pacing so live messaging stays responsive and WhatsApp is not hammered.
+const DEEP_SYNC_LIMIT = process.env.WA_SCRM_OPENWA_DEEP_LIMIT === undefined ? 2000 : Number(process.env.WA_SCRM_OPENWA_DEEP_LIMIT);
+const DEEP_SYNC_PAUSE_MS = process.env.WA_SCRM_OPENWA_DEEP_PAUSE_MS === undefined ? 4500 : Number(process.env.WA_SCRM_OPENWA_DEEP_PAUSE_MS);
+const DEEP_SYNC_DELAY_MS = process.env.WA_SCRM_OPENWA_DEEP_DELAY_MS === undefined ? 12000 : Number(process.env.WA_SCRM_OPENWA_DEEP_DELAY_MS);
+const DEEP_SYNC_TIMEOUT_MS = Number(process.env.WA_SCRM_OPENWA_DEEP_TIMEOUT_MS) || 60000;
+const DEEP_SYNC_RETRY_MS = 15 * 60 * 1000;
 // How long a session waiting for a QR scan may stay running before the server stops it automatically, so OpenWA
 // does not keep renewing QR codes against WhatsApp forever (aligned with WhatsApp Web's ~3 min pause).
 const QR_IDLE_MS = process.env.WA_SCRM_OPENWA_QR_IDLE_MS === undefined ? 210000 : Number(process.env.WA_SCRM_OPENWA_QR_IDLE_MS);
@@ -63,7 +71,7 @@ const QR_IDLE_MS = process.env.WA_SCRM_OPENWA_QR_IDLE_MS === undefined ? 210000 
 // asked for again.
 const MEDIA_MAX = 50 * 1024 * 1024;
 const MEDIA_TIMEOUT_MS = Number(process.env.WA_SCRM_OPENWA_MEDIA_TIMEOUT_MS) || 60000;
-const MEDIA_MESSAGES = 50;
+const MEDIA_MESSAGES = 100;
 const MEDIA_RETRY_MS = 10 * 60 * 1000;
 const MEDIA_FILE = { 'image/jpeg': 'jpg', 'image/png': 'png', 'image/gif': 'gif', 'image/webp': 'webp', 'audio/ogg': 'ogg', 'audio/mpeg': 'mp3', 'audio/aac': 'aac', 'audio/mp4': 'm4a', 'audio/wav': 'wav', 'audio/webm': 'webm', 'video/mp4': 'mp4', 'video/webm': 'webm' };
 // The picture of a customer: the largest one taken, how long one is good for before it is looked up again, and
@@ -315,6 +323,7 @@ function openStore(file, now) {
     CREATE INDEX IF NOT EXISTS idx_sent_at ON sent(at);
   `);
   try { db.exec('ALTER TABLE chat ADD COLUMN pinned INTEGER'); } catch {}
+  try { db.exec('ALTER TABLE chat ADD COLUMN deep_synced INTEGER NOT NULL DEFAULT 0'); } catch {}
   const stamp = () => new Date(now()).toISOString();
   const walTimer = setInterval(() => { try { db.exec('PRAGMA wal_checkpoint(TRUNCATE)'); } catch {} }, 6 * 60 * 60 * 1000);
   walTimer.unref();
@@ -330,9 +339,11 @@ function openStore(file, now) {
     },
     markMessage: (account, id) => db.prepare('INSERT OR IGNORE INTO seen_message (account, id) VALUES (?, ?)').run(account, id),
     hasMessage: (account, id) => Boolean(db.prepare('SELECT 1 FROM seen_message WHERE account = ? AND id = ?').get(account, id)),
-    // What is known of a chat: the time of its newest message here, whether its messages were fetched once, and its WhatsApp pin state.
-    chat: (account, chat) => db.prepare('SELECT stamp, imported, pinned FROM chat WHERE account = ? AND chat = ?').get(account, chat),
+    // What is known of a chat: the time of its newest message here, whether its messages were fetched once, its pin state, and whether deep backfill finished.
+    chat: (account, chat) => db.prepare('SELECT stamp, imported, pinned, deep_synced FROM chat WHERE account = ? AND chat = ?').get(account, chat),
     keepChat: (account, chat, stamp, imported, pinned = null) => db.prepare('INSERT INTO chat (account, chat, stamp, imported, pinned) VALUES (?, ?, ?, ?, ?) ON CONFLICT(account, chat) DO UPDATE SET stamp = MAX(stamp, excluded.stamp), imported = MAX(imported, excluded.imported), pinned = COALESCE(excluded.pinned, chat.pinned)').run(account, chat, stamp, imported ? 1 : 0, pinned === null ? null : (pinned ? 1 : 0)),
+    pendingDeepChats: account => db.prepare('SELECT chat FROM chat WHERE account = ? AND imported = 1 AND deep_synced = 0 ORDER BY stamp DESC').all(account).map(r => r.chat),
+    markChatDeepSynced: (account, chat) => db.prepare('UPDATE chat SET deep_synced = 1 WHERE account = ? AND chat = ?').run(account, chat),
     setChatPinned: (account, chat, pinned) => db.prepare('UPDATE chat SET pinned = ? WHERE account = ? AND chat = ?').run(pinned ? 1 : 0, account, chat),
     pinnedChats: account => db.prepare('SELECT chat FROM chat WHERE account = ? AND pinned = 1').all(account).map(r => r.chat),
     reconcileAccountPins: (account, pinnedIds) => {
@@ -366,7 +377,7 @@ function openStore(file, now) {
 // site is what site-api.cjs's create() returned; it says who is signed in.
 // sync says how the link catches up: every (milliseconds between two rounds; 0 for none), pause (between two
 // chats), delay (before a run that something triggered).
-function create({ dir, siteId, site, now = () => Date.now(), sync = { every: SYNC_EVERY_MS, pause: SYNC_PAUSE_MS, delay: 3000 }, qrIdleMs = QR_IDLE_MS }) {
+function create({ dir, siteId, site, now = () => Date.now(), sync = { every: SYNC_EVERY_MS, pause: SYNC_PAUSE_MS, delay: 3000 }, deepSync = { limit: DEEP_SYNC_LIMIT, pause: DEEP_SYNC_PAUSE_MS, delay: DEEP_SYNC_DELAY_MS, timeout: DEEP_SYNC_TIMEOUT_MS }, qrIdleMs = QR_IDLE_MS }) {
   const store = openStore(path.join(dir, `wa-${siteId}.db`), now);
   const waiting = new Set();
   const wake = () => { for (const release of [...waiting]) release(); };
@@ -786,6 +797,13 @@ function create({ dir, siteId, site, now = () => Date.now(), sync = { every: SYN
       if (removed.status !== 204 && removed.status !== 404) throw problem('gateway-failed');
       store.removeAccount(row.id);
       for (const k of checkCache.keys()) if (k.startsWith(row.id + ':')) checkCache.delete(k);
+      for (const k of deepRetry.keys()) if (k.startsWith(row.id + ':')) deepRetry.delete(k);
+      const deepTimer = deepTimers.get(row.id);
+      if (deepTimer) {
+        clearTimeout(deepTimer);
+        timers.delete(deepTimer);
+        deepTimers.delete(row.id);
+      }
       console.log(`wa unlink ok account=${row.id}`);
       return { ok: true };
     },
@@ -1295,10 +1313,29 @@ function create({ dir, siteId, site, now = () => Date.now(), sync = { every: SYN
   // chats that hold something newer than what is known here. Chats are read one after the other, with a pause,
   // so that the number is not kept busy.
   const syncing = new Set();
+  const deepSyncing = new Set();
+  const deepTimers = new Map();
+  const deepRetry = new Map();
+  const drainWaiters = new Set();
   let lastManualSyncAt = 0;
   let lastPinSyncAt = 0;
   const checkCache = new Map();
   const checkTimestamps = [];
+  function sleepDrainable(ms) {
+    if (draining || !(ms > 0)) return Promise.resolve();
+    return new Promise(resolve => {
+      const done = () => {
+        clearTimeout(timer);
+        timers.delete(timer);
+        drainWaiters.delete(done);
+        resolve();
+      };
+      const timer = setTimeout(done, ms);
+      timer.unref();
+      timers.add(timer);
+      drainWaiters.add(done);
+    });
+  }
   async function syncAccount(account) {
     const config = loadConfig();
     const row = store.account(account);
@@ -1309,6 +1346,7 @@ function create({ dir, siteId, site, now = () => Date.now(), sync = { every: SYN
       const list = await ask(config, 'GET', `/api/sessions/${row.session}/chats?limit=1000`);
       if (list.status !== 200 || !Array.isArray(list.body)) return;
       for (const chat of list.body) {
+        if (draining) break;
         const id = String(chat.id || ''), stamp = Number(chat.timestamp) || 0;
         if (chat.isGroup || (chat.kind || 'individual') !== 'individual' || !CHAT.test(id)) continue;
         const known = store.chat(account, id);
@@ -1345,17 +1383,99 @@ function create({ dir, siteId, site, now = () => Date.now(), sync = { every: SYN
         store.keepChat(account, id, stamp, true, pinned);
         chats += 1;
         wake();
-        if (sync.pause) await new Promise(resolve => setTimeout(resolve, sync.pause));
+        if (sync.pause) await sleepDrainable(sync.pause);
       }
     } catch (error) {
       console.error(`wa sync failed account=${account} error=${error.code || error.name}`);
     } finally {
       syncing.delete(account);
       if (chats) console.log(`wa sync ok account=${account} chats=${chats} messages=${messages}`);
+      if (!draining && (sync.every > 0 || deepSync?.auto === true) && (deepSync?.limit || 0) > 0 && store.pendingDeepChats(account).length > 0) {
+        deepSyncSoon(account);
+      }
     }
+  }
+  // Low-priority silent full-history backfill: walks chats marked imported=1 & deep_synced=0 newest-first, fetching
+  // up to deepSync.limit (default 2000) metadata-only messages via OpenWA's deep=true flag and storing only unseen
+  // earlier messages as silent sync.message (history: true) events. Resumes seamlessly across restarts.
+  async function deepSyncAccount(account) {
+    const limit = Math.max(0, Math.trunc(Number(deepSync?.limit) || 0));
+    if (draining || limit <= 0 || deepSyncing.has(account)) return { chats: 0, messages: 0 };
+    const config = loadConfig();
+    const row = store.account(account);
+    if (!config.configured || !row) return { chats: 0, messages: 0 };
+    const pending = store.pendingDeepChats(account);
+    if (!pending.length) return { chats: 0, messages: 0 };
+    deepSyncing.add(account);
+    let chats = 0, messages = 0;
+    const timeout = Number(deepSync?.timeout) || DEEP_SYNC_TIMEOUT_MS;
+    const pause = deepSync?.pause === undefined ? DEEP_SYNC_PAUSE_MS : Number(deepSync.pause);
+    try {
+      for (const id of pending) {
+        if (draining || !store.account(account)) break;
+        // Yield to higher-priority incremental sync so live catch-up is never slowed down.
+        while (syncing.has(account) && !draining) await sleepDrainable(2000);
+        if (draining || !store.account(account)) break;
+        const retryKey = `${account}:${id}`;
+        if ((deepRetry.get(retryKey) || 0) > now()) continue;
+        let history;
+        try {
+          history = await ask(config, 'GET', `/api/sessions/${row.session}/messages/${encodeURIComponent(id)}/history?limit=${limit}&deep=true`, undefined, {}, timeout);
+        } catch (error) {
+          if (error.code === 'gateway-unreachable' || error.code === 'gateway-refused') break;
+          deepRetry.set(retryKey, now() + DEEP_SYNC_RETRY_MS);
+          continue;
+        }
+        if (history.status === 409 || history.status === 503 || history.status === 501) break;
+        if (history.status === 404 || history.status === 400) {
+          store.markChatDeepSynced(account, id);
+          deepRetry.delete(retryKey);
+          continue;
+        }
+        if (history.status !== 200 || !Array.isArray(history.body)) {
+          deepRetry.set(retryKey, now() + DEEP_SYNC_RETRY_MS);
+          continue;
+        }
+        const at = new Date(now()).toISOString();
+        let added = 0;
+        for (const m of history.body) {
+          if (!m || typeof m.id !== 'string' || !m.id || SYNC_SKIP.includes(m.type)) continue;
+          if (store.hasMessage(account, m.id)) continue;
+          if (m.media && typeof m.media === 'object') delete m.media.data;
+          if (store.addEvent({ key: `hist_${account}_${m.id}`, account, name: 'sync.message', at, body: JSON.stringify({ ...m, body: String(m.body || '').slice(0, MAX_TEXT) }) })) {
+            store.markMessage(account, m.id);
+            added += 1;
+            messages += 1;
+          }
+        }
+        store.markChatDeepSynced(account, id);
+        deepRetry.delete(retryKey);
+        chats += 1;
+        if (added > 0) wake();
+        if (pause > 0 && !draining) await sleepDrainable(pause);
+      }
+    } catch (error) {
+      console.error(`wa deep-sync failed account=${account} error=${error.code || error.name}`);
+    } finally {
+      deepSyncing.delete(account);
+      if (chats) console.log(`wa deep-sync ok account=${account} chats=${chats} messages=${messages}`);
+    }
+    return { chats, messages };
   }
   const syncAll = async () => { await sweepIdleQr().catch(() => {}); for (const row of store.accounts()) await syncAccount(row.id); };
   const timers = new Set();
+  function deepSyncSoon(account) {
+    if (draining || deepSyncing.has(account) || deepTimers.has(account)) return;
+    const delay = deepSync?.delay === undefined ? DEEP_SYNC_DELAY_MS : Math.max(0, Number(deepSync.delay) || 0);
+    const timer = setTimeout(() => {
+      timers.delete(timer);
+      deepTimers.delete(account);
+      deepSyncAccount(account).catch(() => {});
+    }, delay);
+    timer.unref();
+    timers.add(timer);
+    deepTimers.set(account, timer);
+  }
   // Runs soon, not at once: a number that just came online settles first, and several triggers become one run.
   function syncSoon(account) {
     const timer = setTimeout(() => { timers.delete(timer); (account ? syncAccount(account) : syncAll()).catch(() => {}); }, sync.delay);
@@ -1374,9 +1494,12 @@ function create({ dir, siteId, site, now = () => Date.now(), sync = { every: SYN
     draining = true;
     for (const timer of timers) clearTimeout(timer);
     timers.clear();
+    deepTimers.clear();
+    for (const done of [...drainWaiters]) done();
+    drainWaiters.clear();
     wake();
   }
-  return { handle, store, sync: syncAccount, sweepIdleQr, drain, close: () => { drain(); for (const timer of scanTimers.values()) clearTimeout(timer); scanTimers.clear(); store.close(); } };
+  return { handle, store, sync: syncAccount, deepSync: deepSyncAccount, sweepIdleQr, drain, close: () => { drain(); for (const timer of scanTimers.values()) clearTimeout(timer); scanTimers.clear(); store.close(); } };
 }
 
 module.exports = { create, loadConfig, present, signed, mediaKind, sendForm, EVENTS, STATES };

@@ -1406,3 +1406,113 @@ test('WhatsApp message actions (reply, forward, pin/unpin, star, edit, delete), 
   assert.deepEqual(evs[0].quoted, { id: msgId, body: 'Original question' });
   assert.equal(evs[0].forwarded, true);
 });
+
+test('silent deep history backfill pulls messages beyond 50 newest-first, deduplicates, persists deep_synced, and resumes after disconnect', async () => {
+  const deepDir = path.join(tmp, 'deep-sync');
+  const deepSite = siteApi.create({ dir: deepDir, siteId: 's-deep', now: () => clock });
+  const deepLink = openwaLink.create({
+    dir: deepDir,
+    siteId: 's-deep',
+    site: deepSite,
+    now: () => clock,
+    sync: { every: 0, pause: 0, delay: 10 },
+    deepSync: { limit: 2000, pause: 0, delay: 10, timeout: 5000 },
+  });
+  try {
+    await deepSite.auth.createUser({ username: 'deepuser', name: 'Deep', role: 'agent', site: 's-deep', password: 'password123', mustChange: false });
+    const { token } = await deepSite.auth.signIn('deepuser', 'password123');
+    const deepServer = http.createServer((req, res) => deepLink.handle(req, res, new URL(req.url, 'http://localhost').pathname));
+    await new Promise(resolve => deepServer.listen(0, '127.0.0.1', resolve));
+    const dport = deepServer.address().port;
+    const dpost = (p, body) => fetch(`http://127.0.0.1:${dport}${p}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: `scrm_sid=${token}` },
+      body: JSON.stringify(body),
+    }).then(async r => ({ status: r.status, json: await r.json() }));
+    const dfeed = (client, after) => fetch(`http://127.0.0.1:${dport}/api/wa/events?client=${client}&after=${after}&wait=0`, {
+      headers: { Cookie: `scrm_sid=${token}` },
+    }).then(async r => ({ status: r.status, json: await r.json() }));
+
+    try {
+      assert.equal((await dpost('/api/wa/link', { account: 'd1' })).status, 200);
+      const session = [...gw.sessions.values()].find(s => s.name === 's-deep-d1');
+      Object.assign(session, { status: 'ready', phone: '15559990001' });
+
+      const newerChat = '15551110001@c.us';
+      const olderChat = '15551110002@c.us';
+      const t0 = 1796000000;
+      const makeMsgs = (chat, count) => Array.from({ length: count }, (_, i) => ({
+        id: `${i % 2 ? 'true' : 'false'}_${chat}_M${i + 1}`,
+        from: i % 2 ? '15559990001@c.us' : chat,
+        to: i % 2 ? chat : '15559990001@c.us',
+        chatId: chat,
+        body: `msg-${i + 1}`,
+        type: 'text',
+        timestamp: t0 + i * 10,
+        fromMe: Boolean(i % 2),
+        isGroup: false,
+        kind: 'individual',
+      }));
+      gw.chats.set(session.id, [
+        { id: olderChat, name: 'Older', isGroup: false, kind: 'individual', unreadCount: 0, timestamp: t0 + 1000 },
+        { id: newerChat, name: 'Newer', isGroup: false, kind: 'individual', unreadCount: 0, timestamp: t0 + 5000 },
+      ]);
+      // 75 messages in newerChat (>50), 65 messages in olderChat (>50)
+      gw.history.set(newerChat, makeMsgs(newerChat, 75));
+      gw.history.set(olderChat, makeMsgs(olderChat, 65));
+
+      // Phase 1 fast sync fetches only latest 50 per chat
+      gw.calls.length = 0;
+      await deepLink.sync('d1');
+      assert.equal(deepLink.store.chat('d1', newerChat).imported, 1);
+      assert.equal(deepLink.store.chat('d1', newerChat).deep_synced, 0);
+      assert.deepEqual(deepLink.store.pendingDeepChats('d1'), [newerChat, olderChat], 'newest active chats are prioritized first');
+
+      const afterFastCursor = deepLink.store.lastEvent();
+      await dpost('/api/wa/claim', { client: 'client-deep-01' });
+      const fastRead = await dfeed('client-deep-01', 0);
+      assert.equal(fastRead.json.events.filter(e => e.kind === 'message').length, 100, 'fast sync brings 50 + 50 = 100 messages');
+
+      // Phase 2 silent deep backfill pulls remaining 25 + 15 = 40 older messages with deep=true&limit=2000
+      gw.calls.length = 0;
+      const res1 = await deepLink.deepSync('d1');
+      assert.deepEqual(res1, { chats: 2, messages: 40 });
+      assert.deepEqual(gw.calls, [
+        `GET /api/sessions/${session.id}/messages/${encodeURIComponent(newerChat)}/history?limit=2000&deep=true`,
+        `GET /api/sessions/${session.id}/messages/${encodeURIComponent(olderChat)}/history?limit=2000&deep=true`,
+      ]);
+      assert.equal(deepLink.store.chat('d1', newerChat).deep_synced, 1);
+      assert.equal(deepLink.store.chat('d1', olderChat).deep_synced, 1);
+
+      const deepRead = await dfeed('client-deep-01', afterFastCursor);
+      assert.equal(deepRead.json.events.length, 40, 'only the 40 unseen earlier messages are emitted');
+      assert(deepRead.json.events.every(e => e.kind === 'message' && e.history === true), 'all backfilled events are marked history: true (silent)');
+
+      // Re-running deepSync makes zero OpenWA calls once deep_synced = 1
+      gw.calls.length = 0;
+      const res2 = await deepLink.deepSync('d1');
+      assert.deepEqual(res2, { chats: 0, messages: 0 });
+      assert.equal(gw.calls.length, 0);
+
+      // Disconnected session stops gracefully leaving new pending chat at deep_synced = 0, then resumes when online
+      const thirdChat = '15551110003@c.us';
+      gw.chats.get(session.id).push({ id: thirdChat, name: 'Third', isGroup: false, kind: 'individual', unreadCount: 0, timestamp: t0 + 9000 });
+      gw.history.set(thirdChat, makeMsgs(thirdChat, 60));
+      await deepLink.sync('d1');
+      assert.deepEqual(deepLink.store.pendingDeepChats('d1'), [thirdChat]);
+      session.status = 'disconnected';
+      const paused = await deepLink.deepSync('d1');
+      assert.deepEqual(paused, { chats: 0, messages: 0 });
+      assert.equal(deepLink.store.chat('d1', thirdChat).deep_synced, 0, 'remains pending after 409 disconnect');
+      session.status = 'ready';
+      const resumed = await deepLink.deepSync('d1');
+      assert.deepEqual(resumed, { chats: 1, messages: 10 }, 'resumes and backfills the remaining 10 older messages');
+      assert.equal(deepLink.store.chat('d1', thirdChat).deep_synced, 1);
+    } finally {
+      await new Promise(resolve => deepServer.close(resolve));
+    }
+  } finally {
+    deepLink.close();
+    deepSite.close();
+  }
+});
