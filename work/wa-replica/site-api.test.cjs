@@ -1454,8 +1454,8 @@ test('tech role: legacy auth.db migrates cleanly, strict zero-PII isolation (403
     `);
     wdb.prepare('INSERT INTO account VALUES (?, ?, ?, ?)').run('a1', 's1', 'h1', new Date(fixedNow).toISOString());
     wdb.prepare('INSERT INTO event (key, account, name, at, body) VALUES (?, ?, ?, ?, ?)').run('k1', 'a1', 'session.authenticated', new Date(fixedNow).toISOString(), '{}');
-    wdb.prepare('INSERT INTO chat VALUES (?, ?, ?, ?, ?)').run('a1', '19995551234@c.us', 1796000000, 1, 1);
-    wdb.prepare('INSERT INTO chat VALUES (?, ?, ?, ?, ?)').run('a1', '19995559999@c.us', 1796000100, 1, 0);
+    wdb.prepare('INSERT INTO chat VALUES (?, ?, ?, ?, ?)').run('a1', '19995551234@c.us', 1796000000, 1, 2);
+    wdb.prepare('INSERT INTO chat VALUES (?, ?, ?, ?, ?)').run('a1', '19995559999@c.us', 1796000100, 1, 1);
     wdb.prepare('INSERT INTO seen_message VALUES (?, ?)').run('a1', 'm_wa_1');
     wdb.close();
 
