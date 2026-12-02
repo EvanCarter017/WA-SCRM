@@ -1518,8 +1518,8 @@ function create({ dir, siteId = 'default', now, workspaces = null }) {
       }
       const payload = await readJson(req, 128 * 1024);
       try {
-        const res = storeHooks().ingest(payload, tok);
-        console.log(`store hook ingested site=${res.site} event=${res.event} route=${res.routeBy} seq=${res.seq} dup=${res.duplicate}`);
+        const res = await storeHooks().ingest(payload, tok);
+        console.log(`store hook ingested site=${res.site} event=${res.event} route=${res.routeBy} seq=${res.seq} dup=${res.duplicate} skipped=${Boolean(res.skipped)}`);
         return { status: 200, body: res };
       } catch (err) {
         if (err?.status && err.status >= 400 && err.status < 500) {
@@ -1540,7 +1540,7 @@ function create({ dir, siteId = 'default', now, workspaces = null }) {
       const user = signedIn(req);
       if (user.role !== 'agent' || !user.site) throw problem('forbidden');
       const payload = await readJson(req, 16 * 1024);
-      return { body: storeHooks().ackForSite(user.site, payload.seq) };
+      return { body: storeHooks().ackForSite(user.site, payload.seq, payload.ignoredSeqs) };
     },
     // Tech Ops Console endpoints for managing storefront API tokens, viewing masked delivery logs & test-firing pushes.
     'GET /api/site/tech/store-hooks': req => {
@@ -1588,8 +1588,8 @@ function create({ dir, siteId = 'default', now, workspaces = null }) {
     'POST /api/site/tech/store-hooks/test': async req => {
       const actor = techOperator(req), payload = await readJson(req, 32 * 1024);
       try {
-        const res = storeHooks().ingest(payload, null);
-        console.log(`site tech store-hook test by=${actor.username} site=${res.site} event=${res.event} route=${res.routeBy} seq=${res.seq}`);
+        const res = await storeHooks().ingest(payload, null, { skipWaCheck: payload.skipWaCheck === true });
+        console.log(`site tech store-hook test by=${actor.username} site=${res.site} event=${res.event} route=${res.routeBy} seq=${res.seq} skipped=${Boolean(res.skipped)}`);
         return { body: res };
       } catch (err) {
         if (err?.status && err.status >= 400 && err.status < 500) return { status: err.status, body: { ok: false, error: err.code || 'invalid-request' } };

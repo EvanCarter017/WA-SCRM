@@ -6,7 +6,7 @@ const path = require('node:path');
 const { openData } = require('./site-data.cjs');
 const storeHooks = require('./store-hooks.cjs');
 
-function makeFixture() {
+function makeFixture({ checkWaNumber = null } = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'scrm-store-hooks-'));
   const d1 = openData(path.join(dir, 'site-guanghui.db'));
   d1.write({
@@ -42,11 +42,11 @@ function makeFixture() {
     ],
   };
   let clock = Date.parse('2026-12-02T08:00:00.000Z');
-  const hooks = storeHooks.create({ dir, auth, now: () => (clock += 1000) });
+  const hooks = storeHooks.create({ dir, auth, now: () => (clock += 1000), checkWaNumber });
   return { dir, hooks, cleanup: () => { hooks.close(); fs.rmSync(dir, { recursive: true, force: true }); } };
 }
 
-test('store-hooks: token binding, staff WA phone routing, explicit site, existing customer fallback, and dedup', () => {
+test('store-hooks: token binding, staff WA phone routing, explicit site, existing customer fallback, and dedup', async () => {
   const { hooks, cleanup } = makeFixture();
   try {
     // 1. Token bound to a single site (guanghui)
@@ -57,10 +57,10 @@ test('store-hooks: token binding, staff WA phone routing, explicit site, existin
     assert.equal(authBound.id, bound.item.id);
 
     // Rejects wrong site with 403 site-mismatch
-    assert.throws(() => hooks.ingest({ event: 'abandoned_checkout', site: 'mango', phone: '+14085550100' }, authBound), err => err.code === 'site-mismatch' && err.status === 403);
+    await assert.rejects(() => hooks.ingest({ event: 'abandoned_checkout', site: 'mango', phone: '+14085550100' }, authBound), err => err.code === 'site-mismatch' && err.status === 403);
 
     // Routes to guanghui and picks exact WA account when waPhone is supplied
-    const r1 = hooks.ingest({
+    const r1 = await hooks.ingest({
       event: 'abandoned_checkout',
       eventId: 'evt-001',
       waPhone: '+1 (419) 210-4510',
@@ -76,7 +76,7 @@ test('store-hooks: token binding, staff WA phone routing, explicit site, existin
     assert.equal(r1.orderNumber, 'CHK-901');
 
     // Duplicate eventId is idempotent
-    const r1Dup = hooks.ingest({ event: 'abandoned_checkout', eventId: 'evt-001', phone: '+14085550100' }, authBound);
+    const r1Dup = await hooks.ingest({ event: 'abandoned_checkout', eventId: 'evt-001', phone: '+14085550100' }, authBound);
     assert.equal(r1Dup.duplicate, true);
     assert.equal(r1Dup.seq, r1.seq);
 
@@ -85,7 +85,7 @@ test('store-hooks: token binding, staff WA phone routing, explicit site, existin
     const authGlobal = hooks.authenticate({ headers: { 'x-api-key': globalTok.token } });
 
     // Route by staff WA phone -> mango
-    const r2 = hooks.ingest({
+    const r2 = await hooks.ingest({
       event: 'order_paid',
       waPhone: '+15550001122',
       phone: '+13105550123',
@@ -99,10 +99,10 @@ test('store-hooks: token binding, staff WA phone routing, explicit site, existin
     assert.equal(r2.routeBy, 'wa-phone');
 
     // Unknown staff WA phone fails explicitly with 422
-    assert.throws(() => hooks.ingest({ event: 'order_created', waPhone: '+19998887777', phone: '+13105550123' }, authGlobal), err => err.code === 'wa-phone-not-found' && err.status === 422);
+    await assert.rejects(() => hooks.ingest({ event: 'order_created', waPhone: '+19998887777', phone: '+13105550123' }, authGlobal), err => err.code === 'wa-phone-not-found' && err.status === 422);
 
     // Fallback to existing customer phone -> guanghui
-    const r3 = hooks.ingest({
+    const r3 = await hooks.ingest({
       event: 'order_created',
       phone: '+1 (787) 674-4579',
       orderNumber: '#10089',
@@ -110,9 +110,10 @@ test('store-hooks: token binding, staff WA phone routing, explicit site, existin
     }, authGlobal);
     assert.equal(r3.site, 'guanghui');
     assert.equal(r3.routeBy, 'existing-customer');
+    assert.equal(r3.waCheck, 'existing');
 
     // Unroutable new customer without site/waPhone fails explicitly with 422
-    assert.throws(() => hooks.ingest({ event: 'abandoned_checkout', phone: '+19175550199' }, authGlobal), err => err.code === 'route-unresolved' && err.status === 422);
+    await assert.rejects(() => hooks.ingest({ event: 'abandoned_checkout', phone: '+19175550199' }, authGlobal), err => err.code === 'route-unresolved' && err.status === 422);
 
     // 3. Per-site polling + ack + masked Tech Ops logs
     const polledG = hooks.pollForSite('guanghui', 0);
@@ -132,6 +133,73 @@ test('store-hooks: token binding, staff WA phone routing, explicit site, existin
     // 4. Disabling token blocks authentication immediately
     hooks.updateToken(bound.item.id, 'disable');
     assert.throws(() => hooks.authenticate({ headers: { authorization: 'Bearer ' + bound.token } }), err => err.code === 'unauthorized' && err.status === 401);
+  } finally {
+    cleanup();
+  }
+});
+
+test('store-hooks: unregistered WhatsApp phones are ignored and never queued to sub-sites, while registered phones pass with verified waChat', async () => {
+  const probed = [];
+  const { hooks, cleanup } = makeFixture({
+    checkWaNumber: async ({ phoneDigits }) => {
+      probed.push(phoneDigits);
+      if (phoneDigits === '14085550001') return { exists: true, whatsappId: '14085550001@c.us' };
+      if (phoneDigits === '14085550000') return { exists: false, whatsappId: null };
+      return null;
+    },
+  });
+  try {
+    const bound = hooks.createToken({ name: 'Guanghui', boundSite: 'guanghui', by: 'tech' });
+    const authBound = hooks.authenticate({ headers: { authorization: 'Bearer ' + bound.token } });
+
+    // Unregistered phone -> skipped & ignored, NOT returned by pollForSite
+    const unreg = await hooks.ingest({ event: 'abandoned_checkout', eventId: 'u-1', phone: '+14085550000', orderNumber: 'CHK-NO-WA' }, authBound);
+    assert.equal(unreg.ok, true);
+    assert.equal(unreg.skipped, true);
+    assert.equal(unreg.reason, 'wa-not-registered');
+    assert.equal(unreg.waRegistered, false);
+
+    // Retry of same unregistered event returns duplicate + skipped without re-probing OpenWA
+    const unregDup = await hooks.ingest({ event: 'abandoned_checkout', eventId: 'u-1', phone: '+14085550000', orderNumber: 'CHK-NO-WA' }, authBound);
+    assert.equal(unregDup.duplicate, true);
+    assert.equal(unregDup.skipped, true);
+    assert.equal(unregDup.reason, 'wa-not-registered');
+    assert.deepEqual(probed, ['14085550000']);
+
+    // Registered phone -> queued with verified waChat
+    const reg = await hooks.ingest({ event: 'order_paid', eventId: 'r-1', phone: '+14085550001', orderNumber: 'ORD-YES-WA' }, authBound);
+    assert.equal(reg.ok, true);
+    assert.equal(reg.skipped, false);
+    assert.equal(reg.waRegistered, true);
+    assert.equal(reg.waChat, '14085550001@c.us');
+
+    // Existing customer phone -> bypasses OpenWA probe entirely
+    const existing = await hooks.ingest({ event: 'order_created', eventId: 'e-1', phone: '+17876744579', orderNumber: 'ORD-OLD' }, authBound);
+    assert.equal(existing.skipped, false);
+    assert.equal(existing.waCheck, 'existing');
+    assert.equal(probed.length, 2, 'existing customer must not hit OpenWA check');
+
+    // Sub-site poll ONLY sees the 2 valid events (registered + existing), NEVER the unregistered one
+    const polled = hooks.pollForSite('guanghui', 0);
+    assert.equal(polled.events.length, 2);
+    assert.equal(polled.events[0].order.number, 'ORD-YES-WA');
+    assert.equal(polled.events[0].customer.waChat, '14085550001@c.us');
+    assert.equal(polled.events[1].order.number, 'ORD-OLD');
+
+    // Tech logs record all 3, with unregistered marked ignored_unregistered & counted in stats.ignoredCount
+    const stats = hooks.stats();
+    assert.equal(stats.totalEvents, 3);
+    assert.equal(stats.ignoredCount, 1);
+    assert.equal(stats.pendingEvents, 2);
+    const logs = hooks.recentLogs(10);
+    assert.equal(logs.find(l => l.orderNumber === 'CHK-NO-WA')?.status, 'ignored_unregistered');
+
+    // Client-side fallback ack can also mark an unchecked event as ignored_unregistered
+    const unchk = await hooks.ingest({ event: 'abandoned_checkout', eventId: 'c-1', phone: '+14085550009', orderNumber: 'CHK-FALLBACK' }, authBound);
+    assert.equal(unchk.waCheck, 'unchecked');
+    hooks.ackForSite('guanghui', unchk.seq, [unchk.seq]);
+    assert.equal(hooks.recentLogs(10).find(l => l.orderNumber === 'CHK-FALLBACK')?.status, 'ignored_unregistered');
+    assert.equal(hooks.stats().ignoredCount, 2);
   } finally {
     cleanup();
   }

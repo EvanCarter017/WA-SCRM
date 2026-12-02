@@ -385,6 +385,7 @@
         shippingAddress: 'Austin, TX 78701, US',
         items: [{ name: '热销套装 Sample Kit', sku: 'DEMO-01', variant: '标准装', qty: 1, price: form.elements.testAmount.value.trim() || '168.00' }],
       },
+      skipWaCheck: Boolean(form.elements.testSkipWaCheck?.checked),
     };
     if (routeMode.startsWith('wa:')) payload.waPhone = routeMode.slice(3);
     else if (routeMode.startsWith('site:')) payload.site = routeMode.slice(5);
@@ -396,7 +397,9 @@
     state.hooksBusy = false;
     if (res.status === 401) { location.reload(); return; }
     state.hookTestResult = { status: res.status, body: res.body };
-    say(res.status === 200 && res.body?.ok ? `模拟推送已入队 → 子站 ${res.body.site}（#${res.body.seq}）` : `模拟推送失败：${res.body?.error || res.status}`);
+    say(res.status === 200 && res.body?.ok
+      ? (res.body.skipped ? `该号码未注册 WhatsApp，已自动忽略（#${res.body.seq}）` : `模拟推送已入队 → 子站 ${res.body.site}（#${res.body.seq}）`)
+      : `模拟推送失败：${res.body?.error || res.status}`);
     await loadStoreHooks({ silent: true });
   }
 
@@ -1227,6 +1230,12 @@
       </div></td>
     </tr>`).join('');
 
+    const logStatusBadge = l => {
+      if (l.status === 'ignored_unregistered') return '<span class="fid-master-badge is-muted" title="已通过 OpenWA 检测确认该手机号未注册 WhatsApp，未写入子站客户档案">未注册WA已忽略</span>';
+      if (l.status === 'applied' || l.appliedAt) return '<span class="fid-master-badge is-on">已入客户档案</span>';
+      return '<span class="fid-master-badge is-warn">待子站打开同步</span>';
+    };
+
     const logRows = logs.map(l => `<tr>
       <td><code>#${l.seq}</code><br><small>${esc(fmtDate(l.receivedAt))}</small></td>
       <td>${eventBadge(l.event)}</td>
@@ -1234,12 +1243,14 @@
       <td><code>${esc(l.orderNumber || '—')}</code>${l.store ? `<br><small>${esc(l.store)}</small>` : ''}</td>
       <td>${l.amount ? `${esc(l.currency || 'USD')} ${esc(l.amount)}` : '—'}${l.itemCount ? ` · ${l.itemCount} 件` : ''}</td>
       <td><code>${esc(l.phoneMask)}</code></td>
-      <td>${l.appliedAt ? `<span class="fid-master-badge is-on">已入客户档案</span>` : `<span class="fid-master-badge is-warn">待子站打开同步</span>`}</td>
+      <td>${logStatusBadge(l)}</td>
     </tr>`).join('');
 
     const testBanner = state.hookTestResult
       ? (state.hookTestResult.status === 200 && state.hookTestResult.body?.ok
-          ? `<div class="tech-test-banner is-ok"><div class="tech-test-line is-ok"><strong>模拟推送成功</strong>：序列号 <code>#${state.hookTestResult.body.seq}</code> → 目标子站 <code>${esc(state.hookTestResult.body.site)}</code>（路由方式：${esc(state.hookTestResult.body.routeBy)}，单号 <code>${esc(state.hookTestResult.body.orderNumber)}</code>）。对应子站打开后 5 秒内自动建档、写入订单明细并打标。</div></div>`
+          ? (state.hookTestResult.body.skipped
+              ? `<div class="tech-test-banner"><div class="tech-test-line is-muted"><strong>未注册 WhatsApp 已忽略</strong>：序列号 <code>#${state.hookTestResult.body.seq}</code> · 目标子站 <code>${esc(state.hookTestResult.body.site)}</code> · 原因 <code>${esc(state.hookTestResult.body.reason || 'wa-not-registered')}</code>（未写入客户档案，仅记入下方日志）。</div></div>`
+              : `<div class="tech-test-banner is-ok"><div class="tech-test-line is-ok"><strong>模拟推送成功</strong>：序列号 <code>#${state.hookTestResult.body.seq}</code> → 目标子站 <code>${esc(state.hookTestResult.body.site)}</code>（路由方式：${esc(state.hookTestResult.body.routeBy)}，WA 检测：${esc(state.hookTestResult.body.waCheck || 'ok')}，单号 <code>${esc(state.hookTestResult.body.orderNumber)}</code>）。对应子站打开后 5 秒内自动建档、写入订单明细并打标。</div></div>`)
           : `<div class="tech-test-banner is-err"><div class="tech-test-line is-err"><strong>模拟推送失败</strong>（HTTP ${state.hookTestResult.status}）：${esc(state.hookTestResult.body?.error || '请求被拒绝')}</div></div>`)
       : '';
 
@@ -1257,7 +1268,7 @@
       <div class="ms-kpi-card">
         <span class="ms-kpi-label">累计接收独立站推送</span>
         <strong class="ms-kpi-val">${fmtNum(st.totalEvents)}</strong>
-        <span class="ms-kpi-sub">弃单 ${fmtNum(st.abandonedCount)} · 下单/已付 ${fmtNum(st.orderCount)}</span>
+        <span class="ms-kpi-sub">弃单 ${fmtNum(st.abandonedCount)} · 下单 ${fmtNum(st.orderCount)} · 未注册忽略 ${fmtNum(st.ignoredCount)}</span>
       </div>
       <div class="ms-kpi-card${st.pendingEvents > 0 ? ' is-warn' : ''}">
         <span class="ms-kpi-label">待子站同步队列</span>
@@ -1336,8 +1347,12 @@
               <input class="fid-input" type="text" name="testStore" value="demo-shop.com">
             </label>
           </div>
+          <label class="tech-check-inline">
+            <input type="checkbox" name="testSkipWaCheck">
+            <span>仅本次模拟跳过 WhatsApp 注册核验（不勾选则按生产真实逻辑自动过滤未注册 WA 号码）</span>
+          </label>
           <div class="tech-params-foot">
-            <span class="fid-master-quiet">仅建档/合并客户 + 写订单/弃单明细 + 自动打标（不自动建待办）</span>
+            <span class="fid-master-quiet">未注册 WA 的新客自动忽略，已注册则建档写明细并打标</span>
             <button type="submit" class="fid-btn blue" ${state.hooksBusy ? 'disabled' : ''}>${icon('Zap')}${state.hooksBusy ? '推送中…' : '发送模拟推送'}</button>
           </div>
           ${testBanner}
@@ -1351,8 +1366,9 @@
         </div>
         <pre class="tech-code-pre" id="tech-hook-curl-code">${esc(curlExample)}</pre>
         <div class="tech-hook-notes">
-          <strong>路由优先级：</strong>① Token 固定绑定子站（若同时传 <code>waPhone</code> 会精准落到该子站对应接待号）→ ② 请求中传 <code>waPhone</code>（自动匹配已绑定的员工 WhatsApp 号）→ ③ 请求中传 <code>site</code> → ④ 老客户手机号自动归属原销售。
-          <br><strong>幂等去重：</strong>相同 <code>eventId</code> 或相同「子站+事件+单号+手机号」重推自动返回 <code>200 duplicate:true</code>，绝不重复建单。
+          <strong>路由优先级：</strong>① Token 固定绑定子站（推荐，与 WA 封号换号彻底解耦）→ ② <code>waPhone</code> → ③ <code>site</code> → ④ 老客手机号归属。
+          <br><strong>自动过滤未注册 WA：</strong>新客手机号通过目标子站 OpenWA 实时核验；未注册 WhatsApp 时直接返回 <code>200 skipped:true (wa-not-registered)</code>，仅留脱敏日志，不污染客户列表。
+          <br><strong>幂等去重：</strong>相同 <code>eventId</code> 或相同「子站+事件+单号+手机号」重推自动返回 <code>200 duplicate:true</code>。
         </div>
       </section>
     </div>

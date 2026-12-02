@@ -8920,6 +8920,7 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
         initials: ev.customer.name ? initial(finalName) : digits.slice(-2),
         color: isAbandoned ? 'gold' : 'jade',
         phone: ev.customer.phone,
+        ...(ev.customer.waChat ? { waChat: ev.customer.waChat } : {}),
         ...(ev.customer.email ? { email: ev.customer.email } : {}),
         country: ev.customer.country || acc?.country || '',
         city: ev.customer.city || '',
@@ -9066,38 +9067,64 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
       let appliedCount = 0;
       let lastApplied = null;
       let maxSeq = after;
+      const ignoredSeqs = [];
+      const onlineAcc = myAccounts().find(a => a.state === 'online') || null;
       for (const ev of body.events) {
         if (Number(ev.seq) > maxSeq) maxSeq = Number(ev.seq);
+        const digits = ev?.customer?.phoneDigits || '';
+        const existsLocally = digits && data.customers.some(x => fidPhoneDigits(x.phone) === digits);
+        if (!existsLocally && ev.waCheck === 'unchecked' && onlineAcc && digits) {
+          try {
+            const chkRes = await fetch('/api/wa/check-number', {
+              method: 'POST',
+              credentials: 'same-origin',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ account: onlineAcc.id, number: digits }),
+            });
+            if (chkRes.ok) {
+              const chk = await chkRes.json().catch(() => null);
+              if (chk?.ok && chk.exists === false) {
+                ignoredSeqs.push(Number(ev.seq));
+                continue;
+              }
+              if (chk?.ok && chk.exists === true && chk.whatsappId) {
+                ev.customer.waChat = chk.whatsappId;
+              }
+            }
+          } catch {}
+        }
         const applied = lcApplyStoreEvent(ev);
         if (applied) { appliedCount += 1; lastApplied = applied; }
       }
-      if (maxSeq > after || appliedCount > 0) {
+      if (maxSeq > after || appliedCount > 0 || ignoredSeqs.length > 0) {
         data.storeCursor = Math.max(maxSeq, Number(body.last) || maxSeq);
         persist();
-        if (ui.view === 'inbox' && typeof openwaRefresh === 'function') openwaRefresh();
-        else render();
-        if ($('#dialog')?.open && $('#dialog .lc-dossier') && lastApplied?.customer?.id === ui.customer) {
-          lcRefreshOpenDossier(ui.customer);
+        if (appliedCount > 0) {
+          if (ui.view === 'inbox' && typeof openwaRefresh === 'function') openwaRefresh();
+          else render();
+          if ($('#dialog')?.open && $('#dialog .lc-dossier') && lastApplied?.customer?.id === ui.customer) {
+            lcRefreshOpenDossier(ui.customer);
+          }
+          if (lastApplied) {
+            const notice = appliedCount === 1
+              ? `${lastApplied.label}：${lastApplied.customer.name}`
+              : `收到 ${appliedCount} 条独立站推送（最新：${lastApplied.customer.name}）`;
+            toast(notice);
+            window.WA_NOTIFY?.notify?.({
+              title: lastApplied.label,
+              body: `${lastApplied.customer.name} · ${lastApplied.detail}`,
+              tag: `store-${maxSeq}`,
+            });
+          }
         }
-        if (appliedCount > 0 && lastApplied) {
-          const notice = appliedCount === 1
-            ? `${lastApplied.label}：${lastApplied.customer.name}`
-            : `收到 ${appliedCount} 条独立站推送（最新：${lastApplied.customer.name}）`;
-          toast(notice);
-          window.WA_NOTIFY?.notify?.({
-            title: lastApplied.label,
-            body: `${lastApplied.customer.name} · ${lastApplied.detail}`,
-            tag: `store-${maxSeq}`,
-          });
-        }
-        // Wait for local document save to finish before acking server applied_at
+        // Wait for local document save to finish before acking server applied_at / ignored_unregistered
         Promise.resolve(window.WA_SITE.idle?.()).then(() => {
           if (window.WA_SITE.halted?.()) return;
           fetch('/api/site/store-events/ack', {
             method: 'POST',
             credentials: 'same-origin',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ seq: data.storeCursor }),
+            body: JSON.stringify({ seq: data.storeCursor, ...(ignoredSeqs.length ? { ignoredSeqs } : {}) }),
           }).catch(() => {});
         });
       }

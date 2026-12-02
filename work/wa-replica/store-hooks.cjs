@@ -12,6 +12,9 @@ const RATE_WINDOW_MS = 60 * 1000;
 const RATE_LIMIT_PER_MIN = 120;
 const MAX_ITEMS = 50;
 const MAX_TAGS = 12;
+const WA_CHECK_CACHE_MS = 10 * 60 * 1000;
+const WA_CHECK_CACHE_MAX = 2000;
+const WA_CHAT_RE = /^[0-9]{5,20}@(c\.us|lid)$/;
 
 const EVENT_ALIASES = {
   abandoned_checkout: 'abandoned_checkout',
@@ -122,7 +125,7 @@ function cleanItems(raw) {
   return out;
 }
 
-function create({ dir, auth, now = () => Date.now() }) {
+function create({ dir, auth, now = () => Date.now(), checkWaNumber = null }) {
   const file = path.join(dir, 'store-events.db');
   const db = new DatabaseSync(file);
   db.exec(`
@@ -160,13 +163,103 @@ function create({ dir, auth, now = () => Date.now() }) {
       store_name TEXT NOT NULL DEFAULT '',
       payload_json TEXT NOT NULL,
       received_at TEXT NOT NULL,
-      applied_at TEXT
+      applied_at TEXT,
+      status TEXT NOT NULL DEFAULT 'queued',
+      wa_check TEXT NOT NULL DEFAULT 'unchecked'
     );
     CREATE INDEX IF NOT EXISTS idx_store_events_site_seq ON store_events(site_id, seq);
     CREATE INDEX IF NOT EXISTS idx_store_events_received ON store_events(received_at DESC);
   `);
+  const cols = new Set(db.prepare('PRAGMA table_info(store_events)').all().map(c => c.name));
+  if (!cols.has('status')) db.exec("ALTER TABLE store_events ADD COLUMN status TEXT NOT NULL DEFAULT 'queued'");
+  if (!cols.has('wa_check')) db.exec("ALTER TABLE store_events ADD COLUMN wa_check TEXT NOT NULL DEFAULT 'unchecked'");
 
   const rateBuckets = new Map();
+  const waCheckCache = new Map(); // `${siteId}:${digits}` -> { at, state, whatsappId }
+
+  function readOpenwaEnv(siteId) {
+    const envPath = path.join(dir, `openwa-${siteId}.env`);
+    try {
+      const txt = fs.readFileSync(envPath, 'utf8');
+      const vals = {};
+      for (const raw of txt.split(/\r?\n/)) {
+        const line = raw.trim();
+        if (!line || line.startsWith('#')) continue;
+        const at = line.indexOf('=');
+        if (at > 0) vals[line.slice(0, at).trim()] = line.slice(at + 1).trim();
+      }
+      if (!vals.OPENWA_BASE_URL || !vals.OPENWA_API_KEY) return null;
+      return { baseUrl: vals.OPENWA_BASE_URL.replace(/\/+$/, ''), apiKey: vals.OPENWA_API_KEY };
+    } catch {
+      return null;
+    }
+  }
+
+  function siteWaSessions(siteId, preferredAccountId = '') {
+    const waDbPath = path.join(dir, `wa-${siteId}.db`);
+    if (!fs.existsSync(waDbPath)) return [];
+    let wdb = null;
+    try {
+      wdb = new DatabaseSync(waDbPath, { readOnly: true });
+      wdb.exec('PRAGMA busy_timeout = 3000');
+      const rows = wdb.prepare('SELECT id, session FROM account').all();
+      const ordered = rows.filter(r => r && r.session);
+      if (preferredAccountId) {
+        ordered.sort((a, b) => (a.id === preferredAccountId ? -1 : b.id === preferredAccountId ? 1 : 0));
+      }
+      return ordered;
+    } catch {
+      return [];
+    } finally {
+      try { wdb?.close(); } catch {}
+    }
+  }
+
+  async function probeWaRegistration(siteId, accountId, phoneDigits) {
+    const t = now();
+    const cacheKey = `${siteId}:${phoneDigits}`;
+    const hit = waCheckCache.get(cacheKey);
+    if (hit && t - hit.at < WA_CHECK_CACHE_MS) {
+      return { state: hit.state, whatsappId: hit.whatsappId };
+    }
+    let result = { state: 'unchecked', whatsappId: '' };
+    if (typeof checkWaNumber === 'function') {
+      try {
+        const ans = await checkWaNumber({ siteId, accountId, phoneDigits });
+        if (ans && typeof ans.exists === 'boolean') {
+          const wid = ans.exists && typeof ans.whatsappId === 'string' && WA_CHAT_RE.test(ans.whatsappId) ? ans.whatsappId : '';
+          result = { state: ans.exists ? 'registered' : 'unregistered', whatsappId: wid };
+        }
+      } catch {}
+    } else {
+      const cfg = readOpenwaEnv(siteId);
+      const sessions = cfg ? siteWaSessions(siteId, accountId) : [];
+      for (const s of sessions) {
+        try {
+          const res = await fetch(`${cfg.baseUrl}/api/sessions/${encodeURIComponent(s.session)}/contacts/check/${encodeURIComponent(phoneDigits)}`, {
+            method: 'GET',
+            headers: { 'X-API-Key': cfg.apiKey },
+            signal: AbortSignal.timeout(5000),
+          });
+          if (res.status !== 200) continue;
+          const body = await res.json().catch(() => null);
+          if (body && typeof body.exists === 'boolean') {
+            const wid = body.exists && typeof body.whatsappId === 'string' && WA_CHAT_RE.test(body.whatsappId) ? body.whatsappId : '';
+            result = { state: body.exists ? 'registered' : 'unregistered', whatsappId: wid };
+            break;
+          }
+        } catch {}
+      }
+    }
+    if (result.state === 'registered' || result.state === 'unregistered') {
+      if (waCheckCache.size >= WA_CHECK_CACHE_MAX) {
+        const oldest = waCheckCache.keys().next().value;
+        if (oldest !== undefined) waCheckCache.delete(oldest);
+      }
+      waCheckCache.set(cacheKey, { at: t, ...result });
+    }
+    return result;
+  }
   function checkRate(tokenId) {
     const t = now();
     let list = rateBuckets.get(tokenId);
@@ -399,8 +492,8 @@ function create({ dir, auth, now = () => Date.now() }) {
     };
   }
 
-  function resolveRoute(norm, tokenRow = null) {
-    const sites = activeAgentSites();
+  function resolveRoute(norm, tokenRow = null, preloadedSites = null) {
+    const sites = preloadedSites || activeAgentSites();
     const matchAccInSite = (siteEntry, digits) => {
       if (!siteEntry || !digits) return '';
       const exact = siteEntry.accounts.find(a => a.digits && a.digits === digits);
@@ -414,13 +507,13 @@ function create({ dir, auth, now = () => Date.now() }) {
       if (!entry) throw problem('site-disabled', 422);
       const wantedWa = norm.waPhoneDigits || normalizeDigits(tokenRow.bound_wa_phone || '');
       const accountId = matchAccInSite(entry, wantedWa) || entry.accounts[0]?.id || '';
-      return { siteId: boundId, accountId, routeBy: 'token' };
+      return { siteId: boundId, accountId, routeBy: 'token', existingCustomer: entry.customerPhones.has(norm.customer.phoneDigits) };
     }
 
     if (norm.waPhoneDigits) {
       for (const entry of sites.values()) {
         const accId = matchAccInSite(entry, norm.waPhoneDigits);
-        if (accId) return { siteId: entry.siteId, accountId: accId, routeBy: 'wa-phone' };
+        if (accId) return { siteId: entry.siteId, accountId: accId, routeBy: 'wa-phone', existingCustomer: entry.customerPhones.has(norm.customer.phoneDigits) };
       }
       throw problem('wa-phone-not-found', 422);
     }
@@ -428,23 +521,62 @@ function create({ dir, auth, now = () => Date.now() }) {
     if (norm.explicitSite) {
       const entry = sites.get(norm.explicitSite);
       if (!entry) throw problem('unknown-site', 422);
-      return { siteId: entry.siteId, accountId: entry.accounts[0]?.id || '', routeBy: 'site' };
+      return { siteId: entry.siteId, accountId: entry.accounts[0]?.id || '', routeBy: 'site', existingCustomer: entry.customerPhones.has(norm.customer.phoneDigits) };
     }
 
     const matchedSites = [...sites.values()].filter(entry => entry.customerPhones.has(norm.customer.phoneDigits));
     if (matchedSites.length === 1) {
       const entry = matchedSites[0];
-      return { siteId: entry.siteId, accountId: entry.accounts[0]?.id || '', routeBy: 'existing-customer' };
+      return { siteId: entry.siteId, accountId: entry.accounts[0]?.id || '', routeBy: 'existing-customer', existingCustomer: true };
     }
     throw problem('route-unresolved', 422);
   }
 
-  function ingest(rawBody, tokenRow = null, { routeOverride = null } = {}) {
+  async function ingest(rawBody, tokenRow = null, { routeOverride = null, skipWaCheck = false } = {}) {
     const norm = normalizePayload(rawBody, tokenRow);
-    const route = routeOverride || resolveRoute(norm, tokenRow);
+    const sites = activeAgentSites();
+    const route = routeOverride || resolveRoute(norm, tokenRow, sites);
     const dedupKey = norm.eventId
       ? `eid:${route.siteId}:${norm.eventId}`
       : (norm.order.explicitId ? `ord:${route.siteId}:${norm.event}:${norm.order.number}:${norm.customer.phoneDigits}` : null);
+
+    // Fast duplicate check before hitting OpenWA
+    if (dedupKey) {
+      const prior = db.prepare('SELECT seq, site_id, account_id, route_by, event_type, order_number, received_at, status, wa_check FROM store_events WHERE dedup_key = ?').get(dedupKey);
+      if (prior) {
+        const wasIgnored = prior.status === 'ignored_unregistered';
+        return {
+          ok: true,
+          duplicate: true,
+          skipped: wasIgnored,
+          ...(wasIgnored ? { reason: 'wa-not-registered' } : {}),
+          waCheck: prior.wa_check || 'unchecked',
+          seq: prior.seq,
+          event: prior.event_type,
+          site: prior.site_id,
+          accountId: prior.account_id,
+          routeBy: prior.route_by,
+          customerPhone: norm.customer.phone,
+          orderNumber: prior.order_number,
+          receivedAt: prior.received_at,
+        };
+      }
+    }
+
+    // Check WhatsApp registration for brand-new phones (existing customers bypass OpenWA probe)
+    let waCheck = 'unchecked', verifiedWaChat = '';
+    if (skipWaCheck) {
+      waCheck = 'skipped';
+    } else if (route.existingCustomer) {
+      waCheck = 'existing';
+    } else {
+      const probe = await probeWaRegistration(route.siteId, route.accountId, norm.customer.phoneDigits);
+      waCheck = probe.state;
+      verifiedWaChat = probe.whatsappId || '';
+    }
+
+    const ignored = waCheck === 'unregistered';
+    const status = ignored ? 'ignored_unregistered' : 'queued';
     const receivedAt = new Date(now()).toISOString();
     const payload = {
       event: norm.event,
@@ -455,8 +587,12 @@ function create({ dir, auth, now = () => Date.now() }) {
       receivedAt,
       accountId: route.accountId,
       routeBy: route.routeBy,
+      waCheck,
       tags: norm.tags,
-      customer: norm.customer,
+      customer: {
+        ...norm.customer,
+        ...(verifiedWaChat ? { waChat: verifiedWaChat } : {}),
+      },
       order: {
         number: norm.order.number,
         checkoutId: norm.order.checkoutId,
@@ -473,12 +609,16 @@ function create({ dir, auth, now = () => Date.now() }) {
     db.exec('BEGIN IMMEDIATE');
     try {
       if (dedupKey) {
-        const dup = db.prepare('SELECT seq, site_id, account_id, route_by, event_type, order_number, received_at FROM store_events WHERE dedup_key = ?').get(dedupKey);
+        const dup = db.prepare('SELECT seq, site_id, account_id, route_by, event_type, order_number, received_at, status, wa_check FROM store_events WHERE dedup_key = ?').get(dedupKey);
         if (dup) {
           db.exec('COMMIT');
+          const wasIgnored = dup.status === 'ignored_unregistered';
           return {
             ok: true,
             duplicate: true,
+            skipped: wasIgnored,
+            ...(wasIgnored ? { reason: 'wa-not-registered' } : {}),
+            waCheck: dup.wa_check || 'unchecked',
             seq: dup.seq,
             event: dup.event_type,
             site: dup.site_id,
@@ -491,12 +631,12 @@ function create({ dir, auth, now = () => Date.now() }) {
         }
       }
       const inserted = db.prepare(`INSERT INTO store_events
-        (site_id, account_id, token_id, token_name, route_by, event_type, dedup_key, phone_digits, phone_mask, order_number, amount, currency, item_count, store_name, payload_json, received_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(
+        (site_id, account_id, token_id, token_name, route_by, event_type, dedup_key, phone_digits, phone_mask, order_number, amount, currency, item_count, store_name, payload_json, received_at, applied_at, status, wa_check)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(
         route.siteId, route.accountId || '', tokenRow?.id || '', tokenRow?.name || (routeOverride ? '控制台模拟测试' : ''),
         route.routeBy, norm.event, dedupKey, norm.customer.phoneDigits, phoneMask,
         norm.order.number, norm.order.amount, norm.order.currency, norm.order.items.length, norm.store,
-        JSON.stringify(payload), receivedAt
+        JSON.stringify(payload), receivedAt, ignored ? receivedAt : null, status, waCheck
       );
       if (tokenRow?.id) {
         db.prepare('UPDATE store_tokens SET use_count = use_count + 1, last_used_at = ? WHERE id = ?').run(receivedAt, tokenRow.id);
@@ -505,6 +645,11 @@ function create({ dir, auth, now = () => Date.now() }) {
       return {
         ok: true,
         duplicate: false,
+        skipped: ignored,
+        ...(ignored ? { reason: 'wa-not-registered' } : {}),
+        waRegistered: waCheck === 'registered' || waCheck === 'existing' ? true : ignored ? false : null,
+        waCheck,
+        ...(verifiedWaChat ? { waChat: verifiedWaChat } : {}),
         seq: Number(inserted.lastInsertRowid),
         event: norm.event,
         site: route.siteId,
@@ -523,7 +668,7 @@ function create({ dir, auth, now = () => Date.now() }) {
   function pollForSite(siteId, afterSeq = 0, limit = 100) {
     const after = Math.max(0, Math.floor(Number(afterSeq) || 0));
     const lim = Math.max(1, Math.min(200, Math.floor(Number(limit) || 100)));
-    const rows = db.prepare('SELECT seq, payload_json FROM store_events WHERE site_id = ? AND seq > ? ORDER BY seq ASC LIMIT ?').all(siteId, after, lim);
+    const rows = db.prepare("SELECT seq, payload_json FROM store_events WHERE site_id = ? AND seq > ? AND status = 'queued' ORDER BY seq ASC LIMIT ?").all(siteId, after, lim);
     const maxRow = db.prepare('SELECT COALESCE(MAX(seq), 0) AS last FROM store_events WHERE site_id = ?').get(siteId);
     const events = [];
     for (const r of rows) {
@@ -532,16 +677,36 @@ function create({ dir, auth, now = () => Date.now() }) {
     return { events, last: Math.max(after, Number(maxRow?.last) || 0) };
   }
 
-  function ackForSite(siteId, upToSeq) {
+  function ackForSite(siteId, upToSeq, ignoredSeqs = []) {
     const seq = Math.max(0, Math.floor(Number(upToSeq) || 0));
-    if (!seq) return { ok: true, updated: 0 };
-    const info = db.prepare('UPDATE store_events SET applied_at = ? WHERE site_id = ? AND seq <= ? AND applied_at IS NULL').run(new Date(now()).toISOString(), siteId, seq);
-    return { ok: true, updated: Number(info.changes) || 0 };
+    const ts = new Date(now()).toISOString();
+    const ignored = Array.isArray(ignoredSeqs)
+      ? [...new Set(ignoredSeqs.map(n => Math.floor(Number(n) || 0)).filter(n => n > 0))].slice(0, 200)
+      : [];
+    let updated = 0;
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      if (ignored.length) {
+        const stmt = db.prepare("UPDATE store_events SET status = 'ignored_unregistered', wa_check = 'unregistered', applied_at = COALESCE(applied_at, ?) WHERE site_id = ? AND seq = ?");
+        for (const iseq of ignored) {
+          updated += Number(stmt.run(ts, siteId, iseq).changes) || 0;
+        }
+      }
+      if (seq > 0) {
+        const info = db.prepare("UPDATE store_events SET status = 'applied', applied_at = ? WHERE site_id = ? AND seq <= ? AND status = 'queued'").run(ts, siteId, seq);
+        updated += Number(info.changes) || 0;
+      }
+      db.exec('COMMIT');
+    } catch (err) {
+      db.exec('ROLLBACK');
+      throw err;
+    }
+    return { ok: true, updated };
   }
 
   function recentLogs(limit = 50) {
     const lim = Math.max(1, Math.min(200, Math.floor(Number(limit) || 50)));
-    return db.prepare('SELECT seq, site_id, account_id, token_name, route_by, event_type, phone_mask, order_number, amount, currency, item_count, store_name, received_at, applied_at FROM store_events ORDER BY seq DESC LIMIT ?').all(lim).map(r => ({
+    return db.prepare('SELECT seq, site_id, account_id, token_name, route_by, event_type, phone_mask, order_number, amount, currency, item_count, store_name, received_at, applied_at, status, wa_check FROM store_events ORDER BY seq DESC LIMIT ?').all(lim).map(r => ({
       seq: r.seq,
       siteId: r.site_id,
       accountId: r.account_id || '',
@@ -556,21 +721,25 @@ function create({ dir, auth, now = () => Date.now() }) {
       store: r.store_name || '',
       receivedAt: r.received_at,
       appliedAt: r.applied_at || '',
+      status: r.status || (r.applied_at ? 'applied' : 'queued'),
+      waCheck: r.wa_check || 'unchecked',
     }));
   }
 
   function stats() {
     const t = db.prepare('SELECT COUNT(*) AS total, SUM(CASE WHEN enabled = 1 THEN 1 ELSE 0 END) AS active FROM store_tokens').get();
     const e = db.prepare(`SELECT COUNT(*) AS total,
-      SUM(CASE WHEN applied_at IS NULL THEN 1 ELSE 0 END) AS pending,
-      SUM(CASE WHEN event_type = 'abandoned_checkout' THEN 1 ELSE 0 END) AS abandoned,
-      SUM(CASE WHEN event_type IN ('order_created', 'order_paid') THEN 1 ELSE 0 END) AS orders
+      SUM(CASE WHEN status = 'queued' THEN 1 ELSE 0 END) AS pending,
+      SUM(CASE WHEN status = 'ignored_unregistered' THEN 1 ELSE 0 END) AS ignored,
+      SUM(CASE WHEN event_type = 'abandoned_checkout' AND status != 'ignored_unregistered' THEN 1 ELSE 0 END) AS abandoned,
+      SUM(CASE WHEN event_type IN ('order_created', 'order_paid') AND status != 'ignored_unregistered' THEN 1 ELSE 0 END) AS orders
       FROM store_events`).get();
     return {
       totalTokens: Number(t?.total) || 0,
       activeTokens: Number(t?.active) || 0,
       totalEvents: Number(e?.total) || 0,
       pendingEvents: Number(e?.pending) || 0,
+      ignoredCount: Number(e?.ignored) || 0,
       abandonedCount: Number(e?.abandoned) || 0,
       orderCount: Number(e?.orders) || 0,
     };
