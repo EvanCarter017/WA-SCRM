@@ -1416,6 +1416,7 @@
       if (act === 'tab') {
         state.tab = id || 'ai';
         state.navMobileOpen = false;
+        window.WA_ROUTER?.push(window.WA_ROUTER.build('tech.tab', { tab: state.tab }), { silent: true });
         render();
         if (state.tab === 'ops' && !state.openwaMonitor) loadOpenwaMonitor(false);
         if (state.tab === 'jumps') loadStoreJumps({ silent: Boolean(state.jumpsData) });
@@ -1428,16 +1429,24 @@
       if (act === 'close') { closeDialog(); return; }
       if (act === 'leave') {
         await req('/api/auth/logout', { method: 'POST', body: {} });
+        window.WA_ROUTER?.replace(state.apiPrefix === '/tech' ? '/tech' : '/login', { silent: true });
         location.reload();
         return;
       }
       if (act === 'backMaster' && typeof state.onBack === 'function') {
         stop();
-        state.onBack();
+        state.onBack({ fromRoute: false });
         return;
       }
       if (act === 'openwaCheck') { loadOpenwaMonitor(true); return; }
-      if (act === 'openwaGotoOps') { closeOpenwaPop(); state.tab = 'ops'; render(); return; }
+      if (act === 'openwaGotoOps') {
+        closeOpenwaPop();
+        state.tab = 'ops';
+        window.WA_ROUTER?.push('/tech/ops', { silent: true });
+        render();
+        if (!state.openwaMonitor) loadOpenwaMonitor(false);
+        return;
+      }
       if (act === 'openwaCopyPrompt') {
         const text = state.openwaMonitor?.aiPrompt || state.openwaMonitor?.stale?.aiPrompt || '';
         if (!text) return say('当前已是最新版本，无需重做补丁。');
@@ -1641,6 +1650,21 @@
         if (ok) closeDialog();
       }
     });
+    window.WA_ROUTER?.subscribe(route => {
+      if (!state.active || !route) return;
+      if (route.scope === 'master' && typeof state.onBack === 'function') {
+        stop();
+        state.onBack({ fromRoute: true });
+        return;
+      }
+      if (route.scope !== 'tech') return;
+      if ($('#dialog')?.open) closeDialog();
+      state.tab = route.params.tab || 'ai';
+      state.navMobileOpen = false;
+      render();
+      if (state.tab === 'ops' && !state.openwaMonitor) loadOpenwaMonitor(false);
+      if (state.tab === 'jumps') loadStoreJumps({ silent: Boolean(state.jumpsData) });
+    });
   }
 
   function stop() {
@@ -1656,7 +1680,9 @@
     state.onBack = onBack;
     state.apiPrefix = apiPrefix || '';
     state.active = true;
-    state.tab = 'ai';
+    const initRoute = window.WA_ROUTER?.current();
+    state.tab = initRoute?.scope === 'tech' && initRoute.params?.tab ? initRoute.params.tab : 'ai';
+    window.WA_ROUTER?.replace(window.WA_ROUTER.build('tech.tab', { tab: state.tab }), { silent: true });
     state.dirty = false;
     state.draft = null;
     state.providerDirty = false;
@@ -1673,6 +1699,7 @@
     root.hidden = false;
     loadOverview();
     loadOpenwaMonitor(false);
+    if (state.tab === 'jumps') loadStoreJumps();
     state.timer = setInterval(() => {
       if (state.active && !document.hidden && !$('#dialog')?.open && !state.dirty && !state.providerDirty) {
         loadOverview({ silent: true });

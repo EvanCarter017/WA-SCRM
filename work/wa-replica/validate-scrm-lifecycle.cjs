@@ -277,9 +277,10 @@ for (const required of ['window.WA_START = () => {', 'let data=window.WA_SITE.da
   assert(appJs.includes(required), `app.js is missing ${required}`);
 }
 assert(!/clone\(window\.WA_DEMO\)|case 'resetDemo'|case 'confirmReset'|subsiteEnterDemo/.test(appJs), 'the app must not start from, or reset to, sample data');
-for (const required of ['id="site-sign-in"', 'id="site-password"', '<script src="boot.js"></script>']) {
+for (const required of ['id="site-sign-in"', 'id="site-password"', '<script src="/router.js"></script>', '<script src="/boot.js"></script>']) {
   assert(indexHtml.includes(required), `index.html is missing ${required}`);
 }
+assert.equal(read(path.join(out, 'router.js')), read(path.join(__dirname, 'fidelity-router.js')), 'router.js must be the built copy of fidelity-router.js');
 assert(!indexHtml.includes('demo-data.js') && !indexHtml.includes('进入演示工作台') && !fs.existsSync(path.join(out, 'demo-data.js')), 'the page must not ship the fictional data set');
 assert.equal(read(path.join(out, 'boot.js')), bootSource, 'boot.js must be the built copy of fidelity-boot.js');
 for (const required of ["request('/api/data', { method: 'PUT'", 'window.WA_START();', 'const SAVE_PART = 256 * 1024;', 'const SAVE_KEEPALIVE_MAX = 60 * 1024;', 'if (size && size + bytes > limit) {', "const order = key => (key === 'waCursor' ? 2 : key.includes('/') ? 1 : 0);", 'answer.status === 413']) {
@@ -379,7 +380,7 @@ const masterSource = read(path.join(__dirname, 'fidelity-master.js'));
 const techSource = read(path.join(__dirname, 'fidelity-tech.js'));
 assert.equal(read(path.join(out, 'master.js')), masterSource, 'master.js must be the built copy of fidelity-master.js');
 assert.equal(read(path.join(out, 'tech.js')), techSource, 'tech.js must be the built copy of fidelity-tech.js');
-assert(indexHtml.includes('<main id="master" class="fid-master" aria-label="主管视图" hidden></main>') && indexHtml.includes('<script src="app.js"></script><script src="master.js"></script><script src="tech.js"></script><script src="boot.js"></script>'), 'index.html must hold the supervisor/tech shell and load master.js and tech.js before boot.js');
+assert(indexHtml.includes('<main id="master" class="fid-master" aria-label="主管视图" hidden></main>') && indexHtml.includes('<script src="/router.js"></script><script src="/app.js"></script><script src="/master.js"></script><script src="/tech.js"></script><script src="/boot.js"></script>'), 'index.html must hold the supervisor/tech shell and load router.js, master.js and tech.js before boot.js');
 assert(bootSource.includes("if (user.role === 'tech') {") && bootSource.includes('return window.WA_TECH(user);'), 'fidelity-boot.js must hand tech ops over to the dedicated Tech Ops Console');
 assert(bootSource.includes("const TECH_ENDPOINT = location.pathname === '/tech'") && bootSource.includes("return window.WA_TECH(user, { apiPrefix: '/tech' });"), 'fidelity-boot.js must support isolated /tech endpoint');
 assert(siteSources['site-api.cjs'].includes("const TECH_COOKIE = 'scrm_tech_sid';") && siteSources['site-api.cjs'].includes('const TECH_SCOPED_ROUTES = new Set(['), 'site-api.cjs must isolate /tech/api/* with dedicated scrm_tech_sid cookie and route allowlist');
@@ -530,7 +531,7 @@ assert(appJs.includes("<div class=\"composer-tools\">'+aiLanguagePicker(c)+aiGua
 // server or runs what a file holds, and the button "报价" puts a price into the message box without sending.
 const priceReader = read(path.join(__dirname, 'fidelity-pricefile.js')), pricePage = read(path.join(__dirname, 'fidelity-pricelist.js'));
 assert.equal(read(path.join(out, 'pricefile.js')), priceReader, 'pricefile.js must be the built copy of fidelity-pricefile.js');
-assert(indexHtml.includes('<script src="icons.js"></script><script src="pricefile.js"></script><script src="app.js"></script>'), 'index.html must load pricefile.js before app.js');
+assert(indexHtml.includes('<script src="/icons.js"></script><script src="/pricefile.js"></script><script src="/router.js"></script><script src="/app.js"></script>'), 'index.html must load icons.js, pricefile.js, and router.js before app.js');
 for (const [name, source] of [['fidelity-pricefile.js', priceReader], ['fidelity-pricelist.js', pricePage]]) {
   assert(!/\b(?:fetch|XMLHttpRequest|WebSocket|eval|importScripts)\s*\(|new Function\b/.test(source), `${name} must not call a server or run text as code`);
 }

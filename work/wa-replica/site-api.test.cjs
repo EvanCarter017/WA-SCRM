@@ -835,9 +835,20 @@ test('the preview server: the page\'s files are kept by the browser and asked fo
     assert.equal(rootRes.headers.get('x-frame-options'), 'SAMEORIGIN');
     assert.equal(rootRes.headers.get('referrer-policy'), 'same-origin');
     assert.match(rootRes.headers.get('content-security-policy') || '', /default-src 'self'/);
-    for (const blocked of ['/README.md', '/design.html', '/interaction-validation.json']) {
+    for (const blocked of ['/README.md', '/design.html', '/interaction-validation.json', '/unknown-route', '/master/unknown', '/tech/unknown']) {
       assert.equal((await fetch(base + blocked)).status, 404, blocked + ' must return 404');
     }
+    // Modern History API SPA routes serve index.html with full security headers
+    for (const spaPath of ['/login', '/dashboard', '/inbox', '/inbox/c1', '/customers', '/customers/c1', '/followups', '/followups/closed', '/numbers', '/new-customer', '/master', '/master/overview', '/master/sites/alice', '/master/sites/alice/chat/c1', '/tech', '/tech/ops']) {
+      const r = await fetch(base + spaPath);
+      assert.equal(r.status, 200, `${spaPath} must serve SPA index.html`);
+      assert.match(r.headers.get('content-type') || '', /text\/html/, `${spaPath} must be text/html`);
+      assert.match(r.headers.get('content-security-policy') || '', /default-src 'self'/);
+      const html = await r.text();
+      assert(html.includes('<script src="/router.js"></script>'), `${spaPath} must include root-relative /router.js`);
+    }
+    const techSlash = await fetch(base + '/tech/', { redirect: 'manual' });
+    assert.deepEqual([techSlash.status, techSlash.headers.get('location')], [302, '/tech']);
   } finally {
     child.kill();
   }

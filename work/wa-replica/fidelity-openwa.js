@@ -576,11 +576,11 @@
   }
   function openwaConnBannerHTML(c) {
     if (openwaConn.offline || (openwaServer?.configured && !openwaServer.reachable)) {
-      return `<div class="openwa-conn-banner is-error" role="alert"><span>${icon('TriangleAlert')}与服务器的消息连接已中断，正在自动重连…</span><a class="fid-btn slim" href="#numbers" data-nav="numbers">前往号码管理</a></div>`;
+      return `<div class="openwa-conn-banner is-error" role="alert"><span>${icon('TriangleAlert')}与服务器的消息连接已中断，正在自动重连…</span><a class="fid-btn slim" href="/numbers" data-nav="numbers">前往号码管理</a></div>`;
     }
     if (!c) {
       const dropped = myAccounts().find(a => a.state === 'reconnect' || a.state === 'missing');
-      if (dropped) return `<div class="openwa-conn-banner is-warn" role="alert"><span>${icon('TriangleAlert')}号码「${esc(dropped.name)}」已断开连接，请及时重连以免漏消息。</span><a class="fid-btn slim" href="#numbers" data-nav="numbers">去扫码重连</a></div>`;
+      if (dropped) return `<div class="openwa-conn-banner is-warn" role="alert"><span>${icon('TriangleAlert')}号码「${esc(dropped.name)}」已断开连接，请及时重连以免漏消息。</span><a class="fid-btn slim" href="/numbers" data-nav="numbers">去扫码重连</a></div>`;
     }
     return '';
   }
@@ -648,7 +648,7 @@
       chat = chat.replace(`${esc(a.name)} 待连接`, '发送已暂停')
         .replace('当前草稿会保留，连接后可继续处理。','草稿和聊天记录已保留。');
       const label = a.state === 'pending' ? '扫码绑定' : '重新连接';
-      chat = chat.replace('>重新连接</button>', `>${label}</button><a class="fid-btn slim" href="#numbers" data-nav="numbers">前往号码管理</a>`);
+      chat = chat.replace('>重新连接</button>', `>${label}</button><a class="fid-btn slim" href="/numbers" data-nav="numbers">前往号码管理</a>`);
     }
     const connBanner = openwaConnBannerHTML(c);
     const pinBanner = openwaPinnedBannerHTML(c);
@@ -737,7 +737,7 @@
       <div class="wa-list-pop-sep"></div>
       <div class="wa-list-pop-actions">
         <button type="button" class="wa-list-pop-item is-action" role="menuitem" data-action="waOpenCreateTag">${icon('Plus')}<span>新建标签</span></button>
-        <a class="wa-list-pop-item is-action" role="menuitem" href="#tags" data-nav="tags">${icon('Settings2')}<span>管理全部标签</span></a>
+        <a class="wa-list-pop-item is-action" role="menuitem" href="/tags" data-nav="tags">${icon('Settings2')}<span>管理全部标签</span></a>
       </div>`;
     document.body.append(pop);
     paintIcons(pop);
@@ -797,7 +797,7 @@
         <button type="button" class="wa-list-pop-item is-action" role="menuitem" data-action="waOpenManageGroups">${icon('Plus')}<span>新建 / 管理分组</span></button>
         <button type="button" class="wa-list-pop-item is-action" role="menuitem" data-action="waOpenCreateTag">${icon('Tag')}<span>新建客户标签</span></button>
         ${scopedChats.length ? `<button type="button" class="wa-list-pop-item is-action" role="menuitem" data-action="waEnterSelect">${icon('CheckCircle2')}<span>多选批量分组 / 打标</span></button>` : ''}
-        <a class="wa-list-pop-item is-action" role="menuitem" href="#tags" data-nav="tags">${icon('Settings2')}<span>管理全部标签</span></a>
+        <a class="wa-list-pop-item is-action" role="menuitem" href="/tags" data-nav="tags">${icon('Settings2')}<span>管理全部标签</span></a>
       </div>`;
     document.body.append(pop);
     paintIcons(pop);
@@ -2877,7 +2877,8 @@
         fid.chatOpen = false;
         mobComposerTray = false;
         mobCrmOpen = false;
-        render();
+        if (window.WA_ROUTER) window.WA_ROUTER.back('/inbox');
+        else render();
       }
     }, { passive: true });
   }
@@ -4215,7 +4216,7 @@
       <button type="button" data-action="profileNote" data-id="${sid}">${icon('NotebookPen')}客户备注</button>
       <button type="button" data-action="fidArchiveOpen" data-id="${sid}">${icon('Archive')}移入聊天记录</button>
       <button type="button" data-action="openwaToggleBlock" data-id="${sid}">${icon('Ban')}${c.blocked ? '取消拉黑' : '拉黑联系人'}</button>
-      <a href="#numbers" data-nav="numbers">${icon('Smartphone')}号码管理</a>
+      <a href="/numbers" data-nav="numbers">${icon('Smartphone')}号码管理</a>
     </div></div>`);
   };
   function openwaFocusCustomer(customerId) {
@@ -4230,7 +4231,7 @@
       c.unread = 0;
       persist();
     }
-    navigate('inbox');
+    navigate('inbox', 'push', { customerId: c.id });
     openwaSyncBadges();
     requestAnimationFrame(openwaShowEnd);
   }
@@ -4263,6 +4264,8 @@
       ui.mobileChat = false;
       fid.chatOpen = false;
       fid.waTab = 'chat';
+      navigate('inbox', 'push', { listOnly: true });
+      return;
     }
     navigate(target);
   });

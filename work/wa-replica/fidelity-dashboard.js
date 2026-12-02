@@ -4,7 +4,7 @@
   let dashboardFollowFilter = 'all';
 
   function dashboardTabLink(tab) {
-    return tab === 'numbers' ? 'href="#numbers" data-nav="numbers"' : 'href="#inbox" data-nav="inbox" data-dashboard-tab="chat"';
+    return tab === 'numbers' ? 'href="/numbers" data-nav="numbers"' : 'href="/inbox" data-nav="inbox" data-dashboard-tab="chat"';
   }
 
   function dashboardMetric({label, glyph, value, detail, tone='', action, tab}) {

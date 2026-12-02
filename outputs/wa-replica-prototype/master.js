@@ -1366,7 +1366,7 @@
       <div class="fid-master-messages" id="master-messages" tabindex="0" aria-label="${esc(c.name)}的会话">${messages || '<p class="fid-master-note">还没有会话消息</p>'}</div>`;
   }
 
-  async function openSite(site, keep = '', filter = 'all', returnTab = '') {
+  async function openSite(site, keep = '', filter = 'all', returnTab = '', { fromRoute = false } = {}) {
     const seq = ++state.openSeq;
     const entry = state.sites.find(e => e.siteId === site || e.site === site);
     const directOnly = entry?.workspaceState === 'stopped';
@@ -1387,6 +1387,12 @@
       chat: Boolean(keep),
       failed: false,
     };
+    if (!fromRoute && window.WA_ROUTER) {
+      const target = keep
+        ? window.WA_ROUTER.build('master.chat', { siteId: site, customerId: keep })
+        : window.WA_ROUTER.build('master.site', { siteId: site }, filter && filter !== 'all' ? { filter } : null);
+      window.WA_ROUTER.push(target, { silent: true });
+    }
     render();
     let doc = directOnly
       ? await get('/api/auth/sites/data' + '?site=' + encodeURIComponent(site))
@@ -1618,6 +1624,7 @@
       state.open = null;
       state.navMobileOpen = false;
       state.tab = ['overview', 'directory', 'shared', 'materials', 'admin'].includes(id) ? id : 'overview';
+      window.WA_ROUTER?.push(window.WA_ROUTER.build('master.tab', { tab: state.tab }), { silent: true });
       render();
       if (state.tab === 'materials') reloadMaterials();
       if (state.tab === 'directory' && !state.directory.loaded) loadDirectory(false);
@@ -1632,6 +1639,7 @@
       state.open = null;
       state.tab = 'directory';
       Object.assign(state.directory, { filter: id || 'all', site: 'all', tier: 'all', page: 0 });
+      window.WA_ROUTER?.push('/master/directory', { silent: true });
       render();
       if (!state.directory.loaded) loadDirectory(false);
     },
@@ -1639,6 +1647,7 @@
       state.open = null;
       state.tab = 'directory';
       Object.assign(state.directory, { filter: 'all', site: siteId || 'all', tier: 'all', page: 0 });
+      window.WA_ROUTER?.push('/master/directory', { silent: true });
       render();
       if (!state.directory.loaded) loadDirectory(false);
     },
@@ -1660,17 +1669,29 @@
       const back = state.open?.returnTab || 'overview';
       state.open = null;
       state.tab = back;
-      load();
+      if (window.WA_ROUTER) window.WA_ROUTER.back(window.WA_ROUTER.build('master.tab', { tab: back }));
+      else load();
     },
     reload: () => {
-      if (state.open) return openSite(state.open.site, state.open.customer, state.open.filter, state.open.returnTab);
+      if (state.open) return openSite(state.open.site, state.open.customer, state.open.filter, state.open.returnTab, { fromRoute: true });
       if (state.tab === 'directory') return loadDirectory(false);
       if (state.tab === 'materials') return reloadMaterials();
       return load();
     },
-    customer: id => { Object.assign(state.open, { customer: id, msgQuery: '', chat: true }); showCustomer(); },
-    archive: id => { Object.assign(state.open, { archive: id, msgQuery: '', chat: true }); showCustomer(); },
-    people: () => { state.open.chat = false; showCustomer(); },
+    customer: id => {
+      Object.assign(state.open, { customer: id, msgQuery: '', chat: true });
+      if (window.WA_ROUTER && state.open?.site) {
+        window.WA_ROUTER.push(window.WA_ROUTER.build('master.chat', { siteId: state.open.site, customerId: id }), { silent: true });
+      }
+      render();
+    },
+    archive: id => { Object.assign(state.open, { archive: id, msgQuery: '', chat: true }); render(); },
+    people: () => {
+      if (!state.open) return;
+      state.open.chat = false;
+      if (window.WA_ROUTER) window.WA_ROUTER.back(window.WA_ROUTER.build('master.site', { siteId: state.open.site }));
+      else render();
+    },
     toggleDossier: () => { if (!state.open) return; state.open.dossierOpen = !state.open.dossierOpen; showCustomer(); },
     dossierTab: id => { if (!state.open) return; state.open.dossierTab = id === 'starred' ? 'starred' : 'profile'; showCustomer(); },
     jumpMsg: (id, el) => jumpToMessage(id || '', el?.dataset?.waId || ''),
@@ -1689,13 +1710,23 @@
     },
     leave: async () => {
       await post('/api/auth/logout', {});
+      window.WA_ROUTER?.replace('/login', { silent: true });
       location.reload();
     },
     openTech: () => {
       if (state.user?.role !== 'admin' || typeof window.WA_TECH !== 'function') return;
+      state.active = false;
       if (state.timer) { clearInterval(state.timer); state.timer = null; }
       if (state.poll) { clearInterval(state.poll); state.poll = null; }
-      window.WA_TECH(state.user, { onBack: () => window.WA_MASTER(state.user) });
+      window.WA_ROUTER?.push('/tech/ai', { silent: true });
+      window.WA_ROUTER?.setScope('tech');
+      window.WA_TECH(state.user, {
+        onBack: ({ fromRoute = false } = {}) => {
+          if (!fromRoute) window.WA_ROUTER?.push('/master/overview', { silent: true });
+          window.WA_ROUTER?.setScope('master');
+          window.WA_MASTER(state.user);
+        },
+      });
     },
     create: () => createForm(),
     handover: username => handoverForm(username),
@@ -1824,17 +1855,83 @@
     },
   };
 
+  let masterWired = false;
+  function masterApplyRoute(route) {
+    if (!route || !state.active) return;
+    if (route.scope === 'tech' && state.user?.role === 'admin' && typeof window.WA_TECH === 'function') {
+      state.active = false;
+      if (state.timer) { clearInterval(state.timer); state.timer = null; }
+      if (state.poll) { clearInterval(state.poll); state.poll = null; }
+      window.WA_ROUTER?.setScope('tech');
+      window.WA_TECH(state.user, {
+        onBack: ({ fromRoute = false } = {}) => {
+          if (!fromRoute) window.WA_ROUTER?.push('/master/overview', { silent: true });
+          window.WA_ROUTER?.setScope('master');
+          window.WA_MASTER(state.user);
+        },
+      });
+      return;
+    }
+    if (route.scope !== 'master') return;
+    if ($('#dialog')?.open) closeDialog();
+    const lb = document.querySelector('#wa-lightbox');
+    if (lb?.open) lb.close();
+    if (route.name === 'master.chat' && route.params.siteId) {
+      if (state.open?.site === route.params.siteId && state.open.data) {
+        Object.assign(state.open, { customer: route.params.customerId || state.open.customer, msgQuery: '', chat: true });
+        render();
+      } else {
+        openSite(route.params.siteId, route.params.customerId || '', 'all', state.tab || 'overview', { fromRoute: true });
+      }
+      return;
+    }
+    if (route.name === 'master.site' && route.params.siteId) {
+      if (state.open?.site === route.params.siteId && state.open.data) {
+        state.open.chat = false;
+        render();
+      } else {
+        openSite(route.params.siteId, '', route.query?.filter || 'all', state.tab || 'overview', { fromRoute: true });
+      }
+      return;
+    }
+    state.open = null;
+    state.navMobileOpen = false;
+    state.tab = ['overview', 'directory', 'shared', 'materials', 'admin'].includes(route.params.tab) ? route.params.tab : 'overview';
+    render();
+    if (state.tab === 'materials') reloadMaterials();
+    if (state.tab === 'directory' && !state.directory.loaded) loadDirectory(false);
+  }
+
   window.WA_MASTER = user => {
     const root = $('#master');
     state.user = user;
+    state.active = true;
     root.hidden = false;
+    root.setAttribute('aria-label', '主管视图');
+    const initRoute = window.WA_ROUTER?.current();
+    if (initRoute?.scope === 'master') {
+      if (initRoute.name === 'master.tab') {
+        state.open = null;
+        state.tab = ['overview', 'directory', 'shared', 'materials', 'admin'].includes(initRoute.params.tab) ? initRoute.params.tab : 'overview';
+      }
+      if (initRoute.canonical) window.WA_ROUTER?.replace(initRoute.canonical, { silent: true });
+    } else {
+      state.open = null;
+      state.tab = 'overview';
+      window.WA_ROUTER?.replace('/master/overview', { silent: true });
+    }
+    if (!masterWired) {
+    masterWired = true;
+    window.WA_ROUTER?.subscribe(route => masterApplyRoute(route));
     for (const place of [root, $('#dialog')]) {
       place.addEventListener('click', event => {
+        if (!state.active) return;
         const button = event.target.closest('[data-master]');
         if (button && actions[button.dataset.master]) actions[button.dataset.master](button.dataset.id, button);
       });
     }
     root.addEventListener('change', event => {
+      if (!state.active) return;
       if (event.target.id === 'master-price-file') {
         const file = event.target.files?.[0];
         event.target.value = '';
@@ -1859,6 +1956,7 @@
       }
     });
     $('#dialog').addEventListener('submit', async event => {
+      if (!state.active) return;
       event.preventDefault();
       const form = event.target;
       if (form.id === 'master-create') return createAccount(form);
@@ -1918,13 +2016,15 @@
       }
     });
     $('#dialog').addEventListener('change', event => {
+      if (!state.active) return;
       if (event.target.id === 'master-mat-zone-sel') {
         const gSel = $('#master-mat-group-sel');
         if (gSel) gSel.innerHTML = '<option value="">未分组</option>' + state.materials.groups.filter(g => g.zone === event.target.value).map(g => `<option value="${esc(g.id)}">${esc(g.name)}</option>`).join('');
       }
     });
-    $('#dialog').addEventListener('close', closeDialog);
+    $('#dialog').addEventListener('close', () => { if (state.active) closeDialog(); });
     root.addEventListener('input', event => {
+      if (!state.active) return;
       if (event.target.id === 'master-ov-search') {
         state.overviewQuery = event.target.value;
         render();
@@ -1978,10 +2078,19 @@
     }, true);
     root.addEventListener('load', event => { if (state.atEnd && event.target.tagName === 'IMG' && event.target.closest('#master-messages')) showEnd(); }, true);
     window.addEventListener('wa-tz-changed', () => {
-      if (!state.user) return;
+      if (!state.active || !state.user) return;
       render();
       load(true);
     });
-    return load();
+    }
+    return load().then(() => {
+      if (!state.active) return;
+      if (initRoute?.name === 'master.chat' && initRoute.params.siteId) {
+        return openSite(initRoute.params.siteId, initRoute.params.customerId || '', 'all', 'overview', { fromRoute: true });
+      }
+      if (initRoute?.name === 'master.site' && initRoute.params.siteId) {
+        return openSite(initRoute.params.siteId, '', initRoute.query?.filter || 'all', 'overview', { fromRoute: true });
+      }
+    });
   };
 })();

@@ -110,7 +110,7 @@
 
   viewIcon = id => ({dashboard:'LayoutDashboard',inbox:'MessageCircle',accounts:'Smartphone',customers:'ContactRound','chat-records':'MessagesSquare',tags:'Tags','tag-stats':'ChartColumn',followups:'ClipboardList',materials:'Images',team:'Network',members:'UsersRound'}[id]||'FileText');
   menuLink = function(id,label,child=false,mobile=false) {
-    return `<a class="nav-item ${ui.view===id?'active':''}" href="#${id}" data-nav="${id}" aria-label="${esc(label)}" title="${esc(label)}" ${ui.view===id?'aria-current="page"':''}>${icon(viewIcon(id))}<span class="nav-label">${esc(label)}</span></a>`;
+    return `<a class="nav-item ${ui.view===id?'active':''}" href="/${id}" data-nav="${id}" aria-label="${esc(label)}" title="${esc(label)}" ${ui.view===id?'aria-current="page"':''}>${icon(viewIcon(id))}<span class="nav-label">${esc(label)}</span></a>`;
   };
   menuHTML = function(mobile=false) {
     const navGroup=(title,glyph,action,opened,ids)=>`<button class="nav-group-button ${ids.includes(ui.view)?'group-active':''}" data-action="${action}" aria-expanded="${opened}">${icon(glyph)}<span class="nav-label">${title}</span>${icon(opened?'ChevronUp':'ChevronDown')}</button><div class="submenu" ${opened?'':'hidden'}>${ids.map(id=>menuLink(id,views[id],true)).join('')}</div>`;
@@ -283,7 +283,7 @@
   }
   function fidOpenTagPicker(title,formId,checked,{ids=[],submit}={}) {
     const choices=fidTagChoices(checked);
-    const manage=`<a class="fid-btn ${choices?'':'blue'}" href="#tags" data-nav="tags">${icon('Settings2')}管理标签</a>`;
+    const manage=`<a class="fid-btn ${choices?'':'blue'}" href="/tags" data-nav="tags">${icon('Settings2')}管理标签</a>`;
     if (!choices) {
       fidDialog(title,'<div class="modal-body"><p class="fid-empty">还没有标签</p></div>',fidButton('取消','close')+manage);
       return;
@@ -419,7 +419,7 @@
         <div id="form-error" class="form-error" role="alert"></div>
       </div>
       <div class="modal-footer wa-list-footer">
-        <a class="wa-list-manage-link" href="#tags" data-nav="tags">${icon('Settings2')}管理全部标签</a>
+        <a class="wa-list-manage-link" href="/tags" data-nav="tags">${icon('Settings2')}管理全部标签</a>
         <div class="wa-list-footer-actions">
           <button type="button" class="wa-list-cancel" data-action="close">取消</button>
           <button type="submit" class="wa-list-done">${records.length ? '完成' : '保存'}</button>

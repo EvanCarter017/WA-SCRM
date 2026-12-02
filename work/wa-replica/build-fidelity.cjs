@@ -68,16 +68,26 @@ swap('if(previous){module.decision=previous.decision;module.notes=previous.notes
       if(!revisedScope||previous.notes!==previousDefaultNotes[module.id])module.notes=previous.notes;
     }`);
 swap("const views={inbox:'聚合会话',accounts:'WhatsApp账号',customers:'客户列表',tags:'标签管理',followups:'跟进管理',team:'团队与权限',scope:'功能范围'};", `const views={dashboard:'首页',inbox:'会话管理',numbers:'号码管理',customers:'客户列表',followups:'跟进闭环','chat-records':'聊天记录',tags:'标签管理','tag-stats':'标签统计',materials:'素材管理',team:'组织架构',members:'账号管理',ai:'AI 能力',scope:'功能范围'};
-  const defaultTab=new URLSearchParams(location.search).get('tab'),defaultView=defaultTab==='numbers'?'numbers':defaultTab==='chat'?'inbox':'dashboard';`);
-swap("view:views[location.hash.slice(1)]?location.hash.slice(1):'inbox'", "view:Object.hasOwn(views,location.hash.slice(1))?location.hash.slice(1):defaultView");
+  const defaultTab=new URLSearchParams(location.search).get('tab'),defaultView=defaultTab==='numbers'?'numbers':defaultTab==='chat'?'inbox':'dashboard';
+  const initialRouteView=()=>{const r=window.WA_ROUTER?.current();if(r&&r.scope==='agent'&&r.view&&Object.hasOwn(views,r.view))return r.view;const h=location.hash.slice(1);return Object.hasOwn(views,h)?h:defaultView;};`);
+swap("view:views[location.hash.slice(1)]?location.hash.slice(1):'inbox'", "view:initialRouteView()");
 swap('  const ui={', "  const subsiteMember=window.WA_DEMO.members.find(m=>m.id==='lin');\n  const ui={");
 swap("persona:saved?.persona||'lin'", 'persona:subsiteMember.id');
 swap("if(!data.members.some(m=>m.id===ui.persona))ui.persona=data.members[0].id;", `if(!data.members.some(m=>m.id===ui.persona)){
     data.members.push(clone(subsiteMember));
   }`);
-swap("ui.view=views[view]?view:'inbox'", "ui.view=Object.hasOwn(views,view)?view:defaultView");
-swap("navigate(views[v]?v:'inbox','replace')", "if(subsiteSignedOut||v==='login')render();else if(v!=='view')navigate(v,'replace')");
-swap("if(views[v]&&v!==ui.view)navigate(v,'replace')", "if(subsiteSignedOut||v==='login')render();else if(Object.hasOwn(views,v)&&v!==ui.view)navigate(v,'replace')");
+swap("  function navigate(view,historyMode='push') {\n    ui.view=views[view]?view:'inbox';if(ui.view==='team'&&!manager())ui.view='inbox';ui.selected.clear();\n    if(location.hash!=='#'+ui.view)history[historyMode==='replace'?'replaceState':'pushState'](null,'','#'+ui.view);\n    render();\n  }", `  function navigate(view,historyMode='push',routeOpts={}) {
+    ui.view=Object.hasOwn(views,view)?view:defaultView;if(['team','members'].includes(ui.view)&&!manager())ui.view='inbox';ui.selected.clear();
+    if(ui.view==='inbox'){if(routeOpts.customerId){ui.customer=routeOpts.customerId;if(typeof fid!=='undefined'){fid.waTab='chat';fid.chatOpen=true;}ui.mobileChat=true;}else if(routeOpts.listOnly){if(typeof fid!=='undefined')fid.chatOpen=false;ui.mobileChat=false;}}
+    if(window.WA_ROUTER){const target=window.WA_ROUTER.pathForAgentView(ui.view,{customerId:routeOpts.customerId||(ui.view==='inbox'&&typeof fid!=='undefined'&&fid.chatOpen&&ui.mobileChat?ui.customer:''),tab:ui.view==='followups'?(routeOpts.tab||(typeof lcState!=='undefined'?lcState.followTab:'todo')):undefined,query:routeOpts.query});window.WA_ROUTER[historyMode==='replace'?'replace':'push'](target,{silent:true});}
+    render();
+  }`);
+swap("if(location.hash!=='#'+ui.view)history.replaceState(null,'','#'+ui.view);persist();", "persist();");
+swap("<a href=\"#'+id+'\" data-nav=\"'+id+'\"", "<a href=\"/'+id+'\" data-nav=\"'+id+'\"");
+swap("navigate(nav.dataset.nav);", "navigate(nav.dataset.nav,'push',nav.dataset.nav==='inbox'?{listOnly:true}:{});");
+swap("ui.mobileChat=true;c.unread=0;ui.profileTab='details';if($('#dialog').open)close();persist();navigate('inbox');break", "ui.mobileChat=true;c.unread=0;ui.profileTab='details';if($('#dialog').open)close();persist();navigate('inbox','push',{customerId:id});break");
+swap("case 'backList':ui.mobileChat=false;render();break;", "case 'backList':ui.mobileChat=false;if(typeof fid!=='undefined')fid.chatOpen=false;if(window.WA_ROUTER){window.WA_ROUTER.back('/inbox');}else render();break;");
+swap("  window.addEventListener('popstate',()=>{const v=location.hash.slice(1);navigate(views[v]?v:'inbox','replace')});\n  window.addEventListener('hashchange',()=>{const v=location.hash.slice(1);if(views[v]&&v!==ui.view)navigate(v,'replace')});", "");
 swap('角色权限与客户归属仍是可操作的评审方案。', '当前为聊手子站。客户归属规则仍待评审。');
 swap('切换主管视角查看团队</h2><p>聊手默认只查看自己负责的工作范围。<br>右上角可切换评审视角。', '团队管理在主站</h2><p>子站显示当前聊手的工作范围。');
 swap('当前聊手只能使用公共标签，请切换主管视角维护。', '当前聊手可以使用公共标签，由主管维护。');
@@ -477,7 +487,7 @@ const tokenCSS = read(base,'tokens.css')+'\n:root {\n'+Object.entries(palette).m
 const assets = {
   'index.html':index,'app.js':js,'app.css':read(base,'app.css')+'\n'+fidelityCSS,
   'tokens.css':tokenCSS,'components.css':read(base,'components.css'),
-  'icons.js':iconJS,'boot.js':read(__dirname,'fidelity-boot.js'),'master.js':master,'tech.js':tech,'pricefile.js':read(__dirname,'fidelity-pricefile.js'),
+  'icons.js':iconJS,'router.js':read(__dirname,'fidelity-router.js'),'boot.js':read(__dirname,'fidelity-boot.js'),'master.js':master,'tech.js':tech,'pricefile.js':read(__dirname,'fidelity-pricefile.js'),
   'emoji-data.json':read(__dirname,'emoji-data.json'),
   'lucide-license.txt':read(base,'lucide-license.txt'),
   'requirements.json':JSON.stringify(requirement,null,2)+'\n',

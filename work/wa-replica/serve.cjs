@@ -44,6 +44,20 @@ function sendJson(res, status, body) {
   res.end(JSON.stringify(body));
 }
 
+const SPA_ROUTE_PATTERNS = [
+  /^\/$/,
+  /^\/login$/,
+  /^\/new-customer$/,
+  /^\/(?:dashboard|numbers|chat-records|tags|tag-stats|materials|prices|ai|team|members)$/,
+  /^\/inbox(?:\/[^/]+)?$/,
+  /^\/customers(?:\/[^/]+)?$/,
+  /^\/followups(?:\/(?:todo|closed|history))?$/,
+  /^\/master(?:\/(?:overview|directory|shared|materials|admin))?$/,
+  /^\/master\/sites\/[a-z0-9][a-z0-9-]*(?:\/chat\/[^/]+)?$/,
+  /^\/tech(?:\/(?:ai|usage|ops|jumps|system))?$/,
+];
+const isSpaRoute = pathname => SPA_ROUTE_PATTERNS.some(re => re.test(pathname));
+
 async function serveFile(req, res, pathname) {
   if (req.method !== 'GET' && req.method !== 'HEAD') {
     res.writeHead(405, { Allow: 'GET, HEAD' });
@@ -61,7 +75,9 @@ async function serveFile(req, res, pathname) {
     res.writeHead(302, { Location: '/tech', 'Cache-Control': 'no-store', ...SEC_HEADERS });
     return res.end();
   }
-  const file = path.resolve(root, '.' + (pathname === '/' || pathname === '/tech' ? '/index.html' : pathname));
+  const cleanSpaPath = pathname.length > 1 && pathname.endsWith('/') ? pathname.slice(0, -1) : pathname;
+  const serveIndex = pathname === '/' || pathname === '/tech' || isSpaRoute(cleanSpaPath);
+  const file = path.resolve(root, '.' + (serveIndex ? '/index.html' : pathname));
   if (!file.startsWith(root + path.sep)) {
     res.writeHead(403);
     return res.end();

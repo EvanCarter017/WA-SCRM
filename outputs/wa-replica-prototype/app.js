@@ -7,8 +7,9 @@ window.WA_START = () => {
   let data=window.WA_SITE.data;
   const views={dashboard:'首页',inbox:'会话管理',numbers:'号码管理',customers:'客户列表',followups:'跟进闭环','chat-records':'聊天记录',tags:'标签管理','tag-stats':'标签统计',materials:'素材管理',team:'组织架构',members:'账号管理',ai:'AI 能力',prices:'价格表'};
   const defaultTab=new URLSearchParams(location.search).get('tab'),defaultView=defaultTab==='numbers'?'numbers':defaultTab==='chat'?'inbox':'dashboard';
+  const initialRouteView=()=>{const r=window.WA_ROUTER?.current();if(r&&r.scope==='agent'&&r.view&&Object.hasOwn(views,r.view))return r.view;const h=location.hash.slice(1);return Object.hasOwn(views,h)?h:defaultView;};
   const subsiteMember=data.members.find(m=>m.id===window.WA_SITE.user.username);
-  const ui={view:Object.hasOwn(views,location.hash.slice(1))?location.hash.slice(1):defaultView,persona:subsiteMember.id,customer:data.customers[0]?.id||'',account:'all',conversationFilter:'all',query:'',customerQuery:'',customerTag:'all',customerStage:'all',customerOwner:'all',tagScope:'team',taskFilter:'pending',profileTab:'details',mobileChat:false,selected:new Set(),drafts:saved?.drafts||{},noteDrafts:saved?.noteDrafts||{},attachments:saved?.attachments||{},profileOpen:saved?.profileOpen!==false,receiveTranslation:saved?.receiveTranslation!==false,attachment:null};
+  const ui={view:initialRouteView(),persona:subsiteMember.id,customer:data.customers[0]?.id||'',account:'all',conversationFilter:'all',query:'',customerQuery:'',customerTag:'all',customerStage:'all',customerOwner:'all',tagScope:'team',taskFilter:'pending',profileTab:'details',mobileChat:false,selected:new Set(),drafts:saved?.drafts||{},noteDrafts:saved?.noteDrafts||{},attachments:saved?.attachments||{},profileOpen:saved?.profileOpen!==false,receiveTranslation:saved?.receiveTranslation!==false,attachment:null};
   Object.assign(ui,{openTabs:saved?.openTabs||['inbox','accounts','customers','tags','followups'],navCollapsed:saved?.navCollapsed||false,customerNavOpen:true,accountQuery:'',accountStatus:'all',tagGroup:'all',tagQuery:'',pages:{},pageSizes:{}});
   Object.defineProperty(ui,'attachment',{get(){return ui.customer?ui.attachments[ui.customer]||null:null},set(value){if(ui.customer){if(value)ui.attachments[ui.customer]=value;else delete ui.attachments[ui.customer]}}});
   if(!data.members.some(m=>m.id===ui.persona)){
@@ -443,9 +444,10 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
     box.classList.add('show');clearTimeout(toastTimer);toastTimer=setTimeout(()=>box.classList.remove('show'),undo?6000:3800);
   }
   function addActivity(id,text){(data.activities[id]??=[]).unshift({text,by:me().name,time:'刚刚',createdAt:new Date().toISOString()});const c=customer(id);if(c)c.updatedAt=new Date().toISOString()}
-  function navigate(view,historyMode='push') {
+  function navigate(view,historyMode='push',routeOpts={}) {
     ui.view=Object.hasOwn(views,view)?view:defaultView;if(['team','members'].includes(ui.view)&&!manager())ui.view='inbox';ui.selected.clear();
-    if(location.hash!=='#'+ui.view)history[historyMode==='replace'?'replaceState':'pushState'](null,'','#'+ui.view);
+    if(ui.view==='inbox'){if(routeOpts.customerId){ui.customer=routeOpts.customerId;if(typeof fid!=='undefined'){fid.waTab='chat';fid.chatOpen=true;}ui.mobileChat=true;}else if(routeOpts.listOnly){if(typeof fid!=='undefined')fid.chatOpen=false;ui.mobileChat=false;}}
+    if(window.WA_ROUTER){const target=window.WA_ROUTER.pathForAgentView(ui.view,{customerId:routeOpts.customerId||(ui.view==='inbox'&&typeof fid!=='undefined'&&fid.chatOpen&&ui.mobileChat?ui.customer:''),tab:ui.view==='followups'?(routeOpts.tab||(typeof lcState!=='undefined'?lcState.followTab:'todo')):undefined,query:routeOpts.query});window.WA_ROUTER[historyMode==='replace'?'replace':'push'](target,{silent:true});}
     render();
   }
   function selectedCustomer(){const scope=myCustomers().filter(c=>ui.view!=='inbox'||ui.account==='all'||c.account===ui.account);let c=customer(ui.customer);if(!c||!scope.some(x=>x.id===c.id)){c=scope[0];ui.customer=c?.id||null}return c}
@@ -454,9 +456,9 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
     $('#app-shell').classList.toggle('nav-collapsed',ui.navCollapsed);
     $('#nav').innerHTML=menuHTML();
     $('#header-tasks').textContent=pendingTasks().length;$('#header-tasks').hidden=!pendingTasks().length;
-    $('#workspace-tabs').innerHTML=ui.openTabs.map(id=>'<div class="workspace-tab '+(id===ui.view?'active':'')+'"><a href="#'+id+'" data-nav="'+id+'"'+(id===ui.view?' aria-current="page"':'')+'>'+icon(viewIcon(id))+'<span>'+views[id]+'</span></a>'+(id==='inbox'||id==='dashboard'||id!==ui.view?'':'<button class="icon-button" aria-label="关闭'+views[id]+'页签" data-action="closeTab" data-id="'+id+'">'+icon('X')+'</button>')+'</div>').join('');
+    $('#workspace-tabs').innerHTML=ui.openTabs.map(id=>'<div class="workspace-tab '+(id===ui.view?'active':'')+'"><a href="/'+id+'" data-nav="'+id+'"'+(id===ui.view?' aria-current="page"':'')+'>'+icon(viewIcon(id))+'<span>'+views[id]+'</span></a>'+(id==='inbox'||id==='dashboard'||id!==ui.view?'':'<button class="icon-button" aria-label="关闭'+views[id]+'页签" data-action="closeTab" data-id="'+id+'">'+icon('X')+'</button>')+'</div>').join('');
     const collapse=$('.collapse-button');collapse.setAttribute('aria-label',ui.navCollapsed?'展开菜单':'折叠菜单');collapse.innerHTML=icon(ui.navCollapsed?'PanelLeftOpen':'PanelLeftClose')+'<span class="nav-label">'+(ui.navCollapsed?'展开':'收起')+'</span>';
-    if(location.hash!=='#'+ui.view)history.replaceState(null,'','#'+ui.view);persist();
+    persist();
   }
   function render() {
     if(!renderSignInState())return;
@@ -579,7 +581,7 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
   function openChatTools(id){const sid=esc(id);modal('会话工具','<div class="modal-body"><div class="mobile-tool-menu"><button data-action="profile" data-id="'+sid+'">'+icon('ContactRound')+'客户资料</button><button data-action="followup" data-id="'+sid+'">'+icon('CalendarPlus')+'安排跟进</button><button data-action="profileNote" data-id="'+sid+'">'+icon('NotebookPen')+'客户备注</button><a href="#numbers" data-nav="numbers">'+icon('Smartphone')+'号码管理</a></div></div>')}
   
   document.addEventListener('click',e=>{
-    const nav=e.target.closest('[data-nav]');if(nav){if(e.ctrlKey||e.metaKey||e.shiftKey||e.altKey)return;e.preventDefault();if($('#dialog').open)close();if(customerMenu.includes(nav.dataset.nav))ui.customerNavOpen=true;if(operationsMenu.includes(nav.dataset.nav))fid.operationsOpen=true;navigate(nav.dataset.nav);return}
+    const nav=e.target.closest('[data-nav]');if(nav){if(e.ctrlKey||e.metaKey||e.shiftKey||e.altKey)return;e.preventDefault();if($('#dialog').open)close();if(customerMenu.includes(nav.dataset.nav))ui.customerNavOpen=true;if(operationsMenu.includes(nav.dataset.nav))fid.operationsOpen=true;navigate(nav.dataset.nav,'push',nav.dataset.nav==='inbox'?{listOnly:true}:{});return}
     const btn=e.target.closest('[data-action]');if(!btn)return;const a=btn.dataset.action,id=btn.dataset.id;
     switch(a){
       case 'close':close();break;
@@ -600,8 +602,8 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
       case 'accountScope':{ui.account=id;ui.query='';ui.conversationFilter='all';const c=myCustomers().find(c=>id==='all'||c.account===id);ui.customer=c?.id||null;ui.mobileChat=false;ui.profileTab='details';if($('#dialog').open)close();render();break}
       case 'switchAccount':openAccountSwitcher();break;
       case 'toggleProfile':ui.profileOpen=!ui.profileOpen;persist();render();break;
-      case 'openConversation':{const c=customer(id);if(!c||!myCustomers().includes(c))return;ui.customer=id;if(ui.view==='dashboard'){ui.query='';ui.conversationFilter='all'}if(ui.view!=='inbox'||(ui.account!=='all'&&c.account!==ui.account))ui.account='all';ui.mobileChat=true;c.unread=0;ui.profileTab='details';if($('#dialog').open)close();persist();navigate('inbox');break}
-      case 'backList':ui.mobileChat=false;render();break;
+      case 'openConversation':{const c=customer(id);if(!c||!myCustomers().includes(c))return;ui.customer=id;if(ui.view==='dashboard'){ui.query='';ui.conversationFilter='all'}if(ui.view!=='inbox'||(ui.account!=='all'&&c.account!==ui.account))ui.account='all';ui.mobileChat=true;c.unread=0;ui.profileTab='details';if($('#dialog').open)close();persist();navigate('inbox','push',{customerId:id});break}
+      case 'backList':ui.mobileChat=false;if(typeof fid!=='undefined')fid.chatOpen=false;if(window.WA_ROUTER){window.WA_ROUTER.back('/inbox');}else render();break;
       case 'conversationFilter':ui.conversationFilter=id;render();break;
       case 'star':{const c=customer(id);c.star=!c.star;persist();render();break}
       case 'profile':openProfile(id);break;
@@ -675,8 +677,7 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
   $('#dialog').addEventListener('pointerdown',e=>{const d=$('#dialog');dialogBackdropDown=e.button===0&&e.target===d&&dialogOutside(d,e)?{x:e.clientX,y:e.clientY}:null});
   $('#dialog').addEventListener('pointercancel',()=>{dialogBackdropDown=null});
   $('#dialog').addEventListener('click',e=>{const d=$('#dialog'),down=dialogBackdropDown;dialogBackdropDown=null;if(down&&e.target===d&&dialogOutside(d,e)&&Math.hypot(e.clientX-down.x,e.clientY-down.y)<=8)close()});
-  window.addEventListener('popstate',()=>{const v=location.hash.slice(1);if(subsiteSignedOut||v==='login')render();else if(v!=='view')navigate(v,'replace')});
-  window.addEventListener('hashchange',()=>{const v=location.hash.slice(1);if(subsiteSignedOut||v==='login')render();else if(Object.hasOwn(views,v)&&v!==ui.view)navigate(v,'replace')});
+
   function updateSendState(c){const b=document.querySelector('[data-action="send"]');if(b&&c)b.disabled=account(c.account)?.state!=='online'||(!draft(c).text.trim()&&!ui.attachment)}
   if(['team','members'].includes(ui.view)&&!manager())ui.view='inbox';
   // Presentation and demo interactions for the measured reference layout.
@@ -791,7 +792,7 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
 
   viewIcon = id => ({dashboard:'LayoutDashboard',inbox:'MessageCircle',accounts:'Smartphone',customers:'ContactRound','chat-records':'MessagesSquare',tags:'Tags','tag-stats':'ChartColumn',followups:'ClipboardList',materials:'Images',team:'Network',members:'UsersRound'}[id]||'FileText');
   menuLink = function(id,label,child=false,mobile=false) {
-    return `<a class="nav-item ${ui.view===id?'active':''}" href="#${id}" data-nav="${id}" aria-label="${esc(label)}" title="${esc(label)}" ${ui.view===id?'aria-current="page"':''}>${icon(viewIcon(id))}<span class="nav-label">${esc(label)}</span></a>`;
+    return `<a class="nav-item ${ui.view===id?'active':''}" href="/${id}" data-nav="${id}" aria-label="${esc(label)}" title="${esc(label)}" ${ui.view===id?'aria-current="page"':''}>${icon(viewIcon(id))}<span class="nav-label">${esc(label)}</span></a>`;
   };
   menuHTML = function(mobile=false) {
     const navGroup=(title,glyph,action,opened,ids)=>`<button class="nav-group-button ${ids.includes(ui.view)?'group-active':''}" data-action="${action}" aria-expanded="${opened}">${icon(glyph)}<span class="nav-label">${title}</span>${icon(opened?'ChevronUp':'ChevronDown')}</button><div class="submenu" ${opened?'':'hidden'}>${ids.map(id=>menuLink(id,views[id],true)).join('')}</div>`;
@@ -964,7 +965,7 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
   }
   function fidOpenTagPicker(title,formId,checked,{ids=[],submit}={}) {
     const choices=fidTagChoices(checked);
-    const manage=`<a class="fid-btn ${choices?'':'blue'}" href="#tags" data-nav="tags">${icon('Settings2')}管理标签</a>`;
+    const manage=`<a class="fid-btn ${choices?'':'blue'}" href="/tags" data-nav="tags">${icon('Settings2')}管理标签</a>`;
     if (!choices) {
       fidDialog(title,'<div class="modal-body"><p class="fid-empty">还没有标签</p></div>',fidButton('取消','close')+manage);
       return;
@@ -1100,7 +1101,7 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
         <div id="form-error" class="form-error" role="alert"></div>
       </div>
       <div class="modal-footer wa-list-footer">
-        <a class="wa-list-manage-link" href="#tags" data-nav="tags">${icon('Settings2')}管理全部标签</a>
+        <a class="wa-list-manage-link" href="/tags" data-nav="tags">${icon('Settings2')}管理全部标签</a>
         <div class="wa-list-footer-actions">
           <button type="button" class="wa-list-cancel" data-action="close">取消</button>
           <button type="submit" class="wa-list-done">${records.length ? '完成' : '保存'}</button>
@@ -1807,7 +1808,7 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
   }
 
   function tagStatsDetail(item, customers) {
-    if (!item) return '<p class="fid-stats-empty">还没有标签，请先到 <a class="fid-link" href="#tags" data-nav="tags">标签管理</a> 添加。</p>';
+    if (!item) return '<p class="fid-stats-empty">还没有标签，请先到 <a class="fid-link" href="/tags" data-nav="tags">标签管理</a> 添加。</p>';
     const count = fidTagCount(item.id,customers);
     return `<div class="fid-stats-detail">
       <div class="fid-heading"><h2>${esc(item.name)}</h2><span class="fid-field-help">${esc(group(item.group)?.name)}</span></div>
@@ -3248,11 +3249,11 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
   }
   function openwaConnBannerHTML(c) {
     if (openwaConn.offline || (openwaServer?.configured && !openwaServer.reachable)) {
-      return `<div class="openwa-conn-banner is-error" role="alert"><span>${icon('TriangleAlert')}与服务器的消息连接已中断，正在自动重连…</span><a class="fid-btn slim" href="#numbers" data-nav="numbers">前往号码管理</a></div>`;
+      return `<div class="openwa-conn-banner is-error" role="alert"><span>${icon('TriangleAlert')}与服务器的消息连接已中断，正在自动重连…</span><a class="fid-btn slim" href="/numbers" data-nav="numbers">前往号码管理</a></div>`;
     }
     if (!c) {
       const dropped = myAccounts().find(a => a.state === 'reconnect' || a.state === 'missing');
-      if (dropped) return `<div class="openwa-conn-banner is-warn" role="alert"><span>${icon('TriangleAlert')}号码「${esc(dropped.name)}」已断开连接，请及时重连以免漏消息。</span><a class="fid-btn slim" href="#numbers" data-nav="numbers">去扫码重连</a></div>`;
+      if (dropped) return `<div class="openwa-conn-banner is-warn" role="alert"><span>${icon('TriangleAlert')}号码「${esc(dropped.name)}」已断开连接，请及时重连以免漏消息。</span><a class="fid-btn slim" href="/numbers" data-nav="numbers">去扫码重连</a></div>`;
     }
     return '';
   }
@@ -3320,7 +3321,7 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
       chat = chat.replace(`${esc(a.name)} 待连接`, '发送已暂停')
         .replace('当前草稿会保留，连接后可继续处理。','草稿和聊天记录已保留。');
       const label = a.state === 'pending' ? '扫码绑定' : '重新连接';
-      chat = chat.replace('>重新连接</button>', `>${label}</button><a class="fid-btn slim" href="#numbers" data-nav="numbers">前往号码管理</a>`);
+      chat = chat.replace('>重新连接</button>', `>${label}</button><a class="fid-btn slim" href="/numbers" data-nav="numbers">前往号码管理</a>`);
     }
     const connBanner = openwaConnBannerHTML(c);
     const pinBanner = openwaPinnedBannerHTML(c);
@@ -3409,7 +3410,7 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
       <div class="wa-list-pop-sep"></div>
       <div class="wa-list-pop-actions">
         <button type="button" class="wa-list-pop-item is-action" role="menuitem" data-action="waOpenCreateTag">${icon('Plus')}<span>新建标签</span></button>
-        <a class="wa-list-pop-item is-action" role="menuitem" href="#tags" data-nav="tags">${icon('Settings2')}<span>管理全部标签</span></a>
+        <a class="wa-list-pop-item is-action" role="menuitem" href="/tags" data-nav="tags">${icon('Settings2')}<span>管理全部标签</span></a>
       </div>`;
     document.body.append(pop);
     paintIcons(pop);
@@ -3469,7 +3470,7 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
         <button type="button" class="wa-list-pop-item is-action" role="menuitem" data-action="waOpenManageGroups">${icon('Plus')}<span>新建 / 管理分组</span></button>
         <button type="button" class="wa-list-pop-item is-action" role="menuitem" data-action="waOpenCreateTag">${icon('Tag')}<span>新建客户标签</span></button>
         ${scopedChats.length ? `<button type="button" class="wa-list-pop-item is-action" role="menuitem" data-action="waEnterSelect">${icon('CheckCircle2')}<span>多选批量分组 / 打标</span></button>` : ''}
-        <a class="wa-list-pop-item is-action" role="menuitem" href="#tags" data-nav="tags">${icon('Settings2')}<span>管理全部标签</span></a>
+        <a class="wa-list-pop-item is-action" role="menuitem" href="/tags" data-nav="tags">${icon('Settings2')}<span>管理全部标签</span></a>
       </div>`;
     document.body.append(pop);
     paintIcons(pop);
@@ -5549,7 +5550,8 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
         fid.chatOpen = false;
         mobComposerTray = false;
         mobCrmOpen = false;
-        render();
+        if (window.WA_ROUTER) window.WA_ROUTER.back('/inbox');
+        else render();
       }
     }, { passive: true });
   }
@@ -6887,7 +6889,7 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
       <button type="button" data-action="profileNote" data-id="${sid}">${icon('NotebookPen')}客户备注</button>
       <button type="button" data-action="fidArchiveOpen" data-id="${sid}">${icon('Archive')}移入聊天记录</button>
       <button type="button" data-action="openwaToggleBlock" data-id="${sid}">${icon('Ban')}${c.blocked ? '取消拉黑' : '拉黑联系人'}</button>
-      <a href="#numbers" data-nav="numbers">${icon('Smartphone')}号码管理</a>
+      <a href="/numbers" data-nav="numbers">${icon('Smartphone')}号码管理</a>
     </div></div>`);
   };
   function openwaFocusCustomer(customerId) {
@@ -6902,7 +6904,7 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
       c.unread = 0;
       persist();
     }
-    navigate('inbox');
+    navigate('inbox', 'push', { customerId: c.id });
     openwaSyncBadges();
     requestAnimationFrame(openwaShowEnd);
   }
@@ -6935,6 +6937,8 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
       ui.mobileChat = false;
       fid.chatOpen = false;
       fid.waTab = 'chat';
+      navigate('inbox', 'push', { listOnly: true });
+      return;
     }
     navigate(target);
   });
@@ -7009,7 +7013,7 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
   let dashboardFollowFilter = 'all';
 
   function dashboardTabLink(tab) {
-    return tab === 'numbers' ? 'href="#numbers" data-nav="numbers"' : 'href="#inbox" data-nav="inbox" data-dashboard-tab="chat"';
+    return tab === 'numbers' ? 'href="/numbers" data-nav="numbers"' : 'href="/inbox" data-nav="inbox" data-dashboard-tab="chat"';
   }
 
   function dashboardMetric({label, glyph, value, detail, tone='', action, tab}) {
@@ -7469,7 +7473,7 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
       const badge = id === 'followups' && followCount && !mobile
         ? `<span class="nav-count" title="今日到期 ${dueToday} · 已逾期 ${late} · 复联待处理 ${recontact}">${followCount}</span>`
         : '';
-      return `<a class="nav-item ${ui.view === id ? 'active' : ''}" href="#${id}" data-nav="${id}" aria-label="${esc(label)}" title="${esc(label)}" ${ui.view === id ? 'aria-current="page"' : ''}>${icon(viewIcon(id))}<span class="nav-label">${esc(label)}</span>${badge}</a>`;
+      return `<a class="nav-item ${ui.view === id ? 'active' : ''}" href="/${id}" data-nav="${id}" aria-label="${esc(label)}" title="${esc(label)}" ${ui.view === id ? 'aria-current="page"' : ''}>${icon(viewIcon(id))}<span class="nav-label">${esc(label)}</span>${badge}</a>`;
     };
     const navGroup = (title, glyph, action, opened, ids) =>
       `<button class="nav-group-button ${ids.includes(ui.view) ? 'group-active' : ''}" data-action="${action}" aria-expanded="${opened}">${icon(glyph)}<span class="nav-label">${title}</span>${icon(opened ? 'ChevronUp' : 'ChevronDown')}</button><div class="submenu" ${opened ? '' : 'hidden'}>${ids.map(id => renderItem(id, views[id])).join('')}</div>`;
@@ -7759,16 +7763,38 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
     </aside>`;
   };
 
-  openProfile = function(id, initialTab = '') {
+  let lcSyncingRoute = false;
+  openProfile = function(id, initialTab = '', { fromRoute = false } = {}) {
     const c = customer(id);
     if (!c || !myCustomers().includes(c)) return;
     ui.customer = id;
     if (initialTab) lcState.dossierTab = initialTab;
     else if (ui.profileTab === 'notes') { lcState.dossierTab = 'notes'; ui.profileTab = 'details'; }
     modal('客户 360° 档案', '<div class="profile-dialog">' + profileHTML(c, true) + '</div>', '', { drawer: true });
-    $('#dialog').classList.add('lc-dossier-drawer');
+    const dlg = $('#dialog');
+    dlg.classList.add('lc-dossier-drawer');
+    dlg.dataset.waDossierRoute = '1';
+    if (!fromRoute && window.WA_ROUTER) {
+      const target = ui.view === 'customers'
+        ? window.WA_ROUTER.build('agent.customer', { customerId: id })
+        : `${location.pathname}?dossier=${encodeURIComponent(id)}`;
+      window.WA_ROUTER.push(target, { silent: true });
+    }
     lcSyncDossierFoot();
   };
+  function lcClearDossierRoute() {
+    const dlg = $('#dialog');
+    if (!dlg || dlg.dataset.waDossierRoute !== '1') return;
+    dlg.dataset.waDossierRoute = '';
+    if (lcSyncingRoute || !window.WA_ROUTER) return;
+    const cur = window.WA_ROUTER.current();
+    if (cur.name === 'agent.customer') window.WA_ROUTER.replace('/customers', { silent: true });
+    else if (cur.query?.dossier) window.WA_ROUTER.replace(cur.path, { silent: true });
+  }
+  $('#dialog')?.addEventListener('close', lcClearDossierRoute);
+  document.addEventListener('click', e => {
+    if (e.target.closest?.('#dialog [data-action="close"]')) lcClearDossierRoute();
+  });
 
   function lcRefreshOpenDossier(cid) {
     const dlg = $('#dialog');
@@ -8175,7 +8201,7 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
         <h2>${icon('ClipboardList')}跟进闭环概览</h2>
         <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap">
           <span style="font-size:12px;color:var(--color-text-muted)">跟进中：<b>${plannedCount}</b> · 已结束跟进：<b>${closedCount}</b></span>
-          <a class="dash-link" href="#followups" data-nav="followups">进入跟进闭环中心${icon('ChevronRight')}</a>
+          <a class="dash-link" href="/followups" data-nav="followups">进入跟进闭环中心${icon('ChevronRight')}</a>
         </div>
       </div>
       <div class="dash-lc-alerts">
@@ -8671,9 +8697,11 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
     const byName = { 'UNITED STATES': 'US', USA: 'US', CANADA: 'CA', 'UNITED KINGDOM': 'GB', UK: 'GB', AUSTRALIA: 'AU', GERMANY: 'DE', FRANCE: 'FR', SPAIN: 'ES', ITALY: 'IT', NETHERLANDS: 'NL', MEXICO: 'MX', BRAZIL: 'BR', COLOMBIA: 'CO', CHILE: 'CL', UAE: 'AE', 'SAUDI ARABIA': 'SA', SINGAPORE: 'SG', MALAYSIA: 'MY', JAPAN: 'JP', KOREA: 'KR', 'SOUTH KOREA': 'KR', 'HONG KONG': 'HK', TAIWAN: 'TW', CHINA: 'CN' };
     return byName[code] || '';
   }
-  function lcParseDeepLink(searchStr, hashStr) {
+  function lcParseDeepLink(searchStr, hashStr, pathnameStr = '') {
     let qs = '';
     const h = String(hashStr || '');
+    const pn = String(pathnameStr || '');
+    const isNewCustomerPath = pn === '/new-customer';
     if (/^#new-customer\?/i.test(h)) qs = h.slice('#new-customer?'.length);
     else if (String(searchStr || '').length > 1) qs = String(searchStr).replace(/^\?/, '');
     if (!qs) return null;
@@ -8687,7 +8715,7 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
     };
     const action = get('action').toLowerCase();
     const rawPhone = get('phone', 'tel', 'whatsapp', 'mobile');
-    if (action !== 'new-customer' && !/^#new-customer\?/i.test(h) && !rawPhone) return null;
+    if (!isNewCustomerPath && action !== 'new-customer' && !/^#new-customer\?/i.test(h) && !rawPhone) return null;
 
     const first = get('firstName', 'first_name');
     const last = get('lastName', 'last_name');
@@ -8713,7 +8741,9 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
       : '独立站';
     const rawLang = get('language', 'lang');
     const mappedLang = Object.hasOwn(LC_LANG_ALIASES, rawLang.toLowerCase()) ? LC_LANG_ALIASES[rawLang.toLowerCase()] : rawLang;
-    const language = (typeof AI_CUSTOMER_LANGUAGES !== 'undefined' && AI_CUSTOMER_LANGUAGES.includes(mappedLang)) || mappedLang === 'none' ? mappedLang : '';
+    let langAllowed = false;
+    try { langAllowed = typeof AI_CUSTOMER_LANGUAGES !== 'undefined' && AI_CUSTOMER_LANGUAGES.includes(mappedLang); } catch {}
+    const language = langAllowed || mappedLang === 'none' ? mappedLang : '';
     const countryHint = lcResolveCountryCode(get('country'), state);
 
     let dialId = countryHint && LC_DIAL_CODES.some(z => z.id === countryHint) ? countryHint : 'US';
@@ -8893,7 +8923,12 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
       lcRefreshOpenDossier(btn?.dataset?.customer || ui.customer);
       [...document.querySelectorAll('#dialog [data-action="lcOrderToggle"]')].find(b => b.dataset.id === id)?.focus({ preventScroll: true });
     },
-    lcFollowTab: id => { lcState.followTab = id; ui.pages.followups = 0; render(); },
+    lcFollowTab: id => {
+      lcState.followTab = id;
+      ui.pages.followups = 0;
+      if (window.WA_ROUTER) window.WA_ROUTER.push(window.WA_ROUTER.build('agent.followups', { tab: id }), { silent: true });
+      render();
+    },
     fidTasks: () => { lcState.followTab = 'todo'; ui.taskFilter = 'pending'; ui.pages.followups = 0; navigate('followups'); },
     // A status chip of the dashboard → the customer list, filtered by that status.
     lcJumpSignal: id => { lcState.customerHealthFilter = id; ui.pages.customers = 0; navigate('customers'); },
@@ -9662,9 +9697,11 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
     }).catch(() => {});
   }
 
-  let lcInitialDeepLink = lcParseDeepLink(location.search, location.hash);
+  const lcBootDeepLinkRaw = { search: location.search, hash: location.hash, pathname: location.pathname };
+  let lcInitialDeepLink = lcParseDeepLink(lcBootDeepLinkRaw.search, lcBootDeepLinkRaw.hash, lcBootDeepLinkRaw.pathname);
   if (lcInitialDeepLink) {
-    try { history.replaceState(null, '', location.pathname + '#inbox'); } catch {}
+    if (window.WA_ROUTER) window.WA_ROUTER.replace('/inbox', { silent: true });
+    else { try { history.replaceState(null, '', '/inbox'); } catch {} }
   }
 
   function lcExecuteDeepLink(pf) {
@@ -9683,6 +9720,7 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
         ui.conversationFilter = 'all';
         ui.mobileChat = true;
         close();
+        if (window.WA_ROUTER) window.WA_ROUTER.replace(window.WA_ROUTER.build('agent.chat', { customerId: dup.id }), { silent: true });
         render();
         requestAnimationFrame(() => document.querySelector('.conversation.selected')?.scrollIntoView({ block: 'nearest' }));
         toast(`该号码已是客户「${dup.name}」，已为您打开聊天会话。`);
@@ -9699,22 +9737,84 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
         return;
       }
     }
+    if (window.WA_ROUTER) window.WA_ROUTER.replace('/inbox', { silent: true });
     render();
     openLifecycleCustomerForm(pf);
   }
 
-  if (lcInitialDeepLink) {
-    const pending = lcInitialDeepLink;
-    lcInitialDeepLink = null;
-    setTimeout(() => lcExecuteDeepLink(pending), 180);
+  // Unified Agent SPA Route Synchronization (supports direct URL reload, deep links, and mobile Back stack).
+  function lcApplyAgentRoute(route, meta = {}) {
+    if (!route || window.WA_SITE?.halted?.()) return;
+    if (route.name === 'agent.new-customer') {
+      const pf = lcParseDeepLink(route.search, route.hash, route.path);
+      if (pf) {
+        lcExecuteDeepLink(pf);
+        return;
+      }
+    }
+    if (route.scope !== 'agent') return;
+    lcSyncingRoute = true;
+    try {
+      const lb = document.querySelector('#wa-lightbox');
+      if (lb?.open) lb.close();
+      if (route.view && Object.hasOwn(views, route.view)) {
+        ui.view = ['team', 'members'].includes(route.view) && !manager() ? 'dashboard' : route.view;
+      }
+      if (route.name === 'agent.chat' && route.params.customerId) {
+        const c = customer(route.params.customerId);
+        if (c && myCustomers().includes(c)) {
+          if (ui.account !== 'all' && c.account !== ui.account) ui.account = 'all';
+          ui.customer = c.id;
+          fid.waTab = 'chat';
+          fid.chatOpen = true;
+          ui.mobileChat = true;
+          if ((Number(c.unread) || 0) > 0) { c.unread = 0; persist(); }
+        } else {
+          fid.chatOpen = false;
+          ui.mobileChat = false;
+          if (meta.source !== 'init') window.WA_ROUTER?.replace('/inbox', { silent: true });
+        }
+      } else if (route.name === 'agent.inbox') {
+        fid.waTab = 'chat';
+        fid.chatOpen = false;
+        ui.mobileChat = false;
+      } else if (route.name === 'agent.followups') {
+        lcState.followTab = ['todo', 'closed', 'history'].includes(route.params.tab) ? route.params.tab : 'todo';
+      }
+      const dossierId = route.name === 'agent.customer' ? route.params.customerId : (route.query?.dossier || '');
+      if (!dossierId && $('#dialog')?.open && meta.source !== 'init') {
+        close();
+      }
+      if (meta.source !== 'init') render();
+      if (dossierId) {
+        const openIt = () => {
+          const c = customer(dossierId);
+          if (c && myCustomers().includes(c)) openProfile(c.id, '', { fromRoute: true });
+        };
+        if (meta.source === 'init') setTimeout(openIt, 0);
+        else openIt();
+      }
+    } finally {
+      lcSyncingRoute = false;
+    }
   }
-  window.addEventListener('hashchange', () => {
-    if (!/^#new-customer\?/i.test(location.hash)) return;
-    const pf = lcParseDeepLink('', location.hash);
-    if (!pf) return;
-    try { history.replaceState(null, '', location.pathname + '#' + (ui.view || 'inbox')); } catch {}
-    lcExecuteDeepLink(pf);
-  });
+
+  if (window.WA_ROUTER) {
+    lcApplyAgentRoute(window.WA_ROUTER.current(), { source: 'init' });
+    window.WA_ROUTER.subscribe((route, meta) => {
+      if (meta?.scope && meta.scope !== 'agent') return;
+      lcApplyAgentRoute(route, meta);
+    });
+  }
+
+  if (lcInitialDeepLink) {
+    const raw = lcBootDeepLinkRaw;
+    lcInitialDeepLink = null;
+    setTimeout(() => {
+      const pf = lcParseDeepLink(raw.search, raw.hash, raw.pathname);
+      if (pf) lcExecuteDeepLink(pf);
+    }, 120);
+  }
 
   // AI capabilities: the single integration point for every AI feature (translation today).
   // To add a capability: 1) list it in AI_CAPABILITIES; 2) call aiRun(id, input, meta) where the result is

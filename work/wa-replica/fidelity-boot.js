@@ -19,7 +19,7 @@
   // ends must not hold back every later save.
   const SAVE_TIMEOUT = 30000;
   const screen = { title: $('#subsite-login-title'), notice: $('#site-notice'), signIn: $('#site-sign-in'), password: $('#site-password'), leave: $('#site-leave') };
-  const TECH_ENDPOINT = location.pathname === '/tech' || location.pathname === '/tech/';
+  const TECH_ENDPOINT = location.pathname === '/tech' || location.pathname.startsWith('/tech/');
   const apiPrefix = TECH_ENDPOINT ? '/tech' : '';
   if (TECH_ENDPOINT && screen.signIn) {
     const userField = screen.signIn.elements.username?.closest('.field');
@@ -81,6 +81,7 @@
   const busy = (form, on) => { form.querySelector('button[type="submit"]').disabled = on; };
 
   async function begin() {
+    window.WA_ROUTER?.normalizeLegacy();
     let status, me;
     try {
       status = await request('/api/site/status');
@@ -91,7 +92,15 @@
     }
     if (me.status !== 200) return show('无法连接服务器', '请稍后刷新重试。');
     if (!me.body.user) {
-      if (TECH_ENDPOINT) return show('Tech 运维中心登录', '独立运维入口（/tech）· 使用独立会话，不影响主站正常业务登录。', 'signIn');
+      if (TECH_ENDPOINT) {
+        if (location.pathname !== '/tech') {
+          window.WA_ROUTER?.saveRedirect();
+          window.WA_ROUTER?.replace('/tech', { silent: true });
+        }
+        return show('Tech 运维中心登录', '独立运维入口（/tech）· 使用独立会话，不影响主站正常业务登录。', 'signIn');
+      }
+      window.WA_ROUTER?.saveRedirect();
+      window.WA_ROUTER?.replace('/login', { silent: true });
       return show('登录', '', 'signIn');
     }
     return enter(me.body.user, me.body.site);
@@ -99,16 +108,21 @@
 
   async function enter(user, site) {
     if (user.mustChangePassword) return show('请先修改临时密码', `${user.name}，你正在使用管理员发放的临时密码。设置自己的密码后才能进入工作台。`, 'password', { leave: true });
+    const landing = window.WA_ROUTER?.resolveLanding(user.role, { techEndpoint: TECH_ENDPOINT }) || '';
     if (TECH_ENDPOINT) {
       if (user.role !== 'tech' && user.role !== 'admin') return show('无权访问独立运维入口', '当前账号不是 Tech 运维或管理员，不会影响主站正常账号。', null, { leave: true });
       $('#subsite-login').hidden = true;
       $('.skip-link').hidden = true;
+      if (landing) window.WA_ROUTER?.replace(landing, { silent: true });
+      window.WA_ROUTER?.setScope('tech');
       return window.WA_TECH(user, { apiPrefix: '/tech' });
     }
     // Tech ops lands in the dedicated isolated Tech Ops Console (zero customer/chat access).
     if (user.role === 'tech') {
       $('#subsite-login').hidden = true;
       $('.skip-link').hidden = true;
+      if (landing) window.WA_ROUTER?.replace(landing, { silent: true });
+      window.WA_ROUTER?.setScope('tech');
       return window.WA_TECH(user);
     }
     // A supervisor or an administrator gets the supervisor page (master.js) instead of the app: the employees
@@ -116,8 +130,22 @@
     if (user.role !== 'agent') {
       $('#subsite-login').hidden = true;
       $('.skip-link').hidden = true;
+      if (landing) window.WA_ROUTER?.replace(landing, { silent: true });
+      if (user.role === 'admin' && landing && window.WA_ROUTER?.match(landing).scope === 'tech' && typeof window.WA_TECH === 'function') {
+        window.WA_ROUTER.setScope('tech');
+        return window.WA_TECH(user, {
+          onBack: () => {
+            window.WA_ROUTER.push('/master/overview', { silent: true });
+            window.WA_ROUTER.setScope('master');
+            window.WA_MASTER(user);
+          },
+        });
+      }
+      window.WA_ROUTER?.setScope('master');
       return window.WA_MASTER(user);
     }
+    if (landing) window.WA_ROUTER?.replace(landing, { silent: true });
+    window.WA_ROUTER?.setScope('agent');
     let loaded, sharedRes;
     try {
       [loaded, sharedRes] = await Promise.all([
@@ -753,6 +781,7 @@
       await flush().catch(() => {});
       await Promise.race([idle(), new Promise(resolve => setTimeout(resolve, 3000))]);
       await request('/api/auth/logout', { method: 'POST', timeout: 5000, body: {} }).catch(() => {});
+      window.WA_ROUTER?.replace(TECH_ENDPOINT ? '/tech' : '/login', { silent: true });
       location.reload();
     }
     addEventListener('pagehide', () => { flush({ keepalive: true }); });
@@ -877,6 +906,7 @@
 
   screen.leave.addEventListener('click', async () => {
     if (!screen.leave.dataset.reload) await request('/api/auth/logout', { method: 'POST', body: {} }).catch(() => {});
+    window.WA_ROUTER?.replace(TECH_ENDPOINT ? '/tech' : '/login', { silent: true });
     location.reload();
   });
 

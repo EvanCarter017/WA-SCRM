@@ -161,7 +161,7 @@
   }
 
   function tagStatsDetail(item, customers) {
-    if (!item) return '<p class="fid-stats-empty">还没有标签，请先到 <a class="fid-link" href="#tags" data-nav="tags">标签管理</a> 添加。</p>';
+    if (!item) return '<p class="fid-stats-empty">还没有标签，请先到 <a class="fid-link" href="/tags" data-nav="tags">标签管理</a> 添加。</p>';
     const count = fidTagCount(item.id,customers);
     return `<div class="fid-stats-detail">
       <div class="fid-heading"><h2>${esc(item.name)}</h2><span class="fid-field-help">${esc(group(item.group)?.name)}</span></div>
