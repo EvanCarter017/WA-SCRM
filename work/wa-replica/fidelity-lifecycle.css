@@ -1765,3 +1765,74 @@
   .fidelity .fid-wa .lc-chat-strip-right .fid-btn { width: 30px; padding: 0; gap: 0; justify-content: center; font-size: 0; }
   .fidelity .fid-wa .lc-chat-strip-right .fid-btn .icon { width: 15px; height: 15px; }
 }
+
+/* Mobile overrides placed last in app.css cascade for single-row chat strip & safe-area pages */
+@media (max-width: 760px) {
+  .lc-page {
+    flex: 1 1 auto;
+    min-height: 0;
+    padding: 12px 12px calc(22px + env(safe-area-inset-bottom));
+    -webkit-overflow-scrolling: touch;
+  }
+  .fidelity .fid-wa .lc-chat-strip {
+    flex-wrap: nowrap;
+    overflow-x: auto;
+    overflow-y: hidden;
+    -webkit-overflow-scrolling: touch;
+    scrollbar-width: none;
+    padding: 6px 24px 6px 10px;
+    gap: 6px;
+    flex: none;
+    -webkit-mask-image: linear-gradient(to right, #000 0, #000 calc(100% - 22px), transparent 100%);
+    mask-image: linear-gradient(to right, #000 0, #000 calc(100% - 22px), transparent 100%);
+  }
+  .fidelity .fid-wa .lc-chat-strip::-webkit-scrollbar { display: none; }
+  .fidelity .fid-wa .lc-chat-strip > *,
+  .fidelity .fid-wa .lc-chat-strip .lc-snooze-bar,
+  .fidelity .fid-wa .lc-chat-strip .lc-inline-select,
+  .fidelity .fid-wa .lc-chat-strip .tag-row { flex: none; }
+  .fidelity .fid-wa .lc-chat-strip-right {
+    margin-left: 0;
+    width: auto;
+    flex: none;
+    flex-wrap: nowrap;
+    gap: 5px;
+  }
+  .fidelity .fid-wa .lc-chat-strip-right .fid-btn { flex: none; }
+  .lc-hero-title h1 { font-size: 18px; }
+  .lc-view-switch { width: 100%; overflow-x: auto; scrollbar-width: none; }
+  .lc-view-switch::-webkit-scrollbar { display: none; }
+  .lc-view-switch button { flex: none; }
+  .lc-dossier-kpis { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .fidelity #dialog.drawer.lc-dossier-drawer { height: var(--app-vh, 100dvh); max-height: var(--app-vh, 100dvh); border-left: 0; }
+  .lc-dossier-head { padding: calc(12px + env(safe-area-inset-top)) 14px 10px; }
+  .lc-dossier-body { padding: 12px 14px calc(18px + env(safe-area-inset-bottom)); }
+  .lc-block-head { flex-direction: column; align-items: flex-start; gap: 8px; }
+  .lc-block-head h3 { width: 100%; white-space: normal; }
+  .lc-block-head .lc-deal-actions { width: 100%; flex-wrap: wrap; gap: 6px; }
+  .lc-customer-facets { gap: 6px; margin-top: 8px; }
+  .lc-customer-facets .lc-radar-chips {
+    flex-wrap: nowrap;
+    overflow-x: auto;
+    overflow-y: hidden;
+    -webkit-overflow-scrolling: touch;
+    scrollbar-width: none;
+    padding-right: 18px;
+    -webkit-mask-image: linear-gradient(to right, #000 0, #000 calc(100% - 16px), transparent 100%);
+    mask-image: linear-gradient(to right, #000 0, #000 calc(100% - 16px), transparent 100%);
+  }
+  .lc-customer-facets .lc-radar-chips::-webkit-scrollbar { display: none; }
+  .lc-customer-facets .lc-facet-label,
+  .lc-customer-facets .lc-radar-chip { flex: none; }
+  .lc-todo-table,
+  .lc-closed-table { min-width: 780px; table-layout: auto; }
+  .lc-todo-table th,
+  .lc-todo-table td,
+  .lc-closed-table th,
+  .lc-closed-table td { white-space: nowrap; padding: 8px 10px; }
+  .lc-todo-table td:nth-child(3),
+  .lc-closed-table td:nth-child(2) { white-space: normal; min-width: 180px; }
+  .lc-order-form { padding-bottom: calc(10px + env(safe-area-inset-bottom)); }
+  .chat-menu { min-width: 176px; border-radius: 12px; padding: 6px; box-shadow: 0 12px 30px rgba(15, 23, 42, 0.2); }
+  .chat-menu-item { min-height: 42px; font-size: 14px; }
+}

@@ -481,18 +481,40 @@ test('a receipt that came before its message: the message of the number says the
   assert.deepEqual(later.filter(e => e.kind === 'message').map(e => [e.id.slice(-2), e.status]), [['E1', 'read'], ['E2', undefined], ['E3', undefined], ['E4', undefined], ['E5', 'played']]);
 });
 
-test('one page reads the feed: a page that claims it takes it over, also from a page that is waiting', async () => {
+test('multiple devices read the feed concurrently without kicking each other; explicit exclusive claim still takes over', async () => {
+  const id = gwSessionOf('a1').id;
   const last = (await post('/api/wa/claim', { client: 'client-page-A' })).json.last;
   assert.equal((await feed('client-page-A', last)).status, 200);
-  await post('/api/wa/claim', { client: 'client-page-B' });
-  assert.deepEqual([(await feed('client-page-A', last)).status, (await feed('client-page-A', last)).json], [409, { error: 'taken-over' }]);
+  // Second device (e.g., phone alongside desktop) claims cooperatively: neither is kicked off.
+  assert.equal((await post('/api/wa/claim', { client: 'client-page-B' })).status, 200);
+  assert.equal((await feed('client-page-A', last)).status, 200);
   assert.equal((await feed('client-page-B', last)).status, 200);
-  const began = Date.now();
-  const waitingB = feed('client-page-B', last, '&wait=20');
+  // Both devices long-poll simultaneously and both wake immediately when a new event arrives.
+  const beganFanout = Date.now();
+  const waitA = feed('client-page-A', last, '&wait=20');
+  const waitB = feed('client-page-B', last, '&wait=20');
   await new Promise(resolve => setTimeout(resolve, 150));
-  await post('/api/wa/claim', { client: 'client-page-A' });
+  await deliver(id, 'session.status', { sessionId: id, status: 'ready' });
+  const [resA, resB] = await Promise.all([waitA, waitB]);
+  assert.equal(resA.status, 200);
+  assert.equal(resB.status, 200);
+  assert.deepEqual(resA.json, resB.json, 'both devices receive the identical live event');
+  assert.equal(resA.json.events.length, 1);
+  assert(Date.now() - beganFanout < 5000, 'both waiting devices wake up immediately');
+  // Explicit exclusive claim still supports takeover when requested.
+  const nextLast = resA.json.last;
+  const beganExcl = Date.now();
+  const waitingB = feed('client-page-B', nextLast, '&wait=20');
+  await new Promise(resolve => setTimeout(resolve, 150));
+  await post('/api/wa/claim', { client: 'client-page-A', exclusive: true });
   assert.deepEqual((await waitingB).json, { error: 'taken-over' });
-  assert(Date.now() - began < 5000, 'the waiting page is told at once');
+  assert.deepEqual([(await feed('client-page-B', nextLast)).status, (await feed('client-page-B', nextLast)).json], [409, { error: 'taken-over' }]);
+  assert.equal((await feed('client-page-A', nextLast)).status, 200);
+  assert(Date.now() - beganExcl < 5000, 'the waiting page is told at once on exclusive takeover');
+  // Returning to cooperative mode lets both devices coexist again.
+  assert.equal((await post('/api/wa/claim', { client: 'client-page-B' })).status, 200);
+  assert.equal((await feed('client-page-A', nextLast)).status, 200);
+  assert.equal((await feed('client-page-B', nextLast)).status, 200);
 });
 
 test('a waiting read answers as soon as a delivery arrives, and with nothing when the time is up', async () => {

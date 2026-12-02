@@ -194,6 +194,37 @@ test('data: saved by key with a version; a save based on an old version is refus
   assert.deepEqual(site.data.lastSaves(2).map(save => [save.version, save.by, save.keys]), [[12, 'eli', 'odd activities'], [11, 'eli', 'odd']]);
 });
 
+test('data: delta sync (?since=v) returns only keys changed since that version and falls back to full snapshot after purge', async () => {
+  const cookie = await member('eli-delta', 'agent', 's1');
+  const put = body => call('/api/data', { method: 'PUT', cookie, body });
+  const base = (await call('/api/data', { cookie })).json.version;
+  // Same version -> empty delta
+  assert.deepEqual((await call(`/api/data?since=${base}`, { cookie })).json, { version: base, delta: true, changed: {}, removed: [] });
+  // Two saves: add customer & messages, then edit note and remove temp key
+  assert.equal((await put({ baseVersion: base, set: { 'customers/cd1': { id: 'cd1', name: 'A' }, 'messages/cd1': [{ id: 'm1', text: 'hi' }], tempKey: 'x' } })).status, 200);
+  assert.equal((await put({ baseVersion: base + 1, set: { 'customers/cd1': { id: 'cd1', name: 'A2' } }, remove: ['tempKey'] })).status, 200);
+  const delta = (await call(`/api/data?since=${base}`, { cookie })).json;
+  assert.equal(delta.version, base + 2);
+  assert.equal(delta.delta, true);
+  assert.deepEqual(delta.changed['customers/cd1'], { id: 'cd1', name: 'A2' });
+  assert.deepEqual(delta.changed['messages/cd1'], [{ id: 'm1', text: 'hi' }]);
+  assert(delta.removed.includes('tempKey'));
+  // Purge forces full snapshot fallback (delta: false) across that version boundary
+  assert.equal((await put({ baseVersion: base + 2, set: { priceList: { file: 'p.csv', rows: [] } } })).status, 200);
+  assert.equal((await call('/api/data', { method: 'DELETE', cookie, body: { baseVersion: base + 3, field: 'priceList' } })).status, 200);
+  const snap = (await call(`/api/data?since=${base + 2}`, { cookie })).json;
+  assert.equal(snap.version, base + 4);
+  assert.equal(snap.delta, false);
+  assert.equal(typeof snap.data, 'object');
+  assert.equal('priceList' in snap.data, false);
+  // Malformed ?since queries are rejected cleanly
+  assert.equal((await call('/api/data?since=-1', { cookie })).status, 400);
+  assert.equal((await call('/api/data?since=abc', { cookie })).status, 400);
+  assert.equal((await call(`/api/data?since=${base}&fields=customers`, { cookie })).status, 400);
+  // Clean up test keys so subsequent tests on s1 see a clean state
+  assert.equal((await put({ baseVersion: base + 4, remove: ['customers/cd1', 'messages/cd1'] })).status, 200);
+});
+
 test('data: the price list can be taken out for good — its rows, its name in the log of saves and what it left in the files; only the sub-site\'s employee may, and only for a field meant for it', async () => {
   const cookie = await member('kai', 'agent', 's1');
   const send = (method, body, options = {}) => call('/api/data', { method, cookie, body, ...options });

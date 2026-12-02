@@ -2412,6 +2412,37 @@
     event.preventDefault();
     openwaReactBarOpen(c, m, event.clientX, event.clientY, bubble);
   });
+  // Touch long-press on message bubbles opens the WhatsApp reaction & action menu on mobile devices (no hover/right-click).
+  {
+    let msgPressTimer = 0, msgPressStart = null;
+    const cancelMsgPress = () => { if (msgPressTimer) { clearTimeout(msgPressTimer); msgPressTimer = 0; } msgPressStart = null; };
+    document.addEventListener('touchstart', event => {
+      if (event.touches.length !== 1) return cancelMsgPress();
+      const bubble = event.target.closest?.('#messages .message-row .message-bubble');
+      if (!bubble || event.target.closest?.('a, button, audio, video, input')) return cancelMsgPress();
+      const row = bubble.closest('.message-row'), c = selectedCustomer();
+      if (!c || openwaIsMsgSelectMode(c)) return cancelMsgPress();
+      const m = (data.messages[c.id] || []).find(item => item.id === row?.dataset.msgId || (row?.dataset.waId && item.wa === row.dataset.waId));
+      if (!m) return cancelMsgPress();
+      const touch = event.touches[0];
+      cancelMsgPress();
+      msgPressStart = { x: touch.clientX, y: touch.clientY };
+      msgPressTimer = setTimeout(() => {
+        msgPressTimer = 0;
+        if (!bubble.isConnected) return;
+        try { navigator.vibrate?.(12); } catch {}
+        openwaReactBarOpen(c, m, msgPressStart?.x || 0, msgPressStart?.y || 0, bubble);
+        msgPressStart = null;
+      }, 450);
+    }, { passive: true });
+    document.addEventListener('touchmove', event => {
+      if (!msgPressTimer || !msgPressStart || !event.touches.length) return;
+      const t = event.touches[0];
+      if (Math.hypot(t.clientX - msgPressStart.x, t.clientY - msgPressStart.y) > 10) cancelMsgPress();
+    }, { passive: true });
+    document.addEventListener('touchend', cancelMsgPress, { passive: true });
+    document.addEventListener('touchcancel', cancelMsgPress, { passive: true });
+  }
   // Capture-phase click interceptor for WhatsApp multi-select message mode: clicking anywhere on a row toggles its checkbox.
   document.addEventListener('click', event => {
     const selRow = event.target.closest?.('#messages.is-msg-select .message-row');
@@ -3129,34 +3160,41 @@
     if (c.tier || c.customerStatus) score += 10;
     return score;
   }
-  // Joins duplicate records of one phone number on the same account (e.g. manual @c.us + WhatsApp privacy @lid,
-  // or no-waChat + synced chat). Returns true when it joined any.
+  // Joins duplicate records of one phone number OR one WhatsApp chat id on the same account (e.g. manual @c.us +
+  // WhatsApp privacy @lid, no-waChat + synced chat, or concurrent new-contact creation across desktop + mobile).
+  // Returns true when it joined any.
   function openwaJoinTwins() {
-    const groups = new Map();
-    for (const c of data.customers) {
-      const digits = fidPhoneDigits(c.phone);
-      if (digits.length < 7) continue;
-      const key = (c.account || '') + ' ' + digits;
-      let list = groups.get(key);
-      if (!list) { list = []; groups.set(key, list); }
-      list.push(c);
-    }
     let joined = false;
-    for (const list of groups.values()) {
-      if (list.length < 2) continue;
-      list.sort((a, b) => {
-        const diff = openwaTwinRank(b) - openwaTwinRank(a);
-        if (diff !== 0) return diff;
-        const ta = Date.parse(a.createdAt || '') || 0;
-        const tb = Date.parse(b.createdAt || '') || 0;
-        return ta - tb;
-      });
-      const keep = list[0];
-      for (let i = 1; i < list.length; i += 1) {
-        openwaJoin(keep, list[i]);
-        joined = true;
+    const mergeGroups = keyOf => {
+      const groups = new Map();
+      for (const c of data.customers) {
+        const key = keyOf(c);
+        if (!key) continue;
+        let list = groups.get(key);
+        if (!list) { list = []; groups.set(key, list); }
+        list.push(c);
       }
-    }
+      for (const list of groups.values()) {
+        if (list.length < 2) continue;
+        list.sort((a, b) => {
+          const diff = openwaTwinRank(b) - openwaTwinRank(a);
+          if (diff !== 0) return diff;
+          const ta = Date.parse(a.createdAt || '') || 0;
+          const tb = Date.parse(b.createdAt || '') || 0;
+          return ta - tb;
+        });
+        const keep = list[0];
+        for (let i = 1; i < list.length; i += 1) {
+          openwaJoin(keep, list[i]);
+          joined = true;
+        }
+      }
+    };
+    mergeGroups(c => (c.waChat ? (c.account || '') + ' wa:' + c.waChat : ''));
+    mergeGroups(c => {
+      const digits = fidPhoneDigits(c.phone);
+      return digits.length >= 7 ? (c.account || '') + ' ' + digits : '';
+    });
     return joined;
   }
 
@@ -3496,6 +3534,24 @@
   }
   document.addEventListener('visibilitychange', () => {
     if (!document.hidden) openwaSyncPins(true).catch(() => {});
+  });
+  // Refresh smoothly when another device (phone/desktop) updates the same agent sub-site.
+  window.addEventListener('wa-remote-synced', () => {
+    if (window.WA_SITE.halted()) return;
+    if (openwaJoinTwins()) persist();
+    if (ui.customer && !data.customers.some(c => c.id === ui.customer)) {
+      ui.customer = data.customers[0]?.id || null;
+      if (!ui.customer) { ui.mobileChat = false; fid.chatOpen = false; }
+    }
+    if (ui.view === 'inbox') {
+      openwaRefresh();
+      return;
+    }
+    // Outside inbox, skip disruptive redraw while user is editing a form or has a dialog open.
+    if ($('#dialog')?.open) return;
+    const active = document.activeElement;
+    if (active && ['INPUT', 'TEXTAREA', 'SELECT'].includes(active.tagName) && $('#view')?.contains(active)) return;
+    render();
   });
   setInterval(() => {
     if (!document.hidden) openwaSyncPins(true).catch(() => {});
@@ -3960,6 +4016,7 @@
   // ---- WhatsApp-aligned auto-read, dynamic tab unread badge & due-task desktop alerts ----
   function openwaIsOpenVisibleChat(c) {
     if (!c || ui.view !== 'inbox' || !fid.chatOpen) return false;
+    if (matchMedia('(max-width:760px)').matches && !ui.mobileChat) return false;
     if (selectedCustomer() !== c) return false;
     if (document.visibilityState !== 'visible') return false;
     const box = $('#messages');
@@ -3968,6 +4025,24 @@
     }
     return true;
   }
+  // Full-featured mobile chat tools sheet (replaces desktop right tool-rail & header group/tag pills on phones).
+  openChatTools = function(id) {
+    const c = customer(id);
+    if (!c) return;
+    const sid = esc(id);
+    const starCount = (data.messages[c.id] || []).filter(m => m.starred && !m.revoked).length;
+    modal('会话工具', `<div class="modal-body"><div class="mobile-tool-menu">
+      <button type="button" data-action="profile" data-id="${sid}">${icon('ContactRound')}客户 360° 档案</button>
+      <button type="button" data-action="waAssignGroups" data-id="${sid}">${icon('Layers')}客户分组</button>
+      <button type="button" data-action="assignTags" data-id="${sid}">${icon('Tags')}客户标签</button>
+      <button type="button" data-action="followup" data-id="${sid}">${icon('CalendarPlus')}安排跟进</button>
+      <button type="button" data-action="openwaShowStarred" data-id="${sid}">${icon('Star')}星标消息${starCount ? ` (${starCount})` : ''}</button>
+      <button type="button" data-action="profileNote" data-id="${sid}">${icon('NotebookPen')}客户备注</button>
+      <button type="button" data-action="fidArchiveOpen" data-id="${sid}">${icon('Archive')}移入聊天记录</button>
+      <button type="button" data-action="openwaToggleBlock" data-id="${sid}">${icon('Ban')}${c.blocked ? '取消拉黑' : '拉黑联系人'}</button>
+      <a href="#numbers" data-nav="numbers">${icon('Smartphone')}号码管理</a>
+    </div></div>`);
+  };
   function openwaFocusCustomer(customerId) {
     const c = customer(customerId);
     if (!c || !myCustomers().includes(c)) return;
@@ -3984,12 +4059,46 @@
     openwaSyncBadges();
     requestAnimationFrame(openwaShowEnd);
   }
+  function openwaRenderMobileShell(unreadChats) {
+    const titleEl = $('#mobile-header-title');
+    if (titleEl) titleEl.textContent = views[ui.view] || 'WA Desk';
+    const bar = $('#mobile-bottom-nav');
+    if (!bar) return;
+    const dueCount = myTasks().filter(t => !t.done).length;
+    const moreViews = ['numbers', 'tags', 'tag-stats', 'chat-records', 'materials', 'prices', 'ai', 'team', 'members'];
+    const tab = (id, label, glyph, badge = 0) => {
+      const active = ui.view === id;
+      const badgeHTML = badge > 0 ? `<em class="mob-nav-badge">${badge > 99 ? '99+' : badge}</em>` : '';
+      return `<button type="button" class="mob-nav-item${active ? ' active' : ''}" data-mobile-nav="${id}" aria-current="${active ? 'page' : 'false'}"><span class="mob-nav-ico">${icon(glyph)}${badgeHTML}</span><span>${label}</span></button>`;
+    };
+    const moreActive = moreViews.includes(ui.view);
+    bar.innerHTML = tab('dashboard', '概览', 'LayoutDashboard')
+      + tab('inbox', '会话', 'MessageCircle', unreadChats)
+      + tab('customers', '客户', 'ContactRound')
+      + tab('followups', '跟进', 'ClipboardList', dueCount)
+      + `<button type="button" class="mob-nav-item${moreActive ? ' active' : ''}" data-action="toggleSidebar" aria-label="更多功能菜单"><span class="mob-nav-ico">${icon('Menu')}</span><span>更多</span></button>`;
+    paintIcons(bar);
+  }
+  document.addEventListener('click', event => {
+    const btn = event.target.closest?.('[data-mobile-nav]');
+    if (!btn) return;
+    event.preventDefault();
+    const target = btn.dataset.mobileNav;
+    if (target === 'inbox') {
+      ui.mobileChat = false;
+      fid.chatOpen = false;
+      fid.waTab = 'chat';
+    }
+    navigate(target);
+  });
   function openwaSyncBadges() {
     const unreadChats = myCustomers().filter(c => (Number(c.unread) || 0) > 0).length;
     window.WA_NOTIFY?.setBadge(unreadChats, { baseTitle: 'WA Desk SCRM', tone: 'unread' });
+    openwaRenderMobileShell(unreadChats);
   }
   function openwaMarkActiveRead() {
     if (ui.view !== 'inbox' || !fid.chatOpen || document.visibilityState !== 'visible') return;
+    if (matchMedia('(max-width:760px)').matches && !ui.mobileChat) return;
     const c = selectedCustomer();
     if (!c || !(Number(c.unread) || 0)) return;
     c.unread = 0;

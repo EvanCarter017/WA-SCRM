@@ -1087,6 +1087,35 @@
     const place = row.getBoundingClientRect();
     lcChatMenuOpen(c, event.clientX || event.clientY ? event.clientX : place.left + 24, event.clientX || event.clientY ? event.clientY : place.top + place.height / 2);
   });
+  // Touch long-press on a conversation row opens the pin/group/tag/multi-select menu on phones.
+  {
+    let chatPressTimer = 0, chatPressStart = null;
+    const cancelChatPress = () => { if (chatPressTimer) { clearTimeout(chatPressTimer); chatPressTimer = 0; } chatPressStart = null; };
+    document.addEventListener('touchstart', event => {
+      if (event.touches.length !== 1) return cancelChatPress();
+      const row = event.target.closest?.('#conversation-list .conversation[data-id]');
+      if (!row || fid.waSelectMode) return cancelChatPress();
+      const c = customer(row.dataset.id);
+      if (!c) return cancelChatPress();
+      const t = event.touches[0];
+      cancelChatPress();
+      chatPressStart = { x: t.clientX, y: t.clientY };
+      chatPressTimer = setTimeout(() => {
+        chatPressTimer = 0;
+        if (!row.isConnected) return;
+        try { navigator.vibrate?.(12); } catch {}
+        lcChatMenuOpen(c, chatPressStart?.x || 24, chatPressStart?.y || 120);
+        chatPressStart = null;
+      }, 500);
+    }, { passive: true });
+    document.addEventListener('touchmove', event => {
+      if (!chatPressTimer || !chatPressStart || !event.touches.length) return;
+      const t = event.touches[0];
+      if (Math.hypot(t.clientX - chatPressStart.x, t.clientY - chatPressStart.y) > 10) cancelChatPress();
+    }, { passive: true });
+    document.addEventListener('touchend', cancelChatPress, { passive: true });
+    document.addEventListener('touchcancel', cancelChatPress, { passive: true });
+  }
   document.addEventListener('click', event => {
     const groupItem = event.target.closest?.('[data-group-chat]');
     if (groupItem) { const id = groupItem.dataset.groupChat; lcChatMenuClose(); fidActions.waAssignGroups?.(id); return; }

@@ -46,6 +46,55 @@ function openData(file, { now = () => Date.now() } = {}) {
     return { version: version(), data };
   }
 
+  // Delta read for multi-device sync: returns only keys modified since `sinceVersion`, or falls back to a full
+  // snapshot (`delta: false`) if history was truncated, purged, or replaced in between.
+  function readSince(sinceVersion) {
+    if (!Number.isInteger(sinceVersion) || sinceVersion < 0) throw problem('invalid-request');
+    return transaction(() => {
+      const current = version();
+      if (sinceVersion === current) return { version: current, delta: true, changed: {}, removed: [] };
+      if (sinceVersion > current) return { ...read(null), delta: false };
+      const rows = db.prepare('SELECT version, keys FROM saves WHERE version > ? ORDER BY version ASC').all(sinceVersion);
+      if (rows.length !== current - sinceVersion || rows.some(r => !r.keys || !r.keys.trim() || r.keys === '*')) {
+        return { ...read(null), delta: false };
+      }
+      const touched = new Set();
+      for (const row of rows) {
+        for (const key of row.keys.split(' ')) if (key) touched.add(key);
+      }
+      const changed = {};
+      const removed = [];
+      const getKey = db.prepare('SELECT json FROM doc WHERE key = ?');
+      const getSplit = db.prepare('SELECT key, json FROM doc WHERE key GLOB ?');
+      for (const key of touched) {
+        if (!key.includes('/')) {
+          const whole = getKey.get(key);
+          if (whole) {
+            own(changed, key, JSON.parse(whole.json));
+            continue;
+          }
+          const splitRows = getSplit.all(key + '/*');
+          if (splitRows.length) {
+            for (const row of splitRows) own(changed, row.key, JSON.parse(row.json));
+            continue;
+          }
+          removed.push(key);
+        } else {
+          const row = getKey.get(key);
+          if (row) {
+            own(changed, key, JSON.parse(row.json));
+          } else {
+            const field = key.split('/')[0];
+            const whole = getKey.get(field);
+            if (whole) own(changed, field, JSON.parse(whole.json));
+            else removed.push(key);
+          }
+        }
+      }
+      return { version: current, delta: true, changed, removed };
+    });
+  }
+
   function apply(set, remove, by) {
     const current = version();
     const put = db.prepare('INSERT INTO doc (key, json) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET json = excluded.json');
@@ -132,7 +181,10 @@ function openData(file, { now = () => Date.now() } = {}) {
     return transaction(() => {
       db.exec('DELETE FROM doc');
       db.exec('DELETE FROM save_ids');
-      return { version: apply(Object.entries(data).map(([key, value]) => [key, JSON.stringify(value)]), [], by) };
+      const next = apply(Object.entries(data).map(([key, value]) => [key, JSON.stringify(value)]), [], by);
+      // Mark full document replacement so delta readers resync the complete snapshot.
+      db.prepare('UPDATE saves SET keys = ? WHERE version = ?').run('*', next);
+      return { version: next };
     });
   }
 
@@ -167,7 +219,7 @@ function openData(file, { now = () => Date.now() } = {}) {
   // Low-frequency periodic WAL checkpoint keeps long-running sub-sites from accumulating multi-MB -wal files.
   const walTimer = setInterval(() => { try { db.exec('PRAGMA wal_checkpoint(TRUNCATE)'); } catch {} }, 6 * 60 * 60 * 1000);
   walTimer.unref();
-  return { read, write, replace, purge, lastSaves, close: () => { clearInterval(walTimer); try { db.exec('PRAGMA wal_checkpoint(TRUNCATE)'); } catch {} db.close(); } };
+  return { read, readSince, write, replace, purge, lastSaves, close: () => { clearInterval(walTimer); try { db.exec('PRAGMA wal_checkpoint(TRUNCATE)'); } catch {} db.close(); } };
 }
 
 module.exports = { openData, KEY, MAX_VALUE };

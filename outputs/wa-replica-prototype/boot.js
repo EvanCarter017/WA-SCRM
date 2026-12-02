@@ -173,7 +173,400 @@
     if (existingMember) Object.assign(existingMember, { name: user.name, initial: nextInitial });
     else data.members.push({ id: user.username, name: user.name, initial: nextInitial, role: 'agent', team: '', color: 'jade' });
 
-    let timer = 0, saving = false, pending = null, retryBatch = null, failures = 0, stopped = false, blocked = false;
+    let timer = 0, saving = false, pending = null, retryBatch = null, failures = 0, conflicts = 0, stopped = false, blocked = false;
+    let pulling = null, remoteSyncTimer = 0;
+    const REMOTE_SYNC_MS = 4000;
+    const REQUIRED_ARRAY_FIELDS = new Set(['members', 'accounts', 'tagGroups', 'tags', 'chatGroups', 'customers', 'tasks', 'quickReplies', 'chatArchives', 'roleGroups']);
+    const REQUIRED_MAP_FIELDS = new Set(['messages', 'activities']);
+    const MSG_STATUS_RANK = ['sending', 'unknown', 'failed', 'sent', 'delivered', 'read', 'played'];
+    const cloneVal = value => (value === undefined ? undefined : JSON.parse(JSON.stringify(value)));
+    const safeJson = value => (value === undefined ? undefined : JSON.stringify(value));
+
+    function readCurrentKey(key) {
+      if (!key.includes('/')) return Object.hasOwn(data, key) ? data[key] : undefined;
+      const [field, id] = key.split('/');
+      if (SPLIT_LIST.includes(field)) return Array.isArray(data[field]) ? data[field].find(item => item && item.id === id) : undefined;
+      return data[field] && typeof data[field] === 'object' && Object.hasOwn(data[field], id) ? data[field][id] : undefined;
+    }
+    function writeCurrentKey(key, value) {
+      if (!key.includes('/')) {
+        data[key] = value;
+        return;
+      }
+      const [field, id] = key.split('/');
+      if (SPLIT_LIST.includes(field)) {
+        if (!Array.isArray(data[field])) data[field] = [];
+        const idx = data[field].findIndex(item => item && item.id === id);
+        if (idx >= 0 && data[field][idx] && typeof data[field][idx] === 'object' && value && typeof value === 'object') {
+          // Mutate existing object in place so in-flight async closures keep pointing to live record.
+          const target = data[field][idx];
+          for (const k of Object.keys(target)) if (!Object.hasOwn(value, k)) delete target[k];
+          Object.assign(target, value);
+        } else if (idx >= 0) {
+          data[field][idx] = value;
+        } else {
+          data[field].push(value);
+        }
+        return;
+      }
+      if (!data[field] || typeof data[field] !== 'object' || Array.isArray(data[field])) data[field] = {};
+      data[field][id] = value;
+    }
+    function deleteCurrentKey(key) {
+      if (!key.includes('/')) {
+        if (REQUIRED_ARRAY_FIELDS.has(key)) data[key] = [];
+        else if (REQUIRED_MAP_FIELDS.has(key)) data[key] = {};
+        else delete data[key];
+        return;
+      }
+      const [field, id] = key.split('/');
+      if (SPLIT_LIST.includes(field)) {
+        if (Array.isArray(data[field])) {
+          const idx = data[field].findIndex(item => item && item.id === id);
+          if (idx >= 0) data[field].splice(idx, 1);
+        }
+        return;
+      }
+      if (data[field] && typeof data[field] === 'object') delete data[field][id];
+    }
+
+    function mergeSetArray(baseArr, remoteArr, localArr) {
+      const baseSet = new Set(Array.isArray(baseArr) ? baseArr : []);
+      const remoteList = Array.isArray(remoteArr) ? [...remoteArr] : [];
+      const localList = Array.isArray(localArr) ? localArr : [];
+      const localSet = new Set(localList);
+      const result = [];
+      const seen = new Set();
+      for (const item of remoteList) {
+        if (baseSet.has(item) && !localSet.has(item)) continue;
+        if (!seen.has(item)) { seen.add(item); result.push(item); }
+      }
+      for (const item of localList) {
+        if (!baseSet.has(item) && !seen.has(item)) { seen.add(item); result.push(item); }
+      }
+      return result;
+    }
+    function mergePlainObject(baseObj, remoteObj, localObj) {
+      const b = baseObj && typeof baseObj === 'object' && !Array.isArray(baseObj) ? baseObj : {};
+      const r = remoteObj && typeof remoteObj === 'object' && !Array.isArray(remoteObj) ? remoteObj : {};
+      const l = localObj && typeof localObj === 'object' && !Array.isArray(localObj) ? localObj : {};
+      const out = cloneVal(r);
+      const keys = new Set([...Object.keys(b), ...Object.keys(r), ...Object.keys(l)]);
+      for (const k of keys) {
+        const bJson = safeJson(b[k]), lJson = safeJson(l[k]);
+        if (lJson !== bJson) {
+          if (Object.hasOwn(l, k)) out[k] = cloneVal(l[k]);
+          else delete out[k];
+        }
+      }
+      return out;
+    }
+    function mergeIdArray(baseArr, remoteArr, localArr, idOf = item => item && typeof item === 'object' && typeof item.id === 'string' ? item.id : '') {
+      const bList = Array.isArray(baseArr) ? baseArr : [];
+      const rList = Array.isArray(remoteArr) ? remoteArr : [];
+      const lList = Array.isArray(localArr) ? localArr : [];
+      if (!rList.every(item => idOf(item)) || !lList.every(item => idOf(item))) return cloneVal(lList);
+      const bMap = new Map(bList.map(item => [idOf(item), item]));
+      const lMap = new Map(lList.map(item => [idOf(item), item]));
+      const rMap = new Map(rList.map(item => [idOf(item), item]));
+      const out = [];
+      for (const rItem of rList) {
+        const id = idOf(rItem);
+        const bItem = bMap.get(id), lItem = lMap.get(id);
+        if (!lItem) {
+          // Locally deleted: drop only if remote left it untouched since base.
+          if (bItem && safeJson(rItem) === safeJson(bItem)) continue;
+          out.push(cloneVal(rItem));
+        } else if (safeJson(lItem) === safeJson(bItem)) {
+          out.push(cloneVal(rItem));
+        } else if (safeJson(rItem) === safeJson(bItem)) {
+          out.push(cloneVal(lItem));
+        } else {
+          out.push(mergePlainObject(bItem, rItem, lItem));
+        }
+      }
+      for (const lItem of lList) {
+        const id = idOf(lItem);
+        if (!rMap.has(id) && !bMap.has(id)) out.push(cloneVal(lItem));
+      }
+      return out;
+    }
+    function mergeMessagePair(bm, rm, lm) {
+      const out = cloneVal(rm);
+      const b = bm || {};
+      if (!out.wa && lm.wa) out.wa = lm.wa;
+      if (!out.request && lm.request) out.request = lm.request;
+      if (MSG_STATUS_RANK.indexOf(lm.status) > MSG_STATUS_RANK.indexOf(out.status)) out.status = lm.status;
+      if (lm.revoked && !out.revoked) {
+        Object.assign(out, { text: lm.text, revoked: true, translated: '', type: 'text' });
+        for (const f of ['file', 'media', 'transcript', 'translatedTo', 'reactions', 'starred', 'pinnedAt', 'pinUntil', 'pinSynced', 'pinPermanent', 'quoted', 'forwarded']) delete out[f];
+      } else if (!out.revoked && lm.edited && !out.edited) {
+        out.text = lm.text;
+        out.edited = true;
+        if (lm.translated !== undefined) out.translated = lm.translated;
+        if (lm.translatedTo !== undefined) out.translatedTo = lm.translatedTo;
+      }
+      if (!out.revoked) {
+        if (!out.translated && lm.translated) { out.translated = lm.translated; if (lm.translatedTo) out.translatedTo = lm.translatedTo; }
+        else if (!out.translatedTo && lm.translatedTo) out.translatedTo = lm.translatedTo;
+        if (!out.transcript && lm.transcript) out.transcript = lm.transcript;
+        if (lm.reactions || out.reactions || b.reactions) {
+          const mergedReacts = mergePlainObject(b.reactions, out.reactions, lm.reactions);
+          if (Object.keys(mergedReacts).length) out.reactions = mergedReacts;
+          else delete out.reactions;
+        }
+        if (Boolean(lm.starred) !== Boolean(b.starred)) {
+          if (lm.starred) out.starred = true; else delete out.starred;
+        }
+        if ((lm.pinnedAt || 0) !== (b.pinnedAt || 0)) {
+          if (lm.pinnedAt) Object.assign(out, { pinnedAt: lm.pinnedAt, pinUntil: lm.pinUntil, pinSynced: lm.pinSynced, ...(lm.pinPermanent ? { pinPermanent: true } : {}) });
+          else for (const f of ['pinnedAt', 'pinUntil', 'pinSynced', 'pinPermanent']) delete out[f];
+        }
+        if (!out.adReferral && lm.adReferral) out.adReferral = cloneVal(lm.adReferral);
+        if (!out.quoted && lm.quoted) out.quoted = cloneVal(lm.quoted);
+        if (!out.forwarded && lm.forwarded) out.forwarded = true;
+        for (const f of ['file', 'media', 'mediaAccount', 'mediaChat', 'legacyAccount']) {
+          if (!out[f] && lm[f]) out[f] = cloneVal(lm[f]);
+        }
+      }
+      if (!out.at && lm.at) { out.at = lm.at; if (!out.time && lm.time) out.time = lm.time; }
+      return out;
+    }
+    function mergeMessages(baseList, remoteList, localList) {
+      const bList = Array.isArray(baseList) ? baseList : [];
+      const rList = Array.isArray(remoteList) ? remoteList : [];
+      const lList = Array.isArray(localList) ? localList : [];
+      const waKey = m => (m && m.wa ? `${m.legacyAccount || ''}|${m.wa}` : '');
+      const findIn = (list, m) => {
+        const wk = waKey(m);
+        if (wk) { const hit = list.find(x => waKey(x) === wk); if (hit) return hit; }
+        if (m.request) { const hit = list.find(x => x.request && x.request === m.request); if (hit) return hit; }
+        if (m.id) { const hit = list.find(x => x.id === m.id); if (hit) return hit; }
+        if (m.side === 'out' && !m.wa && ['sending', 'unknown'].includes(m.status)) {
+          const hit = list.find(x => x.side === 'out' && x.wa && x.text === m.text);
+          if (hit) return hit;
+        }
+        if (m.side === 'out' && m.wa) {
+          const hit = list.find(x => x.side === 'out' && !x.wa && ['sending', 'unknown'].includes(x.status) && x.text === m.text);
+          if (hit) return hit;
+        }
+        return null;
+      };
+      const merged = [];
+      for (const rm of rList) {
+        const bm = findIn(bList, rm);
+        const lm = findIn(lList, rm);
+        if (!lm) {
+          // Respect explicit local deletion if remote didn't change this message.
+          if (bm && safeJson(rm) === safeJson(bm)) continue;
+          merged.push(cloneVal(rm));
+        } else if (safeJson(lm) === safeJson(bm)) {
+          merged.push(cloneVal(rm));
+        } else {
+          merged.push(mergeMessagePair(bm, rm, lm));
+        }
+      }
+      for (const lm of lList) {
+        if (findIn(merged, lm)) continue;
+        const bm = findIn(bList, lm);
+        // If present in base and absent on remote, remote deleted it; drop unless locally modified.
+        if (bm && safeJson(lm) === safeJson(bm)) continue;
+        merged.push(cloneVal(lm));
+      }
+      return merged
+        .map((m, idx) => [m, idx])
+        .sort(([a, ia], [b, ib]) => ((a.at || 0) - (b.at || 0)) || (ia - ib))
+        .map(([m]) => m);
+    }
+    function mergeActivities(baseList, remoteList, localList) {
+      const bList = Array.isArray(baseList) ? baseList : [];
+      const rList = Array.isArray(remoteList) ? remoteList : [];
+      const lList = Array.isArray(localList) ? localList : [];
+      const keyOf = item => `${item?.createdAt || ''}|${item?.by || ''}|${item?.text || ''}`;
+      const bSet = new Set(bList.map(keyOf));
+      const seen = new Set();
+      const out = [];
+      for (const item of rList) {
+        const k = keyOf(item);
+        if (!seen.has(k)) { seen.add(k); out.push(cloneVal(item)); }
+      }
+      for (const item of lList) {
+        const k = keyOf(item);
+        if (!seen.has(k) && !bSet.has(k)) { seen.add(k); out.push(cloneVal(item)); }
+      }
+      out.sort((a, b) => (Date.parse(b?.createdAt || '') || 0) - (Date.parse(a?.createdAt || '') || 0));
+      return out;
+    }
+    function mergeCustomer(baseC, remoteC, localC) {
+      const b = baseC && typeof baseC === 'object' ? baseC : {};
+      const r = remoteC && typeof remoteC === 'object' ? remoteC : {};
+      const l = localC && typeof localC === 'object' ? localC : {};
+      const out = cloneVal(r);
+      const keys = new Set([...Object.keys(b), ...Object.keys(r), ...Object.keys(l)]);
+      for (const k of keys) {
+        if (k === 'tags' || k === 'groups') {
+          if (Array.isArray(r[k]) || Array.isArray(l[k])) out[k] = mergeSetArray(b[k], r[k], l[k]);
+          continue;
+        }
+        if (k === 'orders') {
+          if (Array.isArray(r.orders) || Array.isArray(l.orders)) {
+            out.orders = mergeIdArray(b.orders, r.orders, l.orders, o => String(o?.id || o?.number || '').trim());
+          }
+          continue;
+        }
+        if (k === 'qualification') {
+          if (r.qualification || l.qualification) out.qualification = mergePlainObject(b.qualification, r.qualification, l.qualification);
+          continue;
+        }
+        if (k === 'unread') {
+          const bU = Number(b.unread || 0), rU = Number(r.unread || 0), lU = Number(l.unread || 0);
+          if (lU === bU) out.unread = rU;
+          else if (rU === bU) out.unread = lU;
+          else {
+            const rAt = Number(r.lastAt || 0), lAt = Number(l.lastAt || 0);
+            out.unread = lAt > rAt ? lU : rAt > lAt ? rU : Math.min(rU, lU);
+          }
+          continue;
+        }
+        if (k === 'lastAt' || k === 'last' || k === 'preview' || k === 'translation') continue;
+        if (k === 'waChat') {
+          const rChat = String(r.waChat || ''), lChat = String(l.waChat || '');
+          if (/@lid$/.test(lChat) && !/@lid$/.test(rChat)) out.waChat = lChat;
+          else if (/@lid$/.test(rChat)) out.waChat = rChat;
+          else if (lChat !== String(b.waChat || '') && lChat) out.waChat = lChat;
+          continue;
+        }
+        const bJson = safeJson(b[k]), lJson = safeJson(l[k]);
+        if (lJson !== bJson) {
+          if (Object.hasOwn(l, k)) out[k] = cloneVal(l[k]);
+          else delete out[k];
+        }
+      }
+      const rAt = Number(r.lastAt || 0), lAt = Number(l.lastAt || 0);
+      const newer = lAt > rAt ? l : r;
+      for (const k of ['lastAt', 'last', 'preview', 'translation']) {
+        if (Object.hasOwn(newer, k)) out[k] = cloneVal(newer[k]);
+      }
+      return out;
+    }
+    function mergeKeyValue(key, baseVal, remoteVal, localVal) {
+      if (key === 'waCursor') return Math.max(Number(remoteVal) || 0, Number(localVal) || 0);
+      if (key.startsWith('messages/')) return mergeMessages(baseVal, remoteVal, localVal);
+      if (key.startsWith('activities/')) return mergeActivities(baseVal, remoteVal, localVal);
+      if (key.startsWith('customers/')) return mergeCustomer(baseVal, remoteVal, localVal);
+      if (['tasks', 'tags', 'tagGroups', 'chatGroups', 'accounts', 'quickReplies', 'members', 'roleGroups', 'chatArchives'].includes(key)) {
+        return mergeIdArray(baseVal, remoteVal, localVal);
+      }
+      if (baseVal && typeof baseVal === 'object' && !Array.isArray(baseVal) && remoteVal && typeof remoteVal === 'object' && !Array.isArray(remoteVal) && localVal && typeof localVal === 'object' && !Array.isArray(localVal)) {
+        return mergePlainObject(baseVal, remoteVal, localVal);
+      }
+      return cloneVal(localVal);
+    }
+
+    // Applies a server delta (or full snapshot) into local `data` using 3-way merge against `synced`, advancing
+    // `version` and `synced` to the server's state while preserving any concurrent local modifications.
+    function applyRemoteSync(body) {
+      if (!body || typeof body.version !== 'number') return { applied: false, changedKeys: [], removedKeys: [] };
+      const changedMap = new Map();
+      const removedSet = new Set();
+      if (body.delta === true) {
+        const rawChanged = body.changed && typeof body.changed === 'object' ? body.changed : {};
+        for (const [key, val] of Object.entries(rawChanged)) {
+          if (!key.includes('/') && SPLIT.includes(key) && val && typeof val === 'object' && !Array.isArray(val)) {
+            const incomingIds = new Set(Object.keys(val));
+            for (const sk of synced.keys()) if (sk.startsWith(key + '/') && !incomingIds.has(sk.slice(key.length + 1))) removedSet.add(sk);
+            for (const [id, part] of Object.entries(val)) changedMap.set(key + '/' + id, part);
+            synced.delete(key);
+          } else if (!key.includes('/') && SPLIT_LIST.includes(key) && Array.isArray(val)) {
+            const seen = new Set();
+            const splittable = val.every(item => item && typeof item === 'object' && typeof item.id === 'string' && PART_ID.test(item.id) && !seen.has(item.id) && seen.add(item.id));
+            if (splittable) {
+              for (const sk of synced.keys()) if (sk.startsWith(key + '/') && !seen.has(sk.slice(key.length + 1))) removedSet.add(sk);
+              for (const item of val) changedMap.set(key + '/' + item.id, item);
+              synced.delete(key);
+            } else {
+              changedMap.set(key, val);
+            }
+          } else {
+            changedMap.set(key, val);
+          }
+        }
+        for (const key of Array.isArray(body.removed) ? body.removed : []) {
+          if (!key.includes('/') && (SPLIT.includes(key) || SPLIT_LIST.includes(key))) {
+            for (const sk of synced.keys()) if (sk.startsWith(key + '/')) removedSet.add(sk);
+          }
+          removedSet.add(key);
+        }
+      } else if (body.data && typeof body.data === 'object') {
+        const remoteParts = new Map(parts(body.data));
+        for (const [key, val] of remoteParts) {
+          if (safeJson(val) !== synced.get(key)) changedMap.set(key, val);
+        }
+        for (const key of synced.keys()) {
+          if (!remoteParts.has(key)) removedSet.add(key);
+        }
+      }
+      const changedKeys = [];
+      const removedKeys = [];
+      for (const [key, remoteVal] of changedMap) {
+        const remoteJson = safeJson(remoteVal);
+        const baseJson = synced.get(key);
+        const localVal = readCurrentKey(key);
+        const localJson = safeJson(localVal);
+        synced.set(key, remoteJson);
+        if (localJson === remoteJson) continue;
+        if (localJson === baseJson || localVal === undefined) {
+          writeCurrentKey(key, cloneVal(remoteVal));
+        } else {
+          const baseVal = baseJson === undefined ? undefined : JSON.parse(baseJson);
+          const mergedVal = mergeKeyValue(key, baseVal, remoteVal, localVal);
+          writeCurrentKey(key, mergedVal);
+        }
+        changedKeys.push(key);
+      }
+      for (const key of removedSet) {
+        if (changedMap.has(key)) continue;
+        const baseJson = synced.get(key);
+        const localVal = readCurrentKey(key);
+        const localJson = safeJson(localVal);
+        synced.delete(key);
+        if (localVal === undefined) continue;
+        if (localJson === baseJson) {
+          deleteCurrentKey(key);
+          removedKeys.push(key);
+        }
+      }
+      version = body.version;
+      const applied = changedKeys.length > 0 || removedKeys.length > 0;
+      if (applied) {
+        window.dispatchEvent(new CustomEvent('wa-remote-synced', { detail: { version, changedKeys, removedKeys } }));
+      }
+      return { applied, changedKeys, removedKeys };
+    }
+
+    async function pullRemoteChanges({ fromConflict = false } = {}) {
+      if (stopped) return { ok: false, applied: false };
+      if (pulling) return pulling;
+      if (!fromConflict && saving) return { ok: false, applied: false };
+      pulling = (async () => {
+        try {
+          const answer = await request(`/api/data?since=${version}`, { timeout: SAVE_TIMEOUT });
+          if (stopped) return { ok: false, applied: false };
+          if (answer.status === 401) {
+            stop('登录已失效', '请刷新页面后重新登录；本页最近一次修改没有保存。');
+            return { ok: false, applied: false };
+          }
+          if (answer.status !== 200 || typeof answer.body?.version !== 'number') return { ok: false, applied: false };
+          const result = applyRemoteSync(answer.body);
+          return { ok: true, ...result };
+        } catch {
+          return { ok: false, applied: false };
+        } finally {
+          pulling = null;
+        }
+      })();
+      return pulling;
+    }
     const note = text => {
       const toast = $('#toast');
       toast.textContent = text;
@@ -193,6 +586,7 @@
     function stop(title, notice) {
       stopped = true;
       clearTimeout(timer);
+      clearInterval(remoteSyncTimer);
       show(title, notice, null, { leave: true });
       screen.leave.textContent = '刷新页面';
       screen.leave.dataset.reload = '1';
@@ -244,6 +638,7 @@
         version = answer.body.version;
         retryBatch = null;
         blocked = false;
+        conflicts = 0;
         for (const key of Object.keys(batch.set)) synced.set(key, batch.snapshot.get(key));
         for (const key of batch.remove) synced.delete(key);
         if (failures) note('');
@@ -251,8 +646,19 @@
         if (batch.rest) pending ??= window.WA_SITE.data;
         if (pending) timer = setTimeout(flush, batch.rest || replaying ? 0 : SAVE_DELAY);
       } else if (answer.status === 409) {
+        // Another device (e.g., phone + desktop logged in simultaneously) saved a newer version:
+        // pull the remote delta, 3-way merge in place, and rebase-retry cleanly without kicking this device off.
         retryBatch = null;
-        stop('数据已在别处更新', '这个子站的数据刚刚在另一个页面或设备上被修改。请刷新后继续；本页最近一次修改没有保存。');
+        conflicts += 1;
+        const pulled = await pullRemoteChanges({ fromConflict: true });
+        if (stopped) return;
+        pending = window.WA_SITE.data;
+        if (pulled.ok && conflicts <= 4) {
+          if (keepalive) return;
+          return saveNow();
+        }
+        const delay = Math.min(8000, 300 * 2 ** Math.min(conflicts, 5));
+        timer = setTimeout(flush, delay);
       } else if (answer.status === 401) {
         retryBatch = null;
         stop('登录已失效', '请刷新页面后重新登录；本页最近一次修改没有保存。');
@@ -313,15 +719,22 @@
       }
       if (saving || pending || retryBatch || stopped || failures) return false;
       const beforeRef = data[field];
-      saving = true;
-      let answer;
-      try {
-        answer = await request('/api/data', { method: 'DELETE', timeout: SAVE_TIMEOUT, body: { baseVersion: version, field } });
-      } catch {
-        answer = { status: 0, body: {} };
+      let answer = { status: 0, body: {} };
+      for (let attempt = 0; attempt < 3 && !stopped; attempt += 1) {
+        saving = true;
+        try {
+          answer = await request('/api/data', { method: 'DELETE', timeout: SAVE_TIMEOUT, body: { baseVersion: version, field } });
+        } catch {
+          answer = { status: 0, body: {} };
+        }
+        saving = false;
+        if (answer.status === 409) {
+          const pulled = await pullRemoteChanges({ fromConflict: true });
+          if (!pulled.ok) break;
+          continue;
+        }
+        break;
       }
-      saving = false;
-      if (answer.status === 409) stop('数据已在别处更新', '这个子站的数据刚刚在另一个页面或设备上被修改。请刷新后继续；本页最近一次修改没有保存。');
       if (answer.status === 401) stop('登录已失效', '请刷新页面后重新登录；本页最近一次修改没有保存。');
       if (answer.status === 200) {
         version = answer.body.version;
@@ -378,11 +791,21 @@
       return sharedInflight;
     }
     document.addEventListener('visibilitychange', () => {
-      if (document.visibilityState === 'visible' && !stopped) refreshShared(false);
+      if (document.visibilityState === 'visible' && !stopped) {
+        refreshShared(false);
+        pullRemoteChanges();
+      }
     });
+    window.addEventListener('focus', () => {
+      if (!stopped && !document.hidden) pullRemoteChanges();
+    });
+    remoteSyncTimer = setInterval(() => {
+      if (!stopped && !document.hidden && !saving && !pulling) pullRemoteChanges();
+    }, REMOTE_SYNC_MS);
     window.WA_SITE = { user, site, data, save, idle, signOut, halt: stop, halted: () => stopped, purge };
     window.WA_SITE.shared = shared;
     window.WA_SITE.refreshShared = refreshShared;
+    window.WA_SITE.syncNow = () => pullRemoteChanges();
     $('#subsite-login').hidden = true;
     $('#app-shell').hidden = false;
     $('.skip-link').hidden = false;
@@ -1431,6 +1854,34 @@
       permission: permState,
       brandSvg: BRAND_SVG_RAW,
     };
+  })();
+
+  // Sync mobile visualViewport height (--app-vh) & keyboard open state so iOS/Android soft keyboards
+  // keep the chat composer visible and scroll cleanly without pushing the topbar off-screen.
+  (() => {
+    const root = document.documentElement;
+    const syncVh = () => {
+      const vv = window.visualViewport;
+      const h = vv ? Math.round(vv.height) : window.innerHeight;
+      if (h > 180) root.style.setProperty('--app-vh', `${h}px`);
+      const kbOpen = Boolean(vv && window.innerHeight - vv.height > 120);
+      root.classList.toggle('is-kb-open', kbOpen);
+      if (kbOpen) {
+        const box = document.getElementById('messages');
+        if (box && box.scrollHeight - box.clientHeight - box.scrollTop < 260) {
+          requestAnimationFrame(() => { box.scrollTop = box.scrollHeight; });
+        }
+      }
+    };
+    syncVh();
+    window.addEventListener('resize', syncVh, { passive: true });
+    window.addEventListener('orientationchange', () => setTimeout(syncVh, 120), { passive: true });
+    if (window.visualViewport) {
+      window.visualViewport.addEventListener('resize', syncVh, { passive: true });
+      window.visualViewport.addEventListener('scroll', () => {
+        if (window.scrollY !== 0) window.scrollTo(0, 0);
+      }, { passive: true });
+    }
   })();
 
   begin();

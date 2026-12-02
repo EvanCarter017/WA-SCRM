@@ -1648,7 +1648,16 @@ function create({ dir, siteId = 'default', now, workspaces = null }) {
     'GET /api/data': req => {
       const user = signedIn(req);
       if (!mayRead(user)) throw problem('forbidden');
-      const asked = new URL(req.url, 'http://localhost').searchParams.get('fields');
+      const url = new URL(req.url, 'http://localhost');
+      const asked = url.searchParams.get('fields');
+      const sinceRaw = url.searchParams.get('since');
+      if (sinceRaw !== null) {
+        if (asked !== null || !/^\d+$/.test(sinceRaw)) throw problem('invalid-request');
+        const since = Number(sinceRaw);
+        if (!Number.isSafeInteger(since)) throw problem('invalid-request');
+        if (user.role !== 'agent') console.log(`site data read user=${user.username} role=${user.role} site=${siteId} since=${since}`);
+        return { body: data.readSince(since) };
+      }
       const fields = asked === null ? null : asked.split(',');
       if (fields && (fields.length > 20 || !fields.every(field => FIELD.test(field)))) throw problem('invalid-request');
       // Who is not the sub-site's own employee leaves a line for every read: who, which sub-site, which fields.

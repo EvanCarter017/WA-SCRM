@@ -428,8 +428,18 @@ function create({ dir, siteId, site, now = () => Date.now(), sync = { every: SYN
       else if (session && session.status !== 'created' && session.status !== 'initializing') clearScanTimer(row.id);
     }
   }
-  // The page that reads the event feed. Another page that claims the feed takes it over.
-  let holder = null;
+  // Multiple devices/tabs of the same agent sub-site can subscribe to the event feed concurrently without kicking
+  // each other off. An explicit { exclusive: true } claim still enforces single-client takeover when requested.
+  const activeClients = new Map();
+  const CLIENT_TTL_MS = 10 * 60 * 1000;
+  let exclusiveHolder = null;
+  const touchClient = id => {
+    const nowMs = Date.now();
+    activeClients.set(id, nowMs);
+    if (activeClients.size > 32) {
+      for (const [k, ts] of activeClients) if (nowMs - ts > CLIENT_TTL_MS) activeClients.delete(k);
+    }
+  };
 
   function signedIn(req) {
     const user = site.authenticate(req);
@@ -889,10 +899,17 @@ function create({ dir, siteId, site, now = () => Date.now(), sync = { every: SYN
     },
     'POST /api/wa/claim': async req => {
       employee(req);
-      const { client } = await readJson(req);
+      const { client, exclusive = false } = await readJson(req);
       if (typeof client !== 'string' || !CLIENT.test(client)) throw problem('invalid-request');
-      holder = client;
-      wake();
+      if (exclusive === true) {
+        exclusiveHolder = client;
+        activeClients.clear();
+        touchClient(client);
+        wake();
+      } else {
+        if (exclusiveHolder && exclusiveHolder !== client) exclusiveHolder = null;
+        touchClient(client);
+      }
       return { ok: true, last: store.lastEvent() };
     },
     'GET /api/wa/events': async (req, url) => {
@@ -901,9 +918,9 @@ function create({ dir, siteId, site, now = () => Date.now(), sync = { every: SYN
       const after = Number(url.searchParams.get('after') || 0);
       const wait = Math.min(MAX_WAIT_SECONDS, Number(url.searchParams.get('wait') || 0));
       if (!CLIENT.test(client) || !Number.isInteger(after) || after < 0 || !(wait >= 0)) throw problem('invalid-request');
-      holder ??= client;
+      touchClient(client);
       const read = () => {
-        if (holder !== client) throw problem('taken-over');
+        if (exclusiveHolder && exclusiveHolder !== client) throw problem('taken-over');
         const rows = store.eventsAfter(after, FEED_PAGE);
         if (!rows.length) return null;
         // A receipt can reach the link before the message it is about — a message that was on the phone already
