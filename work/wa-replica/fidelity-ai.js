@@ -496,10 +496,11 @@
   // Whether the shortcut can translate for this customer: the relay is in use, translating replies is switched
   // on, and the customer has a language.
   const aiShortcutReady = c => aiRuntime.provider === 'server' && aiCapEnabled('translate.outbound') && Boolean(aiCustomerLanguage(c));
-  // The gear beside the customer's language. Shown only while the relay is in use, like the send guard's switch.
+  // The gear beside the customer's language on desktop; replaced by an explicit 「翻译」 button on mobile.
   function aiShortcutGear() {
-    if (aiRuntime.provider !== 'server') return '';
-    return `<button type="button" class="icon-button ai-shortcut-gear" data-ai-shortcut aria-label="翻译快捷键设置" title="翻译快捷键：${esc(aiShortcutLabel(aiShortcut()))}">${icon('Settings')}</button>`;
+    const mobBtn = `<button type="button" class="composer-chip ai-mob-translate-btn" data-ai-translate-now aria-label="翻译当前输入">${icon('Languages')}<span>翻译</span></button>`;
+    if (aiRuntime.provider !== 'server') return mobBtn;
+    return `<button type="button" class="icon-button ai-shortcut-gear" data-ai-shortcut aria-label="翻译快捷键设置" title="翻译快捷键：${esc(aiShortcutLabel(aiShortcut()))}">${icon('Settings')}</button>` + mobBtn;
   }
   // The panel under the gear. Its field records the next key press once it is clicked (or Enter or Space is pressed
   // on it): any key, with or without modifier keys, or modifier keys on their own. Until then Tab and Escape keep
@@ -538,20 +539,25 @@
     render();
     toast(`翻译快捷键已设为 ${aiShortcutLabel(combo)}。`);
   };
-  // Translates what is typed, when the shortcut is pressed. Nothing is sent.
-  function aiTranslateByShortcut() {
+  // Translates what is typed, when the shortcut is pressed or the explicit mobile translate button is tapped. Nothing is sent.
+  function aiTranslateByShortcut(explicit = false) {
     const c = selectedCustomer(), box = $('#composer-text'), text = box ? box.value.trim() : '';
-    if (!c || !text) return;
+    if (!c) return;
+    if (!text) {
+      if (explicit) toast('请先输入要翻译的内容。');
+      return;
+    }
     if (aiRuntime.provider !== 'server') return toast('没有可用的翻译服务，无法翻译。');
     if (!aiCapEnabled('translate.outbound')) return toast('「发送前翻译」已由技术运维停用。');
     if (!aiCustomerLanguage(c)) return toast('请先在上方选择客户语言。');
     if (aiDraftPending.has(c.id)) return toast('正在翻译，请稍候。');
     const d = draft(c);
-    if (d.translated && d.source === text) return toast(aiEnterTaken() ? '译文已在消息框上方，点击「发送」即可发出。' : '译文已在消息框上方，按 Enter 发送。');
+    if (d.translated && d.source === text) return toast(aiEnterTaken() ? '译文已在消息框上方，点击「发送」即可发出。' : '译文已在消息框上方，点击「发送译文」或按 Enter 发送。');
     const targetLang = aiCustomerLanguage(c);
     const request = {};
     aiDraftPending.set(c.id, request);
     aiRefreshDraftPreview(c);
+    aiSyncTranslateBtn(c);
     aiRun('translate.outbound', aiOutboundInput(c, text), { customerId: c.id }).then(result => {
       if (aiDraftPending.get(c.id) === request) aiDraftPending.delete(c.id);
       const current = ui.drafts[c.id];
@@ -566,10 +572,19 @@
         delete current.rewritten;
         delete current.meaning;
         persist();
-        toast(`已译为${targetLang}，${aiEnterTaken() ? '点击「发送」发出译文' : '按 Enter 发送译文'}。`);
+        toast(`已译为${targetLang}，${explicit ? '点击「发送译文」即可发出' : (aiEnterTaken() ? '点击「发送」发出译文' : '按 Enter 发送译文')}。`);
       }
       aiRefreshDraftPreview(c);
+      aiSyncTranslateBtn(c);
     });
+  }
+  function aiSyncTranslateBtn(c) {
+    const btn = document.querySelector('[data-ai-translate-now]');
+    if (!btn) return;
+    const busy = Boolean(c && aiDraftPending.has(c.id));
+    btn.classList.toggle('is-translating', busy);
+    const lbl = btn.querySelector('span:last-child');
+    if (lbl) lbl.textContent = busy ? '翻译中…' : '翻译';
   }
   // Key presses. In the message box the shortcut translates — these listeners come before the page's own one,
   // which sends on Enter, so a shortcut with Enter does not send; nothing counts while an input method composes.
@@ -1525,6 +1540,7 @@
       return;
     }
     if (event.target.closest?.('[data-ai-shortcut]')) aiShortcutOpen();
+    if (event.target.closest?.('[data-ai-translate-now]')) { aiTranslateByShortcut(true); return; }
     if (event.target.closest?.('[data-ai-rewrite]')) aiRewriteOpen();
     const ghostAct = event.target.closest?.('[data-ai-ghost-act]');
     if (ghostAct) {
@@ -1616,6 +1632,7 @@
       if (ghostTa) ghostTa.style.height = Math.min(220, Math.max(66, ghostTa.scrollHeight + 4)) + 'px';
       const activeC = selectedCustomer(), sendBtn = document.querySelector('[data-action="send"]');
       if (sendBtn) sendBtn.classList.toggle('is-translating', Boolean(activeC && aiDraftPending.has(activeC.id)));
+      aiSyncTranslateBtn(activeC);
     } else aiResetVoiceDwell();
     if (aiHalted()) { aiResetVoiceDwell(); return aiStopQueues(); }
     const box = $('#messages'), c = ui.view === 'inbox' && box ? customer(box.dataset.customer) : null;

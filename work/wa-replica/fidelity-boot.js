@@ -945,14 +945,56 @@
           '<img class="wa-lb-img" alt="图片预览" draggable="false">' +
           '<button type="button" class="wa-lb-nav wa-lb-next" data-lb="next" title="下一张 (→)" aria-label="下一张"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><polyline points="9 18 15 12 9 6"/></svg></button>' +
         '</div>' +
-        '<div class="wa-lb-caption" hidden></div>';
+        '<div class="wa-lb-caption" hidden></div>' +
+        '<div class="wa-lb-mob-dock" aria-label="图片快捷操作">' +
+          '<button type="button" class="wa-lb-dock-btn wa-lb-dock-nav" data-lb="prev" aria-label="上一张"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><polyline points="15 18 9 12 15 6"/></svg></button>' +
+          '<button type="button" class="wa-lb-dock-btn wa-lb-dock-zoom" data-lb="toggleZoom" aria-label="缩放图片"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/><line x1="11" y1="8" x2="11" y2="14"/><line x1="8" y1="11" x2="14" y2="11"/></svg><span class="wa-lb-dock-zoom-lbl">放大</span></button>' +
+          '<button type="button" class="wa-lb-dock-btn" data-lb="rotate" aria-label="旋转 90 度"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><polyline points="21 3 21 9 15 9"/></svg><span>旋转</span></button>' +
+          '<a class="wa-lb-dock-btn wa-lb-download" download aria-label="保存原图"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg><span>保存</span></a>' +
+          '<button type="button" class="wa-lb-dock-btn wa-lb-dock-nav" data-lb="next" aria-label="下一张"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><polyline points="9 18 15 12 9 6"/></svg></button>' +
+        '</div>';
       document.body.appendChild(dlg);
 
       const img = dlg.querySelector('.wa-lb-img');
       const stage = dlg.querySelector('.wa-lb-stage');
       let lbBackdropDown = null;
 
+      function clampPan() {
+        if (st.scale <= 1.02) { st.tx = 0; st.ty = 0; return; }
+        const sr = stage.getBoundingClientRect();
+        const iw = img.offsetWidth || sr.width;
+        const ih = img.offsetHeight || sr.height;
+        const rotated = st.rotate % 180 !== 0;
+        const bw = (rotated ? ih : iw) * st.scale;
+        const bh = (rotated ? iw : ih) * st.scale;
+        const maxX = Math.max(0, (bw - sr.width) / 2 + 28);
+        const maxY = Math.max(0, (bh - sr.height) / 2 + 28);
+        st.tx = Math.max(-maxX, Math.min(maxX, st.tx));
+        st.ty = Math.max(-maxY, Math.min(maxY, st.ty));
+      }
+
+      function zoomAround(nextScale, clientX, clientY) {
+        const clamped = clampScale(nextScale);
+        if (clamped <= 1.02) {
+          st.scale = 1;
+          st.tx = 0;
+          st.ty = 0;
+          applyTransform();
+          return;
+        }
+        const sr = stage.getBoundingClientRect();
+        const cx = sr.left + sr.width / 2;
+        const cy = sr.top + sr.height / 2;
+        const ratio = clamped / (st.scale || 1);
+        st.tx = (clientX - cx) - ((clientX - cx) - st.tx) * ratio;
+        st.ty = (clientY - cy) - ((clientY - cy) - st.ty) * ratio;
+        st.scale = clamped;
+        clampPan();
+        applyTransform();
+      }
+
       dlg.addEventListener('pointerdown', event => {
+        if (event.pointerType === 'touch') return;
         lbBackdropDown = event.button === 0 && (event.target === stage || event.target === dlg)
           ? { x: event.clientX, y: event.clientY }
           : null;
@@ -967,8 +1009,12 @@
           if (act === 'close') dlg.close();
           else if (act === 'in') setZoom(st.scale + 0.25);
           else if (act === 'out') setZoom(st.scale - 0.25);
+          else if (act === 'toggleZoom') {
+            if (st.scale > 1.08) { st.scale = 1; st.tx = 0; st.ty = 0; applyTransform(); }
+            else setZoom(2.2);
+          }
           else if (act === 'reset') { st.scale = 1; st.rotate = 0; st.tx = 0; st.ty = 0; applyTransform(); }
-          else if (act === 'rotate') { st.rotate = (st.rotate + 90) % 360; applyTransform(); }
+          else if (act === 'rotate') { st.rotate = (st.rotate + 90) % 360; clampPan(); applyTransform(); }
           else if (act === 'prev') showAt(st.index - 1);
           else if (act === 'next') showAt(st.index + 1);
           return;
@@ -981,9 +1027,8 @@
 
       img.addEventListener('dblclick', event => {
         event.preventDefault();
-        if (st.scale > 1.05) { st.scale = 1; st.tx = 0; st.ty = 0; }
-        else setZoom(2);
-        applyTransform();
+        if (st.scale > 1.05) { st.scale = 1; st.tx = 0; st.ty = 0; applyTransform(); }
+        else zoomAround(2.2, event.clientX, event.clientY);
       });
 
       stage.addEventListener('wheel', event => {
@@ -992,7 +1037,7 @@
       }, { passive: false });
 
       img.addEventListener('pointerdown', event => {
-        if (event.button !== 0 || st.scale <= 1) return;
+        if (event.pointerType === 'touch' || event.button !== 0 || st.scale <= 1) return;
         st.dragging = true;
         st.moved = false;
         st.startX = event.clientX;
@@ -1003,11 +1048,12 @@
         img.setPointerCapture?.(event.pointerId);
       });
       img.addEventListener('pointermove', event => {
-        if (!st.dragging) return;
+        if (!st.dragging || event.pointerType === 'touch') return;
         const dx = event.clientX - st.startX, dy = event.clientY - st.startY;
         if (Math.abs(dx) > 3 || Math.abs(dy) > 3) st.moved = true;
         st.tx = st.baseTx + dx;
         st.ty = st.baseTy + dy;
+        clampPan();
         applyTransform();
       });
       const stopDrag = () => {
@@ -1018,22 +1064,178 @@
       img.addEventListener('pointerup', stopDrag);
       img.addEventListener('pointercancel', stopDrag);
 
-      // Mobile touch swipe left/right inside lightbox to switch between images when not zoomed.
-      let swipeStart = null;
+      // Native mobile multi-touch gesture engine:
+      // 2-finger pinch-to-zoom, 1-finger pan when zoomed, double-tap zoom, swipe-down to dismiss, swipe left/right to browse.
+      let touchMode = null; // 'pinch' | 'pan' | 'drag'
+      let pinchStart = null;
+      let dragStart = null;
+      let dragAxis = null; // 'dismiss' | 'swipe'
+      let lastTap = { time: 0, x: 0, y: 0 };
+
+      const resetDismissVisual = () => {
+        dlg.style.removeProperty('--lb-bg-alpha');
+      };
+
       stage.addEventListener('touchstart', event => {
-        if (event.touches.length !== 1 || st.scale > 1.05 || st.items.length <= 1) { swipeStart = null; return; }
-        swipeStart = { x: event.touches[0].clientX, y: event.touches[0].clientY };
-      }, { passive: true });
-      stage.addEventListener('touchend', event => {
-        if (!swipeStart || !event.changedTouches.length) return;
-        const dx = event.changedTouches[0].clientX - swipeStart.x;
-        const dy = event.changedTouches[0].clientY - swipeStart.y;
-        swipeStart = null;
-        if (Math.abs(dx) > 48 && Math.abs(dx) > Math.abs(dy) * 1.3) {
-          if (dx < 0) showAt(st.index + 1);
-          else showAt(st.index - 1);
+        if (event.target.closest?.('[data-lb]')) return;
+        if (event.touches.length === 2) {
+          event.preventDefault();
+          const [t1, t2] = event.touches;
+          touchMode = 'pinch';
+          dragStart = null;
+          dragAxis = null;
+          resetDismissVisual();
+          img.classList.add('is-dragging');
+          pinchStart = {
+            dist: Math.max(10, Math.hypot(t1.clientX - t2.clientX, t1.clientY - t2.clientY)),
+            midX: (t1.clientX + t2.clientX) / 2,
+            midY: (t1.clientY + t2.clientY) / 2,
+            scale: st.scale,
+            tx: st.tx,
+            ty: st.ty,
+          };
+          return;
         }
-      }, { passive: true });
+        if (event.touches.length === 1) {
+          const t = event.touches[0];
+          dragAxis = null;
+          dragStart = {
+            x: t.clientX,
+            y: t.clientY,
+            baseTx: st.tx,
+            baseTy: st.ty,
+            moved: false,
+            onImg: event.target === img,
+            onBg: event.target === stage || event.target === dlg,
+          };
+          touchMode = st.scale > 1.05 ? 'pan' : 'drag';
+          img.classList.add('is-dragging');
+        }
+      }, { passive: false });
+
+      stage.addEventListener('touchmove', event => {
+        if (touchMode === 'pinch' && event.touches.length === 2 && pinchStart) {
+          event.preventDefault();
+          const [t1, t2] = event.touches;
+          const dist = Math.max(10, Math.hypot(t1.clientX - t2.clientX, t1.clientY - t2.clientY));
+          const midX = (t1.clientX + t2.clientX) / 2;
+          const midY = (t1.clientY + t2.clientY) / 2;
+          const nextScale = Math.min(4, Math.max(0.85, pinchStart.scale * (dist / pinchStart.dist)));
+          const sr = stage.getBoundingClientRect();
+          const cx = sr.left + sr.width / 2;
+          const cy = sr.top + sr.height / 2;
+          const ratio = nextScale / pinchStart.scale;
+          st.scale = nextScale;
+          st.tx = (midX - cx) - ((pinchStart.midX - cx) - pinchStart.tx) * ratio;
+          st.ty = (midY - cy) - ((pinchStart.midY - cy) - pinchStart.ty) * ratio;
+          applyTransform();
+          return;
+        }
+        if (event.touches.length !== 1 || !dragStart) return;
+        const t = event.touches[0];
+        const dx = t.clientX - dragStart.x;
+        const dy = t.clientY - dragStart.y;
+        if (Math.hypot(dx, dy) > 8) dragStart.moved = true;
+
+        if (touchMode === 'pan') {
+          event.preventDefault();
+          st.tx = dragStart.baseTx + dx;
+          st.ty = dragStart.baseTy + dy;
+          clampPan();
+          applyTransform();
+          return;
+        }
+        if (touchMode === 'drag') {
+          if (!dragAxis && (Math.abs(dx) > 12 || Math.abs(dy) > 12)) {
+            if (dy > 12 && dy > Math.abs(dx) * 1.1) dragAxis = 'dismiss';
+            else if (Math.abs(dx) > 12 && Math.abs(dx) > Math.abs(dy) * 1.1 && st.items.length > 1) dragAxis = 'swipe';
+          }
+          if (dragAxis === 'dismiss') {
+            event.preventDefault();
+            const pull = Math.max(0, dy);
+            const shrink = Math.max(0.82, 1 - pull / 900);
+            const alpha = Math.max(0.2, 0.92 - pull / 320);
+            dlg.style.setProperty('--lb-bg-alpha', alpha.toFixed(2));
+            img.style.transform = `translate(${dx * 0.25}px, ${pull}px) scale(${shrink}) rotate(${st.rotate}deg)`;
+          } else if (dragAxis === 'swipe') {
+            event.preventDefault();
+            const atEdge = (dx > 0 && st.index === 0) || (dx < 0 && st.index === st.items.length - 1);
+            img.style.transform = `translate(${atEdge ? dx * 0.3 : dx}px, 0px) scale(1) rotate(${st.rotate}deg)`;
+          }
+        }
+      }, { passive: false });
+
+      stage.addEventListener('touchend', event => {
+        if (touchMode === 'pinch') {
+          if (event.touches.length < 2) {
+            img.classList.remove('is-dragging');
+            pinchStart = null;
+            touchMode = null;
+            if (st.scale < 1.06) { st.scale = 1; st.tx = 0; st.ty = 0; }
+            else { st.scale = clampScale(st.scale); clampPan(); }
+            applyTransform();
+          }
+          return;
+        }
+        if (!dragStart || !event.changedTouches.length) {
+          img.classList.remove('is-dragging');
+          touchMode = null;
+          return;
+        }
+        const t = event.changedTouches[0];
+        const dx = t.clientX - dragStart.x;
+        const dy = t.clientY - dragStart.y;
+        const info = dragStart;
+        const axis = dragAxis;
+        dragStart = null;
+        dragAxis = null;
+        touchMode = null;
+        img.classList.remove('is-dragging');
+        resetDismissVisual();
+
+        if (axis === 'dismiss') {
+          if (dy > 85) { dlg.close(); return; }
+          applyTransform();
+          return;
+        }
+        if (axis === 'swipe') {
+          if (dx < -54 && st.index < st.items.length - 1) { showAt(st.index + 1); return; }
+          if (dx > 54 && st.index > 0) { showAt(st.index - 1); return; }
+          applyTransform();
+          return;
+        }
+        if (!info.moved) {
+          if (info.onBg) {
+            event.preventDefault();
+            dlg.close();
+            return;
+          }
+          if (info.onImg) {
+            const now = Date.now();
+            if (now - lastTap.time < 280 && Math.hypot(t.clientX - lastTap.x, t.clientY - lastTap.y) < 32) {
+              event.preventDefault();
+              lastTap = { time: 0, x: 0, y: 0 };
+              if (st.scale > 1.08) { st.scale = 1; st.tx = 0; st.ty = 0; applyTransform(); }
+              else zoomAround(2.4, t.clientX, t.clientY);
+            } else {
+              lastTap = { time: now, x: t.clientX, y: t.clientY };
+            }
+          }
+        } else if (st.scale > 1) {
+          clampPan();
+          applyTransform();
+        }
+      }, { passive: false });
+
+      stage.addEventListener('touchcancel', () => {
+        touchMode = null;
+        pinchStart = null;
+        dragStart = null;
+        dragAxis = null;
+        img.classList.remove('is-dragging');
+        resetDismissVisual();
+        applyTransform();
+      });
 
       dlg.addEventListener('keydown', event => {
         if (event.key === 'ArrowLeft') { event.preventDefault(); showAt(st.index - 1); }
@@ -1056,10 +1258,12 @@
       if (!dlg) return;
       const img = dlg.querySelector('.wa-lb-img');
       const zoomEl = dlg.querySelector('.wa-lb-zoom-val');
+      const mobZoomLbl = dlg.querySelector('.wa-lb-dock-zoom-lbl');
       if (st.scale <= 1) { st.tx = 0; st.ty = 0; }
       img.style.transform = `translate(${st.tx}px, ${st.ty}px) scale(${st.scale}) rotate(${st.rotate}deg)`;
       img.classList.toggle('is-zoomed', st.scale > 1);
       if (zoomEl) zoomEl.textContent = `${Math.round(st.scale * 100)}%`;
+      if (mobZoomLbl) mobZoomLbl.textContent = st.scale > 1.08 ? `${Math.round(st.scale * 100)}% 复原` : '放大';
     }
     function setZoom(next) {
       st.scale = clampScale(next);
@@ -1077,10 +1281,9 @@
       const img = dlg.querySelector('.wa-lb-img');
       const countEl = dlg.querySelector('.wa-lb-count');
       const labelEl = dlg.querySelector('.wa-lb-label');
-      const dlEl = dlg.querySelector('.wa-lb-download');
       const capEl = dlg.querySelector('.wa-lb-caption');
-      const prevBtn = dlg.querySelector('.wa-lb-prev');
-      const nextBtn = dlg.querySelector('.wa-lb-next');
+      const prevBtns = dlg.querySelectorAll('[data-lb="prev"]');
+      const nextBtns = dlg.querySelectorAll('[data-lb="next"]');
       img.src = item.url;
       img.alt = item.alt || '图片';
       if (countEl) {
@@ -1088,13 +1291,14 @@
         countEl.hidden = st.items.length <= 1;
       }
       if (labelEl) labelEl.textContent = item.alt || '图片预览';
-      if (dlEl) dlEl.href = downloadHref(item.url);
+      const dlHref = downloadHref(item.url);
+      for (const dlEl of dlg.querySelectorAll('.wa-lb-download')) dlEl.href = dlHref;
       if (capEl) {
         capEl.textContent = item.caption || '';
         capEl.hidden = !item.caption;
       }
-      if (prevBtn) { prevBtn.hidden = st.items.length <= 1; prevBtn.disabled = idx <= 0; }
-      if (nextBtn) { nextBtn.hidden = st.items.length <= 1; nextBtn.disabled = idx >= st.items.length - 1; }
+      for (const prevBtn of prevBtns) { prevBtn.hidden = st.items.length <= 1; prevBtn.disabled = idx <= 0; }
+      for (const nextBtn of nextBtns) { nextBtn.hidden = st.items.length <= 1; nextBtn.disabled = idx >= st.items.length - 1; }
       applyTransform();
     }
 
