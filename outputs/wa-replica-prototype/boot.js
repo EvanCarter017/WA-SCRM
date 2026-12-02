@@ -988,6 +988,23 @@
       img.addEventListener('pointerup', stopDrag);
       img.addEventListener('pointercancel', stopDrag);
 
+      // Mobile touch swipe left/right inside lightbox to switch between images when not zoomed.
+      let swipeStart = null;
+      stage.addEventListener('touchstart', event => {
+        if (event.touches.length !== 1 || st.scale > 1.05 || st.items.length <= 1) { swipeStart = null; return; }
+        swipeStart = { x: event.touches[0].clientX, y: event.touches[0].clientY };
+      }, { passive: true });
+      stage.addEventListener('touchend', event => {
+        if (!swipeStart || !event.changedTouches.length) return;
+        const dx = event.changedTouches[0].clientX - swipeStart.x;
+        const dy = event.changedTouches[0].clientY - swipeStart.y;
+        swipeStart = null;
+        if (Math.abs(dx) > 48 && Math.abs(dx) > Math.abs(dy) * 1.3) {
+          if (dx < 0) showAt(st.index + 1);
+          else showAt(st.index - 1);
+        }
+      }, { passive: true });
+
       dlg.addEventListener('keydown', event => {
         if (event.key === 'ArrowLeft') { event.preventDefault(); showAt(st.index - 1); }
         else if (event.key === 'ArrowRight') { event.preventDefault(); showAt(st.index + 1); }
@@ -1199,7 +1216,8 @@
     const info = () => ALL_ZONES.find(z => z.id === activeZone) || ALL_ZONES[0];
     const quickIndex = () => QUICK_ZONES.findIndex(z => z.id === activeZone);
 
-    let popEl = null, popAnchor = null, popPinned = false, popTimer = 0, popHideTimer = 0;
+    let popEl = null, popBackdrop = null, popAnchor = null, popPinned = false, popTimer = 0, popHideTimer = 0;
+    const isMobileTz = () => window.matchMedia('(max-width: 760px)').matches;
 
     const formatFullTs = (ms, tz) => {
       const p = parts(ms, tz);
@@ -1224,6 +1242,11 @@
     function renderPop() {
       if (!popEl || popEl.hidden) return;
       const now = Date.now();
+      const mobile = isMobileTz();
+      popEl.classList.toggle('is-sheet', mobile);
+      const sheetHead = mobile
+        ? '<div class="wa-tz-sheet-head"><span class="wa-sheet-handle" aria-hidden="true"></span><div class="wa-tz-sheet-title"><strong>选择显示时区</strong><small>消息与跟进时间实时同步换算</small></div><button type="button" class="wa-tz-sheet-close" data-wa-tz-close="1">完成</button></div>'
+        : '';
       const rows = ALL_ZONES.map(z => {
         const p = parts(now, z.id);
         const [phaseText, phaseTone] = phaseOf(z, p.hour);
@@ -1236,10 +1259,16 @@
           `<span class="wa-tz-r-phase is-${phaseTone}">${phaseText}</span>` +
         `</button>`;
       }).join('');
-      popEl.innerHTML = rows;
+      popEl.innerHTML = `${sheetHead}<div class="wa-tz-rows">${rows}</div>`;
     }
     function positionPop(anchor) {
       if (!popEl || !anchor) return;
+      if (isMobileTz()) {
+        popEl.style.top = '';
+        popEl.style.left = '';
+        popEl.style.minWidth = '';
+        return;
+      }
       const host = anchor.closest('[data-wa-tz-host]') || anchor;
       const hRect = host.getBoundingClientRect();
       const aRect = anchor.getBoundingClientRect();
@@ -1251,14 +1280,20 @@
     }
     function ensurePop() {
       if (popEl) return popEl;
+      popBackdrop = document.createElement('div');
+      popBackdrop.id = 'wa-tz-backdrop';
+      popBackdrop.className = 'wa-sheet-backdrop';
+      popBackdrop.hidden = true;
+      popBackdrop.addEventListener('click', () => closePop());
+      document.body.appendChild(popBackdrop);
       popEl = document.createElement('div');
       popEl.id = 'wa-tz-pop';
       popEl.className = 'wa-tz-pop';
-      popEl.setAttribute('role', 'region');
+      popEl.setAttribute('role', 'dialog');
       popEl.setAttribute('aria-label', '多时区实时对照');
       popEl.hidden = true;
-      popEl.addEventListener('pointerenter', () => { clearTimeout(popHideTimer); });
-      popEl.addEventListener('pointerleave', () => { if (!popPinned) scheduleHidePop(); });
+      popEl.addEventListener('pointerenter', event => { if (event.pointerType === 'mouse') clearTimeout(popHideTimer); });
+      popEl.addEventListener('pointerleave', event => { if (event.pointerType === 'mouse' && !popPinned) scheduleHidePop(); });
       document.body.appendChild(popEl);
       return popEl;
     }
@@ -1266,8 +1301,9 @@
       clearTimeout(popHideTimer);
       const box = ensurePop();
       popAnchor = anchor;
-      if (pin) popPinned = true;
+      if (pin || isMobileTz()) popPinned = true;
       box.hidden = false;
+      if (popBackdrop) popBackdrop.hidden = !isMobileTz();
       renderPop();
       positionPop(anchor);
       for (const el of document.querySelectorAll('[data-wa-tz-clock]')) {
@@ -1284,6 +1320,7 @@
       popPinned = false;
       popAnchor = null;
       if (popEl) popEl.hidden = true;
+      if (popBackdrop) popBackdrop.hidden = true;
       for (const el of document.querySelectorAll('[data-wa-tz-clock]')) {
         el.classList.remove('is-open');
         el.setAttribute('aria-expanded', 'false');
@@ -1341,18 +1378,26 @@
       window.dispatchEvent(new CustomEvent('wa-tz-changed', { detail: { zone: activeZone, info: info() } }));
     }
 
+    // Hover preview applies strictly to desktop mice; touch taps must never trigger hover-open/hover-close flash.
     document.addEventListener('pointerover', event => {
+      if (event.pointerType !== 'mouse' || isMobileTz()) return;
       const clockBtn = event.target.closest?.('[data-wa-tz-clock]');
       if (!clockBtn) return;
       openPop(clockBtn, false);
     });
     document.addEventListener('pointerout', event => {
+      if (event.pointerType !== 'mouse' || isMobileTz()) return;
       const clockBtn = event.target.closest?.('[data-wa-tz-clock]');
       if (!clockBtn) return;
       if (clockBtn.contains(event.relatedTarget) || popEl?.contains(event.relatedTarget)) return;
       if (!popPinned) scheduleHidePop();
     });
     document.addEventListener('click', event => {
+      if (event.target.closest?.('[data-wa-tz-close]')) {
+        event.preventDefault();
+        closePop();
+        return;
+      }
       const clockBtn = event.target.closest?.('[data-wa-tz-clock]');
       if (clockBtn) {
         event.preventDefault();
@@ -1364,6 +1409,7 @@
       if (btn) {
         event.preventDefault();
         set(btn.dataset.waTz);
+        if (isMobileTz()) closePop();
         return;
       }
       if (popEl && !popEl.hidden && !popEl.contains(event.target)) closePop();

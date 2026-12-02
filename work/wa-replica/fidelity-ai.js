@@ -1033,9 +1033,12 @@
       return `<div class="translation-preview is-pending" role="status" aria-live="polite"><small>${icon('LoaderCircle')}<span>${pending.rewrite ? `正在改写为${esc(lang || '目标语言')}…` : `正在翻译为${esc(lang || '目标语言')}…`}</span></small><div class="ai-trans-skeleton" aria-hidden="true"><span></span><span></span></div></div>`;
     }
     const d = draft(c), html = aiBasePreview(c);
-    if (!d.translated || d.rewritten !== d.translated) return html;
+    const mobActions = d.translated
+      ? `<div class="mob-preview-actions"><button type="button" class="fid-btn green slim" data-action="send">${icon('Send')}发送译文</button><button type="button" class="fid-btn slim" data-action="mobClearTranslation">清除译文</button></div>`
+      : '';
+    if (!d.translated || d.rewritten !== d.translated) return d.translated && html ? html.replace(/<\/div>$/, () => mobActions + '</div>') : html;
     return html.replace(`<small>发送前预览 · ${esc(lang)}译文</small>${esc(d.translated)}</div>`,
-      () => `<small>改写后 · ${esc(lang)}</small>${esc(d.translated)}${d.meaning ? `<span class="ai-rewrite-meaning"><b>意思</b>${esc(d.meaning)}</span>` : ''}</div>`);
+      () => `<small>改写后 · ${esc(lang)}</small>${esc(d.translated)}${d.meaning ? `<span class="ai-rewrite-meaning"><b>意思</b>${esc(d.meaning)}</span>` : ''}${mobActions}</div>`);
   };
 
   // The personas on the AI page: a table that names the default, and the dialog that adds or edits one. The first
@@ -1501,7 +1504,26 @@
   }, true);
 
   document.addEventListener('click', event => {
-    if (event.target.closest?.('[data-ai-guard]')) aiSetGuard(!aiGuardOn());
+    if (event.target.closest?.('[data-ai-guard]')) {
+      aiSetGuard(!aiGuardOn());
+      const trayTile = $('#mob-composer-tray [data-ai-guard]');
+      if (trayTile) {
+        const on = aiGuardOn();
+        trayTile.classList.toggle('is-emerald', on);
+        const sub = trayTile.querySelector('small');
+        if (sub) sub.textContent = on ? '已开启' : '已关闭';
+      }
+    }
+    const langPickBtn = event.target.closest?.('[data-mob-lang-pick]');
+    if (langPickBtn) {
+      const c = customer(langPickBtn.dataset.customer);
+      if (c) {
+        aiSetLanguage(c, langPickBtn.dataset.mobLangPick);
+        close();
+        render();
+      }
+      return;
+    }
     if (event.target.closest?.('[data-ai-shortcut]')) aiShortcutOpen();
     if (event.target.closest?.('[data-ai-rewrite]')) aiRewriteOpen();
     const ghostAct = event.target.closest?.('[data-ai-ghost-act]');
@@ -1545,6 +1567,39 @@
     if (ask) aiTranscribe(ask.dataset.aiTranscribe);
     const retryTrans = event.target.closest?.('[data-ai-retranslate]');
     if (retryTrans) aiRetryTranslate(retryTrans.dataset.aiRetranslate);
+  });
+
+  Object.assign(fidActions, {
+    mobPickLanguage: id => {
+      const c = customer(id) || selectedCustomer();
+      if (!c) return;
+      const cur = aiCustomerLanguage(c);
+      const explicit = aiExplicitLanguage(c);
+      const opts = AI_CUSTOMER_LANGUAGES.map(l => {
+        const active = explicit && cur === l;
+        return `<button type="button" class="mob-lang-opt${active ? ' active' : ''}" data-mob-lang-pick="${esc(l)}" data-customer="${esc(c.id)}"><span>${esc(l)}</span>${active ? icon('Check') : ''}</button>`;
+      }).join('');
+      const isNoLang = explicit && !cur;
+      modal('选择客户语言', `<div class="modal-body"><div class="mob-lang-list">
+        <button type="button" class="mob-lang-opt${!explicit ? ' active' : ''}" data-mob-lang-pick="" data-customer="${esc(c.id)}"><span>英语（默认）</span>${!explicit ? icon('Check') : ''}</button>
+        ${opts}
+        <button type="button" class="mob-lang-opt${isNoLang ? ' active' : ''}" data-mob-lang-pick="${AI_NO_LANGUAGE}" data-customer="${esc(c.id)}"><span>不翻译（发送原文）</span>${isNoLang ? icon('Check') : ''}</button>
+      </div></div>`);
+    },
+    mobClearTranslation: () => {
+      const c = selectedCustomer();
+      if (!c) return;
+      const d = draft(c);
+      if (!d) return;
+      d.translated = '';
+      d.source = '';
+      delete d.rewritten;
+      delete d.meaning;
+      persist();
+      const box = $('#translation-preview');
+      if (box) box.innerHTML = '';
+      if (typeof aiSyncDraftHint === 'function') aiSyncDraftHint(c);
+    },
   });
 
   // Every time the page is drawn with a conversation on screen, untranslated messages and latest voice notes are queued.

@@ -351,10 +351,29 @@
     }).join('');
     const notice = !openwaServer ? '' : !openwaServer.configured ? '<span class="tag slate">服务器尚未接入 WhatsApp 连接</span>'
       : !openwaServer.reachable ? '<span class="tag slate">连接服务暂时不可用</span>' : '';
+    const cards = list.length ? `<div class="mob-card-list mob-number-cards">${list.map(a => {
+      const count = chatCounts.get(a.id) || 0;
+      const migrateBtn = count > 0 ? fidButton('迁移','openwaMigrate','ArrowRightLeft','slim',fidActionID(a.id)) : '';
+      const actions = a.state === 'pending'
+        ? fidButton('扫码绑定','openwaBind','QrCode','blue slim',fidActionID(a.id)) + migrateBtn
+        : fidButton('进入聊天','openwaOpenChat','MessageCircle',a.state==='online'?'blue slim':'slim',fidActionID(a.id)) +
+          (a.state==='online' ? '' : fidButton('重连','connect','RefreshCw','tint slim',fidActionID(a.id))) +
+          migrateBtn +
+          fidButton('解绑','openwaUnlinkAsk','','slim danger',fidActionID(a.id));
+      return `<article class="mob-card">
+        <div class="mob-card-top">
+          <div class="mob-card-title-wrap"><strong>${esc(a.name)}</strong><small>${esc(a.number || '未绑定号码')}</small></div>
+          <span class="state-text ${a.state==='reconnect'?'warn':''}"><span class="state-dot ${a.state==='reconnect'?'warning':a.state==='pending'?'offline':''}"></span>${openwaState(a)}</span>
+        </div>
+        <div class="mob-card-meta"><span>会话 ${count}</span><span>·</span><span>活跃 ${esc(a.lastSync||'—')}</span></div>
+        <div class="mob-card-actions">${actions}</div>
+      </article>`;
+    }).join('')}</div>` : `<div class="mob-card-list mob-number-cards"><div class="mob-card-empty">${icon('Smartphone')}<p>还没有号码，点击「扫码绑定」开始。</p></div></div>`;
     return `<section class="fid-page fid-wa fid-wa-numbers">
       ${openwaNumbersTop()}
       <div class="fid-table-card openwa-panel">
         <div class="openwa-panel-head">${fidHead('号码管理','通过 OpenWA 关联 WhatsApp Business 号码。')}${notice}</div>
+        ${cards}
         ${fidTable('fid-numbers-table',['WhatsApp 号码','连接状态','负责人','会话','最近活跃','操作'],rows,'还没有号码，点击「扫码绑定」开始。',true,'Smartphone')}
       </div>
     </section>`;
@@ -566,8 +585,33 @@
     return '';
   }
 
+  const openwaIsMobile = () => matchMedia('(max-width:760px)').matches;
+  let mobComposerTray = false, mobCrmOpen = false, mobTrayCustomer = '', mobLastWinW = innerWidth;
+  function mobComposerTrayHTML(c) {
+    if (!c) return '';
+    const langLabel = typeof aiLanguageLabel === 'function' ? aiLanguageLabel(c) : '英语';
+    const guardOn = typeof aiGuardOn === 'function' ? aiGuardOn() : false;
+    const tile = (label, sub, glyph, attrs, tone = '') =>
+      `<button type="button" class="mob-tray-tile${tone ? ' ' + tone : ''}" ${attrs}><span class="mob-tray-ico">${icon(glyph)}</span><strong>${esc(label)}</strong>${sub ? `<small>${esc(sub)}</small>` : ''}</button>`;
+    return `<div class="mob-composer-tray${mobComposerTray ? ' is-open' : ''}" id="mob-composer-tray" ${mobComposerTray ? '' : 'hidden'} aria-label="快捷工具面板">
+      ${tile('图片 / 文件', '相册或附件', 'Image', 'data-action="openwaPickFile"', 'is-emerald')}
+      ${tile('素材库', '公共与个人', 'Images', 'data-action="materialsPick"', 'is-blue')}
+      ${tile('价格表报价', '多选算总价', 'ListOrdered', 'data-action="priceQuote"', 'is-amber')}
+      ${tile('AI 改写', '3条候选回复', 'Sparkles', 'data-ai-rewrite', 'is-violet')}
+      ${tile('客户语言', langLabel || '默认英语', 'Languages', `data-action="mobPickLanguage" data-id="${esc(c.id)}"`, 'is-sky')}
+      ${tile('发送保护', guardOn ? '已开启' : '已关闭', 'ShieldCheck', 'data-ai-guard="1"', guardOn ? 'is-emerald' : '')}
+      ${tile('客户标签', `${(c.tags || []).length} 个标签`, 'Tags', `data-action="assignTags" data-id="${esc(c.id)}"`, 'is-rose')}
+      ${tile('安排跟进', '提醒与闭环', 'CalendarPlus', `data-action="followup" data-id="${esc(c.id)}"`, 'is-indigo')}
+    </div>`;
+  }
+
   const openwaBaseChat = chatHTML;
   chatHTML = function(c) {
+    if (mobTrayCustomer !== c.id) {
+      mobTrayCustomer = c.id;
+      mobComposerTray = false;
+      mobCrmOpen = false;
+    }
     if (openwaMsgSelect.active && openwaMsgSelect.customerId !== c.id) {
       openwaMsgSelect.active = false;
       openwaMsgSelect.customerId = '';
@@ -596,7 +640,10 @@
     const allowedTagIds = new Set(myTags().map(t => t.id));
     const cTags = (c.tags || []).filter(id => allowedTagIds.has(id)).map(id => tag(id)).filter(Boolean);
     const tagBtn = `<button type="button" class="wa-head-tag-btn${cTags.length ? ' has-tags' : ''}" data-action="assignTags" data-id="${esc(c.id)}" title="${esc(cTags.length ? '标签：' + cTags.map(t => t.name).join('、') : '设置客户标签')}">${icon('Tag')}<span>标签</span>${cTags.length ? `<b>${cTags.length}</b>` : ''}${icon('ChevronDown')}</button>`;
-    chat = chat.replace('</span></div></div><div class="chat-heading-actions">', () => `</span><span class="separator"></span><span class="openwa-chat-number">${esc(a.number)}</span>${state}${source}</div></div><div class="chat-heading-actions">${groupBtn}${tagBtn}`);
+    const h = typeof lcHealth === 'function' ? lcHealth(c) : null;
+    const crmTone = h?.overdue ? 'is-hot' : (h?.recontact || h?.awaitingReply ? 'is-warn' : h?.planned ? 'is-ok' : '');
+    const mobCrmBtn = `<button type="button" class="icon-button mob-crm-toggle${mobCrmOpen ? ' is-open' : ''}${crmTone ? ' ' + crmTone : ''}" data-action="mobToggleCrm" aria-label="跟进与评级栏" aria-expanded="${mobCrmOpen ? 'true' : 'false'}">${icon('SlidersHorizontal')}${crmTone ? '<i class="mob-crm-dot" aria-hidden="true"></i>' : ''}</button>`;
+    chat = chat.replace('</span></div></div><div class="chat-heading-actions">', () => `</span><span class="separator"></span><span class="openwa-chat-number">${esc(a.number)}</span>${state}${source}</div></div><div class="chat-heading-actions">${groupBtn}${tagBtn}${mobCrmBtn}`);
     if (a.state !== 'online') {
       chat = chat.replace(`${esc(a.name)} 待连接`, '发送已暂停')
         .replace('当前草稿会保留，连接后可继续处理。','草稿和聊天记录已保留。');
@@ -606,8 +653,16 @@
     const connBanner = openwaConnBannerHTML(c);
     const pinBanner = openwaPinnedBannerHTML(c);
     const blockBanner = openwaBlockedBannerHTML(c);
-    const topBanners = connBanner + pinBanner + blockBanner;
+    const mobUrgentRibbon = (h?.overdue || h?.recontact) && !mobCrmOpen
+      ? `<button type="button" class="mob-crm-alert ${h.overdue ? 'is-hot' : 'is-warn'}" data-action="mobToggleCrm"><span>${icon(h.overdue ? 'ClockAlert' : 'BellRing')}${h.overdue ? '待办已逾期 · 点击处理跟进' : '已结束跟进客户复联 · 点击处理'}</span>${icon('ChevronDown')}</button>`
+      : '';
+    const topBanners = mobUrgentRibbon + connBanner + pinBanner + blockBanner;
     if (topBanners) chat = chat.replace('<div class="messages"', () => topBanners + '<div class="messages"');
+    // Append mobile '+' native action tray inside composer (hidden on desktop).
+    const compEnd = chat.lastIndexOf('</div></section>');
+    if (compEnd >= 0) chat = chat.slice(0, compEnd) + mobComposerTrayHTML(c) + chat.slice(compEnd);
+    if (mobCrmOpen) chat = chat.replace('<section class="chat-pane', '<section class="chat-pane is-mob-crm-open');
+    if (mobComposerTray) chat = chat.replace('data-action="openwaAttach"', 'data-action="openwaAttach" aria-expanded="true"');
     // While a file is on its way the send button waits.
     if (openwaFiles.get(c.id)?.sending) chat = chat.replace('data-action="send" aria-label="发送消息">', 'data-action="send" aria-label="发送消息" disabled>');
     if (openwaIsMsgSelectMode(c)) {
@@ -620,13 +675,23 @@
   };
 
   function waListMenuClose() {
-    document.querySelectorAll('.wa-list-popover').forEach(el => el.remove());
+    document.querySelectorAll('.wa-list-popover, .wa-sheet-backdrop[data-sheet-for="list"]').forEach(el => el.remove());
     const trigger = $('#wa-list-more-btn');
     if (trigger) trigger.setAttribute('aria-expanded', 'false');
     const tagBtn = $('#wa-tag-filter-btn');
     if (tagBtn) tagBtn.setAttribute('aria-expanded', 'false');
   }
   function waPlacePopover(pop, anchor) {
+    if (openwaIsMobile()) {
+      pop.classList.add('is-sheet');
+      const bd = document.createElement('div');
+      bd.className = 'wa-sheet-backdrop';
+      bd.dataset.sheetFor = 'list';
+      bd.addEventListener('click', waListMenuClose);
+      document.body.insertBefore(bd, pop);
+      if (anchor) anchor.setAttribute('aria-expanded', 'true');
+      return;
+    }
     if (!anchor) return;
     anchor.setAttribute('aria-expanded', 'true');
     const r = anchor.getBoundingClientRect();
@@ -782,7 +847,9 @@
       }
     }
   });
-  addEventListener('resize', waListMenuClose);
+  addEventListener('resize', () => {
+    if (innerWidth !== mobLastWinW) { mobLastWinW = innerWidth; waListMenuClose(); }
+  });
 
   Object.assign(fidActions, {
     waEnterSelect: () => {
@@ -1970,7 +2037,7 @@
   }
   const openwaEmojiToneClose = () => { $('#openwa-emoji-tone-pop')?.remove(); };
   const openwaEmojiClose = () => { openwaEmojiToneClose(); $('#openwa-emoji-pop')?.remove(); openwaEmojiCtx = null; openwaEmojiQuery = ''; };
-  const openwaReactBarClose = () => { $('.msg-action-wrap')?.remove(); $('.msg-react-bar')?.remove(); };
+  const openwaReactBarClose = () => { $('.msg-action-wrap')?.remove(); $('.msg-react-bar')?.remove(); document.querySelectorAll('.wa-sheet-backdrop[data-sheet-for="msg"]').forEach(el => el.remove()); };
   const openwaReactDetailClose = () => { $('.msg-react-detail')?.remove(); };
   function openwaEmojiRefreshRecentInPlace() {
     const pop = $('#openwa-emoji-pop');
@@ -2317,24 +2384,36 @@
       canEdit ? item('edit', icon('Pencil'), '编辑') : '',
       copyText ? item('add-note', icon('StickyNote'), '将文字添加到客户备注') : '',
     ].filter(Boolean);
+    const mobile = openwaIsMobile();
     const menuCard = `<div class="msg-action-menu" role="menu" aria-label="消息操作">
       ${isLegacy ? '<div class="msg-menu-note">旧号历史记录 · 仅支持本地操作</div>' : ''}
       ${menuItems.join('')}
       ${menuItems.length ? '<div class="msg-action-sep" role="separator"></div>' : ''}
       ${item('delete', icon('Trash2'), '删除', 'is-danger')}
+      ${mobile ? '<button type="button" class="msg-sheet-cancel" data-msg-sheet-cancel="1">取消</button>' : ''}
     </div>`;
-    wrap.innerHTML = reactStrip + menuCard;
+    wrap.innerHTML = (mobile ? '<span class="wa-sheet-handle" aria-hidden="true"></span>' : '') + reactStrip + menuCard;
+    if (mobile) {
+      wrap.classList.add('is-sheet');
+      const bd = document.createElement('div');
+      bd.className = 'wa-sheet-backdrop';
+      bd.dataset.sheetFor = 'msg';
+      bd.addEventListener('click', openwaReactBarClose);
+      document.body.append(bd);
+    }
     document.body.append(wrap);
     paintIcons(wrap);
-    const box = wrap.getBoundingClientRect();
-    const rect = bubbleEl?.getBoundingClientRect ? bubbleEl.getBoundingClientRect() : (bubbleEl?.width || bubbleEl?.height ? bubbleEl : null);
-    let left = x ? x : (rect ? (m.side === 'out' ? rect.right - box.width : rect.left) : innerWidth / 2 - box.width / 2);
-    let top = y ? y - 44 : (rect ? rect.top - 48 : innerHeight / 2 - box.height / 2);
-    if (top + box.height > innerHeight - 10) top = Math.max(10, (y || (rect ? rect.bottom : innerHeight)) - box.height);
-    left = Math.max(10, Math.min(left, innerWidth - box.width - 10));
-    top = Math.max(10, Math.min(top, innerHeight - box.height - 10));
-    wrap.style.left = `${left}px`;
-    wrap.style.top = `${top}px`;
+    if (!mobile) {
+      const box = wrap.getBoundingClientRect();
+      const rect = bubbleEl?.getBoundingClientRect ? bubbleEl.getBoundingClientRect() : (bubbleEl?.width || bubbleEl?.height ? bubbleEl : null);
+      let left = x ? x : (rect ? (m.side === 'out' ? rect.right - box.width : rect.left) : innerWidth / 2 - box.width / 2);
+      let top = y ? y - 44 : (rect ? rect.top - 48 : innerHeight / 2 - box.height / 2);
+      if (top + box.height > innerHeight - 10) top = Math.max(10, (y || (rect ? rect.bottom : innerHeight)) - box.height);
+      left = Math.max(10, Math.min(left, innerWidth - box.width - 10));
+      top = Math.max(10, Math.min(top, innerHeight - box.height - 10));
+      wrap.style.left = `${left}px`;
+      wrap.style.top = `${top}px`;
+    }
     wrap.querySelector('.msg-menu-item, .msg-react-btn')?.focus();
   }
   // WhatsApp-style "N 个心情" popover when clicking a reaction pill under a message bubble.
@@ -2433,7 +2512,7 @@
         try { navigator.vibrate?.(12); } catch {}
         openwaReactBarOpen(c, m, msgPressStart?.x || 0, msgPressStart?.y || 0, bubble);
         msgPressStart = null;
-      }, 450);
+      }, 340);
     }, { passive: true });
     document.addEventListener('touchmove', event => {
       if (!msgPressTimer || !msgPressStart || !event.touches.length) return;
@@ -2533,12 +2612,27 @@
   }
 
   document.addEventListener('click', event => {
+    if (event.target.closest?.('[data-msg-sheet-cancel]')) {
+      event.preventDefault();
+      openwaReactBarClose();
+      return;
+    }
     const editNameBtn = event.target.closest?.('[data-wa-edit-name]');
     if (editNameBtn) {
       event.preventDefault();
+      // On mobile chat header, tapping the customer name opens the 360° dossier (just like WhatsApp/WeChat);
+      // inline renaming stays active inside the dossier and on desktop.
+      if (openwaIsMobile() && editNameBtn.closest('.chat-heading')) {
+        openProfile(editNameBtn.dataset.waEditName);
+        return;
+      }
       const row = editNameBtn.closest('[data-chat-name-row]');
       if (row) openwaStartEditCustomerName(editNameBtn.dataset.waEditName, row);
       return;
+    }
+    if (openwaIsMobile() && event.target.closest?.('.chat-heading .chat-person') && !event.target.closest('button, input')) {
+      const c = selectedCustomer();
+      if (c) { openProfile(c.id); return; }
     }
     const selExit = event.target.closest?.('[data-wa-sel-exit]');
     if (selExit) {
@@ -2743,13 +2837,65 @@
     }
   });
   addEventListener('scroll', event => {
-    if (event.target?.closest?.('#openwa-emoji-pop, #openwa-emoji-tone-pop, .msg-react-detail, .msg-action-wrap')) return;
+    if (event.target?.closest?.('#openwa-emoji-pop, #openwa-emoji-tone-pop, .msg-react-detail, .msg-action-wrap, .wa-list-popover')) return;
+    if (!openwaIsMobile()) {
+      openwaReactBarClose();
+      openwaReactDetailClose();
+      openwaEmojiClose();
+    }
+  }, true);
+  addEventListener('resize', () => {
+    // On mobile, opening the soft keyboard changes innerHeight without changing innerWidth:
+    // never tear down an open emoji picker or bottom sheet when typing/searching inside it.
+    if (openwaIsMobile() && innerWidth === mobLastWinW) return;
+    mobLastWinW = innerWidth;
     openwaReactBarClose();
     openwaReactDetailClose();
     openwaEmojiClose();
+  });
+  addEventListener('blur', () => {
+    if (openwaIsMobile()) return;
+    openwaReactBarClose();
+    openwaReactDetailClose();
+    openwaEmojiClose();
+  });
+  // Mobile left-edge swipe-right returns from active chat to conversation list (iOS/Android native gesture).
+  {
+    let edgeStart = null;
+    document.addEventListener('touchstart', event => {
+      if (!openwaIsMobile() || ui.view !== 'inbox' || !ui.mobileChat || $('#dialog')?.open || event.touches.length !== 1) { edgeStart = null; return; }
+      const t = event.touches[0];
+      edgeStart = t.clientX <= 32 ? { x: t.clientX, y: t.clientY } : null;
+    }, { passive: true });
+    document.addEventListener('touchend', event => {
+      if (!edgeStart || !event.changedTouches.length) return;
+      const t = event.changedTouches[0];
+      const dx = t.clientX - edgeStart.x, dy = Math.abs(t.clientY - edgeStart.y);
+      edgeStart = null;
+      if (dx > 72 && dy < 48) {
+        ui.mobileChat = false;
+        fid.chatOpen = false;
+        mobComposerTray = false;
+        mobCrmOpen = false;
+        render();
+      }
+    }, { passive: true });
+  }
+  document.addEventListener('focusin', event => {
+    if (event.target?.id === 'composer-text' && mobComposerTray) {
+      mobComposerTray = false;
+      const tray = $('#mob-composer-tray');
+      if (tray) { tray.hidden = true; tray.classList.remove('is-open'); }
+    }
+  });
+  document.addEventListener('click', event => {
+    const tile = event.target.closest?.('#mob-composer-tray .mob-tray-tile');
+    if (tile && !tile.hasAttribute('data-ai-guard')) {
+      mobComposerTray = false;
+      const tray = $('#mob-composer-tray');
+      if (tray) { tray.hidden = true; tray.classList.remove('is-open'); }
+    }
   }, true);
-  addEventListener('resize', () => { openwaReactBarClose(); openwaReactDetailClose(); openwaEmojiClose(); });
-  addEventListener('blur', () => { openwaReactBarClose(); openwaReactDetailClose(); openwaEmojiClose(); });
   // Draws the line above the message box and the send button again, as the page does while a message is typed.
   // The line takes room from the conversation: one that showed its end goes on showing it.
   function openwaShowFile(c) {
@@ -3985,8 +4131,37 @@
       openwaRefresh();
       openwaDeliver(c, m);
     },
-    openwaAttach:()=>$('#openwa-file')?.click(),
-    openwaEmoji:(_, btn)=>openwaEmojiOpen({ mode: 'composer', anchor: btn }),
+    openwaAttach:()=>{
+      if (openwaIsMobile()) {
+        openwaEmojiClose();
+        mobComposerTray = !mobComposerTray;
+        const tray = $('#mob-composer-tray');
+        if (tray) {
+          tray.hidden = !mobComposerTray;
+          tray.classList.toggle('is-open', mobComposerTray);
+          const plusBtn = $('.composer-input [data-action="openwaAttach"]');
+          if (plusBtn) plusBtn.setAttribute('aria-expanded', mobComposerTray ? 'true' : 'false');
+          if (mobComposerTray) { $('#composer-text')?.blur(); requestAnimationFrame(openwaShowEnd); }
+        } else {
+          render();
+        }
+        return;
+      }
+      $('#openwa-file')?.click();
+    },
+    openwaPickFile:()=>$('#openwa-file')?.click(),
+    mobToggleCrm:()=>{
+      mobCrmOpen = !mobCrmOpen;
+      render();
+    },
+    openwaEmoji:(_, btn)=>{
+      if (mobComposerTray) {
+        mobComposerTray = false;
+        const tray = $('#mob-composer-tray');
+        if (tray) { tray.hidden = true; tray.classList.remove('is-open'); }
+      }
+      openwaEmojiOpen({ mode: 'composer', anchor: btn });
+    },
     openwaCancelReply:()=>openwaCancelReply(),
     openwaShowStarred:id=>openwaShowStarred(id),
     openwaToggleBlock:id=>openwaToggleBlock(id),

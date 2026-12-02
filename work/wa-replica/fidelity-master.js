@@ -428,6 +428,29 @@
       : '';
     const sortBtns = [['default', '告警优先'], ['wait', '待回最多'], ['overdue', '逾期最多'], ['out', '出站最多'], ['customers', '客户最多']]
       .map(([k, lbl]) => `<button type="button" class="ms-pill-btn${state.overviewSort === k ? ' active' : ''}" data-master="ovSort" data-id="${k}">${lbl}</button>`).join('');
+    const mobSiteCard = entry => guarded(() => {
+      const online = entry.waOnline || 0, total = entry.waTotal || 0;
+      const stTone = entry.failed ? 'danger' : (total > 0 && online === total ? 'on' : total > 0 ? 'warn' : 'muted');
+      const stLabel = entry.failed ? '离线/异常' : total ? `${online}/${total} 在线` : '未绑号';
+      return `<article class="mob-card${isAlertSite(entry) ? ' is-overdue' : ''}">
+        <div class="mob-card-top">
+          <div class="mob-card-title-wrap"><strong>${esc(names(entry))}</strong><small>${esc(entry.siteId)}</small></div>
+          <span class="fid-master-badge is-${stTone}"><span class="fid-master-dot ${stTone === 'on' ? 'on' : stTone === 'danger' ? 'danger' : 'warn'}"></span>${esc(stLabel)}</span>
+        </div>
+        <div class="mob-master-stats">
+          <span><b>${entry.totalCustomers || 0}</b><small>客户</small></span>
+          <span><b${entry.awaitingOver4hCount ? ' class="is-danger"' : ''}>${entry.awaitingReplyCount || 0}</b><small>待回复</small></span>
+          <span><b${entry.overdueTasks ? ' class="is-danger"' : ''}>${entry.overdueTasks || 0}</b><small>逾期待办</small></span>
+          <span><b>${entry.todayOutMessages || 0}</b><small>今日出站</small></span>
+        </div>
+        <div class="mob-card-actions">
+          <button type="button" class="fid-btn blue slim" data-master="open" data-id="${esc(entry.siteId)}">${icon('MessagesSquare')}巡检会话</button>
+          <button type="button" class="fid-btn slim" data-master="dirBySite" data-id="${esc(entry.siteId)}">${icon('UsersRound')}查看客户</button>
+        </div>
+      </article>`;
+    }, '');
+    const allMainSites = [...alerts, ...active];
+    const mobCards = `<div class="mob-card-list mob-master-sites">${allMainSites.map(mobSiteCard).join('') || '<div class="mob-card-empty"><p>没有匹配的员工子站</p></div>'}${idle.length ? `<button type="button" class="fid-btn slim" data-master="toggleIdle">${icon(state.idleExpanded ? 'ChevronUp' : 'ChevronDown')}空闲子站（${idle.length}）</button>${state.idleExpanded ? idle.map(mobSiteCard).join('') : ''}` : ''}</div>`;
     return `<section class="fid-master-card ms-table-card">
       <div class="ms-card-toolbar">
         <div class="ms-card-title"><h2>${icon('ClipboardList')}今日作战与漏单监控</h2><span>点击待回 / 待办数字直接穿透查看对应客户</span></div>
@@ -436,6 +459,7 @@
           <input type="search" id="master-ov-search" class="fid-input ms-mini-search" value="${esc(state.overviewQuery)}" placeholder="筛选员工姓名或登录名…">
         </div>
       </div>
+      ${mobCards}
       <div class="fid-table-scroll" tabindex="0" aria-label="今日作战与漏单监控表"><table class="fid-table fid-master-table"><thead><tr>${['员工', 'WhatsApp 状态', '客户数', '待我回复', '今日/逾期待办', '今日出站（网页占比）', '操作'].map(title => `<th scope="col">${title}</th>`).join('')}</tr></thead><tbody>${mainRows || '<tr><td colspan="7" class="fid-master-quiet">没有匹配的员工子站</td></tr>'}${idleToggle}</tbody></table></div>
     </section>`;
   }
@@ -523,7 +547,26 @@
     const pager = list.length > d.pageSize
       ? `<div class="ms-dir-pager"><span>共匹配 <strong>${list.length}</strong> 位客户（第 ${d.page + 1} / ${maxPage + 1} 页）</span><div class="ms-pager-btns"><button type="button" class="fid-btn slim" data-master="dirPage" data-id="-1" ${d.page <= 0 ? 'disabled' : ''}>${icon('ChevronLeft')}上一页</button><button type="button" class="fid-btn slim" data-master="dirPage" data-id="1" ${d.page >= maxPage ? 'disabled' : ''}>下一页${icon('ChevronRight')}</button></div></div>`
       : `<div class="ms-dir-pager"><span>共匹配 <strong>${list.length}</strong> 位客户（全团共 ${d.totalCustomers} 位）</span></div>`;
-    return `<div class="fid-table-scroll" tabindex="0" aria-label="全团客户与撞单检索表"><table class="fid-table fid-master-dir-table"><thead><tr>${['客户 / 撞单标记', '归属员工 / 号码', '状态与标签', 'SLA / 待办信号', '最近消息 / 订单', '操作'].map(t => `<th scope="col">${t}</th>`).join('')}</tr></thead><tbody>${body || '<tr><td colspan="6" class="fid-master-quiet">当前筛选条件下暂无匹配客户</td></tr>'}</tbody></table></div>${pager}`;
+    const dirCards = pageItems.length
+      ? `<div class="mob-card-list mob-master-dir">${pageItems.map(c => {
+          const stLabel = STATUS_MAP[c.customerStatus] || '';
+          const stCls = c.customerStatus === 'converted' ? 'ok' : c.customerStatus === 'abandoned' ? 'hot' : 'neutral';
+          return `<article class="mob-card${c.collision ? ' is-overdue' : ''}">
+            <div class="mob-card-top">
+              <div class="mob-card-title-wrap">
+                <div class="mob-card-name-line"><strong>${esc(c.name)}</strong>${c.tier ? `<span class="lc-pill lc-tier">${esc(c.tier)}</span>` : ''}${stLabel ? `<span class="lc-pill ${stCls}">${esc(stLabel)}</span>` : ''}${c.collision ? '<span class="ms-col-badge">撞单</span>' : ''}</div>
+                <small>${esc(c.phone || '无号码')} · ${esc(c.agentName || c.siteId)}</small>
+              </div>
+              <small class="mob-card-time">${c.lastAt ? esc(lastLabel({ lastAt: c.lastAt })) : '—'}</small>
+            </div>
+            ${c.preview ? `<p class="mob-card-body">${esc(c.preview)}</p>` : ''}
+            <div class="mob-card-actions">
+              <button type="button" class="fid-btn blue slim" data-master="openCust" data-id="${esc(c.siteId)}" data-cid="${esc(c.customerId)}">${icon('MessagesSquare')}只读巡检会话</button>
+            </div>
+          </article>`;
+        }).join('')}</div>`
+      : '<div class="mob-card-list mob-master-dir"><div class="mob-card-empty"><p>当前筛选条件下暂无匹配客户</p></div></div>';
+    return `${dirCards}<div class="fid-table-scroll" tabindex="0" aria-label="全团客户与撞单检索表"><table class="fid-table fid-master-dir-table"><thead><tr>${['客户 / 撞单标记', '归属员工 / 号码', '状态与标签', 'SLA / 待办信号', '最近消息 / 订单', '操作'].map(t => `<th scope="col">${t}</th>`).join('')}</tr></thead><tbody>${body || '<tr><td colspan="6" class="fid-master-quiet">当前筛选条件下暂无匹配客户</td></tr>'}</tbody></table></div>${pager}`;
   }
 
   function directoryHTML() {
@@ -1477,7 +1520,19 @@
       mainBody = `<div class="fid-master-bar"><div><h1>${esc(curTitle)}</h1><p>${esc(curDesc)}</p></div><div class="ms-bar-ops">${state.provisioned || state.user?.role === 'admin' ? `<button type="button" class="fid-btn blue" data-master="create">${icon('UserRoundPlus')}新建账号</button>` : ''}<button type="button" class="fid-btn" data-master="reload">${icon('RefreshCw')}刷新</button></div></div>${alertStripHTML(sum)}${kpiCardsHTML(sum)}${listHTML()}`;
     }
 
-    root.innerHTML = `<div class="ms-shell${state.navCollapsed ? ' is-collapsed' : ''}">
+    const activeTab = state.open ? (state.open.returnTab || 'overview') : state.tab;
+    const ovAlerts = sum.alertSites + (sum.over4h > 0 ? 1 : 0);
+    const mobMasterNav = `<nav class="mobile-bottom-nav ms-mobile-bottom-nav" aria-label="主管移动端导航">
+      ${[
+        ['overview', '总览', 'LayoutDashboard', ovAlerts],
+        ['directory', '客户', 'UsersRound', sum.collisions || 0],
+        ['shared', '资产', 'Tags', 0],
+        ['materials', '素材', 'Images', 0],
+        ['admin', '账号', 'ShieldCheck', 0],
+      ].map(([id, lbl, ico, badge]) => `<button type="button" class="mob-nav-item${!state.open && activeTab === id ? ' active' : ''}" data-master="tab" data-id="${id}"><span class="mob-nav-ico">${icon(ico)}${badge > 0 ? `<em class="mob-nav-badge">${badge > 99 ? '99+' : badge}</em>` : ''}</span><span>${lbl}</span></button>`).join('')}
+    </nav>`;
+
+    root.innerHTML = `<div class="ms-shell${state.navCollapsed ? ' is-collapsed' : ''}${state.open?.chat ? ' is-mob-chat-inspect' : ''}">
       ${sidebarHTML(sum)}
       ${state.navMobileOpen ? '<div class="ms-nav-backdrop" data-master="closeMobileNav"></div>' : ''}
       <div class="ms-main">
@@ -1489,10 +1544,11 @@
             <div class="wa-tz-switcher" data-wa-tz-host="master"></div>
             <div class="wa-notify-host" data-wa-notify-host="master"></div>
             <span class="fid-master-user">${esc(state.user.name)}（${esc(state.user.username)}）</span>
-            <button type="button" class="fid-btn slim" data-master="leave">${icon('LogOut')}退出登录</button>
+            <button type="button" class="fid-btn slim ms-leave-btn" data-master="leave" aria-label="退出登录">${icon('LogOut')}<span class="ms-leave-label">退出登录</span></button>
           </div>
         </header>
         <div class="fid-master-body${state.open ? ' is-inspect' : ''}">${mainBody}</div>
+        ${mobMasterNav}
       </div>
     </div>`;
     paintIcons(root);

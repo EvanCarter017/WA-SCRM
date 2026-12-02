@@ -665,20 +665,53 @@
           </div></td>
         </tr>`;
       }).join('');
+      const closedCards = closedList.length
+        ? `<div class="mob-card-list mob-closed-cards">${closedList.map(c => {
+            const h = lcHealth(c);
+            return `<article class="mob-card${focus && !focus.task && focus.customer === c.id ? ' lc-row-focus' : ''}">
+              <div class="mob-card-top">
+                <div class="mob-card-title-wrap"><button type="button" class="fid-link" data-action="profile" ${fidActionID(c.id)}><strong>${esc(c.name)}</strong></button><small>${esc(c.phone)}</small></div>
+                <span class="lc-pill ${h.primary.tone}">${icon(h.primary.icon)}${esc(h.primary.label)}</span>
+              </div>
+              <p class="mob-card-body">${esc(c.closedReason || '未记录原因')}</p>
+              <div class="mob-card-meta"><span>结束于 ${esc(c.closedAt ? fidDate(c.closedAt).slice(0, 10) : '—')}</span><span>·</span><span>重开 ${c.reactivatedCount || 0} 次</span></div>
+              ${(c.tags || []).length ? `<div class="mob-card-tags">${tagCell(c)}</div>` : ''}
+              <div class="mob-card-actions">
+                ${fidButton('重新跟进', 'followup', 'RotateCcw', h.recontact ? 'blue slim' : 'tint slim', fidActionID(c.id))}
+                ${fidButton('去聊天', 'openConversation', 'MessageCircle', 'slim', fidActionID(c.id))}
+                ${fidIcon('移除已结束的跟进：' + c.name, 'lcClosedRemove', 'Trash2', c.id)}
+              </div>
+            </article>`;
+          }).join('')}</div>`
+        : `<div class="mob-card-list mob-closed-cards"><div class="mob-card-empty">${icon('Archive')}<p>暂无已结束跟进的客户</p></div></div>`;
       return page('已结束跟进的客户不再产生提醒；客户再次来信时会提示「复联待处理」，可随时重新跟进并保留全部历史。不再需要的记录可以移除。', `${tagBar}
-        <div class="fid-table-card">${fidTable('lc-closed-table', ['客户', '结束原因', '标签', '当前信号', '重新跟进次数', '操作'], rows, '暂无已结束跟进的客户', true, 'Archive')}</div>`);
+        <div class="fid-table-card">${closedCards}${fidTable('lc-closed-table', ['客户', '结束原因', '标签', '当前信号', '重新跟进次数', '操作'], rows, '暂无已结束跟进的客户', true, 'Archive')}</div>`);
     }
 
     if (tab === 'history') {
       const f = fid.logFilter;
       const rows = fidLogs();
-      const body = paged(rows, 'followups').map(({ c, entry, at, kind }) => {
+      const pagedLogs = paged(rows, 'followups');
+      const body = pagedLogs.map(({ c, entry, at, kind }) => {
         const label = entry.category === 'inbound' ? '客户来信' : kind;
         return `<tr><td>${esc(entry.by)}</td><td><span class="lc-pill neutral">${esc(label)}</span></td><td>${esc(account(c.account)?.name || '—')}</td><td><button class="fid-link" data-action="profile" ${fidActionID(c.id)}>${esc(c.name)}</button></td><td>${esc(c.phone)}</td><td>${esc(fidDate(at))}</td><td>${esc(entry.text)}</td></tr>`;
       }).join('');
+      const logCards = pagedLogs.length
+        ? `<div class="mob-card-list mob-log-cards">${pagedLogs.map(({ c, entry, at, kind }) => {
+            const label = entry.category === 'inbound' ? '客户来信' : kind;
+            return `<article class="mob-card">
+              <div class="mob-card-top">
+                <span class="lc-pill neutral">${esc(label)}</span>
+                <small class="mob-card-time">${esc(fidDate(at))}</small>
+              </div>
+              <p class="mob-card-body">${esc(entry.text)}</p>
+              <div class="mob-card-meta"><button type="button" class="fid-link" data-action="profile" ${fidActionID(c.id)}>${esc(c.name)}</button><span>·</span><span>${esc(entry.by)}</span></div>
+            </article>`;
+          }).join('')}</div>`
+        : `<div class="mob-card-list mob-log-cards"><div class="mob-card-empty">${icon('History')}<p>暂无操作日志</p></div></div>`;
       return page('完整留存每一次跟进结果、结束与重新跟进、标签与资料修改记录。', `<div class="fid-panel fid-log">
           <form class="fid-filter-row fid-log-filter" id="fid-log-search-form"><div class="fid-range">${icon('Clock3')}<input id="fid-log-start" aria-label="开始时间" placeholder="开始时间" value="${esc(f.start)}" data-fid-date><span>~</span><input id="fid-log-end" aria-label="截止时间" placeholder="截止时间" value="${esc(f.end)}" data-fid-date></div><select class="fid-select" id="fid-log-app" aria-label="选择APP">${fidOption([['all', '请选择APP'], ['wa', 'WhatsApp']], f.app)}</select><div class="fid-joined"><select class="fid-select" id="fid-log-field" aria-label="跟进查询字段">${fidOption([['customer', '线索账号'], ['text', '内容'], ['actor', '操作人']], f.field)}</select><input class="fid-input" id="fid-log-query" aria-label="搜索跟进记录" placeholder="请输入线索账号或内容" value="${esc(f.query)}"></div><button class="fid-btn blue" type="submit">${icon('Search')}搜索</button>${fidButton('重选', 'fidLogReset', 'RotateCw')}</form>
-          <div style="margin-top:14px">${fidTable('fid-log-table', ['操作人', '操作类型', '主账号', '线索账号信息', '线索账号', '创建日期', '内容'], body)}${fidPager(rows.length, 'followups')}</div>
+          <div style="margin-top:14px">${logCards}${fidTable('fid-log-table', ['操作人', '操作类型', '主账号', '线索账号信息', '线索账号', '创建日期', '内容'], body)}${fidPager(rows.length, 'followups')}</div>
         </div>`);
     }
 
@@ -690,7 +723,8 @@
       if (at >= 0) ui.pages.followups = Math.floor(at / (ui.pageSizes.followups || 10));
       focus.placed = true;
     }
-    const taskRows = paged(list, 'followups').map(t => {
+    const pagedTasks = paged(list, 'followups');
+    const taskRows = pagedTasks.map(t => {
       const c = customer(t.customer);
       if (!c) return '';
       const isOverdue = !t.done && beforeToday(t.due);
@@ -710,6 +744,32 @@
         </div></td>
       </tr>`;
     }).join('');
+    const taskCards = pagedTasks.length
+      ? `<div class="mob-card-list mob-followup-cards">${pagedTasks.map(t => {
+          const c = customer(t.customer);
+          if (!c) return '';
+          const isOverdue = !t.done && beforeToday(t.due);
+          const isToday = !t.done && !isOverdue && sameDay(t.due);
+          const tone = isOverdue ? ' is-overdue' : isToday ? ' is-today' : t.done ? ' is-done' : '';
+          return `<article class="mob-card${tone}${focus?.task === t.id ? ' lc-row-focus' : ''}">
+            <div class="mob-card-top">
+              <div class="mob-card-title-wrap"><button type="button" class="fid-link" data-action="profile" ${fidActionID(c.id)}><strong>${esc(c.name)}</strong></button><small>${esc(account(c.account)?.name || '')} · ${esc(aiLanguageLabel(c))}</small></div>
+              <span class="mob-due-pill${isOverdue ? ' is-overdue' : isToday ? ' is-today' : ''}">${esc(dateLabel(t.due))}${isOverdue ? ' · 逾期' : ''}</span>
+            </div>
+            <p class="mob-card-body task-title ${t.done ? 'completed' : ''}"><strong>${esc(t.title)}</strong>${t.priority === 'high' ? ' <span class="priority-badge">重点</span>' : ''}</p>
+            ${t.outcome ? `<div class="mob-card-meta">结果：${esc(t.outcome)}</div>` : ''}
+            ${(c.tags || []).length ? `<div class="mob-card-tags">${tagCell(c)}</div>` : ''}
+            <div class="mob-card-actions">
+              ${t.done
+                ? fidButton('重开', 'taskDone', 'RotateCcw', 'slim', fidActionID(t.id))
+                : fidButton('完成并闭环', 'taskDone', 'CheckCircle2', 'blue slim', fidActionID(t.id))}
+              ${fidButton('去聊天', 'openConversation', 'MessageCircle', 'slim', fidActionID(c.id))}
+              ${fidButton('档案', 'profile', 'ContactRound', 'slim', fidActionID(c.id))}
+              ${fidIcon('删除待办：' + t.title, 'lcTaskDelete', 'Trash2', t.id)}
+            </div>
+          </article>`;
+        }).join('')}</div>`
+      : `<div class="mob-card-list mob-followup-cards"><div class="mob-card-empty">${icon('CalendarCheck')}<p>当前筛选下没有跟进任务</p></div></div>`;
     const taskChips = [
       ['pending', '全部待处理', pending.length, ''],
       ['overdue', '已逾期必处理', overdue.length, overdue.length ? 'is-hot' : ''],
@@ -721,6 +781,7 @@
     return page('完成一次跟进时，必须安排下一次跟进或明确结束跟进，确保每位客户都不会悬空。', `${tagBar}
       <div class="fid-panel">
         <div class="lc-radar-chips" style="margin-bottom:14px">${taskChips}</div>
+        ${taskCards}
         ${fidTable('lc-todo-table', ['客户 / 接待号', '标签', '跟进事项与结果', '计划跟进时间', '优先级', '闭环操作'], taskRows, '当前筛选下没有跟进任务', true, 'CalendarCheck')}
         ${fidPager(list.length, 'followups')}
       </div>`);
@@ -779,7 +840,19 @@
     const pool = lcCustomerPool();
     const marked = fid.customerTags.map(tag).filter(Boolean);
     const selected = ui.selected.size;
-    const filters = `<form class="fid-customer-filter fid-rounded" id="fid-customer-search-form">
+    const activeFilterCount = [
+      fid.customerStart, fid.customerEnd,
+      lcState.customerHealthFilter !== 'all',
+      fid.customerCountry !== 'all',
+      fid.customerType !== 'all',
+      marked.length > 0,
+    ].filter(Boolean).length;
+    const mobBar = `<div class="mob-cust-bar">
+      <form class="mob-cust-search" id="mob-customer-search-form">${icon('Search')}<input type="search" id="mob-customer-query" aria-label="搜索客户" placeholder="搜索姓名或手机号" value="${esc(ui.customerQuery)}"></form>
+      <button type="button" class="fid-btn slim mob-filter-toggle${lcState.mobCustFilterOpen ? ' blue' : ''}" data-action="lcToggleMobCustFilter" aria-expanded="${Boolean(lcState.mobCustFilterOpen)}">${icon('Filter')}筛选${activeFilterCount ? `<b>${activeFilterCount}</b>` : ''}</button>
+      ${fidButton('新建', 'addCustomer', 'Plus', 'blue slim')}
+    </div>`;
+    const filters = `<form class="fid-customer-filter fid-rounded${lcState.mobCustFilterOpen ? ' is-mob-open' : ''}" id="fid-customer-search-form">
       <div class="fid-customer-platform"><span>平台:</span>${fidButton(fid.customerPlatform ? '全选(1)' : '全选(0)', 'fidCustomerPlatform', 'Check', 'fid-platform', `aria-pressed="${fid.customerPlatform}"`)}<span class="sr-only">WhatsApp</span></div>
       <div class="fid-filter-row fid-customer-fields">
         <input class="fid-input" id="fid-customer-start" aria-label="开始时间" placeholder="开始时间" value="${esc(fid.customerStart)}" data-fid-date><span> - </span>
@@ -804,7 +877,64 @@
     const toolbar = `<div class="fid-actions fid-list-toolbar">${fidButton('批量打标签', 'batchTags', 'Tag', 'gradient', selected ? '' : 'disabled')}${fidButton('清空标签', 'fidClearCustomerTags', 'Eraser', '', selected ? '' : 'disabled')}${fidButton('跟进闭环', '', 'ClipboardList', 'green', 'data-nav="followups"')}${fidButton('导出列表', 'fidExportCustomers', 'FileDown')}${fidButton('新增客户', 'addCustomer', 'Plus', 'slim')}<span class="fid-small-note">等级与客户状态在聊天界面或客户档案中调整</span></div>`;
     const header = ['<input type="checkbox" id="select-all-customers" aria-label="选择当前结果全部客户">', '序号', '主账号信息', '需求画像 / 备注', '联系人 / 来源', '等级', '客户状态', '标签', '手机号 / 地区', '跟进状态 / 下次跟进', '最近互动', '添加 / 更新时间', '操作 ' + icon('Settings2')];
     const table = fidTable('fid-customer-table', header, customerRows(), '暂无匹配客户', true).replace('<tbody>', '<tbody id="customer-rows">');
-    return `<section class="fid-page"><h1 class="sr-only">客户列表</h1>${filters}${facets}${toolbar}<div class="fid-batchbar" id="batchbar" hidden><span id="selected-count">${selected}</span></div><div class="fid-table-card">${table}${fidPager(list.length, 'customers', [10, 20, 50])}</div></section>`;
+    const pagedCust = paged(list, 'customers');
+    const custCards = pagedCust.length
+      ? `<div class="mob-card-list mob-customer-cards">${pagedCust.map(c => {
+          const a = account(c.account), h = lcHealth(c);
+          const noteText = c.qualification?.demand || c.notes || '';
+          return `<article class="mob-card">
+            <div class="mob-card-top">
+              <div class="mob-card-person" data-action="profile" ${fidActionID(c.id)}>
+                ${avatar(c, 'small')}
+                <div class="mob-card-title-wrap">
+                  <div class="mob-card-name-line"><strong>${esc(c.name)}</strong>${lcTier(c) ? lcTierBadge(c) : ''}${lcCustomerStatus(c) ? lcCustomerStatusPill(c) : ''}</div>
+                  <small>${esc(c.phone || '无号码')} · ${esc(a?.name || '—')}</small>
+                </div>
+              </div>
+              <span class="mob-card-time">${esc(openwaLastLabel(c) || '')}${c.unread ? `<em class="mob-card-unread">${c.unread}</em>` : ''}</span>
+            </div>
+            ${noteText ? `<p class="mob-card-body">${esc(noteText)}</p>` : ''}
+            <div class="mob-card-tags">
+              ${h.primary ? `<span class="lc-pill ${h.primary.tone}">${icon(h.primary.icon)}${esc(h.primary.label)}${h.nextTask ? ' · ' + esc(lcShortDueLabel(h.nextTask.due)) : ''}</span>` : ''}
+              ${tagsHTML(c, 4)}
+            </div>
+            <div class="mob-card-actions">
+              ${fidButton('发消息', 'openConversation', 'MessageCircle', 'blue slim', fidActionID(c.id))}
+              ${fidButton('跟进', 'followup', 'CalendarPlus', 'slim', fidActionID(c.id))}
+              ${fidButton('360° 档案', 'profile', 'ContactRound', 'slim', fidActionID(c.id))}
+            </div>
+          </article>`;
+        }).join('')}</div>`
+      : `<div class="mob-card-list mob-customer-cards"><div class="mob-card-empty">${icon('UsersRound')}<p>暂无匹配客户</p></div></div>`;
+    return `<section class="fid-page"><h1 class="sr-only">客户列表</h1>${mobBar}${filters}${facets}${toolbar}<div class="fid-batchbar" id="batchbar" hidden><span id="selected-count">${selected}</span></div><div class="fid-table-card">${custCards}${table}${fidPager(list.length, 'customers', [10, 20, 50])}</div></section>`;
+  };
+
+  document.addEventListener('submit', event => {
+    if (event.target?.id === 'mob-customer-search-form') {
+      event.preventDefault();
+      ui.customerQuery = $('#mob-customer-query')?.value || '';
+      ui.pages.customers = 0;
+      render();
+    }
+  });
+  let mobCustSearchTimer = 0;
+  document.addEventListener('input', event => {
+    if (event.target?.id === 'mob-customer-query') {
+      clearTimeout(mobCustSearchTimer);
+      const val = event.target.value;
+      mobCustSearchTimer = setTimeout(() => {
+        ui.customerQuery = val;
+        ui.pages.customers = 0;
+        const pos = event.target.selectionStart;
+        render();
+        const again = $('#mob-customer-query');
+        if (again) { again.focus({ preventScroll: true }); try { again.setSelectionRange(pos, pos); } catch {} }
+      }, 220);
+    }
+  });
+  fidActions.lcToggleMobCustFilter = () => {
+    lcState.mobCustFilterOpen = !lcState.mobCustFilterOpen;
+    render();
   };
 
   fidForms['fid-customer-search-form'] = () => {
@@ -1020,24 +1150,40 @@
     } else list = lcFilteredConversations();
     return [...list.filter(c => c.pinned), ...list.filter(c => !c.pinned)];
   };
-  const lcChatMenuClose = () => document.querySelector('.chat-menu')?.remove();
+  const lcChatMenuClose = () => {
+    document.querySelector('.chat-menu')?.remove();
+    document.querySelectorAll('.wa-sheet-backdrop[data-sheet-for="chat-menu"]').forEach(el => el.remove());
+  };
+  let lcChatMenuLastW = innerWidth;
   // The menu at a place on the screen (kept inside it), with the focus on its item.
   function lcChatMenuOpen(c, x, y) {
     lcChatMenuClose();
+    const mobile = matchMedia('(max-width:760px)').matches;
     const menu = document.createElement('div');
-    menu.className = 'chat-menu';
+    menu.className = 'chat-menu' + (mobile ? ' is-sheet' : '');
     menu.setAttribute('role', 'menu');
     menu.setAttribute('aria-label', `${c.name}的会话`);
-    menu.innerHTML = `<button type="button" class="chat-menu-item" role="menuitem" data-group-chat="${esc(c.id)}">${icon('Layers')}设置分组</button>`
+    menu.innerHTML = (mobile ? `<span class="wa-sheet-handle" aria-hidden="true"></span><div class="chat-menu-head"><strong>${esc(c.name)}</strong><small>${esc(c.phone || '')}</small></div>` : '')
+      + `<button type="button" class="chat-menu-item" role="menuitem" data-group-chat="${esc(c.id)}">${icon('Layers')}设置分组</button>`
       + `<button type="button" class="chat-menu-item" role="menuitem" data-tag-chat="${esc(c.id)}">${icon('Tag')}设置标签</button>`
       + `<button type="button" class="chat-menu-item" role="menuitem" data-pin-chat="${esc(c.id)}">${icon(c.pinned ? 'PinOff' : 'Pin')}${c.pinned ? '取消置顶' : '置顶'}</button>`
       + `<button type="button" class="chat-menu-item" role="menuitem" data-select-chat="${esc(c.id)}">${icon('CheckCircle2')}多选会话</button>`
-      + (lcAwaitingReply(c) || lcIsRecontact(c) ? `<button type="button" class="chat-menu-item" role="menuitem" data-ack-chat="${esc(c.id)}">${icon('Check')}标为无需回复</button>` : '');
+      + (lcAwaitingReply(c) || lcIsRecontact(c) ? `<button type="button" class="chat-menu-item" role="menuitem" data-ack-chat="${esc(c.id)}">${icon('Check')}标为无需回复</button>` : '')
+      + (mobile ? '<button type="button" class="msg-sheet-cancel" data-chat-menu-cancel="1">取消</button>' : '');
+    if (mobile) {
+      const bd = document.createElement('div');
+      bd.className = 'wa-sheet-backdrop';
+      bd.dataset.sheetFor = 'chat-menu';
+      bd.addEventListener('click', lcChatMenuClose);
+      document.body.append(bd);
+    }
     document.body.append(menu);
     paintIcons(menu);
-    const box = menu.getBoundingClientRect();
-    menu.style.left = `${Math.max(8, Math.min(x, innerWidth - box.width - 8))}px`;
-    menu.style.top = `${Math.max(8, Math.min(y, innerHeight - box.height - 8))}px`;
+    if (!mobile) {
+      const box = menu.getBoundingClientRect();
+      menu.style.left = `${Math.max(8, Math.min(x, innerWidth - box.width - 8))}px`;
+      menu.style.top = `${Math.max(8, Math.min(y, innerHeight - box.height - 8))}px`;
+    }
     menu.querySelector('button').focus();
   }
   function lcPinChat(id) {
@@ -1117,6 +1263,7 @@
     document.addEventListener('touchcancel', cancelChatPress, { passive: true });
   }
   document.addEventListener('click', event => {
+    if (event.target.closest?.('[data-chat-menu-cancel]')) { lcChatMenuClose(); return; }
     const groupItem = event.target.closest?.('[data-group-chat]');
     if (groupItem) { const id = groupItem.dataset.groupChat; lcChatMenuClose(); fidActions.waAssignGroups?.(id); return; }
     const tagItem = event.target.closest?.('[data-tag-chat]');
@@ -1138,9 +1285,18 @@
     lcChatMenuClose();
     [...document.querySelectorAll('#conversation-list .conversation[data-id]')].find(row => row.dataset.id === id)?.focus();
   });
-  addEventListener('scroll', lcChatMenuClose, true);
-  addEventListener('resize', lcChatMenuClose);
-  addEventListener('blur', lcChatMenuClose);
+  addEventListener('scroll', event => {
+    if (event.target?.closest?.('.chat-menu') || matchMedia('(max-width:760px)').matches) return;
+    lcChatMenuClose();
+  }, true);
+  addEventListener('resize', () => {
+    if (matchMedia('(max-width:760px)').matches && innerWidth === lcChatMenuLastW) return;
+    lcChatMenuLastW = innerWidth;
+    lcChatMenuClose();
+  });
+  addEventListener('blur', () => {
+    if (!matchMedia('(max-width:760px)').matches) lcChatMenuClose();
+  });
 
   const lcPrevChatHTML = chatHTML;
   chatHTML = function(c) {
@@ -2294,7 +2450,8 @@
     if ($('#dialog')?.open && $('#dialog .lc-dossier')) lcRefreshOpenDossier(ui.customer);
     const label = e.detail?.info?.label || window.WA_TZ?.label?.() || '';
     const ab = window.WA_TZ?.abbr?.() || '';
-    if (label) toast(`已切换至${label}${ab ? `（${ab}）` : ''}，全站时间已同步`);
+    const safeAb = ab ? String(ab).replace(/-/g, '\u2011') : '';
+    if (label) toast(`已切换至${label}${safeAb ? `（${safeAb}）` : ''}，全站时间已同步`);
   });
 
   // ============================================================================
