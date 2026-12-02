@@ -986,6 +986,7 @@
       if (twin) data.messages[c.id] = list.filter(m => m !== twin);
       Object.assign(message, { wa: answer.body.messageId, at: openwaAfterHandoffAt(list, answer.body.timestamp), status: twin?.status || (message.status === 'sending' ? 'sent' : message.status) });
       delete message.error;
+      openwaLearnChatFromSend(c, answer.body.messageId);
     } else {
       const open = answer.status === 0 || answer.status === 502 || answer.body.error === 'outcome-unknown';
       Object.assign(message, { status: open ? 'unknown' : 'failed', error: answer.body.error || 'network' });
@@ -1043,6 +1044,7 @@
       const nextStatus = order.indexOf(message.status) > order.indexOf('sent') ? message.status : 'sent';
       Object.assign(message, { text, wa: sent.messageId, at: openwaAfterHandoffAt(list, sent.timestamp || message.at), request: requestId, status: nextStatus, ...(activeReply && !message.quoted ? { quoted: { id: activeReply.id, localId: activeReply.localId, side: activeReply.side, sender: activeReply.sender, body: activeReply.body } } : {}) });
     }
+    openwaLearnChatFromSend(c, sent.messageId);
     if (activeReply) openwaReplyMap.delete(c.id);
     if (preview && !zhStale) {
       message.translated = preview;
@@ -2904,6 +2906,7 @@
     // that was put into the customer's language is translated back into the reading language after it is sent,
     // like a message sent from the phone (plan 066): what shows under it is what the customer reads.
     Object.assign(message, { text: shown, type: sent.type, ...(sent.file ? { file: sent.file } : {}) });
+    openwaLearnChatFromSend(c, sent.messageId);
     if (caption === text) message.translatedTo = aiSettings().readLanguage;
     else for (const field of ['translatedTo', 'translated']) delete message[field];
     if (list.at(-1) === message) Object.assign(c, { preview: shown, last: message.time, lastAt: message.at });
@@ -2953,6 +2956,7 @@
       list.sort((x, y) => (x.at || 0) - (y.at || 0));
     }
     Object.assign(message, { text: shown, type: sent.type, ...(sent.file ? { file: sent.file } : {}) });
+    openwaLearnChatFromSend(c, sent.messageId);
     if (list.at(-1) === message) Object.assign(c, { preview: shown, last: message.time, lastAt: message.at });
     c.unread = 0;
     persist();
@@ -3004,16 +3008,40 @@
     return c;
   }
 
-  // Two records of one person on one number: one made by hand and known by its phone number, one made from a
-  // message and known by the chat id WhatsApp uses (often a privacy id). The one made by hand stays: it takes
-  // over the conversation, orders, qualification, tier/status, language, persona, draft, to-dos and history losslessly.
+  function openwaChatFromMessageId(messageId) {
+    const m = /^(?:true|false)_([0-9]{5,20}@(?:c\.us|lid))_/.exec(String(messageId || ''));
+    return m ? m[1] : '';
+  }
+  // A customer without waChat, or holding only a phone-derived @c.us (e.g. from /api/wa/check-number), can still
+  // resolve to WhatsApp's real privacy @lid when messages flow.
+  const openwaUnresolvedChat = c => !c.waChat || /@c\.us$/.test(c.waChat);
+  function openwaLearnChatFromSend(c, messageId) {
+    const realChat = openwaChatFromMessageId(messageId);
+    if (!c || !realChat || c.waChat === realChat) return false;
+    if (!c.waChat || (/@c\.us$/.test(c.waChat) && /@lid$/.test(realChat))) {
+      const twin = data.customers.find(x => x !== c && x.account === c.account && x.waChat === realChat);
+      if (twin) {
+        openwaJoin(c, twin);
+        return true;
+      }
+      c.waChat = realChat;
+      return true;
+    }
+    return false;
+  }
+
+  // Two records of one person on one number: e.g. one made by hand (with no waChat or @c.us from check-number) and
+  // one made from a message under WhatsApp's privacy @lid. The manual/richer record stays: it adopts the canonical
+  // @lid and takes over messages, orders, qualification, tier/status, language, persona, draft, to-dos and history.
   function openwaJoin(keep, drop) {
     const order = ['sending', 'unknown', 'failed', 'sent', 'delivered', 'read', 'played'];
     const list = data.messages[keep.id] ??= conversationMessages(keep);
     for (const m of data.messages[drop.id] || []) {
-      const same = m.wa && list.find(x => x.wa === m.wa && (x.legacyAccount || '') === (m.legacyAccount || ''));
+      const same = (m.wa && list.find(x => x.wa === m.wa && (x.legacyAccount || '') === (m.legacyAccount || '')))
+        || (m.side === 'out' && m.wa && list.find(x => x.side === 'out' && !x.wa && ['sending', 'unknown'].includes(x.status) && x.text === m.text));
       if (!same) list.push(m);
       else {
+        if (m.wa && !same.wa) same.wa = m.wa;
         if (order.indexOf(m.status) > order.indexOf(same.status)) same.status = m.status;
         if (m.reactions && typeof m.reactions === 'object') same.reactions = { ...(same.reactions || {}), ...m.reactions };
         if (m.starred) same.starred = true;
@@ -3043,8 +3071,18 @@
     const ackAt = Math.max(Number(keep.ackAt) || 0, Number(drop.ackAt) || 0);
     const keepClosed = keep.engagement === 'closed';
     const inheritClosed = !keepClosed && drop.engagement === 'closed' && !data.tasks.some(t => t.customer === keep.id && !t.done);
+    const bestChat = /@lid$/.test(keep.waChat || '') ? keep.waChat
+      : /@lid$/.test(drop.waChat || '') ? drop.waChat
+      : (keep.waChat || drop.waChat || '');
+    const bestSource = keep.source && keep.source !== '未知来源' ? keep.source : (drop.source || keep.source || '未知来源');
     Object.assign(keep, {
-      waChat: drop.waChat,
+      ...(bestChat ? { waChat: bestChat } : {}),
+      source: bestSource,
+      ...(keep.campaign || drop.campaign ? { campaign: keep.campaign || drop.campaign } : {}),
+      ...(keep.ad || drop.ad ? { ad: keep.ad || drop.ad } : {}),
+      ...(keep.email || drop.email ? { email: keep.email || drop.email } : {}),
+      ...(keep.city && keep.city !== '待补充' ? {} : drop.city ? { city: drop.city } : {}),
+      ...(keep.country ? {} : drop.country ? { country: drop.country } : {}),
       unread: Math.max(Number(keep.unread) || 0, Number(drop.unread) || 0),
       star: keep.star || drop.star, pinned: keep.pinned || drop.pinned,
       ...(keep.waPinned || drop.waPinned ? { waPinned: true } : {}),
@@ -3075,17 +3113,49 @@
     data.customers = data.customers.filter(c => c !== drop);
     if (ui.customer === drop.id) ui.customer = keep.id;
   }
-  // Joins such pairs wherever the phone number of a chat has become known. Returns true when it joined any.
+  function openwaTwinRank(c) {
+    const digits = fidPhoneDigits(c.phone || '');
+    const nm = String(c.name || '').trim();
+    const hasRealName = Boolean(nm && nm !== 'WhatsApp 客户' && fidPhoneDigits(nm) !== digits);
+    let score = 0;
+    if (hasRealName) score += 100;
+    if (c.nameManual) score += 50;
+    if (c.clientType && c.clientType !== '新增线索-实时') score += 40;
+    if (!c.waChat) score += 20;
+    if (Array.isArray(c.tags) && c.tags.length) score += 15;
+    if (Array.isArray(c.orders) && c.orders.length) score += 15;
+    if (c.source && c.source !== '未知来源') score += 10;
+    if (c.notes) score += 10;
+    if (c.tier || c.customerStatus) score += 10;
+    return score;
+  }
+  // Joins duplicate records of one phone number on the same account (e.g. manual @c.us + WhatsApp privacy @lid,
+  // or no-waChat + synced chat). Returns true when it joined any.
   function openwaJoinTwins() {
-    const byPhone = new Map();
-    for (const c of data.customers) if (!c.waChat && fidPhoneDigits(c.phone).length >= 7) byPhone.set(c.account + ' ' + fidPhoneDigits(c.phone), c);
+    const groups = new Map();
+    for (const c of data.customers) {
+      const digits = fidPhoneDigits(c.phone);
+      if (digits.length < 7) continue;
+      const key = (c.account || '') + ' ' + digits;
+      let list = groups.get(key);
+      if (!list) { list = []; groups.set(key, list); }
+      list.push(c);
+    }
     let joined = false;
-    for (const drop of [...data.customers]) {
-      const key = drop.account + ' ' + fidPhoneDigits(drop.phone), keep = drop.waChat ? byPhone.get(key) : null;
-      if (!keep) continue;
-      openwaJoin(keep, drop);
-      byPhone.delete(key);
-      joined = true;
+    for (const list of groups.values()) {
+      if (list.length < 2) continue;
+      list.sort((a, b) => {
+        const diff = openwaTwinRank(b) - openwaTwinRank(a);
+        if (diff !== 0) return diff;
+        const ta = Date.parse(a.createdAt || '') || 0;
+        const tb = Date.parse(b.createdAt || '') || 0;
+        return ta - tb;
+      });
+      const keep = list[0];
+      for (let i = 1; i < list.length; i += 1) {
+        openwaJoin(keep, list[i]);
+        joined = true;
+      }
     }
     return joined;
   }
@@ -3168,22 +3238,21 @@
     }
     if ((e.kind !== 'message' && e.kind !== 'chat') || !e.chat) return false;
     let c = data.customers.find(c => c.account === a.id && c.waChat === e.chat)
-      || (e.phone ? data.customers.find(c => c.account === a.id && !c.waChat && fidPhoneDigits(c.phone) === e.phone) : null);
-    // A message this page sent to a customer who was known by phone number only comes back under the chat id
-    // WhatsApp uses for that person: the customer who holds that message is the one of this chat. Also when the
-    // message's outcome was open (结果待确认; plan 075), as below.
+      || (e.phone ? data.customers.find(c => c.account === a.id && fidPhoneDigits(c.phone) === e.phone) : null);
+    // A message this page sent to a customer who was known by phone number (or @c.us from check-number) comes back
+    // under the privacy chat id (@lid) WhatsApp uses for that person: the customer who holds that message is the one
+    // of this chat. Also when the message's outcome was open (结果待确认; plan 075), as below.
     if (!c && e.kind === 'message' && e.fromMe) {
-      c = data.customers.find(x => x.account === a.id && !x.waChat && ((data.messages[x.id] || []).some(m => m.side === 'out' && (m.wa ? m.wa === e.id : ['sending', 'unknown'].includes(m.status) && m.text === e.text)) || (typeof aiSendingCandidateInfo === 'function' && aiSendingCandidateInfo(x.id)?.text?.trim() === String(e.text || '').trim())));
+      c = data.customers.find(x => x.account === a.id && openwaUnresolvedChat(x) && ((data.messages[x.id] || []).some(m => m.side === 'out' && (m.wa ? m.wa === e.id : ['sending', 'unknown'].includes(m.status) && m.text === e.text)) || (typeof aiSendingCandidateInfo === 'function' && aiSendingCandidateInfo(x.id)?.text?.trim() === String(e.text || '').trim())));
     }
     // The same for a file on its way to such a customer: no message of it exists yet, so the customer is the one
     // this number is sending a file to right now.
     if (!c && e.kind === 'message' && e.fromMe && e.type !== 'text') {
-      const waiting = data.customers.filter(x => x.account === a.id && !x.waChat && openwaFiles.get(x.id)?.sending);
+      const waiting = data.customers.filter(x => x.account === a.id && openwaUnresolvedChat(x) && openwaFiles.get(x.id)?.sending);
       if (waiting.length === 1) c = waiting[0];
     }
-    // A customer who was known by phone number only learns the chat id here. That is a change of its own: a
-    // file that was sent to the customer shows only once the chat is known.
-    const named = Boolean(c && !c.waChat);
+    // A customer who was known by phone number only (or @c.us) learns/upgrades to WhatsApp's real chat id here.
+    const named = Boolean(c && c.waChat !== e.chat && (!c.waChat || (/@c\.us$/.test(c.waChat) && /@lid$/.test(e.chat))));
     if (named) c.waChat = e.chat;
     if (c && !c.phone && e.phone) c.phone = '+' + e.phone;
     if (e.kind === 'chat') {
@@ -3202,7 +3271,7 @@
         delete c.pinned;
         delete c.waPinned;
       }
-      return before !== `${c.phone}|${c.unread}|${Boolean(c.pinned)}|${Boolean(c.waPinned)}`;
+      return named || before !== `${c.phone}|${c.unread}|${Boolean(c.pinned)}|${Boolean(c.waPinned)}`;
     }
     c ||= openwaNewCustomer(a, e);
     const list = data.messages[c.id] ??= conversationMessages(c);
@@ -3344,7 +3413,8 @@
     let changed = false;
     // Messages that were on their way when the page was closed: their outcome is open, and sending again is safe.
     for (const list of Object.values(data.messages)) for (const m of list) if (m.status === 'sending') { m.status = 'unknown'; changed = true; }
-    if (changed) persist();
+    if (openwaJoinTwins()) changed = true;
+    if (changed) { persist(); openwaRefresh(); }
     for (let failures = 0; ;) {
       const claim = await openwaCall('POST', 'claim', { client: openwaClient });
       if (claim.status === 200) break;

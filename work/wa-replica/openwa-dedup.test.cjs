@@ -1,0 +1,249 @@
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const vm = require('node:vm');
+
+const src = fs.readFileSync(path.join(__dirname, 'fidelity-openwa.js'), 'utf8');
+
+function extractSlice(startMarker, endMarker) {
+  const s = src.indexOf(startMarker);
+  assert(s !== -1, `Missing start marker: ${startMarker}`);
+  const e = src.indexOf(endMarker, s);
+  assert(e !== -1, `Missing end marker: ${endMarker}`);
+  return src.slice(s, e);
+}
+
+// Extract the real dedup/merge/apply functions directly from fidelity-openwa.js so tests
+// verify the exact shipped implementation rather than a reimplementation.
+const dedupCode = extractSlice(
+  '  function openwaNewCustomer(a, e) {',
+  '  // Draws the page again after the feed changed the data, without disturbing what is being typed.'
+);
+
+function makeHarness(initialCustomers = [], initialMessages = {}, accountId = 'acc1') {
+  let idSeq = 0;
+  const data = {
+    accounts: [{ id: accountId, name: 'VialCove', country: 'US', state: 'online', number: '+13032461035' }],
+    customers: initialCustomers.map(c => ({ ...c })),
+    messages: Object.fromEntries(Object.entries(initialMessages).map(([k, v]) => [k, v.map(m => ({ ...m }))])),
+    tasks: [],
+    activities: {},
+    chatArchives: [],
+  };
+  const ui = { persona: 'mango', view: 'inbox', customer: initialCustomers[0]?.id || '', drafts: {} };
+  const openwaFiles = new Map();
+  const sandbox = {
+    data,
+    ui,
+    openwaFiles,
+    openwaPairing: null,
+    openwaMediaText: { image: '[图片]', video: '[视频]', audio: '[语音]', document: '[文件]' },
+    document: { hasFocus: () => false },
+    fidPhoneDigits: p => String(p || '').replace(/\D/g, ''),
+    initial: name => String(name || '').trim().slice(0, 1) || '客',
+    nextId: prefix => `${prefix}${++idSeq}`,
+    conversationMessages: c => (data.messages[c.id] ??= []),
+    openwaLastRealMessage: list => [...(list || [])].reverse().find(m => m && m.type !== 'handoff') || null,
+    aiExplicitLanguage: c => c?.language || '',
+    aiTransferCandidates: () => {},
+    aiSendingCandidateInfo: () => null,
+    aiTranslateInbound: () => {},
+    openwaSetState: () => false,
+    openwaPoll: () => {},
+    openwaApplyAdReferral: () => {},
+    openwaIsOpenVisibleChat: () => false,
+    openwaClock: () => '16:04',
+    openwaSnippet: () => '',
+    lcIsClosed: () => false,
+    lcReopenEngagement: () => {},
+    lcLog: () => {},
+    aiMarkCandidatesStale: () => {},
+    aiClearCandidates: () => {},
+    openwaFocusCustomer: () => {},
+    toast: () => {},
+    clearTimeout: () => {},
+    window: { WA_NOTIFY: null },
+  };
+  vm.runInNewContext(
+    `${dedupCode}\nthis.__exports = { openwaChatFromMessageId, openwaUnresolvedChat, openwaLearnChatFromSend, openwaJoin, openwaTwinRank, openwaJoinTwins, openwaApply };`,
+    sandbox,
+    { filename: 'fidelity-openwa-dedup-slice.js' }
+  );
+  return { data, ui, ...sandbox.__exports };
+}
+
+test('openwaJoinTwins merges manual @c.us customer with @lid WhatsApp duplicate losslessly (site-mango regression)', () => {
+  const manual = {
+    id: 'cmx5u8zvdczmg',
+    name: 'Joshua Warden',
+    phone: '+1 (432) 416-4408',
+    waChat: '14324164408@c.us',
+    account: 'amwu9dkddr850',
+    source: 'Facebook 广告',
+    clientType: '新增线索-补录',
+    createdAt: '2026-12-02T08:02:46.297Z',
+    tags: ['tagmx5u98t4zgm9'],
+    engagement: 'open',
+  };
+  const autoDup = {
+    id: 'cmx5ubgapzpm2',
+    name: 'WhatsApp 客户',
+    phone: '+14324164408',
+    waChat: '159477168890084@lid',
+    account: 'amwu9dkddr850',
+    source: '未知来源',
+    clientType: '新增线索-实时',
+    createdAt: '2026-12-02T08:04:40.897Z',
+    tags: [],
+    engagement: 'open',
+  };
+  const msgId = 'true_159477168890084@lid_3EB0A05E2398B538EFFFBC';
+  const h = makeHarness(
+    [autoDup, manual],
+    {
+      cmx5u8zvdczmg: [{ id: 'm1', side: 'out', text: 'Hi cart', wa: msgId, status: 'sent', at: 1796198682000 }],
+      cmx5ubgapzpm2: [{ id: 'm2', side: 'out', text: 'Hi cart', wa: msgId, status: 'delivered', at: 1796198682000 }],
+    },
+    'amwu9dkddr850'
+  );
+  h.ui.customer = 'cmx5ubgapzpm2';
+
+  const joined = h.openwaJoinTwins();
+  assert.equal(joined, true);
+  assert.equal(h.data.customers.length, 1);
+  const kept = h.data.customers[0];
+  assert.equal(kept.id, 'cmx5u8zvdczmg');
+  assert.equal(kept.name, 'Joshua Warden');
+  assert.equal(kept.waChat, '159477168890084@lid');
+  assert.equal(kept.source, 'Facebook 广告');
+  assert.deepEqual([...kept.tags], ['tagmx5u98t4zgm9']);
+  assert.equal(h.ui.customer, 'cmx5u8zvdczmg');
+  assert.equal(h.data.messages.cmx5ubgapzpm2, undefined);
+  assert.equal(h.data.messages.cmx5u8zvdczmg.length, 1);
+  assert.equal(h.data.messages.cmx5u8zvdczmg[0].status, 'delivered');
+});
+
+test('openwaLearnChatFromSend upgrades @c.us to @lid immediately from send messageId and prevents duplicate on webhook echo', () => {
+  const manual = {
+    id: 'c1',
+    name: 'Joshua Warden',
+    phone: '+1 (432) 416-4408',
+    waChat: '14324164408@c.us',
+    account: 'acc1',
+    source: 'Facebook 广告',
+    clientType: '新增线索-补录',
+    tags: [],
+    engagement: 'open',
+  };
+  const msgId = 'true_159477168890084@lid_3EB0A05E2398B538EFFFBC';
+  const h = makeHarness([manual], {
+    c1: [{ id: 'm1', side: 'out', text: 'Hi cart', wa: msgId, status: 'sent', at: 1796198682000 }],
+  });
+
+  const upgraded = h.openwaLearnChatFromSend(h.data.customers[0], msgId);
+  assert.equal(upgraded, true);
+  assert.equal(h.data.customers[0].waChat, '159477168890084@lid');
+
+  // Subsequent webhook echo under @lid updates receipt in-place without creating a duplicate customer
+  const changed = h.openwaApply({
+    kind: 'message',
+    account: 'acc1',
+    chat: '159477168890084@lid',
+    phone: '14324164408',
+    id: msgId,
+    fromMe: true,
+    type: 'text',
+    text: 'Hi cart',
+    status: 'delivered',
+    at: 1796198682000,
+  });
+  assert.equal(changed, true);
+  assert.equal(h.data.customers.length, 1);
+  assert.equal(h.data.messages.c1.length, 1);
+  assert.equal(h.data.messages.c1[0].status, 'delivered');
+});
+
+test('openwaApply matches @c.us manual customer when @lid fromMe echo arrives before send response (even without e.phone)', () => {
+  const manual = {
+    id: 'c1',
+    name: 'Maria Lopez',
+    phone: '+1 (787) 674-4579',
+    waChat: '17876744579@c.us',
+    account: 'acc1',
+    source: '独立站',
+    clientType: '独立站跳转建档',
+    tags: [],
+    engagement: 'open',
+  };
+  const h = makeHarness([manual], {
+    c1: [{ id: 'm1', side: 'out', text: 'Hola Maria!', status: 'sending', at: 1796198700000 }],
+  });
+
+  const msgId = 'true_998877665544332@lid_3EB0AAAA1111';
+  const changed = h.openwaApply({
+    kind: 'message',
+    account: 'acc1',
+    chat: '998877665544332@lid',
+    phone: '',
+    id: msgId,
+    fromMe: true,
+    type: 'text',
+    text: 'Hola Maria!',
+    status: 'sent',
+    at: 1796198701000,
+  });
+
+  assert.equal(changed, true);
+  assert.equal(h.data.customers.length, 1);
+  assert.equal(h.data.customers[0].waChat, '998877665544332@lid');
+  assert.equal(h.data.messages.c1.length, 1);
+  assert.equal(h.data.messages.c1[0].wa, msgId);
+  assert.equal(h.data.messages.c1[0].status, 'sent');
+});
+
+test('multi-account records stay separate and existing @lid never downgrades to @c.us', () => {
+  const cAcc1 = {
+    id: 'c1',
+    name: 'Buyer One',
+    phone: '+14324164408',
+    waChat: '159477168890084@lid',
+    account: 'acc1',
+    source: '独立站',
+    tags: [],
+    engagement: 'open',
+  };
+  const cAcc2 = {
+    id: 'c2',
+    name: 'Buyer One',
+    phone: '+14324164408',
+    waChat: '14324164408@c.us',
+    account: 'acc2',
+    source: '独立站',
+    tags: [],
+    engagement: 'open',
+  };
+  const h = makeHarness([cAcc1, cAcc2], { c1: [], c2: [] }, 'acc1');
+  h.data.accounts.push({ id: 'acc2', name: 'Shop2', country: 'US', state: 'online' });
+
+  // Different accounts must NOT be merged
+  assert.equal(h.openwaJoinTwins(), false);
+  assert.equal(h.data.customers.length, 2);
+
+  // Incoming @c.us event for same phone on acc1 matches existing @lid customer and keeps @lid intact
+  const changed = h.openwaApply({
+    kind: 'message',
+    account: 'acc1',
+    chat: '14324164408@c.us',
+    phone: '14324164408',
+    id: 'false_14324164408@c.us_ABC123',
+    fromMe: false,
+    type: 'text',
+    text: 'Hello',
+    at: 1796198800000,
+  });
+  assert.equal(changed, true);
+  assert.equal(h.data.customers.length, 2);
+  assert.equal(h.data.customers.find(x => x.id === 'c1').waChat, '159477168890084@lid');
+  assert.equal(h.data.messages.c1.length, 1);
+});
