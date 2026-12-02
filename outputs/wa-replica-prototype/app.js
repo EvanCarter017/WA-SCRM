@@ -8188,6 +8188,7 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
     const demand = (explicitDemand || autoDemandParts.join(' · ')).slice(0, 300);
 
     return {
+      fromDeepLink: true,
       rawPhone, dialId, localPhone, e164Digits, name, country, city, state, address,
       email, store, campaign, ad, order, amount, currency, event, checkoutUrl, tags,
       source, language, demand,
@@ -8198,7 +8199,7 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
   function openLifecycleCustomerForm(prefill = null) {
     const accounts = myAccounts();
     if (!accounts.length) return toast('请先添加账号。');
-    const pf = prefill && typeof prefill === 'object' ? prefill : null;
+    const pf = prefill && typeof prefill === 'object' && prefill.fromDeepLink ? prefill : null;
     const chosenDial = pf?.dialId && LC_DIAL_CODES.some(z => z.id === pf.dialId) ? pf.dialId : 'US';
     const chosenCountry = pf?.country && LC_COUNTRY_OPTIONS.some(([c]) => c === pf.country) ? pf.country : (lcDialSpec(chosenDial).country || 'US');
     const waDigitsHint = pf?.waPhone ? fidPhoneDigits(pf.waPhone) : '';
@@ -8210,10 +8211,11 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
     const chosenSource = pf?.source || '广告投流';
     const chosenLang = pf?.language || '';
     const dialOptions = LC_DIAL_CODES.map(z => option(z.id, z.short, chosenDial)).join('');
-    const prefillMeta = pf && (pf.order || pf.email || pf.city || pf.address || pf.store || pf.campaign || pf.ad || pf.tags?.length || pf.event)
+    const prefillMeta = pf
       ? JSON.stringify({
+          fromDeepLink: true,
           city: pf.city || '', state: pf.state || '', address: pf.address || '', email: pf.email || '',
-          store: pf.store || '', campaign: pf.campaign || '', ad: pf.ad || '',
+          store: pf.store || '', source: pf.source || '', campaign: pf.campaign || '', ad: pf.ad || '',
           order: pf.order || '', amount: pf.amount || '', currency: pf.currency || '',
           event: pf.event || '', checkoutUrl: pf.checkoutUrl || '', tags: pf.tags || [],
         })
@@ -8410,7 +8412,7 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
     },
     followup: id => openFollowup(id),
     newTask: () => openFollowup(),
-    addCustomer: openLifecycleCustomerForm,
+    addCustomer: () => openLifecycleCustomerForm(),
     lcAckReply: id => lcAckReply(id),
     fidClearAllUnread: () => {
       const list = filteredConversations().filter(c => c.unread > 0);
@@ -8761,6 +8763,18 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
         ui.mobileChat = true;
       }
       persist();
+      if (pfMeta?.fromDeepLink) {
+        lcReportStoreJump({
+          outcome: 'created',
+          event: pfMeta.event || 'general',
+          phone: digits,
+          orderNumber: pfMeta.order || '',
+          amount: pfMeta.amount || '',
+          currency: pfMeta.currency || '',
+          store: pfMeta.store || '',
+          source: v('source') || pfMeta.source || '',
+        });
+      }
       close();
       render();
       requestAnimationFrame(() => document.querySelector('.conversation.selected')?.scrollIntoView({ block: 'nearest' }));
@@ -8930,6 +8944,23 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
     } else if (answer.status === 200) {
       lcSyncNewCustomerSubmit(form);
       lcSetWaCheckCard(form, 'miss', `${icon('TriangleAlert')}<div class="lc-wa-check-body"><span class="lc-wa-check-title">未注册 WhatsApp</span><span>该手机号未开通 WhatsApp，无法创建客户档案。</span></div>`);
+      if (form.elements.prefillMeta?.value && form.dataset.lcJumpUnregLogged !== e164) {
+        form.dataset.lcJumpUnregLogged = e164;
+        let pm = null;
+        try { pm = JSON.parse(form.elements.prefillMeta.value); } catch {}
+        if (pm?.fromDeepLink) {
+          lcReportStoreJump({
+            outcome: 'unregistered',
+            event: pm.event || 'general',
+            phone: e164,
+            orderNumber: pm.order || '',
+            amount: pm.amount || '',
+            currency: pm.currency || '',
+            store: pm.store || '',
+            source: form.elements.source?.value || pm.source || '',
+          });
+        }
+      }
     } else {
       lcSyncNewCustomerSubmit(form);
       const reason = answer.status === 409
@@ -9054,7 +9085,9 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
   });
 
   // ============================================================================
-  // Standalone storefront push ingestion (polls /api/site/store-events safely via storeCursor)
+  // One-click storefront deep-link: ?phone=+1787...&name=... OR #new-customer?phone=...
+  // Captures params BEFORE initial render() replaces URL hash, opens prefilled modal + auto WA check,
+  // jumps straight to existing customer chat if duplicate, and reports masked audit log to /api/site/store-jump.
   // ============================================================================
   function lcEnsureStoreTag(name, color) {
     if (typeof fidCreateQuickTag === 'function') {
@@ -9065,266 +9098,16 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
     return existing ? existing.id : '';
   }
 
-  function lcApplyStoreEvent(ev) {
-    if (!ev || !ev.customer?.phoneDigits) return null;
-    const digits = ev.customer.phoneDigits;
-    const isAbandoned = ev.event === 'abandoned_checkout';
-    const isCancelled = ev.event === 'order_cancelled';
-    const isOrder = ev.event === 'order_created' || ev.event === 'order_paid';
-    const nowIso = new Date().toISOString();
-    const occurredAt = ev.occurredAt || nowIso;
-
-    const accounts = myAccounts();
-    const acc = (ev.accountId && accounts.find(a => a.id === ev.accountId)) || accounts[0] || null;
-
-    // Prefer exact phone + matching account if multi-account duplicate exists, else first phone match.
-    let c = (acc && data.customers.find(x => x.account === acc.id && fidPhoneDigits(x.phone) === digits))
-      || data.customers.find(x => fidPhoneDigits(x.phone) === digits);
-
-    const eventLabel = isAbandoned ? '独立站弃单' : ev.event === 'order_paid' ? '独立站已付订单' : isCancelled ? '独立站取消订单' : '独立站新订单';
-    const itemBrief = Array.isArray(ev.order?.items) && ev.order.items.length
-      ? ev.order.items.slice(0, 2).map(it => `${it.name}×${it.qty || 1}`).join('、') + (ev.order.items.length > 2 ? ` 等${ev.order.items.length}件` : '')
-      : '';
-    const amtText = ev.order?.amount ? `${ev.order.currency || 'USD'} ${ev.order.amount}` : '';
-    const previewLine = `[${eventLabel}] ${[amtText, itemBrief || ev.order?.number].filter(Boolean).join(' · ')}`.slice(0, 120);
-
-    if (!c) {
-      const id = nextId('c');
-      const finalName = ev.customer.name || ev.customer.phone;
-      c = {
-        id,
-        name: finalName,
-        initials: ev.customer.name ? initial(finalName) : digits.slice(-2),
-        color: isAbandoned ? 'gold' : 'jade',
-        phone: ev.customer.phone,
-        ...(ev.customer.waChat ? { waChat: ev.customer.waChat } : {}),
-        ...(ev.customer.email ? { email: ev.customer.email } : {}),
-        country: ev.customer.country || acc?.country || '',
-        city: ev.customer.city || '',
-        timezone: '',
-        language: ev.customer.language || '',
-        owner: acc?.owner || ui.persona,
-        account: acc?.id || '',
-        tags: [],
-        engagement: 'open',
-        source: ev.source || '独立站',
-        campaign: ev.store || '',
-        ad: '',
-        unread: 0,
-        star: false,
-        last: fidDate(occurredAt).slice(5, 16) || '刚刚',
-        lastAt: Date.parse(occurredAt) || Date.now(),
-        preview: previewLine,
-        translation: '',
-        followup: null,
-        notes: ev.customer.note || '',
-        contactRefs: acc ? [{ account: acc.id, owner: acc.owner || ui.persona }] : [],
-        createdAt: occurredAt,
-        updatedAt: nowIso,
-        clientType: isAbandoned ? '独立站弃单' : '独立站下单',
-        reactivatedCount: 0,
-        qualification: {
-          demand: itemBrief || '',
-          volume: amtText || '',
-          deliveryRegion: ev.order?.shippingAddress || '',
-          objection: '',
-          commWindow: '',
-        },
-        orders: [],
-      };
-      data.customers.unshift(c);
-      data.messages[id] = [];
-    } else {
-      const rawPhoneLike = !c.name || fidPhoneDigits(c.name) === digits;
-      if (ev.customer.name && rawPhoneLike) {
-        c.name = ev.customer.name;
-        c.initials = initial(c.name);
-      }
-      if (ev.customer.email && !c.email) c.email = ev.customer.email;
-      if (ev.customer.country && !c.country) c.country = ev.customer.country;
-      if (ev.customer.city && !c.city) c.city = ev.customer.city;
-      if (ev.source && (!c.source || c.source === '未知来源')) c.source = ev.source;
-      if (ev.store && !c.campaign) c.campaign = ev.store;
-      if (ev.customer.note && (!c.notes || !c.notes.includes(ev.customer.note))) {
-        c.notes = c.notes ? `${c.notes}\n[${eventLabel}] ${ev.customer.note}` : ev.customer.note;
-      }
-      c.qualification ||= { demand: '', volume: '', deliveryRegion: '', objection: '', commWindow: '' };
-      if (itemBrief && !c.qualification.demand) c.qualification.demand = itemBrief;
-      if (ev.order?.shippingAddress && !c.qualification.deliveryRegion) c.qualification.deliveryRegion = ev.order.shippingAddress;
-      if (!Array.isArray(data.messages[c.id]) || data.messages[c.id].length === 0) {
-        c.preview = previewLine;
-        c.last = fidDate(occurredAt).slice(5, 16) || '刚刚';
-        c.lastAt = Math.max(Number(c.lastAt) || 0, Date.parse(occurredAt) || Date.now());
-      }
-      c.updatedAt = nowIso;
-    }
-
-    // Upsert order / abandoned checkout entry on c.orders (dedup by externalId, checkoutId, or number)
-    c.orders = Array.isArray(c.orders) ? c.orders : [];
-    const ordNum = ev.order?.number || '';
-    const chkId = ev.order?.checkoutId || '';
-    let existingOrd = c.orders.find(o =>
-      (ev.eventId && o.externalId && o.externalId === ev.eventId)
-      || (chkId && o.checkoutId && o.checkoutId === chkId)
-      || (ordNum && o.number === ordNum)
-    );
-    const nextOrderData = {
-      number: ordNum || existingOrd?.number || 'ORD',
-      placedAt: occurredAt,
-      shipping: isCancelled ? 'problem' : (existingOrd?.shipping || 'pending'),
-      kind: isAbandoned ? 'abandoned' : 'order',
-      storeEvent: ev.event,
-      paymentStatus: ev.order?.paymentStatus || (isAbandoned ? 'unpaid' : isCancelled ? 'cancelled' : 'pending'),
-      ...(ev.order?.amount ? { amount: ev.order.amount } : {}),
-      ...(ev.order?.currency ? { currency: ev.order.currency } : {}),
-      ...(Array.isArray(ev.order?.items) && ev.order.items.length ? { items: ev.order.items } : {}),
-      ...(ev.store ? { store: ev.store } : {}),
-      ...(ev.order?.checkoutUrl ? { checkoutUrl: ev.order.checkoutUrl } : {}),
-      ...(ev.order?.shippingAddress ? { shippingAddress: ev.order.shippingAddress } : {}),
-      ...(ev.customer.email ? { email: ev.customer.email } : {}),
-      ...(ev.customer.note ? { note: ev.customer.note } : {}),
-      ...(chkId ? { checkoutId: chkId } : {}),
-      ...(ev.eventId ? { externalId: ev.eventId } : {}),
-    };
-    if (existingOrd) {
-      Object.assign(existingOrd, nextOrderData);
-      if (!Array.isArray(existingOrd.history) || !existingOrd.history.length) {
-        existingOrd.history = [{ shipping: existingOrd.shipping, at: occurredAt }];
-      }
-    } else {
-      c.orders.unshift({
-        id: 'ord_st_' + ev.seq + '_' + Date.now().toString(36),
-        ...nextOrderData,
-        history: [{ shipping: nextOrderData.shipping, at: occurredAt }],
-      });
-    }
-
-    // Apply tags (abandoned -> 独立站弃单; order -> 独立站下单 & remove 独立站弃单; cancelled -> 独立站取消)
-    c.tags = Array.isArray(c.tags) ? c.tags : [];
-    const abTagId = myTags().find(t => t.name === '独立站弃单')?.id || (isAbandoned ? lcEnsureStoreTag('独立站弃单', 'gold') : '');
-    if (isAbandoned && abTagId && !c.tags.includes(abTagId)) c.tags.push(abTagId);
-    if (isOrder) {
-      const ordTagId = lcEnsureStoreTag('独立站下单', 'jade');
-      if (ordTagId && !c.tags.includes(ordTagId)) c.tags.push(ordTagId);
-      if (abTagId) c.tags = c.tags.filter(tid => tid !== abTagId);
-    }
-    if (isCancelled) {
-      const canTagId = lcEnsureStoreTag('独立站取消', 'peach');
-      if (canTagId && !c.tags.includes(canTagId)) c.tags.push(canTagId);
-    }
-    for (const extraName of (Array.isArray(ev.tags) ? ev.tags : [])) {
-      const tid = lcEnsureStoreTag(extraName, 'blue');
-      if (tid && !c.tags.includes(tid)) c.tags.push(tid);
-    }
-
-    // Record timeline activity (no auto tasks per workflow preference)
-    const detailText = [eventLabel, ordNum ? `#${ordNum}` : '', amtText, itemBrief].filter(Boolean).join(' · ');
-    (data.activities[c.id] ??= []).unshift({
-      text: detailText,
-      by: '独立站推送',
-      time: '刚刚',
-      createdAt: occurredAt,
-      category: 'order',
-    });
-    return { customer: c, label: eventLabel, detail: detailText };
+  function lcReportStoreJump(payload) {
+    if (!payload || window.WA_SITE?.user?.role !== 'agent' || window.WA_SITE?.halted?.()) return;
+    fetch('/api/site/store-jump', {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    }).catch(() => {});
   }
 
-  let lcStorePolling = false;
-  let lcStoreTimer = 0;
-  async function lcPollStoreEvents() {
-    if (lcStorePolling || !window.WA_SITE || window.WA_SITE.user?.role !== 'agent' || window.WA_SITE.halted?.()) return;
-    lcStorePolling = true;
-    try {
-      const after = Number(data.storeCursor) || 0;
-      const res = await fetch('/api/site/store-events?after=' + after, { credentials: 'same-origin' });
-      if (!res.ok) return;
-      const body = await res.json().catch(() => null);
-      if (!body || !Array.isArray(body.events)) return;
-      if (window.WA_SITE.halted?.()) return;
-      let appliedCount = 0;
-      let lastApplied = null;
-      let maxSeq = after;
-      const ignoredSeqs = [];
-      const onlineAcc = myAccounts().find(a => a.state === 'online') || null;
-      for (const ev of body.events) {
-        if (Number(ev.seq) > maxSeq) maxSeq = Number(ev.seq);
-        const digits = ev?.customer?.phoneDigits || '';
-        const existsLocally = digits && data.customers.some(x => fidPhoneDigits(x.phone) === digits);
-        if (!existsLocally && ev.waCheck === 'unchecked' && onlineAcc && digits) {
-          try {
-            const chkRes = await fetch('/api/wa/check-number', {
-              method: 'POST',
-              credentials: 'same-origin',
-              headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({ account: onlineAcc.id, number: digits }),
-            });
-            if (chkRes.ok) {
-              const chk = await chkRes.json().catch(() => null);
-              if (chk?.ok && chk.exists === false) {
-                ignoredSeqs.push(Number(ev.seq));
-                continue;
-              }
-              if (chk?.ok && chk.exists === true && chk.whatsappId) {
-                ev.customer.waChat = chk.whatsappId;
-              }
-            }
-          } catch {}
-        }
-        const applied = lcApplyStoreEvent(ev);
-        if (applied) { appliedCount += 1; lastApplied = applied; }
-      }
-      if (maxSeq > after || appliedCount > 0 || ignoredSeqs.length > 0) {
-        data.storeCursor = Math.max(maxSeq, Number(body.last) || maxSeq);
-        persist();
-        if (appliedCount > 0) {
-          if (ui.view === 'inbox' && typeof openwaRefresh === 'function') openwaRefresh();
-          else render();
-          if ($('#dialog')?.open && $('#dialog .lc-dossier') && lastApplied?.customer?.id === ui.customer) {
-            lcRefreshOpenDossier(ui.customer);
-          }
-          if (lastApplied) {
-            const notice = appliedCount === 1
-              ? `${lastApplied.label}：${lastApplied.customer.name}`
-              : `收到 ${appliedCount} 条独立站推送（最新：${lastApplied.customer.name}）`;
-            toast(notice);
-            window.WA_NOTIFY?.notify?.({
-              title: lastApplied.label,
-              body: `${lastApplied.customer.name} · ${lastApplied.detail}`,
-              tag: `store-${maxSeq}`,
-            });
-          }
-        }
-        // Wait for local document save to finish before acking server applied_at / ignored_unregistered
-        Promise.resolve(window.WA_SITE.idle?.()).then(() => {
-          if (window.WA_SITE.halted?.()) return;
-          fetch('/api/site/store-events/ack', {
-            method: 'POST',
-            credentials: 'same-origin',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ seq: data.storeCursor, ...(ignoredSeqs.length ? { ignoredSeqs } : {}) }),
-          }).catch(() => {});
-        });
-      }
-    } catch {} finally {
-      lcStorePolling = false;
-    }
-  }
-
-  if (window.WA_SITE?.user?.role === 'agent') {
-    setTimeout(lcPollStoreEvents, 600);
-    lcStoreTimer = setInterval(() => {
-      if (!document.hidden && !window.WA_SITE?.halted?.()) lcPollStoreEvents();
-    }, 5000);
-    document.addEventListener('visibilitychange', () => {
-      if (document.visibilityState === 'visible' && !window.WA_SITE?.halted?.()) lcPollStoreEvents();
-    });
-  }
-
-  // ============================================================================
-  // One-click storefront deep-link: ?phone=+1787...&name=... OR #new-customer?phone=...
-  // Captures params BEFORE initial render() replaces URL hash, opens prefilled modal + auto WA check,
-  // or jumps straight to existing customer chat if the phone already exists in this sub-site.
-  // ============================================================================
   let lcInitialDeepLink = lcParseDeepLink(location.search, location.hash);
   if (lcInitialDeepLink) {
     try { history.replaceState(null, '', location.pathname + '#inbox'); } catch {}
@@ -9349,6 +9132,16 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
         render();
         requestAnimationFrame(() => document.querySelector('.conversation.selected')?.scrollIntoView({ block: 'nearest' }));
         toast(`该号码已是客户「${dup.name}」，已为您打开聊天会话。`);
+        lcReportStoreJump({
+          outcome: 'existing',
+          event: pf.event || 'general',
+          phone: pf.e164Digits,
+          orderNumber: pf.order || '',
+          amount: pf.amount || '',
+          currency: pf.currency || '',
+          store: pf.store || '',
+          source: pf.source || '',
+        });
         return;
       }
     }

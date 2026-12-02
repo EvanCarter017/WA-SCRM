@@ -59,10 +59,7 @@ const TECH_SCOPED_ROUTES = new Set([
   'PUT /api/site/tech/ai-config',
   'PUT /api/site/tech/provider',
   'POST /api/site/tech/provider/test',
-  'GET /api/site/tech/store-hooks',
-  'POST /api/site/tech/store-hooks/tokens',
-  'PUT /api/site/tech/store-hooks/tokens',
-  'POST /api/site/tech/store-hooks/test',
+  'GET /api/site/tech/store-jumps',
 ]);
 const MAX_BODY = 8 * 1024 * 1024;
 // The fields that can be taken out for good, leaving no trace (see purge in site-data.cjs).
@@ -335,7 +332,7 @@ function create({ dir, siteId = 'default', now, workspaces = null }) {
   const currentTime = () => (typeof now === 'function' ? now() : Date.now());
   let hooksStore = null;
   function storeHooks() {
-    if (!hooksStore) hooksStore = openStoreHooks.create({ dir, auth, now: currentTime });
+    if (!hooksStore) hooksStore = openStoreHooks.create({ dir, now: currentTime });
     return hooksStore;
   }
   const overviewCache = new Map(); // `${id}:${tzOffset}` -> { at, value }
@@ -1507,94 +1504,37 @@ function create({ dir, siteId = 'default', now, workspaces = null }) {
       console.log(`site tech provider test by=${actor.username} ok=${result.ok} textOk=${Boolean(result.text?.ok)} voiceOk=${Boolean(result.voice?.ok)}`);
       return { body: result };
     },
-    // External storefront push API (server-to-server Bearer / X-API-Key; never uses cookies).
-    'POST /api/hooks/store': async req => {
-      let tok;
-      try {
-        tok = storeHooks().authenticate(req);
-      } catch (err) {
-        req.resume();
-        return { status: err.status || 401, body: { ok: false, error: err.code || 'unauthorized' } };
-      }
-      const payload = await readJson(req, 128 * 1024);
-      try {
-        const res = await storeHooks().ingest(payload, tok);
-        console.log(`store hook ingested site=${res.site} event=${res.event} route=${res.routeBy} seq=${res.seq} dup=${res.duplicate} skipped=${Boolean(res.skipped)}`);
-        return { status: 200, body: res };
-      } catch (err) {
-        if (err?.status && err.status >= 400 && err.status < 500) {
-          console.error(`store hook rejected error=${err.code || 'invalid-request'} status=${err.status}`);
-          return { status: err.status, body: { ok: false, error: err.code || 'invalid-request' } };
-        }
-        throw err;
-      }
-    },
-    // Agent sub-site polling & ack for storefront events (strictly scoped to the signed-in employee's own site).
-    'GET /api/site/store-events': req => {
-      const user = signedIn(req);
-      if (user.role !== 'agent' || !user.site) throw problem('forbidden');
-      const after = new URL(req.url, 'http://localhost').searchParams.get('after') || '0';
-      return { body: storeHooks().pollForSite(user.site, after) };
-    },
-    'POST /api/site/store-events/ack': async req => {
+    // Storefront deep-link jump audit log: signed-in agents report masked outcome (created | existing | unregistered).
+    'POST /api/site/store-jump': async req => {
       const user = signedIn(req);
       if (user.role !== 'agent' || !user.site) throw problem('forbidden');
       const payload = await readJson(req, 16 * 1024);
-      return { body: storeHooks().ackForSite(user.site, payload.seq, payload.ignoredSeqs) };
+      const saved = storeHooks().record({
+        siteId: user.site,
+        username: user.username,
+        event: payload.event,
+        outcome: payload.outcome,
+        phone: payload.phone,
+        orderNumber: payload.orderNumber,
+        amount: payload.amount,
+        currency: payload.currency,
+        store: payload.store,
+        source: payload.source,
+      });
+      console.log(`store jump logged site=${user.site} outcome=${payload.outcome} seq=${saved.seq}`);
+      return { body: saved };
     },
-    // Tech Ops Console endpoints for managing storefront API tokens, viewing masked delivery logs & test-firing pushes.
-    'GET /api/site/tech/store-hooks': req => {
+    // Tech Ops Console read-only masked audit logs & stats for storefront deep-link jumps.
+    'GET /api/site/tech/store-jumps': req => {
       const actor = techOperator(req);
-      const hooks = storeHooks();
-      console.log(`site tech store-hooks read user=${actor.username}`);
+      const store = storeHooks();
+      console.log(`site tech store-jumps read user=${actor.username}`);
       return {
         body: {
-          endpointPath: '/api/hooks/store',
-          tokens: hooks.listTokens(),
-          sites: hooks.listSitesSummary(),
-          logs: hooks.recentLogs(50),
-          stats: hooks.stats(),
+          logs: store.recentLogs(50),
+          stats: store.stats(),
         },
       };
-    },
-    'POST /api/site/tech/store-hooks/tokens': async req => {
-      const actor = techOperator(req), payload = await readJson(req, 16 * 1024);
-      try {
-        const created = storeHooks().createToken({
-          name: payload.name,
-          boundSite: payload.boundSite || '',
-          boundWaPhone: payload.boundWaPhone || '',
-          defaultStore: payload.defaultStore || '',
-          by: actor.username,
-        });
-        console.log(`site tech store-key created by=${actor.username} id=${created.item.id} site=${created.item.boundSite || 'dynamic'}`);
-        return { body: created };
-      } catch (err) {
-        if (err?.status === 400) return { status: 400, body: { error: err.code || 'invalid-request' } };
-        throw err;
-      }
-    },
-    'PUT /api/site/tech/store-hooks/tokens': async req => {
-      const actor = techOperator(req), payload = await readJson(req, 16 * 1024);
-      try {
-        const result = storeHooks().updateToken(payload.id, payload.action);
-        console.log(`site tech store-key ${payload.action} by=${actor.username} id=${String(payload.id || '').slice(0, 40)}`);
-        return { body: result };
-      } catch (err) {
-        if (err?.status === 400 || err?.status === 404) return { status: err.status, body: { error: err.code || 'invalid-request' } };
-        throw err;
-      }
-    },
-    'POST /api/site/tech/store-hooks/test': async req => {
-      const actor = techOperator(req), payload = await readJson(req, 32 * 1024);
-      try {
-        const res = await storeHooks().ingest(payload, null, { skipWaCheck: payload.skipWaCheck === true });
-        console.log(`site tech store-hook test by=${actor.username} site=${res.site} event=${res.event} route=${res.routeBy} seq=${res.seq} skipped=${Boolean(res.skipped)}`);
-        return { body: res };
-      } catch (err) {
-        if (err?.status && err.status >= 400 && err.status < 500) return { status: err.status, body: { ok: false, error: err.code || 'invalid-request' } };
-        throw err;
-      }
     },
     'PUT /api/site/shared': async req => {
       const actor = manager(req), body = await readJson(req);
@@ -1750,8 +1690,7 @@ function create({ dir, siteId = 'default', now, workspaces = null }) {
       return sendJson(res, known ? 405 : 404, { error: known ? 'method-not-allowed' : 'not-found' });
     }
     // A page of another site must not act with this site's cookie: verify Sec-Fetch-Site and Origin against Host.
-    // External token-authenticated webhook POST /api/hooks/store never reads cookies, so browser same-origin is skipped.
-    if (req.method !== 'GET' && effectivePath !== '/api/hooks/store' && !sameOriginOk(req)) {
+    if (req.method !== 'GET' && !sameOriginOk(req)) {
       req.resume();
       return sendJson(res, 403, { error: 'forbidden' });
     }

@@ -162,7 +162,7 @@
   }
   // The order in which changed parts are sent: whole fields, then the entries of split fields, and the position in
   // the WhatsApp feed last — a page that is closed halfway reads the feed again from the position that was saved.
-  const order = key => (key === 'waCursor' || key === 'storeCursor' ? 2 : key.includes('/') ? 1 : 0);
+  const order = key => (key === 'waCursor' ? 2 : key.includes('/') ? 1 : 0);
 
   function start(user, site, { version, data }, shared = { version: 0, priceList: null, quickReplies: [], tagGroups: [], personas: [], defaultPersona: '' }, sharedLoaded = true) {
     // What the server holds, as text per key; a save sends what differs from it.

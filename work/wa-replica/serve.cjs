@@ -96,7 +96,7 @@ async function serveFile(req, res, pathname) {
   res.end(req.method === 'HEAD' ? undefined : body);
 }
 
-const isSiteRoute = pathname => pathname.startsWith('/api/site/') || pathname.startsWith('/api/auth/') || pathname === '/api/data' || pathname === '/api/hooks/store' || pathname.startsWith('/tech/api/');
+const isSiteRoute = pathname => pathname.startsWith('/api/site/') || pathname.startsWith('/api/auth/') || pathname === '/api/data' || pathname.startsWith('/tech/api/');
 
 const server = http.createServer(async (req, res) => {
   try {
