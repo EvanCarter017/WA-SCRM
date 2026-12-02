@@ -11,11 +11,13 @@ const crypto = require('node:crypto');
 // Services that speak the OpenAI chat-completions format. limitField is the name each one uses for the
 // ceiling on output tokens.
 const PROVIDERS = {
+  gemini: { name: 'Google Gemini', baseUrl: 'https://generativelanguage.googleapis.com/v1beta/openai', limitField: 'max_tokens' },
   openai: { name: 'OpenAI', baseUrl: 'https://api.openai.com/v1', limitField: 'max_completion_tokens' },
   deepseek: { name: 'DeepSeek', baseUrl: 'https://api.deepseek.com', limitField: 'max_tokens' },
   groq: { name: 'Groq', baseUrl: 'https://api.groq.com/openai/v1', limitField: 'max_tokens' },
   other: { name: '自定义服务', baseUrl: '', limitField: 'max_tokens' },
 };
+const LIMIT_FIELDS = ['max_tokens', 'max_completion_tokens'];
 const MAX_BODY = 32 * 1024;
 const MAX_TEXT = 4000;
 const MAX_BUSINESS = 600;
@@ -120,17 +122,44 @@ function parseEnv(text) {
   return values;
 }
 
-// Reads the settings file named by WA_SCRM_AI_ENV on every call, so a changed key needs no restart.
-// Returns { configured: true, name, baseUrl, model, key, limitField } or { configured: false, reason }.
-function loadConfig() {
-  const file = process.env.WA_SCRM_AI_ENV;
-  if (!file) return { configured: false, reason: 'no-settings-file' };
-  let values;
-  try {
-    values = parseEnv(fs.readFileSync(file, 'utf8'));
-  } catch {
-    return { configured: false, reason: 'no-settings-file' };
+// Tech Ops Console can persist hot-reloaded AI provider overrides in WA_SCRM_DATA_DIR/ai-provider.env (mode 0600).
+// When present, it takes precedence over WA_SCRM_AI_ENV across master and every sub-site with zero restart.
+function overrideEnvFile(dataDir = process.env.WA_SCRM_DATA_DIR) {
+  return dataDir ? path.join(dataDir, 'ai-provider.env') : '';
+}
+function readEffectiveEnv(dataDir = process.env.WA_SCRM_DATA_DIR) {
+  const over = overrideEnvFile(dataDir);
+  if (over) {
+    try {
+      return { values: parseEnv(fs.readFileSync(over, 'utf8')), source: 'console', file: over };
+    } catch {}
   }
+  const envFile = process.env.WA_SCRM_AI_ENV;
+  if (envFile) {
+    try {
+      return { values: parseEnv(fs.readFileSync(envFile, 'utf8')), source: 'env', file: envFile };
+    } catch {}
+  }
+  return { values: null, source: 'none', file: '' };
+}
+function maskSecret(secret) {
+  const s = String(secret || '').trim();
+  if (!s) return '';
+  if (s.length <= 8) return '••••' + s.slice(-2);
+  return s.slice(0, 4) + '••••' + s.slice(-4);
+}
+function parseBoundedInt(raw, min, max) {
+  if (raw === undefined || raw === null || raw === '') return 0;
+  const n = Number(String(raw).trim());
+  if (!Number.isInteger(n) || n < min || n > max) return -1;
+  return n;
+}
+
+// Reads the active settings (console override if present, else WA_SCRM_AI_ENV) on every call, so changes need no restart.
+// Returns { configured: true, name, baseUrl, model, key, limitField } or { configured: false, reason }.
+function loadConfig(valuesOverride = null) {
+  const values = valuesOverride && typeof valuesOverride === 'object' ? valuesOverride : readEffectiveEnv().values;
+  if (!values) return { configured: false, reason: 'no-settings-file' };
   const provider = (values.AI_PROVIDER || '').toLowerCase();
   if (!Object.hasOwn(PROVIDERS, provider)) return { configured: false, reason: 'unsupported-provider' };
   const preset = PROVIDERS[provider];
@@ -140,20 +169,28 @@ function loadConfig() {
   if (!values.AI_MODEL) return { configured: false, reason: 'missing-model' };
   const reasoning = (values.AI_REASONING_EFFORT || '').toLowerCase();
   if (reasoning && !REASONING_EFFORTS.includes(reasoning)) return { configured: false, reason: 'bad-reasoning-effort' };
-  return { configured: true, name: preset.name, baseUrl, model: values.AI_MODEL, key: values.AI_API_KEY, limitField: preset.limitField, ...(reasoning ? { reasoning } : {}) };
+  const rawLimitField = (values.AI_LIMIT_FIELD || '').trim();
+  const limitField = LIMIT_FIELDS.includes(rawLimitField) ? rawLimitField : preset.limitField;
+  const maxOutputTokens = parseBoundedInt(values.AI_MAX_OUTPUT_TOKENS, 256, 32768);
+  const timeoutMs = parseBoundedInt(values.AI_TIMEOUT_MS, 5000, 120000);
+  return {
+    configured: true,
+    name: preset.name,
+    baseUrl,
+    model: values.AI_MODEL,
+    key: values.AI_API_KEY,
+    limitField,
+    ...(reasoning ? { reasoning } : {}),
+    ...(maxOutputTokens > 0 ? { maxOutputTokens } : {}),
+    ...(timeoutMs > 0 ? { timeoutMs } : {}),
+  };
 }
 
 // The speech service of the same settings file.
 // Returns { configured: true, name, baseUrl, model, key } or { configured: false, reason }.
-function loadVoiceConfig() {
-  const file = process.env.WA_SCRM_AI_ENV;
-  if (!file) return { configured: false, reason: 'no-settings-file' };
-  let values;
-  try {
-    values = parseEnv(fs.readFileSync(file, 'utf8'));
-  } catch {
-    return { configured: false, reason: 'no-settings-file' };
-  }
+function loadVoiceConfig(valuesOverride = null) {
+  const values = valuesOverride && typeof valuesOverride === 'object' ? valuesOverride : readEffectiveEnv().values;
+  if (!values) return { configured: false, reason: 'no-settings-file' };
   const provider = (values.VOICE_PROVIDER || '').toLowerCase();
   if (!provider) return { configured: false, reason: 'no-voice-service' };
   if (!Object.hasOwn(VOICE_PROVIDERS, provider)) return { configured: false, reason: 'unsupported-provider' };
@@ -372,10 +409,10 @@ async function askModel(config, system, user) {
       body: JSON.stringify({
         model: config.model,
         messages: [{ role: 'system', content: system }, { role: 'user', content: user }],
-        [config.limitField]: MAX_OUTPUT_TOKENS,
+        [config.limitField]: config.maxOutputTokens || MAX_OUTPUT_TOKENS,
         ...(config.reasoning ? { reasoning_effort: config.reasoning } : {}),
       }),
-      signal: AbortSignal.timeout(TIMEOUT_MS),
+      signal: AbortSignal.timeout(config.timeoutMs || TIMEOUT_MS),
     });
   } catch (error) {
     throw error.name === 'TimeoutError' ? failure(504, 'timeout') : failure(502, 'provider-unreachable');
@@ -524,4 +561,260 @@ async function handle(req, res, pathname) {
   return sendJson(res, 404, { error: 'not-found' });
 }
 
+function sanitizeSingleLine(raw, maxLen = 512) {
+  if (raw === undefined || raw === null) return '';
+  if (typeof raw !== 'string') throw failure(400, 'invalid-request');
+  if (/[\r\n\0]/.test(raw)) throw failure(400, 'invalid-request');
+  const trimmed = raw.trim();
+  if (trimmed.length > maxLen) throw failure(400, 'invalid-request');
+  return trimmed;
+}
+
+function buildProviderEnv(payload, currentValues = {}) {
+  if (!payload || typeof payload !== 'object' || Array.isArray(payload)) throw failure(400, 'invalid-request');
+  const tIn = payload.text && typeof payload.text === 'object' && !Array.isArray(payload.text) ? payload.text : {};
+  const vIn = payload.voice && typeof payload.voice === 'object' && !Array.isArray(payload.voice) ? payload.voice : {};
+
+  const textProvider = sanitizeSingleLine(tIn.provider ?? currentValues.AI_PROVIDER ?? '', 40).toLowerCase();
+  if (!Object.hasOwn(PROVIDERS, textProvider)) throw failure(400, 'unsupported-provider');
+  const textPreset = PROVIDERS[textProvider];
+  const textBaseUrl = sanitizeSingleLine(tIn.baseUrl ?? '', 300).replace(/\/+$/, '');
+  if (textBaseUrl && !/^https?:\/\/\S+$/.test(textBaseUrl)) throw failure(400, 'invalid-base-url');
+  if (!textBaseUrl && !textPreset.baseUrl) throw failure(400, 'missing-address');
+  const textModel = sanitizeSingleLine(tIn.model ?? '', 160);
+  if (!textModel) throw failure(400, 'missing-model');
+  const reasoning = sanitizeSingleLine(tIn.reasoning ?? '', 24).toLowerCase();
+  if (reasoning && !REASONING_EFFORTS.includes(reasoning)) throw failure(400, 'bad-reasoning-effort');
+  const limitField = sanitizeSingleLine(tIn.limitField ?? '', 32);
+  if (limitField && !LIMIT_FIELDS.includes(limitField)) throw failure(400, 'invalid-request');
+  const maxOutputTokens = parseBoundedInt(tIn.maxOutputTokens, 256, 32768);
+  if (maxOutputTokens < 0) throw failure(400, 'invalid-max-tokens');
+  const timeoutMs = parseBoundedInt(tIn.timeoutMs, 5000, 120000);
+  if (timeoutMs < 0) throw failure(400, 'invalid-timeout');
+  const givenTextKey = sanitizeSingleLine(tIn.apiKey ?? '', 512);
+  const textKey = tIn.clearKey ? '' : (givenTextKey || String(currentValues.AI_API_KEY || '').trim());
+
+  const voiceProvider = sanitizeSingleLine(vIn.provider ?? '', 40).toLowerCase();
+  if (voiceProvider && !Object.hasOwn(VOICE_PROVIDERS, voiceProvider)) throw failure(400, 'unsupported-voice-provider');
+  const voicePreset = voiceProvider ? VOICE_PROVIDERS[voiceProvider] : null;
+  const voiceBaseUrl = voiceProvider ? sanitizeSingleLine(vIn.baseUrl ?? '', 300).replace(/\/+$/, '') : '';
+  if (voiceBaseUrl && !/^https?:\/\/\S+$/.test(voiceBaseUrl)) throw failure(400, 'invalid-voice-base-url');
+  if (voiceProvider && !voiceBaseUrl && !voicePreset.baseUrl) throw failure(400, 'missing-voice-address');
+  const voiceModel = voiceProvider ? sanitizeSingleLine(vIn.model ?? '', 160) : '';
+  if (voiceProvider && !voiceModel && !voicePreset.model) throw failure(400, 'missing-voice-model');
+  const givenVoiceKey = voiceProvider ? sanitizeSingleLine(vIn.apiKey ?? '', 512) : '';
+  const voiceSameKey = Boolean(voiceProvider && vIn.sameKey);
+  const voiceKey = !voiceProvider ? ''
+    : voiceSameKey ? textKey
+    : vIn.clearKey ? ''
+    : (givenVoiceKey || String(currentValues.VOICE_API_KEY || '').trim());
+
+  const env = {
+    AI_PROVIDER: textProvider,
+    AI_MODEL: textModel,
+  };
+  if (textBaseUrl) env.AI_BASE_URL = textBaseUrl;
+  if (textKey) env.AI_API_KEY = textKey;
+  if (reasoning) env.AI_REASONING_EFFORT = reasoning;
+  if (limitField) env.AI_LIMIT_FIELD = limitField;
+  if (maxOutputTokens > 0 && maxOutputTokens !== MAX_OUTPUT_TOKENS) env.AI_MAX_OUTPUT_TOKENS = String(maxOutputTokens);
+  if (timeoutMs > 0 && timeoutMs !== TIMEOUT_MS) env.AI_TIMEOUT_MS = String(timeoutMs);
+  if (voiceProvider) {
+    env.VOICE_PROVIDER = voiceProvider;
+    if (voiceBaseUrl) env.VOICE_BASE_URL = voiceBaseUrl;
+    if (voiceModel) env.VOICE_MODEL = voiceModel;
+    if (voiceKey) env.VOICE_API_KEY = voiceKey;
+  }
+  return env;
+}
+
+function readProviderSummary(dataDir = process.env.WA_SCRM_DATA_DIR) {
+  const eff = readEffectiveEnv(dataDir);
+  const values = eff.values || {};
+  const over = overrideEnvFile(dataDir);
+  const envFile = process.env.WA_SCRM_AI_ENV || '';
+  const textCfg = loadConfig(eff.values);
+  const voiceCfg = loadVoiceConfig(eff.values);
+  const rawTextProv = (values.AI_PROVIDER || '').toLowerCase();
+  const rawVoiceProv = (values.VOICE_PROVIDER || '').toLowerCase();
+  const textPreset = PROVIDERS[rawTextProv] || null;
+  const voicePreset = VOICE_PROVIDERS[rawVoiceProv] || null;
+  return {
+    source: eff.source,
+    hasOverride: Boolean(over && fs.existsSync(over)),
+    hasEnvFallback: Boolean(envFile && fs.existsSync(envFile)),
+    updatedAt: values.AI_UPDATED_AT || '',
+    updatedBy: values.AI_UPDATED_BY || '',
+    text: {
+      configured: textCfg.configured,
+      reason: textCfg.configured ? '' : textCfg.reason,
+      provider: rawTextProv,
+      providerName: textCfg.configured ? textCfg.name : (textPreset?.name || rawTextProv || ''),
+      baseUrl: values.AI_BASE_URL || textPreset?.baseUrl || '',
+      customBaseUrl: values.AI_BASE_URL || '',
+      model: values.AI_MODEL || '',
+      reasoning: (values.AI_REASONING_EFFORT || '').toLowerCase(),
+      limitField: LIMIT_FIELDS.includes(values.AI_LIMIT_FIELD) ? values.AI_LIMIT_FIELD : '',
+      effectiveLimitField: textCfg.configured ? textCfg.limitField : (textPreset?.limitField || 'max_tokens'),
+      maxOutputTokens: parseBoundedInt(values.AI_MAX_OUTPUT_TOKENS, 256, 32768) > 0 ? Number(values.AI_MAX_OUTPUT_TOKENS) : MAX_OUTPUT_TOKENS,
+      timeoutMs: parseBoundedInt(values.AI_TIMEOUT_MS, 5000, 120000) > 0 ? Number(values.AI_TIMEOUT_MS) : TIMEOUT_MS,
+      hasKey: Boolean(values.AI_API_KEY),
+      keyHint: maskSecret(values.AI_API_KEY),
+    },
+    voice: {
+      configured: voiceCfg.configured,
+      reason: voiceCfg.configured ? '' : voiceCfg.reason,
+      provider: rawVoiceProv,
+      providerName: voiceCfg.configured ? voiceCfg.name : (voicePreset?.name || rawVoiceProv || ''),
+      baseUrl: values.VOICE_BASE_URL || voicePreset?.baseUrl || '',
+      customBaseUrl: values.VOICE_BASE_URL || '',
+      model: values.VOICE_MODEL || voicePreset?.model || '',
+      customModel: values.VOICE_MODEL || '',
+      hasKey: Boolean(values.VOICE_API_KEY),
+      keyHint: maskSecret(values.VOICE_API_KEY),
+      sameKey: Boolean(values.AI_API_KEY && values.VOICE_API_KEY && values.AI_API_KEY === values.VOICE_API_KEY),
+    },
+  };
+}
+
+function writeProviderOverride(payload, { dataDir = process.env.WA_SCRM_DATA_DIR, by = '' } = {}) {
+  const target = overrideEnvFile(dataDir);
+  if (!target) throw failure(500, 'no-data-dir');
+  const current = readEffectiveEnv(dataDir).values || {};
+  const env = buildProviderEnv(payload, current);
+  env.AI_UPDATED_AT = new Date().toISOString();
+  if (by) env.AI_UPDATED_BY = sanitizeSingleLine(String(by), 60);
+  const lines = ['# Managed by WA Desk SCRM Tech Ops Console (mode 0600; hot-reloaded across all sites)'];
+  for (const [k, v] of Object.entries(env)) {
+    if (v !== undefined && v !== '') lines.push(`${k}=${v}`);
+  }
+  const tmp = path.join(dataDir, `.ai-provider.env.tmp-${process.pid}-${crypto.randomBytes(4).toString('hex')}`);
+  fs.writeFileSync(tmp, lines.join('\n') + '\n', { mode: 0o600 });
+  fs.renameSync(tmp, target);
+  return readProviderSummary(dataDir);
+}
+
+function clearProviderOverride(dataDir = process.env.WA_SCRM_DATA_DIR) {
+  const target = overrideEnvFile(dataDir);
+  if (target) fs.rmSync(target, { force: true });
+  return readProviderSummary(dataDir);
+}
+
+function extractUpstreamError(rawText) {
+  const txt = String(rawText || '').trim();
+  if (!txt) return '';
+  try {
+    const parsed = JSON.parse(txt);
+    const obj = Array.isArray(parsed) ? parsed[0] : parsed;
+    const msg = obj?.error?.message || obj?.message || '';
+    const reason = obj?.error?.details?.[0]?.reason || obj?.error?.code || '';
+    const combined = [msg, reason && !String(msg).includes(String(reason)) ? `(${reason})` : ''].filter(Boolean).join(' ');
+    if (combined) return combined.slice(0, 220);
+  } catch {}
+  return txt.replace(/\s+/g, ' ').slice(0, 220);
+}
+
+function silentTestWav() {
+  const samples = 1600, byteRate = 16000, dataSize = samples * 2;
+  const buf = Buffer.alloc(44 + dataSize);
+  buf.write('RIFF', 0); buf.writeUInt32LE(36 + dataSize, 4); buf.write('WAVE', 8);
+  buf.write('fmt ', 12); buf.writeUInt32LE(16, 16); buf.writeUInt16LE(1, 20); buf.writeUInt16LE(1, 22);
+  buf.writeUInt32LE(8000, 24); buf.writeUInt32LE(byteRate, 28); buf.writeUInt16LE(2, 32); buf.writeUInt16LE(16, 34);
+  buf.write('data', 36); buf.writeUInt32LE(dataSize, 40);
+  return buf;
+}
+
+async function testProviderConfig(payload, dataDir = process.env.WA_SCRM_DATA_DIR) {
+  const current = readEffectiveEnv(dataDir).values || {};
+  const useCandidate = payload && typeof payload === 'object' && (payload.text || payload.voice);
+  const env = useCandidate ? buildProviderEnv(payload, current) : current;
+  const scope = payload?.scope === 'text' || payload?.scope === 'voice' ? payload.scope : 'both';
+
+  let textResult = { skipped: true, ok: true };
+  if (scope !== 'voice') {
+    const tCfg = loadConfig(env);
+    if (!tCfg.configured) {
+      textResult = { ok: false, error: tCfg.reason };
+    } else {
+      const t0 = Date.now();
+      try {
+        const res = await fetch(tCfg.baseUrl + '/chat/completions', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + tCfg.key },
+          body: JSON.stringify({
+            model: tCfg.model,
+            messages: [
+              { role: 'system', content: 'You are a translation engine. Output only the Chinese translation.' },
+              { role: 'user', content: 'Hello' },
+            ],
+            [tCfg.limitField]: Math.min(tCfg.maxOutputTokens || 1024, 1024),
+            ...(tCfg.reasoning ? { reasoning_effort: tCfg.reasoning } : {}),
+          }),
+          signal: AbortSignal.timeout(Math.min(tCfg.timeoutMs || 20000, 20000)),
+        });
+        const raw = await res.text();
+        const ms = Date.now() - t0;
+        if (!res.ok) {
+          textResult = { ok: false, status: res.status, ms, error: extractUpstreamError(raw) || `HTTP ${res.status}` };
+        } else {
+          let parsed = null;
+          try { parsed = JSON.parse(raw); } catch {}
+          const sample = String(parsed?.choices?.[0]?.message?.content || '').trim().slice(0, 80);
+          textResult = sample
+            ? { ok: true, status: res.status, ms, sample }
+            : { ok: false, status: res.status, ms, error: parsed?.choices?.[0]?.finish_reason === 'length' ? '模型输出被 max_tokens 截断（建议调大最大输出 Token 或降低推理强度）' : '上游返回空内容（empty-result）' };
+        }
+      } catch (err) {
+        textResult = { ok: false, ms: Date.now() - t0, error: err.name === 'TimeoutError' ? '请求超时（timeout）' : '无法连接到接口地址（provider-unreachable）' };
+      }
+    }
+  }
+
+  let voiceResult = { skipped: true, ok: true };
+  if (scope !== 'text') {
+    if (!env.VOICE_PROVIDER) {
+      voiceResult = { skipped: true, ok: true, detail: '未启用语音转写' };
+    } else {
+      const vCfg = loadVoiceConfig(env);
+      if (!vCfg.configured) {
+        voiceResult = { ok: false, error: vCfg.reason };
+      } else {
+        const t0 = Date.now();
+        try {
+          let res;
+          if (vCfg.native === 'gemini') {
+            res = await fetch(`${vCfg.baseUrl}/models/${encodeURIComponent(vCfg.model)}:generateContent`, {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json', 'x-goog-api-key': vCfg.key },
+              body: JSON.stringify({ contents: [{ role: 'user', parts: [{ text: 'Reply OK' }] }] }),
+              signal: AbortSignal.timeout(15000),
+            });
+          } else {
+            const form = new FormData();
+            form.append('file', new Blob([silentTestWav()], { type: 'audio/wav' }), 'ping.wav');
+            form.append('model', vCfg.model);
+            form.append('response_format', 'json');
+            res = await fetch(vCfg.baseUrl + '/audio/transcriptions', {
+              method: 'POST',
+              headers: { Authorization: 'Bearer ' + vCfg.key },
+              body: form,
+              signal: AbortSignal.timeout(15000),
+            });
+          }
+          const raw = await res.text();
+          const ms = Date.now() - t0;
+          voiceResult = res.ok
+            ? { ok: true, status: res.status, ms }
+            : { ok: false, status: res.status, ms, error: extractUpstreamError(raw) || `HTTP ${res.status}` };
+        } catch (err) {
+          voiceResult = { ok: false, ms: Date.now() - t0, error: err.name === 'TimeoutError' ? '语音接口超时（timeout）' : '无法连接到语音接口地址' };
+        }
+      }
+    }
+  }
+
+  return { ok: Boolean(textResult.ok && voiceResult.ok), text: textResult, voice: voiceResult };
+}
+
 module.exports = { handle, close, loadConfig, loadVoiceConfig, parseEnv, transcribeAudio, translationPrompt, replyPrompt, rewritePrompt, rewriteOptionsPrompt, parseRewriteOptions };
+Object.assign(module.exports, { PROVIDERS, VOICE_PROVIDERS, REASONING_EFFORTS, LIMIT_FIELDS, maskSecret, readProviderSummary, writeProviderOverride, clearProviderOverride, testProviderConfig });

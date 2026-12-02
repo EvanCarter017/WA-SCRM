@@ -16,6 +16,46 @@
   const READ_LANGUAGES = ['中文', 'English', 'Español', 'Português', 'Français', 'Deutsch', 'Русский', 'العربية', '日本語', '한국어', 'Tiếng Việt', 'Bahasa Indonesia'];
   const TONES = [['casual', '轻松随意（口语化）'], ['friendly', '亲切专业（顾问感）']];
   const PERSONA_TEMPLATE = ['我是谁：', '我提供什么：', '产品详情与政策（具体报价请用「报价」选择）：', '优势与案例：', '沟通目标（例如：弄清需求、给出报价、约电话）：', '语气：', '需要避免的说法或承诺：', '参考回复（可选）：'].join('\n');
+  const TEXT_PROVIDERS = [
+    { id: 'gemini', name: 'Google Gemini（OpenAI 兼容）', baseUrl: 'https://generativelanguage.googleapis.com/v1beta/openai', modelHint: 'gemini-4-hydrogen' },
+    { id: 'openai', name: 'OpenAI', baseUrl: 'https://api.openai.com/v1', modelHint: 'gpt-6.2-astra' },
+    { id: 'deepseek', name: 'DeepSeek', baseUrl: 'https://api.deepseek.com', modelHint: 'deepseek-chat' },
+    { id: 'groq', name: 'Groq', baseUrl: 'https://api.groq.com/openai/v1', modelHint: 'llama-3.3-70b-versatile' },
+    { id: 'other', name: '自定义 OpenAI 兼容服务（中转 / 私有部署）', baseUrl: '', modelHint: '例如：gemini-4-hydrogen / gpt-4o-mini' },
+  ];
+  const VOICE_PROVIDERS_UI = [
+    { id: '', name: '停用语音转写', baseUrl: '', modelHint: '' },
+    { id: 'gemini', name: 'Google Gemini（原生多模态）', baseUrl: 'https://generativelanguage.googleapis.com/v1beta', modelHint: 'gemini-3.5-transcribe' },
+    { id: 'openai', name: 'OpenAI Audio', baseUrl: 'https://api.openai.com/v1', modelHint: 'gpt-4o-mini-transcribe' },
+    { id: 'groq', name: 'Groq Whisper', baseUrl: 'https://api.groq.com/openai/v1', modelHint: 'whisper-large-v3-turbo' },
+    { id: 'other', name: '自定义 OpenAI 兼容语音服务', baseUrl: '', modelHint: '填写上游语音模型 ID' },
+  ];
+  const REASONING_OPTS = [
+    ['', '不发送（由模型默认）'],
+    ['none', 'none（关闭思考）'],
+    ['minimal', 'minimal（极低）'],
+    ['low', 'low（低 · 推荐翻译）'],
+    ['medium', 'medium（中）'],
+    ['high', 'high（高）'],
+  ];
+  const LIMIT_FIELD_OPTS = [
+    ['', '按服务商默认'],
+    ['max_tokens', 'max_tokens'],
+    ['max_completion_tokens', 'max_completion_tokens'],
+  ];
+  const PROVIDER_ERR_TEXT = {
+    'unsupported-provider': '不支持的文本模型服务商',
+    'invalid-base-url': '文本接口地址必须以 http:// 或 https:// 开头',
+    'missing-address': '自定义文本服务必须填写接口地址（Base URL）',
+    'missing-model': '请填写文本模型名称',
+    'bad-reasoning-effort': '推理强度参数无效',
+    'invalid-max-tokens': '最大输出 Token 需为 256–32768 之间的整数',
+    'invalid-timeout': '超时时间需为 5000–120000 毫秒之间的整数',
+    'unsupported-voice-provider': '不支持的语音服务商',
+    'invalid-voice-base-url': '语音接口地址必须以 http:// 或 https:// 开头',
+    'missing-voice-address': '自定义语音服务必须填写接口地址',
+    'missing-voice-model': '自定义语音服务必须填写模型名称',
+  };
 
   const state = {
     user: null,
@@ -30,6 +70,13 @@
     data: null,
     draft: null,
     dirty: false,
+    providerDraft: null,
+    providerDirty: false,
+    providerSaving: false,
+    providerTesting: false,
+    providerTestResult: null,
+    showTextKey: false,
+    showVoiceKey: false,
     openwaMonitor: null,
     openwaBusy: false,
     timer: null,
@@ -138,6 +185,50 @@
       sendGuard: cfg?.sendGuard !== false,
     };
   }
+  function cloneProviderConfig(pc) {
+    const t = pc?.text || {}, v = pc?.voice || {};
+    return {
+      text: {
+        provider: t.provider || 'other',
+        baseUrl: t.customBaseUrl ?? '',
+        model: t.model || '',
+        apiKey: '',
+        reasoning: t.reasoning || '',
+        limitField: t.limitField || '',
+        maxOutputTokens: String(t.maxOutputTokens || 4096),
+        timeoutMs: String(t.timeoutMs || 30000),
+      },
+      voice: {
+        provider: v.provider || '',
+        baseUrl: v.customBaseUrl || '',
+        model: v.customModel || '',
+        apiKey: '',
+        sameKey: Boolean(v.sameKey || (!v.hasKey && t.hasKey && v.provider)),
+      },
+    };
+  }
+  function providerPayloadFromDraft() {
+    const d = state.providerDraft || cloneProviderConfig(state.data?.providerConfig);
+    return {
+      text: {
+        provider: d.text.provider,
+        baseUrl: d.text.baseUrl.trim(),
+        model: d.text.model.trim(),
+        apiKey: d.text.apiKey.trim(),
+        reasoning: d.text.reasoning,
+        limitField: d.text.limitField,
+        maxOutputTokens: d.text.maxOutputTokens.trim(),
+        timeoutMs: d.text.timeoutMs.trim(),
+      },
+      voice: {
+        provider: d.voice.provider,
+        baseUrl: d.voice.baseUrl.trim(),
+        model: d.voice.model.trim(),
+        apiKey: d.voice.sameKey ? '' : d.voice.apiKey.trim(),
+        sameKey: Boolean(d.voice.sameKey),
+      },
+    };
+  }
 
   function showDialog(title, body, footer) {
     const box = $('#dialog');
@@ -165,6 +256,58 @@
     state.failed = false;
     state.data = res.body;
     if (!state.dirty || !state.draft) state.draft = cloneConfig(res.body.aiConfig);
+    if (!state.providerDirty || !state.providerDraft) state.providerDraft = cloneProviderConfig(res.body.providerConfig);
+    render();
+  }
+
+  async function saveProviderConfig({ reset = false } = {}) {
+    if (state.providerSaving || !state.data) return;
+    state.providerSaving = true;
+    render();
+    const res = await req('/api/site/tech/provider', {
+      method: 'PUT',
+      body: reset ? { reset: true } : providerPayloadFromDraft(),
+    });
+    state.providerSaving = false;
+    if (res.status === 401) { location.reload(); return; }
+    if (res.status !== 200 || !res.body?.providerConfig) {
+      const code = res.body?.error || '';
+      say(PROVIDER_ERR_TEXT[code] || (code ? `保存失败：${code}` : '保存失败，请检查参数后重试。'));
+      render();
+      return;
+    }
+    state.data.providerConfig = res.body.providerConfig;
+    state.data.ai = res.body.ai || state.data.ai;
+    state.providerDraft = cloneProviderConfig(res.body.providerConfig);
+    state.providerDirty = false;
+    state.showTextKey = false;
+    state.showVoiceKey = false;
+    state.providerTestResult = null;
+    say(reset ? '已恢复使用服务器环境变量文件（ai.env），全站即时生效。' : '模型接口与 API Key 已保存，全站主站及所有子站已即时热生效（无需重启）。');
+    render();
+  }
+
+  async function testProviderConfig() {
+    if (state.providerTesting || !state.data) return;
+    state.providerTesting = true;
+    state.providerTestResult = null;
+    render();
+    const res = await req('/api/site/tech/provider/test', {
+      method: 'POST',
+      body: providerPayloadFromDraft(),
+      timeout: 30000,
+    });
+    state.providerTesting = false;
+    if (res.status === 401) { location.reload(); return; }
+    if (res.status !== 200 || !res.body) {
+      const code = res.body?.error || '';
+      state.providerTestResult = { ok: false, text: { ok: false, error: PROVIDER_ERR_TEXT[code] || code || '测试请求发送失败' }, voice: { skipped: true, ok: true } };
+      say(PROVIDER_ERR_TEXT[code] || '连通性测试失败，请检查填写的参数。');
+      render();
+      return;
+    }
+    state.providerTestResult = res.body;
+    say(res.body.ok ? '模型接口连通性测试通过！' : '连通性测试未通过，请查看下方具体报错。');
     render();
   }
 
@@ -231,6 +374,130 @@
     $('#tech-persona-form [name="name"]')?.focus();
   }
 
+  function providerPanelHTML() {
+    const pc = state.data?.providerConfig || {};
+    const pd = state.providerDraft || cloneProviderConfig(pc);
+    const tPreset = TEXT_PROVIDERS.find(p => p.id === pd.text.provider) || TEXT_PROVIDERS[TEXT_PROVIDERS.length - 1];
+    const vPreset = VOICE_PROVIDERS_UI.find(p => p.id === pd.voice.provider) || VOICE_PROVIDERS_UI[0];
+    const voiceEnabled = Boolean(pd.voice.provider);
+    const srcBadge = pc.source === 'console'
+      ? '<span class="fid-master-badge is-on">后台手配生效中</span>'
+      : pc.source === 'env'
+        ? '<span class="fid-master-badge is-muted">服务器 ai.env</span>'
+        : '<span class="fid-master-badge is-danger">未配置</span>';
+    const metaText = pc.updatedAt
+      ? `最近后台更新：${fmtDate(pc.updatedAt)}${pc.updatedBy ? `（${pc.updatedBy}）` : ''} · 写入 /data/ai-provider.env（0600 私有权限，全站热生效免重启）`
+      : '在此直接修改服务商、接口地址、模型名与 API Key，保存后主站及全部员工子站即刻热生效，无需重启容器或登录服务器。';
+    const testRes = state.providerTestResult;
+    let testBanner = '';
+    if (testRes) {
+      const tr = testRes.text || {}, vr = testRes.voice || {};
+      const tLine = tr.skipped ? ''
+        : tr.ok
+          ? `<div class="tech-test-line is-ok"><strong>文本模型</strong>：HTTP ${tr.status || 200} · ${fmtNum(tr.ms)} ms · 译文样例 <code>${esc(tr.sample || 'OK')}</code></div>`
+          : `<div class="tech-test-line is-err"><strong>文本模型</strong>：失败${tr.status ? `（HTTP ${tr.status}${tr.ms ? ` · ${fmtNum(tr.ms)} ms` : ''}）` : ''} · ${esc(tr.error || '未知错误')}</div>`;
+      const vLine = vr.skipped
+        ? (vr.detail ? `<div class="tech-test-line is-muted"><strong>语音转写</strong>：${esc(vr.detail)}</div>` : '')
+        : vr.ok
+          ? `<div class="tech-test-line is-ok"><strong>语音转写</strong>：HTTP ${vr.status || 200} · ${fmtNum(vr.ms)} ms · 连通正常</div>`
+          : `<div class="tech-test-line is-err"><strong>语音转写</strong>：失败${vr.status ? `（HTTP ${vr.status}${vr.ms ? ` · ${fmtNum(vr.ms)} ms` : ''}）` : ''} · ${esc(vr.error || '未知错误')}</div>`;
+      testBanner = `<div class="tech-test-banner ${testRes.ok ? 'is-ok' : 'is-err'}">${tLine}${vLine}</div>`;
+    }
+    const busy = state.providerSaving || state.providerTesting;
+
+    return `<section class="fid-master-card tech-provider-card">
+      <div class="ms-card-toolbar">
+        <div class="ms-card-title">
+          <h2>${icon('SlidersHorizontal')}模型接口与 API Key 手动配置 ${srcBadge}</h2>
+          <span>${esc(metaText)}</span>
+        </div>
+        <div class="tech-provider-actions">
+          ${pc.hasOverride && pc.hasEnvFallback ? `<button type="button" class="fid-btn slim" data-tech="resetProvider" ${busy ? 'disabled' : ''}>恢复服务器默认</button>` : ''}
+          <button type="button" class="fid-btn slim" data-tech="testProvider" ${busy ? 'disabled' : ''}>${icon('Zap')}${state.providerTesting ? '测试中…' : '测试连通性'}</button>
+          <button type="submit" form="tech-provider-form" class="fid-btn blue slim" ${busy ? 'disabled' : ''}>${state.providerSaving ? '保存中…' : '保存并全站热生效'}</button>
+        </div>
+      </div>
+      <form id="tech-provider-form" class="tech-provider-form" novalidate autocomplete="off">
+        <div class="tech-provider-grid">
+          <div class="tech-provider-col">
+            <div class="tech-provider-col-head">
+              <strong>文本模型（会话翻译 / 发信翻译 / AI 改写）</strong>
+              <span class="fid-master-badge ${pc.text?.configured ? 'is-on' : 'is-danger'}">${pc.text?.configured ? '已连通配置' : `异常：${esc(pc.text?.reason || '未配置')}`}</span>
+            </div>
+            <div class="tech-params-row">
+              <label class="field">服务商预设
+                <select class="fid-select" name="textProvider">
+                  ${TEXT_PROVIDERS.map(p => `<option value="${esc(p.id)}" ${pd.text.provider === p.id ? 'selected' : ''}>${esc(p.name)}</option>`).join('')}
+                </select>
+              </label>
+              <label class="field">模型名称（自由填写）
+                <input class="fid-input" type="text" name="textModel" maxlength="160" spellcheck="false" value="${esc(pd.text.model)}" placeholder="${esc(tPreset.modelHint || '填写模型 ID')}">
+              </label>
+            </div>
+            <label class="field">接口地址 Base URL ${tPreset.baseUrl ? `<small class="tech-field-hint">留空默认：${esc(tPreset.baseUrl)}</small>` : '<small class="tech-field-hint">必填，如 https://.../v1</small>'}
+              <input class="fid-input" type="url" name="textBaseUrl" maxlength="300" spellcheck="false" value="${esc(pd.text.baseUrl)}" placeholder="${esc(tPreset.baseUrl || 'https://api.example.com/v1')}">
+            </label>
+            <label class="field">API Key ${pc.text?.hasKey ? `<small class="tech-field-hint">当前已存：<code>${esc(pc.text.keyHint)}</code>（留空保持不变）</small>` : '<small class="tech-field-hint">未配置 Key，请粘贴新 Key</small>'}
+              <div class="tech-secret-wrap">
+                <input class="fid-input" type="${state.showTextKey ? 'text' : 'password'}" name="textApiKey" maxlength="512" autocomplete="new-password" spellcheck="false" value="${esc(pd.text.apiKey)}" placeholder="${pc.text?.hasKey ? '留空保持当前 Key，或粘贴新 Key 覆盖' : '粘贴 API Key（如 AQ.A... / sk-...）'}">
+                <button type="button" class="fid-btn slim" data-tech="toggleTextKey">${state.showTextKey ? '隐藏' : '显示'}</button>
+              </div>
+            </label>
+            <div class="tech-params-row tech-params-row-4">
+              <label class="field">推理强度
+                <select class="fid-select" name="textReasoning">
+                  ${REASONING_OPTS.map(([val, lbl]) => `<option value="${esc(val)}" ${pd.text.reasoning === val ? 'selected' : ''}>${esc(lbl)}</option>`).join('')}
+                </select>
+              </label>
+              <label class="field">Token 上限字段
+                <select class="fid-select" name="textLimitField">
+                  ${LIMIT_FIELD_OPTS.map(([val, lbl]) => `<option value="${esc(val)}" ${pd.text.limitField === val ? 'selected' : ''}>${esc(lbl)}</option>`).join('')}
+                </select>
+              </label>
+              <label class="field">最大输出 Token
+                <input class="fid-input" type="number" name="textMaxTokens" min="256" max="32768" step="64" value="${esc(pd.text.maxOutputTokens)}" placeholder="4096">
+              </label>
+              <label class="field">请求超时（ms）
+                <input class="fid-input" type="number" name="textTimeoutMs" min="5000" max="120000" step="1000" value="${esc(pd.text.timeoutMs)}" placeholder="30000">
+              </label>
+            </div>
+          </div>
+
+          <div class="tech-provider-col">
+            <div class="tech-provider-col-head">
+              <strong>语音转写模型（WhatsApp 语音消息转文字）</strong>
+              <span class="fid-master-badge ${pc.voice?.configured ? 'is-on' : 'is-muted'}">${pc.voice?.configured ? '已配置' : (pc.voice?.provider ? `异常：${esc(pc.voice.reason || '未完成')}` : '未启用')}</span>
+            </div>
+            <div class="tech-params-row">
+              <label class="field">语音服务商
+                <select class="fid-select" name="voiceProvider">
+                  ${VOICE_PROVIDERS_UI.map(p => `<option value="${esc(p.id)}" ${pd.voice.provider === p.id ? 'selected' : ''}>${esc(p.name)}</option>`).join('')}
+                </select>
+              </label>
+              <label class="field">语音模型 ${vPreset.modelHint ? `<small class="tech-field-hint">默认：${esc(vPreset.modelHint)}</small>` : ''}
+                <input class="fid-input" type="text" name="voiceModel" maxlength="160" spellcheck="false" value="${esc(pd.voice.model)}" placeholder="${esc(vPreset.modelHint || '留空使用预设默认')}" ${voiceEnabled ? '' : 'disabled'}>
+              </label>
+            </div>
+            <label class="field">语音接口地址 Base URL ${vPreset.baseUrl ? `<small class="tech-field-hint">留空默认：${esc(vPreset.baseUrl)}</small>` : ''}
+              <input class="fid-input" type="url" name="voiceBaseUrl" maxlength="300" spellcheck="false" value="${esc(pd.voice.baseUrl)}" placeholder="${esc(vPreset.baseUrl || 'https://api.example.com/v1')}" ${voiceEnabled ? '' : 'disabled'}>
+            </label>
+            <label class="tech-check-inline">
+              <input type="checkbox" name="voiceSameKey" ${pd.voice.sameKey ? 'checked' : ''} ${voiceEnabled ? '' : 'disabled'}>
+              <span>与左侧文本模型共用同一 API Key（换文本 Key 时自动同步语音转写）</span>
+            </label>
+            <label class="field">语音独立 API Key ${pc.voice?.hasKey && !pd.voice.sameKey ? `<small class="tech-field-hint">当前已存：<code>${esc(pc.voice.keyHint)}</code>（留空保持不变）</small>` : ''}
+              <div class="tech-secret-wrap">
+                <input class="fid-input" type="${state.showVoiceKey ? 'text' : 'password'}" name="voiceApiKey" maxlength="512" autocomplete="new-password" spellcheck="false" value="${esc(pd.voice.sameKey ? '' : pd.voice.apiKey)}" placeholder="${!voiceEnabled ? '已停用语音转写' : pd.voice.sameKey ? '已勾选与文本模型共用同一 Key' : (pc.voice?.hasKey ? '留空保持当前语音 Key，或粘贴新 Key' : '粘贴语音服务 API Key')}" ${!voiceEnabled || pd.voice.sameKey ? 'disabled' : ''}>
+                <button type="button" class="fid-btn slim" data-tech="toggleVoiceKey" ${!voiceEnabled || pd.voice.sameKey ? 'disabled' : ''}>${state.showVoiceKey ? '隐藏' : '显示'}</button>
+              </div>
+            </label>
+          </div>
+        </div>
+        ${testBanner}
+      </form>
+    </section>`;
+  }
+
   function aiTabHTML() {
     if (state.loading) return '<p class="fid-master-note">正在读取系统 AI 配置…</p>';
     if (state.failed || !state.data) return '<p class="fid-master-note">暂时无法读取系统配置，请点击右上角「刷新」。</p>';
@@ -289,6 +556,8 @@
       </div>
     </section>
 
+    ${providerPanelHTML()}
+
     <div class="tech-grid-2">
       <section class="fid-master-card">
         <div class="ms-card-toolbar">
@@ -315,10 +584,9 @@
         </div>
         <form id="tech-ai-params" class="tech-params-form" novalidate>
           <div class="tech-params-row">
-            <label class="field">全站译文语言
-              <select class="fid-select" name="readLanguage">
-                ${READ_LANGUAGES.map(lang => `<option value="${esc(lang)}" ${cfg.readLanguage === lang ? 'selected' : ''}>${esc(lang)}</option>`).join('')}
-              </select>
+            <label class="field">全站译文语言（支持自由输入）
+              <input class="fid-input" type="text" name="readLanguage" list="tech-read-langs" maxlength="40" value="${esc(cfg.readLanguage)}" placeholder="例如：中文 / English / 繁體中文">
+              <datalist id="tech-read-langs">${READ_LANGUAGES.map(lang => `<option value="${esc(lang)}"></option>`).join('')}</datalist>
             </label>
             <label class="field">出站翻译默认语气
               <select class="fid-select" name="tone">
@@ -806,7 +1074,7 @@
       <section class="fid-master-card">
         <div class="ms-card-toolbar"><div class="ms-card-title"><h2>${icon('ShieldCheck')}Tech 运维角色权限隔离边界</h2><span>后端强制最小权限校验，确保系统运维与业务数据物理隔离</span></div></div>
         <ul class="tech-policy-list">
-          <li class="is-allow"><strong>允许</strong>：全局 AI 能力启停开关、默认译文语言/语气/业务说明、全站通用 AI 人设库</li>
+          <li class="is-allow"><strong>允许</strong>：模型服务商 / Base URL / 模型名 / API Key 热配置与连通性测试、全局 AI 开关、默认译文语言/语气与人设库</li>
           <li class="is-allow"><strong>允许</strong>：全站脱敏 AI 调用计数、宿主机容器配额、OpenWA 上游补丁监控与静默回填进度</li>
           <li class="is-deny"><strong>后端硬隔离（403）</strong>：所有员工子站业务文档 <code>/api/data</code>、主管客户列表与撞单雷达</li>
           <li class="is-deny"><strong>后端硬隔离（403）</strong>：所有聊天记录明细、客户手机号、聊天图片/语音媒体、团队素材库与业务报价单</li>
@@ -963,6 +1231,10 @@
         say(ok ? '已复制 AI 补丁适配指令。' : '复制失败，请手动复制。');
         return;
       }
+      if (act === 'toggleTextKey') { state.showTextKey = !state.showTextKey; render(); return; }
+      if (act === 'toggleVoiceKey') { state.showVoiceKey = !state.showVoiceKey; render(); return; }
+      if (act === 'testProvider') { await testProviderConfig(); return; }
+      if (act === 'resetProvider') { await saveProviderConfig({ reset: true }); return; }
       if (act === 'personaAdd') { personaModal(null); return; }
       if (act === 'personaEdit') {
         const p = (state.data?.personas || []).find(item => item.id === id);
@@ -1002,6 +1274,44 @@
         await saveAiPatch({ aiConfig: next }, `全站默认发送保护已${next.sendGuard ? '开启' : '关闭'}。`);
         return;
       }
+      if (event.target.closest?.('#tech-provider-form')) {
+        const form = event.target.closest('#tech-provider-form');
+        const d = state.providerDraft || cloneProviderConfig(state.data.providerConfig);
+        const name = event.target.name;
+        if (name === 'textProvider') {
+          const prevPreset = TEXT_PROVIDERS.find(p => p.id === d.text.provider);
+          d.text.provider = event.target.value;
+          if (prevPreset?.baseUrl && d.text.baseUrl === prevPreset.baseUrl) d.text.baseUrl = '';
+          state.providerDraft = d;
+          state.providerDirty = true;
+          render();
+          return;
+        }
+        if (name === 'voiceProvider') {
+          const prevPreset = VOICE_PROVIDERS_UI.find(p => p.id === d.voice.provider);
+          d.voice.provider = event.target.value;
+          if (prevPreset?.baseUrl && d.voice.baseUrl === prevPreset.baseUrl) d.voice.baseUrl = '';
+          if (prevPreset?.modelHint && d.voice.model === prevPreset.modelHint) d.voice.model = '';
+          state.providerDraft = d;
+          state.providerDirty = true;
+          render();
+          return;
+        }
+        if (name === 'voiceSameKey') {
+          d.voice.sameKey = Boolean(event.target.checked);
+          state.providerDraft = d;
+          state.providerDirty = true;
+          render();
+          return;
+        }
+        if (form) {
+          d.text.reasoning = form.elements.textReasoning.value;
+          d.text.limitField = form.elements.textLimitField.value;
+          state.providerDraft = d;
+          state.providerDirty = true;
+        }
+        return;
+      }
       if (event.target.closest?.('#tech-ai-params')) {
         state.dirty = true;
       }
@@ -1009,11 +1319,31 @@
 
     document.addEventListener('input', event => {
       if (!state.active) return;
+      if (event.target.closest?.('#tech-provider-form')) {
+        const d = state.providerDraft || cloneProviderConfig(state.data?.providerConfig);
+        const n = event.target.name, v = event.target.value;
+        if (n === 'textModel') d.text.model = v;
+        else if (n === 'textBaseUrl') d.text.baseUrl = v;
+        else if (n === 'textApiKey') d.text.apiKey = v;
+        else if (n === 'textMaxTokens') d.text.maxOutputTokens = v;
+        else if (n === 'textTimeoutMs') d.text.timeoutMs = v;
+        else if (n === 'voiceModel') d.voice.model = v;
+        else if (n === 'voiceBaseUrl') d.voice.baseUrl = v;
+        else if (n === 'voiceApiKey') d.voice.apiKey = v;
+        state.providerDraft = d;
+        state.providerDirty = true;
+        return;
+      }
       if (event.target.closest?.('#tech-ai-params')) state.dirty = true;
     });
 
     document.addEventListener('submit', async event => {
       if (!state.active) return;
+      if (event.target?.id === 'tech-provider-form') {
+        event.preventDefault();
+        await saveProviderConfig({ reset: false });
+        return;
+      }
       if (event.target?.id === 'tech-ai-params') {
         event.preventDefault();
         const form = event.target;
@@ -1064,6 +1394,11 @@
     state.tab = 'ai';
     state.dirty = false;
     state.draft = null;
+    state.providerDirty = false;
+    state.providerDraft = null;
+    state.providerTestResult = null;
+    state.showTextKey = false;
+    state.showVoiceKey = false;
     const root = $('#master');
     $('#app-shell').hidden = true;
     $('#subsite-login').hidden = true;
@@ -1072,7 +1407,7 @@
     loadOverview();
     loadOpenwaMonitor(false);
     state.timer = setInterval(() => {
-      if (state.active && !document.hidden && !$('#dialog')?.open && !state.dirty) loadOverview({ silent: true });
+      if (state.active && !document.hidden && !$('#dialog')?.open && !state.dirty && !state.providerDirty) loadOverview({ silent: true });
     }, 30000);
   };
 })();

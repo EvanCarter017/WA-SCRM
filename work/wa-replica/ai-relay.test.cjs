@@ -607,3 +607,56 @@ test('the preview server routes /api/ai/* to the relay and still serves the page
     child.kill();
   }
 });
+
+test('provider override: console-managed ai-provider.env hot-overrides ai.env, masks keys, preserves blank keys, tests live, and resets cleanly', async () => {
+  configure();
+  const dir = fs.mkdtempSync(path.join(tmp, 'prov-'));
+  process.env.WA_SCRM_DATA_DIR = dir;
+  try {
+    const before = relay.readProviderSummary(dir);
+    assert.equal(before.source, 'env');
+    assert.equal(before.hasOverride, false);
+    assert.equal(before.text.model, 'test-model');
+    assert.equal(before.text.hasKey, true);
+    assert(!JSON.stringify(before).includes(KEY), 'summary must never leak plaintext key');
+
+    // Save override changing model and custom tuning while leaving apiKey blank -> preserves existing key
+    const saved = relay.writeProviderOverride({
+      text: { provider: 'gemini', baseUrl: `http://127.0.0.1:${upstreamPort}/v1`, model: 'gemini-custom', apiKey: '', reasoning: 'low', maxOutputTokens: '2048', timeoutMs: '15000' },
+      voice: { provider: 'gemini', baseUrl: `http://127.0.0.1:${upstreamPort}/v1beta`, model: 'gemini-3.5-transcribe', sameKey: true },
+    }, { dataDir: dir, by: 'tech' });
+    assert.equal(saved.source, 'console');
+    assert.equal(saved.hasOverride, true);
+    assert.equal(saved.text.provider, 'gemini');
+    assert.equal(saved.text.model, 'gemini-custom');
+    assert.equal(saved.text.maxOutputTokens, 2048);
+    assert.equal(saved.text.timeoutMs, 15000);
+    assert.equal(saved.voice.sameKey, true);
+    assert(!JSON.stringify(saved).includes(KEY), 'override summary must never leak plaintext key');
+
+    const active = relay.loadConfig();
+    assert.equal(active.model, 'gemini-custom');
+    assert.equal(active.key, KEY);
+    assert.equal(active.reasoning, 'low');
+    assert.equal(active.maxOutputTokens, 2048);
+
+    // Live connectivity test succeeds against local mock upstream
+    upstream.mode = 'ok';
+    upstream.voice = 'ok';
+    const probe = await relay.testProviderConfig({
+      text: { provider: 'gemini', baseUrl: `http://127.0.0.1:${upstreamPort}/v1`, model: 'gemini-custom', apiKey: '' },
+      voice: { provider: 'gemini', baseUrl: `http://127.0.0.1:${upstreamPort}/v1beta`, model: 'gemini-3.5-transcribe', sameKey: true },
+    }, dir);
+    assert.equal(probe.ok, true);
+    assert.equal(probe.text.ok, true);
+    assert.equal(probe.voice.ok, true);
+
+    // Reset reverts cleanly to WA_SCRM_AI_ENV
+    const reset = relay.clearProviderOverride(dir);
+    assert.equal(reset.source, 'env');
+    assert.equal(reset.hasOverride, false);
+    assert.equal(relay.loadConfig().model, 'test-model');
+  } finally {
+    delete process.env.WA_SCRM_DATA_DIR;
+  }
+});

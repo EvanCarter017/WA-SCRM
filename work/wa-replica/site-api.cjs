@@ -56,6 +56,8 @@ const TECH_SCOPED_ROUTES = new Set([
   'GET /api/auth/openwa-monitor',
   'GET /api/site/tech/overview',
   'PUT /api/site/tech/ai-config',
+  'PUT /api/site/tech/provider',
+  'POST /api/site/tech/provider/test',
 ]);
 const MAX_BODY = 8 * 1024 * 1024;
 // The fields that can be taken out for good, leaving no trace (see purge in site-data.cjs).
@@ -196,7 +198,8 @@ function validateSharedSet(set) {
       if (rawEnabled[cap] !== undefined && typeof rawEnabled[cap] !== 'boolean') throw problem('invalid-request');
       enabled[cap] = rawEnabled[cap] !== false;
     }
-    const readLanguage = typeof cfg.readLanguage === 'string' && SHARED_AI_LANGS.has(cfg.readLanguage.trim()) ? cfg.readLanguage.trim() : '中文';
+    const rawLang = typeof cfg.readLanguage === 'string' ? cfg.readLanguage.trim() : '';
+    const readLanguage = rawLang && /^[\p{L}\p{M} ()·-]{1,40}$/u.test(rawLang) ? rawLang : '中文';
     const tone = typeof cfg.tone === 'string' && SHARED_AI_TONES.has(cfg.tone.trim()) ? cfg.tone.trim() : 'casual';
     if (cfg.business !== undefined && typeof cfg.business !== 'string') throw problem('invalid-request');
     const business = String(cfg.business || '').trim().slice(0, 600);
@@ -221,7 +224,7 @@ function normalizeSharedAiConfig(raw) {
   for (const cap of SHARED_AI_CAPS) enabled[cap] = src.enabled?.[cap] !== false;
   return {
     enabled,
-    readLanguage: typeof src.readLanguage === 'string' && SHARED_AI_LANGS.has(src.readLanguage) ? src.readLanguage : '中文',
+    readLanguage: typeof src.readLanguage === 'string' && /^[\p{L}\p{M} ()·-]{1,40}$/u.test(src.readLanguage.trim()) ? src.readLanguage.trim() : '中文',
     tone: typeof src.tone === 'string' && SHARED_AI_TONES.has(src.tone) ? src.tone : 'casual',
     business: typeof src.business === 'string' ? src.business.slice(0, 600) : '',
     sendGuard: src.sendGuard !== false,
@@ -1382,13 +1385,20 @@ function create({ dir, siteId = 'default', now, workspaces = null }) {
         }
       }));
 
+      const providerConfig = aiRelay.readProviderSummary(dir);
+      const aiSummary = {
+        text: providerConfig.text.configured
+          ? { configured: true, provider: providerConfig.text.providerName, model: providerConfig.text.model, ...(providerConfig.text.reasoning ? { reasoning: providerConfig.text.reasoning } : {}) }
+          : { configured: false, reason: providerConfig.text.reason },
+        voice: providerConfig.voice.configured
+          ? { configured: true, provider: providerConfig.voice.providerName, model: providerConfig.voice.model }
+          : { configured: false, reason: providerConfig.voice.reason },
+      };
       console.log(`site tech overview read user=${actor.username} sites=${opsSites.length}`);
       return {
         body: {
-          ai: {
-            text: textCfg.configured ? { configured: true, provider: textCfg.name, model: textCfg.model, ...(textCfg.reasoning ? { reasoning: textCfg.reasoning } : {}) } : { configured: false, reason: textCfg.reason },
-            voice: voiceCfg.configured ? { configured: true, provider: voiceCfg.name, model: voiceCfg.model } : { configured: false, reason: voiceCfg.reason },
-          },
+          ai: aiSummary,
+          providerConfig,
           sharedVersion: doc.version,
           aiConfig,
           personas: sharedPersonas,
@@ -1447,6 +1457,45 @@ function create({ dir, siteId = 'default', now, workspaces = null }) {
           defaultPersona: sharedDefaultPersona,
         },
       };
+    },
+    'PUT /api/site/tech/provider': async req => {
+      const actor = techOperator(req), body = await readJson(req);
+      const isReset = body.reset === true;
+      let providerConfig;
+      try {
+        providerConfig = isReset
+          ? aiRelay.clearProviderOverride(dir)
+          : aiRelay.writeProviderOverride(body, { dataDir: dir, by: actor.username });
+      } catch (err) {
+        if (err?.status === 400) return { status: 400, body: { error: err.message || 'invalid-request' } };
+        throw err;
+      }
+      console.log(`site tech provider ${isReset ? 'reset' : 'updated'} by=${actor.username} source=${providerConfig.source} text=${providerConfig.text.provider}:${providerConfig.text.model} voice=${providerConfig.voice.provider || 'off'}`);
+      return {
+        body: {
+          providerConfig,
+          ai: {
+            text: providerConfig.text.configured
+              ? { configured: true, provider: providerConfig.text.providerName, model: providerConfig.text.model, ...(providerConfig.text.reasoning ? { reasoning: providerConfig.text.reasoning } : {}) }
+              : { configured: false, reason: providerConfig.text.reason },
+            voice: providerConfig.voice.configured
+              ? { configured: true, provider: providerConfig.voice.providerName, model: providerConfig.voice.model }
+              : { configured: false, reason: providerConfig.voice.reason },
+          },
+        },
+      };
+    },
+    'POST /api/site/tech/provider/test': async req => {
+      const actor = techOperator(req), body = await readJson(req);
+      let result;
+      try {
+        result = await aiRelay.testProviderConfig(body, dir);
+      } catch (err) {
+        if (err?.status === 400) return { status: 400, body: { error: err.message || 'invalid-request' } };
+        throw err;
+      }
+      console.log(`site tech provider test by=${actor.username} ok=${result.ok} textOk=${Boolean(result.text?.ok)} voiceOk=${Boolean(result.voice?.ok)}`);
+      return { body: result };
     },
     'PUT /api/site/shared': async req => {
       const actor = manager(req), body = await readJson(req);
