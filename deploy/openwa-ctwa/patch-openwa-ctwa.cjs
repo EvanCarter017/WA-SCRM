@@ -8,8 +8,10 @@ const assert = require('node:assert/strict');
 
 const TARGET = process.env.OPENWA_MAPPER_PATH || '/app/dist/engine/adapters/message-mapper.js';
 const UTILS_TARGET = process.env.OPENWA_WWEBJS_UTILS_PATH || '/app/node_modules/whatsapp-web.js/src/util/Injected/Utils.js';
+const MESSAGING_TARGET = process.env.OPENWA_WWEBJS_MESSAGING_PATH || '/app/dist/engine/adapters/wwebjs-messaging.js';
 const MARKER = '/* WA-SCRM-CTWA-PATCH:v1 */';
 const FWD_MARKER = '/* WA-SCRM-FORWARD-LAZY-PATCH:v1 */';
+const DEEP_HIST_MARKER = '/* WA-SCRM-DEEP-HISTORY-SYNC-PATCH:v1 */';
 
 const HELPER = `${MARKER}
 function extractAdReferral(msg) {
@@ -227,17 +229,282 @@ async function selfTestForward(filePath = UTILS_TARGET) {
   assert.deepEqual(calls[0], { chat: fakeChat, msgs: [fakeMsg], multicast: true, includeCaption: true, appendedText: undefined });
 }
 
+const DEEP_HIST_ANCHOR = `            chatWid = (0, whatsapp_web_js_types_1.readWid)(chat.id);
+            return chat.fetchMessages({ limit: safeLimit });`;
+
+const DEEP_HIST_PATCHED = `            chatWid = (0, whatsapp_web_js_types_1.readWid)(chat.id);
+            ${DEEP_HIST_MARKER}
+            if (safeLimit <= 100) {
+                return chat.fetchMessages({ limit: safeLimit });
+            }
+            const waClient = this.client();
+            const targetId = (chat.id && chat.id._serialized) ? chat.id._serialized : chatId;
+            let msgs = await chat.fetchMessages({ limit: safeLimit });
+            const initialCount = msgs.length;
+            const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+            const oldestTs = list => {
+                let min = Number.POSITIVE_INFINITY;
+                for (const m of Array.isArray(list) ? list : []) {
+                    const t = Number(m && m.timestamp) || 0;
+                    if (t > 0 && t < min) min = t;
+                }
+                return min;
+            };
+            const pollMs = Math.max(10, Number(process.env.WA_SCRM_DEEP_POLL_MS) || 1250);
+            const roundWaitMs = Math.max(pollMs, Number(process.env.WA_SCRM_DEEP_WAIT_MS) || 10000);
+            const probeWaitMs = Math.max(pollMs, Number(process.env.WA_SCRM_DEEP_PROBE_WAIT_MS) || 3750);
+            const settleMs = Math.max(0, process.env.WA_SCRM_DEEP_SETTLE_MS === undefined ? 500 : Number(process.env.WA_SCRM_DEEP_SETTLE_MS));
+            const maxRounds = Math.max(1, Math.min(12, Number(process.env.WA_SCRM_DEEP_MAX_ROUNDS) || 8));
+            const readEndType = async () => {
+                if (!waClient || !waClient.pupPage || typeof waClient.pupPage.evaluate !== 'function') return null;
+                return await waClient.pupPage.evaluate(async (cid) => {
+                    try {
+                        const wid = window.require('WAWebWidFactory').createWid(cid);
+                        const col = window.require('WAWebCollections').Chat;
+                        const c = col.get(wid) ?? (await col.find(wid));
+                        if (!c) return { found: false, endType: null };
+                        return { found: true, endType: c.endOfHistoryTransferType ?? null };
+                    } catch {
+                        return null;
+                    }
+                }, targetId).catch(() => null);
+            };
+            const clearNoEarlier = async () => {
+                if (!waClient || !waClient.pupPage || typeof waClient.pupPage.evaluate !== 'function') return;
+                await waClient.pupPage.evaluate((cid) => {
+                    try {
+                        const wid = window.require('WAWebWidFactory').createWid(cid);
+                        const c = window.require('WAWebCollections').Chat.get(wid);
+                        if (c && c.msgs && c.msgs.msgLoadState) c.msgs.msgLoadState.noEarlierMsgs = false;
+                    } catch {}
+                }, targetId).catch(() => {});
+            };
+            const requestPhoneHistory = async (allowNullProbe) => {
+                if (!waClient || !waClient.pupPage || typeof waClient.pupPage.evaluate !== 'function') {
+                    if (typeof chat.syncHistory === 'function') {
+                        const ok = await chat.syncHistory().catch(() => false);
+                        return { requested: Boolean(ok), endType: ok ? 0 : 1, err: '' };
+                    }
+                    return { requested: false, endType: null, err: '' };
+                }
+                return await waClient.pupPage.evaluate(async (cid, allowNull) => {
+                    try {
+                        const wid = window.require('WAWebWidFactory').createWid(cid);
+                        const col = window.require('WAWebCollections').Chat;
+                        const c = col.get(wid) ?? (await col.find(wid));
+                        if (!c) return { requested: false, endType: null, err: '' };
+                        const et = c.endOfHistoryTransferType ?? null;
+                        // 1 = COMPLETE_AND_NO_MORE_MESSAGE_REMAIN_ON_PRIMARY -> already at very beginning
+                        if (et === 1) return { requested: false, endType: 1, err: '' };
+                        // 0 = COMPLETE_BUT_MORE_MESSAGES_REMAIN_ON_PRIMARY
+                        // 2 = COMPLETE_ON_DEMAND_SYNC_BUT_MORE_MSG_REMAIN_ON_PRIMARY
+                        const canReq = et === 0 || et === 2 || (allowNull && et === null);
+                        if (!canReq) return { requested: false, endType: et, err: '' };
+                        if (c.msgs && c.msgs.msgLoadState) {
+                            try { c.msgs.msgLoadState.noEarlierMsgs = false; } catch {}
+                        }
+                        const reqMod = window.require('WAWebSendNonMessageDataRequest');
+                        if (!reqMod || typeof reqMod.sendPeerDataOperationRequest !== 'function') {
+                            return { requested: false, endType: et, err: 'missing-peer-req-mod' };
+                        }
+                        await reqMod.sendPeerDataOperationRequest(3, { chatId: c.id });
+                        return { requested: true, endType: et, err: '' };
+                    } catch (error) {
+                        return { requested: false, endType: null, err: String((error && error.message) || error).slice(0, 120) };
+                    }
+                }, targetId, allowNullProbe).catch(error => ({ requested: false, endType: null, err: String((error && error.message) || error).slice(0, 120) }));
+            };
+            let rounds = 0;
+            let lastEndType = null;
+            let lastErr = '';
+            let nullProbed = false;
+            for (let round = 0; round < maxRounds; round++) {
+                if (signal?.aborted || msgs.length >= safeLimit) break;
+                const allowNullProbe = !nullProbed && msgs.length > 0;
+                const reqRes = await requestPhoneHistory(allowNullProbe);
+                lastEndType = reqRes.endType;
+                if (reqRes.err) lastErr = reqRes.err;
+                if (!reqRes.requested) break;
+                const wasNullProbe = reqRes.endType === null;
+                if (wasNullProbe) nullProbed = true;
+                rounds += 1;
+                const beforeCount = msgs.length;
+                const beforeOldest = oldestTs(msgs);
+                let grew = false;
+                const waitLimit = wasNullProbe ? probeWaitMs : roundWaitMs;
+                const deadline = Date.now() + waitLimit;
+                while (Date.now() < deadline && !signal?.aborted) {
+                    await sleep(pollMs);
+                    if (signal?.aborted) break;
+                    await clearNoEarlier();
+                    const next = await chat.fetchMessages({ limit: safeLimit });
+                    const nextOldest = oldestTs(next);
+                    if (next.length > beforeCount || nextOldest < beforeOldest) {
+                        msgs = next;
+                        grew = true;
+                        break;
+                    }
+                    const st = await readEndType();
+                    if (st && st.endType === 1) {
+                        lastEndType = 1;
+                        msgs = next;
+                        break;
+                    }
+                }
+                if (!grew) break;
+                if (settleMs > 0 && !signal?.aborted) {
+                    await sleep(settleMs);
+                    await clearNoEarlier();
+                    const settled = await chat.fetchMessages({ limit: safeLimit });
+                    if (settled.length >= msgs.length) msgs = settled;
+                }
+                const afterSt = await readEndType();
+                if (afterSt && afterSt.endType !== null) lastEndType = afterSt.endType;
+                if (lastEndType === 1) break;
+            }
+            if (this.host && this.host.logger && typeof this.host.logger.log === 'function') {
+                this.host.logger.log(\`[wa-scrm-deep-sync] rounds=\${rounds} initial=\${initialCount} final=\${msgs.length} endType=\${lastEndType}\${lastErr ? ' err=' + lastErr : ''}\`);
+            }
+            return msgs;`;
+
+function applyDeepHistorySyncPatch(filePath = MESSAGING_TARGET) {
+  let src = fs.readFileSync(filePath, 'utf8');
+  if (src.includes(DEEP_HIST_MARKER)) return { patched: false, already: true };
+  const idx = src.indexOf(DEEP_HIST_ANCHOR);
+  assert(idx >= 0, `OpenWA deep history sync anchor missing in ${filePath}. Upstream OpenWA may have changed wwebjs-messaging.js.`);
+  src = src.slice(0, idx) + DEEP_HIST_PATCHED + src.slice(idx + DEEP_HIST_ANCHOR.length);
+  fs.writeFileSync(filePath, src, 'utf8');
+  return { patched: true, already: false };
+}
+
+async function selfTestDeepHistorySync(filePath = MESSAGING_TARGET) {
+  const src = fs.readFileSync(filePath, 'utf8');
+  assert(src.includes(DEEP_HIST_MARKER), 'deep history sync marker missing after patch');
+  const start = src.indexOf('async getChatHistory(');
+  assert(start >= 0, 'getChatHistory missing in wwebjs-messaging.js');
+  const blockStart = src.indexOf(DEEP_HIST_MARKER, start);
+  const blockEnd = src.indexOf('            return msgs;\n        });', blockStart);
+  assert(blockStart > start && blockEnd > blockStart, 'patched deep history sync block bounds missing');
+  const body = src.slice(blockStart, blockEnd + '            return msgs;'.length);
+  const runner = new Function('chat', 'chatId', 'safeLimit', 'signal', `return (async function () {\n${body}\n}).call(this);`);
+
+  const prevPoll = process.env.WA_SCRM_DEEP_POLL_MS;
+  const prevWait = process.env.WA_SCRM_DEEP_WAIT_MS;
+  const prevProbe = process.env.WA_SCRM_DEEP_PROBE_WAIT_MS;
+  const prevSettle = process.env.WA_SCRM_DEEP_SETTLE_MS;
+  process.env.WA_SCRM_DEEP_POLL_MS = '10';
+  process.env.WA_SCRM_DEEP_WAIT_MS = '80';
+  process.env.WA_SCRM_DEEP_PROBE_WAIT_MS = '40';
+  process.env.WA_SCRM_DEEP_SETTLE_MS = '0';
+  try {
+    // Case 1: safeLimit <= 100 never touches pupPage or peer data sync
+    let evals = 0;
+    const ctxFast = {
+      host: { logger: { log() {} } },
+      client: () => ({ pupPage: { evaluate: async () => { evals += 1; return null; } } }),
+    };
+    const fastChat = { id: { _serialized: '1@lid' }, fetchMessages: async () => [{ timestamp: 200 }] };
+    const rFast = await runner.call(ctxFast, fastChat, '1@lid', 50, undefined);
+    assert.equal(rFast.length, 1);
+    assert.equal(evals, 0, 'normal history fetch <= 100 must skip phone sync');
+
+    // Case 2: safeLimit = 2000 with endType 0 -> 2 -> 1 pulls two on-demand batches from phone
+    let phoneReqs = 0;
+    let storedMsgs = [{ timestamp: 300 }, { timestamp: 400 }];
+    const fakeChatObj = {
+      id: { _serialized: '2@lid' },
+      endOfHistoryTransferType: 0,
+      msgs: { msgLoadState: { noEarlierMsgs: true } },
+    };
+    const fakeWin = {
+      require(name) {
+        if (name === 'WAWebWidFactory') return { createWid: id => id };
+        if (name === 'WAWebCollections') return { Chat: { get: () => fakeChatObj, find: async () => fakeChatObj } };
+        if (name === 'WAWebSendNonMessageDataRequest') {
+          return {
+            sendPeerDataOperationRequest: async (op, payload) => {
+              assert.equal(op, 3);
+              assert.equal(payload.chatId, fakeChatObj.id);
+              phoneReqs += 1;
+              if (phoneReqs === 1) {
+                storedMsgs = [{ timestamp: 200 }, ...storedMsgs];
+                fakeChatObj.endOfHistoryTransferType = 2;
+              } else if (phoneReqs === 2) {
+                storedMsgs = [{ timestamp: 100 }, ...storedMsgs];
+                fakeChatObj.endOfHistoryTransferType = 1;
+              }
+            },
+          };
+        }
+        return undefined;
+      },
+    };
+    const ctxDeep = {
+      host: { logger: { log() {} } },
+      client: () => ({
+        pupPage: {
+          evaluate: async (fn, ...args) => {
+            const prevWin = globalThis.window;
+            globalThis.window = fakeWin;
+            try { return await fn(...args); } finally { globalThis.window = prevWin; }
+          },
+        },
+      }),
+    };
+    const deepChat = { id: { _serialized: '2@lid' }, fetchMessages: async () => storedMsgs.slice() };
+    const rDeep = await runner.call(ctxDeep, deepChat, '2@lid', 2000, undefined);
+    assert.equal(phoneReqs, 2, 'must continue on-demand sync across endType 0 and 2 until 1');
+    assert.equal(rDeep.length, 4);
+    assert.equal(rDeep[0].timestamp, 100);
+    assert.equal(fakeChatObj.msgs.msgLoadState.noEarlierMsgs, false);
+
+    // Case 3: endType = 1 skips immediately with 0 phone requests
+    let doneReqs = 0;
+    const doneChatObj = { id: { _serialized: '3@lid' }, endOfHistoryTransferType: 1, msgs: { msgLoadState: { noEarlierMsgs: true } } };
+    const doneWin = {
+      require(name) {
+        if (name === 'WAWebWidFactory') return { createWid: id => id };
+        if (name === 'WAWebCollections') return { Chat: { get: () => doneChatObj, find: async () => doneChatObj } };
+        if (name === 'WAWebSendNonMessageDataRequest') return { sendPeerDataOperationRequest: async () => { doneReqs += 1; } };
+        return undefined;
+      },
+    };
+    const ctxDone = {
+      host: { logger: { log() {} } },
+      client: () => ({
+        pupPage: {
+          evaluate: async (fn, ...args) => {
+            const prevWin = globalThis.window;
+            globalThis.window = doneWin;
+            try { return await fn(...args); } finally { globalThis.window = prevWin; }
+          },
+        },
+      }),
+    };
+    const rDone = await runner.call(ctxDone, { id: { _serialized: '3@lid' }, fetchMessages: async () => [{ timestamp: 500 }] }, '3@lid', 2000, undefined);
+    assert.equal(rDone.length, 1);
+    assert.equal(doneReqs, 0, 'endType=1 must not send peer data requests');
+  } finally {
+    if (prevPoll === undefined) delete process.env.WA_SCRM_DEEP_POLL_MS; else process.env.WA_SCRM_DEEP_POLL_MS = prevPoll;
+    if (prevWait === undefined) delete process.env.WA_SCRM_DEEP_WAIT_MS; else process.env.WA_SCRM_DEEP_WAIT_MS = prevWait;
+    if (prevProbe === undefined) delete process.env.WA_SCRM_DEEP_PROBE_WAIT_MS; else process.env.WA_SCRM_DEEP_PROBE_WAIT_MS = prevProbe;
+    if (prevSettle === undefined) delete process.env.WA_SCRM_DEEP_SETTLE_MS; else process.env.WA_SCRM_DEEP_SETTLE_MS = prevSettle;
+  }
+}
+
 if (require.main === module) {
   (async () => {
     const res = applyPatch(TARGET);
     selfTest(TARGET);
     const fwd = applyForwardPatch(UTILS_TARGET);
     await selfTestForward(UTILS_TARGET);
-    console.log(`openwa-ctwa-patch ok patched=${res.patched ? 1 : 0} already=${res.already ? 1 : 0} fwdPatched=${fwd.patched ? 1 : 0} fwdAlready=${fwd.already ? 1 : 0}`);
+    const deep = applyDeepHistorySyncPatch(MESSAGING_TARGET);
+    await selfTestDeepHistorySync(MESSAGING_TARGET);
+    console.log(`openwa-ctwa-patch ok patched=${res.patched ? 1 : 0} already=${res.already ? 1 : 0} fwdPatched=${fwd.patched ? 1 : 0} fwdAlready=${fwd.already ? 1 : 0} deepPatched=${deep.patched ? 1 : 0} deepAlready=${deep.already ? 1 : 0}`);
   })().catch(err => {
     console.error(err);
     process.exit(1);
   });
 }
 
-module.exports = { applyPatch, selfTest, applyForwardPatch, selfTestForward, MARKER, FWD_MARKER };
+module.exports = { applyPatch, selfTest, applyForwardPatch, selfTestForward, applyDeepHistorySyncPatch, selfTestDeepHistorySync, MARKER, FWD_MARKER, DEEP_HIST_MARKER };

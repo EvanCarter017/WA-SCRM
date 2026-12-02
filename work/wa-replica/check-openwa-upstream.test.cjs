@@ -5,7 +5,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { checkOpenwaUpstream, compareSemver, bumpKind, readManifest } = require('./check-openwa-upstream.cjs');
-const { applyPatch, selfTest, applyForwardPatch, selfTestForward } = require('../../deploy/openwa-ctwa/patch-openwa-ctwa.cjs');
+const { applyPatch, selfTest, applyForwardPatch, selfTestForward, applyDeepHistorySyncPatch, selfTestDeepHistorySync } = require('../../deploy/openwa-ctwa/patch-openwa-ctwa.cjs');
 
 test('semver comparison and bump classification handle v-prefixes and prereleases', () => {
   assert.equal(compareSemver('v0.31.0', '0.31.0'), 0);
@@ -120,7 +120,7 @@ function buildIncomingMessageBase(msg) {
   selfTest(fixture);
   const r2 = applyPatch(fixture);
   assert.equal(r2.already, true);
-  assert.equal(readManifest().patchVersion, 'ctwa-referral-v1');
+  assert.equal(readManifest().patchVersion, 'ctwa-referral-v2');
 
   const utilsFixture = path.join(dir, 'Utils.js');
   fs.writeFileSync(utilsFixture, `    window.WWebJS.forwardMessage = async (chatId, msgId) => {
@@ -139,5 +139,24 @@ function buildIncomingMessageBase(msg) {
   assert.equal(applyForwardPatch(utilsFixture).patched, true);
   await selfTestForward(utilsFixture);
   assert.equal(applyForwardPatch(utilsFixture).already, true);
+
+  const msgFixture = path.join(dir, 'wwebjs-messaging.js');
+  fs.writeFileSync(msgFixture, `class X {
+    async getChatHistory(chatId, limit = 50, includeMedia = false, mediaMaxBytes, signal) {
+        const safeLimit = Number.isFinite(limit) && limit >= 1 ? Math.trunc(limit) : 50;
+        let chatWid;
+        const messages = await this.withPage('getChatHistory', async () => {
+            const chat = await this.client().getChatById(chatId);
+            if (!chat) return [];
+            chatWid = (0, whatsapp_web_js_types_1.readWid)(chat.id);
+            return chat.fetchMessages({ limit: safeLimit });
+        });
+        return messages;
+    }
+}
+`);
+  assert.equal(applyDeepHistorySyncPatch(msgFixture).patched, true);
+  await selfTestDeepHistorySync(msgFixture);
+  assert.equal(applyDeepHistorySyncPatch(msgFixture).already, true);
   fs.rmSync(dir, { recursive: true, force: true });
 });

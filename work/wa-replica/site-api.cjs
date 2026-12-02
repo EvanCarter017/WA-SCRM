@@ -1287,7 +1287,7 @@ function create({ dir, siteId = 'default', now, workspaces = null }) {
             accountCount = activeAccounts.length;
             const cols = wdb.prepare('PRAGMA table_info(chat)').all().map(c => c.name);
             const hasDeep = cols.includes('deep_synced');
-            const chatStats = wdb.prepare(`SELECT COUNT(*) AS total, COALESCE(SUM(CASE WHEN imported = 1 THEN 1 ELSE 0 END), 0) AS imp${hasDeep ? ', COALESCE(SUM(CASE WHEN deep_synced = 1 THEN 1 ELSE 0 END), 0) AS deep' : ', 0 AS deep'} FROM chat`).get();
+            const chatStats = wdb.prepare(`SELECT COUNT(*) AS total, COALESCE(SUM(CASE WHEN imported = 1 THEN 1 ELSE 0 END), 0) AS imp${hasDeep ? ', COALESCE(SUM(CASE WHEN deep_synced >= 2 THEN 1 ELSE 0 END), 0) AS deep' : ', 0 AS deep'} FROM chat`).get();
             totalChats = Number(chatStats?.total) || 0;
             importedChats = Number(chatStats?.imp) || 0;
             deepSyncedChats = Number(chatStats?.deep) || 0;

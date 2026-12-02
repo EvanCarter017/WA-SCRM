@@ -58,10 +58,11 @@ const SYNC_SKIP = ['unknown', 'masked', 'revoked'];
 // Silent async full-history backfill: after fast initial sync (latest 50 messages per chat), gradually fetches
 // older messages (up to OpenWA's 2000-message deep ceiling, metadata-only) one chat at a time in the background,
 // newest active chats first, with gentle pacing so live messaging stays responsive and WhatsApp is not hammered.
+const DEEP_SYNC_VERSION = 2;
 const DEEP_SYNC_LIMIT = process.env.WA_SCRM_OPENWA_DEEP_LIMIT === undefined ? 2000 : Number(process.env.WA_SCRM_OPENWA_DEEP_LIMIT);
 const DEEP_SYNC_PAUSE_MS = process.env.WA_SCRM_OPENWA_DEEP_PAUSE_MS === undefined ? 4500 : Number(process.env.WA_SCRM_OPENWA_DEEP_PAUSE_MS);
 const DEEP_SYNC_DELAY_MS = process.env.WA_SCRM_OPENWA_DEEP_DELAY_MS === undefined ? 12000 : Number(process.env.WA_SCRM_OPENWA_DEEP_DELAY_MS);
-const DEEP_SYNC_TIMEOUT_MS = Number(process.env.WA_SCRM_OPENWA_DEEP_TIMEOUT_MS) || 60000;
+const DEEP_SYNC_TIMEOUT_MS = Number(process.env.WA_SCRM_OPENWA_DEEP_TIMEOUT_MS) || 120000;
 const DEEP_SYNC_RETRY_MS = 15 * 60 * 1000;
 // How long a session waiting for a QR scan may stay running before the server stops it automatically, so OpenWA
 // does not keep renewing QR codes against WhatsApp forever (aligned with WhatsApp Web's ~3 min pause).
@@ -342,8 +343,8 @@ function openStore(file, now) {
     // What is known of a chat: the time of its newest message here, whether its messages were fetched once, its pin state, and whether deep backfill finished.
     chat: (account, chat) => db.prepare('SELECT stamp, imported, pinned, deep_synced FROM chat WHERE account = ? AND chat = ?').get(account, chat),
     keepChat: (account, chat, stamp, imported, pinned = null) => db.prepare('INSERT INTO chat (account, chat, stamp, imported, pinned) VALUES (?, ?, ?, ?, ?) ON CONFLICT(account, chat) DO UPDATE SET stamp = MAX(stamp, excluded.stamp), imported = MAX(imported, excluded.imported), pinned = COALESCE(excluded.pinned, chat.pinned)').run(account, chat, stamp, imported ? 1 : 0, pinned === null ? null : (pinned ? 1 : 0)),
-    pendingDeepChats: account => db.prepare('SELECT chat FROM chat WHERE account = ? AND imported = 1 AND deep_synced = 0 ORDER BY stamp DESC').all(account).map(r => r.chat),
-    markChatDeepSynced: (account, chat) => db.prepare('UPDATE chat SET deep_synced = 1 WHERE account = ? AND chat = ?').run(account, chat),
+    pendingDeepChats: account => db.prepare('SELECT chat FROM chat WHERE account = ? AND imported = 1 AND deep_synced < ? ORDER BY stamp DESC').all(account, DEEP_SYNC_VERSION).map(r => r.chat),
+    markChatDeepSynced: (account, chat) => db.prepare('UPDATE chat SET deep_synced = ? WHERE account = ? AND chat = ?').run(DEEP_SYNC_VERSION, account, chat),
     setChatPinned: (account, chat, pinned) => db.prepare('UPDATE chat SET pinned = ? WHERE account = ? AND chat = ?').run(pinned ? 1 : 0, account, chat),
     pinnedChats: account => db.prepare('SELECT chat FROM chat WHERE account = ? AND pinned = 1').all(account).map(r => r.chat),
     reconcileAccountPins: (account, pinnedIds) => {

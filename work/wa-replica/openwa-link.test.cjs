@@ -1481,14 +1481,14 @@ test('silent deep history backfill pulls messages beyond 50 newest-first, dedupl
         `GET /api/sessions/${session.id}/messages/${encodeURIComponent(newerChat)}/history?limit=2000&deep=true`,
         `GET /api/sessions/${session.id}/messages/${encodeURIComponent(olderChat)}/history?limit=2000&deep=true`,
       ]);
-      assert.equal(deepLink.store.chat('d1', newerChat).deep_synced, 1);
-      assert.equal(deepLink.store.chat('d1', olderChat).deep_synced, 1);
+      assert.equal(deepLink.store.chat('d1', newerChat).deep_synced, 2);
+      assert.equal(deepLink.store.chat('d1', olderChat).deep_synced, 2);
 
       const deepRead = await dfeed('client-deep-01', afterFastCursor);
       assert.equal(deepRead.json.events.length, 40, 'only the 40 unseen earlier messages are emitted');
       assert(deepRead.json.events.every(e => e.kind === 'message' && e.history === true), 'all backfilled events are marked history: true (silent)');
 
-      // Re-running deepSync makes zero OpenWA calls once deep_synced = 1
+      // Re-running deepSync makes zero OpenWA calls once deep_synced = 2
       gw.calls.length = 0;
       const res2 = await deepLink.deepSync('d1');
       assert.deepEqual(res2, { chats: 0, messages: 0 });
@@ -1507,7 +1507,7 @@ test('silent deep history backfill pulls messages beyond 50 newest-first, dedupl
       session.status = 'ready';
       const resumed = await deepLink.deepSync('d1');
       assert.deepEqual(resumed, { chats: 1, messages: 10 }, 'resumes and backfills the remaining 10 older messages');
-      assert.equal(deepLink.store.chat('d1', thirdChat).deep_synced, 1);
+      assert.equal(deepLink.store.chat('d1', thirdChat).deep_synced, 2);
     } finally {
       await new Promise(resolve => deepServer.close(resolve));
     }
