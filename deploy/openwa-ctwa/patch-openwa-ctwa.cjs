@@ -75,6 +75,21 @@ const RET_PATCHED = `    const adReferral = extractAdReferral(msg);
     if (adReferral) {
         incoming.adReferral = adReferral;
     }
+    if (incoming.type === 'unknown') {
+        const rawType = String((msg && msg.type) || '').toLowerCase();
+        const nonText = new Set(['ciphertext', 'reaction', 'revoked', 'e2e_notification', 'gp2', 'protocol', 'notification', 'notification_template', 'broadcast_notification', 'group_notification', 'debug', 'album']);
+        if (!nonText.has(rawType)) {
+            const raw = msg && typeof msg._data === 'object' && msg._data ? msg._data : null;
+            if (!incoming.body && raw) {
+                const fallback = [raw.caption, raw.hydratedContentText, raw.contentText, raw.title, raw.description, adReferral && adReferral.greeting, adReferral && adReferral.title]
+                    .find(v => typeof v === 'string' && v.trim());
+                if (fallback) incoming.body = fallback.trim();
+            }
+            if (incoming.body || adReferral) {
+                incoming.type = 'text';
+            }
+        }
+    }
     return incoming;
 }`;
 
@@ -152,6 +167,22 @@ function selfTest(filePath = TARGET) {
   });
   assert.equal(badUrl.adReferral?.platform, 'instagram');
   assert.equal(badUrl.adReferral?.sourceUrl, undefined, 'non-http(s) sourceUrl must be rejected');
+
+  const interactiveAd = mapper.buildIncomingMessageBase({
+    ...base,
+    body: '',
+    type: 'interactive',
+    _data: {
+      caption: 'Interested in wholesale price',
+      ctwaContext: { sourceApp: 'facebook', title: 'FB Ad Card', greetingMessageBody: 'Hello!' },
+    },
+  });
+  assert.equal(interactiveAd.type, 'text', 'interactive CTWA message must be promoted from unknown to text');
+  assert.equal(interactiveAd.body, 'Interested in wholesale price');
+  assert.equal(interactiveAd.adReferral?.platform, 'facebook');
+
+  const cipherMsg = mapper.buildIncomingMessageBase({ ...base, body: '', type: 'ciphertext', _data: {} });
+  assert.equal(cipherMsg.type, 'unknown', 'ciphertext placeholder must stay unknown until decrypted');
 }
 
 const FWD_ANCHOR = "        return await window.require('WAWebChatForwardMessage').forwardMessages({";
@@ -253,6 +284,7 @@ const DEEP_HIST_PATCHED = `            chatWid = (0, whatsapp_web_js_types_1.rea
             const pollMs = Math.max(10, Number(process.env.WA_SCRM_DEEP_POLL_MS) || 1250);
             const roundWaitMs = Math.max(pollMs, Number(process.env.WA_SCRM_DEEP_WAIT_MS) || 10000);
             const probeWaitMs = Math.max(pollMs, Number(process.env.WA_SCRM_DEEP_PROBE_WAIT_MS) || 3750);
+            const cipherWaitMs = Math.max(pollMs, Number(process.env.WA_SCRM_DEEP_CIPHER_WAIT_MS) || 10000);
             const settleMs = Math.max(0, process.env.WA_SCRM_DEEP_SETTLE_MS === undefined ? 500 : Number(process.env.WA_SCRM_DEEP_SETTLE_MS));
             const maxRounds = Math.max(1, Math.min(12, Number(process.env.WA_SCRM_DEEP_MAX_ROUNDS) || 8));
             const readEndType = async () => {
@@ -362,8 +394,79 @@ const DEEP_HIST_PATCHED = `            chatWid = (0, whatsapp_web_js_types_1.rea
                 if (afterSt && afterSt.endType !== null) lastEndType = afterSt.endType;
                 if (lastEndType === 1) break;
             }
+            // Recover historical ciphertext placeholders (e.g. initial CTWA ad messages synced as encrypted stubs)
+            // by invoking WhatsApp Web's own placeholder resend helper, which whatsapp-web.js only triggers for isNewMsg.
+            const getMsgId = m => (m && m.id && m.id._serialized) ? m.id._serialized : (typeof m?.id === 'string' ? m.id : '');
+            const cipherTargetIds = msgs
+                .filter(m => m && m.type === 'ciphertext' && !(m._data && typeof m._data.subtype === 'string' && m._data.subtype.endsWith('_unavailable_fanout')))
+                .map(getMsgId)
+                .filter(Boolean)
+                .slice(0, 50);
+            const cipherBefore = cipherTargetIds.length;
+            let cipherAfter = cipherBefore;
+            if (cipherBefore > 0 && !signal?.aborted && waClient && waClient.pupPage && typeof waClient.pupPage.evaluate === 'function') {
+                const resendRes = await waClient.pupPage.evaluate(async (ids) => {
+                    try {
+                        try {
+                            const gating = window.require('WAWebGatingUtils');
+                            if (gating && typeof gating.isPlaceholderMessageResendEnabled === 'function') {
+                                gating.isPlaceholderMessageResendEnabled = () => true;
+                            }
+                        } catch {}
+                        const msgCol = window.require('WAWebCollections').Msg;
+                        const models = [];
+                        for (const id of ids) {
+                            const model = msgCol && typeof msgCol.get === 'function' ? msgCol.get(id) : null;
+                            if (!model || model.type !== 'ciphertext') continue;
+                            if (typeof model.subtype === 'string' && model.subtype.endsWith('_unavailable_fanout')) continue;
+                            models.push(model);
+                        }
+                        if (!models.length) return { requested: 0, err: '' };
+                        const resendMod = window.require('WAWebNonMessageDataRequestPlaceholderMessageResendUtils');
+                        if (!resendMod || typeof resendMod.handlePlaceholderMsgsSeen !== 'function') {
+                            return { requested: 0, err: 'missing-placeholder-resend-mod' };
+                        }
+                        await Promise.resolve(resendMod.handlePlaceholderMsgsSeen(models, true));
+                        return { requested: models.length, err: '' };
+                    } catch (error) {
+                        return { requested: 0, err: String((error && error.message) || error).slice(0, 120) };
+                    }
+                }, cipherTargetIds).catch(error => ({ requested: 0, err: String((error && error.message) || error).slice(0, 120) }));
+                if (resendRes.err) lastErr = lastErr ? (lastErr + ';' + resendRes.err) : resendRes.err;
+                if (resendRes.requested > 0) {
+                    const targetSet = new Set(cipherTargetIds);
+                    const cDeadline = Date.now() + cipherWaitMs;
+                    let lastRem = cipherBefore;
+                    let stableAfterDrop = 0;
+                    while (Date.now() < cDeadline && !signal?.aborted) {
+                        await sleep(pollMs);
+                        if (signal?.aborted) break;
+                        const refreshed = await chat.fetchMessages({ limit: safeLimit });
+                        if (refreshed.length >= msgs.length) msgs = refreshed;
+                        const rem = msgs.filter(m => m && m.type === 'ciphertext' && targetSet.has(getMsgId(m))).length;
+                        cipherAfter = rem;
+                        if (rem === 0) break;
+                        if (rem < lastRem) {
+                            lastRem = rem;
+                            stableAfterDrop = 0;
+                        } else if (rem < cipherBefore) {
+                            stableAfterDrop += 1;
+                            if (stableAfterDrop >= 2) break;
+                        }
+                    }
+                }
+            }
+            const knownTypes = new Set(['chat', 'buttons_response', 'list_response', 'template_button_reply', 'image', 'video', 'audio', 'ptt', 'document', 'sticker', 'location', 'vcard', 'multi_vcard', 'call_log', 'poll_creation', 'revoked', 'order', 'product', 'e2e_notification', 'notification_template', 'notification', 'broadcast_notification', 'group_notification', 'protocol', 'debug', 'gp2', 'album']);
+            const unmappedCounts = {};
+            for (const m of msgs) {
+                const t = String((m && m.type) || '');
+                if (!t || knownTypes.has(t)) continue;
+                const sub = m && m._data && m._data.subtype ? (t + ':' + m._data.subtype) : t;
+                unmappedCounts[sub] = (unmappedCounts[sub] || 0) + 1;
+            }
+            const rawUnmapped = Object.entries(unmappedCounts).map(([k, v]) => k + '=' + v).join(',');
             if (this.host && this.host.logger && typeof this.host.logger.log === 'function') {
-                this.host.logger.log(\`[wa-scrm-deep-sync] rounds=\${rounds} initial=\${initialCount} final=\${msgs.length} endType=\${lastEndType}\${lastErr ? ' err=' + lastErr : ''}\`);
+                this.host.logger.log(\`[wa-scrm-deep-sync] rounds=\${rounds} initial=\${initialCount} final=\${msgs.length} endType=\${lastEndType} cipher=\${cipherBefore}->\${cipherAfter}\${rawUnmapped ? ' unmapped=' + rawUnmapped : ''}\${lastErr ? ' err=' + lastErr : ''}\`);
             }
             return msgs;`;
 
@@ -391,10 +494,12 @@ async function selfTestDeepHistorySync(filePath = MESSAGING_TARGET) {
   const prevPoll = process.env.WA_SCRM_DEEP_POLL_MS;
   const prevWait = process.env.WA_SCRM_DEEP_WAIT_MS;
   const prevProbe = process.env.WA_SCRM_DEEP_PROBE_WAIT_MS;
+  const prevCipherWait = process.env.WA_SCRM_DEEP_CIPHER_WAIT_MS;
   const prevSettle = process.env.WA_SCRM_DEEP_SETTLE_MS;
   process.env.WA_SCRM_DEEP_POLL_MS = '10';
   process.env.WA_SCRM_DEEP_WAIT_MS = '80';
   process.env.WA_SCRM_DEEP_PROBE_WAIT_MS = '40';
+  process.env.WA_SCRM_DEEP_CIPHER_WAIT_MS = '80';
   process.env.WA_SCRM_DEEP_SETTLE_MS = '0';
   try {
     // Case 1: safeLimit <= 100 never touches pupPage or peer data sync
@@ -484,10 +589,56 @@ async function selfTestDeepHistorySync(filePath = MESSAGING_TARGET) {
     const rDone = await runner.call(ctxDone, { id: { _serialized: '3@lid' }, fetchMessages: async () => [{ timestamp: 500 }] }, '3@lid', 2000, undefined);
     assert.equal(rDone.length, 1);
     assert.equal(doneReqs, 0, 'endType=1 must not send peer data requests');
+
+    // Case 4: historical ciphertext placeholder triggers handlePlaceholderMsgsSeen and recovers decrypted message
+    let resendCalls = 0;
+    const cipherModel = { id: { _serialized: 'false_4@lid_CIPH1' }, type: 'ciphertext', subtype: '', timestamp: 100 };
+    let cipherMsgs = [cipherModel, { id: { _serialized: 'true_4@lid_OK2' }, type: 'chat', timestamp: 200 }];
+    const cipherChatObj = { id: { _serialized: '4@lid' }, endOfHistoryTransferType: 1, msgs: { msgLoadState: { noEarlierMsgs: true } } };
+    const cipherWin = {
+      require(name) {
+        if (name === 'WAWebWidFactory') return { createWid: id => id };
+        if (name === 'WAWebCollections') {
+          return {
+            Chat: { get: () => cipherChatObj, find: async () => cipherChatObj },
+            Msg: { get: id => (id === 'false_4@lid_CIPH1' ? cipherModel : null) },
+          };
+        }
+        if (name === 'WAWebNonMessageDataRequestPlaceholderMessageResendUtils') {
+          return {
+            handlePlaceholderMsgsSeen: async (models, seen) => {
+              assert.equal(seen, true);
+              assert.equal(models.length, 1);
+              resendCalls += 1;
+              cipherModel.type = 'chat';
+              cipherMsgs = [{ id: { _serialized: 'false_4@lid_CIPH1' }, type: 'chat', body: 'Recovered ad msg', timestamp: 100 }, cipherMsgs[1]];
+            },
+          };
+        }
+        return undefined;
+      },
+    };
+    const ctxCipher = {
+      host: { logger: { log() {} } },
+      client: () => ({
+        pupPage: {
+          evaluate: async (fn, ...args) => {
+            const prevWin = globalThis.window;
+            globalThis.window = cipherWin;
+            try { return await fn(...args); } finally { globalThis.window = prevWin; }
+          },
+        },
+      }),
+    };
+    const rCipher = await runner.call(ctxCipher, { id: { _serialized: '4@lid' }, fetchMessages: async () => cipherMsgs.slice() }, '4@lid', 2000, undefined);
+    assert.equal(resendCalls, 1, 'historical ciphertext placeholder must request resend from primary phone');
+    assert.equal(rCipher[0].type, 'chat');
+    assert.equal(rCipher[0].body, 'Recovered ad msg');
   } finally {
     if (prevPoll === undefined) delete process.env.WA_SCRM_DEEP_POLL_MS; else process.env.WA_SCRM_DEEP_POLL_MS = prevPoll;
     if (prevWait === undefined) delete process.env.WA_SCRM_DEEP_WAIT_MS; else process.env.WA_SCRM_DEEP_WAIT_MS = prevWait;
     if (prevProbe === undefined) delete process.env.WA_SCRM_DEEP_PROBE_WAIT_MS; else process.env.WA_SCRM_DEEP_PROBE_WAIT_MS = prevProbe;
+    if (prevCipherWait === undefined) delete process.env.WA_SCRM_DEEP_CIPHER_WAIT_MS; else process.env.WA_SCRM_DEEP_CIPHER_WAIT_MS = prevCipherWait;
     if (prevSettle === undefined) delete process.env.WA_SCRM_DEEP_SETTLE_MS; else process.env.WA_SCRM_DEEP_SETTLE_MS = prevSettle;
   }
 }

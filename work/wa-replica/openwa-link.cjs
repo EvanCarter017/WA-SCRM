@@ -58,7 +58,7 @@ const SYNC_SKIP = ['unknown', 'masked', 'revoked'];
 // Silent async full-history backfill: after fast initial sync (latest 50 messages per chat), gradually fetches
 // older messages (up to OpenWA's 2000-message deep ceiling, metadata-only) one chat at a time in the background,
 // newest active chats first, with gentle pacing so live messaging stays responsive and WhatsApp is not hammered.
-const DEEP_SYNC_VERSION = 2;
+const DEEP_SYNC_VERSION = 3;
 const DEEP_SYNC_LIMIT = process.env.WA_SCRM_OPENWA_DEEP_LIMIT === undefined ? 2000 : Number(process.env.WA_SCRM_OPENWA_DEEP_LIMIT);
 const DEEP_SYNC_PAUSE_MS = process.env.WA_SCRM_OPENWA_DEEP_PAUSE_MS === undefined ? 4500 : Number(process.env.WA_SCRM_OPENWA_DEEP_PAUSE_MS);
 const DEEP_SYNC_DELAY_MS = process.env.WA_SCRM_OPENWA_DEEP_DELAY_MS === undefined ? 12000 : Number(process.env.WA_SCRM_OPENWA_DEEP_DELAY_MS);

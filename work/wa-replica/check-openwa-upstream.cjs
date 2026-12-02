@@ -14,7 +14,7 @@ const FALLBACK_MANIFEST = {
   pinnedTag: 'v0.33.0',
   baseImage: 'ghcr.io/rmyndharis/openwa:0.33.0@sha256:817b2ae9d6f8db9e5abeb7b87b55a0041da52369969f58c9d88dd99134dff8bb',
   patchedImage: 'wa-scrm-openwa:0.33.0-ctwa',
-  patchVersion: 'ctwa-referral-v2',
+  patchVersion: 'ctwa-referral-v3',
   patchSummary: 'Passthrough WhatsApp Web ctwaContext / entryPointConversionSource/App as message.adReferral, lazy-load forwarding module, and trigger on-demand primary-phone history sync during deep backfill.',
   patchedDistFiles: ['dist/engine/adapters/message-mapper.js', 'dist/engine/adapters/wwebjs-messaging.js', 'node_modules/whatsapp-web.js/src/util/Injected/Utils.js'],
   watchedSourceFiles: [

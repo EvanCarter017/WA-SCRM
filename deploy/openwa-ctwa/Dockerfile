@@ -7,4 +7,4 @@ FROM ${BASE_IMAGE}
 COPY deploy/openwa-ctwa/patch-openwa-ctwa.cjs /tmp/patch-openwa-ctwa.cjs
 RUN node /tmp/patch-openwa-ctwa.cjs && rm -f /tmp/patch-openwa-ctwa.cjs
 LABEL wa-scrm.openwa.base="0.33.0" \
-      wa-scrm.openwa.patch="ctwa-referral-v2"
+      wa-scrm.openwa.patch="ctwa-referral-v3"

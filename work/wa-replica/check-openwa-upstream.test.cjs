@@ -108,7 +108,7 @@ function buildIncomingMessageBase(msg) {
         from: msg.from,
         to: msg.to,
         body: msg.body || '',
-        type: msg.type === 'chat' ? 'text' : msg.type,
+        type: msg.type === 'chat' ? 'text' : 'unknown',
         timestamp: msg.timestamp,
         fromMe: msg.fromMe,
     };
@@ -120,7 +120,7 @@ function buildIncomingMessageBase(msg) {
   selfTest(fixture);
   const r2 = applyPatch(fixture);
   assert.equal(r2.already, true);
-  assert.equal(readManifest().patchVersion, 'ctwa-referral-v2');
+  assert.equal(readManifest().patchVersion, 'ctwa-referral-v3');
 
   const utilsFixture = path.join(dir, 'Utils.js');
   fs.writeFileSync(utilsFixture, `    window.WWebJS.forwardMessage = async (chatId, msgId) => {
