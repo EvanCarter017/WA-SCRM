@@ -1155,6 +1155,7 @@
     const sampleToken = state.newHookToken?.token || 'scrm_live_YOUR_TOKEN_HERE';
     const firstSite = sites[0]?.siteId || 'guanghui';
     const firstWa = sites.flatMap(s => s.accounts).find(a => a.digits)?.number || '+13039444124';
+    const deepLinkExample = `${location.origin}/#new-customer?phone=%2B17876744579&name=Michael%20Reyes%20Garcia&country=US&state=PR&city=las%20piedras&address=52%20Calle%20Luis%20Pales%20Matos&order=%2310482&amount=382.00&currency=USD&source=Facebook%20%E5%B9%BF%E5%91%8A`;
     const curlExample = [
       `curl -X POST "${endpointUrl}" \\`,
       `  -H "Authorization: Bearer ${sampleToken}" \\`,
@@ -1366,7 +1367,8 @@
         </div>
         <pre class="tech-code-pre" id="tech-hook-curl-code">${esc(curlExample)}</pre>
         <div class="tech-hook-notes">
-          <strong>路由优先级：</strong>① Token 固定绑定子站（推荐，与 WA 封号换号彻底解耦）→ ② <code>waPhone</code> → ③ <code>site</code> → ④ 老客手机号归属。
+          <strong>独立站后台一键跳转建档（无需 Token）：</strong>在订单/客户手机号旁放电话图标链接，设 <code>target="wa_scrm_desk"</code> 指向 <code>${esc(deepLinkExample)}</code>（也支持 <code>?phone=...&amp;name=...</code>），点击即刻跳回已打开的 SCRM 标签页，自动预填信息并核验 WhatsApp 注册状态，只需点一下「创建」（老客自动直达聊天）。
+          <br><strong>路由优先级：</strong>① Token 固定绑定子站（推荐，与 WA 封号换号彻底解耦）→ ② <code>waPhone</code> → ③ <code>site</code> → ④ 老客手机号归属。
           <br><strong>自动过滤未注册 WA：</strong>新客手机号通过目标子站 OpenWA 实时核验；未注册 WhatsApp 时直接返回 <code>200 skipped:true (wa-not-registered)</code>，仅留脱敏日志，不污染客户列表。
           <br><strong>幂等去重：</strong>相同 <code>eventId</code> 或相同「子站+事件+单号+手机号」重推自动返回 <code>200 duplicate:true</code>。
         </div>

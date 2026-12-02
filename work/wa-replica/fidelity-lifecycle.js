@@ -1275,35 +1275,174 @@
     ...LC_DIAL_CODES.filter(z => z.country !== 'OTHER').map(z => [z.country, z.label.replace(/\s*\+\d+$/, '')]),
     ['OTHER', '其他地区'],
   ];
-  function openLifecycleCustomerForm() {
+  const LC_LANG_ALIASES = {
+    en: '', english: '', 英语: '', 英文: '',
+    es: '西班牙语', spanish: '西班牙语', español: '西班牙语', 西班牙语: '西班牙语',
+    pt: '葡萄牙语', portuguese: '葡萄牙语', português: '葡萄牙语', 葡萄牙语: '葡萄牙语',
+    fr: '法语', french: '法语', français: '法语', 法语: '法语',
+    de: '德语', german: '德语', deutsch: '德语', 德语: '德语',
+    it: '意大利语', italian: '意大利语', 意大利语: '意大利语',
+    ar: '阿拉伯语', arabic: '阿拉伯语', 阿拉伯语: '阿拉伯语',
+    ru: '俄语', russian: '俄语', 俄语: '俄语',
+    ja: '日语', japanese: '日语', 日语: '日语',
+    ko: '韩语', korean: '韩语', 韩语: '韩语',
+    vi: '越南语', vietnamese: '越南语', 越南语: '越南语',
+    id: '印尼语', indonesian: '印尼语', 印尼语: '印尼语',
+    zh: '中文', chinese: '中文', 中文: '中文',
+  };
+  function lcResolveCountryCode(rawCountry, rawState) {
+    const st = String(rawState || '').trim().toUpperCase();
+    if (st === 'PR' || /puerto\s*rico|波多黎各/i.test(String(rawState || ''))) return 'PR';
+    const raw = String(rawCountry || '').trim();
+    if (!raw) return '';
+    if (/puerto\s*rico|波多黎各/i.test(raw)) return 'PR';
+    const paren = raw.match(/\(([A-Z]{2})\)/i);
+    const code = (paren ? paren[1] : raw).trim().toUpperCase();
+    if (LC_COUNTRY_OPTIONS.some(([c]) => c === code)) return code;
+    const byName = { 'UNITED STATES': 'US', USA: 'US', CANADA: 'CA', 'UNITED KINGDOM': 'GB', UK: 'GB', AUSTRALIA: 'AU', GERMANY: 'DE', FRANCE: 'FR', SPAIN: 'ES', ITALY: 'IT', NETHERLANDS: 'NL', MEXICO: 'MX', BRAZIL: 'BR', COLOMBIA: 'CO', CHILE: 'CL', UAE: 'AE', 'SAUDI ARABIA': 'SA', SINGAPORE: 'SG', MALAYSIA: 'MY', JAPAN: 'JP', KOREA: 'KR', 'SOUTH KOREA': 'KR', 'HONG KONG': 'HK', TAIWAN: 'TW', CHINA: 'CN' };
+    return byName[code] || '';
+  }
+  function lcParseDeepLink(searchStr, hashStr) {
+    let qs = '';
+    const h = String(hashStr || '');
+    if (/^#new-customer\?/i.test(h)) qs = h.slice('#new-customer?'.length);
+    else if (String(searchStr || '').length > 1) qs = String(searchStr).replace(/^\?/, '');
+    if (!qs) return null;
+    const p = new URLSearchParams(qs);
+    const get = (...keys) => {
+      for (const k of keys) {
+        const v = p.get(k);
+        if (v !== null && v.trim() !== '') return v.trim();
+      }
+      return '';
+    };
+    const action = get('action').toLowerCase();
+    const rawPhone = get('phone', 'tel', 'whatsapp', 'mobile');
+    if (action !== 'new-customer' && !/^#new-customer\?/i.test(h) && !rawPhone) return null;
+
+    const first = get('firstName', 'first_name');
+    const last = get('lastName', 'last_name');
+    const name = (get('name', 'customerName', 'customer_name') || [first, last].filter(Boolean).join(' ')).slice(0, 50);
+    const state = get('state', 'province', 'region');
+    const city = get('city').slice(0, 60);
+    const address = get('address', 'shippingAddress', 'shipping_address').slice(0, 240);
+    const email = get('email', 'customerEmail').slice(0, 120);
+    const store = get('store', 'domain', 'shop').slice(0, 80);
+    const campaign = get('campaign', 'utm_campaign').slice(0, 120);
+    const ad = get('ad', 'ad_name', 'utm_content').slice(0, 120);
+    const order = get('order', 'orderNumber', 'order_number', 'checkoutId', 'checkout_id').slice(0, 48);
+    const amount = get('amount', 'total', 'totalPrice').slice(0, 24);
+    const currency = get('currency').toUpperCase().slice(0, 12) || (amount ? 'USD' : '');
+    const rawEvent = get('event', 'type').toLowerCase();
+    const event = /abandon|checkout/.test(rawEvent) ? 'abandoned_checkout' : /paid/.test(rawEvent) ? 'order_paid' : /order/.test(rawEvent) || order ? 'order_created' : '';
+    const checkoutUrlRaw = get('checkoutUrl', 'checkout_url');
+    const checkoutUrl = /^https?:\/\/\S+$/i.test(checkoutUrlRaw) ? checkoutUrlRaw.slice(0, 500) : '';
+    const tags = get('tags').split(/[,，]/).map(s => s.trim().slice(0, 30)).filter(Boolean).slice(0, 8);
+    const rawSource = get('source', 'utm_source');
+    const source = rawSource
+      ? (/^(fb|facebook)$/i.test(rawSource) ? 'Facebook 广告' : /^(ig|instagram)$/i.test(rawSource) ? 'Instagram 广告' : rawSource.slice(0, 40))
+      : '独立站';
+    const rawLang = get('language', 'lang');
+    const mappedLang = Object.hasOwn(LC_LANG_ALIASES, rawLang.toLowerCase()) ? LC_LANG_ALIASES[rawLang.toLowerCase()] : rawLang;
+    const language = (typeof AI_CUSTOMER_LANGUAGES !== 'undefined' && AI_CUSTOMER_LANGUAGES.includes(mappedLang)) || mappedLang === 'none' ? mappedLang : '';
+    const countryHint = lcResolveCountryCode(get('country'), state);
+
+    let dialId = countryHint && LC_DIAL_CODES.some(z => z.id === countryHint) ? countryHint : 'US';
+    let localPhone = '';
+    let e164Digits = '';
+    if (rawPhone) {
+      const stripped = rawPhone.replace(/[^\d+]/g, '');
+      const digitsOnly = stripped.replace(/\D/g, '');
+      const hasPlus = rawPhone.trim().startsWith('+') || rawPhone.trim().startsWith('00');
+      const intlInput = hasPlus ? rawPhone.trim() : (digitsOnly.length >= 10 ? '+' + digitsOnly : digitsOnly);
+      const det = lcDetectDialAndLocal(intlInput, dialId);
+      dialId = det.dialId;
+      if (dialId === 'US' && countryHint === 'PR') dialId = 'PR';
+      const maxLen = lcDialSpec(dialId).max || 15;
+      const localDigits = det.localDigits.slice(0, maxLen);
+      localPhone = lcFormatLocalPhone(localDigits, dialId);
+      e164Digits = lcPhoneE164Digits(dialId, localDigits);
+    }
+    const country = countryHint || lcDialSpec(dialId).country || 'US';
+    const explicitDemand = get('demand', 'note', 'notes');
+    const autoDemandParts = [];
+    if (order) autoDemandParts.push(`${event === 'abandoned_checkout' ? '弃单' : '订单'} ${order}`);
+    if (amount) autoDemandParts.push(`${currency || 'USD'} ${amount}`);
+    if (city || state) autoDemandParts.push([city, state].filter(Boolean).join(', '));
+    const demand = (explicitDemand || autoDemandParts.join(' · ')).slice(0, 300);
+
+    return {
+      rawPhone, dialId, localPhone, e164Digits, name, country, city, state, address,
+      email, store, campaign, ad, order, amount, currency, event, checkoutUrl, tags,
+      source, language, demand,
+      account: get('account'),
+      waPhone: get('waPhone', 'wa_phone', 'staffPhone'),
+    };
+  }
+  function openLifecycleCustomerForm(prefill = null) {
     const accounts = myAccounts();
     if (!accounts.length) return toast('请先添加账号。');
-    const dialOptions = LC_DIAL_CODES.map(z => option(z.id, z.short, 'US')).join('');
+    const pf = prefill && typeof prefill === 'object' ? prefill : null;
+    const chosenDial = pf?.dialId && LC_DIAL_CODES.some(z => z.id === pf.dialId) ? pf.dialId : 'US';
+    const chosenCountry = pf?.country && LC_COUNTRY_OPTIONS.some(([c]) => c === pf.country) ? pf.country : (lcDialSpec(chosenDial).country || 'US');
+    const waDigitsHint = pf?.waPhone ? fidPhoneDigits(pf.waPhone) : '';
+    const chosenAcc = (pf?.account && accounts.find(a => a.id === pf.account))
+      || (waDigitsHint && accounts.find(a => fidPhoneDigits(a.number || '') === waDigitsHint))
+      || accounts.find(a => a.state === 'online')
+      || accounts[0];
+    const sourceList = pf?.source && !LC_SOURCES.includes(pf.source) ? [pf.source, ...LC_SOURCES] : LC_SOURCES;
+    const chosenSource = pf?.source || '广告投流';
+    const chosenLang = pf?.language || '';
+    const dialOptions = LC_DIAL_CODES.map(z => option(z.id, z.short, chosenDial)).join('');
+    const prefillMeta = pf && (pf.order || pf.email || pf.city || pf.address || pf.store || pf.campaign || pf.ad || pf.tags?.length || pf.event)
+      ? JSON.stringify({
+          city: pf.city || '', state: pf.state || '', address: pf.address || '', email: pf.email || '',
+          store: pf.store || '', campaign: pf.campaign || '', ad: pf.ad || '',
+          order: pf.order || '', amount: pf.amount || '', currency: pf.currency || '',
+          event: pf.event || '', checkoutUrl: pf.checkoutUrl || '', tags: pf.tags || [],
+        })
+      : '';
+    const prefillBanner = pf
+      ? `<div class="lc-prefill-banner">${icon('Link')}<span>已从独立站预填客户资料${pf.order ? `（${pf.event === 'abandoned_checkout' ? '弃单' : '订单'} ${esc(pf.order)}${pf.amount ? ` · ${esc(pf.currency || 'USD')} ${esc(pf.amount)}` : ''}）` : ''}，等待下方 WhatsApp 核验通过后直接点击「创建」即可。</span></div>`
+      : '';
     const phoneControl = `<div class="lc-phone-field">
       <div class="lc-phone-row">
         <select class="fid-select lc-dial-select" name="dialCode" aria-label="国际电话区号">${dialOptions}</select>
-        <input class="fid-input lc-phone-input" name="phone" required maxlength="24" autocomplete="off" placeholder="${esc(lcDialSpec('US').placeholder)}" data-lc-phone-input="1">
+        <input class="fid-input lc-phone-input" name="phone" required maxlength="24" autocomplete="off" value="${esc(pf?.localPhone || '')}" placeholder="${esc(lcDialSpec(chosenDial).placeholder)}" data-lc-phone-input="1">
       </div>
       <input type="hidden" name="verifiedChat" value="">
       <input type="hidden" name="verifiedDigits" value="">
+      <input type="hidden" name="prefillMeta" value="${esc(prefillMeta)}">
       <div class="lc-wa-check-result" id="lc-wa-check-result" hidden aria-live="polite"></div>
     </div>`;
     fidForm(
       '新增 WhatsApp 客户档案',
       'lc-new-customer',
-      `${fidFormRow('客户称呼', `<input class="fid-input" style="width:100%" name="name" maxlength="50" placeholder="选填，留空则默认使用手机号">`)}
+      `${prefillBanner}
+       ${fidFormRow('客户称呼', `<input class="fid-input" style="width:100%" name="name" maxlength="50" value="${esc(pf?.name || '')}" placeholder="选填，留空则默认使用手机号">`)}
        ${fidFormRow('WhatsApp 号', phoneControl, '', true)}
-       ${fidFormRow('归属接待号', `<select class="fid-select" style="width:100%" name="account">${accounts.map(a => option(a.id, a.name, accounts[0].id)).join('')}</select>`)}
-       ${fidFormRow('沟通语言', `<select class="fid-select" style="width:100%" name="language">${fidOption([['', '英语（默认）'], ...AI_CUSTOMER_LANGUAGES.map(language => [language, language]), ['none', '不翻译（发原文）']], '')}</select>`)}
-       ${fidFormRow('国家地区', `<select class="fid-select" style="width:100%" name="country">${fidOption(LC_COUNTRY_OPTIONS, 'US')}</select>`)}
-       ${fidFormRow('来源渠道', `<select class="fid-select" style="width:100%" name="source">${fidOption(LC_SOURCES, '广告投流')}</select>`)}
-       ${fidFormRow('初步需求', `<input class="fid-input" style="width:100%" name="demand" placeholder="记录客户首句来意或咨询重点">`)}`,
+       ${fidFormRow('归属接待号', `<select class="fid-select" style="width:100%" name="account">${accounts.map(a => option(a.id, `${a.name}${a.state === 'online' ? '' : '（未在线）'}`, chosenAcc.id)).join('')}</select>`)}
+       ${fidFormRow('沟通语言', `<select class="fid-select" style="width:100%" name="language">${fidOption([['', '英语（默认）'], ...AI_CUSTOMER_LANGUAGES.map(language => [language, language]), ['none', '不翻译（发原文）']], chosenLang)}</select>`)}
+       ${fidFormRow('国家地区', `<select class="fid-select" style="width:100%" name="country">${fidOption(LC_COUNTRY_OPTIONS, chosenCountry)}</select>`)}
+       ${fidFormRow('来源渠道', `<select class="fid-select" style="width:100%" name="source">${fidOption(sourceList, chosenSource)}</select>`)}
+       ${fidFormRow('初步需求', `<input class="fid-input" style="width:100%" name="demand" value="${esc(pf?.demand || '')}" placeholder="记录客户首句来意或咨询重点">`)}`,
       '创建并纳入跟进闭环',
       { wide: true }
     );
     const form = $('#lc-new-customer-form');
+    if (form && pf?.localPhone) {
+      const pi = form.elements.phone;
+      if (pi) {
+        pi.dataset.lcPrevVal = pf.localPhone;
+        pi.dataset.lcPrevDigits = String(pf.localPhone).replace(/\D/g, '');
+      }
+    }
     lcSyncNewCustomerSubmit(form);
-    form?.elements?.phone?.focus();
+    if (form && pf?.localPhone) {
+      lcScheduleWaCheck(form, true);
+    } else {
+      form?.elements?.phone?.focus();
+    }
   }
 
   // ============================================================================
@@ -1735,29 +1874,67 @@
       const finalName = rawName || fullPhone;
       const nowIso = new Date().toISOString();
       const id = nextId('c');
+      let pfMeta = null;
+      try { if (v('prefillMeta')) pfMeta = JSON.parse(v('prefillMeta')); } catch {}
+      const deliveryAddr = [pfMeta?.address, pfMeta?.city, pfMeta?.state].filter(Boolean).join(', ');
       const c = {
         id, name: finalName, initials: rawName ? initial(finalName) : digits.slice(-2), color: 'jade',
         phone: fullPhone, ...(verifiedChat ? { waChat: verifiedChat } : {}),
-        country: v('country') || spec.country || 'US', city: '待补充',
+        ...(pfMeta?.email ? { email: pfMeta.email } : {}),
+        country: v('country') || spec.country || 'US', city: pfMeta?.city || '待补充',
         timezone: spec.tz || (v('country') === 'PR' ? 'America/Puerto_Rico' : 'America/New_York'),
         language: v('language'), owner: a?.owner || ui.persona, account: a?.id || myAccounts()[0]?.id,
         tags: [], engagement: 'open',
-        source: v('source'), campaign: '', ad: '',
+        source: v('source'), campaign: pfMeta?.campaign || pfMeta?.store || '', ad: pfMeta?.ad || '',
         // The row's preview line reads 新建客户档案 until the first message (plan 077): the 初步需求 is the employee's
         // note, kept in the profile and the notes; as the preview it looked like the customer's last message.
         unread: 0, star: false, last: '刚刚', preview: '新建客户档案', translation: '',
         followup: null, notes: v('demand'), contactRefs: [{ account: a?.id, owner: a?.owner || ui.persona }],
-        createdAt: nowIso, updatedAt: nowIso, clientType: '新增线索-补录',
+        createdAt: nowIso, updatedAt: nowIso, clientType: pfMeta ? '独立站跳转建档' : '新增线索-补录',
         reactivatedCount: 0,
         // The persona starts empty (plan 079): the 初步需求 typed here stays in the notes.
         qualification: { demand: '', volume: '', deliveryRegion: '', objection: '', commWindow: '' },
       };
+      if (pfMeta?.order) {
+        const isAb = pfMeta.event === 'abandoned_checkout';
+        c.orders = [{
+          id: 'ord_dl_' + Date.now().toString(36),
+          number: pfMeta.order,
+          placedAt: nowIso,
+          shipping: 'pending',
+          kind: isAb ? 'abandoned' : 'order',
+          storeEvent: pfMeta.event || 'order_created',
+          paymentStatus: isAb ? 'unpaid' : pfMeta.event === 'order_paid' ? 'paid' : 'pending',
+          ...(pfMeta.amount ? { amount: pfMeta.amount } : {}),
+          ...(pfMeta.currency ? { currency: pfMeta.currency } : {}),
+          ...(pfMeta.store ? { store: pfMeta.store } : {}),
+          ...(pfMeta.checkoutUrl ? { checkoutUrl: pfMeta.checkoutUrl } : {}),
+          ...(deliveryAddr ? { shippingAddress: deliveryAddr } : {}),
+          ...(pfMeta.email ? { email: pfMeta.email } : {}),
+          history: [{ shipping: 'pending', at: nowIso }],
+        }];
+      }
+      if (pfMeta) {
+        if (pfMeta.event === 'abandoned_checkout') {
+          const tid = lcEnsureStoreTag('独立站弃单', 'gold');
+          if (tid && !c.tags.includes(tid)) c.tags.push(tid);
+        } else if (pfMeta.order || pfMeta.event === 'order_created' || pfMeta.event === 'order_paid') {
+          const tid = lcEnsureStoreTag('独立站下单', 'jade');
+          if (tid && !c.tags.includes(tid)) c.tags.push(tid);
+        }
+        for (const tName of (Array.isArray(pfMeta.tags) ? pfMeta.tags : [])) {
+          const tid = lcEnsureStoreTag(tName, 'blue');
+          if (tid && !c.tags.includes(tid)) c.tags.push(tid);
+        }
+      }
       data.customers.unshift(c);
       // A customer made by hand starts with an empty conversation (plan 076): the 初步需求 is the employee's note,
       // kept in the profile and the notes; without a list of its own, the conversation would show it as a message
       // from the customer, and the first message sent would save it so.
       data.messages[id] = [];
       lcLog(id, 'profile', '手动建档');
+      if (pfMeta) lcLog(id, 'profile', '来源：独立站一键跳转预填');
+      if (pfMeta?.order) lcLog(id, 'order', `关联${pfMeta.event === 'abandoned_checkout' ? '弃单' : '订单'} ${pfMeta.order}${pfMeta.amount ? ` · ${pfMeta.currency || 'USD'} ${pfMeta.amount}` : ''}`);
       if (verifiedChat) lcLog(id, 'profile', '已核验 WhatsApp 注册');
       if (ui.view === 'inbox') {
         fid.waTab = 'chat';
@@ -2326,3 +2503,52 @@
       if (document.visibilityState === 'visible' && !window.WA_SITE?.halted?.()) lcPollStoreEvents();
     });
   }
+
+  // ============================================================================
+  // One-click storefront deep-link: ?phone=+1787...&name=... OR #new-customer?phone=...
+  // Captures params BEFORE initial render() replaces URL hash, opens prefilled modal + auto WA check,
+  // or jumps straight to existing customer chat if the phone already exists in this sub-site.
+  // ============================================================================
+  let lcInitialDeepLink = lcParseDeepLink(location.search, location.hash);
+  if (lcInitialDeepLink) {
+    try { history.replaceState(null, '', location.pathname + '#inbox'); } catch {}
+  }
+
+  function lcExecuteDeepLink(pf) {
+    if (!pf || window.WA_SITE?.halted?.()) return;
+    if (ui.view !== 'inbox') {
+      ui.view = 'inbox';
+      if (!ui.openTabs.includes('inbox')) ui.openTabs.push('inbox');
+    }
+    if (pf.e164Digits) {
+      const dup = data.customers.find(x => fidPhoneDigits(x.phone) === pf.e164Digits);
+      if (dup) {
+        fid.waTab = 'chat';
+        fid.chatOpen = true;
+        ui.customer = dup.id;
+        ui.query = '';
+        ui.conversationFilter = 'all';
+        ui.mobileChat = true;
+        close();
+        render();
+        requestAnimationFrame(() => document.querySelector('.conversation.selected')?.scrollIntoView({ block: 'nearest' }));
+        toast(`该号码已是客户「${dup.name}」，已为您打开聊天会话。`);
+        return;
+      }
+    }
+    render();
+    openLifecycleCustomerForm(pf);
+  }
+
+  if (lcInitialDeepLink) {
+    const pending = lcInitialDeepLink;
+    lcInitialDeepLink = null;
+    setTimeout(() => lcExecuteDeepLink(pending), 180);
+  }
+  window.addEventListener('hashchange', () => {
+    if (!/^#new-customer\?/i.test(location.hash)) return;
+    const pf = lcParseDeepLink('', location.hash);
+    if (!pf) return;
+    try { history.replaceState(null, '', location.pathname + '#' + (ui.view || 'inbox')); } catch {}
+    lcExecuteDeepLink(pf);
+  });

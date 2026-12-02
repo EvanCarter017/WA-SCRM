@@ -1,7 +1,8 @@
 # WA Desk SCRM 独立站弃单 / 下单推送 API 接入文档
 
-> **版本**：v1.1（含自动过滤未注册 WhatsApp 号码）  
-> **生产接口**：`POST https://scrm.lunhuiyan.com/api/hooks/store`  
+> **版本**：v1.2（支持后台电话图标一键深链跳转建档 + 服务端自动推送 API + 自动过滤未注册 WA）  
+> **服务端推送接口**：`POST https://scrm.lunhuiyan.com/api/hooks/store`  
+> **前端一键跳转建档**：`https://scrm.lunhuiyan.com/#new-customer?phone=...&name=...`（或 `?phone=...&name=...`）  
 > **运维与密钥管理后台**：`https://scrm.lunhuiyan.com/tech` → **「独立站接入 API」**
 
 ---
@@ -349,3 +350,78 @@ def push_to_scrm(payload: dict, token: str) -> dict:
    - `待子站打开同步`：服务端已安全落盘排队，等待该员工打开页面；
    - `已入客户档案`：员工子站已自动建档、写入订单明细并完成打标。
 3. **员工端验收**：打开对应员工工作台，在会话列表或客户列表顶部即可看到新推入的客户（带有 `独立站弃单` 或 `独立站下单` 标签），点开右侧 **360° 档案 → 订单追踪** 可查看完整商品明细与一键复制弃单结账链接，点开会话框可直接向该客户发送 WhatsApp 挽回或跟进消息。
+
+---
+
+## 10. 独立站后台「电话 Logo 一键跳转建档」（Deep Link，无需 Token）
+
+除了上面的服务端自动推送 API，SCRM 同时支持**从独立站订单/客户后台直接点击电话图标跳转建档**：
+
+- **零 Token 风险**：纯前端超链接，不需要在独立站前端放任何密钥；谁在浏览器里登录了哪个员工子站，就自动落到该员工自己的子站，彻底与 WhatsApp 封号换号解耦。
+- **复用同一个 SCRM 标签页（0ms 不刷新）**：使用 `#new-customer?...` 搭配固定窗口名 `target="wa_scrm_desk"`，第一次点击会打开 SCRM，后续每点一个客户都会瞬间切回同一个 SCRM 标签页并直接弹出预填弹窗，**不会重复开多个标签页也不会踢掉原页**。
+- **自动区分新老客 & 自动核验 WhatsApp**：
+  - **新客**：自动打开「新增 WhatsApp 客户档案」弹窗，预填姓名、区号、格式化手机号、国家/波多黎各、来源、需求摘要与订单关联，并**自动立即核验 WhatsApp 注册状态**；绿标通过后员工只需点一下 **「创建并纳入跟进闭环」** 即可开聊。
+  - **老客**：如果该手机号已在当前子站建档，直接跳到该客户的聊天会话，避免重复建档。
+  - **自动清洗地址栏**：参数读取后立即通过 `history.replaceState` 从浏览器地址栏移除，刷新页面不会重复弹窗，也不在地址栏残留客户手机号。
+
+### 10.1 跳转链接格式（支持 Hash 与 Query 两种写法）
+
+```text
+# 推荐写法（配合 target="wa_scrm_desk" 可复用已打开的 SCRM 标签页，0ms 响应不刷新）
+https://scrm.lunhuiyan.com/#new-customer?phone=%2B17876744579&name=Michael%20Reyes%20Garcia&country=US&state=PR&city=las%20piedras&address=52%20Calle%20Luis%20Pales%20Matos&order=%2310482&amount=382.00&currency=USD&source=Facebook%20%E5%B9%BF%E5%91%8A
+
+# 也兼容普通 Query 写法（未登录时会保留参数，登录后自动弹出）
+https://scrm.lunhuiyan.com/?phone=%2B17876744579&name=Michael%20Reyes%20Garcia
+```
+
+### 10.2 支持的 URL 参数
+
+| 参数 | 必填 | 兼容别名 | 自动处理逻辑 |
+| :--- | :---: | :--- | :--- |
+| `phone` | **是** | `tel`, `whatsapp`, `mobile` | 支持 `+17876744579`、`17876744579`、`+1 (787) 674-4579`（即使未转义 `+` 号也能自动识别）；自动拆分国际区号与本地格式，并立即触发 WhatsApp 注册核验 |
+| `name` | 否 | `customerName`, `firstName` + `lastName` | 预填「客户称呼」 |
+| `country` / `state` | 否 | `province`, `region` | 支持 `"United States (US)"` / `"US"` / `"PR"` 等；若 `state=PR` 或区号 `787`/`939`，自动识别为 **波多黎各（PR +1）** |
+| `city` / `address` | 否 | `shippingAddress` | 建档时自动写入城市与订单收货地址 |
+| `language` | 否 | `lang` | 支持 `en`/`es`/`pt`/`fr`/`de`/`西班牙语` 等，自动选中沟通语言 |
+| `source` | 否 | `utm_source` | 默认 `独立站`；传入 `fb`/`facebook` 自动映射为 `Facebook 广告`，`ig` 映射为 `Instagram 广告` |
+| `demand` | 否 | `note`, `notes` | 预填「初步需求」；留空时自动由 `order` + `amount` + `city/state` 生成摘要 |
+| `order` / `amount` / `currency` | 否 | `orderNumber`, `checkoutId`, `total` | 点击创建时自动将该订单/弃单写入 360° 档案「订单追踪」并打标 |
+| `event` | 否 | `type` | 传 `abandoned` 标记为弃单并打 `独立站弃单` 标签；传 `order`/`paid` 打 `独立站下单` 标签 |
+| `email` / `store` / `campaign` / `ad` | 否 | `utm_campaign`, `ad_name`, `utm_content` | 建档时自动写入客户邮箱、店铺与广告归因字段 |
+| `tags` | 否 | — | 逗号分隔的额外标签（如 `老站转入,两单合包`），建档时自动打标 |
+
+### 10.3 独立站前端接入代码（React / Vue / 原生 JS 通用）
+
+```js
+// 在独立站订单详情页的手机号旁边渲染一个电话图标链接
+function buildScrmQuickAddUrl(order) {
+  const params = new URLSearchParams();
+  if (order.phone) params.set('phone', order.phone);                         // 如 "+17876744579"
+  if (order.fullName) params.set('name', order.fullName);                    // 如 "Michael Reyes Garcia"
+  if (order.country) params.set('country', order.country);                   // 如 "United States (US)"
+  if (order.state) params.set('state', order.state);                         // 如 "PR"
+  if (order.city) params.set('city', order.city);                            // 如 "las piedras"
+  if (order.street) params.set('address', order.street);                     // 如 "52 Calle Luis Pales Matos"
+  if (order.email) params.set('email', order.email);
+  if (order.orderNumber) params.set('order', order.orderNumber);             // 如 "#10482"
+  if (order.totalAmount) params.set('amount', String(order.totalAmount));    // 如 "382.00"
+  if (order.currency) params.set('currency', order.currency);                // 如 "USD"
+  if (order.isAbandoned) params.set('event', 'abandoned');                   // 弃单传 abandoned，已下单可不传或传 paid
+  if (order.utmSource) params.set('utm_source', order.utmSource);            // 如 "fb" -> 自动映射为 Facebook 广告
+  if (order.utmCampaign) params.set('campaign', order.utmCampaign);
+  if (order.adName) params.set('ad', order.adName);
+  if (order.note) params.set('demand', order.note);
+  if (order.tags?.length) params.set('tags', order.tags.join(','));
+  return `https://scrm.lunhuiyan.com/#new-customer?${params.toString()}`;
+}
+```
+
+```html
+<!-- 放到手机号旁边，target 用固定名字 wa_scrm_desk 实现零刷新复用 SCRM 标签页 -->
+<a href="https://scrm.lunhuiyan.com/#new-customer?phone=%2B17876744579&name=Michael%20Reyes%20Garcia&country=US&state=PR"
+   target="wa_scrm_desk"
+   rel="noopener"
+   title="在 WA Desk SCRM 中一键新增 WhatsApp 客户">
+  📞 添加到 SCRM
+</a>
+```
