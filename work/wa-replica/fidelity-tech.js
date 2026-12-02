@@ -77,6 +77,11 @@
     providerTestResult: null,
     showTextKey: false,
     showVoiceKey: false,
+    hooksData: null,
+    hooksLoading: false,
+    hooksBusy: false,
+    newHookToken: null,
+    hookTestResult: null,
     openwaMonitor: null,
     openwaBusy: false,
     timer: null,
@@ -309,6 +314,90 @@
     state.providerTestResult = res.body;
     say(res.body.ok ? '模型接口连通性测试通过！' : '连通性测试未通过，请查看下方具体报错。');
     render();
+  }
+
+  async function loadStoreHooks({ silent = false } = {}) {
+    if (!silent) { state.hooksLoading = true; render(); }
+    const res = await req('/api/site/tech/store-hooks');
+    state.hooksLoading = false;
+    if (res.status === 401) { location.reload(); return; }
+    if (res.status === 200 && res.body) state.hooksData = res.body;
+    render();
+  }
+
+  async function createStoreToken(form) {
+    if (state.hooksBusy) return;
+    const name = form.elements.name.value.trim();
+    if (!name) return say('请先填写 Token 备注名称。');
+    state.hooksBusy = true;
+    render();
+    const res = await req('/api/site/tech/store-hooks/tokens', {
+      method: 'POST',
+      body: {
+        name,
+        boundSite: form.elements.boundSite.value,
+        boundWaPhone: form.elements.boundWaPhone.value.trim(),
+        defaultStore: form.elements.defaultStore.value.trim(),
+      },
+    });
+    state.hooksBusy = false;
+    if (res.status === 401) { location.reload(); return; }
+    if (res.status !== 200 || !res.body?.token) {
+      const errMap = { 'missing-name': '请填写 Token 名称', 'unknown-site': '所选子站不可用', 'invalid-wa-phone': '绑定员工 WhatsApp 号格式不正确（需 7–15 位含区号）' };
+      say(errMap[res.body?.error] || '创建 Token 失败，请检查后重试。');
+      render();
+      return;
+    }
+    state.newHookToken = { token: res.body.token, item: res.body.item };
+    say('已生成新 API Token，请立即复制保存（明文仅展示一次）。');
+    await loadStoreHooks({ silent: true });
+  }
+
+  async function mutateStoreToken(id, action) {
+    if (state.hooksBusy || !id) return;
+    state.hooksBusy = true;
+    render();
+    const res = await req('/api/site/tech/store-hooks/tokens', { method: 'PUT', body: { id, action } });
+    state.hooksBusy = false;
+    if (res.status === 401) { location.reload(); return; }
+    if (res.status !== 200) { say('操作失败，请重试。'); render(); return; }
+    say(action === 'delete' ? '已删除该 Token，调用立即失效。' : action === 'enable' ? '已启用该 Token。' : '已停用该 Token。');
+    await loadStoreHooks({ silent: true });
+  }
+
+  async function fireStoreHookTest(form) {
+    if (state.hooksBusy) return;
+    const routeMode = form.elements.testTarget.value;
+    const payload = {
+      event: form.elements.testEvent.value,
+      store: form.elements.testStore.value.trim() || 'demo-shop.com',
+      customer: {
+        phone: form.elements.testPhone.value.trim(),
+        name: form.elements.testName.value.trim() || '测试客户',
+        email: 'test-buyer@example.com',
+        note: '来自 Tech 控制台的模拟推送测试',
+      },
+      order: {
+        number: (form.elements.testEvent.value === 'abandoned_checkout' ? 'CHK-' : 'ORD-') + Date.now().toString().slice(-6),
+        amount: form.elements.testAmount.value.trim() || '168.00',
+        currency: 'USD',
+        checkoutUrl: form.elements.testEvent.value === 'abandoned_checkout' ? 'https://demo-shop.com/checkouts/test-recovery' : '',
+        shippingAddress: 'Austin, TX 78701, US',
+        items: [{ name: '热销套装 Sample Kit', sku: 'DEMO-01', variant: '标准装', qty: 1, price: form.elements.testAmount.value.trim() || '168.00' }],
+      },
+    };
+    if (routeMode.startsWith('wa:')) payload.waPhone = routeMode.slice(3);
+    else if (routeMode.startsWith('site:')) payload.site = routeMode.slice(5);
+
+    state.hooksBusy = true;
+    state.hookTestResult = null;
+    render();
+    const res = await req('/api/site/tech/store-hooks/test', { method: 'POST', body: payload });
+    state.hooksBusy = false;
+    if (res.status === 401) { location.reload(); return; }
+    state.hookTestResult = { status: res.status, body: res.body };
+    say(res.status === 200 && res.body?.ok ? `模拟推送已入队 → 子站 ${res.body.site}（#${res.body.seq}）` : `模拟推送失败：${res.body?.error || res.status}`);
+    await loadStoreHooks({ silent: true });
   }
 
   async function loadOpenwaMonitor(force = false) {
@@ -1052,6 +1141,231 @@
     ${openwaMonitorHTML()}`;
   }
 
+  function hooksTabHTML() {
+    if (state.hooksLoading && !state.hooksData) return '<p class="fid-master-note">正在读取独立站接入配置与推送日志…</p>';
+    const d = state.hooksData || { endpointPath: '', tokens: [], sites: [], logs: [], stats: {} };
+    const st = d.stats || {};
+    const endpointUrl = location.origin + (d.endpointPath || '');
+    const sites = Array.isArray(d.sites) ? d.sites : [];
+    const tokens = Array.isArray(d.tokens) ? d.tokens : [];
+    const logs = Array.isArray(d.logs) ? d.logs : [];
+    const sampleToken = state.newHookToken?.token || 'scrm_live_YOUR_TOKEN_HERE';
+    const firstSite = sites[0]?.siteId || 'guanghui';
+    const firstWa = sites.flatMap(s => s.accounts).find(a => a.digits)?.number || '+13039444124';
+    const curlExample = [
+      `curl -X POST "${endpointUrl}" \\`,
+      `  -H "Authorization: Bearer ${sampleToken}" \\`,
+      `  -H "Content-Type: application/json" \\`,
+      `  -d '{`,
+      `    "event": "abandoned_checkout",`,
+      `    "eventId": "evt_20261202_001",`,
+      `    "waPhone": "${firstWa}",`,
+      `    "store": "yourshop.com",`,
+      `    "customer": {`,
+      `      "phone": "+17876744579",`,
+      `      "name": "Maria Lopez",`,
+      `      "email": "maria@example.com",`,
+      `      "note": "结账页停留后离开"`,
+      `    },`,
+      `    "order": {`,
+      `      "number": "CHK-88921",`,
+      `      "checkoutId": "chk_88921",`,
+      `      "amount": 189.50,`,
+      `      "currency": "USD",`,
+      `      "checkoutUrl": "https://yourshop.com/checkouts/88921",`,
+      `      "shippingAddress": "123 Main St, Austin, TX 78701, US",`,
+      `      "items": [{ "name": "Starter Kit", "sku": "SK-01", "variant": "Black", "qty": 2, "price": 94.75 }]`,
+      `    },`,
+      `    "tags": ["高客单"]`,
+      `  }'`,
+    ].join('\n');
+
+    const routeTargetOptions = [
+      ...sites.map(s => `<option value="site:${esc(s.siteId)}">按子站路由：${esc(s.siteId)}（${esc(s.ownerName)}）</option>`),
+      ...sites.flatMap(s => s.accounts.filter(a => a.digits).map(a =>
+        `<option value="wa:${esc(a.number)}">按员工 WA 号路由：${esc(a.number)} → ${esc(s.siteId)}（${esc(a.name)}）</option>`
+      )),
+    ].join('');
+
+    const tokenReveal = state.newHookToken
+      ? `<div class="tech-token-reveal">
+          <div class="tech-token-reveal-head">
+            <strong>新 API Token 已生成（仅此一次展示明文，请立即复制保存）：</strong>
+            <div class="tech-provider-actions">
+              <button type="button" class="fid-btn blue slim" data-tech="copyNewToken">${icon('Copy')}复制 Token</button>
+              <button type="button" class="fid-btn slim" data-tech="dismissNewToken">我已保存</button>
+            </div>
+          </div>
+          <code>${esc(state.newHookToken.token)}</code>
+        </div>`
+      : '';
+
+    const eventBadge = ev => {
+      const map = {
+        abandoned_checkout: ['弃单', 'warn'],
+        order_created: ['下单', 'on'],
+        order_paid: ['已付款', 'on'],
+        order_cancelled: ['已取消', 'danger'],
+      };
+      const [txt, tone] = map[ev] || [ev, 'muted'];
+      return `<span class="fid-master-badge is-${tone}">${esc(txt)}</span>`;
+    };
+    const routeBadge = r => {
+      const map = { token: 'Token 绑定', 'wa-phone': '员工 WA 号', site: 'site 参数', 'existing-customer': '老客手机号' };
+      return `<span class="tech-route-tag">${esc(map[r] || r)}</span>`;
+    };
+
+    const tokenRows = tokens.map(t => `<tr>
+      <td><strong>${esc(t.name)}</strong><br><small><code>${esc(t.prefix)}</code></small></td>
+      <td>${t.boundSite ? `<span class="fid-master-badge is-on">固定子站 ${esc(t.boundSite)}</span>${t.boundWaPhone ? `<br><small>${esc(t.boundWaPhone)}</small>` : ''}` : '<span class="fid-master-badge is-muted">全站自动路由（按员工 WA 号 / site）</span>'}</td>
+      <td>${esc(t.defaultStore || '—')}</td>
+      <td><span class="fid-master-badge ${t.enabled ? 'is-on' : 'is-danger'}">${t.enabled ? '启用中' : '已停用'}</span></td>
+      <td>${fmtNum(t.useCount)} 次<br><small>${t.lastUsedAt ? esc(fmtDate(t.lastUsedAt)) : '尚未使用'}</small></td>
+      <td><div class="fid-master-acts">
+        <button type="button" class="link" data-tech="${t.enabled ? 'disableToken' : 'enableToken'}" data-id="${esc(t.id)}" ${state.hooksBusy ? 'disabled' : ''}>${t.enabled ? '停用' : '启用'}</button>
+        <button type="button" class="link danger" data-tech="deleteToken" data-id="${esc(t.id)}" ${state.hooksBusy ? 'disabled' : ''}>删除</button>
+      </div></td>
+    </tr>`).join('');
+
+    const logRows = logs.map(l => `<tr>
+      <td><code>#${l.seq}</code><br><small>${esc(fmtDate(l.receivedAt))}</small></td>
+      <td>${eventBadge(l.event)}</td>
+      <td><strong><code>${esc(l.siteId)}</code></strong> ${routeBadge(l.routeBy)}</td>
+      <td><code>${esc(l.orderNumber || '—')}</code>${l.store ? `<br><small>${esc(l.store)}</small>` : ''}</td>
+      <td>${l.amount ? `${esc(l.currency || 'USD')} ${esc(l.amount)}` : '—'}${l.itemCount ? ` · ${l.itemCount} 件` : ''}</td>
+      <td><code>${esc(l.phoneMask)}</code></td>
+      <td>${l.appliedAt ? `<span class="fid-master-badge is-on">已入客户档案</span>` : `<span class="fid-master-badge is-warn">待子站打开同步</span>`}</td>
+    </tr>`).join('');
+
+    const testBanner = state.hookTestResult
+      ? (state.hookTestResult.status === 200 && state.hookTestResult.body?.ok
+          ? `<div class="tech-test-banner is-ok"><div class="tech-test-line is-ok"><strong>模拟推送成功</strong>：序列号 <code>#${state.hookTestResult.body.seq}</code> → 目标子站 <code>${esc(state.hookTestResult.body.site)}</code>（路由方式：${esc(state.hookTestResult.body.routeBy)}，单号 <code>${esc(state.hookTestResult.body.orderNumber)}</code>）。对应子站打开后 5 秒内自动建档、写入订单明细并打标。</div></div>`
+          : `<div class="tech-test-banner is-err"><div class="tech-test-line is-err"><strong>模拟推送失败</strong>（HTTP ${state.hookTestResult.status}）：${esc(state.hookTestResult.body?.error || '请求被拒绝')}</div></div>`)
+      : '';
+
+    return `<section class="ms-kpi-grid tech-kpi-4">
+      <div class="ms-kpi-card">
+        <span class="ms-kpi-label">独立站推送端点（POST JSON）</span>
+        <strong class="ms-kpi-val tech-kpi-sm" style="font-size:13px;word-break:break-all"><code>${esc(endpointUrl)}</code></strong>
+        <span class="ms-kpi-sub"><button type="button" class="link" data-tech="copyHookUrl">一键复制接口地址</button></span>
+      </div>
+      <div class="ms-kpi-card">
+        <span class="ms-kpi-label">启用中 API Token</span>
+        <strong class="ms-kpi-val">${fmtNum(st.activeTokens)} / ${fmtNum(st.totalTokens)}</strong>
+        <span class="ms-kpi-sub">支持 Bearer / X-API-Key 鉴权</span>
+      </div>
+      <div class="ms-kpi-card">
+        <span class="ms-kpi-label">累计接收独立站推送</span>
+        <strong class="ms-kpi-val">${fmtNum(st.totalEvents)}</strong>
+        <span class="ms-kpi-sub">弃单 ${fmtNum(st.abandonedCount)} · 下单/已付 ${fmtNum(st.orderCount)}</span>
+      </div>
+      <div class="ms-kpi-card${st.pendingEvents > 0 ? ' is-warn' : ''}">
+        <span class="ms-kpi-label">待子站同步队列</span>
+        <strong class="ms-kpi-val">${fmtNum(st.pendingEvents)}</strong>
+        <span class="ms-kpi-sub">${st.pendingEvents > 0 ? '员工打开工作台后 5 秒内自动入档' : '全部推送均已同步至客户档案'}</span>
+      </div>
+    </section>
+
+    ${tokenReveal}
+
+    <section class="fid-master-card ms-table-card">
+      <div class="ms-card-toolbar">
+        <div class="ms-card-title">
+          <h2>${icon('LockKeyhole')}独立站 API Token 管理</h2>
+          <span>可为每个独立站生成固定绑定某个员工子站的专属 Token，也可生成全站 Token 并通过请求中的员工 WhatsApp 号（<code>waPhone</code>）或 <code>site</code> 自动路由</span>
+        </div>
+      </div>
+      <form id="tech-hook-token-form" class="tech-hook-create" novalidate>
+        <label class="field">Token 备注名
+          <input class="fid-input" type="text" name="name" maxlength="60" required placeholder="如：欧美站-光辉专属 / Shopify总通道">
+        </label>
+        <label class="field">路由绑定方式
+          <select class="fid-select" name="boundSite">
+            <option value="">全站动态路由（按员工 WA 号 / site 字段 / 老客手机号）</option>
+            ${sites.map(s => `<option value="${esc(s.siteId)}">固定绑定子站：${esc(s.siteId)}（${esc(s.ownerName)}）</option>`).join('')}
+          </select>
+        </label>
+        <label class="field">绑定指定员工 WA 号（选填）
+          <input class="fid-input" type="text" name="boundWaPhone" maxlength="24" placeholder="多号子站可填，如 ${esc(firstWa)}">
+        </label>
+        <label class="field">默认店铺域名（选填）
+          <input class="fid-input" type="text" name="defaultStore" maxlength="80" placeholder="如：vialcove.com">
+        </label>
+        <div class="tech-hook-create-btn">
+          <button type="submit" class="fid-btn blue" ${state.hooksBusy ? 'disabled' : ''}>${icon('Plus')}生成 API Token</button>
+        </div>
+      </form>
+      <div class="fid-table-scroll"><table class="fid-table fid-master-table">
+        <thead><tr><th>名称 / 前缀</th><th>子站路由策略</th><th>默认店铺</th><th>状态</th><th>调用统计</th><th>操作</th></tr></thead>
+        <tbody>${tokenRows || '<tr><td colspan="6" class="fid-master-quiet">尚未创建 API Token，在上方填写名称即可一键生成。</td></tr>'}</tbody>
+      </table></div>
+    </section>
+
+    <div class="tech-grid-2">
+      <section class="fid-master-card tech-provider-card">
+        <div class="ms-card-toolbar">
+          <div class="ms-card-title"><h2>${icon('Send')}在线模拟推送测试</h2><span>无需敲命令，直接向指定子站或员工 WhatsApp 号发一条模拟弃单/下单事件，验证建档、订单明细与打标</span></div>
+        </div>
+        <form id="tech-hook-test-form" class="tech-provider-form" novalidate>
+          <div class="tech-params-row">
+            <label class="field">模拟事件类型
+              <select class="fid-select" name="testEvent">
+                <option value="abandoned_checkout">独立站弃单（abandoned_checkout）</option>
+                <option value="order_paid">独立站已付款下单（order_paid）</option>
+                <option value="order_created">独立站创建订单（order_created）</option>
+                <option value="order_cancelled">独立站取消订单（order_cancelled）</option>
+              </select>
+            </label>
+            <label class="field">路由目标（子站或员工 WA 号）
+              <select class="fid-select" name="testTarget">${routeTargetOptions || `<option value="site:${esc(firstSite)}">${esc(firstSite)}</option>`}</select>
+            </label>
+          </div>
+          <div class="tech-params-row">
+            <label class="field">测试客户手机号（含区号）
+              <input class="fid-input" type="text" name="testPhone" required value="+14085550198" placeholder="+17876744579">
+            </label>
+            <label class="field">客户称呼
+              <input class="fid-input" type="text" name="testName" value="Test Buyer" placeholder="Maria Lopez">
+            </label>
+          </div>
+          <div class="tech-params-row">
+            <label class="field">金额（USD）
+              <input class="fid-input" type="text" name="testAmount" value="189.50">
+            </label>
+            <label class="field">独立站域名
+              <input class="fid-input" type="text" name="testStore" value="demo-shop.com">
+            </label>
+          </div>
+          <div class="tech-params-foot">
+            <span class="fid-master-quiet">仅建档/合并客户 + 写订单/弃单明细 + 自动打标（不自动建待办）</span>
+            <button type="submit" class="fid-btn blue" ${state.hooksBusy ? 'disabled' : ''}>${icon('Zap')}${state.hooksBusy ? '推送中…' : '发送模拟推送'}</button>
+          </div>
+          ${testBanner}
+        </form>
+      </section>
+
+      <section class="fid-master-card tech-provider-card">
+        <div class="ms-card-toolbar">
+          <div class="ms-card-title"><h2>${icon('FileText')}独立站接入示例（POST JSON）</h2><span>支持 <code>Authorization: Bearer</code> 或 <code>X-API-Key</code>，兼容自研站、n8n、Zapier、Shopify Flow 等任意 HTTP 推送</span></div>
+          <button type="button" class="fid-btn slim" data-tech="copyHookCurl">${icon('Copy')}复制 cURL 示例</button>
+        </div>
+        <pre class="tech-code-pre" id="tech-hook-curl-code">${esc(curlExample)}</pre>
+        <div class="tech-hook-notes">
+          <strong>路由优先级：</strong>① Token 固定绑定子站（若同时传 <code>waPhone</code> 会精准落到该子站对应接待号）→ ② 请求中传 <code>waPhone</code>（自动匹配已绑定的员工 WhatsApp 号）→ ③ 请求中传 <code>site</code> → ④ 老客户手机号自动归属原销售。
+          <br><strong>幂等去重：</strong>相同 <code>eventId</code> 或相同「子站+事件+单号+手机号」重推自动返回 <code>200 duplicate:true</code>，绝不重复建单。
+        </div>
+      </section>
+    </div>
+
+    <section class="fid-master-card ms-table-card">
+      <div class="ms-card-toolbar"><div class="ms-card-title"><h2>${icon('History')}最近 50 条独立站推送记录（脱敏）</h2><span>每 30 秒自动刷新 · 仅展示单号、金额、路由结果与同步状态，不暴露客户明文手机号与业务聊天</span></div></div>
+      <div class="fid-table-scroll"><table class="fid-table fid-master-table">
+        <thead><tr><th>序号 / 时间</th><th>事件</th><th>目标子站 &amp; 路由方式</th><th>单号 / 店铺</th><th>金额 / 商品</th><th>客户手机（脱敏）</th><th>同步状态</th></tr></thead>
+        <tbody>${logRows || '<tr><td colspan="7" class="fid-master-quiet">暂无推送记录，可在上方发起一次模拟推送测试。</td></tr>'}</tbody>
+      </table></div>
+    </section>`;
+  }
+
   function systemTabHTML() {
     if (state.loading) return '<p class="fid-master-note">正在读取运行基线…</p>';
     if (state.failed || !state.data) return '<p class="fid-master-note">暂时无法读取系统信息，请点击「刷新」。</p>';
@@ -1075,7 +1389,7 @@
         <div class="ms-card-toolbar"><div class="ms-card-title"><h2>${icon('ShieldCheck')}Tech 运维角色权限隔离边界</h2><span>后端强制最小权限校验，确保系统运维与业务数据物理隔离</span></div></div>
         <ul class="tech-policy-list">
           <li class="is-allow"><strong>允许</strong>：模型服务商 / Base URL / 模型名 / API Key 热配置与连通性测试、全局 AI 开关、默认译文语言/语气与人设库</li>
-          <li class="is-allow"><strong>允许</strong>：全站脱敏 AI 调用计数、宿主机容器配额、OpenWA 上游补丁监控与静默回填进度</li>
+          <li class="is-allow"><strong>允许</strong>：全站脱敏 AI 调用计数、宿主机容器配额、OpenWA 上游补丁监控、独立站推送 API Token 管理与脱敏日志</li>
           <li class="is-deny"><strong>后端硬隔离（403）</strong>：所有员工子站业务文档 <code>/api/data</code>、主管客户列表与撞单雷达</li>
           <li class="is-deny"><strong>后端硬隔离（403）</strong>：所有聊天记录明细、客户手机号、聊天图片/语音媒体、团队素材库与业务报价单</li>
           <li class="is-deny"><strong>后端硬隔离（403）</strong>：账号创建、停用封存、过户交接与销毁（仅管理员 / 主管按权限执行）</li>
@@ -1102,6 +1416,7 @@
         ${navBtn('usage', 'AI 用量监控', 'BarChart3')}
         <div class="ms-nav-sec">引擎与基础设施</div>
         ${navBtn('ops', 'OpenWA 与子站运维', 'Server', openwaWarn ? '新版' : '', 'is-info')}
+        ${navBtn('hooks', '独立站接入 API', 'Link')}
         ${navBtn('system', '系统基线与隔离', 'ShieldCheck')}
         ${state.onBack ? `<div class="ms-nav-sec">视图切换</div><button type="button" class="ms-nav-item" data-tech="backMaster" title="返回主管/管理员工作台">${icon('ArrowLeft')}<span class="ms-nav-label">返回管理工作台</span></button>` : ''}
       </nav>
@@ -1119,10 +1434,11 @@
       ai: ['AI 能力与参数配置', '统一管理全站 AI 能力总开关、默认译文语言、语气、业务背景说明与全站通用 AI 人设，实时下发至所有员工子站。'],
       usage: ['全站 AI 用量监控', '汇总各能力与各子站的脱敏调用次数与字符吞吐，不含任何客户信息与聊天原文。'],
       ops: ['OpenWA 引擎与子站运维', '监控宿主机容器配额与内存、WhatsApp 在线态、后台静默全量历史回填进度及 OpenWA 上游补丁版本。'],
+      hooks: ['独立站弃单 / 下单推送 API', '生成管理接入 Token（支持绑定子站或按员工 WhatsApp 号自动路由），在线模拟测试并查看实时推送状态。'],
       system: ['系统安全基线与权限隔离', '查看运行时参数、HTTPS 安全策略及 Tech 运维角色的数据隔离边界。'],
     };
     const [title, desc] = meta[state.tab] || meta.ai;
-    const body = state.tab === 'usage' ? usageTabHTML() : state.tab === 'ops' ? opsTabHTML() : state.tab === 'system' ? systemTabHTML() : aiTabHTML();
+    const body = state.tab === 'usage' ? usageTabHTML() : state.tab === 'ops' ? opsTabHTML() : state.tab === 'hooks' ? hooksTabHTML() : state.tab === 'system' ? systemTabHTML() : aiTabHTML();
 
     root.innerHTML = `<div class="ms-shell${state.navCollapsed ? ' is-collapsed' : ''}">
       ${sidebarHTML()}
@@ -1199,12 +1515,13 @@
         state.navMobileOpen = false;
         render();
         if (state.tab === 'ops' && !state.openwaMonitor) loadOpenwaMonitor(false);
+        if (state.tab === 'hooks') loadStoreHooks({ silent: Boolean(state.hooksData) });
         return;
       }
       if (act === 'toggleNav') { state.navCollapsed = !state.navCollapsed; render(); return; }
       if (act === 'toggleMobileNav') { state.navMobileOpen = !state.navMobileOpen; render(); return; }
       if (act === 'closeMobileNav') { state.navMobileOpen = false; render(); return; }
-      if (act === 'reload') { await loadOverview(); if (state.tab === 'ops') loadOpenwaMonitor(false); return; }
+      if (act === 'reload') { await loadOverview(); if (state.tab === 'ops') loadOpenwaMonitor(false); if (state.tab === 'hooks') loadStoreHooks(); return; }
       if (act === 'close') { closeDialog(); return; }
       if (act === 'leave') {
         await req('/api/auth/logout', { method: 'POST', body: {} });
@@ -1235,6 +1552,24 @@
       if (act === 'toggleVoiceKey') { state.showVoiceKey = !state.showVoiceKey; render(); return; }
       if (act === 'testProvider') { await testProviderConfig(); return; }
       if (act === 'resetProvider') { await saveProviderConfig({ reset: true }); return; }
+      if (act === 'copyHookUrl') {
+        const u = location.origin + (state.hooksData?.endpointPath || '');
+        say(copyText(u) ? '已复制独立站推送接口地址。' : '复制失败，请手动复制。');
+        return;
+      }
+      if (act === 'copyHookCurl') {
+        const txt = $('#tech-hook-curl-code')?.textContent || '';
+        say(copyText(txt) ? '已复制 cURL 调用示例。' : '复制失败，请手动复制。');
+        return;
+      }
+      if (act === 'copyNewToken') {
+        say(copyText(state.newHookToken?.token || '') ? '已复制新 API Token。' : '复制失败，请手动复制。');
+        return;
+      }
+      if (act === 'dismissNewToken') { state.newHookToken = null; render(); return; }
+      if (act === 'enableToken') { await mutateStoreToken(id, 'enable'); return; }
+      if (act === 'disableToken') { await mutateStoreToken(id, 'disable'); return; }
+      if (act === 'deleteToken') { await mutateStoreToken(id, 'delete'); return; }
       if (act === 'personaAdd') { personaModal(null); return; }
       if (act === 'personaEdit') {
         const p = (state.data?.personas || []).find(item => item.id === id);
@@ -1344,6 +1679,16 @@
         await saveProviderConfig({ reset: false });
         return;
       }
+      if (event.target?.id === 'tech-hook-token-form') {
+        event.preventDefault();
+        await createStoreToken(event.target);
+        return;
+      }
+      if (event.target?.id === 'tech-hook-test-form') {
+        event.preventDefault();
+        await fireStoreHookTest(event.target);
+        return;
+      }
       if (event.target?.id === 'tech-ai-params') {
         event.preventDefault();
         const form = event.target;
@@ -1399,6 +1744,9 @@
     state.providerTestResult = null;
     state.showTextKey = false;
     state.showVoiceKey = false;
+    state.hooksData = null;
+    state.newHookToken = null;
+    state.hookTestResult = null;
     const root = $('#master');
     $('#app-shell').hidden = true;
     $('#subsite-login').hidden = true;
@@ -1407,7 +1755,10 @@
     loadOverview();
     loadOpenwaMonitor(false);
     state.timer = setInterval(() => {
-      if (state.active && !document.hidden && !$('#dialog')?.open && !state.dirty && !state.providerDirty) loadOverview({ silent: true });
+      if (state.active && !document.hidden && !$('#dialog')?.open && !state.dirty && !state.providerDirty) {
+        loadOverview({ silent: true });
+        if (state.tab === 'hooks' && !state.hooksBusy) loadStoreHooks({ silent: true });
+      }
     }, 30000);
   };
 })();

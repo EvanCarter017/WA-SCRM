@@ -37,6 +37,7 @@ const { DatabaseSync } = require('node:sqlite');
 const { openAuth, validPassword } = require('./site-auth.cjs');
 const { openData } = require('./site-data.cjs');
 const { openMaterials, MAX_FILE_BYTES: MAX_MATERIAL_BYTES } = require('./materials-store.cjs');
+const openStoreHooks = require('./store-hooks.cjs');
 const { RESERVED } = require('./site-provisioner.cjs');
 const { lcTaskStartMs, lcTaskIsOverdue, lcTaskIsToday, lcLocalDateStr, lcAwaitingTaskSuppressed } = require('./task-dates.cjs');
 const { checkOpenwaUpstream, readManifest: readOpenwaManifest } = require('./check-openwa-upstream.cjs');
@@ -58,6 +59,10 @@ const TECH_SCOPED_ROUTES = new Set([
   'PUT /api/site/tech/ai-config',
   'PUT /api/site/tech/provider',
   'POST /api/site/tech/provider/test',
+  'GET /api/site/tech/store-hooks',
+  'POST /api/site/tech/store-hooks/tokens',
+  'PUT /api/site/tech/store-hooks/tokens',
+  'POST /api/site/tech/store-hooks/test',
 ]);
 const MAX_BODY = 8 * 1024 * 1024;
 // The fields that can be taken out for good, leaving no trace (see purge in site-data.cjs).
@@ -238,13 +243,13 @@ function sendJson(res, status, body, headers = {}) {
   res.end(JSON.stringify(body));
 }
 
-async function readJson(req) {
+async function readJson(req, maxBytes = MAX_BODY) {
   if ((req.headers['content-type'] || '').split(';')[0].trim().toLowerCase() !== 'application/json') throw problem('invalid-request');
   let size = 0;
   const chunks = [];
   for await (const chunk of req.iterator({ destroyOnReturn: false })) {
     size += chunk.length;
-    if (size > MAX_BODY) {
+    if (size > maxBytes) {
       req.resume();
       throw problem('too-long');
     }
@@ -328,6 +333,11 @@ function create({ dir, siteId = 'default', now, workspaces = null }) {
     return materialsStore;
   }
   const currentTime = () => (typeof now === 'function' ? now() : Date.now());
+  let hooksStore = null;
+  function storeHooks() {
+    if (!hooksStore) hooksStore = openStoreHooks.create({ dir, auth, now: currentTime });
+    return hooksStore;
+  }
   const overviewCache = new Map(); // `${id}:${tzOffset}` -> { at, value }
   const customersCache = new Map(); // `${tzOffset}` -> { at, value }
   const OVERVIEW_CACHE_MS = 3000;
@@ -1497,6 +1507,95 @@ function create({ dir, siteId = 'default', now, workspaces = null }) {
       console.log(`site tech provider test by=${actor.username} ok=${result.ok} textOk=${Boolean(result.text?.ok)} voiceOk=${Boolean(result.voice?.ok)}`);
       return { body: result };
     },
+    // External storefront push API (server-to-server Bearer / X-API-Key; never uses cookies).
+    'POST /api/hooks/store': async req => {
+      let tok;
+      try {
+        tok = storeHooks().authenticate(req);
+      } catch (err) {
+        req.resume();
+        return { status: err.status || 401, body: { ok: false, error: err.code || 'unauthorized' } };
+      }
+      const payload = await readJson(req, 128 * 1024);
+      try {
+        const res = storeHooks().ingest(payload, tok);
+        console.log(`store hook ingested site=${res.site} event=${res.event} route=${res.routeBy} seq=${res.seq} dup=${res.duplicate}`);
+        return { status: 200, body: res };
+      } catch (err) {
+        if (err?.status && err.status >= 400 && err.status < 500) {
+          console.error(`store hook rejected error=${err.code || 'invalid-request'} status=${err.status}`);
+          return { status: err.status, body: { ok: false, error: err.code || 'invalid-request' } };
+        }
+        throw err;
+      }
+    },
+    // Agent sub-site polling & ack for storefront events (strictly scoped to the signed-in employee's own site).
+    'GET /api/site/store-events': req => {
+      const user = signedIn(req);
+      if (user.role !== 'agent' || !user.site) throw problem('forbidden');
+      const after = new URL(req.url, 'http://localhost').searchParams.get('after') || '0';
+      return { body: storeHooks().pollForSite(user.site, after) };
+    },
+    'POST /api/site/store-events/ack': async req => {
+      const user = signedIn(req);
+      if (user.role !== 'agent' || !user.site) throw problem('forbidden');
+      const payload = await readJson(req, 16 * 1024);
+      return { body: storeHooks().ackForSite(user.site, payload.seq) };
+    },
+    // Tech Ops Console endpoints for managing storefront API tokens, viewing masked delivery logs & test-firing pushes.
+    'GET /api/site/tech/store-hooks': req => {
+      const actor = techOperator(req);
+      const hooks = storeHooks();
+      console.log(`site tech store-hooks read user=${actor.username}`);
+      return {
+        body: {
+          endpointPath: '/api/hooks/store',
+          tokens: hooks.listTokens(),
+          sites: hooks.listSitesSummary(),
+          logs: hooks.recentLogs(50),
+          stats: hooks.stats(),
+        },
+      };
+    },
+    'POST /api/site/tech/store-hooks/tokens': async req => {
+      const actor = techOperator(req), payload = await readJson(req, 16 * 1024);
+      try {
+        const created = storeHooks().createToken({
+          name: payload.name,
+          boundSite: payload.boundSite || '',
+          boundWaPhone: payload.boundWaPhone || '',
+          defaultStore: payload.defaultStore || '',
+          by: actor.username,
+        });
+        console.log(`site tech store-key created by=${actor.username} id=${created.item.id} site=${created.item.boundSite || 'dynamic'}`);
+        return { body: created };
+      } catch (err) {
+        if (err?.status === 400) return { status: 400, body: { error: err.code || 'invalid-request' } };
+        throw err;
+      }
+    },
+    'PUT /api/site/tech/store-hooks/tokens': async req => {
+      const actor = techOperator(req), payload = await readJson(req, 16 * 1024);
+      try {
+        const result = storeHooks().updateToken(payload.id, payload.action);
+        console.log(`site tech store-key ${payload.action} by=${actor.username} id=${String(payload.id || '').slice(0, 40)}`);
+        return { body: result };
+      } catch (err) {
+        if (err?.status === 400 || err?.status === 404) return { status: err.status, body: { error: err.code || 'invalid-request' } };
+        throw err;
+      }
+    },
+    'POST /api/site/tech/store-hooks/test': async req => {
+      const actor = techOperator(req), payload = await readJson(req, 32 * 1024);
+      try {
+        const res = storeHooks().ingest(payload, null);
+        console.log(`site tech store-hook test by=${actor.username} site=${res.site} event=${res.event} route=${res.routeBy} seq=${res.seq}`);
+        return { body: res };
+      } catch (err) {
+        if (err?.status && err.status >= 400 && err.status < 500) return { status: err.status, body: { ok: false, error: err.code || 'invalid-request' } };
+        throw err;
+      }
+    },
     'PUT /api/site/shared': async req => {
       const actor = manager(req), body = await readJson(req);
       const setKeys = body.set && typeof body.set === 'object' && !Array.isArray(body.set) ? Object.keys(body.set) : null;
@@ -1651,14 +1750,15 @@ function create({ dir, siteId = 'default', now, workspaces = null }) {
       return sendJson(res, known ? 405 : 404, { error: known ? 'method-not-allowed' : 'not-found' });
     }
     // A page of another site must not act with this site's cookie: verify Sec-Fetch-Site and Origin against Host.
-    if (req.method !== 'GET' && !sameOriginOk(req)) {
+    // External token-authenticated webhook POST /api/hooks/store never reads cookies, so browser same-origin is skipped.
+    if (req.method !== 'GET' && effectivePath !== '/api/hooks/store' && !sameOriginOk(req)) {
       req.resume();
       return sendJson(res, 403, { error: 'forbidden' });
     }
     try {
       const answer = await route(req, res);
       if (answer === SENT) return;
-      return sendJson(res, 200, answer.body, answer.headers);
+      return sendJson(res, answer.status || 200, answer.body, answer.headers);
     } catch (error) {
       if (!error.code || !Object.hasOwn(STATUS, error.code)) {
         console.error(`site request failed route=${req.method} ${pathname} error=${error.code || error.name}`);
@@ -1669,7 +1769,7 @@ function create({ dir, siteId = 'default', now, workspaces = null }) {
     }
   }
 
-  return { handle, authenticate, allows, auth, data, siteId, close: () => { auth.close(); data.close(); if (sharedStore && sharedStore !== data) sharedStore.close(); if (materialsStore) materialsStore.close(); } };
+  return { handle, authenticate, allows, auth, data, siteId, close: () => { auth.close(); data.close(); if (sharedStore && sharedStore !== data) sharedStore.close(); if (materialsStore) materialsStore.close(); if (hooksStore) hooksStore.close(); } };
 }
 
 module.exports = { create, COOKIE, TECH_COOKIE, SITE_COOKIE };

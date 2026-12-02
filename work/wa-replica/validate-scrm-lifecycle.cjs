@@ -38,9 +38,9 @@ assert.equal(req.modules.find(m => m.id === 'P-MATERIALS')?.decision, '保留');
 // 3. Verify app.js has zero external network dependencies and valid JS syntax
 const appJs = read(path.join(out, 'app.js'));
 // The page may call only its own server: the AI relay (/api/ai/*), the link to OpenWA (/api/wa/*), the shared
-// materials library (/api/site/materials*), and its own static emoji catalog (/emoji-data.json).
+// materials library (/api/site/materials*), storefront event polling (/api/site/store-events*), and its own static emoji catalog (/emoji-data.json).
 assert(!/\b(WebSocket|XMLHttpRequest)\s*\(/.test(appJs), 'app.js must not open sockets or use XMLHttpRequest');
-for (const call of appJs.match(/\bfetch\s*\([^)]{0,40}/g) || []) assert(/^fetch\('(\/api\/(ai|wa|site\/materials)|\/emoji-data\.json')/.test(call), `app.js may only call the AI relay, OpenWA link, materials API or static emoji catalog of its own server, found: ${call}`);
+for (const call of appJs.match(/\bfetch\s*\([^)]{0,40}/g) || []) assert(/^fetch\('(\/api\/(ai|wa|site\/materials|site\/store-events)|\/emoji-data\.json')/.test(call), `app.js may only call the AI relay, OpenWA link, materials API, store events or static emoji catalog of its own server, found: ${call}`);
 const emojiDataSrc = read(path.join(__dirname, 'emoji-data.json'));
 assert.equal(read(path.join(out, 'emoji-data.json')), emojiDataSrc, 'emoji-data.json must be the built copy');
 const emojiCatalog = JSON.parse(emojiDataSrc);
@@ -282,7 +282,7 @@ for (const required of ['id="site-sign-in"', 'id="site-password"', '<script src=
 }
 assert(!indexHtml.includes('demo-data.js') && !indexHtml.includes('进入演示工作台') && !fs.existsSync(path.join(out, 'demo-data.js')), 'the page must not ship the fictional data set');
 assert.equal(read(path.join(out, 'boot.js')), bootSource, 'boot.js must be the built copy of fidelity-boot.js');
-for (const required of ["request('/api/data', { method: 'PUT'", 'window.WA_START();', 'const SAVE_PART = 256 * 1024;', 'const SAVE_KEEPALIVE_MAX = 60 * 1024;', 'if (size && size + bytes > limit) {', "const order = key => (key === 'waCursor' ? 2 : key.includes('/') ? 1 : 0);", 'answer.status === 413']) {
+for (const required of ["request('/api/data', { method: 'PUT'", 'window.WA_START();', 'const SAVE_PART = 256 * 1024;', 'const SAVE_KEEPALIVE_MAX = 60 * 1024;', 'if (size && size + bytes > limit) {', "const order = key => (key === 'waCursor' || key === 'storeCursor' ? 2 : key.includes('/') ? 1 : 0);", 'answer.status === 413']) {
   assert(bootSource.includes(required), `fidelity-boot.js is missing ${required}`);
 }
 assert(read(path.join(__dirname, 'fidelity-subsite.js')).includes('subsiteLogout:()=>window.WA_SITE.signOut()'), 'signing out must end the session on the server');
@@ -385,7 +385,7 @@ assert(bootSource.includes("const TECH_ENDPOINT = location.pathname === '/tech'"
 assert(siteSources['site-api.cjs'].includes("const TECH_COOKIE = 'scrm_tech_sid';") && siteSources['site-api.cjs'].includes('const TECH_SCOPED_ROUTES = new Set(['), 'site-api.cjs must isolate /tech/api/* with dedicated scrm_tech_sid cookie and route allowlist');
 assert(read(path.join(__dirname, 'serve.cjs')).includes("pathname === '/tech'") && read(path.join(__dirname, 'serve.cjs')).includes("pathname.startsWith('/tech/api/')"), 'serve.cjs must serve /tech and route /tech/api/*');
 assert(bootSource.includes("if (user.role !== 'agent') {") && bootSource.includes('return window.WA_MASTER(user);') && !bootSource.includes('主管与管理员入口尚未开放'), 'fidelity-boot.js must hand a supervisor over to the supervisor page');
-assert.deepEqual([...new Set(techSource.match(/'\/api\/[^']*'/g))].sort(), ["'/api/auth/logout'", "'/api/auth/openwa-monitor'", "'/api/site/tech/ai-config'", "'/api/site/tech/overview'", "'/api/site/tech/provider'", "'/api/site/tech/provider/test'"], 'Tech Ops Console must never touch business customer/chat/media routes');
+assert.deepEqual([...new Set(techSource.match(/'\/api\/[^']*'/g))].sort(), ["'/api/auth/logout'", "'/api/auth/openwa-monitor'", "'/api/site/tech/ai-config'", "'/api/site/tech/overview'", "'/api/site/tech/provider'", "'/api/site/tech/provider/test'", "'/api/site/tech/store-hooks'", "'/api/site/tech/store-hooks/test'", "'/api/site/tech/store-hooks/tokens'"], 'Tech Ops Console must never touch business customer/chat/media routes');
 assert(!moduleSource.includes("renderItem('ai', views.ai)"), 'agent sidebar must not expose the AI capability config page');
 assert.deepEqual([...new Set(masterSource.match(/'\/api\/[^']*'/g))].sort(), ["'/api/auth/logout'", "'/api/auth/sites/customers'", "'/api/auth/sites/data'", "'/api/auth/sites/media'", "'/api/auth/sites/overview'", "'/api/auth/users'", "'/api/auth/users/disable'", "'/api/auth/users/enable'", "'/api/auth/users/handover'", "'/api/auth/users/remove'", "'/api/auth/users/reset'", "'/api/data'", "'/api/site/materials'", "'/api/site/shared'", "'/api/wa/media?account='", "'/api/wa/status'"], 'the supervisor page asks an unexpected address');
 // What the page changes goes through audited helpers only: accounts/logout (POST) and master shared assets (PUT/DELETE /api/site/shared) — never to a sub-site, which it only reads.

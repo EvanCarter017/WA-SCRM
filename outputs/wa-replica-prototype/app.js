@@ -6858,7 +6858,7 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
       <label class="lc-inline-select"><span>客户状态</span><select class="fid-select" data-lc-status="${esc(c.id)}" aria-label="客户状态">${option('', '未标记', lcCustomerStatus(c))}${LC_CUSTOMER_STATUSES.map(([id, label]) => option(id, label, lcCustomerStatus(c))).join('')}</select></label>`;
   }
 
-  const LC_SOURCES = ['未知来源', 'Facebook 广告', 'Instagram 广告', '广告投流', '网站询盘', '老客转介绍', '社媒自然流', '展会或其他'];
+  const LC_SOURCES = ['未知来源', '独立站', 'Facebook 广告', 'Instagram 广告', '广告投流', '网站询盘', '老客转介绍', '社媒自然流', '展会或其他'];
   const LC_CLOSE_REASONS = [
     ['已成交下单', 'converted', '已成交', true],
     ['预算不符', 'abandoned', '弃单', false],
@@ -7206,6 +7206,7 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
           </div>
           <div class="tag-row" style="margin-bottom:12px">${tagsHTML(c, 99, true) || '<span class="muted">暂未打标（可在标签管理自定义分组标签）</span>'}</div>
           <div class="info-row"><span>进线渠道</span><span><select class="fid-select lc-source-select" data-lc-source="${esc(c.id)}" aria-label="客户来源">${lcSourceOptions(c.source)}</select>${c.campaign ? ' · ' + esc(c.campaign) : ''}</span></div>
+          ${c.email ? `<div class="info-row"><span>客户邮箱</span><span>${esc(c.email)}</span></div>` : ''}
           <div class="info-row"><span>广告素材 / 证据</span><span>${esc(c.ad || '—')}</span></div>
           <div class="info-row"><span>负责聊手 / 接待号</span><span>${esc(m?.name || '未分配')} · ${esc(a?.name || '—')}</span></div>
           ${duplicateNotice}
@@ -7240,8 +7241,9 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
       // One block per order number. Inside it, one entry per shipping step the order has reached,
       // oldest first; the first entry carries the time the order was placed.
       const orderSections = orders.map(o => {
+        const isAbandoned = o.kind === 'abandoned' || o.storeEvent === 'abandoned_checkout';
         const [status, statusLabel, statusTone] = lcShipping(o.shipping);
-        const next = LC_SHIPPING_NEXT[status] ? lcShipping(LC_SHIPPING_NEXT[status]) : null;
+        const next = !isAbandoned && LC_SHIPPING_NEXT[status] ? lcShipping(LC_SHIPPING_NEXT[status]) : null;
         const stepAttrs = `${fidActionID(o.id)} data-customer="${esc(c.id)}"`;
         const history = lcOrderHistory(o);
         // Collapsed by default; lcState.orderOpen lists the blocks the viewer has opened.
@@ -7249,25 +7251,54 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
         // Progress bar: one segment per step of the forward path, filled up to the furthest step the order
         // has reached (an order in exception keeps what it had reached), in the colour of the current status.
         const reached = Math.max(0, ...history.map(entry => LC_SHIPPING_PATH.indexOf(lcShipping(entry.shipping)[0]))) + 1;
-        const progress = `<span class="lc-order-progress ${statusTone}" role="img" title="${esc(statusLabel)}" aria-label="物流状态：${esc(statusLabel)}">${LC_SHIPPING_PATH.map((step, i) => `<i${i < reached ? ' class="on"' : ''}></i>`).join('')}</span>`;
+        const payMap = {
+          unpaid: ['弃单未付', 'warn'],
+          pending: ['待付款', 'info'],
+          paid: ['已付款', 'ok'],
+          refunded: ['已退款', 'hot'],
+          cancelled: ['已取消', 'hot'],
+        };
+        const payMeta = isAbandoned ? payMap.unpaid : (o.paymentStatus ? payMap[o.paymentStatus] : null);
+        const progress = isAbandoned
+          ? `<span class="lc-pill warn">弃单未付</span>`
+          : `<span class="lc-order-progress ${statusTone}" role="img" title="${esc(statusLabel)}" aria-label="物流状态：${esc(statusLabel)}">${LC_SHIPPING_PATH.map((step, i) => `<i${i < reached ? ' class="on"' : ''}></i>`).join('')}</span>`;
+        const amtBadge = o.amount ? `<span class="lc-store-amt">${esc(o.currency || 'USD')} ${esc(o.amount)}</span>` : '';
+        const payBadge = !isAbandoned && payMeta ? `<span class="lc-pill ${payMeta[1]}">${esc(payMeta[0])}</span>` : '';
+        const itemsList = Array.isArray(o.items) && o.items.length
+          ? `<ul class="lc-store-items">${o.items.map(it => `<li><span>${esc(it.name)}${it.variant ? ` <em>(${esc(it.variant)})</em>` : ''}${it.sku ? ` <code>${esc(it.sku)}</code>` : ''}</span><b>×${esc(it.qty || 1)}${it.price ? ` · ${esc(it.price)}` : ''}</b></li>`).join('')}</ul>`
+          : '';
+        const storeDetail = (o.store || o.amount || itemsList || o.shippingAddress || o.checkoutUrl || o.note)
+          ? `<div class="lc-store-meta">
+              <div class="lc-store-meta-top">${o.store ? `<span class="lc-store-shop">${esc(o.store)}</span>` : ''}${payBadge}${amtBadge}</div>
+              ${itemsList}
+              ${o.shippingAddress ? `<div class="lc-store-line"><strong>收货地址：</strong>${esc(o.shippingAddress)}</div>` : ''}
+              ${o.email ? `<div class="lc-store-line"><strong>下单邮箱：</strong>${esc(o.email)}</div>` : ''}
+              ${o.note ? `<div class="lc-store-line"><strong>客户留言：</strong>${esc(o.note)}</div>` : ''}
+              ${o.checkoutUrl ? `<div class="lc-store-line"><button type="button" class="fid-btn slim" data-lc-copy-url="${esc(o.checkoutUrl)}">${icon('Copy')}复制弃单结账链接</button></div>` : ''}
+            </div>`
+          : '';
         const entries = history.map((entry, i) => {
           const [, label, tone, glyph] = lcShipping(entry.shipping);
           return `<div class="lc-deal-item">
             <span class="lc-pill ${tone}">${icon(glyph)}${esc(label)}</span>
-            <span class="muted" style="font-size:12px">${entry.at ? (i ? '' : '下单时间 ') + esc(fidDate(entry.at)) : '时间未记录'}</span>
+            <span class="muted" style="font-size:12px">${entry.at ? (i ? '' : (isAbandoned ? '弃单时间 ' : '下单时间 ')) + esc(fidDate(entry.at)) : '时间未记录'}</span>
           </div>`;
         }).join('');
-        return `<div class="lc-card-block lc-order${open ? ' is-open' : ''}">
+        const timeHtml = isAbandoned
+          ? `<span class="lc-order-time">弃单时间 ${esc(fidDate(o.placedAt))}</span>`
+          : `<span class="lc-order-time">下单时间 ${esc(fidDate(o.placedAt))}</span>`;
+        return `<div class="lc-card-block lc-order${open ? ' is-open' : ''}"${isAbandoned ? ' data-store-kind="abandoned"' : ''}>
           <div class="lc-block-head lc-order-head">
-            <h3><button type="button" class="lc-order-toggle" data-action="lcOrderToggle" ${stepAttrs} aria-expanded="${open}" title="${open ? '收起物流记录' : '展开物流记录'}">${icon(open ? 'ChevronDown' : 'ChevronRight')}订单 ${esc(o.number)}</button><span class="lc-order-time">下单时间 ${esc(fidDate(o.placedAt))}</span>${progress}</h3>
+            <h3><button type="button" class="lc-order-toggle" data-action="lcOrderToggle" ${stepAttrs} aria-expanded="${open}" title="${open ? '收起物流记录' : '展开物流记录'}">${icon(open ? 'ChevronDown' : 'ChevronRight')}${isAbandoned ? '弃单' : '订单'} ${esc(o.number)}</button>${timeHtml}${progress}</h3>
             <div class="lc-deal-actions">
               ${next ? `<button type="button" class="icon-button lc-step-next" data-action="lcOrderShipping" ${stepAttrs} data-shipping="${next[0]}" title="标记${next[1]}" aria-label="订单 ${esc(o.number)}：标记${next[1]}">${icon(next[3])}</button>` : ''}
               ${next ? `<button type="button" class="icon-button lc-step-problem" data-action="lcOrderShipping" ${stepAttrs} data-shipping="problem" title="标记异常" aria-label="订单 ${esc(o.number)}：标记异常">${icon('TriangleAlert')}</button>` : ''}
-              <button type="button" class="icon-button" data-action="lcOrderUndo" ${stepAttrs} title="${history.length > 1 ? '撤销上一步' : '暂无可撤销的步骤'}" aria-label="订单 ${esc(o.number)}：撤销上一步" ${history.length > 1 ? '' : 'disabled'}>${icon('RotateCcw')}</button>
-              <button type="button" class="icon-button" data-action="lcOrderRemove" ${stepAttrs} title="删除订单" aria-label="删除订单 ${esc(o.number)}">${icon('Trash2')}</button>
+              ${!isAbandoned ? `<button type="button" class="icon-button" data-action="lcOrderUndo" ${stepAttrs} title="${history.length > 1 ? '撤销上一步' : '暂无可撤销的步骤'}" aria-label="订单 ${esc(o.number)}：撤销上一步" ${history.length > 1 ? '' : 'disabled'}>${icon('RotateCcw')}</button>` : ''}
+              <button type="button" class="icon-button" data-action="lcOrderRemove" ${stepAttrs} title="删除记录" aria-label="删除订单 ${esc(o.number)}">${icon('Trash2')}</button>
             </div>
           </div>
-          ${open ? `<div class="lc-deal-list">${entries}</div>` : ''}
+          ${storeDetail}
+          ${open && !isAbandoned ? `<div class="lc-deal-list">${entries}</div>` : ''}
         </div>`;
       }).join('');
       tabBody = `
@@ -8814,6 +8845,26 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
     if (retryBtn) {
       const form = retryBtn.closest('#lc-new-customer-form');
       if (form) lcScheduleWaCheck(form, true);
+      return;
+    }
+    const copyUrlBtn = e.target.closest?.('[data-lc-copy-url]');
+    if (copyUrlBtn) {
+      const url = copyUrlBtn.dataset.lcCopyUrl || '';
+      if (!/^https?:\/\//i.test(url)) return;
+      if (navigator.clipboard && window.isSecureContext) {
+        navigator.clipboard.writeText(url).then(() => toast('已复制弃单结账链接。'), () => toast('复制失败，请手动复制。'));
+      } else {
+        try {
+          const ta = document.createElement('textarea');
+          ta.value = url;
+          ta.style.cssText = 'position:fixed;left:-9999px;opacity:0';
+          document.body.appendChild(ta);
+          ta.select();
+          document.execCommand('copy');
+          ta.remove();
+          toast('已复制弃单结账链接。');
+        } catch { toast('复制失败，请手动复制。'); }
+      }
     }
   });
   window.addEventListener('wa-tz-changed', e => {
@@ -8824,6 +8875,246 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
     const ab = window.WA_TZ?.abbr?.() || '';
     if (label) toast(`已切换至${label}${ab ? `（${ab}）` : ''}，全站时间已同步`);
   });
+
+  // ============================================================================
+  // Standalone storefront push ingestion (polls /api/site/store-events safely via storeCursor)
+  // ============================================================================
+  function lcEnsureStoreTag(name, color) {
+    if (typeof fidCreateQuickTag === 'function') {
+      const res = fidCreateQuickTag(name, color);
+      if (res?.tag) return res.tag.id;
+    }
+    const existing = myTags().find(t => t.name.trim().toLowerCase() === name.toLowerCase());
+    return existing ? existing.id : '';
+  }
+
+  function lcApplyStoreEvent(ev) {
+    if (!ev || !ev.customer?.phoneDigits) return null;
+    const digits = ev.customer.phoneDigits;
+    const isAbandoned = ev.event === 'abandoned_checkout';
+    const isCancelled = ev.event === 'order_cancelled';
+    const isOrder = ev.event === 'order_created' || ev.event === 'order_paid';
+    const nowIso = new Date().toISOString();
+    const occurredAt = ev.occurredAt || nowIso;
+
+    const accounts = myAccounts();
+    const acc = (ev.accountId && accounts.find(a => a.id === ev.accountId)) || accounts[0] || null;
+
+    // Prefer exact phone + matching account if multi-account duplicate exists, else first phone match.
+    let c = (acc && data.customers.find(x => x.account === acc.id && fidPhoneDigits(x.phone) === digits))
+      || data.customers.find(x => fidPhoneDigits(x.phone) === digits);
+
+    const eventLabel = isAbandoned ? '独立站弃单' : ev.event === 'order_paid' ? '独立站已付订单' : isCancelled ? '独立站取消订单' : '独立站新订单';
+    const itemBrief = Array.isArray(ev.order?.items) && ev.order.items.length
+      ? ev.order.items.slice(0, 2).map(it => `${it.name}×${it.qty || 1}`).join('、') + (ev.order.items.length > 2 ? ` 等${ev.order.items.length}件` : '')
+      : '';
+    const amtText = ev.order?.amount ? `${ev.order.currency || 'USD'} ${ev.order.amount}` : '';
+    const previewLine = `[${eventLabel}] ${[amtText, itemBrief || ev.order?.number].filter(Boolean).join(' · ')}`.slice(0, 120);
+
+    if (!c) {
+      const id = nextId('c');
+      const finalName = ev.customer.name || ev.customer.phone;
+      c = {
+        id,
+        name: finalName,
+        initials: ev.customer.name ? initial(finalName) : digits.slice(-2),
+        color: isAbandoned ? 'gold' : 'jade',
+        phone: ev.customer.phone,
+        ...(ev.customer.email ? { email: ev.customer.email } : {}),
+        country: ev.customer.country || acc?.country || '',
+        city: ev.customer.city || '',
+        timezone: '',
+        language: ev.customer.language || '',
+        owner: acc?.owner || ui.persona,
+        account: acc?.id || '',
+        tags: [],
+        engagement: 'open',
+        source: ev.source || '独立站',
+        campaign: ev.store || '',
+        ad: '',
+        unread: 0,
+        star: false,
+        last: fidDate(occurredAt).slice(5, 16) || '刚刚',
+        lastAt: Date.parse(occurredAt) || Date.now(),
+        preview: previewLine,
+        translation: '',
+        followup: null,
+        notes: ev.customer.note || '',
+        contactRefs: acc ? [{ account: acc.id, owner: acc.owner || ui.persona }] : [],
+        createdAt: occurredAt,
+        updatedAt: nowIso,
+        clientType: isAbandoned ? '独立站弃单' : '独立站下单',
+        reactivatedCount: 0,
+        qualification: {
+          demand: itemBrief || '',
+          volume: amtText || '',
+          deliveryRegion: ev.order?.shippingAddress || '',
+          objection: '',
+          commWindow: '',
+        },
+        orders: [],
+      };
+      data.customers.unshift(c);
+      data.messages[id] = [];
+    } else {
+      const rawPhoneLike = !c.name || fidPhoneDigits(c.name) === digits;
+      if (ev.customer.name && rawPhoneLike) {
+        c.name = ev.customer.name;
+        c.initials = initial(c.name);
+      }
+      if (ev.customer.email && !c.email) c.email = ev.customer.email;
+      if (ev.customer.country && !c.country) c.country = ev.customer.country;
+      if (ev.customer.city && !c.city) c.city = ev.customer.city;
+      if (ev.source && (!c.source || c.source === '未知来源')) c.source = ev.source;
+      if (ev.store && !c.campaign) c.campaign = ev.store;
+      if (ev.customer.note && (!c.notes || !c.notes.includes(ev.customer.note))) {
+        c.notes = c.notes ? `${c.notes}\n[${eventLabel}] ${ev.customer.note}` : ev.customer.note;
+      }
+      c.qualification ||= { demand: '', volume: '', deliveryRegion: '', objection: '', commWindow: '' };
+      if (itemBrief && !c.qualification.demand) c.qualification.demand = itemBrief;
+      if (ev.order?.shippingAddress && !c.qualification.deliveryRegion) c.qualification.deliveryRegion = ev.order.shippingAddress;
+      if (!Array.isArray(data.messages[c.id]) || data.messages[c.id].length === 0) {
+        c.preview = previewLine;
+        c.last = fidDate(occurredAt).slice(5, 16) || '刚刚';
+        c.lastAt = Math.max(Number(c.lastAt) || 0, Date.parse(occurredAt) || Date.now());
+      }
+      c.updatedAt = nowIso;
+    }
+
+    // Upsert order / abandoned checkout entry on c.orders (dedup by externalId, checkoutId, or number)
+    c.orders = Array.isArray(c.orders) ? c.orders : [];
+    const ordNum = ev.order?.number || '';
+    const chkId = ev.order?.checkoutId || '';
+    let existingOrd = c.orders.find(o =>
+      (ev.eventId && o.externalId && o.externalId === ev.eventId)
+      || (chkId && o.checkoutId && o.checkoutId === chkId)
+      || (ordNum && o.number === ordNum)
+    );
+    const nextOrderData = {
+      number: ordNum || existingOrd?.number || 'ORD',
+      placedAt: occurredAt,
+      shipping: isCancelled ? 'problem' : (existingOrd?.shipping || 'pending'),
+      kind: isAbandoned ? 'abandoned' : 'order',
+      storeEvent: ev.event,
+      paymentStatus: ev.order?.paymentStatus || (isAbandoned ? 'unpaid' : isCancelled ? 'cancelled' : 'pending'),
+      ...(ev.order?.amount ? { amount: ev.order.amount } : {}),
+      ...(ev.order?.currency ? { currency: ev.order.currency } : {}),
+      ...(Array.isArray(ev.order?.items) && ev.order.items.length ? { items: ev.order.items } : {}),
+      ...(ev.store ? { store: ev.store } : {}),
+      ...(ev.order?.checkoutUrl ? { checkoutUrl: ev.order.checkoutUrl } : {}),
+      ...(ev.order?.shippingAddress ? { shippingAddress: ev.order.shippingAddress } : {}),
+      ...(ev.customer.email ? { email: ev.customer.email } : {}),
+      ...(ev.customer.note ? { note: ev.customer.note } : {}),
+      ...(chkId ? { checkoutId: chkId } : {}),
+      ...(ev.eventId ? { externalId: ev.eventId } : {}),
+    };
+    if (existingOrd) {
+      Object.assign(existingOrd, nextOrderData);
+      if (!Array.isArray(existingOrd.history) || !existingOrd.history.length) {
+        existingOrd.history = [{ shipping: existingOrd.shipping, at: occurredAt }];
+      }
+    } else {
+      c.orders.unshift({
+        id: 'ord_st_' + ev.seq + '_' + Date.now().toString(36),
+        ...nextOrderData,
+        history: [{ shipping: nextOrderData.shipping, at: occurredAt }],
+      });
+    }
+
+    // Apply tags (abandoned -> 独立站弃单; order -> 独立站下单 & remove 独立站弃单; cancelled -> 独立站取消)
+    c.tags = Array.isArray(c.tags) ? c.tags : [];
+    const abTagId = myTags().find(t => t.name === '独立站弃单')?.id || (isAbandoned ? lcEnsureStoreTag('独立站弃单', 'gold') : '');
+    if (isAbandoned && abTagId && !c.tags.includes(abTagId)) c.tags.push(abTagId);
+    if (isOrder) {
+      const ordTagId = lcEnsureStoreTag('独立站下单', 'jade');
+      if (ordTagId && !c.tags.includes(ordTagId)) c.tags.push(ordTagId);
+      if (abTagId) c.tags = c.tags.filter(tid => tid !== abTagId);
+    }
+    if (isCancelled) {
+      const canTagId = lcEnsureStoreTag('独立站取消', 'peach');
+      if (canTagId && !c.tags.includes(canTagId)) c.tags.push(canTagId);
+    }
+    for (const extraName of (Array.isArray(ev.tags) ? ev.tags : [])) {
+      const tid = lcEnsureStoreTag(extraName, 'blue');
+      if (tid && !c.tags.includes(tid)) c.tags.push(tid);
+    }
+
+    // Record timeline activity (no auto tasks per workflow preference)
+    const detailText = [eventLabel, ordNum ? `#${ordNum}` : '', amtText, itemBrief].filter(Boolean).join(' · ');
+    (data.activities[c.id] ??= []).unshift({
+      text: detailText,
+      by: '独立站推送',
+      time: '刚刚',
+      createdAt: occurredAt,
+      category: 'order',
+    });
+    return { customer: c, label: eventLabel, detail: detailText };
+  }
+
+  let lcStorePolling = false;
+  let lcStoreTimer = 0;
+  async function lcPollStoreEvents() {
+    if (lcStorePolling || !window.WA_SITE || window.WA_SITE.user?.role !== 'agent' || window.WA_SITE.halted?.()) return;
+    lcStorePolling = true;
+    try {
+      const after = Number(data.storeCursor) || 0;
+      const res = await fetch('/api/site/store-events?after=' + after, { credentials: 'same-origin' });
+      if (!res.ok) return;
+      const body = await res.json().catch(() => null);
+      if (!body || !Array.isArray(body.events)) return;
+      if (window.WA_SITE.halted?.()) return;
+      let appliedCount = 0;
+      let lastApplied = null;
+      let maxSeq = after;
+      for (const ev of body.events) {
+        if (Number(ev.seq) > maxSeq) maxSeq = Number(ev.seq);
+        const applied = lcApplyStoreEvent(ev);
+        if (applied) { appliedCount += 1; lastApplied = applied; }
+      }
+      if (maxSeq > after || appliedCount > 0) {
+        data.storeCursor = Math.max(maxSeq, Number(body.last) || maxSeq);
+        persist();
+        if (ui.view === 'inbox' && typeof openwaRefresh === 'function') openwaRefresh();
+        else render();
+        if ($('#dialog')?.open && $('#dialog .lc-dossier') && lastApplied?.customer?.id === ui.customer) {
+          lcRefreshOpenDossier(ui.customer);
+        }
+        if (appliedCount > 0 && lastApplied) {
+          const notice = appliedCount === 1
+            ? `${lastApplied.label}：${lastApplied.customer.name}`
+            : `收到 ${appliedCount} 条独立站推送（最新：${lastApplied.customer.name}）`;
+          toast(notice);
+          window.WA_NOTIFY?.notify?.({
+            title: lastApplied.label,
+            body: `${lastApplied.customer.name} · ${lastApplied.detail}`,
+            tag: `store-${maxSeq}`,
+          });
+        }
+        // Wait for local document save to finish before acking server applied_at
+        Promise.resolve(window.WA_SITE.idle?.()).then(() => {
+          if (window.WA_SITE.halted?.()) return;
+          fetch('/api/site/store-events/ack', {
+            method: 'POST',
+            credentials: 'same-origin',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ seq: data.storeCursor }),
+          }).catch(() => {});
+        });
+      }
+    } catch {} finally {
+      lcStorePolling = false;
+    }
+  }
+
+  if (window.WA_SITE?.user?.role === 'agent') {
+    setTimeout(lcPollStoreEvents, 600);
+    lcStoreTimer = setInterval(() => {
+      if (!document.hidden && !window.WA_SITE?.halted?.()) lcPollStoreEvents();
+    }, 5000);
+    document.addEventListener('visibilitychange', () => {
+      if (document.visibilityState === 'visible' && !window.WA_SITE?.halted?.()) lcPollStoreEvents();
+    });
+  }
 
   // AI capabilities: the single integration point for every AI feature (translation today).
   // To add a capability: 1) list it in AI_CAPABILITIES; 2) call aiRun(id, input, meta) where the result is
