@@ -456,6 +456,169 @@ const DEEP_HIST_PATCHED = `            chatWid = (0, whatsapp_web_js_types_1.rea
                     }
                 }
             }
+            // Inspect & recover WhatsApp Web type=unknown futureproof messages (e.g. wrapped CTWA/extendedText
+            // messages stored in futureproofBuffer / plainProtobufBytes during on-demand history sync).
+            const decodeFutureproofPb = (b64) => {
+                try {
+                    const buf = Buffer.from(b64, 'base64');
+                    const readFields = (b) => {
+                        const out = [];
+                        let i = 0;
+                        while (i < b.length) {
+                            let tag = 0, shift = 0;
+                            while (i < b.length) {
+                                const byte = b[i++];
+                                tag |= (byte & 0x7f) << shift;
+                                if ((byte & 0x80) === 0) break;
+                                shift += 7;
+                            }
+                            const fn = tag >>> 3, wt = tag & 7;
+                            if (!fn) break;
+                            if (wt === 0) {
+                                let v = 0, s = 0;
+                                while (i < b.length) { const byte = b[i++]; v += (byte & 0x7f) * (2 ** s); if ((byte & 0x80) === 0) break; s += 7; }
+                                out.push([fn, wt, v]);
+                            } else if (wt === 1) { i += 8; }
+                            else if (wt === 5) { i += 4; }
+                            else if (wt === 2) {
+                                let len = 0, s = 0;
+                                while (i < b.length) { const byte = b[i++]; len |= (byte & 0x7f) << s; if ((byte & 0x80) === 0) break; s += 7; }
+                                if (len < 0 || i + len > b.length) break;
+                                out.push([fn, wt, b.subarray(i, i + len)]);
+                                i += len;
+                            } else break;
+                        }
+                        return out;
+                    };
+                    const str = b => b.toString('utf8').replace(/\u0000/g, '').trim();
+                    const unpackMsg = (b, depth = 0) => {
+                        if (depth > 4 || !b || !b.length) return null;
+                        const fields = readFields(b);
+                        let text = '';
+                        let ctwa = null;
+                        let convSource = '';
+                        let convApp = '';
+                        for (const [fn, wt, val] of fields) {
+                            if (wt !== 2) continue;
+                            if (fn === 1 && !text) text = str(val);
+                            if (fn === 6) {
+                                for (const [efn, ewt, evalBuf] of readFields(val)) {
+                                    if (ewt !== 2) continue;
+                                    if (efn === 1 && !text) text = str(evalBuf);
+                                    if (efn === 17) {
+                                        for (const [cfn, cwt, cval] of readFields(evalBuf)) {
+                                            if (cwt !== 2) continue;
+                                            if (cfn === 43) convSource = str(cval);
+                                            if (cfn === 44) convApp = str(cval);
+                                            if (cfn === 28) {
+                                                const ad = {};
+                                                for (const [afn, awt, aval] of readFields(cval)) {
+                                                    if (awt !== 2) continue;
+                                                    if (afn === 1) ad.title = str(aval);
+                                                    else if (afn === 2) ad.body = str(aval);
+                                                    else if (afn === 7) ad.sourceType = str(aval);
+                                                    else if (afn === 8) ad.sourceId = str(aval);
+                                                    else if (afn === 9) ad.sourceUrl = str(aval);
+                                                    else if (afn === 14) ad.sourceApp = str(aval);
+                                                    else if (afn === 15) ad.greetingMessageBody = str(aval);
+                                                    else if (afn === 17) ad.ctwaClid = str(aval);
+                                                }
+                                                if (Object.keys(ad).length) ctwa = ad;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            if (fn === 37 || fn === 40 || fn === 55 || fn === 74) {
+                                for (const [wfn, wwt, wval] of readFields(val)) {
+                                    if (wfn === 1 && wwt === 2) {
+                                        const inner = unpackMsg(wval, depth + 1);
+                                        if (inner && (inner.text || inner.ctwa)) return inner;
+                                    }
+                                }
+                            }
+                            if (fn === 53) {
+                                for (const [wfn, wwt, wval] of readFields(val)) {
+                                    if (wfn === 2 && wwt === 2) {
+                                        const inner = unpackMsg(wval, depth + 1);
+                                        if (inner && (inner.text || inner.ctwa)) return inner;
+                                    }
+                                }
+                            }
+                        }
+                        if (!text && !ctwa && !convSource && !convApp) return null;
+                        return { text, ctwa, convSource, convApp };
+                    };
+                    return unpackMsg(buf, 0);
+                } catch {
+                    return null;
+                }
+            };
+            const unknownTargets = msgs.filter(m => m && m.type === 'unknown').slice(0, 20);
+            let fpRecovered = 0;
+            let unknownDiag = '';
+            if (unknownTargets.length > 0 && !signal?.aborted && waClient && waClient.pupPage && typeof waClient.pupPage.evaluate === 'function') {
+                const uIds = unknownTargets.map(getMsgId).filter(Boolean);
+                const inspectRes = await waClient.pupPage.evaluate((ids) => {
+                    const out = [];
+                    try {
+                        const msgCol = window.require('WAWebCollections').Msg;
+                        const toB64 = (buf) => {
+                            if (!buf) return '';
+                            const u8 = buf instanceof Uint8Array ? buf : (buf instanceof ArrayBuffer ? new Uint8Array(buf) : (ArrayBuffer.isView(buf) ? new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength) : null));
+                            if (!u8 || !u8.length || u8.length > 65536) return '';
+                            let s = '';
+                            for (let i = 0; i < u8.length; i++) s += String.fromCharCode(u8[i]);
+                            return btoa(s);
+                        };
+                        for (const id of ids) {
+                            const model = msgCol && typeof msgCol.get === 'function' ? msgCol.get(id) : null;
+                            if (!model) { out.push({ id, found: false }); continue; }
+                            const fpBuf = model.futureproofBuffer || model.__x_futureproofBuffer || null;
+                            const plBuf = model.plainProtobufBytes || model.__x_plainProtobufBytes || null;
+                            const rawSer = typeof model.serialize === 'function' ? model.serialize() : {};
+                            const nonEmptyKeys = Object.keys(rawSer).filter(k => rawSer[k] !== undefined && rawSer[k] !== null && rawSer[k] !== '' && rawSer[k] !== false).slice(0, 25);
+                            out.push({
+                                id,
+                                found: true,
+                                fpType: String(model.futureproofType || model.__x_futureproofType || rawSer.futureproofType || ''),
+                                fpSub: String(model.futureproofSubtype || model.__x_futureproofSubtype || rawSer.futureproofSubtype || ''),
+                                fpB64: toB64(fpBuf),
+                                plB64: toB64(plBuf),
+                                hasCtwa: Boolean(model.ctwaContext || rawSer.ctwaContext),
+                                keys: nonEmptyKeys.join('|'),
+                            });
+                        }
+                    } catch (e) {
+                        out.push({ err: String((e && e.message) || e).slice(0, 80) });
+                    }
+                    return out;
+                }, uIds).catch(() => []);
+                const byId = new Map(unknownTargets.map(m => [getMsgId(m), m]));
+                const diags = [];
+                for (const item of Array.isArray(inspectRes) ? inspectRes : []) {
+                    if (item.err) { diags.push('err:' + item.err); continue; }
+                    diags.push('f=' + (item.found ? 1 : 0) + ',fpT=' + (item.fpType || '-') + ',fpS=' + (item.fpSub || '-') + ',fpB=' + (item.fpB64 ? item.fpB64.length : 0) + ',plB=' + (item.plB64 ? item.plB64.length : 0) + ',ctwa=' + (item.hasCtwa ? 1 : 0) + ',k=[' + (item.keys || '') + ']');
+                    const b64 = item.fpB64 || item.plB64;
+                    if (!b64) continue;
+                    const decoded = decodeFutureproofPb(b64);
+                    const target = byId.get(item.id);
+                    if (decoded && target) {
+                        if (decoded.text) target.body = decoded.text;
+                        if (decoded.ctwa || decoded.convSource || decoded.convApp) {
+                            target._data = target._data || {};
+                            if (decoded.ctwa) target._data.ctwaContext = decoded.ctwa;
+                            if (decoded.convSource) target._data.entryPointConversionSource = decoded.convSource;
+                            if (decoded.convApp) target._data.entryPointConversionApp = decoded.convApp;
+                        }
+                        if (decoded.text || decoded.ctwa) {
+                            target.type = 'chat';
+                            fpRecovered += 1;
+                        }
+                    }
+                }
+                unknownDiag = diags.slice(0, 3).join(';');
+            }
             const knownTypes = new Set(['chat', 'buttons_response', 'list_response', 'template_button_reply', 'image', 'video', 'audio', 'ptt', 'document', 'sticker', 'location', 'vcard', 'multi_vcard', 'call_log', 'poll_creation', 'revoked', 'order', 'product', 'e2e_notification', 'notification_template', 'notification', 'broadcast_notification', 'group_notification', 'protocol', 'debug', 'gp2', 'album']);
             const unmappedCounts = {};
             for (const m of msgs) {
@@ -466,7 +629,7 @@ const DEEP_HIST_PATCHED = `            chatWid = (0, whatsapp_web_js_types_1.rea
             }
             const rawUnmapped = Object.entries(unmappedCounts).map(([k, v]) => k + '=' + v).join(',');
             if (this.host && this.host.logger && typeof this.host.logger.log === 'function') {
-                this.host.logger.log(\`[wa-scrm-deep-sync] rounds=\${rounds} initial=\${initialCount} final=\${msgs.length} endType=\${lastEndType} cipher=\${cipherBefore}->\${cipherAfter}\${rawUnmapped ? ' unmapped=' + rawUnmapped : ''}\${lastErr ? ' err=' + lastErr : ''}\`);
+                this.host.logger.log(\`[wa-scrm-deep-sync] rounds=\${rounds} initial=\${initialCount} final=\${msgs.length} endType=\${lastEndType} cipher=\${cipherBefore}->\${cipherAfter} fpRec=\${fpRecovered}\${rawUnmapped ? ' unmapped=' + rawUnmapped : ''}\${unknownDiag ? ' uDiag=' + unknownDiag : ''}\${lastErr ? ' err=' + lastErr : ''}\`);
             }
             return msgs;`;
 
