@@ -416,7 +416,7 @@
         <input type="hidden" name="id" value="${esc(editing?.id || '')}">
         <label class="field">人设名称（最多 30 字）<input name="name" maxlength="30" required placeholder="例如：北美外贸销售顾问" value="${esc(editing?.name || '')}"></label>
         <label class="field">人设说明与口吻（最多 4000 字）<textarea name="text" rows="10" maxlength="4000" required style="height:auto;padding:10px;line-height:1.55">${esc(editing?.text || PERSONA_TEMPLATE)}</textarea></label>
-        <p class="fid-master-quiet">保存后实时下发全站所有员工聊天框「AI 改写」功能，员工无需配置参数即可直接选用。</p>
+        <p class="fid-master-quiet">保存后实时下发全站所有员工聊天框「AI 改写」功能；文案中的「默认英文名 XXX」或 <code>{{REP_NAME}}</code> 会在员工使用时自动替换为各子站顶部设置的对外英文名。</p>
       </form>`,
       `<button type="button" class="fid-btn" data-tech="close">取消</button><button type="submit" form="tech-persona-form" class="fid-btn blue">${isEdit ? '保存修改' : '添加并同步全站'}</button>`);
     $('#tech-persona-form [name="name"]')?.focus();
@@ -655,7 +655,7 @@
 
     <section class="fid-master-card ms-table-card">
       <div class="ms-card-toolbar">
-        <div class="ms-card-title"><h2>${icon('Sparkles')}全站通用 AI 人设库</h2><span>统一维护后，所有员工子站在聊天区点击「改写」即可直接选用，无需各自维护参数</span></div>
+        <div class="ms-card-title"><h2>${icon('Sparkles')}全站通用 AI 人设库</h2><span>统一维护后全员子站实时同步；各子站顶部配置的「对外英文名」会自动替换方案 B 人设里的默认英文名</span></div>
         <button type="button" class="fid-btn blue slim" data-tech="personaAdd" ${personas.length >= 20 ? 'disabled' : ''}>${icon('Plus')}新增人设</button>
       </div>
       <div class="fid-table-scroll"><table class="fid-table fid-master-table">
