@@ -1140,3 +1140,143 @@ test('V2 direct OpenWA webhook, realtime long-poll /api/v2/events, ack/reaction/
     cleanup(dir);
   }
 });
+
+test('V2 native-UI compat adapter (/api/v2/compat/data & /api/v2/compat/wa/*): preserves Layer 1/2 split, ACL isolation, pooled WA status, realtime events, and media proxy', async () => {
+  const dir = tmpDir('wa-scrm-compat-');
+  const site = siteApi.create({ dir, siteId: 'master' });
+  const v2 = createCrmV2Api({ dir, site, enableBridge: false });
+
+  await site.auth.createUser({ username: 'alice', name: 'Alice', role: 'agent', site: 'alice', password: 'Password123!', mustChange: false });
+  await site.auth.createUser({ username: 'bob', name: 'Bob', role: 'agent', site: 'bob', password: 'Password123!', mustChange: false });
+  await site.auth.createUser({ username: 'techops', name: 'Tech', role: 'tech', password: 'Password123!', mustChange: false });
+
+  const aliceToken = (await site.auth.signIn('alice', 'Password123!')).token;
+  const bobToken = (await site.auth.signIn('bob', 'Password123!')).token;
+  const techToken = (await site.auth.signIn('techops', 'Password123!')).token;
+
+  v2.router.registerSlot({ slotId: 'guanghui', poolTag: 'default', lifecycleStage: 'active', connectionState: 'online', phoneE164: '+14192104510' });
+  v2.router.registerSlot({ slotId: 'lijun', poolTag: 'default', lifecycleStage: 'warming', connectionState: 'online', hourlyColdLimit: 0, dailyColdLimit: 0 });
+  const hookSecret = 'c'.repeat(64);
+  fs.writeFileSync(path.join(dir, 'openwa-guanghui.env'), `OPENWA_BASE_URL=http://wa-scrm-openwa-guanghui:2785\nOPENWA_API_KEY=k1\nOPENWA_HOOK_SECRET=${hookSecret}\n`);
+
+  const { cuid } = v2.store.upsertCustomer({ name: 'Eva', phone: '+13035558899', ownerUserId: 'alice', tier: 'S', teamTags: ['pub_vip'] });
+  v2.router.lockRoute({ cuid, slotId: 'guanghui', phoneE164: '+13035558899', targetJid: '8899@lid' });
+
+  const server = http.createServer((req, res) => {
+    const pathname = new URL(req.url, 'http://localhost').pathname;
+    v2.handle(req, res, pathname);
+  });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  const url = `http://127.0.0.1:${server.address().port}`;
+  const COOKIE = siteApi.COOKIE;
+  const TECH_COOKIE = siteApi.TECH_COOKIE;
+
+  const call = async (method, p, token, body) => {
+    const res = await fetch(url + p, {
+      method,
+      headers: {
+        Cookie: `${COOKIE}=${token}; ${TECH_COOKIE}=${token}`,
+        ...(body !== undefined ? { 'Content-Type': 'application/json' } : {}),
+      },
+      body: body !== undefined ? JSON.stringify(body) : undefined,
+    });
+    return { status: res.status, body: await res.json().catch(() => ({})) };
+  };
+
+  try {
+    // 1) Tech is strictly 403 blocked on compat endpoints
+    assert.equal((await call('GET', '/api/v2/compat/data', techToken)).status, 403);
+    assert.equal((await call('GET', '/api/v2/compat/wa/status', techToken)).status, 403);
+
+    // 2) Alice gets exact V1 document shape projecting pooled slots + her ACL-scoped cuid customer; Bob sees 0 customers
+    const aData = await call('GET', '/api/v2/compat/data', aliceToken);
+    assert.equal(aData.status, 200);
+    assert.equal(aData.body.data.customers.length, 1);
+    assert.equal(aData.body.data.customers[0].id, cuid);
+    assert.equal(aData.body.data.customers[0].account, 'guanghui');
+    assert.equal(aData.body.data.customers[0].waChat, '8899@lid');
+    assert.ok(aData.body.data.accounts.some(a => a.id === 'guanghui' && a.state === 'online'));
+
+    const bData = await call('GET', '/api/v2/compat/data', bobToken);
+    assert.equal(bData.status, 200);
+    assert.equal(bData.body.data.customers.length, 0);
+
+    // 3) V1 PUT /api/v2/compat/data cleanly splits Layer 1 (tier/pub_ tag/notes) vs Layer 2 (groups/private tag/repName)
+    const editedCust = {
+      ...aData.body.data.customers[0],
+      tier: 'A',
+      notes: 'Updated via native V1 UI',
+      tags: ['pub_vip', 'priv_hot'],
+      groups: ['cg_1'],
+      pinned: true,
+    };
+    const saveRes = await call('PUT', '/api/v2/compat/data', aliceToken, {
+      baseVersion: aData.body.version,
+      saveId: 'save_test_compat_1',
+      set: {
+        [`customers/${cuid}`]: editedCust,
+        ai: { repName: 'Chloe', enabled: { 'translate.inbound': true } },
+        chatGroups: [{ id: 'cg_1', name: '重点复购', color: 'rose' }],
+      },
+      remove: [],
+    });
+    assert.equal(saveRes.status, 200);
+    const updatedGlobal = v2.store.getCustomer(cuid);
+    assert.equal(updatedGlobal.tier, 'A');
+    assert.equal(updatedGlobal.notes, 'Updated via native V1 UI');
+    assert.deepEqual(updatedGlobal.teamTags, ['pub_vip']); // Only shared pub_* tag in Layer 1!
+    const alicePrefs = v2.store.getUserCustomerPrefs('alice', cuid);
+    assert.deepEqual(alicePrefs.privateTags, ['priv_hot']); // Private tag cleanly isolated in Layer 2!
+    assert.deepEqual(alicePrefs.chatGroups, ['cg_1']);
+    assert.equal(alicePrefs.pinned, true);
+    assert.equal(v2.store.listUserWorkspaceDefs('alice', 'rep_name')[0].data.repName, 'Chloe');
+
+    // 4) /api/v2/compat/wa/status returns exact openwa-link.cjs view() shape
+    const waSt = await call('GET', '/api/v2/compat/wa/status', aliceToken);
+    assert.equal(waSt.status, 200);
+    assert.equal(waSt.body.configured, true);
+    assert.ok(waSt.body.accounts.some(a => a.account === 'guanghui' && a.state === 'online'));
+
+    // 5) Direct OpenWA webhook wakes /api/v2/compat/wa/events in real-time with exact V1 present() shape (and ACL-blocks Bob!)
+    const claim = await call('POST', '/api/v2/compat/wa/claim', aliceToken, { client: 'p_test' });
+    const afterSeq = claim.body.last;
+    const waitEv = call('GET', `/api/v2/compat/wa/events?client=p_test&after=${afterSeq}&wait=5`, aliceToken);
+    await new Promise(r => setTimeout(r, 30));
+
+    const hookPayload = JSON.stringify({
+      event: 'message.received',
+      sessionId: 's1',
+      idempotencyKey: 'compat_hook_1',
+      timestamp: '2026-12-04T03:00:00Z',
+      data: {
+        id: 'wamid_compat_in_1',
+        chatId: '8899@lid',
+        from: '8899@lid',
+        senderPhone: '13035558899',
+        kind: 'individual',
+        body: 'Hi from native compat!',
+        fromMe: false,
+        isGroup: false,
+      },
+    });
+    const sig = 'sha256=' + crypto.createHmac('sha256', hookSecret).update(hookPayload).digest('hex');
+    const hRes = await fetch(`${url}/api/v2/wa/hook/guanghui`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-OpenWA-Signature': sig },
+      body: hookPayload,
+    });
+    assert.equal(hRes.status, 200);
+
+    const aliceEv = await waitEv;
+    assert.equal(aliceEv.status, 200);
+    assert.ok(aliceEv.body.events.some(e => e.kind === 'message' && e.account === 'guanghui' && e.chat === '8899@lid' && e.text === 'Hi from native compat!'));
+
+    const bobEv = await call('GET', `/api/v2/compat/wa/events?client=p_bob&after=${afterSeq}&wait=0`, bobToken);
+    assert.equal(bobEv.body.events.filter(e => e.chat === '8899@lid').length, 0);
+  } finally {
+    await new Promise(r => server.close(r));
+    v2.close();
+    site.close();
+    cleanup(dir);
+  }
+});

@@ -401,6 +401,14 @@ function openCrmStore(file, { now = () => Date.now() } = {}) {
       updated_by TEXT NOT NULL DEFAULT '',
       updated_at TEXT NOT NULL
     );
+
+    CREATE TABLE IF NOT EXISTS user_compat_kv (
+      user_id TEXT NOT NULL,
+      key TEXT NOT NULL,
+      json TEXT NOT NULL,
+      updated_at TEXT NOT NULL,
+      PRIMARY KEY (user_id, key)
+    );
   `);
 
   // Idempotent migration for crm.db created before 'rep_name' kind existed in user_workspace_defs.
@@ -901,6 +909,30 @@ function openCrmStore(file, { now = () => Date.now() } = {}) {
       updatedBy: r.updated_by || '',
       updatedAt: r.updated_at,
     }));
+  }
+
+  function getCompatKv(userId, key) {
+    const r = db.prepare('SELECT json FROM user_compat_kv WHERE user_id = ? AND key = ?').get(cleanStr(userId, 80), cleanStr(key, 80));
+    return r ? safeJsonParse(r.json, null) : null;
+  }
+
+  function setCompatKv(userId, key, val) {
+    db.prepare(`INSERT INTO user_compat_kv (user_id, key, json, updated_at)
+      VALUES (?, ?, ?, ?)
+      ON CONFLICT(user_id, key) DO UPDATE SET json = excluded.json, updated_at = excluded.updated_at`)
+      .run(cleanStr(userId, 80), cleanStr(key, 80), JSON.stringify(val), isoNow());
+  }
+
+  function deleteCompatKv(userId, key) {
+    db.prepare('DELETE FROM user_compat_kv WHERE user_id = ? AND key = ?').run(cleanStr(userId, 80), cleanStr(key, 80));
+  }
+
+  function listCompatKv(userId) {
+    const out = {};
+    for (const r of db.prepare('SELECT key, json FROM user_compat_kv WHERE user_id = ?').all(cleanStr(userId, 80))) {
+      out[r.key] = safeJsonParse(r.json, null);
+    }
+    return out;
   }
 
   function updateSlotLiveMeta(slotId, { phoneE164 = '', sessions = null } = {}) {
@@ -1590,6 +1622,10 @@ function openCrmStore(file, { now = () => Date.now() } = {}) {
     getCanaryFlag,
     setCanaryFlag,
     listCanaryFlags,
+    getCompatKv,
+    setCompatKv,
+    deleteCompatKv,
+    listCompatKv,
     updateSlotLiveMeta,
     upsertTeamTagDef,
     listTeamTagDefs,

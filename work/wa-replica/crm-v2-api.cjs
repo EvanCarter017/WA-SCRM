@@ -10,6 +10,7 @@ const path = require('node:path');
 const { openCrmStore, cleanStr, safeJsonParse, normalizePhone, normalizeEmail } = require('./crm-v2-store.cjs');
 const { createCrmRouter } = require('./crm-v2-router.cjs');
 const { createCrmBridge, MEDIA_FILE } = require('./crm-v2-bridge.cjs');
+const { createV2Compat } = require('./crm-v2-compat.cjs');
 const { migrateV1ToV2 } = require('./crm-v2-migrate.cjs');
 
 const SEC_HEADERS = {
@@ -164,19 +165,35 @@ function createCrmV2Api({
   const eventLog = [];
   const EVENT_RING_MAX = 400;
   const eventWaiters = new Set();
+  let compat = null;
   function pushEvent(evt) {
     const entry = { seq: ++eventSeq, at: store.isoNow(), ...evt };
     eventLog.push(entry);
     if (eventLog.length > EVENT_RING_MAX) eventLog.splice(0, eventLog.length - EVENT_RING_MAX);
     for (const wake of [...eventWaiters]) wake();
+    try { compat?.onBridgeEvent(evt); } catch {}
     return entry;
   }
   function drain() {
     draining = true;
     for (const wake of [...eventWaiters]) wake();
+    try { compat?.drain(); } catch {}
   }
 
   const bridge = createCrmBridge({ dir, store, router, pollMs: bridgePollMs, onEvent: pushEvent, now });
+  compat = createV2Compat({
+    dir,
+    store,
+    router,
+    bridge,
+    site,
+    pushEvent,
+    readJsonBody,
+    readRawBuffer,
+    sendJson,
+    requireBusiness,
+    now,
+  });
   if (enableBridge) bridge.start();
 
   function requireSignedIn(req) {
@@ -665,6 +682,11 @@ function createCrmV2Api({
 
       // ==================== BUSINESS ROUTES (/api/v2/*) ====================
       const sub = pathname.slice('/api/v2'.length);
+
+      if (sub.startsWith('/compat/')) {
+        const handled = await compat.handle(req, res, sub, url);
+        if (handled !== false) return;
+      }
 
       if (req.method === 'GET' && sub === '/status') {
         const user = requireBusiness(req);

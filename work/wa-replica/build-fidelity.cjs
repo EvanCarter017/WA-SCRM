@@ -158,7 +158,8 @@ const lifecyclePages = read(__dirname, 'fidelity-lifecycle.js');
 const aiPages = read(__dirname, 'fidelity-ai.js');
 const pricePages = read(__dirname, 'fidelity-pricelist.js');
 const subsiteSession = read(__dirname, 'fidelity-subsite.js');
-swap('  render();\n})();', [read(__dirname, 'fidelity-ui.js'), customerPages, operationsPages, openwaPages, dashboardPage, lifecyclePages, aiPages, pricePages, subsiteSession].join('\n') + '\n  render();\n  window.initWAElementReview(toast);\n})();');
+const v2Native = read(__dirname, 'fidelity-v2-native.js');
+swap('  render();\n})();', [read(__dirname, 'fidelity-ui.js'), customerPages, operationsPages, openwaPages, dashboardPage, lifecyclePages, aiPages, pricePages, subsiteSession, v2Native].join('\n') + '\n  render();\n  window.initWAElementReview(toast);\n})();');
 // Reviewer tools removed (plan 019): the review panel, the requirements page with its export, and the notes
 // tool. The app no longer loads the requirement records; they remain a build-time record in requirements.json.
 const cut = (pattern, what) => { const next = js.replace(pattern, ''); assert(next !== js, 'Missing reviewer-tool code: ' + what); js = next; };

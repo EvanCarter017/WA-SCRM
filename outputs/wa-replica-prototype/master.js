@@ -1862,19 +1862,7 @@
       if (res.status === 200) await reloadMaterials();
     },
     v2OpenWorkspace: () => {
-      if (typeof window.WA_V2_AGENT !== 'function') return say('V2 工作台脚本尚未加载，请刷新页面。');
-      state.active = false;
-      if (state.timer) { clearInterval(state.timer); state.timer = null; }
-      if (state.poll) { clearInterval(state.poll); state.poll = null; }
-      window.WA_ROUTER?.push('/v2/inbox', { silent: true });
-      window.WA_ROUTER?.setScope('v2');
-      window.WA_V2_AGENT(state.user, {
-        onBack: ({ fromRoute = false } = {}) => {
-          if (!fromRoute) window.WA_ROUTER?.push('/master/v2', { silent: true });
-          window.WA_ROUTER?.setScope('master');
-          window.WA_MASTER(state.user);
-        },
-      });
+      location.href = '/inbox?v2preview=1';
     },
     v2ToggleCanary: async username => {
       if (state.user?.role !== 'admin') return say('仅管理员可调整账号 V2 灰度开关。');

@@ -51,7 +51,7 @@ const SPA_ROUTE_PATTERNS = [
   /^\/$/,
   /^\/login$/,
   /^\/new-customer$/,
-  /^\/(?:dashboard|numbers|chat-records|tags|tag-stats|materials|prices|ai|team|members)$/,
+  /^\/(?:dashboard|numbers|chat-records|tags|tag-stats|materials|prices|ai|team|members|pool|orders)$/,
   /^\/inbox(?:\/[^/]+)?$/,
   /^\/customers(?:\/[^/]+)?$/,
   /^\/followups(?:\/(?:todo|closed|history))?$/,

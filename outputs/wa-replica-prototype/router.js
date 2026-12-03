@@ -9,7 +9,7 @@
   const AGENT_VIEWS = new Set([
     'dashboard', 'inbox', 'numbers', 'customers', 'followups',
     'chat-records', 'tags', 'tag-stats', 'materials', 'prices',
-    'ai', 'team', 'members',
+    'ai', 'team', 'members', 'pool', 'orders',
   ]);
   const FOLLOWUP_TABS = new Set(['todo', 'closed', 'history']);
   const MASTER_TABS = new Set(['overview', 'directory', 'shared', 'materials', 'admin', 'v2']);
