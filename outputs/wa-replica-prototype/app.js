@@ -9897,6 +9897,7 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
   const AI_PERSONAS_MAX = 20;
   const AI_PERSONA_NAME_MAX = 30;
   const AI_PERSONA_MAX = 4000;
+  const AI_REP_NAME_MAX = 40;
   const AI_INSTRUCTION_MAX = 300;
   const AI_PERSONA_TEMPLATE = ['我是谁：', '我提供什么：', '产品详情与政策（具体报价请用「报价」选择）：', '优势与案例：', '沟通目标（例如：弄清需求、给出报价、约电话）：', '语气：', '需要避免的说法或承诺：', '参考回复（可选）：'].join('\n');
   // Which provider this page uses: none until the page's own server reports that a model service is configured,
@@ -9945,6 +9946,7 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
     if (!AI_READ_LANGUAGES.includes(settings.readLanguage)) settings.readLanguage = AI_READ_LANGUAGES[0];
     if (!AI_TONES.some(tone => tone[0] === settings.tone)) settings.tone = AI_TONES[0][0];
     if (typeof settings.business !== 'string') settings.business = '';
+    if (typeof settings.repName !== 'string') settings.repName = '';
     if (typeof settings.sendGuard !== 'boolean') settings.sendGuard = shared ? shared.sendGuard !== false : true;
     // Personas (plan 092): [{ id, name, text }]; while there are any, the default is one of them.
     if (!Array.isArray(settings.personas)) settings.personas = [];
@@ -10591,6 +10593,55 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
     ['简短催单', '改写得更简短友好，温和提醒客户确认下单'],
     ['售后安抚', '语气更真诚体贴，先安抚客户情绪并清晰说明处理方案'],
   ];
+  function aiCleanRepName(raw) {
+    return String(raw || '').replace(/[\r\n\t]+/g, ' ').replace(/\s+/g, ' ').trim().slice(0, AI_REP_NAME_MAX);
+  }
+  function aiRepName() {
+    return aiCleanRepName(aiSettings().repName);
+  }
+  // Applies the sub-site's configured English rep name into Plan B persona prompts: supports {{REP_NAME}} /
+  // {{REP_NAME | Default}} placeholders as well as Plan B's inline "默认英文名 Marcus" wording, and prepends a
+  // concise identity lock while staying safely within AI_PERSONA_MAX.
+  function aiApplyRepName(personaText, repName = aiRepName()) {
+    let text = String(personaText || '').trim();
+    if (!text) return '';
+    const name = aiCleanRepName(repName);
+    text = text.replace(/\{\{\s*REP_NAME(?:\s*\|\s*([^}]+?))?\s*\}\}/gi, (_, fallback) => (name || (fallback ? String(fallback).trim() : '')));
+    if (!name) return text;
+    text = text.replace(/((?:默认)?英文名|默认名)([：:\s]+)([A-Za-z][A-Za-z .'-]{0,30})/g, (_, label, sep) => `${label.replace(/^默认/, '对外')}${sep}${name}`);
+    const lockLine = `【顾问对外英文名锁定】当前顾问对外使用的英文名为 ${name}。在回复中自我介绍、落款或提及自己名字时，请严格使用 ${name}，不要使用人设原文中的其他默认英文名。`;
+    if (text.includes(lockLine)) return text;
+    const combined = `${lockLine}\n${text}`;
+    return combined.length <= AI_PERSONA_MAX ? combined : `${lockLine}\n${text.slice(0, AI_PERSONA_MAX - lockLine.length - 1)}`;
+  }
+  function aiSyncRepNameUI() {
+    const valEl = $('#ai-rep-name-value'), btnEl = $('#ai-rep-name-btn');
+    if (!valEl && !btnEl) return;
+    const name = aiRepName();
+    if (valEl) {
+      valEl.textContent = name || '点击设置';
+      valEl.classList.toggle('is-empty', !name);
+    }
+    if (btnEl) {
+      btnEl.title = name
+        ? `当前站内对外英文名：${name}（点击修改；AI 改写时将自动替换方案 B 人设里的默认英文名）`
+        : '点击设置本站对外英文名（AI 改写时将自动替换方案 B 人设里的默认英文名）';
+    }
+  }
+  function aiRepNameOpen() {
+    const cur = aiRepName();
+    fidForm('设置站内对外英文名', 'ai-rep-name', `
+      ${fidFormRow('对外英文名', `<input class="fid-input" style="width:100%" id="ai-rep-name-input" name="repName" maxlength="${AI_REP_NAME_MAX}" value="${esc(cur)}" placeholder="例如：Irene、Marcus、Chloe（留空则沿用人设默认名）"><span class="fid-field-help">保存后全站通用人设（方案 B 四套人设）在本子站生效时，会自动将默认英文名（如 Marcus / Ethan / Chloe / Evelyn）替换为你的英文名。</span>`, 'ai-rep-name-input')}`, '保存英文名');
+  }
+  fidForms['ai-rep-name-form'] = (f, v) => {
+    const next = aiCleanRepName(v('repName'));
+    aiSettings().repName = next;
+    persist();
+    close();
+    aiSyncRepNameUI();
+    toast(next ? `已保存对外英文名：${next}` : '已清空对外英文名，将沿用人设默认名。');
+  };
+
   function aiRewriteOpen() {
     const c = selectedCustomer(), box = $('#composer-text'), text = box ? box.value.trim() : '';
     if (!c) return;
@@ -10609,6 +10660,7 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
       : '还没有全站人设，请联系技术运维在 Tech 运维中心统一配置。';
     fidForm('改写回复', 'ai-rewrite', `<input type="hidden" name="customer" value="${esc(c.id)}">
       ${fidFormRow('人设', `<select class="fid-select" id="ai-rewrite-persona" name="persona" style="width:100%">${personas}${option('none', '不使用人设', chosen)}</select><span class="fid-field-help">${personaHelp}</span>`, 'ai-rewrite-persona')}
+      ${fidFormRow('对外英文名', `<input class="fid-input" style="width:100%" id="ai-rewrite-rep-name" name="repName" maxlength="${AI_REP_NAME_MAX}" value="${esc(aiRepName())}" placeholder="例如：Irene（留空则沿用人设默认英文名）"><span class="fid-field-help">与顶部「英文名」联动保存，自动替换方案 B 人设里的默认英文名。</span>`, 'ai-rewrite-rep-name')}
       ${fidFormRow('改写要求', `<div class="ai-rewrite-chips" role="group" aria-label="快捷改写指令">${chips}</div><input class="fid-input" style="width:100%" id="ai-rewrite-instruction" name="instruction" maxlength="${AI_INSTRUCTION_MAX}" value="${esc(prevBatch?.instruction || '')}" placeholder="点选上方常用指令，或自行输入：例如更热情一点、更简短">`, 'ai-rewrite-instruction', true)}
       <p class="fid-field-help">${esc(intro)}</p>`, '生成候选');
   }
@@ -10617,10 +10669,18 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
     if (!c) return;
     if (!instruction) return error('请填写改写要求，例如：更热情一点。');
     const persona = aiEffectivePersonas().list.find(item => item.id === v('persona')) || null;
+    const repName = aiCleanRepName(v('repName'));
+    let changed = false;
     if ((persona?.id || 'none') !== (aiChatPersona(c)?.id || 'none')) {
       c.aiPersona = persona?.id || 'none';
-      persist();
+      changed = true;
     }
+    if (repName !== aiRepName()) {
+      aiSettings().repName = repName;
+      aiSyncRepNameUI();
+      changed = true;
+    }
+    if (changed) persist();
     const text = ($('#composer-text')?.value ?? draft(c).text ?? '').trim();
     close();
     aiGenerateCandidates(c, { text, instruction, persona });
@@ -10657,7 +10717,7 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
       text,
       to: targetLang,
       instruction,
-      persona: persona?.text || '',
+      persona: aiApplyRepName(persona?.text || ''),
       previewLanguage: aiSettings().readLanguage,
       context: aiRewriteContext(c),
       notes: String(c.notes || '').trim().slice(0, 600),
@@ -10855,7 +10915,7 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
       text,
       to: batch.targetLang,
       instruction: how,
-      persona: persona?.text || '',
+      persona: aiApplyRepName(persona?.text || ''),
       previewLanguage: aiSettings().readLanguage,
     }, { customerId: c.id }).then(result => {
       const current = aiCandidates.get(c.id);
@@ -11433,6 +11493,7 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
       return;
     }
     if (event.target.closest?.('[data-ai-shortcut]')) aiShortcutOpen();
+    if (event.target.closest?.('[data-ai-rep-name]')) aiRepNameOpen();
     if (event.target.closest?.('[data-ai-translate-now]')) { aiTranslateByShortcut(true); return; }
     if (event.target.closest?.('[data-ai-rewrite]')) aiRewriteOpen();
     const ghostAct = event.target.closest?.('[data-ai-ghost-act]');
@@ -11519,6 +11580,7 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
       if (ui.view === 'ai') ui.view = 'inbox';
     }
     aiDraw();
+    aiSyncRepNameUI();
     if (ui.view === 'inbox') {
       aiResizeComposer();
       const ghostTa = $('#ai-ghost-edit-text');
