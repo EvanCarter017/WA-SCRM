@@ -147,7 +147,7 @@ function create({ config, docker, freeMb, totalMb = null, openwaUrl = openwaAddr
   const openwaSpec = (id, masterKey) => ({
     Image: config.openwaImage,
     Env: ['NODE_ENV=production', 'TZ=UTC', 'HOME=/tmp', 'XDG_CONFIG_HOME=/tmp/.config', 'XDG_CACHE_HOME=/tmp/.cache', 'PORT=2785', 'ENGINE_TYPE=whatsapp-web.js', 'AUTO_START_SESSIONS=true',
-      `SSRF_ALLOWED_HOSTS=${names(id).server}`, 'WEBHOOK_MEDIA_INLINE_MAX_BYTES=0', 'RESOLVE_LID_TO_PHONE=true',
+      `SSRF_ALLOWED_HOSTS=${names(id).server},wa-scrm-master`, 'WEBHOOK_MEDIA_INLINE_MAX_BYTES=0', 'RESOLVE_LID_TO_PHONE=true',
       ...(config.openwaWebVersion ? [`WWEBJS_WEB_VERSION=${config.openwaWebVersion}`, config.openwaWebVersionSha256 ? `WWEBJS_WEB_VERSION_SHA256=${config.openwaWebVersionSha256}` : 'WWEBJS_WEB_VERSION_ALLOW_UNVERIFIED=true'] : []), ...(masterKey ? [`API_MASTER_KEY=${masterKey}`] : [])],
     Labels: labels(id, 'openwa'),
     HostConfig: {

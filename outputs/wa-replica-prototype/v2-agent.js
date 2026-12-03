@@ -106,9 +106,11 @@
     active: false,
     user: null,
     opts: {},
-    tab: 'inbox', // inbox | pool | followups | orders | notifications
+    tab: 'inbox', // dashboard | inbox | pool | followups | orders | prices | notifications
     workspace: null,
-    shared: { quickReplies: [], tagGroups: [], personas: [], defaultPersona: '', aiConfig: null },
+    dashboard: null,
+    shared: { priceList: null, quickReplies: [], tagGroups: [], personas: [], defaultPersona: '', aiConfig: null },
+    priceQuery: '',
     aiStatus: null,
     customers: [],
     customersTotal: 0,
@@ -122,17 +124,22 @@
     composerText: '',
     composerMode: 'whatsapp', // whatsapp | internal_note
     composerBusy: false,
+    sendGuard: (() => { try { return localStorage.getItem('wa_v2_send_guard') !== '0'; } catch { return true; } })(),
     quotedMsg: null, // { id, externalMsgId, bodyText }
     rewriteOptions: [], // [{ text, preview }]
     rewriteBusy: false,
     translateBusy: false,
     translatingIds: new Set(),
+    transcribingIds: new Set(),
     pool: { total: 0, items: [], priority: '', urgentOnly: false },
     followups: { items: [], status: 'open' },
     orders: { total: 0, items: [], integration: null, tracking17: null },
     notifications: [],
     unreadNotifs: 0,
     mobileView: 'list', // list | chat | profile
+    eventSeq: 0,
+    eventAbort: null,
+    eventRunning: false,
     pollTimer: null,
     notifTimer: null,
     draftTimer: null,
@@ -145,6 +152,8 @@
   }
 
   function stopTimers() {
+    state.eventRunning = false;
+    if (state.eventAbort) { try { state.eventAbort.abort(); } catch {} state.eventAbort = null; }
     if (state.pollTimer) { clearInterval(state.pollTimer); state.pollTimer = null; }
     if (state.notifTimer) { clearInterval(state.notifTimer); state.notifTimer = null; }
     if (state.draftTimer) { clearTimeout(state.draftTimer); state.draftTimer = null; }
@@ -177,6 +186,7 @@
     if (wsRes.status === 200) state.workspace = wsRes.body;
     if (shRes.status === 200 && shRes.body) {
       state.shared = {
+        priceList: shRes.body.priceList || null,
         quickReplies: Array.isArray(shRes.body.quickReplies) ? shRes.body.quickReplies : [],
         tagGroups: Array.isArray(shRes.body.tagGroups) ? shRes.body.tagGroups : [],
         personas: Array.isArray(shRes.body.personas) ? shRes.body.personas : [],
@@ -294,8 +304,60 @@
     }
   }
 
+  async function loadDashboard() {
+    const res = await api('/api/v2/dashboard');
+    if (res.status === 200) state.dashboard = res.body;
+  }
+
+  // Real-time long-poll event loop (/api/v2/events) for sub-100ms message/ack/reaction delivery!
+  async function startEventLoop() {
+    if (state.eventRunning) return;
+    state.eventRunning = true;
+    while (state.active && state.eventRunning) {
+      if (document.hidden) {
+        await new Promise(r => setTimeout(r, 1200));
+        continue;
+      }
+      const ac = new AbortController();
+      state.eventAbort = ac;
+      try {
+        const res = await fetch(`/api/v2/events?after=${state.eventSeq}&wait=20`, { signal: ac.signal });
+        if (res.status === 401) break;
+        if (res.status === 200) {
+          const data = await res.json().catch(() => ({}));
+          if (typeof data.last === 'number' && data.last > state.eventSeq) state.eventSeq = data.last;
+          const evts = Array.isArray(data.events) ? data.events : [];
+          if (evts.length && state.active) {
+            const touchesActive = state.selectedCuid && evts.some(e => e.cuid === state.selectedCuid);
+            const hasMsg = evts.some(e => e.kind === 'message.in' || e.kind === 'message.out' || e.kind === 'hub.event');
+            if (touchesActive && state.tab === 'inbox') {
+              await loadCustomerDetail(state.selectedCuid, { silent: true });
+              scrollMessagesBottom();
+            }
+            if (hasMsg && state.tab === 'inbox') {
+              await loadCustomers();
+              render();
+            }
+            if (state.tab === 'dashboard') {
+              await loadDashboard();
+              render();
+            }
+          }
+        } else {
+          await new Promise(r => setTimeout(r, 2500));
+        }
+      } catch {
+        if (!state.active || !state.eventRunning) break;
+        await new Promise(r => setTimeout(r, 2500));
+      } finally {
+        if (state.eventAbort === ac) state.eventAbort = null;
+      }
+    }
+    state.eventRunning = false;
+  }
+
   async function switchTab(tab, { cuid = '', pushRoute = true } = {}) {
-    const next = ['inbox', 'pool', 'followups', 'orders', 'notifications'].includes(tab) ? tab : 'inbox';
+    const next = ['dashboard', 'inbox', 'pool', 'followups', 'orders', 'prices', 'notifications'].includes(tab) ? tab : 'inbox';
     state.tab = next;
     if (cuid) {
       state.selectedCuid = cuid;
@@ -308,7 +370,10 @@
       window.WA_ROUTER.push(path, { silent: true });
     }
     render();
-    if (next === 'inbox') {
+    if (next === 'dashboard') {
+      await loadDashboard();
+      render();
+    } else if (next === 'inbox') {
       await loadCustomers();
       if (state.selectedCuid) await loadCustomerDetail(state.selectedCuid);
       else render();
@@ -320,6 +385,8 @@
       render();
     } else if (next === 'orders') {
       await loadOrders();
+      render();
+    } else if (next === 'prices') {
       render();
     } else if (next === 'notifications') {
       await loadNotifications();
@@ -356,7 +423,15 @@
       return `<div class="v2-msg-media"><button type="button" class="v2-img-btn" data-wa-lightbox="${esc(url)}" data-wa-lightbox-alt="${esc(md.name || '图片')}"><img src="${esc(url)}" alt="${esc(md.name || '图片')}" loading="lazy"></button></div>`;
     }
     if (mt === 'audio' || mt === 'ptt' || mime.startsWith('audio/')) {
-      return `<div class="v2-msg-media"><audio controls preload="none" src="${esc(url)}"></audio></div>`;
+      const sttBusy = state.transcribingIds.has(m.id);
+      const transcript = md.transcript || '';
+      return `<div class="v2-msg-media">
+        <audio controls preload="none" src="${esc(url)}"></audio>
+        <div class="v2-stt-bar">
+          <button type="button" class="v2-mini-btn" data-v2="transcribeMsg" data-id="${esc(m.id)}"${sttBusy ? ' disabled' : ''}>${sttBusy ? '转写中…' : (transcript ? '已转文字' : '语音转文字')}</button>
+        </div>
+        ${transcript ? `<div class="v2-msg-trans">${icon('MessageSquare')}<span>${esc(transcript)}</span></div>` : ''}
+      </div>`;
     }
     if (mt === 'video' || mime.startsWith('video/')) {
       return `<div class="v2-msg-media"><video controls preload="metadata" src="${esc(url)}" style="max-width:280px;border-radius:8px"></video></div>`;
@@ -382,20 +457,36 @@
       const translating = state.translatingIds.has(m.id);
       const mediaHtml = renderMediaContent(m);
       const quoteTag = m.media?.quotedMessageId ? `<div class="v2-quote-ref">${icon('Reply')}引用回复</div>` : '';
+      const receiptHtml = isOut && m.channel === 'whatsapp'
+        ? (() => {
+            const st = String(m.status || 'sent').toLowerCase();
+            if (st === 'read' || st === 'played') return '<span class="v2-ack is-read" title="客户已读">✓✓</span>';
+            if (st === 'delivered') return '<span class="v2-ack" title="已送达手机">✓✓</span>';
+            if (st === 'failed') return '<span class="v2-ack is-fail" title="发送失败">!</span>';
+            return '<span class="v2-ack" title="已发至服务器">✓</span>';
+          })()
+        : '';
+      const reactObj = m.media?.reactions && typeof m.media.reactions === 'object' ? m.media.reactions : null;
+      const reactList = reactObj ? Object.values(reactObj).filter(Boolean) : [];
+      const reactHtml = reactList.length ? `<div class="v2-react-row">${reactList.map(e => `<span class="v2-react-pill">${esc(e)}</span>`).join('')}</div>` : '';
+      const editedTag = m.media?.edited ? ' <small class="v2-muted">(已编辑)</small>' : '';
+      const hasWaId = m.channel === 'whatsapp' && Boolean(m.externalMsgId || m.media?.waMsgId);
       return `<div class="v2-msg-row ${cls}">
         <div class="v2-bubble message-bubble">
           <div class="v2-bubble-head">
             <span class="v2-ch-tag">${esc(chBadge)}</span>
             ${m.senderUserId ? `<span class="v2-sender">${esc(m.senderUserId)}</span>` : ''}
-            <span class="v2-time">${esc(fmtTime(m.sentAt))}</span>
+            <span class="v2-time">${esc(fmtTime(m.sentAt))} ${receiptHtml}</span>
           </div>
           ${quoteTag}
           ${mediaHtml}
-          ${m.bodyText ? `<div class="v2-msg-text message-text">${esc(m.bodyText)}</div>` : ''}
+          ${m.bodyText ? `<div class="v2-msg-text message-text">${esc(m.bodyText)}${editedTag}</div>` : ''}
           ${m.translatedText ? `<div class="v2-msg-trans">${icon('Languages')}<span>${esc(m.translatedText)}</span></div>` : ''}
+          ${reactHtml}
           <div class="v2-bubble-ops">
             ${canTranslate ? `<button type="button" class="v2-mini-btn" data-v2="translateMsg" data-id="${esc(m.id)}"${translating ? ' disabled' : ''}>${translating ? '翻译中…' : (m.translatedText ? '重译' : '翻译')}</button>` : ''}
-            ${m.channel === 'whatsapp' && (m.externalMsgId || m.media?.waMsgId) ? `<button type="button" class="v2-mini-btn" data-v2="quoteMsg" data-id="${esc(m.id)}">引用</button>` : ''}
+            ${hasWaId ? `<button type="button" class="v2-mini-btn" data-v2="quoteMsg" data-id="${esc(m.id)}">引用</button>` : ''}
+            ${hasWaId ? `<button type="button" class="v2-mini-btn" data-v2="reactMsg" data-id="${esc(m.id)}">回应</button>` : ''}
           </div>
         </div>
       </div>`;
@@ -499,6 +590,7 @@
               <button type="button" class="v2-mini-btn" data-v2="openQuickReplies">${icon('Zap')}快捷回复</button>
               <button type="button" class="v2-mini-btn" data-v2="translateDraft"${state.translateBusy ? ' disabled' : ''}>${icon('Languages')}${state.translateBusy ? '翻译中…' : '译为外语'}</button>
               <button type="button" class="v2-mini-btn is-ai" data-v2="openRewrite"${state.rewriteBusy ? ' disabled' : ''}>${icon('Sparkles')}${state.rewriteBusy ? '改写中…' : 'AI 改写'}</button>
+              <button type="button" class="v2-mini-btn${state.sendGuard ? ' is-guard-on' : ''}" data-v2="toggleSendGuard" title="开启后输入中文按 Enter 先译为客户语言，再按 Enter 发送">${state.sendGuard ? '🛡️ 发送保护:开' : '发送保护:关'}</button>
             ` : ''}
           </div>
         </div>
@@ -509,7 +601,7 @@
             ${opt.preview ? `<div class="v2-rw-zh">${esc(opt.preview)}</div>` : ''}
           </button>`).join('')}<button type="button" class="v2-mini-btn" data-v2="clearRewrite">收起候选</button></div>` : ''}
         <div class="v2-composer-input-wrap">
-          <textarea id="v2-composer-input" rows="3" placeholder="${state.composerMode === 'whatsapp' ? '输入消息（Ctrl+Enter 发送）…' : '记录团队内部协作备注（不会发给客户）…'}">${esc(state.composerText)}</textarea>
+          <textarea id="v2-composer-input" rows="3" placeholder="${state.composerMode === 'whatsapp' ? (state.sendGuard ? '输入消息（Enter 译文/发送，Shift+Enter 换行）…' : '输入消息（Enter 发送，Shift+Enter 换行）…') : '记录团队内部协作备注（不会发给客户）…'}">${esc(state.composerText)}</textarea>
           <input type="file" id="v2-file-input" hidden>
           <button type="button" class="fid-btn blue v2-send-btn" data-v2="sendMessage"${state.composerBusy ? ' disabled' : ''}>${state.composerBusy ? '发送中…' : (state.composerMode === 'whatsapp' ? '发送' : '记备注')}</button>
         </div>
@@ -708,6 +800,69 @@
     </div>`;
   }
 
+  function renderDashboardHTML() {
+    const d = state.dashboard?.summary;
+    const slots = state.dashboard?.slots || [];
+    const br = state.dashboard?.bridge || {};
+    if (!d) return '<div class="v2-page-pad"><div class="v2-empty">正在加载工作台大盘…</div></div>';
+    const kpis = [
+      ['我负责/协作的客户', d.myCustomers, `S/A 重点客户 ${d.keyAccounts} · 近24h活跃 ${d.active24h}`, 'inbox'],
+      ['未读消息', d.unreadMessages, `今日全站消息 ${d.messagesToday}`, 'inbox'],
+      ['待办跟进', d.openFollowups, `今日到期 ${d.todayFollowups} · 已逾期 ${d.overdueFollowups}`, 'followups'],
+      ['公海 / 抢救池', d.poolTotal, d.urgentPool ? `🔥 ${d.urgentPool} 位客户有空窗期紧急动态` : '空窗期黑匣子 0 丢消息护航中', 'pool'],
+    ].map(([label, val, sub, target]) => `<button type="button" class="v2-kpi-card" data-v2="nav" data-id="${target}">
+      <span class="v2-kpi-label">${esc(label)}</span>
+      <strong class="v2-kpi-val">${esc(val)}</strong>
+      <small class="v2-muted">${esc(sub)}</small>
+    </button>`).join('');
+
+    const slotRows = slots.map(s => `<tr>
+      <td><strong>${esc(s.displayName || s.slotId)}</strong> <small class="v2-muted">(${esc(s.slotId)})</small></td>
+      <td><span class="v2-pill ${s.lifecycleStage === 'active' ? 'is-ok' : 'is-warn'}">${esc(s.lifecycleStage)}</span></td>
+      <td><span class="v2-pill ${s.connectionState === 'online' ? 'is-ok' : 'is-danger'}">${esc(s.connectionState)}</span></td>
+      <td>${esc(s.phoneE164 || '未绑定')}</td>
+      <td>本时 ${s.coldHourUsed}/${s.hourlyColdLimit} · 今日 ${s.coldDayUsed}/${s.dailyColdLimit}</td>
+      <td>${s.activeCustomerCount || 0}</td>
+    </tr>`).join('');
+
+    return `<div class="v2-page-pad">
+      <div class="v2-page-head">
+        <div><h2>V2 统一工作台首页</h2><p>实时事件推送已就绪（直连 Webhook ${br.totalDirectWebhooks || 0} · 影子兜底镜像 ${br.totalMessagesMirrored || 0} · 探活在线槽位 ${d.slots?.online || 0}/${d.slots?.total || 0}）</p></div>
+        <button type="button" class="v2-btn slim" data-v2="reloadTab">${icon('RefreshCw')}刷新</button>
+      </div>
+      <div class="v2-kpi-grid">${kpis}</div>
+      <div class="v2-table-card">
+        <div class="v2-card-title" style="padding:12px 14px 4px"><span>WhatsApp 号池实时状态（无主共享，防封限流护航）</span></div>
+        <table class="fid-table"><thead><tr><th>槽位</th><th>阶段</th><th>实时连接</th><th>绑定号码</th><th>陌生首触配额</th><th>粘性绑定客户</th></tr></thead><tbody>${slotRows || '<tr><td colspan="6" class="v2-empty">暂无槽位</td></tr>'}</tbody></table>
+      </div>
+    </div>`;
+  }
+
+  function renderPricesHTML() {
+    const pl = state.shared.priceList;
+    if (!pl || !Array.isArray(pl.rows) || !pl.rows.length) {
+      return '<div class="v2-page-pad"><div class="v2-empty">主站暂未上传团队公共价格表（主管可在主站「团队公共资产」上传 Excel/CSV 后实时同步至此）。</div></div>';
+    }
+    const q = (state.priceQuery || '').trim().toLowerCase();
+    const cols = pl.columns || { code: '编号', name: '品名', spec: '规格', prices: [] };
+    const filtered = q
+      ? pl.rows.filter(r => `${r.code || ''} ${r.name || ''} ${r.spec || ''}`.toLowerCase().includes(q))
+      : pl.rows;
+    const rows = filtered.slice(0, 200).map(r => `<tr>
+      <td>${esc(r.code || '')}</td>
+      <td><strong>${esc(r.name || '')}</strong></td>
+      <td>${esc(r.spec || '')}</td>
+      ${(cols.prices || []).map((_, i) => `<td>${esc(r.prices?.[i] ?? '')}</td>`).join('')}
+    </tr>`).join('');
+    return `<div class="v2-page-pad">
+      <div class="v2-page-head">
+        <div><h2>团队公共价格表（${filtered.length}/${pl.rows.length}）</h2><p>币种：${esc(pl.currency || '默认')} · 文件：${esc(pl.file || '共享价格表')}</p></div>
+        <input type="search" id="v2-price-search" class="v2-price-search" placeholder="搜品名 / 编号 / 规格…" value="${esc(state.priceQuery)}">
+      </div>
+      <div class="v2-table-card"><table class="fid-table"><thead><tr><th>${esc(cols.code || '编号')}</th><th>${esc(cols.name || '品名')}</th><th>${esc(cols.spec || '规格')}</th>${(cols.prices || []).map(p => `<th>${esc(p)}</th>`).join('')}</tr></thead><tbody>${rows || '<tr><td colspan="4" class="v2-empty">无匹配报价</td></tr>'}</tbody></table></div>
+    </div>`;
+  }
+
   function render() {
     const root = $('#v2-agent');
     if (!root || !state.active) return;
@@ -716,18 +871,20 @@
     const navBtn = (id, label, ico, badge = '') => `<button type="button" class="v2-nav-btn${state.tab === id ? ' is-on' : ''}" data-v2="nav" data-id="${esc(id)}">${icon(ico)}<span>${esc(label)}</span>${badge ? `<em class="v2-nav-badge">${esc(badge)}</em>` : ''}</button>`;
 
     let bodyHTML = '';
-    if (state.tab === 'inbox') bodyHTML = renderInboxHTML();
+    if (state.tab === 'dashboard') bodyHTML = renderDashboardHTML();
+    else if (state.tab === 'inbox') bodyHTML = renderInboxHTML();
     else if (state.tab === 'pool') bodyHTML = renderPoolHTML();
     else if (state.tab === 'followups') bodyHTML = renderFollowupsHTML();
     else if (state.tab === 'orders') bodyHTML = renderOrdersHTML();
+    else if (state.tab === 'prices') bodyHTML = renderPricesHTML();
     else bodyHTML = renderNotificationsHTML();
 
     root.innerHTML = `<div class="v2-shell">
       <header class="v2-topbar">
         <div class="v2-topbar-left">
-          <span class="v2-brand-pill">WA Desk <strong>V2 灰度工作台</strong></span>
+          <span class="v2-brand-pill">WA Desk <strong>V2 统一工作台</strong></span>
           <button type="button" class="fid-edition fid-rep-btn" data-v2="editRepName" title="设置对外英文名（AI 改写自动替换人设默认英文名）"><b>英文名</b><span><strong class="${repName ? '' : 'is-empty'}">${esc(repName || '点击设置')}</strong></span></button>
-          <span class="v2-bridge-pill" title="Master 零重启影子桥接状态">${bridge.running ? '🟢 影子桥接在线' : '⚪ 桥接待命'} · 客户 ${state.customersTotal}</span>
+          <span class="v2-bridge-pill" title="实时直连 Webhook + 影子兜底状态">${bridge.totalDirectWebhooks > 0 ? '⚡ 实时直连' : (bridge.running ? '🟢 影子在线' : '⚪ 待命')} · 客户 ${state.customersTotal}</span>
         </div>
         <div class="v2-topbar-right">
           <span class="v2-user-tag">${esc(state.user?.name || state.user?.username)} (${esc(state.user?.role)})</span>
@@ -737,10 +894,12 @@
       </header>
       <div class="v2-main">
         <nav class="v2-sidenav" aria-label="V2 主导航">
+          ${navBtn('dashboard', '工作台首页', 'LayoutDashboard')}
           ${navBtn('inbox', '统一会话', 'MessageSquare', state.customersTotal ? String(state.customersTotal) : '')}
           ${navBtn('pool', '公海抢救池', 'UsersRound', state.pool.total ? String(state.pool.total) : '')}
           ${navBtn('followups', '跟进闭环', 'CalendarCheck2')}
           ${navBtn('orders', '全局订单', 'BarChart3')}
+          ${navBtn('prices', '公共价格表', 'Tags')}
           ${navBtn('notifications', '通知中心', 'Bell', state.unreadNotifs ? String(state.unreadNotifs) : '')}
         </nav>
         <div class="v2-content">${bodyHTML}</div>
@@ -948,6 +1107,43 @@
     sendMessage: () => handleSend(),
     pickFile: () => $('#v2-file-input')?.click(),
     translateMsg: id => handleTranslateMsg(id),
+    transcribeMsg: async id => {
+      const m = (state.detail?.messages || []).find(x => x.id === id);
+      if (!m || state.transcribingIds.has(id)) return;
+      state.transcribingIds.add(id);
+      renderMessagesOnly();
+      try {
+        const res = await api(`/api/v2/media/${encodeURIComponent(id)}/transcribe`, { method: 'POST', body: {}, timeout: 45000 });
+        if (res.status === 200 && res.body?.text) {
+          m.media = { ...(m.media || {}), transcript: res.body.text };
+        } else {
+          toast('语音转文字失败：' + (res.body?.error || res.status));
+        }
+      } finally {
+        state.transcribingIds.delete(id);
+        renderMessagesOnly();
+      }
+    },
+    reactMsg: async id => {
+      const cuid = state.selectedCuid;
+      if (!cuid) return;
+      const emoji = prompt('输入回应表情（如 👍 ❤️ 😂 🙏，留空撤销回应）：', '👍');
+      if (emoji === null) return;
+      const res = await api(`/api/v2/customers/${encodeURIComponent(cuid)}/messages/${encodeURIComponent(id)}/react`, {
+        method: 'POST',
+        body: { emoji: emoji.trim() },
+      });
+      if (res.status === 200) {
+        await loadCustomerDetail(cuid, { silent: true });
+      } else {
+        toast('表情回应失败：' + (res.body?.error || res.status));
+      }
+    },
+    toggleSendGuard: () => {
+      state.sendGuard = !state.sendGuard;
+      try { localStorage.setItem('wa_v2_send_guard', state.sendGuard ? '1' : '0'); } catch {}
+      render();
+    },
     translateDraft: () => handleTranslateDraft(),
     openRewrite: () => handleRewrite(),
     clearRewrite: () => { state.rewriteOptions = []; render(); },
@@ -1229,6 +1425,11 @@
           const inp = $('#v2-search-input');
           if (inp) { inp.focus(); inp.setSelectionRange(inp.value.length, inp.value.length); }
         }, 220);
+      } else if (t.id === 'v2-price-search') {
+        state.priceQuery = t.value;
+        render();
+        const inp = $('#v2-price-search');
+        if (inp) { inp.focus(); inp.setSelectionRange(inp.value.length, inp.value.length); }
       } else if (t.id === 'v2-composer-input') {
         state.composerText = t.value;
         const cuid = state.selectedCuid;
@@ -1242,8 +1443,16 @@
     });
 
     root.addEventListener('keydown', event => {
-      if (event.target?.id === 'v2-composer-input' && event.key === 'Enter' && (event.ctrlKey || event.metaKey)) {
+      if (event.target?.id === 'v2-composer-input' && event.key === 'Enter' && !event.shiftKey && !event.isComposing) {
         event.preventDefault();
+        if (state.composerMode === 'whatsapp' && state.sendGuard) {
+          const toLang = (state.detail?.customer?.language || 'English').toLowerCase();
+          const isChineseTarget = /中文|chinese|zh/.test(toLang);
+          if (!isChineseTarget && /[\u4e00-\u9fff]/.test(state.composerText || '')) {
+            handleTranslateDraft();
+            return;
+          }
+        }
         handleSend();
       }
     });
@@ -1273,7 +1482,7 @@
 
     const cur = window.WA_ROUTER?.current();
     if (cur?.scope === 'v2') {
-      state.tab = ['inbox', 'pool', 'followups', 'orders', 'notifications'].includes(cur.params?.tab) ? cur.params.tab : 'inbox';
+      state.tab = ['dashboard', 'inbox', 'pool', 'followups', 'orders', 'prices', 'notifications'].includes(cur.params?.tab) ? cur.params.tab : 'inbox';
       if (cur.params?.cuid) state.selectedCuid = cur.params.cuid;
     } else {
       state.tab = 'inbox';
@@ -1284,7 +1493,8 @@
     await switchTab(state.tab, { cuid: state.selectedCuid, pushRoute: false });
 
     stopTimers();
-    state.pollTimer = setInterval(() => { pollActiveMessages().catch(() => {}); }, 4000);
+    startEventLoop().catch(() => {});
+    state.pollTimer = setInterval(() => { pollActiveMessages().catch(() => {}); }, 12000);
     state.notifTimer = setInterval(async () => {
       if (!state.active || document.hidden) return;
       await loadNotifications().catch(() => {});

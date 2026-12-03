@@ -48,6 +48,9 @@ const ERROR_STATUS = {
   'no-available-slot-in-pool': 409,
   'no-active-route': 409,
   'cold-outreach-quota-exceeded': 429,
+  'not-audio': 415,
+  'no-speech': 422,
+  'not-configured': 503,
   'too-long': 413,
   'openwa-send-failed': 502,
   'hub-not-configured': 503,
@@ -154,7 +157,26 @@ function createCrmV2Api({
   const dbPath = path.join(dir, 'crm.db');
   const store = openCrmStore(dbPath, { now });
   const router = createCrmRouter(store);
-  const bridge = createCrmBridge({ dir, store, router, pollMs: bridgePollMs, now });
+
+  // Real-time event ring buffer & long-poll waiters (sub-100ms push on direct webhooks, sends, followups, pool changes).
+  let eventSeq = 0;
+  let draining = false;
+  const eventLog = [];
+  const EVENT_RING_MAX = 400;
+  const eventWaiters = new Set();
+  function pushEvent(evt) {
+    const entry = { seq: ++eventSeq, at: store.isoNow(), ...evt };
+    eventLog.push(entry);
+    if (eventLog.length > EVENT_RING_MAX) eventLog.splice(0, eventLog.length - EVENT_RING_MAX);
+    for (const wake of [...eventWaiters]) wake();
+    return entry;
+  }
+  function drain() {
+    draining = true;
+    for (const wake of [...eventWaiters]) wake();
+  }
+
+  const bridge = createCrmBridge({ dir, store, router, pollMs: bridgePollMs, onEvent: pushEvent, now });
   if (enableBridge) bridge.start();
 
   function requireSignedIn(req) {
@@ -540,10 +562,25 @@ function createCrmV2Api({
         try { parsed = JSON.parse(raw); } catch { throw Object.assign(new Error('invalid-request'), { code: 'invalid-request' }); }
         if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw Object.assign(new Error('invalid-request'), { code: 'invalid-request' });
         const outcome = processHubEvent(parsed);
+        if (outcome?.cuid) pushEvent({ kind: 'hub.event', cuid: outcome.cuid });
         return sendJson(res, 200, outcome);
       } catch (err) {
         const status = ERROR_STATUS[err.code] || 500;
         return sendJson(res, status, { error: err.code || 'internal', ...(err.code === 'hub-not-configured' ? { placeholder: true } : {}) });
+      }
+    }
+
+    // Internal Docker-network direct OpenWA -> Master webhook (no cookie auth; HMAC-SHA256 verified against openwa-<slot>.env; blocked at external Nginx!).
+    const directHookMatch = /^\/api\/v2\/wa\/hook\/([a-z0-9][a-z0-9_-]{0,39})$/.exec(pathname);
+    if (directHookMatch) {
+      if (req.method !== 'POST') return sendJson(res, 405, { error: 'method-not-allowed' });
+      try {
+        const rawBuf = await readRawBuffer(req, MAX_BODY);
+        const out = bridge.handleDirectWebhook(directHookMatch[1], rawBuf, req.headers['x-openwa-signature']);
+        return sendJson(res, 200, out);
+      } catch (err) {
+        const status = ERROR_STATUS[err.code] || 500;
+        return sendJson(res, status, { error: err.code || 'internal' });
       }
     }
 
@@ -639,6 +676,46 @@ function createCrmV2Api({
           bridge: bridge.status(),
           metrics: store.summaryMetrics(),
         });
+      }
+
+      if (req.method === 'GET' && sub === '/dashboard') {
+        const user = requireBusiness(req);
+        return sendJson(res, 200, {
+          summary: store.getDashboardSummary(user),
+          slots: router.listSlots({ includeDead: false }),
+          bridge: bridge.status(),
+          integrations: integrationPlaceholders(),
+        });
+      }
+
+      if (req.method === 'GET' && sub === '/events') {
+        const user = requireBusiness(req);
+        const after = Math.max(0, Math.floor(Number(url.searchParams.get('after')) || 0));
+        const wait = Math.max(0, Math.min(25, Math.floor(Number(url.searchParams.get('wait')) || 0)));
+        const visibleEvents = () => {
+          const slice = eventLog.filter(e => e.seq > after);
+          if (!slice.length) return null;
+          const allowed = slice.filter(e => !e.cuid || router.canUserAccessCustomer(user, e.cuid, 'view'));
+          return { events: allowed, last: slice[slice.length - 1].seq };
+        };
+        let found = visibleEvents();
+        if (!found && wait > 0 && !draining) {
+          await new Promise(resolve => {
+            const release = () => {
+              clearTimeout(t);
+              eventWaiters.delete(release);
+              req.off('close', release);
+              resolve();
+            };
+            const t = setTimeout(release, wait * 1000);
+            eventWaiters.add(release);
+            req.on('close', release);
+          });
+          requireBusiness(req);
+          if (draining) return sendJson(res, 200, { events: [], last: eventSeq });
+          found = visibleEvents();
+        }
+        return sendJson(res, 200, found || { events: [], last: Math.max(after, eventSeq) });
       }
 
       if (req.method === 'GET' && sub === '/slots') {
@@ -851,6 +928,18 @@ function createCrmV2Api({
         }
       }
 
+      const msgReactMatch = /^\/customers\/(cuid_[a-z0-9_]{8,48})\/messages\/([a-z0-9_]{6,80})\/react$/i.exec(sub);
+      if (req.method === 'POST' && msgReactMatch) {
+        const [, cuid, msgId] = msgReactMatch;
+        const user = requireBusiness(req);
+        if (!router.canUserAccessCustomer(user, cuid, 'message')) throw Object.assign(new Error('forbidden'), { code: 'forbidden' });
+        const msg = store.getMessageById(msgId);
+        if (!msg || msg.cuid !== cuid) throw Object.assign(new Error('not-found'), { code: 'not-found' });
+        const body = await readJsonBody(req);
+        const out = await bridge.reactWhatsAppMessage({ cuid, message: msg, emoji: body.emoji || '', actorUserId: user.username });
+        return sendJson(res, 200, out);
+      }
+
       const custMessagesFile = /^\/customers\/(cuid_[a-z0-9_]{8,48})\/messages\/file$/i.exec(sub);
       if (req.method === 'POST' && custMessagesFile) {
         const cuid = custMessagesFile[1];
@@ -1020,6 +1109,16 @@ function createCrmV2Api({
         return sendJson(res, 200, { message: updated });
       }
 
+      const mediaTranscribeMatch = /^\/media\/([a-z0-9_]{6,80})\/transcribe$/i.exec(sub);
+      if (req.method === 'POST' && mediaTranscribeMatch) {
+        const user = requireBusiness(req);
+        const msg = store.getMessageById(mediaTranscribeMatch[1]);
+        if (!msg) throw Object.assign(new Error('not-found'), { code: 'not-found' });
+        if (!router.canUserAccessCustomer(user, msg.cuid, 'view')) throw Object.assign(new Error('forbidden'), { code: 'forbidden' });
+        const out = await bridge.transcribeMessageAudio({ message: msg });
+        return sendJson(res, 200, out);
+      }
+
       const mediaMatch = /^\/media\/([a-z0-9_]{6,80})$/i.exec(sub);
       if (req.method === 'GET' && mediaMatch) {
         const user = requireBusiness(req);
@@ -1118,6 +1217,14 @@ function createCrmV2Api({
         return sendJson(res, 200, { ok: true, report });
       }
 
+      if (req.method === 'POST' && sub === '/migration/sync') {
+        const mgr = requireManager(req);
+        if (mgr.role !== 'admin') throw Object.assign(new Error('forbidden'), { code: 'forbidden' });
+        const report = migrateV1ToV2({ sourceDir: dir, targetDbPath: dbPath, dryRun: false, now });
+        pushEvent({ kind: 'migration.sync' });
+        return sendJson(res, 200, { ok: true, report });
+      }
+
       return sendJson(res, 404, { error: 'not-found' });
     } catch (err) {
       const code = err?.code || 'internal';
@@ -1138,7 +1245,9 @@ function createCrmV2Api({
     store,
     router,
     bridge,
-    close: () => { bridge.stop(); store.close(); },
+    pushEvent,
+    drain,
+    close: () => { drain(); bridge.stop(); store.close(); },
   };
 }
 

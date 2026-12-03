@@ -1267,6 +1267,114 @@ function openCrmStore(file, { now = () => Date.now() } = {}) {
     return hydrateMessage(db.prepare('SELECT * FROM channel_messages WHERE id = ?').get(id));
   }
 
+  function updateMessageTranscript(msgId, transcript) {
+    const id = cleanStr(msgId, 80);
+    const cur = db.prepare('SELECT * FROM channel_messages WHERE id = ?').get(id);
+    if (!cur) throw problem('not-found');
+    const media = safeJsonParse(cur.media_json, {});
+    media.transcript = cleanStr(transcript, 8000);
+    db.prepare('UPDATE channel_messages SET media_json = ? WHERE id = ?').run(JSON.stringify(media), id);
+    return hydrateMessage(db.prepare('SELECT * FROM channel_messages WHERE id = ?').get(id));
+  }
+
+  const RECEIPT_RANK = { failed: 0, pending: 1, sent: 2, server: 2, delivered: 3, device: 3, read: 4, played: 5 };
+  function updateMessageStatusByExternalId(slotId, externalMsgId, rawStatus) {
+    const sid = cleanStr(slotId, 60);
+    const ext = cleanStr(externalMsgId, 160);
+    const st = cleanStr(rawStatus, 32).toLowerCase();
+    if (!sid || !ext || !Object.hasOwn(RECEIPT_RANK, st)) return null;
+    const norm = st === 'server' ? 'sent' : st === 'device' ? 'delivered' : st;
+    const cur = db.prepare("SELECT * FROM channel_messages WHERE channel = 'whatsapp' AND slot_id = ? AND external_msg_id = ?").get(sid, ext);
+    if (!cur) return null;
+    const curRank = RECEIPT_RANK[String(cur.status || '').toLowerCase()] ?? 1;
+    const nextRank = RECEIPT_RANK[norm] ?? 1;
+    if (norm !== 'failed' && nextRank <= curRank) return hydrateMessage(cur);
+    db.prepare('UPDATE channel_messages SET status = ? WHERE id = ?').run(norm, cur.id);
+    return hydrateMessage(db.prepare('SELECT * FROM channel_messages WHERE id = ?').get(cur.id));
+  }
+
+  function updateMessageReactionByExternalId(slotId, externalMsgId, { emoji = '', sender = '', fromMe = false } = {}) {
+    const sid = cleanStr(slotId, 60);
+    const ext = cleanStr(externalMsgId, 160);
+    if (!sid || !ext) return null;
+    const cur = db.prepare("SELECT * FROM channel_messages WHERE channel = 'whatsapp' AND slot_id = ? AND external_msg_id = ?").get(sid, ext);
+    if (!cur) return null;
+    const media = safeJsonParse(cur.media_json, {});
+    const map = media.reactions && typeof media.reactions === 'object' && !Array.isArray(media.reactions) ? { ...media.reactions } : {};
+    const actorKey = fromMe ? 'me' : (cleanStr(sender, 80) || 'peer');
+    const cleanEmoji = cleanStr(emoji, 16);
+    if (cleanEmoji) map[actorKey] = cleanEmoji;
+    else delete map[actorKey];
+    media.reactions = map;
+    db.prepare('UPDATE channel_messages SET media_json = ? WHERE id = ?').run(JSON.stringify(media), cur.id);
+    return hydrateMessage(db.prepare('SELECT * FROM channel_messages WHERE id = ?').get(cur.id));
+  }
+
+  function updateMessageEditOrRevoke(slotId, externalMsgId, { bodyText, revoked = false } = {}) {
+    const sid = cleanStr(slotId, 60);
+    const ext = cleanStr(externalMsgId, 160);
+    if (!sid || !ext) return null;
+    const cur = db.prepare("SELECT * FROM channel_messages WHERE channel = 'whatsapp' AND slot_id = ? AND external_msg_id = ?").get(sid, ext);
+    if (!cur) return null;
+    const media = safeJsonParse(cur.media_json, {});
+    if (revoked) {
+      media.revoked = true;
+      db.prepare('UPDATE channel_messages SET body_text = ?, media_json = ? WHERE id = ?').run('[此消息已撤回]', JSON.stringify(media), cur.id);
+    } else if (typeof bodyText === 'string' && bodyText.trim()) {
+      media.edited = true;
+      db.prepare('UPDATE channel_messages SET body_text = ?, media_json = ? WHERE id = ?').run(cleanStr(bodyText, 8000), JSON.stringify(media), cur.id);
+    }
+    return hydrateMessage(db.prepare('SELECT * FROM channel_messages WHERE id = ?').get(cur.id));
+  }
+
+  function getDashboardSummary(user) {
+    const isMgr = user && (user.role === 'admin' || user.role === 'supervisor');
+    const uid = cleanStr(user?.username || '', 80);
+    const since24h = new Date(now() - 24 * 3600 * 1000).toISOString();
+    const todayPrefix = isoNow().slice(0, 10);
+
+    const custWhere = isMgr
+      ? ''
+      : 'WHERE (c.owner_user_id = ? OR EXISTS (SELECT 1 FROM customer_permissions cp WHERE cp.cuid = c.cuid AND cp.user_id = ? AND cp.can_view = 1))';
+    const custBind = isMgr ? [] : [uid, uid];
+    const cStats = db.prepare(`SELECT
+      COUNT(*) AS total,
+      SUM(CASE WHEN c.tier IN ('S', 'A') THEN 1 ELSE 0 END) AS key_accounts,
+      SUM(CASE WHEN c.last_activity_at >= ? THEN 1 ELSE 0 END) AS active_24h
+      FROM customers c ${custWhere}`).get(since24h, ...custBind);
+
+    const unreadRow = db.prepare('SELECT COALESCE(SUM(unread_count), 0) AS u FROM user_customer_prefs WHERE user_id = ?').get(uid);
+    const fuWhere = isMgr ? "WHERE f.status = 'open'" : "WHERE f.status = 'open' AND (c.owner_user_id = ? OR f.owner_user_id = ?)";
+    const fuBind = isMgr ? [] : [uid, uid];
+    const fuRows = db.prepare(`SELECT f.due_at FROM followups f JOIN customers c ON c.cuid = f.cuid ${fuWhere}`).all(...fuBind);
+    const nowIso = isoNow();
+    let overdueFollowups = 0;
+    let todayFollowups = 0;
+    for (const r of fuRows) {
+      const d = String(r.due_at || '');
+      if (!d) continue;
+      if (d.slice(0, 10) === todayPrefix) todayFollowups += 1;
+      else if (d < nowIso) overdueFollowups += 1;
+    }
+
+    const msgToday = db.prepare("SELECT COUNT(*) AS cnt FROM channel_messages WHERE sent_at >= ?").get(todayPrefix + 'T00:00:00.000Z');
+    const metrics = summaryMetrics();
+    return {
+      myCustomers: Number(cStats?.total) || 0,
+      keyAccounts: Number(cStats?.key_accounts) || 0,
+      active24h: Number(cStats?.active_24h) || 0,
+      unreadMessages: Number(unreadRow?.u) || 0,
+      openFollowups: fuRows.length,
+      overdueFollowups,
+      todayFollowups,
+      messagesToday: Number(msgToday?.cnt) || 0,
+      poolTotal: (metrics.customers.publicPool || 0) + (metrics.customers.rescuePool || 0),
+      urgentPool: metrics.customers.urgentPool || 0,
+      slots: metrics.slots,
+      orders: metrics.orders,
+    };
+  }
+
   function listMessages(cuid, { channel = '', after = '', limit = 200 } = {}) {
     const lim = Math.max(1, Math.min(1000, Math.floor(Number(limit) || 200)));
     const afterTs = cleanStr(after, 40);
@@ -1500,6 +1608,11 @@ function openCrmStore(file, { now = () => Date.now() } = {}) {
     appendMessage,
     getMessageById,
     updateMessageTranslation,
+    updateMessageTranscript,
+    updateMessageStatusByExternalId,
+    updateMessageReactionByExternalId,
+    updateMessageEditOrRevoke,
+    getDashboardSummary,
     listMessages,
     upsertActivity,
     listActivities,

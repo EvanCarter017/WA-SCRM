@@ -168,7 +168,7 @@ test('a new sub-site: its OpenWA with a key of the platform\'s choice, a restric
   assert.match(masterKey, /^[A-Za-z0-9_-]{48}$/);
   assert.deepEqual(own, {
     Image: 'openwa:test@sha256:abc',
-    Env: ['NODE_ENV=production', 'TZ=UTC', 'HOME=/tmp', 'XDG_CONFIG_HOME=/tmp/.config', 'XDG_CACHE_HOME=/tmp/.cache', 'PORT=2785', 'ENGINE_TYPE=whatsapp-web.js', 'AUTO_START_SESSIONS=true', 'SSRF_ALLOWED_HOSTS=wa-scrm-site-t1', 'WEBHOOK_MEDIA_INLINE_MAX_BYTES=0', 'RESOLVE_LID_TO_PHONE=true', 'API_MASTER_KEY=' + masterKey],
+    Env: ['NODE_ENV=production', 'TZ=UTC', 'HOME=/tmp', 'XDG_CONFIG_HOME=/tmp/.config', 'XDG_CACHE_HOME=/tmp/.cache', 'PORT=2785', 'ENGINE_TYPE=whatsapp-web.js', 'AUTO_START_SESSIONS=true', 'SSRF_ALLOWED_HOSTS=wa-scrm-site-t1,wa-scrm-master', 'WEBHOOK_MEDIA_INLINE_MAX_BYTES=0', 'RESOLVE_LID_TO_PHONE=true', 'API_MASTER_KEY=' + masterKey],
     Labels: { 'wa-scrm.site': 't1', 'wa-scrm.part': 'openwa' },
     HostConfig: {
       NetworkMode: 'wa-scrm', RestartPolicy: { Name: 'unless-stopped' }, Memory: 1536 * 1048576, PidsLimit: 2048, ReadonlyRootfs: true,

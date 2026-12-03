@@ -979,3 +979,164 @@ test('V2 Step 3 HTTP API: canary flags, workspace repName/defs, followups CRUD, 
     cleanup(dir);
   }
 });
+
+test('V2 direct OpenWA webhook, realtime long-poll /api/v2/events, ack/reaction/edit/revoke, STT transcript caching, and dashboard', async () => {
+  const dir = tmpDir('wa-scrm-realtime-');
+  const site = siteApi.create({ dir, siteId: 'master' });
+  const v2 = createCrmV2Api({ dir, site, enableBridge: false });
+
+  await site.auth.createUser({ username: 'admin', name: 'Admin', role: 'admin', password: 'Password123!', mustChange: false });
+  await site.auth.createUser({ username: 'alice', name: 'Alice', role: 'agent', site: 'alice', password: 'Password123!', mustChange: false });
+  await site.auth.createUser({ username: 'bob', name: 'Bob', role: 'agent', site: 'bob', password: 'Password123!', mustChange: false });
+
+  const adminToken = (await site.auth.signIn('admin', 'Password123!')).token;
+  const aliceToken = (await site.auth.signIn('alice', 'Password123!')).token;
+  const bobToken = (await site.auth.signIn('bob', 'Password123!')).token;
+
+  v2.router.registerSlot({ slotId: 'alice', poolTag: 'default', lifecycleStage: 'active', connectionState: 'online' });
+  const hookSecret = 'a'.repeat(64);
+  fs.writeFileSync(path.join(dir, 'openwa-alice.env'), `OPENWA_BASE_URL=http://wa-scrm-openwa-alice:2785\nOPENWA_API_KEY=k1\nOPENWA_HOOK_SECRET=${hookSecret}\n`);
+  const { cuid } = v2.store.upsertCustomer({ name: 'Diana', phone: '+14155553344', ownerUserId: 'alice', tier: 'A' });
+  v2.router.lockRoute({ cuid, slotId: 'alice', phoneE164: '+14155553344', targetJid: '14155553344@c.us' });
+
+  const server = http.createServer((req, res) => {
+    const pathname = new URL(req.url, 'http://localhost').pathname;
+    v2.handle(req, res, pathname);
+  });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  const url = `http://127.0.0.1:${server.address().port}`;
+  const COOKIE = siteApi.COOKIE;
+
+  const postHook = async (slotId, payload, secret = hookSecret) => {
+    const raw = JSON.stringify(payload);
+    const sig = 'sha256=' + crypto.createHmac('sha256', secret).update(raw).digest('hex');
+    const res = await fetch(`${url}/api/v2/wa/hook/${slotId}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-OpenWA-Signature': sig },
+      body: raw,
+    });
+    return { status: res.status, body: await res.json().catch(() => ({})) };
+  };
+
+  try {
+    // 1) Invalid signature MUST fail 401
+    const bad = await postHook('alice', { event: 'message.received', sessionId: 's1', idempotencyKey: 'k0', data: {} }, 'b'.repeat(64));
+    assert.equal(bad.status, 401);
+
+    // 2) Start real-time long-poll waiter on Alice BEFORE direct webhook fires -> must wake instantaneously!
+    const waitPromise = fetch(`${url}/api/v2/events?after=0&wait=5`, {
+      headers: { Cookie: `${COOKIE}=${aliceToken}` },
+    }).then(r => r.json());
+    await new Promise(r => setTimeout(r, 30));
+
+    const hookIn = await postHook('alice', {
+      event: 'message.received',
+      sessionId: 's1',
+      idempotencyKey: 'evt_in_1',
+      timestamp: '2026-12-04T02:00:00Z',
+      data: {
+        id: 'wamid_rt_1',
+        chatId: '14155553344@c.us',
+        from: '14155553344@c.us',
+        senderPhone: '14155553344',
+        kind: 'individual',
+        body: 'Hello realtime!',
+        fromMe: false,
+        isGroup: false,
+      },
+    });
+    assert.equal(hookIn.status, 200);
+    assert.equal(hookIn.body.mirrored, true);
+
+    const woken = await waitPromise;
+    assert.ok(woken.events.some(e => e.kind === 'message.in' && e.cuid === cuid));
+
+    // Bob MUST NOT see Alice's customer event via /api/v2/events ACL!
+    const bobEvts = await fetch(`${url}/api/v2/events?after=0&wait=0`, { headers: { Cookie: `${COOKIE}=${bobToken}` } }).then(r => r.json());
+    assert.equal(bobEvts.events.filter(e => e.cuid === cuid).length, 0);
+
+    // Duplicate idempotencyKey is safely ignored
+    const dupHook = await postHook('alice', {
+      event: 'message.received',
+      sessionId: 's1',
+      idempotencyKey: 'evt_in_1',
+      data: { id: 'wamid_rt_1', chatId: '14155553344@c.us', body: 'Hello realtime!' },
+    });
+    assert.equal(dupHook.body.duplicate, true);
+
+    // 3) Ack monotonic progression (sent -> delivered -> read, never regresses to sent!), reaction, edit, revoke
+    const outMsg = v2.store.appendMessage({
+      cuid,
+      channel: 'whatsapp',
+      slotId: 'alice',
+      externalMsgId: 'wamid_out_ack',
+      direction: 'out',
+      bodyText: 'Shipped today',
+      status: 'sent',
+    }).message;
+    await postHook('alice', { event: 'message.ack', sessionId: 's1', idempotencyKey: 'ack1', data: { messageId: 'wamid_out_ack', status: 'read' } });
+    await postHook('alice', { event: 'message.ack', sessionId: 's1', idempotencyKey: 'ack2', data: { messageId: 'wamid_out_ack', status: 'delivered' } });
+    assert.equal(v2.store.getMessageById(outMsg.id).status, 'read'); // Never regresses!
+
+    await postHook('alice', { event: 'message.reaction', sessionId: 's1', idempotencyKey: 'react1', data: { messageId: 'wamid_out_ack', emoji: '❤️', sender: '14155553344@c.us', fromMe: false } });
+    assert.equal(v2.store.getMessageById(outMsg.id).media.reactions['14155553344@c.us'], '❤️');
+
+    await postHook('alice', { event: 'message.edited', sessionId: 's1', idempotencyKey: 'edit1', data: { messageId: 'wamid_out_ack', newBody: 'Shipped via DHL' } });
+    assert.equal(v2.store.getMessageById(outMsg.id).bodyText, 'Shipped via DHL');
+    assert.equal(v2.store.getMessageById(outMsg.id).media.edited, true);
+
+    await postHook('alice', { event: 'message.revoked', sessionId: 's1', idempotencyKey: 'rev1', data: { messageId: 'wamid_out_ack' } });
+    assert.equal(v2.store.getMessageById(outMsg.id).bodyText, '[此消息已撤回]');
+    assert.equal(v2.store.getMessageById(outMsg.id).media.revoked, true);
+
+    // 4) STT transcript caching via bridge.transcribeMessageAudio (mocked transcriber)
+    const oggBytes = Buffer.concat([Buffer.from('OggS', 'latin1'), Buffer.alloc(32, 1)]);
+    const audioMsg = v2.store.appendMessage({
+      cuid,
+      channel: 'whatsapp',
+      slotId: 'alice',
+      externalMsgId: 'wamid_voice_1',
+      direction: 'in',
+      bodyText: '[语音]',
+      media: { waAccount: 'acc_a', waChat: '14155553344@c.us', waMsgId: 'wamid_voice_1', mime: 'audio/ogg', mediaType: 'ptt', hasMedia: true },
+    }).message;
+    const cacheDir = path.join(dir, 'wa-media-alice');
+    fs.mkdirSync(cacheDir, { recursive: true });
+    const aKey = crypto.createHash('sha256').update('acc_a\n14155553344@c.us\nwamid_voice_1').digest('hex');
+    fs.writeFileSync(path.join(cacheDir, aKey + '.bin'), oggBytes);
+    fs.writeFileSync(path.join(cacheDir, aKey + '.json'), JSON.stringify({ mime: 'audio/ogg', name: 'voice.ogg' }));
+
+    let sttCalls = 0;
+    const sttBridge = createCrmBridge({
+      dir,
+      store: v2.store,
+      router: v2.router,
+      pollMs: 0,
+      transcribeImpl: async () => { sttCalls += 1; return 'Please send invoice'; },
+    });
+    const t1 = await sttBridge.transcribeMessageAudio({ message: v2.store.getMessageById(audioMsg.id) });
+    assert.equal(t1.text, 'Please send invoice');
+    assert.equal(t1.cached, false);
+    const t2 = await sttBridge.transcribeMessageAudio({ message: v2.store.getMessageById(audioMsg.id) });
+    assert.equal(t2.text, 'Please send invoice');
+    assert.equal(t2.cached, true);
+    assert.equal(sttCalls, 1);
+
+    // 5) Dashboard summary returns accurate counts
+    const dash = await fetch(`${url}/api/v2/dashboard`, { headers: { Cookie: `${COOKIE}=${aliceToken}` } }).then(r => r.json());
+    assert.equal(dash.summary.myCustomers, 1);
+    assert.equal(dash.summary.keyAccounts, 1);
+    assert.equal(dash.summary.unreadMessages, 1);
+
+    // 6) Admin-only live migration sync works (agent gets 403)
+    const syncForbidden = await fetch(`${url}/api/v2/migration/sync`, { method: 'POST', headers: { Cookie: `${COOKIE}=${aliceToken}`, 'Content-Type': 'application/json' }, body: '{}' });
+    assert.equal(syncForbidden.status, 403);
+    const syncOk = await fetch(`${url}/api/v2/migration/sync`, { method: 'POST', headers: { Cookie: `${COOKIE}=${adminToken}`, 'Content-Type': 'application/json' }, body: '{}' });
+    assert.equal(syncOk.status, 200);
+  } finally {
+    await new Promise(r => server.close(r));
+    v2.close();
+    site.close();
+    cleanup(dir);
+  }
+});

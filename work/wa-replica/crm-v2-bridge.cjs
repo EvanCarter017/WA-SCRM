@@ -13,6 +13,13 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { DatabaseSync } = require('node:sqlite');
 const { cleanStr, normalizePhone, normalizeJid, problem } = require('./crm-v2-store.cjs');
+const aiRelay = require('./ai-relay.cjs');
+
+const OPENWA_HOOK_EVENTS = [
+  'message.received', 'message.sent', 'message.ack', 'message.revoked',
+  'message.edited', 'message.reaction', 'session.status', 'session.authenticated',
+  'session.disconnected', 'session.restriction',
+];
 
 const DEFAULT_POLL_MS = 8000;
 const LIVE_STATUS_CACHE_MS = 25000;
@@ -76,8 +83,16 @@ function readOpenwaEnv(dir, slotId) {
   const get = key => ((raw.match(new RegExp(`^${key}=(.+)$`, 'm')) || [])[1] || '').trim();
   const baseUrl = get('OPENWA_BASE_URL').replace(/\/+$/, '');
   const apiKey = get('OPENWA_API_KEY');
+  const hookSecret = get('OPENWA_HOOK_SECRET');
   if (!baseUrl || !apiKey) return null;
-  return { baseUrl, apiKey };
+  return { baseUrl, apiKey, hookSecret };
+}
+
+function verifyOpenwaHookSignature(rawBuf, sigHeader, secret) {
+  if (typeof sigHeader !== 'string' || !secret || secret.length < 16) return false;
+  const expected = Buffer.from('sha256=' + crypto.createHmac('sha256', secret).update(rawBuf).digest('hex'));
+  const given = Buffer.from(sigHeader);
+  return given.length === expected.length && crypto.timingSafeEqual(given, expected);
 }
 
 function waDbPathFor(dir, slotId) {
@@ -161,6 +176,8 @@ function createCrmBridge({
   router,
   pollMs = DEFAULT_POLL_MS,
   fetchImpl = globalThis.fetch,
+  transcribeImpl = aiRelay.transcribeAudio,
+  onEvent = null,
   now = () => Date.now(),
 }) {
   let timer = null;
@@ -170,6 +187,13 @@ function createCrmBridge({
   let lastTickAt = null;
   let totalEventsProcessed = 0;
   let totalMessagesMirrored = 0;
+  let totalDirectWebhooks = 0;
+
+  const emitEvent = evt => {
+    if (typeof onEvent === 'function') {
+      try { onEvent(evt); } catch {}
+    }
+  };
 
   const liveSessionCache = new Map(); // slotId -> { at, sessions, online, phoneE164 }
   const v2MediaDir = path.join(dir, 'wa-media-v2');
@@ -347,48 +371,15 @@ function createCrmBridge({
 
       for (const row of rows) {
         lastSeq = Number(row.seq) || lastSeq;
-        if (row.name !== 'message.received' && row.name !== 'message.sent') continue;
-        const msg = parseWaMessageEvent(row.name, row.body, row.at, row.account);
-        if (!msg) continue;
-
-        if (!msg.fromMe) {
-          const res = router.ingestInboundWhatsApp({
-            slotId,
-            phone: msg.phone,
-            jid: msg.remoteJid,
-            lid: msg.lid,
-            senderName: msg.senderName,
-            externalMsgId: msg.extId,
-            bodyText: msg.bodyText,
-            media: msg.media,
-            sentAt: msg.sentAt,
-          });
-          if (!res.duplicate) mirrored += 1;
-        } else {
-          // Outbound message sent via V1 sub-site or phone: attach cleanly to matching cuid
-          let cuid = null;
-          if (msg.remoteJid) {
-            const alias = store.db.prepare('SELECT cuid FROM wa_jid_aliases WHERE slot_id = ? AND jid = ?').get(slotId, msg.remoteJid);
-            if (alias) cuid = alias.cuid;
-          }
-          if (!cuid && msg.phone) cuid = store.findCuidByIdentity('phone', msg.phone);
-          if (!cuid && msg.lid) cuid = store.findCuidByIdentity('wa_lid', msg.lid);
-          if (cuid) {
-            const app = store.appendMessage({
-              cuid,
-              channel: 'whatsapp',
-              slotId,
-              externalMsgId: msg.extId,
-              direction: 'out',
-              senderUserId: slot.meta?.ownerUsername || slotId,
-              bodyText: msg.bodyText,
-              media: msg.media,
-              status: 'sent',
-              sentAt: msg.sentAt,
-            });
-            if (!app.duplicate) mirrored += 1;
-          }
-        }
+        const applied = applyWaEventPayload({
+          slotId,
+          eventName: row.name,
+          rawBody: row.body,
+          atIso: row.at,
+          waAccount: row.account,
+          allowSessionState: !freshLive || now() - freshLive.at > LIVE_STATUS_CACHE_MS * 3,
+        });
+        if (applied?.mirrored) mirrored += 1;
       }
 
       store.setBridgeCursor(slotId, { lastEventSeq: lastSeq });
@@ -722,6 +713,244 @@ function createCrmBridge({
     }
   }
 
+  function resolveAccountIdBySession(slotId, sessionId) {
+    const sid = cleanStr(sessionId, 80);
+    if (!sid) return '';
+    const dbFile = waDbPathFor(dir, slotId);
+    if (!dbFile) return '';
+    let wdb = null;
+    try {
+      wdb = new DatabaseSync(dbFile, { readOnly: true });
+      wdb.exec('PRAGMA busy_timeout = 2000');
+      const r = wdb.prepare('SELECT id FROM account WHERE session = ?').get(sid);
+      return r?.id || '';
+    } catch {
+      return '';
+    } finally {
+      try { wdb?.close(); } catch {}
+    }
+  }
+
+  function applyWaEventPayload({ slotId, eventName, rawBody, atIso, waAccount = '', allowSessionState = true }) {
+    const slot = router.getSlot(slotId);
+    if (!slot) return { mirrored: false };
+
+    if (eventName === 'message.ack') {
+      let b;
+      try { b = typeof rawBody === 'string' ? JSON.parse(rawBody || '{}') : rawBody; } catch { return { mirrored: false }; }
+      const extId = cleanStr(b?.messageId || b?.id || '', 160);
+      const st = cleanStr(b?.status || '', 32);
+      const updated = extId && st ? store.updateMessageStatusByExternalId(slotId, extId, st) : null;
+      if (updated) emitEvent({ kind: 'message.ack', slotId, cuid: updated.cuid, msgId: updated.id, status: updated.status });
+      return { mirrored: false, updated: Boolean(updated) };
+    }
+    if (eventName === 'message.reaction') {
+      let b;
+      try { b = typeof rawBody === 'string' ? JSON.parse(rawBody || '{}') : rawBody; } catch { return { mirrored: false }; }
+      const extId = cleanStr(b?.messageId || b?.targetMessageId || b?.id || '', 160);
+      const updated = extId ? store.updateMessageReactionByExternalId(slotId, extId, {
+        emoji: b?.emoji ?? b?.reaction ?? '',
+        sender: b?.senderId || b?.sender || '',
+        fromMe: Boolean(b?.fromMe),
+      }) : null;
+      if (updated) emitEvent({ kind: 'message.reaction', slotId, cuid: updated.cuid, msgId: updated.id });
+      return { mirrored: false, updated: Boolean(updated) };
+    }
+    if (eventName === 'message.edited' || eventName === 'message.revoked') {
+      let b;
+      try { b = typeof rawBody === 'string' ? JSON.parse(rawBody || '{}') : rawBody; } catch { return { mirrored: false }; }
+      const extId = cleanStr(b?.messageId || b?.id || '', 160);
+      const updated = extId ? store.updateMessageEditOrRevoke(slotId, extId, {
+        bodyText: b?.newBody || b?.body || b?.text || '',
+        revoked: eventName === 'message.revoked',
+      }) : null;
+      if (updated) emitEvent({ kind: eventName, slotId, cuid: updated.cuid, msgId: updated.id });
+      return { mirrored: false, updated: Boolean(updated) };
+    }
+    if (eventName === 'session.status' || eventName === 'session.authenticated' || eventName === 'session.disconnected') {
+      if (allowSessionState && slot.lifecycleStage !== 'dead') {
+        let b = {};
+        try { b = typeof rawBody === 'string' ? JSON.parse(rawBody || '{}') : (rawBody || {}); } catch {}
+        const nextConn = eventName === 'session.authenticated'
+          ? 'online'
+          : eventName === 'session.disconnected'
+            ? 'offline'
+            : (isOnlineStatus(b?.status) ? 'online' : (['disconnected', 'stopped', 'failed'].includes(String(b?.status || '').toLowerCase()) ? 'offline' : slot.connectionState));
+        if (nextConn !== slot.connectionState) {
+          router.reportSlotConnectionState(slotId, nextConn, { detail: `hook_${eventName}` });
+          emitEvent({ kind: 'slot.status', slotId, connectionState: nextConn });
+        }
+      }
+      return { mirrored: false };
+    }
+
+    if (eventName !== 'message.received' && eventName !== 'message.sent') return { mirrored: false };
+    const bodyStr = typeof rawBody === 'string' ? rawBody : JSON.stringify(rawBody || {});
+    const msg = parseWaMessageEvent(eventName, bodyStr, atIso, waAccount);
+    if (!msg) return { mirrored: false };
+
+    if (!msg.fromMe) {
+      const res = router.ingestInboundWhatsApp({
+        slotId,
+        phone: msg.phone,
+        jid: msg.remoteJid,
+        lid: msg.lid,
+        senderName: msg.senderName,
+        externalMsgId: msg.extId,
+        bodyText: msg.bodyText,
+        media: msg.media,
+        sentAt: msg.sentAt,
+      });
+      if (!res.duplicate) {
+        emitEvent({ kind: 'message.in', slotId, cuid: res.cuid, msgId: res.message?.id || '' });
+        return { mirrored: true, cuid: res.cuid };
+      }
+      return { mirrored: false, duplicate: true, cuid: res.cuid };
+    }
+
+    // Outbound message sent via phone or V1 sub-site
+    let cuid = null;
+    if (msg.remoteJid) {
+      const alias = store.db.prepare('SELECT cuid FROM wa_jid_aliases WHERE slot_id = ? AND jid = ?').get(slotId, msg.remoteJid);
+      if (alias) cuid = alias.cuid;
+    }
+    if (!cuid && msg.phone) cuid = store.findCuidByIdentity('phone', msg.phone);
+    if (!cuid && msg.lid) cuid = store.findCuidByIdentity('wa_lid', msg.lid);
+    if (cuid) {
+      const app = store.appendMessage({
+        cuid,
+        channel: 'whatsapp',
+        slotId,
+        externalMsgId: msg.extId,
+        direction: 'out',
+        senderUserId: slot.meta?.ownerUsername || slotId,
+        bodyText: msg.bodyText,
+        media: msg.media,
+        status: 'sent',
+        sentAt: msg.sentAt,
+      });
+      if (!app.duplicate) {
+        emitEvent({ kind: 'message.out', slotId, cuid, msgId: app.message?.id || '' });
+        return { mirrored: true, cuid };
+      }
+    }
+    return { mirrored: false };
+  }
+
+  // Real-time direct OpenWA -> Master webhook receiver (HMAC-SHA256 verified against openwa-<slotId>.env!).
+  function handleDirectWebhook(slotId, rawBuf, sigHeader) {
+    const cleanSlot = cleanStr(slotId, 40);
+    const env = readOpenwaEnv(dir, cleanSlot);
+    if (!env || !env.hookSecret) throw problem('unknown-slot');
+    if (!verifyOpenwaHookSignature(rawBuf, sigHeader, env.hookSecret)) throw problem('invalid-signature');
+
+    let delivery = null;
+    try { delivery = JSON.parse(rawBuf.toString('utf8')); } catch {}
+    if (!delivery || typeof delivery.event !== 'string' || typeof delivery.sessionId !== 'string' || typeof delivery.idempotencyKey !== 'string' || !delivery.idempotencyKey) {
+      throw problem('invalid-request');
+    }
+    const dedupId = `ow:${cleanSlot}:${delivery.idempotencyKey}`.slice(0, 160);
+    if (store.hasWebhookEvent(dedupId)) return { ok: true, duplicate: true };
+    if (!OPENWA_HOOK_EVENTS.includes(delivery.event)) {
+      store.recordWebhookEvent({ eventId: dedupId, eventType: delivery.event, storeDomain: `openwa:${cleanSlot}`, status: 'ignored' });
+      return { ok: true, stored: false };
+    }
+
+    const data = delivery.data && typeof delivery.data === 'object' ? { ...delivery.data } : {};
+    if (data.media && typeof data.media === 'object') delete data.media.data;
+    const atIso = Number.isNaN(Date.parse(delivery.timestamp)) ? store.isoNow() : new Date(delivery.timestamp).toISOString();
+    const waAccount = resolveAccountIdBySession(cleanSlot, delivery.sessionId);
+    const out = applyWaEventPayload({ slotId: cleanSlot, eventName: delivery.event, rawBody: data, atIso, waAccount });
+    store.recordWebhookEvent({ eventId: dedupId, eventType: delivery.event, storeDomain: `openwa:${cleanSlot}`, status: 'processed' });
+    totalDirectWebhooks += 1;
+    if (out.mirrored) totalMessagesMirrored += 1;
+    return { ok: true, stored: true, ...out };
+  }
+
+  // Send emoji reaction directly via Master -> OpenWA and persist on channel_messages.media_json.
+  async function reactWhatsAppMessage({ cuid, message, emoji, actorUserId }) {
+    if (!message || message.channel !== 'whatsapp' || message.cuid !== cuid) throw problem('not-found');
+    const cleanEmoji = cleanStr(emoji || '', 16);
+    const slotId = message.slotId;
+    const m = message.media && typeof message.media === 'object' ? message.media : {};
+    const waMsgId = cleanStr(m.waMsgId || message.externalMsgId || '', 160);
+    const route = router.getAllRoutes(cuid).find(r => r.slotId === slotId) || null;
+    const waChat = cleanStr(m.waChat || route?.targetJid || '', 120);
+    if (!slotId || !waMsgId || !waChat) throw problem('invalid-request');
+    const env = readOpenwaEnv(dir, slotId);
+    if (!env) throw problem('slot-unavailable', { slotId });
+    const { sessionId } = resolveSessionForChat(slotId, waChat, m.waAccount || '');
+    if (!sessionId) throw problem('slot-unavailable', { slotId });
+
+    const res = await fetchImpl(`${env.baseUrl}/api/sessions/${encodeURIComponent(sessionId)}/messages/react`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-API-Key': env.apiKey },
+      body: JSON.stringify({ chatId: waChat, messageId: waMsgId, emoji: cleanEmoji }),
+      signal: AbortSignal.timeout(15000),
+    });
+    if (res.status < 200 || res.status >= 300) {
+      throw problem('openwa-send-failed', { upstreamStatus: res.status, slotId });
+    }
+    const updated = store.updateMessageReactionByExternalId(slotId, waMsgId, { emoji: cleanEmoji, sender: actorUserId, fromMe: true });
+    emitEvent({ kind: 'message.reaction', slotId, cuid, msgId: message.id });
+    return { ok: true, emoji: cleanEmoji, message: updated || message };
+  }
+
+  // Voice-to-text (STT) on a WhatsApp audio message, cached in crm.db media_json.transcript!
+  const transcribingMap = new Map();
+  async function transcribeMessageAudio({ message }) {
+    if (!message || message.channel !== 'whatsapp') throw problem('not-found');
+    if (typeof message.media?.transcript === 'string' && message.media.transcript) {
+      return { text: message.media.transcript, cached: true };
+    }
+    const found = await fetchMessageMedia({ message });
+    const kind = found.kind || mediaKind(found.bytes, found.mime);
+    if (!kind || !kind.startsWith('audio/')) throw problem('not-audio');
+    if (!transcribingMap.has(message.id)) {
+      transcribingMap.set(message.id, Promise.resolve().then(() => transcribeImpl(found.bytes, kind)).then(text => {
+        const clean = cleanStr(text || '', 8000);
+        if (clean) store.updateMessageTranscript(message.id, clean);
+        return clean;
+      }).finally(() => transcribingMap.delete(message.id)));
+    }
+    const text = await transcribingMap.get(message.id);
+    if (!text) throw problem('no-speech');
+    return { text, cached: false };
+  }
+
+  // Idempotently ensure a live OpenWA slot delivers real-time webhooks directly to wa-scrm-master (keeping V1 site hook intact!).
+  async function ensureMasterWebhook(slotId, { masterBaseUrl = 'http://wa-scrm-master:8080' } = {}) {
+    const cleanSlot = cleanStr(slotId, 40);
+    const env = readOpenwaEnv(dir, cleanSlot);
+    if (!env || !env.hookSecret) return { slotId: cleanSlot, ok: false, reason: 'missing-openwa-env' };
+    const hookUrl = `${masterBaseUrl.replace(/\/+$/, '')}/api/v2/wa/hook/${encodeURIComponent(cleanSlot)}`;
+    const listRes = await fetchImpl(`${env.baseUrl}/api/sessions`, { headers: { 'X-API-Key': env.apiKey }, signal: AbortSignal.timeout(8000) });
+    if (listRes.status !== 200) return { slotId: cleanSlot, ok: false, reason: 'openwa-unreachable' };
+    const sessions = await listRes.json().catch(() => []);
+    const registered = [];
+    for (const s of Array.isArray(sessions) ? sessions : []) {
+      const hRes = await fetchImpl(`${env.baseUrl}/api/sessions/${encodeURIComponent(s.id)}/webhooks`, {
+        headers: { 'X-API-Key': env.apiKey },
+        signal: AbortSignal.timeout(8000),
+      });
+      const existing = hRes.status === 200 ? (await hRes.json().catch(() => [])) : [];
+      const already = (Array.isArray(existing) ? existing : []).find(h => h.url === hookUrl);
+      if (already) {
+        registered.push({ sessionId: s.id, webhookId: already.id, action: 'already-present' });
+        continue;
+      }
+      const mk = await fetchImpl(`${env.baseUrl}/api/sessions/${encodeURIComponent(s.id)}/webhooks`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-API-Key': env.apiKey },
+        body: JSON.stringify({ url: hookUrl, events: OPENWA_HOOK_EVENTS, secret: env.hookSecret, retryCount: 5 }),
+        signal: AbortSignal.timeout(8000),
+      });
+      const mkJson = await mk.json().catch(() => ({}));
+      registered.push({ sessionId: s.id, status: mk.status, webhookId: mkJson.id || '', action: mk.status === 201 ? 'created' : 'failed', error: mk.status === 201 ? '' : (mkJson.message || mkJson.error || '') });
+    }
+    return { slotId: cleanSlot, ok: registered.every(r => r.action !== 'failed'), hookUrl, registered };
+  }
+
   function status() {
     return {
       running,
@@ -729,6 +958,7 @@ function createCrmBridge({
       lastTickAt,
       totalEventsProcessed,
       totalMessagesMirrored,
+      totalDirectWebhooks,
       liveCachedSlots: liveSessionCache.size,
     };
   }
@@ -741,8 +971,12 @@ function createCrmBridge({
     refreshSlotLiveStatus,
     refreshAllLiveSlots,
     resolveSessionForChat,
+    handleDirectWebhook,
+    ensureMasterWebhook,
     sendWhatsAppMessage,
     sendWhatsAppFile,
+    reactWhatsAppMessage,
+    transcribeMessageAudio,
     fetchMessageMedia,
     fetchCustomerAvatar,
     status,
@@ -753,6 +987,8 @@ module.exports = {
   createCrmBridge,
   computeConnectionState,
   parseWaMessageEvent,
+  verifyOpenwaHookSignature,
+  OPENWA_HOOK_EVENTS,
   mediaKind,
   sendForm,
   MEDIA_FILE,

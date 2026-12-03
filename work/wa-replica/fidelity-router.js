@@ -14,7 +14,7 @@
   const FOLLOWUP_TABS = new Set(['todo', 'closed', 'history']);
   const MASTER_TABS = new Set(['overview', 'directory', 'shared', 'materials', 'admin', 'v2']);
   const TECH_TABS = new Set(['ai', 'usage', 'ops', 'jumps', 'system', 'v2']);
-  const V2_TABS = new Set(['inbox', 'pool', 'followups', 'orders', 'customers', 'notifications']);
+  const V2_TABS = new Set(['dashboard', 'inbox', 'pool', 'followups', 'orders', 'prices', 'customers', 'notifications']);
 
   let navSeq = 0;
   let activeScope = null;

@@ -1519,7 +1519,7 @@
     if (state.open) {
       mainBody = siteHTML();
     } else if (state.tab === 'v2') {
-      mainBody = `<div class="fid-master-bar"><div><h1>${esc(curTitle)}</h1><p>${esc(curDesc)}</p></div><div class="ms-bar-ops"><button type="button" class="fid-btn gradient" data-master="v2OpenWorkspace">${icon('MessageSquare')}进入 V2 工作台体验</button><button type="button" class="fid-btn blue" data-master="v2DryRun"${state.v2.dryRunBusy ? ' disabled' : ''}>${icon('Sparkles')}${state.v2.dryRunBusy ? '演练中…' : '运行 V1→V2 只读迁移演练'}</button><button type="button" class="fid-btn" data-master="reload">${icon('RefreshCw')}刷新</button></div></div>${v2HTML()}`;
+      mainBody = `<div class="fid-master-bar"><div><h1>${esc(curTitle)}</h1><p>${esc(curDesc)}</p></div><div class="ms-bar-ops"><button type="button" class="fid-btn gradient" data-master="v2OpenWorkspace">${icon('MessageSquare')}进入 V2 工作台体验</button>${state.user?.role === 'admin' ? `<button type="button" class="fid-btn" data-master="v2LiveSync"${state.v2.dryRunBusy ? ' disabled' : ''}>${icon('RefreshCw')}一键增量同步 V1 资料</button>` : ''}<button type="button" class="fid-btn blue" data-master="v2DryRun"${state.v2.dryRunBusy ? ' disabled' : ''}>${icon('Sparkles')}${state.v2.dryRunBusy ? '演练中…' : '运行 V1→V2 只读迁移演练'}</button><button type="button" class="fid-btn" data-master="reload">${icon('RefreshCw')}刷新</button></div></div>${v2HTML()}`;
     } else if (state.tab === 'directory') {
       mainBody = `<div class="fid-master-bar"><div><h1>${esc(curTitle)}</h1><p>${esc(curDesc)}</p></div><div class="ms-bar-ops"><button type="button" class="fid-btn" data-master="reload">${icon('RefreshCw')}刷新全团数据</button></div></div>${directoryHTML()}`;
     } else if (state.tab === 'shared') {
@@ -1893,6 +1893,22 @@
         render();
       }
     },
+    v2LiveSync: async () => {
+      if (state.v2.dryRunBusy || state.user?.role !== 'admin') return;
+      if (!confirm('将执行幂等增量同步（读取现网 V1 site-*.db 最新标签/备注/等级/跟进合并入 crm.db，不改动 V1 数据）。确认继续？')) return;
+      state.v2.dryRunBusy = true;
+      render();
+      const res = await post('/api/v2/migration/sync', {});
+      state.v2.dryRunBusy = false;
+      if (res.status === 200 && res.body?.report) {
+        state.v2.dryRun = res.body.report;
+        say(`幂等增量同步完成：唯一 cuid ${res.body.report.totals?.uniqueCuids || 0}，新增消息 ${res.body.report.totals?.messagesImported || 0}。`);
+        await loadV2(true);
+      } else {
+        say('增量同步失败：' + (res.body?.error || res.status));
+        render();
+      }
+    },
     v2DryRun: async () => {
       if (state.v2.dryRunBusy) return;
       state.v2.dryRunBusy = true;
@@ -2000,7 +2016,7 @@
       <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:12px">${cards}</div>
       ${dryRunCard}
       <section class="fid-master-card">
-        <div class="ms-card-toolbar"><div class="ms-card-title"><h2>${icon('SlidersHorizontal')}Step 3 · 按账号 V2 灰度切流开关（10 秒回滚）</h2><span>影子桥接 ${bridge.running ? '运行中' : '未启动'}（已扫描事件 ${bridge.totalEventsProcessed || 0} · 镜像消息 ${bridge.totalMessagesMirrored || 0} · 实时探活槽位 ${bridge.liveCachedSlots || 0}）· 关闭开关或点页面右上角按钮即可秒退 V1</span></div></div>
+        <div class="ms-card-toolbar"><div class="ms-card-title"><h2>${icon('SlidersHorizontal')}Step 3 · 按账号 V2 灰度切流开关（10 秒回滚）</h2><span>直连 Webhook ${bridge.totalDirectWebhooks || 0} · 影子兜底镜像 ${bridge.totalMessagesMirrored || 0} · 实时探活槽位 ${bridge.liveCachedSlots || 0} · 关闭开关或点页面右上角按钮即可秒退 V1</span></div></div>
         <div style="overflow-x:auto"><table class="fid-table" style="width:100%"><thead><tr><th>客服账号</th><th>当前运行模式</th><th>最近切换记录</th><th>操作</th></tr></thead><tbody>${canaryRows}</tbody></table></div>
       </section>
       <section class="fid-master-card">

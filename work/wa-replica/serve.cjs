@@ -58,7 +58,7 @@ const SPA_ROUTE_PATTERNS = [
   /^\/master(?:\/(?:overview|directory|shared|materials|admin|v2))?$/,
   /^\/master\/sites\/[a-z0-9][a-z0-9-]*(?:\/chat\/[^/]+)?$/,
   /^\/tech(?:\/(?:ai|usage|ops|jumps|system|v2))?$/,
-  /^\/v2(?:\/(?:inbox|pool|followups|orders|customers|notifications)(?:\/[^/]+)?)?$/,
+  /^\/v2(?:\/(?:dashboard|inbox|pool|followups|orders|prices|customers|notifications)(?:\/[^/]+)?)?$/,
 ];
 const isSpaRoute = pathname => SPA_ROUTE_PATTERNS.some(re => re.test(pathname));
 
@@ -178,8 +178,9 @@ function closeResources() {
 function shutdown() {
   if (closing) return;
   closing = true;
-  // Release parked /api/wa/events long-poll waiters immediately while letting in-flight sends/saves finish up to 7.5s.
+  // Release parked /api/wa/events and /api/v2/events long-poll waiters immediately while letting in-flight sends/saves finish up to 7.5s.
   try { waLink?.drain?.(); } catch {}
+  try { crmV2?.drain?.(); } catch {}
   const drain = setTimeout(() => { server.closeAllConnections?.(); }, 7500);
   drain.unref();
   const force = setTimeout(() => { closeResources(); process.exit(0); }, 9000);
