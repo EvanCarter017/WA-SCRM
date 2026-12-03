@@ -232,11 +232,31 @@ function openCrmStore(file, { now = () => Date.now() } = {}) {
 
     CREATE TABLE IF NOT EXISTS user_workspace_defs (
       user_id TEXT NOT NULL,
-      kind TEXT NOT NULL CHECK (kind IN ('chat_group', 'private_tag_group', 'private_tag')),
+      kind TEXT NOT NULL CHECK (kind IN ('chat_group', 'private_tag_group', 'private_tag', 'rep_name')),
       item_id TEXT NOT NULL,
       data_json TEXT NOT NULL,
       updated_at TEXT NOT NULL,
       PRIMARY KEY (user_id, kind, item_id)
+    );
+
+    CREATE TABLE IF NOT EXISTS customer_activities (
+      id TEXT PRIMARY KEY,
+      cuid TEXT NOT NULL REFERENCES customers(cuid) ON DELETE CASCADE,
+      site_id TEXT NOT NULL DEFAULT '',
+      legacy_key TEXT NOT NULL DEFAULT '',
+      text TEXT NOT NULL DEFAULT '',
+      actor TEXT NOT NULL DEFAULT '',
+      time_label TEXT NOT NULL DEFAULT '',
+      created_at TEXT NOT NULL
+    );
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_cact_legacy ON customer_activities(site_id, legacy_key) WHERE site_id <> '' AND legacy_key <> '';
+    CREATE INDEX IF NOT EXISTS idx_cact_cuid ON customer_activities(cuid, created_at DESC);
+
+    CREATE TABLE IF NOT EXISTS bridge_cursors (
+      slot_id TEXT PRIMARY KEY,
+      last_event_seq INTEGER NOT NULL DEFAULT 0,
+      last_site_version INTEGER NOT NULL DEFAULT 0,
+      updated_at TEXT NOT NULL
     );
 
     CREATE TABLE IF NOT EXISTS team_tag_defs (
@@ -375,6 +395,33 @@ function openCrmStore(file, { now = () => Date.now() } = {}) {
     );
     CREATE INDEX IF NOT EXISTS idx_audit_target ON audit_log(target_type, target_id, id DESC);
   `);
+
+  // Idempotent migration for crm.db created before 'rep_name' kind existed in user_workspace_defs.
+  const uwdDdl = String(db.prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'user_workspace_defs'").get()?.sql || '');
+  if (uwdDdl && !uwdDdl.includes("'rep_name'")) {
+    db.exec('PRAGMA foreign_keys = OFF; BEGIN IMMEDIATE;');
+    try {
+      db.exec(`
+        CREATE TABLE user_workspace_defs_v2 (
+          user_id TEXT NOT NULL,
+          kind TEXT NOT NULL CHECK (kind IN ('chat_group', 'private_tag_group', 'private_tag', 'rep_name')),
+          item_id TEXT NOT NULL,
+          data_json TEXT NOT NULL,
+          updated_at TEXT NOT NULL,
+          PRIMARY KEY (user_id, kind, item_id)
+        );
+        INSERT INTO user_workspace_defs_v2 SELECT * FROM user_workspace_defs;
+        DROP TABLE user_workspace_defs;
+        ALTER TABLE user_workspace_defs_v2 RENAME TO user_workspace_defs;
+        COMMIT;
+      `);
+    } catch (err) {
+      try { db.exec('ROLLBACK'); } catch {}
+      throw err;
+    } finally {
+      db.exec('PRAGMA foreign_keys = ON;');
+    }
+  }
 
   const walTimer = file === ':memory:' ? null : setInterval(() => {
     try { db.exec('PRAGMA wal_checkpoint(TRUNCATE)'); } catch {}
@@ -1097,6 +1144,54 @@ function openCrmStore(file, { now = () => Date.now() } = {}) {
     return rows.map(hydrateMessage);
   }
 
+  // ---- Customer Activities (interaction timeline preserved from V1 activities/*) ----
+  function upsertActivity({ cuid, siteId = '', legacyKey = '', text = '', actor = '', timeLabel = '', createdAt = '' }) {
+    if (!cuid || !getCustomer(cuid)) throw problem('not-found');
+    const sId = cleanStr(siteId, 40);
+    const lKey = cleanStr(legacyKey, 160);
+    const ts = cleanStr(createdAt, 40) || isoNow();
+    if (sId && lKey) {
+      const dup = db.prepare('SELECT id FROM customer_activities WHERE site_id = ? AND legacy_key = ?').get(sId, lKey);
+      if (dup) return { id: dup.id, duplicate: true };
+    }
+    const id = makeId('act', now());
+    db.prepare(`INSERT INTO customer_activities (id, cuid, site_id, legacy_key, text, actor, time_label, created_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?)`).run(
+      id, cuid, sId, lKey, cleanStr(text, 2000), cleanStr(actor, 80), cleanStr(timeLabel, 60), ts
+    );
+    return { id, duplicate: false };
+  }
+
+  function listActivities(cuid, limit = 100) {
+    const lim = Math.max(1, Math.min(500, Math.floor(Number(limit) || 100)));
+    return db.prepare('SELECT * FROM customer_activities WHERE cuid = ? ORDER BY created_at DESC LIMIT ?').all(cuid, lim).map(r => ({
+      id: r.id,
+      cuid: r.cuid,
+      siteId: r.site_id,
+      text: r.text,
+      actor: r.actor,
+      timeLabel: r.time_label,
+      createdAt: r.created_at,
+    }));
+  }
+
+  // ---- Shadow Bridge Cursors ----
+  function getBridgeCursor(slotId) {
+    const r = db.prepare('SELECT * FROM bridge_cursors WHERE slot_id = ?').get(cleanStr(slotId, 40));
+    return r ? { slotId: r.slot_id, lastEventSeq: Number(r.last_event_seq) || 0, lastSiteVersion: Number(r.last_site_version) || 0, updatedAt: r.updated_at } : null;
+  }
+
+  function setBridgeCursor(slotId, { lastEventSeq = 0, lastSiteVersion = 0 } = {}) {
+    db.prepare(`INSERT INTO bridge_cursors (slot_id, last_event_seq, last_site_version, updated_at)
+      VALUES (?, ?, ?, ?)
+      ON CONFLICT(slot_id) DO UPDATE SET
+        last_event_seq = excluded.last_event_seq,
+        last_site_version = excluded.last_site_version,
+        updated_at = excluded.updated_at`).run(
+      cleanStr(slotId, 40), Math.max(0, Math.floor(Number(lastEventSeq) || 0)), Math.max(0, Math.floor(Number(lastSiteVersion) || 0)), isoNow()
+    );
+  }
+
   // ---- Notifications ----
   function addNotification({ userId, cuid = null, kind, title, body = '', payload = {}, emailStatus = 'skipped' }) {
     const id = makeId('ntf', now());
@@ -1258,6 +1353,10 @@ function openCrmStore(file, { now = () => Date.now() } = {}) {
     upsertFollowup,
     appendMessage,
     listMessages,
+    upsertActivity,
+    listActivities,
+    getBridgeCursor,
+    setBridgeCursor,
     addNotification,
     listNotifications,
     markNotificationRead,

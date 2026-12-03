@@ -9,6 +9,7 @@ const crypto = require('node:crypto');
 const path = require('node:path');
 const { openCrmStore, cleanStr, safeJsonParse, normalizePhone, normalizeEmail } = require('./crm-v2-store.cjs');
 const { createCrmRouter } = require('./crm-v2-router.cjs');
+const { createCrmBridge } = require('./crm-v2-bridge.cjs');
 const { migrateV1ToV2 } = require('./crm-v2-migrate.cjs');
 
 const SEC_HEADERS = {
@@ -136,10 +137,14 @@ function createCrmV2Api({
   hubSecret = process.env.WA_SCRM_HUB_SECRET || '',
   emailConfigured = Boolean(process.env.WA_SCRM_EMAIL_PROVIDER),
   tracking17Configured = Boolean(process.env.WA_SCRM_17TRACK_KEY),
+  enableBridge = process.env.WA_SCRM_V2_BRIDGE !== '0',
+  bridgePollMs = 8000,
 }) {
   const dbPath = path.join(dir, 'crm.db');
   const store = openCrmStore(dbPath, { now });
   const router = createCrmRouter(store);
+  const bridge = createCrmBridge({ dir, store, router, pollMs: bridgePollMs, now });
+  if (enableBridge) bridge.start();
 
   function requireSignedIn(req) {
     const user = site.authenticate(req);
@@ -553,6 +558,7 @@ function createCrmV2Api({
             scope: 'tech',
             zeroPii: true,
             integrations: integrationPlaceholders(),
+            bridge: bridge.status(),
             metrics: store.summaryMetrics(),
           });
         }
@@ -618,6 +624,7 @@ function createCrmV2Api({
           scope: 'business',
           user: { username: user.username, name: user.name, role: user.role, site: user.site },
           integrations: integrationPlaceholders(),
+          bridge: bridge.status(),
           metrics: store.summaryMetrics(),
         });
       }
@@ -703,6 +710,7 @@ function createCrmV2Api({
             storeProfilesPlaceholder: storeProfiles.length === 0 && !hubSecret,
             orders,
             followups,
+            activities: store.listActivities(cuid),
             messages: store.listMessages(cuid, { limit: Number(url.searchParams.get('msgLimit')) || 200 }),
             integrations: integrationPlaceholders(),
           });
@@ -829,7 +837,8 @@ function createCrmV2Api({
     handle,
     store,
     router,
-    close: () => store.close(),
+    bridge,
+    close: () => { bridge.stop(); store.close(); },
   };
 }
 

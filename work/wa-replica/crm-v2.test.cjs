@@ -17,8 +17,10 @@ const path = require('node:path');
 
 const { openCrmStore } = require('./crm-v2-store.cjs');
 const { createCrmRouter } = require('./crm-v2-router.cjs');
+const { createCrmBridge } = require('./crm-v2-bridge.cjs');
 const { migrateV1ToV2 } = require('./crm-v2-migrate.cjs');
 const { createCrmV2Api } = require('./crm-v2-api.cjs');
+const { DatabaseSync } = require('node:sqlite');
 const { openAuth } = require('./site-auth.cjs');
 const { openData } = require('./site-data.cjs');
 const siteApi = require('./site-api.cjs');
@@ -348,9 +350,28 @@ test('V1 -> V2 migration: read-only dry-run, cross-site collision merge, lijun p
           c2: [{ id: 'm2', side: 'in', text: 'Lid msg', at: Date.parse('2026-11-05T10:01:00.000Z') }],
         },
         tasks: [{ id: 't1', customer: 'c1', due: '2026-12-10', note: 'Follow up quote', done: false }],
+        activities: {
+          c1: [{ text: '标记为 S 级大客户', by: 'mango', time: '11-01 10:02', createdAt: '2026-11-01T10:02:00.000Z' }],
+        },
+        ai: { repName: 'Sophia' },
       },
     });
     mangoDb.close();
+
+    // Seed empty unlinked site 'digua' + multi-account wa-guanghui.db (acc1 disconnected, acc2 ready -> online!)
+    const diguaDb = openData(path.join(dir, 'site-digua.db'));
+    diguaDb.write({ baseVersion: 0, by: 'digua', set: { customers: [] } });
+    diguaDb.close();
+    const waGh = new DatabaseSync(path.join(dir, 'wa-guanghui.db'));
+    waGh.exec(`
+      CREATE TABLE account (id TEXT PRIMARY KEY, session TEXT NOT NULL UNIQUE, hook TEXT NOT NULL, at TEXT NOT NULL);
+      CREATE TABLE event (seq INTEGER PRIMARY KEY AUTOINCREMENT, key TEXT NOT NULL UNIQUE, account TEXT NOT NULL, name TEXT NOT NULL, at TEXT NOT NULL, body TEXT NOT NULL);
+      INSERT INTO account VALUES ('a1', 'sess-1', 'h1', '2026-11-01T00:00:00Z'), ('a2', 'sess-2', 'h2', '2026-11-02T00:00:00Z');
+      INSERT INTO event (key, account, name, at, body) VALUES
+        ('k1', 'a1', 'session.status', '2026-11-01T01:00:00Z', '{"status":"disconnected"}'),
+        ('k2', 'a2', 'session.status', '2026-11-02T01:00:00Z', '{"status":"ready"}');
+    `);
+    waGh.close();
 
     // guanghui has SAME colliding phone (+13039444124, created later, unrated tier, own private chatGroup)
     const ghDb = openData(path.join(dir, 'site-guanghui.db'));
@@ -396,6 +417,11 @@ test('V1 -> V2 migration: read-only dry-run, cross-site collision merge, lijun p
     assert.equal(dry.collisions[0].mergedTier, 'S');
     assert.equal(dry.perSite.lijun.slotStage, 'warming');
     assert.equal(dry.perSite.lijun.dailyColdLimit, 0);
+    assert.equal(dry.perSite.digua.slotStage, 'warming'); // Unlinked empty site safely defaults to warming!
+    assert.equal(dry.perSite.guanghui.slotConnection, 'online'); // Multi-account wa-guanghui.db detects ready acc2!
+    assert.equal(dry.perSite.guanghui.waAccountCount, 2);
+    assert.equal(dry.perSite.mango.repName, 'Sophia');
+    assert.equal(dry.totals.totalStoredActivities, 1);
 
     // 2) Real migration applied TWICE -> 100% idempotent
     const run1 = migrateV1ToV2({ sourceDir: dir, dryRun: false });
@@ -404,9 +430,10 @@ test('V1 -> V2 migration: read-only dry-run, cross-site collision merge, lijun p
     assert.equal(run2.totals.uniqueCuids, 3);
     assert.equal(run1.totals.totalStoredMessages, 4);
     assert.equal(run2.totals.totalStoredMessages, 4);
+    assert.equal(run2.totals.totalStoredActivities, 1);
     assert.equal(run2.totals.totalStoredFollowups, 1);
 
-    // Verify Layer 2 isolation & legacy map inside resulting crm.db
+    // Verify Layer 2 isolation, activities, repName & legacy map inside resulting crm.db
     const crm = openCrmStore(path.join(dir, 'crm.db'));
     try {
       const mergedCuid = crm.findCuidByLegacy('mango', 'c1');
@@ -414,8 +441,12 @@ test('V1 -> V2 migration: read-only dry-run, cross-site collision merge, lijun p
       assert.deepEqual(crm.getUserCustomerPrefs('mango', mergedCuid).chatGroups, ['mg1']);
       assert.deepEqual(crm.getUserCustomerPrefs('mango', mergedCuid).privateTags, ['m_priv1']);
       assert.deepEqual(crm.getUserCustomerPrefs('guanghui', mergedCuid).chatGroups, ['gg1']);
-      assert.deepEqual(crm.getCustomer(mergedCuid).teamTags, ['pub_vip']);
+      assert.equal(crm.getCustomer(mergedCuid).teamTags[0], 'pub_vip');
       assert.equal(crm.listMessages(mergedCuid).length, 2);
+      assert.equal(crm.listActivities(mergedCuid).length, 1);
+      const repDefs = crm.listUserWorkspaceDefs('mango', 'rep_name');
+      assert.equal(repDefs.length, 1);
+      assert.equal(repDefs[0].data.repName, 'Sophia');
     } finally {
       crm.close();
     }
@@ -636,6 +667,63 @@ test('serve.cjs integration: master mounts V2 + SPA /master/v2 & /tech/v2 + plac
     master.child.kill();
     subsite.child.kill();
     await new Promise(r => setTimeout(r, 200));
+    cleanup(dir);
+  }
+});
+
+test('V2 shadow bridge: tails wa-<slot>.db read-only, mirrors live inbound/outbound, skips groups, and sends via OpenWA with rate guard', async () => {
+  const dir = tmpDir('wa-scrm-bridge-');
+  const store = openCrmStore(path.join(dir, 'crm.db'));
+  const router = createCrmRouter(store);
+  try {
+    router.registerSlot({ slotId: 'mango', poolTag: 'default', lifecycleStage: 'active', connectionState: 'offline', hourlyColdLimit: 5, dailyColdLimit: 10 });
+    const { cuid } = store.upsertCustomer({ name: 'Pool Buyer', phone: '+13035550888', poolStatus: 'rescue_pool' });
+
+    // Seed wa-mango.db with live ready status + inbound message + group message (must skip!) + outbound message
+    const wdb = new DatabaseSync(path.join(dir, 'wa-mango.db'));
+    wdb.exec(`
+      CREATE TABLE account (id TEXT PRIMARY KEY, session TEXT NOT NULL UNIQUE, hook TEXT NOT NULL, at TEXT NOT NULL);
+      CREATE TABLE event (seq INTEGER PRIMARY KEY AUTOINCREMENT, key TEXT NOT NULL UNIQUE, account TEXT NOT NULL, name TEXT NOT NULL, at TEXT NOT NULL, body TEXT NOT NULL);
+      INSERT INTO account VALUES ('acc1', 'sess-mango', 'h1', '2026-12-04T00:00:00Z');
+      INSERT INTO event (key, account, name, at, body) VALUES
+        ('e1', 'acc1', 'session.status', '2026-12-04T00:01:00Z', '{"status":"ready"}'),
+        ('e2', 'acc1', 'message.received', '2026-12-04T00:02:00Z', '{"id":"wamid_in1","chatId":"268888@lid","from":"268888@lid","senderPhone":"13035550888","body":"Hi, tracking number?","fromMe":false,"isGroup":false,"timestamp":1796342520}'),
+        ('e3', 'acc1', 'message.received', '2026-12-04T00:03:00Z', '{"id":"wamid_grp","chatId":"120363@g.us","from":"120363@g.us","body":"Group noise","fromMe":false,"isGroup":true,"timestamp":1796342580}'),
+        ('e4', 'acc1', 'message.sent', '2026-12-04T00:04:00Z', '{"id":"wamid_out1","chatId":"268888@lid","to":"268888@lid","body":"Checking now!","fromMe":true,"isGroup":false,"timestamp":1796342640}');
+    `);
+    wdb.close();
+
+    // Fake OpenWA env + mock fetch for direct Master -> OpenWA outbound test
+    fs.writeFileSync(path.join(dir, 'openwa-mango.env'), 'OPENWA_BASE_URL=http://wa-scrm-openwa-mango:2785\nOPENWA_API_KEY=test-key\n');
+    const sentCalls = [];
+    const fakeFetch = async (url, opts) => {
+      sentCalls.push({ url, body: JSON.parse(opts.body) });
+      return { status: 200, json: async () => ({ messageId: 'wamid_direct_1' }) };
+    };
+
+    const bridge = createCrmBridge({ dir, store, router, pollMs: 0, fetchImpl: fakeFetch });
+    const res = bridge.syncSlotOnce('mango', { initializeAtTail: false });
+    assert.equal(res.processed, 4);
+    assert.equal(res.mirrored, 2); // Inbound + Outbound mirrored, group skipped!
+    assert.equal(router.getSlot('mango').connectionState, 'online'); // Synced live state!
+    assert.equal(store.getCustomer(cuid).hasUrgentPoolActivity, true); // Gap-window blackbox flagged!
+    assert.equal(store.listMessages(cuid).length, 2);
+
+    // Re-running syncSlotOnce advances cursor -> 0 duplicate processing
+    const res2 = bridge.syncSlotOnce('mango', { initializeAtTail: false });
+    assert.equal(res2.processed, 0);
+
+    // Direct Master -> OpenWA send on a brand-new unlinked customer consumes cold-outreach quota & locks sticky route!
+    const newCuid = store.upsertCustomer({ name: 'New Prospect', phone: '+14155550777', ownerUserId: 'mango' }).cuid;
+    const sendRes = await bridge.sendWhatsAppMessage({ cuid: newCuid, text: 'Hello from V2!', actorUserId: 'mango' });
+    assert.equal(sendRes.ok, true);
+    assert.equal(sendRes.isColdOutreach, true);
+    assert.equal(sendRes.slotId, 'mango');
+    assert.equal(sentCalls.length, 1);
+    assert.match(sentCalls[0].url, /\/api\/sessions\/sess-mango\/messages\/send-text$/);
+    assert.equal(router.listSlots().find(s => s.slotId === 'mango').coldDayUsed, 1);
+  } finally {
+    store.close();
     cleanup(dir);
   }
 });

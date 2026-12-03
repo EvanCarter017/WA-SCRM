@@ -63,8 +63,9 @@ function readSiteDbReadOnly(file) {
     sdb = new DatabaseSync(file, { readOnly: true });
     sdb.exec('PRAGMA busy_timeout = 5000');
     const customers = [];
-    let tasks = [], accounts = [], tags = [], tagGroups = [], chatGroups = [];
+    let tasks = [], accounts = [], tags = [], tagGroups = [], chatGroups = [], ai = null;
     const messages = new Map();
+    const activities = new Map();
     const rows = sdb.prepare("SELECT key, json FROM doc ORDER BY key").all();
     for (const { key, json } of rows) {
       let parsed;
@@ -76,13 +77,18 @@ function readSiteDbReadOnly(file) {
       else if (key === 'tags' && Array.isArray(parsed)) tags = parsed;
       else if (key === 'tagGroups' && Array.isArray(parsed)) tagGroups = parsed;
       else if (key === 'chatGroups' && Array.isArray(parsed)) chatGroups = parsed;
+      else if (key === 'ai' && parsed && typeof parsed === 'object') ai = parsed;
       else if (key === 'messages' && parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
         for (const [cid, list] of Object.entries(parsed)) if (Array.isArray(list)) messages.set(cid, list);
       } else if (key.startsWith('messages/') && Array.isArray(parsed)) {
         messages.set(key.slice(9), parsed);
+      } else if (key === 'activities' && parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        for (const [cid, list] of Object.entries(parsed)) if (Array.isArray(list)) activities.set(cid, list);
+      } else if (key.startsWith('activities/') && Array.isArray(parsed)) {
+        activities.set(key.slice(11), parsed);
       }
     }
-    return { customers, tasks, accounts, tags, tagGroups, chatGroups, messages };
+    return { customers, tasks, accounts, tags, tagGroups, chatGroups, ai, messages, activities };
   } finally {
     try { sdb?.close(); } catch {}
   }
@@ -130,23 +136,31 @@ function readAuthSiteOwnersReadOnly(dir) {
 }
 
 function detectOpenwaConnectionReadOnly(dir, siteId) {
-  const file = path.join(dir, `openwa-${siteId}.db`);
-  if (!fs.existsSync(file)) return 'offline';
+  // Live production stores OpenWA link DB as wa-<site>.db (fallback to openwa-<site>.db for legacy tests)
+  const primary = path.join(dir, `wa-${siteId}.db`);
+  const legacy = path.join(dir, `openwa-${siteId}.db`);
+  const file = fs.existsSync(primary) ? primary : (fs.existsSync(legacy) ? legacy : '');
+  if (!file) return { state: 'offline', accountCount: 0 };
   let wdb = null;
   try {
     wdb = new DatabaseSync(file, { readOnly: true });
     wdb.exec('PRAGMA busy_timeout = 5000');
-    const acc = wdb.prepare('SELECT id FROM account LIMIT 1').get();
-    if (!acc) return 'offline';
-    const ev = wdb.prepare("SELECT name, body FROM event WHERE account = ? AND name IN ('session.status', 'session.authenticated', 'session.disconnected') ORDER BY seq DESC LIMIT 1").get(acc.id);
-    if (!ev) return 'offline';
-    if (ev.name === 'session.authenticated') return 'online';
-    if (ev.name === 'session.disconnected') return 'offline';
-    const st = String(JSON.parse(ev.body || '{}').status || '').toLowerCase();
-    if (st === 'working' || st === 'authenticated' || st === 'ready') return 'online';
-    return 'offline';
+    const accs = wdb.prepare('SELECT id FROM account').all();
+    if (!accs.length) return { state: 'offline', accountCount: 0 };
+    const evStmt = wdb.prepare("SELECT name, body FROM event WHERE account = ? AND name IN ('session.status', 'session.authenticated', 'session.disconnected') ORDER BY seq DESC LIMIT 1");
+    let anyOnline = false;
+    for (const acc of accs) {
+      const ev = evStmt.get(acc.id);
+      if (!ev) continue;
+      if (ev.name === 'session.authenticated') { anyOnline = true; break; }
+      if (ev.name === 'session.status') {
+        const st = String(JSON.parse(ev.body || '{}').status || '').toLowerCase();
+        if (st === 'working' || st === 'authenticated' || st === 'ready') { anyOnline = true; break; }
+      }
+    }
+    return { state: anyOnline ? 'online' : 'offline', accountCount: accs.length };
   } catch {
-    return 'offline';
+    return { state: 'offline', accountCount: 0 };
   } finally {
     try { wdb?.close(); } catch {}
   }
@@ -231,24 +245,33 @@ function migrateV1ToV2({
     for (const siteId of siteIds) {
       const ownerInfo = ownerBySite.get(siteId) || { username: siteId, name: siteId, disabled: false };
       const preset = effectivePresets[siteId] || {};
-      const detectedConn = detectOpenwaConnectionReadOnly(sourceDir, siteId);
-      const lifecycleStage = preset.lifecycleStage || 'active';
+      const doc = readSiteDbReadOnly(path.join(sourceDir, `site-${siteId}.db`));
+      const waInfo = detectOpenwaConnectionReadOnly(sourceDir, siteId);
+      const rawCustomerCount = doc.customers.filter(c => c && c.id).length;
+      // Unlinked empty sub-sites (e.g. digua / yang with 0 WA accounts and 0 customers) start safely in warming stage!
+      const isEmptyUnlinked = waInfo.accountCount === 0 && rawCustomerCount === 0;
+      const lifecycleStage = preset.lifecycleStage || (isEmptyUnlinked ? 'warming' : 'active');
 
       const slot = router.registerSlot({
         slotId: siteId,
         poolTag: preset.poolTag || 'default',
         displayName: preset.displayName || `${ownerInfo.name} (${siteId})`,
         lifecycleStage,
-        connectionState: preset.connectionState !== undefined ? preset.connectionState : detectedConn,
+        connectionState: preset.connectionState !== undefined ? preset.connectionState : waInfo.state,
         warmingDays: preset.warmingDays,
         hourlyColdLimit: preset.hourlyColdLimit,
         dailyColdLimit: preset.dailyColdLimit,
-        meta: { migratedFromSite: siteId, ownerUsername: ownerInfo.username },
+        meta: { migratedFromSite: siteId, ownerUsername: ownerInfo.username, waAccountCount: waInfo.accountCount },
         actorUserId: 'v1_migration',
       });
 
-      const doc = readSiteDbReadOnly(path.join(sourceDir, `site-${siteId}.db`));
       sitePayloads.set(siteId, { ownerUserId: ownerInfo.username, doc, slot });
+
+      // Preserve sub-site English rep name from d74fb04 (ai.repName) into Layer 2 user_workspace_defs
+      const repName = cleanStr(doc.ai?.repName || '', 40);
+      if (repName) {
+        store.upsertUserWorkspaceDef(ownerInfo.username, 'rep_name', siteId, { repName, siteId });
+      }
 
       // Import per-agent Layer 2 workspace definitions (chatGroups & private tagGroups/tags)
       const teamGroupIds = new Set();
@@ -278,10 +301,13 @@ function migrateV1ToV2({
 
       let siteMsgCount = 0;
       let siteOrderCount = 0;
+      let siteActCount = 0;
       for (const c of doc.customers) {
         if (!c || typeof c !== 'object' || !c.id) continue;
         const mlist = doc.messages.get(c.id) || [];
+        const alist = doc.activities.get(c.id) || [];
         siteMsgCount += mlist.length;
+        siteActCount += alist.length;
         siteOrderCount += Array.isArray(c.orders) ? c.orders.length : 0;
         const earliestMsgAt = mlist.length ? Math.min(...mlist.map(m => Number(m?.at) || Infinity).filter(Number.isFinite)) : Infinity;
         const createdMs = Date.parse(c.createdAt || '') || (Number.isFinite(earliestMsgAt) ? earliestMsgAt : now());
@@ -291,6 +317,7 @@ function migrateV1ToV2({
           slot,
           customer: c,
           mlist,
+          alist,
           localTeamTagIds,
           createdMs,
         });
@@ -300,10 +327,13 @@ function migrateV1ToV2({
         ownerUserId: ownerInfo.username,
         slotStage: slot.lifecycleStage,
         slotConnection: slot.connectionState,
+        waAccountCount: waInfo.accountCount,
         hourlyColdLimit: slot.hourlyColdLimit,
         dailyColdLimit: slot.dailyColdLimit,
-        rawCustomers: doc.customers.filter(c => c && c.id).length,
+        repName: repName || '',
+        rawCustomers: rawCustomerCount,
         rawMessages: siteMsgCount,
+        rawActivities: siteActCount,
         rawTasks: doc.tasks.filter(t => t && t.customer).length,
         rawOrders: siteOrderCount,
         cuidsTouched: new Set(),
@@ -318,14 +348,15 @@ function migrateV1ToV2({
     const noPhoneCustomers = [];
     let messagesImported = 0;
     let messagesDuplicate = 0;
+    let activitiesImported = 0;
     let followupsImported = 0;
     let ordersImported = 0;
     let routesLocked = 0;
 
-    // 3) Idempotent batch import of all customers, routes, messages, orders, and Layer 2 prefs
+    // 3) Idempotent batch import of all customers, routes, messages, activities, orders, and Layer 2 prefs
     store.transaction(() => {
       for (const entry of allCustomerEntries) {
-        const { siteId, ownerUserId, slot, customer: c, mlist, localTeamTagIds } = entry;
+        const { siteId, ownerUserId, slot, customer: c, mlist, alist, localTeamTagIds } = entry;
         const normPhone = normalizePhone(c.phone || '');
         const normEmail = normalizeEmail(c.email || '');
         const { jid, lid } = extractCustomerJidAndLid(c, mlist);
@@ -438,6 +469,22 @@ function migrateV1ToV2({
           else messagesImported += 1;
         }
 
+        // Import customer activity timelines (activities/<cid>) idempotently
+        for (let ai = 0; ai < (alist || []).length; ai++) {
+          const act = alist[ai];
+          if (!act || typeof act !== 'object') continue;
+          const actRes = store.upsertActivity({
+            cuid,
+            siteId,
+            legacyKey: `${c.id}:${ai}:${act.createdAt || act.time || ''}`,
+            text: act.text || '',
+            actor: act.by || ownerUserId,
+            timeLabel: act.time || '',
+            createdAt: toIso(act.createdAt, createdAtIso),
+          });
+          if (!actRes.duplicate) activitiesImported += 1;
+        }
+
         // Import legacy manually recorded orders on the customer profile
         if (Array.isArray(c.orders)) {
           for (let oi = 0; oi < c.orders.length; oi++) {
@@ -516,6 +563,7 @@ function migrateV1ToV2({
 
     const metrics = store.summaryMetrics();
     const totalStoredMsgs = Number(store.db.prepare('SELECT COUNT(*) AS cnt FROM channel_messages').get()?.cnt) || 0;
+    const totalStoredActivities = Number(store.db.prepare('SELECT COUNT(*) AS cnt FROM customer_activities').get()?.cnt) || 0;
     const totalStoredFollowups = Number(store.db.prepare('SELECT COUNT(*) AS cnt FROM followups').get()?.cnt) || 0;
     const totalLegacyMappings = Number(store.db.prepare('SELECT COUNT(*) AS cnt FROM legacy_customer_map').get()?.cnt) || 0;
 
@@ -535,6 +583,8 @@ function migrateV1ToV2({
         messagesImported,
         messagesDuplicate,
         totalStoredMessages: totalStoredMsgs,
+        activitiesImported,
+        totalStoredActivities,
         rawTasksSum,
         followupsImported,
         totalStoredFollowups,
