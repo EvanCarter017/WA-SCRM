@@ -144,11 +144,38 @@
           },
         });
       }
+      if (landing && window.WA_ROUTER?.match(landing).scope === 'v2' && typeof window.WA_V2_AGENT === 'function') {
+        window.WA_ROUTER.setScope('v2');
+        scheduleTextFonts();
+        return window.WA_V2_AGENT(user, {
+          onBack: ({ fromRoute = false } = {}) => {
+            if (!fromRoute) window.WA_ROUTER.push('/master/v2', { silent: true });
+            window.WA_ROUTER.setScope('master');
+            window.WA_MASTER(user);
+          },
+        });
+      }
       window.WA_ROUTER?.setScope('master');
       scheduleTextFonts();
       return window.WA_MASTER(user);
     }
-    if (landing) window.WA_ROUTER?.replace(landing, { silent: true });
+    // Step 3 V2 Canary Feature Flag routing for agents (instant 1-click fallback via ?v1=1).
+    const forceV1 = new URLSearchParams(location.search).get('v1') === '1';
+    if (!forceV1 && typeof window.WA_V2_AGENT === 'function') {
+      const flagRes = await request('/api/v2/me/flags', { timeout: 6000 }).catch(() => ({ status: 0, body: {} }));
+      if (flagRes.status === 200 && flagRes.body?.v2Workspace === true) {
+        const target = landing && window.WA_ROUTER?.match(landing).scope === 'v2' ? landing : '/v2/inbox';
+        window.WA_ROUTER?.replace(target, { silent: true });
+        window.WA_ROUTER?.setScope('v2');
+        scheduleTextFonts();
+        return window.WA_V2_AGENT(user);
+      }
+    }
+    if (landing && window.WA_ROUTER?.match(landing).scope === 'v2') {
+      window.WA_ROUTER?.replace('/dashboard', { silent: true });
+    } else if (landing) {
+      window.WA_ROUTER?.replace(landing, { silent: true });
+    }
     window.WA_ROUTER?.setScope('agent');
     let loaded, sharedRes;
     try {

@@ -394,6 +394,13 @@ function openCrmStore(file, { now = () => Date.now() } = {}) {
       created_at TEXT NOT NULL
     );
     CREATE INDEX IF NOT EXISTS idx_audit_target ON audit_log(target_type, target_id, id DESC);
+
+    CREATE TABLE IF NOT EXISTS v2_feature_flags (
+      username TEXT PRIMARY KEY,
+      v2_workspace INTEGER NOT NULL DEFAULT 0,
+      updated_by TEXT NOT NULL DEFAULT '',
+      updated_at TEXT NOT NULL
+    );
   `);
 
   // Idempotent migration for crm.db created before 'rep_name' kind existed in user_workspace_defs.
@@ -858,6 +865,59 @@ function openCrmStore(file, { now = () => Date.now() } = {}) {
     return rows.map(r => ({ kind: r.kind, id: r.item_id, data: safeJsonParse(r.data_json, {}) }));
   }
 
+  function deleteUserWorkspaceDef(userId, kind, itemId) {
+    db.prepare('DELETE FROM user_workspace_defs WHERE user_id = ? AND kind = ? AND item_id = ?')
+      .run(cleanStr(userId, 80), cleanStr(kind, 40), cleanStr(itemId, 80));
+  }
+
+  // ---- Per-user V2 Canary Feature Flags (zero schema touch on auth.db) ----
+  function getCanaryFlag(username) {
+    const uid = cleanStr(username, 80);
+    const r = db.prepare('SELECT * FROM v2_feature_flags WHERE username = ?').get(uid);
+    return r
+      ? { username: r.username, v2Workspace: Boolean(r.v2_workspace), updatedBy: r.updated_by || '', updatedAt: r.updated_at }
+      : { username: uid, v2Workspace: false, updatedBy: '', updatedAt: null };
+  }
+
+  function setCanaryFlag(username, { v2Workspace = false, actorUserId = 'system' } = {}) {
+    const uid = cleanStr(username, 80);
+    if (!uid) throw problem('invalid-request');
+    const ts = isoNow();
+    const flag = v2Workspace ? 1 : 0;
+    db.prepare(`INSERT INTO v2_feature_flags (username, v2_workspace, updated_by, updated_at)
+      VALUES (?, ?, ?, ?)
+      ON CONFLICT(username) DO UPDATE SET
+        v2_workspace = excluded.v2_workspace,
+        updated_by = excluded.updated_by,
+        updated_at = excluded.updated_at`).run(uid, flag, cleanStr(actorUserId, 80), ts);
+    logAudit(actorUserId, 'canary.flag_update', 'user', uid, { v2Workspace: Boolean(flag) });
+    return getCanaryFlag(uid);
+  }
+
+  function listCanaryFlags() {
+    return db.prepare('SELECT * FROM v2_feature_flags ORDER BY username ASC').all().map(r => ({
+      username: r.username,
+      v2Workspace: Boolean(r.v2_workspace),
+      updatedBy: r.updated_by || '',
+      updatedAt: r.updated_at,
+    }));
+  }
+
+  function updateSlotLiveMeta(slotId, { phoneE164 = '', sessions = null } = {}) {
+    const row = db.prepare('SELECT slot_id, phone_e164, meta_json FROM wa_slots WHERE slot_id = ?').get(cleanStr(slotId, 40));
+    if (!row) return null;
+    const meta = safeJsonParse(row.meta_json, {});
+    const nextMeta = { ...meta };
+    if (Array.isArray(sessions)) nextMeta.sessions = sessions;
+    const nextPhone = phoneE164 ? normalizePhone(phoneE164).e164 || row.phone_e164 : row.phone_e164;
+    const prevMetaJson = row.meta_json || '{}';
+    const nextMetaJson = JSON.stringify(nextMeta);
+    if (nextPhone === row.phone_e164 && nextMetaJson === prevMetaJson) return hydrateSlot(db.prepare('SELECT * FROM wa_slots WHERE slot_id = ?').get(row.slot_id));
+    db.prepare('UPDATE wa_slots SET phone_e164 = ?, meta_json = ?, updated_at = ? WHERE slot_id = ?')
+      .run(nextPhone, nextMetaJson, isoNow(), row.slot_id);
+    return hydrateSlot(db.prepare('SELECT * FROM wa_slots WHERE slot_id = ?').get(row.slot_id));
+  }
+
   function upsertTeamTagDef(kind, itemId, data) {
     db.prepare(`INSERT INTO team_tag_defs (kind, item_id, data_json, updated_at)
       VALUES (?, ?, ?, ?)
@@ -1076,6 +1136,65 @@ function openCrmStore(file, { now = () => Date.now() } = {}) {
   }
 
   // ---- Followups ----
+  function hydrateFollowup(r) {
+    if (!r) return null;
+    return {
+      id: r.id,
+      cuid: r.cuid,
+      siteId: r.site_id,
+      legacyId: r.legacy_id,
+      status: r.status,
+      dueAt: r.due_at,
+      note: r.note,
+      ownerUserId: r.owner_user_id,
+      createdBy: r.created_by,
+      completedAt: r.completed_at || null,
+      data: safeJsonParse(r.data_json, {}),
+      createdAt: r.created_at,
+      updatedAt: r.updated_at,
+      ...(r.customer_name !== undefined ? {
+        customer: {
+          cuid: r.cuid,
+          name: r.customer_name || '',
+          primaryPhone: r.primary_phone || '',
+          primaryEmail: r.primary_email || '',
+          tier: r.tier || '',
+          ownerUserId: r.customer_owner_user_id || null,
+        },
+      } : {}),
+    };
+  }
+
+  function getFollowupById(id) {
+    return hydrateFollowup(db.prepare('SELECT * FROM followups WHERE id = ?').get(cleanStr(id, 80)));
+  }
+
+  function listFollowups({ user, status = '', cuid = '', limit = 100 } = {}) {
+    const isMgr = user && (user.role === 'admin' || user.role === 'supervisor');
+    const lim = Math.max(1, Math.min(300, Math.floor(Number(limit) || 100)));
+    const clauses = [];
+    const bind = [];
+    if (!isMgr && user?.username) {
+      clauses.push('(c.owner_user_id = ? OR f.owner_user_id = ? OR EXISTS (SELECT 1 FROM customer_permissions cp WHERE cp.cuid = c.cuid AND cp.user_id = ? AND cp.can_view = 1))');
+      bind.push(user.username, user.username, user.username);
+    }
+    if (status && ['open', 'done', 'cancelled'].includes(status)) {
+      clauses.push('f.status = ?');
+      bind.push(status);
+    }
+    if (cuid) {
+      clauses.push('f.cuid = ?');
+      bind.push(cleanStr(cuid, 80));
+    }
+    const where = clauses.length ? 'WHERE ' + clauses.join(' AND ') : '';
+    const rows = db.prepare(`SELECT f.*, c.name AS customer_name, c.primary_phone, c.primary_email, c.tier, c.owner_user_id AS customer_owner_user_id
+      FROM followups f JOIN customers c ON c.cuid = f.cuid ${where}
+      ORDER BY CASE f.status WHEN 'open' THEN 0 WHEN 'done' THEN 1 ELSE 2 END ASC,
+        CASE WHEN f.due_at = '' THEN 1 ELSE 0 END ASC, f.due_at ASC, f.updated_at DESC
+      LIMIT ?`).all(...bind, lim);
+    return rows.map(hydrateFollowup);
+  }
+
   function upsertFollowup(input = {}) {
     const cuid = input.cuid;
     if (!cuid || !getCustomer(cuid)) throw problem('not-found');
@@ -1090,7 +1209,7 @@ function openCrmStore(file, { now = () => Date.now() } = {}) {
       db.prepare(`UPDATE followups SET status = ?, due_at = ?, note = ?, owner_user_id = ?, completed_at = ?, data_json = ?, updated_at = ? WHERE id = ?`)
         .run(status, cleanStr(input.dueAt || '', 40), cleanStr(input.note || '', 2000), cleanStr(input.ownerUserId || '', 80),
           input.completedAt ? cleanStr(input.completedAt, 40) : null, JSON.stringify(input.data || {}), ts, existing.id);
-      return db.prepare('SELECT * FROM followups WHERE id = ?').get(existing.id);
+      return hydrateFollowup(db.prepare('SELECT * FROM followups WHERE id = ?').get(existing.id));
     }
     const id = cleanStr(input.id || '', 80) || makeId('fu', now());
     db.prepare(`INSERT INTO followups (id, cuid, site_id, legacy_id, status, due_at, note, owner_user_id, created_by, completed_at, data_json, created_at, updated_at)
@@ -1100,7 +1219,7 @@ function openCrmStore(file, { now = () => Date.now() } = {}) {
       input.completedAt ? cleanStr(input.completedAt, 40) : null, JSON.stringify(input.data || {}),
       cleanStr(input.createdAt || ts, 40), ts
     );
-    return db.prepare('SELECT * FROM followups WHERE id = ?').get(id);
+    return hydrateFollowup(db.prepare('SELECT * FROM followups WHERE id = ?').get(id));
   }
 
   // ---- Cross-channel messages (idempotent by channel + slot_id + external_msg_id) ----
@@ -1136,8 +1255,27 @@ function openCrmStore(file, { now = () => Date.now() } = {}) {
     return { message: hydrateMessage(db.prepare('SELECT * FROM channel_messages WHERE id = ?').get(id)), duplicate: false };
   }
 
-  function listMessages(cuid, { channel = '', limit = 200 } = {}) {
+  function getMessageById(msgId) {
+    return hydrateMessage(db.prepare('SELECT * FROM channel_messages WHERE id = ?').get(cleanStr(msgId, 80)));
+  }
+
+  function updateMessageTranslation(msgId, translatedText) {
+    const id = cleanStr(msgId, 80);
+    const cur = db.prepare('SELECT * FROM channel_messages WHERE id = ?').get(id);
+    if (!cur) throw problem('not-found');
+    db.prepare('UPDATE channel_messages SET translated_text = ? WHERE id = ?').run(cleanStr(translatedText, 8000), id);
+    return hydrateMessage(db.prepare('SELECT * FROM channel_messages WHERE id = ?').get(id));
+  }
+
+  function listMessages(cuid, { channel = '', after = '', limit = 200 } = {}) {
     const lim = Math.max(1, Math.min(1000, Math.floor(Number(limit) || 200)));
+    const afterTs = cleanStr(after, 40);
+    if (afterTs) {
+      const rows = channel
+        ? db.prepare('SELECT * FROM channel_messages WHERE cuid = ? AND channel = ? AND sent_at > ? ORDER BY sent_at ASC LIMIT ?').all(cuid, channel, afterTs, lim)
+        : db.prepare('SELECT * FROM channel_messages WHERE cuid = ? AND sent_at > ? ORDER BY sent_at ASC LIMIT ?').all(cuid, afterTs, lim);
+      return rows.map(hydrateMessage);
+    }
     const rows = channel
       ? db.prepare('SELECT * FROM channel_messages WHERE cuid = ? AND channel = ? ORDER BY sent_at DESC LIMIT ?').all(cuid, channel, lim).reverse()
       : db.prepare('SELECT * FROM channel_messages WHERE cuid = ? ORDER BY sent_at DESC LIMIT ?').all(cuid, lim).reverse();
@@ -1340,6 +1478,11 @@ function openCrmStore(file, { now = () => Date.now() } = {}) {
     setUserCustomerPrefs,
     upsertUserWorkspaceDef,
     listUserWorkspaceDefs,
+    deleteUserWorkspaceDef,
+    getCanaryFlag,
+    setCanaryFlag,
+    listCanaryFlags,
+    updateSlotLiveMeta,
     upsertTeamTagDef,
     listTeamTagDefs,
     grantPermission,
@@ -1350,8 +1493,13 @@ function openCrmStore(file, { now = () => Date.now() } = {}) {
     listStoreProfiles,
     upsertOrder,
     upsertShipment,
+    hydrateFollowup,
+    getFollowupById,
+    listFollowups,
     upsertFollowup,
     appendMessage,
+    getMessageById,
+    updateMessageTranslation,
     listMessages,
     upsertActivity,
     listActivities,

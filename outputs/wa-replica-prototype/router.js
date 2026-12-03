@@ -14,6 +14,7 @@
   const FOLLOWUP_TABS = new Set(['todo', 'closed', 'history']);
   const MASTER_TABS = new Set(['overview', 'directory', 'shared', 'materials', 'admin', 'v2']);
   const TECH_TABS = new Set(['ai', 'usage', 'ops', 'jumps', 'system', 'v2']);
+  const V2_TABS = new Set(['inbox', 'pool', 'followups', 'orders', 'customers', 'notifications']);
 
   let navSeq = 0;
   let activeScope = null;
@@ -72,6 +73,20 @@
     }
     if (segs[0] === 'new-customer' && segs.length === 1) {
       return { ...base, name: 'agent.new-customer', scope: 'agent', view: 'inbox' };
+    }
+
+    // V2 Unified Agent Workspace routes (/v2, /v2/:tab, /v2/inbox/:cuid, /v2/customers/:cuid)
+    if (segs[0] === 'v2') {
+      if (segs.length === 1) {
+        return { ...base, name: 'v2.tab', scope: 'v2', params: { tab: 'inbox' }, canonical: '/v2/inbox' };
+      }
+      if (segs.length === 2 && V2_TABS.has(segs[1])) {
+        return { ...base, name: 'v2.tab', scope: 'v2', params: { tab: segs[1] } };
+      }
+      if (segs.length === 3 && (segs[1] === 'inbox' || segs[1] === 'customers') && segs[2]) {
+        return { ...base, name: 'v2.' + segs[1], scope: 'v2', params: { tab: segs[1], cuid: segs[2] } };
+      }
+      return { ...base, name: 'v2.tab', scope: 'v2', params: { tab: 'inbox' }, canonical: '/v2/inbox' };
     }
 
     // Tech Ops routes (/tech, /tech/:tab)
@@ -163,6 +178,13 @@
     } else if (name === 'tech.tab') {
       const t = TECH_TABS.has(params.tab) ? params.tab : 'ai';
       path = `/tech/${t}`;
+    } else if (name === 'v2.tab') {
+      const t = V2_TABS.has(params.tab) ? params.tab : 'inbox';
+      path = `/v2/${t}`;
+    } else if (name === 'v2.inbox') {
+      path = params.cuid ? `/v2/inbox/${encodeURIComponent(params.cuid)}` : '/v2/inbox';
+    } else if (name === 'v2.customers') {
+      path = params.cuid ? `/v2/customers/${encodeURIComponent(params.cuid)}` : '/v2/customers';
     }
 
     if (query && typeof query === 'object') {
@@ -302,9 +324,9 @@
     if (!route || route.scope === 'unknown' || route.scope === 'auth' || route.scope === 'root') return false;
     if (techEndpoint) return route.scope === 'tech';
     if (role === 'tech') return route.scope === 'tech';
-    if (role === 'agent') return route.scope === 'agent';
-    if (role === 'supervisor') return route.scope === 'master';
-    if (role === 'admin') return route.scope === 'master' || route.scope === 'tech';
+    if (role === 'agent') return route.scope === 'agent' || route.scope === 'v2';
+    if (role === 'supervisor') return route.scope === 'master' || route.scope === 'v2';
+    if (role === 'admin') return route.scope === 'master' || route.scope === 'tech' || route.scope === 'v2';
     return false;
   }
 
@@ -393,6 +415,7 @@
     FOLLOWUP_TABS,
     MASTER_TABS,
     TECH_TABS,
+    V2_TABS,
     match,
     current: () => match(),
     build,

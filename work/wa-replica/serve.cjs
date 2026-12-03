@@ -58,6 +58,7 @@ const SPA_ROUTE_PATTERNS = [
   /^\/master(?:\/(?:overview|directory|shared|materials|admin|v2))?$/,
   /^\/master\/sites\/[a-z0-9][a-z0-9-]*(?:\/chat\/[^/]+)?$/,
   /^\/tech(?:\/(?:ai|usage|ops|jumps|system|v2))?$/,
+  /^\/v2(?:\/(?:inbox|pool|followups|orders|customers|notifications)(?:\/[^/]+)?)?$/,
 ];
 const isSpaRoute = pathname => SPA_ROUTE_PATTERNS.some(re => re.test(pathname));
 

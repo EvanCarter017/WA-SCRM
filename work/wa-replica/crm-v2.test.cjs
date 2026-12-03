@@ -640,12 +640,18 @@ test('serve.cjs integration: master mounts V2 + SPA /master/v2 & /tech/v2 + plac
   const master = await startServer('master');
   const subsite = await startServer('mango');
   try {
-    // Master SPA routes for V2
+    // Master SPA routes for V2 (/master/v2, /tech/v2, /v2/inbox) and /v2-agent.js bundle
     const mHtml = await fetch(master.url + '/master/v2');
     assert.equal(mHtml.status, 200);
     assert.match(mHtml.headers.get('content-type') || '', /text\/html/);
     const tHtml = await fetch(master.url + '/tech/v2');
     assert.equal(tHtml.status, 200);
+    const v2Html = await fetch(master.url + '/v2/inbox');
+    assert.equal(v2Html.status, 200);
+    assert.match(await v2Html.text(), /\/v2-agent\.js/);
+    const v2JsRes = await fetch(master.url + '/v2-agent.js');
+    assert.equal(v2JsRes.status, 200);
+    assert.match(v2JsRes.headers.get('content-type') || '', /application\/javascript/);
 
     // Master placeholder hub returns 503 until secret configured
     const hubRes = await fetch(master.url + '/api/hub/events', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
@@ -724,6 +730,252 @@ test('V2 shadow bridge: tails wa-<slot>.db read-only, mirrors live inbound/outbo
     assert.equal(router.listSlots().find(s => s.slotId === 'mango').coldDayUsed, 1);
   } finally {
     store.close();
+    cleanup(dir);
+  }
+});
+
+test('V2 Step 3 bridge: live /api/sessions probe overrides stale disconnected event, filters @newsletter, resolves multi-account session, and supports reply/file/media cache', async () => {
+  const dir = tmpDir('wa-scrm-s3-bridge-');
+  const store = openCrmStore(path.join(dir, 'crm.db'));
+  const router = createCrmRouter(store);
+  try {
+    router.registerSlot({ slotId: 'guanghui', poolTag: 'default', lifecycleStage: 'active', connectionState: 'offline', hourlyColdLimit: 8, dailyColdLimit: 30 });
+    router.registerSlot({ slotId: 'lijun', poolTag: 'default', lifecycleStage: 'warming', connectionState: 'offline', hourlyColdLimit: 0, dailyColdLimit: 0 });
+
+    const wdb = new DatabaseSync(path.join(dir, 'wa-guanghui.db'));
+    wdb.exec(`
+      CREATE TABLE account (id TEXT PRIMARY KEY, session TEXT NOT NULL UNIQUE, hook TEXT NOT NULL, at TEXT NOT NULL);
+      CREATE TABLE event (seq INTEGER PRIMARY KEY AUTOINCREMENT, key TEXT NOT NULL UNIQUE, account TEXT NOT NULL, name TEXT NOT NULL, at TEXT NOT NULL, body TEXT NOT NULL);
+      INSERT INTO account VALUES ('acc_1', 'sess-1', 'h1', '2026-12-01T00:00:00Z'), ('acc_2', 'sess-2', 'h2', '2026-12-02T00:00:00Z');
+      INSERT INTO event (key, account, name, at, body) VALUES
+        ('s1', 'acc_2', 'session.status', '2026-12-02T15:34:19Z', '{"status":"disconnected"}'),
+        ('m_news', 'acc_2', 'message.received', '2026-12-03T22:10:00Z', '{"id":"false_120363316384410282@newsletter_AAA","chatId":"120363316384410282@newsletter","from":"120363316384410282@newsletter","kind":"channel","body":"Channel broadcast","fromMe":false,"isGroup":false}'),
+        ('m_img', 'acc_1', 'message.received', '2026-12-03T22:11:00Z', '{"id":"false_777@lid_IMG1","chatId":"777@lid","from":"777@lid","senderPhone":"13305559999","kind":"individual","type":"image","body":"","media":{"mimetype":"image/jpeg","sizeBytes":1234},"fromMe":false,"isGroup":false}');
+    `);
+    wdb.close();
+
+    fs.writeFileSync(path.join(dir, 'openwa-guanghui.env'), 'OPENWA_BASE_URL=http://wa-scrm-openwa-guanghui:2785\nOPENWA_API_KEY=gh-key\n');
+    fs.writeFileSync(path.join(dir, 'openwa-lijun.env'), 'OPENWA_BASE_URL=http://wa-scrm-openwa-lijun:2785\nOPENWA_API_KEY=lj-key\n');
+
+    const calls = [];
+    const fakeJpeg = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46, 0x00, 0x01, 0x01, 0x00]);
+    const fakeFetch = async (url, opts = {}) => {
+      calls.push({ url, method: opts.method || 'GET', headers: opts.headers || {}, body: opts.body ? JSON.parse(opts.body) : null });
+      if (url.endsWith('/api/sessions')) {
+        if (url.includes('lijun')) {
+          return { status: 200, json: async () => [{ id: 'sess-lj', name: 'lijun-1', status: 'ready', phone: '14699452756' }] };
+        }
+        return {
+          status: 200,
+          json: async () => [
+            { id: 'sess-2', name: 'gh-2', status: 'ready', phone: '14192104510' },
+            { id: 'sess-1', name: 'gh-1', status: 'ready', phone: '13039444124' },
+          ],
+        };
+      }
+      if (url.endsWith('/messages/reply')) return { status: 201, json: async () => ({ messageId: 'wamid_reply_1' }) };
+      if (url.endsWith('/messages/send-image')) return { status: 201, json: async () => ({ messageId: 'wamid_img_out_1' }) };
+      return { status: 404, json: async () => ({}) };
+    };
+
+    const bridge = createCrmBridge({ dir, store, router, pollMs: 0, fetchImpl: fakeFetch });
+    await bridge.refreshAllLiveSlots({ force: true });
+
+    // Live /api/sessions probe accurately marks online & captures phone without changing lijun warming/0 quota!
+    const gh = router.getSlot('guanghui');
+    assert.equal(gh.connectionState, 'online');
+    assert.equal(gh.phoneE164, '+14192104510');
+    assert.equal(gh.meta.sessions.length, 2);
+    const lj = router.getSlot('lijun');
+    assert.equal(lj.connectionState, 'online');
+    assert.equal(lj.lifecycleStage, 'warming');
+    assert.equal(lj.hourlyColdLimit, 0);
+    assert.equal(lj.dailyColdLimit, 0);
+
+    // Syncing events skips @newsletter and preserves [图片] placeholder + waAccount=acc_1
+    const syncRes = bridge.syncSlotOnce('guanghui', { initializeAtTail: false });
+    assert.equal(syncRes.mirrored, 1);
+    const cuid = store.findCuidByIdentity('phone', '+13305559999');
+    assert.ok(cuid);
+    assert.equal(store.db.prepare('SELECT COUNT(*) c FROM customers').get().c, 1); // Newsletter did NOT create a customer!
+    const msgs = store.listMessages(cuid);
+    assert.equal(msgs[0].bodyText, '[图片]');
+    assert.equal(msgs[0].media.waAccount, 'acc_1');
+
+    // Quoted reply on guanghui routes specifically to sess-1 (acc_1), NOT sess-2!
+    const repRes = await bridge.sendWhatsAppMessage({
+      cuid,
+      text: 'Got your photo!',
+      quotedMessageId: 'false_777@lid_IMG1',
+      requestId: 'req-abc-1',
+      actorUserId: 'guanghui',
+    });
+    assert.equal(repRes.ok, true);
+    assert.equal(repRes.isColdOutreach, false);
+    const replyCall = calls.find(c => c.url.endsWith('/messages/reply'));
+    assert.ok(replyCall);
+    assert.match(replyCall.url, /\/api\/sessions\/sess-1\/messages\/reply$/);
+    assert.equal(replyCall.headers['Idempotency-Key'], 'v2-guanghui-req-abc-1');
+    assert.equal(replyCall.body.quotedMessageId, 'false_777@lid_IMG1');
+
+    // File upload via sendWhatsAppFile detects JPEG magic bytes, caches in wa-media-v2, and serves via fetchMessageMedia
+    const fileRes = await bridge.sendWhatsAppFile({
+      cuid,
+      bytes: fakeJpeg,
+      mime: 'image/jpeg',
+      filename: 'proof.jpg',
+      caption: 'Shipping label',
+      requestId: 'req-file-1',
+      actorUserId: 'guanghui',
+    });
+    assert.equal(fileRes.ok, true);
+    assert.equal(fileRes.message.media.mediaType, 'image');
+    const fetched = await bridge.fetchMessageMedia({ message: fileRes.message });
+    assert.equal(fetched.kind, 'image/jpeg');
+    assert.equal(Buffer.compare(fetched.bytes, fakeJpeg), 0);
+  } finally {
+    store.close();
+    cleanup(dir);
+  }
+});
+
+test('V2 Step 3 HTTP API: canary flags, workspace repName/defs, followups CRUD, translation persistence, media ACL, and /v2 SPA', async () => {
+  const dir = tmpDir('wa-scrm-s3-api-');
+  const site = siteApi.create({ dir, siteId: 'master' });
+  const v2 = createCrmV2Api({ dir, site, enableBridge: false });
+
+  await site.auth.createUser({ username: 'admin', name: 'Admin', role: 'admin', password: 'Password123!', mustChange: false });
+  await site.auth.createUser({ username: 'alice', name: 'Alice', role: 'agent', site: 'alice', password: 'Password123!', mustChange: false });
+  await site.auth.createUser({ username: 'bob', name: 'Bob', role: 'agent', site: 'bob', password: 'Password123!', mustChange: false });
+  await site.auth.createUser({ username: 'techops', name: 'Tech', role: 'tech', password: 'Password123!', mustChange: false });
+
+  const adminToken = (await site.auth.signIn('admin', 'Password123!')).token;
+  const aliceToken = (await site.auth.signIn('alice', 'Password123!')).token;
+  const bobToken = (await site.auth.signIn('bob', 'Password123!')).token;
+  const techToken = (await site.auth.signIn('techops', 'Password123!')).token;
+
+  const server = http.createServer((req, res) => {
+    const pathname = new URL(req.url, 'http://localhost').pathname;
+    v2.handle(req, res, pathname);
+  });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  const url = `http://127.0.0.1:${server.address().port}`;
+  const COOKIE = siteApi.COOKIE;
+  const TECH_COOKIE = siteApi.TECH_COOKIE;
+  const call = async (method, p, token, body) => {
+    const res = await fetch(url + p, {
+      method,
+      headers: {
+        ...(token ? { Cookie: `${COOKIE}=${token}; ${TECH_COOKIE}=${token}` } : {}),
+        ...(body !== undefined ? { 'Content-Type': 'application/json' } : {}),
+      },
+      body: body !== undefined ? JSON.stringify(body) : undefined,
+    });
+    const text = await res.text();
+    let json = {};
+    try { json = JSON.parse(text); } catch {}
+    return { status: res.status, headers: res.headers, body: json, raw: text };
+  };
+
+  try {
+    // 1) Canary feature flags: default false, admin toggles true, agent/tech forbidden
+    const f0 = await call('GET', '/api/v2/me/flags', aliceToken);
+    assert.equal(f0.status, 200);
+    assert.equal(f0.body.v2Workspace, false);
+
+    assert.equal((await call('PUT', '/api/v2/canary/alice', aliceToken, { v2Workspace: true })).status, 403);
+    assert.equal((await call('PUT', '/api/v2/canary/alice', techToken, { v2Workspace: true })).status, 403);
+
+    const fSet = await call('PUT', '/api/v2/canary/alice', adminToken, { v2Workspace: true });
+    assert.equal(fSet.status, 200);
+    assert.equal(fSet.body.flag.v2Workspace, true);
+    assert.equal((await call('GET', '/api/v2/me/flags', aliceToken)).body.v2Workspace, true);
+
+    const canaryList = await call('GET', '/api/v2/canary', adminToken);
+    assert.equal(canaryList.status, 200);
+    assert.equal(canaryList.body.enabledCount, 1);
+    assert.equal(canaryList.body.agents.find(a => a.username === 'alice').v2Workspace, true);
+
+    // 2) Workspace repName & personal chat_group defs
+    assert.equal((await call('PUT', '/api/v2/workspace/rep-name', aliceToken, { repName: 'Jessica' })).status, 200);
+    assert.equal((await call('PUT', '/api/v2/workspace/defs', aliceToken, { kind: 'chat_group', id: 'cg_vip', data: { name: '重点复购' } })).status, 200);
+    const ws = await call('GET', '/api/v2/workspace', aliceToken);
+    assert.equal(ws.status, 200);
+    assert.equal(ws.body.repName, 'Jessica');
+    assert.equal(ws.body.chatGroups.length, 1);
+    assert.equal(ws.body.chatGroups[0].name, '重点复购');
+
+    // 3) Customer + followup CRUD + message translation persistence + incremental after= polling + media ACL
+    const created = await call('POST', '/api/v2/customers', aliceToken, { name: 'Clara', phone: '+14155551122', tier: 'S' });
+    assert.equal(created.status, 201);
+    const cuid = created.body.cuid;
+
+    const fuCreate = await call('POST', `/api/v2/customers/${cuid}/followups`, aliceToken, { note: 'Send tracking link', dueAt: '2026-12-05T10:00' });
+    assert.equal(fuCreate.status, 201);
+    const fuId = fuCreate.body.followup.id;
+
+    // Bob cannot see or mutate Alice's customer followup
+    assert.equal((await call('GET', '/api/v2/followups', bobToken)).body.items.length, 0);
+    assert.equal((await call('PATCH', `/api/v2/followups/${fuId}`, bobToken, { status: 'done' })).status, 403);
+
+    const fuDone = await call('PATCH', `/api/v2/followups/${fuId}`, aliceToken, { status: 'done' });
+    assert.equal(fuDone.status, 200);
+    assert.equal(fuDone.body.followup.status, 'done');
+    assert.ok(fuDone.body.followup.completedAt);
+
+    // Seed a cached WA image message and test translation + incremental polling + media ACL
+    const m1 = v2.store.appendMessage({
+      cuid,
+      channel: 'whatsapp',
+      slotId: 'alice',
+      externalMsgId: 'wamid_photo_1',
+      direction: 'in',
+      bodyText: 'Hola amigo',
+      media: { waAccount: 'acc_a', waChat: '14155551122@c.us', waMsgId: 'wamid_photo_1', mime: 'image/png', hasMedia: true },
+      sentAt: '2026-12-04T01:00:00.000Z',
+    }).message;
+    const m2 = v2.store.appendMessage({
+      cuid,
+      channel: 'whatsapp',
+      slotId: 'alice',
+      externalMsgId: 'wamid_txt_2',
+      direction: 'in',
+      bodyText: 'Need 2 bottles',
+      sentAt: '2026-12-04T01:05:00.000Z',
+    }).message;
+
+    // Incremental ?after= returns only m2
+    const inc = await call('GET', `/api/v2/customers/${cuid}/messages?after=${encodeURIComponent(m1.sentAt)}`, aliceToken);
+    assert.equal(inc.status, 200);
+    assert.equal(inc.body.messages.length, 1);
+    assert.equal(inc.body.messages[0].id, m2.id);
+
+    // Translation persistence
+    const tr = await call('PATCH', `/api/v2/messages/${m1.id}/translation`, aliceToken, { translatedText: '你好朋友' });
+    assert.equal(tr.status, 200);
+    assert.equal(tr.body.message.translatedText, '你好朋友');
+    assert.equal((await call('PATCH', `/api/v2/messages/${m1.id}/translation`, bobToken, { translatedText: 'hack' })).status, 403);
+
+    // Write valid PNG magic bytes into V1 wa-media-alice cache -> Alice gets 200 sandboxed PNG, Bob & Tech get 403!
+    const pngBytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d]);
+    const cacheDir = path.join(dir, 'wa-media-alice');
+    fs.mkdirSync(cacheDir, { recursive: true });
+    const mKey = crypto.createHash('sha256').update('acc_a\n14155551122@c.us\nwamid_photo_1').digest('hex');
+    fs.writeFileSync(path.join(cacheDir, mKey + '.bin'), pngBytes);
+    fs.writeFileSync(path.join(cacheDir, mKey + '.json'), JSON.stringify({ mime: 'image/png', name: 'receipt.png' }));
+
+    const mediaOk = await fetch(url + `/api/v2/media/${m1.id}`, { headers: { Cookie: `${COOKIE}=${aliceToken}` } });
+    assert.equal(mediaOk.status, 200);
+    assert.equal(mediaOk.headers.get('content-type'), 'image/png');
+    assert.equal(mediaOk.headers.get('content-security-policy'), "sandbox; default-src 'none'");
+    assert.equal(Buffer.compare(Buffer.from(await mediaOk.arrayBuffer()), pngBytes), 0);
+
+    assert.equal((await call('GET', `/api/v2/media/${m1.id}`, bobToken)).status, 403);
+    assert.equal((await call('GET', `/api/v2/media/${m1.id}`, techToken)).status, 403);
+  } finally {
+    await new Promise(r => server.close(r));
+    v2.close();
+    site.close();
     cleanup(dir);
   }
 });

@@ -9,7 +9,7 @@ const crypto = require('node:crypto');
 const path = require('node:path');
 const { openCrmStore, cleanStr, safeJsonParse, normalizePhone, normalizeEmail } = require('./crm-v2-store.cjs');
 const { createCrmRouter } = require('./crm-v2-router.cjs');
-const { createCrmBridge } = require('./crm-v2-bridge.cjs');
+const { createCrmBridge, MEDIA_FILE } = require('./crm-v2-bridge.cjs');
 const { migrateV1ToV2 } = require('./crm-v2-migrate.cjs');
 
 const SEC_HEADERS = {
@@ -19,6 +19,7 @@ const SEC_HEADERS = {
 };
 
 const MAX_BODY = 2 * 1024 * 1024;
+const MAX_UPLOAD_BODY = 16 * 1024 * 1024 + 4096;
 const HUB_REPLAY_WINDOW_MS = 5 * 60 * 1000;
 
 const ERROR_STATUS = {
@@ -41,8 +42,14 @@ const ERROR_STATUS = {
   'identity-conflict': 409,
   'slot-already-dead': 409,
   'slot-unavailable': 409,
+  'slot-offline': 409,
+  'slot-paused': 409,
+  'slot-dead': 409,
+  'no-available-slot-in-pool': 409,
+  'no-active-route': 409,
   'cold-outreach-quota-exceeded': 429,
   'too-long': 413,
+  'openwa-send-failed': 502,
   'hub-not-configured': 503,
   'source-dir-not-found': 404,
 };
@@ -67,7 +74,7 @@ function sameOriginOk(req) {
   }
 }
 
-function readRawBody(req, limit = MAX_BODY) {
+function readRawBuffer(req, limit = MAX_UPLOAD_BODY) {
   return new Promise((resolve, reject) => {
     const chunks = [];
     let total = 0;
@@ -79,9 +86,13 @@ function readRawBody(req, limit = MAX_BODY) {
       }
       chunks.push(chunk);
     });
-    req.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')));
+    req.on('end', () => resolve(Buffer.concat(chunks)));
     req.on('error', reject);
   });
+}
+
+function readRawBody(req, limit = MAX_BODY) {
+  return readRawBuffer(req, limit).then(buf => buf.toString('utf8'));
 }
 
 async function readJsonBody(req) {
@@ -563,6 +574,7 @@ function createCrmV2Api({
           });
         }
         if (req.method === 'GET' && sub === '/slots') {
+          if (url.searchParams.get('refresh') === '1') await bridge.refreshAllLiveSlots({ force: true }).catch(() => {});
           return sendJson(res, 200, {
             slots: router.listSlots({ poolTag: url.searchParams.get('poolTag') || '' }).map(sanitizeSlotForTech),
           });
@@ -631,9 +643,125 @@ function createCrmV2Api({
 
       if (req.method === 'GET' && sub === '/slots') {
         requireBusiness(req);
+        if (url.searchParams.get('refresh') === '1') await bridge.refreshAllLiveSlots({ force: true }).catch(() => {});
         return sendJson(res, 200, {
           slots: router.listSlots({ poolTag: url.searchParams.get('poolTag') || '' }),
         });
+      }
+
+      // ---- Canary Feature Flags & Workspace Defs (Layer 2 + repName parity) ----
+      if (req.method === 'GET' && sub === '/me/flags') {
+        const user = requireBusiness(req);
+        const flag = store.getCanaryFlag(user.username);
+        const isMgr = user.role === 'admin' || user.role === 'supervisor';
+        return sendJson(res, 200, {
+          username: user.username,
+          role: user.role,
+          v2Workspace: flag.v2Workspace,
+          canPreviewV2: isMgr || flag.v2Workspace,
+          updatedBy: flag.updatedBy,
+          updatedAt: flag.updatedAt,
+        });
+      }
+
+      if (req.method === 'GET' && sub === '/canary') {
+        requireManager(req);
+        const allUsers = typeof site.auth?.listUsers === 'function' ? site.auth.listUsers() : [];
+        const flagsByUser = new Map(store.listCanaryFlags().map(f => [f.username, f]));
+        const agents = allUsers
+          .filter(u => u.role === 'agent')
+          .map(u => {
+            const f = flagsByUser.get(u.username);
+            return {
+              username: u.username,
+              name: u.name,
+              site: u.site || u.username,
+              disabled: Boolean(u.disabled),
+              v2Workspace: Boolean(f?.v2Workspace),
+              updatedBy: f?.updatedBy || '',
+              updatedAt: f?.updatedAt || null,
+            };
+          });
+        return sendJson(res, 200, {
+          agents,
+          enabledCount: agents.filter(a => a.v2Workspace).length,
+          bridge: bridge.status(),
+          metrics: store.summaryMetrics(),
+        });
+      }
+
+      const canaryMatch = /^\/canary\/([a-z0-9][a-z0-9_.-]{0,63})$/i.exec(sub);
+      if (req.method === 'PUT' && canaryMatch) {
+        const mgr = requireManager(req);
+        if (mgr.role !== 'admin') throw Object.assign(new Error('forbidden'), { code: 'forbidden' });
+        const targetUser = canaryMatch[1].toLowerCase();
+        const body = await readJsonBody(req);
+        if (typeof body.v2Workspace !== 'boolean') throw Object.assign(new Error('invalid-request'), { code: 'invalid-request' });
+        const flag = store.setCanaryFlag(targetUser, { v2Workspace: body.v2Workspace, actorUserId: mgr.username });
+        return sendJson(res, 200, { ok: true, flag });
+      }
+
+      if (req.method === 'GET' && sub === '/agents') {
+        requireBusiness(req);
+        const allUsers = typeof site.auth?.listUsers === 'function' ? site.auth.listUsers() : [];
+        const agents = allUsers
+          .filter(u => u.role !== 'tech' && !u.disabled)
+          .map(u => ({ username: u.username, name: u.name, role: u.role, site: u.site || '' }));
+        return sendJson(res, 200, { agents });
+      }
+
+      if (req.method === 'GET' && sub === '/workspace') {
+        const user = requireBusiness(req);
+        const defs = store.listUserWorkspaceDefs(user.username);
+        const repRow = defs.find(d => d.kind === 'rep_name');
+        const allUsers = typeof site.auth?.listUsers === 'function' ? site.auth.listUsers() : [];
+        const agents = allUsers
+          .filter(u => u.role !== 'tech' && !u.disabled)
+          .map(u => ({ username: u.username, name: u.name, role: u.role, site: u.site || '' }));
+        return sendJson(res, 200, {
+          user: { username: user.username, name: user.name, role: user.role, site: user.site || '' },
+          repName: cleanStr(repRow?.data?.repName || '', 40),
+          chatGroups: defs.filter(d => d.kind === 'chat_group').map(d => ({ id: d.id, ...d.data })),
+          privateTagGroups: defs.filter(d => d.kind === 'private_tag_group').map(d => ({ id: d.id, ...d.data })),
+          privateTags: defs.filter(d => d.kind === 'private_tag').map(d => ({ id: d.id, ...d.data })),
+          teamTagDefs: store.listTeamTagDefs(),
+          canaryFlag: store.getCanaryFlag(user.username),
+          agents,
+          integrations: integrationPlaceholders(),
+          bridge: bridge.status(),
+        });
+      }
+
+      if (req.method === 'PUT' && sub === '/workspace/rep-name') {
+        const user = requireBusiness(req);
+        const body = await readJsonBody(req);
+        const repName = cleanStr(body.repName || '', 40);
+        store.upsertUserWorkspaceDef(user.username, 'rep_name', 'default', { repName });
+        return sendJson(res, 200, { ok: true, repName });
+      }
+
+      if (req.method === 'PUT' && sub === '/workspace/defs') {
+        const user = requireBusiness(req);
+        const body = await readJsonBody(req);
+        const kind = cleanStr(body.kind || '', 40);
+        const itemId = cleanStr(body.id || '', 80);
+        if (!['chat_group', 'private_tag_group', 'private_tag'].includes(kind) || !itemId || !body.data || typeof body.data !== 'object') {
+          throw Object.assign(new Error('invalid-request'), { code: 'invalid-request' });
+        }
+        store.upsertUserWorkspaceDef(user.username, kind, itemId, body.data);
+        return sendJson(res, 200, { ok: true, kind, id: itemId, data: body.data });
+      }
+
+      if (req.method === 'DELETE' && sub === '/workspace/defs') {
+        const user = requireBusiness(req);
+        const body = await readJsonBody(req);
+        const kind = cleanStr(body.kind || '', 40);
+        const itemId = cleanStr(body.id || '', 80);
+        if (!['chat_group', 'private_tag_group', 'private_tag'].includes(kind) || !itemId) {
+          throw Object.assign(new Error('invalid-request'), { code: 'invalid-request' });
+        }
+        store.deleteUserWorkspaceDef(user.username, kind, itemId);
+        return sendJson(res, 200, { ok: true });
       }
 
       if (req.method === 'POST' && sub === '/slots') {
@@ -700,7 +828,7 @@ function createCrmV2Api({
           if (!customer) throw Object.assign(new Error('not-found'), { code: 'not-found' });
           const storeProfiles = store.listStoreProfiles(cuid);
           const orders = store.db.prepare('SELECT * FROM orders WHERE cuid = ? ORDER BY updated_at DESC').all(cuid).map(store.hydrateOrder);
-          const followups = store.db.prepare('SELECT * FROM followups WHERE cuid = ? ORDER BY status ASC, due_at ASC').all(cuid);
+          const followups = store.db.prepare('SELECT * FROM followups WHERE cuid = ? ORDER BY status ASC, due_at ASC').all(cuid).map(store.hydrateFollowup);
           return sendJson(res, 200, {
             customer,
             prefs: store.getUserCustomerPrefs(user.username, cuid),
@@ -723,10 +851,104 @@ function createCrmV2Api({
         }
       }
 
-      const custAction = /^\/customers\/(cuid_[a-z0-9_]{8,48})\/(prefs|claim|assign|transfer|collaborators|route-preview|notes)$/i.exec(sub);
+      const custMessagesFile = /^\/customers\/(cuid_[a-z0-9_]{8,48})\/messages\/file$/i.exec(sub);
+      if (req.method === 'POST' && custMessagesFile) {
+        const cuid = custMessagesFile[1];
+        const user = requireBusiness(req);
+        if (!router.canUserAccessCustomer(user, cuid, 'message')) throw Object.assign(new Error('forbidden'), { code: 'forbidden' });
+        const ct = String(req.headers['content-type'] || '').split(';')[0].trim().toLowerCase();
+        if (ct !== 'application/octet-stream') {
+          req.resume();
+          throw Object.assign(new Error('invalid-request'), { code: 'invalid-request' });
+        }
+        const buf = await readRawBuffer(req, MAX_UPLOAD_BODY);
+        const nl = buf.subarray(0, 4096).indexOf(10);
+        if (nl < 2) throw Object.assign(new Error('invalid-request'), { code: 'invalid-request' });
+        let details = null;
+        try { details = JSON.parse(buf.subarray(0, nl).toString('utf8')); } catch {}
+        if (!details || typeof details !== 'object' || Array.isArray(details)) {
+          throw Object.assign(new Error('invalid-request'), { code: 'invalid-request' });
+        }
+        const bytes = buf.subarray(nl + 1);
+        const sent = await bridge.sendWhatsAppFile({
+          cuid,
+          bytes,
+          mime: cleanStr(details.type || '', 100),
+          filename: cleanStr(details.name || '', 140),
+          caption: cleanStr(details.caption || '', 1000),
+          requestId: cleanStr(details.requestId || '', 80),
+          actorUserId: user.username,
+          brandTag: cleanStr(details.brandTag || 'default', 40) || 'default',
+          preferredSlotId: cleanStr(details.preferredSlotId || '', 40),
+          allowWarmingFallback: details.allowWarmingFallback === true,
+        });
+        return sendJson(res, 201, sent);
+      }
+
+      const custAction = /^\/customers\/(cuid_[a-z0-9_]{8,48})\/(prefs|claim|assign|transfer|collaborators|route-preview|notes|messages|followups|avatar)$/i.exec(sub);
       if (custAction) {
         const [, cuid, action] = custAction;
         const user = requireBusiness(req);
+        if (action === 'messages' && req.method === 'GET') {
+          if (!router.canUserAccessCustomer(user, cuid, 'view')) throw Object.assign(new Error('forbidden'), { code: 'forbidden' });
+          const messages = store.listMessages(cuid, {
+            channel: cleanStr(url.searchParams.get('channel') || '', 32),
+            after: cleanStr(url.searchParams.get('after') || '', 40),
+            limit: Number(url.searchParams.get('limit')) || 200,
+          });
+          return sendJson(res, 200, { messages });
+        }
+        if (action === 'messages' && req.method === 'POST') {
+          if (!router.canUserAccessCustomer(user, cuid, 'message')) throw Object.assign(new Error('forbidden'), { code: 'forbidden' });
+          const body = await readJsonBody(req);
+          const sent = await bridge.sendWhatsAppMessage({
+            cuid,
+            text: body.text,
+            quotedMessageId: body.quotedMessageId || '',
+            requestId: body.requestId || '',
+            actorUserId: user.username,
+            brandTag: cleanStr(body.brandTag || 'default', 40) || 'default',
+            preferredSlotId: cleanStr(body.preferredSlotId || '', 40),
+            allowWarmingFallback: body.allowWarmingFallback === true,
+          });
+          return sendJson(res, 201, sent);
+        }
+        if (action === 'followups' && req.method === 'POST') {
+          if (!router.canUserAccessCustomer(user, cuid, 'followup')) throw Object.assign(new Error('forbidden'), { code: 'forbidden' });
+          const body = await readJsonBody(req);
+          const fu = store.upsertFollowup({
+            cuid,
+            status: body.status || 'open',
+            dueAt: body.dueAt || '',
+            note: body.note || '',
+            ownerUserId: cleanStr(body.ownerUserId || user.username, 80),
+            createdBy: user.username,
+            data: body.data && typeof body.data === 'object' ? body.data : {},
+          });
+          store.upsertActivity({
+            cuid,
+            text: `安排跟进：${cleanStr(body.note || body.dueAt || '待跟进', 160)}`,
+            actor: user.name || user.username,
+            timeLabel: '刚刚',
+          });
+          return sendJson(res, 201, { followup: fu });
+        }
+        if (action === 'avatar' && req.method === 'GET') {
+          if (!router.canUserAccessCustomer(user, cuid, 'view')) throw Object.assign(new Error('forbidden'), { code: 'forbidden' });
+          const pic = await bridge.fetchCustomerAvatar({ cuid });
+          if (!pic?.bytes) {
+            res.writeHead(204, { ...SEC_HEADERS, 'Cache-Control': 'private, max-age=600' });
+            return res.end();
+          }
+          res.writeHead(200, {
+            'Content-Type': pic.mime,
+            'Content-Length': pic.bytes.length,
+            'Content-Security-Policy': "sandbox; default-src 'none'",
+            'Cache-Control': 'private, max-age=3600',
+            ...SEC_HEADERS,
+          });
+          return res.end(pic.bytes);
+        }
         if (action === 'prefs' && req.method === 'PUT') {
           if (!router.canUserAccessCustomer(user, cuid, 'view')) throw Object.assign(new Error('forbidden'), { code: 'forbidden' });
           const body = await readJsonBody(req);
@@ -787,6 +1009,80 @@ function createCrmV2Api({
         }
       }
 
+      const msgTransMatch = /^\/messages\/([a-z0-9_]{6,80})\/translation$/i.exec(sub);
+      if (req.method === 'PATCH' && msgTransMatch) {
+        const user = requireBusiness(req);
+        const msg = store.getMessageById(msgTransMatch[1]);
+        if (!msg) throw Object.assign(new Error('not-found'), { code: 'not-found' });
+        if (!router.canUserAccessCustomer(user, msg.cuid, 'view')) throw Object.assign(new Error('forbidden'), { code: 'forbidden' });
+        const body = await readJsonBody(req);
+        const updated = store.updateMessageTranslation(msg.id, cleanStr(body.translatedText || '', 8000));
+        return sendJson(res, 200, { message: updated });
+      }
+
+      const mediaMatch = /^\/media\/([a-z0-9_]{6,80})$/i.exec(sub);
+      if (req.method === 'GET' && mediaMatch) {
+        const user = requireBusiness(req);
+        const msg = store.getMessageById(mediaMatch[1]);
+        if (!msg) throw Object.assign(new Error('not-found'), { code: 'not-found' });
+        if (!router.canUserAccessCustomer(user, msg.cuid, 'view')) throw Object.assign(new Error('forbidden'), { code: 'forbidden' });
+        const found = await bridge.fetchMessageMedia({ message: msg });
+        const shown = Boolean(found.kind) && url.searchParams.get('download') !== '1';
+        const fileName = found.name || (found.kind ? 'whatsapp.' + (MEDIA_FILE[found.kind] || 'bin') : 'whatsapp-file');
+        res.writeHead(200, {
+          'Content-Type': shown ? found.kind : 'application/octet-stream',
+          'Content-Length': found.bytes.length,
+          'Content-Disposition': shown ? 'inline' : `attachment; filename*=UTF-8''${encodeURIComponent(fileName)}`,
+          'Content-Security-Policy': "sandbox; default-src 'none'",
+          'Cache-Control': 'private, max-age=31536000, immutable',
+          ...SEC_HEADERS,
+        });
+        return res.end(found.bytes);
+      }
+
+      if (req.method === 'GET' && sub === '/followups') {
+        const user = requireBusiness(req);
+        const items = store.listFollowups({
+          user,
+          status: cleanStr(url.searchParams.get('status') || '', 24),
+          cuid: cleanStr(url.searchParams.get('cuid') || '', 80),
+          limit: Number(url.searchParams.get('limit')) || 100,
+        });
+        return sendJson(res, 200, { items });
+      }
+
+      const fuMatch = /^\/followups\/([a-z0-9_]{4,80})$/i.exec(sub);
+      if (req.method === 'PATCH' && fuMatch) {
+        const user = requireBusiness(req);
+        const existing = store.getFollowupById(fuMatch[1]);
+        if (!existing) throw Object.assign(new Error('not-found'), { code: 'not-found' });
+        if (!router.canUserAccessCustomer(user, existing.cuid, 'followup')) throw Object.assign(new Error('forbidden'), { code: 'forbidden' });
+        const body = await readJsonBody(req);
+        const nextStatus = body.status !== undefined ? body.status : existing.status;
+        const completedAt = nextStatus === 'done'
+          ? (existing.completedAt || store.isoNow())
+          : (nextStatus === 'open' ? null : existing.completedAt);
+        const updated = store.upsertFollowup({
+          id: existing.id,
+          cuid: existing.cuid,
+          status: nextStatus,
+          dueAt: body.dueAt !== undefined ? body.dueAt : existing.dueAt,
+          note: body.note !== undefined ? body.note : existing.note,
+          ownerUserId: body.ownerUserId !== undefined ? body.ownerUserId : existing.ownerUserId,
+          completedAt,
+          data: body.data !== undefined ? body.data : existing.data,
+        });
+        if (nextStatus !== existing.status) {
+          store.upsertActivity({
+            cuid: existing.cuid,
+            text: `更新跟进状态为 ${nextStatus}${updated.note ? '：' + updated.note.slice(0, 80) : ''}`,
+            actor: user.name || user.username,
+            timeLabel: '刚刚',
+          });
+        }
+        return sendJson(res, 200, { followup: updated });
+      }
+
       if (req.method === 'GET' && sub === '/pool') {
         requireBusiness(req);
         return sendJson(res, 200, queryPool(url.searchParams));
@@ -829,7 +1125,11 @@ function createCrmV2Api({
       if (status === 500) {
         console.error(`crm-v2 request failed route=${req.method} ${pathname} error=${err?.code || err?.message || err}`);
       }
-      return sendJson(res, status, { error: code });
+      const extra = {};
+      if (err?.reason) extra.reason = err.reason;
+      if (err?.slotId) extra.slotId = err.slotId;
+      if (err?.upstreamStatus) extra.upstreamStatus = err.upstreamStatus;
+      return sendJson(res, status, { error: code, ...extra });
     }
   }
 

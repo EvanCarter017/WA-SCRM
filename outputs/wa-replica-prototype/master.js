@@ -10,6 +10,7 @@
   const icon = name => `<span class="icon" data-icon="${name}" aria-hidden="true"></span>`;
   const get = path => fetch(path).then(async response => ({ status: response.status, body: await response.json().catch(() => ({})) }), () => ({ status: 0, body: {} }));
   const post = (path, body) => fetch(path, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) }).then(async response => ({ status: response.status, body: await response.json().catch(() => ({})) }), () => ({ status: 0, body: {} }));
+  const put = (path, body) => fetch(path, { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) }).then(async response => ({ status: response.status, body: await response.json().catch(() => ({})) }), () => ({ status: 0, body: {} }));
   const sharedWrite = (method, body) => fetch('/api/site/shared', { method, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) }).then(async response => ({ status: response.status, body: await response.json().catch(() => ({})) }), () => ({ status: 0, body: {} }));
   const matWrite = (method, subPath, { json, binary } = {}) => fetch('/api/site/materials' + subPath, {
     method,
@@ -124,7 +125,7 @@
     },
     shared: { version: 0, priceList: null, quickReplies: [], tagGroups: [], personas: [], defaultPersona: '' },
     materials: { loaded: false, zones: [], groups: [], items: [], zone: 'public', type: 'all', group: '', query: '' },
-    v2: { loaded: false, loading: false, status: null, pool: null, orders: null, dryRun: null, dryRunBusy: false },
+    v2: { loaded: false, loading: false, status: null, pool: null, orders: null, canary: null, canaryBusy: '', dryRun: null, dryRunBusy: false },
     pendingPrice: null,
     idleExpanded: false,
     provisioned: false,
@@ -1518,7 +1519,7 @@
     if (state.open) {
       mainBody = siteHTML();
     } else if (state.tab === 'v2') {
-      mainBody = `<div class="fid-master-bar"><div><h1>${esc(curTitle)}</h1><p>${esc(curDesc)}</p></div><div class="ms-bar-ops"><button type="button" class="fid-btn blue" data-master="v2DryRun"${state.v2.dryRunBusy ? ' disabled' : ''}>${icon('Sparkles')}${state.v2.dryRunBusy ? '演练中…' : '运行 V1→V2 只读迁移演练'}</button><button type="button" class="fid-btn" data-master="reload">${icon('RefreshCw')}刷新</button></div></div>${v2HTML()}`;
+      mainBody = `<div class="fid-master-bar"><div><h1>${esc(curTitle)}</h1><p>${esc(curDesc)}</p></div><div class="ms-bar-ops"><button type="button" class="fid-btn gradient" data-master="v2OpenWorkspace">${icon('MessageSquare')}进入 V2 工作台体验</button><button type="button" class="fid-btn blue" data-master="v2DryRun"${state.v2.dryRunBusy ? ' disabled' : ''}>${icon('Sparkles')}${state.v2.dryRunBusy ? '演练中…' : '运行 V1→V2 只读迁移演练'}</button><button type="button" class="fid-btn" data-master="reload">${icon('RefreshCw')}刷新</button></div></div>${v2HTML()}`;
     } else if (state.tab === 'directory') {
       mainBody = `<div class="fid-master-bar"><div><h1>${esc(curTitle)}</h1><p>${esc(curDesc)}</p></div><div class="ms-bar-ops"><button type="button" class="fid-btn" data-master="reload">${icon('RefreshCw')}刷新全团数据</button></div></div>${directoryHTML()}`;
     } else if (state.tab === 'shared') {
@@ -1860,6 +1861,38 @@
       const res = await matWrite('DELETE', '/item', { json: { ids: [id] } });
       if (res.status === 200) await reloadMaterials();
     },
+    v2OpenWorkspace: () => {
+      if (typeof window.WA_V2_AGENT !== 'function') return say('V2 工作台脚本尚未加载，请刷新页面。');
+      state.active = false;
+      if (state.timer) { clearInterval(state.timer); state.timer = null; }
+      if (state.poll) { clearInterval(state.poll); state.poll = null; }
+      window.WA_ROUTER?.push('/v2/inbox', { silent: true });
+      window.WA_ROUTER?.setScope('v2');
+      window.WA_V2_AGENT(state.user, {
+        onBack: ({ fromRoute = false } = {}) => {
+          if (!fromRoute) window.WA_ROUTER?.push('/master/v2', { silent: true });
+          window.WA_ROUTER?.setScope('master');
+          window.WA_MASTER(state.user);
+        },
+      });
+    },
+    v2ToggleCanary: async username => {
+      if (state.user?.role !== 'admin') return say('仅管理员可调整账号 V2 灰度开关。');
+      if (!username || state.v2.canaryBusy) return;
+      const cur = (state.v2.canary?.agents || []).find(a => a.username === username);
+      const next = !cur?.v2Workspace;
+      state.v2.canaryBusy = username;
+      render();
+      const res = await put(`/api/v2/canary/${encodeURIComponent(username)}`, { v2Workspace: next });
+      state.v2.canaryBusy = '';
+      if (res.status === 200) {
+        say(next ? `已为 ${username} 开启 V2 灰度工作台（下次登录生效，页面内支持 10 秒切回 V1）。` : `已为 ${username} 关闭 V2 灰度，恢复 V1 子站。`);
+        await loadV2(true);
+      } else {
+        say('切换灰度开关失败：' + (res.body?.error || res.status));
+        render();
+      }
+    },
     v2DryRun: async () => {
       if (state.v2.dryRunBusy) return;
       state.v2.dryRunBusy = true;
@@ -1893,16 +1926,18 @@
     if (state.v2.loading && !force) return;
     state.v2.loading = true;
     if (!state.v2.loaded) render();
-    const [stRes, poolRes, ordRes] = await Promise.all([
+    const [stRes, poolRes, ordRes, canRes] = await Promise.all([
       get('/api/v2/status'),
       get('/api/v2/pool?limit=30'),
       get('/api/v2/orders?limit=30'),
+      get('/api/v2/canary'),
     ]);
     state.v2.loading = false;
     state.v2.loaded = true;
     state.v2.status = stRes.status === 200 ? stRes.body : null;
     state.v2.pool = poolRes.status === 200 ? poolRes.body : null;
     state.v2.orders = ordRes.status === 200 ? ordRes.body : null;
+    state.v2.canary = canRes.status === 200 ? canRes.body : null;
     if (state.tab === 'v2') render();
   }
 
@@ -1947,9 +1982,27 @@
       <p class="fid-master-note">校验：零丢客 ${dr.checks?.zeroCustomerDrop ? '✅ PASS' : '❌ FAIL'} · 零丢消息 ${dr.checks?.zeroMessageDrop ? '✅ PASS' : '❌ FAIL'} · lijun 养号零配额保护 ${dr.checks?.lijunProtected ? '✅ PASS' : '❌ FAIL'}</p>
     </section>` : '';
 
+    const bridge = state.v2.status.bridge || {};
+    const canaryAgents = state.v2.canary?.agents || [];
+    const isAdmin = state.user?.role === 'admin';
+    const canaryRows = canaryAgents.length
+      ? canaryAgents.map(a => `<tr>
+          <td><strong>${esc(a.name || a.username)}</strong> <small style="color:#6b7280">(${esc(a.username)})</small></td>
+          <td>${a.v2Workspace ? '<span class="fid-master-badge is-on">V2 灰度工作台</span>' : '<span class="fid-master-badge">V1 稳定子站</span>'}</td>
+          <td>${a.updatedBy ? `${esc(a.updatedBy)} · ${esc(String(a.updatedAt || '').slice(0, 16).replace('T', ' '))}` : '默认 V1'}</td>
+          <td>${isAdmin
+            ? `<button type="button" class="fid-btn slim${a.v2Workspace ? '' : ' blue'}" data-master="v2ToggleCanary" data-id="${esc(a.username)}"${state.v2.canaryBusy === a.username ? ' disabled' : ''}>${a.v2Workspace ? '退回 V1' : '切入 V2 灰度'}</button>`
+            : '<span style="color:#6b7280;font-size:12px">仅管理员可切换</span>'}</td>
+        </tr>`).join('')
+      : '<tr><td colspan="4" style="text-align:center;color:#6b7280;padding:12px">暂无员工账号</td></tr>';
+
     return `<div class="ms-admin-stack">
       <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:12px">${cards}</div>
       ${dryRunCard}
+      <section class="fid-master-card">
+        <div class="ms-card-toolbar"><div class="ms-card-title"><h2>${icon('SlidersHorizontal')}Step 3 · 按账号 V2 灰度切流开关（10 秒回滚）</h2><span>影子桥接 ${bridge.running ? '运行中' : '未启动'}（已扫描事件 ${bridge.totalEventsProcessed || 0} · 镜像消息 ${bridge.totalMessagesMirrored || 0} · 实时探活槽位 ${bridge.liveCachedSlots || 0}）· 关闭开关或点页面右上角按钮即可秒退 V1</span></div></div>
+        <div style="overflow-x:auto"><table class="fid-table" style="width:100%"><thead><tr><th>客服账号</th><th>当前运行模式</th><th>最近切换记录</th><th>操作</th></tr></thead><tbody>${canaryRows}</tbody></table></div>
+      </section>
       <section class="fid-master-card">
         <div class="ms-card-toolbar"><div class="ms-card-title"><h2>${icon('UsersRound')}公海与换号抢救池（${state.v2.pool?.total || 0}）</h2><span>老号人工确认报废释放后按 P0/P1/P2 分级，空窗期新消息与新订单自动置顶不丢失</span></div></div>
         <div style="overflow-x:auto"><table class="fid-table" style="width:100%"><thead><tr><th>客户 / cuid</th><th>全局等级</th><th>优先级 / 空窗期状态</th><th>原归属客服</th><th>操作</th></tr></thead><tbody>${poolRows}</tbody></table></div>
@@ -1972,6 +2025,20 @@
       window.WA_TECH(state.user, {
         onBack: ({ fromRoute = false } = {}) => {
           if (!fromRoute) window.WA_ROUTER?.push('/master/overview', { silent: true });
+          window.WA_ROUTER?.setScope('master');
+          window.WA_MASTER(state.user);
+        },
+      });
+      return;
+    }
+    if (route.scope === 'v2' && typeof window.WA_V2_AGENT === 'function') {
+      state.active = false;
+      if (state.timer) { clearInterval(state.timer); state.timer = null; }
+      if (state.poll) { clearInterval(state.poll); state.poll = null; }
+      window.WA_ROUTER?.setScope('v2');
+      window.WA_V2_AGENT(state.user, {
+        onBack: ({ fromRoute = false } = {}) => {
+          if (!fromRoute) window.WA_ROUTER?.push('/master/v2', { silent: true });
           window.WA_ROUTER?.setScope('master');
           window.WA_MASTER(state.user);
         },
