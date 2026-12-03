@@ -115,6 +115,7 @@
       $('.skip-link').hidden = true;
       if (landing) window.WA_ROUTER?.replace(landing, { silent: true });
       window.WA_ROUTER?.setScope('tech');
+      scheduleTextFonts();
       return window.WA_TECH(user, { apiPrefix: '/tech' });
     }
     // Tech ops lands in the dedicated isolated Tech Ops Console (zero customer/chat access).
@@ -123,6 +124,7 @@
       $('.skip-link').hidden = true;
       if (landing) window.WA_ROUTER?.replace(landing, { silent: true });
       window.WA_ROUTER?.setScope('tech');
+      scheduleTextFonts();
       return window.WA_TECH(user);
     }
     // A supervisor or an administrator gets the supervisor page (master.js) instead of the app: the employees
@@ -133,6 +135,7 @@
       if (landing) window.WA_ROUTER?.replace(landing, { silent: true });
       if (user.role === 'admin' && landing && window.WA_ROUTER?.match(landing).scope === 'tech' && typeof window.WA_TECH === 'function') {
         window.WA_ROUTER.setScope('tech');
+        scheduleTextFonts();
         return window.WA_TECH(user, {
           onBack: () => {
             window.WA_ROUTER.push('/master/overview', { silent: true });
@@ -142,6 +145,7 @@
         });
       }
       window.WA_ROUTER?.setScope('master');
+      scheduleTextFonts();
       return window.WA_MASTER(user);
     }
     if (landing) window.WA_ROUTER?.replace(landing, { silent: true });
@@ -843,6 +847,7 @@
     window.WA_START();
     // A new sub-site, or one with a new member entry, is saved right away.
     save(data);
+    scheduleTextFonts();
   }
 
   let signingIn = false;
@@ -2163,6 +2168,45 @@
       }, { passive: true });
     }
   })();
+
+  // Deferred, sequential, low-priority loader for HarmonyOS Sans SC (unmodified Huawei TTF files, plan 081).
+  // Keeps first-screen load 100% free of the 11.2 MB font payload so app.js and API calls never suffer HTTP/2
+  // head-of-line blocking; loads Regular (400) then Bold (700) sequentially once the workspace is idle, and
+  // reuses the server's 1-year immutable disk cache on repeat visits.
+  let textFontsScheduled = false;
+  function scheduleTextFonts() {
+    if (textFontsScheduled || typeof FontFace !== 'function' || !document.fonts) return;
+    const conn = navigator.connection;
+    if (conn?.saveData || /^(slow-2g|2g)$/i.test(String(conn?.effectiveType || ''))) return;
+    textFontsScheduled = true;
+    const idleWait = ms => new Promise(resolve => {
+      setTimeout(() => {
+        if (typeof requestIdleCallback === 'function') requestIdleCallback(() => resolve(), { timeout: 4000 });
+        else resolve();
+      }, ms);
+    });
+    const loadWeight = async (weight, url) => {
+      const res = await fetch(url, { priority: 'low', credentials: 'same-origin' });
+      if (!res.ok) return false;
+      const buf = await res.arrayBuffer();
+      const face = new FontFace('HarmonyOS Sans SC', buf, { style: 'normal', weight, display: 'swap' });
+      await face.load();
+      document.fonts.add(face);
+      return true;
+    };
+    (async () => {
+      try {
+        if (document.readyState !== 'complete') {
+          await new Promise(resolve => window.addEventListener('load', resolve, { once: true }));
+        }
+        await idleWait(2500);
+        const ok = await loadWeight('400', '/fonts/HarmonyOS_Sans_SC_Regular.ttf');
+        if (!ok) return;
+        await idleWait(2500);
+        await loadWeight('700', '/fonts/HarmonyOS_Sans_SC_Bold.ttf');
+      } catch {}
+    })();
+  }
 
   begin();
 })();

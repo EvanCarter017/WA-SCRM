@@ -353,8 +353,12 @@ assert(read(path.join(emojiFontDir, 'noto-color-emoji-OFL.txt')).includes('SIL O
 const builtCss = read(path.join(out, 'app.css'));
 for (const file of emojiParts) assert(builtCss.includes(`src:url("fonts/${file}") format("woff2") tech(color-COLRv1); unicode-range:U+`), `app.css must name ${file}`);
 assert.equal((builtCss.match(/font-family:"SCRM Emoji"/g) || []).length, 11, 'app.css must have the eleven parts of the emoji font');
-for (const [weight, file] of [[400, 'HarmonyOS_Sans_SC_Regular.ttf'], [700, 'HarmonyOS_Sans_SC_Bold.ttf']]) {
-  assert(builtCss.includes(`@font-face { font-family:"HarmonyOS Sans SC"; font-style:normal; font-weight:${weight}; font-display:swap; src:url("fonts/${file}") format("truetype"); }`), `app.css must name ${file}`);
+for (const file of ['HarmonyOS_Sans_SC_Regular.ttf', 'HarmonyOS_Sans_SC_Bold.ttf']) {
+  assert(!builtCss.includes(file), `app.css must not eagerly @font-face load ${file} on first paint`);
+  assert(bootSource.includes(`/fonts/${file}`), `fidelity-boot.js must defer-load /fonts/${file} asynchronously after first render`);
+}
+for (const required of ["function scheduleTextFonts()", "fetch(url, { priority: 'low', credentials: 'same-origin' })", "new FontFace('HarmonyOS Sans SC', buf, { style: 'normal', weight, display: 'swap' })", "document.fonts.add(face);"]) {
+  assert(bootSource.includes(required), `fidelity-boot.js is missing deferred font loader piece: ${required}`);
 }
 assert(builtCss.includes('font-family:"HarmonyOS Sans SC",system-ui,-apple-system,"Segoe UI","Microsoft YaHei","SCRM Emoji",sans-serif;'), 'the text font must come first, the emoji font after the fonts of the text');
 for (const page of [path.join(__dirname, 'fidelity-index.html'), path.join(out, 'index.html')]) {
