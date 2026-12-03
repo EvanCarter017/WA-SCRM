@@ -605,7 +605,7 @@
         close();
         toast(`已发送素材「${item.title}」。`);
       } else {
-        if (res.error === 'request-conflict') operationsView.sendReq.delete(reqKey);
+        if (!res.open) operationsView.sendReq.delete(reqKey);
         toast(res.message || '发送失败，请重试。');
       }
     } catch {

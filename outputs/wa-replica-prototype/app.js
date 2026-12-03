@@ -2512,7 +2512,7 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
         close();
         toast(`已发送素材「${item.title}」。`);
       } else {
-        if (res.error === 'request-conflict') operationsView.sendReq.delete(reqKey);
+        if (!res.open) operationsView.sendReq.delete(reqKey);
         toast(res.message || '发送失败，请重试。');
       }
     } catch {
@@ -2971,11 +2971,17 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
     if (face.family.replace(/"/g, '') === 'HarmonyOS Sans SC') face.loaded.then(() => { if (openwaAtEnd) openwaShowEnd(); }, () => {});
   });
 
+  function openwaCanResend(m) {
+    if (!m || m.side !== 'out' || m.file || (m.type && m.type !== 'text')) return false;
+    if (m.status === 'unknown') return Boolean(m.request);
+    return m.status === 'failed' && Boolean(m.text);
+  }
+
   // The mark after the time of a message the employee sent.
   function openwaMessageMark(m) {
     if (m.status === 'sending') return icon('Clock3') + '<span>发送中</span>';
-    if (m.status === 'failed') return `<span class="openwa-mark warn">${icon('TriangleAlert')}未发送</span><button type="button" class="link" data-action="openwaResend" ${fidActionID(m.id)}>重试</button>`;
-    if (m.status === 'unknown') return `<span class="openwa-mark warn">${icon('ClockAlert')}结果待确认</span><button type="button" class="link" data-action="openwaResend" ${fidActionID(m.id)}>重试</button>`;
+    if (m.status === 'failed') return `<span class="openwa-mark warn">${icon('TriangleAlert')}未发送</span>` + (openwaCanResend(m) ? `<button type="button" class="link" data-action="openwaResend" ${fidActionID(m.id)}>重试</button>` : '');
+    if (m.status === 'unknown') return `<span class="openwa-mark warn">${icon('ClockAlert')}结果待确认</span>` + (openwaCanResend(m) ? `<button type="button" class="link" data-action="openwaResend" ${fidActionID(m.id)}>重试</button>` : '');
     if (m.status === 'read' || m.status === 'played') return `<span class="openwa-mark read">${icon('CheckCheck')}已读</span>`;
     return icon(m.status === 'delivered' ? 'CheckCheck' : 'Check');
   }
@@ -3707,13 +3713,31 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
   };
 
   // ---- sending ----
+  // Confirmed failures (WA ack -1, send-refused, not-connected, request-conflict) never delivered the message, or
+  // already closed out the old idempotency row on the server: mint a fresh requestId and drop the dead WA id and
+  // locked target so Retry performs a genuine new send (using the latest c.waChat, e.g. @lid). Ambiguous 'unknown'
+  // outcomes keep the original requestId and locked target (m.to) so Retry stays idempotent and never double-sends.
+  function openwaPrepareResend(m) {
+    if (!openwaCanResend(m)) return false;
+    if (m.status === 'failed') {
+      m.request = nextId('r');
+      delete m.wa;
+      delete m.to;
+    }
+    delete m.error;
+    m.status = 'sending';
+    return true;
+  }
+
   // One press of the send button is one request: repeating it with the same id never sends twice.
   async function openwaDeliver(c, message) {
     const digits = fidPhoneDigits(c.phone);
-    const answer = c.waChat || digits.length >= 7
+    const to = message.to || c.waChat || (digits.length >= 7 ? digits + '@c.us' : '');
+    if (to) message.to = to;
+    const answer = to
       ? await openwaCall('POST', 'send', {
           account: c.account,
-          to: c.waChat || digits + '@c.us',
+          to,
           text: message.text,
           requestId: message.request,
           ...(message.quoted?.id ? { quotedMessageId: message.quoted.id } : {}),
@@ -3724,13 +3748,20 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
       // The feed may have brought the same message first: keep this one and what the feed learned about it.
       const twin = list.find(m => m !== message && m.wa === answer.body.messageId);
       if (twin) data.messages[c.id] = list.filter(m => m !== twin);
-      Object.assign(message, { wa: answer.body.messageId, at: openwaAfterHandoffAt(list, answer.body.timestamp), status: twin?.status || (message.status === 'sending' ? 'sent' : message.status) });
+      const sentAt = openwaAfterHandoffAt(list, answer.body.timestamp);
+      Object.assign(message, { wa: answer.body.messageId, at: sentAt, time: openwaClock(sentAt), status: twin?.status || (message.status === 'sending' ? 'sent' : message.status) });
       delete message.error;
+      delete message.to;
+      const nextList = data.messages[c.id] || [];
+      nextList.sort((x, y) => (x.at || 0) - (y.at || 0));
+      if (nextList.at(-1) === message) Object.assign(c, { preview: message.text, last: message.time, lastAt: message.at });
       openwaLearnChatFromSend(c, answer.body.messageId);
     } else {
-      const open = answer.status === 0 || answer.status === 502 || answer.body.error === 'outcome-unknown';
-      Object.assign(message, { status: open ? 'unknown' : 'failed', error: answer.body.error || 'network' });
-      toast(open ? '发送结果待确认，可稍后在消息旁重试。' : answer.body.error === 'not-connected' ? '号码未连接，消息没有发出。' : answer.body.error === 'no-number' ? '这位客户没有可用的 WhatsApp 号码。' : '消息没有发出，可在消息旁重试。');
+      const errCode = answer.body?.error || 'network';
+      const open = answer.status === 0 || answer.status === 502 || errCode === 'outcome-unknown';
+      Object.assign(message, { status: open ? 'unknown' : 'failed', error: errCode });
+      if (!open) delete message.to;
+      toast(open ? '发送结果待确认，可稍后在消息旁重试。' : errCode === 'not-connected' ? '号码未连接，消息没有发出。' : errCode === 'no-number' ? '这位客户没有可用的 WhatsApp 号码。' : '消息没有发出，可在消息旁重试。');
     }
     persist();
     openwaRefresh();
@@ -5731,8 +5762,12 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
   async function openwaSendFile(c, item, text, caption) {
     const digits = fidPhoneDigits(c.phone);
     // The same press repeated is the same request; with another caption it is a new one.
+    const captionChanged = item.caption !== caption;
     if (item.caption !== caption) Object.assign(item, { caption, request: nextId('r') });
-    const details = JSON.stringify({ account: c.account, to: c.waChat || digits + '@c.us', requestId: item.request, name: item.file.name, type: item.file.type, caption });
+    if (captionChanged) delete item.to;
+    const to = item.to || c.waChat || digits + '@c.us';
+    item.to = to;
+    const details = JSON.stringify({ account: c.account, to, requestId: item.request, name: item.file.name, type: item.file.type, caption });
     let answer;
     try {
       const response = await fetch('/api/wa/send-file', { method: 'POST', headers: { 'Content-Type': 'application/octet-stream' }, body: new Blob([details, '\n', item.file]) });
@@ -5742,6 +5777,7 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
     }
     if (answer.status !== 200) {
       const open = answer.status === 0 || answer.status === 502 || answer.body.error === 'outcome-unknown';
+      if (!open) { item.request = nextId('r'); delete item.to; }
       return open ? '发送结果待确认。文件还在消息框上方，再按一次发送即可，不会重复发出。' : answer.body.error === 'not-connected' ? '号码未连接，文件没有发出。' : answer.status === 413 ? '文件超过 16 MB，无法从这里发送。' : '文件没有发出，可再按一次发送。';
     }
     const sent = answer.body, shown = caption || openwaMediaText[sent.type];
@@ -5794,7 +5830,7 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
         : err === 'not-connected' ? '号码未连接，文件没有发出。'
         : answer.status === 413 ? '文件超过 16 MB，无法发送。'
         : '文件没有发出，可重试。';
-      return { ok: false, error: err, message };
+      return { ok: false, error: err, open, message };
     }
     const sent = answer.body, shown = cleanCaption || openwaMediaText[sent.type];
     const list = data.messages[c.id] ??= conversationMessages(c);
@@ -6796,9 +6832,9 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
     },
     openwaResend:id=>{
       const c = selectedCustomer(), m = c && (data.messages[c.id] || []).find(m => m.id === id);
-      if (!m || !['failed', 'unknown'].includes(m.status) || !m.request) return;
+      if (!openwaCanResend(m)) return;
       if (account(c.account)?.state !== 'online') return toast('号码尚未连接，暂时不能重试。');
-      m.status = 'sending';
+      openwaPrepareResend(m);
       persist();
       openwaRefresh();
       openwaDeliver(c, m);
@@ -10876,7 +10912,7 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
     current.sending = false;
     current.sendingRequestId = '';
     current.sendingText = '';
-    if (res.error === 'request-conflict') { opt.requestId = ''; opt.requestText = ''; }
+    if (!res.open) { opt.requestId = ''; opt.requestText = ''; }
     current.sendError = res.message || '发送失败，可重试。';
     aiRefreshCandidates(c, true);
     toast(current.sendError);

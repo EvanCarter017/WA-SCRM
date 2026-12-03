@@ -1060,7 +1060,7 @@
     current.sending = false;
     current.sendingRequestId = '';
     current.sendingText = '';
-    if (res.error === 'request-conflict') { opt.requestId = ''; opt.requestText = ''; }
+    if (!res.open) { opt.requestId = ''; opt.requestText = ''; }
     current.sendError = res.message || '发送失败，可重试。';
     aiRefreshCandidates(c, true);
     toast(current.sendError);
