@@ -259,7 +259,7 @@ for (const required of ['const aiWantsTranslation = (message, language) => aiTra
   assert(aiSource.includes(required), `fidelity-ai.js is missing ${required}`);
 }
 assert.equal((aiSource.match(/aiRun\('translate\.inbound'/g) || []).length, 2, 'messages are translated in one place (the line), the words of a voice note in another');
-for (const required of ["...(outgoing === text ? { translatedTo: aiSettings().readLanguage } : {}) };", "if (!e.history && e.type === 'text' && e.text) aiTranslateInbound(c, message);", 'delete m.translatedTo;']) {
+for (const required of ["...(outgoing === text && aiLikelyInReadLanguage(outgoing, aiSettings().readLanguage) ? { translatedTo: aiSettings().readLanguage } : {}) };", "if (!e.history && e.type === 'text' && e.text) aiTranslateInbound(c, message);", 'delete m.translatedTo;']) {
   assert(openwaSource.includes(required), `fidelity-openwa.js is missing ${required}`);
 }
 for (const required of ["new DatabaseSync(path.join(dir, 'ai-translations.db'))", "const translationKey = (to, text) => crypto.createHash('sha256').update(to + '\\n' + text).digest('hex');", "if (typeof known === 'string') return { text: known, inputChars: text.length, cached: true };", 'store?.put(key, translated);']) {
@@ -555,7 +555,7 @@ assert(appJs.includes("caption=openwaCaption(c,m),") && appJs.includes("<div cla
 // A file is attached to a message and sent with it: the button stands where the baseline had its made-up one, the
 // file goes to the server as it is, what the page sends is marked like every message, and what was just sent or
 // has just arrived stays in view.
-for (const required of ['function openwaAttachButton() {', "fetch('/api/wa/send-file', { method: 'POST', headers: { 'Content-Type': 'application/octet-stream' }, body: new Blob([details, '\\n', item.file]) })", 'if (held) return openwaSendFiles(c, held, text, outgoing);', "if (item.caption !== caption) Object.assign(item, { caption, request: nextId('r') });", 'const OPENWA_FILES_MAX = 10;', "for (let first = true; held.list.length && !failed; first = false) failed = await openwaSendFile(c, held.list[0], first ? text : '', first ? caption : '');", 'for (const id of Object.keys(ui.attachments)) delete ui.attachments[id];', 'if (e.fromMe && openwaFiles.get(c.id)?.sending) message.translatedTo = aiSettings().readLanguage;', 'if (box && box.contains(event.target) && openwaAtEnd) openwaShowEnd();', 'requestAnimationFrame(openwaShowEnd);']) {
+for (const required of ['function openwaAttachButton() {', "fetch('/api/wa/send-file', { method: 'POST', headers: { 'Content-Type': 'application/octet-stream' }, body: new Blob([details, '\\n', item.file]) })", 'if (held) return openwaSendFiles(c, held, text, outgoing);', "if (item.caption !== caption) Object.assign(item, { caption, request: nextId('r') });", 'const OPENWA_FILES_MAX = 10;', "for (let first = true; held.list.length && !failed; first = false) failed = await openwaSendFile(c, held.list[0], first ? text : '', first ? caption : '');", 'for (const id of Object.keys(ui.attachments)) delete ui.attachments[id];', 'if (e.fromMe && openwaFiles.get(c.id)?.sending && aiLikelyInReadLanguage(message.text, aiSettings().readLanguage)) message.translatedTo = aiSettings().readLanguage;', 'if (box && box.contains(event.target) && openwaAtEnd) openwaShowEnd();', 'requestAnimationFrame(openwaShowEnd);']) {
   assert(openwaSource.includes(required), `fidelity-openwa.js is missing ${required}`);
 }
 for (const required of ["<div class=\"composer-input\">'+openwaAttachButton()+'<textarea id=\"composer-text\"", 'enabled=online&&(d.text.trim()||ui.attachment);']) {
@@ -654,7 +654,7 @@ assert(!aiSource.includes('AI_SHORTCUT_TAKEN'), 'any key can be the shortcut: no
 // the reply's translation back (plan 063 undone); two workspaces of a server show the same translation back, which
 // the relay keeps once; a translation on its way is shared by a request for the same one, so that two workspaces
 // asking at the same moment get the same words.
-for (const required of ['if (caption === text) message.translatedTo = aiSettings().readLanguage;', "else for (const field of ['translatedTo', 'translated']) delete message[field];"]) {
+for (const required of ['if (caption === text && aiLikelyInReadLanguage(caption, aiSettings().readLanguage)) message.translatedTo = aiSettings().readLanguage;', "else for (const field of ['translatedTo', 'translated']) delete message[field];"]) {
   assert(openwaSource.includes(required), `fidelity-openwa.js is missing ${required}`);
   assert(appJs.includes(required), `app.js is missing ${required}`);
 }

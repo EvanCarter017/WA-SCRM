@@ -3080,12 +3080,11 @@
       list.push(message);
       list.sort((x, y) => (x.at || 0) - (y.at || 0));
     }
-    // A caption that went out as it was typed is marked as read in the reading language and never asked for. One
-    // that was put into the customer's language is translated back into the reading language after it is sent,
-    // like a message sent from the phone (plan 066): what shows under it is what the customer reads.
+    // A caption that went out as it was typed skips translation only when already in the reading language;
+    // raw foreign text or a reply translated into the customer's language is translated back after sending (plan 066).
     Object.assign(message, { text: shown, type: sent.type, ...(sent.file ? { file: sent.file } : {}) });
     openwaLearnChatFromSend(c, sent.messageId);
-    if (caption === text) message.translatedTo = aiSettings().readLanguage;
+    if (caption === text && aiLikelyInReadLanguage(caption, aiSettings().readLanguage)) message.translatedTo = aiSettings().readLanguage;
     else for (const field of ['translatedTo', 'translated']) delete message[field];
     if (list.at(-1) === message) Object.assign(c, { preview: shown, last: message.time, lastAt: message.at });
     c.unread = 0;
@@ -3157,10 +3156,9 @@
     if (typeof aiClearCandidates === 'function') aiClearCandidates(c.id, false);
     const reply = openwaReplyMap.get(c.id) || null;
     if (reply) openwaReplyMap.delete(c.id);
-    // What the employee sends from here as it was typed is marked as read in the reading language and never asked
-    // for. A reply that was put into the customer's language is translated back into the reading language after
-    // it is sent, like a message sent from the phone (plan 066): what shows under it is what the customer reads.
-    const message = { id: nextId('m'), side: 'out', text: outgoing, time: openwaClock(), at: Date.now(), request: nextId('r'), status: 'sending', ...(reply ? { quoted: { id: reply.id, localId: reply.localId, side: reply.side, sender: reply.sender, body: reply.body } } : {}), ...(outgoing === text ? { translatedTo: aiSettings().readLanguage } : {}) };
+    // Raw outbound sends skip translation only when already written in the reading language; pasted/typed foreign
+    // text and replies put into the customer's language are translated back into the reading language after sending (plan 066).
+    const message = { id: nextId('m'), side: 'out', text: outgoing, time: openwaClock(), at: Date.now(), request: nextId('r'), status: 'sending', ...(reply ? { quoted: { id: reply.id, localId: reply.localId, side: reply.side, sender: reply.sender, body: reply.body } } : {}), ...(outgoing === text && aiLikelyInReadLanguage(outgoing, aiSettings().readLanguage) ? { translatedTo: aiSettings().readLanguage } : {}) };
     (data.messages[c.id] ??= conversationMessages(c)).push(message);
     Object.assign(c, { preview: outgoing, last: message.time, lastAt: message.at, unread: 0 });
     ui.drafts[c.id] = { text: '', translated: '', source: '' };
@@ -3495,7 +3493,7 @@
     if (e.adReferral) openwaApplyAdReferral(c, e.adReferral);
     // A file this page is sending comes through the feed before the server has answered: it is the page's own
     // message, marked like everything the page sends.
-    if (e.fromMe && openwaFiles.get(c.id)?.sending) message.translatedTo = aiSettings().readLanguage;
+    if (e.fromMe && openwaFiles.get(c.id)?.sending && aiLikelyInReadLanguage(message.text, aiSettings().readLanguage)) message.translatedTo = aiSettings().readLanguage;
     const sendingGhost = e.fromMe && typeof aiSendingCandidateInfo === 'function' ? aiSendingCandidateInfo(c.id) : null;
     if (sendingGhost && sendingGhost.text.trim() === String(e.text || '').trim()) message.request = sendingGhost.requestId;
     list.push(message);

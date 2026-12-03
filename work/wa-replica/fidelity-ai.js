@@ -225,6 +225,47 @@
     return '';
   }
 
+  // Whether a text is already written in the reading language so raw outbound sends can skip redundant translation.
+  // Raw pasted/typed foreign text (e.g. English when readLanguage is 中文) returns false and gets translated below.
+  function aiLikelyInReadLanguage(text, language) {
+    const bare = String(text || '').replace(/https?:\/\/\S+|\S+@\S+/g, ' ').trim();
+    if (!bare) return true;
+    const lang = String(language || '').trim();
+    const count = re => (bare.match(re) || []).length;
+    if (/中文|Chinese/i.test(lang)) {
+      const han = count(/\p{Script=Han}/gu);
+      const other = count(/\p{L}/gu) - han;
+      return han > 0 && han >= Math.min(3, Math.ceil(other * 0.2));
+    }
+    if (/日本語|Japanese/i.test(lang)) {
+      return count(/[\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Han}]/gu) > 0;
+    }
+    if (/한국어|Korean/i.test(lang)) return count(/\p{Script=Hangul}/gu) > 0;
+    if (/Русский|Russian/i.test(lang)) return count(/\p{Script=Cyrillic}/gu) > 0;
+    if (/العربية|Arabic/i.test(lang)) return count(/\p{Script=Arabic}/gu) > 0;
+    return false;
+  }
+
+  // One-time cleanup for historical outbound foreign messages that were previously marked translatedTo without
+  // a translation simply because they were pasted/sent raw (outgoing === text).
+  function aiBackfillSkippedOutboundTranslations() {
+    if (data.outTransBackfill === 1) return false;
+    let cleared = 0;
+    for (const list of Object.values(data.messages || {})) {
+      if (!Array.isArray(list)) continue;
+      for (const m of list) {
+        if (!m || m.side !== 'out' || m.translated || !m.translatedTo || !aiTranslatable(m)) continue;
+        if (!aiLikelyInReadLanguage(m.text, m.translatedTo)) {
+          delete m.translatedTo;
+          cleared += 1;
+        }
+      }
+    }
+    data.outTransBackfill = 1;
+    if (cleared > 0) persist();
+    return cleared > 0;
+  }
+
   // Whether a message has words to translate: not the note that stands for a picture or a file, not a
   // withdrawn message, not a text without letters. A transcribed incoming voice note translates its transcript.
   const aiVoiceText = m => ((m.type === 'voice' || m.type === 'audio') && m.transcript ? String(m.transcript).trim() : '');
@@ -1641,4 +1682,5 @@
     if (c) aiAutoTranscribeConversation(c);
   };
 
+  aiBackfillSkippedOutboundTranslations();
   aiDetectRelay();
