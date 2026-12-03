@@ -1,6 +1,6 @@
 # WA-SCRM V2 架构升级与零中断迁移定稿方案
 
-> **文档状态**：最终评审定稿版（已启动 Step 1 落地实施）  
+> **文档状态**：V2 架构升级（Step 1 – Step 3 + OpenWA v0.35.0 滚动升级 + 直连 Webhook + 全员切流）**已全部上线生效**，等待 Step 4 外部独立站 / 邮件网关 / 17TRACK 点亮接入  
 > **核心定位**：将 WA-SCRM 从「按员工分库、账号绑人的单通道工具（V1）」升级为**「统一幂等客户数据底座（`cuid`）+ 细粒度权限节点 + 池化无主 WhatsApp 通信中间件 + 邮件双通道跟进 + 全局订单流转中心（V2）」**，并做到 **V1 → V2 全程零重启现有 OpenWA 容器、零重新扫码、10 秒可回滚**。  
 > **配套阅读**：独立站 / ERP 对接规范详见 [storefront-erp-integration-prd-v2.md](file:///d:/SCRM/docs/storefront-erp-integration-prd-v2.md)
 
@@ -128,7 +128,7 @@ flowchart TB
 
 | 阶段 | 核心交付 | 现网影响与回滚保障 |
 | :--- | :--- | :--- |
-| **Step 1：V2 底座、风控路由与前端占位体系（当前执行）** | 1. 在 `wa-scrm-master` 增量落盘 `crm-v2-store.cjs`、`crm-v2-router.cjs`、`crm-v2-migrate.cjs`、`crm-v2-api.cjs`（挂载 `/api/v2/*`、`/tech/api/v2/*`、占位 `/api/hub/events`）<br>2. 前端增量挂载非阻断 V2 占位工作台入口（公海抢救池、号池养号/报废控制台、订单中心与 12 项指纹/邮件占位面板）<br>3. 全量 V1 + V2 自动化单元测试全绿 | **影响：0**<br>完全不改动现有 V1 `/api/data`、`/api/wa/*`、`site-*.db` 与 OpenWA 容器 |
-| **Step 2：离线只读副本迁移演练 + OpenWA 无重启桥接** | 1. 在生产 5 个 `site-*.db` 的只读快照副本上跑通幂等归并脚本，生成全部 `cuid`、`legacy_customer_map`、跨站撞单合并（取高 `tier`、并集标签/跟进、双通道留痕、原早建联者为 `owner` + 另一方为 `collaborator`）与《迁移对账报告》<br>2. OpenWA 零重启桥接：`wa-scrm-master` 直连内网 OpenWA 发送，过渡期 `wa-scrm-site-*` 旁路透传入站 Hook 至 Master | **影响：0**<br>先审对账报告再正式落盘；现有 5 个 OpenWA 全程不重启不重扫 |
-| **Step 3：按账号 Feature Flag 灰度切流（10 秒回退）** | 1. 管理员/单测账号先切 V2 跑真流量 3–5 天，验证收发、翻译、ACL 协作、号池限流与公海抢救全链路<br>2. 逐个客服切 V2；老 `site-*.db` 只读留档备份 ≥14 天；待未来凌晨维护窗再统一更新 OpenWA `SSRF_ALLOWED_HOSTS` 并优雅下线 `wa-scrm-site-*` | **风险：极低**<br>发现异常切换 Flag 10 秒退回 V1 |
-| **Step 4：独立站 / 邮件网关 / 17TRACK 点亮接入** | 独立站按 PRD 接通 `POST /api/hub/events` 与只读补拉，配通邮件网关（Resend/SES + Cloudflare Email Worker），数据灌入 Step 1 已建好的表与占位 UI 直接点亮 | **影响：低**<br>底座已稳，纯增量灌流 |
+| **Step 1：V2 底座、风控路由与前端占位体系（✅ 已上线）** | 1. 在 `wa-scrm-master` 增量落盘 `crm-v2-store.cjs`、`crm-v2-router.cjs`、`crm-v2-migrate.cjs`、`crm-v2-api.cjs`（挂载 `/api/v2/*`、`/tech/api/v2/*`、占位 `/api/hub/events`）<br>2. 前端增量挂载非阻断 V2 占位工作台入口（公海抢救池、号池养号/报废控制台、订单中心与 12 项指纹/邮件占位面板）<br>3. 全量 V1 + V2 自动化单元测试全绿 | **影响：0**<br>完全不改动现有 V1 `/api/data`、`/api/wa/*`、`site-*.db` 与 OpenWA 容器 |
+| **Step 2：离线幂等迁移 + OpenWA 无重启桥接 + 实时探活（✅ 已上线）** | 1. 完成生产 5 个 `site-*.db` 幂等归并（428 → 373 唯一 `cuid`、44 组跨站撞单合并、8,793 消息、218 互动轨迹、`repName` 保留），零丢客零丢消息<br>2. Master 影子桥接与 `/api/sessions` 实时探活、过滤 `@newsletter` 频道噪音、多号容器精准回源路由与主站媒体/头像代理 | **影响：0**<br>支持多次幂等增量同步（`/api/v2/migration/sync`） |
+| **Step 3：V2 完整工作台 + OpenWA `v0.35.0` 双 SSRF 直连 + 全员切流（✅ 已上线）** | 1. V2 统一工作台补齐毫秒级长轮询事件推送（`/api/v2/events`）、主站直连 Webhook（`/api/v2/wa/hook/:slotId`，Nginx 外网层 404 隔离）、语音转文字 STT、已读双勾回执与表情回应、发送保护、首页大盘与公共价格表<br>2. 停机静默归档卷备份（`/home/ubuntu/workspace/backups/v2-cutover-20261204/`）后，已将 `digua`/`yang`/`mango`/`guanghui` 滚动升至 `wa-scrm-openwa:0.35.0-ctwa` 并开通双 SSRF 与直连 Master Webhook（0 重扫码）；**`lijun` 全程未重启且锁定 `warming`（0/0 配额）**<br>3. 全体 5 名客服（`digua`/`guanghui`/`lijun`/`mango`/`yang`）已切入 V2 统一工作台 | **回滚保障：10 秒可退**<br>页面右上角保留「10 秒切回 V1」（`?v1=1`），管理员可在 `/master/v2` 秒关单账号开关；5 个 `wa-scrm-site-*` 容器与全量数据库/卷快照保留 ≥14 天观察期后再优雅下线 |
+| **Step 4：独立站 / 邮件网关 / 17TRACK 点亮接入（待外部凭证）** | 独立站按 PRD 接通 `POST /api/hub/events` 与只读补拉，配通邮件网关（Resend/SES + Cloudflare Email Worker）与 17TRACK，数据灌入已建好的表与占位 UI 直接点亮 | **影响：低**<br>底座已稳，纯增量灌流 |
