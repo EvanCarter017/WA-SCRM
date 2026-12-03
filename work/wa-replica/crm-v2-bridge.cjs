@@ -196,6 +196,9 @@ function createCrmBridge({
   };
 
   const liveSessionCache = new Map(); // slotId -> { at, sessions, online, phoneE164 }
+  const directWebhookSlots = new Set(); // slots that have received real-time direct webhooks
+  const lastHttpPollAt = new Map(); // slotId -> ms
+  const HTTP_FALLBACK_POLL_MS = 25000;
   const v2MediaDir = path.join(dir, 'wa-media-v2');
   const mediaKeyFor = (slotId, account, chat, msgId) =>
     crypto.createHash('sha256').update(`${account || slotId}\n${chat}\n${msgId}`).digest('hex');
@@ -265,6 +268,58 @@ function createCrmBridge({
     }
   }
 
+  // Lightweight read-only OpenWA HTTP fallback poller for slots without direct Master webhook yet (e.g., untouched lijun).
+  // Allows retiring wa-scrm-site-lijun cleanly with ZERO restart of wa-scrm-openwa-lijun!
+  async function pollOpenwaHttpChats(slotId) {
+    if (directWebhookSlots.has(slotId)) return { slotId, skipped: 'direct-webhook-active' };
+    const last = lastHttpPollAt.get(slotId) || 0;
+    if (now() - last < HTTP_FALLBACK_POLL_MS) return { slotId, skipped: 'cooldown' };
+    lastHttpPollAt.set(slotId, now());
+    const env = readOpenwaEnv(dir, slotId);
+    if (!env || typeof fetchImpl !== 'function') return { slotId, skipped: 'no-env' };
+    const live = liveSessionCache.get(slotId);
+    const readySessions = (live?.sessions || []).filter(s => isOnlineStatus(s.status));
+    if (!readySessions.length) return { slotId, skipped: 'not-online' };
+
+    let mirrored = 0;
+    for (const sess of readySessions) {
+      try {
+        const chatsRes = await fetchImpl(`${env.baseUrl}/api/sessions/${encodeURIComponent(sess.id)}/chats?limit=15`, {
+          headers: { 'X-API-Key': env.apiKey },
+          signal: AbortSignal.timeout(8000),
+        });
+        if (chatsRes.status !== 200) continue;
+        const chats = await chatsRes.json().catch(() => []);
+        const waAccount = resolveAccountIdBySession(slotId, sess.id);
+        for (const ch of Array.isArray(chats) ? chats.slice(0, 12) : []) {
+          const cid = cleanStr(ch?.id || ch?.chatId || '', 120).toLowerCase();
+          if (!cid || ch?.isGroup || cid.endsWith('@g.us') || cid.endsWith('@newsletter') || cid === 'status@broadcast') continue;
+          const hRes = await fetchImpl(`${env.baseUrl}/api/sessions/${encodeURIComponent(sess.id)}/messages/${encodeURIComponent(cid)}/history?limit=6`, {
+            headers: { 'X-API-Key': env.apiKey },
+            signal: AbortSignal.timeout(8000),
+          });
+          if (hRes.status !== 200) continue;
+          const msgs = await hRes.json().catch(() => []);
+          for (const m of Array.isArray(msgs) ? msgs : []) {
+            if (!m || !m.id) continue;
+            const evName = m.fromMe ? 'message.sent' : 'message.received';
+            const out = applyWaEventPayload({
+              slotId,
+              eventName: evName,
+              rawBody: { ...m, chatId: m.chatId || cid, kind: m.kind || 'individual' },
+              atIso: store.isoNow(),
+              waAccount,
+              allowSessionState: false,
+            });
+            if (out?.mirrored) mirrored += 1;
+          }
+        }
+      } catch {}
+    }
+    if (mirrored > 0) totalMessagesMirrored += mirrored;
+    return { slotId, mirrored };
+  }
+
   async function refreshAllLiveSlots({ force = false } = {}) {
     if (liveProbeInFlight) return [];
     liveProbeInFlight = true;
@@ -273,6 +328,10 @@ function createCrmBridge({
       const results = [];
       for (const s of slots) {
         results.push(await refreshSlotLiveStatus(s.slotId, { force }));
+        const freshSlot = router.getSlot(s.slotId) || s;
+        if (freshSlot.lifecycleStage === 'warming' && freshSlot.connectionState === 'online' && !directWebhookSlots.has(freshSlot.slotId)) {
+          await pollOpenwaHttpChats(freshSlot.slotId).catch(() => {});
+        }
       }
       return results;
     } finally {
@@ -862,6 +921,7 @@ function createCrmBridge({
     const waAccount = resolveAccountIdBySession(cleanSlot, delivery.sessionId);
     const out = applyWaEventPayload({ slotId: cleanSlot, eventName: delivery.event, rawBody: data, atIso, waAccount });
     store.recordWebhookEvent({ eventId: dedupId, eventType: delivery.event, storeDomain: `openwa:${cleanSlot}`, status: 'processed' });
+    directWebhookSlots.add(cleanSlot);
     totalDirectWebhooks += 1;
     if (out.mirrored) totalMessagesMirrored += 1;
     return { ok: true, stored: true, ...out };
@@ -970,6 +1030,7 @@ function createCrmBridge({
     syncSlotOnce,
     refreshSlotLiveStatus,
     refreshAllLiveSlots,
+    pollOpenwaHttpChats,
     resolveSessionForChat,
     handleDirectWebhook,
     ensureMasterWebhook,

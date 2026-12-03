@@ -105,6 +105,12 @@ function create({ config, docker, freeMb, totalMb = null, openwaUrl = openwaAddr
     if (work.get(id) === 'stopping') return 'stopping';
     if (work.get(id) === 'removing') return 'removing';
     const { server, openwa } = parts || {};
+    if (config.pureV2) {
+      if (work.has(id)) return 'failed';
+      if (openwa?.state === 'running') return openwa.health === 'healthy' ? 'ready' : openwa.health === 'unhealthy' ? 'failed' : 'starting';
+      if (openwa && !up(openwa)) return 'stopped';
+      return 'failed';
+    }
     if (server?.state === 'running' && openwa?.state === 'running') return openwa.health === 'healthy' ? 'ready' : openwa.health === 'unhealthy' ? 'failed' : 'starting';
     if (work.has(id)) return 'failed';
     if (openwa && !up(openwa) && !up(server)) return 'stopped';
@@ -187,9 +193,10 @@ function create({ config, docker, freeMb, totalMb = null, openwaUrl = openwaAddr
     const key = made.status === 201 ? (await made.json()).apiKey : '';
     if (!key) throw problem('openwa-key');
     const file = path.join(config.dataDir, names(id).settings), [uid, gid] = config.runAs.split(':').map(Number);
-    fs.writeFileSync(file, `OPENWA_BASE_URL=${openwaUrl(id)}\nOPENWA_API_KEY=${key}\nOPENWA_HOOK_URL=http://${names(id).server}:8080/api/wa/hook\nOPENWA_HOOK_SECRET=${crypto.randomBytes(32).toString('hex')}\n`, { mode: 0o600 });
+    const hookUrl = config.pureV2 ? `http://wa-scrm-master:8080/api/v2/wa/hook/${id}` : `http://${names(id).server}:8080/api/wa/hook`;
+    fs.writeFileSync(file, `OPENWA_BASE_URL=${openwaUrl(id)}\nOPENWA_API_KEY=${key}\nOPENWA_HOOK_URL=${hookUrl}\nOPENWA_HOOK_SECRET=${crypto.randomBytes(32).toString('hex')}\n`, { mode: 0o600 });
     // The file belongs to the user the servers run as; that is this process itself unless it runs as root.
-    if (process.getuid() === 0) fs.chownSync(file, uid, gid);
+    if (typeof process.getuid === 'function' && process.getuid() === 0) fs.chownSync(file, uid, gid);
   }
   // Makes what is missing of a sub-site and starts it. A sub-site whose OpenWA has its data and whose settings
   // file is there already (one that was moved here, or whose containers were removed) keeps both. One whose
@@ -224,8 +231,10 @@ function create({ config, docker, freeMb, totalMb = null, openwaUrl = openwaAddr
       await healthy(id);
       if (!kept) await settings(id, masterKey);
     }
-    if (!parts.server) ok(await docker('POST', `/containers/create?name=${n.server}`, serverSpec(id)), 201);
-    ok(await docker('POST', `/containers/${n.server}/start`), 204, 304);
+    if (!config.pureV2) {
+      if (!parts.server) ok(await docker('POST', `/containers/create?name=${n.server}`, serverSpec(id)), 201);
+      ok(await docker('POST', `/containers/${n.server}/start`), 204, 304);
+    }
   }
   // Runs build in the background; what it comes to is read from the list.
   function begin(id, what) {
@@ -477,6 +486,7 @@ function configFromEnv(env = process.env) {
     secret, runAs, serverImage: need('WA_SCRM_SERVER_IMAGE'), openwaImage: need('WA_SCRM_OPENWA_IMAGE'), hostDataDir: need('WA_SCRM_HOST_DATA_DIR'), dataDir: need('WA_SCRM_DATA_DIR'),
     hostAiEnv: env.WA_SCRM_HOST_AI_ENV || '', network: env.WA_SCRM_NETWORK || 'wa-scrm', openwaWebVersion: webVersion, openwaWebVersionSha256: webVersionSha256,
     maxSites: number('WA_SCRM_MAX_SITES', 4), minFreeMb: number('WA_SCRM_MIN_FREE_MB', 1400), openwaMemoryMb: number('WA_SCRM_OPENWA_MEMORY_MB', 1536), serverMemoryMb: number('WA_SCRM_SERVER_MEMORY_MB', 256),
+    ...(env.WA_SCRM_PURE_V2 === '1' ? { pureV2: true } : {}),
   };
 }
 // The host's free and total memory in MB, as the kernel reckons what can be had without swapping.

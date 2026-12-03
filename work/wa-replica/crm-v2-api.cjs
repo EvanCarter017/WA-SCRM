@@ -153,6 +153,7 @@ function createCrmV2Api({
   emailConfigured = Boolean(process.env.WA_SCRM_EMAIL_PROVIDER),
   tracking17Configured = Boolean(process.env.WA_SCRM_17TRACK_KEY),
   enableBridge = process.env.WA_SCRM_V2_BRIDGE !== '0',
+  pureV2 = process.env.WA_SCRM_PURE_V2 === '1',
   bridgePollMs = 8000,
 }) {
   const dbPath = path.join(dir, 'crm.db');
@@ -445,9 +446,16 @@ function createCrmV2Api({
     if (waStatus) { clauses.push('c.wa_status = ?'); bind.push(waStatus); }
     if (poolStatus) { clauses.push('c.pool_status = ?'); bind.push(poolStatus); }
     if (q) {
-      clauses.push('(LOWER(c.name) LIKE ? OR LOWER(c.primary_phone) LIKE ? OR LOWER(c.primary_email) LIKE ? OR LOWER(c.cuid) LIKE ?)');
-      const pat = `%${q}%`;
-      bind.push(pat, pat, pat, pat);
+      const qDigits = q.replace(/\D/g, '');
+      if (qDigits.length >= 4) {
+        clauses.push("(LOWER(c.name) LIKE ? OR LOWER(c.primary_phone) LIKE ? OR REPLACE(REPLACE(REPLACE(REPLACE(c.primary_phone,'+',''),'-',''),' ',''),'(','') LIKE ? OR LOWER(c.primary_email) LIKE ? OR LOWER(c.notes) LIKE ? OR LOWER(c.cuid) LIKE ?)");
+        const pat = `%${q}%`;
+        bind.push(pat, pat, `%${qDigits}%`, pat, pat, pat);
+      } else {
+        clauses.push('(LOWER(c.name) LIKE ? OR LOWER(c.primary_phone) LIKE ? OR LOWER(c.primary_email) LIKE ? OR LOWER(c.notes) LIKE ? OR LOWER(c.cuid) LIKE ?)');
+        const pat = `%${q}%`;
+        bind.push(pat, pat, pat, pat, pat);
+      }
     }
 
     const where = clauses.length ? 'WHERE ' + clauses.join(' AND ') : '';
@@ -756,8 +764,9 @@ function createCrmV2Api({
         return sendJson(res, 200, {
           username: user.username,
           role: user.role,
-          v2Workspace: flag.v2Workspace,
-          canPreviewV2: isMgr || flag.v2Workspace,
+          pureV2,
+          v2Workspace: pureV2 ? true : flag.v2Workspace,
+          canPreviewV2: pureV2 || isMgr || flag.v2Workspace,
           updatedBy: flag.updatedBy,
           updatedAt: flag.updatedAt,
         });
@@ -1262,8 +1271,25 @@ function createCrmV2Api({
     }
   }
 
+  async function handleSiteCompat(req, res, targetSiteId, subPath) {
+    if (req.method !== 'GET' && !sameOriginOk(req)) {
+      req.resume();
+      return sendJson(res, 403, { error: 'forbidden' });
+    }
+    const url = new URL(req.url, 'http://localhost');
+    try {
+      await compat.handleSiteCompat(req, res, targetSiteId, subPath, url);
+    } catch (err) {
+      const code = err?.code || 'internal';
+      const status = ERROR_STATUS[code] || 500;
+      return sendJson(res, status, { error: code });
+    }
+  }
+
   return {
     handle,
+    handleSiteCompat,
+    pureV2,
     store,
     router,
     bridge,

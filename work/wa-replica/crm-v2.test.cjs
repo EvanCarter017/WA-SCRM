@@ -1280,3 +1280,205 @@ test('V2 native-UI compat adapter (/api/v2/compat/data & /api/v2/compat/wa/*): p
     cleanup(dir);
   }
 });
+
+test('Search fix (vialcove & formatted phone digits), Pure-V2 handleSiteCompat, warming HTTP fallback poller, and Pure-V2 provisioner', async () => {
+  const vm = require('node:vm');
+  const provisioner = require('./site-provisioner.cjs');
+
+  // 1) Verify compiled app.js filteredConversations() fixes the vialcove account-name bug + digits phone search + name ranking
+  const appJs = fs.readFileSync(path.resolve(__dirname, '../../outputs/wa-replica-prototype/app.js'), 'utf8');
+  const fnMatch = appJs.match(/function filteredConversations\(\)\{[^\n]+\}/);
+  assert.ok(fnMatch, 'filteredConversations must exist in built app.js');
+  const customers = [
+    { id: 'c_plain', name: 'Regular John', phone: '+1 (435) 567-7812', notes: '', account: 'acc1', tags: [] },
+    { id: 'c_note', name: 'Alex Buyer', phone: '+14155550001', notes: 'asked about vialcove catalog', account: 'acc1', tags: [] },
+    { id: 'c_mao', name: 'vialcove 老毛', phone: '+14192104510', notes: '', account: 'acc1', tags: [] },
+    { id: 'c_lj', name: 'VialCove 李军', phone: '+14699452756', notes: '', account: 'acc1', tags: [] },
+  ];
+  const ctx = {
+    myCustomers: () => customers,
+    account: () => ({ id: 'acc1', name: 'VialCove' }),
+    tag: () => null,
+    openwaOrder: list => [...list],
+    data: { messages: {} },
+    ui: { account: 'all', conversationFilter: 'all', query: 'vialcove' },
+  };
+  const runSearch = vm.runInNewContext(`${fnMatch[0]}; filteredConversations;`, ctx);
+  const vialHits = runSearch();
+  assert.equal(vialHits.some(c => c.id === 'c_plain'), false, 'account name VialCove must NOT match unrelated customer');
+  assert.deepEqual(vialHits.map(c => c.id), ['c_mao', 'c_lj', 'c_note'], 'direct name matches must rank before notes matches');
+
+  ctx.ui.query = '4355677812';
+  const phoneHits = runSearch();
+  assert.deepEqual(phoneHits.map(c => c.id), ['c_plain'], 'bare digits must match formatted phone +1 (435) 567-7812');
+
+  // 2) Pure-V2 API: /api/v2/me/flags pureV2, /api/v2/customers?q= digits search, handleSiteCompat ACL, and warming HTTP poller
+  const dir = tmpDir('wa-scrm-purev2-');
+  const site = siteApi.create({ dir, siteId: 'master' });
+  const v2 = createCrmV2Api({ dir, site, enableBridge: false, pureV2: true });
+
+  await site.auth.createUser({ username: 'admin', name: 'Admin', role: 'admin', password: 'Password123!', mustChange: false });
+  await site.auth.createUser({ username: 'alice', name: 'Alice', role: 'agent', site: 'alice', password: 'Password123!', mustChange: false });
+  await site.auth.createUser({ username: 'bob', name: 'Bob', role: 'agent', site: 'bob', password: 'Password123!', mustChange: false });
+  await site.auth.createUser({ username: 'techops', name: 'Tech', role: 'tech', password: 'Password123!', mustChange: false });
+
+  const adminToken = (await site.auth.signIn('admin', 'Password123!')).token;
+  const aliceToken = (await site.auth.signIn('alice', 'Password123!')).token;
+  const bobToken = (await site.auth.signIn('bob', 'Password123!')).token;
+  const techToken = (await site.auth.signIn('techops', 'Password123!')).token;
+
+  v2.router.registerSlot({ slotId: 'alice', poolTag: 'default', lifecycleStage: 'active', connectionState: 'online', phoneE164: '+13032461035' });
+  v2.store.upsertCustomer({ name: 'vialcove 老毛', phone: '+14192104510', ownerUserId: 'alice', notes: 'partner' });
+  v2.store.upsertCustomer({ name: 'Formatted Phone', phone: '+1 (435) 567-7812', ownerUserId: 'alice' });
+
+  const server = http.createServer((req, res) => {
+    const pathname = new URL(req.url, 'http://localhost').pathname;
+    const m = pathname.match(/^\/site\/([a-z0-9][a-z0-9-]*)\/api\/(data|wa\/.*)$/);
+    if (m) return v2.handleSiteCompat(req, res, m[1], '/' + m[2]);
+    v2.handle(req, res, pathname);
+  });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  const url = `http://127.0.0.1:${server.address().port}`;
+  const COOKIE = siteApi.COOKIE;
+  const TECH_COOKIE = siteApi.TECH_COOKIE;
+  const call = async (method, p, token, body) => {
+    const res = await fetch(url + p, {
+      method,
+      headers: {
+        Cookie: `${COOKIE}=${token}; ${TECH_COOKIE}=${token}`,
+        ...(body !== undefined ? { 'Content-Type': 'application/json' } : {}),
+      },
+      body: body !== undefined ? JSON.stringify(body) : undefined,
+    });
+    return { status: res.status, body: await res.json().catch(() => ({})) };
+  };
+
+  try {
+    const flags = await call('GET', '/api/v2/me/flags', aliceToken);
+    assert.equal(flags.status, 200);
+    assert.equal(flags.body.pureV2, true);
+    assert.equal(flags.body.v2Workspace, true);
+
+    const qPhone = await call('GET', '/api/v2/customers?q=4355677812', aliceToken);
+    assert.equal(qPhone.status, 200);
+    assert.equal(qPhone.body.items.length, 1);
+    assert.equal(qPhone.body.items[0].name, 'Formatted Phone');
+
+    // Supervisor reads /site/alice/api/data & /site/alice/api/wa/status cleanly (read-only!)
+    const mgrRead = await call('GET', '/site/alice/api/data', adminToken);
+    assert.equal(mgrRead.status, 200);
+    assert.equal(mgrRead.body.data.customers.length, 2);
+    const mgrWa = await call('GET', '/site/alice/api/wa/status', adminToken);
+    assert.equal(mgrWa.status, 200);
+    assert.equal(mgrWa.body.v2Pooled, true);
+    assert.equal((await call('PUT', '/site/alice/api/data', adminToken, { baseVersion: 0, set: {} })).status, 403);
+    assert.equal((await call('GET', '/site/alice/api/data', bobToken)).status, 403);
+    assert.equal((await call('GET', '/site/alice/api/data', techToken)).status, 403);
+
+    // 3) Warming slot HTTP fallback poller mirrors chats without direct webhooks (untouched lijun protection)
+    v2.router.registerSlot({ slotId: 'lijun', poolTag: 'default', lifecycleStage: 'warming', connectionState: 'online', hourlyColdLimit: 0, dailyColdLimit: 0 });
+    fs.writeFileSync(path.join(dir, 'openwa-lijun.env'), 'OPENWA_BASE_URL=http://mock-lijun:2785\nOPENWA_API_KEY=k_lj\n');
+    const mockFetch = async target => {
+      if (target.endsWith('/api/sessions')) {
+        return { status: 200, json: async () => [{ id: 's_lj', status: 'ready', phone: '14699452756' }] };
+      }
+      if (target.includes('/chats?')) {
+        return { status: 200, json: async () => [{ id: '14355677812@c.us', isGroup: false }] };
+      }
+      if (target.includes('/history?')) {
+        return { status: 200, json: async () => [{ id: 'wamid_lj_poll_1', chatId: '14355677812@c.us', from: '14355677812@c.us', fromMe: false, body: 'Hello warming slot!' }] };
+      }
+      return { status: 404, json: async () => ({}) };
+    };
+    const pollBridge = createCrmBridge({ dir, store: v2.store, router: v2.router, pollMs: 0, fetchImpl: mockFetch });
+    await pollBridge.refreshAllLiveSlots({ force: true });
+    const polledMsg = v2.store.db.prepare("SELECT * FROM channel_messages WHERE slot_id = 'lijun' AND external_msg_id = 'wamid_lj_poll_1'").get();
+    assert.ok(polledMsg, 'warming slot HTTP fallback poller must mirror inbound message into crm.db');
+    assert.equal(polledMsg.body_text, 'Hello warming slot!');
+
+    // 4) Pure-V2 site-provisioner: never creates wa-scrm-site-<id>, writes master V2 hook URL, and reports ready
+    const secFile = path.join(dir, 'prov.secret');
+    fs.writeFileSync(secFile, 's'.repeat(40));
+    const provCfg = provisioner.configFromEnv({
+      WA_SCRM_PROVISIONER_SECRET_FILE: secFile,
+      WA_SCRM_SERVER_IMAGE: 'srv:1',
+      WA_SCRM_OPENWA_IMAGE: 'ow:1',
+      WA_SCRM_HOST_DATA_DIR: dir,
+      WA_SCRM_DATA_DIR: dir,
+      WA_SCRM_PURE_V2: '1',
+    });
+    assert.equal(provCfg.pureV2, true);
+    const createdNames = [];
+    const mockContainers = new Map();
+    const mockDocker = async (method, p, body) => {
+      if (method === 'GET' && p.startsWith('/containers/json')) {
+        return { status: 200, body: [...mockContainers.values()].map(c => ({ Labels: c.Labels, State: c.State, Status: c.Status })) };
+      }
+      if (method === 'GET' && p.startsWith('/volumes/')) return { status: 404, body: {} };
+      if (method === 'POST' && p === '/volumes/create') return { status: 201, body: {} };
+      if (method === 'POST' && p.startsWith('/containers/create?name=')) {
+        const name = p.split('name=')[1];
+        createdNames.push(name);
+        mockContainers.set(name, { Labels: body.Labels, State: 'created', Status: '' });
+        return { status: 201, body: { Id: name } };
+      }
+      if (method === 'POST' && p.endsWith('/start')) {
+        const name = p.split('/')[2];
+        const c = mockContainers.get(name);
+        c.State = 'running';
+        c.Status = 'Up 2s (healthy)';
+        return { status: 204, body: null };
+      }
+      if (method === 'GET' && p.endsWith('/json')) {
+        const name = p.split('/')[2];
+        return { status: 200, body: { State: { Running: true, Health: { Status: 'healthy' } }, Config: { Env: [] } } };
+      }
+      return { status: 404, body: {} };
+    };
+    const keySrv = http.createServer((req, res) => {
+      res.writeHead(201, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ apiKey: 'op_key_pure_v2' }));
+    });
+    await new Promise(r => keySrv.listen(0, '127.0.0.1', r));
+    try {
+      const prov = provisioner.create({
+        config: provCfg,
+        docker: mockDocker,
+        freeMb: () => 4096,
+        openwaUrl: () => `http://127.0.0.1:${keySrv.address().port}`,
+        wait: async () => {},
+      });
+      const provSrv = http.createServer(prov.handle);
+      await new Promise(r => provSrv.listen(0, '127.0.0.1', r));
+      try {
+        const pBase = `http://127.0.0.1:${provSrv.address().port}`;
+        const mk = await fetch(`${pBase}/sites`, {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${provCfg.secret}`, 'Content-Type': 'application/json' },
+          body: JSON.stringify({ id: 'nova' }),
+        });
+        assert.equal(mk.status, 202);
+        let readySite = null;
+        for (let i = 0; i < 30; i++) {
+          const ls = await fetch(`${pBase}/sites`, { headers: { Authorization: `Bearer ${provCfg.secret}` } }).then(r => r.json());
+          readySite = ls.sites.find(s => s.id === 'nova');
+          if (readySite?.state === 'ready') break;
+          await new Promise(r => setTimeout(r, 20));
+        }
+        assert.equal(readySite?.state, 'ready', 'Pure-V2 site must become ready with only OpenWA container');
+        assert.deepEqual(createdNames, ['wa-scrm-openwa-nova'], 'Pure-V2 provisioner must NOT create wa-scrm-site-*');
+        const envTxt = fs.readFileSync(path.join(dir, 'openwa-nova.env'), 'utf8');
+        assert.ok(envTxt.includes('OPENWA_HOOK_URL=http://wa-scrm-master:8080/api/v2/wa/hook/nova'));
+      } finally {
+        await new Promise(r => provSrv.close(r));
+      }
+    } finally {
+      await new Promise(r => keySrv.close(r));
+    }
+  } finally {
+    await new Promise(r => server.close(r));
+    v2.close();
+    site.close();
+    cleanup(dir);
+  }
+});

@@ -467,6 +467,7 @@
       if(ui.customerStage!=='all'&&c.stage!==ui.customerStage||manager()&&ui.customerOwner!=='all'&&c.owner!==ui.customerOwner)return false;
       if(!fidInRange(c.createdAt,fid.customerStart,fid.customerEnd)||!fidCustomerHasTags(c)||ui.customerTag!=='all'&&!c.tags.includes(ui.customerTag))return false;
       const fields={name:c.name,phone:c.phone,account:account(c.account)?.name,note:c.notes,source:c.source};
+      if(fid.customerField==='phone'){const qd=ui.customerQuery.replace(/\D/g,'');if(qd.length>=4&&fidPhoneDigits(c.phone).includes(qd))return true;}
       return fidMatch(fields[fid.customerField],ui.customerQuery);
     });
   };

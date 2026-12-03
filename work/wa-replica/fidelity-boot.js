@@ -184,12 +184,14 @@
       return window.WA_MASTER(user);
     }
     // Native-UI V2 Engine selection for agents: keeps 100% original WA Desk SCRM UI intact,
-    // switching only underlying data/WA endpoints to Master /api/v2/compat/* (instant 1-click V1 fallback via ?v1=1).
+    // switching only underlying data/WA endpoints to Master /api/v2/compat/*.
     const forceV1 = new URLSearchParams(location.search).get('v1') === '1';
     let v2Mode = false;
-    if (!forceV1) {
-      const flagRes = await request('/api/v2/me/flags', { timeout: 6000 }).catch(() => ({ status: 0, body: {} }));
-      if (flagRes.status === 200 && flagRes.body?.v2Workspace === true) v2Mode = true;
+    let pureV2 = false;
+    const flagRes = await request('/api/v2/me/flags', { timeout: 6000 }).catch(() => ({ status: 0, body: {} }));
+    if (flagRes.status === 200) {
+      pureV2 = flagRes.body?.pureV2 === true;
+      if (pureV2 || (!forceV1 && flagRes.body?.v2Workspace === true)) v2Mode = true;
     }
     if (landing && window.WA_ROUTER?.match(landing).scope === 'v2') {
       window.WA_ROUTER?.replace('/inbox', { silent: true });
@@ -221,7 +223,7 @@
           aiConfig: sharedRes.body.aiConfig && typeof sharedRes.body.aiConfig === 'object' ? sharedRes.body.aiConfig : null,
         }
       : { version: 0, priceList: null, quickReplies: [], tagGroups: [], personas: [], defaultPersona: '', aiConfig: null };
-    return start(user, site, loaded.body, shared, sharedOk, { v2Mode });
+    return start(user, site, loaded.body, shared, sharedOk, { v2Mode, pureV2 });
   }
 
   // One [key, value] per saved part: a whole top-level field, or one entry of a split map / ID-keyed list.
@@ -244,7 +246,7 @@
   // the WhatsApp feed last — a page that is closed halfway reads the feed again from the position that was saved.
   const order = key => (key === 'waCursor' ? 2 : key.includes('/') ? 1 : 0);
 
-  function start(user, site, { version, data }, shared = { version: 0, priceList: null, quickReplies: [], tagGroups: [], personas: [], defaultPersona: '' }, sharedLoaded = true, { v2Mode = false } = {}) {
+  function start(user, site, { version, data }, shared = { version: 0, priceList: null, quickReplies: [], tagGroups: [], personas: [], defaultPersona: '' }, sharedLoaded = true, { v2Mode = false, pureV2 = false } = {}) {
     const DATA_API = v2Mode ? '/api/v2/compat/data' : '/api/data';
     // What the server holds, as text per key; a save sends what differs from it.
     const synced = new Map(parts(data).map(([key, value]) => [key, JSON.stringify(value)]));
@@ -884,11 +886,11 @@
     remoteSyncTimer = setInterval(() => {
       if (!stopped && !document.hidden && !saving && !pulling) pullRemoteChanges();
     }, REMOTE_SYNC_MS);
-    window.WA_SITE = { user, site, data, save, idle, signOut, halt: stop, halted: () => stopped, purge, v2: v2Mode, waApiBase: v2Mode ? '/api/v2/compat/wa' : '/api/wa' };
+    window.WA_SITE = { user, site, data, save, idle, signOut, halt: stop, halted: () => stopped, purge, v2: v2Mode, pureV2, waApiBase: v2Mode ? '/api/v2/compat/wa' : '/api/wa' };
     window.WA_SITE.shared = shared;
     window.WA_SITE.refreshShared = refreshShared;
     window.WA_SITE.syncNow = () => pullRemoteChanges();
-    if (v2Mode && !$('#v2-mode-switch-btn')) {
+    if (v2Mode && !(pureV2 && user.role === 'agent') && !$('#v2-mode-switch-btn')) {
       const topActions = $('.top-actions');
       if (topActions) {
         const btn = document.createElement('button');

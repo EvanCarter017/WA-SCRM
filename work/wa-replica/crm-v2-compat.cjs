@@ -1025,8 +1025,62 @@ function createV2Compat({
     return sendJson(res, 404, { error: 'not-found' });
   }
 
+  async function handleSiteCompat(req, res, targetSiteId, subPath, url) {
+    const user = requireBusiness(req);
+    const isMgr = user.role === 'admin' || user.role === 'supervisor';
+    if (!isMgr && user.username !== targetSiteId) throw problem('forbidden');
+    // Supervisors read sub-site views strictly read-only (matching V1 invariant)
+    if (isMgr && req.method !== 'GET' && user.username !== targetSiteId) throw problem('forbidden');
+    const virtualUser = { username: targetSiteId, name: targetSiteId, role: 'agent' };
+
+    if (subPath === '/data' && req.method === 'GET') {
+      const sinceRaw = url.searchParams.get('since');
+      if (sinceRaw !== null && sinceRaw !== '') {
+        const since = Number(sinceRaw);
+        if (Number.isInteger(since) && since === compatDataVersion) {
+          return sendJson(res, 200, { version: compatDataVersion, delta: true, changed: {}, removed: [] });
+        }
+        return sendJson(res, 200, { ...buildCompatDocument(virtualUser), delta: false });
+      }
+      const doc = buildCompatDocument(virtualUser);
+      const fieldsParam = url.searchParams.get('fields');
+      if (fieldsParam) {
+        const want = fieldsParam.split(',').map(s => s.trim()).filter(Boolean);
+        const slim = {};
+        for (const f of want) if (Object.hasOwn(doc.data, f)) slim[f] = doc.data[f];
+        return sendJson(res, 200, { version: doc.version, data: slim });
+      }
+      return sendJson(res, 200, doc);
+    }
+
+    if (subPath === '/wa/status' && req.method === 'GET') {
+      const slots = router.listSlots({ includeDead: false });
+      const slot = slots.find(s => s.slotId === targetSiteId);
+      const shown = slot ? [slot] : slots;
+      return sendJson(res, 200, {
+        configured: true,
+        reachable: true,
+        v2Pooled: true,
+        accounts: shown.map(s => ({
+          account: s.slotId,
+          state: s.connectionState === 'online' ? 'online' : 'offline',
+          phone: digitsOnly(s.phoneE164),
+          name: s.displayName || s.slotId,
+          error: '',
+          restricted: s.lifecycleStage === 'warming' && s.dailyColdLimit === 0,
+        })),
+      });
+    }
+
+    if (subPath.startsWith('/wa/')) {
+      return handle(req, res, '/compat' + subPath, url);
+    }
+    return sendJson(res, 404, { error: 'not-found' });
+  }
+
   return {
     handle,
+    handleSiteCompat,
     onBridgeEvent,
     drain,
     buildCompatDocument,

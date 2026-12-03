@@ -57,6 +57,7 @@ services:
       - WA_SCRM_COOKIE_SECURE=${WA_SCRM_COOKIE_SECURE:-0}
       - WA_SCRM_OPENWA_IMAGE=${WA_SCRM_OPENWA_IMAGE:-wa-scrm-openwa:0.35.0-ctwa}
       - WA_SCRM_GITHUB_TOKEN=${WA_SCRM_GITHUB_TOKEN:-}
+      - WA_SCRM_PURE_V2=${WA_SCRM_PURE_V2:-0}
       - TZ=${WA_SCRM_TZ:-Asia/Shanghai}
     volumes:
       - ${WA_SCRM_HOST_DATA_DIR:?}:/data
@@ -105,6 +106,7 @@ services:
       - WA_SCRM_MIN_FREE_MB=${WA_SCRM_MIN_FREE_MB:-1400}
       - WA_SCRM_OPENWA_MEMORY_MB=${WA_SCRM_OPENWA_MEMORY_MB:-1536}
       - WA_SCRM_SERVER_MEMORY_MB=${WA_SCRM_SERVER_MEMORY_MB:-512}
+      - WA_SCRM_PURE_V2=${WA_SCRM_PURE_V2:-0}
       - TZ=${WA_SCRM_TZ:-Asia/Shanghai}
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock

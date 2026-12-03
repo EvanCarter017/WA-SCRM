@@ -133,7 +133,12 @@ const server = http.createServer(async (req, res) => {
       return sendJson(res, 400, { error: 'invalid-request' });
     }
     if (named && (pathname === named + '/api/data' || pathname.startsWith(named + '/api/wa/'))) pathname = pathname.slice(named.length);
-    if (isV2Route(pathname)) {
+    const siteCompatMatch = crmV2?.pureV2 ? pathname.match(/^\/site\/([a-z0-9][a-z0-9-]*)\/api\/(data|wa\/.*)$/) : null;
+    if (siteCompatMatch) {
+      await crmV2.handleSiteCompat(req, res, siteCompatMatch[1], '/' + siteCompatMatch[2]);
+    } else if (crmV2?.pureV2 && (pathname === '/api/data' || pathname.startsWith('/api/wa/'))) {
+      await crmV2.handle(req, res, '/api/v2/compat' + pathname.slice('/api'.length));
+    } else if (isV2Route(pathname)) {
       if (crmV2) await crmV2.handle(req, res, pathname);
       else sendJson(res, 503, { error: 'v2-not-enabled' });
     } else if (isSiteRoute(pathname)) {
