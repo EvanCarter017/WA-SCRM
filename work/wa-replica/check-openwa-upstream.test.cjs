@@ -90,10 +90,47 @@ test('OpenWA upstream monitor recognizes upstream native CTWA support and gracef
   const r = await checkOpenwaUpstream({ fetchImpl: nativeFetch });
   assert.equal(r.status, 'upstream-native');
   assert.equal(r.upstreamSupportsCtwa, true);
+  // Prompt must warn NOT to blindly delete deploy/openwa-ctwa (must verify forward lazy-load, deep sync, ciphertext resend too!)
+  assert.match(r.aiPrompt, /严禁直接整包移除/);
+  assert.match(r.aiPrompt, /crm-v2\.test\.cjs/);
+  assert.match(r.aiPrompt, /SSRF_ALLOWED_HOSTS/);
+  assert.match(r.aiPrompt, /lijun/);
 
   const down = await checkOpenwaUpstream({ fetchImpl: async () => { throw new Error('ECONNREFUSED'); } });
   assert.equal(down.ok, false);
   assert.equal(down.error, 'github-unreachable');
+});
+
+test('OpenWA upstream monitor flags V2 middleware files (SSRF/Webhook/LID) and low-memory engine signals', async () => {
+  const v2Fetch = async url => {
+    if (url.includes('/releases')) {
+      return {
+        status: 200,
+        json: async () => [
+          { tag_name: 'v0.34.1', name: 'OpenWA v0.34.1', draft: false, prerelease: false, body: 'Experimental whatsmeow protocol engine and updated webhook SSRF check' },
+        ],
+      };
+    }
+    return {
+      status: 200,
+      json: async () => ({
+        files: [
+          { filename: 'src/modules/webhook/ssrf-guard.ts' },
+          { filename: 'src/engine/adapters/lid-resolver.ts' },
+          { filename: 'src/modules/webhook/ssrf-guard.spec.ts' },
+        ],
+      }),
+    };
+  };
+  const r = await checkOpenwaUpstream({ fetchImpl: v2Fetch });
+  assert.equal(r.ok, true);
+  assert.equal(r.status, 'update-needs-repatch');
+  assert.deepEqual(r.touchedWatched, []);
+  assert.deepEqual(r.touchedV2Middleware, ['src/modules/webhook/ssrf-guard.ts', 'src/engine/adapters/lid-resolver.ts']);
+  assert.equal(r.lowMemoryEngineSignal, true);
+  assert.match(r.aiPrompt, /SSRF_ALLOWED_HOSTS/);
+  assert.match(r.aiPrompt, /warming/);
+  assert.match(r.aiPrompt, /低内存引擎/);
 });
 
 test('CTWA OpenWA patch script patches a message-mapper fixture cleanly and is idempotent', async () => {

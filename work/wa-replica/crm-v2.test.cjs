@@ -1,0 +1,641 @@
+// Comprehensive automated test suite for WA-SCRM V2 foundation:
+// - Unified crm.db atomic identity idempotency & placeholder 12-attribute/order tables
+// - Two-layer attributes (global tier/teamTags preserved across ownership transfer; per-user chatGroups/privateTags isolated)
+// - WhatsApp pool sticky routing, warming protection, lijun 0-quota safeguard, cold-outreach rate guard vs warm replies
+// - Human-confirmed dead-slot retirement -> public rescue pool (P0/P1/P2) & gap-window blackbox 0-message-loss ingest
+// - Offline read-only V1 -> V2 migration dry-run, collision merging, reconciliation checks, and re-run idempotency
+// - V2 HTTP API, /tech zero-PII hard isolation, and HMAC-SHA256 /api/hub/events placeholder/live verification
+'use strict';
+
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const crypto = require('node:crypto');
+const fs = require('node:fs');
+const http = require('node:http');
+const os = require('node:os');
+const path = require('node:path');
+
+const { openCrmStore } = require('./crm-v2-store.cjs');
+const { createCrmRouter } = require('./crm-v2-router.cjs');
+const { migrateV1ToV2 } = require('./crm-v2-migrate.cjs');
+const { createCrmV2Api } = require('./crm-v2-api.cjs');
+const { openAuth } = require('./site-auth.cjs');
+const { openData } = require('./site-data.cjs');
+const siteApi = require('./site-api.cjs');
+
+function tmpDir(prefix = 'wa-scrm-v2-') {
+  return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+}
+
+function cleanup(dir) {
+  try { fs.rmSync(dir, { recursive: true, force: true }); } catch {}
+}
+
+test('V2 store: atomic cuid identity idempotency, tier preservation, and out-of-order order guard', () => {
+  let clock = Date.parse('2026-12-04T02:00:00.000Z');
+  const store = openCrmStore(':memory:', { now: () => clock });
+  try {
+    const first = store.upsertCustomer({
+      name: 'Joshua Warden',
+      phone: '+1 (303) 944-4124',
+      ownerUserId: 'mango',
+      tier: 'S',
+      teamTags: ['pub_vip'],
+      birthday: '1991-05-12',
+    });
+    assert.equal(first.created, true);
+    assert.match(first.cuid, /^cuid_/);
+
+    // Different phone format + JID format must merge into exact same cuid and NEVER downgrade S tier
+    const second = store.upsertCustomer({
+      name: 'Josh W.',
+      phone: '13039444124@c.us',
+      email: 'JOSH@Example.COM',
+      tier: 'B',
+      teamTags: ['pub_repeat'],
+    });
+    assert.equal(second.created, false);
+    assert.equal(second.cuid, first.cuid);
+    assert.equal(second.customer.tier, 'S');
+    assert.equal(second.customer.primaryEmail, 'josh@example.com');
+    assert.deepEqual(second.customer.teamTags.sort(), ['pub_repeat', 'pub_vip']);
+    assert.equal(second.customer.birthday, '1991-05-12');
+
+    // Storefront 12-attribute profile + out-of-order order protection
+    const prof = store.upsertStoreProfile(first.cuid, 'vialcove.com', {
+      mediaBuyer: 'mb_alex',
+      cartItems: [{ sku: 'VC-01', qty: 2 }],
+      viewedProducts: [{ sku: 'VC-02', views: 4 }],
+    });
+    assert.equal(prof.mediaBuyer, 'mb_alex');
+    assert.equal(prof.cartItems.length, 1);
+
+    const o1 = store.upsertOrder({
+      cuid: first.cuid,
+      storeDomain: 'vialcove.com',
+      externalOrderId: 'ext-1001',
+      orderNumber: '#VC1001',
+      orderStatus: 'paid',
+      fulfillmentStatus: 'in_transit',
+      amount: '189.00',
+      sourceUpdatedAt: '2026-12-04T02:10:00.000Z',
+    });
+    assert.equal(o1.ignoredStale, false);
+    const oStale = store.upsertOrder({
+      cuid: first.cuid,
+      storeDomain: 'vialcove.com',
+      externalOrderId: 'ext-1001',
+      orderStatus: 'pending',
+      fulfillmentStatus: 'unfulfilled',
+      sourceUpdatedAt: '2026-12-04T02:05:00.000Z',
+    });
+    assert.equal(oStale.ignoredStale, true);
+    assert.equal(oStale.order.orderStatus, 'paid');
+    assert.equal(oStale.order.fulfillmentStatus, 'in_transit');
+  } finally {
+    store.close();
+  }
+});
+
+test('V2 two-layer attributes: ownership transfer preserves S-tier & teamTags while isolating per-agent chatGroups/privateTags', () => {
+  const store = openCrmStore(':memory:');
+  const router = createCrmRouter(store);
+  try {
+    const { cuid } = store.upsertCustomer({
+      name: 'VIP Client',
+      phone: '+15125550199',
+      ownerUserId: 'agent_a',
+      tier: 'S',
+      teamTags: ['pub_vip', 'pub_wholesale'],
+      notes: 'Prefers real warehouse photos',
+    });
+    // Layer 2: Agent A's personal chatGroups & private tags
+    store.setUserCustomerPrefs('agent_a', cuid, {
+      chatGroups: ['a_grp_urgent'],
+      privateTags: ['a_priv_q4'],
+      pinned: true,
+      draftText: 'follow up friday',
+    });
+
+    // Transfer ownership from Agent A -> Agent B
+    const transferred = router.transferOwnership({ cuid, fromUserId: 'agent_a', toUserId: 'agent_b', keepPreviousAsCollaborator: false });
+    assert.equal(transferred.ownerUserId, 'agent_b');
+    // Layer 1 truth stays 100% intact for Agent B (never archived!)
+    assert.equal(transferred.tier, 'S');
+    assert.deepEqual(transferred.teamTags.sort(), ['pub_vip', 'pub_wholesale']);
+    assert.equal(transferred.notes, 'Prefers real warehouse photos');
+
+    // ACL check: Agent A no longer sees customer; Agent B does
+    assert.equal(router.canUserAccessCustomer({ username: 'agent_a', role: 'agent' }, cuid, 'view'), false);
+    assert.equal(router.canUserAccessCustomer({ username: 'agent_b', role: 'agent' }, cuid, 'view'), true);
+
+    // Layer 2 isolation: Agent B does NOT get polluted by Agent A's personal chatGroups/privateTags
+    const prefsB = store.getUserCustomerPrefs('agent_b', cuid);
+    assert.deepEqual(prefsB.chatGroups, []);
+    assert.deepEqual(prefsB.privateTags, []);
+    assert.equal(prefsB.pinned, false);
+
+    // Agent B sets their own Layer 2 prefs
+    store.setUserCustomerPrefs('agent_b', cuid, { chatGroups: ['b_grp_vip'], pinned: true });
+
+    // If transferred back to Agent A later, Agent A's original private prefs are still archived & intact!
+    router.transferOwnership({ cuid, fromUserId: 'agent_b', toUserId: 'agent_a' });
+    const prefsA = store.getUserCustomerPrefs('agent_a', cuid);
+    assert.deepEqual(prefsA.chatGroups, ['a_grp_urgent']);
+    assert.deepEqual(prefsA.privateTags, ['a_priv_q4']);
+    assert.equal(prefsA.pinned, true);
+  } finally {
+    store.close();
+  }
+});
+
+test('V2 WA pool router: protects warming/lijun slots, enforces cold-outreach caps, never limits warm sticky replies', () => {
+  const clock = Date.parse('2026-12-04T03:00:00.000Z');
+  const store = openCrmStore(':memory:', { now: () => clock });
+  const router = createCrmRouter(store);
+  try {
+    router.registerSlot({ slotId: 'digua', poolTag: 'default', lifecycleStage: 'active', connectionState: 'online', hourlyColdLimit: 2, dailyColdLimit: 2 });
+    router.registerSlot({ slotId: 'mango', poolTag: 'default', lifecycleStage: 'active', connectionState: 'online', hourlyColdLimit: 2, dailyColdLimit: 2 });
+    router.registerSlot({ slotId: 'lijun', poolTag: 'default', lifecycleStage: 'warming', connectionState: 'offline', hourlyColdLimit: 0, dailyColdLimit: 0 });
+    router.registerSlot({ slotId: 'slot-new', poolTag: 'default', lifecycleStage: 'warming', connectionState: 'online', hourlyColdLimit: 1, dailyColdLimit: 2 });
+
+    // Cold outreach must prefer active mature slots (digua / mango) over warming slot-new, and NEVER pick lijun
+    const c1 = store.upsertCustomer({ name: 'C1', phone: '+14155550101', ownerUserId: 'digua' }).cuid;
+    const res1 = router.resolveOutboundRoute(c1);
+    assert.equal(res1.ok, true);
+    assert.equal(res1.isColdOutreach, true);
+    assert.ok(['digua', 'mango'].includes(res1.slot.slotId));
+    router.lockRoute({ cuid: c1, slotId: res1.slot.slotId, consumeColdQuota: true });
+
+    // Exhaust digua & mango cold quotas (2 each = 4 total)
+    const firstSlot = res1.slot.slotId;
+    const otherActive = firstSlot === 'digua' ? 'mango' : 'digua';
+    const c2 = store.upsertCustomer({ name: 'C2', phone: '+14155550102', ownerUserId: 'digua' }).cuid;
+    const res2 = router.resolveOutboundRoute(c2);
+    assert.equal(res2.slot.slotId, otherActive); // Load-balanced to least-loaded mature slot!
+    router.lockRoute({ cuid: c2, slotId: res2.slot.slotId, consumeColdQuota: true });
+
+    const c3 = store.upsertCustomer({ name: 'C3', phone: '+14155550103', ownerUserId: 'digua' }).cuid;
+    router.lockRoute({ cuid: c3, slotId: firstSlot, consumeColdQuota: true });
+    const c4 = store.upsertCustomer({ name: 'C4', phone: '+14155550104', ownerUserId: 'digua' }).cuid;
+    router.lockRoute({ cuid: c4, slotId: otherActive, consumeColdQuota: true });
+
+    // Exceeding mature slot cap directly throws cold-outreach-quota-exceeded
+    const c5 = store.upsertCustomer({ name: 'C5', phone: '+14155550105', ownerUserId: 'digua' }).cuid;
+    assert.throws(() => router.lockRoute({ cuid: c5, slotId: firstSlot, consumeColdQuota: true }), err => err.code === 'cold-outreach-quota-exceeded');
+
+    // Warm reply on already-locked c1 MUST still succeed via sticky route even though firstSlot's cold quota is 0!
+    const warmReply = router.resolveOutboundRoute(c1);
+    assert.equal(warmReply.ok, true);
+    assert.equal(warmReply.mode, 'sticky');
+    assert.equal(warmReply.isColdOutreach, false);
+    assert.equal(warmReply.slot.slotId, firstSlot);
+
+    // When mature slots are saturated and allowWarmingFallback=false -> blocked (protects warming slot!)
+    const blockedNoWarm = router.resolveOutboundRoute(c5, { allowWarmingFallback: false });
+    assert.equal(blockedNoWarm.ok, false);
+    assert.equal(blockedNoWarm.reason, 'no-available-slot-in-pool');
+
+    // When allowWarmingFallback=true -> picks online warming slot-new (NEVER lijun!)
+    const fallbackWarm = router.resolveOutboundRoute(c5, { allowWarmingFallback: true });
+    assert.equal(fallbackWarm.ok, true);
+    assert.equal(fallbackWarm.slot.slotId, 'slot-new');
+
+    // Temporary offline detection NEVER releases c1 or jumps to another slot!
+    router.reportSlotConnectionState(firstSlot, 'offline', { detail: 'chromium_restart' });
+    const stuck = router.resolveOutboundRoute(c1);
+    assert.equal(stuck.ok, false);
+    assert.equal(stuck.mode, 'sticky_blocked');
+    assert.equal(stuck.reason, 'slot-offline');
+    assert.equal(store.getCustomer(c1).ownerUserId, 'digua');
+    assert.equal(store.getCustomer(c1).poolStatus, 'assigned');
+  } finally {
+    store.close();
+  }
+});
+
+test('V2 human-confirmed slot retirement -> public rescue pool & gap-window blackbox 0-message-loss', () => {
+  const clock = Date.parse('2026-12-04T04:00:00.000Z');
+  const store = openCrmStore(':memory:', { now: () => clock });
+  const router = createCrmRouter(store);
+  try {
+    router.registerSlot({ slotId: 'mango', poolTag: 'default', lifecycleStage: 'active', connectionState: 'online' });
+    router.registerSlot({ slotId: 'slot-new', poolTag: 'default', lifecycleStage: 'warming', connectionState: 'online', hourlyColdLimit: 2, dailyColdLimit: 5 });
+
+    // P0 recent customer (2 days ago, S-tier) + P2 dormant customer (60 days ago)
+    const p0Cuid = store.upsertCustomer({
+      name: 'Active VIP',
+      phone: '+13035550111',
+      ownerUserId: 'mango',
+      tier: 'S',
+      lastActivityAt: '2026-12-02T04:00:00.000Z',
+    }).cuid;
+    const p2Cuid = store.upsertCustomer({
+      name: 'Dormant Lead',
+      phone: '+13035550222',
+      ownerUserId: 'mango',
+      lastActivityAt: '2026-10-01T04:00:00.000Z',
+    }).cuid;
+    router.lockRoute({ cuid: p0Cuid, slotId: 'mango', phoneE164: '+13035550111', targetJid: '13035550111@c.us' });
+    router.lockRoute({ cuid: p2Cuid, slotId: 'mango', phoneE164: '+13035550222', targetJid: '13035550222@c.us' });
+
+    // Preview shows exact zero-PII P0/P2 breakdown
+    const preview = router.previewSlotRetirement('mango');
+    assert.equal(preview.totalAffectedCustomers, 2);
+    assert.equal(preview.breakdown.P0, 1);
+    assert.equal(preview.breakdown.P2, 1);
+
+    // Admin manually confirms retirement -> release_to_pool
+    const retired = router.retireSlot({ slotId: 'mango', actorUserId: 'admin', reason: 'permanent_ban', mode: 'release_to_pool' });
+    assert.equal(retired.affectedCustomers, 2);
+
+    const p0After = store.getCustomer(p0Cuid);
+    assert.equal(p0After.ownerUserId, null);
+    assert.equal(p0After.previousOwnerUserId, 'mango');
+    assert.equal(p0After.poolStatus, 'rescue_pool');
+    assert.equal(p0After.rescuePriority, 'P0');
+    assert.equal(p0After.tier, 'S'); // Global S-tier preserved!
+
+    // GAP-WINDOW BLACKBOX 1: Old dead slot unexpectedly delivers buffered message -> STILL captured on p0Cuid!
+    const revivedMsg = router.ingestInboundWhatsApp({
+      slotId: 'mango',
+      phone: '+13035550111',
+      jid: '13035550111@c.us',
+      externalMsgId: 'wa_revived_1',
+      bodyText: 'Are you still there?',
+    });
+    assert.equal(revivedMsg.cuid, p0Cuid);
+    assert.equal(revivedMsg.customer.hasUrgentPoolActivity, true);
+    const supAlerts = store.listNotifications('admin', { includeSupervisorBroadcast: true });
+    assert.ok(supAlerts.some(n => n.kind === 'gap_window_inbound' && n.cuid === p0Cuid));
+    const prevOwnerAlerts = store.listNotifications('mango');
+    assert.ok(prevOwnerAlerts.some(n => n.kind === 'gap_window_inbound' && n.cuid === p0Cuid));
+
+    // GAP-WINDOW BLACKBOX 2: Customer clicks new storefront WA button on warming slot-new using @lid!
+    // Must match EXISTING p0Cuid, bind @lid alias, lock slot-new at 0 cold-quota cost, and transition old route -> migrated_out!
+    const inboundNew = router.ingestInboundWhatsApp({
+      slotId: 'slot-new',
+      phone: '+13035550111',
+      jid: '268123456789@lid',
+      lid: '268123456789@lid',
+      externalMsgId: 'wa_new_1',
+      bodyText: 'Hi from website button',
+    });
+    assert.equal(inboundNew.cuid, p0Cuid);
+    assert.equal(inboundNew.createdCustomer, false);
+    const slotNew = router.listSlots().find(s => s.slotId === 'slot-new');
+    assert.equal(slotNew.coldDayUsed, 0); // Inbound NEVER consumes cold quota!
+    const routes = router.getAllRoutes(p0Cuid);
+    assert.ok(routes.some(r => r.slotId === 'slot-new' && r.status === 'active'));
+    assert.ok(routes.some(r => r.slotId === 'mango' && r.status === 'migrated_out'));
+
+    // Subsequent @lid-only message (without phone!) on slot-new resolves cleanly back to p0Cuid (zero split!)
+    const lidOnly = router.ingestInboundWhatsApp({
+      slotId: 'slot-new',
+      jid: '268123456789@lid',
+      externalMsgId: 'wa_new_2',
+      bodyText: 'Second lid-only message',
+    });
+    assert.equal(lidOnly.cuid, p0Cuid);
+    assert.equal(store.listMessages(p0Cuid).length, 3);
+
+    // Agent claims from rescue pool -> urgent badge cleared, full 3-message history + S-tier inherited!
+    const claimed = router.claimCustomer({ cuid: p0Cuid, userId: 'digua' });
+    assert.equal(claimed.ownerUserId, 'digua');
+    assert.equal(claimed.poolStatus, 'assigned');
+    assert.equal(claimed.hasUrgentPoolActivity, false);
+    assert.equal(claimed.tier, 'S');
+  } finally {
+    store.close();
+  }
+});
+
+test('V1 -> V2 migration: read-only dry-run, cross-site collision merge, lijun protection, and re-run idempotency', async () => {
+  const dir = tmpDir('wa-scrm-mig-');
+  try {
+    // Seed realistic V1 auth.db + site-master.db + 3 sub-site DBs (mango, guanghui, lijun)
+    const auth = openAuth(path.join(dir, 'auth.db'));
+    await auth.createUser({ username: 'mango', name: 'Mango', role: 'agent', site: 'mango', password: 'Password123!', mustChange: false });
+    await auth.createUser({ username: 'guanghui', name: 'Guanghui', role: 'agent', site: 'guanghui', password: 'Password123!', mustChange: false });
+    await auth.createUser({ username: 'lijun', name: 'Lijun', role: 'agent', site: 'lijun', password: 'Password123!', mustChange: false });
+    auth.close();
+
+    const masterDb = openData(path.join(dir, 'site-master.db'));
+    masterDb.write({
+      baseVersion: 0,
+      by: 'admin',
+      set: {
+        sharedTagGroups: [{ id: 'pub_g1', name: '公司标准', tags: [{ id: 'pub_vip', name: 'VIP', color: 'gold' }] }],
+      },
+    });
+    masterDb.close();
+
+    // mango has colliding customer (+13039444124, created earlier, S-tier, private chatGroup) + pure @lid customer
+    const mangoDb = openData(path.join(dir, 'site-mango.db'));
+    mangoDb.write({
+      baseVersion: 0,
+      by: 'mango',
+      set: {
+        chatGroups: [{ id: 'mg1', name: 'Mango重点', color: 'crimson' }],
+        tags: [{ id: 'm_priv1', group: 'mg_priv', name: 'Mango私签', color: 'slate' }],
+        tagGroups: [{ id: 'mg_priv', name: '私人组', scope: 'private' }],
+        customers: [
+          { id: 'c1', name: 'Joshua Warden', phone: '+1 (303) 944-4124', tier: 'S', tags: ['pub_vip', 'm_priv1'], groups: ['mg1'], createdAt: '2026-11-01T10:00:00.000Z', orders: [{ id: 'o1', number: '#1001', status: '已发货' }] },
+          { id: 'c2', name: 'Lid Only', phone: '', waLid: '268999111222@lid', createdAt: '2026-11-05T10:00:00.000Z' },
+        ],
+        messages: {
+          c1: [{ id: 'm1', side: 'in', text: 'Hello Mango', at: Date.parse('2026-11-01T10:01:00.000Z') }],
+          c2: [{ id: 'm2', side: 'in', text: 'Lid msg', at: Date.parse('2026-11-05T10:01:00.000Z') }],
+        },
+        tasks: [{ id: 't1', customer: 'c1', due: '2026-12-10', note: 'Follow up quote', done: false }],
+      },
+    });
+    mangoDb.close();
+
+    // guanghui has SAME colliding phone (+13039444124, created later, unrated tier, own private chatGroup)
+    const ghDb = openData(path.join(dir, 'site-guanghui.db'));
+    ghDb.write({
+      baseVersion: 0,
+      by: 'guanghui',
+      set: {
+        chatGroups: [{ id: 'gg1', name: 'Guanghui分组', color: 'blue' }],
+        customers: [
+          { id: 'c9', name: 'Joshua Duplicate', phone: '13039444124', tier: '', tags: [], groups: ['gg1'], createdAt: '2026-11-10T10:00:00.000Z' },
+        ],
+        messages: {
+          c9: [{ id: 'gm1', side: 'in', text: 'Hello Guanghui', at: Date.parse('2026-11-10T10:05:00.000Z') }],
+        },
+      },
+    });
+    ghDb.close();
+
+    // lijun has 1 customer while lijun WA slot is in risk-control warming/offline
+    const ljDb = openData(path.join(dir, 'site-lijun.db'));
+    ljDb.write({
+      baseVersion: 0,
+      by: 'lijun',
+      set: {
+        customers: [{ id: 'lc1', name: 'Lijun Lead', phone: '+12125550188', tier: 'A', createdAt: '2026-11-03T10:00:00.000Z' }],
+        messages: { lc1: [{ id: 'lm1', side: 'in', text: 'Hi Lijun', at: Date.parse('2026-11-03T10:02:00.000Z') }] },
+      },
+    });
+    ljDb.close();
+
+    // 1) Dry-run leaves NO crm.db behind and passes all reconciliation checks
+    const dry = migrateV1ToV2({ sourceDir: dir, dryRun: true });
+    assert.equal(fs.existsSync(path.join(dir, 'crm.db')), false);
+    assert.equal(dry.totals.rawCustomersSum, 4);
+    assert.equal(dry.totals.uniqueCuids, 3); // 4 raw -> 3 unique (1 cross-site collision merged!)
+    assert.equal(dry.totals.crossSiteCollisionsMerged, 1);
+    assert.equal(dry.noPhoneCustomers.count, 1);
+    assert.equal(dry.checks.zeroCustomerDrop, true);
+    assert.equal(dry.checks.zeroMessageDrop, true);
+    assert.equal(dry.checks.lijunProtected, true);
+    assert.equal(dry.collisions[0].ownerUserId, 'mango');
+    assert.deepEqual(dry.collisions[0].collaborators, ['guanghui']);
+    assert.equal(dry.collisions[0].mergedTier, 'S');
+    assert.equal(dry.perSite.lijun.slotStage, 'warming');
+    assert.equal(dry.perSite.lijun.dailyColdLimit, 0);
+
+    // 2) Real migration applied TWICE -> 100% idempotent
+    const run1 = migrateV1ToV2({ sourceDir: dir, dryRun: false });
+    const run2 = migrateV1ToV2({ sourceDir: dir, dryRun: false });
+    assert.equal(run1.totals.uniqueCuids, 3);
+    assert.equal(run2.totals.uniqueCuids, 3);
+    assert.equal(run1.totals.totalStoredMessages, 4);
+    assert.equal(run2.totals.totalStoredMessages, 4);
+    assert.equal(run2.totals.totalStoredFollowups, 1);
+
+    // Verify Layer 2 isolation & legacy map inside resulting crm.db
+    const crm = openCrmStore(path.join(dir, 'crm.db'));
+    try {
+      const mergedCuid = crm.findCuidByLegacy('mango', 'c1');
+      assert.equal(mergedCuid, crm.findCuidByLegacy('guanghui', 'c9'));
+      assert.deepEqual(crm.getUserCustomerPrefs('mango', mergedCuid).chatGroups, ['mg1']);
+      assert.deepEqual(crm.getUserCustomerPrefs('mango', mergedCuid).privateTags, ['m_priv1']);
+      assert.deepEqual(crm.getUserCustomerPrefs('guanghui', mergedCuid).chatGroups, ['gg1']);
+      assert.deepEqual(crm.getCustomer(mergedCuid).teamTags, ['pub_vip']);
+      assert.equal(crm.listMessages(mergedCuid).length, 2);
+    } finally {
+      crm.close();
+    }
+  } finally {
+    cleanup(dir);
+  }
+});
+
+test('V2 HTTP API: /tech zero-PII isolation, manual retire confirm guard, and HMAC /api/hub/events', async () => {
+  const dir = tmpDir('wa-scrm-api-');
+  let clock = Date.parse('2026-12-04T05:00:00.000Z');
+  const hubSecret = 'test_hub_secret_v2_32bytes_long!!';
+  const site = siteApi.create({ dir, siteId: 'master', now: () => clock });
+  await site.auth.createUser({ username: 'admin1', name: 'Admin', role: 'admin', password: 'Password123!', mustChange: false });
+  await site.auth.createUser({ username: 'tech1', name: 'TechOps', role: 'tech', password: 'Password123!', mustChange: false });
+  await site.auth.createUser({ username: 'agent1', name: 'AgentOne', role: 'agent', site: 'agent1', password: 'Password123!', mustChange: false });
+
+  const v2 = createCrmV2Api({ dir, site, now: () => clock, hubSecret });
+  const server = http.createServer(async (req, res) => {
+    const pathname = decodeURIComponent(new URL(req.url, 'http://localhost').pathname);
+    if (pathname.startsWith('/api/v2/') || pathname.startsWith('/tech/api/v2/') || pathname === '/api/hub/events') {
+      return v2.handle(req, res, pathname);
+    }
+    return site.handle(req, res, pathname);
+  });
+
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  const baseUrl = `http://127.0.0.1:${server.address().port}`;
+
+  async function reqJson(method, urlPath, { body, headers = {}, cookie = '' } = {}) {
+    const raw = body !== undefined ? (typeof body === 'string' ? body : JSON.stringify(body)) : undefined;
+    const res = await fetch(baseUrl + urlPath, {
+      method,
+      headers: {
+        ...(raw !== undefined ? { 'Content-Type': 'application/json' } : {}),
+        ...(cookie ? { Cookie: cookie } : {}),
+        ...headers,
+      },
+      body: raw,
+    });
+    const setCookies = res.headers.getSetCookie ? res.headers.getSetCookie() : [];
+    return { status: res.status, body: await res.json().catch(() => ({})), setCookies };
+  }
+
+  function extractCookie(setCookies, name) {
+    for (const c of setCookies) {
+      if (c.startsWith(name + '=')) return c.split(';')[0];
+    }
+    return '';
+  }
+
+  try {
+    // Sign in as admin, agent, and tech (tech on /tech/api/auth/login -> scrm_tech_sid)
+    const adminLogin = await reqJson('POST', '/api/auth/login', { body: { username: 'admin1', password: 'Password123!' } });
+    const adminCookie = extractCookie(adminLogin.setCookies, 'scrm_sid');
+    const agentLogin = await reqJson('POST', '/api/auth/login', { body: { username: 'agent1', password: 'Password123!' } });
+    const agentCookie = extractCookie(agentLogin.setCookies, 'scrm_sid');
+    const techLogin = await reqJson('POST', '/tech/api/auth/login', { body: { username: 'tech1', password: 'Password123!' } });
+    const techCookie = extractCookie(techLogin.setCookies, 'scrm_tech_sid');
+    assert.ok(adminCookie && agentCookie && techCookie);
+
+    // 1) Tech role MUST be hard-blocked (403/404) from ALL business V2 endpoints!
+    const techOnBiz = await reqJson('GET', '/api/v2/customers', { cookie: techCookie.replace('scrm_tech_sid', 'scrm_sid') });
+    assert.equal(techOnBiz.status, 403);
+    const techOnTechCust = await reqJson('GET', '/tech/api/v2/customers', { cookie: techCookie });
+    assert.equal(techOnTechCust.status, 404);
+
+    // 2) Tech registers a warming slot & sees zero-PII masked phone
+    const regSlot = await reqJson('POST', '/tech/api/v2/slots', {
+      cookie: techCookie,
+      body: { slotId: 'slot-a', displayName: 'Slot A', phoneE164: '+13039444124', lifecycleStage: 'active', connectionState: 'online' },
+    });
+    assert.equal(regSlot.status, 201);
+    assert.equal(regSlot.body.slot.phoneMask, '+1303****124');
+    assert.equal(regSlot.body.slot.phoneE164, undefined); // Zero raw phone PII on /tech!
+
+    // 3) Agent creates a customer with S-tier, binds to slot-a, tech previews & manually retires slot-a
+    const created = await reqJson('POST', '/api/v2/customers', {
+      cookie: agentCookie,
+      body: { name: 'Elena', phone: '+14155550999', tier: 'S' },
+    });
+    assert.equal(created.status, 201);
+    const cuid = created.body.cuid;
+    v2.router.lockRoute({ cuid, slotId: 'slot-a', phoneE164: '+14155550999' });
+
+    const pre = await reqJson('GET', '/tech/api/v2/slots/slot-a/retire-preview', { cookie: techCookie });
+    assert.equal(pre.status, 200);
+    assert.equal(pre.body.totalAffectedCustomers, 1);
+    assert.equal(pre.body.customers, undefined); // Zero PII in preview!
+
+    // Retire without confirm:true MUST fail with 400 confirm-required
+    const noConfirm = await reqJson('POST', '/tech/api/v2/slots/slot-a/retire', { cookie: techCookie, body: { mode: 'release_to_pool' } });
+    assert.equal(noConfirm.status, 400);
+    assert.equal(noConfirm.body.error, 'confirm-required');
+
+    // Retire with confirm:true succeeds and moves Elena to rescue_pool
+    const yesConfirm = await reqJson('POST', '/tech/api/v2/slots/slot-a/retire', { cookie: techCookie, body: { confirm: true, mode: 'release_to_pool', reason: 'banned' } });
+    assert.equal(yesConfirm.status, 200);
+    const poolRes = await reqJson('GET', '/api/v2/pool', { cookie: adminCookie });
+    assert.equal(poolRes.status, 200);
+    assert.equal(poolRes.body.total, 1);
+    assert.equal(poolRes.body.items[0].cuid, cuid);
+    assert.equal(poolRes.body.items[0].tier, 'S');
+
+    // 4) HMAC-SHA256 /api/hub/events rejects bad signature & ingests valid storefront event for rescue-pool customer
+    const badSig = await reqJson('POST', '/api/hub/events', {
+      headers: { 'X-Hub-Timestamp': String(Math.floor(clock / 1000)), 'X-Hub-Signature': 'sha256=deadbeef' },
+      body: { event_id: 'evt_1', event_type: 'checkout.abandoned' },
+    });
+    assert.equal(badSig.status, 401);
+
+    const payloadObj = {
+      event_id: 'evt_1001',
+      event_type: 'checkout.abandoned',
+      store_domain: 'vialcove.com',
+      occurred_at: '2026-12-04T05:00:00.000Z',
+      customer: {
+        phone: '+14155550999',
+        email: 'elena@example.com',
+        name: 'Elena',
+        media_buyer: 'mb_sam',
+        cart_items: [{ sku: 'VC-GOLD', qty: 1 }],
+      },
+      order: {
+        checkout_id: 'chk_9001',
+        order_number: 'CHK-9001',
+        order_status: 'abandoned',
+        amount: '129.00',
+        currency: 'USD',
+      },
+    };
+    const rawStr = JSON.stringify(payloadObj);
+    const tsSec = String(Math.floor(clock / 1000));
+    const sig = 'sha256=' + crypto.createHmac('sha256', hubSecret).update(`${tsSec}.${rawStr}`).digest('hex');
+
+    const goodHook = await reqJson('POST', '/api/hub/events', {
+      headers: { 'X-Hub-Timestamp': tsSec, 'X-Hub-Signature': sig },
+      body: rawStr,
+    });
+    assert.equal(goodHook.status, 200);
+    assert.equal(goodHook.body.cuid, cuid); // Matched existing rescue-pool customer!
+    assert.equal(goodHook.body.duplicate, false);
+
+    // Replay same event_id -> idempotent duplicate: true
+    const replayHook = await reqJson('POST', '/api/hub/events', {
+      headers: { 'X-Hub-Timestamp': tsSec, 'X-Hub-Signature': sig },
+      body: rawStr,
+    });
+    assert.equal(replayHook.status, 200);
+    assert.equal(replayHook.body.duplicate, true);
+
+    // Order Center now shows the abandoned checkout & rescue pool flagged urgent activity!
+    const ordersRes = await reqJson('GET', '/api/v2/orders', { cookie: adminCookie });
+    assert.equal(ordersRes.status, 200);
+    assert.equal(ordersRes.body.total, 1);
+    assert.equal(ordersRes.body.items[0].orderStatus, 'abandoned');
+    const poolUrgent = await reqJson('GET', '/api/v2/pool?urgentOnly=1', { cookie: adminCookie });
+    assert.equal(poolUrgent.body.total, 1);
+    assert.equal(poolUrgent.body.items[0].hasUrgentPoolActivity, true);
+  } finally {
+    await new Promise(resolve => server.close(resolve));
+    v2.close();
+    site.close();
+    cleanup(dir);
+  }
+});
+
+test('serve.cjs integration: master mounts V2 + SPA /master/v2 & /tech/v2 + placeholder 503 hub; sub-site stays isolated', async () => {
+  const { spawn } = require('node:child_process');
+  const dir = tmpDir('wa-scrm-srv-');
+  const serveFile = path.join(__dirname, 'serve.cjs');
+
+  function startServer(siteId) {
+    return new Promise((resolve, reject) => {
+      const child = spawn(process.execPath, [serveFile, '0'], {
+        env: { ...process.env, WA_SCRM_DATA_DIR: dir, WA_SCRM_SITE_ID: siteId, WA_SCRM_HUB_SECRET: '' },
+        stdio: ['ignore', 'pipe', 'pipe'],
+      });
+      let out = '', err = '';
+      const timer = setTimeout(() => { child.kill(); reject(new Error('timeout starting serve.cjs: ' + err)); }, 10000);
+      child.stdout.on('data', d => {
+        out += d.toString();
+        const m = /PREVIEW_URL=(http:\/\/127\.0\.0\.1:\d+)/.exec(out);
+        if (m) { clearTimeout(timer); resolve({ child, url: m[1] }); }
+      });
+      child.stderr.on('data', d => { err += d.toString(); });
+      child.on('exit', code => { clearTimeout(timer); reject(new Error(`serve.cjs exited ${code}: ${err}`)); });
+    });
+  }
+
+  const master = await startServer('master');
+  const subsite = await startServer('mango');
+  try {
+    // Master SPA routes for V2
+    const mHtml = await fetch(master.url + '/master/v2');
+    assert.equal(mHtml.status, 200);
+    assert.match(mHtml.headers.get('content-type') || '', /text\/html/);
+    const tHtml = await fetch(master.url + '/tech/v2');
+    assert.equal(tHtml.status, 200);
+
+    // Master placeholder hub returns 503 until secret configured
+    const hubRes = await fetch(master.url + '/api/hub/events', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
+    assert.equal(hubRes.status, 503);
+    const hubJson = await hubRes.json();
+    assert.equal(hubJson.error, 'hub-not-configured');
+    assert.equal(hubJson.placeholder, true);
+
+    // Master V1 endpoints untouched
+    const v1Status = await fetch(master.url + '/api/site/status');
+    assert.equal(v1Status.status, 200);
+    assert.equal((await v1Status.json()).enabled, true);
+
+    // Sub-site does NOT mount V2 (zero extra DB handles or overhead on sub-sites!)
+    const subV2 = await fetch(subsite.url + '/api/v2/status');
+    assert.equal(subV2.status, 503);
+    assert.equal((await subV2.json()).error, 'v2-not-enabled');
+  } finally {
+    master.child.kill();
+    subsite.child.kill();
+    await new Promise(r => setTimeout(r, 200));
+    cleanup(dir);
+  }
+});

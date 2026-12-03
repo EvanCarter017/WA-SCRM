@@ -124,6 +124,7 @@
     },
     shared: { version: 0, priceList: null, quickReplies: [], tagGroups: [], personas: [], defaultPersona: '' },
     materials: { loaded: false, zones: [], groups: [], items: [], zone: 'public', type: 'all', group: '', query: '' },
+    v2: { loaded: false, loading: false, status: null, pool: null, orders: null, dryRun: null, dryRunBusy: false },
     pendingPrice: null,
     idleExpanded: false,
     provisioned: false,
@@ -1492,6 +1493,7 @@
         ${navBtn('materials', '素材管理', 'Images')}
         <div class="ms-nav-sec">组织与系统</div>
         ${navBtn('admin', '账号与权限管理', 'ShieldCheck')}
+        ${navBtn('v2', 'V2 中控与占位', 'Server', state.v2.status?.metrics?.customers?.urgentPool ? `急 ${state.v2.status.metrics.customers.urgentPool}` : 'V2', state.v2.status?.metrics?.customers?.urgentPool ? 'is-danger' : 'is-info')}
         ${state.user?.role === 'admin' && typeof window.WA_TECH === 'function' ? `<button type="button" class="ms-nav-item" data-master="openTech" title="切换至 Tech 运维中心">${icon('Settings')}<span class="ms-nav-label">Tech 运维中心</span></button>` : ''}
       </nav>
       <div class="ms-side-foot">
@@ -1509,11 +1511,14 @@
       shared: ['团队公共资产', '维护全站通用价格表、AI 人设与统一标准标签组，所有员工子站实时只读同步。'],
       materials: ['素材管理', '统一管理公共素材区与各员工文件夹；所有成员均可全局查看、预览并在聊天中一键发送。'],
       admin: ['账号与权限管理', '管理员工独立工作区生命周期、主管、运维与管理员账号权限。'],
+      v2: ['V2 统一中控与外部接入占位台', '统一 cuid 客户池、公海抢救池、全局订单中心与独立站/邮件占位状态（零干扰 V1 现网）。'],
     };
     const [curTitle, curDesc] = state.open ? [`只读会话巡检 · ${state.open.name}`, ''] : (pageMeta[state.tab] || pageMeta.overview);
     let mainBody = '';
     if (state.open) {
       mainBody = siteHTML();
+    } else if (state.tab === 'v2') {
+      mainBody = `<div class="fid-master-bar"><div><h1>${esc(curTitle)}</h1><p>${esc(curDesc)}</p></div><div class="ms-bar-ops"><button type="button" class="fid-btn blue" data-master="v2DryRun"${state.v2.dryRunBusy ? ' disabled' : ''}>${icon('Sparkles')}${state.v2.dryRunBusy ? '演练中…' : '运行 V1→V2 只读迁移演练'}</button><button type="button" class="fid-btn" data-master="reload">${icon('RefreshCw')}刷新</button></div></div>${v2HTML()}`;
     } else if (state.tab === 'directory') {
       mainBody = `<div class="fid-master-bar"><div><h1>${esc(curTitle)}</h1><p>${esc(curDesc)}</p></div><div class="ms-bar-ops"><button type="button" class="fid-btn" data-master="reload">${icon('RefreshCw')}刷新全团数据</button></div></div>${directoryHTML()}`;
     } else if (state.tab === 'shared') {
@@ -1623,11 +1628,12 @@
     tab: id => {
       state.open = null;
       state.navMobileOpen = false;
-      state.tab = ['overview', 'directory', 'shared', 'materials', 'admin'].includes(id) ? id : 'overview';
+      state.tab = ['overview', 'directory', 'shared', 'materials', 'admin', 'v2'].includes(id) ? id : 'overview';
       window.WA_ROUTER?.push(window.WA_ROUTER.build('master.tab', { tab: state.tab }), { silent: true });
       render();
       if (state.tab === 'materials') reloadMaterials();
       if (state.tab === 'directory' && !state.directory.loaded) loadDirectory(false);
+      if (state.tab === 'v2') loadV2(false);
     },
     toggleNav: () => { state.navCollapsed = !state.navCollapsed; render(); },
     toggleMobileNav: () => { state.navMobileOpen = !state.navMobileOpen; render(); },
@@ -1676,6 +1682,7 @@
       if (state.open) return openSite(state.open.site, state.open.customer, state.open.filter, state.open.returnTab, { fromRoute: true });
       if (state.tab === 'directory') return loadDirectory(false);
       if (state.tab === 'materials') return reloadMaterials();
+      if (state.tab === 'v2') return loadV2(true);
       return load();
     },
     customer: id => {
@@ -1853,7 +1860,106 @@
       const res = await matWrite('DELETE', '/item', { json: { ids: [id] } });
       if (res.status === 200) await reloadMaterials();
     },
+    v2DryRun: async () => {
+      if (state.v2.dryRunBusy) return;
+      state.v2.dryRunBusy = true;
+      render();
+      const res = await post('/api/v2/migration/dry-run', {});
+      state.v2.dryRunBusy = false;
+      if (res.status === 200 && res.body?.report) {
+        state.v2.dryRun = res.body.report;
+        say('V1→V2 只读演练完成，未修改任何 V1 生产库。');
+      } else {
+        say('只读演练失败，请确认主站 V2 接口已就绪。');
+      }
+      render();
+    },
+    v2Assign: async cuid => {
+      const agents = (state.users || []).filter(u => u.role === 'agent' && !u.disabled);
+      if (!agents.length) return say('暂无可分配的在岗客服账号。');
+      const target = prompt(`请输入要分配的目标客服账号名（可选：${agents.map(a => a.username).join(', ')}）：`, agents[0].username);
+      if (!target || !target.trim()) return;
+      const res = await post(`/api/v2/customers/${encodeURIComponent(cuid)}/assign`, { targetUserId: target.trim() });
+      if (res.status === 200) {
+        say(`已将客户 ${cuid} 分配给 ${target.trim()}（等级与公共标签完整保留）。`);
+        await loadV2(true);
+      } else {
+        say('分配失败：' + (res.body?.error || res.status));
+      }
+    },
   };
+
+  async function loadV2(force = false) {
+    if (state.v2.loading && !force) return;
+    state.v2.loading = true;
+    if (!state.v2.loaded) render();
+    const [stRes, poolRes, ordRes] = await Promise.all([
+      get('/api/v2/status'),
+      get('/api/v2/pool?limit=30'),
+      get('/api/v2/orders?limit=30'),
+    ]);
+    state.v2.loading = false;
+    state.v2.loaded = true;
+    state.v2.status = stRes.status === 200 ? stRes.body : null;
+    state.v2.pool = poolRes.status === 200 ? poolRes.body : null;
+    state.v2.orders = ordRes.status === 200 ? ordRes.body : null;
+    if (state.tab === 'v2') render();
+  }
+
+  function v2HTML() {
+    if (state.v2.loading && !state.v2.loaded) return '<section class="fid-master-card"><p class="fid-master-note">正在加载 V2 中控状态…</p></section>';
+    if (!state.v2.status) return '<section class="fid-master-card"><p class="fid-master-note">V2 中控接口暂未返回数据，请点击右上角刷新。</p></section>';
+    const integ = state.v2.status.integrations || {};
+    const m = state.v2.status.metrics || {};
+    const cards = [
+      ['WhatsApp 号池中间件', integ.whatsappPool?.label || '已就绪', 'is-on', `总槽位 ${m.slots?.total || 0} · 成熟 ${m.slots?.active || 0} · 养号 ${m.slots?.warming || 0} · 报废 ${m.slots?.dead || 0}`],
+      ['独立站 12 项指纹 Webhook', integ.storefrontWebhook?.label || '占位待接', integ.storefrontWebhook?.configured ? 'is-on' : 'is-warn', `入口 POST ${integ.storefrontWebhook?.endpoint || '/api/hub/events'} · 历史事件 ${m.webhooks?.total || 0}`],
+      ['1 对 1 邮件跟进通道', integ.emailChannel?.label || '占位待接', integ.emailChannel?.configured ? 'is-on' : 'is-warn', '未注册 WA 客户与封号空窗期救生舱，待配置发信/收信网关'],
+      ['17TRACK 全局订单中心', integ.tracking17?.label || '占位待接', integ.tracking17?.configured ? 'is-on' : 'is-warn', `总订单 ${m.orders?.total || 0} · 弃单 ${m.orders?.abandoned || 0} · 物流异常 ${m.orders?.shipmentExceptions || 0}`],
+    ].map(([title, badge, toneCls, sub]) => `<div class="fid-master-card" style="padding:14px 16px"><div style="display:flex;justify-content:space-between;align-items:center;gap:8px"><strong>${esc(title)}</strong><span class="fid-master-badge ${toneCls}">${esc(badge)}</span></div><p class="fid-master-note" style="margin:8px 0 0">${esc(sub)}</p></div>`).join('');
+
+    const poolItems = state.v2.pool?.items || [];
+    const poolRows = poolItems.length
+      ? poolItems.map(c => `<tr>
+          <td><strong>${esc(c.name || '未命名客户')}</strong><br><small style="color:#6b7280">${esc(c.cuid)}</small></td>
+          <td>${c.tier ? `<span class="fid-master-badge is-on">${esc(c.tier)} 级</span>` : '未评级'}</td>
+          <td>${c.rescuePriority ? `<span class="fid-master-badge ${c.rescuePriority === 'P0' ? 'is-off' : 'is-warn'}">${esc(c.rescuePriority)}</span>` : esc(c.poolStatus)}${c.hasUrgentPoolActivity ? ` <span class="fid-master-badge is-off">🔥 ${esc(c.urgentActivityNote || '空窗期新动态')}</span>` : ''}</td>
+          <td>${esc(c.previousOwnerUserId || '—')}</td>
+          <td><button type="button" class="fid-btn slim" data-master="v2Assign" data-id="${esc(c.cuid)}">分配客服</button></td>
+        </tr>`).join('')
+      : '<tr><td colspan="5" style="text-align:center;color:#6b7280;padding:16px">当前公海 / 换号抢救池为空（老号确认报废或独立站新客接入后将自动出现在此）</td></tr>';
+
+    const ordItems = state.v2.orders?.items || [];
+    const ordRows = ordItems.length
+      ? ordItems.map(o => `<tr>
+          <td><strong>${esc(o.orderNumber || o.id)}</strong><br><small style="color:#6b7280">${esc(o.storeDomain || '—')}</small></td>
+          <td>${esc(o.customer?.name || o.cuid)} (${esc(o.customer?.waStatus || 'unknown')})</td>
+          <td>${esc(o.orderStatus)} / <strong>${esc(o.fulfillmentStatus)}</strong></td>
+          <td>${esc(o.amount ? `${o.amount} ${o.currency}` : '—')}</td>
+          <td>${esc(o.mediaBuyer || '—')}</td>
+        </tr>`).join('')
+      : '<tr><td colspan="5" style="text-align:center;color:#6b7280;padding:16px">全局订单中心表结构与接口已就绪（占位态）：独立站与 17TRACK 接入后，所有含 WA / 无 WA 客户的成交单、弃单与异常件将实时汇总于此。</td></tr>';
+
+    const dr = state.v2.dryRun;
+    const dryRunCard = dr ? `<section class="fid-master-card">
+      <div class="ms-card-toolbar"><div class="ms-card-title"><h2>${icon('ShieldCheck')}V1 → V2 只读离线迁移对账报告</h2><span>严格只读模拟，未修改任何现网 V1 数据库与 OpenWA 容器</span></div></div>
+      <p class="fid-master-note">扫描子站：${esc((dr.sitesScanned || []).join(', ') || '无')} · 原始客户总计 ${dr.totals?.rawCustomersSum || 0} → 归一化唯一 cuid ${dr.totals?.uniqueCuids || 0} · 跨站撞单合并 ${dr.totals?.crossSiteCollisionsMerged || 0} · 消息 ${dr.totals?.totalStoredMessages || 0} · 跟进 ${dr.totals?.totalStoredFollowups || 0} · 无手机号兜底 ${dr.noPhoneCustomers?.count || 0}</p>
+      <p class="fid-master-note">校验：零丢客 ${dr.checks?.zeroCustomerDrop ? '✅ PASS' : '❌ FAIL'} · 零丢消息 ${dr.checks?.zeroMessageDrop ? '✅ PASS' : '❌ FAIL'} · lijun 养号零配额保护 ${dr.checks?.lijunProtected ? '✅ PASS' : '❌ FAIL'}</p>
+    </section>` : '';
+
+    return `<div class="ms-admin-stack">
+      <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:12px">${cards}</div>
+      ${dryRunCard}
+      <section class="fid-master-card">
+        <div class="ms-card-toolbar"><div class="ms-card-title"><h2>${icon('UsersRound')}公海与换号抢救池（${state.v2.pool?.total || 0}）</h2><span>老号人工确认报废释放后按 P0/P1/P2 分级，空窗期新消息与新订单自动置顶不丢失</span></div></div>
+        <div style="overflow-x:auto"><table class="fid-table" style="width:100%"><thead><tr><th>客户 / cuid</th><th>全局等级</th><th>优先级 / 空窗期状态</th><th>原归属客服</th><th>操作</th></tr></thead><tbody>${poolRows}</tbody></table></div>
+      </section>
+      <section class="fid-master-card">
+        <div class="ms-card-toolbar"><div class="ms-card-title"><h2>${icon('BarChart3')}全局订单流转中心（占位就绪 · ${state.v2.orders?.total || 0}）</h2><span>涵盖有 WA 与无 WA 客户的全站成交单、弃单及 17TRACK 异常件</span></div></div>
+        <div style="overflow-x:auto"><table class="fid-table" style="width:100%"><thead><tr><th>订单号 / 站点</th><th>客户 / WA 状态</th><th>交易 / 物流状态</th><th>金额</th><th>投手</th></tr></thead><tbody>${ordRows}</tbody></table></div>
+      </section>
+    </div>`;
+  }
 
   let masterWired = false;
   function masterApplyRoute(route) {
@@ -1896,10 +2002,11 @@
     }
     state.open = null;
     state.navMobileOpen = false;
-    state.tab = ['overview', 'directory', 'shared', 'materials', 'admin'].includes(route.params.tab) ? route.params.tab : 'overview';
+    state.tab = ['overview', 'directory', 'shared', 'materials', 'admin', 'v2'].includes(route.params.tab) ? route.params.tab : 'overview';
     render();
     if (state.tab === 'materials') reloadMaterials();
     if (state.tab === 'directory' && !state.directory.loaded) loadDirectory(false);
+    if (state.tab === 'v2') loadV2(false);
   }
 
   window.WA_MASTER = user => {
@@ -1912,7 +2019,7 @@
     if (initRoute?.scope === 'master') {
       if (initRoute.name === 'master.tab') {
         state.open = null;
-        state.tab = ['overview', 'directory', 'shared', 'materials', 'admin'].includes(initRoute.params.tab) ? initRoute.params.tab : 'overview';
+        state.tab = ['overview', 'directory', 'shared', 'materials', 'admin', 'v2'].includes(initRoute.params.tab) ? initRoute.params.tab : 'overview';
       }
       if (initRoute.canonical) window.WA_ROUTER?.replace(initRoute.canonical, { silent: true });
     } else {
@@ -2085,6 +2192,7 @@
     }
     return load().then(() => {
       if (!state.active) return;
+      if (state.tab === 'v2') loadV2(false);
       if (initRoute?.name === 'master.chat' && initRoute.params.siteId) {
         return openSite(initRoute.params.siteId, initRoute.params.customerId || '', 'all', 'overview', { fromRoute: true });
       }

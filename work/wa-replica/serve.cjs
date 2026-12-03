@@ -15,6 +15,9 @@ const port = Number(process.argv[2] || 56141);
 const site = process.env.WA_SCRM_DATA_DIR
   ? require('./site-api.cjs').create({ dir: process.env.WA_SCRM_DATA_DIR, siteId: process.env.WA_SCRM_SITE_ID || 'default', workspaces: require('./site-provisioner.cjs').clientFromEnv() })
   : null;
+const crmV2 = site && (site.siteId === 'master' || site.siteId === 'default')
+  ? require('./crm-v2-api.cjs').createCrmV2Api({ dir: process.env.WA_SCRM_DATA_DIR, site })
+  : null;
 const waLink = site ? require('./openwa-link.cjs').create({ dir: process.env.WA_SCRM_DATA_DIR, siteId: site.siteId, site }) : null;
 // A sub-site's server also answers under the sub-site's name, for its data and its WhatsApp link:
 // /site/<id>/api/data and /site/<id>/api/wa/… are /api/data and /api/wa/… of the sub-site <id>. The supervisor
@@ -52,9 +55,9 @@ const SPA_ROUTE_PATTERNS = [
   /^\/inbox(?:\/[^/]+)?$/,
   /^\/customers(?:\/[^/]+)?$/,
   /^\/followups(?:\/(?:todo|closed|history))?$/,
-  /^\/master(?:\/(?:overview|directory|shared|materials|admin))?$/,
+  /^\/master(?:\/(?:overview|directory|shared|materials|admin|v2))?$/,
   /^\/master\/sites\/[a-z0-9][a-z0-9-]*(?:\/chat\/[^/]+)?$/,
-  /^\/tech(?:\/(?:ai|usage|ops|jumps|system))?$/,
+  /^\/tech(?:\/(?:ai|usage|ops|jumps|system|v2))?$/,
 ];
 const isSpaRoute = pathname => SPA_ROUTE_PATTERNS.some(re => re.test(pathname));
 
@@ -112,6 +115,7 @@ async function serveFile(req, res, pathname) {
   res.end(req.method === 'HEAD' ? undefined : body);
 }
 
+const isV2Route = pathname => pathname.startsWith('/api/v2/') || pathname.startsWith('/tech/api/v2/') || pathname === '/api/hub/events';
 const isSiteRoute = pathname => pathname.startsWith('/api/site/') || pathname.startsWith('/api/auth/') || pathname === '/api/data' || pathname.startsWith('/tech/api/');
 
 const server = http.createServer(async (req, res) => {
@@ -128,7 +132,10 @@ const server = http.createServer(async (req, res) => {
       return sendJson(res, 400, { error: 'invalid-request' });
     }
     if (named && (pathname === named + '/api/data' || pathname.startsWith(named + '/api/wa/'))) pathname = pathname.slice(named.length);
-    if (isSiteRoute(pathname)) {
+    if (isV2Route(pathname)) {
+      if (crmV2) await crmV2.handle(req, res, pathname);
+      else sendJson(res, 503, { error: 'v2-not-enabled' });
+    } else if (isSiteRoute(pathname)) {
       if (site) await site.handle(req, res, pathname);
       else if (pathname === '/api/site/status' || pathname === '/tech/api/site/status') sendJson(res, 200, { enabled: false });
       else sendJson(res, 503, { error: 'not-enabled' });
@@ -163,6 +170,7 @@ function closeResources() {
   if (closed) return;
   closed = true;
   try { waLink?.close?.(); } catch {}
+  try { crmV2?.close?.(); } catch {}
   try { site?.close?.(); } catch {}
   try { aiRelay.close?.(); } catch {}
 }

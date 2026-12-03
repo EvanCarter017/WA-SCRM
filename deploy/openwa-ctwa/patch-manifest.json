@@ -6,6 +6,12 @@
   "patchedImage": "wa-scrm-openwa:0.33.0-ctwa",
   "patchVersion": "ctwa-referral-v3",
   "patchSummary": "Passthrough WhatsApp Web ctwaContext / entryPointConversionSource / entryPointConversionApp as message.adReferral (including non-standard interactive/CTWA types), lazy-load WAWebForwardMessageFlow.react, trigger on-demand primary-phone history sync, and request placeholder resend for historical ciphertext stubs.",
+  "patchCapabilities": [
+    "ctwa-ad-referral",
+    "forward-lazy-load",
+    "deep-history-sync",
+    "ciphertext-placeholder-resend"
+  ],
   "patchedDistFiles": [
     "dist/engine/adapters/message-mapper.js",
     "dist/engine/adapters/wwebjs-messaging.js",
@@ -16,5 +22,12 @@
     "src/engine/adapters/wwebjs-message-events.ts",
     "src/engine/adapters/wwebjs-messaging.ts",
     "src/modules/session/message-projector.service.ts"
+  ],
+  "watchedV2MiddlewarePatterns": [
+    "webhook",
+    "ssrf",
+    "lid",
+    "session-status",
+    "session.service"
   ]
 }
