@@ -6626,7 +6626,14 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
     if (changed) { persist(); openwaRefresh(); }
     for (let failures = 0; ;) {
       const claim = await openwaCall('POST', 'claim', { client: openwaClient });
-      if (claim.status === 200) break;
+      if (claim.status === 200) {
+        const serverTail = Number(claim.body?.last);
+        if (Number.isInteger(serverTail) && serverTail >= 0 && (Number(data.waCursor) || 0) > serverTail) {
+          data.waCursor = Math.max(0, serverTail - 500);
+          persist();
+        }
+        break;
+      }
       if (window.WA_SITE.halted()) return;
       if (claim.status === 401) return window.WA_SITE.halt('登录已失效', '请刷新页面后重新登录。');
       if (!failures) render();
@@ -6669,6 +6676,14 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
           applied = true;
           visibleApplied = true;
           persist();
+        }
+        if (answer.body.resetCursor === true && Number.isInteger(answer.body.last) && answer.body.last >= 0) {
+          const healed = Math.max(0, answer.body.last - 500);
+          if (healed < (Number(data.waCursor) || 0)) {
+            data.waCursor = healed;
+            persist();
+            continue;
+          }
         }
         if (answer.body.last > (Number(data.waCursor) || 0)) {
           data.waCursor = answer.body.last;

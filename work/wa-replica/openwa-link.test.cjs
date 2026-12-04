@@ -1624,3 +1624,16 @@ test('GET /api/wa/group returns sorted read-only group metadata and members, cac
   assert(gLogs.some(line => line === 'wa group-info ok account=a1 members=3'), gLogs.join('\n'));
   assert(!gLogs.some(line => line.includes('Wholesale') || line.includes('15550002222')));
 });
+
+test('GET /api/wa/events returns resetCursor immediately when after exceeds store tail', async () => {
+  await post('/api/wa/claim', { client: 'client-cursor-reset' });
+  const tail = link.store.lastEvent();
+  const t0 = Date.now();
+  const res = await feed('client-cursor-reset', 1796372133869, '&wait=5');
+  assert.equal(res.status, 200);
+  assert.deepEqual(res.json, { events: [], last: tail, resetCursor: true });
+  assert.ok(Date.now() - t0 < 2000, 'must return immediately without waiting for long-poll timeout');
+  const exact = await feed('client-cursor-reset', tail, '&wait=0');
+  assert.equal(exact.status, 200);
+  assert.deepEqual(exact.json, { events: [], last: tail });
+});

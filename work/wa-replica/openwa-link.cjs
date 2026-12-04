@@ -949,7 +949,11 @@ function create({ dir, siteId, site, now = () => Date.now(), sync = { every: SYN
       const read = () => {
         if (exclusiveHolder && exclusiveHolder !== client) throw problem('taken-over');
         const rows = store.eventsAfter(after, FEED_PAGE);
-        if (!rows.length) return null;
+        if (!rows.length) {
+          const tail = store.lastEvent();
+          if (after > tail) return { events: [], last: tail, resetCursor: true };
+          return null;
+        }
         // A receipt can reach the link before the message it is about — a message that was on the phone already
         // and is fetched while catching up, or a delivery that was late. The page did not know the message then
         // and could do nothing with the receipt. So a message of the number says the best receipt the link holds

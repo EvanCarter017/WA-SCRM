@@ -482,7 +482,12 @@
       return out;
     }
     function mergeKeyValue(key, baseVal, remoteVal, localVal) {
-      if (key === 'waCursor') return Math.max(Number(remoteVal) || 0, Number(localVal) || 0);
+      if (key === 'waCursor') {
+        const r = Number(remoteVal) || 0, l = Number(localVal) || 0;
+        if (r >= 1e12 && l < 1e12) return l;
+        if (l >= 1e12 && r < 1e12) return r;
+        return Math.max(r, l);
+      }
       if (key.startsWith('messages/')) return mergeMessages(baseVal, remoteVal, localVal);
       if (key.startsWith('activities/')) return mergeActivities(baseVal, remoteVal, localVal);
       if (key.startsWith('customers/')) return mergeCustomer(baseVal, remoteVal, localVal);
