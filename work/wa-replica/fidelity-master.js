@@ -14,7 +14,7 @@
   const matWrite = (method, subPath, { json, binary } = {}) => fetch('/api/site/materials' + subPath, {
     method,
     headers: binary ? { 'Content-Type': 'application/octet-stream' } : { 'Content-Type': 'application/json' },
-    body: binary ? new Blob([JSON.stringify(binary.meta) + '\n', binary.file]) : JSON.stringify(json),
+    body: binary ? new Blob([JSON.stringify(binary.meta) + '\n', ...(binary.thumb && binary.thumb.size > 0 ? [binary.thumb] : []), binary.file]) : JSON.stringify(json),
   }).then(async response => ({ status: response.status, body: await response.json().catch(() => ({})) }), () => ({ status: 0, body: {} }));
   // The address of a sub-site's own server for read-only GET API calls.
   const at = (site, path) => '/site/' + encodeURIComponent(site) + path;
@@ -1004,7 +1004,39 @@
   // ---- supervisor materials library tab (public zone + all employee folders) ----
   const MAT_TYPE_LABELS = { all: '全部', image: '图片', document: '文档/PDF', rich: '图文', video: '视频', audio: '音频', text: '文本' };
   const matBytesLabel = n => (!n ? '' : n < 1024 ? `${n} B` : n < 1024 * 1024 ? `${Math.max(1, Math.round(n / 1024))} KB` : `${(n / 1024 / 1024).toFixed(1)} MB`);
-  const matUrl = (item, dl = false) => `/api/site/materials/file?id=${encodeURIComponent(item.id)}${item.fileSha ? `&v=${encodeURIComponent(item.fileSha.slice(0, 12))}` : ''}${dl ? '&download=1' : ''}`;
+  const matUrl = (item, dl = false, thumb = false) => `/api/site/materials/file?id=${encodeURIComponent(item.id)}${item.fileSha ? `&v=${encodeURIComponent(item.fileSha.slice(0, 12))}` : ''}${thumb && !dl ? '&thumb=1' : ''}${dl ? '&download=1' : ''}`;
+  async function masterMatBuildThumb(file) {
+    if (!file || !/^image\/(jpeg|png|webp|gif)$/i.test(file.type || '') || file.size <= 45 * 1024) return null;
+    try {
+      const url = URL.createObjectURL(file);
+      try {
+        const img = await new Promise((resolve, reject) => {
+          const el = new Image();
+          el.onload = () => resolve(el);
+          el.onerror = reject;
+          el.src = url;
+        });
+        const nw = img.naturalWidth || 0, nh = img.naturalHeight || 0;
+        if (!nw || !nh) return null;
+        const scale = Math.min(1, 480 / Math.max(nw, nh));
+        const canvas = document.createElement('canvas');
+        canvas.width = Math.max(1, Math.round(nw * scale));
+        canvas.height = Math.max(1, Math.round(nh * scale));
+        const ctx = canvas.getContext('2d');
+        if (!ctx) return null;
+        ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+        const encode = (mime, q) => new Promise(resolve => canvas.toBlob(b => resolve(b && b.size ? b : null), mime, q));
+        let blob = await encode('image/webp', 0.78);
+        if (!blob || blob.type !== 'image/webp') blob = await encode('image/jpeg', 0.8);
+        if (!blob || blob.size >= file.size || blob.size > 512 * 1024) return null;
+        return blob;
+      } finally {
+        URL.revokeObjectURL(url);
+      }
+    } catch {
+      return null;
+    }
+  }
   const matZoneTitle = id => {
     const z = state.materials.zones.find(x => x.id === id);
     return !z ? id : z.kind === 'public' ? '公共区' : z.ownerName;
@@ -1048,7 +1080,7 @@
     </div>`;
     const cards = list.map(item => {
       const thumb = (item.type === 'image' || item.type === 'rich') && item.hasFile
-        ? `<div class="mat-thumb is-img" data-master="matPreview" data-id="${esc(item.id)}"><img src="${esc(matUrl(item))}" alt="${esc(item.title)}" loading="lazy"></div>`
+        ? `<div class="mat-thumb is-img" data-master="matPreview" data-id="${esc(item.id)}"><img src="${esc(matUrl(item, false, true))}" alt="${esc(item.title)}" loading="lazy" decoding="async"></div>`
         : item.type === 'text'
           ? `<div class="mat-thumb is-text" data-master="matPreview" data-id="${esc(item.id)}"><div class="mat-thumb-quote">${esc(item.body.slice(0, 120))}</div></div>`
           : `<div class="mat-thumb is-doc" data-master="matPreview" data-id="${esc(item.id)}"><span class="mat-thumb-ext">${icon('FileText')}<span>${esc(MAT_TYPE_LABELS[item.type] || item.type)}</span></span><span class="mat-thumb-fname">${esc(item.fileName || item.title)}</span><small>${esc(matBytesLabel(item.fileSize))}</small></div>`;
@@ -2010,9 +2042,15 @@
         if (!title) return setDialogProblem('请填写素材名称。');
         if (type === 'text' && !body) return setDialogProblem('请填写文本内容。');
         if (type !== 'text' && !file && !id) return setDialogProblem('请选择要上传的文件。');
-        const meta = { ...(id ? { id } : {}), zone, groupId, type, title, body, ...(file ? { fileName: file.name, fileType: file.type } : {}) };
+        const thumb = file && (type === 'image' || type === 'rich') ? await masterMatBuildThumb(file) : null;
+        const meta = {
+          ...(id ? { id } : {}),
+          zone, groupId, type, title, body,
+          ...(file ? { fileName: file.name, fileType: file.type } : {}),
+          ...(thumb ? { thumbBytes: thumb.size, thumbType: thumb.type } : {}),
+        };
         const res = file && type !== 'text'
-          ? await matWrite('POST', '/item', { binary: { meta, file } })
+          ? await matWrite('POST', '/item', { binary: { meta, file, thumb } })
           : await matWrite('POST', '/item', { json: meta });
         if (res.status !== 200) return setDialogProblem('上传或保存失败，请检查文件格式与大小（≤16 MB）。');
         closeDialog();

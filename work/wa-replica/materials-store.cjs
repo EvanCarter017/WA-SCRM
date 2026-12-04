@@ -9,6 +9,7 @@ const { DatabaseSync } = require('node:sqlite');
 const { mediaKind } = require('./openwa-link.cjs');
 
 const MAX_FILE_BYTES = 16 * 1024 * 1024;
+const MAX_THUMB_BYTES = 512 * 1024;
 const MAX_GROUPS = 500;
 const MAX_ITEMS = 2000;
 const MAX_TITLE = 80;
@@ -117,6 +118,8 @@ function openMaterials({ dir, now = () => Date.now() }) {
       file_mime TEXT NOT NULL DEFAULT '',
       file_size INTEGER NOT NULL DEFAULT 0,
       file_sha TEXT NOT NULL DEFAULT '',
+      thumb_mime TEXT NOT NULL DEFAULT '',
+      thumb_size INTEGER NOT NULL DEFAULT 0,
       created_by TEXT NOT NULL,
       created_by_name TEXT NOT NULL,
       created_at TEXT NOT NULL,
@@ -125,6 +128,9 @@ function openMaterials({ dir, now = () => Date.now() }) {
     CREATE INDEX IF NOT EXISTS idx_materials_zone ON materials(zone, updated_at DESC);
     CREATE INDEX IF NOT EXISTS idx_material_groups_zone ON material_groups(zone, name);
   `);
+  const matCols = new Set(db.prepare('PRAGMA table_info(materials)').all().map(c => c.name));
+  if (!matCols.has('thumb_mime')) db.exec("ALTER TABLE materials ADD COLUMN thumb_mime TEXT NOT NULL DEFAULT ''");
+  if (!matCols.has('thumb_size')) db.exec('ALTER TABLE materials ADD COLUMN thumb_size INTEGER NOT NULL DEFAULT 0');
   db.prepare("INSERT OR IGNORE INTO material_meta (key, val) VALUES ('version', '1')").run();
 
   const stamp = () => new Date(now()).toISOString();
@@ -140,8 +146,12 @@ function openMaterials({ dir, now = () => Date.now() }) {
     return path.join(filesDir, `${id}.bin`);
   }
 
-  function writeBinaryAtomic(id, bytes) {
-    const target = filePathOf(id);
+  function thumbPathOf(id) {
+    if (!ITEM_ID.test(id)) throw problem('invalid-request');
+    return path.join(filesDir, `${id}.thumb`);
+  }
+
+  function writeBinaryAtomic(id, bytes, target = filePathOf(id)) {
     const tmp = `${target}.${crypto.randomBytes(6).toString('hex')}.tmp`;
     fs.writeFileSync(tmp, bytes, { mode: 0o600 });
     fs.renameSync(tmp, target);
@@ -150,6 +160,19 @@ function openMaterials({ dir, now = () => Date.now() }) {
 
   function removeBinary(id) {
     try { fs.unlinkSync(filePathOf(id)); } catch {}
+  }
+
+  function removeThumb(id) {
+    try { fs.unlinkSync(thumbPathOf(id)); } catch {}
+  }
+
+  function sniffThumb(bytes, declaredMime = '') {
+    if (!Buffer.isBuffer(bytes) || bytes.length === 0 || bytes.length > MAX_THUMB_BYTES) return '';
+    try {
+      return sniffMaterialFile(bytes, declaredMime, 'image');
+    } catch {
+      return '';
+    }
   }
 
   function rowToGroup(r) {
@@ -178,6 +201,7 @@ function openMaterials({ dir, now = () => Date.now() }) {
       fileSize: Number(r.file_size) || 0,
       fileSha: r.file_sha,
       hasFile: Boolean(r.file_name && Number(r.file_size) > 0),
+      hasThumb: Boolean(r.thumb_mime && Number(r.thumb_size) > 0),
       createdBy: r.created_by,
       createdByName: r.created_by_name,
       createdAt: r.created_at,
@@ -287,7 +311,7 @@ function openMaterials({ dir, now = () => Date.now() }) {
     return { version, deleted: gid };
   }
 
-  function saveItem(user, meta, fileBytes = null) {
+  function saveItem(user, meta, fileBytes = null, thumbBytes = null) {
     const editId = meta.id ? String(meta.id).trim() : '';
     const existing = editId ? (ITEM_ID.test(editId) ? db.prepare('SELECT * FROM materials WHERE id = ?').get(editId) : null) : null;
     if (editId && !existing) throw problem('not-found');
@@ -319,14 +343,29 @@ function openMaterials({ dir, now = () => Date.now() }) {
     let fileMime = existing?.file_mime || '';
     let fileSize = Number(existing?.file_size) || 0;
     let fileSha = existing?.file_sha || '';
+    let thumbMime = existing?.thumb_mime || '';
+    let thumbSize = Number(existing?.thumb_size) || 0;
+    let writeThumb = false;
+    let clearThumb = false;
 
     if (type === 'text') {
       fileName = ''; fileMime = ''; fileSize = 0; fileSha = '';
+      thumbMime = ''; thumbSize = 0; clearThumb = true;
     } else if (hasNewFile) {
       fileMime = sniffMaterialFile(fileBytes, meta.fileType || '', type);
       fileName = cleanFileName(meta.fileName || 'file');
       fileSize = fileBytes.length;
       fileSha = crypto.createHash('sha256').update(fileBytes).digest('hex');
+      const validThumb = (type === 'image' || type === 'rich') ? sniffThumb(thumbBytes, meta.thumbType || '') : '';
+      if (validThumb) {
+        thumbMime = validThumb;
+        thumbSize = thumbBytes.length;
+        writeThumb = true;
+      } else {
+        thumbMime = '';
+        thumbSize = 0;
+        clearThumb = true;
+      }
     } else if (!existing || !existing.file_name || !existing.file_size) {
       throw problem('invalid-file');
     } else if (existing.type !== type) {
@@ -346,26 +385,42 @@ function openMaterials({ dir, now = () => Date.now() }) {
     const at = stamp();
 
     if (hasNewFile && type !== 'text') writeBinaryAtomic(id, fileBytes);
+    if (writeThumb) writeBinaryAtomic(id, thumbBytes, thumbPathOf(id));
     try {
       if (existing) {
         db.prepare(`
           UPDATE materials
-          SET zone = ?, group_id = ?, type = ?, title = ?, body = ?, file_name = ?, file_mime = ?, file_size = ?, file_sha = ?, updated_at = ?
+          SET zone = ?, group_id = ?, type = ?, title = ?, body = ?, file_name = ?, file_mime = ?, file_size = ?, file_sha = ?, thumb_mime = ?, thumb_size = ?, updated_at = ?
           WHERE id = ?
-        `).run(zone, groupId, type, title, body, fileName, fileMime, fileSize, fileSha, at, id);
+        `).run(zone, groupId, type, title, body, fileName, fileMime, fileSize, fileSha, thumbMime, thumbSize, at, id);
       } else {
         db.prepare(`
-          INSERT INTO materials (id, zone, group_id, type, title, body, file_name, file_mime, file_size, file_sha, created_by, created_by_name, created_at, updated_at)
-          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        `).run(id, zone, groupId, type, title, body, fileName, fileMime, fileSize, fileSha, user.username, user.name || user.username, at, at);
+          INSERT INTO materials (id, zone, group_id, type, title, body, file_name, file_mime, file_size, file_sha, thumb_mime, thumb_size, created_by, created_by_name, created_at, updated_at)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        `).run(id, zone, groupId, type, title, body, fileName, fileMime, fileSize, fileSha, thumbMime, thumbSize, user.username, user.name || user.username, at, at);
       }
     } catch (error) {
       if (!existing && hasNewFile) removeBinary(id);
+      if (!existing && writeThumb) removeThumb(id);
       throw error;
     }
     if (existing && type === 'text' && existing.file_size > 0) removeBinary(id);
+    if (clearThumb) removeThumb(id);
     const version = bumpVersion();
     return { version, item: rowToItem(db.prepare('SELECT * FROM materials WHERE id = ?').get(id)) };
+  }
+
+  function saveThumb(id, thumbBytes, declaredMime = '') {
+    const mid = String(id || '').trim();
+    if (!ITEM_ID.test(mid)) throw problem('invalid-request');
+    const row = db.prepare('SELECT * FROM materials WHERE id = ?').get(mid);
+    if (!row || !row.file_name || Number(row.file_size) <= 0) throw problem('not-found');
+    const mime = sniffThumb(thumbBytes, declaredMime);
+    if (!mime) throw problem('invalid-file');
+    writeBinaryAtomic(mid, thumbBytes, thumbPathOf(mid));
+    db.prepare('UPDATE materials SET thumb_mime = ?, thumb_size = ? WHERE id = ?').run(mime, thumbBytes.length, mid);
+    const version = bumpVersion();
+    return { version, item: rowToItem(db.prepare('SELECT * FROM materials WHERE id = ?').get(mid)) };
   }
 
   function moveItems(user, { ids, zone, groupId = '' }) {
@@ -402,16 +457,30 @@ function openMaterials({ dir, now = () => Date.now() }) {
     for (const r of rows) {
       stmt.run(r.id);
       if (Number(r.file_size) > 0) removeBinary(r.id);
+      removeThumb(r.id);
     }
     const version = bumpVersion();
     return { version, deleted: rows.length };
   }
 
-  function readFile(id) {
+  function readFile(id, { thumb = false } = {}) {
     const mid = String(id || '').trim();
     if (!ITEM_ID.test(mid)) throw problem('invalid-request');
     const row = db.prepare('SELECT * FROM materials WHERE id = ?').get(mid);
     if (!row || !row.file_name || Number(row.file_size) <= 0) throw problem('not-found');
+    if (thumb && row.thumb_mime && Number(row.thumb_size) > 0) {
+      const tp = thumbPathOf(mid);
+      if (fs.existsSync(tp)) {
+        return {
+          bytes: fs.readFileSync(tp),
+          mime: row.thumb_mime,
+          inline: true,
+          fileName: row.file_name,
+          sha: row.file_sha,
+          isThumb: true,
+        };
+      }
+    }
     const fp = filePathOf(mid);
     if (!fs.existsSync(fp)) throw problem('not-found');
     const bytes = fs.readFileSync(fp);
@@ -423,6 +492,7 @@ function openMaterials({ dir, now = () => Date.now() }) {
       inline,
       fileName: row.file_name,
       sha: row.file_sha,
+      isThumb: false,
     };
   }
 
@@ -432,6 +502,7 @@ function openMaterials({ dir, now = () => Date.now() }) {
     updateGroup,
     deleteGroup,
     saveItem,
+    saveThumb,
     moveItems,
     deleteItems,
     readFile,
@@ -440,4 +511,4 @@ function openMaterials({ dir, now = () => Date.now() }) {
   };
 }
 
-module.exports = { openMaterials, MAX_FILE_BYTES, INLINE_MIMES, userZone, canWriteZone, sniffMaterialFile };
+module.exports = { openMaterials, MAX_FILE_BYTES, MAX_THUMB_BYTES, INLINE_MIMES, userZone, canWriteZone, sniffMaterialFile };

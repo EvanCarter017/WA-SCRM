@@ -10,6 +10,7 @@ const PNG_1X1 = Buffer.from(
   '89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c4890000000a49444154789c63000100000500010d0a2db40000000049454e44ae426082',
   'hex'
 );
+const JPEG_THUMB = Buffer.from('ffd8ffe000104a46494600010100000100010000ffd9', 'hex');
 const PDF_TINY = Buffer.from('%PDF-1.4\n1 0 obj\n<<>>\nendobj\ntrailer\n<<>>\n%%EOF\n', 'latin1');
 
 async function startServer(dir) {
@@ -42,7 +43,10 @@ async function startServer(dir) {
       body = JSON.stringify(json);
     } else if (binary !== undefined) {
       h['Content-Type'] = 'application/octet-stream';
-      body = Buffer.concat([Buffer.from(JSON.stringify(binary.meta) + '\n', 'utf8'), binary.bytes]);
+      const chunks = [Buffer.from(JSON.stringify(binary.meta) + '\n', 'utf8')];
+      if (binary.thumb) chunks.push(binary.thumb);
+      chunks.push(binary.bytes);
+      body = Buffer.concat(chunks);
     }
     const res = await fetch(base + url, { method, headers: h, body });
     const text = await res.text();
@@ -165,6 +169,92 @@ test('materials: global reachability, public zone writable by all, employee fold
     const delItem = await srv.req(cLijun, 'DELETE', '/api/site/materials/item', { json: { ids: [pubImg.json.item.id] } });
     assert.equal(delItem.status, 200);
     assert.equal(fs.existsSync(fileOnDisk), false);
+  } finally {
+    await srv.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('materials thumbnails: upload thumb served on ?thumb=1 with immutable cache, full original on default/download, graceful fallback for legacy items, cleaned on delete', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'wa-scrm-mat-thumb-'));
+  const srv = await startServer(dir);
+  try {
+    const cYang = await srv.login('yang', 'AgentPassword123');
+
+    // 1. Upload image WITH thumbnail
+    const withThumb = await srv.req(cYang, 'POST', '/api/site/materials/item', {
+      binary: {
+        meta: {
+          zone: 'public',
+          type: 'image',
+          title: '高清海报',
+          fileName: 'poster.png',
+          fileType: 'image/png',
+          thumbBytes: JPEG_THUMB.length,
+          thumbType: 'image/jpeg',
+        },
+        thumb: JPEG_THUMB,
+        bytes: PNG_1X1,
+      },
+    });
+    assert.equal(withThumb.status, 200);
+    const item = withThumb.json.item;
+    assert.equal(item.hasThumb, true);
+    const ver = item.fileSha.slice(0, 12);
+
+    // 2. ?thumb=1 serves compact thumbnail with immutable cache and distinct matt- ETag
+    const thumbRes = await fetch(`${srv.base}/api/site/materials/file?id=${item.id}&v=${ver}&thumb=1`, { headers: { Cookie: cYang } });
+    assert.equal(thumbRes.status, 200);
+    assert.equal(thumbRes.headers.get('content-type'), 'image/jpeg');
+    assert.equal(thumbRes.headers.get('cache-control'), 'private, max-age=31536000, immutable');
+    assert(thumbRes.headers.get('etag').startsWith('"matt-'));
+    assert.deepEqual(Buffer.from(await thumbRes.arrayBuffer()), JPEG_THUMB);
+
+    // 3. ETag 304 for thumbnail works cleanly
+    const thumb304 = await fetch(`${srv.base}/api/site/materials/file?id=${item.id}&v=${ver}&thumb=1`, {
+      headers: { Cookie: cYang, 'If-None-Match': thumbRes.headers.get('etag') },
+    });
+    assert.equal(thumb304.status, 304);
+
+    // 4. Default URL (preview/send) and download=1 always serve full original PNG with matf- ETag
+    const fullRes = await fetch(`${srv.base}/api/site/materials/file?id=${item.id}&v=${ver}`, { headers: { Cookie: cYang } });
+    assert.equal(fullRes.status, 200);
+    assert.equal(fullRes.headers.get('content-type'), 'image/png');
+    assert.equal(fullRes.headers.get('cache-control'), 'private, max-age=31536000, immutable');
+    assert(fullRes.headers.get('etag').startsWith('"matf-'));
+    assert.deepEqual(Buffer.from(await fullRes.arrayBuffer()), PNG_1X1);
+
+    const dlRes = await fetch(`${srv.base}/api/site/materials/file?id=${item.id}&v=${ver}&thumb=1&download=1`, { headers: { Cookie: cYang } });
+    assert.equal(dlRes.status, 200);
+    assert.equal(dlRes.headers.get('content-type'), 'image/png');
+    assert.equal(dlRes.headers.get('cache-control'), 'private, max-age=3600');
+    assert.deepEqual(Buffer.from(await dlRes.arrayBuffer()), PNG_1X1);
+
+    // 5. Legacy image uploaded WITHOUT thumbnail falls back to original cleanly on ?thumb=1 (short cache until backfilled)
+    const legacy = await srv.req(cYang, 'POST', '/api/site/materials/item', {
+      binary: {
+        meta: { zone: 'public', type: 'image', title: '老图', fileName: 'old.png', fileType: 'image/png' },
+        bytes: PNG_1X1,
+      },
+    });
+    assert.equal(legacy.status, 200);
+    assert.equal(legacy.json.item.hasThumb, false);
+    const legVer = legacy.json.item.fileSha.slice(0, 12);
+    const legThumbRes = await fetch(`${srv.base}/api/site/materials/file?id=${legacy.json.item.id}&v=${legVer}&thumb=1`, { headers: { Cookie: cYang } });
+    assert.equal(legThumbRes.status, 200);
+    assert.equal(legThumbRes.headers.get('content-type'), 'image/png');
+    assert.equal(legThumbRes.headers.get('cache-control'), 'private, max-age=3600');
+    assert.deepEqual(Buffer.from(await legThumbRes.arrayBuffer()), PNG_1X1);
+
+    // 6. Deleting item removes BOTH .bin and .thumb from disk
+    const binPath = path.join(dir, 'materials-files', `${item.id}.bin`);
+    const thumbPath = path.join(dir, 'materials-files', `${item.id}.thumb`);
+    assert.equal(fs.existsSync(binPath), true);
+    assert.equal(fs.existsSync(thumbPath), true);
+    const del = await srv.req(cYang, 'DELETE', '/api/site/materials/item', { json: { ids: [item.id] } });
+    assert.equal(del.status, 200);
+    assert.equal(fs.existsSync(binPath), false);
+    assert.equal(fs.existsSync(thumbPath), false);
   } finally {
     await srv.close();
     fs.rmSync(dir, { recursive: true, force: true });

@@ -53,8 +53,40 @@
     if (n < 1024 * 1024) return `${Math.max(1, Math.round(n / 1024))} KB`;
     return `${(n / 1024 / 1024).toFixed(1)} MB`;
   };
-  const matFileUrl = (item, download = false) =>
-    `/api/site/materials/file?id=${encodeURIComponent(item.id)}${item.fileSha ? `&v=${encodeURIComponent(item.fileSha.slice(0, 12))}` : ''}${download ? '&download=1' : ''}`;
+  const matFileUrl = (item, download = false, thumb = false) =>
+    `/api/site/materials/file?id=${encodeURIComponent(item.id)}${item.fileSha ? `&v=${encodeURIComponent(item.fileSha.slice(0, 12))}` : ''}${thumb && !download ? '&thumb=1' : ''}${download ? '&download=1' : ''}`;
+  async function matBuildThumb(file) {
+    if (!file || !/^image\/(jpeg|png|webp|gif)$/i.test(file.type || '') || file.size <= 45 * 1024) return null;
+    try {
+      const url = URL.createObjectURL(file);
+      try {
+        const img = await new Promise((resolve, reject) => {
+          const el = new Image();
+          el.onload = () => resolve(el);
+          el.onerror = reject;
+          el.src = url;
+        });
+        const nw = img.naturalWidth || 0, nh = img.naturalHeight || 0;
+        if (!nw || !nh) return null;
+        const scale = Math.min(1, 480 / Math.max(nw, nh));
+        const canvas = document.createElement('canvas');
+        canvas.width = Math.max(1, Math.round(nw * scale));
+        canvas.height = Math.max(1, Math.round(nh * scale));
+        const ctx = canvas.getContext('2d');
+        if (!ctx) return null;
+        ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+        const encode = (mime, q) => new Promise(resolve => canvas.toBlob(b => resolve(b && b.size ? b : null), mime, q));
+        let blob = await encode('image/webp', 0.78);
+        if (!blob || blob.type !== 'image/webp') blob = await encode('image/jpeg', 0.8);
+        if (!blob || blob.size >= file.size || blob.size > 512 * 1024) return null;
+        return blob;
+      } finally {
+        URL.revokeObjectURL(url);
+      }
+    } catch {
+      return null;
+    }
+  }
   const matZoneInfo = id => matStore.zones.find(z => z.id === id) || null;
   const matCanEditZone = id => Boolean(matZoneInfo(id)?.editable);
   const matEditableZones = () => matStore.zones.filter(z => z.editable);
@@ -95,7 +127,10 @@
       body = JSON.stringify(json);
     } else if (binary !== undefined) {
       headers['Content-Type'] = 'application/octet-stream';
-      body = new Blob([JSON.stringify(binary.meta) + '\n', binary.file]);
+      const parts = [JSON.stringify(binary.meta) + '\n'];
+      if (binary.thumb && binary.thumb.size > 0) parts.push(binary.thumb);
+      parts.push(binary.file);
+      body = new Blob(parts);
     }
     try {
       const response = await fetch('/api/site/materials' + subPath, { method, headers, body });
@@ -174,7 +209,7 @@
   function matThumbHTML(item, compact = false) {
     if ((item.type === 'image' || item.type === 'rich') && item.hasFile) {
       return `<div class="mat-thumb is-img${compact ? ' compact' : ''}" data-action="opsAssetPreview" ${fidActionID(item.id)}>
-        <img src="${esc(matFileUrl(item))}" alt="${esc(item.title)}" loading="lazy">
+        <img src="${esc(matFileUrl(item, false, true))}" alt="${esc(item.title)}" loading="lazy" decoding="async">
         ${item.type === 'rich' ? '<span class="mat-thumb-pill">图文</span>' : ''}
       </div>`;
     }
@@ -401,9 +436,15 @@
     const btn = $('#dialog button[type="submit"]');
     const oldLabel = btn?.textContent || '';
     if (btn) { btn.disabled = true; btn.textContent = '上传中…'; }
-    const meta = { ...(id ? { id } : {}), zone, groupId, type, title, body, ...(file ? { fileName: file.name, fileType: file.type } : {}) };
+    const thumb = file && (type === 'image' || type === 'rich') ? await matBuildThumb(file) : null;
+    const meta = {
+      ...(id ? { id } : {}),
+      zone, groupId, type, title, body,
+      ...(file ? { fileName: file.name, fileType: file.type } : {}),
+      ...(thumb ? { thumbBytes: thumb.size, thumbType: thumb.type } : {}),
+    };
     const res = file && type !== 'text'
-      ? await matApi('POST', '/item', { binary: { meta, file } })
+      ? await matApi('POST', '/item', { binary: { meta, file, thumb } })
       : await matApi('POST', '/item', { json: meta });
     if (btn) { btn.disabled = false; btn.textContent = oldLabel; }
     if (res.status !== 200) return error(matErrorText(res.body?.error));

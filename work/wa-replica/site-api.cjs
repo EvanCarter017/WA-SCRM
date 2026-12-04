@@ -36,7 +36,7 @@ const crypto = require('node:crypto');
 const { DatabaseSync } = require('node:sqlite');
 const { openAuth, validPassword } = require('./site-auth.cjs');
 const { openData } = require('./site-data.cjs');
-const { openMaterials, MAX_FILE_BYTES: MAX_MATERIAL_BYTES } = require('./materials-store.cjs');
+const { openMaterials, MAX_FILE_BYTES: MAX_MATERIAL_BYTES, MAX_THUMB_BYTES: MAX_MATERIAL_THUMB_BYTES } = require('./materials-store.cjs');
 const openStoreHooks = require('./store-hooks.cjs');
 const { RESERVED } = require('./site-provisioner.cjs');
 const { lcTaskStartMs, lcTaskIsOverdue, lcTaskIsToday, lcLocalDateStr, lcAwaitingTaskSuppressed } = require('./task-dates.cjs');
@@ -262,9 +262,9 @@ async function readJson(req, maxBytes = MAX_BODY) {
 
 async function readMaterialUpload(req) {
   const ctype = String(req.headers['content-type'] || '').split(';')[0].trim().toLowerCase();
-  if (ctype === 'application/json') return { meta: await readJson(req), fileBytes: null };
+  if (ctype === 'application/json') return { meta: await readJson(req), fileBytes: null, thumbBytes: null };
   if (ctype !== 'application/octet-stream') throw problem('invalid-request');
-  const maxTotal = MAX_MATERIAL_BYTES + 16 * 1024;
+  const maxTotal = MAX_MATERIAL_BYTES + MAX_MATERIAL_THUMB_BYTES + 16 * 1024;
   let size = 0;
   const chunks = [];
   for await (const chunk of req.iterator({ destroyOnReturn: false })) {
@@ -283,9 +283,19 @@ async function readMaterialUpload(req) {
     meta = JSON.parse(all.subarray(0, nl).toString('utf8'));
   } catch {}
   if (!meta || typeof meta !== 'object' || Array.isArray(meta)) throw problem('invalid-request');
-  const fileBytes = all.subarray(nl + 1);
+  const payload = all.subarray(nl + 1);
+  let thumbBytes = null;
+  let fileBytes = payload;
+  if (meta.thumbBytes !== undefined) {
+    const tb = Number(meta.thumbBytes);
+    if (!Number.isInteger(tb) || tb < 0 || tb > MAX_MATERIAL_THUMB_BYTES || tb > payload.length) throw problem('invalid-request');
+    if (tb > 0) {
+      thumbBytes = payload.subarray(0, tb);
+      fileBytes = payload.subarray(tb);
+    }
+  }
   if (fileBytes.length > MAX_MATERIAL_BYTES) throw problem('too-long');
-  return { meta, fileBytes: fileBytes.length ? fileBytes : null };
+  return { meta, fileBytes: fileBytes.length ? fileBytes : null, thumbBytes };
 }
 
 function cookieValue(req, name) {
@@ -1586,9 +1596,9 @@ function create({ dir, siteId = 'default', now, workspaces = null }) {
     },
     'POST /api/site/materials/item': async req => {
       const user = businessUser(req);
-      const { meta, fileBytes } = await readMaterialUpload(req);
-      const saved = materialsData().saveItem(user, meta, fileBytes);
-      console.log(`site material saved by=${user.username} zone=${saved.item.zone} type=${saved.item.type} bytes=${saved.item.fileSize}`);
+      const { meta, fileBytes, thumbBytes } = await readMaterialUpload(req);
+      const saved = materialsData().saveItem(user, meta, fileBytes, thumbBytes);
+      console.log(`site material saved by=${user.username} zone=${saved.item.zone} type=${saved.item.type} bytes=${saved.item.fileSize}${saved.item.hasThumb ? ' thumb=1' : ''}`);
       return { body: saved };
     },
     'POST /api/site/materials/move': async req => {
@@ -1606,11 +1616,16 @@ function create({ dir, siteId = 'default', now, workspaces = null }) {
     'GET /api/site/materials/file': (req, res) => {
       businessUser(req);
       const query = new URL(req.url, 'http://localhost').searchParams;
-      const file = materialsData().readFile(query.get('id') || '');
       const download = query.get('download') === '1';
-      const etag = file.sha ? `"matf-${file.sha.slice(0, 32)}"` : '';
+      const wantThumb = query.get('thumb') === '1' && !download;
+      const file = materialsData().readFile(query.get('id') || '', { thumb: wantThumb });
+      const hasVersion = Boolean(query.get('v'));
+      const cacheControl = !download && hasVersion && (!wantThumb || file.isThumb)
+        ? 'private, max-age=31536000, immutable'
+        : 'private, max-age=3600';
+      const etag = file.sha ? `"${file.isThumb ? 'matt' : 'matf'}-${file.sha.slice(0, 32)}"` : '';
       if (etag && !download && String(req.headers['if-none-match'] || '').split(',').some(t => t.trim().replace(/^W\//, '') === etag)) {
-        res.writeHead(304, { ETag: etag, 'Cache-Control': 'private, max-age=3600', ...SEC_HEADERS });
+        res.writeHead(304, { ETag: etag, 'Cache-Control': cacheControl, ...SEC_HEADERS });
         res.end();
         return SENT;
       }
@@ -1618,7 +1633,7 @@ function create({ dir, siteId = 'default', now, workspaces = null }) {
         'Content-Type': file.mime,
         'Content-Length': String(file.bytes.length),
         'Content-Disposition': `${file.inline && !download ? 'inline' : 'attachment'}; filename*=UTF-8''${encodeURIComponent(file.fileName)}`,
-        'Cache-Control': 'private, max-age=3600',
+        'Cache-Control': cacheControl,
         ...(etag ? { ETag: etag } : {}),
         ...SEC_HEADERS,
       });
