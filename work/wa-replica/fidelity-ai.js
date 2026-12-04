@@ -847,7 +847,7 @@
   // The chip in the toolbar of the message box. Shown while the relay is in use and reply.rewrite is switched on.
   function aiRewriteButton() {
     if (aiRuntime.provider !== 'server' || !aiCapEnabled('reply.rewrite')) return '';
-    return `<button type="button" class="composer-chip" data-ai-rewrite aria-label="AI 指令助手" title="输入框写给 AI 的指令（如：我要跟进这个客户）直接点此生成；留空点击可打开快捷指令与人设面板">${icon('Sparkles')}<span>AI 助手</span></button>`;
+    return `<button type="button" class="composer-chip" data-ai-rewrite aria-label="AI 指令助手" title="打开 AI 指令助手：先选人设并确认指令（输入框内容会自动带入），再结合上下文生成局势分析与 3 条候选回复">${icon('Sparkles')}<span>AI 助手</span></button>`;
   }
   // Quick command chips shown in the AI 指令助手 dialog.
   const AI_REWRITE_CHIPS = [
@@ -929,18 +929,6 @@
   }
 
   function aiRewriteTrigger() {
-    const c = selectedCustomer();
-    if (!c) return;
-    if (aiRuntime.provider !== 'server') return toast('没有可用的 AI 服务，无法调用 AI 助手。');
-    if (!aiCustomerLanguage(c)) return toast('当前会话已设为发原文，请先在上方选择目标语言。');
-    if (aiCandidates.get(c.id)?.sending) return toast('候选回复正在发送，请稍候。');
-    const box = $('#composer-text');
-    const raw = (box ? box.value : (draft(c)?.text || '')).replace(/\s+/g, ' ').trim();
-    if (raw && raw.length <= AI_INSTRUCTION_MAX) {
-      aiClearComposerCommand(c);
-      aiGenerateCandidates(c, { text: '', instruction: raw, persona: aiChatPersona(c) });
-      return;
-    }
     aiRewriteOpen('');
   }
 
@@ -957,8 +945,10 @@
     const hasLongDraft = rawDraft.length > AI_INSTRUCTION_MAX;
     const initCmd = String(presetInstruction || (!hasLongDraft ? rawDraft : '') || prevBatch?.instruction || '').replace(/\s+/g, ' ').trim();
     const intro = hasLongDraft
-      ? `检测到输入框有较长内容（${rawDraft.length} 字），将按你的指令与人设结合上下文改写为 3 条${aiCustomerLanguage(c)}候选回复。`
-      : `AI 将读取该客户最近聊天记录、360° 客户档案和所选人设，按你的指令生成 3 条${aiCustomerLanguage(c)}候选回复（附中文译文）；平时也可以直接在聊天输入框写指令（如「我要跟进这个客户」）后点「AI 助手」一键生成。`;
+      ? `检测到输入框有较长内容（${rawDraft.length} 字），选好人设并提交后将结合最近 20 条带时间聊天记录改写为 3 条${aiCustomerLanguage(c)}候选回复。`
+      : rawDraft
+        ? `已将输入框内容自动带入上方「给 AI 的指令」（取消弹窗不会清空输入框）；选好人设点「生成候选回复」后，将结合最近 20 条带时间聊天记录与 360° 客户档案生成局势分析及 3 条${aiCustomerLanguage(c)}候选回复。`
+        : `选好人设并点选或填写指令，AI 将结合最近 20 条带时间聊天记录与 360° 客户档案生成局势分析及 3 条${aiCustomerLanguage(c)}候选回复（附中文译文）。`;
     const personaHelp = effective.list.length
       ? `${effective.source === 'shared' ? '当前使用全站通用人设（由技术运维与主管统一维护）；' : '当前使用本子站覆盖人设；'}按所选人设的身份和口吻来写，这个会话会记住你的选择。`
       : '还没有全站人设，请联系技术运维在 Tech 运维中心统一配置。';

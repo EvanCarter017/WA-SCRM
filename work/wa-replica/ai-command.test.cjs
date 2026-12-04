@@ -113,7 +113,7 @@ test('rewriteOptionsPrompt in instruction-driven mode forbids literal translatio
   assert(aiSrc.includes('data-ai-ghost-persona'));
 });
 
-test('aiRewriteTrigger executes short composer text directly as an AI command and clears composer', () => {
+test('aiRewriteTrigger always opens the AI dialog without clearing composer prematurely', () => {
   const triggerCode = extractSlice(
     aiSrc,
     '  function aiClearComposerCommand(c) {',
@@ -149,28 +149,25 @@ test('aiRewriteTrigger executes short composer text directly as an AI command an
     { filename: 'fidelity-ai-trigger.js' }
   );
 
-  // 1) Short command in composer -> clears composer & fires directly without modal.
+  // 1) Short command in composer -> always opens modal first, preserving composer text until confirmed.
   sandbox.__exports.aiRewriteTrigger();
+  assert.equal(box.value, '我要跟进这个客户');
+  assert.equal(draftObj.text, '我要跟进这个客户');
+  assert.equal(calls.opened.length, 1);
+  assert.equal(calls.generated.length, 0);
+
+  // 2) Submitting via aiClearComposerCommand clears composer & draft cleanly.
+  sandbox.__exports.aiClearComposerCommand(cust);
   assert.equal(box.value, '');
   assert.equal(draftObj.text, '');
   assert.equal(draftObj.translated, '');
-  assert.equal(calls.opened.length, 0);
-  assert.equal(calls.generated.length, 1);
-  assert.equal(calls.generated[0].text, '');
-  assert.equal(calls.generated[0].instruction, '我要跟进这个客户');
-  assert.equal(calls.generated[0].persona.id, 'p3');
+  assert.equal(calls.refreshed, 1);
+  assert.equal(calls.persisted, 1);
 
-  // 2) Empty composer -> opens AI command dialog.
-  sandbox.__exports.aiRewriteTrigger();
-  assert.equal(calls.opened.length, 1);
-  assert.equal(calls.generated.length, 1);
-
-  // 3) Very long pasted draft (>300 chars) -> opens dialog without clearing composer.
-  box.value = 'A'.repeat(320);
-  draftObj.text = box.value;
+  // 3) Empty composer -> opens AI command dialog.
   sandbox.__exports.aiRewriteTrigger();
   assert.equal(calls.opened.length, 2);
-  assert.equal(box.value.length, 320);
+  assert.equal(calls.generated.length, 0);
 });
 
 test('wa-translator alignment: 20-message 600-char timestamped context, timeContext, and [Analysis] parsing', () => {
