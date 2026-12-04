@@ -79,7 +79,12 @@
   }
 
   function aiSettings() {
-    const settings = (data.ai ??= { enabled: {}, totals: {}, usage: [] });
+    const settings = (data.ai && typeof data.ai === 'object' && !Array.isArray(data.ai))
+      ? data.ai
+      : (data.ai = { enabled: {}, totals: {}, usage: [] });
+    if (!settings.enabled || typeof settings.enabled !== 'object' || Array.isArray(settings.enabled)) settings.enabled = {};
+    if (!settings.totals || typeof settings.totals !== 'object' || Array.isArray(settings.totals)) settings.totals = {};
+    if (!Array.isArray(settings.usage)) settings.usage = [];
     const shared = aiSharedConfig();
     for (const { id } of AI_CAPABILITIES) {
       if (shared?.enabled && typeof shared.enabled[id] === 'boolean') settings.enabled[id] = shared.enabled[id];
@@ -184,7 +189,8 @@
 
   // The server turns the voice note of a message into text: it holds the file and calls the speech service.
   function aiRelayTranscribe(input) {
-    return fetch('/api/wa/transcribe', {
+    const waBase = window.WA_SITE?.waApiBase || '/api/wa';
+    return fetch(waBase + '/transcribe', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ account: input.account, chat: input.chat, id: input.id }),
@@ -456,7 +462,15 @@
     const request = {};
     aiDraftPending.set(c.id, request);
     aiRefreshDraftPreview(c);
-    aiRun('translate.outbound', aiOutboundInput(c, text), { customerId: c.id }).then(result => {
+    let payload;
+    try {
+      payload = aiOutboundInput(c, text);
+    } catch {
+      if (aiDraftPending.get(c.id) === request) aiDraftPending.delete(c.id);
+      aiRefreshDraftPreview(c);
+      return toast('翻译初始化失败，请刷新页面重试。');
+    }
+    aiRun('translate.outbound', payload, { customerId: c.id }).then(result => {
       if (aiDraftPending.get(c.id) === request) aiDraftPending.delete(c.id);
       const current = ui.drafts[c.id];
       const unchanged = current && current.text.trim() === text && aiCustomerLanguage(c) === targetLang;
@@ -601,7 +615,16 @@
     aiDraftPending.set(c.id, request);
     aiRefreshDraftPreview(c);
     aiSyncTranslateBtn(c);
-    aiRun('translate.outbound', aiOutboundInput(c, text), { customerId: c.id }).then(result => {
+    let payload;
+    try {
+      payload = aiOutboundInput(c, text);
+    } catch {
+      if (aiDraftPending.get(c.id) === request) aiDraftPending.delete(c.id);
+      aiRefreshDraftPreview(c);
+      aiSyncTranslateBtn(c);
+      return toast('翻译初始化失败，请刷新页面重试。');
+    }
+    aiRun('translate.outbound', payload, { customerId: c.id }).then(result => {
       if (aiDraftPending.get(c.id) === request) aiDraftPending.delete(c.id);
       const current = ui.drafts[c.id];
       const unchanged = current && current.text.trim() === text && aiCustomerLanguage(c) === targetLang;

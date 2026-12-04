@@ -2175,7 +2175,7 @@
           <span style="font-size:12px;color:#6b7280">角色基线：</span>${rolePills}
           <span style="font-size:12px;color:#6b7280;margin-left:6px">员工覆写：</span>${userPills}
         </div>
-        <div style="display:grid;grid-template-columns:minmax(0,1.4fr) minmax(0,1fr);gap:14px;align-items:start">
+        <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(290px,1fr));gap:14px;align-items:start">
           <div>
             <div style="font-size:12px;font-weight:600;margin-bottom:6px">可视化节点切换 · 当前主体：<code>${esc(curSubj)}</code>（点击芯片循环：未设 → ✓允许 → ✕拒绝）</div>
             <div style="overflow-x:auto;margin-bottom:10px"><table class="fid-table" style="width:100%"><thead><tr><th style="width:180px">OpenWA 容器槽位</th><th>通道权限节点</th></tr></thead><tbody>${slotMatrix}</tbody></table></div>

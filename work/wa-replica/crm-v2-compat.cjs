@@ -7,8 +7,50 @@
 
 const fs = require('node:fs');
 const path = require('node:path');
+const { DatabaseSync } = require('node:sqlite');
 const { cleanStr, safeJsonParse, normalizePhone, normalizeEmail, normalizeJid, problem } = require('./crm-v2-store.cjs');
 const { MEDIA_FILE } = require('./crm-v2-bridge.cjs');
+
+const V2_HOOK_EVENTS = [
+  'message.received', 'message.sent', 'message.ack', 'message.revoked',
+  'message.edited', 'message.reaction', 'session.status',
+  'session.authenticated', 'session.disconnected', 'session.restriction',
+];
+const CUSTOMER_EXTRA_KEYS = [
+  'orders', 'closedReason', 'closedAt', 'recontactAckAt', 'ackAt', 'reactivatedCount',
+  'campaign', 'ad', 'adReferral', 'timezone', 'qualification', 'blocked', 'migratedFrom',
+];
+const PREF_EXTRA_KEYS = ['star', 'aiPersona', 'waPinned'];
+const AI_CAPS = ['translate.inbound', 'translate.outbound', 'voice.transcribe', 'reply.rewrite'];
+
+function normalizeCompatAi(rawAi, repNameOverride) {
+  const src = rawAi && typeof rawAi === 'object' && !Array.isArray(rawAi) ? rawAi : {};
+  const enabled = src.enabled && typeof src.enabled === 'object' && !Array.isArray(src.enabled) ? { ...src.enabled } : {};
+  const totals = src.totals && typeof src.totals === 'object' && !Array.isArray(src.totals) ? { ...src.totals } : {};
+  for (const id of AI_CAPS) {
+    if (typeof enabled[id] !== 'boolean') enabled[id] = true;
+    const t = totals[id];
+    totals[id] = (t && typeof t === 'object')
+      ? { calls: Number(t.calls) || 0, inputChars: Number(t.inputChars) || 0, outputChars: Number(t.outputChars) || 0 }
+      : { calls: 0, inputChars: 0, outputChars: 0 };
+  }
+  const usage = Array.isArray(src.usage) ? src.usage : [];
+  const personas = Array.isArray(src.personas) ? src.personas : [];
+  const repName = repNameOverride !== undefined ? String(repNameOverride || '') : (typeof src.repName === 'string' ? src.repName : '');
+  return {
+    ...src,
+    enabled,
+    totals,
+    usage,
+    personas,
+    defaultPersona: typeof src.defaultPersona === 'string' ? src.defaultPersona : (personas[0]?.id || ''),
+    readLanguage: typeof src.readLanguage === 'string' && src.readLanguage ? src.readLanguage : '中文',
+    tone: typeof src.tone === 'string' && src.tone ? src.tone : 'casual',
+    business: typeof src.business === 'string' ? src.business : '',
+    sendGuard: typeof src.sendGuard === 'boolean' ? src.sendGuard : true,
+    repName,
+  };
+}
 
 const COLORS = ['blue', 'jade', 'purple', 'peach', 'rose', 'indigo', 'crimson', 'brown'];
 const MAX_UPLOAD_BODY = 16 * 1024 * 1024 + 4096;
@@ -55,8 +97,9 @@ function readOpenwaEnv(dir, slotId) {
   const get = key => ((raw.match(new RegExp(`^${key}=(.+)$`, 'm')) || [])[1] || '').trim();
   const baseUrl = get('OPENWA_BASE_URL').replace(/\/+$/, '');
   const apiKey = get('OPENWA_API_KEY');
+  const hookSecret = get('OPENWA_HOOK_SECRET');
   if (!baseUrl || !apiKey) return null;
-  return { baseUrl, apiKey };
+  return { baseUrl, apiKey, hookSecret };
 }
 
 function createV2Compat({
@@ -73,22 +116,75 @@ function createV2Compat({
   requireBusiness,
   now = () => Date.now(),
 }) {
-  // Monotonic compat data version + saveId dedup ring (per user)
-  let compatDataVersion = 1;
+  // Per-user monotonic compat data version + saveId dedup ring (prevents cross-agent 4s full-doc thrashing!)
+  let globalVersionCounter = 1;
+  const userVersions = new Map(); // userId -> number
   const recentSaveIds = new Map(); // `${user}:${saveId}` -> version
+  const getUserVersion = uid => {
+    const key = cleanStr(uid || '', 80) || '_global';
+    if (!userVersions.has(key)) userVersions.set(key, globalVersionCounter);
+    return userVersions.get(key);
+  };
+  const bumpUserVersion = uid => {
+    globalVersionCounter += 1;
+    if (uid) userVersions.set(cleanStr(uid, 80), globalVersionCounter);
+    else {
+      for (const k of userVersions.keys()) userVersions.set(k, globalVersionCounter);
+    }
+    return globalVersionCounter;
+  };
+  const bumpCuidViewersVersion = cuid => {
+    if (!cuid) return bumpUserVersion(null);
+    const affected = new Set();
+    const c = store.getCustomer(cuid);
+    if (c?.ownerUserId) affected.add(c.ownerUserId);
+    for (const p of store.listPermissions(cuid)) if (p.canView) affected.add(p.userId);
+    // Also bump any active manager viewing compat data
+    for (const uid of userVersions.keys()) {
+      if (affected.has(uid) || uid === 'admin' || uid.startsWith('sup')) {
+        userVersions.set(uid, ++globalVersionCounter);
+      }
+    }
+    for (const uid of affected) {
+      if (!userVersions.has(uid)) userVersions.set(uid, ++globalVersionCounter);
+    }
+  };
 
-  // Real-time WA compat event ring matching exact openwa-link.cjs present() schema
-  let waEventSeq = 0;
+  // Monotonic WA compat event sequence (starts from epoch ms >= 1e12 so it NEVER falls behind legacy V1 cursors like 2410 across Master restarts!)
+  let waEventSeq = Math.max(Number(now()) || Date.now(), 1_000_000);
   let draining = false;
   const waEventRing = [];
   const WA_RING_MAX = 600;
   const waWaiters = new Set();
 
+  // Lazy one-time import of legacy site-<uid>.db `ai` settings (preserves historical usage/personas/repName cleanly)
+  const legacyAiChecked = new Set();
+  function readLegacySiteAi(uid) {
+    if (!uid || legacyAiChecked.has(uid)) return null;
+    legacyAiChecked.add(uid);
+    const dbFile = path.join(dir, `site-${uid}.db`);
+    if (!fs.existsSync(dbFile)) return null;
+    let sdb = null;
+    try {
+      sdb = new DatabaseSync(dbFile, { readOnly: true });
+      sdb.exec('PRAGMA busy_timeout = 1000');
+      const row = sdb.prepare("SELECT json FROM doc WHERE key = 'ai'").get();
+      if (!row?.json) return null;
+      const parsed = JSON.parse(row.json);
+      return parsed && typeof parsed === 'object' ? parsed : null;
+    } catch {
+      return null;
+    } finally {
+      try { sdb?.close(); } catch {}
+    }
+  }
+
   function pushCompatWaEvent(evt) {
     const entry = { seq: ++waEventSeq, ...evt };
     waEventRing.push(entry);
     if (waEventRing.length > WA_RING_MAX) waEventRing.splice(0, waEventRing.length - WA_RING_MAX);
-    compatDataVersion += 1;
+    if (evt.cuid) bumpCuidViewersVersion(evt.cuid);
+    else bumpUserVersion(null);
     for (const wake of [...waWaiters]) wake();
     return entry;
   }
@@ -289,26 +385,30 @@ function createV2Compat({
       usedSlotIds.add(route?.slotId || fallbackSlot);
     }
     const visibleSlots = scopeSlotsForUser(user, allSlots, usedSlotIds);
-    const accounts = visibleSlots.map(s => ({
-      id: s.slotId,
-      name: s.displayName || s.slotId,
-      owner: uid,
-      number: s.phoneE164 || '',
-      country: '',
-      note: s.lifecycleStage === 'warming' ? '养号保护中' : (s.slotId === uid ? '我的主号' : '池化协作号'),
-      color: colorFor(s.slotId),
-      createdAt: s.createdAt,
-      state: s.connectionState === 'online' ? 'online' : 'reconnect',
-      linked: s.connectionState === 'online' || Boolean(s.phoneE164),
-      lastSync: s.connectionState === 'online' ? '在线' : '已断开',
-      linkState: s.connectionState === 'online' ? 'ready' : (s.lifecycleStage === 'warming' ? 'warming' : 'disconnected'),
-      v2Slot: true,
-      lifecycleStage: s.lifecycleStage,
-      hourlyColdLimit: s.hourlyColdLimit,
-      dailyColdLimit: s.dailyColdLimit,
-      hourlyRemaining: s.hourlyRemaining,
-      dailyRemaining: s.dailyRemaining,
-    }));
+    const accounts = visibleSlots.map(s => {
+      const online = s.connectionState === 'online';
+      const hasLinkedPhone = online || Boolean(s.phoneE164);
+      return {
+        id: s.slotId,
+        name: s.displayName || s.slotId,
+        owner: uid,
+        number: s.phoneE164 || '',
+        country: '',
+        note: s.lifecycleStage === 'warming' ? '养号保护中' : (s.slotId === uid ? '我的主号' : '池化协作号'),
+        color: colorFor(s.slotId),
+        createdAt: s.createdAt,
+        state: online ? 'online' : (hasLinkedPhone ? 'reconnect' : 'pending'),
+        linked: hasLinkedPhone,
+        lastSync: online ? '在线' : (hasLinkedPhone ? '已断开' : '待绑定'),
+        linkState: online ? 'ready' : (hasLinkedPhone ? (s.lifecycleStage === 'warming' ? 'warming' : 'disconnected') : 'scan'),
+        v2Slot: true,
+        lifecycleStage: s.lifecycleStage,
+        hourlyColdLimit: s.hourlyColdLimit,
+        dailyColdLimit: s.dailyColdLimit,
+        hourlyRemaining: s.hourlyRemaining,
+        dailyRemaining: s.dailyRemaining,
+      };
+    });
 
     const permRows = store.db.prepare('SELECT cuid, role_type FROM customer_permissions WHERE user_id = ?').all(uid);
     const permMap = new Map(permRows.map(r => [r.cuid, r.role_type]));
@@ -342,12 +442,14 @@ function createV2Compat({
           ...(md.hasMedia ? { media: { mime: md.mime || '', name: md.name || '', size: Number(md.size) || 0 } } : {}),
           ...(m.slotId ? { mediaAccount: m.slotId } : {}),
           ...(md.waChat || route?.targetJid ? { mediaChat: md.waChat || route?.targetJid } : {}),
-          ...(m.translatedText ? { translated: m.translatedText, translatedTo: '中文' } : {}),
+          ...(m.translatedText ? { translated: m.translatedText, translatedTo: md.translatedTo || '中文' } : (md.translatedTo ? { translatedTo: md.translatedTo } : {})),
           ...(md.transcript ? { transcript: md.transcript } : {}),
           ...(md.reactions && Object.keys(md.reactions).length ? { reactions: md.reactions } : {}),
+          ...(md.starred ? { starred: true } : {}),
+          ...(md.pinnedAt ? { pinnedAt: md.pinnedAt, ...(md.pinUntil ? { pinUntil: md.pinUntil } : {}), ...(md.pinSynced !== undefined ? { pinSynced: Boolean(md.pinSynced) } : {}), ...(md.pinPermanent ? { pinPermanent: true } : {}) } : {}),
           ...(md.edited ? { edited: true } : {}),
           ...(md.revoked ? { revoked: true } : {}),
-          ...(md.quotedMessageId ? { quoted: { id: md.quotedMessageId, body: '' } } : {}),
+          ...(md.quotedMessageId ? { quoted: { id: md.quotedMessageId, body: md.quotedBody || '' } } : {}),
           v2Channel: m.channel,
           v2Sender: m.senderUserId,
         };
@@ -367,10 +469,35 @@ function createV2Compat({
       }
     }
 
-    // 3) Assemble V1 customer objects (Layer 1 global + Layer 2 personal merged cleanly!)
+    // 3) Followups -> V1 tasks[] (loaded before customers so c.followup is computed accurately!)
+    const fuList = store.listFollowups({ user, limit: 400 });
+    const tasks = fuList.map(f => ({
+      id: f.id,
+      customerId: f.cuid,
+      customer: f.cuid,
+      owner: uid,
+      done: f.status === 'done',
+      status: f.status,
+      due: f.dueAt || '',
+      note: f.note || '',
+      title: f.note || '跟进提醒',
+      createdAt: f.createdAt,
+      completedAt: f.completedAt || null,
+      ...(f.data && typeof f.data === 'object' ? f.data : {}),
+    }));
+    const nextFollowupByCuid = new Map();
+    for (const t of tasks) {
+      if (t.done || t.status === 'cancelled' || !t.due) continue;
+      const cur = nextFollowupByCuid.get(t.customer);
+      if (!cur || String(t.due) < String(cur)) nextFollowupByCuid.set(t.customer, t.due);
+    }
+
+    // 4) Assemble V1 customer objects (Layer 1 global + Layer 2 personal merged cleanly with ZERO dropped fields!)
     const customers = custRows.map(row => {
       const c = store.hydrateCustomer(row);
-      const prefs = prefsMap.get(c.cuid) || { chatGroups: [], privateTags: [], pinned: false, draftText: '', unreadCount: 0 };
+      const cEx = c.extra && typeof c.extra === 'object' ? c.extra : {};
+      const prefs = prefsMap.get(c.cuid) || { chatGroups: [], privateTags: [], pinned: false, draftText: '', unreadCount: 0, extra: {} };
+      const pEx = prefs.extra && typeof prefs.extra === 'object' ? prefs.extra : {};
       const route = activeRouteMap.get(c.cuid);
       const lastMsg = lastMsgByCuid.get(c.cuid);
       const digits = digitsOnly(c.primaryPhone);
@@ -388,32 +515,44 @@ function createV2Compat({
         waChat,
         country: c.address?.country || '',
         city: c.address?.city || '',
-        timezone: '',
-        language: c.language || '英语',
+        timezone: typeof cEx.timezone === 'string' ? cEx.timezone : '',
+        language: c.language || '',
         owner: uid,
         account: accountId,
         tags: mergedTags,
         groups: prefs.chatGroups || [],
         engagement: c.engagement || 'open',
+        customerStatus: c.customerStatus || '',
         status: c.customerStatus || '',
         tier: c.tier || '',
-        source: c.source || 'WhatsApp',
-        campaign: '',
-        ad: '',
+        source: c.source || '未知来源',
+        campaign: typeof cEx.campaign === 'string' ? cEx.campaign : '',
+        ad: typeof cEx.ad === 'string' ? cEx.ad : '',
+        ...(cEx.adReferral ? { adReferral: cEx.adReferral } : {}),
         unread: Number(prefs.unreadCount) || 0,
-        star: false,
+        star: Boolean(pEx.star),
         pinned: Boolean(prefs.pinned),
+        ...(pEx.waPinned ? { waPinned: true } : {}),
+        ...(pEx.aiPersona ? { aiPersona: pEx.aiPersona } : {}),
         last: fmtClock(new Date(lastAt).toISOString()),
         lastAt,
         preview: lastMsg ? (lastMsg.text || (lastMsg.type ? `[${lastMsg.type}]` : '')) : '新建客户档案',
         translation: lastMsg?.translated || '',
-        followup: null,
+        followup: nextFollowupByCuid.get(c.cuid) || null,
         notes: c.notes || '',
+        ...(cEx.closedReason ? { closedReason: cEx.closedReason } : {}),
+        ...(cEx.closedAt ? { closedAt: cEx.closedAt } : {}),
+        ...(cEx.recontactAckAt ? { recontactAckAt: cEx.recontactAckAt } : {}),
+        ...(cEx.ackAt ? { ackAt: cEx.ackAt } : {}),
+        ...(cEx.reactivatedCount ? { reactivatedCount: cEx.reactivatedCount } : {}),
+        ...(Array.isArray(cEx.orders) && cEx.orders.length ? { orders: cEx.orders } : {}),
+        ...(cEx.blocked ? { blocked: true } : {}),
+        ...(cEx.migratedFrom ? { migratedFrom: cEx.migratedFrom } : {}),
         contactRefs: route ? [{ account: route.slotId, owner: uid }] : [],
         createdAt: c.createdAt,
         updatedAt: c.updatedAt,
         clientType: 'V2 统一客户',
-        qualification: { demand: '', volume: '', deliveryRegion: '', objection: '', commWindow: '' },
+        qualification: { demand: '', volume: '', deliveryRegion: '', objection: '', commWindow: '', ...(cEx.qualification && typeof cEx.qualification === 'object' ? cEx.qualification : {}) },
         // V2 enrichment metadata (safe extra fields for native V2 drawer card!)
         v2Cuid: c.cuid,
         v2Owner: c.ownerUserId || null,
@@ -424,23 +563,6 @@ function createV2Compat({
       };
     });
 
-    // 4) Followups -> V1 tasks[]
-    const fuList = store.listFollowups({ user, limit: 300 });
-    const tasks = fuList.map(f => ({
-      id: f.id,
-      customerId: f.cuid,
-      customer: f.cuid,
-      owner: uid,
-      done: f.status === 'done',
-      status: f.status,
-      due: f.dueAt || '',
-      note: f.note || '',
-      title: f.note || '跟进提醒',
-      createdAt: f.createdAt,
-      completedAt: f.completedAt || null,
-      ...(f.data && typeof f.data === 'object' ? f.data : {}),
-    }));
-
     // 5) Layer 2 workspace defs (chatGroups, private tagGroups/tags, repName) + client KV state (ai, waCursor, etc.)
     const defs = store.listUserWorkspaceDefs(uid);
     const chatGroups = defs.filter(d => d.kind === 'chat_group').map(d => ({ id: d.id, ...d.data }));
@@ -449,8 +571,15 @@ function createV2Compat({
     const repDef = defs.find(d => d.kind === 'rep_name');
     const savedKv = store.listCompatKv(uid);
 
-    const aiObj = (savedKv.ai && typeof savedKv.ai === 'object') ? { ...savedKv.ai } : {};
-    if (repDef?.data?.repName !== undefined) aiObj.repName = repDef.data.repName;
+    let rawAi = savedKv.ai && typeof savedKv.ai === 'object' ? savedKv.ai : null;
+    if (!rawAi) {
+      const legacyAi = readLegacySiteAi(uid);
+      if (legacyAi) {
+        rawAi = legacyAi;
+        try { store.setCompatKv(uid, 'ai', normalizeCompatAi(legacyAi, repDef?.data?.repName)); } catch {}
+      }
+    }
+    const aiObj = normalizeCompatAi(rawAi, repDef?.data?.repName);
 
     const data = {
       version: 6,
@@ -475,7 +604,7 @@ function createV2Compat({
       ...(savedKv.personaManual ? { personaManual: savedKv.personaManual } : {}),
     };
 
-    return { version: compatDataVersion, data };
+    return { version: getUserVersion(uid), data };
   }
 
   // Determine whether a tag ID belongs to team/shared Layer 1 (starts with pub_ or exists in team_tag_defs)
@@ -534,6 +663,16 @@ function createV2Compat({
             const teamTags = allTags.filter(t => isTeamTagId(t, teamDefSet));
             const privateTags = allTags.filter(t => !isTeamTagId(t, teamDefSet));
 
+            const custStatus = c.customerStatus !== undefined ? cleanStr(c.customerStatus, 40) : (c.status !== undefined ? cleanStr(c.status, 40) : undefined);
+            const custExtra = {};
+            for (const k of CUSTOMER_EXTRA_KEYS) {
+              if (Object.hasOwn(c, k)) custExtra[k] = c[k];
+            }
+            const prefExtra = {};
+            for (const k of PREF_EXTRA_KEYS) {
+              if (Object.hasOwn(c, k)) prefExtra[k] = c[k];
+            }
+
             if (!cuid) {
               const p = normalizePhone(c.phone || '').e164;
               const em = normalizeEmail(c.email || '');
@@ -544,7 +683,7 @@ function createV2Compat({
                 email: em,
                 language: cleanStr(c.language || '', 40),
                 tier: ['','S','A','B','C','D'].includes(c.tier) ? c.tier : '',
-                customerStatus: cleanStr(c.status || '', 40),
+                customerStatus: custStatus || '',
                 engagement: cleanStr(c.engagement || 'open', 40),
                 notes: cleanStr(c.notes || '', 4000),
                 teamTags,
@@ -554,17 +693,20 @@ function createV2Compat({
                 grantedReason: 'v2_compat_create',
               });
               cuid = up.cuid;
+              if (Object.keys(custExtra).length) store.patchCustomerGlobal(cuid, { extra: custExtra }, uid);
               if (c.id && c.id !== cuid) store.bindLegacyMap(uid, c.id, cuid);
             } else if (router.canUserAccessCustomer(user, cuid, 'edit')) {
               store.patchCustomerGlobal(cuid, {
                 name: c.name,
                 tier: ['','S','A','B','C','D'].includes(c.tier) ? c.tier : undefined,
-                customerStatus: c.status !== undefined ? cleanStr(c.status, 40) : undefined,
+                customerStatus: custStatus,
                 engagement: c.engagement !== undefined ? cleanStr(c.engagement, 40) : undefined,
                 notes: c.notes !== undefined ? cleanStr(c.notes, 4000) : undefined,
                 language: c.language !== undefined ? cleanStr(c.language, 40) : undefined,
+                source: c.source !== undefined ? cleanStr(c.source, 80) : undefined,
                 primaryEmail: c.email !== undefined ? (normalizeEmail(c.email) || '') : undefined,
                 teamTags,
+                ...(Object.keys(custExtra).length ? { extra: custExtra } : {}),
               }, uid);
             }
 
@@ -574,13 +716,14 @@ function createV2Compat({
                 privateTags,
                 pinned: c.pinned !== undefined ? Boolean(c.pinned) : undefined,
                 unreadCount: typeof c.unread === 'number' ? Math.max(0, Math.floor(c.unread)) : undefined,
+                ...(Object.keys(prefExtra).length ? { extra: prefExtra } : {}),
               });
             }
           }
           continue;
         }
 
-        // 2) Messages translation / transcript persistence
+        // 2) Messages translation / transcript / star / pin metadata persistence
         if (field === 'messages' && subId && Array.isArray(val)) {
           const cuid = resolveCuidForCompatId(user, subId);
           if (!cuid || !router.canUserAccessCustomer(user, cuid, 'view')) continue;
@@ -596,6 +739,16 @@ function createV2Compat({
             if (typeof m.transcript === 'string' && m.transcript) {
               store.updateMessageTranscript(targetId, m.transcript);
             }
+            const metaPatch = {};
+            if (m.translatedTo) metaPatch.translatedTo = cleanStr(m.translatedTo, 32);
+            if (m.starred !== undefined) metaPatch.starred = Boolean(m.starred);
+            if (m.pinnedAt !== undefined) {
+              metaPatch.pinnedAt = m.pinnedAt || false;
+              metaPatch.pinUntil = m.pinUntil || false;
+              metaPatch.pinSynced = m.pinSynced !== undefined ? Boolean(m.pinSynced) : false;
+              metaPatch.pinPermanent = m.pinPermanent ? true : false;
+            }
+            if (Object.keys(metaPatch).length) store.updateMessageMeta(targetId, metaPatch);
           }
           continue;
         }
@@ -621,14 +774,15 @@ function createV2Compat({
           continue;
         }
 
-        // 4) Tasks -> followups table
+        // 4) Tasks -> followups table (syncs upserts AND removals cleanly)
         if (field === 'tasks' && Array.isArray(val)) {
+          const keepIds = new Set();
           for (const t of val) {
             if (!t || typeof t !== 'object') continue;
             const cuid = resolveCuidForCompatId(user, t.customerId || t.customer || '');
             if (!cuid || !router.canUserAccessCustomer(user, cuid, 'followup')) continue;
             const st = t.done || t.status === 'done' ? 'done' : (t.status === 'cancelled' ? 'cancelled' : 'open');
-            store.upsertFollowup({
+            const savedFu = store.upsertFollowup({
               id: typeof t.id === 'string' && t.id.startsWith('fu_') ? t.id : undefined,
               cuid,
               siteId: typeof t.id === 'string' && !t.id.startsWith('fu_') ? uid : '',
@@ -641,6 +795,14 @@ function createV2Compat({
               completedAt: st === 'done' ? (t.completedAt || store.isoNow()) : null,
               data: { scheduledAt: t.scheduledAt, kind: t.kind, title: t.title },
             });
+            if (savedFu?.id) keepIds.add(savedFu.id);
+          }
+          // Cancel followups owned by this user that were explicitly deleted from the client's tasks array
+          const existingOwned = store.db.prepare("SELECT id FROM followups WHERE owner_user_id = ? AND status != 'cancelled'").all(uid);
+          for (const row of existingOwned) {
+            if (!keepIds.has(row.id)) {
+              store.db.prepare("UPDATE followups SET status = 'cancelled', updated_at = ? WHERE id = ?").run(store.isoNow(), row.id);
+            }
           }
           continue;
         }
@@ -668,12 +830,13 @@ function createV2Compat({
           continue;
         }
 
-        // 6) AI settings (extract repName to user_workspace_defs + persist full ai object in user_compat_kv)
+        // 6) AI settings (extract repName to user_workspace_defs + persist normalized ai object in user_compat_kv)
         if (field === 'ai' && val && typeof val === 'object') {
+          const normalized = normalizeCompatAi(val, typeof val.repName === 'string' ? cleanStr(val.repName, 40) : undefined);
           if (typeof val.repName === 'string') {
-            store.upsertUserWorkspaceDef(uid, 'rep_name', 'default', { repName: cleanStr(val.repName, 40) });
+            store.upsertUserWorkspaceDef(uid, 'rep_name', 'default', { repName: normalized.repName });
           }
-          store.setCompatKv(uid, 'ai', val);
+          store.setCompatKv(uid, 'ai', normalized);
           continue;
         }
 
@@ -699,15 +862,15 @@ function createV2Compat({
       }
     });
 
-    compatDataVersion += 1;
+    const nextVer = bumpUserVersion(uid);
     if (saveId) {
-      recentSaveIds.set(`${uid}:${saveId}`, compatDataVersion);
+      recentSaveIds.set(`${uid}:${saveId}`, nextVer);
       if (recentSaveIds.size > 500) {
         const firstKey = recentSaveIds.keys().next().value;
         if (firstKey) recentSaveIds.delete(firstKey);
       }
     }
-    return { version: compatDataVersion };
+    return { version: nextVer };
   }
 
   // Resolve cuid from WA compat params (chat jid / phone / account)
@@ -771,8 +934,9 @@ function createV2Compat({
         const sinceRaw = url.searchParams.get('since');
         if (sinceRaw !== null && sinceRaw !== '') {
           const since = Number(sinceRaw);
-          if (Number.isInteger(since) && since === compatDataVersion) {
-            return sendJson(res, 200, { version: compatDataVersion, delta: true, changed: {}, removed: [] });
+          const curVer = getUserVersion(user.username);
+          if (Number.isInteger(since) && since === curVer) {
+            return sendJson(res, 200, { version: curVer, delta: true, changed: {}, removed: [] });
           }
           const full = buildCompatDocument(user);
           return sendJson(res, 200, { ...full, delta: false });
@@ -787,8 +951,8 @@ function createV2Compat({
       if (req.method === 'DELETE') {
         const body = await readJsonBody(req);
         if (CLIENT_KV_FIELDS.has(body.field)) store.deleteCompatKv(user.username, body.field);
-        compatDataVersion += 1;
-        return sendJson(res, 200, { version: compatDataVersion });
+        const nextVer = bumpUserVersion(user.username);
+        return sendJson(res, 200, { version: nextVer });
       }
       return sendJson(res, 405, { error: 'method-not-allowed' });
     }
@@ -823,7 +987,9 @@ function createV2Compat({
     }
 
     if (req.method === 'GET' && waSub === '/events') {
-      const after = Math.max(0, Math.floor(Number(url.searchParams.get('after')) || 0));
+      const rawAfter = Math.max(0, Math.floor(Number(url.searchParams.get('after')) || 0));
+      // If client has a stale higher cursor from an older instance/V1, clamp cleanly to current waEventSeq so it never freezes!
+      const after = rawAfter > waEventSeq ? waEventSeq : rawAfter;
       const wait = Math.max(0, Math.min(25, Math.floor(Number(url.searchParams.get('wait')) || 0)));
       const readAllowed = () => {
         const slice = waEventRing.filter(e => e.seq > after);
@@ -1032,7 +1198,7 @@ function createV2Compat({
       return sendJson(res, 200, { ok: true, accounts: {} });
     }
 
-    if (req.method === 'POST' && (waSub === '/sync' || waSub === '/link/stop')) {
+    if (req.method === 'POST' && waSub === '/sync') {
       await bridge.refreshAllLiveSlots({ force: true }).catch(() => {});
       return sendJson(res, 200, { ok: true, started: true });
     }
@@ -1050,16 +1216,18 @@ function createV2Compat({
       const body = await readJsonBody(req);
       const msg = findMessageByCompatParams(body.account, body.id);
       if (!msg || !router.canUserAccessCustomer(user, msg.cuid, 'message')) throw problem('forbidden');
+      const nextText = cleanStr(body.text || '', 4000);
+      if (!nextText) throw problem('invalid-request');
       const ans = await proxySlotAction(msg.slotId, body.chat || msg.media?.waChat || '', 'POST', '/messages/edit', {
         chatId: body.chat || msg.media?.waChat,
         messageId: msg.externalMsgId || body.id,
-        newText: cleanStr(body.text || '', 4000),
+        body: nextText,
       });
       if (ans.status >= 200 && ans.status < 300) {
-        store.updateMessageEditOrRevoke(msg.slotId, msg.externalMsgId || body.id, { bodyText: body.text });
-        return sendJson(res, 200, { ok: true });
+        store.updateMessageEditOrRevoke(msg.slotId, msg.externalMsgId || body.id, { bodyText: nextText });
+        return sendJson(res, 200, { ok: true, text: nextText });
       }
-      return sendJson(res, 502, { error: 'gateway-failed' });
+      return sendJson(res, ans.status === 409 ? 409 : 502, { error: ans.status === 409 ? 'not-connected' : 'gateway-failed' });
     }
 
     if (req.method === 'POST' && waSub === '/message/delete') {
@@ -1073,9 +1241,72 @@ function createV2Compat({
       });
       if (ans.status >= 200 && ans.status < 300) {
         if (body.forEveryone) store.updateMessageEditOrRevoke(msg.slotId, msg.externalMsgId || body.id, { revoked: true });
-        return sendJson(res, 200, { ok: true });
+        return sendJson(res, 200, { ok: true, forEveryone: Boolean(body.forEveryone) });
       }
-      return sendJson(res, 502, { error: 'gateway-failed' });
+      return sendJson(res, ans.status === 409 ? 409 : 502, { error: ans.status === 409 ? 'not-connected' : 'gateway-failed' });
+    }
+
+    if (req.method === 'POST' && waSub === '/message/star') {
+      const body = await readJsonBody(req);
+      const msg = findMessageByCompatParams(body.account, body.id);
+      if (!msg || !router.canUserAccessCustomer(user, msg.cuid, 'view')) throw problem('forbidden');
+      const star = Boolean(body.star);
+      const ans = await proxySlotAction(msg.slotId, body.chat || msg.media?.waChat || '', 'POST', '/messages/star', {
+        chatId: body.chat || msg.media?.waChat,
+        messageId: msg.externalMsgId || body.id,
+        star,
+      }).catch(() => ({ status: 502 }));
+      store.updateMessageMeta(msg.id, { starred: star });
+      if (ans.status >= 200 && ans.status < 300) return sendJson(res, 200, { ok: true, star });
+      return sendJson(res, 200, { ok: true, star, localOnly: true });
+    }
+
+    if (req.method === 'POST' && waSub === '/message/pin') {
+      const body = await readJsonBody(req);
+      const msg = findMessageByCompatParams(body.account, body.id);
+      if (!msg || !router.canUserAccessCustomer(user, msg.cuid, 'view')) throw problem('forbidden');
+      const durationSeconds = body.durationSeconds === undefined ? 604800 : Number(body.durationSeconds);
+      const waDurationSeconds = durationSeconds === 0 ? 2592000 : durationSeconds;
+      const ans = await proxySlotAction(msg.slotId, body.chat || msg.media?.waChat || '', 'POST', '/messages/pin', {
+        chatId: body.chat || msg.media?.waChat,
+        messageId: msg.externalMsgId || body.id,
+        durationSeconds: waDurationSeconds,
+      }).catch(() => ({ status: 502 }));
+      const synced = ans.status >= 200 && ans.status < 300;
+      const ts = now();
+      store.updateMessageMeta(msg.id, {
+        pinnedAt: ts,
+        pinUntil: durationSeconds === 0 ? false : ts + durationSeconds * 1000,
+        pinSynced: synced,
+        pinPermanent: durationSeconds === 0,
+      });
+      return sendJson(res, 200, { ok: true, durationSeconds, waDurationSeconds, permanent: durationSeconds === 0, synced });
+    }
+
+    if (req.method === 'POST' && waSub === '/message/unpin') {
+      const body = await readJsonBody(req);
+      const msg = findMessageByCompatParams(body.account, body.id);
+      if (!msg || !router.canUserAccessCustomer(user, msg.cuid, 'view')) throw problem('forbidden');
+      await proxySlotAction(msg.slotId, body.chat || msg.media?.waChat || '', 'POST', '/messages/unpin', {
+        chatId: body.chat || msg.media?.waChat,
+        messageId: msg.externalMsgId || body.id,
+      }).catch(() => {});
+      store.updateMessageMeta(msg.id, { pinnedAt: false, pinUntil: false, pinSynced: false, pinPermanent: false });
+      return sendJson(res, 200, { ok: true });
+    }
+
+    if (req.method === 'POST' && waSub === '/contact/block') {
+      const body = await readJsonBody(req);
+      const slotId = cleanStr(body.account || '', 40);
+      const chat = cleanStr(body.chat || '', 120);
+      const block = Boolean(body.block);
+      if (!slotId || !chat) throw problem('invalid-request');
+      const cuid = resolveCuidByWaTarget(slotId, chat);
+      if (cuid && !router.canUserAccessCustomer(user, cuid, 'edit')) throw problem('forbidden');
+      const ans = await proxySlotAction(slotId, chat, 'POST', `/contacts/${encodeURIComponent(chat)}/${block ? 'block' : 'unblock'}`).catch(() => ({ status: 502 }));
+      if (cuid) store.patchCustomerGlobal(cuid, { extra: { blocked: block } }, user.username);
+      if (ans.status >= 200 && ans.status < 300) return sendJson(res, 200, { ok: true, block });
+      return sendJson(res, ans.status === 409 ? 409 : 502, { error: ans.status === 409 ? 'not-connected' : 'gateway-failed' });
     }
 
     if (req.method === 'POST' && waSub === '/forward') {
@@ -1098,12 +1329,156 @@ function createV2Compat({
     }
 
     if (req.method === 'GET' && waSub === '/labels') {
+      const acc = cleanStr(url.searchParams.get('account') || '', 40);
+      if (acc) {
+        try {
+          const ans = await proxySlotAction(acc, '', 'GET', '/labels');
+          if (ans.status === 200 && Array.isArray(ans.body)) return sendJson(res, 200, { ok: true, labels: ans.body });
+        } catch {}
+      }
       return sendJson(res, 200, { ok: true, labels: [] });
     }
 
-    // Pooled numbers are centrally managed in /tech/v2; block per-agent QR unlink/link cleanly
-    if (waSub === '/link' || waSub === '/unlink') {
-      return sendJson(res, 403, { error: 'forbidden' });
+    // ---- Permission-node gated OpenWA QR Code Linking & Unlinking (wa.slot.<slotId>.manage) ----
+    const resolveManagedSlot = rawAcc => {
+      const reqId = cleanStr(rawAcc || '', 60).toLowerCase();
+      const allSlots = router.listSlots({ includeDead: false });
+      let slot = allSlots.find(s => s.slotId === reqId);
+      if (!slot) {
+        // Frontend "扫码绑定" generates a fresh id like `a...` — map to the user's own manageable slot!
+        slot = allSlots.find(s => s.slotId === user.username && (!perms || perms.can(user, `wa.slot.${s.slotId}.manage`)))
+          || (perms && allSlots.find(s => perms.can(user, `wa.slot.${s.slotId}.manage`) && s.connectionState !== 'online'))
+          || (perms && allSlots.find(s => perms.can(user, `wa.slot.${s.slotId}.manage`)));
+      }
+      if (!slot) throw problem('forbidden');
+      if (perms && !perms.can(user, `wa.slot.${slot.slotId}.manage`)) throw problem('forbidden');
+      return slot;
+    };
+
+    const ensureV2MasterWebhook = async (env, slotId, sessionId) => {
+      if (!env.hookSecret) return;
+      const hookUrl = `http://wa-scrm-master:8080/api/v2/wa/hook/${slotId}`;
+      const curRes = await fetch(`${env.baseUrl}/api/sessions/${encodeURIComponent(sessionId)}/webhooks`, {
+        headers: { 'X-API-Key': env.apiKey },
+        signal: AbortSignal.timeout(8000),
+      }).catch(() => null);
+      const hooks = curRes?.status === 200 ? await curRes.json().catch(() => []) : [];
+      if (Array.isArray(hooks) && hooks.some(h => h?.url === hookUrl)) return;
+      await fetch(`${env.baseUrl}/api/sessions/${encodeURIComponent(sessionId)}/webhooks`, {
+        method: 'POST',
+        headers: { 'X-API-Key': env.apiKey, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ url: hookUrl, secret: env.hookSecret, events: V2_HOOK_EVENTS }),
+        signal: AbortSignal.timeout(8000),
+      }).catch(() => {});
+    };
+
+    const buildQrLinkView = async (env, slot, session, accountLabel) => {
+      const st = String(session?.status || '').toLowerCase();
+      if (st === 'ready') {
+        const phoneDigits = digitsOnly(session.phone || '');
+        const phoneE164 = phoneDigits ? '+' + phoneDigits : slot.phoneE164;
+        if (slot.connectionState !== 'online' || (phoneE164 && phoneE164 !== slot.phoneE164)) {
+          router.updateSlotConfig(slot.slotId, { connectionState: 'online', ...(phoneE164 ? { phoneE164 } : {}) }, user.username);
+        }
+        await ensureV2MasterWebhook(env, slot.slotId, session.id);
+        return { account: accountLabel, slotId: slot.slotId, state: 'online', phone: phoneDigits, name: session.name || slot.displayName || slot.slotId, error: '' };
+      }
+      if (st === 'qr_ready') {
+        const qrRes = await fetch(`${env.baseUrl}/api/sessions/${encodeURIComponent(session.id)}/qr`, {
+          headers: { 'X-API-Key': env.apiKey },
+          signal: AbortSignal.timeout(8000),
+        }).catch(() => null);
+        const qrBody = qrRes?.status === 200 ? await qrRes.json().catch(() => ({})) : {};
+        return { account: accountLabel, slotId: slot.slotId, state: 'scan', qr: qrBody?.qr || qrBody?.dataUrl || '', phone: '', name: '', error: '' };
+      }
+      if (st === 'authenticated') {
+        return { account: accountLabel, slotId: slot.slotId, state: 'verifying', qr: '', phone: '', name: '', error: '' };
+      }
+      if (st === 'starting' || st === 'initializing' || st === 'created') {
+        return { account: accountLabel, slotId: slot.slotId, state: 'starting', qr: '', phone: '', name: '', error: '' };
+      }
+      return { account: accountLabel, slotId: slot.slotId, state: 'attention', qr: '', phone: '', name: '', error: session?.error || '连接中断，请点击重试。' };
+    };
+
+    if (req.method === 'POST' && waSub === '/link') {
+      const body = await readJsonBody(req);
+      const slot = resolveManagedSlot(body.account);
+      const env = readOpenwaEnv(dir, slot.slotId);
+      if (!env) return sendJson(res, 502, { error: 'gateway-failed' });
+      const listRes = await fetch(`${env.baseUrl}/api/sessions`, { headers: { 'X-API-Key': env.apiKey }, signal: AbortSignal.timeout(10000) });
+      if (listRes.status !== 200) return sendJson(res, 502, { error: 'gateway-failed' });
+      const sessions = await listRes.json().catch(() => []);
+      let session = Array.isArray(sessions) ? (sessions.find(s => s.status !== 'ready') || sessions[0]) : null;
+      if (!session) {
+        const cr = await fetch(`${env.baseUrl}/api/sessions`, {
+          method: 'POST',
+          headers: { 'X-API-Key': env.apiKey, 'Content-Type': 'application/json' },
+          body: JSON.stringify({ name: slot.slotId }),
+          signal: AbortSignal.timeout(15000),
+        });
+        if (cr.status !== 200 && cr.status !== 201) return sendJson(res, 502, { error: 'gateway-failed' });
+        session = await cr.json();
+      }
+      await ensureV2MasterWebhook(env, slot.slotId, session.id);
+      if (body.fresh === true && session.status === 'qr_ready') {
+        await fetch(`${env.baseUrl}/api/sessions/${encodeURIComponent(session.id)}/stop`, { method: 'POST', headers: { 'X-API-Key': env.apiKey }, signal: AbortSignal.timeout(10000) }).catch(() => {});
+        const cur = await fetch(`${env.baseUrl}/api/sessions/${encodeURIComponent(session.id)}`, { headers: { 'X-API-Key': env.apiKey }, signal: AbortSignal.timeout(10000) });
+        if (cur.status === 200) session = await cur.json();
+      }
+      if (['created', 'disconnected', 'stopped', 'failed'].includes(String(session.status || '').toLowerCase())) {
+        const st = await fetch(`${env.baseUrl}/api/sessions/${encodeURIComponent(session.id)}/start`, { method: 'POST', headers: { 'X-API-Key': env.apiKey }, signal: AbortSignal.timeout(15000) });
+        if (st.status === 200 || st.status === 201) session = await st.json();
+      }
+      const view = await buildQrLinkView(env, slot, session, cleanStr(body.account || slot.slotId, 60));
+      return sendJson(res, 200, view);
+    }
+
+    if (req.method === 'GET' && waSub === '/link') {
+      const reqAcc = url.searchParams.get('account') || '';
+      const slot = resolveManagedSlot(reqAcc);
+      const env = readOpenwaEnv(dir, slot.slotId);
+      if (!env) return sendJson(res, 502, { error: 'gateway-failed' });
+      const listRes = await fetch(`${env.baseUrl}/api/sessions`, { headers: { 'X-API-Key': env.apiKey }, signal: AbortSignal.timeout(10000) });
+      if (listRes.status !== 200) return sendJson(res, 502, { error: 'gateway-failed' });
+      const sessions = await listRes.json().catch(() => []);
+      const session = Array.isArray(sessions) ? (sessions.find(s => s.status === 'ready') || sessions[0]) : null;
+      if (!session) return sendJson(res, 404, { error: 'unknown-account' });
+      const view = await buildQrLinkView(env, slot, session, cleanStr(reqAcc || slot.slotId, 60));
+      return sendJson(res, 200, view);
+    }
+
+    if (req.method === 'POST' && waSub === '/link/stop') {
+      const body = await readJsonBody(req).catch(() => ({}));
+      try {
+        const slot = resolveManagedSlot(body.account);
+        const env = readOpenwaEnv(dir, slot.slotId);
+        if (env) {
+          const listRes = await fetch(`${env.baseUrl}/api/sessions`, { headers: { 'X-API-Key': env.apiKey }, signal: AbortSignal.timeout(8000) });
+          const sessions = listRes.status === 200 ? await listRes.json().catch(() => []) : [];
+          for (const s of Array.isArray(sessions) ? sessions : []) {
+            if (s.status === 'qr_ready' || s.status === 'starting') {
+              await fetch(`${env.baseUrl}/api/sessions/${encodeURIComponent(s.id)}/stop`, { method: 'POST', headers: { 'X-API-Key': env.apiKey }, signal: AbortSignal.timeout(8000) }).catch(() => {});
+            }
+          }
+        }
+      } catch {}
+      return sendJson(res, 200, { ok: true, stopped: true });
+    }
+
+    if (req.method === 'POST' && waSub === '/unlink') {
+      const body = await readJsonBody(req);
+      const slot = resolveManagedSlot(body.account);
+      const env = readOpenwaEnv(dir, slot.slotId);
+      if (!env) return sendJson(res, 502, { error: 'gateway-failed' });
+      const listRes = await fetch(`${env.baseUrl}/api/sessions`, { headers: { 'X-API-Key': env.apiKey }, signal: AbortSignal.timeout(10000) });
+      const sessions = listRes.status === 200 ? await listRes.json().catch(() => []) : [];
+      for (const s of Array.isArray(sessions) ? sessions : []) {
+        await fetch(`${env.baseUrl}/api/sessions/${encodeURIComponent(s.id)}/logout`, { method: 'POST', headers: { 'X-API-Key': env.apiKey }, signal: AbortSignal.timeout(10000) }).catch(() => {});
+        await fetch(`${env.baseUrl}/api/sessions/${encodeURIComponent(s.id)}`, { method: 'DELETE', headers: { 'X-API-Key': env.apiKey }, signal: AbortSignal.timeout(10000) }).catch(() => {});
+      }
+      router.updateSlotConfig(slot.slotId, { connectionState: 'offline', phoneE164: '' }, user.username);
+      bumpUserVersion(null);
+      return sendJson(res, 200, { ok: true });
     }
 
     return sendJson(res, 404, { error: 'not-found' });
@@ -1121,8 +1496,9 @@ function createV2Compat({
       const sinceRaw = url.searchParams.get('since');
       if (sinceRaw !== null && sinceRaw !== '') {
         const since = Number(sinceRaw);
-        if (Number.isInteger(since) && since === compatDataVersion) {
-          return sendJson(res, 200, { version: compatDataVersion, delta: true, changed: {}, removed: [] });
+        const curVer = getUserVersion(targetSiteId);
+        if (Number.isInteger(since) && since === curVer) {
+          return sendJson(res, 200, { version: curVer, delta: true, changed: {}, removed: [] });
         }
         return sendJson(res, 200, { ...buildCompatDocument(virtualUser), delta: false });
       }

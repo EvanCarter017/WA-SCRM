@@ -91,7 +91,7 @@
             ${fidButton('刷新', 'v2PoolRefresh', 'RefreshCw', 'slim')}
           </div>
         </div>
-        ${fidTable('fid-v2-table', ['客户 / 联系方式', '全局等级', '抢救分级 / 空窗状态', '原归属客服', '最近活跃', '操作'], rows, v2State.pool.loading ? '正在加载公海抢救池…' : '当前公海与换号抢救池为空', true, 'UsersRound')}
+        <div style="overflow-x:auto;-webkit-overflow-scrolling:touch">${fidTable('fid-v2-table', ['客户 / 联系方式', '全局等级', '抢救分级 / 空窗状态', '原归属客服', '最近活跃', '操作'], rows, v2State.pool.loading ? '正在加载公海抢救池…' : '当前公海与换号抢救池为空', true, 'UsersRound')}</div>
       </div></section>`;
     }
 
@@ -110,7 +110,7 @@
           ${fidHead(`全局订单流转中心（${v2State.orders.total}）`, '涵盖有 WA 与无 WA 客户的全站成交单、弃单与 17TRACK 异常件；ERP 接通 POST /api/hub/events 后自动实时点亮。')}
           ${fidButton('刷新', 'v2OrdersRefresh', 'RefreshCw', 'slim')}
         </div>
-        ${fidTable('fid-v2-table', ['订单号 / 独立站', '客户 / WA 状态', '交易 / 物流状态', '金额', '投放投手'], rows, v2State.orders.loading ? '正在加载全局订单…' : '全局订单中心已就绪（占位态）：待 ERP / 独立站 Webhook 接入后自动汇聚', true, 'BarChart3')}
+        <div style="overflow-x:auto;-webkit-overflow-scrolling:touch">${fidTable('fid-v2-table', ['订单号 / 独立站', '客户 / WA 状态', '交易 / 物流状态', '金额', '投放投手'], rows, v2State.orders.loading ? '正在加载全局订单…' : '全局订单中心已就绪（占位态）：待 ERP / 独立站 Webhook 接入后自动汇聚', true, 'BarChart3')}</div>
       </div></section>`;
     }
 

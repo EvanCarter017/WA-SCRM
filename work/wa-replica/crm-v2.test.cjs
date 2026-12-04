@@ -1623,3 +1623,93 @@ test('Flat dot-namespace permission engine (aaa.bbb.ccc): specificity, deny over
     cleanup(dir);
   }
 });
+
+test('Compat full V1 parity regression: normalized data.ai (no aiSettings TypeError), customerStatus/star/orders/followup persistence, monotonic waCursor clamp, and message star/pin', async () => {
+  const dir = tmpDir('wa-scrm-parity-');
+  const site = siteApi.create({ dir, siteId: 'master' });
+  const v2 = createCrmV2Api({ dir, site, enableBridge: false, pureV2: true });
+
+  await site.auth.createUser({ username: 'mango', name: 'Mango', role: 'agent', site: 'mango', password: 'Password123!', mustChange: false });
+  const mangoToken = (await site.auth.signIn('mango', 'Password123!')).token;
+  v2.router.registerSlot({ slotId: 'mango', poolTag: 'default', lifecycleStage: 'active', connectionState: 'online', phoneE164: '+13032461035' });
+  v2.store.upsertUserWorkspaceDef('mango', 'rep_name', 'mango', { repName: 'Jessica' });
+  const { cuid } = v2.store.upsertCustomer({ name: 'Parity Client', phone: '+8618761388693', ownerUserId: 'mango' });
+  const msg = v2.store.appendMessage({
+    cuid, channel: 'whatsapp', slotId: 'mango', externalMsgId: 'wamid_parity_1', direction: 'in', bodyText: 'Hello!',
+  }).message;
+
+  const server = http.createServer((req, res) => {
+    v2.handle(req, res, new URL(req.url, 'http://localhost').pathname);
+  });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  const url = `http://127.0.0.1:${server.address().port}`;
+  const call = async (method, p, body) => {
+    const res = await fetch(url + p, {
+      method,
+      headers: { Cookie: `${siteApi.COOKIE}=${mangoToken}`, ...(body !== undefined ? { 'Content-Type': 'application/json' } : {}) },
+      body: body !== undefined ? JSON.stringify(body) : undefined,
+    });
+    return { status: res.status, body: await res.json().catch(() => ({})) };
+  };
+
+  try {
+    // 1) Initial data.ai MUST include enabled, totals, usage, repName="Jessica" (never partial { repName }!)
+    const init = await call('GET', '/api/v2/compat/data');
+    assert.equal(init.status, 200);
+    assert.equal(init.body.data.ai.repName, 'Jessica');
+    assert.equal(typeof init.body.data.ai.enabled['translate.inbound'], 'boolean');
+    assert.equal(typeof init.body.data.ai.totals['translate.outbound'].calls, 'number');
+    assert.ok(Array.isArray(init.body.data.ai.usage));
+    assert.ok(init.body.data.waCursor >= 1_000_000, 'waCursor must be epoch-monotonic >= 1_000_000');
+
+    // 2) Stale higher ?after= cursor must clamp cleanly and never hang/fail
+    const staleEv = await call('GET', `/api/v2/compat/wa/events?after=${init.body.data.waCursor + 999999}&wait=0`);
+    assert.equal(staleEv.status, 200);
+    assert.equal(staleEv.body.last, init.body.data.waCursor);
+
+    // 3) PUT customerStatus, star, orders, closedReason, ackAt + tasks -> ALL persist cleanly across reload!
+    const c0 = init.body.data.customers[0];
+    const save1 = await call('PUT', '/api/v2/compat/data', {
+      baseVersion: init.body.version,
+      saveId: 'parity_save_1',
+      set: {
+        [`customers/${cuid}`]: {
+          ...c0,
+          customerStatus: 'converted',
+          tier: 'S',
+          star: true,
+          ackAt: 1733000000000,
+          orders: [{ id: 'o1', number: 'ORD-99', status: 'shipped' }],
+        },
+        tasks: [{ id: 't_local_1', customer: cuid, due: '2026-12-10', note: 'Follow up quote', done: false }],
+      },
+      remove: [],
+    });
+    assert.equal(save1.status, 200);
+
+    const after = await call('GET', '/api/v2/compat/data');
+    const c1 = after.body.data.customers[0];
+    assert.equal(c1.customerStatus, 'converted');
+    assert.equal(c1.status, 'converted');
+    assert.equal(c1.tier, 'S');
+    assert.equal(c1.star, true);
+    assert.equal(c1.ackAt, 1733000000000);
+    assert.equal(c1.orders?.[0]?.number, 'ORD-99');
+    assert.equal(c1.followup, '2026-12-10');
+
+    // 4) Message star & pin persist cleanly even when OpenWA container is offline in test
+    const starRes = await call('POST', '/api/v2/compat/wa/message/star', { account: 'mango', chat: '8618761388693@c.us', id: msg.externalMsgId, star: true });
+    assert.equal(starRes.status, 200);
+    const pinRes = await call('POST', '/api/v2/compat/wa/message/pin', { account: 'mango', chat: '8618761388693@c.us', id: msg.externalMsgId, durationSeconds: 86400 });
+    assert.equal(pinRes.status, 200);
+    const afterMsg = await call('GET', '/api/v2/compat/data');
+    const m1 = afterMsg.body.data.messages[cuid].find(x => x.id === msg.id);
+    assert.equal(m1.starred, true);
+    assert.ok(m1.pinnedAt > 0);
+  } finally {
+    await new Promise(r => server.close(r));
+    v2.close();
+    site.close();
+    cleanup(dir);
+  }
+});

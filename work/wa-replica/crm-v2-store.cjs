@@ -437,6 +437,13 @@ function openCrmStore(file, { now = () => Date.now() } = {}) {
       db.exec('PRAGMA foreign_keys = ON;');
     }
   }
+  // Idempotent migration for Layer 1 / Layer 2 compat extension metadata (orders, star, closedReason, ackAt, etc.)
+  if (!db.prepare("PRAGMA table_info(customers)").all().some(col => col.name === 'extra_json')) {
+    db.exec("ALTER TABLE customers ADD COLUMN extra_json TEXT NOT NULL DEFAULT '{}'");
+  }
+  if (!db.prepare("PRAGMA table_info(user_customer_prefs)").all().some(col => col.name === 'extra_json')) {
+    db.exec("ALTER TABLE user_customer_prefs ADD COLUMN extra_json TEXT NOT NULL DEFAULT '{}'");
+  }
 
   const walTimer = file === ':memory:' ? null : setInterval(() => {
     try { db.exec('PRAGMA wal_checkpoint(TRUNCATE)'); } catch {}
@@ -498,6 +505,7 @@ function openCrmStore(file, { now = () => Date.now() } = {}) {
       notes: row.notes,
       teamTags: safeJsonParse(row.team_tags_json, []),
       source: row.source,
+      extra: safeJsonParse(row.extra_json, {}),
       hasUrgentPoolActivity: Boolean(row.has_urgent_pool_activity),
       urgentActivityNote: row.urgent_activity_note,
       lastActivityAt: row.last_activity_at,
@@ -551,7 +559,7 @@ function openCrmStore(file, { now = () => Date.now() } = {}) {
   }
 
   function hydratePrefs(row) {
-    if (!row) return { chatGroups: [], privateTags: [], pinned: false, draftText: '', unreadCount: 0, lastReadAt: null, updatedAt: null };
+    if (!row) return { chatGroups: [], privateTags: [], pinned: false, draftText: '', unreadCount: 0, lastReadAt: null, extra: {}, updatedAt: null };
     return {
       userId: row.user_id,
       cuid: row.cuid,
@@ -561,6 +569,7 @@ function openCrmStore(file, { now = () => Date.now() } = {}) {
       draftText: row.draft_text,
       unreadCount: Number(row.unread_count) || 0,
       lastReadAt: row.last_read_at || null,
+      extra: safeJsonParse(row.extra_json, {}),
       updatedAt: row.updated_at,
     };
   }
@@ -807,14 +816,19 @@ function openCrmStore(file, { now = () => Date.now() } = {}) {
         if (em) bindIdentity(cuid, 'email', em);
       }
 
+      const nextExtra = (patch.extra && typeof patch.extra === 'object' && !Array.isArray(patch.extra))
+        ? { ...(cur.extra || {}), ...patch.extra }
+        : (cur.extra || {});
+      const nextSource = patch.source !== undefined ? cleanStr(patch.source, 80) : cur.source;
+
       db.prepare(`UPDATE customers SET
         name = ?, primary_email = ?, address_json = ?, postal_code = ?, birthday = ?,
         language = ?, wa_status = ?, tier = ?, customer_status = ?, engagement = ?,
-        notes = ?, team_tags_json = ?, updated_at = ?
+        notes = ?, team_tags_json = ?, source = ?, extra_json = ?, updated_at = ?
         WHERE cuid = ?`).run(
         nextName, nextEmail, JSON.stringify(nextAddress), nextPostal, nextBirthday,
         nextLanguage, nextWaStatus, nextTier, nextStatus, nextEngagement,
-        nextNotes, JSON.stringify(nextTags), ts, cuid
+        nextNotes, JSON.stringify(nextTags), nextSource, JSON.stringify(nextExtra), ts, cuid
       );
       logAudit(actorUserId, 'customer.patch_global', 'customer', cuid, { fields: Object.keys(patch) });
       return getCustomer(cuid);
@@ -842,9 +856,12 @@ function openCrmStore(file, { now = () => Date.now() } = {}) {
     const draftText = patch.draftText !== undefined ? cleanStr(patch.draftText, 4000) : cur.draftText;
     const unreadCount = patch.unreadCount !== undefined ? Math.max(0, Math.floor(Number(patch.unreadCount) || 0)) : cur.unreadCount;
     const lastReadAt = patch.lastReadAt !== undefined ? (patch.lastReadAt ? cleanStr(patch.lastReadAt, 40) : null) : cur.lastReadAt;
+    const nextExtra = (patch.extra && typeof patch.extra === 'object' && !Array.isArray(patch.extra))
+      ? { ...(cur.extra || {}), ...patch.extra }
+      : (cur.extra || {});
 
-    db.prepare(`INSERT INTO user_customer_prefs (user_id, cuid, chat_groups_json, private_tags_json, pinned, draft_text, unread_count, last_read_at, updated_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+    db.prepare(`INSERT INTO user_customer_prefs (user_id, cuid, chat_groups_json, private_tags_json, pinned, draft_text, unread_count, last_read_at, extra_json, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(user_id, cuid) DO UPDATE SET
         chat_groups_json = excluded.chat_groups_json,
         private_tags_json = excluded.private_tags_json,
@@ -852,8 +869,9 @@ function openCrmStore(file, { now = () => Date.now() } = {}) {
         draft_text = excluded.draft_text,
         unread_count = excluded.unread_count,
         last_read_at = excluded.last_read_at,
+        extra_json = excluded.extra_json,
         updated_at = excluded.updated_at`).run(
-      uid, cuid, JSON.stringify(chatGroups), JSON.stringify(privateTags), pinned, draftText, unreadCount, lastReadAt, ts
+      uid, cuid, JSON.stringify(chatGroups), JSON.stringify(privateTags), pinned, draftText, unreadCount, lastReadAt, JSON.stringify(nextExtra), ts
     );
     return getUserCustomerPrefs(uid, cuid);
   }
@@ -1309,6 +1327,19 @@ function openCrmStore(file, { now = () => Date.now() } = {}) {
     return hydrateMessage(db.prepare('SELECT * FROM channel_messages WHERE id = ?').get(id));
   }
 
+  function updateMessageMeta(msgId, patch = {}) {
+    const id = cleanStr(msgId, 80);
+    const cur = db.prepare('SELECT * FROM channel_messages WHERE id = ?').get(id);
+    if (!cur) throw problem('not-found');
+    const media = safeJsonParse(cur.media_json, {});
+    for (const [k, v] of Object.entries(patch || {})) {
+      if (v === undefined || v === null || v === false) delete media[k];
+      else media[k] = v;
+    }
+    db.prepare('UPDATE channel_messages SET media_json = ? WHERE id = ?').run(JSON.stringify(media), id);
+    return hydrateMessage(db.prepare('SELECT * FROM channel_messages WHERE id = ?').get(id));
+  }
+
   const RECEIPT_RANK = { failed: 0, pending: 1, sent: 2, server: 2, delivered: 3, device: 3, read: 4, played: 5 };
   function updateMessageStatusByExternalId(slotId, externalMsgId, rawStatus) {
     const sid = cleanStr(slotId, 60);
@@ -1645,6 +1676,7 @@ function openCrmStore(file, { now = () => Date.now() } = {}) {
     getMessageById,
     updateMessageTranslation,
     updateMessageTranscript,
+    updateMessageMeta,
     updateMessageStatusByExternalId,
     updateMessageReactionByExternalId,
     updateMessageEditOrRevoke,
