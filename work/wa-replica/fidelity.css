@@ -979,6 +979,13 @@
 .ai-rewrite-chips { display:flex; flex-wrap:wrap; gap:6px; margin-bottom:6px; }
 .ai-rewrite-chip { height:26px; padding:0 10px; border:1px solid var(--fid-frame); border-radius:999px; background:var(--color-surface); color:var(--fid-ink); font:inherit; font-size:12px; cursor:pointer; }
 .ai-rewrite-chip:hover { border-color:var(--color-accent); background:var(--color-accent-soft); color:var(--fid-royal); }
+.fidelity .ai-rewrite-instruction-ta,.ai-rewrite-instruction-ta { width:100%; height:auto; min-height:92px; max-height:220px; padding:8px 10px; line-height:1.55; resize:vertical; white-space:pre-wrap; }
+.ai-rep-acc-list { display:grid; gap:10px; max-height:360px; overflow:auto; padding-right:2px; }
+.ai-rep-acc-item { display:grid; gap:6px; padding:10px 11px; border:1px solid var(--fid-frame); border-radius:8px; background:var(--color-surface-alt); }
+.ai-rep-acc-item.is-active { border-color:color-mix(in srgb,var(--color-accent) 45%,transparent); background:var(--color-accent-soft); }
+.ai-rep-acc-head { display:flex; align-items:center; gap:6px; flex-wrap:wrap; font-size:12.5px; }
+.ai-rep-acc-num { color:var(--color-text-muted); font-size:12px; }
+.ai-rep-acc-badge { margin-left:auto; padding:1px 7px; border-radius:999px; background:var(--color-accent); color:#fff; font-size:10.5px; font-weight:600; }
 
 /* AI candidate ghost bubbles in #messages: native WhatsApp outgoing bubble feel with sender avatar,
    dashed outline + soft translucent tint for clear "unsent draft" distinction, and frameless floating actions. */

@@ -518,7 +518,10 @@ async function rewrite(input, config) {
   const text = typeof rawText === 'string' ? rawText.trim() : '';
   const to = typeof input.to === 'string' ? input.to.trim() : '';
   const previewLanguage = typeof input.previewLanguage === 'string' ? input.previewLanguage.trim() : '';
-  const instruction = typeof input.instruction === 'string' ? input.instruction.replace(/\s+/g, ' ').trim() : '';
+  const rawInstruction = typeof input.instruction === 'string' ? input.instruction : '';
+  const instruction = count === 1
+    ? rawInstruction.replace(/\s+/g, ' ').trim()
+    : rawInstruction.replace(/\r\n?/g, '\n').replace(/[ \t]+\n/g, '\n').replace(/\n{3,}/g, '\n\n').trim();
   const persona = input.persona === undefined ? '' : input.persona;
   const context = input.context === undefined ? [] : input.context;
   const notes = input.notes === undefined ? '' : input.notes;
@@ -547,13 +550,14 @@ async function rewrite(input, config) {
     .map(m => `${m.time ? `[${m.time}] ` : ''}${m.from === 'me' ? 'Me (seller): ' : 'Customer: '}${m.text}`)
     .join('\n');
   parts.push(`Chat so far (oldest first):\n${historyLines || '(no messages yet)'}`);
+  const insLine = instruction.includes('\n') ? `Seller's instruction:\n${instruction}` : `Seller's instruction: ${instruction}`;
   if (text) {
     parts.push(`Current draft message:\n${text}`);
-    parts.push(`Seller's instruction: ${instruction}`);
+    parts.push(insLine);
   } else {
     parts.push(
-      `Seller's instruction: ${instruction}\n` +
-      'The seller wrote the line above for the next reply:\n' +
+      `${insLine}\n` +
+      'The seller wrote the instruction above for the next reply:\n' +
       '- If it is WHAT the seller wants to say (facts, answers, prices, policies), every reply must deliver that exact content: keep every fact and number unchanged, add nothing that contradicts it, and do not invent new offers. Say it the way a top salesperson would: framed around the customer\'s benefit (explain why, what they get, how you look after them) so even a "no" feels considerate.\n' +
       '- If it is a direction or internal command/goal (such as following up, tone, or stage goal), follow it strictly as an internal command — NEVER translate or paraphrase the command literally to the customer.\n\n' +
       'Suggest the seller\'s next reply.'

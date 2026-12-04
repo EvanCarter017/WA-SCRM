@@ -1420,6 +1420,13 @@ dialog>#toast,dialog>#toast.show{transform:none}
 .ai-rewrite-chips { display:flex; flex-wrap:wrap; gap:var(--fid-px-6); margin-bottom:var(--fid-px-6); }
 .ai-rewrite-chip { height:var(--fid-px-26); padding:0 var(--fid-px-10); border:var(--fid-px-1) solid var(--fid-frame); border-radius:var(--fid-px-999); background:var(--color-surface); color:var(--fid-ink); font:inherit; font-size:var(--fid-px-12); cursor:pointer; }
 .ai-rewrite-chip:hover { border-color:var(--color-accent); background:var(--color-accent-soft); color:var(--fid-royal); }
+.fidelity .ai-rewrite-instruction-ta,.ai-rewrite-instruction-ta { width:100%; height:auto; min-height:var(--fid-px-92); max-height:var(--fid-px-220); padding:var(--fid-px-8) var(--fid-px-10); line-height:1.55; resize:vertical; white-space:pre-wrap; }
+.ai-rep-acc-list { display:grid; gap:var(--fid-px-10); max-height:var(--fid-px-360); overflow:auto; padding-right:var(--fid-px-2); }
+.ai-rep-acc-item { display:grid; gap:var(--fid-px-6); padding:var(--fid-px-10) var(--fid-px-11); border:var(--fid-px-1) solid var(--fid-frame); border-radius:var(--fid-px-8); background:var(--color-surface-alt); }
+.ai-rep-acc-item.is-active { border-color:color-mix(in srgb,var(--color-accent) 45%,transparent); background:var(--color-accent-soft); }
+.ai-rep-acc-head { display:flex; align-items:center; gap:var(--fid-px-6); flex-wrap:wrap; font-size:var(--fid-px-12p5); }
+.ai-rep-acc-num { color:var(--color-text-muted); font-size:var(--fid-px-12); }
+.ai-rep-acc-badge { margin-left:auto; padding:var(--fid-px-1) var(--fid-px-7); border-radius:var(--fid-px-999); background:var(--color-accent); color:#fff; font-size:var(--fid-px-10p5); font-weight:600; }
 
 /* AI candidate ghost bubbles in #messages: native WhatsApp outgoing bubble feel with sender avatar,
    dashed outline + soft translucent tint for clear "unsent draft" distinction, and frameless floating actions. */

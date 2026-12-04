@@ -30,7 +30,7 @@ function makeHarness(initialRepName = '') {
     aiSettings: () => settings,
   };
   vm.runInNewContext(
-    `${repCode}\nthis.__exports = { aiCleanRepName, aiRepName, aiApplyRepName };`,
+    `${repCode}\nthis.__exports = { aiCleanRepName, aiRepName, aiSetRepName, aiApplyRepName };`,
     sandbox,
     { filename: 'fidelity-ai-rep-name-slice.js' }
   );
@@ -92,4 +92,27 @@ test('topbar rep-name config replaces static 内部版 pill and ai-relay respect
   });
   assert(optPrompt.includes('take STRICT precedence over the general defaults and example below'));
   assert(!optPrompt.includes('amigo/friend'));
+});
+
+test('per-WhatsApp-account rep names stay isolated, support explicit clearing, and fall back for legacy sites', () => {
+  const h = makeHarness('Jessica');
+  // Unconfigured account inherits legacy site-wide repName seamlessly.
+  assert.equal(h.aiRepName('a1'), 'Jessica');
+  assert.equal(h.aiRepName('a2'), 'Jessica');
+
+  // Setting per-account names isolates each WhatsApp account.
+  h.aiSetRepName('a1', 'Chloe');
+  h.aiSetRepName('a2', 'Marcus');
+  assert.equal(h.aiRepName('a1'), 'Chloe');
+  assert.equal(h.aiRepName('a2'), 'Marcus');
+  assert.equal(h.aiRepName('a3'), 'Jessica');
+
+  // Explicitly clearing an account's name keeps it blank instead of leaking legacy repName.
+  h.aiSetRepName('a2', '   ');
+  assert.equal(h.aiRepName('a2'), '');
+  assert.equal(h.aiRepName('a1'), 'Chloe');
+
+  const base = '我是 VialCove 的顾问（默认英文名 Evelyn，31岁）。';
+  assert(h.aiApplyRepName(base, h.aiRepName('a1')).includes('对外英文名 Chloe，31岁'));
+  assert(h.aiApplyRepName(base, h.aiRepName('a2')).includes('默认英文名 Evelyn，31岁'));
 });

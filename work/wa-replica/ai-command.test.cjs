@@ -229,4 +229,5 @@ test('wa-translator alignment: 20-message 600-char timestamped context, timeCont
   assert.equal(relay.parseRewriteAnalysis(sample), '目前处于重新激活阶段，间隔了几天适合轻松跟进。');
   assert.equal(relay.parseRewriteOptions(sample).length, 2);
   assert.equal(relay.parseRewriteAnalysis('【分析】\n老客回访\n【回复1｜简短】\nHi\n【中文】\n嗨'), '老客回访');
+  assert(aiSrc.includes('<textarea class="fid-input ai-rewrite-instruction-ta" id="ai-rewrite-instruction"'));
 });

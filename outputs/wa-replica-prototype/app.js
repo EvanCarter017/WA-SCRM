@@ -10298,6 +10298,7 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
     if (!AI_TONES.some(tone => tone[0] === settings.tone)) settings.tone = AI_TONES[0][0];
     if (typeof settings.business !== 'string') settings.business = '';
     if (typeof settings.repName !== 'string') settings.repName = '';
+    if (!settings.repNames || typeof settings.repNames !== 'object' || Array.isArray(settings.repNames)) settings.repNames = {};
     if (typeof settings.sendGuard !== 'boolean') settings.sendGuard = shared ? shared.sendGuard !== false : true;
     // Personas (plan 092): [{ id, name, text }]; while there are any, the default is one of them.
     if (!Array.isArray(settings.personas)) settings.personas = [];
@@ -11055,13 +11056,33 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
     ['打消信任顾虑', '针对客户关心的纯度、品质、安全或真伪顾虑，专业真诚地打消疑虑'],
     ['物流/售后安抚', '先真诚安抚情绪，清晰告知当前物流或售后处理思路，给客户安全感'],
   ];
+  function aiCleanInstruction(raw) {
+    return String(raw || '').replace(/\r\n?/g, '\n').replace(/[ \t]+\n/g, '\n').replace(/\n{3,}/g, '\n\n').trim().slice(0, AI_INSTRUCTION_MAX);
+  }
   function aiCleanRepName(raw) {
     return String(raw || '').replace(/[\r\n\t]+/g, ' ').replace(/\s+/g, ' ').trim().slice(0, AI_REP_NAME_MAX);
   }
-  function aiRepName() {
-    return aiCleanRepName(aiSettings().repName);
+  function aiRepNameMap() {
+    const s = aiSettings();
+    if (!s.repNames || typeof s.repNames !== 'object' || Array.isArray(s.repNames)) s.repNames = {};
+    return s.repNames;
   }
-  // Applies the sub-site's configured English rep name into Plan B persona prompts: supports {{REP_NAME}} /
+  function aiRepName(accountId) {
+    const s = aiSettings();
+    const id = typeof accountId === 'string' ? accountId.trim() : '';
+    if (id && s.repNames && typeof s.repNames === 'object' && Object.hasOwn(s.repNames, id)) {
+      return aiCleanRepName(s.repNames[id]);
+    }
+    return aiCleanRepName(s.repName);
+  }
+  function aiSetRepName(accountId, raw) {
+    const next = aiCleanRepName(raw);
+    const id = typeof accountId === 'string' ? accountId.trim() : '';
+    if (id) aiRepNameMap()[id] = next;
+    else aiSettings().repName = next;
+    return next;
+  }
+  // Applies the WhatsApp account's configured English rep name into Plan B persona prompts: supports {{REP_NAME}} /
   // {{REP_NAME | Default}} placeholders as well as Plan B's inline "默认英文名 Marcus" wording, and prepends a
   // concise identity lock while staying safely within AI_PERSONA_MAX.
   function aiApplyRepName(personaText, repName = aiRepName()) {
@@ -11079,25 +11100,110 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
   function aiSyncRepNameUI() {
     const valEl = $('#ai-rep-name-value'), btnEl = $('#ai-rep-name-btn');
     if (!valEl && !btnEl) return;
-    const name = aiRepName();
+    const activeAcc = aiActiveAccount();
+    if (activeAcc) {
+      const name = aiRepName(activeAcc.id);
+      const accLabel = [activeAcc.name, activeAcc.number].filter(Boolean).join(' ');
+      if (valEl) {
+        valEl.textContent = name || '点击设置';
+        valEl.classList.toggle('is-empty', !name);
+      }
+      if (btnEl) {
+        btnEl.title = name
+          ? `当前 WhatsApp 账号「${accLabel}」对外英文名：${name}（点击按账号管理英文名）`
+          : `当前 WhatsApp 账号「${accLabel}」尚未设置对外英文名（点击按账号配置）`;
+      }
+      return;
+    }
+    const list = typeof myAccounts === 'function' ? myAccounts() : [];
+    if (!list.length) {
+      const name = aiRepName();
+      if (valEl) {
+        valEl.textContent = name || '点击设置';
+        valEl.classList.toggle('is-empty', !name);
+      }
+      if (btnEl) {
+        btnEl.title = name
+          ? `当前默认对外英文名：${name}（点击修改；绑定 WhatsApp 账号后可按账号分别设置）`
+          : '点击按 WhatsApp 账号设置对外英文名（AI 助手将自动替换方案 B 人设里的默认英文名）';
+      }
+      return;
+    }
+    const configured = list.map(a => aiRepName(a.id)).filter(Boolean);
+    const unique = [...new Set(configured)];
+    const shown = unique.length === 1 && configured.length === list.length
+      ? unique[0]
+      : configured.length ? `已配 ${configured.length}/${list.length} 号` : '按账号设置';
     if (valEl) {
-      valEl.textContent = name || '点击设置';
-      valEl.classList.toggle('is-empty', !name);
+      valEl.textContent = shown;
+      valEl.classList.toggle('is-empty', !configured.length);
     }
     if (btnEl) {
-      btnEl.title = name
-        ? `当前站内对外英文名：${name}（点击修改；AI 改写时将自动替换方案 B 人设里的默认英文名）`
-        : '点击设置本站对外英文名（AI 改写时将自动替换方案 B 人设里的默认英文名）';
+      btnEl.title = '点击按 WhatsApp 账号分别设置对外英文名（AI 助手将按当前聊天的账号自动替换方案 B 人设里的默认英文名）';
     }
   }
+  function aiActiveAccount() {
+    if (typeof selectedCustomer === 'function' && ui.view === 'inbox') {
+      const c = selectedCustomer();
+      if (c?.account && typeof account === 'function') {
+        const a = account(c.account);
+        if (a) return a;
+      }
+    }
+    if (ui.account && ui.account !== 'all' && typeof account === 'function') {
+      const a = account(ui.account);
+      if (a) return a;
+    }
+    if (typeof myAccounts === 'function') {
+      const list = myAccounts();
+      if (list.length === 1) return list[0];
+    }
+    return null;
+  }
   function aiRepNameOpen() {
-    const cur = aiRepName();
-    fidForm('设置站内对外英文名', 'ai-rep-name', `
-      ${fidFormRow('对外英文名', `<input class="fid-input" style="width:100%" id="ai-rep-name-input" name="repName" maxlength="${AI_REP_NAME_MAX}" value="${esc(cur)}" placeholder="例如：Irene、Marcus、Chloe（留空则沿用人设默认名）"><span class="fid-field-help">保存后全站通用人设（方案 B 四套人设）在本子站生效时，会自动将默认英文名（如 Marcus / Ethan / Chloe / Evelyn）替换为你的英文名。</span>`, 'ai-rep-name-input')}`, '保存英文名');
+    const list = typeof myAccounts === 'function' ? myAccounts() : [];
+    const activeAcc = aiActiveAccount();
+    if (!list.length) {
+      const cur = aiRepName();
+      fidForm('设置对外英文名', 'ai-rep-name', `
+        ${fidFormRow('默认对外英文名', `<input class="fid-input" style="width:100%" id="ai-rep-name-input" name="repName" maxlength="${AI_REP_NAME_MAX}" value="${esc(cur)}" placeholder="例如：Irene、Marcus、Chloe（留空则沿用人设默认名）"><span class="fid-field-help">当前尚未绑定 WhatsApp 账号；绑定号码后可在此按每个 WhatsApp 账号分别配置对外英文名。</span>`, 'ai-rep-name-input')}`, '保存英文名');
+      return;
+    }
+    const ordered = activeAcc
+      ? [activeAcc, ...list.filter(a => a.id !== activeAcc.id)]
+      : list;
+    const rows = ordered.map(a => {
+      const isCur = activeAcc && a.id === activeAcc.id;
+      const cur = aiRepName(a.id);
+      const inputId = `ai-rep-acc-${esc(a.id)}`;
+      return `<div class="ai-rep-acc-item${isCur ? ' is-active' : ''}">
+        <div class="ai-rep-acc-head">
+          <label for="${inputId}"><strong>${esc(a.name || '未命名账号')}</strong></label>
+          ${a.number ? `<span class="ai-rep-acc-num">${esc(a.number)}</span>` : ''}
+          ${isCur ? '<span class="ai-rep-acc-badge">当前账号</span>' : ''}
+        </div>
+        <input class="fid-input" style="width:100%" id="${inputId}" name="acc_${esc(a.id)}" maxlength="${AI_REP_NAME_MAX}" value="${esc(cur)}" placeholder="例如：Irene、Marcus、Chloe（留空沿用人设默认名）">
+      </div>`;
+    }).join('');
+    fidForm('按 WhatsApp 账号设置对外英文名', 'ai-rep-name', `
+      <input type="hidden" name="mode" value="accounts">
+      <div class="ai-rep-acc-list">${rows}</div>
+      <p class="fid-field-help" style="margin-top:8px">每个 WhatsApp 账号独立保存对外英文名；在该账号对应的客户会话中调用「AI 助手」时，会自动替换方案 B 人设里的默认英文名（Marcus / Ethan / Chloe / Evelyn）。</p>`, '保存全部');
   }
   fidForms['ai-rep-name-form'] = (f, v) => {
-    const next = aiCleanRepName(v('repName'));
-    aiSettings().repName = next;
+    if (v('mode') === 'accounts') {
+      const list = typeof myAccounts === 'function' ? myAccounts() : [];
+      for (const a of list) {
+        aiSetRepName(a.id, v(`acc_${a.id}`));
+      }
+      if (list.length === 1) aiSettings().repName = aiRepName(list[0].id);
+      persist();
+      close();
+      aiSyncRepNameUI();
+      toast('已按 WhatsApp 账号保存对外英文名。');
+      return;
+    }
+    const next = aiSetRepName('', v('repName'));
     persist();
     close();
     aiSyncRepNameUI();
@@ -11141,7 +11247,13 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
     const chips = AI_REWRITE_CHIPS.map(([label, prompt]) => `<button type="button" class="ai-rewrite-chip" data-ai-rewrite-chip="${esc(prompt)}">${esc(label)}</button>`).join('');
     const prevBatch = aiCandidates.get(c.id);
     const hasLongDraft = rawDraft.length > AI_INSTRUCTION_MAX;
-    const initCmd = String(presetInstruction || (!hasLongDraft ? rawDraft : '') || prevBatch?.instruction || '').replace(/\s+/g, ' ').trim();
+    const initCmd = aiCleanInstruction(presetInstruction || (!hasLongDraft ? rawDraft : '') || prevBatch?.instruction || '');
+    const acc = typeof account === 'function' ? account(c.account) : null;
+    const accTag = acc ? [acc.name, acc.number].filter(Boolean).join(' · ') : '';
+    const curRepName = aiRepName(c.account);
+    const repHelp = accTag
+      ? `按当前 WhatsApp 账号「${esc(accTag)}」独立保存，自动替换方案 B 人设里的默认英文名。`
+      : '与顶部「英文名」联动保存，自动替换方案 B 人设里的默认英文名。';
     const intro = hasLongDraft
       ? `检测到输入框有较长内容（${rawDraft.length} 字），选好人设并提交后将结合最近 20 条带时间聊天记录改写为 3 条${aiCustomerLanguage(c)}候选回复。`
       : rawDraft
@@ -11152,12 +11264,12 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
       : '还没有全站人设，请联系技术运维在 Tech 运维中心统一配置。';
     fidForm('AI 指令助手', 'ai-rewrite', `<input type="hidden" name="customer" value="${esc(c.id)}">
       ${fidFormRow('人设', `<select class="fid-select" id="ai-rewrite-persona" name="persona" style="width:100%">${personas}${option('none', '不使用人设', chosen)}</select><span class="fid-field-help">${personaHelp}</span>`, 'ai-rewrite-persona')}
-      ${fidFormRow('对外英文名', `<input class="fid-input" style="width:100%" id="ai-rewrite-rep-name" name="repName" maxlength="${AI_REP_NAME_MAX}" value="${esc(aiRepName())}" placeholder="例如：Irene（留空则沿用人设默认英文名）"><span class="fid-field-help">与顶部「英文名」联动保存，自动替换方案 B 人设里的默认英文名。</span>`, 'ai-rewrite-rep-name')}
-      ${fidFormRow('给 AI 的指令', `<div class="ai-rewrite-chips" role="group" aria-label="快捷业务指令">${chips}</div><input class="fid-input" style="width:100%" id="ai-rewrite-instruction" name="instruction" maxlength="${AI_INSTRUCTION_MAX}" value="${esc(initCmd)}" placeholder="点选上方常用指令，或直接输入：例如「我要跟进这个客户」「告诉他满380免邮」">`, 'ai-rewrite-instruction', true)}
+      ${fidFormRow('对外英文名', `<input class="fid-input" style="width:100%" id="ai-rewrite-rep-name" name="repName" maxlength="${AI_REP_NAME_MAX}" value="${esc(curRepName)}" placeholder="例如：Irene（留空则沿用人设默认英文名）"><span class="fid-field-help">${repHelp}</span>`, 'ai-rewrite-rep-name')}
+      ${fidFormRow('给 AI 的指令', `<div class="ai-rewrite-chips" role="group" aria-label="快捷业务指令">${chips}</div><textarea class="fid-input ai-rewrite-instruction-ta" id="ai-rewrite-instruction" name="instruction" rows="4" maxlength="${AI_INSTRUCTION_MAX}" placeholder="点选上方常用指令，或直接输入（支持 Enter 换行，Ctrl+Enter 直接生成）：例如&#10;我要跟进这个客户&#10;顺便提醒他满 380 刀免邮">${esc(initCmd)}</textarea>`, 'ai-rewrite-instruction', true)}
       <p class="fid-field-help">${esc(intro)}</p>`, '生成候选回复');
   }
   fidForms['ai-rewrite-form'] = (f, v) => {
-    const c = customer(v('customer')), instruction = v('instruction').replace(/\s+/g, ' ').trim();
+    const c = customer(v('customer')), instruction = aiCleanInstruction(v('instruction'));
     if (!c) return;
     if (!instruction) return error('请填写给 AI 的指令，例如：我要跟进这个客户。');
     const persona = aiEffectivePersonas().list.find(item => item.id === v('persona')) || null;
@@ -11167,8 +11279,9 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
       c.aiPersona = persona?.id || 'none';
       changed = true;
     }
-    if (repName !== aiRepName()) {
-      aiSettings().repName = repName;
+    if (repName !== aiRepName(c.account)) {
+      aiSetRepName(c.account, repName);
+      if (typeof myAccounts === 'function' && myAccounts().length <= 1) aiSettings().repName = repName;
       aiSyncRepNameUI();
       changed = true;
     }
@@ -11212,7 +11325,7 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
       text,
       to: targetLang,
       instruction,
-      persona: aiApplyRepName(persona?.text || ''),
+      persona: aiApplyRepName(persona?.text || '', aiRepName(c.account)),
       previewLanguage: aiSettings().readLanguage,
       context: aiRewriteContext(c),
       notes: aiCustomerDossierContext(c),
@@ -11248,7 +11361,7 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
     const batch = c && aiCandidates.get(c.id);
     if (!batch) return '';
     const selfAv = typeof openwaSelfAvatar === 'function' ? openwaSelfAvatar(c, 'msg-avatar') : '';
-    const cmdBrief = String(batch.instruction || '').trim();
+    const cmdBrief = String(batch.instruction || '').replace(/\s+/g, ' ').trim();
     const cmdLabel = cmdBrief.length > 26 ? `${cmdBrief.slice(0, 26)}…` : cmdBrief;
     if (batch.loading) {
       const personaLoading = batch.personaName ? `按「${esc(batch.personaName)}」` : '按当前指令';
@@ -11425,7 +11538,7 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
       text,
       to: batch.targetLang,
       instruction: how,
-      persona: aiApplyRepName(persona?.text || ''),
+      persona: aiApplyRepName(persona?.text || '', aiRepName(c.account)),
       previewLanguage: aiSettings().readLanguage,
     }, { customerId: c.id }).then(result => {
       const current = aiCandidates.get(c.id);
@@ -11950,6 +12063,13 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
     }
   });
   document.addEventListener('keydown', event => {
+    if (event.target.id === 'ai-rewrite-instruction') {
+      if ((event.ctrlKey || event.metaKey) && event.key === 'Enter' && !event.isComposing && event.keyCode !== 229) {
+        event.preventDefault();
+        event.target.form?.requestSubmit?.();
+      }
+      return;
+    }
     if (event.target.id === 'ai-ghost-edit-how') {
       const wrap = event.target.closest?.('[data-ai-ghost]');
       const c = customer(wrap?.dataset.aiGhost);

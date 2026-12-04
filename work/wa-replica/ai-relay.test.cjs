@@ -436,6 +436,22 @@ test('rewrite options (count=3): returns 3 distinct options with strategy labels
     assert(userTurn2.content.includes('[2026-12-01 10:15] Customer: TR60 or TR20?'));
     assert(userTurn2.content.includes('[2026-12-01 10:18] Me (seller): Both are in stock!'));
     assert(userTurn2.content.includes('Suggest the seller\'s next reply.'));
+
+    // Multi-line instruction in count=3 preserves line breaks cleanly.
+    upstream.calls.length = 0;
+    const multi = await call('/api/ai/rewrite', {
+      body: {
+        count: 3,
+        text: '',
+        to: '英语',
+        instruction: '我要跟进这个客户\r\n1. 提醒满 380 刀免邮\n2. 问下还看哪款',
+        persona: '我是谁：外贸销售',
+        previewLanguage: '中文',
+      },
+    });
+    assert.equal(multi.status, 200);
+    const [, userTurn3] = upstream.calls[0].body.messages;
+    assert(userTurn3.content.includes("Seller's instruction:\n我要跟进这个客户\n1. 提醒满 380 刀免邮\n2. 问下还看哪款"));
   } finally {
     upstream.answer = null;
   }
