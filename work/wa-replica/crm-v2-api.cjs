@@ -1376,6 +1376,10 @@ function createCrmV2Api({
 
       return sendJson(res, 404, { error: 'not-found' });
     } catch (err) {
+      if (req.aborted || err?.code === 'ECONNRESET' || err?.message === 'aborted') {
+        if (!res.writableEnded) try { res.end(); } catch {}
+        return;
+      }
       const code = err?.code || 'internal';
       const status = ERROR_STATUS[code] || 500;
       if (status === 500) {

@@ -2144,10 +2144,16 @@ button.ms-kpi-card.is-click:hover { border-color:#93c5fd; box-shadow:0 6px 18px 
   .fid-master-site.has-dossier { grid-template-columns:260px minmax(0,1fr); }
   .ms-dossier-slot { display:none; }
 }
+@media(max-width:1480px) {
+  .fid-master-top { gap:7px; padding-inline:14px; }
+  .ms-top-right { gap:7px; }
+  .fid-master-top .tech-channel-badge { display:none; }
+}
 @media(max-width:760px) {
-  .ms-top-crumb, .ms-msg-search { display:none; }
+  .ms-top-crumb, .ms-msg-search, .tech-channel-badge, .tech-openwa-pill { display:none !important; }
   .ms-kpi-grid { grid-template-columns:minmax(0,1fr); }
-  .fid-master-site { height:calc(100dvh - 148px); }
+  .fid-master-site, .fid-master-site.has-dossier { grid-template-columns:minmax(0,1fr); height:calc(100dvh - 148px); }
+  .fid-master-people { border-right:0; }
 }
 
 /* ---- Tech Ops Console (fidelity-tech.js) ---- */

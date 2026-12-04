@@ -1361,9 +1361,9 @@
         <header class="fid-master-top">
           <button type="button" class="icon-button ms-mobile-menu" data-tech="toggleMobileNav" aria-label="展开导航">${icon('Menu')}</button>
           <span class="fid-master-title tech-role-pill">Tech 运维视角</span>
-          ${state.apiPrefix === '/tech' ? '<span class="fid-master-badge is-on" title="独立会话 Cookie（Path=/tech），与主站业务账号互不干扰">独立通道 /tech</span>' : ''}
-          <span class="ms-top-crumb">${esc(title)}</span>
-          ${openwaTopbarPillHTML()}
+          ${state.apiPrefix === '/tech' ? '<span class="fid-master-badge is-on tech-channel-badge" title="独立会话 Cookie（Path=/tech），与主站业务账号互不干扰">独立通道 /tech</span>' : ''}
+          <span class="ms-top-crumb" style="min-width:0;flex:0 1 auto">${esc(title)}</span>
+          <span class="tech-openwa-pill">${openwaTopbarPillHTML()}</span>
           <div class="ms-top-right">
             <div class="wa-tz-switcher" data-wa-tz-host="tech"></div>
             <div class="wa-notify-host" data-wa-notify-host="tech"></div>
