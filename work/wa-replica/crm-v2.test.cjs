@@ -1483,3 +1483,143 @@ test('Search fix (vialcove & formatted phone digits), Pure-V2 handleSiteCompat, 
     cleanup(dir);
   }
 });
+
+test('Flat dot-namespace permission engine (aaa.bbb.ccc): specificity, deny override, tech zero-PII floor, OpenWA container routing, stranger auto-assign, and config import/export', async () => {
+  const dir = tmpDir('wa-scrm-perms-');
+  const site = siteApi.create({ dir, siteId: 'master' });
+  const v2 = createCrmV2Api({ dir, site, enableBridge: false, pureV2: true });
+
+  await site.auth.createUser({ username: 'admin', name: 'Admin', role: 'admin', password: 'Password123!', mustChange: false });
+  await site.auth.createUser({ username: 'sup1', name: 'Sup', role: 'supervisor', password: 'Password123!', mustChange: false });
+  await site.auth.createUser({ username: 'mango', name: 'Mango', role: 'agent', site: 'mango', password: 'Password123!', mustChange: false });
+  await site.auth.createUser({ username: 'yang', name: 'Yang', role: 'agent', site: 'yang', password: 'Password123!', mustChange: false });
+  await site.auth.createUser({ username: 'techops', name: 'Tech', role: 'tech', password: 'Password123!', mustChange: false });
+
+  const adminToken = (await site.auth.signIn('admin', 'Password123!')).token;
+  const supToken = (await site.auth.signIn('sup1', 'Password123!')).token;
+  const mangoToken = (await site.auth.signIn('mango', 'Password123!')).token;
+  const yangToken = (await site.auth.signIn('yang', 'Password123!')).token;
+  const techToken = (await site.auth.signIn('techops', 'Password123!')).token;
+
+  v2.router.registerSlot({ slotId: 'mango', poolTag: 'default', lifecycleStage: 'active', connectionState: 'online', phoneE164: '+13032461035' });
+  v2.router.registerSlot({ slotId: 'yang', poolTag: 'default', lifecycleStage: 'active', connectionState: 'online', phoneE164: '+13032469999' });
+  v2.router.registerSlot({ slotId: 'shared1', poolTag: 'default', lifecycleStage: 'active', connectionState: 'online', phoneE164: '+13032468888' });
+
+  const server = http.createServer((req, res) => {
+    const pathname = new URL(req.url, 'http://localhost').pathname;
+    v2.handle(req, res, pathname);
+  });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  const url = `http://127.0.0.1:${server.address().port}`;
+  const COOKIE = siteApi.COOKIE;
+  const TECH_COOKIE = siteApi.TECH_COOKIE;
+
+  const call = async (method, p, token, body) => {
+    const res = await fetch(url + p, {
+      method,
+      headers: {
+        Cookie: `${COOKIE}=${token}; ${TECH_COOKIE}=${token}`,
+        ...(body !== undefined ? { 'Content-Type': 'application/json' } : {}),
+      },
+      body: body !== undefined ? JSON.stringify(body) : undefined,
+    });
+    return { status: res.status, body: await res.json().catch(() => ({})) };
+  };
+
+  try {
+    // 1) Initial seed: mango sees ONLY mango slot; yang sees ONLY yang slot; admin sees all 3
+    const pList = await call('GET', '/api/v2/permissions', adminToken);
+    assert.equal(pList.status, 200);
+    assert.equal((await call('GET', '/api/v2/permissions', mangoToken)).status, 403);
+    assert.equal((await call('GET', '/api/v2/permissions', techToken)).status, 403);
+    assert.equal((await call('PUT', '/api/v2/permissions/rule', supToken, { subject: 'user:mango', node: 'wa.slot.yang.*', effect: 'allow' })).status, 403, 'supervisor is read-only on permissions');
+
+    const mInit = await call('GET', '/api/v2/compat/data', mangoToken);
+    assert.deepEqual(mInit.body.data.accounts.map(a => a.id), ['mango']);
+
+    // 2) Grant mango `wa.slot.yang.*` + `-wa.slot.yang.cold` via flat text config -> 1 person multi-container hot reload!
+    const setSubj = await call('PUT', '/api/v2/permissions/subject', adminToken, {
+      subject: 'user:mango',
+      rules: '# mango personal slots\nwa.slot.mango.*\nwa.slot.yang.*\n-wa.slot.yang.cold\nerp.store.vialcove.view',
+    });
+    assert.equal(setSubj.status, 200);
+    assert.equal(setSubj.body.rules.length, 4);
+
+    const mAfter = await call('GET', '/api/v2/compat/data', mangoToken);
+    assert.deepEqual(mAfter.body.data.accounts.map(a => a.id).sort(), ['mango', 'yang'], 'mango immediately sees both mango and yang OpenWA containers');
+
+    // 3) Specificity & Explain debugger: exact deny `-wa.slot.yang.cold` beats wildcard `wa.slot.yang.*`!
+    const expSend = await call('POST', '/api/v2/permissions/explain', adminToken, { username: 'mango', node: 'wa.slot.yang.send' });
+    assert.equal(expSend.body.result.allowed, true);
+    assert.equal(expSend.body.result.matchedRule.node, 'wa.slot.yang.*');
+
+    const expCold = await call('POST', '/api/v2/permissions/explain', adminToken, { username: 'mango', node: 'wa.slot.yang.cold' });
+    assert.equal(expCold.body.result.allowed, false);
+    assert.equal(expCold.body.result.effect, 'deny');
+    assert.equal(expCold.body.result.matchedRule.node, 'wa.slot.yang.cold');
+
+    // 4) Immutable System Floor: even if someone grants techops `*`, tech is STILL denied crm/erp/mail/wa.send!
+    await call('PUT', '/api/v2/permissions/rule', adminToken, { subject: 'user:techops', node: '*', effect: 'allow' });
+    const expTech = await call('POST', '/api/v2/permissions/explain', adminToken, { username: 'techops', node: 'crm.customer.all.view' });
+    assert.equal(expTech.body.result.allowed, false);
+    assert.equal(expTech.body.result.source, 'system_floor');
+
+    // 5) Permission-driven stranger inbound routing:
+    //   a) Single inbound holder (`mango` only on `wa.slot.mango.inbound`) -> auto-assigned straight to mango!
+    const inSolo = v2.router.ingestInboundWhatsApp({
+      slotId: 'mango',
+      phone: '+14155550101',
+      jid: '14155550101@c.us',
+      senderName: 'Solo Lead',
+      externalMsgId: 'wamid_solo_1',
+      bodyText: 'Hi mango!',
+    });
+    assert.equal(inSolo.customer.ownerUserId, 'mango', 'stranger on single-holder slot must auto-assign to mango');
+    assert.equal(inSolo.customer.poolStatus, 'assigned');
+
+    //   b) Multi-holder shared container (both `mango` & `yang` hold `wa.slot.yang.inbound`) -> public_pool + notify both!
+    const inShared = v2.router.ingestInboundWhatsApp({
+      slotId: 'yang',
+      phone: '+14155550202',
+      jid: '14155550202@c.us',
+      senderName: 'Shared Lead',
+      externalMsgId: 'wamid_shared_1',
+      bodyText: 'Hi shared slot!',
+    });
+    assert.equal(inShared.customer.ownerUserId, null, 'stranger on multi-holder shared slot must route to public_pool');
+    assert.equal(inShared.customer.poolStatus, 'public_pool');
+
+    // 6) Explicit send deny (`-wa.slot.mango.send`) blocks POST /api/v2/compat/wa/send with 403
+    await call('PUT', '/api/v2/permissions/rule', adminToken, { subject: 'user:mango', node: 'wa.slot.mango.send', effect: 'deny' });
+    const blockedSend = await call('POST', '/api/v2/compat/wa/send', mangoToken, {
+      account: 'mango',
+      to: '14155550101@c.us',
+      text: 'Should be blocked by -wa.slot.mango.send',
+    });
+    assert.equal(blockedSend.status, 403);
+
+    // 7) Config-as-code Export & Atomic Import (bad node rejects 400 with full rollback!)
+    const exported = await call('GET', '/api/v2/permissions/export', adminToken);
+    assert.equal(exported.status, 200);
+    assert.ok(Array.isArray(exported.body.subjects['user:mango']));
+
+    const badImp = await call('POST', '/api/v2/permissions/import', adminToken, {
+      mode: 'merge',
+      config: { subjects: { 'user:yang': ['wa.slot.yang.*', 'INVALID..NODE!!'] } },
+    });
+    assert.equal(badImp.status, 400);
+
+    const goodImp = await call('POST', '/api/v2/permissions/import', adminToken, {
+      mode: 'merge',
+      config: { subjects: { 'user:mango': ['wa.slot.mango.*'] } },
+    });
+    assert.equal(goodImp.status, 200);
+    const mFinal = await call('GET', '/api/v2/compat/data', mangoToken);
+    assert.deepEqual(mFinal.body.data.accounts.map(a => a.id), ['mango'], 'revoking wa.slot.yang.* hides yang immediately');
+  } finally {
+    await new Promise(r => server.close(r));
+    v2.close();
+    site.close();
+    cleanup(dir);
+  }
+});

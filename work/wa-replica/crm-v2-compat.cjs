@@ -65,6 +65,7 @@ function createV2Compat({
   router,
   bridge,
   site,
+  perms = null,
   pushEvent,
   readJsonBody,
   readRawBuffer,
@@ -176,12 +177,19 @@ function createV2Compat({
     for (const wake of [...waWaiters]) wake();
   }
 
-  // Helper: pick default slot ID for unlinked customers (prefer agent's own slot when present, else active online pool slot)
-  function defaultActiveSlotId(slots, preferredUid = '') {
-    if (preferredUid) {
-      const ownOnline = slots.find(s => s.slotId === preferredUid && s.connectionState === 'online');
+  // Helper: pick default slot ID for unlinked customers (prefer user's permission-authorized online slot, else own slot, else active pool slot)
+  function defaultActiveSlotId(slots, user = null) {
+    const uid = typeof user === 'string' ? user : (user?.username || '');
+    if (perms && user && typeof user === 'object') {
+      const authOnline = slots.find(s => s.connectionState === 'online' && perms.can(user, `wa.slot.${s.slotId}.send`));
+      if (authOnline) return authOnline.slotId;
+      const authView = slots.find(s => s.lifecycleStage !== 'dead' && perms.can(user, `wa.slot.${s.slotId}.view`));
+      if (authView) return authView.slotId;
+    }
+    if (uid) {
+      const ownOnline = slots.find(s => s.slotId === uid && s.connectionState === 'online');
       if (ownOnline) return ownOnline.slotId;
-      const ownSlot = slots.find(s => s.slotId === preferredUid && s.lifecycleStage !== 'dead');
+      const ownSlot = slots.find(s => s.slotId === uid && s.lifecycleStage !== 'dead');
       if (ownSlot) return ownSlot.slotId;
     }
     const activeOnline = slots.find(s => s.lifecycleStage === 'active' && s.connectionState === 'online');
@@ -191,17 +199,26 @@ function createV2Compat({
     return slots.find(s => s.lifecycleStage !== 'dead')?.slotId || slots[0]?.slotId || 'default';
   }
 
-  // Helper: scope visible WA slots for an agent (only own slot + slots actively routed by their ACL-visible customers)
-  // Managers see the full company pool. Prevents agents like mango from seeing colleagues' or unlinked offline slots.
+  // Helper: scope visible WA slots strictly via dot-namespace permission nodes (`wa.slot.<slotId>.view`)
+  // plus actively routed customer slots (unless explicitly denied by `-wa.slot.<slotId>.view`).
   function scopeSlotsForUser(user, allSlots, usedSlotIds = null) {
     const isMgr = user.role === 'admin' || user.role === 'supervisor';
-    if (isMgr) return allSlots;
+    if (isMgr) {
+      if (!perms) return allSlots;
+      return allSlots.filter(s => perms.can(user, `wa.slot.${s.slotId}.view`));
+    }
     const uid = user.username;
     const allowed = new Set();
-    if (allSlots.some(s => s.slotId === uid)) allowed.add(uid);
-    if (usedSlotIds) {
-      for (const sid of usedSlotIds) if (sid) allowed.add(sid);
-    } else {
+    if (perms) {
+      for (const s of allSlots) {
+        if (perms.can(user, `wa.slot.${s.slotId}.view`)) allowed.add(s.slotId);
+      }
+    } else if (allSlots.some(s => s.slotId === uid)) {
+      allowed.add(uid);
+    }
+
+    const routedIds = usedSlotIds || (() => {
+      const set = new Set();
       const rows = store.db.prepare(`
         SELECT DISTINCT (
           SELECT r.slot_id FROM customer_wa_routes r
@@ -213,13 +230,30 @@ function createV2Compat({
         WHERE c.owner_user_id = ?
            OR EXISTS (SELECT 1 FROM customer_permissions cp WHERE cp.cuid = c.cuid AND cp.user_id = ? AND cp.can_view = 1)
       `).all(uid, uid, uid);
-      for (const r of rows) if (r.slot_id) allowed.add(r.slot_id);
+      for (const r of rows) if (r.slot_id) set.add(r.slot_id);
+      return set;
+    })();
+    for (const sid of routedIds) {
+      if (!sid) continue;
+      if (perms && perms.hasExplicitDeny(user, `wa.slot.${sid}.view`)) continue;
+      allowed.add(sid);
     }
     if (allowed.size === 0) {
-      const fb = defaultActiveSlotId(allSlots, uid);
-      if (fb) allowed.add(fb);
+      const fb = defaultActiveSlotId(allSlots, user);
+      if (fb && !(perms && perms.hasExplicitDeny(user, `wa.slot.${fb}.view`))) allowed.add(fb);
     }
     return allSlots.filter(s => allowed.has(s.slotId));
+  }
+
+  function assertSlotSendAllowed(user, cuid, requestedSlotId) {
+    if (!perms || !requestedSlotId) return;
+    const sid = cleanStr(requestedSlotId, 40).toLowerCase();
+    if (!sid) return;
+    if (perms.hasExplicitDeny(user, `wa.slot.${sid}.send`)) throw problem('forbidden');
+    const hasSticky = Boolean(cuid && router.getActiveRoutes(cuid).some(r => r.slotId === sid));
+    if (!hasSticky && !perms.can(user, `wa.slot.${sid}.send`)) {
+      throw problem('forbidden');
+    }
   }
 
   // Helper: project unified crm.db into exact V1 WA Desk SCRM document shape for `user`
@@ -227,7 +261,7 @@ function createV2Compat({
     const isMgr = user.role === 'admin' || user.role === 'supervisor';
     const uid = user.username;
     const allSlots = router.listSlots({ includeDead: false });
-    const fallbackSlot = defaultActiveSlotId(allSlots, isMgr ? '' : uid);
+    const fallbackSlot = defaultActiveSlotId(allSlots, isMgr ? null : user);
 
     // 1) Visible customers (strictly ACL-filtered for agents; all assigned+visible for managers)
     const custRows = isMgr
@@ -833,6 +867,7 @@ function createV2Compat({
         cuid = store.upsertCustomer({ name: p, phone: p, ownerUserId: user.username, actorUserId: user.username }).cuid;
       }
       if (!router.canUserAccessCustomer(user, cuid, 'message')) throw problem('forbidden');
+      assertSlotSendAllowed(user, cuid, account);
 
       try {
         const out = await bridge.sendWhatsAppMessage({
@@ -876,6 +911,7 @@ function createV2Compat({
         cuid = store.upsertCustomer({ name: p, phone: p, ownerUserId: user.username, actorUserId: user.username }).cuid;
       }
       if (!router.canUserAccessCustomer(user, cuid, 'message')) throw problem('forbidden');
+      assertSlotSendAllowed(user, cuid, account);
 
       try {
         const out = await bridge.sendWhatsAppFile({
@@ -972,9 +1008,10 @@ function createV2Compat({
       const body = await readJsonBody(req);
       const numDigits = digitsOnly(body.number || '');
       if (numDigits.length < 7 || numDigits.length > 15) throw problem('invalid-request');
-      // Pick healthiest active online slot (NEVER a warming/lijun slot!)
+      // Pick healthiest active online slot (prefer user's authorized slot; NEVER a warming/lijun slot!)
       const slots = router.listSlots({ includeDead: false });
-      const activeSlot = slots.find(s => s.slotId === body.account && s.lifecycleStage === 'active' && s.connectionState === 'online')
+      const activeSlot = slots.find(s => s.slotId === body.account && s.lifecycleStage === 'active' && s.connectionState === 'online' && (!perms || !perms.hasExplicitDeny(user, `wa.slot.${s.slotId}.view`)))
+        || (perms && slots.find(s => s.lifecycleStage === 'active' && s.connectionState === 'online' && perms.can(user, `wa.slot.${s.slotId}.view`)))
         || slots.find(s => s.lifecycleStage === 'active' && s.connectionState === 'online');
       if (!activeSlot) return sendJson(res, 409, { error: 'not-connected' });
       const ans = await proxySlotAction(activeSlot.slotId, '', 'GET', `/contacts/check/${numDigits}`);

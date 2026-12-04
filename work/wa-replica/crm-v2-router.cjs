@@ -33,7 +33,7 @@ function dayBucket(ms) {
   return new Date(ms).toISOString().slice(0, 10); // YYYY-MM-DD
 }
 
-function createCrmRouter(store) {
+function createCrmRouter(store, { perms = null, listUsers = null } = {}) {
   const { db, now, isoNow, transaction } = store;
 
   function getSlot(slotId) {
@@ -564,14 +564,24 @@ function createCrmRouter(store) {
       }
 
       let createdCustomer = false;
+      let sharedInboundAgents = [];
       if (!cuid) {
+        // Permission-node driven stranger inbound routing:
+        // If exactly 1 enabled agent holds `wa.slot.<slotId>.inbound`, auto-assign straight to their /inbox;
+        // if 0 or >=2 agents hold it (shared pool number), route to public_pool and notify holders + supervisors!
+        const inboundAgents = perms && typeof listUsers === 'function'
+          ? perms.resolveSlotInboundAgents(sid, listUsers())
+          : [];
+        const autoOwner = inboundAgents.length === 1 ? inboundAgents[0] : null;
+        if (inboundAgents.length >= 2) sharedInboundAgents = inboundAgents;
         const up = store.upsertCustomer({
           name: cleanStr(senderName || normPhone || normLid || 'WhatsApp 客户', 120),
           phone: normPhone,
           waLid: normLid,
           waStatus: 'registered',
-          poolStatus: 'public_pool',
-          poolReason: `wa_inbound:${sid}`,
+          ownerUserId: autoOwner,
+          poolStatus: autoOwner ? 'assigned' : 'public_pool',
+          poolReason: autoOwner ? '' : `wa_inbound:${sid}`,
           source: `wa:${sid}`,
           lastActivityAt: sentAt || isoNow(),
         });
@@ -652,6 +662,17 @@ function createCrmRouter(store) {
             cuid,
             kind: 'gap_window_inbound',
             title: `原归属客户 ${customer.name || customer.primaryPhone || cuid} 在公海收到新消息`,
+            body: `${noteText}：${cleanStr(bodyText, 120)}`,
+            payload: { cuid, slotId: sid },
+          });
+        }
+        for (const holderUid of sharedInboundAgents) {
+          if (holderUid === customer.previousOwnerUserId) continue;
+          store.addNotification({
+            userId: holderUid,
+            cuid,
+            kind: 'gap_window_inbound',
+            title: `共享通道新客 ${customer.name || customer.primaryPhone || cuid} 待认领`,
             body: `${noteText}：${cleanStr(bodyText, 120)}`,
             payload: { cuid, slotId: sid },
           });
@@ -775,23 +796,43 @@ function createCrmRouter(store) {
 
   function canUserAccessCustomer(user, cuid, action = 'view') {
     if (!user || user.role === 'tech') return false;
-    if (user.role === 'admin' || user.role === 'supervisor') {
-      // Supervisors/admins have full read visibility and assignment authority, never impersonate messaging
-      if (action === 'message') return false;
-      return true;
-    }
     const c = store.getCustomer(cuid);
     if (!c) return false;
+    const act = cleanStr(action || 'view', 24).toLowerCase();
+
+    if (perms) {
+      if (c.ownerUserId === user.username) {
+        return perms.can(user, `crm.customer.own.${act}`);
+      }
+      const perm = store.getPermission(cuid, user.username);
+      if (perm) {
+        const flagOk = (act === 'view' && perm.canView)
+          || (act === 'message' && perm.canMessage)
+          || (act === 'followup' && perm.canFollowup)
+          || (act === 'edit' && perm.canEdit);
+        if (flagOk && perms.can(user, `crm.customer.collab.${act}`)) return true;
+      }
+      if (!c.ownerUserId && (act === 'view' || act === 'claim')) {
+        if (perms.can(user, `crm.customer.pool.${act}`)) return true;
+      }
+      return perms.can(user, `crm.customer.all.${act}`);
+    }
+
+    if (user.role === 'admin' || user.role === 'supervisor') {
+      // Supervisors/admins have full read visibility and assignment authority, never impersonate messaging
+      if (act === 'message') return false;
+      return true;
+    }
     if (c.ownerUserId === user.username) return true;
     const perm = store.getPermission(cuid, user.username);
     if (perm) {
-      if (action === 'view') return perm.canView;
-      if (action === 'message') return perm.canMessage;
-      if (action === 'followup') return perm.canFollowup;
-      if (action === 'edit') return perm.canEdit;
+      if (act === 'view') return perm.canView;
+      if (act === 'message') return perm.canMessage;
+      if (act === 'followup') return perm.canFollowup;
+      if (act === 'edit') return perm.canEdit;
     }
     // Agents can view & claim unassigned customers in public/rescue pool
-    if (!c.ownerUserId && (action === 'view' || action === 'claim')) return true;
+    if (!c.ownerUserId && (act === 'view' || act === 'claim')) return true;
     return false;
   }
 

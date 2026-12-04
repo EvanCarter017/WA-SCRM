@@ -8,6 +8,7 @@
 const crypto = require('node:crypto');
 const path = require('node:path');
 const { openCrmStore, cleanStr, safeJsonParse, normalizePhone, normalizeEmail } = require('./crm-v2-store.cjs');
+const { createPermissionEngine } = require('./crm-v2-perms.cjs');
 const { createCrmRouter } = require('./crm-v2-router.cjs');
 const { createCrmBridge, MEDIA_FILE } = require('./crm-v2-bridge.cjs');
 const { createV2Compat } = require('./crm-v2-compat.cjs');
@@ -30,6 +31,8 @@ const ERROR_STATUS = {
   'invalid-stage': 400,
   'invalid-connection-state': 400,
   'invalid-identity-kind': 400,
+  'invalid-permission-subject': 400,
+  'invalid-permission-node': 400,
   'use-retire-endpoint': 400,
   'confirm-required': 400,
   'not-signed-in': 401,
@@ -158,7 +161,15 @@ function createCrmV2Api({
 }) {
   const dbPath = path.join(dir, 'crm.db');
   const store = openCrmStore(dbPath, { now });
-  const router = createCrmRouter(store);
+  const perms = createPermissionEngine(store);
+  const safeListUsers = () => {
+    try { return site?.auth?.listUsers ? site.auth.listUsers() : []; } catch { return []; }
+  };
+  const router = createCrmRouter(store, { perms, listUsers: safeListUsers });
+  const syncPermissionSeeds = () => {
+    try { perms.ensureSeeded({ users: safeListUsers(), slots: router.listSlots({ includeDead: false }) }); } catch {}
+  };
+  syncPermissionSeeds();
 
   // Real-time event ring buffer & long-poll waiters (sub-100ms push on direct webhooks, sends, followups, pool changes).
   let eventSeq = 0;
@@ -188,6 +199,7 @@ function createCrmV2Api({
     router,
     bridge,
     site,
+    perms,
     pushEvent,
     readJsonBody,
     readRawBuffer,
@@ -692,6 +704,7 @@ function createCrmV2Api({
       const sub = pathname.slice('/api/v2'.length);
 
       if (sub.startsWith('/compat/')) {
+        if (sub === '/compat/data' || sub === '/compat/wa/status') syncPermissionSeeds();
         const handled = await compat.handle(req, res, sub, url);
         if (handled !== false) return;
       }
@@ -759,6 +772,7 @@ function createCrmV2Api({
       // ---- Canary Feature Flags & Workspace Defs (Layer 2 + repName parity) ----
       if (req.method === 'GET' && sub === '/me/flags') {
         const user = requireBusiness(req);
+        syncPermissionSeeds();
         const flag = store.getCanaryFlag(user.username);
         const isMgr = user.role === 'admin' || user.role === 'supervisor';
         return sendJson(res, 200, {
@@ -1252,8 +1266,111 @@ function createCrmV2Api({
         const mgr = requireManager(req);
         if (mgr.role !== 'admin') throw Object.assign(new Error('forbidden'), { code: 'forbidden' });
         const report = migrateV1ToV2({ sourceDir: dir, targetDbPath: dbPath, dryRun: false, now });
+        syncPermissionSeeds();
         pushEvent({ kind: 'migration.sync' });
         return sendJson(res, 200, { ok: true, report });
+      }
+
+      // ---- Flat Dot-Namespace Hierarchical Permission Engine (/api/v2/permissions/*) ----
+      if (sub === '/permissions' && req.method === 'GET') {
+        requireManager(req);
+        syncPermissionSeeds();
+        const subjectFilter = url.searchParams.get('subject') || '';
+        const users = safeListUsers().map(u => ({ username: u.username, name: u.name, role: u.role, disabled: Boolean(u.disabled) }));
+        const slots = router.listSlots({ includeDead: true }).map(s => ({
+          slotId: s.slotId,
+          displayName: s.displayName,
+          phoneE164: s.phoneE164,
+          lifecycleStage: s.lifecycleStage,
+          connectionState: s.connectionState,
+          inboundAgents: perms.resolveSlotInboundAgents(s.slotId, users),
+        }));
+        const rules = perms.listRules(subjectFilter ? { subject: subjectFilter } : {});
+        return sendJson(res, 200, {
+          ok: true,
+          rules,
+          exported: perms.exportConfig(),
+          catalog: perms.NODE_CATALOG,
+          users,
+          slots,
+        });
+      }
+
+      if (sub === '/permissions/rule' && req.method === 'PUT') {
+        const actor = requireManager(req);
+        if (actor.role !== 'admin') throw Object.assign(new Error('forbidden'), { code: 'forbidden' });
+        const body = await readJsonBody(req);
+        const saved = perms.setRule({
+          subject: body.subject,
+          node: body.node,
+          effect: body.effect,
+          note: body.note || '',
+          actorUserId: actor.username,
+        });
+        pushEvent({ kind: 'permissions.updated', subject: saved.subject });
+        return sendJson(res, 200, { ok: true, rule: saved });
+      }
+
+      if (sub === '/permissions/rule' && req.method === 'DELETE') {
+        const actor = requireManager(req);
+        if (actor.role !== 'admin') throw Object.assign(new Error('forbidden'), { code: 'forbidden' });
+        const body = await readJsonBody(req);
+        const removed = perms.deleteRule({
+          subject: body.subject,
+          node: body.node,
+          actorUserId: actor.username,
+        });
+        pushEvent({ kind: 'permissions.updated', subject: removed.subject });
+        return sendJson(res, 200, { ok: true, ...removed });
+      }
+
+      if (sub === '/permissions/subject' && req.method === 'PUT') {
+        const actor = requireManager(req);
+        if (actor.role !== 'admin') throw Object.assign(new Error('forbidden'), { code: 'forbidden' });
+        const body = await readJsonBody(req);
+        const list = perms.replaceSubjectRules({
+          subject: body.subject,
+          rules: body.rules,
+          actorUserId: actor.username,
+        });
+        pushEvent({ kind: 'permissions.updated', subject: body.subject });
+        return sendJson(res, 200, { ok: true, rules: list });
+      }
+
+      if (sub === '/permissions/export' && req.method === 'GET') {
+        const actor = requireManager(req);
+        if (actor.role !== 'admin') throw Object.assign(new Error('forbidden'), { code: 'forbidden' });
+        syncPermissionSeeds();
+        return sendJson(res, 200, perms.exportConfig());
+      }
+
+      if (sub === '/permissions/import' && req.method === 'POST') {
+        const actor = requireManager(req);
+        if (actor.role !== 'admin') throw Object.assign(new Error('forbidden'), { code: 'forbidden' });
+        const body = await readJsonBody(req);
+        const mode = body.mode === 'merge' ? 'merge' : 'replace';
+        const config = body.config && typeof body.config === 'object' ? body.config : body;
+        const exported = perms.importConfig(config, { mode, actorUserId: actor.username });
+        pushEvent({ kind: 'permissions.updated', mode });
+        return sendJson(res, 200, { ok: true, exported });
+      }
+
+      if (sub === '/permissions/explain' && req.method === 'POST') {
+        requireManager(req);
+        syncPermissionSeeds();
+        const body = await readJsonBody(req);
+        const targetNode = cleanStr(body.node || '', 160);
+        if (!targetNode) throw Object.assign(new Error('invalid-permission-node'), { code: 'invalid-permission-node' });
+        const users = safeListUsers();
+        let targetUser = null;
+        if (body.username) {
+          targetUser = users.find(u => u.username === body.username) || { username: cleanStr(body.username, 64), role: cleanStr(body.role || 'agent', 24) };
+        } else if (body.role) {
+          targetUser = { username: '', role: cleanStr(body.role, 24) };
+        } else {
+          throw Object.assign(new Error('invalid-request'), { code: 'invalid-request' });
+        }
+        return sendJson(res, 200, { ok: true, user: { username: targetUser.username, role: targetUser.role }, result: perms.explain(targetUser, targetNode) });
       }
 
       return sendJson(res, 404, { error: 'not-found' });
@@ -1291,6 +1408,7 @@ function createCrmV2Api({
     handleSiteCompat,
     pureV2,
     store,
+    perms,
     router,
     bridge,
     pushEvent,
