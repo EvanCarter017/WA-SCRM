@@ -237,6 +237,7 @@
   function openwaAvatar(c) {
     const digits = fidPhoneDigits(c.phone || '');
     if (!c.account || !account(c.account)?.linked || (!c.waChat && digits.length < 7)) return '';
+    if (account(c.account)?.state !== 'online') return '';
     return `<img class="openwa-avatar" src="/api/wa/avatar?account=${encodeURIComponent(c.account)}&amp;chat=${encodeURIComponent(c.waChat || digits + '@c.us')}" alt="" loading="lazy">`;
   }
   function openwaSelfAvatar(c, classes = 'small') {
@@ -4107,8 +4108,8 @@
     if (typeof addActivity === 'function') addActivity(keep.id, `账号换号迁移并合并：旧号「${fromAcc.name}」→ 新号「${toAcc.name}」`);
   }
 
-  async function openwaExecuteMigrate({ fromAcc, toAcc, selectedCustomers, insertDivider, unlinkOld }) {
-    if (!fromAcc || !toAcc || fromAcc.id === toAcc.id || !selectedCustomers.length) return;
+  async function openwaExecuteMigrate({ fromAcc, toAcc, selectedCustomers, insertDivider, unlinkOld, onProgress }) {
+    if (!fromAcc || !toAcc || fromAcc.id === toAcc.id || !selectedCustomers.length) return { ok: false, movedCount: 0 };
     const now = Date.now();
     const targetByPhone = new Map();
     for (const x of data.customers) {
@@ -4172,16 +4173,29 @@
       if (typeof addActivity === 'function') addActivity(c.id, `账号换号迁移：旧号「${fromAcc.name}」→ 新号「${toAcc.name}」`);
       movedCount += 1;
     }
+    if (typeof onProgress === 'function') onProgress('正在写入服务器…');
+    persist();
+    if (typeof window.WA_SITE?.flushNow === 'function') {
+      const saved = await window.WA_SITE.flushNow(({ round }) => {
+        if (typeof onProgress === 'function') onProgress(`正在保存至服务器（第 ${round} 批）…`);
+      });
+      if (!saved?.ok) {
+        toast(saved?.blocked ? '迁移数据保存被服务器拒绝，请联系管理员。' : '迁移数据尚未完成服务器保存，请稍候待重试完成，切勿立即刷新页面。');
+        return { ok: false, movedCount };
+      }
+    }
     const remainingOnOld = data.customers.filter(x => x.account === fromAcc.id).length;
     let unlinked = false;
     if (unlinkOld && remainingOnOld === 0 && fromAcc.linked) {
+      if (typeof onProgress === 'function') onProgress('正在解除旧号绑定…');
       const res = await openwaCall('POST', 'unlink', { account: fromAcc.id });
       if (res.status === 200 || res.status === 404) {
         Object.assign(fromAcc, { state: 'pending', linked: false, linkState: '', lastSync: '已迁出并解绑' });
         unlinked = true;
+        persist();
+        if (typeof window.WA_SITE?.flushNow === 'function') await window.WA_SITE.flushNow();
       }
     }
-    persist();
     close();
     if (movedCount > 0) openwaOpenChat(toAcc.id);
     else render();
@@ -4190,6 +4204,7 @@
     if (insertDivider) parts.push('已插入历史划分线');
     if (unlinked) parts.push('旧号已解绑');
     toast(parts.join('，') + '。');
+    return { ok: true, movedCount, mergedCount, unlinked };
   }
 
   function openwaOpenMigrateModal(fromAccountId) {
@@ -4238,7 +4253,7 @@
       const searchKey = `${c.name || ''} ${c.phone || ''} ${gNames.map(g => g.name).join(' ')}`.toLowerCase();
       return `<label class="wa-mig-row" data-mig-search="${esc(searchKey)}" data-cid="${esc(c.id)}">
         <input type="checkbox" class="wa-list-check wa-mig-check" value="${esc(c.id)}" checked>
-        ${avatar(c, 'small')}
+        <span class="avatar ${esc(c.color || 'jade')} small">${esc(c.initials || c.initial || initial(c.name))}</span>
         <span class="wa-mig-info">
           <strong>${esc(c.name)}${gNames.slice(0, 2).map(g => `<span class="wa-card-group is-${esc(g.color || 'crimson')}">${esc(g.name)}</span>`).join('')}</strong>
           <small>${hasPhone ? esc(c.phone) : '<em class="wa-mig-nophone">无手机号 · 仅迁历史档案</em>'} · ${msgCount} 条记录</small>
@@ -4380,15 +4395,33 @@
       const toAcc = openwaVisibleAccount(targetSel.value);
       const pickedIds = new Set(getChecks().filter(b => b.checked).map(b => b.value));
       const selectedCustomers = fromCustomers.filter(c => pickedIds.has(c.id));
-      if (!toAcc || !selectedCustomers.length) return;
-      if (submitBtn) { submitBtn.disabled = true; const sp = submitBtn.querySelector('.wa-mig-submit-label'); if (sp) sp.textContent = '迁移中…'; }
-      await openwaExecuteMigrate({
-        fromAcc,
-        toAcc,
-        selectedCustomers,
-        insertDivider: Boolean($('#wa-mig-divider')?.checked),
-        unlinkOld: Boolean(unlinkBox?.checked && !unlinkBox.disabled),
-      });
+      if (!toAcc || !selectedCustomers.length) {
+        toast('请先勾选至少 1 位待迁移客户。');
+        return;
+      }
+      const sp = submitBtn?.querySelector('.wa-mig-submit-label');
+      const setLabel = txt => { if (sp) sp.textContent = txt; };
+      if (submitBtn) submitBtn.disabled = true;
+      setLabel('正在准备迁移…');
+      try {
+        const res = await openwaExecuteMigrate({
+          fromAcc,
+          toAcc,
+          selectedCustomers,
+          insertDivider: Boolean($('#wa-mig-divider')?.checked),
+          unlinkOld: Boolean(unlinkBox?.checked && !unlinkBox.disabled),
+          onProgress: setLabel,
+        });
+        if (!res?.ok && submitBtn) {
+          submitBtn.disabled = false;
+          setLabel('重试保存迁移');
+        }
+      } catch (err) {
+        console.error('openwa migrate failed', err);
+        if (submitBtn) submitBtn.disabled = false;
+        setLabel('重试迁移');
+        toast('迁移过程出现异常，请稍后重试。');
+      }
     });
     updateSummary();
   }

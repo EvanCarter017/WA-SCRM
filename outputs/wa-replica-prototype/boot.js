@@ -781,6 +781,30 @@
       const check = () => (stopped || blocked || (!timer && !saving && !pending && !retryBatch) ? resolve() : setTimeout(check, 50));
       check();
     });
+    // Flushes all queued multi-chunk saves immediately and waits until every chunk is confirmed by the server.
+    async function flushNow(onProgress) {
+      if (stopped) return { ok: false, stopped: true, blocked, failures };
+      const startedFailures = failures;
+      let rounds = 0;
+      while (!stopped && !blocked && (saving || pending || retryBatch || timer) && rounds < 120) {
+        if (saving) {
+          await new Promise(resolve => setTimeout(resolve, 60));
+          continue;
+        }
+        rounds += 1;
+        if (typeof onProgress === 'function') {
+          try { onProgress({ round: rounds }); } catch {}
+        }
+        await flush();
+        if (failures > startedFailures) break;
+      }
+      return {
+        ok: !stopped && !blocked && failures <= startedFailures && !saving && !pending && !retryBatch,
+        blocked,
+        stopped,
+        failures,
+      };
+    }
     async function signOut() {
       await flush().catch(() => {});
       await Promise.race([idle(), new Promise(resolve => setTimeout(resolve, 3000))]);
@@ -835,7 +859,7 @@
     remoteSyncTimer = setInterval(() => {
       if (!stopped && !document.hidden && !saving && !pulling) pullRemoteChanges();
     }, REMOTE_SYNC_MS);
-    window.WA_SITE = { user, site, data, save, idle, signOut, halt: stop, halted: () => stopped, purge };
+    window.WA_SITE = { user, site, data, save, idle, flushNow, signOut, halt: stop, halted: () => stopped, purge };
     window.WA_SITE.shared = shared;
     window.WA_SITE.refreshShared = refreshShared;
     window.WA_SITE.syncNow = () => pullRemoteChanges();
