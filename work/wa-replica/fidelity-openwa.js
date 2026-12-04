@@ -3281,13 +3281,13 @@
     data.messages[c.id] = [];
     return c;
   }
-  function openwaIsGroup(c) {
-    return Boolean(c && (c.isGroup || /@g\.us$/.test(String(c.waChat || ''))));
-  }
 
   function openwaChatFromMessageId(messageId) {
     const m = /^(?:true|false)_([0-9]{5,20}@(?:c\.us|lid)|[0-9]{5,24}(?:-[0-9]{6,15})?@g\.us)_/.exec(String(messageId || ''));
     return m ? m[1] : '';
+  }
+  function openwaIsGroup(c) {
+    return Boolean(c && (c.isGroup || /@g\.us$/.test(String(c.waChat || ''))));
   }
   // A customer without waChat, or holding only a phone-derived @c.us (e.g. from /api/wa/check-number), can still
   // resolve to WhatsApp's real privacy @lid when messages flow. Group chats (@g.us) are already canonical.
