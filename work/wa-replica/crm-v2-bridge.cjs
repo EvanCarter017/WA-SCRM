@@ -284,6 +284,18 @@ function createCrmBridge({
     let mirrored = 0;
     for (const sess of readySessions) {
       try {
+        // If OpenWA already has an active direct V2 Master webhook registered, mark active & never HTTP-poll!
+        const whRes = await fetchImpl(`${env.baseUrl}/api/sessions/${encodeURIComponent(sess.id)}/webhooks`, {
+          headers: { 'X-API-Key': env.apiKey },
+          signal: AbortSignal.timeout(5000),
+        }).catch(() => null);
+        if (whRes && whRes.status === 200) {
+          const hooks = await whRes.json().catch(() => []);
+          if (Array.isArray(hooks) && hooks.some(h => h?.active !== false && String(h?.url || '').includes('wa-scrm-master:8080/api/v2/wa/hook/'))) {
+            directWebhookSlots.add(slotId);
+            return { slotId, skipped: 'direct-webhook-registered' };
+          }
+        }
         const chatsRes = await fetchImpl(`${env.baseUrl}/api/sessions/${encodeURIComponent(sess.id)}/chats?limit=15`, {
           headers: { 'X-API-Key': env.apiKey },
           signal: AbortSignal.timeout(8000),
@@ -294,6 +306,8 @@ function createCrmBridge({
         for (const ch of Array.isArray(chats) ? chats.slice(0, 12) : []) {
           const cid = cleanStr(ch?.id || ch?.chatId || '', 120).toLowerCase();
           if (!cid || ch?.isGroup || cid.endsWith('@g.us') || cid.endsWith('@newsletter') || cid === 'status@broadcast') continue;
+          // Skip unresolved @lid chats without phone/alias so HTTP fallback never creates phoneless duplicate pool ghosts
+          if (cid.endsWith('@lid') && !ch?.phone && !store.findCuidByJidAlias(slotId, cid)) continue;
           const hRes = await fetchImpl(`${env.baseUrl}/api/sessions/${encodeURIComponent(sess.id)}/messages/${encodeURIComponent(cid)}/history?limit=6`, {
             headers: { 'X-API-Key': env.apiKey },
             signal: AbortSignal.timeout(8000),
