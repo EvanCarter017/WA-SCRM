@@ -3428,6 +3428,15 @@ svg.tech-viz-ring { width:var(--fid-px-72); height:var(--fid-px-72); min-width:v
   line-height:1;
   vertical-align:middle;
 }
+.wa-chip-unread-dot {
+  display:inline-block;
+  width:var(--fid-px-7);
+  height:var(--fid-px-7);
+  border-radius:50%;
+  background:#ef4444;
+  margin-left:var(--fid-px-1);
+  flex-shrink:0;
+}
 .chat-name-row .wa-group-badge { height:var(--fid-px-20); padding:0 var(--fid-px-7); font-size:var(--fid-px-11); }
 .wa-msg-sender {
   display:flex;

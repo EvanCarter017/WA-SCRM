@@ -98,9 +98,9 @@
   }
 
   function renderDashboard() {
-    const allChats = myCustomers(), customers = allChats.filter(c => !openwaIsGroup(c)), accounts = myAccounts(), now = new Date();
+    const customers = myCustomers().filter(c => !openwaIsGroup(c)), accounts = myAccounts(), now = new Date();
     const customerIndex = new Map(customers.map(c=>[c.id,c]));
-    const unread = allChats.filter(c=>c.unread>0);
+    const unread = customers.filter(c=>c.unread>0);
     const tasks = pendingTasks().filter(t=>customerIndex.has(t.customer)).map(task=>({
       task, customer:customerIndex.get(task.customer),
       period:beforeToday(task.due)?'overdue':sameDay(task.due,now)?'today':'later',

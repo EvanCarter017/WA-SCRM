@@ -2987,6 +2987,15 @@ svg.tech-viz-ring { width:72px; height:72px; min-width:72px; min-height:72px; fl
   line-height:1;
   vertical-align:middle;
 }
+.wa-chip-unread-dot {
+  display:inline-block;
+  width:7px;
+  height:7px;
+  border-radius:50%;
+  background:#ef4444;
+  margin-left:1px;
+  flex-shrink:0;
+}
 .chat-name-row .wa-group-badge { height:20px; padding:0 7px; font-size:11px; }
 .wa-msg-sender {
   display:flex;

@@ -1225,10 +1225,14 @@
   }
   const matches = c => {
     const f = state.open.filter || 'all';
-    if (f === 'reply' && !masterAwaiting(c, state.open.data)) return false;
-    if (f === 'followup' && !masterNeedsFollowup(c, state.open.data)) return false;
-    if (f === 'groups' && !masterIsGroup(c)) return false;
-    if (f === 'migrated' && !c.migratedFrom) return false;
+    if (f === 'groups') {
+      if (!masterIsGroup(c)) return false;
+    } else {
+      if (masterIsGroup(c)) return false;
+      if (f === 'reply' && !masterAwaiting(c, state.open.data)) return false;
+      if (f === 'followup' && !masterNeedsFollowup(c, state.open.data)) return false;
+      if (f === 'migrated' && !c.migratedFrom) return false;
+    }
     const words = state.open.query.trim().toLowerCase().split(/\s+/).filter(Boolean), text = (c.name + ' ' + c.phone).toLowerCase(), digits = String(c.phone ?? '').replace(/\D/g, '');
     return words.every(word => text.includes(word) || (/^\d+$/.test(word) && digits.includes(word)));
   };
@@ -1487,11 +1491,13 @@
         messages: saved.messages && typeof saved.messages === 'object' ? saved.messages : {},
       };
       state.open.data = data;
-      const visible = ordered(data.customers).filter(matches);
-      if (keep && data.customers.some(c => c.id === keep)) {
-        if (!visible.some(c => c.id === keep)) state.open.filter = 'all';
+      const kept = keep ? data.customers.find(c => c.id === keep) : null;
+      if (kept) {
+        if (masterIsGroup(kept)) state.open.filter = 'groups';
+        else if (!ordered(data.customers).filter(matches).some(c => c.id === keep)) state.open.filter = 'all';
         state.open.customer = keep;
       } else {
+        const visible = ordered(data.customers).filter(matches);
         state.open.customer = visible[0]?.id || '';
       }
       state.open.archive = data.chatArchives[0]?.id || '';

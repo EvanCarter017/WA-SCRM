@@ -3290,9 +3290,11 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
   function openwaOpenChat(id) {
     const a = openwaVisibleAccount(id);
     if (!a) return;
-    const c = openwaOrder(myCustomers().filter(c => c.account === id))[0];
+    const direct = openwaOrder(myCustomers().filter(c => c.account === id && !openwaIsGroup(c)))[0];
+    const grp = !direct ? openwaOrder(myCustomers().filter(c => c.account === id && openwaIsGroup(c)))[0] : null;
+    const c = direct || grp || null;
     if (openwaDialog.open) close();
-    Object.assign(ui, {account:id, customer:c?.id||null, query:'', conversationFilter:'all', mobileChat:Boolean(c), profileTab:'details'});
+    Object.assign(ui, {account:id, customer:c?.id||null, query:'', conversationFilter:grp ? 'groups' : 'all', mobileChat:Boolean(c), profileTab:'details'});
     fid.waTab = 'chat';
     fid.chatOpen = Boolean(c);
     navigate('inbox');
@@ -3730,13 +3732,16 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
     const c = fid.chatOpen ? selectedCustomer() : null;
     const a = openwaVisibleAccount(ui.account);
     const scopedChats = myCustomers().filter(c => ui.account === 'all' || c.account === ui.account);
+    const scopedDirect = scopedChats.filter(c => !openwaIsGroup(c));
+    const scopedGroups = scopedChats.filter(openwaIsGroup);
     const hasChat = scopedChats.length > 0;
     if (!hasChat && fid.waSelectMode) { fid.waSelectMode = false; fid.waChecked.clear(); }
-    const replyCount = scopedChats.filter(lcAwaitingReply).length;
-    const followCount = scopedChats.filter(lcNeedsFollowupNow).length;
-    const unreadChats = scopedChats.filter(c => c.unread > 0).length;
-    const groupChatCount = scopedChats.filter(openwaIsGroup).length;
-    const starCount = scopedChats.filter(c => c.star).length;
+    const replyCount = scopedDirect.filter(lcAwaitingReply).length;
+    const followCount = scopedDirect.filter(lcNeedsFollowupNow).length;
+    const unreadChats = scopedDirect.filter(c => c.unread > 0).length;
+    const groupChatCount = scopedGroups.length;
+    const groupUnreadChats = scopedGroups.filter(c => c.unread > 0).length;
+    const starCount = scopedDirect.filter(c => c.star).length;
     const visibleList = hasChat ? filteredConversations() : [];
     const visibleUnread = visibleList.filter(c => c.unread > 0).length;
     const isNarrowed = Boolean(ui.query.trim() || ui.conversationFilter !== 'all');
@@ -3744,13 +3749,13 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
     const visibleTags = myTags();
     const tagCounts = new Map();
     for (const t of visibleTags) tagCounts.set(t.id, 0);
-    for (const chat of scopedChats) {
+    for (const chat of scopedDirect) {
       for (const tid of (chat.tags || [])) if (tagCounts.has(tid)) tagCounts.set(tid, tagCounts.get(tid) + 1);
     }
     const groups = typeof myChatGroups === 'function' ? myChatGroups() : [];
     const groupCounts = new Map();
     for (const g of groups) groupCounts.set(g.id, 0);
-    for (const chat of scopedChats) {
+    for (const chat of scopedDirect) {
       for (const gid of (chat.groups || [])) if (groupCounts.has(gid)) groupCounts.set(gid, groupCounts.get(gid) + 1);
     }
     const activeGroupId = ui.conversationFilter.startsWith('group:') ? ui.conversationFilter.slice(6) : '';
@@ -3764,7 +3769,7 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
     const MAX_INLINE_GROUPS = 4;
     const inlineGroups = sortedGroups.slice(0, MAX_INLINE_GROUPS);
     const hiddenGroups = Math.max(0, sortedGroups.length - inlineGroups.length);
-    const builtInChips = [['all', '全部', 0], ['unread', '未读', unreadChats], ['reply', '待我回复', replyCount], ['followup', '待跟进', followCount], ...(groupChatCount ? [['groups', '群聊', groupChatCount]] : []), ['star', '特别关注', starCount]].map(([id, label, count]) => `<button type="button" class="fid-wa-filter-chip${ui.conversationFilter === id ? ' active' : ''}" data-action="conversationFilter" data-id="${id}" aria-pressed="${ui.conversationFilter === id}">${label}${count ? `<b>${count}</b>` : ''}</button>`).join('');
+    const builtInChips = [['all', '全部', 0], ['unread', '未读', unreadChats], ['reply', '待我回复', replyCount], ['followup', '待跟进', followCount], ...(groupChatCount ? [['groups', '群聊', groupChatCount]] : []), ['star', '特别关注', starCount]].map(([id, label, count]) => `<button type="button" class="fid-wa-filter-chip${ui.conversationFilter === id ? ' active' : ''}" data-action="conversationFilter" data-id="${id}" aria-pressed="${ui.conversationFilter === id}">${label}${count ? `<b>${count}</b>` : ''}${id === 'groups' && groupUnreadChats ? `<i class="wa-chip-unread-dot" aria-label="${groupUnreadChats} 个群有未读" title="${groupUnreadChats} 个群有未读"></i>` : ''}</button>`).join('');
     const tagMenuChip = activeTag
       ? `<button type="button" class="fid-wa-filter-chip is-tag-filter active" id="wa-tag-filter-btn" data-action="waTagMenuToggle" aria-haspopup="menu" aria-expanded="false" title="当前按标签筛选：${esc(activeTag.name)}（点击切换或清除）"><span class="wa-list-dot ${esc(activeTag.color || 'blue')}"></span><span class="wa-filter-name">${esc(activeTag.name)}</span>${tagCounts.get(activeTag.id) ? `<b>${tagCounts.get(activeTag.id)}</b>` : ''}${icon('ChevronDown')}</button>`
       : `<button type="button" class="fid-wa-filter-chip is-tag-filter" id="wa-tag-filter-btn" data-action="waTagMenuToggle" aria-haspopup="menu" aria-expanded="false" title="按标签筛选会话">${icon('Tag')}<span>标签</span>${icon('ChevronDown')}</button>`;
@@ -7250,6 +7255,8 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
     const c = customer(customerId);
     if (!c || !myCustomers().includes(c)) return;
     if (ui.account !== 'all' && ui.account !== c.account) ui.account = 'all';
+    if (openwaIsGroup(c)) ui.conversationFilter = 'groups';
+    else if (ui.conversationFilter === 'groups') ui.conversationFilter = 'all';
     ui.customer = c.id;
     ui.mobileChat = true;
     fid.waTab = 'chat';
@@ -7297,7 +7304,7 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
     navigate(target);
   });
   function openwaSyncBadges() {
-    const unreadChats = myCustomers().filter(c => (Number(c.unread) || 0) > 0).length;
+    const unreadChats = myCustomers().filter(c => !openwaIsGroup(c) && (Number(c.unread) || 0) > 0).length;
     window.WA_NOTIFY?.setBadge(unreadChats, { baseTitle: 'WA Desk SCRM', tone: 'unread' });
     openwaRenderMobileShell(unreadChats);
   }
@@ -7461,9 +7468,9 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
   }
 
   function renderDashboard() {
-    const allChats = myCustomers(), customers = allChats.filter(c => !openwaIsGroup(c)), accounts = myAccounts(), now = new Date();
+    const customers = myCustomers().filter(c => !openwaIsGroup(c)), accounts = myAccounts(), now = new Date();
     const customerIndex = new Map(customers.map(c=>[c.id,c]));
-    const unread = allChats.filter(c=>c.unread>0);
+    const unread = customers.filter(c=>c.unread>0);
     const tasks = pendingTasks().filter(t=>customerIndex.has(t.customer)).map(task=>({
       task, customer:customerIndex.get(task.customer),
       period:beforeToday(task.due)?'overdue':sameDay(task.due,now)?'today':'later',
@@ -8719,9 +8726,12 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
     } else if (ui.conversationFilter === 'reply' || ui.conversationFilter === 'followup') {
       const prev = ui.conversationFilter;
       ui.conversationFilter = 'all';
-      list = lcFilteredConversations().filter(prev === 'reply' ? lcAwaitingReply : lcNeedsFollowupNow);
+      list = lcFilteredConversations().filter(c => !openwaIsGroup(c) && (prev === 'reply' ? lcAwaitingReply(c) : lcNeedsFollowupNow(c)));
       ui.conversationFilter = prev;
-    } else list = lcFilteredConversations();
+    } else {
+      list = lcFilteredConversations().filter(c => !openwaIsGroup(c));
+    }
+    if (ui.conversationFilter !== 'groups') list = list.filter(c => !openwaIsGroup(c));
     return [...list.filter(c => c.pinned), ...list.filter(c => !c.pinned)];
   };
   const lcChatMenuClose = () => {
@@ -10132,6 +10142,8 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
         const c = customer(route.params.customerId);
         if (c && myCustomers().includes(c)) {
           if (ui.account !== 'all' && c.account !== ui.account) ui.account = 'all';
+          if (openwaIsGroup(c)) ui.conversationFilter = 'groups';
+          else if (ui.conversationFilter === 'groups') ui.conversationFilter = 'all';
           ui.customer = c.id;
           fid.waTab = 'chat';
           fid.chatOpen = true;

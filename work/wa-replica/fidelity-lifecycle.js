@@ -1177,9 +1177,12 @@
     } else if (ui.conversationFilter === 'reply' || ui.conversationFilter === 'followup') {
       const prev = ui.conversationFilter;
       ui.conversationFilter = 'all';
-      list = lcFilteredConversations().filter(prev === 'reply' ? lcAwaitingReply : lcNeedsFollowupNow);
+      list = lcFilteredConversations().filter(c => !openwaIsGroup(c) && (prev === 'reply' ? lcAwaitingReply(c) : lcNeedsFollowupNow(c)));
       ui.conversationFilter = prev;
-    } else list = lcFilteredConversations();
+    } else {
+      list = lcFilteredConversations().filter(c => !openwaIsGroup(c));
+    }
+    if (ui.conversationFilter !== 'groups') list = list.filter(c => !openwaIsGroup(c));
     return [...list.filter(c => c.pinned), ...list.filter(c => !c.pinned)];
   };
   const lcChatMenuClose = () => {
@@ -2590,6 +2593,8 @@
         const c = customer(route.params.customerId);
         if (c && myCustomers().includes(c)) {
           if (ui.account !== 'all' && c.account !== ui.account) ui.account = 'all';
+          if (openwaIsGroup(c)) ui.conversationFilter = 'groups';
+          else if (ui.conversationFilter === 'groups') ui.conversationFilter = 'all';
           ui.customer = c.id;
           fid.waTab = 'chat';
           fid.chatOpen = true;
