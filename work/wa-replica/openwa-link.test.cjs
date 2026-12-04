@@ -27,7 +27,7 @@ for (const level of ['log', 'error']) {
 }
 
 // ---- the stand-in for OpenWA ----
-const gw = { sessions: new Map(), hooks: new Map(), sends: [], files: [], reacts: [], pins: [], pinLimit: false, msgActions: [], blocks: [], labels: new Map(), labelChats: new Map(), pinUnsupported: false, calls: [], sendMode: 'ok', replies: new Map(), chats: new Map(), history: new Map(), contacts: new Map(), registered: new Map(), media: new Map(), pictures: new Map() };
+const gw = { sessions: new Map(), hooks: new Map(), sends: [], files: [], reacts: [], pins: [], pinLimit: false, msgActions: [], blocks: [], labels: new Map(), labelChats: new Map(), groups: new Map(), pinUnsupported: false, calls: [], sendMode: 'ok', replies: new Map(), chats: new Map(), history: new Map(), contacts: new Map(), registered: new Map(), media: new Map(), pictures: new Map() };
 const uuid = () => crypto.randomUUID();
 const gwSession = name => ({ id: uuid(), name, status: 'created', phone: null, pushName: null, connectedAt: null, lastActive: null, createdAt: new Date(clock).toISOString(), updatedAt: new Date(clock).toISOString(), lastError: null, restriction: null, engineLoaded: false });
 const publicHook = ({ secret, ...hook }) => hook;
@@ -128,6 +128,12 @@ const gateway = http.createServer((req, res) => {
       return answer(200, { ok: true });
     }
     if (action === 'contacts') return gw.contacts.has(decodeURIComponent(third)) ? answer(200, gw.contacts.get(decodeURIComponent(third))) : fail(404, 'Not Found', 'Contact not found');
+    if (action === 'groups' && third && !fourth) {
+      if (!started) return fail(400, 'Bad Request', `Session '${sessionId}' is not active`);
+      if (session.status !== 'ready') return fail(409, 'Conflict', 'Session is not connected. The WhatsApp client is not ready.');
+      const g = gw.groups.get(decodeURIComponent(third));
+      return g ? answer(200, g) : fail(404, 'Not Found', 'Group not found');
+    }
     if (action === 'labels') {
       if (!started) return fail(400, 'Bad Request', `Session '${sessionId}' is not active`);
       if (session.status !== 'ready') return fail(409, 'Conflict', 'Session is not connected. The WhatsApp client is not ready.');
@@ -1546,4 +1552,75 @@ test('silent deep history backfill pulls messages beyond 50 newest-first, dedupl
     deepLink.close();
     deepSite.close();
   }
+});
+
+test('GET /api/wa/group returns sorted read-only group metadata and members, caches results, honors refresh cooldown, and logs no PII', async () => {
+  useSettings(good());
+  if (!gwSessionOf('a1')) await post('/api/wa/link', { account: 'a1' });
+  const session = gwSessionOf('a1');
+  session.status = 'ready';
+  const gid = '120363012345678901@g.us';
+  gw.groups.set(gid, {
+    id: gid,
+    name: 'Wholesale Buyers VIP',
+    description: 'Official order & logistics updates',
+    announce: true,
+    isReadOnly: false,
+    locked: false,
+    createdAt: 1700000000,
+    participants: [
+      { id: '15550003333@c.us', number: '15550003333', isAdmin: false, isSuperAdmin: false },
+      { id: '15550001111@c.us', number: '15550001111', isAdmin: true, isSuperAdmin: false },
+      { id: '15550002222@c.us', number: '15550002222', isAdmin: true, isSuperAdmin: true },
+    ],
+  });
+  const sup = await member('grp_sup', 'supervisor', null);
+  const outsider = await member('grp_out', 'agent', 'elsewhere');
+
+  // Auth & validation guards
+  assert.equal((await call(`/api/wa/group?account=a1&chat=${encodeURIComponent(gid)}`)).status, 401);
+  assert.equal((await call(`/api/wa/group?account=a1&chat=${encodeURIComponent(gid)}`, { cookie: outsider })).status, 403);
+  assert.equal((await call('/api/wa/group?account=a1&chat=15550001111%40c.us', { cookie: lin })).status, 400, 'rejects 1:1 chats');
+  assert.equal((await call('/api/wa/group?account=a1&chat=status%40broadcast', { cookie: lin })).status, 400);
+  assert.equal((await call(`/api/wa/group?account=zz&chat=${encodeURIComponent(gid)}`, { cookie: lin })).status, 404);
+
+  gw.calls.length = 0;
+  const r1 = await call(`/api/wa/group?account=a1&chat=${encodeURIComponent(gid)}`, { cookie: lin });
+  assert.equal(r1.status, 200);
+  assert.equal(r1.json.ok, true);
+  assert.equal(r1.json.cached, false);
+  assert.equal(r1.json.name, 'Wholesale Buyers VIP');
+  assert.equal(r1.json.description, 'Official order & logistics updates');
+  assert.equal(r1.json.announce, true);
+  assert.equal(r1.json.participantCount, 3);
+  assert.deepEqual(r1.json.participants.map(p => [p.number, p.role]), [
+    ['15550002222', 'owner'],
+    ['15550001111', 'admin'],
+    ['15550003333', 'member'],
+  ], 'participants sorted owner -> admin -> member');
+  assert.equal(gw.calls.length, 1);
+
+  // Supervisor reads cached result without hitting OpenWA
+  const r2 = await call(`/api/wa/group?account=a1&chat=${encodeURIComponent(gid)}`, { cookie: sup });
+  assert.equal(r2.status, 200);
+  assert.equal(r2.json.cached, true);
+  assert.equal(gw.calls.length, 1);
+
+  // Refresh within 15s cooldown returns cached copy
+  const r3 = await call(`/api/wa/group?account=a1&chat=${encodeURIComponent(gid)}&refresh=1`, { cookie: lin });
+  assert.equal(r3.status, 200);
+  assert.equal(r3.json.cached, true);
+  assert.equal(gw.calls.length, 1);
+
+  // After 16s, refresh=1 hits OpenWA again
+  clock += 16 * 1000;
+  const r4 = await call(`/api/wa/group?account=a1&chat=${encodeURIComponent(gid)}&refresh=1`, { cookie: lin });
+  assert.equal(r4.status, 200);
+  assert.equal(r4.json.cached, false);
+  assert.equal(gw.calls.length, 2);
+
+  // Log contains only account + count, never group name or member phone numbers
+  const gLogs = logged.filter(line => line.startsWith('wa group-info '));
+  assert(gLogs.some(line => line === 'wa group-info ok account=a1 members=3'), gLogs.join('\n'));
+  assert(!gLogs.some(line => line.includes('Wholesale') || line.includes('15550002222')));
 });

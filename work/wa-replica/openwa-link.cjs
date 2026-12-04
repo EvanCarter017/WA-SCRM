@@ -100,6 +100,11 @@ const CHECK_CACHE_MS = 5 * 60 * 1000;
 const CHECK_CACHE_MAX = 200;
 const CHECK_WINDOW_MS = 60 * 1000;
 const CHECK_MAX_PER_MIN = 20;
+// Read-only group metadata/members lookup: cached per group to protect OpenWA from burst clicks.
+const GROUP_INFO_CACHE_MS = 5 * 60 * 1000;
+const GROUP_INFO_REFRESH_COOLDOWN_MS = 15 * 1000;
+const GROUP_INFO_CACHE_MAX = 200;
+const GROUP_INFO_MAX_PARTICIPANTS = 2000;
 const SENT = Symbol('answered');
 const ACCOUNT = /^[A-Za-z0-9]{1,24}$/;
 const MESSAGE = /^[A-Za-z0-9_@.:-]{3,160}$/;
@@ -830,6 +835,7 @@ function create({ dir, siteId, site, now = () => Date.now(), sync = { every: SYN
       if (removed.status !== 204 && removed.status !== 404) throw problem('gateway-failed');
       store.removeAccount(row.id);
       for (const k of checkCache.keys()) if (k.startsWith(row.id + ':')) checkCache.delete(k);
+      for (const k of groupInfoCache.keys()) if (k.startsWith(row.id + ':')) groupInfoCache.delete(k);
       for (const k of deepRetry.keys()) if (k.startsWith(row.id + ':')) deepRetry.delete(k);
       const deepTimer = deepTimers.get(row.id);
       if (deepTimer) {
@@ -1282,6 +1288,59 @@ function create({ dir, siteId, site, now = () => Date.now(), sync = { every: SYN
     },
     'GET /api/wa/media': media,
     'GET /api/wa/avatar': avatar,
+    'GET /api/wa/group': async (req, url) => {
+      signedIn(req);
+      const config = settings();
+      const account = url.searchParams.get('account') || '';
+      const chat = url.searchParams.get('chat') || '';
+      const wantRefresh = url.searchParams.get('refresh') === '1';
+      if (!ACCOUNT.test(account) || !GROUP_CHAT.test(chat)) throw problem('invalid-request');
+      const row = store.account(account);
+      if (!row) throw problem('unknown-account');
+      const t = now(), cacheKey = `${row.id}:${chat}`, hit = groupInfoCache.get(cacheKey);
+      if (hit && ((!wantRefresh && t - hit.at < GROUP_INFO_CACHE_MS) || (wantRefresh && t - hit.at < GROUP_INFO_REFRESH_COOLDOWN_MS))) {
+        return { ...hit.result, cached: true };
+      }
+      const answer = await ask(config, 'GET', `/api/sessions/${row.session}/groups/${encodeURIComponent(chat)}`);
+      if (answer.status === 409 || (answer.status === 400 && /not started|not connected|not ready/i.test(String(answer.body?.message || '')))) throw problem('not-connected');
+      if (answer.status === 404) throw problem('media-unavailable');
+      if (answer.status === 400) throw problem('send-refused');
+      if (answer.status !== 200 || !answer.body || typeof answer.body !== 'object') throw problem('gateway-failed');
+      const raw = answer.body;
+      const rawParts = Array.isArray(raw.participants) ? raw.participants : [];
+      const rank = p => (p.role === 'owner' ? 0 : p.role === 'admin' ? 1 : 2);
+      const participants = rawParts.slice(0, GROUP_INFO_MAX_PARTICIPANTS).map(p => {
+        const id = String(p?.id || '').trim().slice(0, 80);
+        const idNum = /^([0-9]{5,20})@c\.us$/.exec(id)?.[1] || '';
+        const number = digits(p?.number || p?.phone || '') || idNum;
+        const name = String(p?.name || p?.pushName || p?.notifyName || '').trim().slice(0, 80);
+        const role = p?.isSuperAdmin ? 'owner' : p?.isAdmin ? 'admin' : 'member';
+        return { id, number, name, role };
+      }).filter(p => p.id || p.number);
+      participants.sort((a, b) => rank(a) - rank(b) || (a.number || a.id).localeCompare(b.number || b.id));
+      const rawCreated = Number(raw.createdAt) || 0;
+      const createdAt = rawCreated > 0 ? (rawCreated < 1e12 ? rawCreated * 1000 : rawCreated) : 0;
+      const result = {
+        ok: true,
+        id: String(raw.id || chat),
+        name: String(raw.name || '').trim().slice(0, 120),
+        description: String(raw.description || '').trim().slice(0, 2000),
+        announce: Boolean(raw.announce || raw.isAnnounce),
+        readOnly: Boolean(raw.isReadOnly),
+        locked: Boolean(raw.locked),
+        createdAt,
+        participantCount: rawParts.length,
+        participants,
+        fetchedAt: t,
+      };
+      if (groupInfoCache.size >= GROUP_INFO_CACHE_MAX) {
+        const oldest = groupInfoCache.keys().next().value;
+        if (oldest !== undefined) groupInfoCache.delete(oldest);
+      }
+      groupInfoCache.set(cacheKey, { at: t, result });
+      console.log(`wa group-info ok account=${row.id} members=${result.participantCount}`);
+      return { ...result, cached: false };
+    },
     'POST /api/wa/transcribe': transcribe,
 
     'POST /api/wa/hook': async req => {
@@ -1364,6 +1423,7 @@ function create({ dir, siteId, site, now = () => Date.now(), sync = { every: SYN
   let lastManualSyncAt = 0;
   let lastPinSyncAt = 0;
   const checkCache = new Map();
+  const groupInfoCache = new Map();
   const checkTimestamps = [];
   function sleepDrainable(ms) {
     if (draining || !(ms > 0)) return Promise.resolve();

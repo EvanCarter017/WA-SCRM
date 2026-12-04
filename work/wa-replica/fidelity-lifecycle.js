@@ -1374,7 +1374,7 @@
     const starBtn = `<button type="button" class="icon-button${starCount ? ' has-dot' : ''}" data-action="openwaShowStarred" ${fidActionID(c?.id || '')} aria-label="星标消息" title="${starCount ? '星标消息（' + starCount + ' 条）' : '星标消息'}" ${!c ? 'disabled' : ''}>${icon('Star')}${starCount ? `<span class="tool-badge">${starCount > 99 ? '99+' : starCount}</span>` : ''}</button>`;
     return `<aside class="tool-rail" aria-label="会话工具">
       ${t('会话筛选', 'fidChatFilters', 'Filter')}
-      ${t('客户 360° 档案', 'profile', 'ContactRound', true, '', '', true)}
+      ${isGroup ? t('群成员与群简介', 'openwaGroupInfo', 'UsersRound', true) : t('客户 360° 档案', 'profile', 'ContactRound', true)}
       ${t('安排客户跟进', 'followup', 'CalendarPlus', true, '', '', true)}
       ${t('客户标签', 'assignTags', 'Tags', true, '', '', true)}
       ${t('客户沟通备注', 'profileNote', 'StickyNote', true, '', '', true)}
