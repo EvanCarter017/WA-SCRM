@@ -951,7 +951,7 @@ function create({ dir, siteId, site, now = () => Date.now(), sync = { every: SYN
         const rows = store.eventsAfter(after, FEED_PAGE);
         if (!rows.length) {
           const tail = store.lastEvent();
-          if (after > tail) return { events: [], last: tail, resetCursor: true };
+          if (after > tail) return { events: [], last: 0, tail, resetCursor: true };
           return null;
         }
         // A receipt can reach the link before the message it is about — a message that was on the phone already
@@ -967,6 +967,10 @@ function create({ dir, siteId, site, now = () => Date.now(), sync = { every: SYN
         return { events, last: rows.at(-1).seq };
       };
       let found = read();
+      if (found?.resetCursor && wait > 0 && !draining) {
+        await new Promise(resolve => setTimeout(resolve, Math.min(wait * 1000, 200)));
+        employee(req);
+      }
       if (!found && wait > 0 && !draining) {
         await new Promise(resolve => {
           const release = () => {

@@ -1631,8 +1631,11 @@ test('GET /api/wa/events returns resetCursor immediately when after exceeds stor
   const t0 = Date.now();
   const res = await feed('client-cursor-reset', 1796372133869, '&wait=5');
   assert.equal(res.status, 200);
-  assert.deepEqual(res.json, { events: [], last: tail, resetCursor: true });
-  assert.ok(Date.now() - t0 < 2000, 'must return immediately without waiting for long-poll timeout');
+  assert.deepEqual(res.json, { events: [], last: 0, tail, resetCursor: true });
+  assert.ok(Date.now() - t0 < 2000, 'must return quickly without waiting for long-poll timeout');
+  const fast = await feed('client-cursor-reset', 1796372133869, '&wait=0');
+  assert.equal(fast.status, 200);
+  assert.deepEqual(fast.json, { events: [], last: 0, tail, resetCursor: true });
   const exact = await feed('client-cursor-reset', tail, '&wait=0');
   assert.equal(exact.status, 200);
   assert.deepEqual(exact.json, { events: [], last: tail });

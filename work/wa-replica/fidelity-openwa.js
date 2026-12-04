@@ -3926,6 +3926,7 @@
     }
     // First everything that happened while no page was open; then the numbers' states as the server sees them now.
     for (let failures = 0, caughtUp = false; ;) {
+      const sentCursor = Number(data.waCursor) || 0;
       const answer = await openwaCall('GET', `events?after=${Number(data.waCursor) || 0}&client=${openwaClient}&wait=${caughtUp ? 25 : 0}`);
       // A page that was stopped (fidelity-boot.js) reads no further: nothing it took in could be saved (plan 072).
       if (window.WA_SITE.halted()) return;
@@ -3961,13 +3962,20 @@
           visibleApplied = true;
           persist();
         }
-        if (answer.body.resetCursor === true && Number.isInteger(answer.body.last) && answer.body.last >= 0) {
-          const healed = Math.max(0, answer.body.last - 500);
-          if (healed < (Number(data.waCursor) || 0)) {
-            data.waCursor = healed;
-            persist();
-            continue;
+        if (answer.body.resetCursor === true) {
+          const rawTail = Number.isInteger(answer.body.tail) ? answer.body.tail : Number(answer.body.last);
+          if (Number.isInteger(rawTail) && rawTail >= 0) {
+            const healed = Math.max(0, rawTail - 500);
+            if (healed < (Number(data.waCursor) || 0)) {
+              data.waCursor = healed;
+              persist();
+              continue;
+            }
           }
+        }
+        if ((Number(data.waCursor) || 0) < sentCursor) {
+          if (applied && visibleApplied) openwaRefresh();
+          continue;
         }
         if (answer.body.last > (Number(data.waCursor) || 0)) {
           data.waCursor = answer.body.last;
