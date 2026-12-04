@@ -1195,6 +1195,7 @@ test('V2 native-UI compat adapter (/api/v2/compat/data & /api/v2/compat/wa/*): p
     assert.equal(aData.body.data.customers[0].id, cuid);
     assert.equal(aData.body.data.customers[0].account, 'guanghui');
     assert.equal(aData.body.data.customers[0].waChat, '8899@lid');
+    assert.deepEqual(aData.body.data.accounts.map(a => a.id), ['guanghui'], 'agent must only see own/routed slots, not unrelated warming/offline slots');
     assert.ok(aData.body.data.accounts.some(a => a.id === 'guanghui' && a.state === 'online'));
 
     const bData = await call('GET', '/api/v2/compat/data', bobToken);

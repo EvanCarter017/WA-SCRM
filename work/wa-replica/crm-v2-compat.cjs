@@ -176,8 +176,14 @@ function createV2Compat({
     for (const wake of [...waWaiters]) wake();
   }
 
-  // Helper: pick default online active slot ID for unlinked customers so V1 UI composer stays unlocked
-  function defaultActiveSlotId(slots) {
+  // Helper: pick default slot ID for unlinked customers (prefer agent's own slot when present, else active online pool slot)
+  function defaultActiveSlotId(slots, preferredUid = '') {
+    if (preferredUid) {
+      const ownOnline = slots.find(s => s.slotId === preferredUid && s.connectionState === 'online');
+      if (ownOnline) return ownOnline.slotId;
+      const ownSlot = slots.find(s => s.slotId === preferredUid && s.lifecycleStage !== 'dead');
+      if (ownSlot) return ownSlot.slotId;
+    }
     const activeOnline = slots.find(s => s.lifecycleStage === 'active' && s.connectionState === 'online');
     if (activeOnline) return activeOnline.slotId;
     const anyOnline = slots.find(s => s.lifecycleStage !== 'dead' && s.connectionState === 'online');
@@ -185,21 +191,77 @@ function createV2Compat({
     return slots.find(s => s.lifecycleStage !== 'dead')?.slotId || slots[0]?.slotId || 'default';
   }
 
+  // Helper: scope visible WA slots for an agent (only own slot + slots actively routed by their ACL-visible customers)
+  // Managers see the full company pool. Prevents agents like mango from seeing colleagues' or unlinked offline slots.
+  function scopeSlotsForUser(user, allSlots, usedSlotIds = null) {
+    const isMgr = user.role === 'admin' || user.role === 'supervisor';
+    if (isMgr) return allSlots;
+    const uid = user.username;
+    const allowed = new Set();
+    if (allSlots.some(s => s.slotId === uid)) allowed.add(uid);
+    if (usedSlotIds) {
+      for (const sid of usedSlotIds) if (sid) allowed.add(sid);
+    } else {
+      const rows = store.db.prepare(`
+        SELECT DISTINCT (
+          SELECT r.slot_id FROM customer_wa_routes r
+          WHERE r.cuid = c.cuid AND r.status = 'active'
+          ORDER BY (r.slot_id = ?) DESC, r.is_primary DESC, r.updated_at DESC
+          LIMIT 1
+        ) AS slot_id
+        FROM customers c
+        WHERE c.owner_user_id = ?
+           OR EXISTS (SELECT 1 FROM customer_permissions cp WHERE cp.cuid = c.cuid AND cp.user_id = ? AND cp.can_view = 1)
+      `).all(uid, uid, uid);
+      for (const r of rows) if (r.slot_id) allowed.add(r.slot_id);
+    }
+    if (allowed.size === 0) {
+      const fb = defaultActiveSlotId(allSlots, uid);
+      if (fb) allowed.add(fb);
+    }
+    return allSlots.filter(s => allowed.has(s.slotId));
+  }
+
   // Helper: project unified crm.db into exact V1 WA Desk SCRM document shape for `user`
   function buildCompatDocument(user) {
     const isMgr = user.role === 'admin' || user.role === 'supervisor';
     const uid = user.username;
-    const slots = router.listSlots({ includeDead: false });
-    const fallbackSlot = defaultActiveSlotId(slots);
+    const allSlots = router.listSlots({ includeDead: false });
+    const fallbackSlot = defaultActiveSlotId(allSlots, isMgr ? '' : uid);
 
-    // 1) Accounts = pooled company WhatsApp slots
-    const accounts = slots.map(s => ({
+    // 1) Visible customers (strictly ACL-filtered for agents; all assigned+visible for managers)
+    const custRows = isMgr
+      ? store.db.prepare('SELECT * FROM customers WHERE owner_user_id IS NOT NULL ORDER BY last_activity_at DESC LIMIT 600').all()
+      : store.db.prepare(`SELECT c.* FROM customers c
+          WHERE c.owner_user_id = ? OR EXISTS (SELECT 1 FROM customer_permissions cp WHERE cp.cuid = c.cuid AND cp.user_id = ? AND cp.can_view = 1)
+          ORDER BY c.last_activity_at DESC LIMIT 600`).all(uid, uid);
+
+    const prefsRows = store.db.prepare('SELECT * FROM user_customer_prefs WHERE user_id = ?').all(uid);
+    const prefsMap = new Map(prefsRows.map(r => [r.cuid, store.hydratePrefs(r)]));
+
+    // Prefer the agent's own slot route when a cross-site merged customer has active routes on multiple slots!
+    const activeRouteRows = store.db.prepare(
+      "SELECT * FROM customer_wa_routes WHERE status = 'active' ORDER BY (slot_id = ?) DESC, is_primary DESC, updated_at DESC"
+    ).all(isMgr ? '' : uid);
+    const activeRouteMap = new Map();
+    for (const r of activeRouteRows) {
+      if (!activeRouteMap.has(r.cuid)) activeRouteMap.set(r.cuid, store.hydrateRoute(r));
+    }
+
+    // 2) Accounts = scoped WhatsApp slots (agent sees own slot + any slot actively used by their customers; managers see all)
+    const usedSlotIds = new Set();
+    for (const row of custRows) {
+      const route = activeRouteMap.get(row.cuid);
+      usedSlotIds.add(route?.slotId || fallbackSlot);
+    }
+    const visibleSlots = scopeSlotsForUser(user, allSlots, usedSlotIds);
+    const accounts = visibleSlots.map(s => ({
       id: s.slotId,
       name: s.displayName || s.slotId,
       owner: uid,
       number: s.phoneE164 || '',
       country: '',
-      note: s.lifecycleStage === 'warming' ? '养号保护中' : '共享号池',
+      note: s.lifecycleStage === 'warming' ? '养号保护中' : (s.slotId === uid ? '我的主号' : '池化协作号'),
       color: colorFor(s.slotId),
       createdAt: s.createdAt,
       state: s.connectionState === 'online' ? 'online' : 'reconnect',
@@ -213,22 +275,6 @@ function createV2Compat({
       hourlyRemaining: s.hourlyRemaining,
       dailyRemaining: s.dailyRemaining,
     }));
-
-    // 2) Visible customers (strictly ACL-filtered for agents; all assigned+visible for managers)
-    const custRows = isMgr
-      ? store.db.prepare('SELECT * FROM customers WHERE owner_user_id IS NOT NULL ORDER BY last_activity_at DESC LIMIT 600').all()
-      : store.db.prepare(`SELECT c.* FROM customers c
-          WHERE c.owner_user_id = ? OR EXISTS (SELECT 1 FROM customer_permissions cp WHERE cp.cuid = c.cuid AND cp.user_id = ? AND cp.can_view = 1)
-          ORDER BY c.last_activity_at DESC LIMIT 600`).all(uid, uid);
-
-    const prefsRows = store.db.prepare('SELECT * FROM user_customer_prefs WHERE user_id = ?').all(uid);
-    const prefsMap = new Map(prefsRows.map(r => [r.cuid, store.hydratePrefs(r)]));
-
-    const activeRouteRows = store.db.prepare("SELECT * FROM customer_wa_routes WHERE status = 'active' ORDER BY is_primary DESC, updated_at DESC").all();
-    const activeRouteMap = new Map();
-    for (const r of activeRouteRows) {
-      if (!activeRouteMap.has(r.cuid)) activeRouteMap.set(r.cuid, store.hydrateRoute(r));
-    }
 
     const permRows = store.db.prepare('SELECT cuid, role_type FROM customer_permissions WHERE user_id = ?').all(uid);
     const permMap = new Map(permRows.map(r => [r.cuid, r.role_type]));
@@ -719,7 +765,8 @@ function createV2Compat({
     const user = requireBusiness(req);
 
     if (req.method === 'GET' && waSub === '/status') {
-      const slots = router.listSlots({ includeDead: false });
+      const allSlots = router.listSlots({ includeDead: false });
+      const slots = scopeSlotsForUser(user, allSlots);
       return sendJson(res, 200, {
         configured: true,
         reachable: true,
