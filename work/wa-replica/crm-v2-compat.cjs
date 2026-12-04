@@ -7,9 +7,12 @@
 
 const fs = require('node:fs');
 const path = require('node:path');
+const crypto = require('node:crypto');
 const { DatabaseSync } = require('node:sqlite');
 const { cleanStr, safeJsonParse, normalizePhone, normalizeEmail, normalizeJid, problem } = require('./crm-v2-store.cjs');
 const { MEDIA_FILE } = require('./crm-v2-bridge.cjs');
+const { lcTaskStartMs, lcTaskIsOverdue, lcTaskIsToday, lcLocalDateStr, lcAwaitingTaskSuppressed } = require('./task-dates.cjs');
+const aiRelay = require('./ai-relay.cjs');
 
 const V2_HOOK_EVENTS = [
   'message.received', 'message.sent', 'message.ack', 'message.revoked',
@@ -969,15 +972,19 @@ function createV2Compat({
         configured: true,
         reachable: true,
         v2Pooled: true,
-        accounts: slots.map(s => ({
-          account: s.slotId,
-          state: s.connectionState === 'online' ? 'online' : 'offline',
-          phone: digitsOnly(s.phoneE164),
-          name: s.displayName || s.slotId,
-          error: '',
-          restricted: s.lifecycleStage === 'warming' && s.dailyColdLimit === 0,
-          lifecycleStage: s.lifecycleStage,
-        })),
+        accounts: slots.map(s => {
+          const online = s.connectionState === 'online';
+          const linked = online || Boolean(s.phoneE164);
+          return {
+            account: s.slotId,
+            state: online ? 'online' : (linked ? 'offline' : 'pending'),
+            phone: digitsOnly(s.phoneE164),
+            name: s.displayName || s.slotId,
+            error: '',
+            restricted: s.lifecycleStage === 'warming' && s.dailyColdLimit === 0,
+            lifecycleStage: s.lifecycleStage,
+          };
+        }),
       });
     }
 
@@ -1516,7 +1523,8 @@ function createV2Compat({
     if (subPath === '/wa/status' && req.method === 'GET') {
       const slots = router.listSlots({ includeDead: false });
       const slot = slots.find(s => s.slotId === targetSiteId);
-      const shown = slot ? [slot] : slots;
+      // Omit unlinked (never-bound) slots so supervisor effectiveWaStatus accurately classifies them as 'unlinked' instead of false-alarm 'reconnect'.
+      const shown = (slot ? [slot] : slots).filter(s => s.connectionState === 'online' || Boolean(s.phoneE164));
       return sendJson(res, 200, {
         configured: true,
         reachable: true,
@@ -1538,12 +1546,489 @@ function createV2Compat({
     return sendJson(res, 404, { error: 'not-found' });
   }
 
+  // ---- Pure-V2 live read-only supervisor & tech projections (reads live crm.db instead of frozen V1 site-*.db!) ----
+  const lastRealMsg = list => {
+    if (!Array.isArray(list)) return null;
+    for (let i = list.length - 1; i >= 0; i--) {
+      const m = list[i];
+      if (m && m.type !== 'handoff' && m.side !== 'sys') return m;
+    }
+    return null;
+  };
+  const slotWaStatus = slotId => {
+    const slot = router.listSlots({ includeDead: false }).find(s => s.slotId === slotId);
+    if (!slot) return 'unlinked';
+    if (slot.connectionState === 'online') return 'online';
+    if (slot.phoneE164) return 'reconnect';
+    return 'unlinked';
+  };
+  const sharedReadMaster = keys => {
+    try { return site?.data?.read ? site.data.read(keys) : { version: 0, data: {} }; } catch { return { version: 0, data: {} }; }
+  };
+
+  async function buildPureV2SitesOverview({ workspaces = null, tzOffset } = {}) {
+    const t = now();
+    const todayLocal = lcLocalDateStr(t, tzOffset);
+    const dayStartMs = lcTaskStartMs(todayLocal, tzOffset);
+    const grouped = new Map();
+    const allUsers = site?.auth?.listUsers ? site.auth.listUsers() : [];
+    for (const account of allUsers) {
+      if (account.role !== 'agent' || !account.site) continue;
+      if (!grouped.has(account.site)) grouped.set(account.site, []);
+      grouped.get(account.site).push({ username: account.username, name: account.name, disabled: account.disabled });
+    }
+    const made = workspaces ? await workspaces.list().catch(() => null) : null;
+    const sortMs = due => { const ms = lcTaskStartMs(due, tzOffset); return Number.isFinite(ms) ? ms : Infinity; };
+
+    const sites = [...grouped].sort(([a], [b]) => (a < b ? -1 : 1)).map(([id, employees]) => {
+      const active = employees.filter(e => !e.disabled);
+      const shown = active.length ? active : employees;
+      const ws = made ? (made.sites.find(entry => entry.id === id)?.state || 'missing') : null;
+      const doc = buildCompatDocument({ username: id, name: id, role: 'agent' }).data;
+      const customers = Array.isArray(doc.customers) ? doc.customers : [];
+      const tasks = Array.isArray(doc.tasks) ? doc.tasks : [];
+      const messages = doc.messages && typeof doc.messages === 'object' ? doc.messages : {};
+
+      const openTasksByCustomer = new Map();
+      let overdueTasks = 0, todayDueTasks = 0;
+      for (const task of tasks) {
+        if (!task || task.done) continue;
+        if (lcTaskIsOverdue(task.due, t, tzOffset)) overdueTasks += 1;
+        else if (lcTaskIsToday(task.due, t, tzOffset)) todayDueTasks += 1;
+        if (task.customer) {
+          const list = openTasksByCustomer.get(task.customer) || [];
+          list.push(task);
+          openTasksByCustomer.set(task.customer, list);
+        }
+      }
+      for (const list of openTasksByCustomer.values()) list.sort((a, b) => sortMs(a.due) - sortMs(b.due));
+
+      let todayNewCustomers = 0, convertedCount = 0, abandonedCount = 0, migratedCount = 0;
+      let awaitingReplyCount = 0, awaitingOver30mCount = 0, awaitingOver4hCount = 0;
+      let todayInMessages = 0, todayOutMessages = 0, todayWebSentCount = 0, lastActiveAt = 0;
+
+      for (const c of customers) {
+        if (!c || typeof c !== 'object') continue;
+        if (c.customerStatus === 'converted') convertedCount += 1;
+        else if (c.customerStatus === 'abandoned') abandonedCount += 1;
+        if (c.migratedFrom) migratedCount += 1;
+        if (c.createdAt) {
+          const cMs = Date.parse(c.createdAt);
+          if (Number.isFinite(cMs) && lcLocalDateStr(cMs, tzOffset) === todayLocal) todayNewCustomers += 1;
+        }
+        if (Number.isFinite(c.lastAt) && c.lastAt > lastActiveAt) lastActiveAt = c.lastAt;
+        const mlist = Array.isArray(messages[c.id]) ? messages[c.id] : [];
+        for (const m of mlist) {
+          if (!m || m.revoked || m.type === 'handoff' || m.side === 'sys') continue;
+          const at = Number(m.at) || 0;
+          if (at >= dayStartMs) {
+            if (m.side === 'out') {
+              todayOutMessages += 1;
+              if (m.v2Sender && m.v2Sender !== 'wa_phone_sync') todayWebSentCount += 1;
+            } else if (m.side === 'in') {
+              todayInMessages += 1;
+            }
+          }
+        }
+        if (c.engagement === 'closed') continue;
+        const last = lastRealMsg(mlist);
+        if (!last || last.side !== 'in') continue;
+        const lastAt = Number(last.at || c.lastAt || 0);
+        const ackAt = Number(c.ackAt) || 0;
+        if (ackAt > 0 && lastAt > 0 && lastAt <= ackAt) continue;
+        const nextTask = (openTasksByCustomer.get(c.id) || [])[0] || null;
+        if (lcAwaitingTaskSuppressed(nextTask, lastAt, t, tzOffset)) continue;
+        awaitingReplyCount += 1;
+        if (lastAt > 0) {
+          const waitMs = t - lastAt;
+          if (waitMs >= 30 * 60000) awaitingOver30mCount += 1;
+          if (waitMs >= 4 * 3600000) awaitingOver4hCount += 1;
+        }
+      }
+
+      const pl = doc.priceList;
+      const aiObj = doc.ai;
+      return {
+        siteId: id,
+        agentName: shown.map(e => e.name + (e.disabled ? '（已停用）' : '')).join('、'),
+        employees,
+        disabled: active.length === 0,
+        ...(ws ? { workspaceState: ws } : {}),
+        waStatus: slotWaStatus(id),
+        totalCustomers: customers.length,
+        todayNewCustomers,
+        awaitingReplyCount,
+        awaitingOver30mCount,
+        awaitingOver4hCount,
+        todayDueTasks,
+        overdueTasks,
+        todayInMessages,
+        todayOutMessages,
+        todayWebSentCount,
+        convertedCount,
+        abandonedCount,
+        migratedCount,
+        lastActiveAt,
+        priceListSummary: pl && Array.isArray(pl.rows) && pl.rows.length ? { file: String(pl.file || ''), rows: pl.rows.length, currency: String(pl.currency || '') } : null,
+        personasSummary: aiObj && Array.isArray(aiObj.personas) && aiObj.personas.length ? { count: aiObj.personas.length, names: aiObj.personas.slice(0, 5).map(p => String(p?.name || '')).filter(Boolean) } : null,
+        snapshotError: false,
+      };
+    });
+    return { sites, ...(workspaces ? { provisioned: true } : {}) };
+  }
+
+  function buildPureV2SitesCustomers({ tzOffset } = {}) {
+    const t = now();
+    const sharedTags = new Map();
+    const sh = sharedReadMaster(['sharedTagGroups']);
+    for (const g of Array.isArray(sh?.data?.sharedTagGroups) ? sh.data.sharedTagGroups : []) {
+      for (const tg of Array.isArray(g?.tags) ? g.tags : []) {
+        if (tg?.id && tg?.name) sharedTags.set(String(tg.id), { id: String(tg.id), name: String(tg.name), color: String(tg.color || 'blue'), team: true });
+      }
+    }
+
+    const grouped = new Map();
+    const allUsers = site?.auth?.listUsers ? site.auth.listUsers() : [];
+    for (const account of allUsers) {
+      if (account.role !== 'agent' || !account.site) continue;
+      if (!grouped.has(account.site)) grouped.set(account.site, []);
+      grouped.get(account.site).push({ username: account.username, name: account.name, disabled: account.disabled });
+    }
+
+    const all = [];
+    const byPhone = new Map();
+    const sortMs = due => { const ms = lcTaskStartMs(due, tzOffset); return Number.isFinite(ms) ? ms : Infinity; };
+
+    for (const [id, employees] of [...grouped].sort(([a], [b]) => (a < b ? -1 : 1))) {
+      const active = employees.filter(e => !e.disabled);
+      const shown = active.length ? active : employees;
+      const agentName = shown.map(e => e.name + (e.disabled ? '（已停用）' : '')).join('、');
+      const siteDisabled = active.length === 0;
+      const doc = buildCompatDocument({ username: id, name: id, role: 'agent' }).data;
+      const customers = Array.isArray(doc.customers) ? doc.customers : [];
+      const tasks = Array.isArray(doc.tasks) ? doc.tasks : [];
+      const accounts = Array.isArray(doc.accounts) ? doc.accounts : [];
+      const localTags = Array.isArray(doc.tags) ? doc.tags : [];
+      const chatGroups = Array.isArray(doc.chatGroups) ? doc.chatGroups : [];
+      const messages = doc.messages && typeof doc.messages === 'object' ? doc.messages : {};
+
+      const accMap = new Map(accounts.filter(a => a?.id).map(a => [String(a.id), String(a.name || '')]));
+      const tagMap = new Map(localTags.filter(tg => tg?.id).map(tg => [String(tg.id), { id: String(tg.id), name: String(tg.name || ''), color: String(tg.color || 'slate'), team: false }]));
+      const grpMap = new Map(chatGroups.filter(g => g?.id).map(g => [String(g.id), String(g.name || '')]));
+      const openTasksByCustomer = new Map();
+      for (const task of tasks) {
+        if (!task || task.done || !task.customer) continue;
+        const list = openTasksByCustomer.get(task.customer) || [];
+        list.push(task);
+        openTasksByCustomer.set(task.customer, list);
+      }
+      for (const list of openTasksByCustomer.values()) list.sort((a, b) => sortMs(a.due) - sortMs(b.due));
+
+      for (const c of customers) {
+        if (!c || typeof c !== 'object' || !c.id) continue;
+        const mlist = Array.isArray(messages[c.id]) ? messages[c.id] : [];
+        const last = lastRealMsg(mlist);
+        const lastAt = Number(last?.at || c.lastAt || 0);
+        const cTasks = openTasksByCustomer.get(c.id) || [];
+        let overdueTasks = 0, todayTasks = 0;
+        for (const tk of cTasks) {
+          if (lcTaskIsOverdue(tk.due, t, tzOffset)) overdueTasks += 1;
+          else if (lcTaskIsToday(tk.due, t, tzOffset)) todayTasks += 1;
+        }
+        let awaiting = false, waitMinutes = 0;
+        if (c.engagement !== 'closed' && last && last.side === 'in') {
+          const ackAt = Number(c.ackAt) || 0;
+          const nextTask = cTasks[0] || null;
+          if (!(ackAt > 0 && lastAt > 0 && lastAt <= ackAt) && !lcAwaitingTaskSuppressed(nextTask, lastAt, t, tzOffset)) {
+            awaiting = true;
+            waitMinutes = lastAt > 0 ? Math.max(0, Math.floor((t - lastAt) / 60000)) : 0;
+          }
+        }
+        const phone = String(c.phone || '').trim();
+        const phoneDigits = phone.replace(/\D/g, '');
+        const resolvedTags = (Array.isArray(c.tags) ? c.tags : [])
+          .map(tid => tagMap.get(String(tid)) || sharedTags.get(String(tid)))
+          .filter(Boolean);
+        const resolvedGroups = (Array.isArray(c.groups) ? c.groups : [])
+          .map(gid => grpMap.get(String(gid)))
+          .filter(Boolean);
+        const orderNumbers = (Array.isArray(c.orders) ? c.orders : [])
+          .map(o => String(o?.number || '').trim())
+          .filter(Boolean)
+          .slice(0, 12);
+        const rec = {
+          siteId: id,
+          agentName,
+          siteDisabled,
+          customerId: String(c.id),
+          name: String(c.name || '未命名客户'),
+          initials: String(c.initials || ''),
+          color: String(c.color || 'jade').replace(/[^a-z]/g, '') || 'jade',
+          phone,
+          phoneDigits,
+          accountName: accMap.get(String(c.account || '')) || '',
+          language: String(c.language || ''),
+          source: String(c.source || '未知来源'),
+          tier: String(c.tier || ''),
+          customerStatus: String(c.customerStatus || ''),
+          engagement: String(c.engagement || 'open'),
+          tags: resolvedTags,
+          groups: resolvedGroups,
+          notes: String(c.notes || '').replace(/\s+/g, ' ').trim().slice(0, 160),
+          orderNumbers,
+          ordersCount: Array.isArray(c.orders) ? c.orders.length : 0,
+          lastAt,
+          preview: String(c.preview || last?.text || '').replace(/\s+/g, ' ').trim().slice(0, 100),
+          unread: Number(c.unread) || 0,
+          awaiting,
+          waitMinutes,
+          overdueTasks,
+          todayTasks,
+          migrated: Boolean(c.migratedFrom),
+          collision: false,
+          collisionCount: 0,
+          collisionPeers: [],
+        };
+        all.push(rec);
+        if (phoneDigits.length >= 7) {
+          if (!byPhone.has(phoneDigits)) byPhone.set(phoneDigits, new Map());
+          const siteBucket = byPhone.get(phoneDigits);
+          if (!siteBucket.has(id)) siteBucket.set(id, []);
+          siteBucket.get(id).push(rec);
+        }
+      }
+    }
+
+    const collisions = [];
+    for (const [phoneDigits, siteMap] of byPhone.entries()) {
+      if (siteMap.size < 2) continue;
+      const flat = [];
+      for (const recs of siteMap.values()) flat.push(...recs);
+      flat.sort((a, b) => (b.lastAt || 0) - (a.lastAt || 0));
+      const peersSummary = flat.map(r => ({
+        siteId: r.siteId,
+        agentName: r.agentName,
+        customerId: r.customerId,
+        name: r.name,
+        lastAt: r.lastAt,
+        customerStatus: r.customerStatus,
+        tier: r.tier,
+      }));
+      for (const r of flat) {
+        r.collision = true;
+        r.collisionCount = siteMap.size;
+        r.collisionPeers = peersSummary.filter(p => !(p.siteId === r.siteId && p.customerId === r.customerId));
+      }
+      collisions.push({
+        phone: flat[0].phone || '+' + phoneDigits,
+        phoneDigits,
+        siteCount: siteMap.size,
+        latestAt: flat[0].lastAt || 0,
+        entries: peersSummary,
+      });
+    }
+    collisions.sort((a, b) => (b.siteCount - a.siteCount) || ((b.latestAt || 0) - (a.latestAt || 0)));
+    all.sort((a, b) => (b.lastAt || 0) - (a.lastAt || 0));
+    return {
+      customers: all,
+      collisions,
+      totalCustomers: all.length,
+      collisionPhones: collisions.length,
+      generatedAt: t,
+    };
+  }
+
+  async function servePureV2SiteMedia(req, res, { targetSite, account, chat, msgId, download = false }) {
+    const msg = findMessageByCompatParams(account, msgId);
+    if (msg) {
+      try {
+        const hit = await bridge.fetchMessageMedia({ message: msg });
+        if (hit?.bytes) {
+          const shown = Boolean(hit.kind) && !download;
+          const name = hit.name || (hit.kind ? 'whatsapp.' + (MEDIA_FILE[hit.kind] || 'bin') : 'whatsapp-file');
+          res.writeHead(200, {
+            'Content-Type': shown ? hit.kind : 'application/octet-stream',
+            'Content-Length': hit.bytes.length,
+            'Content-Disposition': shown ? 'inline' : `attachment; filename*=UTF-8''${encodeURIComponent(name)}`,
+            'X-Content-Type-Options': 'nosniff',
+            'Content-Security-Policy': "sandbox; default-src 'none'",
+            'Cache-Control': 'private, max-age=31536000, immutable',
+          });
+          res.end(hit.bytes);
+          return true;
+        }
+      } catch {}
+    }
+    // Fallback to legacy V1 wa-media-<site> cache on disk
+    const key = crypto.createHash('sha256').update(`${account}\n${chat}\n${msgId}`).digest('hex');
+    const mdir = path.join(dir, `wa-media-${targetSite}`);
+    let note, bytes;
+    try {
+      note = JSON.parse(fs.readFileSync(path.join(mdir, key + '.json'), 'utf8'));
+      bytes = fs.readFileSync(path.join(mdir, key + '.bin'));
+    } catch {
+      return sendJson(res, 404, { error: 'media-unavailable' });
+    }
+    const { mediaKind } = require('./openwa-link.cjs');
+    const kind = mediaKind(bytes, note.mime);
+    const shown = Boolean(kind) && !download;
+    const name = note.name || (kind ? 'whatsapp.' + (MEDIA_FILE[kind] || 'bin') : 'whatsapp-file');
+    res.writeHead(200, {
+      'Content-Type': shown ? kind : 'application/octet-stream',
+      'Content-Length': bytes.length,
+      'Content-Disposition': shown ? 'inline' : `attachment; filename*=UTF-8''${encodeURIComponent(name)}`,
+      'X-Content-Type-Options': 'nosniff',
+      'Content-Security-Policy': "sandbox; default-src 'none'",
+      'Cache-Control': 'private, max-age=31536000, immutable',
+    });
+    res.end(bytes);
+    return true;
+  }
+
+  // Strictly ZERO-PII numeric-only Tech Ops telemetry from live crm.db + wa_slots (never reads customer names, phones, JIDs, or texts).
+  async function buildPureV2TechOverview({ workspaces = null } = {}) {
+    const t = now();
+    const doc = sharedReadMaster(['sharedAiConfig', 'sharedPersonas']);
+    const sp = doc.data.sharedPersonas && typeof doc.data.sharedPersonas === 'object' ? doc.data.sharedPersonas : null;
+    const sharedPersonas = Array.isArray(sp?.list) ? sp.list : [];
+    const sharedDefaultPersona = sharedPersonas.some(p => p.id === sp?.defaultId) ? sp.defaultId : (sharedPersonas[0]?.id || '');
+    const rawAiCfg = doc.data.sharedAiConfig && typeof doc.data.sharedAiConfig === 'object' ? doc.data.sharedAiConfig : {};
+    const aiCfgEnabled = {};
+    for (const cap of AI_CAPS) aiCfgEnabled[cap] = rawAiCfg.enabled?.[cap] !== false;
+    const aiConfig = {
+      enabled: aiCfgEnabled,
+      readLanguage: typeof rawAiCfg.readLanguage === 'string' && rawAiCfg.readLanguage.trim() ? rawAiCfg.readLanguage.trim() : '中文',
+      tone: rawAiCfg.tone === 'friendly' ? 'friendly' : 'casual',
+      business: typeof rawAiCfg.business === 'string' ? rawAiCfg.business.slice(0, 600) : '',
+      sendGuard: rawAiCfg.sendGuard !== false,
+      updatedAt: typeof rawAiCfg.updatedAt === 'string' ? rawAiCfg.updatedAt : '',
+      updatedBy: typeof rawAiCfg.updatedBy === 'string' ? rawAiCfg.updatedBy : '',
+    };
+
+    const grouped = new Map();
+    const allUsers = site?.auth?.listUsers ? site.auth.listUsers() : [];
+    for (const account of allUsers) {
+      if (account.role !== 'agent' || !account.site) continue;
+      if (!grouped.has(account.site)) grouped.set(account.site, []);
+      grouped.get(account.site).push({ disabled: account.disabled });
+    }
+    const made = workspaces ? await workspaces.list().catch(() => null) : null;
+    const fileSize = fp => { try { return fs.statSync(fp).size; } catch { return 0; } };
+    const crmDbBytes = fileSize(path.join(dir, 'crm.db'));
+    const allSlots = router.listSlots({ includeDead: false });
+    const slotById = new Map(allSlots.map(s => [s.slotId, s]));
+
+    const totals = Object.fromEntries(AI_CAPS.map(id => [id, { calls: 0, inputChars: 0, outputChars: 0 }]));
+    let totalCalls = 0, totalInputChars = 0, totalOutputChars = 0, recentCount = 0, recentOk = 0;
+    const usageBySite = [];
+    const opsSites = [];
+
+    const custCountStmt = store.db.prepare('SELECT COUNT(*) AS c FROM customers WHERE owner_user_id = ?');
+    const msgCountStmt = store.db.prepare('SELECT COUNT(*) AS c FROM channel_messages WHERE slot_id = ?');
+    const routeCountStmt = store.db.prepare("SELECT COUNT(*) AS c FROM customer_wa_routes WHERE slot_id = ? AND status = 'active'");
+
+    for (const [id, emps] of [...grouped].sort(([a], [b]) => (a < b ? -1 : 1))) {
+      const disabled = emps.every(e => e.disabled);
+      const ws = made ? (made.sites.find(entry => entry.id === id)?.state || 'missing') : null;
+
+      // Numeric-only AI counters from live crm.db user_settings (fallback to legacy site-<id>.db if not yet written in V2)
+      const siteCaps = Object.fromEntries(AI_CAPS.map(c => [c, { calls: 0, inputChars: 0, outputChars: 0 }]));
+      let sCalls = 0, sIn = 0, sOut = 0;
+      const aiObj = store.getCompatKv(id, 'ai') || readLegacySiteAi(id);
+      if (aiObj && typeof aiObj === 'object') {
+        if (aiObj.totals && typeof aiObj.totals === 'object') {
+          for (const cap of AI_CAPS) {
+            const rec = aiObj.totals[cap];
+            if (!rec || typeof rec !== 'object') continue;
+            const c = Math.max(0, Number(rec.calls) || 0);
+            const ic = Math.max(0, Number(rec.inputChars) || 0);
+            const oc = Math.max(0, Number(rec.outputChars) || 0);
+            siteCaps[cap] = { calls: c, inputChars: ic, outputChars: oc };
+            totals[cap].calls += c; totals[cap].inputChars += ic; totals[cap].outputChars += oc;
+            sCalls += c; sIn += ic; sOut += oc;
+            totalCalls += c; totalInputChars += ic; totalOutputChars += oc;
+          }
+        }
+        if (Array.isArray(aiObj.usage)) {
+          for (const u of aiObj.usage) {
+            if (!u || typeof u !== 'object') continue;
+            recentCount += 1;
+            if (u.ok) recentOk += 1;
+          }
+        }
+      }
+      usageBySite.push({ siteId: id, disabled, calls: sCalls, inputChars: sIn, outputChars: sOut, byCapability: siteCaps });
+
+      const slot = slotById.get(id) || null;
+      const waStatus = slotWaStatus(id);
+      const accountCount = slot && (slot.connectionState === 'online' || Boolean(slot.phoneE164)) ? 1 : 0;
+      const onlineAccounts = slot && slot.connectionState === 'online' ? 1 : 0;
+      const totalChats = Number(custCountStmt.get(id)?.c) || 0;
+      const importedChats = Number(routeCountStmt.get(id)?.c) || 0;
+      const seenMessages = Number(msgCountStmt.get(id)?.c) || 0;
+
+      opsSites.push({
+        siteId: id,
+        disabled,
+        ...(ws ? { workspaceState: ws } : {}),
+        waStatus,
+        accountCount,
+        onlineAccounts,
+        totalChats,
+        importedChats,
+        deepSyncedChats: importedChats,
+        seenMessages,
+        eventCount: 0,
+        siteDbBytes: crmDbBytes,
+        waDbBytes: fileSize(path.join(dir, `wa-${id}.db`)),
+      });
+    }
+
+    const providerConfig = aiRelay.readProviderSummary(dir);
+    const aiSummary = {
+      text: providerConfig.text.configured
+        ? { configured: true, provider: providerConfig.text.providerName, model: providerConfig.text.model, ...(providerConfig.text.reasoning ? { reasoning: providerConfig.text.reasoning } : {}) }
+        : { configured: false, reason: providerConfig.text.reason },
+      voice: providerConfig.voice.configured
+        ? { configured: true, provider: providerConfig.voice.providerName, model: providerConfig.voice.model }
+        : { configured: false, reason: providerConfig.voice.reason },
+    };
+
+    return {
+      ai: aiSummary,
+      providerConfig,
+      sharedVersion: doc.version,
+      aiConfig,
+      personas: sharedPersonas,
+      defaultPersona: sharedDefaultPersona,
+      usage: { totals, totalCalls, totalInputChars, totalOutputChars, recentCount, recentOk, bySite: usageBySite },
+      ops: { provisioned: Boolean(workspaces), room: made?.room || null, sites: opsSites },
+      runtime: {
+        siteId: site?.siteId || 'master',
+        pureV2: true,
+        nodeVersion: process.version,
+        uptimeSec: Math.floor(process.uptime()),
+        cookieSecure: process.env.WA_SCRM_COOKIE_SECURE === '1',
+        tz: process.env.TZ || Intl.DateTimeFormat().resolvedOptions().timeZone || '',
+        crmDbBytes,
+        aiTranslationsDbBytes: fileSize(path.join(dir, 'ai-translations.db')),
+        deepSyncLimit: process.env.WA_SCRM_OPENWA_DEEP_LIMIT === undefined ? 2000 : Number(process.env.WA_SCRM_OPENWA_DEEP_LIMIT),
+        deepSyncPauseMs: process.env.WA_SCRM_OPENWA_DEEP_PAUSE_MS === undefined ? 4500 : Number(process.env.WA_SCRM_OPENWA_DEEP_PAUSE_MS),
+      },
+      generatedAt: t,
+    };
+  }
+
   return {
     handle,
     handleSiteCompat,
     onBridgeEvent,
     drain,
     buildCompatDocument,
+    buildPureV2SitesOverview,
+    buildPureV2SitesCustomers,
+    servePureV2SiteMedia,
+    buildPureV2TechOverview,
   };
 }
 

@@ -2,6 +2,8 @@
   // 100% inert when window.WA_SITE?.v2 !== true (V1 employees experience zero change).
   // When running on the V2 unified engine, keeps 100% of original V1 UI/UX intact and cleanly adds
   // native-styled Public/Rescue Pool, Global Order Center, and Customer Drawer ACL/12-Attribute card.
+  let renderV2Pool = () => '';
+  let renderV2Orders = () => '';
   (() => {
     const isV2 = () => Boolean(window.WA_SITE?.v2);
     const v2State = {
@@ -65,7 +67,8 @@
       if (ui.view === 'orders') render();
     }
 
-    function renderV2Pool() {
+    renderV2Pool = function() {
+      if (!isV2()) return '<section class="fid-page"><div class="fid-panel">当前工作区未启用 V2 统一中控。</div></section>';
       if (!v2State.pool.loaded && !v2State.pool.loading) loadV2Pool(false);
       const isMgr = ['admin', 'supervisor'].includes(window.WA_SITE?.user?.role);
       const items = v2State.pool.items || [];
@@ -95,7 +98,8 @@
       </div></section>`;
     }
 
-    function renderV2Orders() {
+    renderV2Orders = function() {
+      if (!isV2()) return '<section class="fid-page"><div class="fid-panel">当前工作区未启用 V2 统一中控。</div></section>';
       if (!v2State.orders.loaded && !v2State.orders.loading) loadV2Orders(false);
       const items = v2State.orders.items || [];
       const rows = items.map(o => `<tr>
@@ -114,8 +118,7 @@
       </div></section>`;
     }
 
-    pages.pool = renderV2Pool;
-    pages.orders = renderV2Orders;
+    // V2 pages registered directly via renderV2Pool / renderV2Orders in render() pages map.
 
     // Native V2 enrichment card appended inside existing customer 360° profile panel (only in V2 mode)
     if (typeof profileHTML === 'function') {

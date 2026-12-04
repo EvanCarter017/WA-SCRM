@@ -16,7 +16,7 @@ const site = process.env.WA_SCRM_DATA_DIR
   ? require('./site-api.cjs').create({ dir: process.env.WA_SCRM_DATA_DIR, siteId: process.env.WA_SCRM_SITE_ID || 'default', workspaces: require('./site-provisioner.cjs').clientFromEnv() })
   : null;
 const crmV2 = site && (site.siteId === 'master' || site.siteId === 'default')
-  ? require('./crm-v2-api.cjs').createCrmV2Api({ dir: process.env.WA_SCRM_DATA_DIR, site })
+  ? require('./crm-v2-api.cjs').createCrmV2Api({ dir: process.env.WA_SCRM_DATA_DIR, site, workspaces: site.workspaces })
   : null;
 const waLink = site ? require('./openwa-link.cjs').create({ dir: process.env.WA_SCRM_DATA_DIR, siteId: site.siteId, site }) : null;
 // A sub-site's server also answers under the sub-site's name, for its data and its WhatsApp link:
@@ -39,7 +39,7 @@ const SEC_HEADERS = {
   'X-Frame-Options': 'SAMEORIGIN',
   'Referrer-Policy': 'same-origin',
 };
-const PAGE_CSP = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' data: blob:; font-src 'self' data:; connect-src 'self'; frame-ancestors 'sameorigin'";
+const PAGE_CSP = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' data: blob:; font-src 'self' data:; connect-src 'self'; frame-ancestors 'self'";
 const BLOCKED_STATIC = /^\/(.*\.md|design\.html|interaction-validation\.json)$/i;
 
 function sendJson(res, status, body) {
@@ -136,6 +136,8 @@ const server = http.createServer(async (req, res) => {
     const siteCompatMatch = crmV2?.pureV2 ? pathname.match(/^\/site\/([a-z0-9][a-z0-9-]*)\/api\/(data|wa\/.*)$/) : null;
     if (siteCompatMatch) {
       await crmV2.handleSiteCompat(req, res, siteCompatMatch[1], '/' + siteCompatMatch[2]);
+    } else if (crmV2?.pureV2 && crmV2.isPureV2SiteRoute(pathname, req.method)) {
+      await crmV2.handlePureV2SiteRoute(req, res, pathname);
     } else if (crmV2?.pureV2 && (pathname === '/api/data' || pathname.startsWith('/api/wa/'))) {
       await crmV2.handle(req, res, '/api/v2/compat' + pathname.slice('/api'.length));
     } else if (isV2Route(pathname)) {

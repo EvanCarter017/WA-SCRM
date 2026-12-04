@@ -151,6 +151,7 @@ function sanitizeSlotForTech(slot) {
 function createCrmV2Api({
   dir,
   site,
+  workspaces = null,
   now = () => Date.now(),
   hubSecret = process.env.WA_SCRM_HUB_SECRET || '',
   emailConfigured = Boolean(process.env.WA_SCRM_EMAIL_PROVIDER),
@@ -1403,9 +1404,89 @@ function createCrmV2Api({
     }
   }
 
+  const PURE_V2_SITE_ROUTES = new Set([
+    '/api/auth/sites/overview',
+    '/api/auth/sites/customers',
+    '/api/auth/sites/data',
+    '/api/auth/sites/media',
+    '/api/site/tech/overview',
+    '/tech/api/site/tech/overview',
+  ]);
+  const isPureV2SiteRoute = (pathname, method = 'GET') => method === 'GET' && PURE_V2_SITE_ROUTES.has(pathname);
+
+  async function handlePureV2SiteRoute(req, res, pathname) {
+    const url = new URL(req.url || '/', 'http://localhost');
+    const parseTz = () => {
+      const rawTz = url.searchParams.get('tzOffset');
+      const parsedTz = rawTz !== null && /^-?\d+$/.test(rawTz.trim()) ? Number(rawTz.trim()) : undefined;
+      return Number.isFinite(parsedTz) && parsedTz >= -840 && parsedTz <= 840 ? parsedTz : undefined;
+    };
+    try {
+      if (pathname === '/api/site/tech/overview' || pathname === '/tech/api/site/tech/overview') {
+        if (pathname.startsWith('/tech/')) req._techScope = true;
+        const actor = requireTechOp(req);
+        const body = await compat.buildPureV2TechOverview({ workspaces: workspaces || site?.workspaces || null });
+        console.log(`site tech overview read (pure-v2) user=${actor.username} sites=${body.ops.sites.length}`);
+        return sendJson(res, 200, body);
+      }
+      if (pathname === '/api/auth/sites/overview') {
+        const actor = requireManager(req);
+        const body = await compat.buildPureV2SitesOverview({ workspaces: workspaces || site?.workspaces || null, tzOffset: parseTz() });
+        console.log(`site overview read (pure-v2) user=${actor.username} sites=${body.sites.length}`);
+        return sendJson(res, 200, body);
+      }
+      if (pathname === '/api/auth/sites/customers') {
+        const actor = requireManager(req);
+        const body = compat.buildPureV2SitesCustomers({ tzOffset: parseTz() });
+        console.log(`site customers read (pure-v2) user=${actor.username} customers=${body.totalCustomers} collisions=${body.collisionPhones}`);
+        return sendJson(res, 200, body);
+      }
+      if (pathname === '/api/auth/sites/data') {
+        const actor = requireManager(req);
+        const targetSite = url.searchParams.get('site') || '';
+        if (!/^[a-z0-9][a-z0-9-]{0,39}$/.test(targetSite) || ['master', 'gateway', 'provisioner'].includes(targetSite)) {
+          throw Object.assign(new Error('invalid-request'), { code: 'invalid-request' });
+        }
+        const asked = url.searchParams.get('fields');
+        const fields = asked === null ? null : asked.split(',');
+        if (fields && (fields.length > 20 || !fields.every(f => /^[A-Za-z][A-Za-z0-9]{0,39}$/.test(f)))) {
+          throw Object.assign(new Error('invalid-request'), { code: 'invalid-request' });
+        }
+        const doc = compat.buildCompatDocument({ username: targetSite, name: targetSite, role: 'agent' });
+        console.log(`site data read (pure-v2) user=${actor.username} role=${actor.role} site=${targetSite} fields=${fields ? fields.join(',') : 'all'}`);
+        if (!fields) return sendJson(res, 200, doc);
+        const slim = {};
+        for (const f of fields) if (Object.hasOwn(doc.data, f)) slim[f] = doc.data[f];
+        return sendJson(res, 200, { version: doc.version, data: slim });
+      }
+      if (pathname === '/api/auth/sites/media') {
+        requireManager(req);
+        const targetSite = url.searchParams.get('site') || '';
+        const account = url.searchParams.get('account') || '';
+        const chat = url.searchParams.get('chat') || '';
+        const msgId = url.searchParams.get('id') || '';
+        if (!/^[a-z0-9][a-z0-9-]{0,39}$/.test(targetSite) || ['master', 'gateway', 'provisioner'].includes(targetSite) || !account || !chat || !msgId) {
+          throw Object.assign(new Error('invalid-request'), { code: 'invalid-request' });
+        }
+        return await compat.servePureV2SiteMedia(req, res, {
+          targetSite, account, chat, msgId,
+          download: url.searchParams.get('download') === '1',
+        });
+      }
+      return sendJson(res, 404, { error: 'not-found' });
+    } catch (err) {
+      const code = err?.code || 'internal';
+      const status = ERROR_STATUS[code] || 500;
+      if (status === 500) console.error(`pure-v2 site route failed route=${req.method} ${pathname} error=${err?.code || err?.message || err}`);
+      return sendJson(res, status, { error: code });
+    }
+  }
+
   return {
     handle,
     handleSiteCompat,
+    isPureV2SiteRoute,
+    handlePureV2SiteRoute,
     pureV2,
     store,
     perms,

@@ -1717,7 +1717,7 @@ function create({ dir, siteId = 'default', now, workspaces = null }) {
     }
   }
 
-  return { handle, authenticate, allows, auth, data, siteId, close: () => { auth.close(); data.close(); if (sharedStore && sharedStore !== data) sharedStore.close(); if (materialsStore) materialsStore.close(); if (hooksStore) hooksStore.close(); } };
+  return { handle, authenticate, allows, auth, data, siteId, workspaces, close: () => { auth.close(); data.close(); if (sharedStore && sharedStore !== data) sharedStore.close(); if (materialsStore) materialsStore.close(); if (hooksStore) hooksStore.close(); } };
 }
 
 module.exports = { create, COOKIE, TECH_COOKIE, SITE_COOKIE };

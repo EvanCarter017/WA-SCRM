@@ -5,7 +5,7 @@ window.WA_START = () => {
   const UI_KEY=KEY+':'+window.WA_SITE.user.username;
   let saved=null;try{saved=JSON.parse(localStorage.getItem(UI_KEY)||'null')}catch(e){}
   let data=window.WA_SITE.data;
-  const views={dashboard:'首页',inbox:'会话管理',numbers:'号码管理',customers:'客户列表',followups:'跟进闭环','chat-records':'聊天记录',tags:'标签管理','tag-stats':'标签统计',materials:'素材管理',team:'组织架构',members:'账号管理',ai:'AI 能力',prices:'价格表'};
+  const views={dashboard:'首页',inbox:'会话管理',numbers:'号码管理',customers:'客户列表',followups:'跟进闭环','chat-records':'聊天记录',tags:'标签管理','tag-stats':'标签统计',materials:'素材管理',pool:'公海抢救池',orders:'全局订单',team:'组织架构',members:'账号管理',ai:'AI 能力',prices:'价格表'};
   const defaultTab=new URLSearchParams(location.search).get('tab'),defaultView=defaultTab==='numbers'?'numbers':defaultTab==='chat'?'inbox':'dashboard';
   const initialRouteView=()=>{const r=window.WA_ROUTER?.current();if(r&&r.scope==='agent'&&r.view&&Object.hasOwn(views,r.view))return r.view;const h=location.hash.slice(1);return Object.hasOwn(views,h)?h:defaultView;};
   const subsiteMember=data.members.find(m=>m.id===window.WA_SITE.user.username);
@@ -464,7 +464,7 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
     if(!renderSignInState())return;
     const active=document.activeElement,action=active?.dataset?.action,actionId=active?.dataset?.id,activeId=active?.id,stage=active?.dataset?.stage,nav=active?.dataset?.nav;
     const old=$('#messages'),position=old?{customer:old.dataset.customer,top:old.scrollTop,bottom:old.scrollHeight-old.clientHeight-old.scrollTop}:null;
-    renderNav();const pages={dashboard:renderDashboard,numbers:renderOpenwaNumbers,inbox:renderInbox,accounts:renderAccounts,customers:renderCustomers,tags:renderTags,followups:renderFollowups,team:renderTeam,members:renderMembers,'chat-records':renderChatRecords,'tag-stats':renderTagStats,materials:renderMaterials,ai:renderAiPage,prices:renderPriceList};
+    renderNav();const pages={dashboard:renderDashboard,numbers:renderOpenwaNumbers,inbox:renderInbox,accounts:renderAccounts,customers:renderCustomers,tags:renderTags,followups:renderFollowups,team:renderTeam,members:renderMembers,'chat-records':renderChatRecords,'tag-stats':renderTagStats,materials:renderMaterials,pool:renderV2Pool,orders:renderV2Orders,ai:renderAiPage,prices:renderPriceList};
     $('#view').innerHTML=pages[ui.view]();paintIcons();
     if(ui.view==='inbox')requestAnimationFrame(()=>{const el=$('#messages');if(el)el.scrollTop=position&&position.customer===el.dataset.customer&&position.bottom>40?position.top:el.scrollHeight});
     let target=activeId?document.getElementById(activeId):null;
@@ -12095,6 +12095,8 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
   // 100% inert when window.WA_SITE?.v2 !== true (V1 employees experience zero change).
   // When running on the V2 unified engine, keeps 100% of original V1 UI/UX intact and cleanly adds
   // native-styled Public/Rescue Pool, Global Order Center, and Customer Drawer ACL/12-Attribute card.
+  let renderV2Pool = () => '';
+  let renderV2Orders = () => '';
   (() => {
     const isV2 = () => Boolean(window.WA_SITE?.v2);
     const v2State = {
@@ -12158,7 +12160,8 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
       if (ui.view === 'orders') render();
     }
 
-    function renderV2Pool() {
+    renderV2Pool = function() {
+      if (!isV2()) return '<section class="fid-page"><div class="fid-panel">当前工作区未启用 V2 统一中控。</div></section>';
       if (!v2State.pool.loaded && !v2State.pool.loading) loadV2Pool(false);
       const isMgr = ['admin', 'supervisor'].includes(window.WA_SITE?.user?.role);
       const items = v2State.pool.items || [];
@@ -12188,7 +12191,8 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
       </div></section>`;
     }
 
-    function renderV2Orders() {
+    renderV2Orders = function() {
+      if (!isV2()) return '<section class="fid-page"><div class="fid-panel">当前工作区未启用 V2 统一中控。</div></section>';
       if (!v2State.orders.loaded && !v2State.orders.loading) loadV2Orders(false);
       const items = v2State.orders.items || [];
       const rows = items.map(o => `<tr>
@@ -12207,8 +12211,7 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
       </div></section>`;
     }
 
-    pages.pool = renderV2Pool;
-    pages.orders = renderV2Orders;
+    // V2 pages registered directly via renderV2Pool / renderV2Orders in render() pages map.
 
     // Native V2 enrichment card appended inside existing customer 360° profile panel (only in V2 mode)
     if (typeof profileHTML === 'function') {

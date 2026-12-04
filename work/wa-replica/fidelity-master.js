@@ -553,8 +553,8 @@
     const pager = list.length > d.pageSize
       ? `<div class="ms-dir-pager"><span>共匹配 <strong>${list.length}</strong> 位客户（第 ${d.page + 1} / ${maxPage + 1} 页）</span><div class="ms-pager-btns"><button type="button" class="fid-btn slim" data-master="dirPage" data-id="-1" ${d.page <= 0 ? 'disabled' : ''}>${icon('ChevronLeft')}上一页</button><button type="button" class="fid-btn slim" data-master="dirPage" data-id="1" ${d.page >= maxPage ? 'disabled' : ''}>下一页${icon('ChevronRight')}</button></div></div>`
       : `<div class="ms-dir-pager"><span>共匹配 <strong>${list.length}</strong> 位客户（全团共 ${d.totalCustomers} 位）</span></div>`;
-    const dirCards = pageItems.length
-      ? `<div class="mob-card-list mob-master-dir">${pageItems.map(c => {
+    const dirCards = slice.length
+      ? `<div class="mob-card-list mob-master-dir">${slice.map(c => {
           const stLabel = STATUS_MAP[c.customerStatus] || '';
           const stCls = c.customerStatus === 'converted' ? 'ok' : c.customerStatus === 'abandoned' ? 'hot' : 'neutral';
           return `<article class="mob-card${c.collision ? ' is-overdue' : ''}">
@@ -1523,7 +1523,7 @@
     if (state.open) {
       mainBody = siteHTML();
     } else if (state.tab === 'v2') {
-      mainBody = `<div class="fid-master-bar"><div><h1>${esc(curTitle)}</h1><p>${esc(curDesc)}</p></div><div class="ms-bar-ops"><button type="button" class="fid-btn gradient" data-master="v2OpenWorkspace">${icon('MessageSquare')}进入 V2 工作台体验</button>${state.user?.role === 'admin' ? `<button type="button" class="fid-btn" data-master="v2LiveSync"${state.v2.dryRunBusy ? ' disabled' : ''}>${icon('RefreshCw')}一键增量同步 V1 资料</button>` : ''}<button type="button" class="fid-btn blue" data-master="v2DryRun"${state.v2.dryRunBusy ? ' disabled' : ''}>${icon('Sparkles')}${state.v2.dryRunBusy ? '演练中…' : '运行 V1→V2 只读迁移演练'}</button><button type="button" class="fid-btn" data-master="reload">${icon('RefreshCw')}刷新</button></div></div>${v2HTML()}`;
+      mainBody = `<div class="fid-master-bar"><div><h1>${esc(curTitle)}</h1><p>${esc(curDesc)}</p></div><div class="ms-bar-ops"><button type="button" class="fid-btn gradient" data-master="v2OpenWorkspace">${icon('MessageSquare')}进入 V2 工作台</button>${state.user?.role === 'admin' ? `<button type="button" class="fid-btn" data-master="v2LiveSync"${state.v2.dryRunBusy ? ' disabled' : ''}>${icon('RefreshCw')}一键增量同步 V1 资料</button>` : ''}<button type="button" class="fid-btn blue" data-master="v2DryRun"${state.v2.dryRunBusy ? ' disabled' : ''}>${icon('Sparkles')}${state.v2.dryRunBusy ? '演练中…' : '运行 V1→V2 只读迁移演练'}</button><button type="button" class="fid-btn" data-master="reload">${icon('RefreshCw')}刷新</button></div></div>${v2HTML()}`;
     } else if (state.tab === 'directory') {
       mainBody = `<div class="fid-master-bar"><div><h1>${esc(curTitle)}</h1><p>${esc(curDesc)}</p></div><div class="ms-bar-ops"><button type="button" class="fid-btn" data-master="reload">${icon('RefreshCw')}刷新全团数据</button></div></div>${directoryHTML()}`;
     } else if (state.tab === 'shared') {
@@ -2465,9 +2465,10 @@
       load(true);
     });
     }
+    if (state.tab === 'v2') loadV2(false);
     return load().then(() => {
       if (!state.active) return;
-      if (state.tab === 'v2') loadV2(false);
+      if (state.tab === 'v2' && !state.v2.loaded && !state.v2.loading) loadV2(false);
       if (initRoute?.name === 'master.chat' && initRoute.params.siteId) {
         return openSite(initRoute.params.siteId, initRoute.params.customerId || '', 'all', 'overview', { fromRoute: true });
       }

@@ -1713,3 +1713,94 @@ test('Compat full V1 parity regression: normalized data.ai (no aiSettings TypeEr
     cleanup(dir);
   }
 });
+
+test('Pure-V2 high-availability regressions: built app.js/master.js/CSP + live crm.db overview, directory, data, and zero-PII tech overview', async () => {
+  // 1) Static regression guards for built frontend & CSP header
+  const appJs = fs.readFileSync(path.resolve(__dirname, '../../outputs/wa-replica-prototype/app.js'), 'utf8');
+  const masterJs = fs.readFileSync(path.resolve(__dirname, '../../outputs/wa-replica-prototype/master.js'), 'utf8');
+  const serveJs = fs.readFileSync(path.resolve(__dirname, 'serve.cjs'), 'utf8');
+  assert.ok(appJs.includes("pool:'公海抢救池',orders:'全局订单'"), 'app.js views must include pool & orders for initialRouteView');
+  assert.ok(appJs.includes('pool:renderV2Pool,orders:renderV2Orders'), 'app.js render() pages map must register renderV2Pool & renderV2Orders');
+  assert.ok(!appJs.includes('pages.pool ='), 'app.js must NOT assign undefined outer pages.pool');
+  assert.ok(!/\bpageItems\b/.test(masterJs), 'master.js must NOT reference undefined pageItems');
+  assert.ok(serveJs.includes("frame-ancestors 'self'") && !serveJs.includes("frame-ancestors 'sameorigin'"), 'serve.cjs CSP must use valid frame-ancestors self');
+
+  // 2) Live Pure-V2 /api/auth/sites/overview, /customers, /data & /tech/api/site/tech/overview read crm.db (not frozen site-*.db)
+  const dir = tmpDir('wa-scrm-purev2-live-');
+  const site = siteApi.create({ dir, siteId: 'master' });
+  const v2 = createCrmV2Api({ dir, site, enableBridge: false, pureV2: true });
+  await site.auth.createUser({ username: 'admin', name: 'Admin', role: 'admin', password: 'Password123!', mustChange: false });
+  await site.auth.createUser({ username: 'techops', name: 'Tech', role: 'tech', password: 'Password123!', mustChange: false });
+  await site.auth.createUser({ username: 'mango', name: 'Mango', role: 'agent', site: 'mango', password: 'Password123!', mustChange: false });
+  await site.auth.createUser({ username: 'digua', name: 'Digua', role: 'agent', site: 'digua', password: 'Password123!', mustChange: false });
+
+  const adminToken = (await site.auth.signIn('admin', 'Password123!')).token;
+  const techToken = (await site.auth.signIn('techops', 'Password123!')).token;
+  const mangoToken = (await site.auth.signIn('mango', 'Password123!')).token;
+
+  v2.router.registerSlot({ slotId: 'mango', poolTag: 'default', lifecycleStage: 'active', connectionState: 'online', phoneE164: '+13032461035' });
+  v2.router.registerSlot({ slotId: 'digua', poolTag: 'default', lifecycleStage: 'active', connectionState: 'offline', phoneE164: '' });
+  const { cuid } = v2.store.upsertCustomer({ name: 'Live V2 Buyer', phone: '+14155551234', ownerUserId: 'mango', tier: 'S', customerStatus: 'converted' });
+  v2.router.lockRoute({ cuid, slotId: 'mango', targetJid: '14155551234@c.us', isPrimary: true });
+  v2.store.appendMessage({ cuid, channel: 'whatsapp', slotId: 'mango', direction: 'in', bodyText: 'Hello V2 live!', externalMsgId: 'wamid_live_1' });
+
+  const server = http.createServer((req, res) => {
+    const pathname = new URL(req.url, 'http://localhost').pathname;
+    if (v2.isPureV2SiteRoute(pathname, req.method)) return v2.handlePureV2SiteRoute(req, res, pathname);
+    const m = pathname.match(/^\/site\/([a-z0-9][a-z0-9-]*)\/api\/(data|wa\/.*)$/);
+    if (m) return v2.handleSiteCompat(req, res, m[1], '/' + m[2]);
+    v2.handle(req, res, pathname);
+  });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  const url = `http://127.0.0.1:${server.address().port}`;
+  const call = async (p, token) => {
+    const res = await fetch(url + p, { headers: { Cookie: `${siteApi.COOKIE}=${token}; ${siteApi.TECH_COOKIE}=${token}` } });
+    return { status: res.status, body: await res.json().catch(() => ({})) };
+  };
+
+  try {
+    const ov = await call('/api/auth/sites/overview', adminToken);
+    assert.equal(ov.status, 200);
+    const mSite = ov.body.sites.find(s => s.siteId === 'mango');
+    const dSite = ov.body.sites.find(s => s.siteId === 'digua');
+    assert.equal(mSite.totalCustomers, 1);
+    assert.equal(mSite.convertedCount, 1);
+    assert.equal(mSite.waStatus, 'online');
+    assert.equal(dSite.waStatus, 'unlinked', 'unlinked slot without phone must be unlinked, not reconnect');
+
+    // Unlinked site /site/digua/api/wa/status must omit unlinked slots so master effectiveWaStatus stays unlinked!
+    const dWa = await call('/site/digua/api/wa/status', adminToken);
+    assert.equal(dWa.status, 200);
+    assert.equal(dWa.body.accounts.length, 0);
+
+    const dirRes = await call('/api/auth/sites/customers', adminToken);
+    assert.equal(dirRes.status, 200);
+    assert.equal(dirRes.body.totalCustomers, 1);
+    assert.equal(dirRes.body.customers[0].name, 'Live V2 Buyer');
+
+    const dataRes = await call('/api/auth/sites/data?site=mango', adminToken);
+    assert.equal(dataRes.status, 200);
+    assert.equal(dataRes.body.data.customers.length, 1);
+
+    // Tech role strictly 403 on business endpoints, 200 zero-PII on /tech/api/site/tech/overview
+    assert.equal((await call('/api/auth/sites/overview', techToken)).status, 403);
+    assert.equal((await call('/api/auth/sites/customers', techToken)).status, 403);
+    assert.equal((await call('/api/auth/sites/data?site=mango', techToken)).status, 403);
+    assert.equal((await call('/api/auth/sites/overview', mangoToken)).status, 403);
+
+    const techOv = await call('/tech/api/site/tech/overview', techToken);
+    assert.equal(techOv.status, 200);
+    assert.equal(techOv.body.runtime.pureV2, true);
+    const techRaw = JSON.stringify(techOv.body);
+    assert.ok(!techRaw.includes('Live V2 Buyer') && !techRaw.includes('14155551234') && !techRaw.includes('Hello V2 live!'), 'tech overview must contain ZERO customer PII');
+    const techMango = techOv.body.ops.sites.find(s => s.siteId === 'mango');
+    assert.equal(techMango.totalChats, 1);
+    assert.equal(techMango.seenMessages, 1);
+    assert.equal(techMango.waStatus, 'online');
+  } finally {
+    await new Promise(r => server.close(r));
+    v2.close();
+    site.close();
+    cleanup(dir);
+  }
+});
