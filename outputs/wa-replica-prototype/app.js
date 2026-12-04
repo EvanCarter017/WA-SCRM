@@ -3318,7 +3318,7 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
       ${tile('图片 / 文件', '相册或附件', 'Image', 'data-action="openwaPickFile"', 'is-emerald')}
       ${tile('素材库', '公共与个人', 'Images', 'data-action="materialsPick"', 'is-blue')}
       ${tile('价格表报价', '多选算总价', 'ListOrdered', 'data-action="priceQuote"', 'is-amber')}
-      ${tile('AI 改写', '3条候选回复', 'Sparkles', 'data-ai-rewrite', 'is-violet')}
+      ${tile('AI 助手', '指令生成回复', 'Sparkles', 'data-ai-rewrite', 'is-violet')}
       ${tile('客户语言', langLabel || '默认英语', 'Languages', `data-action="mobPickLanguage" data-id="${esc(c.id)}"`, 'is-sky')}
       ${tile('发送保护', guardOn ? '已开启' : '已关闭', 'ShieldCheck', 'data-ai-guard="1"', guardOn ? 'is-emerald' : '')}
       ${tile('客户标签', `${(c.tags || []).length} 个标签`, 'Tags', `data-action="assignTags" data-id="${esc(c.id)}"`, 'is-rose')}
@@ -10617,14 +10617,68 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
   }
   function aiRewriteContext(c) {
     return conversationMessages(c)
-      .filter(m => !m.revoked)
+      .filter(m => !m.revoked && m.type !== 'handoff' && m.side !== 'sys')
       .slice(-12)
       .map(m => {
-        const raw = aiVoiceText(m) || (typeof openwaCaption === 'function' ? openwaCaption(c, m) : String(m.text || '')).trim();
-        if (!raw || raw === openwaMediaText[m.type] || raw === '[消息]') return null;
-        return { from: m.side === 'out' ? 'me' : 'customer', text: raw.slice(0, 300) };
+        const mediaTag = (typeof openwaMediaText === 'object' && openwaMediaText && openwaMediaText[m.type]) || '';
+        const raw = (aiVoiceText(m) || (typeof openwaCaption === 'function' ? openwaCaption(c, m) : String(m.text || ''))).trim();
+        let text = raw;
+        if (!text || text === '[消息]') text = mediaTag;
+        else if (mediaTag && text !== mediaTag && !text.startsWith(mediaTag)) text = `${mediaTag} ${text}`;
+        if (!text) return null;
+        return { from: m.side === 'out' ? 'me' : 'customer', text: text.slice(0, 300) };
       })
       .filter(Boolean);
+  }
+  function aiCustomerDossierContext(c) {
+    if (!c) return '';
+    const parts = [];
+    const rawName = String(c.name || '').trim();
+    const nameDigits = typeof fidPhoneDigits === 'function' ? fidPhoneDigits(rawName) : rawName.replace(/\D/g, '');
+    const phoneDigits = typeof fidPhoneDigits === 'function' ? fidPhoneDigits(c.phone) : String(c.phone || '').replace(/\D/g, '');
+    const looksLikePhone = !rawName || (nameDigits && phoneDigits && nameDigits === phoneDigits) || /^[\d+\s().-]{6,}$/.test(rawName);
+    parts.push(looksLikePhone ? '客户姓名：未知（勿把手机号当姓名称呼）' : `客户姓名：${rawName.slice(0, 40)}`);
+    const statusMap = { converted: '已成交', abandoned: '弃单', organic: '自然线索' };
+    if (c.customerStatus) parts.push(`状态：${statusMap[c.customerStatus] || String(c.customerStatus).trim()}`);
+    if (c.tier) parts.push(`意向等级：${String(c.tier).trim()}`);
+    if (c.source) parts.push(`来源：${String(c.source).trim().slice(0, 40)}`);
+    const tagNames = (Array.isArray(c.tags) ? c.tags : [])
+      .map(id => (typeof tag === 'function' ? tag(id)?.name : '') || '')
+      .filter(Boolean)
+      .slice(0, 6);
+    if (tagNames.length) parts.push(`标签：${tagNames.join('、')}`);
+    const shipMap = { pending: '待发货', shipped: '已发货', delivered: '已签收', problem: '异常' };
+    const orders = (Array.isArray(c.orders) ? c.orders : [])
+      .slice()
+      .sort((a, b) => (Date.parse(b?.placedAt || '') || 0) - (Date.parse(a?.placedAt || '') || 0))
+      .slice(0, 2)
+      .map(o => {
+        const no = String(o?.number || o?.no || '').trim();
+        const st = String(o?.shipping || o?.status || '').trim();
+        const stLabel = st ? (shipMap[st] || st) : '';
+        if (!no && !stLabel) return '';
+        return no ? (stLabel ? `${no}(${stLabel})` : no) : stLabel;
+      })
+      .filter(Boolean);
+    if (orders.length) parts.push(`订单：${orders.join('、')}`);
+    const msgs = conversationMessages(c).filter(m => !m.revoked && m.type !== 'handoff' && m.side !== 'sys');
+    const inbound = msgs.filter(m => m.side === 'in');
+    if (!inbound.length) {
+      parts.push('冷启动状态：客户尚未回复过任何消息（严格控制简短自然破冰）');
+    } else {
+      const lastIn = inbound[inbound.length - 1];
+      const lastAt = typeof lastIn.at === 'number' ? lastIn.at : Date.parse(lastIn.at || '');
+      const gapHrs = Number.isFinite(lastAt) ? Math.max(0, Math.round((Date.now() - lastAt) / 3600000)) : null;
+      const gapText = gapHrs === null ? '' : (gapHrs >= 24 ? `，距上次回复约${Math.round(gapHrs / 24)}天` : `，距上次回复约${gapHrs}小时`);
+      parts.push(`最近互动：客户已回复${inbound.length}条${gapText}`);
+    }
+    const notes = String(c.notes || '').replace(/\s+/g, ' ').trim();
+    const base = parts.join('；');
+    if (!notes) return base.slice(0, 600);
+    const prefix = base ? `${base}；私密备注：` : '私密备注：';
+    const remain = 600 - prefix.length;
+    if (remain <= 0) return base.slice(0, 600);
+    return prefix + notes.slice(0, remain);
   }
   function aiClearCandidates(customerId, redraw = true) {
     if (!customerId || !aiCandidates.has(customerId)) return;
@@ -10646,16 +10700,18 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
     const batch = aiCandidates.get(customerId);
     return batch?.sending && batch.sendingRequestId ? { requestId: batch.sendingRequestId, text: batch.sendingText } : null;
   }
-  // The chip in the toolbar of the message box. Shown while the relay is in use and 改写回复 is switched on.
+  // The chip in the toolbar of the message box. Shown while the relay is in use and reply.rewrite is switched on.
   function aiRewriteButton() {
     if (aiRuntime.provider !== 'server' || !aiCapEnabled('reply.rewrite')) return '';
-    return `<button type="button" class="composer-chip" data-ai-rewrite aria-label="改写回复" title="按你的要求和人设生成 3 条候选回复气泡">${icon('Sparkles')}<span>改写</span></button>`;
+    return `<button type="button" class="composer-chip" data-ai-rewrite aria-label="AI 指令助手" title="输入框写给 AI 的指令（如：我要跟进这个客户）直接点此生成；留空点击可打开快捷指令与人设面板">${icon('Sparkles')}<span>AI 助手</span></button>`;
   }
-  // The dialog of the chip: keeps persona selector (managed in AI 能力), quick chips, and instruction.
+  // Quick command chips shown in the AI 指令助手 dialog.
   const AI_REWRITE_CHIPS = [
-    ['更地道礼貌', '改写得更地道、自然礼貌，保持原意不变'],
-    ['简短催单', '改写得更简短友好，温和提醒客户确认下单'],
-    ['售后安抚', '语气更真诚体贴，先安抚客户情绪并清晰说明处理方案'],
+    ['跟进这个客户', '结合历史聊天记录和客户状态，自然跟进这个客户并引导回复'],
+    ['首次简短破冰', '客户尚未回复或刚联系，按冷启动防封原则发一条简短自然的首次破冰消息'],
+    ['推进下单/凑单', '自然推进客户确认下单，顺带温和引导选款或凑单'],
+    ['打消信任顾虑', '针对客户关心的纯度、品质、安全或真伪顾虑，专业真诚地打消疑虑'],
+    ['物流/售后安抚', '先真诚安抚情绪，清晰告知当前物流或售后处理思路，给客户安全感'],
   ];
   function aiCleanRepName(raw) {
     return String(raw || '').replace(/[\r\n\t]+/g, ' ').replace(/\s+/g, ' ').trim().slice(0, AI_REP_NAME_MAX);
@@ -10706,32 +10762,72 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
     toast(next ? `已保存对外英文名：${next}` : '已清空对外英文名，将沿用人设默认名。');
   };
 
-  function aiRewriteOpen() {
-    const c = selectedCustomer(), box = $('#composer-text'), text = box ? box.value.trim() : '';
+  function aiClearComposerCommand(c) {
+    const box = $('#composer-text');
+    if (box) {
+      box.value = '';
+      aiResizeComposer();
+    }
     if (!c) return;
-    if (aiRuntime.provider !== 'server') return toast('没有可用的 AI 服务，无法改写。');
+    aiDraftPending.delete(c.id);
+    const d = draft(c);
+    if (d) {
+      d.text = '';
+      d.translated = '';
+      d.source = '';
+      delete d.rewritten;
+      delete d.meaning;
+    }
+    aiRefreshDraftPreview(c);
+    aiSyncTranslateBtn(c);
+    if (typeof updateSendState === 'function') updateSendState(c);
+    persist();
+  }
+
+  function aiRewriteTrigger() {
+    const c = selectedCustomer();
+    if (!c) return;
+    if (aiRuntime.provider !== 'server') return toast('没有可用的 AI 服务，无法调用 AI 助手。');
+    if (!aiCustomerLanguage(c)) return toast('当前会话已设为发原文，请先在上方选择目标语言。');
+    if (aiCandidates.get(c.id)?.sending) return toast('候选回复正在发送，请稍候。');
+    const box = $('#composer-text');
+    const raw = (box ? box.value : (draft(c)?.text || '')).replace(/\s+/g, ' ').trim();
+    if (raw && raw.length <= AI_INSTRUCTION_MAX) {
+      aiClearComposerCommand(c);
+      aiGenerateCandidates(c, { text: '', instruction: raw, persona: aiChatPersona(c) });
+      return;
+    }
+    aiRewriteOpen('');
+  }
+
+  function aiRewriteOpen(presetInstruction = '') {
+    const c = selectedCustomer(), box = $('#composer-text'), rawDraft = (box ? box.value : (draft(c)?.text || '')).trim();
+    if (!c) return;
+    if (aiRuntime.provider !== 'server') return toast('没有可用的 AI 服务，无法调用 AI 助手。');
     if (!aiCustomerLanguage(c)) return toast('当前会话已设为发原文，请先在上方选择目标语言。');
     if (aiCandidates.get(c.id)?.sending) return toast('候选回复正在发送，请稍候。');
     const effective = aiEffectivePersonas(), chosen = aiChatPersona(c)?.id || 'none';
     const personas = effective.list.map(persona => option(persona.id, persona.id === effective.defaultId ? `${persona.name}（默认）` : persona.name, chosen)).join('');
     const chips = AI_REWRITE_CHIPS.map(([label, prompt]) => `<button type="button" class="ai-rewrite-chip" data-ai-rewrite-chip="${esc(prompt)}">${esc(label)}</button>`).join('');
     const prevBatch = aiCandidates.get(c.id);
-    const intro = text
-      ? `将基于输入框内容生成 3 条${aiCustomerLanguage(c)}候选草稿气泡显示在聊天区底部，附中文意思，选定后可修改或直接发送。`
-      : `输入框为空：将结合最近聊天记录生成 3 条${aiCustomerLanguage(c)}候选回复气泡显示在聊天区底部，选定后可修改或直接发送。`;
+    const hasLongDraft = rawDraft.length > AI_INSTRUCTION_MAX;
+    const initCmd = String(presetInstruction || (!hasLongDraft ? rawDraft : '') || prevBatch?.instruction || '').replace(/\s+/g, ' ').trim();
+    const intro = hasLongDraft
+      ? `检测到输入框有较长内容（${rawDraft.length} 字），将按你的指令与人设结合上下文改写为 3 条${aiCustomerLanguage(c)}候选回复。`
+      : `AI 将读取该客户最近聊天记录、360° 客户档案和所选人设，按你的指令生成 3 条${aiCustomerLanguage(c)}候选回复（附中文译文）；平时也可以直接在聊天输入框写指令（如「我要跟进这个客户」）后点「AI 助手」一键生成。`;
     const personaHelp = effective.list.length
       ? `${effective.source === 'shared' ? '当前使用全站通用人设（由技术运维与主管统一维护）；' : '当前使用本子站覆盖人设；'}按所选人设的身份和口吻来写，这个会话会记住你的选择。`
       : '还没有全站人设，请联系技术运维在 Tech 运维中心统一配置。';
-    fidForm('改写回复', 'ai-rewrite', `<input type="hidden" name="customer" value="${esc(c.id)}">
+    fidForm('AI 指令助手', 'ai-rewrite', `<input type="hidden" name="customer" value="${esc(c.id)}">
       ${fidFormRow('人设', `<select class="fid-select" id="ai-rewrite-persona" name="persona" style="width:100%">${personas}${option('none', '不使用人设', chosen)}</select><span class="fid-field-help">${personaHelp}</span>`, 'ai-rewrite-persona')}
       ${fidFormRow('对外英文名', `<input class="fid-input" style="width:100%" id="ai-rewrite-rep-name" name="repName" maxlength="${AI_REP_NAME_MAX}" value="${esc(aiRepName())}" placeholder="例如：Irene（留空则沿用人设默认英文名）"><span class="fid-field-help">与顶部「英文名」联动保存，自动替换方案 B 人设里的默认英文名。</span>`, 'ai-rewrite-rep-name')}
-      ${fidFormRow('改写要求', `<div class="ai-rewrite-chips" role="group" aria-label="快捷改写指令">${chips}</div><input class="fid-input" style="width:100%" id="ai-rewrite-instruction" name="instruction" maxlength="${AI_INSTRUCTION_MAX}" value="${esc(prevBatch?.instruction || '')}" placeholder="点选上方常用指令，或自行输入：例如更热情一点、更简短">`, 'ai-rewrite-instruction', true)}
-      <p class="fid-field-help">${esc(intro)}</p>`, '生成候选');
+      ${fidFormRow('给 AI 的指令', `<div class="ai-rewrite-chips" role="group" aria-label="快捷业务指令">${chips}</div><input class="fid-input" style="width:100%" id="ai-rewrite-instruction" name="instruction" maxlength="${AI_INSTRUCTION_MAX}" value="${esc(initCmd)}" placeholder="点选上方常用指令，或直接输入：例如「我要跟进这个客户」「告诉他满380免邮」">`, 'ai-rewrite-instruction', true)}
+      <p class="fid-field-help">${esc(intro)}</p>`, '生成候选回复');
   }
   fidForms['ai-rewrite-form'] = (f, v) => {
-    const c = customer(v('customer')), instruction = v('instruction').replace(/\s+/g, ' ');
+    const c = customer(v('customer')), instruction = v('instruction').replace(/\s+/g, ' ').trim();
     if (!c) return;
-    if (!instruction) return error('请填写改写要求，例如：更热情一点。');
+    if (!instruction) return error('请填写给 AI 的指令，例如：我要跟进这个客户。');
     const persona = aiEffectivePersonas().list.find(item => item.id === v('persona')) || null;
     const repName = aiCleanRepName(v('repName'));
     let changed = false;
@@ -10745,7 +10841,9 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
       changed = true;
     }
     if (changed) persist();
-    const text = ($('#composer-text')?.value ?? draft(c).text ?? '').trim();
+    const rawDraft = ($('#composer-text')?.value ?? draft(c)?.text ?? '').trim();
+    const text = rawDraft.length > AI_INSTRUCTION_MAX ? rawDraft : '';
+    if (!text && rawDraft) aiClearComposerCommand(c);
     close();
     aiGenerateCandidates(c, { text, instruction, persona });
   };
@@ -10784,7 +10882,7 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
       persona: aiApplyRepName(persona?.text || ''),
       previewLanguage: aiSettings().readLanguage,
       context: aiRewriteContext(c),
-      notes: String(c.notes || '').trim().slice(0, 600),
+      notes: aiCustomerDossierContext(c),
     }, { customerId: c.id }).then(result => {
       const current = aiCandidates.get(c.id);
       if (!current || current.seq !== seq) return;
@@ -10793,7 +10891,7 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
         ? result.options
         : result.ok && result.text ? [{ label: '推荐方案', text: result.text, preview: result.preview || '' }] : [];
       if (!result.ok || !list.length) {
-        current.error = result.skipped ? 'AI 改写功能当前不可用。' : '未能生成候选回复，请重试。';
+        current.error = result.skipped ? 'AI 助手功能当前不可用。' : '未能生成候选回复，请重试。';
       } else {
         current.options = list.slice(0, 3).map((item, idx) => ({
           label: String(item.label || '').trim() || `方案 ${idx + 1}`,
@@ -10815,13 +10913,15 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
     const batch = c && aiCandidates.get(c.id);
     if (!batch) return '';
     const selfAv = typeof openwaSelfAvatar === 'function' ? openwaSelfAvatar(c, 'msg-avatar') : '';
-    const personaNote = batch.personaName ? ` · ${esc(batch.personaName)}` : '';
+    const cmdBrief = String(batch.instruction || '').trim();
+    const cmdLabel = cmdBrief.length > 26 ? `${cmdBrief.slice(0, 26)}…` : cmdBrief;
     if (batch.loading) {
+      const personaLoading = batch.personaName ? `按「${esc(batch.personaName)}」` : '按当前指令';
       return `<div class="ai-ghost-wrap is-loading" data-ai-ghost="${esc(c.id)}" role="region" aria-label="AI 候选回复生成中">
         <div class="ai-ghost-row">
           ${selfAv}
           <div class="ai-ghost-card is-loading-card">
-            <div class="ai-ghost-loading-body"><span class="ai-ghost-dot" aria-hidden="true"></span><span>正在生成 3 条${esc(batch.targetLang)}草稿气泡…</span></div>
+            <div class="ai-ghost-loading-body"><span class="ai-ghost-dot" aria-hidden="true"></span><span>正在${personaLoading}结合上下文执行「${esc(cmdLabel || '生成回复')}」…</span></div>
           </div>
         </div>
         <div class="ai-ghost-actions">
@@ -10839,6 +10939,7 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
         </div>
         <div class="ai-ghost-actions">
           <button type="button" class="ai-ghost-btn" data-ai-ghost-act="retry">${icon('RefreshCw')}<span>重试</span></button>
+          <button type="button" class="ai-ghost-btn" data-ai-ghost-act="prompt">${icon('SlidersHorizontal')}<span>改指令</span></button>
           <button type="button" class="ai-ghost-btn ghost" data-ai-ghost-act="cancel">${icon('X')}<span>取消</span></button>
         </div>
       </div>`;
@@ -10846,8 +10947,12 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
     const selIdx = Math.max(0, Math.min(batch.selected, batch.options.length - 1));
     batch.selected = selIdx;
     const busy = batch.sending || batch.editPending;
+    const effective = aiEffectivePersonas();
+    const personaSelectHTML = effective.list.length
+      ? `<select class="ai-ghost-persona" data-ai-ghost-persona aria-label="切换当前会话人设" title="切换人设并立即按当前指令重新生成" ${busy ? 'disabled' : ''}>${effective.list.map(persona => option(persona.id, persona.name, batch.personaId || 'none')).join('')}${option('none', '不使用人设', batch.personaId || 'none')}</select>`
+      : '';
     const staleBanner = batch.hasNewInbound
-      ? `<div class="ai-ghost-stale" role="status">${icon('AlertCircle')}<span>客户刚发来新消息，可点「重新生成」或直接发送当前方案</span></div>`
+      ? `<div class="ai-ghost-stale" role="status">${icon('AlertCircle')}<span>客户刚发来新消息，可点「换一批」或直接发送当前方案</span></div>`
       : '';
     const cards = batch.options.map((opt, idx) => {
       const active = idx === selIdx;
@@ -10883,8 +10988,10 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
     const errHTML = batch.sendError ? `<div class="ai-ghost-err ai-ghost-send-err" role="alert">${esc(batch.sendError)}</div>` : '';
     return `<div class="ai-ghost-wrap" data-ai-ghost="${esc(c.id)}" role="region" aria-label="AI 候选草稿气泡（未发送）">
       <div class="ai-ghost-bar">
-        <span class="ai-ghost-bar-note">${icon('Sparkles')}<span>AI 候选草稿（未发送）· ${esc(batch.targetLang)}${personaNote}</span></span>
-        <button type="button" class="ai-ghost-link" data-ai-ghost-act="retry" ${busy ? 'disabled' : ''}>重新生成</button>
+        <span class="ai-ghost-bar-note" title="${esc(cmdBrief)}">${icon('Sparkles')}<span>${cmdLabel ? `指令「${esc(cmdLabel)}」` : 'AI 候选草稿'} · ${esc(batch.targetLang)}</span></span>
+        ${personaSelectHTML}
+        <button type="button" class="ai-ghost-link" data-ai-ghost-act="prompt" ${busy ? 'disabled' : ''}>改指令</button>
+        <button type="button" class="ai-ghost-link" data-ai-ghost-act="retry" ${busy ? 'disabled' : ''}>换一批</button>
       </div>
       ${staleBanner}
       <div class="ai-ghost-list" role="radiogroup" aria-label="选择一条候选回复">${cards}</div>
@@ -11559,7 +11666,7 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
     if (event.target.closest?.('[data-ai-shortcut]')) aiShortcutOpen();
     if (event.target.closest?.('[data-ai-rep-name]')) aiRepNameOpen();
     if (event.target.closest?.('[data-ai-translate-now]')) { aiTranslateByShortcut(true); return; }
-    if (event.target.closest?.('[data-ai-rewrite]')) aiRewriteOpen();
+    if (event.target.closest?.('[data-ai-rewrite]')) aiRewriteTrigger();
     const ghostAct = event.target.closest?.('[data-ai-ghost-act]');
     if (ghostAct) {
       const wrap = ghostAct.closest('[data-ai-ghost]');
@@ -11568,6 +11675,7 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
         const act = ghostAct.dataset.aiGhostAct;
         if (act === 'cancel') aiClearCandidates(c.id, true);
         else if (act === 'retry') aiGhostRegenerate(c);
+        else if (act === 'prompt') aiRewriteOpen(aiCandidates.get(c.id)?.instruction || '');
         else if (act === 'edit') aiGhostEditStart(c);
         else if (act === 'edit-done') aiGhostEditDone(c);
         else if (act === 'ai-edit') aiGhostAiEdit(c);
@@ -11601,6 +11709,20 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
     if (ask) aiTranscribe(ask.dataset.aiTranscribe);
     const retryTrans = event.target.closest?.('[data-ai-retranslate]');
     if (retryTrans) aiRetryTranslate(retryTrans.dataset.aiRetranslate);
+  });
+
+  document.addEventListener('change', event => {
+    const ghostPersona = event.target.closest?.('[data-ai-ghost-persona]');
+    if (!ghostPersona) return;
+    const wrap = ghostPersona.closest('[data-ai-ghost]');
+    const c = customer(wrap?.dataset.aiGhost);
+    const batch = c && aiCandidates.get(c.id);
+    if (!c || !batch || batch.sending || batch.editPending) return;
+    const nextId = ghostPersona.value || 'none';
+    const persona = nextId === 'none' ? null : (aiEffectivePersonas().list.find(item => item.id === nextId) || null);
+    c.aiPersona = persona?.id || 'none';
+    persist();
+    aiGenerateCandidates(c, { text: batch.sourceText, instruction: batch.instruction, persona });
   });
 
   Object.assign(fidActions, {
