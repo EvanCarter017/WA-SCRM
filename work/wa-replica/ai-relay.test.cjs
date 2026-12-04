@@ -401,6 +401,41 @@ test('rewrite options (count=3): returns 3 distinct options with strategy labels
     assert.equal(cnParsed[0].label, '热情');
     const fallbackParsed = relay.parseRewriteOptions('[Message]\nJust one\n[Preview]\n只有一条');
     assert.deepEqual(fallbackParsed, [{ label: '推荐方案', text: 'Just one', preview: '只有一条' }]);
+
+    // With [Analysis], timestamped context, and seller clock: analysis is returned in HTTP JSON and time context reaches the model.
+    upstream.calls.length = 0;
+    upstream.answer = [
+      '[Analysis]',
+      '客户沉默 3 天，适合低压力轻松跟进。',
+      '[Option 1 | 轻松跟进]',
+      'Hola Gianna, solo pasaba a ver si necesitas algo más.',
+      '[Preview]',
+      '嗨 Gianna，只是顺便问下你还需要什么吗。',
+    ].join('\n');
+    const withAnalysis = await call('/api/ai/rewrite', {
+      body: {
+        count: 3,
+        text: '',
+        to: '西班牙语',
+        instruction: '跟进这个客户',
+        persona: '我是谁：外贸销售',
+        previewLanguage: '中文',
+        now: '2026-12-04 23:58 Friday (UTC+08:00)',
+        context: [
+          { from: 'customer', text: 'TR60 or TR20?', time: '2026-12-01 10:15' },
+          { from: 'me', text: 'Both are in stock!', time: '2026-12-01 10:18' },
+        ],
+      },
+    });
+    assert.equal(withAnalysis.status, 200);
+    assert.equal(withAnalysis.json.analysis, '客户沉默 3 天，适合低压力轻松跟进。');
+    assert.equal(withAnalysis.json.options.length, 1);
+    const [, userTurn2] = upstream.calls[0].body.messages;
+    assert(userTurn2.content.includes('=== Time context ==='));
+    assert(userTurn2.content.includes('2026-12-04 23:58 Friday (UTC+08:00)'));
+    assert(userTurn2.content.includes('[2026-12-01 10:15] Customer: TR60 or TR20?'));
+    assert(userTurn2.content.includes('[2026-12-01 10:18] Me (seller): Both are in stock!'));
+    assert(userTurn2.content.includes('Suggest the seller\'s next reply.'));
   } finally {
     upstream.answer = null;
   }

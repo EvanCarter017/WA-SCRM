@@ -10379,9 +10379,10 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
         ...(input.count ? { count: input.count } : {}),
         ...(Array.isArray(input.context) ? { context: input.context } : {}),
         ...(typeof input.notes === 'string' && input.notes ? { notes: input.notes } : {}),
+        ...(typeof input.now === 'string' && input.now ? { now: input.now } : {}),
       }),
     }).then(response => response.json().then(body => response.ok
-      ? { text: body.text, preview: body.preview, ...(Array.isArray(body.options) ? { options: body.options } : {}) }
+      ? { text: body.text, preview: body.preview, ...(Array.isArray(body.options) ? { options: body.options } : {}), ...(typeof body.analysis === 'string' && body.analysis ? { analysis: body.analysis } : {}) }
       : Promise.reject(new Error('relay ' + body.error))));
   }
 
@@ -10924,9 +10925,24 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
     return effective.list.find(persona => persona.id === c.aiPersona) || effective.list.find(persona => persona.id === effective.defaultId) || null;
   }
   function aiRewriteContext(c) {
+    const pad = n => String(n).padStart(2, '0');
+    const msgTime = m => {
+      if (m.at) {
+        const ms = typeof m.at === 'number' ? m.at : Date.parse(m.at);
+        if (Number.isFinite(ms)) {
+          if (typeof lcLocalDateStr === 'function' && typeof lcFormatClock === 'function') {
+            const d = lcLocalDateStr(ms), t = lcFormatClock(ms);
+            if (d && t) return `${d} ${t}`;
+          }
+          const dt = new Date(ms);
+          return `${dt.getFullYear()}-${pad(dt.getMonth() + 1)}-${pad(dt.getDate())} ${pad(dt.getHours())}:${pad(dt.getMinutes())}`;
+        }
+      }
+      return m.time ? String(m.time).trim().slice(0, 32) : '';
+    };
     return conversationMessages(c)
       .filter(m => !m.revoked && m.type !== 'handoff' && m.side !== 'sys')
-      .slice(-12)
+      .slice(-20)
       .map(m => {
         const mediaTag = (typeof openwaMediaText === 'object' && openwaMediaText && openwaMediaText[m.type]) || '';
         const raw = (aiVoiceText(m) || (typeof openwaCaption === 'function' ? openwaCaption(c, m) : String(m.text || ''))).trim();
@@ -10934,9 +10950,27 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
         if (!text || text === '[消息]') text = mediaTag;
         else if (mediaTag && text !== mediaTag && !text.startsWith(mediaTag)) text = `${mediaTag} ${text}`;
         if (!text) return null;
-        return { from: m.side === 'out' ? 'me' : 'customer', text: text.slice(0, 300) };
+        const time = msgTime(m);
+        return { from: m.side === 'out' ? 'me' : 'customer', text: text.slice(0, 600), ...(time ? { time } : {}) };
       })
       .filter(Boolean);
+  }
+  function aiCurrentTimeContext() {
+    const now = new Date();
+    const pad = n => String(n).padStart(2, '0');
+    try {
+      const zone = typeof window !== 'undefined' ? window.WA_TZ?.zone?.() : '';
+      if (zone && typeof lcLocalDateStr === 'function' && typeof lcFormatClock === 'function') {
+        const day = lcLocalDateStr(now), clk = lcFormatClock(now);
+        const weekday = new Intl.DateTimeFormat('en-US', { weekday: 'long', timeZone: zone }).format(now);
+        const abbr = window.WA_TZ?.abbr?.(now) || zone;
+        if (day && clk) return `${day} ${clk} ${weekday} (${abbr})`;
+      }
+    } catch {}
+    const off = -now.getTimezoneOffset();
+    const tz = `UTC${off >= 0 ? '+' : '-'}${pad(Math.floor(Math.abs(off) / 60))}:${pad(Math.abs(off) % 60)}`;
+    const week = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'][now.getDay()];
+    return `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())} ${pad(now.getHours())}:${pad(now.getMinutes())} ${week} (${tz})`;
   }
   function aiCustomerDossierContext(c) {
     if (!c) return '';
@@ -11178,6 +11212,7 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
       sendingText: '',
       sendError: '',
       hasNewInbound: false,
+      analysis: '',
       options: [],
     };
     aiCandidates.set(c.id, batch);
@@ -11191,10 +11226,12 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
       previewLanguage: aiSettings().readLanguage,
       context: aiRewriteContext(c),
       notes: aiCustomerDossierContext(c),
+      now: aiCurrentTimeContext(),
     }, { customerId: c.id }).then(result => {
       const current = aiCandidates.get(c.id);
       if (!current || current.seq !== seq) return;
       current.loading = false;
+      current.analysis = String(result.analysis || '').trim();
       const list = Array.isArray(result.options) && result.options.length
         ? result.options
         : result.ok && result.text ? [{ label: '推荐方案', text: result.text, preview: result.preview || '' }] : [];
@@ -11262,6 +11299,9 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
     const staleBanner = batch.hasNewInbound
       ? `<div class="ai-ghost-stale" role="status">${icon('AlertCircle')}<span>客户刚发来新消息，可点「换一批」或直接发送当前方案</span></div>`
       : '';
+    const analysisBanner = batch.analysis
+      ? `<div class="ai-ghost-analysis" role="note" aria-label="AI 局势分析"><span class="ai-ghost-analysis-ico" aria-hidden="true">💡</span><div class="ai-ghost-analysis-text">${esc(batch.analysis)}</div></div>`
+      : '';
     const cards = batch.options.map((opt, idx) => {
       const active = idx === selIdx;
       const isEditing = active && batch.editing;
@@ -11302,6 +11342,7 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
         <button type="button" class="ai-ghost-link" data-ai-ghost-act="retry" ${busy ? 'disabled' : ''}>换一批</button>
       </div>
       ${staleBanner}
+      ${analysisBanner}
       <div class="ai-ghost-list" role="radiogroup" aria-label="选择一条候选回复">${cards}</div>
       ${errHTML}
       <div class="ai-ghost-actions" title="下一次主动发送消息时自动取消候选草稿">
