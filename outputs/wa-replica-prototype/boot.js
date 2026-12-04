@@ -144,66 +144,16 @@
           },
         });
       }
-      const curPathMatch = window.WA_ROUTER?.match();
-      const qsPreview = new URLSearchParams(location.search).get('v2preview') === '1';
-      if (qsPreview) { try { sessionStorage.setItem('wa_v2_mgr_preview', '1'); } catch {} }
-      if (curPathMatch?.scope === 'master') { try { sessionStorage.removeItem('wa_v2_mgr_preview'); } catch {} }
-      const savedPreview = (() => { try { return sessionStorage.getItem('wa_v2_mgr_preview') === '1'; } catch { return false; } })();
-      const wantV2Preview = qsPreview || (curPathMatch?.scope === 'v2') || (savedPreview && curPathMatch?.scope === 'agent');
-      if (wantV2Preview) {
-        if (curPathMatch?.scope !== 'agent') {
-          window.WA_ROUTER?.replace('/inbox', { silent: true });
-        }
-        window.WA_ROUTER?.setScope('agent');
-        let loaded, sharedRes;
-        try {
-          [loaded, sharedRes] = await Promise.all([
-            request('/api/v2/compat/data'),
-            request('/api/site/shared').catch(() => ({ status: 0, body: {} })),
-          ]);
-        } catch {
-          return show('无法连接服务器', '请稍后刷新重试。');
-        }
-        if (loaded.status !== 200) return show('无法读取 V2 数据', '请稍后刷新重试。', null, { leave: true });
-        const sharedOk = sharedRes?.status === 200 && sharedRes.body && typeof sharedRes.body === 'object';
-        const shared = sharedOk
-          ? {
-              version: sharedRes.body.version || 0,
-              priceList: sharedRes.body.priceList || null,
-              quickReplies: Array.isArray(sharedRes.body.quickReplies) ? sharedRes.body.quickReplies : [],
-              tagGroups: Array.isArray(sharedRes.body.tagGroups) ? sharedRes.body.tagGroups : [],
-              personas: Array.isArray(sharedRes.body.personas) ? sharedRes.body.personas : [],
-              defaultPersona: typeof sharedRes.body.defaultPersona === 'string' ? sharedRes.body.defaultPersona : '',
-              aiConfig: sharedRes.body.aiConfig && typeof sharedRes.body.aiConfig === 'object' ? sharedRes.body.aiConfig : null,
-            }
-          : { version: 0, priceList: null, quickReplies: [], tagGroups: [], personas: [], defaultPersona: '', aiConfig: null };
-        return start(user, site || 'master', loaded.body, shared, sharedOk, { v2Mode: true });
-      }
       window.WA_ROUTER?.setScope('master');
       scheduleTextFonts();
       return window.WA_MASTER(user);
     }
-    // Native-UI V2 Engine selection for agents: keeps 100% original WA Desk SCRM UI intact,
-    // switching only underlying data/WA endpoints to Master /api/v2/compat/*.
-    const forceV1 = new URLSearchParams(location.search).get('v1') === '1';
-    let v2Mode = false;
-    let pureV2 = false;
-    const flagRes = await request('/api/v2/me/flags', { timeout: 6000 }).catch(() => ({ status: 0, body: {} }));
-    if (flagRes.status === 200) {
-      pureV2 = flagRes.body?.pureV2 === true;
-      if (pureV2 || (!forceV1 && flagRes.body?.v2Workspace === true)) v2Mode = true;
-    }
-    if (landing && window.WA_ROUTER?.match(landing).scope === 'v2') {
-      window.WA_ROUTER?.replace('/inbox', { silent: true });
-    } else if (landing) {
-      window.WA_ROUTER?.replace(landing, { silent: true });
-    }
+    if (landing) window.WA_ROUTER?.replace(landing, { silent: true });
     window.WA_ROUTER?.setScope('agent');
-    const initialDataUrl = v2Mode ? '/api/v2/compat/data' : '/api/data';
     let loaded, sharedRes;
     try {
       [loaded, sharedRes] = await Promise.all([
-        request(initialDataUrl),
+        request('/api/data'),
         request('/api/site/shared').catch(() => ({ status: 0, body: {} })),
       ]);
     } catch {
@@ -223,7 +173,7 @@
           aiConfig: sharedRes.body.aiConfig && typeof sharedRes.body.aiConfig === 'object' ? sharedRes.body.aiConfig : null,
         }
       : { version: 0, priceList: null, quickReplies: [], tagGroups: [], personas: [], defaultPersona: '', aiConfig: null };
-    return start(user, site, loaded.body, shared, sharedOk, { v2Mode, pureV2 });
+    return start(user, site, loaded.body, shared, sharedOk);
   }
 
   // One [key, value] per saved part: a whole top-level field, or one entry of a split map / ID-keyed list.
@@ -246,8 +196,7 @@
   // the WhatsApp feed last — a page that is closed halfway reads the feed again from the position that was saved.
   const order = key => (key === 'waCursor' ? 2 : key.includes('/') ? 1 : 0);
 
-  function start(user, site, { version, data }, shared = { version: 0, priceList: null, quickReplies: [], tagGroups: [], personas: [], defaultPersona: '' }, sharedLoaded = true, { v2Mode = false, pureV2 = false } = {}) {
-    const DATA_API = v2Mode ? '/api/v2/compat/data' : '/api/data';
+  function start(user, site, { version, data }, shared = { version: 0, priceList: null, quickReplies: [], tagGroups: [], personas: [], defaultPersona: '' }, sharedLoaded = true) {
     // What the server holds, as text per key; a save sends what differs from it.
     const synced = new Map(parts(data).map(([key, value]) => [key, JSON.stringify(value)]));
     for (const [field, empty] of Object.entries({ version: 1, members: [], accounts: [], tagGroups: [], tags: [], chatGroups: [], customers: [], messages: {}, activities: {}, tasks: [], quickReplies: [] })) data[field] ??= empty;
@@ -633,7 +582,7 @@
       if (!fromConflict && saving) return { ok: false, applied: false };
       pulling = (async () => {
         try {
-          const answer = await request(`${DATA_API}?since=${version}`, { timeout: SAVE_TIMEOUT });
+          const answer = await request(`/api/data?since=${version}`, { timeout: SAVE_TIMEOUT });
           if (stopped) return { ok: false, applied: false };
           if (answer.status === 401) {
             stop('登录已失效', '请刷新页面后重新登录；本页最近一次修改没有保存。');
@@ -711,7 +660,7 @@
       saving = true;
       let answer;
       try {
-        answer = await request(DATA_API, { method: 'PUT', keepalive, timeout: SAVE_TIMEOUT, body: payload });
+        answer = await request('/api/data', { method: 'PUT', keepalive, timeout: SAVE_TIMEOUT, body: payload });
       } catch (error) {
         answer = { status: 0, body: {}, error };
       }
@@ -806,7 +755,7 @@
       for (let attempt = 0; attempt < 3 && !stopped; attempt += 1) {
         saving = true;
         try {
-          answer = await request(DATA_API, { method: 'DELETE', timeout: SAVE_TIMEOUT, body: { baseVersion: version, field } });
+          answer = await request('/api/data', { method: 'DELETE', timeout: SAVE_TIMEOUT, body: { baseVersion: version, field } });
         } catch {
           answer = { status: 0, body: {} };
         }
@@ -886,26 +835,10 @@
     remoteSyncTimer = setInterval(() => {
       if (!stopped && !document.hidden && !saving && !pulling) pullRemoteChanges();
     }, REMOTE_SYNC_MS);
-    window.WA_SITE = { user, site, data, save, idle, signOut, halt: stop, halted: () => stopped, purge, v2: v2Mode, pureV2, waApiBase: v2Mode ? '/api/v2/compat/wa' : '/api/wa' };
+    window.WA_SITE = { user, site, data, save, idle, signOut, halt: stop, halted: () => stopped, purge };
     window.WA_SITE.shared = shared;
     window.WA_SITE.refreshShared = refreshShared;
     window.WA_SITE.syncNow = () => pullRemoteChanges();
-    if (v2Mode && !(pureV2 && user.role === 'agent') && !$('#v2-mode-switch-btn')) {
-      const topActions = $('.top-actions');
-      if (topActions) {
-        const btn = document.createElement('button');
-        btn.type = 'button';
-        btn.id = 'v2-mode-switch-btn';
-        btn.className = 'fid-btn slim';
-        btn.title = user.role === 'agent' ? '当前运行在 V2 统一数据库与池化号池引擎；点击随时切回 V1 独立子站' : '当前以原版界面预览 V2 统一引擎；点击返回主站控制台';
-        btn.textContent = user.role === 'agent' ? 'V2 池化 · 切回 V1' : 'V2 预览 · 返回主站';
-        btn.addEventListener('click', () => {
-          try { sessionStorage.removeItem('wa_v2_mgr_preview'); } catch {}
-          location.href = user.role === 'agent' ? '/dashboard?v1=1' : '/master/v2';
-        });
-        topActions.prepend(btn);
-      }
-    }
     $('#subsite-login').hidden = true;
     $('#app-shell').hidden = false;
     $('.skip-link').hidden = false;

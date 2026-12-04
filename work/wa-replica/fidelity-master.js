@@ -10,8 +10,6 @@
   const icon = name => `<span class="icon" data-icon="${name}" aria-hidden="true"></span>`;
   const get = path => fetch(path).then(async response => ({ status: response.status, body: await response.json().catch(() => ({})) }), () => ({ status: 0, body: {} }));
   const post = (path, body) => fetch(path, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) }).then(async response => ({ status: response.status, body: await response.json().catch(() => ({})) }), () => ({ status: 0, body: {} }));
-  const put = (path, body) => fetch(path, { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) }).then(async response => ({ status: response.status, body: await response.json().catch(() => ({})) }), () => ({ status: 0, body: {} }));
-  const del = (path, body) => fetch(path, { method: 'DELETE', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) }).then(async response => ({ status: response.status, body: await response.json().catch(() => ({})) }), () => ({ status: 0, body: {} }));
   const sharedWrite = (method, body) => fetch('/api/site/shared', { method, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) }).then(async response => ({ status: response.status, body: await response.json().catch(() => ({})) }), () => ({ status: 0, body: {} }));
   const matWrite = (method, subPath, { json, binary } = {}) => fetch('/api/site/materials' + subPath, {
     method,
@@ -126,10 +124,6 @@
     },
     shared: { version: 0, priceList: null, quickReplies: [], tagGroups: [], personas: [], defaultPersona: '' },
     materials: { loaded: false, zones: [], groups: [], items: [], zone: 'public', type: 'all', group: '', query: '' },
-    v2: {
-      loaded: false, loading: false, status: null, pool: null, orders: null, canary: null, canaryBusy: '', dryRun: null, dryRunBusy: false,
-      perms: null, permSubject: '', permBusy: false, explainUser: '', explainNode: 'wa.slot.mango.inbound', explainRes: null,
-    },
     pendingPrice: null,
     idleExpanded: false,
     provisioned: false,
@@ -1502,7 +1496,6 @@
         ${navBtn('materials', '素材管理', 'Images')}
         <div class="ms-nav-sec">组织与系统</div>
         ${navBtn('admin', '账号与权限管理', 'ShieldCheck')}
-        ${navBtn('v2', 'V2 中控与占位', 'Server', state.v2.status?.metrics?.customers?.urgentPool ? `急 ${state.v2.status.metrics.customers.urgentPool}` : 'V2', state.v2.status?.metrics?.customers?.urgentPool ? 'is-danger' : 'is-info')}
         ${state.user?.role === 'admin' && typeof window.WA_TECH === 'function' ? `<button type="button" class="ms-nav-item" data-master="openTech" title="切换至 Tech 运维中心">${icon('Settings')}<span class="ms-nav-label">Tech 运维中心</span></button>` : ''}
       </nav>
       <div class="ms-side-foot">
@@ -1520,14 +1513,11 @@
       shared: ['团队公共资产', '维护全站通用价格表、AI 人设与统一标准标签组，所有员工子站实时只读同步。'],
       materials: ['素材管理', '统一管理公共素材区与各员工文件夹；所有成员均可全局查看、预览并在聊天中一键发送。'],
       admin: ['账号与权限管理', '管理员工独立工作区生命周期、主管、运维与管理员账号权限。'],
-      v2: ['V2 统一中控与外部接入占位台', '统一 cuid 客户池、公海抢救池、全局订单中心与独立站/邮件占位状态（零干扰 V1 现网）。'],
     };
     const [curTitle, curDesc] = state.open ? [`只读会话巡检 · ${state.open.name}`, ''] : (pageMeta[state.tab] || pageMeta.overview);
     let mainBody = '';
     if (state.open) {
       mainBody = siteHTML();
-    } else if (state.tab === 'v2') {
-      mainBody = `<div class="fid-master-bar"><div><h1>${esc(curTitle)}</h1><p>${esc(curDesc)}</p></div><div class="ms-bar-ops"><button type="button" class="fid-btn gradient" data-master="v2OpenWorkspace">${icon('MessageSquare')}进入 V2 工作台</button>${state.user?.role === 'admin' ? `<button type="button" class="fid-btn" data-master="v2LiveSync"${state.v2.dryRunBusy ? ' disabled' : ''}>${icon('RefreshCw')}一键增量同步 V1 资料</button>` : ''}<button type="button" class="fid-btn blue" data-master="v2DryRun"${state.v2.dryRunBusy ? ' disabled' : ''}>${icon('Sparkles')}${state.v2.dryRunBusy ? '演练中…' : '运行 V1→V2 只读迁移演练'}</button><button type="button" class="fid-btn" data-master="reload">${icon('RefreshCw')}刷新</button></div></div>${v2HTML()}`;
     } else if (state.tab === 'directory') {
       mainBody = `<div class="fid-master-bar"><div><h1>${esc(curTitle)}</h1><p>${esc(curDesc)}</p></div><div class="ms-bar-ops"><button type="button" class="fid-btn" data-master="reload">${icon('RefreshCw')}刷新全团数据</button></div></div>${directoryHTML()}`;
     } else if (state.tab === 'shared') {
@@ -1637,12 +1627,11 @@
     tab: id => {
       state.open = null;
       state.navMobileOpen = false;
-      state.tab = ['overview', 'directory', 'shared', 'materials', 'admin', 'v2'].includes(id) ? id : 'overview';
+      state.tab = ['overview', 'directory', 'shared', 'materials', 'admin'].includes(id) ? id : 'overview';
       window.WA_ROUTER?.push(window.WA_ROUTER.build('master.tab', { tab: state.tab }), { silent: true });
       render();
       if (state.tab === 'materials') reloadMaterials();
       if (state.tab === 'directory' && !state.directory.loaded) loadDirectory(false);
-      if (state.tab === 'v2') loadV2(false);
     },
     toggleNav: () => { state.navCollapsed = !state.navCollapsed; render(); },
     toggleMobileNav: () => { state.navMobileOpen = !state.navMobileOpen; render(); },
@@ -1691,7 +1680,6 @@
       if (state.open) return openSite(state.open.site, state.open.customer, state.open.filter, state.open.returnTab, { fromRoute: true });
       if (state.tab === 'directory') return loadDirectory(false);
       if (state.tab === 'materials') return reloadMaterials();
-      if (state.tab === 'v2') return loadV2(true);
       return load();
     },
     customer: id => {
@@ -1869,362 +1857,7 @@
       const res = await matWrite('DELETE', '/item', { json: { ids: [id] } });
       if (res.status === 200) await reloadMaterials();
     },
-    v2OpenWorkspace: () => {
-      location.href = '/inbox?v2preview=1';
-    },
-    v2ToggleCanary: async username => {
-      if (state.user?.role !== 'admin') return say('仅管理员可调整账号 V2 灰度开关。');
-      if (!username || state.v2.canaryBusy) return;
-      const cur = (state.v2.canary?.agents || []).find(a => a.username === username);
-      const next = !cur?.v2Workspace;
-      state.v2.canaryBusy = username;
-      render();
-      const res = await put(`/api/v2/canary/${encodeURIComponent(username)}`, { v2Workspace: next });
-      state.v2.canaryBusy = '';
-      if (res.status === 200) {
-        say(next ? `已为 ${username} 开启 V2 灰度工作台（下次登录生效，页面内支持 10 秒切回 V1）。` : `已为 ${username} 关闭 V2 灰度，恢复 V1 子站。`);
-        await loadV2(true);
-      } else {
-        say('切换灰度开关失败：' + (res.body?.error || res.status));
-        render();
-      }
-    },
-    v2LiveSync: async () => {
-      if (state.v2.dryRunBusy || state.user?.role !== 'admin') return;
-      if (!confirm('将执行幂等增量同步（读取现网 V1 site-*.db 最新标签/备注/等级/跟进合并入 crm.db，不改动 V1 数据）。确认继续？')) return;
-      state.v2.dryRunBusy = true;
-      render();
-      const res = await post('/api/v2/migration/sync', {});
-      state.v2.dryRunBusy = false;
-      if (res.status === 200 && res.body?.report) {
-        state.v2.dryRun = res.body.report;
-        say(`幂等增量同步完成：唯一 cuid ${res.body.report.totals?.uniqueCuids || 0}，新增消息 ${res.body.report.totals?.messagesImported || 0}。`);
-        await loadV2(true);
-      } else {
-        say('增量同步失败：' + (res.body?.error || res.status));
-        render();
-      }
-    },
-    v2DryRun: async () => {
-      if (state.v2.dryRunBusy) return;
-      state.v2.dryRunBusy = true;
-      render();
-      const res = await post('/api/v2/migration/dry-run', {});
-      state.v2.dryRunBusy = false;
-      if (res.status === 200 && res.body?.report) {
-        state.v2.dryRun = res.body.report;
-        say('V1→V2 只读演练完成，未修改任何 V1 生产库。');
-      } else {
-        say('只读演练失败，请确认主站 V2 接口已就绪。');
-      }
-      render();
-    },
-    v2Assign: async cuid => {
-      const agents = (state.users || []).filter(u => u.role === 'agent' && !u.disabled);
-      if (!agents.length) return say('暂无可分配的在岗客服账号。');
-      const target = prompt(`请输入要分配的目标客服账号名（可选：${agents.map(a => a.username).join(', ')}）：`, agents[0].username);
-      if (!target || !target.trim()) return;
-      const res = await post(`/api/v2/customers/${encodeURIComponent(cuid)}/assign`, { targetUserId: target.trim() });
-      if (res.status === 200) {
-        say(`已将客户 ${cuid} 分配给 ${target.trim()}（等级与公共标签完整保留）。`);
-        await loadV2(true);
-      } else {
-        say('分配失败：' + (res.body?.error || res.status));
-      }
-    },
-    v2PermSelect: subject => {
-      if (!subject) return;
-      state.v2.permSubject = subject;
-      render();
-    },
-    v2PermCycle: async (node, el) => {
-      if (state.user?.role !== 'admin') return say('仅管理员可修改权限节点。');
-      const subject = state.v2.permSubject;
-      if (!subject || !node || state.v2.permBusy) return;
-      const curState = el?.dataset?.state || 'unset'; // unset -> allow -> deny -> unset
-      state.v2.permBusy = true;
-      render();
-      let res;
-      if (curState === 'unset') res = await put('/api/v2/permissions/rule', { subject, node, effect: 'allow' });
-      else if (curState === 'allow') res = await put('/api/v2/permissions/rule', { subject, node, effect: 'deny' });
-      else res = await del('/api/v2/permissions/rule', { subject, node });
-      state.v2.permBusy = false;
-      if (res.status === 200) {
-        say(curState === 'unset' ? `已授予 ${subject}：${node}` : curState === 'allow' ? `已显式拒绝 ${subject}：-${node}` : `已移除 ${subject} 节点：${node}`);
-        await loadV2(true);
-      } else {
-        say('更新权限节点失败：' + (res.body?.error || res.status));
-        render();
-      }
-    },
-    v2PermSaveText: async () => {
-      if (state.user?.role !== 'admin') return say('仅管理员可保存权限配置。');
-      const subject = state.v2.permSubject;
-      const ta = $('#v2-perm-textarea');
-      if (!subject || !ta || state.v2.permBusy) return;
-      state.v2.permBusy = true;
-      render();
-      const res = await put('/api/v2/permissions/subject', { subject, rules: ta.value });
-      state.v2.permBusy = false;
-      if (res.status === 200) {
-        say(`已保存 ${subject} 扁平权限配置（共 ${res.body.rules?.length || 0} 条节点，实时热生效）。`);
-        await loadV2(true);
-      } else {
-        say('保存失败（请检查节点格式 aaa.bbb.ccc 或 -aaa.bbb.ccc）：' + (res.body?.error || res.status));
-        render();
-      }
-    },
-    v2PermExport: async () => {
-      if (state.user?.role !== 'admin') return say('仅管理员可导出权限配置。');
-      const res = await get('/api/v2/permissions/export');
-      if (res.status !== 200) return say('导出失败：' + (res.body?.error || res.status));
-      const text = JSON.stringify(res.body, null, 2);
-      masterCopyText(text);
-      say('已将全量扁平权限节点 JSON 配置复制到剪贴板。');
-    },
-    v2PermImport: async () => {
-      if (state.user?.role !== 'admin') return say('仅管理员可导入权限配置。');
-      const raw = prompt('请粘贴扁平权限节点 JSON 配置（格式：{"subjects":{"role:agent":[...],"user:mango":["wa.slot.mango.*"]}}）：\n将采用 merge 合并模式覆盖粘贴中出现的主体。', '');
-      if (!raw || !raw.trim()) return;
-      let parsed;
-      try { parsed = JSON.parse(raw); } catch { return say('JSON 格式无效，未做任何修改。'); }
-      const res = await post('/api/v2/permissions/import', { mode: 'merge', config: parsed });
-      if (res.status === 200) {
-        say('已原子导入权限配置并实时生效。');
-        await loadV2(true);
-      } else {
-        say('导入失败：' + (res.body?.error || res.status));
-      }
-    },
-    v2PermExplain: async () => {
-      const uEl = $('#v2-explain-user');
-      const nEl = $('#v2-explain-node');
-      const username = (uEl?.value || state.v2.explainUser || '').trim();
-      const node = (nEl?.value || state.v2.explainNode || '').trim();
-      if (!username || !node) return say('请选择测试账号并输入要诊断的节点（如 wa.slot.mango.inbound）。');
-      state.v2.explainUser = username;
-      state.v2.explainNode = node;
-      const res = await post('/api/v2/permissions/explain', { username, node });
-      if (res.status === 200) {
-        state.v2.explainRes = res.body;
-        render();
-      } else {
-        say('诊断失败（请检查节点格式）：' + (res.body?.error || res.status));
-      }
-    },
   };
-
-  async function loadV2(force = false) {
-    if (state.v2.loading && !force) return;
-    state.v2.loading = true;
-    if (!state.v2.loaded) render();
-    const [stRes, poolRes, ordRes, canRes, permRes] = await Promise.all([
-      get('/api/v2/status'),
-      get('/api/v2/pool?limit=30'),
-      get('/api/v2/orders?limit=30'),
-      get('/api/v2/canary'),
-      get('/api/v2/permissions'),
-    ]);
-    state.v2.loading = false;
-    state.v2.loaded = true;
-    state.v2.status = stRes.status === 200 ? stRes.body : null;
-    state.v2.pool = poolRes.status === 200 ? poolRes.body : null;
-    state.v2.orders = ordRes.status === 200 ? ordRes.body : null;
-    state.v2.canary = canRes.status === 200 ? canRes.body : null;
-    state.v2.perms = permRes.status === 200 ? permRes.body : null;
-    if (state.v2.perms) {
-      const activeAgents = (state.v2.perms.users || []).filter(u => u.role === 'agent' && !u.disabled);
-      if (!state.v2.permSubject) state.v2.permSubject = activeAgents[0] ? `user:${activeAgents[0].username}` : 'role:agent';
-      if (!state.v2.explainUser) state.v2.explainUser = activeAgents[0]?.username || state.user?.username || 'admin';
-    }
-    if (state.tab === 'v2') render();
-  }
-
-  function v2HTML() {
-    if (state.v2.loading && !state.v2.loaded) return '<section class="fid-master-card"><p class="fid-master-note">正在加载 V2 中控状态…</p></section>';
-    if (!state.v2.status) return '<section class="fid-master-card"><p class="fid-master-note">V2 中控接口暂未返回数据，请点击右上角刷新。</p></section>';
-    const integ = state.v2.status.integrations || {};
-    const m = state.v2.status.metrics || {};
-    const cards = [
-      ['WhatsApp 号池中间件', '运行中', 'is-on', `总槽位 ${m.slots?.total || 0} · 成熟 ${m.slots?.active || 0} · 养号 ${m.slots?.warming || 0} · 报废 ${m.slots?.dead || 0}`],
-      ['独立站 12 项指纹 Webhook', integ.storefrontWebhook?.configured ? '已接入' : '占位就绪', integ.storefrontWebhook?.configured ? 'is-on' : 'is-warn', `入口 POST ${integ.storefrontWebhook?.endpoint || '/api/hub/events'} · 历史事件 ${m.webhooks?.total || 0}`],
-      ['1 对 1 邮件跟进通道', integ.emailChannel?.configured ? '已接入' : '占位就绪', integ.emailChannel?.configured ? 'is-on' : 'is-warn', '未注册 WA 客户与封号空窗期救生舱，待配置发信/收信网关'],
-      ['17TRACK 全局订单中心', integ.tracking17?.configured ? '已接入' : '占位就绪', integ.tracking17?.configured ? 'is-on' : 'is-warn', `总订单 ${m.orders?.total || 0} · 弃单 ${m.orders?.abandoned || 0} · 物流异常 ${m.orders?.shipmentExceptions || 0}`],
-    ].map(([title, badge, toneCls, sub]) => `<div class="fid-master-card" style="padding:14px 16px"><div style="display:flex;justify-content:space-between;align-items:center;gap:6px 8px;flex-wrap:wrap"><strong style="font-size:14px;line-height:1.4">${esc(title)}</strong><span class="fid-master-badge ${toneCls}" style="flex-shrink:0">${esc(badge)}</span></div><p style="margin:8px 0 0;font-size:12px;color:#64748b;line-height:1.55;text-align:left">${esc(sub)}</p></div>`).join('');
-
-    const poolItems = state.v2.pool?.items || [];
-    const poolRows = poolItems.length
-      ? poolItems.map(c => `<tr>
-          <td><strong>${esc(c.name || '未命名客户')}</strong><br><small style="color:#6b7280">${esc(c.cuid)}</small></td>
-          <td>${c.tier ? `<span class="fid-master-badge is-on">${esc(c.tier)} 级</span>` : '未评级'}</td>
-          <td>${c.rescuePriority ? `<span class="fid-master-badge ${c.rescuePriority === 'P0' ? 'is-off' : 'is-warn'}">${esc(c.rescuePriority)}</span>` : esc(c.poolStatus)}${c.hasUrgentPoolActivity ? ` <span class="fid-master-badge is-off">🔥 ${esc(c.urgentActivityNote || '空窗期新动态')}</span>` : ''}</td>
-          <td>${esc(c.previousOwnerUserId || '—')}</td>
-          <td><button type="button" class="fid-btn slim" data-master="v2Assign" data-id="${esc(c.cuid)}">分配客服</button></td>
-        </tr>`).join('')
-      : '<tr><td colspan="5" style="text-align:center;color:#6b7280;padding:16px">当前公海 / 换号抢救池为空（老号确认报废或独立站新客接入后将自动出现在此）</td></tr>';
-
-    const ordItems = state.v2.orders?.items || [];
-    const ordRows = ordItems.length
-      ? ordItems.map(o => `<tr>
-          <td><strong>${esc(o.orderNumber || o.id)}</strong><br><small style="color:#6b7280">${esc(o.storeDomain || '—')}</small></td>
-          <td>${esc(o.customer?.name || o.cuid)} (${esc(o.customer?.waStatus || 'unknown')})</td>
-          <td>${esc(o.orderStatus)} / <strong>${esc(o.fulfillmentStatus)}</strong></td>
-          <td>${esc(o.amount ? `${o.amount} ${o.currency}` : '—')}</td>
-          <td>${esc(o.mediaBuyer || '—')}</td>
-        </tr>`).join('')
-      : '<tr><td colspan="5" style="text-align:center;color:#6b7280;padding:16px">全局订单中心表结构与接口已就绪（占位态）：独立站与 17TRACK 接入后，所有含 WA / 无 WA 客户的成交单、弃单与异常件将实时汇总于此。</td></tr>';
-
-    const dr = state.v2.dryRun;
-    const dryRunCard = dr ? `<section class="fid-master-card">
-      <div class="ms-card-toolbar"><div class="ms-card-title"><h2>${icon('ShieldCheck')}V1 → V2 只读离线迁移对账报告</h2><span>严格只读模拟，未修改任何现网 V1 数据库与 OpenWA 容器</span></div></div>
-      <p class="fid-master-note">扫描子站：${esc((dr.sitesScanned || []).join(', ') || '无')} · 原始客户总计 ${dr.totals?.rawCustomersSum || 0} → 归一化唯一 cuid ${dr.totals?.uniqueCuids || 0} · 跨站撞单合并 ${dr.totals?.crossSiteCollisionsMerged || 0} · 消息 ${dr.totals?.totalStoredMessages || 0} · 跟进 ${dr.totals?.totalStoredFollowups || 0} · 无手机号兜底 ${dr.noPhoneCustomers?.count || 0}</p>
-      <p class="fid-master-note">校验：零丢客 ${dr.checks?.zeroCustomerDrop ? '✅ PASS' : '❌ FAIL'} · 零丢消息 ${dr.checks?.zeroMessageDrop ? '✅ PASS' : '❌ FAIL'} · lijun 养号零配额保护 ${dr.checks?.lijunProtected ? '✅ PASS' : '❌ FAIL'}</p>
-    </section>` : '';
-
-    const bridge = state.v2.status.bridge || {};
-    const canaryAgents = state.v2.canary?.agents || [];
-    const isAdmin = state.user?.role === 'admin';
-    const canaryRows = canaryAgents.length
-      ? canaryAgents.map(a => `<tr>
-          <td><strong>${esc(a.name || a.username)}</strong> <small style="color:#6b7280">(${esc(a.username)})</small></td>
-          <td>${a.v2Workspace ? '<span class="fid-master-badge is-on">V2 灰度工作台</span>' : '<span class="fid-master-badge">V1 稳定子站</span>'}</td>
-          <td>${a.updatedBy ? `${esc(a.updatedBy)} · ${esc(String(a.updatedAt || '').slice(0, 16).replace('T', ' '))}` : '默认 V1'}</td>
-          <td>${isAdmin
-            ? `<button type="button" class="fid-btn slim${a.v2Workspace ? '' : ' blue'}" data-master="v2ToggleCanary" data-id="${esc(a.username)}"${state.v2.canaryBusy === a.username ? ' disabled' : ''}>${a.v2Workspace ? '退回 V1' : '切入 V2 灰度'}</button>`
-            : '<span style="color:#6b7280;font-size:12px">仅管理员可切换</span>'}</td>
-        </tr>`).join('')
-      : '<tr><td colspan="4" style="text-align:center;color:#6b7280;padding:12px">暂无员工账号</td></tr>';
-
-    const perm = state.v2.perms;
-    const permCard = (() => {
-      if (!perm) return '';
-      const pUsers = (perm.users || []).filter(u => !u.disabled);
-      const pSlots = perm.slots || [];
-      const allRules = perm.rules || [];
-      const curSubj = state.v2.permSubject || 'role:agent';
-      const subjRules = allRules.filter(r => r.subject === curSubj);
-      const ruleMap = new Map(subjRules.map(r => [r.node, r.effect]));
-      const textVal = subjRules.map(r => r.compact).join('\n');
-
-      const rolePills = ['role:agent', 'role:supervisor', 'role:tech', 'role:admin'].map(s =>
-        `<button type="button" class="fid-btn slim${curSubj === s ? ' blue' : ''}" data-master="v2PermSelect" data-id="${esc(s)}">${esc(s)}</button>`
-      ).join('');
-      const userPills = pUsers.map(u => {
-        const s = `user:${u.username}`;
-        return `<button type="button" class="fid-btn slim${curSubj === s ? ' blue' : ''}" data-master="v2PermSelect" data-id="${esc(s)}">${esc(u.name || u.username)} <small style="opacity:.75">(${esc(u.username)})</small></button>`;
-      }).join('');
-
-      const routeStrip = pSlots.map(sl => {
-        const owners = sl.inboundAgents || [];
-        const routeBadge = owners.length === 1
-          ? `<span class="fid-master-badge is-on">陌生新客直达: ${esc(owners[0])}</span>`
-          : owners.length >= 2
-            ? `<span class="fid-master-badge is-warn">共享公海抢单: ${esc(owners.join(', '))}</span>`
-            : '<span class="fid-master-badge">默认入公海池</span>';
-        return `<div style="padding:8px 10px;border:1px solid var(--color-border);border-radius:8px;display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap">
-          <span><strong>wa.slot.${esc(sl.slotId)}</strong> <small style="color:#6b7280">${esc(sl.phoneE164 || '未绑定')}</small></span>
-          ${routeBadge}
-        </div>`;
-      }).join('');
-
-      const chip = (node, label) => {
-        const st = ruleMap.get(node) || 'unset';
-        const cls = st === 'allow' ? 'is-on' : (st === 'deny' ? 'is-off' : '');
-        const prefix = st === 'allow' ? '✓ ' : (st === 'deny' ? '✕ -' : '○ ');
-        return `<button type="button" class="fid-master-badge ${cls}" style="cursor:${isAdmin ? 'pointer' : 'default'};border:1px solid var(--color-border);padding:4px 8px" data-master="v2PermCycle" data-id="${esc(node)}" data-state="${esc(st)}" title="点击循环切换：未设 → 允许(+) → 拒绝(-) → 未设">${prefix}${esc(label || node)}</button>`;
-      };
-
-      const slotMatrix = pSlots.map(sl => `<tr>
-        <td><strong>wa.slot.${esc(sl.slotId)}</strong><br><small style="color:#6b7280">${esc(sl.displayName || sl.slotId)} · ${esc(sl.phoneE164 || '未绑')}</small></td>
-        <td><div style="display:flex;gap:6px;flex-wrap:wrap">
-          ${chip(`wa.slot.${sl.slotId}.*`, '* 全部')}
-          ${chip(`wa.slot.${sl.slotId}.view`, 'view 可见')}
-          ${chip(`wa.slot.${sl.slotId}.inbound`, 'inbound 接新客')}
-          ${chip(`wa.slot.${sl.slotId}.send`, 'send 发消息')}
-          ${chip(`wa.slot.${sl.slotId}.cold`, 'cold 首触')}
-          ${chip(`wa.slot.${sl.slotId}.manage`, 'manage 运维')}
-        </div></td>
-      </tr>`).join('');
-
-      const quickCommon = [
-        'crm.customer.own.*', 'crm.customer.collab.*', 'crm.customer.pool.view', 'crm.customer.pool.claim',
-        'crm.customer.all.view', 'crm.customer.all.assign', 'crm.customer.all.message',
-        'erp.order.view', 'erp.store.*', 'mail.inbox.own.*', 'mail.send', 'ops.*',
-      ].map(n => chip(n, n)).join('');
-
-      const exp = state.v2.explainRes;
-      const expHtml = exp ? `<div style="margin-top:8px;padding:10px 12px;border-radius:8px;background:var(--color-surface-alt);border:1px solid var(--color-border);font-size:12px">
-        <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
-          <span class="fid-master-badge ${exp.result.allowed ? 'is-on' : 'is-off'}">${exp.result.allowed ? '✅ ALLOW 允许' : '🚫 DENY 拒绝'}</span>
-          <code>${esc(exp.user.username || exp.user.role)}</code> → <code>${esc(exp.result.targetNode)}</code>
-          <span style="color:#4b5563">${esc(exp.result.reason)}</span>
-        </div>
-        ${(exp.result.trace || []).length ? `<div style="margin-top:6px;color:#6b7280">匹配链路（按优先级从高到低）：${exp.result.trace.map(t => `<code>${esc(t.subject || t.source)}:${esc(t.compact || t.node)}(${t.specificity})</code>`).join(' › ')}</div>` : ''}
-      </div>` : '';
-
-      const userOpts = pUsers.map(u => `<option value="${esc(u.username)}"${state.v2.explainUser === u.username ? ' selected' : ''}>${esc(u.name || u.username)} (${esc(u.username)} / ${esc(u.role)})</option>`).join('');
-
-      return `<section class="fid-master-card">
-        <div class="ms-card-toolbar">
-          <div class="ms-card-title"><h2>${icon('ShieldCheck')}扁平分层权限节点中控（aaa.bbb.ccc）</h2><span>单表扁平存储 · 点分通配 * 与显式拒绝 - · 优先级：系统底线 › 用户覆写 › 角色默认 › 精确优先 › 拒绝优先</span></div>
-          <div style="display:flex;gap:6px;flex-wrap:wrap">
-            ${isAdmin ? '<button type="button" class="fid-btn slim" data-master="v2PermExport">导出 JSON 配置</button><button type="button" class="fid-btn slim" data-master="v2PermImport">导入 JSON 配置</button>' : ''}
-          </div>
-        </div>
-        <div style="margin-bottom:12px">
-          <div style="font-size:12px;color:#6b7280;margin-bottom:6px">OpenWA 容器节点实时进线路由映射（由 <code>wa.slot.&lt;id&gt;.inbound</code> 权限节点自动驱动）：</div>
-          <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(250px,1fr));gap:8px">${routeStrip}</div>
-        </div>
-        <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;margin-bottom:10px;padding-top:10px;border-top:1px solid var(--color-border)">
-          <span style="font-size:12px;color:#6b7280">角色基线：</span>${rolePills}
-          <span style="font-size:12px;color:#6b7280;margin-left:6px">员工覆写：</span>${userPills}
-        </div>
-        <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(290px,1fr));gap:14px;align-items:start">
-          <div>
-            <div style="font-size:12px;font-weight:600;margin-bottom:6px">可视化节点切换 · 当前主体：<code>${esc(curSubj)}</code>（点击芯片循环：未设 → ✓允许 → ✕拒绝）</div>
-            <div style="overflow-x:auto;margin-bottom:10px"><table class="fid-table" style="width:100%"><thead><tr><th style="width:180px">OpenWA 容器槽位</th><th>通道权限节点</th></tr></thead><tbody>${slotMatrix}</tbody></table></div>
-            <div style="font-size:12px;color:#6b7280;margin-bottom:6px">客户 / 公海 / ERP / 邮件 / 运维常用节点：</div>
-            <div style="display:flex;gap:6px;flex-wrap:wrap">${quickCommon}</div>
-          </div>
-          <div>
-            <div style="font-size:12px;font-weight:600;margin-bottom:6px">配置文件模式（每行一条：<code>wa.slot.mango.*</code> / <code>-wa.slot.lijun.cold</code>）</div>
-            <textarea id="v2-perm-textarea" rows="10" style="width:100%;font-family:ui-monospace,Consolas,monospace;font-size:12px;padding:8px;border:1px solid var(--color-border-input);border-radius:8px;box-sizing:border-box" ${isAdmin ? '' : 'readonly'}>${esc(textVal)}</textarea>
-            <div style="display:flex;justify-content:space-between;align-items:center;margin-top:6px;gap:8px">
-              <small style="color:#6b7280">支持自定义扩展命名空间（如 <code>erp.store.vialcove.view</code>）</small>
-              ${isAdmin ? `<button type="button" class="fid-btn slim blue" data-master="v2PermSaveText"${state.v2.permBusy ? ' disabled' : ''}>保存节点配置</button>` : ''}
-            </div>
-          </div>
-        </div>
-        <div style="margin-top:12px;padding-top:12px;border-top:1px solid var(--color-border)">
-          <div style="font-size:12px;font-weight:600;margin-bottom:6px">权限诊断器（Explain · 验证任意账号对任意节点的最终生效结论与命中链路，彻底避免状态混淆）</div>
-          <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
-            <select id="v2-explain-user" class="fid-select" style="min-width:180px">${userOpts}</select>
-            <input id="v2-explain-node" class="fid-input" style="flex:1;min-width:220px;font-family:ui-monospace,Consolas,monospace" value="${esc(state.v2.explainNode || 'wa.slot.mango.inbound')}" placeholder="例如 wa.slot.mango.inbound 或 wa.slot.lijun.cold">
-            <button type="button" class="fid-btn slim blue" data-master="v2PermExplain">诊断权限</button>
-          </div>
-          ${expHtml}
-        </div>
-      </section>`;
-    })();
-
-    return `<div class="ms-admin-stack">
-      <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:12px">${cards}</div>
-      ${permCard}
-      ${dryRunCard}
-      <section class="fid-master-card">
-        <div class="ms-card-toolbar"><div class="ms-card-title"><h2>${icon('SlidersHorizontal')}Pure-V2 引擎与账号路由运行态</h2><span>直连 Webhook ${bridge.totalDirectWebhooks || 0} · 影子兜底镜像 ${bridge.totalMessagesMirrored || 0} · 实时探活槽位 ${bridge.liveCachedSlots || 0}</span></div></div>
-        <div style="overflow-x:auto"><table class="fid-table" style="width:100%"><thead><tr><th>客服账号</th><th>当前运行模式</th><th>最近切换记录</th><th>操作</th></tr></thead><tbody>${canaryRows}</tbody></table></div>
-      </section>
-      <section class="fid-master-card">
-        <div class="ms-card-toolbar"><div class="ms-card-title"><h2>${icon('UsersRound')}公海与换号抢救池（${state.v2.pool?.total || 0}）</h2><span>老号人工确认报废释放后按 P0/P1/P2 分级，空窗期新消息与新订单自动置顶不丢失</span></div></div>
-        <div style="overflow-x:auto"><table class="fid-table" style="width:100%"><thead><tr><th>客户 / cuid</th><th>全局等级</th><th>优先级 / 空窗期状态</th><th>原归属客服</th><th>操作</th></tr></thead><tbody>${poolRows}</tbody></table></div>
-      </section>
-      <section class="fid-master-card">
-        <div class="ms-card-toolbar"><div class="ms-card-title"><h2>${icon('BarChart3')}全局订单流转中心（占位就绪 · ${state.v2.orders?.total || 0}）</h2><span>涵盖有 WA 与无 WA 客户的全站成交单、弃单及 17TRACK 异常件</span></div></div>
-        <div style="overflow-x:auto"><table class="fid-table" style="width:100%"><thead><tr><th>订单号 / 站点</th><th>客户 / WA 状态</th><th>交易 / 物流状态</th><th>金额</th><th>投手</th></tr></thead><tbody>${ordRows}</tbody></table></div>
-      </section>
-    </div>`;
-  }
 
   let masterWired = false;
   function masterApplyRoute(route) {
@@ -2237,20 +1870,6 @@
       window.WA_TECH(state.user, {
         onBack: ({ fromRoute = false } = {}) => {
           if (!fromRoute) window.WA_ROUTER?.push('/master/overview', { silent: true });
-          window.WA_ROUTER?.setScope('master');
-          window.WA_MASTER(state.user);
-        },
-      });
-      return;
-    }
-    if (route.scope === 'v2' && typeof window.WA_V2_AGENT === 'function') {
-      state.active = false;
-      if (state.timer) { clearInterval(state.timer); state.timer = null; }
-      if (state.poll) { clearInterval(state.poll); state.poll = null; }
-      window.WA_ROUTER?.setScope('v2');
-      window.WA_V2_AGENT(state.user, {
-        onBack: ({ fromRoute = false } = {}) => {
-          if (!fromRoute) window.WA_ROUTER?.push('/master/v2', { silent: true });
           window.WA_ROUTER?.setScope('master');
           window.WA_MASTER(state.user);
         },
@@ -2281,11 +1900,10 @@
     }
     state.open = null;
     state.navMobileOpen = false;
-    state.tab = ['overview', 'directory', 'shared', 'materials', 'admin', 'v2'].includes(route.params.tab) ? route.params.tab : 'overview';
+    state.tab = ['overview', 'directory', 'shared', 'materials', 'admin'].includes(route.params.tab) ? route.params.tab : 'overview';
     render();
     if (state.tab === 'materials') reloadMaterials();
     if (state.tab === 'directory' && !state.directory.loaded) loadDirectory(false);
-    if (state.tab === 'v2') loadV2(false);
   }
 
   window.WA_MASTER = user => {
@@ -2298,7 +1916,7 @@
     if (initRoute?.scope === 'master') {
       if (initRoute.name === 'master.tab') {
         state.open = null;
-        state.tab = ['overview', 'directory', 'shared', 'materials', 'admin', 'v2'].includes(initRoute.params.tab) ? initRoute.params.tab : 'overview';
+        state.tab = ['overview', 'directory', 'shared', 'materials', 'admin'].includes(initRoute.params.tab) ? initRoute.params.tab : 'overview';
       }
       if (initRoute.canonical) window.WA_ROUTER?.replace(initRoute.canonical, { silent: true });
     } else {
@@ -2469,16 +2087,12 @@
       load(true);
     });
     }
-    if (state.tab === 'v2') loadV2(false);
     if (state.tab === 'directory') loadDirectory(false);
     if (initRoute?.name === 'master.chat' && initRoute.params.siteId) {
       openSite(initRoute.params.siteId, initRoute.params.customerId || '', 'all', 'overview', { fromRoute: true });
     } else if (initRoute?.name === 'master.site' && initRoute.params.siteId) {
       openSite(initRoute.params.siteId, '', initRoute.query?.filter || 'all', 'overview', { fromRoute: true });
     }
-    return load().then(() => {
-      if (!state.active) return;
-      if (state.tab === 'v2' && !state.v2.loaded && !state.v2.loading) loadV2(false);
-    });
+    return load();
   };
 })();

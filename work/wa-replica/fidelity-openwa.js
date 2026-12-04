@@ -15,11 +15,10 @@
   // that went through is told by the feed at once in either case.
   const OPENWA_SCAN_POLL_MS = 10000, OPENWA_BUSY_POLL_MS = 2000, OPENWA_SCAN_LIMIT_MS = 180000, OPENWA_PAIR_ERROR_MAX = 5;
 
-  const openwaApiBase = () => window.WA_SITE?.waApiBase || '/api/wa';
   async function openwaCall(method, path, body) {
     const isFeed = path === 'status' || path === 'claim' || path.startsWith('events?');
     try {
-      const response = await fetch(openwaApiBase() + '/' + path, { method, headers: body ? { 'Content-Type': 'application/json' } : {}, body: body ? JSON.stringify(body) : undefined });
+      const response = await fetch('/api/wa/' + path, { method, headers: body ? { 'Content-Type': 'application/json' } : {}, body: body ? JSON.stringify(body) : undefined });
       let answer = {};
       try { answer = await response.json(); } catch (e) {}
       if (isFeed) {
@@ -34,7 +33,7 @@
   }
   function openwaStopScan(accountId, { keepalive = false } = {}) {
     if (!accountId) return;
-    fetch(openwaApiBase() + '/link/stop', { method: 'POST', keepalive, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ account: accountId }) }).catch(() => {});
+    fetch('/api/wa/link/stop', { method: 'POST', keepalive, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ account: accountId }) }).catch(() => {});
   }
   const openwaProblem = answer => answer.status === 0 ? '无法连接服务器，请检查网络后重试。'
     : answer.status === 503 ? '服务器尚未接入 WhatsApp 连接，请联系管理员。'
@@ -67,11 +66,11 @@
   // c is the customer, or a record of the chat archive that names one.
   function openwaMediaUrl(c, m) {
     if (m.wa && openwaMediaShown[m.type] && m.mediaAccount && m.mediaChat) {
-      return openwaApiBase() + '/media?account=' + encodeURIComponent(m.mediaAccount) + '&chat=' + encodeURIComponent(m.mediaChat) + '&id=' + encodeURIComponent(m.wa);
+      return '/api/wa/media?account=' + encodeURIComponent(m.mediaAccount) + '&chat=' + encodeURIComponent(m.mediaChat) + '&id=' + encodeURIComponent(m.wa);
     }
     const owner = c.waChat ? c : customer(c.customerId);
     if (!m.wa || !openwaMediaShown[m.type] || !owner?.waChat || !owner.account) return '';
-    return openwaApiBase() + '/media?account=' + encodeURIComponent(owner.account) + '&chat=' + encodeURIComponent(owner.waChat) + '&id=' + encodeURIComponent(m.wa);
+    return '/api/wa/media?account=' + encodeURIComponent(owner.account) + '&chat=' + encodeURIComponent(owner.waChat) + '&id=' + encodeURIComponent(m.wa);
   }
   function openwaAdCardHTML(m) {
     const ad = m?.adReferral;
@@ -206,7 +205,7 @@
   function openwaAvatar(c) {
     const digits = fidPhoneDigits(c.phone || '');
     if (!c.account || !account(c.account)?.linked || (!c.waChat && digits.length < 7)) return '';
-    return `<img class="openwa-avatar" src="${openwaApiBase()}/avatar?account=${encodeURIComponent(c.account)}&amp;chat=${encodeURIComponent(c.waChat || digits + '@c.us')}" alt="" loading="lazy">`;
+    return `<img class="openwa-avatar" src="/api/wa/avatar?account=${encodeURIComponent(c.account)}&amp;chat=${encodeURIComponent(c.waChat || digits + '@c.us')}" alt="" loading="lazy">`;
   }
   function openwaSelfAvatar(c, classes = 'small') {
     const owner = c?.account ? c : customer(c?.customerId);
@@ -3098,7 +3097,7 @@
     const details = JSON.stringify({ account: c.account, to, requestId: item.request, name: item.file.name, type: item.file.type, caption });
     let answer;
     try {
-      const response = await fetch(openwaApiBase() + '/send-file', { method: 'POST', headers: { 'Content-Type': 'application/octet-stream' }, body: new Blob([details, '\n', item.file]) });
+      const response = await fetch('/api/wa/send-file', { method: 'POST', headers: { 'Content-Type': 'application/octet-stream' }, body: new Blob([details, '\n', item.file]) });
       answer = { status: response.status, body: await response.json().catch(() => ({})) };
     } catch (e) {
       answer = { status: 0, body: {} };
@@ -3146,7 +3145,7 @@
     const details = JSON.stringify({ account: c.account, to: c.waChat || digits + '@c.us', requestId, name: file.name, type: file.type || 'application/octet-stream', caption: cleanCaption });
     let answer;
     try {
-      const response = await fetch(openwaApiBase() + '/send-file', { method: 'POST', headers: { 'Content-Type': 'application/octet-stream' }, body: new Blob([details, '\n', file]) });
+      const response = await fetch('/api/wa/send-file', { method: 'POST', headers: { 'Content-Type': 'application/octet-stream' }, body: new Blob([details, '\n', file]) });
       answer = { status: response.status, body: await response.json().catch(() => ({})) };
     } catch {
       answer = { status: 0, body: {} };

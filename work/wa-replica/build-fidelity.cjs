@@ -67,7 +67,7 @@ swap('if(previous){module.decision=previous.decision;module.notes=previous.notes
       if(!revisedScope)module.decision=previous.decision;
       if(!revisedScope||previous.notes!==previousDefaultNotes[module.id])module.notes=previous.notes;
     }`);
-swap("const views={inbox:'聚合会话',accounts:'WhatsApp账号',customers:'客户列表',tags:'标签管理',followups:'跟进管理',team:'团队与权限',scope:'功能范围'};", `const views={dashboard:'首页',inbox:'会话管理',numbers:'号码管理',customers:'客户列表',followups:'跟进闭环','chat-records':'聊天记录',tags:'标签管理','tag-stats':'标签统计',materials:'素材管理',pool:'公海抢救池',orders:'全局订单',team:'组织架构',members:'账号管理',ai:'AI 能力',scope:'功能范围'};
+swap("const views={inbox:'聚合会话',accounts:'WhatsApp账号',customers:'客户列表',tags:'标签管理',followups:'跟进管理',team:'团队与权限',scope:'功能范围'};", `const views={dashboard:'首页',inbox:'会话管理',numbers:'号码管理',customers:'客户列表',followups:'跟进闭环','chat-records':'聊天记录',tags:'标签管理','tag-stats':'标签统计',materials:'素材管理',team:'组织架构',members:'账号管理',ai:'AI 能力',scope:'功能范围'};
   const defaultTab=new URLSearchParams(location.search).get('tab'),defaultView=defaultTab==='numbers'?'numbers':defaultTab==='chat'?'inbox':'dashboard';
   const initialRouteView=()=>{const r=window.WA_ROUTER?.current();if(r&&r.scope==='agent'&&r.view&&Object.hasOwn(views,r.view))return r.view;const h=location.hash.slice(1);return Object.hasOwn(views,h)?h:defaultView;};`);
 swap("view:views[location.hash.slice(1)]?location.hash.slice(1):'inbox'", "view:initialRouteView()");
@@ -94,7 +94,7 @@ swap('当前聊手只能使用公共标签，请切换主管视角维护。', '�
 js = js.replaceAll("ui.view==='team'&&!manager()", "['team','members'].includes(ui.view)&&!manager()").replaceAll("id!=='team'||manager()", "!['team','members'].includes(id)||manager()");
 swap('  function render() {\n', '  function render() {\n    if(!renderSignInState())return;\n');
 swap('const pages={inbox:renderInbox', 'const pages={dashboard:renderDashboard,numbers:renderOpenwaNumbers,inbox:renderInbox');
-swap('team:renderTeam,scope:renderScope', "team:renderTeam,members:renderMembers,'chat-records':renderChatRecords,'tag-stats':renderTagStats,materials:renderMaterials,pool:renderV2Pool,orders:renderV2Orders,ai:renderAiPage,scope:renderScope");
+swap('team:renderTeam,scope:renderScope', "team:renderTeam,members:renderMembers,'chat-records':renderChatRecords,'tag-stats':renderTagStats,materials:renderMaterials,ai:renderAiPage,scope:renderScope");
 swap("'P-AUTO':'关键词自动回复、欢迎语及群发是否需要，本轮未预先纳入。'", "'P-AUTO':'关键词回复和欢迎语回复暂缓。','P-BROADCAST':'群发任务和在线聊天的群发功能暂缓。','P-LIFECYCLE':'客户全生命周期看板与阶段漏斗暂缓。','P-PIPELINES':'生命周期流程配置暂缓。','P-DEALS':'报价、订单与复购台账暂缓。','P-CHAT-REVIEW':'把 WhatsApp 会话的快照移入聊天记录，用于绩效复盘与审核。','P-AI':'翻译等 AI 功能经由统一接入点调用，可逐项启停并逐次记录用量。'");
 swap("'P-FOLLOW':'把跟进安排成待办，完成后回写客户记录。'", "'P-FOLLOW':'每位客户要么有下一步跟进，要么已明确结束跟进；以自定义标签辅助筛选。'");
 swap("'P-CUSTOMERS':'客户档案、来源、阶段、标签及跨账号接触记录。'", "'P-CUSTOMERS':'客户档案、来源、客户等级、客户状态、跟进状态、标签及跨账号接触记录。'");
@@ -158,8 +158,7 @@ const lifecyclePages = read(__dirname, 'fidelity-lifecycle.js');
 const aiPages = read(__dirname, 'fidelity-ai.js');
 const pricePages = read(__dirname, 'fidelity-pricelist.js');
 const subsiteSession = read(__dirname, 'fidelity-subsite.js');
-const v2Native = read(__dirname, 'fidelity-v2-native.js');
-swap('  render();\n})();', [read(__dirname, 'fidelity-ui.js'), customerPages, operationsPages, openwaPages, dashboardPage, lifecyclePages, aiPages, pricePages, subsiteSession, v2Native].join('\n') + '\n  render();\n  window.initWAElementReview(toast);\n})();');
+swap('  render();\n})();', [read(__dirname, 'fidelity-ui.js'), customerPages, operationsPages, openwaPages, dashboardPage, lifecyclePages, aiPages, pricePages, subsiteSession].join('\n') + '\n  render();\n  window.initWAElementReview(toast);\n})();');
 // Reviewer tools removed (plan 019): the review panel, the requirements page with its export, and the notes
 // tool. The app no longer loads the requirement records; they remain a build-time record in requirements.json.
 const cut = (pattern, what) => { const next = js.replace(pattern, ''); assert(next !== js, 'Missing reviewer-tool code: ' + what); js = next; };
@@ -440,10 +439,9 @@ requirement.modelOutline.entities.push('Order');
 requirement.modelOutline.relationships.push('客户档案的订单追踪：订单（Order）归属一位客户，记录订单号、下单时间、当前物流状态与物流记录，由聊手手动登记，每次变更写入互动轨迹；未对接店铺、支付或物流系统。登记订单是独立的一步，新订单的物流状态为待发货；此后推进按钮只能沿「待发货 → 已发货 → 已签收」逐步前进，或在签收前转为「异常」，已签收与异常之后不再有推进。订单每到达一个物流状态就在物流记录中追加一条（状态与时间），第一条为待发货并取下单时间；界面按订单号分区展示这些记录，订单号旁显示下单时间。「撤销上一步」随时移除最新一条物流记录并回到上一个状态，已签收与异常同样可撤回；第一条记录不可撤回，删除订单才会移除。客户首次联系时间取客户建档时间。登记订单不改变客户状态、等级、标签或跟进状态。');
 
 const index = read(__dirname, 'fidelity-index.html');
-// The supervisor page (master.js), Tech Ops Console (tech.js), and V2 Canary Agent Workspace (v2-agent.js) share the same icon pool as the app.
+// The supervisor page (master.js) and Tech Ops Console (tech.js) share the same icon pool as the app.
 const master = read(__dirname, 'fidelity-master.js');
 const tech = read(__dirname, 'fidelity-tech.js');
-const v2Agent = read(__dirname, 'fidelity-v2-agent.js');
 let lucideIcons = null;
 const localLucide = path.join(process.env.USERPROFILE || process.env.HOME || '', '.cache/codex-runtimes/codex-primary-runtime/dependencies/node/node_modules/lucide/dist/cjs/lucide.js');
 for (const candidate of ['lucide', localLucide]) {
@@ -472,7 +470,7 @@ const addedIcons = {
   ArrowLeft: [["path",{"d":"m12 19-7-7 7-7"}],["path",{"d":"M19 12H5"}]],
 };
 lucideIcons = { ...addedIcons, ...lucideIcons };
-const names = [...new Set([...(index+js+master+tech+v2Agent).matchAll(/["']([A-Z][A-Za-z0-9]*)["']/g)].map(m=>m[1]))].filter(n=>Array.isArray(lucideIcons[n]));
+const names = [...new Set([...(index+js+master+tech).matchAll(/["']([A-Z][A-Za-z0-9]*)["']/g)].map(m=>m[1]))].filter(n=>Array.isArray(lucideIcons[n]));
 const iconJS = 'window.WA_ICONS='+JSON.stringify(Object.fromEntries(names.map(n=>[n,lucideIcons[n]])))+';\n';
 
 // Record new dimensions and colors centrally; component rules use the token references.
@@ -490,7 +488,7 @@ const tokenCSS = read(base,'tokens.css')+'\n:root {\n'+Object.entries(palette).m
 const assets = {
   'index.html':index,'app.js':js,'app.css':read(base,'app.css')+'\n'+fidelityCSS,
   'tokens.css':tokenCSS,'components.css':read(base,'components.css'),
-  'icons.js':iconJS,'router.js':read(__dirname,'fidelity-router.js'),'boot.js':read(__dirname,'fidelity-boot.js'),'master.js':master,'tech.js':tech,'v2-agent.js':v2Agent,'pricefile.js':read(__dirname,'fidelity-pricefile.js'),
+  'icons.js':iconJS,'router.js':read(__dirname,'fidelity-router.js'),'boot.js':read(__dirname,'fidelity-boot.js'),'master.js':master,'tech.js':tech,'pricefile.js':read(__dirname,'fidelity-pricefile.js'),
   'emoji-data.json':read(__dirname,'emoji-data.json'),
   'lucide-license.txt':read(base,'lucide-license.txt'),
   'requirements.json':JSON.stringify(requirement,null,2)+'\n',

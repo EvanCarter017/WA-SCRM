@@ -80,7 +80,6 @@
     jumpsData: null,
     jumpsLoading: false,
     jumpDraft: null,
-    v2: { loaded: false, loading: false, status: null, slots: [], dryRun: null, dryRunBusy: false },
     openwaMonitor: null,
     openwaBusy: false,
     timer: null,
@@ -768,12 +767,8 @@
           : (m.error === 'github-rate-limited' ? 'GitHub API 触发临时限流，请稍后再点击「立即检查」。' : '当前服务器暂时无法直连 GitHub API，请稍后再点击「立即检查」。');
     const signals = Array.isArray(eff?.breakingSignals) ? eff.breakingSignals.filter(Boolean) : [];
     const watched = Array.isArray(eff?.touchedWatched) ? eff.touchedWatched.filter(Boolean) : [];
-    const v2Mw = Array.isArray(eff?.touchedV2Middleware) ? eff.touchedV2Middleware.filter(Boolean) : [];
     const signalsHtml = signals.length ? `<div class="wa-ow-signals">${signals.map(s => `<span class="wa-ow-signal">${esc(s)}</span>`).join('')}</div>` : '';
-    const watchedHtml = [
-      watched.length ? `<div class="wa-ow-watched">涉及补丁依赖文件改动：${watched.map(f => `<code>${esc(f)}</code>`).join(' ')}</div>` : '',
-      v2Mw.length ? `<div class="wa-ow-watched">涉及 V2 中间件敏感文件改动：${v2Mw.map(f => `<code>${esc(f)}</code>`).join(' ')}</div>` : '',
-    ].filter(Boolean).join('');
+    const watchedHtml = watched.length ? `<div class="wa-ow-watched">涉及补丁依赖文件改动：${watched.map(f => `<code>${esc(f)}</code>`).join(' ')}</div>` : '';
     const releaseUrl = safeHttpUrl(eff?.latestUrl || eff?.repoUrl);
     const hasPrompt = Boolean(eff?.aiPrompt);
     owPopEl.innerHTML =
@@ -863,12 +858,8 @@
       'update-needs-repatch': ['需 AI 适配新补丁', 'danger'],
     };
     const [badgeText, badgeTone] = !m.ok ? [m.error === 'github-rate-limited' ? 'GitHub 限流' : '暂无法连 GitHub', 'muted'] : (badgeMap[m.status] || ['已检查', 'muted']);
-    const watchedHtml = [
-      Array.isArray(eff.touchedWatched) && eff.touchedWatched.length
-        ? `<div class="fid-master-openwa-alert">${icon('TriangleAlert')}<span>补丁敏感文件发生变更：<code>${esc(eff.touchedWatched.join('、'))}</code></span></div>` : '',
-      Array.isArray(eff.touchedV2Middleware) && eff.touchedV2Middleware.length
-        ? `<div class="fid-master-openwa-alert">${icon('TriangleAlert')}<span>V2 号池中间件敏感文件变更（Webhook/SSRF/LID）：<code>${esc(eff.touchedV2Middleware.join('、'))}</code></span></div>` : '',
-    ].filter(Boolean).join('');
+    const watchedHtml = Array.isArray(eff.touchedWatched) && eff.touchedWatched.length
+      ? `<div class="fid-master-openwa-alert">${icon('TriangleAlert')}<span>补丁敏感文件发生变更：<code>${esc(eff.touchedWatched.join('、'))}</code></span></div>` : '';
     const signals = Array.isArray(eff.breakingSignals) ? eff.breakingSignals.filter(Boolean) : [];
     const signalsHtml = signals.length
       ? `<div class="wa-ow-signals" style="margin-top:8px">${signals.map(s => `<span class="wa-ow-signal">${esc(s)}</span>`).join('')}</div>` : '';
@@ -1328,7 +1319,6 @@
         ${navBtn('usage', 'AI 用量监控', 'BarChart3')}
         <div class="ms-nav-sec">引擎与基础设施</div>
         ${navBtn('ops', 'OpenWA 与子站运维', 'Server', openwaWarn ? '新版' : '', 'is-info')}
-        ${navBtn('v2', 'V2 WA 号池治理', 'ShieldCheck', 'V2', 'is-info')}
         ${navBtn('jumps', '独立站跳转协议', 'Link')}
         ${navBtn('system', '系统基线与隔离', 'ShieldCheck')}
         ${state.onBack ? `<div class="ms-nav-sec">视图切换</div><button type="button" class="ms-nav-item" data-tech="backMaster" title="返回主管/管理员工作台">${icon('ArrowLeft')}<span class="ms-nav-label">返回管理工作台</span></button>` : ''}
@@ -1347,12 +1337,11 @@
       ai: ['AI 能力与参数配置', '统一管理全站 AI 能力总开关、默认译文语言、语气、业务背景说明与全站通用 AI 人设，实时下发至所有员工子站。'],
       usage: ['全站 AI 用量监控', '汇总各能力与各子站的脱敏调用次数与字符吞吐，不含任何客户信息与聊天原文。'],
       ops: ['OpenWA 引擎与子站运维', '监控宿主机容器配额与内存、WhatsApp 在线态、后台静默全量历史回填进度及 OpenWA 上游补丁版本。'],
-      v2: ['V2 WhatsApp 号池治理（零业务 PII）', '管理品牌分池、新号养号期保护、陌生首触配额闸门与人工二次确认报废释放流程，绝不接触客户明文资料。'],
       jumps: ['独立站跳转协议与日志', '免 Token、免绑 WhatsApp 号：独立站电话图标直接按浏览器 Cookie 登录态跳转预填建档，并在此查看脱敏审计日志。'],
       system: ['系统安全基线与权限隔离', '查看运行时参数、HTTPS 安全策略及 Tech 运维角色的数据隔离边界。'],
     };
     const [title, desc] = meta[state.tab] || meta.ai;
-    const body = state.tab === 'usage' ? usageTabHTML() : state.tab === 'ops' ? opsTabHTML() : state.tab === 'v2' ? v2TabHTML() : state.tab === 'jumps' ? jumpsTabHTML() : state.tab === 'system' ? systemTabHTML() : aiTabHTML();
+    const body = state.tab === 'usage' ? usageTabHTML() : state.tab === 'ops' ? opsTabHTML() : state.tab === 'jumps' ? jumpsTabHTML() : state.tab === 'system' ? systemTabHTML() : aiTabHTML();
 
     root.innerHTML = `<div class="ms-shell${state.navCollapsed ? ' is-collapsed' : ''}">
       ${sidebarHTML()}
@@ -1430,18 +1419,13 @@
         window.WA_ROUTER?.push(window.WA_ROUTER.build('tech.tab', { tab: state.tab }), { silent: true });
         render();
         if (state.tab === 'ops' && !state.openwaMonitor) loadOpenwaMonitor(false);
-        if (state.tab === 'v2') loadV2Slots({ silent: Boolean(state.v2.loaded) });
         if (state.tab === 'jumps') loadStoreJumps({ silent: Boolean(state.jumpsData) });
         return;
       }
       if (act === 'toggleNav') { state.navCollapsed = !state.navCollapsed; render(); return; }
       if (act === 'toggleMobileNav') { state.navMobileOpen = !state.navMobileOpen; render(); return; }
       if (act === 'closeMobileNav') { state.navMobileOpen = false; render(); return; }
-      if (act === 'reload') { await loadOverview(); if (state.tab === 'ops') loadOpenwaMonitor(false); if (state.tab === 'v2') loadV2Slots({ silent: false }); if (state.tab === 'jumps') loadStoreJumps(); return; }
-      if (act === 'v2DryRun') { await runTechV2DryRun(); return; }
-      if (act === 'v2AddSlot') { openV2AddSlotDialog(); return; }
-      if (act === 'v2EditSlot') { openV2EditSlotDialog(id); return; }
-      if (act === 'v2RetireSlot') { await openV2RetireDialog(id); return; }
+      if (act === 'reload') { await loadOverview(); if (state.tab === 'ops') loadOpenwaMonitor(false); if (state.tab === 'jumps') loadStoreJumps(); return; }
       if (act === 'close') { closeDialog(); return; }
       if (act === 'leave') {
         await req('/api/auth/logout', { method: 'POST', body: {} });
@@ -1634,55 +1618,6 @@
         event.preventDefault();
         return;
       }
-      if (event.target?.id === 'tech-v2-add-slot-form') {
-        event.preventDefault();
-        const f = event.target.elements;
-        const res = await req('/api/v2/slots', {
-          method: 'POST',
-          body: {
-            slotId: f.slotId.value.trim().toLowerCase(),
-            poolTag: f.poolTag.value.trim().toLowerCase() || 'default',
-            displayName: f.displayName.value.trim(),
-            lifecycleStage: f.lifecycleStage.value,
-            hourlyColdLimit: Number(f.hourlyColdLimit.value),
-            dailyColdLimit: Number(f.dailyColdLimit.value),
-          },
-        });
-        if (res.status === 201) { closeDialog(); say('新 WA 槽位已登记入池。'); await loadV2Slots({ silent: false }); }
-        else say('登记失败：' + (res.body?.error || res.status));
-        return;
-      }
-      if (event.target?.id === 'tech-v2-edit-slot-form') {
-        event.preventDefault();
-        const f = event.target.elements;
-        const sid = f.slotId.value;
-        const res = await req(`/api/v2/slots/${encodeURIComponent(sid)}`, {
-          method: 'PATCH',
-          body: {
-            poolTag: f.poolTag.value.trim().toLowerCase() || 'default',
-            lifecycleStage: f.lifecycleStage.value,
-            connectionState: f.connectionState.value,
-            hourlyColdLimit: Number(f.hourlyColdLimit.value),
-            dailyColdLimit: Number(f.dailyColdLimit.value),
-          },
-        });
-        if (res.status === 200) { closeDialog(); say(`已更新槽位 ${sid} 的号池与限流配置。`); await loadV2Slots({ silent: false }); }
-        else say('更新失败：' + (res.body?.error || res.status));
-        return;
-      }
-      if (event.target?.id === 'tech-v2-retire-form') {
-        event.preventDefault();
-        const f = event.target.elements;
-        if (!f.confirmCheck.checked) return say('请先勾选确认实体手机已永久封禁。');
-        const sid = f.slotId.value;
-        const res = await req(`/api/v2/slots/${encodeURIComponent(sid)}/retire`, {
-          method: 'POST',
-          body: { confirm: true, mode: f.mode.value, reason: f.reason.value.trim() || 'banned' },
-        });
-        if (res.status === 200) { closeDialog(); say(`槽位 ${sid} 已报废，受影响客户 ${res.body?.summary?.affectedCustomers || 0} 位已按所选模式处理。`); await loadV2Slots({ silent: false }); }
-        else say('报废失败：' + (res.body?.error || res.status));
-        return;
-      }
       if (event.target?.id === 'tech-ai-params') {
         event.preventDefault();
         const form = event.target;
@@ -1728,118 +1663,8 @@
       state.navMobileOpen = false;
       render();
       if (state.tab === 'ops' && !state.openwaMonitor) loadOpenwaMonitor(false);
-      if (state.tab === 'v2') loadV2Slots({ silent: Boolean(state.v2.loaded) });
       if (state.tab === 'jumps') loadStoreJumps({ silent: Boolean(state.jumpsData) });
     });
-  }
-
-  async function loadV2Slots({ silent = false } = {}) {
-    if (!silent) { state.v2.loading = true; render(); }
-    const [st, sl] = await Promise.all([req('/api/v2/status'), req('/api/v2/slots')]);
-    state.v2.loading = false;
-    state.v2.loaded = true;
-    state.v2.status = st.status === 200 ? st.body : null;
-    state.v2.slots = sl.status === 200 && Array.isArray(sl.body?.slots) ? sl.body.slots : [];
-    if (state.tab === 'v2') render();
-  }
-
-  async function runTechV2DryRun() {
-    if (state.v2.dryRunBusy) return;
-    state.v2.dryRunBusy = true;
-    render();
-    const res = await req('/api/v2/migration/dry-run', { method: 'POST', body: {} });
-    state.v2.dryRunBusy = false;
-    if (res.status === 200 && res.body?.report) {
-      state.v2.dryRun = res.body.report;
-      say('只读迁移演练完成（零 PII 脱敏报告）。');
-    } else say('只读演练失败：' + (res.body?.error || res.status));
-    render();
-  }
-
-  function openV2AddSlotDialog() {
-    showDialog('新增 WhatsApp 号入池（默认养号期）', `<form id="tech-v2-add-slot-form" class="fid-form">
-      <label><span>槽位 ID（如 slot-06）</span><input name="slotId" required pattern="[a-z0-9][a-z0-9_-]{0,39}" placeholder="slot-06"></label>
-      <label><span>显示名称</span><input name="displayName" placeholder="如 VialCove 备用号 06"></label>
-      <label><span>品牌分池标签（pool_tag）</span><input name="poolTag" value="default"></label>
-      <label><span>初始生命周期阶段</span><select name="lifecycleStage"><option value="warming" selected>warming（养号保护期 · 推荐）</option><option value="active">active（成熟主力号）</option><option value="paused">paused（暂停）</option></select></label>
-      <label><span>每小时陌生首触上限</span><input name="hourlyColdLimit" type="number" min="0" max="100" value="2"></label>
-      <label><span>每日陌生首触上限</span><input name="dailyColdLimit" type="number" min="0" max="500" value="5"></label>
-    </form>`, `<button type="button" class="fid-btn" data-tech="close">取消</button><button type="submit" form="tech-v2-add-slot-form" class="fid-btn blue">登记入池</button>`);
-  }
-
-  function openV2EditSlotDialog(slotId) {
-    const s = state.v2.slots.find(x => x.slotId === slotId);
-    if (!s) return;
-    showDialog(`配置号池槽位 · ${s.slotId}`, `<form id="tech-v2-edit-slot-form" class="fid-form">
-      <input type="hidden" name="slotId" value="${esc(s.slotId)}">
-      <label><span>品牌分池标签</span><input name="poolTag" value="${esc(s.poolTag)}"></label>
-      <label><span>生命周期阶段（报废请走独立报废按钮）</span><select name="lifecycleStage">
-        <option value="warming"${s.lifecycleStage === 'warming' ? ' selected' : ''}>warming（养号保护期）</option>
-        <option value="active"${s.lifecycleStage === 'active' ? ' selected' : ''}>active（成熟主力号）</option>
-        <option value="paused"${s.lifecycleStage === 'paused' ? ' selected' : ''}>paused（暂停出站）</option>
-      </select></label>
-      <label><span>连接态</span><select name="connectionState">
-        <option value="online"${s.connectionState === 'online' ? ' selected' : ''}>online（在线）</option>
-        <option value="offline"${s.connectionState === 'offline' ? ' selected' : ''}>offline（离线）</option>
-        <option value="attention_needed"${s.connectionState === 'attention_needed' ? ' selected' : ''}>attention_needed（待核查）</option>
-      </select></label>
-      <label><span>每小时陌生首触上限（养号受风控时可设为 0）</span><input name="hourlyColdLimit" type="number" min="0" max="100" value="${s.hourlyColdLimit}"></label>
-      <label><span>每日陌生首触上限</span><input name="dailyColdLimit" type="number" min="0" max="500" value="${s.dailyColdLimit}"></label>
-    </form>`, `<button type="button" class="fid-btn" data-tech="close">取消</button><button type="submit" form="tech-v2-edit-slot-form" class="fid-btn blue">保存配置</button>`);
-  }
-
-  async function openV2RetireDialog(slotId) {
-    const pre = await req(`/api/v2/slots/${encodeURIComponent(slotId)}/retire-preview`);
-    if (pre.status !== 200) return say('无法获取报废影响预览：' + (pre.body?.error || pre.status));
-    const p = pre.body;
-    showDialog(`人工确认永久报废 · ${p.slotId}`, `<form id="tech-v2-retire-form" class="fid-form">
-      <input type="hidden" name="slotId" value="${esc(p.slotId)}">
-      <p class="fid-master-note">仅在实体手机确认永久封禁 / 申诉无望后执行。本次将影响 <strong>${p.totalAffectedCustomers}</strong> 位客户（P0 近7天/活跃：${p.breakdown?.P0 || 0}，P1 近30天：${p.breakdown?.P1 || 0}，P2 沉睡：${p.breakdown?.P2 || 0}）。旧路由与历史聊天完整保留不删除。</p>
-      <label><span>客户处理方式</span><select name="mode">
-        <option value="release_to_pool" selected>释放至「公海 · 换号抢救池」（保留原归属溯源，主管分配或客服自取）</option>
-        <option value="keep_owner">保留原客服归属，仅将通道标为待重绑</option>
-      </select></label>
-      <label><span>报废原因备注</span><input name="reason" value="permanent_ban" placeholder="如：WhatsApp Business 永久封禁，申诉驳回"></label>
-      <label style="flex-direction:row;align-items:center;gap:8px"><input type="checkbox" name="confirmCheck" style="width:auto"><span>我已核对实体手机，确认该号码无法恢复登录</span></label>
-    </form>`, `<button type="button" class="fid-btn" data-tech="close">取消</button><button type="submit" form="tech-v2-retire-form" class="fid-btn" style="background:#dc2626;color:#fff;border-color:#dc2626">确认永久报废</button>`);
-  }
-
-  function v2TabHTML() {
-    if (state.v2.loading && !state.v2.loaded) return '<section class="fid-master-card"><p class="fid-master-note">正在加载 V2 号池状态…</p></section>';
-    const rowsHtml = state.v2.slots.length
-      ? state.v2.slots.map(s => {
-        const stageTone = s.lifecycleStage === 'active' ? 'is-on' : s.lifecycleStage === 'warming' ? 'is-warn' : 'is-off';
-        const connTone = s.connectionState === 'online' ? 'is-on' : 'is-off';
-        return `<tr>
-          <td><strong>${esc(s.slotId)}</strong><br><small style="color:#6b7280">${esc(s.displayName)} ${s.phoneMask ? `· ${esc(s.phoneMask)}` : ''}</small></td>
-          <td><code>${esc(s.poolTag)}</code></td>
-          <td><span class="fid-master-badge ${stageTone}">${esc(s.lifecycleStage)}</span></td>
-          <td><span class="fid-master-badge ${connTone}">${esc(s.connectionState)}</span></td>
-          <td>时 ${s.coldHourUsed}/${s.hourlyColdLimit} · 日 ${s.coldDayUsed}/${s.dailyColdLimit}</td>
-          <td>${s.activeCustomerCount} 活跃${s.pendingRescueRouteCount ? ` / ${s.pendingRescueRouteCount} 待抢救` : ''}</td>
-          <td>
-            ${s.lifecycleStage !== 'dead' ? `<button type="button" class="fid-btn slim" data-tech="v2EditSlot" data-id="${esc(s.slotId)}">调配</button> <button type="button" class="fid-btn slim" data-tech="v2RetireSlot" data-id="${esc(s.slotId)}">确认报废</button>` : `<span style="color:#6b7280">已报废 (${esc(s.retiredBy || '-')})</span>`}
-          </td>
-        </tr>`;
-      }).join('')
-      : '<tr><td colspan="7" style="text-align:center;color:#6b7280;padding:16px">尚无已登记的 V2 号池槽位，可点击右上角「新增号入池」或先运行「只读迁移演练」预览现有 5 个子站初始化配置。</td></tr>';
-
-    const dr = state.v2.dryRun;
-    const drBox = dr ? `<section class="fid-master-card">
-      <div class="ms-card-toolbar"><div class="ms-card-title"><h2>${icon('ShieldCheck')}V1 → V2 脱敏只读演练报告</h2><span>绝不修改 V1 库、绝不重启 OpenWA</span></div></div>
-      <p class="fid-master-note">站点：${esc((dr.sitesScanned || []).join(', ') || '无')} · 原始客户 ${dr.totals?.rawCustomersSum || 0} → 唯一 cuid ${dr.totals?.uniqueCuids || 0} · 撞单合并 ${dr.totals?.crossSiteCollisionsMerged || 0} · 零丢客 ${dr.checks?.zeroCustomerDrop ? '✅' : '❌'} · 零丢消息 ${dr.checks?.zeroMessageDrop ? '✅' : '❌'} · lijun 养号保护 ${dr.checks?.lijunProtected ? '✅' : '❌'}</p>
-    </section>` : '';
-
-    return `<section class="fid-master-card">
-      <div class="ms-card-toolbar">
-        <div class="ms-card-title"><h2>${icon('Server')}WhatsApp 号池与养号风控大盘（零业务 PII）</h2><span>掉线仅告警不自动释放；新号默认进入 warming 保护期，仅接主动入站与极低首触配额</span></div>
-        <div class="ms-bar-ops">
-          <button type="button" class="fid-btn" data-tech="v2DryRun"${state.v2.dryRunBusy ? ' disabled' : ''}>${icon('Sparkles')}${state.v2.dryRunBusy ? '演练中…' : 'V1→V2 只读演练'}</button>
-          <button type="button" class="fid-btn blue" data-tech="v2AddSlot">${icon('Server')}新增号入池</button>
-        </div>
-      </div>
-      <div style="overflow-x:auto"><table class="fid-table" style="width:100%"><thead><tr><th>槽位 / 脱敏号</th><th>品牌池</th><th>生命周期</th><th>连接态</th><th>陌生首触配额</th><th>路由计数</th><th>治理操作</th></tr></thead><tbody>${rowsHtml}</tbody></table></div>
-    </section>${drBox}`;
   }
 
   function stop() {
@@ -1874,7 +1699,6 @@
     root.hidden = false;
     loadOverview();
     loadOpenwaMonitor(false);
-    if (state.tab === 'v2') loadV2Slots({ silent: false });
     if (state.tab === 'jumps') loadStoreJumps();
     state.timer = setInterval(() => {
       if (state.active && !document.hidden && !$('#dialog')?.open && !state.dirty && !state.providerDirty) {

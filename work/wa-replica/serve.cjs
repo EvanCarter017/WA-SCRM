@@ -15,9 +15,6 @@ const port = Number(process.argv[2] || 56141);
 const site = process.env.WA_SCRM_DATA_DIR
   ? require('./site-api.cjs').create({ dir: process.env.WA_SCRM_DATA_DIR, siteId: process.env.WA_SCRM_SITE_ID || 'default', workspaces: require('./site-provisioner.cjs').clientFromEnv() })
   : null;
-const crmV2 = site && (site.siteId === 'master' || site.siteId === 'default')
-  ? require('./crm-v2-api.cjs').createCrmV2Api({ dir: process.env.WA_SCRM_DATA_DIR, site, workspaces: site.workspaces })
-  : null;
 const waLink = site ? require('./openwa-link.cjs').create({ dir: process.env.WA_SCRM_DATA_DIR, siteId: site.siteId, site }) : null;
 // A sub-site's server also answers under the sub-site's name, for its data and its WhatsApp link:
 // /site/<id>/api/data and /site/<id>/api/wa/… are /api/data and /api/wa/… of the sub-site <id>. The supervisor
@@ -51,14 +48,13 @@ const SPA_ROUTE_PATTERNS = [
   /^\/$/,
   /^\/login$/,
   /^\/new-customer$/,
-  /^\/(?:dashboard|numbers|chat-records|tags|tag-stats|materials|prices|ai|team|members|pool|orders)$/,
+  /^\/(?:dashboard|numbers|chat-records|tags|tag-stats|materials|prices|ai|team|members)$/,
   /^\/inbox(?:\/[^/]+)?$/,
   /^\/customers(?:\/[^/]+)?$/,
   /^\/followups(?:\/(?:todo|closed|history))?$/,
-  /^\/master(?:\/(?:overview|directory|shared|materials|admin|v2))?$/,
+  /^\/master(?:\/(?:overview|directory|shared|materials|admin))?$/,
   /^\/master\/sites\/[a-z0-9][a-z0-9-]*(?:\/chat\/[^/]+)?$/,
-  /^\/tech(?:\/(?:ai|usage|ops|jumps|system|v2))?$/,
-  /^\/v2(?:\/(?:dashboard|inbox|pool|followups|orders|prices|customers|notifications)(?:\/[^/]+)?)?$/,
+  /^\/tech(?:\/(?:ai|usage|ops|jumps|system))?$/,
 ];
 const isSpaRoute = pathname => SPA_ROUTE_PATTERNS.some(re => re.test(pathname));
 
@@ -116,7 +112,6 @@ async function serveFile(req, res, pathname) {
   res.end(req.method === 'HEAD' ? undefined : body);
 }
 
-const isV2Route = pathname => pathname.startsWith('/api/v2/') || pathname.startsWith('/tech/api/v2/') || pathname === '/api/hub/events';
 const isSiteRoute = pathname => pathname.startsWith('/api/site/') || pathname.startsWith('/api/auth/') || pathname === '/api/data' || pathname.startsWith('/tech/api/');
 
 const server = http.createServer(async (req, res) => {
@@ -133,17 +128,7 @@ const server = http.createServer(async (req, res) => {
       return sendJson(res, 400, { error: 'invalid-request' });
     }
     if (named && (pathname === named + '/api/data' || pathname.startsWith(named + '/api/wa/'))) pathname = pathname.slice(named.length);
-    const siteCompatMatch = crmV2?.pureV2 ? pathname.match(/^\/site\/([a-z0-9][a-z0-9-]*)\/api\/(data|wa\/.*)$/) : null;
-    if (siteCompatMatch) {
-      await crmV2.handleSiteCompat(req, res, siteCompatMatch[1], '/' + siteCompatMatch[2]);
-    } else if (crmV2?.pureV2 && crmV2.isPureV2SiteRoute(pathname, req.method)) {
-      await crmV2.handlePureV2SiteRoute(req, res, pathname);
-    } else if (crmV2?.pureV2 && (pathname === '/api/data' || pathname.startsWith('/api/wa/'))) {
-      await crmV2.handle(req, res, '/api/v2/compat' + pathname.slice('/api'.length));
-    } else if (isV2Route(pathname)) {
-      if (crmV2) await crmV2.handle(req, res, pathname);
-      else sendJson(res, 503, { error: 'v2-not-enabled' });
-    } else if (isSiteRoute(pathname)) {
+    if (isSiteRoute(pathname)) {
       if (site) await site.handle(req, res, pathname);
       else if (pathname === '/api/site/status' || pathname === '/tech/api/site/status') sendJson(res, 200, { enabled: false });
       else sendJson(res, 503, { error: 'not-enabled' });
@@ -178,16 +163,14 @@ function closeResources() {
   if (closed) return;
   closed = true;
   try { waLink?.close?.(); } catch {}
-  try { crmV2?.close?.(); } catch {}
   try { site?.close?.(); } catch {}
   try { aiRelay.close?.(); } catch {}
 }
 function shutdown() {
   if (closing) return;
   closing = true;
-  // Release parked /api/wa/events and /api/v2/events long-poll waiters immediately while letting in-flight sends/saves finish up to 7.5s.
+  // Release parked /api/wa/events long-poll waiters immediately while letting in-flight sends/saves finish up to 7.5s.
   try { waLink?.drain?.(); } catch {}
-  try { crmV2?.drain?.(); } catch {}
   const drain = setTimeout(() => { server.closeAllConnections?.(); }, 7500);
   drain.unref();
   const force = setTimeout(() => { closeResources(); process.exit(0); }, 9000);

@@ -189,8 +189,7 @@
 
   // The server turns the voice note of a message into text: it holds the file and calls the speech service.
   function aiRelayTranscribe(input) {
-    const waBase = window.WA_SITE?.waApiBase || '/api/wa';
-    return fetch(waBase + '/transcribe', {
+    return fetch('/api/wa/transcribe', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ account: input.account, chat: input.chat, id: input.id }),
