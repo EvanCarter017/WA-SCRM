@@ -32,9 +32,93 @@
     if (submitBtn) submitBtn.textContent = '进入运维中心';
   }
 
+  const BUILD_TAG_RE = /^[a-f0-9]{8,32}$/i;
+  const BUILD_CHECK_MS = 90000;
+  const BUILD_SNOOZE_MS = 10 * 60 * 1000;
+  let clientBuild = '';
+  let pendingBuild = '';
+  let buildSnoozedUntil = 0;
+  let buildCheckAt = 0;
+  let buildChecking = false;
+
+  function showUpdateBanner() {
+    if (!pendingBuild || Date.now() < buildSnoozedUntil) return;
+    let bar = $('#wa-update-banner');
+    if (!bar) {
+      bar = document.createElement('div');
+      bar.id = 'wa-update-banner';
+      bar.className = 'wa-update-banner';
+      bar.setAttribute('role', 'status');
+      bar.setAttribute('aria-live', 'polite');
+      const text = document.createElement('span');
+      text.className = 'wa-update-banner-text';
+      text.textContent = '系统已更新到新版本，刷新页面后生效';
+      const reloadBtn = document.createElement('button');
+      reloadBtn.type = 'button';
+      reloadBtn.className = 'wa-update-banner-btn is-primary';
+      reloadBtn.textContent = '立即刷新';
+      reloadBtn.addEventListener('click', async () => {
+        reloadBtn.disabled = true;
+        reloadBtn.textContent = '正在保存…';
+        try {
+          if (typeof window.WA_SITE?.flushNow === 'function') {
+            await Promise.race([window.WA_SITE.flushNow(), new Promise(r => setTimeout(r, 3000))]);
+          }
+        } catch {}
+        location.reload();
+      });
+      const laterBtn = document.createElement('button');
+      laterBtn.type = 'button';
+      laterBtn.className = 'wa-update-banner-btn';
+      laterBtn.textContent = '稍后';
+      laterBtn.addEventListener('click', () => {
+        buildSnoozedUntil = Date.now() + BUILD_SNOOZE_MS;
+        bar.hidden = true;
+      });
+      bar.append(text, reloadBtn, laterBtn);
+      document.body.appendChild(bar);
+    }
+    bar.hidden = false;
+  }
+
+  function observeBuild(raw) {
+    const tag = typeof raw === 'string' ? raw.trim() : '';
+    if (!BUILD_TAG_RE.test(tag)) return;
+    if (!clientBuild) { clientBuild = tag; return; }
+    if (tag !== clientBuild) {
+      pendingBuild = tag;
+      showUpdateBanner();
+    }
+  }
+
   const request = (path, { method = 'GET', body, keepalive = false, timeout = 0 } = {}) =>
     fetch(apiPrefix + path, { method, keepalive, ...(timeout ? { signal: AbortSignal.timeout(timeout) } : {}), headers: body === undefined ? {} : { 'Content-Type': 'application/json' }, body: body === undefined ? undefined : JSON.stringify(body) })
-      .then(async response => ({ status: response.status, body: await response.json().catch(() => ({})) }));
+      .then(async response => {
+        observeBuild(response.headers?.get?.('X-WA-Build'));
+        return { status: response.status, body: await response.json().catch(() => ({})) };
+      });
+
+  async function checkServerBuild(force = false) {
+    if (buildChecking || document.hidden || !clientBuild) return;
+    const now = Date.now();
+    if (!force && buildCheckAt && now - buildCheckAt < 30000) return;
+    buildChecking = true;
+    buildCheckAt = now;
+    try {
+      await request('/api/site/status', { timeout: 10000 });
+    } catch {}
+    finally { buildChecking = false; }
+  }
+  setInterval(() => {
+    if (document.hidden) return;
+    if (pendingBuild && Date.now() >= buildSnoozedUntil) showUpdateBanner();
+    else checkServerBuild(false);
+  }, BUILD_CHECK_MS);
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState !== 'visible') return;
+    if (pendingBuild && Date.now() >= buildSnoozedUntil) showUpdateBanner();
+    else checkServerBuild(false);
+  });
 
   function paintIcons(root) {
     for (const el of root.querySelectorAll('[data-icon]:empty')) {

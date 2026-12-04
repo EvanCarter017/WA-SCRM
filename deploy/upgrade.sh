@@ -92,4 +92,16 @@ while read -r SITE STATE; do
   if answers "$SITE"; then echo "sub-site $SITE renewed"; else echo "sub-site $SITE: its new server does NOT answer" >&2; LEFT=1; fi
 done < <(docker ps -a --filter label=wa-scrm.part=openwa --format '{{.Label "wa-scrm.site"}} {{.State}}')
 [ "$LEFT" = 0 ] || { echo "not every sub-site was started again: see above, then run this script once more" >&2; exit 1; }
+# Post-deploy verification: confirm image parity across master/provisioner/sub-sites and sub-site DB invariants (<1s).
+TARGET_IMG_ID=$(docker image inspect -f '{{.Id}}' "$IMAGE")
+SKEW=0
+for CTR in wa-scrm-master wa-scrm-provisioner $(docker ps --filter name='^wa-scrm-site-' --format '{{.Names}}'); do
+  CTR_IMG_ID=$(docker container inspect -f '{{.Image}}' "$CTR" 2> /dev/null || true)
+  if [ "$CTR_IMG_ID" != "$TARGET_IMG_ID" ]; then
+    echo "image mismatch: $CTR is not on $IMAGE" >&2
+    SKEW=1
+  fi
+done
+[ "$SKEW" = 0 ] || { echo "post-deploy image parity check failed" >&2; exit 1; }
+docker exec wa-scrm-master node work/wa-replica/health-audit.cjs /data || { echo "post-deploy health audit failed" >&2; exit 1; }
 echo "done"

@@ -194,7 +194,7 @@ const serveSource = read(path.join(__dirname, 'serve.cjs'));
 for (const required of ["server: { name: '服务器中转', run: (capabilityId, input) => capabilityId === 'voice.transcribe' ? aiRelayTranscribe(input) : capabilityId === 'reply.rewrite' ? aiRelayRewrite(input) : capabilityId === 'translate.outbound' ? aiRelayReply(input) : aiRelayTranslate(input) },", "fetch('/api/ai/translate', {", "fetch('/api/ai/status')", 'const providerId = aiRuntime.provider;', "to: aiSettings().readLanguage }", 'data-ai-setting="readLanguage"', 'aiDetectRelay();']) {
   assert(aiSource.includes(required), `fidelity-ai.js is missing ${required}`);
 }
-for (const required of ['process.env.WA_SCRM_AI_ENV', "Authorization: 'Bearer ' + config.key", 'module.exports = { handle, close, loadConfig, loadVoiceConfig, parseEnv, transcribeAudio, translationPrompt, replyPrompt, rewritePrompt, rewriteOptionsPrompt, parseRewriteOptions };', "gemini: { name: 'Google Gemini', baseUrl: 'https://generativelanguage.googleapis.com/v1beta', model: 'gemini-3.5-transcribe', native: 'gemini' },", "headers: { 'Content-Type': 'application/json', 'x-goog-api-key': config.key }", "const REASONING_EFFORTS = ['none', 'minimal', 'low', 'medium', 'high'];", '...(config.reasoning ? { reasoning_effort: config.reasoning } : {}),', 'if (bytes.length > (gemini ? GEMINI_VOICE_MAX : MAX_VOICE_BYTES)) throw failure(413, \'too-long\');']) {
+for (const required of ['process.env.WA_SCRM_AI_ENV', "Authorization: 'Bearer ' + config.key", 'module.exports = { handle, close, loadConfig, loadVoiceConfig, parseEnv, transcribeAudio, translationPrompt, replyPrompt, rewritePrompt, rewriteOptionsPrompt, rewriteTimeContext, parseRewriteOptions, parseRewriteAnalysis };', "gemini: { name: 'Google Gemini', baseUrl: 'https://generativelanguage.googleapis.com/v1beta', model: 'gemini-3.5-transcribe', native: 'gemini' },", "headers: { 'Content-Type': 'application/json', 'x-goog-api-key': config.key }", "const REASONING_EFFORTS = ['none', 'minimal', 'low', 'medium', 'high'];", '...(config.reasoning ? { reasoning_effort: config.reasoning } : {}),', 'if (bytes.length > (gemini ? GEMINI_VOICE_MAX : MAX_VOICE_BYTES)) throw failure(413, \'too-long\');']) {
   assert(relaySource.includes(required), `ai-relay.cjs is missing ${required}`);
 }
 assert(!/console\.(log|error)\([^\n]*(config\.key|\.text\b(?!\.length)|input\b)/.test(relaySource), 'the relay must not log the key or message text');
@@ -310,7 +310,7 @@ for (const required of ["(m.wa ? m.wa === e.id : ['sending', 'unknown'].includes
 assert(!openwaSource.includes("m.status === 'sending' && m.text === e.text"), 'no copy from the feed may be matched with replies on their way only');
 // The WhatsApp feed starts also when its first questions fail (plan 074): the server's state and the feed for this page
 // are asked again, more slowly each time, until they are answered; an ended session stops the page, as in the loop.
-for (const required of ["      status = await openwaCall('GET', 'status');\n      if (status.status === 200) break;\n      if (window.WA_SITE.halted()) return;\n      if (status.status === 401) return window.WA_SITE.halt('登录已失效', '请刷新页面后重新登录。');\n      failures += 1;\n      await openwaWait(Math.min(30000, 1000 * 2 ** failures));\n", "      const claim = await openwaCall('POST', 'claim', { client: openwaClient });\n      if (claim.status === 200) break;\n      if (window.WA_SITE.halted()) return;\n      if (claim.status === 401) return window.WA_SITE.halt('登录已失效', '请刷新页面后重新登录。');\n      if (!failures) render();\n      failures += 1;\n      await openwaWait(Math.min(30000, 1000 * 2 ** failures));\n"]) {
+for (const required of ["      status = await openwaCall('GET', 'status');\n      if (status.status === 200) break;\n      if (window.WA_SITE.halted()) return;\n      if (status.status === 401) return window.WA_SITE.halt('登录已失效', '请刷新页面后重新登录。');\n      failures += 1;\n      await openwaWait(Math.min(30000, 1000 * 2 ** failures));\n", "      const claim = await openwaCall('POST', 'claim', { client: openwaClient });\n", "      if (window.WA_SITE.halted()) return;\n      if (claim.status === 401) return window.WA_SITE.halt('登录已失效', '请刷新页面后重新登录。');\n      if (!failures) render();\n      failures += 1;\n      await openwaWait(Math.min(30000, 1000 * 2 ** failures));\n"]) {
   assert(openwaSource.includes(required) && appJs.includes(required), 'the WhatsApp feed must ask its first questions again until they are answered: ' + required.split('\n')[0].trim());
 }
 assert(!openwaSource.includes("    if (status.status !== 200) return;\n") && !openwaSource.includes(".status !== 200) return render();\n"), 'a failed first question must not end the WhatsApp feed for good');
@@ -607,7 +607,7 @@ for (const required of ["fetch('/api/wa/' + path, {", "openwaCall('POST', 'link'
 }
 assert(!/openwaDemoQr|openwaScan|openwaDrop|openwaRestore|openwaAddSampleChat|openwaNextNumber|模拟|演示/.test(openwaSource), 'fidelity-openwa.js must not simulate linking, losing or restoring a connection');
 assert(!/lcSimLeadOpen|lcSimReply|openSimLeadModal|lcSimulateCustomerReply|lc-sim-lead|模拟/.test(moduleSource), 'fidelity-lifecycle.js must not simulate leads or replies');
-assert(bootSource.includes('window.WA_SITE = { user, site, data, save, idle, signOut, halt: stop, halted: () => stopped, purge };'), 'fidelity-boot.js must let the app stop the page with a notice and ask whether it was stopped');
+assert(bootSource.includes('window.WA_SITE = { user, site, data, save, idle, flushNow, signOut, halt: stop, halted: () => stopped, purge };'), 'fidelity-boot.js must let the app stop the page with a notice and ask whether it was stopped');
 // A release does not speak of a demonstration, a prototype, a review or of saving on this machine (plan 032).
 // Shared materials library (public zone + employee folders) is active with real server-backed storage & composer picker.
 for (const word of ['演示', '原型', '评审', '本机', '示例', '体验']) {
@@ -621,7 +621,7 @@ assert(fs.existsSync(path.join(__dirname, 'materials-store.cjs')) && read(path.j
 for (const gone of ['<span>本地演示</span>', '演示消息', '模拟扫码', '模拟掉线', '模拟新客进线', '模拟对方回复', '模拟客户复联', '添加演示附件', '演示来源', '首响回复', '首次主动触达', '自动建立']) {
   assert(!appJs.includes(gone), `app.js still contains ${gone}`);
 }
-for (const required of ['const day=openwaDayLabel(m),separator=', "(m.side==='out'?openwaMessageMark(m):'')", 'return openwaOrder(list)}', '  function send() {}\n']) {
+for (const required of ['const day=openwaDayLabel(m),separator=', "(m.side==='out'?openwaMessageMark(m):'')", 'list=openwaOrder(list);', '  function send() {}\n']) {
   assert(appJs.includes(required), `app.js is missing ${required}`);
 }
 // One currency for the whole price list, chosen in the confirm dialog of an upload (plan 059). It starts on the
@@ -646,7 +646,7 @@ assert(!pricePage.includes('pricePick: id =>') && !pricePage.includes('data-acti
 // any key, any combination, or modifier keys on their own; in the message box it translates what was typed and
 // shows it above the box. It is caught before the page's own handling of Enter, so that a shortcut with Enter
 // translates instead of sending, and not while an input method composes.
-for (const required of ["const AI_SHORTCUT_DEFAULT = 'Ctrl+Enter';", 'const AI_SHORTCUT_FORM = /^((Ctrl|Alt|Shift|Meta)\\+){0,4}[A-Za-z0-9]{1,24}$/;', 'if (event.isComposing || event.keyCode === 229) return void (aiLone.spoiled = true);', 'if (aiShortcutOf(event) !== aiShortcut()) return;', "if (lone && id === 'composer-text' && lone === aiShortcut()) aiTranslateByShortcut();", "else if (lone && id === 'ai-shortcut-key' && aiRecording) aiShortcutShow(lone);", "if (event.target.id === 'ai-shortcut-key') aiShortcutRecord(true);", "fidForms['ai-shortcut-form'] = (f, v) => {", 'aiSettings().translateKey = combo;', "</select></label>${aiShortcutGear()}`;", "if (event.target.closest?.('[data-ai-shortcut]')) aiShortcutOpen();", 'const shortcut = aiShortcut(), named = `${esc(aiShortcutLabel(shortcut))} 翻译`;', "aiRun('translate.outbound', aiOutboundInput(c, text), { customerId: c.id }).then(result => {"]) {
+for (const required of ["const AI_SHORTCUT_DEFAULT = 'Ctrl+Enter';", 'const AI_SHORTCUT_FORM = /^((Ctrl|Alt|Shift|Meta)\\+){0,4}[A-Za-z0-9]{1,24}$/;', 'if (event.isComposing || event.keyCode === 229) return void (aiLone.spoiled = true);', 'if (aiShortcutOf(event) !== aiShortcut()) return;', "if (lone && id === 'composer-text' && lone === aiShortcut()) aiTranslateByShortcut();", "else if (lone && id === 'ai-shortcut-key' && aiRecording) aiShortcutShow(lone);", "if (event.target.id === 'ai-shortcut-key') aiShortcutRecord(true);", "fidForms['ai-shortcut-form'] = (f, v) => {", 'aiSettings().translateKey = combo;', "</select></label>${aiShortcutGear()}`;", "if (event.target.closest?.('[data-ai-shortcut]')) aiShortcutOpen();", 'const shortcut = aiShortcut(), named = `${esc(aiShortcutLabel(shortcut))} 翻译`;', "aiRun('translate.outbound', payload, { customerId: c.id }).then(result => {"]) {
   assert(aiSource.includes(required), `fidelity-ai.js is missing ${required}`);
   assert(appJs.includes(required), `app.js is missing ${required}`);
 }
@@ -724,6 +724,10 @@ for (const required of ["'/api/ai/rewrite': ['rewrite', rewrite]", 'function rew
 }
 assert(!/persona/i.test(relaySource.slice(relaySource.indexOf('function replyPrompt('), relaySource.indexOf('function replyTurn('))) && !/persona/i.test(aiSource.slice(aiSource.indexOf('function aiOutboundInput('), aiSource.indexOf('// Send guard.'))), 'translating a reply must not use a persona');
 assert(appJs.includes('priceQuoteButton()+aiRewriteButton()'), 'the 改写 chip must sit in the toolbar of the message box');
+// Frontend version-drift banner + post-deploy health audit guardrails
+assert(serveSource.includes("res.setHeader('X-WA-Build', APP_BUILD)"), 'serve.cjs must expose X-WA-Build header on master/default');
+assert(bootSource.includes("observeBuild(response.headers?.get?.('X-WA-Build'))") && bootSource.includes("bar.id = 'wa-update-banner'"), 'fidelity-boot.js must detect X-WA-Build drift and show non-intrusive update banner');
+assert(fs.existsSync(path.join(__dirname, 'health-audit.cjs')) && fs.existsSync(path.join(__dirname, 'health-audit.test.cjs')), 'post-deploy health-audit script and unit tests must exist');
 const summary = {
   version: req.version,
   status: 'passed',

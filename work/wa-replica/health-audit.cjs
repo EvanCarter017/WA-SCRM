@@ -1,0 +1,141 @@
+// Fast read-only post-deploy health audit across every sub-site database in a data directory.
+// Checks structural invariants that prevent silent sync stalls (e.g. waCursor > MAX(seq) or epoch-ms cursor corruption).
+// Never prints customer PII, phone numbers, or message text.
+// Usage: node work/wa-replica/health-audit.cjs [dataDir]
+const fs = require('node:fs');
+const path = require('node:path');
+const { DatabaseSync } = require('node:sqlite');
+
+const STUCK_SENDING_MS = 5 * 60 * 1000;
+const EPOCH_CURSOR_FLOOR = 1e12;
+
+function discoverSites(dataDir) {
+  const names = new Set();
+  if (!fs.existsSync(dataDir)) return [];
+  for (const entry of fs.readdirSync(dataDir)) {
+    const mSite = entry.match(/^site-([a-z0-9][a-z0-9-]{0,39})\.db$/);
+    if (mSite && mSite[1] !== 'master') names.add(mSite[1]);
+    const mWa = entry.match(/^wa-([a-z0-9][a-z0-9-]{0,39})\.db$/);
+    if (mWa && mWa[1] !== 'master') names.add(mWa[1]);
+  }
+  return [...names].sort();
+}
+
+function auditSite(dataDir, siteId, now) {
+  const siteFile = path.join(dataDir, `site-${siteId}.db`);
+  const waFile = path.join(dataDir, `wa-${siteId}.db`);
+  const report = {
+    site: siteId,
+    version: null,
+    waCursor: null,
+    waMaxSeq: null,
+    waAccounts: 0,
+    stuckSending: 0,
+    errors: [],
+    warnings: [],
+  };
+
+  if (fs.existsSync(siteFile)) {
+    let sdb;
+    try {
+      sdb = new DatabaseSync(siteFile, { readOnly: true });
+      sdb.exec('PRAGMA busy_timeout = 2000');
+      const tables = new Set(sdb.prepare("SELECT name FROM sqlite_master WHERE type='table'").all().map(r => r.name));
+      if (tables.has('saves')) {
+        const row = sdb.prepare('SELECT MAX(version) AS v FROM saves').get();
+        report.version = row?.v ?? null;
+      }
+      if (tables.has('doc')) {
+        const curRow = sdb.prepare('SELECT json FROM doc WHERE key = ?').get('waCursor');
+        if (curRow && curRow.json !== undefined) {
+          const parsed = JSON.parse(curRow.json);
+          report.waCursor = Number(parsed);
+          if (!Number.isFinite(report.waCursor) || report.waCursor < 0) {
+            report.errors.push(`invalid waCursor=${String(curRow.json)}`);
+          } else if (report.waCursor >= EPOCH_CURSOR_FLOOR) {
+            report.errors.push(`epoch-ms waCursor=${report.waCursor}`);
+          }
+        }
+        const msgRows = sdb.prepare("SELECT json FROM doc WHERE key LIKE 'messages/%'").all();
+        for (const r of msgRows) {
+          let list;
+          try { list = JSON.parse(r.json); } catch { continue; }
+          if (!Array.isArray(list)) continue;
+          for (const m of list) {
+            if (m && m.side === 'out' && m.status === 'sending' && Number(m.at) > 0 && now - Number(m.at) > STUCK_SENDING_MS) {
+              report.stuckSending += 1;
+            }
+          }
+        }
+        if (report.stuckSending > 0) {
+          report.warnings.push(`stuck sending messages=${report.stuckSending}`);
+        }
+      }
+    } catch (error) {
+      report.errors.push(`site-db-error: ${error.code || error.message}`);
+    } finally {
+      try { sdb?.close(); } catch {}
+    }
+  }
+
+  if (fs.existsSync(waFile)) {
+    let wdb;
+    try {
+      wdb = new DatabaseSync(waFile, { readOnly: true });
+      wdb.exec('PRAGMA busy_timeout = 2000');
+      const tables = new Set(wdb.prepare("SELECT name FROM sqlite_master WHERE type='table'").all().map(r => r.name));
+      if (tables.has('event')) {
+        const row = wdb.prepare('SELECT COALESCE(MAX(seq), 0) AS m FROM event').get();
+        report.waMaxSeq = Number(row?.m ?? 0);
+      }
+      if (tables.has('account')) {
+        const row = wdb.prepare('SELECT COUNT(*) AS c FROM account').get();
+        report.waAccounts = Number(row?.c ?? 0);
+      }
+    } catch (error) {
+      report.errors.push(`wa-db-error: ${error.code || error.message}`);
+    } finally {
+      try { wdb?.close(); } catch {}
+    }
+  }
+
+  if (report.waCursor !== null && Number.isFinite(report.waCursor) && report.waMaxSeq !== null) {
+    if (report.waCursor > report.waMaxSeq) {
+      report.errors.push(`waCursor(${report.waCursor}) > waMaxSeq(${report.waMaxSeq})`);
+    }
+  }
+  return report;
+}
+
+function auditDataDir(dataDir, { now = Date.now() } = {}) {
+  const started = Date.now();
+  const siteIds = discoverSites(dataDir);
+  const sites = siteIds.map(id => auditSite(dataDir, id, now));
+  const errors = [];
+  const warnings = [];
+  for (const s of sites) {
+    for (const e of s.errors) errors.push(`${s.site}: ${e}`);
+    for (const w of s.warnings) warnings.push(`${s.site}: ${w}`);
+  }
+  return {
+    ok: errors.length === 0,
+    durationMs: Date.now() - started,
+    sites,
+    errors,
+    warnings,
+  };
+}
+
+if (require.main === module) {
+  const dataDir = process.argv[2] || process.env.WA_SCRM_DATA_DIR || '/data';
+  const result = auditDataDir(dataDir);
+  for (const s of result.sites) {
+    const tag = s.errors.length ? 'FAIL' : s.warnings.length ? 'WARN' : 'OK  ';
+    const extra = [...s.errors, ...s.warnings].join('; ');
+    console.log(`[${tag}] site=${s.site} ver=${s.version ?? '-'} cursor=${s.waCursor ?? '-'} maxSeq=${s.waMaxSeq ?? '-'} accounts=${s.waAccounts}${extra ? ' | ' + extra : ''}`);
+  }
+  console.log(`health-audit ${result.ok ? 'PASS' : 'FAIL'} sites=${result.sites.length} errors=${result.errors.length} warnings=${result.warnings.length} ms=${result.durationMs}`);
+  process.exit(result.ok ? 0 : 1);
+}
+
+module.exports = { auditDataDir, auditSite, discoverSites };

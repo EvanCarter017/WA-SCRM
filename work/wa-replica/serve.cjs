@@ -1,4 +1,5 @@
 const http = require('node:http');
+const fsSync = require('node:fs');
 const fs = require('node:fs/promises');
 const path = require('node:path');
 const crypto = require('node:crypto');
@@ -6,6 +7,19 @@ const aiRelay = require('./ai-relay.cjs');
 
 const workspace = path.resolve(__dirname, '../..');
 const root = path.join(workspace, 'outputs/wa-replica-prototype');
+const BUILD_FILES = ['index.html', 'boot.js', 'app.js', 'app.css', 'master.js', 'tech.js', 'router.js'];
+function computeAppBuild() {
+  const hash = crypto.createHash('sha256');
+  let count = 0;
+  for (const name of BUILD_FILES) {
+    try {
+      hash.update(name + '\0').update(fsSync.readFileSync(path.join(root, name)));
+      count += 1;
+    } catch {}
+  }
+  return count ? hash.digest('hex').slice(0, 12) : '';
+}
+const APP_BUILD = computeAppBuild();
 const port = Number(process.argv[2] || 56141);
 // With WA_SCRM_DATA_DIR set, the server keeps the accounts and the data of one sub-site (site-api.cjs; needs
 // Node 22.13 or newer), the AI relay answers signed-in users only, and the sub-site can be linked to its own
@@ -22,6 +36,7 @@ const waLink = site ? require('./openwa-link.cjs').create({ dir: process.env.WA_
 // request to the right one by its path. Everything else — signing in above all — has the plain address only, so
 // that wrong attempts to sign in are counted by one server.
 const named = site ? '/site/' + site.siteId : null;
+const EXPOSE_BUILD = Boolean(APP_BUILD) && (!site || site.siteId === 'master' || site.siteId === 'default');
 const mime = {
   '.html': 'text/html; charset=utf-8',
   '.css': 'text/css; charset=utf-8',
@@ -116,6 +131,7 @@ const isSiteRoute = pathname => pathname.startsWith('/api/site/') || pathname.st
 
 const server = http.createServer(async (req, res) => {
   try {
+    if (EXPOSE_BUILD) res.setHeader('X-WA-Build', APP_BUILD);
     // An address that this server and a gateway in front of it could read differently is refused, so that a
     // request is answered as the route it was passed for: a backslash (a slash here, none there), a slash or a
     // backslash written as %2F or %5C, an empty part, or a part of dots. Nobody asks so in earnest.
