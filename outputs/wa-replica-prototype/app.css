@@ -459,7 +459,7 @@ dialog>#toast,dialog>#toast.show{transform:none}
    License Agreement (fonts/HarmonyOS-Sans-LICENSE.txt), which asks for the notice on the sign-in screen.
    To keep first-screen load instant over cross-border HTTP/2 links, boot.js loads Regular (400) then Bold (700)
    sequentially at low priority after initial render; until loaded, system UI fonts draw the page with zero stall. */
-.fidelity { --fid-sidebar:var(--fid-px-240); --fid-top:var(--fid-px-107); --fid-gradient:linear-gradient(115deg,var(--fid-violet),var(--fid-royal)); font-family:"HarmonyOS Sans SC",system-ui,-apple-system,"Segoe UI","Microsoft YaHei","SCRM Emoji",sans-serif; }
+.fidelity { --fid-sidebar:var(--fid-px-240); --fid-top:var(--fid-px-56); --fid-gradient:linear-gradient(115deg,var(--fid-violet),var(--fid-royal)); font-family:"HarmonyOS Sans SC",system-ui,-apple-system,"Segoe UI","Microsoft YaHei","SCRM Emoji",sans-serif; }
 .fidelity .app-shell { --list:var(--fid-px-300); }
 .fidelity:has(.nav-collapsed) { --fid-sidebar:var(--fid-px-64); }
 .fidelity .brand { padding-inline:var(--fid-px-16); gap:var(--fid-px-10); }
@@ -500,7 +500,7 @@ dialog>#toast,dialog>#toast.show{transform:none}
 .fidelity .top-actions .header-count { top:0; right:0; background:var(--color-accent-soft); font-size:var(--fid-px-10); }
 .fidelity .fid-sign-out { min-height:var(--fid-px-36); padding-inline:var(--fid-px-10); border-color:transparent; gap:var(--fid-px-6); font-size:var(--fid-px-13); }
 .fidelity .fid-sign-out:hover { background:var(--color-accent-soft); border-color:transparent; }
-.fidelity .workspace-tabs { padding:var(--fid-px-5) var(--fid-px-32) var(--fid-px-10); align-items:flex-start; gap:0; background:var(--color-surface-alt); }
+.fidelity .workspace-tabs, .fidelity #workspace-tabs { display:none; }
 .fidelity .workspace-tab { min-width:var(--fid-px-96); min-height:var(--fid-px-32); justify-content:center; color:var(--color-text-muted); }
 .fidelity .workspace-tab>a { padding:var(--fid-px-6) var(--fid-px-11); }
 .fidelity .workspace-tab>a>.icon { display:none; }
@@ -830,8 +830,8 @@ dialog>#toast,dialog>#toast.show{transform:none}
 .fid-member-table col:nth-child(7),.fid-member-table col:nth-child(8),.fid-member-table col:nth-child(9) { width:12%; }
 
 .fidelity #dialog.fid-dialog { position:fixed; inset:var(--fid-top) 0 0 var(--fid-sidebar); width:min(var(--fid-px-540),calc(100vw - var(--fid-sidebar) - var(--fid-px-36))); max-width:none; max-height:calc(100dvh - var(--fid-top) - var(--fid-px-28)); margin:auto; border:0; border-radius:var(--fid-px-10); box-shadow:0 var(--fid-px-16) var(--fid-px-40) rgba(0,0,0,.23); animation:none; background:var(--color-surface); color:var(--color-text); }
-.fidelity #dialog.fid-dialog::backdrop { background:rgba(0,0,0,.45); clip-path:inset(var(--fid-px-107) 0 0 var(--fid-px-240)); }
-.fidelity:has(.nav-collapsed) #dialog.fid-dialog::backdrop { clip-path:inset(var(--fid-px-107) 0 0 var(--fid-px-64)); }
+.fidelity #dialog.fid-dialog::backdrop { background:rgba(0,0,0,.45); clip-path:inset(var(--fid-px-56) 0 0 var(--fid-px-240)); }
+.fidelity:has(.nav-collapsed) #dialog.fid-dialog::backdrop { clip-path:inset(var(--fid-px-56) 0 0 var(--fid-px-64)); }
 /* The chat page has no row of page tabs (plan 090): there the backdrop starts below the top bar. */
 .fidelity:has(#view .inbox-page) #dialog.fid-dialog::backdrop { clip-path:inset(var(--fid-px-56) 0 0 var(--fid-px-240)); }
 .fidelity:has(.nav-collapsed):has(#view .inbox-page) #dialog.fid-dialog::backdrop { clip-path:inset(var(--fid-px-56) 0 0 var(--fid-px-64)); }
@@ -879,7 +879,7 @@ dialog>#toast,dialog>#toast.show{transform:none}
 
 @media(min-width:761px) and (max-width:920px) {
   .fidelity { --fid-sidebar:var(--fid-px-160); }
-  .fidelity #dialog.fid-dialog::backdrop { clip-path:inset(var(--fid-px-107) 0 0 var(--fid-px-160)); }
+  .fidelity #dialog.fid-dialog::backdrop { clip-path:inset(var(--fid-px-56) 0 0 var(--fid-px-160)); }
   .fidelity:has(#view .inbox-page) #dialog.fid-dialog::backdrop { clip-path:inset(var(--fid-px-56) 0 0 var(--fid-px-160)); }
   .fidelity .brand-name strong { font-size:var(--fid-px-15); }
   .fidelity .fid-wa .inbox-layout { grid-template-columns:var(--fid-px-290) minmax(0,1fr) var(--fid-px-48); }
