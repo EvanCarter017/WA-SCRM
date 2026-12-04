@@ -12178,6 +12178,22 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
       const filters = ['', 'P0', 'P1', 'P2'].map(p =>
         `<button type="button" class="fid-btn slim ${v2State.pool.priority === p ? 'blue' : ''}" data-action="v2PoolPriority" data-id="${esc(p)}">${p || '全部优先级'}</button>`
       ).join('');
+      const mobPoolCards = items.length
+        ? `<div class="mob-card-list mob-v2-pool-cards">${items.map(c => `<article class="mob-card${c.hasUrgentPoolActivity ? ' is-overdue' : ''}">
+            <div class="mob-card-top">
+              <div class="mob-card-title-wrap">
+                <div class="mob-card-name-line"><strong>${esc(c.name || '未命名客户')}</strong>${c.tier ? `<span class="tag gold">${esc(c.tier)} 级</span>` : ''}${c.rescuePriority ? `<span class="tag ${c.rescuePriority === 'P0' ? 'crimson' : 'peach'}">${esc(c.rescuePriority)}</span>` : ''}</div>
+                <small>${esc(c.primaryPhone || c.primaryEmail || c.cuid)}</small>
+              </div>
+              <small class="mob-card-time">${esc(fidDate(c.lastActivityAt))}</small>
+            </div>
+            ${c.hasUrgentPoolActivity ? `<div class="mob-card-tags"><span class="tag crimson">🔥 ${esc(c.urgentActivityNote || '空窗期新动态')}</span></div>` : ''}
+            <div class="mob-card-meta"><span>原归属：${esc(c.previousOwnerUserId || '—')}</span></div>
+            <div class="mob-card-actions">${isMgr
+              ? fidButton('分配客服', 'v2PoolAssign', 'UserRoundPlus', 'blue slim', fidActionID(c.cuid))
+              : fidButton('认领客户', 'v2PoolClaim', 'UserCheck', 'blue slim', fidActionID(c.cuid))}</div>
+          </article>`).join('')}</div>`
+        : `<div class="mob-card-list mob-v2-pool-cards"><div class="mob-card-empty">${icon('UsersRound')}<p>${v2State.pool.loading ? '正在加载公海抢救池…' : '当前公海与换号抢救池为空'}</p></div></div>`;
       return `<section class="fid-page"><div class="fid-panel">
         <div class="fid-row-between" style="display:flex;justify-content:space-between;align-items:flex-start;gap:12px;flex-wrap:wrap;margin-bottom:14px">
           ${fidHead(`公海与换号抢救池（${v2State.pool.total}）`, '老号人工确认报废释放或独立站新客自动入池；空窗期新消息/新订单自动 🔥 置顶，认领后完整继承等级、公共标签与历史上下文。')}
@@ -12187,7 +12203,8 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
             ${fidButton('刷新', 'v2PoolRefresh', 'RefreshCw', 'slim')}
           </div>
         </div>
-        <div style="overflow-x:auto;-webkit-overflow-scrolling:touch">${fidTable('fid-v2-table', ['客户 / 联系方式', '全局等级', '抢救分级 / 空窗状态', '原归属客服', '最近活跃', '操作'], rows, v2State.pool.loading ? '正在加载公海抢救池…' : '当前公海与换号抢救池为空', true, 'UsersRound')}</div>
+        ${mobPoolCards}
+        ${fidTable('fid-v2-table', ['客户 / 联系方式', '全局等级', '抢救分级 / 空窗状态', '原归属客服', '最近活跃', '操作'], rows, v2State.pool.loading ? '正在加载公海抢救池…' : '当前公海与换号抢救池为空', true, 'UsersRound')}
       </div></section>`;
     }
 
@@ -12202,12 +12219,25 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
         <td>${esc(o.amount ? `${o.amount} ${o.currency}` : '—')}</td>
         <td>${esc(o.mediaBuyer || '—')}</td>
       </tr>`).join('');
+      const mobOrderCards = items.length
+        ? `<div class="mob-card-list mob-v2-order-cards">${items.map(o => `<article class="mob-card">
+            <div class="mob-card-top">
+              <div class="mob-card-title-wrap">
+                <div class="mob-card-name-line"><strong>${esc(o.orderNumber || o.id)}</strong><span class="tag blue">${esc(o.customer?.waStatus || 'unknown')}</span></div>
+                <small>${esc(o.customer?.name || o.cuid)} · ${esc(o.storeDomain || '—')}</small>
+              </div>
+              <strong>${esc(o.amount ? `${o.amount} ${o.currency}` : '—')}</strong>
+            </div>
+            <div class="mob-card-meta"><span>${esc(o.orderStatus)} / ${esc(o.fulfillmentStatus)}</span><span>·</span><span>投手：${esc(o.mediaBuyer || '—')}</span></div>
+          </article>`).join('')}</div>`
+        : `<div class="mob-card-list mob-v2-order-cards"><div class="mob-card-empty">${icon('BarChart3')}<p>${v2State.orders.loading ? '正在加载全局订单…' : '全局订单中心已就绪（占位态）：待 ERP / 独立站 Webhook 接入后自动汇聚'}</p></div></div>`;
       return `<section class="fid-page"><div class="fid-panel">
         <div class="fid-row-between" style="display:flex;justify-content:space-between;align-items:flex-start;gap:12px;flex-wrap:wrap;margin-bottom:14px">
           ${fidHead(`全局订单流转中心（${v2State.orders.total}）`, '涵盖有 WA 与无 WA 客户的全站成交单、弃单与 17TRACK 异常件；ERP 接通 POST /api/hub/events 后自动实时点亮。')}
           ${fidButton('刷新', 'v2OrdersRefresh', 'RefreshCw', 'slim')}
         </div>
-        <div style="overflow-x:auto;-webkit-overflow-scrolling:touch">${fidTable('fid-v2-table', ['订单号 / 独立站', '客户 / WA 状态', '交易 / 物流状态', '金额', '投放投手'], rows, v2State.orders.loading ? '正在加载全局订单…' : '全局订单中心已就绪（占位态）：待 ERP / 独立站 Webhook 接入后自动汇聚', true, 'BarChart3')}</div>
+        ${mobOrderCards}
+        ${fidTable('fid-v2-table', ['订单号 / 独立站', '客户 / WA 状态', '交易 / 物流状态', '金额', '投放投手'], rows, v2State.orders.loading ? '正在加载全局订单…' : '全局订单中心已就绪（占位态）：待 ERP / 独立站 Webhook 接入后自动汇聚', true, 'BarChart3')}
       </div></section>`;
     }
 

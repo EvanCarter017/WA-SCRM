@@ -128,7 +128,12 @@ function createV2Compat({
     if (!userVersions.has(key)) userVersions.set(key, globalVersionCounter);
     return userVersions.get(key);
   };
+  const pureOverviewCache = new Map(); // tzKey -> { at, value }
+  const pureCustomersCache = new Map(); // tzKey -> { at, value }
+  const PURE_CACHE_MS = 3000;
+  const clearPureCaches = () => { pureOverviewCache.clear(); pureCustomersCache.clear(); };
   const bumpUserVersion = uid => {
+    clearPureCaches();
     globalVersionCounter += 1;
     if (uid) userVersions.set(cleanStr(uid, 80), globalVersionCounter);
     else {
@@ -137,6 +142,7 @@ function createV2Compat({
     return globalVersionCounter;
   };
   const bumpCuidViewersVersion = cuid => {
+    clearPureCaches();
     if (!cuid) return bumpUserVersion(null);
     const affected = new Set();
     const c = store.getCustomer(cuid);
@@ -1566,10 +1572,90 @@ function createV2Compat({
     try { return site?.data?.read ? site.data.read(keys) : { version: 0, data: {} }; } catch { return { version: 0, data: {} }; }
   };
 
+  // Fast bulk SQL snapshot loader for Pure-V2 supervisor overview & directory (7 bulk queries total instead of N+1 per customer!)
+  function loadPureV2BulkSnapshot(dayStartIso) {
+    const custRows = store.db.prepare('SELECT * FROM customers WHERE owner_user_id IS NOT NULL').all();
+    const custById = new Map();
+    const cuidsByAgent = new Map(); // agentId -> Set<cuid>
+    const addAgentCuid = (uid, cuid) => {
+      if (!uid || !cuid) return;
+      let set = cuidsByAgent.get(uid);
+      if (!set) { set = new Set(); cuidsByAgent.set(uid, set); }
+      set.add(cuid);
+    };
+    for (const r of custRows) {
+      const c = store.hydrateCustomer(r);
+      custById.set(c.cuid, c);
+      addAgentCuid(c.ownerUserId, c.cuid);
+    }
+    for (const p of store.db.prepare('SELECT cuid, user_id FROM customer_permissions WHERE can_view = 1').all()) {
+      if (custById.has(p.cuid)) addAgentCuid(p.user_id, p.cuid);
+    }
+    const prefsByUserCuid = new Map();
+    for (const r of store.db.prepare('SELECT * FROM user_customer_prefs').all()) {
+      prefsByUserCuid.set(`${r.user_id}\n${r.cuid}`, store.hydratePrefs(r));
+    }
+    const routesByCuid = new Map();
+    for (const r of store.db.prepare("SELECT cuid, slot_id, is_primary, updated_at FROM customer_wa_routes WHERE status = 'active' ORDER BY is_primary DESC, updated_at DESC").all()) {
+      let arr = routesByCuid.get(r.cuid);
+      if (!arr) { arr = []; routesByCuid.set(r.cuid, arr); }
+      arr.push(r.slot_id);
+    }
+    const pendingFollowupsByCuid = new Map();
+    for (const r of store.db.prepare("SELECT id, cuid, owner_user_id, due_at, note, data_json FROM followups WHERE status = 'open'").all()) {
+      let arr = pendingFollowupsByCuid.get(r.cuid);
+      if (!arr) { arr = []; pendingFollowupsByCuid.set(r.cuid, arr); }
+      arr.push({ id: r.id, customer: r.cuid, owner: r.owner_user_id, due: r.due_at || '', note: r.note || '', done: false });
+    }
+    // Latest real message (in/out) per customer chronologically in ONE SQL pass!
+    const lastMsgByCuid = new Map();
+    for (const m of store.db.prepare(`
+      SELECT cuid, direction, body_text, media_json, sent_at FROM (
+        SELECT cuid, direction, body_text, media_json, sent_at,
+               ROW_NUMBER() OVER (PARTITION BY cuid ORDER BY sent_at DESC, rowid DESC) AS rn
+        FROM channel_messages
+        WHERE direction IN ('in', 'out')
+      ) WHERE rn = 1
+    `).all()) {
+      const md = safeJsonParse(m.media_json, {});
+      if (md?.revoked || md?.mediaType === 'handoff') continue;
+      lastMsgByCuid.set(m.cuid, {
+        side: m.direction === 'out' ? 'out' : 'in',
+        text: m.body_text || (md?.mediaType ? `[${md.mediaType}]` : ''),
+        at: Date.parse(m.sent_at) || 0,
+      });
+    }
+    // Today's messages in ONE tiny indexed query!
+    const todayStatsByCuid = new Map();
+    if (dayStartIso) {
+      for (const m of store.db.prepare(`
+        SELECT cuid, direction, sender_user_id, media_json
+        FROM channel_messages
+        WHERE sent_at >= ? AND direction IN ('in', 'out')
+      `).all(dayStartIso)) {
+        const md = safeJsonParse(m.media_json, {});
+        if (md?.revoked || md?.mediaType === 'handoff') continue;
+        let st = todayStatsByCuid.get(m.cuid);
+        if (!st) { st = { inCount: 0, outCount: 0, webCount: 0 }; todayStatsByCuid.set(m.cuid, st); }
+        if (m.direction === 'in') st.inCount += 1;
+        else {
+          st.outCount += 1;
+          if (m.sender_user_id && m.sender_user_id !== 'wa_phone_sync') st.webCount += 1;
+        }
+      }
+    }
+    return { custById, cuidsByAgent, prefsByUserCuid, routesByCuid, pendingFollowupsByCuid, lastMsgByCuid, todayStatsByCuid };
+  }
+
   async function buildPureV2SitesOverview({ workspaces = null, tzOffset } = {}) {
     const t = now();
+    const cacheKey = `${tzOffset ?? 'local'}`;
+    const cached = pureOverviewCache.get(cacheKey);
+    if (cached && t - cached.at >= 0 && t - cached.at < PURE_CACHE_MS) return cached.value;
+
     const todayLocal = lcLocalDateStr(t, tzOffset);
     const dayStartMs = lcTaskStartMs(todayLocal, tzOffset);
+    const dayStartIso = new Date(dayStartMs).toISOString();
     const grouped = new Map();
     const allUsers = site?.auth?.listUsers ? site.auth.listUsers() : [];
     for (const account of allUsers) {
@@ -1577,77 +1663,66 @@ function createV2Compat({
       if (!grouped.has(account.site)) grouped.set(account.site, []);
       grouped.get(account.site).push({ username: account.username, name: account.name, disabled: account.disabled });
     }
-    const made = workspaces ? await workspaces.list().catch(() => null) : null;
+    const [made, snap] = await Promise.all([
+      workspaces ? workspaces.list().catch(() => null) : Promise.resolve(null),
+      Promise.resolve(loadPureV2BulkSnapshot(dayStartIso)),
+    ]);
     const sortMs = due => { const ms = lcTaskStartMs(due, tzOffset); return Number.isFinite(ms) ? ms : Infinity; };
 
     const sites = [...grouped].sort(([a], [b]) => (a < b ? -1 : 1)).map(([id, employees]) => {
       const active = employees.filter(e => !e.disabled);
       const shown = active.length ? active : employees;
       const ws = made ? (made.sites.find(entry => entry.id === id)?.state || 'missing') : null;
-      const doc = buildCompatDocument({ username: id, name: id, role: 'agent' }).data;
-      const customers = Array.isArray(doc.customers) ? doc.customers : [];
-      const tasks = Array.isArray(doc.tasks) ? doc.tasks : [];
-      const messages = doc.messages && typeof doc.messages === 'object' ? doc.messages : {};
+      const cuidSet = snap.cuidsByAgent.get(id) || new Set();
 
-      const openTasksByCustomer = new Map();
       let overdueTasks = 0, todayDueTasks = 0;
-      for (const task of tasks) {
-        if (!task || task.done) continue;
-        if (lcTaskIsOverdue(task.due, t, tzOffset)) overdueTasks += 1;
-        else if (lcTaskIsToday(task.due, t, tzOffset)) todayDueTasks += 1;
-        if (task.customer) {
-          const list = openTasksByCustomer.get(task.customer) || [];
-          list.push(task);
-          openTasksByCustomer.set(task.customer, list);
-        }
-      }
-      for (const list of openTasksByCustomer.values()) list.sort((a, b) => sortMs(a.due) - sortMs(b.due));
-
       let todayNewCustomers = 0, convertedCount = 0, abandonedCount = 0, migratedCount = 0;
       let awaitingReplyCount = 0, awaitingOver30mCount = 0, awaitingOver4hCount = 0;
       let todayInMessages = 0, todayOutMessages = 0, todayWebSentCount = 0, lastActiveAt = 0;
 
-      for (const c of customers) {
-        if (!c || typeof c !== 'object') continue;
+      for (const cuid of cuidSet) {
+        const c = snap.custById.get(cuid);
+        if (!c) continue;
+        const cEx = c.extra && typeof c.extra === 'object' ? c.extra : {};
         if (c.customerStatus === 'converted') convertedCount += 1;
         else if (c.customerStatus === 'abandoned') abandonedCount += 1;
-        if (c.migratedFrom) migratedCount += 1;
+        if (cEx.migratedFrom) migratedCount += 1;
         if (c.createdAt) {
           const cMs = Date.parse(c.createdAt);
           if (Number.isFinite(cMs) && lcLocalDateStr(cMs, tzOffset) === todayLocal) todayNewCustomers += 1;
         }
-        if (Number.isFinite(c.lastAt) && c.lastAt > lastActiveAt) lastActiveAt = c.lastAt;
-        const mlist = Array.isArray(messages[c.id]) ? messages[c.id] : [];
-        for (const m of mlist) {
-          if (!m || m.revoked || m.type === 'handoff' || m.side === 'sys') continue;
-          const at = Number(m.at) || 0;
-          if (at >= dayStartMs) {
-            if (m.side === 'out') {
-              todayOutMessages += 1;
-              if (m.v2Sender && m.v2Sender !== 'wa_phone_sync') todayWebSentCount += 1;
-            } else if (m.side === 'in') {
-              todayInMessages += 1;
-            }
-          }
+        const last = snap.lastMsgByCuid.get(cuid) || null;
+        const cLastAt = last?.at || Date.parse(c.lastActivityAt) || Date.parse(c.createdAt) || 0;
+        if (Number.isFinite(cLastAt) && cLastAt > lastActiveAt) lastActiveAt = cLastAt;
+
+        const todaySt = snap.todayStatsByCuid.get(cuid);
+        if (todaySt) {
+          todayInMessages += todaySt.inCount;
+          todayOutMessages += todaySt.outCount;
+          todayWebSentCount += todaySt.webCount;
         }
-        if (c.engagement === 'closed') continue;
-        const last = lastRealMsg(mlist);
-        if (!last || last.side !== 'in') continue;
-        const lastAt = Number(last.at || c.lastAt || 0);
-        const ackAt = Number(c.ackAt) || 0;
-        if (ackAt > 0 && lastAt > 0 && lastAt <= ackAt) continue;
-        const nextTask = (openTasksByCustomer.get(c.id) || [])[0] || null;
-        if (lcAwaitingTaskSuppressed(nextTask, lastAt, t, tzOffset)) continue;
+
+        const cTasks = (snap.pendingFollowupsByCuid.get(cuid) || []).filter(tk => !tk.owner || tk.owner === id);
+        if (cTasks.length > 1) cTasks.sort((a, b) => sortMs(a.due) - sortMs(b.due));
+        for (const tk of cTasks) {
+          if (lcTaskIsOverdue(tk.due, t, tzOffset)) overdueTasks += 1;
+          else if (lcTaskIsToday(tk.due, t, tzOffset)) todayDueTasks += 1;
+        }
+
+        if (c.engagement === 'closed' || !last || last.side !== 'in') continue;
+        const ackAt = Number(cEx.ackAt) || 0;
+        if (ackAt > 0 && cLastAt > 0 && cLastAt <= ackAt) continue;
+        if (lcAwaitingTaskSuppressed(cTasks[0] || null, cLastAt, t, tzOffset)) continue;
         awaitingReplyCount += 1;
-        if (lastAt > 0) {
-          const waitMs = t - lastAt;
+        if (cLastAt > 0) {
+          const waitMs = t - cLastAt;
           if (waitMs >= 30 * 60000) awaitingOver30mCount += 1;
           if (waitMs >= 4 * 3600000) awaitingOver4hCount += 1;
         }
       }
 
-      const pl = doc.priceList;
-      const aiObj = doc.ai;
+      const pl = store.getCompatKv(id, 'priceList');
+      const aiObj = store.getCompatKv(id, 'ai') || readLegacySiteAi(id);
       return {
         siteId: id,
         agentName: shown.map(e => e.name + (e.disabled ? '（已停用）' : '')).join('、'),
@@ -1655,7 +1730,7 @@ function createV2Compat({
         disabled: active.length === 0,
         ...(ws ? { workspaceState: ws } : {}),
         waStatus: slotWaStatus(id),
-        totalCustomers: customers.length,
+        totalCustomers: cuidSet.size,
         todayNewCustomers,
         awaitingReplyCount,
         awaitingOver30mCount,
@@ -1674,11 +1749,17 @@ function createV2Compat({
         snapshotError: false,
       };
     });
-    return { sites, ...(workspaces ? { provisioned: true } : {}) };
+    const out = { sites, ...(workspaces ? { provisioned: true } : {}) };
+    pureOverviewCache.set(cacheKey, { at: t, value: out });
+    return out;
   }
 
   function buildPureV2SitesCustomers({ tzOffset } = {}) {
     const t = now();
+    const cacheKey = `${tzOffset ?? 'local'}`;
+    const cached = pureCustomersCache.get(cacheKey);
+    if (cached && t - cached.at >= 0 && t - cached.at < PURE_CACHE_MS) return cached.value;
+
     const sharedTags = new Map();
     const sh = sharedReadMaster(['sharedTagGroups']);
     for (const g of Array.isArray(sh?.data?.sharedTagGroups) ? sh.data.sharedTagGroups : []) {
@@ -1695,6 +1776,8 @@ function createV2Compat({
       grouped.get(account.site).push({ username: account.username, name: account.name, disabled: account.disabled });
     }
 
+    const snap = loadPureV2BulkSnapshot('');
+    const slotNameMap = new Map(router.listSlots({ includeDead: false }).map(s => [s.slotId, s.displayName || s.slotId]));
     const all = [];
     const byPhone = new Map();
     const sortMs = due => { const ms = lcTaskStartMs(due, tzOffset); return Number.isFinite(ms) ? ms : Infinity; };
@@ -1704,32 +1787,26 @@ function createV2Compat({
       const shown = active.length ? active : employees;
       const agentName = shown.map(e => e.name + (e.disabled ? '（已停用）' : '')).join('、');
       const siteDisabled = active.length === 0;
-      const doc = buildCompatDocument({ username: id, name: id, role: 'agent' }).data;
-      const customers = Array.isArray(doc.customers) ? doc.customers : [];
-      const tasks = Array.isArray(doc.tasks) ? doc.tasks : [];
-      const accounts = Array.isArray(doc.accounts) ? doc.accounts : [];
-      const localTags = Array.isArray(doc.tags) ? doc.tags : [];
-      const chatGroups = Array.isArray(doc.chatGroups) ? doc.chatGroups : [];
-      const messages = doc.messages && typeof doc.messages === 'object' ? doc.messages : {};
+      const cuidSet = snap.cuidsByAgent.get(id) || new Set();
 
-      const accMap = new Map(accounts.filter(a => a?.id).map(a => [String(a.id), String(a.name || '')]));
-      const tagMap = new Map(localTags.filter(tg => tg?.id).map(tg => [String(tg.id), { id: String(tg.id), name: String(tg.name || ''), color: String(tg.color || 'slate'), team: false }]));
-      const grpMap = new Map(chatGroups.filter(g => g?.id).map(g => [String(g.id), String(g.name || '')]));
-      const openTasksByCustomer = new Map();
-      for (const task of tasks) {
-        if (!task || task.done || !task.customer) continue;
-        const list = openTasksByCustomer.get(task.customer) || [];
-        list.push(task);
-        openTasksByCustomer.set(task.customer, list);
+      const tagMap = new Map();
+      for (const tg of store.listUserWorkspaceDefs(id, 'private_tag')) {
+        if (tg?.id && tg?.data?.name) tagMap.set(String(tg.id), { id: String(tg.id), name: String(tg.data.name), color: String(tg.data.color || 'slate'), team: false });
       }
-      for (const list of openTasksByCustomer.values()) list.sort((a, b) => sortMs(a.due) - sortMs(b.due));
+      const grpMap = new Map();
+      for (const g of store.listUserWorkspaceDefs(id, 'chat_group')) {
+        if (g?.id && g?.data?.name) grpMap.set(String(g.id), String(g.data.name));
+      }
 
-      for (const c of customers) {
-        if (!c || typeof c !== 'object' || !c.id) continue;
-        const mlist = Array.isArray(messages[c.id]) ? messages[c.id] : [];
-        const last = lastRealMsg(mlist);
-        const lastAt = Number(last?.at || c.lastAt || 0);
-        const cTasks = openTasksByCustomer.get(c.id) || [];
+      for (const cuid of cuidSet) {
+        const c = snap.custById.get(cuid);
+        if (!c) continue;
+        const cEx = c.extra && typeof c.extra === 'object' ? c.extra : {};
+        const prefs = snap.prefsByUserCuid.get(`${id}\n${cuid}`) || { chatGroups: [], privateTags: [], unreadCount: 0 };
+        const last = snap.lastMsgByCuid.get(cuid) || null;
+        const lastAt = last?.at || Date.parse(c.lastActivityAt) || Date.parse(c.createdAt) || 0;
+        const cTasks = (snap.pendingFollowupsByCuid.get(cuid) || []).filter(tk => !tk.owner || tk.owner === id);
+        if (cTasks.length > 1) cTasks.sort((a, b) => sortMs(a.due) - sortMs(b.due));
         let overdueTasks = 0, todayTasks = 0;
         for (const tk of cTasks) {
           if (lcTaskIsOverdue(tk.due, t, tzOffset)) overdueTasks += 1;
@@ -1737,36 +1814,33 @@ function createV2Compat({
         }
         let awaiting = false, waitMinutes = 0;
         if (c.engagement !== 'closed' && last && last.side === 'in') {
-          const ackAt = Number(c.ackAt) || 0;
-          const nextTask = cTasks[0] || null;
-          if (!(ackAt > 0 && lastAt > 0 && lastAt <= ackAt) && !lcAwaitingTaskSuppressed(nextTask, lastAt, t, tzOffset)) {
+          const ackAt = Number(cEx.ackAt) || 0;
+          if (!(ackAt > 0 && lastAt > 0 && lastAt <= ackAt) && !lcAwaitingTaskSuppressed(cTasks[0] || null, lastAt, t, tzOffset)) {
             awaiting = true;
             waitMinutes = lastAt > 0 ? Math.max(0, Math.floor((t - lastAt) / 60000)) : 0;
           }
         }
-        const phone = String(c.phone || '').trim();
+        const phone = String(c.primaryPhone || '').trim();
         const phoneDigits = phone.replace(/\D/g, '');
-        const resolvedTags = (Array.isArray(c.tags) ? c.tags : [])
-          .map(tid => tagMap.get(String(tid)) || sharedTags.get(String(tid)))
-          .filter(Boolean);
-        const resolvedGroups = (Array.isArray(c.groups) ? c.groups : [])
-          .map(gid => grpMap.get(String(gid)))
-          .filter(Boolean);
-        const orderNumbers = (Array.isArray(c.orders) ? c.orders : [])
-          .map(o => String(o?.number || '').trim())
-          .filter(Boolean)
-          .slice(0, 12);
+        const mergedTagIds = [...new Set([...(c.teamTags || []), ...(prefs.privateTags || [])])];
+        const resolvedTags = mergedTagIds.map(tid => tagMap.get(String(tid)) || sharedTags.get(String(tid))).filter(Boolean);
+        const resolvedGroups = (Array.isArray(prefs.chatGroups) ? prefs.chatGroups : []).map(gid => grpMap.get(String(gid))).filter(Boolean);
+        const orders = Array.isArray(cEx.orders) ? cEx.orders : [];
+        const orderNumbers = orders.map(o => String(o?.number || '').trim()).filter(Boolean).slice(0, 12);
+        const routes = snap.routesByCuid.get(cuid) || [];
+        const slotId = routes.includes(id) ? id : (routes[0] || id);
+
         const rec = {
           siteId: id,
           agentName,
           siteDisabled,
-          customerId: String(c.id),
-          name: String(c.name || '未命名客户'),
-          initials: String(c.initials || ''),
-          color: String(c.color || 'jade').replace(/[^a-z]/g, '') || 'jade',
+          customerId: cuid,
+          name: String(c.name || phone || '未命名客户'),
+          initials: makeInitials(c.name || phone),
+          color: colorFor(cuid),
           phone,
           phoneDigits,
-          accountName: accMap.get(String(c.account || '')) || '',
+          accountName: slotNameMap.get(slotId) || slotId,
           language: String(c.language || ''),
           source: String(c.source || '未知来源'),
           tier: String(c.tier || ''),
@@ -1776,15 +1850,15 @@ function createV2Compat({
           groups: resolvedGroups,
           notes: String(c.notes || '').replace(/\s+/g, ' ').trim().slice(0, 160),
           orderNumbers,
-          ordersCount: Array.isArray(c.orders) ? c.orders.length : 0,
+          ordersCount: orders.length,
           lastAt,
-          preview: String(c.preview || last?.text || '').replace(/\s+/g, ' ').trim().slice(0, 100),
-          unread: Number(c.unread) || 0,
+          preview: String(last?.text || '新建客户档案').replace(/\s+/g, ' ').trim().slice(0, 100),
+          unread: Number(prefs.unreadCount) || 0,
           awaiting,
           waitMinutes,
           overdueTasks,
           todayTasks,
-          migrated: Boolean(c.migratedFrom),
+          migrated: Boolean(cEx.migratedFrom),
           collision: false,
           collisionCount: 0,
           collisionPeers: [],
@@ -1829,13 +1903,15 @@ function createV2Compat({
     }
     collisions.sort((a, b) => (b.siteCount - a.siteCount) || ((b.latestAt || 0) - (a.latestAt || 0)));
     all.sort((a, b) => (b.lastAt || 0) - (a.lastAt || 0));
-    return {
+    const result = {
       customers: all,
       collisions,
       totalCustomers: all.length,
       collisionPhones: collisions.length,
       generatedAt: t,
     };
+    pureCustomersCache.set(cacheKey, { at: t, value: result });
+    return result;
   }
 
   async function servePureV2SiteMedia(req, res, { targetSite, account, chat, msgId, download = false }) {

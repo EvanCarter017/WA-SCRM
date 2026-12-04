@@ -260,13 +260,17 @@
     }
     const baseSites = state.failed ? [] : rows(list.body.sites);
     state.sites = baseSites.map(entry => ({ ...entry, site: entry.siteId, state: entry.workspaceState, link: null }));
+    if (state.open) {
+      const matched = state.sites.find(e => e.siteId === state.open.site);
+      if (matched) state.open.name = names(matched);
+    }
     state.loading = false;
     if (!quiet || !state.open) render();
     const line = $('#master-workspace'), made = line && state.sites.find(entry => entry.siteId === line.dataset.id);
     if (made?.workspaceState) line.textContent = workspaceText(made.workspaceState);
     watch();
-    // Load cross-team directory & collision radar asynchronously so overview paints immediately.
-    loadDirectory(state.tab !== 'directory');
+    // Load cross-team directory & collision radar asynchronously so overview paints immediately (skip if already loading/loaded).
+    if (!state.directory.loading) loadDirectory(state.tab !== 'directory');
     // Hydrate live OpenWA status asynchronously per ready sub-site so one slow sub-site never blocks first paint.
     const liveTargets = state.sites.filter(entry => (!entry.workspaceState || entry.workspaceState === 'ready') && !entry.disabled);
     if (!liveTargets.length) return;
@@ -2042,11 +2046,11 @@
     const integ = state.v2.status.integrations || {};
     const m = state.v2.status.metrics || {};
     const cards = [
-      ['WhatsApp 号池中间件', integ.whatsappPool?.label || '已就绪', 'is-on', `总槽位 ${m.slots?.total || 0} · 成熟 ${m.slots?.active || 0} · 养号 ${m.slots?.warming || 0} · 报废 ${m.slots?.dead || 0}`],
-      ['独立站 12 项指纹 Webhook', integ.storefrontWebhook?.label || '占位待接', integ.storefrontWebhook?.configured ? 'is-on' : 'is-warn', `入口 POST ${integ.storefrontWebhook?.endpoint || '/api/hub/events'} · 历史事件 ${m.webhooks?.total || 0}`],
-      ['1 对 1 邮件跟进通道', integ.emailChannel?.label || '占位待接', integ.emailChannel?.configured ? 'is-on' : 'is-warn', '未注册 WA 客户与封号空窗期救生舱，待配置发信/收信网关'],
-      ['17TRACK 全局订单中心', integ.tracking17?.label || '占位待接', integ.tracking17?.configured ? 'is-on' : 'is-warn', `总订单 ${m.orders?.total || 0} · 弃单 ${m.orders?.abandoned || 0} · 物流异常 ${m.orders?.shipmentExceptions || 0}`],
-    ].map(([title, badge, toneCls, sub]) => `<div class="fid-master-card" style="padding:14px 16px"><div style="display:flex;justify-content:space-between;align-items:center;gap:8px"><strong>${esc(title)}</strong><span class="fid-master-badge ${toneCls}">${esc(badge)}</span></div><p class="fid-master-note" style="margin:8px 0 0">${esc(sub)}</p></div>`).join('');
+      ['WhatsApp 号池中间件', '运行中', 'is-on', `总槽位 ${m.slots?.total || 0} · 成熟 ${m.slots?.active || 0} · 养号 ${m.slots?.warming || 0} · 报废 ${m.slots?.dead || 0}`],
+      ['独立站 12 项指纹 Webhook', integ.storefrontWebhook?.configured ? '已接入' : '占位就绪', integ.storefrontWebhook?.configured ? 'is-on' : 'is-warn', `入口 POST ${integ.storefrontWebhook?.endpoint || '/api/hub/events'} · 历史事件 ${m.webhooks?.total || 0}`],
+      ['1 对 1 邮件跟进通道', integ.emailChannel?.configured ? '已接入' : '占位就绪', integ.emailChannel?.configured ? 'is-on' : 'is-warn', '未注册 WA 客户与封号空窗期救生舱，待配置发信/收信网关'],
+      ['17TRACK 全局订单中心', integ.tracking17?.configured ? '已接入' : '占位就绪', integ.tracking17?.configured ? 'is-on' : 'is-warn', `总订单 ${m.orders?.total || 0} · 弃单 ${m.orders?.abandoned || 0} · 物流异常 ${m.orders?.shipmentExceptions || 0}`],
+    ].map(([title, badge, toneCls, sub]) => `<div class="fid-master-card" style="padding:14px 16px"><div style="display:flex;justify-content:space-between;align-items:center;gap:6px 8px;flex-wrap:wrap"><strong style="font-size:14px;line-height:1.4">${esc(title)}</strong><span class="fid-master-badge ${toneCls}" style="flex-shrink:0">${esc(badge)}</span></div><p style="margin:8px 0 0;font-size:12px;color:#64748b;line-height:1.55;text-align:left">${esc(sub)}</p></div>`).join('');
 
     const poolItems = state.v2.pool?.items || [];
     const poolRows = poolItems.length
@@ -2466,15 +2470,15 @@
     });
     }
     if (state.tab === 'v2') loadV2(false);
+    if (state.tab === 'directory') loadDirectory(false);
+    if (initRoute?.name === 'master.chat' && initRoute.params.siteId) {
+      openSite(initRoute.params.siteId, initRoute.params.customerId || '', 'all', 'overview', { fromRoute: true });
+    } else if (initRoute?.name === 'master.site' && initRoute.params.siteId) {
+      openSite(initRoute.params.siteId, '', initRoute.query?.filter || 'all', 'overview', { fromRoute: true });
+    }
     return load().then(() => {
       if (!state.active) return;
       if (state.tab === 'v2' && !state.v2.loaded && !state.v2.loading) loadV2(false);
-      if (initRoute?.name === 'master.chat' && initRoute.params.siteId) {
-        return openSite(initRoute.params.siteId, initRoute.params.customerId || '', 'all', 'overview', { fromRoute: true });
-      }
-      if (initRoute?.name === 'master.site' && initRoute.params.siteId) {
-        return openSite(initRoute.params.siteId, '', initRoute.query?.filter || 'all', 'overview', { fromRoute: true });
-      }
     });
   };
 })();
