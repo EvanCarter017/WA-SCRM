@@ -1368,7 +1368,7 @@
             <div class="wa-tz-switcher" data-wa-tz-host="tech"></div>
             <div class="wa-notify-host" data-wa-notify-host="tech"></div>
             <span class="fid-master-user">${esc(state.user.name)}（${esc(state.user.username)}）</span>
-            <button type="button" class="fid-btn slim" data-tech="leave">${icon('LogOut')}退出登录</button>
+            <button type="button" class="fid-btn slim ms-leave-btn" data-tech="leave" aria-label="退出登录">${icon('LogOut')}<span class="ms-leave-label">退出登录</span></button>
           </div>
         </header>
         <div class="fid-master-body">
