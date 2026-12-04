@@ -438,7 +438,11 @@ function createV2Compat({
         const m = store.hydrateMessage(r);
         const md = m.media && typeof m.media === 'object' ? m.media : {};
         const atMs = Date.parse(m.sentAt) || now();
-        const type = md.mediaType || (md.hasMedia ? 'document' : 'text');
+        const rawType = md.mediaType || md.type || (md.hasMedia ? 'document' : 'text');
+        const type = rawType === 'ptt' ? 'voice' : rawType;
+        const waId = m.externalMsgId || md.waMsgId || '';
+        const parsedChatMatch = String(waId).match(/^(?:true|false)_([^_]+@(?:lid|c\.us|s\.whatsapp\.net))_/i);
+        const mediaChat = md.waChat || md.mediaChat || (parsedChatMatch ? parsedChatMatch[1] : '') || route?.targetJid || '';
         const obj = {
           id: m.id,
           side: m.direction === 'out' ? 'out' : (m.direction === 'system' ? 'sys' : 'in'),
@@ -446,11 +450,12 @@ function createV2Compat({
           time: fmtClock(m.sentAt),
           at: atMs,
           status: m.status || 'sent',
-          ...(m.externalMsgId || md.waMsgId ? { wa: m.externalMsgId || md.waMsgId } : {}),
+          ...(waId ? { wa: waId } : {}),
           ...(type && type !== 'text' ? { type } : {}),
-          ...(md.hasMedia ? { media: { mime: md.mime || '', name: md.name || '', size: Number(md.size) || 0 } } : {}),
+          ...(md.hasMedia || (type && type !== 'text') ? { media: { mime: md.mime || '', name: md.name || md.file || '', size: Number(md.size) || 0 } } : {}),
+          ...(md.file || md.name ? { file: md.file || md.name } : {}),
           ...(m.slotId ? { mediaAccount: m.slotId } : {}),
-          ...(md.waChat || route?.targetJid ? { mediaChat: md.waChat || route?.targetJid } : {}),
+          ...(mediaChat ? { mediaChat } : {}),
           ...(m.translatedText ? { translated: m.translatedText, translatedTo: md.translatedTo || '中文' } : (md.translatedTo ? { translatedTo: md.translatedTo } : {})),
           ...(md.transcript ? { transcript: md.transcript } : {}),
           ...(md.reactions && Object.keys(md.reactions).length ? { reactions: md.reactions } : {}),
@@ -458,7 +463,9 @@ function createV2Compat({
           ...(md.pinnedAt ? { pinnedAt: md.pinnedAt, ...(md.pinUntil ? { pinUntil: md.pinUntil } : {}), ...(md.pinSynced !== undefined ? { pinSynced: Boolean(md.pinSynced) } : {}), ...(md.pinPermanent ? { pinPermanent: true } : {}) } : {}),
           ...(md.edited ? { edited: true } : {}),
           ...(md.revoked ? { revoked: true } : {}),
-          ...(md.quotedMessageId ? { quoted: { id: md.quotedMessageId, body: md.quotedBody || '' } } : {}),
+          ...(md.quoted && typeof md.quoted === 'object' ? { quoted: md.quoted } : (md.quotedMessageId ? { quoted: { id: md.quotedMessageId, body: md.quotedBody || '' } } : {})),
+          ...(md.adReferral && typeof md.adReferral === 'object' ? { adReferral: md.adReferral } : {}),
+          ...(md.forwarded ? { forwarded: true } : {}),
           v2Channel: m.channel,
           v2Sender: m.senderUserId,
         };
@@ -720,6 +727,17 @@ function createV2Compat({
             }
 
             if (cuid && router.canUserAccessCustomer(user, cuid, 'view')) {
+              // Persist learned @lid / waChat JID aliases from client edits so subsequent sends never 400!
+              const learnedJid = normalizeJid(c.waChat || '');
+              if (learnedJid) {
+                const aliasSlot = cleanStr(c.account || '', 40) || router.getActiveRoutes(cuid)[0]?.slotId || '';
+                if (aliasSlot) {
+                  try { router.upsertJidAlias(aliasSlot, learnedJid, cuid, normalizePhone(c.phone || '').e164); } catch {}
+                }
+                if (learnedJid.endsWith('@lid')) {
+                  try { store.linkIdentity(cuid, 'wa_lid', learnedJid); } catch {}
+                }
+              }
               store.setUserCustomerPrefs(uid, cuid, {
                 chatGroups: Array.isArray(c.groups) ? c.groups : undefined,
                 privateTags,
@@ -897,6 +915,14 @@ function createV2Compat({
       if (alAny?.cuid) return alAny.cuid;
       const lidHit = jid.endsWith('@lid') ? store.findCuidByIdentity('wa_lid', jid) : null;
       if (lidHit) return lidHit;
+      // Fallback: recover cuid from any stored WhatsApp message whose external_msg_id embeds this @lid / JID!
+      const msgHit = store.db.prepare("SELECT cuid, slot_id FROM channel_messages WHERE channel = 'whatsapp' AND external_msg_id LIKE ? ORDER BY sent_at DESC LIMIT 1").get(`%_${jid}_%`);
+      if (msgHit?.cuid) {
+        const aliasSlot = sId || msgHit.slot_id;
+        if (aliasSlot) try { router.upsertJidAlias(aliasSlot, jid, msgHit.cuid, ''); } catch {}
+        if (jid.endsWith('@lid')) try { store.linkIdentity(msgHit.cuid, 'wa_lid', jid); } catch {}
+        return msgHit.cuid;
+      }
     }
     const phone = normalizePhone(chatId || '').e164;
     if (phone) {

@@ -146,15 +146,16 @@ function parseWaMessageEvent(name, rawBody, atIso, waAccount = '') {
   if (!phone && !remoteJid && !lid) return null;
 
   const extId = cleanStr(m.id || b.id || m.messageId || b.messageId || '', 160);
-  const msgType = cleanStr(m.type || b.type || 'text', 32).toLowerCase();
+  const rawMsgType = cleanStr(m.type || b.type || 'text', 32).toLowerCase();
+  const msgType = rawMsgType === 'ptt' ? 'voice' : rawMsgType;
   let bodyText = cleanStr(m.body || m.text || m.caption || b.body || '', 8000);
-  if (!bodyText && MEDIA_TYPE_LABELS[msgType]) bodyText = MEDIA_TYPE_LABELS[msgType];
+  if (!bodyText && (MEDIA_TYPE_LABELS[rawMsgType] || MEDIA_TYPE_LABELS[msgType])) bodyText = MEDIA_TYPE_LABELS[rawMsgType] || MEDIA_TYPE_LABELS[msgType];
 
   const senderName = cleanStr(m.contact?.pushName || m.contact?.name || m.notifyName || b.contact?.name || '', 120);
   const tsRaw = Number(m.timestamp || b.timestamp || 0);
   const sentAt = tsRaw > 0 ? new Date(tsRaw > 1e12 ? tsRaw : tsRaw * 1000).toISOString() : (atIso || new Date().toISOString());
   const rawMedia = m.media && typeof m.media === 'object' ? m.media : {};
-  const hasMedia = Boolean(rawMedia.mimetype || rawMedia.mime || rawMedia.sizeBytes || rawMedia.filename || MEDIA_TYPE_LABELS[msgType]);
+  const hasMedia = Boolean(rawMedia.mimetype || rawMedia.mime || rawMedia.sizeBytes || rawMedia.filename || MEDIA_TYPE_LABELS[rawMsgType] || MEDIA_TYPE_LABELS[msgType]);
   const media = {
     ...(hasMedia ? {
       mime: cleanStr(rawMedia.mimetype || rawMedia.mime || '', 100),
@@ -204,6 +205,24 @@ function createCrmBridge({
     crypto.createHash('sha256').update(`${account || slotId}\n${chat}\n${msgId}`).digest('hex');
   const avatarKeyFor = (account, chat) =>
     crypto.createHash('sha256').update(`avatar\n${account}\n${chat}`).digest('hex');
+  const chatFromWaMsgId = msgId => {
+    const m = String(msgId || '').match(/^(?:true|false)_([^_]+@(?:lid|c\.us|s\.whatsapp\.net))_/i);
+    return m ? normalizeJid(m[1]) : '';
+  };
+  function listLegacyAccountIds(slotId) {
+    const out = [];
+    const waFile = path.join(dir, `wa-${slotId}.db`);
+    if (!fs.existsSync(waFile)) return out;
+    let wdb = null;
+    try {
+      wdb = new DatabaseSync(waFile, { readOnly: true });
+      wdb.exec('PRAGMA busy_timeout = 1000');
+      for (const r of wdb.prepare('SELECT id FROM account').all()) {
+        if (r?.id) out.push(String(r.id));
+      }
+    } catch {} finally { try { wdb?.close(); } catch {} }
+    return out;
+  }
 
   function readCachedMediaFile(folder, key) {
     try {
@@ -576,6 +595,14 @@ function createCrmBridge({
       : ctx.resolved.route;
 
     const extMsgId = cleanStr(resJson.messageId || resJson.id || resJson.data?.id || '', 160);
+    // Learn privacy @lid JID from OpenWA's returned messageId so subsequent sends using @lid never 400!
+    const learnedChat = chatFromWaMsgId(extMsgId);
+    if (learnedChat) {
+      try { router.upsertJidAlias(ctx.slotId, learnedChat, cuid, ctx.customer.primaryPhone); } catch {}
+      if (learnedChat.endsWith('@lid')) {
+        try { store.linkIdentity(cuid, 'wa_lid', learnedChat); } catch {}
+      }
+    }
     const saved = store.appendMessage({
       cuid,
       channel: 'whatsapp',
@@ -586,7 +613,7 @@ function createCrmBridge({
       bodyText,
       media: {
         ...(ctx.accountId ? { waAccount: ctx.accountId } : {}),
-        waChat: ctx.targetChatId,
+        waChat: learnedChat || ctx.targetChatId,
         ...(extMsgId ? { waMsgId: extMsgId } : {}),
         ...(quoteId ? { quotedMessageId: quoteId } : {}),
       },
@@ -654,8 +681,15 @@ function createCrmBridge({
       : ctx.resolved.route;
 
     const extMsgId = cleanStr(resJson.messageId || resJson.id || resJson.data?.id || '', 160);
+    const learnedChat = chatFromWaMsgId(extMsgId);
+    if (learnedChat) {
+      try { router.upsertJidAlias(ctx.slotId, learnedChat, cuid, ctx.customer.primaryPhone); } catch {}
+      if (learnedChat.endsWith('@lid')) {
+        try { store.linkIdentity(cuid, 'wa_lid', learnedChat); } catch {}
+      }
+    }
     if (extMsgId) {
-      const mKey = mediaKeyFor(ctx.slotId, ctx.accountId, ctx.targetChatId, extMsgId);
+      const mKey = mediaKeyFor(ctx.slotId, ctx.accountId, learnedChat || ctx.targetChatId, extMsgId);
       try { writeV2MediaCache(mKey, { mime: form.mime, name: cleanName, bytes }); } catch {}
     }
 
@@ -675,7 +709,7 @@ function createCrmBridge({
         mediaType: form.type,
         hasMedia: true,
         ...(ctx.accountId ? { waAccount: ctx.accountId } : {}),
-        waChat: ctx.targetChatId,
+        waChat: learnedChat || ctx.targetChatId,
         ...(extMsgId ? { waMsgId: extMsgId } : {}),
       },
       status: 'sent',
@@ -691,46 +725,60 @@ function createCrmBridge({
     const m = message.media && typeof message.media === 'object' ? message.media : {};
     const waMsgId = cleanStr(m.waMsgId || message.externalMsgId || '', 160);
     const route = router.getAllRoutes(message.cuid).find(r => r.slotId === slotId) || null;
-    const waChat = cleanStr(m.waChat || m.mediaChat || route?.targetJid || '', 120);
+    const parsedChat = chatFromWaMsgId(waMsgId);
+    const aliasChats = store.db.prepare('SELECT jid FROM wa_jid_aliases WHERE slot_id = ? AND cuid = ?').all(slotId, message.cuid).map(r => r.jid);
+    const candidateChats = [...new Set([
+      cleanStr(m.waChat || '', 120),
+      cleanStr(m.mediaChat || '', 120),
+      parsedChat,
+      ...aliasChats,
+      cleanStr(route?.targetJid || '', 120),
+    ].filter(Boolean))];
+    const waChat = candidateChats[0] || '';
     const waAccount = cleanStr(m.waAccount || m.mediaAccount || '', 60);
     if (!slotId || !waMsgId) throw problem('not-found');
 
-    // Candidate cache keys across V2 cache and V1 wa-media-<slot> cache
-    const candidateAccounts = [waAccount];
-    if (!waAccount) {
-      const resolved = resolveSessionForChat(slotId, waChat, '');
-      if (resolved.accountId) candidateAccounts.push(resolved.accountId);
-    }
+    // Candidate cache keys across V2 cache and V1 wa-media-<slot> cache (checks both @lid & @c.us chats and legacy account IDs!)
+    const resolved = resolveSessionForChat(slotId, waChat, waAccount);
+    const candidateAccounts = [...new Set([
+      waAccount,
+      resolved.accountId,
+      ...listLegacyAccountIds(slotId),
+      slotId,
+    ].filter(Boolean))];
     const v1MediaDir = path.join(dir, `wa-media-${slotId}`);
-    for (const acc of [...new Set(candidateAccounts.filter(Boolean))]) {
-      if (!waChat) continue;
-      const key = mediaKeyFor(slotId, acc, waChat, waMsgId);
-      const hitV2 = readCachedMediaFile(v2MediaDir, key);
-      if (hitV2?.bytes) return { ...hitV2, kind: mediaKind(hitV2.bytes, hitV2.mime) };
-      const hitV1 = readCachedMediaFile(v1MediaDir, key);
-      if (hitV1?.bytes) return { ...hitV1, kind: mediaKind(hitV1.bytes, hitV1.mime) };
+    for (const acc of candidateAccounts) {
+      for (const chat of candidateChats) {
+        const key = mediaKeyFor(slotId, acc, chat, waMsgId);
+        const hitV2 = readCachedMediaFile(v2MediaDir, key);
+        if (hitV2?.bytes) return { ...hitV2, kind: mediaKind(hitV2.bytes, hitV2.mime) };
+        const hitV1 = readCachedMediaFile(v1MediaDir, key);
+        if (hitV1?.bytes) return { ...hitV1, kind: mediaKind(hitV1.bytes, hitV1.mime) };
+      }
     }
 
-    // Fallback: live read from OpenWA container over internal Docker network
+    // Fallback: live read from OpenWA container over internal Docker network (try @lid / parsed chat first, then fallback routes)
     const env = readOpenwaEnv(dir, slotId);
-    if (!env || !waChat) throw problem('not-found');
-    const { sessionId, accountId } = resolveSessionForChat(slotId, waChat, waAccount);
+    if (!env || !candidateChats.length) throw problem('not-found');
+    const { sessionId, accountId } = resolved;
     if (!sessionId) throw problem('not-found');
 
-    const base = `${env.baseUrl}/api/sessions/${encodeURIComponent(sessionId)}/messages/${encodeURIComponent(waChat)}`;
-    const stored = await fetchImpl(`${base}/${encodeURIComponent(waMsgId)}/media`, {
-      headers: { 'X-API-Key': env.apiKey },
-      signal: AbortSignal.timeout(25000),
-    });
-    if (stored.status === 200) {
-      const bytes = Buffer.from(await stored.arrayBuffer());
-      if (!bytes.length || bytes.length > MEDIA_MAX) throw problem('not-found');
-      let name = /filename\*?=(?:UTF-8'')?"?([^";]+)"?/i.exec(stored.headers.get('content-disposition') || '')?.[1] || m.name || '';
-      try { name = decodeURIComponent(name); } catch {}
-      const mime = String(stored.headers.get('content-type') || m.mime || '').split(';')[0].trim().toLowerCase();
-      const cacheKey = mediaKeyFor(slotId, accountId || waAccount, waChat, waMsgId);
-      try { writeV2MediaCache(cacheKey, { mime, name, bytes }); } catch {}
-      return { mime, name, bytes, kind: mediaKind(bytes, mime) };
+    for (const chat of candidateChats) {
+      const base = `${env.baseUrl}/api/sessions/${encodeURIComponent(sessionId)}/messages/${encodeURIComponent(chat)}`;
+      const stored = await fetchImpl(`${base}/${encodeURIComponent(waMsgId)}/media`, {
+        headers: { 'X-API-Key': env.apiKey },
+        signal: AbortSignal.timeout(25000),
+      }).catch(() => null);
+      if (stored && stored.status === 200) {
+        const bytes = Buffer.from(await stored.arrayBuffer());
+        if (!bytes.length || bytes.length > MEDIA_MAX) throw problem('not-found');
+        let name = /filename\*?=(?:UTF-8'')?"?([^";]+)"?/i.exec(stored.headers.get('content-disposition') || '')?.[1] || m.name || '';
+        try { name = decodeURIComponent(name); } catch {}
+        const mime = String(stored.headers.get('content-type') || m.mime || '').split(';')[0].trim().toLowerCase();
+        const cacheKey = mediaKeyFor(slotId, accountId || waAccount, chat, waMsgId);
+        try { writeV2MediaCache(cacheKey, { mime, name, bytes }); } catch {}
+        return { mime, name, bytes, kind: mediaKind(bytes, mime) };
+      }
     }
 
     throw problem('not-found');

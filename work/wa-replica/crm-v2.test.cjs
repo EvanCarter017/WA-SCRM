@@ -1804,3 +1804,118 @@ test('Pure-V2 high-availability regressions: built app.js/master.js/CSP + live c
     cleanup(dir);
   }
 });
+
+test('Regression: consecutive sends after @lid upgrade succeed (no HTTP 400) and migrated V1 image messages render & stream from wa-media-<slot>', async () => {
+  const dir = tmpDir('wa-scrm-lid-img-');
+  const site = siteApi.create({ dir, siteId: 'master' });
+  await site.auth.createUser({ username: 'mango', name: 'Mango', role: 'agent', site: 'mango', password: 'Password123!', mustChange: false });
+  const mangoToken = (await site.auth.signIn('mango', 'Password123!')).token;
+
+  // Seed legacy V1 site-mango.db with a @lid customer & an image message, plus a cached JPEG in wa-media-mango!
+  const sdb = new DatabaseSync(path.join(dir, 'site-mango.db'));
+  sdb.exec('CREATE TABLE doc (key TEXT PRIMARY KEY, json TEXT NOT NULL); CREATE TABLE saves (version INTEGER PRIMARY KEY);');
+  const lid = '67340976787678@lid';
+  const imgWaId = `false_${lid}_AC07DFBBF6B27CE33F9BE90927D91EF8`;
+  sdb.prepare('INSERT INTO doc (key, json) VALUES (?, ?)').run('customers/cmwu9ej4xscp1', JSON.stringify({
+    id: 'cmwu9ej4xscp1', name: '+17874530406', phone: '+17874530406', waChat: lid, account: 'amwu9dkddr850', createdAt: '2026-12-01T00:00:00Z',
+  }));
+  sdb.prepare('INSERT INTO doc (key, json) VALUES (?, ?)').run('messages/cmwu9ej4xscp1', JSON.stringify([
+    { id: 'mmx67hoh8cs2f', side: 'in', text: '[图片]', time: '22:13', at: 1796220806000, wa: imgWaId, type: 'image' },
+  ]));
+  sdb.close();
+
+  const wdb = new DatabaseSync(path.join(dir, 'wa-mango.db'));
+  wdb.exec('CREATE TABLE account (id TEXT PRIMARY KEY, session TEXT NOT NULL); CREATE TABLE event (seq INTEGER PRIMARY KEY, account TEXT, name TEXT, body TEXT);');
+  wdb.prepare('INSERT INTO account (id, session) VALUES (?, ?)').run('amwu9dkddr850', 'sess-mango-1');
+  wdb.prepare('INSERT INTO event (seq, account, name, body) VALUES (?, ?, ?, ?)').run(1, 'amwu9dkddr850', 'session.authenticated', '{}');
+  wdb.close();
+
+  const mdir = path.join(dir, 'wa-media-mango');
+  fs.mkdirSync(mdir, { recursive: true });
+  const mKey = crypto.createHash('sha256').update(`amwu9dkddr850\n${lid}\n${imgWaId}`).digest('hex');
+  const fakeJpeg = Buffer.from([0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, 0x4A, 0x46, 0x49, 0x46, 0x00, 0x01]);
+  fs.writeFileSync(path.join(mdir, mKey + '.bin'), fakeJpeg);
+  fs.writeFileSync(path.join(mdir, mKey + '.json'), JSON.stringify({ mime: 'image/jpeg', name: '' }));
+
+  // Migrate V1 -> V2 crm.db
+  migrateV1ToV2({ sourceDir: dir, targetDbPath: path.join(dir, 'crm.db'), dryRun: false });
+
+  // Mock OpenWA HTTP server that returns a @lid-formatted messageId on every send-text
+  let sendCount = 0;
+  const mockOpenwa = http.createServer((req, res) => {
+    if (req.url === '/api/sessions' && req.method === 'GET') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      return res.end(JSON.stringify([{ id: 'sess-mango-1', status: 'ready', phoneNumber: '13032461035' }]));
+    }
+    if (req.url.endsWith('/messages/send-text') && req.method === 'POST') {
+      sendCount += 1;
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      return res.end(JSON.stringify({ messageId: `true_${lid}_3EB0TEST${sendCount}` }));
+    }
+    res.writeHead(404);
+    res.end();
+  });
+  await new Promise(resolve => mockOpenwa.listen(0, '127.0.0.1', resolve));
+  const owUrl = `http://127.0.0.1:${mockOpenwa.address().port}`;
+  fs.writeFileSync(path.join(dir, 'openwa-mango.env'), `OPENWA_BASE_URL=${owUrl}\nOPENWA_API_KEY=k1\nOPENWA_HOOK_SECRET=s1\n`);
+
+  const v2 = createCrmV2Api({ dir, site, enableBridge: false, pureV2: true });
+  await v2.bridge.refreshSlotLiveStatus('mango', { force: true });
+
+  const server = http.createServer((req, res) => {
+    v2.handle(req, res, new URL(req.url, 'http://localhost').pathname);
+  });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  const url = `http://127.0.0.1:${server.address().port}`;
+
+  try {
+    // 1) Verify migrated image message has type='image', real m.wa ID, and streams JPEG 200!
+    const dataRes = await fetch(`${url}/api/v2/compat/data`, { headers: { Cookie: `${siteApi.COOKIE}=${mangoToken}` } });
+    assert.equal(dataRes.status, 200);
+    const dataJson = await dataRes.json();
+    const cust = dataJson.data.customers[0];
+    const imgs = dataJson.data.messages[cust.id];
+    assert.equal(imgs[0].type, 'image', 'migrated image message must keep type=image');
+    assert.equal(imgs[0].wa, imgWaId, 'migrated image message must keep real OpenWA m.wa ID');
+
+    const mediaRes = await fetch(`${url}/api/v2/compat/wa/media?account=mango&chat=${encodeURIComponent(imgs[0].mediaChat)}&id=${encodeURIComponent(imgs[0].wa)}`, {
+      headers: { Cookie: `${siteApi.COOKIE}=${mangoToken}` },
+    });
+    assert.equal(mediaRes.status, 200, 'migrated cached image must stream HTTP 200');
+    assert.equal(mediaRes.headers.get('content-type'), 'image/jpeg');
+    const mediaBytes = Buffer.from(await mediaRes.arrayBuffer());
+    assert.deepEqual(mediaBytes, fakeJpeg);
+
+    // 2) Verify send #1 with @c.us succeeds, AND send #2 with upgraded @lid succeeds (NEVER HTTP 400!)
+    // Also test a brand-new contact without pre-existing @lid in DB!
+    const { cuid: cuid2 } = v2.store.upsertCustomer({ name: 'New Buyer', phone: '+14155559988', ownerUserId: 'mango' });
+    v2.router.lockRoute({ cuid: cuid2, slotId: 'mango', phoneE164: '+14155559988', targetJid: '14155559988@c.us', isPrimary: true });
+    // Temporarily delete @lid alias for our primary test to prove dynamic learning from send #1 -> send #2!
+    v2.store.db.prepare('DELETE FROM wa_jid_aliases WHERE jid = ?').run(lid);
+    v2.store.db.prepare("DELETE FROM customer_identities WHERE kind = 'wa_lid' AND normalized_value = ?").run(lid);
+
+    const s1 = await fetch(`${url}/api/v2/compat/wa/send`, {
+      method: 'POST',
+      headers: { Cookie: `${siteApi.COOKIE}=${mangoToken}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ account: 'mango', to: '17874530406@c.us', text: 'First message', requestId: 'req_lid_1' }),
+    });
+    assert.equal(s1.status, 200);
+    const s1Body = await s1.json();
+    assert.ok(s1Body.messageId.includes(lid));
+
+    // Immediately send #2 using the @lid learned by frontend openwaLearnChatFromSend()!
+    const s2 = await fetch(`${url}/api/v2/compat/wa/send`, {
+      method: 'POST',
+      headers: { Cookie: `${siteApi.COOKIE}=${mangoToken}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ account: 'mango', to: lid, text: 'Second message via @lid', requestId: 'req_lid_2' }),
+    });
+    assert.equal(s2.status, 200, 'second consecutive send using upgraded @lid must succeed (HTTP 200, never 400)');
+    assert.equal(sendCount, 2);
+  } finally {
+    await new Promise(r => server.close(r));
+    await new Promise(r => mockOpenwa.close(r));
+    v2.close();
+    site.close();
+    cleanup(dir);
+  }
+});

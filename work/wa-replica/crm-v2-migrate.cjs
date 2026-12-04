@@ -166,19 +166,27 @@ function detectOpenwaConnectionReadOnly(dir, siteId) {
   }
 }
 
+function chatFromWaId(waId) {
+  const m = String(waId || '').match(/^(?:true|false)_([^_]+@(?:lid|c\.us|s\.whatsapp\.net))_/i);
+  return m ? normalizeJid(m[1]) : '';
+}
+
 function extractCustomerJidAndLid(c, mlist) {
   let jid = '';
   let lid = '';
-  const candidates = [c.waChatId, c.chatId, c.jid, c.waLid, c.lid];
+  const candidates = [c.waChat, c.waChatId, c.chatId, c.jid, c.waLid, c.lid];
   if (Array.isArray(c.contactRefs)) {
     for (const ref of c.contactRefs) {
       if (typeof ref === 'string') candidates.push(ref);
-      else if (ref && typeof ref === 'object') candidates.push(ref.jid, ref.chatId, ref.lid, ref.id);
+      else if (ref && typeof ref === 'object') candidates.push(ref.jid, ref.chatId, ref.waChat, ref.lid, ref.id);
     }
   }
   for (const m of mlist || []) {
+    if (m?.mediaChat) candidates.push(m.mediaChat);
     if (m?.chatId) candidates.push(m.chatId);
     if (m?.remoteJid) candidates.push(m.remoteJid);
+    const fromWa = chatFromWaId(m?.wa);
+    if (fromWa) candidates.push(fromWa);
   }
   for (const raw of candidates) {
     const nj = normalizeJid(raw);
@@ -446,12 +454,34 @@ function migrateV1ToV2({
           routesLocked += 1;
         }
 
-        // Import messages idempotently
+        // Import messages idempotently (preserving real m.wa ID, mediaType, waChat, waAccount, quoted, reactions, transcript, adReferral!)
         for (let idx = 0; idx < mlist.length; idx++) {
           const m = mlist[idx];
           if (!m || typeof m !== 'object') continue;
           const direction = m.side === 'out' ? 'out' : (m.side === 'sys' || m.type === 'handoff' ? 'system' : 'in');
-          const extId = cleanStr(m.waId || m.externalId || m.id || `v1:${siteId}:${c.id}:${idx}:${m.at || 0}`, 160);
+          const waId = cleanStr(m.wa || m.waId || m.externalId || '', 160);
+          const extId = cleanStr(waId || m.id || `v1:${siteId}:${c.id}:${idx}:${m.at || 0}`, 160);
+          const mediaObj = m.media && typeof m.media === 'object' ? { ...m.media } : {};
+          if (m.type && m.type !== 'text') {
+            mediaObj.mediaType = m.type;
+            if (['image', 'video', 'audio', 'voice', 'document', 'sticker'].includes(m.type)) mediaObj.hasMedia = true;
+          }
+          if (waId) mediaObj.waMsgId = waId;
+          const mChat = cleanStr(m.mediaChat || chatFromWaId(waId) || c.waChat || lid || jid || '', 120);
+          if (mChat) mediaObj.waChat = mChat;
+          const mAcc = cleanStr(m.mediaAccount || c.account || '', 60);
+          if (mAcc) mediaObj.waAccount = mAcc;
+          if (m.file && !mediaObj.name) mediaObj.name = cleanStr(m.file, 160);
+          if (m.translatedTo) mediaObj.translatedTo = cleanStr(m.translatedTo, 32);
+          if (m.transcript) mediaObj.transcript = cleanStr(m.transcript, 4000);
+          if (m.reactions && typeof m.reactions === 'object' && Object.keys(m.reactions).length) mediaObj.reactions = m.reactions;
+          if (m.quoted && typeof m.quoted === 'object') mediaObj.quoted = m.quoted;
+          if (m.adReferral && typeof m.adReferral === 'object') mediaObj.adReferral = m.adReferral;
+          if (m.starred) mediaObj.starred = true;
+          if (m.pinnedAt) mediaObj.pinnedAt = m.pinnedAt;
+          if (m.edited) mediaObj.edited = true;
+          if (m.revoked) mediaObj.revoked = true;
+          if (m.forwarded) mediaObj.forwarded = true;
           const res = store.appendMessage({
             cuid,
             channel: 'whatsapp',
@@ -461,7 +491,7 @@ function migrateV1ToV2({
             senderUserId: direction === 'out' ? ownerUserId : '',
             bodyText: cleanStr(m.text || m.body || m.caption || '', 8000),
             translatedText: cleanStr(m.translation || m.translated || '', 8000),
-            media: m.media && typeof m.media === 'object' ? m.media : (m.type && m.type !== 'text' ? { type: m.type } : {}),
+            media: mediaObj,
             status: cleanStr(m.status || (direction === 'in' ? 'received' : 'sent'), 32),
             sentAt: toIso(m.at, createdAtIso),
           });
