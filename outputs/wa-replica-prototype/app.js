@@ -491,11 +491,11 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
   }
   function messagesHTML(c,{list=conversationMessages(c),showTranslation=ui.receiveTranslation,emptyHint='输入消息开始对话。'}={}) {
     if(!list.length)return empty('还没有会话消息',emptyHint);
-    let lastDay='',prevSide='',prevLegacy='';return list.map(m=>{const day=openwaDayLabel(m),separator=day!==lastDay?'<div class="day-separator">'+day+'</div>':'';lastDay=day;if(m.type==='handoff'&&typeof openwaHandoffDividerHTML==='function'){prevSide='';prevLegacy='';return separator+openwaHandoffDividerHTML(m);}const leg=m.legacyAccount||'',cont=!separator&&prevSide===m.side&&prevLegacy===leg;prevSide=m.side;prevLegacy=leg;const meta='<span class="message-meta">'+(typeof openwaMessageMetaPrefix==='function'?openwaMessageMetaPrefix(m):'')+esc(openwaTimeLabel(m))+(m.side==='out'?openwaMessageMark(m):'')+'</span>',caption=openwaCaption(c,m),shown=m.translated&&showTranslation;const pm=typeof priceMatchSideHTML==='function'?priceMatchSideHTML(c,m):'';return separator+'<div class="message-row '+(m.side==='out'?'out':'')+(cont?' is-group-cont':' is-group-first')+(m.revoked?' is-revoked':'')+(pm?' has-price-match':'')+(typeof openwaMsgRowClass==='function'?openwaMsgRowClass(c,m):'')+'" data-msg-id="'+esc(m.id||'')+'"'+(m.wa?' data-wa-id="'+esc(m.wa)+'"':'')+'>'+(typeof openwaMsgCheckHTML==='function'?openwaMsgCheckHTML(c,m):'')+openwaMessageAvatarHTML(c,m)+'<div class="message-col"><div class="message-bubble">'+openwaMediaHTML(c,m)+(caption?'<div class="message-text">'+esc(caption)+(shown?'':meta)+'</div>':'')+(m.attachment?'<div class="attachment">'+icon('File')+esc(m.attachment)+'</div>':'')+(shown?'<div class="message-translation"><span class="translation-label">'+icon('Languages')+'译文</span><div>'+esc(m.translated)+meta+'</div></div>':'')+(caption||shown?'':meta)+(shown?'':(typeof aiTranslationPendingHTML==='function'?aiTranslationPendingHTML(c,m):''))+'</div>'+openwaReactionsHTML(m)+'</div>'+pm+'</div>'}).join('');
+    let lastDay='',prevSide='',prevLegacy='',prevSender='';return list.map(m=>{const day=openwaDayLabel(m),separator=day!==lastDay?'<div class="day-separator">'+day+'</div>':'';lastDay=day;if(m.type==='handoff'&&typeof openwaHandoffDividerHTML==='function'){prevSide='';prevLegacy='';prevSender='';return separator+openwaHandoffDividerHTML(m);}const leg=m.legacyAccount||'',snd=m.side==='in'?(m.author||m.senderPhone||m.senderName||''):'',cont=!separator&&prevSide===m.side&&prevLegacy===leg&&prevSender===snd;prevSide=m.side;prevLegacy=leg;prevSender=snd;const meta='<span class="message-meta">'+(typeof openwaMessageMetaPrefix==='function'?openwaMessageMetaPrefix(m):'')+esc(openwaTimeLabel(m))+(m.side==='out'?openwaMessageMark(m):'')+'</span>',caption=openwaCaption(c,m),shown=m.translated&&showTranslation;const pm=typeof priceMatchSideHTML==='function'?priceMatchSideHTML(c,m):'';return separator+'<div class="message-row '+(m.side==='out'?'out':'')+(cont?' is-group-cont':' is-group-first')+(m.revoked?' is-revoked':'')+(pm?' has-price-match':'')+(typeof openwaMsgRowClass==='function'?openwaMsgRowClass(c,m):'')+'" data-msg-id="'+esc(m.id||'')+'"'+(m.wa?' data-wa-id="'+esc(m.wa)+'"':'')+'>'+(typeof openwaMsgCheckHTML==='function'?openwaMsgCheckHTML(c,m):'')+openwaMessageAvatarHTML(c,m)+'<div class="message-col"><div class="message-bubble">'+openwaMediaHTML(c,m)+(caption?'<div class="message-text">'+esc(caption)+(shown?'':meta)+'</div>':'')+(m.attachment?'<div class="attachment">'+icon('File')+esc(m.attachment)+'</div>':'')+(shown?'<div class="message-translation"><span class="translation-label">'+icon('Languages')+'译文</span><div>'+esc(m.translated)+meta+'</div></div>':'')+(caption||shown?'':meta)+(shown?'':(typeof aiTranslationPendingHTML==='function'?aiTranslationPendingHTML(c,m):''))+'</div>'+openwaReactionsHTML(m)+'</div>'+pm+'</div>'}).join('');
   }
   function composerHTML(c) {
     const d=draft(c),online=account(c.account)?.state==='online',enabled=online&&(d.text.trim()||ui.attachment);
-    return '<div class="composer"><div id="ai-lang-mismatch">'+aiLanguageMismatchHTML(c)+'</div><div id="translation-preview">'+previewHTML(c)+'</div><div class="composer-tools">'+aiLanguagePicker(c)+aiGuardHTML(c)+'<span class="composer-tools-sep" aria-hidden="true"></span>'+priceQuoteButton()+aiRewriteButton()+materialsPickerButton()+'<button type="button" class="composer-chip" data-action="assignTags" data-id="'+esc(c.id)+'" aria-label="设置标签" title="设置标签 / 选择列表">'+icon('Tags')+'<span>设置标签</span></button><button type="button" class="composer-chip" data-action="profile" data-id="'+esc(c.id)+'" aria-label="客户 360° 档案" title="查看客户 360° 档案">'+icon('ContactRound')+'<span>360° 档案</span></button><span class="language-hint" data-state="'+esc(aiDraftBadge(c))+'"'+(aiDraftBadge(c)?'':' hidden')+'>'+esc(aiDraftBadge(c))+'</span><span class="composer-keys" title="'+esc(aiEnterHint(c))+'">'+esc(aiKeysShort(c))+'</span></div><div class="composer-input">'+openwaAttachButton()+'<textarea id="composer-text" rows="1" aria-label="消息内容" placeholder="输入消息…">'+esc(d.text)+'</textarea>'+openwaEmojiButton()+'<button class="send-button" data-action="send" aria-label="发送消息"'+(!enabled?' disabled':'')+'>'+icon('Send')+'</button></div></div>';
+    return '<div class="composer"><div id="ai-lang-mismatch">'+aiLanguageMismatchHTML(c)+'</div><div id="translation-preview">'+previewHTML(c)+'</div><div class="composer-tools">'+aiLanguagePicker(c)+aiGuardHTML(c)+'<span class="composer-tools-sep" aria-hidden="true"></span>'+priceQuoteButton()+aiRewriteButton()+materialsPickerButton()+(openwaIsGroup(c)?'':'<button type="button" class="composer-chip" data-action="assignTags" data-id="'+esc(c.id)+'" aria-label="设置标签" title="设置标签 / 选择列表">'+icon('Tags')+'<span>设置标签</span></button><button type="button" class="composer-chip" data-action="profile" data-id="'+esc(c.id)+'" aria-label="客户 360° 档案" title="查看客户 360° 档案">'+icon('ContactRound')+'<span>360° 档案</span></button>')+'<span class="language-hint" data-state="'+esc(aiDraftBadge(c))+'"'+(aiDraftBadge(c)?'':' hidden')+'>'+esc(aiDraftBadge(c))+'</span><span class="composer-keys" title="'+esc(aiEnterHint(c))+'">'+esc(aiKeysShort(c))+'</span></div><div class="composer-input">'+openwaAttachButton()+'<textarea id="composer-text" rows="1" aria-label="消息内容" placeholder="输入消息…">'+esc(d.text)+'</textarea>'+openwaEmojiButton()+'<button class="send-button" data-action="send" aria-label="发送消息"'+(!enabled?' disabled':'')+'>'+icon('Send')+'</button></div></div>';
   }
   function previewHTML(c){const d=draft(c);if(!d.translated&&!ui.attachment)return '';return (d.translated?'<div class="translation-preview"><small>发送前预览 · '+esc(aiCustomerLanguage(c))+'译文</small>'+esc(d.translated)+'</div>':'')+(ui.attachment?'<div class="translation-preview"><small>附件</small>'+esc(ui.attachment)+' <button class="link" data-action="removeAttachment">移除</button></div>':'')}
   function localTime(c){const tz=c?.timezone||window.WA_TZ?.zone?.()||'';try{return tz?new Intl.DateTimeFormat('zh-CN',{hour:'2-digit',minute:'2-digit',hour12:false,timeZone:tz}).format(new Date()):lcFormatClock()}catch(e){return lcFormatClock()}}
@@ -799,7 +799,7 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
     return menuLink('dashboard',views.dashboard)+menuLink('accounts',views.accounts)+menuLink('inbox',views.inbox)+'<div class="nav-caption">客户运营</div>'+navGroup('客户管理','ContactRound','fidNavCustomers',ui.customerNavOpen,customerMenu)+navGroup('运营管理','ChartColumn','fidNavOperations',fid.operationsOpen,operationsMenu)+(manager()?'<div class="nav-caption">账户与组织</div>'+navGroup('组织管理','Network','fidNavOrg',fid.orgOpen,['team','members']):'');
   };
 
-  const fidTagCount = (id, customers=myCustomers()) => customers.filter(c=>c.tags.includes(id)).length;
+  const fidTagCount = (id, customers=myCustomers().filter(c=>!openwaIsGroup(c))) => customers.filter(c=>c.tags.includes(id)).length;
   const fidGroupForCreate = () => ui.tagGroup==='all' ? fidGroupList().find(canEditGroup) : group(ui.tagGroup);
   renderTags = function() {
     const groups=fidGroupList();
@@ -811,7 +811,7 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
       </div></div></section>`;
     }
     if(ui.tagGroup!=='all'&&!groups.some(g=>g.id===ui.tagGroup))ui.tagGroup=groups[0].id;
-    const tags=myTags(), customers=myCustomers();
+    const tags=myTags(), customers=myCustomers().filter(c=>!openwaIsGroup(c));
     const list=tags.filter(t=>(ui.tagGroup==='all'||ui.tagGroup===t.group)&&fidMatch(t.name,ui.tagQuery));
     const selected=group(ui.tagGroup), candidate=fidGroupForCreate(), editable=candidate&&canEditGroup(candidate);
     const gRow=(id,label,g)=>`<div class="fid-group-row ${ui.tagGroup===id?'active':''}"><button data-action="fidGroupSelect" ${fidActionID(id)} aria-pressed="${ui.tagGroup===id}" title="${esc(label)}">${esc(label)}${g?.shared?' <span class="fid-shared-badge">团队</span>':''}</button>${g&&canEditGroup(g)?fidIcon('编辑分组'+g.name,'fidGroupEdit','SquarePen',g.id)+fidIcon('删除分组'+g.name,'fidGroupDelete','Trash2',g.id,'fid-danger'):''}</div>`;
@@ -1145,6 +1145,7 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
   const fidCustomerHasTags=c=>fid.customerTags.every(id=>c.tags.includes(id));
   filteredCustomers = function() {
     return myCustomers().filter(c=>{
+      if(openwaIsGroup(c))return false;
       if(!fid.customerPlatform || fid.customerCountry!=='all'&&c.country!==fid.customerCountry || fid.customerType!=='all'&&c.clientType!==fid.customerType)return false;
       if(ui.customerStage!=='all'&&c.stage!==ui.customerStage||manager()&&ui.customerOwner!=='all'&&c.owner!==ui.customerOwner)return false;
       if(!fidInRange(c.createdAt,fid.customerStart,fid.customerEnd)||!fidCustomerHasTags(c)||ui.customerTag!=='all'&&!c.tags.includes(ui.customerTag))return false;
@@ -1244,7 +1245,7 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
 
   function fidLogs() {
     const f=fid.logFilter;
-    return myCustomers().flatMap(c=>(data.activities[c.id]||[]).map((entry,i)=>({c,entry,at:entry.createdAt||fidDay(-i-1),kind:entry.text.includes('标签')?'标签修改':entry.text.includes('跟进')?'跟进记录':'资料更新'})))
+    return myCustomers().filter(c=>!openwaIsGroup(c)).flatMap(c=>(data.activities[c.id]||[]).map((entry,i)=>({c,entry,at:entry.createdAt||fidDay(-i-1),kind:entry.text.includes('标签')?'标签修改':entry.text.includes('跟进')?'跟进记录':'资料更新'})))
       .filter(({c,entry,at})=>fidInRange(at,f.start,f.end)&&fidMatch({customer:[c.name,c.phone].join(' '),text:entry.text,actor:entry.by}[f.field],f.query)).sort((a,b)=>b.at.localeCompare(a.at));
   }
   renderFollowups = function() {
@@ -1785,7 +1786,7 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
 
   // Move a conversation in. With an id the customer is fixed (called from the chat screen); without one the user picks.
   function openArchiveAdd(id = '') {
-    const list = myCustomers();
+    const list = myCustomers().filter(c => !openwaIsGroup(c));
     if (!list.length) return toast('还没有可移入的会话。');
     const fixed = list.find(c => c.id === id);
     const count = c => conversationMessages(c).length;
@@ -1821,7 +1822,7 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
   function renderTagStats() {
     const groups = fidGroupList();
     const tags = myTags();
-    const customers = myCustomers();
+    const customers = myCustomers().filter(c => !openwaIsGroup(c));
     const usedIds = new Set(customers.flatMap(item => item.tags));
     const usedTags = tags.filter(t=>usedIds.has(t.id)).length;
     const visibleIds = new Set(tags.map(t=>t.id));
@@ -2835,6 +2836,37 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
     if (!m || m.revoked) return '';
     return String(openwaCaption(c, m) || m.transcript || '').trim();
   }
+  function openwaSenderLabel(m) {
+    if (!m) return '';
+    if (m.senderName) return String(m.senderName).trim();
+    if (m.senderPhone) return '+' + String(m.senderPhone).replace(/\D/g, '');
+    if (m.author) {
+      const part = String(m.author).split('@')[0].split(':')[0];
+      return /^\d{5,20}$/.test(part) ? '+' + part : part;
+    }
+    return '';
+  }
+  function openwaSenderToneIndex(m) {
+    const key = String(m?.author || m?.senderPhone || m?.senderName || '');
+    let h = 0;
+    for (let i = 0; i < key.length; i += 1) h = (h * 31 + key.charCodeAt(i)) >>> 0;
+    return h % 6;
+  }
+  function openwaGroupSenderHTML(c, m) {
+    if (!openwaIsGroup(c) || !m || m.side !== 'in' || m.revoked) return '';
+    const label = openwaSenderLabel(m);
+    if (!label) return '';
+    const phoneHint = m.senderName && m.senderPhone ? `<small>+${esc(String(m.senderPhone).replace(/\D/g, ''))}</small>` : '';
+    return `<div class="wa-msg-sender is-c${openwaSenderToneIndex(m)}"><span>${esc(label)}</span>${phoneHint}</div>`;
+  }
+  function openwaGroupPreview(c) {
+    const raw = String(c?.preview || '');
+    if (!openwaIsGroup(c) || !raw) return raw;
+    const last = openwaLastRealMessage(data.messages[c.id]);
+    if (!last || last.side !== 'in' || last.revoked) return raw;
+    const sender = openwaSenderLabel(last);
+    return sender ? `${sender}: ${raw}` : raw;
+  }
   function openwaForwardedHTML(m) {
     if (!m?.forwarded || m.revoked) return '';
     return `<div class="wa-forwarded-label">${icon('Forward')}<span>已转发</span></div>`;
@@ -2847,7 +2879,8 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
       || (m.quoted.localId && list.find(x => x.id === m.quoted.localId))
       || null;
     const isSelf = orig ? orig.side === 'out' : m.quoted.side === 'out';
-    const sender = orig ? (orig.side === 'out' ? '你' : (owner?.name || '客户')) : (m.quoted.sender || (isSelf ? '你' : (owner?.name || '客户')));
+    const peerName = orig && openwaIsGroup(owner) ? (openwaSenderLabel(orig) || owner?.name || '群成员') : (owner?.name || '客户');
+    const sender = orig ? (orig.side === 'out' ? '你' : peerName) : (m.quoted.sender || (isSelf ? '你' : peerName));
     const body = String(m.quoted.body || (orig ? openwaSnippet(owner, orig) : '') || '[原消息]').trim();
     return `<button type="button" class="wa-quote-box${isSelf ? ' is-self' : ''}" data-wa-jump="${esc(orig?.id || '')}" data-wa-jump-wa="${esc(m.quoted.id || '')}" title="点击定位到原消息"><span class="wa-quote-sender">${esc(sender)}</span><span class="wa-quote-text">${esc(body)}</span></button>`;
   }
@@ -2892,7 +2925,7 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
   // What a message shows above its text. Pictures open in the in-app lightbox; files download directly.
   function openwaMediaHTML(c, m) {
     if (m?.revoked) return '';
-    const prefix = openwaForwardedHTML(m) + openwaQuotedHTML(c, m);
+    const prefix = openwaGroupSenderHTML(c, m) + openwaForwardedHTML(m) + openwaQuotedHTML(c, m);
     const adCard = prefix + openwaAdCardHTML(m);
     const url = esc(openwaMediaUrl(c, m)), shown = openwaMediaShown[m.type];
     if (!url) return adCard;
@@ -2937,6 +2970,13 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
   }
   function openwaMessageAvatarHTML(c, m) {
     if (m?.side === 'out') return openwaSelfAvatar(c, 'msg-avatar');
+    if (openwaIsGroup(c)) {
+      const sender = openwaSenderLabel(m);
+      if (sender) {
+        const tones = ['jade', 'blue', 'purple', 'peach', 'gold', 'slate'];
+        return avatar({ name: sender, color: tones[openwaSenderToneIndex(m)] || 'jade' }, 'msg-avatar');
+      }
+    }
     const peer = c?.account ? c : (customer(c?.customerId) || { name: c?.customerName || '客', phone: c?.customerPhone || '', account: c?.accountId || '', waChat: c?.waChat || '', color: 'blue' });
     return avatar(peer, 'msg-avatar');
   }
@@ -3310,6 +3350,7 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
   let mobComposerTray = false, mobCrmOpen = false, mobTrayCustomer = '', mobLastWinW = innerWidth;
   function mobComposerTrayHTML(c) {
     if (!c) return '';
+    const isGroup = openwaIsGroup(c);
     const langLabel = typeof aiLanguageLabel === 'function' ? aiLanguageLabel(c) : '英语';
     const guardOn = typeof aiGuardOn === 'function' ? aiGuardOn() : false;
     const tile = (label, sub, glyph, attrs, tone = '') =>
@@ -3319,10 +3360,10 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
       ${tile('素材库', '公共与个人', 'Images', 'data-action="materialsPick"', 'is-blue')}
       ${tile('价格表报价', '多选算总价', 'ListOrdered', 'data-action="priceQuote"', 'is-amber')}
       ${tile('AI 助手', '指令生成回复', 'Sparkles', 'data-ai-rewrite', 'is-violet')}
-      ${tile('客户语言', langLabel || '默认英语', 'Languages', `data-action="mobPickLanguage" data-id="${esc(c.id)}"`, 'is-sky')}
+      ${tile(isGroup ? '群聊语言' : '客户语言', langLabel || '默认英语', 'Languages', `data-action="mobPickLanguage" data-id="${esc(c.id)}"`, 'is-sky')}
       ${tile('发送保护', guardOn ? '已开启' : '已关闭', 'ShieldCheck', 'data-ai-guard="1"', guardOn ? 'is-emerald' : '')}
-      ${tile('客户标签', `${(c.tags || []).length} 个标签`, 'Tags', `data-action="assignTags" data-id="${esc(c.id)}"`, 'is-rose')}
-      ${tile('安排跟进', '提醒与闭环', 'CalendarPlus', `data-action="followup" data-id="${esc(c.id)}"`, 'is-indigo')}
+      ${isGroup ? '' : tile('客户标签', `${(c.tags || []).length} 个标签`, 'Tags', `data-action="assignTags" data-id="${esc(c.id)}"`, 'is-rose')}
+      ${isGroup ? '' : tile('安排跟进', '提醒与闭环', 'CalendarPlus', `data-action="followup" data-id="${esc(c.id)}"`, 'is-indigo')}
     </div>`;
   }
 
@@ -3339,32 +3380,47 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
       openwaMsgSelect.ids.clear();
     }
     const a = account(c.account);
+    const isGroup = openwaIsGroup(c);
     let chat = openwaBaseChat(c);
     if (!a) return chat;
-    const showPhonePill = Boolean(c.phone && String(c.name || '').trim() !== String(c.phone || '').trim());
-    const nameTitle = c.waName && c.waName !== c.name
-      ? `原 WhatsApp 名称：${c.waName}（点击修改备注名）`
-      : '点击修改客户备注名';
-    const nameRowHTML = `<div class="chat-name-row" data-chat-name-row="${esc(c.id)}"><h2 tabindex="-1" class="chat-name-text" data-wa-edit-name="${esc(c.id)}" title="${esc(nameTitle)}">${esc(c.name)}</h2>${showPhonePill ? `<span class="chat-name-phone">${esc(c.phone)}</span>` : ''}<button type="button" class="chat-name-edit-btn" data-wa-edit-name="${esc(c.id)}" aria-label="修改客户备注名" title="点击修改客户备注名">${icon('Pencil')}</button></div>`;
+    const showPhonePill = !isGroup && Boolean(c.phone && String(c.name || '').trim() !== String(c.phone || '').trim());
+    const nameTitle = isGroup
+      ? 'WhatsApp 群聊（点击修改本地显示名）'
+      : c.waName && c.waName !== c.name
+        ? `原 WhatsApp 名称：${c.waName}（点击修改备注名）`
+        : '点击修改客户备注名';
+    const groupPill = isGroup ? '<span class="wa-group-badge">群聊</span>' : '';
+    const nameRowHTML = `<div class="chat-name-row" data-chat-name-row="${esc(c.id)}"><h2 tabindex="-1" class="chat-name-text" data-wa-edit-name="${esc(c.id)}" title="${esc(nameTitle)}">${esc(c.name)}</h2>${groupPill}${showPhonePill ? `<span class="chat-name-phone">${esc(c.phone)}</span>` : ''}<button type="button" class="chat-name-edit-btn" data-wa-edit-name="${esc(c.id)}" aria-label="${isGroup ? '修改群聊备注名' : '修改客户备注名'}" title="${isGroup ? '点击修改群聊备注名' : '点击修改客户备注名'}">${icon('Pencil')}</button></div>`;
     chat = chat.replace('<div class="chat-person"><h2>' + esc(c.name) + '</h2>', () => '<div class="chat-person">' + nameRowHTML);
     // Beside a conversation, "online" reads as if the customer were online — which WhatsApp does not tell this
     // number. So the state of the employee's number is said here only when it is not connected.
     const state = a.state === 'online' ? '' : `<span class="state-text ${a.state==='reconnect'?'warn':''}" role="status"><span class="state-dot ${a.state==='reconnect'?'warning':'offline'}"></span>${openwaState(a)}</span>`;
     // The number, its state, and where the customer came from go into the line under the customer's name (plan
     // 090), so that no rows of their own stand above the messages.
-    const source = `<span class="separator"></span><span>${esc(c.source || '未知来源')}${c.campaign ? ' · ' + esc(c.campaign) : ''}</span>`;
-    const cGroups = typeof customerGroups === 'function' ? customerGroups(c) : [];
-    const firstGroup = cGroups[0] || null;
-    const groupBtn = firstGroup
-      ? `<button type="button" class="wa-head-group-btn has-group is-${esc(firstGroup.color || 'crimson')}" data-action="waAssignGroups" data-id="${esc(c.id)}" title="${esc('分组：' + cGroups.map(g => g.name).join('、') + '（点击调整）')}"><span class="wa-list-dot ${esc(firstGroup.color || 'crimson')}"></span><span>${esc(firstGroup.name)}</span>${cGroups.length > 1 ? `<small>+${cGroups.length - 1}</small>` : ''}${icon('ChevronDown')}</button>`
-      : `<button type="button" class="wa-head-group-btn" data-action="waAssignGroups" data-id="${esc(c.id)}" title="设置客户分组">${icon('Layers')}<span>分组</span>${icon('ChevronDown')}</button>`;
-    const allowedTagIds = new Set(myTags().map(t => t.id));
-    const cTags = (c.tags || []).filter(id => allowedTagIds.has(id)).map(id => tag(id)).filter(Boolean);
-    const tagBtn = `<button type="button" class="wa-head-tag-btn${cTags.length ? ' has-tags' : ''}" data-action="assignTags" data-id="${esc(c.id)}" title="${esc(cTags.length ? '标签：' + cTags.map(t => t.name).join('、') : '设置客户标签')}">${icon('Tag')}<span>标签</span>${cTags.length ? `<b>${cTags.length}</b>` : ''}${icon('ChevronDown')}</button>`;
-    const h = typeof lcHealth === 'function' ? lcHealth(c) : null;
-    const crmTone = h?.overdue ? 'is-hot' : (h?.recontact || h?.awaitingReply ? 'is-warn' : h?.planned ? 'is-ok' : '');
-    const mobCrmBtn = `<button type="button" class="icon-button mob-crm-toggle${mobCrmOpen ? ' is-open' : ''}${crmTone ? ' ' + crmTone : ''}" data-action="mobToggleCrm" aria-label="跟进与评级栏" aria-expanded="${mobCrmOpen ? 'true' : 'false'}">${icon('SlidersHorizontal')}${crmTone ? '<i class="mob-crm-dot" aria-hidden="true"></i>' : ''}</button>`;
-    chat = chat.replace('</span></div></div><div class="chat-heading-actions">', () => `</span><span class="separator"></span><span class="openwa-chat-number">${esc(a.number)}</span>${state}${source}</div></div><div class="chat-heading-actions">${groupBtn}${tagBtn}${mobCrmBtn}`);
+    const source = isGroup
+      ? '<span class="separator"></span><span>WhatsApp 群聊 · 收发与翻译</span>'
+      : `<span class="separator"></span><span>${esc(c.source || '未知来源')}${c.campaign ? ' · ' + esc(c.campaign) : ''}</span>`;
+    let headExtraActions = '';
+    let h = null;
+    if (!isGroup) {
+      const cGroups = typeof customerGroups === 'function' ? customerGroups(c) : [];
+      const firstGroup = cGroups[0] || null;
+      const groupBtn = firstGroup
+        ? `<button type="button" class="wa-head-group-btn has-group is-${esc(firstGroup.color || 'crimson')}" data-action="waAssignGroups" data-id="${esc(c.id)}" title="${esc('分组：' + cGroups.map(g => g.name).join('、') + '（点击调整）')}"><span class="wa-list-dot ${esc(firstGroup.color || 'crimson')}"></span><span>${esc(firstGroup.name)}</span>${cGroups.length > 1 ? `<small>+${cGroups.length - 1}</small>` : ''}${icon('ChevronDown')}</button>`
+        : `<button type="button" class="wa-head-group-btn" data-action="waAssignGroups" data-id="${esc(c.id)}" title="设置客户分组">${icon('Layers')}<span>分组</span>${icon('ChevronDown')}</button>`;
+      const allowedTagIds = new Set(myTags().map(t => t.id));
+      const cTags = (c.tags || []).filter(id => allowedTagIds.has(id)).map(id => tag(id)).filter(Boolean);
+      const tagBtn = `<button type="button" class="wa-head-tag-btn${cTags.length ? ' has-tags' : ''}" data-action="assignTags" data-id="${esc(c.id)}" title="${esc(cTags.length ? '标签：' + cTags.map(t => t.name).join('、') : '设置客户标签')}">${icon('Tag')}<span>标签</span>${cTags.length ? `<b>${cTags.length}</b>` : ''}${icon('ChevronDown')}</button>`;
+      h = typeof lcHealth === 'function' ? lcHealth(c) : null;
+      const crmTone = h?.overdue ? 'is-hot' : (h?.recontact || h?.awaitingReply ? 'is-warn' : h?.planned ? 'is-ok' : '');
+      const mobCrmBtn = `<button type="button" class="icon-button mob-crm-toggle${mobCrmOpen ? ' is-open' : ''}${crmTone ? ' ' + crmTone : ''}" data-action="mobToggleCrm" aria-label="跟进与评级栏" aria-expanded="${mobCrmOpen ? 'true' : 'false'}">${icon('SlidersHorizontal')}${crmTone ? '<i class="mob-crm-dot" aria-hidden="true"></i>' : ''}</button>`;
+      headExtraActions = groupBtn + tagBtn + mobCrmBtn;
+    } else {
+      // Remove 1:1 CRM header actions (安排跟进 & 客户资料) for group chats.
+      chat = chat.replace(`<button class="button small" data-action="followup" data-id="${c.id}">${icon('CalendarPlus')}安排跟进</button>`, '')
+        .replace(`<button class="icon-button mobile-profile" data-action="profile" data-id="${c.id}" aria-label="查看客户资料">${icon('ContactRound')}</button>`, '');
+    }
+    chat = chat.replace('</span></div></div><div class="chat-heading-actions">', () => `</span><span class="separator"></span><span class="openwa-chat-number">${esc(a.number)}</span>${state}${source}</div></div><div class="chat-heading-actions">${headExtraActions}`);
     if (a.state !== 'online') {
       chat = chat.replace(`${esc(a.name)} 待连接`, '发送已暂停')
         .replace('当前草稿会保留，连接后可继续处理。','草稿和聊天记录已保留。');
@@ -3373,16 +3429,17 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
     }
     const connBanner = openwaConnBannerHTML(c);
     const pinBanner = openwaPinnedBannerHTML(c);
-    const blockBanner = openwaBlockedBannerHTML(c);
-    const mobUrgentRibbon = (h?.overdue || h?.recontact) && !mobCrmOpen
+    const blockBanner = isGroup ? '' : openwaBlockedBannerHTML(c);
+    const mobUrgentRibbon = !isGroup && (h?.overdue || h?.recontact) && !mobCrmOpen
       ? `<button type="button" class="mob-crm-alert ${h.overdue ? 'is-hot' : 'is-warn'}" data-action="mobToggleCrm"><span>${icon(h.overdue ? 'ClockAlert' : 'BellRing')}${h.overdue ? '待办已逾期 · 点击处理跟进' : '已结束跟进客户复联 · 点击处理'}</span>${icon('ChevronDown')}</button>`
       : '';
     const topBanners = mobUrgentRibbon + connBanner + pinBanner + blockBanner;
     if (topBanners) chat = chat.replace('<div class="messages"', () => topBanners + '<div class="messages"');
+    if (isGroup) chat = chat.replace('<section class="chat-pane', '<section class="chat-pane is-group-chat');
     // Append mobile '+' native action tray inside composer (hidden on desktop).
     const compEnd = chat.lastIndexOf('</div></section>');
     if (compEnd >= 0) chat = chat.slice(0, compEnd) + mobComposerTrayHTML(c) + chat.slice(compEnd);
-    if (mobCrmOpen) chat = chat.replace('<section class="chat-pane', '<section class="chat-pane is-mob-crm-open');
+    if (!isGroup && mobCrmOpen) chat = chat.replace('<section class="chat-pane', '<section class="chat-pane is-mob-crm-open');
     if (mobComposerTray) chat = chat.replace('data-action="openwaAttach"', 'data-action="openwaAttach" aria-expanded="true"');
     // While a file is on its way the send button waits.
     if (openwaFiles.get(c.id)?.sending) chat = chat.replace('data-action="send" aria-label="发送消息">', 'data-action="send" aria-label="发送消息" disabled>');
@@ -3675,6 +3732,7 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
     const replyCount = scopedChats.filter(lcAwaitingReply).length;
     const followCount = scopedChats.filter(lcNeedsFollowupNow).length;
     const unreadChats = scopedChats.filter(c => c.unread > 0).length;
+    const groupChatCount = scopedChats.filter(openwaIsGroup).length;
     const starCount = scopedChats.filter(c => c.star).length;
     const visibleList = hasChat ? filteredConversations() : [];
     const visibleUnread = visibleList.filter(c => c.unread > 0).length;
@@ -3703,7 +3761,7 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
     const MAX_INLINE_GROUPS = 4;
     const inlineGroups = sortedGroups.slice(0, MAX_INLINE_GROUPS);
     const hiddenGroups = Math.max(0, sortedGroups.length - inlineGroups.length);
-    const builtInChips = [['all', '全部', 0], ['unread', '未读', unreadChats], ['reply', '待我回复', replyCount], ['followup', '待跟进', followCount], ['star', '特别关注', starCount]].map(([id, label, count]) => `<button type="button" class="fid-wa-filter-chip${ui.conversationFilter === id ? ' active' : ''}" data-action="conversationFilter" data-id="${id}" aria-pressed="${ui.conversationFilter === id}">${label}${count ? `<b>${count}</b>` : ''}</button>`).join('');
+    const builtInChips = [['all', '全部', 0], ['unread', '未读', unreadChats], ['reply', '待我回复', replyCount], ['followup', '待跟进', followCount], ...(groupChatCount ? [['groups', '群聊', groupChatCount]] : []), ['star', '特别关注', starCount]].map(([id, label, count]) => `<button type="button" class="fid-wa-filter-chip${ui.conversationFilter === id ? ' active' : ''}" data-action="conversationFilter" data-id="${id}" aria-pressed="${ui.conversationFilter === id}">${label}${count ? `<b>${count}</b>` : ''}</button>`).join('');
     const tagMenuChip = activeTag
       ? `<button type="button" class="fid-wa-filter-chip is-tag-filter active" id="wa-tag-filter-btn" data-action="waTagMenuToggle" aria-haspopup="menu" aria-expanded="false" title="当前按标签筛选：${esc(activeTag.name)}（点击切换或清除）"><span class="wa-list-dot ${esc(activeTag.color || 'blue')}"></span><span class="wa-filter-name">${esc(activeTag.name)}</span>${tagCounts.get(activeTag.id) ? `<b>${tagCounts.get(activeTag.id)}</b>` : ''}${icon('ChevronDown')}</button>`
       : `<button type="button" class="fid-wa-filter-chip is-tag-filter" id="wa-tag-filter-btn" data-action="waTagMenuToggle" aria-haspopup="menu" aria-expanded="false" title="按标签筛选会话">${icon('Tag')}<span>标签</span>${icon('ChevronDown')}</button>`;
@@ -4189,7 +4247,7 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
       id: m.wa,
       localId: m.id,
       side: m.side,
-      sender: m.side === 'out' ? '你' : (c.name || '客户'),
+      sender: m.side === 'out' ? '你' : (openwaIsGroup(c) ? (openwaSenderLabel(m) || c.name || '群成员') : (c.name || '客户')),
       body: openwaSnippet(c, m).slice(0, 240),
     });
     openwaShowFile(c);
@@ -4506,7 +4564,7 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
     const items = (data.messages[c.id] || []).filter(m => m.starred && !m.revoked).slice().reverse();
     const rows = items.length ? items.map(m => `<div class="wa-starred-row" data-star-msg="${esc(m.id)}">
       <button type="button" class="wa-starred-main" data-wa-star-jump="${esc(m.id)}">
-        <div class="wa-starred-meta"><strong>${esc(m.side === 'out' ? '你' : c.name)}</strong><span>${esc(openwaDayLabel(m))} ${esc(openwaTimeLabel(m))}</span></div>
+        <div class="wa-starred-meta"><strong>${esc(m.side === 'out' ? '你' : (openwaIsGroup(c) ? (openwaSenderLabel(m) || c.name) : c.name))}</strong><span>${esc(openwaDayLabel(m))} ${esc(openwaTimeLabel(m))}</span></div>
         <div class="wa-starred-text">${esc(openwaSnippet(c, m))}</div>
       </button>
       <button type="button" class="icon-button wa-starred-rm" data-wa-star-rm="${esc(m.id)}" aria-label="取消星标" title="取消星标">${icon('Star')}</button>
@@ -4535,6 +4593,7 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
   function openwaToggleBlock(customerId) {
     const c = customer(customerId) || selectedCustomer();
     if (!c) return toast('请先选择会话。');
+    if (openwaIsGroup(c)) return toast('群聊不支持拉黑联系人操作。');
     const digits = fidPhoneDigits(c.phone);
     const chatId = c.waChat || (digits.length >= 7 ? digits + '@c.us' : '');
     if (!chatId) return toast('这位客户没有可用的 WhatsApp 号码。');
@@ -5369,7 +5428,8 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
       // On mobile chat header, tapping the customer name opens the 360° dossier (just like WhatsApp/WeChat);
       // inline renaming stays active inside the dossier and on desktop.
       if (openwaIsMobile() && editNameBtn.closest('.chat-heading')) {
-        openProfile(editNameBtn.dataset.waEditName);
+        const targetCust = customer(editNameBtn.dataset.waEditName);
+        if (!openwaIsGroup(targetCust)) openProfile(editNameBtn.dataset.waEditName);
         return;
       }
       const row = editNameBtn.closest('[data-chat-name-row]');
@@ -5378,7 +5438,7 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
     }
     if (openwaIsMobile() && event.target.closest?.('.chat-heading .chat-person') && !event.target.closest('button, input')) {
       const c = selectedCustomer();
-      if (c) { openProfile(c.id); return; }
+      if (c && !openwaIsGroup(c)) { openProfile(c.id); return; }
     }
     const selExit = event.target.closest?.('[data-wa-sel-exit]');
     if (selExit) {
@@ -5922,29 +5982,35 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
 
   // ---- the feed ----
   function openwaNewCustomer(a, e) {
-    const name = e.name || (e.phone ? '+' + e.phone : 'WhatsApp 客户'), nowIso = new Date().toISOString();
-    const c = { id: nextId('c'), name, initials: initial(name), color: 'blue', phone: e.phone ? '+' + e.phone : '', waChat: e.chat,
+    const isGroup = Boolean(e.isGroup) || /@g\.us$/.test(String(e.chat || ''));
+    const name = isGroup ? (e.name || 'WhatsApp 群聊') : (e.name || (e.phone ? '+' + e.phone : 'WhatsApp 客户'));
+    const nowIso = new Date().toISOString();
+    const c = { id: nextId('c'), name, initials: initial(name), color: isGroup ? 'jade' : 'blue', phone: isGroup ? '' : (e.phone ? '+' + e.phone : ''), waChat: e.chat,
+      ...(isGroup ? { isGroup: true, ...(e.name ? { waName: e.name } : {}) } : {}),
       country: a.country || '', city: '', timezone: '', language: '', owner: ui.persona, account: a.id, tags: [], engagement: 'open',
-      source: '未知来源', campaign: '', ad: '', unread: 0, star: false, last: '', preview: '', translation: '', followup: null, notes: '',
-      contactRefs: [{ account: a.id, owner: ui.persona }], createdAt: nowIso, updatedAt: nowIso, clientType: '新增线索-实时', reactivatedCount: 0 };
+      source: isGroup ? 'WhatsApp 群聊' : '未知来源', campaign: '', ad: '', unread: 0, star: false, last: '', preview: '', translation: '', followup: null, notes: '',
+      contactRefs: [{ account: a.id, owner: ui.persona }], createdAt: nowIso, updatedAt: nowIso, clientType: isGroup ? '群聊' : '新增线索-实时', reactivatedCount: 0 };
     // The engagement module notes the first message in the customer's history on the next render. Not for what
-    // was fetched while catching up: those conversations are not new.
-    if (!e.fromMe && !e.history) c.needsFirstReply = true;
+    // was fetched while catching up: those conversations are not new. Groups stay outside 1:1 CRM follow-ups.
+    if (!isGroup && !e.fromMe && !e.history) c.needsFirstReply = true;
     data.customers.unshift(c);
     data.messages[c.id] = [];
     return c;
   }
+  function openwaIsGroup(c) {
+    return Boolean(c && (c.isGroup || /@g\.us$/.test(String(c.waChat || ''))));
+  }
 
   function openwaChatFromMessageId(messageId) {
-    const m = /^(?:true|false)_([0-9]{5,20}@(?:c\.us|lid))_/.exec(String(messageId || ''));
+    const m = /^(?:true|false)_([0-9]{5,20}@(?:c\.us|lid)|[0-9]{5,24}(?:-[0-9]{6,15})?@g\.us)_/.exec(String(messageId || ''));
     return m ? m[1] : '';
   }
   // A customer without waChat, or holding only a phone-derived @c.us (e.g. from /api/wa/check-number), can still
-  // resolve to WhatsApp's real privacy @lid when messages flow.
-  const openwaUnresolvedChat = c => !c.waChat || /@c\.us$/.test(c.waChat);
+  // resolve to WhatsApp's real privacy @lid when messages flow. Group chats (@g.us) are already canonical.
+  const openwaUnresolvedChat = c => !openwaIsGroup(c) && (!c.waChat || /@c\.us$/.test(c.waChat));
   function openwaLearnChatFromSend(c, messageId) {
     const realChat = openwaChatFromMessageId(messageId);
-    if (!c || !realChat || c.waChat === realChat) return false;
+    if (!c || !realChat || c.waChat === realChat || openwaIsGroup(c) || /@g\.us$/.test(realChat)) return false;
     if (!c.waChat || (/@c\.us$/.test(c.waChat) && /@lid$/.test(realChat))) {
       const twin = data.customers.find(x => x !== c && x.account === c.account && x.waChat === realChat);
       if (twin) {
@@ -6088,6 +6154,7 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
     };
     mergeGroups(c => (c.waChat ? (c.account || '') + ' wa:' + c.waChat : ''));
     mergeGroups(c => {
+      if (openwaIsGroup(c)) return '';
       const digits = fidPhoneDigits(c.phone);
       return digits.length >= 7 ? (c.account || '') + ' ' + digits : '';
     });
@@ -6171,30 +6238,48 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
       return true;
     }
     if ((e.kind !== 'message' && e.kind !== 'chat') || !e.chat) return false;
+    const isGroup = Boolean(e.isGroup) || /@g\.us$/.test(String(e.chat || ''));
     let c = data.customers.find(c => c.account === a.id && c.waChat === e.chat)
-      || (e.phone ? data.customers.find(c => c.account === a.id && fidPhoneDigits(c.phone) === e.phone) : null);
+      || (!isGroup && e.phone ? data.customers.find(c => c.account === a.id && !openwaIsGroup(c) && fidPhoneDigits(c.phone) === e.phone) : null);
     // A message this page sent to a customer who was known by phone number (or @c.us from check-number) comes back
     // under the privacy chat id (@lid) WhatsApp uses for that person: the customer who holds that message is the one
     // of this chat. Also when the message's outcome was open (结果待确认; plan 075), as below.
     if (!c && e.kind === 'message' && e.fromMe) {
-      c = data.customers.find(x => x.account === a.id && openwaUnresolvedChat(x) && ((data.messages[x.id] || []).some(m => m.side === 'out' && (m.wa ? m.wa === e.id : ['sending', 'unknown'].includes(m.status) && m.text === e.text)) || (typeof aiSendingCandidateInfo === 'function' && aiSendingCandidateInfo(x.id)?.text?.trim() === String(e.text || '').trim())));
+      if (!isGroup) c = data.customers.find(x => x.account === a.id && openwaUnresolvedChat(x) && ((data.messages[x.id] || []).some(m => m.side === 'out' && (m.wa ? m.wa === e.id : ['sending', 'unknown'].includes(m.status) && m.text === e.text)) || (typeof aiSendingCandidateInfo === 'function' && aiSendingCandidateInfo(x.id)?.text?.trim() === String(e.text || '').trim())));
     }
     // The same for a file on its way to such a customer: no message of it exists yet, so the customer is the one
     // this number is sending a file to right now.
-    if (!c && e.kind === 'message' && e.fromMe && e.type !== 'text') {
+    if (!c && !isGroup && e.kind === 'message' && e.fromMe && e.type !== 'text') {
       const waiting = data.customers.filter(x => x.account === a.id && openwaUnresolvedChat(x) && openwaFiles.get(x.id)?.sending);
       if (waiting.length === 1) c = waiting[0];
     }
     // A customer who was known by phone number only (or @c.us) learns/upgrades to WhatsApp's real chat id here.
-    const named = Boolean(c && c.waChat !== e.chat && (!c.waChat || (/@c\.us$/.test(c.waChat) && /@lid$/.test(e.chat))));
+    const named = Boolean(c && !isGroup && c.waChat !== e.chat && (!c.waChat || (/@c\.us$/.test(c.waChat) && /@lid$/.test(e.chat))));
     if (named) c.waChat = e.chat;
-    if (c && !c.phone && e.phone) c.phone = '+' + e.phone;
+    if (c && isGroup) {
+      c.isGroup = true;
+      if (c.phone) c.phone = '';
+    } else if (c && !c.phone && e.phone) {
+      c.phone = '+' + e.phone;
+    }
     if (e.kind === 'chat') {
-      // A chat that is on the number, found while catching up: its customer, the number where WhatsApp tells it,
+      // A chat that is on the number, found while catching up: its customer/group, the number where WhatsApp tells it,
       // how many messages are unread there, and its WhatsApp pin state (preserving extra SCRM-only local pins).
-      const before = c ? `${c.phone}|${c.unread}|${Boolean(c.pinned)}|${Boolean(c.waPinned)}` : '';
+      const before = c ? `${c.name}|${c.phone}|${c.unread}|${Boolean(c.pinned)}|${Boolean(c.waPinned)}` : '';
       c ||= openwaNewCustomer(a, { ...e, history: true });
-      if (!c.phone && e.phone) c.phone = '+' + e.phone;
+      if (isGroup) {
+        c.isGroup = true;
+        c.phone = '';
+        if (e.name) {
+          c.waName = e.name;
+          if (!c.nameManual && c.name !== e.name) {
+            c.name = e.name;
+            c.initials = initial(e.name);
+          }
+        }
+      } else if (!c.phone && e.phone) {
+        c.phone = '+' + e.phone;
+      }
       const lastMsg = openwaLastRealMessage(data.messages[c.id]);
       const viewing = openwaIsOpenVisibleChat(c);
       c.unread = viewing || (e.unread === 0 && lastMsg?.side === 'out') ? 0 : Math.max(Number(c.unread) || 0, e.unread);
@@ -6205,7 +6290,7 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
         delete c.pinned;
         delete c.waPinned;
       }
-      return named || before !== `${c.phone}|${c.unread}|${Boolean(c.pinned)}|${Boolean(c.waPinned)}`;
+      return named || before !== `${c.name}|${c.phone}|${c.unread}|${Boolean(c.pinned)}|${Boolean(c.waPinned)}`;
     }
     c ||= openwaNewCustomer(a, e);
     const list = data.messages[c.id] ??= conversationMessages(c);
@@ -6213,7 +6298,7 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
     // receipt that came first found no message here and was left aside.
     const known = e.id && list.find(m => m.wa === e.id);
     if (known) {
-      if (e.adReferral && !known.adReferral) {
+      if (!isGroup && e.adReferral && !known.adReferral) {
         known.adReferral = e.adReferral;
         openwaApplyAdReferral(c, e.adReferral);
         if (known.side !== 'out' || !e.status) return true;
@@ -6233,15 +6318,15 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
         Object.assign(mine, { wa: e.id, status: e.status || 'sent' });
         if (e.quoted && !mine.quoted) mine.quoted = e.quoted;
         if (e.forwarded) mine.forwarded = true;
-        if (e.adReferral) {
+        if (!isGroup && e.adReferral) {
           mine.adReferral = e.adReferral;
           openwaApplyAdReferral(c, e.adReferral);
         }
         return true;
       }
     }
-    const message = { id: nextId('m'), side: e.fromMe ? 'out' : 'in', text, time: openwaClock(e.at), at: e.at, wa: e.id, type: e.type, ...(e.media?.name ? { file: e.media.name } : {}), ...(e.adReferral ? { adReferral: e.adReferral } : {}), ...(e.quoted ? { quoted: e.quoted } : {}), ...(e.forwarded ? { forwarded: true } : {}), ...(e.fromMe ? { status: e.status || 'sent' } : {}) };
-    if (e.adReferral) openwaApplyAdReferral(c, e.adReferral);
+    const message = { id: nextId('m'), side: e.fromMe ? 'out' : 'in', text, time: openwaClock(e.at), at: e.at, wa: e.id, type: e.type, ...(e.media?.name ? { file: e.media.name } : {}), ...(!isGroup && e.adReferral ? { adReferral: e.adReferral } : {}), ...(e.quoted ? { quoted: e.quoted } : {}), ...(e.forwarded ? { forwarded: true } : {}), ...(isGroup && !e.fromMe && e.senderName ? { senderName: e.senderName } : {}), ...(isGroup && !e.fromMe && e.senderPhone ? { senderPhone: e.senderPhone } : {}), ...(isGroup && !e.fromMe && e.author ? { author: e.author } : {}), ...(e.fromMe ? { status: e.status || 'sent' } : {}) };
+    if (!isGroup && e.adReferral) openwaApplyAdReferral(c, e.adReferral);
     // A file this page is sending comes through the feed before the server has answered: it is the page's own
     // message, marked like everything the page sends.
     if (e.fromMe && openwaFiles.get(c.id)?.sending && aiLikelyInReadLanguage(message.text, aiSettings().readLanguage)) message.translatedTo = aiSettings().readLanguage;
@@ -6252,7 +6337,7 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
     if (list.at(-1) === message) Object.assign(c, { preview: text, translation: '', last: message.time, lastAt: e.at });
     // What was fetched while catching up is not news: no unread count of its own, no signal, no translation.
     if (!e.fromMe && !e.history) {
-      const closed = lcIsClosed(c);
+      const closed = !isGroup && lcIsClosed(c);
       const visibleHere = openwaIsOpenVisibleChat(c);
       if (visibleHere) {
         if ((Number(c.unread) || 0) > 0) c.unread = 0;
@@ -6260,9 +6345,11 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
         c.unread = (Number(c.unread) || 0) + 1;
       }
       if (!visibleHere || !document.hasFocus()) {
-        const body = openwaSnippet(c, message) || text || '发来了一条新消息';
+        const rawBody = openwaSnippet(c, message) || text || '发来了一条新消息';
+        const sender = isGroup ? (e.senderName || (e.senderPhone ? '+' + e.senderPhone : '')) : '';
+        const body = sender ? `${sender}: ${rawBody}` : rawBody;
         window.WA_NOTIFY?.notify({
-          title: closed ? `${c.name}（复联来信）` : (c.name || '新客户消息'),
+          title: isGroup ? (c.name || 'WhatsApp 群聊') : (closed ? `${c.name}（复联来信）` : (c.name || '新客户消息')),
           body,
           tag: 'wa-msg-' + c.id,
           onClick: () => openwaFocusCustomer(c.id),
@@ -6956,6 +7043,13 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
     if (!c) return;
     const sid = esc(id);
     const starCount = (data.messages[c.id] || []).filter(m => m.starred && !m.revoked).length;
+    if (openwaIsGroup(c)) {
+      modal('群聊工具', `<div class="modal-body"><div class="mobile-tool-menu">
+        <button type="button" data-action="openwaShowStarred" data-id="${sid}">${icon('Star')}星标消息${starCount ? ` (${starCount})` : ''}</button>
+        <a href="/numbers" data-nav="numbers">${icon('Smartphone')}号码管理</a>
+      </div></div>`);
+      return;
+    }
     modal('会话工具', `<div class="modal-body"><div class="mobile-tool-menu">
       <button type="button" data-action="profile" data-id="${sid}">${icon('ContactRound')}客户 360° 档案</button>
       <button type="button" data-action="waAssignGroups" data-id="${sid}">${icon('Layers')}客户分组</button>
@@ -7153,7 +7247,7 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
     const rows = customers.slice(0,3).map(c=>`<li>
       <button class="dash-unread-row" type="button" data-action="openConversation" ${fidActionID(c.id)} aria-label="打开${esc(c.name)}的会话，${c.unread}条未读">
         ${avatar(c,'small')}
-        <span class="dash-row-copy"><strong>${esc(c.name)}</strong><small>${esc(c.preview||'有未读消息')}</small></span>
+        <span class="dash-row-copy"><strong>${esc(c.name)}${openwaIsGroup(c)?' <span class="wa-group-badge">群聊</span>':''}</strong><small>${esc((openwaIsGroup(c)&&typeof openwaGroupPreview==='function'?openwaGroupPreview(c):c.preview)||'有未读消息')}</small></span>
         <span class="dash-unread-meta"><span>${esc(openwaLastLabel(c) || '')}</span><b class="dash-unread-count">${dashboardNumberFormat.format(c.unread)}</b></span>
       </button>
     </li>`).join('');
@@ -7183,9 +7277,9 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
   }
 
   function renderDashboard() {
-    const customers = myCustomers(), accounts = myAccounts(), now = new Date();
+    const allChats = myCustomers(), customers = allChats.filter(c => !openwaIsGroup(c)), accounts = myAccounts(), now = new Date();
     const customerIndex = new Map(customers.map(c=>[c.id,c]));
-    const unread = customers.filter(c=>c.unread>0);
+    const unread = allChats.filter(c=>c.unread>0);
     const tasks = pendingTasks().filter(t=>customerIndex.has(t.customer)).map(task=>({
       task, customer:customerIndex.get(task.customer),
       period:beforeToday(task.due)?'overdue':sameDay(task.due,now)?'today':'later',
@@ -7394,7 +7488,7 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
   // A closed customer who wrote back stays in "复联待处理" even after reading or clearing unread,
   // until the agent replies, reopens follow-up, or explicitly marks "无需回复".
   function lcIsRecontact(c) {
-    if (!lcIsClosed(c)) return false;
+    if (!c || openwaIsGroup(c) || !lcIsClosed(c)) return false;
     if (c.unread > 0) return true;
     const closedMs = c.closedAt ? Date.parse(c.closedAt) : NaN;
     if (!Number.isFinite(closedMs)) return false;
@@ -7411,6 +7505,7 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
   // follow-up that was ended by hand (`closed`). Without either, `primary` is null and the page shows nothing
   // about follow-ups for the customer.
   function lcHealth(c) {
+    if (openwaIsGroup(c)) return { primary: null, nextTask: null, closed: false, planned: false, awaitingReply: false, recontact: false, overdue: false };
     const closed = lcIsClosed(c);
     const nextTask = lcNextTask(c.id);
     const planned = !closed && Boolean(nextTask);
@@ -7842,7 +7937,7 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
   let lcSyncingRoute = false;
   openProfile = function(id, initialTab = '', { fromRoute = false } = {}) {
     const c = customer(id);
-    if (!c || !myCustomers().includes(c)) return;
+    if (!c || openwaIsGroup(c) || !myCustomers().includes(c)) return;
     ui.customer = id;
     if (initialTab) lcState.dossierTab = initialTab;
     else if (ui.profileTab === 'notes') { lcState.dossierTab = 'notes'; ui.profileTab = 'details'; }
@@ -7900,7 +7995,7 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
   // customer are shown in the customer list and on the dashboard, not here.
   // ============================================================================
   renderFollowups = function() {
-    const inScope = c => Boolean(c) && lcHasFollowTags(c);
+    const inScope = c => Boolean(c) && !openwaIsGroup(c) && lcHasFollowTags(c);
     const allTasks = myTasks().filter(t => inScope(customer(t.customer)));
     const pending = allTasks.filter(t => !t.done);
     const overdue = pending.filter(t => beforeToday(t.due));
@@ -8265,7 +8360,7 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
   const lcBaseRenderDashboard = renderDashboard;
   renderDashboard = function() {
     const html = lcBaseRenderDashboard();
-    const customers = myCustomers();
+    const customers = myCustomers().filter(c => !openwaIsGroup(c));
     const closedCount = customers.filter(lcIsClosed).length;
     const plannedCount = customers.filter(c => lcHealth(c).planned).length;
     const chip = (id, label, glyph, tone) => {
@@ -8297,6 +8392,7 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
   // The row never wraps; the full list is in its tooltip. A customer without tags gets no pills.
   const LC_CARD_TAGS = 3;
   function lcConversationTags(c) {
+    if (openwaIsGroup(c)) return '';
     const visible = new Set(myTags().map(t => t.id));
     const list = (c.tags || []).filter(id => visible.has(id)).map(id => tag(id)).filter(Boolean);
     if (!list.length) return '';
@@ -8306,6 +8402,7 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
   }
   const LC_CARD_GROUPS = 2;
   function lcConversationGroups(c) {
+    if (openwaIsGroup(c)) return '';
     const list = typeof customerGroups === 'function' ? customerGroups(c) : [];
     if (!list.length) return '';
     const more = list.length - LC_CARD_GROUPS;
@@ -8319,7 +8416,7 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
   // Whether this customer's latest message came from the customer, has not been replied to, was not acknowledged,
   // and is not snoozed into a future follow-up scheduled after that inbound message.
   function lcAwaitingReply(c) {
-    if (!c || lcIsClosed(c)) return false;
+    if (!c || openwaIsGroup(c) || lcIsClosed(c)) return false;
     const list = data.messages[c.id];
     const ackAt = Number(c.ackAt) || 0;
     const next = lcNextTask(c.id);
@@ -8338,7 +8435,7 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
   }
   // Whether this customer has an unfinished follow-up due today or overdue (covers outbound quote follow-ups too).
   function lcNeedsFollowupNow(c) {
-    if (!c || lcIsClosed(c)) return false;
+    if (!c || openwaIsGroup(c) || lcIsClosed(c)) return false;
     const next = lcNextTask(c.id);
     return Boolean(next && lcTaskIsDue(next.due));
   }
@@ -8366,7 +8463,7 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
   }
   function lcWakeBannerHTML() {
     if (lcState.wakeDismissed) return '';
-    const customers = myCustomers();
+    const customers = myCustomers().filter(c => !openwaIsGroup(c));
     const dueNow = customers.filter(lcNeedsFollowupNow).length;
     const recontact = customers.filter(lcIsRecontact).length;
     if (!dueNow && !recontact) return '';
@@ -8383,15 +8480,17 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
       const checked = selecting && fid.waChecked.has(c.id);
       const action = selecting ? 'waToggleSelect' : 'openConversation';
       const checkEl = selecting ? `<span class="wa-row-check${checked ? ' checked' : ''}" aria-hidden="true">${checked ? icon('Check') : ''}</span>` : '';
-      return `<button type="button" class="conversation ${selected}${selecting ? ' is-select-mode' : ''}${checked ? ' is-checked' : ''}" aria-label="${selecting ? (checked ? '取消选择' : '选择') : '打开'}${esc(c.name)}的会话${c.pinned ? '（已置顶）' : ''}" ${selecting ? `aria-pressed="${checked}"` : ''} data-action="${action}" data-id="${esc(c.id)}">
+      const isGroup = openwaIsGroup(c);
+      const previewText = isGroup && typeof openwaGroupPreview === 'function' ? openwaGroupPreview(c) : c.preview;
+      return `<button type="button" class="conversation ${selected}${selecting ? ' is-select-mode' : ''}${checked ? ' is-checked' : ''}${isGroup ? ' is-group-chat' : ''}" aria-label="${selecting ? (checked ? '取消选择' : '选择') : '打开'}${esc(c.name)}的${isGroup ? '群聊' : '会话'}${c.pinned ? '（已置顶）' : ''}" ${selecting ? `aria-pressed="${checked}"` : ''} data-action="${action}" data-id="${esc(c.id)}">
         ${checkEl}
         ${avatar(c)}
         <span class="conversation-main">
           <span class="conversation-line">
-            <span class="conversation-title-wrap"><strong class="conversation-name">${esc(c.name)}</strong>${lcTier(c) ? lcTierBadge(c) : ''}${c.star ? `<span class="conversation-star" title="特别关注">${icon('Star')}</span>` : ''}${lcConversationTags(c)}</span>
+            <span class="conversation-title-wrap"><strong class="conversation-name">${esc(c.name)}</strong>${isGroup ? '<span class="wa-group-badge">群聊</span>' : (lcTier(c) ? lcTierBadge(c) : '')}${c.star ? `<span class="conversation-star" title="特别关注">${icon('Star')}</span>` : ''}${lcConversationTags(c)}</span>
             <span class="conversation-time-wrap"><time>${esc(openwaLastLabel(c))}</time>${c.pinned ? `<span class="conversation-pin" title="已置顶">${icon('Pin')}</span>` : ''}</span>
           </span>
-          <span class="conversation-preview"><span>${esc(c.preview)}</span>${c.unread ? `<span class="unread">${c.unread}</span>` : ''}</span>
+          <span class="conversation-preview"><span>${esc(previewText)}</span>${c.unread ? `<span class="unread">${c.unread}</span>` : ''}</span>
           <span class="conversation-account">
             ${lcConversationGroups(c)}
             <span>${lcNumberDot(a)}${esc(ui.account === 'all' ? a?.name : aiLanguageLabel(c))}</span>
@@ -8428,6 +8527,11 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
       } else {
         list = base;
       }
+    } else if (ui.conversationFilter === 'groups') {
+      const prev = ui.conversationFilter;
+      ui.conversationFilter = 'all';
+      list = lcFilteredConversations().filter(openwaIsGroup);
+      ui.conversationFilter = prev;
     } else if (ui.conversationFilter === 'reply' || ui.conversationFilter === 'followup') {
       const prev = ui.conversationFilter;
       ui.conversationFilter = 'all';
@@ -8449,12 +8553,13 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
     menu.className = 'chat-menu' + (mobile ? ' is-sheet' : '');
     menu.setAttribute('role', 'menu');
     menu.setAttribute('aria-label', `${c.name}的会话`);
-    menu.innerHTML = (mobile ? `<span class="wa-sheet-handle" aria-hidden="true"></span><div class="chat-menu-head"><strong>${esc(c.name)}</strong><small>${esc(c.phone || '')}</small></div>` : '')
-      + `<button type="button" class="chat-menu-item" role="menuitem" data-group-chat="${esc(c.id)}">${icon('Layers')}设置分组</button>`
-      + `<button type="button" class="chat-menu-item" role="menuitem" data-tag-chat="${esc(c.id)}">${icon('Tag')}设置标签</button>`
+    const isGroup = openwaIsGroup(c);
+    menu.innerHTML = (mobile ? `<span class="wa-sheet-handle" aria-hidden="true"></span><div class="chat-menu-head"><strong>${esc(c.name)}</strong><small>${esc(isGroup ? 'WhatsApp 群聊' : (c.phone || ''))}</small></div>` : '')
+      + (isGroup ? '' : `<button type="button" class="chat-menu-item" role="menuitem" data-group-chat="${esc(c.id)}">${icon('Layers')}设置分组</button>`)
+      + (isGroup ? '' : `<button type="button" class="chat-menu-item" role="menuitem" data-tag-chat="${esc(c.id)}">${icon('Tag')}设置标签</button>`)
       + `<button type="button" class="chat-menu-item" role="menuitem" data-pin-chat="${esc(c.id)}">${icon(c.pinned ? 'PinOff' : 'Pin')}${c.pinned ? '取消置顶' : '置顶'}</button>`
-      + `<button type="button" class="chat-menu-item" role="menuitem" data-select-chat="${esc(c.id)}">${icon('CheckCircle2')}多选会话</button>`
-      + (lcAwaitingReply(c) || lcIsRecontact(c) ? `<button type="button" class="chat-menu-item" role="menuitem" data-ack-chat="${esc(c.id)}">${icon('Check')}标为无需回复</button>` : '')
+      + (isGroup ? '' : `<button type="button" class="chat-menu-item" role="menuitem" data-select-chat="${esc(c.id)}">${icon('CheckCircle2')}多选会话</button>`)
+      + (!isGroup && (lcAwaitingReply(c) || lcIsRecontact(c)) ? `<button type="button" class="chat-menu-item" role="menuitem" data-ack-chat="${esc(c.id)}">${icon('Check')}标为无需回复</button>` : '')
       + (mobile ? '<button type="button" class="msg-sheet-cancel" data-chat-menu-cancel="1">取消</button>' : '');
     if (mobile) {
       const bd = document.createElement('div');
@@ -8587,6 +8692,7 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
   const lcPrevChatHTML = chatHTML;
   chatHTML = function(c) {
     let html = lcPrevChatHTML(c);
+    if (openwaIsGroup(c)) return html;
     const h = lcHealth(c);
     const cid = esc(c.id);
     const snoozeBar = h.nextTask
@@ -8619,18 +8725,19 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
   };
 
   toolsRailHTML = function(c) {
-    const t = (label, action, glyph, needs = false, extra = '', cls = '') =>
-      `<button type="button" class="icon-button${cls ? ' ' + cls : ''}" data-action="${action}" ${fidActionID(c?.id || '')} ${extra} aria-label="${label}" title="${label}" ${needs && !c ? 'disabled' : ''}>${icon(glyph)}</button>`;
+    const isGroup = openwaIsGroup(c);
+    const t = (label, action, glyph, needs = false, extra = '', cls = '', noGroup = false) =>
+      `<button type="button" class="icon-button${cls ? ' ' + cls : ''}" data-action="${action}" ${fidActionID(c?.id || '')} ${extra} aria-label="${label}" title="${label}" ${(needs && !c) || (noGroup && isGroup) ? 'disabled' : ''}>${icon(glyph)}</button>`;
     const starCount = c ? (data.messages[c.id] || []).filter(m => m.starred && !m.revoked).length : 0;
     const starBtn = `<button type="button" class="icon-button${starCount ? ' has-dot' : ''}" data-action="openwaShowStarred" ${fidActionID(c?.id || '')} aria-label="星标消息" title="${starCount ? '星标消息（' + starCount + ' 条）' : '星标消息'}" ${!c ? 'disabled' : ''}>${icon('Star')}${starCount ? `<span class="tool-badge">${starCount > 99 ? '99+' : starCount}</span>` : ''}</button>`;
     return `<aside class="tool-rail" aria-label="会话工具">
       ${t('会话筛选', 'fidChatFilters', 'Filter')}
-      ${t('客户 360° 档案', 'profile', 'ContactRound', true)}
-      ${t('安排客户跟进', 'followup', 'CalendarPlus', true)}
-      ${t('客户标签', 'assignTags', 'Tags', true)}
-      ${t('客户沟通备注', 'profileNote', 'StickyNote', true)}
+      ${t('客户 360° 档案', 'profile', 'ContactRound', true, '', '', true)}
+      ${t('安排客户跟进', 'followup', 'CalendarPlus', true, '', '', true)}
+      ${t('客户标签', 'assignTags', 'Tags', true, '', '', true)}
+      ${t('客户沟通备注', 'profileNote', 'StickyNote', true, '', '', true)}
       ${starBtn}
-      ${t(c?.blocked ? '取消拉黑联系人' : '拉黑联系人', 'openwaToggleBlock', 'Ban', true, '', c?.blocked ? 'is-danger-active' : '')}
+      ${t(c?.blocked ? '取消拉黑联系人' : '拉黑联系人', 'openwaToggleBlock', 'Ban', true, '', c?.blocked ? 'is-danger-active' : '', true)}
       <span class="tool-separator"></span>
       ${t('刷新视图', 'refreshUI', 'RefreshCw')}
     </aside>`;
@@ -8640,8 +8747,9 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
   // Dialogs: follow-up scheduling, closed-loop completion, ending follow-up, simulations
   // ============================================================================
   openFollowup = function(id = null) {
-    const list = myCustomers();
-    const c = id ? customer(id) : selectedCustomer();
+    const list = myCustomers().filter(x => !openwaIsGroup(x));
+    const raw = id ? customer(id) : selectedCustomer();
+    const c = raw && !openwaIsGroup(raw) ? raw : list[0];
     if (!list.length) return toast('请先新增客户。');
     const closed = lcIsClosed(c);
     fidForm(
@@ -10275,8 +10383,12 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
   // and the last messages of the conversation as context.
   function aiOutboundInput(c, text) {
     const settings = aiSettings();
+    const isGroup = openwaIsGroup(c);
     const context = (data.messages[c.id] || []).slice(-6)
-      .map(message => ({ from: message.side === 'out' ? 'me' : 'customer', text: String(message.text || '').slice(0, 300) }))
+      .map(message => {
+        const sender = isGroup && message.side === 'in' ? (message.senderName || (message.senderPhone ? '+' + message.senderPhone : '')) : '';
+        return { from: message.side === 'out' ? 'me' : 'customer', text: (sender ? `[${sender}] ` : '') + String(message.text || '').slice(0, 300) };
+      })
       .filter(message => message.text.trim());
     return { text, to: aiCustomerLanguage(c), tone: settings.tone, business: settings.business, context };
   }

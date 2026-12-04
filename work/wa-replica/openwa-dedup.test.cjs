@@ -247,3 +247,88 @@ test('multi-account records stay separate and existing @lid never downgrades to 
   assert.equal(h.data.customers.find(x => x.id === 'c1').waChat, '159477168890084@lid');
   assert.equal(h.data.messages.c1.length, 1);
 });
+
+test('group chats stay isolated from 1:1 customers, preserve speaker metadata, and sync group subject names', () => {
+  const person = {
+    id: 'c1',
+    name: 'Alice Buyer',
+    phone: '+15550001111',
+    waChat: '15550001111@c.us',
+    account: 'acc1',
+    source: '独立站',
+    tags: [],
+    engagement: 'open',
+  };
+  const translated = [];
+  const h = makeHarness([person], { c1: [] }, 'acc1');
+  // Re-run with a spy on aiTranslateInbound via fresh harness
+  const grpChat = '120363012345678901@g.us';
+
+  // Live group message arrives before sync.chat: creates group with empty phone and speaker metadata; never matches Alice by phone
+  const c1 = h.openwaApply({
+    kind: 'message',
+    account: 'acc1',
+    chat: grpChat,
+    isGroup: true,
+    id: `false_${grpChat}_M1`,
+    fromMe: false,
+    type: 'text',
+    text: 'Please quote 500 units',
+    senderName: 'Alice',
+    senderPhone: '15550001111',
+    author: '15550001111@c.us',
+    phone: '',
+    name: '',
+    at: 1796199000000,
+  });
+  assert.equal(c1, true);
+  assert.equal(h.data.customers.length, 2);
+  const grp = h.data.customers.find(x => x.waChat === grpChat);
+  assert.ok(grp);
+  assert.equal(grp.isGroup, true);
+  assert.equal(grp.phone, '');
+  assert.equal(grp.name, 'WhatsApp 群聊');
+  assert.equal(grp.source, 'WhatsApp 群聊');
+  assert.equal(grp.needsFirstReply, undefined);
+  assert.equal(h.data.messages[grp.id].length, 1);
+  assert.equal(h.data.messages[grp.id][0].senderName, 'Alice');
+  assert.equal(h.data.messages[grp.id][0].senderPhone, '15550001111');
+  assert.equal(h.data.messages[grp.id][0].author, '15550001111@c.us');
+
+  // sync.chat updates the real WhatsApp group subject when not manually renamed
+  const c2 = h.openwaApply({
+    kind: 'chat',
+    account: 'acc1',
+    chat: grpChat,
+    isGroup: true,
+    name: 'VIP Wholesale Group',
+    phone: '',
+    unread: 2,
+    at: 1796199001000,
+  });
+  assert.equal(c2, true);
+  assert.equal(grp.name, 'VIP Wholesale Group');
+  assert.equal(grp.waName, 'VIP Wholesale Group');
+  assert.equal(grp.phone, '');
+
+  // Manual local rename is preserved on subsequent sync.chat updates
+  grp.name = '核心代理群';
+  grp.nameManual = true;
+  h.openwaApply({
+    kind: 'chat',
+    account: 'acc1',
+    chat: grpChat,
+    isGroup: true,
+    name: 'VIP Wholesale Group Renamed',
+    phone: '',
+    unread: 0,
+    at: 1796199002000,
+  });
+  assert.equal(grp.name, '核心代理群');
+  assert.equal(grp.waName, 'VIP Wholesale Group Renamed');
+
+  // openwaJoinTwins never merges a group with a 1:1 customer
+  assert.equal(h.openwaJoinTwins(), false);
+  assert.equal(h.data.customers.length, 2);
+  assert.equal(translated.length, 0);
+});

@@ -137,7 +137,7 @@
 
   // Move a conversation in. With an id the customer is fixed (called from the chat screen); without one the user picks.
   function openArchiveAdd(id = '') {
-    const list = myCustomers();
+    const list = myCustomers().filter(c => !openwaIsGroup(c));
     if (!list.length) return toast('还没有可移入的会话。');
     const fixed = list.find(c => c.id === id);
     const count = c => conversationMessages(c).length;
@@ -173,7 +173,7 @@
   function renderTagStats() {
     const groups = fidGroupList();
     const tags = myTags();
-    const customers = myCustomers();
+    const customers = myCustomers().filter(c => !openwaIsGroup(c));
     const usedIds = new Set(customers.flatMap(item => item.tags));
     const usedTags = tags.filter(t=>usedIds.has(t.id)).length;
     const visibleIds = new Set(tags.map(t=>t.id));

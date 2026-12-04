@@ -120,6 +120,37 @@
     if (!m || m.revoked) return '';
     return String(openwaCaption(c, m) || m.transcript || '').trim();
   }
+  function openwaSenderLabel(m) {
+    if (!m) return '';
+    if (m.senderName) return String(m.senderName).trim();
+    if (m.senderPhone) return '+' + String(m.senderPhone).replace(/\D/g, '');
+    if (m.author) {
+      const part = String(m.author).split('@')[0].split(':')[0];
+      return /^\d{5,20}$/.test(part) ? '+' + part : part;
+    }
+    return '';
+  }
+  function openwaSenderToneIndex(m) {
+    const key = String(m?.author || m?.senderPhone || m?.senderName || '');
+    let h = 0;
+    for (let i = 0; i < key.length; i += 1) h = (h * 31 + key.charCodeAt(i)) >>> 0;
+    return h % 6;
+  }
+  function openwaGroupSenderHTML(c, m) {
+    if (!openwaIsGroup(c) || !m || m.side !== 'in' || m.revoked) return '';
+    const label = openwaSenderLabel(m);
+    if (!label) return '';
+    const phoneHint = m.senderName && m.senderPhone ? `<small>+${esc(String(m.senderPhone).replace(/\D/g, ''))}</small>` : '';
+    return `<div class="wa-msg-sender is-c${openwaSenderToneIndex(m)}"><span>${esc(label)}</span>${phoneHint}</div>`;
+  }
+  function openwaGroupPreview(c) {
+    const raw = String(c?.preview || '');
+    if (!openwaIsGroup(c) || !raw) return raw;
+    const last = openwaLastRealMessage(data.messages[c.id]);
+    if (!last || last.side !== 'in' || last.revoked) return raw;
+    const sender = openwaSenderLabel(last);
+    return sender ? `${sender}: ${raw}` : raw;
+  }
   function openwaForwardedHTML(m) {
     if (!m?.forwarded || m.revoked) return '';
     return `<div class="wa-forwarded-label">${icon('Forward')}<span>已转发</span></div>`;
@@ -132,7 +163,8 @@
       || (m.quoted.localId && list.find(x => x.id === m.quoted.localId))
       || null;
     const isSelf = orig ? orig.side === 'out' : m.quoted.side === 'out';
-    const sender = orig ? (orig.side === 'out' ? '你' : (owner?.name || '客户')) : (m.quoted.sender || (isSelf ? '你' : (owner?.name || '客户')));
+    const peerName = orig && openwaIsGroup(owner) ? (openwaSenderLabel(orig) || owner?.name || '群成员') : (owner?.name || '客户');
+    const sender = orig ? (orig.side === 'out' ? '你' : peerName) : (m.quoted.sender || (isSelf ? '你' : peerName));
     const body = String(m.quoted.body || (orig ? openwaSnippet(owner, orig) : '') || '[原消息]').trim();
     return `<button type="button" class="wa-quote-box${isSelf ? ' is-self' : ''}" data-wa-jump="${esc(orig?.id || '')}" data-wa-jump-wa="${esc(m.quoted.id || '')}" title="点击定位到原消息"><span class="wa-quote-sender">${esc(sender)}</span><span class="wa-quote-text">${esc(body)}</span></button>`;
   }
@@ -177,7 +209,7 @@
   // What a message shows above its text. Pictures open in the in-app lightbox; files download directly.
   function openwaMediaHTML(c, m) {
     if (m?.revoked) return '';
-    const prefix = openwaForwardedHTML(m) + openwaQuotedHTML(c, m);
+    const prefix = openwaGroupSenderHTML(c, m) + openwaForwardedHTML(m) + openwaQuotedHTML(c, m);
     const adCard = prefix + openwaAdCardHTML(m);
     const url = esc(openwaMediaUrl(c, m)), shown = openwaMediaShown[m.type];
     if (!url) return adCard;
@@ -222,6 +254,13 @@
   }
   function openwaMessageAvatarHTML(c, m) {
     if (m?.side === 'out') return openwaSelfAvatar(c, 'msg-avatar');
+    if (openwaIsGroup(c)) {
+      const sender = openwaSenderLabel(m);
+      if (sender) {
+        const tones = ['jade', 'blue', 'purple', 'peach', 'gold', 'slate'];
+        return avatar({ name: sender, color: tones[openwaSenderToneIndex(m)] || 'jade' }, 'msg-avatar');
+      }
+    }
     const peer = c?.account ? c : (customer(c?.customerId) || { name: c?.customerName || '客', phone: c?.customerPhone || '', account: c?.accountId || '', waChat: c?.waChat || '', color: 'blue' });
     return avatar(peer, 'msg-avatar');
   }
@@ -595,6 +634,7 @@
   let mobComposerTray = false, mobCrmOpen = false, mobTrayCustomer = '', mobLastWinW = innerWidth;
   function mobComposerTrayHTML(c) {
     if (!c) return '';
+    const isGroup = openwaIsGroup(c);
     const langLabel = typeof aiLanguageLabel === 'function' ? aiLanguageLabel(c) : '英语';
     const guardOn = typeof aiGuardOn === 'function' ? aiGuardOn() : false;
     const tile = (label, sub, glyph, attrs, tone = '') =>
@@ -604,10 +644,10 @@
       ${tile('素材库', '公共与个人', 'Images', 'data-action="materialsPick"', 'is-blue')}
       ${tile('价格表报价', '多选算总价', 'ListOrdered', 'data-action="priceQuote"', 'is-amber')}
       ${tile('AI 助手', '指令生成回复', 'Sparkles', 'data-ai-rewrite', 'is-violet')}
-      ${tile('客户语言', langLabel || '默认英语', 'Languages', `data-action="mobPickLanguage" data-id="${esc(c.id)}"`, 'is-sky')}
+      ${tile(isGroup ? '群聊语言' : '客户语言', langLabel || '默认英语', 'Languages', `data-action="mobPickLanguage" data-id="${esc(c.id)}"`, 'is-sky')}
       ${tile('发送保护', guardOn ? '已开启' : '已关闭', 'ShieldCheck', 'data-ai-guard="1"', guardOn ? 'is-emerald' : '')}
-      ${tile('客户标签', `${(c.tags || []).length} 个标签`, 'Tags', `data-action="assignTags" data-id="${esc(c.id)}"`, 'is-rose')}
-      ${tile('安排跟进', '提醒与闭环', 'CalendarPlus', `data-action="followup" data-id="${esc(c.id)}"`, 'is-indigo')}
+      ${isGroup ? '' : tile('客户标签', `${(c.tags || []).length} 个标签`, 'Tags', `data-action="assignTags" data-id="${esc(c.id)}"`, 'is-rose')}
+      ${isGroup ? '' : tile('安排跟进', '提醒与闭环', 'CalendarPlus', `data-action="followup" data-id="${esc(c.id)}"`, 'is-indigo')}
     </div>`;
   }
 
@@ -624,32 +664,47 @@
       openwaMsgSelect.ids.clear();
     }
     const a = account(c.account);
+    const isGroup = openwaIsGroup(c);
     let chat = openwaBaseChat(c);
     if (!a) return chat;
-    const showPhonePill = Boolean(c.phone && String(c.name || '').trim() !== String(c.phone || '').trim());
-    const nameTitle = c.waName && c.waName !== c.name
-      ? `原 WhatsApp 名称：${c.waName}（点击修改备注名）`
-      : '点击修改客户备注名';
-    const nameRowHTML = `<div class="chat-name-row" data-chat-name-row="${esc(c.id)}"><h2 tabindex="-1" class="chat-name-text" data-wa-edit-name="${esc(c.id)}" title="${esc(nameTitle)}">${esc(c.name)}</h2>${showPhonePill ? `<span class="chat-name-phone">${esc(c.phone)}</span>` : ''}<button type="button" class="chat-name-edit-btn" data-wa-edit-name="${esc(c.id)}" aria-label="修改客户备注名" title="点击修改客户备注名">${icon('Pencil')}</button></div>`;
+    const showPhonePill = !isGroup && Boolean(c.phone && String(c.name || '').trim() !== String(c.phone || '').trim());
+    const nameTitle = isGroup
+      ? 'WhatsApp 群聊（点击修改本地显示名）'
+      : c.waName && c.waName !== c.name
+        ? `原 WhatsApp 名称：${c.waName}（点击修改备注名）`
+        : '点击修改客户备注名';
+    const groupPill = isGroup ? '<span class="wa-group-badge">群聊</span>' : '';
+    const nameRowHTML = `<div class="chat-name-row" data-chat-name-row="${esc(c.id)}"><h2 tabindex="-1" class="chat-name-text" data-wa-edit-name="${esc(c.id)}" title="${esc(nameTitle)}">${esc(c.name)}</h2>${groupPill}${showPhonePill ? `<span class="chat-name-phone">${esc(c.phone)}</span>` : ''}<button type="button" class="chat-name-edit-btn" data-wa-edit-name="${esc(c.id)}" aria-label="${isGroup ? '修改群聊备注名' : '修改客户备注名'}" title="${isGroup ? '点击修改群聊备注名' : '点击修改客户备注名'}">${icon('Pencil')}</button></div>`;
     chat = chat.replace('<div class="chat-person"><h2>' + esc(c.name) + '</h2>', () => '<div class="chat-person">' + nameRowHTML);
     // Beside a conversation, "online" reads as if the customer were online — which WhatsApp does not tell this
     // number. So the state of the employee's number is said here only when it is not connected.
     const state = a.state === 'online' ? '' : `<span class="state-text ${a.state==='reconnect'?'warn':''}" role="status"><span class="state-dot ${a.state==='reconnect'?'warning':'offline'}"></span>${openwaState(a)}</span>`;
     // The number, its state, and where the customer came from go into the line under the customer's name (plan
     // 090), so that no rows of their own stand above the messages.
-    const source = `<span class="separator"></span><span>${esc(c.source || '未知来源')}${c.campaign ? ' · ' + esc(c.campaign) : ''}</span>`;
-    const cGroups = typeof customerGroups === 'function' ? customerGroups(c) : [];
-    const firstGroup = cGroups[0] || null;
-    const groupBtn = firstGroup
-      ? `<button type="button" class="wa-head-group-btn has-group is-${esc(firstGroup.color || 'crimson')}" data-action="waAssignGroups" data-id="${esc(c.id)}" title="${esc('分组：' + cGroups.map(g => g.name).join('、') + '（点击调整）')}"><span class="wa-list-dot ${esc(firstGroup.color || 'crimson')}"></span><span>${esc(firstGroup.name)}</span>${cGroups.length > 1 ? `<small>+${cGroups.length - 1}</small>` : ''}${icon('ChevronDown')}</button>`
-      : `<button type="button" class="wa-head-group-btn" data-action="waAssignGroups" data-id="${esc(c.id)}" title="设置客户分组">${icon('Layers')}<span>分组</span>${icon('ChevronDown')}</button>`;
-    const allowedTagIds = new Set(myTags().map(t => t.id));
-    const cTags = (c.tags || []).filter(id => allowedTagIds.has(id)).map(id => tag(id)).filter(Boolean);
-    const tagBtn = `<button type="button" class="wa-head-tag-btn${cTags.length ? ' has-tags' : ''}" data-action="assignTags" data-id="${esc(c.id)}" title="${esc(cTags.length ? '标签：' + cTags.map(t => t.name).join('、') : '设置客户标签')}">${icon('Tag')}<span>标签</span>${cTags.length ? `<b>${cTags.length}</b>` : ''}${icon('ChevronDown')}</button>`;
-    const h = typeof lcHealth === 'function' ? lcHealth(c) : null;
-    const crmTone = h?.overdue ? 'is-hot' : (h?.recontact || h?.awaitingReply ? 'is-warn' : h?.planned ? 'is-ok' : '');
-    const mobCrmBtn = `<button type="button" class="icon-button mob-crm-toggle${mobCrmOpen ? ' is-open' : ''}${crmTone ? ' ' + crmTone : ''}" data-action="mobToggleCrm" aria-label="跟进与评级栏" aria-expanded="${mobCrmOpen ? 'true' : 'false'}">${icon('SlidersHorizontal')}${crmTone ? '<i class="mob-crm-dot" aria-hidden="true"></i>' : ''}</button>`;
-    chat = chat.replace('</span></div></div><div class="chat-heading-actions">', () => `</span><span class="separator"></span><span class="openwa-chat-number">${esc(a.number)}</span>${state}${source}</div></div><div class="chat-heading-actions">${groupBtn}${tagBtn}${mobCrmBtn}`);
+    const source = isGroup
+      ? '<span class="separator"></span><span>WhatsApp 群聊 · 收发与翻译</span>'
+      : `<span class="separator"></span><span>${esc(c.source || '未知来源')}${c.campaign ? ' · ' + esc(c.campaign) : ''}</span>`;
+    let headExtraActions = '';
+    let h = null;
+    if (!isGroup) {
+      const cGroups = typeof customerGroups === 'function' ? customerGroups(c) : [];
+      const firstGroup = cGroups[0] || null;
+      const groupBtn = firstGroup
+        ? `<button type="button" class="wa-head-group-btn has-group is-${esc(firstGroup.color || 'crimson')}" data-action="waAssignGroups" data-id="${esc(c.id)}" title="${esc('分组：' + cGroups.map(g => g.name).join('、') + '（点击调整）')}"><span class="wa-list-dot ${esc(firstGroup.color || 'crimson')}"></span><span>${esc(firstGroup.name)}</span>${cGroups.length > 1 ? `<small>+${cGroups.length - 1}</small>` : ''}${icon('ChevronDown')}</button>`
+        : `<button type="button" class="wa-head-group-btn" data-action="waAssignGroups" data-id="${esc(c.id)}" title="设置客户分组">${icon('Layers')}<span>分组</span>${icon('ChevronDown')}</button>`;
+      const allowedTagIds = new Set(myTags().map(t => t.id));
+      const cTags = (c.tags || []).filter(id => allowedTagIds.has(id)).map(id => tag(id)).filter(Boolean);
+      const tagBtn = `<button type="button" class="wa-head-tag-btn${cTags.length ? ' has-tags' : ''}" data-action="assignTags" data-id="${esc(c.id)}" title="${esc(cTags.length ? '标签：' + cTags.map(t => t.name).join('、') : '设置客户标签')}">${icon('Tag')}<span>标签</span>${cTags.length ? `<b>${cTags.length}</b>` : ''}${icon('ChevronDown')}</button>`;
+      h = typeof lcHealth === 'function' ? lcHealth(c) : null;
+      const crmTone = h?.overdue ? 'is-hot' : (h?.recontact || h?.awaitingReply ? 'is-warn' : h?.planned ? 'is-ok' : '');
+      const mobCrmBtn = `<button type="button" class="icon-button mob-crm-toggle${mobCrmOpen ? ' is-open' : ''}${crmTone ? ' ' + crmTone : ''}" data-action="mobToggleCrm" aria-label="跟进与评级栏" aria-expanded="${mobCrmOpen ? 'true' : 'false'}">${icon('SlidersHorizontal')}${crmTone ? '<i class="mob-crm-dot" aria-hidden="true"></i>' : ''}</button>`;
+      headExtraActions = groupBtn + tagBtn + mobCrmBtn;
+    } else {
+      // Remove 1:1 CRM header actions (安排跟进 & 客户资料) for group chats.
+      chat = chat.replace(`<button class="button small" data-action="followup" data-id="${c.id}">${icon('CalendarPlus')}安排跟进</button>`, '')
+        .replace(`<button class="icon-button mobile-profile" data-action="profile" data-id="${c.id}" aria-label="查看客户资料">${icon('ContactRound')}</button>`, '');
+    }
+    chat = chat.replace('</span></div></div><div class="chat-heading-actions">', () => `</span><span class="separator"></span><span class="openwa-chat-number">${esc(a.number)}</span>${state}${source}</div></div><div class="chat-heading-actions">${headExtraActions}`);
     if (a.state !== 'online') {
       chat = chat.replace(`${esc(a.name)} 待连接`, '发送已暂停')
         .replace('当前草稿会保留，连接后可继续处理。','草稿和聊天记录已保留。');
@@ -658,16 +713,17 @@
     }
     const connBanner = openwaConnBannerHTML(c);
     const pinBanner = openwaPinnedBannerHTML(c);
-    const blockBanner = openwaBlockedBannerHTML(c);
-    const mobUrgentRibbon = (h?.overdue || h?.recontact) && !mobCrmOpen
+    const blockBanner = isGroup ? '' : openwaBlockedBannerHTML(c);
+    const mobUrgentRibbon = !isGroup && (h?.overdue || h?.recontact) && !mobCrmOpen
       ? `<button type="button" class="mob-crm-alert ${h.overdue ? 'is-hot' : 'is-warn'}" data-action="mobToggleCrm"><span>${icon(h.overdue ? 'ClockAlert' : 'BellRing')}${h.overdue ? '待办已逾期 · 点击处理跟进' : '已结束跟进客户复联 · 点击处理'}</span>${icon('ChevronDown')}</button>`
       : '';
     const topBanners = mobUrgentRibbon + connBanner + pinBanner + blockBanner;
     if (topBanners) chat = chat.replace('<div class="messages"', () => topBanners + '<div class="messages"');
+    if (isGroup) chat = chat.replace('<section class="chat-pane', '<section class="chat-pane is-group-chat');
     // Append mobile '+' native action tray inside composer (hidden on desktop).
     const compEnd = chat.lastIndexOf('</div></section>');
     if (compEnd >= 0) chat = chat.slice(0, compEnd) + mobComposerTrayHTML(c) + chat.slice(compEnd);
-    if (mobCrmOpen) chat = chat.replace('<section class="chat-pane', '<section class="chat-pane is-mob-crm-open');
+    if (!isGroup && mobCrmOpen) chat = chat.replace('<section class="chat-pane', '<section class="chat-pane is-mob-crm-open');
     if (mobComposerTray) chat = chat.replace('data-action="openwaAttach"', 'data-action="openwaAttach" aria-expanded="true"');
     // While a file is on its way the send button waits.
     if (openwaFiles.get(c.id)?.sending) chat = chat.replace('data-action="send" aria-label="发送消息">', 'data-action="send" aria-label="发送消息" disabled>');
@@ -960,6 +1016,7 @@
     const replyCount = scopedChats.filter(lcAwaitingReply).length;
     const followCount = scopedChats.filter(lcNeedsFollowupNow).length;
     const unreadChats = scopedChats.filter(c => c.unread > 0).length;
+    const groupChatCount = scopedChats.filter(openwaIsGroup).length;
     const starCount = scopedChats.filter(c => c.star).length;
     const visibleList = hasChat ? filteredConversations() : [];
     const visibleUnread = visibleList.filter(c => c.unread > 0).length;
@@ -988,7 +1045,7 @@
     const MAX_INLINE_GROUPS = 4;
     const inlineGroups = sortedGroups.slice(0, MAX_INLINE_GROUPS);
     const hiddenGroups = Math.max(0, sortedGroups.length - inlineGroups.length);
-    const builtInChips = [['all', '全部', 0], ['unread', '未读', unreadChats], ['reply', '待我回复', replyCount], ['followup', '待跟进', followCount], ['star', '特别关注', starCount]].map(([id, label, count]) => `<button type="button" class="fid-wa-filter-chip${ui.conversationFilter === id ? ' active' : ''}" data-action="conversationFilter" data-id="${id}" aria-pressed="${ui.conversationFilter === id}">${label}${count ? `<b>${count}</b>` : ''}</button>`).join('');
+    const builtInChips = [['all', '全部', 0], ['unread', '未读', unreadChats], ['reply', '待我回复', replyCount], ['followup', '待跟进', followCount], ...(groupChatCount ? [['groups', '群聊', groupChatCount]] : []), ['star', '特别关注', starCount]].map(([id, label, count]) => `<button type="button" class="fid-wa-filter-chip${ui.conversationFilter === id ? ' active' : ''}" data-action="conversationFilter" data-id="${id}" aria-pressed="${ui.conversationFilter === id}">${label}${count ? `<b>${count}</b>` : ''}</button>`).join('');
     const tagMenuChip = activeTag
       ? `<button type="button" class="fid-wa-filter-chip is-tag-filter active" id="wa-tag-filter-btn" data-action="waTagMenuToggle" aria-haspopup="menu" aria-expanded="false" title="当前按标签筛选：${esc(activeTag.name)}（点击切换或清除）"><span class="wa-list-dot ${esc(activeTag.color || 'blue')}"></span><span class="wa-filter-name">${esc(activeTag.name)}</span>${tagCounts.get(activeTag.id) ? `<b>${tagCounts.get(activeTag.id)}</b>` : ''}${icon('ChevronDown')}</button>`
       : `<button type="button" class="fid-wa-filter-chip is-tag-filter" id="wa-tag-filter-btn" data-action="waTagMenuToggle" aria-haspopup="menu" aria-expanded="false" title="按标签筛选会话">${icon('Tag')}<span>标签</span>${icon('ChevronDown')}</button>`;
@@ -1474,7 +1531,7 @@
       id: m.wa,
       localId: m.id,
       side: m.side,
-      sender: m.side === 'out' ? '你' : (c.name || '客户'),
+      sender: m.side === 'out' ? '你' : (openwaIsGroup(c) ? (openwaSenderLabel(m) || c.name || '群成员') : (c.name || '客户')),
       body: openwaSnippet(c, m).slice(0, 240),
     });
     openwaShowFile(c);
@@ -1791,7 +1848,7 @@
     const items = (data.messages[c.id] || []).filter(m => m.starred && !m.revoked).slice().reverse();
     const rows = items.length ? items.map(m => `<div class="wa-starred-row" data-star-msg="${esc(m.id)}">
       <button type="button" class="wa-starred-main" data-wa-star-jump="${esc(m.id)}">
-        <div class="wa-starred-meta"><strong>${esc(m.side === 'out' ? '你' : c.name)}</strong><span>${esc(openwaDayLabel(m))} ${esc(openwaTimeLabel(m))}</span></div>
+        <div class="wa-starred-meta"><strong>${esc(m.side === 'out' ? '你' : (openwaIsGroup(c) ? (openwaSenderLabel(m) || c.name) : c.name))}</strong><span>${esc(openwaDayLabel(m))} ${esc(openwaTimeLabel(m))}</span></div>
         <div class="wa-starred-text">${esc(openwaSnippet(c, m))}</div>
       </button>
       <button type="button" class="icon-button wa-starred-rm" data-wa-star-rm="${esc(m.id)}" aria-label="取消星标" title="取消星标">${icon('Star')}</button>
@@ -1820,6 +1877,7 @@
   function openwaToggleBlock(customerId) {
     const c = customer(customerId) || selectedCustomer();
     if (!c) return toast('请先选择会话。');
+    if (openwaIsGroup(c)) return toast('群聊不支持拉黑联系人操作。');
     const digits = fidPhoneDigits(c.phone);
     const chatId = c.waChat || (digits.length >= 7 ? digits + '@c.us' : '');
     if (!chatId) return toast('这位客户没有可用的 WhatsApp 号码。');
@@ -2654,7 +2712,8 @@
       // On mobile chat header, tapping the customer name opens the 360° dossier (just like WhatsApp/WeChat);
       // inline renaming stays active inside the dossier and on desktop.
       if (openwaIsMobile() && editNameBtn.closest('.chat-heading')) {
-        openProfile(editNameBtn.dataset.waEditName);
+        const targetCust = customer(editNameBtn.dataset.waEditName);
+        if (!openwaIsGroup(targetCust)) openProfile(editNameBtn.dataset.waEditName);
         return;
       }
       const row = editNameBtn.closest('[data-chat-name-row]');
@@ -2663,7 +2722,7 @@
     }
     if (openwaIsMobile() && event.target.closest?.('.chat-heading .chat-person') && !event.target.closest('button, input')) {
       const c = selectedCustomer();
-      if (c) { openProfile(c.id); return; }
+      if (c && !openwaIsGroup(c)) { openProfile(c.id); return; }
     }
     const selExit = event.target.closest?.('[data-wa-sel-exit]');
     if (selExit) {
@@ -3207,29 +3266,35 @@
 
   // ---- the feed ----
   function openwaNewCustomer(a, e) {
-    const name = e.name || (e.phone ? '+' + e.phone : 'WhatsApp 客户'), nowIso = new Date().toISOString();
-    const c = { id: nextId('c'), name, initials: initial(name), color: 'blue', phone: e.phone ? '+' + e.phone : '', waChat: e.chat,
+    const isGroup = Boolean(e.isGroup) || /@g\.us$/.test(String(e.chat || ''));
+    const name = isGroup ? (e.name || 'WhatsApp 群聊') : (e.name || (e.phone ? '+' + e.phone : 'WhatsApp 客户'));
+    const nowIso = new Date().toISOString();
+    const c = { id: nextId('c'), name, initials: initial(name), color: isGroup ? 'jade' : 'blue', phone: isGroup ? '' : (e.phone ? '+' + e.phone : ''), waChat: e.chat,
+      ...(isGroup ? { isGroup: true, ...(e.name ? { waName: e.name } : {}) } : {}),
       country: a.country || '', city: '', timezone: '', language: '', owner: ui.persona, account: a.id, tags: [], engagement: 'open',
-      source: '未知来源', campaign: '', ad: '', unread: 0, star: false, last: '', preview: '', translation: '', followup: null, notes: '',
-      contactRefs: [{ account: a.id, owner: ui.persona }], createdAt: nowIso, updatedAt: nowIso, clientType: '新增线索-实时', reactivatedCount: 0 };
+      source: isGroup ? 'WhatsApp 群聊' : '未知来源', campaign: '', ad: '', unread: 0, star: false, last: '', preview: '', translation: '', followup: null, notes: '',
+      contactRefs: [{ account: a.id, owner: ui.persona }], createdAt: nowIso, updatedAt: nowIso, clientType: isGroup ? '群聊' : '新增线索-实时', reactivatedCount: 0 };
     // The engagement module notes the first message in the customer's history on the next render. Not for what
-    // was fetched while catching up: those conversations are not new.
-    if (!e.fromMe && !e.history) c.needsFirstReply = true;
+    // was fetched while catching up: those conversations are not new. Groups stay outside 1:1 CRM follow-ups.
+    if (!isGroup && !e.fromMe && !e.history) c.needsFirstReply = true;
     data.customers.unshift(c);
     data.messages[c.id] = [];
     return c;
   }
+  function openwaIsGroup(c) {
+    return Boolean(c && (c.isGroup || /@g\.us$/.test(String(c.waChat || ''))));
+  }
 
   function openwaChatFromMessageId(messageId) {
-    const m = /^(?:true|false)_([0-9]{5,20}@(?:c\.us|lid))_/.exec(String(messageId || ''));
+    const m = /^(?:true|false)_([0-9]{5,20}@(?:c\.us|lid)|[0-9]{5,24}(?:-[0-9]{6,15})?@g\.us)_/.exec(String(messageId || ''));
     return m ? m[1] : '';
   }
   // A customer without waChat, or holding only a phone-derived @c.us (e.g. from /api/wa/check-number), can still
-  // resolve to WhatsApp's real privacy @lid when messages flow.
-  const openwaUnresolvedChat = c => !c.waChat || /@c\.us$/.test(c.waChat);
+  // resolve to WhatsApp's real privacy @lid when messages flow. Group chats (@g.us) are already canonical.
+  const openwaUnresolvedChat = c => !openwaIsGroup(c) && (!c.waChat || /@c\.us$/.test(c.waChat));
   function openwaLearnChatFromSend(c, messageId) {
     const realChat = openwaChatFromMessageId(messageId);
-    if (!c || !realChat || c.waChat === realChat) return false;
+    if (!c || !realChat || c.waChat === realChat || openwaIsGroup(c) || /@g\.us$/.test(realChat)) return false;
     if (!c.waChat || (/@c\.us$/.test(c.waChat) && /@lid$/.test(realChat))) {
       const twin = data.customers.find(x => x !== c && x.account === c.account && x.waChat === realChat);
       if (twin) {
@@ -3373,6 +3438,7 @@
     };
     mergeGroups(c => (c.waChat ? (c.account || '') + ' wa:' + c.waChat : ''));
     mergeGroups(c => {
+      if (openwaIsGroup(c)) return '';
       const digits = fidPhoneDigits(c.phone);
       return digits.length >= 7 ? (c.account || '') + ' ' + digits : '';
     });
@@ -3456,30 +3522,48 @@
       return true;
     }
     if ((e.kind !== 'message' && e.kind !== 'chat') || !e.chat) return false;
+    const isGroup = Boolean(e.isGroup) || /@g\.us$/.test(String(e.chat || ''));
     let c = data.customers.find(c => c.account === a.id && c.waChat === e.chat)
-      || (e.phone ? data.customers.find(c => c.account === a.id && fidPhoneDigits(c.phone) === e.phone) : null);
+      || (!isGroup && e.phone ? data.customers.find(c => c.account === a.id && !openwaIsGroup(c) && fidPhoneDigits(c.phone) === e.phone) : null);
     // A message this page sent to a customer who was known by phone number (or @c.us from check-number) comes back
     // under the privacy chat id (@lid) WhatsApp uses for that person: the customer who holds that message is the one
     // of this chat. Also when the message's outcome was open (结果待确认; plan 075), as below.
     if (!c && e.kind === 'message' && e.fromMe) {
-      c = data.customers.find(x => x.account === a.id && openwaUnresolvedChat(x) && ((data.messages[x.id] || []).some(m => m.side === 'out' && (m.wa ? m.wa === e.id : ['sending', 'unknown'].includes(m.status) && m.text === e.text)) || (typeof aiSendingCandidateInfo === 'function' && aiSendingCandidateInfo(x.id)?.text?.trim() === String(e.text || '').trim())));
+      if (!isGroup) c = data.customers.find(x => x.account === a.id && openwaUnresolvedChat(x) && ((data.messages[x.id] || []).some(m => m.side === 'out' && (m.wa ? m.wa === e.id : ['sending', 'unknown'].includes(m.status) && m.text === e.text)) || (typeof aiSendingCandidateInfo === 'function' && aiSendingCandidateInfo(x.id)?.text?.trim() === String(e.text || '').trim())));
     }
     // The same for a file on its way to such a customer: no message of it exists yet, so the customer is the one
     // this number is sending a file to right now.
-    if (!c && e.kind === 'message' && e.fromMe && e.type !== 'text') {
+    if (!c && !isGroup && e.kind === 'message' && e.fromMe && e.type !== 'text') {
       const waiting = data.customers.filter(x => x.account === a.id && openwaUnresolvedChat(x) && openwaFiles.get(x.id)?.sending);
       if (waiting.length === 1) c = waiting[0];
     }
     // A customer who was known by phone number only (or @c.us) learns/upgrades to WhatsApp's real chat id here.
-    const named = Boolean(c && c.waChat !== e.chat && (!c.waChat || (/@c\.us$/.test(c.waChat) && /@lid$/.test(e.chat))));
+    const named = Boolean(c && !isGroup && c.waChat !== e.chat && (!c.waChat || (/@c\.us$/.test(c.waChat) && /@lid$/.test(e.chat))));
     if (named) c.waChat = e.chat;
-    if (c && !c.phone && e.phone) c.phone = '+' + e.phone;
+    if (c && isGroup) {
+      c.isGroup = true;
+      if (c.phone) c.phone = '';
+    } else if (c && !c.phone && e.phone) {
+      c.phone = '+' + e.phone;
+    }
     if (e.kind === 'chat') {
-      // A chat that is on the number, found while catching up: its customer, the number where WhatsApp tells it,
+      // A chat that is on the number, found while catching up: its customer/group, the number where WhatsApp tells it,
       // how many messages are unread there, and its WhatsApp pin state (preserving extra SCRM-only local pins).
-      const before = c ? `${c.phone}|${c.unread}|${Boolean(c.pinned)}|${Boolean(c.waPinned)}` : '';
+      const before = c ? `${c.name}|${c.phone}|${c.unread}|${Boolean(c.pinned)}|${Boolean(c.waPinned)}` : '';
       c ||= openwaNewCustomer(a, { ...e, history: true });
-      if (!c.phone && e.phone) c.phone = '+' + e.phone;
+      if (isGroup) {
+        c.isGroup = true;
+        c.phone = '';
+        if (e.name) {
+          c.waName = e.name;
+          if (!c.nameManual && c.name !== e.name) {
+            c.name = e.name;
+            c.initials = initial(e.name);
+          }
+        }
+      } else if (!c.phone && e.phone) {
+        c.phone = '+' + e.phone;
+      }
       const lastMsg = openwaLastRealMessage(data.messages[c.id]);
       const viewing = openwaIsOpenVisibleChat(c);
       c.unread = viewing || (e.unread === 0 && lastMsg?.side === 'out') ? 0 : Math.max(Number(c.unread) || 0, e.unread);
@@ -3490,7 +3574,7 @@
         delete c.pinned;
         delete c.waPinned;
       }
-      return named || before !== `${c.phone}|${c.unread}|${Boolean(c.pinned)}|${Boolean(c.waPinned)}`;
+      return named || before !== `${c.name}|${c.phone}|${c.unread}|${Boolean(c.pinned)}|${Boolean(c.waPinned)}`;
     }
     c ||= openwaNewCustomer(a, e);
     const list = data.messages[c.id] ??= conversationMessages(c);
@@ -3498,7 +3582,7 @@
     // receipt that came first found no message here and was left aside.
     const known = e.id && list.find(m => m.wa === e.id);
     if (known) {
-      if (e.adReferral && !known.adReferral) {
+      if (!isGroup && e.adReferral && !known.adReferral) {
         known.adReferral = e.adReferral;
         openwaApplyAdReferral(c, e.adReferral);
         if (known.side !== 'out' || !e.status) return true;
@@ -3518,15 +3602,15 @@
         Object.assign(mine, { wa: e.id, status: e.status || 'sent' });
         if (e.quoted && !mine.quoted) mine.quoted = e.quoted;
         if (e.forwarded) mine.forwarded = true;
-        if (e.adReferral) {
+        if (!isGroup && e.adReferral) {
           mine.adReferral = e.adReferral;
           openwaApplyAdReferral(c, e.adReferral);
         }
         return true;
       }
     }
-    const message = { id: nextId('m'), side: e.fromMe ? 'out' : 'in', text, time: openwaClock(e.at), at: e.at, wa: e.id, type: e.type, ...(e.media?.name ? { file: e.media.name } : {}), ...(e.adReferral ? { adReferral: e.adReferral } : {}), ...(e.quoted ? { quoted: e.quoted } : {}), ...(e.forwarded ? { forwarded: true } : {}), ...(e.fromMe ? { status: e.status || 'sent' } : {}) };
-    if (e.adReferral) openwaApplyAdReferral(c, e.adReferral);
+    const message = { id: nextId('m'), side: e.fromMe ? 'out' : 'in', text, time: openwaClock(e.at), at: e.at, wa: e.id, type: e.type, ...(e.media?.name ? { file: e.media.name } : {}), ...(!isGroup && e.adReferral ? { adReferral: e.adReferral } : {}), ...(e.quoted ? { quoted: e.quoted } : {}), ...(e.forwarded ? { forwarded: true } : {}), ...(isGroup && !e.fromMe && e.senderName ? { senderName: e.senderName } : {}), ...(isGroup && !e.fromMe && e.senderPhone ? { senderPhone: e.senderPhone } : {}), ...(isGroup && !e.fromMe && e.author ? { author: e.author } : {}), ...(e.fromMe ? { status: e.status || 'sent' } : {}) };
+    if (!isGroup && e.adReferral) openwaApplyAdReferral(c, e.adReferral);
     // A file this page is sending comes through the feed before the server has answered: it is the page's own
     // message, marked like everything the page sends.
     if (e.fromMe && openwaFiles.get(c.id)?.sending && aiLikelyInReadLanguage(message.text, aiSettings().readLanguage)) message.translatedTo = aiSettings().readLanguage;
@@ -3537,7 +3621,7 @@
     if (list.at(-1) === message) Object.assign(c, { preview: text, translation: '', last: message.time, lastAt: e.at });
     // What was fetched while catching up is not news: no unread count of its own, no signal, no translation.
     if (!e.fromMe && !e.history) {
-      const closed = lcIsClosed(c);
+      const closed = !isGroup && lcIsClosed(c);
       const visibleHere = openwaIsOpenVisibleChat(c);
       if (visibleHere) {
         if ((Number(c.unread) || 0) > 0) c.unread = 0;
@@ -3545,9 +3629,11 @@
         c.unread = (Number(c.unread) || 0) + 1;
       }
       if (!visibleHere || !document.hasFocus()) {
-        const body = openwaSnippet(c, message) || text || '发来了一条新消息';
+        const rawBody = openwaSnippet(c, message) || text || '发来了一条新消息';
+        const sender = isGroup ? (e.senderName || (e.senderPhone ? '+' + e.senderPhone : '')) : '';
+        const body = sender ? `${sender}: ${rawBody}` : rawBody;
         window.WA_NOTIFY?.notify({
-          title: closed ? `${c.name}（复联来信）` : (c.name || '新客户消息'),
+          title: isGroup ? (c.name || 'WhatsApp 群聊') : (closed ? `${c.name}（复联来信）` : (c.name || '新客户消息')),
           body,
           tag: 'wa-msg-' + c.id,
           onClick: () => openwaFocusCustomer(c.id),
@@ -4241,6 +4327,13 @@
     if (!c) return;
     const sid = esc(id);
     const starCount = (data.messages[c.id] || []).filter(m => m.starred && !m.revoked).length;
+    if (openwaIsGroup(c)) {
+      modal('群聊工具', `<div class="modal-body"><div class="mobile-tool-menu">
+        <button type="button" data-action="openwaShowStarred" data-id="${sid}">${icon('Star')}星标消息${starCount ? ` (${starCount})` : ''}</button>
+        <a href="/numbers" data-nav="numbers">${icon('Smartphone')}号码管理</a>
+      </div></div>`);
+      return;
+    }
     modal('会话工具', `<div class="modal-body"><div class="mobile-tool-menu">
       <button type="button" data-action="profile" data-id="${sid}">${icon('ContactRound')}客户 360° 档案</button>
       <button type="button" data-action="waAssignGroups" data-id="${sid}">${icon('Layers')}客户分组</button>

@@ -130,7 +130,7 @@
   // A closed customer who wrote back stays in "复联待处理" even after reading or clearing unread,
   // until the agent replies, reopens follow-up, or explicitly marks "无需回复".
   function lcIsRecontact(c) {
-    if (!lcIsClosed(c)) return false;
+    if (!c || openwaIsGroup(c) || !lcIsClosed(c)) return false;
     if (c.unread > 0) return true;
     const closedMs = c.closedAt ? Date.parse(c.closedAt) : NaN;
     if (!Number.isFinite(closedMs)) return false;
@@ -147,6 +147,7 @@
   // follow-up that was ended by hand (`closed`). Without either, `primary` is null and the page shows nothing
   // about follow-ups for the customer.
   function lcHealth(c) {
+    if (openwaIsGroup(c)) return { primary: null, nextTask: null, closed: false, planned: false, awaitingReply: false, recontact: false, overdue: false };
     const closed = lcIsClosed(c);
     const nextTask = lcNextTask(c.id);
     const planned = !closed && Boolean(nextTask);
@@ -578,7 +579,7 @@
   let lcSyncingRoute = false;
   openProfile = function(id, initialTab = '', { fromRoute = false } = {}) {
     const c = customer(id);
-    if (!c || !myCustomers().includes(c)) return;
+    if (!c || openwaIsGroup(c) || !myCustomers().includes(c)) return;
     ui.customer = id;
     if (initialTab) lcState.dossierTab = initialTab;
     else if (ui.profileTab === 'notes') { lcState.dossierTab = 'notes'; ui.profileTab = 'details'; }
@@ -636,7 +637,7 @@
   // customer are shown in the customer list and on the dashboard, not here.
   // ============================================================================
   renderFollowups = function() {
-    const inScope = c => Boolean(c) && lcHasFollowTags(c);
+    const inScope = c => Boolean(c) && !openwaIsGroup(c) && lcHasFollowTags(c);
     const allTasks = myTasks().filter(t => inScope(customer(t.customer)));
     const pending = allTasks.filter(t => !t.done);
     const overdue = pending.filter(t => beforeToday(t.due));
@@ -1001,7 +1002,7 @@
   const lcBaseRenderDashboard = renderDashboard;
   renderDashboard = function() {
     const html = lcBaseRenderDashboard();
-    const customers = myCustomers();
+    const customers = myCustomers().filter(c => !openwaIsGroup(c));
     const closedCount = customers.filter(lcIsClosed).length;
     const plannedCount = customers.filter(c => lcHealth(c).planned).length;
     const chip = (id, label, glyph, tone) => {
@@ -1033,6 +1034,7 @@
   // The row never wraps; the full list is in its tooltip. A customer without tags gets no pills.
   const LC_CARD_TAGS = 3;
   function lcConversationTags(c) {
+    if (openwaIsGroup(c)) return '';
     const visible = new Set(myTags().map(t => t.id));
     const list = (c.tags || []).filter(id => visible.has(id)).map(id => tag(id)).filter(Boolean);
     if (!list.length) return '';
@@ -1042,6 +1044,7 @@
   }
   const LC_CARD_GROUPS = 2;
   function lcConversationGroups(c) {
+    if (openwaIsGroup(c)) return '';
     const list = typeof customerGroups === 'function' ? customerGroups(c) : [];
     if (!list.length) return '';
     const more = list.length - LC_CARD_GROUPS;
@@ -1055,7 +1058,7 @@
   // Whether this customer's latest message came from the customer, has not been replied to, was not acknowledged,
   // and is not snoozed into a future follow-up scheduled after that inbound message.
   function lcAwaitingReply(c) {
-    if (!c || lcIsClosed(c)) return false;
+    if (!c || openwaIsGroup(c) || lcIsClosed(c)) return false;
     const list = data.messages[c.id];
     const ackAt = Number(c.ackAt) || 0;
     const next = lcNextTask(c.id);
@@ -1074,7 +1077,7 @@
   }
   // Whether this customer has an unfinished follow-up due today or overdue (covers outbound quote follow-ups too).
   function lcNeedsFollowupNow(c) {
-    if (!c || lcIsClosed(c)) return false;
+    if (!c || openwaIsGroup(c) || lcIsClosed(c)) return false;
     const next = lcNextTask(c.id);
     return Boolean(next && lcTaskIsDue(next.due));
   }
@@ -1102,7 +1105,7 @@
   }
   function lcWakeBannerHTML() {
     if (lcState.wakeDismissed) return '';
-    const customers = myCustomers();
+    const customers = myCustomers().filter(c => !openwaIsGroup(c));
     const dueNow = customers.filter(lcNeedsFollowupNow).length;
     const recontact = customers.filter(lcIsRecontact).length;
     if (!dueNow && !recontact) return '';
@@ -1119,15 +1122,17 @@
       const checked = selecting && fid.waChecked.has(c.id);
       const action = selecting ? 'waToggleSelect' : 'openConversation';
       const checkEl = selecting ? `<span class="wa-row-check${checked ? ' checked' : ''}" aria-hidden="true">${checked ? icon('Check') : ''}</span>` : '';
-      return `<button type="button" class="conversation ${selected}${selecting ? ' is-select-mode' : ''}${checked ? ' is-checked' : ''}" aria-label="${selecting ? (checked ? '取消选择' : '选择') : '打开'}${esc(c.name)}的会话${c.pinned ? '（已置顶）' : ''}" ${selecting ? `aria-pressed="${checked}"` : ''} data-action="${action}" data-id="${esc(c.id)}">
+      const isGroup = openwaIsGroup(c);
+      const previewText = isGroup && typeof openwaGroupPreview === 'function' ? openwaGroupPreview(c) : c.preview;
+      return `<button type="button" class="conversation ${selected}${selecting ? ' is-select-mode' : ''}${checked ? ' is-checked' : ''}${isGroup ? ' is-group-chat' : ''}" aria-label="${selecting ? (checked ? '取消选择' : '选择') : '打开'}${esc(c.name)}的${isGroup ? '群聊' : '会话'}${c.pinned ? '（已置顶）' : ''}" ${selecting ? `aria-pressed="${checked}"` : ''} data-action="${action}" data-id="${esc(c.id)}">
         ${checkEl}
         ${avatar(c)}
         <span class="conversation-main">
           <span class="conversation-line">
-            <span class="conversation-title-wrap"><strong class="conversation-name">${esc(c.name)}</strong>${lcTier(c) ? lcTierBadge(c) : ''}${c.star ? `<span class="conversation-star" title="特别关注">${icon('Star')}</span>` : ''}${lcConversationTags(c)}</span>
+            <span class="conversation-title-wrap"><strong class="conversation-name">${esc(c.name)}</strong>${isGroup ? '<span class="wa-group-badge">群聊</span>' : (lcTier(c) ? lcTierBadge(c) : '')}${c.star ? `<span class="conversation-star" title="特别关注">${icon('Star')}</span>` : ''}${lcConversationTags(c)}</span>
             <span class="conversation-time-wrap"><time>${esc(openwaLastLabel(c))}</time>${c.pinned ? `<span class="conversation-pin" title="已置顶">${icon('Pin')}</span>` : ''}</span>
           </span>
-          <span class="conversation-preview"><span>${esc(c.preview)}</span>${c.unread ? `<span class="unread">${c.unread}</span>` : ''}</span>
+          <span class="conversation-preview"><span>${esc(previewText)}</span>${c.unread ? `<span class="unread">${c.unread}</span>` : ''}</span>
           <span class="conversation-account">
             ${lcConversationGroups(c)}
             <span>${lcNumberDot(a)}${esc(ui.account === 'all' ? a?.name : aiLanguageLabel(c))}</span>
@@ -1164,6 +1169,11 @@
       } else {
         list = base;
       }
+    } else if (ui.conversationFilter === 'groups') {
+      const prev = ui.conversationFilter;
+      ui.conversationFilter = 'all';
+      list = lcFilteredConversations().filter(openwaIsGroup);
+      ui.conversationFilter = prev;
     } else if (ui.conversationFilter === 'reply' || ui.conversationFilter === 'followup') {
       const prev = ui.conversationFilter;
       ui.conversationFilter = 'all';
@@ -1185,12 +1195,13 @@
     menu.className = 'chat-menu' + (mobile ? ' is-sheet' : '');
     menu.setAttribute('role', 'menu');
     menu.setAttribute('aria-label', `${c.name}的会话`);
-    menu.innerHTML = (mobile ? `<span class="wa-sheet-handle" aria-hidden="true"></span><div class="chat-menu-head"><strong>${esc(c.name)}</strong><small>${esc(c.phone || '')}</small></div>` : '')
-      + `<button type="button" class="chat-menu-item" role="menuitem" data-group-chat="${esc(c.id)}">${icon('Layers')}设置分组</button>`
-      + `<button type="button" class="chat-menu-item" role="menuitem" data-tag-chat="${esc(c.id)}">${icon('Tag')}设置标签</button>`
+    const isGroup = openwaIsGroup(c);
+    menu.innerHTML = (mobile ? `<span class="wa-sheet-handle" aria-hidden="true"></span><div class="chat-menu-head"><strong>${esc(c.name)}</strong><small>${esc(isGroup ? 'WhatsApp 群聊' : (c.phone || ''))}</small></div>` : '')
+      + (isGroup ? '' : `<button type="button" class="chat-menu-item" role="menuitem" data-group-chat="${esc(c.id)}">${icon('Layers')}设置分组</button>`)
+      + (isGroup ? '' : `<button type="button" class="chat-menu-item" role="menuitem" data-tag-chat="${esc(c.id)}">${icon('Tag')}设置标签</button>`)
       + `<button type="button" class="chat-menu-item" role="menuitem" data-pin-chat="${esc(c.id)}">${icon(c.pinned ? 'PinOff' : 'Pin')}${c.pinned ? '取消置顶' : '置顶'}</button>`
-      + `<button type="button" class="chat-menu-item" role="menuitem" data-select-chat="${esc(c.id)}">${icon('CheckCircle2')}多选会话</button>`
-      + (lcAwaitingReply(c) || lcIsRecontact(c) ? `<button type="button" class="chat-menu-item" role="menuitem" data-ack-chat="${esc(c.id)}">${icon('Check')}标为无需回复</button>` : '')
+      + (isGroup ? '' : `<button type="button" class="chat-menu-item" role="menuitem" data-select-chat="${esc(c.id)}">${icon('CheckCircle2')}多选会话</button>`)
+      + (!isGroup && (lcAwaitingReply(c) || lcIsRecontact(c)) ? `<button type="button" class="chat-menu-item" role="menuitem" data-ack-chat="${esc(c.id)}">${icon('Check')}标为无需回复</button>` : '')
       + (mobile ? '<button type="button" class="msg-sheet-cancel" data-chat-menu-cancel="1">取消</button>' : '');
     if (mobile) {
       const bd = document.createElement('div');
@@ -1323,6 +1334,7 @@
   const lcPrevChatHTML = chatHTML;
   chatHTML = function(c) {
     let html = lcPrevChatHTML(c);
+    if (openwaIsGroup(c)) return html;
     const h = lcHealth(c);
     const cid = esc(c.id);
     const snoozeBar = h.nextTask
@@ -1355,18 +1367,19 @@
   };
 
   toolsRailHTML = function(c) {
-    const t = (label, action, glyph, needs = false, extra = '', cls = '') =>
-      `<button type="button" class="icon-button${cls ? ' ' + cls : ''}" data-action="${action}" ${fidActionID(c?.id || '')} ${extra} aria-label="${label}" title="${label}" ${needs && !c ? 'disabled' : ''}>${icon(glyph)}</button>`;
+    const isGroup = openwaIsGroup(c);
+    const t = (label, action, glyph, needs = false, extra = '', cls = '', noGroup = false) =>
+      `<button type="button" class="icon-button${cls ? ' ' + cls : ''}" data-action="${action}" ${fidActionID(c?.id || '')} ${extra} aria-label="${label}" title="${label}" ${(needs && !c) || (noGroup && isGroup) ? 'disabled' : ''}>${icon(glyph)}</button>`;
     const starCount = c ? (data.messages[c.id] || []).filter(m => m.starred && !m.revoked).length : 0;
     const starBtn = `<button type="button" class="icon-button${starCount ? ' has-dot' : ''}" data-action="openwaShowStarred" ${fidActionID(c?.id || '')} aria-label="星标消息" title="${starCount ? '星标消息（' + starCount + ' 条）' : '星标消息'}" ${!c ? 'disabled' : ''}>${icon('Star')}${starCount ? `<span class="tool-badge">${starCount > 99 ? '99+' : starCount}</span>` : ''}</button>`;
     return `<aside class="tool-rail" aria-label="会话工具">
       ${t('会话筛选', 'fidChatFilters', 'Filter')}
-      ${t('客户 360° 档案', 'profile', 'ContactRound', true)}
-      ${t('安排客户跟进', 'followup', 'CalendarPlus', true)}
-      ${t('客户标签', 'assignTags', 'Tags', true)}
-      ${t('客户沟通备注', 'profileNote', 'StickyNote', true)}
+      ${t('客户 360° 档案', 'profile', 'ContactRound', true, '', '', true)}
+      ${t('安排客户跟进', 'followup', 'CalendarPlus', true, '', '', true)}
+      ${t('客户标签', 'assignTags', 'Tags', true, '', '', true)}
+      ${t('客户沟通备注', 'profileNote', 'StickyNote', true, '', '', true)}
       ${starBtn}
-      ${t(c?.blocked ? '取消拉黑联系人' : '拉黑联系人', 'openwaToggleBlock', 'Ban', true, '', c?.blocked ? 'is-danger-active' : '')}
+      ${t(c?.blocked ? '取消拉黑联系人' : '拉黑联系人', 'openwaToggleBlock', 'Ban', true, '', c?.blocked ? 'is-danger-active' : '', true)}
       <span class="tool-separator"></span>
       ${t('刷新视图', 'refreshUI', 'RefreshCw')}
     </aside>`;
@@ -1376,8 +1389,9 @@
   // Dialogs: follow-up scheduling, closed-loop completion, ending follow-up, simulations
   // ============================================================================
   openFollowup = function(id = null) {
-    const list = myCustomers();
-    const c = id ? customer(id) : selectedCustomer();
+    const list = myCustomers().filter(x => !openwaIsGroup(x));
+    const raw = id ? customer(id) : selectedCustomer();
+    const c = raw && !openwaIsGroup(raw) ? raw : list[0];
     if (!list.length) return toast('请先新增客户。');
     const closed = lcIsClosed(c);
     fidForm(

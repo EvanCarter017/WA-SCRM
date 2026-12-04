@@ -418,7 +418,7 @@ test('the feed gives the deliveries in this project\'s own form, in order', asyn
   await send('message.received', { id: 'false_22334455667788@lid_B1', from: '22334455667788@lid', to: '15550009999@c.us', chatId: '22334455667788@lid', body: 'Hola', type: 'text', timestamp: 1795000100, fromMe: false, isGroup: false, kind: 'individual', isLidSender: true, senderPhone: '34600111222', contact: { pushName: 'Ana' } });
   await send('message.received', { id: 'false_15550001111@c.us_B2', from: '15550001111@c.us', to: '15550009999@c.us', chatId: '15550001111@c.us', body: '', type: 'voice', timestamp: 1795000101, fromMe: false, isGroup: false, kind: 'individual', contact: { name: 'Bo Saved', pushName: 'Bo' }, media: { mimetype: 'audio/ogg; codecs=opus', omitted: true, sizeBytes: 4321 } });
   await send('message.sent', { id: 'true_15550001111@c.us_B3', from: '15550009999@c.us', to: '15550001111@c.us', chatId: '15550001111@c.us', body: 'On my way', type: 'text', timestamp: 1795000102, fromMe: true, isGroup: false, kind: 'individual', contact: { pushName: 'Lin Shop' } });
-  await send('message.received', { id: 'false_1203630@g.us_B4', from: '1203630@g.us', to: '15550009999@c.us', chatId: '1203630@g.us', body: 'group talk', type: 'text', timestamp: 1795000103, fromMe: false, isGroup: true, kind: 'group', author: '15550001111@c.us' });
+  await send('message.received', { id: 'false_1203630@g.us_B4', from: '1203630@g.us', to: '15550009999@c.us', chatId: '1203630@g.us', body: 'group talk', type: 'text', timestamp: 1795000103, fromMe: false, isGroup: true, kind: 'group', author: '15550001111@c.us', contact: { pushName: 'Leo' } });
   await send('message.ack', { id: 'true_15550001111@c.us_B3', messageId: 'true_15550001111@c.us_B3', status: 'read', ack: 3, chatId: '15550001111@c.us' });
   await send('message.ack', { id: 'x', messageId: 'x', status: 'pending', ack: 0 });
   await send('message.revoked', { id: 'false_15550001111@c.us_B9', revokedId: 'false_15550001111@c.us_B2', chatId: '15550001111@c.us', from: '15550001111@c.us', to: '15550009999@c.us', type: 'revoked', body: '', timestamp: 1795000104 });
@@ -437,6 +437,7 @@ test('the feed gives the deliveries in this project\'s own form, in order', asyn
     { seq: start + 1, account: 'a1', kind: 'message', id: 'false_22334455667788@lid_B1', chat: '22334455667788@lid', fromMe: false, type: 'text', text: 'Hola', at: at(1795000100), name: 'Ana', phone: '34600111222', media: null },
     { seq: start + 2, account: 'a1', kind: 'message', id: 'false_15550001111@c.us_B2', chat: '15550001111@c.us', fromMe: false, type: 'voice', text: '', at: at(1795000101), name: 'Bo Saved', phone: '15550001111', media: { mime: 'audio/ogg; codecs=opus', name: '', size: 4321 } },
     { seq: start + 3, account: 'a1', kind: 'message', id: 'true_15550001111@c.us_B3', chat: '15550001111@c.us', fromMe: true, type: 'text', text: 'On my way', at: at(1795000102), name: '', phone: '15550001111', media: null },
+    { seq: start + 4, account: 'a1', kind: 'message', id: 'false_1203630@g.us_B4', chat: '1203630@g.us', fromMe: false, type: 'text', text: 'group talk', at: at(1795000103), name: '', phone: '', media: null, isGroup: true, senderName: 'Leo', senderPhone: '15550001111', author: '15550001111@c.us' },
     { seq: start + 5, account: 'a1', kind: 'receipt', id: 'true_15550001111@c.us_B3', status: 'read' },
     { seq: start + 7, account: 'a1', kind: 'revoked', id: 'false_15550001111@c.us_B2', chat: '15550001111@c.us' },
     { seq: start + 8, account: 'a1', kind: 'edited', id: 'false_22334455667788@lid_B1', chat: '22334455667788@lid', text: 'Hola!' },
@@ -444,7 +445,7 @@ test('the feed gives the deliveries in this project\'s own form, in order', asyn
     { seq: start + 10, account: 'a1', kind: 'state', state: 'online', phone: '15550009999', name: 'Lin Shop' },
     { seq: start + 11, account: 'a1', kind: 'state', state: 'offline', reason: 'LOGOUT' },
     { seq: start + 12, account: 'a1', kind: 'restriction', active: true, code: 'TEMP_BAN' },
-  ] }, 'group, status and unknown-receipt deliveries and an edit without text are left out, and the position still moves past them');
+  ] }, 'group messages carry sender metadata without polluting phone; status, unknown receipts and text-less edits are left out');
   assert.deepEqual((await feed('client-feed-1', start + 14)).json, { events: [], last: start + 14 });
   assert.deepEqual((await feed('client-feed-1', start + 13)).json, { events: [], last: start + 14 });
   assert.deepEqual((await feed('client-feed-1', start + 10)).json.events.map(e => e.seq), [start + 11, start + 12]);
@@ -542,10 +543,13 @@ test('sending: one message per request, however often the request is repeated', 
   assert.equal(gw.sends.length, 1, 'the repeated request does not reach OpenWA');
   assert.deepEqual([(await post('/api/wa/send', { ...request, text: 'other' })).status, (await post('/api/wa/send', { ...request, text: 'other' })).json], [409, { error: 'request-conflict' }]);
   assert.deepEqual((await post('/api/wa/send', { ...request, to: '22334455667788@lid', requestId: 'req-00000002' })).status, 200, 'a privacy id is a valid chat');
-  for (const [change, status] of [[{ to: '1203630@g.us' }, 400], [{ to: 'status@broadcast' }, 400], [{ to: '15550001111' }, 400], [{ text: '   ' }, 400], [{ text: 7 }, 400], [{ requestId: 'short' }, 400], [{ text: 'x'.repeat(4097) }, 413], [{ account: 'zz' }, 404]]) {
+  assert.deepEqual((await post('/api/wa/send', { ...request, to: '1203630@g.us', requestId: 'req-00000003' })).status, 200, 'a WhatsApp group is a valid chat');
+  assert.deepEqual((await post('/api/wa/send', { ...request, to: '15550001111-1600000000@g.us', requestId: 'req-00000004' })).status, 200, 'a legacy hyphenated group id is a valid chat');
+  assert.equal((await post('/api/wa/contact/block', { account: 'a1', chat: '1203630@g.us', block: true })).status, 400, 'groups cannot be blocked like 1:1 contacts');
+  for (const [change, status] of [[{ to: 'status@broadcast' }, 400], [{ to: '120363@newsletter' }, 400], [{ to: '15550001111' }, 400], [{ text: '   ' }, 400], [{ text: 7 }, 400], [{ requestId: 'short' }, 400], [{ text: 'x'.repeat(4097) }, 413], [{ account: 'zz' }, 404]]) {
     assert.equal((await post('/api/wa/send', { ...request, requestId: 'req-invalid-1', ...change })).status, status, JSON.stringify(change).slice(0, 40));
   }
-  assert.equal(gw.sends.length, 2);
+  assert.equal(gw.sends.length, 4);
 });
 
 test('sending while the number is not connected, and answers that leave the outcome open', async () => {
@@ -588,25 +592,30 @@ test('when a number comes online, its chats with one person and their latest mes
   ]);
   gw.history.set(ana, [message(ana, 1, { isLidSender: true, contact: { name: 'Ana Saved', pushName: 'Ana' } }), message(ana, 2, { fromMe: true }), message(ana, 3, { type: 'unknown', body: 'x'.repeat(9000) }), message(ana, 4, { type: 'call', body: '', call: { video: false, missed: true } })]);
   gw.history.set(bo, [message(bo, 1, { body: 'y'.repeat(5000), type: 'image', media: { mimetype: 'image/jpeg', data: 'QUJD', sizeBytes: 3 } })]);
-  gw.history.set('1203630299@g.us', [message('1203630299@g.us', 1, { isGroup: true, kind: 'group' })]);
+  const grp = '1203630299@g.us';
+  gw.history.set(grp, [message(grp, 1, { isGroup: true, kind: 'group', author: '15550007777@c.us', contact: { pushName: 'Bo' } })]);
+  // Simulate pre-upgrade state: this group message had already arrived via webhook and was recorded in seen_message.
+  link.store.markMessage('a6', `false_${grp}_H1`);
   gw.contacts.set(ana, { id: '34600111222@c.us', name: 'Ana Saved', pushName: 'Ana', number: '34600111222', isMyContact: true, isBlocked: false });
   const start = link.store.lastEvent();
   gw.calls.length = 0;
   assert.deepEqual((await deliver(session.id, 'session.authenticated', { sessionId: session.id, phone: '15550006666', pushName: 'Shop Six' })).json, { ok: true, stored: true });
-  for (let i = 0; i < 100 && link.store.lastEvent() < start + 7; i++) await new Promise(resolve => setTimeout(resolve, 20));
+  for (let i = 0; i < 100 && link.store.lastEvent() < start + 9; i++) await new Promise(resolve => setTimeout(resolve, 20));
   await post('/api/wa/claim', { client: 'client-sync-01' });
   const read = (await feed('client-sync-01', start)).json;
-  assert.deepEqual(read.events.map(e => e.kind + ':' + (e.history ? 'history' : e.kind === 'chat' ? e.chat : 'live')), ['state:live', 'chat:' + ana, 'message:history', 'message:history', 'message:history', 'chat:' + bo, 'message:history']);
+  assert.deepEqual(read.events.map(e => e.kind + ':' + (e.history ? 'history' : e.kind === 'chat' ? e.chat : 'live')), ['state:live', 'chat:' + ana, 'message:history', 'message:history', 'message:history', 'chat:' + bo, 'message:history', 'chat:' + grp, 'message:history']);
   assert.deepEqual(read.events[1], { seq: start + 2, account: 'a6', kind: 'chat', chat: ana, name: 'Ana Saved', phone: '34600111222', unread: 2, at: (t + 4) * 1000 }, 'the phone number behind a privacy id comes from the contact');
   assert.deepEqual(read.events[5], { seq: start + 6, account: 'a6', kind: 'chat', chat: bo, name: 'Bo', phone: '15550007777', unread: 0, at: (t + 1) * 1000 });
+  assert.deepEqual(read.events[7], { seq: start + 8, account: 'a6', kind: 'chat', chat: grp, name: 'A group', phone: '', unread: 5, at: (t + 9) * 1000, isGroup: true }, 'group chat syncs with subject name, isGroup: true, and empty phone');
+  assert.deepEqual(read.events[8], { seq: start + 9, account: 'a6', kind: 'message', id: `false_${grp}_H1`, chat: grp, fromMe: false, type: 'text', text: 'history 1', at: (t + 1) * 1000, name: '', phone: '', media: null, isGroup: true, senderName: 'Bo', senderPhone: '15550007777', author: '15550007777@c.us', history: true }, 'first-time group import backfills messages even if an earlier pre-upgrade webhook marked seen_message');
   assert.deepEqual(read.events.slice(2, 5).map(e => [e.id, e.fromMe, e.type, e.text, e.at, e.name, e.history]), [
     [`false_${ana}_H1`, false, 'text', 'history 1', (t + 1) * 1000, 'Ana Saved', true],
     [`true_${ana}_H2`, true, 'text', 'history 2', (t + 2) * 1000, '', true],
     [`false_${ana}_H4`, false, 'call', '', (t + 4) * 1000, '', true],
   ], 'oldest first; what WhatsApp shows as a notice of its own is left out');
   assert.deepEqual([read.events[6].text.length, read.events[6].media], [4096, { mime: 'image/jpeg', name: '', size: 3 }], 'a long text is cut and the bytes of a picture are not kept');
-  assert.deepEqual(gw.calls, [`GET /api/sessions/${session.id}/chats?limit=1000`, `GET /api/sessions/${session.id}/messages/${encodeURIComponent(ana)}/history?limit=50`, `GET /api/sessions/${session.id}/contacts/${encodeURIComponent(ana)}`, `GET /api/sessions/${session.id}/messages/${encodeURIComponent(bo)}/history?limit=50`], 'only chats with one person are read: not the group, the channel or the chat of WhatsApp itself');
-  assert(logged.some(line => line === 'wa sync ok account=a6 chats=2 messages=4'));
+  assert.deepEqual(gw.calls, [`GET /api/sessions/${session.id}/chats?limit=1000`, `GET /api/sessions/${session.id}/messages/${encodeURIComponent(ana)}/history?limit=50`, `GET /api/sessions/${session.id}/contacts/${encodeURIComponent(ana)}`, `GET /api/sessions/${session.id}/messages/${encodeURIComponent(bo)}/history?limit=50`, `GET /api/sessions/${session.id}/messages/${encodeURIComponent(grp)}/history?limit=50`], 'direct chats and groups are read without fetching contacts for groups; channels and WhatsApp system chat stay excluded');
+  assert(logged.some(line => line === 'wa sync ok account=a6 chats=3 messages=5'));
 });
 
 test('catching up again fetches only what is new; what the hook delivered is not fetched; a number that is not connected is left alone', async () => {
@@ -720,7 +729,7 @@ test('the media of a message: the stored copy, or the chat read again for a fetc
   const outsider = await member('ines', 'agent', 'elsewhere'), reader = await member('rita', 'supervisor', null);
   assert.equal((await call('/api/wa/media?' + q(chat, `false_${chat}_M1`), { cookie: outsider })).status, 403);
   assert.equal((await media(q(chat, `false_${chat}_M1`), reader)).status, 200, 'a supervisor may look at media');
-  for (const bad of ['account=a7&chat=120363000000000000%40g.us&id=x_1', `account=a%2F7&chat=${chat}&id=false_1`, `account=a7&chat=${chat}`, `account=a7&chat=${chat}&id=..%2F..%2Fetc%2Fpasswd`]) {
+  for (const bad of ['account=a7&chat=status%40broadcast&id=x_1', `account=a%2F7&chat=${chat}&id=false_1`, `account=a7&chat=${chat}`, `account=a7&chat=${chat}&id=..%2F..%2Fetc%2Fpasswd`]) {
     assert.deepEqual((await call('/api/wa/media?' + bad, { cookie: lin })).json, { error: 'invalid-request' }, bad);
   }
   assert.deepEqual((await call(`/api/wa/media?account=a9&chat=${chat}&id=false_${chat}_M9`, { cookie: lin })).json, { error: 'unknown-account' });
@@ -796,7 +805,7 @@ test('the words of a voice note: the speech service is asked once and the text k
     assert.deepEqual((await post('/api/wa/transcribe', { account: 'a8', chat, id: `false_${chat}_S5` }, '')).json, { error: 'not-signed-in' });
     assert.deepEqual((await ask(5, await member('rhea', 'supervisor', null))).json, { error: 'read-only' });
     assert.equal((await ask(5, await member('iris', 'agent', 'elsewhere'))).status, 403);
-    for (const bad of [{ account: 'a8', chat: '1203630299@g.us', id: 'x_1' }, { account: 'a8', chat }, { chat, id: `false_${chat}_S5` }, []]) assert.deepEqual((await post('/api/wa/transcribe', bad)).json, { error: 'invalid-request' }, JSON.stringify(bad));
+    for (const bad of [{ account: 'a8', chat: 'status@broadcast', id: 'x_1' }, { account: 'a8', chat }, { chat, id: `false_${chat}_S5` }, []]) assert.deepEqual((await post('/api/wa/transcribe', bad)).json, { error: 'invalid-request' }, JSON.stringify(bad));
     assert.equal((await call('/api/wa/transcribe', { cookie: lin })).status, 405);
     assert.equal(speech.calls.length, 5);
     // the log names the number and sizes, never the words
@@ -899,7 +908,7 @@ test('sending a file: its details come first in the request, then the file; it g
     ['details of another kind than text', pdf, { requestId: 'file-0000017', to: 15550001111 }, {}, 400, 'invalid-request'],
     ['a file over the limit', Buffer.alloc(16 * 1024 * 1024 + 1, 1), { requestId: 'file-0000021', name: 'big.bin' }, {}, 413, 'too-long'],
     ['a caption over the limit', pdf, { requestId: 'file-0000022', name: 'a.pdf', caption: 'x'.repeat(1025) }, {}, 400, 'invalid-request'],
-    ['a group', pdf, { requestId: 'file-0000023', name: 'a.pdf', to: '1203630@g.us' }, {}, 400, 'invalid-request'],
+    ['a broadcast list', pdf, { requestId: 'file-0000023', name: 'a.pdf', to: 'status@broadcast' }, {}, 400, 'invalid-request'],
     ['a request id that is too short', pdf, { requestId: 'short', name: 'a.pdf' }, {}, 400, 'invalid-request'],
     ['a body announced as a form', pdf, { requestId: 'file-0000024', name: 'a.pdf' }, { content: 'text/plain' }, 400, 'invalid-request'],
     ['a body announced as a picture', jpeg, { requestId: 'file-0000025', name: 'a.jpg' }, { content: 'image/jpeg' }, 400, 'invalid-request'],
@@ -995,7 +1004,7 @@ test('the picture of a customer: looked up through OpenWA, fetched once and kept
   // who may ask, and for what
   const nina = await member('nina', 'supervisor', null), omar = await member('omar', 'agent', 'elsewhere');
   assert.deepEqual([(await avatar(q(other), '')).status, (await avatar(q(other), omar)).status, (await avatar(q(other), nina)).status], [401, 403, 200]);
-  for (const bad of ['account=a1&chat=120363000000000000%40g.us', 'account=a%2F1&chat=' + encodeURIComponent(chat), 'account=a1', 'account=a1&chat=..%2F..%2Fetc%2Fpasswd']) {
+  for (const bad of ['account=a1&chat=status%40broadcast', 'account=a%2F1&chat=' + encodeURIComponent(chat), 'account=a1', 'account=a1&chat=..%2F..%2Fetc%2Fpasswd']) {
     assert.deepEqual((await call('/api/wa/avatar?' + bad, { cookie: lin })).json, { error: 'invalid-request' }, bad);
   }
   assert.deepEqual((await call('/api/wa/avatar?' + q(chat, 'zz'), { cookie: lin })).json, { error: 'unknown-account' });
@@ -1087,7 +1096,7 @@ test('P3-fix & reactions: POST /api/wa/react, incoming message.reaction webhook,
     { sessionId: session.id, body: { chatId: chat, messageId: msgId, emoji: '👍' } },
     { sessionId: session.id, body: { chatId: chat, messageId: msgId, emoji: '' } },
   ]);
-  assert.equal((await post('/api/wa/react', { account: 'a1', chat: '120363@g.us', id: msgId, emoji: '👍' })).status, 400);
+  assert.equal((await post('/api/wa/react', { account: 'a1', chat: 'status@broadcast', id: msgId, emoji: '👍' })).status, 400);
   const evilReact = await call('/api/wa/react', { method: 'POST', cookie: lin, headers: { Origin: 'https://evil.example' }, body: { account: 'a1', chat, id: msgId, emoji: '👍' } });
   assert.equal(evilReact.status, 403);
 
@@ -1127,7 +1136,7 @@ test('bidirectional chat pinning: POST /api/wa/pin (with 3-pin cap fallback), ph
   gw.pinLimit = false;
   const pUn = await post('/api/wa/pin', { account: 'a1', chat, pin: false });
   assert.deepEqual([pUn.status, pUn.json], [200, { ok: true, pin: false, synced: true }]);
-  assert.equal((await post('/api/wa/pin', { account: 'a1', chat: '120363@g.us', pin: true })).status, 400);
+  assert.equal((await post('/api/wa/pin', { account: 'a1', chat: 'status@broadcast', pin: true })).status, 400);
   assert.equal((await post('/api/wa/pin', { account: 'a1', chat, pin: 'yes' })).status, 400);
   assert.deepEqual(gw.pins.map(x => x.body), [
     { chatId: chat, pin: true },

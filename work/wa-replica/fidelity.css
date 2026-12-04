@@ -2970,3 +2970,41 @@ svg.tech-viz-ring { width:72px; height:72px; min-width:72px; min-height:72px; fl
   .fidelity .wa-tz-zone { display:none; }
   .mob-nav-item { font-size:10px; }
 }
+
+/* WhatsApp group chat badges and member sender labels (agent inbox + supervisor inspection) */
+.wa-group-badge {
+  display:inline-flex;
+  align-items:center;
+  flex-shrink:0;
+  height:18px;
+  padding:0 6px;
+  border-radius:999px;
+  background:#e6f6f0;
+  color:#0a7c5c;
+  border:1px solid rgba(10,124,92,.2);
+  font-size:10.5px;
+  font-weight:650;
+  line-height:1;
+  vertical-align:middle;
+}
+.chat-name-row .wa-group-badge { height:20px; padding:0 7px; font-size:11px; }
+.wa-msg-sender {
+  display:flex;
+  align-items:baseline;
+  gap:6px;
+  margin-bottom:3px;
+  font-size:12px;
+  font-weight:650;
+  line-height:1.25;
+  max-width:100%;
+  overflow:hidden;
+  text-overflow:ellipsis;
+  white-space:nowrap;
+}
+.wa-msg-sender small { font-size:10.5px; font-weight:500; color:#667781; }
+.wa-msg-sender.is-c0 { color:#0b8457; }
+.wa-msg-sender.is-c1 { color:#1d6fd6; }
+.wa-msg-sender.is-c2 { color:#9c36b5; }
+.wa-msg-sender.is-c3 { color:#c95b12; }
+.wa-msg-sender.is-c4 { color:#0f766e; }
+.wa-msg-sender.is-c5 { color:#b4235a; }

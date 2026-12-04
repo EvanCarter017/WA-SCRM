@@ -456,17 +456,12 @@ function create({ dir, siteId = 'default', now, workspaces = null }) {
             openTasksByCustomer.set(task.customer, list);
           }
         }
+        const isGroupRecord = c => Boolean(c && (c.isGroup || /@g\.us$/.test(String(c.waChat || ''))));
         for (const list of openTasksByCustomer.values()) list.sort((a, b) => sortMs(a.due) - sortMs(b.due));
-        result.totalCustomers = customers.length;
+        result.totalCustomers = 0;
         for (const c of customers) {
           if (!c || typeof c !== 'object') continue;
-          if (c.customerStatus === 'converted') result.convertedCount += 1;
-          else if (c.customerStatus === 'abandoned') result.abandonedCount += 1;
-          if (c.migratedFrom) result.migratedCount += 1;
-          if (c.createdAt) {
-            const cMs = Date.parse(c.createdAt);
-            if (Number.isFinite(cMs) && lcLocalDateStr(cMs, tzOffset) === todayLocal) result.todayNewCustomers += 1;
-          }
+          const isGroup = isGroupRecord(c);
           if (Number.isFinite(c.lastAt) && c.lastAt > result.lastActiveAt) result.lastActiveAt = c.lastAt;
           const mlist = messages.get(c.id) || [];
           for (const m of mlist) {
@@ -476,6 +471,15 @@ function create({ dir, siteId = 'default', now, workspaces = null }) {
               if (m.side === 'out') result.todayOutMessages += 1;
               else if (m.side === 'in') result.todayInMessages += 1;
             }
+          }
+          if (isGroup) continue;
+          result.totalCustomers += 1;
+          if (c.customerStatus === 'converted') result.convertedCount += 1;
+          else if (c.customerStatus === 'abandoned') result.abandonedCount += 1;
+          if (c.migratedFrom) result.migratedCount += 1;
+          if (c.createdAt) {
+            const cMs = Date.parse(c.createdAt);
+            if (Number.isFinite(cMs) && lcLocalDateStr(cMs, tzOffset) === todayLocal) result.todayNewCustomers += 1;
           }
           if (c.engagement === 'closed') continue;
           const last = lastRealMessage(mlist);
@@ -619,7 +623,7 @@ function create({ dir, siteId = 'default', now, workspaces = null }) {
         for (const list of openTasksByCustomer.values()) list.sort((a, b) => sortMs(a.due) - sortMs(b.due));
 
         for (const c of customers) {
-          if (!c || typeof c !== 'object' || !c.id) continue;
+          if (!c || typeof c !== 'object' || !c.id || c.isGroup || /@g\.us$/.test(String(c.waChat || ''))) continue;
           const mlist = messages.get(c.id) || [];
           const last = lastRealMessage(mlist);
           const lastAt = Number(last?.at || c.lastAt || 0);

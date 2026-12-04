@@ -68,7 +68,7 @@
     const rows = customers.slice(0,3).map(c=>`<li>
       <button class="dash-unread-row" type="button" data-action="openConversation" ${fidActionID(c.id)} aria-label="打开${esc(c.name)}的会话，${c.unread}条未读">
         ${avatar(c,'small')}
-        <span class="dash-row-copy"><strong>${esc(c.name)}</strong><small>${esc(c.preview||'有未读消息')}</small></span>
+        <span class="dash-row-copy"><strong>${esc(c.name)}${openwaIsGroup(c)?' <span class="wa-group-badge">群聊</span>':''}</strong><small>${esc((openwaIsGroup(c)&&typeof openwaGroupPreview==='function'?openwaGroupPreview(c):c.preview)||'有未读消息')}</small></span>
         <span class="dash-unread-meta"><span>${esc(openwaLastLabel(c) || '')}</span><b class="dash-unread-count">${dashboardNumberFormat.format(c.unread)}</b></span>
       </button>
     </li>`).join('');
@@ -98,9 +98,9 @@
   }
 
   function renderDashboard() {
-    const customers = myCustomers(), accounts = myAccounts(), now = new Date();
+    const allChats = myCustomers(), customers = allChats.filter(c => !openwaIsGroup(c)), accounts = myAccounts(), now = new Date();
     const customerIndex = new Map(customers.map(c=>[c.id,c]));
-    const unread = customers.filter(c=>c.unread>0);
+    const unread = allChats.filter(c=>c.unread>0);
     const tasks = pendingTasks().filter(t=>customerIndex.has(t.customer)).map(task=>({
       task, customer:customerIndex.get(task.customer),
       period:beforeToday(task.due)?'overdue':sameDay(task.due,now)?'today':'later',

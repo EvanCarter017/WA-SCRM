@@ -104,8 +104,16 @@ const SENT = Symbol('answered');
 const ACCOUNT = /^[A-Za-z0-9]{1,24}$/;
 const MESSAGE = /^[A-Za-z0-9_@.:-]{3,160}$/;
 const CLIENT = /^[A-Za-z0-9_-]{8,64}$/;
-// A chat with one person: a phone number, or the privacy id WhatsApp shows instead of it.
-const CHAT = /^[0-9]{5,20}@(c\.us|lid)$/;
+// Direct chats (@c.us / @lid) and WhatsApp groups (@g.us); status broadcasts and channels remain excluded.
+const DIRECT_CHAT = /^[0-9]{5,20}@(c\.us|lid)$/;
+const GROUP_CHAT = /^[0-9]{5,24}(?:-[0-9]{6,15})?@g\.us$/;
+const CHAT = /^(?:[0-9]{5,20}@(?:c\.us|lid)|[0-9]{5,24}(?:-[0-9]{6,15})?@g\.us)$/;
+const isGroupChatId = id => GROUP_CHAT.test(String(id || ''));
+const isAllowedChatKind = (id, kind, isGroupFlag) => {
+  if (!CHAT.test(id)) return false;
+  const group = Boolean(isGroupFlag) || kind === 'group' || isGroupChatId(id);
+  return (kind || (group ? 'group' : 'individual')) === (group ? 'group' : 'individual');
+};
 // What OpenWA is asked to deliver. Group, call, presence and QR events are not used.
 const EVENTS = ['message.received', 'message.sent', 'message.ack', 'message.revoked', 'message.edited', 'message.reaction', 'session.status', 'session.authenticated', 'session.disconnected', 'session.restriction'];
 // OpenWA's session states in this project's words.
@@ -267,23 +275,36 @@ function normalizeAdReferral(raw) {
 function present({ seq, account, name, at, body }) {
   const d = JSON.parse(body);
   const event = { seq, account };
-  if (name === 'sync.chat') return { ...event, kind: 'chat', chat: String(d.chatId || ''), name: String(d.name || ''), phone: digits(d.phone), unread: Number(d.unread) || 0, at: Number(d.timestamp) > 0 ? Number(d.timestamp) * 1000 : Date.parse(at), ...(typeof d.pinned === 'boolean' ? { pinned: d.pinned } : {}) };
+  if (name === 'sync.chat') {
+    const chat = String(d.chatId || '');
+    const isGroup = Boolean(d.isGroup) || isGroupChatId(chat);
+    return { ...event, kind: 'chat', chat, name: String(d.name || ''), phone: isGroup ? '' : digits(d.phone), unread: Number(d.unread) || 0, at: Number(d.timestamp) > 0 ? Number(d.timestamp) * 1000 : Date.parse(at), ...(isGroup ? { isGroup: true } : {}), ...(typeof d.pinned === 'boolean' ? { pinned: d.pinned } : {}) };
+  }
   if (name === 'message.received' || name === 'message.sent' || name === 'sync.message') {
-    // Only chats with one person; groups, channels, status posts and broadcast lists are left out.
-    if ((d.kind || 'individual') !== 'individual' || d.isGroup || d.isStatusBroadcast) return null;
+    // Direct chats and WhatsApp groups are delivered; channels, status posts and broadcast lists are left out.
     const fromMe = Boolean(d.fromMe);
     const chat = String(d.chatId || (fromMe ? d.to : d.from) || '');
-    const number = /^([0-9]{5,20})@c\.us$/.exec(chat);
-    const adReferral = normalizeAdReferral(d.adReferral || d.referral || d.ctwaContext);
+    const isGroup = Boolean(d.isGroup) || d.kind === 'group' || isGroupChatId(chat);
+    if (d.isStatusBroadcast || chat === 'status@broadcast' || !CHAT.test(chat) || !['individual', 'group'].includes(d.kind || (isGroup ? 'group' : 'individual'))) return null;
+    const number = !isGroup ? /^([0-9]{5,20})@c\.us$/.exec(chat) : null;
+    const adReferral = !isGroup ? normalizeAdReferral(d.adReferral || d.referral || d.ctwaContext) : null;
     const quoted = d.quotedMessage && typeof d.quotedMessage === 'object' && (d.quotedMessage.id || d.quotedMessage.body)
       ? { id: String(d.quotedMessage.id || ''), body: String(d.quotedMessage.body || '').slice(0, 500) }
       : null;
+    const author = isGroup && !fromMe ? String(d.author || '').trim() : '';
+    const authorNum = author ? (/^([0-9]{5,20})@c\.us$/.exec(author)?.[1] || '') : '';
+    const senderName = isGroup && !fromMe ? String(d.contact?.name || d.contact?.pushName || d.notifyName || '').trim() : '';
+    const senderPhone = isGroup && !fromMe ? (digits(d.senderPhone) || authorNum) : '';
     return {
       ...event, kind: 'message', id: String(d.id || ''), chat, fromMe, type: String(d.type || 'text'), text: String(d.body || ''),
       at: Number(d.timestamp) > 0 ? Number(d.timestamp) * 1000 : Date.parse(at),
-      name: fromMe ? '' : String(d.contact?.name || d.contact?.pushName || ''),
-      phone: digits(fromMe ? '' : d.senderPhone) || (number ? number[1] : ''),
+      name: fromMe || isGroup ? '' : String(d.contact?.name || d.contact?.pushName || ''),
+      phone: isGroup ? '' : (digits(fromMe ? '' : d.senderPhone) || (number ? number[1] : '')),
       media: d.media ? { mime: String(d.media.mimetype || ''), name: String(d.media.filename || ''), size: Number(d.media.sizeBytes) || 0 } : null,
+      ...(isGroup ? { isGroup: true } : {}),
+      ...(senderName ? { senderName } : {}),
+      ...(senderPhone ? { senderPhone } : {}),
+      ...(author ? { author } : {}),
       ...(adReferral ? { adReferral } : {}),
       ...(quoted ? { quoted } : {}),
       ...(d.isForwarded === true ? { forwarded: true } : {}),
@@ -1113,7 +1134,7 @@ function create({ dir, siteId, site, now = () => Date.now(), sync = { every: SYN
       const account = typeof body.account === 'string' ? body.account : '';
       const chat = typeof body.chat === 'string' ? body.chat : '';
       const block = body.block;
-      if (!ACCOUNT.test(account) || !CHAT.test(chat) || typeof block !== 'boolean') throw problem('invalid-request');
+      if (!ACCOUNT.test(account) || !DIRECT_CHAT.test(chat) || typeof block !== 'boolean') throw problem('invalid-request');
       const row = store.account(account);
       if (!row) throw problem('unknown-account');
       const answer = await ask(config, block ? 'POST' : 'DELETE', `/api/sessions/${row.session}/contacts/${encodeURIComponent(chat)}/block`);
@@ -1151,7 +1172,7 @@ function create({ dir, siteId, site, now = () => Date.now(), sync = { every: SYN
           const ch = await ask(config, 'GET', `/api/sessions/${row.session}/labels/${encodeURIComponent(id)}/chats`);
           if (ch.status === 200 && Array.isArray(ch.body)) {
             chats = ch.body
-              .filter(c => c && !c.isGroup && (c.kind || 'individual') === 'individual' && typeof c.id === 'string' && CHAT.test(c.id))
+              .filter(c => c && !c.isGroup && (c.kind || 'individual') === 'individual' && typeof c.id === 'string' && DIRECT_CHAT.test(c.id))
               .map(c => c.id);
           }
         } catch {}
@@ -1196,7 +1217,7 @@ function create({ dir, siteId, site, now = () => Date.now(), sync = { every: SYN
             const livePinned = [];
             for (const chat of list.body) {
               const id = String(chat.id || '');
-              if (chat.isGroup || (chat.kind || 'individual') !== 'individual' || !CHAT.test(id)) continue;
+              if (!isAllowedChatKind(id, chat.kind, chat.isGroup)) continue;
               if (chat.pinned) livePinned.push(id);
             }
             store.reconcileAccountPins(row.id, livePinned);
@@ -1284,7 +1305,11 @@ function create({ dir, siteId, site, now = () => Date.now(), sync = { every: SYN
         wake();
         // Record webhook message IDs for deduplication without advancing chat.stamp, so the next catch-up still verifies
         // history and recovers any earlier or same-second message whose webhook dropped.
-        if ((delivery.event === 'message.received' || delivery.event === 'message.sent') && typeof data.id === 'string' && data.id) store.markMessage(row.id, data.id);
+        if ((delivery.event === 'message.received' || delivery.event === 'message.sent') && typeof data.id === 'string' && data.id) {
+          store.markMessage(row.id, data.id);
+          const msgChat = String(data.chatId || (data.fromMe ? data.to : data.from) || '');
+          if (sync.every > 0 && isGroupChatId(msgChat) && !store.chat(row.id, msgChat)) syncSoon(row.id);
+        }
         if (delivery.event === 'session.authenticated' || delivery.event === 'session.disconnected' || (delivery.event === 'session.status' && ['ready', 'disconnected', 'failed', 'stopped'].includes(data.status))) clearScanTimer(row.id);
         if (delivery.event === 'session.authenticated' || (delivery.event === 'session.status' && data.status === 'ready')) syncSoon(row.id);
       }
@@ -1367,15 +1392,16 @@ function create({ dir, siteId, site, now = () => Date.now(), sync = { every: SYN
       for (const chat of list.body) {
         if (draining) break;
         const id = String(chat.id || ''), stamp = Number(chat.timestamp) || 0;
-        if (chat.isGroup || (chat.kind || 'individual') !== 'individual' || !CHAT.test(id)) continue;
+        if (!isAllowedChatKind(id, chat.kind, chat.isGroup)) continue;
+        const isGroup = Boolean(chat.isGroup) || chat.kind === 'group' || isGroupChatId(id);
         const known = store.chat(account, id);
         const pinned = chat.pinned ? 1 : 0;
         const pinChanged = Boolean(known?.imported) && ((known.pinned === 1) !== Boolean(pinned));
         if (known?.imported && stamp <= known.stamp) {
           if (!pinChanged) continue;
           const at = new Date(now()).toISOString();
-          const phone = id.endsWith('@c.us') ? id.split('@')[0] : '';
-          store.addEvent({ key: `chat_pin_${account}_${id}_${pinned}_${now()}`, account, name: 'sync.chat', at, body: JSON.stringify({ chatId: id, name: String(chat.name || ''), phone, unread: Number(chat.unreadCount) || 0, timestamp: stamp, pinned: Boolean(pinned) }) });
+          const phone = isGroup ? '' : (id.endsWith('@c.us') ? id.split('@')[0] : '');
+          store.addEvent({ key: `chat_pin_${account}_${id}_${pinned}_${now()}`, account, name: 'sync.chat', at, body: JSON.stringify({ chatId: id, name: String(chat.name || ''), phone, unread: Number(chat.unreadCount) || 0, timestamp: stamp, pinned: Boolean(pinned), ...(isGroup ? { isGroup: true } : {}) }) });
           store.keepChat(account, id, stamp, true, pinned);
           wake();
           continue;
@@ -1384,15 +1410,18 @@ function create({ dir, siteId, site, now = () => Date.now(), sync = { every: SYN
         // A number that is no longer connected ends the run; any other refusal only skips this chat.
         if (history.status === 409 || history.status === 503) break;
         if (history.status !== 200 || !Array.isArray(history.body)) continue;
-        // WhatsApp names most chats by a privacy id; the contact tells the phone number where it is known.
-        const contact = id.endsWith('@lid') ? await ask(config, 'GET', `/api/sessions/${row.session}/contacts/${encodeURIComponent(id)}`) : null;
-        const phone = contact ? digits(contact.status === 200 ? contact.body?.number : '') : id.split('@')[0];
+        // WhatsApp names most chats by a privacy id; the contact tells the phone number where it is known. Groups have no phone.
+        const contact = !isGroup && id.endsWith('@lid') ? await ask(config, 'GET', `/api/sessions/${row.session}/contacts/${encodeURIComponent(id)}`) : null;
+        const phone = isGroup ? '' : (contact ? digits(contact.status === 200 ? contact.body?.number : '') : id.split('@')[0]);
         const at = new Date(now()).toISOString();
         const pinField = pinned ? { pinned: true } : known?.pinned === 1 ? { pinned: false } : {};
-        store.addEvent({ key: `chat_${account}_${id}_${stamp}`, account, name: 'sync.chat', at, body: JSON.stringify({ chatId: id, name: String(chat.name || ''), phone, unread: Number(chat.unreadCount) || 0, timestamp: stamp, ...pinField }) });
+        store.addEvent({ key: `chat_${account}_${id}_${stamp}`, account, name: 'sync.chat', at, body: JSON.stringify({ chatId: id, name: String(chat.name || ''), phone, unread: Number(chat.unreadCount) || 0, timestamp: stamp, ...(isGroup ? { isGroup: true } : {}), ...pinField }) });
+        // First time importing a group chat: ignore seen_message so messages whose earlier webhooks were dropped
+        // before group support existed are cleanly backfilled (event.key hist_<account>_<id> stays idempotent).
+        const firstGroupImport = isGroup && !known?.imported;
         for (const m of history.body) {
           if (!m || typeof m.id !== 'string' || !m.id || SYNC_SKIP.includes(m.type)) continue;
-          if (store.hasMessage(account, m.id)) continue;
+          if (!firstGroupImport && store.hasMessage(account, m.id)) continue;
           if (m.media && typeof m.media === 'object') delete m.media.data;
           if (store.addEvent({ key: `hist_${account}_${m.id}`, account, name: 'sync.message', at, body: JSON.stringify({ ...m, body: String(m.body || '').slice(0, MAX_TEXT) }) })) {
             store.markMessage(account, m.id);
@@ -1456,10 +1485,11 @@ function create({ dir, siteId, site, now = () => Date.now(), sync = { every: SYN
           continue;
         }
         const at = new Date(now()).toISOString();
+        const isGroup = isGroupChatId(id);
         let added = 0;
         for (const m of history.body) {
           if (!m || typeof m.id !== 'string' || !m.id || SYNC_SKIP.includes(m.type)) continue;
-          if (store.hasMessage(account, m.id)) continue;
+          if (!isGroup && store.hasMessage(account, m.id)) continue;
           if (m.media && typeof m.media === 'object') delete m.media.data;
           if (store.addEvent({ key: `hist_${account}_${m.id}`, account, name: 'sync.message', at, body: JSON.stringify({ ...m, body: String(m.body || '').slice(0, MAX_TEXT) }) })) {
             store.markMessage(account, m.id);

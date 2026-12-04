@@ -1183,8 +1183,32 @@
   const selected = () => state.open?.data?.customers.find(c => c.id === state.open.customer);
   const selectedArchive = () => state.open?.data?.chatArchives.find(r => r.id === state.open.archive);
 
+  const masterIsGroup = c => Boolean(c && (c.isGroup || /@g\.us$/.test(String(c.waChat || ''))));
+  const masterSenderLabel = m => {
+    if (!m) return '';
+    if (m.senderName) return String(m.senderName).trim();
+    if (m.senderPhone) return '+' + String(m.senderPhone).replace(/\D/g, '');
+    if (m.author) {
+      const part = String(m.author).split('@')[0].split(':')[0];
+      return /^\d{5,20}$/.test(part) ? '+' + part : part;
+    }
+    return '';
+  };
+  const masterSenderTone = m => {
+    const key = String(m?.author || m?.senderPhone || m?.senderName || '');
+    let h = 0;
+    for (let i = 0; i < key.length; i += 1) h = (h * 31 + key.charCodeAt(i)) >>> 0;
+    return h % 6;
+  };
+  const masterSenderHTML = (c, m) => {
+    if (!masterIsGroup(c) || !m || m.side !== 'in' || m.revoked) return '';
+    const label = masterSenderLabel(m);
+    if (!label) return '';
+    const phoneHint = m.senderName && m.senderPhone ? `<small>+${esc(String(m.senderPhone).replace(/\D/g, ''))}</small>` : '';
+    return `<div class="wa-msg-sender is-c${masterSenderTone(m)}"><span>${esc(label)}</span>${phoneHint}</div>`;
+  };
   function masterWaitInfo(c, data) {
-    if (!c || c.engagement === 'closed') return { awaiting: false, minutes: 0 };
+    if (!c || masterIsGroup(c) || c.engagement === 'closed') return { awaiting: false, minutes: 0 };
     const list = rows(data.messages[c.id]);
     const last = lastRealMsg(list);
     if (!last || last.side !== 'in') return { awaiting: false, minutes: 0 };
@@ -1196,13 +1220,14 @@
   }
   const masterAwaiting = (c, data) => masterWaitInfo(c, data).awaiting;
   function masterNeedsFollowup(c, data) {
-    if (!c || c.engagement === 'closed') return false;
+    if (!c || masterIsGroup(c) || c.engagement === 'closed') return false;
     return data.tasks.some(t => t.customer === c.id && !t.done && taskIsDue(t.due));
   }
   const matches = c => {
     const f = state.open.filter || 'all';
     if (f === 'reply' && !masterAwaiting(c, state.open.data)) return false;
     if (f === 'followup' && !masterNeedsFollowup(c, state.open.data)) return false;
+    if (f === 'groups' && !masterIsGroup(c)) return false;
     if (f === 'migrated' && !c.migratedFrom) return false;
     const words = state.open.query.trim().toLowerCase().split(/\s+/).filter(Boolean), text = (c.name + ' ' + c.phone).toLowerCase(), digits = String(c.phone ?? '').replace(/\D/g, '');
     return words.every(word => text.includes(word) || (/^\d+$/.test(word) && digits.includes(word)));
@@ -1230,15 +1255,20 @@
     const list = ordered(open.data.customers).filter(matches);
     if (!list.length) return `<p class="fid-master-note">${open.data.customers.length ? '没有匹配的客户' : '这位员工还没有客户'}</p>`;
     return list.map(c => {
+      const isGroup = masterIsGroup(c);
       const w = masterWaitInfo(c, open.data);
       const waitPill = w.awaiting
         ? `<span class="ms-row-wait ${w.minutes >= 240 ? 'is-danger' : w.minutes >= 30 ? 'is-warn' : ''}">${w.minutes >= 30 ? esc(formatWait(w.minutes)) : '待回'}</span>`
         : '';
-      const statusBadge = c.customerStatus === 'converted' ? '<span class="ms-mini-status ok">已成交</span>' : c.customerStatus === 'abandoned' ? '<span class="ms-mini-status danger">弃单</span>' : '';
+      const statusBadge = !isGroup && c.customerStatus === 'converted' ? '<span class="ms-mini-status ok">已成交</span>' : !isGroup && c.customerStatus === 'abandoned' ? '<span class="ms-mini-status danger">弃单</span>' : '';
+      const groupBadge = isGroup ? ' <span class="wa-group-badge">群聊</span>' : '';
+      const last = isGroup ? lastRealMsg(rows(open.data.messages[c.id])) : null;
+      const sender = isGroup && last && last.side === 'in' && !last.revoked ? masterSenderLabel(last) : '';
+      const preview = sender && c.preview ? `${sender}: ${c.preview}` : c.preview;
       return `<button type="button" class="fid-master-row ${c.id === open.customer ? 'selected' : ''}" data-master="customer" data-id="${esc(c.id)}" aria-label="查看${esc(c.name)}的会话">
         <span class="avatar ${tone(c)}">${esc(c.initials || [...String(c.name || '')].slice(0, 1).join(''))}</span>
-        <span class="fid-master-row-main"><span class="fid-master-row-line"><strong>${esc(c.name)}${c.tier ? ` <span class="fid-master-tier">${esc(c.tier)}</span>` : ''}${statusBadge}</strong><time>${esc(lastLabel(c))}</time></span>
-        <span class="fid-master-row-line"><span class="fid-master-preview">${esc(c.preview)}</span>${waitPill}${c.unread > 0 ? `<span class="fid-master-unread">${Number(c.unread)}</span>` : ''}</span></span>
+        <span class="fid-master-row-main"><span class="fid-master-row-line"><strong>${esc(c.name)}${groupBadge}${!isGroup && c.tier ? ` <span class="fid-master-tier">${esc(c.tier)}</span>` : ''}${statusBadge}</strong><time>${esc(lastLabel(c))}</time></span>
+        <span class="fid-master-row-line"><span class="fid-master-preview">${esc(preview)}</span>${waitPill}${c.unread > 0 ? `<span class="fid-master-unread">${Number(c.unread)}</span>` : ''}</span></span>
       </button>`;
     }).join('');
   }
@@ -1256,7 +1286,8 @@
     if (!m?.quoted || m.revoked) return '';
     const orig = allMsgs.find(x => (m.quoted.localId && x.id === m.quoted.localId) || (m.quoted.id && x.wa === m.quoted.id));
     const isSelf = orig ? orig.side === 'out' : m.quoted.side === 'out';
-    const sender = orig ? (orig.side === 'out' ? '员工' : (c?.name || '客户')) : (m.quoted.sender || (isSelf ? '员工' : (c?.name || '客户')));
+    const peerLabel = orig && masterIsGroup(c) ? (masterSenderLabel(orig) || c?.name || '群成员') : (c?.name || '客户');
+    const sender = orig ? (orig.side === 'out' ? '员工' : peerLabel) : (m.quoted.sender || (isSelf ? '员工' : peerLabel));
     const body = String(m.quoted.body || (orig ? snippet(c, orig) : '') || '[原消息]').trim();
     return `<button type="button" class="wa-quote-box${isSelf ? ' is-self' : ''}" data-master="jumpMsg" data-id="${esc(orig?.id || '')}" data-wa-id="${esc(m.quoted.id || '')}" title="点击定位到原消息"><span class="wa-quote-sender">${esc(sender)}</span><span class="wa-quote-text">${esc(body)}</span></button>`;
   }
@@ -1279,20 +1310,21 @@
     const q = msgQuery.trim().toLowerCase();
     const shownList = q ? list.filter(m => m && m.type !== 'handoff' && [m.text, m.translated, m.transcript, m.file].join(' ').toLowerCase().includes(q)) : list;
     if (q && !shownList.length) return '<p class="fid-master-note">当前会话中没有匹配关键词的消息</p>';
-    let lastDay = '', prevSide = '', prevLegacy = '';
+    let lastDay = '', prevSide = '', prevLegacy = '', prevSender = '';
     return shownList.map(m => {
       const day = messageDay(m), separator = day !== lastDay ? `<div class="fid-master-day">${esc(day)}</div>` : '';
       lastDay = day;
       if (m.type === 'handoff') {
-        prevSide = ''; prevLegacy = '';
+        prevSide = ''; prevLegacy = ''; prevSender = '';
         const h = m.handoff || {};
         const fromLabel = [h.fromAccountName, h.fromAccountNumber].filter(Boolean).join(' ') || '旧号';
         const toLabel = [h.toAccountName, h.toAccountNumber].filter(Boolean).join(' ') || '新号';
         const stamp = (Number(h.at) || Number(m.at)) ? fullDate(Number(h.at) || Number(m.at)).slice(5, 16) : (m.time || '');
         return `${separator}<div class="wa-handoff-divider" role="separator" aria-label="账号迁移历史划分线"><span class="wa-handoff-line" aria-hidden="true"></span><span class="wa-handoff-pill">${icon('ArrowRightLeft')}<span class="wa-handoff-text"><strong>以下由新号继续跟进</strong><span class="wa-handoff-sep">·</span><span class="wa-handoff-route">${esc(fromLabel)} → ${esc(toLabel)}</span>${stamp ? `<time class="wa-handoff-time">${esc(stamp)}</time>` : ''}</span></span><span class="wa-handoff-line" aria-hidden="true"></span></div>`;
       }
-      const leg = m.legacyAccount || '', cont = !separator && prevSide === m.side && prevLegacy === leg;
-      prevSide = m.side; prevLegacy = leg;
+      const leg = m.legacyAccount || '', snd = m.side === 'in' ? (m.author || m.senderPhone || m.senderName || '') : '', cont = !separator && prevSide === m.side && prevLegacy === leg && prevSender === snd;
+      prevSide = m.side; prevLegacy = leg; prevSender = snd;
+      const senderTag = masterSenderHTML(c, m);
       const fwd = m.forwarded && !m.revoked ? `<div class="wa-forwarded-label">${icon('Forward')}<span>已转发</span></div>` : '';
       const quote = masterQuotedHTML(c, m, list);
       const transcript = !m.revoked && m.transcript ? `<div class="fid-master-translation fid-master-transcript">${icon('FileText')}<span>转写：</span>${esc(m.transcript)}</div>` : '';
@@ -1302,7 +1334,7 @@
       const editTag = m.edited && !m.revoked ? '<span class="wa-msg-edited">已编辑</span>' : '';
       const copyable = !m.revoked ? [caption(c, m), m.transcript, m.translated].filter(Boolean).join('\n') : '';
       const copyBtn = copyable ? `<button type="button" class="ms-msg-copy" data-master="copyMsg" data-id="${esc(m.id || '')}" title="复制消息文字" aria-label="复制消息文字">${icon('Copy')}</button>` : '';
-      return `${separator}<div class="fid-master-msg ${m.side === 'out' ? 'out' : ''}${cont ? ' is-group-cont' : ' is-group-first'}${m.revoked ? ' is-revoked' : ''}" data-msg-id="${esc(m.id || '')}"${m.wa ? ` data-wa-id="${esc(m.wa)}"` : ''}><div class="fid-master-bubble">${copyBtn}${fwd}${quote}${mediaHTML(c, m)}${caption(c, m) ? `<div class="fid-master-text">${esc(caption(c, m))}</div>` : ''}${transcript}${translated}<div class="fid-master-meta">${legacyTag}${starTag}${editTag}<time>${esc(messageTime(m))}</time>${m.side === 'out' && !m.revoked ? mark(m) : ''}</div></div>${masterReactionsHTML(m)}</div>`;
+      return `${separator}<div class="fid-master-msg ${m.side === 'out' ? 'out' : ''}${cont ? ' is-group-cont' : ' is-group-first'}${m.revoked ? ' is-revoked' : ''}" data-msg-id="${esc(m.id || '')}"${m.wa ? ` data-wa-id="${esc(m.wa)}"` : ''}><div class="fid-master-bubble">${copyBtn}${senderTag}${fwd}${quote}${mediaHTML(c, m)}${caption(c, m) ? `<div class="fid-master-text">${esc(caption(c, m))}</div>` : ''}${transcript}${translated}<div class="fid-master-meta">${legacyTag}${starTag}${editTag}<time>${esc(messageTime(m))}</time>${m.side === 'out' && !m.revoked ? mark(m) : ''}</div></div>${masterReactionsHTML(m)}</div>`;
     }).join('');
   }
   function dossierHTML(c, data, allMsgs) {
@@ -1382,6 +1414,7 @@
     }
     const c = selected();
     if (!c) return '<p class="fid-master-note">选择左侧的客户查看会话</p>';
+    const isGroup = masterIsGroup(c);
     const number = data.accounts.find(a => a.id === c.account);
     const allMsgs = rows(data.messages[c.id]);
     const pinnedHtml = masterPinnedBannerHTML(c, allMsgs);
@@ -1390,12 +1423,12 @@
         <button type="button" class="fid-btn fid-master-back" data-master="people" aria-label="返回客户列表">${icon('ArrowLeft')}</button>
         <span class="avatar ${tone(c)}">${esc(c.initials || [...String(c.name || '')].slice(0, 1).join(''))}</span>
         <div class="ms-chat-who">
-          <h2>${esc(c.name)}${c.tier ? ` <span class="fid-master-tier">${esc(c.tier)} 级</span>` : ''}${c.migratedFrom ? ' <span class="ms-migrated-chip">已换号</span>' : ''}</h2>
-          <p>${esc([c.phone, number?.name, c.language === 'none' ? '原文发送' : (c.language || '英语（默认）'), c.source || '未知来源'].filter(Boolean).join(' · '))}</p>
+          <h2>${esc(c.name)}${isGroup ? ' <span class="wa-group-badge">群聊</span>' : ''}${!isGroup && c.tier ? ` <span class="fid-master-tier">${esc(c.tier)} 级</span>` : ''}${!isGroup && c.migratedFrom ? ' <span class="ms-migrated-chip">已换号</span>' : ''}</h2>
+          <p>${esc((isGroup ? ['WhatsApp 群聊', number?.name, c.language === 'none' ? '原文发送' : (c.language || '英语（默认）')] : [c.phone, number?.name, c.language === 'none' ? '原文发送' : (c.language || '英语（默认）'), c.source || '未知来源']).filter(Boolean).join(' · '))}</p>
         </div>
         <div class="ms-chat-head-ops">
           <input type="search" id="master-msg-search" class="fid-input ms-msg-search" value="${esc(open.msgQuery || '')}" placeholder="搜索本会话消息…">
-          <button type="button" class="fid-btn slim${open.dossierOpen ? ' tint' : ''}" data-master="toggleDossier" title="展开/收起右侧 360° 客户档案">${icon('ContactRound')}<span>360° 档案</span></button>
+          ${isGroup ? '' : `<button type="button" class="fid-btn slim${open.dossierOpen ? ' tint' : ''}" data-master="toggleDossier" title="展开/收起右侧 360° 客户档案">${icon('ContactRound')}<span>360° 档案</span></button>`}
         </div>
       </div>
       ${pinnedHtml}
@@ -1482,14 +1515,15 @@
     if (!open.data) return bar + '<p class="fid-master-note">正在读取…</p>';
     const replyN = open.data.customers.filter(c => masterAwaiting(c, open.data)).length;
     const followN = open.data.customers.filter(c => masterNeedsFollowup(c, open.data)).length;
-    const migN = open.data.customers.filter(c => Boolean(c.migratedFrom)).length;
+    const groupN = open.data.customers.filter(masterIsGroup).length;
+    const migN = open.data.customers.filter(c => !masterIsGroup(c) && Boolean(c.migratedFrom)).length;
     const archN = open.data.chatArchives.length;
-    const filterItems = [['all', '全部', 0], ['reply', '待回', replyN], ['followup', '待跟进', followN], ...(migN ? [['migrated', '已换号', migN]] : []), ['archives', '归档', archN]];
+    const filterItems = [['all', '全部', 0], ['reply', '待回', replyN], ['followup', '待跟进', followN], ...(groupN ? [['groups', '群聊', groupN]] : []), ...(migN ? [['migrated', '已换号', migN]] : []), ['archives', '归档', archN]];
     const filters = filterItems.map(([id, lbl, n]) =>
       `<button type="button" class="fid-wa-filter-chip${open.filter === id ? ' active' : ''}" data-master="siteFilter" data-id="${id}">${lbl}${n ? `<b>${n}</b>` : ''}</button>`
     ).join('');
     const c = open.filter === 'archives' ? null : selected();
-    const showDossier = Boolean(c && open.dossierOpen);
+    const showDossier = Boolean(c && !masterIsGroup(c) && open.dossierOpen);
     const allMsgs = c ? rows(open.data.messages[c.id]) : [];
     return `${bar}<div class="fid-master-site${open.chat ? ' chat-open' : ''}${showDossier ? ' has-dossier' : ''}">
       <aside class="fid-master-people" aria-label="客户列表">

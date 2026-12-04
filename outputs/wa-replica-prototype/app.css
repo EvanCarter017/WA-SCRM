@@ -3412,6 +3412,44 @@ svg.tech-viz-ring { width:var(--fid-px-72); height:var(--fid-px-72); min-width:v
   .mob-nav-item { font-size:var(--fid-px-10); }
 }
 
+/* WhatsApp group chat badges and member sender labels (agent inbox + supervisor inspection) */
+.wa-group-badge {
+  display:inline-flex;
+  align-items:center;
+  flex-shrink:0;
+  height:var(--fid-px-18);
+  padding:0 var(--fid-px-6);
+  border-radius:var(--fid-px-999);
+  background:#e6f6f0;
+  color:#0a7c5c;
+  border:var(--fid-px-1) solid rgba(10,124,92,.2);
+  font-size:var(--fid-px-10p5);
+  font-weight:650;
+  line-height:1;
+  vertical-align:middle;
+}
+.chat-name-row .wa-group-badge { height:var(--fid-px-20); padding:0 var(--fid-px-7); font-size:var(--fid-px-11); }
+.wa-msg-sender {
+  display:flex;
+  align-items:baseline;
+  gap:var(--fid-px-6);
+  margin-bottom:var(--fid-px-3);
+  font-size:var(--fid-px-12);
+  font-weight:650;
+  line-height:1.25;
+  max-width:100%;
+  overflow:hidden;
+  text-overflow:ellipsis;
+  white-space:nowrap;
+}
+.wa-msg-sender small { font-size:var(--fid-px-10p5); font-weight:500; color:#667781; }
+.wa-msg-sender.is-c0 { color:#0b8457; }
+.wa-msg-sender.is-c1 { color:#1d6fd6; }
+.wa-msg-sender.is-c2 { color:#9c36b5; }
+.wa-msg-sender.is-c3 { color:#c95b12; }
+.wa-msg-sender.is-c4 { color:#0f766e; }
+.wa-msg-sender.is-c5 { color:#b4235a; }
+
 .dash {
   --dash-ink: var(--color-text);
   --dash-muted: var(--color-text-muted);

@@ -381,8 +381,12 @@
   // and the last messages of the conversation as context.
   function aiOutboundInput(c, text) {
     const settings = aiSettings();
+    const isGroup = openwaIsGroup(c);
     const context = (data.messages[c.id] || []).slice(-6)
-      .map(message => ({ from: message.side === 'out' ? 'me' : 'customer', text: String(message.text || '').slice(0, 300) }))
+      .map(message => {
+        const sender = isGroup && message.side === 'in' ? (message.senderName || (message.senderPhone ? '+' + message.senderPhone : '')) : '';
+        return { from: message.side === 'out' ? 'me' : 'customer', text: (sender ? `[${sender}] ` : '') + String(message.text || '').slice(0, 300) };
+      })
       .filter(message => message.text.trim());
     return { text, to: aiCustomerLanguage(c), tone: settings.tone, business: settings.business, context };
   }

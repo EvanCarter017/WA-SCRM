@@ -1653,3 +1653,72 @@ test('isolated /tech/api/* endpoint keeps tech session completely separate from 
     api.close();
   }
 });
+
+test('group chats (@g.us / isGroup) are excluded from supervisor overview customer counts, directory, and collision radar', async () => {
+  const dir = path.join(tmp, 'group-crm-isolation');
+  const masterApi = siteApi.create({ dir, siteId: 'master' });
+  const site1 = siteApi.create({ dir, siteId: 's1' });
+  const site2 = siteApi.create({ dir, siteId: 's2' });
+  const srv = http.createServer((req, res) => masterApi.handle(req, res, new URL(req.url, 'http://localhost').pathname));
+  await new Promise(resolve => srv.listen(0, '127.0.0.1', resolve));
+  const base = `http://127.0.0.1:${srv.address().port}`;
+  try {
+    await masterApi.auth.createUser({ username: 'lead1', name: 'Lead', role: 'supervisor', password: 'LeadPassword123', mustChange: false });
+    await masterApi.auth.createUser({ username: 'agent1', name: 'Agent 1', role: 'agent', site: 's1', password: 'AgentPassword123', mustChange: false });
+    await masterApi.auth.createUser({ username: 'agent2', name: 'Agent 2', role: 'agent', site: 's2', password: 'AgentPassword123', mustChange: false });
+    const now = Date.now();
+    const nowIso = new Date(now).toISOString();
+    site1.data.write({
+      baseVersion: 0,
+      set: {
+        accounts: [{ id: 'acc1', name: 'US-1', state: 'online', number: '+15551000001' }],
+        customers: [
+          { id: 'c1', name: 'Real Buyer', phone: '+15552223333', waChat: '15552223333@c.us', account: 'acc1', engagement: 'open', createdAt: nowIso, lastAt: now },
+          { id: 'g1', name: 'Wholesale Group', isGroup: true, phone: '', waChat: '1203630111222333@g.us', account: 'acc1', engagement: 'open', createdAt: nowIso, lastAt: now },
+        ],
+        'messages/c1': [{ id: 'm1', side: 'in', text: 'Hello', at: now }],
+        'messages/g1': [
+          { id: 'm2', side: 'in', text: 'Group inbound', senderName: 'Bob', at: now },
+          { id: 'm3', side: 'out', text: 'Group reply', at: now },
+        ],
+      },
+    });
+    site2.data.write({
+      baseVersion: 0,
+      set: {
+        accounts: [{ id: 'acc2', name: 'US-2', state: 'online', number: '+15551000002' }],
+        customers: [
+          { id: 'g2', name: 'Same Group On Site 2', isGroup: true, phone: '+15552223333', waChat: '1203630111222333@g.us', account: 'acc2', engagement: 'open', createdAt: nowIso, lastAt: now },
+        ],
+        'messages/g2': [{ id: 'm4', side: 'in', text: 'Hi', at: now }],
+      },
+    });
+    const login = await call('/api/auth/login', { base, method: 'POST', body: { username: 'lead1', password: 'LeadPassword123' } });
+    assert.equal(login.status, 200);
+    const cookie = cookieOf(login);
+
+    const ov = await call('/api/auth/sites/overview', { base, cookie });
+    assert.equal(ov.status, 200);
+    const s1 = ov.json.sites.find(x => x.siteId === 's1');
+    const s2 = ov.json.sites.find(x => x.siteId === 's2');
+    assert.equal(s1.totalCustomers, 1, 'group must not increment totalCustomers');
+    assert.equal(s1.todayNewCustomers, 1, 'group must not increment todayNewCustomers');
+    assert.equal(s1.awaitingReplyCount, 1, 'group must not increment awaitingReplyCount');
+    assert.equal(s1.todayInMessages, 2, 'group inbound message activity is still counted');
+    assert.equal(s1.todayOutMessages, 1, 'group outbound message activity is still counted');
+    assert.equal(s2.totalCustomers, 0, 'site with only group chats reports 0 CRM customers');
+    assert.equal(s2.awaitingReplyCount, 0);
+
+    const dirRes = await call('/api/auth/sites/customers', { base, cookie });
+    assert.equal(dirRes.status, 200);
+    assert.equal(dirRes.json.totalCustomers, 1, 'global directory excludes group chats');
+    assert.equal(dirRes.json.customers[0].customerId, 'c1');
+    assert.equal(dirRes.json.collisionPhones, 0, 'group chats never trigger collision radar');
+  } finally {
+    srv.closeAllConnections();
+    srv.close();
+    site1.close();
+    site2.close();
+    masterApi.close();
+  }
+});
