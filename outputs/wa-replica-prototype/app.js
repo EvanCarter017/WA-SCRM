@@ -2865,7 +2865,8 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
     const last = openwaLastRealMessage(data.messages[c.id]);
     if (!last || last.side !== 'in' || last.revoked) return raw;
     const sender = openwaSenderLabel(last);
-    return sender ? `${sender}: ${raw}` : raw;
+    if (!sender) return raw;
+    return (raw.startsWith(sender + ':') || raw.startsWith(sender + '：')) ? raw : `${sender}: ${raw}`;
   }
   function openwaForwardedHTML(m) {
     if (!m?.forwarded || m.revoked) return '';
@@ -2950,11 +2951,22 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
   // A customer of a linked number shows the profile picture WhatsApp gives for the chat, laid over the initials
   // wherever an avatar is drawn. Where there is none — or the customer hides it from this number — the server
   // answers without a picture, and the initials stay.
+  function openwaSenderChatId(m) {
+    const author = String(m?.author || '').trim();
+    if (/^[0-9]{5,20}@(?:c\.us|lid)$/i.test(author)) return author.toLowerCase();
+    const bare = author.split('@')[0].split(':')[0];
+    if (/^[0-9]{5,20}$/.test(bare)) return `${bare}@${/@lid$/i.test(author) ? 'lid' : 'c.us'}`;
+    const phoneDigits = String(m?.senderPhone || '').replace(/\D/g, '');
+    if (phoneDigits.length >= 7 && phoneDigits.length <= 20) return `${phoneDigits}@c.us`;
+    return '';
+  }
   function openwaAvatar(c) {
+    const grpGlyph = openwaIsGroup(c) ? `<span class="wa-group-avatar-glyph" aria-hidden="true">${icon('UsersRound')}</span>` : '';
     const digits = fidPhoneDigits(c.phone || '');
-    if (!c.account || !account(c.account)?.linked || (!c.waChat && digits.length < 7)) return '';
-    if (account(c.account)?.state !== 'online') return '';
-    return `<img class="openwa-avatar" src="/api/wa/avatar?account=${encodeURIComponent(c.account)}&amp;chat=${encodeURIComponent(c.waChat || digits + '@c.us')}" alt="" loading="lazy">`;
+    if (!c.account || !account(c.account)?.linked || (!c.waChat && digits.length < 7)) return grpGlyph;
+    const chatParam = encodeURIComponent(c.waChat || digits + '@c.us');
+    const cachedOnly = account(c.account)?.state !== 'online' ? '&amp;cached=1' : '';
+    return grpGlyph + `<img class="openwa-avatar" src="/api/wa/avatar?account=${encodeURIComponent(c.account)}&amp;chat=${chatParam}${cachedOnly}" alt="" loading="lazy">`;
   }
   function openwaSelfAvatar(c, classes = 'small') {
     const owner = c?.account ? c : customer(c?.customerId);
@@ -2975,7 +2987,13 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
       const sender = openwaSenderLabel(m);
       if (sender) {
         const tones = ['jade', 'blue', 'purple', 'peach', 'gold', 'slate'];
-        return avatar({ name: sender, color: tones[openwaSenderToneIndex(m)] || 'jade' }, 'msg-avatar');
+        const memberChat = openwaSenderChatId(m);
+        const acctId = c?.account || '';
+        return avatar({
+          name: sender,
+          color: tones[openwaSenderToneIndex(m)] || 'jade',
+          ...(acctId && memberChat ? { account: acctId, waChat: memberChat } : {}),
+        }, 'msg-avatar');
       }
     }
     const peer = c?.account ? c : (customer(c?.customerId) || { name: c?.customerName || '客', phone: c?.customerPhone || '', account: c?.accountId || '', waChat: c?.waChat || '', color: 'blue' });
@@ -3419,11 +3437,14 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
       h = typeof lcHealth === 'function' ? lcHealth(c) : null;
       const crmTone = h?.overdue ? 'is-hot' : (h?.recontact || h?.awaitingReply ? 'is-warn' : h?.planned ? 'is-ok' : '');
       const mobCrmBtn = `<button type="button" class="icon-button mob-crm-toggle${mobCrmOpen ? ' is-open' : ''}${crmTone ? ' ' + crmTone : ''}" data-action="mobToggleCrm" aria-label="跟进与评级栏" aria-expanded="${mobCrmOpen ? 'true' : 'false'}">${icon('SlidersHorizontal')}${crmTone ? '<i class="mob-crm-dot" aria-hidden="true"></i>' : ''}</button>`;
-      headExtraActions = groupBtn + tagBtn + mobCrmBtn;
+      const searchBtn = `<button type="button" class="icon-button wa-head-icon-btn${fid.waChatSearchOpen ? ' is-active' : ''}" data-action="waToggleChatSearch" aria-label="搜索聊天记录" title="搜索聊天记录">${icon('Search')}</button>`;
+      const infoBtn = `<button type="button" class="icon-button wa-head-icon-btn${fid.waInfoOpen ? ' is-active' : ''}" data-action="waToggleInfoPane" data-id="${esc(c.id)}" aria-label="联系人信息" title="联系人信息">${icon('Info')}</button>`;
+      headExtraActions = groupBtn + tagBtn + searchBtn + infoBtn + mobCrmBtn;
     } else {
       const cachedGrp = openwaGroupInfoCache.get(`${c.account}:${c.waChat}`)?.data;
       const memberBadge = cachedGrp?.participantCount ? `<b>${cachedGrp.participantCount}</b>` : '';
-      headExtraActions = `<button type="button" class="wa-head-group-info-btn" data-action="openwaGroupInfo" data-id="${esc(c.id)}" title="查看群成员与群简介">${icon('UsersRound')}<span>群成员</span>${memberBadge}</button>`;
+      const searchBtn = `<button type="button" class="icon-button wa-head-icon-btn${fid.waChatSearchOpen ? ' is-active' : ''}" data-action="waToggleChatSearch" aria-label="搜索群聊记录" title="搜索群聊记录">${icon('Search')}</button>`;
+      headExtraActions = `<button type="button" class="wa-head-group-info-btn" data-action="waToggleInfoPane" data-id="${esc(c.id)}" title="查看群组信息与群简介">${icon('UsersRound')}<span>群信息</span>${memberBadge}</button>${searchBtn}`;
       // Remove 1:1 CRM header actions (安排跟进 & 客户资料) for group chats.
       chat = chat.replace(`<button class="button small" data-action="followup" data-id="${c.id}">${icon('CalendarPlus')}安排跟进</button>`, '')
         .replace(`<button class="icon-button mobile-profile" data-action="profile" data-id="${c.id}" aria-label="查看客户资料">${icon('ContactRound')}</button>`, '');
@@ -3441,7 +3462,17 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
     const mobUrgentRibbon = !isGroup && (h?.overdue || h?.recontact) && !mobCrmOpen
       ? `<button type="button" class="mob-crm-alert ${h.overdue ? 'is-hot' : 'is-warn'}" data-action="mobToggleCrm"><span>${icon(h.overdue ? 'ClockAlert' : 'BellRing')}${h.overdue ? '待办已逾期 · 点击处理跟进' : '已结束跟进客户复联 · 点击处理'}</span>${icon('ChevronDown')}</button>`
       : '';
-    const topBanners = mobUrgentRibbon + connBanner + pinBanner + blockBanner;
+    const chatSearchBar = fid.waChatSearchOpen
+      ? `<div class="wa-inchat-search" role="search">
+          ${icon('Search')}
+          <input type="search" id="wa-inchat-search-input" placeholder="在当前会话中搜索消息…" value="${esc(fid.waChatSearchQuery || '')}" autocomplete="off">
+          <span class="wa-inchat-search-count" id="wa-inchat-search-count"></span>
+          <button type="button" class="icon-button" data-action="waChatSearchStep" data-id="-1" title="上一条" aria-label="上一条">${icon('ChevronUp')}</button>
+          <button type="button" class="icon-button" data-action="waChatSearchStep" data-id="1" title="下一条" aria-label="下一条">${icon('ChevronDown')}</button>
+          <button type="button" class="icon-button" data-action="waToggleChatSearch" title="关闭搜索" aria-label="关闭搜索">${icon('X')}</button>
+        </div>`
+      : '';
+    const topBanners = chatSearchBar + mobUrgentRibbon + connBanner + pinBanner + blockBanner;
     if (topBanners) chat = chat.replace('<div class="messages"', () => topBanners + '<div class="messages"');
     if (isGroup) chat = chat.replace('<section class="chat-pane', '<section class="chat-pane is-group-chat');
     // Append mobile '+' native action tray inside composer (hidden on desktop).
@@ -3729,26 +3760,314 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
     if (event.target.closest?.('#wa-pane-resizer')) applyListWidth(WA_LIST_WIDTH_DEFAULT);
   });
 
+  function waSafeLinkify(raw) {
+    const text = String(raw || '');
+    const parts = text.split(/(https?:\/\/[^\s<>"']+)/gi);
+    return parts.map((p, i) => i % 2 === 1
+      ? `<a class="wa-info-link" href="${esc(p)}" target="_blank" rel="noopener noreferrer">${esc(p)}</a>`
+      : esc(p)).join('').replace(/\n/g, '<br>');
+  }
+
+  function waExtractChatMedia(c) {
+    const msgs = Array.isArray(data.messages[c?.id]) ? data.messages[c.id] : [];
+    const media = [], links = [], docs = [];
+    for (const m of msgs) {
+      if (!m || m.revoked) continue;
+      if (m.media || m.type === 'image' || m.type === 'video') {
+        const mime = String(m.media?.mime || m.mime || '');
+        const isImg = m.type === 'image' || mime.startsWith('image/');
+        const isVid = m.type === 'video' || mime.startsWith('video/');
+        const url = typeof openwaMediaUrl === 'function' && m.wa ? openwaMediaUrl(c, m) : (m.mediaUrl || m.src || '');
+        if (isImg || isVid) media.push({ id: m.id, url, isVid, name: m.media?.name || m.file || (isVid ? '视频' : '图片'), at: m.at });
+        else if (m.type === 'document' || m.file || m.media?.name) docs.push({ id: m.id, url, name: m.media?.name || m.file || '文档', at: m.at });
+      } else if (m.type === 'document' || m.file) {
+        docs.push({ id: m.id, url: typeof openwaMediaUrl === 'function' && m.wa ? openwaMediaUrl(c, m) : '', name: m.file || '文档', at: m.at });
+      }
+      const txt = String(m.text || m.body || '');
+      const urls = txt.match(/https?:\/\/[^\s<>"']+/gi);
+      if (urls) {
+        for (const u of urls) links.push({ url: u, at: m.at, preview: txt.slice(0, 80) });
+      }
+    }
+    return { media: media.reverse(), links: links.reverse(), docs: docs.reverse(), total: media.length + links.length + docs.length };
+  }
+
+  const waInfoCrmCache = new Map();
+  let waInfoHydrateSeq = 0;
+
+  function waRenderInfoCrmTab(box, tab, cust, localC) {
+    if (!box) return;
+    if (!cust) {
+      box.innerHTML = `<div class="wa-info-empty-crm">
+        <p>暂未匹配到统一客户档案</p>
+        <small>发送消息、收到订单或从客户列表建档后将自动关联。</small>
+        <button type="button" class="fid-btn slim blue" data-action="profile" data-id="${esc(localC.id)}" style="margin-top:8px">打开本地档案</button>
+      </div>`;
+      return;
+    }
+    if (tab === 'crm') {
+      const addrLine = cust.address ? [cust.address.street, cust.address.city, cust.address.state, cust.address.country].filter(Boolean).join(', ') : '';
+      const postal = cust.address?.postalCode || cust.address?.postal_code || cust.address?.zip || '';
+      const buyers = Array.from(new Set((cust.stores || []).map(s => s.mediaBuyerLabel || s.mediaBuyer).filter(Boolean))).join(' / ') || '未归属';
+      const firstV = (cust.fingerprints || []).map(f => f.firstVisitedAt).filter(Boolean).sort()[0] || cust.createdAt || '';
+      const fp0 = (cust.fingerprints || [])[0] || null;
+      const fmtList = (arr, kind) => arr && arr.length
+        ? arr.slice(0, 4).map(x => `<div class="wa-info-fp-item">${esc(x.title)}${kind === 'cart' ? ` ×${esc(x.qty || 1)}` : kind === 'view' ? ` (${esc(x.viewCount || 1)}次)` : kind === 'buy' ? ` ×${esc(x.totalQty || 1)}` : ''}</div>`).join('')
+        : '<span class="wa-info-quiet">暂无</span>';
+      const fDate = iso => { if (!iso) return '—'; const d = new Date(iso); return Number.isNaN(d.getTime()) ? String(iso) : d.toLocaleString('zh-CN', { hour12: false }); };
+      box.innerHTML = `
+        <div class="wa-info-crm-head">
+          <div>${cust.tier ? `<span class="crm2-pill is-tier">${esc(cust.tier)} 级</span>` : ''} ${cust.customerStatus ? `<span class="crm2-pill is-paid">${esc(cust.customerStatus === 'converted' ? '已成交' : cust.customerStatus === 'abandoned' ? '弃单' : '自然线索')}</span>` : ''}</div>
+          <button type="button" class="wa-info-text-btn" data-wa-open-full-crm="${esc(cust.id)}">完整档案 ↗</button>
+        </div>
+        ${cust.collisionBanner?.active ? `<div class="wa-info-collision">${esc(cust.collisionBanner.text.replace(/\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z/g, fDate))}</div>` : ''}
+        <div class="wa-info-kv-list">
+          <div><span>姓名</span><strong>${esc(cust.name || '—')}</strong></div>
+          <div><span>手机号</span><strong>${esc((cust.phones || []).join(' / ') || '—')}</strong></div>
+          <div><span>邮箱</span><strong>${esc((cust.emails || []).join(' / ') || '—')}</strong></div>
+          <div><span>归属投手</span><strong>${esc(buyers)}</strong></div>
+          <div><span>地址</span><strong>${esc(addrLine || '未采集')}</strong></div>
+          <div><span>邮编</span><strong>${esc(postal || '未采集')}</strong></div>
+          <div><span>客户生日</span><strong>${esc(cust.birthday || '未填')}</strong></div>
+          <div><span>进站时间</span><strong>${esc(fDate(firstV))}</strong></div>
+        </div>
+        <div class="wa-info-sec-sub">
+          <div class="wa-info-sub-title">关注商品</div>${fmtList(fp0?.followedProducts, 'follow')}
+          <div class="wa-info-sub-title">购物车商品</div>${fmtList(fp0?.cartItems, 'cart')}
+          <div class="wa-info-sub-title">浏览商品</div>${fmtList(fp0?.viewedProducts, 'view')}
+          <div class="wa-info-sub-title">购买商品</div>${fmtList(fp0?.purchasedProducts, 'buy')}
+        </div>`;
+    } else if (tab === 'orders') {
+      const os = cust.orderSummary || { paidCount: 0, totalSpent: '0.00', activeAbandonedCount: 0, inTransitOrExceptionCount: 0 };
+      const orders = (cust.orders || []).slice(0, 8);
+      const stMap = { unfulfilled: '待发货', label_created: '已出单号', in_transit: '运输中', out_for_delivery: '派送中', delivered: '已妥投', exception: '物流异常', expired: '物流超时' };
+      box.innerHTML = `
+        <div class="wa-info-crm-head">
+          <strong>订单汇总</strong>
+          <button type="button" class="wa-info-text-btn" data-wa-open-full-crm="${esc(cust.id)}">全部详情 ↗</button>
+        </div>
+        <div class="wa-info-kpi">
+          <div><span>成交</span><strong>${os.paidCount}</strong></div>
+          <div><span>消费</span><strong>$${esc(os.totalSpent)}</strong></div>
+          <div><span>弃单</span><strong>${os.activeAbandonedCount}</strong></div>
+          <div><span>在途/异常</span><strong>${os.inTransitOrExceptionCount}</strong></div>
+        </div>
+        ${orders.length ? orders.map(o => {
+          const isAb = o.recordKind === 'abandoned' && !o.convertedOrderId;
+          const sh = (o.shipments || [])[0];
+          const fillTxt = isAb && o.checkoutUrl
+            ? `Hi ${cust.name || ''}, here is your checkout link (${o.currency} ${o.amount}): ${o.checkoutUrl}`.trim()
+            : sh ? `${o.orderNumber} (${sh.carrier || 'Carrier'} ${sh.trackingNumber}): ${sh.lastEventText || stMap[sh.status] || sh.status}` : '';
+          return `<div class="wa-info-order-card${isAb ? ' is-abandoned' : ''}">
+            <div class="wa-info-order-top"><strong>${esc(o.orderNumber || o.checkoutId)}</strong><span>$${esc(o.amount)}</span></div>
+            <div class="wa-info-quiet">${esc(o.storeDomain)} · ${esc(isAb ? '未付弃单' : (stMap[o.fulfillmentStatus] || o.fulfillmentStatus || '处理中'))}${o.orderRelationType === 'reship' ? ' · 售后补发' : ''}</div>
+            ${sh ? `<div class="wa-info-quiet">${esc(sh.carrier || '')} ${esc(sh.trackingNumber)}</div>` : ''}
+            ${fillTxt ? `<button type="button" class="wa-info-fill-btn" data-wa-fill-text="${esc(fillTxt)}">${isAb ? '填入恢复链接' : '填入物流状态'}</button>` : ''}
+          </div>`;
+        }).join('') : '<div class="wa-info-quiet" style="padding:12px 0;text-align:center">暂无订单记录</div>'}`;
+    }
+    box.querySelectorAll('[data-wa-open-full-crm]').forEach(b => b.addEventListener('click', () => window.WA_CRM_V2?.open?.(b.dataset.waOpenFullCrm)));
+    box.querySelectorAll('[data-wa-fill-text]').forEach(b => b.addEventListener('click', () => window.WA_CRM_V2?.fillComposer?.(b.dataset.waFillText)));
+  }
+
+  function waHydrateInfoPane(c) {
+    if (!c || !fid.waInfoOpen) return;
+    const isGroup = openwaIsGroup(c);
+    if (isGroup) {
+      const cacheKey = `${c.account}:${c.waChat}`;
+      const acct = account(c.account);
+      if (!openwaGroupInfoCache.has(cacheKey) && c.waChat && acct?.linked && acct?.state === 'online') {
+        openwaCall('GET', `group?account=${encodeURIComponent(c.account)}&chat=${encodeURIComponent(c.waChat)}`).then(res => {
+          openwaGroupInfoCache.set(cacheKey, { at: Date.now(), data: res?.ok && res.group ? res.group : null });
+          if (res?.ok && res.group && fid.waInfoOpen && ui.customer === c.id) render();
+        }).catch(() => {
+          openwaGroupInfoCache.set(cacheKey, { at: Date.now(), data: null });
+        });
+      }
+      return;
+    }
+    const tab = fid.waInfoTab || 'info';
+    if (!window.WA_CRM_V2 || (tab !== 'crm' && tab !== 'orders')) return;
+    const box = document.getElementById('wa-info-crm-slot');
+    if (!box) return;
+    const key = `${c.id}|${c.phone || ''}|${c.email || ''}`;
+    if (waInfoCrmCache.has(key)) {
+      waRenderInfoCrmTab(box, tab, waInfoCrmCache.get(key), c);
+    }
+    const seq = ++waInfoHydrateSeq;
+    window.WA_CRM_V2?.lookupByIdentity?.({ phone: c.phone || '', email: c.email || '', legacyId: c.id }).then(cust => {
+      if (seq !== waInfoHydrateSeq) return;
+      waInfoCrmCache.set(key, cust || null);
+      const cur = document.getElementById('wa-info-crm-slot');
+      if (cur && ui.customer === c.id && fid.waInfoTab === tab) waRenderInfoCrmTab(cur, tab, cust || null, c);
+    }).catch(() => {});
+  }
+
+  function waInfoPaneHTML(c) {
+    if (!c || !fid.waInfoOpen) return '';
+    const isGroup = openwaIsGroup(c);
+    const hasCrmV2 = Boolean(window.WA_CRM_V2);
+    const tab = (isGroup || !hasCrmV2) ? 'info' : (['info', 'crm', 'orders'].includes(fid.waInfoTab) ? fid.waInfoTab : 'info');
+    const starCount = (data.messages[c.id] || []).filter(m => m.starred && !m.revoked).length;
+    const bundle = waExtractChatMedia(c);
+    const mediaExpanded = Boolean(fid.waInfoMediaOpen);
+    const mediaKind = fid.waInfoMediaTab || 'media';
+    const grpInfo = isGroup ? openwaGroupInfoCache.get(`${c.account}:${c.waChat}`)?.data : null;
+    const grpDesc = grpInfo?.description || c.groupDesc || c.description || '';
+    const grpCount = grpInfo?.participantCount || (grpInfo?.participants || []).length || openwaGroupMemberMap(c).size || 0;
+    const allowedTagIds = new Set(myTags().map(t => t.id));
+    const cTags = (c.tags || []).filter(id => allowedTagIds.has(id)).map(id => tag(id)).filter(Boolean);
+    const cGroups = typeof customerGroups === 'function' ? customerGroups(c) : [];
+
+    const tabsHtml = (isGroup || !hasCrmV2) ? '' : `<div class="wa-info-tabs" role="tablist">
+      <button type="button" class="wa-info-tab${tab === 'info' ? ' active' : ''}" data-action="waInfoTab" data-id="info">信息</button>
+      <button type="button" class="wa-info-tab${tab === 'crm' ? ' active' : ''}" data-action="waInfoTab" data-id="crm">客户档案</button>
+      <button type="button" class="wa-info-tab${tab === 'orders' ? ' active' : ''}" data-action="waInfoTab" data-id="orders">订单物流</button>
+    </div>`;
+
+    let bodyHtml = '';
+    if (tab === 'info') {
+      const thumbs = bundle.media.slice(0, 4).map(it => it.url
+        ? `<a class="wa-info-thumb" href="${esc(it.url)}" target="_blank" rel="noopener noreferrer" title="${esc(it.name)}"><img src="${esc(it.url)}" alt="${esc(it.name)}" loading="lazy">${it.isVid ? '<span>▶</span>' : ''}</a>`
+        : `<div class="wa-info-thumb is-placeholder" title="${esc(it.name)}">${icon('Image')}</div>`).join('');
+      const mediaExpandedHtml = mediaExpanded ? `<div class="wa-info-media-panel">
+        <div class="wa-info-media-tabs">
+          <button type="button" class="${mediaKind === 'media' ? 'active' : ''}" data-action="waInfoMediaTab" data-id="media">影音 (${bundle.media.length})</button>
+          <button type="button" class="${mediaKind === 'links' ? 'active' : ''}" data-action="waInfoMediaTab" data-id="links">链接 (${bundle.links.length})</button>
+          <button type="button" class="${mediaKind === 'docs' ? 'active' : ''}" data-action="waInfoMediaTab" data-id="docs">文档 (${bundle.docs.length})</button>
+        </div>
+        ${mediaKind === 'media'
+          ? (bundle.media.length ? `<div class="wa-info-thumb-grid">${bundle.media.slice(0, 12).map(it => it.url ? `<a class="wa-info-thumb" href="${esc(it.url)}" target="_blank" rel="noopener noreferrer"><img src="${esc(it.url)}" alt="${esc(it.name)}" loading="lazy"></a>` : `<div class="wa-info-thumb is-placeholder">${icon('Image')}</div>`).join('')}</div>` : '<div class="wa-info-quiet">暂无图片或视频</div>')
+          : mediaKind === 'links'
+            ? (bundle.links.length ? `<div class="wa-info-link-list">${bundle.links.slice(0, 12).map(l => `<a class="wa-info-link-row" href="${esc(l.url)}" target="_blank" rel="noopener noreferrer">${icon('Link')}<span>${esc(l.url)}</span></a>`).join('')}</div>` : '<div class="wa-info-quiet">暂无链接</div>')
+            : (bundle.docs.length ? `<div class="wa-info-link-list">${bundle.docs.slice(0, 12).map(d => `<div class="wa-info-link-row">${icon('FileText')}<span>${esc(d.name)}</span></div>`).join('')}</div>` : '<div class="wa-info-quiet">暂无文档</div>')}
+      </div>` : (thumbs ? `<div class="wa-info-thumb-grid">${thumbs}</div>` : '');
+
+      bodyHtml = `
+        <div class="wa-info-hero">
+          <div class="wa-info-avatar-lg">${avatar(c)}</div>
+          <h2 class="wa-info-name">${esc(c.name)}</h2>
+          <div class="wa-info-sub">${isGroup ? `群组${grpCount ? ` · ${grpCount} 位成员` : ''}` : esc(c.phone || c.email || '未留号码')}</div>
+          ${!isGroup && c.source ? `<div class="wa-info-sub-muted">${esc(c.source)}${c.campaign ? ' · ' + esc(c.campaign) : ''}</div>` : ''}
+          <div class="wa-info-quick-btns">
+            ${isGroup
+              ? `<button type="button" class="wa-info-circle-btn" data-action="openwaGroupInfo" data-id="${esc(c.id)}"><span>${icon('UsersRound')}</span><small>成员</small></button>`
+              : `<button type="button" class="wa-info-circle-btn" data-action="waInfoOpenFullProfile" data-id="${esc(c.id)}"><span>${icon('ContactRound')}</span><small>档案</small></button>`}
+            <button type="button" class="wa-info-circle-btn" data-action="waToggleChatSearch"><span>${icon('Search')}</span><small>搜索</small></button>
+            ${isGroup ? '' : `<button type="button" class="wa-info-circle-btn" data-action="followup" data-id="${esc(c.id)}"><span>${icon('CalendarPlus')}</span><small>跟进</small></button>`}
+          </div>
+        </div>
+
+        ${isGroup
+          ? `<div class="wa-info-block">
+              <div class="wa-info-block-label">群组描述 / 公告</div>
+              <div class="wa-info-desc">${grpDesc ? waSafeLinkify(grpDesc) : '<span class="wa-info-quiet">暂无群组描述</span>'}</div>
+            </div>`
+          : `<div class="wa-info-block">
+              <div class="wa-info-block-label">备注 / 个性说明</div>
+              <div class="wa-info-note-edit">
+                <textarea id="wa-info-note-input" rows="2" placeholder="点击填写客户备注…">${esc(c.notes || '')}</textarea>
+                <button type="button" class="wa-info-note-save" data-action="waInfoSaveNote" data-id="${esc(c.id)}" title="保存备注" aria-label="保存备注">${icon('Check')}</button>
+              </div>
+              ${c.updatedAt ? `<div class="wa-info-quiet" style="margin-top:4px">更新于 ${esc(openwaLastLabel(c) || '')}</div>` : ''}
+            </div>
+            <div class="wa-info-block">
+              <div class="wa-info-row-btn" data-action="assignTags" data-id="${esc(c.id)}" role="button" tabindex="0">
+                <div class="wa-info-labels-wrap">
+                  ${cTags.length || cGroups.length
+                    ? cTags.map(t => `<span class="wa-info-label-dot"><i class="wa-list-dot ${esc(t.color || 'blue')}"></i>${esc(t.name)}</span>`).join('')
+                      + cGroups.map(g => `<span class="wa-card-group is-${esc(g.color || 'crimson')}">${esc(g.name)}</span>`).join('')
+                    : '<span class="wa-info-quiet">暂无标签，点击添加</span>'}
+                </div>
+                ${icon('ChevronRight')}
+              </div>
+            </div>`}
+
+        <div class="wa-info-block">
+          <button type="button" class="wa-info-row-btn" data-action="waInfoToggleMedia">
+            <span>${icon('Image')}影音内容、链接和文档</span>
+            <span class="wa-info-row-meta">${bundle.total}${icon(mediaExpanded ? 'ChevronDown' : 'ChevronRight')}</span>
+          </button>
+          ${mediaExpandedHtml}
+        </div>
+
+        <div class="wa-info-block">
+          <button type="button" class="wa-info-row-btn" data-action="openwaShowStarred" data-id="${esc(c.id)}">
+            <span>${icon('Star')}已加星标消息</span>
+            <span class="wa-info-row-meta">${starCount || ''}${icon('ChevronRight')}</span>
+          </button>
+          <button type="button" class="wa-info-row-btn" data-action="lcToggleMuteChat" data-id="${esc(c.id)}">
+            <span>${icon(c.muted ? 'Bell' : 'BellOff')}通知设置</span>
+            <span class="wa-info-row-meta">${c.muted ? '已静音' : '开启'}</span>
+          </button>
+          ${isGroup ? '' : `<button type="button" class="wa-info-row-btn" data-action="lcToggleStarChat" data-id="${esc(c.id)}">
+            <span>${icon('Heart')}特别关注</span>
+            <span class="wa-info-row-meta">${c.star ? '已添加' : '未添加'}</span>
+          </button>`}
+          <button type="button" class="wa-info-row-btn" data-action="lcToggleArchiveChat" data-id="${esc(c.id)}">
+            <span>${icon('Archive')}${c.archived ? '取消归档聊天' : '归档聊天'}</span>
+            <span class="wa-info-row-meta">${c.archived ? '已归档' : ''}</span>
+          </button>
+        </div>
+
+        <div class="wa-info-block wa-info-danger-block">
+          ${isGroup ? '' : `<button type="button" class="wa-info-row-btn is-danger" data-action="openwaToggleBlock" data-id="${esc(c.id)}"><span>${icon('Ban')}${c.blocked ? '取消拉黑 ' + esc(c.name) : '拉黑 ' + esc(c.name)}</span></button>`}
+          <button type="button" class="wa-info-row-btn" data-action="lcClearChatMessages" data-id="${esc(c.id)}"><span>${icon('Eraser')}清空聊天</span></button>
+          <button type="button" class="wa-info-row-btn is-danger" data-action="lcRemoveChatPrompt" data-id="${esc(c.id)}"><span>${icon('Trash2')}${isGroup ? '删除群聊会话' : '删除会话 / 移除客户'}</span></button>
+        </div>
+      `;
+    } else {
+      bodyHtml = `<div class="wa-info-crm-slot" id="wa-info-crm-slot"><div class="wa-info-quiet" style="padding:20px;text-align:center">正在加载客户数据…</div></div>`;
+    }
+
+    return `<aside class="wa-info-pane" aria-label="${isGroup ? '群组信息' : '联系人信息'}">
+      <header class="wa-info-head">
+        <button type="button" class="icon-button" data-action="waInfoClose" aria-label="关闭信息栏" title="关闭">${icon('X')}</button>
+        <strong>${isGroup ? '群组信息' : '联系人信息'}</strong>
+      </header>
+      ${tabsHtml}
+      <div class="wa-info-scroll">${bodyHtml}</div>
+    </aside>`;
+  }
+
+  function waApplyInChatSearch(step = 0) {
+    const q = String(fid.waChatSearchQuery || '').trim().toLowerCase();
+    const list = [...document.querySelectorAll('#messages .bubble, #messages .msg, #messages [data-msg-id]')];
+    list.forEach(el => el.classList.remove('wa-search-hit', 'wa-search-current'));
+    const cntEl = document.getElementById('wa-inchat-search-count');
+    if (!q) { if (cntEl) cntEl.textContent = ''; fid.waChatSearchIdx = 0; return; }
+    const hits = list.filter(el => (el.textContent || '').toLowerCase().includes(q));
+    if (!hits.length) { if (cntEl) cntEl.textContent = '0 / 0'; return; }
+    hits.forEach(el => el.classList.add('wa-search-hit'));
+    let idx = Number.isInteger(fid.waChatSearchIdx) ? fid.waChatSearchIdx : hits.length - 1;
+    if (step) idx = (idx + step + hits.length) % hits.length;
+    else idx = Math.min(idx, hits.length - 1);
+    fid.waChatSearchIdx = idx;
+    hits[idx].classList.add('wa-search-current');
+    hits[idx].scrollIntoView({ behavior: 'smooth', block: 'center' });
+    if (cntEl) cntEl.textContent = `${idx + 1} / ${hits.length}`;
+  }
+
   renderInbox = function() {
     waListMenuClose();
     const scope = myAccounts();
     const c = fid.chatOpen ? selectedCustomer() : null;
     const a = openwaVisibleAccount(ui.account);
-    const scopedChats = myCustomers().filter(c => ui.account === 'all' || c.account === ui.account);
-    const scopedDirect = scopedChats.filter(c => !openwaIsGroup(c));
-    const scopedGroups = scopedChats.filter(openwaIsGroup);
+    const scopedChats = myCustomers().filter(ch => ui.account === 'all' || ch.account === ui.account);
+    const activeChats = scopedChats.filter(ch => !ch.archived);
+    const archivedChats = scopedChats.filter(ch => Boolean(ch.archived));
+    const scopedDirect = activeChats.filter(ch => !openwaIsGroup(ch));
+    const scopedGroups = activeChats.filter(openwaIsGroup);
     const hasChat = scopedChats.length > 0;
     if (!hasChat && fid.waSelectMode) { fid.waSelectMode = false; fid.waChecked.clear(); }
     const replyCount = scopedDirect.filter(lcAwaitingReply).length;
     const followCount = scopedDirect.filter(lcNeedsFollowupNow).length;
-    const unreadChats = scopedDirect.filter(c => c.unread > 0).length;
+    const unreadChats = activeChats.filter(ch => ch.unread > 0).length;
     const groupChatCount = scopedGroups.length;
-    const groupUnreadChats = scopedGroups.filter(c => c.unread > 0).length;
-    const starCount = scopedDirect.filter(c => c.star).length;
+    const groupUnreadChats = scopedGroups.filter(ch => ch.unread > 0).length;
+    const starCount = scopedDirect.filter(ch => ch.star).length;
     const visibleList = hasChat ? filteredConversations() : [];
-    const visibleUnread = visibleList.filter(c => c.unread > 0).length;
-    const isNarrowed = Boolean(ui.query.trim() || ui.conversationFilter !== 'all');
-    const clearLabel = `${isNarrowed ? '清当前未读' : '清未读'} (${visibleUnread})`;
+    const visibleUnread = visibleList.filter(ch => ch.unread > 0).length;
     const visibleTags = myTags();
     const tagCounts = new Map();
     for (const t of visibleTags) tagCounts.set(t.id, 0);
@@ -3769,56 +4088,84 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
       if (y.id === activeGroupId) return 1;
       return (groupCounts.get(y.id) || 0) - (groupCounts.get(x.id) || 0);
     });
-    const MAX_INLINE_GROUPS = 4;
+    const MAX_INLINE_GROUPS = 3;
     const inlineGroups = sortedGroups.slice(0, MAX_INLINE_GROUPS);
     const hiddenGroups = Math.max(0, sortedGroups.length - inlineGroups.length);
-    const builtInChips = [['all', '全部', 0], ['unread', '未读', unreadChats], ['reply', '待我回复', replyCount], ['followup', '待跟进', followCount], ...(groupChatCount ? [['groups', '群聊', groupChatCount]] : []), ['star', '特别关注', starCount]].map(([id, label, count]) => `<button type="button" class="fid-wa-filter-chip${ui.conversationFilter === id ? ' active' : ''}" data-action="conversationFilter" data-id="${id}" aria-pressed="${ui.conversationFilter === id}">${label}${count ? `<b>${count}</b>` : ''}${id === 'groups' && groupUnreadChats ? `<i class="wa-chip-unread-dot" aria-label="${groupUnreadChats} 个群有未读" title="${groupUnreadChats} 个群有未读"></i>` : ''}</button>`).join('');
+    const builtInChips = [
+      ['all', '所有', 0],
+      ['unread', '未读', unreadChats],
+      ['star', '特别关注', starCount],
+      ...(groupChatCount ? [['groups', '群组', groupChatCount]] : []),
+      ...(replyCount ? [['reply', '待回复', replyCount]] : []),
+      ...(followCount ? [['followup', '待跟进', followCount]] : []),
+    ].map(([id, label, count]) => `<button type="button" class="fid-wa-filter-chip${ui.conversationFilter === id ? ' active' : ''}" data-action="conversationFilter" data-id="${id}" aria-pressed="${ui.conversationFilter === id}">${label}${count ? `<b>${count}</b>` : ''}${id === 'groups' && groupUnreadChats ? `<i class="wa-chip-unread-dot" aria-label="${groupUnreadChats} 个群有未读" title="${groupUnreadChats} 个群有未读"></i>` : ''}</button>`).join('');
     const tagMenuChip = activeTag
-      ? `<button type="button" class="fid-wa-filter-chip is-tag-filter active" id="wa-tag-filter-btn" data-action="waTagMenuToggle" aria-haspopup="menu" aria-expanded="false" title="当前按标签筛选：${esc(activeTag.name)}（点击切换或清除）"><span class="wa-list-dot ${esc(activeTag.color || 'blue')}"></span><span class="wa-filter-name">${esc(activeTag.name)}</span>${tagCounts.get(activeTag.id) ? `<b>${tagCounts.get(activeTag.id)}</b>` : ''}${icon('ChevronDown')}</button>`
-      : `<button type="button" class="fid-wa-filter-chip is-tag-filter" id="wa-tag-filter-btn" data-action="waTagMenuToggle" aria-haspopup="menu" aria-expanded="false" title="按标签筛选会话">${icon('Tag')}<span>标签</span>${icon('ChevronDown')}</button>`;
+      ? `<button type="button" class="fid-wa-filter-chip is-tag-filter active" id="wa-tag-filter-btn" data-action="waTagMenuToggle" aria-haspopup="menu" aria-expanded="false" title="当前按标签筛选：${esc(activeTag.name)}"><span class="wa-list-dot ${esc(activeTag.color || 'blue')}"></span><span class="wa-filter-name">${esc(activeTag.name)}</span>${tagCounts.get(activeTag.id) ? `<b>${tagCounts.get(activeTag.id)}</b>` : ''}</button>`
+      : (visibleTags.length ? `<button type="button" class="fid-wa-filter-chip is-tag-filter" id="wa-tag-filter-btn" data-action="waTagMenuToggle" aria-haspopup="menu" aria-expanded="false" title="按标签筛选">${icon('Tag')}<span>标签</span></button>` : '');
     const groupChips = inlineGroups.map(g => {
       const key = 'group:' + g.id;
       const cnt = groupCounts.get(g.id) || 0;
       const active = ui.conversationFilter === key;
-      return `<button type="button" class="fid-wa-filter-chip is-group${active ? ' active' : ''}" data-action="conversationFilter" data-id="${esc(key)}" aria-pressed="${active}" title="分组：${esc(g.name)}"><span class="wa-list-dot ${esc(g.color || 'crimson')}"></span><span class="wa-filter-name">${esc(g.name)}</span>${cnt ? `<b>${cnt}</b>` : ''}</button>`;
+      return `<button type="button" class="fid-wa-filter-chip is-group${active ? ' active' : ''}" data-action="conversationFilter" data-id="${esc(key)}" aria-pressed="${active}" title="列表：${esc(g.name)}"><span class="wa-list-dot ${esc(g.color || 'crimson')}"></span><span class="wa-filter-name">${esc(g.name)}</span>${cnt ? `<b>${cnt}</b>` : ''}</button>`;
     }).join('');
-    const moreChip = `<button type="button" class="fid-wa-filter-chip fid-wa-filter-more${hiddenGroups ? ' has-more' : ''}" id="wa-list-more-btn" data-action="waListMenuToggle" aria-haspopup="menu" aria-expanded="false" title="${groups.length ? '全部分组与更多筛选' : '新建或管理分组'}">${hiddenGroups ? `<small>+${hiddenGroups}</small>` : ''}${icon('ChevronDown')}</button>`;
-    const filterPills = hasChat ? `<div class="fid-wa-filters" role="group" aria-label="会话筛选">${builtInChips}${tagMenuChip}${groupChips}${moreChip}</div>` : '';
+    const moreChip = `<button type="button" class="fid-wa-filter-chip fid-wa-filter-more${hiddenGroups ? ' has-more' : ''}" id="wa-list-more-btn" data-action="waListMenuToggle" aria-haspopup="menu" aria-expanded="false" title="更多列表与分组">${hiddenGroups ? `<small>+${hiddenGroups}</small>` : ''}${icon('ChevronDown')}</button>`;
+    const filterPills = hasChat && ui.conversationFilter !== 'archived'
+      ? `<div class="fid-wa-filters" role="group" aria-label="会话筛选">${builtInChips}${groupChips}${tagMenuChip}${moreChip}</div>`
+      : '';
     const scopedIds = new Set(scopedChats.map(x => x.id));
     for (const id of [...fid.waChecked]) if (!scopedIds.has(id)) fid.waChecked.delete(id);
     const checkedCount = fid.waChecked.size;
     const allVisibleChecked = visibleList.length > 0 && visibleList.every(x => fid.waChecked.has(x.id));
-    const actionBar = fid.waSelectMode && hasChat
+    const selectBar = fid.waSelectMode && hasChat
       ? `<div class="wa-select-bar" role="region" aria-label="批量选择会话">
           <button type="button" class="wa-select-close" data-action="waExitSelect" aria-label="退出多选" title="退出多选">${icon('X')}</button>
           <span class="wa-select-count">已选 ${checkedCount}</span>
           <button type="button" class="wa-select-all" data-action="waSelectAll">${allVisibleChecked ? '取消全选' : '全选'}</button>
-          <button type="button" class="wa-select-add" data-action="waBatchAssignGroup" ${checkedCount ? '' : 'disabled'} title="批量加入分组">${icon('Layers')}<span>分组</span></button>
+          <button type="button" class="wa-select-add" data-action="waBatchAssignGroup" ${checkedCount ? '' : 'disabled'} title="批量加入列表">${icon('Layers')}<span>列表</span></button>
           <button type="button" class="wa-select-add is-tag" data-action="waBatchAssignTag" ${checkedCount ? '' : 'disabled'} title="批量打标签">${icon('Tag')}<span>标签</span></button>
         </div>`
-      : `<div class="fid-wa-conversation-actions">${fidButton('新建会话','addCustomer','SquarePen','',scope.length?'':'disabled')}${fidButton('多选','waEnterSelect','CheckCircle2','wa-batch-trigger',hasChat?'title="多选会话批量分组或打标签"':'disabled')}</div>`;
+      : '';
+    const archivedStrip = ui.conversationFilter === 'archived'
+      ? `<button type="button" class="wa-archived-bar is-active" data-action="conversationFilter" data-id="all">${icon('ArrowLeft')}<span>返回全部对话</span><b>${archivedChats.length}</b></button>`
+      : (archivedChats.length ? `<button type="button" class="wa-archived-bar" data-action="conversationFilter" data-id="archived">${icon('Archive')}<span>已归档</span><b>${archivedChats.length}</b></button>` : '');
+    const acctSelect = `<select class="fid-select fid-wa-select${scope.length <= 1 ? ' is-single' : ''}" id="account-filter" aria-label="按 WhatsApp 账号查看">
+      ${option('all', scope.length ? (manager() ? '全部号码' : '全部号码') : '未绑号', ui.account)}
+      ${scope.map(ac => option(ac.id, ac.name + (ac.state === 'online' ? '' : ' · ' + openwaState(ac)), ui.account)).join('')}
+    </select>`;
     const blank = scope.length
-      ? (hasChat ? '选择左侧的会话开始聊天' : '这个号码还没有会话') : '扫码绑定后开始聊天';
+      ? (hasChat ? '选择左侧对话开始沟通' : '当前号码还没有会话') : '扫码绑定后开始聊天';
     const blankBanner = !c ? openwaConnBannerHTML(null) : '';
     const rows = hasChat ? conversationRows() : (scope.length ? '<div class="fid-wa-empty">还没有会话</div>'
       : `<div class="fid-wa-empty">${fidButton('前往号码管理','fidWaTab','Smartphone','tint',fidActionID('numbers'))}</div>`);
+    const infoOpen = Boolean(c && fid.waInfoOpen);
+    setTimeout(() => {
+      if (infoOpen) waHydrateInfoPane(c);
+      if (fid.waChatSearchOpen && fid.waChatSearchQuery) waApplyInChatSearch(0);
+    }, 0);
     return `<section class="inbox-page fid-wa"><h1 class="sr-only">会话管理</h1>
-      <div class="inbox-layout ${ui.mobileChat&&c?'mobile-chat':'mobile-list'}">
+      <div class="inbox-layout ${ui.mobileChat&&c?'mobile-chat':'mobile-list'}${infoOpen ? ' is-info-open' : ''}">
         <section class="conversation-pane" aria-label="会话列表"><div class="conversation-top">
           ${lcWakeBannerHTML()}
-          <select class="fid-select fid-wa-select" id="account-filter" aria-label="按 WhatsApp 账号查看">
-            ${option('all',scope.length?(manager()?'全部团队号码':'我的全部号码'):'还没有号码',ui.account)}
-            ${scope.map(a=>option(a.id,a.name+(a.state==='online'?'':' · '+openwaState(a)),ui.account)).join('')}
-          </select>
-          <div class="fid-wa-search-row">
-            <input class="fid-input fid-wa-search" id="conversation-search" aria-label="搜索会话" placeholder="搜索号码或名字" value="${esc(ui.query)}" ${hasChat?'':'disabled'}>
-            ${hasChat && visibleUnread ? `<button type="button" class="fid-wa-clear-unread" data-action="fidClearAllUnread" title="${isNarrowed ? '仅清空当前筛选可见会话的本地未读（不影响手机端）' : '清空当前账号下全部会话的本地未读（不影响手机端）'}">${clearLabel}</button>` : ''}
+          <div class="wa-pane-header">
+            <div class="wa-pane-title-group">
+              <strong class="wa-brand-title">WhatsApp</strong>
+              ${scope.length > 1 ? acctSelect : ''}
+            </div>
+            <div class="wa-pane-head-actions">
+              <button type="button" class="wa-head-dot-btn" id="wa-header-more-btn" data-action="waHeaderMenuToggle" data-unread="${visibleUnread}" data-archived="${archivedChats.length}" aria-label="更多操作" title="更多操作">${icon('EllipsisVertical')}</button>
+              <button type="button" class="wa-new-chat-circle" data-action="addCustomer" aria-label="新建聊天" title="新建聊天" ${scope.length ? '' : 'disabled'}>${icon('Plus')}</button>
+            </div>
+          </div>
+          <div class="wa-search-pill">
+            ${icon('Search')}
+            <input class="fid-wa-search" id="conversation-search" aria-label="搜索会话" placeholder="搜索或开始新聊天" value="${esc(ui.query)}" ${hasChat?'':'disabled'}>
           </div>
           ${filterPills}
-          ${actionBar}
+          ${selectBar}
           ${!hasChat&&a&&a.state!=='online'?`<div class="openwa-empty-action">${fidButton(a.state==='reconnect'?'重新连接':'扫码绑定','connect','RefreshCw','tint',fidActionID(a.id))}</div>`:''}
-        </div><div class="conversation-list" id="conversation-list">${rows}</div><div class="wa-pane-resizer" id="wa-pane-resizer" role="separator" aria-orientation="vertical" aria-label="调整会话列表宽度" title="拖动调整会话列表宽度（双击恢复默认）"></div></section>
+        </div><div class="conversation-list" id="conversation-list">${archivedStrip}${rows}</div><div class="wa-pane-resizer" id="wa-pane-resizer" role="separator" aria-orientation="vertical" aria-label="调整会话列表宽度" title="拖动调整会话列表宽度（双击恢复默认）"></div></section>
         ${c?chatHTML(c):`<section class="chat-pane fid-chat-blank">${blankBanner}<div>${icon('MessageCircle')}<span>${blank}</span><small>客户给你的号码发消息后，会话会显示在这里</small></div></section>`}
+        ${waInfoPaneHTML(c)}
         ${toolsRailHTML(c)}
       </div></section>`;
   };
@@ -4679,8 +5026,14 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
         const copyBtn = m.phoneStr
           ? `<button type="button" class="icon-button wa-grp-copy" data-wa-copy-phone="${esc(m.phoneStr)}" title="复制号码 ${esc(m.phoneStr)}" aria-label="复制号码 ${esc(m.phoneStr)}">${icon('Copy')}</button>`
           : '';
+        const memberChat = openwaSenderChatId({ author: m.id, senderPhone: m.num });
+        const memberAvatar = avatar({
+          name: m.displayName,
+          color: tones[h % tones.length],
+          ...(c?.account && memberChat ? { account: c.account, waChat: memberChat } : {}),
+        }, 'small');
         return `<li class="wa-grp-member-row">
-          <span class="avatar small ${tones[h % tones.length]}">${esc(initial(m.displayName))}</span>
+          ${memberAvatar}
           <div class="wa-grp-member-main">
             <div class="wa-grp-member-name"><strong>${esc(m.displayName)}</strong>${roleTag}${selfTag}</div>
             ${sub}
@@ -7271,6 +7624,70 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
     openwaGroupInfo:id=>openwaOpenGroupInfo(id),
     openwaToggleBlock:id=>openwaToggleBlock(id),
     openwaImportWaLabels:()=>openwaImportWaLabels(),
+    waToggleInfoPane: () => {
+      fid.waInfoOpen = !fid.waInfoOpen;
+      if (fid.waInfoOpen && !fid.waInfoTab) fid.waInfoTab = 'info';
+      render();
+    },
+    waInfoClose: () => {
+      fid.waInfoOpen = false;
+      render();
+    },
+    waInfoTab: id => {
+      fid.waInfoTab = id || 'info';
+      render();
+    },
+    waInfoToggleMedia: () => {
+      fid.waInfoMediaOpen = !fid.waInfoMediaOpen;
+      render();
+    },
+    waInfoMediaTab: id => {
+      fid.waInfoMediaTab = id || 'media';
+      fid.waInfoMediaOpen = true;
+      render();
+    },
+    waInfoSaveNote: id => {
+      const c = customer(id);
+      const inp = document.getElementById('wa-info-note-input');
+      if (!c || !inp) return;
+      c.notes = inp.value.trim();
+      c.updatedAt = new Date().toISOString();
+      persist();
+      toast('备注已保存');
+    },
+    waInfoOpenFullProfile: async id => {
+      const c = customer(id);
+      if (!c) return;
+      const found = await window.WA_CRM_V2?.lookupByIdentity?.({ phone: c.phone || '', email: c.email || '', legacyId: c.id });
+      if (found?.id) window.WA_CRM_V2.open(found.id);
+      else fidActions.profile?.(id);
+    },
+    waToggleChatSearch: () => {
+      fid.waChatSearchOpen = !fid.waChatSearchOpen;
+      if (!fid.waChatSearchOpen) fid.waChatSearchQuery = '';
+      render();
+      if (fid.waChatSearchOpen) setTimeout(() => document.getElementById('wa-inchat-search-input')?.focus(), 20);
+    },
+    waChatSearchStep: dir => waApplyInChatSearch(Number(dir) || 1),
+    waHeaderMenuToggle: (_, btn) => {
+      const existing = document.querySelector('.wa-list-popover[data-header-menu]');
+      waListMenuClose();
+      if (existing) return;
+      const pop = document.createElement('div');
+      pop.className = 'wa-list-popover chat-menu';
+      pop.dataset.headerMenu = '1';
+      pop.setAttribute('role', 'menu');
+      const unreadN = Number(btn?.dataset?.unread || 0);
+      const archN = Number(btn?.dataset?.archived || 0);
+      pop.innerHTML =
+        `<button type="button" class="chat-menu-item" data-action="waEnterSelect">${icon('CheckCircle2')}选择对话（批量管理）</button>`
+        + `<button type="button" class="chat-menu-item" data-action="conversationFilter" data-id="${ui.conversationFilter === 'archived' ? 'all' : 'archived'}">${icon('Archive')}${ui.conversationFilter === 'archived' ? '返回全部对话' : `已归档对话${archN ? ` (${archN})` : ''}`}</button>`
+        + (unreadN ? `<button type="button" class="chat-menu-item" data-action="fidClearAllUnread">${icon('CheckCheck')}清空当前未读 (${unreadN})</button>` : '')
+        + `<button type="button" class="chat-menu-item" data-action="openwaImportWaLabels">${icon('Tags')}同步 WA Business 标签</button>`;
+      document.body.append(pop);
+      paintIcons(pop);
+      waPlacePopover(pop, btn);
+    },
     removeAttachment:id=>{
       const c = selectedCustomer(), held = c && openwaFiles.get(c.id);
       if (!held || held.sending || !held.list[Number(id)]) return;
@@ -7287,7 +7704,23 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
   addEventListener('pagehide', () => {
     if (openwaPairing && !openwaPairing.done) openwaStopScan(openwaPairing.accountId, { keepalive: true });
   });
+  document.addEventListener('input', event => {
+    if (event.target?.id === 'wa-inchat-search-input') {
+      fid.waChatSearchQuery = event.target.value;
+      waApplyInChatSearch(0);
+    }
+  });
   document.addEventListener('click', event => {
+    const headPerson = !openwaIsMobile() && event.target.closest?.('.fid-wa .chat-heading .chat-person, .fid-wa .chat-heading > .avatar');
+    if (headPerson && !event.target.closest('button, a, select, input')) {
+      const c = selectedCustomer();
+      if (c) {
+        fid.waInfoOpen = !fid.waInfoOpen;
+        if (fid.waInfoOpen && !fid.waInfoTab) fid.waInfoTab = 'info';
+        render();
+        return;
+      }
+    }
     if (event.target.closest?.('[data-action="refreshUI"]') && openwaServer?.configured) {
       openwaCall('POST', 'sync', {}).catch(() => {});
     }
@@ -8743,6 +9176,28 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
     if (recontact) parts.push(`${recontact} 位复联待处理`);
     return `<div class="lc-wake-banner" role="status"><span>${icon('Bell')}你有 ${parts.join('，')}</span><button type="button" class="link" data-action="lcWakeAction" data-id="${dueNow ? 'followup' : 'recontact'}">立即查看</button><button type="button" class="lc-wake-close" data-action="lcWakeDismiss" aria-label="关闭提醒" title="本次会话不再提醒">×</button></div>`;
   }
+  function lcPreviewStatusHTML(m) {
+    if (!m || m.side !== 'out' || m.revoked) return '';
+    const st = m.status || 'sent';
+    if (st === 'sending') {
+      return `<span class="wa-preview-tick is-sending" title="发送中" aria-label="发送中">${icon('Clock3')}</span>`;
+    }
+    if (st === 'failed') {
+      return `<span class="wa-preview-tick is-failed" title="未发送（发送失败）" aria-label="未发送">${icon('TriangleAlert')}<small>未发送</small></span>`;
+    }
+    if (st === 'unknown') {
+      return `<span class="wa-preview-tick is-warn" title="发送结果待确认" aria-label="待确认">${icon('ClockAlert')}<small>待确认</small></span>`;
+    }
+    if (st === 'read' || st === 'played') {
+      const tip = st === 'played' ? '已播放' : '已读';
+      const label = st === 'played' ? '已播' : '已读';
+      return `<span class="wa-preview-tick is-read" title="${tip}" aria-label="${tip}">${icon('CheckCheck')}<small>${label}</small></span>`;
+    }
+    if (st === 'delivered') {
+      return `<span class="wa-preview-tick is-delivered" title="已送达" aria-label="已送达">${icon('CheckCheck')}</span>`;
+    }
+    return `<span class="wa-preview-tick is-sent" title="已发送" aria-label="已发送">${icon('Check')}</span>`;
+  }
   conversationRows = function() {
     const selecting = Boolean(fid.waSelectMode);
     return filteredConversations().map(c => {
@@ -8753,34 +9208,48 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
       const checkEl = selecting ? `<span class="wa-row-check${checked ? ' checked' : ''}" aria-hidden="true">${checked ? icon('Check') : ''}</span>` : '';
       const isGroup = openwaIsGroup(c);
       const previewText = isGroup && typeof openwaGroupPreview === 'function' ? openwaGroupPreview(c) : c.preview;
-      return `<button type="button" class="conversation ${selected}${selecting ? ' is-select-mode' : ''}${checked ? ' is-checked' : ''}${isGroup ? ' is-group-chat' : ''}" aria-label="${selecting ? (checked ? '取消选择' : '选择') : '打开'}${esc(c.name)}的${isGroup ? '群聊' : '会话'}${c.pinned ? '（已置顶）' : ''}" ${selecting ? `aria-pressed="${checked}"` : ''} data-action="${action}" data-id="${esc(c.id)}">
+      const lastMsg = lcLastRealMsg(data.messages[c.id]);
+      const tickHtml = lcPreviewStatusHTML(lastMsg);
+      const groupsHtml = lcConversationGroups(c);
+      const waitHtml = lcWaitBadgeHTML(c);
+      const acctDot = lcNumberDot(a);
+      const showAcctName = myAccounts().length > 1 && ui.account === 'all' && a?.name;
+      const metaRow = (groupsHtml || waitHtml || acctDot || showAcctName)
+        ? `<span class="conversation-account">${groupsHtml}${(acctDot || showAcctName) ? `<span>${acctDot}${esc(showAcctName ? a.name : '')}</span>` : ''}${waitHtml}</span>`
+        : '';
+      const hasUnread = Number(c.unread) > 0;
+      const chevron = selecting ? '' : `<span class="wa-row-chevron" data-chat-menu-trigger="${esc(c.id)}" title="更多操作" aria-hidden="true">${icon('ChevronDown')}</span>`;
+      return `<button type="button" class="conversation ${selected}${hasUnread ? ' has-unread' : ''}${c.muted ? ' is-muted' : ''}${selecting ? ' is-select-mode' : ''}${checked ? ' is-checked' : ''}${isGroup ? ' is-group-chat' : ''}" aria-label="${selecting ? (checked ? '取消选择' : '选择') : '打开'}${esc(c.name)}的${isGroup ? '群聊' : '会话'}${c.pinned ? '（已置顶）' : ''}" ${selecting ? `aria-pressed="${checked}"` : ''} data-action="${action}" data-id="${esc(c.id)}">
         ${checkEl}
         ${avatar(c)}
         <span class="conversation-main">
           <span class="conversation-line">
             <span class="conversation-title-wrap"><strong class="conversation-name">${esc(c.name)}</strong>${isGroup ? '<span class="wa-group-badge">群聊</span>' : (lcTier(c) ? lcTierBadge(c) : '')}${c.star ? `<span class="conversation-star" title="特别关注">${icon('Star')}</span>` : ''}${lcConversationTags(c)}</span>
-            <span class="conversation-time-wrap"><time>${esc(openwaLastLabel(c))}</time>${c.pinned ? `<span class="conversation-pin" title="已置顶">${icon('Pin')}</span>` : ''}</span>
+            <span class="conversation-time-wrap${hasUnread ? ' is-unread' : ''}"><time>${esc(openwaLastLabel(c))}</time>${c.pinned ? `<span class="conversation-pin" title="已置顶">${icon('Pin')}</span>` : ''}</span>
           </span>
-          <span class="conversation-preview"><span>${esc(previewText)}</span>${c.unread ? `<span class="unread">${c.unread}</span>` : ''}</span>
-          <span class="conversation-account">
-            ${lcConversationGroups(c)}
-            <span>${lcNumberDot(a)}${esc(ui.account === 'all' ? a?.name : aiLanguageLabel(c))}</span>
-            ${lcWaitBadgeHTML(c)}
-          </span>
+          <span class="conversation-preview"><span class="wa-preview-body">${tickHtml}<span class="wa-preview-text">${esc(previewText)}</span></span><span class="wa-preview-end">${c.muted ? `<span class="conversation-muted" title="已静音通知">${icon('BellOff')}</span>` : ''}${hasUnread ? `<span class="unread">${c.unread}</span>` : ''}${chevron}</span></span>
+          ${metaRow}
         </span>
       </button>`;
-    }).join('') || empty('没有匹配会话', '切换筛选，或清空搜索后再试。');
+    }).join('') || empty(ui.conversationFilter === 'archived' ? '没有已归档会话' : '没有匹配会话', ui.conversationFilter === 'archived' ? '在会话上右键选择「归档聊天」即可收纳到这里。' : '切换筛选，或清空搜索后再试。');
   };
 
-  // ---- pinning chats (plan 061) & accurate "待我回复" / "待跟进" / list-tag filtering ----
+  // ---- pinning chats (plan 061) & accurate "待我回复" / "待跟进" / "已归档" / list-tag filtering ----
   const lcFilteredConversations = filteredConversations;
   filteredConversations = function() {
     let list;
+    if (ui.conversationFilter === 'archived') {
+      const prev = ui.conversationFilter;
+      ui.conversationFilter = 'all';
+      list = lcFilteredConversations().filter(c => Boolean(c.archived));
+      ui.conversationFilter = prev;
+      return [...list.filter(c => c.pinned), ...list.filter(c => !c.pinned)];
+    }
     if (ui.conversationFilter.startsWith('group:')) {
       const groupId = ui.conversationFilter.slice(6);
       const prev = ui.conversationFilter;
       ui.conversationFilter = 'all';
-      const base = lcFilteredConversations();
+      const base = lcFilteredConversations().filter(c => !c.archived);
       if (typeof myChatGroups === 'function' && myChatGroups().some(g => g.id === groupId)) {
         ui.conversationFilter = prev;
         list = base.filter(c => Array.isArray(c.groups) && c.groups.includes(groupId));
@@ -8791,7 +9260,7 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
       const tagId = ui.conversationFilter.slice(4);
       const prev = ui.conversationFilter;
       ui.conversationFilter = 'all';
-      const base = lcFilteredConversations();
+      const base = lcFilteredConversations().filter(c => !c.archived);
       if (myTags().some(t => t.id === tagId)) {
         ui.conversationFilter = prev;
         list = base.filter(c => Array.isArray(c.tags) && c.tags.includes(tagId));
@@ -8801,17 +9270,19 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
     } else if (ui.conversationFilter === 'groups') {
       const prev = ui.conversationFilter;
       ui.conversationFilter = 'all';
-      list = lcFilteredConversations().filter(openwaIsGroup);
+      list = lcFilteredConversations().filter(c => !c.archived && openwaIsGroup(c));
       ui.conversationFilter = prev;
     } else if (ui.conversationFilter === 'reply' || ui.conversationFilter === 'followup') {
       const prev = ui.conversationFilter;
       ui.conversationFilter = 'all';
-      list = lcFilteredConversations().filter(c => !openwaIsGroup(c) && (prev === 'reply' ? lcAwaitingReply(c) : lcNeedsFollowupNow(c)));
+      list = lcFilteredConversations().filter(c => !c.archived && !openwaIsGroup(c) && (prev === 'reply' ? lcAwaitingReply(c) : lcNeedsFollowupNow(c)));
       ui.conversationFilter = prev;
     } else {
-      list = lcFilteredConversations().filter(c => !openwaIsGroup(c));
+      list = lcFilteredConversations().filter(c => !c.archived);
+      if (ui.conversationFilter !== 'all' && ui.conversationFilter !== 'unread') {
+        list = list.filter(c => !openwaIsGroup(c));
+      }
     }
-    if (ui.conversationFilter !== 'groups') list = list.filter(c => !openwaIsGroup(c));
     return [...list.filter(c => c.pinned), ...list.filter(c => !c.pinned)];
   };
   let lcChatMenuOpenedAt = 0;
@@ -8832,12 +9303,22 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
     menu.setAttribute('role', 'menu');
     menu.setAttribute('aria-label', `${c.name}的会话`);
     const isGroup = openwaIsGroup(c);
+    const hasUnread = Number(c.unread) > 0;
     menu.innerHTML = (mobile ? `<span class="wa-sheet-handle" aria-hidden="true"></span><div class="chat-menu-head"><strong>${esc(c.name)}</strong><small>${esc(isGroup ? 'WhatsApp 群聊' : (c.phone || ''))}</small></div>` : '')
-      + (isGroup ? '' : `<button type="button" class="chat-menu-item" role="menuitem" data-group-chat="${esc(c.id)}">${icon('Layers')}设置分组</button>`)
-      + (isGroup ? '' : `<button type="button" class="chat-menu-item" role="menuitem" data-tag-chat="${esc(c.id)}">${icon('Tag')}设置标签</button>`)
+      + `<button type="button" class="chat-menu-item" role="menuitem" data-info-chat="${esc(c.id)}">${icon(isGroup ? 'UsersRound' : 'UserRoundPlus')}${isGroup ? '群组信息' : '联系人信息'}</button>`
+      + `<button type="button" class="chat-menu-item" role="menuitem" data-archive-chat="${esc(c.id)}">${icon('Archive')}${c.archived ? '取消归档' : '归档聊天'}</button>`
+      + `<button type="button" class="chat-menu-item" role="menuitem" data-mute-chat="${esc(c.id)}">${icon(c.muted ? 'Bell' : 'BellOff')}${c.muted ? '取消静音' : '静音通知'}</button>`
       + `<button type="button" class="chat-menu-item" role="menuitem" data-pin-chat="${esc(c.id)}">${icon(c.pinned ? 'PinOff' : 'Pin')}${c.pinned ? '取消置顶' : '置顶'}</button>`
+      + `<button type="button" class="chat-menu-item" role="menuitem" data-unread-chat="${esc(c.id)}">${icon('Mail')}${hasUnread ? '标记为已读' : '标记为未读'}</button>`
+      + (isGroup ? '' : `<button type="button" class="chat-menu-item" role="menuitem" data-star-chat="${esc(c.id)}">${icon('Heart')}${c.star ? '移出“特别关注”' : '添加到“特别关注”'}</button>`)
+      + (isGroup ? '' : `<button type="button" class="chat-menu-item" role="menuitem" data-group-chat="${esc(c.id)}">${icon('Layers')}更改列表</button>`)
+      + (isGroup ? '' : `<button type="button" class="chat-menu-item" role="menuitem" data-tag-chat="${esc(c.id)}">${icon('Tag')}设置标签</button>`)
       + (isGroup ? '' : `<button type="button" class="chat-menu-item" role="menuitem" data-select-chat="${esc(c.id)}">${icon('CheckCircle2')}多选会话</button>`)
       + (!isGroup && (lcAwaitingReply(c) || lcIsRecontact(c)) ? `<button type="button" class="chat-menu-item" role="menuitem" data-ack-chat="${esc(c.id)}">${icon('Check')}标为无需回复</button>` : '')
+      + `<div class="chat-menu-sep" role="separator"></div>`
+      + (isGroup ? '' : `<button type="button" class="chat-menu-item${c.blocked ? '' : ' is-danger'}" role="menuitem" data-block-chat="${esc(c.id)}">${icon('Ban')}${c.blocked ? '取消拉黑' : '拉黑'}</button>`)
+      + `<button type="button" class="chat-menu-item" role="menuitem" data-clear-chat="${esc(c.id)}">${icon('Eraser')}清空聊天</button>`
+      + `<button type="button" class="chat-menu-item is-danger" role="menuitem" data-remove-chat="${esc(c.id)}">${icon('Trash2')}${isGroup ? '删除群聊会话' : '删除会话 / 移除客户'}</button>`
       + (mobile ? '<button type="button" class="msg-sheet-cancel" data-chat-menu-cancel="1">取消</button>' : '');
     if (mobile) {
       const bd = document.createElement('div');
@@ -8931,8 +9412,189 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
     document.addEventListener('touchend', cancelChatPress, { passive: true });
     document.addEventListener('touchcancel', cancelChatPress, { passive: true });
   }
+  function lcToggleArchiveChat(id) {
+    const c = customer(id);
+    lcChatMenuClose();
+    if (!c) return;
+    const prev = Boolean(c.archived);
+    if (prev) delete c.archived;
+    else c.archived = true;
+    if (prev && ui.conversationFilter === 'archived' && !myCustomers().some(x => x.archived)) {
+      ui.conversationFilter = 'all';
+    }
+    persist();
+    render();
+    toast(prev ? `已取消归档「${c.name}」` : `已归档「${c.name}」`, () => {
+      if (prev) c.archived = true; else delete c.archived;
+      persist(); render();
+      toast('已撤销归档操作');
+    });
+  }
+  function lcToggleMuteChat(id) {
+    const c = customer(id);
+    lcChatMenuClose();
+    if (!c) return;
+    const prev = Boolean(c.muted);
+    if (prev) delete c.muted;
+    else c.muted = true;
+    persist();
+    render();
+    toast(prev ? `已恢复「${c.name}」的通知` : `已静音「${c.name}」的通知`);
+  }
+  function lcToggleUnreadChat(id) {
+    const c = customer(id);
+    lcChatMenuClose();
+    if (!c) return;
+    const wasUnread = Number(c.unread) > 0;
+    c.unread = wasUnread ? 0 : 1;
+    persist();
+    render();
+    toast(wasUnread ? `已将「${c.name}」标为已读` : `已将「${c.name}」标为未读`);
+  }
+  function lcToggleStarChat(id) {
+    const c = customer(id);
+    lcChatMenuClose();
+    if (!c) return;
+    c.star = !c.star;
+    persist();
+    render();
+    toast(c.star ? `已将「${c.name}」添加到“特别关注”` : `已将「${c.name}」移出“特别关注”`);
+  }
+  function lcClearChatMessages(id) {
+    const c = customer(id);
+    lcChatMenuClose();
+    if (!c) return;
+    fidConfirm('清空聊天记录', `确定清空与「${c.name}」在当前工作区内的聊天消息吗？\n\n· 客户档案与订单记录会完整保留\n· 不会删除手机端 WhatsApp 的历史消息`, '确认清空', 'lcClearChatDo', c.id);
+  }
+  function lcRemoveChatPrompt(id) {
+    const c = customer(id);
+    lcChatMenuClose();
+    if (!c) return;
+    const isGroup = openwaIsGroup(c);
+    if (isGroup) {
+      fidConfirm('删除群聊会话', `确定从当前工作区移除群聊「${c.name}」吗？（不会退出或删除手机端群聊，有新消息时会重新出现。）`, '确认删除', 'lcDeleteChatOnlyDo', c.id);
+      return;
+    }
+    const hasCrmV2 = Boolean(window.WA_CRM_V2);
+    const keepOpt = hasCrmV2
+      ? `<button type="button" class="wa-remove-opt" data-action="lcDeleteChatOnlyDo" data-id="${esc(c.id)}">
+          <strong>${icon('MessageSquare')}仅删除会话</strong>
+          <small>从左侧会话列表移除该对话及本地消息缓存，<b>保留</b>「客户列表」中的客户档案、12 项字段与订单历史。</small>
+        </button>`
+      : `<button type="button" class="wa-remove-opt" data-action="lcClearChatDo" data-id="${esc(c.id)}">
+          <strong>${icon('Eraser')}仅清空聊天记录</strong>
+          <small>清空当前工作区内的本地聊天记录，<b>保留</b>客户档案、标签、备注与待跟进记录。</small>
+        </button>`;
+    const fullDesc = hasCrmV2
+      ? '同时删除该会话、本地待办，并从<b>「客户列表」主档</b>中移除该客户（不可撤销）。'
+      : '从当前工作区删除该会话、本地消息缓存、待办及客户记录（不可撤销；对方再来信时会重建）。';
+    modal(`删除会话 / 移除客户 · ${esc(c.name)}`, `<div class="modal-body wa-remove-dialog">
+      <p class="fid-field-help" style="margin:0 0 12px">请选择处理方式（均不会删除手机端 WhatsApp 历史消息）：</p>
+      <div class="wa-remove-options">
+        ${keepOpt}
+        <button type="button" class="wa-remove-opt is-danger" data-action="lcRemoveCustomerFullDo" data-id="${esc(c.id)}">
+          <strong>${icon('Trash2')}彻底移除客户</strong>
+          <small>${fullDesc}</small>
+        </button>
+      </div>
+    </div><div class="modal-foot"><button type="button" class="fid-btn" data-action="close">取消</button></div>`);
+  }
+  function lcPurgeLocalChat(id) {
+    const idx = data.customers.findIndex(x => x.id === id);
+    if (idx < 0) return null;
+    const [removed] = data.customers.splice(idx, 1);
+    delete data.messages[id];
+    data.tasks = (data.tasks || []).filter(t => t.customer !== id);
+    fid.waChecked?.delete?.(id);
+    if (ui.customer === id) {
+      const next = filteredConversations()[0] || null;
+      ui.customer = next ? next.id : null;
+      fid.chatOpen = Boolean(next);
+      ui.mobileChat = false;
+      if (fid.waInfoOpen && !next) fid.waInfoOpen = false;
+    }
+    persist();
+    render();
+    return removed;
+  }
+  Object.assign(fidActions, {
+    lcToggleArchiveChat,
+    lcToggleMuteChat,
+    lcToggleUnreadChat,
+    lcToggleStarChat,
+    lcClearChatMessages,
+    lcRemoveChatPrompt,
+    lcClearChatDo: id => {
+      const c = customer(id);
+      if (!c) return;
+      data.messages[id] = [];
+      c.preview = '聊天记录已清空';
+      c.unread = 0;
+      persist();
+      close();
+      render();
+      toast(`已清空「${c.name}」的本地聊天记录`);
+    },
+    lcDeleteChatOnlyDo: id => {
+      const removed = lcPurgeLocalChat(id);
+      close();
+      if (removed) toast(`已删除「${removed.name}」的会话（客户档案已保留）`);
+    },
+    lcRemoveCustomerFullDo: async id => {
+      const c = customer(id);
+      if (!c) { close(); return; }
+      const snap = { phone: c.phone || '', email: c.email || '', legacyId: c.id, name: c.name };
+      lcPurgeLocalChat(id);
+      close();
+      try {
+        await window.WA_CRM_V2?.deleteCustomerByIdentity?.(snap);
+        toast(`已移除客户「${snap.name}」及其会话`);
+      } catch (err) {
+        toast(`会话已移除，主档清理失败：${err?.message || '请稍后重试'}`);
+      }
+    },
+  });
+
+  document.addEventListener('click', event => {
+    const chevron = event.target.closest?.('[data-chat-menu-trigger]');
+    if (!chevron) return;
+    event.preventDefault();
+    event.stopPropagation();
+    event.stopImmediatePropagation();
+    const c = customer(chevron.dataset.chatMenuTrigger);
+    if (c) {
+      const rect = chevron.getBoundingClientRect();
+      lcChatMenuOpen(c, rect.right - 12, rect.bottom + 4);
+    }
+  }, true);
+
   document.addEventListener('click', event => {
     if (event.target.closest?.('[data-chat-menu-cancel]')) { lcChatMenuClose(); return; }
+    const infoItem = event.target.closest?.('[data-info-chat]');
+    if (infoItem) {
+      const id = infoItem.dataset.infoChat;
+      lcChatMenuClose();
+      ui.customer = id;
+      fid.chatOpen = true;
+      fid.waInfoOpen = true;
+      fid.waInfoTab = 'info';
+      render();
+      return;
+    }
+    const archItem = event.target.closest?.('[data-archive-chat]');
+    if (archItem) return lcToggleArchiveChat(archItem.dataset.archiveChat);
+    const muteItem = event.target.closest?.('[data-mute-chat]');
+    if (muteItem) return lcToggleMuteChat(muteItem.dataset.muteChat);
+    const unreadItem = event.target.closest?.('[data-unread-chat]');
+    if (unreadItem) return lcToggleUnreadChat(unreadItem.dataset.unreadChat);
+    const starItem = event.target.closest?.('[data-star-chat]');
+    if (starItem) return lcToggleStarChat(starItem.dataset.starChat);
+    const blockItem = event.target.closest?.('[data-block-chat]');
+    if (blockItem) { const id = blockItem.dataset.blockChat; lcChatMenuClose(); fidActions.openwaToggleBlock?.(id); return; }
+    const clearItem = event.target.closest?.('[data-clear-chat]');
+    if (clearItem) return lcClearChatMessages(clearItem.dataset.clearChat);
+    const removeItem = event.target.closest?.('[data-remove-chat]');
+    if (removeItem) return lcRemoveChatPrompt(removeItem.dataset.removeChat);
     const groupItem = event.target.closest?.('[data-group-chat]');
     if (groupItem) { const id = groupItem.dataset.groupChat; lcChatMenuClose(); fidActions.waAssignGroups?.(id); return; }
     const tagItem = event.target.closest?.('[data-tag-chat]');

@@ -547,7 +547,7 @@ for (const required of ["+aiGuardHTML(c)+'<span class=\"composer-tools-sep\" ari
   assert(appJs.includes(required), `app.js is missing ${required}`);
 }
 // In the rows of the list of conversations the dot of the number is drawn only when the number is not connected.
-assert(moduleSource.includes("const lcNumberDot = a => (a?.state === 'online' ? '' : `<span class=\"state-dot ${a?.state === 'pending' ? 'offline' : 'warning'}\"></span>`);") && moduleSource.includes('<span>${lcNumberDot(a)}${esc(ui.account === \'all\' ? a?.name : aiLanguageLabel(c))}</span>'), 'a connected number must not put a green dot into the rows of the list of conversations');
+assert(moduleSource.includes("const lcNumberDot = a => (a?.state === 'online' ? '' : `<span class=\"state-dot ${a?.state === 'pending' ? 'offline' : 'warning'}\"></span>`);") && moduleSource.includes('const acctDot = lcNumberDot(a);'), 'a connected number must not put a green dot into the rows of the list of conversations');
 // At the top of a conversation the state of the number is said only when the number is not connected.
 assert(openwaSource.includes("const state = a.state === 'online' ? '' : `<span class=\"state-text ${a.state==='reconnect'?'warn':''}\" role=\"status\">"), 'a connected number must not show "online" beside a conversation');
 // 22. The page uses the real WhatsApp connection through its own server; nothing simulates it any more.
@@ -571,7 +571,7 @@ for (const required of ["'POST /api/wa/send-file': async req => {", "if (mediaTy
 }
 // A customer shows the profile picture WhatsApp gives for the chat, over the initials: every avatar offers it,
 // and the server takes a picture only from WhatsApp's own servers or from the gateway.
-for (const required of ['function openwaAvatar(c) {', "if (!c.account || !account(c.account)?.linked || (!c.waChat && digits.length < 7)) return '';", "if (event.target.classList?.contains('openwa-avatar')) event.target.remove();"]) {
+for (const required of ['function openwaAvatar(c) {', "if (!c.account || !account(c.account)?.linked || (!c.waChat && digits.length < 7)) return grpGlyph;", "if (event.target.classList?.contains('openwa-avatar')) event.target.remove();"]) {
   assert(openwaSource.includes(required), `fidelity-openwa.js is missing ${required}`);
 }
 assert(appJs.includes("+esc(c.initials||c.initial||initial(c.name))+openwaAvatar(c)+'</span>';"), 'every avatar must offer the customer\'s picture');
@@ -728,6 +728,15 @@ assert(appJs.includes('priceQuoteButton()+aiRewriteButton()'), 'the 改写 chip 
 assert(serveSource.includes("res.setHeader('X-WA-Build', APP_BUILD)"), 'serve.cjs must expose X-WA-Build header on master/default');
 assert(bootSource.includes("observeBuild(response.headers?.get?.('X-WA-Build'))") && bootSource.includes("bar.id = 'wa-update-banner'"), 'fidelity-boot.js must detect X-WA-Build drift and show non-intrusive update banner');
 assert(fs.existsSync(path.join(__dirname, 'health-audit.cjs')) && fs.existsSync(path.join(__dirname, 'health-audit.test.cjs')), 'post-deploy health-audit script and unit tests must exist');
+// WhatsApp Web 2026 native UX & group avatar guardrails
+for (const tok of ['data-archive-chat', 'data-mute-chat', 'data-unread-chat', 'data-star-chat', 'data-block-chat', 'data-clear-chat', 'data-remove-chat', 'lcRemoveCustomerFullDo', 'function lcPreviewStatusHTML(']) {
+  assert(moduleSource.includes(tok), `WA UX GATE: fidelity-lifecycle.js missing ${tok}`);
+}
+for (const tok of ['wa-new-chat-circle', 'wa-search-pill', 'function waInfoPaneHTML(', 'wa-info-pane', 'wa-inchat-search', 'function openwaSenderChatId(', 'wa-group-avatar-glyph', '&amp;cached=1']) {
+  assert(openwaSource.includes(tok), `WA UX GATE: fidelity-openwa.js missing ${tok}`);
+}
+const openwaLinkSrc = read(path.join(__dirname, 'openwa-link.cjs'));
+assert(openwaLinkSrc.includes('/groups/${encodeURIComponent(chat)}/picture') && openwaLinkSrc.includes('cachedOnly'), 'GROUP AVATAR GATE: openwa-link.cjs must use /groups/:id/picture for @g.us and support cachedOnly');
 const summary = {
   version: req.version,
   status: 'passed',

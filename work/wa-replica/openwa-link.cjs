@@ -636,7 +636,10 @@ function create({ dir, siteId, site, now = () => Date.now(), sync = { every: SYN
   }
   // Looks a picture up: { mime, bytes }, null when the chat has none, or a failure when that cannot be told now.
   async function avatarLook(config, row, chat) {
-    const answer = await ask(config, 'GET', `/api/sessions/${row.session}/contacts/${encodeURIComponent(chat)}/profile-picture`);
+    const endpoint = GROUP_CHAT.test(chat)
+      ? `/api/sessions/${row.session}/groups/${encodeURIComponent(chat)}/picture`
+      : `/api/sessions/${row.session}/contacts/${encodeURIComponent(chat)}/profile-picture`;
+    const answer = await ask(config, 'GET', endpoint);
     if (answer.status !== 200) throw problem(answer.status === 409 ? 'not-connected' : 'gateway-failed');
     let address = null;
     try {
@@ -662,9 +665,13 @@ function create({ dir, siteId, site, now = () => Date.now(), sync = { every: SYN
   let avatarLine = Promise.resolve();
   // The picture of one chat as it is handed out now: what was kept, looked up first when that is older than a
   // day. Null when nothing is known of it.
-  async function avatarOf(account, chat) {
+  async function avatarOf(account, chat, { cachedOnly = false } = {}) {
     if (!ACCOUNT.test(account) || !CHAT.test(chat)) throw problem('invalid-request');
     const key = avatarKey(account, chat), kept = avatarKept(key);
+    if (cachedOnly) {
+      if (!store.account(account)) throw problem('unknown-account');
+      return kept;
+    }
     if ((kept && now() - kept.at < AVATAR_FRESH_MS) || (avatarMissing.get(key) || 0) > now()) return kept;
     const row = store.account(account);
     if (!row) throw problem('unknown-account');
@@ -686,7 +693,7 @@ function create({ dir, siteId, site, now = () => Date.now(), sync = { every: SYN
   // then leaves the initials. What kind of picture it is, is told by its bytes.
   async function avatar(req, url, res) {
     signedIn(req);
-    const found = await avatarOf(url.searchParams.get('account') || '', url.searchParams.get('chat') || '');
+    const found = await avatarOf(url.searchParams.get('account') || '', url.searchParams.get('chat') || '', { cachedOnly: url.searchParams.get('cached') === '1' });
     const kind = found?.bytes ? mediaKind(found.bytes) : null, shown = Boolean(kind?.startsWith('image/'));
     res.writeHead(shown ? 200 : 204, {
       ...(shown ? { 'Content-Type': kind, 'Content-Length': found.bytes.length } : {}),
