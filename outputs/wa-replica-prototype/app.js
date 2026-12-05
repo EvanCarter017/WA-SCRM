@@ -3017,6 +3017,7 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
     requestAnimationFrame(openwaNoteEnd);
     const list = $('#conversation-list');
     if (!list) return;
+    if (openwaListPlace.key === openwaListKey() && openwaListPlace.top) window.__waIgnoreMenuScrollUntil = Date.now() + 180;
     if (openwaListPlace.key !== openwaListKey()) Object.assign(openwaListPlace, { key: openwaListKey(), top: 0 });
     else if (openwaListPlace.top) list.scrollTop = openwaListPlace.top;
   };
@@ -3034,6 +3035,7 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
   function openwaShowEnd() {
     const box = $('#messages');
     if (!box) return;
+    window.__waIgnoreMenuScrollUntil = Date.now() + 180;
     box.scrollTop = box.scrollHeight;
     openwaNoteEnd();
   }
@@ -5025,7 +5027,14 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
   }
   const openwaEmojiToneClose = () => { $('#openwa-emoji-tone-pop')?.remove(); };
   const openwaEmojiClose = () => { openwaEmojiToneClose(); $('#openwa-emoji-pop')?.remove(); openwaEmojiCtx = null; openwaEmojiQuery = ''; };
-  const openwaReactBarClose = () => { $('.msg-action-wrap')?.remove(); $('.msg-react-bar')?.remove(); document.querySelectorAll('.wa-sheet-backdrop[data-sheet-for="msg"]').forEach(el => el.remove()); };
+  let openwaReactOpenedAt = 0;
+  const openwaReactBarClose = () => {
+    const had = Boolean($('.msg-action-wrap') || $('.msg-react-bar'));
+    $('.msg-action-wrap')?.remove();
+    $('.msg-react-bar')?.remove();
+    document.querySelectorAll('.wa-sheet-backdrop[data-sheet-for="msg"]').forEach(el => el.remove());
+    if (had && typeof openwaFlushStale === 'function') openwaFlushStale();
+  };
   const openwaReactDetailClose = () => { $('.msg-react-detail')?.remove(); };
   function openwaEmojiRefreshRecentInPlace() {
     const pop = $('#openwa-emoji-pop');
@@ -5346,6 +5355,7 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
     openwaReactBarClose();
     openwaReactDetailClose();
     openwaEmojiClose();
+    openwaReactOpenedAt = Date.now();
     const mine = m.reactions?.me || '';
     const isLegacy = openwaIsLegacyMsg(c, m);
     const hasWa = Boolean(m.wa && !m.revoked && !isLegacy);
@@ -5402,7 +5412,7 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
       wrap.style.left = `${left}px`;
       wrap.style.top = `${top}px`;
     }
-    wrap.querySelector('.msg-menu-item, .msg-react-btn')?.focus();
+    wrap.querySelector('.msg-menu-item, .msg-react-btn')?.focus({ preventScroll: true });
   }
   // WhatsApp-style "N 个心情" popover when clicking a reaction pill under a message bubble.
   function openwaReactDetailRender(card, c, m, activeFilter = 'all') {
@@ -5833,7 +5843,10 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
   addEventListener('scroll', event => {
     if (event.target?.closest?.('#openwa-emoji-pop, #openwa-emoji-tone-pop, .msg-react-detail, .msg-action-wrap, .wa-list-popover')) return;
     if (!openwaIsMobile()) {
-      openwaReactBarClose();
+      const t = event.target;
+      const isMsgScroll = t === document || t === document.documentElement || t === document.body || t?.id === 'messages';
+      if (!isMsgScroll || Date.now() < (window.__waIgnoreMenuScrollUntil || 0)) return;
+      if (Date.now() - openwaReactOpenedAt >= 250) openwaReactBarClose();
       openwaReactDetailClose();
       openwaEmojiClose();
     }
@@ -6568,8 +6581,14 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
       if (event.target?.tagName === 'SELECT') setTimeout(() => { if (openwaStale) openwaRefresh(); }, 0);
     });
   }
+  function openwaFlushStale() {
+    if (!openwaStale) return;
+    setTimeout(() => {
+      if (openwaStale && !document.querySelector('.chat-menu, .msg-action-wrap')) openwaRefresh();
+    }, 0);
+  }
   function openwaRefresh() {
-    if (openwaComposing || document.activeElement?.id === 'chat-name-input') return void (openwaStale = true);
+    if (openwaComposing || document.activeElement?.id === 'chat-name-input' || document.querySelector('.chat-menu, .msg-action-wrap')) return void (openwaStale = true);
     const chosenFrom = document.activeElement?.tagName === 'SELECT' && document.activeElement.closest('.lc-chat-strip, .source-strip, .composer-tools');
     if (chosenFrom && openwaHold !== -1) {
       openwaHold ||= setTimeout(() => {
@@ -6586,13 +6605,18 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
     const box = $('#messages'), atBottom = !box || box.scrollHeight - box.clientHeight - box.scrollTop <= 40, top = box?.scrollTop;
     const prevHeight = box?.scrollHeight || 0, prevCustomer = box?.dataset?.customer || '';
     const listTop = $('#conversation-list')?.scrollTop;
+    window.__waIgnoreMenuScrollUntil = Date.now() + 180;
     render();
-    if ($('#conversation-list') && listTop) $('#conversation-list').scrollTop = listTop;
+    if ($('#conversation-list') && listTop) {
+      window.__waIgnoreMenuScrollUntil = Date.now() + 180;
+      $('#conversation-list').scrollTop = listTop;
+    }
     if (!atBottom && $('#messages')) requestAnimationFrame(() => {
       const again = $('#messages');
       if (!again) return;
       // Preserve exact viewport anchor when silent background history prepends older messages above current view.
       const delta = prevCustomer && again.dataset.customer === prevCustomer ? Math.max(0, again.scrollHeight - prevHeight) : 0;
+      window.__waIgnoreMenuScrollUntil = Date.now() + 180;
       again.scrollTop = top + delta;
     });
     const again = id && document.getElementById(id);
@@ -7379,7 +7403,7 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
     if (document.visibilityState === 'visible') openwaMarkActiveRead();
   });
   document.addEventListener('pointerdown', event => {
-    if (event.target.closest?.('.chat-pane')) openwaMarkActiveRead();
+    if (event.button === 0 && event.target.closest?.('.chat-pane')) openwaMarkActiveRead();
   }, true);
   document.addEventListener('focusin', event => {
     if (event.target?.id === 'composer-text') openwaMarkActiveRead();
@@ -8790,14 +8814,18 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
     if (ui.conversationFilter !== 'groups') list = list.filter(c => !openwaIsGroup(c));
     return [...list.filter(c => c.pinned), ...list.filter(c => !c.pinned)];
   };
+  let lcChatMenuOpenedAt = 0;
   const lcChatMenuClose = () => {
+    const had = Boolean(document.querySelector('.chat-menu'));
     document.querySelector('.chat-menu')?.remove();
     document.querySelectorAll('.wa-sheet-backdrop[data-sheet-for="chat-menu"]').forEach(el => el.remove());
+    if (had && typeof openwaFlushStale === 'function') openwaFlushStale();
   };
   let lcChatMenuLastW = innerWidth;
   // The menu at a place on the screen (kept inside it), with the focus on its item.
   function lcChatMenuOpen(c, x, y) {
     lcChatMenuClose();
+    lcChatMenuOpenedAt = Date.now();
     const mobile = matchMedia('(max-width:760px)').matches;
     const menu = document.createElement('div');
     menu.className = 'chat-menu' + (mobile ? ' is-sheet' : '');
@@ -8825,7 +8853,7 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
       menu.style.left = `${Math.max(8, Math.min(x, innerWidth - box.width - 8))}px`;
       menu.style.top = `${Math.max(8, Math.min(y, innerHeight - box.height - 8))}px`;
     }
-    menu.querySelector('button').focus();
+    menu.querySelector('button')?.focus({ preventScroll: true });
   }
   function lcPinChat(id) {
     const c = customer(id);
@@ -8928,6 +8956,10 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
   });
   addEventListener('scroll', event => {
     if (event.target?.closest?.('.chat-menu') || matchMedia('(max-width:760px)').matches) return;
+    if (!document.querySelector('.chat-menu')) return;
+    const t = event.target;
+    if (t !== document && t !== document.documentElement && t !== document.body && t?.id !== 'conversation-list') return;
+    if (Date.now() - lcChatMenuOpenedAt < 250 || Date.now() < (window.__waIgnoreMenuScrollUntil || 0)) return;
     lcChatMenuClose();
   }, true);
   addEventListener('resize', () => {

@@ -1185,14 +1185,18 @@
     if (ui.conversationFilter !== 'groups') list = list.filter(c => !openwaIsGroup(c));
     return [...list.filter(c => c.pinned), ...list.filter(c => !c.pinned)];
   };
+  let lcChatMenuOpenedAt = 0;
   const lcChatMenuClose = () => {
+    const had = Boolean(document.querySelector('.chat-menu'));
     document.querySelector('.chat-menu')?.remove();
     document.querySelectorAll('.wa-sheet-backdrop[data-sheet-for="chat-menu"]').forEach(el => el.remove());
+    if (had && typeof openwaFlushStale === 'function') openwaFlushStale();
   };
   let lcChatMenuLastW = innerWidth;
   // The menu at a place on the screen (kept inside it), with the focus on its item.
   function lcChatMenuOpen(c, x, y) {
     lcChatMenuClose();
+    lcChatMenuOpenedAt = Date.now();
     const mobile = matchMedia('(max-width:760px)').matches;
     const menu = document.createElement('div');
     menu.className = 'chat-menu' + (mobile ? ' is-sheet' : '');
@@ -1220,7 +1224,7 @@
       menu.style.left = `${Math.max(8, Math.min(x, innerWidth - box.width - 8))}px`;
       menu.style.top = `${Math.max(8, Math.min(y, innerHeight - box.height - 8))}px`;
     }
-    menu.querySelector('button').focus();
+    menu.querySelector('button')?.focus({ preventScroll: true });
   }
   function lcPinChat(id) {
     const c = customer(id);
@@ -1323,6 +1327,10 @@
   });
   addEventListener('scroll', event => {
     if (event.target?.closest?.('.chat-menu') || matchMedia('(max-width:760px)').matches) return;
+    if (!document.querySelector('.chat-menu')) return;
+    const t = event.target;
+    if (t !== document && t !== document.documentElement && t !== document.body && t?.id !== 'conversation-list') return;
+    if (Date.now() - lcChatMenuOpenedAt < 250 || Date.now() < (window.__waIgnoreMenuScrollUntil || 0)) return;
     lcChatMenuClose();
   }, true);
   addEventListener('resize', () => {
