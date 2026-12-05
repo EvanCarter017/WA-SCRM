@@ -572,16 +572,27 @@ function createCrmHubService(db, opts = {}) {
       });
 
       const cid = resolved.customerId;
-      const existingFp = db.prepare(`SELECT updated_at FROM crm_customer_fingerprints WHERE customer_id = ? AND store_domain = ?`).get(cid, store.storeDomain);
+      const existingFp = db.prepare(`SELECT updated_at, followed_products_json, viewed_products_json, cart_items_json, purchased_products_json, tags_json FROM crm_customer_fingerprints WHERE customer_id = ? AND store_domain = ?`).get(cid, store.storeDomain);
       if (existingFp && !isNewerOrEqual(incomingUpdatedAt, existingFp.updated_at)) {
         return { ok: true, duplicate: false, ignoredOutdated: true, customerId: cid };
       }
 
-      const followed = Array.isArray(snap.followedProducts) ? snap.followedProducts.slice(0, 30) : [];
-      const viewed = Array.isArray(snap.viewedProducts) ? snap.viewedProducts.slice(0, 30) : [];
-      const cart = Array.isArray(snap.cartItems) ? snap.cartItems.slice(0, 30) : [];
-      const purchased = Array.isArray(snap.purchasedProducts) ? snap.purchasedProducts.slice(0, 50) : [];
-      const fpTags = Array.isArray(snap.tags) ? snap.tags.slice(0, 16) : [];
+      const isRevisit = eventType === 'customer.revisited';
+      const pickArr = (key, col, limit) => {
+        if (Array.isArray(snap[key])) {
+          const next = snap[key].slice(0, limit);
+          if (isRevisit && next.length === 0 && existingFp && existingFp[col] && existingFp[col] !== '[]') {
+            return safeJsonParse(existingFp[col], []);
+          }
+          return next;
+        }
+        return existingFp ? safeJsonParse(existingFp[col], []) : [];
+      };
+      const followed = pickArr('followedProducts', 'followed_products_json', 30);
+      const viewed = pickArr('viewedProducts', 'viewed_products_json', 30);
+      const cart = pickArr('cartItems', 'cart_items_json', 30);
+      const purchased = pickArr('purchasedProducts', 'purchased_products_json', 50);
+      const fpTags = pickArr('tags', 'tags_json', 16);
 
       db.prepare(`
         INSERT INTO crm_customer_fingerprints(
@@ -1070,17 +1081,23 @@ function createCrmHubService(db, opts = {}) {
 
     while (pages < 100) {
       pages += 1;
-      const pathAndQuery = `/api/oms/v1/orders/changes?cursor=${cursor}&limit=100`;
-      const headers = { Accept: 'application/json', ...signGetHeaders(customSecret, pathAndQuery) };
-      const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), 15_000);
-      let res;
-      try {
-        res = await fetch(`${customBaseUrl.replace(/\/+$/, '')}${pathAndQuery}`, { method: 'GET', headers, signal: controller.signal });
-      } finally {
-        clearTimeout(timer);
+      const candidates = [
+        `/wp-json/scrm-bridge/v1/orders?cursor=${cursor}&limit=100`,
+        `/api/oms/v1/orders/changes?cursor=${cursor}&limit=100`,
+      ];
+      let res = null;
+      for (const pathAndQuery of candidates) {
+        const headers = { Accept: 'application/json', ...signGetHeaders(customSecret, pathAndQuery) };
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), 15_000);
+        try {
+          res = await fetch(`${customBaseUrl.replace(/\/+$/, '')}${pathAndQuery}`, { method: 'GET', headers, signal: controller.signal });
+        } finally {
+          clearTimeout(timer);
+        }
+        if (res.status !== 404) break;
       }
-      if (!res.ok) throw new Error(`OMS catch-up HTTP ${res.status}`);
+      if (!res || !res.ok) throw new Error(`OMS catch-up HTTP ${res ? res.status : 'none'}`);
       const data = await res.json();
       const items = Array.isArray(data.items) ? data.items : [];
       for (const ord of items) {

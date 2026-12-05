@@ -1253,6 +1253,42 @@ test('10. Option A HQ/Storefront direct connect: /api/hq-sync/events, v2 flagshi
     assert.ok(detail.orders.some(o => o.orderRelationType === 'chat_sale' && o.amount === '185.00'));
     const todos = (await (await fetch(`${app.baseUrl}/api/crm/todos?status=active`, { headers: { Cookie: adminCookie } })).json()).items;
     assert.equal(todos.length, 0, 'Paid chat_sale order should resolve s0001 abandoned todo');
+
+    // Revisit partial/empty-array snapshot must NOT wipe followedProducts/purchasedProducts/cartItems/tags from customer.identified
+    await postSigned('/api/hub/events', 'sf-opta-sec', 'evt_opta_id_full', {
+      eventType: 'customer.identified',
+      storeId: 's0001',
+      storeDomain: 'vialcovepeptides.com',
+      occurredAt: new Date(Date.now() + 40).toISOString(),
+      customer: {
+        email: 'v2buyer@example.com',
+        followedProducts: [{ sku: 'RT10', title: 'Retatrutide 10mg' }],
+        purchasedProducts: [{ sku: 'TR30', title: 'Tirzepatide 30mg' }],
+        cartItems: [{ sku: 'SM10', title: 'Semaglutide 10mg' }],
+        viewedProducts: [{ sku: 'TR30', title: 'Tirzepatide 30mg' }],
+        tags: ['vip_lead'],
+      },
+    });
+    await postSigned('/api/hub/events', 'sf-opta-sec', 'evt_opta_rev_partial', {
+      eventType: 'customer.revisited',
+      storeId: 's0001',
+      storeDomain: 'vialcovepeptides.com',
+      occurredAt: new Date(Date.now() + 50).toISOString(),
+      customer: {
+        email: 'v2buyer@example.com',
+        followedProducts: [],
+        cartItems: [],
+        viewedProducts: [{ sku: 'RT10', title: 'Retatrutide 10mg' }],
+        tags: [],
+      },
+    });
+    const detailAfterRev = (await (await fetch(`${app.baseUrl}/api/crm/customers/${ab.customerId}`, { headers: { Cookie: adminCookie } })).json()).customer;
+    const fpS1 = detailAfterRev.fingerprints.find(f => f.storeDomain === 'vialcovepeptides.com');
+    assert.equal(fpS1.followedProducts.length, 1, 'revisit empty array must not wipe followedProducts');
+    assert.equal(fpS1.purchasedProducts.length, 1, 'revisit omitted field must not wipe purchasedProducts');
+    assert.equal(fpS1.cartItems.length, 1, 'revisit empty array must not wipe cartItems');
+    assert.equal(fpS1.tags.length, 1, 'revisit empty array must not wipe tags');
+    assert.equal(fpS1.viewedProducts[0].sku, 'RT10', 'revisit non-empty viewedProducts must update');
   } finally {
     await app.close();
     fs.rmSync(dir, { recursive: true, force: true });
