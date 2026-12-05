@@ -306,6 +306,27 @@
   document.addEventListener('scroll', event => {
     if (event.target.id === 'conversation-list') Object.assign(openwaListPlace, { key: openwaListKey(), top: event.target.scrollTop });
   }, true);
+  function openwaHandleSearchInput(input, event) {
+    ui.query = input.value;
+    const clearBtn = document.getElementById('wa-search-clear-btn');
+    if (clearBtn) clearBtn.hidden = !ui.query;
+    if (event?.isComposing) return;
+    const list = $('#conversation-list');
+    if (!list) return;
+    const scopedArchived = myCustomers().filter(ch => (ui.account === 'all' || ch.account === ui.account) && Boolean(ch.archived));
+    const archivedStrip = ui.query.trim()
+      ? ''
+      : (ui.conversationFilter === 'archived'
+        ? `<button type="button" class="wa-archived-bar is-active" data-action="conversationFilter" data-id="all">${icon('ArrowLeft')}<span>返回全部对话</span><b>${scopedArchived.length}</b></button>`
+        : (scopedArchived.length ? `<button type="button" class="wa-archived-bar" data-action="conversationFilter" data-id="archived">${icon('Archive')}<span>已归档</span><b>${scopedArchived.length}</b></button>` : ''));
+    list.innerHTML = archivedStrip + conversationRows();
+    paintIcons(list);
+    list.scrollTop = 0;
+    Object.assign(openwaListPlace, { key: openwaListKey(), top: 0 });
+  }
+  document.addEventListener('compositionend', event => {
+    if (event.target?.id === 'conversation-search') openwaHandleSearchInput(event.target, null);
+  });
   document.addEventListener('input', event => {
     const list = $('#conversation-list');
     if (event.target.id !== 'conversation-search' || !list) return;
@@ -721,14 +742,18 @@
       h = typeof lcHealth === 'function' ? lcHealth(c) : null;
       const crmTone = h?.overdue ? 'is-hot' : (h?.recontact || h?.awaitingReply ? 'is-warn' : h?.planned ? 'is-ok' : '');
       const mobCrmBtn = `<button type="button" class="icon-button mob-crm-toggle${mobCrmOpen ? ' is-open' : ''}${crmTone ? ' ' + crmTone : ''}" data-action="mobToggleCrm" aria-label="跟进与评级栏" aria-expanded="${mobCrmOpen ? 'true' : 'false'}">${icon('SlidersHorizontal')}${crmTone ? '<i class="mob-crm-dot" aria-hidden="true"></i>' : ''}</button>`;
+      const hideTrans = Boolean(fid.waHideTranslations);
+      const transBtn = `<button type="button" class="icon-button wa-head-icon-btn wa-head-trans-btn${hideTrans ? ' is-off' : ''}" data-action="waToggleHideTrans" aria-pressed="${hideTrans ? 'true' : 'false'}" aria-label="${hideTrans ? '显示译文' : '隐藏译文（方便截图）'}" title="${hideTrans ? '译文已隐藏 · 点击恢复显示' : '一键关闭翻译显示（方便截图）'}">${icon('Languages')}</button>`;
       const searchBtn = `<button type="button" class="icon-button wa-head-icon-btn${fid.waChatSearchOpen ? ' is-active' : ''}" data-action="waToggleChatSearch" aria-label="搜索聊天记录" title="搜索聊天记录">${icon('Search')}</button>`;
       const infoBtn = `<button type="button" class="icon-button wa-head-icon-btn${fid.waInfoOpen ? ' is-active' : ''}" data-action="waToggleInfoPane" data-id="${esc(c.id)}" aria-label="联系人信息" title="联系人信息">${icon('Info')}</button>`;
-      headExtraActions = groupBtn + tagBtn + searchBtn + infoBtn + mobCrmBtn;
+      headExtraActions = groupBtn + tagBtn + transBtn + searchBtn + infoBtn + mobCrmBtn;
     } else {
       const cachedGrp = openwaGroupInfoCache.get(`${c.account}:${c.waChat}`)?.data;
       const memberBadge = cachedGrp?.participantCount ? `<b>${cachedGrp.participantCount}</b>` : '';
+      const hideTrans = Boolean(fid.waHideTranslations);
+      const transBtn = `<button type="button" class="icon-button wa-head-icon-btn wa-head-trans-btn${hideTrans ? ' is-off' : ''}" data-action="waToggleHideTrans" aria-pressed="${hideTrans ? 'true' : 'false'}" aria-label="${hideTrans ? '显示译文' : '隐藏译文（方便截图）'}" title="${hideTrans ? '译文已隐藏 · 点击恢复显示' : '一键关闭翻译显示（方便截图）'}">${icon('Languages')}</button>`;
       const searchBtn = `<button type="button" class="icon-button wa-head-icon-btn${fid.waChatSearchOpen ? ' is-active' : ''}" data-action="waToggleChatSearch" aria-label="搜索群聊记录" title="搜索群聊记录">${icon('Search')}</button>`;
-      headExtraActions = `<button type="button" class="wa-head-group-info-btn" data-action="waToggleInfoPane" data-id="${esc(c.id)}" title="查看群组信息与群简介">${icon('UsersRound')}<span>群信息</span>${memberBadge}</button>${searchBtn}`;
+      headExtraActions = `<button type="button" class="wa-head-group-info-btn" data-action="waToggleInfoPane" data-id="${esc(c.id)}" title="查看群组信息与群简介">${icon('UsersRound')}<span>群信息</span>${memberBadge}</button>${transBtn}${searchBtn}`;
       // Remove 1:1 CRM header actions (安排跟进 & 客户资料) for group chats.
       chat = chat.replace(`<button class="button small" data-action="followup" data-id="${c.id}">${icon('CalendarPlus')}安排跟进</button>`, '')
         .replace(`<button class="icon-button mobile-profile" data-action="profile" data-id="${c.id}" aria-label="查看客户资料">${icon('ContactRound')}</button>`, '');
@@ -759,6 +784,7 @@
     const topBanners = chatSearchBar + mobUrgentRibbon + connBanner + pinBanner + blockBanner;
     if (topBanners) chat = chat.replace('<div class="messages"', () => topBanners + '<div class="messages"');
     if (isGroup) chat = chat.replace('<section class="chat-pane', '<section class="chat-pane is-group-chat');
+    if (fid.waHideTranslations) chat = chat.replace('<section class="chat-pane', '<section class="chat-pane is-hide-translations');
     // Append mobile '+' native action tray inside composer (hidden on desktop).
     const compEnd = chat.lastIndexOf('</div></section>');
     if (compEnd >= 0) chat = chat.slice(0, compEnd) + mobComposerTrayHTML(c) + chat.slice(compEnd);
@@ -1314,21 +1340,51 @@
     </aside>`;
   }
 
-  function waApplyInChatSearch(step = 0) {
-    const q = String(fid.waChatSearchQuery || '').trim().toLowerCase();
-    const list = [...document.querySelectorAll('#messages .bubble, #messages .msg, #messages [data-msg-id]')];
+  function waApplyInChatSearch(step = 0, target = null) {
+    const rawQ = String(fid.waChatSearchQuery || '').trim();
+    const tokens = typeof lcSearchTokens === 'function' ? lcSearchTokens(rawQ) : rawQ.toLowerCase().split(/\s+/).filter(Boolean);
+    const list = [...document.querySelectorAll('#messages .message-row[data-msg-id]')];
     list.forEach(el => el.classList.remove('wa-search-hit', 'wa-search-current'));
     const cntEl = document.getElementById('wa-inchat-search-count');
-    if (!q) { if (cntEl) cntEl.textContent = ''; fid.waChatSearchIdx = 0; return; }
-    const hits = list.filter(el => (el.textContent || '').toLowerCase().includes(q));
+    if (!tokens.length) { if (cntEl) cntEl.textContent = ''; fid.waChatSearchIdx = 0; return; }
+    const curCust = selectedCustomer();
+    const byId = new Map();
+    const byWa = new Map();
+    if (curCust && Array.isArray(data.messages[curCust.id])) {
+      for (const m of data.messages[curCust.id]) {
+        if (m?.id) byId.set(String(m.id), m);
+        if (m?.wa) byWa.set(String(m.wa), m);
+      }
+    }
+    const hits = list.filter(el => {
+      const m = (el.dataset.msgId && byId.get(el.dataset.msgId)) || (el.dataset.waId && byWa.get(el.dataset.waId)) || null;
+      if (m && curCust && typeof lcMsgMatchesTokens === 'function') {
+        if (lcMsgMatchesTokens(curCust, m, tokens)) return true;
+      }
+      const txt = (el.textContent || '').toLowerCase();
+      return tokens.every(t => txt.includes(t));
+    });
     if (!hits.length) { if (cntEl) cntEl.textContent = '0 / 0'; return; }
     hits.forEach(el => el.classList.add('wa-search-hit'));
-    let idx = Number.isInteger(fid.waChatSearchIdx) ? fid.waChatSearchIdx : hits.length - 1;
-    if (step) idx = (idx + step + hits.length) % hits.length;
-    else idx = Math.min(idx, hits.length - 1);
+    let idx = -1;
+    if (target && (target.id || target.wa)) {
+      idx = hits.findIndex(el => (target.id && el.dataset.msgId === target.id) || (target.wa && el.dataset.waId === target.wa));
+    }
+    if (idx < 0) {
+      idx = Number.isInteger(fid.waChatSearchIdx) ? fid.waChatSearchIdx : hits.length - 1;
+      if (step) idx = (idx + step + hits.length) % hits.length;
+      else idx = Math.max(0, Math.min(idx, hits.length - 1));
+    }
     fid.waChatSearchIdx = idx;
-    hits[idx].classList.add('wa-search-current');
-    hits[idx].scrollIntoView({ behavior: 'smooth', block: 'center' });
+    const hitEl = hits[idx];
+    hitEl.classList.add('wa-search-current');
+    hitEl.scrollIntoView({ behavior: target ? 'auto' : 'smooth', block: 'center' });
+    if (target) {
+      hitEl.classList.remove('is-flash');
+      void hitEl.offsetWidth;
+      hitEl.classList.add('is-flash');
+      setTimeout(() => hitEl.classList.remove('is-flash'), 1600);
+    }
     if (cntEl) cntEl.textContent = `${idx + 1} / ${hits.length}`;
   }
 
@@ -1409,9 +1465,11 @@
           <button type="button" class="wa-select-add is-tag" data-action="waBatchAssignTag" ${checkedCount ? '' : 'disabled'} title="批量打标签">${icon('Tag')}<span>标签</span></button>
         </div>`
       : '';
-    const archivedStrip = ui.conversationFilter === 'archived'
-      ? `<button type="button" class="wa-archived-bar is-active" data-action="conversationFilter" data-id="all">${icon('ArrowLeft')}<span>返回全部对话</span><b>${archivedChats.length}</b></button>`
-      : (archivedChats.length ? `<button type="button" class="wa-archived-bar" data-action="conversationFilter" data-id="archived">${icon('Archive')}<span>已归档</span><b>${archivedChats.length}</b></button>` : '');
+    const archivedStrip = ui.query.trim()
+      ? ''
+      : (ui.conversationFilter === 'archived'
+        ? `<button type="button" class="wa-archived-bar is-active" data-action="conversationFilter" data-id="all">${icon('ArrowLeft')}<span>返回全部对话</span><b>${archivedChats.length}</b></button>`
+        : (archivedChats.length ? `<button type="button" class="wa-archived-bar" data-action="conversationFilter" data-id="archived">${icon('Archive')}<span>已归档</span><b>${archivedChats.length}</b></button>` : ''));
     const acctSelect = `<select class="fid-select fid-wa-select${scope.length <= 1 ? ' is-single' : ''}" id="account-filter" aria-label="按 WhatsApp 账号查看">
       ${option('all', scope.length ? (manager() ? '全部号码' : '全部号码') : '未绑号', ui.account)}
       ${scope.map(ac => option(ac.id, ac.name + (ac.state === 'online' ? '' : ' · ' + openwaState(ac)), ui.account)).join('')}
@@ -1424,7 +1482,11 @@
     const infoOpen = Boolean(c && fid.waInfoOpen);
     setTimeout(() => {
       if (infoOpen) waHydrateInfoPane(c);
-      if (fid.waChatSearchOpen && fid.waChatSearchQuery) waApplyInChatSearch(0);
+      if (fid.waChatSearchOpen && fid.waChatSearchQuery) {
+        const pendingTarget = fid.waPendingJumpMsg || null;
+        fid.waPendingJumpMsg = null;
+        requestAnimationFrame(() => requestAnimationFrame(() => waApplyInChatSearch(0, pendingTarget)));
+      }
     }, 0);
     return `<section class="inbox-page fid-wa"><h1 class="sr-only">会话管理</h1>
       <div class="inbox-layout ${ui.mobileChat&&c?'mobile-chat':'mobile-list'}${infoOpen ? ' is-info-open' : ''}">
@@ -1442,7 +1504,8 @@
           </div>
           <div class="wa-search-pill">
             ${icon('Search')}
-            <input class="fid-wa-search" id="conversation-search" aria-label="搜索会话" placeholder="搜索或开始新聊天" value="${esc(ui.query)}" ${hasChat?'':'disabled'}>
+            <input class="fid-wa-search" id="conversation-search" aria-label="搜索会话与聊天内容" placeholder="搜索姓名、号码或聊天内容" value="${esc(ui.query)}" ${hasChat?'':'disabled'}>
+            <button type="button" class="wa-search-clear" id="wa-search-clear-btn" data-action="waClearSearch" aria-label="清空搜索" title="清空搜索"${ui.query ? '' : ' hidden'}>${icon('X')}</button>
           </div>
           ${filterPills}
           ${selectBar}
@@ -4946,9 +5009,57 @@
       if (found?.id) window.WA_CRM_V2.open(found.id);
       else fidActions.profile?.(id);
     },
+    waClearSearch: () => {
+      ui.query = '';
+      const inp = document.getElementById('conversation-search');
+      if (inp) {
+        inp.value = '';
+        openwaHandleSearchInput(inp, null);
+        inp.focus({ preventScroll: true });
+      } else {
+        render();
+      }
+    },
+    waToggleHideTrans: () => {
+      const box = $('#messages');
+      let wasAtEnd = true;
+      let anchorId = '';
+      let anchorOffset = 0;
+      if (box) {
+        wasAtEnd = box.scrollHeight - box.clientHeight - box.scrollTop <= 40;
+        if (!wasAtEnd) {
+          for (const row of box.querySelectorAll('.message-row[data-msg-id]')) {
+            if (row.offsetTop + row.offsetHeight > box.scrollTop + 4) {
+              anchorId = row.dataset.msgId || '';
+              anchorOffset = row.offsetTop - box.scrollTop;
+              break;
+            }
+          }
+        }
+      }
+      fid.waHideTranslations = !fid.waHideTranslations;
+      render();
+      requestAnimationFrame(() => {
+        const nextBox = $('#messages');
+        if (!nextBox) return;
+        if (wasAtEnd) {
+          nextBox.scrollTop = nextBox.scrollHeight;
+        } else if (anchorId) {
+          const targetRow = [...nextBox.querySelectorAll('.message-row[data-msg-id]')].find(r => r.dataset.msgId === anchorId);
+          if (targetRow) nextBox.scrollTop = Math.max(0, targetRow.offsetTop - anchorOffset);
+        }
+        openwaNoteEnd();
+      });
+      toast(fid.waHideTranslations ? '已隐藏译文（方便截图），再次点击恢复' : '已恢复译文显示');
+    },
     waToggleChatSearch: () => {
       fid.waChatSearchOpen = !fid.waChatSearchOpen;
-      if (!fid.waChatSearchOpen) fid.waChatSearchQuery = '';
+      if (!fid.waChatSearchOpen) {
+        fid.waChatSearchQuery = '';
+        fid.waPendingJumpMsg = null;
+      } else {
+        fid.waChatSearchIdx = null;
+      }
       render();
       if (fid.waChatSearchOpen) setTimeout(() => document.getElementById('wa-inchat-search-input')?.focus(), 20);
     },
@@ -4991,9 +5102,26 @@
   document.addEventListener('input', event => {
     if (event.target?.id === 'wa-inchat-search-input') {
       fid.waChatSearchQuery = event.target.value;
+      fid.waChatSearchIdx = null;
       waApplyInChatSearch(0);
     }
   });
+  document.addEventListener('click', event => {
+    const convBtn = event.target.closest?.('.conversation[data-action="openConversation"]');
+    if (convBtn && !event.target.closest('[data-chat-menu-trigger]') && !fid.waSelectMode) {
+      const jumpId = convBtn.dataset.jumpMsg || '';
+      const jumpWa = convBtn.dataset.jumpWa || '';
+      const searchQ = convBtn.dataset.searchQ || '';
+      if ((jumpId || jumpWa) && searchQ) {
+        fid.waChatSearchOpen = true;
+        fid.waChatSearchQuery = searchQ;
+        fid.waChatSearchIdx = null;
+        fid.waPendingJumpMsg = { id: jumpId, wa: jumpWa };
+      } else {
+        fid.waPendingJumpMsg = null;
+      }
+    }
+  }, true);
   document.addEventListener('click', event => {
     const headPerson = !openwaIsMobile() && event.target.closest?.('.fid-wa .chat-heading .chat-person, .fid-wa .chat-heading > .avatar');
     if (headPerson && !event.target.closest('button, a, select, input')) {

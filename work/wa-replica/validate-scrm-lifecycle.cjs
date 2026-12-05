@@ -818,6 +818,8 @@ for (const tok of ['wa-new-chat-circle', 'wa-search-pill', 'function waInfoPaneH
 assert(openwaLinkSource.includes('/groups/${encodeURIComponent(chat)}/picture') && openwaLinkSource.includes('cachedOnly'), 'GROUP AVATAR GATE: openwa-link.cjs must use /groups/:id/picture for @g.us and support cachedOnly');
 assert(moduleSource.includes("if (ui.conversationFilter !== 'groups') list = list.filter(c => !openwaIsGroup(c));"), 'GROUP ISOLATION GATE: groups must not mix into All/Unread/other non-group tabs');
 assert(openwaSource.includes('const unreadChats = scopedDirect.filter(ch => ch.unread > 0).length;'), 'GROUP ISOLATION GATE: unread count must exclude groups');
+assert(moduleSource.includes('function lcSearchMatch(') && moduleSource.includes('wa-search-mark') && read(path.join(__dirname, 'fidelity-master.js')).includes('function masterCustomerSearchHit('), 'CONTENT SEARCH GATE: both employee inbox and master supervisor view must support message-content search');
+assert(openwaSource.includes('waToggleHideTrans') && read(path.join(__dirname, 'fidelity-master.js')).includes('toggleHideTrans'), 'TRANSLATION DISPLAY GATE: one-click hide/show translation toggle must exist in employee and master chat headers');
 const summary = {
   version: req.version,
   status: 'passed',

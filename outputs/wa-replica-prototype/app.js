@@ -475,7 +475,7 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
   }
   function pageHeader(unused,title,desc,actions=''){return '<div class="page-heading"><div><h1>'+title+'</h1><p>'+desc+'</p></div><div class="heading-actions">'+actions+'</div></div>'}
   function empty(title,description){return '<div class="empty-state">'+icon('Inbox')+'<strong>'+esc(title)+'</strong><p>'+esc(description)+'</p></div>'}
-  function filteredConversations(){let list=myCustomers().filter(c=>ui.account==='all'||c.account===ui.account);if(ui.conversationFilter==='unread')list=list.filter(c=>c.unread>0);if(ui.conversationFilter==='reply')list=list.filter(c=>((data.messages[c.id]||[]).at(-1)?.side||'in')==='in');if(ui.conversationFilter==='star')list=list.filter(c=>c.star);list=openwaOrder(list);const q=ui.query.trim().toLowerCase();if(q){const qd=q.replace(/\D/g,'');list=list.filter(c=>{const tagNames=(c.tags||[]).map(id=>tag(id)?.name||'').join(' ');const hay=[c.name,c.phone,c.email,c.notes,c.id,c.waChat,tagNames].join(' ').toLowerCase();if(hay.includes(q))return true;if(qd.length>=4&&String(c.phone||'').replace(/\D/g,'').includes(qd))return true;return false;});list.sort((a,b)=>(String(a.name||'').toLowerCase().includes(q)?0:1)-(String(b.name||'').toLowerCase().includes(q)?0:1));}return list}
+  function filteredConversations(){let list=myCustomers().filter(c=>ui.account==='all'||c.account===ui.account);if(ui.conversationFilter==='unread')list=list.filter(c=>c.unread>0);if(ui.conversationFilter==='reply')list=list.filter(c=>((data.messages[c.id]||[]).at(-1)?.side||'in')==='in');if(ui.conversationFilter==='star')list=list.filter(c=>c.star);list=openwaOrder(list);const q=ui.query.trim().toLowerCase();if(q){if(typeof lcSearchMatch==='function'){list=list.filter(c=>Boolean(lcSearchMatch(c,q)));}else{const qd=q.replace(/\D/g,'');list=list.filter(c=>{const tagNames=(c.tags||[]).map(id=>tag(id)?.name||'').join(' ');const hay=[c.name,c.phone,c.email,c.notes,c.id,c.waChat,tagNames].join(' ').toLowerCase();if(hay.includes(q))return true;if(qd.length>=4&&String(c.phone||'').replace(/\D/g,'').includes(qd))return true;return false;});list.sort((a,b)=>(String(a.name||'').toLowerCase().includes(q)?0:1)-(String(b.name||'').toLowerCase().includes(q)?0:1));}}return list}
   function conversationRows() {
     return filteredConversations().map(c=>{const a=account(c.account);return '<button class="conversation '+(fid.chatOpen&&c.id===ui.customer?'selected':'')+'" aria-label="打开'+esc(c.name)+'的会话" data-action="openConversation" data-id="'+c.id+'">'+avatar(c)+'<span class="conversation-main"><span class="conversation-line"><strong>'+esc(c.name)+'</strong><time>'+esc(openwaLastLabel(c))+'</time></span><span class="conversation-preview"><span>'+esc(c.preview)+'</span>'+(c.unread?'<span class="unread">'+c.unread+'</span>':'')+'</span><span class="conversation-account"><span>'+(ui.account==='all'?'<span class="state-dot '+(a?.state==='online'?'':a?.state==='pending'?'offline':'warning')+'"></span>'+esc(a?.name):esc(c.stage))+'</span>'+(c.star?icon('Star'):'<span class="mini-stage">'+esc(tag(c.tags[0])?.name||c.stage)+'</span>')+'</span></span></button>'}).join('')||empty('没有匹配会话','切换筛选，或清空搜索后再试。');
   }
@@ -489,7 +489,7 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
   function conversationMessages(c) {
     return data.messages[c.id]||(c.preview==='新建客户档案'?[]:[{id:'seed'+c.id,side:'in',text:c.preview,translated:c.translation,time:c.last}]);
   }
-  function messagesHTML(c,{list=conversationMessages(c),showTranslation=ui.receiveTranslation,emptyHint='输入消息开始对话。'}={}) {
+  function messagesHTML(c,{list=conversationMessages(c),showTranslation=ui.receiveTranslation&&!(typeof fid!=='undefined'&&fid.waHideTranslations),emptyHint='输入消息开始对话。'}={}) {
     if(!list.length)return empty('还没有会话消息',emptyHint);
     let lastDay='',prevSide='',prevLegacy='',prevSender='';return list.map(m=>{const day=openwaDayLabel(m),separator=day!==lastDay?'<div class="day-separator">'+day+'</div>':'';lastDay=day;if(m.type==='handoff'&&typeof openwaHandoffDividerHTML==='function'){prevSide='';prevLegacy='';prevSender='';return separator+openwaHandoffDividerHTML(m);}const leg=m.legacyAccount||'',snd=m.side==='in'?(m.author||m.senderPhone||m.senderName||''):'',cont=!separator&&prevSide===m.side&&prevLegacy===leg&&prevSender===snd;prevSide=m.side;prevLegacy=leg;prevSender=snd;const meta='<span class="message-meta">'+(typeof openwaMessageMetaPrefix==='function'?openwaMessageMetaPrefix(m):'')+esc(openwaTimeLabel(m))+(m.side==='out'?openwaMessageMark(m):'')+'</span>',caption=openwaCaption(c,m),shown=m.translated&&showTranslation;const pm=typeof priceMatchSideHTML==='function'?priceMatchSideHTML(c,m):'';return separator+'<div class="message-row '+(m.side==='out'?'out':'')+(cont?' is-group-cont':' is-group-first')+(m.revoked?' is-revoked':'')+(pm?' has-price-match':'')+(typeof openwaMsgRowClass==='function'?openwaMsgRowClass(c,m):'')+'" data-msg-id="'+esc(m.id||'')+'"'+(m.wa?' data-wa-id="'+esc(m.wa)+'"':'')+'>'+(typeof openwaMsgCheckHTML==='function'?openwaMsgCheckHTML(c,m):'')+openwaMessageAvatarHTML(c,m)+'<div class="message-col"><div class="message-bubble">'+openwaMediaHTML(c,m)+(caption?'<div class="message-text">'+esc(caption)+(shown?'':meta)+'</div>':'')+(m.attachment?'<div class="attachment">'+icon('File')+esc(m.attachment)+'</div>':'')+(shown?'<div class="message-translation"><span class="translation-label">'+icon('Languages')+'译文</span><div>'+esc(m.translated)+meta+'</div></div>':'')+(caption||shown?'':meta)+(shown?'':(typeof aiTranslationPendingHTML==='function'?aiTranslationPendingHTML(c,m):''))+'</div>'+openwaReactionsHTML(m)+'</div>'+pm+'</div>'}).join('');
   }
@@ -639,7 +639,7 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
   });
   document.addEventListener('input',e=>{
     const t=e.target;
-    if(t.id==='conversation-search'){ui.query=t.value;$('#conversation-list').innerHTML=conversationRows();paintIcons($('#conversation-list'))}
+    if(t.id==='conversation-search'){if(typeof openwaHandleSearchInput==='function')openwaHandleSearchInput(t,e);else{ui.query=t.value;$('#conversation-list').innerHTML=conversationRows();paintIcons($('#conversation-list'))}}
     if(t.id==='customer-search'&&!t.closest('.fid-customer-filter')){ui.customerQuery=t.value;ui.selected.clear();updateCustomerRows()}
     if(t.id==='composer-text'){const c=selectedCustomer();const old=draft(c);const same=old.source===t.value.trim();ui.drafts[c.id]={text:t.value,translated:same?old.translated:'',source:same?old.source:'',...(same&&old.rewritten?{rewritten:old.rewritten,meaning:old.meaning||''}:{})};aiDraftPending.delete(c.id);$('#translation-preview').innerHTML=previewHTML(c);paintIcons($('#translation-preview'));persist();updateSendState(c);const hint=$('.language-hint');if(hint){aiSyncDraftHint(c);paintIcons(hint)}}
     if(t.dataset.noteCustomer){ui.noteDrafts[t.dataset.noteCustomer]=t.value;persist();t.closest('.customer-profile').querySelector('.note-save span').textContent='未保存的修改'}
@@ -3022,6 +3022,27 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
   document.addEventListener('scroll', event => {
     if (event.target.id === 'conversation-list') Object.assign(openwaListPlace, { key: openwaListKey(), top: event.target.scrollTop });
   }, true);
+  function openwaHandleSearchInput(input, event) {
+    ui.query = input.value;
+    const clearBtn = document.getElementById('wa-search-clear-btn');
+    if (clearBtn) clearBtn.hidden = !ui.query;
+    if (event?.isComposing) return;
+    const list = $('#conversation-list');
+    if (!list) return;
+    const scopedArchived = myCustomers().filter(ch => (ui.account === 'all' || ch.account === ui.account) && Boolean(ch.archived));
+    const archivedStrip = ui.query.trim()
+      ? ''
+      : (ui.conversationFilter === 'archived'
+        ? `<button type="button" class="wa-archived-bar is-active" data-action="conversationFilter" data-id="all">${icon('ArrowLeft')}<span>返回全部对话</span><b>${scopedArchived.length}</b></button>`
+        : (scopedArchived.length ? `<button type="button" class="wa-archived-bar" data-action="conversationFilter" data-id="archived">${icon('Archive')}<span>已归档</span><b>${scopedArchived.length}</b></button>` : ''));
+    list.innerHTML = archivedStrip + conversationRows();
+    paintIcons(list);
+    list.scrollTop = 0;
+    Object.assign(openwaListPlace, { key: openwaListKey(), top: 0 });
+  }
+  document.addEventListener('compositionend', event => {
+    if (event.target?.id === 'conversation-search') openwaHandleSearchInput(event.target, null);
+  });
   document.addEventListener('input', event => {
     const list = $('#conversation-list');
     if (event.target.id !== 'conversation-search' || !list) return;
@@ -3437,14 +3458,18 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
       h = typeof lcHealth === 'function' ? lcHealth(c) : null;
       const crmTone = h?.overdue ? 'is-hot' : (h?.recontact || h?.awaitingReply ? 'is-warn' : h?.planned ? 'is-ok' : '');
       const mobCrmBtn = `<button type="button" class="icon-button mob-crm-toggle${mobCrmOpen ? ' is-open' : ''}${crmTone ? ' ' + crmTone : ''}" data-action="mobToggleCrm" aria-label="跟进与评级栏" aria-expanded="${mobCrmOpen ? 'true' : 'false'}">${icon('SlidersHorizontal')}${crmTone ? '<i class="mob-crm-dot" aria-hidden="true"></i>' : ''}</button>`;
+      const hideTrans = Boolean(fid.waHideTranslations);
+      const transBtn = `<button type="button" class="icon-button wa-head-icon-btn wa-head-trans-btn${hideTrans ? ' is-off' : ''}" data-action="waToggleHideTrans" aria-pressed="${hideTrans ? 'true' : 'false'}" aria-label="${hideTrans ? '显示译文' : '隐藏译文（方便截图）'}" title="${hideTrans ? '译文已隐藏 · 点击恢复显示' : '一键关闭翻译显示（方便截图）'}">${icon('Languages')}</button>`;
       const searchBtn = `<button type="button" class="icon-button wa-head-icon-btn${fid.waChatSearchOpen ? ' is-active' : ''}" data-action="waToggleChatSearch" aria-label="搜索聊天记录" title="搜索聊天记录">${icon('Search')}</button>`;
       const infoBtn = `<button type="button" class="icon-button wa-head-icon-btn${fid.waInfoOpen ? ' is-active' : ''}" data-action="waToggleInfoPane" data-id="${esc(c.id)}" aria-label="联系人信息" title="联系人信息">${icon('Info')}</button>`;
-      headExtraActions = groupBtn + tagBtn + searchBtn + infoBtn + mobCrmBtn;
+      headExtraActions = groupBtn + tagBtn + transBtn + searchBtn + infoBtn + mobCrmBtn;
     } else {
       const cachedGrp = openwaGroupInfoCache.get(`${c.account}:${c.waChat}`)?.data;
       const memberBadge = cachedGrp?.participantCount ? `<b>${cachedGrp.participantCount}</b>` : '';
+      const hideTrans = Boolean(fid.waHideTranslations);
+      const transBtn = `<button type="button" class="icon-button wa-head-icon-btn wa-head-trans-btn${hideTrans ? ' is-off' : ''}" data-action="waToggleHideTrans" aria-pressed="${hideTrans ? 'true' : 'false'}" aria-label="${hideTrans ? '显示译文' : '隐藏译文（方便截图）'}" title="${hideTrans ? '译文已隐藏 · 点击恢复显示' : '一键关闭翻译显示（方便截图）'}">${icon('Languages')}</button>`;
       const searchBtn = `<button type="button" class="icon-button wa-head-icon-btn${fid.waChatSearchOpen ? ' is-active' : ''}" data-action="waToggleChatSearch" aria-label="搜索群聊记录" title="搜索群聊记录">${icon('Search')}</button>`;
-      headExtraActions = `<button type="button" class="wa-head-group-info-btn" data-action="waToggleInfoPane" data-id="${esc(c.id)}" title="查看群组信息与群简介">${icon('UsersRound')}<span>群信息</span>${memberBadge}</button>${searchBtn}`;
+      headExtraActions = `<button type="button" class="wa-head-group-info-btn" data-action="waToggleInfoPane" data-id="${esc(c.id)}" title="查看群组信息与群简介">${icon('UsersRound')}<span>群信息</span>${memberBadge}</button>${transBtn}${searchBtn}`;
       // Remove 1:1 CRM header actions (安排跟进 & 客户资料) for group chats.
       chat = chat.replace(`<button class="button small" data-action="followup" data-id="${c.id}">${icon('CalendarPlus')}安排跟进</button>`, '')
         .replace(`<button class="icon-button mobile-profile" data-action="profile" data-id="${c.id}" aria-label="查看客户资料">${icon('ContactRound')}</button>`, '');
@@ -3475,6 +3500,7 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
     const topBanners = chatSearchBar + mobUrgentRibbon + connBanner + pinBanner + blockBanner;
     if (topBanners) chat = chat.replace('<div class="messages"', () => topBanners + '<div class="messages"');
     if (isGroup) chat = chat.replace('<section class="chat-pane', '<section class="chat-pane is-group-chat');
+    if (fid.waHideTranslations) chat = chat.replace('<section class="chat-pane', '<section class="chat-pane is-hide-translations');
     // Append mobile '+' native action tray inside composer (hidden on desktop).
     const compEnd = chat.lastIndexOf('</div></section>');
     if (compEnd >= 0) chat = chat.slice(0, compEnd) + mobComposerTrayHTML(c) + chat.slice(compEnd);
@@ -4030,21 +4056,51 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
     </aside>`;
   }
 
-  function waApplyInChatSearch(step = 0) {
-    const q = String(fid.waChatSearchQuery || '').trim().toLowerCase();
-    const list = [...document.querySelectorAll('#messages .bubble, #messages .msg, #messages [data-msg-id]')];
+  function waApplyInChatSearch(step = 0, target = null) {
+    const rawQ = String(fid.waChatSearchQuery || '').trim();
+    const tokens = typeof lcSearchTokens === 'function' ? lcSearchTokens(rawQ) : rawQ.toLowerCase().split(/\s+/).filter(Boolean);
+    const list = [...document.querySelectorAll('#messages .message-row[data-msg-id]')];
     list.forEach(el => el.classList.remove('wa-search-hit', 'wa-search-current'));
     const cntEl = document.getElementById('wa-inchat-search-count');
-    if (!q) { if (cntEl) cntEl.textContent = ''; fid.waChatSearchIdx = 0; return; }
-    const hits = list.filter(el => (el.textContent || '').toLowerCase().includes(q));
+    if (!tokens.length) { if (cntEl) cntEl.textContent = ''; fid.waChatSearchIdx = 0; return; }
+    const curCust = selectedCustomer();
+    const byId = new Map();
+    const byWa = new Map();
+    if (curCust && Array.isArray(data.messages[curCust.id])) {
+      for (const m of data.messages[curCust.id]) {
+        if (m?.id) byId.set(String(m.id), m);
+        if (m?.wa) byWa.set(String(m.wa), m);
+      }
+    }
+    const hits = list.filter(el => {
+      const m = (el.dataset.msgId && byId.get(el.dataset.msgId)) || (el.dataset.waId && byWa.get(el.dataset.waId)) || null;
+      if (m && curCust && typeof lcMsgMatchesTokens === 'function') {
+        if (lcMsgMatchesTokens(curCust, m, tokens)) return true;
+      }
+      const txt = (el.textContent || '').toLowerCase();
+      return tokens.every(t => txt.includes(t));
+    });
     if (!hits.length) { if (cntEl) cntEl.textContent = '0 / 0'; return; }
     hits.forEach(el => el.classList.add('wa-search-hit'));
-    let idx = Number.isInteger(fid.waChatSearchIdx) ? fid.waChatSearchIdx : hits.length - 1;
-    if (step) idx = (idx + step + hits.length) % hits.length;
-    else idx = Math.min(idx, hits.length - 1);
+    let idx = -1;
+    if (target && (target.id || target.wa)) {
+      idx = hits.findIndex(el => (target.id && el.dataset.msgId === target.id) || (target.wa && el.dataset.waId === target.wa));
+    }
+    if (idx < 0) {
+      idx = Number.isInteger(fid.waChatSearchIdx) ? fid.waChatSearchIdx : hits.length - 1;
+      if (step) idx = (idx + step + hits.length) % hits.length;
+      else idx = Math.max(0, Math.min(idx, hits.length - 1));
+    }
     fid.waChatSearchIdx = idx;
-    hits[idx].classList.add('wa-search-current');
-    hits[idx].scrollIntoView({ behavior: 'smooth', block: 'center' });
+    const hitEl = hits[idx];
+    hitEl.classList.add('wa-search-current');
+    hitEl.scrollIntoView({ behavior: target ? 'auto' : 'smooth', block: 'center' });
+    if (target) {
+      hitEl.classList.remove('is-flash');
+      void hitEl.offsetWidth;
+      hitEl.classList.add('is-flash');
+      setTimeout(() => hitEl.classList.remove('is-flash'), 1600);
+    }
     if (cntEl) cntEl.textContent = `${idx + 1} / ${hits.length}`;
   }
 
@@ -4125,9 +4181,11 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
           <button type="button" class="wa-select-add is-tag" data-action="waBatchAssignTag" ${checkedCount ? '' : 'disabled'} title="批量打标签">${icon('Tag')}<span>标签</span></button>
         </div>`
       : '';
-    const archivedStrip = ui.conversationFilter === 'archived'
-      ? `<button type="button" class="wa-archived-bar is-active" data-action="conversationFilter" data-id="all">${icon('ArrowLeft')}<span>返回全部对话</span><b>${archivedChats.length}</b></button>`
-      : (archivedChats.length ? `<button type="button" class="wa-archived-bar" data-action="conversationFilter" data-id="archived">${icon('Archive')}<span>已归档</span><b>${archivedChats.length}</b></button>` : '');
+    const archivedStrip = ui.query.trim()
+      ? ''
+      : (ui.conversationFilter === 'archived'
+        ? `<button type="button" class="wa-archived-bar is-active" data-action="conversationFilter" data-id="all">${icon('ArrowLeft')}<span>返回全部对话</span><b>${archivedChats.length}</b></button>`
+        : (archivedChats.length ? `<button type="button" class="wa-archived-bar" data-action="conversationFilter" data-id="archived">${icon('Archive')}<span>已归档</span><b>${archivedChats.length}</b></button>` : ''));
     const acctSelect = `<select class="fid-select fid-wa-select${scope.length <= 1 ? ' is-single' : ''}" id="account-filter" aria-label="按 WhatsApp 账号查看">
       ${option('all', scope.length ? (manager() ? '全部号码' : '全部号码') : '未绑号', ui.account)}
       ${scope.map(ac => option(ac.id, ac.name + (ac.state === 'online' ? '' : ' · ' + openwaState(ac)), ui.account)).join('')}
@@ -4140,7 +4198,11 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
     const infoOpen = Boolean(c && fid.waInfoOpen);
     setTimeout(() => {
       if (infoOpen) waHydrateInfoPane(c);
-      if (fid.waChatSearchOpen && fid.waChatSearchQuery) waApplyInChatSearch(0);
+      if (fid.waChatSearchOpen && fid.waChatSearchQuery) {
+        const pendingTarget = fid.waPendingJumpMsg || null;
+        fid.waPendingJumpMsg = null;
+        requestAnimationFrame(() => requestAnimationFrame(() => waApplyInChatSearch(0, pendingTarget)));
+      }
     }, 0);
     return `<section class="inbox-page fid-wa"><h1 class="sr-only">会话管理</h1>
       <div class="inbox-layout ${ui.mobileChat&&c?'mobile-chat':'mobile-list'}${infoOpen ? ' is-info-open' : ''}">
@@ -4158,7 +4220,8 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
           </div>
           <div class="wa-search-pill">
             ${icon('Search')}
-            <input class="fid-wa-search" id="conversation-search" aria-label="搜索会话" placeholder="搜索或开始新聊天" value="${esc(ui.query)}" ${hasChat?'':'disabled'}>
+            <input class="fid-wa-search" id="conversation-search" aria-label="搜索会话与聊天内容" placeholder="搜索姓名、号码或聊天内容" value="${esc(ui.query)}" ${hasChat?'':'disabled'}>
+            <button type="button" class="wa-search-clear" id="wa-search-clear-btn" data-action="waClearSearch" aria-label="清空搜索" title="清空搜索"${ui.query ? '' : ' hidden'}>${icon('X')}</button>
           </div>
           ${filterPills}
           ${selectBar}
@@ -7662,9 +7725,57 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
       if (found?.id) window.WA_CRM_V2.open(found.id);
       else fidActions.profile?.(id);
     },
+    waClearSearch: () => {
+      ui.query = '';
+      const inp = document.getElementById('conversation-search');
+      if (inp) {
+        inp.value = '';
+        openwaHandleSearchInput(inp, null);
+        inp.focus({ preventScroll: true });
+      } else {
+        render();
+      }
+    },
+    waToggleHideTrans: () => {
+      const box = $('#messages');
+      let wasAtEnd = true;
+      let anchorId = '';
+      let anchorOffset = 0;
+      if (box) {
+        wasAtEnd = box.scrollHeight - box.clientHeight - box.scrollTop <= 40;
+        if (!wasAtEnd) {
+          for (const row of box.querySelectorAll('.message-row[data-msg-id]')) {
+            if (row.offsetTop + row.offsetHeight > box.scrollTop + 4) {
+              anchorId = row.dataset.msgId || '';
+              anchorOffset = row.offsetTop - box.scrollTop;
+              break;
+            }
+          }
+        }
+      }
+      fid.waHideTranslations = !fid.waHideTranslations;
+      render();
+      requestAnimationFrame(() => {
+        const nextBox = $('#messages');
+        if (!nextBox) return;
+        if (wasAtEnd) {
+          nextBox.scrollTop = nextBox.scrollHeight;
+        } else if (anchorId) {
+          const targetRow = [...nextBox.querySelectorAll('.message-row[data-msg-id]')].find(r => r.dataset.msgId === anchorId);
+          if (targetRow) nextBox.scrollTop = Math.max(0, targetRow.offsetTop - anchorOffset);
+        }
+        openwaNoteEnd();
+      });
+      toast(fid.waHideTranslations ? '已隐藏译文（方便截图），再次点击恢复' : '已恢复译文显示');
+    },
     waToggleChatSearch: () => {
       fid.waChatSearchOpen = !fid.waChatSearchOpen;
-      if (!fid.waChatSearchOpen) fid.waChatSearchQuery = '';
+      if (!fid.waChatSearchOpen) {
+        fid.waChatSearchQuery = '';
+        fid.waPendingJumpMsg = null;
+      } else {
+        fid.waChatSearchIdx = null;
+      }
       render();
       if (fid.waChatSearchOpen) setTimeout(() => document.getElementById('wa-inchat-search-input')?.focus(), 20);
     },
@@ -7707,9 +7818,26 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
   document.addEventListener('input', event => {
     if (event.target?.id === 'wa-inchat-search-input') {
       fid.waChatSearchQuery = event.target.value;
+      fid.waChatSearchIdx = null;
       waApplyInChatSearch(0);
     }
   });
+  document.addEventListener('click', event => {
+    const convBtn = event.target.closest?.('.conversation[data-action="openConversation"]');
+    if (convBtn && !event.target.closest('[data-chat-menu-trigger]') && !fid.waSelectMode) {
+      const jumpId = convBtn.dataset.jumpMsg || '';
+      const jumpWa = convBtn.dataset.jumpWa || '';
+      const searchQ = convBtn.dataset.searchQ || '';
+      if ((jumpId || jumpWa) && searchQ) {
+        fid.waChatSearchOpen = true;
+        fid.waChatSearchQuery = searchQ;
+        fid.waChatSearchIdx = null;
+        fid.waPendingJumpMsg = { id: jumpId, wa: jumpWa };
+      } else {
+        fid.waPendingJumpMsg = null;
+      }
+    }
+  }, true);
   document.addEventListener('click', event => {
     const headPerson = !openwaIsMobile() && event.target.closest?.('.fid-wa .chat-heading .chat-person, .fid-wa .chat-heading > .avatar');
     if (headPerson && !event.target.closest('button, a, select, input')) {
@@ -9198,18 +9326,193 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
     }
     return `<span class="wa-preview-tick is-sent" title="已发送" aria-label="已发送">${icon('Check')}</span>`;
   }
+  // ---- full message-content search (name, phone, notes, tags + text/translated/transcript/file/quoted/sender) ----
+  let lcSearchCacheKey = '';
+  let lcSearchCacheMap = new Map();
+  let lcSearchCacheTick = 0;
+  function lcSearchTokens(raw) {
+    const parts = String(raw || '').trim().toLowerCase().split(/\s+/).filter(Boolean);
+    const out = [];
+    for (const p of parts) {
+      if (!out.includes(p)) out.push(p);
+      if (out.length >= 6) break;
+    }
+    return out;
+  }
+  function lcMsgSearchFields(c, m) {
+    if (!m || m.revoked || m.type === 'handoff' || m.side === 'sys') return [];
+    const fields = [];
+    const cap = typeof openwaCaption === 'function' ? openwaCaption(c, m) : m.text;
+    if (cap) fields.push({ kind: 'text', text: String(cap) });
+    if (m.translated) fields.push({ kind: 'translated', text: String(m.translated) });
+    if (m.transcript) fields.push({ kind: 'transcript', text: String(m.transcript) });
+    const fileName = typeof m.file === 'string' ? m.file : (m.file?.name || m.media?.filename || m.attachment || '');
+    if (fileName) fields.push({ kind: 'file', text: String(fileName) });
+    if (m.quoted?.body) fields.push({ kind: 'quoted', text: String(m.quoted.body) });
+    if (openwaIsGroup(c) && m.side === 'in' && typeof openwaSenderLabel === 'function') {
+      const sender = openwaSenderLabel(m);
+      if (sender) fields.push({ kind: 'sender', text: String(sender) });
+    }
+    return fields;
+  }
+  function lcMsgMatchesTokens(c, m, tokens) {
+    if (!tokens.length) return null;
+    const fields = lcMsgSearchFields(c, m);
+    if (!fields.length) return null;
+    if (tokens.length === 1) {
+      const tok = tokens[0];
+      for (const f of fields) {
+        if (f.text.toLowerCase().includes(tok)) return f;
+      }
+      return null;
+    }
+    const combined = fields.map(f => f.text.toLowerCase()).join('\n');
+    if (!tokens.every(tok => combined.includes(tok))) return null;
+    for (const f of fields) {
+      const lo = f.text.toLowerCase();
+      if (tokens.every(tok => lo.includes(tok))) return f;
+    }
+    for (const f of fields) {
+      const lo = f.text.toLowerCase();
+      if (tokens.some(tok => lo.includes(tok))) return f;
+    }
+    return fields[0];
+  }
+  function lcHighlightText(raw, tokens) {
+    const text = String(raw || '');
+    if (!text || !tokens.length) return esc(text);
+    const lo = text.toLowerCase();
+    const ranges = [];
+    for (const tok of tokens) {
+      if (!tok) continue;
+      let from = 0;
+      while (from < lo.length) {
+        const idx = lo.indexOf(tok, from);
+        if (idx < 0) break;
+        ranges.push([idx, idx + tok.length]);
+        from = idx + tok.length;
+        if (ranges.length >= 24) break;
+      }
+    }
+    if (!ranges.length) return esc(text);
+    ranges.sort((a, b) => a[0] - b[0] || b[1] - a[1]);
+    const merged = [ranges[0]];
+    for (let i = 1; i < ranges.length; i += 1) {
+      const prev = merged[merged.length - 1], cur = ranges[i];
+      if (cur[0] <= prev[1]) prev[1] = Math.max(prev[1], cur[1]);
+      else merged.push(cur);
+    }
+    let out = '', pos = 0;
+    for (const [s, e] of merged) {
+      if (s > pos) out += esc(text.slice(pos, s));
+      out += `<mark class="wa-search-mark">${esc(text.slice(s, e))}</mark>`;
+      pos = e;
+    }
+    if (pos < text.length) out += esc(text.slice(pos));
+    return out;
+  }
+  function lcHighlightSnippet(raw, tokens, maxLen = 68) {
+    const clean = String(raw || '').replace(/\s+/g, ' ').trim();
+    if (!clean) return '';
+    if (clean.length <= maxLen || !tokens.length) return lcHighlightText(clean, tokens);
+    const lo = clean.toLowerCase();
+    let first = -1;
+    for (const tok of tokens) {
+      const idx = lo.indexOf(tok);
+      if (idx >= 0 && (first < 0 || idx < first)) first = idx;
+    }
+    const start = first > 18 ? Math.max(0, Math.min(first - 18, clean.length - maxLen)) : 0;
+    const end = Math.min(clean.length, start + maxLen);
+    const slice = clean.slice(start, end);
+    return (start > 0 ? '…' : '') + lcHighlightText(slice, tokens) + (end < clean.length ? '…' : '');
+  }
+  function lcSearchMatch(c, rawQ) {
+    const q = String(rawQ ?? ui.query ?? '').trim().toLowerCase();
+    if (!q || !c) return null;
+    const now = Date.now();
+    if (q !== lcSearchCacheKey || now - lcSearchCacheTick > 120) {
+      lcSearchCacheKey = q;
+      lcSearchCacheMap = new Map();
+      lcSearchCacheTick = now;
+    }
+    if (lcSearchCacheMap.has(c.id)) return lcSearchCacheMap.get(c.id);
+    const tokens = lcSearchTokens(q);
+    const nameStr = String(c.name || '').toLowerCase();
+    const phoneStr = String(c.phone || '').toLowerCase();
+    const phoneDigits = String(c.phone || '').replace(/\D/g, '');
+    const qDigits = q.replace(/\D/g, '');
+    const npHay = `${nameStr} ${phoneStr}`;
+    const namePhoneHit = tokens.every(t => {
+      if (npHay.includes(t)) return true;
+      const td = t.replace(/\D/g, '');
+      return td.length >= 4 && phoneDigits.includes(td);
+    }) || (qDigits.length >= 4 && phoneDigits.includes(qDigits));
+    let metaHit = namePhoneHit;
+    if (!metaHit) {
+      const tagNames = (c.tags || []).map(id => tag(id)?.name || '').join(' ');
+      const metaHay = [c.name, c.phone, c.email, c.notes, c.id, c.waChat, tagNames].join(' ').toLowerCase();
+      metaHit = tokens.every(t => metaHay.includes(t));
+    }
+    const msgs = data.messages[c.id] || [];
+    let msgCount = 0;
+    let latestMsg = null;
+    let latestKind = '';
+    let latestText = '';
+    for (let i = msgs.length - 1; i >= 0; i -= 1) {
+      const m = msgs[i];
+      const matched = lcMsgMatchesTokens(c, m, tokens);
+      if (!matched) continue;
+      msgCount += 1;
+      if (!latestMsg) {
+        latestMsg = m;
+        latestKind = matched.kind;
+        latestText = matched.text;
+      }
+    }
+    const res = (metaHit || msgCount > 0)
+      ? { tier: namePhoneHit ? 0 : (metaHit ? 1 : 2), msgCount, latestMsg, latestKind, latestText, hitAt: Number(latestMsg?.at || c.lastAt || 0) }
+      : null;
+    lcSearchCacheMap.set(c.id, res);
+    return res;
+  }
+  function lcSearchPrefixLabel(c, hit) {
+    if (!hit || !hit.latestMsg) return '';
+    const m = hit.latestMsg;
+    if (hit.latestKind === 'translated') return '译：';
+    if (hit.latestKind === 'transcript') return '语音：';
+    if (hit.latestKind === 'file') return '文件：';
+    if (hit.latestKind === 'quoted') return '引用：';
+    if (m.side === 'out') return '你：';
+    if (openwaIsGroup(c) && typeof openwaSenderLabel === 'function') {
+      const snd = openwaSenderLabel(m);
+      if (snd && hit.latestKind !== 'sender') return `${snd}：`;
+    }
+    return '';
+  }
   conversationRows = function() {
     const selecting = Boolean(fid.waSelectMode);
-    return filteredConversations().map(c => {
+    const qRaw = String(ui.query || '').trim();
+    const tokens = qRaw ? lcSearchTokens(qRaw) : [];
+    const list = filteredConversations();
+    const renderRow = c => {
       const a = account(c.account);
       const selected = !selecting && fid.chatOpen && c.id === ui.customer ? 'selected' : '';
       const checked = selecting && fid.waChecked.has(c.id);
       const action = selecting ? 'waToggleSelect' : 'openConversation';
       const checkEl = selecting ? `<span class="wa-row-check${checked ? ' checked' : ''}" aria-hidden="true">${checked ? icon('Check') : ''}</span>` : '';
       const isGroup = openwaIsGroup(c);
+      const hit = qRaw ? lcSearchMatch(c, qRaw) : null;
+      const hasMsgHit = Boolean(hit && hit.msgCount > 0 && hit.latestMsg);
       const previewText = isGroup && typeof openwaGroupPreview === 'function' ? openwaGroupPreview(c) : c.preview;
       const lastMsg = lcLastRealMsg(data.messages[c.id]);
-      const tickHtml = lcPreviewStatusHTML(lastMsg);
+      const tickHtml = hasMsgHit ? (hit.latestMsg.side === 'out' ? lcPreviewStatusHTML(hit.latestMsg) : '') : lcPreviewStatusHTML(lastMsg);
+      const previewInner = hasMsgHit
+        ? `${esc(lcSearchPrefixLabel(c, hit))}${lcHighlightSnippet(hit.latestText, tokens)}`
+        : esc(previewText);
+      const timeLabel = hasMsgHit && hit.tier === 2
+        ? openwaLastLabel({ lastAt: hit.hitAt, last: hit.latestMsg.time || c.last })
+        : openwaLastLabel(c);
+      const hitPill = hasMsgHit ? `<span class="wa-search-count" title="共 ${hit.msgCount} 条匹配消息">${hit.msgCount} 条匹配</span>` : '';
       const groupsHtml = lcConversationGroups(c);
       const waitHtml = lcWaitBadgeHTML(c);
       const acctDot = lcNumberDot(a);
@@ -9219,31 +9522,79 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
         : '';
       const hasUnread = Number(c.unread) > 0;
       const chevron = selecting ? '' : `<span class="wa-row-chevron" data-chat-menu-trigger="${esc(c.id)}" title="更多操作" aria-hidden="true">${icon('ChevronDown')}</span>`;
-      return `<button type="button" class="conversation ${selected}${hasUnread ? ' has-unread' : ''}${c.muted ? ' is-muted' : ''}${selecting ? ' is-select-mode' : ''}${checked ? ' is-checked' : ''}${isGroup ? ' is-group-chat' : ''}" aria-label="${selecting ? (checked ? '取消选择' : '选择') : '打开'}${esc(c.name)}的${isGroup ? '群聊' : '会话'}${c.pinned ? '（已置顶）' : ''}" ${selecting ? `aria-pressed="${checked}"` : ''} data-action="${action}" data-id="${esc(c.id)}">
+      const jumpAttrs = (!selecting && hasMsgHit)
+        ? ` data-jump-msg="${esc(hit.latestMsg.id || '')}" data-jump-wa="${esc(hit.latestMsg.wa || '')}" data-search-q="${esc(qRaw)}"`
+        : '';
+      const titleHtml = tokens.length ? lcHighlightText(c.name, tokens) : esc(c.name);
+      return `<button type="button" class="conversation ${selected}${hasUnread ? ' has-unread' : ''}${c.muted ? ' is-muted' : ''}${selecting ? ' is-select-mode' : ''}${checked ? ' is-checked' : ''}${isGroup ? ' is-group-chat' : ''}${hasMsgHit && hit.tier === 2 ? ' is-msg-hit' : ''}" aria-label="${selecting ? (checked ? '取消选择' : '选择') : '打开'}${esc(c.name)}的${isGroup ? '群聊' : '会话'}${c.pinned ? '（已置顶）' : ''}" ${selecting ? `aria-pressed="${checked}"` : ''} data-action="${action}" data-id="${esc(c.id)}"${jumpAttrs}>
         ${checkEl}
         ${avatar(c)}
         <span class="conversation-main">
           <span class="conversation-line">
-            <span class="conversation-title-wrap"><strong class="conversation-name">${esc(c.name)}</strong>${isGroup ? '<span class="wa-group-badge">群聊</span>' : (lcTier(c) ? lcTierBadge(c) : '')}${c.star ? `<span class="conversation-star" title="特别关注">${icon('Star')}</span>` : ''}${lcConversationTags(c)}</span>
-            <span class="conversation-time-wrap${hasUnread ? ' is-unread' : ''}"><time>${esc(openwaLastLabel(c))}</time>${c.pinned ? `<span class="conversation-pin" title="已置顶">${icon('Pin')}</span>` : ''}</span>
+            <span class="conversation-title-wrap"><strong class="conversation-name">${titleHtml}</strong>${isGroup ? '<span class="wa-group-badge">群聊</span>' : (lcTier(c) ? lcTierBadge(c) : '')}${c.star ? `<span class="conversation-star" title="特别关注">${icon('Star')}</span>` : ''}${lcConversationTags(c)}</span>
+            <span class="conversation-time-wrap${hasUnread ? ' is-unread' : ''}">${hasMsgHit && hit.tier === 2 ? `<time title="命中消息时间">${esc(timeLabel)}</time>${c.pinned ? `<span class="conversation-pin" title="已置顶">${icon('Pin')}</span>` : ''}</span>` : `<time>${esc(openwaLastLabel(c))}</time>${c.pinned ? `<span class="conversation-pin" title="已置顶">${icon('Pin')}</span>` : ''}</span>`}
           </span>
-          <span class="conversation-preview"><span class="wa-preview-body">${tickHtml}<span class="wa-preview-text">${esc(previewText)}</span></span><span class="wa-preview-end">${c.muted ? `<span class="conversation-muted" title="已静音通知">${icon('BellOff')}</span>` : ''}${hasUnread ? `<span class="unread">${c.unread}</span>` : ''}${chevron}</span></span>
+          <span class="conversation-preview"><span class="wa-preview-body">${tickHtml}<span class="wa-preview-text">${previewInner}</span></span><span class="wa-preview-end">${hitPill}${c.muted ? `<span class="conversation-muted" title="已静音通知">${icon('BellOff')}</span>` : ''}${hasUnread ? `<span class="unread">${c.unread}</span>` : ''}${chevron}</span></span>
           ${metaRow}
         </span>
       </button>`;
-    }).join('') || empty(ui.conversationFilter === 'archived' ? '没有已归档会话' : '没有匹配会话', ui.conversationFilter === 'archived' ? '在会话上右键选择「归档聊天」即可收纳到这里。' : '切换筛选，或清空搜索后再试。');
+    };
+    let html = '';
+    if (qRaw && list.length) {
+      const contactHits = [];
+      const msgHits = [];
+      for (const c of list) {
+        const hit = lcSearchMatch(c, qRaw);
+        if (hit && hit.tier === 2) msgHits.push(c);
+        else contactHits.push(c);
+      }
+      if (msgHits.length) {
+        if (contactHits.length) html += `<div class="wa-search-sec">联系人与备注 <span>${contactHits.length}</span></div>` + contactHits.map(renderRow).join('');
+        html += `<div class="wa-search-sec">聊天内容 <span>${msgHits.length}</span></div>` + msgHits.map(renderRow).join('');
+      } else {
+        html = list.map(renderRow).join('');
+      }
+    } else {
+      html = list.map(renderRow).join('');
+    }
+    let groupHint = '';
+    if (qRaw && ui.conversationFilter !== 'groups' && ui.conversationFilter !== 'archived') {
+      const groupHits = myCustomers().filter(ch => (ui.account === 'all' || ch.account === ui.account) && !ch.archived && openwaIsGroup(ch) && lcSearchMatch(ch, qRaw)).length;
+      if (groupHits > 0) {
+        groupHint = `<button type="button" class="wa-search-group-hint" data-action="conversationFilter" data-id="groups">${icon('UsersRound')}<span>群聊中另有 <b>${groupHits}</b> 个匹配会话</span><small>去查看</small></button>`;
+      }
+    }
+    if (!html) {
+      return empty(ui.conversationFilter === 'archived' ? '没有已归档会话' : '没有匹配会话', ui.conversationFilter === 'archived' ? '在会话上右键选择「归档聊天」即可收纳到这里。' : '切换筛选，或清空搜索后再试。') + groupHint;
+    }
+    return html + groupHint;
   };
 
   // ---- pinning chats (plan 061) & accurate "待我回复" / "待跟进" / "已归档" / list-tag filtering ----
   const lcFilteredConversations = filteredConversations;
   filteredConversations = function() {
+    const qRaw = String(ui.query || '').trim();
+    const orderResult = arr => {
+      if (!qRaw) return [...arr.filter(c => c.pinned), ...arr.filter(c => !c.pinned)];
+      return [...arr].sort((a, b) => {
+        const ha = lcSearchMatch(a, qRaw);
+        const hb = lcSearchMatch(b, qRaw);
+        const ta = ha ? ha.tier : 9;
+        const tb = hb ? hb.tier : 9;
+        if (ta !== tb) return ta - tb;
+        if (ta < 2 && Boolean(a.pinned) !== Boolean(b.pinned)) return a.pinned ? -1 : 1;
+        const timeA = ta === 2 ? (ha?.hitAt || 0) : Number(a.lastAt || 0);
+        const timeB = tb === 2 ? (hb?.hitAt || 0) : Number(b.lastAt || 0);
+        return timeB - timeA;
+      });
+    };
     let list;
     if (ui.conversationFilter === 'archived') {
       const prev = ui.conversationFilter;
       ui.conversationFilter = 'all';
       list = lcFilteredConversations().filter(c => Boolean(c.archived));
       ui.conversationFilter = prev;
-      return [...list.filter(c => c.pinned), ...list.filter(c => !c.pinned)];
+      return orderResult(list);
     }
     if (ui.conversationFilter.startsWith('group:')) {
       const groupId = ui.conversationFilter.slice(6);
@@ -9281,6 +9632,7 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
       list = lcFilteredConversations().filter(c => !c.archived && !openwaIsGroup(c));
     }
     if (ui.conversationFilter !== 'groups') list = list.filter(c => !openwaIsGroup(c));
+    if (qRaw) return orderResult(list);
     return [...list.filter(c => c.pinned), ...list.filter(c => !c.pinned)];
   };
   let lcChatMenuOpenedAt = 0;
