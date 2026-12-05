@@ -3618,7 +3618,7 @@
   function openwaDetach(id, item) {
     const held = openwaFiles.get(id);
     if (!held) return;
-    for (const gone of item ? [item] : held.list) if (gone.url) URL.revokeObjectURL(gone.url);
+    for (const gone of item ? [item] : held.list) if (gone.url && gone.url.startsWith('blob:')) URL.revokeObjectURL(gone.url);
     held.list = item ? held.list.filter(other => other !== item) : [];
     if (held.list.length) return void (ui.attachments[id] = openwaFilesLabel(held.list.length));
     openwaFiles.delete(id);
@@ -3642,6 +3642,31 @@
     const empty = files.filter(file => !file.size).length, large = files.filter(file => file.size > OPENWA_FILE_MAX).length, many = Math.max(0, fit.length - room);
     const left = [empty && `${empty} 个空文件`, large && `${large} 个超过 16 MB 的文件`, many && `${many} 个超出数量的文件（一次最多 ${OPENWA_FILES_MAX} 个）`].filter(Boolean);
     if (left.length) toast(`没有添加：${left.join('、')}。`);
+  }
+  // Attaches a server-stored material by reference using its lightweight thumbnail URL for preview (zero full-file download/upload).
+  function openwaAttachMaterial(mat, thumbUrl = '', fullUrl = '') {
+    const c = selectedCustomer();
+    if (!c || !mat?.id || ui.view !== 'inbox' || !$('#composer-text')) return false;
+    const held = openwaFiles.get(c.id) || { list: [], sending: false };
+    if (held.sending) { toast('文件还在发送，请稍候再添加。'); return false; }
+    const size = Number(mat.fileSize) || 0;
+    if (!size) { toast('没有添加：1 个空文件。'); return false; }
+    if (size > OPENWA_FILE_MAX) { toast('没有添加：1 个超过 16 MB 的文件。'); return false; }
+    if (held.list.length >= OPENWA_FILES_MAX) { toast(`没有添加：已达数量上限（一次最多 ${OPENWA_FILES_MAX} 个）。`); return false; }
+    const mime = String(mat.fileMime || 'application/octet-stream');
+    const isImage = OPENWA_FILE_SHOWN.includes(mime);
+    held.list.push({
+      materialId: mat.id,
+      file: { name: mat.fileName || `${mat.title || '素材'}.bin`, type: mime, size },
+      url: isImage ? (thumbUrl || fullUrl || '') : '',
+      previewUrl: isImage ? (fullUrl || thumbUrl || '') : '',
+      fallbackUrl: fullUrl || '',
+    });
+    openwaFiles.set(c.id, held);
+    ui.attachments[c.id] = openwaFilesLabel(held.list.length);
+    openwaShowFile(c);
+    $('#composer-text').focus({ preventScroll: true });
+    return true;
   }
   // WhatsApp-style compact attachment tray above the message box: 68x68 image cards (clickable to preview),
   // sleek file cards for PDF/video/audio/docs with corner "×" remove badges, and a trailing dashed "+" add tile.
@@ -3703,7 +3728,8 @@
     const c = selectedCustomer(), held = c && openwaFiles.get(c.id);
     const item = held?.list?.[Number(thumb.dataset.openwaAttPreview)];
     if (!item?.url) return;
-    fidDialog(item.file.name || '图片预览', `<div class="modal-body mat-preview-body"><div class="mat-preview-media"><img src="${item.url}" alt="${esc(item.file.name || '')}"></div><p class="mat-preview-meta"><span>大小：${openwaFileSize(item.file.size)}</span><span>待发送附件</span></p></div>`, fidButton('关闭', 'close'), true);
+    const imgSrc = item.previewUrl || item.url;
+    fidDialog(item.file.name || '图片预览', `<div class="modal-body mat-preview-body"><div class="mat-preview-media"><img src="${imgSrc}" alt="${esc(item.file.name || '')}"></div><p class="mat-preview-meta"><span>大小：${openwaFileSize(item.file.size)}</span><span>待发送附件</span></p></div>`, fidButton('关闭', 'close'), true);
   });
   const openwaBaseSendState = updateSendState;
   updateSendState = function(c) {
@@ -3773,15 +3799,28 @@
     const details = JSON.stringify({ account: c.account, to, requestId: item.request, name: item.file.name, type: item.file.type, caption });
     let answer;
     try {
-      const response = await fetch('/api/wa/send-file', { method: 'POST', headers: { 'Content-Type': 'application/octet-stream' }, body: new Blob([details, '\n', item.file]) });
-      answer = { status: response.status, body: await response.json().catch(() => ({})) };
+      if (item.materialId) {
+        answer = await openwaCall('POST', 'send-material', { account: c.account, to, requestId: item.request, materialId: item.materialId, caption });
+        // Seamless fallback during rolling deploy if a sub-site container does not yet expose send-material.
+        if (answer.status === 404 && answer.body?.error === 'not-found') {
+          const dl = await fetch('/api/site/materials/file?id=' + encodeURIComponent(item.materialId));
+          if (dl.ok) {
+            const blob = await dl.blob();
+            const response = await fetch('/api/wa/send-file', { method: 'POST', headers: { 'Content-Type': 'application/octet-stream' }, body: new Blob([details, '\n', blob]) });
+            answer = { status: response.status, body: await response.json().catch(() => ({})) };
+          }
+        }
+      } else {
+        const response = await fetch('/api/wa/send-file', { method: 'POST', headers: { 'Content-Type': 'application/octet-stream' }, body: new Blob([details, '\n', item.file]) });
+        answer = { status: response.status, body: await response.json().catch(() => ({})) };
+      }
     } catch (e) {
       answer = { status: 0, body: {} };
     }
     if (answer.status !== 200) {
       const open = answer.status === 0 || answer.status === 502 || answer.body.error === 'outcome-unknown';
       if (!open) { item.request = nextId('r'); delete item.to; }
-      return open ? '发送结果待确认。文件还在消息框上方，再按一次发送即可，不会重复发出。' : answer.body.error === 'not-connected' ? '号码未连接，文件没有发出。' : answer.status === 413 ? '文件超过 16 MB，无法从这里发送。' : '文件没有发出，可再按一次发送。';
+      return open ? '发送结果待确认。文件还在消息框上方，再按一次发送即可，不会重复发出。' : answer.body.error === 'material-not-found' ? '该素材已被删除或文件不存在，请移除后重新选择。' : answer.body.error === 'not-connected' ? '号码未连接，文件没有发出。' : answer.status === 413 ? '文件超过 16 MB，无法从这里发送。' : '文件没有发出，可再按一次发送。';
     }
     const sent = answer.body, shown = caption || openwaMediaText[sent.type];
     const list = data.messages[c.id] ??= conversationMessages(c);
@@ -3807,6 +3846,52 @@
     // What was just sent is in view, wherever the conversation stood.
     if (ui.view === 'inbox' && selectedCustomer() === c) requestAnimationFrame(openwaShowEnd);
     return '';
+  }
+
+  // Server-direct idempotent single-material send: passes only materialId so bytes stay strictly on the server.
+  async function openwaSendMaterial(c, mat, caption = '', requestId = '') {
+    if (!c || !mat?.id || !requestId) return { ok: false, error: 'invalid-request', message: '无效的素材发送请求。' };
+    if (account(c.account)?.state !== 'online') return { ok: false, error: 'not-connected', message: '号码尚未连接，文件没有发出。' };
+    const digits = fidPhoneDigits(c.phone);
+    if (!c.waChat && digits.length < 7) return { ok: false, error: 'no-number', message: '这位客户没有可用的 WhatsApp 号码。' };
+    const size = Number(mat.fileSize) || 0;
+    if (size <= 0 || size > OPENWA_FILE_MAX) return { ok: false, error: 'too-long', message: '文件超过 16 MB 上限。' };
+    const cleanCaption = String(caption || '').trim().slice(0, OPENWA_CAPTION_MAX);
+    if (typeof aiClearCandidates === 'function') aiClearCandidates(c.id, false);
+    const answer = await openwaCall('POST', 'send-material', {
+      account: c.account,
+      to: c.waChat || digits + '@c.us',
+      requestId,
+      materialId: mat.id,
+      caption: cleanCaption,
+    });
+    if (answer.status !== 200) {
+      const open = answer.status === 0 || answer.status === 502 || answer.body?.error === 'outcome-unknown';
+      const err = answer.body?.error || 'network';
+      const message = open ? '发送结果待确认，可再点一次「直接发送」沿用同一幂等单号重试，不会重复发出。'
+        : err === 'material-not-found' ? '该素材已被删除或文件不存在，请刷新素材库。'
+        : err === 'not-connected' ? '号码未连接，文件没有发出。'
+        : answer.status === 413 ? '文件超过 16 MB，无法发送。'
+        : '文件没有发出，可重试。';
+      return { ok: false, error: err, open, message };
+    }
+    const sent = answer.body, shown = cleanCaption || openwaMediaText[sent.type];
+    const list = data.messages[c.id] ??= conversationMessages(c);
+    let message = list.find(m => m.wa === sent.messageId);
+    if (!message) {
+      const sentAt = openwaAfterHandoffAt(list, sent.timestamp);
+      message = { id: nextId('m'), side: 'out', time: openwaClock(sentAt), at: sentAt, wa: sent.messageId, request: requestId, status: 'sent' };
+      list.push(message);
+      list.sort((x, y) => (x.at || 0) - (y.at || 0));
+    }
+    Object.assign(message, { text: shown, type: sent.type, ...(sent.file ? { file: sent.file } : {}) });
+    openwaLearnChatFromSend(c, sent.messageId);
+    if (list.at(-1) === message) Object.assign(c, { preview: shown, last: message.time, lastAt: message.at });
+    c.unread = 0;
+    persist();
+    openwaRefresh();
+    if (ui.view === 'inbox' && selectedCustomer() === c) requestAnimationFrame(openwaShowEnd);
+    return { ok: true, message };
   }
 
   // Idempotent single-file send used by the shared materials picker ("直接发送"): caller passes a sticky requestId.

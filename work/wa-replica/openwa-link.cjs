@@ -88,6 +88,7 @@ const SEND_DETAILS_MAX = 16 * 1024;
 const SEND_FILE_TIMEOUT_MS = 45000;
 const SEND_CAPTION_MAX = 1024;
 const SEND_NAME_MAX = 200;
+const MATERIAL_ID = /^mat_[a-z0-9]{6,32}$/;
 // What a file goes out as. A picture, a video or a recording goes out as one only in a format WhatsApp shows as
 // such; everything else — also a picture or a video of another kind — goes out as a document under its own name.
 const SEND_AS = { 'image/jpeg': 'image', 'image/png': 'image', 'video/mp4': 'video', 'audio/mpeg': 'audio', 'audio/ogg': 'audio', 'audio/mp4': 'audio', 'audio/aac': 'audio' };
@@ -129,7 +130,7 @@ const RECEIPTS = ['sent', 'delivered', 'read', 'played', 'failed'];
 const RECEIPTS_BEFORE = ['delivered', 'read', 'played'];
 const STATUS = {
   'invalid-request': 400, 'send-refused': 400, 'not-signed-in': 401, 'bad-signature': 401, 'password-change-required': 403, 'forbidden': 403,
-  'read-only': 403, 'unknown-account': 404, 'media-unavailable': 404, 'not-connected': 409, 'not-audio': 415, 'no-speech': 422, 'rate-limited': 429, 'transcription-failed': 502, 'request-conflict': 409, 'outcome-unknown': 409, 'taken-over': 409,
+  'read-only': 403, 'unknown-account': 404, 'media-unavailable': 404, 'material-not-found': 404, 'not-connected': 409, 'not-audio': 415, 'no-speech': 422, 'rate-limited': 429, 'transcription-failed': 502, 'request-conflict': 409, 'outcome-unknown': 409, 'taken-over': 409,
   'too-long': 413, 'not-supported': 501, 'gateway-refused': 502, 'gateway-unreachable': 502, 'gateway-failed': 502, 'not-configured': 503,
 };
 const problem = (code, extra = {}) => Object.assign(new Error(code), { code, ...extra });
@@ -929,6 +930,66 @@ function create({ dir, siteId, site, now = () => Date.now(), sync = { every: SYN
       const code = answer.status === 422 ? 'request-conflict' : answer.status === 400 || answer.status === 413 ? 'send-refused' : answer.status === 404 ? 'not-connected'
         : answer.status === 409 && !String(answer.body?.code || '').startsWith('IDEMPOTENCY_') ? 'not-connected' : 'outcome-unknown';
       console.error(`wa send failed account=${row.id} file=${type} error=${code} upstream=${answer.status}`);
+      throw problem(code);
+    },
+    // Sends a file already stored in the shared materials library (/data/materials.db + materials-files/<id>.bin)
+    // directly from local disk to OpenWA so the browser never downloads and re-uploads multi-MB assets.
+    'POST /api/wa/send-material': async req => {
+      employee(req);
+      const config = settings();
+      const body = await readJson(req);
+      const given = name => (typeof body[name] === 'string' ? body[name] : '');
+      const to = given('to'), requestId = given('requestId'), materialId = given('materialId').trim();
+      const caption = given('caption').trim();
+      if (!CHAT.test(to) || !CLIENT.test(requestId) || !MATERIAL_ID.test(materialId) || caption.length > SEND_CAPTION_MAX) {
+        throw problem('invalid-request');
+      }
+      const row = store.account(given('account'));
+      if (!row) throw problem('unknown-account');
+      const matDbPath = path.join(dir, 'materials.db');
+      if (!fs.existsSync(matDbPath)) throw problem('material-not-found');
+      let meta = null;
+      let mdb = null;
+      try {
+        mdb = new DatabaseSync(matDbPath, { readOnly: true });
+        mdb.exec('PRAGMA busy_timeout = 2000');
+        meta = mdb.prepare('SELECT id, file_name, file_mime, file_size FROM materials WHERE id = ?').get(materialId) || null;
+      } catch {
+        throw problem('material-not-found');
+      } finally {
+        try { mdb?.close(); } catch {}
+      }
+      if (!meta || !meta.file_name || !(Number(meta.file_size) > 0)) throw problem('material-not-found');
+      if (Number(meta.file_size) > SEND_FILE_MAX) throw problem('too-long');
+      const binPath = path.join(dir, 'materials-files', `${materialId}.bin`);
+      let bytes;
+      try {
+        bytes = fs.readFileSync(binPath);
+      } catch {
+        throw problem('material-not-found');
+      }
+      if (!bytes.length) throw problem('material-not-found');
+      if (bytes.length > SEND_FILE_MAX) throw problem('too-long');
+      const name = String(meta.file_name || '').replace(/[\u0000-\u001f\\/]/g, ' ').trim().slice(0, SEND_NAME_MAX);
+      const { type, mime } = sendForm(bytes, mediaType(String(meta.file_mime || '')));
+      const digest = crypto.createHash('sha256').update(JSON.stringify([row.id, to, crypto.createHash('sha256').update(bytes).digest('hex'), name, caption])).digest('hex');
+      const earlier = store.request(requestId);
+      if (earlier && earlier.digest !== digest) throw problem('request-conflict');
+      if (earlier?.outcome) return JSON.parse(earlier.outcome);
+      if (!earlier) store.addRequest(requestId, digest);
+      const answer = await ask(config, 'POST', `/api/sessions/${row.session}/messages/send-${type}`,
+        { chatId: to, base64: bytes.toString('base64'), mimetype: mime, ...(type === 'document' ? { filename: name || 'file' } : {}), ...(caption ? { caption } : {}) },
+        { 'Idempotency-Key': `${siteId}-${requestId}` }, SEND_FILE_TIMEOUT_MS);
+      if (answer.status === 201 && answer.body?.messageId) {
+        const outcome = { messageId: String(answer.body.messageId), timestamp: Number(answer.body.timestamp) > 0 ? Number(answer.body.timestamp) * 1000 : now(), type, ...(name ? { file: name } : {}) };
+        mediaKeep(mediaKey(row.id, to, outcome.messageId), { mime, name, bytes });
+        store.finishRequest(requestId, outcome);
+        console.log(`wa send ok account=${row.id} file=${type} bytes=${bytes.length} via=material`);
+        return outcome;
+      }
+      const code = answer.status === 422 ? 'request-conflict' : answer.status === 400 || answer.status === 413 ? 'send-refused' : answer.status === 404 ? 'not-connected'
+        : answer.status === 409 && !String(answer.body?.code || '').startsWith('IDEMPOTENCY_') ? 'not-connected' : 'outcome-unknown';
+      console.error(`wa send failed account=${row.id} file=${type} error=${code} upstream=${answer.status} via=material`);
       throw problem(code);
     },
     'POST /api/wa/claim': async req => {

@@ -619,17 +619,25 @@
     operationsView.pickerBusy = item.id;
     matRefreshPickerBody();
     try {
-      const file = await matFetchAsFile(item);
       if (mode === 'attach') {
         operationsView.pickerOpen = false;
         close();
-        if (typeof openwaAttach === 'function') openwaAttach([file]);
-        const box = $('#composer-text');
-        if (item.body && box && !box.value.trim()) {
-          box.value = item.body;
-          box.dispatchEvent(new Event('input', { bubbles: true }));
+        let attached = false;
+        if (typeof openwaAttachMaterial === 'function') {
+          attached = openwaAttachMaterial(item, matFileUrl(item, false, true), matFileUrl(item, false, false));
+        } else if (typeof openwaAttach === 'function') {
+          const file = await matFetchAsFile(item);
+          openwaAttach([file]);
+          attached = true;
         }
-        toast(`已将「${item.title}」挂入待发区，确认后点击发送。`);
+        if (attached) {
+          const box = $('#composer-text');
+          if (item.body && box && !box.value.trim()) {
+            box.value = item.body;
+            box.dispatchEvent(new Event('input', { bubbles: true }));
+          }
+          toast(`已将「${item.title}」挂入待发区，确认后点击发送。`);
+        }
         return;
       }
       // Idempotent direct send: sticky requestId per (customer, material) until sent.
@@ -637,9 +645,14 @@
       let requestId = operationsView.sendReq.get(reqKey);
       if (!requestId) { requestId = nextId('r'); operationsView.sendReq.set(reqKey, requestId); }
       const caption = item.body ? item.body.slice(0, 1024) : '';
-      const res = typeof openwaSendMaterialFile === 'function'
-        ? await openwaSendMaterialFile(c, file, caption, requestId)
-        : { ok: false, message: '当前发送通道不可用。' };
+      let res = typeof openwaSendMaterial === 'function'
+        ? await openwaSendMaterial(c, item, caption, requestId)
+        : { ok: false, error: 'not-found', message: '当前发送通道不可用。' };
+      // Seamless fallback only if a sub-site container has not yet rolled over to /api/wa/send-material.
+      if (!res.ok && res.error === 'not-found' && typeof openwaSendMaterialFile === 'function') {
+        const file = await matFetchAsFile(item);
+        res = await openwaSendMaterialFile(c, file, caption, requestId);
+      }
       if (res.ok) {
         operationsView.sendReq.delete(reqKey);
         operationsView.pickerOpen = false;

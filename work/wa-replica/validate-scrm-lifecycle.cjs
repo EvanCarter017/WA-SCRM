@@ -728,6 +728,7 @@ assert(appJs.includes('priceQuoteButton()+aiRewriteButton()'), 'the 改写 chip 
 assert(serveSource.includes("res.setHeader('X-WA-Build', APP_BUILD)"), 'serve.cjs must expose X-WA-Build header on master/default');
 assert(bootSource.includes("observeBuild(response.headers?.get?.('X-WA-Build'))") && bootSource.includes("bar.id = 'wa-update-banner'"), 'fidelity-boot.js must detect X-WA-Build drift and show non-intrusive update banner');
 assert(fs.existsSync(path.join(__dirname, 'health-audit.cjs')) && fs.existsSync(path.join(__dirname, 'health-audit.test.cjs')), 'post-deploy health-audit script and unit tests must exist');
+assert(read(path.join(__dirname, 'openwa-link.cjs')).includes("'POST /api/wa/send-material': async req => {") && appJs.includes("openwaCall('POST', 'send-material'"), 'server-direct material sending must be implemented and wired into app.js');
 // WhatsApp Web 2026 native UX & group avatar guardrails
 for (const tok of ['data-archive-chat', 'data-mute-chat', 'data-unread-chat', 'data-star-chat', 'data-block-chat', 'data-clear-chat', 'data-remove-chat', 'lcRemoveCustomerFullDo', 'function lcPreviewStatusHTML(']) {
   assert(moduleSource.includes(tok), `WA UX GATE: fidelity-lifecycle.js missing ${tok}`);
