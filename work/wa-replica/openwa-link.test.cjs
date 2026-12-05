@@ -1659,3 +1659,63 @@ test('GET /api/wa/events returns resetCursor immediately when after exceeds stor
   assert.equal(exact.status, 200);
   assert.deepEqual(exact.json, { events: [], last: tail });
 });
+
+test('POST /api/wa/send-material reads stored material from local disk with zero upload, auth guards, and idempotency', async () => {
+  const { openMaterials } = require('./materials-store.cjs');
+  useSettings(good());
+  let session = gwSessionOf('a1');
+  if (!session) {
+    assert.equal((await post('/api/wa/link', { account: 'a1' })).status, 200);
+    session = gwSessionOf('a1');
+  }
+  session.status = 'ready';
+  const matStore = openMaterials({ dir: path.join(tmp, 'main') });
+  const jpegBytes = Buffer.concat([Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46, 0x00, 0x01]), Buffer.alloc(128, 0x42), Buffer.from([0xff, 0xd9])]);
+  const saved = matStore.saveItem({ username: 'lin', name: 'Lin', role: 'agent', site: 's1' }, {
+    zone: 'public', type: 'image', title: 'Promo Poster', body: 'Holiday deal', fileName: 'holiday-poster.jpg', fileMime: 'image/jpeg',
+  }, jpegBytes);
+  matStore.close();
+  const matId = saved.item.id;
+  const chat = '15550001111@c.us';
+
+  const sup = await member('mat_sup', 'supervisor', null);
+  const outsider = await member('mat_out', 'agent', 'other');
+  // Auth & validation guards
+  assert.equal((await call('/api/wa/send-material', { method: 'POST', body: { account: 'a1', to: chat, requestId: 'req-mat-auth1', materialId: matId } })).status, 401);
+  assert.deepEqual((await call('/api/wa/send-material', { method: 'POST', cookie: sup, body: { account: 'a1', to: chat, requestId: 'req-mat-auth2', materialId: matId } })).json, { error: 'read-only' });
+  assert.equal((await call('/api/wa/send-material', { method: 'POST', cookie: outsider, body: { account: 'a1', to: chat, requestId: 'req-mat-auth3', materialId: matId } })).status, 403);
+  assert.equal((await post('/api/wa/send-material', { account: 'a1', to: chat, requestId: 'req-mat-bad1', materialId: '../etc/passwd' })).status, 400);
+  assert.equal((await post('/api/wa/send-material', { account: 'a1', to: chat, requestId: 'req-mat-miss', materialId: 'mat_deadbeef1234' })).status, 404);
+  assert.equal((await post('/api/wa/send-material', { account: 'zz', to: chat, requestId: 'req-mat-noacc', materialId: matId })).status, 404);
+
+  // Valid send hits OpenWA with exact stored bytes and caption
+  gw.files.length = 0;
+  const expectedSha = crypto.createHash('sha256').update(jpegBytes).digest('hex');
+  const r1 = await post('/api/wa/send-material', { account: 'a1', to: chat, requestId: 'req-mat-ok01', materialId: matId, caption: 'Holiday deal' });
+  assert.equal(r1.status, 200);
+  assert.equal(r1.json.type, 'image');
+  assert.equal(r1.json.file, 'holiday-poster.jpg');
+  assert.ok(r1.json.messageId);
+  assert.equal(gw.files.length, 1);
+  assert.deepEqual(gw.files[0], { route: 'send-image', key: 's1-req-mat-ok01', chatId: chat, mimetype: 'image/jpeg', filename: undefined, caption: 'Holiday deal', sha: expectedSha });
+
+  // Identical requestId returns cached outcome without calling OpenWA a second time
+  const r2 = await post('/api/wa/send-material', { account: 'a1', to: chat, requestId: 'req-mat-ok01', materialId: matId, caption: 'Holiday deal' });
+  assert.equal(r2.status, 200);
+  assert.deepEqual(r2.json, r1.json);
+  assert.equal(gw.files.length, 1);
+
+  // Conflicting caption under same requestId returns 409 request-conflict
+  const r3 = await post('/api/wa/send-material', { account: 'a1', to: chat, requestId: 'req-mat-ok01', materialId: matId, caption: 'Different caption' });
+  assert.equal(r3.status, 409);
+  assert.equal(r3.json.error, 'request-conflict');
+
+  // Sent media is cached locally for immediate display
+  const mediaRes = await fetch(`http://127.0.0.1:${port}/api/wa/media?account=a1&chat=${encodeURIComponent(chat)}&id=${encodeURIComponent(r1.json.messageId)}`, { headers: { Cookie: lin } });
+  assert.equal(mediaRes.status, 200);
+  assert.equal(Buffer.from(await mediaRes.arrayBuffer()).compare(jpegBytes), 0);
+
+  // Log records via=material and byte size, never file name, caption, or phone number
+  const mLog = logged.findLast(line => line.includes('via=material'));
+  assert.equal(mLog, `wa send ok account=a1 file=image bytes=${jpegBytes.length} via=material`);
+});

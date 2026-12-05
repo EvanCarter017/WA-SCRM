@@ -729,6 +729,7 @@ assert(appJs.includes('priceQuoteButton()+aiRewriteButton()'), 'the 改写 chip 
 assert(serveSource.includes("res.setHeader('X-WA-Build', APP_BUILD)"), 'serve.cjs must expose X-WA-Build header on master/default');
 assert(bootSource.includes("observeBuild(response.headers?.get?.('X-WA-Build'))") && bootSource.includes("bar.id = 'wa-update-banner'"), 'fidelity-boot.js must detect X-WA-Build drift and show non-intrusive update banner');
 assert(fs.existsSync(path.join(__dirname, 'health-audit.cjs')) && fs.existsSync(path.join(__dirname, 'health-audit.test.cjs')), 'post-deploy health-audit script and unit tests must exist');
+assert(read(path.join(__dirname, 'openwa-link.cjs')).includes("'POST /api/wa/send-material': async req => {") && appJs.includes("openwaCall('POST', 'send-material'"), 'server-direct material sending must be implemented and wired into app.js');
 // Phase 2 WA-SCRM V2 Omnichannel Hub (SCRM-001 ~ SCRM-006): unified crm.db, V1 cold-backup migration, soft-link
 // merge/unlink, cross-store touchpoint unlock + collision banner, 12-item fingerprints, OMS mirror + persisted
 // automated todo engine, native V2 overlay (zero iframe), RFC 6455 WebSocket, and strict /tech 403 isolation.
