@@ -131,6 +131,7 @@
     failed: false,
     sharedBusy: false,
     open: null, // { site, name, direct, returnTab, data, customer, archive, filter, query, msgQuery, dossierOpen, dossierTab, chat, failed }
+    hideTranslations: false,
     atEnd: true,
     endTop: -1,
     loadSeq: 0,
@@ -1223,6 +1224,106 @@
     if (!c || masterIsGroup(c) || c.engagement === 'closed') return false;
     return data.tasks.some(t => t.customer === c.id && !t.done && taskIsDue(t.due));
   }
+  function masterSearchTokens(raw) {
+    const parts = String(raw || '').trim().toLowerCase().split(/\s+/).filter(Boolean);
+    const out = [];
+    for (const p of parts) {
+      if (!out.includes(p)) out.push(p);
+      if (out.length >= 6) break;
+    }
+    return out;
+  }
+  function masterHighlightText(raw, tokens) {
+    const text = String(raw || '');
+    if (!text || !tokens.length) return esc(text);
+    const lo = text.toLowerCase();
+    const ranges = [];
+    for (const tok of tokens) {
+      let from = 0;
+      while (from < lo.length) {
+        const idx = lo.indexOf(tok, from);
+        if (idx < 0) break;
+        ranges.push([idx, idx + tok.length]);
+        from = idx + tok.length;
+        if (ranges.length >= 24) break;
+      }
+    }
+    if (!ranges.length) return esc(text);
+    ranges.sort((a, b) => a[0] - b[0] || b[1] - a[1]);
+    const merged = [ranges[0]];
+    for (let i = 1; i < ranges.length; i += 1) {
+      const prev = merged[merged.length - 1], cur = ranges[i];
+      if (cur[0] <= prev[1]) prev[1] = Math.max(prev[1], cur[1]);
+      else merged.push(cur);
+    }
+    let out = '', pos = 0;
+    for (const [s, e] of merged) {
+      if (s > pos) out += esc(text.slice(pos, s));
+      out += `<mark class="wa-search-mark">${esc(text.slice(s, e))}</mark>`;
+      pos = e;
+    }
+    if (pos < text.length) out += esc(text.slice(pos));
+    return out;
+  }
+  function masterHighlightSnippet(raw, tokens, maxLen = 62) {
+    const clean = String(raw || '').replace(/\s+/g, ' ').trim();
+    if (!clean) return '';
+    if (clean.length <= maxLen || !tokens.length) return masterHighlightText(clean, tokens);
+    const lo = clean.toLowerCase();
+    let first = -1;
+    for (const tok of tokens) {
+      const idx = lo.indexOf(tok);
+      if (idx >= 0 && (first < 0 || idx < first)) first = idx;
+    }
+    const start = first > 16 ? Math.max(0, Math.min(first - 16, clean.length - maxLen)) : 0;
+    const end = Math.min(clean.length, start + maxLen);
+    return (start > 0 ? '…' : '') + masterHighlightText(clean.slice(start, end), tokens) + (end < clean.length ? '…' : '');
+  }
+  function masterMsgFields(c, m) {
+    if (!m || m.revoked || m.type === 'handoff' || m.side === 'sys') return [];
+    const out = [];
+    const cap = caption(c, m);
+    if (cap) out.push({ kind: 'text', text: String(cap) });
+    if (m.translated) out.push({ kind: 'translated', text: String(m.translated) });
+    if (m.transcript) out.push({ kind: 'transcript', text: String(m.transcript) });
+    const fileName = typeof m.file === 'string' ? m.file : (m.file?.name || m.attachment || '');
+    if (fileName) out.push({ kind: 'file', text: String(fileName) });
+    if (m.quoted?.body) out.push({ kind: 'quoted', text: String(m.quoted.body) });
+    if (c && masterIsGroup(c) && m.side === 'in') {
+      const snd = masterSenderLabel(m);
+      if (snd) out.push({ kind: 'sender', text: String(snd) });
+    }
+    return out;
+  }
+  function masterMsgMatchesTokens(c, m, tokens) {
+    if (!tokens.length) return null;
+    const fields = masterMsgFields(c, m);
+    if (!fields.length) return null;
+    if (tokens.length === 1) {
+      for (const f of fields) if (f.text.toLowerCase().includes(tokens[0])) return f;
+      return null;
+    }
+    const all = fields.map(f => f.text.toLowerCase()).join('\n');
+    if (!tokens.every(t => all.includes(t))) return null;
+    return fields.find(f => tokens.every(t => f.text.toLowerCase().includes(t))) || fields.find(f => tokens.some(t => f.text.toLowerCase().includes(t))) || fields[0];
+  }
+  function masterCustomerSearchHit(c, msgs, tokens) {
+    if (!tokens.length) return { tier: 0, count: 0, latest: null, kind: '', text: '', hitAt: Number(c.lastAt || 0) };
+    const np = `${c.name || ''} ${c.phone || ''}`.toLowerCase();
+    const digits = String(c.phone ?? '').replace(/\D/g, '');
+    const meta = `${np} ${c.notes || ''} ${c.email || ''}`.toLowerCase();
+    const namePhoneHit = tokens.every(w => np.includes(w) || (/^\d{4,}$/.test(w) && digits.includes(w)));
+    const metaHit = namePhoneHit || tokens.every(w => meta.includes(w));
+    let count = 0, latest = null, kind = '', text = '';
+    for (let i = msgs.length - 1; i >= 0; i -= 1) {
+      const hit = masterMsgMatchesTokens(c, msgs[i], tokens);
+      if (!hit) continue;
+      count += 1;
+      if (!latest) { latest = msgs[i]; kind = hit.kind; text = hit.text; }
+    }
+    if (!metaHit && !count) return null;
+    return { tier: namePhoneHit ? 0 : (metaHit ? 1 : 2), count, latest, kind, text, hitAt: Number(latest?.at || c.lastAt || 0) };
+  }
   const matches = c => {
     const f = state.open.filter || 'all';
     if (f === 'groups') {
@@ -1233,8 +1334,9 @@
       if (f === 'followup' && !masterNeedsFollowup(c, state.open.data)) return false;
       if (f === 'migrated' && !c.migratedFrom) return false;
     }
-    const words = state.open.query.trim().toLowerCase().split(/\s+/).filter(Boolean), text = (c.name + ' ' + c.phone).toLowerCase(), digits = String(c.phone ?? '').replace(/\D/g, '');
-    return words.every(word => text.includes(word) || (/^\d+$/.test(word) && digits.includes(word)));
+    const tokens = masterSearchTokens(state.open.query);
+    if (!tokens.length) return true;
+    return Boolean(masterCustomerSearchHit(c, rows(state.open.data.messages[c.id]), tokens));
   };
   function resolveTag(id, data) {
     const local = data.tags.find(t => t.id === id);
@@ -1247,18 +1349,50 @@
   }
   function peopleHTML() {
     const open = state.open;
+    const qRaw = String(open.query || '').trim();
+    const tokens = masterSearchTokens(qRaw);
     if (open.filter === 'archives') {
-      const list = open.data.chatArchives.filter(r => !open.query.trim() || `${r.customerName} ${r.customerPhone} ${r.reason}`.toLowerCase().includes(open.query.trim().toLowerCase()));
-      if (!list.length) return `<p class="fid-master-note">${open.data.chatArchives.length ? '没有匹配的归档快照' : '该员工暂无移入归档的聊天记录'}</p>`;
-      return list.map(r => `<button type="button" class="fid-master-row ${r.id === open.archive ? 'selected' : ''}" data-master="archive" data-id="${esc(r.id)}">
+      const entries = [];
+      for (const r of open.data.chatArchives) {
+        if (!tokens.length) { entries.push({ r, hit: null }); continue; }
+        const fakeC = { name: r.customerName, phone: r.customerPhone, waChat: r.waChat || '', account: r.accountId || '' };
+        const meta = `${r.customerName} ${r.customerPhone} ${r.reason}`.toLowerCase();
+        const metaHit = tokens.every(w => meta.includes(w));
+        const rMsgs = rows(r.messages);
+        let count = 0, text = '', kind = '';
+        for (let i = rMsgs.length - 1; i >= 0; i -= 1) {
+          const h = masterMsgMatchesTokens(fakeC, rMsgs[i], tokens);
+          if (!h) continue;
+          count += 1;
+          if (!text) { text = h.text; kind = h.kind; }
+        }
+        if (metaHit || count) entries.push({ r, hit: { count, text, kind } });
+      }
+      if (!entries.length) return `<p class="fid-master-note">${open.data.chatArchives.length ? '没有匹配的归档快照' : '该员工暂无移入归档的聊天记录'}</p>`;
+      return entries.map(({ r, hit }) => {
+        const prefix = hit?.kind === 'translated' ? '译：' : hit?.kind === 'transcript' ? '语音：' : hit?.kind === 'file' ? '文件：' : '';
+        const previewHtml = hit?.count ? `${esc(prefix)}${masterHighlightSnippet(hit.text, tokens)}` : esc(r.reason || '未填原因');
+        return `<button type="button" class="fid-master-row ${r.id === open.archive ? 'selected' : ''}" data-master="archive" data-id="${esc(r.id)}"${hit?.count ? ` data-hit-q="${esc(qRaw)}"` : ''}>
         <span class="avatar blue">${icon('Archive')}</span>
-        <span class="fid-master-row-main"><span class="fid-master-row-line"><strong>${esc(r.customerName)}</strong><time>${esc(fullDate(r.movedAt).slice(5, 10))}</time></span>
-        <span class="fid-master-row-line"><span class="fid-master-preview">${esc(r.reason || '未填原因')}</span></span></span>
-      </button>`).join('');
+        <span class="fid-master-row-main"><span class="fid-master-row-line"><strong>${tokens.length ? masterHighlightText(r.customerName, tokens) : esc(r.customerName)}</strong><time>${esc(fullDate(r.movedAt).slice(5, 10))}</time></span>
+        <span class="fid-master-row-line"><span class="fid-master-preview">${previewHtml}</span>${hit?.count ? `<span class="wa-search-count">${hit.count} 条匹配</span>` : ''}</span></span>
+      </button>`;
+      }).join('');
     }
-    const list = ordered(open.data.customers).filter(matches);
-    if (!list.length) return `<p class="fid-master-note">${open.data.customers.length ? '没有匹配的客户' : '这位员工还没有客户'}</p>`;
-    return list.map(c => {
+    const rawList = ordered(open.data.customers).filter(matches);
+    const items = rawList.map(c => ({ c, hit: tokens.length ? masterCustomerSearchHit(c, rows(open.data.messages[c.id]), tokens) : null }));
+    if (tokens.length) {
+      items.sort((a, b) => (a.hit.tier - b.hit.tier) || ((a.hit.tier === 2 ? b.hit.hitAt - a.hit.hitAt : time(b.c.lastAt) - time(a.c.lastAt))));
+    }
+    let groupHint = '';
+    if (tokens.length && open.filter !== 'groups') {
+      const gHits = open.data.customers.filter(c => masterIsGroup(c) && masterCustomerSearchHit(c, rows(open.data.messages[c.id]), tokens)).length;
+      if (gHits > 0) {
+        groupHint = `<button type="button" class="wa-search-group-hint" data-master="siteFilter" data-id="groups">${icon('UsersRound')}<span>群聊中另有 <b>${gHits}</b> 个匹配会话</span><small>去查看</small></button>`;
+      }
+    }
+    if (!items.length) return `<p class="fid-master-note">${open.data.customers.length ? '没有匹配的客户或聊天内容' : '这位员工还没有客户'}</p>${groupHint}`;
+    return items.map(({ c, hit }) => {
       const isGroup = masterIsGroup(c);
       const w = masterWaitInfo(c, open.data);
       const waitPill = w.awaiting
@@ -1266,15 +1400,19 @@
         : '';
       const statusBadge = !isGroup && c.customerStatus === 'converted' ? '<span class="ms-mini-status ok">已成交</span>' : !isGroup && c.customerStatus === 'abandoned' ? '<span class="ms-mini-status danger">弃单</span>' : '';
       const groupBadge = isGroup ? ' <span class="wa-group-badge">群聊</span>' : '';
+      const hasMsgHit = Boolean(hit && hit.count > 0 && hit.latest);
       const last = isGroup ? lastRealMsg(rows(open.data.messages[c.id])) : null;
       const sender = isGroup && last && last.side === 'in' && !last.revoked ? masterSenderLabel(last) : '';
-      const preview = sender && c.preview ? `${sender}: ${c.preview}` : c.preview;
-      return `<button type="button" class="fid-master-row ${c.id === open.customer ? 'selected' : ''}" data-master="customer" data-id="${esc(c.id)}" aria-label="查看${esc(c.name)}的会话">
+      const basePreview = sender && c.preview ? `${sender}: ${c.preview}` : c.preview;
+      const hitPrefix = !hasMsgHit ? '' : hit.kind === 'translated' ? '译：' : hit.kind === 'transcript' ? '语音：' : hit.kind === 'file' ? '文件：' : hit.kind === 'quoted' ? '引用：' : hit.latest.side === 'out' ? '员工：' : '';
+      const previewHtml = hasMsgHit ? `${esc(hitPrefix)}${masterHighlightSnippet(hit.text, tokens)}` : esc(basePreview);
+      const tLabel = hasMsgHit && hit.tier === 2 ? lastLabel({ lastAt: hit.hitAt, last: hit.latest.time || c.last }) : lastLabel(c);
+      return `<button type="button" class="fid-master-row ${c.id === open.customer ? 'selected' : ''}" data-master="customer" data-id="${esc(c.id)}"${hasMsgHit ? ` data-hit-q="${esc(qRaw)}"` : ''} aria-label="查看${esc(c.name)}的会话">
         <span class="avatar ${tone(c)}">${esc(c.initials || [...String(c.name || '')].slice(0, 1).join(''))}</span>
-        <span class="fid-master-row-main"><span class="fid-master-row-line"><strong>${esc(c.name)}${groupBadge}${!isGroup && c.tier ? ` <span class="fid-master-tier">${esc(c.tier)}</span>` : ''}${statusBadge}</strong><time>${esc(lastLabel(c))}</time></span>
-        <span class="fid-master-row-line"><span class="fid-master-preview">${esc(preview)}</span>${waitPill}${c.unread > 0 ? `<span class="fid-master-unread">${Number(c.unread)}</span>` : ''}</span></span>
+        <span class="fid-master-row-main"><span class="fid-master-row-line"><strong>${tokens.length ? masterHighlightText(c.name, tokens) : esc(c.name)}${groupBadge}${!isGroup && c.tier ? ` <span class="fid-master-tier">${esc(c.tier)}</span>` : ''}${statusBadge}</strong><time>${esc(tLabel)}</time></span>
+        <span class="fid-master-row-line"><span class="fid-master-preview">${previewHtml}</span>${hasMsgHit ? `<span class="wa-search-count">${hit.count} 条</span>` : ''}${waitPill}${c.unread > 0 ? `<span class="fid-master-unread">${Number(c.unread)}</span>` : ''}</span></span>
       </button>`;
-    }).join('');
+    }).join('') + groupHint;
   }
   function masterReactionsHTML(m) {
     if (!m?.reactions || typeof m.reactions !== 'object') return '';
@@ -1311,9 +1449,9 @@
     </div>`;
   }
   function renderMessageBubbles(c, list, msgQuery = '') {
-    const q = msgQuery.trim().toLowerCase();
-    const shownList = q ? list.filter(m => m && m.type !== 'handoff' && [m.text, m.translated, m.transcript, m.file].join(' ').toLowerCase().includes(q)) : list;
-    if (q && !shownList.length) return '<p class="fid-master-note">当前会话中没有匹配关键词的消息</p>';
+    const tokens = masterSearchTokens(msgQuery);
+    const shownList = tokens.length ? list.filter(m => Boolean(masterMsgMatchesTokens(c, m, tokens))) : list;
+    if (tokens.length && !shownList.length) return '<p class="fid-master-note">当前会话中没有匹配关键词的消息</p>';
     let lastDay = '', prevSide = '', prevLegacy = '', prevSender = '';
     return shownList.map(m => {
       const day = messageDay(m), separator = day !== lastDay ? `<div class="fid-master-day">${esc(day)}</div>` : '';
@@ -1331,14 +1469,15 @@
       const senderTag = masterSenderHTML(c, m);
       const fwd = m.forwarded && !m.revoked ? `<div class="wa-forwarded-label">${icon('Forward')}<span>已转发</span></div>` : '';
       const quote = masterQuotedHTML(c, m, list);
-      const transcript = !m.revoked && m.transcript ? `<div class="fid-master-translation fid-master-transcript">${icon('FileText')}<span>转写：</span>${esc(m.transcript)}</div>` : '';
-      const translated = !m.revoked && m.translated ? `<div class="fid-master-translation">${icon('Languages')}${esc(m.translated)}</div>` : '';
+      const transcript = !m.revoked && m.transcript ? `<div class="fid-master-translation fid-master-transcript">${icon('FileText')}<span>转写：</span>${tokens.length ? masterHighlightText(m.transcript, tokens) : esc(m.transcript)}</div>` : '';
+      const translated = !m.revoked && m.translated ? `<div class="fid-master-translation">${icon('Languages')}${tokens.length ? masterHighlightText(m.translated, tokens) : esc(m.translated)}</div>` : '';
       const legacyTag = m.legacyAccount ? '<span class="wa-msg-legacy" title="迁移前旧号历史记录">旧号</span>' : '';
       const starTag = m.starred && !m.revoked ? '<span class="wa-msg-star" title="已加星标">★</span>' : '';
       const editTag = m.edited && !m.revoked ? '<span class="wa-msg-edited">已编辑</span>' : '';
       const copyable = !m.revoked ? [caption(c, m), m.transcript, m.translated].filter(Boolean).join('\n') : '';
       const copyBtn = copyable ? `<button type="button" class="ms-msg-copy" data-master="copyMsg" data-id="${esc(m.id || '')}" title="复制消息文字" aria-label="复制消息文字">${icon('Copy')}</button>` : '';
-      return `${separator}<div class="fid-master-msg ${m.side === 'out' ? 'out' : ''}${cont ? ' is-group-cont' : ' is-group-first'}${m.revoked ? ' is-revoked' : ''}" data-msg-id="${esc(m.id || '')}"${m.wa ? ` data-wa-id="${esc(m.wa)}"` : ''}><div class="fid-master-bubble">${copyBtn}${senderTag}${fwd}${quote}${mediaHTML(c, m)}${caption(c, m) ? `<div class="fid-master-text">${esc(caption(c, m))}</div>` : ''}${transcript}${translated}<div class="fid-master-meta">${legacyTag}${starTag}${editTag}<time>${esc(messageTime(m))}</time>${m.side === 'out' && !m.revoked ? mark(m) : ''}</div></div>${masterReactionsHTML(m)}</div>`;
+      const capText = caption(c, m);
+      return `${separator}<div class="fid-master-msg ${m.side === 'out' ? 'out' : ''}${cont ? ' is-group-cont' : ' is-group-first'}${m.revoked ? ' is-revoked' : ''}" data-msg-id="${esc(m.id || '')}"${m.wa ? ` data-wa-id="${esc(m.wa)}"` : ''}><div class="fid-master-bubble">${copyBtn}${senderTag}${fwd}${quote}${mediaHTML(c, m)}${capText ? `<div class="fid-master-text">${tokens.length ? masterHighlightText(capText, tokens) : esc(capText)}</div>` : ''}${transcript}${translated}<div class="fid-master-meta">${legacyTag}${starTag}${editTag}<time>${esc(messageTime(m))}</time>${m.side === 'out' && !m.revoked ? mark(m) : ''}</div></div>${masterReactionsHTML(m)}</div>`;
     }).join('');
   }
   function dossierHTML(c, data, allMsgs) {
@@ -1411,7 +1550,10 @@
           <button type="button" class="fid-btn fid-master-back" data-master="people" aria-label="返回列表">${icon('ArrowLeft')}</button>
           <span class="avatar blue">${icon('Archive')}</span>
           <div class="ms-chat-who"><h2>${esc(r.customerName)} · 归档快照</h2><p>${esc([r.customerPhone, r.ownerName, `移入于 ${fullDate(r.movedAt)}`].filter(Boolean).join(' · '))}</p></div>
-          <div class="ms-chat-head-ops"><input type="search" id="master-msg-search" class="fid-input ms-msg-search" value="${esc(open.msgQuery || '')}" placeholder="搜索本快照消息…"></div>
+          <div class="ms-chat-head-ops">
+            <input type="search" id="master-msg-search" class="fid-input ms-msg-search" value="${esc(open.msgQuery || '')}" placeholder="搜索本快照消息…">
+            <button type="button" class="fid-btn slim wa-master-trans-btn${state.hideTranslations ? ' is-off' : ''}" data-master="toggleHideTrans" aria-pressed="${state.hideTranslations ? 'true' : 'false'}" title="${state.hideTranslations ? '译文已隐藏 · 点击恢复显示' : '一键关闭翻译显示（方便截图）'}">${icon('Languages')}<span>${state.hideTranslations ? '显示译文' : '隐藏译文'}</span></button>
+          </div>
         </div>
         <div class="ms-arch-strip"><span>移入原因：<strong>${esc(r.reason || '—')}</strong></span><span>移入人：${esc(r.movedBy || '—')}（${rows(r.messages).length} 条消息）</span></div>
         <div class="fid-master-messages" id="master-messages" tabindex="0">${msgs || '<p class="fid-master-note">快照内无消息</p>'}</div>`;
@@ -1432,6 +1574,7 @@
         </div>
         <div class="ms-chat-head-ops">
           <input type="search" id="master-msg-search" class="fid-input ms-msg-search" value="${esc(open.msgQuery || '')}" placeholder="搜索本会话消息…">
+          <button type="button" class="fid-btn slim wa-master-trans-btn${state.hideTranslations ? ' is-off' : ''}" data-master="toggleHideTrans" aria-pressed="${state.hideTranslations ? 'true' : 'false'}" title="${state.hideTranslations ? '译文已隐藏 · 点击恢复显示' : '一键关闭翻译显示（方便截图）'}">${icon('Languages')}<span>${state.hideTranslations ? '显示译文' : '隐藏译文'}</span></button>
           ${isGroup ? '' : `<button type="button" class="fid-btn slim${open.dossierOpen ? ' tint' : ''}" data-master="toggleDossier" title="展开/收起右侧 360° 客户档案">${icon('ContactRound')}<span>360° 档案</span></button>`}
         </div>
       </div>
@@ -1534,12 +1677,12 @@
     return `${bar}<div class="fid-master-site${open.chat ? ' chat-open' : ''}${showDossier ? ' has-dossier' : ''}">
       <aside class="fid-master-people" aria-label="客户列表">
         <div class="fid-master-search">
-          <input id="master-search" type="search" placeholder="搜索客户姓名、号码或归档" aria-label="搜索客户" value="${esc(open.query)}">
+          <input id="master-search" type="search" placeholder="搜索姓名、号码或聊天内容" aria-label="搜索客户与聊天内容" value="${esc(open.query)}">
           <div class="fid-master-filters">${filters}</div>
         </div>
         <div class="fid-master-list" id="master-list">${guarded(peopleHTML, UNSHOWN)}</div>
       </aside>
-      <section class="fid-master-chat" id="master-chat">${guarded(chatHTML, UNSHOWN)}</section>
+      <section class="fid-master-chat${state.hideTranslations ? ' is-hide-translations' : ''}" id="master-chat">${guarded(chatHTML, UNSHOWN)}</section>
       <div id="master-dossier-slot" class="ms-dossier-slot"${showDossier ? '' : ' hidden'}>${showDossier ? guarded(() => dossierHTML(c, open.data, allMsgs), '') : ''}</div>
     </div>`;
   }
@@ -1754,14 +1897,27 @@
       if (state.tab === 'materials') return reloadMaterials();
       return load();
     },
-    customer: id => {
-      Object.assign(state.open, { customer: id, msgQuery: '', chat: true });
+    customer: (id, btn) => {
+      const hitQ = btn?.dataset?.hitQ || '';
+      Object.assign(state.open, { customer: id, msgQuery: hitQ, chat: true });
       if (window.WA_ROUTER && state.open?.site) {
         window.WA_ROUTER.push(window.WA_ROUTER.build('master.chat', { siteId: state.open.site, customerId: id }), { silent: true });
       }
       render();
     },
-    archive: id => { Object.assign(state.open, { archive: id, msgQuery: '', chat: true }); render(); },
+    archive: (id, btn) => { Object.assign(state.open, { archive: id, msgQuery: btn?.dataset?.hitQ || '', chat: true }); render(); },
+    toggleHideTrans: () => {
+      state.hideTranslations = !state.hideTranslations;
+      const pane = $('#master-chat');
+      if (pane) pane.classList.toggle('is-hide-translations', state.hideTranslations);
+      for (const b of document.querySelectorAll('.wa-master-trans-btn')) {
+        b.classList.toggle('is-off', state.hideTranslations);
+        b.setAttribute('aria-pressed', state.hideTranslations ? 'true' : 'false');
+        b.title = state.hideTranslations ? '译文已隐藏 · 点击恢复显示' : '一键关闭翻译显示（方便截图）';
+        const sp = b.querySelector('span:not(.icon)');
+        if (sp) sp.textContent = state.hideTranslations ? '显示译文' : '隐藏译文';
+      }
+    },
     people: () => {
       if (!state.open) return;
       state.open.chat = false;

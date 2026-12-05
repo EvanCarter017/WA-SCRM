@@ -3249,6 +3249,19 @@ svg.tech-viz-ring { width:72px; height:72px; min-width:72px; min-height:72px; fl
 .wa-search-pill .icon { width:15px; height:15px; color:#54656f; flex:none; }
 .wa-search-pill input.fid-wa-search { flex:1; min-width:0; height:100%; margin:0; padding:0; border:0; background:transparent; outline:none; font-size:13.5px; color:#111b21; }
 .wa-search-pill input.fid-wa-search::placeholder { color:#667781; }
+.wa-search-clear { flex:none; width:22px; height:22px; border:0; border-radius:50%; background:transparent; color:#667781; display:inline-flex; align-items:center; justify-content:center; cursor:pointer; padding:0; }
+.wa-search-clear:hover { background:#e2e8f0; color:#111b21; }
+.wa-search-clear[hidden] { display:none; }
+.wa-search-clear .icon { width:13px; height:13px; }
+.wa-search-mark { background:#d9fdd3; color:#006c55; font-weight:600; padding:0 2px; border-radius:3px; }
+.wa-search-sec { display:flex; align-items:center; justify-content:space-between; padding:8px 16px 4px; font-size:11.5px; font-weight:600; color:#008069; letter-spacing:.02em; }
+.wa-search-sec span { font-size:11px; font-weight:500; color:#667781; }
+.wa-search-count { flex:none; display:inline-flex; align-items:center; height:16px; padding:0 5px; border-radius:999px; background:#e7fce3; color:#006c55; font-size:10px; font-weight:600; white-space:nowrap; }
+.wa-search-group-hint { width:calc(100% - 16px); margin:8px 8px 10px; padding:9px 12px; border:1px dashed #cbd5e1; border-radius:10px; background:#f8fafc; color:#334155; font-size:12.5px; display:flex; align-items:center; gap:8px; cursor:pointer; text-align:left; transition:background .12s ease, border-color .12s ease; }
+.wa-search-group-hint:hover { background:#ecfdf5; border-color:#10b981; color:#065f46; }
+.wa-search-group-hint .icon { width:15px; height:15px; color:#008069; flex:none; }
+.wa-search-group-hint span { flex:1; min-width:0; }
+.wa-search-group-hint small { font-size:12px; font-weight:600; color:#008069; flex:none; }
 
 /* Native WhatsApp filter pill proportions: wrap cleanly on desktop so 标签/列表/⌄ are never hidden off-edge */
 .fidelity .fid-wa .fid-wa-filters {
@@ -3464,6 +3477,13 @@ svg.tech-viz-ring { width:72px; height:72px; min-width:72px; min-height:72px; fl
 }
 .wa-head-icon-btn { width:34px; height:34px; border-radius:50%; color:#54656f; }
 .wa-head-icon-btn:hover, .wa-head-icon-btn.is-active { background:#f0f2f5; color:#008069; }
+.wa-head-trans-btn { position:relative; }
+.wa-head-trans-btn.is-off { background:#fef3c7; color:#b45309; }
+.wa-head-trans-btn.is-off:hover { background:#fde68a; color:#92400e; }
+.wa-head-trans-btn.is-off::after { content:''; position:absolute; width:19px; height:2px; border-radius:2px; background:currentColor; transform:rotate(-45deg); pointer-events:none; box-shadow:0 0 0 1.5px #fef3c7; }
+.wa-master-trans-btn.is-off { background:#fef3c7 !important; border-color:#fcd34d !important; color:#b45309 !important; }
+.fidelity .chat-pane.is-hide-translations .message-translation:not(.ai-transcript),
+.fid-master-chat.is-hide-translations .fid-master-translation:not(.fid-master-transcript) { display:none !important; }
 
 /* In-chat search bar */
 .wa-inchat-search { display:flex; align-items:center; gap:6px; padding:6px 14px; background:#ffffff; border-bottom:1px solid #e9edef; flex-shrink:0; }
@@ -3471,8 +3491,8 @@ svg.tech-viz-ring { width:72px; height:72px; min-width:72px; min-height:72px; fl
 .wa-inchat-search input { flex:1; min-width:0; height:32px; padding:0 10px; border:1px solid #e9edef; border-radius:999px; background:#f0f2f5; font-size:13px; color:#111b21; outline:none; }
 .wa-inchat-search input:focus { background:#ffffff; border-color:#00a884; }
 .wa-inchat-search-count { font-size:12px; color:#667781; white-space:nowrap; min-width:38px; text-align:center; }
-.wa-search-hit { outline:2px solid #fde047; outline-offset:1px; }
-.wa-search-current { outline:2px solid #00a884; box-shadow:0 0 0 4px rgba(0,168,132,.18); }
+.message-row.wa-search-hit .message-bubble { outline:2px solid #fde047; outline-offset:1px; }
+.message-row.wa-search-current .message-bubble { outline:2px solid #00a884; box-shadow:0 0 0 4px rgba(0,168,132,.18); }
 
 /* Right push-aside 3rd column: Contact Info / Group Info (Screenshots #1 & #3 red boxes) */
 .wa-info-pane {

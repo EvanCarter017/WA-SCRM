@@ -1136,18 +1136,193 @@
     }
     return `<span class="wa-preview-tick is-sent" title="已发送" aria-label="已发送">${icon('Check')}</span>`;
   }
+  // ---- full message-content search (name, phone, notes, tags + text/translated/transcript/file/quoted/sender) ----
+  let lcSearchCacheKey = '';
+  let lcSearchCacheMap = new Map();
+  let lcSearchCacheTick = 0;
+  function lcSearchTokens(raw) {
+    const parts = String(raw || '').trim().toLowerCase().split(/\s+/).filter(Boolean);
+    const out = [];
+    for (const p of parts) {
+      if (!out.includes(p)) out.push(p);
+      if (out.length >= 6) break;
+    }
+    return out;
+  }
+  function lcMsgSearchFields(c, m) {
+    if (!m || m.revoked || m.type === 'handoff' || m.side === 'sys') return [];
+    const fields = [];
+    const cap = typeof openwaCaption === 'function' ? openwaCaption(c, m) : m.text;
+    if (cap) fields.push({ kind: 'text', text: String(cap) });
+    if (m.translated) fields.push({ kind: 'translated', text: String(m.translated) });
+    if (m.transcript) fields.push({ kind: 'transcript', text: String(m.transcript) });
+    const fileName = typeof m.file === 'string' ? m.file : (m.file?.name || m.media?.filename || m.attachment || '');
+    if (fileName) fields.push({ kind: 'file', text: String(fileName) });
+    if (m.quoted?.body) fields.push({ kind: 'quoted', text: String(m.quoted.body) });
+    if (openwaIsGroup(c) && m.side === 'in' && typeof openwaSenderLabel === 'function') {
+      const sender = openwaSenderLabel(m);
+      if (sender) fields.push({ kind: 'sender', text: String(sender) });
+    }
+    return fields;
+  }
+  function lcMsgMatchesTokens(c, m, tokens) {
+    if (!tokens.length) return null;
+    const fields = lcMsgSearchFields(c, m);
+    if (!fields.length) return null;
+    if (tokens.length === 1) {
+      const tok = tokens[0];
+      for (const f of fields) {
+        if (f.text.toLowerCase().includes(tok)) return f;
+      }
+      return null;
+    }
+    const combined = fields.map(f => f.text.toLowerCase()).join('\n');
+    if (!tokens.every(tok => combined.includes(tok))) return null;
+    for (const f of fields) {
+      const lo = f.text.toLowerCase();
+      if (tokens.every(tok => lo.includes(tok))) return f;
+    }
+    for (const f of fields) {
+      const lo = f.text.toLowerCase();
+      if (tokens.some(tok => lo.includes(tok))) return f;
+    }
+    return fields[0];
+  }
+  function lcHighlightText(raw, tokens) {
+    const text = String(raw || '');
+    if (!text || !tokens.length) return esc(text);
+    const lo = text.toLowerCase();
+    const ranges = [];
+    for (const tok of tokens) {
+      if (!tok) continue;
+      let from = 0;
+      while (from < lo.length) {
+        const idx = lo.indexOf(tok, from);
+        if (idx < 0) break;
+        ranges.push([idx, idx + tok.length]);
+        from = idx + tok.length;
+        if (ranges.length >= 24) break;
+      }
+    }
+    if (!ranges.length) return esc(text);
+    ranges.sort((a, b) => a[0] - b[0] || b[1] - a[1]);
+    const merged = [ranges[0]];
+    for (let i = 1; i < ranges.length; i += 1) {
+      const prev = merged[merged.length - 1], cur = ranges[i];
+      if (cur[0] <= prev[1]) prev[1] = Math.max(prev[1], cur[1]);
+      else merged.push(cur);
+    }
+    let out = '', pos = 0;
+    for (const [s, e] of merged) {
+      if (s > pos) out += esc(text.slice(pos, s));
+      out += `<mark class="wa-search-mark">${esc(text.slice(s, e))}</mark>`;
+      pos = e;
+    }
+    if (pos < text.length) out += esc(text.slice(pos));
+    return out;
+  }
+  function lcHighlightSnippet(raw, tokens, maxLen = 68) {
+    const clean = String(raw || '').replace(/\s+/g, ' ').trim();
+    if (!clean) return '';
+    if (clean.length <= maxLen || !tokens.length) return lcHighlightText(clean, tokens);
+    const lo = clean.toLowerCase();
+    let first = -1;
+    for (const tok of tokens) {
+      const idx = lo.indexOf(tok);
+      if (idx >= 0 && (first < 0 || idx < first)) first = idx;
+    }
+    const start = first > 18 ? Math.max(0, Math.min(first - 18, clean.length - maxLen)) : 0;
+    const end = Math.min(clean.length, start + maxLen);
+    const slice = clean.slice(start, end);
+    return (start > 0 ? '…' : '') + lcHighlightText(slice, tokens) + (end < clean.length ? '…' : '');
+  }
+  function lcSearchMatch(c, rawQ) {
+    const q = String(rawQ ?? ui.query ?? '').trim().toLowerCase();
+    if (!q || !c) return null;
+    const now = Date.now();
+    if (q !== lcSearchCacheKey || now - lcSearchCacheTick > 120) {
+      lcSearchCacheKey = q;
+      lcSearchCacheMap = new Map();
+      lcSearchCacheTick = now;
+    }
+    if (lcSearchCacheMap.has(c.id)) return lcSearchCacheMap.get(c.id);
+    const tokens = lcSearchTokens(q);
+    const nameStr = String(c.name || '').toLowerCase();
+    const phoneStr = String(c.phone || '').toLowerCase();
+    const phoneDigits = String(c.phone || '').replace(/\D/g, '');
+    const qDigits = q.replace(/\D/g, '');
+    const npHay = `${nameStr} ${phoneStr}`;
+    const namePhoneHit = tokens.every(t => {
+      if (npHay.includes(t)) return true;
+      const td = t.replace(/\D/g, '');
+      return td.length >= 4 && phoneDigits.includes(td);
+    }) || (qDigits.length >= 4 && phoneDigits.includes(qDigits));
+    let metaHit = namePhoneHit;
+    if (!metaHit) {
+      const tagNames = (c.tags || []).map(id => tag(id)?.name || '').join(' ');
+      const metaHay = [c.name, c.phone, c.email, c.notes, c.id, c.waChat, tagNames].join(' ').toLowerCase();
+      metaHit = tokens.every(t => metaHay.includes(t));
+    }
+    const msgs = data.messages[c.id] || [];
+    let msgCount = 0;
+    let latestMsg = null;
+    let latestKind = '';
+    let latestText = '';
+    for (let i = msgs.length - 1; i >= 0; i -= 1) {
+      const m = msgs[i];
+      const matched = lcMsgMatchesTokens(c, m, tokens);
+      if (!matched) continue;
+      msgCount += 1;
+      if (!latestMsg) {
+        latestMsg = m;
+        latestKind = matched.kind;
+        latestText = matched.text;
+      }
+    }
+    const res = (metaHit || msgCount > 0)
+      ? { tier: namePhoneHit ? 0 : (metaHit ? 1 : 2), msgCount, latestMsg, latestKind, latestText, hitAt: Number(latestMsg?.at || c.lastAt || 0) }
+      : null;
+    lcSearchCacheMap.set(c.id, res);
+    return res;
+  }
+  function lcSearchPrefixLabel(c, hit) {
+    if (!hit || !hit.latestMsg) return '';
+    const m = hit.latestMsg;
+    if (hit.latestKind === 'translated') return '译：';
+    if (hit.latestKind === 'transcript') return '语音：';
+    if (hit.latestKind === 'file') return '文件：';
+    if (hit.latestKind === 'quoted') return '引用：';
+    if (m.side === 'out') return '你：';
+    if (openwaIsGroup(c) && typeof openwaSenderLabel === 'function') {
+      const snd = openwaSenderLabel(m);
+      if (snd && hit.latestKind !== 'sender') return `${snd}：`;
+    }
+    return '';
+  }
   conversationRows = function() {
     const selecting = Boolean(fid.waSelectMode);
-    return filteredConversations().map(c => {
+    const qRaw = String(ui.query || '').trim();
+    const tokens = qRaw ? lcSearchTokens(qRaw) : [];
+    const list = filteredConversations();
+    const renderRow = c => {
       const a = account(c.account);
       const selected = !selecting && fid.chatOpen && c.id === ui.customer ? 'selected' : '';
       const checked = selecting && fid.waChecked.has(c.id);
       const action = selecting ? 'waToggleSelect' : 'openConversation';
       const checkEl = selecting ? `<span class="wa-row-check${checked ? ' checked' : ''}" aria-hidden="true">${checked ? icon('Check') : ''}</span>` : '';
       const isGroup = openwaIsGroup(c);
+      const hit = qRaw ? lcSearchMatch(c, qRaw) : null;
+      const hasMsgHit = Boolean(hit && hit.msgCount > 0 && hit.latestMsg);
       const previewText = isGroup && typeof openwaGroupPreview === 'function' ? openwaGroupPreview(c) : c.preview;
       const lastMsg = lcLastRealMsg(data.messages[c.id]);
-      const tickHtml = lcPreviewStatusHTML(lastMsg);
+      const tickHtml = hasMsgHit ? (hit.latestMsg.side === 'out' ? lcPreviewStatusHTML(hit.latestMsg) : '') : lcPreviewStatusHTML(lastMsg);
+      const previewInner = hasMsgHit
+        ? `${esc(lcSearchPrefixLabel(c, hit))}${lcHighlightSnippet(hit.latestText, tokens)}`
+        : esc(previewText);
+      const timeLabel = hasMsgHit && hit.tier === 2
+        ? openwaLastLabel({ lastAt: hit.hitAt, last: hit.latestMsg.time || c.last })
+        : openwaLastLabel(c);
+      const hitPill = hasMsgHit ? `<span class="wa-search-count" title="共 ${hit.msgCount} 条匹配消息">${hit.msgCount} 条匹配</span>` : '';
       const groupsHtml = lcConversationGroups(c);
       const waitHtml = lcWaitBadgeHTML(c);
       const acctDot = lcNumberDot(a);
@@ -1157,31 +1332,79 @@
         : '';
       const hasUnread = Number(c.unread) > 0;
       const chevron = selecting ? '' : `<span class="wa-row-chevron" data-chat-menu-trigger="${esc(c.id)}" title="更多操作" aria-hidden="true">${icon('ChevronDown')}</span>`;
-      return `<button type="button" class="conversation ${selected}${hasUnread ? ' has-unread' : ''}${c.muted ? ' is-muted' : ''}${selecting ? ' is-select-mode' : ''}${checked ? ' is-checked' : ''}${isGroup ? ' is-group-chat' : ''}" aria-label="${selecting ? (checked ? '取消选择' : '选择') : '打开'}${esc(c.name)}的${isGroup ? '群聊' : '会话'}${c.pinned ? '（已置顶）' : ''}" ${selecting ? `aria-pressed="${checked}"` : ''} data-action="${action}" data-id="${esc(c.id)}">
+      const jumpAttrs = (!selecting && hasMsgHit)
+        ? ` data-jump-msg="${esc(hit.latestMsg.id || '')}" data-jump-wa="${esc(hit.latestMsg.wa || '')}" data-search-q="${esc(qRaw)}"`
+        : '';
+      const titleHtml = tokens.length ? lcHighlightText(c.name, tokens) : esc(c.name);
+      return `<button type="button" class="conversation ${selected}${hasUnread ? ' has-unread' : ''}${c.muted ? ' is-muted' : ''}${selecting ? ' is-select-mode' : ''}${checked ? ' is-checked' : ''}${isGroup ? ' is-group-chat' : ''}${hasMsgHit && hit.tier === 2 ? ' is-msg-hit' : ''}" aria-label="${selecting ? (checked ? '取消选择' : '选择') : '打开'}${esc(c.name)}的${isGroup ? '群聊' : '会话'}${c.pinned ? '（已置顶）' : ''}" ${selecting ? `aria-pressed="${checked}"` : ''} data-action="${action}" data-id="${esc(c.id)}"${jumpAttrs}>
         ${checkEl}
         ${avatar(c)}
         <span class="conversation-main">
           <span class="conversation-line">
-            <span class="conversation-title-wrap"><strong class="conversation-name">${esc(c.name)}</strong>${isGroup ? '<span class="wa-group-badge">群聊</span>' : (lcTier(c) ? lcTierBadge(c) : '')}${c.star ? `<span class="conversation-star" title="特别关注">${icon('Star')}</span>` : ''}${lcConversationTags(c)}</span>
-            <span class="conversation-time-wrap${hasUnread ? ' is-unread' : ''}"><time>${esc(openwaLastLabel(c))}</time>${c.pinned ? `<span class="conversation-pin" title="已置顶">${icon('Pin')}</span>` : ''}</span>
+            <span class="conversation-title-wrap"><strong class="conversation-name">${titleHtml}</strong>${isGroup ? '<span class="wa-group-badge">群聊</span>' : (lcTier(c) ? lcTierBadge(c) : '')}${c.star ? `<span class="conversation-star" title="特别关注">${icon('Star')}</span>` : ''}${lcConversationTags(c)}</span>
+            <span class="conversation-time-wrap${hasUnread ? ' is-unread' : ''}">${hasMsgHit && hit.tier === 2 ? `<time title="命中消息时间">${esc(timeLabel)}</time>${c.pinned ? `<span class="conversation-pin" title="已置顶">${icon('Pin')}</span>` : ''}</span>` : `<time>${esc(openwaLastLabel(c))}</time>${c.pinned ? `<span class="conversation-pin" title="已置顶">${icon('Pin')}</span>` : ''}</span>`}
           </span>
-          <span class="conversation-preview"><span class="wa-preview-body">${tickHtml}<span class="wa-preview-text">${esc(previewText)}</span></span><span class="wa-preview-end">${c.muted ? `<span class="conversation-muted" title="已静音通知">${icon('BellOff')}</span>` : ''}${hasUnread ? `<span class="unread">${c.unread}</span>` : ''}${chevron}</span></span>
+          <span class="conversation-preview"><span class="wa-preview-body">${tickHtml}<span class="wa-preview-text">${previewInner}</span></span><span class="wa-preview-end">${hitPill}${c.muted ? `<span class="conversation-muted" title="已静音通知">${icon('BellOff')}</span>` : ''}${hasUnread ? `<span class="unread">${c.unread}</span>` : ''}${chevron}</span></span>
           ${metaRow}
         </span>
       </button>`;
-    }).join('') || empty(ui.conversationFilter === 'archived' ? '没有已归档会话' : '没有匹配会话', ui.conversationFilter === 'archived' ? '在会话上右键选择「归档聊天」即可收纳到这里。' : '切换筛选，或清空搜索后再试。');
+    };
+    let html = '';
+    if (qRaw && list.length) {
+      const contactHits = [];
+      const msgHits = [];
+      for (const c of list) {
+        const hit = lcSearchMatch(c, qRaw);
+        if (hit && hit.tier === 2) msgHits.push(c);
+        else contactHits.push(c);
+      }
+      if (msgHits.length) {
+        if (contactHits.length) html += `<div class="wa-search-sec">联系人与备注 <span>${contactHits.length}</span></div>` + contactHits.map(renderRow).join('');
+        html += `<div class="wa-search-sec">聊天内容 <span>${msgHits.length}</span></div>` + msgHits.map(renderRow).join('');
+      } else {
+        html = list.map(renderRow).join('');
+      }
+    } else {
+      html = list.map(renderRow).join('');
+    }
+    let groupHint = '';
+    if (qRaw && ui.conversationFilter !== 'groups' && ui.conversationFilter !== 'archived') {
+      const groupHits = myCustomers().filter(ch => (ui.account === 'all' || ch.account === ui.account) && !ch.archived && openwaIsGroup(ch) && lcSearchMatch(ch, qRaw)).length;
+      if (groupHits > 0) {
+        groupHint = `<button type="button" class="wa-search-group-hint" data-action="conversationFilter" data-id="groups">${icon('UsersRound')}<span>群聊中另有 <b>${groupHits}</b> 个匹配会话</span><small>去查看</small></button>`;
+      }
+    }
+    if (!html) {
+      return empty(ui.conversationFilter === 'archived' ? '没有已归档会话' : '没有匹配会话', ui.conversationFilter === 'archived' ? '在会话上右键选择「归档聊天」即可收纳到这里。' : '切换筛选，或清空搜索后再试。') + groupHint;
+    }
+    return html + groupHint;
   };
 
   // ---- pinning chats (plan 061) & accurate "待我回复" / "待跟进" / "已归档" / list-tag filtering ----
   const lcFilteredConversations = filteredConversations;
   filteredConversations = function() {
+    const qRaw = String(ui.query || '').trim();
+    const orderResult = arr => {
+      if (!qRaw) return [...arr.filter(c => c.pinned), ...arr.filter(c => !c.pinned)];
+      return [...arr].sort((a, b) => {
+        const ha = lcSearchMatch(a, qRaw);
+        const hb = lcSearchMatch(b, qRaw);
+        const ta = ha ? ha.tier : 9;
+        const tb = hb ? hb.tier : 9;
+        if (ta !== tb) return ta - tb;
+        if (ta < 2 && Boolean(a.pinned) !== Boolean(b.pinned)) return a.pinned ? -1 : 1;
+        const timeA = ta === 2 ? (ha?.hitAt || 0) : Number(a.lastAt || 0);
+        const timeB = tb === 2 ? (hb?.hitAt || 0) : Number(b.lastAt || 0);
+        return timeB - timeA;
+      });
+    };
     let list;
     if (ui.conversationFilter === 'archived') {
       const prev = ui.conversationFilter;
       ui.conversationFilter = 'all';
       list = lcFilteredConversations().filter(c => Boolean(c.archived));
       ui.conversationFilter = prev;
-      return [...list.filter(c => c.pinned), ...list.filter(c => !c.pinned)];
+      return orderResult(list);
     }
     if (ui.conversationFilter.startsWith('group:')) {
       const groupId = ui.conversationFilter.slice(6);
@@ -1219,6 +1442,7 @@
       list = lcFilteredConversations().filter(c => !c.archived && !openwaIsGroup(c));
     }
     if (ui.conversationFilter !== 'groups') list = list.filter(c => !openwaIsGroup(c));
+    if (qRaw) return orderResult(list);
     return [...list.filter(c => c.pinned), ...list.filter(c => !c.pinned)];
   };
   let lcChatMenuOpenedAt = 0;
