@@ -33,14 +33,30 @@ function createColdBackup(dataDir) {
   return { backupRoot, copied };
 }
 
+function collectTagNames(raw, outMap) {
+  if (!raw) return;
+  if (Array.isArray(raw)) {
+    for (const item of raw) {
+      if (!item || typeof item !== 'object') continue;
+      if (item.id && item.name) outMap.set(String(item.id), String(item.name).trim());
+      if (Array.isArray(item.tags)) collectTagNames(item.tags, outMap);
+    }
+  } else if (typeof raw === 'object') {
+    for (const k of ['tags', 'tagGroups', 'sharedTagGroups']) {
+      if (Array.isArray(raw[k])) collectTagNames(raw[k], outMap);
+    }
+  }
+}
+
 function readLegacySiteDoc(siteDbPath) {
   const sdb = new DatabaseSync(siteDbPath, { readOnly: true });
   sdb.exec('PRAGMA busy_timeout = 3000;');
   try {
     const hasDoc = sdb.prepare(`SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'doc'`).get();
-    if (!hasDoc) return { customers: [], messages: {} };
+    if (!hasDoc) return { customers: [], messages: {}, tagMap: new Map() };
     const customers = [];
     const messages = {};
+    const tagMap = new Map();
     for (const row of sdb.prepare(`SELECT key, json FROM doc`).all()) {
       if (row.key === 'customers') {
         const arr = safeJsonParse(row.json, []);
@@ -52,9 +68,11 @@ function readLegacySiteDoc(siteDbPath) {
         const cid = row.key.slice('messages/'.length);
         const arr = safeJsonParse(row.json, []);
         if (Array.isArray(arr)) messages[cid] = arr;
+      } else if (['tags', 'tagGroups', 'sharedTagGroups', 'shared'].includes(row.key)) {
+        collectTagNames(safeJsonParse(row.json, null), tagMap);
       }
     }
-    return { customers, messages };
+    return { customers, messages, tagMap };
   } finally {
     sdb.close();
   }
@@ -63,8 +81,8 @@ function readLegacySiteDoc(siteDbPath) {
 function isGroupCustomer(c) {
   if (!c || typeof c !== 'object') return true;
   if (c.isGroup || c.chatType === 'group') return true;
-  const wa = String(c.waChatId || c.phone || c.id || '');
-  return wa.includes('@g.us');
+  const wa = String(c.waChat || c.waChatId || c.phone || c.id || '').toLowerCase();
+  return wa.includes('@g.us') || wa.includes('@broadcast');
 }
 
 function migrateV1ToCrmDb(dataDir, { skipBackup = false } = {}) {
@@ -93,10 +111,23 @@ function migrateV1ToCrmDb(dataDir, { skipBackup = false } = {}) {
 
     const nowIso = new Date().toISOString();
 
+    const sharedTagMap = new Map();
+    const masterDbPath = path.join(dataDir, 'site-master.db');
+    if (fs.existsSync(masterDbPath)) {
+      try {
+        for (const [k, v] of readLegacySiteDoc(masterDbPath).tagMap.entries()) sharedTagMap.set(k, v);
+      } catch {}
+    }
+
     for (const file of siteFiles) {
       const siteId = file.replace(/^site-/, '').replace(/\.db$/, '');
       summary.sitesScanned.push(siteId);
-      const { customers, messages } = readLegacySiteDoc(path.join(dataDir, file));
+      const { customers, messages, tagMap } = readLegacySiteDoc(path.join(dataDir, file));
+      const resolveTagName = (raw) => {
+        const s = String(raw || '').trim();
+        if (!s) return '';
+        return tagMap.get(s) || sharedTagMap.get(s) || s;
+      };
 
       withTransaction(crmDb, () => {
         for (const c of customers) {
@@ -107,9 +138,12 @@ function migrateV1ToCrmDb(dataDir, { skipBackup = false } = {}) {
           const legacyId = String(c.id || '').trim();
           if (!legacyId) continue;
 
-          const phone = normalizePhone(c.phone || c.waPhone || c.waChatId);
+          const waJid = String(c.waChat || c.waChatId || '').trim();
+          const waPhoneFallback = waJid && !waJid.endsWith('@lid') ? waJid : '';
+          const phone = normalizePhone(c.phone || c.waPhone || waPhoneFallback);
           const email = normalizeEmail(c.email);
           const legacyKey = `${siteId}:${legacyId}`;
+          const waLid = waJid.endsWith('@lid') ? waJid : '';
 
           let existingRow = null;
           if (phone) {
@@ -120,16 +154,22 @@ function migrateV1ToCrmDb(dataDir, { skipBackup = false } = {}) {
             const idRow = crmDb.prepare(`SELECT customer_id FROM crm_customer_identities WHERE kind = 'email' AND normalized_value = ?`).get(email);
             if (idRow) existingRow = crmDb.prepare(`SELECT * FROM crm_customers WHERE id = ?`).get(idRow.customer_id);
           }
+          if (!existingRow && waLid) {
+            const idRow = crmDb.prepare(`SELECT customer_id FROM crm_customer_identities WHERE kind = 'wa_lid' AND normalized_value = ?`).get(waLid);
+            if (idRow) existingRow = crmDb.prepare(`SELECT * FROM crm_customers WHERE id = ?`).get(idRow.customer_id);
+          }
           if (!existingRow) {
             const idRow = crmDb.prepare(`SELECT customer_id FROM crm_customer_identities WHERE kind = 'legacy_cid' AND normalized_value = ?`).get(legacyKey);
             if (idRow) existingRow = crmDb.prepare(`SELECT * FROM crm_customers WHERE id = ?`).get(idRow.customer_id);
           }
 
           const createdAt = toIsoUtc(c.createdAt, nowIso);
-          const tags = Array.isArray(c.tags) ? c.tags.map(String) : [];
+          const tags = Array.isArray(c.tags) ? c.tags.map(resolveTagName).filter(Boolean) : [];
           const notes = String(c.notes || c.note || '').trim();
           const name = String(c.name || c.pushName || phone || email || legacyId).trim();
-          const waStatus = phone ? 'registered' : 'unknown';
+          const waStatus = (phone || waJid) ? 'registered' : 'unknown';
+          const v1Tier = ['S', 'A', 'B', 'C', 'D'].includes(String(c.tier || '').toUpperCase()) ? String(c.tier).toUpperCase() : '';
+          const v1Status = ['converted', 'abandoned', 'organic'].includes(String(c.customerStatus || '').toLowerCase()) ? String(c.customerStatus).toLowerCase() : '';
 
           let customerId;
           if (!existingRow) {
@@ -137,9 +177,9 @@ function migrateV1ToCrmDb(dataDir, { skipBackup = false } = {}) {
             crmDb.prepare(`
               INSERT INTO crm_customers(
                 id, name, primary_phone, primary_email, birthday, language,
-                address_json, media_buyer, wa_status, tags_json, notes,
+                address_json, media_buyer, wa_status, tags_json, notes, tier, customer_status,
                 legacy_site, legacy_customer_id, created_at, updated_at
-              ) VALUES (?, ?, ?, ?, NULL, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?)
+              ) VALUES (?, ?, ?, ?, NULL, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             `).run(
               customerId,
               name,
@@ -150,6 +190,8 @@ function migrateV1ToCrmDb(dataDir, { skipBackup = false } = {}) {
               waStatus,
               JSON.stringify(Array.from(new Set(tags))),
               notes,
+              v1Tier,
+              v1Status,
               siteId,
               legacyId,
               createdAt,
@@ -170,9 +212,11 @@ function migrateV1ToCrmDb(dataDir, { skipBackup = false } = {}) {
                   wa_status = CASE WHEN ? = 'registered' THEN 'registered' ELSE wa_status END,
                   tags_json = ?,
                   notes = ?,
+                  tier = CASE WHEN tier = '' THEN ? ELSE tier END,
+                  customer_status = CASE WHEN customer_status = '' THEN ? ELSE customer_status END,
                   updated_at = ?
               WHERE id = ?
-            `).run(name, phone, email, waStatus, JSON.stringify(mergedTags), mergedNotes, nowIso, customerId);
+            `).run(name, phone, email, waStatus, JSON.stringify(mergedTags), mergedNotes, v1Tier, v1Status, nowIso, customerId);
             summary.customersMerged += 1;
           }
 
@@ -180,6 +224,7 @@ function migrateV1ToCrmDb(dataDir, { skipBackup = false } = {}) {
           const addId = crmDb.prepare(`INSERT OR IGNORE INTO crm_customer_identities(kind, normalized_value, customer_id, created_at) VALUES (?, ?, ?, ?)`);
           if (phone) addId.run('phone', phone, customerId, nowIso);
           if (email) addId.run('email', email, customerId, nowIso);
+          if (waLid) addId.run('wa_lid', waLid, customerId, nowIso);
           addId.run('legacy_cid', legacyKey, customerId, nowIso);
 
           // Record WA touchpoint for this site/OpenWA slot
@@ -198,7 +243,7 @@ function migrateV1ToCrmDb(dataDir, { skipBackup = false } = {}) {
               last_message_at = COALESCE(excluded.last_message_at, crm_wa_touchpoints.last_message_at),
               last_preview = CASE WHEN excluded.last_preview != '' THEN excluded.last_preview ELSE crm_wa_touchpoints.last_preview END,
               last_side = CASE WHEN excluded.last_side != '' THEN excluded.last_side ELSE crm_wa_touchpoints.last_side END
-          `).run(customerId, siteId, c.waChatId || null, legacyId, lastMsgAt, lastPreview, lastSide);
+          `).run(customerId, siteId, waJid || null, legacyId, lastMsgAt, lastPreview, lastSide);
 
           // Archive V1 manual orders into read-only legacy_manual_orders (NEVER pushed to OMS, NEVER triggers todos)
           const manualOrders = Array.isArray(c.orders) ? c.orders : [];

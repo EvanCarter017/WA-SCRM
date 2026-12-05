@@ -162,7 +162,8 @@ function syncSiteCustomers({ dir, siteId, customers, actorName = '' }) {
     try {
       for (const c of slice) {
         if (!c || typeof c !== 'object') continue;
-        if (isGroupChat(c.waChat) || isGroupChat(c.phone)) continue;
+        if (c.isGroup || c.chatType === 'group') continue;
+        if ((c.waChat && isGroupChat(c.waChat)) || (c.phone && isGroupChat(c.phone))) continue;
         const normPhone = normalizePhone(c.phone);
         const normEmail = normalizeEmail(c.email);
         if (!normPhone && !normEmail) continue;
