@@ -1,0 +1,363 @@
+'use strict';
+
+/**
+ * HTTP API layer for WA-SCRM V2 unified CRM hub:
+ * - S2S HMAC Webhooks: POST /api/hub/events (Storefront), POST /api/oms-sync/events (OMS)
+ * - Authenticated Business APIs: /api/crm/* (strictly 403 for tech role & /tech/api/*)
+ */
+
+const path = require('node:path');
+const { openCrmDb, runCrmHotBackup } = require('./crm-hub-db.cjs');
+const { createCrmHubService } = require('./crm-hub-service.cjs');
+const { createCrmWsHub } = require('./crm-hub-ws.cjs');
+const { verifyHmacRequest } = require('./crm-hub-shared.cjs');
+
+const MAX_BODY_BYTES = 4 * 1024 * 1024;
+const SEC_HEADERS = {
+  'X-Content-Type-Options': 'nosniff',
+  'X-Frame-Options': 'SAMEORIGIN',
+  'Referrer-Policy': 'same-origin',
+};
+
+function readRawBody(req, maxBytes = MAX_BODY_BYTES) {
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    let size = 0;
+    req.on('data', (c) => {
+      size += c.length;
+      if (size > maxBytes) {
+        reject(Object.assign(new Error('Payload too large'), { status: 413 }));
+        req.destroy();
+        return;
+      }
+      chunks.push(c);
+    });
+    req.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')));
+    req.on('error', reject);
+  });
+}
+
+function sendJson(res, status, body) {
+  res.writeHead(status, {
+    'Content-Type': 'application/json; charset=utf-8',
+    'Cache-Control': 'no-store',
+    ...SEC_HEADERS,
+  });
+  res.end(JSON.stringify(body));
+}
+
+function sameOriginOk(req) {
+  if (req.headers['sec-fetch-site'] === 'cross-site') return false;
+  const origin = req.headers.origin;
+  if (!origin) return true;
+  const host = String(req.headers.host || '').trim().toLowerCase();
+  if (!host) return false;
+  try {
+    const u = new URL(origin);
+    const hasPort = host.startsWith('[') ? host.includes(']:') : host.includes(':');
+    return hasPort ? u.host.toLowerCase() === host : u.hostname.toLowerCase() === host;
+  } catch {
+    return false;
+  }
+}
+
+function createCrmHubApi({ dir, site, options = {} }) {
+  const dbPath = path.join(dir, 'crm.db');
+  const backupDir = path.join(dir, 'backups');
+  const db = openCrmDb(dbPath);
+
+  const storefrontSecret = options.storefrontSecret ?? process.env.WA_SCRM_STOREFRONT_SECRET ?? process.env.OMS_WEBHOOK_SECRET ?? 'dev-storefront-secret';
+  const omsSecret = options.omsSecret ?? process.env.WA_SCRM_OMS_SECRET ?? process.env.OMS_SCRM_SHARED_SECRET ?? 'dev-scrm-secret';
+  const omsBaseUrl = String(options.omsBaseUrl ?? process.env.WA_SCRM_OMS_URL ?? '').replace(/\/+$/, '');
+
+  let wsHub = null;
+  const service = createCrmHubService(db, {
+    abandonedCooldownMs: options.abandonedCooldownMs,
+    omsBaseUrl,
+    omsSecret,
+    storefrontSecret,
+    onBroadcast: (customerId, payload) => {
+      wsHub?.broadcastForCustomer(customerId, payload);
+    },
+  });
+
+  wsHub = createCrmWsHub({
+    authenticateRequest: (req) => site?.authenticate?.(req) || null,
+    canUserAccessCustomer: (user, customerId) => service.canUserAccessCustomer(user, customerId),
+  });
+
+  // Background schedulers (cooldown promotion + 10m OMS catch-up + daily hot backup)
+  const timers = [];
+  if (options.enableTimers !== false) {
+    const todoTickMs = options.todoPollMs ?? 5000;
+    timers.push(setInterval(() => { try { service.processDueCooldownTodos(); } catch {} }, todoTickMs));
+    if (omsBaseUrl) {
+      const initCatchUp = setTimeout(() => { service.catchUpFromOms().catch(() => {}); }, 2500);
+      initCatchUp.unref();
+      timers.push(setInterval(() => { service.catchUpFromOms().catch(() => {}); }, options.omsCatchUpMs ?? 10 * 60 * 1000));
+    }
+    timers.push(setInterval(() => { try { runCrmHotBackup(db, backupDir, 7); } catch {} }, 24 * 60 * 60 * 1000));
+    for (const t of timers) t.unref();
+  }
+
+  function requireBusinessUser(req) {
+    const user = site?.authenticate?.(req) || null;
+    if (!user) throw Object.assign(new Error('not-signed-in'), { status: 401 });
+    if (user.mustChangePassword) throw Object.assign(new Error('password-change-required'), { status: 403 });
+    // Redline #6: Tech ops strictly 403 on all business PII endpoints
+    if (user.role === 'tech') throw Object.assign(new Error('forbidden'), { status: 403 });
+    return user;
+  }
+
+  function isHubRoute(pathname) {
+    return (
+      pathname === '/api/hub/events' ||
+      pathname === '/api/oms-sync/events' ||
+      pathname.startsWith('/api/crm/') ||
+      pathname === '/api/crm'
+    );
+  }
+
+  async function handle(req, res, pathname) {
+    const method = String(req.method || 'GET').toUpperCase();
+    const urlObj = new URL(req.url, 'http://localhost');
+
+    try {
+      // 1. S2S Storefront Webhook: POST /api/hub/events
+      if (method === 'POST' && pathname === '/api/hub/events') {
+        const rawBody = await readRawBody(req);
+        const verify = verifyHmacRequest({
+          method,
+          url: req.url,
+          rawBody,
+          headers: req.headers,
+          secret: storefrontSecret,
+          requireEventId: true,
+        });
+        if (!verify.ok) return sendJson(res, verify.status, { ok: false, code: verify.code, error: verify.error });
+        let parsed;
+        try { parsed = JSON.parse(rawBody); } catch { return sendJson(res, 422, { ok: false, error: 'Invalid JSON' }); }
+        const result = service.ingestStorefrontEvent({
+          eventId: verify.eventId || parsed.eventId,
+          eventType: String(parsed.eventType || '').trim(),
+          envelope: parsed,
+        });
+        return sendJson(res, 200, result);
+      }
+
+      // 2. S2S OMS Sync Webhook: POST /api/oms-sync/events
+      if (method === 'POST' && pathname === '/api/oms-sync/events') {
+        const rawBody = await readRawBody(req);
+        const verify = verifyHmacRequest({
+          method,
+          url: req.url,
+          rawBody,
+          headers: req.headers,
+          secret: omsSecret,
+          requireEventId: true,
+        });
+        if (!verify.ok) return sendJson(res, verify.status, { ok: false, code: verify.code, error: verify.error });
+        let parsed;
+        try { parsed = JSON.parse(rawBody); } catch { return sendJson(res, 422, { ok: false, error: 'Invalid JSON' }); }
+        const result = service.ingestOmsEvent({
+          eventId: verify.eventId || parsed.eventId,
+          eventType: String(parsed.eventType || 'oms.order.upserted').trim(),
+          envelope: parsed,
+        });
+        return sendJson(res, 200, result);
+      }
+
+      // 3. Authenticated CRM Business APIs (/api/crm/*)
+      if (method !== 'GET' && !sameOriginOk(req)) {
+        req.resume();
+        return sendJson(res, 403, { ok: false, error: 'forbidden' });
+      }
+      const user = requireBusinessUser(req);
+
+      if (method === 'GET' && pathname === '/api/crm/config') {
+        let userBindings = undefined;
+        if (user.role === 'admin' || user.role === 'supervisor') {
+          try {
+            const allUsers = site.auth.listUsers().filter((u) => u.role === 'agent');
+            userBindings = allUsers.map((u) => ({
+              username: u.username,
+              name: u.name,
+              site: u.site,
+              disabled: Boolean(u.disabled),
+              storeIds: service.getUserBoundStoreIds(u) || [],
+            }));
+          } catch {}
+        }
+        return sendJson(res, 200, {
+          ok: true,
+          user: { username: user.username, name: user.name, role: user.role, site: user.site },
+          boundStoreIds: service.getUserBoundStoreIds(user),
+          stores: service.listStores(),
+          ...(userBindings ? { userBindings } : {}),
+          omsConfigured: Boolean(omsBaseUrl),
+        });
+      }
+
+      if (method === 'GET' && pathname === '/api/crm/customers') {
+        const data = service.listCustomers(
+          {
+            filter: urlObj.searchParams.get('filter') || 'all',
+            storeId: urlObj.searchParams.get('storeId') || '',
+            tier: urlObj.searchParams.get('tier') || 'all',
+            customerStatus: urlObj.searchParams.get('customerStatus') || 'all',
+            channel: urlObj.searchParams.get('channel') || 'all',
+            tag: urlObj.searchParams.get('tag') || '',
+            q: urlObj.searchParams.get('q') || '',
+          },
+          user
+        );
+        return sendJson(res, 200, { ok: true, ...data });
+      }
+
+      if (method === 'POST' && pathname === '/api/crm/customers') {
+        const body = JSON.parse((await readRawBody(req)) || '{}');
+        return sendJson(res, 200, service.createCustomerManual(body, user));
+      }
+
+      if (method === 'POST' && pathname === '/api/crm/customers/batch-tags') {
+        const body = JSON.parse((await readRawBody(req)) || '{}');
+        return sendJson(res, 200, service.batchUpdateTags(body, user));
+      }
+
+      if (method === 'GET' && pathname === '/api/crm/customers/lookup') {
+        const cust = service.lookupCustomerForAgent(
+          {
+            phone: urlObj.searchParams.get('phone') || '',
+            email: urlObj.searchParams.get('email') || '',
+            legacyId: urlObj.searchParams.get('legacyId') || '',
+          },
+          user
+        );
+        return sendJson(res, 200, { ok: true, customer: cust });
+      }
+
+      if (method === 'POST' && pathname === '/api/crm/customers/resolve-jump') {
+        const body = JSON.parse((await readRawBody(req)) || '{}');
+        return sendJson(res, 200, service.resolveJumpIntoCrm(body, user));
+      }
+
+      const custDetailMatch = pathname.match(/^\/api\/crm\/customers\/([^/]+)$/);
+      if (method === 'GET' && custDetailMatch) {
+        const cid = decodeURIComponent(custDetailMatch[1]);
+        const customer = service.getCustomer360(cid, user);
+        if (!customer) return sendJson(res, 404, { ok: false, error: 'Customer not found' });
+        return sendJson(res, 200, { ok: true, customer });
+      }
+      if (method === 'PATCH' && custDetailMatch) {
+        const cid = decodeURIComponent(custDetailMatch[1]);
+        const body = JSON.parse((await readRawBody(req)) || '{}');
+        return sendJson(res, 200, service.updateCustomerProfile(cid, body, user));
+      }
+      if (method === 'DELETE' && custDetailMatch) {
+        const cid = decodeURIComponent(custDetailMatch[1]);
+        return sendJson(res, 200, service.deleteCustomer(cid, user));
+      }
+
+      const refreshFpMatch = pathname.match(/^\/api\/crm\/customers\/([^/]+)\/refresh-fingerprint$/);
+      if (method === 'POST' && refreshFpMatch) {
+        const cid = decodeURIComponent(refreshFpMatch[1]);
+        const result = await service.refreshCustomerFingerprints(cid, user);
+        return sendJson(res, 200, result);
+      }
+
+      const birthdayMatch = pathname.match(/^\/api\/crm\/customers\/([^/]+)\/birthday$/);
+      if (method === 'POST' && birthdayMatch) {
+        const cid = decodeURIComponent(birthdayMatch[1]);
+        const body = JSON.parse((await readRawBody(req)) || '{}');
+        return sendJson(res, 200, service.updateBirthday(cid, body.birthday, user));
+      }
+
+      const contactMatch = pathname.match(/^\/api\/crm\/customers\/([^/]+)\/contact$/);
+      if (method === 'POST' && contactMatch) {
+        const cid = decodeURIComponent(contactMatch[1]);
+        const body = JSON.parse((await readRawBody(req)) || '{}');
+        return sendJson(res, 200, service.recordAgentContact(cid, { user, channel: body.channel || 'WhatsApp', preview: body.preview || '' }));
+      }
+
+      // Soft-link identity search / link / unlink (SCRM-002)
+      if (method === 'GET' && pathname === '/api/crm/identities/search') {
+        const q = urlObj.searchParams.get('q') || '';
+        return sendJson(res, 200, { ok: true, items: service.searchIdentitiesForLink(q) });
+      }
+
+      if (method === 'POST' && pathname === '/api/crm/identities/link') {
+        const body = JSON.parse((await readRawBody(req)) || '{}');
+        const result = service.linkIdentities({
+          primaryCustomerId: body.primaryCustomerId,
+          linkedCustomerId: body.linkedCustomerId,
+          actor: user,
+          reason: body.reason || 'manual_merge',
+          force: Boolean(body.force),
+        });
+        return sendJson(res, result.requiresConfirm ? 409 : 200, result);
+      }
+
+      if (method === 'POST' && pathname === '/api/crm/identities/unlink') {
+        const body = JSON.parse((await readRawBody(req)) || '{}');
+        return sendJson(res, 200, service.unlinkIdentity({ linkId: body.linkId, actor: user }));
+      }
+
+      // Automated Todos (SCRM-006)
+      if (method === 'GET' && pathname === '/api/crm/todos') {
+        service.processDueCooldownTodos();
+        const status = urlObj.searchParams.get('status') || 'active';
+        return sendJson(res, 200, { ok: true, items: service.listTodos(user, { status }) });
+      }
+
+      const todoResolveMatch = pathname.match(/^\/api\/crm\/todos\/([^/]+)\/resolve$/);
+      if (method === 'POST' && todoResolveMatch) {
+        const tid = decodeURIComponent(todoResolveMatch[1]);
+        const body = JSON.parse((await readRawBody(req)) || '{}');
+        return sendJson(res, 200, service.resolveTodo(tid, body, user));
+      }
+
+      // Manual OMS cursor catch-up & store bindings (admin / supervisor)
+      if (method === 'POST' && pathname === '/api/crm/oms/catch-up') {
+        if (user.role !== 'admin' && user.role !== 'supervisor') return sendJson(res, 403, { ok: false, error: 'forbidden' });
+        const result = await service.catchUpFromOms();
+        return sendJson(res, 200, result);
+      }
+
+      const bindMatch = pathname.match(/^\/api\/crm\/users\/([^/]+)\/stores$/);
+      if (method === 'POST' && bindMatch) {
+        if (user.role !== 'admin') return sendJson(res, 403, { ok: false, error: 'forbidden' });
+        const body = JSON.parse((await readRawBody(req)) || '{}');
+        const bound = service.setUserBoundStoreIds(decodeURIComponent(bindMatch[1]), body.storeIds || []);
+        return sendJson(res, 200, { ok: true, storeIds: bound });
+      }
+
+      return sendJson(res, 404, { ok: false, error: 'not-found' });
+    } catch (err) {
+      const status = err.status || 500;
+      const body = { ok: false, code: err.code || (status === 500 ? 'INTERNAL' : 'ERROR'), error: err.message || 'internal' };
+      if (err.retryAfterSec) body.retryAfterSec = err.retryAfterSec;
+      return sendJson(res, status, body);
+    }
+  }
+
+  function close() {
+    for (const t of timers) clearInterval(t);
+    timers.length = 0;
+    try { wsHub?.close?.(); } catch {}
+    try { db.close(); } catch {}
+  }
+
+  return {
+    db,
+    service,
+    wsHub,
+    isHubRoute,
+    handle,
+    handleUpgrade: (req, socket) => wsHub.handleUpgrade(req, socket),
+    close,
+  };
+}
+
+module.exports = {
+  createCrmHubApi,
+};

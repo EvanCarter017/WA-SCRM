@@ -1,0 +1,1155 @@
+'use strict';
+
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const http = require('node:http');
+const net = require('node:net');
+const crypto = require('node:crypto');
+const { DatabaseSync } = require('node:sqlite');
+
+const { normalizePhone, normalizeEmail, signPostHeaders, verifyHmacRequest } = require('./crm-hub-shared.cjs');
+const { migrateV1ToCrmDb } = require('./crm-hub-migrate.cjs');
+const { createCrmHubApi } = require('./crm-hub-api.cjs');
+const siteApi = require('./site-api.cjs');
+
+function makeTempDir(prefix = 'wa-scrm-v2-') {
+  return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+}
+
+function seedLegacySiteDb(dbPath, customers, messagesByCid = {}) {
+  const db = new DatabaseSync(dbPath);
+  db.exec(`CREATE TABLE IF NOT EXISTS doc (key TEXT PRIMARY KEY, json TEXT NOT NULL);`);
+  db.prepare(`INSERT OR REPLACE INTO doc(key, json) VALUES ('customers', ?)`).run(JSON.stringify(customers));
+  for (const [cid, msgs] of Object.entries(messagesByCid)) {
+    db.prepare(`INSERT OR REPLACE INTO doc(key, json) VALUES (?, ?)`).run(`messages/${cid}`, JSON.stringify(msgs));
+  }
+  db.close();
+}
+
+/**
+ * Minimal RFC 6455 raw Node client for verifying real WebSocket upgrade, 403 rejection, and live frames.
+ */
+function connectRawWs({ port, path: wsPath = '/api/crm/ws', cookie = '' }) {
+  return new Promise((resolve, reject) => {
+    const key = crypto.randomBytes(16).toString('base64');
+    const socket = net.connect(port, '127.0.0.1');
+    const messages = [];
+    const waiters = [];
+    let headDone = false;
+    let buf = Buffer.alloc(0);
+
+    function flushWaiters() {
+      while (waiters.length > 0 && messages.length > 0) {
+        const w = waiters.shift();
+        w.resolve(messages.shift());
+      }
+    }
+
+    function parseFrames() {
+      while (buf.length >= 2) {
+        const opcode = buf[0] & 0x0f;
+        let len = buf[1] & 0x7f;
+        let off = 2;
+        if (len === 126) {
+          if (buf.length < 4) return;
+          len = buf.readUInt16BE(2);
+          off = 4;
+        } else if (len === 127) {
+          if (buf.length < 10) return;
+          len = Number(buf.readBigUInt64BE(2));
+          off = 10;
+        }
+        if (buf.length < off + len) return;
+        const payload = buf.subarray(off, off + len);
+        buf = buf.subarray(off + len);
+        if (opcode === 0x1) {
+          messages.push(JSON.parse(payload.toString('utf8')));
+          flushWaiters();
+        }
+      }
+    }
+
+    socket.on('connect', () => {
+      const headers = [
+        `GET ${wsPath} HTTP/1.1`,
+        `Host: 127.0.0.1:${port}`,
+        'Upgrade: websocket',
+        'Connection: Upgrade',
+        `Sec-WebSocket-Key: ${key}`,
+        'Sec-WebSocket-Version: 13',
+      ];
+      if (cookie) headers.push(`Cookie: ${cookie}`);
+      socket.write(headers.join('\r\n') + '\r\n\r\n');
+    });
+
+    socket.on('data', (chunk) => {
+      buf = Buffer.concat([buf, chunk]);
+      if (!headDone) {
+        const idx = buf.indexOf('\r\n\r\n');
+        if (idx === -1) return;
+        const head = buf.subarray(0, idx).toString('utf8');
+        buf = buf.subarray(idx + 4);
+        headDone = true;
+        const statusLine = head.split('\r\n')[0] || '';
+        const status = Number((statusLine.match(/HTTP\/1\.\d\s+(\d+)/) || [])[1] || 0);
+        if (status !== 101) {
+          socket.destroy();
+          resolve({ status, close: () => {}, nextMessage: () => Promise.reject(new Error('not connected')), messages });
+          return;
+        }
+        parseFrames();
+        resolve({
+          status,
+          messages,
+          nextMessage: (timeoutMs = 2000) => {
+            if (messages.length > 0) return Promise.resolve(messages.shift());
+            return new Promise((res, rej) => {
+              const t = setTimeout(() => rej(new Error(`WS timeout after ${timeoutMs}ms`)), timeoutMs);
+              waiters.push({
+                resolve: (m) => {
+                  clearTimeout(t);
+                  res(m);
+                },
+              });
+            });
+          },
+          close: () => {
+            try { socket.destroy(); } catch {}
+          },
+        });
+        return;
+      }
+      parseFrames();
+    });
+
+    socket.on('error', reject);
+  });
+}
+
+async function startTestScrmServer(dir, hubOptions = {}) {
+  const site = siteApi.create({ dir, siteId: 'master' });
+  const crmHub = createCrmHubApi({
+    dir,
+    site,
+    options: {
+      enableTimers: false,
+      storefrontSecret: 'test-sf-secret',
+      omsSecret: 'test-oms-secret',
+      ...hubOptions,
+    },
+  });
+
+  // Seed test users across stores & roles
+  const users = [
+    { username: 'admin', name: 'Admin', role: 'admin', site: null, password: 'Password123!' },
+    { username: 'guanghui', name: '光辉', role: 'agent', site: 'guanghui', password: 'Password123!' },
+    { username: 'mango', name: '芒果', role: 'agent', site: 'mango', password: 'Password123!' },
+    { username: 'lijun', name: '李军', role: 'agent', site: 'lijun', password: 'Password123!' },
+    { username: 'techops', name: '运维', role: 'tech', site: null, password: 'Password123!' },
+  ];
+  for (const u of users) {
+    await site.auth.createUser({ ...u, mustChange: false });
+  }
+
+  const server = http.createServer((req, res) => {
+    const pathname = String(req.url || '/').split('?')[0];
+    if (crmHub.isHubRoute(pathname)) {
+      crmHub.handle(req, res, pathname).catch((err) => {
+        if (!res.headersSent) {
+          res.writeHead(500, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ ok: false, error: err.message }));
+        }
+      });
+      return;
+    }
+    site.handle(req, res, pathname);
+  });
+  server.on('upgrade', (req, socket) => crmHub.handleUpgrade(req, socket));
+
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const { port } = server.address();
+  const baseUrl = `http://127.0.0.1:${port}`;
+
+  async function login(username, password = 'Password123!') {
+    const res = await fetch(`${baseUrl}/api/auth/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ username, password }),
+    });
+    assert.equal(res.status, 200, `login failed for ${username}`);
+    const setCookie = res.headers.get('set-cookie') || '';
+    return setCookie.split(';')[0];
+  }
+
+  return {
+    server,
+    port,
+    baseUrl,
+    site,
+    crmHub,
+    login,
+    close: async () => {
+      crmHub.close();
+      site.close();
+      server.closeAllConnections?.();
+      await new Promise((r) => server.close(r));
+    },
+  };
+}
+
+test('1. normalizePhone enforces PR/US +1 rule and rejects groups/invalid numbers', () => {
+  assert.equal(normalizePhone('(787) 674-4579'), '+17876744579', 'Puerto Rico 787 must be +1, never +7');
+  assert.equal(normalizePhone('939-555-0188'), '+19395550188');
+  assert.equal(normalizePhone('1 (917) 555-0199'), '+19175550199');
+  assert.equal(normalizePhone('0044 7700 900123'), '+447700900123');
+  assert.equal(normalizePhone('12036304123456@g.us'), null);
+  assert.equal(normalizePhone('0000000000'), null);
+  assert.equal(normalizeEmail('  Alice.PR@Example.COM '), 'alice.pr@example.com');
+});
+
+test('2. SCRM-001/AC-09: V1 cold-backup & idempotent migration skips groups and archives legacy manual orders', () => {
+  const dir = makeTempDir('wa-v1-mig-');
+  try {
+    seedLegacySiteDb(
+      path.join(dir, 'site-guanghui.db'),
+      [
+        {
+          id: 'c_gh_1',
+          name: 'Elena PR',
+          phone: '(787) 674-4579',
+          email: 'elena@example.com',
+          tags: ['VIP', '高意向'],
+          notes: 'Guanghui note',
+          orders: [
+            { id: 'mo_1', number: '#OLD-1001', placedAt: '2026-01-10T10:00:00Z', shipping: 'delivered' },
+          ],
+        },
+        {
+          id: 'c_gh_group',
+          name: 'Supplier Group',
+          waChatId: '120363041234@g.us',
+          isGroup: true,
+        },
+      ],
+      { c_gh_1: [{ side: 'in', text: 'Hello from PR', createdAt: '2026-02-01T10:00:00Z' }] }
+    );
+    seedLegacySiteDb(path.join(dir, 'site-mango.db'), [
+      {
+        id: 'c_mg_1',
+        name: 'Elena M',
+        phone: '+1 787-674-4579',
+        tags: ['老客'],
+        notes: 'Mango note',
+        orders: [
+          { id: 'mo_2', number: '#OLD-2002', placedAt: '2026-02-15T10:00:00Z', shipping: 'transit' },
+        ],
+      },
+    ]);
+
+    const first = migrateV1ToCrmDb(dir);
+    assert.ok(first.backupRoot && fs.existsSync(first.backupRoot), 'Cold backup directory must be created');
+    assert.ok(first.backedUpFiles >= 2, 'All V1 site-*.db must be cold backed up');
+    assert.equal(first.groupsSkipped, 1, 'WhatsApp @g.us group chat must be skipped');
+    assert.equal(first.customersMigrated, 1, 'Same phone across 2 sites must produce 1 unified customer');
+    assert.equal(first.customersMerged, 1, '2nd site record must merge into the 1st unified customer');
+    assert.equal(first.legacyOrdersArchived, 2, '2 V1 manual orders must archive into legacy_manual_orders');
+
+    // Run 2nd time to verify 100% idempotency
+    const second = migrateV1ToCrmDb(dir, { skipBackup: true });
+    assert.equal(second.customersMigrated, 0, 'Idempotent 2nd run must create 0 new customers');
+    assert.equal(second.legacyOrdersArchived, 0, 'Idempotent 2nd run must duplicate 0 legacy orders');
+
+    const db = new DatabaseSync(path.join(dir, 'crm.db'), { readOnly: true });
+    const custCount = db.prepare(`SELECT COUNT(*) AS c FROM crm_customers`).get().c;
+    const waCount = db.prepare(`SELECT COUNT(*) AS c FROM crm_wa_touchpoints`).get().c;
+    const legCount = db.prepare(`SELECT COUNT(*) AS c FROM legacy_manual_orders`).get().c;
+    const mirrorCount = db.prepare(`SELECT COUNT(*) AS c FROM scrm_orders_mirror`).get().c;
+    const todoCount = db.prepare(`SELECT COUNT(*) AS c FROM crm_todos`).get().c;
+    const cust = db.prepare(`SELECT * FROM crm_customers`).get();
+    db.close();
+
+    assert.equal(custCount, 1);
+    assert.equal(waCount, 2, 'Both guanghui and mango WA touchpoints preserved');
+    assert.equal(legCount, 2, 'Read-only legacy_manual_orders has exact 2 records');
+    assert.equal(mirrorCount, 0, 'Legacy manual orders must NEVER enter scrm_orders_mirror');
+    assert.equal(todoCount, 0, 'V1 migration must generate 0 automated todos');
+    assert.equal(cust.primary_phone, '+17876744579');
+    assert.ok(JSON.parse(cust.tags_json).includes('VIP') && JSON.parse(cust.tags_json).includes('老客'));
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('3. SCRM-001/AC-03: Dual-key atomic merge (PR phone + email) & historical split auto-stitching', async () => {
+  const dir = makeTempDir('wa-dual-key-');
+  const app = await startTestScrmServer(dir);
+  try {
+    const mangoCookie = await app.login('mango');
+    const postOms = async (eventId, order) => {
+      const raw = JSON.stringify({ eventType: 'oms.order.upserted', order });
+      const res = await fetch(`${app.baseUrl}/api/oms-sync/events`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', ...signPostHeaders('test-oms-secret', raw, eventId) },
+        body: raw,
+      });
+      assert.equal(res.status, 200);
+      return res.json();
+    };
+
+    // Part A: Email-only abandoned checkout -> later PR phone + same email paid order -> 1 customer
+    const r1 = await postOms('ev_dk_1', {
+      id: 'oms_ab_1',
+      recordKind: 'abandoned',
+      storeId: 's0010',
+      storeDomain: 'dalhoben.com',
+      checkoutId: 'chk_pr_1',
+      orderNumber: '#CHK-PR1',
+      orderStatus: 'abandoned',
+      fulfillmentStatus: 'unfulfilled',
+      amount: '150.00',
+      customerIdentity: { email: 'elena.pr@example.com', name: 'Elena' },
+      updatedAt: new Date().toISOString(),
+    });
+    const r2 = await postOms('ev_dk_2', {
+      id: 'oms_ord_1',
+      recordKind: 'order',
+      storeId: 's0010',
+      storeDomain: 'dalhoben.com',
+      orderNumber: '#DH-5001',
+      orderStatus: 'paid',
+      fulfillmentStatus: 'unfulfilled',
+      amount: '150.00',
+      customerIdentity: { phone: '(787) 674-4579', email: 'ELENA.PR@example.com', name: 'Elena Rivera' },
+      updatedAt: new Date().toISOString(),
+    });
+    assert.equal(r1.customerId, r2.customerId, 'Email-only + subsequent phone+email must merge atomically');
+
+    const cRes = await fetch(`${app.baseUrl}/api/crm/customers/${r1.customerId}`, { headers: { Cookie: mangoCookie } });
+    const cData = await cRes.json();
+    assert.equal(cData.customer.primaryPhone, '+17876744579');
+    assert.equal(cData.customer.primaryEmail, 'elena.pr@example.com');
+    assert.equal(cData.customer.orders.length, 2);
+
+    // Part B: Historical split (separate phone-only + separate email-only) auto-stitched on dual-key event
+    const pOnly = await postOms('ev_split_p', {
+      id: 'oms_sp_1',
+      storeId: 's0010',
+      storeDomain: 'dalhoben.com',
+      orderNumber: '#DH-6001',
+      orderStatus: 'paid',
+      amount: '80.00',
+      customerIdentity: { phone: '+19175550101', name: 'Phone Half' },
+      updatedAt: new Date().toISOString(),
+    });
+    const eOnly = await postOms('ev_split_e', {
+      id: 'oms_sp_2',
+      storeId: 's0010',
+      storeDomain: 'dalhoben.com',
+      orderNumber: '#DH-6002',
+      orderStatus: 'paid',
+      amount: '90.00',
+      customerIdentity: { email: 'stitch.me@example.com', name: 'Email Half' },
+      updatedAt: new Date().toISOString(),
+    });
+    assert.notEqual(pOnly.customerId, eOnly.customerId);
+
+    // Dual-key event arrives -> auto-stitched via crm_identity_links!
+    await postOms('ev_split_both', {
+      id: 'oms_sp_3',
+      storeId: 's0010',
+      storeDomain: 'dalhoben.com',
+      orderNumber: '#DH-6003',
+      orderStatus: 'paid',
+      amount: '100.00',
+      customerIdentity: { phone: '(917) 555-0101', email: 'stitch.me@example.com', name: 'Stitched Whole' },
+      updatedAt: new Date().toISOString(),
+    });
+
+    const listRes = await fetch(`${app.baseUrl}/api/crm/customers?q=stitch.me@example.com`, { headers: { Cookie: mangoCookie } });
+    const listData = await listRes.json();
+    assert.equal(listData.items.length, 1, 'Auto-stitched customer must appear once in list');
+    const detail = await (await fetch(`${app.baseUrl}/api/crm/customers/${listData.items[0].id}`, { headers: { Cookie: mangoCookie } })).json();
+    assert.equal(detail.customer.orders.length, 3, 'All 3 orders across both halves visible after auto-stitch');
+    assert.equal(detail.customer.linkedIdentities.length, 1);
+  } finally {
+    await app.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('4. SCRM-002/AC-04: Manual soft-link merge, 409 phone conflict guard, 403 cross-agent guard, & 100% lossless unlink', async () => {
+  const dir = makeTempDir('wa-soft-link-');
+  const app = await startTestScrmServer(dir);
+  try {
+    const mangoCookie = await app.login('mango');
+    const lijunCookie = await app.login('lijun');
+
+    // Create stranger WA customer for mango
+    const jumpRes = await fetch(`${app.baseUrl}/api/crm/customers/resolve-jump`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: mangoCookie },
+      body: JSON.stringify({ phone: '+19175559999', name: 'Stranger WA', storeId: 's0010', storeDomain: 'dalhoben.com' }),
+    });
+    const strangerId = (await jumpRes.json()).customerId;
+
+    // Ingest email-only order #DH-10982
+    const postOms = async (eventId, order) => {
+      const raw = JSON.stringify({ eventType: 'oms.order.upserted', order });
+      const res = await fetch(`${app.baseUrl}/api/oms-sync/events`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', ...signPostHeaders('test-oms-secret', raw, eventId) },
+        body: raw,
+      });
+      assert.equal(res.status, 200);
+      return res.json();
+    };
+    const emailOrd = await postOms('ev_sl_1', {
+      id: 'oms_dh_10982',
+      storeId: 's0010',
+      storeDomain: 'dalhoben.com',
+      orderNumber: '#DH-10982',
+      orderStatus: 'paid',
+      fulfillmentStatus: 'in_transit',
+      amount: '240.00',
+      customerIdentity: { email: 'buyer10982@example.com', name: 'Hidden Buyer' },
+      shipments: [{ trackingNumber: '940011189922334455', status: 'in_transit', lastEventText: 'In transit Miami' }],
+      updatedAt: new Date().toISOString(),
+    });
+    const emailCustId = emailOrd.customerId;
+
+    // Agent searches #DH-10982
+    const srch = await (await fetch(`${app.baseUrl}/api/crm/identities/search?q=%23DH-10982`, { headers: { Cookie: mangoCookie } })).json();
+    assert.equal(srch.items.length, 1);
+    assert.equal(srch.items[0].customerId, emailCustId);
+
+    // Unauthorized agent lijun cannot link mango's customer -> 403
+    const unauthLink = await fetch(`${app.baseUrl}/api/crm/identities/link`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: lijunCookie },
+      body: JSON.stringify({ primaryCustomerId: strangerId, linkedCustomerId: emailCustId }),
+    });
+    assert.equal(unauthLink.status, 403);
+
+    // Mango links stranger WA customer -> email-only order customer
+    const linkRes = await fetch(`${app.baseUrl}/api/crm/identities/link`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: mangoCookie },
+      body: JSON.stringify({ primaryCustomerId: strangerId, linkedCustomerId: emailCustId }),
+    });
+    assert.equal(linkRes.status, 200);
+    const { linkId } = await linkRes.json();
+
+    // Even a mid-link order arriving for buyer10982@example.com stays pinned to emailCustId leaf!
+    await postOms('ev_sl_mid', {
+      id: 'oms_dh_10983',
+      storeId: 's0010',
+      storeDomain: 'dalhoben.com',
+      orderNumber: '#DH-10983',
+      orderStatus: 'paid',
+      fulfillmentStatus: 'delivered',
+      amount: '120.00',
+      customerIdentity: { email: 'buyer10982@example.com', name: 'Hidden Buyer' },
+      updatedAt: new Date().toISOString(),
+    });
+
+    const merged = await (await fetch(`${app.baseUrl}/api/crm/customers/${strangerId}`, { headers: { Cookie: mangoCookie } })).json();
+    assert.equal(merged.customer.orders.length, 2, 'Both pre-link and mid-link orders visible on merged view');
+    assert.equal(merged.customer.primaryEmail, 'buyer10982@example.com');
+
+    // Unlink -> 100% lossless separation, ZERO residue on stranger WA customer!
+    const unlinkRes = await fetch(`${app.baseUrl}/api/crm/identities/unlink`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: mangoCookie },
+      body: JSON.stringify({ linkId }),
+    });
+    assert.equal(unlinkRes.status, 200);
+
+    const afterStranger = await (await fetch(`${app.baseUrl}/api/crm/customers/${strangerId}`, { headers: { Cookie: mangoCookie } })).json();
+    const afterEmail = await (await fetch(`${app.baseUrl}/api/crm/customers/${emailCustId}`, { headers: { Cookie: mangoCookie } })).json();
+    assert.equal(afterStranger.customer.orders.length, 0, 'Unlinked WA customer must have 0 residual orders');
+    assert.equal(afterStranger.customer.primaryEmail, null, 'Unlinked WA customer must have 0 email pollution');
+    assert.equal(afterEmail.customer.orders.length, 2, 'Email customer retains 100% of orders losslessly');
+
+    // Conflict warning when linking two archives with DIFFERENT phone numbers -> HTTP 409 requiresConfirm
+    const otherPhoneRes = await fetch(`${app.baseUrl}/api/crm/customers/resolve-jump`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: mangoCookie },
+      body: JSON.stringify({ phone: '+13055558888', name: 'Other Phone', storeId: 's0010', storeDomain: 'dalhoben.com' }),
+    });
+    const otherPhoneId = (await otherPhoneRes.json()).customerId;
+    const conflictRes = await fetch(`${app.baseUrl}/api/crm/identities/link`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: mangoCookie },
+      body: JSON.stringify({ primaryCustomerId: strangerId, linkedCustomerId: otherPhoneId }),
+    });
+    assert.equal(conflictRes.status, 409);
+    const conflictBody = await conflictRes.json();
+    assert.equal(conflictBody.requiresConfirm, true);
+    assert.equal(conflictBody.conflictPhone, '+13055558888');
+
+    const forceRes = await fetch(`${app.baseUrl}/api/crm/identities/link`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: mangoCookie },
+      body: JSON.stringify({ primaryCustomerId: strangerId, linkedCustomerId: otherPhoneId, force: true }),
+    });
+    assert.equal(forceRes.status, 200);
+  } finally {
+    await app.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('5. SCRM-003/AC-01/AC-05: Cross-store touchpoint unlock, anti-collision banner, & strict /tech 403 isolation', async () => {
+  const dir = makeTempDir('wa-isolation-');
+  const app = await startTestScrmServer(dir);
+  try {
+    const ghCookie = await app.login('guanghui');
+    const mangoCookie = await app.login('mango');
+    const lijunCookie = await app.login('lijun');
+    const techCookie = await app.login('techops');
+
+    const postOms = async (eventId, order) => {
+      const raw = JSON.stringify({ eventType: 'oms.order.upserted', order });
+      const res = await fetch(`${app.baseUrl}/api/oms-sync/events`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', ...signPostHeaders('test-oms-secret', raw, eventId) },
+        body: raw,
+      });
+      assert.equal(res.status, 200);
+      return res.json();
+    };
+
+    // Customer buys on s0008 (guanghui) AND s0010 (mango)
+    const o1 = await postOms('ev_xs_1', {
+      id: 'oms_xs_1',
+      storeId: 's0008',
+      storeDomain: 'lumornea.com',
+      orderNumber: '#LR-8001',
+      orderStatus: 'paid',
+      amount: '180.00',
+      customerIdentity: { phone: '+14155550123', email: 'cross@example.com', name: 'Cross Buyer' },
+      updatedAt: new Date().toISOString(),
+    });
+    await postOms('ev_xs_2', {
+      id: 'oms_xs_2',
+      storeId: 's0010',
+      storeDomain: 'dalhoben.com',
+      orderNumber: '#DH-9001',
+      orderStatus: 'paid',
+      amount: '220.00',
+      customerIdentity: { phone: '+14155550123', email: 'cross@example.com', name: 'Cross Buyer' },
+      updatedAt: new Date().toISOString(),
+    });
+
+    // Guanghui records a WhatsApp contact -> mango must see anti-collision banner with guanghui's name
+    const contactRes = await fetch(`${app.baseUrl}/api/crm/customers/${o1.customerId}/contact`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: ghCookie },
+      body: JSON.stringify({ channel: 'WhatsApp', preview: 'Hi, checking on your order' }),
+    });
+    assert.equal(contactRes.status, 200);
+
+    const ghView = await (await fetch(`${app.baseUrl}/api/crm/customers/${o1.customerId}`, { headers: { Cookie: ghCookie } })).json();
+    const mgView = await (await fetch(`${app.baseUrl}/api/crm/customers/${o1.customerId}`, { headers: { Cookie: mangoCookie } })).json();
+    assert.equal(ghView.customer.orders.length, 2, 'Guanghui unlocks cross-store orders');
+    assert.equal(mgView.customer.orders.length, 2, 'Mango unlocks cross-store orders');
+    assert.equal(mgView.customer.collisionBanner.active, true);
+    assert.ok(mgView.customer.collisionBanner.text.includes('光辉'), 'Anti-collision banner shows who contacted last');
+
+    // Lijun (s0006, zero touchpoint) sees 0 items and gets 403 on direct access
+    const ljList = await (await fetch(`${app.baseUrl}/api/crm/customers`, { headers: { Cookie: lijunCookie } })).json();
+    assert.equal(ljList.items.length, 0);
+    const ljDirect = await fetch(`${app.baseUrl}/api/crm/customers/${o1.customerId}`, { headers: { Cookie: lijunCookie } });
+    assert.equal(ljDirect.status, 403);
+
+    // Tech ops gets 403 on ALL business HTTP routes AND 403 on WebSocket upgrade!
+    assert.equal((await fetch(`${app.baseUrl}/api/crm/config`, { headers: { Cookie: techCookie } })).status, 403);
+    assert.equal((await fetch(`${app.baseUrl}/api/crm/customers`, { headers: { Cookie: techCookie } })).status, 403);
+    assert.equal((await fetch(`${app.baseUrl}/api/crm/todos`, { headers: { Cookie: techCookie } })).status, 403);
+    const techWs = await connectRawWs({ port: app.port, cookie: techCookie });
+    assert.equal(techWs.status, 403, '/api/crm/ws must reject tech role with HTTP 403');
+  } finally {
+    await app.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('6. SCRM-004/AC-09: 12-item fingerprints, anonymous 422 reject, 5m revisit dedup, birthday save, & 30s manual refresh', async () => {
+  const dir = makeTempDir('wa-fp-');
+  const app = await startTestScrmServer(dir);
+
+  // Spin up local mock storefront snapshot server to verify manual refresh
+  let snapshotHits = 0;
+  const mockSf = http.createServer((req, res) => {
+    const v = verifyHmacRequest({ method: 'GET', url: req.url, headers: req.headers, secret: 'test-sf-secret' });
+    if (!v.ok) {
+      res.writeHead(401, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: false, error: v.error }));
+      return;
+    }
+    snapshotHits += 1;
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({
+      ok: true,
+      customer: {
+        storeId: 's0010',
+        storeDomain: 'dalhoben.com',
+        storeCustomerId: 'wc_777',
+        phone: '+16465550199',
+        email: 'fp@example.com',
+        name: 'FP Buyer',
+        birthday: null,
+        cartItems: [{ productId: 'p99', title: 'BPC-157 10mg', qty: 3, price: '89.00' }],
+        viewedProducts: [{ productId: 'p99', title: 'BPC-157 10mg', viewCount: 5 }],
+        updatedAt: new Date(Date.now() + 5000).toISOString(),
+      },
+    }));
+  });
+  await new Promise((r) => mockSf.listen(0, '127.0.0.1', r));
+  const sfUrl = `http://127.0.0.1:${mockSf.address().port}`;
+  app.crmHub.service.updateStoreConfig('s0010', { apiBaseUrl: sfUrl, webhookSecret: 'test-sf-secret' });
+
+  try {
+    const mangoCookie = await app.login('mango');
+    const postSf = async (eventId, payload) => {
+      const raw = JSON.stringify(payload);
+      return fetch(`${app.baseUrl}/api/hub/events`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', ...signPostHeaders('test-sf-secret', raw, eventId) },
+        body: raw,
+      });
+    };
+
+    // Anonymous visitor -> HTTP 422
+    const anonRes = await postSf('ev_anon_1', {
+      eventType: 'customer.revisited',
+      storeId: 's0010',
+      storeDomain: 'dalhoben.com',
+      customer: { storeDomain: 'dalhoben.com', viewedProducts: [{ title: 'Item' }] },
+    });
+    assert.equal(anonRes.status, 422);
+
+    // Identified 12-item snapshot with birthday: null -> 200
+    const idRes = await postSf('ev_fp_1', {
+      eventType: 'customer.identified',
+      storeId: 's0010',
+      storeDomain: 'dalhoben.com',
+      customer: {
+        storeId: 's0010',
+        storeDomain: 'dalhoben.com',
+        storeCustomerId: 'wc_777',
+        phone: '(646) 555-0199',
+        email: 'fp@example.com',
+        name: 'FP Buyer',
+        birthday: null,
+        language: 'en-US',
+        address: { country: 'US', state: 'NY', city: 'New York' },
+        attribution: { utmSource: 'meta', utmCampaign: 'q4_peptide', gclid: 'gcl_123' },
+        firstVisitedAt: '2026-10-01T00:00:00Z',
+        lastVisitedAt: '2026-12-04T00:00:00Z',
+        followedProducts: [{ productId: 'p1', title: 'Tirzepatide 15mg' }],
+        viewedProducts: [{ productId: 'p2', title: 'Retatrutide 10mg', viewCount: 2 }],
+        cartItems: [{ productId: 'p2', title: 'Retatrutide 10mg', qty: 1, price: '120.00' }],
+        purchasedProducts: [{ productId: 'p1', title: 'Tirzepatide 15mg', totalQty: 2 }],
+        tags: ['meta_ad', 'vip_interest'],
+        updatedAt: new Date().toISOString(),
+      },
+    });
+    assert.equal(idRes.status, 200);
+    const { customerId } = await idRes.json();
+
+    // Two revisit events within 5m -> 2nd throttled
+    const rev1 = await (await postSf('ev_rev_1', {
+      eventType: 'customer.revisited',
+      storeId: 's0010',
+      storeDomain: 'dalhoben.com',
+      customer: { storeDomain: 'dalhoben.com', phone: '+16465550199', updatedAt: new Date(Date.now() + 1000).toISOString() },
+    })).json();
+    const rev2 = await (await postSf('ev_rev_2', {
+      eventType: 'customer.revisited',
+      storeId: 's0010',
+      storeDomain: 'dalhoben.com',
+      customer: { storeDomain: 'dalhoben.com', phone: '+16465550199', updatedAt: new Date(Date.now() + 2000).toISOString() },
+    })).json();
+    assert.equal(rev1.throttledNotify, false);
+    assert.equal(rev2.throttledNotify, true, '2nd revisit within 5m must be server-side deduplicated');
+
+    // Manual birthday edit persisted
+    const bRes = await fetch(`${app.baseUrl}/api/crm/customers/${customerId}/birthday`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: mangoCookie },
+      body: JSON.stringify({ birthday: '1991-08-20' }),
+    });
+    assert.equal(bRes.status, 200);
+
+    // Manual fingerprint refresh pulls live cart from mock storefront; 2nd call within 30s returns 429
+    const ref1 = await fetch(`${app.baseUrl}/api/crm/customers/${customerId}/refresh-fingerprint`, {
+      method: 'POST',
+      headers: { Cookie: mangoCookie },
+    });
+    assert.equal(ref1.status, 200);
+    const refBody = await ref1.json();
+    assert.equal(snapshotHits, 1);
+    assert.equal(refBody.customer.birthday, '1991-08-20');
+    assert.equal(refBody.customer.fingerprints[0].cartItems[0].title, 'BPC-157 10mg');
+
+    const ref2 = await fetch(`${app.baseUrl}/api/crm/customers/${customerId}/refresh-fingerprint`, {
+      method: 'POST',
+      headers: { Cookie: mangoCookie },
+    });
+    assert.equal(ref2.status, 429, '30s per-customer manual refresh rate limit enforced');
+  } finally {
+    await new Promise((r) => mockSf.close(r));
+    await app.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('7. SCRM-005/006 + AC-06/07/08: Automated Todo Engine ($0 reship guard, cooldown, exception WS push, delivered tag, backfill silence)', async () => {
+  const dir = makeTempDir('wa-todos-ws-');
+  const app = await startTestScrmServer(dir, { abandonedCooldownMs: 60 });
+  let mangoWs = null;
+  let lijunWs = null;
+  try {
+    const mangoCookie = await app.login('mango');
+    const lijunCookie = await app.login('lijun');
+
+    mangoWs = await connectRawWs({ port: app.port, cookie: mangoCookie });
+    lijunWs = await connectRawWs({ port: app.port, cookie: lijunCookie });
+    assert.equal(mangoWs.status, 101);
+    assert.equal(lijunWs.status, 101);
+    assert.equal((await mangoWs.nextMessage()).type, 'ws:ready');
+    assert.equal((await lijunWs.nextMessage()).type, 'ws:ready');
+
+    const postOms = async (eventId, order, extra = {}) => {
+      const raw = JSON.stringify({ eventType: 'oms.order.upserted', order, ...extra });
+      const res = await fetch(`${app.baseUrl}/api/oms-sync/events`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', ...signPostHeaders('test-oms-secret', raw, eventId) },
+        body: raw,
+      });
+      assert.equal(res.status, 200);
+      return res.json();
+    };
+
+    // 1. Abandoned checkout -> starts in pending_cooldown (NOT active yet)
+    const nowIso = new Date().toISOString();
+    const ab = await postOms('ev_td_ab', {
+      id: 'oms_td_ab1',
+      recordKind: 'abandoned',
+      storeId: 's0010',
+      storeDomain: 'dalhoben.com',
+      checkoutId: 'chk_td_1',
+      orderNumber: '#CHK-TD1',
+      orderStatus: 'abandoned',
+      fulfillmentStatus: 'unfulfilled',
+      amount: '199.00',
+      placedAt: nowIso,
+      updatedAt: nowIso,
+      customerIdentity: { phone: '+17875551111', email: 'td@example.com', name: 'Todo Buyer' },
+    });
+    assert.equal((await (await fetch(`${app.baseUrl}/api/crm/todos?status=active`, { headers: { Cookie: mangoCookie } })).json()).items.length, 0);
+
+    // 2. $0 reship arrives for SAME customer & store -> MUST NOT clear pending abandoned cooldown todo!
+    await postOms('ev_td_reship', {
+      id: 'oms_td_reship1',
+      recordKind: 'order',
+      storeId: 's0010',
+      storeDomain: 'dalhoben.com',
+      orderNumber: '#DH-RESHIP-1',
+      orderRelationType: 'reship',
+      parentOrderNumber: '#DH-ORIG-1',
+      orderStatus: 'paid',
+      fulfillmentStatus: 'in_transit',
+      amount: '0.00',
+      placedAt: new Date(Date.now() + 10).toISOString(),
+      updatedAt: new Date(Date.now() + 10).toISOString(),
+      customerIdentity: { phone: '+17875551111', email: 'td@example.com' },
+    });
+
+    // 3. Cooldown elapses -> persisted todo promotes to active!
+    await new Promise((r) => setTimeout(r, 90));
+    const prom = app.crmHub.service.processDueCooldownTodos();
+    assert.equal(prom.activatedCount, 1, '$0 reship must NEVER prevent abandoned cooldown from activating');
+
+    const activeTodos = (await (await fetch(`${app.baseUrl}/api/crm/todos?status=active`, { headers: { Cookie: mangoCookie } })).json()).items;
+    assert.equal(activeTodos.length, 1);
+    assert.equal(activeTodos[0].badge, '弃单待催付');
+
+    // 4. Normal paid order arrives -> auto-resolves abandoned todo!
+    await postOms('ev_td_paid', {
+      id: 'oms_td_paid1',
+      recordKind: 'order',
+      storeId: 's0010',
+      storeDomain: 'dalhoben.com',
+      orderNumber: '#DH-PAID-1',
+      orderRelationType: 'normal',
+      orderStatus: 'paid',
+      fulfillmentStatus: 'in_transit',
+      amount: '199.00',
+      placedAt: new Date(Date.now() + 20).toISOString(),
+      updatedAt: new Date(Date.now() + 20).toISOString(),
+      customerIdentity: { phone: '+17875551111', email: 'td@example.com' },
+      shipments: [{ trackingNumber: '1Z999AA101', status: 'in_transit', lastEventText: 'Departed facility' }],
+    });
+    const afterPaidTodos = (await (await fetch(`${app.baseUrl}/api/crm/todos?status=active`, { headers: { Cookie: mangoCookie } })).json()).items;
+    assert.equal(afterPaidTodos.length, 0, 'Normal paid order must auto-resolve abandoned checkout todo');
+
+    // Drain previous WS events for mango
+    mangoWs.messages.length = 0;
+
+    // 5. 17TRACK Exception -> ZERO-DELAY urgent red pinned todo + live WS push to mango (0 frames to lijun!)
+    await postOms('ev_td_exc', {
+      id: 'oms_td_paid1',
+      recordKind: 'order',
+      storeId: 's0010',
+      storeDomain: 'dalhoben.com',
+      orderNumber: '#DH-PAID-1',
+      orderStatus: 'paid',
+      fulfillmentStatus: 'exception',
+      amount: '199.00',
+      updatedAt: new Date(Date.now() + 50).toISOString(),
+      customerIdentity: { phone: '+17875551111', email: 'td@example.com' },
+      shipments: [{ trackingNumber: '1Z999AA101', status: 'exception', lastEventText: 'Held at customs' }],
+    });
+
+    const wsMsg1 = await mangoWs.nextMessage(1500);
+    const wsMsg2 = await mangoWs.nextMessage(1500);
+    assert.deepEqual([wsMsg1.type, wsMsg2.type].sort(), ['order:updated', 'todo:changed']);
+    assert.equal(lijunWs.messages.length, 0, 'Unauthorized agent WS must receive 0 frames for other-store customer');
+
+    const excTodos = (await (await fetch(`${app.baseUrl}/api/crm/todos?status=active`, { headers: { Cookie: mangoCookie } })).json()).items;
+    assert.equal(excTodos.length, 1);
+    assert.equal(excTodos[0].priority, 'urgent');
+    assert.equal(excTodos[0].badge, '物流异常');
+
+    // 6. 17TRACK Delivered -> auto-adds repurchase care tag & resolves exception alert
+    await postOms('ev_td_del', {
+      id: 'oms_td_paid1',
+      recordKind: 'order',
+      storeId: 's0010',
+      storeDomain: 'dalhoben.com',
+      orderNumber: '#DH-PAID-1',
+      orderStatus: 'paid',
+      fulfillmentStatus: 'delivered',
+      deliveredAt: new Date(Date.now() + 100).toISOString(),
+      amount: '199.00',
+      updatedAt: new Date(Date.now() + 100).toISOString(),
+      customerIdentity: { phone: '+17875551111', email: 'td@example.com' },
+      shipments: [{ trackingNumber: '1Z999AA101', status: 'delivered', lastEventText: 'Delivered front door' }],
+    });
+    const cust360 = (await (await fetch(`${app.baseUrl}/api/crm/customers/${ab.customerId}`, { headers: { Cookie: mangoCookie } })).json()).customer;
+    assert.ok(cust360.tags.includes('已签收·待复购关怀'), 'Delivered must add repurchase care tag');
+    assert.equal((await (await fetch(`${app.baseUrl}/api/crm/todos?status=active`, { headers: { Cookie: mangoCookie } })).json()).items.length, 0);
+
+    // 7. Historical backfill order -> 0 todos, 0 repurchase tag spam!
+    const oldDate = new Date(Date.now() - 45 * 86400 * 1000).toISOString();
+    const hist = await postOms(
+      'ev_td_hist',
+      {
+        id: 'oms_td_old1',
+        recordKind: 'order',
+        storeId: 's0010',
+        storeDomain: 'dalhoben.com',
+        orderNumber: '#DH-OLD-99',
+        orderStatus: 'paid',
+        fulfillmentStatus: 'exception',
+        amount: '300.00',
+        placedAt: oldDate,
+        updatedAt: oldDate,
+        customerIdentity: { phone: '+17875559998', email: 'old@example.com', name: 'Old Buyer' },
+      },
+      { isHistoricalBackfill: true }
+    );
+    assert.equal(hist.todosChanged.length, 0, 'Historical backfill must create 0 todos');
+  } finally {
+    mangoWs?.close();
+    lijunWs?.close();
+    await app.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+// 8. REAL two-server d:\OMS <-> d:\SCRM live integration test (runs automatically when sibling OMS repo is present)
+const omsServerPath = path.resolve(__dirname, '../../../OMS/src/server.js');
+if (fs.existsSync(omsServerPath)) {
+  test('8. LIVE Cross-System OMS <-> SCRM: signed push, 17TRACK Exception -> SCRM WS, & cursor catch-up after downtime', async () => {
+    const scrmDir = makeTempDir('wa-live-scrm-');
+    const scrmDir2 = makeTempDir('wa-live-scrm-pull-');
+    const omsDir = makeTempDir('wa-live-oms-');
+    const { createOmsApp } = require(omsServerPath);
+    const { sign17TrackWebhook } = require(path.resolve(__dirname, '../../../OMS/src/hmac.js'));
+
+    let scrm = null;
+    let scrm2 = null;
+    let oms = null;
+    let ws = null;
+    try {
+      // Start SCRM first
+      scrm = await startTestScrmServer(scrmDir, { omsSecret: 'live-shared-secret' });
+      // Start real OMS pointing at live SCRM webhook!
+      oms = await createOmsApp({
+        skipEnvFile: true,
+        port: 0,
+        host: '127.0.0.1',
+        dbPath: path.join(omsDir, 'oms.db'),
+        backupDir: path.join(omsDir, 'backups'),
+        storefrontSecret: 'live-sf-secret',
+        scrmWebhookUrl: `${scrm.baseUrl}/api/oms-sync/events`,
+        scrmSecret: 'live-shared-secret',
+        track17ApiKey: 'live-17t-key',
+        track17WebhookSecret: 'live-17t-key',
+        track17ApiBase: 'http://127.0.0.1:1',
+        enableWorkers: false,
+      });
+      const omsAddr = await oms.start();
+      const omsBaseUrl = `http://127.0.0.1:${omsAddr.port}`;
+      // Also wire a cold SCRM instance's cursor pull URL to live OMS!
+      scrm2 = await startTestScrmServer(scrmDir2, {
+        omsSecret: 'live-shared-secret',
+        omsBaseUrl,
+      });
+      const mangoCookie = await scrm.login('mango');
+      const adminCookie2 = await scrm2.login('admin');
+      ws = await connectRawWs({ port: scrm.port, cookie: mangoCookie });
+      assert.equal((await ws.nextMessage()).type, 'ws:ready');
+
+      // Step 1: Storefront sends paid order with tracking to OMS -> OMS pushes signed webhook to SCRM!
+      const ordBody = JSON.stringify({
+        eventType: 'order.created',
+        storeId: 's0010',
+        storeDomain: 'dalhoben.com',
+        order: {
+          externalOrderId: 'wc_live_900',
+          orderNumber: '#DH-LIVE-900',
+          orderStatus: 'paid',
+          amount: '310.00',
+          currency: 'USD',
+          placedAt: new Date().toISOString(),
+          updatedAt: new Date().toISOString(),
+          customerIdentity: { phone: '(787) 674-4579', email: 'live@example.com', name: 'Live PR Buyer' },
+          items: [{ sku: 'RTA-10', title: 'Retatrutide 10mg', qty: 2, price: '155.00' }],
+          shipments: [{ trackingNumber: '9400999888777666', carrierCode: '21051', status: 'in_transit' }],
+        },
+      });
+      const rIngest = await fetch(`${omsBaseUrl}/api/oms/v1/webhooks/storefront`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', ...signPostHeaders('live-sf-secret', ordBody, 'ev_live_1') },
+        body: ordBody,
+      });
+      assert.equal(rIngest.status, 200);
+
+      // Flush OMS outbound queue directly to SCRM
+      await oms.scrmSyncService.processOutboundQueue();
+      const wsOrd = await ws.nextMessage(2000);
+      assert.equal(wsOrd.type, 'order:updated');
+
+      // Step 2: 17TRACK pushes Exception webhook to OMS -> OMS pushes to SCRM -> SCRM pins urgent red alert + WS!
+      const t17Body = JSON.stringify({
+        event: 'TRACKING_UPDATED',
+        data: {
+          number: '9400999888777666',
+          track_info: {
+            latest_status: { status: 'Exception', sub_status: 'Exception_Customs' },
+            latest_event: { description: 'Held by customs', time_iso: new Date().toISOString(), location: 'San Juan, PR' },
+            tracking: { providers: [{ events: [{ description: 'Held by customs', time_iso: new Date().toISOString(), location: 'San Juan, PR' }] }] },
+          },
+        },
+      });
+      const r17 = await fetch(`${omsBaseUrl}/api/oms/v1/webhooks/17track`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', sign: sign17TrackWebhook(t17Body, 'live-17t-key') },
+        body: t17Body,
+      });
+      assert.equal(r17.status, 200);
+      await oms.scrmSyncService.processOutboundQueue();
+
+      const m1 = await ws.nextMessage(2000);
+      const m2 = await ws.nextMessage(2000);
+      assert.deepEqual([m1.type, m2.type].sort(), ['order:updated', 'todo:changed']);
+
+      const liveTodos = (await (await fetch(`${scrm.baseUrl}/api/crm/todos?status=active`, { headers: { Cookie: mangoCookie } })).json()).items;
+      assert.equal(liveTodos.length, 1);
+      assert.equal(liveTodos[0].badge, '物流异常');
+
+      // Step 3: Cold SCRM instance (simulating missed push during downtime) runs cursor catch-up from OMS!
+      const catchRes = await fetch(`${scrm2.baseUrl}/api/crm/oms/catch-up`, {
+        method: 'POST',
+        headers: { Cookie: adminCookie2 },
+      });
+      assert.equal(catchRes.status, 200);
+      const catchBody = await catchRes.json();
+      assert.equal(catchBody.ok, true);
+      assert.equal(catchBody.pulled, 1, 'Cursor pull catches up 100% of orders from real OMS');
+
+      const pulledList = (await (await fetch(`${scrm2.baseUrl}/api/crm/customers`, { headers: { Cookie: adminCookie2 } })).json()).items;
+      assert.equal(pulledList.length, 1);
+      assert.equal(pulledList[0].primaryPhone, '+17876744579');
+    } finally {
+      ws?.close();
+      if (oms) {
+        oms.server.closeAllConnections?.();
+        await oms.stop();
+      }
+      if (scrm) await scrm.close();
+      if (scrm2) await scrm2.close();
+      fs.rmSync(scrmDir, { recursive: true, force: true });
+      fs.rmSync(scrmDir2, { recursive: true, force: true });
+      fs.rmSync(omsDir, { recursive: true, force: true });
+    }
+  });
+}
+
+test('9. Live subsite WAL sync bridge (OpenWA + PUT /api/data) & 12-field listCustomers contract', async () => {
+  const { syncWaActivity, syncSiteCustomers } = require('./crm-hub-sync-bridge.cjs');
+  const emptyDir = makeTempDir('scrm-no-crmdb-');
+  const dir = makeTempDir('scrm-bridge-');
+  const app = await startTestScrmServer(dir);
+  try {
+    // No-op when crm.db does not exist (legacy isolated tests unaffected)
+    assert.equal(syncWaActivity({ dir: emptyDir, siteId: 'mango', chatId: '17875551111@c.us', side: 'out', preview: 'hi', actorName: '芒果' }), false);
+    assert.equal(fs.existsSync(path.join(emptyDir, 'crm.db')), false);
+
+    // Group chat skipped
+    assert.equal(syncWaActivity({ dir, siteId: 'mango', chatId: '120363000@g.us', side: 'in', preview: 'group msg' }), false);
+
+    const adminCookie = await app.login('admin');
+
+    // Ingest fingerprint with all 12 atomic fields
+    const nowIso = new Date().toISOString();
+    const fpRaw = JSON.stringify({
+      eventType: 'customer.identified',
+      storeId: 's0010',
+      storeDomain: 'dalhoben.com',
+      occurredAt: nowIso,
+      customer: {
+        storeId: 's0010',
+        storeDomain: 'dalhoben.com',
+        phone: '(787) 555-8821',
+        email: 'twelve@example.com',
+        name: 'Twelve Fields Buyer',
+        birthday: '1993-04-12',
+        mediaBuyer: 'mangguo',
+        address: { street: '99 Palm St', city: 'San Juan', state: 'PR', postalCode: '00907', country: 'US' },
+        firstVisitedAt: '2026-11-01T10:00:00Z',
+        lastVisitedAt: nowIso,
+        followedProducts: [{ title: 'BPC-157', price: '80.00' }],
+        viewedProducts: [{ title: 'Retatrutide 20mg', viewCount: 5 }],
+        cartItems: [{ title: 'TB-500', qty: 2, unitPrice: '65.00' }],
+        purchasedProducts: [{ title: 'Tirzepatide 40mg', totalQty: 3 }],
+        updatedAt: nowIso,
+      },
+    });
+    const fpRes = await fetch(`${app.baseUrl}/api/hub/events`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', ...signPostHeaders('test-sf-secret', fpRaw, 'evt_12f_1') },
+      body: fpRaw,
+    });
+    assert.equal(fpRes.status, 200);
+
+    // Outbound OpenWA send updates crm_wa_touchpoints + last_contact_by
+    assert.equal(
+      syncWaActivity({ dir, siteId: 'guanghui', chatId: '17875558821@c.us', side: 'out', preview: '已帮您核对快递', actorName: '光辉', occurredAt: nowIso }),
+      true
+    );
+
+    // PUT /api/data customer bridge inserts new customer & skips group
+    assert.equal(
+      syncSiteCustomers({
+        dir,
+        siteId: 'mango',
+        customers: [
+          { id: 'c_grp', name: '货代群', waChat: '120363999@g.us', phone: '120363999@g.us' },
+          { id: 'c_v1_new', name: 'Live Sync WA Lead', phone: '(305) 555-0188', email: 'livelead@example.com', waChat: '13055550188@c.us', updatedAt: nowIso },
+        ],
+        actorName: '芒果',
+      }),
+      true
+    );
+
+    const listRes = await (await fetch(`${app.baseUrl}/api/crm/customers`, { headers: { Cookie: adminCookie } })).json();
+    assert.equal(listRes.items.length, 2, 'Group skipped; both 12-field buyer and bridged WA lead exist');
+    const twelve = listRes.items.find((x) => x.primaryEmail === 'twelve@example.com');
+    assert.ok(twelve);
+    assert.equal(twelve.primaryPhone, '+17875558821');
+    assert.equal(twelve.postalCode, '00907', 'postalCode must be returned as standalone field');
+    assert.ok(twelve.addressLine.includes('99 Palm St'));
+    assert.equal(twelve.birthday, '1993-04-12');
+    assert.ok(twelve.mediaBuyerLabel.includes('芒果'));
+    assert.equal(twelve.firstVisitedAt, '2026-11-01T10:00:00.000Z');
+    assert.equal(twelve.followedProducts[0].title, 'BPC-157');
+    assert.equal(twelve.viewedProducts[0].viewCount, 5);
+    assert.equal(twelve.cartItems[0].qty, 2);
+    assert.equal(twelve.purchasedProducts[0].totalQty, 3);
+    assert.equal(twelve.lastContactBy, '光辉', 'Live OpenWA send updates lastContactBy in crm.db');
+    assert.equal(twelve.lastContactChannel, 'WhatsApp');
+
+    // Verify GET /api/crm/config exposes userBindings for admin store binding modal
+    const cfgRes = await (await fetch(`${app.baseUrl}/api/crm/config`, { headers: { Cookie: adminCookie } })).json();
+    assert.ok(Array.isArray(cfgRes.userBindings) && cfgRes.userBindings.some((u) => u.username === 'mango'));
+
+    // Verify single-CRM manual customer create (email-only, no WA required), PATCH profile (tier/status/tags/notes) & batch-tags
+    const createRes = await fetch(`${app.baseUrl}/api/crm/customers`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: adminCookie },
+      body: JSON.stringify({
+        name: 'Email Only Lead',
+        email: 'emaillead@example.com',
+        storeId: 's0010',
+        postalCode: '10001',
+        tier: 'A',
+        customerStatus: 'organic',
+        tags: ['新线索'],
+        notes: '无WA纯邮箱咨询',
+      }),
+    });
+    assert.equal(createRes.status, 200);
+    const created = await createRes.json();
+    assert.equal(created.customer.tier, 'A');
+    assert.equal(created.customer.customerStatus, 'organic');
+    assert.equal(created.customer.address.postalCode, '10001');
+
+    const patchRes = await fetch(`${app.baseUrl}/api/crm/customers/${created.customerId}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json', Cookie: adminCookie },
+      body: JSON.stringify({ tier: 'S', customerStatus: 'converted', tags: ['VIP', '已成交'], notes: '已升级VIP' }),
+    });
+    assert.equal(patchRes.status, 200);
+    const patched = await patchRes.json();
+    assert.equal(patched.customer.tier, 'S');
+    assert.equal(patched.customer.customerStatus, 'converted');
+    assert.deepEqual(patched.customer.tags, ['VIP', '已成交']);
+
+    const btAdd = await fetch(`${app.baseUrl}/api/crm/customers/batch-tags`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: adminCookie },
+      body: JSON.stringify({ customerIds: [created.customerId, twelve.id], action: 'add', tags: ['批量活动'] }),
+    });
+    assert.equal(btAdd.status, 200);
+    const afterAdd = (await (await fetch(`${app.baseUrl}/api/crm/customers?tier=S`, { headers: { Cookie: adminCookie } })).json()).items;
+    assert.equal(afterAdd.length, 1);
+    assert.ok(afterAdd[0].tags.includes('批量活动'));
+
+    const btClear = await fetch(`${app.baseUrl}/api/crm/customers/batch-tags`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: adminCookie },
+      body: JSON.stringify({ customerIds: [created.customerId], action: 'clear', tags: [] }),
+    });
+    assert.equal(btClear.status, 200);
+    const afterClear = (await (await fetch(`${app.baseUrl}/api/crm/customers/${created.customerId}`, { headers: { Cookie: adminCookie } })).json()).customer;
+    assert.deepEqual(afterClear.tags, []);
+
+    // Verify DELETE /api/crm/customers/:id removes customer cleanly (tech/unauthorized still blocked)
+    const delRes = await fetch(`${app.baseUrl}/api/crm/customers/${created.customerId}`, { method: 'DELETE', headers: { Cookie: adminCookie } });
+    assert.equal(delRes.status, 200);
+    const afterDel = await fetch(`${app.baseUrl}/api/crm/customers/${created.customerId}`, { headers: { Cookie: adminCookie } });
+    assert.equal(afterDel.status, 404);
+  } finally {
+    await app.close();
+    fs.rmSync(emptyDir, { recursive: true, force: true });
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

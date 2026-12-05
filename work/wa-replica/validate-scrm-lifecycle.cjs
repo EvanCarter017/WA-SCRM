@@ -38,9 +38,10 @@ assert.equal(req.modules.find(m => m.id === 'P-MATERIALS')?.decision, '保留');
 // 3. Verify app.js has zero external network dependencies and valid JS syntax
 const appJs = read(path.join(out, 'app.js'));
 // The page may call only its own server: the AI relay (/api/ai/*), the link to OpenWA (/api/wa/*), the shared
-// materials library (/api/site/materials*), storefront jump audit log (/api/site/store-jump), and its own static emoji catalog (/emoji-data.json).
+// materials library (/api/site/materials*), storefront jump audit log (/api/site/store-jump), unified CRM jump sync
+// (/api/crm/customers/resolve-jump), and its own static emoji catalog (/emoji-data.json).
 assert(!/\b(WebSocket|XMLHttpRequest)\s*\(/.test(appJs), 'app.js must not open sockets or use XMLHttpRequest');
-for (const call of appJs.match(/\bfetch\s*\([^)]{0,40}/g) || []) assert(/^fetch\('(\/api\/(ai|wa|site\/materials|site\/store-jump)|\/emoji-data\.json')/.test(call), `app.js may only call the AI relay, OpenWA link, materials API, store jump log or static emoji catalog of its own server, found: ${call}`);
+for (const call of appJs.match(/\bfetch\s*\([^)]{0,40}/g) || []) assert(/^fetch\('(\/api\/(ai|wa|site\/materials|site\/store-jump|crm\/customers\/resolve-jump)|\/emoji-data\.json')/.test(call), `app.js may only call the AI relay, OpenWA link, materials API, store jump log, CRM jump sync or static emoji catalog of its own server, found: ${call}`);
 const emojiDataSrc = read(path.join(__dirname, 'emoji-data.json'));
 assert.equal(read(path.join(out, 'emoji-data.json')), emojiDataSrc, 'emoji-data.json must be the built copy');
 const emojiCatalog = JSON.parse(emojiDataSrc);
@@ -547,7 +548,7 @@ for (const required of ["+aiGuardHTML(c)+'<span class=\"composer-tools-sep\" ari
   assert(appJs.includes(required), `app.js is missing ${required}`);
 }
 // In the rows of the list of conversations the dot of the number is drawn only when the number is not connected.
-assert(moduleSource.includes("const lcNumberDot = a => (a?.state === 'online' ? '' : `<span class=\"state-dot ${a?.state === 'pending' ? 'offline' : 'warning'}\"></span>`);") && moduleSource.includes('<span>${lcNumberDot(a)}${esc(ui.account === \'all\' ? a?.name : aiLanguageLabel(c))}</span>'), 'a connected number must not put a green dot into the rows of the list of conversations');
+assert(moduleSource.includes("const lcNumberDot = a => (a?.state === 'online' ? '' : `<span class=\"state-dot ${a?.state === 'pending' ? 'offline' : 'warning'}\"></span>`);") && moduleSource.includes('const acctDot = lcNumberDot(a);'), 'a connected number must not put a green dot into the rows of the list of conversations');
 // At the top of a conversation the state of the number is said only when the number is not connected.
 assert(openwaSource.includes("const state = a.state === 'online' ? '' : `<span class=\"state-text ${a.state==='reconnect'?'warn':''}\" role=\"status\">"), 'a connected number must not show "online" beside a conversation');
 // 22. The page uses the real WhatsApp connection through its own server; nothing simulates it any more.
@@ -728,6 +729,92 @@ assert(appJs.includes('priceQuoteButton()+aiRewriteButton()'), 'the 改写 chip 
 assert(serveSource.includes("res.setHeader('X-WA-Build', APP_BUILD)"), 'serve.cjs must expose X-WA-Build header on master/default');
 assert(bootSource.includes("observeBuild(response.headers?.get?.('X-WA-Build'))") && bootSource.includes("bar.id = 'wa-update-banner'"), 'fidelity-boot.js must detect X-WA-Build drift and show non-intrusive update banner');
 assert(fs.existsSync(path.join(__dirname, 'health-audit.cjs')) && fs.existsSync(path.join(__dirname, 'health-audit.test.cjs')), 'post-deploy health-audit script and unit tests must exist');
+// Phase 2 WA-SCRM V2 Omnichannel Hub (SCRM-001 ~ SCRM-006): unified crm.db, V1 cold-backup migration, soft-link
+// merge/unlink, cross-store touchpoint unlock + collision banner, 12-item fingerprints, OMS mirror + persisted
+// automated todo engine, native V2 overlay (zero iframe), RFC 6455 WebSocket, and strict /tech 403 isolation.
+const crmV2Source = read(path.join(__dirname, 'fidelity-crm-v2.js'));
+const crmApiSource = read(path.join(__dirname, 'crm-hub-api.cjs'));
+const crmWsSource = read(path.join(__dirname, 'crm-hub-ws.cjs'));
+const crmServiceSource = read(path.join(__dirname, 'crm-hub-service.cjs'));
+const crmSharedSource = read(path.join(__dirname, 'crm-hub-shared.cjs'));
+assert.equal(read(path.join(out, 'crm-v2.js')), crmV2Source, 'crm-v2.js must be the built copy of fidelity-crm-v2.js');
+new vm.Script(crmV2Source, { filename: 'crm-v2.js' });
+assert(indexHtml.includes('<script src="/boot.js"></script><script src="/crm-v2.js"></script>'), 'index.html must load crm-v2.js immediately after boot.js');
+assert(serveSource.includes("'crm-v2.js'") && serveSource.includes("crmHub.isHubRoute(pathname)") && serveSource.includes("server.on('upgrade'"), 'serve.cjs must serve crm-v2.js, route CRM V2 hub APIs, and upgrade /api/crm/ws');
+for (const required of ['location = /api/crm/ws {', 'proxy_set_header Upgrade $http_upgrade;', 'proxy_set_header Connection "upgrade";']) {
+  assert(deploy('gateway.conf').includes(required), `deploy/gateway.conf is missing WebSocket proxy rule: ${required}`);
+}
+assert(crmApiSource.includes("if (user.role === 'tech') throw Object.assign(new Error('forbidden'), { status: 403 });"), 'crm-hub-api.cjs must reject tech role with 403');
+assert(crmWsSource.includes("if (user.role === 'tech') {") && crmWsSource.includes("HTTP/1.1 403 Forbidden"), 'crm-hub-ws.cjs must reject tech role WebSocket upgrades with 403');
+assert(crmV2Source.includes("location.pathname === '/tech'") && crmV2Source.includes("location.pathname.startsWith('/tech/')") && !crmV2Source.includes('<iframe'), 'fidelity-crm-v2.js must stay disabled on /tech and never use an iframe');
+assert(crmSharedSource.includes("digits.length === 10 && /^[2-9]/.test(digits)") && crmServiceSource.includes("(order.orderRelationType || 'normal') !== 'reship'") && crmServiceSource.includes('crm_identity_links') && read(path.join(__dirname, 'crm-hub-migrate.cjs')).includes('legacy_manual_orders'), 'CRM V2 backend must include PR/US +1 phone normalization, zero-reship guard, soft-link table, and V1 legacy order archival');
+
+// Hard Gate (AGENTS.md Sec 2 & 3.3): Zero orphan /api/crm/* business APIs, mandatory main-entry wiring, and 12 atomic customer fields.
+const frontendBundles = [read(path.join(out, 'app.js')), read(path.join(out, 'master.js')), read(path.join(out, 'crm-v2.js'))].join('\n');
+const literalCrmRoutes = [...crmApiSource.matchAll(/pathname === '(\/api\/crm\/[a-z0-9/_-]+)'/gi)].map(m => m[1]);
+const regexCrmRoutes = [...crmApiSource.matchAll(/pathname\.match\(\/\^\\\/api\\\/crm\\\/([^\$]+)\$\/\)/g)].map(m =>
+  '/api/crm/' + m[1].replace(/\\\//g, '/').replace(/\(\[\^\/\]\+\)/g, ':param')
+);
+const allCrmRoutes = [...new Set([...literalCrmRoutes, ...regexCrmRoutes])];
+assert(allCrmRoutes.length >= 10, 'expected /api/crm/* route inventory from crm-hub-api.cjs');
+for (const route of allCrmRoutes) {
+  if (route.includes(':param')) {
+    const parts = route.split(':param');
+    const prefix = parts[0];
+    const suffix = parts[1] || '';
+    const pattern = new RegExp(
+      prefix.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '[^`\'"]{1,80}?' + suffix.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+    );
+    assert(pattern.test(frontendBundles), `ORPHAN API GATE: backend route ${route} has 0 callers in built frontend bundles`);
+  } else {
+    assert(frontendBundles.includes(route), `ORPHAN API GATE: backend route ${route} has 0 callers in built frontend bundles`);
+  }
+}
+
+// Main-entry wiring assertions (no dual-track V1/V2 split):
+// 1) Left sidebar Customer List (#customers) embeds unified crm.db table
+assert(crmV2Source.includes('data-crm2-main-customers') && crmV2Source.includes('mountMainCustomerList'), 'MAIN ENTRY GATE: left sidebar Customer List must natively embed crm.db table');
+// 2) Left sidebar Follow-up Centre (#followups) integrates crm.db automated todos
+assert(crmV2Source.includes('data-crm2-main-followups') && crmV2Source.includes('mountMainFollowups'), 'MAIN ENTRY GATE: left sidebar Follow-up Centre must natively display crm.db automated todos');
+// 3) Storefront one-click jump (#new-customer) syncs into crm.db via /api/crm/customers/resolve-jump
+assert(moduleSource.includes('/api/crm/customers/resolve-jump'), 'MAIN ENTRY GATE: vc-scrm-jump (#new-customer) in fidelity-lifecycle.js must call /api/crm/customers/resolve-jump');
+// 4) OpenWA send/hook & site-api PUT /api/data bridge live WA activity into crm.db when crm.db exists
+const openwaLinkSource = read(path.join(__dirname, 'openwa-link.cjs'));
+const siteApiSource = read(path.join(__dirname, 'site-api.cjs'));
+assert(fs.existsSync(path.join(__dirname, 'crm-hub-sync-bridge.cjs')), 'MAIN ENTRY GATE: crm-hub-sync-bridge.cjs must exist for live subsite->crm.db sync');
+assert(openwaLinkSource.includes('crm-hub-sync-bridge.cjs') && openwaLinkSource.includes('syncWaActivity('), 'MAIN ENTRY GATE: openwa-link.cjs must bridge live WA send/hook events to crm.db');
+assert(siteApiSource.includes('crm-hub-sync-bridge.cjs') && siteApiSource.includes('syncSiteCustomers('), 'MAIN ENTRY GATE: site-api.cjs PUT /api/data must bridge customer updates to crm.db');
+// 5) Supervisor #master global directory integrates unified crm.db view
+assert(crmV2Source.includes('data-crm2-master-directory') && crmV2Source.includes('mountMasterDirectory'), 'MAIN ENTRY GATE: supervisor #master directory must natively display unified crm.db view');
+// 6) All 12 user-specified atomic customer fields must be explicitly labeled in main table & detail view
+const requiredCustomerFields = [
+  '姓名',
+  '手机号',
+  '邮箱',
+  '地址',
+  '邮编',
+  '关注商品',
+  '购买商品',
+  '购物车商品',
+  '浏览商品',
+  '进站时间',
+  '客户生日',
+  '归属投手',
+];
+for (const fieldLabel of requiredCustomerFields) {
+  assert(crmV2Source.includes(fieldLabel), `FIELD CONTRACT GATE: missing required atomic customer field label "${fieldLabel}" in fidelity-crm-v2.js`);
+}
+// 7) Anti-dual-track UI gate: NEVER expose V1/V2 split tabs, internal DB filenames, or bypass modal labels to users
+for (const forbidden of ['V1 本地 WA', 'V1 历史', 'V1 子站', 'crm.db', 'site-*.db', 'data-crm2-cust-mode', 'data-crm2-master-mode', '全渠道订单中心', '全渠道客户与订单中心', '全渠道待办']) {
+  assert(!crmV2Source.includes(forbidden), `SINGLE-CRM GATE: forbidden dual-track / internal jargon "${forbidden}" found in fidelity-crm-v2.js`);
+}
+// 8) WhatsApp native UX assertions: 10-item context menu (incl. delete chat / remove customer), push-aside info pane & native header
+for (const reqMenu of ['data-archive-chat', 'data-mute-chat', 'data-unread-chat', 'data-star-chat', 'data-block-chat', 'data-clear-chat', 'data-remove-chat', 'lcRemoveCustomerFullDo']) {
+  assert(moduleSource.includes(reqMenu), `WA UX GATE: fidelity-lifecycle.js missing context menu action ${reqMenu}`);
+}
+for (const reqWa of ['wa-new-chat-circle', 'wa-search-pill', 'waInfoPaneHTML', 'wa-info-pane', 'wa-inchat-search']) {
+  assert(openwaSource.includes(reqWa), `WA UX GATE: fidelity-openwa.js missing native UI piece ${reqWa}`);
+}
 const summary = {
   version: req.version,
   status: 'passed',

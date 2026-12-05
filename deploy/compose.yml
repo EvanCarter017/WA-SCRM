@@ -57,6 +57,9 @@ services:
       - WA_SCRM_COOKIE_SECURE=${WA_SCRM_COOKIE_SECURE:-0}
       - WA_SCRM_OPENWA_IMAGE=${WA_SCRM_OPENWA_IMAGE:-wa-scrm-openwa:0.35.0-ctwa}
       - WA_SCRM_GITHUB_TOKEN=${WA_SCRM_GITHUB_TOKEN:-}
+      - WA_SCRM_OMS_URL=${WA_SCRM_OMS_URL:-}
+      - WA_SCRM_OMS_SECRET=${WA_SCRM_OMS_SECRET:-}
+      - WA_SCRM_STOREFRONT_SECRET=${WA_SCRM_STOREFRONT_SECRET:-}
       - TZ=${WA_SCRM_TZ:-Asia/Shanghai}
     volumes:
       - ${WA_SCRM_HOST_DATA_DIR:?}:/data

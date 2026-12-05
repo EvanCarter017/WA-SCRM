@@ -7,7 +7,7 @@ const aiRelay = require('./ai-relay.cjs');
 
 const workspace = path.resolve(__dirname, '../..');
 const root = path.join(workspace, 'outputs/wa-replica-prototype');
-const BUILD_FILES = ['index.html', 'boot.js', 'app.js', 'app.css', 'master.js', 'tech.js', 'router.js'];
+const BUILD_FILES = ['index.html', 'boot.js', 'app.js', 'app.css', 'master.js', 'tech.js', 'router.js', 'crm-v2.js'];
 function computeAppBuild() {
   const hash = crypto.createHash('sha256');
   let count = 0;
@@ -30,6 +30,9 @@ const site = process.env.WA_SCRM_DATA_DIR
   ? require('./site-api.cjs').create({ dir: process.env.WA_SCRM_DATA_DIR, siteId: process.env.WA_SCRM_SITE_ID || 'default', workspaces: require('./site-provisioner.cjs').clientFromEnv() })
   : null;
 const waLink = site ? require('./openwa-link.cjs').create({ dir: process.env.WA_SCRM_DATA_DIR, siteId: site.siteId, site }) : null;
+const crmHub = site && (site.siteId === 'master' || site.siteId === 'default')
+  ? require('./crm-hub-api.cjs').createCrmHubApi({ dir: process.env.WA_SCRM_DATA_DIR, site })
+  : null;
 // A sub-site's server also answers under the sub-site's name, for its data and its WhatsApp link:
 // /site/<id>/api/data and /site/<id>/api/wa/… are /api/data and /api/wa/… of the sub-site <id>. The supervisor
 // page reads several sub-sites side by side this way, and a gateway in front of several servers passes such a
@@ -51,7 +54,7 @@ const SEC_HEADERS = {
   'X-Frame-Options': 'SAMEORIGIN',
   'Referrer-Policy': 'same-origin',
 };
-const PAGE_CSP = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' data: blob:; font-src 'self' data:; connect-src 'self'; frame-ancestors 'self'";
+const PAGE_CSP = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' data: blob:; font-src 'self' data:; connect-src 'self' ws: wss:; frame-ancestors 'self'";
 const BLOCKED_STATIC = /^\/(.*\.md|design\.html|interaction-validation\.json)$/i;
 
 function sendJson(res, status, body) {
@@ -143,8 +146,13 @@ const server = http.createServer(async (req, res) => {
     } catch {
       return sendJson(res, 400, { error: 'invalid-request' });
     }
+    if (pathname === '/health' && req.method === 'GET') {
+      return sendJson(res, 200, { ok: true, service: 'wa-scrm', site: site ? site.siteId : 'preview', time: new Date().toISOString() });
+    }
     if (named && (pathname === named + '/api/data' || pathname.startsWith(named + '/api/wa/'))) pathname = pathname.slice(named.length);
-    if (isSiteRoute(pathname)) {
+    if (crmHub && crmHub.isHubRoute(pathname)) {
+      await crmHub.handle(req, res, pathname);
+    } else if (isSiteRoute(pathname)) {
       if (site) await site.handle(req, res, pathname);
       else if (pathname === '/api/site/status' || pathname === '/tech/api/site/status') sendJson(res, 200, { enabled: false });
       else sendJson(res, 503, { error: 'not-enabled' });
@@ -168,6 +176,14 @@ const server = http.createServer(async (req, res) => {
   }
 });
 
+server.on('upgrade', (req, socket) => {
+  if (crmHub) crmHub.handleUpgrade(req, socket);
+  else {
+    socket.write('HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n');
+    socket.destroy();
+  }
+});
+
 // The address the server listens on: this machine only, unless WA_SCRM_LISTEN names another one. In a container
 // that is 0.0.0.0, and the container's network decides who reaches it.
 server.listen(port, process.env.WA_SCRM_LISTEN || '127.0.0.1', () => {
@@ -178,6 +194,7 @@ let closed = false;
 function closeResources() {
   if (closed) return;
   closed = true;
+  try { crmHub?.close?.(); } catch {}
   try { waLink?.close?.(); } catch {}
   try { site?.close?.(); } catch {}
   try { aiRelay.close?.(); } catch {}

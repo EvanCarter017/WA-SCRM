@@ -1,0 +1,324 @@
+'use strict';
+
+const fs = require('node:fs');
+const path = require('node:path');
+const { DatabaseSync } = require('node:sqlite');
+const { PRESET_STORES, normalizeDomain } = require('./crm-hub-shared.cjs');
+
+function openCrmDb(dbPath) {
+  fs.mkdirSync(path.dirname(dbPath), { recursive: true });
+  const db = new DatabaseSync(dbPath);
+  db.exec(`
+    PRAGMA journal_mode = WAL;
+    PRAGMA busy_timeout = 5000;
+    PRAGMA foreign_keys = ON;
+    PRAGMA synchronous = NORMAL;
+
+    CREATE TABLE IF NOT EXISTS crm_stores (
+      store_id TEXT PRIMARY KEY,
+      store_domain TEXT NOT NULL UNIQUE,
+      media_buyer TEXT NOT NULL DEFAULT '',
+      media_buyer_label TEXT NOT NULL DEFAULT '',
+      assigned_site TEXT NOT NULL DEFAULT '',
+      admin_domain TEXT NOT NULL DEFAULT '',
+      api_base_url TEXT NOT NULL DEFAULT '',
+      webhook_secret TEXT NOT NULL DEFAULT '',
+      enabled INTEGER NOT NULL DEFAULT 1,
+      updated_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS crm_user_store_bindings (
+      username TEXT NOT NULL,
+      store_id TEXT NOT NULL,
+      created_at TEXT NOT NULL,
+      PRIMARY KEY (username, store_id)
+    );
+
+    CREATE TABLE IF NOT EXISTS crm_customers (
+      id TEXT PRIMARY KEY,
+      name TEXT NOT NULL DEFAULT '',
+      first_name TEXT,
+      last_name TEXT,
+      primary_phone TEXT,
+      primary_email TEXT,
+      birthday TEXT,
+      language TEXT,
+      address_json TEXT,
+      media_buyer TEXT NOT NULL DEFAULT '',
+      wa_status TEXT NOT NULL DEFAULT 'unknown' CHECK (wa_status IN ('registered', 'unregistered', 'unknown')),
+      tags_json TEXT NOT NULL DEFAULT '[]',
+      notes TEXT NOT NULL DEFAULT '',
+      tier TEXT NOT NULL DEFAULT '',
+      customer_status TEXT NOT NULL DEFAULT '',
+      legacy_site TEXT,
+      legacy_customer_id TEXT,
+      last_contact_by TEXT,
+      last_contact_channel TEXT,
+      last_contact_at TEXT,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_crm_customers_phone ON crm_customers(primary_phone);
+    CREATE INDEX IF NOT EXISTS idx_crm_customers_email ON crm_customers(primary_email);
+    CREATE INDEX IF NOT EXISTS idx_crm_customers_updated ON crm_customers(updated_at);
+
+    CREATE TABLE IF NOT EXISTS crm_customer_identities (
+      kind TEXT NOT NULL CHECK (kind IN ('phone', 'email', 'store_cid', 'wa_lid', 'legacy_cid')),
+      normalized_value TEXT NOT NULL,
+      customer_id TEXT NOT NULL REFERENCES crm_customers(id) ON DELETE CASCADE,
+      created_at TEXT NOT NULL,
+      PRIMARY KEY (kind, normalized_value)
+    );
+    CREATE INDEX IF NOT EXISTS idx_crm_identities_customer ON crm_customer_identities(customer_id);
+
+    -- PRD SCRM-002: Soft-link lossless manual merge & unlink (NEVER physically destroys original profiles)
+    CREATE TABLE IF NOT EXISTS crm_identity_links (
+      id TEXT PRIMARY KEY,
+      primary_customer_id TEXT NOT NULL REFERENCES crm_customers(id) ON DELETE CASCADE,
+      linked_customer_id TEXT NOT NULL REFERENCES crm_customers(id) ON DELETE CASCADE,
+      linked_by_user_id TEXT NOT NULL DEFAULT '',
+      linked_by_name TEXT NOT NULL DEFAULT '',
+      link_reason TEXT NOT NULL DEFAULT 'manual_merge',
+      created_at TEXT NOT NULL,
+      unlinked_at TEXT
+    );
+    CREATE UNIQUE INDEX IF NOT EXISTS uidx_crm_active_linked
+      ON crm_identity_links(linked_customer_id)
+      WHERE unlinked_at IS NULL;
+    CREATE INDEX IF NOT EXISTS idx_crm_links_primary ON crm_identity_links(primary_customer_id, unlinked_at);
+
+    CREATE TABLE IF NOT EXISTS crm_store_touchpoints (
+      customer_id TEXT NOT NULL REFERENCES crm_customers(id) ON DELETE CASCADE,
+      store_id TEXT NOT NULL,
+      store_domain TEXT NOT NULL,
+      media_buyer TEXT NOT NULL DEFAULT '',
+      store_customer_id TEXT,
+      first_seen_at TEXT NOT NULL,
+      last_seen_at TEXT NOT NULL,
+      PRIMARY KEY (customer_id, store_id)
+    );
+    CREATE INDEX IF NOT EXISTS idx_crm_touchpoints_store ON crm_store_touchpoints(store_id, last_seen_at);
+
+    CREATE TABLE IF NOT EXISTS crm_wa_touchpoints (
+      customer_id TEXT NOT NULL REFERENCES crm_customers(id) ON DELETE CASCADE,
+      site_id TEXT NOT NULL,
+      wa_chat_id TEXT,
+      legacy_customer_id TEXT,
+      last_message_at TEXT,
+      last_preview TEXT NOT NULL DEFAULT '',
+      last_side TEXT NOT NULL DEFAULT '',
+      PRIMARY KEY (customer_id, site_id)
+    );
+    CREATE INDEX IF NOT EXISTS idx_crm_wa_touchpoints_site ON crm_wa_touchpoints(site_id);
+
+    CREATE TABLE IF NOT EXISTS crm_customer_collaborators (
+      customer_id TEXT NOT NULL REFERENCES crm_customers(id) ON DELETE CASCADE,
+      username TEXT NOT NULL,
+      granted_by TEXT NOT NULL DEFAULT '',
+      created_at TEXT NOT NULL,
+      PRIMARY KEY (customer_id, username)
+    );
+
+    -- PRD SCRM-004: 12-item storefront behavioral fingerprints per customer x store
+    CREATE TABLE IF NOT EXISTS crm_customer_fingerprints (
+      customer_id TEXT NOT NULL REFERENCES crm_customers(id) ON DELETE CASCADE,
+      store_id TEXT NOT NULL,
+      store_domain TEXT NOT NULL,
+      store_customer_id TEXT,
+      media_buyer TEXT NOT NULL DEFAULT '',
+      attribution_json TEXT,
+      first_visited_at TEXT,
+      last_visited_at TEXT,
+      followed_products_json TEXT NOT NULL DEFAULT '[]',
+      viewed_products_json TEXT NOT NULL DEFAULT '[]',
+      cart_items_json TEXT NOT NULL DEFAULT '[]',
+      purchased_products_json TEXT NOT NULL DEFAULT '[]',
+      tags_json TEXT NOT NULL DEFAULT '[]',
+      updated_at TEXT NOT NULL,
+      synced_at TEXT NOT NULL,
+      PRIMARY KEY (customer_id, store_domain)
+    );
+
+    CREATE TABLE IF NOT EXISTS crm_revisit_throttle (
+      customer_id TEXT NOT NULL,
+      store_domain TEXT NOT NULL,
+      last_notified_at TEXT NOT NULL,
+      PRIMARY KEY (customer_id, store_domain)
+    );
+
+    -- PRD SCRM-005: OMS mirrored orders, parent/child relations, and 17TRACK multi-parcel trajectories
+    CREATE TABLE IF NOT EXISTS scrm_orders_mirror (
+      oms_order_id TEXT PRIMARY KEY,
+      customer_id TEXT NOT NULL REFERENCES crm_customers(id) ON DELETE CASCADE,
+      record_kind TEXT NOT NULL CHECK (record_kind IN ('order', 'abandoned')),
+      store_id TEXT NOT NULL,
+      store_domain TEXT NOT NULL,
+      external_order_id TEXT,
+      checkout_id TEXT,
+      checkout_url TEXT,
+      order_number TEXT NOT NULL DEFAULT '',
+      order_number_key TEXT NOT NULL DEFAULT '',
+      order_relation_type TEXT NOT NULL DEFAULT 'normal',
+      parent_order_number TEXT,
+      parent_order_id TEXT,
+      converted_order_id TEXT,
+      order_status TEXT NOT NULL,
+      fulfillment_status TEXT NOT NULL DEFAULT 'unfulfilled',
+      amount TEXT NOT NULL DEFAULT '0.00',
+      refunded_amount TEXT NOT NULL DEFAULT '0.00',
+      currency TEXT NOT NULL DEFAULT 'USD',
+      payment_method TEXT NOT NULL DEFAULT '',
+      media_buyer TEXT NOT NULL DEFAULT '',
+      placed_at TEXT,
+      paid_at TEXT,
+      shipped_at TEXT,
+      delivered_at TEXT,
+      items_json TEXT NOT NULL DEFAULT '[]',
+      shipments_json TEXT NOT NULL DEFAULT '[]',
+      related_child_orders_json TEXT NOT NULL DEFAULT '[]',
+      shipping_address_json TEXT,
+      note TEXT NOT NULL DEFAULT '',
+      is_historical_backfill INTEGER NOT NULL DEFAULT 0,
+      change_seq INTEGER NOT NULL DEFAULT 0,
+      updated_at TEXT NOT NULL,
+      synced_at TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_scrm_orders_customer ON scrm_orders_mirror(customer_id, placed_at);
+    CREATE INDEX IF NOT EXISTS idx_scrm_orders_store ON scrm_orders_mirror(store_id, order_status, fulfillment_status);
+    CREATE INDEX IF NOT EXISTS idx_scrm_orders_num_key ON scrm_orders_mirror(order_number_key);
+    CREATE INDEX IF NOT EXISTS idx_scrm_orders_checkout ON scrm_orders_mirror(store_domain, checkout_id);
+
+    -- PRD SCRM-001: Read-only archive of V1 manually-entered orders (never pushed to OMS, never triggers todos)
+    CREATE TABLE IF NOT EXISTS legacy_manual_orders (
+      id TEXT PRIMARY KEY,
+      customer_id TEXT NOT NULL REFERENCES crm_customers(id) ON DELETE CASCADE,
+      source_site TEXT NOT NULL,
+      legacy_customer_id TEXT NOT NULL,
+      order_number TEXT NOT NULL,
+      placed_at TEXT,
+      shipping_status TEXT NOT NULL DEFAULT 'pending',
+      raw_json TEXT NOT NULL DEFAULT '{}',
+      migrated_at TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_legacy_orders_customer ON legacy_manual_orders(customer_id);
+
+    -- PRD SCRM-006: Persistent automated todo engine (25m cooldown survives process restarts)
+    CREATE TABLE IF NOT EXISTS crm_todos (
+      id TEXT PRIMARY KEY,
+      customer_id TEXT NOT NULL REFERENCES crm_customers(id) ON DELETE CASCADE,
+      store_id TEXT NOT NULL,
+      assigned_site TEXT NOT NULL DEFAULT '',
+      kind TEXT NOT NULL CHECK (kind IN ('abandoned_checkout', 'logistics_exception', 'logistics_expired', 'email_reply', 'manual')),
+      status TEXT NOT NULL CHECK (status IN ('pending_cooldown', 'active', 'auto_resolved_by_payment', 'resolved', 'dismissed')),
+      priority TEXT NOT NULL DEFAULT 'normal' CHECK (priority IN ('normal', 'high', 'urgent')),
+      badge TEXT NOT NULL DEFAULT '',
+      ref_order_id TEXT,
+      ref_checkout_id TEXT,
+      ref_tracking_number TEXT,
+      due_at TEXT,
+      activated_at TEXT,
+      resolved_at TEXT,
+      resolved_reason TEXT,
+      title TEXT NOT NULL DEFAULT '',
+      detail_json TEXT NOT NULL DEFAULT '{}',
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_crm_todos_due ON crm_todos(status, due_at);
+    CREATE INDEX IF NOT EXISTS idx_crm_todos_customer ON crm_todos(customer_id, status);
+    CREATE INDEX IF NOT EXISTS idx_crm_todos_site ON crm_todos(assigned_site, status, priority);
+
+    CREATE TABLE IF NOT EXISTS crm_timeline_events (
+      id TEXT PRIMARY KEY,
+      customer_id TEXT NOT NULL REFERENCES crm_customers(id) ON DELETE CASCADE,
+      store_id TEXT NOT NULL DEFAULT '',
+      category TEXT NOT NULL,
+      title TEXT NOT NULL DEFAULT '',
+      detail TEXT NOT NULL DEFAULT '',
+      actor TEXT NOT NULL DEFAULT '',
+      meta_json TEXT NOT NULL DEFAULT '{}',
+      occurred_at TEXT NOT NULL,
+      created_at TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_crm_timeline_customer ON crm_timeline_events(customer_id, occurred_at);
+
+    CREATE TABLE IF NOT EXISTS crm_processed_events (
+      event_id TEXT PRIMARY KEY,
+      source TEXT NOT NULL,
+      event_type TEXT NOT NULL,
+      received_at TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_crm_processed_received ON crm_processed_events(received_at);
+
+    CREATE TABLE IF NOT EXISTS crm_sync_state (
+      key TEXT PRIMARY KEY,
+      value TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+  `);
+
+  // Idempotent column migrations for existing crm.db files
+  const custCols = new Set(db.prepare(`PRAGMA table_info(crm_customers)`).all().map((c) => c.name));
+  if (!custCols.has('tier')) db.exec(`ALTER TABLE crm_customers ADD COLUMN tier TEXT NOT NULL DEFAULT '';`);
+  if (!custCols.has('customer_status')) db.exec(`ALTER TABLE crm_customers ADD COLUMN customer_status TEXT NOT NULL DEFAULT '';`);
+
+  seedPresetStores(db);
+  return db;
+}
+
+function seedPresetStores(db) {
+  const now = new Date().toISOString();
+  const stmt = db.prepare(`
+    INSERT OR IGNORE INTO crm_stores(
+      store_id, store_domain, media_buyer, media_buyer_label, assigned_site,
+      admin_domain, api_base_url, webhook_secret, enabled, updated_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, '', 1, ?)
+  `);
+  for (const s of PRESET_STORES) {
+    stmt.run(
+      s.storeId,
+      normalizeDomain(s.storeDomain),
+      s.mediaBuyer,
+      s.mediaBuyerLabel,
+      s.assignedSite,
+      s.adminDomain,
+      s.apiBaseUrl,
+      now
+    );
+  }
+}
+
+function withTransaction(db, fn) {
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    const res = fn();
+    db.exec('COMMIT');
+    return res;
+  } catch (err) {
+    try { db.exec('ROLLBACK'); } catch {}
+    throw err;
+  }
+}
+
+function runCrmHotBackup(db, backupDir, keepDays = 7) {
+  fs.mkdirSync(backupDir, { recursive: true });
+  const stamp = new Date().toISOString().replace(/[:.]/g, '-');
+  const target = path.join(backupDir, `crm-backup-${stamp}.db`);
+  db.exec(`VACUUM INTO '${target.replace(/'/g, "''")}'`);
+  const files = fs
+    .readdirSync(backupDir)
+    .filter((f) => f.startsWith('crm-backup-') && f.endsWith('.db'))
+    .sort()
+    .reverse();
+  for (const stale of files.slice(Math.max(1, keepDays))) {
+    try { fs.unlinkSync(path.join(backupDir, stale)); } catch {}
+  }
+  return target;
+}
+
+module.exports = {
+  openCrmDb,
+  seedPresetStores,
+  withTransaction,
+  runCrmHotBackup,
+};

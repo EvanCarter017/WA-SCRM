@@ -41,6 +41,7 @@ const path = require('node:path');
 const crypto = require('node:crypto');
 const { DatabaseSync } = require('node:sqlite');
 const { parseEnv, transcribeAudio } = require('./ai-relay.cjs');
+const { syncWaActivity } = require('./crm-hub-sync-bridge.cjs');
 
 const MAX_BODY = 16 * 1024;
 const MAX_HOOK_BODY = 4 * 1024 * 1024;
@@ -849,7 +850,7 @@ function create({ dir, siteId, site, now = () => Date.now(), sync = { every: SYN
     // requestId names one press of the send button. Repeating a request never sends twice: an answer that was
     // already "sent" is given again, and OpenWA gets the same idempotency key until it has answered.
     'POST /api/wa/send': async req => {
-      employee(req);
+      const actor = employee(req);
       const config = settings();
       const { account, to, text, requestId, quotedMessageId } = await readJson(req);
       const quoteId = quotedMessageId === undefined || quotedMessageId === null || quotedMessageId === '' ? '' : quotedMessageId;
@@ -869,6 +870,15 @@ function create({ dir, siteId, site, now = () => Date.now(), sync = { every: SYN
       if ((answer.status === 201 || answer.status === 200) && answer.body?.messageId) {
         const outcome = { messageId: String(answer.body.messageId), timestamp: Number(answer.body.timestamp) > 0 ? Number(answer.body.timestamp) * 1000 : now() };
         store.finishRequest(requestId, outcome);
+        syncWaActivity({
+          dir,
+          siteId,
+          chatId: to,
+          side: 'out',
+          preview: text,
+          actorName: actor?.name || actor?.username || siteId,
+          occurredAt: new Date(outcome.timestamp).toISOString(),
+        });
         console.log(`wa send ok account=${row.id} chars=${text.length}${quoteId ? ' reply=1' : ''}`);
         return outcome;
       }
@@ -884,7 +894,7 @@ function create({ dir, siteId, site, now = () => Date.now(), sync = { every: SYN
     // for a text, requestId names one press of the send button and repeating a request never sends twice. What
     // was sent is kept beside the media that came in, so the page can show it at once.
     'POST /api/wa/send-file': async req => {
-      employee(req);
+      const actor = employee(req);
       const config = settings();
       if (mediaType(req.headers['content-type']) !== 'application/octet-stream') {
         req.resume();
@@ -916,6 +926,15 @@ function create({ dir, siteId, site, now = () => Date.now(), sync = { every: SYN
         const outcome = { messageId: String(answer.body.messageId), timestamp: Number(answer.body.timestamp) > 0 ? Number(answer.body.timestamp) * 1000 : now(), type, ...(name ? { file: name } : {}) };
         mediaKeep(mediaKey(row.id, to, outcome.messageId), { mime, name, bytes });
         store.finishRequest(requestId, outcome);
+        syncWaActivity({
+          dir,
+          siteId,
+          chatId: to,
+          side: 'out',
+          preview: caption || `[文件] ${name || type}`,
+          actorName: actor?.name || actor?.username || siteId,
+          occurredAt: new Date(outcome.timestamp).toISOString(),
+        });
         console.log(`wa send ok account=${row.id} file=${type} bytes=${bytes.length}`);
         return outcome;
       }
@@ -1376,6 +1395,18 @@ function create({ dir, siteId, site, now = () => Date.now(), sync = { every: SYN
           store.markMessage(row.id, data.id);
           const msgChat = String(data.chatId || (data.fromMe ? data.to : data.from) || '');
           if (sync.every > 0 && isGroupChatId(msgChat) && !store.chat(row.id, msgChat)) syncSoon(row.id);
+          if (msgChat && !isGroupChatId(msgChat)) {
+            syncWaActivity({
+              dir,
+              siteId,
+              chatId: msgChat,
+              name: data.fromMe ? '' : String(data.pushName || data.notifyName || data.senderName || ''),
+              side: data.fromMe ? 'out' : 'in',
+              preview: String(data.body || data.text || data.caption || (data.media ? `[${data.media.mimetype || 'media'}]` : '')),
+              actorName: siteId,
+              occurredAt: at,
+            });
+          }
         }
         if (delivery.event === 'session.authenticated' || delivery.event === 'session.disconnected' || (delivery.event === 'session.status' && ['ready', 'disconnected', 'failed', 'stopped'].includes(data.status))) clearScanTimer(row.id);
         if (delivery.event === 'session.authenticated' || (delivery.event === 'session.status' && data.status === 'ready')) syncSoon(row.id);

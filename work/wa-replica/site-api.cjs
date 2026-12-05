@@ -42,6 +42,7 @@ const { RESERVED } = require('./site-provisioner.cjs');
 const { lcTaskStartMs, lcTaskIsOverdue, lcTaskIsToday, lcLocalDateStr, lcAwaitingTaskSuppressed } = require('./task-dates.cjs');
 const { checkOpenwaUpstream, readManifest: readOpenwaManifest } = require('./check-openwa-upstream.cjs');
 const aiRelay = require('./ai-relay.cjs');
+const { syncSiteCustomers } = require('./crm-hub-sync-bridge.cjs');
 
 const COOKIE = 'scrm_sid';
 const TECH_COOKIE = 'scrm_tech_sid';
@@ -1689,6 +1690,9 @@ function create({ dir, siteId = 'default', now, workspaces = null }) {
       if (!mayWrite(user)) throw problem('read-only');
       const body = await readJson(req);
       const saved = data.write({ baseVersion: body.baseVersion, set: body.set, remove: body.remove, by: user.username, saveId: body.saveId });
+      if (Array.isArray(body?.set?.customers) && body.set.customers.length > 0) {
+        syncSiteCustomers({ dir, siteId, customers: body.set.customers, actorName: user.name || user.username });
+      }
       return { body: saved };
     },
     // Nothing of it is written to the log: what was removed is not to be told anywhere.
