@@ -1153,3 +1153,108 @@ test('9. Live subsite WAL sync bridge (OpenWA + PUT /api/data) & 12-field listCu
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('10. Option A HQ/Storefront direct connect: /api/hq-sync/events, v2 flagship, chat_sale, deterministic orderId & direct /api/hub/events abandoned checkout', async () => {
+  const dir = makeTempDir('wa-crm-opta-');
+  const app = await startTestScrmServer(dir, {
+    storefrontSecret: 'sf-opta-sec',
+    hqSecret: 'hq-opta-sec',
+    abandonedCooldownMs: 30,
+  });
+  try {
+    const adminCookie = await app.login('admin');
+    const postSigned = async (route, secret, eventId, body) => {
+      const raw = JSON.stringify(body);
+      const res = await fetch(`${app.baseUrl}${route}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', ...signPostHeaders(secret, raw, eventId) },
+        body: raw,
+      });
+      assert.equal(res.status, 200, `${route} failed: ${res.status}`);
+      return res.json();
+    };
+    const nowIso = new Date().toISOString();
+    // Storefront pushes checkout.abandoned directly to /api/hub/events without surrogate order.id
+    const ab = await postSigned('/api/hub/events', 'sf-opta-sec', 'evt_opta_ab1', {
+      eventType: 'checkout.abandoned',
+      storeId: 's0001',
+      storeDomain: 'vialcovepeptides.com',
+      order: {
+        checkoutId: 'chk_s0001_99',
+        orderNumber: '#CHK-99',
+        totalAmount: '185.00',
+        checkoutUrl: 'https://www.vialcovepeptides.com/checkout/?rec=99',
+        updatedAt: nowIso,
+        customerIdentity: { email: 'v2buyer@example.com', phone: '(787) 555-0246', name: 'V2 Direct Buyer' },
+      },
+    });
+    assert.equal(ab.ok, true);
+    assert.equal(ab.omsOrderId, 's0001:chk_s0001_99');
+
+    // HQ Supply Hub pushes $0 reship to /api/hq-sync/events -> MUST NOT clear abandoned todo
+    await postSigned('/api/hq-sync/events', 'hq-opta-sec', 'evt_opta_reship1', {
+      eventType: 'hq.order.upserted',
+      storeId: 's0001',
+      storeDomain: 'vialcovepeptides.com',
+      order: {
+        orderNumber: 'PR20261205501-BF1',
+        orderRelationType: 'reship',
+        parentOrderNumber: 'PR20261205501',
+        orderStatus: 'paid',
+        fulfillmentStatus: 'label_created',
+        totalAmount: '0.00',
+        updatedAt: new Date(Date.now() + 10).toISOString(),
+        customerIdentity: { email: 'v2buyer@example.com' },
+      },
+    });
+    await new Promise(r => setTimeout(r, 60));
+    assert.equal(app.crmHub.service.processDueCooldownTodos().activatedCount, 1);
+
+    // HQ pushes v2.vialcovepeptides.com Astro flagship order & chat_sale offline order
+    const v2Ord = await postSigned('/api/hq-sync/events', 'hq-opta-sec', 'evt_opta_v2_1', {
+      eventType: 'hq.order.upserted',
+      storeId: 'v2',
+      storeDomain: 'v2.vialcovepeptides.com',
+      order: {
+        externalOrderId: 'vc2_8801',
+        orderNumber: 'VC2-8801',
+        orderRelationType: 'normal',
+        orderStatus: 'paid',
+        fulfillmentStatus: 'in_transit',
+        totalAmount: '310.00',
+        updatedAt: new Date(Date.now() + 20).toISOString(),
+        customerIdentity: { email: 'v2buyer@example.com' },
+        shipments: [
+          { trackingNumber: '77112233A', carrier: 'FedEx', status: 'in_transit' },
+          { trackingNumber: '77112233B', carrier: 'USPS', status: 'label_created' },
+        ],
+      },
+    });
+    assert.equal(v2Ord.omsOrderId, 'v2:vc2_8801');
+
+    // HQ Supply Hub chat_sale paid order on s0001 resolves abandoned checkout todo
+    await postSigned('/api/hq-sync/events', 'hq-opta-sec', 'evt_opta_cs1', {
+      eventType: 'hq.order.upserted',
+      storeId: 's0001',
+      storeDomain: 'vialcovepeptides.com',
+      order: {
+        externalOrderId: 'reship_tbl_42',
+        orderNumber: 'PR20261205596',
+        orderRelationType: 'chat_sale',
+        orderStatus: 'paid',
+        fulfillmentStatus: 'unfulfilled',
+        totalAmount: '185.00',
+        updatedAt: new Date(Date.now() + 30).toISOString(),
+        customerIdentity: { email: 'v2buyer@example.com' },
+      },
+    });
+    const detail = (await (await fetch(`${app.baseUrl}/api/crm/customers/${ab.customerId}`, { headers: { Cookie: adminCookie } })).json()).customer;
+    assert.ok(detail.orders.some(o => o.storeId === 'v2' && o.shipments.length === 2));
+    assert.ok(detail.orders.some(o => o.orderRelationType === 'chat_sale' && o.amount === '185.00'));
+    const todos = (await (await fetch(`${app.baseUrl}/api/crm/todos?status=active`, { headers: { Cookie: adminCookie } })).json()).items;
+    assert.equal(todos.length, 0, 'Paid chat_sale order should resolve s0001 abandoned todo');
+  } finally {
+    await app.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

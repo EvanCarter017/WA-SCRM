@@ -1128,7 +1128,8 @@
     }
     if (st === 'read' || st === 'played') {
       const tip = st === 'played' ? '已播放' : '已读';
-      return `<span class="wa-preview-tick is-read" title="${tip}" aria-label="${tip}">${icon('CheckCheck')}</span>`;
+      const label = st === 'played' ? '已播' : '已读';
+      return `<span class="wa-preview-tick is-read" title="${tip}" aria-label="${tip}">${icon('CheckCheck')}<small>${label}</small></span>`;
     }
     if (st === 'delivered') {
       return `<span class="wa-preview-tick is-delivered" title="已送达" aria-label="已送达">${icon('CheckCheck')}</span>`;
@@ -1215,11 +1216,9 @@
       list = lcFilteredConversations().filter(c => !c.archived && !openwaIsGroup(c) && (prev === 'reply' ? lcAwaitingReply(c) : lcNeedsFollowupNow(c)));
       ui.conversationFilter = prev;
     } else {
-      list = lcFilteredConversations().filter(c => !c.archived);
-      if (ui.conversationFilter !== 'all' && ui.conversationFilter !== 'unread') {
-        list = list.filter(c => !openwaIsGroup(c));
-      }
+      list = lcFilteredConversations().filter(c => !c.archived && !openwaIsGroup(c));
     }
+    if (ui.conversationFilter !== 'groups') list = list.filter(c => !openwaIsGroup(c));
     return [...list.filter(c => c.pinned), ...list.filter(c => !c.pinned)];
   };
   let lcChatMenuOpenedAt = 0;
@@ -1412,16 +1411,26 @@
       fidConfirm('删除群聊会话', `确定从当前工作区移除群聊「${c.name}」吗？（不会退出或删除手机端群聊，有新消息时会重新出现。）`, '确认删除', 'lcDeleteChatOnlyDo', c.id);
       return;
     }
+    const hasCrmV2 = Boolean(window.WA_CRM_V2);
+    const keepOpt = hasCrmV2
+      ? `<button type="button" class="wa-remove-opt" data-action="lcDeleteChatOnlyDo" data-id="${esc(c.id)}">
+          <strong>${icon('MessageSquare')}仅删除会话</strong>
+          <small>从左侧会话列表移除该对话及本地消息缓存，<b>保留</b>「客户列表」中的客户档案、12 项字段与订单历史。</small>
+        </button>`
+      : `<button type="button" class="wa-remove-opt" data-action="lcClearChatDo" data-id="${esc(c.id)}">
+          <strong>${icon('Eraser')}仅清空聊天记录</strong>
+          <small>清空当前工作区内的本地聊天记录，<b>保留</b>客户档案、标签、备注与待跟进记录。</small>
+        </button>`;
+    const fullDesc = hasCrmV2
+      ? '同时删除该会话、本地待办，并从<b>「客户列表」主档</b>中移除该客户（不可撤销）。'
+      : '从当前工作区删除该会话、本地消息缓存、待办及客户记录（不可撤销；对方再来信时会重建）。';
     modal(`删除会话 / 移除客户 · ${esc(c.name)}`, `<div class="modal-body wa-remove-dialog">
       <p class="fid-field-help" style="margin:0 0 12px">请选择处理方式（均不会删除手机端 WhatsApp 历史消息）：</p>
       <div class="wa-remove-options">
-        <button type="button" class="wa-remove-opt" data-action="lcDeleteChatOnlyDo" data-id="${esc(c.id)}">
-          <strong>${icon('MessageSquare')}仅删除会话</strong>
-          <small>从左侧会话列表移除该对话及本地消息缓存，<b>保留</b>「客户列表」中的客户档案、12 项字段与订单历史。</small>
-        </button>
+        ${keepOpt}
         <button type="button" class="wa-remove-opt is-danger" data-action="lcRemoveCustomerFullDo" data-id="${esc(c.id)}">
           <strong>${icon('Trash2')}彻底移除客户</strong>
-          <small>同时删除该会话、本地待办，并从<b>「客户列表」主档</b>中移除该客户（不可撤销）。</small>
+          <small>${fullDesc}</small>
         </button>
       </div>
     </div><div class="modal-foot"><button type="button" class="fid-btn" data-action="close">取消</button></div>`);

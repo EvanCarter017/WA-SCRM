@@ -507,6 +507,10 @@ function createCrmHubService(db, opts = {}) {
    * PRD SCRM-004: Storefront -> SCRM 12-item customer fingerprint ingestion (with anonymous 422 reject & 5m dedup).
    */
   function ingestStorefrontEvent({ eventId, eventType, envelope, nowIso = new Date().toISOString() }) {
+    // Option A direct storefront push: abandoned checkouts & order/tracking events reuse ingestOmsEvent directly
+    if (['checkout.abandoned', 'order.created', 'order.updated', 'order.lifecycle', 'tracking.updated'].includes(eventType)) {
+      return ingestOmsEvent({ eventId, eventType, envelope, nowIso });
+    }
     if (!['customer.identified', 'customer.revisited'].includes(eventType)) {
       throw Object.assign(new Error(`Unsupported Phase-2 storefront eventType "${eventType}"`), { status: 400, code: 'UNSUPPORTED_EVENT' });
     }
@@ -666,11 +670,26 @@ function createCrmHubService(db, opts = {}) {
    * PRD SCRM-005 & SCRM-006: Ingest standardized OrderPayload from OMS (Webhook OR Cursor Pull),
    * mirror order, and execute Automated Todo Engine.
    */
-  function ingestOmsEvent({ eventId = null, eventType = 'oms.order.upserted', envelope, nowIso = new Date().toISOString() }) {
-    const order = envelope && envelope.order ? envelope.order : envelope;
-    if (!order || typeof order !== 'object' || !order.id) {
-      throw Object.assign(new Error('Invalid OMS OrderPayload (missing order.id)'), { status: 422 });
+  function ingestOmsEvent({ eventId = null, eventType = 'hq.order.upserted', envelope, nowIso = new Date().toISOString() }) {
+    const rawOrder = envelope && envelope.order ? envelope.order : envelope;
+    if (!rawOrder || typeof rawOrder !== 'object') {
+      throw Object.assign(new Error('Invalid OrderPayload'), { status: 422 });
     }
+    const storeKeyForId = String(rawOrder.storeId || envelope?.storeId || normalizeDomain(rawOrder.storeDomain || envelope?.storeDomain || '') || 'hq').trim();
+    const fallbackKey = String(rawOrder.externalOrderId || rawOrder.checkoutId || rawOrder.orderNumber || '').trim();
+    const derivedId = String(rawOrder.id || (fallbackKey ? `${storeKeyForId}:${fallbackKey}` : '')).trim();
+    if (!derivedId) {
+      throw Object.assign(new Error('Invalid OrderPayload (missing order.id / externalOrderId / checkoutId / orderNumber)'), { status: 422 });
+    }
+    const rawStatus = String(rawOrder.orderStatus || '').trim().toLowerCase();
+    const normOrderStatus = (rawStatus === 'trash' || rawStatus === 'deleted') ? 'cancelled' : (rawOrder.orderStatus || (eventType === 'checkout.abandoned' ? 'abandoned' : 'pending_payment'));
+    const order = {
+      ...rawOrder,
+      id: derivedId,
+      orderStatus: normOrderStatus,
+      recordKind: rawOrder.recordKind || (eventType === 'checkout.abandoned' || normOrderStatus === 'abandoned' ? 'abandoned' : 'order'),
+      amount: rawOrder.amount ?? rawOrder.totalAmount ?? '0.00',
+    };
 
     const store = resolveStore(order.storeId || envelope?.storeId, order.storeDomain || envelope?.storeDomain);
     const custIdInfo = order.customerIdentity || {};

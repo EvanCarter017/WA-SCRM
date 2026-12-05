@@ -235,11 +235,22 @@
   // A customer of a linked number shows the profile picture WhatsApp gives for the chat, laid over the initials
   // wherever an avatar is drawn. Where there is none — or the customer hides it from this number — the server
   // answers without a picture, and the initials stay.
+  function openwaSenderChatId(m) {
+    const author = String(m?.author || '').trim();
+    if (/^[0-9]{5,20}@(?:c\.us|lid)$/i.test(author)) return author.toLowerCase();
+    const bare = author.split('@')[0].split(':')[0];
+    if (/^[0-9]{5,20}$/.test(bare)) return `${bare}@${/@lid$/i.test(author) ? 'lid' : 'c.us'}`;
+    const phoneDigits = String(m?.senderPhone || '').replace(/\D/g, '');
+    if (phoneDigits.length >= 7 && phoneDigits.length <= 20) return `${phoneDigits}@c.us`;
+    return '';
+  }
   function openwaAvatar(c) {
+    const grpGlyph = openwaIsGroup(c) ? `<span class="wa-group-avatar-glyph" aria-hidden="true">${icon('UsersRound')}</span>` : '';
     const digits = fidPhoneDigits(c.phone || '');
-    if (!c.account || !account(c.account)?.linked || (!c.waChat && digits.length < 7)) return '';
-    if (account(c.account)?.state !== 'online') return '';
-    return `<img class="openwa-avatar" src="/api/wa/avatar?account=${encodeURIComponent(c.account)}&amp;chat=${encodeURIComponent(c.waChat || digits + '@c.us')}" alt="" loading="lazy">`;
+    if (!c.account || !account(c.account)?.linked || (!c.waChat && digits.length < 7)) return grpGlyph;
+    const chatParam = encodeURIComponent(c.waChat || digits + '@c.us');
+    const cachedOnly = account(c.account)?.state !== 'online' ? '&amp;cached=1' : '';
+    return grpGlyph + `<img class="openwa-avatar" src="/api/wa/avatar?account=${encodeURIComponent(c.account)}&amp;chat=${chatParam}${cachedOnly}" alt="" loading="lazy">`;
   }
   function openwaSelfAvatar(c, classes = 'small') {
     const owner = c?.account ? c : customer(c?.customerId);
@@ -260,7 +271,13 @@
       const sender = openwaSenderLabel(m);
       if (sender) {
         const tones = ['jade', 'blue', 'purple', 'peach', 'gold', 'slate'];
-        return avatar({ name: sender, color: tones[openwaSenderToneIndex(m)] || 'jade' }, 'msg-avatar');
+        const memberChat = openwaSenderChatId(m);
+        const acctId = c?.account || '';
+        return avatar({
+          name: sender,
+          color: tones[openwaSenderToneIndex(m)] || 'jade',
+          ...(acctId && memberChat ? { account: acctId, waChat: memberChat } : {}),
+        }, 'msg-avatar');
       }
     }
     const peer = c?.account ? c : (customer(c?.customerId) || { name: c?.customerName || '客', phone: c?.customerPhone || '', account: c?.accountId || '', waChat: c?.waChat || '', color: 'blue' });
@@ -1127,7 +1144,7 @@
             : sh ? `${o.orderNumber} (${sh.carrier || 'Carrier'} ${sh.trackingNumber}): ${sh.lastEventText || stMap[sh.status] || sh.status}` : '';
           return `<div class="wa-info-order-card${isAb ? ' is-abandoned' : ''}">
             <div class="wa-info-order-top"><strong>${esc(o.orderNumber || o.checkoutId)}</strong><span>$${esc(o.amount)}</span></div>
-            <div class="wa-info-quiet">${esc(o.storeDomain)} · ${esc(isAb ? '未付弃单' : (stMap[o.fulfillmentStatus] || o.fulfillmentStatus || '处理中'))}${o.orderRelationType === 'reship' ? ' · 售后补发' : ''}</div>
+            <div class="wa-info-quiet">${esc(o.storeDomain)} · ${esc(isAb ? '未付弃单' : (stMap[o.fulfillmentStatus] || o.fulfillmentStatus || '处理中'))}${o.orderRelationType === 'reship' ? ' · 售后补发' : (o.orderRelationType === 'chat_sale' ? ' · 私域成交' : '')}</div>
             ${sh ? `<div class="wa-info-quiet">${esc(sh.carrier || '')} ${esc(sh.trackingNumber)}</div>` : ''}
             ${fillTxt ? `<button type="button" class="wa-info-fill-btn" data-wa-fill-text="${esc(fillTxt)}">${isAb ? '填入恢复链接' : '填入物流状态'}</button>` : ''}
           </div>`;
@@ -1154,7 +1171,7 @@
       return;
     }
     const tab = fid.waInfoTab || 'info';
-    if (tab !== 'crm' && tab !== 'orders') return;
+    if (!window.WA_CRM_V2 || (tab !== 'crm' && tab !== 'orders')) return;
     const box = document.getElementById('wa-info-crm-slot');
     if (!box) return;
     const key = `${c.id}|${c.phone || ''}|${c.email || ''}`;
@@ -1173,7 +1190,8 @@
   function waInfoPaneHTML(c) {
     if (!c || !fid.waInfoOpen) return '';
     const isGroup = openwaIsGroup(c);
-    const tab = isGroup ? 'info' : (['info', 'crm', 'orders'].includes(fid.waInfoTab) ? fid.waInfoTab : 'info');
+    const hasCrmV2 = Boolean(window.WA_CRM_V2);
+    const tab = (isGroup || !hasCrmV2) ? 'info' : (['info', 'crm', 'orders'].includes(fid.waInfoTab) ? fid.waInfoTab : 'info');
     const starCount = (data.messages[c.id] || []).filter(m => m.starred && !m.revoked).length;
     const bundle = waExtractChatMedia(c);
     const mediaExpanded = Boolean(fid.waInfoMediaOpen);
@@ -1185,7 +1203,7 @@
     const cTags = (c.tags || []).filter(id => allowedTagIds.has(id)).map(id => tag(id)).filter(Boolean);
     const cGroups = typeof customerGroups === 'function' ? customerGroups(c) : [];
 
-    const tabsHtml = isGroup ? '' : `<div class="wa-info-tabs" role="tablist">
+    const tabsHtml = (isGroup || !hasCrmV2) ? '' : `<div class="wa-info-tabs" role="tablist">
       <button type="button" class="wa-info-tab${tab === 'info' ? ' active' : ''}" data-action="waInfoTab" data-id="info">信息</button>
       <button type="button" class="wa-info-tab${tab === 'crm' ? ' active' : ''}" data-action="waInfoTab" data-id="crm">客户档案</button>
       <button type="button" class="wa-info-tab${tab === 'orders' ? ' active' : ''}" data-action="waInfoTab" data-id="orders">订单物流</button>
@@ -1328,7 +1346,7 @@
     if (!hasChat && fid.waSelectMode) { fid.waSelectMode = false; fid.waChecked.clear(); }
     const replyCount = scopedDirect.filter(lcAwaitingReply).length;
     const followCount = scopedDirect.filter(lcNeedsFollowupNow).length;
-    const unreadChats = activeChats.filter(ch => ch.unread > 0).length;
+    const unreadChats = scopedDirect.filter(ch => ch.unread > 0).length;
     const groupChatCount = scopedGroups.length;
     const groupUnreadChats = scopedGroups.filter(ch => ch.unread > 0).length;
     const starCount = scopedDirect.filter(ch => ch.star).length;
@@ -2292,8 +2310,14 @@
         const copyBtn = m.phoneStr
           ? `<button type="button" class="icon-button wa-grp-copy" data-wa-copy-phone="${esc(m.phoneStr)}" title="复制号码 ${esc(m.phoneStr)}" aria-label="复制号码 ${esc(m.phoneStr)}">${icon('Copy')}</button>`
           : '';
+        const memberChat = openwaSenderChatId({ author: m.id, senderPhone: m.num });
+        const memberAvatar = avatar({
+          name: m.displayName,
+          color: tones[h % tones.length],
+          ...(c?.account && memberChat ? { account: c.account, waChat: memberChat } : {}),
+        }, 'small');
         return `<li class="wa-grp-member-row">
-          <span class="avatar small ${tones[h % tones.length]}">${esc(initial(m.displayName))}</span>
+          ${memberAvatar}
           <div class="wa-grp-member-main">
             <div class="wa-grp-member-name"><strong>${esc(m.displayName)}</strong>${roleTag}${selfTag}</div>
             ${sub}

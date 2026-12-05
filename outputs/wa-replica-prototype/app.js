@@ -2951,11 +2951,22 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
   // A customer of a linked number shows the profile picture WhatsApp gives for the chat, laid over the initials
   // wherever an avatar is drawn. Where there is none — or the customer hides it from this number — the server
   // answers without a picture, and the initials stay.
+  function openwaSenderChatId(m) {
+    const author = String(m?.author || '').trim();
+    if (/^[0-9]{5,20}@(?:c\.us|lid)$/i.test(author)) return author.toLowerCase();
+    const bare = author.split('@')[0].split(':')[0];
+    if (/^[0-9]{5,20}$/.test(bare)) return `${bare}@${/@lid$/i.test(author) ? 'lid' : 'c.us'}`;
+    const phoneDigits = String(m?.senderPhone || '').replace(/\D/g, '');
+    if (phoneDigits.length >= 7 && phoneDigits.length <= 20) return `${phoneDigits}@c.us`;
+    return '';
+  }
   function openwaAvatar(c) {
+    const grpGlyph = openwaIsGroup(c) ? `<span class="wa-group-avatar-glyph" aria-hidden="true">${icon('UsersRound')}</span>` : '';
     const digits = fidPhoneDigits(c.phone || '');
-    if (!c.account || !account(c.account)?.linked || (!c.waChat && digits.length < 7)) return '';
-    if (account(c.account)?.state !== 'online') return '';
-    return `<img class="openwa-avatar" src="/api/wa/avatar?account=${encodeURIComponent(c.account)}&amp;chat=${encodeURIComponent(c.waChat || digits + '@c.us')}" alt="" loading="lazy">`;
+    if (!c.account || !account(c.account)?.linked || (!c.waChat && digits.length < 7)) return grpGlyph;
+    const chatParam = encodeURIComponent(c.waChat || digits + '@c.us');
+    const cachedOnly = account(c.account)?.state !== 'online' ? '&amp;cached=1' : '';
+    return grpGlyph + `<img class="openwa-avatar" src="/api/wa/avatar?account=${encodeURIComponent(c.account)}&amp;chat=${chatParam}${cachedOnly}" alt="" loading="lazy">`;
   }
   function openwaSelfAvatar(c, classes = 'small') {
     const owner = c?.account ? c : customer(c?.customerId);
@@ -2976,7 +2987,13 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
       const sender = openwaSenderLabel(m);
       if (sender) {
         const tones = ['jade', 'blue', 'purple', 'peach', 'gold', 'slate'];
-        return avatar({ name: sender, color: tones[openwaSenderToneIndex(m)] || 'jade' }, 'msg-avatar');
+        const memberChat = openwaSenderChatId(m);
+        const acctId = c?.account || '';
+        return avatar({
+          name: sender,
+          color: tones[openwaSenderToneIndex(m)] || 'jade',
+          ...(acctId && memberChat ? { account: acctId, waChat: memberChat } : {}),
+        }, 'msg-avatar');
       }
     }
     const peer = c?.account ? c : (customer(c?.customerId) || { name: c?.customerName || '客', phone: c?.customerPhone || '', account: c?.accountId || '', waChat: c?.waChat || '', color: 'blue' });
@@ -3843,7 +3860,7 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
             : sh ? `${o.orderNumber} (${sh.carrier || 'Carrier'} ${sh.trackingNumber}): ${sh.lastEventText || stMap[sh.status] || sh.status}` : '';
           return `<div class="wa-info-order-card${isAb ? ' is-abandoned' : ''}">
             <div class="wa-info-order-top"><strong>${esc(o.orderNumber || o.checkoutId)}</strong><span>$${esc(o.amount)}</span></div>
-            <div class="wa-info-quiet">${esc(o.storeDomain)} · ${esc(isAb ? '未付弃单' : (stMap[o.fulfillmentStatus] || o.fulfillmentStatus || '处理中'))}${o.orderRelationType === 'reship' ? ' · 售后补发' : ''}</div>
+            <div class="wa-info-quiet">${esc(o.storeDomain)} · ${esc(isAb ? '未付弃单' : (stMap[o.fulfillmentStatus] || o.fulfillmentStatus || '处理中'))}${o.orderRelationType === 'reship' ? ' · 售后补发' : (o.orderRelationType === 'chat_sale' ? ' · 私域成交' : '')}</div>
             ${sh ? `<div class="wa-info-quiet">${esc(sh.carrier || '')} ${esc(sh.trackingNumber)}</div>` : ''}
             ${fillTxt ? `<button type="button" class="wa-info-fill-btn" data-wa-fill-text="${esc(fillTxt)}">${isAb ? '填入恢复链接' : '填入物流状态'}</button>` : ''}
           </div>`;
@@ -3870,7 +3887,7 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
       return;
     }
     const tab = fid.waInfoTab || 'info';
-    if (tab !== 'crm' && tab !== 'orders') return;
+    if (!window.WA_CRM_V2 || (tab !== 'crm' && tab !== 'orders')) return;
     const box = document.getElementById('wa-info-crm-slot');
     if (!box) return;
     const key = `${c.id}|${c.phone || ''}|${c.email || ''}`;
@@ -3889,7 +3906,8 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
   function waInfoPaneHTML(c) {
     if (!c || !fid.waInfoOpen) return '';
     const isGroup = openwaIsGroup(c);
-    const tab = isGroup ? 'info' : (['info', 'crm', 'orders'].includes(fid.waInfoTab) ? fid.waInfoTab : 'info');
+    const hasCrmV2 = Boolean(window.WA_CRM_V2);
+    const tab = (isGroup || !hasCrmV2) ? 'info' : (['info', 'crm', 'orders'].includes(fid.waInfoTab) ? fid.waInfoTab : 'info');
     const starCount = (data.messages[c.id] || []).filter(m => m.starred && !m.revoked).length;
     const bundle = waExtractChatMedia(c);
     const mediaExpanded = Boolean(fid.waInfoMediaOpen);
@@ -3901,7 +3919,7 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
     const cTags = (c.tags || []).filter(id => allowedTagIds.has(id)).map(id => tag(id)).filter(Boolean);
     const cGroups = typeof customerGroups === 'function' ? customerGroups(c) : [];
 
-    const tabsHtml = isGroup ? '' : `<div class="wa-info-tabs" role="tablist">
+    const tabsHtml = (isGroup || !hasCrmV2) ? '' : `<div class="wa-info-tabs" role="tablist">
       <button type="button" class="wa-info-tab${tab === 'info' ? ' active' : ''}" data-action="waInfoTab" data-id="info">信息</button>
       <button type="button" class="wa-info-tab${tab === 'crm' ? ' active' : ''}" data-action="waInfoTab" data-id="crm">客户档案</button>
       <button type="button" class="wa-info-tab${tab === 'orders' ? ' active' : ''}" data-action="waInfoTab" data-id="orders">订单物流</button>
@@ -4044,7 +4062,7 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
     if (!hasChat && fid.waSelectMode) { fid.waSelectMode = false; fid.waChecked.clear(); }
     const replyCount = scopedDirect.filter(lcAwaitingReply).length;
     const followCount = scopedDirect.filter(lcNeedsFollowupNow).length;
-    const unreadChats = activeChats.filter(ch => ch.unread > 0).length;
+    const unreadChats = scopedDirect.filter(ch => ch.unread > 0).length;
     const groupChatCount = scopedGroups.length;
     const groupUnreadChats = scopedGroups.filter(ch => ch.unread > 0).length;
     const starCount = scopedDirect.filter(ch => ch.star).length;
@@ -5008,8 +5026,14 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
         const copyBtn = m.phoneStr
           ? `<button type="button" class="icon-button wa-grp-copy" data-wa-copy-phone="${esc(m.phoneStr)}" title="复制号码 ${esc(m.phoneStr)}" aria-label="复制号码 ${esc(m.phoneStr)}">${icon('Copy')}</button>`
           : '';
+        const memberChat = openwaSenderChatId({ author: m.id, senderPhone: m.num });
+        const memberAvatar = avatar({
+          name: m.displayName,
+          color: tones[h % tones.length],
+          ...(c?.account && memberChat ? { account: c.account, waChat: memberChat } : {}),
+        }, 'small');
         return `<li class="wa-grp-member-row">
-          <span class="avatar small ${tones[h % tones.length]}">${esc(initial(m.displayName))}</span>
+          ${memberAvatar}
           <div class="wa-grp-member-main">
             <div class="wa-grp-member-name"><strong>${esc(m.displayName)}</strong>${roleTag}${selfTag}</div>
             ${sub}
@@ -9166,7 +9190,8 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
     }
     if (st === 'read' || st === 'played') {
       const tip = st === 'played' ? '已播放' : '已读';
-      return `<span class="wa-preview-tick is-read" title="${tip}" aria-label="${tip}">${icon('CheckCheck')}</span>`;
+      const label = st === 'played' ? '已播' : '已读';
+      return `<span class="wa-preview-tick is-read" title="${tip}" aria-label="${tip}">${icon('CheckCheck')}<small>${label}</small></span>`;
     }
     if (st === 'delivered') {
       return `<span class="wa-preview-tick is-delivered" title="已送达" aria-label="已送达">${icon('CheckCheck')}</span>`;
@@ -9253,11 +9278,9 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
       list = lcFilteredConversations().filter(c => !c.archived && !openwaIsGroup(c) && (prev === 'reply' ? lcAwaitingReply(c) : lcNeedsFollowupNow(c)));
       ui.conversationFilter = prev;
     } else {
-      list = lcFilteredConversations().filter(c => !c.archived);
-      if (ui.conversationFilter !== 'all' && ui.conversationFilter !== 'unread') {
-        list = list.filter(c => !openwaIsGroup(c));
-      }
+      list = lcFilteredConversations().filter(c => !c.archived && !openwaIsGroup(c));
     }
+    if (ui.conversationFilter !== 'groups') list = list.filter(c => !openwaIsGroup(c));
     return [...list.filter(c => c.pinned), ...list.filter(c => !c.pinned)];
   };
   let lcChatMenuOpenedAt = 0;
@@ -9450,16 +9473,26 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
       fidConfirm('删除群聊会话', `确定从当前工作区移除群聊「${c.name}」吗？（不会退出或删除手机端群聊，有新消息时会重新出现。）`, '确认删除', 'lcDeleteChatOnlyDo', c.id);
       return;
     }
+    const hasCrmV2 = Boolean(window.WA_CRM_V2);
+    const keepOpt = hasCrmV2
+      ? `<button type="button" class="wa-remove-opt" data-action="lcDeleteChatOnlyDo" data-id="${esc(c.id)}">
+          <strong>${icon('MessageSquare')}仅删除会话</strong>
+          <small>从左侧会话列表移除该对话及本地消息缓存，<b>保留</b>「客户列表」中的客户档案、12 项字段与订单历史。</small>
+        </button>`
+      : `<button type="button" class="wa-remove-opt" data-action="lcClearChatDo" data-id="${esc(c.id)}">
+          <strong>${icon('Eraser')}仅清空聊天记录</strong>
+          <small>清空当前工作区内的本地聊天记录，<b>保留</b>客户档案、标签、备注与待跟进记录。</small>
+        </button>`;
+    const fullDesc = hasCrmV2
+      ? '同时删除该会话、本地待办，并从<b>「客户列表」主档</b>中移除该客户（不可撤销）。'
+      : '从当前工作区删除该会话、本地消息缓存、待办及客户记录（不可撤销；对方再来信时会重建）。';
     modal(`删除会话 / 移除客户 · ${esc(c.name)}`, `<div class="modal-body wa-remove-dialog">
       <p class="fid-field-help" style="margin:0 0 12px">请选择处理方式（均不会删除手机端 WhatsApp 历史消息）：</p>
       <div class="wa-remove-options">
-        <button type="button" class="wa-remove-opt" data-action="lcDeleteChatOnlyDo" data-id="${esc(c.id)}">
-          <strong>${icon('MessageSquare')}仅删除会话</strong>
-          <small>从左侧会话列表移除该对话及本地消息缓存，<b>保留</b>「客户列表」中的客户档案、12 项字段与订单历史。</small>
-        </button>
+        ${keepOpt}
         <button type="button" class="wa-remove-opt is-danger" data-action="lcRemoveCustomerFullDo" data-id="${esc(c.id)}">
           <strong>${icon('Trash2')}彻底移除客户</strong>
-          <small>同时删除该会话、本地待办，并从<b>「客户列表」主档</b>中移除该客户（不可撤销）。</small>
+          <small>${fullDesc}</small>
         </button>
       </div>
     </div><div class="modal-foot"><button type="button" class="fid-btn" data-action="close">取消</button></div>`);

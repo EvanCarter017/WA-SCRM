@@ -572,7 +572,7 @@ for (const required of ["'POST /api/wa/send-file': async req => {", "if (mediaTy
 }
 // A customer shows the profile picture WhatsApp gives for the chat, over the initials: every avatar offers it,
 // and the server takes a picture only from WhatsApp's own servers or from the gateway.
-for (const required of ['function openwaAvatar(c) {', "if (!c.account || !account(c.account)?.linked || (!c.waChat && digits.length < 7)) return '';", "if (event.target.classList?.contains('openwa-avatar')) event.target.remove();"]) {
+for (const required of ['function openwaAvatar(c) {', "if (!c.account || !account(c.account)?.linked || (!c.waChat && digits.length < 7)) return grpGlyph;", "if (event.target.classList?.contains('openwa-avatar')) event.target.remove();"]) {
   assert(openwaSource.includes(required), `fidelity-openwa.js is missing ${required}`);
 }
 assert(appJs.includes("+esc(c.initials||c.initial||initial(c.name))+openwaAvatar(c)+'</span>';"), 'every avatar must offer the customer\'s picture');
@@ -808,13 +808,16 @@ for (const fieldLabel of requiredCustomerFields) {
 for (const forbidden of ['V1 本地 WA', 'V1 历史', 'V1 子站', 'crm.db', 'site-*.db', 'data-crm2-cust-mode', 'data-crm2-master-mode', '全渠道订单中心', '全渠道客户与订单中心', '全渠道待办']) {
   assert(!crmV2Source.includes(forbidden), `SINGLE-CRM GATE: forbidden dual-track / internal jargon "${forbidden}" found in fidelity-crm-v2.js`);
 }
-// 8) WhatsApp native UX assertions: 10-item context menu (incl. delete chat / remove customer), push-aside info pane & native header
-for (const reqMenu of ['data-archive-chat', 'data-mute-chat', 'data-unread-chat', 'data-star-chat', 'data-block-chat', 'data-clear-chat', 'data-remove-chat', 'lcRemoveCustomerFullDo']) {
-  assert(moduleSource.includes(reqMenu), `WA UX GATE: fidelity-lifecycle.js missing context menu action ${reqMenu}`);
+// 8) WhatsApp native UX, group avatar & group isolation guardrails
+for (const tok of ['data-archive-chat', 'data-mute-chat', 'data-unread-chat', 'data-star-chat', 'data-block-chat', 'data-clear-chat', 'data-remove-chat', 'lcRemoveCustomerFullDo', 'function lcPreviewStatusHTML(']) {
+  assert(moduleSource.includes(tok), `WA UX GATE: fidelity-lifecycle.js missing ${tok}`);
 }
-for (const reqWa of ['wa-new-chat-circle', 'wa-search-pill', 'waInfoPaneHTML', 'wa-info-pane', 'wa-inchat-search']) {
-  assert(openwaSource.includes(reqWa), `WA UX GATE: fidelity-openwa.js missing native UI piece ${reqWa}`);
+for (const tok of ['wa-new-chat-circle', 'wa-search-pill', 'function waInfoPaneHTML(', 'wa-info-pane', 'wa-inchat-search', 'function openwaSenderChatId(', 'wa-group-avatar-glyph', '&amp;cached=1']) {
+  assert(openwaSource.includes(tok), `WA UX GATE: fidelity-openwa.js missing ${tok}`);
 }
+assert(openwaLinkSource.includes('/groups/${encodeURIComponent(chat)}/picture') && openwaLinkSource.includes('cachedOnly'), 'GROUP AVATAR GATE: openwa-link.cjs must use /groups/:id/picture for @g.us and support cachedOnly');
+assert(moduleSource.includes("if (ui.conversationFilter !== 'groups') list = list.filter(c => !openwaIsGroup(c));"), 'GROUP ISOLATION GATE: groups must not mix into All/Unread/other non-group tabs');
+assert(openwaSource.includes('const unreadChats = scopedDirect.filter(ch => ch.unread > 0).length;'), 'GROUP ISOLATION GATE: unread count must exclude groups');
 const summary = {
   version: req.version,
   status: 'passed',

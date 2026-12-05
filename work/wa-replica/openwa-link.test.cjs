@@ -108,7 +108,7 @@ const gateway = http.createServer((req, res) => {
       return answer(200, (gw.history.get(decodeURIComponent(third)) || []).slice(-limit));
     }
     // The picture of a chat: its address, null when there is none, a failure for a number WhatsApp does not know.
-    if (action === 'contacts' && fourth === 'profile-picture') {
+    if ((action === 'contacts' && fourth === 'profile-picture') || (action === 'groups' && fourth === 'picture')) {
       if (session.status !== 'ready') return fail(409, 'Conflict', 'Session is not connected. The WhatsApp client is not ready.');
       const picture = gw.pictures.get(decodeURIComponent(third));
       if (picture === 'unknown') return fail(503, 'Service Unavailable', 'The engine could not answer');
@@ -1014,6 +1014,25 @@ test('the picture of a customer: looked up through OpenWA, fetched once and kept
     assert.deepEqual((await call('/api/wa/avatar?' + bad, { cookie: lin })).json, { error: 'invalid-request' }, bad);
   }
   assert.deepEqual((await call('/api/wa/avatar?' + q(chat, 'zz'), { cookie: lin })).json, { error: 'unknown-account' });
+  // group chats (@g.us) use the dedicated OpenWA /groups/:groupId/picture route
+  const grpWithPic = '1203639988776655@g.us', grpNoPic = '1203631122334455@g.us';
+  gw.pictures.set(grpWithPic, jpeg);
+  const cBefore = lookups();
+  const gBefore = gw.calls.filter(c => c.endsWith('/picture')).length;
+  const gRes = await avatar(q(grpWithPic));
+  assert.deepEqual([gRes.status, gRes.type, gRes.bytes.equals(jpeg)], [200, 'image/jpeg', true]);
+  assert.equal(lookups(), cBefore, 'group avatar must not call /contacts/:id/profile-picture');
+  assert.equal(gw.calls.filter(c => c.endsWith('/picture')).length, gBefore + 1, 'group avatar must call /groups/:id/picture');
+  assert.equal((await avatar(q(grpNoPic))).status, 204);
+  // cached=1 serves previously kept pictures even when expired & disconnected without touching OpenWA
+  gwSessionOf('a1').status = 'qr_ready';
+  clock += 25 * 60 * 60 * 1000;
+  const gCallsBeforeCached = gw.calls.filter(c => c.endsWith('/picture')).length;
+  const gCached = await avatar(q(grpWithPic) + '&cached=1');
+  const gUncached = await avatar(q('1203630000111122@g.us') + '&cached=1');
+  assert.deepEqual([gCached.status, gCached.bytes.equals(jpeg), gUncached.status], [200, true, 204]);
+  assert.equal(gw.calls.filter(c => c.endsWith('/picture')).length, gCallsBeforeCached, 'cached=1 must never query OpenWA');
+  gwSessionOf('a1').status = 'ready';
   // what is kept is private
   assert.equal(fs.statSync(file(other, '.bin')).mode & 0o077, 0);
   assert.equal(fs.statSync(file(other, '.json')).mode & 0o077, 0);

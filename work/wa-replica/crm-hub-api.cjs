@@ -67,8 +67,8 @@ function createCrmHubApi({ dir, site, options = {} }) {
   const db = openCrmDb(dbPath);
 
   const storefrontSecret = options.storefrontSecret ?? process.env.WA_SCRM_STOREFRONT_SECRET ?? process.env.OMS_WEBHOOK_SECRET ?? 'dev-storefront-secret';
-  const omsSecret = options.omsSecret ?? process.env.WA_SCRM_OMS_SECRET ?? process.env.OMS_SCRM_SHARED_SECRET ?? 'dev-scrm-secret';
-  const omsBaseUrl = String(options.omsBaseUrl ?? process.env.WA_SCRM_OMS_URL ?? '').replace(/\/+$/, '');
+  const omsSecret = options.hqSecret ?? options.omsSecret ?? process.env.WA_SCRM_HQ_SECRET ?? process.env.WA_SCRM_OMS_SECRET ?? process.env.OMS_SCRM_SHARED_SECRET ?? 'dev-scrm-secret';
+  const omsBaseUrl = String(options.hqSyncUrl ?? options.omsBaseUrl ?? process.env.WA_SCRM_HQ_SYNC_URL ?? process.env.WA_SCRM_OMS_URL ?? '').replace(/\/+$/, '');
 
   let wsHub = null;
   const service = createCrmHubService(db, {
@@ -112,6 +112,7 @@ function createCrmHubApi({ dir, site, options = {} }) {
   function isHubRoute(pathname) {
     return (
       pathname === '/api/hub/events' ||
+      pathname === '/api/hq-sync/events' ||
       pathname === '/api/oms-sync/events' ||
       pathname.startsWith('/api/crm/') ||
       pathname === '/api/crm'
@@ -145,8 +146,8 @@ function createCrmHubApi({ dir, site, options = {} }) {
         return sendJson(res, 200, result);
       }
 
-      // 2. S2S OMS Sync Webhook: POST /api/oms-sync/events
-      if (method === 'POST' && pathname === '/api/oms-sync/events') {
+      // 2. S2S HQ Direct Sync Webhook: POST /api/hq-sync/events (also accepts legacy /api/oms-sync/events)
+      if (method === 'POST' && (pathname === '/api/hq-sync/events' || pathname === '/api/oms-sync/events')) {
         const rawBody = await readRawBody(req);
         const verify = verifyHmacRequest({
           method,
@@ -159,9 +160,10 @@ function createCrmHubApi({ dir, site, options = {} }) {
         if (!verify.ok) return sendJson(res, verify.status, { ok: false, code: verify.code, error: verify.error });
         let parsed;
         try { parsed = JSON.parse(rawBody); } catch { return sendJson(res, 422, { ok: false, error: 'Invalid JSON' }); }
+        const defaultEvt = pathname === '/api/hq-sync/events' ? 'hq.order.upserted' : 'oms.order.upserted';
         const result = service.ingestOmsEvent({
           eventId: verify.eventId || parsed.eventId,
-          eventType: String(parsed.eventType || 'oms.order.upserted').trim(),
+          eventType: String(parsed.eventType || defaultEvt).trim(),
           envelope: parsed,
         });
         return sendJson(res, 200, result);

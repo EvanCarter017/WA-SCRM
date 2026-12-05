@@ -24,6 +24,7 @@
   const REL_ZH = {
     normal: '普通单',
     reship: '售后补发',
+    chat_sale: '私域成交',
     addon: '额外加购',
     manual_wa: '私域手拉',
   };

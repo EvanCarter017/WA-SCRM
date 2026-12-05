@@ -9,6 +9,7 @@ const PRESET_STORES = Object.freeze([
   { storeId: 's0008', storeDomain: 'lumornea.com', mediaBuyer: 'guanghui', mediaBuyerLabel: '光辉', assignedSite: 'guanghui', adminDomain: 's0008.vialcoveresearch.com', apiBaseUrl: 'https://www.lumornea.com' },
   { storeId: 's0009', storeDomain: 'korgavex.com', mediaBuyer: 'laomao', mediaBuyerLabel: '老毛', assignedSite: 'laomao', adminDomain: 's0009.vialcoveresearch.com', apiBaseUrl: 'https://www.korgavex.com' },
   { storeId: 's0010', storeDomain: 'dalhoben.com', mediaBuyer: 'mangguo', mediaBuyerLabel: '芒果', assignedSite: 'mango', adminDomain: 's0010.vialcoveresearch.com', apiBaseUrl: 'https://www.dalhoben.com' },
+  { storeId: 'v2', storeDomain: 'v2.vialcovepeptides.com', mediaBuyer: 'digua', mediaBuyerLabel: '旗舰站 v2', assignedSite: 'digua', adminDomain: 'vialcoveresearch.com', apiBaseUrl: 'https://v2.vialcovepeptides.com' },
 ]);
 
 function normalizeDomain(raw) {
