@@ -491,7 +491,7 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
   }
   function messagesHTML(c,{list=conversationMessages(c),showTranslation=ui.receiveTranslation&&!(typeof fid!=='undefined'&&fid.waHideTranslations),emptyHint='输入消息开始对话。'}={}) {
     if(!list.length)return empty('还没有会话消息',emptyHint);
-    let lastDay='',prevSide='',prevLegacy='',prevSender='';return list.map(m=>{const day=openwaDayLabel(m),separator=day!==lastDay?'<div class="day-separator">'+day+'</div>':'';lastDay=day;if(m.type==='handoff'&&typeof openwaHandoffDividerHTML==='function'){prevSide='';prevLegacy='';prevSender='';return separator+openwaHandoffDividerHTML(m);}const leg=m.legacyAccount||'',snd=m.side==='in'?(m.author||m.senderPhone||m.senderName||''):'',cont=!separator&&prevSide===m.side&&prevLegacy===leg&&prevSender===snd;prevSide=m.side;prevLegacy=leg;prevSender=snd;const meta='<span class="message-meta">'+(typeof openwaMessageMetaPrefix==='function'?openwaMessageMetaPrefix(m):'')+esc(openwaTimeLabel(m))+(m.side==='out'?openwaMessageMark(m):'')+'</span>',caption=openwaCaption(c,m),shown=m.translated&&showTranslation;const pm=typeof priceMatchSideHTML==='function'?priceMatchSideHTML(c,m):'';return separator+'<div class="message-row '+(m.side==='out'?'out':'')+(cont?' is-group-cont':' is-group-first')+(m.revoked?' is-revoked':'')+(pm?' has-price-match':'')+(typeof openwaMsgRowClass==='function'?openwaMsgRowClass(c,m):'')+'" data-msg-id="'+esc(m.id||'')+'"'+(m.wa?' data-wa-id="'+esc(m.wa)+'"':'')+'>'+(typeof openwaMsgCheckHTML==='function'?openwaMsgCheckHTML(c,m):'')+openwaMessageAvatarHTML(c,m)+'<div class="message-col"><div class="message-bubble">'+openwaMediaHTML(c,m)+(caption?'<div class="message-text">'+esc(caption)+(shown?'':meta)+'</div>':'')+(m.attachment?'<div class="attachment">'+icon('File')+esc(m.attachment)+'</div>':'')+(shown?'<div class="message-translation"><span class="translation-label">'+icon('Languages')+'译文</span><div>'+esc(m.translated)+meta+'</div></div>':'')+(caption||shown?'':meta)+(shown?'':(typeof aiTranslationPendingHTML==='function'?aiTranslationPendingHTML(c,m):''))+'</div>'+openwaReactionsHTML(m)+'</div>'+pm+'</div>'}).join('');
+    let lastDay='',prevSide='',prevLegacy='',prevSender='';return list.map(m=>{const day=openwaDayLabel(m),separator=day!==lastDay?'<div class="day-separator">'+day+'</div>':'';lastDay=day;if(m.type==='handoff'&&typeof openwaHandoffDividerHTML==='function'){prevSide='';prevLegacy='';prevSender='';return separator+openwaHandoffDividerHTML(m);}const leg=m.legacyAccount||'',snd=m.side==='in'?(m.author||m.senderPhone||m.senderName||''):'',cont=!separator&&prevSide===m.side&&prevLegacy===leg&&prevSender===snd;prevSide=m.side;prevLegacy=leg;prevSender=snd;const meta='<span class="message-meta">'+(typeof openwaMessageMetaPrefix==='function'?openwaMessageMetaPrefix(m):'')+esc(openwaTimeLabel(m))+(m.side==='out'?openwaMessageMark(m):'')+'</span>',caption=openwaCaption(c,m),shown=m.translated&&showTranslation;const isStk=m.type==='sticker'&&!m.revoked&&!caption&&!shown&&!m.attachment&&Boolean(openwaMediaUrl(c,m));const pm=typeof priceMatchSideHTML==='function'?priceMatchSideHTML(c,m):'';return separator+'<div class="message-row '+(m.side==='out'?'out':'')+(cont?' is-group-cont':' is-group-first')+(m.revoked?' is-revoked':'')+(isStk?' is-sticker':'')+(pm?' has-price-match':'')+(typeof openwaMsgRowClass==='function'?openwaMsgRowClass(c,m):'')+'" data-msg-id="'+esc(m.id||'')+'"'+(m.wa?' data-wa-id="'+esc(m.wa)+'"':'')+'>'+(typeof openwaMsgCheckHTML==='function'?openwaMsgCheckHTML(c,m):'')+openwaMessageAvatarHTML(c,m)+'<div class="message-col"><div class="message-bubble">'+openwaMediaHTML(c,m)+(caption?'<div class="message-text">'+esc(caption)+(shown?'':meta)+'</div>':'')+(m.attachment?'<div class="attachment">'+icon('File')+esc(m.attachment)+'</div>':'')+(shown?'<div class="message-translation"><span class="translation-label">'+icon('Languages')+'译文</span><div>'+esc(m.translated)+meta+'</div></div>':'')+(caption||shown?'':meta)+(shown?'':(typeof aiTranslationPendingHTML==='function'?aiTranslationPendingHTML(c,m):''))+'</div>'+openwaReactionsHTML(m)+'</div>'+pm+'</div>'}).join('');
   }
   function composerHTML(c) {
     const d=draft(c),online=account(c.account)?.state==='online',enabled=online&&(d.text.trim()||ui.attachment);
@@ -2988,7 +2988,7 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
     if (!holder || !['IMG', 'VIDEO', 'AUDIO'].includes(el.tagName)) return;
     const note = document.createElement('span');
     note.className = 'openwa-media-missing';
-    note.textContent = (el.tagName === 'IMG' ? '图片' : el.tagName === 'VIDEO' ? '视频' : '语音') + '暂时无法加载';
+    note.textContent = (el.tagName === 'IMG' ? (el.alt === '贴图' ? '贴图' : '图片') : el.tagName === 'VIDEO' ? '视频' : '语音') + '暂时无法加载';
     holder.replaceWith(note);
   }, true);
 
@@ -5642,6 +5642,18 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
   ];
   let openwaEmojiCatalog = null, openwaEmojiLoading = null;
   let openwaEmojiTab = 'recent', openwaEmojiCtx = null, openwaEmojiQuery = '', openwaEmojiSpyLock = 0;
+  const OPENWA_STICKER_MAX_BYTES = 5 * 1024 * 1024;
+  const OPENWA_STICKER_UPLOAD_BATCH_MAX = 12;
+  const OPENWA_STICKER_ACCEPT = 'image/webp,image/png,image/jpeg,image/gif,.webp,.png,.jpg,.jpeg,.gif';
+  let openwaPickerPane = 'emoji';
+  let openwaStickers = [];
+  let openwaStickersLoaded = false;
+  let openwaStickersLoading = null;
+  let openwaStickersMax = 300;
+  let openwaStickerUploading = false;
+  const openwaStickerWaMap = new Map();
+  const openwaStickerSending = new Set();
+  const openwaStickerRetryReq = new Map();
   let openwaEmojiTone = (() => {
     try {
       const n = Number(localStorage.getItem(OPENWA_EMOJI_TONE_KEY) || 0);
@@ -5705,8 +5717,10 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
   const OPENWA_SMILEY_SVG = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"></circle><path d="M8 14s1.5 2 4 2 4-2 4-2"></path><line x1="9" y1="9" x2="9.01" y2="9"></line><line x1="15" y1="9" x2="15.01" y2="9"></line></svg>';
   const OPENWA_SMILEY_PLUS_SVG = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M22 11v1a10 10 0 1 1-9-10"></path><path d="M8 14s1.5 2 4 2 4-2 4-2"></path><line x1="9" y1="9" x2="9.01" y2="9"></line><line x1="15" y1="9" x2="15.01" y2="9"></line><path d="M16 5h6"></path><path d="M19 2v6"></path></svg>';
   const OPENWA_SEARCH_SVG = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="7"></circle><line x1="20" y1="20" x2="16.2" y2="16.2"></line></svg>';
+  const OPENWA_STICKER_SVG = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M15.5 3H5a2 2 0 0 0-2 2v14c0 1.1.9 2 2 2h14a2 2 0 0 0 2-2V8.5L15.5 3Z"></path><path d="M14 3v4a2 2 0 0 0 2 2h4"></path><path d="M8 13s1.5 2 4 2 4-2 4-2"></path><line x1="9" y1="9.5" x2="9.01" y2="9.5"></line><line x1="15" y1="9.5" x2="15.01" y2="9.5"></line></svg>';
+  const OPENWA_UPLOAD_SVG = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path><polyline points="17 8 12 3 7 8"></polyline><line x1="12" y1="3" x2="12" y2="15"></line></svg>';
   function openwaEmojiButton() {
-    return `<button class="icon-button openwa-emoji-btn" type="button" data-action="openwaEmoji" aria-label="插入表情" title="插入表情符号"><span class="icon" aria-hidden="true">${OPENWA_SMILEY_SVG}</span></button>`;
+    return `<button class="icon-button openwa-emoji-btn" type="button" data-action="openwaEmoji" aria-label="插入表情或发送贴图" title="表情与贴图"><span class="icon" aria-hidden="true">${OPENWA_SMILEY_SVG}</span></button>`;
   }
   function openwaReactionEntries(m) {
     if (!m?.reactions || typeof m.reactions !== 'object') return [];
@@ -5875,6 +5889,280 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
     pop.style.left = `${left}px`;
     pop.style.top = `${top}px`;
   }
+  function openwaStickerErrorMsg(answer, fallback = '贴图操作失败，请重试。') {
+    const err = answer?.body?.error || '';
+    if (err === 'sticker-limit') return `贴图收藏已达上限（${openwaStickersMax} 张），请先删除不常用的贴图。`;
+    if (err === 'too-long' || answer?.status === 413) return '贴图文件超过 5 MB 上限。';
+    if (err === 'not-image' || answer?.status === 415) return '仅支持 WebP（含动态）、PNG、JPG、GIF 图片。';
+    if (err === 'media-unavailable') return '贴图原文件暂时无法读取，请稍后重试。';
+    if (err === 'sticker-not-found') return '该贴图已从收藏夹移除。';
+    if (err === 'not-connected') return '号码未连接，贴图没有发出。';
+    if (err === 'send-refused') return 'WhatsApp 拒绝发送该贴图，请检查图片格式或引用消息。';
+    if (err === 'outcome-unknown' || answer?.status === 0 || answer?.status === 502) return '发送结果待确认，可再点一次该贴图沿用同一单号重试，不会重复发出。';
+    return fallback;
+  }
+  function openwaSortStickers() {
+    openwaStickers.sort((a, b) => Math.max(b.usedAt || 0, b.createdAt || 0) - Math.max(a.usedAt || 0, a.createdAt || 0) || (b.createdAt || 0) - (a.createdAt || 0));
+  }
+  function openwaIndexStickers() {
+    const alive = new Set(openwaStickers.map(s => s.id));
+    for (const [wa, sid] of openwaStickerWaMap.entries()) {
+      if (!alive.has(sid)) openwaStickerWaMap.delete(wa);
+    }
+    for (const s of openwaStickers) {
+      if (s.sourceWa) openwaStickerWaMap.set(s.sourceWa, s.id);
+    }
+  }
+  function openwaPickerUpdateStickerCount(pop = $('#openwa-emoji-pop')) {
+    const badge = pop?.querySelector('[data-picker-sticker-count]');
+    if (!badge) return;
+    badge.textContent = openwaStickersLoaded && openwaStickers.length ? String(openwaStickers.length) : '';
+    badge.hidden = !badge.textContent;
+  }
+  function openwaRefreshStickerPopIfOpen() {
+    const pop = $('#openwa-emoji-pop');
+    if (!pop || openwaEmojiCtx?.mode !== 'composer') return;
+    openwaPickerUpdateStickerCount(pop);
+    if (openwaPickerPane === 'sticker') openwaStickerRender(pop);
+  }
+  async function openwaLoadStickers(force = false) {
+    if (openwaStickersLoaded && !force) return openwaStickers;
+    if (openwaStickersLoading) return openwaStickersLoading;
+    openwaStickersLoading = (async () => {
+      const answer = await openwaCall('GET', 'stickers');
+      if (answer.status === 200 && Array.isArray(answer.body?.stickers)) {
+        openwaStickers = answer.body.stickers.map(s => ({
+          ...s,
+          url: s.url || ('/api/wa/sticker-file?id=' + encodeURIComponent(s.id)),
+        }));
+        if (Number(answer.body.max) > 0) openwaStickersMax = Number(answer.body.max);
+        openwaSortStickers();
+        openwaIndexStickers();
+        openwaStickersLoaded = true;
+      }
+      return openwaStickers;
+    })().finally(() => {
+      openwaStickersLoading = null;
+      openwaRefreshStickerPopIfOpen();
+    });
+    return openwaStickersLoading;
+  }
+  function openwaUpsertSticker(stk, sourceWa = '') {
+    if (!stk?.id) return;
+    const item = { ...stk, url: stk.url || ('/api/wa/sticker-file?id=' + encodeURIComponent(stk.id)) };
+    const idx = openwaStickers.findIndex(s => s.id === item.id);
+    if (idx >= 0) openwaStickers[idx] = { ...openwaStickers[idx], ...item };
+    else openwaStickers.unshift(item);
+    openwaSortStickers();
+    if (item.sourceWa) openwaStickerWaMap.set(item.sourceWa, item.id);
+    if (sourceWa) openwaStickerWaMap.set(sourceWa, item.id);
+    openwaStickersLoaded = true;
+    openwaRefreshStickerPopIfOpen();
+  }
+  function openwaRemoveSticker(id) {
+    openwaStickers = openwaStickers.filter(s => s.id !== id);
+    for (const [wa, sid] of openwaStickerWaMap.entries()) {
+      if (sid === id) openwaStickerWaMap.delete(wa);
+    }
+    openwaRefreshStickerPopIfOpen();
+  }
+  async function openwaFavoriteSticker(c, m) {
+    if (!c || !m || !m.wa || m.revoked) return;
+    const acc = m.mediaAccount || c.account;
+    const chat = m.mediaChat || c.waChat;
+    if (!acc || !chat) return toast('这条贴图尚未关联会话，暂时无法收藏。');
+    const answer = await openwaCall('POST', 'stickers/favorite', { account: acc, chat, id: m.wa });
+    if (answer.status !== 200 || !answer.body?.sticker) {
+      return toast(openwaStickerErrorMsg(answer, '收藏贴图失败，请重试。'));
+    }
+    openwaUpsertSticker(answer.body.sticker, m.wa);
+    toast(answer.body.added ? '已收藏到「贴图」面板。' : '该贴图已在收藏夹中。');
+  }
+  async function openwaDeleteStickerById(id, okMsg = '已取消收藏该贴图。') {
+    if (!id) return false;
+    const answer = await openwaCall('POST', 'stickers/delete', { id });
+    if (answer.status !== 200) {
+      toast(openwaStickerErrorMsg(answer, '移除贴图失败，请重试。'));
+      return false;
+    }
+    openwaRemoveSticker(id);
+    if (okMsg) toast(okMsg);
+    return true;
+  }
+  async function openwaUnfavoriteSticker(c, m) {
+    if (!m?.wa) return;
+    const sid = openwaStickerWaMap.get(m.wa);
+    if (!sid) return toast('未找到对应的收藏记录。');
+    await openwaDeleteStickerById(sid, '已取消收藏该贴图。');
+  }
+  async function openwaUploadStickers(fileList) {
+    const picked = [...(fileList || [])].filter(Boolean);
+    if (!picked.length || openwaStickerUploading) return;
+    const batch = picked.slice(0, OPENWA_STICKER_UPLOAD_BATCH_MAX);
+    const overflow = Math.max(0, picked.length - batch.length);
+    openwaStickerUploading = true;
+    openwaRefreshStickerPopIfOpen();
+    let addedCount = 0, dupCount = 0, failedCount = 0, lastErr = '';
+    try {
+      for (const file of batch) {
+        if (!file.size) { failedCount += 1; lastErr = '包含空文件。'; continue; }
+        if (file.size > OPENWA_STICKER_MAX_BYTES) { failedCount += 1; lastErr = '贴图文件超过 5 MB 上限。'; continue; }
+        const details = JSON.stringify({ type: file.type || 'application/octet-stream' });
+        let answer;
+        try {
+          const response = await fetch('/api/wa/stickers/upload', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/octet-stream' },
+            body: new Blob([details, '\n', file]),
+          });
+          answer = { status: response.status, body: await response.json().catch(() => ({})) };
+        } catch {
+          answer = { status: 0, body: {} };
+        }
+        if (answer.status === 200 && answer.body?.sticker) {
+          openwaUpsertSticker(answer.body.sticker);
+          if (answer.body.added) addedCount += 1;
+          else dupCount += 1;
+        } else {
+          failedCount += 1;
+          lastErr = openwaStickerErrorMsg(answer, '上传贴图失败，请重试。');
+          if (answer.body?.error === 'sticker-limit') break;
+        }
+      }
+    } finally {
+      openwaStickerUploading = false;
+      openwaRefreshStickerPopIfOpen();
+    }
+    const parts = [];
+    if (addedCount) parts.push(`已添加 ${addedCount} 张贴图`);
+    if (dupCount) parts.push(`${dupCount} 张已在收藏夹中`);
+    if (failedCount) parts.push(`${failedCount} 张未添加${lastErr ? `（${lastErr.replace(/。$/, '')}）` : ''}`);
+    if (overflow) parts.push(`单次最多选择 ${OPENWA_STICKER_UPLOAD_BATCH_MAX} 张，已忽略其余 ${overflow} 张`);
+    if (parts.length) toast(parts.join('，') + '。');
+  }
+  async function openwaSendSticker(c, stk) {
+    if (!c || !stk?.id) return;
+    if (openwaStickerSending.has(stk.id)) return;
+    if (account(c.account)?.state !== 'online') return toast('号码尚未连接，贴图没有发出。');
+    const digits = fidPhoneDigits(c.phone);
+    if (!c.waChat && digits.length < 7) return toast('这位客户没有可用的 WhatsApp 号码。');
+    const reply = openwaReplyMap.get(c.id) || null;
+    const retryKey = `${c.id}|${c.account}|${stk.id}|${reply?.id || ''}`;
+    const requestId = openwaStickerRetryReq.get(retryKey) || nextId('r');
+    openwaStickerSending.add(stk.id);
+    openwaRefreshStickerPopIfOpen();
+    if (typeof aiClearCandidates === 'function') aiClearCandidates(c.id, false);
+    let answer;
+    try {
+      answer = await openwaCall('POST', 'send-sticker', {
+        account: c.account,
+        to: c.waChat || digits + '@c.us',
+        requestId,
+        stickerId: stk.id,
+        ...(reply?.id ? { quotedMessageId: reply.id } : {}),
+      });
+    } finally {
+      openwaStickerSending.delete(stk.id);
+    }
+    if (answer.status !== 200 || !answer.body?.messageId) {
+      const open = answer.status === 0 || answer.status === 502 || answer.body?.error === 'outcome-unknown';
+      if (open) openwaStickerRetryReq.set(retryKey, requestId);
+      else openwaStickerRetryReq.delete(retryKey);
+      if (answer.body?.error === 'sticker-not-found') openwaRemoveSticker(stk.id);
+      else openwaRefreshStickerPopIfOpen();
+      return toast(openwaStickerErrorMsg(answer, '贴图没有发出，可重试。'));
+    }
+    openwaStickerRetryReq.delete(retryKey);
+    if (reply && openwaReplyMap.get(c.id)?.id === reply.id && openwaReplyMap.get(c.id)?.localId === reply.localId) {
+      openwaReplyMap.delete(c.id);
+    }
+    const sent = answer.body;
+    const list = data.messages[c.id] ??= conversationMessages(c);
+    let message = list.find(m => m.wa === sent.messageId);
+    if (!message) {
+      const sentAt = openwaAfterHandoffAt(list, sent.timestamp);
+      message = {
+        id: nextId('m'),
+        side: 'out',
+        time: openwaClock(sentAt),
+        at: sentAt,
+        wa: sent.messageId,
+        request: requestId,
+        status: 'sent',
+        ...(reply ? { quoted: { id: reply.id, localId: reply.localId, side: reply.side, sender: reply.sender, body: reply.body } } : {}),
+      };
+      list.push(message);
+      list.sort((x, y) => (x.at || 0) - (y.at || 0));
+    }
+    Object.assign(message, { text: openwaMediaText.sticker, type: 'sticker' });
+    openwaStickerWaMap.set(sent.messageId, stk.id);
+    const localStk = openwaStickers.find(s => s.id === stk.id);
+    if (localStk) {
+      localStk.usedAt = Number(sent.usedAt) || Date.now();
+      openwaSortStickers();
+    }
+    openwaLearnChatFromSend(c, sent.messageId);
+    if (list.at(-1) === message) Object.assign(c, { preview: openwaMediaText.sticker, last: message.time, lastAt: message.at });
+    c.unread = 0;
+    persist();
+    openwaEmojiClose();
+    openwaRefresh();
+    if (ui.view === 'inbox' && selectedCustomer() === c) requestAnimationFrame(openwaShowEnd);
+  }
+  function openwaStickerRender(pop) {
+    const body = pop.querySelector('.openwa-emoji-body');
+    const foot = pop.querySelector('.openwa-emoji-foot');
+    if (!body || !foot) return;
+    if (!openwaStickersLoaded) {
+      body.innerHTML = '<div class="openwa-emoji-empty">正在加载收藏贴图…</div>';
+    } else if (!openwaStickers.length) {
+      body.innerHTML = `<div class="openwa-sticker-empty">
+        <span class="openwa-sticker-empty-ic" aria-hidden="true">${OPENWA_STICKER_SVG}</span>
+        <strong>还没有收藏贴图</strong>
+        <p>在聊天贴图上右键或点 <code>v</code> 菜单即可一键收藏，也可以上传本地图片转为贴图。</p>
+        <button type="button" class="openwa-sticker-upload-btn is-primary" data-sticker-upload="1"${openwaStickerUploading ? ' disabled' : ''}>${OPENWA_UPLOAD_SVG}<span>${openwaStickerUploading ? '上传中…' : '上传本地贴图'}</span></button>
+      </div>`;
+    } else {
+      const tiles = openwaStickers.map(s => {
+        const busy = openwaStickerSending.has(s.id);
+        const isGif = s.mime === 'image/gif';
+        const tip = busy ? '正在发送贴图…' : isGif ? '点击发送（GIF 将转为静态贴图）' : '点击直接发送贴图';
+        return `<div class="openwa-sticker-tile${busy ? ' is-busy' : ''}">
+          <button type="button" class="openwa-sticker-send" data-sticker-send="${esc(s.id)}" title="${esc(tip)}" aria-label="${esc(tip)}"${busy ? ' disabled' : ''}>
+            <img src="${esc(s.url)}" alt="收藏贴图" loading="lazy" decoding="async">
+          </button>
+          <button type="button" class="openwa-sticker-del" data-sticker-del="${esc(s.id)}" title="取消收藏" aria-label="取消收藏该贴图"${busy ? ' disabled' : ''}>×</button>
+        </div>`;
+      }).join('');
+      body.innerHTML = `<div class="openwa-sticker-grid" role="list" aria-label="已收藏贴图">${tiles}</div>`;
+    }
+    foot.innerHTML = `<div class="openwa-emoji-preview"><span class="openwa-emoji-hint">WebP（含动态）/ PNG / JPG / GIF · ≤ 5 MB（${openwaStickers.length}/${openwaStickersMax}）</span></div>
+      <button type="button" class="openwa-sticker-upload-btn" data-sticker-upload="1"${openwaStickerUploading ? ' disabled' : ''}>${OPENWA_UPLOAD_SVG}<span>${openwaStickerUploading ? '上传中…' : '上传贴图'}</span></button>`;
+  }
+  function openwaPickerSetPane(pop, pane) {
+    if (!pop) return;
+    const isComposer = openwaEmojiCtx?.mode === 'composer';
+    const next = isComposer && pane === 'sticker' ? 'sticker' : 'emoji';
+    if (isComposer) openwaPickerPane = next;
+    openwaEmojiToneClose();
+    pop.classList.toggle('is-sticker-pane', next === 'sticker');
+    pop.querySelectorAll('[data-picker-pane]').forEach(btn => {
+      const on = btn.dataset.pickerPane === next;
+      btn.classList.toggle('active', on);
+      btn.setAttribute('aria-selected', on ? 'true' : 'false');
+    });
+    const tabsEl = pop.querySelector('.openwa-emoji-tabs');
+    const searchWrap = pop.querySelector('.openwa-emoji-search-wrap');
+    if (tabsEl) tabsEl.hidden = next === 'sticker';
+    if (searchWrap) searchWrap.hidden = next === 'sticker';
+    if (next === 'sticker') {
+      openwaStickerRender(pop);
+      if (!openwaStickersLoaded) openwaLoadStickers();
+    } else {
+      openwaEmojiRenderList(pop);
+      openwaEmojiRenderFooter(pop);
+    }
+  }
   function openwaEmojiOpen({ mode = 'composer', anchor = null, customer: targetCustomer = null, message = null } = {}) {
     const wasSame = $('#openwa-emoji-pop') && openwaEmojiCtx?.mode === mode && (!message || openwaEmojiCtx?.message?.id === message.id);
     openwaEmojiClose();
@@ -5884,21 +6172,35 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
     openwaEmojiQuery = '';
     const recent = openwaRecentEmojis();
     openwaEmojiTab = recent.length ? 'recent' : 'smileys';
+    const isComposer = mode === 'composer';
+    const activePane = isComposer ? openwaPickerPane : 'emoji';
     const pop = document.createElement('div');
     pop.id = 'openwa-emoji-pop';
-    pop.className = 'openwa-emoji-pop';
+    pop.className = 'openwa-emoji-pop' + (activePane === 'sticker' ? ' is-sticker-pane' : '');
     pop.setAttribute('role', 'dialog');
-    pop.setAttribute('aria-label', mode === 'react' ? '选择表情回应' : '选择表情符号');
+    pop.setAttribute('aria-label', mode === 'react' ? '选择表情回应' : '选择表情符号或贴图');
+    const modeBarHTML = isComposer
+      ? `<div class="openwa-picker-mode" role="tablist" aria-label="面板切换">
+          <button type="button" class="openwa-picker-mode-btn${activePane === 'emoji' ? ' active' : ''}" role="tab" aria-selected="${activePane === 'emoji'}" data-picker-pane="emoji"><span class="openwa-picker-mode-ic" aria-hidden="true">${OPENWA_SMILEY_SVG}</span><span>表情</span></button>
+          <button type="button" class="openwa-picker-mode-btn${activePane === 'sticker' ? ' active' : ''}" role="tab" aria-selected="${activePane === 'sticker'}" data-picker-pane="sticker"><span class="openwa-picker-mode-ic" aria-hidden="true">${OPENWA_STICKER_SVG}</span><span>贴图</span><small class="openwa-picker-mode-cnt" data-picker-sticker-count${openwaStickersLoaded && openwaStickers.length ? '' : ' hidden'}>${openwaStickersLoaded && openwaStickers.length ? openwaStickers.length : ''}</small></button>
+        </div>`
+      : '';
     const allTabs = [['recent', '最近'], ...OPENWA_EMOJI_FALLBACK_CATS];
     const tabsHTML = allTabs.map(([id, label]) =>
       `<button type="button" class="openwa-emoji-tab${openwaEmojiTab === id ? ' active' : ''}" role="tab" aria-selected="${openwaEmojiTab === id}" data-emoji-tab="${id}" title="${esc(label)}" aria-label="${esc(label)}"><span class="openwa-emoji-tab-ic" aria-hidden="true">${OPENWA_EMOJI_CAT_ICONS[id] || ''}</span></button>`
     ).join('');
-    pop.innerHTML = `<div class="openwa-emoji-tabs" role="tablist" aria-label="表情分类">${tabsHTML}</div>
-      <div class="openwa-emoji-search-wrap"><span class="openwa-emoji-search-ic" aria-hidden="true">${OPENWA_SEARCH_SVG}</span><input type="text" id="openwa-emoji-search" class="openwa-emoji-search" placeholder="搜索表情符号" autocomplete="off" spellcheck="false" aria-label="搜索表情符号"><button type="button" class="openwa-emoji-search-clear" data-emoji-search-clear aria-label="清空搜索" hidden>×</button></div>
+    pop.innerHTML = `${modeBarHTML}
+      <div class="openwa-emoji-tabs" role="tablist" aria-label="表情分类"${activePane === 'sticker' ? ' hidden' : ''}>${tabsHTML}</div>
+      <div class="openwa-emoji-search-wrap"${activePane === 'sticker' ? ' hidden' : ''}><span class="openwa-emoji-search-ic" aria-hidden="true">${OPENWA_SEARCH_SVG}</span><input type="text" id="openwa-emoji-search" class="openwa-emoji-search" placeholder="搜索表情符号" autocomplete="off" spellcheck="false" aria-label="搜索表情符号"><button type="button" class="openwa-emoji-search-clear" data-emoji-search-clear aria-label="清空搜索" hidden>×</button></div>
       <div class="openwa-emoji-body" id="openwa-emoji-body"></div>
-      <div class="openwa-emoji-foot"></div>`;
-    openwaEmojiRenderList(pop);
-    openwaEmojiRenderFooter(pop);
+      <div class="openwa-emoji-foot"></div>
+      ${isComposer ? `<input type="file" id="openwa-sticker-file" accept="${OPENWA_STICKER_ACCEPT}" multiple hidden>` : ''}`;
+    if (activePane === 'sticker') {
+      openwaStickerRender(pop);
+    } else {
+      openwaEmojiRenderList(pop);
+      openwaEmojiRenderFooter(pop);
+    }
     document.body.append(pop);
     const box = pop.getBoundingClientRect();
     const rect = anchor?.getBoundingClientRect ? anchor.getBoundingClientRect() : (anchor?.width || anchor?.height ? anchor : $('.openwa-emoji-btn')?.getBoundingClientRect?.());
@@ -5910,10 +6212,17 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
     pop.style.left = `${left}px`;
     pop.style.top = `${top}px`;
 
-    // Wire search input, scroll-spy, hover preview, and right-click skin-tone menu
+    // Wire search input, scroll-spy, hover preview, right-click skin-tone menu, and sticker uploader
     const searchEl = pop.querySelector('#openwa-emoji-search');
     const clearBtn = pop.querySelector('[data-emoji-search-clear]');
     const bodyEl = pop.querySelector('#openwa-emoji-body');
+    const stickerInput = pop.querySelector('#openwa-sticker-file');
+    stickerInput?.addEventListener('change', () => {
+      const files = stickerInput.files;
+      if (files && files.length) openwaUploadStickers(files);
+      stickerInput.value = '';
+    });
+    if (isComposer && !openwaStickersLoaded) openwaLoadStickers();
     searchEl?.addEventListener('input', () => {
       openwaEmojiQuery = searchEl.value;
       if (clearBtn) clearBtn.hidden = !openwaEmojiQuery;
@@ -5936,6 +6245,7 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
     let spyTick = 0;
     bodyEl?.addEventListener('scroll', () => {
       openwaEmojiToneClose();
+      if (pop.classList.contains('is-sticker-pane')) return;
       if (openwaEmojiQuery.trim() || spyTick || performance.now() < openwaEmojiSpyLock) return;
       spyTick = requestAnimationFrame(() => {
         spyTick = 0;
@@ -5976,7 +6286,7 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
     });
     if (!openwaEmojiCatalog) {
       openwaEnsureEmojiCatalog().then(() => {
-        if ($('#openwa-emoji-pop') === pop) openwaEmojiRenderList(pop);
+        if ($('#openwa-emoji-pop') === pop && !pop.classList.contains('is-sticker-pane')) openwaEmojiRenderList(pop);
       });
     }
   }
@@ -6282,9 +6592,12 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
       ).join('')
     }<button type="button" class="msg-react-btn msg-react-more" data-react-more="1" aria-label="更多表情" title="更多表情">+</button></div>` : '';
     const item = (act, glyph, label, cls = '') => `<button type="button" class="msg-menu-item${cls ? ' ' + cls : ''}" role="menuitem" data-msg-act="${act}">${glyph}<span>${label}</span></button>`;
+    const canStickerFav = Boolean(m && m.type === 'sticker' && !m.revoked && m.wa && (m.mediaAccount || c.account) && (m.mediaChat || c.waChat));
+    const favStickerId = canStickerFav ? (openwaStickerWaMap.get(m.wa) || '') : '';
     const menuItems = [
       hasWa ? item('reply', icon('Reply'), '回复') : '',
       copyText ? item('copy', icon('Copy'), '复制') : '',
+      canStickerFav ? item(favStickerId ? 'unfav-sticker' : 'fav-sticker', icon('Heart'), favStickerId ? '取消收藏贴图' : '收藏贴图', favStickerId ? 'is-sticker-fav' : '') : '',
       hasWa ? item('react', `<span class="icon" aria-hidden="true">${OPENWA_SMILEY_SVG}</span>`, '留下心情') : '',
       hasWa ? item('forward', icon('Forward'), '转发') : '',
       hasWa ? item(isPinned ? 'unpin' : 'pin', icon(isPinned ? 'PinOff' : 'Pin'), isPinned ? '取消置顶' : '置顶') : (isPinned ? item('unpin', icon('PinOff'), '取消置顶') : ''),
@@ -6323,6 +6636,17 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
       wrap.style.top = `${top}px`;
     }
     wrap.querySelector('.msg-menu-item, .msg-react-btn')?.focus({ preventScroll: true });
+    if (canStickerFav && !openwaStickersLoaded) {
+      openwaLoadStickers().then(() => {
+        if (!wrap.isConnected || !openwaStickerWaMap.has(m.wa)) return;
+        const btn = wrap.querySelector('[data-msg-act="fav-sticker"]');
+        if (!btn) return;
+        btn.dataset.msgAct = 'unfav-sticker';
+        btn.classList.add('is-sticker-fav');
+        const span = btn.querySelector('span');
+        if (span) span.textContent = '取消收藏贴图';
+      });
+    }
   }
   // WhatsApp-style "N 个心情" popover when clicking a reaction pill under a message bubble.
   function openwaReactDetailRender(card, c, m, activeFilter = 'all') {
@@ -6604,6 +6928,29 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
       if (c && m) openwaUnpinMessage(c, m);
       return;
     }
+    const pickerPaneBtn = event.target.closest?.('#openwa-emoji-pop [data-picker-pane]');
+    if (pickerPaneBtn) {
+      openwaPickerSetPane($('#openwa-emoji-pop'), pickerPaneBtn.dataset.pickerPane);
+      return;
+    }
+    const stickerUploadBtn = event.target.closest?.('#openwa-emoji-pop [data-sticker-upload]');
+    if (stickerUploadBtn) {
+      $('#openwa-emoji-pop #openwa-sticker-file')?.click();
+      return;
+    }
+    const stickerDelBtn = event.target.closest?.('#openwa-emoji-pop [data-sticker-del]');
+    if (stickerDelBtn) {
+      event.stopPropagation();
+      openwaDeleteStickerById(stickerDelBtn.dataset.stickerDel);
+      return;
+    }
+    const stickerSendBtn = event.target.closest?.('#openwa-emoji-pop [data-sticker-send]');
+    if (stickerSendBtn) {
+      const stk = openwaStickers.find(s => s.id === stickerSendBtn.dataset.stickerSend);
+      const c = selectedCustomer();
+      if (c && stk) openwaSendSticker(c, stk);
+      return;
+    }
     const tab = event.target.closest?.('#openwa-emoji-pop [data-emoji-tab]');
     if (tab) {
       const pop = $('#openwa-emoji-pop');
@@ -6694,6 +7041,8 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
       openwaReactBarClose();
       if (!c || !m) return;
       if (act === 'reply') return openwaStartReply(c, m);
+      if (act === 'fav-sticker') return openwaFavoriteSticker(c, m);
+      if (act === 'unfav-sticker') return openwaUnfavoriteSticker(c, m);
       if (act === 'copy') {
         const text = openwaCopyableText(c, m);
         if (text) openwaCopyText(text, '已复制消息文字。');

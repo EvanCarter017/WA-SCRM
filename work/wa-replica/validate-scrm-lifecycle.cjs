@@ -738,6 +738,12 @@ for (const [routeKey, clientPath] of [
   ["'POST /api/wa/contact/name': async req => {", "openwaCall('POST', 'contact/name'"],
   ["'POST /api/wa/chat/clear': async req => {", "openwaCall('POST', 'chat/clear'"],
   ["'POST /api/wa/chat/delete': async req => {", "openwaCall('POST', 'chat/delete'"],
+  ["'GET /api/wa/stickers': async req => {", "openwaCall('GET', 'stickers')"],
+  ["'GET /api/wa/sticker-file': stickerFile,", "'/api/wa/sticker-file?id='"],
+  ["'POST /api/wa/stickers/favorite': async req => {", "openwaCall('POST', 'stickers/favorite'"],
+  ["'POST /api/wa/stickers/upload': async req => {", "fetch('/api/wa/stickers/upload'"],
+  ["'POST /api/wa/stickers/delete': async req => {", "openwaCall('POST', 'stickers/delete'"],
+  ["'POST /api/wa/send-sticker': async req => {", "openwaCall('POST', 'send-sticker'"],
 ]) {
   assert(read(path.join(__dirname, 'openwa-link.cjs')).includes(routeKey) && appJs.includes(clientPath), `OpenWA sync route ${routeKey} must be implemented and wired into app.js (zero orphan /api/wa/* routes)`);
 }

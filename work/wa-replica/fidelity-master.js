@@ -1477,7 +1477,8 @@
       const copyable = !m.revoked ? [caption(c, m), m.transcript, m.translated].filter(Boolean).join('\n') : '';
       const copyBtn = copyable ? `<button type="button" class="ms-msg-copy" data-master="copyMsg" data-id="${esc(m.id || '')}" title="复制消息文字" aria-label="复制消息文字">${icon('Copy')}</button>` : '';
       const capText = caption(c, m);
-      return `${separator}<div class="fid-master-msg ${m.side === 'out' ? 'out' : ''}${cont ? ' is-group-cont' : ' is-group-first'}${m.revoked ? ' is-revoked' : ''}" data-msg-id="${esc(m.id || '')}"${m.wa ? ` data-wa-id="${esc(m.wa)}"` : ''}><div class="fid-master-bubble">${copyBtn}${senderTag}${fwd}${quote}${mediaHTML(c, m)}${capText ? `<div class="fid-master-text">${tokens.length ? masterHighlightText(capText, tokens) : esc(capText)}</div>` : ''}${transcript}${translated}<div class="fid-master-meta">${legacyTag}${starTag}${editTag}<time>${esc(messageTime(m))}</time>${m.side === 'out' && !m.revoked ? mark(m) : ''}</div></div>${masterReactionsHTML(m)}</div>`;
+      const isStk = m.type === 'sticker' && !m.revoked && !capText && !transcript && !translated && Boolean(mediaUrl(c, m));
+      return `${separator}<div class="fid-master-msg ${m.side === 'out' ? 'out' : ''}${cont ? ' is-group-cont' : ' is-group-first'}${m.revoked ? ' is-revoked' : ''}${isStk ? ' is-sticker' : ''}" data-msg-id="${esc(m.id || '')}"${m.wa ? ` data-wa-id="${esc(m.wa)}"` : ''}><div class="fid-master-bubble">${copyBtn}${senderTag}${fwd}${quote}${mediaHTML(c, m)}${capText ? `<div class="fid-master-text">${tokens.length ? masterHighlightText(capText, tokens) : esc(capText)}</div>` : ''}${transcript}${translated}<div class="fid-master-meta">${legacyTag}${starTag}${editTag}<time>${esc(messageTime(m))}</time>${m.side === 'out' && !m.revoked ? mark(m) : ''}</div></div>${masterReactionsHTML(m)}</div>`;
     }).join('');
   }
   function dossierHTML(c, data, allMsgs) {

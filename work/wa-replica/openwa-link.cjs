@@ -97,6 +97,10 @@ const SEND_FILE_TIMEOUT_MS = 45000;
 const SEND_CAPTION_MAX = 1024;
 const SEND_NAME_MAX = 200;
 const MATERIAL_ID = /^mat_[a-z0-9]{6,32}$/;
+const STICKER_ID = /^stk_[0-9a-f]{12,32}$/;
+const STICKER_MAX_BYTES = 5 * 1024 * 1024;
+const STICKER_MAX_COUNT = 300;
+const STICKER_MIMES = new Set(['image/webp', 'image/png', 'image/jpeg', 'image/gif']);
 // What a file goes out as. A picture, a video or a recording goes out as one only in a format WhatsApp shows as
 // such; everything else — also a picture or a video of another kind — goes out as a document under its own name.
 const SEND_AS = { 'image/jpeg': 'image', 'image/png': 'image', 'video/mp4': 'video', 'audio/mpeg': 'audio', 'audio/ogg': 'audio', 'audio/mp4': 'audio', 'audio/aac': 'audio' };
@@ -143,7 +147,7 @@ const RECEIPTS = ['sent', 'delivered', 'read', 'played', 'failed'];
 const RECEIPTS_BEFORE = ['delivered', 'read', 'played'];
 const STATUS = {
   'invalid-request': 400, 'send-refused': 400, 'not-signed-in': 401, 'bad-signature': 401, 'password-change-required': 403, 'forbidden': 403,
-  'read-only': 403, 'unknown-account': 404, 'media-unavailable': 404, 'material-not-found': 404, 'not-connected': 409, 'not-audio': 415, 'no-speech': 422, 'rate-limited': 429, 'transcription-failed': 502, 'request-conflict': 409, 'outcome-unknown': 409, 'taken-over': 409,
+  'read-only': 403, 'unknown-account': 404, 'media-unavailable': 404, 'material-not-found': 404, 'sticker-not-found': 404, 'not-connected': 409, 'sticker-limit': 409, 'not-audio': 415, 'not-image': 415, 'no-speech': 422, 'rate-limited': 429, 'transcription-failed': 502, 'request-conflict': 409, 'outcome-unknown': 409, 'taken-over': 409,
   'too-long': 413, 'not-supported': 501, 'gateway-refused': 502, 'gateway-unreachable': 502, 'gateway-failed': 502, 'not-configured': 503,
 };
 const problem = (code, extra = {}) => Object.assign(new Error(code), { code, ...extra });
@@ -374,10 +378,20 @@ function openStore(file, now) {
     CREATE TABLE IF NOT EXISTS sent (request TEXT PRIMARY KEY, digest TEXT NOT NULL, outcome TEXT, at TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS chat (account TEXT NOT NULL, chat TEXT NOT NULL, stamp INTEGER NOT NULL, imported INTEGER NOT NULL, PRIMARY KEY (account, chat));
     CREATE TABLE IF NOT EXISTS seen_message (account TEXT NOT NULL, id TEXT NOT NULL, PRIMARY KEY (account, id));
+    CREATE TABLE IF NOT EXISTS sticker (
+      id TEXT PRIMARY KEY,
+      sha TEXT NOT NULL UNIQUE,
+      mime TEXT NOT NULL,
+      size INTEGER NOT NULL,
+      source_wa TEXT NOT NULL DEFAULT '',
+      created_at INTEGER NOT NULL,
+      used_at INTEGER NOT NULL DEFAULT 0
+    );
     CREATE INDEX IF NOT EXISTS idx_event_account_name_seq ON event(account, name, seq);
     CREATE INDEX IF NOT EXISTS idx_event_name_seq ON event(name, seq);
     CREATE INDEX IF NOT EXISTS idx_event_ack_msg ON event(name, COALESCE(json_extract(body, '$.messageId'), json_extract(body, '$.id')), seq) WHERE name = 'message.ack';
     CREATE INDEX IF NOT EXISTS idx_sent_at ON sent(at);
+    CREATE INDEX IF NOT EXISTS idx_sticker_order ON sticker(used_at DESC, created_at DESC);
   `);
   try { db.exec('ALTER TABLE chat ADD COLUMN pinned INTEGER'); } catch {}
   try { db.exec('ALTER TABLE chat ADD COLUMN deep_synced INTEGER NOT NULL DEFAULT 0'); } catch {}
@@ -466,6 +480,16 @@ function openStore(file, now) {
     request: id => db.prepare('SELECT request, digest, outcome FROM sent WHERE request = ?').get(id),
     addRequest: (id, digest) => db.prepare('INSERT INTO sent (request, digest, at) VALUES (?, ?, ?)').run(id, digest, stamp()),
     finishRequest: (id, outcome) => db.prepare('UPDATE sent SET outcome = ? WHERE request = ?').run(JSON.stringify(outcome), id),
+    stickers: () => db.prepare('SELECT id, sha, mime, size, source_wa, created_at, used_at FROM sticker ORDER BY MAX(created_at, used_at) DESC, created_at DESC').all(),
+    sticker: id => db.prepare('SELECT id, sha, mime, size, source_wa, created_at, used_at FROM sticker WHERE id = ?').get(id),
+    stickerBySha: sha => db.prepare('SELECT id, sha, mime, size, source_wa, created_at, used_at FROM sticker WHERE sha = ?').get(sha),
+    stickerCount: () => Number(db.prepare('SELECT COUNT(*) AS c FROM sticker').get()?.c || 0),
+    addSticker: ({ id, sha, mime, size, sourceWa, createdAt }) => db.prepare(
+      'INSERT INTO sticker (id, sha, mime, size, source_wa, created_at, used_at) VALUES (?, ?, ?, ?, ?, ?, 0)'
+    ).run(id, sha, mime, size, sourceWa || '', createdAt),
+    setStickerSourceWa: (id, sourceWa) => db.prepare("UPDATE sticker SET source_wa = ? WHERE id = ? AND source_wa = ''").run(sourceWa, id),
+    touchSticker: (id, usedAt) => db.prepare('UPDATE sticker SET used_at = ? WHERE id = ?').run(usedAt, id),
+    deleteSticker: id => Number(db.prepare('DELETE FROM sticker WHERE id = ?').run(id).changes || 0) > 0,
     close: () => { clearInterval(walTimer); try { db.exec('PRAGMA wal_checkpoint(TRUNCATE)'); } catch {} db.close(); },
   };
 }
@@ -679,6 +703,89 @@ function create({ dir, siteId, site, now = () => Date.now(), sync = { every: SYN
       'Cache-Control': 'private, max-age=31536000, immutable',
     });
     res.end(found.bytes);
+    return SENT;
+  }
+  // ---- private sticker favorites (per sub-site, deduplicated by sha256) ----
+  const stickerDir = path.join(dir, `wa-stickers-${siteId}`);
+  function stickerPathOf(id) {
+    if (!STICKER_ID.test(id)) throw problem('invalid-request');
+    return path.join(stickerDir, `${id}.bin`);
+  }
+  function writeStickerAtomic(id, bytes) {
+    fs.mkdirSync(stickerDir, { recursive: true, mode: 0o700 });
+    const target = stickerPathOf(id);
+    const tmp = `${target}.${crypto.randomBytes(6).toString('hex')}.tmp`;
+    fs.writeFileSync(tmp, bytes, { mode: 0o600 });
+    fs.renameSync(tmp, target);
+    try { fs.chmodSync(target, 0o600); } catch {}
+  }
+  function removeStickerFile(id) {
+    try { fs.unlinkSync(stickerPathOf(id)); } catch {}
+  }
+  function presentSticker(r) {
+    return {
+      id: r.id,
+      sha: r.sha,
+      mime: r.mime,
+      size: Number(r.size) || 0,
+      sourceWa: String(r.source_wa || ''),
+      createdAt: Number(r.created_at) || 0,
+      usedAt: Number(r.used_at) || 0,
+      url: `/api/wa/sticker-file?id=${encodeURIComponent(r.id)}`,
+    };
+  }
+  function saveStickerBytes(bytes, declaredMime = '', sourceWa = '') {
+    if (!Buffer.isBuffer(bytes) || bytes.length === 0) throw problem('invalid-request');
+    if (bytes.length > STICKER_MAX_BYTES) throw problem('too-long');
+    const kind = mediaKind(bytes, mediaType(declaredMime));
+    if (!kind || !STICKER_MIMES.has(kind)) throw problem('not-image');
+    const sha = crypto.createHash('sha256').update(bytes).digest('hex');
+    const existing = store.stickerBySha(sha);
+    if (existing) {
+      if (!fs.existsSync(stickerPathOf(existing.id))) writeStickerAtomic(existing.id, bytes);
+      if (sourceWa && !existing.source_wa) {
+        store.setStickerSourceWa(existing.id, sourceWa);
+        existing.source_wa = sourceWa;
+      }
+      return { added: false, sticker: presentSticker(existing) };
+    }
+    if (store.stickerCount() >= STICKER_MAX_COUNT) throw problem('sticker-limit');
+    const id = `stk_${crypto.randomBytes(8).toString('hex')}`;
+    const createdAt = now();
+    writeStickerAtomic(id, bytes);
+    try {
+      store.addSticker({ id, sha, mime: kind, size: bytes.length, sourceWa, createdAt });
+    } catch (error) {
+      removeStickerFile(id);
+      const race = store.stickerBySha(sha);
+      if (race) return { added: false, sticker: presentSticker(race) };
+      throw error;
+    }
+    return { added: true, sticker: presentSticker({ id, sha, mime: kind, size: bytes.length, source_wa: sourceWa, created_at: createdAt, used_at: 0 }) };
+  }
+  async function stickerFile(req, url, res) {
+    employee(req);
+    const id = url.searchParams.get('id') || '';
+    if (!STICKER_ID.test(id)) throw problem('invalid-request');
+    const row = store.sticker(id);
+    if (!row) throw problem('sticker-not-found');
+    let bytes;
+    try {
+      bytes = fs.readFileSync(stickerPathOf(id));
+    } catch {
+      throw problem('sticker-not-found');
+    }
+    const kind = mediaKind(bytes, row.mime);
+    if (!kind || !STICKER_MIMES.has(kind)) throw problem('not-image');
+    res.writeHead(200, {
+      'Content-Type': kind,
+      'Content-Length': bytes.length,
+      'Content-Disposition': 'inline',
+      'X-Content-Type-Options': 'nosniff',
+      'Content-Security-Policy': "sandbox; default-src 'none'",
+      'Cache-Control': 'private, max-age=31536000, immutable',
+    });
+    res.end(bytes);
     return SENT;
   }
   // ---- the picture of a customer ----
@@ -1076,6 +1183,125 @@ function create({ dir, siteId, site, now = () => Date.now(), sync = { every: SYN
       const code = answer.status === 422 ? 'request-conflict' : answer.status === 400 || answer.status === 413 ? 'send-refused' : answer.status === 404 ? 'not-connected'
         : answer.status === 409 && !String(answer.body?.code || '').startsWith('IDEMPOTENCY_') ? 'not-connected' : 'outcome-unknown';
       console.error(`wa send failed account=${row.id} file=${type} error=${code} upstream=${answer.status} via=material`);
+      throw problem(code);
+    },
+    'GET /api/wa/stickers': async req => {
+      employee(req);
+      return {
+        ok: true,
+        max: STICKER_MAX_COUNT,
+        maxBytes: STICKER_MAX_BYTES,
+        stickers: store.stickers().map(presentSticker),
+      };
+    },
+    'GET /api/wa/sticker-file': stickerFile,
+    'POST /api/wa/stickers/favorite': async req => {
+      employee(req);
+      const body = await readJson(req);
+      const given = name => (typeof body[name] === 'string' ? body[name].trim() : '');
+      const account = given('account'), chat = given('chat'), id = given('id');
+      if (!ACCOUNT.test(account) || !CHAT.test(chat) || !MESSAGE.test(id)) throw problem('invalid-request');
+      const found = await mediaOf(account, chat, id);
+      const saved = saveStickerBytes(found.bytes, found.mime || '', id);
+      console.log(`wa sticker favorite ok account=${account} id=${saved.sticker.id} bytes=${saved.sticker.size} added=${saved.added ? 1 : 0}`);
+      return { ok: true, added: saved.added, sticker: saved.sticker };
+    },
+    'POST /api/wa/stickers/upload': async req => {
+      employee(req);
+      if (mediaType(req.headers['content-type']) !== 'application/octet-stream') {
+        req.resume();
+        throw problem('invalid-request');
+      }
+      const body = await readRaw(req, SEND_DETAILS_MAX + STICKER_MAX_BYTES);
+      const end = body.subarray(0, SEND_DETAILS_MAX).indexOf(10);
+      if (end < 0) throw problem('invalid-request');
+      let details = null;
+      try {
+        details = JSON.parse(body.subarray(0, end).toString('utf8'));
+      } catch {}
+      if (!details || typeof details !== 'object' || Array.isArray(details)) throw problem('invalid-request');
+      const declared = typeof details.type === 'string' ? details.type : '';
+      const bytes = body.subarray(end + 1);
+      const saved = saveStickerBytes(bytes, declared, '');
+      console.log(`wa sticker upload ok id=${saved.sticker.id} bytes=${saved.sticker.size} added=${saved.added ? 1 : 0}`);
+      return { ok: true, added: saved.added, sticker: saved.sticker };
+    },
+    'POST /api/wa/stickers/delete': async req => {
+      employee(req);
+      const body = await readJson(req);
+      const id = typeof body.id === 'string' ? body.id.trim() : '';
+      if (!STICKER_ID.test(id)) throw problem('invalid-request');
+      const deleted = store.deleteSticker(id);
+      removeStickerFile(id);
+      console.log(`wa sticker delete ok id=${id} deleted=${deleted ? 1 : 0}`);
+      return { ok: true, id, deleted };
+    },
+    'POST /api/wa/send-sticker': async req => {
+      const actor = employee(req);
+      const config = settings();
+      const body = await readJson(req);
+      const given = name => (typeof body[name] === 'string' ? body[name].trim() : '');
+      const to = given('to'), requestId = given('requestId'), stickerId = given('stickerId');
+      const quoteId = given('quotedMessageId');
+      if (!CHAT.test(to) || !CLIENT.test(requestId) || !STICKER_ID.test(stickerId)) throw problem('invalid-request');
+      if (quoteId && !MESSAGE.test(quoteId)) throw problem('invalid-request');
+      const row = store.account(given('account'));
+      if (!row) throw problem('unknown-account');
+      const stk = store.sticker(stickerId);
+      if (!stk) throw problem('sticker-not-found');
+      let bytes;
+      try {
+        bytes = fs.readFileSync(stickerPathOf(stickerId));
+      } catch {
+        throw problem('sticker-not-found');
+      }
+      if (!bytes.length) throw problem('sticker-not-found');
+      if (bytes.length > STICKER_MAX_BYTES) throw problem('too-long');
+      const kind = mediaKind(bytes, stk.mime);
+      if (!kind || !STICKER_MIMES.has(kind)) throw problem('not-image');
+      const digest = crypto.createHash('sha256').update(JSON.stringify(['sticker', row.id, to, stk.sha, quoteId])).digest('hex');
+      const earlier = store.request(requestId);
+      if (earlier && earlier.digest !== digest) throw problem('request-conflict');
+      if (earlier?.outcome) return JSON.parse(earlier.outcome);
+      if (!earlier) store.addRequest(requestId, digest);
+      const answer = await ask(
+        config,
+        'POST',
+        `/api/sessions/${row.session}/messages/send-sticker`,
+        { chatId: to, base64: bytes.toString('base64'), mimetype: kind, ...(quoteId ? { quotedMessageId: quoteId } : {}) },
+        { 'Idempotency-Key': `${siteId}-${requestId}` },
+        SEND_FILE_TIMEOUT_MS
+      );
+      if ((answer.status === 201 || answer.status === 200) && answer.body?.messageId) {
+        const usedAt = now();
+        const outcome = {
+          messageId: String(answer.body.messageId),
+          timestamp: Number(answer.body.timestamp) > 0 ? Number(answer.body.timestamp) * 1000 : usedAt,
+          type: 'sticker',
+          usedAt,
+        };
+        mediaKeep(mediaKey(row.id, to, outcome.messageId), { mime: kind, name: `sticker.${MEDIA_FILE[kind] || 'webp'}`, bytes });
+        store.touchSticker(stk.id, usedAt);
+        store.finishRequest(requestId, outcome);
+        syncWaActivity({
+          dir,
+          siteId,
+          chatId: to,
+          side: 'out',
+          preview: '[贴图]',
+          actorName: actor?.name || actor?.username || siteId,
+          occurredAt: new Date(outcome.timestamp).toISOString(),
+        });
+        console.log(`wa send ok account=${row.id} file=sticker bytes=${bytes.length}${quoteId ? ' reply=1' : ''}`);
+        return outcome;
+      }
+      const upstreamMsg = String(answer.body?.message || '');
+      const code = answer.status === 422 ? 'request-conflict'
+        : answer.status === 400 || answer.status === 413 ? 'send-refused'
+        : answer.status === 404 ? (quoteId && /quot/i.test(upstreamMsg) ? 'send-refused' : 'not-connected')
+        : answer.status === 409 && !String(answer.body?.code || '').startsWith('IDEMPOTENCY_') ? 'not-connected'
+        : 'outcome-unknown';
+      console.error(`wa send failed account=${row.id} file=sticker error=${code} upstream=${answer.status}`);
       throw problem(code);
     },
     'POST /api/wa/claim': async req => {

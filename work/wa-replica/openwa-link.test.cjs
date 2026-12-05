@@ -157,16 +157,17 @@ const gateway = http.createServer((req, res) => {
       }
       if (fourth === 'chats') return answer(200, gw.labelChats.get(`${sessionId}:${decodeURIComponent(third)}`) || []);
     }
-    if (action === 'messages' && /^(send-(text|image|video|audio|document)|reply)$/.test(third) && !fourth) {
+    if (action === 'messages' && /^(send-(text|image|video|audio|document|sticker)|reply)$/.test(third) && !fourth) {
       const key = req.headers['idempotency-key'];
       // A text is noted as it is, a file by its route, its fingerprint and what came with it.
       if (third === 'send-text' || third === 'reply') gw.sends.push({ sessionId, key, route: third, body });
-      else gw.files.push({ route: third, key, chatId: body.chatId, mimetype: body.mimetype, filename: body.filename, caption: body.caption, sha: crypto.createHash('sha256').update(Buffer.from(body.base64, 'base64')).digest('hex') });
+      else gw.files.push({ route: third, key, chatId: body.chatId, mimetype: body.mimetype, filename: body.filename, caption: body.caption, ...(body.quotedMessageId !== undefined ? { quotedMessageId: body.quotedMessageId } : {}), sha: crypto.createHash('sha256').update(Buffer.from(body.base64, 'base64')).digest('hex') });
       if (!started) return fail(400, 'Bad Request', `Session '${sessionId}' is not active`);
       if (session.status !== 'ready') return fail(409, 'Conflict', 'Session is not connected. The WhatsApp client is not ready.');
       if (gw.sendMode === 'error') return fail(500, 'Internal Server Error', 'boom');
       if (gw.sendMode === 'unknown') return answer(409, { message: 'outcome unknown', error: 'Conflict', statusCode: 409, code: 'IDEMPOTENCY_OUTCOME_UNKNOWN' });
       if (gw.sendMode === 'reused') return answer(422, { message: 'key reused', error: 'Unprocessable Entity', statusCode: 422, code: 'IDEMPOTENCY_KEY_REUSED' });
+      if (gw.sendMode === 'quote-missing') return fail(404, 'Not Found', 'Quoted message not found');
       if (!gw.replies.has(key)) gw.replies.set(key, { messageId: `true_${body.chatId}_3EB0${gw.replies.size}`, timestamp: Math.floor(clock / 1000) });
       return answer(201, gw.replies.get(key));
     }
@@ -1861,4 +1862,143 @@ test('six OpenWA chat/contact/label sync routes + bidirectional states reconcili
   assert.deepEqual((await post('/api/wa/chat/delete', { account: 'a1', chat })).json, { ok: true, synced: true });
   assert.equal(link.store.chat('a1', chat), undefined, 'chat/delete must drop local wa chat row');
   assert.deepEqual(gw.chatOps.slice(-2).map(x => [x.op, x.chatId || x.body?.chatId]), [['clear', chat], ['delete', chat]]);
+});
+
+test('private sub-site sticker favorites: server-direct favorite, image-only upload, sha256 dedupe, send-sticker with quote & idempotency, delete, auth & PII safety', async () => {
+  useSettings(good());
+  const session = gwSessionOf('a1');
+  session.status = 'ready';
+  gw.files.length = 0;
+  gw.sendMode = 'ok';
+  const chat = '15550004444@c.us';
+  const msgId = 'false_15550004444@c.us_STK001';
+  const msgIdDup = 'false_15550004444@c.us_STK002';
+  const quoteId = 'false_15550004444@c.us_ORIG99';
+  const sup = await member('stk_sup', 'supervisor', null);
+  const other = await member('stk_other', 'agent', 's2');
+  const tech = await member('stk_tech', 'tech', null);
+  const webp = Buffer.concat([Buffer.from('RIFF'), Buffer.from([0x40, 0, 0, 0]), Buffer.from('WEBPVP8X'), Buffer.alloc(64, 0x2a)]);
+  const png = Buffer.concat([Buffer.from('\x89PNG\r\n\x1a\n', 'latin1'), Buffer.alloc(48, 0x11)]);
+  const mp4 = Buffer.concat([Buffer.from([0, 0, 0, 0x18]), Buffer.from('ftypisom'), Buffer.alloc(48, 0x33)]);
+  const sha = bytes => crypto.createHash('sha256').update(bytes).digest('hex');
+
+  // Seed cached sticker media directly in wa-media-s1 (zero OpenWA fetch needed)
+  const dataDir = path.join(tmp, 'main');
+  const mediaDir = path.join(dataDir, 'wa-media-s1');
+  fs.mkdirSync(mediaDir, { recursive: true, mode: 0o700 });
+  for (const id of [msgId, msgIdDup]) {
+    const key = crypto.createHash('sha256').update(`a1\n${chat}\n${id}`).digest('hex');
+    fs.writeFileSync(path.join(mediaDir, `${key}.bin`), webp, { mode: 0o600 });
+    fs.writeFileSync(path.join(mediaDir, `${key}.json`), JSON.stringify({ mime: 'image/webp', name: 'anim.webp' }), { mode: 0o600 });
+  }
+
+  // Auth guards: private to sub-site employee only
+  assert.equal((await call('/api/wa/stickers')).status, 401);
+  assert.equal((await call('/api/wa/stickers', { cookie: sup })).status, 403);
+  assert.equal((await call('/api/wa/stickers', { cookie: other })).status, 403);
+  assert.equal((await call('/api/wa/stickers', { cookie: tech })).status, 403);
+  assert.equal((await call('/api/wa/stickers/favorite', { method: 'POST', cookie: lin, headers: { Origin: 'https://evil.example' }, body: { account: 'a1', chat, id: msgId } })).status, 403);
+
+  const empty = await call('/api/wa/stickers', { cookie: lin });
+  assert.deepEqual([empty.status, empty.json.ok, empty.json.max, empty.json.stickers], [200, true, 300, []]);
+
+  // 1. Server-direct favorite + sha256 dedupe + file permission check
+  const logsBefore = logged.length;
+  const fav1 = await post('/api/wa/stickers/favorite', { account: 'a1', chat, id: msgId });
+  assert.equal(fav1.status, 200);
+  assert.equal(fav1.json.added, true);
+  assert.equal(fav1.json.sticker.mime, 'image/webp');
+  assert.equal(fav1.json.sticker.sha, sha(webp));
+  assert.equal(fav1.json.sticker.sourceWa, msgId);
+  assert.match(fav1.json.sticker.id, /^stk_[0-9a-f]{16}$/);
+  const stkId = fav1.json.sticker.id;
+
+  const stkFilePath = path.join(dataDir, 'wa-stickers-s1', `${stkId}.bin`);
+  assert.equal(fs.statSync(stkFilePath).mode & 0o077, 0);
+
+  const fav2 = await post('/api/wa/stickers/favorite', { account: 'a1', chat, id: msgIdDup });
+  assert.deepEqual([fav2.status, fav2.json.added, fav2.json.sticker.id], [200, false, stkId]);
+
+  // 2. Inline binary fetch with strict headers + validation
+  const binRes = await fetch(`http://127.0.0.1:${port}${fav1.json.sticker.url}`, { headers: { Cookie: lin } });
+  assert.equal(binRes.status, 200);
+  assert.equal(binRes.headers.get('content-type'), 'image/webp');
+  assert.equal(binRes.headers.get('x-content-type-options'), 'nosniff');
+  assert.equal(binRes.headers.get('content-security-policy'), "sandbox; default-src 'none'");
+  assert.equal(Buffer.from(await binRes.arrayBuffer()).equals(webp), true);
+  assert.equal((await call('/api/wa/sticker-file?id=../etc/passwd', { cookie: lin })).status, 400);
+  assert.equal((await call('/api/wa/sticker-file?id=stk_0000000000000000', { cookie: lin })).status, 404);
+  assert.equal((await call(fav1.json.sticker.url, { cookie: sup })).status, 403);
+
+  // 3. Local image-only upload (PNG ok, duplicate PNG deduped, MP4 rejected 415, bad content-type 400, >5MB 413)
+  const upload = (bytes, declared = 'image/png', content = 'application/octet-stream') =>
+    fetch(`http://127.0.0.1:${port}/api/wa/stickers/upload`, {
+      method: 'POST',
+      headers: { 'Content-Type': content, Cookie: lin },
+      body: Buffer.concat([Buffer.from(JSON.stringify({ type: declared }) + '\n'), bytes]),
+    }).then(async r => ({ status: r.status, json: await r.json() }));
+
+  clock += 5000;
+  const up1 = await upload(png, 'image/png');
+  assert.deepEqual([up1.status, up1.json.added, up1.json.sticker.mime], [200, true, 'image/png']);
+  const upDup = await upload(png, 'image/png');
+  assert.deepEqual([upDup.status, upDup.json.added, upDup.json.sticker.id], [200, false, up1.json.sticker.id]);
+  assert.deepEqual([(await upload(mp4, 'video/mp4')).status, (await upload(mp4, 'image/webp')).status], [415, 415]);
+  assert.equal((await upload(Buffer.from('<html>alert(1)</html>'), 'image/svg+xml')).status, 415);
+  assert.equal((await upload(png, 'image/png', 'application/json')).status, 400);
+  assert.equal((await upload(Buffer.concat([Buffer.from('\x89PNG\r\n\x1a\n', 'latin1'), Buffer.alloc(5 * 1024 * 1024 + 16)]), 'image/png')).status, 413);
+
+  // Newer PNG should currently appear before older WebP
+  const listBefore = (await call('/api/wa/stickers', { cookie: lin })).json.stickers.map(s => s.id);
+  assert.deepEqual(listBefore, [up1.json.sticker.id, stkId]);
+
+  // 4. Send sticker with quotedMessageId, idempotency replay & conflict, instant media cache, usedAt ordering
+  clock += 5000;
+  const sent1 = await post('/api/wa/send-sticker', { account: 'a1', to: chat, requestId: 'stk-req-0001', stickerId: stkId, quotedMessageId: quoteId });
+  assert.equal(sent1.status, 200);
+  assert.equal(sent1.json.type, 'sticker');
+  assert.equal(gw.files.length, 1);
+  assert.deepEqual(gw.files[0], {
+    route: 'send-sticker',
+    key: 's1-stk-req-0001',
+    chatId: chat,
+    mimetype: 'image/webp',
+    filename: undefined,
+    caption: undefined,
+    quotedMessageId: quoteId,
+    sha: sha(webp),
+  });
+  // Idempotent replay
+  const sentReplay = await post('/api/wa/send-sticker', { account: 'a1', to: chat, requestId: 'stk-req-0001', stickerId: stkId, quotedMessageId: quoteId });
+  assert.deepEqual([sentReplay.status, sentReplay.json], [200, sent1.json]);
+  assert.equal(gw.files.length, 1);
+  // Conflicting reuse
+  assert.equal((await post('/api/wa/send-sticker', { account: 'a1', to: chat, requestId: 'stk-req-0001', stickerId: up1.json.sticker.id })).status, 409);
+  // Sent bytes immediately cached in /api/wa/media
+  gw.calls.length = 0;
+  const sentMedia = await fetch(`http://127.0.0.1:${port}/api/wa/media?account=a1&chat=${encodeURIComponent(chat)}&id=${encodeURIComponent(sent1.json.messageId)}`, { headers: { Cookie: lin } });
+  assert.deepEqual([sentMedia.status, sentMedia.headers.get('content-type'), Buffer.from(await sentMedia.arrayBuffer()).equals(webp)], [200, 'image/webp', true]);
+  assert.deepEqual(gw.calls, []);
+  // Sent sticker bubbles to top via usedAt
+  const listAfter = (await call('/api/wa/stickers', { cookie: lin })).json.stickers.map(s => s.id);
+  assert.deepEqual(listAfter, [stkId, up1.json.sticker.id]);
+
+  // Missing quoted message 404 maps to 400 send-refused (not 409 not-connected)
+  gw.sendMode = 'quote-missing';
+  const qMiss = await post('/api/wa/send-sticker', { account: 'a1', to: chat, requestId: 'stk-req-0002', stickerId: stkId, quotedMessageId: quoteId });
+  assert.deepEqual([qMiss.status, qMiss.json], [400, { error: 'send-refused' }]);
+  gw.sendMode = 'ok';
+
+  // 5. Delete (idempotent) + cleanup of .bin file + 404 thereafter
+  assert.deepEqual((await post('/api/wa/stickers/delete', { id: stkId })).json, { ok: true, id: stkId, deleted: true });
+  assert.equal(fs.existsSync(stkFilePath), false);
+  assert.deepEqual((await post('/api/wa/stickers/delete', { id: stkId })).json, { ok: true, id: stkId, deleted: false });
+  assert.equal((await call(fav1.json.sticker.url, { cookie: lin })).status, 404);
+  assert.equal((await post('/api/wa/send-sticker', { account: 'a1', to: chat, requestId: 'stk-req-0003', stickerId: stkId })).status, 404);
+  // Cleanup second test sticker
+  assert.deepEqual((await post('/api/wa/stickers/delete', { id: up1.json.sticker.id })).json, { ok: true, id: up1.json.sticker.id, deleted: true });
+
+  // Log safety: zero phone digits leaked
+  const stkLogs = logged.slice(logsBefore).join('\n');
+  assert(!/15550004444/.test(stkLogs), 'sticker logs must not contain customer phone digits');
 });
