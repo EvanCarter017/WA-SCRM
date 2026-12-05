@@ -3691,23 +3691,21 @@ svg.tech-viz-ring { width:var(--fid-px-72); height:var(--fid-px-72); min-width:v
 .wa-search-pill input.fid-wa-search { flex:1; min-width:0; height:100%; margin:0; padding:0; border:0; background:transparent; outline:none; font-size:var(--fid-px-13p5); color:#111b21; }
 .wa-search-pill input.fid-wa-search::placeholder { color:#667781; }
 
-/* Native WhatsApp filter pill proportions */
+/* Native WhatsApp filter pill proportions: wrap cleanly on desktop so 标签/列表/⌄ are never hidden off-edge */
 .fidelity .fid-wa .fid-wa-filters {
-  display:flex; flex-wrap:nowrap; overflow-x:auto; scrollbar-width:none; align-items:center;
-  gap:var(--fid-px-6); margin:0 0 var(--fid-px-4); padding:var(--fid-px-2) var(--fid-px-14) var(--fid-px-2) 0;
-  -webkit-mask-image:linear-gradient(to right, #000 0, #000 calc(100% - var(--fid-px-14)), transparent 100%);
-  mask-image:linear-gradient(to right, #000 0, #000 calc(100% - var(--fid-px-14)), transparent 100%);
+  display:flex; flex-wrap:wrap; overflow:visible; align-items:center;
+  gap:var(--fid-px-5); margin:0 0 var(--fid-px-2); padding:var(--fid-px-2) 0;
 }
 .fidelity .fid-wa .fid-wa-filters::-webkit-scrollbar { display:none; }
 .fidelity .fid-wa .fid-wa-filter-chip {
-  height:var(--fid-px-30); padding:0 var(--fid-px-12); border-radius:var(--fid-px-999);
+  height:var(--fid-px-28); padding:0 var(--fid-px-10); border-radius:var(--fid-px-999);
   border:var(--fid-px-1) solid #e9edef; background:#ffffff; color:#54656f;
-  font-size:var(--fid-px-13); font-weight:500; line-height:1; gap:var(--fid-px-5);
+  font-size:var(--fid-px-12p5); font-weight:500; line-height:1; gap:var(--fid-px-4);
 }
 .fidelity .fid-wa .fid-wa-filter-chip:hover { background:#f0f2f5; border-color:#dfe5e7; color:#111b21; }
 .fidelity .fid-wa .fid-wa-filter-chip.active { background:#d9fdd3; border-color:#b8ebc0; color:#0a6b48; font-weight:600; }
-.fidelity .fid-wa .fid-wa-filter-chip b { background:transparent; color:inherit; font-size:var(--fid-px-12); font-weight:600; min-width:auto; height:auto; padding:0; }
-.fidelity .fid-wa .fid-wa-filter-chip.fid-wa-filter-more { width:var(--fid-px-30); min-width:var(--fid-px-30); height:var(--fid-px-30); padding:0; justify-content:center; }
+.fidelity .fid-wa .fid-wa-filter-chip b { background:transparent; color:inherit; font-size:var(--fid-px-11p5); font-weight:600; min-width:auto; height:auto; padding:0; }
+.fidelity .fid-wa .fid-wa-filter-chip.fid-wa-filter-more { width:var(--fid-px-28); min-width:var(--fid-px-28); height:var(--fid-px-28); padding:0; justify-content:center; }
 
 /* Archived entrance bar at top of conversation list */
 .wa-archived-bar { display:flex; align-items:center; gap:var(--fid-px-14); width:calc(100% - var(--fid-px-16)); margin:var(--fid-px-2) var(--fid-px-8) var(--fid-px-4); padding:var(--fid-px-10) var(--fid-px-14); border:0; border-radius:var(--fid-px-12); background:transparent; color:#111b21; font-size:var(--fid-px-14); font-weight:500; text-align:left; cursor:pointer; }
@@ -4006,6 +4004,7 @@ svg.tech-viz-ring { width:var(--fid-px-72); height:var(--fid-px-72); min-width:v
   .fidelity .fid-wa .inbox-layout.is-info-open .wa-info-pane { position:absolute; top:0; right:var(--fid-px-48); bottom:0; width:min(var(--fid-px-360), calc(100% - var(--fid-px-48))); z-index:25; box-shadow:var(--fid-px-neg-8) 0 var(--fid-px-28) rgba(17,27,33,.16); }
 }
 @media(max-width:760px) {
+  .fidelity .fid-wa .fid-wa-filters { flex-wrap:nowrap; overflow-x:auto; scrollbar-width:none; }
   .fidelity .fid-wa .inbox-layout.is-info-open .wa-info-pane { right:0; width:100%; }
   body > #toast { left:var(--fid-px-12); right:var(--fid-px-12); bottom:calc(var(--fid-px-74) + env(safe-area-inset-bottom)); max-width:none; }
 }
