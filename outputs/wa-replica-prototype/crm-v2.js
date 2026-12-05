@@ -709,6 +709,7 @@
       try {
         const tier = document.getElementById('crm2-edit-tier').value;
         const customerStatus = document.getElementById('crm2-edit-status').value;
+        const prevTags = Array.isArray(c.tags) ? [...c.tags] : [];
         const rawTags = document.getElementById('crm2-edit-tags').value;
         const tags = rawTags.split(/[,，、]/).map((s) => s.trim()).filter(Boolean);
         const notes = document.getElementById('crm2-edit-notes').value;
@@ -717,6 +718,11 @@
           body: { tier, customerStatus, tags, notes },
         });
         showMsg('客户属性已保存');
+        window.WA_OPENWA_SYNC?.syncTagNamesByIdentity?.(
+          { phone: c.primaryPhone, email: c.primaryEmail, name: c.name },
+          prevTags,
+          tags
+        )?.catch?.(() => {});
         await refreshAll(true);
       } catch (err) {
         showMsg(err.message);
@@ -930,6 +936,18 @@
         const res = await api('/api/crm/customers/batch-tags', { method: 'POST', body: { customerIds: ids, action: 'add', tags } });
         backdrop.hidden = true;
         showMsg(`已为 ${res.updated || ids.length} 位客户追加标签`);
+        if (window.WA_OPENWA_SYNC?.syncTagNamesByIdentity) {
+          for (const cid of ids) {
+            const rec = (state.customers || []).find((x) => x.id === cid);
+            if (!rec) continue;
+            const prev = Array.isArray(rec.tags) ? rec.tags : [];
+            window.WA_OPENWA_SYNC.syncTagNamesByIdentity(
+              { phone: rec.primaryPhone, email: rec.primaryEmail, name: rec.name },
+              prev,
+              [...new Set([...prev, ...tags])]
+            )?.catch?.(() => {});
+          }
+        }
         await refreshAll(false);
       } catch (err) {
         showMsg(err.message);
@@ -944,6 +962,17 @@
     try {
       const res = await api('/api/crm/customers/batch-tags', { method: 'POST', body: { customerIds: ids, action: 'clear', tags: [] } });
       showMsg(`已清空 ${res.updated || ids.length} 位客户标签`);
+      if (window.WA_OPENWA_SYNC?.syncTagNamesByIdentity) {
+        for (const cid of ids) {
+          const rec = (state.customers || []).find((x) => x.id === cid);
+          if (!rec || !rec.tags?.length) continue;
+          window.WA_OPENWA_SYNC.syncTagNamesByIdentity(
+            { phone: rec.primaryPhone, email: rec.primaryEmail, name: rec.name },
+            rec.tags,
+            []
+          )?.catch?.(() => {});
+        }
+      }
       await refreshAll(false);
     } catch (err) {
       showMsg(err.message);

@@ -375,6 +375,7 @@
     dlg.classList.add('wa-list-dialog');
     for (const box of dlg.querySelectorAll('input[data-mixed="1"]')) box.indeterminate = true;
     paintIcons(dlg);
+    if (typeof openwaWarmLabelCatalogs === 'function') openwaWarmLabelCatalogs(records);
     if (managing) {
       const box = $('#wa-group-creator');
       if (box) { box.hidden = false; $('#wa-new-group-name')?.focus(); }
@@ -401,10 +402,13 @@
       <div class="wa-list-sub">${subtitle}</div>
       <div class="modal-body wa-list-body">
         ${searchBar}
-        <button type="button" class="wa-list-new-btn" id="wa-new-list-toggle" data-action="waToggleNewList">
-          <span class="wa-list-plus-circle">${icon('Plus')}</span>
-          <span>新建标签</span>
-        </button>
+        <div class="wa-list-top-actions">
+          <button type="button" class="wa-list-new-btn" id="wa-new-list-toggle" data-action="waToggleNewList">
+            <span class="wa-list-plus-circle">${icon('Plus')}</span>
+            <span>新建标签</span>
+          </button>
+          ${myAccounts().some(a => a.state === 'online') ? `<button type="button" class="wa-list-sync-btn" data-action="openwaImportWaLabelsToTags" title="从已连接的 WhatsApp Business 手机端导入已有标签（带 WA 标记的标签勾选/取消将同步到手机）">${icon('RefreshCw')}<span>从 WhatsApp 导入</span></button>` : ''}
+        </div>
         <div class="wa-list-creator" id="wa-list-creator" hidden>
           <div class="wa-list-creator-row">
             <input class="fid-input" id="wa-new-list-name" maxlength="30" placeholder="输入标签名称，如：未回访、待回访、重点" aria-label="新标签名称">
@@ -431,6 +435,7 @@
     dlg.classList.add('wa-list-dialog');
     for (const box of dlg.querySelectorAll('input[data-mixed="1"]')) box.indeterminate = true;
     paintIcons(dlg);
+    if (typeof openwaWarmLabelCatalogs === 'function') openwaWarmLabelCatalogs(records);
     if (!records.length) {
       const box = $('#wa-list-creator');
       if (box) { box.hidden = false; $('#wa-new-list-name')?.focus(); }
@@ -773,7 +778,11 @@
   document.addEventListener('click',e=>{
     const btn=e.target.closest('[data-action]'),nav=e.target.closest('[data-nav]'),action=btn?.dataset.action;
     if(nav?.dataset.nav==='followups')fid.followMode='history';
-    if(action==='openConversation'){fid.waTab='chat';fid.chatOpen=true;}
+    if(action==='openConversation'){
+      fid.waTab='chat';fid.chatOpen=true;
+      const targetC=customer(btn.dataset.id);
+      if(targetC&&Number(targetC.unread)>0&&typeof openwaSetReadState==='function')openwaSetReadState(targetC,false,{silent:true});
+    }
     if(action==='accountInbox'){fid.waTab='chat';fid.chatOpen=false;}
     if(action==='backList')fid.chatOpen=false;
     if(!Object.hasOwn(fidActions,action))return;
@@ -875,21 +884,32 @@
       const updateStar = Boolean(starBox && !starBox.indeterminate && (ids.length === 1 || starBox.dataset.touched === '1'));
       const starVal = Boolean(starBox?.checked);
       let updated = 0;
+      const groupById = new Map(myChatGroups().map(g => [g.id, g]));
+      const waChanges = [];
       for (const id of ids) {
         const c = customer(id);
         if (!c || !myCustomers().includes(c)) continue;
-        const prev = Array.isArray(c.groups) ? c.groups : [];
+        const prev = Array.isArray(c.groups) ? [...c.groups] : [];
+        const prevSet = new Set(prev);
         const next = prev.filter(gid => allowed.has(gid) && !removeIds.has(gid));
         for (const gid of addIds) if (!next.includes(gid)) next.push(gid);
+        const nextSet = new Set(next);
         if (next.length) c.groups = next;
         else delete c.groups;
         if (updateStar) c.star = starVal;
         addActivity(c.id, '更新客户分组');
+        const added = next.filter(gid => !prevSet.has(gid)).map(gid => groupById.get(gid)).filter(Boolean);
+        const removed = prev.filter(gid => !nextSet.has(gid)).map(gid => groupById.get(gid)).filter(Boolean);
+        if (added.length || removed.length) waChanges.push({ c, added, removed });
         updated += 1;
       }
       if (fid.waSelectMode) { fid.waSelectMode = false; fid.waChecked.clear(); }
       persist();close();render();
-      toast(updated > 1 ? `已更新 ${updated} 位客户的分组。` : '客户分组已更新。');
+      const baseMsg = updated > 1 ? `已更新 ${updated} 位客户的分组。` : '客户分组已更新。';
+      toast(baseMsg);
+      if (waChanges.length && typeof openwaSyncChatLabels === 'function') {
+        openwaSyncChatLabels(waChanges, { baseMessage: baseMsg });
+      }
     },
     'fid-tag-assign-form':(f,v)=>{
       const form = $('#fid-tag-assign-form');
@@ -917,18 +937,30 @@
         else removeIds.add(box.value);
       }
       let updated = 0;
+      const tagById = new Map(myTags().map(t => [t.id, t]));
+      const waChanges = [];
       for (const id of ids) {
         const c = customer(id);
         if (!c || !myCustomers().includes(c)) continue;
-        const next = c.tags.filter(t => !removeIds.has(t));
+        const prev = Array.isArray(c.tags) ? [...c.tags] : [];
+        const prevSet = new Set(prev);
+        const next = prev.filter(t => !removeIds.has(t));
         for (const t of addIds) if (!next.includes(t)) next.push(t);
+        const nextSet = new Set(next);
         c.tags = next;
         addActivity(c.id, '更新客户标签');
+        const added = next.filter(tid => !prevSet.has(tid)).map(tid => tagById.get(tid)).filter(Boolean);
+        const removed = prev.filter(tid => !nextSet.has(tid)).map(tid => tagById.get(tid)).filter(Boolean);
+        if (added.length || removed.length) waChanges.push({ c, added, removed });
         updated += 1;
       }
       if (fid.waSelectMode) { fid.waSelectMode = false; fid.waChecked.clear(); }
       persist();close();render();
-      toast(updated > 1 ? `已更新 ${updated} 位客户的标签。` : '客户标签已更新。');
+      const baseMsg = updated > 1 ? `已更新 ${updated} 位客户的标签。` : '客户标签已更新。';
+      toast(baseMsg);
+      if (waChanges.length && typeof openwaSyncChatLabels === 'function') {
+        openwaSyncChatLabels(waChanges, { baseMessage: baseMsg });
+      }
     },
     'fid-customer-search-form':fidApplyCustomerSearch,
     'fid-account-search-form':()=>{Object.assign(fid,{accountField:$('#fid-account-field').value,accountChannel:$('#fid-account-channel').value});ui.accountQuery=$('#account-query').value;ui.accountStatus=$('#account-state').value;fid.accountChecked.clear();ui.pages.accounts=0;render();},

@@ -730,6 +730,17 @@ assert(serveSource.includes("res.setHeader('X-WA-Build', APP_BUILD)"), 'serve.cj
 assert(bootSource.includes("observeBuild(response.headers?.get?.('X-WA-Build'))") && bootSource.includes("bar.id = 'wa-update-banner'"), 'fidelity-boot.js must detect X-WA-Build drift and show non-intrusive update banner');
 assert(fs.existsSync(path.join(__dirname, 'health-audit.cjs')) && fs.existsSync(path.join(__dirname, 'health-audit.test.cjs')), 'post-deploy health-audit script and unit tests must exist');
 assert(read(path.join(__dirname, 'openwa-link.cjs')).includes("'POST /api/wa/send-material': async req => {") && appJs.includes("openwaCall('POST', 'send-material'"), 'server-direct material sending must be implemented and wired into app.js');
+for (const [routeKey, clientPath] of [
+  ["'POST /api/wa/archive': async req => {", "openwaCall('POST', 'archive'"],
+  ["'POST /api/wa/mute': async req => {", "openwaCall('POST', 'mute'"],
+  ["'POST /api/wa/read': async req => {", "openwaCall('POST', 'read'"],
+  ["'POST /api/wa/labels/chat': async req => {", "openwaCall('POST', 'labels/chat'"],
+  ["'POST /api/wa/contact/name': async req => {", "openwaCall('POST', 'contact/name'"],
+  ["'POST /api/wa/chat/clear': async req => {", "openwaCall('POST', 'chat/clear'"],
+  ["'POST /api/wa/chat/delete': async req => {", "openwaCall('POST', 'chat/delete'"],
+]) {
+  assert(read(path.join(__dirname, 'openwa-link.cjs')).includes(routeKey) && appJs.includes(clientPath), `OpenWA sync route ${routeKey} must be implemented and wired into app.js (zero orphan /api/wa/* routes)`);
+}
 // Phase 2 WA-SCRM V2 Omnichannel Hub (SCRM-001 ~ SCRM-006): unified crm.db, V1 cold-backup migration, soft-link
 // merge/unlink, cross-store touchpoint unlock + collision banner, 12-item fingerprints, OMS mirror + persisted
 // automated todo engine, native V2 overlay (zero iframe), RFC 6455 WebSocket, and strict /tech 403 isolation.

@@ -16,7 +16,14 @@
 //   POST /api/wa/forward { account, fromChat, toChats, id }
 //   POST /api/wa/message/pin|unpin|star|delete|edit
 //   POST /api/wa/contact/block { account, chat, block }
-//   GET  /api/wa/labels?account=<id>             WhatsApp Business labels and their chats
+//   POST /api/wa/contact/name  { account, chat, phone?, name }
+//   POST /api/wa/archive       { account, chat, archive }
+//   POST /api/wa/mute          { account, chat, muted, muteUntil? }
+//   POST /api/wa/read          { account, chat, unread }
+//   POST /api/wa/chat/clear    { account, chat }
+//   POST /api/wa/chat/delete   { account, chat }
+//   GET  /api/wa/labels?account=<id>[&chats=0]   WhatsApp Business labels (and optionally their chats)
+//   POST /api/wa/labels/chat   { account, chat, labelId, add }
 //   POST /api/wa/claim   { client }              this page takes the event feed over from any other page
 //   GET  /api/wa/events?after=<seq>&client=<id>&wait=<seconds>
 //   POST /api/wa/hook                            deliveries from OpenWA, stored before they are acknowledged
@@ -111,6 +118,11 @@ const SENT = Symbol('answered');
 const ACCOUNT = /^[A-Za-z0-9]{1,24}$/;
 const MESSAGE = /^[A-Za-z0-9_@.:-]{3,160}$/;
 const CLIENT = /^[A-Za-z0-9_-]{8,64}$/;
+const LABEL_ID = /^[A-Za-z0-9_.:-]{1,64}$/;
+// 2038-01-01T00:00:00Z in epoch ms: fits signed 32-bit Unix seconds when wwebjs converts Date -> s.
+const MUTE_FOREVER_MS = 2145916800000;
+const MUTE_UNTIL_MAX_MS = 4102444800000;
+const CONTACT_NAME_MAX = 100;
 // Direct chats (@c.us / @lid) and WhatsApp groups (@g.us); status broadcasts and channels remain excluded.
 const DIRECT_CHAT = /^[0-9]{5,20}@(c\.us|lid)$/;
 const GROUP_CHAT = /^[0-9]{5,24}(?:-[0-9]{6,15})?@g\.us$/;
@@ -136,6 +148,14 @@ const STATUS = {
 };
 const problem = (code, extra = {}) => Object.assign(new Error(code), { code, ...extra });
 const digits = value => String(value || '').replace(/\D/g, '');
+const mapWaProblem = (answer, { business = false } = {}) => {
+  const msg = String(answer?.body?.message || '');
+  if (answer?.status === 501 || (answer?.status === 400 && (/not supported|LT01/i.test(msg) || (business && /business/i.test(msg))))) return 'not-supported';
+  if (answer?.status === 400) return 'send-refused';
+  if (answer?.status === 404) return 'media-unavailable';
+  if (answer?.status === 409) return 'not-connected';
+  return 'gateway-failed';
+};
 
 // Returns { configured: true, baseUrl, key, hookUrl, hookSecret } or { configured: false, reason }.
 function loadConfig() {
@@ -285,7 +305,15 @@ function present({ seq, account, name, at, body }) {
   if (name === 'sync.chat') {
     const chat = String(d.chatId || '');
     const isGroup = Boolean(d.isGroup) || isGroupChatId(chat);
-    return { ...event, kind: 'chat', chat, name: String(d.name || ''), phone: isGroup ? '' : digits(d.phone), unread: Number(d.unread) || 0, at: Number(d.timestamp) > 0 ? Number(d.timestamp) * 1000 : Date.parse(at), ...(isGroup ? { isGroup: true } : {}), ...(typeof d.pinned === 'boolean' ? { pinned: d.pinned } : {}) };
+    return {
+      ...event, kind: 'chat', chat, name: String(d.name || ''), phone: isGroup ? '' : digits(d.phone),
+      unread: Number(d.unread) || 0, at: Number(d.timestamp) > 0 ? Number(d.timestamp) * 1000 : Date.parse(at),
+      ...(isGroup ? { isGroup: true } : {}),
+      ...(typeof d.pinned === 'boolean' ? { pinned: d.pinned } : {}),
+      ...(typeof d.archived === 'boolean' ? { archived: d.archived } : {}),
+      ...(typeof d.muted === 'boolean' ? { muted: d.muted } : {}),
+      ...(typeof d.muteExpiration === 'number' && d.muteExpiration > 0 ? { muteExpiration: d.muteExpiration } : {}),
+    };
   }
   if (name === 'message.received' || name === 'message.sent' || name === 'sync.message') {
     // Direct chats and WhatsApp groups are delivered; channels, status posts and broadcast lists are left out.
@@ -353,6 +381,9 @@ function openStore(file, now) {
   `);
   try { db.exec('ALTER TABLE chat ADD COLUMN pinned INTEGER'); } catch {}
   try { db.exec('ALTER TABLE chat ADD COLUMN deep_synced INTEGER NOT NULL DEFAULT 0'); } catch {}
+  try { db.exec('ALTER TABLE chat ADD COLUMN archived INTEGER'); } catch {}
+  try { db.exec('ALTER TABLE chat ADD COLUMN muted INTEGER'); } catch {}
+  try { db.exec('ALTER TABLE chat ADD COLUMN unread INTEGER'); } catch {}
   const stamp = () => new Date(now()).toISOString();
   const walTimer = setInterval(() => { try { db.exec('PRAGMA wal_checkpoint(TRUNCATE)'); } catch {} }, 6 * 60 * 60 * 1000);
   walTimer.unref();
@@ -368,18 +399,54 @@ function openStore(file, now) {
     },
     markMessage: (account, id) => db.prepare('INSERT OR IGNORE INTO seen_message (account, id) VALUES (?, ?)').run(account, id),
     hasMessage: (account, id) => Boolean(db.prepare('SELECT 1 FROM seen_message WHERE account = ? AND id = ?').get(account, id)),
-    // What is known of a chat: the time of its newest message here, whether its messages were fetched once, its pin state, and whether deep backfill finished.
-    chat: (account, chat) => db.prepare('SELECT stamp, imported, pinned, deep_synced FROM chat WHERE account = ? AND chat = ?').get(account, chat),
-    keepChat: (account, chat, stamp, imported, pinned = null) => db.prepare('INSERT INTO chat (account, chat, stamp, imported, pinned) VALUES (?, ?, ?, ?, ?) ON CONFLICT(account, chat) DO UPDATE SET stamp = MAX(stamp, excluded.stamp), imported = MAX(imported, excluded.imported), pinned = COALESCE(excluded.pinned, chat.pinned)').run(account, chat, stamp, imported ? 1 : 0, pinned === null ? null : (pinned ? 1 : 0)),
+    // What is known of a chat: newest stamp, imported flag, synced chat flags, and whether deep backfill finished.
+    chat: (account, chat) => db.prepare('SELECT stamp, imported, pinned, deep_synced, archived, muted, unread FROM chat WHERE account = ? AND chat = ?').get(account, chat),
+    keepChat: (account, chat, stamp, imported, pinned = null, archived = null, muted = null, unread = null) => db.prepare(
+      'INSERT INTO chat (account, chat, stamp, imported, pinned, archived, muted, unread) VALUES (?, ?, ?, ?, ?, ?, ?, ?) '
+      + 'ON CONFLICT(account, chat) DO UPDATE SET stamp = MAX(stamp, excluded.stamp), imported = MAX(imported, excluded.imported), '
+      + 'pinned = COALESCE(excluded.pinned, chat.pinned), archived = COALESCE(excluded.archived, chat.archived), '
+      + 'muted = COALESCE(excluded.muted, chat.muted), unread = COALESCE(excluded.unread, chat.unread)'
+    ).run(
+      account, chat, stamp, imported ? 1 : 0,
+      pinned === null ? null : (pinned ? 1 : 0),
+      archived === null ? null : (archived ? 1 : 0),
+      muted === null ? null : (muted ? 1 : 0),
+      unread === null ? null : Math.max(0, Math.trunc(Number(unread) || 0))
+    ),
     pendingDeepChats: account => db.prepare('SELECT chat FROM chat WHERE account = ? AND imported = 1 AND deep_synced < ? ORDER BY stamp DESC').all(account, DEEP_SYNC_VERSION).map(r => r.chat),
     markChatDeepSynced: (account, chat) => db.prepare('UPDATE chat SET deep_synced = ? WHERE account = ? AND chat = ?').run(DEEP_SYNC_VERSION, account, chat),
     setChatPinned: (account, chat, pinned) => db.prepare('UPDATE chat SET pinned = ? WHERE account = ? AND chat = ?').run(pinned ? 1 : 0, account, chat),
+    setChatArchived: (account, chat, archived) => db.prepare('UPDATE chat SET archived = ? WHERE account = ? AND chat = ?').run(archived ? 1 : 0, account, chat),
+    setChatMuted: (account, chat, muted) => db.prepare('UPDATE chat SET muted = ? WHERE account = ? AND chat = ?').run(muted ? 1 : 0, account, chat),
+    setChatUnread: (account, chat, unread) => db.prepare('UPDATE chat SET unread = ? WHERE account = ? AND chat = ?').run(Math.max(0, Math.trunc(Number(unread) || 0)), account, chat),
+    deleteChatRow: (account, chat) => db.prepare('DELETE FROM chat WHERE account = ? AND chat = ?').run(account, chat),
     pinnedChats: account => db.prepare('SELECT chat FROM chat WHERE account = ? AND pinned = 1').all(account).map(r => r.chat),
+    archivedChats: account => db.prepare('SELECT chat FROM chat WHERE account = ? AND archived = 1').all(account).map(r => r.chat),
+    mutedChats: account => db.prepare('SELECT chat FROM chat WHERE account = ? AND muted = 1').all(account).map(r => r.chat),
+    unreadChats: account => {
+      const out = {};
+      for (const r of db.prepare('SELECT chat, unread FROM chat WHERE account = ? AND unread > 0').all(account)) out[r.chat] = r.unread;
+      return out;
+    },
     reconcileAccountPins: (account, pinnedIds) => {
       const set = new Set(pinnedIds);
       const current = db.prepare('SELECT chat FROM chat WHERE account = ? AND pinned = 1').all(account).map(r => r.chat);
       for (const id of current) if (!set.has(id)) db.prepare('UPDATE chat SET pinned = 0 WHERE account = ? AND chat = ?').run(account, id);
       for (const id of set) db.prepare('UPDATE chat SET pinned = 1 WHERE account = ? AND chat = ?').run(account, id);
+    },
+    reconcileAccountStates: (account, { pinnedIds, archivedIds, mutedIds, unreadMap }) => {
+      const syncFlag = (col, ids) => {
+        const set = new Set(ids);
+        const cur = db.prepare(`SELECT chat FROM chat WHERE account = ? AND ${col} = 1`).all(account).map(r => r.chat);
+        for (const id of cur) if (!set.has(id)) db.prepare(`UPDATE chat SET ${col} = 0 WHERE account = ? AND chat = ?`).run(account, id);
+        for (const id of set) db.prepare(`UPDATE chat SET ${col} = 1 WHERE account = ? AND chat = ?`).run(account, id);
+      };
+      syncFlag('pinned', pinnedIds);
+      syncFlag('archived', archivedIds);
+      syncFlag('muted', mutedIds);
+      const curUnread = db.prepare('SELECT chat, unread FROM chat WHERE account = ? AND unread > 0').all(account);
+      for (const r of curUnread) if (!Object.hasOwn(unreadMap, r.chat)) db.prepare('UPDATE chat SET unread = 0 WHERE account = ? AND chat = ?').run(account, r.chat);
+      for (const [id, cnt] of Object.entries(unreadMap)) db.prepare('UPDATE chat SET unread = ? WHERE account = ? AND chat = ?').run(Math.max(0, Math.trunc(Number(cnt) || 0)), account, id);
     },
     // Stores a delivery once; false when its key is already there.
     addEvent({ key, account, name, at, body }) {
@@ -1247,18 +1314,49 @@ function create({ dir, siteId, site, now = () => Date.now(), sync = { every: SYN
         : answer.status === 400 ? 'send-refused' : answer.status === 404 ? 'media-unavailable' : answer.status === 409 ? 'not-connected' : 'gateway-failed';
       throw problem(code);
     },
+    'POST /api/wa/contact/name': async req => {
+      employee(req);
+      const config = settings();
+      const body = await readJson(req);
+      const account = typeof body.account === 'string' ? body.account : '';
+      const chat = typeof body.chat === 'string' ? body.chat : '';
+      const rawName = typeof body.name === 'string' ? body.name.trim() : '';
+      if (!ACCOUNT.test(account) || !DIRECT_CHAT.test(chat) || !rawName) throw problem('invalid-request');
+      if (rawName.length > CONTACT_NAME_MAX) throw problem('too-long');
+      const row = store.account(account);
+      if (!row) throw problem('unknown-account');
+      // OpenWA's whatsapp-web.js adapter passes userPart(contactId) as phoneNumber to saveOrEditAddressbookContact,
+      // so @lid chats MUST be resolved to a real phone number before calling PUT /contacts/:contactId.
+      let num = digits(body.phone);
+      if (num.length < 7 && chat.endsWith('@c.us')) num = digits(chat.split('@')[0]);
+      if (num.length < 7 && chat.endsWith('@lid')) {
+        const lookup = await ask(config, 'GET', `/api/sessions/${row.session}/contacts/${encodeURIComponent(chat)}`);
+        if (lookup.status === 409) throw problem('not-connected');
+        if (lookup.status === 200 && lookup.body && typeof lookup.body === 'object') {
+          num = digits(lookup.body.number || lookup.body.phone);
+        }
+      }
+      if (num.length < 7 || num.length > 15) throw problem('not-supported');
+      const contactId = `${num}@c.us`;
+      const answer = await ask(config, 'PUT', `/api/sessions/${row.session}/contacts/${encodeURIComponent(contactId)}`, { firstName: rawName });
+      if (answer.status === 200 || answer.status === 201 || answer.status === 204) {
+        const synced = answer.body?.success !== false;
+        console.log(`wa contact-name ok account=${row.id} chars=${rawName.length} synced=${synced ? 1 : 0}`);
+        return { ok: true, synced };
+      }
+      throw problem(mapWaProblem(answer));
+    },
     'GET /api/wa/labels': async (req, url) => {
       employee(req);
       const config = settings();
       const account = url.searchParams.get('account') || '';
+      const includeChats = url.searchParams.get('chats') !== '0';
       if (!ACCOUNT.test(account)) throw problem('invalid-request');
       const row = store.account(account);
       if (!row) throw problem('unknown-account');
       const list = await ask(config, 'GET', `/api/sessions/${row.session}/labels`);
       if (list.status !== 200 || !Array.isArray(list.body)) {
-        const code = list.status === 501 || (list.status === 400 && /not supported|business/i.test(String(list.body?.message || ''))) ? 'not-supported'
-          : list.status === 409 ? 'not-connected' : 'gateway-failed';
-        throw problem(code);
+        throw problem(mapWaProblem(list, { business: true }));
       }
       const labels = [];
       for (const raw of list.body.slice(0, 50)) {
@@ -1269,18 +1367,144 @@ function create({ dir, siteId, site, now = () => Date.now(), sync = { every: SYN
         const rawHex = String(raw?.hexColor || '').trim();
         const hexColor = /^#[0-9a-f]{6}$/i.test(rawHex) ? rawHex : '';
         let chats = [];
-        try {
-          const ch = await ask(config, 'GET', `/api/sessions/${row.session}/labels/${encodeURIComponent(id)}/chats`);
-          if (ch.status === 200 && Array.isArray(ch.body)) {
-            chats = ch.body
-              .filter(c => c && !c.isGroup && (c.kind || 'individual') === 'individual' && typeof c.id === 'string' && DIRECT_CHAT.test(c.id))
-              .map(c => c.id);
-          }
-        } catch {}
-        labels.push({ id, name: cleanName, hexColor, chats });
+        if (includeChats) {
+          try {
+            const ch = await ask(config, 'GET', `/api/sessions/${row.session}/labels/${encodeURIComponent(id)}/chats`);
+            if (ch.status === 200 && Array.isArray(ch.body)) {
+              chats = ch.body
+                .filter(c => c && !c.isGroup && (c.kind || 'individual') === 'individual' && typeof c.id === 'string' && DIRECT_CHAT.test(c.id))
+                .map(c => c.id);
+            }
+          } catch {}
+        }
+        labels.push(includeChats ? { id, name: cleanName, hexColor, chats } : { id, name: cleanName, hexColor });
       }
-      console.log(`wa labels ok account=${row.id} count=${labels.length}`);
+      console.log(`wa labels ok account=${row.id} count=${labels.length} chats=${includeChats ? 1 : 0}`);
       return { ok: true, labels };
+    },
+    'POST /api/wa/labels/chat': async req => {
+      employee(req);
+      const config = settings();
+      const body = await readJson(req);
+      const account = typeof body.account === 'string' ? body.account : '';
+      const chat = typeof body.chat === 'string' ? body.chat : '';
+      const labelId = typeof body.labelId === 'string' ? body.labelId.trim() : '';
+      const add = body.add;
+      if (!ACCOUNT.test(account) || !CHAT.test(chat) || !LABEL_ID.test(labelId) || typeof add !== 'boolean') throw problem('invalid-request');
+      const row = store.account(account);
+      if (!row) throw problem('unknown-account');
+      const answer = add
+        ? await ask(config, 'POST', `/api/sessions/${row.session}/labels/chat/${encodeURIComponent(chat)}`, { labelId })
+        : await ask(config, 'DELETE', `/api/sessions/${row.session}/labels/chat/${encodeURIComponent(chat)}/${encodeURIComponent(labelId)}`);
+      if (answer.status === 200 || answer.status === 201 || answer.status === 204) {
+        const synced = answer.body?.success !== false;
+        console.log(`wa label-chat ok account=${row.id} add=${add ? 1 : 0} synced=${synced ? 1 : 0}`);
+        return { ok: true, labelId, add, synced };
+      }
+      throw problem(mapWaProblem(answer, { business: true }));
+    },
+    'POST /api/wa/archive': async req => {
+      employee(req);
+      const config = settings();
+      const body = await readJson(req);
+      const account = typeof body.account === 'string' ? body.account : '';
+      const chat = typeof body.chat === 'string' ? body.chat : '';
+      const archive = body.archive;
+      if (!ACCOUNT.test(account) || !CHAT.test(chat) || typeof archive !== 'boolean') throw problem('invalid-request');
+      const row = store.account(account);
+      if (!row) throw problem('unknown-account');
+      const answer = await ask(config, 'POST', `/api/sessions/${row.session}/chats/archive`, { chatId: chat, archive });
+      if (answer.status === 200 || answer.status === 201) {
+        const synced = answer.body?.success !== false;
+        if (synced) store.setChatArchived(row.id, chat, archive);
+        console.log(`wa archive ok account=${row.id} archive=${archive ? 1 : 0} synced=${synced ? 1 : 0}`);
+        return { ok: true, archive, synced };
+      }
+      throw problem(mapWaProblem(answer));
+    },
+    'POST /api/wa/mute': async req => {
+      employee(req);
+      const config = settings();
+      const body = await readJson(req);
+      const account = typeof body.account === 'string' ? body.account : '';
+      const chat = typeof body.chat === 'string' ? body.chat : '';
+      const muted = body.muted;
+      if (!ACCOUNT.test(account) || !CHAT.test(chat) || typeof muted !== 'boolean') throw problem('invalid-request');
+      let targetUntil = null;
+      if (muted) {
+        if (body.muteUntil === undefined || body.muteUntil === null) {
+          targetUntil = MUTE_FOREVER_MS;
+        } else {
+          const n = body.muteUntil;
+          if (typeof n !== 'number' || !Number.isInteger(n) || n < 1 || n > MUTE_UNTIL_MAX_MS) throw problem('invalid-request');
+          targetUntil = n;
+        }
+      }
+      const row = store.account(account);
+      if (!row) throw problem('unknown-account');
+      const answer = await ask(config, 'POST', `/api/sessions/${row.session}/chats/mute`, { chatId: chat, muteUntil: targetUntil });
+      if (answer.status === 200 || answer.status === 201) {
+        const synced = answer.body?.success !== false;
+        if (synced) store.setChatMuted(row.id, chat, muted);
+        console.log(`wa mute ok account=${row.id} muted=${muted ? 1 : 0} synced=${synced ? 1 : 0}`);
+        return { ok: true, muted, muteUntil: targetUntil, synced };
+      }
+      throw problem(mapWaProblem(answer));
+    },
+    'POST /api/wa/read': async req => {
+      employee(req);
+      const config = settings();
+      const body = await readJson(req);
+      const account = typeof body.account === 'string' ? body.account : '';
+      const chat = typeof body.chat === 'string' ? body.chat : '';
+      const unread = body.unread;
+      if (!ACCOUNT.test(account) || !CHAT.test(chat) || typeof unread !== 'boolean') throw problem('invalid-request');
+      const row = store.account(account);
+      if (!row) throw problem('unknown-account');
+      const endpoint = unread ? 'unread' : 'read';
+      const answer = await ask(config, 'POST', `/api/sessions/${row.session}/chats/${endpoint}`, { chatId: chat });
+      if (answer.status === 200 || answer.status === 201) {
+        const synced = answer.body?.success !== false;
+        if (synced) store.setChatUnread(row.id, chat, unread ? 1 : 0);
+        console.log(`wa read ok account=${row.id} unread=${unread ? 1 : 0} synced=${synced ? 1 : 0}`);
+        return { ok: true, unread, synced };
+      }
+      throw problem(mapWaProblem(answer));
+    },
+    'POST /api/wa/chat/clear': async req => {
+      employee(req);
+      const config = settings();
+      const body = await readJson(req);
+      const account = typeof body.account === 'string' ? body.account : '';
+      const chat = typeof body.chat === 'string' ? body.chat : '';
+      if (!ACCOUNT.test(account) || !CHAT.test(chat)) throw problem('invalid-request');
+      const row = store.account(account);
+      if (!row) throw problem('unknown-account');
+      const answer = await ask(config, 'DELETE', `/api/sessions/${row.session}/chats/${encodeURIComponent(chat)}/messages`);
+      if (answer.status === 200 || answer.status === 201 || answer.status === 204) {
+        const synced = answer.body?.success !== false;
+        console.log(`wa chat-clear ok account=${row.id} synced=${synced ? 1 : 0}`);
+        return { ok: true, synced };
+      }
+      throw problem(mapWaProblem(answer));
+    },
+    'POST /api/wa/chat/delete': async req => {
+      employee(req);
+      const config = settings();
+      const body = await readJson(req);
+      const account = typeof body.account === 'string' ? body.account : '';
+      const chat = typeof body.chat === 'string' ? body.chat : '';
+      if (!ACCOUNT.test(account) || !CHAT.test(chat)) throw problem('invalid-request');
+      const row = store.account(account);
+      if (!row) throw problem('unknown-account');
+      const answer = await ask(config, 'POST', `/api/sessions/${row.session}/chats/delete`, { chatId: chat });
+      if (answer.status === 200 || answer.status === 201 || answer.status === 204) {
+        const synced = answer.body?.success !== false;
+        if (synced) store.deleteChatRow(row.id, chat);
+        console.log(`wa chat-delete ok account=${row.id} synced=${synced ? 1 : 0}`);
+        return { ok: true, synced };
+      }
+      throw problem(mapWaProblem(answer));
     },
     'POST /api/wa/pin': async req => {
       employee(req);
@@ -1306,8 +1530,19 @@ function create({ dir, siteId, site, now = () => Date.now(), sync = { every: SYN
       signedIn(req);
       const config = loadConfig();
       const accounts = {};
+      const states = {};
       const rows = store.accounts();
-      for (const row of rows) accounts[row.id] = store.pinnedChats(row.id);
+      for (const row of rows) {
+        const pinned = store.pinnedChats(row.id);
+        accounts[row.id] = pinned;
+        states[row.id] = {
+          pinned,
+          archived: store.archivedChats(row.id),
+          muted: store.mutedChats(row.id),
+          unread: store.unreadChats(row.id),
+          muteExpiration: {},
+        };
+      }
       const wantLive = url.searchParams.get('live') === '1';
       if (wantLive && config.configured && rows.length && now() - lastPinSyncAt >= 10000) {
         lastPinSyncAt = now();
@@ -1315,18 +1550,27 @@ function create({ dir, siteId, site, now = () => Date.now(), sync = { every: SYN
           try {
             const list = await ask(config, 'GET', `/api/sessions/${row.session}/chats?limit=1000`);
             if (list.status !== 200 || !Array.isArray(list.body)) continue;
-            const livePinned = [];
+            const livePinned = [], liveArchived = [], liveMuted = [], liveUnread = {}, liveMuteExp = {};
             for (const chat of list.body) {
               const id = String(chat.id || '');
               if (!isAllowedChatKind(id, chat.kind, chat.isGroup)) continue;
               if (chat.pinned) livePinned.push(id);
+              if (chat.archived) liveArchived.push(id);
+              if (chat.muted) {
+                liveMuted.push(id);
+                const exp = Number(chat.muteExpiration) || 0;
+                if (exp > 0) liveMuteExp[id] = exp;
+              }
+              const u = Math.max(0, Math.trunc(Number(chat.unreadCount) || 0));
+              if (u > 0) liveUnread[id] = u;
             }
-            store.reconcileAccountPins(row.id, livePinned);
+            store.reconcileAccountStates(row.id, { pinnedIds: livePinned, archivedIds: liveArchived, mutedIds: liveMuted, unreadMap: liveUnread });
             accounts[row.id] = livePinned;
+            states[row.id] = { pinned: livePinned, archived: liveArchived, muted: liveMuted, unread: liveUnread, muteExpiration: liveMuteExp };
           } catch {}
         }
       }
-      return { ok: true, accounts };
+      return { ok: true, accounts, states };
     },
     'POST /api/wa/sync': async req => {
       employee(req);
@@ -1563,13 +1807,34 @@ function create({ dir, siteId, site, now = () => Date.now(), sync = { every: SYN
         const isGroup = Boolean(chat.isGroup) || chat.kind === 'group' || isGroupChatId(id);
         const known = store.chat(account, id);
         const pinned = chat.pinned ? 1 : 0;
+        const archived = chat.archived ? 1 : 0;
+        const muted = chat.muted ? 1 : 0;
+        const unread = Math.max(0, Math.trunc(Number(chat.unreadCount) || 0));
+        const muteExp = muted && Number(chat.muteExpiration) > 0 ? Math.trunc(Number(chat.muteExpiration)) : 0;
         const pinChanged = Boolean(known?.imported) && ((known.pinned === 1) !== Boolean(pinned));
+        const archChanged = Boolean(known?.imported) && (known.archived === null ? Boolean(archived) : (known.archived === 1) !== Boolean(archived));
+        const muteChanged = Boolean(known?.imported) && (known.muted === null ? Boolean(muted) : (known.muted === 1) !== Boolean(muted));
+        const unreadChanged = Boolean(known?.imported) && known.unread !== null && known.unread !== unread;
         if (known?.imported && stamp <= known.stamp) {
-          if (!pinChanged) continue;
+          if (!pinChanged && !archChanged && !muteChanged && !unreadChanged) {
+            if (known.archived === null || known.muted === null || known.unread === null) {
+              store.keepChat(account, id, stamp, true, pinned, archived, muted, unread);
+            }
+            continue;
+          }
           const at = new Date(now()).toISOString();
           const phone = isGroup ? '' : (id.endsWith('@c.us') ? id.split('@')[0] : '');
-          store.addEvent({ key: `chat_pin_${account}_${id}_${pinned}_${now()}`, account, name: 'sync.chat', at, body: JSON.stringify({ chatId: id, name: String(chat.name || ''), phone, unread: Number(chat.unreadCount) || 0, timestamp: stamp, pinned: Boolean(pinned), ...(isGroup ? { isGroup: true } : {}) }) });
-          store.keepChat(account, id, stamp, true, pinned);
+          store.addEvent({
+            key: `chat_state_${account}_${id}_${pinned}_${archived}_${muted}_${unread}_${now()}`,
+            account, name: 'sync.chat', at,
+            body: JSON.stringify({
+              chatId: id, name: String(chat.name || ''), phone, unread, timestamp: stamp,
+              pinned: Boolean(pinned), archived: Boolean(archived), muted: Boolean(muted),
+              ...(muteExp > 0 ? { muteExpiration: muteExp } : {}),
+              ...(isGroup ? { isGroup: true } : {}),
+            }),
+          });
+          store.keepChat(account, id, stamp, true, pinned, archived, muted, unread);
           wake();
           continue;
         }
@@ -1582,7 +1847,9 @@ function create({ dir, siteId, site, now = () => Date.now(), sync = { every: SYN
         const phone = isGroup ? '' : (contact ? digits(contact.status === 200 ? contact.body?.number : '') : id.split('@')[0]);
         const at = new Date(now()).toISOString();
         const pinField = pinned ? { pinned: true } : known?.pinned === 1 ? { pinned: false } : {};
-        store.addEvent({ key: `chat_${account}_${id}_${stamp}`, account, name: 'sync.chat', at, body: JSON.stringify({ chatId: id, name: String(chat.name || ''), phone, unread: Number(chat.unreadCount) || 0, timestamp: stamp, ...(isGroup ? { isGroup: true } : {}), ...pinField }) });
+        const archField = archived ? { archived: true } : known?.archived === 1 ? { archived: false } : {};
+        const muteField = muted ? { muted: true, ...(muteExp > 0 ? { muteExpiration: muteExp } : {}) } : known?.muted === 1 ? { muted: false } : {};
+        store.addEvent({ key: `chat_${account}_${id}_${stamp}`, account, name: 'sync.chat', at, body: JSON.stringify({ chatId: id, name: String(chat.name || ''), phone, unread, timestamp: stamp, ...(isGroup ? { isGroup: true } : {}), ...pinField, ...archField, ...muteField }) });
         // First time importing a group chat: ignore seen_message so messages whose earlier webhooks were dropped
         // before group support existed are cleanly backfilled (event.key hist_<account>_<id> stays idempotent).
         const firstGroupImport = isGroup && !known?.imported;
@@ -1595,7 +1862,7 @@ function create({ dir, siteId, site, now = () => Date.now(), sync = { every: SYN
             messages += 1;
           }
         }
-        store.keepChat(account, id, stamp, true, pinned);
+        store.keepChat(account, id, stamp, true, pinned, archived, muted, unread);
         chats += 1;
         wake();
         if (sync.pause) await sleepDrainable(sync.pause);

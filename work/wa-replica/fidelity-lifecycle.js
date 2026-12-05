@@ -1524,6 +1524,7 @@
     c.unread = 0;
     persist();
     render();
+    if (Number(prevUnread) > 0 && typeof openwaSetReadState === 'function') openwaSetReadState(c, false, { silent: true });
     toast(isRecontact ? `已将「${c.name}」的复联标为无需回复（客户下次来信自动恢复）。` : `已将「${c.name}」移出待我回复（客户下次来信自动恢复）。`, () => {
       if (prevAck) c.ackAt = prevAck;
       else delete c.ackAt;
@@ -1577,39 +1578,71 @@
     lcChatMenuClose();
     if (!c) return;
     const prev = Boolean(c.archived);
-    if (prev) delete c.archived;
+    const next = !prev;
+    if (prev) { delete c.archived; delete c.waArchived; }
     else c.archived = true;
     if (prev && ui.conversationFilter === 'archived' && !myCustomers().some(x => x.archived)) {
       ui.conversationFilter = 'all';
     }
     persist();
     render();
-    toast(prev ? `已取消归档「${c.name}」` : `已归档「${c.name}」`, () => {
-      if (prev) c.archived = true; else delete c.archived;
-      persist(); render();
-      toast('已撤销归档操作');
-    });
+    const undo = () => {
+      if (prev) c.archived = true;
+      else { delete c.archived; delete c.waArchived; }
+      persist();
+      render();
+      if (typeof openwaCanSyncChat === 'function' && openwaCanSyncChat(c) && typeof openwaArchiveChat === 'function') {
+        openwaArchiveChat(c, prev);
+      } else {
+        toast('已撤销归档操作');
+      }
+    };
+    if (typeof openwaCanSyncChat === 'function' && openwaCanSyncChat(c) && typeof openwaArchiveChat === 'function') {
+      openwaArchiveChat(c, next, undo);
+    } else {
+      toast(prev ? `已取消归档「${c.name}」（仅 SCRM 本地）` : `已归档「${c.name}」（仅 SCRM 本地）`, undo);
+    }
   }
   function lcToggleMuteChat(id) {
     const c = customer(id);
     lcChatMenuClose();
     if (!c) return;
-    const prev = Boolean(c.muted);
-    if (prev) delete c.muted;
-    else c.muted = true;
+    if (c.muted) {
+      delete c.muted;
+      delete c.waMuted;
+      delete c.muteUntil;
+      persist();
+      render();
+      if (typeof openwaCanSyncChat === 'function' && openwaCanSyncChat(c) && typeof openwaMuteChat === 'function') {
+        openwaMuteChat(c, false, null);
+      } else {
+        toast(`已恢复「${c.name}」的通知（仅 SCRM 本地）`);
+      }
+      return;
+    }
+    if (typeof openwaOpenMuteModal === 'function') {
+      openwaOpenMuteModal(c);
+      return;
+    }
+    c.muted = true;
     persist();
     render();
-    toast(prev ? `已恢复「${c.name}」的通知` : `已静音「${c.name}」的通知`);
+    toast(`已静音「${c.name}」的通知`);
   }
   function lcToggleUnreadChat(id) {
     const c = customer(id);
     lcChatMenuClose();
     if (!c) return;
     const wasUnread = Number(c.unread) > 0;
-    c.unread = wasUnread ? 0 : 1;
+    const nextUnread = !wasUnread;
+    c.unread = nextUnread ? 1 : 0;
     persist();
     render();
-    toast(wasUnread ? `已将「${c.name}」标为已读` : `已将「${c.name}」标为未读`);
+    if (typeof openwaCanSyncChat === 'function' && openwaCanSyncChat(c) && typeof openwaSetReadState === 'function') {
+      openwaSetReadState(c, nextUnread, { silent: false });
+    } else {
+      toast(wasUnread ? `已将「${c.name}」标为已读（仅 SCRM 本地）` : `已将「${c.name}」标为未读（仅 SCRM 本地）`);
+    }
   }
   function lcToggleStarChat(id) {
     const c = customer(id);
@@ -1620,19 +1653,44 @@
     render();
     toast(c.star ? `已将「${c.name}」添加到“特别关注”` : `已将「${c.name}」移出“特别关注”`);
   }
+  function lcPhoneSyncCheckHTML(inputId, labelText, canSync) {
+    return `<label class="wa-sync-check${canSync ? '' : ' is-disabled'}">
+      <input type="checkbox" id="${esc(inputId)}" ${canSync ? '' : 'disabled'}>
+      <span>
+        <strong>${esc(labelText)}</strong>
+        <small>${canSync ? '默认不勾选。勾选后将同步删除 WhatsApp 手机端记录，操作不可恢复。' : '当前号码未连接或无 WhatsApp 会话，暂只能操作 SCRM 站内数据。'}</small>
+      </span>
+    </label>`;
+  }
   function lcClearChatMessages(id) {
     const c = customer(id);
     lcChatMenuClose();
     if (!c) return;
-    fidConfirm('清空聊天记录', `确定清空与「${c.name}」在当前工作区内的聊天消息吗？\n\n· 客户档案与订单记录会完整保留\n· 不会删除手机端 WhatsApp 的历史消息`, '确认清空', 'lcClearChatDo', c.id);
+    const canSync = typeof openwaCanSyncChat === 'function' && openwaCanSyncChat(c);
+    const body = `<div class="modal-body wa-remove-dialog">
+      <p class="fid-field-help" style="margin:0 0 10px">确定清空与「${esc(c.name)}」在当前工作区内的聊天消息吗？客户档案与订单记录会完整保留。</p>
+      ${lcPhoneSyncCheckHTML('wa-clear-sync-phone', '同时清空手机端 WhatsApp 聊天记录（不可恢复）', canSync)}
+    </div>`;
+    fidDialog('清空聊天记录', body, `<button type="button" class="wa-list-cancel" data-action="close">取消</button><button type="button" class="wa-del-confirm" data-action="lcClearChatDo" data-id="${esc(c.id)}">确认清空</button>`);
+    const dlg = $('#dialog');
+    dlg.classList.remove('wa-list-dialog');
+    dlg.classList.add('wa-msg-dialog');
   }
   function lcRemoveChatPrompt(id) {
     const c = customer(id);
     lcChatMenuClose();
     if (!c) return;
     const isGroup = openwaIsGroup(c);
+    const canSync = typeof openwaCanSyncChat === 'function' && openwaCanSyncChat(c);
     if (isGroup) {
-      fidConfirm('删除群聊会话', `确定从当前工作区移除群聊「${c.name}」吗？（不会退出或删除手机端群聊，有新消息时会重新出现。）`, '确认删除', 'lcDeleteChatOnlyDo', c.id);
+      const body = `<div class="modal-body wa-remove-dialog">
+        <p class="fid-field-help" style="margin:0 0 10px">确定从当前工作区移除群聊「${esc(c.name)}」吗？不会退出群聊，有新消息时会重新出现。</p>
+        ${lcPhoneSyncCheckHTML('wa-delete-sync-phone', '同时删除手机端 WhatsApp 群聊会话（不可恢复）', canSync)}
+      </div>`;
+      fidDialog('删除群聊会话', body, `<button type="button" class="wa-list-cancel" data-action="close">取消</button><button type="button" class="wa-del-confirm" data-action="lcDeleteChatOnlyDo" data-id="${esc(c.id)}">确认删除</button>`);
+      const dlg = $('#dialog');
+      dlg.classList.remove('wa-list-dialog');
+      dlg.classList.add('wa-msg-dialog');
       return;
     }
     const hasCrmV2 = Boolean(window.WA_CRM_V2);
@@ -1649,7 +1707,7 @@
       ? '同时删除该会话、本地待办，并从<b>「客户列表」主档</b>中移除该客户（不可撤销）。'
       : '从当前工作区删除该会话、本地消息缓存、待办及客户记录（不可撤销；对方再来信时会重建）。';
     modal(`删除会话 / 移除客户 · ${esc(c.name)}`, `<div class="modal-body wa-remove-dialog">
-      <p class="fid-field-help" style="margin:0 0 12px">请选择处理方式（均不会删除手机端 WhatsApp 历史消息）：</p>
+      <p class="fid-field-help" style="margin:0 0 12px">请选择处理方式：</p>
       <div class="wa-remove-options">
         ${keepOpt}
         <button type="button" class="wa-remove-opt is-danger" data-action="lcRemoveCustomerFullDo" data-id="${esc(c.id)}">
@@ -1657,6 +1715,7 @@
           <small>${fullDesc}</small>
         </button>
       </div>
+      ${lcPhoneSyncCheckHTML('wa-delete-sync-phone', '同时删除手机端 WhatsApp 会话（不可恢复）', canSync)}
     </div><div class="modal-foot"><button type="button" class="fid-btn" data-action="close">取消</button></div>`);
   }
   function lcPurgeLocalChat(id) {
@@ -1684,31 +1743,67 @@
     lcToggleStarChat,
     lcClearChatMessages,
     lcRemoveChatPrompt,
-    lcClearChatDo: id => {
+    lcClearChatDo: async (id, btn) => {
       const c = customer(id);
-      if (!c) return;
+      if (!c) { close(); return; }
+      const syncPhone = Boolean($('#wa-clear-sync-phone')?.checked || $('#wa-delete-sync-phone')?.checked);
+      if (syncPhone && typeof openwaClearChatRemote === 'function') {
+        const prevText = btn?.textContent || '';
+        if (btn) { btn.disabled = true; btn.textContent = '清空中…'; }
+        const res = await openwaClearChatRemote(c);
+        if (!res.ok) {
+          if (btn) { btn.disabled = false; btn.textContent = prevText; }
+          return toast(res.message);
+        }
+      }
       data.messages[id] = [];
       c.preview = '聊天记录已清空';
       c.unread = 0;
       persist();
       close();
       render();
-      toast(`已清空「${c.name}」的本地聊天记录`);
+      toast(syncPhone ? `已清空「${c.name}」的聊天记录（已同步清空 WhatsApp 手机端）` : `已清空「${c.name}」的本地聊天记录`);
     },
-    lcDeleteChatOnlyDo: id => {
+    lcDeleteChatOnlyDo: async (id, btn) => {
+      const c = customer(id);
+      if (!c) { close(); return; }
+      const syncPhone = Boolean($('#wa-delete-sync-phone')?.checked);
+      if (syncPhone && typeof openwaDeleteChatRemote === 'function') {
+        const btns = [...($('#dialog')?.querySelectorAll('button') || [])];
+        btns.forEach(b => { b.disabled = true; });
+        const res = await openwaDeleteChatRemote(c);
+        if (!res.ok) {
+          btns.forEach(b => { b.disabled = false; });
+          return toast(res.message);
+        }
+      }
       const removed = lcPurgeLocalChat(id);
       close();
-      if (removed) toast(`已删除「${removed.name}」的会话（客户档案已保留）`);
+      if (removed) {
+        toast(syncPhone
+          ? `已删除「${removed.name}」的会话（已同步删除 WhatsApp 手机端，客户档案已保留）`
+          : `已删除「${removed.name}」的会话（客户档案已保留）`);
+      }
     },
     lcRemoveCustomerFullDo: async id => {
       const c = customer(id);
       if (!c) { close(); return; }
+      const syncPhone = Boolean($('#wa-delete-sync-phone')?.checked);
+      if (syncPhone && typeof openwaDeleteChatRemote === 'function') {
+        const btns = [...($('#dialog')?.querySelectorAll('button') || [])];
+        btns.forEach(b => { b.disabled = true; });
+        const res = await openwaDeleteChatRemote(c);
+        if (!res.ok) {
+          btns.forEach(b => { b.disabled = false; });
+          return toast(res.message);
+        }
+      }
       const snap = { phone: c.phone || '', email: c.email || '', legacyId: c.id, name: c.name };
       lcPurgeLocalChat(id);
       close();
       try {
         await window.WA_CRM_V2?.deleteCustomerByIdentity?.(snap);
-        toast(`已移除客户「${snap.name}」及其会话`);
+        toast(syncPhone ? `已移除客户「${snap.name}」及其会话（已同步删除 WhatsApp 手机端）` : `已移除客户「${snap.name}」及其会话`);
       } catch (err) {
         toast(`会话已移除，主档清理失败：${err?.message || '请稍后重试'}`);
       }
@@ -2361,12 +2456,18 @@
       persist();
       render();
       lcRefreshOpenDossier(c.id);
+      if (removed && typeof openwaSyncChatLabels === 'function') {
+        openwaSyncChatLabels([{ c, added: [], removed: [removed] }], { silent: true });
+      }
       toast(`已移除标签「${removed?.name || ''}」。`, () => {
         if (!c.tags.includes(id)) c.tags.push(id);
         lcLog(c.id, 'profile', `撤销移除标签「${removed?.name || ''}」`);
         persist();
         render();
         lcRefreshOpenDossier(c.id);
+        if (removed && typeof openwaSyncChatLabels === 'function') {
+          openwaSyncChatLabels([{ c, added: [removed], removed: [] }], { silent: true });
+        }
       });
     },
     lcQuickDue: hours => {
@@ -2383,10 +2484,12 @@
       ui.conversationFilter = 'all';
       if (ui.account !== 'all' && c.account !== ui.account) ui.account = 'all';
       ui.mobileChat = true;
+      const wasUnread = Number(c.unread) > 0;
       c.unread = 0;
       ui.profileTab = 'details';
       if ($('#dialog')?.open) close();
       persist();
+      if (wasUnread && typeof openwaSetReadState === 'function') openwaSetReadState(c, false, { silent: true });
       if (ui.view !== 'inbox') navigate('inbox');
       else render();
       requestAnimationFrame(() => document.querySelector('.conversation.selected')?.scrollIntoView({ block: 'nearest' }));

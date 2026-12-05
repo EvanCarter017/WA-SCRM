@@ -27,7 +27,7 @@ for (const level of ['log', 'error']) {
 }
 
 // ---- the stand-in for OpenWA ----
-const gw = { sessions: new Map(), hooks: new Map(), sends: [], files: [], reacts: [], pins: [], pinLimit: false, msgActions: [], blocks: [], labels: new Map(), labelChats: new Map(), groups: new Map(), pinUnsupported: false, calls: [], sendMode: 'ok', replies: new Map(), chats: new Map(), history: new Map(), contacts: new Map(), registered: new Map(), media: new Map(), pictures: new Map() };
+const gw = { sessions: new Map(), hooks: new Map(), sends: [], files: [], reacts: [], pins: [], pinLimit: false, chatOps: [], contactNames: [], labelOps: [], labelUnsupported: false, msgActions: [], blocks: [], labels: new Map(), labelChats: new Map(), groups: new Map(), pinUnsupported: false, calls: [], sendMode: 'ok', replies: new Map(), chats: new Map(), history: new Map(), contacts: new Map(), registered: new Map(), media: new Map(), pictures: new Map() };
 const uuid = () => crypto.randomUUID();
 const gwSession = name => ({ id: uuid(), name, status: 'created', phone: null, pushName: null, connectedAt: null, lastActive: null, createdAt: new Date(clock).toISOString(), updatedAt: new Date(clock).toISOString(), lastError: null, restriction: null, engineLoaded: false });
 const publicHook = ({ secret, ...hook }) => hook;
@@ -127,6 +127,12 @@ const gateway = http.createServer((req, res) => {
       gw.blocks.push({ sessionId, method: req.method, contactId: decodeURIComponent(third) });
       return answer(200, { ok: true });
     }
+    if (action === 'contacts' && third && !fourth && req.method === 'PUT') {
+      if (!started) return fail(400, 'Bad Request', `Session '${sessionId}' is not active`);
+      if (session.status !== 'ready') return fail(409, 'Conflict', 'Session is not connected. The WhatsApp client is not ready.');
+      gw.contactNames.push({ sessionId, contactId: decodeURIComponent(third), body });
+      return answer(200, { success: true, message: 'saved' });
+    }
     if (action === 'contacts') return gw.contacts.has(decodeURIComponent(third)) ? answer(200, gw.contacts.get(decodeURIComponent(third))) : fail(404, 'Not Found', 'Contact not found');
     if (action === 'groups' && third && !fourth) {
       if (!started) return fail(400, 'Bad Request', `Session '${sessionId}' is not active`);
@@ -138,6 +144,17 @@ const gateway = http.createServer((req, res) => {
       if (!started) return fail(400, 'Bad Request', `Session '${sessionId}' is not active`);
       if (session.status !== 'ready') return fail(409, 'Conflict', 'Session is not connected. The WhatsApp client is not ready.');
       if (!third) return answer(200, gw.labels.get(sessionId) || []);
+      if (third === 'chat' && fourth) {
+        if (gw.labelUnsupported) return fail(400, 'Bad Request', 'LT01 chat labels unsupported on non-business account');
+        if (req.method === 'POST' && !fifth) {
+          gw.labelOps.push({ sessionId, method: 'POST', chatId: decodeURIComponent(fourth), labelId: body?.labelId });
+          return answer(200, { success: true });
+        }
+        if (req.method === 'DELETE' && fifth) {
+          gw.labelOps.push({ sessionId, method: 'DELETE', chatId: decodeURIComponent(fourth), labelId: decodeURIComponent(fifth) });
+          return answer(200, { success: true });
+        }
+      }
       if (fourth === 'chats') return answer(200, gw.labelChats.get(`${sessionId}:${decodeURIComponent(third)}`) || []);
     }
     if (action === 'messages' && /^(send-(text|image|video|audio|document)|reply)$/.test(third) && !fourth) {
@@ -172,6 +189,18 @@ const gateway = http.createServer((req, res) => {
       gw.pins.push({ sessionId, body });
       const ok = !body.pin || !gw.pinLimit;
       return answer(200, { success: ok });
+    }
+    if (action === 'chats' && ['archive', 'mute', 'read', 'unread', 'delete'].includes(third) && !fourth && req.method === 'POST') {
+      if (!started) return fail(400, 'Bad Request', `Session '${sessionId}' is not active`);
+      if (session.status !== 'ready') return fail(409, 'Conflict', 'Session is not connected. The WhatsApp client is not ready.');
+      gw.chatOps.push({ sessionId, op: third, body });
+      return answer(200, { success: true });
+    }
+    if (action === 'chats' && third && fourth === 'messages' && req.method === 'DELETE') {
+      if (!started) return fail(400, 'Bad Request', `Session '${sessionId}' is not active`);
+      if (session.status !== 'ready') return fail(409, 'Conflict', 'Session is not connected. The WhatsApp client is not ready.');
+      gw.chatOps.push({ sessionId, op: 'clear', chatId: decodeURIComponent(third) });
+      return answer(200, { success: true });
     }
     return fail(404, 'Not Found', 'Cannot ' + req.method + ' ' + req.url);
   });
@@ -1718,4 +1747,118 @@ test('POST /api/wa/send-material reads stored material from local disk with zero
   // Log records via=material and byte size, never file name, caption, or phone number
   const mLog = logged.findLast(line => line.includes('via=material'));
   assert.equal(mLog, `wa send ok account=a1 file=image bytes=${jpegBytes.length} via=material`);
+});
+
+test('six OpenWA chat/contact/label sync routes + bidirectional states reconciliation without history refetch', async () => {
+  useSettings(good());
+  const session = gwSessionOf('a1');
+  session.status = 'ready';
+  const chat = '15550003333@c.us';
+  const lid = '222333444555666@lid';
+  const lidUnknown = '999888777666555@lid';
+  const grp = '1203630999888777@g.us';
+  const sup = await member('sync_sup', 'supervisor', null);
+  gw.chatOps.length = 0;
+  gw.contactNames.length = 0;
+  gw.labelOps.length = 0;
+  gw.labelUnsupported = false;
+  gw.contacts.set(lid, { id: lid, number: '13035559876' });
+  gw.contacts.delete(lidUnknown);
+
+  // Seed chat row via sync
+  const t = 1796100000;
+  gw.chats.set(session.id, [
+    { id: chat, name: 'Sync Target', isGroup: false, kind: 'individual', unreadCount: 0, timestamp: t, pinned: false, archived: false, muted: false },
+  ]);
+  gw.history.set(chat, []);
+  await link.sync('a1');
+
+  // 1. Archive & unarchive
+  assert.equal((await call('/api/wa/archive', { method: 'POST', body: { account: 'a1', chat, archive: true } })).status, 401);
+  assert.equal((await call('/api/wa/archive', { method: 'POST', cookie: sup, body: { account: 'a1', chat, archive: true } })).status, 403);
+  assert.deepEqual((await post('/api/wa/archive', { account: 'a1', chat, archive: true })).json, { ok: true, archive: true, synced: true });
+  assert.deepEqual(link.store.archivedChats('a1'), [chat]);
+  assert.deepEqual((await post('/api/wa/archive', { account: 'a1', chat, archive: false })).json, { ok: true, archive: false, synced: true });
+  assert.deepEqual(link.store.archivedChats('a1'), []);
+  assert.equal((await post('/api/wa/archive', { account: 'a1', chat, archive: 'yes' })).status, 400);
+
+  // 2. Mute (custom 8h, default forever = 2145916800000, unmute null, invalid bounds)
+  const eightH = clock + 8 * 3600 * 1000;
+  assert.deepEqual((await post('/api/wa/mute', { account: 'a1', chat, muted: true, muteUntil: eightH })).json, { ok: true, muted: true, muteUntil: eightH, synced: true });
+  assert.deepEqual(link.store.mutedChats('a1'), [chat]);
+  assert.deepEqual((await post('/api/wa/mute', { account: 'a1', chat, muted: true })).json, { ok: true, muted: true, muteUntil: 2145916800000, synced: true });
+  assert.deepEqual((await post('/api/wa/mute', { account: 'a1', chat, muted: false })).json, { ok: true, muted: false, muteUntil: null, synced: true });
+  assert.deepEqual(link.store.mutedChats('a1'), []);
+  assert.equal((await post('/api/wa/mute', { account: 'a1', chat, muted: true, muteUntil: Number.MAX_SAFE_INTEGER })).status, 400);
+  assert.equal((await post('/api/wa/mute', { account: 'a1', chat, muted: true, muteUntil: 0 })).status, 400);
+  assert.equal((await post('/api/wa/mute', { account: 'a1', chat, muted: true, muteUntil: 123.5 })).status, 400);
+
+  // 3. Mark unread / read
+  assert.deepEqual((await post('/api/wa/read', { account: 'a1', chat, unread: true })).json, { ok: true, unread: true, synced: true });
+  assert.deepEqual(link.store.unreadChats('a1'), { [chat]: 1 });
+  assert.deepEqual((await post('/api/wa/read', { account: 'a1', chat, unread: false })).json, { ok: true, unread: false, synced: true });
+  assert.deepEqual(link.store.unreadChats('a1'), {});
+
+  // 4. Labels catalog (chats=0 skips per-label /chats calls) & add/remove label on chat + LT01 -> 501
+  gw.labels.set(session.id, [
+    { id: '10', name: 'VIP', hexColor: '#10b981' },
+    { id: '11', name: '\u200e系统内置', hexColor: '' },
+  ]);
+  const callsBefore = gw.calls.length;
+  const catRes = await call('/api/wa/labels?account=a1&chats=0', { cookie: lin });
+  assert.deepEqual([catRes.status, catRes.json], [200, { ok: true, labels: [{ id: '10', name: 'VIP', hexColor: '#10b981' }] }]);
+  assert.equal(gw.calls.slice(callsBefore).filter(c => c.includes('/chats')).length, 0, 'chats=0 must skip per-label chats queries');
+
+  assert.deepEqual((await post('/api/wa/labels/chat', { account: 'a1', chat, labelId: '10', add: true })).json, { ok: true, labelId: '10', add: true, synced: true });
+  assert.deepEqual((await post('/api/wa/labels/chat', { account: 'a1', chat, labelId: '10', add: false })).json, { ok: true, labelId: '10', add: false, synced: true });
+  assert.deepEqual(gw.labelOps.map(x => [x.method, x.chatId, x.labelId]), [['POST', chat, '10'], ['DELETE', chat, '10']]);
+  gw.labelUnsupported = true;
+  assert.equal((await post('/api/wa/labels/chat', { account: 'a1', chat, labelId: '10', add: true })).status, 501);
+  gw.labelUnsupported = false;
+  assert.equal((await post('/api/wa/labels/chat', { account: 'a1', chat, labelId: 'bad/id', add: true })).status, 400);
+
+  // 5. Contact rename: @c.us direct, @lid with phone, @lid resolved via OpenWA lookup, unknown @lid -> 501, group -> 400, no PII logged
+  const logsBefore = logged.length;
+  assert.deepEqual((await post('/api/wa/contact/name', { account: 'a1', chat, name: 'Alice VIP' })).json, { ok: true, synced: true });
+  assert.deepEqual((await post('/api/wa/contact/name', { account: 'a1', chat: lid, phone: '+1 (787) 555-0199', name: 'Bob PR' })).json, { ok: true, synced: true });
+  assert.deepEqual((await post('/api/wa/contact/name', { account: 'a1', chat: lid, name: 'Carol Resolved' })).json, { ok: true, synced: true });
+  assert.equal((await post('/api/wa/contact/name', { account: 'a1', chat: lidUnknown, name: 'No Phone' })).status, 501);
+  assert.equal((await post('/api/wa/contact/name', { account: 'a1', chat: grp, name: 'Group Bad' })).status, 400);
+  assert.equal((await post('/api/wa/contact/name', { account: 'a1', chat, name: 'x'.repeat(101) })).status, 413);
+  assert.deepEqual(gw.contactNames.map(x => [x.contactId, x.body]), [
+    ['15550003333@c.us', { firstName: 'Alice VIP' }],
+    ['17875550199@c.us', { firstName: 'Bob PR' }],
+    ['13035559876@c.us', { firstName: 'Carol Resolved' }],
+  ]);
+  const newLogs = logged.slice(logsBefore).join('\n');
+  assert(!/Alice VIP|Bob PR|Carol Resolved|13035559876|17875550199/.test(newLogs), 'contact rename logs must not contain PII');
+
+  // 6. Phone-side archive / mute / unread delta via syncAccount (no history refetch) + GET /api/wa/pins?live=1 states
+  const histBefore = gw.calls.filter(c => c.includes('/history')).length;
+  const cur0 = link.store.lastEvent();
+  gw.chats.set(session.id, [
+    { id: chat, name: 'Sync Target', isGroup: false, kind: 'individual', unreadCount: 3, timestamp: t, pinned: true, archived: true, muted: true, muteExpiration: eightH },
+  ]);
+  clock += 11000;
+  await link.sync('a1');
+  assert.equal(gw.calls.filter(c => c.includes('/history')).length, histBefore, 'flag-only change must not refetch history');
+  await post('/api/wa/claim', { client: 'client-states-01' });
+  const evs = (await feed('client-states-01', cur0)).json.events;
+  assert.equal(evs.length, 1);
+  assert.deepEqual(
+    [evs[0].kind, evs[0].pinned, evs[0].archived, evs[0].muted, evs[0].unread, evs[0].muteExpiration],
+    ['chat', true, true, true, 3, eightH]
+  );
+  const live = await call('/api/wa/pins?live=1', { cookie: lin });
+  assert.equal(live.status, 200);
+  assert.deepEqual(live.json.accounts.a1, [chat]);
+  assert.deepEqual(live.json.states.a1, {
+    pinned: [chat], archived: [chat], muted: [chat], unread: { [chat]: 3 }, muteExpiration: { [chat]: eightH },
+  });
+
+  // 7. Clear chat & delete chat (delete removes local chat row)
+  assert.deepEqual((await post('/api/wa/chat/clear', { account: 'a1', chat })).json, { ok: true, synced: true });
+  assert.deepEqual((await post('/api/wa/chat/delete', { account: 'a1', chat })).json, { ok: true, synced: true });
+  assert.equal(link.store.chat('a1', chat), undefined, 'chat/delete must drop local wa chat row');
+  assert.deepEqual(gw.chatOps.slice(-2).map(x => [x.op, x.chatId || x.body?.chatId]), [['clear', chat], ['delete', chat]]);
 });

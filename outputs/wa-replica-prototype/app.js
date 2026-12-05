@@ -1057,6 +1057,7 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
     dlg.classList.add('wa-list-dialog');
     for (const box of dlg.querySelectorAll('input[data-mixed="1"]')) box.indeterminate = true;
     paintIcons(dlg);
+    if (typeof openwaWarmLabelCatalogs === 'function') openwaWarmLabelCatalogs(records);
     if (managing) {
       const box = $('#wa-group-creator');
       if (box) { box.hidden = false; $('#wa-new-group-name')?.focus(); }
@@ -1083,10 +1084,13 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
       <div class="wa-list-sub">${subtitle}</div>
       <div class="modal-body wa-list-body">
         ${searchBar}
-        <button type="button" class="wa-list-new-btn" id="wa-new-list-toggle" data-action="waToggleNewList">
-          <span class="wa-list-plus-circle">${icon('Plus')}</span>
-          <span>新建标签</span>
-        </button>
+        <div class="wa-list-top-actions">
+          <button type="button" class="wa-list-new-btn" id="wa-new-list-toggle" data-action="waToggleNewList">
+            <span class="wa-list-plus-circle">${icon('Plus')}</span>
+            <span>新建标签</span>
+          </button>
+          ${myAccounts().some(a => a.state === 'online') ? `<button type="button" class="wa-list-sync-btn" data-action="openwaImportWaLabelsToTags" title="从已连接的 WhatsApp Business 手机端导入已有标签（带 WA 标记的标签勾选/取消将同步到手机）">${icon('RefreshCw')}<span>从 WhatsApp 导入</span></button>` : ''}
+        </div>
         <div class="wa-list-creator" id="wa-list-creator" hidden>
           <div class="wa-list-creator-row">
             <input class="fid-input" id="wa-new-list-name" maxlength="30" placeholder="输入标签名称，如：未回访、待回访、重点" aria-label="新标签名称">
@@ -1113,6 +1117,7 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
     dlg.classList.add('wa-list-dialog');
     for (const box of dlg.querySelectorAll('input[data-mixed="1"]')) box.indeterminate = true;
     paintIcons(dlg);
+    if (typeof openwaWarmLabelCatalogs === 'function') openwaWarmLabelCatalogs(records);
     if (!records.length) {
       const box = $('#wa-list-creator');
       if (box) { box.hidden = false; $('#wa-new-list-name')?.focus(); }
@@ -1455,7 +1460,11 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
   document.addEventListener('click',e=>{
     const btn=e.target.closest('[data-action]'),nav=e.target.closest('[data-nav]'),action=btn?.dataset.action;
     if(nav?.dataset.nav==='followups')fid.followMode='history';
-    if(action==='openConversation'){fid.waTab='chat';fid.chatOpen=true;}
+    if(action==='openConversation'){
+      fid.waTab='chat';fid.chatOpen=true;
+      const targetC=customer(btn.dataset.id);
+      if(targetC&&Number(targetC.unread)>0&&typeof openwaSetReadState==='function')openwaSetReadState(targetC,false,{silent:true});
+    }
     if(action==='accountInbox'){fid.waTab='chat';fid.chatOpen=false;}
     if(action==='backList')fid.chatOpen=false;
     if(!Object.hasOwn(fidActions,action))return;
@@ -1557,21 +1566,32 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
       const updateStar = Boolean(starBox && !starBox.indeterminate && (ids.length === 1 || starBox.dataset.touched === '1'));
       const starVal = Boolean(starBox?.checked);
       let updated = 0;
+      const groupById = new Map(myChatGroups().map(g => [g.id, g]));
+      const waChanges = [];
       for (const id of ids) {
         const c = customer(id);
         if (!c || !myCustomers().includes(c)) continue;
-        const prev = Array.isArray(c.groups) ? c.groups : [];
+        const prev = Array.isArray(c.groups) ? [...c.groups] : [];
+        const prevSet = new Set(prev);
         const next = prev.filter(gid => allowed.has(gid) && !removeIds.has(gid));
         for (const gid of addIds) if (!next.includes(gid)) next.push(gid);
+        const nextSet = new Set(next);
         if (next.length) c.groups = next;
         else delete c.groups;
         if (updateStar) c.star = starVal;
         addActivity(c.id, '更新客户分组');
+        const added = next.filter(gid => !prevSet.has(gid)).map(gid => groupById.get(gid)).filter(Boolean);
+        const removed = prev.filter(gid => !nextSet.has(gid)).map(gid => groupById.get(gid)).filter(Boolean);
+        if (added.length || removed.length) waChanges.push({ c, added, removed });
         updated += 1;
       }
       if (fid.waSelectMode) { fid.waSelectMode = false; fid.waChecked.clear(); }
       persist();close();render();
-      toast(updated > 1 ? `已更新 ${updated} 位客户的分组。` : '客户分组已更新。');
+      const baseMsg = updated > 1 ? `已更新 ${updated} 位客户的分组。` : '客户分组已更新。';
+      toast(baseMsg);
+      if (waChanges.length && typeof openwaSyncChatLabels === 'function') {
+        openwaSyncChatLabels(waChanges, { baseMessage: baseMsg });
+      }
     },
     'fid-tag-assign-form':(f,v)=>{
       const form = $('#fid-tag-assign-form');
@@ -1599,18 +1619,30 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
         else removeIds.add(box.value);
       }
       let updated = 0;
+      const tagById = new Map(myTags().map(t => [t.id, t]));
+      const waChanges = [];
       for (const id of ids) {
         const c = customer(id);
         if (!c || !myCustomers().includes(c)) continue;
-        const next = c.tags.filter(t => !removeIds.has(t));
+        const prev = Array.isArray(c.tags) ? [...c.tags] : [];
+        const prevSet = new Set(prev);
+        const next = prev.filter(t => !removeIds.has(t));
         for (const t of addIds) if (!next.includes(t)) next.push(t);
+        const nextSet = new Set(next);
         c.tags = next;
         addActivity(c.id, '更新客户标签');
+        const added = next.filter(tid => !prevSet.has(tid)).map(tid => tagById.get(tid)).filter(Boolean);
+        const removed = prev.filter(tid => !nextSet.has(tid)).map(tid => tagById.get(tid)).filter(Boolean);
+        if (added.length || removed.length) waChanges.push({ c, added, removed });
         updated += 1;
       }
       if (fid.waSelectMode) { fid.waSelectMode = false; fid.waChecked.clear(); }
       persist();close();render();
-      toast(updated > 1 ? `已更新 ${updated} 位客户的标签。` : '客户标签已更新。');
+      const baseMsg = updated > 1 ? `已更新 ${updated} 位客户的标签。` : '客户标签已更新。';
+      toast(baseMsg);
+      if (waChanges.length && typeof openwaSyncChatLabels === 'function') {
+        openwaSyncChatLabels(waChanges, { baseMessage: baseMsg });
+      }
     },
     'fid-customer-search-form':fidApplyCustomerSearch,
     'fid-account-search-form':()=>{Object.assign(fid,{accountField:$('#fid-account-field').value,accountChannel:$('#fid-account-channel').value});ui.accountQuery=$('#account-query').value;ui.accountStatus=$('#account-state').value;fid.accountChecked.clear();ui.pages.accounts=0;render();},
@@ -3985,7 +4017,10 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
       bodyHtml = `
         <div class="wa-info-hero">
           <div class="wa-info-avatar-lg">${avatar(c)}</div>
-          <h2 class="wa-info-name">${esc(c.name)}</h2>
+          <div class="chat-name-row wa-info-name-row" data-chat-name-row="${esc(c.id)}">
+            <h2 class="wa-info-name" data-wa-edit-name="${esc(c.id)}" title="${esc(isGroup ? '点击修改群聊备注名' : '点击修改联系人名称（在线同步到 WhatsApp）')}">${esc(c.name)}</h2>
+            <button type="button" class="chat-name-edit-btn" data-wa-edit-name="${esc(c.id)}" aria-label="${isGroup ? '修改群聊备注名' : '修改联系人名称'}" title="${isGroup ? '修改群聊备注名' : '修改联系人名称（在线同步到 WhatsApp）'}">${icon('Pencil')}</button>
+          </div>
           <div class="wa-info-sub">${isGroup ? `群组${grpCount ? ` · ${grpCount} 位成员` : ''}` : esc(c.phone || c.email || '未留号码')}</div>
           ${!isGroup && c.source ? `<div class="wa-info-sub-muted">${esc(c.source)}${c.campaign ? ' · ' + esc(c.campaign) : ''}</div>` : ''}
           <div class="wa-info-quick-btns">
@@ -4037,7 +4072,7 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
           </button>
           <button type="button" class="wa-info-row-btn" data-action="lcToggleMuteChat" data-id="${esc(c.id)}">
             <span>${icon(c.muted ? 'Bell' : 'BellOff')}通知设置</span>
-            <span class="wa-info-row-meta">${c.muted ? '已静音' : '开启'}</span>
+            <span class="wa-info-row-meta">${esc(openwaMuteLabel(c))}</span>
           </button>
           ${isGroup ? '' : `<button type="button" class="wa-info-row-btn" data-action="lcToggleStarChat" data-id="${esc(c.id)}">
             <span>${icon('Heart')}特别关注</span>
@@ -5260,58 +5295,305 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
     }
     return best;
   };
+  const OPENWA_MUTE_FOREVER_MS = 2145916800000;
+  const OPENWA_LABEL_TTL_MS = 5 * 60 * 1000;
+  const openwaLabelCache = new Map();
+  const openwaLabelInflight = new Map();
+  const openwaReadPending = new Map();
+  const openwaLastWaUnread = new Map();
+  function openwaChatId(c) {
+    if (!c) return '';
+    if (c.waChat) return c.waChat;
+    if (openwaIsGroup(c)) return '';
+    const d = fidPhoneDigits(c.phone);
+    return d.length >= 7 ? d + '@c.us' : '';
+  }
+  function openwaCanSyncChat(c) {
+    return Boolean(c && openwaChatId(c) && account(c.account)?.state === 'online');
+  }
+  function openwaMuteLabel(c) {
+    if (!c?.muted) return '开启';
+    const exp = Number(c.muteUntil) || 0;
+    if (exp > Date.now() && exp < OPENWA_MUTE_FOREVER_MS - 86400000) {
+      const d = new Date(exp);
+      const pad = n => String(n).padStart(2, '0');
+      return `静音至 ${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+    }
+    return '已静音';
+  }
+  async function openwaFetchLabelCatalog(accountId, { force = false } = {}) {
+    if (!accountId || account(accountId)?.state !== 'online') return null;
+    const hit = openwaLabelCache.get(accountId);
+    if (!force && hit && Date.now() - hit.at < OPENWA_LABEL_TTL_MS) return hit;
+    if (openwaLabelInflight.has(accountId)) return openwaLabelInflight.get(accountId);
+    const task = (async () => {
+      const answer = await openwaCall('GET', `labels?account=${encodeURIComponent(accountId)}&chats=0`);
+      if (answer.status === 501) {
+        const entry = { at: Date.now(), unsupported: true, labels: [], byKey: new Map(), byId: new Map() };
+        openwaLabelCache.set(accountId, entry);
+        return entry;
+      }
+      if (answer.status !== 200 || !Array.isArray(answer.body?.labels)) return hit || null;
+      const labels = answer.body.labels.map(raw => {
+        const name = String(raw?.name || '').trim().slice(0, 30);
+        return { id: String(raw?.id || '').trim(), name, key: name.toLowerCase(), hexColor: String(raw?.hexColor || '') };
+      }).filter(x => x.id && x.name);
+      const byKey = new Map(labels.map(x => [x.key, x]));
+      const byId = new Map(labels.map(x => [x.id, x]));
+      const entry = { at: Date.now(), unsupported: false, labels, byKey, byId };
+      openwaLabelCache.set(accountId, entry);
+      return entry;
+    })().finally(() => openwaLabelInflight.delete(accountId));
+    openwaLabelInflight.set(accountId, task);
+    return task;
+  }
+  function openwaHasCachedWaLabel(name, accountIds = null) {
+    const key = String(name || '').trim().toLowerCase();
+    if (!key) return false;
+    const targets = accountIds && accountIds.length ? accountIds : [...openwaLabelCache.keys()];
+    for (const accId of targets) {
+      const entry = openwaLabelCache.get(accId);
+      if (entry && !entry.unsupported && entry.byKey.has(key)) return true;
+    }
+    return false;
+  }
+  function openwaAnnotateDialogWaLabels(records = []) {
+    const dlg = $('#dialog');
+    if (!dlg?.open) return;
+    const accIds = [...new Set((records.length ? records.map(c => c.account) : myAccounts().filter(a => a.state === 'online').map(a => a.id)).filter(Boolean))];
+    if (!accIds.length) return;
+    for (const row of dlg.querySelectorAll('.wa-list-row[data-wa-list-name]')) {
+      const key = row.dataset.waListName || '';
+      const has = openwaHasCachedWaLabel(key, accIds);
+      const existing = row.querySelector('.wa-label-sync-badge');
+      if (has && !existing) {
+        const badge = document.createElement('em');
+        badge.className = 'wa-label-sync-badge';
+        badge.title = '已匹配 WhatsApp Business 标签，勾选/取消将同步到手机端';
+        badge.textContent = 'WA';
+        const labelEl = row.querySelector('.wa-list-label');
+        if (labelEl) labelEl.append(badge);
+      } else if (!has && existing) {
+        existing.remove();
+      }
+    }
+  }
+  function openwaWarmLabelCatalogs(records = []) {
+    const accIds = [...new Set((records.length ? records.map(c => c.account) : myAccounts().filter(a => a.state === 'online').map(a => a.id)).filter(id => id && account(id)?.state === 'online'))];
+    if (!accIds.length) return;
+    openwaAnnotateDialogWaLabels(records);
+    Promise.all(accIds.map(id => openwaFetchLabelCatalog(id))).then(() => openwaAnnotateDialogWaLabels(records)).catch(() => {});
+  }
+  function openwaCustomerActiveLabelKeys(c) {
+    const keys = new Set();
+    for (const gid of (Array.isArray(c?.groups) ? c.groups : [])) {
+      const g = (data.chatGroups || []).find(x => x.id === gid);
+      if (g?.name) keys.add(g.name.trim().toLowerCase());
+    }
+    for (const tid of (Array.isArray(c?.tags) ? c.tags : [])) {
+      const t = tag(tid);
+      if (t?.name) keys.add(t.name.trim().toLowerCase());
+    }
+    return keys;
+  }
+  // Syncs added/removed group or tag assignments against existing WhatsApp Business labels (OpenWA 0.35.0
+  // cannot create/edit/delete label definitions on whatsapp-web.js, so unmatched labels remain SCRM-local).
+  async function openwaSyncChatLabels(changes, { silent = false, baseMessage = '' } = {}) {
+    const list = (Array.isArray(changes) ? changes : []).filter(item => item?.c && ((item.added?.length || 0) + (item.removed?.length || 0) > 0));
+    if (!list.length) return { synced: 0, unmatched: 0, failed: 0, unsupported: false };
+    let synced = 0, unmatched = 0, failed = 0, unsupported = false;
+    for (const item of list) {
+      const c = item.c;
+      if (!openwaCanSyncChat(c)) continue;
+      const chatId = openwaChatId(c);
+      const catalog = await openwaFetchLabelCatalog(c.account);
+      if (!catalog) { failed += 1; continue; }
+      if (catalog.unsupported) { unsupported = true; continue; }
+      const activeKeys = openwaCustomerActiveLabelKeys(c);
+      const resolveItem = entry => {
+        const mappedId = entry?.waLabels?.[c.account];
+        if (mappedId && catalog.byId.has(mappedId)) return catalog.byId.get(mappedId);
+        const key = String(entry?.name || '').trim().toLowerCase();
+        return key ? catalog.byKey.get(key) || null : null;
+      };
+      const seenOps = new Set();
+      for (const entry of (item.added || [])) {
+        const waLbl = resolveItem(entry);
+        if (!waLbl) { unmatched += 1; continue; }
+        const opKey = `add:${waLbl.id}`;
+        if (seenOps.has(opKey)) continue;
+        seenOps.add(opKey);
+        const ans = await openwaCall('POST', 'labels/chat', { account: c.account, chat: chatId, labelId: waLbl.id, add: true });
+        if (ans.status === 200 && ans.body?.synced) synced += 1;
+        else if (ans.status === 501) unsupported = true;
+        else failed += 1;
+      }
+      for (const entry of (item.removed || [])) {
+        const key = String(entry?.name || '').trim().toLowerCase();
+        if (key && activeKeys.has(key)) continue;
+        const waLbl = resolveItem(entry);
+        if (!waLbl) continue;
+        const opKey = `del:${waLbl.id}`;
+        if (seenOps.has(opKey)) continue;
+        seenOps.add(opKey);
+        const ans = await openwaCall('POST', 'labels/chat', { account: c.account, chat: chatId, labelId: waLbl.id, add: false });
+        if (ans.status === 200 && ans.body?.synced) synced += 1;
+        else if (ans.status === 501) unsupported = true;
+        else failed += 1;
+      }
+    }
+    if (!silent) {
+      const prefix = baseMessage ? baseMessage.replace(/[。.]$/, '') : '标签已更新';
+      if (synced > 0 && failed === 0) {
+        const extra = unmatched > 0 ? `；另有 ${unmatched} 项未在手机端建同名标签，仅存站内` : '';
+        toast(`${prefix}（已同步 ${synced} 项到 WhatsApp${extra}）。`);
+      } else if (synced > 0 && failed > 0) {
+        toast(`${prefix}（已同步 ${synced} 项到 WhatsApp，${failed} 项同步失败）。`);
+      } else if (unsupported && list.some(x => openwaCanSyncChat(x.c))) {
+        toast(`${prefix}（当前号码非 Business 或不支持标签接口，仅存站内）。`);
+      } else if (failed > 0) {
+        toast(`${prefix}（同步 WhatsApp 标签失败，已仅存站内）。`);
+      }
+    }
+    return { synced, unmatched, failed, unsupported };
+  }
+  function openwaFindCustomersByIdentity(identity = {}) {
+    const pDigits = fidPhoneDigits(identity.phone || '');
+    const email = String(identity.email || '').trim().toLowerCase();
+    return myCustomers().filter(c => {
+      if (openwaIsGroup(c)) return false;
+      if (identity.legacyId && c.id === identity.legacyId) return true;
+      if (pDigits.length >= 7) {
+        const cd = fidPhoneDigits(c.phone || '');
+        if (cd === pDigits || (cd.length >= 10 && pDigits.length >= 10 && cd.slice(-10) === pDigits.slice(-10))) return true;
+      }
+      if (email && String(c.email || '').trim().toLowerCase() === email) return true;
+      return false;
+    });
+  }
+  window.WA_OPENWA_SYNC = {
+    syncTagNamesByIdentity: async (identity, prevNames, nextNames) => {
+      const matches = openwaFindCustomersByIdentity(identity).filter(c => openwaCanSyncChat(c));
+      if (!matches.length) return null;
+      const toMap = arr => {
+        const m = new Map();
+        for (const raw of (Array.isArray(arr) ? arr : [])) {
+          const name = String(raw || '').trim();
+          if (name) m.set(name.toLowerCase(), name);
+        }
+        return m;
+      };
+      const prevMap = toMap(prevNames), nextMap = toMap(nextNames);
+      const added = [...nextMap.entries()].filter(([k]) => !prevMap.has(k)).map(([, name]) => ({ name }));
+      const removed = [...prevMap.entries()].filter(([k]) => !nextMap.has(k)).map(([, name]) => ({ name }));
+      if (!added.length && !removed.length) return null;
+      // Keep local c.tags aligned for removed/added labels by name so Tab 1 and Tab 2 stay consistent
+      // and openwaCustomerActiveLabelKeys only blocks removal when a chatGroup still holds that label.
+      let touched = false;
+      const removedKeys = new Set(removed.map(x => x.name.toLowerCase()));
+      if (removedKeys.size) {
+        for (const c of matches) {
+          const cur = Array.isArray(c.tags) ? c.tags : [];
+          const filtered = cur.filter(tid => !removedKeys.has(String(tag(tid)?.name || '').trim().toLowerCase()));
+          if (filtered.length !== cur.length) { c.tags = filtered; touched = true; }
+        }
+      }
+      if (touched) { persist(); openwaRefresh(); }
+      return openwaSyncChatLabels(matches.map(c => ({ c, added, removed })), { silent: false, baseMessage: '客户属性已保存' });
+    },
+  };
   let openwaLabelsImporting = false;
-  async function openwaImportWaLabels() {
+  async function openwaImportWaLabels(target = 'group') {
     if (openwaLabelsImporting) return;
     const online = myAccounts().filter(a => a.state === 'online' && (ui.account === 'all' || a.id === ui.account));
     if (!online.length) return toast('请先连接至少一个 WhatsApp Business 号码。');
     openwaLabelsImporting = true;
-    const syncBtn = document.querySelector('[data-action="openwaImportWaLabels"]');
-    if (syncBtn) syncBtn.disabled = true;
+    const toTags = target === 'tag';
+    const syncBtns = document.querySelectorAll('[data-action="openwaImportWaLabels"], [data-action="openwaImportWaLabelsToTags"]');
+    syncBtns.forEach(b => { b.disabled = true; });
     try {
       let created = 0, linkedChats = 0, foundLabels = 0, unsupported = false;
       if (!Array.isArray(data.chatGroups)) data.chatGroups = [];
       for (const a of online) {
         const answer = await openwaCall('GET', `labels?account=${encodeURIComponent(a.id)}`);
-        if (answer.status === 501) { unsupported = true; continue; }
+        if (answer.status === 501) {
+          unsupported = true;
+          openwaLabelCache.set(a.id, { at: Date.now(), unsupported: true, labels: [], byKey: new Map(), byId: new Map() });
+          continue;
+        }
         if (answer.status !== 200 || !Array.isArray(answer.body?.labels)) continue;
+        const cacheLabels = [];
         for (const lbl of answer.body.labels) {
-          foundLabels += 1;
           const cleanName = String(lbl.name || '').trim().slice(0, 30);
-          if (!cleanName) continue;
-          let group = data.chatGroups.find(g => g.name.trim().toLowerCase() === cleanName.toLowerCase());
-          if (!group) {
-            group = { id: nextId('cg'), name: cleanName, color: openwaHexToGroupColor(lbl.hexColor, data.chatGroups.length) };
-            data.chatGroups.push(group);
-            created += 1;
-          }
+          const lblId = String(lbl.id || '').trim();
+          if (!cleanName || !lblId) continue;
+          foundLabels += 1;
+          cacheLabels.push({ id: lblId, name: cleanName, key: cleanName.toLowerCase(), hexColor: String(lbl.hexColor || '') });
+          const color = openwaHexToGroupColor(lbl.hexColor, toTags ? data.tags.length : data.chatGroups.length);
           const chatSet = new Set(Array.isArray(lbl.chats) ? lbl.chats : []);
-          if (!chatSet.size) continue;
-          for (const c of myCustomers()) {
-            if (c.account !== a.id) continue;
-            const cid = c.waChat || (fidPhoneDigits(c.phone).length >= 7 ? fidPhoneDigits(c.phone) + '@c.us' : '');
-            if (!cid || !chatSet.has(cid)) continue;
-            if (!Array.isArray(c.groups)) c.groups = [];
-            if (!c.groups.includes(group.id)) {
-              c.groups.push(group.id);
-              linkedChats += 1;
+          if (toTags) {
+            const res = fidCreateQuickTag(cleanName, color);
+            const t = res?.tag;
+            if (!t) continue;
+            if (!res.reused) created += 1;
+            if (!t.shared) t.waLabels = { ...(t.waLabels || {}), [a.id]: lblId };
+            if (!chatSet.size) continue;
+            for (const c of myCustomers()) {
+              if (c.account !== a.id) continue;
+              const cid = openwaChatId(c);
+              if (!cid || !chatSet.has(cid)) continue;
+              if (!Array.isArray(c.tags)) c.tags = [];
+              if (!c.tags.includes(t.id)) {
+                c.tags.push(t.id);
+                linkedChats += 1;
+              }
+            }
+          } else {
+            let group = data.chatGroups.find(g => g.name.trim().toLowerCase() === cleanName.toLowerCase());
+            if (!group) {
+              group = { id: nextId('cg'), name: cleanName, color };
+              data.chatGroups.push(group);
+              created += 1;
+            }
+            group.waLabels = { ...(group.waLabels || {}), [a.id]: lblId };
+            const matchingTag = data.tags.find(t => t.name.trim().toLowerCase() === cleanName.toLowerCase());
+            if (matchingTag) matchingTag.waLabels = { ...(matchingTag.waLabels || {}), [a.id]: lblId };
+            if (!chatSet.size) continue;
+            for (const c of myCustomers()) {
+              if (c.account !== a.id) continue;
+              const cid = openwaChatId(c);
+              if (!cid || !chatSet.has(cid)) continue;
+              if (!Array.isArray(c.groups)) c.groups = [];
+              if (!c.groups.includes(group.id)) {
+                c.groups.push(group.id);
+                linkedChats += 1;
+              }
             }
           }
         }
+        openwaLabelCache.set(a.id, {
+          at: Date.now(),
+          unsupported: false,
+          labels: cacheLabels,
+          byKey: new Map(cacheLabels.map(x => [x.key, x])),
+          byId: new Map(cacheLabels.map(x => [x.id, x])),
+        });
       }
       if (!foundLabels && unsupported) return toast('当前号码不是 WhatsApp Business 账号或暂不支持标签接口。');
       if (!foundLabels) return toast('手机端暂无可导入的自定义 WhatsApp Business 标签。');
       persist();
-      const form = $('#fid-group-assign-form');
+      const gForm = $('#fid-group-assign-form');
+      const tForm = $('#fid-tag-assign-form');
+      const form = toTags ? tForm : gForm;
       const ids = form?.querySelector('input[name="ids"]')?.value || '';
       const recs = ids ? ids.split(',').map(id => customer(id)).filter(Boolean) : [];
       render();
-      if ($('#dialog').open && form && typeof fidOpenWaGroupDialog === 'function') fidOpenWaGroupDialog(recs);
-      toast(`已从 WhatsApp 同步 ${foundLabels} 个分组（新建 ${created} 个，关联 ${linkedChats} 位客户）。`);
+      if ($('#dialog').open && toTags && tForm && typeof fidOpenWaTagDialog === 'function') fidOpenWaTagDialog(recs);
+      else if ($('#dialog').open && !toTags && gForm && typeof fidOpenWaGroupDialog === 'function') fidOpenWaGroupDialog(recs);
+      toast(`已从 WhatsApp 同步 ${foundLabels} 个${toTags ? '标签' : '分组'}（新建 ${created} 个，关联 ${linkedChats} 位客户）。`);
     } finally {
       openwaLabelsImporting = false;
-      const again = document.querySelector('[data-action="openwaImportWaLabels"]');
-      if (again) again.disabled = false;
+      document.querySelectorAll('[data-action="openwaImportWaLabels"], [data-action="openwaImportWaLabelsToTags"]').forEach(b => { b.disabled = false; });
     }
   }
   // Full WhatsApp-style Emoji Picker: 9 category icon tabs (Recent + 8 Unicode 16.0 categories),
@@ -5723,17 +6005,24 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
     }
   }
   let openwaPinsBusy = false;
-  // Reconciles WhatsApp-side pinned chats authoritatively (self-heals missed events & picks up phone pin/unpin quickly).
+  // Reconciles WhatsApp-side pinned, archived, muted and unread deltas authoritatively on the existing poll (0 extra OpenWA calls).
   async function openwaSyncPins(live = true) {
     if (openwaPinsBusy || window.WA_SITE.halted() || !openwaServer?.configured) return false;
     openwaPinsBusy = true;
     try {
       const answer = await openwaCall('GET', live ? 'pins?live=1' : 'pins');
       if (answer.status !== 200 || !answer.body?.accounts || typeof answer.body.accounts !== 'object') return false;
+      const states = answer.body.states && typeof answer.body.states === 'object' ? answer.body.states : null;
       let changed = false;
       for (const [accId, list] of Object.entries(answer.body.accounts)) {
         if (!Array.isArray(list)) continue;
-        const pinnedSet = new Set(list);
+        const st = states?.[accId];
+        const pinnedSet = new Set(Array.isArray(st?.pinned) ? st.pinned : list);
+        const hasFull = Boolean(st && Array.isArray(st.archived) && Array.isArray(st.muted));
+        const archivedSet = hasFull ? new Set(st.archived) : null;
+        const mutedSet = hasFull ? new Set(st.muted) : null;
+        const unreadMap = st?.unread && typeof st.unread === 'object' ? st.unread : null;
+        const muteExpMap = st?.muteExpiration && typeof st.muteExpiration === 'object' ? st.muteExpiration : null;
         for (const c of data.customers) {
           if (c.account !== accId || !c.waChat) continue;
           const isWaPinned = pinnedSet.has(c.waChat);
@@ -5748,6 +6037,52 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
             delete c.waPinned;
             changed = true;
           }
+          if (archivedSet) {
+            const isWaArch = archivedSet.has(c.waChat);
+            if (isWaArch) {
+              if (!c.archived || !c.waArchived) {
+                c.archived = true;
+                c.waArchived = true;
+                changed = true;
+              }
+            } else if (c.waArchived) {
+              delete c.archived;
+              delete c.waArchived;
+              changed = true;
+            }
+          }
+          if (mutedSet) {
+            const isWaMuted = mutedSet.has(c.waChat);
+            if (isWaMuted) {
+              const exp = Number(muteExpMap?.[c.waChat]) || 0;
+              if (!c.muted || !c.waMuted || (exp > 0 && c.muteUntil !== exp)) {
+                c.muted = true;
+                c.waMuted = true;
+                if (exp > 0) c.muteUntil = exp;
+                changed = true;
+              }
+            } else if (c.waMuted) {
+              delete c.muted;
+              delete c.waMuted;
+              delete c.muteUntil;
+              changed = true;
+            }
+          }
+          if (unreadMap) {
+            const key = `${accId}:${c.waChat}`;
+            const liveU = Math.max(0, Math.trunc(Number(unreadMap[c.waChat]) || 0));
+            const prevU = openwaLastWaUnread.get(key);
+            openwaLastWaUnread.set(key, liveU);
+            if (prevU !== undefined && prevU !== liveU) {
+              if (prevU > 0 && liveU === 0 && (Number(c.unread) || 0) > 0) {
+                c.unread = 0;
+                changed = true;
+              } else if (liveU > prevU && !openwaIsOpenVisibleChat(c) && liveU > (Number(c.unread) || 0)) {
+                c.unread = liveU;
+                changed = true;
+              }
+            }
+          }
         }
       }
       if (changed) {
@@ -5758,6 +6093,152 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
     } finally {
       openwaPinsBusy = false;
     }
+  }
+  async function openwaArchiveChat(c, archived, undoCb = null) {
+    const chatId = openwaChatId(c);
+    if (!chatId || !c?.account) return;
+    const answer = await openwaCall('POST', 'archive', { account: c.account, chat: chatId, archive: Boolean(archived) });
+    if (answer.status === 200 && answer.body?.synced) {
+      if (archived && c.archived) { c.waArchived = true; persist(); }
+      else if (!archived && !c.archived) { delete c.waArchived; persist(); }
+      return toast(archived ? `已归档「${c.name}」（已同步到 WhatsApp）` : `已取消归档「${c.name}」（已同步到 WhatsApp）`, undoCb);
+    }
+    delete c.waArchived;
+    persist();
+    toast(archived ? `已归档「${c.name}」（暂未同步到手机，仅存站内）` : `已取消归档「${c.name}」（暂未同步到手机，仅存站内）`, undoCb);
+  }
+  async function openwaMuteChat(c, muted, muteUntil = null, durationLabel = '') {
+    const chatId = openwaChatId(c);
+    if (!chatId || !c?.account) return;
+    const payload = { account: c.account, chat: chatId, muted: Boolean(muted) };
+    if (muted && muteUntil !== null) payload.muteUntil = muteUntil;
+    const answer = await openwaCall('POST', 'mute', payload);
+    const labelPart = durationLabel ? ` · ${durationLabel}` : '';
+    if (answer.status === 200 && answer.body?.synced) {
+      if (muted && c.muted) {
+        c.waMuted = true;
+        if (answer.body.muteUntil) c.muteUntil = answer.body.muteUntil;
+        persist();
+        openwaRefresh();
+      } else if (!muted && !c.muted) {
+        delete c.waMuted;
+        delete c.muteUntil;
+        persist();
+        openwaRefresh();
+      }
+      return toast(muted ? `已静音「${c.name}」的通知${labelPart}（已同步到 WhatsApp）` : `已恢复「${c.name}」的通知（已同步到 WhatsApp）`);
+    }
+    delete c.waMuted;
+    persist();
+    toast(muted ? `已静音「${c.name}」的通知${labelPart}（暂未同步到手机，仅存站内）` : `已恢复「${c.name}」的通知（暂未同步到手机，仅存站内）`);
+  }
+  function openwaOpenMuteModal(c) {
+    if (!c) return;
+    const online = openwaCanSyncChat(c);
+    const body = `<div class="modal-body wa-mute-dialog">
+      <p class="fid-field-help" style="margin:0 0 12px">${online ? '选择静音时长，将即时同步到 WhatsApp 手机端：' : '当前号码离线，静音设置将先保存在 SCRM 站内：'}</p>
+      <div class="wa-mute-options">
+        <button type="button" class="wa-remove-opt" data-mute-choice="8h">
+          <strong>${icon('Clock')}8 小时</strong>
+          <small>8 小时后自动恢复消息通知提醒</small>
+        </button>
+        <button type="button" class="wa-remove-opt" data-mute-choice="1w">
+          <strong>${icon('Calendar')}1 周</strong>
+          <small>7 天后自动恢复消息通知提醒</small>
+        </button>
+        <button type="button" class="wa-remove-opt" data-mute-choice="forever">
+          <strong>${icon('BellOff')}始终静音</strong>
+          <small>持续静音，直到你手动恢复通知</small>
+        </button>
+      </div>
+    </div>`;
+    fidDialog(`静音通知 · ${c.name}`, body, fidButton('取 消', 'close'));
+    const dlg = $('#dialog');
+    dlg.classList.remove('wa-list-dialog');
+    dlg.classList.add('wa-msg-dialog');
+    paintIcons(dlg);
+    const applyChoice = choice => {
+      const nowMs = Date.now();
+      const map = {
+        '8h': [nowMs + 8 * 3600 * 1000, '8 小时'],
+        '1w': [nowMs + 7 * 86400 * 1000, '1 周'],
+        forever: [OPENWA_MUTE_FOREVER_MS, '始终静音'],
+      };
+      const picked = map[choice];
+      if (!picked) return;
+      const [untilMs, label] = picked;
+      c.muted = true;
+      c.muteUntil = untilMs;
+      persist();
+      close();
+      render();
+      if (openwaCanSyncChat(c)) {
+        openwaMuteChat(c, true, untilMs, label);
+      } else {
+        toast(`已静音「${c.name}」的通知 · ${label}（仅 SCRM 本地）`);
+      }
+    };
+    dlg.querySelectorAll('[data-mute-choice]').forEach(btn => {
+      btn.addEventListener('click', () => applyChoice(btn.dataset.muteChoice));
+    });
+  }
+  async function openwaSetReadState(c, unread, { silent = false } = {}) {
+    const chatId = openwaChatId(c);
+    if (!chatId || !c?.account || account(c.account)?.state !== 'online') return false;
+    const key = `${c.account}:${chatId}`;
+    const wantUnread = Boolean(unread);
+    const nowMs = Date.now();
+    const prev = openwaReadPending.get(key);
+    if (silent && !wantUnread && prev && prev.unread === false && nowMs - prev.at < 2000) return false;
+    openwaReadPending.set(key, { unread: wantUnread, at: nowMs });
+    openwaLastWaUnread.set(key, wantUnread ? Math.max(1, Number(c.unread) || 1) : 0);
+    const answer = await openwaCall('POST', 'read', { account: c.account, chat: chatId, unread: wantUnread });
+    const ok = answer.status === 200 && Boolean(answer.body?.synced);
+    if (!silent) {
+      if (ok) toast(wantUnread ? `已将「${c.name}」标为未读（已同步到 WhatsApp）` : `已将「${c.name}」标为已读（已同步到 WhatsApp）`);
+      else toast(wantUnread ? `已将「${c.name}」标为未读（暂未同步到手机，仅存站内）` : `已将「${c.name}」标为已读（暂未同步到手机，仅存站内）`);
+    }
+    return ok;
+  }
+  async function openwaSyncContactName(c, name) {
+    const chatId = openwaChatId(c);
+    if (!chatId || !c?.account || openwaIsGroup(c) || !name) return false;
+    const answer = await openwaCall('POST', 'contact/name', {
+      account: c.account,
+      chat: chatId,
+      phone: c.phone || '',
+      name,
+    });
+    if (answer.status === 200 && answer.body?.synced) {
+      c.waName = name;
+      persist();
+      toast(`客户备注名已更新为「${name}」（已同步到 WhatsApp）。`);
+      return true;
+    }
+    if (answer.status === 501) {
+      toast(`客户备注名已更新为「${name}」（暂无法解析对方手机号，仅保存在 SCRM）。`);
+      return false;
+    }
+    toast(`客户备注名已更新为「${name}」（暂未同步到手机，仅保存在 SCRM）。`);
+    return false;
+  }
+  async function openwaClearChatRemote(c) {
+    const chatId = openwaChatId(c);
+    if (!chatId || !c?.account || account(c.account)?.state !== 'online') {
+      return { ok: false, message: '当前号码未连接，无法同步清空手机端聊天记录。' };
+    }
+    const answer = await openwaCall('POST', 'chat/clear', { account: c.account, chat: chatId });
+    if (answer.status === 200 && answer.body?.synced) return { ok: true };
+    return { ok: false, message: openwaProblem(answer) || '清空手机端聊天记录失败，请稍后重试。' };
+  }
+  async function openwaDeleteChatRemote(c) {
+    const chatId = openwaChatId(c);
+    if (!chatId || !c?.account || account(c.account)?.state !== 'online') {
+      return { ok: false, message: '当前号码未连接，无法同步删除手机端会话。' };
+    }
+    const answer = await openwaCall('POST', 'chat/delete', { account: c.account, chat: chatId });
+    if (answer.status === 200 && answer.body?.synced) return { ok: true };
+    return { ok: false, message: openwaProblem(answer) || '删除手机端会话失败，请稍后重试。' };
   }
   // Syncs chat pin/unpin with WhatsApp (up to WhatsApp's 3-pin cap; extra pins stay safely as SCRM-local pins).
   async function openwaPinChat(c, pinned) {
@@ -5986,7 +6467,14 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
       $('#dialog .profile-dialog').innerHTML = profileHTML(c, true);
       paintIcons($('#dialog'));
     }
-    toast(restored ? `已恢复默认客户名称「${target}」。` : `客户备注名已更新为「${target}」。`);
+    if (restored) {
+      toast(`已恢复默认客户名称「${target}」（仅 SCRM 本地，未删除手机通讯录）。`);
+    } else if (!openwaIsGroup(c) && openwaCanSyncChat(c)) {
+      toast(`客户备注名已更新为「${target}」，正在同步到 WhatsApp…`);
+      openwaSyncContactName(c, target);
+    } else {
+      toast(`客户备注名已更新为「${target}」（仅 SCRM 本地）。`);
+    }
     return true;
   }
   function openwaStartEditCustomerName(cid, hostRow) {
@@ -6794,6 +7282,11 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
       unread: Math.max(Number(keep.unread) || 0, Number(drop.unread) || 0),
       star: keep.star || drop.star, pinned: keep.pinned || drop.pinned,
       ...(keep.waPinned || drop.waPinned ? { waPinned: true } : {}),
+      ...(keep.archived || drop.archived ? { archived: true } : {}),
+      ...(keep.waArchived || drop.waArchived ? { waArchived: true } : {}),
+      ...(keep.muted || drop.muted ? { muted: true } : {}),
+      ...(keep.waMuted || drop.waMuted ? { waMuted: true } : {}),
+      ...(keep.muteUntil || drop.muteUntil ? { muteUntil: Math.max(Number(keep.muteUntil) || 0, Number(drop.muteUntil) || 0) } : {}),
       ...(keep.blocked || drop.blocked ? { blocked: true } : {}),
       ...(keep.waName || drop.waName ? { waName: keep.waName || drop.waName } : {}),
       ...(keep.nameManual ? { nameManual: true } : {}),
@@ -6980,7 +7473,7 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
     if (e.kind === 'chat') {
       // A chat that is on the number, found while catching up: its customer/group, the number where WhatsApp tells it,
       // how many messages are unread there, and its WhatsApp pin state (preserving extra SCRM-only local pins).
-      const before = c ? `${c.name}|${c.phone}|${c.unread}|${Boolean(c.pinned)}|${Boolean(c.waPinned)}` : '';
+      const before = c ? `${c.name}|${c.phone}|${c.unread}|${Boolean(c.pinned)}|${Boolean(c.waPinned)}|${Boolean(c.archived)}|${Boolean(c.waArchived)}|${Boolean(c.muted)}|${Boolean(c.waMuted)}|${Number(c.muteUntil) || 0}` : '';
       c ||= openwaNewCustomer(a, { ...e, history: true });
       if (isGroup) {
         c.isGroup = true;
@@ -6992,12 +7485,30 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
             c.initials = initial(e.name);
           }
         }
-      } else if (!c.phone && e.phone) {
-        c.phone = '+' + e.phone;
+      } else {
+        if (!c.phone && e.phone) c.phone = '+' + e.phone;
+        const cleanRemoteName = String(e.name || '').trim();
+        const remoteDigits = fidPhoneDigits(cleanRemoteName);
+        const custDigits = fidPhoneDigits(c.phone || e.phone || '');
+        if (cleanRemoteName && cleanRemoteName !== e.chat && (!custDigits || remoteDigits !== custDigits)) {
+          c.waName = cleanRemoteName;
+          if (!c.nameManual && c.name !== cleanRemoteName) {
+            c.name = cleanRemoteName;
+            c.initials = initial(cleanRemoteName);
+          }
+        }
       }
       const lastMsg = openwaLastRealMessage(data.messages[c.id]);
       const viewing = openwaIsOpenVisibleChat(c);
-      c.unread = viewing || (e.unread === 0 && lastMsg?.side === 'out') ? 0 : Math.max(Number(c.unread) || 0, e.unread);
+      const uKey = c.waChat ? `${c.account}:${c.waChat}` : '';
+      const unreadTracker = typeof openwaLastWaUnread !== 'undefined' ? openwaLastWaUnread : null;
+      const prevWaU = uKey && unreadTracker ? unreadTracker.get(uKey) : undefined;
+      if (uKey && unreadTracker) unreadTracker.set(uKey, Number(e.unread) || 0);
+      if (viewing || (e.unread === 0 && (lastMsg?.side === 'out' || (typeof prevWaU === 'number' && prevWaU > 0)))) {
+        c.unread = 0;
+      } else {
+        c.unread = Math.max(Number(c.unread) || 0, e.unread);
+      }
       if (e.pinned === true) {
         c.pinned = true;
         c.waPinned = true;
@@ -7005,7 +7516,23 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
         delete c.pinned;
         delete c.waPinned;
       }
-      return named || before !== `${c.name}|${c.phone}|${c.unread}|${Boolean(c.pinned)}|${Boolean(c.waPinned)}`;
+      if (e.archived === true) {
+        c.archived = true;
+        c.waArchived = true;
+      } else if (e.archived === false && c.waArchived) {
+        delete c.archived;
+        delete c.waArchived;
+      }
+      if (e.muted === true) {
+        c.muted = true;
+        c.waMuted = true;
+        if (Number(e.muteExpiration) > 0) c.muteUntil = Number(e.muteExpiration);
+      } else if (e.muted === false && c.waMuted) {
+        delete c.muted;
+        delete c.waMuted;
+        delete c.muteUntil;
+      }
+      return named || before !== `${c.name}|${c.phone}|${c.unread}|${Boolean(c.pinned)}|${Boolean(c.waPinned)}|${Boolean(c.archived)}|${Boolean(c.waArchived)}|${Boolean(c.muted)}|${Boolean(c.waMuted)}|${Number(c.muteUntil) || 0}`;
     }
     c ||= openwaNewCustomer(a, e);
     const list = data.messages[c.id] ??= conversationMessages(c);
@@ -7418,6 +7945,9 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
       c.account = toAcc.id;
       delete c.waChat;
       delete c.waPinned;
+      delete c.waArchived;
+      delete c.waMuted;
+      delete c.muteUntil;
       delete c.blocked;
       const refs = Array.isArray(c.contactRefs) ? c.contactRefs : [];
       if (!refs.some(r => r.account === fromAcc.id)) refs.push({ account: fromAcc.id, owner: fromAcc.owner || ui.persona });
@@ -7784,7 +8314,8 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
     openwaShowStarred:id=>openwaShowStarred(id),
     openwaGroupInfo:id=>openwaOpenGroupInfo(id),
     openwaToggleBlock:id=>openwaToggleBlock(id),
-    openwaImportWaLabels:()=>openwaImportWaLabels(),
+    openwaImportWaLabels:()=>openwaImportWaLabels('group'),
+    openwaImportWaLabelsToTags:()=>openwaImportWaLabels('tag'),
     waToggleInfoPane: () => {
       fid.waInfoOpen = !fid.waInfoOpen;
       if (fid.waInfoOpen && !fid.waInfoTab) fid.waInfoTab = 'info';
@@ -8056,6 +8587,7 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
     persist();
     openwaSyncBadges();
     openwaRefresh();
+    openwaSetReadState(c, false, { silent: true });
   }
   window.addEventListener('focus', () => openwaMarkActiveRead());
   document.addEventListener('visibilitychange', () => {
@@ -9812,6 +10344,7 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
     c.unread = 0;
     persist();
     render();
+    if (Number(prevUnread) > 0 && typeof openwaSetReadState === 'function') openwaSetReadState(c, false, { silent: true });
     toast(isRecontact ? `已将「${c.name}」的复联标为无需回复（客户下次来信自动恢复）。` : `已将「${c.name}」移出待我回复（客户下次来信自动恢复）。`, () => {
       if (prevAck) c.ackAt = prevAck;
       else delete c.ackAt;
@@ -9865,39 +10398,71 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
     lcChatMenuClose();
     if (!c) return;
     const prev = Boolean(c.archived);
-    if (prev) delete c.archived;
+    const next = !prev;
+    if (prev) { delete c.archived; delete c.waArchived; }
     else c.archived = true;
     if (prev && ui.conversationFilter === 'archived' && !myCustomers().some(x => x.archived)) {
       ui.conversationFilter = 'all';
     }
     persist();
     render();
-    toast(prev ? `已取消归档「${c.name}」` : `已归档「${c.name}」`, () => {
-      if (prev) c.archived = true; else delete c.archived;
-      persist(); render();
-      toast('已撤销归档操作');
-    });
+    const undo = () => {
+      if (prev) c.archived = true;
+      else { delete c.archived; delete c.waArchived; }
+      persist();
+      render();
+      if (typeof openwaCanSyncChat === 'function' && openwaCanSyncChat(c) && typeof openwaArchiveChat === 'function') {
+        openwaArchiveChat(c, prev);
+      } else {
+        toast('已撤销归档操作');
+      }
+    };
+    if (typeof openwaCanSyncChat === 'function' && openwaCanSyncChat(c) && typeof openwaArchiveChat === 'function') {
+      openwaArchiveChat(c, next, undo);
+    } else {
+      toast(prev ? `已取消归档「${c.name}」（仅 SCRM 本地）` : `已归档「${c.name}」（仅 SCRM 本地）`, undo);
+    }
   }
   function lcToggleMuteChat(id) {
     const c = customer(id);
     lcChatMenuClose();
     if (!c) return;
-    const prev = Boolean(c.muted);
-    if (prev) delete c.muted;
-    else c.muted = true;
+    if (c.muted) {
+      delete c.muted;
+      delete c.waMuted;
+      delete c.muteUntil;
+      persist();
+      render();
+      if (typeof openwaCanSyncChat === 'function' && openwaCanSyncChat(c) && typeof openwaMuteChat === 'function') {
+        openwaMuteChat(c, false, null);
+      } else {
+        toast(`已恢复「${c.name}」的通知（仅 SCRM 本地）`);
+      }
+      return;
+    }
+    if (typeof openwaOpenMuteModal === 'function') {
+      openwaOpenMuteModal(c);
+      return;
+    }
+    c.muted = true;
     persist();
     render();
-    toast(prev ? `已恢复「${c.name}」的通知` : `已静音「${c.name}」的通知`);
+    toast(`已静音「${c.name}」的通知`);
   }
   function lcToggleUnreadChat(id) {
     const c = customer(id);
     lcChatMenuClose();
     if (!c) return;
     const wasUnread = Number(c.unread) > 0;
-    c.unread = wasUnread ? 0 : 1;
+    const nextUnread = !wasUnread;
+    c.unread = nextUnread ? 1 : 0;
     persist();
     render();
-    toast(wasUnread ? `已将「${c.name}」标为已读` : `已将「${c.name}」标为未读`);
+    if (typeof openwaCanSyncChat === 'function' && openwaCanSyncChat(c) && typeof openwaSetReadState === 'function') {
+      openwaSetReadState(c, nextUnread, { silent: false });
+    } else {
+      toast(wasUnread ? `已将「${c.name}」标为已读（仅 SCRM 本地）` : `已将「${c.name}」标为未读（仅 SCRM 本地）`);
+    }
   }
   function lcToggleStarChat(id) {
     const c = customer(id);
@@ -9908,19 +10473,44 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
     render();
     toast(c.star ? `已将「${c.name}」添加到“特别关注”` : `已将「${c.name}」移出“特别关注”`);
   }
+  function lcPhoneSyncCheckHTML(inputId, labelText, canSync) {
+    return `<label class="wa-sync-check${canSync ? '' : ' is-disabled'}">
+      <input type="checkbox" id="${esc(inputId)}" ${canSync ? '' : 'disabled'}>
+      <span>
+        <strong>${esc(labelText)}</strong>
+        <small>${canSync ? '默认不勾选。勾选后将同步删除 WhatsApp 手机端记录，操作不可恢复。' : '当前号码未连接或无 WhatsApp 会话，暂只能操作 SCRM 站内数据。'}</small>
+      </span>
+    </label>`;
+  }
   function lcClearChatMessages(id) {
     const c = customer(id);
     lcChatMenuClose();
     if (!c) return;
-    fidConfirm('清空聊天记录', `确定清空与「${c.name}」在当前工作区内的聊天消息吗？\n\n· 客户档案与订单记录会完整保留\n· 不会删除手机端 WhatsApp 的历史消息`, '确认清空', 'lcClearChatDo', c.id);
+    const canSync = typeof openwaCanSyncChat === 'function' && openwaCanSyncChat(c);
+    const body = `<div class="modal-body wa-remove-dialog">
+      <p class="fid-field-help" style="margin:0 0 10px">确定清空与「${esc(c.name)}」在当前工作区内的聊天消息吗？客户档案与订单记录会完整保留。</p>
+      ${lcPhoneSyncCheckHTML('wa-clear-sync-phone', '同时清空手机端 WhatsApp 聊天记录（不可恢复）', canSync)}
+    </div>`;
+    fidDialog('清空聊天记录', body, `<button type="button" class="wa-list-cancel" data-action="close">取消</button><button type="button" class="wa-del-confirm" data-action="lcClearChatDo" data-id="${esc(c.id)}">确认清空</button>`);
+    const dlg = $('#dialog');
+    dlg.classList.remove('wa-list-dialog');
+    dlg.classList.add('wa-msg-dialog');
   }
   function lcRemoveChatPrompt(id) {
     const c = customer(id);
     lcChatMenuClose();
     if (!c) return;
     const isGroup = openwaIsGroup(c);
+    const canSync = typeof openwaCanSyncChat === 'function' && openwaCanSyncChat(c);
     if (isGroup) {
-      fidConfirm('删除群聊会话', `确定从当前工作区移除群聊「${c.name}」吗？（不会退出或删除手机端群聊，有新消息时会重新出现。）`, '确认删除', 'lcDeleteChatOnlyDo', c.id);
+      const body = `<div class="modal-body wa-remove-dialog">
+        <p class="fid-field-help" style="margin:0 0 10px">确定从当前工作区移除群聊「${esc(c.name)}」吗？不会退出群聊，有新消息时会重新出现。</p>
+        ${lcPhoneSyncCheckHTML('wa-delete-sync-phone', '同时删除手机端 WhatsApp 群聊会话（不可恢复）', canSync)}
+      </div>`;
+      fidDialog('删除群聊会话', body, `<button type="button" class="wa-list-cancel" data-action="close">取消</button><button type="button" class="wa-del-confirm" data-action="lcDeleteChatOnlyDo" data-id="${esc(c.id)}">确认删除</button>`);
+      const dlg = $('#dialog');
+      dlg.classList.remove('wa-list-dialog');
+      dlg.classList.add('wa-msg-dialog');
       return;
     }
     const hasCrmV2 = Boolean(window.WA_CRM_V2);
@@ -9937,7 +10527,7 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
       ? '同时删除该会话、本地待办，并从<b>「客户列表」主档</b>中移除该客户（不可撤销）。'
       : '从当前工作区删除该会话、本地消息缓存、待办及客户记录（不可撤销；对方再来信时会重建）。';
     modal(`删除会话 / 移除客户 · ${esc(c.name)}`, `<div class="modal-body wa-remove-dialog">
-      <p class="fid-field-help" style="margin:0 0 12px">请选择处理方式（均不会删除手机端 WhatsApp 历史消息）：</p>
+      <p class="fid-field-help" style="margin:0 0 12px">请选择处理方式：</p>
       <div class="wa-remove-options">
         ${keepOpt}
         <button type="button" class="wa-remove-opt is-danger" data-action="lcRemoveCustomerFullDo" data-id="${esc(c.id)}">
@@ -9945,6 +10535,7 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
           <small>${fullDesc}</small>
         </button>
       </div>
+      ${lcPhoneSyncCheckHTML('wa-delete-sync-phone', '同时删除手机端 WhatsApp 会话（不可恢复）', canSync)}
     </div><div class="modal-foot"><button type="button" class="fid-btn" data-action="close">取消</button></div>`);
   }
   function lcPurgeLocalChat(id) {
@@ -9972,31 +10563,67 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
     lcToggleStarChat,
     lcClearChatMessages,
     lcRemoveChatPrompt,
-    lcClearChatDo: id => {
+    lcClearChatDo: async (id, btn) => {
       const c = customer(id);
-      if (!c) return;
+      if (!c) { close(); return; }
+      const syncPhone = Boolean($('#wa-clear-sync-phone')?.checked || $('#wa-delete-sync-phone')?.checked);
+      if (syncPhone && typeof openwaClearChatRemote === 'function') {
+        const prevText = btn?.textContent || '';
+        if (btn) { btn.disabled = true; btn.textContent = '清空中…'; }
+        const res = await openwaClearChatRemote(c);
+        if (!res.ok) {
+          if (btn) { btn.disabled = false; btn.textContent = prevText; }
+          return toast(res.message);
+        }
+      }
       data.messages[id] = [];
       c.preview = '聊天记录已清空';
       c.unread = 0;
       persist();
       close();
       render();
-      toast(`已清空「${c.name}」的本地聊天记录`);
+      toast(syncPhone ? `已清空「${c.name}」的聊天记录（已同步清空 WhatsApp 手机端）` : `已清空「${c.name}」的本地聊天记录`);
     },
-    lcDeleteChatOnlyDo: id => {
+    lcDeleteChatOnlyDo: async (id, btn) => {
+      const c = customer(id);
+      if (!c) { close(); return; }
+      const syncPhone = Boolean($('#wa-delete-sync-phone')?.checked);
+      if (syncPhone && typeof openwaDeleteChatRemote === 'function') {
+        const btns = [...($('#dialog')?.querySelectorAll('button') || [])];
+        btns.forEach(b => { b.disabled = true; });
+        const res = await openwaDeleteChatRemote(c);
+        if (!res.ok) {
+          btns.forEach(b => { b.disabled = false; });
+          return toast(res.message);
+        }
+      }
       const removed = lcPurgeLocalChat(id);
       close();
-      if (removed) toast(`已删除「${removed.name}」的会话（客户档案已保留）`);
+      if (removed) {
+        toast(syncPhone
+          ? `已删除「${removed.name}」的会话（已同步删除 WhatsApp 手机端，客户档案已保留）`
+          : `已删除「${removed.name}」的会话（客户档案已保留）`);
+      }
     },
     lcRemoveCustomerFullDo: async id => {
       const c = customer(id);
       if (!c) { close(); return; }
+      const syncPhone = Boolean($('#wa-delete-sync-phone')?.checked);
+      if (syncPhone && typeof openwaDeleteChatRemote === 'function') {
+        const btns = [...($('#dialog')?.querySelectorAll('button') || [])];
+        btns.forEach(b => { b.disabled = true; });
+        const res = await openwaDeleteChatRemote(c);
+        if (!res.ok) {
+          btns.forEach(b => { b.disabled = false; });
+          return toast(res.message);
+        }
+      }
       const snap = { phone: c.phone || '', email: c.email || '', legacyId: c.id, name: c.name };
       lcPurgeLocalChat(id);
       close();
       try {
         await window.WA_CRM_V2?.deleteCustomerByIdentity?.(snap);
-        toast(`已移除客户「${snap.name}」及其会话`);
+        toast(syncPhone ? `已移除客户「${snap.name}」及其会话（已同步删除 WhatsApp 手机端）` : `已移除客户「${snap.name}」及其会话`);
       } catch (err) {
         toast(`会话已移除，主档清理失败：${err?.message || '请稍后重试'}`);
       }
@@ -10649,12 +11276,18 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
       persist();
       render();
       lcRefreshOpenDossier(c.id);
+      if (removed && typeof openwaSyncChatLabels === 'function') {
+        openwaSyncChatLabels([{ c, added: [], removed: [removed] }], { silent: true });
+      }
       toast(`已移除标签「${removed?.name || ''}」。`, () => {
         if (!c.tags.includes(id)) c.tags.push(id);
         lcLog(c.id, 'profile', `撤销移除标签「${removed?.name || ''}」`);
         persist();
         render();
         lcRefreshOpenDossier(c.id);
+        if (removed && typeof openwaSyncChatLabels === 'function') {
+          openwaSyncChatLabels([{ c, added: [removed], removed: [] }], { silent: true });
+        }
       });
     },
     lcQuickDue: hours => {
@@ -10671,10 +11304,12 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
       ui.conversationFilter = 'all';
       if (ui.account !== 'all' && c.account !== ui.account) ui.account = 'all';
       ui.mobileChat = true;
+      const wasUnread = Number(c.unread) > 0;
       c.unread = 0;
       ui.profileTab = 'details';
       if ($('#dialog')?.open) close();
       persist();
+      if (wasUnread && typeof openwaSetReadState === 'function') openwaSetReadState(c, false, { silent: true });
       if (ui.view !== 'inbox') navigate('inbox');
       else render();
       requestAnimationFrame(() => document.querySelector('.conversation.selected')?.scrollIntoView({ block: 'nearest' }));
