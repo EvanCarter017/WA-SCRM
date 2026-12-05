@@ -4,7 +4,7 @@
 > **架构拍板（方案 A）**：**取消独立 `OMS` Web 平台**，采用极简两系统直连架构：
 > - **唯一订单与履约中枢 = 现有 HQ**（`wp-supply-fulfillment-hub v2.12.0` + `vc-admin-fluid-ui v2.0.0` + `vc-flagship-bridge v2.0.0`），统一承载 6 个 WooCommerce 独立站 + `v2.vialcovepeptides.com`（Astro 5 旗舰站 #2）+ `reship` 补发单 + `chat_sale` 私域单。
 > - **唯一客户与沟通中枢 = WA-SCRM V2**（`crm.db` 统一客户主档、WhatsApp 原生工作台、12 项站内行为指纹、自动待办引擎、即将上线的 1v1 邮件工作台）。
-> - **17TRACK 归属**：统一复用 HQ 现有 **`17TRACK API v2.4`**（`peptide-hq/includes/class-track17.php`），单边注册避免双边重复消耗 `$119 / 5,000` 单额度；HQ 补一个 17TRACK v2.4 Webhook 回调后实时转发给 SCRM。
+> - **17TRACK 归属（✅ 2026-12-06 双方已拍板）**：统一复用 HQ 现有 **`17TRACK API v2.4`**（`peptide-hq/includes/class-track17.php`），单边注册避免双边重复消耗 `$119 / 5,000` 单额度；Webhook 接收端点建在独立旁路插件 `vc-hq-scrm-sync` 内（零改 `peptide-hq` 核心），切换 Webhook 前同步兼容转发轮询写入 `pchq_logistics` 的状态变更。
 
 ---
 
@@ -100,7 +100,7 @@
 - **统一目标 URL**：`POST https://scrm.lunhuiyan.com/api/hub/events`（HMAC 密钥环境变量：`WA_SCRM_STOREFRONT_SECRET`）
 - **支持 3 类事件（同一个 URL + 同一个密钥）**：
   1. **`checkout.abandoned`（P0 · 弃单明细）**：`wp_pc_recovery` 捕获到含有效 `phone` 或 `email` 的弃单时推送（带 `order.checkoutId`、`order.checkoutUrl`、`order.totalAmount`、`order.items[]`、`order.customerIdentity`；SCRM 内置 **25 分钟冷却延迟**，若期间买家在同站正常下单或 `chat_sale` 成交会自动销账，`` `$0` `` `reship` 补发单不会误销）。
-  2. **`customer.identified`（P1 · 身份识别/留资）**：`vc-cro-phase1 v1.5.7` 4 层留资（`wp_vc_email_leads`）、注册、结账 blur 留资或资料更新时实时推完整 12 项 `customer` 快照（`v2` 站由 `vc-flagship-bridge` `email_leads`/`members` 同步推送）。
+  2. **`customer.identified`（P1 · 身份识别/留资）**：`vc-cro-phase1 v1.9.25`（6 站双机实勘已升级，原记录 `v1.5.7`）4 层留资（`wp_vc_email_leads`）、注册、结账 blur 留资或资料更新时实时推完整 12 项 `customer` 快照（`v2` 站由 `vc-flagship-bridge` / `vialcove_hq` `vc2_*` 同步推送）。
   3. **`customer.revisited`（P1 · 老客复访足迹）**：**仅限已识别身份**（有 `phone` / `email` / 已绑定 `storeCustomerId`）的老客复访、浏览、加购、关注时推送：
      - **硬防线 1**：同一客户 **每 30–60 分钟最多推 1 次**；
      - **硬防线 2**：**严禁推送纯匿名游客**（SCRM 返回 `422 ANONYMOUS_VISITOR_REJECTED`）。
@@ -115,12 +115,13 @@
 
 **2026-12-05 实勘核实**：
 - HQ 已有 `peptide-hq/includes/class-mail.php`（`POST /peptide-hq/v1/mail`）+ `class-mail-domains.php`（**Cloudflare Email Sending + FluentSMTP**，新站自动创建 `orders@域名` 发信连接）。
-- `vc-cro-phase1 v1.5.7`（全 6 站）负责 4 层前端抓邮箱（`wp_vc_email_leads`）。
+- `vc-cro-phase1 v1.9.25`（全 6 站双机已升级）负责 4 层前端抓邮箱（`wp_vc_email_leads`）。
 - **当前缺失**：HQ `class-mail.php` 为**纯单向代发且不保存正文**，**暂无** `email.inbound` 收信转发、**暂无** `emailFunnel` 自动化邮件漏斗推送插件。
 
-**Phase 3（`SCRM-007` 1v1 邮件工作台）开工前需二选一**：
-1. **路径 1（推荐，独立站改动极小）**：发信直接走 **Cloudflare Email Sending / HQ 现有 `orders@域名`（或 `support@域名`）**，收信由 **Cloudflare Email Worker 实时转发**到 WA-SCRM Webhook（`POST /api/email/inbound`），1v1 邮件正文、线程（`In-Reply-To`）、附件与退订硬锁全在 SCRM `crm.db` 闭环；独立站后续若上营销漏斗再单向推 `email.funnel_updated`。
-2. **路径 2（原 PRD 模式 A）**：由独立站侧新建完整邮件网关代理（`POST /wp-json/scrm-bridge/v1/email/send`）+ 收信转发 + `email.storefront_sent` + `email.funnel_updated` 推送。
+**Phase 3（`SCRM-007` 1v1 邮件工作台）拍板结论（✅ 2026-12-06 已确认选路径 1）**：
+1. **路径 1（✅ 已选定，独立站零改造）**：发信直接走 **Cloudflare Email Sending / HQ 现有 `orders@域名`（或 `support@域名`）**，收信由 **Cloudflare Email Worker 实时转发**到 WA-SCRM Webhook（`POST /api/email/inbound`），1v1 邮件正文、线程（`In-Reply-To`）、附件与退订硬锁全在 SCRM `crm.db` 闭环；独立站后续若上营销漏斗再单向推 `email.funnel_updated`。
+   - **重要边界备注（独立站实勘补充）**：`class-mail-domains.php` 第 145 行对**托管在投手独立 Cloudflare 账号里的域名**不会在 HQ 主 CF 账号自动创建 `orders@` 连接；Phase 3 开通发信与 Email Worker 收信路由前，须先按 7 个域名所属 CF 账号逐个核对配置。
+2. ~~路径 2（原 PRD 模式 A，已放弃）~~：由独立站侧新建完整邮件网关代理（`POST /wp-json/scrm-bridge/v1/email/send`）+ 收信转发 + `email.storefront_sent` + `email.funnel_updated` 推送。
 
 ---
 
