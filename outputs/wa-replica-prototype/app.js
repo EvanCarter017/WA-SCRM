@@ -4062,7 +4062,7 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
     if (!hasChat && fid.waSelectMode) { fid.waSelectMode = false; fid.waChecked.clear(); }
     const replyCount = scopedDirect.filter(lcAwaitingReply).length;
     const followCount = scopedDirect.filter(lcNeedsFollowupNow).length;
-    const unreadChats = activeChats.filter(ch => ch.unread > 0).length;
+    const unreadChats = scopedDirect.filter(ch => ch.unread > 0).length;
     const groupChatCount = scopedGroups.length;
     const groupUnreadChats = scopedGroups.filter(ch => ch.unread > 0).length;
     const starCount = scopedDirect.filter(ch => ch.star).length;
@@ -9278,11 +9278,9 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
       list = lcFilteredConversations().filter(c => !c.archived && !openwaIsGroup(c) && (prev === 'reply' ? lcAwaitingReply(c) : lcNeedsFollowupNow(c)));
       ui.conversationFilter = prev;
     } else {
-      list = lcFilteredConversations().filter(c => !c.archived);
-      if (ui.conversationFilter !== 'all' && ui.conversationFilter !== 'unread') {
-        list = list.filter(c => !openwaIsGroup(c));
-      }
+      list = lcFilteredConversations().filter(c => !c.archived && !openwaIsGroup(c));
     }
+    if (ui.conversationFilter !== 'groups') list = list.filter(c => !openwaIsGroup(c));
     return [...list.filter(c => c.pinned), ...list.filter(c => !c.pinned)];
   };
   let lcChatMenuOpenedAt = 0;

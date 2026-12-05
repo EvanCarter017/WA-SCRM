@@ -737,6 +737,8 @@ for (const tok of ['wa-new-chat-circle', 'wa-search-pill', 'function waInfoPaneH
 }
 const openwaLinkSrc = read(path.join(__dirname, 'openwa-link.cjs'));
 assert(openwaLinkSrc.includes('/groups/${encodeURIComponent(chat)}/picture') && openwaLinkSrc.includes('cachedOnly'), 'GROUP AVATAR GATE: openwa-link.cjs must use /groups/:id/picture for @g.us and support cachedOnly');
+assert(moduleSource.includes("if (ui.conversationFilter !== 'groups') list = list.filter(c => !openwaIsGroup(c));"), 'GROUP ISOLATION GATE: groups must not mix into All/Unread/other non-group tabs');
+assert(openwaSource.includes('const unreadChats = scopedDirect.filter(ch => ch.unread > 0).length;'), 'GROUP ISOLATION GATE: unread count must exclude groups');
 const summary = {
   version: req.version,
   status: 'passed',

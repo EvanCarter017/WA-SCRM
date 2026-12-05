@@ -1346,7 +1346,7 @@
     if (!hasChat && fid.waSelectMode) { fid.waSelectMode = false; fid.waChecked.clear(); }
     const replyCount = scopedDirect.filter(lcAwaitingReply).length;
     const followCount = scopedDirect.filter(lcNeedsFollowupNow).length;
-    const unreadChats = activeChats.filter(ch => ch.unread > 0).length;
+    const unreadChats = scopedDirect.filter(ch => ch.unread > 0).length;
     const groupChatCount = scopedGroups.length;
     const groupUnreadChats = scopedGroups.filter(ch => ch.unread > 0).length;
     const starCount = scopedDirect.filter(ch => ch.star).length;

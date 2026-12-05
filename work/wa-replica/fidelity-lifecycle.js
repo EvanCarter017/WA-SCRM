@@ -1216,11 +1216,9 @@
       list = lcFilteredConversations().filter(c => !c.archived && !openwaIsGroup(c) && (prev === 'reply' ? lcAwaitingReply(c) : lcNeedsFollowupNow(c)));
       ui.conversationFilter = prev;
     } else {
-      list = lcFilteredConversations().filter(c => !c.archived);
-      if (ui.conversationFilter !== 'all' && ui.conversationFilter !== 'unread') {
-        list = list.filter(c => !openwaIsGroup(c));
-      }
+      list = lcFilteredConversations().filter(c => !c.archived && !openwaIsGroup(c));
     }
+    if (ui.conversationFilter !== 'groups') list = list.filter(c => !openwaIsGroup(c));
     return [...list.filter(c => c.pinned), ...list.filter(c => !c.pinned)];
   };
   let lcChatMenuOpenedAt = 0;
