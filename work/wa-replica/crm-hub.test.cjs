@@ -1428,6 +1428,67 @@ test('Phase 2 hardening: snapshot email fallback, Rule 1B paid-time guard, and W
     const todosAfterNew = app.crmHub.db.prepare(`SELECT status FROM crm_todos WHERE ref_order_id = 'ab_s0006_new'`).get();
     assert.equal(todosAfterNew.status, 'auto_resolved_by_payment', 'newer paid order must auto-resolve abandoned todo');
 
+    // 2B) Rule 1A coalescing: repeated abandoned carts from the same customer on the same store stay 1 open todo
+    app.crmHub.service.ingestOmsEvent({
+      eventId: 'evt_p2_ab_dup_1',
+      eventType: 'checkout.abandoned',
+      envelope: {
+        isHistoricalBackfill: false,
+        order: {
+          id: 's0001:chk_dup_1',
+          recordKind: 'abandoned',
+          storeId: 's0001',
+          storeDomain: 'vialcovepeptides.com',
+          checkoutId: 'chk_dup_1',
+          orderNumber: '#CHK-DUP-1',
+          orderStatus: 'abandoned',
+          amount: '123.90',
+          placedAt: new Date(Date.now() - 60 * 1000).toISOString(),
+          updatedAt: new Date(Date.now() - 60 * 1000).toISOString(),
+          customerIdentity: { email: 'spam-cart@example.com', name: 'Spam Cart' },
+        },
+      },
+    });
+    app.crmHub.service.ingestOmsEvent({
+      eventId: 'evt_p2_ab_dup_2',
+      eventType: 'checkout.abandoned',
+      envelope: {
+        isHistoricalBackfill: false,
+        order: {
+          id: 's0001:chk_dup_2',
+          recordKind: 'abandoned',
+          storeId: 's0001',
+          storeDomain: 'vialcovepeptides.com',
+          checkoutId: 'chk_dup_2',
+          orderNumber: '#CHK-DUP-2',
+          orderStatus: 'abandoned',
+          amount: '116.90',
+          placedAt: new Date().toISOString(),
+          updatedAt: new Date().toISOString(),
+          customerIdentity: { email: 'spam-cart@example.com', name: 'Spam Cart' },
+        },
+      },
+    });
+    const openDupTodos = app.crmHub.db.prepare(`SELECT ref_order_id, title FROM crm_todos WHERE store_id = 's0001' AND kind = 'abandoned_checkout' AND status IN ('pending_cooldown', 'active')`).all();
+    assert.equal(openDupTodos.length, 1, 'repeated abandoned carts for same customer+store must coalesce into 1 open todo');
+    assert.equal(openDupTodos[0].ref_order_id, 's0001:chk_dup_2', 'coalesced todo updates to latest checkout');
+    assert.ok(openDupTodos[0].title.includes('116.90'));
+
+    // 2C) Profile timeline dedup: repeated customer.identified within 10m writes only 1 profile timeline row
+    app.crmHub.service.ingestStorefrontEvent({
+      eventId: 'evt_p2_id_loop_1',
+      eventType: 'customer.identified',
+      envelope: { storeId: 's0006', storeDomain: 'sarnovea.com', customer: { email: 'loop-lead@example.com', name: 'Loop Lead' } },
+    });
+    app.crmHub.service.ingestStorefrontEvent({
+      eventId: 'evt_p2_id_loop_2',
+      eventType: 'customer.identified',
+      envelope: { storeId: 's0006', storeDomain: 'sarnovea.com', customer: { email: 'loop-lead@example.com', name: 'Loop Lead', tags: ['updated'] } },
+    });
+    const loopCust = app.crmHub.db.prepare(`SELECT id FROM crm_customers WHERE primary_email = 'loop-lead@example.com'`).get();
+    const loopTls = app.crmHub.db.prepare(`SELECT id FROM crm_timeline_events WHERE customer_id = ? AND store_id = 's0006' AND category = 'profile'`).all(loopCust.id);
+    assert.equal(loopTls.length, 1, 'repeated customer.identified within 10m must not spam profile timeline');
+
     // 3) WA outbound echo dedup (both arrival orders: echo-first & send-first, plus distinct human messages)
     const t1 = new Date().toISOString();
     // Case A: webhook echo (generic siteId) arrives first, HTTP send (human name) arrives 14ms later

@@ -656,15 +656,25 @@ function createCrmHubService(db, opts = {}) {
           });
         }
       } else {
-        addTimeline({
-          customerId: cid,
-          storeId: store.storeId,
-          category: 'profile',
-          title: `独立站留资同步 (${store.storeDomain})`,
-          detail: `${normPhone || normEmail || cleanStoreCid}`,
-          actor: 'storefront',
-          occurredAt: incomingUpdatedAt,
-        });
+        const profileTitle = `独立站留资同步 (${store.storeDomain})`;
+        const recentProfileTl = db.prepare(`
+          SELECT created_at FROM crm_timeline_events
+          WHERE customer_id = ? AND store_id = ? AND category = 'profile' AND title = ?
+          ORDER BY created_at DESC LIMIT 1
+        `).get(cid, store.storeId, profileTitle);
+        const recentMs = recentProfileTl ? parseIsoMs(recentProfileTl.created_at) : 0;
+        const curMs = parseIsoMs(nowIso) || Date.now();
+        if (!recentMs || curMs - recentMs >= 10 * 60 * 1000) {
+          addTimeline({
+            customerId: cid,
+            storeId: store.storeId,
+            category: 'profile',
+            title: profileTitle,
+            detail: `${normPhone || normEmail || cleanStoreCid}`,
+            actor: 'storefront',
+            occurredAt: incomingUpdatedAt,
+          });
+        }
       }
 
       return { ok: true, duplicate: false, customerId: cid, throttledNotify };
@@ -854,6 +864,7 @@ function createCrmHubService(db, opts = {}) {
 
       if (!isHistoricalBackfill && !olderThan14d) {
         // Rule 1A: Abandoned checkout -> 25-minute persisted cooldown timer (silent until due)
+        // Coalesce repeated abandoned carts from the same customer cluster on the same store into 1 open todo.
         if (order.orderStatus === 'abandoned' && !order.convertedOrderId) {
           const existingTodo = db.prepare(`
             SELECT id FROM crm_todos
@@ -862,30 +873,50 @@ function createCrmHubService(db, opts = {}) {
             LIMIT 1
           `).get(order.id);
           if (!existingTodo) {
-            const dueAt = new Date(occurredMs + abandonedCooldownMs).toISOString();
-            const isAlreadyDue = parseIsoMs(dueAt) <= nowMs;
-            const todoId = `todo_${crypto.randomUUID().replace(/-/g, '')}`;
-            db.prepare(`
-              INSERT INTO crm_todos(
-                id, customer_id, store_id, assigned_site, kind, status, priority, badge,
-                ref_order_id, ref_checkout_id, due_at, activated_at, title, detail_json, created_at, updated_at
-              ) VALUES (?, ?, ?, ?, 'abandoned_checkout', ?, 'high', '弃单待催付', ?, ?, ?, ?, ?, ?, ?, ?)
-            `).run(
-              todoId,
-              cid,
-              store.storeId,
-              assignedSite,
-              isAlreadyDue ? 'active' : 'pending_cooldown',
-              order.id,
-              order.checkoutId || null,
-              dueAt,
-              isAlreadyDue ? nowIso : null,
-              `弃单待催付 · ${ordNum} ($${order.amount || '0.00'})`,
-              JSON.stringify({ orderNumber: ordNum, amount: order.amount, checkoutUrl: order.checkoutUrl || null, storeDomain: store.storeDomain }),
-              nowIso,
-              nowIso
-            );
-            todosChanged.push({ id: todoId, action: isAlreadyDue ? 'activated' : 'cooldown_scheduled' });
+            const { memberIds } = resolveCluster(cid);
+            const ph = memberIds.map(() => '?').join(', ');
+            const openClusterTodo = db.prepare(`
+              SELECT id FROM crm_todos
+              WHERE kind = 'abandoned_checkout'
+                AND customer_id IN (${ph}) AND store_id = ?
+                AND status IN ('pending_cooldown', 'active')
+              ORDER BY created_at DESC LIMIT 1
+            `).get(...memberIds, store.storeId);
+            const nextTitle = `弃单待催付 · ${ordNum} ($${order.amount || '0.00'})`;
+            const nextDetail = JSON.stringify({ orderNumber: ordNum, amount: order.amount, checkoutUrl: order.checkoutUrl || null, storeDomain: store.storeDomain });
+            if (openClusterTodo) {
+              db.prepare(`
+                UPDATE crm_todos
+                SET ref_order_id = ?, ref_checkout_id = ?, title = ?, detail_json = ?, updated_at = ?
+                WHERE id = ?
+              `).run(order.id, order.checkoutId || null, nextTitle, nextDetail, nowIso, openClusterTodo.id);
+              todosChanged.push({ id: openClusterTodo.id, action: 'coalesced_open' });
+            } else {
+              const dueAt = new Date(occurredMs + abandonedCooldownMs).toISOString();
+              const isAlreadyDue = parseIsoMs(dueAt) <= nowMs;
+              const todoId = `todo_${crypto.randomUUID().replace(/-/g, '')}`;
+              db.prepare(`
+                INSERT INTO crm_todos(
+                  id, customer_id, store_id, assigned_site, kind, status, priority, badge,
+                  ref_order_id, ref_checkout_id, due_at, activated_at, title, detail_json, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, 'abandoned_checkout', ?, 'high', '弃单待催付', ?, ?, ?, ?, ?, ?, ?, ?)
+              `).run(
+                todoId,
+                cid,
+                store.storeId,
+                assignedSite,
+                isAlreadyDue ? 'active' : 'pending_cooldown',
+                order.id,
+                order.checkoutId || null,
+                dueAt,
+                isAlreadyDue ? nowIso : null,
+                nextTitle,
+                nextDetail,
+                nowIso,
+                nowIso
+              );
+              todosChanged.push({ id: todoId, action: isAlreadyDue ? 'activated' : 'cooldown_scheduled' });
+            }
           }
         }
 
