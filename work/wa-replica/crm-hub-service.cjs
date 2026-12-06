@@ -891,20 +891,35 @@ function createCrmHubService(db, opts = {}) {
 
         // Rule 1B: Normal PAID order auto-resolves pending/active abandoned todos!
         // IRON RULE: $0 reship (orderRelationType === 'reship') MUST NEVER clear abandoned checkout todos!
+        // TIME GUARD: fallback (customer_id, store_id) matching only clears abandoned todos placed on or before
+        // the paid order (+5m clock skew tolerance), so historical/delayed catch-up orders never clear newer carts.
         if (order.orderStatus === 'paid' && (order.orderRelationType || 'normal') !== 'reship') {
           const { memberIds } = resolveCluster(cid);
           const ph = memberIds.map(() => '?').join(', ');
-          const toClear = order.checkoutId
+          const paidMs = parseIsoMs(order.paidAt || order.placedAt || incomingUpdatedAt) || nowMs;
+          const CLOCK_SKEW_MS = 5 * 60 * 1000;
+          const candidates = order.checkoutId
             ? db.prepare(`
-                SELECT id FROM crm_todos
-                WHERE kind = 'abandoned_checkout' AND status IN ('pending_cooldown', 'active')
-                  AND (ref_checkout_id = ? OR (customer_id IN (${ph}) AND store_id = ?))
+                SELECT t.id, t.ref_checkout_id, t.created_at, o.placed_at AS ab_placed_at
+                FROM crm_todos t
+                LEFT JOIN scrm_orders_mirror o ON o.oms_order_id = t.ref_order_id
+                WHERE t.kind = 'abandoned_checkout' AND t.status IN ('pending_cooldown', 'active')
+                  AND (t.ref_checkout_id = ? OR (t.customer_id IN (${ph}) AND t.store_id = ?))
               `).all(order.checkoutId, ...memberIds, store.storeId)
             : db.prepare(`
-                SELECT id FROM crm_todos
-                WHERE kind = 'abandoned_checkout' AND status IN ('pending_cooldown', 'active')
-                  AND customer_id IN (${ph}) AND store_id = ?
+                SELECT t.id, t.ref_checkout_id, t.created_at, o.placed_at AS ab_placed_at
+                FROM crm_todos t
+                LEFT JOIN scrm_orders_mirror o ON o.oms_order_id = t.ref_order_id
+                WHERE t.kind = 'abandoned_checkout' AND t.status IN ('pending_cooldown', 'active')
+                  AND t.customer_id IN (${ph}) AND t.store_id = ?
               `).all(...memberIds, store.storeId);
+
+          const toClear = candidates.filter((t) => {
+            if (order.checkoutId && t.ref_checkout_id && t.ref_checkout_id === order.checkoutId) return true;
+            const abMs = parseIsoMs(t.ab_placed_at || t.created_at);
+            if (!abMs) return true;
+            return paidMs >= abMs - CLOCK_SKEW_MS;
+          });
 
           for (const t of toClear) {
             db.prepare(`
@@ -1136,8 +1151,8 @@ function createCrmHubService(db, opts = {}) {
 
     const ph = memberIds.map(() => '?').join(', ');
     const members = db.prepare(`SELECT * FROM crm_customers WHERE id IN (${ph})`).all(...memberIds);
-    const phone = members.map((m) => m.primary_phone).find(Boolean) || '';
-    const email = members.map((m) => m.primary_email).find(Boolean) || '';
+    const phones = Array.from(new Set(members.map((m) => m.primary_phone).filter(Boolean)));
+    const emails = Array.from(new Set(members.map((m) => m.primary_email).filter(Boolean)));
     const touchpoints = db.prepare(`SELECT DISTINCT store_id, store_domain, store_customer_id FROM crm_store_touchpoints WHERE customer_id IN (${ph})`).all(...memberIds);
 
     const refreshed = [];
@@ -1147,39 +1162,55 @@ function createCrmHubService(db, opts = {}) {
       touchpoints.map(async (tp) => {
         const store = resolveStore(tp.store_id, tp.store_domain);
         if (!store.apiBaseUrl) return;
-        const qs = new URLSearchParams();
-        if (phone) qs.set('phone', phone);
-        else if (email) qs.set('email', email);
-        else if (tp.store_customer_id) qs.set('storeCustomerId', tp.store_customer_id);
-        else return;
+        // Ordered multi-key fallback: handles WA-phone + email-only storefront merges seamlessly
+        const queryKeys = [];
+        for (const p of phones) queryKeys.push(new URLSearchParams({ phone: p }).toString());
+        for (const e of emails) queryKeys.push(new URLSearchParams({ email: e }).toString());
+        if (tp.store_customer_id) queryKeys.push(new URLSearchParams({ storeCustomerId: String(tp.store_customer_id) }).toString());
+        if (queryKeys.length === 0) return;
 
-        const paths = [`/api/scrm/customers/snapshot?${qs.toString()}`, `/wp-json/scrm-bridge/v1/customers/snapshot?${qs.toString()}`];
+        const baseUrl = store.apiBaseUrl.replace(/\/+$/, '');
+        const bases = ['/api/scrm/customers/snapshot', '/wp-json/scrm-bridge/v1/customers/snapshot'];
+        let confirmedBase = null;
         let lastErr = null;
-        for (const p of paths) {
-          const controller = new AbortController();
-          const timer = setTimeout(() => controller.abort(), 8_000);
-          try {
-            const res = await fetch(`${store.apiBaseUrl.replace(/\/+$/, '')}${p}`, {
-              method: 'GET',
-              headers: { Accept: 'application/json', ...signGetHeaders(store.webhookSecret, p) },
-              signal: controller.signal,
-            });
-            clearTimeout(timer);
-            if (res.status === 404) continue;
-            if (!res.ok) throw new Error(`HTTP ${res.status}`);
-            const data = await res.json();
-            if (data && data.customer) {
-              ingestStorefrontEvent({
-                eventId: null,
-                eventType: 'customer.identified',
-                envelope: { storeId: store.storeId, storeDomain: store.storeDomain, customer: data.customer },
+        for (const qs of queryKeys) {
+          const candidateBases = confirmedBase ? [confirmedBase] : bases;
+          for (const basePath of candidateBases) {
+            const p = `${basePath}?${qs}`;
+            const controller = new AbortController();
+            const timer = setTimeout(() => controller.abort(), 8_000);
+            try {
+              const res = await fetch(`${baseUrl}${p}`, {
+                method: 'GET',
+                headers: { Accept: 'application/json', ...signGetHeaders(store.webhookSecret, p) },
+                signal: controller.signal,
               });
-              refreshed.push(store.storeDomain);
+              clearTimeout(timer);
+              if (res.status === 404) {
+                const errBody = await res.json().catch(() => null);
+                const errCode = errBody?.code || errBody?.error || '';
+                if (errCode === 'CUSTOMER_NOT_FOUND') {
+                  // Route is live; this lookup key is absent on this store -> try next key (e.g. email)
+                  confirmedBase = basePath;
+                  break;
+                }
+                continue;
+              }
+              if (!res.ok) throw new Error(`HTTP ${res.status}`);
+              const data = await res.json();
+              if (data && data.customer) {
+                ingestStorefrontEvent({
+                  eventId: null,
+                  eventType: 'customer.identified',
+                  envelope: { storeId: store.storeId, storeDomain: store.storeDomain, customer: data.customer },
+                });
+                refreshed.push(store.storeDomain);
+              }
+              return;
+            } catch (err) {
+              clearTimeout(timer);
+              lastErr = err;
             }
-            return;
-          } catch (err) {
-            clearTimeout(timer);
-            lastErr = err;
           }
         }
         if (lastErr) {

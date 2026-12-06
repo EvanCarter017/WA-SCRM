@@ -1294,3 +1294,162 @@ test('10. Option A HQ/Storefront direct connect: /api/hq-sync/events, v2 flagshi
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('Phase 2 hardening: snapshot email fallback, Rule 1B paid-time guard, and WA outbound echo dedup', async () => {
+  const dir = makeTempDir();
+  const requests = [];
+  const sfServer = http.createServer((req, res) => {
+    requests.push(req.url);
+    const u = new URL(req.url, 'http://127.0.0.1');
+    if (u.pathname === '/api/scrm/customers/snapshot') {
+      if (u.searchParams.get('phone')) {
+        res.writeHead(404, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: false, code: 'CUSTOMER_NOT_FOUND' }));
+        return;
+      }
+      if (u.searchParams.get('email') === 'merged-email@example.com') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({
+          ok: true,
+          customer: {
+            email: 'merged-email@example.com',
+            tags: ['refreshed_via_email'],
+            viewedProducts: [{ sku: 'GLP1', title: 'Semaglutide 5mg', viewCount: 2 }],
+          },
+        }));
+        return;
+      }
+    }
+    res.writeHead(404, { 'Content-Type': 'text/html' });
+    res.end('');
+  });
+  await new Promise((r) => sfServer.listen(0, '127.0.0.1', r));
+  sfServer.unref();
+  const sfUrl = `http://127.0.0.1:${sfServer.address().port}`;
+  let app = null;
+  try {
+    app = await startTestScrmServer(dir, { hqSecret: 'hq-p2-sec', storefrontSecret: 'sf-p2-sec', abandonedCooldownMs: 25 * 60 * 1000 });
+    const adminCookie = await app.login('admin');
+    app.crmHub.service.updateStoreConfig('s0008', { apiBaseUrl: sfUrl, webhookSecret: 'sf-p2-sec' });
+
+    // 1) Merged customer: WA phone + email-only storefront touchpoint -> snapshot falls back from phone 404 to email 200
+    const { syncWaActivity } = require('./crm-hub-sync-bridge.cjs');
+    const up = app.crmHub.service.resolveOrUpsertCustomer({
+      phone: '+13055550199',
+      email: 'merged-email@example.com',
+      name: 'Email Store Lead',
+      storeId: 's0008',
+      storeDomain: 'lumornea.com',
+      siteIdForWa: 'guanghui',
+      waChatId: '13055550199@c.us',
+    });
+    const refRes = await fetch(`${app.baseUrl}/api/crm/customers/${up.customerId}/refresh-fingerprint`, {
+      method: 'POST',
+      headers: { Cookie: adminCookie },
+    });
+    assert.equal(refRes.status, 200);
+    const refJson = await refRes.json();
+    assert.deepEqual(refJson.refreshed, ['lumornea.com']);
+    assert.equal(requests.length, 2, 'CUSTOMER_NOT_FOUND skips redundant /wp-json fallback and tries email immediately');
+    assert.ok(requests[0].includes('phone='), 'first tries phone');
+    assert.ok(requests[1].includes('email=merged-email%40example.com'), 'falls back to email on CUSTOMER_NOT_FOUND');
+    const fp8 = refJson.customer.fingerprints.find((f) => f.storeDomain === 'lumornea.com');
+    assert.ok(fp8.tags.includes('refreshed_via_email'));
+
+    // 2) Rule 1B time guard: older paid order catch-up must NOT clear a newer abandoned checkout todo
+    const olderPaidIso = new Date(Date.now() - 6 * 60 * 60 * 1000).toISOString();
+    const newerAbIso = new Date(Date.now() - 2 * 60 * 1000).toISOString();
+    const newestPaidIso = new Date(Date.now() - 30 * 1000).toISOString();
+    app.crmHub.service.ingestOmsEvent({
+      eventId: 'evt_p2_ab_new',
+      eventType: 'checkout.abandoned',
+      envelope: {
+        isHistoricalBackfill: false,
+        order: {
+          id: 'ab_s0006_new',
+          recordKind: 'abandoned',
+          storeId: 's0006',
+          storeDomain: 'sarnovea.com',
+          checkoutId: 'chk_new_1',
+          orderNumber: 'AB-NEW-1',
+          orderStatus: 'abandoned',
+          amount: '129.00',
+          placedAt: newerAbIso,
+          updatedAt: newerAbIso,
+          customerIdentity: { email: 'repeat-s6@example.com', name: 'Repeat Buyer' },
+        },
+      },
+    });
+    // Older paid order (6h earlier) arrives via catch-up without checkoutId
+    app.crmHub.service.ingestOmsEvent({
+      eventId: 'evt_p2_paid_old',
+      eventType: 'hq.order.upserted',
+      envelope: {
+        isHistoricalBackfill: false,
+        order: {
+          id: 'ord_s0006_old',
+          recordKind: 'order',
+          storeId: 's0006',
+          storeDomain: 'sarnovea.com',
+          orderNumber: 'ORD-OLD-1',
+          orderStatus: 'paid',
+          amount: '99.00',
+          placedAt: olderPaidIso,
+          paidAt: olderPaidIso,
+          updatedAt: new Date().toISOString(),
+          customerIdentity: { email: 'repeat-s6@example.com', name: 'Repeat Buyer' },
+        },
+      },
+    });
+    const todosAfterOld = app.crmHub.db.prepare(`SELECT status FROM crm_todos WHERE ref_order_id = 'ab_s0006_new'`).get();
+    assert.equal(todosAfterOld.status, 'pending_cooldown', 'older paid order must NOT auto-resolve newer abandoned todo');
+
+    // Newer paid order (after abandoned) DOES auto-resolve it
+    app.crmHub.service.ingestOmsEvent({
+      eventId: 'evt_p2_paid_new',
+      eventType: 'hq.order.upserted',
+      envelope: {
+        isHistoricalBackfill: false,
+        order: {
+          id: 'ord_s0006_new',
+          recordKind: 'order',
+          storeId: 's0006',
+          storeDomain: 'sarnovea.com',
+          orderNumber: 'ORD-NEW-2',
+          orderStatus: 'paid',
+          amount: '129.00',
+          placedAt: newestPaidIso,
+          paidAt: newestPaidIso,
+          updatedAt: newestPaidIso,
+          customerIdentity: { email: 'repeat-s6@example.com', name: 'Repeat Buyer' },
+        },
+      },
+    });
+    const todosAfterNew = app.crmHub.db.prepare(`SELECT status FROM crm_todos WHERE ref_order_id = 'ab_s0006_new'`).get();
+    assert.equal(todosAfterNew.status, 'auto_resolved_by_payment', 'newer paid order must auto-resolve abandoned todo');
+
+    // 3) WA outbound echo dedup (both arrival orders: echo-first & send-first, plus distinct human messages)
+    const t1 = new Date().toISOString();
+    // Case A: webhook echo (generic siteId) arrives first, HTTP send (human name) arrives 14ms later
+    syncWaActivity({ dir, siteId: 'guanghui', chatId: '13055550199@c.us', side: 'out', preview: 'hello order', actorName: 'guanghui', messageId: 'msg_echo_first', occurredAt: t1 });
+    syncWaActivity({ dir, siteId: 'guanghui', chatId: '13055550199@c.us', side: 'out', preview: 'hello order', actorName: '光辉', messageId: 'msg_echo_first', occurredAt: t1 });
+    // Case B: HTTP send arrives first, webhook echo arrives second (different ID prefix fallback)
+    const t2 = new Date(Date.now() + 1000).toISOString();
+    syncWaActivity({ dir, siteId: 'guanghui', chatId: '13055550199@c.us', side: 'out', preview: 'shipped today', actorName: '光辉', messageId: 'XYZ999', occurredAt: t2 });
+    syncWaActivity({ dir, siteId: 'guanghui', chatId: '13055550199@c.us', side: 'out', preview: 'shipped today', actorName: 'guanghui', messageId: 'true_13055550199@c.us_XYZ999', occurredAt: t2 });
+    // Case C: human intentionally sends same text twice with distinct messageIds
+    const t3 = new Date(Date.now() + 2000).toISOString();
+    syncWaActivity({ dir, siteId: 'guanghui', chatId: '13055550199@c.us', side: 'out', preview: 'ok', actorName: '光辉', messageId: 'm_ok_1', occurredAt: t3 });
+    syncWaActivity({ dir, siteId: 'guanghui', chatId: '13055550199@c.us', side: 'out', preview: 'ok', actorName: '光辉', messageId: 'm_ok_2', occurredAt: t3 });
+
+    const tlRows = app.crmHub.db.prepare(`SELECT title, actor, detail FROM crm_timeline_events WHERE customer_id = ? AND category = 'whatsapp_summary' ORDER BY occurred_at, rowid`).all(up.customerId);
+    assert.equal(tlRows.length, 4, 'echo pairs deduped to 1 each while distinct human sends kept');
+    assert.ok(tlRows.every((r) => r.actor === '光辉'), 'echo-first upgraded to human name and send-first not downgraded');
+    const custRow = app.crmHub.db.prepare(`SELECT last_contact_by FROM crm_customers WHERE id = ?`).get(up.customerId);
+    assert.equal(custRow.last_contact_by, '光辉', 'webhook echo must not overwrite named human last_contact_by');
+  } finally {
+    if (app) await app.close();
+    sfServer.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

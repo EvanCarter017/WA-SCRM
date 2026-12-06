@@ -65,6 +65,7 @@ function syncWaActivity({
   side = 'in',
   preview = '',
   actorName = '',
+  messageId = '',
   occurredAt = new Date().toISOString(),
 }) {
   if (!dir || !siteId) return false;
@@ -78,6 +79,8 @@ function syncWaActivity({
   const cleanPreview = String(preview || '').replace(/\s+/g, ' ').trim().slice(0, 200);
   const cleanSide = side === 'out' ? 'out' : 'in';
   const cleanActor = String(actorName || siteId || '').trim();
+  const cleanMsgId = String(messageId || '').trim();
+  const isGenericActor = !String(actorName || '').trim() || cleanActor === String(siteId).trim();
 
   return withCrmService(dir, (db, service) => {
     db.exec('BEGIN IMMEDIATE');
@@ -120,30 +123,88 @@ function syncWaActivity({
       db.prepare(`UPDATE crm_customers SET wa_status = 'registered', updated_at = CASE WHEN ? > updated_at THEN ? ELSE updated_at END WHERE id = ?`).run(iso, iso, leafId);
 
       if (cleanSide === 'out') {
-        db.prepare(`
-          UPDATE crm_customers
-          SET last_contact_by = ?,
-              last_contact_channel = 'WhatsApp',
-              last_contact_at = ?,
-              updated_at = CASE WHEN ? > updated_at THEN ? ELSE updated_at END
-          WHERE id = ? AND (last_contact_at IS NULL OR ? >= last_contact_at)
-        `).run(cleanActor, iso, iso, iso, targetId, iso);
+        if (isGenericActor) {
+          db.prepare(`
+            UPDATE crm_customers
+            SET last_contact_by = CASE
+                  WHEN last_contact_at IS NULL OR ? > last_contact_at OR last_contact_by IS NULL OR last_contact_by = '' OR last_contact_by = ? THEN ?
+                  ELSE last_contact_by
+                END,
+                last_contact_channel = 'WhatsApp',
+                last_contact_at = CASE WHEN last_contact_at IS NULL OR ? > last_contact_at THEN ? ELSE last_contact_at END,
+                updated_at = CASE WHEN ? > updated_at THEN ? ELSE updated_at END
+            WHERE id = ? AND (last_contact_at IS NULL OR ? >= last_contact_at)
+          `).run(iso, siteId, cleanActor, iso, iso, iso, iso, targetId, iso);
+        } else {
+          db.prepare(`
+            UPDATE crm_customers
+            SET last_contact_by = ?,
+                last_contact_channel = 'WhatsApp',
+                last_contact_at = ?,
+                updated_at = CASE WHEN ? > updated_at THEN ? ELSE updated_at END
+            WHERE id = ? AND (last_contact_at IS NULL OR ? >= last_contact_at)
+          `).run(cleanActor, iso, iso, iso, targetId, iso);
+        }
       }
 
-      const tlId = `tl_${crypto.randomUUID().replace(/-/g, '')}`;
-      db.prepare(`
-        INSERT INTO crm_timeline_events(id, customer_id, store_id, category, title, detail, actor, meta_json, occurred_at, created_at)
-        VALUES (?, ?, '', 'whatsapp_summary', ?, ?, ?, ?, ?, ?)
-      `).run(
-        tlId,
-        targetId,
-        cleanSide === 'out' ? `${cleanActor} 通过 WhatsApp 发送消息` : `收到客户 WhatsApp 来信（${siteId}）`,
-        cleanPreview,
-        cleanSide === 'out' ? cleanActor : 'customer',
-        JSON.stringify({ siteId, side: cleanSide }),
-        iso,
-        new Date().toISOString()
-      );
+      // Dedup HTTP send vs OpenWA webhook fromMe echo (can arrive in either order ~10-50ms apart)
+      const nowWallIso = new Date().toISOString();
+      let existingTl = null;
+      if (cleanMsgId) {
+        existingTl = db.prepare(`
+          SELECT id, actor, title, detail, meta_json FROM crm_timeline_events
+          WHERE customer_id = ? AND category = 'whatsapp_summary'
+            AND json_extract(meta_json, '$.messageId') = ?
+          LIMIT 1
+        `).get(targetId, cleanMsgId);
+      }
+      if (!existingTl && cleanSide === 'out') {
+        const cutoffIso = new Date(Date.now() - 5000).toISOString();
+        const recent = db.prepare(`
+          SELECT id, actor, title, detail, meta_json FROM crm_timeline_events
+          WHERE customer_id = ? AND category = 'whatsapp_summary'
+            AND created_at >= ?
+            AND json_extract(meta_json, '$.siteId') = ?
+            AND json_extract(meta_json, '$.side') = 'out'
+          ORDER BY created_at DESC LIMIT 5
+        `).all(targetId, cutoffIso, siteId);
+        existingTl = recent.find((r) => {
+          const existingIsGeneric = !r.actor || r.actor === String(siteId).trim();
+          if (existingIsGeneric === isGenericActor) return false;
+          if (cleanPreview && r.detail && r.detail === cleanPreview) return true;
+          const rMeta = safeJsonParse(r.meta_json, {});
+          if (cleanMsgId && rMeta.messageId && (String(rMeta.messageId).endsWith(cleanMsgId) || cleanMsgId.endsWith(String(rMeta.messageId)))) return true;
+          return false;
+        }) || null;
+      }
+
+      if (existingTl) {
+        if (cleanSide === 'out' && !isGenericActor && (!existingTl.actor || existingTl.actor === String(siteId).trim())) {
+          const mergedMeta = { ...safeJsonParse(existingTl.meta_json, {}), siteId, side: cleanSide, ...(cleanMsgId ? { messageId: cleanMsgId } : {}) };
+          const nextDetail = cleanPreview || existingTl.detail || '';
+          db.prepare(`
+            UPDATE crm_timeline_events
+            SET title = ?, actor = ?, detail = ?, meta_json = ?
+            WHERE id = ?
+          `).run(`${cleanActor} 通过 WhatsApp 发送消息`, cleanActor, nextDetail, JSON.stringify(mergedMeta), existingTl.id);
+        }
+      } else {
+        const tlId = `tl_${crypto.randomUUID().replace(/-/g, '')}`;
+        const meta = { siteId, side: cleanSide, ...(cleanMsgId ? { messageId: cleanMsgId } : {}) };
+        db.prepare(`
+          INSERT INTO crm_timeline_events(id, customer_id, store_id, category, title, detail, actor, meta_json, occurred_at, created_at)
+          VALUES (?, ?, '', 'whatsapp_summary', ?, ?, ?, ?, ?, ?)
+        `).run(
+          tlId,
+          targetId,
+          cleanSide === 'out' ? `${cleanActor} 通过 WhatsApp 发送消息` : `收到客户 WhatsApp 来信（${siteId}）`,
+          cleanPreview,
+          cleanSide === 'out' ? cleanActor : 'customer',
+          JSON.stringify(meta),
+          iso,
+          nowWallIso
+        );
+      }
       db.exec('COMMIT');
     } catch (err) {
       try { db.exec('ROLLBACK'); } catch {}

@@ -1059,6 +1059,7 @@ function create({ dir, siteId, site, now = () => Date.now(), sync = { every: SYN
           side: 'out',
           preview: text,
           actorName: actor?.name || actor?.username || siteId,
+          messageId: outcome.messageId,
           occurredAt: new Date(outcome.timestamp).toISOString(),
         });
         console.log(`wa send ok account=${row.id} chars=${text.length}${quoteId ? ' reply=1' : ''}`);
@@ -1115,6 +1116,7 @@ function create({ dir, siteId, site, now = () => Date.now(), sync = { every: SYN
           side: 'out',
           preview: caption || `[文件] ${name || type}`,
           actorName: actor?.name || actor?.username || siteId,
+          messageId: outcome.messageId,
           occurredAt: new Date(outcome.timestamp).toISOString(),
         });
         console.log(`wa send ok account=${row.id} file=${type} bytes=${bytes.length}`);
@@ -1290,6 +1292,7 @@ function create({ dir, siteId, site, now = () => Date.now(), sync = { every: SYN
           side: 'out',
           preview: '[贴图]',
           actorName: actor?.name || actor?.username || siteId,
+          messageId: outcome.messageId,
           occurredAt: new Date(outcome.timestamp).toISOString(),
         });
         console.log(`wa send ok account=${row.id} file=sticker bytes=${bytes.length}${quoteId ? ' reply=1' : ''}`);
@@ -1942,6 +1945,7 @@ function create({ dir, siteId, site, now = () => Date.now(), sync = { every: SYN
               side: data.fromMe ? 'out' : 'in',
               preview: String(data.body || data.text || data.caption || (data.media ? `[${data.media.mimetype || 'media'}]` : '')),
               actorName: siteId,
+              messageId: data.id ? String(data.id) : '',
               occurredAt: at,
             });
           }
