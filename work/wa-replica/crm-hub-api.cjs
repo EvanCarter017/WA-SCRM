@@ -311,6 +311,19 @@ function createCrmHubApi({ dir, site, options = {} }) {
         return sendJson(res, 200, service.recordAgentContact(cid, { user, channel: body.channel || 'WhatsApp', preview: body.preview || '' }));
       }
 
+      const manualOrdMatch = pathname.match(/^\/api\/crm\/customers\/([^/]+)\/manual-orders$/);
+      if (method === 'POST' && manualOrdMatch) {
+        const cid = decodeURIComponent(manualOrdMatch[1]);
+        const body = JSON.parse((await readRawBody(req)) || '{}');
+        return sendJson(res, 200, service.createManualOrder(cid, body, user));
+      }
+
+      const delManualOrdMatch = pathname.match(/^\/api\/crm\/manual-orders\/([^/]+)$/);
+      if (method === 'DELETE' && delManualOrdMatch) {
+        const oid = decodeURIComponent(delManualOrdMatch[1]);
+        return sendJson(res, 200, service.deleteManualOrder(oid, user));
+      }
+
       // Soft-link identity search / link / unlink (SCRM-002)
       if (method === 'GET' && pathname === '/api/crm/identities/search') {
         const q = urlObj.searchParams.get('q') || '';

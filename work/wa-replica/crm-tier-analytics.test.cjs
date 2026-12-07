@@ -498,3 +498,230 @@ test('4. Single-source-of-truth crm.db grade overlay on /api/data, /api/auth/sit
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('5. Manual order backfill RBAC & date isolation, 360 store dedup, $0 order guard/cleanup & physical purge', async () => {
+  const dir = mkTmpDir();
+  const app = await bootApp(dir);
+  try {
+    const bossCookie = await app.login('boss', 'UserPass123!');
+    const mangoCookie = await app.login('mango', 'UserPass123!');
+    const lijunCookie = await app.login('lijun', 'UserPass123!');
+    const techCookie = await app.login('techops', 'UserPass123!');
+    const nowIso = new Date().toISOString();
+
+    const stores = app.crm.service.listStores();
+    const s1 = stores[0];
+    const s2 = stores[1];
+    app.crm.service.setUserBoundStoreIds('mango', [s1.storeId]);
+    app.crm.service.setUserBoundStoreIds('lijun', [s2.storeId]);
+
+    // Seed mango customer on s1
+    const c1 = app.crm.service.resolveOrUpsertCustomer({
+      phone: '+17875550501',
+      email: 'legacy-buyer@example.com',
+      name: 'Legacy Buyer',
+      storeId: s1.storeId,
+      storeDomain: s1.storeDomain,
+      nowIso,
+    });
+
+    // Validation failures -> 400
+    for (const badBody of [
+      { orderType: 'legacy_backfill', placedDate: '2026-08-15', amount: 0 },
+      { orderType: 'legacy_backfill', placedDate: '2026-08-15', amount: -5 },
+      { orderType: 'legacy_backfill', placedDate: 'not-a-date', amount: 50 },
+      { orderType: 'legacy_backfill', placedDate: '2026-02-31', amount: 50 },
+    ]) {
+      const br = await fetch(`${app.baseUrl}/api/crm/customers/${encodeURIComponent(c1.customerId)}/manual-orders`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Cookie: mangoCookie },
+        body: JSON.stringify(badBody),
+      });
+      assert.equal(br.status, 400, `expected 400 for ${JSON.stringify(badBody)}`);
+    }
+
+    // Cross-agent & tech forbidden -> 403
+    for (const ck of [lijunCookie, techCookie]) {
+      const fr = await fetch(`${app.baseUrl}/api/crm/customers/${encodeURIComponent(c1.customerId)}/manual-orders`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Cookie: ck },
+        body: JSON.stringify({ orderType: 'legacy_backfill', placedDate: '2026-08-15', amount: 189.5 }),
+      });
+      assert.equal(fr.status, 403);
+    }
+
+    // Owning agent creates historical legacy_backfill order with upgradeToS=true
+    const mkRes = await fetch(`${app.baseUrl}/api/crm/customers/${encodeURIComponent(c1.customerId)}/manual-orders`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: mangoCookie },
+      body: JSON.stringify({
+        orderType: 'legacy_backfill',
+        placedDate: '2026-08-15',
+        amount: 189.5,
+        orderNumber: '#OLD-8899',
+        storeDomain: 'oldsite.example.com',
+        paymentMethod: 'PayPal',
+        itemSummary: 'Legacy Kit',
+        note: '老站记录核对',
+        upgradeToS: true,
+      }),
+    });
+    assert.equal(mkRes.status, 200);
+    const mkJson = await mkRes.json();
+    assert.equal(mkJson.ok, true);
+    assert.ok(mkJson.omsOrderId.startsWith('manual_'));
+    assert.equal(mkJson.customer.tier, 'S');
+    assert.equal(mkJson.customer.customerStatus, 'converted');
+    assert.equal(mkJson.customer.orderSummary.paidCount, 1);
+    assert.equal(mkJson.customer.orderSummary.totalSpent, '189.50');
+    assert.ok(mkJson.customer.orders.some((o) => o.orderNumber === '#OLD-8899' && o.note.includes('补录人：芒果')));
+
+    // Historical order MUST NOT inflate today's GMV or todayUpgradedCustomers
+    const anToday = await (await fetch(`${app.baseUrl}/api/crm/master/analytics?range=today&tzOffset=-480`, { headers: { Cookie: bossCookie } })).json();
+    assert.equal(anToday.summary.paidOrders, 0);
+    assert.equal(anToday.summary.grossGmv, 0);
+    assert.equal(anToday.funnel.todayUpgradedCustomers, 0);
+
+    // Historical order DOES appear in range=all with '老站补录' source label
+    const anAll = await (await fetch(`${app.baseUrl}/api/crm/master/analytics?range=all&tzOffset=-480`, { headers: { Cookie: bossCookie } })).json();
+    assert.equal(anAll.summary.paidOrders, 1);
+    assert.equal(anAll.summary.grossGmv, 189.5);
+    assert.ok(anAll.contributions[0].source.startsWith('老站补录'));
+
+    // Only supervisor/admin may delete manual orders
+    assert.equal((await fetch(`${app.baseUrl}/api/crm/manual-orders/${encodeURIComponent(mkJson.omsOrderId)}`, { method: 'DELETE', headers: { Cookie: mangoCookie } })).status, 403);
+    assert.equal((await fetch(`${app.baseUrl}/api/crm/manual-orders/${encodeURIComponent(mkJson.omsOrderId)}`, { method: 'DELETE', headers: { Cookie: techCookie } })).status, 403);
+
+    // Non-manual order cannot be deleted via manual-orders endpoint -> 400
+    assert.equal((await fetch(`${app.baseUrl}/api/crm/manual-orders/hq_synced_999`, { method: 'DELETE', headers: { Cookie: bossCookie } })).status, 400);
+
+    // Supervisor deletes manual order -> 200, totals reset to 0
+    const delOrd = await fetch(`${app.baseUrl}/api/crm/manual-orders/${encodeURIComponent(mkJson.omsOrderId)}`, {
+      method: 'DELETE',
+      headers: { Cookie: bossCookie },
+    });
+    assert.equal(delOrd.status, 200);
+    const delOrdJson = await delOrd.json();
+    assert.equal(delOrdJson.customer.orderSummary.paidCount, 0);
+    assert.equal(delOrdJson.customer.orderSummary.totalSpent, '0.00');
+
+    // 5B) 360° stores deduplication across soft-linked cluster members
+    const cChild = app.crm.service.resolveOrUpsertCustomer({
+      phone: '+17875550502',
+      email: 'legacy-alt@example.com',
+      name: 'Legacy Alt',
+      storeId: s1.storeId,
+      storeDomain: s1.storeDomain,
+      nowIso: '2026-01-10T00:00:00.000Z',
+    });
+    const linkRes = app.crm.service.linkIdentities({
+      primaryCustomerId: c1.customerId,
+      linkedCustomerId: cChild.customerId,
+      reason: 'test_dedup',
+      actor: { username: 'boss', role: 'supervisor', name: '主管' },
+      force: true,
+    });
+    assert.equal(linkRes.ok, true);
+    const d360 = await (await fetch(`${app.baseUrl}/api/crm/customers/${encodeURIComponent(c1.customerId)}`, { headers: { Cookie: bossCookie } })).json();
+    assert.equal(d360.customer.linkedIdentities.length, 1);
+    const s1Chips = d360.customer.stores.filter((st) => st.storeId === s1.storeId);
+    assert.equal(s1Chips.length, 1, 'duplicate store_id touchpoints across cluster must deduplicate to 1');
+    assert.equal(s1Chips[0].firstSeenAt, '2026-01-10T00:00:00.000Z', 'deduped store chip keeps earliest firstSeenAt');
+
+    // 5C) $0.00 paid & reship orders must NOT trigger S upgrade, converted status, or paid count
+    const zeroBody = JSON.stringify({
+      eventType: 'hq.order.upserted',
+      storeId: s1.storeId,
+      storeDomain: s1.storeDomain,
+      order: {
+        id: 'hq_zero_503',
+        orderNumber: '#ZERO-503',
+        orderStatus: 'paid',
+        amount: '0.00',
+        currency: 'USD',
+        placedAt: nowIso,
+        paidAt: nowIso,
+        updatedAt: nowIso,
+        customerIdentity: { phone: '+17875550503', name: 'Zero Test Account' },
+      },
+    });
+    const zR = await fetch(`${app.baseUrl}/api/hq-sync/events`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', ...signPostHeaders('hq-test-secret', zeroBody, 'ev_zero_503') },
+      body: zeroBody,
+    });
+    assert.equal(zR.status, 200);
+    const zNotifs = await (await fetch(`${app.baseUrl}/api/crm/notifications?status=pending`, { headers: { Cookie: mangoCookie } })).json();
+    assert.equal(zNotifs.pendingCount, 0, '$0.00 paid order must not generate pending S suggestion');
+    const listAfterZero = (await (await fetch(`${app.baseUrl}/api/crm/customers`, { headers: { Cookie: bossCookie } })).json()).items;
+    const zRow = listAfterZero.find((c) => c.primaryPhone === '+17875550503');
+    assert.equal(zRow.tier, 'D');
+    assert.equal(zRow.customerStatus, '');
+    assert.equal(zRow.paidCount, 0);
+    const { loadCrmGradeOverlay } = require('./crm-hub-sync-bridge.cjs');
+    const ov = loadCrmGradeOverlay(dir);
+    assert.equal(ov.lookup({ phone: '+17875550503' })?.customerStatus, '', 'overlay must not infer converted from $0 order');
+    const anAfterZero = await (await fetch(`${app.baseUrl}/api/crm/master/analytics?range=all&tzOffset=-480`, { headers: { Cookie: bossCookie } })).json();
+    assert.equal(anAfterZero.summary.paidOrders, 0);
+
+    // 5D) Physical delete purges crm_customer_collaborators & crm_revisit_throttle across cluster
+    app.crm.db.prepare(`INSERT INTO crm_customer_collaborators(customer_id, username, granted_by, created_at) VALUES (?, 'lijun', 'boss', ?)`).run(c1.customerId, nowIso);
+    app.crm.db.prepare(`INSERT INTO crm_revisit_throttle(customer_id, store_domain, last_notified_at) VALUES (?, ?, ?)`).run(cChild.customerId, s1.storeDomain, nowIso);
+    app.crm.db.prepare(`
+      INSERT INTO scrm_orders_mirror(oms_order_id, customer_id, record_kind, store_id, store_domain, order_number, order_status, amount, updated_at, synced_at)
+      VALUES ('ord_del_1', ?, 'order', ?, ?, '#DEL-1', 'paid', '10.00', ?, ?)
+    `).run(cChild.customerId, s1.storeId, s1.storeDomain, nowIso, nowIso);
+
+    const purgeRes = await fetch(`${app.baseUrl}/api/crm/customers/${encodeURIComponent(c1.customerId)}`, {
+      method: 'DELETE',
+      headers: { Cookie: bossCookie },
+    });
+    assert.equal(purgeRes.status, 200);
+    const purgeJson = await purgeRes.json();
+    assert.equal(purgeJson.ok, true);
+    assert.equal(purgeJson.removedMembers, 2);
+    assert.equal(purgeJson.removedOrders, 1);
+    assert.equal(app.crm.db.prepare(`SELECT COUNT(*) AS n FROM crm_customer_collaborators WHERE customer_id IN (?, ?)`).get(c1.customerId, cChild.customerId).n, 0);
+    assert.equal(app.crm.db.prepare(`SELECT COUNT(*) AS n FROM crm_revisit_throttle WHERE customer_id IN (?, ?)`).get(c1.customerId, cChild.customerId).n, 0);
+  } finally {
+    await app.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+
+  // 5E) Isolated one-time runZeroPaidTierCleanup() downgrades only auto $0/reship S clusters and preserves manual 0-order S VIPs
+  const cDir = mkTmpDir('crm-zero-fix-');
+  const db = openCrmDb(path.join(cDir, 'crm.db'));
+  try {
+    const now = new Date().toISOString();
+    const ins = db.prepare(`INSERT INTO crm_customers(id, name, primary_phone, tier, customer_status, created_at, updated_at) VALUES (?, ?, ?, 'S', ?, ?, ?)`);
+    ins.run('cz_ab', 'Zero + Aband', '+17875550601', '', now, now);
+    ins.run('cz_rs', 'Reship Only', '+17875550602', '', now, now);
+    ins.run('cz_vip', 'Manual WA VIP', '+17875550603', '', now, now);
+    ins.run('cz_stat', 'Manual Status', '+17875550604', 'converted', now, now);
+    ins.run('cz_real', 'Reship + Real Paid', '+17875550605', '', now, now);
+
+    const insOrd = db.prepare(`
+      INSERT INTO scrm_orders_mirror(oms_order_id, customer_id, record_kind, store_id, store_domain, order_number, order_relation_type, order_status, amount, updated_at, synced_at)
+      VALUES (?, ?, ?, 's0001', 'a.example.com', ?, ?, ?, ?, ?, ?)
+    `);
+    insOrd.run('o_z1', 'cz_ab', 'order', '#Z1', 'normal', 'paid', '0.00', now, now);
+    insOrd.run('o_ab1', 'cz_ab', 'abandoned', 'AB-Z1', 'normal', 'abandoned', '99.00', now, now);
+    insOrd.run('o_rs1', 'cz_rs', 'order', '#RS1', 'reship', 'paid', '0.00', now, now);
+    insOrd.run('o_st1', 'cz_stat', 'order', '#ST1', 'normal', 'paid', '0.00', now, now);
+    insOrd.run('o_rr1', 'cz_real', 'order', '#RR1', 'reship', 'paid', '0.00', now, now);
+    insOrd.run('o_rr2', 'cz_real', 'order', '#RR2', 'normal', 'paid', '120.00', now, now);
+
+    const svc = createCrmHubService(db);
+    const tierOf = (id) => db.prepare(`SELECT tier FROM crm_customers WHERE id = ?`).get(id).tier;
+    assert.equal(tierOf('cz_ab'), 'A', 'zero-paid + abandoned -> A');
+    assert.equal(tierOf('cz_rs'), 'D', 'reship-only -> D');
+    assert.equal(tierOf('cz_vip'), 'S', 'manual 0-order WA VIP MUST stay S');
+    assert.equal(tierOf('cz_stat'), 'S', 'explicit customer_status MUST stay S');
+    assert.equal(tierOf('cz_real'), 'S', 'reship + real paid MUST stay S');
+
+    assert.equal(svc.runZeroPaidTierCleanup().skipped, true, 'cleanup must be idempotent');
+  } finally {
+    db.close();
+    fs.rmSync(cDir, { recursive: true, force: true });
+  }
+});

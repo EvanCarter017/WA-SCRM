@@ -24,7 +24,8 @@
   const REL_ZH = {
     normal: '普通单',
     reship: '售后补发',
-    chat_sale: '私域成交',
+    chat_sale: 'WA 聊单',
+    legacy_backfill: '老站补录',
     addon: '额外加购',
     manual_wa: '私域手拉',
   };
@@ -1367,8 +1368,9 @@
       ? '<div class="crm2-muted">暂无正式订单</div>'
       : formalOrders.map((o) => {
           const itemsText = (o.items || []).map((i) => `${i.title || i.sku}${i.sku ? ' (' + i.sku + ')' : ''} ×${i.qty || 1}`).join('、') || '—';
+          const isManualOrd = String(o.omsOrderId || '').startsWith('manual_');
           const relBadge = o.orderRelationType && o.orderRelationType !== 'normal'
-            ? `<span class="crm2-pill is-reship">${esc(REL_ZH[o.orderRelationType] || o.orderRelationType)}${o.parentOrderNumber ? ' ← ' + esc(o.parentOrderNumber) : ''}</span>`
+            ? `<span class="crm2-pill ${isManualOrd ? 'is-manual-ord' : 'is-reship'}">${esc(REL_ZH[o.orderRelationType] || o.orderRelationType)}${o.parentOrderNumber ? ' ← ' + esc(o.parentOrderNumber) : ''}</span>`
             : '';
           const children = o.relatedChildOrders || [];
           const childrenHtml = children.length
@@ -1411,18 +1413,23 @@
               }).join('')
             : '<div class="crm2-muted" style="margin-top:4px">暂未回传运单号</div>';
 
-          return `<div class="crm2-order-card">
+          const delManualBtn = isManualOrd && isSupervisorOrAdmin()
+            ? `<button type="button" class="crm2-btn crm2-btn-danger crm2-btn-sm" data-crm2-del-manual-order="${esc(o.omsOrderId)}" data-ord-num="${esc(o.orderNumber)}" title="仅主管/管理员可删除补录订单">删除</button>`
+            : '';
+          return `<div class="crm2-order-card${isManualOrd ? ' is-manual' : ''}">
             <div class="crm2-order-head">
-              <div><span class="crm2-store-tag">${esc(o.storeId)} · ${esc(o.storeDomain)}</span> <strong>${esc(o.orderNumber)}</strong> ${relBadge}</div>
+              <div><span class="crm2-store-tag">${esc(isManualOrd ? (o.storeDomain || (o.orderRelationType === 'legacy_backfill' ? '老站历史' : 'WA 聊单')) : `${o.storeId} · ${o.storeDomain}`)}</span> <strong>${esc(o.orderNumber)}</strong> ${relBadge}</div>
               <div class="crm2-order-badges">
                 <span class="crm2-pill is-${esc(o.orderStatus)}">${esc(ORDER_STATUS_ZH[o.orderStatus] || o.orderStatus)}</span>
                 <span class="crm2-pill is-${esc(o.fulfillmentStatus)}">${esc(FULFILL_ZH[o.fulfillmentStatus] || o.fulfillmentStatus)}</span>
                 <strong>$${esc(o.amount)} ${esc(o.currency)}</strong>
+                ${delManualBtn}
               </div>
             </div>
-            <div class="crm2-muted">商品：${esc(itemsText)} · 下单：${esc(fmtTime(o.placedAt))}</div>
+            <div class="crm2-muted">商品：${esc(itemsText)} · ${isManualOrd ? '付款日' : '下单'}：${esc(isManualOrd ? String(o.paidAt || o.placedAt || '').slice(0, 10) : fmtTime(o.placedAt))}${o.paymentMethod ? ` · ${esc(o.paymentMethod)}` : ''}</div>
+            ${isManualOrd && o.note ? `<div class="crm2-muted">${esc(o.note)}</div>` : ''}
             ${childrenHtml}
-            ${shipHtml}
+            ${isManualOrd ? '' : shipHtml}
           </div>`;
         }).join('');
 
@@ -1576,7 +1583,66 @@
       ${linkedHtml}
 
       <div class="crm2-card">
-        <div class="crm2-card-head"><h4>订单与物流追踪</h4></div>
+        <div class="crm2-card-head">
+          <h4>订单与物流追踪</h4>
+          <button type="button" class="crm2-btn crm2-btn-sm crm2-btn-primary" id="crm2-btn-toggle-manual-ord">+ 补录订单</button>
+        </div>
+        <form class="crm2-manual-ord-form" id="crm2-manual-ord-form" hidden>
+          <div class="crm2-manual-ord-tip">用于补录<strong>老站历史单</strong>或<strong>WhatsApp 聊单成交单</strong>。请填写<strong>原始付款日期</strong>（老站单按该日期归档，不虚增今日/近 7 日业绩；仅主管/管理员可删除）。</div>
+          <div class="crm2-edit-grid">
+            <label class="crm2-field">
+              <span>订单类型 *</span>
+              <select name="orderType" class="crm2-select">
+                <option value="legacy_backfill">老站历史单</option>
+                <option value="chat_sale">WhatsApp 聊单单</option>
+              </select>
+            </label>
+            <label class="crm2-field">
+              <span>原始付款日期 *</span>
+              <input name="placedDate" type="date" class="crm2-input" required max="${(() => { const d = new Date(); return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`; })()}">
+            </label>
+            <label class="crm2-field">
+              <span>成交金额 (必须 &gt; 0) *</span>
+              <input name="amount" type="number" step="0.01" min="0.01" max="1000000" class="crm2-input" required placeholder="例如 189.00">
+            </label>
+            <label class="crm2-field">
+              <span>订单号（留空自动生成）</span>
+              <input name="orderNumber" class="crm2-input" maxlength="64" placeholder="如 #OLD-10293">
+            </label>
+            <label class="crm2-field">
+              <span>来源站点 / 渠道</span>
+              <input name="storeDomain" class="crm2-input" maxlength="80" placeholder="如 oldstore.com 或 私域转账">
+            </label>
+            <label class="crm2-field">
+              <span>收款方式</span>
+              <input name="paymentMethod" class="crm2-input" maxlength="40" placeholder="如 PayPal / Zelle / 卡支付">
+            </label>
+            <label class="crm2-field">
+              <span>履约状态</span>
+              <select name="fulfillmentStatus" class="crm2-select">
+                <option value="delivered" selected>已妥投</option>
+                <option value="in_transit">运输中</option>
+                <option value="label_created">已出单号</option>
+                <option value="unfulfilled">待发货</option>
+              </select>
+            </label>
+            <label class="crm2-field">
+              <span>商品摘要</span>
+              <input name="itemSummary" class="crm2-input" maxlength="200" placeholder="如 Tirzepatide 15mg ×2">
+            </label>
+            <label class="crm2-field crm2-field-full">
+              <span>备注</span>
+              <input name="note" class="crm2-input" maxlength="400" placeholder="老站截图/核对说明（自动记录补录人）">
+            </label>
+          </div>
+          <div class="crm2-manual-ord-foot">
+            <label class="crm2-chk-inline"><input type="checkbox" name="upgradeToS" ${normTier(c.tier) === 'S' ? '' : 'checked'}><span>同步将客户升为 S 级（老站历史单按原付款日记录，不虚增今日升级）</span></label>
+            <div class="crm2-btn-row">
+              <button type="button" class="crm2-btn crm2-btn-sm" id="crm2-manual-ord-cancel">取消</button>
+              <button type="submit" class="crm2-btn crm2-btn-sm crm2-btn-green">确认补录</button>
+            </div>
+          </div>
+        </form>
         <div class="crm2-kpi-strip">
           <div><span>累计成交单数</span><strong>${c.orderSummary.paidCount}</strong></div>
           <div><span>累计消费总额</span><strong>$${esc(c.orderSummary.totalSpent)}</strong></div>
@@ -1602,10 +1668,11 @@
 
       <div class="crm2-card crm2-danger-zone">
         <div>
-          <strong>移除客户档案</strong>
-          <div class="crm2-muted">从客户列表中移除该客户及其关联待办与足迹（不影响手机端 WhatsApp 记录）。</div>
+          <strong>物理移除客户档案（测试号 / 无效数据）</strong>
+          <div class="crm2-muted">将从统一客户库彻底物理清除 <b>${1 + (c.linkedIdentities || []).length}</b> 份档案、<b>${formalOrders.length}</b> 笔订单、<b>${(c.orders || []).length - formalOrders.length}</b> 笔弃单及全部足迹/待办/通知（不影响手机端 WhatsApp 历史）。</div>
+          ${(c.linkedIdentities || []).length ? `<div class="crm2-danger-warn">注意：当前包含 ${c.linkedIdentities.length} 份已关联身份，删除将移除整个集群；如混入真实客户，请先在上方「已关联身份」中解除绑定。</div>` : ''}
         </div>
-        <button type="button" class="crm2-btn crm2-btn-danger crm2-btn-sm" id="crm2-btn-delete-customer">移除客户</button>
+        <button type="button" class="crm2-btn crm2-btn-danger crm2-btn-sm" id="crm2-btn-delete-customer">物理移除</button>
       </div>
     `;
 
@@ -1734,17 +1801,77 @@
         }
       });
     });
+    const manualForm = box.querySelector('#crm2-manual-ord-form');
+    box.querySelector('#crm2-btn-toggle-manual-ord')?.addEventListener('click', () => {
+      if (!manualForm) return;
+      manualForm.hidden = !manualForm.hidden;
+      if (!manualForm.hidden) manualForm.querySelector('input[name="placedDate"]')?.focus();
+    });
+    box.querySelector('#crm2-manual-ord-cancel')?.addEventListener('click', () => {
+      if (manualForm) { manualForm.reset(); manualForm.hidden = true; }
+    });
+    manualForm?.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const fd = new FormData(manualForm);
+      const subBtn = manualForm.querySelector('button[type="submit"]');
+      if (subBtn) subBtn.disabled = true;
+      try {
+        const res = await api(`/api/crm/customers/${encodeURIComponent(c.id)}/manual-orders`, {
+          method: 'POST',
+          body: {
+            orderType: fd.get('orderType'),
+            placedDate: fd.get('placedDate'),
+            amount: Number(fd.get('amount')),
+            orderNumber: fd.get('orderNumber'),
+            storeDomain: fd.get('storeDomain'),
+            paymentMethod: fd.get('paymentMethod'),
+            fulfillmentStatus: fd.get('fulfillmentStatus'),
+            itemSummary: fd.get('itemSummary'),
+            note: fd.get('note'),
+            upgradeToS: manualForm.querySelector('input[name="upgradeToS"]')?.checked,
+          },
+        });
+        showMsg(`已补录订单 ${res.orderNumber}`);
+        manualForm.reset();
+        manualForm.hidden = true;
+        await refreshAll(true);
+      } catch (err) {
+        showMsg(`补录失败：${err.message}`);
+      } finally {
+        if (subBtn) subBtn.disabled = false;
+      }
+    });
+    box.querySelectorAll('[data-crm2-del-manual-order]').forEach((b) => {
+      b.addEventListener('click', async () => {
+        const oid = b.dataset.crm2DelManualOrder;
+        const onum = b.dataset.ordNum || oid;
+        if (!window.confirm(`确定删除手工补录订单「${onum}」吗？\n删除后将重新计算客户累计消费与仪表盘业绩。`)) return;
+        b.disabled = true;
+        try {
+          await api(`/api/crm/manual-orders/${encodeURIComponent(oid)}`, { method: 'DELETE' });
+          showMsg(`已删除补录订单 ${onum}`);
+          await refreshAll(true);
+        } catch (err) {
+          showMsg(`删除失败：${err.message}`);
+          b.disabled = false;
+        }
+      });
+    });
     box.querySelector('#crm2-btn-delete-customer')?.addEventListener('click', async (e) => {
-      if (!window.confirm(`确定移除客户「${c.name || c.primaryPhone || c.primaryEmail}」吗？\n移除后将清理其待办与足迹快照（不会删除手机端 WhatsApp 历史）。`)) return;
+      const memCnt = 1 + (c.linkedIdentities || []).length;
+      const ordCnt = (c.orders || []).length;
+      const idLine = [...(c.phones || []), ...(c.emails || [])].slice(0, 6).join('、') || c.id;
+      const warnLink = memCnt > 1 ? `\n⚠ 包含 ${memCnt} 份软关联子档案，如混有真实客户请先取消并解除关联！` : '';
+      if (!window.confirm(`确定从统一客户库【物理移除】「${c.name || c.primaryPhone || c.primaryEmail}」吗？\n标识：${idLine}\n将永久删除 ${memCnt} 份档案、${ordCnt} 条订单/弃单及全部足迹、待办与通知（不可恢复）。${warnLink}`)) return;
       const btn = e.currentTarget;
       btn.disabled = true;
       try {
-        await api(`/api/crm/customers/${encodeURIComponent(c.id)}`, { method: 'DELETE' });
+        const res = await api(`/api/crm/customers/${encodeURIComponent(c.id)}`, { method: 'DELETE' });
         closeProfile();
-        showMsg(`已移除客户「${c.name || ''}」`);
+        showMsg(`已物理移除 ${res.removedMembers || 1} 份档案及 ${res.removedOrders || 0} 条订单/弃单`);
         await refreshAll(false);
       } catch (err) {
-        showMsg(`移除失败：${err.message}`);
+        showMsg(`物理移除失败：${err.message}`);
         btn.disabled = false;
       }
     });
@@ -2225,11 +2352,31 @@
       <span class="crm2-batch-sep"></span>
       <button type="button" class="crm2-btn crm2-btn-primary" data-crm2-batch-tag disabled>批量打标签</button>
       <button type="button" class="crm2-btn" data-crm2-batch-clear disabled>清空标签</button>
+      ${isSupervisorOrAdmin() ? '<button type="button" class="crm2-btn crm2-btn-danger" data-crm2-batch-delete disabled title="主管/管理员：从统一客户库物理移除所选测试号">批量物理移除</button>' : ''}
       <button type="button" class="crm2-btn" data-crm2-batch-cancel>取消</button>
     `;
     document.body.appendChild(dock);
     dock.querySelector('[data-crm2-batch-tag]').addEventListener('click', openBatchTagModal);
     dock.querySelector('[data-crm2-batch-clear]').addEventListener('click', runBatchClearTags);
+    dock.querySelector('[data-crm2-batch-delete]')?.addEventListener('click', async () => {
+      const ids = Array.from(state.selectedIds);
+      if (!ids.length) return;
+      if (!window.confirm(`确定从统一客户库【批量物理移除】已选的 ${ids.length} 位客户吗？\n将永久删除其全部关联子档案、订单/弃单、足迹、待办与通知（不可恢复，不影响手机端 WhatsApp 历史）。`)) return;
+      let ok = 0;
+      let members = 0;
+      for (const cid of ids) {
+        try {
+          const r = await api(`/api/crm/customers/${encodeURIComponent(cid)}`, { method: 'DELETE' });
+          ok += 1;
+          members += Number(r.removedMembers || 1);
+          if (state.selectedId === cid) closeProfile();
+        } catch {}
+      }
+      state.selectedIds.clear();
+      renderBatchToolbarState();
+      showMsg(`已批量物理移除 ${ok} 位客户（共 ${members} 份档案）`);
+      await refreshAll(false);
+    });
     dock.querySelector('[data-crm2-batch-cancel]').addEventListener('click', () => {
       state.selectedIds.clear();
       renderBatchToolbarState();
@@ -2309,7 +2456,7 @@
       document.querySelector('#app-shell:not([hidden]) [data-crm2-main-customers], #master:not([hidden]) [data-crm2-master-directory]')
     );
     dock.hidden = n === 0 || !isListVisible;
-    dock.querySelectorAll('[data-crm2-batch-tag], [data-crm2-batch-clear]').forEach((b) => { b.disabled = n === 0; });
+    dock.querySelectorAll('[data-crm2-batch-tag], [data-crm2-batch-clear], [data-crm2-batch-delete]').forEach((b) => { b.disabled = n === 0; });
     const note = dock.querySelector('[data-crm2-sel-note]');
     if (note) note.textContent = `已选 ${n} 位客户`;
   }

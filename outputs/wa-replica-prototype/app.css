@@ -5004,6 +5004,18 @@ svg.tech-viz-ring { width:var(--fid-px-72); height:var(--fid-px-72); min-width:v
 .crm2-mode-tag.is-unassigned { background:#f1f5f9; color:#64748b; }
 .crm2-ms-empty { padding:var(--fid-px-26) var(--fid-px-16); text-align:center; color:#64748b; font-size:var(--fid-px-13); background:#ffffff; border:var(--fid-px-1) dashed #cbd5e1; border-radius:var(--fid-px-12); }
 .crm2-ms-empty.is-err { color:#b91c1c; border-color:#fecaca; background:#fef2f2; }
+
+/* Manual historical / WA chat-sale order backfill form & badges */
+.crm2-manual-ord-form { margin:0 0 var(--fid-px-12); padding:var(--fid-px-12); border-radius:var(--fid-px-10); background:#f8fafc; border:var(--fid-px-1) solid #cbd5e1; display:flex; flex-direction:column; gap:var(--fid-px-10); }
+.crm2-manual-ord-form[hidden] { display:none !important; }
+.crm2-manual-ord-tip { font-size:var(--fid-px-12); color:#334155; background:#eff6ff; border:var(--fid-px-1) solid #bfdbfe; border-radius:var(--fid-px-8); padding:var(--fid-px-7) var(--fid-px-10); line-height:1.45; }
+.crm2-manual-ord-foot { display:flex; align-items:center; justify-content:space-between; gap:var(--fid-px-10); flex-wrap:wrap; padding-top:var(--fid-px-4); }
+.crm2-chk-inline { display:inline-flex; align-items:center; gap:var(--fid-px-6); font-size:var(--fid-px-12); color:#334155; cursor:pointer; }
+.crm2-pill.is-manual-ord { background:#ede9fe; color:#5b21b6; border:var(--fid-px-1) solid #ddd6fe; }
+.crm2-order-card.is-manual { border-left:var(--fid-px-3) solid #7c3aed; }
+.crm2-danger-warn { margin-top:var(--fid-px-4); font-size:var(--fid-px-11p5); font-weight:600; color:#b45309; background:#fef3c7; border:var(--fid-px-1) solid #fde68a; border-radius:var(--fid-px-6); padding:var(--fid-px-4) var(--fid-px-8); }
+.crm2-batch-dock .crm2-btn-danger { background:#dc2626; border-color:#ef4444; color:#ffffff; }
+.crm2-batch-dock .crm2-btn-danger:hover:not(:disabled) { background:#b91c1c; }
 @media(max-width:1180px) {
   .crm2-ms-kpis { grid-template-columns:repeat(3, minmax(0,1fr)); }
   .crm2-ms-grid-2 { grid-template-columns:1fr; }

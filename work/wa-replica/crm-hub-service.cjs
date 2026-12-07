@@ -22,6 +22,24 @@ const TIER_RANK = Object.freeze({ D: 0, C: 1, B: 2, A: 3, S: 4 });
 const VALID_EXPLICIT_TIERS = new Set(['S', 'A', 'B', 'C', 'D']);
 const DWELL_THRESHOLD_SEC = 60;
 const TIER_BACKFILL_KEY = 'tier_default_d_backfill_v1';
+const ZERO_PAID_FIX_KEY = 'tier_zero_paid_fix_v1';
+const VALID_MANUAL_CURRENCIES = new Set(['USD', 'EUR', 'GBP', 'CAD', 'AUD']);
+const VALID_MANUAL_FULFILL = new Set(['delivered', 'in_transit', 'label_created', 'unfulfilled']);
+
+function isRealPaidOrderRow(o) {
+  if (!o) return false;
+  const kind = o.record_kind ?? o.recordKind ?? 'order';
+  const status = o.order_status ?? o.orderStatus ?? '';
+  const rel = o.order_relation_type ?? o.orderRelationType ?? 'normal';
+  const amt = Number(o.amount || 0);
+  return (
+    kind === 'order' &&
+    (status === 'paid' || status === 'partially_refunded') &&
+    rel !== 'reship' &&
+    Number.isFinite(amt) &&
+    amt > 0
+  );
+}
 
 function createCrmHubService(db, opts = {}) {
   const abandonedCooldownMs = opts.abandonedCooldownMs ?? 25 * 60 * 1000;
@@ -274,6 +292,8 @@ function createCrmHubService(db, opts = {}) {
               SELECT 1 FROM scrm_orders_mirror
               WHERE customer_id IN (${ph}) AND record_kind = 'order'
                 AND order_status IN ('paid', 'partially_refunded')
+                AND COALESCE(order_relation_type, 'normal') != 'reship'
+                AND CAST(amount AS REAL) > 0
               LIMIT 1
             `).get(...memberIds);
             if (hasPaid) {
@@ -332,6 +352,78 @@ function createCrmHubService(db, opts = {}) {
     });
 
     return { skipped: false, updatedRoots, preservedManual, counts };
+  }
+
+  // One-time idempotent fix: downgrade clusters that were auto-backfilled to 'S' solely due to a $0.00 test/reship order.
+  // Never touches manually rated 'S' customers (e.g. WA chat-sale VIPs with 0 orders or explicit customer_status).
+  function runZeroPaidTierCleanup() {
+    const done = db.prepare(`SELECT value FROM crm_sync_state WHERE key = ?`).get(ZERO_PAID_FIX_KEY);
+    if (done) return { skipped: true, info: safeJsonParse(done.value, {}) };
+    const nowIso = new Date().toISOString();
+    const fixed = [];
+
+    withTransaction(db, () => {
+      const again = db.prepare(`SELECT value FROM crm_sync_state WHERE key = ?`).get(ZERO_PAID_FIX_KEY);
+      if (again) return;
+
+      const sRoots = db.prepare(`
+        SELECT c.id FROM crm_customers c
+        WHERE c.tier = 'S' AND NOT EXISTS (
+          SELECT 1 FROM crm_identity_links l
+          WHERE l.linked_customer_id = c.id AND l.unlinked_at IS NULL
+        )
+      `).all();
+
+      for (const r of sRoots) {
+        const { memberIds } = resolveCluster(r.id);
+        const ph = memberIds.map(() => '?').join(', ');
+        const hasManualStatus = db.prepare(`SELECT 1 FROM crm_customers WHERE id IN (${ph}) AND trim(COALESCE(customer_status, '')) != '' LIMIT 1`).get(...memberIds);
+        if (hasManualStatus) continue;
+        const hasManualEvent = db.prepare(`SELECT 1 FROM crm_tier_events WHERE customer_id IN (${ph}) AND source IN ('manual', 'suggestion_approved') LIMIT 1`).get(...memberIds);
+        if (hasManualEvent) continue;
+
+        const hasZeroPaid = db.prepare(`
+          SELECT 1 FROM scrm_orders_mirror
+          WHERE customer_id IN (${ph}) AND record_kind = 'order'
+            AND order_status IN ('paid', 'partially_refunded')
+            AND (CAST(amount AS REAL) <= 0 OR COALESCE(order_relation_type, 'normal') = 'reship')
+          LIMIT 1
+        `).get(...memberIds);
+        if (!hasZeroPaid) continue;
+
+        const hasRealPaid = db.prepare(`
+          SELECT 1 FROM scrm_orders_mirror
+          WHERE customer_id IN (${ph}) AND record_kind = 'order'
+            AND order_status IN ('paid', 'partially_refunded')
+            AND COALESCE(order_relation_type, 'normal') != 'reship'
+            AND CAST(amount AS REAL) > 0
+          LIMIT 1
+        `).get(...memberIds);
+        if (hasRealPaid) continue;
+
+        const hasAband = db.prepare(`
+          SELECT 1 FROM scrm_orders_mirror
+          WHERE customer_id IN (${ph}) AND record_kind = 'abandoned'
+            AND (converted_order_id IS NULL OR converted_order_id = '')
+          LIMIT 1
+        `).get(...memberIds);
+        let nextTier = 'D';
+        if (hasAband) nextTier = 'A';
+        else {
+          const fps = db.prepare(`SELECT cart_items_json, viewed_products_json, followed_products_json FROM crm_customer_fingerprints WHERE customer_id IN (${ph})`).all(...memberIds);
+          if (fps.some((fp) => safeJsonParse(fp.cart_items_json, []).length > 0)) nextTier = 'B';
+          else if (fps.some((fp) => safeJsonParse(fp.viewed_products_json, []).length > 0 || safeJsonParse(fp.followed_products_json, []).length > 0)) nextTier = 'C';
+        }
+        db.prepare(`UPDATE crm_customers SET tier = ? WHERE id IN (${ph}) AND tier = 'S'`).run(nextTier, ...memberIds);
+        fixed.push({ id: r.id, toTier: nextTier });
+      }
+
+      db.prepare(`
+        INSERT INTO crm_sync_state(key, value, updated_at) VALUES (?, ?, ?)
+        ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at
+      `).run(ZERO_PAID_FIX_KEY, JSON.stringify({ ranAt: nowIso, fixedCount: fixed.length, byTier: fixed.reduce((m, x) => ((m[x.toTier] = (m[x.toTier] || 0) + 1), m), {}) }), nowIso);
+    });
+    return { skipped: false, fixedCount: fixed.length, fixed };
   }
 
   function resolveStore(rawStoreId, rawStoreDomain) {
@@ -1426,7 +1518,14 @@ function createCrmHubService(db, opts = {}) {
 
       let upgradeProposal = null;
       if (!isHistoricalBackfill && !olderThan14d) {
-        if (recordKind === 'order' && (order.orderStatus === 'paid' || order.orderStatus === 'partially_refunded') && (order.orderRelationType || 'normal') !== 'reship') {
+        const ordAmtNum = Number(order.amount || 0);
+        if (
+          recordKind === 'order' &&
+          (order.orderStatus === 'paid' || order.orderStatus === 'partially_refunded') &&
+          (order.orderRelationType || 'normal') !== 'reship' &&
+          Number.isFinite(ordAmtNum) &&
+          ordAmtNum > 0
+        ) {
           upgradeProposal = maybeProposeTierUpgrade({
             customerId: cid,
             proposedTier: 'S',
@@ -1766,7 +1865,7 @@ function createCrmHubService(db, opts = {}) {
       if (o.recordKind === 'abandoned') {
         if (!o.convertedOrderId) activeAbandonedCount += 1;
       } else {
-        if (o.orderStatus === 'paid' || o.orderStatus === 'partially_refunded') {
+        if (isRealPaidOrderRow(o)) {
           paidCount += 1;
           totalSpent += Math.max(0, Number(o.amount || 0) - Number(o.refundedAmount || 0));
         }
@@ -1814,18 +1913,30 @@ function createCrmHubService(db, opts = {}) {
       tags: allTags,
       notes: members.map((m) => m.notes).filter(Boolean).join('\n'),
       collisionBanner: buildCollisionBanner(members, touchpoints),
-      stores: touchpoints.map((tp) => {
-        const st = resolveStore(tp.store_id, tp.store_domain);
-        return {
-          storeId: tp.store_id,
-          storeDomain: tp.store_domain,
-          mediaBuyer: tp.media_buyer || st.mediaBuyer,
-          mediaBuyerLabel: st.mediaBuyerLabel || tp.media_buyer,
-          storeCustomerId: tp.store_customer_id,
-          firstSeenAt: tp.first_seen_at,
-          lastSeenAt: tp.last_seen_at,
-        };
-      }),
+      stores: (() => {
+        const dedup = new Map();
+        for (const tp of touchpoints) {
+          const st = resolveStore(tp.store_id, tp.store_domain);
+          const key = tp.store_id || tp.store_domain || '';
+          const prev = dedup.get(key);
+          if (!prev) {
+            dedup.set(key, {
+              storeId: tp.store_id,
+              storeDomain: tp.store_domain || st.storeDomain,
+              mediaBuyer: tp.media_buyer || st.mediaBuyer,
+              mediaBuyerLabel: st.mediaBuyerLabel || tp.media_buyer,
+              storeCustomerId: tp.store_customer_id,
+              firstSeenAt: tp.first_seen_at,
+              lastSeenAt: tp.last_seen_at,
+            });
+          } else {
+            if (tp.first_seen_at && (!prev.firstSeenAt || parseIsoMs(tp.first_seen_at) < parseIsoMs(prev.firstSeenAt))) prev.firstSeenAt = tp.first_seen_at;
+            if (tp.last_seen_at && (!prev.lastSeenAt || parseIsoMs(tp.last_seen_at) > parseIsoMs(prev.lastSeenAt))) prev.lastSeenAt = tp.last_seen_at;
+            if (!prev.storeCustomerId && tp.store_customer_id) prev.storeCustomerId = tp.store_customer_id;
+          }
+        }
+        return [...dedup.values()];
+      })(),
       waTouchpoints: waTouchpoints.map((w) => ({
         siteId: w.site_id,
         waChatId: w.wa_chat_id,
@@ -1934,7 +2045,7 @@ function createCrmHubService(db, opts = {}) {
       const fingerprints = db.prepare(`SELECT * FROM crm_customer_fingerprints WHERE customer_id IN (${ph}) ORDER BY updated_at DESC`).all(...memberIds);
       const waTps = db.prepare(`SELECT site_id, wa_chat_id, legacy_customer_id, last_message_at, last_preview, last_side FROM crm_wa_touchpoints WHERE customer_id IN (${ph}) ORDER BY last_message_at DESC`).all(...memberIds);
       const activeTodos = db.prepare(`SELECT * FROM crm_todos WHERE customer_id IN (${ph}) AND status = 'active'`).all(...memberIds);
-      const orderRows = db.prepare(`SELECT order_number, order_status, fulfillment_status, record_kind, converted_order_id, amount, items_json, placed_at FROM scrm_orders_mirror WHERE customer_id IN (${ph}) ORDER BY COALESCE(placed_at, synced_at) DESC`).all(...memberIds);
+      const orderRows = db.prepare(`SELECT order_number, order_status, order_relation_type, fulfillment_status, record_kind, converted_order_id, amount, refunded_amount, items_json, placed_at FROM scrm_orders_mirror WHERE customer_id IN (${ph}) ORDER BY COALESCE(placed_at, synced_at) DESC`).all(...memberIds);
 
       const phones = Array.from(new Set(members.map((m) => m.primary_phone).filter(Boolean)));
       const emails = Array.from(new Set(members.map((m) => m.primary_email).filter(Boolean)));
@@ -2026,7 +2137,7 @@ function createCrmHubService(db, opts = {}) {
       const hasRepurchase = tags.includes(REPURCHASE_TAG);
       const hasCart = cartItems.length > 0;
       const isCrossStore = storeIds.length >= 2;
-      const paidOrders = orderRows.filter((o) => o.record_kind === 'order' && o.order_status === 'paid');
+      const paidOrders = orderRows.filter(isRealPaidOrderRow);
       const activeAbandonedCount = orderRows.filter((o) => o.record_kind === 'abandoned' && !o.converted_order_id).length;
       const tier = getClusterTier(root, members);
       const assignedOwner = root.assigned_owner || '';
@@ -2086,7 +2197,7 @@ function createCrmHubService(db, opts = {}) {
       if (hasAbandonedTodo) badges.push({ kind: 'abandoned', text: '弃单待催付' });
       if (hasRepurchase) badges.push({ kind: 'repurchase', text: REPURCHASE_TAG });
 
-      const totalSpent = paidOrders.reduce((sum, o) => sum + (Number(o.amount) || 0), 0).toFixed(2);
+      const totalSpent = paidOrders.reduce((sum, o) => sum + Math.max(0, (Number(o.amount) || 0) - (Number(o.refunded_amount) || 0)), 0).toFixed(2);
       const latestOrder = orderRows.find((o) => o.record_kind === 'order') || null;
       const lastContactRow = members
         .filter((m) => m.last_contact_at)
@@ -2470,14 +2581,182 @@ function createCrmHubService(db, opts = {}) {
     return { ok: true, updated };
   }
 
+  /**
+   * Manual order backfill (legacy old-site orders & private WhatsApp chat-sale orders).
+   * Agents (with touchpoint access), supervisors, and admins may create; ONLY supervisors/admins may delete.
+   * Stored in scrm_orders_mirror with oms_order_id prefix 'manual_' so all summaries & analytics stay unified.
+   */
+  function createManualOrder(customerId, payload = {}, user) {
+    if (!user || user.role === 'tech') throw Object.assign(new Error('Forbidden'), { status: 403 });
+    if (!canUserAccessCustomer(user, customerId)) throw Object.assign(new Error('Forbidden'), { status: 403 });
+    const { rootId, memberIds } = resolveCluster(customerId);
+    const root = db.prepare(`SELECT * FROM crm_customers WHERE id = ?`).get(rootId);
+    if (!root) throw Object.assign(new Error('Customer not found'), { status: 404 });
+
+    const orderType = payload.orderType === 'chat_sale' ? 'chat_sale' : 'legacy_backfill';
+    const isLegacy = orderType === 'legacy_backfill';
+    const amountNum = Number(payload.amount);
+    if (!Number.isFinite(amountNum) || amountNum <= 0 || amountNum > 1_000_000) {
+      throw Object.assign(new Error('请填写大于 0 的有效成交金额'), { status: 400 });
+    }
+    const placedDate = String(payload.placedDate || '').trim();
+    const placedMs = Date.parse(`${placedDate}T12:00:00.000Z`);
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(placedDate) || Number.isNaN(placedMs) || new Date(placedMs).toISOString().slice(0, 10) !== placedDate) {
+      throw Object.assign(new Error('请填写有效的原始付款日期（YYYY-MM-DD）'), { status: 400 });
+    }
+    const paidAtIso = `${placedDate}T12:00:00.000Z`;
+    const currencyRaw = String(payload.currency || 'USD').trim().toUpperCase();
+    const currency = VALID_MANUAL_CURRENCIES.has(currencyRaw) ? currencyRaw : 'USD';
+    const fulfillRaw = String(payload.fulfillmentStatus || (isLegacy ? 'delivered' : 'unfulfilled')).trim().toLowerCase();
+    const fulfillmentStatus = VALID_MANUAL_FULFILL.has(fulfillRaw) ? fulfillRaw : (isLegacy ? 'delivered' : 'unfulfilled');
+    const sourceLabel = String(payload.storeDomain || '').trim().slice(0, 80) || (isLegacy ? '老站历史' : 'WhatsApp 聊单');
+    const paymentMethod = String(payload.paymentMethod || '').trim().slice(0, 40);
+    const itemSummary = String(payload.itemSummary || '').trim().slice(0, 200);
+    const userNote = String(payload.note || '').trim().slice(0, 400);
+    const shortRand = crypto.randomBytes(2).toString('hex').toUpperCase();
+    const orderNumber = String(payload.orderNumber || '').trim().slice(0, 64)
+      || `${isLegacy ? 'OLD' : 'WA'}-${placedDate.replace(/-/g, '')}-${shortRand}`;
+    const orderNumberKey = normalizeOrderNumberKey(orderNumber);
+    const omsOrderId = `manual_${crypto.randomUUID().replace(/-/g, '')}`;
+    const storeId = isLegacy ? 'legacy_site' : 'chat_sale';
+    const amountStr = amountNum.toFixed(2);
+    const actorLabel = user.name || user.username;
+    const noteText = [userNote, `补录人：${actorLabel}`].filter(Boolean).join(' ｜ ');
+    const items = itemSummary ? [{ title: itemSummary, qty: 1, price: amountStr }] : [];
+    const ownerBuyer = root.assigned_owner || (user.role === 'agent' ? (user.site || user.username) : '') || root.media_buyer || '';
+    const nowIso = new Date().toISOString();
+    const upgradeToS = Boolean(payload.upgradeToS);
+
+    let upgradedTier = false;
+    let resolvedNotifs = [];
+    withTransaction(db, () => {
+      const members = db.prepare(`SELECT id, tier FROM crm_customers WHERE id IN (${memberIds.map(() => '?').join(', ')})`).all(...memberIds);
+      const prevTier = getClusterTier(root, members);
+
+      db.prepare(`
+        INSERT INTO scrm_orders_mirror(
+          oms_order_id, customer_id, record_kind, store_id, store_domain,
+          order_number, order_number_key, order_relation_type,
+          order_status, fulfillment_status, amount, refunded_amount, currency,
+          payment_method, media_buyer, placed_at, paid_at, delivered_at,
+          items_json, shipments_json, related_child_orders_json,
+          note, order_tier_snapshot, is_historical_backfill, change_seq, updated_at, synced_at
+        ) VALUES (
+          ?, ?, 'order', ?, ?,
+          ?, ?, ?,
+          'paid', ?, ?, '0.00', ?,
+          ?, ?, ?, ?, ?,
+          ?, '[]', '[]',
+          ?, ?, ?, 0, ?, ?
+        )
+      `).run(
+        omsOrderId,
+        rootId,
+        storeId,
+        sourceLabel,
+        orderNumber,
+        orderNumberKey,
+        orderType,
+        fulfillmentStatus,
+        amountStr,
+        currency,
+        paymentMethod,
+        ownerBuyer,
+        paidAtIso,
+        paidAtIso,
+        fulfillmentStatus === 'delivered' ? paidAtIso : null,
+        JSON.stringify(items),
+        noteText,
+        prevTier,
+        isLegacy ? 1 : 0,
+        nowIso,
+        nowIso
+      );
+
+      if (upgradeToS && prevTier !== 'S') {
+        db.prepare(`UPDATE crm_customers SET tier = 'S', updated_at = ? WHERE id = ?`).run(nowIso, rootId);
+        // Backfilled legacy orders log tier event at historical paidAt so they do NOT inflate "today's upgrades"
+        recordTierEvent({
+          customerId: rootId,
+          fromTier: prevTier,
+          toTier: 'S',
+          source: 'manual',
+          reason: `${actorLabel} 补录${isLegacy ? '老站历史单' : 'WA 聊单'} ${orderNumber} ($${amountStr})`,
+          actor: user.username,
+          occurredAt: isLegacy ? paidAtIso : nowIso,
+        });
+        upgradedTier = true;
+        const pendings = db.prepare(`SELECT id, target_owner, is_broadcast FROM crm_notifications WHERE customer_id = ? AND kind = 'tier_upgrade_suggestion' AND status = 'pending'`).all(rootId);
+        for (const p of pendings) {
+          db.prepare(`UPDATE crm_notifications SET status = 'approved', resolved_by = ?, resolved_at = ?, updated_at = ? WHERE id = ?`).run(user.username, nowIso, nowIso, p.id);
+          resolvedNotifs.push({ id: p.id, targetOwner: p.target_owner, isBroadcast: Boolean(p.is_broadcast) });
+        }
+      } else {
+        db.prepare(`UPDATE crm_customers SET updated_at = ? WHERE id = ?`).run(nowIso, rootId);
+      }
+
+      addTimeline({
+        customerId: rootId,
+        storeId,
+        category: 'order',
+        title: `${actorLabel} 补录${isLegacy ? '老站历史单' : 'WA 聊单'} · ${orderNumber}`,
+        detail: `${sourceLabel} · $${amountStr} ${currency}${paymentMethod ? ` · ${paymentMethod}` : ''} · 付款日 ${placedDate}${upgradedTier ? ' · 已升 S 级' : ''}`,
+        actor: user.username,
+        meta: { omsOrderId, orderType, amount: amountStr, placedDate },
+        occurredAt: nowIso,
+      });
+    });
+
+    onBroadcast(rootId, { type: 'order:updated', customerId: rootId, omsOrderId, reason: 'manual_order_created' });
+    if (upgradedTier) onBroadcast(rootId, { type: 'customer:updated', customerId: rootId, reason: 'manual_order_tier_s' });
+    for (const rn of resolvedNotifs) {
+      onNotify({ targetOwner: rn.targetOwner, isBroadcast: rn.isBroadcast }, { type: 'notification:resolved', id: rn.id, status: 'approved', customerId: rootId });
+    }
+    return { ok: true, omsOrderId, orderNumber, customer: getCustomer360(rootId, user) };
+  }
+
+  function deleteManualOrder(orderId, user) {
+    if (!user || (user.role !== 'admin' && user.role !== 'supervisor')) {
+      throw Object.assign(new Error('仅主管或管理员可删除补录订单'), { status: 403 });
+    }
+    const oid = String(orderId || '').trim();
+    if (!oid.startsWith('manual_')) {
+      throw Object.assign(new Error('仅允许删除手工补录订单，自动同步单不可删除'), { status: 400 });
+    }
+    const row = db.prepare(`SELECT * FROM scrm_orders_mirror WHERE oms_order_id = ?`).get(oid);
+    if (!row) throw Object.assign(new Error('补录订单不存在'), { status: 404 });
+    const { rootId } = resolveCluster(row.customer_id);
+    const nowIso = new Date().toISOString();
+    withTransaction(db, () => {
+      db.prepare(`DELETE FROM scrm_orders_mirror WHERE oms_order_id = ?`).run(oid);
+      db.prepare(`UPDATE crm_customers SET updated_at = ? WHERE id = ?`).run(nowIso, rootId);
+      addTimeline({
+        customerId: rootId,
+        storeId: row.store_id || '',
+        category: 'order',
+        title: `${user.name || user.username} 删除了补录订单 · ${row.order_number}`,
+        detail: `原金额 $${row.amount} ${row.currency || 'USD'} · ${row.store_domain || ''}`,
+        actor: user.username,
+        meta: { deletedOrderId: oid },
+        occurredAt: nowIso,
+      });
+    });
+    onBroadcast(rootId, { type: 'order:updated', customerId: rootId, omsOrderId: oid, reason: 'manual_order_deleted' });
+    return { ok: true, deletedOrderId: oid, customerId: rootId, customer: getCustomer360(rootId, user) };
+  }
+
   function deleteCustomer(customerId, user) {
     if (!canUserAccessCustomer(user, customerId)) throw Object.assign(new Error('Forbidden'), { status: 403 });
     const { rootId, memberIds } = resolveCluster(customerId);
     if (!rootId || memberIds.length === 0) throw Object.assign(new Error('Customer not found'), { status: 404 });
     const ph = memberIds.map(() => '?').join(', ');
+    let removedOrders = 0;
     withTransaction(db, () => {
+      removedOrders = Number(db.prepare(`SELECT COUNT(*) AS n FROM scrm_orders_mirror WHERE customer_id IN (${ph})`).get(...memberIds)?.n || 0);
       db.prepare(`DELETE FROM crm_notifications WHERE customer_id IN (${ph})`).run(...memberIds);
       db.prepare(`DELETE FROM crm_tier_events WHERE customer_id IN (${ph})`).run(...memberIds);
+      db.prepare(`DELETE FROM crm_customer_collaborators WHERE customer_id IN (${ph})`).run(...memberIds);
+      db.prepare(`DELETE FROM crm_revisit_throttle WHERE customer_id IN (${ph})`).run(...memberIds);
       db.prepare(`DELETE FROM crm_identity_links WHERE primary_customer_id IN (${ph}) OR linked_customer_id IN (${ph})`).run(...memberIds, ...memberIds);
       db.prepare(`DELETE FROM crm_todos WHERE customer_id IN (${ph})`).run(...memberIds);
       db.prepare(`DELETE FROM crm_timeline_events WHERE customer_id IN (${ph})`).run(...memberIds);
@@ -2490,7 +2769,7 @@ function createCrmHubService(db, opts = {}) {
       db.prepare(`DELETE FROM crm_customers WHERE id IN (${ph})`).run(...memberIds);
     });
     onBroadcast(rootId, { type: 'customer:deleted', customerId: rootId });
-    return { ok: true, deletedId: rootId, removedMembers: memberIds.length };
+    return { ok: true, deletedId: rootId, removedMembers: memberIds.length, removedOrders };
   }
 
   function listTodos(user, { status = 'active' } = {}) {
@@ -3037,7 +3316,7 @@ function createCrmHubService(db, opts = {}) {
       }
 
       if (o.order_status !== 'paid' && o.order_status !== 'partially_refunded') continue;
-      if (o.order_relation_type === 'reship' && amt === 0) continue;
+      if (o.order_relation_type === 'reship' || amt <= 0) continue;
 
       const netAmt = Math.max(0, amt - refAmt);
       totalPaidOrders += 1;
@@ -3074,7 +3353,11 @@ function createCrmHubService(db, opts = {}) {
           refundedAmount: Number(refAmt.toFixed(2)),
           netAmount: Number(netAmt.toFixed(2)),
           currency: o.currency || 'USD',
-          source: resolveSourceLabel(rId, o.store_domain),
+          source: String(o.oms_order_id || '').startsWith('manual_')
+            ? (o.order_relation_type === 'legacy_backfill'
+              ? `老站补录${o.store_domain && o.store_domain !== '老站历史' ? ' / ' + o.store_domain : ''}`
+              : `WA 聊单${o.store_domain && o.store_domain !== 'WhatsApp 聊单' ? ' / ' + o.store_domain : ''}`)
+            : resolveSourceLabel(rId, o.store_domain),
           ownerUsername: owner.username,
           ownerName: owner.name,
           ownerMode: owner.mode,
@@ -3229,12 +3512,14 @@ function createCrmHubService(db, opts = {}) {
 
   if (opts.autoBackfillTier !== false) {
     try { runOneTimeTierBackfill(); } catch {}
+    try { runZeroPaidTierCleanup(); } catch {}
   }
 
   return {
     REPURCHASE_TAG,
     TIER_RANK,
     runOneTimeTierBackfill,
+    runZeroPaidTierCleanup,
     resolveCluster,
     getUserBoundStoreIds,
     setUserBoundStoreIds,
@@ -3257,6 +3542,8 @@ function createCrmHubService(db, opts = {}) {
     createCustomerManual,
     updateCustomerProfile,
     batchUpdateTags,
+    createManualOrder,
+    deleteManualOrder,
     deleteCustomer,
     listTodos,
     resolveTodo,

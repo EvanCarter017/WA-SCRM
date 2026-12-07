@@ -326,7 +326,7 @@ function loadCrmGradeOverlay(dir) {
     for (const o of db.prepare(`
       SELECT customer_id, record_kind, order_status, converted_order_id
       FROM scrm_orders_mirror
-      WHERE (record_kind = 'order' AND order_status IN ('paid', 'partially_refunded'))
+      WHERE (record_kind = 'order' AND order_status IN ('paid', 'partially_refunded') AND COALESCE(order_relation_type, 'normal') != 'reship' AND CAST(amount AS REAL) > 0)
          OR (record_kind = 'abandoned' AND (converted_order_id IS NULL OR converted_order_id = ''))
     `).all()) {
       const rId = findRoot(o.customer_id);
