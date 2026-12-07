@@ -42,7 +42,7 @@ const { RESERVED } = require('./site-provisioner.cjs');
 const { lcTaskStartMs, lcTaskIsOverdue, lcTaskIsToday, lcLocalDateStr, lcAwaitingTaskSuppressed } = require('./task-dates.cjs');
 const { checkOpenwaUpstream, readManifest: readOpenwaManifest } = require('./check-openwa-upstream.cjs');
 const aiRelay = require('./ai-relay.cjs');
-const { syncSiteCustomers } = require('./crm-hub-sync-bridge.cjs');
+const { syncSiteCustomers, loadCrmGradeOverlay, applyCrmGradeOverlay } = require('./crm-hub-sync-bridge.cjs');
 const { createSsoOidc } = require('./sso-oidc.cjs');
 
 const COOKIE = 'scrm_sid';
@@ -413,6 +413,10 @@ function create({ dir, siteId = 'default', now, workspaces = null }) {
           if (dataObj[field] && typeof dataObj[field] === 'object') setOwn(dataObj[field], partId, parsed);
         }
       }
+      if (Array.isArray(dataObj.customers) && dataObj.customers.length) {
+        const gradeOverlay = loadCrmGradeOverlay(dir);
+        if (gradeOverlay) applyCrmGradeOverlay(dataObj.customers, gradeOverlay, id);
+      }
       const ver = sdb.prepare('SELECT COALESCE(MAX(version), 0) AS v FROM saves').get().v;
       return { version: ver, data: dataObj };
     } finally {
@@ -608,6 +612,7 @@ function create({ dir, siteId = 'default', now, workspaces = null }) {
       grouped.get(account.site).push({ username: account.username, name: account.name, disabled: account.disabled });
     }
 
+    const gradeOverlay = loadCrmGradeOverlay(dir);
     const all = [];
     const byPhone = new Map(); // phoneDigits -> Map<siteId, record[]>
     for (const [id, employees] of [...grouped].sort(([a], [b]) => (a < b ? -1 : 1))) {
@@ -683,6 +688,7 @@ function create({ dir, siteId = 'default', now, workspaces = null }) {
             .map(o => String(o?.number || '').trim())
             .filter(Boolean)
             .slice(0, 12);
+          const crmGrade = gradeOverlay ? gradeOverlay.lookup(c, id) : null;
           const rec = {
             siteId: id,
             agentName,
@@ -696,8 +702,8 @@ function create({ dir, siteId = 'default', now, workspaces = null }) {
             accountName: accMap.get(String(c.account || '')) || '',
             language: String(c.language || ''),
             source: String(c.source || '未知来源'),
-            tier: String(c.tier || ''),
-            customerStatus: String(c.customerStatus || ''),
+            tier: crmGrade ? crmGrade.tier : String(c.tier || ''),
+            customerStatus: crmGrade ? crmGrade.customerStatus : String(c.customerStatus || ''),
             engagement: String(c.engagement || 'open'),
             tags: resolvedTags,
             groups: resolvedGroups,
@@ -1950,13 +1956,35 @@ function create({ dir, siteId = 'default', now, workspaces = null }) {
         const since = Number(sinceRaw);
         if (!Number.isSafeInteger(since)) throw problem('invalid-request');
         if (user.role !== 'agent') console.log(`site data read user=${user.username} role=${user.role} site=${siteId} since=${since}`);
-        return { body: data.readSince(since) };
+        const delta = data.readSince(since);
+        if (delta && delta.changed && typeof delta.changed === 'object') {
+          const custKeys = Object.keys(delta.changed).filter(k => k === 'customers' || k.startsWith('customers/'));
+          if (custKeys.length) {
+            const gradeOverlay = loadCrmGradeOverlay(dir);
+            if (gradeOverlay) {
+              for (const k of custKeys) {
+                const v = delta.changed[k];
+                if (k === 'customers' && Array.isArray(v)) applyCrmGradeOverlay(v, gradeOverlay, siteId);
+                else if (v && typeof v === 'object') {
+                  const g = gradeOverlay.lookup(v, siteId);
+                  if (g) { v.tier = g.tier; v.customerStatus = g.customerStatus; }
+                }
+              }
+            }
+          }
+        }
+        return { body: delta };
       }
       const fields = asked === null ? null : asked.split(',');
       if (fields && (fields.length > 20 || !fields.every(field => FIELD.test(field)))) throw problem('invalid-request');
       // Who is not the sub-site's own employee leaves a line for every read: who, which sub-site, which fields.
       if (user.role !== 'agent') console.log(`site data read user=${user.username} role=${user.role} site=${siteId} fields=${fields ? fields.join(',') : 'all'}`);
-      return { body: data.read(fields) };
+      const docOut = data.read(fields);
+      if (Array.isArray(docOut?.data?.customers) && docOut.data.customers.length) {
+        const gradeOverlay = loadCrmGradeOverlay(dir);
+        if (gradeOverlay) applyCrmGradeOverlay(docOut.data.customers, gradeOverlay, siteId);
+      }
+      return { body: docOut };
     },
     'PUT /api/data': async req => {
       const user = signedIn(req);

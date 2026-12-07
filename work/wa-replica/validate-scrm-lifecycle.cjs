@@ -497,7 +497,7 @@ assert(siteSources['site-data.cjs'].includes('const own = (target, name, value) 
 for (const required of ["const named = site ? '/site/' + site.siteId : null;", "if (named && (pathname === named + '/api/data' || pathname.startsWith(named + '/api/wa/'))) pathname = pathname.slice(named.length);"]) {
   assert(read(path.join(__dirname, 'serve.cjs')).includes(required), `serve.cjs is missing ${required}`);
 }
-for (const required of ["'GET /api/auth/sites': async req => {", "if (user.role !== 'supervisor' && user.role !== 'admin') throw problem('forbidden');", "if (user.role !== 'tech' && user.role !== 'admin') throw problem('forbidden');", "if (user.role !== 'agent') console.log(`site data read user=${user.username} role=${user.role} site=${siteId} fields=${fields ? fields.join(',') : 'all'}`);", 'return { body: data.read(fields) };']) {
+for (const required of ["'GET /api/auth/sites': async req => {", "if (user.role !== 'supervisor' && user.role !== 'admin') throw problem('forbidden');", "if (user.role !== 'tech' && user.role !== 'admin') throw problem('forbidden');", "if (user.role !== 'agent') console.log(`site data read user=${user.username} role=${user.role} site=${siteId} fields=${fields ? fields.join(',') : 'all'}`);", 'const docOut = data.read(fields);', 'applyCrmGradeOverlay(docOut.data.customers, gradeOverlay, siteId);']) {
   assert(siteSources['site-api.cjs'].includes(required), `site-api.cjs is missing ${required}`);
 }
 assert(siteSources['site-api.cjs'].includes('process.umask(0o077);') && siteSources['site-admin.cjs'].includes('process.umask(0o077);'), 'the files of the data folder must be created private');

@@ -402,3 +402,99 @@ test('3. Tier-upgrade suggestions: owner-scoped vs broadcast routing, supersedin
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('4. Single-source-of-truth crm.db grade overlay on /api/data, /api/auth/sites/customers, and /api/auth/sites/data', async () => {
+  const dir = mkTmpDir();
+  const app = await bootApp(dir);
+  try {
+    const { DatabaseSync } = require('node:sqlite');
+    const bossCookie = await app.login('boss', 'UserPass123!');
+    const adminCookie = await app.login('admin', 'AdminPass123!');
+    const nowIso = new Date().toISOString();
+
+    // Seed site-mango.db and site-lijun.db with stale empty tier/status on colliding phone +17876744579 + a group chat
+    for (const [sid, cid] of [['mango', 'cm_s'], ['lijun', 'cl_s']]) {
+      const sdb = new DatabaseSync(path.join(dir, `site-${sid}.db`));
+      sdb.exec('CREATE TABLE IF NOT EXISTS doc (key TEXT PRIMARY KEY, json TEXT NOT NULL); CREATE TABLE IF NOT EXISTS saves (version INTEGER PRIMARY KEY, at TEXT, by TEXT, set_keys TEXT, remove_keys TEXT);');
+      sdb.prepare('INSERT OR REPLACE INTO doc(key, json) VALUES (?, ?)').run(
+        `customers/${cid}`,
+        JSON.stringify({ id: cid, name: 'PR Paid VIP', phone: '+1 (787) 674-4579', waChat: '17876744579@c.us', tier: '', customerStatus: '', lastAt: Date.now() })
+      );
+      sdb.prepare('INSERT OR REPLACE INTO doc(key, json) VALUES (?, ?)').run(
+        'customers/grp_1',
+        JSON.stringify({ id: 'grp_1', name: 'Test Group', isGroup: true, waChat: '1203630001@g.us', tier: '', customerStatus: '' })
+      );
+      sdb.prepare('INSERT OR REPLACE INTO saves(version, at, by, set_keys, remove_keys) VALUES (1, ?, ?, ?, ?)').run(nowIso, sid, '[]', '[]');
+      sdb.close();
+    }
+
+    // Seed site-master.db via PUT /api/data with empty tier for admin/master GET /api/data check
+    const siteM = siteApi.create({ dir, siteId: 'mango' });
+    // Put authoritative S + paid order (auto-inferred converted status) in crm.db
+    const up = app.crm.service.resolveOrUpsertCustomer({
+      phone: '+17876744579',
+      name: 'PR Paid VIP',
+      storeId: 's0010',
+      storeDomain: 'dalhoben.com',
+      nowIso,
+    });
+    app.crm.db.prepare(`UPDATE crm_customers SET tier = 'S', customer_status = '' WHERE id = ?`).run(up.customerId);
+    app.crm.db.prepare(`
+      INSERT INTO scrm_orders_mirror(oms_order_id, customer_id, record_kind, store_id, store_domain, order_number, order_status, amount, updated_at, synced_at)
+      VALUES ('o_pr_paid', ?, 'order', 's0010', 'dalhoben.com', 'hang-141193201', 'paid', '320.00', ?, ?)
+    `).run(up.customerId, nowIso, nowIso);
+
+    // 1) Supervisor GET /api/auth/sites/customers (directory + collision radar cards)
+    const dirRes = await (await fetch(`${app.baseUrl}/api/auth/sites/customers`, { headers: { Cookie: bossCookie } })).json();
+    const mangoRec = dirRes.customers.find((c) => c.siteId === 'mango' && c.customerId === 'cm_s');
+    const lijunRec = dirRes.customers.find((c) => c.siteId === 'lijun' && c.customerId === 'cl_s');
+    assert.equal(mangoRec.tier, 'S');
+    assert.equal(mangoRec.customerStatus, 'converted');
+    assert.equal(lijunRec.tier, 'S');
+    assert.equal(dirRes.collisions.length, 1);
+    assert.equal(dirRes.collisions[0].entries[0].tier, 'S');
+    assert.equal(dirRes.collisions[0].entries[0].customerStatus, 'converted');
+
+    // 2) Supervisor read-only inspection GET /api/auth/sites/data?site=mango
+    const inspRes = await (await fetch(`${app.baseUrl}/api/auth/sites/data?site=mango&fields=customers`, { headers: { Cookie: bossCookie } })).json();
+    const inspCust = inspRes.data.customers.find((c) => c.id === 'cm_s');
+    const inspGrp = inspRes.data.customers.find((c) => c.id === 'grp_1');
+    assert.equal(inspCust.tier, 'S');
+    assert.equal(inspCust.customerStatus, 'converted');
+    assert.equal(inspGrp.tier, '', 'group chat must remain untouched');
+    // Underlying site-mango.db version was NEVER mutated!
+    assert.equal(inspRes.version, 1);
+
+    // 3) Agent GET /api/data on mango sub-site overlays authoritative crm.db grade directly on frame 1
+    const subServer = http.createServer((req, res) => {
+      const p = new URL(req.url, 'http://localhost').pathname;
+      siteM.handle(req, res, p);
+    });
+    await new Promise((resolve) => subServer.listen(0, '127.0.0.1', resolve));
+    const subPort = subServer.address().port;
+    const mangoCookie = await app.login('mango', 'UserPass123!');
+    const dataRes = await (await fetch(`http://127.0.0.1:${subPort}/api/data?fields=customers`, { headers: { Cookie: mangoCookie } })).json();
+    const agentCust = dataRes.data.customers.find((c) => c.id === 'cm_s');
+    assert.equal(agentCust.tier, 'S');
+    assert.equal(agentCust.customerStatus, 'converted');
+    assert.equal(dataRes.version, 1);
+
+    // 4) Updating tier via PATCH /api/crm/customers/:id reflects immediately on subsequent GET /api/data
+    const patchRes = await (await fetch(`${app.baseUrl}/api/crm/customers/${encodeURIComponent(up.customerId)}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json', Cookie: adminCookie },
+      body: JSON.stringify({ tier: 'A', customerStatus: 'organic' }),
+    })).json();
+    assert.equal(patchRes.customer.tier, 'A');
+    const dataRes2 = await (await fetch(`http://127.0.0.1:${subPort}/api/data?fields=customers`, { headers: { Cookie: mangoCookie } })).json();
+    assert.equal(dataRes2.data.customers.find((c) => c.id === 'cm_s').tier, 'A');
+    assert.equal(dataRes2.data.customers.find((c) => c.id === 'cm_s').customerStatus, 'organic');
+
+    subServer.closeAllConnections?.();
+    await new Promise((resolve) => subServer.close(resolve));
+    siteM.close?.();
+  } finally {
+    await app.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

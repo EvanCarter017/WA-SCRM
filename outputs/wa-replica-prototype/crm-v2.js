@@ -536,11 +536,162 @@
     } catch {}
   }
 
+  // Single-source-of-truth grade index (tier & customerStatus) synced with agent inbox UI
+  let gradeIdx = { byDigits: new Map(), byEmail: new Map(), byLegacy: new Map() };
+  let lastGradeSig = '';
+
+  function rebuildGradeIndex(notify = true) {
+    const byDigits = new Map();
+    const byEmail = new Map();
+    const byLegacy = new Map();
+    const sigParts = [];
+    for (const c of state.allCustomers || []) {
+      if (!c || !c.id) continue;
+      const entry = {
+        id: c.id,
+        tier: normTier(c.tier),
+        customerStatus: STATUS_DEFS.some(([id]) => id === c.customerStatus) ? c.customerStatus : '',
+      };
+      sigParts.push(`${c.id}:${entry.tier}:${entry.customerStatus}`);
+      for (const p of [c.primaryPhone, ...(c.phones || [])]) {
+        const d = phoneDigitsOf(p);
+        if (d.length >= 7) byDigits.set(d, entry);
+      }
+      for (const em of [c.primaryEmail, ...(c.emails || [])]) {
+        const clean = String(em || '').trim().toLowerCase();
+        if (clean) byEmail.set(clean, entry);
+      }
+      if (c.legacyCustomerId) {
+        byLegacy.set(String(c.legacyCustomerId), entry);
+        if (c.legacySite) byLegacy.set(`${c.legacySite}:${c.legacyCustomerId}`, entry);
+      }
+      for (const w of c.waTouchpoints || []) {
+        if (w?.legacyCustomerId) {
+          byLegacy.set(String(w.legacyCustomerId), entry);
+          if (w.siteId) byLegacy.set(`${w.siteId}:${w.legacyCustomerId}`, entry);
+        }
+      }
+    }
+    gradeIdx = { byDigits, byEmail, byLegacy };
+    const sig = sigParts.join('|');
+    if (notify && state.customersLoaded && sig !== lastGradeSig) {
+      lastGradeSig = sig;
+      try { window.dispatchEvent(new CustomEvent('wa-crm-grades-updated')); } catch {}
+    } else if (!lastGradeSig && state.customersLoaded) {
+      lastGradeSig = sig;
+    }
+  }
+
+  function getGradeByIdentity(identity) {
+    if (!state.customersLoaded || !identity || typeof identity !== 'object') return null;
+    if (identity.isGroup || identity.chatType === 'group') return null;
+    const waChat = String(identity.waChat || '').trim();
+    if (waChat && /@(g\.us|broadcast)$/i.test(waChat)) return null;
+    const rawPhone = String(identity.phone || identity.primaryPhone || '').trim();
+    if (rawPhone) {
+      const d = phoneDigitsOf(rawPhone);
+      if (d.length >= 7 && gradeIdx.byDigits.has(d)) return gradeIdx.byDigits.get(d);
+    }
+    if (waChat && !waChat.endsWith('@lid')) {
+      const d = phoneDigitsOf(waChat.split('@')[0]);
+      if (d.length >= 7 && gradeIdx.byDigits.has(d)) return gradeIdx.byDigits.get(d);
+    }
+    const rawEmail = String(identity.email || identity.primaryEmail || '').trim().toLowerCase();
+    if (rawEmail && gradeIdx.byEmail.has(rawEmail)) return gradeIdx.byEmail.get(rawEmail);
+    const lid = String(identity.id || identity.legacyId || identity.customerId || '').trim();
+    const mySite = String(state.user?.site || '').trim();
+    if (lid) {
+      if (mySite && gradeIdx.byLegacy.has(`${mySite}:${lid}`)) return gradeIdx.byLegacy.get(`${mySite}:${lid}`);
+      if (gradeIdx.byLegacy.has(lid)) return gradeIdx.byLegacy.get(lid);
+    }
+    return null;
+  }
+
+  async function syncGradeFromChat(identity, patch = {}) {
+    if (!state.ready || !identity || typeof identity !== 'object') return { ok: false, skipped: true };
+    if (identity.isGroup || /@(g\.us|broadcast)$/i.test(String(identity.waChat || ''))) return { ok: false, skipped: true };
+    const body = {};
+    if (patch.tier !== undefined) body.tier = normTier(patch.tier);
+    if (patch.customerStatus !== undefined) {
+      body.customerStatus = STATUS_DEFS.some(([id]) => id === patch.customerStatus) ? patch.customerStatus : '';
+    }
+    if (!Object.keys(body).length) return { ok: false, skipped: true };
+
+    const hit = getGradeByIdentity(identity);
+    let targetId = hit?.id || '';
+    const cachedItem = targetId ? state.allCustomers.find((x) => x.id === targetId) : null;
+    const prevTier = cachedItem?.tier;
+    const prevStatus = cachedItem?.customerStatus;
+
+    // Optimistic cache update so inbox & customer list stay locked in sync immediately
+    if (cachedItem) {
+      if (body.tier !== undefined) cachedItem.tier = body.tier;
+      if (body.customerStatus !== undefined) {
+        cachedItem.customerStatus = body.customerStatus || ((cachedItem.paidCount || 0) > 0 ? 'converted' : (cachedItem.activeAbandonedCount || 0) > 0 ? 'abandoned' : '');
+      }
+      if (state.detail && state.detail.id === targetId) {
+        if (body.tier !== undefined) state.detail.tier = cachedItem.tier;
+        if (body.customerStatus !== undefined) state.detail.customerStatus = cachedItem.customerStatus;
+      }
+      rebuildGradeIndex(true);
+      applyLocalFiltersAndSort(false);
+    }
+
+    try {
+      const phone = String(identity.phone || '').trim();
+      const email = String(identity.email || '').trim();
+      const legacyId = String(identity.id || '').trim();
+      if (!targetId) {
+        const found = await lookupByIdentity({ phone, email, legacyId });
+        if (found?.id) targetId = found.id;
+      }
+      if (!targetId && (phone || email)) {
+        const jumped = await api('/api/crm/customers/resolve-jump', {
+          method: 'POST',
+          body: { phone, email, name: String(identity.name || '').trim() || phone || email },
+        });
+        if (jumped?.customerId) targetId = jumped.customerId;
+      }
+      if (!targetId) return { ok: false, skipped: true };
+
+      const res = await api(`/api/crm/customers/${encodeURIComponent(targetId)}`, {
+        method: 'PATCH',
+        body,
+      });
+      if (res?.customer) {
+        const item = state.allCustomers.find((x) => x.id === targetId);
+        if (item) {
+          item.tier = normTier(res.customer.tier);
+          item.customerStatus = res.customer.customerStatus || '';
+        } else {
+          await loadCustomers(false);
+        }
+        if (state.detail && state.detail.id === targetId) {
+          state.detail = res.customer;
+          if (state.drawerOpen) renderProfileDetail();
+        }
+        rebuildGradeIndex(true);
+        applyLocalFiltersAndSort(false);
+      }
+      if (body.tier !== undefined) loadNotifications('pending');
+      return { ok: true, customerId: targetId, customer: res?.customer || null };
+    } catch (err) {
+      if (cachedItem) {
+        if (body.tier !== undefined) cachedItem.tier = prevTier;
+        if (body.customerStatus !== undefined) cachedItem.customerStatus = prevStatus;
+        rebuildGradeIndex(true);
+        applyLocalFiltersAndSort(false);
+      }
+      throw err;
+    }
+  }
+
   async function loadCustomers(preferRefreshDetail = false) {
     try {
       const res = await api('/api/crm/customers?filter=all');
       state.allCustomers = res.items || [];
       state.customersLoaded = true;
+      rebuildGradeIndex(true);
       applyLocalFiltersAndSort(false);
       if (state.q) syncServerQueryFallback(state.q);
       if (preferRefreshDetail && state.drawerOpen && state.selectedId) {
@@ -943,6 +1094,7 @@
     if (item) item.tier = cleanTier;
     if (state.detail && state.detail.id === customerId) state.detail.tier = cleanTier;
     state.lastPopCid = customerId;
+    rebuildGradeIndex(true);
     applyLocalFiltersAndSort(false);
     if (state.drawerOpen && state.selectedId === customerId && state.detail) renderProfileDetail();
     setTimeout(() => { if (state.lastPopCid === customerId) state.lastPopCid = ''; }, 420);
@@ -959,6 +1111,7 @@
     } catch (err) {
       if (item) item.tier = prevTier;
       if (state.detail && state.detail.id === customerId) state.detail.tier = prevTier;
+      rebuildGradeIndex(true);
       applyLocalFiltersAndSort(false);
       if (state.drawerOpen && state.selectedId === customerId && state.detail) renderProfileDetail();
       showMsg(`评级保存失败：${err.message}`);
@@ -970,6 +1123,7 @@
     const item = state.allCustomers.find((x) => x.id === customerId);
     const prevSt = item ? item.customerStatus : '';
     if (item) item.customerStatus = cleanSt || ((item.paidCount || 0) > 0 ? 'converted' : (item.activeAbandonedCount || 0) > 0 ? 'abandoned' : '');
+    rebuildGradeIndex(true);
     applyLocalFiltersAndSort(false);
     try {
       const res = await api(`/api/crm/customers/${encodeURIComponent(customerId)}`, {
@@ -981,10 +1135,12 @@
         state.detail = res.customer;
         renderProfileDetail();
       }
+      rebuildGradeIndex(true);
       applyLocalFiltersAndSort(false);
       showMsg(cleanSt ? `客户状态已更新为「${CUST_STATUS_ZH[cleanSt]}」` : '已恢复为自动识别状态');
     } catch (err) {
       if (item) item.customerStatus = prevSt;
+      rebuildGradeIndex(true);
       applyLocalFiltersAndSort(false);
       showMsg(`状态保存失败：${err.message}`);
     }
@@ -3401,7 +3557,12 @@
         return;
       }
       loadTodos();
-      if (state.drawerOpen || document.querySelector('[data-crm2-main-customers], [data-crm2-master-directory]')) {
+      if (
+        msg.type === 'customer:updated' ||
+        msg.type === 'order:updated' ||
+        state.drawerOpen ||
+        document.querySelector('[data-crm2-main-customers], [data-crm2-master-directory]')
+      ) {
         loadCustomers(state.drawerOpen);
       }
       if (isSupervisorOrAdmin() && document.querySelector('[data-crm2-master-dashboard]')) {
@@ -3510,6 +3671,8 @@
     refreshEmbedded: () => refreshAll(false),
     refreshAnalytics: () => loadMasterAnalytics(state.analyticsRange, false),
     toggleBellPopover,
+    getGradeByIdentity,
+    syncGradeFromChat,
     lookupByIdentity,
     deleteCustomerByIdentity,
     fillComposer,

@@ -14,9 +14,14 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const crypto = require('node:crypto');
+const { DatabaseSync } = require('node:sqlite');
 const { openCrmDb } = require('./crm-hub-db.cjs');
 const { createCrmHubService } = require('./crm-hub-service.cjs');
 const { normalizePhone, normalizeEmail, safeJsonParse } = require('./crm-hub-shared.cjs');
+
+const VALID_GRADE_TIERS = new Set(['S', 'A', 'B', 'C', 'D']);
+const VALID_GRADE_STATUSES = new Set(['converted', 'abandoned', 'organic']);
+const GRADE_TIER_RANK = { D: 0, C: 1, B: 2, A: 3, S: 4 };
 
 function getCrmDbPath(dir) {
   if (!dir || typeof dir !== 'string') return null;
@@ -278,7 +283,175 @@ function syncSiteCustomers({ dir, siteId, customers, actorName = '' }) {
   });
 }
 
+/**
+ * Read-only, zero-throw grade overlay backed by <dir>/crm.db (single source of truth for
+ * customer tier & customerStatus across agent inbox, supervisor inspection, and collision radar).
+ * Returns null when crm.db does not exist so isolated legacy tests remain untouched.
+ */
+function loadCrmGradeOverlay(dir) {
+  const crmPath = getCrmDbPath(dir);
+  if (!crmPath) return null;
+  let db = null;
+  try {
+    db = new DatabaseSync(crmPath, { readOnly: true });
+    db.exec('PRAGMA busy_timeout = 3000');
+    const customers = db.prepare(`SELECT id, primary_phone, primary_email, tier, customer_status, legacy_site, legacy_customer_id FROM crm_customers`).all();
+    if (!customers.length) return null;
+
+    const links = db.prepare(`SELECT primary_customer_id, linked_customer_id FROM crm_identity_links WHERE unlinked_at IS NULL`).all();
+    const parentOf = new Map();
+    for (const l of links) parentOf.set(l.linked_customer_id, l.primary_customer_id);
+    const custById = new Map(customers.map((c) => [c.id, c]));
+    const findRoot = (cid) => {
+      let cur = cid;
+      const seen = new Set([cur]);
+      while (parentOf.has(cur)) {
+        const p = parentOf.get(cur);
+        if (seen.has(p) || !custById.has(p)) break;
+        seen.add(p);
+        cur = p;
+      }
+      return cur;
+    };
+
+    const membersByRoot = new Map();
+    for (const c of customers) {
+      const rId = findRoot(c.id);
+      if (!membersByRoot.has(rId)) membersByRoot.set(rId, []);
+      membersByRoot.get(rId).push(c);
+    }
+
+    const paidRoots = new Set();
+    const abandRoots = new Set();
+    for (const o of db.prepare(`
+      SELECT customer_id, record_kind, order_status, converted_order_id
+      FROM scrm_orders_mirror
+      WHERE (record_kind = 'order' AND order_status IN ('paid', 'partially_refunded'))
+         OR (record_kind = 'abandoned' AND (converted_order_id IS NULL OR converted_order_id = ''))
+    `).all()) {
+      const rId = findRoot(o.customer_id);
+      if (o.record_kind === 'order') paidRoots.add(rId);
+      else abandRoots.add(rId);
+    }
+
+    const gradeByRoot = new Map();
+    for (const [rId, members] of membersByRoot.entries()) {
+      const root = custById.get(rId) || members[0];
+      const rt = String(root?.tier || '').trim().toUpperCase();
+      let tier = VALID_GRADE_TIERS.has(rt) ? rt : '';
+      if (!tier) {
+        for (const m of members) {
+          const mt = String(m.tier || '').trim().toUpperCase();
+          if (VALID_GRADE_TIERS.has(mt) && (!tier || GRADE_TIER_RANK[mt] > GRADE_TIER_RANK[tier])) tier = mt;
+        }
+      }
+      if (!tier) tier = 'D';
+      const explicitSt = [root, ...members]
+        .map((m) => String(m?.customer_status || '').trim().toLowerCase())
+        .find((s) => VALID_GRADE_STATUSES.has(s)) || '';
+      const customerStatus = explicitSt || (paidRoots.has(rId) ? 'converted' : abandRoots.has(rId) ? 'abandoned' : '');
+      gradeByRoot.set(rId, { customerId: rId, tier, customerStatus });
+    }
+
+    const byPhone = new Map();
+    const byDigits = new Map();
+    const byEmail = new Map();
+    const byLid = new Map();
+    const byLegacy = new Map();
+
+    const bind = (cid) => gradeByRoot.get(findRoot(cid)) || null;
+    for (const c of customers) {
+      const g = bind(c.id);
+      if (!g) continue;
+      if (c.primary_phone) {
+        const np = normalizePhone(c.primary_phone);
+        if (np) byPhone.set(np, g);
+        const dg = String(c.primary_phone).replace(/\D/g, '');
+        if (dg.length >= 7) byDigits.set(dg, g);
+      }
+      if (c.primary_email) {
+        const ne = normalizeEmail(c.primary_email);
+        if (ne) byEmail.set(ne, g);
+      }
+      if (c.legacy_site && c.legacy_customer_id) {
+        byLegacy.set(`${c.legacy_site}:${c.legacy_customer_id}`, g);
+      }
+    }
+    for (const idRow of db.prepare(`SELECT kind, normalized_value, customer_id FROM crm_customer_identities`).all()) {
+      const g = bind(idRow.customer_id);
+      if (!g) continue;
+      if (idRow.kind === 'phone') {
+        byPhone.set(idRow.normalized_value, g);
+        const dg = String(idRow.normalized_value || '').replace(/\D/g, '');
+        if (dg.length >= 7) byDigits.set(dg, g);
+      } else if (idRow.kind === 'email') {
+        byEmail.set(idRow.normalized_value, g);
+      } else if (idRow.kind === 'wa_lid') {
+        byLid.set(idRow.normalized_value, g);
+      } else if (idRow.kind === 'legacy_cid') {
+        byLegacy.set(idRow.normalized_value, g);
+      }
+    }
+    for (const w of db.prepare(`SELECT customer_id, site_id, legacy_customer_id, wa_chat_id FROM crm_wa_touchpoints`).all()) {
+      const g = bind(w.customer_id);
+      if (!g) continue;
+      if (w.site_id && w.legacy_customer_id) byLegacy.set(`${w.site_id}:${w.legacy_customer_id}`, g);
+      if (w.wa_chat_id && String(w.wa_chat_id).endsWith('@lid')) byLid.set(String(w.wa_chat_id), g);
+    }
+
+    function lookup(c, siteId = '') {
+      if (!c || typeof c !== 'object') return null;
+      if (c.isGroup || c.chatType === 'group') return null;
+      const waChat = String(c.waChat || '').trim();
+      if (waChat && isGroupChat(waChat)) return null;
+      const rawPhone = String(c.phone || '').trim();
+      if (rawPhone) {
+        if (isGroupChat(rawPhone)) return null;
+        const np = normalizePhone(rawPhone);
+        if (np && byPhone.has(np)) return byPhone.get(np);
+        const dg = rawPhone.replace(/\D/g, '');
+        if (dg.length >= 7 && byDigits.has(dg)) return byDigits.get(dg);
+      }
+      if (waChat) {
+        if (waChat.endsWith('@lid') && byLid.has(waChat)) return byLid.get(waChat);
+        const fromChat = extractPhoneFromChatId(waChat);
+        if (fromChat && byPhone.has(fromChat)) return byPhone.get(fromChat);
+      }
+      const rawEmail = String(c.email || '').trim();
+      if (rawEmail) {
+        const ne = normalizeEmail(rawEmail);
+        if (ne && byEmail.has(ne)) return byEmail.get(ne);
+      }
+      const cid = String(c.id || c.customerId || '').trim();
+      if (siteId && cid) {
+        const hit = byLegacy.get(`${siteId}:${cid}`);
+        if (hit) return hit;
+      }
+      return null;
+    }
+
+    return { lookup };
+  } catch {
+    return null;
+  } finally {
+    try { db?.close?.(); } catch {}
+  }
+}
+
+function applyCrmGradeOverlay(list, overlay, siteId = '') {
+  if (!overlay || !Array.isArray(list) || !list.length) return list;
+  for (const c of list) {
+    const g = overlay.lookup(c, siteId);
+    if (!g) continue;
+    c.tier = g.tier;
+    c.customerStatus = g.customerStatus;
+  }
+  return list;
+}
+
 module.exports = {
   syncWaActivity,
   syncSiteCustomers,
+  loadCrmGradeOverlay,
+  applyCrmGradeOverlay,
 };

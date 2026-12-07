@@ -9209,11 +9209,20 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
   const LC_TIER_TONES = { S: 'purple', A: 'blue', B: 'jade', C: 'gold', D: 'slate' };
   // Customer status (set by hand; one value). '' means not marked yet.
   const LC_CUSTOMER_STATUSES = [['converted', '已成交', 'ok'], ['abandoned', '弃单', 'warn'], ['organic', '自然线索', 'info']];
+  const lcCrmGrade = c => {
+    if (!c || c.isGroup || /@(g\.us|broadcast)$/i.test(String(c.waChat || ''))) return null;
+    return typeof window.WA_CRM_V2?.getGradeByIdentity === 'function' ? window.WA_CRM_V2.getGradeByIdentity(c) : null;
+  };
   const lcTier = c => {
-    const raw = String(c?.tier || '').trim().toUpperCase();
+    const g = lcCrmGrade(c);
+    const raw = String(g?.tier ?? c?.tier ?? '').trim().toUpperCase();
     return LC_TIERS.includes(raw) ? raw : 'D';
   };
-  const lcCustomerStatus = c => LC_CUSTOMER_STATUSES.some(([id]) => id === c?.customerStatus) ? c.customerStatus : '';
+  const lcCustomerStatus = c => {
+    const g = lcCrmGrade(c);
+    const raw = g !== null ? g.customerStatus : c?.customerStatus;
+    return LC_CUSTOMER_STATUSES.some(([id]) => id === raw) ? raw : '';
+  };
   const lcCustomerStatusLabel = c => LC_CUSTOMER_STATUSES.find(([id]) => id === lcCustomerStatus(c))?.[1] || '未标记';
   const pwaRankHtml = (t, sz = 'xs') => {
     const k = String(t || '').trim().toUpperCase() || 'D';
@@ -11814,7 +11823,8 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
           const nextStatus = v('closeCustomerStatus');
           if (nextStatus !== lcCustomerStatus(c)) {
             c.customerStatus = nextStatus;
-            lcLog(c.id, 'profile', `结案联动客户状态 → ${lcCustomerStatusLabel(c)}`);
+            lcLog(c.id, 'profile', `结案联动客户状态 → ${LC_CUSTOMER_STATUSES.find(([id]) => id === nextStatus)?.[1] || '未标记'}`);
+            window.WA_CRM_V2?.syncGradeFromChat?.(c, { customerStatus: nextStatus })?.catch?.(() => {});
           }
         }
         lcCloseEngagement(c, v('closeReason'));
@@ -11834,7 +11844,8 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
         const nextStatus = v('closeCustomerStatus');
         if (nextStatus !== lcCustomerStatus(c)) {
           c.customerStatus = nextStatus;
-          lcLog(c.id, 'profile', `结案联动客户状态 → ${lcCustomerStatusLabel(c)}`);
+          lcLog(c.id, 'profile', `结案联动客户状态 → ${LC_CUSTOMER_STATUSES.find(([id]) => id === nextStatus)?.[1] || '未标记'}`);
+          window.WA_CRM_V2?.syncGradeFromChat?.(c, { customerStatus: nextStatus })?.catch?.(() => {});
         }
       }
       lcCloseEngagement(c, v('closeReason'));
@@ -12001,18 +12012,35 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
       if (!c || !myCustomers().includes(c)) return;
       if (t.dataset.lcTier) {
         const next = LC_TIERS.includes(String(t.value || '').toUpperCase()) ? String(t.value).toUpperCase() : 'D';
-        if (next === lcTier(c)) return;
-        const before = lcTier(c) + ' 级';
+        const curTier = lcTier(c);
+        if (next === curTier) return;
+        const prevLocal = c.tier;
+        const before = curTier + ' 级';
         c.tier = next;
         lcLog(c.id, 'profile', `客户等级：${before} → ${next} 级`);
         toast(`已将 ${c.name} 的客户等级设为 ${next} 级。`);
+        window.WA_CRM_V2?.syncGradeFromChat?.(c, { tier: next })?.catch?.(err => {
+          c.tier = prevLocal;
+          render();
+          lcRefreshOpenDossier(c.id);
+          toast(`等级同步至统一客户库失败：${err?.message || '请重试'}`);
+        });
       } else {
         const next = LC_CUSTOMER_STATUSES.some(([id]) => id === t.value) ? t.value : '';
-        if (next === lcCustomerStatus(c)) return;
+        const curSt = lcCustomerStatus(c);
+        if (next === curSt) return;
+        const prevLocal = c.customerStatus;
         const before = lcCustomerStatusLabel(c);
         c.customerStatus = next;
-        lcLog(c.id, 'profile', `客户状态：${before} → ${lcCustomerStatusLabel(c)}`);
-        toast(`已将 ${c.name} 的客户状态设为「${lcCustomerStatusLabel(c)}」。`);
+        const nextLabel = LC_CUSTOMER_STATUSES.find(([id]) => id === next)?.[1] || '未标记';
+        lcLog(c.id, 'profile', `客户状态：${before} → ${nextLabel}`);
+        toast(`已将 ${c.name} 的客户状态设为「${nextLabel}」。`);
+        window.WA_CRM_V2?.syncGradeFromChat?.(c, { customerStatus: next })?.catch?.(err => {
+          c.customerStatus = prevLocal;
+          render();
+          lcRefreshOpenDossier(c.id);
+          toast(`状态同步至统一客户库失败：${err?.message || '请重试'}`);
+        });
       }
       persist();
       render();
@@ -12431,6 +12459,46 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
       if (pf) lcExecuteDeepLink(pf);
     }, 120);
   }
+
+  // Keep agent inbox & dossier badges/dropdowns synchronized in real time with unified customer grades
+  let lcLastGradeSig = '';
+  function lcPatchGradesInPlace() {
+    document.querySelectorAll('.conversation[data-id]').forEach(row => {
+      const c = customer(row.dataset.id);
+      if (!c || c.isGroup || /@g\.us$/.test(String(c.waChat || ''))) return;
+      const oldBadge = row.querySelector('.lc-tier');
+      if (oldBadge) {
+        const wrap = document.createElement('span');
+        wrap.innerHTML = lcTierBadge(c);
+        if (wrap.firstElementChild) oldBadge.replaceWith(wrap.firstElementChild);
+      }
+    });
+    document.querySelectorAll('select[data-lc-tier]').forEach(sel => {
+      if (sel === document.activeElement) return;
+      const c = customer(sel.dataset.lcTier);
+      if (c) sel.value = lcTier(c);
+    });
+    document.querySelectorAll('select[data-lc-status]').forEach(sel => {
+      if (sel === document.activeElement) return;
+      const c = customer(sel.dataset.lcStatus);
+      if (c) sel.value = lcCustomerStatus(c);
+    });
+  }
+  window.addEventListener('wa-crm-grades-updated', () => {
+    const shell = $('#app-shell');
+    if (!shell || shell.hidden) return;
+    const list = typeof myCustomers === 'function' ? myCustomers() : [];
+    const sig = list.map(c => `${c.id}:${lcTier(c)}:${lcCustomerStatus(c)}`).join('|');
+    if (sig === lcLastGradeSig) return;
+    lcLastGradeSig = sig;
+    const ae = document.activeElement;
+    const editing = Boolean(ae && /^(INPUT|TEXTAREA|SELECT)$/.test(ae.tagName));
+    if (editing || ui.view === 'customers') {
+      lcPatchGradesInPlace();
+      return;
+    }
+    try { render(); } catch { lcPatchGradesInPlace(); }
+  });
 
   // AI capabilities: the single integration point for every AI feature (translation today).
   // To add a capability: 1) list it in AI_CAPABILITIES; 2) call aiRun(id, input, meta) where the result is
