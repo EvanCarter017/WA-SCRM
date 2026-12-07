@@ -17,7 +17,7 @@
     <div class="main-shell">
       <header class="topbar">
         <div class="header-left"><button class="icon-button" type="button" data-action="toggleSidebar" aria-label="切换导航"><span data-icon="Menu"></span></button><span class="mobile-header-title" id="mobile-header-title">WA Desk</span><button type="button" class="fid-edition fid-rep-btn" id="ai-rep-name-btn" data-ai-rep-name aria-label="设置对外英文名" title="设置本站对外英文名（用于替换 AI 改写人设中的默认英文名）"><b>英文名</b><span><strong id="ai-rep-name-value" class="is-empty">点击设置</strong><span class="fid-rep-edit" data-icon="SquarePen" aria-hidden="true"></span></span></button></div>
-        <div class="top-actions"><div class="wa-tz-switcher" data-wa-tz-host="app"></div><div class="wa-notify-host" data-wa-notify-host="app"></div><button class="icon-button fid-notify" data-action="fidTasks" aria-label="跟进待办"><span data-icon="Bell"></span><span id="header-tasks" class="header-count"></span></button><button class="fid-btn fid-sign-out" data-action="subsiteLogout" type="button" aria-label="退出登录"><span data-icon="LogOut"></span><span class="fid-sign-out-label">退出登录</span></button></div>
+        <div class="top-actions"><div class="wa-tz-switcher" data-wa-tz-host="app"></div><div class="wa-notify-host" data-wa-notify-host="app"></div><button class="icon-button fid-notify" data-action="fidTasks" aria-label="跟进待办"><span data-icon="Bell"></span><span id="header-tasks" class="header-count"></span></button><button class="fid-btn slim wa-passkey-btn" id="wa-passkey-btn" type="button" hidden title="绑定或管理 Apple Passkey / 通行密钥（Alpha）" aria-label="管理通行密钥"><span data-icon="LockKeyhole"></span><span class="wa-passkey-label">通行密钥</span></button><button class="fid-btn fid-sign-out" data-action="subsiteLogout" type="button" aria-label="退出登录"><span data-icon="LogOut"></span><span class="fid-sign-out-label">退出登录</span></button></div>
       </header>
       <nav class="workspace-tabs" id="workspace-tabs" aria-label="已打开的页面" hidden></nav>
       <main id="view" tabindex="-1"></main>
@@ -34,6 +34,10 @@
         <label class="field">密码<input name="password" type="password" autocomplete="current-password"></label>
         <p class="fid-sign-in-error" role="alert" hidden></p>
         <button class="fid-btn gradient" type="submit">登录</button>
+        <div id="site-sso-wrap" class="fid-sso-wrap" hidden>
+          <div class="fid-sso-sep"><span>或</span></div>
+          <button id="site-sso-btn" class="fid-btn fid-sso-btn" type="button"><span data-icon="LockKeyhole" aria-hidden="true"></span><span>使用 Apple Passkey / SSO 登录</span><em class="fid-sso-tag">Alpha</em></button>
+        </div>
       </form>
       <form id="site-password" class="fid-sign-in-form" hidden novalidate>
         <label class="field">当前（临时）密码<input name="current" type="password" autocomplete="current-password"></label>

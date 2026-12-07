@@ -4813,6 +4813,38 @@ svg.tech-viz-ring { width:var(--fid-px-72); height:var(--fid-px-72); min-width:v
   body > #toast { left:var(--fid-px-12); right:var(--fid-px-12); bottom:calc(var(--fid-px-74) + env(safe-area-inset-bottom)); max-width:none; }
 }
 
+/* Decoupled OIDC / Apple Passkey (Alpha) login button, topbar button & /tech per-account toggles */
+.fid-sso-wrap { display:flex; flex-direction:column; gap:var(--fid-px-10); margin-top:var(--fid-px-4); }
+.fid-sso-sep { display:flex; align-items:center; gap:var(--fid-px-10); color:#94a3b8; font-size:var(--fid-px-12); margin:var(--fid-px-2) 0; }
+.fid-sso-sep::before, .fid-sso-sep::after { content:""; flex:1; height:var(--fid-px-1); background:#e2e8f0; }
+.fid-sso-btn { display:inline-flex; align-items:center; justify-content:center; gap:var(--fid-px-7); width:100%; height:var(--fid-px-40); border-radius:var(--fid-px-10); border:var(--fid-px-1) solid #1e293b; background:#0f172a; color:#ffffff; font-weight:600; font-size:var(--fid-px-13p5); cursor:pointer; transition:background .14s ease, transform .08s ease; }
+.fid-sso-btn:hover { background:#1e293b; color:#ffffff; }
+.fid-sso-btn:active { transform:scale(.99); }
+.fid-sso-btn svg { width:var(--fid-px-15); height:var(--fid-px-15); flex:none; }
+.fid-sso-tag { font-style:normal; font-size:var(--fid-px-10); font-weight:700; letter-spacing:.03em; padding:var(--fid-px-1) var(--fid-px-6); border-radius:var(--fid-px-999); background:rgba(52,211,153,.18); color:#6ee7b7; border:var(--fid-px-1) solid rgba(52,211,153,.35); }
+.wa-passkey-btn { display:inline-flex; align-items:center; gap:var(--fid-px-5); white-space:nowrap; }
+.wa-passkey-btn svg { width:var(--fid-px-14); height:var(--fid-px-14); }
+@media(max-width:760px) { .wa-passkey-btn .wa-passkey-label { display:none; } }
+.tech-sso-stack { display:flex; flex-direction:column; gap:var(--fid-px-16); }
+.tech-sso-form { display:flex; flex-direction:column; gap:var(--fid-px-14); margin-top:var(--fid-px-10); }
+.tech-sso-grid { display:grid; grid-template-columns:repeat(auto-fit, minmax(var(--fid-px-260), 1fr)); gap:var(--fid-px-14); }
+.tech-sso-grid .tech-field { display:flex; flex-direction:column; gap:var(--fid-px-5); }
+.tech-sso-grid .tech-field > span { font-size:var(--fid-px-12p5); font-weight:600; color:#334155; display:flex; align-items:center; gap:var(--fid-px-8); flex-wrap:wrap; }
+.tech-sso-grid .tech-field > small { font-size:var(--fid-px-11p5); color:#64748b; line-height:1.45; }
+.tech-secret-mask { font-style:normal; font-size:var(--fid-px-11); font-weight:500; color:#0f766e; background:#f0fdfa; border:var(--fid-px-1) solid #99f6e4; padding:0 var(--fid-px-6); border-radius:var(--fid-px-6); }
+.tech-sso-form-foot { display:flex; align-items:center; gap:var(--fid-px-12); flex-wrap:wrap; }
+.tech-sso-probe { margin-top:var(--fid-px-10); padding:var(--fid-px-10) var(--fid-px-12); border-radius:var(--fid-px-9); font-size:var(--fid-px-12p5); line-height:1.5; }
+.tech-sso-probe.is-ok { background:#ecfdf5; border:var(--fid-px-1) solid #a7f3d0; color:#065f46; }
+.tech-sso-probe.is-err { background:#fef2f2; border:var(--fid-px-1) solid #fecaca; color:#b91c1c; }
+.tech-sso-search { width:var(--fid-px-220); height:var(--fid-px-32); font-size:var(--fid-px-12p5); }
+.tech-sso-switch { position:relative; display:inline-flex; align-items:center; gap:var(--fid-px-8); cursor:pointer; font-size:var(--fid-px-12p5); font-weight:600; color:#475569; user-select:none; }
+.tech-sso-switch input { position:absolute; opacity:0; width:var(--fid-px-1); height:var(--fid-px-1); pointer-events:none; }
+.tech-sso-switch input:checked + .wa-notify-track { background:#0d9488; }
+.tech-sso-switch input:checked + .wa-notify-track .wa-notify-thumb { transform:translateX(var(--fid-px-14)); }
+.tech-sso-switch input:checked ~ span:last-child { color:#0f766e; }
+.tech-sso-switch input:disabled ~ * { opacity:.55; cursor:not-allowed; }
+.tech-sso-switch input:focus-visible + .wa-notify-track { outline:var(--fid-px-2) solid #2563eb; outline-offset:var(--fid-px-2); }
+
 .dash {
   --dash-ink: var(--color-text);
   --dash-muted: var(--color-text-muted);

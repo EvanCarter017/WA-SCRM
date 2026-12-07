@@ -1777,6 +1777,7 @@
             <div class="wa-tz-switcher" data-wa-tz-host="master"></div>
             <div class="wa-notify-host" data-wa-notify-host="master"></div>
             <span class="fid-master-user">${esc(state.user.name)}（${esc(state.user.username)}）</span>
+            <button type="button" class="fid-btn slim wa-passkey-btn" data-master="openPasskey" ${window.WA_SSO?.isUserEnabled?.() ? '' : 'hidden'} title="绑定或管理 Apple Passkey / 通行密钥（Alpha）" aria-label="管理通行密钥">${icon('LockKeyhole')}<span class="wa-passkey-label">通行密钥</span></button>
             <button type="button" class="fid-btn slim ms-leave-btn" data-master="leave" aria-label="退出登录">${icon('LogOut')}<span class="ms-leave-label">退出登录</span></button>
           </div>
         </header>
@@ -1952,6 +1953,9 @@
       await post('/api/auth/logout', {});
       window.WA_ROUTER?.replace('/login', { silent: true });
       location.reload();
+    },
+    openPasskey: () => {
+      window.WA_SSO?.openEnroll?.();
     },
     openTech: () => {
       if (state.user?.role !== 'admin' || typeof window.WA_TECH !== 'function') return;

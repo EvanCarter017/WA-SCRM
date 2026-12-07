@@ -43,6 +43,7 @@ const { lcTaskStartMs, lcTaskIsOverdue, lcTaskIsToday, lcLocalDateStr, lcAwaitin
 const { checkOpenwaUpstream, readManifest: readOpenwaManifest } = require('./check-openwa-upstream.cjs');
 const aiRelay = require('./ai-relay.cjs');
 const { syncSiteCustomers } = require('./crm-hub-sync-bridge.cjs');
+const { createSsoOidc } = require('./sso-oidc.cjs');
 
 const COOKIE = 'scrm_sid';
 const TECH_COOKIE = 'scrm_tech_sid';
@@ -61,6 +62,9 @@ const TECH_SCOPED_ROUTES = new Set([
   'PUT /api/site/tech/provider',
   'POST /api/site/tech/provider/test',
   'GET /api/site/tech/store-jumps',
+  'GET /api/site/tech/sso',
+  'PUT /api/site/tech/sso',
+  'POST /api/site/tech/sso/test',
 ]);
 const MAX_BODY = 8 * 1024 * 1024;
 // The fields that can be taken out for good, leaving no trace (see purge in site-data.cjs).
@@ -86,6 +90,7 @@ const STATUS = {
   'invalid-username': 400, 'invalid-name': 400, 'invalid-role': 400, 'own-account': 400, 'unknown-user': 404, 'username-taken': 409,
   'workspace-exists': 409, 'workspace-full': 409, 'workspace-low-memory': 409, 'workspace-busy': 409, 'workspace-unknown-site': 409, 'workspace-unavailable': 503,
   'not-found': 404, 'group-not-empty': 409, 'duplicate-name': 409, 'limit-reached': 409, 'invalid-file': 400,
+  'sso-disabled': 403, 'sso-unavailable': 502,
 };
 const problem = (code, extra = {}) => Object.assign(new Error(code), { code, ...extra });
 // What a page may report about its saving (plan 067), and the words of an error as the log keeps them: up to the
@@ -329,6 +334,29 @@ function create({ dir, siteId = 'default', now, workspaces = null }) {
   fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
   const auth = openAuth(path.join(dir, 'auth.db'), { now });
   const data = openData(path.join(dir, `site-${siteId}.db`), { now });
+  const ssoOidc = createSsoOidc({ dir, now: () => (typeof now === 'function' ? now() : Date.now()), fetchImpl: arguments[0]?.ssoFetch || globalThis.fetch });
+  function publicOrigin(req) {
+    const secure = process.env.WA_SCRM_COOKIE_SECURE === '1' || req.headers['x-forwarded-proto'] === 'https';
+    const rawHost = String(req.headers['x-forwarded-host'] || req.headers.host || '127.0.0.1').split(',')[0].trim();
+    const safeHost = /^[A-Za-z0-9.\-:\[\]]+$/.test(rawHost) ? rawHost : '127.0.0.1';
+    return `${secure ? 'https' : 'http'}://${safeHost}`;
+  }
+  function ssoTxCookie(req, value, maxAgeSeconds) {
+    const secure = process.env.WA_SCRM_COOKIE_SECURE === '1' || req.headers['x-forwarded-proto'] === 'https';
+    return `${ssoOidc.TX_COOKIE}=${encodeURIComponent(value)}; Path=/api/auth/sso; HttpOnly; SameSite=Lax; Max-Age=${maxAgeSeconds}${secure ? '; Secure' : ''}`;
+  }
+  function sendRedirect(res, location, setCookies = []) {
+    const headers = { Location: location, 'Cache-Control': 'no-store', ...SEC_HEADERS };
+    if (setCookies.length) headers['Set-Cookie'] = setCookies;
+    res.writeHead(302, headers);
+    res.end();
+    return SENT;
+  }
+  const safeReturnPath = raw => {
+    const s = String(raw || '').trim();
+    if (!s || !s.startsWith('/') || s.startsWith('//') || s.startsWith('/tech') || /[\r\n\\]/.test(s)) return '/';
+    return s.slice(0, 200);
+  };
   // Team public assets live exclusively in site-master.db so sub-site databases are never touched by managers.
   let sharedStore = siteId === 'master' ? data : null;
   function sharedData() {
@@ -988,6 +1016,134 @@ function create({ dir, siteId = 'default', now, workspaces = null }) {
       return { body: { ok: true }, headers: { 'Set-Cookie': [cookieHeader(req, '', 0), siteCookie(req, null)] } };
     },
     'GET /api/auth/me': req => ({ body: { user: signedIn(req, { allowPendingPassword: true }), site: siteId } }),
+    // ---- Decoupled OIDC / Passkey SSO client endpoints (strictly business roles; /tech stays native password only) ----
+    'GET /api/auth/sso/status': req => {
+      const cfg = ssoOidc.readConfig();
+      const configured = ssoOidc.isConfigured(cfg);
+      const user = authenticate(req);
+      const activeBusinessNames = new Set(auth.listUsers().filter(u => u.role !== 'tech' && !u.disabled).map(u => u.username));
+      const hasAnyEnabled = configured && cfg.enabledUsers.some(u => activeBusinessNames.has(u));
+      const userEnabled = Boolean(user && user.role !== 'tech' && !user.disabled && ssoOidc.isUserEnabled(user.username, cfg));
+      return { body: { configured, hasAnyEnabled, userEnabled } };
+    },
+    'GET /api/auth/sso/start': async (req, res) => {
+      const cfg = ssoOidc.readConfig();
+      const activeBusinessNames = new Set(auth.listUsers().filter(u => u.role !== 'tech' && !u.disabled).map(u => u.username));
+      const hasAnyEnabled = ssoOidc.isConfigured(cfg) && cfg.enabledUsers.some(u => activeBusinessNames.has(u));
+      if (!hasAnyEnabled) throw problem('sso-disabled');
+      const u = new URL(req.url, 'http://localhost');
+      const hint = String(u.searchParams.get('username') || '').trim().toLowerCase();
+      if (hint && (!activeBusinessNames.has(hint) || !ssoOidc.isUserEnabled(hint, cfg))) {
+        return sendRedirect(res, '/login?sso_err=account_disabled');
+      }
+      const prompt = u.searchParams.get('prompt') === 'login' ? 'login' : '';
+      const returnTo = safeReturnPath(u.searchParams.get('returnTo') || '/');
+      const origin = publicOrigin(req);
+      const redirectUri = `${origin}/api/auth/sso/callback`;
+      let discovery;
+      try {
+        discovery = await ssoOidc.discover(cfg.issuerUrl);
+      } catch (err) {
+        console.error(`site sso start discovery failed error=${plainWords(err?.message)}`);
+        return sendRedirect(res, '/login?sso_err=idp_unreachable');
+      }
+      const state = crypto.randomBytes(24).toString('base64url');
+      const nonce = crypto.randomBytes(24).toString('base64url');
+      const { codeVerifier, codeChallenge } = ssoOidc.makePkcePair();
+      const txToken = ssoOidc.signTx({ state, nonce, codeVerifier, redirectUri, returnTo }, cfg);
+      const target = ssoOidc.buildAuthorizeUrl({
+        discovery,
+        clientId: cfg.clientId,
+        redirectUri,
+        state,
+        codeChallenge,
+        nonce,
+        loginHint: hint,
+        prompt,
+      });
+      return sendRedirect(res, target, [ssoTxCookie(req, txToken, 300)]);
+    },
+    'GET /api/auth/sso/callback': async (req, res) => {
+      const clearTx = ssoTxCookie(req, '', 0);
+      const cfg = ssoOidc.readConfig();
+      if (!ssoOidc.isConfigured(cfg) || !cfg.enabledUsers.length) {
+        return sendRedirect(res, '/login?sso_err=sso_disabled', [clearTx]);
+      }
+      const u = new URL(req.url, 'http://localhost');
+      const oidcErr = u.searchParams.get('error');
+      if (oidcErr) {
+        return sendRedirect(res, oidcErr === 'access_denied' ? '/login' : '/login?sso_err=auth_cancelled', [clearTx]);
+      }
+      const code = String(u.searchParams.get('code') || '').trim();
+      const state = String(u.searchParams.get('state') || '').trim();
+      const rawTx = cookieValue(req, ssoOidc.TX_COOKIE);
+      let decodedTx = '';
+      if (rawTx) { try { decodedTx = decodeURIComponent(rawTx); } catch {} }
+      const tx = ssoOidc.verifyTx(decodedTx, cfg);
+      if (!tx || !code || !state || tx.state !== state) {
+        return sendRedirect(res, '/login?sso_err=invalid_state', [clearTx]);
+      }
+      try {
+        const discovery = await ssoOidc.discover(cfg.issuerUrl);
+        const tokens = await ssoOidc.exchangeCode({
+          discovery,
+          clientId: cfg.clientId,
+          clientSecret: cfg.clientSecret,
+          code,
+          redirectUri: tx.redirectUri,
+          codeVerifier: tx.codeVerifier,
+        });
+        const claims = await ssoOidc.verifyIdToken({
+          idToken: tokens.id_token,
+          discovery,
+          clientId: cfg.clientId,
+          expectedNonce: tx.nonce,
+        });
+        const matched = auth.listUsers().find(x => x.username === claims.username);
+        if (!matched || matched.disabled) {
+          console.error(`site sso callback denied user=${claims.username} reason=unknown-or-disabled`);
+          return sendRedirect(res, '/login?sso_err=unknown_user', [clearTx]);
+        }
+        if (matched.role === 'tech') {
+          console.error(`site sso callback denied user=${claims.username} reason=tech-isolated`);
+          return sendRedirect(res, '/login?sso_err=tech_not_allowed', [clearTx]);
+        }
+        if (!ssoOidc.isUserEnabled(matched.username, cfg)) {
+          console.error(`site sso callback denied user=${matched.username} reason=account-switch-off`);
+          return sendRedirect(res, '/login?sso_err=account_disabled', [clearTx]);
+        }
+        const { token, user } = auth.issueSession(matched.username);
+        console.log(`site sso login ok user=${user.username} role=${user.role}`);
+        return sendRedirect(res, safeReturnPath(tx.returnTo || '/'), [
+          clearTx,
+          cookieHeader(req, token, 30 * 24 * 60 * 60),
+          siteCookie(req, user),
+        ]);
+      } catch (err) {
+        console.error(`site sso callback failed error=${plainWords(err?.message)}`);
+        return sendRedirect(res, '/login?sso_err=verify_failed', [clearTx]);
+      }
+    },
+    'POST /api/auth/sso/enroll': async req => {
+      const user = businessUser(req);
+      const cfg = ssoOidc.readConfig();
+      if (!ssoOidc.isUserEnabled(user.username, cfg)) throw problem('sso-disabled');
+      const body = await readJson(req);
+      const origin = publicOrigin(req);
+      const returnPath = safeReturnPath(body.returnTo || (user.role === 'agent' ? '/inbox' : '/master/overview'));
+      try {
+        const ticket = await ssoOidc.requestEnrollTicket({
+          username: user.username,
+          displayName: user.name || user.username,
+          returnTo: `${origin}${returnPath}`,
+        }, cfg);
+        console.log(`site sso enroll-ticket issued user=${user.username}`);
+        return { body: { ok: true, url: ticket.url, expiresInSec: ticket.expiresInSec } };
+      } catch (err) {
+        console.error(`site sso enroll-ticket failed user=${user.username} error=${plainWords(err?.message)}`);
+        return { status: 502, body: { error: 'sso-unavailable', message: '无法连接独立认证服务，请稍后重试或联系运维。' } };
+      }
+    },
     'GET /api/auth/session': req => {
       const user = authenticate(req);
       if (isTechReq(req)) {
@@ -1550,6 +1706,75 @@ function create({ dir, siteId = 'default', now, workspaces = null }) {
           stats: store.stats(),
         },
       };
+    },
+    // Tech Ops Console: decoupled OIDC / Passkey SSO config + per-account opt-in toggles (all OFF by default; tech accounts excluded).
+    'GET /api/site/tech/sso': async req => {
+      const actor = techOperator(req);
+      const cfg = ssoOidc.readConfig();
+      const bizUsers = auth.listUsers()
+        .filter(u => u.role !== 'tech')
+        .sort((a, b) => (a.role === 'agent' ? 0 : 1) - (b.role === 'agent' ? 0 : 1) || a.username.localeCompare(b.username));
+      const summary = await ssoOidc.fetchPasskeyCounts(bizUsers.map(u => u.username), cfg);
+      const enabledSet = new Set(cfg.enabledUsers);
+      console.log(`site tech sso read user=${actor.username}`);
+      return {
+        body: {
+          config: ssoOidc.publicConfigView(cfg),
+          idpReachable: summary.reachable,
+          accounts: bizUsers.map(u => ({
+            username: u.username,
+            name: u.name,
+            role: u.role,
+            site: u.site || null,
+            disabled: Boolean(u.disabled),
+            ssoEnabled: enabledSet.has(u.username),
+            passkeyCount: summary.reachable ? Number(summary.counts[u.username] || 0) : null,
+          })),
+        },
+      };
+    },
+    'PUT /api/site/tech/sso': async req => {
+      const actor = techOperator(req);
+      const body = await readJson(req);
+      const validBiz = new Set(auth.listUsers().filter(u => u.role !== 'tech').map(u => u.username));
+      const next = ssoOidc.updateConfig(body, { by: actor.username, validBusinessUsers: validBiz });
+      const bizUsers = auth.listUsers()
+        .filter(u => u.role !== 'tech')
+        .sort((a, b) => (a.role === 'agent' ? 0 : 1) - (b.role === 'agent' ? 0 : 1) || a.username.localeCompare(b.username));
+      const summary = await ssoOidc.fetchPasskeyCounts(bizUsers.map(u => u.username), next);
+      const enabledSet = new Set(next.enabledUsers);
+      console.log(`site tech sso updated by=${actor.username} enabledCount=${next.enabledUsers.length}`);
+      return {
+        body: {
+          config: ssoOidc.publicConfigView(next),
+          idpReachable: summary.reachable,
+          accounts: bizUsers.map(u => ({
+            username: u.username,
+            name: u.name,
+            role: u.role,
+            site: u.site || null,
+            disabled: Boolean(u.disabled),
+            ssoEnabled: enabledSet.has(u.username),
+            passkeyCount: summary.reachable ? Number(summary.counts[u.username] || 0) : null,
+          })),
+        },
+      };
+    },
+    'POST /api/site/tech/sso/test': async req => {
+      const actor = techOperator(req);
+      const body = await readJson(req);
+      try {
+        const result = await ssoOidc.testConnection({
+          issuerUrl: body.issuerUrl,
+          clientId: body.clientId,
+          clientSecret: body.clientSecret,
+        });
+        console.log(`site tech sso test ok by=${actor.username} rpId=${result.rpId || '-'}`);
+        return { body: result };
+      } catch (err) {
+        console.error(`site tech sso test failed by=${actor.username} error=${plainWords(err?.message)}`);
+        return { status: 200, body: { ok: false, error: err?.message || '连接独立认证服务失败' } };
+      }
     },
     'PUT /api/site/shared': async req => {
       const actor = manager(req), body = await readJson(req);

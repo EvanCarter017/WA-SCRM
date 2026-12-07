@@ -80,6 +80,13 @@
     jumpsData: null,
     jumpsLoading: false,
     jumpDraft: null,
+    ssoData: null,
+    ssoLoading: false,
+    ssoSaving: false,
+    ssoTesting: false,
+    ssoTestResult: null,
+    ssoToggling: '',
+    ssoSearch: '',
     openwaMonitor: null,
     openwaBusy: false,
     timer: null,
@@ -356,6 +363,70 @@
     state.jumpsLoading = false;
     if (res.status === 401) { location.reload(); return; }
     if (res.status === 200 && res.body) state.jumpsData = res.body;
+    render();
+  }
+
+  async function loadSsoConfig({ silent = false } = {}) {
+    if (!silent) { state.ssoLoading = true; render(); }
+    const res = await req('/api/site/tech/sso');
+    state.ssoLoading = false;
+    if (res.status === 401) { location.reload(); return; }
+    if (res.status === 200 && res.body) state.ssoData = res.body;
+    render();
+  }
+
+  async function saveSsoConnection(form) {
+    if (state.ssoSaving) return;
+    const issuerUrl = String(form.elements.issuerUrl?.value || '').trim();
+    const clientId = String(form.elements.clientId?.value || '').trim();
+    const clientSecret = String(form.elements.clientSecret?.value || '').trim();
+    const payload = { issuerUrl, clientId };
+    if (clientSecret) payload.clientSecret = clientSecret;
+    state.ssoSaving = true;
+    render();
+    const res = await req('/api/site/tech/sso', { method: 'PUT', body: payload });
+    state.ssoSaving = false;
+    if (res.status === 401) { location.reload(); return; }
+    if (res.status === 200 && res.body) {
+      state.ssoData = res.body;
+      state.ssoTestResult = null;
+      say('独立认证服务（OIDC）连接配置已保存。');
+    } else {
+      say(res.body?.error === 'invalid-request' ? '保存失败：请检查 Issuer URL 是否为有效的 https:// 地址。' : '保存失败，请稍后重试。');
+    }
+    render();
+  }
+
+  async function testSsoConnection() {
+    if (state.ssoTesting) return;
+    const form = $('#tech-sso-form');
+    const body = form ? {
+      issuerUrl: String(form.elements.issuerUrl?.value || '').trim(),
+      clientId: String(form.elements.clientId?.value || '').trim(),
+      clientSecret: String(form.elements.clientSecret?.value || '').trim(),
+    } : {};
+    state.ssoTesting = true;
+    state.ssoTestResult = null;
+    render();
+    const res = await req('/api/site/tech/sso/test', { method: 'POST', body, timeout: 12000 });
+    state.ssoTesting = false;
+    state.ssoTestResult = res.status === 200 && res.body ? res.body : { ok: false, error: '请求失败或超时' };
+    render();
+  }
+
+  async function toggleSsoAccount(username, enabled) {
+    if (!username || state.ssoToggling) return;
+    state.ssoToggling = username;
+    render();
+    const res = await req('/api/site/tech/sso', { method: 'PUT', body: { toggleUser: { username, enabled: Boolean(enabled) } } });
+    state.ssoToggling = '';
+    if (res.status === 401) { location.reload(); return; }
+    if (res.status === 200 && res.body) {
+      state.ssoData = res.body;
+      say(`账号 ${username} 的 Passkey / SSO 登录已${enabled ? '开启' : '关闭'}。`);
+    } else {
+      say('更新账号开关失败，请重试。');
+    }
     render();
   }
 
@@ -1269,6 +1340,104 @@
     </section>`;
   }
 
+  function ssoTabHTML() {
+    if (state.ssoLoading && !state.ssoData) return '<p class="fid-master-note">正在读取 SSO / 通行密钥配置…</p>';
+    const d = state.ssoData || { config: { configured: false, issuerUrl: '', clientId: '', hasClientSecret: false, clientSecretMask: '', enabledUsers: [], enabledCount: 0 }, idpReachable: false, accounts: [] };
+    const cfg = d.config || {};
+    const accounts = Array.isArray(d.accounts) ? d.accounts : [];
+    const enabledCount = accounts.filter(a => a.ssoEnabled).length;
+    const activeAccounts = accounts.filter(a => !a.disabled).length;
+    const q = String(state.ssoSearch || '').trim().toLowerCase();
+    const filtered = q ? accounts.filter(a => `${a.username} ${a.name} ${a.site || ''} ${a.role}`.toLowerCase().includes(q)) : accounts;
+    const roleLabel = r => (r === 'admin' ? '管理员' : r === 'supervisor' ? '主管' : '客服');
+    const cbUrl = `${location.origin}/api/auth/sso/callback`;
+    const tr = state.ssoTestResult;
+    const testBanner = tr
+      ? (tr.ok
+        ? `<div class="tech-sso-probe is-ok"><strong>连通性正常</strong>（${esc(tr.latencyMs)} ms）· Issuer: <code>${esc(tr.issuer)}</code> · RP ID: <code>${esc(tr.rpId || '未声明')}</code> · JWKS 公钥数: ${esc(tr.jwksKeys)}${tr.clientAuthOk === true ? ' · Client 密钥校验通过' : tr.clientAuthOk === false ? ' · <strong>Client 密钥校验未通过</strong>' : ''}</div>`
+        : `<div class="tech-sso-probe is-err"><strong>连接失败</strong>：${esc(tr.error || '无法访问独立认证服务')}</div>`)
+      : '';
+    const rows = filtered.map(a => {
+      const busy = state.ssoToggling === a.username;
+      const pkBadge = a.passkeyCount === null
+        ? '<span class="fid-master-badge is-muted">未探测</span>'
+        : a.passkeyCount > 0
+          ? `<span class="fid-master-badge is-on">${esc(a.passkeyCount)} 把</span>`
+          : '<span class="fid-master-badge is-muted">0 把</span>';
+      const checked = a.ssoEnabled ? 'checked' : '';
+      const disabledAttr = (busy || a.disabled || !cfg.configured) ? 'disabled' : '';
+      const tip = !cfg.configured ? '请先完成上方独立认证服务连接配置' : a.disabled ? '账号已停用' : (a.ssoEnabled ? '点击关闭该账号的 SSO 登录权限' : '点击为该账号开启 Alpha Passkey / SSO');
+      return `<tr class="${a.disabled ? 'is-muted' : ''}">
+        <td><strong>${esc(a.username)}</strong>${a.disabled ? ' <span class="fid-master-badge is-warn">已停用</span>' : ''}</td>
+        <td>${esc(a.name)}</td>
+        <td><span class="fid-master-badge ${a.role === 'agent' ? 'is-muted' : 'is-info'}">${roleLabel(a.role)}</span></td>
+        <td>${a.site ? `<code>${esc(a.site)}</code>` : '—'}</td>
+        <td>${pkBadge}</td>
+        <td>
+          <label class="tech-sso-switch" title="${esc(tip)}">
+            <input type="checkbox" data-tech-sso-user="${esc(a.username)}" ${checked} ${disabledAttr}>
+            <span class="wa-notify-track" aria-hidden="true"><span class="wa-notify-thumb"></span></span>
+            <span>${busy ? '保存中…' : (a.ssoEnabled ? '已开启' : '已关闭')}</span>
+          </label>
+        </td>
+      </tr>`;
+    }).join('');
+    return `<div class="tech-sso-stack">
+      <section class="fid-master-card">
+        <div class="ms-card-toolbar">
+          <div class="ms-card-title">
+            <h2>${icon('LockKeyhole')}独立认证服务（OIDC / Apple Passkey）<span class="fid-master-badge ${cfg.configured ? (d.idpReachable ? 'is-on' : 'is-warn') : 'is-muted'}">${cfg.configured ? (d.idpReachable ? '已连接' : '已配置') : '未配置'}</span></h2>
+            <span>WA-SCRM 仅作为标准 OAuth 2.0 PKCE / OIDC 客户端接入外部独立认证服务；未来迁移到独立认证服务器只需修改 Issuer URL。</span>
+          </div>
+          <div class="ms-card-ops">
+            <button type="button" class="fid-btn slim" data-tech="ssoTest" ${state.ssoTesting ? 'disabled' : ''}>${icon('RefreshCw')}${state.ssoTesting ? '探测中…' : '测试连通性'}</button>
+          </div>
+        </div>
+        ${testBanner}
+        <form id="tech-sso-form" class="tech-sso-form" novalidate>
+          <div class="tech-sso-grid">
+            <label class="tech-field">
+              <span>OIDC Issuer URL</span>
+              <input class="fid-input" name="issuerUrl" type="url" value="${esc(cfg.issuerUrl || '')}" placeholder="https://scrm.lunhuiyan.com/sso" autocomplete="off">
+              <small>未来迁移至独立服务器时改为如 <code>https://auth.lunhuiyan.com</code>（保持 <code>rpId = lunhuiyan.com</code> 免重绑 Passkey）</small>
+            </label>
+            <label class="tech-field">
+              <span>Client ID</span>
+              <input class="fid-input" name="clientId" type="text" value="${esc(cfg.clientId || '')}" placeholder="wa-scrm" autocomplete="off">
+              <small>回调地址（Redirect URI）：<code>${esc(cbUrl)}</code></small>
+            </label>
+            <label class="tech-field">
+              <span>Client Secret ${cfg.hasClientSecret ? `<em class="tech-secret-mask">当前：${esc(cfg.clientSecretMask)}</em>` : ''}</span>
+              <input class="fid-input" name="clientSecret" type="password" value="" placeholder="${cfg.hasClientSecret ? '留空表示保持当前密钥不变' : '填写认证服务分配的 Client Secret'}" autocomplete="new-password">
+              <small>仅服务端保存（<code>0600</code>），永不向浏览器回传明文</small>
+            </label>
+          </div>
+          <div class="tech-sso-form-foot">
+            <button type="submit" class="fid-btn blue slim" ${state.ssoSaving ? 'disabled' : ''}>${state.ssoSaving ? '保存中…' : '保存连接配置'}</button>
+            ${cfg.updatedAt ? `<span class="fid-small-note">最近更新：${esc(new Date(cfg.updatedAt).toLocaleString('zh-CN', { hour12: false }))}（${esc(cfg.updatedBy || 'system')}）</span>` : '<span class="fid-small-note">所有账号默认关闭，配置连接后按需逐个开启</span>'}
+          </div>
+        </form>
+      </section>
+
+      <section class="fid-master-card">
+        <div class="ms-card-toolbar">
+          <div class="ms-card-title">
+            <h2>${icon('ShieldCheck')}账号级 Passkey / SSO 开关（Alpha · 默认全关）<span class="fid-master-badge ${enabledCount > 0 ? 'is-on' : 'is-muted'}">已开启 ${enabledCount} / ${activeAccounts}</span></h2>
+            <span>按单个客服 / 管理账号独立控制。<strong>原生账号密码登录始终保留</strong>，<code>/tech</code> 运维通道保持独立密码不参与 SSO；任意账号关闭后立即禁止其 SSO 回调。</span>
+          </div>
+          <div class="ms-card-ops">
+            <input type="search" class="fid-input tech-sso-search" id="tech-sso-search" value="${esc(state.ssoSearch || '')}" placeholder="筛选账号 / 姓名 / 子站…">
+            ${enabledCount > 0 ? '<button type="button" class="fid-btn slim" data-tech="ssoDisableAll">全部关闭</button>' : ''}
+          </div>
+        </div>
+        <div class="fid-table-scroll"><table class="fid-table fid-master-table">
+          <thead><tr><th>登录名</th><th>姓名</th><th>角色</th><th>绑定子站</th><th>已绑 Passkey</th><th>SSO / Passkey 开关</th></tr></thead>
+          <tbody>${rows || '<tr><td colspan="6" class="fid-master-quiet">暂无匹配的业务账号。</td></tr>'}</tbody>
+        </table></div>
+      </section>
+    </div>`;
+  }
+
   function systemTabHTML() {
     if (state.loading) return '<p class="fid-master-note">正在读取运行基线…</p>';
     if (state.failed || !state.data) return '<p class="fid-master-note">暂时无法读取系统信息，请点击「刷新」。</p>';
@@ -1320,6 +1489,7 @@
         <div class="ms-nav-sec">引擎与基础设施</div>
         ${navBtn('ops', 'OpenWA 与子站运维', 'Server', openwaWarn ? '新版' : '', 'is-info')}
         ${navBtn('jumps', '独立站跳转协议', 'Link')}
+        ${navBtn('sso', 'SSO / 通行密钥', 'LockKeyhole', state.ssoData?.config?.enabledCount ? `开 ${state.ssoData.config.enabledCount}` : 'Alpha', state.ssoData?.config?.enabledCount ? 'is-on' : '')}
         ${navBtn('system', '系统基线与隔离', 'ShieldCheck')}
         ${state.onBack ? `<div class="ms-nav-sec">视图切换</div><button type="button" class="ms-nav-item" data-tech="backMaster" title="返回主管/管理员工作台">${icon('ArrowLeft')}<span class="ms-nav-label">返回管理工作台</span></button>` : ''}
       </nav>
@@ -1338,10 +1508,11 @@
       usage: ['全站 AI 用量监控', '汇总各能力与各子站的脱敏调用次数与字符吞吐，不含任何客户信息与聊天原文。'],
       ops: ['OpenWA 引擎与子站运维', '监控宿主机容器配额与内存、WhatsApp 在线态、后台静默全量历史回填进度及 OpenWA 上游补丁版本。'],
       jumps: ['独立站跳转协议与日志', '免 Token、免绑 WhatsApp 号：独立站电话图标直接按浏览器 Cookie 登录态跳转预填建档，并在此查看脱敏审计日志。'],
+      sso: ['SSO / Apple Passkey（Alpha）', '连接独立认证服务并按单个客服号粒度控制 Passkey 单点登录开关（默认全关）；原生密码登录与 /tech 运维通道始终保留。'],
       system: ['系统安全基线与权限隔离', '查看运行时参数、HTTPS 安全策略及 Tech 运维角色的数据隔离边界。'],
     };
     const [title, desc] = meta[state.tab] || meta.ai;
-    const body = state.tab === 'usage' ? usageTabHTML() : state.tab === 'ops' ? opsTabHTML() : state.tab === 'jumps' ? jumpsTabHTML() : state.tab === 'system' ? systemTabHTML() : aiTabHTML();
+    const body = state.tab === 'usage' ? usageTabHTML() : state.tab === 'ops' ? opsTabHTML() : state.tab === 'jumps' ? jumpsTabHTML() : state.tab === 'sso' ? ssoTabHTML() : state.tab === 'system' ? systemTabHTML() : aiTabHTML();
 
     root.innerHTML = `<div class="ms-shell${state.navCollapsed ? ' is-collapsed' : ''}">
       ${sidebarHTML()}
@@ -1420,12 +1591,20 @@
         render();
         if (state.tab === 'ops' && !state.openwaMonitor) loadOpenwaMonitor(false);
         if (state.tab === 'jumps') loadStoreJumps({ silent: Boolean(state.jumpsData) });
+        if (state.tab === 'sso') loadSsoConfig({ silent: Boolean(state.ssoData) });
         return;
       }
       if (act === 'toggleNav') { state.navCollapsed = !state.navCollapsed; render(); return; }
       if (act === 'toggleMobileNav') { state.navMobileOpen = !state.navMobileOpen; render(); return; }
       if (act === 'closeMobileNav') { state.navMobileOpen = false; render(); return; }
-      if (act === 'reload') { await loadOverview(); if (state.tab === 'ops') loadOpenwaMonitor(false); if (state.tab === 'jumps') loadStoreJumps(); return; }
+      if (act === 'reload') { await loadOverview(); if (state.tab === 'ops') loadOpenwaMonitor(false); if (state.tab === 'jumps') loadStoreJumps(); if (state.tab === 'sso') loadSsoConfig(); return; }
+      if (act === 'ssoTest') { testSsoConnection(); return; }
+      if (act === 'ssoDisableAll') {
+        if (!confirm('确定关闭所有账号的 SSO / Passkey 登录开关？已登录会话与原生密码登录不受影响。')) return;
+        const r = await req('/api/site/tech/sso', { method: 'PUT', body: { enabledUsers: [] } });
+        if (r.status === 200 && r.body) { state.ssoData = r.body; say('已关闭全部账号的 SSO / Passkey 开关。'); render(); }
+        return;
+      }
       if (act === 'close') { closeDialog(); return; }
       if (act === 'leave') {
         await req('/api/auth/logout', { method: 'POST', body: {} });
@@ -1503,6 +1682,11 @@
 
     document.addEventListener('change', async event => {
       if (!state.active || !state.data) return;
+      const ssoUser = event.target?.dataset?.techSsoUser;
+      if (ssoUser) {
+        await toggleSsoAccount(ssoUser, Boolean(event.target.checked));
+        return;
+      }
       const cap = event.target?.dataset?.techCap;
       if (cap) {
         const next = cloneConfig(state.draft || state.data.aiConfig);
@@ -1614,6 +1798,11 @@
         await saveProviderConfig({ reset: false });
         return;
       }
+      if (event.target?.id === 'tech-sso-form') {
+        event.preventDefault();
+        await saveSsoConnection(event.target);
+        return;
+      }
       if (event.target?.id === 'tech-jump-builder-form') {
         event.preventDefault();
         return;
@@ -1664,6 +1853,17 @@
       render();
       if (state.tab === 'ops' && !state.openwaMonitor) loadOpenwaMonitor(false);
       if (state.tab === 'jumps') loadStoreJumps({ silent: Boolean(state.jumpsData) });
+      if (state.tab === 'sso') loadSsoConfig({ silent: Boolean(state.ssoData) });
+    });
+    document.addEventListener('input', event => {
+      if (!state.active) return;
+      if (event.target?.id === 'tech-sso-search') {
+        state.ssoSearch = event.target.value;
+        const pos = event.target.selectionStart;
+        render();
+        const nextEl = $('#tech-sso-search');
+        if (nextEl) { nextEl.focus({ preventScroll: true }); try { nextEl.setSelectionRange(pos, pos); } catch {} }
+      }
     });
   }
 
@@ -1692,6 +1892,10 @@
     state.showVoiceKey = false;
     state.jumpsData = null;
     state.jumpDraft = null;
+    state.ssoData = null;
+    state.ssoTestResult = null;
+    state.ssoToggling = '';
+    state.ssoSearch = '';
     const root = $('#master');
     $('#app-shell').hidden = true;
     $('#subsite-login').hidden = true;
@@ -1700,6 +1904,7 @@
     loadOverview();
     loadOpenwaMonitor(false);
     if (state.tab === 'jumps') loadStoreJumps();
+    if (state.tab === 'sso') loadSsoConfig();
     state.timer = setInterval(() => {
       if (state.active && !document.hidden && !$('#dialog')?.open && !state.dirty && !state.providerDirty) {
         loadOverview({ silent: true });

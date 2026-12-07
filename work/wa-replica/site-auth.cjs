@@ -266,6 +266,16 @@ function openAuth(file, { now = () => Date.now() } = {}) {
     return { token, user: publicUser(row) };
   }
 
+  // Issues a standard platform session after an external verified SSO / OIDC identity check (never used without verified IdP token).
+  function issueSession(username) {
+    const key = String(username || '').trim().toLowerCase();
+    const row = byName(key);
+    if (!row || row.disabled) throw problem('invalid-credentials');
+    const token = crypto.randomBytes(32).toString('base64url');
+    db.prepare('INSERT INTO sessions (token_hash, user_id, created_at, last_seen) VALUES (?, ?, ?, ?)').run(tokenHash(token), row.id, now(), now());
+    return { token, user: publicUser(row) };
+  }
+
   // The signed-in user of a token, or null. A session ends after seven idle days and after thirty days at most.
   function sessionUser(token) {
     if (typeof token !== 'string' || !token) return null;
@@ -285,7 +295,7 @@ function openAuth(file, { now = () => Date.now() } = {}) {
   }
 
   const listUsers = () => db.prepare('SELECT * FROM users ORDER BY username').all().map(publicUser);
-  return { createUser, resetPassword, changePassword, setRole, setDisabled, handoverUser, deleteUser, signIn, sessionUser, signOut, listUsers, close: () => { clearInterval(walTimer); try { db.exec('PRAGMA wal_checkpoint(TRUNCATE)'); } catch {} db.close(); } };
+  return { createUser, resetPassword, changePassword, setRole, setDisabled, handoverUser, deleteUser, signIn, issueSession, sessionUser, signOut, listUsers, close: () => { clearInterval(walTimer); try { db.exec('PRAGMA wal_checkpoint(TRUNCATE)'); } catch {} db.close(); } };
 }
 
 module.exports = { openAuth, validPassword, ROLES, PASSWORD_MIN, SESSION_IDLE_MS, SESSION_MAX_MS, LOCK_AFTER, LOCK_MS };

@@ -147,6 +147,8 @@
     screen.signIn.hidden = form !== 'signIn';
     screen.password.hidden = form !== 'password';
     screen.leave.hidden = !leave;
+    const ssoWrap = $('#site-sso-wrap');
+    if (ssoWrap && (form !== 'signIn' || TECH_ENDPOINT)) ssoWrap.hidden = true;
     for (const line of document.querySelectorAll('.fid-sign-in-error')) line.hidden = true;
     for (const input of document.querySelectorAll('#subsite-login input[type="password"]')) input.value = '';
     paintIcons($('#subsite-login'));
@@ -183,12 +185,91 @@
         }
         return show('Tech 运维中心登录', '独立运维入口（/tech）· 使用独立会话，不影响主站正常业务登录。', 'signIn');
       }
+      const initSsoErr = new URLSearchParams(location.search).get('sso_err') || '';
       window.WA_ROUTER?.saveRedirect();
       window.WA_ROUTER?.replace('/login', { silent: true });
-      return show('登录', '', 'signIn');
+      show('登录', '', 'signIn');
+      if (initSsoErr) {
+        const SSO_ERR_MSG = {
+          sso_disabled: '单点登录（SSO）当前未开启，请使用原生账号密码登录。',
+          account_disabled: '该账号暂未开启 Passkey / SSO 登录，请使用原生密码或联系运维在 /tech 启用。',
+          idp_unreachable: '暂时无法连接独立认证服务，请改用原生账号密码登录。',
+          invalid_state: '单点登录状态已过期，请重新点击登录。',
+          unknown_user: '未在 SCRM 中找到对应的有效账号或账号已停用。',
+          tech_not_allowed: 'Tech 运维账号不支持 SSO，请前往 /tech 使用运维密码登录。',
+          auth_cancelled: '已取消通行密钥认证，可重试或使用原生密码登录。',
+          verify_failed: '单点登录令牌校验失败，请重试或改用原生密码登录。',
+        };
+        fail(screen.signIn, SSO_ERR_MSG[initSsoErr] || '单点登录未完成，请改用原生密码登录。');
+      }
+      refreshSsoStatus({ forLogin: true });
+      return;
     }
     return enter(me.body.user, me.body.site);
   }
+
+  const ssoState = { configured: false, hasAnyEnabled: false, userEnabled: false };
+  async function openSsoEnroll() {
+    if (TECH_ENDPOINT || !ssoState.userEnabled) return;
+    const btns = document.querySelectorAll('#wa-passkey-btn, [data-master="openPasskey"]');
+    btns.forEach(b => { b.disabled = true; });
+    try {
+      const returnTo = location.pathname && location.pathname.startsWith('/') && !location.pathname.startsWith('/tech') ? location.pathname : '/';
+      const res = await request('/api/auth/sso/enroll', { method: 'POST', body: { returnTo } });
+      if (res.status === 200 && res.body?.url) {
+        location.assign(res.body.url);
+        return;
+      }
+      const msg = res.body?.message || (res.status === 403 ? '当前账号未开启通行密钥（请在 /tech 运维中心开启）。' : '无法打开独立认证服务，请稍后重试。');
+      const box = $('#toast');
+      if (box) { box.textContent = msg; box.classList.add('show'); setTimeout(() => box.classList.remove('show'), 3600); }
+    } finally {
+      btns.forEach(b => { b.disabled = false; });
+    }
+  }
+  function syncPasskeyButtons() {
+    const appBtn = $('#wa-passkey-btn');
+    if (appBtn) {
+      appBtn.hidden = TECH_ENDPOINT || !ssoState.userEnabled;
+      if (!appBtn.hidden) paintIcons(appBtn);
+    }
+    for (const mb of document.querySelectorAll('[data-master="openPasskey"]')) {
+      mb.hidden = TECH_ENDPOINT || !ssoState.userEnabled;
+    }
+  }
+  async function refreshSsoStatus({ forLogin = false } = {}) {
+    if (TECH_ENDPOINT) return;
+    try {
+      const res = await request('/api/auth/sso/status');
+      if (res.status !== 200 || !res.body) return;
+      ssoState.configured = Boolean(res.body.configured);
+      ssoState.hasAnyEnabled = Boolean(res.body.hasAnyEnabled);
+      ssoState.userEnabled = Boolean(res.body.userEnabled);
+      if (forLogin) {
+        const wrap = $('#site-sso-wrap');
+        if (wrap && !screen.signIn.hidden) {
+          wrap.hidden = !(ssoState.configured && ssoState.hasAnyEnabled);
+          if (!wrap.hidden) paintIcons(wrap);
+        }
+      } else {
+        syncPasskeyButtons();
+      }
+    } catch {}
+  }
+  window.WA_SSO = {
+    isUserEnabled: () => Boolean(!TECH_ENDPOINT && ssoState.userEnabled),
+    openEnroll: openSsoEnroll,
+    syncButtons: syncPasskeyButtons,
+  };
+  $('#site-sso-btn')?.addEventListener('click', () => {
+    if (TECH_ENDPOINT || !ssoState.configured || !ssoState.hasAnyEnabled) return;
+    const typed = (screen.signIn?.elements?.username?.value || '').trim().toLowerCase();
+    const qs = new URLSearchParams();
+    if (typed) qs.set('username', typed);
+    const suffix = qs.toString() ? '?' + qs.toString() : '';
+    location.assign('/api/auth/sso/start' + suffix);
+  });
+  $('#wa-passkey-btn')?.addEventListener('click', () => { openSsoEnroll(); });
 
   async function enter(user, site) {
     if (user.mustChangePassword) return show('请先修改临时密码', `${user.name}，你正在使用管理员发放的临时密码。设置自己的密码后才能进入工作台。`, 'password', { leave: true });
@@ -230,6 +311,7 @@
       }
       window.WA_ROUTER?.setScope('master');
       scheduleTextFonts();
+      refreshSsoStatus({ forLogin: false });
       return window.WA_MASTER(user);
     }
     if (landing) window.WA_ROUTER?.replace(landing, { silent: true });
@@ -957,6 +1039,7 @@
     $('.skip-link').hidden = false;
     $('.fid-sign-out').title = `已登录：${user.name}（${user.username}）`;
     window.WA_NOTIFY?.mount(document.querySelector('[data-wa-notify-host="app"]'));
+    refreshSsoStatus({ forLogin: false });
     window.WA_START();
     // A new sub-site, or one with a new member entry, is saved right away.
     save(data);
