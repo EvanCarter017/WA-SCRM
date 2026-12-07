@@ -1519,8 +1519,12 @@ function createCrmHubService(db, opts = {}) {
       let upgradeProposal = null;
       if (!isHistoricalBackfill && !olderThan14d) {
         const ordAmtNum = Number(order.amount || 0);
+        const wasRealPaid = Boolean(existing && isRealPaidOrderRow(existing));
+        const isNewlyPaid = !existing || !wasRealPaid;
+        const isNewAbandoned = !existing || existing.record_kind !== 'abandoned';
         if (
           recordKind === 'order' &&
+          isNewlyPaid &&
           (order.orderStatus === 'paid' || order.orderStatus === 'partially_refunded') &&
           (order.orderRelationType || 'normal') !== 'reship' &&
           Number.isFinite(ordAmtNum) &&
@@ -1535,7 +1539,7 @@ function createCrmHubService(db, opts = {}) {
             refKey: `oms:${order.id}:S`,
             occurredAt: order.paidAt || order.placedAt || incomingUpdatedAt,
           });
-        } else if (recordKind === 'abandoned' && !order.convertedOrderId) {
+        } else if (recordKind === 'abandoned' && isNewAbandoned && !order.convertedOrderId) {
           upgradeProposal = maybeProposeTierUpgrade({
             customerId: cid,
             proposedTier: 'A',
@@ -2869,6 +2873,10 @@ function createCrmHubService(db, opts = {}) {
   function canUserSeeNotification(user, row) {
     if (!user || user.role === 'tech') return false;
     if (user.role === 'admin' || user.role === 'supervisor') return true;
+    // Agents must have touchpoint/owner access to customer-scoped notifications (incl. broadcasts)
+    // so unrelated agents never receive unopenable 403 broadcasts or act on other agents' customers.
+    const cid = String(row.customer_id || '').trim();
+    if (cid && !canUserAccessCustomer(user, cid)) return false;
     const t = String(row.target_owner || '').trim().toLowerCase();
     if (Boolean(row.is_broadcast) || !t) return true;
     const uname = String(user.username || '').trim().toLowerCase();
@@ -2897,21 +2905,25 @@ function createCrmHubService(db, opts = {}) {
     const params = [];
     if (st !== 'all') params.push(st);
     if (!isSup) params.push(uname, usite || uname);
-    params.push(lim);
-    const rows = db.prepare(baseSql).all(...params);
+    params.push(isSup ? lim : Math.max(lim * 10, 1000));
+    const rawRows = db.prepare(baseSql).all(...params);
+    const rows = isSup ? rawRows : rawRows.filter((r) => canUserSeeNotification(user, r)).slice(0, lim);
 
-    const pendingSql = `
-      SELECT COUNT(*) AS cnt FROM crm_notifications n
-      WHERE n.status = 'pending'
-      ${isSup ? '' : `AND (n.is_broadcast = 1 OR n.target_owner = '' OR lower(n.target_owner) IN (?, ?))`}
-    `;
-    const pendingRow = isSup
-      ? db.prepare(pendingSql).get()
-      : db.prepare(pendingSql).get(uname, usite || uname);
+    let pendingCount = 0;
+    if (isSup) {
+      pendingCount = Number(db.prepare(`SELECT COUNT(*) AS cnt FROM crm_notifications WHERE status = 'pending'`).get()?.cnt || 0);
+    } else {
+      const pendingRows = db.prepare(`
+        SELECT id, customer_id, target_owner, is_broadcast FROM crm_notifications n
+        WHERE n.status = 'pending'
+          AND (n.is_broadcast = 1 OR n.target_owner = '' OR lower(n.target_owner) IN (?, ?))
+      `).all(uname, usite || uname);
+      pendingCount = pendingRows.filter((r) => canUserSeeNotification(user, r)).length;
+    }
 
     return {
       items: rows.map(formatNotificationRow),
-      pendingCount: Number(pendingRow?.cnt || 0),
+      pendingCount,
     };
   }
 

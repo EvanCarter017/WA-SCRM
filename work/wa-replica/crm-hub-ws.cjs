@@ -161,17 +161,19 @@ function createCrmWsHub({ authenticateRequest, canUserAccessCustomer }) {
     if (clients.size === 0) return 0;
     const targetOwner = String(target?.targetOwner || '').trim().toLowerCase();
     const isBroadcast = Boolean(target?.isBroadcast) || !targetOwner;
+    const customerId = String(target?.customerId || payload?.customerId || payload?.notification?.customerId || '').trim();
     const text = JSON.stringify({ ...payload, at: new Date().toISOString() });
     let sent = 0;
     for (const c of clients) {
       try {
         const u = c.user;
         if (!u || u.role === 'tech') continue;
+        const isSup = u.role === 'admin' || u.role === 'supervisor';
+        if (!isSup && customerId && !canUserAccessCustomer(u, customerId)) continue;
         const uname = String(u.username || '').trim().toLowerCase();
         const usite = String(u.site || '').trim().toLowerCase();
         const allowed =
-          u.role === 'admin' ||
-          u.role === 'supervisor' ||
+          isSup ||
           isBroadcast ||
           uname === targetOwner ||
           (usite && usite === targetOwner);

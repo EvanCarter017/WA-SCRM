@@ -725,3 +725,160 @@ test('5. Manual order backfill RBAC & date isolation, 360 store dedup, $0 order 
     fs.rmSync(cDir, { recursive: true, force: true });
   }
 });
+
+test('6. Broadcast notifications enforce touchpoint access & existing paid order re-pushes do not emit fake S suggestions', async () => {
+  const dir = mkTmpDir('crm-ntf-scope-');
+  const app = await bootApp(dir);
+  try {
+    await app.site.auth.createUser({ username: 'digua', role: 'agent', name: '地瓜', site: 'digua', password: 'UserPass123!', mustChange: false });
+    const bossCookie = await app.login('boss', 'UserPass123!');
+    const mangoCookie = await app.login('mango', 'UserPass123!');
+    const lijunCookie = await app.login('lijun', 'UserPass123!');
+    const diguaCookie = await app.login('digua', 'UserPass123!');
+
+    const stores = app.crm.service.listStores();
+    const s1 = stores[0], s2 = stores[1], s3 = stores[2];
+    app.crm.service.setUserBoundStoreIds('mango', [s1.storeId]);
+    app.crm.service.setUserBoundStoreIds('lijun', [s2.storeId]);
+    app.crm.service.setUserBoundStoreIds('digua', [s3.storeId]);
+
+    const paidAt = new Date(Date.now() - 2 * 24 * 3600 * 1000).toISOString();
+    const prevUpd = new Date(Date.now() - 3600 * 1000).toISOString();
+    const nowIso = new Date().toISOString();
+
+    // Seed cross-store customer (s1 mango + s2 lijun; digua has ZERO touchpoints) rated manually A with an ALREADY-PAID order
+    const cross = app.crm.service.resolveOrUpsertCustomer({
+      phone: '+17875550801',
+      name: 'Cross Paid Customer',
+      storeId: s1.storeId,
+      storeDomain: s1.storeDomain,
+      nowIso: paidAt,
+    });
+    app.crm.service.resolveOrUpsertCustomer({
+      phone: '+17875550801',
+      name: 'Cross Paid Customer',
+      storeId: s2.storeId,
+      storeDomain: s2.storeDomain,
+      nowIso: paidAt,
+    });
+    app.crm.db.prepare(`UPDATE crm_customers SET tier = 'A', customer_status = 'converted' WHERE id = ?`).run(cross.customerId);
+    app.crm.db.prepare(`
+      INSERT INTO scrm_orders_mirror(oms_order_id, customer_id, record_kind, store_id, store_domain, order_number, order_relation_type, order_status, fulfillment_status, amount, currency, placed_at, paid_at, updated_at, synced_at)
+      VALUES ('s1:wc_old_801', ?, 'order', ?, ?, 'US20261205801', 'normal', 'paid', 'label_created', '412.90', 'USD', ?, ?, ?, ?)
+    `).run(cross.customerId, s1.storeId, s1.storeDomain, paidAt, paidAt, prevUpd, prevUpd);
+
+    // 6A) HQ logistics refresh re-pushes the ALREADY-PAID order -> MUST NOT emit fake '新成交订单' notification!
+    const repushBody = JSON.stringify({
+      eventType: 'hq.order.upserted',
+      storeId: s1.storeId,
+      storeDomain: s1.storeDomain,
+      order: {
+        id: 's1:wc_old_801',
+        orderNumber: 'US20261205801',
+        orderStatus: 'paid',
+        fulfillmentStatus: 'label_created',
+        amount: '412.90',
+        currency: 'USD',
+        placedAt: paidAt,
+        paidAt,
+        updatedAt: nowIso,
+        customerIdentity: { phone: '+17875550801', name: 'Cross Paid Customer' },
+      },
+    });
+    const rr = await fetch(`${app.baseUrl}/api/hq-sync/events`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', ...signPostHeaders('hq-test-secret', repushBody, 'ev_repush_801') },
+      body: repushBody,
+    });
+    assert.equal(rr.status, 200);
+    const bossAfterRepush = await (await fetch(`${app.baseUrl}/api/crm/notifications?status=pending`, { headers: { Cookie: bossCookie } })).json();
+    assert.equal(bossAfterRepush.pendingCount, 0, 're-pushing an already-paid order must NOT create a new S suggestion');
+
+    // 6B) Transitioning an existing pending (unpaid) order -> paid DOES create a broadcast S suggestion,
+    // visible ONLY to mango, lijun & supervisor — NEVER to unrelated digua!
+    app.crm.db.prepare(`
+      INSERT INTO scrm_orders_mirror(oms_order_id, customer_id, record_kind, store_id, store_domain, order_number, order_relation_type, order_status, amount, currency, placed_at, updated_at, synced_at)
+      VALUES ('s1:wc_pend_802', ?, 'order', ?, ?, 'US20261208802', 'normal', 'pending', '199.00', 'USD', ?, ?, ?)
+    `).run(cross.customerId, s1.storeId, s1.storeDomain, prevUpd, prevUpd, prevUpd);
+    const newlyPaidBody = JSON.stringify({
+      eventType: 'hq.order.upserted',
+      storeId: s1.storeId,
+      storeDomain: s1.storeDomain,
+      order: {
+        id: 's1:wc_pend_802',
+        orderNumber: 'US20261208802',
+        orderStatus: 'paid',
+        amount: '199.00',
+        currency: 'USD',
+        placedAt: prevUpd,
+        paidAt: nowIso,
+        updatedAt: nowIso,
+        customerIdentity: { phone: '+17875550801', name: 'Cross Paid Customer' },
+      },
+    });
+    const np = await fetch(`${app.baseUrl}/api/hq-sync/events`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', ...signPostHeaders('hq-test-secret', newlyPaidBody, 'ev_paid_802') },
+      body: newlyPaidBody,
+    });
+    assert.equal(np.status, 200);
+
+    const bList = await (await fetch(`${app.baseUrl}/api/crm/notifications?status=pending`, { headers: { Cookie: bossCookie } })).json();
+    const mList = await (await fetch(`${app.baseUrl}/api/crm/notifications?status=pending`, { headers: { Cookie: mangoCookie } })).json();
+    const lList = await (await fetch(`${app.baseUrl}/api/crm/notifications?status=pending`, { headers: { Cookie: lijunCookie } })).json();
+    const dList = await (await fetch(`${app.baseUrl}/api/crm/notifications?status=pending`, { headers: { Cookie: diguaCookie } })).json();
+    assert.equal(bList.pendingCount, 1);
+    assert.equal(mList.pendingCount, 1);
+    assert.equal(lList.pendingCount, 1);
+    assert.equal(dList.pendingCount, 0, 'unrelated agent without touchpoint access must NOT see broadcast pendingCount');
+    assert.equal(dList.items.length, 0, 'unrelated agent without touchpoint access must NOT receive broadcast item');
+
+    const ntfId = bList.items[0].id;
+    const dAct = await fetch(`${app.baseUrl}/api/crm/notifications/${encodeURIComponent(ntfId)}/action`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: diguaCookie },
+      body: JSON.stringify({ action: 'approve' }),
+    });
+    assert.equal(dAct.status, 403, 'unrelated agent must get 403 acting on cross-store broadcast notification');
+    const dAll = await (await fetch(`${app.baseUrl}/api/crm/notifications?status=all`, { headers: { Cookie: diguaCookie } })).json();
+    assert.equal(dAll.items.length, 0, 'unrelated agent must NOT see broadcast even in status=all');
+
+    // 6C) Existing abandoned checkout re-push MUST NOT create duplicate A suggestion
+    const abCust = app.crm.service.resolveOrUpsertCustomer({
+      phone: '+17875550803',
+      name: 'Old Aband Customer',
+      storeId: s3.storeId,
+      storeDomain: s3.storeDomain,
+      nowIso: paidAt,
+    });
+    app.crm.db.prepare(`
+      INSERT INTO scrm_orders_mirror(oms_order_id, customer_id, record_kind, store_id, store_domain, order_number, order_status, amount, placed_at, updated_at, synced_at)
+      VALUES ('s3:ab_old_803', ?, 'abandoned', ?, ?, 'AB-803', 'abandoned', '88.00', ?, ?, ?)
+    `).run(abCust.customerId, s3.storeId, s3.storeDomain, paidAt, prevUpd, prevUpd);
+    const abRepush = JSON.stringify({
+      eventType: 'checkout.abandoned',
+      storeId: s3.storeId,
+      storeDomain: s3.storeDomain,
+      order: {
+        id: 's3:ab_old_803',
+        recordKind: 'abandoned',
+        orderNumber: 'AB-803',
+        orderStatus: 'abandoned',
+        amount: '88.00',
+        placedAt: paidAt,
+        updatedAt: nowIso,
+        customerIdentity: { phone: '+17875550803', name: 'Old Aband Customer' },
+      },
+    });
+    await fetch(`${app.baseUrl}/api/hq-sync/events`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', ...signPostHeaders('hq-test-secret', abRepush, 'ev_ab_repush_803') },
+      body: abRepush,
+    });
+    const dAfterAb = await (await fetch(`${app.baseUrl}/api/crm/notifications?status=pending`, { headers: { Cookie: diguaCookie } })).json();
+    assert.equal(dAfterAb.pendingCount, 0, 're-pushing an existing abandoned checkout must NOT emit fake A suggestion');
+  } finally {
+    await app.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
