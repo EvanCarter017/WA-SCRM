@@ -263,8 +263,11 @@ function syncSiteCustomers({ dir, siteId, customers, actorName = '' }) {
           const nextWa = c.waChat ? 'registered' : existing.wa_status;
           const v1Tier = ['S', 'A', 'B', 'C', 'D'].includes(String(c.tier || '').toUpperCase()) ? String(c.tier).toUpperCase() : '';
           const v1Status = ['converted', 'abandoned', 'organic'].includes(String(c.customerStatus || '').toLowerCase()) ? String(c.customerStatus).toLowerCase() : '';
+          const nextTier = ['S', 'A', 'B', 'C', 'D'].includes(String(existing.tier || '').toUpperCase())
+            ? String(existing.tier).toUpperCase()
+            : (v1Tier || 'D');
           db.prepare(`UPDATE crm_customers SET notes = ?, tags_json = ?, wa_status = ?, tier = ?, customer_status = ? WHERE id = ?`)
-            .run(nextNotes, JSON.stringify(mergedTags), nextWa, existing.tier || v1Tier, existing.customer_status || v1Status, up.customerId);
+            .run(nextNotes, JSON.stringify(mergedTags), nextWa, nextTier, existing.customer_status || v1Status, up.customerId);
         }
       }
       db.exec('COMMIT');

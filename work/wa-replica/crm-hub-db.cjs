@@ -48,8 +48,12 @@ function openCrmDb(dbPath) {
       wa_status TEXT NOT NULL DEFAULT 'unknown' CHECK (wa_status IN ('registered', 'unregistered', 'unknown')),
       tags_json TEXT NOT NULL DEFAULT '[]',
       notes TEXT NOT NULL DEFAULT '',
-      tier TEXT NOT NULL DEFAULT '',
+      tier TEXT NOT NULL DEFAULT 'D',
       customer_status TEXT NOT NULL DEFAULT '',
+      assigned_owner TEXT NOT NULL DEFAULT '',
+      assigned_owner_name TEXT NOT NULL DEFAULT '',
+      assigned_by TEXT NOT NULL DEFAULT '',
+      assigned_at TEXT,
       legacy_site TEXT,
       legacy_customer_id TEXT,
       last_contact_by TEXT,
@@ -178,6 +182,7 @@ function openCrmDb(dbPath) {
       related_child_orders_json TEXT NOT NULL DEFAULT '[]',
       shipping_address_json TEXT,
       note TEXT NOT NULL DEFAULT '',
+      order_tier_snapshot TEXT NOT NULL DEFAULT '',
       is_historical_backfill INTEGER NOT NULL DEFAULT 0,
       change_seq INTEGER NOT NULL DEFAULT 0,
       updated_at TEXT NOT NULL,
@@ -255,12 +260,55 @@ function openCrmDb(dbPath) {
       value TEXT NOT NULL,
       updated_at TEXT NOT NULL
     );
+
+    CREATE TABLE IF NOT EXISTS crm_tier_events (
+      id TEXT PRIMARY KEY,
+      customer_id TEXT NOT NULL REFERENCES crm_customers(id) ON DELETE CASCADE,
+      from_tier TEXT NOT NULL DEFAULT '',
+      to_tier TEXT NOT NULL,
+      is_upgrade INTEGER NOT NULL DEFAULT 0,
+      source TEXT NOT NULL DEFAULT 'manual',
+      reason TEXT NOT NULL DEFAULT '',
+      actor TEXT NOT NULL DEFAULT '',
+      occurred_at TEXT NOT NULL,
+      created_at TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_crm_tier_events_occurred ON crm_tier_events(occurred_at);
+    CREATE INDEX IF NOT EXISTS idx_crm_tier_events_customer ON crm_tier_events(customer_id, occurred_at);
+
+    CREATE TABLE IF NOT EXISTS crm_notifications (
+      id TEXT PRIMARY KEY,
+      kind TEXT NOT NULL,
+      customer_id TEXT REFERENCES crm_customers(id) ON DELETE CASCADE,
+      store_id TEXT NOT NULL DEFAULT '',
+      target_owner TEXT NOT NULL DEFAULT '',
+      is_broadcast INTEGER NOT NULL DEFAULT 0,
+      status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'approved', 'dismissed', 'read')),
+      title TEXT NOT NULL DEFAULT '',
+      detail TEXT NOT NULL DEFAULT '',
+      payload_json TEXT NOT NULL DEFAULT '{}',
+      ref_key TEXT NOT NULL DEFAULT '',
+      resolved_by TEXT NOT NULL DEFAULT '',
+      resolved_at TEXT,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_crm_notifications_inbox ON crm_notifications(status, target_owner, created_at);
+    CREATE INDEX IF NOT EXISTS idx_crm_notifications_customer ON crm_notifications(customer_id, kind, status);
+    CREATE INDEX IF NOT EXISTS idx_crm_notifications_ref ON crm_notifications(ref_key);
   `);
 
   // Idempotent column migrations for existing crm.db files
   const custCols = new Set(db.prepare(`PRAGMA table_info(crm_customers)`).all().map((c) => c.name));
-  if (!custCols.has('tier')) db.exec(`ALTER TABLE crm_customers ADD COLUMN tier TEXT NOT NULL DEFAULT '';`);
+  if (!custCols.has('tier')) db.exec(`ALTER TABLE crm_customers ADD COLUMN tier TEXT NOT NULL DEFAULT 'D';`);
   if (!custCols.has('customer_status')) db.exec(`ALTER TABLE crm_customers ADD COLUMN customer_status TEXT NOT NULL DEFAULT '';`);
+  if (!custCols.has('assigned_owner')) db.exec(`ALTER TABLE crm_customers ADD COLUMN assigned_owner TEXT NOT NULL DEFAULT '';`);
+  if (!custCols.has('assigned_owner_name')) db.exec(`ALTER TABLE crm_customers ADD COLUMN assigned_owner_name TEXT NOT NULL DEFAULT '';`);
+  if (!custCols.has('assigned_by')) db.exec(`ALTER TABLE crm_customers ADD COLUMN assigned_by TEXT NOT NULL DEFAULT '';`);
+  if (!custCols.has('assigned_at')) db.exec(`ALTER TABLE crm_customers ADD COLUMN assigned_at TEXT;`);
+
+  const ordCols = new Set(db.prepare(`PRAGMA table_info(scrm_orders_mirror)`).all().map((c) => c.name));
+  if (!ordCols.has('order_tier_snapshot')) db.exec(`ALTER TABLE scrm_orders_mirror ADD COLUMN order_tier_snapshot TEXT NOT NULL DEFAULT '';`);
 
   seedPresetStores(db);
   return db;

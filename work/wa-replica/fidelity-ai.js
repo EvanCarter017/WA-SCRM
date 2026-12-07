@@ -105,6 +105,8 @@
     // Personas (plan 092): [{ id, name, text }]; while there are any, the default is one of them.
     if (!Array.isArray(settings.personas)) settings.personas = [];
     if (!settings.personas.some(persona => persona.id === settings.defaultPersona)) settings.defaultPersona = settings.personas[0]?.id || '';
+    if (typeof settings.defaultSharedPersona !== 'string') settings.defaultSharedPersona = '';
+    if (!settings.accountDefaultPersonas || typeof settings.accountDefaultPersonas !== 'object' || Array.isArray(settings.accountDefaultPersonas)) settings.accountDefaultPersonas = {};
     return settings;
   }
 
@@ -712,20 +714,99 @@
     return { list, defaultId: list.some(p => p.id === def) ? def : (list[0]?.id || '') };
   }
   // Universal team personas apply to every sub-site by default; adding sub-site personas overrides them.
+  // Each employee sub-site can also save its own defaultSharedPersona and per-WA-account accountDefaultPersonas
+  // in site-*.db without being overwritten by global supervisor/Tech sync.
   function aiEffectivePersonas(settings = aiSettings()) {
     const shared = aiSharedPersonas();
     if (settings.personas.length > 0) {
-      return { source: 'personal', list: settings.personas, defaultId: settings.defaultPersona, sharedCount: shared.list.length };
+      return { source: 'personal', list: settings.personas, defaultId: settings.defaultPersona, sharedCount: shared.list.length, globalDefaultId: shared.defaultId };
     }
     if (shared.list.length > 0) {
-      return { source: 'shared', list: shared.list, defaultId: shared.defaultId, sharedCount: shared.list.length };
+      const localDef = settings.defaultSharedPersona && shared.list.some(p => p.id === settings.defaultSharedPersona)
+        ? settings.defaultSharedPersona
+        : '';
+      return { source: 'shared', list: shared.list, defaultId: localDef || shared.defaultId, localDefaultId: localDef, sharedCount: shared.list.length, globalDefaultId: shared.defaultId };
     }
-    return { source: 'none', list: [], defaultId: '', sharedCount: 0 };
+    return { source: 'none', list: [], defaultId: '', sharedCount: 0, globalDefaultId: '' };
+  }
+  function aiAccountDefaultPersonaId(accountId, settings = aiSettings()) {
+    const id = String(accountId || '').trim();
+    if (!id) return '';
+    const map = settings.accountDefaultPersonas;
+    const raw = map && typeof map[id] === 'string' ? map[id].trim() : '';
+    if (!raw) return '';
+    if (raw === 'none') return 'none';
+    const effective = aiEffectivePersonas(settings);
+    return effective.list.some(p => p.id === raw) ? raw : '';
+  }
+  function aiSetAccountDefaultPersona(accountId, personaId) {
+    const id = String(accountId || '').trim();
+    if (!id) return '';
+    const settings = aiSettings();
+    const clean = String(personaId || '').trim();
+    if (!clean) {
+      delete settings.accountDefaultPersonas[id];
+    } else if (clean === 'none' || aiEffectivePersonas(settings).list.some(p => p.id === clean)) {
+      settings.accountDefaultPersonas[id] = clean;
+    } else {
+      return '';
+    }
+    persist();
+    return settings.accountDefaultPersonas[id] || '';
+  }
+  function aiSetSubsiteDefaultPersona(personaId) {
+    const settings = aiSettings();
+    const effective = aiEffectivePersonas(settings);
+    const clean = String(personaId || '').trim();
+    if (effective.source === 'personal') {
+      if (effective.list.some(p => p.id === clean)) settings.defaultPersona = clean;
+    } else if (effective.source === 'shared') {
+      settings.defaultSharedPersona = (clean && effective.list.some(p => p.id === clean)) ? clean : '';
+    }
+    persist();
+    return aiEffectivePersonas(settings).defaultId;
+  }
+  function aiAccountPersonaSelectHtml(accountId, compact = false) {
+    const settings = aiSettings();
+    const effective = aiEffectivePersonas(settings);
+    if (!effective.list.length) return '<span class="fid-small-note">未配置人设</span>';
+    const cur = aiAccountDefaultPersonaId(accountId, settings);
+    const defPersona = effective.list.find(p => p.id === effective.defaultId);
+    const defLabel = defPersona ? `跟随默认（${defPersona.name}）` : '跟随默认';
+    const opts = option('', defLabel, cur)
+      + effective.list.map(p => option(p.id, p.name, cur)).join('')
+      + option('none', '不使用人设', cur);
+    return `<select class="fid-select ai-acc-persona-sel${compact ? ' is-compact' : ''}" data-ai-acc-persona="${esc(accountId)}" aria-label="该号码默认 AI 人设">${opts}</select>`;
+  }
+  function aiSubsitePersonaSelectHtml() {
+    const settings = aiSettings();
+    const effective = aiEffectivePersonas(settings);
+    if (!effective.list.length) return '';
+    const globalDef = effective.list.find(p => p.id === effective.globalDefaultId);
+    if (effective.source === 'shared') {
+      const cur = effective.localDefaultId || '';
+      const opts = option('', `跟随团队默认（${globalDef?.name || '未设'}）`, cur)
+        + effective.list.map(p => option(p.id, p.name, cur)).join('');
+      return `<label class="ai-sub-default-wrap"><span>兜底默认人设</span><select class="fid-select ai-acc-persona-sel" data-ai-subsite-persona aria-label="本子站兜底默认 AI 人设">${opts}</select></label>`;
+    }
+    const opts = effective.list.map(p => option(p.id, p.name, effective.defaultId)).join('');
+    return `<label class="ai-sub-default-wrap"><span>兜底默认人设</span><select class="fid-select ai-acc-persona-sel" data-ai-subsite-persona aria-label="本子站兜底默认 AI 人设">${opts}</select></label>`;
   }
   function aiChatPersona(c) {
-    const effective = aiEffectivePersonas();
+    const settings = aiSettings();
+    const effective = aiEffectivePersonas(settings);
     if (c.aiPersona === 'none') return null;
-    return effective.list.find(persona => persona.id === c.aiPersona) || effective.list.find(persona => persona.id === effective.defaultId) || null;
+    if (c.aiPersona) {
+      const exact = effective.list.find(persona => persona.id === c.aiPersona);
+      if (exact) return exact;
+    }
+    const accDef = aiAccountDefaultPersonaId(c.account, settings);
+    if (accDef === 'none') return null;
+    if (accDef) {
+      const accHit = effective.list.find(persona => persona.id === accDef);
+      if (accHit) return accHit;
+    }
+    return effective.list.find(persona => persona.id === effective.defaultId) || null;
   }
   function aiRewriteContext(c) {
     const pad = n => String(n).padStart(2, '0');
@@ -1061,11 +1142,20 @@
       : rawDraft
         ? `已将输入框内容自动带入上方「给 AI 的指令」（取消弹窗不会清空输入框）；选好人设点「生成候选回复」后，将结合最近 20 条带时间聊天记录与 360° 客户档案生成局势分析及 3 条${aiCustomerLanguage(c)}候选回复。`
         : `选好人设并点选或填写指令，AI 将结合最近 20 条带时间聊天记录与 360° 客户档案生成局势分析及 3 条${aiCustomerLanguage(c)}候选回复（附中文译文）。`;
+    const accDefId = aiAccountDefaultPersonaId(c.account);
+    const accDefName = accDefId === 'none' ? '不使用人设' : (effective.list.find(p => p.id === accDefId)?.name || '');
+    const subDefName = effective.list.find(p => p.id === effective.defaultId)?.name || '';
     const personaHelp = effective.list.length
-      ? `${effective.source === 'shared' ? '当前使用全站通用人设（由技术运维与主管统一维护）；' : '当前使用本子站覆盖人设；'}按所选人设的身份和口吻来写，这个会话会记住你的选择。`
+      ? `${accDefId ? `当前号码默认：「${esc(accDefName)}」` : `当前跟随兜底默认：「${esc(subDefName || '未设')}」`} · 仅保存在你的子站，不会被全局同步覆盖；可在「号码管理」分号配置。`
       : '还没有全站人设，请联系技术运维在 Tech 运维中心统一配置。';
+    const personaRowBtns = effective.list.length
+      ? `<div class="ai-persona-def-bar">
+          ${c.account ? `<button type="button" class="fid-btn slim" data-ai-set-acc-default="${esc(c.account)}" title="将当前下拉框选中的人设设为该 WhatsApp 号码的默认人设">设为本号默认</button>` : ''}
+          <button type="button" class="fid-btn slim" data-ai-set-sub-default title="将当前下拉框选中的人设设为本子站所有未单独配置号码的兜底默认">设为全站默认</button>
+        </div>`
+      : '';
     fidForm('AI 指令助手', 'ai-rewrite', `<input type="hidden" name="customer" value="${esc(c.id)}">
-      ${fidFormRow('人设', `<select class="fid-select" id="ai-rewrite-persona" name="persona" style="width:100%">${personas}${option('none', '不使用人设', chosen)}</select><span class="fid-field-help">${personaHelp}</span>`, 'ai-rewrite-persona')}
+      ${fidFormRow('人设', `<div class="ai-persona-pick-row"><select class="fid-select" id="ai-rewrite-persona" name="persona" style="flex:1;min-width:0">${personas}${option('none', '不使用人设', chosen)}</select>${personaRowBtns}</div><span class="fid-field-help" id="ai-rewrite-persona-help">${personaHelp}</span>`, 'ai-rewrite-persona')}
       ${fidFormRow('对外英文名', `<input class="fid-input" style="width:100%" id="ai-rewrite-rep-name" name="repName" maxlength="${AI_REP_NAME_MAX}" value="${esc(curRepName)}" placeholder="例如：Irene（留空则沿用人设默认英文名）"><span class="fid-field-help">${repHelp}</span>`, 'ai-rewrite-rep-name')}
       ${fidFormRow('给 AI 的指令', `<div class="ai-rewrite-chips" role="group" aria-label="快捷业务指令">${chips}</div><textarea class="fid-input ai-rewrite-instruction-ta" id="ai-rewrite-instruction" name="instruction" rows="4" maxlength="${AI_INSTRUCTION_MAX}" placeholder="点选上方常用指令，或直接输入（支持 Enter 换行，Ctrl+Enter 直接生成）：例如&#10;我要跟进这个客户&#10;顺便提醒他满 380 刀免邮">${esc(initCmd)}</textarea>`, 'ai-rewrite-instruction', true)}
       <p class="fid-field-help">${esc(intro)}</p>`, '生成候选回复');
@@ -1199,7 +1289,7 @@
     const busy = batch.sending || batch.editPending;
     const effective = aiEffectivePersonas();
     const personaSelectHTML = effective.list.length
-      ? `<select class="ai-ghost-persona" data-ai-ghost-persona aria-label="切换当前会话人设" title="切换人设并立即按当前指令重新生成" ${busy ? 'disabled' : ''}>${effective.list.map(persona => option(persona.id, persona.name, batch.personaId || 'none')).join('')}${option('none', '不使用人设', batch.personaId || 'none')}</select>`
+      ? `<select class="ai-ghost-persona" data-ai-ghost-persona aria-label="切换当前会话人设" title="切换人设并立即按当前指令重新生成" ${busy ? 'disabled' : ''}>${effective.list.map(persona => option(persona.id, persona.name, batch.personaId || 'none')).join('')}${option('none', '不使用人设', batch.personaId || 'none')}</select>${c.account ? `<button type="button" class="ai-ghost-link" data-ai-ghost-act="set-acc-default" title="将当前人设设为该 WhatsApp 号码默认人设" ${busy ? 'disabled' : ''}>设本号默认</button>` : ''}`
       : '';
     const staleBanner = batch.hasNewInbound
       ? `<div class="ai-ghost-stale" role="status">${icon('AlertCircle')}<span>客户刚发来新消息，可点「换一批」或直接发送当前方案</span></div>`
@@ -1443,7 +1533,7 @@
       return effective.list.map(persona => `<tr>
         <td><strong>${esc(persona.name)}</strong> <span class="fid-shared-badge">全站通用</span></td>
         <td><span class="fid-ai-persona-text">${esc(persona.text.replace(/\s+/g, ' ').slice(0, 120))}</span></td>
-        <td>${persona.id === effective.defaultId ? '<span class="lc-pill ok">默认</span>' : '<span class="fid-small-note">—</span>'}</td>
+        <td>${persona.id === effective.defaultId ? `<span class="lc-pill ok">${effective.localDefaultId === persona.id ? '本子站默认' : '团队默认'}</span>` : fidButton('设为默认', 'aiPersonaDefaultShared', '', 'slim', fidActionID(persona.id))}</td>
         <td>${fidButton('复制为覆盖', 'aiPersonaCopyShared', 'Copy', 'slim', fidActionID(persona.id))}</td>
       </tr>`).join('');
     }
@@ -1513,6 +1603,13 @@
       persist();
       render();
       toast(`「${persona.name}」已设为默认人设。`);
+    },
+    aiPersonaDefaultShared: id => {
+      const persona = aiSharedPersonas().list.find(item => item.id === id);
+      if (!persona) return;
+      aiSetSubsiteDefaultPersona(persona.id);
+      render();
+      toast(`「${persona.name}」已设为本子站默认人设（不受全局同步覆盖）。`);
     },
     aiPersonaDelete: id => {
       const persona = aiSettings().personas.find(item => item.id === id);
@@ -1941,7 +2038,34 @@
         else if (act === 'edit-done') aiGhostEditDone(c);
         else if (act === 'ai-edit') aiGhostAiEdit(c);
         else if (act === 'send') aiGhostSend(c);
+        else if (act === 'set-acc-default' && c.account) {
+          const curPid = aiCandidates.get(c.id)?.personaId || 'none';
+          aiSetAccountDefaultPersona(c.account, curPid);
+          const pName = curPid === 'none' ? '不使用人设' : (aiEffectivePersonas().list.find(x => x.id === curPid)?.name || curPid);
+          toast(`已将「${pName}」设为本号码默认人设。`);
+        }
       }
+      return;
+    }
+    const setAccDefBtn = event.target.closest?.('[data-ai-set-acc-default]');
+    if (setAccDefBtn) {
+      const accId = setAccDefBtn.dataset.aiSetAccDefault;
+      const sel = $('#ai-rewrite-persona');
+      const val = sel?.value || 'none';
+      aiSetAccountDefaultPersona(accId, val);
+      const pName = val === 'none' ? '不使用人设' : (aiEffectivePersonas().list.find(x => x.id === val)?.name || val);
+      const help = $('#ai-rewrite-persona-help');
+      if (help) help.textContent = `当前号码默认：「${pName}」 · 已独立保存，不会被全局同步覆盖；可在「号码管理」分号配置。`;
+      toast(`已将「${pName}」设为该 WhatsApp 号码的默认人设。`);
+      return;
+    }
+    if (event.target.closest?.('[data-ai-set-sub-default]')) {
+      const sel = $('#ai-rewrite-persona');
+      const val = sel?.value || '';
+      if (!val || val === 'none') return toast('请先选择一个具体人设作为全站兜底默认。');
+      aiSetSubsiteDefaultPersona(val);
+      const pName = aiEffectivePersonas().list.find(x => x.id === val)?.name || val;
+      toast(`已将「${pName}」设为本子站兜底默认人设。`);
       return;
     }
     const ghostOpt = event.target.closest?.('.ai-ghost-card[data-ai-ghost-opt]');
@@ -1973,6 +2097,26 @@
   });
 
   document.addEventListener('change', event => {
+    const accPersonaSel = event.target.closest?.('[data-ai-acc-persona]');
+    if (accPersonaSel) {
+      const accId = accPersonaSel.dataset.aiAccPersona;
+      const val = accPersonaSel.value;
+      aiSetAccountDefaultPersona(accId, val);
+      const eff = aiEffectivePersonas();
+      const label = !val ? '跟随兜底默认' : val === 'none' ? '不使用人设' : (eff.list.find(x => x.id === val)?.name || val);
+      toast(`已保存该号码默认 AI 人设：${label}`);
+      return;
+    }
+    const subPersonaSel = event.target.closest?.('[data-ai-subsite-persona]');
+    if (subPersonaSel) {
+      const val = subPersonaSel.value;
+      aiSetSubsiteDefaultPersona(val);
+      const eff = aiEffectivePersonas();
+      const defName = eff.list.find(x => x.id === eff.defaultId)?.name || '默认';
+      toast(val ? `已将「${defName}」设为本子站兜底默认人设。` : `已恢复跟随团队默认人设（${defName}）。`);
+      render();
+      return;
+    }
     const ghostPersona = event.target.closest?.('[data-ai-ghost-persona]');
     if (!ghostPersona) return;
     const wrap = ghostPersona.closest('[data-ai-ghost]');

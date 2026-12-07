@@ -29,22 +29,26 @@
   const LC_TIER_TONES = { S: 'purple', A: 'blue', B: 'jade', C: 'gold', D: 'slate' };
   // Customer status (set by hand; one value). '' means not marked yet.
   const LC_CUSTOMER_STATUSES = [['converted', '已成交', 'ok'], ['abandoned', '弃单', 'warn'], ['organic', '自然线索', 'info']];
-  const lcTier = c => LC_TIERS.includes(c?.tier) ? c.tier : '';
+  const lcTier = c => {
+    const raw = String(c?.tier || '').trim().toUpperCase();
+    return LC_TIERS.includes(raw) ? raw : 'D';
+  };
   const lcCustomerStatus = c => LC_CUSTOMER_STATUSES.some(([id]) => id === c?.customerStatus) ? c.customerStatus : '';
   const lcCustomerStatusLabel = c => LC_CUSTOMER_STATUSES.find(([id]) => id === lcCustomerStatus(c))?.[1] || '未标记';
   const pwaRankHtml = (t, sz = 'xs') => {
-    const k = String(t || '').trim().toUpperCase();
+    const k = String(t || '').trim().toUpperCase() || 'D';
     if (!LC_TIERS.includes(k)) return '';
     if (typeof window.WA_RANK_BADGE === 'function') return window.WA_RANK_BADGE(k, sz);
     return `<span class="pwa-rank is-${k} is-${sz} is-fallback" aria-label="客户等级 ${k} 级">${k}</span>`;
   };
-  const lcTierBadge = c => lcTier(c)
-    ? `<span class="lc-stage-badge lc-tier is-pwa-wrap ${LC_TIER_TONES[lcTier(c)]}" title="客户等级：${lcTier(c)} 级">${pwaRankHtml(lcTier(c), 'xs')}</span>`
-    : '<span class="lc-pill neutral">未评级</span>';
+  const lcTierBadge = c => {
+    const t = lcTier(c);
+    return `<span class="lc-stage-badge lc-tier is-pwa-wrap ${LC_TIER_TONES[t]}" title="客户等级：${t} 级">${pwaRankHtml(t, 'xs')}</span>`;
+  };
   const lcCustomerStatusPill = c => `<span class="lc-pill ${LC_CUSTOMER_STATUSES.find(([id]) => id === lcCustomerStatus(c))?.[2] || 'neutral'}">${esc(lcCustomerStatusLabel(c))}</span>`;
   // Two drop-downs that save as soon as they change (see the change listener at the end of this file).
   function lcGradeControls(c) {
-    return `<label class="lc-inline-select"><span>等级</span><select class="fid-select" data-lc-tier="${esc(c.id)}" aria-label="客户等级">${option('', '未评级', lcTier(c))}${LC_TIERS.map(t => option(t, t + ' 级', lcTier(c))).join('')}</select></label>
+    return `<label class="lc-inline-select"><span>等级</span><select class="fid-select" data-lc-tier="${esc(c.id)}" aria-label="客户等级">${LC_TIERS.map(t => option(t, t + ' 级', lcTier(c))).join('')}</select></label>
       <label class="lc-inline-select"><span>客户状态</span><select class="fid-select" data-lc-status="${esc(c.id)}" aria-label="客户状态">${option('', '未标记', lcCustomerStatus(c))}${LC_CUSTOMER_STATUSES.map(([id, label]) => option(id, label, lcCustomerStatus(c))).join('')}</select></label>`;
   }
 
@@ -832,7 +836,7 @@
   });
   filteredCustomers = function() {
     return lcCustomerPool().filter(c =>
-      (lcState.customerTier === 'all' || (lcTier(c) || 'none') === lcState.customerTier) &&
+      (lcState.customerTier === 'all' || lcTier(c) === (lcState.customerTier === 'none' ? 'D' : lcState.customerTier)) &&
       (lcState.customerStatus === 'all' || (lcCustomerStatus(c) || 'none') === lcState.customerStatus));
   };
 
@@ -897,10 +901,10 @@
     </form>`;
     const chip = (action, current, id, label, count) =>
       `<button type="button" class="lc-radar-chip" data-action="${action}" ${fidActionID(id)} aria-pressed="${current === id}">${esc(label)}<b>${count}</b></button>`;
-    const tierCount = id => pool.filter(c => (lcTier(c) || 'none') === id).length;
+    const tierCount = id => pool.filter(c => lcTier(c) === id).length;
     const statusCount = id => pool.filter(c => (lcCustomerStatus(c) || 'none') === id).length;
     const facets = `<div class="lc-customer-facets">
-      <div class="lc-radar-chips" role="group" aria-label="按客户等级筛选"><span class="lc-facet-label">客户等级</span>${chip('lcCustomerTier', lcState.customerTier, 'all', '全部', pool.length)}${LC_TIERS.map(t => chip('lcCustomerTier', lcState.customerTier, t, t + ' 级', tierCount(t))).join('')}${chip('lcCustomerTier', lcState.customerTier, 'none', '未评级', tierCount('none'))}</div>
+      <div class="lc-radar-chips" role="group" aria-label="按客户等级筛选"><span class="lc-facet-label">客户等级</span>${chip('lcCustomerTier', lcState.customerTier, 'all', '全部', pool.length)}${LC_TIERS.map(t => chip('lcCustomerTier', lcState.customerTier, t, t + ' 级', tierCount(t))).join('')}</div>
       <div class="lc-radar-chips" role="group" aria-label="按客户状态筛选"><span class="lc-facet-label">客户状态</span>${chip('lcCustomerStatusFilter', lcState.customerStatus, 'all', '全部', pool.length)}${LC_CUSTOMER_STATUSES.map(([id, label]) => chip('lcCustomerStatusFilter', lcState.customerStatus, id, label, statusCount(id))).join('')}${chip('lcCustomerStatusFilter', lcState.customerStatus, 'none', '未标记', statusCount('none'))}</div>
     </div>`;
     const toolbar = `<div class="fid-actions fid-list-toolbar">${fidButton('批量打标签', 'batchTags', 'Tag', 'gradient', selected ? '' : 'disabled')}${fidButton('清空标签', 'fidClearCustomerTags', 'Eraser', '', selected ? '' : 'disabled')}${fidButton('跟进闭环', '', 'ClipboardList', 'green', 'data-nav="followups"')}${fidButton('导出列表', 'fidExportCustomers', 'FileDown')}${fidButton('新增客户', 'addCustomer', 'Plus', 'slim')}<span class="fid-small-note">等级与客户状态在聊天界面或客户档案中调整</span></div>`;
@@ -992,7 +996,7 @@
   fidActions.fidExportCustomers = function() {
     const safe = v => '"' + (/^[=+\-@\t\r]/.test(String(v ?? '')) ? "'" : '') + String(v ?? '').replaceAll('"', '""') + '"';
     const rows = [['主账号', '联系人', '手机号', '客户等级', '客户状态', '跟进状态', '最近互动', '客户类型', '国家', '标签'],
-      ...filteredCustomers().map(c => [account(c.account)?.name, c.name, c.phone, lcTier(c) || '未评级', lcCustomerStatusLabel(c), lcHealth(c).primary?.label || '', openwaLastLabel(c), c.clientType, country(c), c.tags.map(tag).filter(t => t && myTags().includes(t)).map(t => t.name).join('、')])];
+      ...filteredCustomers().map(c => [account(c.account)?.name, c.name, c.phone, lcTier(c), lcCustomerStatusLabel(c), lcHealth(c).primary?.label || '', openwaLastLabel(c), c.clientType, country(c), c.tags.map(tag).filter(t => t && myTags().includes(t)).map(t => t.name).join('、')])];
     const url = URL.createObjectURL(new Blob(['\uFEFF' + rows.map(r => r.map(safe).join(',')).join('\r\n')], { type: 'text/csv;charset=utf-8' }));
     const a = document.createElement('a');
     a.href = url;
@@ -2318,7 +2322,14 @@
       if (window.WA_ROUTER) window.WA_ROUTER.push(window.WA_ROUTER.build('agent.followups', { tab: id }), { silent: true });
       render();
     },
-    fidTasks: () => { lcState.followTab = 'todo'; ui.taskFilter = 'pending'; ui.pages.followups = 0; navigate('followups'); },
+    fidTasks: () => {
+      const bell = document.querySelector('#app-shell .fid-notify');
+      if (bell && typeof window.WA_CRM_V2?.toggleBellPopover === 'function') {
+        window.WA_CRM_V2.toggleBellPopover(bell);
+        return;
+      }
+      lcState.followTab = 'todo'; ui.taskFilter = 'pending'; ui.pages.followups = 0; navigate('followups');
+    },
     // A status chip of the dashboard → the customer list, filtered by that status.
     lcJumpSignal: id => { lcState.customerHealthFilter = id; ui.pages.customers = 0; navigate('customers'); },
     // Chat strip → follow-up centre, on this customer's row: the earliest unfinished to-do if the viewer
@@ -2809,12 +2820,12 @@
       const c = customer(t.dataset.lcTier || t.dataset.lcStatus);
       if (!c || !myCustomers().includes(c)) return;
       if (t.dataset.lcTier) {
-        const next = LC_TIERS.includes(t.value) ? t.value : '';
+        const next = LC_TIERS.includes(String(t.value || '').toUpperCase()) ? String(t.value).toUpperCase() : 'D';
         if (next === lcTier(c)) return;
-        const before = lcTier(c) ? lcTier(c) + ' 级' : '未评级';
+        const before = lcTier(c) + ' 级';
         c.tier = next;
-        lcLog(c.id, 'profile', `客户等级：${before} → ${next ? next + ' 级' : '未评级'}`);
-        toast(`已将 ${c.name} 的客户等级设为${next ? ' ' + next + ' 级' : '未评级'}。`);
+        lcLog(c.id, 'profile', `客户等级：${before} → ${next} 级`);
+        toast(`已将 ${c.name} 的客户等级设为 ${next} 级。`);
       } else {
         const next = LC_CUSTOMER_STATUSES.some(([id]) => id === t.value) ? t.value : '';
         if (next === lcCustomerStatus(c)) return;

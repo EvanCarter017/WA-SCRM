@@ -435,10 +435,12 @@
           (a.state==='online' ? '' : fidButton('重新连接','connect','RefreshCw','tint',fidActionID(a.id))) +
           migrateBtn +
           fidButton('解除绑定','openwaUnlinkAsk','','slim',fidActionID(a.id));
+      const personaCell = typeof aiAccountPersonaSelectHtml === 'function' ? aiAccountPersonaSelectHtml(a.id, false) : '—';
       return `<tr>
         <td><strong>${esc(a.name)}</strong><span class="openwa-row-meta">${esc(a.number)}</span></td>
         <td><span class="state-text ${a.state==='reconnect'?'warn':''}"><span class="state-dot ${a.state==='reconnect'?'warning':a.state==='pending'?'offline':''}"></span>${openwaState(a)}</span></td>
         <td>${esc(member(a.owner)?.name||'未分配')}</td>
+        <td>${personaCell}</td>
         <td>${chatCounts.get(a.id)||0}</td>
         <td>${esc(a.lastSync||'—')}</td>
         <td><div class="openwa-row-actions">${actions}</div></td>
@@ -461,15 +463,16 @@
           <span class="state-text ${a.state==='reconnect'?'warn':''}"><span class="state-dot ${a.state==='reconnect'?'warning':a.state==='pending'?'offline':''}"></span>${openwaState(a)}</span>
         </div>
         <div class="mob-card-meta"><span>会话 ${count}</span><span>·</span><span>活跃 ${esc(a.lastSync||'—')}</span></div>
+        ${typeof aiAccountPersonaSelectHtml === 'function' ? `<div class="mob-card-persona"><small>默认人设</small>${aiAccountPersonaSelectHtml(a.id, true)}</div>` : ''}
         <div class="mob-card-actions">${actions}</div>
       </article>`;
     }).join('')}</div>` : `<div class="mob-card-list mob-number-cards"><div class="mob-card-empty">${icon('Smartphone')}<p>还没有号码，点击「扫码绑定」开始。</p></div></div>`;
     return `<section class="fid-page fid-wa fid-wa-numbers">
       ${openwaNumbersTop()}
       <div class="fid-table-card openwa-panel">
-        <div class="openwa-panel-head">${fidHead('号码管理','通过 OpenWA 关联 WhatsApp Business 号码。')}${notice}</div>
+        <div class="openwa-panel-head">${fidHead('号码管理','通过 OpenWA 关联 WhatsApp Business 号码，并可按号码独立指定默认 AI 人设。')}<div class="openwa-head-tools">${typeof aiSubsitePersonaSelectHtml === 'function' ? aiSubsitePersonaSelectHtml() : ''}${notice}</div></div>
         ${cards}
-        ${fidTable('fid-numbers-table',['WhatsApp 号码','连接状态','负责人','会话','最近活跃','操作'],rows,'还没有号码，点击「扫码绑定」开始。',true,'Smartphone')}
+        ${fidTable('fid-numbers-table',['WhatsApp 号码','连接状态','负责人','默认 AI 人设','会话','最近活跃','操作'],rows,'还没有号码，点击「扫码绑定」开始。',true,'Smartphone')}
       </div>
     </section>`;
   }

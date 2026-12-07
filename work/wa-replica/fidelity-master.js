@@ -222,7 +222,7 @@
         collisionPhones: Number(res.body.collisionPhones) || 0,
       });
     }
-    if (!state.open && (state.tab === 'directory' || state.tab === 'overview')) render();
+    if (!state.open && (state.tab === 'directory' || state.tab === 'overview' || state.tab === 'inspect')) render();
   }
 
   async function load(quiet = false) {
@@ -282,7 +282,7 @@
       entry.link = link.status === 200 ? link.body : null;
     }));
     if (seq !== state.loadSeq) return;
-    if (!state.open && (state.tab === 'overview' || state.tab === 'admin')) render();
+    if (!state.open && (state.tab === 'overview' || state.tab === 'inspect' || state.tab === 'admin')) render();
   }
   function watch() {
     clearTimeout(watch.timer);
@@ -483,8 +483,7 @@
     const qDigits = q.replace(/\D/g, '');
     return d.customers.filter(c => {
       if (d.site !== 'all' && c.siteId !== d.site) return false;
-      if (d.tier === '__none' && c.tier) return false;
-      if (d.tier !== 'all' && d.tier !== '__none' && c.tier !== d.tier) return false;
+      if (d.tier !== 'all' && (c.tier || 'D') !== (d.tier === '__none' ? 'D' : d.tier)) return false;
       if (d.filter === 'collision' && !c.collision) return false;
       if (d.filter === 'wait30m' && !(c.awaiting && c.waitMinutes >= 30)) return false;
       if (d.filter === 'wait4h' && !(c.awaiting && c.waitMinutes >= 240)) return false;
@@ -591,22 +590,27 @@
     const cntAband = d.customers.filter(c => c.customerStatus === 'abandoned').length;
     const cntMig = d.customers.filter(c => c.migrated).length;
 
+    const radarLimit = d.radarShowAll ? d.collisions.length : 12;
     const radarCard = d.collisions.length
       ? `<section class="ms-radar-card" aria-label="跨员工撞单雷达">
           <div class="ms-radar-head">
             <div>
               <h2>${icon('TriangleAlert')}跨员工撞单雷达 <span class="fid-master-badge is-danger">${d.collisions.length} 组同手机号</span></h2>
-              <p>以下手机号同时出现在 2 位及以上员工的客户库中；点击任意员工标签可直接只读进入该员工的对应会话核查跟进情况。</p>
+              <p>以下手机号同时出现在 2 位及以上员工的客户库中；点击员工标签可只读核查会话，并可在卡片内直接指定<strong>正式归属客服</strong>（各子站数据同步不受影响）。</p>
             </div>
-            <button type="button" class="fid-btn slim" data-master="toggleRadar">${icon(d.radarExpanded ? 'ChevronUp' : 'ChevronDown')}${d.radarExpanded ? '收起列表' : '展开列表'}</button>
+            <div class="ms-radar-head-ops">
+              ${d.radarExpanded && d.collisions.length > 12 ? `<button type="button" class="fid-btn slim" data-master="toggleRadarAll">${d.radarShowAll ? '仅看前 12 组' : `展开全部 ${d.collisions.length} 组`}</button>` : ''}
+              <button type="button" class="fid-btn slim" data-master="toggleRadar">${icon(d.radarExpanded ? 'ChevronUp' : 'ChevronDown')}${d.radarExpanded ? '收起列表' : '展开列表'}</button>
+            </div>
           </div>
-          ${d.radarExpanded ? `<div class="ms-radar-grid">${d.collisions.slice(0, 12).map(col => `<div class="ms-radar-item">
+          ${d.radarExpanded ? `<div class="ms-radar-grid">${d.collisions.slice(0, radarLimit).map(col => `<div class="ms-radar-item">
             <div class="ms-radar-phone"><strong>${esc(col.phone)}</strong><span class="ms-col-badge">${col.siteCount} 位员工同时跟进</span></div>
             <div class="ms-radar-entries">${col.entries.map(en => `<button type="button" class="ms-radar-entry" data-master="openCust" data-id="${esc(en.siteId)}" data-cid="${esc(en.customerId)}">
-              <span><strong>${esc(en.agentName)}</strong> · ${esc(en.name)}${en.tier ? ` (${esc(en.tier)})` : ''}</span>
+              <span><strong>${esc(en.agentName)}</strong> · ${esc(en.name)} (${esc(en.tier || 'D')})</span>
               <small>${en.customerStatus ? esc(STATUS_MAP[en.customerStatus] || '') + ' · ' : ''}${en.lastAt ? esc(lastLabel({ lastAt: en.lastAt })) : '无互动'}</small>
             </button>`).join('')}</div>
-          </div>`).join('')}</div>${d.collisions.length > 12 ? `<p class="fid-master-quiet" style="margin:8px 0 0">仅展示最近活跃的 12 组撞单，完整列表请点下方「跨员工撞单」筛选查看全部 ${cntCollision} 条记录。</p>` : ''}` : ''}
+            <div class="ms-radar-owner" data-crm2-radar-owner="${esc(col.phone)}" data-crm2-radar-name="${esc(col.entries[0]?.name || '')}"></div>
+          </div>`).join('')}</div>${!d.radarShowAll && d.collisions.length > 12 ? `<p class="fid-master-quiet" style="margin:8px 0 0">当前展示最近活跃的 12 组撞单，点击右上角「展开全部 ${d.collisions.length} 组」可逐一分配正式归属。</p>` : ''}` : ''}
         </section>`
       : (d.loaded ? `<section class="ms-radar-clean">${icon('ShieldCheck')}<span>撞单雷达正常：当前未检测到同一手机号被多名员工重复跟进。</span></section>` : '');
 
@@ -625,7 +629,7 @@
     ).join('');
     const siteOpts = `<option value="all"${d.site === 'all' ? ' selected' : ''}>全部员工（${state.sites.length}）</option>`
       + state.sites.map(s => `<option value="${esc(s.siteId)}"${d.site === s.siteId ? ' selected' : ''}>${esc(names(s))}（${s.totalCustomers || 0}）</option>`).join('');
-    const tierOpts = [['all', '全部等级'], ['S', 'S 级'], ['A', 'A 级'], ['B', 'B 级'], ['C', 'C 级'], ['D', 'D 级'], ['__none', '未评级']]
+    const tierOpts = [['all', '全部等级'], ['S', 'S 级'], ['A', 'A 级'], ['B', 'B 级'], ['C', 'C 级'], ['D', 'D 级']]
       .map(([v, l]) => `<option value="${v}"${d.tier === v ? ' selected' : ''}>${l}</option>`).join('');
 
     return `${radarCard}<section class="fid-master-card ms-table-card">
@@ -1520,7 +1524,7 @@
         <section class="ms-dsec">
           <h3>基础画像</h3>
           <dl class="ms-dl">
-            <div><dt>等级</dt><dd>${c.tier ? `<span class="fid-master-tier is-pwa-wrap" title="客户等级：${esc(c.tier)} 级">${window.WA_RANK_BADGE ? window.WA_RANK_BADGE(c.tier, 'sm') : `${esc(c.tier)} 级`}</span>` : '未评级'}</dd></div>
+            <div><dt>等级</dt><dd><span class="fid-master-tier is-pwa-wrap" title="客户等级：${esc(c.tier || 'D')} 级">${window.WA_RANK_BADGE ? window.WA_RANK_BADGE(c.tier || 'D', 'sm') : `${esc(c.tier || 'D')} 级`}</span></dd></div>
             <div><dt>状态</dt><dd>${esc(STATUS_MAP[c.customerStatus] || '未标记')}${w.awaiting ? ` · <span class="${w.minutes >= 240 ? 'fid-master-late' : 'fid-master-warn'}">待回 ${esc(formatWait(w.minutes))}</span>` : ''}</dd></div>
             <div><dt>来源</dt><dd>${esc(c.source || '未知来源')}</dd></div>
             <div><dt>语言</dt><dd>${esc(c.language === 'none' ? '原文发送' : (c.language || '英语（默认）'))}</dd></div>
@@ -1658,7 +1662,7 @@
   function siteHTML() {
     const open = state.open;
     const empOpts = state.sites.map(s => `<option value="${esc(s.siteId)}"${s.siteId === open.site ? ' selected' : ''}>${esc(names(s))}（${s.totalCustomers || 0} 客户${s.workspaceState === 'stopped' ? ' · 封存' : ''}）</option>`).join('');
-    const backLabel = open.returnTab === 'directory' ? '返回客户检索' : open.returnTab === 'admin' ? '返回账号管理' : '返回作战总览';
+    const backLabel = open.returnTab === 'inspect' ? '返回子站巡检' : open.returnTab === 'directory' ? '返回客户检索' : open.returnTab === 'admin' ? '返回账号管理' : '返回作战总览';
     const bar = `<div class="fid-master-bar ms-inspect-bar">
       <button type="button" class="fid-btn slim" data-master="list">${icon('ArrowLeft')}${backLabel}</button>
       <div class="ms-emp-switch-wrap">
@@ -1712,7 +1716,8 @@
       </div>
       <nav class="ms-nav">
         <div class="ms-nav-sec">业务监控</div>
-        ${navBtn('overview', '今日作战总览', 'LayoutDashboard', ovAlerts ? String(ovAlerts) : '', 'is-danger')}
+        ${navBtn('overview', '今日作战总览', 'LayoutDashboard')}
+        ${navBtn('inspect', '子站巡检', 'ClipboardList', ovAlerts ? String(ovAlerts) : '', 'is-danger')}
         ${navBtn('directory', '全团客户与撞单', 'UsersRound', sum.collisions ? `撞单 ${sum.collisions}` : '', 'is-warn')}
         <div class="ms-nav-sec">团队资产</div>
         ${navBtn('shared', '团队公共资产', 'Tags')}
@@ -1731,16 +1736,21 @@
     const root = $('#master');
     const sum = overviewSummary();
     const pageMeta = {
-      overview: ['今日作战总览', '实时汇总全团号码健康度、客户增长、SLA 超时未回、逾期待办与网页发送占比。'],
-      directory: ['全团客户检索与撞单雷达', '一框跨全员检索客户、手机号、订单号与标签，自动识别多人重复跟进的撞单客户。'],
+      overview: ['今日作战总览', '全团销售业绩大盘、客户等级转化漏斗、客服业绩榜单与订单贡献明细。'],
+      inspect: ['子站巡检', '实时汇总全团号码健康度、客户增长、SLA 超时未回、逾期待办与网页发送占比。'],
+      directory: ['全团客户检索与撞单雷达', '一框跨全员检索客户、手机号、订单号与标签，识别撞单并支持指定正式归属客服。'],
       shared: ['团队公共资产', '维护全站通用价格表、AI 人设与统一标准标签组，所有员工子站实时只读同步。'],
       materials: ['素材管理', '统一管理公共素材区与各员工文件夹；所有成员均可全局查看、预览并在聊天中一键发送。'],
       admin: ['账号与权限管理', '管理员工独立工作区生命周期、主管、运维与管理员账号权限。'],
     };
+    const activeTab = state.open ? (state.open.returnTab || 'overview') : state.tab;
+    const ovAlerts = sum.alertSites + (sum.over4h > 0 ? 1 : 0);
     const [curTitle, curDesc] = state.open ? [`只读会话巡检 · ${state.open.name}`, ''] : (pageMeta[state.tab] || pageMeta.overview);
     let mainBody = '';
     if (state.open) {
       mainBody = siteHTML();
+    } else if (state.tab === 'inspect') {
+      mainBody = `<div class="fid-master-bar"><div><h1>${esc(curTitle)}</h1><p>${esc(curDesc)}</p></div><div class="ms-bar-ops"><button type="button" class="fid-btn" data-master="reload">${icon('RefreshCw')}刷新</button></div></div>${alertStripHTML(sum)}${kpiCardsHTML(sum)}${listHTML()}`;
     } else if (state.tab === 'directory') {
       mainBody = `<div class="fid-master-bar"><div><h1>${esc(curTitle)}</h1><p>${esc(curDesc)}</p></div><div class="ms-bar-ops"><button type="button" class="fid-btn" data-master="reload">${icon('RefreshCw')}刷新全团数据</button></div></div>${directoryHTML()}`;
     } else if (state.tab === 'shared') {
@@ -1750,17 +1760,15 @@
     } else if (state.tab === 'admin') {
       mainBody = `<div class="fid-master-bar"><div><h1>${esc(curTitle)}</h1><p>${esc(curDesc)}</p></div><div class="ms-bar-ops">${state.provisioned || state.user?.role === 'admin' ? `<button type="button" class="fid-btn blue" data-master="create">${icon('UserRoundPlus')}新建账号</button>` : ''}<button type="button" class="fid-btn" data-master="reload">${icon('RefreshCw')}刷新</button></div></div><div class="ms-admin-stack">${adminSitesHTML()}${managersHTML()}</div>`;
     } else {
-      mainBody = `<div class="fid-master-bar"><div><h1>${esc(curTitle)}</h1><p>${esc(curDesc)}</p></div><div class="ms-bar-ops">${state.provisioned || state.user?.role === 'admin' ? `<button type="button" class="fid-btn blue" data-master="create">${icon('UserRoundPlus')}新建账号</button>` : ''}<button type="button" class="fid-btn" data-master="reload">${icon('RefreshCw')}刷新</button></div></div>${alertStripHTML(sum)}${kpiCardsHTML(sum)}${listHTML()}`;
+      mainBody = `<div class="fid-master-bar"><div><h1>${esc(curTitle)}</h1><p>${esc(curDesc)}</p></div><div class="ms-bar-ops"><button type="button" class="fid-btn slim" data-master="tab" data-id="inspect">${icon('ClipboardList')}子站巡检${ovAlerts ? ` (${ovAlerts})` : ''}</button>${state.provisioned || state.user?.role === 'admin' ? `<button type="button" class="fid-btn blue" data-master="create">${icon('UserRoundPlus')}新建账号</button>` : ''}<button type="button" class="fid-btn" data-master="reload">${icon('RefreshCw')}刷新</button></div></div>${alertStripHTML(sum)}<div class="crm2-ms-dash-host" data-crm2-master-dashboard></div>`;
     }
 
-    const activeTab = state.open ? (state.open.returnTab || 'overview') : state.tab;
-    const ovAlerts = sum.alertSites + (sum.over4h > 0 ? 1 : 0);
     const mobMasterNav = `<nav class="mobile-bottom-nav ms-mobile-bottom-nav" aria-label="主管移动端导航">
       ${[
-        ['overview', '总览', 'LayoutDashboard', ovAlerts],
+        ['overview', '总览', 'LayoutDashboard', 0],
+        ['inspect', '巡检', 'ClipboardList', ovAlerts],
         ['directory', '客户', 'UsersRound', sum.collisions || 0],
         ['shared', '资产', 'Tags', 0],
-        ['materials', '素材', 'Images', 0],
         ['admin', '账号', 'ShieldCheck', 0],
       ].map(([id, lbl, ico, badge]) => `<button type="button" class="mob-nav-item${!state.open && activeTab === id ? ' active' : ''}" data-master="tab" data-id="${id}"><span class="mob-nav-ico">${icon(ico)}${badge > 0 ? `<em class="mob-nav-badge">${badge > 99 ? '99+' : badge}</em>` : ''}</span><span>${lbl}</span></button>`).join('')}
     </nav>`;
@@ -1776,6 +1784,7 @@
           <div class="ms-top-right">
             <div class="wa-tz-switcher" data-wa-tz-host="master"></div>
             <div class="wa-notify-host" data-wa-notify-host="master"></div>
+            <button type="button" class="icon-button fid-notify ms-notify-btn" data-crm2-bell-btn="master" aria-label="通知中心" title="通知中心（客户等级升级建议）">${icon('Bell')}<span class="header-count" data-crm2-bell-count hidden></span></button>
             <span class="fid-master-user">${esc(state.user.name)}（${esc(state.user.username)}）</span>
             <button type="button" class="fid-btn slim wa-passkey-btn" data-master="openPasskey" ${window.WA_SSO?.isUserEnabled?.() ? '' : 'hidden'} title="绑定或管理 Apple Passkey / 通行密钥（Alpha）" aria-label="管理通行密钥">${icon('LockKeyhole')}<span class="wa-passkey-label">通行密钥</span></button>
             <button type="button" class="fid-btn slim ms-leave-btn" data-master="leave" aria-label="退出登录">${icon('LogOut')}<span class="ms-leave-label">退出登录</span></button>
@@ -1851,7 +1860,7 @@
     tab: id => {
       state.open = null;
       state.navMobileOpen = false;
-      state.tab = ['overview', 'directory', 'shared', 'materials', 'admin'].includes(id) ? id : 'overview';
+      state.tab = ['overview', 'inspect', 'directory', 'shared', 'materials', 'admin'].includes(id) ? id : 'overview';
       window.WA_ROUTER?.push(window.WA_ROUTER.build('master.tab', { tab: state.tab }), { silent: true });
       render();
       if (state.tab === 'materials') reloadMaterials();
@@ -1863,6 +1872,7 @@
     ovSort: id => { state.overviewSort = id || 'default'; render(); },
     toggleIdle: () => { state.idleExpanded = !state.idleExpanded; render(); },
     toggleRadar: () => { state.directory.radarExpanded = !state.directory.radarExpanded; render(); },
+    toggleRadarAll: () => { state.directory.radarShowAll = !state.directory.radarShowAll; render(); },
     dirJump: id => {
       state.open = null;
       state.tab = 'directory';
@@ -1904,6 +1914,7 @@
       if (state.open) return openSite(state.open.site, state.open.customer, state.open.filter, state.open.returnTab, { fromRoute: true });
       if (state.tab === 'directory') return loadDirectory(false);
       if (state.tab === 'materials') return reloadMaterials();
+      if (state.tab === 'overview') window.WA_CRM_V2?.refreshAnalytics?.();
       return load();
     },
     customer: (id, btn) => {
@@ -2140,7 +2151,7 @@
     }
     state.open = null;
     state.navMobileOpen = false;
-    state.tab = ['overview', 'directory', 'shared', 'materials', 'admin'].includes(route.params.tab) ? route.params.tab : 'overview';
+    state.tab = ['overview', 'inspect', 'directory', 'shared', 'materials', 'admin'].includes(route.params.tab) ? route.params.tab : 'overview';
     render();
     if (state.tab === 'materials') reloadMaterials();
     if (state.tab === 'directory' && !state.directory.loaded) loadDirectory(false);
@@ -2156,7 +2167,7 @@
     if (initRoute?.scope === 'master') {
       if (initRoute.name === 'master.tab') {
         state.open = null;
-        state.tab = ['overview', 'directory', 'shared', 'materials', 'admin'].includes(initRoute.params.tab) ? initRoute.params.tab : 'overview';
+        state.tab = ['overview', 'inspect', 'directory', 'shared', 'materials', 'admin'].includes(initRoute.params.tab) ? initRoute.params.tab : 'overview';
       }
       if (initRoute.canonical) window.WA_ROUTER?.replace(initRoute.canonical, { silent: true });
     } else {

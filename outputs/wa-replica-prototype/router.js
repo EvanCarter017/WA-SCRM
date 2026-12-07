@@ -12,7 +12,7 @@
     'ai', 'team', 'members',
   ]);
   const FOLLOWUP_TABS = new Set(['todo', 'closed', 'history']);
-  const MASTER_TABS = new Set(['overview', 'directory', 'shared', 'materials', 'admin']);
+  const MASTER_TABS = new Set(['overview', 'inspect', 'directory', 'shared', 'materials', 'admin']);
   const TECH_TABS = new Set(['ai', 'usage', 'ops', 'jumps', 'sso', 'system']);
 
   let navSeq = 0;

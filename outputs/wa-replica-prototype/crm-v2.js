@@ -34,14 +34,18 @@
     organic: '自然线索',
   };
   const TIERS = ['S', 'A', 'B', 'C', 'D'];
-  const RANK_ORDER = { S: 0, A: 1, B: 2, C: 3, D: 4, '': 5 };
+  const RANK_ORDER = { S: 0, A: 1, B: 2, C: 3, D: 4, '': 4 };
   const RANK_META = {
-    S: { label: 'S 级 · 核心大客', desc: '烫金 · 最高价值 VIP' },
-    A: { label: 'A 级 · 高潜重点', desc: '亮红 · 重点成交 / 复购' },
-    B: { label: 'B 级 · 优质培育', desc: '紫色 · 稳定跟进转化' },
-    C: { label: 'C 级 · 常规线索', desc: '绿色 · 标准触达维护' },
-    D: { label: 'D 级 · 初始留底', desc: '白银 · 低频观察筛选' },
+    S: { label: 'S 级 · 成交客户', short: '成交客户', desc: '已付款成交客户（最高优先级）' },
+    A: { label: 'A 级 · 弃单 / 高意向', short: '弃单/高意向', desc: '弃单客户 / 高意向客户' },
+    B: { label: 'B 级 · 加购客户', short: '加购客户', desc: '站内已加购商品客户' },
+    C: { label: 'C 级 · 潜在 / 普通意向', short: '浏览/潜在', desc: '站内浏览达标 / 潜在 / 普通意向客户' },
+    D: { label: 'D 级 · 进站 / 邮箱客户', short: '进站/邮箱', desc: '进站客户 / 邮箱客户（默认等级）' },
   };
+  function normTier(raw) {
+    const k = String(raw || '').trim().toUpperCase();
+    return TIERS.includes(k) ? k : 'D';
+  }
   const STATUS_DEFS = [
     ['converted', '已成交'],
     ['abandoned', '弃单'],
@@ -91,6 +95,20 @@
     // Follow-up merged queue
     todos: [],
     followupSource: 'all', // 'all' | 'system' | 'manual'
+    // Bell notifications (tier upgrade suggestions, owner-scoped or broadcast)
+    notifications: [],
+    notifHistory: [],
+    notifPendingCount: 0,
+    notifTab: 'pending', // 'pending' | 'all'
+    notifOpen: false,
+    notifAnchor: null,
+    // Master analytics dashboard
+    analyticsRange: 'today', // 'today' | '7d' | '30d' | 'all'
+    analytics: null,
+    analyticsLoading: false,
+    analyticsError: '',
+    analyticsContribTier: 'all',
+    analyticsContribOwner: 'all',
     // Realtime WebSocket
     ws: null,
     wsReconnectMs: 1000,
@@ -203,12 +221,9 @@
   window.WA_RANK_BADGE = rankBadgeHtml;
 
   function rankButtonHtml(c, size = 'md') {
-    const k = String(c?.tier || '').trim().toUpperCase();
+    const k = normTier(c?.tier);
     const popCls = state.lastPopCid && state.lastPopCid === c.id ? ' is-pop' : '';
-    if (TIERS.includes(k)) {
-      return `<button type="button" class="pwa-rank-btn${popCls}" data-crm2-pick-rank="${esc(c.id)}" data-cur-tier="${k}" title="${RANK_META[k].label}（点击快速切换等级）" aria-label="修改客户等级（当前 ${k} 级）">${rankBadgeHtml(k, size, true)}</button>`;
-    }
-    return `<button type="button" class="pwa-rank-empty" data-crm2-pick-rank="${esc(c.id)}" data-cur-tier="" title="点击快速评级（S/A/B/C/D）">+ 评级</button>`;
+    return `<button type="button" class="pwa-rank-btn${popCls}" data-crm2-pick-rank="${esc(c.id)}" data-cur-tier="${k}" title="${RANK_META[k].label}（点击快速切换等级）" aria-label="修改客户等级（当前 ${k} 级）">${rankBadgeHtml(k, size, true)}</button>`;
   }
 
   function statusPillBtnHtml(c) {
@@ -459,7 +474,8 @@
       if (state.channel === 'whatsapp' && !(c.phones || []).length) return false;
       if (state.channel === 'email_only' && !c.isEmailOnly) return false;
       if (state.tier && state.tier !== 'all') {
-        if (state.tier === 'none' ? Boolean(c.tier) : c.tier !== state.tier) return false;
+        const effTier = normTier(c.tier);
+        if (effTier !== (state.tier === 'none' ? 'D' : state.tier)) return false;
       }
       if (state.customerStatus && state.customerStatus !== 'all') {
         if (state.customerStatus === 'none' ? Boolean(c.customerStatus) : c.customerStatus !== state.customerStatus) return false;
@@ -535,8 +551,253 @@
     }
   }
 
+  function isSupervisorOrAdmin() {
+    return state.user?.role === 'admin' || state.user?.role === 'supervisor';
+  }
+
+  function agentOptionList() {
+    const map = new Map();
+    for (const u of state.userBindings || []) {
+      const uname = String(u.username || '').trim().toLowerCase();
+      if (!uname || u.disabled) continue;
+      map.set(uname, { username: uname, name: u.name || uname, site: u.site || uname });
+    }
+    if (map.size === 0) {
+      for (const s of state.stores || []) {
+        const key = String(s.assignedSite || s.mediaBuyer || '').trim().toLowerCase();
+        if (!key || map.has(key)) continue;
+        map.set(key, { username: key, name: s.mediaBuyerLabel || key, site: key });
+      }
+    }
+    return [...map.values()].sort((a, b) => a.name.localeCompare(b.name));
+  }
+
+  function phoneDigitsOf(raw) {
+    return String(raw || '').replace(/\D/g, '');
+  }
+
+  function findCustomerByPhone(phone) {
+    const digits = phoneDigitsOf(phone);
+    if (digits.length < 5) return null;
+    for (const c of state.allCustomers || []) {
+      const list = [c.primaryPhone, ...(c.phones || [])].filter(Boolean);
+      if (list.some((p) => phoneDigitsOf(p) === digits)) return c;
+    }
+    return null;
+  }
+
+  async function assignOwner({ customerId = '', phone = '', name = '', ownerUsername = '', ownerName = '' }) {
+    const res = await api('/api/crm/customers/assign-owner', {
+      method: 'POST',
+      body: { customerId, phone, name, ownerUsername, ownerName },
+    });
+    if (res?.customerId) {
+      const hit = (state.allCustomers || []).find((x) => x.id === res.customerId);
+      if (hit) {
+        hit.assignedOwner = res.assignedOwner || '';
+        hit.assignedOwnerName = res.assignedOwnerName || '';
+        hit.assignedBy = res.assignedBy || '';
+        hit.assignedAt = res.assignedAt || null;
+      }
+      if (state.detail && state.detail.id === res.customerId) {
+        state.detail.assignedOwner = res.assignedOwner || '';
+        state.detail.assignedOwnerName = res.assignedOwnerName || '';
+        state.detail.assignedBy = res.assignedBy || '';
+        state.detail.assignedAt = res.assignedAt || null;
+      }
+    }
+    return res;
+  }
+
+  // ---- Bell Notification Center (owner-scoped or broadcast tier upgrade suggestions) ----
+  function updateBellBadges() {
+    const pendingN = Number(state.notifPendingCount || 0);
+    const appBadge = document.getElementById('header-tasks');
+    if (appBadge) {
+      const raw = String(appBadge.textContent || '').trim();
+      if (raw !== String(appBadge.dataset.crm2Rendered ?? '')) {
+        appBadge.dataset.crm2Base = String(Math.max(0, Number(raw) || 0));
+      }
+      const base = Number(appBadge.dataset.crm2Base || 0);
+      const total = base + pendingN;
+      const nextStr = total > 0 ? String(total) : '';
+      appBadge.dataset.crm2Rendered = nextStr;
+      appBadge.textContent = nextStr;
+      appBadge.hidden = total <= 0;
+      const appBell = appBadge.closest('.fid-notify');
+      if (appBell) {
+        appBell.title = pendingN > 0 ? `通知中心：${pendingN} 条待审批升级建议 · ${base} 条跟进待办` : '通知中心 / 跟进待办';
+        appBell.setAttribute('aria-label', appBell.title);
+      }
+    }
+    document.querySelectorAll('[data-crm2-bell-count]').forEach((el) => {
+      el.textContent = pendingN > 0 ? (pendingN > 99 ? '99+' : String(pendingN)) : '';
+      el.hidden = pendingN <= 0;
+    });
+  }
+
+  async function loadNotifications(status = 'pending') {
+    if (!state.ready) return;
+    try {
+      const res = await api(`/api/crm/notifications?status=${encodeURIComponent(status)}&limit=60`);
+      state.notifPendingCount = Number(res.pendingCount || 0);
+      if (status === 'pending') state.notifications = res.items || [];
+      else state.notifHistory = res.items || [];
+      updateBellBadges();
+      if (state.notifOpen) renderBellPopover();
+    } catch {}
+  }
+
+  function closeBellPopover() {
+    state.notifOpen = false;
+    const pop = document.getElementById('crm2-bell-popover');
+    if (pop) pop.hidden = true;
+  }
+
+  function toggleBellPopover(anchorEl) {
+    const pop = document.getElementById('crm2-bell-popover');
+    if (state.notifOpen && pop && !pop.hidden && state.notifAnchor === anchorEl) {
+      closeBellPopover();
+      return;
+    }
+    closeInlinePopovers();
+    state.notifOpen = true;
+    state.notifAnchor = anchorEl;
+    renderBellPopover();
+    loadNotifications(state.notifTab);
+  }
+
+  async function actOnNotification(id, action, btnEl) {
+    if (btnEl) btnEl.disabled = true;
+    try {
+      const res = await api(`/api/crm/notifications/${encodeURIComponent(id)}/action`, {
+        method: 'POST',
+        body: { action },
+      });
+      if (res.alreadyResolved) {
+        showMsg('该通知已由其他成员处理');
+      } else if (action === 'approve' && res.upgraded) {
+        showMsg(`已同意升级：${res.upgraded.fromTier} → ${res.upgraded.toTier} 级`);
+      } else if (action === 'approve') {
+        showMsg('已确认通知');
+      } else if (action === 'dismiss') {
+        showMsg('已忽略该升级建议');
+      }
+      await Promise.all([
+        loadNotifications('pending'),
+        state.notifTab === 'all' ? loadNotifications('all') : Promise.resolve(),
+        action === 'approve' ? loadCustomers(state.drawerOpen) : Promise.resolve(),
+        action === 'approve' && isSupervisorOrAdmin() && document.querySelector('[data-crm2-master-dashboard]')
+          ? loadMasterAnalytics(state.analyticsRange, false)
+          : Promise.resolve(),
+      ]);
+    } catch (err) {
+      showMsg(`操作失败：${err.message}`);
+      if (btnEl) btnEl.disabled = false;
+    }
+  }
+
+  function renderBellPopover() {
+    let pop = document.getElementById('crm2-bell-popover');
+    if (!pop) {
+      pop = document.createElement('div');
+      pop.id = 'crm2-bell-popover';
+      pop.className = 'crm2-bell-pop';
+      pop.setAttribute('role', 'dialog');
+      pop.setAttribute('aria-label', '通知中心');
+      document.body.appendChild(pop);
+    }
+    const list = state.notifTab === 'all' ? state.notifHistory : state.notifications;
+    const isSup = isSupervisorOrAdmin();
+    const statusZh = { pending: '待审批', approved: '已同意', dismissed: '已忽略', read: '已读' };
+    const rowsHtml = list.length
+      ? list.map((n) => {
+          const p = n.payload || {};
+          const curT = normTier(p.currentTier);
+          const propT = normTier(p.proposedTier);
+          const scopeTag = n.isBroadcast
+            ? '<span class="crm2-ntf-scope is-broadcast" title="该客户暂无唯一归属，广播通知所有客服">广播</span>'
+            : `<span class="crm2-ntf-scope is-owned" title="按客户归属权定向通知">${isSup ? `归属：${esc(n.targetOwner)}` : '专属'}</span>`;
+          const isPending = n.status === 'pending';
+          const upgradeLine = n.kind === 'tier_upgrade_suggestion'
+            ? `<div class="crm2-ntf-ranks">${rankBadgeHtml(curT, 'xs')}<span class="crm2-ntf-arrow">→</span>${rankBadgeHtml(propT, 'xs')}<strong>${esc(n.customerName || p.customerName || '客户')}</strong>${scopeTag}</div>`
+            : `<div class="crm2-ntf-ranks"><strong>${esc(n.title)}</strong>${scopeTag}</div>`;
+          const opsHtml = isPending
+            ? `<div class="crm2-ntf-ops">
+                ${n.kind === 'tier_upgrade_suggestion' ? `<button type="button" class="crm2-btn crm2-btn-sm crm2-btn-green" data-crm2-ntf-act="approve" data-id="${esc(n.id)}">同意升级</button>` : `<button type="button" class="crm2-btn crm2-btn-sm crm2-btn-primary" data-crm2-ntf-act="read" data-id="${esc(n.id)}">已读</button>`}
+                <button type="button" class="crm2-btn crm2-btn-sm" data-crm2-ntf-act="dismiss" data-id="${esc(n.id)}">忽略</button>
+                ${n.customerId ? `<button type="button" class="crm2-btn crm2-btn-sm crm2-btn-ghost" data-crm2-ntf-open="${esc(n.customerId)}">档案</button>` : ''}
+              </div>`
+            : `<div class="crm2-ntf-done"><span>${esc(statusZh[n.status] || n.status)}${n.resolvedBy ? ` · ${esc(n.resolvedBy)}` : ''}</span>${n.customerId ? `<button type="button" class="crm2-btn crm2-btn-sm crm2-btn-ghost" data-crm2-ntf-open="${esc(n.customerId)}">档案</button>` : ''}</div>`;
+          return `<article class="crm2-ntf-item${isPending ? ' is-pending' : ' is-done'}">
+            <div class="crm2-ntf-top">
+              ${upgradeLine}
+              <time title="${esc(fmtTime(n.updatedAt || n.createdAt))}">${esc(fmtRelShort(n.updatedAt || n.createdAt))}</time>
+            </div>
+            <div class="crm2-ntf-reason">${esc(p.reason || n.detail || '')}${p.storeDomain ? ` <span class="crm2-ntf-dom">${esc(p.storeDomain)}</span>` : ''}</div>
+            ${opsHtml}
+          </article>`;
+        }).join('')
+      : `<div class="crm2-ntf-empty">${state.notifTab === 'pending' ? '当前没有待审批的等级升级建议' : '暂无历史通知记录'}</div>`;
+
+    pop.innerHTML = `
+      <div class="crm2-bell-head">
+        <div><strong>通知中心</strong><small>按归属定向提醒 · 无归属广播</small></div>
+        <div class="crm2-bell-tabs" role="tablist">
+          <button type="button" class="${state.notifTab === 'pending' ? 'active' : ''}" data-crm2-ntf-tab="pending">待处理${state.notifPendingCount ? ` <b>${state.notifPendingCount}</b>` : ''}</button>
+          <button type="button" class="${state.notifTab === 'all' ? 'active' : ''}" data-crm2-ntf-tab="all">全部记录</button>
+        </div>
+      </div>
+      <div class="crm2-bell-list">${rowsHtml}</div>
+      <div class="crm2-bell-foot">
+        <button type="button" class="crm2-btn crm2-btn-sm crm2-btn-ghost" data-crm2-ntf-refresh>刷新</button>
+        <button type="button" class="crm2-btn crm2-btn-sm" data-crm2-ntf-followups>${isSup ? '前往全团客户与撞单 →' : '查看全部跟进待办 →'}</button>
+      </div>
+    `;
+    pop.hidden = false;
+    if (state.notifAnchor && state.notifAnchor.isConnected) {
+      const w = Math.min(392, window.innerWidth - 20);
+      pop.style.width = `${w}px`;
+      positionPopover(pop, state.notifAnchor, w, 420);
+    }
+    pop.querySelectorAll('[data-crm2-ntf-tab]').forEach((b) => {
+      b.addEventListener('click', (ev) => {
+        ev.stopPropagation();
+        state.notifTab = b.dataset.crm2NtfTab;
+        renderBellPopover();
+        loadNotifications(state.notifTab);
+      });
+    });
+    pop.querySelectorAll('[data-crm2-ntf-act]').forEach((b) => {
+      b.addEventListener('click', (ev) => {
+        ev.stopPropagation();
+        actOnNotification(b.dataset.id, b.dataset.crm2NtfAct, b);
+      });
+    });
+    pop.querySelectorAll('[data-crm2-ntf-open]').forEach((b) => {
+      b.addEventListener('click', (ev) => {
+        ev.stopPropagation();
+        closeBellPopover();
+        openProfile(b.dataset.crm2NtfOpen);
+      });
+    });
+    pop.querySelector('[data-crm2-ntf-refresh]')?.addEventListener('click', (ev) => {
+      ev.stopPropagation();
+      loadNotifications(state.notifTab);
+    });
+    pop.querySelector('[data-crm2-ntf-followups]')?.addEventListener('click', (ev) => {
+      ev.stopPropagation();
+      closeBellPopover();
+      goToFollowups();
+    });
+  }
+
   async function refreshAll(refreshOpenProfile = true) {
-    await Promise.all([loadTodos(), loadCustomers(refreshOpenProfile)]);
+    const tasks = [loadTodos(), loadNotifications('pending'), loadCustomers(refreshOpenProfile)];
+    if (isSupervisorOrAdmin() && document.querySelector('[data-crm2-master-dashboard]')) {
+      tasks.push(loadMasterAnalytics(state.analyticsRange, false));
+    }
+    await Promise.all(tasks);
   }
 
   // ---- Single Customer Profile Drawer (the ONLY customer detail view) ----
@@ -661,6 +922,7 @@
     if (rp) rp.hidden = true;
     const sp = document.getElementById('crm2-status-popover');
     if (sp) sp.hidden = true;
+    closeBellPopover();
   }
 
   function positionPopover(pop, anchorEl, width, estHeight) {
@@ -674,11 +936,10 @@
   }
 
   async function quickSetTier(customerId, nextTier) {
-    const cleanTier = TIERS.includes(nextTier) ? nextTier : '';
+    const cleanTier = normTier(nextTier);
     const item = state.allCustomers.find((x) => x.id === customerId);
-    const prevTier = item ? item.tier : '';
+    const prevTier = item ? normTier(item.tier) : 'D';
     if (item && prevTier === cleanTier) return;
-    // Optimistic update for snappy zero-lag feel
     if (item) item.tier = cleanTier;
     if (state.detail && state.detail.id === customerId) state.detail.tier = cleanTier;
     state.lastPopCid = customerId;
@@ -690,7 +951,11 @@
         method: 'PATCH',
         body: { tier: cleanTier },
       });
-      showMsg(cleanTier ? `已将客户评级为 ${cleanTier} 级` : '已清除客户评级');
+      showMsg(`已将客户等级调整为 ${cleanTier} 级`);
+      loadNotifications('pending');
+      if (isSupervisorOrAdmin() && document.querySelector('[data-crm2-master-dashboard]')) {
+        loadMasterAnalytics(state.analyticsRange, false);
+      }
     } catch (err) {
       if (item) item.tier = prevTier;
       if (state.detail && state.detail.id === customerId) state.detail.tier = prevTier;
@@ -736,25 +1001,25 @@
       pop.setAttribute('aria-label', '选择客户等级');
       document.body.appendChild(pop);
     }
+    const curTier = normTier(currentTier);
     const cust = state.allCustomers.find((x) => x.id === customerId) || state.detail;
     pop.innerHTML = `
       <div class="crm2-rank-pop-head">
-        <strong>快速评定段位</strong>
+        <strong>切换客户等级（默认 D 级）</strong>
         <span title="${esc(cust?.name || '')}">${esc(cust?.name || '')}</span>
       </div>
       <div class="crm2-rank-pop-list">
         ${TIERS.map((t) => `
-          <button type="button" class="crm2-rank-opt is-${t}${currentTier === t ? ' is-active' : ''}" data-pick-val="${t}">
+          <button type="button" class="crm2-rank-opt is-${t}${curTier === t ? ' is-active' : ''}" data-pick-val="${t}">
             ${rankBadgeHtml(t, 'sm')}
             <span class="crm2-rank-opt-meta"><b>${RANK_META[t].label}</b><small>${RANK_META[t].desc}</small></span>
-            ${currentTier === t ? '<span class="crm2-rank-opt-chk">✓</span>' : ''}
+            ${curTier === t ? '<span class="crm2-rank-opt-chk">✓</span>' : ''}
           </button>
         `).join('')}
       </div>
-      ${currentTier ? '<button type="button" class="crm2-rank-clear" data-pick-val="">清除评级（设为未评级）</button>' : ''}
     `;
     pop.hidden = false;
-    positionPopover(pop, anchorEl, 244, currentTier ? 300 : 262);
+    positionPopover(pop, anchorEl, 266, 268);
     pop.querySelectorAll('[data-pick-val]').forEach((b) => {
       b.addEventListener('click', (ev) => {
         ev.stopPropagation();
@@ -819,7 +1084,13 @@
 
   // Global keyboard shortcuts & outside click popover dismiss
   document.addEventListener('click', (e) => {
-    if (!e.target.closest('#crm2-rank-popover, #crm2-status-popover, [data-crm2-pick-rank], [data-crm2-pick-status]')) {
+    const masterBell = e.target.closest?.('[data-crm2-bell-btn]');
+    if (masterBell && state.ready) {
+      e.stopPropagation();
+      toggleBellPopover(masterBell);
+      return;
+    }
+    if (!e.target.closest('#crm2-rank-popover, #crm2-status-popover, #crm2-bell-popover, [data-crm2-pick-rank], [data-crm2-pick-status], [data-crm2-bell-btn], .fid-notify')) {
       closeInlinePopovers();
     }
   });
@@ -827,7 +1098,8 @@
     if (e.key === 'Escape') {
       const rp = document.getElementById('crm2-rank-popover');
       const sp = document.getElementById('crm2-status-popover');
-      if ((rp && !rp.hidden) || (sp && !sp.hidden)) { closeInlinePopovers(); return; }
+      const bp = document.getElementById('crm2-bell-popover');
+      if ((rp && !rp.hidden) || (sp && !sp.hidden) || (bp && !bp.hidden)) { closeInlinePopovers(); return; }
       for (const mid of ['crm2-link-modal', 'crm2-new-cust-modal', 'crm2-batch-tag-modal', 'crm2-bind-modal']) {
         const m = document.getElementById(mid);
         if (m && !m.hidden) { m.hidden = true; return; }
@@ -1106,16 +1378,26 @@
         </div>
         <div class="crm2-edit-grid">
           <div class="crm2-field crm2-field-full">
-            <span>客户等级（点击段位徽章即时切换）</span>
+            <span>客户等级（强制标记，默认 D 级 · 点击即时切换）</span>
             <select id="crm2-edit-tier" class="crm2-sr-select" aria-label="客户等级">
-              <option value="">未评级</option>
-              ${TIERS.map((t) => `<option value="${t}" ${c.tier === t ? 'selected' : ''}>${t} 级</option>`).join('')}
+              ${TIERS.map((t) => `<option value="${t}" ${normTier(c.tier) === t ? 'selected' : ''}>${t} 级 · ${RANK_META[t].short}</option>`).join('')}
             </select>
             <div class="crm2-drawer-rank-bar" data-crm2-drawer-ranks>
-              ${TIERS.map((t) => `<button type="button" class="crm2-drawer-rank-card is-${t}${c.tier === t ? ' is-active' : ''}" data-crm2-drawer-tier="${t}">${rankBadgeHtml(t, 'sm')}<span>${t} 级</span></button>`).join('')}
-              <button type="button" class="crm2-drawer-rank-card${!c.tier ? ' is-active' : ''}" data-crm2-drawer-tier=""><span>未评级</span></button>
+              ${TIERS.map((t) => `<button type="button" class="crm2-drawer-rank-card is-${t}${normTier(c.tier) === t ? ' is-active' : ''}" data-crm2-drawer-tier="${t}" title="${esc(RANK_META[t].desc)}">${rankBadgeHtml(t, 'sm')}<span>${t} 级</span></button>`).join('')}
             </div>
           </div>
+          ${isSupervisorOrAdmin()
+            ? `<div class="crm2-field crm2-field-full">
+                <span>正式归属客服（主管分配 · 用于通知路由与业绩归因，各子站同步不受影响）</span>
+                <div class="crm2-owner-assign-row">
+                  <select id="crm2-edit-owner" class="crm2-select" aria-label="正式归属客服">
+                    <option value="">未分配（按站点默认归因 / 撞单广播通知）</option>
+                    ${agentOptionList().map((a) => `<option value="${esc(a.username)}" data-name="${esc(a.name)}" ${(c.assignedOwner || '').toLowerCase() === a.username ? 'selected' : ''}>${esc(a.name)}（${esc(a.username)}）</option>`).join('')}
+                  </select>
+                  <button type="button" class="crm2-btn crm2-btn-sm crm2-btn-primary" id="crm2-owner-save">分配归属</button>
+                </div>
+              </div>`
+            : (c.assignedOwner ? `<div class="crm2-field crm2-field-full"><span>正式归属客服</span><div><span class="crm2-owner-pill is-assigned">${esc(c.assignedOwnerName || c.assignedOwner)}</span></div></div>` : '')}
           <label class="crm2-field">
             <span>客户状态</span>
             <select id="crm2-edit-status" class="crm2-select">
@@ -1187,6 +1469,26 @@
         if (sel) sel.value = val;
         quickSetTier(c.id, val);
       });
+    });
+    box.querySelector('#crm2-owner-save')?.addEventListener('click', async (e) => {
+      const btn = e.currentTarget;
+      const sel = box.querySelector('#crm2-edit-owner');
+      if (!sel) return;
+      const ownerUsername = sel.value || '';
+      const opt = sel.selectedOptions?.[0];
+      const ownerName = ownerUsername ? (opt?.dataset?.name || ownerUsername) : '';
+      btn.disabled = true;
+      try {
+        await assignOwner({ customerId: c.id, ownerUsername, ownerName });
+        showMsg(ownerUsername ? `已分配正式归属：${ownerName}（各子站同步不受影响）` : '已清除正式归属');
+        mountMasterRadarOwners();
+        renderUnifiedCustomerTables();
+        await refreshAll(true);
+      } catch (err) {
+        showMsg(`分配失败：${err.message}`);
+      } finally {
+        btn.disabled = false;
+      }
     });
     box.querySelector('#crm2-btn-record-contact')?.addEventListener('click', async (e) => {
       const btn = e.currentTarget;
@@ -1380,7 +1682,7 @@
             <label class="crm2-field"><span>地址</span><input name="addressLine" class="crm2-input" placeholder="街道、城市、州/国家"></label>
             <label class="crm2-field"><span>邮编</span><input name="postalCode" class="crm2-input" placeholder="如 00725"></label>
             <label class="crm2-field"><span>客户生日</span><input name="birthday" type="date" class="crm2-input"></label>
-            <label class="crm2-field"><span>客户等级</span><select name="tier" class="crm2-select"><option value="">未评级</option>${TIERS.map((t) => `<option value="${t}">${t} 级</option>`).join('')}</select></label>
+            <label class="crm2-field"><span>客户等级</span><select name="tier" class="crm2-select">${TIERS.map((t) => `<option value="${t}" ${t === 'D' ? 'selected' : ''}>${t} 级 · ${RANK_META[t].short}</option>`).join('')}</select></label>
             <label class="crm2-field"><span>客户状态</span><select name="customerStatus" class="crm2-select"><option value="">未标记</option>${STATUS_DEFS.map(([id, l]) => `<option value="${id}">${l}</option>`).join('')}</select></label>
             <label class="crm2-field"><span>标签（逗号分隔）</span><input name="tags" class="crm2-input" placeholder="VIP, 新线索"></label>
             <label class="crm2-field crm2-field-full"><span>备注</span><textarea name="notes" class="crm2-textarea" rows="2" placeholder="需求或来源说明"></textarea></label>
@@ -1742,7 +2044,6 @@
             <span class="crm2-facet-label">客户等级</span>
             ${tierChip('all', '全部')}
             ${TIERS.map((t) => tierChip(t, `${rankBadgeHtml(t, 'sm')}`, `is-rank-chip is-${t} `)).join('')}
-            ${tierChip('none', '未评级')}
             <button type="button" class="crm2-chip${state.filter === 'delivered_repurchase' ? ' active' : ''}" data-crm2-main-filter="delivered_repurchase" data-crm2-repurchase-chip hidden>已签收待复购<b data-crm2-sig-cnt="delivered_repurchase">0</b></button>
           </div>
           <div class="crm2-active-tags" data-crm2-active-tags></div>
@@ -1791,8 +2092,7 @@
       if (el.classList.contains('crm2-kpi-val')) el.classList.toggle('has-num', n > 0);
     });
     setCnt('[data-crm2-tier-cnt="all"]', pool.length);
-    for (const t of TIERS) setCnt(`[data-crm2-tier-cnt="${t}"]`, pool.filter((c) => c.tier === t).length);
-    setCnt('[data-crm2-tier-cnt="none"]', pool.filter((c) => !c.tier).length);
+    for (const t of TIERS) setCnt(`[data-crm2-tier-cnt="${t}"]`, pool.filter((c) => normTier(c.tier) === t).length);
     for (const [id] of SIGNAL_KPI_DEFS) {
       setCnt(`[data-crm2-sig-cnt="${id}"]`, id === 'all' ? pool.length : pool.filter((c) => hasSignal(c, id)).length);
     }
@@ -1815,7 +2115,7 @@
     const pills = [];
     const sigMap = Object.fromEntries([...SIGNAL_KPI_DEFS.map(([k, l]) => [k, l]), ['delivered_repurchase', '已签收待复购']]);
     if (state.filter !== 'all') pills.push(['filter', `信号：${sigMap[state.filter] || state.filter}`]);
-    if (state.tier !== 'all') pills.push(['tier', `等级：${state.tier === 'none' ? '未评级' : state.tier + ' 级'}`]);
+    if (state.tier !== 'all') pills.push(['tier', `等级：${normTier(state.tier)} 级`]);
     if (state.customerStatus !== 'all') pills.push(['cstatus', `状态：${state.customerStatus === 'none' ? '未标记' : CUST_STATUS_ZH[state.customerStatus] || state.customerStatus}`]);
     if (state.storeId) {
       const st = state.stores.find((s) => s.storeId === state.storeId);
@@ -2166,7 +2466,7 @@
               </td>
               <td>
                 <div class="crm2-region-stack">
-                  <div class="crm2-row-tags"><strong style="font-size:12px">${esc(c.mediaBuyerLabel || '未归属')}</strong>${storeTags}</div>
+                  <div class="crm2-row-tags"><strong style="font-size:12px">${esc(c.mediaBuyerLabel || '未归属')}</strong>${c.assignedOwner ? `<span class="crm2-owner-pill is-assigned" title="主管分配正式归属">归属：${esc(c.assignedOwnerName || c.assignedOwner)}</span>` : ''}${storeTags}</div>
                   ${(zipTxt || addrTxt) ? `<div class="crm2-addr-line" title="${esc((c.addressLine || '') + (c.postalCode ? ' ' + c.postalCode : ''))}">${zipTxt}${addrTxt}</div>` : '<small class="crm2-cell-empty">未采地址</small>'}
                 </div>
               </td>
@@ -2182,7 +2482,7 @@
               ${nameTd(false)}
               <td class="crm2-nowrap">${rankButtonHtml(c, isCompact ? 'sm' : 'md')}</td>
               <td>
-                <div><strong>${esc(c.mediaBuyerLabel || '未归属')}</strong></div>
+                <div><strong>${esc(c.mediaBuyerLabel || '未归属')}</strong>${c.assignedOwner ? ` <span class="crm2-owner-pill is-assigned">归属：${esc(c.assignedOwnerName || c.assignedOwner)}</span>` : ''}</div>
                 <div class="crm2-row-tags" style="margin-top:2px">${storeTags}</div>
               </td>
               <td class="crm2-nowrap">
@@ -2213,7 +2513,7 @@
               ${c.primaryEmail ? ` <button type="button" class="crm2-copy-mini" data-crm2-copy="${esc(c.primaryEmail)}">复制</button>` : ''}
             </td>
             <td>
-              <div><strong>${esc(c.mediaBuyerLabel || '未归属')}</strong></div>
+              <div><strong>${esc(c.mediaBuyerLabel || '未归属')}</strong>${c.assignedOwner ? ` <span class="crm2-owner-pill is-assigned">归属：${esc(c.assignedOwnerName || c.assignedOwner)}</span>` : ''}</div>
               <div class="crm2-row-tags" style="margin-top:3px">${storeTags}</div>
               ${c.attributionSummary ? `<small class="crm2-cell-sub">${esc(c.attributionSummary)}</small>` : ''}
             </td>
@@ -2660,6 +2960,372 @@
       else renderUnifiedCustomerTables();
     }
     renderBatchToolbarState();
+    mountMasterRadarOwners();
+  }
+
+  // Hydrate inline formal owner assignment controls directly on each collision radar card
+  function mountMasterRadarOwners() {
+    if (!state.ready || !isSupervisorOrAdmin()) return;
+    const master = document.getElementById('master');
+    if (!master || master.hidden) return;
+    const slots = master.querySelectorAll('[data-crm2-radar-owner]');
+    if (!slots.length) return;
+    const agents = agentOptionList();
+    const agentsSig = agents.map((a) => `${a.username}:${a.name}`).join('|');
+
+    slots.forEach((slot) => {
+      if (slot.contains(document.activeElement) && document.activeElement.tagName === 'SELECT') return;
+      const phone = slot.dataset.crm2RadarOwner || '';
+      const fallbackName = slot.dataset.crm2RadarName || '';
+      const matched = findCustomerByPhone(phone);
+      const curOwner = String(matched?.assignedOwner || '').trim().toLowerCase();
+      const curName = matched?.assignedOwnerName || (agents.find((a) => a.username === curOwner)?.name) || curOwner;
+      const sig = `${matched?.id || ''}|${curOwner}|${curName}|${agentsSig}|${state.customersLoaded ? 1 : 0}`;
+      if (slot.dataset.crm2OwnerRendered === sig) return;
+      slot.dataset.crm2OwnerRendered = sig;
+
+      const opts = `<option value="">未分配（广播）</option>`
+        + agents.map((a) => `<option value="${esc(a.username)}" data-name="${esc(a.name)}" ${curOwner === a.username ? 'selected' : ''}>${esc(a.name)}</option>`).join('');
+      slot.innerHTML = `
+        <span class="crm2-radar-owner-lbl">${curOwner ? `<span class="crm2-owner-pill is-assigned">正式归属：${esc(curName)}</span>` : '<span class="crm2-owner-pill is-unassigned">未分配归属</span>'}</span>
+        <div class="crm2-radar-owner-ctl">
+          <select class="crm2-select crm2-radar-owner-sel" aria-label="为 ${esc(phone)} 指定正式归属客服">${opts}</select>
+          ${matched?.id ? `<button type="button" class="crm2-btn crm2-btn-sm crm2-btn-ghost" data-crm2-radar-profile="${esc(matched.id)}">档案</button>` : ''}
+        </div>
+      `;
+      const sel = slot.querySelector('select');
+      sel?.addEventListener('change', async () => {
+        const nextOwner = sel.value || '';
+        const opt = sel.selectedOptions?.[0];
+        const nextName = nextOwner ? (opt?.dataset?.name || nextOwner) : '';
+        sel.disabled = true;
+        try {
+          const res = await assignOwner({
+            customerId: matched?.id || '',
+            phone,
+            name: fallbackName || phone,
+            ownerUsername: nextOwner,
+            ownerName: nextName,
+          });
+          if (!matched && res?.customerId) await loadCustomers(false);
+          else {
+            slot.dataset.crm2OwnerRendered = '';
+            mountMasterRadarOwners();
+            renderUnifiedCustomerTables();
+          }
+          showMsg(nextOwner ? `已将 ${phone} 分配给 ${nextName}（各子站同步不受影响）` : `已清除 ${phone} 的正式归属`);
+        } catch (err) {
+          sel.value = curOwner;
+          showMsg(`分配失败：${err.message}`);
+        } finally {
+          sel.disabled = false;
+        }
+      });
+      slot.querySelector('[data-crm2-radar-profile]')?.addEventListener('click', () => {
+        if (matched?.id) openProfile(matched.id);
+      });
+    });
+  }
+
+  // ---- Main Entry #6: Master "/master/overview" Sales & Funnel Analytics Dashboard ----
+  function fmtMoney(n) {
+    const num = Number(n || 0);
+    return '$' + num.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+  }
+
+  async function loadMasterAnalytics(range = state.analyticsRange, showLoading = true) {
+    if (!state.ready || !isSupervisorOrAdmin()) return;
+    state.analyticsRange = ['today', '7d', '30d', 'all'].includes(range) ? range : 'today';
+    if (showLoading && !state.analytics) state.analyticsLoading = true;
+    state.analyticsError = '';
+    renderMasterDashboard();
+    try {
+      const tzOffset = new Date().getTimezoneOffset();
+      const res = await api(`/api/crm/master/analytics?range=${encodeURIComponent(state.analyticsRange)}&tzOffset=${encodeURIComponent(tzOffset)}`);
+      state.analytics = res;
+      state.analyticsLoading = false;
+      renderMasterDashboard();
+    } catch (err) {
+      state.analyticsLoading = false;
+      state.analyticsError = err.message || '加载失败';
+      renderMasterDashboard();
+    }
+  }
+
+  function renderMasterDashboard() {
+    const host = document.querySelector('#master:not([hidden]) [data-crm2-master-dashboard]');
+    if (!host) return;
+    const rangeDefs = [['today', '今日'], ['7d', '近 7 日'], ['30d', '近 30 日'], ['all', '全部']];
+    const rangeBar = `<div class="crm2-ms-bar">
+      <div class="crm2-seg" role="group" aria-label="统计时间范围">
+        ${rangeDefs.map(([k, lbl]) => `<button type="button" class="${state.analyticsRange === k ? 'active' : ''}" data-crm2-dash-range="${k}">${lbl}</button>`).join('')}
+      </div>
+      <div class="crm2-ms-bar-meta">
+        ${state.notifPendingCount > 0 ? `<button type="button" class="crm2-ms-sug-pill" data-crm2-dash-bell>待审批升级建议 <b>${state.notifPendingCount}</b></button>` : ''}
+        ${state.analytics?.generatedAt ? `<span class="crm2-muted">更新于 ${esc(fmtShortTime(state.analytics.generatedAt))} · 归因优先取主管指定归属</span>` : ''}
+      </div>
+    </div>`;
+
+    if (state.analyticsLoading && !state.analytics) {
+      host.innerHTML = `${rangeBar}<div class="crm2-ms-empty">正在汇总销售业绩与等级漏斗数据…</div>`;
+      bindMasterDashboard(host);
+      return;
+    }
+    if (state.analyticsError && !state.analytics) {
+      host.innerHTML = `${rangeBar}<div class="crm2-ms-empty is-err">数据加载失败：${esc(state.analyticsError)} <button type="button" class="crm2-btn crm2-btn-sm" data-crm2-dash-retry>重试</button></div>`;
+      bindMasterDashboard(host);
+      return;
+    }
+    const d = state.analytics;
+    if (!d) {
+      host.innerHTML = `${rangeBar}<div class="crm2-ms-empty">正在准备仪表盘…</div>`;
+      bindMasterDashboard(host);
+      return;
+    }
+
+    const s = d.summary || {};
+    const f = d.funnel || { counts: { D: 0, C: 0, B: 0, A: 0, S: 0 }, totalCustomers: 0, transitions: {}, todayTransitions: {}, recentUpgrades: [] };
+    const funnelOrder = ['D', 'C', 'B', 'A', 'S'];
+    const maxFunnel = Math.max(1, ...funnelOrder.map((t) => Number(f.counts?.[t] || 0)));
+    const trans = state.analyticsRange === 'today' ? (f.todayTransitions || {}) : (f.transitions || {});
+    const transItems = [
+      ['D→C', trans['D->C'] || 0],
+      ['C→B', trans['C->B'] || 0],
+      ['B→A', trans['B->A'] || 0],
+      ['A→S', trans['A->S'] || 0],
+      ...(trans.other ? [['跨级', trans.other]] : []),
+    ];
+
+    const byAgent = d.byAgent || [];
+    const leaderboard = d.leaderboard || [];
+    const topGmv = Math.max(1, ...leaderboard.map((a) => Number(a.netGmv || 0)));
+    const byTier = d.byTier || [];
+    const allContribs = d.contributions || [];
+    const filteredContribs = allContribs.filter((r) => {
+      if (state.analyticsContribTier !== 'all' && r.tierAtOrder !== state.analyticsContribTier) return false;
+      if (state.analyticsContribOwner !== 'all' && r.ownerUsername !== state.analyticsContribOwner) return false;
+      return true;
+    });
+    const rangeLabel = (rangeDefs.find(([k]) => k === state.analyticsRange) || ['', '今日'])[1];
+    const ownerModeZh = { assigned: '指定归属', store_default: '站点默认', unassigned: '未分配' };
+
+    host.innerHTML = `
+      ${rangeBar}
+      <section class="crm2-ms-sec" aria-label="客服销售业绩">
+        <div class="crm2-ms-sec-head">
+          <div><h2>客服销售业绩</h2><p>${esc(rangeLabel)}大盘总数据与分客服细化销售业绩（按净成交额统计）</p></div>
+        </div>
+        <div class="crm2-ms-kpis">
+          <div class="crm2-ms-kpi is-primary">
+            <span>净成交总额 (USD)</span>
+            <strong>${esc(fmtMoney(s.netGmv))}</strong>
+            <small>毛额 ${esc(fmtMoney(s.grossGmv))}${s.refundedAmount > 0 ? ` · 退款 -${esc(fmtMoney(s.refundedAmount))}` : ''}</small>
+          </div>
+          <div class="crm2-ms-kpi">
+            <span>成交订单数</span>
+            <strong>${Number(s.paidOrders || 0)}</strong>
+            <small>成交客户 ${Number(s.payingCustomers || 0)} 位</small>
+          </div>
+          <div class="crm2-ms-kpi">
+            <span>平均客单价 (AOV)</span>
+            <strong>${esc(fmtMoney(s.aov))}</strong>
+            <small>净成交额 / 成交单数</small>
+          </div>
+          <div class="crm2-ms-kpi is-warn">
+            <span>活跃未付弃单</span>
+            <strong>${Number(s.activeAbandonedCount || 0)}</strong>
+            <small>待挽回金额 ${esc(fmtMoney(s.activeAbandonedAmount))}</small>
+          </div>
+          <div class="crm2-ms-kpi is-ok">
+            <span>订单转化率</span>
+            <strong>${Number(s.conversionRate || 0).toFixed(1)}%</strong>
+            <small>已挽回弃单 ${Number(s.recoveredAbandonedCount || 0)} 笔</small>
+          </div>
+        </div>
+        <div class="crm2-ms-table-wrap">
+          <table class="crm2-ms-table">
+            <thead>
+              <tr>
+                <th>客服</th>
+                <th class="num">净成交额</th>
+                <th class="num">业绩占比</th>
+                <th class="num">成交单数</th>
+                <th class="num">成交客户</th>
+                <th class="num">客单价</th>
+                <th class="num">活跃弃单</th>
+                <th class="num">转化率</th>
+                <th class="num">${esc(rangeLabel)}升级客户</th>
+              </tr>
+            </thead>
+            <tbody>
+              ${byAgent.length ? byAgent.map((a) => `<tr>
+                <td><strong>${esc(a.name)}</strong>${a.username !== 'unassigned' ? ` <small class="crm2-muted">${esc(a.username)}</small>` : ''}</td>
+                <td class="num"><strong>${esc(fmtMoney(a.netGmv))}</strong></td>
+                <td class="num">${a.sharePct.toFixed(1)}%</td>
+                <td class="num">${a.paidOrders}</td>
+                <td class="num">${a.payingCustomers}</td>
+                <td class="num">${esc(fmtMoney(a.aov))}</td>
+                <td class="num">${a.activeAbandonedCount}${a.activeAbandonedAmount > 0 ? ` <small class="crm2-muted">(${esc(fmtMoney(a.activeAbandonedAmount))})</small>` : ''}</td>
+                <td class="num">${a.conversionRate.toFixed(1)}%</td>
+                <td class="num">${a.upgradedCustomers > 0 ? `<span class="crm2-up-badge">+${a.upgradedCustomers}</span>` : '0'}</td>
+              </tr>`).join('') : '<tr><td colspan="9" class="crm2-empty">暂无客服销售数据</td></tr>'}
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <div class="crm2-ms-grid-2">
+        <section class="crm2-ms-sec" aria-label="客户等级漏斗">
+          <div class="crm2-ms-sec-head">
+            <div><h2>等级漏斗</h2><p>全团 ${Number(f.totalCustomers || 0)} 位客户当前分布（强制标记，默认 D 级）</p></div>
+          </div>
+          <div class="crm2-ms-upgrade-hero">
+            <div class="crm2-ms-upgrade-main">
+              <span>今日升级客户</span>
+              <strong>${Number(f.todayUpgradedCustomers || 0)}<small>位</small></strong>
+              <em>今日共 ${Number(f.todayUpgradeEvents || 0)} 次升级${state.analyticsRange !== 'today' ? ` · ${esc(rangeLabel)}累计 ${Number(f.rangeUpgradedCustomers || 0)} 位` : ''}</em>
+            </div>
+            <div class="crm2-ms-trans-chips">
+              ${transItems.map(([lbl, cnt]) => `<span class="crm2-trans-chip${cnt > 0 ? ' has-val' : ''}">${esc(lbl)}<b>${cnt}</b></span>`).join('')}
+            </div>
+          </div>
+          <div class="crm2-funnel-list">
+            ${funnelOrder.map((t) => {
+              const cnt = Number(f.counts?.[t] || 0);
+              const totalC = Math.max(1, Number(f.totalCustomers || 0));
+              const pct = ((cnt / totalC) * 100).toFixed(1);
+              const barW = cnt > 0 ? Math.max(6, Math.round((cnt / maxFunnel) * 100)) : 0;
+              return `<button type="button" class="crm2-funnel-row is-${t}" data-crm2-funnel-tier="${t}" title="点击查看全部 ${t} 级客户">
+                <div class="crm2-funnel-lbl">${rankBadgeHtml(t, 'sm')}<span><b>${t} 级</b><small>${esc(RANK_META[t].short)}</small></span></div>
+                <div class="crm2-funnel-track"><div class="crm2-funnel-bar is-${t}" style="width:${barW}%"></div></div>
+                <div class="crm2-funnel-val"><strong>${cnt}</strong><small>${pct}%</small></div>
+              </button>`;
+            }).join('')}
+          </div>
+          ${(f.recentUpgrades || []).length ? `<div class="crm2-ms-recent-up">
+            <div class="crm2-ms-subhead">最近升级动态</div>
+            ${f.recentUpgrades.slice(0, 6).map((ev) => `<button type="button" class="crm2-up-row" data-crm2-dash-open="${esc(ev.customerId)}">
+              <span class="crm2-up-who"><strong>${esc(ev.customerName)}</strong></span>
+              <span class="crm2-up-step">${esc(ev.fromTier)} → ${esc(ev.toTier)}</span>
+              <span class="crm2-up-meta">${esc(ev.source === 'suggestion_approved' ? '审批通过' : '手动')} · ${esc(ev.actor || '')} · ${esc(fmtRelShort(ev.occurredAt))}</span>
+            </button>`).join('')}
+          </div>` : ''}
+        </section>
+
+        <section class="crm2-ms-sec" aria-label="业绩榜单">
+          <div class="crm2-ms-sec-head">
+            <div><h2>业绩榜单</h2><p>${esc(rangeLabel)}客服净成交额排行</p></div>
+          </div>
+          <div class="crm2-lb-list">
+            ${leaderboard.length ? leaderboard.map((a) => {
+              const barW = a.netGmv > 0 ? Math.max(5, Math.round((a.netGmv / topGmv) * 100)) : 0;
+              const medalCls = a.rank === 1 ? 'is-gold' : a.rank === 2 ? 'is-silver' : a.rank === 3 ? 'is-bronze' : '';
+              return `<div class="crm2-lb-item">
+                <span class="crm2-lb-rank ${medalCls}">${a.rank}</span>
+                <div class="crm2-lb-body">
+                  <div class="crm2-lb-top">
+                    <span><strong>${esc(a.name)}</strong> <small class="crm2-muted">${esc(a.username)}</small></span>
+                    <strong class="crm2-lb-amt">${esc(fmtMoney(a.netGmv))}</strong>
+                  </div>
+                  <div class="crm2-lb-track"><div class="crm2-lb-fill ${medalCls}" style="width:${barW}%"></div></div>
+                  <div class="crm2-lb-sub"><span>${a.paidOrders} 单 · ${a.payingCustomers} 位客户 · 客单 ${esc(fmtMoney(a.aov))}</span><span>占比 ${a.sharePct.toFixed(1)}%</span></div>
+                </div>
+              </div>`;
+            }).join('') : '<div class="crm2-ms-empty">暂无排行数据</div>'}
+          </div>
+        </section>
+      </div>
+
+      <section class="crm2-ms-sec" aria-label="业绩贡献明细">
+        <div class="crm2-ms-sec-head">
+          <div><h2>业绩贡献明细</h2><p>按客户下单时等级、订单金额、客户来源与归属客服拆解（点击行打开客户档案）</p></div>
+          <div class="crm2-ms-contrib-filters">
+            <select class="crm2-select" data-crm2-contrib-owner aria-label="按归属客服筛选">
+              <option value="all">全部客服</option>
+              ${byAgent.map((a) => `<option value="${esc(a.username)}" ${state.analyticsContribOwner === a.username ? 'selected' : ''}>${esc(a.name)} (${a.paidOrders})</option>`).join('')}
+            </select>
+          </div>
+        </div>
+        <div class="crm2-tier-contrib-strip" role="group" aria-label="按客户等级筛选贡献明细">
+          <button type="button" class="crm2-tc-pill${state.analyticsContribTier === 'all' ? ' active' : ''}" data-crm2-contrib-tier="all"><span>全部等级</span><strong>${Number(s.paidOrders || 0)} 单 · ${esc(fmtMoney(s.netGmv))}</strong></button>
+          ${byTier.map((row) => `<button type="button" class="crm2-tc-pill is-${row.tier}${state.analyticsContribTier === row.tier ? ' active' : ''}" data-crm2-contrib-tier="${row.tier}">${rankBadgeHtml(row.tier, 'xs')}<span>${row.orderCount} 单</span><strong>${esc(fmtMoney(row.netGmv))}</strong><small>${row.sharePct.toFixed(0)}%</small></button>`).join('')}
+        </div>
+        <div class="crm2-ms-table-wrap">
+          <table class="crm2-ms-table is-clickable">
+            <thead>
+              <tr>
+                <th>订单号 / 站点</th>
+                <th>客户</th>
+                <th>下单等级</th>
+                <th class="num">净成交额</th>
+                <th>客户来源</th>
+                <th>归属客服</th>
+                <th>成交时间</th>
+              </tr>
+            </thead>
+            <tbody>
+              ${filteredContribs.length ? filteredContribs.map((r) => `<tr data-crm2-dash-open="${esc(r.customerId)}">
+                <td><strong>${esc(r.orderNumber)}</strong><div class="crm2-cell-sub">${esc(r.storeDomain || r.storeId)}</div></td>
+                <td><strong>${esc(r.customerName)}</strong>${r.primaryPhone ? `<div class="crm2-cell-sub">${esc(r.primaryPhone)}</div>` : ''}</td>
+                <td class="crm2-nowrap">
+                  <span class="crm2-contrib-tier">${rankBadgeHtml(r.tierAtOrder, 'xs')}${r.currentTier && r.currentTier !== r.tierAtOrder ? `<small class="crm2-muted" title="当前等级已变为 ${esc(r.currentTier)}">→ ${esc(r.currentTier)}</small>` : ''}</span>
+                </td>
+                <td class="num"><strong>${esc(fmtMoney(r.netAmount))}</strong>${r.refundedAmount > 0 ? `<div class="crm2-cell-sub">退 -${esc(fmtMoney(r.refundedAmount))}</div>` : ''}</td>
+                <td><span class="crm2-source-chip" title="${esc(r.source)}">${esc(r.source)}</span></td>
+                <td><strong>${esc(r.ownerName)}</strong> <span class="crm2-mode-tag is-${esc(r.ownerMode)}">${esc(ownerModeZh[r.ownerMode] || '')}</span></td>
+                <td class="crm2-nowrap">${esc(fmtShortTime(r.paidAt || r.placedAt))}</td>
+              </tr>`).join('') : `<tr><td colspan="7" class="crm2-empty">${esc(rangeLabel)}暂无符合条件的成交订单明细</td></tr>`}
+            </tbody>
+          </table>
+        </div>
+      </section>
+    `;
+    bindMasterDashboard(host);
+  }
+
+  function bindMasterDashboard(host) {
+    host.querySelectorAll('[data-crm2-dash-range]').forEach((b) => {
+      b.addEventListener('click', () => loadMasterAnalytics(b.dataset.crm2DashRange, true));
+    });
+    host.querySelector('[data-crm2-dash-retry]')?.addEventListener('click', () => loadMasterAnalytics(state.analyticsRange, true));
+    host.querySelector('[data-crm2-dash-bell]')?.addEventListener('click', (ev) => {
+      ev.stopPropagation();
+      const bell = document.querySelector('#master [data-crm2-bell-btn]') || ev.currentTarget;
+      toggleBellPopover(bell);
+    });
+    host.querySelectorAll('[data-crm2-funnel-tier]').forEach((b) => {
+      b.addEventListener('click', () => {
+        state.tier = b.dataset.crm2FunnelTier;
+        state.page = 1;
+        const dirBtn = document.querySelector('#master [data-master="tab"][data-id="directory"]');
+        if (dirBtn) dirBtn.click();
+        setTimeout(() => applyLocalFiltersAndSort(true), 80);
+      });
+    });
+    host.querySelectorAll('[data-crm2-contrib-tier]').forEach((b) => {
+      b.addEventListener('click', () => {
+        state.analyticsContribTier = b.dataset.crm2ContribTier;
+        renderMasterDashboard();
+      });
+    });
+    host.querySelector('[data-crm2-contrib-owner]')?.addEventListener('change', (ev) => {
+      state.analyticsContribOwner = ev.target.value || 'all';
+      renderMasterDashboard();
+    });
+    host.querySelectorAll('[data-crm2-dash-open]').forEach((el) => {
+      el.addEventListener('click', () => openProfile(el.dataset.crm2DashOpen));
+    });
+  }
+
+  function mountMasterDashboard() {
+    if (!state.ready || !isSupervisorOrAdmin()) return;
+    const host = document.querySelector('#master:not([hidden]) [data-crm2-master-dashboard]');
+    if (!host) return;
+    if (!host.dataset.crm2DashMounted) {
+      host.dataset.crm2DashMounted = '1';
+      if (state.analytics) renderMasterDashboard();
+      loadMasterAnalytics(state.analyticsRange, !state.analytics);
+    }
   }
 
   // Seamless link inside chat 360° drawer -> opens the same unified Customer Profile
@@ -2714,9 +3380,32 @@
       let msg = null;
       try { msg = JSON.parse(ev.data); } catch { return; }
       if (!msg || msg.type === 'ws:ready') return;
+      if (msg.type === 'notification:created' || msg.type === 'notification:resolved') {
+        loadNotifications('pending');
+        if (state.notifTab === 'all' && state.notifOpen) loadNotifications('all');
+        if (msg.type === 'notification:created' && msg.notification) {
+          try {
+            window.WA_NOTIFY?.notify?.({
+              title: msg.notification.title || '客户等级升级建议',
+              body: msg.notification.detail || '请点击右上角铃铛审批',
+              tag: `crm-ntf-${msg.notification.id}`,
+            });
+          } catch {}
+        }
+        if (msg.type === 'notification:resolved' && msg.status === 'approved') {
+          loadCustomers(state.drawerOpen);
+          if (isSupervisorOrAdmin() && document.querySelector('[data-crm2-master-dashboard]')) {
+            loadMasterAnalytics(state.analyticsRange, false);
+          }
+        }
+        return;
+      }
       loadTodos();
       if (state.drawerOpen || document.querySelector('[data-crm2-main-customers], [data-crm2-master-directory]')) {
         loadCustomers(state.drawerOpen);
+      }
+      if (isSupervisorOrAdmin() && document.querySelector('[data-crm2-master-dashboard]')) {
+        loadMasterAnalytics(state.analyticsRange, false);
       }
     });
     ws.addEventListener('close', () => {
@@ -2737,9 +3426,12 @@
     clearTimeout(mountTimer);
     mountTimer = setTimeout(() => {
       ensureTopbarTodoPill();
+      updateBellBadges();
       mountMainCustomerList();
       mountMainFollowups();
       mountMasterDirectory();
+      mountMasterRadarOwners();
+      mountMasterDashboard();
     }, 35);
   }
 
@@ -2777,7 +3469,7 @@
       ensureTopbarTodoPill();
       observeDossierDrawer();
       observeMainViews();
-      await Promise.all([loadTodos(), loadCustomers(false)]);
+      await Promise.all([loadTodos(), loadNotifications('pending'), loadCustomers(false)]);
       scheduleMainMounts();
       connectWs();
       setInterval(scheduleMainMounts, 2500);
@@ -2816,6 +3508,8 @@
     close: closeProfile,
     refresh: () => refreshAll(true),
     refreshEmbedded: () => refreshAll(false),
+    refreshAnalytics: () => loadMasterAnalytics(state.analyticsRange, false),
+    toggleBellPopover,
     lookupByIdentity,
     deleteCustomerByIdentity,
     fillComposer,

@@ -157,6 +157,30 @@ function createCrmWsHub({ authenticateRequest, canUserAccessCustomer }) {
     return sent;
   }
 
+  function broadcastNotification(target, payload) {
+    if (clients.size === 0) return 0;
+    const targetOwner = String(target?.targetOwner || '').trim().toLowerCase();
+    const isBroadcast = Boolean(target?.isBroadcast) || !targetOwner;
+    const text = JSON.stringify({ ...payload, at: new Date().toISOString() });
+    let sent = 0;
+    for (const c of clients) {
+      try {
+        const u = c.user;
+        if (!u || u.role === 'tech') continue;
+        const uname = String(u.username || '').trim().toLowerCase();
+        const usite = String(u.site || '').trim().toLowerCase();
+        const allowed =
+          u.role === 'admin' ||
+          u.role === 'supervisor' ||
+          isBroadcast ||
+          uname === targetOwner ||
+          (usite && usite === targetOwner);
+        if (allowed && sendText(c.socket, text)) sent += 1;
+      } catch {}
+    }
+    return sent;
+  }
+
   const heartbeat = setInterval(() => {
     for (const c of clients) {
       if (!c.alive) {
@@ -181,6 +205,7 @@ function createCrmWsHub({ authenticateRequest, canUserAccessCustomer }) {
   return {
     handleUpgrade,
     broadcastForCustomer,
+    broadcastNotification,
     clientCount: () => clients.size,
     close,
   };

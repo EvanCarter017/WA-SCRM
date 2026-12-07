@@ -70,7 +70,7 @@ const SPA_ROUTE_PATTERNS = [
   /^\/inbox(?:\/[^/]+)?$/,
   /^\/customers(?:\/[^/]+)?$/,
   /^\/followups(?:\/(?:todo|closed|history))?$/,
-  /^\/master(?:\/(?:overview|directory|shared|materials|admin))?$/,
+  /^\/master(?:\/(?:overview|inspect|directory|shared|materials|admin))?$/,
   /^\/master\/sites\/[a-z0-9][a-z0-9-]*(?:\/chat\/[^/]+)?$/,
   /^\/tech(?:\/(?:ai|usage|ops|jumps|sso|system))?$/,
 ];

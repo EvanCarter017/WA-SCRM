@@ -79,6 +79,21 @@ function createCrmHubApi({ dir, site, options = {} }) {
     onBroadcast: (customerId, payload) => {
       wsHub?.broadcastForCustomer(customerId, payload);
     },
+    onNotify: (target, payload) => {
+      wsHub?.broadcastNotification(target, payload);
+    },
+    canonicalizeAgent: (rawKey) => {
+      const k = String(rawKey || '').trim().toLowerCase();
+      if (!k) return '';
+      try {
+        const agents = site?.auth?.listUsers?.().filter((u) => u.role === 'agent' && !u.disabled) || [];
+        const byName = agents.find((u) => String(u.username || '').toLowerCase() === k);
+        if (byName) return String(byName.username).toLowerCase();
+        const bySite = agents.filter((u) => String(u.site || '').toLowerCase() === k);
+        if (bySite.length === 1) return String(bySite[0].username).toLowerCase();
+      } catch {}
+      return k;
+    },
   });
 
   wsHub = createCrmWsHub({
@@ -243,6 +258,21 @@ function createCrmHubApi({ dir, site, options = {} }) {
         return sendJson(res, 200, service.resolveJumpIntoCrm(body, user));
       }
 
+      if (method === 'POST' && pathname === '/api/crm/customers/assign-owner') {
+        const body = JSON.parse((await readRawBody(req)) || '{}');
+        let resolvedOwnerName = body.ownerName || '';
+        const cleanOwner = String(body.ownerUsername || '').trim().toLowerCase();
+        if (cleanOwner && !resolvedOwnerName) {
+          try {
+            const matchUser = site.auth.listUsers().find(
+              (u) => String(u.username || '').toLowerCase() === cleanOwner || String(u.site || '').toLowerCase() === cleanOwner
+            );
+            if (matchUser) resolvedOwnerName = matchUser.name || matchUser.username;
+          } catch {}
+        }
+        return sendJson(res, 200, service.assignCustomerOwner({ ...body, ownerName: resolvedOwnerName }, user));
+      }
+
       const custDetailMatch = pathname.match(/^\/api\/crm\/customers\/([^/]+)$/);
       if (method === 'GET' && custDetailMatch) {
         const cid = decodeURIComponent(custDetailMatch[1]);
@@ -316,6 +346,32 @@ function createCrmHubApi({ dir, site, options = {} }) {
         const tid = decodeURIComponent(todoResolveMatch[1]);
         const body = JSON.parse((await readRawBody(req)) || '{}');
         return sendJson(res, 200, service.resolveTodo(tid, body, user));
+      }
+
+      // Owner-scoped & broadcast bell notifications (e.g. tier upgrade suggestions)
+      if (method === 'GET' && pathname === '/api/crm/notifications') {
+        const status = urlObj.searchParams.get('status') || 'pending';
+        const limit = Number(urlObj.searchParams.get('limit') || 60);
+        return sendJson(res, 200, { ok: true, ...service.listNotifications(user, { status, limit }) });
+      }
+
+      const notifActionMatch = pathname.match(/^\/api\/crm\/notifications\/([^/]+)\/action$/);
+      if (method === 'POST' && notifActionMatch) {
+        const nid = decodeURIComponent(notifActionMatch[1]);
+        const body = JSON.parse((await readRawBody(req)) || '{}');
+        return sendJson(res, 200, service.actOnNotification(nid, body, user));
+      }
+
+      // Master Sales & Tier Funnel Analytics Dashboard (admin / supervisor only)
+      if (method === 'GET' && pathname === '/api/crm/master/analytics') {
+        if (user.role !== 'admin' && user.role !== 'supervisor') return sendJson(res, 403, { ok: false, error: 'forbidden' });
+        const range = urlObj.searchParams.get('range') || 'today';
+        const tzOffset = urlObj.searchParams.get('tzOffset') ?? -480;
+        let agents = [];
+        try {
+          agents = site.auth.listUsers().filter((u) => u.role === 'agent');
+        } catch {}
+        return sendJson(res, 200, { ok: true, ...service.getMasterAnalytics({ range, tzOffset, agents }, user) });
       }
 
       // Manual OMS cursor catch-up & store bindings (admin / supervisor)
