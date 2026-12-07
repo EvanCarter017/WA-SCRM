@@ -3230,7 +3230,7 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
 
   // The mark after the time of a message the employee sent.
   function openwaMessageMark(m) {
-    if (openwaCleanMode()) {
+    if (typeof openwaCleanMode === 'function' && openwaCleanMode()) {
       if (m.status === 'sending') return icon('Clock3');
       if (m.status === 'failed') return `<span class="openwa-mark warn">${icon('TriangleAlert')}Not sent</span>`;
       if (m.status === 'unknown') return `<span class="openwa-mark warn">${icon('ClockAlert')}Pending</span>`;
