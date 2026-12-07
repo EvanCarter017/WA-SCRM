@@ -3710,15 +3710,14 @@ svg.tech-viz-ring { width:var(--fid-px-72); height:var(--fid-px-72); min-width:v
 }
 
 /* ============================================================================
- * Perfect World Arena (完美对战平台) S / A / B / C / D Metallic Rank Emblems
+ * Pure Transparent-Background Metallic Art-Letter Rank Typography (S/A/B/C/D)
+ * Inspired by Perfect World Arena (完美对战平台): NO heavy shield box — pure
+ * sculpted 3D beveled esports letters floating cleanly on light & dark surfaces.
  * S = 魔王绯红·熔岩金 | A = 至尊曜金 | B = 星辉电紫 | C = 冰晶钴蓝 | D = 钛钢冷灰
- * Pure GPU-composited clip-path + multi-stop metal gradient + diagonal shimmer
  * ========================================================================== */
 .pwa-rank {
-  --rk-w: var(--fid-px-30);
-  --rk-h: var(--fid-px-32);
-  --rk-font: var(--fid-px-15p5);
-  --rk-inset: var(--fid-px-2);
+  --rk-w: var(--fid-px-34);
+  --rk-h: var(--fid-px-28);
   position: relative;
   display: inline-flex;
   align-items: center;
@@ -3729,282 +3728,125 @@ svg.tech-viz-ring { width:var(--fid-px-72); height:var(--fid-px-72); min-width:v
   vertical-align: middle;
   user-select: none;
   line-height: 1;
+  background: transparent;
   transition: transform .16s cubic-bezier(.22,1,.36,1), filter .16s ease;
 }
-.pwa-rank.is-xs { --rk-w: var(--fid-px-19); --rk-h: var(--fid-px-20); --rk-font: var(--fid-px-10); --rk-inset: var(--fid-px-1p5); }
-.pwa-rank.is-sm { --rk-w: var(--fid-px-22); --rk-h: var(--fid-px-23); --rk-font: var(--fid-px-11p5); --rk-inset: var(--fid-px-1p5); }
-.pwa-rank.is-md { --rk-w: var(--fid-px-31); --rk-h: var(--fid-px-33); --rk-font: var(--fid-px-16); --rk-inset: var(--fid-px-2); }
-.pwa-rank.is-lg { --rk-w: var(--fid-px-46); --rk-h: var(--fid-px-49); --rk-font: var(--fid-px-24); --rk-inset: var(--fid-px-3); }
+.pwa-rank.is-xs { --rk-w: var(--fid-px-20); --rk-h: var(--fid-px-16); }
+.pwa-rank.is-sm { --rk-w: var(--fid-px-24); --rk-h: var(--fid-px-20); }
+.pwa-rank.is-md { --rk-w: var(--fid-px-35); --rk-h: var(--fid-px-29); }
+.pwa-rank.is-lg { --rk-w: var(--fid-px-58); --rk-h: var(--fid-px-48); }
+.pwa-rank.is-S.is-md { --rk-w: var(--fid-px-38); --rk-h: var(--fid-px-31); }
+.pwa-rank.is-S.is-lg { --rk-w: var(--fid-px-64); --rk-h: var(--fid-px-52); }
+.pwa-rank-svg {
+  display: block;
+  width: 100%;
+  height: 100%;
+  overflow: visible;
+  pointer-events: none;
+}
 .pwa-rank-btn {
   border: 0;
   background: transparent;
-  padding: var(--fid-px-2) var(--fid-px-5);
-  margin: var(--fid-px-neg-2) var(--fid-px-neg-5);
+  padding: var(--fid-px-2) var(--fid-px-4);
+  margin: var(--fid-px-neg-2) var(--fid-px-neg-4);
   cursor: pointer;
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  border-radius: var(--fid-px-8);
+  border-radius: var(--fid-px-7);
 }
 .pwa-rank-btn:hover .pwa-rank,
 .pwa-rank-btn:focus-visible .pwa-rank,
-.pwa-rank.is-interactive:hover { transform: translateY(var(--fid-px-neg-1)) scale(1.09); }
+.pwa-rank.is-interactive:hover { transform: translateY(var(--fid-px-neg-1)) scale(1.11); }
 .pwa-rank-btn:focus-visible { outline: var(--fid-px-2) solid #3b82f6; outline-offset: var(--fid-px-1); }
-.pwa-rank-btn.is-pop .pwa-rank { animation: pwa-rank-pop .32s cubic-bezier(.22,1.35,.36,1); }
+.pwa-rank-btn.is-pop .pwa-rank { animation: pwa-rank-pop .34s cubic-bezier(.22,1.38,.36,1); }
 @keyframes pwa-rank-pop {
-  0% { transform: scale(.78); }
-  55% { transform: scale(1.18); }
+  0% { transform: scale(.74); }
+  55% { transform: scale(1.22); }
   100% { transform: scale(1); }
 }
-.pwa-rank-wings { position: absolute; inset: 0; pointer-events: none; z-index: 0; }
-.pwa-rank-frame {
-  position: relative;
-  z-index: 1;
-  width: 100%;
-  height: 100%;
-  clip-path: polygon(50% 0%, 93% 15%, 97% 62%, 50% 100%, 3% 62%, 7% 15%);
-  display: flex;
-  align-items: center;
-  justify-content: center;
-}
-.pwa-rank-core {
-  position: absolute;
-  inset: var(--rk-inset);
-  clip-path: polygon(50% 0%, 93% 15%, 97% 62%, 50% 100%, 3% 62%, 7% 15%);
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  overflow: hidden;
-}
-.pwa-rank-core::before {
-  content: "";
-  position: absolute;
-  inset: 0;
-  background: linear-gradient(180deg, rgba(255,255,255,.26) 0%, rgba(255,255,255,.04) 42%, transparent 45%);
-  pointer-events: none;
-}
-.pwa-rank-core::after {
-  content: "";
-  position: absolute;
-  top: -25%;
-  bottom: -25%;
-  left: -45%;
-  width: 52%;
-  opacity: 0;
-  transform: translateX(-140%) skewX(-24deg);
-  pointer-events: none;
-}
-.pwa-rank-glyph-wrap {
-  position: relative;
-  z-index: 3;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 100%;
-  height: 100%;
-}
-.pwa-rank-glyph {
-  font-family: "Arial Black", "Segoe UI Black", "Impact", "HarmonyOS Sans SC", system-ui, sans-serif;
-  font-size: var(--rk-font);
-  font-weight: 900;
-  font-style: italic;
-  line-height: 1;
-  letter-spacing: -0.04em;
-  display: inline-block;
-  padding: 0 var(--fid-px-2);
-  transform: skewX(-6deg) translate(var(--fid-px-neg-0p5), var(--fid-px-neg-0p5));
-  -webkit-background-clip: text;
-  background-clip: text;
-  color: transparent;
-}
-/* Small xs/sm shields: solid high-contrast metallic glyph prevents Chromium subpixel background-clip text dropout inside nested clip-path */
-.pwa-rank.is-xs .pwa-rank-glyph,
-.pwa-rank.is-sm .pwa-rank-glyph {
-  background-image: none !important;
-  -webkit-background-clip: border-box;
-  background-clip: border-box;
-  -webkit-text-fill-color: currentColor;
-  transform: skewX(-4deg);
-  padding: 0;
-}
-.pwa-rank.is-xs.is-S .pwa-rank-glyph,
-.pwa-rank.is-sm.is-S .pwa-rank-glyph { color: #fff4bd; text-shadow: 0 var(--fid-px-1) 0 #5c0610, 0 0 var(--fid-px-3) rgba(255,196,61,.75); }
-.pwa-rank.is-xs.is-A .pwa-rank-glyph,
-.pwa-rank.is-sm.is-A .pwa-rank-glyph { color: #fffbeb; text-shadow: 0 var(--fid-px-1) 0 #593303, 0 0 var(--fid-px-3) rgba(251,191,36,.65); }
-.pwa-rank.is-xs.is-B .pwa-rank-glyph,
-.pwa-rank.is-sm.is-B .pwa-rank-glyph { color: #f6ecff; text-shadow: 0 var(--fid-px-1) 0 #2b0d59, 0 0 var(--fid-px-3) rgba(192,132,252,.65); }
-.pwa-rank.is-xs.is-C .pwa-rank-glyph,
-.pwa-rank.is-sm.is-C .pwa-rank-glyph { color: #eaf7ff; text-shadow: 0 var(--fid-px-1) 0 #072f4d, 0 0 var(--fid-px-3) rgba(56,189,248,.65); }
-.pwa-rank.is-xs.is-D .pwa-rank-glyph,
-.pwa-rank.is-sm.is-D .pwa-rank-glyph { color: #ffffff; text-shadow: 0 var(--fid-px-1) var(--fid-px-1) #0f172a; }
-.pwa-rank.is-xs .pwa-rank-glyph-wrap,
-.pwa-rank.is-sm .pwa-rank-glyph-wrap { filter: none !important; }
-.pwa-rank.is-xs .pwa-rank-core::after,
-.pwa-rank.is-sm .pwa-rank-core::after { display: none; }
 
-/* S 级 — 魔王绯红 · 熔岩炽金 (winged crest + crown diamond + dynamic prism sweep) */
-.pwa-rank.is-S {
-  filter: drop-shadow(0 var(--fid-px-2) var(--fid-px-5) rgba(220,38,38,.48)) drop-shadow(0 0 var(--fid-px-6) rgba(251,191,36,.32));
+/* Tier-specific subtle ambient elevation shadows (pure letter silhouette) */
+.pwa-rank.is-S { filter: drop-shadow(0 var(--fid-px-2) var(--fid-px-4) rgba(225,29,72,.38)) drop-shadow(0 0 var(--fid-px-5) rgba(251,191,36,.28)); }
+.pwa-rank.is-S.is-lg { filter: drop-shadow(0 var(--fid-px-4) var(--fid-px-10) rgba(225,29,72,.46)) drop-shadow(0 0 var(--fid-px-12) rgba(251,191,36,.36)); }
+.pwa-rank.is-A { filter: drop-shadow(0 var(--fid-px-2) var(--fid-px-3) rgba(217,119,6,.32)); }
+.pwa-rank.is-A.is-lg { filter: drop-shadow(0 var(--fid-px-4) var(--fid-px-8) rgba(217,119,6,.4)); }
+.pwa-rank.is-B { filter: drop-shadow(0 var(--fid-px-1) var(--fid-px-3) rgba(126,34,206,.28)); }
+.pwa-rank.is-C { filter: drop-shadow(0 var(--fid-px-1) var(--fid-px-3) rgba(2,132,199,.25)); }
+.pwa-rank.is-D { filter: drop-shadow(0 var(--fid-px-1) var(--fid-px-2) rgba(15,23,42,.2)); }
+
+/* Enhanced neon-metal bloom when placed on dark tactical surfaces */
+.crm2-rank-pop .pwa-rank.is-S,
+.crm2-batch-dock .pwa-rank.is-S,
+.crm2-chip.is-rank-chip.active.is-S .pwa-rank.is-S,
+.crm2-drawer-rank-card.is-active.is-S .pwa-rank.is-S {
+  filter: drop-shadow(0 0 var(--fid-px-7) rgba(251,113,133,.68)) drop-shadow(0 0 var(--fid-px-3) rgba(253,224,71,.62));
 }
-.pwa-rank.is-S:not(.is-xs) { margin-inline: var(--fid-px-4); }
-.pwa-rank.is-S.is-lg { margin-inline: var(--fid-px-7); filter: drop-shadow(0 var(--fid-px-4) var(--fid-px-10) rgba(220,38,38,.55)) drop-shadow(0 0 var(--fid-px-12) rgba(251,191,36,.42)); }
-.pwa-rank.is-S .pwa-rank-wings::before,
-.pwa-rank.is-S .pwa-rank-wings::after {
-  content: "";
-  position: absolute;
-  top: 16%;
-  width: 30%;
-  height: 54%;
-  background: linear-gradient(180deg, #fff3b0 0%, #ffb703 38%, #ef4444 85%, #991b1b 100%);
+.crm2-rank-pop .pwa-rank.is-A,
+.crm2-batch-dock .pwa-rank.is-A,
+.crm2-chip.is-rank-chip.active.is-A .pwa-rank.is-A,
+.crm2-drawer-rank-card.is-active.is-A .pwa-rank.is-A {
+  filter: drop-shadow(0 0 var(--fid-px-6) rgba(251,191,36,.6));
 }
-.pwa-rank.is-S .pwa-rank-wings::before {
-  left: -20%;
-  clip-path: polygon(100% 18%, 0% 0%, 28% 44%, 6% 64%, 100% 88%);
+.crm2-rank-pop .pwa-rank.is-B,
+.crm2-batch-dock .pwa-rank.is-B,
+.crm2-chip.is-rank-chip.active.is-B .pwa-rank.is-B,
+.crm2-drawer-rank-card.is-active.is-B .pwa-rank.is-B {
+  filter: drop-shadow(0 0 var(--fid-px-6) rgba(192,132,252,.58));
 }
-.pwa-rank.is-S .pwa-rank-wings::after {
-  right: -20%;
-  clip-path: polygon(0% 18%, 100% 0%, 72% 44%, 94% 64%, 0% 88%);
+.crm2-rank-pop .pwa-rank.is-C,
+.crm2-batch-dock .pwa-rank.is-C,
+.crm2-chip.is-rank-chip.active.is-C .pwa-rank.is-C,
+.crm2-drawer-rank-card.is-active.is-C .pwa-rank.is-C {
+  filter: drop-shadow(0 0 var(--fid-px-6) rgba(56,189,248,.56));
 }
-.pwa-rank.is-S.is-xs .pwa-rank-wings::before,
-.pwa-rank.is-S.is-xs .pwa-rank-wings::after { width: 22%; left: -13%; }
-.pwa-rank.is-S.is-xs .pwa-rank-wings::after { left: auto; right: -13%; }
-.pwa-rank.is-S::before {
-  content: "";
-  position: absolute;
-  top: var(--fid-px-neg-2);
-  left: 50%;
-  width: var(--fid-px-6);
-  height: var(--fid-px-6);
-  transform: translateX(-50%) rotate(45deg);
-  background: linear-gradient(135deg, #ffffff 0%, #ffe066 45%, #ff4d4f 100%);
-  z-index: 3;
-  pointer-events: none;
+.crm2-rank-pop .pwa-rank.is-D,
+.crm2-batch-dock .pwa-rank.is-D,
+.crm2-chip.is-rank-chip.active.is-D .pwa-rank.is-D,
+.crm2-drawer-rank-card.is-active.is-D .pwa-rank.is-D {
+  filter: drop-shadow(0 0 var(--fid-px-4) rgba(226,232,240,.42));
 }
-.pwa-rank.is-S.is-xs::before, .pwa-rank.is-S.is-sm::before { width: var(--fid-px-4); height: var(--fid-px-4); top: var(--fid-px-neg-1); }
-.pwa-rank.is-S.is-lg::before { width: var(--fid-px-9); height: var(--fid-px-9); top: var(--fid-px-neg-3); }
-.pwa-rank.is-S .pwa-rank-frame {
-  background: linear-gradient(145deg, #fff8cc 0%, #ffb703 18%, #ff3b30 48%, #8f0a1d 72%, #ffd166 100%);
-}
-.pwa-rank.is-S .pwa-rank-core {
-  background:
-    repeating-linear-gradient(135deg, rgba(255,214,102,.08) 0 var(--fid-px-2), transparent var(--fid-px-2) var(--fid-px-5)),
-    radial-gradient(circle at 50% 20%, #8a0f21 0%, #450610 50%, #190205 100%);
-}
-.pwa-rank.is-S .pwa-rank-core::after {
-  background: linear-gradient(90deg, transparent 0%, rgba(255,248,214,.25) 30%, rgba(255,232,140,.85) 50%, rgba(255,115,92,.3) 72%, transparent 100%);
+
+/* Clipped metallic sheen sweep & star sparkle on the letter surface itself */
+.pwa-art-sheen { opacity: 0; transform: translateX(var(--fid-px-neg-42)) skewX(-18deg); }
+.pwa-rank.is-S:not(.is-xs) .pwa-art-sheen {
   opacity: 1;
-  animation: pwa-sheen 3.2s cubic-bezier(.4,0,.2,1) infinite;
+  animation: pwa-svg-sheen 3.2s cubic-bezier(.4,0,.2,1) infinite;
 }
-.pwa-rank.is-S .pwa-rank-glyph-wrap {
-  filter: drop-shadow(0 var(--fid-px-1) var(--fid-px-1) rgba(0,0,0,.95)) drop-shadow(0 0 var(--fid-px-3) rgba(255,94,58,.55));
+.pwa-rank.is-A:not(.is-xs) .pwa-art-sheen {
+  opacity: .85;
+  animation: pwa-svg-sheen 4.8s cubic-bezier(.4,0,.2,1) infinite;
 }
-.pwa-rank.is-S .pwa-rank-glyph {
-  background-image: linear-gradient(180deg, #fffef2 0%, #ffe270 30%, #ff7a2f 65%, #ff1e42 100%);
+.pwa-rank-btn:hover .pwa-rank.is-B .pwa-art-sheen,
+.pwa-rank-btn:hover .pwa-rank.is-C .pwa-art-sheen,
+.pwa-rank-btn:hover .pwa-rank.is-D .pwa-art-sheen {
+  opacity: .9;
+  animation: pwa-svg-sheen-once .55s ease-out 1;
 }
-
-/* A 级 — 至尊曜金 · 精英麦芒 */
-.pwa-rank.is-A {
-  filter: drop-shadow(0 var(--fid-px-2) var(--fid-px-4) rgba(217,119,6,.42));
+.pwa-art-spark {
+  transform-box: fill-box;
+  transform-origin: center;
+  animation: pwa-spark-pulse 2.6s ease-in-out infinite;
 }
-.pwa-rank.is-A:not(.is-xs) { margin-inline: var(--fid-px-2); }
-.pwa-rank.is-A.is-lg { margin-inline: var(--fid-px-5); filter: drop-shadow(0 var(--fid-px-4) var(--fid-px-9) rgba(217,119,6,.48)); }
-.pwa-rank.is-A .pwa-rank-wings::before,
-.pwa-rank.is-A .pwa-rank-wings::after {
-  content: "";
-  position: absolute;
-  top: 24%;
-  width: 20%;
-  height: 40%;
-  background: linear-gradient(180deg, #fef9c3 0%, #f59e0b 65%, #92400e 100%);
+.pwa-rank.is-xs .pwa-art-detail,
+.pwa-rank.is-sm .pwa-art-spark { display: none; }
+@keyframes pwa-svg-sheen {
+  0%, 60% { transform: translateX(var(--fid-px-neg-42)) skewX(-18deg); opacity: 0; }
+  68% { opacity: 1; }
+  88% { transform: translateX(var(--fid-px-52)) skewX(-18deg); opacity: .9; }
+  100% { transform: translateX(var(--fid-px-52)) skewX(-18deg); opacity: 0; }
 }
-.pwa-rank.is-A .pwa-rank-wings::before { left: -12%; clip-path: polygon(100% 10%, 0% 25%, 100% 90%); }
-.pwa-rank.is-A .pwa-rank-wings::after { right: -12%; clip-path: polygon(0% 10%, 100% 25%, 0% 90%); }
-.pwa-rank.is-A.is-xs .pwa-rank-wings { display: none; }
-.pwa-rank.is-A .pwa-rank-frame {
-  background: linear-gradient(145deg, #fffdf0 0%, #fde047 22%, #f59e0b 52%, #92400e 78%, #fef08a 100%);
+@keyframes pwa-svg-sheen-once {
+  0% { transform: translateX(var(--fid-px-neg-42)) skewX(-18deg); opacity: .95; }
+  100% { transform: translateX(var(--fid-px-52)) skewX(-18deg); opacity: 0; }
 }
-.pwa-rank.is-A .pwa-rank-core {
-  background:
-    repeating-linear-gradient(135deg, rgba(253,224,71,.06) 0 var(--fid-px-2), transparent var(--fid-px-2) var(--fid-px-5)),
-    radial-gradient(circle at 50% 20%, #614009 0%, #301f04 52%, #140d02 100%);
-}
-.pwa-rank.is-A .pwa-rank-core::after {
-  background: linear-gradient(90deg, transparent 0%, rgba(254,249,195,.68) 50%, transparent 100%);
-  opacity: 1;
-  animation: pwa-sheen 4.8s cubic-bezier(.4,0,.2,1) infinite;
-}
-.pwa-rank.is-A .pwa-rank-glyph-wrap {
-  filter: drop-shadow(0 var(--fid-px-1) var(--fid-px-1) rgba(0,0,0,.92)) drop-shadow(0 0 var(--fid-px-2) rgba(245,158,11,.42));
-}
-.pwa-rank.is-A .pwa-rank-glyph {
-  background-image: linear-gradient(180deg, #ffffff 0%, #fef08a 30%, #f59e0b 72%, #b45309 100%);
-}
-
-/* B 级 — 星辉电紫 · 高阶菱盾 */
-.pwa-rank.is-B {
-  filter: drop-shadow(0 var(--fid-px-1) var(--fid-px-4) rgba(147,51,234,.38));
-}
-.pwa-rank.is-B .pwa-rank-frame {
-  background: linear-gradient(145deg, #f5e9ff 0%, #c084fc 24%, #9333ea 56%, #4c1d95 82%, #d8b4fe 100%);
-}
-.pwa-rank.is-B .pwa-rank-core {
-  background: radial-gradient(circle at 50% 20%, #482182 0%, #221045 55%, #100722 100%);
-}
-.pwa-rank.is-B .pwa-rank-glyph-wrap { filter: drop-shadow(0 var(--fid-px-1) var(--fid-px-1) rgba(0,0,0,.9)); }
-.pwa-rank.is-B .pwa-rank-glyph {
-  background-image: linear-gradient(180deg, #ffffff 0%, #e9d5ff 32%, #b77dff 72%, #7c3aed 100%);
-}
-
-/* C 级 — 冰晶钴蓝 · 战术钢盾 */
-.pwa-rank.is-C {
-  filter: drop-shadow(0 var(--fid-px-1) var(--fid-px-3) rgba(2,132,199,.32));
-}
-.pwa-rank.is-C .pwa-rank-frame {
-  background: linear-gradient(145deg, #e0f2fe 0%, #38bdf8 26%, #0284c7 58%, #0c4a6e 84%, #7dd3fc 100%);
-}
-.pwa-rank.is-C .pwa-rank-core {
-  background: radial-gradient(circle at 50% 20%, #114575 0%, #08233d 56%, #041221 100%);
-}
-.pwa-rank.is-C .pwa-rank-glyph-wrap { filter: drop-shadow(0 var(--fid-px-1) var(--fid-px-1) rgba(0,0,0,.88)); }
-.pwa-rank.is-C .pwa-rank-glyph {
-  background-image: linear-gradient(180deg, #ffffff 0%, #bae6fd 34%, #38bdf8 76%, #0284c7 100%);
-}
-
-/* D 级 — 钛钢冷灰 · 哑光初阶 */
-.pwa-rank.is-D {
-  filter: drop-shadow(0 var(--fid-px-1) var(--fid-px-2) rgba(15,23,42,.26));
-}
-.pwa-rank.is-D .pwa-rank-frame {
-  background: linear-gradient(145deg, #f8fafc 0%, #cbd5e1 28%, #7c8ca1 64%, #475569 88%, #cbd5e1 100%);
-}
-.pwa-rank.is-D .pwa-rank-core {
-  background: radial-gradient(circle at 50% 20%, #56657a 0%, #334155 56%, #1e293b 100%);
-}
-.pwa-rank.is-D .pwa-rank-glyph-wrap { filter: drop-shadow(0 var(--fid-px-1) var(--fid-px-1) rgba(0,0,0,.85)); }
-.pwa-rank.is-D .pwa-rank-glyph {
-  background-image: linear-gradient(180deg, #ffffff 0%, #f1f5f9 44%, #cbd5e1 90%);
-}
-
-/* Hover sheen burst for B/C/D and instant highlight for S/A */
-.pwa-rank-btn:hover .pwa-rank.is-B .pwa-rank-core::after,
-.pwa-rank-btn:hover .pwa-rank.is-C .pwa-rank-core::after,
-.pwa-rank-btn:hover .pwa-rank.is-D .pwa-rank-core::after {
-  background: linear-gradient(90deg, transparent 0%, rgba(255,255,255,.55) 50%, transparent 100%);
-  opacity: 1;
-  animation: pwa-sheen-once .55s ease-out 1;
-}
-@keyframes pwa-sheen {
-  0%, 62% { transform: translateX(-140%) skewX(-24deg); opacity: 0; }
-  70% { opacity: 1; }
-  88% { transform: translateX(260%) skewX(-24deg); opacity: .9; }
-  100% { transform: translateX(260%) skewX(-24deg); opacity: 0; }
-}
-@keyframes pwa-sheen-once {
-  0% { transform: translateX(-140%) skewX(-24deg); opacity: .9; }
-  100% { transform: translateX(260%) skewX(-24deg); opacity: 0; }
+@keyframes pwa-spark-pulse {
+  0%, 100% { opacity: .82; transform: scale(.86) rotate(0deg); }
+  50% { opacity: 1; transform: scale(1.16) rotate(16deg); }
 }
 @media (prefers-reduced-motion: reduce) {
-  .pwa-rank-core::after,
+  .pwa-art-sheen,
+  .pwa-art-spark,
   .pwa-rank-btn.is-pop .pwa-rank { animation: none !important; }
 }
 

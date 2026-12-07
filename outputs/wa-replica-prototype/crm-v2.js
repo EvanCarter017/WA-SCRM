@@ -97,11 +97,115 @@
     linkSearchResults: [],
   };
 
+  const RANK_SVG_PATHS = {
+    S: 'M14 4 H35.4 L32.2 10.2 H17.4 L15.8 11.7 V13.5 L17.3 14.8 L30.8 15.6 L34.8 19.2 V26.8 L29.8 32 H8.4 L11.6 25.8 H26.6 L28.2 24.3 V22.5 L26.7 21.2 L13.2 20.4 L9.2 16.8 V9.2 Z',
+    A: 'M8.5 32 L18 4 H26 L35.5 32 H28.3 L26.6 26.2 H17.4 L15.7 32 Z M22 11.4 L18.8 20.8 H25.2 Z',
+    B: 'M10.5 4 H28.6 L33 8.2 V13.6 L29.6 17.2 L34 20.8 V27.4 L29.2 32 H10.5 Z M17.1 9.6 H25.2 L26.6 11 V13.4 L25.2 14.8 H17.1 Z M17.1 20.4 H25.9 L27.4 21.9 V24.7 L25.9 26.2 H17.1 Z',
+    C: 'M15.2 4 H33.8 L31.1 10.4 H18.4 L16.6 12.2 V23.8 L18.4 25.6 H31.1 L33.8 32 H15.2 L9.8 26.6 V9.4 Z',
+    D: 'M10 4 H27.4 L34.2 10.8 V25.2 L27.4 32 H10 Z M16.8 10.2 H24.8 L27.4 12.8 V23.2 L24.8 25.8 H16.8 Z',
+  };
+  const RANK_SVG_STYLE = {
+    S: { depth: '#4a0411', rim: '#3b030c', lip: '#fef08a', lipOp: '0.88' },
+    A: { depth: '#5c2f03', rim: '#422006', lip: '#fef9c3', lipOp: '0.86' },
+    B: { depth: '#2b0d5c', rim: '#1d0842', lip: '#f3e8ff', lipOp: '0.82' },
+    C: { depth: '#082f49', rim: '#051f33', lip: '#e0f2fe', lipOp: '0.82' },
+    D: { depth: '#1e293b', rim: '#0f172a', lip: '#f8fafc', lipOp: '0.78' },
+  };
+
+  function ensureRankSvgDefs() {
+    if (typeof document === 'undefined') return;
+    const host = document.body || document.documentElement;
+    if (!host) return;
+    const existing = document.getElementById('pwa-rank-svg-defs');
+    if (existing) {
+      if (document.body && existing.parentNode !== document.body) document.body.appendChild(existing);
+      return;
+    }
+    const ns = 'http://www.w3.org/2000/svg';
+    const svg = document.createElementNS(ns, 'svg');
+    svg.id = 'pwa-rank-svg-defs';
+    svg.setAttribute('aria-hidden', 'true');
+    svg.setAttribute('focusable', 'false');
+    svg.style.cssText = 'position:fixed;left:-9999px;top:-9999px;width:0;height:0;overflow:hidden;pointer-events:none;';
+    svg.innerHTML = `<defs>
+      <linearGradient id="pwa-grad-S" gradientUnits="userSpaceOnUse" x1="22" y1="4" x2="22" y2="32">
+        <stop offset="0%" stop-color="#fffbeb"/>
+        <stop offset="20%" stop-color="#ffd43b"/>
+        <stop offset="46%" stop-color="#ff6b1a"/>
+        <stop offset="72%" stop-color="#e11d48"/>
+        <stop offset="100%" stop-color="#881337"/>
+      </linearGradient>
+      <linearGradient id="pwa-grad-A" gradientUnits="userSpaceOnUse" x1="22" y1="4" x2="22" y2="32">
+        <stop offset="0%" stop-color="#fffef2"/>
+        <stop offset="25%" stop-color="#fde047"/>
+        <stop offset="53%" stop-color="#f59e0b"/>
+        <stop offset="78%" stop-color="#d97706"/>
+        <stop offset="100%" stop-color="#92400e"/>
+      </linearGradient>
+      <linearGradient id="pwa-grad-B" gradientUnits="userSpaceOnUse" x1="22" y1="4" x2="22" y2="32">
+        <stop offset="0%" stop-color="#faf5ff"/>
+        <stop offset="24%" stop-color="#d8b4fe"/>
+        <stop offset="52%" stop-color="#a855f7"/>
+        <stop offset="78%" stop-color="#7e22ce"/>
+        <stop offset="100%" stop-color="#4c1d95"/>
+      </linearGradient>
+      <linearGradient id="pwa-grad-C" gradientUnits="userSpaceOnUse" x1="22" y1="4" x2="22" y2="32">
+        <stop offset="0%" stop-color="#f0f9ff"/>
+        <stop offset="25%" stop-color="#7dd3fc"/>
+        <stop offset="54%" stop-color="#0ea5e9"/>
+        <stop offset="80%" stop-color="#0284c7"/>
+        <stop offset="100%" stop-color="#075985"/>
+      </linearGradient>
+      <linearGradient id="pwa-grad-D" gradientUnits="userSpaceOnUse" x1="22" y1="4" x2="22" y2="32">
+        <stop offset="0%" stop-color="#ffffff"/>
+        <stop offset="28%" stop-color="#cbd5e1"/>
+        <stop offset="56%" stop-color="#94a3b8"/>
+        <stop offset="82%" stop-color="#64748b"/>
+        <stop offset="100%" stop-color="#334155"/>
+      </linearGradient>
+      <linearGradient id="pwa-blade-S" gradientUnits="userSpaceOnUse" x1="0" y1="6" x2="0" y2="30">
+        <stop offset="0%" stop-color="#fef08a"/>
+        <stop offset="52%" stop-color="#f97316"/>
+        <stop offset="100%" stop-color="#be123c"/>
+      </linearGradient>
+      <linearGradient id="pwa-facet-hi" gradientUnits="userSpaceOnUse" x1="18" y1="3" x2="24" y2="21">
+        <stop offset="0%" stop-color="#ffffff" stop-opacity="0.56"/>
+        <stop offset="58%" stop-color="#ffffff" stop-opacity="0.14"/>
+        <stop offset="100%" stop-color="#ffffff" stop-opacity="0"/>
+      </linearGradient>
+      <linearGradient id="pwa-sheen-grad" gradientUnits="userSpaceOnUse" x1="0" y1="0" x2="18" y2="0">
+        <stop offset="0%" stop-color="#ffffff" stop-opacity="0"/>
+        <stop offset="45%" stop-color="#fffef0" stop-opacity="0.78"/>
+        <stop offset="100%" stop-color="#ffffff" stop-opacity="0"/>
+      </linearGradient>
+      ${TIERS.map((t) => `<clipPath id="pwa-clip-${t}" clipPathUnits="userSpaceOnUse"><path d="${RANK_SVG_PATHS[t]}" clip-rule="evenodd"/></clipPath>`).join('')}
+    </defs>`;
+    host.appendChild(svg);
+  }
+  ensureRankSvgDefs();
+
   function rankBadgeHtml(tier, size = 'md', interactive = false) {
     const k = String(tier || '').trim().toUpperCase();
     if (!TIERS.includes(k)) return '';
+    ensureRankSvgDefs();
     const meta = RANK_META[k];
-    return `<span class="pwa-rank is-${k} is-${size}${interactive ? ' is-interactive' : ''}" title="${meta ? meta.label : k + ' 级'}" aria-label="客户等级 ${k} 级"><span class="pwa-rank-wings"></span><span class="pwa-rank-frame"><span class="pwa-rank-core"><span class="pwa-rank-glyph-wrap"><span class="pwa-rank-glyph">${k}</span></span></span></span></span>`;
+    const st = RANK_SVG_STYLE[k];
+    const d = RANK_SVG_PATHS[k];
+    const isTiny = size === 'xs';
+    const rimW = isTiny ? 3.2 : (size === 'sm' ? 2.8 : 2.5);
+    const extraS = k === 'S'
+      ? `<g class="pwa-art-detail">
+           <polygon points="2.8,10.6 7.8,8.5 7.2,11.6 3.6,13.2" fill="url(#pwa-blade-S)" stroke="${st.rim}" stroke-width="0.9" stroke-linejoin="round"/>
+           <polygon points="4.1,15.0 7.7,13.6 7.3,15.8 4.8,16.8" fill="#fbbf24" opacity="0.9"/>
+           <polygon points="41.2,25.4 36.2,27.5 36.8,24.4 40.4,22.8" fill="url(#pwa-blade-S)" stroke="${st.rim}" stroke-width="0.9" stroke-linejoin="round"/>
+           <polygon points="39.9,21.0 36.3,22.4 36.7,20.2 39.2,19.2" fill="#fbbf24" opacity="0.9"/>
+         </g>
+         <path class="pwa-art-spark" d="M35.5 2.0 L36.3 4.6 L38.9 5.4 L36.3 6.2 L35.5 8.8 L34.7 6.2 L32.1 5.4 L34.7 4.6 Z" fill="#fffef2"/>`
+      : k === 'A'
+        ? `<polygon class="pwa-art-detail" points="22,21.8 23.6,23.5 22,25.2 20.4,23.5" fill="#fffbeb" opacity="0.92"/>
+           <path class="pwa-art-spark" d="M26.6 1.8 L27.2 3.8 L29.2 4.4 L27.2 5.0 L26.6 7.0 L26.0 5.0 L24.0 4.4 L26.0 3.8 Z" fill="#fef9c3" opacity="0.88"/>`
+        : '';
+    return `<span class="pwa-rank is-${k} is-${size}${interactive ? ' is-interactive' : ''}" title="${meta ? meta.label : k + ' 级'}" aria-label="客户等级 ${k} 级"><svg class="pwa-rank-svg" viewBox="0 0 44 36" aria-hidden="true" focusable="false"><g transform="translate(22 18) skewX(-11) translate(-22 -18)"><path d="${d}" fill-rule="evenodd" fill="${st.depth}" transform="translate(1.8 2.4)"/><path d="${d}" fill-rule="evenodd" fill="url(#pwa-grad-${k})" stroke="${st.rim}" stroke-width="${rimW}" stroke-linejoin="miter" stroke-miterlimit="3" paint-order="stroke fill"/><g clip-path="url(#pwa-clip-${k})"><polygon points="0,0 44,0 44,14.5 0,21.5" fill="url(#pwa-facet-hi)"/><path d="${d}" fill-rule="evenodd" fill="none" stroke="${st.lip}" stroke-opacity="${st.lipOp}" stroke-width="1.35" stroke-linejoin="miter"/>${isTiny ? '' : '<rect class="pwa-art-sheen" x="0" y="-4" width="18" height="44" fill="url(#pwa-sheen-grad)" transform="skewX(-18)"/>'}</g>${extraS}</g></svg></span>`;
   }
   window.WA_RANK_BADGE = rankBadgeHtml;
 
