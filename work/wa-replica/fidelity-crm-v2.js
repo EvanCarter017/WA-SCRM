@@ -36,11 +36,11 @@
   const TIERS = ['S', 'A', 'B', 'C', 'D'];
   const RANK_ORDER = { S: 0, A: 1, B: 2, C: 3, D: 4, '': 5 };
   const RANK_META = {
-    S: { label: 'S 级 · 巅峰 VIP', desc: '魔王绯红 · 最高价值大客' },
-    A: { label: 'A 级 · 核心高潜', desc: '至尊曜金 · 重点成交/复购' },
-    B: { label: 'B 级 · 优质客户', desc: '星辉电紫 · 稳定跟进培育' },
-    C: { label: 'C 级 · 常规线索', desc: '冰晶钴蓝 · 标准触达转化' },
-    D: { label: 'D 级 · 低意向', desc: '钛钢冷灰 · 低频观察留底' },
+    S: { label: 'S 级 · 核心大客', desc: '烫金 · 最高价值 VIP' },
+    A: { label: 'A 级 · 高潜重点', desc: '亮红 · 重点成交 / 复购' },
+    B: { label: 'B 级 · 优质培育', desc: '紫色 · 稳定跟进转化' },
+    C: { label: 'C 级 · 常规线索', desc: '绿色 · 标准触达维护' },
+    D: { label: 'D 级 · 初始留底', desc: '白银 · 低频观察筛选' },
   };
   const STATUS_DEFS = [
     ['converted', '已成交'],
@@ -97,19 +97,25 @@
     linkSearchResults: [],
   };
 
+  // Cohesive architectural stencil-blade monograms (upright 44×36, slanted -12° at render)
   const RANK_SVG_PATHS = {
-    S: 'M14 4 H35.4 L32.2 10.2 H17.4 L15.8 11.7 V13.5 L17.3 14.8 L30.8 15.6 L34.8 19.2 V26.8 L29.8 32 H8.4 L11.6 25.8 H26.6 L28.2 24.3 V22.5 L26.7 21.2 L13.2 20.4 L9.2 16.8 V9.2 Z',
-    A: 'M8.5 32 L18 4 H26 L35.5 32 H28.3 L26.6 26.2 H17.4 L15.7 32 Z M22 11.4 L18.8 20.8 H25.2 Z',
-    B: 'M10.5 4 H28.6 L33 8.2 V13.6 L29.6 17.2 L34 20.8 V27.4 L29.2 32 H10.5 Z M17.1 9.6 H25.2 L26.6 11 V13.4 L25.2 14.8 H17.1 Z M17.1 20.4 H25.9 L27.4 21.9 V24.7 L25.9 26.2 H17.1 Z',
-    C: 'M15.2 4 H33.8 L31.1 10.4 H18.4 L16.6 12.2 V23.8 L18.4 25.6 H31.1 L33.8 32 H15.2 L9.8 26.6 V9.4 Z',
-    D: 'M10 4 H27.4 L34.2 10.8 V25.2 L27.4 32 H10 Z M16.8 10.2 H24.8 L27.4 12.8 V23.2 L24.8 25.8 H16.8 Z',
+    // S: 180°-symmetric interlocking dual foil ribbon with diagonal center slash
+    S: 'M36.4 4 H14.4 L8.8 9.6 V15.8 L12.8 19.8 L19.6 20.2 L22.4 14.2 H17.2 L15.8 12.8 V11.2 L17.2 9.8 H32.8 Z M7.6 32 H29.6 L35.2 26.4 V20.2 L31.2 16.2 L24.4 15.8 L21.6 21.8 H26.8 L28.2 23.2 V24.8 L26.8 26.2 H11.2 Z',
+    // A: razor twin-blade arch with parallel left-sliced floating crossbar
+    A: 'M7.8 32 L18 4 H25.8 L36.2 32 H29 L27.1 26.4 H18.6 L20.2 21.2 H25.3 L22 11.4 L15 32 Z',
+    // B: chamfered vertical blade spine + detached angular twin bowls
+    B: 'M12 4 H16.6 V32 H9.8 V6.4 Z M19 4 H28.6 L33.4 8.4 V13.4 L29.8 16.8 L34.6 20.8 V27.2 L29.6 32 H19 V26.2 H26 L27.6 24.6 V22 L26 20.4 H19 V15 H25.2 L26.6 13.6 V11 L25.2 9.6 H19 Z',
+    // C: slanted open-blade arc split by a sleek diagonal waist slash
+    C: 'M34.4 4 L31.4 10.2 H18.6 L16.6 12.2 V16.2 L9.8 18.4 V9.8 L15.4 4 Z M9.8 21 L16.6 18.8 V23.8 L18.6 25.8 H31.4 L34.4 32 H15.4 L9.8 26.2 Z',
+    // D: matching chamfered vertical spine + detached polygonal sterling curve
+    D: 'M12 4 H16.6 V32 H9.8 V6.4 Z M19 4 H27.8 L34.6 10.8 V25.2 L27.8 32 H19 V25.8 H25 L27.8 23 V13 L25 10.2 H19 Z',
   };
   const RANK_SVG_STYLE = {
-    S: { depth: '#4a0411', rim: '#3b030c', lip: '#fef08a', lipOp: '0.88' },
-    A: { depth: '#5c2f03', rim: '#422006', lip: '#fef9c3', lipOp: '0.86' },
-    B: { depth: '#2b0d5c', rim: '#1d0842', lip: '#f3e8ff', lipOp: '0.82' },
-    C: { depth: '#082f49', rim: '#051f33', lip: '#e0f2fe', lipOp: '0.82' },
-    D: { depth: '#1e293b', rim: '#0f172a', lip: '#f8fafc', lipOp: '0.78' },
+    S: { depth: '#5c3105', rim: '#452303', lip: '#fffbeb', lipOp: '0.92' },
+    A: { depth: '#5e081c', rim: '#450514', lip: '#ffe4e6', lipOp: '0.86' },
+    B: { depth: '#2e1065', rim: '#1e0944', lip: '#f3e8ff', lipOp: '0.84' },
+    C: { depth: '#064e3b', rim: '#032e22', lip: '#d1fae5', lipOp: '0.84' },
+    D: { depth: '#334155', rim: '#1e293b', lip: '#ffffff', lipOp: '0.92' },
   };
 
   function ensureRankSvgDefs() {
@@ -128,54 +134,51 @@
     svg.setAttribute('focusable', 'false');
     svg.style.cssText = 'position:fixed;left:-9999px;top:-9999px;width:0;height:0;overflow:hidden;pointer-events:none;';
     svg.innerHTML = `<defs>
-      <linearGradient id="pwa-grad-S" gradientUnits="userSpaceOnUse" x1="22" y1="4" x2="22" y2="32">
-        <stop offset="0%" stop-color="#fffbeb"/>
-        <stop offset="20%" stop-color="#ffd43b"/>
-        <stop offset="46%" stop-color="#ff6b1a"/>
-        <stop offset="72%" stop-color="#e11d48"/>
+      <linearGradient id="pwa-grad-S" gradientUnits="userSpaceOnUse" x1="16" y1="4" x2="28" y2="32">
+        <stop offset="0%" stop-color="#fffef5"/>
+        <stop offset="22%" stop-color="#fde68a"/>
+        <stop offset="44%" stop-color="#f59e0b"/>
+        <stop offset="60%" stop-color="#b45309"/>
+        <stop offset="79%" stop-color="#fbbf24"/>
+        <stop offset="100%" stop-color="#78350f"/>
+      </linearGradient>
+      <linearGradient id="pwa-grad-A" gradientUnits="userSpaceOnUse" x1="18" y1="4" x2="26" y2="32">
+        <stop offset="0%" stop-color="#fff1f2"/>
+        <stop offset="20%" stop-color="#fb7185"/>
+        <stop offset="47%" stop-color="#ef4444"/>
+        <stop offset="74%" stop-color="#dc2626"/>
         <stop offset="100%" stop-color="#881337"/>
       </linearGradient>
-      <linearGradient id="pwa-grad-A" gradientUnits="userSpaceOnUse" x1="22" y1="4" x2="22" y2="32">
-        <stop offset="0%" stop-color="#fffef2"/>
-        <stop offset="25%" stop-color="#fde047"/>
-        <stop offset="53%" stop-color="#f59e0b"/>
-        <stop offset="78%" stop-color="#d97706"/>
-        <stop offset="100%" stop-color="#92400e"/>
-      </linearGradient>
-      <linearGradient id="pwa-grad-B" gradientUnits="userSpaceOnUse" x1="22" y1="4" x2="22" y2="32">
+      <linearGradient id="pwa-grad-B" gradientUnits="userSpaceOnUse" x1="18" y1="4" x2="26" y2="32">
         <stop offset="0%" stop-color="#faf5ff"/>
-        <stop offset="24%" stop-color="#d8b4fe"/>
-        <stop offset="52%" stop-color="#a855f7"/>
-        <stop offset="78%" stop-color="#7e22ce"/>
+        <stop offset="22%" stop-color="#e9d5ff"/>
+        <stop offset="50%" stop-color="#a855f7"/>
+        <stop offset="76%" stop-color="#7e22ce"/>
         <stop offset="100%" stop-color="#4c1d95"/>
       </linearGradient>
-      <linearGradient id="pwa-grad-C" gradientUnits="userSpaceOnUse" x1="22" y1="4" x2="22" y2="32">
-        <stop offset="0%" stop-color="#f0f9ff"/>
-        <stop offset="25%" stop-color="#7dd3fc"/>
-        <stop offset="54%" stop-color="#0ea5e9"/>
-        <stop offset="80%" stop-color="#0284c7"/>
-        <stop offset="100%" stop-color="#075985"/>
+      <linearGradient id="pwa-grad-C" gradientUnits="userSpaceOnUse" x1="18" y1="4" x2="26" y2="32">
+        <stop offset="0%" stop-color="#ecfdf5"/>
+        <stop offset="22%" stop-color="#6ee7b7"/>
+        <stop offset="50%" stop-color="#10b981"/>
+        <stop offset="76%" stop-color="#059669"/>
+        <stop offset="100%" stop-color="#065f46"/>
       </linearGradient>
-      <linearGradient id="pwa-grad-D" gradientUnits="userSpaceOnUse" x1="22" y1="4" x2="22" y2="32">
+      <linearGradient id="pwa-grad-D" gradientUnits="userSpaceOnUse" x1="16" y1="4" x2="28" y2="32">
         <stop offset="0%" stop-color="#ffffff"/>
-        <stop offset="28%" stop-color="#cbd5e1"/>
-        <stop offset="56%" stop-color="#94a3b8"/>
-        <stop offset="82%" stop-color="#64748b"/>
-        <stop offset="100%" stop-color="#334155"/>
+        <stop offset="24%" stop-color="#f1f5f9"/>
+        <stop offset="45%" stop-color="#cbd5e1"/>
+        <stop offset="61%" stop-color="#64748b"/>
+        <stop offset="80%" stop-color="#e2e8f0"/>
+        <stop offset="100%" stop-color="#475569"/>
       </linearGradient>
-      <linearGradient id="pwa-blade-S" gradientUnits="userSpaceOnUse" x1="0" y1="6" x2="0" y2="30">
-        <stop offset="0%" stop-color="#fef08a"/>
-        <stop offset="52%" stop-color="#f97316"/>
-        <stop offset="100%" stop-color="#be123c"/>
-      </linearGradient>
-      <linearGradient id="pwa-facet-hi" gradientUnits="userSpaceOnUse" x1="18" y1="3" x2="24" y2="21">
-        <stop offset="0%" stop-color="#ffffff" stop-opacity="0.56"/>
-        <stop offset="58%" stop-color="#ffffff" stop-opacity="0.14"/>
+      <linearGradient id="pwa-facet-hi" gradientUnits="userSpaceOnUse" x1="18" y1="3" x2="24" y2="20">
+        <stop offset="0%" stop-color="#ffffff" stop-opacity="0.52"/>
+        <stop offset="56%" stop-color="#ffffff" stop-opacity="0.12"/>
         <stop offset="100%" stop-color="#ffffff" stop-opacity="0"/>
       </linearGradient>
       <linearGradient id="pwa-sheen-grad" gradientUnits="userSpaceOnUse" x1="0" y1="0" x2="18" y2="0">
         <stop offset="0%" stop-color="#ffffff" stop-opacity="0"/>
-        <stop offset="45%" stop-color="#fffef0" stop-opacity="0.78"/>
+        <stop offset="45%" stop-color="#fffef4" stop-opacity="0.78"/>
         <stop offset="100%" stop-color="#ffffff" stop-opacity="0"/>
       </linearGradient>
       ${TIERS.map((t) => `<clipPath id="pwa-clip-${t}" clipPathUnits="userSpaceOnUse"><path d="${RANK_SVG_PATHS[t]}" clip-rule="evenodd"/></clipPath>`).join('')}
@@ -192,20 +195,11 @@
     const st = RANK_SVG_STYLE[k];
     const d = RANK_SVG_PATHS[k];
     const isTiny = size === 'xs';
-    const rimW = isTiny ? 3.2 : (size === 'sm' ? 2.8 : 2.5);
-    const extraS = k === 'S'
-      ? `<g class="pwa-art-detail">
-           <polygon points="2.8,10.6 7.8,8.5 7.2,11.6 3.6,13.2" fill="url(#pwa-blade-S)" stroke="${st.rim}" stroke-width="0.9" stroke-linejoin="round"/>
-           <polygon points="4.1,15.0 7.7,13.6 7.3,15.8 4.8,16.8" fill="#fbbf24" opacity="0.9"/>
-           <polygon points="41.2,25.4 36.2,27.5 36.8,24.4 40.4,22.8" fill="url(#pwa-blade-S)" stroke="${st.rim}" stroke-width="0.9" stroke-linejoin="round"/>
-           <polygon points="39.9,21.0 36.3,22.4 36.7,20.2 39.2,19.2" fill="#fbbf24" opacity="0.9"/>
-         </g>
-         <path class="pwa-art-spark" d="M35.5 2.0 L36.3 4.6 L38.9 5.4 L36.3 6.2 L35.5 8.8 L34.7 6.2 L32.1 5.4 L34.7 4.6 Z" fill="#fffef2"/>`
-      : k === 'A'
-        ? `<polygon class="pwa-art-detail" points="22,21.8 23.6,23.5 22,25.2 20.4,23.5" fill="#fffbeb" opacity="0.92"/>
-           <path class="pwa-art-spark" d="M26.6 1.8 L27.2 3.8 L29.2 4.4 L27.2 5.0 L26.6 7.0 L26.0 5.0 L24.0 4.4 L26.0 3.8 Z" fill="#fef9c3" opacity="0.88"/>`
-        : '';
-    return `<span class="pwa-rank is-${k} is-${size}${interactive ? ' is-interactive' : ''}" title="${meta ? meta.label : k + ' 级'}" aria-label="客户等级 ${k} 级"><svg class="pwa-rank-svg" viewBox="0 0 44 36" aria-hidden="true" focusable="false"><g transform="translate(22 18) skewX(-11) translate(-22 -18)"><path d="${d}" fill-rule="evenodd" fill="${st.depth}" transform="translate(1.8 2.4)"/><path d="${d}" fill-rule="evenodd" fill="url(#pwa-grad-${k})" stroke="${st.rim}" stroke-width="${rimW}" stroke-linejoin="miter" stroke-miterlimit="3" paint-order="stroke fill"/><g clip-path="url(#pwa-clip-${k})"><polygon points="0,0 44,0 44,14.5 0,21.5" fill="url(#pwa-facet-hi)"/><path d="${d}" fill-rule="evenodd" fill="none" stroke="${st.lip}" stroke-opacity="${st.lipOp}" stroke-width="1.35" stroke-linejoin="miter"/>${isTiny ? '' : '<rect class="pwa-art-sheen" x="0" y="-4" width="18" height="44" fill="url(#pwa-sheen-grad)" transform="skewX(-18)"/>'}</g>${extraS}</g></svg></span>`;
+    const rimW = isTiny ? 2.2 : (size === 'sm' ? 2.0 : 1.85);
+    const spark = k === 'S'
+      ? '<path class="pwa-art-spark" d="M36.0 1.8 L36.6 3.8 L38.6 4.4 L36.6 5.0 L36.0 7.0 L35.4 5.0 L33.4 4.4 L35.4 3.8 Z" fill="#fffdf0"/>'
+      : '';
+    return `<span class="pwa-rank is-${k} is-${size}${interactive ? ' is-interactive' : ''}" title="${meta ? meta.label : k + ' 级'}" aria-label="客户等级 ${k} 级"><svg class="pwa-rank-svg" viewBox="0 0 44 36" aria-hidden="true" focusable="false"><g transform="translate(22 18) skewX(-12) translate(-22 -18)"><path d="${d}" fill-rule="evenodd" fill="${st.depth}" transform="translate(1.4 2.0)"/><path d="${d}" fill-rule="evenodd" fill="url(#pwa-grad-${k})" stroke="${st.rim}" stroke-width="${rimW}" stroke-linejoin="miter" stroke-miterlimit="3" paint-order="stroke fill"/><g clip-path="url(#pwa-clip-${k})"><polygon points="0,0 44,0 44,14 0,21" fill="url(#pwa-facet-hi)"/><path d="${d}" fill-rule="evenodd" fill="none" stroke="${st.lip}" stroke-opacity="${st.lipOp}" stroke-width="1.25" stroke-linejoin="miter"/>${isTiny ? '' : '<rect class="pwa-art-sheen" x="0" y="-4" width="18" height="44" fill="url(#pwa-sheen-grad)"/>'}</g>${spark}</g></svg></span>`;
   }
   window.WA_RANK_BADGE = rankBadgeHtml;
 
