@@ -3716,8 +3716,8 @@ svg.tech-viz-ring { width:var(--fid-px-72); height:var(--fid-px-72); min-width:v
  * D = 白银 (Sterling Silver)       — Zero box/shield, restrained luxury sheen
  * ========================================================================== */
 .pwa-rank {
-  --rk-w: var(--fid-px-34);
-  --rk-h: var(--fid-px-28);
+  --rk-w: var(--fid-px-26);
+  --rk-h: var(--fid-px-33);
   position: relative;
   display: inline-flex;
   align-items: center;
@@ -3731,12 +3731,12 @@ svg.tech-viz-ring { width:var(--fid-px-72); height:var(--fid-px-72); min-width:v
   background: transparent;
   transition: transform .16s cubic-bezier(.22,1,.36,1), filter .16s ease;
 }
-.pwa-rank.is-xs { --rk-w: var(--fid-px-20); --rk-h: var(--fid-px-16); }
-.pwa-rank.is-sm { --rk-w: var(--fid-px-24); --rk-h: var(--fid-px-20); }
-.pwa-rank.is-md { --rk-w: var(--fid-px-35); --rk-h: var(--fid-px-29); }
-.pwa-rank.is-lg { --rk-w: var(--fid-px-56); --rk-h: var(--fid-px-46); }
-.pwa-rank.is-S.is-md { --rk-w: var(--fid-px-36); --rk-h: var(--fid-px-30); }
-.pwa-rank.is-S.is-lg { --rk-w: var(--fid-px-60); --rk-h: var(--fid-px-49); }
+.pwa-rank.is-xs { --rk-w: var(--fid-px-15); --rk-h: var(--fid-px-19); }
+.pwa-rank.is-sm { --rk-w: var(--fid-px-19); --rk-h: var(--fid-px-24); }
+.pwa-rank.is-md { --rk-w: var(--fid-px-27); --rk-h: var(--fid-px-34); }
+.pwa-rank.is-lg { --rk-w: var(--fid-px-44); --rk-h: var(--fid-px-56); }
+.pwa-rank.is-S.is-md { --rk-w: var(--fid-px-28); --rk-h: var(--fid-px-35); }
+.pwa-rank.is-S.is-lg { --rk-w: var(--fid-px-46); --rk-h: var(--fid-px-58); }
 .pwa-rank-svg {
   display: block;
   width: 100%;

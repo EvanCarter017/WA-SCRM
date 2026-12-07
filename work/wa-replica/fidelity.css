@@ -3275,8 +3275,8 @@ svg.tech-viz-ring { width:72px; height:72px; min-width:72px; min-height:72px; fl
  * D = 白银 (Sterling Silver)       — Zero box/shield, restrained luxury sheen
  * ========================================================================== */
 .pwa-rank {
-  --rk-w: 34px;
-  --rk-h: 28px;
+  --rk-w: 26px;
+  --rk-h: 33px;
   position: relative;
   display: inline-flex;
   align-items: center;
@@ -3290,12 +3290,12 @@ svg.tech-viz-ring { width:72px; height:72px; min-width:72px; min-height:72px; fl
   background: transparent;
   transition: transform .16s cubic-bezier(.22,1,.36,1), filter .16s ease;
 }
-.pwa-rank.is-xs { --rk-w: 20px; --rk-h: 16px; }
-.pwa-rank.is-sm { --rk-w: 24px; --rk-h: 20px; }
-.pwa-rank.is-md { --rk-w: 35px; --rk-h: 29px; }
-.pwa-rank.is-lg { --rk-w: 56px; --rk-h: 46px; }
-.pwa-rank.is-S.is-md { --rk-w: 36px; --rk-h: 30px; }
-.pwa-rank.is-S.is-lg { --rk-w: 60px; --rk-h: 49px; }
+.pwa-rank.is-xs { --rk-w: 15px; --rk-h: 19px; }
+.pwa-rank.is-sm { --rk-w: 19px; --rk-h: 24px; }
+.pwa-rank.is-md { --rk-w: 27px; --rk-h: 34px; }
+.pwa-rank.is-lg { --rk-w: 44px; --rk-h: 56px; }
+.pwa-rank.is-S.is-md { --rk-w: 28px; --rk-h: 35px; }
+.pwa-rank.is-S.is-lg { --rk-w: 46px; --rk-h: 58px; }
 .pwa-rank-svg {
   display: block;
   width: 100%;
