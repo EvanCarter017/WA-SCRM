@@ -3,6 +3,7 @@
 const crypto = require('node:crypto');
 const { withTransaction } = require('./crm-hub-db.cjs');
 const {
+  normalizeMediaBuyer,
   normalizeDomain,
   normalizeEmail,
   normalizePhone,
@@ -23,6 +24,7 @@ const VALID_EXPLICIT_TIERS = new Set(['S', 'A', 'B', 'C', 'D']);
 const DWELL_THRESHOLD_SEC = 60;
 const TIER_BACKFILL_KEY = 'tier_default_d_backfill_v1';
 const ZERO_PAID_FIX_KEY = 'tier_zero_paid_fix_v1';
+const MERGE_LAOMAO_KEY = 'merge_laomao_to_guanghui_v1';
 const VALID_MANUAL_CURRENCIES = new Set(['USD', 'EUR', 'GBP', 'CAD', 'AUD']);
 const VALID_MANUAL_FULFILL = new Set(['delivered', 'in_transit', 'label_created', 'unfulfilled']);
 
@@ -426,6 +428,109 @@ function createCrmHubService(db, opts = {}) {
     return { skipped: false, fixedCount: fixed.length, fixed };
   }
 
+  function runMergeLaomaoToGuanghui() {
+    const done = db.prepare(`SELECT value FROM crm_sync_state WHERE key = ?`).get(MERGE_LAOMAO_KEY);
+    if (done) return { skipped: true, info: safeJsonParse(done.value, {}) };
+
+    const nowIso = new Date().toISOString();
+    const counts = {};
+    let ran = false;
+    withTransaction(db, () => {
+      const again = db.prepare(`SELECT value FROM crm_sync_state WHERE key = ?`).get(MERGE_LAOMAO_KEY);
+      if (again) return;
+      ran = true;
+
+      // Retired buyer alias 'laomao' / '老毛' (s0009 korgavex.com) -> 'guanghui' (光辉).
+      // NOTE: 'yang' (阳 / s0007 rovkazar.com) is an active separate employee and is NEVER touched.
+      counts.stores = db.prepare(`
+        UPDATE crm_stores
+        SET media_buyer = 'guanghui', media_buyer_label = '光辉', assigned_site = 'guanghui', updated_at = ?
+        WHERE store_id = 's0009'
+          OR lower(media_buyer) IN ('laomao', '老毛')
+          OR lower(assigned_site) IN ('laomao', '老毛')
+      `).run(nowIso).changes;
+
+      counts.customersBuyer = db.prepare(`
+        UPDATE crm_customers SET media_buyer = 'guanghui'
+        WHERE lower(media_buyer) IN ('laomao', '老毛')
+      `).run().changes;
+
+      counts.customersOwner = db.prepare(`
+        UPDATE crm_customers SET assigned_owner = 'guanghui', assigned_owner_name = '光辉'
+        WHERE lower(assigned_owner) IN ('laomao', '老毛')
+      `).run().changes;
+
+      counts.customersLegacySite = db.prepare(`
+        UPDATE crm_customers SET legacy_site = 'guanghui'
+        WHERE lower(legacy_site) IN ('laomao', '老毛')
+      `).run().changes;
+
+      counts.storeTouchpoints = db.prepare(`
+        UPDATE crm_store_touchpoints SET media_buyer = 'guanghui'
+        WHERE store_id = 's0009' OR lower(media_buyer) IN ('laomao', '老毛')
+      `).run().changes;
+
+      counts.orders = db.prepare(`
+        UPDATE scrm_orders_mirror SET media_buyer = 'guanghui'
+        WHERE store_id = 's0009' OR lower(media_buyer) IN ('laomao', '老毛')
+      `).run().changes;
+
+      counts.fingerprints = db.prepare(`
+        UPDATE crm_customer_fingerprints SET media_buyer = 'guanghui'
+        WHERE store_id = 's0009' OR lower(media_buyer) IN ('laomao', '老毛')
+      `).run().changes;
+
+      counts.todos = db.prepare(`
+        UPDATE crm_todos SET assigned_site = 'guanghui'
+        WHERE store_id = 's0009' OR lower(assigned_site) IN ('laomao', '老毛')
+      `).run().changes;
+
+      counts.notifications = db.prepare(`
+        UPDATE crm_notifications SET target_owner = 'guanghui'
+        WHERE lower(target_owner) IN ('laomao', '老毛')
+      `).run().changes;
+
+      counts.legacyManualOrders = db.prepare(`
+        UPDATE legacy_manual_orders SET source_site = 'guanghui'
+        WHERE lower(source_site) IN ('laomao', '老毛')
+      `).run().changes;
+
+      counts.userStoreBindingsDeleted = db.prepare(`
+        DELETE FROM crm_user_store_bindings
+        WHERE lower(username) IN ('laomao', '老毛')
+      `).run().changes;
+
+      db.prepare(`
+        INSERT OR IGNORE INTO crm_customer_collaborators(customer_id, username, granted_by, created_at)
+        SELECT customer_id, 'guanghui', granted_by, created_at
+        FROM crm_customer_collaborators
+        WHERE lower(username) IN ('laomao', '老毛')
+      `).run();
+      counts.collaborators = db.prepare(`
+        DELETE FROM crm_customer_collaborators
+        WHERE lower(username) IN ('laomao', '老毛')
+      `).run().changes;
+
+      db.prepare(`
+        INSERT OR IGNORE INTO crm_wa_touchpoints(customer_id, site_id, wa_chat_id, legacy_customer_id, last_message_at, last_preview, last_side)
+        SELECT customer_id, 'guanghui', wa_chat_id, legacy_customer_id, last_message_at, last_preview, last_side
+        FROM crm_wa_touchpoints
+        WHERE lower(site_id) IN ('laomao', '老毛')
+      `).run();
+      counts.waTouchpoints = db.prepare(`
+        DELETE FROM crm_wa_touchpoints
+        WHERE lower(site_id) IN ('laomao', '老毛')
+      `).run().changes;
+
+      db.prepare(`
+        INSERT INTO crm_sync_state(key, value, updated_at) VALUES (?, ?, ?)
+        ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at
+      `).run(MERGE_LAOMAO_KEY, JSON.stringify({ ranAt: nowIso, counts }), nowIso);
+    });
+    if (!ran) return { skipped: true, info: {} };
+    return { skipped: false, counts };
+  }
+
   function resolveStore(rawStoreId, rawStoreDomain) {
     const dom = normalizeDomain(rawStoreDomain);
     const sid = String(rawStoreId || '').trim();
@@ -433,12 +538,19 @@ function createCrmHubService(db, opts = {}) {
     if (sid) row = db.prepare(`SELECT * FROM crm_stores WHERE store_id = ?`).get(sid);
     if (!row && dom) row = db.prepare(`SELECT * FROM crm_stores WHERE store_domain = ?`).get(dom);
     if (row) {
+      const normBuyer = normalizeMediaBuyer(row.media_buyer);
+      const normSite = normalizeMediaBuyer(row.assigned_site || row.media_buyer);
+      const rawBuyerLow = String(row.media_buyer || '').trim().toLowerCase();
+      const buyerLabel =
+        normBuyer === 'guanghui' && (row.media_buyer_label === '老毛' || rawBuyerLow === 'laomao' || rawBuyerLow === '老毛')
+          ? '光辉'
+          : (row.media_buyer_label || normBuyer);
       return {
         storeId: row.store_id,
         storeDomain: row.store_domain,
-        mediaBuyer: row.media_buyer,
-        mediaBuyerLabel: row.media_buyer_label || row.media_buyer,
-        assignedSite: row.assigned_site || row.media_buyer,
+        mediaBuyer: normBuyer,
+        mediaBuyerLabel: buyerLabel,
+        assignedSite: normSite,
         apiBaseUrl: row.api_base_url,
         webhookSecret: row.webhook_secret || storefrontSecret,
       };
@@ -597,6 +709,7 @@ function createCrmHubService(db, opts = {}) {
     const normPhone = normalizePhone(phone);
     const normEmail = normalizeEmail(email);
     const store = resolveStore(storeId, storeDomain);
+    const normMediaBuyer = normalizeMediaBuyer(mediaBuyer) || store.mediaBuyer || '';
     const cleanStoreCid = storeCustomerId ? String(storeCustomerId).trim() : null;
     const storeCidKey = cleanStoreCid && store.storeDomain ? `${store.storeDomain}:${cleanStoreCid}` : null;
 
@@ -673,7 +786,7 @@ function createCrmHubService(db, opts = {}) {
         birthday || null,
         language ? String(language).trim() : null,
         address ? JSON.stringify(address) : null,
-        mediaBuyer || store.mediaBuyer || '',
+        normMediaBuyer,
         waStatus || (normPhone ? 'unknown' : 'unregistered'),
         JSON.stringify(Array.from(new Set(incomingTags))),
         nowIso,
@@ -710,7 +823,7 @@ function createCrmHubService(db, opts = {}) {
         birthday || null,
         language ? String(language).trim() : null,
         address ? JSON.stringify(address) : null,
-        mediaBuyer || store.mediaBuyer || '',
+        normMediaBuyer,
         waStatus || '',
         waStatus || existing.wa_status,
         JSON.stringify(mergedTags),
@@ -735,7 +848,7 @@ function createCrmHubService(db, opts = {}) {
           media_buyer = CASE WHEN excluded.media_buyer != '' THEN excluded.media_buyer ELSE crm_store_touchpoints.media_buyer END,
           store_customer_id = COALESCE(excluded.store_customer_id, crm_store_touchpoints.store_customer_id),
           last_seen_at = excluded.last_seen_at
-      `).run(targetId, store.storeId, store.storeDomain, mediaBuyer || store.mediaBuyer || '', cleanStoreCid, nowIso, nowIso);
+      `).run(targetId, store.storeId, store.storeDomain, normMediaBuyer, cleanStoreCid, nowIso, nowIso);
     }
 
     if (siteIdForWa) {
@@ -973,7 +1086,7 @@ function createCrmHubService(db, opts = {}) {
         birthday: snap.birthday || null,
         language: snap.language || null,
         address: snap.address || null,
-        mediaBuyer: snap.mediaBuyer || store.mediaBuyer,
+        mediaBuyer: normalizeMediaBuyer(snap.mediaBuyer) || store.mediaBuyer,
         tags: snap.tags,
         nowIso,
       });
@@ -1027,7 +1140,7 @@ function createCrmHubService(db, opts = {}) {
         store.storeId,
         store.storeDomain,
         cleanStoreCid,
-        snap.mediaBuyer || store.mediaBuyer || '',
+        normalizeMediaBuyer(snap.mediaBuyer) || store.mediaBuyer || '',
         snap.attribution ? JSON.stringify(snap.attribution) : null,
         toIsoUtc(snap.firstVisitedAt, null),
         toIsoUtc(snap.lastVisitedAt, null),
@@ -1190,7 +1303,7 @@ function createCrmHubService(db, opts = {}) {
         storeCustomerId: custIdInfo.storeCustomerId,
         name: custIdInfo.name || order.shippingAddress?.name,
         address: order.shippingAddress || null,
-        mediaBuyer: order.mediaBuyer || store.mediaBuyer,
+        mediaBuyer: normalizeMediaBuyer(order.mediaBuyer) || store.mediaBuyer,
         nowIso,
       });
       const cid = resolved.customerId;
@@ -1285,7 +1398,7 @@ function createCrmHubService(db, opts = {}) {
         String(order.refundedAmount || '0.00'),
         String(order.currency || 'USD'),
         String(order.paymentMethod || ''),
-        order.mediaBuyer || store.mediaBuyer || '',
+        normalizeMediaBuyer(order.mediaBuyer) || store.mediaBuyer || '',
         order.placedAt || null,
         order.paidAt || null,
         order.shippedAt || null,
@@ -2627,7 +2740,7 @@ function createCrmHubService(db, opts = {}) {
     const actorLabel = user.name || user.username;
     const noteText = [userNote, `补录人：${actorLabel}`].filter(Boolean).join(' ｜ ');
     const items = itemSummary ? [{ title: itemSummary, qty: 1, price: amountStr }] : [];
-    const ownerBuyer = root.assigned_owner || (user.role === 'agent' ? (user.site || user.username) : '') || root.media_buyer || '';
+    const ownerBuyer = normalizeMediaBuyer(root.assigned_owner || (user.role === 'agent' ? (user.site || user.username) : '') || root.media_buyer || '');
     const nowIso = new Date().toISOString();
     const upgradeToS = Boolean(payload.upgradeToS);
 
@@ -2863,7 +2976,7 @@ function createCrmHubService(db, opts = {}) {
     `).run(
       patch.apiBaseUrl !== undefined ? String(patch.apiBaseUrl).trim() : existing.api_base_url,
       patch.webhookSecret !== undefined ? String(patch.webhookSecret).trim() : existing.webhook_secret,
-      patch.assignedSite !== undefined ? String(patch.assignedSite).trim() : existing.assigned_site,
+      patch.assignedSite !== undefined ? normalizeMediaBuyer(patch.assignedSite) : existing.assigned_site,
       new Date().toISOString(),
       storeId
     );
@@ -3525,6 +3638,7 @@ function createCrmHubService(db, opts = {}) {
   if (opts.autoBackfillTier !== false) {
     try { runOneTimeTierBackfill(); } catch {}
     try { runZeroPaidTierCleanup(); } catch {}
+    try { runMergeLaomaoToGuanghui(); } catch {}
   }
 
   return {
@@ -3532,6 +3646,7 @@ function createCrmHubService(db, opts = {}) {
     TIER_RANK,
     runOneTimeTierBackfill,
     runZeroPaidTierCleanup,
+    runMergeLaomaoToGuanghui,
     resolveCluster,
     getUserBoundStoreIds,
     setUserBoundStoreIds,

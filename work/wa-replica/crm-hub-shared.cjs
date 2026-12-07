@@ -7,10 +7,22 @@ const PRESET_STORES = Object.freeze([
   { storeId: 's0006', storeDomain: 'sarnovea.com', mediaBuyer: 'lijun', mediaBuyerLabel: '李军', assignedSite: 'lijun', adminDomain: 's0006.vialcoveresearch.com', apiBaseUrl: 'https://www.sarnovea.com' },
   { storeId: 's0007', storeDomain: 'rovkazar.com', mediaBuyer: 'yang', mediaBuyerLabel: '阳', assignedSite: 'yang', adminDomain: 's0007.vialcoveresearch.com', apiBaseUrl: 'https://www.rovkazar.com' },
   { storeId: 's0008', storeDomain: 'lumornea.com', mediaBuyer: 'guanghui', mediaBuyerLabel: '光辉', assignedSite: 'guanghui', adminDomain: 's0008.vialcoveresearch.com', apiBaseUrl: 'https://www.lumornea.com' },
-  { storeId: 's0009', storeDomain: 'korgavex.com', mediaBuyer: 'laomao', mediaBuyerLabel: '老毛', assignedSite: 'laomao', adminDomain: 's0009.vialcoveresearch.com', apiBaseUrl: 'https://www.korgavex.com' },
+  { storeId: 's0009', storeDomain: 'korgavex.com', mediaBuyer: 'guanghui', mediaBuyerLabel: '光辉', assignedSite: 'guanghui', adminDomain: 's0009.vialcoveresearch.com', apiBaseUrl: 'https://www.korgavex.com' },
   { storeId: 's0010', storeDomain: 'dalhoben.com', mediaBuyer: 'mangguo', mediaBuyerLabel: '芒果', assignedSite: 'mango', adminDomain: 's0010.vialcoveresearch.com', apiBaseUrl: 'https://www.dalhoben.com' },
   { storeId: 'v2', storeDomain: 'v2.vialcovepeptides.com', mediaBuyer: 'digua', mediaBuyerLabel: '旗舰站 v2', assignedSite: 'digua', adminDomain: 'vialcoveresearch.com', apiBaseUrl: 'https://v2.vialcovepeptides.com' },
 ]);
+
+const RETIRED_MEDIA_BUYER_MAP = Object.freeze({
+  laomao: 'guanghui',
+  '老毛': 'guanghui',
+});
+
+function normalizeMediaBuyer(raw) {
+  if (raw === null || raw === undefined) return '';
+  const s = String(raw).trim();
+  if (!s) return '';
+  return RETIRED_MEDIA_BUYER_MAP[s.toLowerCase()] || s;
+}
 
 function normalizeDomain(raw) {
   if (!raw || typeof raw !== 'string') return '';
@@ -166,6 +178,8 @@ function verifyHmacRequest({
 
 module.exports = {
   PRESET_STORES,
+  RETIRED_MEDIA_BUYER_MAP,
+  normalizeMediaBuyer,
   normalizeDomain,
   normalizeEmail,
   normalizePhone,

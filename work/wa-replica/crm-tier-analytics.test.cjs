@@ -882,3 +882,168 @@ test('6. Broadcast notifications enforce touchpoint access & existing paid order
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('7. Retired laomao (s0009) merges idempotently into guanghui without touching yang (s0007), and inbound aliases normalize', async () => {
+  const dir = mkTmpDir();
+  const app = await bootApp(dir);
+  try {
+    await app.site.auth.createUser({ username: 'guanghui', role: 'agent', name: '光辉', site: 'guanghui', password: 'UserPass123!', mustChange: false });
+    await app.site.auth.createUser({ username: 'yang', role: 'agent', name: '阳', site: 'yang', password: 'UserPass123!', mustChange: false });
+    const ghCookie = await app.login('guanghui', 'UserPass123!');
+    const yangCookie = await app.login('yang', 'UserPass123!');
+    const db = app.crm.db;
+    const nowIso = new Date().toISOString();
+
+    // Preset store s0009 starts assigned to guanghui; simulate legacy pre-merge laomao DB state
+    const presetS0009 = db.prepare(`SELECT media_buyer, media_buyer_label, assigned_site FROM crm_stores WHERE store_id = 's0009'`).get();
+    assert.equal(presetS0009.media_buyer, 'guanghui');
+    assert.equal(presetS0009.media_buyer_label, '光辉');
+    assert.equal(presetS0009.assigned_site, 'guanghui');
+
+    db.prepare(`DELETE FROM crm_sync_state WHERE key = 'merge_laomao_to_guanghui_v1'`).run();
+    db.prepare(`UPDATE crm_stores SET media_buyer = 'laomao', media_buyer_label = '老毛', assigned_site = 'laomao' WHERE store_id = 's0009'`).run();
+    db.prepare(`INSERT INTO crm_user_store_bindings(username, store_id, created_at) VALUES ('laomao', 's0009', ?)`).run(nowIso);
+
+    // Seed retired laomao customer across all tables
+    db.prepare(`
+      INSERT INTO crm_customers(id, name, primary_phone, media_buyer, assigned_owner, assigned_owner_name, legacy_site, tier, created_at, updated_at)
+      VALUES ('cust_lm_1', 'Legacy LM Buyer', '+17875550901', 'laomao', 'laomao', '老毛', 'laomao', 'B', ?, ?)
+    `).run(nowIso, nowIso);
+    db.prepare(`INSERT INTO crm_customer_identities(kind, normalized_value, customer_id, created_at) VALUES ('phone', '+17875550901', 'cust_lm_1', ?)`).run(nowIso);
+    db.prepare(`
+      INSERT INTO crm_store_touchpoints(customer_id, store_id, store_domain, media_buyer, first_seen_at, last_seen_at)
+      VALUES ('cust_lm_1', 's0009', 'korgavex.com', 'laomao', ?, ?)
+    `).run(nowIso, nowIso);
+    db.prepare(`
+      INSERT INTO scrm_orders_mirror(oms_order_id, customer_id, record_kind, store_id, store_domain, order_number, order_status, amount, media_buyer, updated_at, synced_at)
+      VALUES ('s0009:ord_lm_1', 'cust_lm_1', 'order', 's0009', 'korgavex.com', 'KV-901', 'paid', '180.00', 'laomao', ?, ?)
+    `).run(nowIso, nowIso);
+    db.prepare(`
+      INSERT INTO crm_customer_fingerprints(customer_id, store_id, store_domain, media_buyer, updated_at, synced_at)
+      VALUES ('cust_lm_1', 's0009', 'korgavex.com', 'laomao', ?, ?)
+    `).run(nowIso, nowIso);
+    db.prepare(`
+      INSERT INTO crm_todos(id, customer_id, store_id, assigned_site, kind, status, title, created_at, updated_at)
+      VALUES ('td_lm_1', 'cust_lm_1', 's0009', 'laomao', 'manual', 'active', 'Follow up', ?, ?)
+    `).run(nowIso, nowIso);
+    db.prepare(`
+      INSERT INTO crm_notifications(id, kind, customer_id, store_id, target_owner, is_broadcast, status, title, created_at, updated_at)
+      VALUES ('ntf_lm_1', 'tier_upgrade_suggestion', 'cust_lm_1', 's0009', 'laomao', 0, 'dismissed', 'Old LM', ?, ?)
+    `).run(nowIso, nowIso);
+
+    // Seed active separate employee yang (s0007 rovkazar.com) — MUST remain 100% untouched!
+    db.prepare(`
+      INSERT INTO crm_customers(id, name, primary_phone, media_buyer, assigned_owner, assigned_owner_name, legacy_site, tier, created_at, updated_at)
+      VALUES ('cust_yang_1', 'Active Yang Buyer', '+17875550902', 'yang', 'yang', '阳', 'yang', 'A', ?, ?)
+    `).run(nowIso, nowIso);
+    db.prepare(`INSERT INTO crm_customer_identities(kind, normalized_value, customer_id, created_at) VALUES ('phone', '+17875550902', 'cust_yang_1', ?)`).run(nowIso);
+    db.prepare(`
+      INSERT INTO crm_store_touchpoints(customer_id, store_id, store_domain, media_buyer, first_seen_at, last_seen_at)
+      VALUES ('cust_yang_1', 's0007', 'rovkazar.com', 'yang', ?, ?)
+    `).run(nowIso, nowIso);
+    db.prepare(`
+      INSERT INTO scrm_orders_mirror(oms_order_id, customer_id, record_kind, store_id, store_domain, order_number, order_status, amount, media_buyer, updated_at, synced_at)
+      VALUES ('s0007:ord_yang_1', 'cust_yang_1', 'order', 's0007', 'rovkazar.com', 'RV-902', 'paid', '220.00', 'yang', ?, ?)
+    `).run(nowIso, nowIso);
+
+    const m1 = app.crm.service.runMergeLaomaoToGuanghui();
+    assert.equal(m1.skipped, false);
+    assert.equal(m1.counts.stores, 1);
+    assert.equal(m1.counts.customersBuyer, 1);
+    assert.equal(m1.counts.storeTouchpoints, 1);
+    assert.equal(m1.counts.orders, 1);
+    assert.equal(m1.counts.fingerprints, 1);
+    assert.equal(m1.counts.todos, 1);
+    assert.equal(m1.counts.notifications, 1);
+    assert.equal(m1.counts.userStoreBindingsDeleted, 1);
+
+    // Second invocation is idempotent no-op
+    const m2 = app.crm.service.runMergeLaomaoToGuanghui();
+    assert.equal(m2.skipped, true);
+
+    // Zero residual laomao rows; guanghui owns s0009
+    assert.equal(db.prepare(`SELECT media_buyer, media_buyer_label, assigned_site FROM crm_stores WHERE store_id = 's0009'`).get().assigned_site, 'guanghui');
+    const lmCust = db.prepare(`SELECT media_buyer, assigned_owner, assigned_owner_name, legacy_site FROM crm_customers WHERE id = 'cust_lm_1'`).get();
+    assert.deepEqual({ ...lmCust }, { media_buyer: 'guanghui', assigned_owner: 'guanghui', assigned_owner_name: '光辉', legacy_site: 'guanghui' });
+    assert.equal(db.prepare(`SELECT media_buyer FROM scrm_orders_mirror WHERE oms_order_id = 's0009:ord_lm_1'`).get().media_buyer, 'guanghui');
+    assert.equal(db.prepare(`SELECT media_buyer FROM crm_customer_fingerprints WHERE customer_id = 'cust_lm_1'`).get().media_buyer, 'guanghui');
+    assert.equal(db.prepare(`SELECT assigned_site FROM crm_todos WHERE id = 'td_lm_1'`).get().assigned_site, 'guanghui');
+    assert.equal(db.prepare(`SELECT target_owner FROM crm_notifications WHERE id = 'ntf_lm_1'`).get().target_owner, 'guanghui');
+    assert.equal(db.prepare(`SELECT COUNT(*) AS n FROM crm_user_store_bindings WHERE username = 'laomao'`).get().n, 0);
+
+    // yang (s0007) MUST be 100% untouched
+    const yStore = db.prepare(`SELECT media_buyer, media_buyer_label, assigned_site FROM crm_stores WHERE store_id = 's0007'`).get();
+    assert.deepEqual({ ...yStore }, { media_buyer: 'yang', media_buyer_label: '阳', assigned_site: 'yang' });
+    const yCust = db.prepare(`SELECT media_buyer, assigned_owner, assigned_owner_name, legacy_site FROM crm_customers WHERE id = 'cust_yang_1'`).get();
+    assert.deepEqual({ ...yCust }, { media_buyer: 'yang', assigned_owner: 'yang', assigned_owner_name: '阳', legacy_site: 'yang' });
+    assert.equal(db.prepare(`SELECT media_buyer FROM scrm_orders_mirror WHERE oms_order_id = 's0007:ord_yang_1'`).get().media_buyer, 'yang');
+
+    // Future inbound storefront + HQ webhooks still carrying mediaBuyer: 'laomao' / '老毛' normalize to 'guanghui'
+    // and a dual-store s0008 + s0009 customer routes notifications EXCLUSIVELY to guanghui (isBroadcast: false)!
+    const sfBody = JSON.stringify({
+      eventType: 'customer.identified',
+      storeId: 's0009',
+      storeDomain: 'korgavex.com',
+      customer: {
+        phone: '+17875550903',
+        name: 'Dual GH Store Buyer',
+        mediaBuyer: '老毛',
+        updatedAt: nowIso,
+      },
+    });
+    const sfRes = await fetch(`${app.baseUrl}/api/hub/events`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', ...signPostHeaders('sf-test-secret', sfBody, 'ev_sf_lm_903') },
+      body: sfBody,
+    });
+    assert.equal(sfRes.status, 200);
+
+    // Same buyer also visits s0008 (lumornea.com, also guanghui) then places paid order on s0009 with HQ sending mediaBuyer: 'laomao'
+    app.crm.service.resolveOrUpsertCustomer({
+      phone: '+17875550903',
+      name: 'Dual GH Store Buyer',
+      storeId: 's0008',
+      storeDomain: 'lumornea.com',
+      nowIso,
+    });
+    const hqBody = JSON.stringify({
+      eventType: 'hq.order.upserted',
+      storeId: 's0009',
+      storeDomain: 'korgavex.com',
+      order: {
+        id: 's0009:ord_lm_903',
+        orderNumber: 'KV-903',
+        orderStatus: 'paid',
+        amount: '310.00',
+        currency: 'USD',
+        mediaBuyer: 'laomao',
+        placedAt: nowIso,
+        paidAt: nowIso,
+        updatedAt: nowIso,
+        customerIdentity: { phone: '+17875550903', name: 'Dual GH Store Buyer' },
+      },
+    });
+    const hqRes = await fetch(`${app.baseUrl}/api/hq-sync/events`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', ...signPostHeaders('hq-test-secret', hqBody, 'ev_hq_lm_903') },
+      body: hqBody,
+    });
+    assert.equal(hqRes.status, 200);
+
+    const dualCust = db.prepare(`SELECT id, media_buyer FROM crm_customers WHERE primary_phone = '+17875550903'`).get();
+    assert.equal(dualCust.media_buyer, 'guanghui');
+    assert.equal(db.prepare(`SELECT media_buyer FROM crm_customer_fingerprints WHERE customer_id = ? AND store_id = 's0009'`).get(dualCust.id).media_buyer, 'guanghui');
+    assert.equal(db.prepare(`SELECT media_buyer FROM crm_store_touchpoints WHERE customer_id = ? AND store_id = 's0009'`).get(dualCust.id).media_buyer, 'guanghui');
+    assert.equal(db.prepare(`SELECT media_buyer FROM scrm_orders_mirror WHERE oms_order_id = 's0009:ord_lm_903'`).get().media_buyer, 'guanghui');
+
+    const ghNotifs = await (await fetch(`${app.baseUrl}/api/crm/notifications?status=pending`, { headers: { Cookie: ghCookie } })).json();
+    const yangNotifs = await (await fetch(`${app.baseUrl}/api/crm/notifications?status=pending`, { headers: { Cookie: yangCookie } })).json();
+    assert.equal(ghNotifs.pendingCount, 1);
+    assert.equal(ghNotifs.items[0].targetOwner, 'guanghui');
+    assert.equal(ghNotifs.items[0].isBroadcast, false, 's0008 + s0009 both belong to guanghui so notification must be direct, not broadcast');
+    assert.equal(yangNotifs.pendingCount, 0);
+  } finally {
+    await app.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
