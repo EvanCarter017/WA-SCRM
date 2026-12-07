@@ -217,21 +217,21 @@
     const spark = k === 'S' && size === 'lg'
       ? '<path class="pwa-art-spark" d="M40.6 4.0 L41.3 6.3 L43.6 7.0 L41.3 7.7 L40.6 10.0 L39.9 7.7 L37.6 7.0 L39.9 6.3 Z" fill="#fffdf0"/>'
       : '';
-    return `<span class="pwa-rank is-${k} is-${size}${interactive ? ' is-interactive' : ''}" title="${meta ? meta.label : k + ' 级'}" aria-label="客户等级 ${k} 级"><svg class="pwa-rank-svg" viewBox="0 0 47.9 48" shape-rendering="geometricPrecision" aria-hidden="true" focusable="false"><path d="${d}" fill="${st.depth}" transform="translate(1.3 1.9)"/><path d="${d}" fill="url(#pwa-grad-${k})" stroke="${st.rim}" stroke-width="${rimW}" stroke-linejoin="round" paint-order="stroke fill"/><g clip-path="url(#pwa-clip-${k})"><polygon points="0,0 47.9,0 47.9,18 0,25" fill="url(#pwa-facet-hi)"/>${innerLip}${isTiny ? '' : '<rect class="pwa-art-sheen" x="0" y="-4" width="18" height="56" fill="url(#pwa-sheen-grad)"/>'}</g>${spark}</svg></span>`;
+    return `<span class="pwa-rank is-${k} is-${size}${interactive ? ' is-interactive' : ''}" data-crm2-tip="${esc(meta ? meta.label : k + ' 级')}" data-crm2-tip-sub="${esc(meta ? meta.desc : '')}" data-crm2-tip-tier="${k}" aria-label="客户等级 ${k} 级"><svg class="pwa-rank-svg" viewBox="0 0 47.9 48" shape-rendering="geometricPrecision" aria-hidden="true" focusable="false"><path d="${d}" fill="${st.depth}" transform="translate(1.3 1.9)"/><path d="${d}" fill="url(#pwa-grad-${k})" stroke="${st.rim}" stroke-width="${rimW}" stroke-linejoin="round" paint-order="stroke fill"/><g clip-path="url(#pwa-clip-${k})"><polygon points="0,0 47.9,0 47.9,18 0,25" fill="url(#pwa-facet-hi)"/>${innerLip}${isTiny ? '' : '<rect class="pwa-art-sheen" x="0" y="-4" width="18" height="56" fill="url(#pwa-sheen-grad)"/>'}</g>${spark}</svg></span>`;
   }
   window.WA_RANK_BADGE = rankBadgeHtml;
 
   function rankButtonHtml(c, size = 'md') {
     const k = normTier(c?.tier);
     const popCls = state.lastPopCid && state.lastPopCid === c.id ? ' is-pop' : '';
-    return `<button type="button" class="pwa-rank-btn${popCls}" data-crm2-pick-rank="${esc(c.id)}" data-cur-tier="${k}" title="${RANK_META[k].label}（点击快速切换等级）" aria-label="修改客户等级（当前 ${k} 级）">${rankBadgeHtml(k, size, true)}</button>`;
+    return `<button type="button" class="pwa-rank-btn${popCls}" data-crm2-pick-rank="${esc(c.id)}" data-cur-tier="${k}" data-crm2-tip-host data-crm2-tip="${esc(RANK_META[k].label)}" data-crm2-tip-sub="${esc(RANK_META[k].desc)} · 点击快速切换等级" data-crm2-tip-tier="${k}" aria-label="修改客户等级（当前 ${k} 级）">${rankBadgeHtml(k, size, true)}</button>`;
   }
 
   function statusPillBtnHtml(c) {
     const st = c?.customerStatus || '';
     const lbl = CUST_STATUS_ZH[st] || '未标记';
     const cls = st === 'converted' ? 'paid' : st === 'abandoned' ? 'abandoned' : 'unfulfilled';
-    return `<button type="button" class="crm2-pill crm2-pill-btn is-${cls}" data-crm2-pick-status="${esc(c.id)}" data-cur-status="${esc(st)}" title="点击切换客户状态">${esc(lbl)}</button>`;
+    return `<button type="button" class="crm2-pill crm2-pill-btn is-${cls}" data-crm2-pick-status="${esc(c.id)}" data-cur-status="${esc(st)}" data-crm2-tip="点击切换客户状态">${esc(lbl)}</button>`;
   }
 
   const WA_DEFAULT_USER_SVG = '<svg class="wa-av-svg" viewBox="0 0 48 48" aria-hidden="true" focusable="false"><circle cx="24" cy="18.6" r="7.7" fill="#ffffff"/><path d="M5.6 46c1.4-9.5 8.8-15.6 18.4-15.6S41 36.5 42.4 46V48H5.6v-2z" fill="#ffffff"/><circle cx="24" cy="24" r="23.5" fill="none" stroke="rgba(17,27,33,.07)" stroke-width="1"/></svg>';
@@ -1239,8 +1239,127 @@
     showMsg(cleanTier ? `已批量将 ${ok} 位客户设为 ${cleanTier} 级` : `已清空 ${ok} 位客户评级`);
   }
 
+  // Instant, high-contrast custom floating Tooltip (#crm2-tooltip) replacing slow native OS titles
+  const tipState = { el: null, anchor: null, showTimer: 0, hideTimer: 0, lastClosedAt: 0 };
+  function ensureTooltipEl() {
+    if (tipState.el && tipState.el.isConnected) return tipState.el;
+    const el = document.createElement('div');
+    el.id = 'crm2-tooltip';
+    el.className = 'crm2-tooltip';
+    el.setAttribute('role', 'tooltip');
+    el.hidden = true;
+    document.body.appendChild(el);
+    tipState.el = el;
+    return el;
+  }
+  function hideCrmTooltip(immediate = false) {
+    clearTimeout(tipState.showTimer);
+    clearTimeout(tipState.hideTimer);
+    tipState.anchor = null;
+    const el = tipState.el;
+    if (!el || el.hidden) return;
+    if (immediate) {
+      el.classList.remove('is-show');
+      el.hidden = true;
+      tipState.lastClosedAt = Date.now();
+      return;
+    }
+    el.classList.remove('is-show');
+    tipState.lastClosedAt = Date.now();
+    tipState.hideTimer = setTimeout(() => {
+      if (!tipState.anchor && tipState.el) tipState.el.hidden = true;
+    }, 110);
+  }
+  function resolveTipTarget(raw) {
+    if (!raw || typeof raw.closest !== 'function') return null;
+    if (raw.closest('.is-hide-translations, #crm2-rank-popover, .crm2-funnel-lbl')) return null;
+    const host = raw.closest('[data-crm2-tip-host]');
+    if (host && host.getAttribute('data-crm2-tip')) return host;
+    const el = raw.closest('[data-crm2-tip]');
+    if (!el || !el.getAttribute('data-crm2-tip')) return null;
+    // Strip duplicate native title on outer rank wrappers (e.g. supervisor inspection .fid-master-tier)
+    const wrap = el.closest('.fid-master-tier[title], .lc-tier[title]');
+    if (wrap) wrap.removeAttribute('title');
+    return el;
+  }
+  function renderAndPlaceTooltip(anchor) {
+    if (!anchor || !anchor.isConnected) return hideCrmTooltip(true);
+    const title = String(anchor.getAttribute('data-crm2-tip') || '').trim();
+    if (!title) return hideCrmTooltip(true);
+    const sub = String(anchor.getAttribute('data-crm2-tip-sub') || '').trim();
+    const tier = String(anchor.getAttribute('data-crm2-tip-tier') || '').trim().toUpperCase();
+    const validTier = TIERS.includes(tier) ? tier : '';
+    const el = ensureTooltipEl();
+    el.className = `crm2-tooltip${validTier ? ` is-tier-${validTier}` : ''}${sub ? ' has-sub' : ''}`;
+    el.innerHTML = validTier
+      ? `<span class="crm2-tip-badge is-${validTier}" aria-hidden="true">${validTier}</span><span class="crm2-tip-body"><strong class="crm2-tip-title">${esc(title)}</strong>${sub ? `<span class="crm2-tip-sub">${esc(sub)}</span>` : ''}</span>`
+      : `<span class="crm2-tip-body"><strong class="crm2-tip-title">${esc(title)}</strong>${sub ? `<span class="crm2-tip-sub">${esc(sub)}</span>` : ''}</span>`;
+    el.hidden = false;
+    el.style.left = '-9999px';
+    el.style.top = '-9999px';
+    const aRect = anchor.getBoundingClientRect();
+    if (aRect.width === 0 && aRect.height === 0) return hideCrmTooltip(true);
+    const tRect = el.getBoundingClientRect();
+    const gap = 10;
+    const pad = 10;
+    const placeBelow = aRect.top < tRect.height + gap + 12;
+    const top = placeBelow
+      ? Math.min(window.innerHeight - tRect.height - pad, aRect.bottom + gap)
+      : Math.max(pad, aRect.top - tRect.height - gap);
+    const centerX = aRect.left + aRect.width / 2;
+    const left = Math.max(pad, Math.min(window.innerWidth - tRect.width - pad, centerX - tRect.width / 2));
+    const arrowX = Math.max(14, Math.min(tRect.width - 14, centerX - left));
+    el.classList.toggle('is-below', placeBelow);
+    el.style.setProperty('--tip-arrow-x', `${Math.round(arrowX)}px`);
+    el.style.left = `${Math.round(left)}px`;
+    el.style.top = `${Math.round(top)}px`;
+    requestAnimationFrame(() => {
+      if (tipState.anchor === anchor && tipState.el) tipState.el.classList.add('is-show');
+    });
+  }
+  function scheduleCrmTooltip(anchor, delayMs) {
+    if (!anchor) return;
+    if (tipState.anchor === anchor && tipState.el && !tipState.el.hidden) return;
+    clearTimeout(tipState.showTimer);
+    clearTimeout(tipState.hideTimer);
+    const warm = (tipState.el && !tipState.el.hidden) || (Date.now() - tipState.lastClosedAt < 220);
+    tipState.anchor = anchor;
+    if (warm || delayMs === 0) {
+      renderAndPlaceTooltip(anchor);
+    } else {
+      tipState.showTimer = setTimeout(() => {
+        if (tipState.anchor === anchor) renderAndPlaceTooltip(anchor);
+      }, delayMs);
+    }
+  }
+  document.addEventListener('pointerover', (e) => {
+    if (e.pointerType === 'touch') return;
+    const target = resolveTipTarget(e.target);
+    if (!target) {
+      if (tipState.anchor && !e.target?.closest?.('[data-crm2-tip], [data-crm2-tip-host]')) hideCrmTooltip(false);
+      return;
+    }
+    scheduleCrmTooltip(target, 45);
+  });
+  document.addEventListener('pointerout', (e) => {
+    if (!tipState.anchor) return;
+    const next = resolveTipTarget(e.relatedTarget);
+    if (next === tipState.anchor) return;
+    if (!next) hideCrmTooltip(false);
+  });
+  document.addEventListener('focusin', (e) => {
+    if (!e.target?.matches?.(':focus-visible')) return;
+    const target = resolveTipTarget(e.target);
+    if (target) scheduleCrmTooltip(target, 0);
+  });
+  document.addEventListener('focusout', () => hideCrmTooltip(true));
+  document.addEventListener('pointerdown', () => hideCrmTooltip(true), true);
+  document.addEventListener('scroll', () => hideCrmTooltip(true), true);
+  window.addEventListener('blur', () => hideCrmTooltip(true));
+
   // Global keyboard shortcuts & outside click popover dismiss
   document.addEventListener('click', (e) => {
+    hideCrmTooltip(true);
     const masterBell = e.target.closest?.('[data-crm2-bell-btn]');
     if (masterBell && state.ready) {
       e.stopPropagation();
@@ -1253,6 +1372,7 @@
   });
   document.addEventListener('keydown', (e) => {
     if (e.key === 'Escape') {
+      hideCrmTooltip(true);
       const rp = document.getElementById('crm2-rank-popover');
       const sp = document.getElementById('crm2-status-popover');
       const bp = document.getElementById('crm2-bell-popover');
@@ -1414,7 +1534,7 @@
             : '<div class="crm2-muted" style="margin-top:4px">暂未回传运单号</div>';
 
           const delManualBtn = isManualOrd && isSupervisorOrAdmin()
-            ? `<button type="button" class="crm2-btn crm2-btn-danger crm2-btn-sm" data-crm2-del-manual-order="${esc(o.omsOrderId)}" data-ord-num="${esc(o.orderNumber)}" title="仅主管/管理员可删除补录订单">删除</button>`
+            ? `<button type="button" class="crm2-btn crm2-btn-danger crm2-btn-sm" data-crm2-del-manual-order="${esc(o.omsOrderId)}" data-ord-num="${esc(o.orderNumber)}" data-crm2-tip="删除补录订单" data-crm2-tip-sub="仅主管 / 管理员可操作，自动同步单不可删">删除</button>`
             : '';
           return `<div class="crm2-order-card${isManualOrd ? ' is-manual' : ''}">
             <div class="crm2-order-head">
@@ -1546,7 +1666,7 @@
               ${TIERS.map((t) => `<option value="${t}" ${normTier(c.tier) === t ? 'selected' : ''}>${t} 级 · ${RANK_META[t].short}</option>`).join('')}
             </select>
             <div class="crm2-drawer-rank-bar" data-crm2-drawer-ranks>
-              ${TIERS.map((t) => `<button type="button" class="crm2-drawer-rank-card is-${t}${normTier(c.tier) === t ? ' is-active' : ''}" data-crm2-drawer-tier="${t}" title="${esc(RANK_META[t].desc)}">${rankBadgeHtml(t, 'sm')}<span>${t} 级</span></button>`).join('')}
+              ${TIERS.map((t) => `<button type="button" class="crm2-drawer-rank-card is-${t}${normTier(c.tier) === t ? ' is-active' : ''}" data-crm2-drawer-tier="${t}" data-crm2-tip-host data-crm2-tip="${esc(RANK_META[t].label)}" data-crm2-tip-sub="${esc(RANK_META[t].desc)} · 点击切换" data-crm2-tip-tier="${t}">${rankBadgeHtml(t, 'sm')}<span>${t} 级</span></button>`).join('')}
             </div>
           </div>
           ${isSupervisorOrAdmin()
@@ -2279,7 +2399,12 @@
         <span class="crm2-kpi-dot" aria-hidden="true"></span>
       </button>
     `).join('');
-    const tierChip = (id, innerHtml, extraCls = '') => `<button type="button" class="crm2-chip ${extraCls}${state.tier === id ? ' active' : ''}" data-crm2-tier="${id}">${innerHtml}<b data-crm2-tier-cnt="${id}">0</b></button>`;
+    const tierChip = (id, innerHtml, extraCls = '') => {
+      const tipAttrs = id === 'all'
+        ? ` data-crm2-tip-host data-crm2-tip="全部客户等级" data-crm2-tip-sub="显示 S / A / B / C / D 全部客户"`
+        : (RANK_META[id] ? ` data-crm2-tip-host data-crm2-tip="${esc(RANK_META[id].label)}" data-crm2-tip-sub="${esc(RANK_META[id].desc)} · 点击筛选" data-crm2-tip-tier="${id}"` : '');
+      return `<button type="button" class="crm2-chip ${extraCls}${state.tier === id ? ' active' : ''}" data-crm2-tier="${id}"${tipAttrs}>${innerHtml}<b data-crm2-tier-cnt="${id}">0</b></button>`;
+    };
     const viewBtn = (id, lbl) => `<button type="button" class="crm2-seg-btn${state.viewMode === id ? ' active' : ''}" data-crm2-view="${id}">${lbl}</button>`;
 
     return `
@@ -2293,7 +2418,7 @@
           ${canRunAdminSync() ? '<button type="button" class="crm2-btn" data-crm2-oms-catchup>同步订单</button>' : ''}
           ${state.user?.role === 'admin' ? '<button type="button" class="crm2-btn" data-crm2-open-binds>站点绑定</button>' : ''}
           <button type="button" class="crm2-btn" data-crm2-export-csv>导出</button>
-          <button type="button" class="crm2-btn" data-crm2-main-refresh title="重新拉取最新数据">刷新</button>
+          <button type="button" class="crm2-btn" data-crm2-main-refresh data-crm2-tip="重新拉取最新数据">刷新</button>
           <button type="button" class="crm2-btn crm2-btn-primary" data-crm2-main-add>+ 新增客户</button>
         </div>
       </div>
@@ -2319,7 +2444,7 @@
             ${viewBtn('full', '完整12列')}
             ${viewBtn('behavior', '足迹')}
           </div>
-          <button type="button" class="crm2-btn crm2-btn-ghost" data-crm2-density-btn title="切换舒适 / 紧凑行高">${state.density === 'compact' ? '舒适' : '紧凑'}</button>
+          <button type="button" class="crm2-btn crm2-btn-ghost" data-crm2-density-btn data-crm2-tip="切换舒适 / 紧凑行高">${state.density === 'compact' ? '舒适' : '紧凑'}</button>
           <button type="button" class="crm2-btn crm2-reset-btn${hasActiveFilters() ? ' has-filters' : ''}" data-crm2-main-reset>重置</button>
         </div>
         <div class="crm2-rank-strip">
@@ -2347,12 +2472,12 @@
       <span class="crm2-batch-sep"></span>
       <span style="font-size:11.5px;color:#94a3b8">设等级</span>
       <span class="crm2-batch-ranks">
-        ${TIERS.map((t) => `<button type="button" class="pwa-rank-btn" data-crm2-batch-tier="${t}" title="批量设为 ${t} 级">${rankBadgeHtml(t, 'sm', true)}</button>`).join('')}
+        ${TIERS.map((t) => `<button type="button" class="pwa-rank-btn" data-crm2-batch-tier="${t}" data-crm2-tip-host data-crm2-tip="批量设为 ${t} 级" data-crm2-tip-sub="${esc(RANK_META[t].desc)}" data-crm2-tip-tier="${t}">${rankBadgeHtml(t, 'sm', true)}</button>`).join('')}
       </span>
       <span class="crm2-batch-sep"></span>
       <button type="button" class="crm2-btn crm2-btn-primary" data-crm2-batch-tag disabled>批量打标签</button>
       <button type="button" class="crm2-btn" data-crm2-batch-clear disabled>清空标签</button>
-      ${isSupervisorOrAdmin() ? '<button type="button" class="crm2-btn crm2-btn-danger" data-crm2-batch-delete disabled title="主管/管理员：从统一客户库物理移除所选测试号">批量物理移除</button>' : ''}
+      ${isSupervisorOrAdmin() ? '<button type="button" class="crm2-btn crm2-btn-danger" data-crm2-batch-delete disabled data-crm2-tip="批量物理移除" data-crm2-tip-sub="主管 / 管理员：从统一客户库永久移除所选测试号">批量物理移除</button>' : ''}
       <button type="button" class="crm2-btn" data-crm2-batch-cancel>取消</button>
     `;
     document.body.appendChild(dock);
@@ -3551,7 +3676,7 @@
         </div>
         <div class="crm2-tier-contrib-strip" role="group" aria-label="按客户等级筛选贡献明细">
           <button type="button" class="crm2-tc-pill${state.analyticsContribTier === 'all' ? ' active' : ''}" data-crm2-contrib-tier="all"><span>全部等级</span><strong>${Number(s.paidOrders || 0)} 单 · ${esc(fmtMoney(s.netGmv))}</strong></button>
-          ${byTier.map((row) => `<button type="button" class="crm2-tc-pill is-${row.tier}${state.analyticsContribTier === row.tier ? ' active' : ''}" data-crm2-contrib-tier="${row.tier}">${rankBadgeHtml(row.tier, 'xs')}<span>${row.orderCount} 单</span><strong>${esc(fmtMoney(row.netGmv))}</strong><small>${row.sharePct.toFixed(0)}%</small></button>`).join('')}
+          ${byTier.map((row) => `<button type="button" class="crm2-tc-pill is-${row.tier}${state.analyticsContribTier === row.tier ? ' active' : ''}" data-crm2-contrib-tier="${row.tier}" data-crm2-tip-host data-crm2-tip="${esc(RANK_META[row.tier]?.label || row.tier + ' 级')}" data-crm2-tip-sub="按 ${row.tier} 级筛选下方业绩明细" data-crm2-tip-tier="${row.tier}">${rankBadgeHtml(row.tier, 'xs')}<span>${row.orderCount} 单</span><strong>${esc(fmtMoney(row.netGmv))}</strong><small>${row.sharePct.toFixed(0)}%</small></button>`).join('')}
         </div>
         <div class="crm2-ms-table-wrap">
           <table class="crm2-ms-table is-clickable">
