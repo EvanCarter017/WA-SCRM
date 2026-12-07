@@ -423,7 +423,10 @@
     if (res.status === 401) { location.reload(); return; }
     if (res.status === 200 && res.body) {
       state.ssoData = res.body;
-      say(`账号 ${username} 的 Passkey / SSO 登录已${enabled ? '开启' : '关闭'}。`);
+      const rev = Number(res.body.revokedSessions || 0);
+      say(enabled
+        ? `账号 ${username} 已强制开启 Passkey / SSO${rev > 0 ? `（已注销 ${rev} 个旧会话，刷新后将跳转认证中心）` : '（下次登录将强制跳转认证中心）'}。`
+        : `账号 ${username} 已关闭 SSO，恢复原生密码登录。`);
     } else {
       say('更新账号开关失败，请重试。');
     }
@@ -1423,7 +1426,7 @@
         <div class="ms-card-toolbar">
           <div class="ms-card-title">
             <h2>${icon('ShieldCheck')}账号级 Passkey / SSO 开关（Alpha · 默认全关）<span class="fid-master-badge ${enabledCount > 0 ? 'is-on' : 'is-muted'}">已开启 ${enabledCount} / ${activeAccounts}</span></h2>
-            <span>按单个客服 / 管理账号独立控制。<strong>原生账号密码登录始终保留</strong>，<code>/tech</code> 运维通道保持独立密码不参与 SSO；任意账号关闭后立即禁止其 SSO 回调。</span>
+            <span>关闭时走<strong>原生密码登录</strong>；开启后该账号将<strong>禁止密码直登并强制跳转独立认证中心</strong>（首次 0 把密钥需验证一次原密码后自动跳转绑定，开启瞬间自动注销旧会话）。<code>/tech</code> 运维入口始终保留原生密码作为应急开关。</span>
           </div>
           <div class="ms-card-ops">
             <input type="search" class="fid-input tech-sso-search" id="tech-sso-search" value="${esc(state.ssoSearch || '')}" placeholder="筛选账号 / 姓名 / 子站…">
@@ -1508,7 +1511,7 @@
       usage: ['全站 AI 用量监控', '汇总各能力与各子站的脱敏调用次数与字符吞吐，不含任何客户信息与聊天原文。'],
       ops: ['OpenWA 引擎与子站运维', '监控宿主机容器配额与内存、WhatsApp 在线态、后台静默全量历史回填进度及 OpenWA 上游补丁版本。'],
       jumps: ['独立站跳转协议与日志', '免 Token、免绑 WhatsApp 号：独立站电话图标直接按浏览器 Cookie 登录态跳转预填建档，并在此查看脱敏审计日志。'],
-      sso: ['SSO / Apple Passkey（Alpha）', '连接独立认证服务并按单个客服号粒度控制 Passkey 单点登录开关（默认全关）；原生密码登录与 /tech 运维通道始终保留。'],
+      sso: ['SSO / Passkey', '连接独立认证服务并按单个客服号粒度强制切换 Passkey 单点登录（默认全关走原生密码；开启即拦截密码直登并重定向至认证中心；/tech 始终保留运维密码）。'],
       system: ['系统安全基线与权限隔离', '查看运行时参数、HTTPS 安全策略及 Tech 运维角色的数据隔离边界。'],
     };
     const [title, desc] = meta[state.tab] || meta.ai;

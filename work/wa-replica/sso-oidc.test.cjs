@@ -210,13 +210,62 @@ test('per-account default-OFF OIDC SSO: /tech toggles, isolation, PKCE callback 
     });
     assert.equal(badTechToggle.status, 403);
 
-    // 3. Enable ONLY 'mango' (keep 'digua' OFF!)
+    // 3. First sign in 'mango' with native password BEFORE enabling SSO to verify OFF->ON revokes old session!
+    const preMangoLogin = await fetch(`${app.base}/api/auth/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ username: 'mango', password: 'MangoPassword1!' }),
+    });
+    assert.equal(preMangoLogin.status, 200);
+    const oldMangoCookie = preMangoLogin.headers.getSetCookie().map(c => c.split(';')[0]).join('; ');
+    assert.equal((await fetch(`${app.base}/api/auth/me`, { headers: { Cookie: oldMangoCookie } })).status, 200);
+
+    // Enable ONLY 'mango' (keep 'digua' OFF!) — must immediately revoke mango's old password session!
     const enMango = await (await fetch(`${app.base}/tech/api/site/tech/sso`, {
       method: 'PUT',
       headers: { 'Content-Type': 'application/json', Cookie: techCookie },
       body: JSON.stringify({ toggleUser: { username: 'mango', enabled: true } }),
     })).json();
     assert.deepEqual(enMango.config.enabledUsers, ['mango']);
+    assert.equal(enMango.revokedSessions, 1, 'OFF->ON must revoke mango existing password session');
+    assert.equal((await fetch(`${app.base}/api/auth/me`, { headers: { Cookie: oldMangoCookie } })).status, 401);
+
+    // 'mango' has 2 passkeys -> native password direct login MUST be blocked (403 sso-required + redirectTo, NO scrm_sid cookie!)
+    const blockedMango = await fetch(`${app.base}/api/auth/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ username: 'mango', password: 'MangoPassword1!' }),
+    });
+    assert.equal(blockedMango.status, 403);
+    assert.equal(blockedMango.headers.getSetCookie().length, 0, 'blocked native login must not set session cookie');
+    const blockedBody = await blockedMango.json();
+    assert.equal(blockedBody.error, 'sso-required');
+    assert.equal(blockedBody.redirectTo, '/api/auth/sso/start?username=mango');
+
+    // Also test 0-passkey user ('zero'): wrong password -> 401; blank -> 403 sso-enroll-password-required; right -> 403 sso-enroll-required (NO scrm_sid!)
+    await app.site.auth.createUser({ username: 'zero', name: '零密钥', role: 'agent', site: 'zero', password: 'ZeroPassword1!', mustChange: false });
+    await fetch(`${app.base}/tech/api/site/tech/sso`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json', Cookie: techCookie },
+      body: JSON.stringify({ toggleUser: { username: 'zero', enabled: true } }),
+    });
+    const zBlank = await fetch(`${app.base}/api/auth/login`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ username: 'zero', password: '' }) });
+    assert.equal(zBlank.status, 403);
+    assert.equal((await zBlank.json()).error, 'sso-enroll-password-required');
+    const zWrong = await fetch(`${app.base}/api/auth/login`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ username: 'zero', password: 'WrongPassword!' }) });
+    assert.equal(zWrong.status, 401);
+    const zRight = await fetch(`${app.base}/api/auth/login`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ username: 'zero', password: 'ZeroPassword1!' }) });
+    assert.equal(zRight.status, 403);
+    assert.equal(zRight.headers.getSetCookie().length, 0, '0-passkey enroll redirect must not grant workspace cookie');
+    const zRightBody = await zRight.json();
+    assert.equal(zRightBody.error, 'sso-enroll-required');
+    assert(zRightBody.redirectTo.includes('/enroll?ticket=tk_zero'));
+    // Turn 'zero' back OFF so remaining assertions see only 'mango'
+    await fetch(`${app.base}/tech/api/site/tech/sso`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json', Cookie: techCookie },
+      body: JSON.stringify({ toggleUser: { username: 'zero', enabled: false } }),
+    });
 
     // Agents cannot touch /api/site/tech/sso
     const diguaLogin = await fetch(`${app.base}/api/auth/login`, {

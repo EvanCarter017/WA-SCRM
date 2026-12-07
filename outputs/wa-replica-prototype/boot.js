@@ -1053,7 +1053,9 @@
     const form = screen.signIn, username = form.elements.username.value.trim(), password = form.elements.password.value;
     if (TECH_ENDPOINT) {
       if (!password) return fail(form, '请输入运维密码。');
-    } else if (!username || !password) {
+    } else if (!username) {
+      return fail(form, '请输入用户名。');
+    } else if (!password && !(ssoState.configured && ssoState.hasAnyEnabled)) {
       return fail(form, '请输入用户名和密码。');
     }
     signingIn = true;
@@ -1065,6 +1067,14 @@
         await begin();
         return;
       }
+      if (!TECH_ENDPOINT && answer.status === 403 && answer.body?.redirectTo && (answer.body.error === 'sso-required' || answer.body.error === 'sso-enroll-required')) {
+        screen.notice.textContent = answer.body.error === 'sso-enroll-required'
+          ? '该账号首次启用通行密钥，正在跳转独立认证中心绑定 Apple Passkey…'
+          : '该账号已强制开启通行密钥认证，正在跳转独立认证中心…';
+        screen.notice.hidden = false;
+        location.assign(answer.body.redirectTo);
+        return;
+      }
     } catch {
       answer = { status: 0, body: {} };
     } finally {
@@ -1073,6 +1083,9 @@
     }
     form.elements.password.value = '';
     form.elements.password.focus();
+    if (answer.status === 400 && answer.body?.error === 'password-required') return fail(form, '请输入密码。');
+    if (answer.status === 403 && answer.body?.error === 'sso-enroll-password-required') return fail(form, '该账号已开启通行密钥但尚未绑定设备，请先输入一次原密码验证身份后将自动跳转绑定。');
+    if (answer.status === 503 && answer.body?.error === 'sso-unavailable') return fail(form, answer.body.message || '该账号已强制开启 SSO，但独立认证服务暂不可达，请联系运维处理。');
     if (answer.status === 429) return fail(form, `尝试次数过多，请 ${Math.max(1, Math.ceil((answer.body.retryAfter || 60) / 60))} 分钟后再试。`);
     if (answer.status === 403 && TECH_ENDPOINT) return fail(form, '该入口仅限 Tech 运维与管理员账号，不会影响您的正常业务登录。');
     if (answer.status === 401) return fail(form, TECH_ENDPOINT ? '运维密码不正确。' : '用户名或密码不正确。');

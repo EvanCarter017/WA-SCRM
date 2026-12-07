@@ -294,8 +294,18 @@ function openAuth(file, { now = () => Date.now() } = {}) {
     if (typeof token === 'string' && token) db.prepare('DELETE FROM sessions WHERE token_hash = ?').run(tokenHash(token));
   }
 
+  function revokeSessions(username, { keepToken = '' } = {}) {
+    const row = byName(username);
+    if (!row) return 0;
+    const keep = typeof keepToken === 'string' && keepToken ? tokenHash(keepToken) : '';
+    const res = keep
+      ? db.prepare('DELETE FROM sessions WHERE user_id = ? AND token_hash <> ?').run(row.id, keep)
+      : db.prepare('DELETE FROM sessions WHERE user_id = ?').run(row.id);
+    return Number(res.changes || 0);
+  }
+
   const listUsers = () => db.prepare('SELECT * FROM users ORDER BY username').all().map(publicUser);
-  return { createUser, resetPassword, changePassword, setRole, setDisabled, handoverUser, deleteUser, signIn, issueSession, sessionUser, signOut, listUsers, close: () => { clearInterval(walTimer); try { db.exec('PRAGMA wal_checkpoint(TRUNCATE)'); } catch {} db.close(); } };
+  return { createUser, resetPassword, changePassword, setRole, setDisabled, handoverUser, deleteUser, signIn, issueSession, sessionUser, signOut, revokeSessions, listUsers, close: () => { clearInterval(walTimer); try { db.exec('PRAGMA wal_checkpoint(TRUNCATE)'); } catch {} db.close(); } };
 }
 
 module.exports = { openAuth, validPassword, ROLES, PASSWORD_MIN, SESSION_IDLE_MS, SESSION_MAX_MS, LOCK_AFTER, LOCK_MS };

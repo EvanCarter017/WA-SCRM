@@ -1000,6 +1000,46 @@ function create({ dir, siteId = 'default', now, workspaces = null }) {
           console.log(`site tech-endpoint login ok user=${user.username} role=${user.role}`);
           return { body: { user }, headers: { 'Set-Cookie': [techCookieHeader(req, token, 30 * 24 * 60 * 60)] } };
         }
+        const loginKey = typeof body.username === 'string' ? body.username.trim().toLowerCase() : '';
+        const ssoCfg = ssoOidc.readConfig();
+        const candidateUser = loginKey ? auth.listUsers().find(u => u.username === loginKey) : null;
+        if (candidateUser && !candidateUser.disabled && candidateUser.role !== 'tech' && ssoOidc.isUserEnabled(candidateUser.username, ssoCfg)) {
+          // Account has Passkey / SSO enabled: block direct native password workspace entry & force IdP redirect!
+          const summary = await ssoOidc.fetchPasskeyCounts([candidateUser.username], ssoCfg);
+          if (!summary.reachable) {
+            console.error(`site login blocked sso-unavailable user=${candidateUser.username}`);
+            return { status: 503, body: { error: 'sso-unavailable', message: '该账号已强制开启 SSO，但独立认证服务暂不可达；请联系运维在 /tech 临时关闭该账号开关。' } };
+          }
+          const pkCount = Number(summary.counts[candidateUser.username] || 0);
+          if (pkCount > 0) {
+            const redirectTo = `/api/auth/sso/start?username=${encodeURIComponent(candidateUser.username)}`;
+            console.log(`site login redirected-to-sso user=${candidateUser.username} passkeys=${pkCount}`);
+            return { status: 403, body: { error: 'sso-required', redirectTo } };
+          }
+          // First-time binding (0 passkeys): require one-time native password verification, do NOT grant workspace cookie, redirect straight to IdP enrollment!
+          if (typeof body.password !== 'string' || !body.password) {
+            return { status: 403, body: { error: 'sso-enroll-password-required' } };
+          }
+          const verified = await auth.signIn(candidateUser.username, body.password);
+          auth.signOut(verified.token);
+          const origin = publicOrigin(req);
+          const afterEnroll = `${origin}/api/auth/sso/start?username=${encodeURIComponent(candidateUser.username)}&prompt=login`;
+          try {
+            const ticket = await ssoOidc.requestEnrollTicket({
+              username: verified.user.username,
+              displayName: verified.user.name || verified.user.username,
+              returnTo: afterEnroll,
+            }, ssoCfg);
+            console.log(`site login redirected-to-sso-enroll user=${verified.user.username}`);
+            return { status: 403, body: { error: 'sso-enroll-required', redirectTo: ticket.url } };
+          } catch (err) {
+            console.error(`site login sso-enroll failed user=${verified.user.username} error=${plainWords(err?.message)}`);
+            return { status: 503, body: { error: 'sso-unavailable', message: '无法签发通行密钥绑定票据，请稍后重试或联系运维。' } };
+          }
+        }
+        if (typeof body.password !== 'string' || !body.password) {
+          return { status: 400, body: { error: 'password-required' } };
+        }
         const { token, user } = await auth.signIn(body.username, body.password);
         console.log(`site login ok user=${user.username}`);
         return { body: { user }, headers: { 'Set-Cookie': [cookieHeader(req, token, 30 * 24 * 60 * 60), siteCookie(req, user)] } };
@@ -1736,18 +1776,27 @@ function create({ dir, siteId = 'default', now, workspaces = null }) {
     'PUT /api/site/tech/sso': async req => {
       const actor = techOperator(req);
       const body = await readJson(req);
+      const prevEnabled = new Set(ssoOidc.readConfig().enabledUsers);
       const validBiz = new Set(auth.listUsers().filter(u => u.role !== 'tech').map(u => u.username));
       const next = ssoOidc.updateConfig(body, { by: actor.username, validBusinessUsers: validBiz });
+      const callerTok = cookieToken(req);
+      let revokedSessions = 0;
+      for (const u of next.enabledUsers) {
+        if (!prevEnabled.has(u)) {
+          revokedSessions += auth.revokeSessions(u, { keepToken: actor.username === u ? callerTok : '' });
+        }
+      }
       const bizUsers = auth.listUsers()
         .filter(u => u.role !== 'tech')
         .sort((a, b) => (a.role === 'agent' ? 0 : 1) - (b.role === 'agent' ? 0 : 1) || a.username.localeCompare(b.username));
       const summary = await ssoOidc.fetchPasskeyCounts(bizUsers.map(u => u.username), next);
       const enabledSet = new Set(next.enabledUsers);
-      console.log(`site tech sso updated by=${actor.username} enabledCount=${next.enabledUsers.length}`);
+      console.log(`site tech sso updated by=${actor.username} enabledCount=${next.enabledUsers.length} revokedSessions=${revokedSessions}`);
       return {
         body: {
           config: ssoOidc.publicConfigView(next),
           idpReachable: summary.reachable,
+          revokedSessions,
           accounts: bizUsers.map(u => ({
             username: u.username,
             name: u.name,
