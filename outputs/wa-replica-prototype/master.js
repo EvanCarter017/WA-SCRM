@@ -528,7 +528,7 @@
       return `<tr class="${c.collision ? 'ms-collision-row' : ''}">
         <td>
           <div class="ms-dir-cust">
-            <strong>${esc(c.name)}${c.tier ? ` <span class="fid-master-tier">${esc(c.tier)} 级</span>` : ''}</strong>
+            <strong>${esc(c.name)}${c.tier ? ` <span class="fid-master-tier is-pwa-wrap" title="客户等级：${esc(c.tier)} 级">${window.WA_RANK_BADGE ? window.WA_RANK_BADGE(c.tier, 'xs') : `${esc(c.tier)} 级`}</span>` : ''}</strong>
             <small>${esc(c.phone || '无手机号')}</small>
             ${collisionHtml}
           </div>
@@ -559,7 +559,7 @@
           return `<article class="mob-card${c.collision ? ' is-overdue' : ''}">
             <div class="mob-card-top">
               <div class="mob-card-title-wrap">
-                <div class="mob-card-name-line"><strong>${esc(c.name)}</strong>${c.tier ? `<span class="lc-pill lc-tier">${esc(c.tier)}</span>` : ''}${stLabel ? `<span class="lc-pill ${stCls}">${esc(stLabel)}</span>` : ''}${c.collision ? '<span class="ms-col-badge">撞单</span>' : ''}</div>
+                <div class="mob-card-name-line"><strong>${esc(c.name)}</strong>${c.tier ? `<span class="lc-pill lc-tier is-pwa-wrap" title="客户等级：${esc(c.tier)} 级">${window.WA_RANK_BADGE ? window.WA_RANK_BADGE(c.tier, 'xs') : esc(c.tier)}</span>` : ''}${stLabel ? `<span class="lc-pill ${stCls}">${esc(stLabel)}</span>` : ''}${c.collision ? '<span class="ms-col-badge">撞单</span>' : ''}</div>
                 <small>${esc(c.phone || '无号码')} · ${esc(c.agentName || c.siteId)}</small>
               </div>
               <small class="mob-card-time">${c.lastAt ? esc(lastLabel({ lastAt: c.lastAt })) : '—'}</small>
@@ -1409,7 +1409,7 @@
       const tLabel = hasMsgHit && hit.tier === 2 ? lastLabel({ lastAt: hit.hitAt, last: hit.latest.time || c.last }) : lastLabel(c);
       return `<button type="button" class="fid-master-row ${c.id === open.customer ? 'selected' : ''}" data-master="customer" data-id="${esc(c.id)}"${hasMsgHit ? ` data-hit-q="${esc(qRaw)}"` : ''} aria-label="查看${esc(c.name)}的会话">
         <span class="avatar ${tone(c)}">${esc(c.initials || [...String(c.name || '')].slice(0, 1).join(''))}</span>
-        <span class="fid-master-row-main"><span class="fid-master-row-line"><strong>${tokens.length ? masterHighlightText(c.name, tokens) : esc(c.name)}${groupBadge}${!isGroup && c.tier ? ` <span class="fid-master-tier">${esc(c.tier)}</span>` : ''}${statusBadge}</strong><time>${esc(tLabel)}</time></span>
+        <span class="fid-master-row-main"><span class="fid-master-row-line"><strong>${tokens.length ? masterHighlightText(c.name, tokens) : esc(c.name)}${groupBadge}${!isGroup && c.tier ? ` <span class="fid-master-tier is-pwa-wrap" title="客户等级：${esc(c.tier)} 级">${window.WA_RANK_BADGE ? window.WA_RANK_BADGE(c.tier, 'xs') : esc(c.tier)}</span>` : ''}${statusBadge}</strong><time>${esc(tLabel)}</time></span>
         <span class="fid-master-row-line"><span class="fid-master-preview">${previewHtml}</span>${hasMsgHit ? `<span class="wa-search-count">${hit.count} 条</span>` : ''}${waitPill}${c.unread > 0 ? `<span class="fid-master-unread">${Number(c.unread)}</span>` : ''}</span></span>
       </button>`;
     }).join('') + groupHint;
@@ -1513,7 +1513,7 @@
         <section class="ms-dsec">
           <h3>基础画像</h3>
           <dl class="ms-dl">
-            <div><dt>等级</dt><dd>${c.tier ? `<span class="fid-master-tier">${esc(c.tier)} 级</span>` : '未评级'}</dd></div>
+            <div><dt>等级</dt><dd>${c.tier ? `<span class="fid-master-tier is-pwa-wrap" title="客户等级：${esc(c.tier)} 级">${window.WA_RANK_BADGE ? window.WA_RANK_BADGE(c.tier, 'sm') : `${esc(c.tier)} 级`}</span>` : '未评级'}</dd></div>
             <div><dt>状态</dt><dd>${esc(STATUS_MAP[c.customerStatus] || '未标记')}${w.awaiting ? ` · <span class="${w.minutes >= 240 ? 'fid-master-late' : 'fid-master-warn'}">待回 ${esc(formatWait(w.minutes))}</span>` : ''}</dd></div>
             <div><dt>来源</dt><dd>${esc(c.source || '未知来源')}</dd></div>
             <div><dt>语言</dt><dd>${esc(c.language === 'none' ? '原文发送' : (c.language || '英语（默认）'))}</dd></div>
@@ -1570,7 +1570,7 @@
         <button type="button" class="fid-btn fid-master-back" data-master="people" aria-label="返回客户列表">${icon('ArrowLeft')}</button>
         <span class="avatar ${tone(c)}">${esc(c.initials || [...String(c.name || '')].slice(0, 1).join(''))}</span>
         <div class="ms-chat-who">
-          <h2>${esc(c.name)}${isGroup ? ' <span class="wa-group-badge">群聊</span>' : ''}${!isGroup && c.tier ? ` <span class="fid-master-tier">${esc(c.tier)} 级</span>` : ''}${!isGroup && c.migratedFrom ? ' <span class="ms-migrated-chip">已换号</span>' : ''}</h2>
+          <h2>${esc(c.name)}${isGroup ? ' <span class="wa-group-badge">群聊</span>' : ''}${!isGroup && c.tier ? ` <span class="fid-master-tier is-pwa-wrap" title="客户等级：${esc(c.tier)} 级">${window.WA_RANK_BADGE ? window.WA_RANK_BADGE(c.tier, 'sm') : `${esc(c.tier)} 级`}</span>` : ''}${!isGroup && c.migratedFrom ? ' <span class="ms-migrated-chip">已换号</span>' : ''}</h2>
           <p>${esc((isGroup ? ['WhatsApp 群聊', number?.name, c.language === 'none' ? '原文发送' : (c.language || '英语（默认）')] : [c.phone, number?.name, c.language === 'none' ? '原文发送' : (c.language || '英语（默认）'), c.source || '未知来源']).filter(Boolean).join(' · '))}</p>
         </div>
         <div class="ms-chat-head-ops">

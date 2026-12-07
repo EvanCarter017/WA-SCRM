@@ -34,11 +34,30 @@
     organic: '自然线索',
   };
   const TIERS = ['S', 'A', 'B', 'C', 'D'];
+  const RANK_ORDER = { S: 0, A: 1, B: 2, C: 3, D: 4, '': 5 };
+  const RANK_META = {
+    S: { label: 'S 级 · 巅峰 VIP', desc: '魔王绯红 · 最高价值大客' },
+    A: { label: 'A 级 · 核心高潜', desc: '至尊曜金 · 重点成交/复购' },
+    B: { label: 'B 级 · 优质客户', desc: '星辉电紫 · 稳定跟进培育' },
+    C: { label: 'C 级 · 常规线索', desc: '冰晶钴蓝 · 标准触达转化' },
+    D: { label: 'D 级 · 低意向', desc: '钛钢冷灰 · 低频观察留底' },
+  };
   const STATUS_DEFS = [
     ['converted', '已成交'],
     ['abandoned', '弃单'],
     ['organic', '自然线索'],
   ];
+
+  function readPref(key, fallback) {
+    try { return localStorage.getItem(key) || fallback; } catch { return fallback; }
+  }
+  function writePref(key, val) {
+    try { localStorage.setItem(key, String(val)); } catch {}
+  }
+
+  const savedView = readPref('crm2_view_mode', 'standard');
+  const savedDensity = readPref('crm2_density', 'comfort');
+  const savedPageSize = Number(readPref('crm2_page_size', '50'));
 
   const state = {
     ready: false,
@@ -46,14 +65,22 @@
     stores: [],
     userBindings: [],
     omsConfigured: false,
-    // Unified customer list filters
+    // Unified customer list filters & ergonomics
     filter: 'all',
     tier: 'all',
     customerStatus: 'all',
     channel: 'all',
     storeId: '',
     q: '',
-    allCustomers: [], // unfiltered slice for accurate facet chip counts
+    sort: 'default', // 'default' | 'tier_asc' | 'spent_desc' | 'orders_desc' | 'last_visit_desc' | 'first_visit_desc' | 'last_contact_desc' | 'name_asc'
+    viewMode: ['standard', 'full', 'behavior'].includes(savedView) ? savedView : 'standard',
+    density: savedDensity === 'compact' ? 'compact' : 'comfort',
+    page: 1,
+    pageSize: [25, 50, 100].includes(savedPageSize) ? savedPageSize : 50,
+    serverQueryKey: '',
+    serverQueryIds: null,
+    lastPopCid: '',
+    allCustomers: [], // full accessible pool (single fetch, instant client-side facets/sort/paging)
     customers: [],
     customersLoaded: false,
     selectedIds: new Set(),
@@ -69,6 +96,54 @@
     wsReconnectMs: 1000,
     linkSearchResults: [],
   };
+
+  function rankBadgeHtml(tier, size = 'md', interactive = false) {
+    const k = String(tier || '').trim().toUpperCase();
+    if (!TIERS.includes(k)) return '';
+    const meta = RANK_META[k];
+    return `<span class="pwa-rank is-${k} is-${size}${interactive ? ' is-interactive' : ''}" title="${meta ? meta.label : k + ' 级'}" aria-label="客户等级 ${k} 级"><span class="pwa-rank-wings"></span><span class="pwa-rank-frame"><span class="pwa-rank-core"><span class="pwa-rank-glyph-wrap"><span class="pwa-rank-glyph">${k}</span></span></span></span></span>`;
+  }
+  window.WA_RANK_BADGE = rankBadgeHtml;
+
+  function rankButtonHtml(c, size = 'md') {
+    const k = String(c?.tier || '').trim().toUpperCase();
+    const popCls = state.lastPopCid && state.lastPopCid === c.id ? ' is-pop' : '';
+    if (TIERS.includes(k)) {
+      return `<button type="button" class="pwa-rank-btn${popCls}" data-crm2-pick-rank="${esc(c.id)}" data-cur-tier="${k}" title="${RANK_META[k].label}（点击快速切换等级）" aria-label="修改客户等级（当前 ${k} 级）">${rankBadgeHtml(k, size, true)}</button>`;
+    }
+    return `<button type="button" class="pwa-rank-empty" data-crm2-pick-rank="${esc(c.id)}" data-cur-tier="" title="点击快速评级（S/A/B/C/D）">+ 评级</button>`;
+  }
+
+  function statusPillBtnHtml(c) {
+    const st = c?.customerStatus || '';
+    const lbl = CUST_STATUS_ZH[st] || '未标记';
+    const cls = st === 'converted' ? 'paid' : st === 'abandoned' ? 'abandoned' : 'unfulfilled';
+    return `<button type="button" class="crm2-pill crm2-pill-btn is-${cls}" data-crm2-pick-status="${esc(c.id)}" data-cur-status="${esc(st)}" title="点击切换客户状态">${esc(lbl)}</button>`;
+  }
+
+  function avatarHtml(c, isLg = false) {
+    const raw = String(c?.name || c?.primaryEmail || c?.primaryPhone || '?').trim();
+    const ch = [...raw].filter((x) => !/\s/.test(x)).slice(0, /^[\x00-\x7f]/.test(raw) ? 2 : 1).join('').toUpperCase() || '?';
+    let h = 0;
+    const key = String(c?.id || raw);
+    for (let i = 0; i < key.length; i++) h = (h * 31 + key.charCodeAt(i)) >>> 0;
+    return `<span class="crm2-avatar crm2-av-${h % 7}${isLg ? ' is-lg' : ''}" aria-hidden="true">${esc(ch)}</span>`;
+  }
+
+  function fmtRelShort(iso) {
+    if (!iso) return '—';
+    const d = new Date(iso);
+    const ms = d.getTime();
+    if (Number.isNaN(ms)) return String(iso);
+    const diffMin = Math.floor((Date.now() - ms) / 60000);
+    if (diffMin >= 0 && diffMin < 60) return diffMin <= 1 ? '刚刚' : `${diffMin} 分钟前`;
+    const diffHr = Math.floor(diffMin / 60);
+    if (diffHr >= 0 && diffHr < 24) return `${diffHr} 小时前`;
+    const pad = (n) => String(n).padStart(2, '0');
+    const now = new Date();
+    if (d.getFullYear() === now.getFullYear()) return `${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+    return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+  }
 
   function esc(v) {
     return String(v ?? '')
@@ -235,36 +310,127 @@
     } catch {}
   }
 
-  async function loadCustomers(preferRefreshDetail = false) {
-    const qs = new URLSearchParams({ filter: state.filter });
-    if (state.storeId) qs.set('storeId', state.storeId);
-    if (state.tier && state.tier !== 'all') qs.set('tier', state.tier);
-    if (state.customerStatus && state.customerStatus !== 'all') qs.set('customerStatus', state.customerStatus);
-    if (state.channel && state.channel !== 'all') qs.set('channel', state.channel);
-    if (state.q) qs.set('q', state.q);
-    try {
-      const hasFacetFilter =
-        state.filter !== 'all' ||
-        state.tier !== 'all' ||
-        state.customerStatus !== 'all' ||
-        state.channel !== 'all' ||
-        Boolean(state.storeId) ||
-        Boolean(state.q);
-      const [filteredRes, poolRes] = await Promise.all([
-        api(`/api/crm/customers?${qs.toString()}`),
-        hasFacetFilter ? api('/api/crm/customers?filter=all') : Promise.resolve(null),
-      ]);
-      state.customers = filteredRes.items || [];
-      state.allCustomers = poolRes ? (poolRes.items || []) : state.customers;
-      state.customersLoaded = true;
-      // Drop selections no longer present
-      const validIds = new Set(state.customers.map((x) => x.id));
-      for (const id of [...state.selectedIds]) {
-        if (!validIds.has(id)) state.selectedIds.delete(id);
+  function parseMs(iso) {
+    if (!iso) return 0;
+    const t = Date.parse(iso);
+    return Number.isNaN(t) ? 0 : t;
+  }
+
+  function hasSignal(c, sig) {
+    const badges = c.badges || [];
+    if (sig === 'logistics_alert') return badges.some((b) => b.kind === 'exception' || b.kind === 'expired') || c.latestFulfillmentStatus === 'exception' || c.latestFulfillmentStatus === 'expired';
+    if (sig === 'abandoned_todo') return badges.some((b) => b.kind === 'abandoned') || Number(c.activeAbandonedCount || 0) > 0 && Number(c.activeTodoCount || 0) > 0;
+    if (sig === 'has_cart') return Number(c.cartCount || (c.cartItems || []).length) > 0;
+    if (sig === 'cross_store') return Boolean(c.isCrossStore);
+    if (sig === 'delivered_repurchase') return badges.some((b) => b.kind === 'repurchase') || (c.tags || []).some((t) => String(t).includes('待复购'));
+    if (sig === 'converted') return c.customerStatus === 'converted';
+    return true;
+  }
+
+  function matchLocalQuery(c, tokens) {
+    if (!tokens.length) return true;
+    const hay = [
+      c.name,
+      ...(c.phones || []),
+      c.primaryPhone,
+      ...(c.emails || []),
+      c.primaryEmail,
+      ...(c.storeIds || []),
+      ...(c.storeDomains || []),
+      c.mediaBuyerLabel,
+      ...(c.tags || []),
+      c.notes,
+      c.tier,
+      c.addressLine,
+      c.postalCode,
+      c.latestOrderNumber,
+      ...(c.followedProducts || []).map((x) => x.title),
+      ...(c.viewedProducts || []).map((x) => x.title),
+      ...(c.cartItems || []).map((x) => x.title),
+      ...(c.purchasedProducts || []).map((x) => x.title),
+    ].filter(Boolean).join(' ').toLowerCase();
+    return tokens.every((tk) => hay.includes(tk));
+  }
+
+  function applyLocalFiltersAndSort(resetPage = false) {
+    if (resetPage) state.page = 1;
+    const pool = state.allCustomers || [];
+    const tokens = String(state.q || '').trim().toLowerCase().split(/\s+/).filter(Boolean);
+    const useServerIds = state.q && state.serverQueryKey === state.q && state.serverQueryIds instanceof Set;
+
+    let list = pool.filter((c) => {
+      if (state.storeId && !(c.storeIds || []).includes(state.storeId)) return false;
+      if (state.channel === 'whatsapp' && !(c.phones || []).length) return false;
+      if (state.channel === 'email_only' && !c.isEmailOnly) return false;
+      if (state.tier && state.tier !== 'all') {
+        if (state.tier === 'none' ? Boolean(c.tier) : c.tier !== state.tier) return false;
       }
-      renderFacetCounts();
-      renderBatchToolbarState();
-      renderUnifiedCustomerTables();
+      if (state.customerStatus && state.customerStatus !== 'all') {
+        if (state.customerStatus === 'none' ? Boolean(c.customerStatus) : c.customerStatus !== state.customerStatus) return false;
+      }
+      if (state.filter && state.filter !== 'all' && !hasSignal(c, state.filter)) return false;
+      if (tokens.length) {
+        const hitLocal = matchLocalQuery(c, tokens);
+        const hitServer = useServerIds && state.serverQueryIds.has(c.id);
+        if (!hitLocal && !hitServer) return false;
+      }
+      return true;
+    });
+
+    const sortKey = state.sort || 'default';
+    list.sort((a, b) => {
+      if (sortKey === 'tier_asc') return (RANK_ORDER[a.tier || ''] ?? 5) - (RANK_ORDER[b.tier || ''] ?? 5) || (Number(b.totalSpent) || 0) - (Number(a.totalSpent) || 0) || parseMs(b.updatedAt) - parseMs(a.updatedAt);
+      if (sortKey === 'tier_desc') return (RANK_ORDER[b.tier || ''] ?? 5) - (RANK_ORDER[a.tier || ''] ?? 5) || parseMs(b.updatedAt) - parseMs(a.updatedAt);
+      if (sortKey === 'spent_desc') return (Number(b.totalSpent) || 0) - (Number(a.totalSpent) || 0) || (b.paidCount || 0) - (a.paidCount || 0);
+      if (sortKey === 'spent_asc') return (Number(a.totalSpent) || 0) - (Number(b.totalSpent) || 0);
+      if (sortKey === 'orders_desc') return (b.paidCount || 0) - (a.paidCount || 0) || (Number(b.totalSpent) || 0) - (Number(a.totalSpent) || 0);
+      if (sortKey === 'last_visit_desc') return parseMs(b.lastVisitedAt || b.firstVisitedAt) - parseMs(a.lastVisitedAt || a.firstVisitedAt);
+      if (sortKey === 'first_visit_desc') return parseMs(b.firstVisitedAt) - parseMs(a.firstVisitedAt);
+      if (sortKey === 'first_visit_asc') return parseMs(a.firstVisitedAt) - parseMs(b.firstVisitedAt);
+      if (sortKey === 'last_contact_desc') return parseMs(b.lastContactAt) - parseMs(a.lastContactAt);
+      if (sortKey === 'name_asc') return String(a.name || '').localeCompare(String(b.name || ''), 'zh-CN');
+      if (sortKey === 'name_desc') return String(b.name || '').localeCompare(String(a.name || ''), 'zh-CN');
+      return (a.pinRank ?? 3) - (b.pinRank ?? 3) || parseMs(b.updatedAt) - parseMs(a.updatedAt);
+    });
+
+    state.customers = list;
+    const totalPages = Math.max(1, Math.ceil(list.length / state.pageSize));
+    if (state.page > totalPages) state.page = totalPages;
+
+    const validIds = new Set(pool.map((x) => x.id));
+    for (const id of [...state.selectedIds]) {
+      if (!validIds.has(id)) state.selectedIds.delete(id);
+    }
+    renderFacetCounts();
+    renderActiveFilterPills();
+    renderBatchToolbarState();
+    renderUnifiedCustomerTables();
+    updateDrawerNav();
+  }
+
+  async function syncServerQueryFallback(queryStr) {
+    const q = String(queryStr || '').trim();
+    if (!q || (!q.includes('#') && !/\d{3,}/.test(q))) {
+      state.serverQueryKey = '';
+      state.serverQueryIds = null;
+      return;
+    }
+    try {
+      const res = await api(`/api/crm/customers?q=${encodeURIComponent(q)}`);
+      if (state.q !== q) return;
+      state.serverQueryKey = q;
+      state.serverQueryIds = new Set((res.items || []).map((x) => x.id));
+      applyLocalFiltersAndSort(false);
+    } catch {}
+  }
+
+  async function loadCustomers(preferRefreshDetail = false) {
+    try {
+      const res = await api('/api/crm/customers?filter=all');
+      state.allCustomers = res.items || [];
+      state.customersLoaded = true;
+      applyLocalFiltersAndSort(false);
+      if (state.q) syncServerQueryFallback(state.q);
       if (preferRefreshDetail && state.drawerOpen && state.selectedId) {
         await loadProfileDetail(state.selectedId);
       }
@@ -278,6 +444,34 @@
   }
 
   // ---- Single Customer Profile Drawer (the ONLY customer detail view) ----
+  function updateDrawerNav() {
+    const nav = document.getElementById('crm2-drawer-nav');
+    if (!nav || !state.drawerOpen || !state.selectedId) return;
+    const list = state.customers || [];
+    const idx = list.findIndex((x) => x.id === state.selectedId);
+    if (idx < 0 || list.length <= 1) {
+      nav.hidden = true;
+      return;
+    }
+    nav.hidden = false;
+    nav.querySelector('[data-crm2-nav-pos]').textContent = `${idx + 1} / ${list.length}`;
+    nav.querySelector('[data-crm2-nav-prev]').disabled = idx <= 0;
+    nav.querySelector('[data-crm2-nav-next]').disabled = idx >= list.length - 1;
+  }
+
+  function stepDrawerCustomer(delta) {
+    const list = state.customers || [];
+    const idx = list.findIndex((x) => x.id === state.selectedId);
+    const next = list[idx + delta];
+    if (next) openProfile(next.id);
+  }
+
+  function highlightActiveRow() {
+    document.querySelectorAll('[data-crm2-table-row]').forEach((tr) => {
+      tr.classList.toggle('is-active-drawer', Boolean(state.drawerOpen && tr.dataset.crm2TableRow === state.selectedId));
+    });
+  }
+
   function ensureProfileDrawer() {
     let el = document.getElementById('crm2-profile-drawer');
     if (el) return el;
@@ -293,7 +487,12 @@
             <span class="crm2-ws-dot" id="crm2-ws-dot" title="实时同步状态"></span>
           </div>
           <div class="crm2-head-actions">
-            <button type="button" class="crm2-btn crm2-btn-close" id="crm2-btn-close">关闭</button>
+            <div class="crm2-drawer-nav-group" id="crm2-drawer-nav" hidden>
+              <button type="button" class="crm2-drawer-nav-btn" data-crm2-nav-prev title="上一位客户 (Alt+↑)" aria-label="上一位客户">↑</button>
+              <span data-crm2-nav-pos>1 / 1</span>
+              <button type="button" class="crm2-drawer-nav-btn" data-crm2-nav-next title="下一位客户 (Alt+↓)" aria-label="下一位客户">↓</button>
+            </div>
+            <button type="button" class="crm2-btn crm2-btn-close" id="crm2-btn-close" title="关闭 (Esc)">关闭</button>
           </div>
         </header>
         <section class="crm2-drawer-body" id="crm2-detail"></section>
@@ -320,6 +519,8 @@
       if (e.target === el) closeProfile();
     });
     el.querySelector('#crm2-btn-close').addEventListener('click', closeProfile);
+    el.querySelector('[data-crm2-nav-prev]').addEventListener('click', () => stepDrawerCustomer(-1));
+    el.querySelector('[data-crm2-nav-next]').addEventListener('click', () => stepDrawerCustomer(1));
     el.querySelector('#crm2-link-close').addEventListener('click', () => {
       el.querySelector('#crm2-link-modal').hidden = true;
     });
@@ -331,6 +532,7 @@
   }
 
   async function openProfile(customerId = null) {
+    closeInlinePopovers();
     const el = ensureProfileDrawer();
     const targetId = customerId || state.selectedId || state.customers[0]?.id || null;
     if (!targetId) {
@@ -340,6 +542,8 @@
     state.drawerOpen = true;
     state.selectedId = targetId;
     el.hidden = false;
+    updateDrawerNav();
+    highlightActiveRow();
     const dot = document.getElementById('crm2-ws-dot');
     if (dot) dot.classList.toggle('is-online', Boolean(state.ws && state.ws.readyState === WebSocket.OPEN));
     const box = document.getElementById('crm2-detail');
@@ -348,10 +552,208 @@
   }
 
   function closeProfile() {
+    closeInlinePopovers();
     const el = document.getElementById('crm2-profile-drawer');
     state.drawerOpen = false;
     if (el) el.hidden = true;
+    highlightActiveRow();
   }
+
+  // ---- Inline 1-Click Rank & Status Picker Popovers (zero drawer friction!) ----
+  function closeInlinePopovers() {
+    const rp = document.getElementById('crm2-rank-popover');
+    if (rp) rp.hidden = true;
+    const sp = document.getElementById('crm2-status-popover');
+    if (sp) sp.hidden = true;
+  }
+
+  function positionPopover(pop, anchorEl, width, estHeight) {
+    const rect = anchorEl.getBoundingClientRect();
+    let left = rect.left;
+    if (left + width > window.innerWidth - 12) left = Math.max(12, window.innerWidth - width - 12);
+    let top = rect.bottom + 6;
+    if (top + estHeight > window.innerHeight - 12) top = Math.max(12, rect.top - estHeight - 6);
+    pop.style.left = `${Math.round(left)}px`;
+    pop.style.top = `${Math.round(top)}px`;
+  }
+
+  async function quickSetTier(customerId, nextTier) {
+    const cleanTier = TIERS.includes(nextTier) ? nextTier : '';
+    const item = state.allCustomers.find((x) => x.id === customerId);
+    const prevTier = item ? item.tier : '';
+    if (item && prevTier === cleanTier) return;
+    // Optimistic update for snappy zero-lag feel
+    if (item) item.tier = cleanTier;
+    if (state.detail && state.detail.id === customerId) state.detail.tier = cleanTier;
+    state.lastPopCid = customerId;
+    applyLocalFiltersAndSort(false);
+    if (state.drawerOpen && state.selectedId === customerId && state.detail) renderProfileDetail();
+    setTimeout(() => { if (state.lastPopCid === customerId) state.lastPopCid = ''; }, 420);
+    try {
+      await api(`/api/crm/customers/${encodeURIComponent(customerId)}`, {
+        method: 'PATCH',
+        body: { tier: cleanTier },
+      });
+      showMsg(cleanTier ? `已将客户评级为 ${cleanTier} 级` : '已清除客户评级');
+    } catch (err) {
+      if (item) item.tier = prevTier;
+      if (state.detail && state.detail.id === customerId) state.detail.tier = prevTier;
+      applyLocalFiltersAndSort(false);
+      if (state.drawerOpen && state.selectedId === customerId && state.detail) renderProfileDetail();
+      showMsg(`评级保存失败：${err.message}`);
+    }
+  }
+
+  async function quickSetStatus(customerId, nextStatus) {
+    const cleanSt = STATUS_DEFS.some(([id]) => id === nextStatus) ? nextStatus : '';
+    const item = state.allCustomers.find((x) => x.id === customerId);
+    const prevSt = item ? item.customerStatus : '';
+    if (item) item.customerStatus = cleanSt || ((item.paidCount || 0) > 0 ? 'converted' : (item.activeAbandonedCount || 0) > 0 ? 'abandoned' : '');
+    applyLocalFiltersAndSort(false);
+    try {
+      const res = await api(`/api/crm/customers/${encodeURIComponent(customerId)}`, {
+        method: 'PATCH',
+        body: { customerStatus: cleanSt },
+      });
+      if (item && res.customer) item.customerStatus = res.customer.customerStatus || '';
+      if (state.detail && state.detail.id === customerId && res.customer) {
+        state.detail = res.customer;
+        renderProfileDetail();
+      }
+      applyLocalFiltersAndSort(false);
+      showMsg(cleanSt ? `客户状态已更新为「${CUST_STATUS_ZH[cleanSt]}」` : '已恢复为自动识别状态');
+    } catch (err) {
+      if (item) item.customerStatus = prevSt;
+      applyLocalFiltersAndSort(false);
+      showMsg(`状态保存失败：${err.message}`);
+    }
+  }
+
+  function openRankPopover(anchorEl, customerId, currentTier = '') {
+    closeInlinePopovers();
+    let pop = document.getElementById('crm2-rank-popover');
+    if (!pop) {
+      pop = document.createElement('div');
+      pop.id = 'crm2-rank-popover';
+      pop.className = 'crm2-rank-pop';
+      pop.setAttribute('role', 'listbox');
+      pop.setAttribute('aria-label', '选择客户等级');
+      document.body.appendChild(pop);
+    }
+    const cust = state.allCustomers.find((x) => x.id === customerId) || state.detail;
+    pop.innerHTML = `
+      <div class="crm2-rank-pop-head">
+        <strong>快速评定段位</strong>
+        <span title="${esc(cust?.name || '')}">${esc(cust?.name || '')}</span>
+      </div>
+      <div class="crm2-rank-pop-list">
+        ${TIERS.map((t) => `
+          <button type="button" class="crm2-rank-opt is-${t}${currentTier === t ? ' is-active' : ''}" data-pick-val="${t}">
+            ${rankBadgeHtml(t, 'sm')}
+            <span class="crm2-rank-opt-meta"><b>${RANK_META[t].label}</b><small>${RANK_META[t].desc}</small></span>
+            ${currentTier === t ? '<span class="crm2-rank-opt-chk">✓</span>' : ''}
+          </button>
+        `).join('')}
+      </div>
+      ${currentTier ? '<button type="button" class="crm2-rank-clear" data-pick-val="">清除评级（设为未评级）</button>' : ''}
+    `;
+    pop.hidden = false;
+    positionPopover(pop, anchorEl, 244, currentTier ? 300 : 262);
+    pop.querySelectorAll('[data-pick-val]').forEach((b) => {
+      b.addEventListener('click', (ev) => {
+        ev.stopPropagation();
+        const val = b.dataset.pickVal;
+        closeInlinePopovers();
+        quickSetTier(customerId, val);
+      });
+    });
+  }
+
+  function openStatusPopover(anchorEl, customerId, currentStatus = '') {
+    closeInlinePopovers();
+    let pop = document.getElementById('crm2-status-popover');
+    if (!pop) {
+      pop = document.createElement('div');
+      pop.id = 'crm2-status-popover';
+      pop.className = 'crm2-status-pop';
+      pop.setAttribute('role', 'listbox');
+      pop.setAttribute('aria-label', '选择客户状态');
+      document.body.appendChild(pop);
+    }
+    pop.innerHTML = [
+      ...STATUS_DEFS.map(([id, lbl]) => {
+        const cls = id === 'converted' ? 'paid' : id === 'abandoned' ? 'abandoned' : 'unfulfilled';
+        return `<button type="button" class="crm2-status-opt${currentStatus === id ? ' is-active' : ''}" data-st-val="${id}"><span class="crm2-pill is-${cls}">${esc(lbl)}</span>${currentStatus === id ? '<span>✓</span>' : ''}</button>`;
+      }),
+      `<button type="button" class="crm2-status-opt" data-st-val=""><span class="crm2-muted">自动识别 / 清除</span></button>`,
+    ].join('');
+    pop.hidden = false;
+    positionPopover(pop, anchorEl, 164, 154);
+    pop.querySelectorAll('[data-st-val]').forEach((b) => {
+      b.addEventListener('click', (ev) => {
+        ev.stopPropagation();
+        const val = b.dataset.stVal;
+        closeInlinePopovers();
+        quickSetStatus(customerId, val);
+      });
+    });
+  }
+
+  async function runBatchSetTier(tier) {
+    const ids = [...state.selectedIds];
+    if (!ids.length) return;
+    const cleanTier = TIERS.includes(tier) ? tier : '';
+    const queue = [...ids];
+    let ok = 0;
+    const workers = Array.from({ length: Math.min(6, queue.length) }, async () => {
+      while (queue.length) {
+        const cid = queue.shift();
+        try {
+          await api(`/api/crm/customers/${encodeURIComponent(cid)}`, { method: 'PATCH', body: { tier: cleanTier } });
+          const rec = state.allCustomers.find((x) => x.id === cid);
+          if (rec) rec.tier = cleanTier;
+          ok++;
+        } catch {}
+      }
+    });
+    await Promise.all(workers);
+    applyLocalFiltersAndSort(false);
+    showMsg(cleanTier ? `已批量将 ${ok} 位客户设为 ${cleanTier} 级` : `已清空 ${ok} 位客户评级`);
+  }
+
+  // Global keyboard shortcuts & outside click popover dismiss
+  document.addEventListener('click', (e) => {
+    if (!e.target.closest('#crm2-rank-popover, #crm2-status-popover, [data-crm2-pick-rank], [data-crm2-pick-status]')) {
+      closeInlinePopovers();
+    }
+  });
+  document.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape') {
+      const rp = document.getElementById('crm2-rank-popover');
+      const sp = document.getElementById('crm2-status-popover');
+      if ((rp && !rp.hidden) || (sp && !sp.hidden)) { closeInlinePopovers(); return; }
+      for (const mid of ['crm2-link-modal', 'crm2-new-cust-modal', 'crm2-batch-tag-modal', 'crm2-bind-modal']) {
+        const m = document.getElementById(mid);
+        if (m && !m.hidden) { m.hidden = true; return; }
+      }
+      if (state.drawerOpen) { closeProfile(); return; }
+    }
+    if (state.drawerOpen && e.altKey && (e.key === 'ArrowUp' || e.key === 'ArrowDown')) {
+      e.preventDefault();
+      stepDrawerCustomer(e.key === 'ArrowUp' ? -1 : 1);
+      return;
+    }
+    if (e.key === '/' && !e.ctrlKey && !e.metaKey && !e.altKey) {
+      const tag = (document.activeElement?.tagName || '').toLowerCase();
+      if (tag === 'input' || tag === 'textarea' || tag === 'select' || document.activeElement?.isContentEditable) return;
+      const inp = document.querySelector('[data-crm2-main-customers] [data-crm2-main-search], #master:not([hidden]) [data-crm2-master-directory] [data-crm2-main-search]');
+      if (inp && inp.offsetParent !== null) {
+        e.preventDefault();
+        inp.focus();
+        inp.select();
+      }
+    }
+  });
 
   async function loadProfileDetail(customerId) {
     state.selectedId = customerId;
@@ -554,14 +956,29 @@
 
     box.innerHTML = `
       ${collisionHtml}
-      <div class="crm2-card">
-        <div class="crm2-card-head">
-          <div>
-            <h3>${esc(c.name || '未命名客户')}</h3>
-            <div class="crm2-muted">客户编号：${esc(c.id)} · 语言：${esc(c.language || '—')} · 渠道：${c.phones.length ? '手机号 / WhatsApp' : '仅邮箱'}</div>
+      <div class="crm2-hero-card">
+        <div class="crm2-hero-top">
+          <div class="crm2-hero-id">
+            ${avatarHtml(c, true)}
+            <div>
+              <div class="crm2-hero-title-row">
+                ${rankButtonHtml(c, 'lg')}
+                <h3>${esc(c.name || '未命名客户')}</h3>
+                ${statusPillBtnHtml(c)}
+              </div>
+              <div class="crm2-hero-sub">
+                <span>编号 ${esc(c.id.slice(0, 14))}</span>
+                <span>·</span>
+                <span>语言：${esc(c.language || '—')}</span>
+                <span>·</span>
+                <span>${c.phones.length ? '手机号 / WhatsApp' : '仅邮箱'}</span>
+                ${c.primaryPhone ? `<button type="button" class="crm2-btn crm2-btn-sm crm2-btn-ghost" data-crm2-copy="${esc(c.primaryPhone)}">复制手机</button>` : ''}
+                ${c.primaryEmail ? `<button type="button" class="crm2-btn crm2-btn-sm crm2-btn-ghost" data-crm2-copy="${esc(c.primaryEmail)}">复制邮箱</button>` : ''}
+              </div>
+            </div>
           </div>
           <div class="crm2-btn-row">
-            ${c.phones.length && state.user?.role === 'agent' ? '<button type="button" class="crm2-btn" id="crm2-btn-open-wa">发 WhatsApp</button>' : ''}
+            ${c.phones.length && state.user?.role === 'agent' ? '<button type="button" class="crm2-btn crm2-btn-green" id="crm2-btn-open-wa">发 WhatsApp</button>' : ''}
             <button type="button" class="crm2-btn" id="crm2-btn-record-contact">登记已联系</button>
             <button type="button" class="crm2-btn" id="crm2-btn-link-open">关联身份</button>
             <button type="button" class="crm2-btn crm2-btn-primary" id="crm2-btn-refresh-fp">刷新足迹</button>
@@ -592,13 +1009,17 @@
           <button type="button" class="crm2-btn crm2-btn-sm crm2-btn-primary" id="crm2-profile-save">保存属性</button>
         </div>
         <div class="crm2-edit-grid">
-          <label class="crm2-field">
-            <span>客户等级</span>
-            <select id="crm2-edit-tier" class="crm2-select">
+          <div class="crm2-field crm2-field-full">
+            <span>客户等级（点击段位徽章即时切换）</span>
+            <select id="crm2-edit-tier" class="crm2-sr-select" aria-label="客户等级">
               <option value="">未评级</option>
               ${TIERS.map((t) => `<option value="${t}" ${c.tier === t ? 'selected' : ''}>${t} 级</option>`).join('')}
             </select>
-          </label>
+            <div class="crm2-drawer-rank-bar" data-crm2-drawer-ranks>
+              ${TIERS.map((t) => `<button type="button" class="crm2-drawer-rank-card is-${t}${c.tier === t ? ' is-active' : ''}" data-crm2-drawer-tier="${t}">${rankBadgeHtml(t, 'sm')}<span>${t} 级</span></button>`).join('')}
+              <button type="button" class="crm2-drawer-rank-card${!c.tier ? ' is-active' : ''}" data-crm2-drawer-tier=""><span>未评级</span></button>
+            </div>
+          </div>
           <label class="crm2-field">
             <span>客户状态</span>
             <select id="crm2-edit-status" class="crm2-select">
@@ -606,7 +1027,7 @@
               ${STATUS_DEFS.map(([id, lbl]) => `<option value="${id}" ${c.explicitCustomerStatus === id ? 'selected' : ''}>${lbl}</option>`).join('')}
             </select>
           </label>
-          <label class="crm2-field crm2-field-wide">
+          <label class="crm2-field">
             <span>标签（用逗号分隔）</span>
             <input id="crm2-edit-tags" class="crm2-input" value="${esc((c.tags || []).join(', '))}" placeholder="例如：VIP, 高意向, 复购老客">
           </label>
@@ -655,6 +1076,22 @@
     `;
 
     box.querySelector('#crm2-btn-open-wa')?.addEventListener('click', () => openWhatsAppForCustomer(c));
+    box.querySelector('[data-crm2-pick-rank]')?.addEventListener('click', (e) => {
+      e.stopPropagation();
+      openRankPopover(e.currentTarget, c.id, c.tier || '');
+    });
+    box.querySelector('[data-crm2-pick-status]')?.addEventListener('click', (e) => {
+      e.stopPropagation();
+      openStatusPopover(e.currentTarget, c.id, c.customerStatus || '');
+    });
+    box.querySelectorAll('[data-crm2-drawer-tier]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const val = btn.dataset.crm2DrawerTier;
+        const sel = box.querySelector('#crm2-edit-tier');
+        if (sel) sel.value = val;
+        quickSetTier(c.id, val);
+      });
+    });
     box.querySelector('#crm2-btn-record-contact')?.addEventListener('click', async (e) => {
       const btn = e.currentTarget;
       btn.disabled = true;
@@ -938,7 +1375,7 @@
         showMsg(`已为 ${res.updated || ids.length} 位客户追加标签`);
         if (window.WA_OPENWA_SYNC?.syncTagNamesByIdentity) {
           for (const cid of ids) {
-            const rec = (state.customers || []).find((x) => x.id === cid);
+            const rec = (state.allCustomers || state.customers || []).find((x) => x.id === cid);
             if (!rec) continue;
             const prev = Array.isArray(rec.tags) ? rec.tags : [];
             window.WA_OPENWA_SYNC.syncTagNamesByIdentity(
@@ -964,7 +1401,7 @@
       showMsg(`已清空 ${res.updated || ids.length} 位客户标签`);
       if (window.WA_OPENWA_SYNC?.syncTagNamesByIdentity) {
         for (const cid of ids) {
-          const rec = (state.customers || []).find((x) => x.id === cid);
+          const rec = (state.allCustomers || state.customers || []).find((x) => x.id === cid);
           if (!rec || !rec.tags?.length) continue;
           window.WA_OPENWA_SYNC.syncTagNamesByIdentity(
             { phone: rec.primaryPhone, email: rec.primaryEmail, name: rec.name },
@@ -1109,86 +1546,307 @@
     return visible + extra;
   }
 
+  const SIGNAL_KPI_DEFS = [
+    ['all', '全部客户', 'is-blue'],
+    ['converted', '已成交', 'is-ok'],
+    ['abandoned_todo', '弃单待催付', 'is-warn'],
+    ['has_cart', '有加购', 'is-amber'],
+    ['cross_store', '跨站老客', 'is-violet'],
+    ['logistics_alert', '物流异常', 'is-danger'],
+  ];
+
+  const SORT_DEFS = [
+    ['default', '默认排序'],
+    ['tier_asc', '等级 S → D'],
+    ['spent_desc', '消费从高到低'],
+    ['orders_desc', '成交单数最多'],
+    ['last_visit_desc', '最近复访'],
+    ['first_visit_desc', '最新进站'],
+    ['last_contact_desc', '最近联系'],
+    ['name_asc', '姓名 A → Z'],
+  ];
+
+  function hasActiveFilters() {
+    return (
+      state.filter !== 'all' ||
+      state.tier !== 'all' ||
+      state.customerStatus !== 'all' ||
+      state.channel !== 'all' ||
+      Boolean(state.storeId) ||
+      Boolean(state.q)
+    );
+  }
+
   function buildUnifiedToolbarHtml(scope) {
-    const signalChips = [
-      ['all', '全部'],
-      ['logistics_alert', '物流异常'],
-      ['abandoned_todo', '弃单待催付'],
-      ['has_cart', '有加购'],
-      ['cross_store', '跨站老客'],
-      ['delivered_repurchase', '已签收待复购'],
-    ];
     const storeOpts = `<option value="">全部站点</option>` + state.stores
-      .map((s) => `<option value="${esc(s.storeId)}" ${state.storeId === s.storeId ? 'selected' : ''}>${esc(s.storeId)} · ${esc(s.mediaBuyerLabel || s.mediaBuyer || '')} (${esc(s.storeDomain)})</option>`)
+      .map((s) => `<option value="${esc(s.storeId)}" ${state.storeId === s.storeId ? 'selected' : ''}>${esc(s.storeId)} · ${esc(s.mediaBuyerLabel || s.mediaBuyer || '')}</option>`)
       .join('');
-    const tierChip = (id, lbl) => `<button type="button" class="crm2-chip ${state.tier === id ? 'active' : ''}" data-crm2-tier="${id}">${lbl}<b data-crm2-tier-cnt="${id}">0</b></button>`;
-    const statusChip = (id, lbl) => `<button type="button" class="crm2-chip ${state.customerStatus === id ? 'active' : ''}" data-crm2-cstatus="${id}">${lbl}<b data-crm2-cstatus-cnt="${id}">0</b></button>`;
+    const statusOpts = [
+      ['all', '全部状态'],
+      ...STATUS_DEFS,
+      ['none', '未标记'],
+    ].map(([id, lbl]) => `<option value="${id}" ${state.customerStatus === id ? 'selected' : ''}>${esc(lbl)}</option>`).join('');
+    const sortOpts = SORT_DEFS
+      .map(([id, lbl]) => `<option value="${id}" ${state.sort === id ? 'selected' : ''}>${esc(lbl)}</option>`)
+      .join('');
+    const kpiCardsHtml = SIGNAL_KPI_DEFS.map(([id, lbl, tone]) => `
+      <button type="button" class="crm2-kpi-card ${tone}${state.filter === id ? ' active' : ''}" data-crm2-main-filter="${id}">
+        <span class="crm2-kpi-meta">
+          <span class="crm2-kpi-lbl">${lbl}</span>
+          <strong class="crm2-kpi-val" data-crm2-sig-cnt="${id}">0</strong>
+        </span>
+        <span class="crm2-kpi-dot" aria-hidden="true"></span>
+      </button>
+    `).join('');
+    const tierChip = (id, innerHtml, extraCls = '') => `<button type="button" class="crm2-chip ${extraCls}${state.tier === id ? ' active' : ''}" data-crm2-tier="${id}">${innerHtml}<b data-crm2-tier-cnt="${id}">0</b></button>`;
+    const viewBtn = (id, lbl) => `<button type="button" class="crm2-seg-btn${state.viewMode === id ? ' active' : ''}" data-crm2-view="${id}">${lbl}</button>`;
+
     return `
+      <div class="crm2-ws-header" data-crm2-ws-header="${scope}">
+        <div class="crm2-ws-title-group">
+          <h2 class="crm2-ws-title">${scope === 'master' ? '全团客户总表' : '客户列表'}</h2>
+          <span class="crm2-ws-subtitle" data-crm2-ws-sub>正在加载…</span>
+        </div>
+        <div class="crm2-ws-actions">
+          ${scope === 'agent' ? '<button type="button" class="crm2-btn crm2-btn-soft" data-crm2-go-followups>跟进闭环</button>' : ''}
+          ${canRunAdminSync() ? '<button type="button" class="crm2-btn" data-crm2-oms-catchup>同步订单</button>' : ''}
+          ${state.user?.role === 'admin' ? '<button type="button" class="crm2-btn" data-crm2-open-binds>站点绑定</button>' : ''}
+          <button type="button" class="crm2-btn" data-crm2-export-csv>导出</button>
+          <button type="button" class="crm2-btn" data-crm2-main-refresh title="重新拉取最新数据">刷新</button>
+          <button type="button" class="crm2-btn crm2-btn-primary" data-crm2-main-add>+ 新增客户</button>
+        </div>
+      </div>
+      <div class="crm2-signal-strip" data-crm2-signal-strip="${scope}">${kpiCardsHtml}</div>
       <div class="crm2-main-toolbar" data-crm2-table-toolbar="${scope}">
         <div class="crm2-main-filter-row">
-          <input type="search" class="crm2-input crm2-main-search" data-crm2-main-search value="${esc(state.q)}" placeholder="搜索姓名 / 手机号 / 邮箱 / 邮编 / 地址 / 订单号 / 商品 / 标签…">
+          <div class="crm2-search-wrap">
+            <span class="crm2-search-ico" aria-hidden="true">⌕</span>
+            <input type="text" class="crm2-input crm2-main-search" data-crm2-main-search value="${esc(state.q)}" placeholder="搜索姓名 / 手机 / 邮箱 / 单号">
+            <kbd class="crm2-search-kbd" data-crm2-search-kbd ${state.q ? 'hidden' : ''}>/</kbd>
+            <button type="button" class="crm2-search-clear" data-crm2-search-clear aria-label="清空搜索" ${state.q ? '' : 'hidden'}>×</button>
+          </div>
           <select class="crm2-select crm2-main-store" data-crm2-main-store aria-label="按站点筛选">${storeOpts}</select>
+          <select class="crm2-select crm2-main-cstatus" data-crm2-main-cstatus aria-label="按客户状态筛选">${statusOpts}</select>
           <select class="crm2-select crm2-main-channel" data-crm2-main-channel aria-label="按渠道筛选">
             <option value="all" ${state.channel === 'all' ? 'selected' : ''}>全部渠道</option>
-            <option value="whatsapp" ${state.channel === 'whatsapp' ? 'selected' : ''}>有手机号 / WhatsApp</option>
+            <option value="whatsapp" ${state.channel === 'whatsapp' ? 'selected' : ''}>有手机 / WA</option>
             <option value="email_only" ${state.channel === 'email_only' ? 'selected' : ''}>仅邮箱</option>
           </select>
-          <button type="button" class="crm2-btn" data-crm2-main-reset>重置</button>
-          <button type="button" class="crm2-btn" data-crm2-main-refresh>刷新</button>
+          <select class="crm2-select crm2-main-sort" data-crm2-main-sort aria-label="排序方式">${sortOpts}</select>
+          <div class="crm2-seg" role="group" aria-label="切换表格视图">
+            ${viewBtn('standard', '标准')}
+            ${viewBtn('full', '完整12列')}
+            ${viewBtn('behavior', '足迹')}
+          </div>
+          <button type="button" class="crm2-btn crm2-btn-ghost" data-crm2-density-btn title="切换舒适 / 紧凑行高">${state.density === 'compact' ? '舒适' : '紧凑'}</button>
+          <button type="button" class="crm2-btn crm2-reset-btn${hasActiveFilters() ? ' has-filters' : ''}" data-crm2-main-reset>重置</button>
         </div>
-        <div class="crm2-facet-rows">
-          <div class="crm2-facet-line"><span class="crm2-facet-label">客户等级</span>${tierChip('all', '全部')}${TIERS.map((t) => tierChip(t, `${t} 级`)).join('')}${tierChip('none', '未评级')}</div>
-          <div class="crm2-facet-line"><span class="crm2-facet-label">客户状态</span>${statusChip('all', '全部')}${STATUS_DEFS.map(([id, l]) => statusChip(id, l)).join('')}${statusChip('none', '未标记')}</div>
-          <div class="crm2-facet-line"><span class="crm2-facet-label">业务信号</span>${signalChips.map(([id, label]) => `<button type="button" class="crm2-chip ${state.filter === id ? 'active' : ''}" data-crm2-main-filter="${id}">${label}</button>`).join('')}</div>
-        </div>
-        <div class="crm2-action-bar">
-          <button type="button" class="crm2-btn" data-crm2-batch-tag disabled>批量打标签</button>
-          <button type="button" class="crm2-btn" data-crm2-batch-clear disabled>清空标签</button>
-          ${scope === 'agent' ? '<button type="button" class="crm2-btn crm2-btn-green" data-crm2-go-followups>跟进闭环</button>' : ''}
-          <button type="button" class="crm2-btn" data-crm2-export-csv>导出列表</button>
-          <button type="button" class="crm2-btn crm2-btn-primary" data-crm2-main-add>+ 新增客户</button>
-          ${canRunAdminSync() ? '<button type="button" class="crm2-btn" data-crm2-oms-catchup>同步订单</button>' : ''}
-          ${state.user?.role === 'admin' ? '<button type="button" class="crm2-btn" data-crm2-open-binds>员工站点绑定</button>' : ''}
-          <span class="crm2-muted crm2-sel-note" data-crm2-sel-note></span>
+        <div class="crm2-rank-strip">
+          <div class="crm2-facet-line">
+            <span class="crm2-facet-label">客户等级</span>
+            ${tierChip('all', '全部')}
+            ${TIERS.map((t) => tierChip(t, `${rankBadgeHtml(t, 'sm')}`, `is-rank-chip is-${t} `)).join('')}
+            ${tierChip('none', '未评级')}
+            <button type="button" class="crm2-chip${state.filter === 'delivered_repurchase' ? ' active' : ''}" data-crm2-main-filter="delivered_repurchase" data-crm2-repurchase-chip hidden>已签收待复购<b data-crm2-sig-cnt="delivered_repurchase">0</b></button>
+          </div>
+          <div class="crm2-active-tags" data-crm2-active-tags></div>
         </div>
       </div>
     `;
   }
 
+  function ensureBatchDock() {
+    let dock = document.getElementById('crm2-batch-dock');
+    if (dock) return dock;
+    dock = document.createElement('div');
+    dock.id = 'crm2-batch-dock';
+    dock.className = 'crm2-batch-dock';
+    dock.hidden = true;
+    dock.innerHTML = `
+      <strong data-crm2-sel-note>已选 0 位客户</strong>
+      <span class="crm2-batch-sep"></span>
+      <span style="font-size:11.5px;color:#94a3b8">设等级</span>
+      <span class="crm2-batch-ranks">
+        ${TIERS.map((t) => `<button type="button" class="pwa-rank-btn" data-crm2-batch-tier="${t}" title="批量设为 ${t} 级">${rankBadgeHtml(t, 'sm', true)}</button>`).join('')}
+      </span>
+      <span class="crm2-batch-sep"></span>
+      <button type="button" class="crm2-btn crm2-btn-primary" data-crm2-batch-tag disabled>批量打标签</button>
+      <button type="button" class="crm2-btn" data-crm2-batch-clear disabled>清空标签</button>
+      <button type="button" class="crm2-btn" data-crm2-batch-cancel>取消</button>
+    `;
+    document.body.appendChild(dock);
+    dock.querySelector('[data-crm2-batch-tag]').addEventListener('click', openBatchTagModal);
+    dock.querySelector('[data-crm2-batch-clear]').addEventListener('click', runBatchClearTags);
+    dock.querySelector('[data-crm2-batch-cancel]').addEventListener('click', () => {
+      state.selectedIds.clear();
+      renderBatchToolbarState();
+      renderUnifiedCustomerTables();
+    });
+    dock.querySelectorAll('[data-crm2-batch-tier]').forEach((b) => {
+      b.addEventListener('click', () => runBatchSetTier(b.dataset.crm2BatchTier));
+    });
+    return dock;
+  }
+
   function renderFacetCounts() {
     const pool = state.allCustomers || [];
-    const setCnt = (sel, n) => document.querySelectorAll(sel).forEach((el) => { el.textContent = String(n); });
+    const setCnt = (sel, n) => document.querySelectorAll(sel).forEach((el) => {
+      el.textContent = String(n);
+      if (el.classList.contains('crm2-kpi-val')) el.classList.toggle('has-num', n > 0);
+    });
     setCnt('[data-crm2-tier-cnt="all"]', pool.length);
     for (const t of TIERS) setCnt(`[data-crm2-tier-cnt="${t}"]`, pool.filter((c) => c.tier === t).length);
     setCnt('[data-crm2-tier-cnt="none"]', pool.filter((c) => !c.tier).length);
-    setCnt('[data-crm2-cstatus-cnt="all"]', pool.length);
-    for (const [id] of STATUS_DEFS) setCnt(`[data-crm2-cstatus-cnt="${id}"]`, pool.filter((c) => c.customerStatus === id).length);
-    setCnt('[data-crm2-cstatus-cnt="none"]', pool.filter((c) => !c.customerStatus).length);
+    for (const [id] of SIGNAL_KPI_DEFS) {
+      setCnt(`[data-crm2-sig-cnt="${id}"]`, id === 'all' ? pool.length : pool.filter((c) => hasSignal(c, id)).length);
+    }
+    const repCnt = pool.filter((c) => hasSignal(c, 'delivered_repurchase')).length;
+    setCnt('[data-crm2-sig-cnt="delivered_repurchase"]', repCnt);
+    document.querySelectorAll('[data-crm2-repurchase-chip]').forEach((el) => {
+      el.hidden = repCnt === 0 && state.filter !== 'delivered_repurchase';
+    });
+    document.querySelectorAll('[data-crm2-ws-sub]').forEach((el) => {
+      if (!state.customersLoaded) { el.textContent = '正在加载…'; return; }
+      const total = pool.length;
+      const shown = state.customers.length;
+      el.textContent = shown === total
+        ? `共 ${total} 位客户 · 点击任意行打开档案，点击段位快速评级`
+        : `已筛选 ${shown} / ${total} 位客户`;
+    });
+  }
+
+  function renderActiveFilterPills() {
+    const pills = [];
+    const sigMap = Object.fromEntries([...SIGNAL_KPI_DEFS.map(([k, l]) => [k, l]), ['delivered_repurchase', '已签收待复购']]);
+    if (state.filter !== 'all') pills.push(['filter', `信号：${sigMap[state.filter] || state.filter}`]);
+    if (state.tier !== 'all') pills.push(['tier', `等级：${state.tier === 'none' ? '未评级' : state.tier + ' 级'}`]);
+    if (state.customerStatus !== 'all') pills.push(['cstatus', `状态：${state.customerStatus === 'none' ? '未标记' : CUST_STATUS_ZH[state.customerStatus] || state.customerStatus}`]);
+    if (state.storeId) {
+      const st = state.stores.find((s) => s.storeId === state.storeId);
+      pills.push(['store', `站点：${state.storeId}${st?.mediaBuyerLabel ? ' ' + st.mediaBuyerLabel : ''}`]);
+    }
+    if (state.channel !== 'all') pills.push(['channel', `渠道：${state.channel === 'whatsapp' ? '有手机/WA' : '仅邮箱'}`]);
+    if (state.q) pills.push(['q', `搜索：${state.q.slice(0, 18)}`]);
+
+    document.querySelectorAll('[data-crm2-reset-btn], [data-crm2-main-reset]').forEach((b) => {
+      b.classList.toggle('has-filters', pills.length > 0);
+    });
+    document.querySelectorAll('[data-crm2-active-tags]').forEach((box) => {
+      box.innerHTML = pills.map(([k, lbl]) => `<span class="crm2-active-pill">${esc(lbl)}<button type="button" data-crm2-drop-filter="${k}" aria-label="移除筛选 ${esc(lbl)}">×</button></span>`).join('');
+      box.querySelectorAll('[data-crm2-drop-filter]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          const k = btn.dataset.crm2DropFilter;
+          const panel = btn.closest('.crm2-main-panel');
+          if (k === 'filter') state.filter = 'all';
+          if (k === 'tier') state.tier = 'all';
+          if (k === 'cstatus') state.customerStatus = 'all';
+          if (k === 'store') state.storeId = '';
+          if (k === 'channel') state.channel = 'all';
+          if (k === 'q') { state.q = ''; state.serverQueryKey = ''; state.serverQueryIds = null; }
+          if (panel) syncToolbarControls(panel);
+          applyLocalFiltersAndSort(true);
+        });
+      });
+    });
   }
 
   function renderBatchToolbarState() {
+    const dock = ensureBatchDock();
     const n = state.selectedIds.size;
-    document.querySelectorAll('[data-crm2-batch-tag], [data-crm2-batch-clear]').forEach((b) => { b.disabled = n === 0; });
-    document.querySelectorAll('[data-crm2-sel-note]').forEach((el) => {
-      el.textContent = n > 0 ? `已选 ${n} 位客户` : '点击客户姓名可打开完整客户档案并编辑等级、状态与备注';
-    });
+    const isListVisible = Boolean(
+      document.querySelector('#app-shell:not([hidden]) [data-crm2-main-customers], #master:not([hidden]) [data-crm2-master-directory]')
+    );
+    dock.hidden = n === 0 || !isListVisible;
+    dock.querySelectorAll('[data-crm2-batch-tag], [data-crm2-batch-clear]').forEach((b) => { b.disabled = n === 0; });
+    const note = dock.querySelector('[data-crm2-sel-note]');
+    if (note) note.textContent = `已选 ${n} 位客户`;
+  }
+
+  function syncToolbarControls(container) {
+    const s = container.querySelector('[data-crm2-main-search]');
+    if (s && s.value !== state.q) s.value = state.q;
+    const kbd = container.querySelector('[data-crm2-search-kbd]');
+    const clr = container.querySelector('[data-crm2-search-clear]');
+    if (kbd) kbd.hidden = Boolean(state.q);
+    if (clr) clr.hidden = !state.q;
+    const st = container.querySelector('[data-crm2-main-store]'); if (st) st.value = state.storeId;
+    const cs = container.querySelector('[data-crm2-main-cstatus]'); if (cs) cs.value = state.customerStatus;
+    const ch = container.querySelector('[data-crm2-main-channel]'); if (ch) ch.value = state.channel;
+    const so = container.querySelector('[data-crm2-main-sort]'); if (so) so.value = state.sort;
+    container.querySelectorAll('[data-crm2-tier]').forEach((x) => x.classList.toggle('active', x.dataset.crm2Tier === state.tier));
+    container.querySelectorAll('[data-crm2-main-filter]').forEach((x) => x.classList.toggle('active', x.dataset.crm2MainFilter === state.filter));
+    container.querySelectorAll('[data-crm2-view]').forEach((x) => x.classList.toggle('active', x.dataset.crm2View === state.viewMode));
+    const dBtn = container.querySelector('[data-crm2-density-btn]');
+    if (dBtn) dBtn.textContent = state.density === 'compact' ? '舒适' : '紧凑';
   }
 
   function bindUnifiedToolbar(container) {
+    ensureBatchDock();
     const searchEl = container.querySelector('[data-crm2-main-search]');
-    let timer = 0;
-    searchEl?.addEventListener('input', (e) => {
-      state.q = e.target.value.trim();
-      clearTimeout(timer);
-      timer = setTimeout(() => loadCustomers(false), 180);
+    const clrBtn = container.querySelector('[data-crm2-search-clear]');
+    const kbdEl = container.querySelector('[data-crm2-search-kbd]');
+    let localTimer = 0;
+    let srvTimer = 0;
+    let composing = false;
+    const handleSearchInput = () => {
+      state.q = (searchEl?.value || '').trim();
+      if (kbdEl) kbdEl.hidden = Boolean(state.q);
+      if (clrBtn) clrBtn.hidden = !state.q;
+      clearTimeout(localTimer);
+      clearTimeout(srvTimer);
+      localTimer = setTimeout(() => applyLocalFiltersAndSort(true), 90);
+      srvTimer = setTimeout(() => syncServerQueryFallback(state.q), 280);
+    };
+    searchEl?.addEventListener('compositionstart', () => { composing = true; });
+    searchEl?.addEventListener('compositionend', () => { composing = false; handleSearchInput(); });
+    searchEl?.addEventListener('input', () => { if (!composing) handleSearchInput(); });
+    searchEl?.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') {
+        clearTimeout(localTimer);
+        state.q = searchEl.value.trim();
+        applyLocalFiltersAndSort(true);
+        syncServerQueryFallback(state.q);
+      }
     });
+    clrBtn?.addEventListener('click', () => {
+      state.q = '';
+      state.serverQueryKey = '';
+      state.serverQueryIds = null;
+      if (searchEl) { searchEl.value = ''; searchEl.focus(); }
+      if (kbdEl) kbdEl.hidden = false;
+      clrBtn.hidden = true;
+      applyLocalFiltersAndSort(true);
+    });
+
     container.querySelector('[data-crm2-main-store]')?.addEventListener('change', (e) => {
       state.storeId = e.target.value;
-      loadCustomers(false);
+      applyLocalFiltersAndSort(true);
+    });
+    container.querySelector('[data-crm2-main-cstatus]')?.addEventListener('change', (e) => {
+      state.customerStatus = e.target.value;
+      applyLocalFiltersAndSort(true);
     });
     container.querySelector('[data-crm2-main-channel]')?.addEventListener('change', (e) => {
       state.channel = e.target.value;
-      loadCustomers(false);
+      applyLocalFiltersAndSort(true);
+    });
+    container.querySelector('[data-crm2-main-sort]')?.addEventListener('change', (e) => {
+      state.sort = e.target.value;
+      applyLocalFiltersAndSort(true);
+    });
+    container.querySelectorAll('[data-crm2-view]').forEach((b) => {
+      b.addEventListener('click', () => {
+        state.viewMode = b.dataset.crm2View;
+        writePref('crm2_view_mode', state.viewMode);
+        document.querySelectorAll('.crm2-main-panel').forEach(syncToolbarControls);
+        renderUnifiedCustomerTables('', { resetScrollLeft: true });
+      });
+    });
+    container.querySelector('[data-crm2-density-btn]')?.addEventListener('click', () => {
+      state.density = state.density === 'compact' ? 'comfort' : 'compact';
+      writePref('crm2_density', state.density);
+      document.querySelectorAll('.crm2-main-panel').forEach(syncToolbarControls);
+      renderUnifiedCustomerTables();
     });
     container.querySelector('[data-crm2-main-reset]')?.addEventListener('click', () => {
       state.filter = 'all';
@@ -1197,16 +1855,25 @@
       state.channel = 'all';
       state.storeId = '';
       state.q = '';
-      if (searchEl) searchEl.value = '';
-      const st = container.querySelector('[data-crm2-main-store]'); if (st) st.value = '';
-      const ch = container.querySelector('[data-crm2-main-channel]'); if (ch) ch.value = 'all';
-      syncToolbarActiveChips(container);
-      loadCustomers(false);
+      state.sort = 'default';
+      state.serverQueryKey = '';
+      state.serverQueryIds = null;
+      syncToolbarControls(container);
+      applyLocalFiltersAndSort(true);
     });
-    container.querySelector('[data-crm2-main-refresh]')?.addEventListener('click', () => refreshAll(false));
+    container.querySelector('[data-crm2-main-refresh]')?.addEventListener('click', async (e) => {
+      const btn = e.currentTarget;
+      btn.disabled = true;
+      btn.textContent = '刷新中…';
+      try {
+        await refreshAll(false);
+        showMsg('客户列表已刷新');
+      } finally {
+        btn.disabled = false;
+        btn.textContent = '刷新';
+      }
+    });
     container.querySelector('[data-crm2-main-add]')?.addEventListener('click', openNewCustomerModal);
-    container.querySelector('[data-crm2-batch-tag]')?.addEventListener('click', openBatchTagModal);
-    container.querySelector('[data-crm2-batch-clear]')?.addEventListener('click', runBatchClearTags);
     container.querySelector('[data-crm2-go-followups]')?.addEventListener('click', goToFollowups);
     container.querySelector('[data-crm2-export-csv]')?.addEventListener('click', exportCustomersCsv);
     container.querySelector('[data-crm2-oms-catchup]')?.addEventListener('click', (e) => triggerOmsCatchUp(e.currentTarget));
@@ -1214,101 +1881,248 @@
 
     container.querySelectorAll('[data-crm2-tier]').forEach((b) => {
       b.addEventListener('click', () => {
-        state.tier = b.dataset.crm2Tier;
-        syncToolbarActiveChips(container);
-        loadCustomers(false);
-      });
-    });
-    container.querySelectorAll('[data-crm2-cstatus]').forEach((b) => {
-      b.addEventListener('click', () => {
-        state.customerStatus = b.dataset.crm2Cstatus;
-        syncToolbarActiveChips(container);
-        loadCustomers(false);
+        const val = b.dataset.crm2Tier;
+        state.tier = (state.tier === val && val !== 'all') ? 'all' : val;
+        syncToolbarControls(container);
+        applyLocalFiltersAndSort(true);
       });
     });
     container.querySelectorAll('[data-crm2-main-filter]').forEach((b) => {
       b.addEventListener('click', () => {
-        state.filter = b.dataset.crm2MainFilter;
-        syncToolbarActiveChips(container);
-        loadCustomers(false);
+        const val = b.dataset.crm2MainFilter;
+        state.filter = (state.filter === val && val !== 'all') ? 'all' : val;
+        syncToolbarControls(container);
+        applyLocalFiltersAndSort(true);
       });
     });
     renderFacetCounts();
+    renderActiveFilterPills();
     renderBatchToolbarState();
   }
 
-  function syncToolbarActiveChips(container) {
-    container.querySelectorAll('[data-crm2-tier]').forEach((x) => x.classList.toggle('active', x.dataset.crm2Tier === state.tier));
-    container.querySelectorAll('[data-crm2-cstatus]').forEach((x) => x.classList.toggle('active', x.dataset.crm2Cstatus === state.customerStatus));
-    container.querySelectorAll('[data-crm2-main-filter]').forEach((x) => x.classList.toggle('active', x.dataset.crm2MainFilter === state.filter));
+  function sortThHtml(label, ascKey, descKey) {
+    const isAsc = state.sort === ascKey;
+    const isDesc = state.sort === descKey;
+    const next = isDesc ? ascKey : (isAsc ? 'default' : descKey);
+    const ico = isAsc ? '▲' : isDesc ? '▼' : '⇅';
+    return `<button type="button" class="crm2-th-sort${isAsc || isDesc ? ' is-sorted' : ''}" data-crm2-sort-col="${next}">${esc(label)}<span class="crm2-sort-ico">${ico}</span></button>`;
+  }
+
+  function fmtBehaviorSummary(c) {
+    const cart = Number(c.cartCount || (c.cartItems || []).length || 0);
+    const view = Number(c.viewedCount || (c.viewedProducts || []).length || 0);
+    const follow = Number(c.followedCount || (c.followedProducts || []).length || 0);
+    const buy = Number(c.purchasedCount || (c.purchasedProducts || []).length || 0);
+    const tip = (arr, lbl) => (arr && arr.length) ? `${lbl}：${arr.map((x) => x.title).join('、')}` : '';
+    const pills = [
+      cart > 0 ? `<span class="crm2-bpill is-cart" title="${esc(tip(c.cartItems, '购物车商品'))}">加购 ${cart}</span>` : '',
+      buy > 0 ? `<span class="crm2-bpill is-buy" title="${esc(tip(c.purchasedProducts, '购买商品'))}">已购 ${buy}</span>` : '',
+      view > 0 ? `<span class="crm2-bpill is-view" title="${esc(tip(c.viewedProducts, '浏览商品'))}">浏览 ${view}</span>` : '',
+      follow > 0 ? `<span class="crm2-bpill is-follow" title="${esc(tip(c.followedProducts, '关注商品'))}">关注 ${follow}</span>` : '',
+    ].filter(Boolean).join('');
+    const visitText = c.lastVisitedAt
+      ? `复访 ${fmtRelShort(c.lastVisitedAt)}`
+      : c.firstVisitedAt ? `进站 ${fmtRelShort(c.firstVisitedAt)}` : '';
+    return `<div class="crm2-behav-stack">
+      <div class="crm2-behav-pills">${pills || '<span class="crm2-cell-empty">暂无站内足迹</span>'}</div>
+      ${visitText ? `<small class="crm2-cell-sub" title="首次进站：${esc(fmtShortTime(c.firstVisitedAt))}${c.lastVisitedAt ? ' · 最近复访：' + esc(fmtShortTime(c.lastVisitedAt)) : ''}">${esc(visitText)}</small>` : ''}
+    </div>`;
+  }
+
+  function buildPageNumbers(cur, total) {
+    if (total <= 7) return Array.from({ length: total }, (_, i) => i + 1);
+    const out = [1];
+    if (cur > 3) out.push('…');
+    for (let p = Math.max(2, cur - 1); p <= Math.min(total - 1, cur + 1); p++) out.push(p);
+    if (cur < total - 2) out.push('…');
+    out.push(total);
+    return out;
   }
 
   function renderUnifiedTableHtml(scope, errorMsg = '') {
     if (errorMsg) return `<div class="crm2-empty">加载失败：${esc(errorMsg)}</div>`;
     if (!state.customersLoaded) return '<div class="crm2-empty">正在加载客户列表…</div>';
-    const items = state.customers || [];
-    const allChecked = items.length > 0 && items.every((c) => state.selectedIds.has(c.id));
-    const headers = [
-      `<input type="checkbox" data-crm2-select-all aria-label="全选当前客户" ${allChecked ? 'checked' : ''}>`,
-      '姓名',
-      '等级 / 状态',
-      '标签',
-      '手机号',
-      '邮箱',
-      '归属投手',
-      '地址',
-      '邮编',
-      '客户生日',
-      '进站时间',
-      '关注商品',
-      '购物车商品',
-      '浏览商品',
-      '购买商品',
-      '订单 / 物流',
-      '操作',
-    ];
-    const rowsHtml = items.length
-      ? items.map((c) => {
-          const rowCls = c.pinRank === 0 ? 'is-urgent-red' : c.pinRank === 1 ? 'is-urgent-yellow' : '';
-          const badgeHtml = [
-            c.isCrossStore ? '<span class="crm2-pill is-abandoned">跨站</span>' : '',
-            c.isEmailOnly ? '<span class="crm2-pill is-email-only">仅邮箱</span>' : '',
-            ...(c.badges || []).map((b) => `<span class="crm2-pill is-${esc(b.kind)}">${esc(b.text)}</span>`),
+    const allFiltered = state.customers || [];
+    const total = allFiltered.length;
+    const totalPages = Math.max(1, Math.ceil(total / state.pageSize));
+    const curPage = Math.min(state.page, totalPages);
+    const startIdx = (curPage - 1) * state.pageSize;
+    const pageItems = allFiltered.slice(startIdx, startIdx + state.pageSize);
+    const allPageChecked = pageItems.length > 0 && pageItems.every((c) => state.selectedIds.has(c.id));
+    const mode = state.viewMode || 'standard';
+    const isCompact = state.density === 'compact';
+
+    let headCells = [];
+    if (mode === 'standard') {
+      headCells = [
+        `<th scope="col" class="crm2-sticky-chk"><input type="checkbox" data-crm2-select-all aria-label="全选本页客户" ${allPageChecked ? 'checked' : ''}></th>`,
+        `<th scope="col" class="crm2-sticky-col">${sortThHtml('姓名 / 标签', 'name_asc', 'name_desc')}</th>`,
+        `<th scope="col">${sortThHtml('等级 / 状态', 'tier_asc', 'tier_desc')}</th>`,
+        `<th scope="col">联系方式</th>`,
+        `<th scope="col">归属投手 / 邮编</th>`,
+        `<th scope="col">${sortThHtml('站内行为 / 进站时间', 'first_visit_asc', 'last_visit_desc')}</th>`,
+        `<th scope="col">${sortThHtml('订单 / 消费', 'spent_asc', 'spent_desc')}</th>`,
+        `<th scope="col" class="crm2-sticky-right">操作</th>`,
+      ];
+    } else if (mode === 'behavior') {
+      headCells = [
+        `<th scope="col" class="crm2-sticky-chk"><input type="checkbox" data-crm2-select-all aria-label="全选本页客户" ${allPageChecked ? 'checked' : ''}></th>`,
+        `<th scope="col" class="crm2-sticky-col">${sortThHtml('姓名', 'name_asc', 'name_desc')}</th>`,
+        `<th scope="col">${sortThHtml('等级', 'tier_asc', 'tier_desc')}</th>`,
+        `<th scope="col">归属投手</th>`,
+        `<th scope="col">${sortThHtml('进站时间', 'first_visit_asc', 'last_visit_desc')}</th>`,
+        `<th scope="col">关注商品</th>`,
+        `<th scope="col">购物车商品</th>`,
+        `<th scope="col">浏览商品</th>`,
+        `<th scope="col">购买商品</th>`,
+        `<th scope="col">${sortThHtml('订单 / 物流', 'spent_asc', 'spent_desc')}</th>`,
+        `<th scope="col" class="crm2-sticky-right">操作</th>`,
+      ];
+    } else {
+      headCells = [
+        `<th scope="col" class="crm2-sticky-chk"><input type="checkbox" data-crm2-select-all aria-label="全选本页客户" ${allPageChecked ? 'checked' : ''}></th>`,
+        `<th scope="col" class="crm2-sticky-col">${sortThHtml('姓名', 'name_asc', 'name_desc')}</th>`,
+        `<th scope="col">${sortThHtml('等级 / 状态', 'tier_asc', 'tier_desc')}</th>`,
+        `<th scope="col">标签</th>`,
+        `<th scope="col">手机号</th>`,
+        `<th scope="col">邮箱</th>`,
+        `<th scope="col">归属投手</th>`,
+        `<th scope="col">地址</th>`,
+        `<th scope="col">邮编</th>`,
+        `<th scope="col">客户生日</th>`,
+        `<th scope="col">${sortThHtml('进站时间', 'first_visit_asc', 'first_visit_desc')}</th>`,
+        `<th scope="col">关注商品</th>`,
+        `<th scope="col">购物车商品</th>`,
+        `<th scope="col">浏览商品</th>`,
+        `<th scope="col">购买商品</th>`,
+        `<th scope="col">${sortThHtml('订单 / 物流', 'spent_asc', 'spent_desc')}</th>`,
+        `<th scope="col" class="crm2-sticky-right">操作</th>`,
+      ];
+    }
+
+    const rowsHtml = pageItems.length
+      ? pageItems.map((c) => {
+          const isSel = state.selectedIds.has(c.id);
+          const isOpen = state.drawerOpen && state.selectedId === c.id;
+          const rowCls = [
+            c.pinRank === 0 ? 'is-urgent-red' : c.pinRank === 1 ? 'is-urgent-yellow' : '',
+            isSel ? 'is-selected' : '',
+            isOpen ? 'is-active-drawer' : '',
           ].filter(Boolean).join(' ');
-          const tierBadge = c.tier ? `<span class="crm2-pill is-tier">${esc(c.tier)} 级</span>` : '';
-          const stLabel = CUST_STATUS_ZH[c.customerStatus] || '';
-          const stCls = c.customerStatus === 'converted' ? 'paid' : c.customerStatus === 'abandoned' ? 'abandoned' : 'unfulfilled';
-          const statusBadge = stLabel ? `<span class="crm2-pill is-${stCls}">${esc(stLabel)}</span>` : '';
-          const tagsHtml = (c.tags || []).length
-            ? c.tags.slice(0, 3).map((t) => `<span class="crm2-tag-chip">${esc(t)}</span>`).join('') + (c.tags.length > 3 ? `<small class="crm2-cell-more">+${c.tags.length - 3}</small>` : '')
+          const badgeHtml = [
+            c.isCrossStore ? '<span class="crm2-pill is-cross">跨站</span>' : '',
+            c.isEmailOnly ? '<span class="crm2-pill is-email-sm">仅邮箱</span>' : '',
+            ...(c.badges || []).map((b) => `<span class="crm2-pill is-${esc(b.kind)}">${esc(b.text)}</span>`),
+          ].filter(Boolean).join('');
+          const inlineTagsHtml = (c.tags || []).slice(0, 2).map((t) => `<span class="crm2-tag-chip" title="${esc(t)}">${esc(t)}</span>`).join('')
+            + ((c.tags || []).length > 2 ? `<small class="crm2-cell-more">+${c.tags.length - 2}</small>` : '');
+          const fullTagsHtml = (c.tags || []).length
+            ? c.tags.slice(0, 3).map((t) => `<span class="crm2-tag-chip" title="${esc(t)}">${esc(t)}</span>`).join('') + (c.tags.length > 3 ? `<small class="crm2-cell-more">+${c.tags.length - 3}</small>` : '')
             : '<span class="crm2-cell-empty">—</span>';
-          const storeTags = (c.stores || []).map((s) => `<span class="crm2-store-tag">${esc(s.storeId)} ${esc(s.mediaBuyerLabel || '')}</span>`).join(' ');
+          const storeTags = (c.stores || []).map((s) => `<span class="crm2-store-tag" title="${esc(s.storeDomain || '')}">${esc(s.storeId)}</span>`).join('');
           const fulfillBadge = c.latestFulfillmentStatus
             ? `<span class="crm2-pill is-${esc(c.latestFulfillmentStatus)}">${esc(FULFILL_ZH[c.latestFulfillmentStatus] || c.latestFulfillmentStatus)}</span>`
             : '';
+          const spentNum = Number(c.totalSpent || 0);
+          const spentHtml = `<span class="crm2-spent-amt${spentNum <= 0 ? ' is-zero' : ''}">$${esc(c.totalSpent || '0.00')}</span> <span class="crm2-order-cnt">· ${c.paidCount || 0} 单</span>`;
           const inspectBtn = scope === 'master' && c.legacySite && c.legacyCustomerId
-            ? `<button type="button" class="crm2-btn crm2-btn-sm" data-master="openCust" data-id="${esc(c.legacySite)}" data-cid="${esc(c.legacyCustomerId)}">巡检会话</button>`
+            ? `<button type="button" class="crm2-btn crm2-btn-sm" data-master="openCust" data-id="${esc(c.legacySite)}" data-cid="${esc(c.legacyCustomerId)}">巡检</button>`
             : '';
           const waBtn = scope === 'agent' && c.primaryPhone
-            ? `<button type="button" class="crm2-btn crm2-btn-sm" data-crm2-wa-cid="${esc(c.id)}">发消息</button>`
+            ? `<button type="button" class="crm2-btn crm2-btn-sm crm2-btn-soft" data-crm2-wa-cid="${esc(c.id)}">发消息</button>`
             : '';
+          const opsTd = `<td class="crm2-sticky-right crm2-nowrap"><div class="crm2-row-ops">${waBtn}${inspectBtn}<button type="button" class="crm2-btn crm2-btn-sm" data-crm2-open-cid="${esc(c.id)}">档案</button></div></td>`;
+          const chkTd = `<td class="crm2-sticky-chk"><input type="checkbox" data-crm2-select-row="${esc(c.id)}" ${isSel ? 'checked' : ''} aria-label="选择 ${esc(c.name)}"></td>`;
+          const nameTd = (showInlineTags) => `<td class="crm2-sticky-col">
+            <div class="crm2-cust-cell">
+              ${avatarHtml(c)}
+              <div class="crm2-cust-info">
+                <button type="button" class="crm2-name-link" data-crm2-open-cid="${esc(c.id)}" title="${esc(c.name || '未命名客户')}">${esc(c.name || '未命名客户')}</button>
+                ${(badgeHtml || (showInlineTags && inlineTagsHtml)) ? `<div class="crm2-row-tags">${badgeHtml}${showInlineTags ? inlineTagsHtml : ''}</div>` : ''}
+              </div>
+            </div>
+          </td>`;
+          const gradeTd = `<td class="crm2-nowrap"><div class="crm2-grade-cell">${rankButtonHtml(c, isCompact ? 'sm' : 'md')}${statusPillBtnHtml(c)}</div></td>`;
+          const orderTd = `<td class="crm2-nowrap crm2-order-col">
+            <div>${spentHtml}</div>
+            ${(c.activeAbandonedCount || fulfillBadge) ? `<div class="crm2-row-tags" style="margin-top:3px">${fulfillBadge}${c.activeAbandonedCount ? `<span class="crm2-warn-txt">弃单 ${c.activeAbandonedCount}</span>` : ''}</div>` : ''}
+            ${c.lastContactAt ? `<small class="crm2-cell-sub" title="最近联系：${esc(fmtShortTime(c.lastContactAt))}">${esc(c.lastContactBy || '')} · ${esc(fmtRelShort(c.lastContactAt))}</small>` : ''}
+          </td>`;
+
+          if (mode === 'standard') {
+            const addrTxt = c.addressLine ? `<span style="overflow:hidden;text-overflow:ellipsis">${esc(c.addressLine)}</span>` : '';
+            const zipTxt = c.postalCode ? `<span class="crm2-zip-chip" title="邮编">${esc(c.postalCode)}</span>` : '';
+            return `<tr class="${rowCls}" data-crm2-table-row="${esc(c.id)}">
+              ${chkTd}
+              ${nameTd(true)}
+              ${gradeTd}
+              <td>
+                <div class="crm2-contact-stack">
+                  <div class="crm2-contact-line">
+                    <span class="crm2-contact-txt" title="${esc(c.primaryPhone || '')}">${esc(c.primaryPhone || '—')}</span>
+                    ${c.primaryPhone ? `<button type="button" class="crm2-copy-mini" data-crm2-copy="${esc(c.primaryPhone)}">复制</button>` : ''}
+                  </div>
+                  <div class="crm2-contact-line is-email">
+                    <span class="crm2-contact-txt" title="${esc(c.primaryEmail || '')}">${esc(c.primaryEmail || '—')}</span>
+                    ${c.primaryEmail ? `<button type="button" class="crm2-copy-mini" data-crm2-copy="${esc(c.primaryEmail)}">复制</button>` : ''}
+                  </div>
+                </div>
+              </td>
+              <td>
+                <div class="crm2-region-stack">
+                  <div class="crm2-row-tags"><strong style="font-size:12px">${esc(c.mediaBuyerLabel || '未归属')}</strong>${storeTags}</div>
+                  ${(zipTxt || addrTxt) ? `<div class="crm2-addr-line" title="${esc((c.addressLine || '') + (c.postalCode ? ' ' + c.postalCode : ''))}">${zipTxt}${addrTxt}</div>` : '<small class="crm2-cell-empty">未采地址</small>'}
+                </div>
+              </td>
+              <td>${fmtBehaviorSummary(c)}</td>
+              ${orderTd}
+              ${opsTd}
+            </tr>`;
+          }
+
+          if (mode === 'behavior') {
+            return `<tr class="${rowCls}" data-crm2-table-row="${esc(c.id)}">
+              ${chkTd}
+              ${nameTd(false)}
+              <td class="crm2-nowrap">${rankButtonHtml(c, isCompact ? 'sm' : 'md')}</td>
+              <td>
+                <div><strong>${esc(c.mediaBuyerLabel || '未归属')}</strong></div>
+                <div class="crm2-row-tags" style="margin-top:2px">${storeTags}</div>
+              </td>
+              <td class="crm2-nowrap">
+                <div>首：${esc(fmtShortTime(c.firstVisitedAt))}</div>
+                ${c.lastVisitedAt ? `<small class="crm2-cell-sub">复：${esc(fmtShortTime(c.lastVisitedAt))}</small>` : ''}
+              </td>
+              <td>${fmtProductsCell(c.followedProducts, 'followed')}</td>
+              <td>${fmtProductsCell(c.cartItems, 'cart')}</td>
+              <td>${fmtProductsCell(c.viewedProducts, 'viewed')}</td>
+              <td>${fmtProductsCell(c.purchasedProducts, 'purchased')}</td>
+              ${orderTd}
+              ${opsTd}
+            </tr>`;
+          }
+
+          // 'full' — all 12 explicit atomic fields as standalone columns
           return `<tr class="${rowCls}" data-crm2-table-row="${esc(c.id)}">
-            <td class="crm2-sticky-chk"><input type="checkbox" data-crm2-select-row="${esc(c.id)}" ${state.selectedIds.has(c.id) ? 'checked' : ''} aria-label="选择 ${esc(c.name)}"></td>
-            <td class="crm2-sticky-col">
-              <button type="button" class="crm2-name-link" data-crm2-open-cid="${esc(c.id)}"><strong>${esc(c.name || '未命名客户')}</strong></button>
-              ${badgeHtml ? `<div class="crm2-row-tags" style="margin-top:4px">${badgeHtml}</div>` : ''}
+            ${chkTd}
+            ${nameTd(false)}
+            ${gradeTd}
+            <td><div class="crm2-row-tags">${fullTagsHtml}</div></td>
+            <td class="crm2-nowrap">
+              <span>${esc(c.primaryPhone || '—')}</span>
+              ${c.primaryPhone ? ` <button type="button" class="crm2-copy-mini" data-crm2-copy="${esc(c.primaryPhone)}">复制</button>` : ''}
             </td>
-            <td class="crm2-nowrap"><div class="crm2-row-tags">${tierBadge}${statusBadge || (!tierBadge ? '<span class="crm2-cell-empty">未标记</span>' : '')}</div></td>
-            <td><div class="crm2-row-tags">${tagsHtml}</div></td>
-            <td class="crm2-nowrap">${esc(c.primaryPhone || '—')}</td>
-            <td class="crm2-break">${esc(c.primaryEmail || '—')}</td>
+            <td class="crm2-break">
+              <span>${esc(c.primaryEmail || '—')}</span>
+              ${c.primaryEmail ? ` <button type="button" class="crm2-copy-mini" data-crm2-copy="${esc(c.primaryEmail)}">复制</button>` : ''}
+            </td>
             <td>
               <div><strong>${esc(c.mediaBuyerLabel || '未归属')}</strong></div>
               <div class="crm2-row-tags" style="margin-top:3px">${storeTags}</div>
               ${c.attributionSummary ? `<small class="crm2-cell-sub">${esc(c.attributionSummary)}</small>` : ''}
             </td>
-            <td>${esc(c.addressLine || '—')}</td>
-            <td class="crm2-nowrap"><strong>${esc(c.postalCode || '—')}</strong></td>
+            <td style="min-width:150px;max-width:220px">${esc(c.addressLine || '—')}</td>
+            <td class="crm2-nowrap">${c.postalCode ? `<span class="crm2-zip-chip">${esc(c.postalCode)}</span>` : '<span class="crm2-cell-empty">—</span>'}</td>
             <td class="crm2-nowrap">${esc(c.birthday || '未填')}</td>
             <td class="crm2-nowrap">
               <div>首：${esc(fmtShortTime(c.firstVisitedAt))}</div>
@@ -1318,33 +2132,27 @@
             <td>${fmtProductsCell(c.cartItems, 'cart')}</td>
             <td>${fmtProductsCell(c.viewedProducts, 'viewed')}</td>
             <td>${fmtProductsCell(c.purchasedProducts, 'purchased')}</td>
-            <td>
-              <div><strong>${c.paidCount || 0}</strong> 单 · $${esc(c.totalSpent || '0.00')}</div>
-              ${c.activeAbandonedCount ? `<small class="crm2-warn-txt">弃单 ${c.activeAbandonedCount}</small>` : ''}
-              <div class="crm2-row-tags" style="margin-top:3px">${fulfillBadge}</div>
-              ${c.lastContactAt ? `<small class="crm2-cell-sub">最近联系：${esc(c.lastContactBy || '')} ${esc(fmtShortTime(c.lastContactAt))}</small>` : ''}
-            </td>
-            <td class="crm2-nowrap">
-              <div class="crm2-btn-row">
-                <button type="button" class="crm2-btn crm2-btn-sm crm2-btn-primary" data-crm2-open-cid="${esc(c.id)}">档案</button>
-                ${waBtn}${inspectBtn}
-              </div>
-            </td>
+            ${orderTd}
+            ${opsTd}
           </tr>`;
         }).join('')
-      : `<tr><td colspan="${headers.length}" class="crm2-empty">暂无匹配客户</td></tr>`;
+      : `<tr><td colspan="${headCells.length}" class="crm2-empty">没有符合当前筛选条件的客户 · <button type="button" class="crm2-btn crm2-btn-sm" data-crm2-empty-reset>清空筛选</button></td></tr>`;
 
-    const mobCardsHtml = items.length
-      ? `<div class="crm2-mob-cards">${items.map((c) => `
-          <article class="crm2-mob-card ${c.pinRank === 0 ? 'is-urgent-red' : c.pinRank === 1 ? 'is-urgent-yellow' : ''}">
+    const mobCardsHtml = pageItems.length
+      ? `<div class="crm2-mob-cards">${pageItems.map((c) => `
+          <article class="crm2-mob-card ${c.pinRank === 0 ? 'is-urgent-red' : c.pinRank === 1 ? 'is-urgent-yellow' : ''}" data-crm2-table-row="${esc(c.id)}">
             <div class="crm2-row-top">
-              <strong>${esc(c.name || '未命名客户')}${c.tier ? ` · ${esc(c.tier)}级` : ''}</strong>
-              <span>${esc(c.mediaBuyerLabel || '未归属')}</span>
+              <div style="display:flex;align-items:center;gap:7px;min-width:0">
+                ${rankButtonHtml(c, 'sm')}
+                <strong style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(c.name || '未命名客户')}</strong>
+                ${statusPillBtnHtml(c)}
+              </div>
+              <span class="crm2-store-tag">${esc(c.mediaBuyerLabel || '未归属')}</span>
             </div>
             <div class="crm2-muted">手机：${esc(c.primaryPhone || '—')} · 邮箱：${esc(c.primaryEmail || '—')}</div>
             <div class="crm2-muted">地址：${esc(c.addressLine || '—')} · 邮编：${esc(c.postalCode || '—')} · 生日：${esc(c.birthday || '未填')}</div>
-            <div class="crm2-muted">关注 ${c.followedCount || 0} · 加购 ${c.cartCount || 0} · 浏览 ${c.viewedCount || 0} · 已购 ${c.purchasedCount || 0} · $${esc(c.totalSpent || '0.00')}</div>
-            <div class="crm2-btn-row" style="margin-top:6px">
+            <div class="crm2-muted">关注 ${c.followedCount || 0} · 加购 ${c.cartCount || 0} · 浏览 ${c.viewedCount || 0} · 已购 ${c.purchasedCount || 0} · <strong>$${esc(c.totalSpent || '0.00')}</strong></div>
+            <div class="crm2-btn-row" style="margin-top:4px">
               <button type="button" class="crm2-btn crm2-btn-sm crm2-btn-primary" data-crm2-open-cid="${esc(c.id)}">查看档案</button>
               ${scope === 'agent' && c.primaryPhone ? `<button type="button" class="crm2-btn crm2-btn-sm" data-crm2-wa-cid="${esc(c.id)}">发消息</button>` : ''}
             </div>
@@ -1352,37 +2160,141 @@
         `).join('')}</div>`
       : '<div class="crm2-mob-cards"><div class="crm2-empty">暂无匹配客户</div></div>';
 
+    const showHbar = mode !== 'standard';
+    const rangeStart = total === 0 ? 0 : startIdx + 1;
+    const rangeEnd = Math.min(total, startIdx + pageItems.length);
+    const pageNums = buildPageNumbers(curPage, totalPages);
+    const pageBtnsHtml = totalPages > 1
+      ? `<button type="button" class="crm2-page-btn" data-crm2-page="${curPage - 1}" ${curPage <= 1 ? 'disabled' : ''} aria-label="上一页">‹</button>`
+        + pageNums.map((p) => p === '…'
+          ? '<span class="crm2-page-ellipsis">…</span>'
+          : `<button type="button" class="crm2-page-btn${p === curPage ? ' active' : ''}" data-crm2-page="${p}">${p}</button>`
+        ).join('')
+        + `<button type="button" class="crm2-page-btn" data-crm2-page="${curPage + 1}" ${curPage >= totalPages ? 'disabled' : ''} aria-label="下一页">›</button>`
+      : '';
+
     return `
       ${mobCardsHtml}
+      <div class="crm2-hscroll-bar" ${showHbar ? '' : 'hidden'}>
+        <span>${mode === 'full' ? '完整 12 项原子字段视图' : '站内行为足迹视图'} · 姓名与操作列已固定，按住 <strong>Shift + 滚轮</strong> 或点击右侧快速横移</span>
+        <span class="crm2-hscroll-btns">
+          <button type="button" class="crm2-hscroll-btn" data-crm2-hscroll="-420">◀ 左移</button>
+          <button type="button" class="crm2-hscroll-btn" data-crm2-hscroll="420">右移 ▶</button>
+        </span>
+      </div>
       <div class="crm2-table-scroll" tabindex="0" aria-label="客户列表">
-        <table class="crm2-main-table">
-          <thead><tr>${headers.map((h, i) => `<th scope="col" class="${i === 0 ? 'crm2-sticky-chk' : i === 1 ? 'crm2-sticky-col' : ''}">${i === 0 ? h : esc(h)}</th>`).join('')}</tr></thead>
+        <table class="crm2-main-table is-view-${mode} is-scope-${scope}${isCompact ? ' is-compact' : ''}">
+          <thead><tr>${headCells.join('')}</tr></thead>
           <tbody>${rowsHtml}</tbody>
         </table>
       </div>
       <div class="crm2-table-foot">
-        <span>共 <strong>${items.length}</strong> 位客户（总库 ${state.allCustomers.length} 位；表格支持横向滚动查看全部字段）</span>
+        <span>显示第 <strong>${rangeStart}–${rangeEnd}</strong> 条，共 <strong>${total}</strong> 位${total !== state.allCustomers.length ? `（总库 ${state.allCustomers.length} 位）` : ''}</span>
+        <div class="crm2-pager-controls">
+          <select class="crm2-pager-size" data-crm2-page-size aria-label="每页显示条数">
+            ${[25, 50, 100].map((n) => `<option value="${n}" ${state.pageSize === n ? 'selected' : ''}>${n} 条/页</option>`).join('')}
+          </select>
+          ${pageBtnsHtml}
+        </div>
       </div>
     `;
   }
 
-  function renderUnifiedCustomerTables(errorMsg = '') {
+  function updateScrollShadows(scroller) {
+    if (!scroller) return;
+    const left = scroller.scrollLeft > 4;
+    const right = scroller.scrollLeft + scroller.clientWidth < scroller.scrollWidth - 4;
+    scroller.classList.toggle('is-scrolled-left', left);
+    scroller.classList.toggle('is-scrolled-right', right);
+  }
+
+  function renderUnifiedCustomerTables(errorMsg = '', opts = {}) {
     document.querySelectorAll('[data-crm2-table-body]').forEach((el) => {
+      const prevScroll = el.querySelector('.crm2-table-scroll');
+      const keepLeft = opts.resetScrollLeft ? 0 : (prevScroll ? prevScroll.scrollLeft : 0);
       const scope = el.dataset.crm2Scope || 'agent';
       el.innerHTML = renderUnifiedTableHtml(scope, errorMsg);
+
+      const scroller = el.querySelector('.crm2-table-scroll');
+      if (scroller) {
+        if (keepLeft > 0 && scroller.scrollWidth > scroller.clientWidth) scroller.scrollLeft = keepLeft;
+        else scroller.scrollLeft = 0;
+        updateScrollShadows(scroller);
+        scroller.addEventListener('scroll', () => {
+          closeInlinePopovers();
+          updateScrollShadows(scroller);
+        }, { passive: true });
+        scroller.addEventListener('wheel', (ev) => {
+          if (ev.shiftKey && Math.abs(ev.deltaY) > 0 && scroller.scrollWidth > scroller.clientWidth) {
+            ev.preventDefault();
+            scroller.scrollLeft += ev.deltaY;
+          }
+        }, { passive: false });
+      }
+      el.querySelectorAll('[data-crm2-hscroll]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          if (scroller) scroller.scrollBy({ left: Number(btn.dataset.crm2Hscroll || 0), behavior: 'smooth' });
+        });
+      });
+
+      el.querySelectorAll('[data-crm2-sort-col]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          state.sort = btn.dataset.crm2SortCol;
+          document.querySelectorAll('.crm2-main-panel').forEach(syncToolbarControls);
+          applyLocalFiltersAndSort(true);
+        });
+      });
+      el.querySelectorAll('[data-crm2-pick-rank]').forEach((btn) => {
+        btn.addEventListener('click', (e) => {
+          e.stopPropagation();
+          openRankPopover(btn, btn.dataset.crm2PickRank, btn.dataset.curTier || '');
+        });
+      });
+      el.querySelectorAll('[data-crm2-pick-status]').forEach((btn) => {
+        btn.addEventListener('click', (e) => {
+          e.stopPropagation();
+          openStatusPopover(btn, btn.dataset.crm2PickStatus, btn.dataset.curStatus || '');
+        });
+      });
+      el.querySelectorAll('[data-crm2-copy]').forEach((btn) => {
+        btn.addEventListener('click', (e) => {
+          e.stopPropagation();
+          copyText(btn.dataset.crm2Copy, `已复制：${btn.dataset.crm2Copy}`);
+        });
+      });
       el.querySelectorAll('[data-crm2-open-cid]').forEach((btn) => {
-        btn.addEventListener('click', () => openProfile(btn.dataset.crm2OpenCid));
+        btn.addEventListener('click', (e) => {
+          e.stopPropagation();
+          openProfile(btn.dataset.crm2OpenCid);
+        });
       });
       el.querySelectorAll('[data-crm2-wa-cid]').forEach((btn) => {
-        btn.addEventListener('click', () => {
-          const target = state.customers.find((x) => x.id === btn.dataset.crm2WaCid);
+        btn.addEventListener('click', (e) => {
+          e.stopPropagation();
+          const target = state.allCustomers.find((x) => x.id === btn.dataset.crm2WaCid);
           if (target) openWhatsAppForCustomer(target);
         });
       });
+      el.querySelectorAll('tbody tr[data-crm2-table-row]').forEach((tr) => {
+        tr.addEventListener('click', (e) => {
+          if (e.target.closest('button, a, input, select, label, [data-master]')) return;
+          if (window.getSelection?.()?.toString?.()) return;
+          openProfile(tr.dataset.crm2TableRow);
+        });
+      });
+      el.querySelector('[data-crm2-empty-reset]')?.addEventListener('click', () => {
+        const panel = el.closest('.crm2-main-panel');
+        panel?.querySelector('[data-crm2-main-reset]')?.click();
+      });
       el.querySelector('[data-crm2-select-all]')?.addEventListener('change', (e) => {
-        if (e.target.checked) state.customers.forEach((c) => state.selectedIds.add(c.id));
-        else state.customers.forEach((c) => state.selectedIds.delete(c.id));
-        el.querySelectorAll('[data-crm2-select-row]').forEach((cb) => { cb.checked = e.target.checked; });
+        const rows = [...el.querySelectorAll('[data-crm2-select-row]')];
+        rows.forEach((cb) => {
+          cb.checked = e.target.checked;
+          const id = cb.dataset.crm2SelectRow;
+          if (e.target.checked) state.selectedIds.add(id);
+          else state.selectedIds.delete(id);
+          cb.closest('tr')?.classList.toggle('is-selected', e.target.checked);
+        });
         renderBatchToolbarState();
       });
       el.querySelectorAll('[data-crm2-select-row]').forEach((cb) => {
@@ -1390,7 +2302,30 @@
           const id = cb.dataset.crm2SelectRow;
           if (cb.checked) state.selectedIds.add(id);
           else state.selectedIds.delete(id);
+          cb.closest('tr')?.classList.toggle('is-selected', cb.checked);
+          const allBoxes = [...el.querySelectorAll('[data-crm2-select-row]')];
+          const headCb = el.querySelector('[data-crm2-select-all]');
+          if (headCb) headCb.checked = allBoxes.length > 0 && allBoxes.every((x) => x.checked);
           renderBatchToolbarState();
+        });
+      });
+      el.querySelector('[data-crm2-page-size]')?.addEventListener('change', (e) => {
+        const n = Number(e.target.value);
+        if ([25, 50, 100].includes(n)) {
+          state.pageSize = n;
+          state.page = 1;
+          writePref('crm2_page_size', n);
+          renderUnifiedCustomerTables();
+        }
+      });
+      el.querySelectorAll('[data-crm2-page]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          const p = Number(btn.dataset.crm2Page);
+          if (p >= 1) {
+            state.page = p;
+            renderUnifiedCustomerTables();
+            el.querySelector('.crm2-table-scroll')?.scrollTo({ top: 0 });
+          }
         });
       });
     });
@@ -1400,9 +2335,11 @@
   function mountMainCustomerList() {
     if (!state.ready) return;
     const page = document.querySelector('#app-shell section.fid-page');
-    if (!page) return;
+    if (!page) { renderBatchToolbarState(); return; }
     const h1 = page.querySelector('h1');
-    if (!h1 || h1.textContent.trim() !== '客户列表' || !page.querySelector('#fid-customer-search-form')) return;
+    const isCustomersPage = Boolean(h1 && h1.textContent.trim() === '客户列表' && page.querySelector('#fid-customer-search-form'));
+    page.classList.toggle('crm2-host-page', isCustomersPage);
+    if (!isCustomersPage) { renderBatchToolbarState(); return; }
 
     for (const ch of [...page.children]) {
       if (ch !== h1 && !ch.hasAttribute('data-crm2-main-customers')) ch.hidden = true;
@@ -1418,6 +2355,7 @@
       if (!state.customersLoaded) loadCustomers(false);
       else renderUnifiedCustomerTables();
     }
+    renderBatchToolbarState();
   }
 
   // Main Entry #2: Single Merged Follow-Up Queue inside Left Sidebar "跟进闭环"
@@ -1625,6 +2563,7 @@
       if (!state.customersLoaded) loadCustomers(false);
       else renderUnifiedCustomerTables();
     }
+    renderBatchToolbarState();
   }
 
   // Seamless link inside chat 360° drawer -> opens the same unified Customer Profile

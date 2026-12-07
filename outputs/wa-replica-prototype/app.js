@@ -3888,7 +3888,7 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
       const fDate = iso => { if (!iso) return '—'; const d = new Date(iso); return Number.isNaN(d.getTime()) ? String(iso) : d.toLocaleString('zh-CN', { hour12: false }); };
       box.innerHTML = `
         <div class="wa-info-crm-head">
-          <div>${cust.tier ? `<span class="crm2-pill is-tier">${esc(cust.tier)} 级</span>` : ''} ${cust.customerStatus ? `<span class="crm2-pill is-paid">${esc(cust.customerStatus === 'converted' ? '已成交' : cust.customerStatus === 'abandoned' ? '弃单' : '自然线索')}</span>` : ''}</div>
+          <div class="crm2-row-tags">${cust.tier ? (window.WA_RANK_BADGE ? window.WA_RANK_BADGE(cust.tier, 'sm') : `<span class="crm2-pill is-tier">${esc(cust.tier)} 级</span>`) : ''} ${cust.customerStatus ? `<span class="crm2-pill is-paid">${esc(cust.customerStatus === 'converted' ? '已成交' : cust.customerStatus === 'abandoned' ? '弃单' : '自然线索')}</span>` : ''}</div>
           <button type="button" class="wa-info-text-btn" data-wa-open-full-crm="${esc(cust.id)}">完整档案 ↗</button>
         </div>
         ${cust.collisionBanner?.active ? `<div class="wa-info-collision">${esc(cust.collisionBanner.text.replace(/\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z/g, fDate))}</div>` : ''}
@@ -9201,8 +9201,13 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
   const lcTier = c => LC_TIERS.includes(c?.tier) ? c.tier : '';
   const lcCustomerStatus = c => LC_CUSTOMER_STATUSES.some(([id]) => id === c?.customerStatus) ? c.customerStatus : '';
   const lcCustomerStatusLabel = c => LC_CUSTOMER_STATUSES.find(([id]) => id === lcCustomerStatus(c))?.[1] || '未标记';
+  const pwaRankHtml = (t, sz = 'xs') => {
+    const k = String(t || '').trim().toUpperCase();
+    if (!LC_TIERS.includes(k)) return '';
+    return `<span class="pwa-rank is-${k} is-${sz}" aria-label="客户等级 ${k} 级"><span class="pwa-rank-wings"></span><span class="pwa-rank-frame"><span class="pwa-rank-core"><span class="pwa-rank-glyph-wrap"><span class="pwa-rank-glyph">${k}</span></span></span></span></span>`;
+  };
   const lcTierBadge = c => lcTier(c)
-    ? `<span class="lc-stage-badge lc-tier ${LC_TIER_TONES[lcTier(c)]}" title="客户等级：${lcTier(c)} 级">${lcTier(c)}</span>`
+    ? `<span class="lc-stage-badge lc-tier is-pwa-wrap ${LC_TIER_TONES[lcTier(c)]}" title="客户等级：${lcTier(c)} 级">${pwaRankHtml(lcTier(c), 'xs')}</span>`
     : '<span class="lc-pill neutral">未评级</span>';
   const lcCustomerStatusPill = c => `<span class="lc-pill ${LC_CUSTOMER_STATUSES.find(([id]) => id === lcCustomerStatus(c))?.[2] || 'neutral'}">${esc(lcCustomerStatusLabel(c))}</span>`;
   // Two drop-downs that save as soon as they change (see the change listener at the end of this file).

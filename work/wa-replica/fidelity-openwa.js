@@ -1127,7 +1127,7 @@
       const fDate = iso => { if (!iso) return '—'; const d = new Date(iso); return Number.isNaN(d.getTime()) ? String(iso) : d.toLocaleString('zh-CN', { hour12: false }); };
       box.innerHTML = `
         <div class="wa-info-crm-head">
-          <div>${cust.tier ? `<span class="crm2-pill is-tier">${esc(cust.tier)} 级</span>` : ''} ${cust.customerStatus ? `<span class="crm2-pill is-paid">${esc(cust.customerStatus === 'converted' ? '已成交' : cust.customerStatus === 'abandoned' ? '弃单' : '自然线索')}</span>` : ''}</div>
+          <div class="crm2-row-tags">${cust.tier ? (window.WA_RANK_BADGE ? window.WA_RANK_BADGE(cust.tier, 'sm') : `<span class="crm2-pill is-tier">${esc(cust.tier)} 级</span>`) : ''} ${cust.customerStatus ? `<span class="crm2-pill is-paid">${esc(cust.customerStatus === 'converted' ? '已成交' : cust.customerStatus === 'abandoned' ? '弃单' : '自然线索')}</span>` : ''}</div>
           <button type="button" class="wa-info-text-btn" data-wa-open-full-crm="${esc(cust.id)}">完整档案 ↗</button>
         </div>
         ${cust.collisionBanner?.active ? `<div class="wa-info-collision">${esc(cust.collisionBanner.text.replace(/\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z/g, fDate))}</div>` : ''}

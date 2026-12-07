@@ -32,8 +32,13 @@
   const lcTier = c => LC_TIERS.includes(c?.tier) ? c.tier : '';
   const lcCustomerStatus = c => LC_CUSTOMER_STATUSES.some(([id]) => id === c?.customerStatus) ? c.customerStatus : '';
   const lcCustomerStatusLabel = c => LC_CUSTOMER_STATUSES.find(([id]) => id === lcCustomerStatus(c))?.[1] || '未标记';
+  const pwaRankHtml = (t, sz = 'xs') => {
+    const k = String(t || '').trim().toUpperCase();
+    if (!LC_TIERS.includes(k)) return '';
+    return `<span class="pwa-rank is-${k} is-${sz}" aria-label="客户等级 ${k} 级"><span class="pwa-rank-wings"></span><span class="pwa-rank-frame"><span class="pwa-rank-core"><span class="pwa-rank-glyph-wrap"><span class="pwa-rank-glyph">${k}</span></span></span></span></span>`;
+  };
   const lcTierBadge = c => lcTier(c)
-    ? `<span class="lc-stage-badge lc-tier ${LC_TIER_TONES[lcTier(c)]}" title="客户等级：${lcTier(c)} 级">${lcTier(c)}</span>`
+    ? `<span class="lc-stage-badge lc-tier is-pwa-wrap ${LC_TIER_TONES[lcTier(c)]}" title="客户等级：${lcTier(c)} 级">${pwaRankHtml(lcTier(c), 'xs')}</span>`
     : '<span class="lc-pill neutral">未评级</span>';
   const lcCustomerStatusPill = c => `<span class="lc-pill ${LC_CUSTOMER_STATUSES.find(([id]) => id === lcCustomerStatus(c))?.[2] || 'neutral'}">${esc(lcCustomerStatusLabel(c))}</span>`;
   // Two drop-downs that save as soon as they change (see the change listener at the end of this file).
