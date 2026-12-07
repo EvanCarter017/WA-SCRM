@@ -4708,9 +4708,38 @@ svg.tech-viz-ring { width:var(--fid-px-72); height:var(--fid-px-72); min-width:v
 .wa-head-trans-btn.is-off { background:#fef3c7; color:#b45309; }
 .wa-head-trans-btn.is-off:hover { background:#fde68a; color:#92400e; }
 .wa-head-trans-btn.is-off::after { content:''; position:absolute; width:var(--fid-px-19); height:var(--fid-px-2); border-radius:var(--fid-px-2); background:currentColor; transform:rotate(-45deg); pointer-events:none; box-shadow:0 0 0 var(--fid-px-1p5) #fef3c7; }
-.wa-master-trans-btn.is-off { background:#fef3c7 !important; border-color:#fcd34d !important; color:#b45309 !important; }
-.fidelity .chat-pane.is-hide-translations .message-translation:not(.ai-transcript),
-.fid-master-chat.is-hide-translations .fid-master-translation:not(.fid-master-transcript) { display:none !important; }
+.wa-master-trans-btn.is-off { position:relative; background:#fef3c7 !important; border-color:#fcd34d !important; color:#b45309 !important; }
+.wa-master-trans-btn.is-off::after { content:''; position:absolute; width:var(--fid-px-17); height:var(--fid-px-2); border-radius:var(--fid-px-2); background:currentColor; transform:rotate(-45deg); pointer-events:none; box-shadow:0 0 0 var(--fid-px-1p5) #fef3c7; }
+/* Clean screenshot mode (zero Chinese inside chat pane when translation toggle is off) */
+.fidelity .chat-pane.is-hide-translations .message-translation,
+.fidelity .chat-pane.is-hide-translations .ai-transcribe,
+.fidelity .chat-pane.is-hide-translations .ai-ghost-wrap,
+.fidelity .chat-pane.is-hide-translations .wa-price-match-box,
+.fidelity .chat-pane.is-hide-translations .wa-handoff-divider,
+.fidelity .chat-pane.is-hide-translations .wa-msg-legacy,
+.fidelity .chat-pane.is-hide-translations .lc-chat-strip,
+.fidelity .chat-pane.is-hide-translations .source-strip,
+.fidelity .chat-pane.is-hide-translations .connection-banner,
+.fidelity .chat-pane.is-hide-translations .openwa-conn-banner,
+.fidelity .chat-pane.is-hide-translations .mob-crm-alert,
+.fidelity .chat-pane.is-hide-translations .chat-name-edit-btn,
+.fidelity .chat-pane.is-hide-translations .wa-pinned-unpin,
+.fidelity .chat-pane.is-hide-translations .chat-heading-actions .wa-head-group-btn,
+.fidelity .chat-pane.is-hide-translations .chat-heading-actions .wa-head-tag-btn,
+.fidelity .chat-pane.is-hide-translations .chat-heading-actions .wa-head-group-info-btn,
+.fidelity .chat-pane.is-hide-translations .chat-heading-actions [data-action="followup"],
+.fidelity .chat-pane.is-hide-translations .chat-heading-actions .mob-crm-toggle,
+.fidelity .chat-pane.is-hide-translations .customer-sub > :not(.openwa-chat-number):not(.wa-sub-group),
+.fidelity .chat-pane.is-hide-translations .composer-tools,
+.fidelity .chat-pane.is-hide-translations #translation-preview,
+.fidelity .chat-pane.is-hide-translations #ai-lang-mismatch,
+.fidelity .chat-pane.is-hide-translations .mob-composer-tray,
+.fid-master-chat.is-hide-translations .fid-master-translation,
+.fid-master-chat.is-hide-translations .wa-handoff-divider,
+.fid-master-chat.is-hide-translations .wa-msg-legacy,
+.fid-master-chat.is-hide-translations .ms-arch-strip { display:none !important; }
+.fidelity .chat-pane.is-hide-translations .customer-sub { gap:var(--fid-px-8); }
+.fidelity .chat-pane.is-hide-translations .composer { padding-top:var(--fid-px-8); }
 
 /* In-chat search bar */
 .wa-inchat-search { display:flex; align-items:center; gap:var(--fid-px-6); padding:var(--fid-px-6) var(--fid-px-14); background:#ffffff; border-bottom:var(--fid-px-1) solid #e9edef; flex-shrink:0; }

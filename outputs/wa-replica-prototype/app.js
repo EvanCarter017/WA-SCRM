@@ -2810,15 +2810,50 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
   const openwaState = a => a.state === 'online' ? '在线' : a.state === 'reconnect' ? openwaLinkStates[a.linkState] || '已掉线' : '待绑定';
   const openwaClock = (at = Date.now()) => lcFormatClock(at);
   const openwaDayOf = at => lcLocalDateStr(at);
+  const OPENWA_HAN_RE = /[\u3400-\u9fff\uf900-\ufaff]/;
+  const openwaCleanMode = () => typeof ui !== 'undefined' && ui.view === 'inbox' && typeof fid !== 'undefined' && Boolean(fid.waHideTranslations);
+  const openwaCleanName = (name, waName, phone, fallback = 'Contact') => {
+    const n = String(name || '').trim();
+    if (n && !OPENWA_HAN_RE.test(n)) return n;
+    const w = String(waName || '').trim();
+    if (w && !OPENWA_HAN_RE.test(w)) return w;
+    const p = String(phone || '').trim();
+    if (p) return p;
+    const stripped = n.replace(/[\u3400-\u9fff\uf900-\ufaff\u3000-\u303f\uff00-\uffef]+/g, ' ').replace(/\s+/g, ' ').replace(/^[\s·\-–—•|:,/()]+|[\s·\-–—•|:,/()]+$/g, '');
+    return stripped || fallback;
+  };
+  const openwaMediaText = { image: '[图片]', video: '[视频]', audio: '[语音]', voice: '[语音]', document: '[文件]', sticker: '[贴图]', location: '[位置]', contact: '[名片]', poll: '[投票]', call: '[通话]' };
+  const openwaMediaTextEn = {
+    '[图片]': '[Photo]', '[视频]': '[Video]', '[语音]': '[Voice message]', '[音频]': '[Audio]',
+    '[文件]': '[Document]', '[贴图]': '[Sticker]', '[位置]': '[Location]', '[位置信息]': '[Location]',
+    '[名片]': '[Contact]', '[投票]': '[Poll]', '[通话]': '[Call]', '[消息]': '[Message]', '[原消息]': '[Message]',
+  };
+  const openwaCleanPlaceholder = (raw, m) => {
+    const s = String(raw || '').trim();
+    if (m?.revoked) {
+      if (s === '你撤回了这条消息' || s === '员工撤回了这条消息') return 'You deleted this message';
+      if (!s || s === '对方撤回了这条消息' || s === '客户撤回了这条消息' || s === '此消息已撤回' || OPENWA_HAN_RE.test(s)) {
+        return m.side === 'out' ? 'You deleted this message' : 'This message was deleted';
+      }
+      return s;
+    }
+    if (openwaMediaTextEn[s]) return openwaMediaTextEn[s];
+    if (s === '你撤回了这条消息' || s === '员工撤回了这条消息') return 'You deleted this message';
+    if (s === '对方撤回了这条消息' || s === '客户撤回了这条消息' || s === '此消息已撤回') return 'This message was deleted';
+    return raw;
+  };
   // How a message's day and time are shown. Messages from before the real connection carry a text only.
-  const openwaDayLabel = m => !m.at ? (String(m.time || '').startsWith('昨天') ? '昨天' : '今天')
-    : openwaDayOf(m.at) === openwaDayOf(Date.now()) ? '今天' : openwaDayOf(m.at) === lcPrevDateStr(Date.now()) ? '昨天' : openwaDayOf(m.at);
+  const openwaDayLabel = m => {
+    const raw = !m.at ? (String(m.time || '').startsWith('昨天') ? '昨天' : '今天')
+      : openwaDayOf(m.at) === openwaDayOf(Date.now()) ? '今天' : openwaDayOf(m.at) === lcPrevDateStr(Date.now()) ? '昨天' : openwaDayOf(m.at);
+    if (!openwaCleanMode()) return raw;
+    return raw === '今天' ? 'Today' : raw === '昨天' ? 'Yesterday' : raw;
+  };
   const openwaTimeLabel = m => m.at ? openwaClock(m.at) : String(m.time || '').replace('昨天 ', '');
   const openwaLastLabel = c => !c.lastAt ? c.last
     : openwaDayOf(c.lastAt) === openwaDayOf(Date.now()) ? openwaClock(c.lastAt) : openwaDayOf(c.lastAt) === lcPrevDateStr(Date.now()) ? '昨天' : openwaDayOf(c.lastAt).slice(5);
   // The conversation with the latest message comes first; conversations without a real message keep their order after them.
   const openwaOrder = list => list.map((c, i) => [c, i]).sort((x, y) => (y[0].lastAt || 0) - (x[0].lastAt || 0) || x[1] - y[1]).map(x => x[0]);
-  const openwaMediaText = { image: '[图片]', video: '[视频]', audio: '[语音]', voice: '[语音]', document: '[文件]', sticker: '[贴图]', location: '[位置]', contact: '[名片]', poll: '[投票]', call: '[通话]' };
 
   // ---- the media of a message ----
   // How a kind of message shows its media: a picture, a player, or a link to the file.
@@ -2836,12 +2871,15 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
   function openwaAdCardHTML(m) {
     const ad = m?.adReferral;
     if (!ad || typeof ad !== 'object') return '';
+    const clean = openwaCleanMode();
     const plat = ad.platform === 'instagram' ? 'instagram' : ad.platform === 'facebook' ? 'facebook' : 'meta';
-    const label = plat === 'instagram' ? 'Instagram 广告' : plat === 'facebook' ? 'Facebook 广告' : 'Meta 广告';
+    const label = clean
+      ? (plat === 'instagram' ? 'Instagram Ad' : plat === 'facebook' ? 'Facebook Ad' : 'Meta Ad')
+      : (plat === 'instagram' ? 'Instagram 广告' : plat === 'facebook' ? 'Facebook 广告' : 'Meta 广告');
     const safeUrl = typeof ad.sourceUrl === 'string' && /^https?:\/\//i.test(ad.sourceUrl) ? ad.sourceUrl : '';
     const title = String(ad.title || '').trim();
     const sub = String(ad.description || ad.greeting || '').trim();
-    const link = safeUrl ? `<a class="wa-ad-card-link" href="${esc(safeUrl)}" target="_blank" rel="noopener noreferrer">查看详情</a>` : '';
+    const link = safeUrl ? `<a class="wa-ad-card-link" href="${esc(safeUrl)}" target="_blank" rel="noopener noreferrer">${clean ? 'View Ad' : '查看详情'}</a>` : '';
     return `<div class="wa-ad-card is-${plat}">
       <div class="wa-ad-card-head"><span class="wa-ad-card-badge">${icon('Target')}${label}</span>${link}</div>
       ${title ? `<div class="wa-ad-card-title">${esc(title)}</div>` : ''}
@@ -2874,17 +2912,21 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
   function openwaSnippet(c, m) {
     if (!m) return '';
     if (m.revoked) return m.text || '此消息已撤回';
-    const raw = openwaCaption(c, m) || m.transcript || openwaMediaText[m.type] || m.text || '[消息]';
+    const raw = openwaRawCaption(c, m) || m.transcript || openwaMediaText[m.type] || m.text || '[消息]';
     return String(raw).replace(/\s+/g, ' ').trim();
   }
   function openwaCopyableText(c, m) {
     if (!m || m.revoked) return '';
-    return String(openwaCaption(c, m) || m.transcript || '').trim();
+    return String(openwaRawCaption(c, m) || m.transcript || '').trim();
   }
   function openwaSenderLabel(m) {
     if (!m) return '';
-    if (m.senderName) return String(m.senderName).trim();
-    if (m.senderPhone) return '+' + String(m.senderPhone).replace(/\D/g, '');
+    const phone = m.senderPhone ? '+' + String(m.senderPhone).replace(/\D/g, '') : '';
+    if (m.senderName) {
+      const name = String(m.senderName).trim();
+      return openwaCleanMode() ? openwaCleanName(name, '', phone, 'Member') : name;
+    }
+    if (phone) return phone;
     if (m.author) {
       const part = String(m.author).split('@')[0].split(':')[0];
       return /^\d{5,20}$/.test(part) ? '+' + part : part;
@@ -2901,7 +2943,8 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
     if (!openwaIsGroup(c) || !m || m.side !== 'in' || m.revoked) return '';
     const label = openwaSenderLabel(m);
     if (!label) return '';
-    const phoneHint = m.senderName && m.senderPhone ? `<small>+${esc(String(m.senderPhone).replace(/\D/g, ''))}</small>` : '';
+    const phoneStr = m.senderPhone ? '+' + String(m.senderPhone).replace(/\D/g, '') : '';
+    const phoneHint = m.senderName && phoneStr && label !== phoneStr ? `<small>${esc(phoneStr)}</small>` : '';
     return `<div class="wa-msg-sender is-c${openwaSenderToneIndex(m)}"><span>${esc(label)}</span>${phoneHint}</div>`;
   }
   function openwaGroupPreview(c) {
@@ -2915,20 +2958,32 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
   }
   function openwaForwardedHTML(m) {
     if (!m?.forwarded || m.revoked) return '';
-    return `<div class="wa-forwarded-label">${icon('Forward')}<span>已转发</span></div>`;
+    return `<div class="wa-forwarded-label">${icon('Forward')}<span>${openwaCleanMode() ? 'Forwarded' : '已转发'}</span></div>`;
   }
   function openwaQuotedHTML(c, m) {
     if (!m?.quoted || m.revoked) return '';
+    const clean = openwaCleanMode();
     const owner = c?.account ? c : customer(c?.customerId);
     const list = owner ? (data.messages[owner.id] || []) : [];
     const orig = (m.quoted.id && list.find(x => x.wa === m.quoted.id))
       || (m.quoted.localId && list.find(x => x.id === m.quoted.localId))
       || null;
     const isSelf = orig ? orig.side === 'out' : m.quoted.side === 'out';
-    const peerName = orig && openwaIsGroup(owner) ? (openwaSenderLabel(orig) || owner?.name || '群成员') : (owner?.name || '客户');
-    const sender = orig ? (orig.side === 'out' ? '你' : peerName) : (m.quoted.sender || (isSelf ? '你' : peerName));
-    const body = String(m.quoted.body || (orig ? openwaSnippet(owner, orig) : '') || '[原消息]').trim();
-    return `<button type="button" class="wa-quote-box${isSelf ? ' is-self' : ''}" data-wa-jump="${esc(orig?.id || '')}" data-wa-jump-wa="${esc(m.quoted.id || '')}" title="点击定位到原消息"><span class="wa-quote-sender">${esc(sender)}</span><span class="wa-quote-text">${esc(body)}</span></button>`;
+    const ownerDisplay = clean ? openwaCleanName(owner?.name, owner?.waName, owner?.phone, 'Contact') : (owner?.name || '客户');
+    const peerName = orig && openwaIsGroup(owner)
+      ? (openwaSenderLabel(orig) || (clean ? openwaCleanName(owner?.name, owner?.waName, '', 'Member') : (owner?.name || '群成员')))
+      : ownerDisplay;
+    const selfLabel = clean ? 'You' : '你';
+    let sender = orig ? (orig.side === 'out' ? selfLabel : peerName) : (m.quoted.sender || (isSelf ? selfLabel : peerName));
+    if (clean) {
+      if (sender === '你' || sender === '员工') sender = 'You';
+      else if (sender === '客户') sender = 'Contact';
+      else if (sender === '群成员') sender = 'Member';
+      else if (OPENWA_HAN_RE.test(sender)) sender = isSelf ? 'You' : openwaCleanName(sender, owner?.waName, owner?.phone, 'Contact');
+    }
+    const rawBody = String(m.quoted.body || (orig ? openwaSnippet(owner, orig) : '') || (clean ? '[Message]' : '[原消息]')).trim();
+    const body = clean ? String(openwaCleanPlaceholder(rawBody, orig) || '[Message]').trim() : rawBody;
+    return `<button type="button" class="wa-quote-box${isSelf ? ' is-self' : ''}" data-wa-jump="${esc(orig?.id || '')}" data-wa-jump-wa="${esc(m.quoted.id || '')}" title="${clean ? 'Jump to message' : '点击定位到原消息'}"><span class="wa-quote-sender">${esc(sender)}</span><span class="wa-quote-text">${esc(body)}</span></button>`;
   }
   function openwaIsLegacyMsg(c, m) {
     return Boolean(m && m.legacyAccount && c && m.legacyAccount !== c.account);
@@ -2964,31 +3019,45 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
   }
   function openwaMessageMetaPrefix(m) {
     if (!m || m.revoked) return '';
-    return (m.legacyAccount ? '<span class="wa-msg-legacy" title="迁移前旧号历史记录">旧号</span>' : '')
-      + (m.starred ? '<span class="wa-msg-star" title="已加星标" aria-label="已加星标">★</span>' : '')
-      + (m.edited ? '<span class="wa-msg-edited">已编辑</span>' : '');
+    const clean = openwaCleanMode();
+    return (m.legacyAccount && !clean ? '<span class="wa-msg-legacy" title="迁移前旧号历史记录">旧号</span>' : '')
+      + (m.starred ? `<span class="wa-msg-star" title="${clean ? 'Starred' : '已加星标'}" aria-label="${clean ? 'Starred' : '已加星标'}">★</span>` : '')
+      + (m.edited ? `<span class="wa-msg-edited">${clean ? 'Edited' : '已编辑'}</span>` : '');
   }
   // What a message shows above its text. Pictures open in the in-app lightbox; files download directly.
   function openwaMediaHTML(c, m) {
     if (m?.revoked) return '';
+    const clean = openwaCleanMode();
     const prefix = openwaGroupSenderHTML(c, m) + openwaForwardedHTML(m) + openwaQuotedHTML(c, m);
     const adCard = prefix + openwaAdCardHTML(m);
     const url = esc(openwaMediaUrl(c, m)), shown = openwaMediaShown[m.type];
     if (!url) return adCard;
-    if (shown === 'image') return adCard + `<button type="button" class="openwa-media openwa-media-btn" data-wa-lightbox="${url}" data-wa-lightbox-alt="${m.type === 'sticker' ? '贴图' : '图片'}" aria-label="预览${m.type === 'sticker' ? '贴图' : '图片'}"><img src="${url}" alt="${m.type === 'sticker' ? '贴图' : '图片'}" loading="lazy"></button>`;
-    if (shown === 'video') return adCard + `<div class="openwa-media"><video src="${url}" controls preload="none" aria-label="视频"></video></div>`;
+    if (shown === 'image') {
+      const altTxt = clean ? (m.type === 'sticker' ? 'Sticker' : 'Photo') : (m.type === 'sticker' ? '贴图' : '图片');
+      return adCard + `<button type="button" class="openwa-media openwa-media-btn" data-wa-lightbox="${url}" data-wa-lightbox-alt="${altTxt}" aria-label="${clean ? 'Preview ' + altTxt : '预览' + altTxt}"><img src="${url}" alt="${altTxt}" loading="lazy"></button>`;
+    }
+    if (shown === 'video') return adCard + `<div class="openwa-media"><video src="${url}" controls preload="none" aria-label="${clean ? 'Video' : '视频'}"></video></div>`;
     if (shown === 'audio') return adCard + `<div class="openwa-media"><audio src="${url}" controls preload="none" aria-label="语音"></audio></div>` + aiTranscriptHTML(c, m);
-    return adCard + `<a class="openwa-file" href="${url}&amp;download=1" download>${icon('FileDown')}<span>${esc(m.file || '文件')}</span></a>`;
+    return adCard + `<a class="openwa-file" href="${url}&amp;download=1" download>${icon('FileDown')}<span>${esc(m.file || (clean ? 'File' : '文件'))}</span></a>`;
   }
   // The text under the media: the words that only stood for the media ("[图片]") are left out when it is shown.
-  const openwaCaption = (c, m) => (openwaMediaUrl(c, m) && m.text === openwaMediaText[m.type] ? '' : m.text);
+  const openwaRawCaption = (c, m) => (openwaMediaUrl(c, m) && m.text === openwaMediaText[m.type] ? '' : m.text);
+  const openwaCaption = (c, m) => {
+    const raw = openwaRawCaption(c, m);
+    return openwaCleanMode() ? openwaCleanPlaceholder(raw, m) : raw;
+  };
   // Media that cannot be had — gone from the phone, or the number is not connected — gives way to a short note.
   document.addEventListener('error', event => {
     const el = event.target, holder = el.closest?.('.openwa-media');
     if (!holder || !['IMG', 'VIDEO', 'AUDIO'].includes(el.tagName)) return;
     const note = document.createElement('span');
     note.className = 'openwa-media-missing';
-    note.textContent = (el.tagName === 'IMG' ? (el.alt === '贴图' ? '贴图' : '图片') : el.tagName === 'VIDEO' ? '视频' : '语音') + '暂时无法加载';
+    if (openwaCleanMode()) {
+      const kind = el.tagName === 'IMG' ? (el.alt === 'Sticker' || el.alt === '贴图' ? 'Sticker' : 'Photo') : el.tagName === 'VIDEO' ? 'Video' : 'Audio';
+      note.textContent = kind + ' unavailable';
+    } else {
+      note.textContent = (el.tagName === 'IMG' ? (el.alt === '贴图' ? '贴图' : '图片') : el.tagName === 'VIDEO' ? '视频' : '语音') + '暂时无法加载';
+    }
     holder.replaceWith(note);
   }, true);
 
@@ -3026,8 +3095,11 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
     const a = account(owner?.account || c?.accountId);
     const digits = fidPhoneDigits(a?.number || a?.phone || '');
     const base = me() || { name: a?.name || '你', color: 'jade' };
+    const rawName = base.name || a?.name || '你';
+    const clean = openwaCleanMode();
     return avatar({
-      name: base.name || a?.name || '你',
+      name: clean ? openwaCleanName(rawName, '', digits ? '+' + digits : '', 'U') : rawName,
+      ...(clean ? { initials: ' ' } : {}),
       color: a?.color || base.color || 'jade',
       account: a?.id || '',
       phone: digits.length >= 7 ? '+' + digits : '',
@@ -3035,6 +3107,7 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
     }, classes);
   }
   function openwaMessageAvatarHTML(c, m) {
+    const clean = openwaCleanMode();
     if (m?.side === 'out') return openwaSelfAvatar(c, 'msg-avatar');
     if (openwaIsGroup(c)) {
       const sender = openwaSenderLabel(m);
@@ -3044,13 +3117,14 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
         const acctId = c?.account || '';
         return avatar({
           name: sender,
+          ...(clean ? { initials: ' ' } : {}),
           color: tones[openwaSenderToneIndex(m)] || 'jade',
           ...(acctId && memberChat ? { account: acctId, waChat: memberChat } : {}),
         }, 'msg-avatar');
       }
     }
     const peer = c?.account ? c : (customer(c?.customerId) || { name: c?.customerName || '客', phone: c?.customerPhone || '', account: c?.accountId || '', waChat: c?.waChat || '', color: 'blue' });
-    return avatar(peer, 'msg-avatar');
+    return avatar(clean ? { ...peer, initials: ' ', name: openwaCleanName(peer.name, peer.waName, peer.phone, 'C') } : peer, 'msg-avatar');
   }
   document.addEventListener('error', event => {
     if (event.target.classList?.contains('openwa-avatar')) event.target.remove();
@@ -3156,6 +3230,13 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
 
   // The mark after the time of a message the employee sent.
   function openwaMessageMark(m) {
+    if (openwaCleanMode()) {
+      if (m.status === 'sending') return icon('Clock3');
+      if (m.status === 'failed') return `<span class="openwa-mark warn">${icon('TriangleAlert')}Not sent</span>`;
+      if (m.status === 'unknown') return `<span class="openwa-mark warn">${icon('ClockAlert')}Pending</span>`;
+      if (m.status === 'read' || m.status === 'played') return `<span class="openwa-mark read">${icon('CheckCheck')}</span>`;
+      return icon(m.status === 'delivered' ? 'CheckCheck' : 'Check');
+    }
     if (m.status === 'sending') return icon('Clock3') + '<span>发送中</span>';
     if (m.status === 'failed') return `<span class="openwa-mark warn">${icon('TriangleAlert')}未发送</span>` + (openwaCanResend(m) ? `<button type="button" class="link" data-action="openwaResend" ${fidActionID(m.id)}>重试</button>` : '');
     if (m.status === 'unknown') return `<span class="openwa-mark warn">${icon('ClockAlert')}结果待确认</span>` + (openwaCanResend(m) ? `<button type="button" class="link" data-action="openwaResend" ${fidActionID(m.id)}>重试</button>` : '');
@@ -3483,14 +3564,22 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
     const isGroup = openwaIsGroup(c);
     let chat = openwaBaseChat(c);
     if (!a) return chat;
-    const showPhonePill = !isGroup && Boolean(c.phone && String(c.name || '').trim() !== String(c.phone || '').trim());
+    const cleanMode = openwaCleanMode();
+    const displayName = cleanMode ? openwaCleanName(c.name, c.waName, isGroup ? '' : c.phone, isGroup ? 'WhatsApp Group' : 'Contact') : c.name;
+    const showPhonePill = !isGroup && Boolean(c.phone && String(displayName || '').trim() !== String(c.phone || '').trim());
     const nameTitle = isGroup
       ? 'WhatsApp 群聊（点击修改本地显示名）'
       : c.waName && c.waName !== c.name
         ? `原 WhatsApp 名称：${c.waName}（点击修改备注名）`
         : '点击修改客户备注名';
-    const groupPill = isGroup ? '<span class="wa-group-badge">群聊</span>' : '';
-    const nameRowHTML = `<div class="chat-name-row" data-chat-name-row="${esc(c.id)}"><h2 tabindex="-1" class="chat-name-text" data-wa-edit-name="${esc(c.id)}" title="${esc(nameTitle)}">${esc(c.name)}</h2>${groupPill}${showPhonePill ? `<span class="chat-name-phone">${esc(c.phone)}</span>` : ''}<button type="button" class="chat-name-edit-btn" data-wa-edit-name="${esc(c.id)}" aria-label="${isGroup ? '修改群聊备注名' : '修改客户备注名'}" title="${isGroup ? '点击修改群聊备注名' : '点击修改客户备注名'}">${icon('Pencil')}</button></div>`;
+    const groupPill = isGroup ? `<span class="wa-group-badge">${cleanMode ? 'Group' : '群聊'}</span>` : '';
+    const nameRowHTML = `<div class="chat-name-row" data-chat-name-row="${esc(c.id)}"><h2 tabindex="-1" class="chat-name-text" data-wa-edit-name="${esc(c.id)}" title="${esc(nameTitle)}">${esc(displayName)}</h2>${groupPill}${showPhonePill ? `<span class="chat-name-phone">${esc(c.phone)}</span>` : ''}<button type="button" class="chat-name-edit-btn" data-wa-edit-name="${esc(c.id)}" aria-label="${isGroup ? '修改群聊备注名' : '修改客户备注名'}" title="${isGroup ? '点击修改群聊备注名' : '点击修改客户备注名'}">${icon('Pencil')}</button></div>`;
+    if (cleanMode) {
+      const rawInit = esc(c.initials || c.initial || initial(c.name));
+      if (rawInit && OPENWA_HAN_RE.test(rawInit)) {
+        chat = chat.replace(`>${rawInit}<span class="wa-`, '><span class="wa-');
+      }
+    }
     chat = chat.replace('<div class="chat-person"><h2>' + esc(c.name) + '</h2>', () => '<div class="chat-person">' + nameRowHTML);
     // Beside a conversation, "online" reads as if the customer were online — which WhatsApp does not tell this
     // number. So the state of the employee's number is said here only when it is not connected.
@@ -3498,7 +3587,7 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
     // The number, its state, and where the customer came from go into the line under the customer's name (plan
     // 090), so that no rows of their own stand above the messages.
     const source = isGroup
-      ? '<span class="separator"></span><span>WhatsApp 群聊 · 收发与翻译</span>'
+      ? `<span class="separator"></span><span class="wa-sub-group">${cleanMode ? 'WhatsApp Group' : 'WhatsApp 群聊 · 收发与翻译'}</span>`
       : `<span class="separator"></span><span>${esc(c.source || '未知来源')}${c.campaign ? ' · ' + esc(c.campaign) : ''}</span>`;
     let headExtraActions = '';
     let h = null;
@@ -3546,7 +3635,7 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
     const chatSearchBar = fid.waChatSearchOpen
       ? `<div class="wa-inchat-search" role="search">
           ${icon('Search')}
-          <input type="search" id="wa-inchat-search-input" placeholder="在当前会话中搜索消息…" value="${esc(fid.waChatSearchQuery || '')}" autocomplete="off">
+          <input type="search" id="wa-inchat-search-input" placeholder="${cleanMode ? 'Search messages…' : '在当前会话中搜索消息…'}" value="${esc(fid.waChatSearchQuery || '')}" autocomplete="off">
           <span class="wa-inchat-search-count" id="wa-inchat-search-count"></span>
           <button type="button" class="icon-button" data-action="waChatSearchStep" data-id="-1" title="上一条" aria-label="上一条">${icon('ChevronUp')}</button>
           <button type="button" class="icon-button" data-action="waChatSearchStep" data-id="1" title="下一条" aria-label="下一条">${icon('ChevronDown')}</button>
@@ -3556,7 +3645,12 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
     const topBanners = chatSearchBar + mobUrgentRibbon + connBanner + pinBanner + blockBanner;
     if (topBanners) chat = chat.replace('<div class="messages"', () => topBanners + '<div class="messages"');
     if (isGroup) chat = chat.replace('<section class="chat-pane', '<section class="chat-pane is-group-chat');
-    if (fid.waHideTranslations) chat = chat.replace('<section class="chat-pane', '<section class="chat-pane is-hide-translations');
+    if (fid.waHideTranslations) {
+      chat = chat.replace('<section class="chat-pane', '<section class="chat-pane is-hide-translations')
+        .replace('placeholder="输入消息…"', 'placeholder="Type a message"')
+        .replace('>还没有会话消息<', '>No messages yet<')
+        .replace('>输入消息开始对话。<', '>Type a message to start.<');
+    }
     // Append mobile '+' native action tray inside composer (hidden on desktop).
     const compEnd = chat.lastIndexOf('</div></section>');
     if (compEnd >= 0) chat = chat.slice(0, compEnd) + mobComposerTrayHTML(c) + chat.slice(compEnd);
@@ -4665,16 +4759,18 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
   function openwaPinnedBannerHTML(c) {
     const pinned = openwaActivePinned(c);
     if (!pinned.length) return '';
+    const clean = openwaCleanMode();
     const rawIdx = openwaPinCycle.get(c.id) || 0;
     const idx = ((rawIdx % pinned.length) + pinned.length) % pinned.length;
     const cur = pinned[idx];
-    const who = cur.side === 'out' ? '你' : (c.name || '客户');
-    const preview = openwaSnippet(c, cur);
-    return `<div class="wa-pinned-banner" role="region" aria-label="置顶消息">
-      <button type="button" class="wa-pinned-jump" data-wa-pin-jump="${esc(cur.id)}" title="${pinned.length > 1 ? '点击定位并切换置顶消息' : '点击定位到置顶消息'}">
+    const who = cur.side === 'out' ? (clean ? 'You' : '你') : (clean ? openwaCleanName(c.name, c.waName, openwaIsGroup(c) ? '' : c.phone, 'Contact') : (c.name || '客户'));
+    const rawPreview = openwaSnippet(c, cur);
+    const preview = clean ? openwaCleanPlaceholder(rawPreview, cur) : rawPreview;
+    return `<div class="wa-pinned-banner" role="region" aria-label="${clean ? 'Pinned message' : '置顶消息'}">
+      <button type="button" class="wa-pinned-jump" data-wa-pin-jump="${esc(cur.id)}" title="${clean ? 'Jump to pinned message' : (pinned.length > 1 ? '点击定位并切换置顶消息' : '点击定位到置顶消息')}">
         <span class="wa-pinned-ico">${icon('Pin')}</span>
-        <span class="wa-pinned-text"><strong>${esc(who)}：</strong>${esc(preview)}</span>
-        ${cur.pinPermanent ? '<span class="wa-pinned-perm">永久</span>' : ''}
+        <span class="wa-pinned-text"><strong>${esc(who)}${clean ? ': ' : '：'}</strong>${esc(preview)}</span>
+        ${cur.pinPermanent ? `<span class="wa-pinned-perm">${clean ? 'Pinned' : '永久'}</span>` : ''}
         ${pinned.length > 1 ? `<span class="wa-pinned-count">${idx + 1}/${pinned.length}</span>` : ''}
       </button>
       <button type="button" class="wa-pinned-unpin" data-wa-pin-unpin="${esc(cur.id)}" aria-label="取消置顶" title="取消置顶">取消置顶</button>
@@ -4682,6 +4778,9 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
   }
   function openwaBlockedBannerHTML(c) {
     if (!c?.blocked) return '';
+    if (openwaCleanMode()) {
+      return `<div class="wa-blocked-banner" role="status"><span>${icon('Ban')}You blocked this contact.</span><button type="button" class="link" data-action="openwaToggleBlock" data-id="${esc(c.id)}">Unblock</button></div>`;
+    }
     return `<div class="wa-blocked-banner" role="status"><span>${icon('Ban')}已拉黑此联系人，对方无法发送新消息。</span><button type="button" class="link" data-action="openwaToggleBlock" data-id="${esc(c.id)}">取消拉黑</button></div>`;
   }
   function openwaCanEdit(m) {
@@ -8743,6 +8842,14 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
         }
       }
       fid.waHideTranslations = !fid.waHideTranslations;
+      if (fid.waHideTranslations) {
+        if (openwaMsgSelect.active) {
+          openwaMsgSelect.active = false;
+          openwaMsgSelect.customerId = '';
+          openwaMsgSelect.ids.clear();
+        }
+        $('#toast')?.classList.remove('show');
+      }
       render();
       requestAnimationFrame(() => {
         const nextBox = $('#messages');
@@ -8755,7 +8862,7 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
         }
         openwaNoteEnd();
       });
-      toast(fid.waHideTranslations ? '已隐藏译文（方便截图），再次点击恢复' : '已恢复译文显示');
+      if (!fid.waHideTranslations) toast('已恢复译文显示');
     },
     waToggleChatSearch: () => {
       fid.waChatSearchOpen = !fid.waChatSearchOpen;
