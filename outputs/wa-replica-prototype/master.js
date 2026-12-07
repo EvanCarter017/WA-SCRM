@@ -21,6 +21,13 @@
   const rows = value => (Array.isArray(value) ? value.filter(item => item && typeof item === 'object') : []);
   const guarded = (make, instead) => { try { return make(); } catch { return instead; } };
   const tone = c => String(c?.color || '').replace(/[^a-z]/g, '') || 'jade';
+  const MASTER_DEF_USER_SVG = '<svg class="wa-av-svg" viewBox="0 0 48 48" aria-hidden="true" focusable="false"><circle cx="24" cy="18.6" r="7.7" fill="#ffffff"/><path d="M5.6 46c1.4-9.5 8.8-15.6 18.4-15.6S41 36.5 42.4 46V48H5.6v-2z" fill="#ffffff"/><circle cx="24" cy="24" r="23.5" fill="none" stroke="rgba(17,27,33,.07)" stroke-width="1"/></svg>';
+  const masterAvatarHtml = isGroup => {
+    const svg = typeof window.WA_DEFAULT_AVATAR_SVG === 'function'
+      ? window.WA_DEFAULT_AVATAR_SVG(Boolean(isGroup))
+      : (isGroup ? icon('UsersRound') : MASTER_DEF_USER_SVG);
+    return `<span class="avatar wa-is-default"><span class="${isGroup ? 'wa-group-avatar-glyph' : 'wa-default-avatar-glyph'}" aria-hidden="true">${svg}</span></span>`;
+  };
   const nextPubId = prefix => 'pub_' + prefix + Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
   const lastRealMsg = list => {
     for (let i = list.length - 1; i >= 0; i--) {
@@ -1408,7 +1415,7 @@
       const previewHtml = hasMsgHit ? `${esc(hitPrefix)}${masterHighlightSnippet(hit.text, tokens)}` : esc(basePreview);
       const tLabel = hasMsgHit && hit.tier === 2 ? lastLabel({ lastAt: hit.hitAt, last: hit.latest.time || c.last }) : lastLabel(c);
       return `<button type="button" class="fid-master-row ${c.id === open.customer ? 'selected' : ''}" data-master="customer" data-id="${esc(c.id)}"${hasMsgHit ? ` data-hit-q="${esc(qRaw)}"` : ''} aria-label="查看${esc(c.name)}的会话">
-        <span class="avatar ${tone(c)}">${esc(c.initials || [...String(c.name || '')].slice(0, 1).join(''))}</span>
+        ${masterAvatarHtml(isGroup)}
         <span class="fid-master-row-main"><span class="fid-master-row-line"><strong>${tokens.length ? masterHighlightText(c.name, tokens) : esc(c.name)}${groupBadge}${!isGroup && c.tier ? ` <span class="fid-master-tier is-pwa-wrap" title="客户等级：${esc(c.tier)} 级">${window.WA_RANK_BADGE ? window.WA_RANK_BADGE(c.tier, 'xs') : esc(c.tier)}</span>` : ''}${statusBadge}</strong><time>${esc(tLabel)}</time></span>
         <span class="fid-master-row-line"><span class="fid-master-preview">${previewHtml}</span>${hasMsgHit ? `<span class="wa-search-count">${hit.count} 条</span>` : ''}${waitPill}${c.unread > 0 ? `<span class="fid-master-unread">${Number(c.unread)}</span>` : ''}</span></span>
       </button>`;
@@ -1568,7 +1575,7 @@
     const messages = renderMessageBubbles(c, allMsgs, open.msgQuery || '');
     return `<div class="fid-master-chat-head">
         <button type="button" class="fid-btn fid-master-back" data-master="people" aria-label="返回客户列表">${icon('ArrowLeft')}</button>
-        <span class="avatar ${tone(c)}">${esc(c.initials || [...String(c.name || '')].slice(0, 1).join(''))}</span>
+        ${masterAvatarHtml(isGroup)}
         <div class="ms-chat-who">
           <h2>${esc(c.name)}${isGroup ? ' <span class="wa-group-badge">群聊</span>' : ''}${!isGroup && c.tier ? ` <span class="fid-master-tier is-pwa-wrap" title="客户等级：${esc(c.tier)} 级">${window.WA_RANK_BADGE ? window.WA_RANK_BADGE(c.tier, 'sm') : `${esc(c.tier)} 级`}</span>` : ''}${!isGroup && c.migratedFrom ? ' <span class="ms-migrated-chip">已换号</span>' : ''}</h2>
           <p>${esc((isGroup ? ['WhatsApp 群聊', number?.name, c.language === 'none' ? '原文发送' : (c.language || '英语（默认）')] : [c.phone, number?.name, c.language === 'none' ? '原文发送' : (c.language || '英语（默认）'), c.source || '未知来源']).filter(Boolean).join(' · '))}</p>

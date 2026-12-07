@@ -3005,8 +3005,16 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
     if (phoneDigits.length >= 7 && phoneDigits.length <= 20) return `${phoneDigits}@c.us`;
     return '';
   }
+  const OPENWA_DEF_USER_SVG = '<svg class="wa-av-svg" viewBox="0 0 48 48" aria-hidden="true" focusable="false"><circle cx="24" cy="18.6" r="7.7" fill="#ffffff"/><path d="M5.6 46c1.4-9.5 8.8-15.6 18.4-15.6S41 36.5 42.4 46V48H5.6v-2z" fill="#ffffff"/><circle cx="24" cy="24" r="23.5" fill="none" stroke="rgba(17,27,33,.07)" stroke-width="1"/></svg>';
+  function openwaDefaultAvatarSvg(isGroup) {
+    if (typeof window.WA_DEFAULT_AVATAR_SVG === 'function') return window.WA_DEFAULT_AVATAR_SVG(isGroup);
+    return isGroup ? icon('UsersRound') : OPENWA_DEF_USER_SVG;
+  }
   function openwaAvatar(c) {
-    const grpGlyph = openwaIsGroup(c) ? `<span class="wa-group-avatar-glyph" aria-hidden="true">${icon('UsersRound')}</span>` : '';
+    const isGroup = openwaIsGroup(c);
+    const grpGlyph = isGroup
+      ? `<span class="wa-group-avatar-glyph" aria-hidden="true">${openwaDefaultAvatarSvg(true)}</span>`
+      : `<span class="wa-default-avatar-glyph" aria-hidden="true">${openwaDefaultAvatarSvg(false)}</span>`;
     const digits = fidPhoneDigits(c.phone || '');
     if (!c.account || !account(c.account)?.linked || (!c.waChat && digits.length < 7)) return grpGlyph;
     const chatParam = encodeURIComponent(c.waChat || digits + '@c.us');
@@ -8409,7 +8417,7 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
       const searchKey = `${c.name || ''} ${c.phone || ''} ${gNames.map(g => g.name).join(' ')}`.toLowerCase();
       return `<label class="wa-mig-row" data-mig-search="${esc(searchKey)}" data-cid="${esc(c.id)}">
         <input type="checkbox" class="wa-list-check wa-mig-check" value="${esc(c.id)}" checked>
-        <span class="avatar ${esc(c.color || 'jade')} small">${esc(c.initials || c.initial || initial(c.name))}</span>
+        ${avatar(c, 'small')}
         <span class="wa-mig-info">
           <strong>${esc(c.name)}${gNames.slice(0, 2).map(g => `<span class="wa-card-group is-${esc(g.color || 'crimson')}">${esc(g.name)}</span>`).join('')}</strong>
           <small>${hasPhone ? esc(c.phone) : '<em class="wa-mig-nophone">无手机号 · 仅迁历史档案</em>'} · ${msgCount} 条记录</small>
@@ -9204,7 +9212,8 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
   const pwaRankHtml = (t, sz = 'xs') => {
     const k = String(t || '').trim().toUpperCase();
     if (!LC_TIERS.includes(k)) return '';
-    return `<span class="pwa-rank is-${k} is-${sz}" aria-label="客户等级 ${k} 级"><span class="pwa-rank-wings"></span><span class="pwa-rank-frame"><span class="pwa-rank-core"><span class="pwa-rank-glyph-wrap"><span class="pwa-rank-glyph">${k}</span></span></span></span></span>`;
+    if (typeof window.WA_RANK_BADGE === 'function') return window.WA_RANK_BADGE(k, sz);
+    return `<span class="pwa-rank is-${k} is-${sz} is-fallback" aria-label="客户等级 ${k} 级">${k}</span>`;
   };
   const lcTierBadge = c => lcTier(c)
     ? `<span class="lc-stage-badge lc-tier is-pwa-wrap ${LC_TIER_TONES[lcTier(c)]}" title="客户等级：${lcTier(c)} 级">${pwaRankHtml(lcTier(c), 'xs')}</span>`

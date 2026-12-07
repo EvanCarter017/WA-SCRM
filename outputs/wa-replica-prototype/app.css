@@ -1094,10 +1094,15 @@ dialog>#toast,dialog>#toast.show{transform:none}
 /* With the button for files the tools beside the message box are one more: where the conversation is too narrow
    for one line they take a second one instead of running into the send button. */
 .composer-tools { flex-wrap:wrap; row-gap:var(--fid-px-4); }
-/* The customer's profile picture (plan 044) lies over the initials and takes the round shape of the avatar. */
+/* The customer's profile picture (plan 044) lies over WhatsApp's default silhouette avatar and takes the round shape. */
 .avatar { position:relative; }
-.openwa-avatar { position:absolute; inset:0; width:100%; height:100%; border-radius:50%; object-fit:cover; z-index:1; }
-.wa-group-avatar-glyph { position:absolute; inset:0; display:inline-flex; align-items:center; justify-content:center; border-radius:50%; background:#e7d7c9; color:#7c624c; pointer-events:none; }
+.avatar.wa-is-default,
+.avatar:has(> .wa-default-avatar-glyph),
+.avatar:has(> .wa-group-avatar-glyph) { background:#dfe5e7 !important; color:transparent !important; overflow:hidden; }
+.openwa-avatar { position:absolute; inset:0; width:100%; height:100%; border-radius:50%; object-fit:cover; background:#dfe5e7; z-index:1; }
+.wa-default-avatar-glyph,
+.wa-group-avatar-glyph { position:absolute; inset:0; display:inline-flex; align-items:center; justify-content:center; border-radius:50%; overflow:hidden; background:#dfe5e7; color:#ffffff; pointer-events:none; z-index:0; }
+.wa-av-svg { display:block; width:100%; height:100%; }
 .wa-group-avatar-glyph .icon { width:52%; height:52%; display:inline-flex; align-items:center; justify-content:center; }
 .wa-group-avatar-glyph .icon svg { width:100%; height:100%; }
 .wa-info-avatar-lg .wa-group-avatar-glyph .icon { width:var(--fid-px-44); height:var(--fid-px-44); }
@@ -3731,7 +3736,7 @@ svg.tech-viz-ring { width:var(--fid-px-72); height:var(--fid-px-72); min-width:v
   background: transparent;
   transition: transform .16s cubic-bezier(.22,1,.36,1);
 }
-.pwa-rank.is-xs { --rk-w: var(--fid-px-18); --rk-h: var(--fid-px-18); }
+.pwa-rank.is-xs { --rk-w: var(--fid-px-19); --rk-h: var(--fid-px-19); }
 .pwa-rank.is-sm { --rk-w: var(--fid-px-23); --rk-h: var(--fid-px-23); }
 .pwa-rank.is-md { --rk-w: var(--fid-px-31); --rk-h: var(--fid-px-31); }
 .pwa-rank.is-lg { --rk-w: var(--fid-px-50); --rk-h: var(--fid-px-50); }
@@ -3936,14 +3941,16 @@ svg.tech-viz-ring { width:var(--fid-px-72); height:var(--fid-px-72); min-width:v
   padding: 0 !important;
   min-width: auto !important;
   min-height: auto !important;
+  height: auto !important;
   display: inline-flex !important;
   align-items: center;
+  flex: none;
   vertical-align: middle;
   line-height: 1;
   box-shadow: none !important;
 }
-.conversation-line .lc-stage-badge.lc-tier.is-pwa-wrap { margin-left: var(--fid-px-3); }
-.fid-master-row-line .fid-master-tier.is-pwa-wrap { margin-left: var(--fid-px-4); }
+.conversation-line .lc-stage-badge.lc-tier.is-pwa-wrap { margin-left: var(--fid-px-1); }
+.fid-master-row-line .fid-master-tier.is-pwa-wrap { margin-left: var(--fid-px-3); }
 
 /* ============================================================================
  * Unified SCRM Customer Directory, 360° Profile Drawer & Merged Follow-Up Queue
@@ -4275,6 +4282,9 @@ svg.tech-viz-ring { width:var(--fid-px-72); height:var(--fid-px-72); min-width:v
 }
 .crm2-avatar.is-lg { width:var(--fid-px-42); height:var(--fid-px-42); border-radius:var(--fid-px-12); font-size:var(--fid-px-16); }
 .crm2-main-table.is-compact .crm2-avatar { width:var(--fid-px-26); height:var(--fid-px-26); border-radius:var(--fid-px-7); font-size:var(--fid-px-11); }
+.crm2-avatar.is-wa-default,
+.crm2-avatar.is-wa-default.is-lg,
+.crm2-main-table.is-compact .crm2-avatar.is-wa-default { position:relative; border-radius:50%; overflow:hidden; background:#dfe5e7; }
 .crm2-av-0 { background:#e0e7ff; color:#3730a3; }
 .crm2-av-1 { background:#dbeafe; color:#1d4ed8; }
 .crm2-av-2 { background:#d1fae5; color:#065f46; }

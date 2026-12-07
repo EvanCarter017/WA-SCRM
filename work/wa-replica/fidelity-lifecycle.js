@@ -35,7 +35,8 @@
   const pwaRankHtml = (t, sz = 'xs') => {
     const k = String(t || '').trim().toUpperCase();
     if (!LC_TIERS.includes(k)) return '';
-    return `<span class="pwa-rank is-${k} is-${sz}" aria-label="客户等级 ${k} 级"><span class="pwa-rank-wings"></span><span class="pwa-rank-frame"><span class="pwa-rank-core"><span class="pwa-rank-glyph-wrap"><span class="pwa-rank-glyph">${k}</span></span></span></span></span>`;
+    if (typeof window.WA_RANK_BADGE === 'function') return window.WA_RANK_BADGE(k, sz);
+    return `<span class="pwa-rank is-${k} is-${sz} is-fallback" aria-label="客户等级 ${k} 级">${k}</span>`;
   };
   const lcTierBadge = c => lcTier(c)
     ? `<span class="lc-stage-badge lc-tier is-pwa-wrap ${LC_TIER_TONES[lcTier(c)]}" title="客户等级：${lcTier(c)} 级">${pwaRankHtml(lcTier(c), 'xs')}</span>`

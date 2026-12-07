@@ -830,9 +830,11 @@ for (const forbidden of ['V1 本地 WA', 'V1 历史', 'V1 子站', 'crm.db', 'si
 for (const tok of ['data-archive-chat', 'data-mute-chat', 'data-unread-chat', 'data-star-chat', 'data-block-chat', 'data-clear-chat', 'data-remove-chat', 'lcRemoveCustomerFullDo', 'function lcPreviewStatusHTML(']) {
   assert(moduleSource.includes(tok), `WA UX GATE: fidelity-lifecycle.js missing ${tok}`);
 }
-for (const tok of ['wa-new-chat-circle', 'wa-search-pill', 'function waInfoPaneHTML(', 'wa-info-pane', 'wa-inchat-search', 'function openwaSenderChatId(', 'wa-group-avatar-glyph', '&amp;cached=1']) {
+for (const tok of ['wa-new-chat-circle', 'wa-search-pill', 'function waInfoPaneHTML(', 'wa-info-pane', 'wa-inchat-search', 'function openwaSenderChatId(', 'wa-group-avatar-glyph', 'wa-default-avatar-glyph', '&amp;cached=1']) {
   assert(openwaSource.includes(tok), `WA UX GATE: fidelity-openwa.js missing ${tok}`);
 }
+assert(moduleSource.includes('window.WA_RANK_BADGE') && !moduleSource.includes('pwa-rank-wings'), 'RANK BADGE GATE: fidelity-lifecycle.js must delegate to window.WA_RANK_BADGE (no legacy span shield markup)');
+assert(crmV2Source.includes('window.WA_DEFAULT_AVATAR_SVG'), 'DEFAULT AVATAR GATE: fidelity-crm-v2.js must export window.WA_DEFAULT_AVATAR_SVG');
 assert(openwaLinkSource.includes('/groups/${encodeURIComponent(chat)}/picture') && openwaLinkSource.includes('cachedOnly'), 'GROUP AVATAR GATE: openwa-link.cjs must use /groups/:id/picture for @g.us and support cachedOnly');
 assert(moduleSource.includes("if (ui.conversationFilter !== 'groups') list = list.filter(c => !openwaIsGroup(c));"), 'GROUP ISOLATION GATE: groups must not mix into All/Unread/other non-group tabs');
 assert(openwaSource.includes('const unreadChats = scopedDirect.filter(ch => ch.unread > 0).length;'), 'GROUP ISOLATION GATE: unread count must exclude groups');

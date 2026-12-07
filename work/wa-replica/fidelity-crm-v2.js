@@ -218,13 +218,12 @@
     return `<button type="button" class="crm2-pill crm2-pill-btn is-${cls}" data-crm2-pick-status="${esc(c.id)}" data-cur-status="${esc(st)}" title="点击切换客户状态">${esc(lbl)}</button>`;
   }
 
+  const WA_DEFAULT_USER_SVG = '<svg class="wa-av-svg" viewBox="0 0 48 48" aria-hidden="true" focusable="false"><circle cx="24" cy="18.6" r="7.7" fill="#ffffff"/><path d="M5.6 46c1.4-9.5 8.8-15.6 18.4-15.6S41 36.5 42.4 46V48H5.6v-2z" fill="#ffffff"/><circle cx="24" cy="24" r="23.5" fill="none" stroke="rgba(17,27,33,.07)" stroke-width="1"/></svg>';
+  const WA_DEFAULT_GROUP_SVG = '<svg class="wa-av-svg" viewBox="0 0 48 48" aria-hidden="true" focusable="false"><g fill="#ffffff" opacity=".82"><circle cx="12.6" cy="20.8" r="4.3"/><path d="M2.8 42c1-7 4.9-11.2 10.6-11.2 2 0 3.7.5 5.1 1.4V48H2.8v-6z"/><circle cx="35.4" cy="20.8" r="4.3"/><path d="M45.2 42c-1-7-4.9-11.2-10.6-11.2-2 0-3.7.5-5.1 1.4V48h15.7v-6z"/></g><path d="M11.6 42.2c1-7.8 5.6-12.5 12.4-12.5s11.4 4.7 12.4 12.5V48H11.6v-5.8z" fill="#ffffff" stroke="#dfe5e7" stroke-width="1.3" stroke-linejoin="round" paint-order="stroke fill"/><circle cx="24" cy="18.2" r="5.9" fill="#ffffff" stroke="#dfe5e7" stroke-width="1.3" paint-order="stroke fill"/><circle cx="24" cy="24" r="23.5" fill="none" stroke="rgba(17,27,33,.07)" stroke-width="1"/></svg>';
+  window.WA_DEFAULT_AVATAR_SVG = (isGroup = false) => (isGroup ? WA_DEFAULT_GROUP_SVG : WA_DEFAULT_USER_SVG);
+
   function avatarHtml(c, isLg = false) {
-    const raw = String(c?.name || c?.primaryEmail || c?.primaryPhone || '?').trim();
-    const ch = [...raw].filter((x) => !/\s/.test(x)).slice(0, /^[\x00-\x7f]/.test(raw) ? 2 : 1).join('').toUpperCase() || '?';
-    let h = 0;
-    const key = String(c?.id || raw);
-    for (let i = 0; i < key.length; i++) h = (h * 31 + key.charCodeAt(i)) >>> 0;
-    return `<span class="crm2-avatar crm2-av-${h % 7}${isLg ? ' is-lg' : ''}" aria-hidden="true">${esc(ch)}</span>`;
+    return `<span class="crm2-avatar is-wa-default${isLg ? ' is-lg' : ''}" aria-hidden="true"><span class="wa-default-avatar-glyph">${WA_DEFAULT_USER_SVG}</span></span>`;
   }
 
   function fmtRelShort(iso) {
