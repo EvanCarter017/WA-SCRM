@@ -3269,14 +3269,14 @@ svg.tech-viz-ring { width:72px; height:72px; min-width:72px; min-height:72px; fl
 }
 
 /* ============================================================================
- * Pure Transparent-Background Abstract Stencil-Blade Metallic Rank Letters
- * S = 烫金 (Hot-Stamped Gold Foil) | A = 亮红 (Vibrant Crimson)
- * B = 紫色 (Royal Violet)          | C = 绿色 (Emerald Jade)
- * D = 白银 (Sterling Silver)       — Zero box/shield, restrained luxury sheen
+ * Pure Transparent-Background Metallic Art-Letter Rank Typography (S/A/B/C/D)
+ * Font vectors: Racing Sans One (SIL Open Font License 1.1), subset S/A/B/C/D.
+ * Zero CSS filter:drop-shadow raster blur — pure crisp vector 3D extrusion.
+ * S = 烫金 | A = 亮红 | B = 紫色 | C = 绿色 | D = 白银
  * ========================================================================== */
 .pwa-rank {
-  --rk-w: 26px;
-  --rk-h: 33px;
+  --rk-w: 31px;
+  --rk-h: 31px;
   position: relative;
   display: inline-flex;
   align-items: center;
@@ -3288,14 +3288,14 @@ svg.tech-viz-ring { width:72px; height:72px; min-width:72px; min-height:72px; fl
   user-select: none;
   line-height: 1;
   background: transparent;
-  transition: transform .16s cubic-bezier(.22,1,.36,1), filter .16s ease;
+  transition: transform .16s cubic-bezier(.22,1,.36,1);
 }
-.pwa-rank.is-xs { --rk-w: 15px; --rk-h: 19px; }
-.pwa-rank.is-sm { --rk-w: 19px; --rk-h: 24px; }
-.pwa-rank.is-md { --rk-w: 27px; --rk-h: 34px; }
-.pwa-rank.is-lg { --rk-w: 44px; --rk-h: 56px; }
-.pwa-rank.is-S.is-md { --rk-w: 28px; --rk-h: 35px; }
-.pwa-rank.is-S.is-lg { --rk-w: 46px; --rk-h: 58px; }
+.pwa-rank.is-xs { --rk-w: 18px; --rk-h: 18px; }
+.pwa-rank.is-sm { --rk-w: 23px; --rk-h: 23px; }
+.pwa-rank.is-md { --rk-w: 31px; --rk-h: 31px; }
+.pwa-rank.is-lg { --rk-w: 50px; --rk-h: 50px; }
+.pwa-rank.is-S.is-md { --rk-w: 33px; --rk-h: 33px; }
+.pwa-rank.is-S.is-lg { --rk-w: 54px; --rk-h: 54px; }
 .pwa-rank-svg {
   display: block;
   width: 100%;
@@ -3316,7 +3316,7 @@ svg.tech-viz-ring { width:72px; height:72px; min-width:72px; min-height:72px; fl
 }
 .pwa-rank-btn:hover .pwa-rank,
 .pwa-rank-btn:focus-visible .pwa-rank,
-.pwa-rank.is-interactive:hover { transform: translateY(-1px) scale(1.1); }
+.pwa-rank.is-interactive:hover { transform: translateY(-1px) scale(1.09); }
 .pwa-rank-btn:focus-visible { outline: 2px solid #3b82f6; outline-offset: 1px; }
 .pwa-rank-btn.is-pop .pwa-rank { animation: pwa-rank-pop .32s cubic-bezier(.22,1.36,.36,1); }
 @keyframes pwa-rank-pop {
@@ -3325,61 +3325,20 @@ svg.tech-viz-ring { width:72px; height:72px; min-width:72px; min-height:72px; fl
   100% { transform: scale(1); }
 }
 
-/* Subtle, restrained elevation shadows tuned for pure white SaaS tables */
-.pwa-rank.is-S { filter: drop-shadow(0 2px 4px rgba(180,83,9,.36)) drop-shadow(0 0 4px rgba(245,158,11,.24)); }
-.pwa-rank.is-S.is-lg { filter: drop-shadow(0 3px 9px rgba(180,83,9,.42)) drop-shadow(0 0 10px rgba(251,191,36,.3)); }
-.pwa-rank.is-A { filter: drop-shadow(0 2px 3px rgba(220,38,38,.3)); }
-.pwa-rank.is-A.is-lg { filter: drop-shadow(0 3px 8px rgba(220,38,38,.38)); }
-.pwa-rank.is-B { filter: drop-shadow(0 1px 3px rgba(126,34,206,.26)); }
-.pwa-rank.is-C { filter: drop-shadow(0 1px 3px rgba(5,150,105,.25)); }
-.pwa-rank.is-D { filter: drop-shadow(0 1px 2px rgba(30,41,59,.22)); }
-
-/* Soft metallic lift when placed on dark tactical surfaces */
-.crm2-rank-pop .pwa-rank.is-S,
-.crm2-batch-dock .pwa-rank.is-S,
-.crm2-chip.is-rank-chip.active.is-S .pwa-rank.is-S,
-.crm2-drawer-rank-card.is-active.is-S .pwa-rank.is-S {
-  filter: drop-shadow(0 0 6px rgba(251,191,36,.62));
-}
-.crm2-rank-pop .pwa-rank.is-A,
-.crm2-batch-dock .pwa-rank.is-A,
-.crm2-chip.is-rank-chip.active.is-A .pwa-rank.is-A,
-.crm2-drawer-rank-card.is-active.is-A .pwa-rank.is-A {
-  filter: drop-shadow(0 0 6px rgba(248,113,113,.58));
-}
-.crm2-rank-pop .pwa-rank.is-B,
-.crm2-batch-dock .pwa-rank.is-B,
-.crm2-chip.is-rank-chip.active.is-B .pwa-rank.is-B,
-.crm2-drawer-rank-card.is-active.is-B .pwa-rank.is-B {
-  filter: drop-shadow(0 0 5px rgba(192,132,252,.54));
-}
-.crm2-rank-pop .pwa-rank.is-C,
-.crm2-batch-dock .pwa-rank.is-C,
-.crm2-chip.is-rank-chip.active.is-C .pwa-rank.is-C,
-.crm2-drawer-rank-card.is-active.is-C .pwa-rank.is-C {
-  filter: drop-shadow(0 0 5px rgba(52,211,153,.52));
-}
-.crm2-rank-pop .pwa-rank.is-D,
-.crm2-batch-dock .pwa-rank.is-D,
-.crm2-chip.is-rank-chip.active.is-D .pwa-rank.is-D,
-.crm2-drawer-rank-card.is-active.is-D .pwa-rank.is-D {
-  filter: drop-shadow(0 0 4px rgba(241,245,249,.48));
-}
-
-/* Clipped foil glint sweep strictly across the letter surface (minimal & refined) */
-.pwa-art-sheen { opacity: 0; transform: translateX(-42px) skewX(-18deg); }
+/* Clipped foil glint sweep strictly across the letter surface (minimal & sharp) */
+.pwa-art-sheen { opacity: 0; transform: translateX(-48px) skewX(-18deg); }
 .pwa-rank.is-S:not(.is-xs) .pwa-art-sheen {
-  opacity: .95;
+  opacity: .9;
   animation: pwa-svg-sheen 3.8s cubic-bezier(.4,0,.2,1) infinite;
 }
 .pwa-rank.is-A:not(.is-xs) .pwa-art-sheen {
-  opacity: .68;
+  opacity: .62;
   animation: pwa-svg-sheen 5.4s cubic-bezier(.4,0,.2,1) infinite;
 }
 .pwa-rank-btn:hover .pwa-rank.is-B .pwa-art-sheen,
 .pwa-rank-btn:hover .pwa-rank.is-C .pwa-art-sheen,
 .pwa-rank-btn:hover .pwa-rank.is-D .pwa-art-sheen {
-  opacity: .85;
+  opacity: .82;
   animation: pwa-svg-sheen-once .55s ease-out 1;
 }
 .pwa-art-spark {
@@ -3387,21 +3346,20 @@ svg.tech-viz-ring { width:72px; height:72px; min-width:72px; min-height:72px; fl
   transform-origin: center;
   animation: pwa-spark-pulse 3.2s ease-in-out infinite;
 }
-.pwa-rank.is-xs .pwa-art-spark,
-.pwa-rank.is-sm .pwa-art-spark { display: none; }
+.pwa-rank:not(.is-lg) .pwa-art-spark { display: none; }
 @keyframes pwa-svg-sheen {
-  0%, 64% { transform: translateX(-42px) skewX(-18deg); opacity: 0; }
-  72% { opacity: .92; }
-  90% { transform: translateX(52px) skewX(-18deg); opacity: .82; }
-  100% { transform: translateX(52px) skewX(-18deg); opacity: 0; }
+  0%, 64% { transform: translateX(-48px) skewX(-18deg); opacity: 0; }
+  72% { opacity: .88; }
+  90% { transform: translateX(62px) skewX(-18deg); opacity: .78; }
+  100% { transform: translateX(62px) skewX(-18deg); opacity: 0; }
 }
 @keyframes pwa-svg-sheen-once {
-  0% { transform: translateX(-42px) skewX(-18deg); opacity: .9; }
-  100% { transform: translateX(52px) skewX(-18deg); opacity: 0; }
+  0% { transform: translateX(-48px) skewX(-18deg); opacity: .88; }
+  100% { transform: translateX(62px) skewX(-18deg); opacity: 0; }
 }
 @keyframes pwa-spark-pulse {
   0%, 100% { opacity: .55; transform: scale(.86); }
-  50% { opacity: 1; transform: scale(1.1); }
+  50% { opacity: 1; transform: scale(1.08); }
 }
 @media (prefers-reduced-motion: reduce) {
   .pwa-art-sheen,
