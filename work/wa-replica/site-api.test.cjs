@@ -1396,21 +1396,23 @@ test('supervisor cross-site customer directory, collision radar, and handoff-div
     assert.equal(aOv.convertedCount, 1);
     assert.equal(aOv.migratedCount, 1);
 
-    // Directory aggregates both agents and flags the duplicate phone collision
+    // Directory deduplicates globally to 1 unique customer row while preserving both agents and collision flag
     const dirRes = await call('/api/auth/sites/customers?tzOffset=-480', { base, cookie: supCookie });
     assert.equal(dirRes.status, 200);
-    assert.equal(dirRes.json.totalCustomers, 2);
+    assert.equal(dirRes.json.totalCustomers, 1);
+    assert.equal(dirRes.json.rawEntriesCount, 2);
     assert.equal(dirRes.json.collisionPhones, 1);
     assert.equal(dirRes.json.collisions[0].phoneDigits, '17873156274');
     assert.equal(dirRes.json.collisions[0].siteCount, 2);
-    const aliceRow = dirRes.json.customers.find(c => c.siteId === 'alice' && c.customerId === 'c_a1');
-    assert.equal(aliceRow.collision, true);
-    assert.equal(aliceRow.awaiting, true);
-    assert.ok(aliceRow.waitMinutes >= 300);
-    assert.equal(aliceRow.migrated, true);
-    assert.deepEqual(aliceRow.orderNumbers, ['ORD-9001']);
-    assert.equal(aliceRow.collisionPeers.length, 1);
-    assert.equal(aliceRow.collisionPeers[0].siteId, 'bob');
+    const uniqRow = dirRes.json.customers[0];
+    assert.equal(uniqRow.collision, true);
+    assert.equal(uniqRow.agents.length, 2);
+    assert.deepEqual(uniqRow.siteIds.slice().sort(), ['alice', 'bob']);
+    assert.equal(uniqRow.awaiting, true);
+    assert.ok(uniqRow.waitMinutes >= 300);
+    assert.equal(uniqRow.migrated, true);
+    assert.deepEqual(uniqRow.orderNumbers, ['ORD-9001']);
+    assert.equal(uniqRow.collisionPeers.length, 1);
   } finally {
     srv.closeAllConnections();
     srv.close();

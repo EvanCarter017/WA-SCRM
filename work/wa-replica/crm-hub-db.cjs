@@ -123,6 +123,18 @@ function openCrmDb(dbPath) {
       PRIMARY KEY (customer_id, username)
     );
 
+    -- Per-agent private notes / tags / alias (shared team read-only view, zero cross-agent overwrite)
+    CREATE TABLE IF NOT EXISTS crm_customer_agent_profiles (
+      customer_id TEXT NOT NULL REFERENCES crm_customers(id) ON DELETE CASCADE,
+      agent_site TEXT NOT NULL,
+      alias_name TEXT NOT NULL DEFAULT '',
+      notes TEXT NOT NULL DEFAULT '',
+      tags_json TEXT NOT NULL DEFAULT '[]',
+      updated_at TEXT NOT NULL,
+      PRIMARY KEY (customer_id, agent_site)
+    );
+    CREATE INDEX IF NOT EXISTS idx_crm_agent_profiles_site ON crm_customer_agent_profiles(agent_site);
+
     -- PRD SCRM-004: 12-item storefront behavioral fingerprints per customer x store
     CREATE TABLE IF NOT EXISTS crm_customer_fingerprints (
       customer_id TEXT NOT NULL REFERENCES crm_customers(id) ON DELETE CASCADE,

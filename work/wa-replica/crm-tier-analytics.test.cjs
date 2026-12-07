@@ -194,24 +194,23 @@ test('2. Mandatory D default, legacy empty PATCH compatibility, & sync bridge ne
   }
 });
 
-test('3. Tier-upgrade suggestions: owner-scoped vs broadcast routing, superseding, global approval & analytics', async () => {
+test('3. Event-stream reactive auto-upgrade, direct store-routed notifications (zero broadcast), removed ownership & order-store analytics', async () => {
   const dir = mkTmpDir();
   const app = await bootApp(dir);
   try {
-    const adminCookie = await app.login('admin', 'AdminPass123!');
     const bossCookie = await app.login('boss', 'UserPass123!');
     const mangoCookie = await app.login('mango', 'UserPass123!');
     const lijunCookie = await app.login('lijun', 'UserPass123!');
     const techCookie = await app.login('techops', 'UserPass123!');
 
-    // Bind first preset store explicitly to mango only
+    // Bind s1 -> mango, s2 -> lijun
     const stores = app.crm.service.listStores();
     const s1 = stores[0];
     const s2 = stores[1];
     app.crm.service.setUserBoundStoreIds('mango', [s1.storeId]);
     app.crm.service.setUserBoundStoreIds('lijun', [s2.storeId]);
 
-    // A) Storefront dwellSeconds >= 60 on s1 -> creates pending C suggestion scoped ONLY to mango!
+    // A) Storefront dwellSeconds >= 60 on s1 -> IMMEDIATELY auto-upgrades D -> C & notifies ONLY mango!
     const sfBody1 = JSON.stringify({
       eventType: 'customer.identified',
       storeId: s1.storeId,
@@ -232,29 +231,45 @@ test('3. Tier-upgrade suggestions: owner-scoped vs broadcast routing, supersedin
     });
     assert.equal(sfR1.status, 200);
 
-    // Must NOT silently auto-upgrade customer tier — stays 'D'!
     const mangoCusts = (await (await fetch(`${app.baseUrl}/api/crm/customers`, { headers: { Cookie: mangoCookie } })).json()).items;
     const scopedCust = mangoCusts.find((c) => c.primaryPhone === '+17875550301');
-    assert.equal(scopedCust.tier, 'D', 'new event must NOT silently auto-upgrade');
+    assert.equal(scopedCust.tier, 'C', 'reactive event stream auto-upgrades D -> C on qualified browse');
+    assert.equal(scopedCust.customerStatus, 'organic');
+    assert.equal(scopedCust.canEditCoreState, false);
 
-    // mango sees 1 pending owner-scoped suggestion; lijun sees 0!
+    // mango sees 1 directed auto-upgrade notification; lijun sees 0 and gets 403 acting on it!
     const mNotifs1 = await (await fetch(`${app.baseUrl}/api/crm/notifications?status=pending`, { headers: { Cookie: mangoCookie } })).json();
     const lNotifs1 = await (await fetch(`${app.baseUrl}/api/crm/notifications?status=pending`, { headers: { Cookie: lijunCookie } })).json();
     assert.equal(mNotifs1.pendingCount, 1);
+    assert.equal(mNotifs1.items[0].kind, 'tier_auto_upgraded');
     assert.equal(mNotifs1.items[0].isBroadcast, false);
     assert.equal(mNotifs1.items[0].targetOwner, 'mango');
-    assert.equal(mNotifs1.items[0].payload.proposedTier, 'C');
+    assert.equal(mNotifs1.items[0].payload.toTier, 'C');
     assert.equal(lNotifs1.pendingCount, 0);
 
-    // lijun gets 403 trying to act on mango's scoped notification
     const crossAct = await fetch(`${app.baseUrl}/api/crm/notifications/${encodeURIComponent(mNotifs1.items[0].id)}/action`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Cookie: lijunCookie },
-      body: JSON.stringify({ action: 'approve' }),
+      body: JSON.stringify({ action: 'read' }),
     });
     assert.equal(crossAct.status, 403);
 
-    // Paid order arrives for the same customer -> supersedes pending C in-place to S, snapshots tier='D' at order!
+    // Mark read is idempotent
+    const r1 = await (await fetch(`${app.baseUrl}/api/crm/notifications/${encodeURIComponent(mNotifs1.items[0].id)}/action`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: mangoCookie },
+      body: JSON.stringify({ action: 'read' }),
+    })).json();
+    assert.equal(r1.ok, true);
+    assert.equal(r1.alreadyResolved, false);
+    const r2 = await (await fetch(`${app.baseUrl}/api/crm/notifications/${encodeURIComponent(mNotifs1.items[0].id)}/action`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: bossCookie },
+      body: JSON.stringify({ action: 'read' }),
+    })).json();
+    assert.equal(r2.alreadyResolved, true);
+
+    // Paid order arrives on s1 -> IMMEDIATELY auto-upgrades C -> S + converted, snapshots tier='C' at order!
     const nowIso = new Date().toISOString();
     const ordBody = JSON.stringify({
       eventType: 'hq.order.upserted',
@@ -279,30 +294,12 @@ test('3. Tier-upgrade suggestions: owner-scoped vs broadcast routing, supersedin
       body: ordBody,
     });
     assert.equal(ordR.status, 200);
+    const afterPaid = (await (await fetch(`${app.baseUrl}/api/crm/customers/${encodeURIComponent(scopedCust.id)}`, { headers: { Cookie: mangoCookie } })).json()).customer;
+    assert.equal(afterPaid.tier, 'S');
+    assert.equal(afterPaid.customerStatus, 'converted');
 
-    const mNotifs2 = await (await fetch(`${app.baseUrl}/api/crm/notifications?status=pending`, { headers: { Cookie: mangoCookie } })).json();
-    assert.equal(mNotifs2.pendingCount, 1, 'should upgrade pending notification in place without duplicate');
-    assert.equal(mNotifs2.items[0].payload.proposedTier, 'S');
-
-    // mango approves upgrade -> tier becomes S, logged to crm_tier_events, notification resolved globally!
-    const appRes = await (await fetch(`${app.baseUrl}/api/crm/notifications/${encodeURIComponent(mNotifs2.items[0].id)}/action`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', Cookie: mangoCookie },
-      body: JSON.stringify({ action: 'approve' }),
-    })).json();
-    assert.equal(appRes.ok, true);
-    assert.equal(appRes.alreadyResolved, false);
-    assert.deepEqual(appRes.upgraded, { rootId: scopedCust.id, fromTier: 'D', toTier: 'S' });
-
-    // Second approval attempt is idempotent
-    const dupRes = await (await fetch(`${app.baseUrl}/api/crm/notifications/${encodeURIComponent(mNotifs2.items[0].id)}/action`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', Cookie: bossCookie },
-      body: JSON.stringify({ action: 'approve' }),
-    })).json();
-    assert.equal(dupRes.alreadyResolved, true);
-
-    // B) Ambiguous / cross-agent customer (both mango and lijun WA touchpoints, no assigned_owner) -> BROADCAST!
+    // B) Multi-agent customer (both mango and lijun WA touchpoints) abandons checkout on s1 (mango) ->
+    //    auto-upgrades to A, routed STRICTLY to mango (zero broadcast to lijun!)
     syncSiteCustomers({ dir, siteId: 'mango', customers: [{ id: 'm_dup', name: 'Shared Contact', phone: '+17875550404', waChat: '17875550404@c.us' }] });
     syncSiteCustomers({ dir, siteId: 'lijun', customers: [{ id: 'l_dup', name: 'Shared Contact', phone: '+17875550404', waChat: '17875550404@c.us' }] });
     const abBody = JSON.stringify({
@@ -325,58 +322,25 @@ test('3. Tier-upgrade suggestions: owner-scoped vs broadcast routing, supersedin
       headers: { 'Content-Type': 'application/json', ...signPostHeaders('hq-test-secret', abBody, 'ev_hq_ab_404') },
       body: abBody,
     });
-    const mBroad = await (await fetch(`${app.baseUrl}/api/crm/notifications?status=pending`, { headers: { Cookie: mangoCookie } })).json();
-    const lBroad = await (await fetch(`${app.baseUrl}/api/crm/notifications?status=pending`, { headers: { Cookie: lijunCookie } })).json();
-    assert.equal(mBroad.pendingCount, 1);
-    assert.equal(lBroad.pendingCount, 1);
-    assert.equal(lBroad.items[0].isBroadcast, true);
+    const mList = await (await fetch(`${app.baseUrl}/api/crm/notifications?status=pending`, { headers: { Cookie: mangoCookie } })).json();
+    const lList = await (await fetch(`${app.baseUrl}/api/crm/notifications?status=pending`, { headers: { Cookie: lijunCookie } })).json();
+    assert.equal(mList.pendingCount, 2, 'mango gets both s1 paid S + s1 abandoned A notifications');
+    assert.equal(mList.items.every((n) => n.isBroadcast === false && n.targetOwner === 'mango'), true);
+    assert.equal(lList.pendingCount, 0, 'lijun MUST NOT receive s1 notifications even though sharing WA touchpoint');
 
-    // Agent forbidden from assign-owner
-    const agentAssign = await fetch(`${app.baseUrl}/api/crm/customers/assign-owner`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', Cookie: mangoCookie },
-      body: JSON.stringify({ phone: '+17875550404', ownerUsername: 'mango' }),
-    });
-    assert.equal(agentAssign.status, 403);
+    const sharedAfter = app.crm.db.prepare(`SELECT tier, customer_status FROM crm_customers WHERE primary_phone = '+17875550404'`).get();
+    assert.equal(sharedAfter.tier, 'A');
+    assert.equal(sharedAfter.customer_status, 'abandoned');
 
-    // Supervisor assigns +17875550404 to lijun by phone -> re-routes pending notification to lijun ONLY, keeps BOTH WA touchpoints intact!
-    const supAssign = await (await fetch(`${app.baseUrl}/api/crm/customers/assign-owner`, {
+    // Legacy ownership assignment route has been completely removed (404)
+    const goneRes = await fetch(`${app.baseUrl}/api/crm/customers/assign-owner`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Cookie: bossCookie },
       body: JSON.stringify({ phone: '+17875550404', ownerUsername: 'lijun' }),
-    })).json();
-    assert.equal(supAssign.ok, true);
-    assert.equal(supAssign.assignedOwner, 'lijun');
-    assert.equal(supAssign.assignedOwnerName, '李军');
-
-    const waCount = app.crm.db.prepare(`SELECT COUNT(*) AS n FROM crm_wa_touchpoints WHERE customer_id = ?`).get(supAssign.customerId).n;
-    assert.equal(waCount, 2, 'assign-owner MUST NEVER cut off any employee WA touchpoint sync');
-
-    const mAfterAssign = await (await fetch(`${app.baseUrl}/api/crm/notifications?status=pending`, { headers: { Cookie: mangoCookie } })).json();
-    const lAfterAssign = await (await fetch(`${app.baseUrl}/api/crm/notifications?status=pending`, { headers: { Cookie: lijunCookie } })).json();
-    assert.equal(mAfterAssign.pendingCount, 0);
-    assert.equal(lAfterAssign.pendingCount, 1);
-    assert.equal(lAfterAssign.items[0].isBroadcast, false);
-
-    // C) Assign radar-only phone that is NOT yet in crm.db -> auto-creates D-tier customer with assigned_owner
-    const radarOnly = await (await fetch(`${app.baseUrl}/api/crm/customers/assign-owner`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', Cookie: adminCookie },
-      body: JSON.stringify({ phone: '+17875550999', name: 'Radar Only', ownerUsername: 'mango' }),
-    })).json();
-    assert.equal(radarOnly.ok, true);
-    assert.equal(radarOnly.assignedOwner, 'mango');
-    const radarRow = app.crm.db.prepare(`SELECT tier, assigned_owner FROM crm_customers WHERE id = ?`).get(radarOnly.customerId);
-    assert.equal(radarRow.tier, 'D');
-    assert.equal(radarRow.assigned_owner, 'mango');
-
-    // D) Analytics RBAC & metrics verification (Re-assign scopedCust to lijun to verify supervisor assignment overrides store default!)
-    await fetch(`${app.baseUrl}/api/crm/customers/assign-owner`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', Cookie: bossCookie },
-      body: JSON.stringify({ customerId: scopedCust.id, ownerUsername: 'lijun' }),
     });
+    assert.equal(goneRes.status, 404);
 
+    // C) Analytics RBAC & strict order-store revenue attribution (s1 paid order -> mango, no owner override)
     assert.equal((await fetch(`${app.baseUrl}/api/crm/master/analytics`, { headers: { Cookie: mangoCookie } })).status, 403);
     assert.equal((await fetch(`${app.baseUrl}/api/crm/master/analytics`, { headers: { Cookie: techCookie } })).status, 403);
 
@@ -387,16 +351,16 @@ test('3. Tier-upgrade suggestions: owner-scoped vs broadcast routing, supersedin
     assert.equal(an.summary.refundedAmount, 20);
     assert.equal(an.summary.netGmv, 230);
     assert.equal(an.summary.activeAbandonedCount, 1);
-    assert.equal(an.funnel.todayUpgradedCustomers, 1);
+    assert.equal(an.funnel.todayUpgradedCustomers, 2);
     assert.equal(an.funnel.counts.S, 1);
-    assert.equal(an.funnel.counts.D, 2);
-    assert.equal(an.leaderboard[0].username, 'lijun', 'explicit supervisor assigned_owner overrides store default attribution');
+    assert.equal(an.funnel.counts.A, 1);
+    assert.equal(an.leaderboard[0].username, 'mango', 'revenue strictly attributed to order store (s1 -> mango)');
     assert.equal(an.leaderboard[0].netGmv, 230);
     assert.equal(an.contributions.length, 1);
-    assert.equal(an.contributions[0].tierAtOrder, 'D', 'order_tier_snapshot preserves tier at order time');
+    assert.equal(an.contributions[0].tierAtOrder, 'C', 'order_tier_snapshot preserves tier at order time');
     assert.equal(an.contributions[0].currentTier, 'S');
     assert.equal(an.contributions[0].source, 'fb_ads / spring_ret');
-    assert.equal(an.contributions[0].ownerMode, 'assigned');
+    assert.equal(an.contributions[0].ownerMode, 'store_order');
   } finally {
     await app.close();
     fs.rmSync(dir, { recursive: true, force: true });
@@ -406,6 +370,7 @@ test('3. Tier-upgrade suggestions: owner-scoped vs broadcast routing, supersedin
 test('4. Single-source-of-truth crm.db grade overlay on /api/data, /api/auth/sites/customers, and /api/auth/sites/data', async () => {
   const dir = mkTmpDir();
   const app = await bootApp(dir);
+  let siteM = null;
   try {
     const { DatabaseSync } = require('node:sqlite');
     const bossCookie = await app.login('boss', 'UserPass123!');
@@ -429,7 +394,7 @@ test('4. Single-source-of-truth crm.db grade overlay on /api/data, /api/auth/sit
     }
 
     // Seed site-master.db via PUT /api/data with empty tier for admin/master GET /api/data check
-    const siteM = siteApi.create({ dir, siteId: 'mango' });
+    siteM = siteApi.create({ dir, siteId: 'mango' });
     // Put authoritative S + paid order (auto-inferred converted status) in crm.db
     const up = app.crm.service.resolveOrUpsertCustomer({
       phone: '+17876744579',
@@ -444,13 +409,15 @@ test('4. Single-source-of-truth crm.db grade overlay on /api/data, /api/auth/sit
       VALUES ('o_pr_paid', ?, 'order', 's0010', 'dalhoben.com', 'hang-141193201', 'paid', '320.00', ?, ?)
     `).run(up.customerId, nowIso, nowIso);
 
-    // 1) Supervisor GET /api/auth/sites/customers (directory + collision radar cards)
+    // 1) Supervisor GET /api/auth/sites/customers (globally unique 1-row directory + co-following radar cards)
     const dirRes = await (await fetch(`${app.baseUrl}/api/auth/sites/customers`, { headers: { Cookie: bossCookie } })).json();
-    const mangoRec = dirRes.customers.find((c) => c.siteId === 'mango' && c.customerId === 'cm_s');
-    const lijunRec = dirRes.customers.find((c) => c.siteId === 'lijun' && c.customerId === 'cl_s');
-    assert.equal(mangoRec.tier, 'S');
-    assert.equal(mangoRec.customerStatus, 'converted');
-    assert.equal(lijunRec.tier, 'S');
+    assert.equal(dirRes.totalCustomers, 1, 'same phone across mango & lijun deduplicates to 1 unique row');
+    assert.equal(dirRes.rawEntriesCount, 2);
+    const uniqRec = dirRes.customers[0];
+    assert.equal(uniqRec.tier, 'S');
+    assert.equal(uniqRec.customerStatus, 'converted');
+    assert.equal(uniqRec.agents.length, 2);
+    assert.deepEqual(uniqRec.siteIds.slice().sort(), ['lijun', 'mango']);
     assert.equal(dirRes.collisions.length, 1);
     assert.equal(dirRes.collisions[0].entries[0].tier, 'S');
     assert.equal(dirRes.collisions[0].entries[0].customerStatus, 'converted');
@@ -492,8 +459,8 @@ test('4. Single-source-of-truth crm.db grade overlay on /api/data, /api/auth/sit
 
     subServer.closeAllConnections?.();
     await new Promise((resolve) => subServer.close(resolve));
-    siteM.close?.();
   } finally {
+    try { siteM?.close?.(); } catch {}
     await app.close();
     fs.rmSync(dir, { recursive: true, force: true });
   }
@@ -828,20 +795,27 @@ test('6. Broadcast notifications enforce touchpoint access & existing paid order
     const lList = await (await fetch(`${app.baseUrl}/api/crm/notifications?status=pending`, { headers: { Cookie: lijunCookie } })).json();
     const dList = await (await fetch(`${app.baseUrl}/api/crm/notifications?status=pending`, { headers: { Cookie: diguaCookie } })).json();
     assert.equal(bList.pendingCount, 1);
-    assert.equal(mList.pendingCount, 1);
-    assert.equal(lList.pendingCount, 1);
-    assert.equal(dList.pendingCount, 0, 'unrelated agent without touchpoint access must NOT see broadcast pendingCount');
-    assert.equal(dList.items.length, 0, 'unrelated agent without touchpoint access must NOT receive broadcast item');
+    assert.equal(mList.pendingCount, 1, 'order placed on s1 (mango) routes directly to mango');
+    assert.equal(mList.items[0].isBroadcast, false);
+    assert.equal(lList.pendingCount, 0, 'lijun (s2) MUST NOT receive notification for s1 order (zero broadcast)');
+    assert.equal(dList.pendingCount, 0, 'unrelated agent must NOT see pendingCount');
+    assert.equal(dList.items.length, 0, 'unrelated agent must NOT receive item');
 
     const ntfId = bList.items[0].id;
     const dAct = await fetch(`${app.baseUrl}/api/crm/notifications/${encodeURIComponent(ntfId)}/action`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Cookie: diguaCookie },
-      body: JSON.stringify({ action: 'approve' }),
+      body: JSON.stringify({ action: 'read' }),
     });
-    assert.equal(dAct.status, 403, 'unrelated agent must get 403 acting on cross-store broadcast notification');
+    assert.equal(dAct.status, 403, 'unrelated agent must get 403 acting on s1 notification');
+    const lAct = await fetch(`${app.baseUrl}/api/crm/notifications/${encodeURIComponent(ntfId)}/action`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: lijunCookie },
+      body: JSON.stringify({ action: 'read' }),
+    });
+    assert.equal(lAct.status, 403, 'peer agent on different store must get 403 acting on s1 notification');
     const dAll = await (await fetch(`${app.baseUrl}/api/crm/notifications?status=all`, { headers: { Cookie: diguaCookie } })).json();
-    assert.equal(dAll.items.length, 0, 'unrelated agent must NOT see broadcast even in status=all');
+    assert.equal(dAll.items.length, 0, 'unrelated agent must NOT see notification even in status=all');
 
     // 6C) Existing abandoned checkout re-push MUST NOT create duplicate A suggestion
     const abCust = app.crm.service.resolveOrUpsertCustomer({
@@ -1043,6 +1017,201 @@ test('7. Retired laomao (s0009) merges idempotently into guanghui without touchi
     assert.equal(ghNotifs.items[0].isBroadcast, false, 's0008 + s0009 both belong to guanghui so notification must be direct, not broadcast');
     assert.equal(yangNotifs.pendingCount, 0);
   } finally {
+    await app.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('8. Team-asset model: agent core-state 403 lock, per-agent shared read-only notes/tags, whitelist exclusion & same-agent account folding', async () => {
+  const dir = mkTmpDir();
+  const app = await bootApp(dir);
+  const { DatabaseSync } = require('node:sqlite');
+  let subM = null;
+  let subSrv = null;
+  try {
+    const bossCookie = await app.login('boss', 'UserPass123!');
+    const mangoCookie = await app.login('mango', 'UserPass123!');
+    const lijunCookie = await app.login('lijun', 'UserPass123!');
+    const nowIso = new Date().toISOString();
+
+    // Seed site-mango.db (with bound work account +13035559001 + Meta official +447710173736 + 2 duplicate accounts for same customer +17875550991)
+    const mdb = new DatabaseSync(path.join(dir, 'site-mango.db'));
+    mdb.exec('CREATE TABLE IF NOT EXISTS doc (key TEXT PRIMARY KEY, json TEXT NOT NULL); CREATE TABLE IF NOT EXISTS saves (version INTEGER PRIMARY KEY, at TEXT, by TEXT, set_keys TEXT, remove_keys TEXT);');
+    mdb.prepare('INSERT OR REPLACE INTO doc(key, json) VALUES (?, ?)').run('accounts', JSON.stringify([
+      { id: 'acc_m1', name: 'Mango Main', number: '+13035559001' },
+      { id: 'acc_m2', name: 'Mango Backup', number: '+13035559002' },
+    ]));
+    mdb.prepare('INSERT OR REPLACE INTO doc(key, json) VALUES (?, ?)').run('customers/cm_1', JSON.stringify({
+      id: 'cm_1', account: 'acc_m1', name: 'Alice VIP', phone: '+17875550991', waChat: '17875550991@c.us', tier: 'D', lastAt: Date.now() - 1000,
+    }));
+    mdb.prepare('INSERT OR REPLACE INTO doc(key, json) VALUES (?, ?)').run('customers/cm_1_dup', JSON.stringify({
+      id: 'cm_1_dup', account: 'acc_m2', name: 'Alice VIP', phone: '+17875550991', waChat: '17875550991@c.us', tier: 'D', lastAt: Date.now() - 5000,
+    }));
+    mdb.prepare('INSERT OR REPLACE INTO doc(key, json) VALUES (?, ?)').run('messages/cm_1', JSON.stringify([
+      { id: 'm1', side: 'out', at: Date.now() - 3000, text: 'hi' },
+      { id: 'm2', side: 'in', at: Date.now() - 2000, text: 'hello' },
+    ]));
+    mdb.prepare('INSERT OR REPLACE INTO doc(key, json) VALUES (?, ?)').run('customers/cm_meta', JSON.stringify({
+      id: 'cm_meta', account: 'acc_m1', name: 'Facebook Business', phone: '+447710173736', waChat: '447710173736@c.us', tier: 'D', lastAt: Date.now(),
+    }));
+    mdb.prepare('INSERT OR REPLACE INTO doc(key, json) VALUES (?, ?)').run('customers/cm_staff', JSON.stringify({
+      id: 'cm_staff', account: 'acc_m1', name: 'Internal Colleague', phone: '+13035559002', waChat: '13035559002@c.us', tier: 'D', lastAt: Date.now(),
+    }));
+    mdb.prepare('INSERT OR REPLACE INTO saves(version, at, by, set_keys, remove_keys) VALUES (1, ?, ?, ?, ?)').run(nowIso, 'mango', '[]', '[]');
+    mdb.close();
+
+    // Seed site-lijun.db with same real customer (+17875550991, 1-way outreach only -> outreach) + Meta + internal staff
+    const ldb = new DatabaseSync(path.join(dir, 'site-lijun.db'));
+    ldb.exec('CREATE TABLE IF NOT EXISTS doc (key TEXT PRIMARY KEY, json TEXT NOT NULL); CREATE TABLE IF NOT EXISTS saves (version INTEGER PRIMARY KEY, at TEXT, by TEXT, set_keys TEXT, remove_keys TEXT);');
+    ldb.prepare('INSERT OR REPLACE INTO doc(key, json) VALUES (?, ?)').run('customers/cl_1', JSON.stringify({
+      id: 'cl_1', name: 'WhatsApp 客户', phone: '+17875550991', waChat: '17875550991@c.us', tier: 'D', lastAt: Date.now() - 4000,
+    }));
+    ldb.prepare('INSERT OR REPLACE INTO doc(key, json) VALUES (?, ?)').run('messages/cl_1', JSON.stringify([
+      { id: 'l1', side: 'out', at: Date.now() - 4000, text: 'follow up' },
+    ]));
+    ldb.prepare('INSERT OR REPLACE INTO doc(key, json) VALUES (?, ?)').run('customers/cl_meta', JSON.stringify({
+      id: 'cl_meta', name: 'Facebook Business', phone: '+447710173736', waChat: '447710173736@c.us', tier: 'D', lastAt: Date.now(),
+    }));
+    ldb.prepare('INSERT OR REPLACE INTO doc(key, json) VALUES (?, ?)').run('customers/cl_staff', JSON.stringify({
+      id: 'cl_staff', name: 'Mango Work', phone: '+13035559001', waChat: '13035559001@c.us', tier: 'D', lastAt: Date.now(),
+    }));
+    ldb.prepare('INSERT OR REPLACE INTO saves(version, at, by, set_keys, remove_keys) VALUES (1, ?, ?, ?, ?)').run(nowIso, 'lijun', '[]', '[]');
+    ldb.close();
+
+    const { clearExcludedPhoneCache } = require('./crm-hub-shared.cjs');
+    clearExcludedPhoneCache(dir);
+
+    // Sync bridge ignores Meta & dynamic staff numbers AND ignores agent-submitted tier/customerStatus
+    syncSiteCustomers({
+      dir,
+      siteId: 'mango',
+      customers: [
+        { id: 'cm_1', name: 'Alice VIP', phone: '+17875550991', waChat: '17875550991@c.us', tier: 'S', customerStatus: 'converted' },
+        { id: 'cm_meta', name: 'Facebook Business', phone: '+447710173736', waChat: '447710173736@c.us', tier: 'D' },
+        { id: 'cm_staff', name: 'Mango Backup', phone: '+13035559002', waChat: '13035559002@c.us', tier: 'D' },
+      ],
+    });
+    syncSiteCustomers({
+      dir,
+      siteId: 'lijun',
+      customers: [{ id: 'cl_1', name: 'Alice LJ', phone: '+17875550991', waChat: '17875550991@c.us', tier: 'A' }],
+    });
+
+    const alice = app.crm.db.prepare(`SELECT id, tier, customer_status FROM crm_customers WHERE primary_phone = '+17875550991'`).get();
+    assert.equal(alice.tier, 'D', 'sync bridge must ignore client-submitted tier');
+    assert.equal(alice.customer_status, '', 'sync bridge must ignore client-submitted customerStatus');
+    assert.equal(app.crm.db.prepare(`SELECT COUNT(*) AS n FROM crm_customers WHERE primary_phone IN ('+447710173736','+13035559002')`).get().n, 0, 'excluded Meta/staff phones must never enter crm_customers');
+
+    // Storefront/OMS webhook for excluded phone (unpaid abandoned test) is ignored
+    const metaAb = JSON.stringify({
+      eventType: 'checkout.abandoned',
+      storeId: 's0010',
+      storeDomain: 'dalhoben.com',
+      order: { id: 's10:test_staff_ab', recordKind: 'abandoned', orderNumber: 'AB-STAFF', orderStatus: 'abandoned', amount: '99.00', customerIdentity: { phone: '+14355677812', name: 'Staff Test' } },
+    });
+    const mAbRes = await (await fetch(`${app.baseUrl}/api/hq-sync/events`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', ...signPostHeaders('hq-test-secret', metaAb, 'ev_staff_ab') },
+      body: metaAb,
+    })).json();
+    assert.equal(mAbRes.ignoredExcluded, true);
+
+    // Agent core-state edits & physical delete are strictly 403
+    const badTier = await fetch(`${app.baseUrl}/api/crm/customers/${encodeURIComponent(alice.id)}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json', Cookie: mangoCookie },
+      body: JSON.stringify({ tier: 'S' }),
+    });
+    assert.equal(badTier.status, 403);
+    const badSt = await fetch(`${app.baseUrl}/api/crm/customers/${encodeURIComponent(alice.id)}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json', Cookie: mangoCookie },
+      body: JSON.stringify({ customerStatus: 'converted' }),
+    });
+    assert.equal(badSt.status, 403);
+    const badDel = await fetch(`${app.baseUrl}/api/crm/customers/${encodeURIComponent(alice.id)}`, {
+      method: 'DELETE',
+      headers: { Cookie: mangoCookie },
+    });
+    assert.equal(badDel.status, 403);
+
+    // Per-agent notes/tags/alias are isolated (zero overwrite) AND read-only visible to colleagues (1A)
+    app.crm.db.prepare(`UPDATE crm_customers SET tags_json = '["系统标签"]' WHERE id = ?`).run(alice.id);
+    assert.equal((await fetch(`${app.baseUrl}/api/crm/customers/${encodeURIComponent(alice.id)}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json', Cookie: mangoCookie },
+      body: JSON.stringify({ aliasName: '芒果备注', notes: '偏好英语沟通', tags: ['芒果VIP'] }),
+    })).status, 200);
+    assert.equal((await fetch(`${app.baseUrl}/api/crm/customers/${encodeURIComponent(alice.id)}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json', Cookie: lijunCookie },
+      body: JSON.stringify({ aliasName: '李军备注', notes: '询价过15mg', tags: ['李军跟进'] }),
+    })).status, 200);
+
+    const mView = (await (await fetch(`${app.baseUrl}/api/crm/customers/${encodeURIComponent(alice.id)}`, { headers: { Cookie: mangoCookie } })).json()).customer;
+    assert.equal(mView.myProfile.aliasName, '芒果备注');
+    assert.equal(mView.myProfile.notes, '偏好英语沟通');
+    assert.deepEqual(mView.myProfile.tags, ['芒果VIP']);
+    const ljPeer = mView.agentProfiles.find((p) => p.agentSite === 'lijun');
+    assert.equal(ljPeer.notes, '询价过15mg', 'colleague notes visible read-only as shared team clue');
+    assert.deepEqual(ljPeer.tags, ['李军跟进']);
+
+    // Agent batch clear wipes ONLY mango's own tags, keeping system & lijun tags intact
+    await fetch(`${app.baseUrl}/api/crm/customers/batch-tags`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: mangoCookie },
+      body: JSON.stringify({ customerIds: [alice.id], action: 'clear' }),
+    });
+    const mAfterClr = (await (await fetch(`${app.baseUrl}/api/crm/customers/${encodeURIComponent(alice.id)}`, { headers: { Cookie: mangoCookie } })).json()).customer;
+    assert.deepEqual(mAfterClr.myProfile.tags, []);
+    assert.deepEqual(mAfterClr.systemTags, ['系统标签']);
+    assert.deepEqual(mAfterClr.agentProfiles.find((p) => p.agentSite === 'lijun').tags, ['李军跟进']);
+
+    // Agent CAN still record own manual chat_sale order -> auto-upgrades to S + converted & attributes to mango (2A)
+    const moRes = await (await fetch(`${app.baseUrl}/api/crm/customers/${encodeURIComponent(alice.id)}/manual-orders`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: mangoCookie },
+      body: JSON.stringify({ orderType: 'chat_sale', placedDate: nowIso.slice(0, 10), amount: 280 }),
+    })).json();
+    assert.equal(moRes.ok, true);
+    assert.equal(moRes.customer.tier, 'S');
+    assert.equal(moRes.customer.customerStatus, 'converted');
+
+    // Supervisor CAN manually downgrade S -> C across cluster
+    const supDown = await (await fetch(`${app.baseUrl}/api/crm/customers/${encodeURIComponent(alice.id)}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json', Cookie: bossCookie },
+      body: JSON.stringify({ tier: 'C', customerStatus: 'organic' }),
+    })).json();
+    assert.equal(supDown.customer.tier, 'C');
+    assert.equal(supDown.customer.customerStatus, 'organic');
+
+    // Directory excludes Meta & staff numbers, folds mango's 2 duplicate accounts (accountCount: 2), flags collisionType='outreach'
+    const dirRes = await (await fetch(`${app.baseUrl}/api/auth/sites/customers`, { headers: { Cookie: bossCookie } })).json();
+    assert.equal(dirRes.totalCustomers, 1);
+    assert.equal(dirRes.excludedCount, 4);
+    assert.equal(dirRes.collisions.length, 1);
+    assert.equal(dirRes.collisions[0].collisionType, 'outreach');
+    const mangoFold = dirRes.collisions[0].entries.find((e) => e.siteId === 'mango');
+    assert.equal(mangoFold.accountCount, 2);
+    assert.equal(mangoFold.replied, true);
+    assert.equal(dirRes.collisions[0].entries.find((e) => e.siteId === 'lijun').replied, false);
+
+    // Agent GET /api/data keeps Meta & staff chats visible (for messaging/OTP!) with _crmExcluded=true, and attaches _crmCoAgents for Alice
+    subM = siteApi.create({ dir, siteId: 'mango' });
+    subSrv = http.createServer((req, res) => subM.handle(req, res, new URL(req.url, 'http://localhost').pathname));
+    await new Promise((resolve) => subSrv.listen(0, '127.0.0.1', resolve));
+    const inbox = await (await fetch(`http://127.0.0.1:${subSrv.address().port}/api/data?fields=customers`, { headers: { Cookie: mangoCookie } })).json();
+    const metaChat = inbox.data.customers.find((c) => c.id === 'cm_meta');
+    assert.equal(Boolean(metaChat), true, 'Meta chat stays accessible in WA inbox for OTP verification');
+    assert.equal(metaChat._crmExcluded, true);
+    assert.deepEqual(metaChat._crmCoAgents, []);
+    const aliceChat = inbox.data.customers.find((c) => c.id === 'cm_1');
+    assert.equal(aliceChat.tier, 'C');
+    assert.equal(aliceChat._crmCoAgents.some((p) => p.siteId === 'lijun'), true, 'co-following peer lijun attached for chat header pill');
+  } finally {
+    if (subSrv) { subSrv.closeAllConnections?.(); await new Promise((resolve) => subSrv.close(resolve)); }
+    try { subM?.close?.(); } catch {}
     await app.close();
     fs.rmSync(dir, { recursive: true, force: true });
   }

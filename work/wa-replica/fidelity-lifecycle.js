@@ -55,10 +55,20 @@
     return `<span class="lc-stage-badge lc-tier is-pwa-wrap ${LC_TIER_TONES[t]}" title="客户等级：${t} 级">${pwaRankHtml(t, 'xs')}</span>`;
   };
   const lcCustomerStatusPill = c => `<span class="lc-pill ${LC_CUSTOMER_STATUSES.find(([id]) => id === lcCustomerStatus(c))?.[2] || 'neutral'}">${esc(lcCustomerStatusLabel(c))}</span>`;
-  // Two drop-downs that save as soon as they change (see the change listener at the end of this file).
+  const lcCanEditCoreState = () => {
+    const r = window.WA_SITE?.user?.role;
+    return !r || r === 'admin' || r === 'supervisor';
+  };
+  // Two drop-downs showing authoritative team-shared tier & lifecycle status (locked read-only for agents; editable by supervisor/admin).
   function lcGradeControls(c) {
-    return `<label class="lc-inline-select"><span>等级</span><select class="fid-select" data-lc-tier="${esc(c.id)}" aria-label="客户等级">${LC_TIERS.map(t => option(t, t + ' 级', lcTier(c))).join('')}</select></label>
-      <label class="lc-inline-select"><span>客户状态</span><select class="fid-select" data-lc-status="${esc(c.id)}" aria-label="客户状态">${option('', '未标记', lcCustomerStatus(c))}${LC_CUSTOMER_STATUSES.map(([id, label]) => option(id, label, lcCustomerStatus(c))).join('')}</select></label>`;
+    const editable = lcCanEditCoreState();
+    const lockAttr = editable ? '' : ' disabled';
+    const lockCls = editable ? '' : ' is-locked';
+    const tipAttr = editable
+      ? ''
+      : ' data-crm2-tip-host data-crm2-tip="团队共享真源状态（只读）" data-crm2-tip-sub="随独立站与订单事件流自动更新，仅主管可手动调整"';
+    return `<label class="lc-inline-select${lockCls}"${tipAttr}><span>等级</span><select class="fid-select" data-lc-tier="${esc(c.id)}" aria-label="客户等级"${lockAttr}>${LC_TIERS.map(t => option(t, t + ' 级', lcTier(c))).join('')}</select></label>
+      <label class="lc-inline-select${lockCls}"${tipAttr}><span>客户状态</span><select class="fid-select" data-lc-status="${esc(c.id)}" aria-label="客户状态"${lockAttr}>${option('', '未标记', lcCustomerStatus(c))}${LC_CUSTOMER_STATUSES.map(([id, label]) => option(id, label, lcCustomerStatus(c))).join('')}</select></label>`;
   }
 
   const LC_SOURCES = ['未知来源', '独立站', 'Facebook 广告', 'Instagram 广告', '广告投流', '网站询盘', '老客转介绍', '社媒自然流', '展会或其他'];
@@ -2830,6 +2840,12 @@
     if (t.dataset.lcTier || t.dataset.lcStatus) {
       const c = customer(t.dataset.lcTier || t.dataset.lcStatus);
       if (!c || !myCustomers().includes(c)) return;
+      if (!lcCanEditCoreState()) {
+        if (t.dataset.lcTier) t.value = lcTier(c);
+        else t.value = lcCustomerStatus(c);
+        toast('客户等级与流转状态由事件流自动更新，仅主管或管理员可手动调整。');
+        return;
+      }
       if (t.dataset.lcTier) {
         const next = LC_TIERS.includes(String(t.value || '').toUpperCase()) ? String(t.value).toUpperCase() : 'D';
         const curTier = lcTier(c);
@@ -3293,12 +3309,17 @@
         if (wrap.firstElementChild) oldBadge.replaceWith(wrap.firstElementChild);
       }
     });
+    const lcEditable = lcCanEditCoreState();
     document.querySelectorAll('select[data-lc-tier]').forEach(sel => {
+      sel.disabled = !lcEditable;
+      sel.closest('.lc-inline-select')?.classList.toggle('is-locked', !lcEditable);
       if (sel === document.activeElement) return;
       const c = customer(sel.dataset.lcTier);
       if (c) sel.value = lcTier(c);
     });
     document.querySelectorAll('select[data-lc-status]').forEach(sel => {
+      sel.disabled = !lcEditable;
+      sel.closest('.lc-inline-select')?.classList.toggle('is-locked', !lcEditable);
       if (sel === document.activeElement) return;
       const c = customer(sel.dataset.lcStatus);
       if (c) sel.value = lcCustomerStatus(c);

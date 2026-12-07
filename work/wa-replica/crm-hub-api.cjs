@@ -72,6 +72,7 @@ function createCrmHubApi({ dir, site, options = {} }) {
 
   let wsHub = null;
   const service = createCrmHubService(db, {
+    dataDir: dir,
     abandonedCooldownMs: options.abandonedCooldownMs,
     omsBaseUrl,
     omsSecret,
@@ -81,6 +82,18 @@ function createCrmHubApi({ dir, site, options = {} }) {
     },
     onNotify: (target, payload) => {
       wsHub?.broadcastNotification(target, payload);
+    },
+    resolveAgentName: (rawKey) => {
+      const k = String(rawKey || '').trim().toLowerCase();
+      if (!k) return '';
+      try {
+        const users = site?.auth?.listUsers?.() || [];
+        const match = users.find(
+          (u) => String(u.username || '').toLowerCase() === k || String(u.site || '').toLowerCase() === k
+        );
+        if (match?.name) return String(match.name);
+      } catch {}
+      return '';
     },
     canonicalizeAgent: (rawKey) => {
       const k = String(rawKey || '').trim().toLowerCase();
@@ -256,21 +269,6 @@ function createCrmHubApi({ dir, site, options = {} }) {
       if (method === 'POST' && pathname === '/api/crm/customers/resolve-jump') {
         const body = JSON.parse((await readRawBody(req)) || '{}');
         return sendJson(res, 200, service.resolveJumpIntoCrm(body, user));
-      }
-
-      if (method === 'POST' && pathname === '/api/crm/customers/assign-owner') {
-        const body = JSON.parse((await readRawBody(req)) || '{}');
-        let resolvedOwnerName = body.ownerName || '';
-        const cleanOwner = String(body.ownerUsername || '').trim().toLowerCase();
-        if (cleanOwner && !resolvedOwnerName) {
-          try {
-            const matchUser = site.auth.listUsers().find(
-              (u) => String(u.username || '').toLowerCase() === cleanOwner || String(u.site || '').toLowerCase() === cleanOwner
-            );
-            if (matchUser) resolvedOwnerName = matchUser.name || matchUser.username;
-          } catch {}
-        }
-        return sendJson(res, 200, service.assignCustomerOwner({ ...body, ownerName: resolvedOwnerName }, user));
       }
 
       const custDetailMatch = pathname.match(/^\/api\/crm\/customers\/([^/]+)$/);

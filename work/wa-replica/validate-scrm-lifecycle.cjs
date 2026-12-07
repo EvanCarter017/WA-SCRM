@@ -818,7 +818,7 @@ const requiredCustomerFields = [
   '浏览商品',
   '进站时间',
   '客户生日',
-  '归属投手',
+  '来源 / 共跟',
 ];
 for (const fieldLabel of requiredCustomerFields) {
   assert(crmV2Source.includes(fieldLabel), `FIELD CONTRACT GATE: missing required atomic customer field label "${fieldLabel}" in fidelity-crm-v2.js`);

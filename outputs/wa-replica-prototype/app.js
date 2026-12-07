@@ -3589,6 +3589,28 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
     const source = isGroup
       ? `<span class="separator"></span><span class="wa-sub-group">${cleanMode ? 'WhatsApp Group' : 'WhatsApp 群聊 · 收发与翻译'}</span>`
       : `<span class="separator"></span><span>${esc(c.source || '未知来源')}${c.campaign ? ' · ' + esc(c.campaign) : ''}</span>`;
+    // Inline co-following colleagues pill right next to chat subtitle (hidden for excluded staff/Meta accounts and clean screenshot mode)
+    let coAgentPill = '';
+    if (!isGroup && !cleanMode && !c._crmExcluded) {
+      const selfSite = String(window.WA_SITE?.user?.site || window.WA_SITE?.user?.username || '').trim().toLowerCase();
+      const fromDoc = Array.isArray(c._crmCoAgents) ? c._crmCoAgents : null;
+      const fromHub = !fromDoc || fromDoc.length === 0
+        ? (typeof window.WA_CRM_V2?.getGradeByIdentity === 'function' ? window.WA_CRM_V2.getGradeByIdentity(c)?.coAgents : null)
+        : null;
+      const rawPeers = (fromDoc && fromDoc.length ? fromDoc : (Array.isArray(fromHub) ? fromHub : []));
+      const peers = rawPeers.filter(p => p && (p.name || p.siteId) && (!selfSite || String(p.siteId || '').toLowerCase() !== selfSite));
+      if (peers.length > 0) {
+        const namesText = peers.slice(0, 3).map(p => p.name || p.siteId).join(' · ') + (peers.length > 3 ? ` +${peers.length - 3}` : '');
+        const detailLines = peers.map(p => {
+          const ch = [
+            p.hasWa ? 'WA跟进' : '',
+            p.hasStore && Array.isArray(p.stores) && p.stores.length ? `独立站 ${p.stores.join('/')}` : (p.hasStore ? '独立站' : ''),
+          ].filter(Boolean).join('+');
+          return `${p.name || p.siteId}（${ch || '已建档'}）`;
+        }).join(' · ');
+        coAgentPill = `<span class="wa-coagent-pill" data-crm2-tip-host data-crm2-tip="同时跟进：${esc(peers.map(p => p.name || p.siteId).join('、'))}" data-crm2-tip-sub="${esc(detailLines)} · 客户为团队共享资产，请留意统一报价与协作">${icon('UsersRound')}<span>共跟：${esc(namesText)}</span></span>`;
+      }
+    }
     let headExtraActions = '';
     let h = null;
     if (!isGroup) {
@@ -3619,7 +3641,9 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
       chat = chat.replace(`<button class="button small" data-action="followup" data-id="${c.id}">${icon('CalendarPlus')}安排跟进</button>`, '')
         .replace(`<button class="icon-button mobile-profile" data-action="profile" data-id="${c.id}" aria-label="查看客户资料">${icon('ContactRound')}</button>`, '');
     }
-    chat = chat.replace('</span></div></div><div class="chat-heading-actions">', () => `</span><span class="separator"></span><span class="openwa-chat-number">${esc(a.number)}</span>${state}${source}</div></div><div class="chat-heading-actions">${headExtraActions}`);
+    chat = chat
+      .replace('<div class="customer-sub">', '<div class="customer-sub"><span class="wa-sub-meta">')
+      .replace('</span></div></div><div class="chat-heading-actions">', () => `</span><span class="separator"></span><span class="openwa-chat-number">${esc(a.number)}</span>${state}${source}</span>${coAgentPill}</div></div><div class="chat-heading-actions">${headExtraActions}`);
     if (a.state !== 'online') {
       chat = chat.replace(`${esc(a.name)} 待连接`, '发送已暂停')
         .replace('当前草稿会保留，连接后可继续处理。','草稿和聊天记录已保留。');
@@ -9342,10 +9366,20 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
     return `<span class="lc-stage-badge lc-tier is-pwa-wrap ${LC_TIER_TONES[t]}" title="客户等级：${t} 级">${pwaRankHtml(t, 'xs')}</span>`;
   };
   const lcCustomerStatusPill = c => `<span class="lc-pill ${LC_CUSTOMER_STATUSES.find(([id]) => id === lcCustomerStatus(c))?.[2] || 'neutral'}">${esc(lcCustomerStatusLabel(c))}</span>`;
-  // Two drop-downs that save as soon as they change (see the change listener at the end of this file).
+  const lcCanEditCoreState = () => {
+    const r = window.WA_SITE?.user?.role;
+    return !r || r === 'admin' || r === 'supervisor';
+  };
+  // Two drop-downs showing authoritative team-shared tier & lifecycle status (locked read-only for agents; editable by supervisor/admin).
   function lcGradeControls(c) {
-    return `<label class="lc-inline-select"><span>等级</span><select class="fid-select" data-lc-tier="${esc(c.id)}" aria-label="客户等级">${LC_TIERS.map(t => option(t, t + ' 级', lcTier(c))).join('')}</select></label>
-      <label class="lc-inline-select"><span>客户状态</span><select class="fid-select" data-lc-status="${esc(c.id)}" aria-label="客户状态">${option('', '未标记', lcCustomerStatus(c))}${LC_CUSTOMER_STATUSES.map(([id, label]) => option(id, label, lcCustomerStatus(c))).join('')}</select></label>`;
+    const editable = lcCanEditCoreState();
+    const lockAttr = editable ? '' : ' disabled';
+    const lockCls = editable ? '' : ' is-locked';
+    const tipAttr = editable
+      ? ''
+      : ' data-crm2-tip-host data-crm2-tip="团队共享真源状态（只读）" data-crm2-tip-sub="随独立站与订单事件流自动更新，仅主管可手动调整"';
+    return `<label class="lc-inline-select${lockCls}"${tipAttr}><span>等级</span><select class="fid-select" data-lc-tier="${esc(c.id)}" aria-label="客户等级"${lockAttr}>${LC_TIERS.map(t => option(t, t + ' 级', lcTier(c))).join('')}</select></label>
+      <label class="lc-inline-select${lockCls}"${tipAttr}><span>客户状态</span><select class="fid-select" data-lc-status="${esc(c.id)}" aria-label="客户状态"${lockAttr}>${option('', '未标记', lcCustomerStatus(c))}${LC_CUSTOMER_STATUSES.map(([id, label]) => option(id, label, lcCustomerStatus(c))).join('')}</select></label>`;
   }
 
   const LC_SOURCES = ['未知来源', '独立站', 'Facebook 广告', 'Instagram 广告', '广告投流', '网站询盘', '老客转介绍', '社媒自然流', '展会或其他'];
@@ -12117,6 +12151,12 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
     if (t.dataset.lcTier || t.dataset.lcStatus) {
       const c = customer(t.dataset.lcTier || t.dataset.lcStatus);
       if (!c || !myCustomers().includes(c)) return;
+      if (!lcCanEditCoreState()) {
+        if (t.dataset.lcTier) t.value = lcTier(c);
+        else t.value = lcCustomerStatus(c);
+        toast('客户等级与流转状态由事件流自动更新，仅主管或管理员可手动调整。');
+        return;
+      }
       if (t.dataset.lcTier) {
         const next = LC_TIERS.includes(String(t.value || '').toUpperCase()) ? String(t.value).toUpperCase() : 'D';
         const curTier = lcTier(c);
@@ -12580,12 +12620,17 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
         if (wrap.firstElementChild) oldBadge.replaceWith(wrap.firstElementChild);
       }
     });
+    const lcEditable = lcCanEditCoreState();
     document.querySelectorAll('select[data-lc-tier]').forEach(sel => {
+      sel.disabled = !lcEditable;
+      sel.closest('.lc-inline-select')?.classList.toggle('is-locked', !lcEditable);
       if (sel === document.activeElement) return;
       const c = customer(sel.dataset.lcTier);
       if (c) sel.value = lcTier(c);
     });
     document.querySelectorAll('select[data-lc-status]').forEach(sel => {
+      sel.disabled = !lcEditable;
+      sel.closest('.lc-inline-select')?.classList.toggle('is-locked', !lcEditable);
       if (sel === document.activeElement) return;
       const c = customer(sel.dataset.lcStatus);
       if (c) sel.value = lcCustomerStatus(c);

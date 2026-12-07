@@ -120,8 +120,13 @@
       customers: [],
       collisions: [],
       totalCustomers: 0,
+      rawEntriesCount: 0,
+      excludedCount: 0,
       collisionPhones: 0,
-      filter: 'all', // 'all' | 'collision' | 'wait30m' | 'wait4h' | 'overdue' | 'converted' | 'abandoned' | 'migrated'
+      mutualCollisionPhones: 0,
+      outreachCollisionPhones: 0,
+      radarMode: 'all', // 'all' | 'mutual' | 'outreach'
+      filter: 'all', // 'all' | 'collision' | 'mutual' | 'wait30m' | 'wait4h' | 'overdue' | 'converted' | 'abandoned' | 'migrated'
       site: 'all',
       tier: 'all',
       query: '',
@@ -219,7 +224,11 @@
         customers: rows(res.body.customers),
         collisions: rows(res.body.collisions),
         totalCustomers: Number(res.body.totalCustomers) || 0,
+        rawEntriesCount: Number(res.body.rawEntriesCount) || 0,
+        excludedCount: Number(res.body.excludedCount) || 0,
         collisionPhones: Number(res.body.collisionPhones) || 0,
+        mutualCollisionPhones: Number(res.body.mutualCollisionPhones) || 0,
+        outreachCollisionPhones: Number(res.body.outreachCollisionPhones) || 0,
       });
     }
     if (!state.open && (state.tab === 'directory' || state.tab === 'overview' || state.tab === 'inspect')) render();
@@ -482,9 +491,13 @@
     const q = d.query.trim().toLowerCase();
     const qDigits = q.replace(/\D/g, '');
     return d.customers.filter(c => {
-      if (d.site !== 'all' && c.siteId !== d.site) return false;
+      if (d.site !== 'all') {
+        const sids = Array.isArray(c.siteIds) && c.siteIds.length ? c.siteIds : [c.siteId];
+        if (!sids.includes(d.site)) return false;
+      }
       if (d.tier !== 'all' && (c.tier || 'D') !== (d.tier === '__none' ? 'D' : d.tier)) return false;
       if (d.filter === 'collision' && !c.collision) return false;
+      if (d.filter === 'mutual' && c.collisionType !== 'mutual') return false;
       if (d.filter === 'wait30m' && !(c.awaiting && c.waitMinutes >= 30)) return false;
       if (d.filter === 'wait4h' && !(c.awaiting && c.waitMinutes >= 240)) return false;
       if (d.filter === 'overdue' && !(c.overdueTasks > 0)) return false;
@@ -519,8 +532,10 @@
       const stCls = c.customerStatus === 'converted' ? 'ok' : c.customerStatus === 'abandoned' ? 'danger' : 'neutral';
       const tagsHtml = (c.tags || []).slice(0, 3).map(t => `<span class="tag ${esc(String(t.color || 'blue').replace(/[^a-z]/g, '') || 'blue')}">${esc(t.name)}${t.team ? '·团' : ''}</span>`).join('');
       const moreTags = (c.tags || []).length > 3 ? `<small class="fid-master-quiet">+${c.tags.length - 3}</small>` : '';
+      const agentList = Array.isArray(c.agents) && c.agents.length ? c.agents : [{ siteId: c.siteId, agentName: c.agentName, customerId: c.customerId, accountCount: 1, replied: false, lastAt: c.lastAt }];
+      const agentChipsHtml = `<div class="ms-agent-chips">${agentList.map(a => `<button type="button" class="ms-peer-chip${a.replied ? ' is-replied' : ''}" data-master="openCust" data-id="${esc(a.siteId)}" data-cid="${esc(a.customerId)}" data-crm2-tip-host data-crm2-tip="巡检 ${esc(a.agentName)} 的会话" data-crm2-tip-sub="${esc(a.replied ? '双向互动（客户已回复）' : '仅外呼 / 待回复')}${a.accountCount > 1 ? ` · 已合并 ${a.accountCount} 个工作号` : ''}">${esc(a.agentName)}${a.accountCount > 1 ? `<b>×${a.accountCount}</b>` : ''}</button>`).join('')}</div>`;
       const collisionHtml = c.collision
-        ? `<div class="ms-col-peers"><span class="ms-col-badge">${icon('TriangleAlert')}撞单 ${c.collisionCount} 人</span>${(c.collisionPeers || []).slice(0, 3).map(p => `<button type="button" class="ms-peer-chip" data-master="openCust" data-id="${esc(p.siteId)}" data-cid="${esc(p.customerId)}" title="切换到 ${esc(p.agentName)} 查看该客户">${esc(p.agentName)}</button>`).join('')}</div>`
+        ? `<div class="ms-col-peers"><span class="ms-col-badge${c.collisionType === 'mutual' ? ' is-mutual' : ' is-outreach'}">${icon('UsersRound')}${c.collisionType === 'mutual' ? `双向共跟 ${c.collisionCount} 人` : `多客触达 ${c.collisionCount} 人`}</span></div>`
         : '';
       const signals = [];
       if (c.awaiting) {
@@ -539,7 +554,7 @@
             ${collisionHtml}
           </div>
         </td>
-        <td><strong>${esc(c.agentName)}</strong>${c.accountName ? `<small class="fid-master-subline">${esc(c.accountName)}</small>` : ''}</td>
+        <td>${agentChipsHtml}</td>
         <td>
           <div class="ms-dir-tags">
             ${stLabel ? `<span class="lc-pill ${stCls}">${esc(stLabel)}</span>` : '<span class="fid-master-quiet">未标记</span>'}
@@ -577,12 +592,13 @@
           </article>`;
         }).join('')}</div>`
       : '<div class="mob-card-list mob-master-dir"><div class="mob-card-empty"><p>当前筛选条件下暂无匹配客户</p></div></div>';
-    return `${dirCards}<div class="fid-table-scroll" tabindex="0" aria-label="全团客户与撞单检索表"><table class="fid-table fid-master-dir-table"><thead><tr>${['客户 / 撞单标记', '归属员工 / 号码', '状态与标签', 'SLA / 待办信号', '最近消息 / 订单', '操作'].map(t => `<th scope="col">${t}</th>`).join('')}</tr></thead><tbody>${body || '<tr><td colspan="6" class="fid-master-quiet">当前筛选条件下暂无匹配客户</td></tr>'}</tbody></table></div>${pager}`;
+    return `${dirCards}<div class="fid-table-scroll" tabindex="0" aria-label="全团唯一客户检索表"><table class="fid-table fid-master-dir-table"><thead><tr>${['客户（全局唯一）', '跟进客服（点击巡检）', '真源状态与标签', 'SLA / 待办信号', '最近消息 / 订单', '操作'].map(t => `<th scope="col">${t}</th>`).join('')}</tr></thead><tbody>${body || '<tr><td colspan="6" class="fid-master-quiet">当前筛选条件下暂无匹配客户</td></tr>'}</tbody></table></div>${pager}`;
   }
 
   function directoryHTML() {
     const d = state.directory;
     const cntCollision = d.customers.filter(c => c.collision).length;
+    const cntMutual = d.customers.filter(c => c.collisionType === 'mutual').length;
     const cntWait30 = d.customers.filter(c => c.awaiting && c.waitMinutes >= 30).length;
     const cntWait4h = d.customers.filter(c => c.awaiting && c.waitMinutes >= 240).length;
     const cntOverdue = d.customers.filter(c => c.overdueTasks > 0).length;
@@ -590,33 +606,49 @@
     const cntAband = d.customers.filter(c => c.customerStatus === 'abandoned').length;
     const cntMig = d.customers.filter(c => c.migrated).length;
 
-    const radarLimit = d.radarShowAll ? d.collisions.length : 12;
+    const radarMode = d.radarMode || 'all';
+    const radarMutualCnt = d.collisions.filter(col => col.collisionType === 'mutual').length;
+    const radarOutreachCnt = d.collisions.length - radarMutualCnt;
+    const radarList = radarMode === 'mutual'
+      ? d.collisions.filter(col => col.collisionType === 'mutual')
+      : radarMode === 'outreach'
+        ? d.collisions.filter(col => col.collisionType !== 'mutual')
+        : d.collisions;
+    const radarLimit = d.radarShowAll ? radarList.length : 12;
     const radarCard = d.collisions.length
-      ? `<section class="ms-radar-card" aria-label="跨员工撞单雷达">
+      ? `<section class="ms-radar-card" aria-label="多人共跟监控">
           <div class="ms-radar-head">
             <div>
-              <h2>${icon('TriangleAlert')}跨员工撞单雷达 <span class="fid-master-badge is-danger">${d.collisions.length} 组同手机号</span></h2>
-              <p>以下手机号同时出现在 2 位及以上员工的客户库中；点击员工标签可只读核查会话，并可在卡片内直接指定<strong>正式归属客服</strong>（各子站数据同步不受影响）。</p>
+              <h2>${icon('UsersRound')}多人共跟监控 <span class="fid-master-badge is-danger">${d.collisions.length} 位客户</span>${radarMutualCnt ? ` <span class="fid-master-badge is-warn">双向真撞 ${radarMutualCnt}</span>` : ''}${d.excludedCount ? ` <span class="fid-master-badge is-neutral">已自动过滤内部/官方号 ${d.excludedCount} 条</span>` : ''}</h2>
+              <p>客户为<strong>团队共享唯一资产</strong>，已移除人工归属权分配；同客服多号已自动折叠。点击客服标签可只读巡检对应会话，或打开统一 360° 档案。</p>
             </div>
             <div class="ms-radar-head-ops">
-              ${d.radarExpanded && d.collisions.length > 12 ? `<button type="button" class="fid-btn slim" data-master="toggleRadarAll">${d.radarShowAll ? '仅看前 12 组' : `展开全部 ${d.collisions.length} 组`}</button>` : ''}
+              ${d.radarExpanded && radarList.length > 12 ? `<button type="button" class="fid-btn slim" data-master="toggleRadarAll">${d.radarShowAll ? '仅看前 12 位' : `展开全部 ${radarList.length} 位`}</button>` : ''}
               <button type="button" class="fid-btn slim" data-master="toggleRadar">${icon(d.radarExpanded ? 'ChevronUp' : 'ChevronDown')}${d.radarExpanded ? '收起列表' : '展开列表'}</button>
             </div>
           </div>
-          ${d.radarExpanded ? `<div class="ms-radar-grid">${d.collisions.slice(0, radarLimit).map(col => `<div class="ms-radar-item">
-            <div class="ms-radar-phone"><strong>${esc(col.phone)}</strong><span class="ms-col-badge">${col.siteCount} 位员工同时跟进</span></div>
+          ${d.radarExpanded ? `<div class="ms-radar-filters" role="tablist" aria-label="共跟类型筛选">
+            <button type="button" class="ms-pill-btn${radarMode === 'all' ? ' active' : ''}" data-master="radarMode" data-id="all">全部共跟<b>${d.collisions.length}</b></button>
+            <button type="button" class="ms-pill-btn is-danger${radarMode === 'mutual' ? ' active' : ''}" data-master="radarMode" data-id="mutual">双向真撞<b>${radarMutualCnt}</b></button>
+            <button type="button" class="ms-pill-btn${radarMode === 'outreach' ? ' active' : ''}" data-master="radarMode" data-id="outreach">单向触达<b>${radarOutreachCnt}</b></button>
+          </div><div class="ms-radar-grid">${radarList.slice(0, radarLimit).map(col => `<div class="ms-radar-item${col.collisionType === 'mutual' ? ' is-mutual' : ''}">
+            <div class="ms-radar-phone">
+              <span class="ms-radar-phone-main">${col.tier && window.WA_RANK_BADGE ? window.WA_RANK_BADGE(col.tier, 'xs') : ''}<strong>${esc(col.phone)}</strong></span>
+              <span class="ms-col-badge${col.collisionType === 'mutual' ? ' is-mutual' : ' is-outreach'}">${col.collisionType === 'mutual' ? `双向 ${col.siteCount} 人` : `共跟 ${col.siteCount} 人`}</span>
+            </div>
             <div class="ms-radar-entries">${col.entries.map(en => `<button type="button" class="ms-radar-entry" data-master="openCust" data-id="${esc(en.siteId)}" data-cid="${esc(en.customerId)}">
-              <span><strong>${esc(en.agentName)}</strong> · ${esc(en.name)} (${esc(en.tier || 'D')})</span>
-              <small>${en.customerStatus ? esc(STATUS_MAP[en.customerStatus] || '') + ' · ' : ''}${en.lastAt ? esc(lastLabel({ lastAt: en.lastAt })) : '无互动'}</small>
+              <span><strong>${esc(en.agentName)}</strong>${en.accountCount > 1 ? ` <em class="ms-acct-fold">×${en.accountCount}号</em>` : ''} · ${esc(en.name)} <em class="ms-reply-tag${en.replied ? ' is-in' : ''}">${en.replied ? '双向' : '未回'}</em></span>
+              <small>${en.lastAt ? esc(lastLabel({ lastAt: en.lastAt })) : '无互动'}</small>
             </button>`).join('')}</div>
-            <div class="ms-radar-owner" data-crm2-radar-owner="${esc(col.phone)}" data-crm2-radar-name="${esc(col.entries[0]?.name || '')}"></div>
-          </div>`).join('')}</div>${!d.radarShowAll && d.collisions.length > 12 ? `<p class="fid-master-quiet" style="margin:8px 0 0">当前展示最近活跃的 12 组撞单，点击右上角「展开全部 ${d.collisions.length} 组」可逐一分配正式归属。</p>` : ''}` : ''}
+            <div class="ms-radar-owner" data-crm2-radar-owner="${esc(col.phone)}" data-crm2-radar-cid="${esc(col.crmCustomerId || '')}" data-crm2-radar-name="${esc(col.entries[0]?.name || '')}"></div>
+          </div>`).join('')}</div>${!d.radarShowAll && radarList.length > 12 ? `<p class="fid-master-quiet" style="margin:8px 0 0">当前展示最近活跃的 12 位客户（双向真撞置顶），点击右上角「展开全部 ${radarList.length} 位」查看完整列表。</p>` : ''}` : ''}
         </section>`
-      : (d.loaded ? `<section class="ms-radar-clean">${icon('ShieldCheck')}<span>撞单雷达正常：当前未检测到同一手机号被多名员工重复跟进。</span></section>` : '');
+      : (d.loaded ? `<section class="ms-radar-clean">${icon('ShieldCheck')}<span>共跟监控正常：当前未检测到同一手机号被多名客服同时跟进。</span></section>` : '');
 
     const filterDefs = [
-      ['all', '全部客户', d.totalCustomers, ''],
-      ['collision', '跨员工撞单', cntCollision, cntCollision ? 'is-danger' : ''],
+      ['all', '全部唯一客户', d.totalCustomers, ''],
+      ['mutual', '双向真撞', cntMutual, cntMutual ? 'is-danger' : ''],
+      ['collision', '多人共跟', cntCollision, cntCollision ? 'is-warn' : ''],
       ['wait4h', '待回 >4h', cntWait4h, cntWait4h ? 'is-danger' : ''],
       ['wait30m', '待回 >30m', cntWait30, cntWait30 ? 'is-warn' : ''],
       ['overdue', '逾期待办', cntOverdue, cntOverdue ? 'is-warn' : ''],
@@ -1645,12 +1677,16 @@
     const chatSub = clean
       ? (isGroup ? ['WhatsApp Group', number?.number].filter(Boolean).join(' · ') : [c.phone && c.phone !== chatTitle ? c.phone : '', number?.number].filter(Boolean).join(' · '))
       : (isGroup ? ['WhatsApp 群聊', number?.name, c.language === 'none' ? '原文发送' : (c.language || '英语（默认）')] : [c.phone, number?.name, c.language === 'none' ? '原文发送' : (c.language || '英语（默认）'), c.source || '未知来源']).filter(Boolean).join(' · ');
+    const msPeers = !clean && !isGroup && !c._crmExcluded && Array.isArray(c._crmCoAgents) ? c._crmCoAgents.filter(p => p && (p.name || p.siteId)) : [];
+    const msCoPill = msPeers.length
+      ? ` <span class="wa-coagent-pill" data-crm2-tip-host data-crm2-tip="其他共跟客服：${esc(msPeers.map(p => p.name || p.siteId).join('、'))}" data-crm2-tip-sub="团队共享客户 · 同事也有 WA 或独立站触点">${icon('UsersRound')}<span>共跟：${esc(msPeers.slice(0, 3).map(p => p.name || p.siteId).join(' · '))}${msPeers.length > 3 ? ` +${msPeers.length - 3}` : ''}</span></span>`
+      : '';
     return `<div class="fid-master-chat-head">
         <button type="button" class="fid-btn fid-master-back" data-master="people" aria-label="返回客户列表">${icon('ArrowLeft')}</button>
         ${masterAvatarHtml(isGroup)}
         <div class="ms-chat-who">
           <h2>${esc(chatTitle)}${isGroup ? ` <span class="wa-group-badge">${clean ? 'Group' : '群聊'}</span>` : ''}${!clean && !isGroup && c.tier ? ` <span class="fid-master-tier is-pwa-wrap" title="客户等级：${esc(c.tier)} 级">${window.WA_RANK_BADGE ? window.WA_RANK_BADGE(c.tier, 'sm') : `${esc(c.tier)} 级`}</span>` : ''}${!clean && !isGroup && c.migratedFrom ? ' <span class="ms-migrated-chip">已换号</span>' : ''}</h2>
-          <p>${esc(chatSub)}</p>
+          <p class="ms-chat-sub"><span class="wa-sub-meta">${esc(chatSub)}</span>${msCoPill}</p>
         </div>
         <div class="ms-chat-head-ops">
           <input type="search" id="master-msg-search" class="fid-input ms-msg-search" value="${esc(open.msgQuery || '')}" placeholder="${clean ? 'Search messages…' : '搜索本会话消息…'}">
@@ -1806,7 +1842,7 @@
     const pageMeta = {
       overview: ['今日作战总览', '全团销售业绩大盘、客户等级转化漏斗、客服业绩榜单与订单贡献明细。'],
       inspect: ['子站巡检', '实时汇总全团号码健康度、客户增长、SLA 超时未回、逾期待办与网页发送占比。'],
-      directory: ['全团客户检索与撞单雷达', '一框跨全员检索客户、手机号、订单号与标签，识别撞单并支持指定正式归属客服。'],
+      directory: ['全团唯一客户与共跟监控', '一客一行全局去重检索客户、手机号、订单号与标签，直观查看多位客服共跟情况并支持只读巡检。'],
       shared: ['团队公共资产', '维护全站通用价格表、AI 人设与统一标准标签组，所有员工子站实时只读同步。'],
       materials: ['素材管理', '统一管理公共素材区与各员工文件夹；所有成员均可全局查看、预览并在聊天中一键发送。'],
       admin: ['账号与权限管理', '管理员工独立工作区生命周期、主管、运维与管理员账号权限。'],
@@ -1941,6 +1977,7 @@
     toggleIdle: () => { state.idleExpanded = !state.idleExpanded; render(); },
     toggleRadar: () => { state.directory.radarExpanded = !state.directory.radarExpanded; render(); },
     toggleRadarAll: () => { state.directory.radarShowAll = !state.directory.radarShowAll; render(); },
+    radarMode: id => { state.directory.radarMode = id || 'all'; state.directory.radarShowAll = false; render(); },
     dirJump: id => {
       state.open = null;
       state.tab = 'directory';

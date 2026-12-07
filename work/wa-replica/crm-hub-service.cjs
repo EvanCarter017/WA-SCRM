@@ -4,6 +4,8 @@ const crypto = require('node:crypto');
 const { withTransaction } = require('./crm-hub-db.cjs');
 const {
   normalizeMediaBuyer,
+  loadExcludedPhoneSet,
+  isExcludedPhone,
   normalizeDomain,
   normalizeEmail,
   normalizePhone,
@@ -20,11 +22,13 @@ const REVISIT_DEDUP_MS = 5 * 60 * 1000;
 const REFRESH_COOLDOWN_MS = 30 * 1000;
 const REPURCHASE_TAG = '已签收·待复购关怀';
 const TIER_RANK = Object.freeze({ D: 0, C: 1, B: 2, A: 3, S: 4 });
+const STATUS_RANK = Object.freeze({ '': 0, organic: 1, abandoned: 2, converted: 3 });
 const VALID_EXPLICIT_TIERS = new Set(['S', 'A', 'B', 'C', 'D']);
 const DWELL_THRESHOLD_SEC = 60;
 const TIER_BACKFILL_KEY = 'tier_default_d_backfill_v1';
 const ZERO_PAID_FIX_KEY = 'tier_zero_paid_fix_v1';
 const MERGE_LAOMAO_KEY = 'merge_laomao_to_guanghui_v1';
+const TEAM_ASSET_KEY = 'team_asset_v1';
 const VALID_MANUAL_CURRENCIES = new Set(['USD', 'EUR', 'GBP', 'CAD', 'AUD']);
 const VALID_MANUAL_FULFILL = new Set(['delivered', 'in_transit', 'label_created', 'unfulfilled']);
 
@@ -44,6 +48,7 @@ function isRealPaidOrderRow(o) {
 }
 
 function createCrmHubService(db, opts = {}) {
+  const dataDir = String(opts.dataDir || '').trim();
   const abandonedCooldownMs = opts.abandonedCooldownMs ?? 25 * 60 * 1000;
   const omsBaseUrl = String(opts.omsBaseUrl ?? process.env.WA_SCRM_OMS_URL ?? '').replace(/\/+$/, '');
   const omsSecret = String(opts.omsSecret ?? process.env.WA_SCRM_OMS_SECRET ?? process.env.OMS_SCRM_SHARED_SECRET ?? 'dev-scrm-secret');
@@ -51,8 +56,22 @@ function createCrmHubService(db, opts = {}) {
   const onBroadcast = typeof opts.onBroadcast === 'function' ? opts.onBroadcast : () => {};
   const onNotify = typeof opts.onNotify === 'function' ? opts.onNotify : () => {};
   const canonicalizeAgent = typeof opts.canonicalizeAgent === 'function'
-    ? (k) => String(opts.canonicalizeAgent(k) || k || '').trim().toLowerCase()
-    : (k) => String(k || '').trim().toLowerCase();
+    ? (k) => String(opts.canonicalizeAgent(normalizeMediaBuyer(k)) || normalizeMediaBuyer(k) || '').trim().toLowerCase()
+    : (k) => String(normalizeMediaBuyer(k) || '').trim().toLowerCase();
+  const resolveAgentDisplayName = (rawKey) => {
+    const k = canonicalizeAgent(rawKey);
+    if (!k) return '';
+    if (typeof opts.resolveAgentName === 'function') {
+      const hit = String(opts.resolveAgentName(k) || '').trim();
+      if (hit) return hit;
+    }
+    const st = db.prepare(`SELECT media_buyer_label FROM crm_stores WHERE lower(assigned_site) = ? OR lower(media_buyer) = ? LIMIT 1`).get(k, k);
+    if (st?.media_buyer_label) return String(st.media_buyer_label);
+    return k;
+  };
+  const getExcludedPhones = (fresh = false) => loadExcludedPhoneSet(dataDir, fresh ? { db, fresh: true } : { db });
+  const isSupRole = (u) => Boolean(u && (u.role === 'admin' || u.role === 'supervisor'));
+  const agentKeyOf = (u) => canonicalizeAgent(u?.site || u?.username || '');
   const refreshTimestamps = new Map(); // customerId -> lastMs
 
   function normalizeTier(raw, fallback = 'D') {
@@ -65,9 +84,9 @@ function createCrmHubService(db, opts = {}) {
   }
 
   function getClusterTier(root, members) {
-    const rt = String(root?.tier || '').trim().toUpperCase();
-    if (VALID_EXPLICIT_TIERS.has(rt)) return rt;
     let best = '';
+    const rt = String(root?.tier || '').trim().toUpperCase();
+    if (VALID_EXPLICIT_TIERS.has(rt)) best = rt;
     for (const m of members || []) {
       const mt = String(m?.tier || '').trim().toUpperCase();
       if (VALID_EXPLICIT_TIERS.has(mt) && (!best || TIER_RANK[mt] > TIER_RANK[best])) {
@@ -75,6 +94,19 @@ function createCrmHubService(db, opts = {}) {
       }
     }
     return best || 'D';
+  }
+
+  function getClusterStatus(root, members) {
+    let best = '';
+    const consider = (raw) => {
+      const s = String(raw || '').trim().toLowerCase();
+      if (Object.prototype.hasOwnProperty.call(STATUS_RANK, s) && STATUS_RANK[s] > STATUS_RANK[best]) {
+        best = s;
+      }
+    };
+    consider(root?.customer_status);
+    for (const m of members || []) consider(m?.customer_status);
+    return best;
   }
 
   function recordTierEvent({ customerId, fromTier = '', toTier, source = 'manual', reason = '', actor = 'system', occurredAt = new Date().toISOString() }) {
@@ -95,41 +127,29 @@ function createCrmHubService(db, opts = {}) {
     return { id, fromTier: fromClean, toTier: toClean, isUpgrade: Boolean(isUpgrade) };
   }
 
-  function resolveNotificationTarget(rootId) {
-    const { memberIds } = resolveCluster(rootId);
-    if (memberIds.length === 0) return { targetOwner: '', isBroadcast: 1 };
-    const root = db.prepare(`SELECT assigned_owner FROM crm_customers WHERE id = ?`).get(rootId);
-    const explicitOwner = String(root?.assigned_owner || '').trim().toLowerCase();
-    if (explicitOwner) return { targetOwner: explicitOwner, isBroadcast: 0 };
-
-    const ph = memberIds.map(() => '?').join(', ');
-    const candidates = new Set();
-
-    const storeRows = db.prepare(`SELECT DISTINCT store_id FROM crm_store_touchpoints WHERE customer_id IN (${ph})`).all(...memberIds);
-    for (const sr of storeRows) {
-      const bound = db.prepare(`SELECT username FROM crm_user_store_bindings WHERE store_id = ?`).all(sr.store_id);
+  /**
+   * Direct store-routed notification targets (zero global broadcast!).
+   * - If store has explicit user bindings (`crm_user_store_bindings`), route to those bound agents.
+   * - Otherwise route to `crm_stores.assigned_site || media_buyer`.
+   * - If store is unbound/unknown, return `[]` (visible to supervisors/admins ONLY).
+   */
+  function resolveStoreNotificationTargets(storeId = '', storeDomain = '') {
+    const targets = new Set();
+    const st = resolveStore(storeId, storeDomain);
+    const sid = st.storeId && st.storeId !== 'unknown' ? st.storeId : String(storeId || '').trim();
+    if (sid) {
+      const bound = db.prepare(`SELECT username FROM crm_user_store_bindings WHERE store_id = ?`).all(sid);
       if (bound.length > 0) {
         for (const b of bound) {
           const u = canonicalizeAgent(b.username);
-          if (u) candidates.add(u);
+          if (u) targets.add(u);
         }
-      } else {
-        const st = db.prepare(`SELECT assigned_site, media_buyer FROM crm_stores WHERE store_id = ?`).get(sr.store_id);
-        const owner = canonicalizeAgent(st?.assigned_site || st?.media_buyer);
-        if (owner) candidates.add(owner);
+        return [...targets];
       }
+      const owner = canonicalizeAgent(st.assignedSite || st.mediaBuyer);
+      if (owner) targets.add(owner);
     }
-
-    const waRows = db.prepare(`SELECT DISTINCT site_id FROM crm_wa_touchpoints WHERE customer_id IN (${ph})`).all(...memberIds);
-    for (const wr of waRows) {
-      const sid = canonicalizeAgent(wr.site_id);
-      if (sid) candidates.add(sid);
-    }
-
-    if (candidates.size === 1) {
-      return { targetOwner: [...candidates][0], isBroadcast: 0 };
-    }
-    return { targetOwner: '', isBroadcast: 1 };
+    return [...targets];
   }
 
   function formatNotificationRow(r) {
@@ -144,7 +164,7 @@ function createCrmHubService(db, opts = {}) {
       customerEmail: r.primary_email || payload.customerEmail || null,
       storeId: r.store_id || '',
       targetOwner: r.target_owner || '',
-      isBroadcast: Boolean(r.is_broadcast) || !r.target_owner,
+      isBroadcast: false,
       status: r.status,
       title: r.title,
       detail: r.detail,
@@ -157,91 +177,224 @@ function createCrmHubService(db, opts = {}) {
     };
   }
 
-  function maybeProposeTierUpgrade({
+  /**
+   * Event-stream reactive state engine + direct store-routed notifications (zero approval friction, zero broadcast!).
+   * - Monotonically promotes shared team `tier` (`D < C < B < A < S`) and `customer_status` (`'' < organic < abandoned < converted`).
+   * - Emits directed notification to the agent(s) bound to the triggering store (or supervisor-only if unbound).
+   * - When `forceNotify` is true (e.g. an already-S veteran places a new paid order or abandoned checkout), notifies the store's agent even without tier change.
+   */
+  function applyReactiveEventAndNotify({
     customerId,
-    proposedTier,
+    proposedTier = '',
+    proposedStatus = '',
     reason = '',
     storeId = '',
     storeDomain = '',
     refKey = '',
+    eventKind = 'activity',
+    forceNotify = false,
     occurredAt = new Date().toISOString(),
   }) {
     const nextT = String(proposedTier || '').trim().toUpperCase();
-    if (!VALID_EXPLICIT_TIERS.has(nextT) || nextT === 'D') return null;
+    const hasNextT = VALID_EXPLICIT_TIERS.has(nextT);
+    const nextSt = String(proposedStatus || '').trim().toLowerCase();
+    const hasNextSt = Boolean(nextSt) && Object.prototype.hasOwnProperty.call(STATUS_RANK, nextSt);
     const { rootId, memberIds } = resolveCluster(customerId);
     if (!rootId || memberIds.length === 0) return null;
     const ph = memberIds.map(() => '?').join(', ');
-    const members = db.prepare(`SELECT id, name, primary_phone, primary_email, tier, assigned_owner FROM crm_customers WHERE id IN (${ph})`).all(...memberIds);
+    const members = db.prepare(`SELECT id, name, primary_phone, primary_email, tier, customer_status FROM crm_customers WHERE id IN (${ph})`).all(...memberIds);
     const root = members.find((m) => m.id === rootId) || members[0];
     if (!root) return null;
 
     const currentTier = getClusterTier(root, members);
-    if (TIER_RANK[nextT] <= TIER_RANK[currentTier]) return null;
+    const currentStatus = getClusterStatus(root, members);
+    const shouldUpgradeTier = hasNextT && TIER_RANK[nextT] > TIER_RANK[currentTier];
+    const shouldUpgradeStatus = hasNextSt && STATUS_RANK[nextSt] > STATUS_RANK[currentStatus];
+    if (!shouldUpgradeTier && !shouldUpgradeStatus && !forceNotify) return null;
 
-    const cleanRef = String(refKey || '').trim();
-    if (cleanRef) {
-      const priorRef = db.prepare(`
-        SELECT status, payload_json FROM crm_notifications
-        WHERE customer_id = ? AND kind = 'tier_upgrade_suggestion' AND ref_key = ?
-          AND status IN ('approved', 'dismissed')
-        ORDER BY updated_at DESC LIMIT 1
-      `).get(rootId, cleanRef);
-      if (priorRef) {
-        const prevProposed = String(safeJsonParse(priorRef.payload_json, {}).proposedTier || '').toUpperCase();
-        if (VALID_EXPLICIT_TIERS.has(prevProposed) && TIER_RANK[prevProposed] >= TIER_RANK[nextT]) {
-          return null;
-        }
+    const nowIso = new Date().toISOString();
+    const targets = resolveStoreNotificationTargets(storeId, storeDomain);
+    const eventActor = targets[0] || 'system';
+    const finalTier = shouldUpgradeTier ? nextT : currentTier;
+    const finalStatus = shouldUpgradeStatus ? nextSt : currentStatus;
+
+    if (shouldUpgradeTier || shouldUpgradeStatus) {
+      db.prepare(`
+        UPDATE crm_customers
+        SET tier = ?, customer_status = ?, updated_at = ?
+        WHERE id IN (${ph})
+      `).run(finalTier, finalStatus, nowIso, ...memberIds);
+
+      if (shouldUpgradeTier) {
+        recordTierEvent({
+          customerId: rootId,
+          fromTier: currentTier,
+          toTier: finalTier,
+          source: 'event_stream',
+          reason: `${reason}${storeDomain ? ` (${storeDomain})` : ''}`,
+          actor: eventActor,
+          occurredAt,
+        });
+        addTimeline({
+          customerId: rootId,
+          storeId: storeId || '',
+          category: 'tier',
+          title: `事件流自动升级：${currentTier} → ${finalTier} 级`,
+          detail: `${reason}${storeDomain ? ` (${storeDomain})` : ''}`,
+          actor: eventActor,
+          meta: { fromTier: currentTier, toTier: finalTier, storeId, storeDomain, refKey },
+          occurredAt,
+        });
       }
     }
 
-    const nowIso = new Date().toISOString();
-    const { targetOwner, isBroadcast } = resolveNotificationTarget(rootId);
+    if (!shouldUpgradeTier && !forceNotify) {
+      return {
+        action: 'status_updated',
+        upgraded: false,
+        statusUpgraded: shouldUpgradeStatus,
+        fromTier: currentTier,
+        toTier: finalTier,
+        notifications: [],
+        target: null,
+        notification: null,
+      };
+    }
+
+    const cleanRef = String(refKey || '').trim();
+    const recipients = targets.length > 0 ? targets : [''];
     const custName = root.name || root.primary_phone || root.primary_email || rootId;
-    const title = `建议升级：${currentTier} → ${nextT}`;
+    const kind = shouldUpgradeTier ? 'tier_auto_upgraded' : 'customer_activity';
+    const title = shouldUpgradeTier
+      ? `已自动升级：${currentTier} → ${finalTier}`
+      : (eventKind === 'paid' ? `老客新成交（${finalTier} 级）` : eventKind === 'abandoned' ? `老客新弃单（${finalTier} 级）` : `客户新动态（${finalTier} 级）`);
     const detail = `${custName} · ${reason}${storeDomain ? ` (${storeDomain})` : ''}`;
     const payload = {
       customerName: custName,
       customerPhone: root.primary_phone || null,
       customerEmail: root.primary_email || null,
       currentTier,
-      proposedTier: nextT,
+      fromTier: currentTier,
+      toTier: finalTier,
+      proposedTier: finalTier,
+      autoUpgraded: shouldUpgradeTier,
+      eventKind,
       reason,
       storeId,
       storeDomain,
       occurredAt,
     };
 
-    const existingPending = db.prepare(`
-      SELECT * FROM crm_notifications
-      WHERE customer_id = ? AND kind = 'tier_upgrade_suggestion' AND status = 'pending'
-      ORDER BY created_at DESC LIMIT 1
-    `).get(rootId);
-
-    if (existingPending) {
-      const prevPayload = safeJsonParse(existingPending.payload_json, {});
-      const prevProposed = String(prevPayload.proposedTier || '').toUpperCase();
-      if (VALID_EXPLICIT_TIERS.has(prevProposed) && TIER_RANK[prevProposed] >= TIER_RANK[nextT]) {
-        return null;
+    const createdList = [];
+    for (const targetOwner of recipients) {
+      if (cleanRef) {
+        const dup = db.prepare(`
+          SELECT id FROM crm_notifications
+          WHERE customer_id = ? AND target_owner = ? AND ref_key = ?
+          LIMIT 1
+        `).get(rootId, targetOwner, cleanRef);
+        if (dup) continue;
       }
+      const id = `ntf_${crypto.randomUUID().replace(/-/g, '')}`;
       db.prepare(`
-        UPDATE crm_notifications
-        SET store_id = ?, target_owner = ?, is_broadcast = ?, title = ?, detail = ?,
-            payload_json = ?, ref_key = ?, updated_at = ?
-        WHERE id = ?
-      `).run(storeId || existingPending.store_id, targetOwner, isBroadcast, title, detail, JSON.stringify(payload), cleanRef || existingPending.ref_key, nowIso, existingPending.id);
-      const updated = db.prepare(`SELECT * FROM crm_notifications WHERE id = ?`).get(existingPending.id);
-      return { action: 'upgraded', target: { targetOwner, isBroadcast }, notification: formatNotificationRow(updated) };
+        INSERT INTO crm_notifications(
+          id, kind, customer_id, store_id, target_owner, is_broadcast, status,
+          title, detail, payload_json, ref_key, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, 0, 'pending', ?, ?, ?, ?, ?, ?)
+      `).run(id, kind, rootId, storeId, targetOwner, title, detail, JSON.stringify(payload), cleanRef, nowIso, nowIso);
+      const row = db.prepare(`SELECT * FROM crm_notifications WHERE id = ?`).get(id);
+      const formatted = formatNotificationRow(row);
+      createdList.push({
+        target: { targetOwner, targetOwners: targetOwner ? [targetOwner] : [], customerId: rootId },
+        notification: formatted,
+      });
     }
 
-    const id = `ntf_${crypto.randomUUID().replace(/-/g, '')}`;
-    db.prepare(`
-      INSERT INTO crm_notifications(
-        id, kind, customer_id, store_id, target_owner, is_broadcast, status,
-        title, detail, payload_json, ref_key, created_at, updated_at
-      ) VALUES (?, 'tier_upgrade_suggestion', ?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?, ?)
-    `).run(id, rootId, storeId, targetOwner, isBroadcast, title, detail, JSON.stringify(payload), cleanRef, nowIso, nowIso);
-    const created = db.prepare(`SELECT * FROM crm_notifications WHERE id = ?`).get(id);
-    return { action: 'created', target: { targetOwner, isBroadcast }, notification: formatNotificationRow(created) };
+    return {
+      action: shouldUpgradeTier ? 'auto_upgraded' : 'activity',
+      upgraded: shouldUpgradeTier,
+      statusUpgraded: shouldUpgradeStatus,
+      fromTier: currentTier,
+      toTier: finalTier,
+      notifications: createdList,
+      target: createdList[0]?.target || null,
+      notification: createdList[0]?.notification || null,
+    };
+  }
+
+  function buildCoAgents(touchpoints = [], waTouchpoints = []) {
+    const map = new Map();
+    const ensure = (rawSite) => {
+      const siteId = canonicalizeAgent(rawSite);
+      if (!siteId) return null;
+      if (!map.has(siteId)) {
+        map.set(siteId, {
+          siteId,
+          name: resolveAgentDisplayName(siteId),
+          hasWa: false,
+          hasStore: false,
+          stores: [],
+          lastMessageAt: null,
+          lastSide: '',
+        });
+      }
+      return map.get(siteId);
+    };
+    for (const w of waTouchpoints) {
+      const e = ensure(w.site_id);
+      if (!e) continue;
+      e.hasWa = true;
+      if (w.last_message_at && (!e.lastMessageAt || parseIsoMs(w.last_message_at) > parseIsoMs(e.lastMessageAt))) {
+        e.lastMessageAt = w.last_message_at;
+        e.lastSide = w.last_side || '';
+      }
+    }
+    for (const tp of touchpoints) {
+      const bound = db.prepare(`SELECT username FROM crm_user_store_bindings WHERE store_id = ?`).all(tp.store_id);
+      const owners = bound.length > 0
+        ? bound.map((b) => canonicalizeAgent(b.username)).filter(Boolean)
+        : [canonicalizeAgent(resolveStore(tp.store_id, tp.store_domain).assignedSite || tp.media_buyer)].filter(Boolean);
+      for (const o of owners) {
+        const e = ensure(o);
+        if (!e) continue;
+        e.hasStore = true;
+        if (tp.store_id && !e.stores.includes(tp.store_id)) e.stores.push(tp.store_id);
+      }
+    }
+    return [...map.values()].sort((a, b) => parseIsoMs(b.lastMessageAt) - parseIsoMs(a.lastMessageAt) || a.siteId.localeCompare(b.siteId));
+  }
+
+  function loadAgentProfiles(memberIds = []) {
+    if (!memberIds.length) return [];
+    const ph = memberIds.map(() => '?').join(', ');
+    const rows = db.prepare(`
+      SELECT customer_id, agent_site, alias_name, notes, tags_json, updated_at
+      FROM crm_customer_agent_profiles
+      WHERE customer_id IN (${ph})
+      ORDER BY updated_at DESC
+    `).all(...memberIds);
+    const bySite = new Map();
+    for (const r of rows) {
+      const siteId = canonicalizeAgent(r.agent_site);
+      if (!siteId) continue;
+      const tags = safeJsonParse(r.tags_json, []);
+      const prev = bySite.get(siteId);
+      if (!prev) {
+        bySite.set(siteId, {
+          agentSite: siteId,
+          agentName: resolveAgentDisplayName(siteId),
+          aliasName: String(r.alias_name || ''),
+          notes: String(r.notes || ''),
+          tags: Array.isArray(tags) ? tags : [],
+          updatedAt: r.updated_at || '',
+        });
+      } else {
+        if (!prev.aliasName && r.alias_name) prev.aliasName = String(r.alias_name);
+        if (r.notes && !prev.notes.includes(r.notes)) prev.notes = [prev.notes, String(r.notes)].filter(Boolean).join('\n');
+        if (Array.isArray(tags)) prev.tags = Array.from(new Set([...prev.tags, ...tags]));
+      }
+    }
+    return [...bySite.values()];
   }
 
   function runOneTimeTierBackfill() {
@@ -531,6 +684,102 @@ function createCrmHubService(db, opts = {}) {
     return { skipped: false, counts };
   }
 
+  function runTeamAssetMigration() {
+    const done = db.prepare(`SELECT value FROM crm_sync_state WHERE key = ?`).get(TEAM_ASSET_KEY);
+    if (done) return { skipped: true, info: safeJsonParse(done.value, {}) };
+
+    const nowIso = new Date().toISOString();
+    const excludedSet = getExcludedPhones(true);
+    const summary = {
+      clearedOwners: 0,
+      seededNotes: 0,
+      clearedBroadcasts: 0,
+      purgedExcludedCustomers: 0,
+      purgedExcludedOrders: 0,
+    };
+    let ran = false;
+
+    withTransaction(db, () => {
+      const again = db.prepare(`SELECT value FROM crm_sync_state WHERE key = ?`).get(TEAM_ASSET_KEY);
+      if (again) return;
+      ran = true;
+
+      summary.clearedOwners = db.prepare(`
+        UPDATE crm_customers
+        SET assigned_owner = '', assigned_owner_name = '', assigned_by = '', assigned_at = NULL
+        WHERE assigned_owner != '' OR assigned_owner_name != '' OR assigned_by != '' OR assigned_at IS NOT NULL
+      `).run().changes;
+
+      summary.clearedBroadcasts = db.prepare(`
+        UPDATE crm_notifications SET is_broadcast = 0 WHERE is_broadcast != 0
+      `).run().changes;
+
+      // Seed existing single-origin non-empty notes into per-agent profile table without wiping legacy notes column
+      const noted = db.prepare(`
+        SELECT id, legacy_site, media_buyer, notes, updated_at
+        FROM crm_customers
+        WHERE TRIM(COALESCE(notes, '')) != ''
+      `).all();
+      const seedStmt = db.prepare(`
+        INSERT OR IGNORE INTO crm_customer_agent_profiles(customer_id, agent_site, alias_name, notes, tags_json, updated_at)
+        VALUES (?, ?, '', ?, '[]', ?)
+      `);
+      for (const r of noted) {
+        const siteId = canonicalizeAgent(r.legacy_site || r.media_buyer);
+        if (!siteId) continue;
+        const { rootId } = resolveCluster(r.id);
+        if (!rootId) continue;
+        const info = seedStmt.run(rootId, siteId, String(r.notes).trim(), r.updated_at || nowIso);
+        if (info.changes > 0) summary.seededNotes += 1;
+      }
+
+      // Safely purge whitelisted internal staff & official Meta/platform accounts (ONLY when 0 real paid orders!)
+      if (excludedSet.size > 0) {
+        const roots = db.prepare(`
+          SELECT c.id, c.primary_phone FROM crm_customers c
+          WHERE NOT EXISTS (
+            SELECT 1 FROM crm_identity_links l
+            WHERE l.linked_customer_id = c.id AND l.unlinked_at IS NULL
+          )
+        `).all();
+        for (const r of roots) {
+          const { memberIds } = resolveCluster(r.id);
+          if (!memberIds.length) continue;
+          const ph = memberIds.map(() => '?').join(', ');
+          const mPhones = db.prepare(`SELECT primary_phone FROM crm_customers WHERE id IN (${ph})`).all(...memberIds).map((x) => x.primary_phone);
+          const idPhones = db.prepare(`SELECT normalized_value FROM crm_customer_identities WHERE customer_id IN (${ph}) AND kind = 'phone'`).all(...memberIds).map((x) => x.normalized_value);
+          const matchedExcluded = [...mPhones, ...idPhones].some((p) => isExcludedPhone(p, excludedSet));
+          if (!matchedExcluded) continue;
+          const ordRows = db.prepare(`SELECT record_kind, order_status, order_relation_type, amount FROM scrm_orders_mirror WHERE customer_id IN (${ph})`).all(...memberIds);
+          if (ordRows.some(isRealPaidOrderRow)) continue; // Safety guard: NEVER purge a cluster with real paid orders
+          summary.purgedExcludedOrders += ordRows.length;
+          db.prepare(`DELETE FROM crm_notifications WHERE customer_id IN (${ph})`).run(...memberIds);
+          db.prepare(`DELETE FROM crm_tier_events WHERE customer_id IN (${ph})`).run(...memberIds);
+          db.prepare(`DELETE FROM crm_customer_agent_profiles WHERE customer_id IN (${ph})`).run(...memberIds);
+          db.prepare(`DELETE FROM crm_customer_collaborators WHERE customer_id IN (${ph})`).run(...memberIds);
+          db.prepare(`DELETE FROM crm_revisit_throttle WHERE customer_id IN (${ph})`).run(...memberIds);
+          db.prepare(`DELETE FROM crm_identity_links WHERE primary_customer_id IN (${ph}) OR linked_customer_id IN (${ph})`).run(...memberIds, ...memberIds);
+          db.prepare(`DELETE FROM crm_todos WHERE customer_id IN (${ph})`).run(...memberIds);
+          db.prepare(`DELETE FROM crm_timeline_events WHERE customer_id IN (${ph})`).run(...memberIds);
+          db.prepare(`DELETE FROM crm_customer_fingerprints WHERE customer_id IN (${ph})`).run(...memberIds);
+          db.prepare(`DELETE FROM crm_store_touchpoints WHERE customer_id IN (${ph})`).run(...memberIds);
+          db.prepare(`DELETE FROM crm_wa_touchpoints WHERE customer_id IN (${ph})`).run(...memberIds);
+          db.prepare(`DELETE FROM crm_customer_identities WHERE customer_id IN (${ph})`).run(...memberIds);
+          db.prepare(`DELETE FROM legacy_manual_orders WHERE customer_id IN (${ph})`).run(...memberIds);
+          db.prepare(`DELETE FROM scrm_orders_mirror WHERE customer_id IN (${ph})`).run(...memberIds);
+          summary.purgedExcludedCustomers += db.prepare(`DELETE FROM crm_customers WHERE id IN (${ph})`).run(...memberIds).changes;
+        }
+      }
+
+      db.prepare(`
+        INSERT INTO crm_sync_state(key, value, updated_at) VALUES (?, ?, ?)
+        ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at
+      `).run(TEAM_ASSET_KEY, JSON.stringify({ ranAt: nowIso, summary }), nowIso);
+    });
+    if (!ran) return { skipped: true, info: {} };
+    return { skipped: false, summary };
+  }
+
   function resolveStore(rawStoreId, rawStoreDomain) {
     const dom = normalizeDomain(rawStoreDomain);
     const sid = String(rawStoreId || '').trim();
@@ -644,17 +893,9 @@ function createCrmHubService(db, opts = {}) {
   function canUserAccessCustomer(user, customerId) {
     if (!user || user.role === 'tech') return false;
     if (user.role === 'admin' || user.role === 'supervisor') return true;
-    const { rootId, memberIds } = resolveCluster(customerId);
+    const { memberIds } = resolveCluster(customerId);
     if (memberIds.length === 0) return false;
     const ph = memberIds.map(() => '?').join(', ');
-
-    const assignedRow = db.prepare(`SELECT assigned_owner FROM crm_customers WHERE id = ?`).get(rootId);
-    const assignedOwner = String(assignedRow?.assigned_owner || '').trim().toLowerCase();
-    if (assignedOwner) {
-      const uname = String(user.username || '').trim().toLowerCase();
-      const usite = String(user.site || '').trim().toLowerCase();
-      if (assignedOwner === uname || (usite && assignedOwner === usite)) return true;
-    }
 
     const boundStores = getUserBoundStoreIds(user);
     if (boundStores && boundStores.length > 0) {
@@ -1059,6 +1300,11 @@ function createCrmHubService(db, opts = {}) {
       });
     }
 
+    // Internal staff numbers & official platform/OTP accounts are excluded from CRM customer ingestion
+    if (normPhone && isExcludedPhone(normPhone, getExcludedPhones())) {
+      return { ok: true, duplicate: false, ignoredExcluded: true, eventId };
+    }
+
     const incomingUpdatedAt = toIsoUtc(snap.updatedAt || envelope.occurredAt, nowIso);
     const nowMs = parseIsoMs(nowIso) || Date.now();
 
@@ -1197,39 +1443,45 @@ function createCrmHubService(db, opts = {}) {
         }
       }
 
-      // Propose human-approved tier upgrade suggestion (never silently auto-upgrade)
+      // Event-stream reactive tier/status auto-upgrade + direct store-routed notification
       let upgradeProposal = null;
       const isHistSf = Boolean(envelope?.isHistoricalBackfill || snap?.isHistoricalBackfill);
       if (!isHistSf) {
         const dwellSeconds = Number(snap.dwellSeconds ?? snap.browseDurationSec ?? 0);
         if (cart.length > 0) {
-          upgradeProposal = maybeProposeTierUpgrade({
+          upgradeProposal = applyReactiveEventAndNotify({
             customerId: cid,
             proposedTier: 'B',
+            proposedStatus: 'organic',
             reason: `独立站加购 ${cart.length} 件商品`,
             storeId: store.storeId,
             storeDomain: store.storeDomain,
             refKey: `sf:${store.storeDomain}:B`,
+            eventKind: 'cart',
             occurredAt: incomingUpdatedAt,
           });
         } else if (Number.isFinite(dwellSeconds) && dwellSeconds >= DWELL_THRESHOLD_SEC) {
-          upgradeProposal = maybeProposeTierUpgrade({
+          upgradeProposal = applyReactiveEventAndNotify({
             customerId: cid,
             proposedTier: 'C',
+            proposedStatus: 'organic',
             reason: `站内浏览 ${Math.round(dwellSeconds)} 秒（达标）`,
             storeId: store.storeId,
             storeDomain: store.storeDomain,
             refKey: `sf:${store.storeDomain}:C`,
+            eventKind: 'browse',
             occurredAt: incomingUpdatedAt,
           });
         } else if (viewed.length > 0 || followed.length > 0) {
-          upgradeProposal = maybeProposeTierUpgrade({
+          upgradeProposal = applyReactiveEventAndNotify({
             customerId: cid,
             proposedTier: 'C',
+            proposedStatus: 'organic',
             reason: viewed.length > 0 ? `站内浏览 ${viewed.length} 款商品` : `关注 ${followed.length} 款商品`,
             storeId: store.storeId,
             storeDomain: store.storeDomain,
             refKey: `sf:${store.storeDomain}:C`,
+            eventKind: 'browse',
             occurredAt: incomingUpdatedAt,
           });
         }
@@ -1241,12 +1493,15 @@ function createCrmHubService(db, opts = {}) {
     if (!result.duplicate && !result.ignoredOutdated && !result.throttledNotify) {
       const rootCid = resolveCluster(result.customerId).rootId || result.customerId;
       onBroadcast(rootCid, { type: 'fingerprint:updated', customerId: rootCid });
+      if (result.upgradeProposal?.upgraded || result.upgradeProposal?.statusUpgraded) {
+        onBroadcast(rootCid, { type: 'customer:updated', customerId: rootCid, reason: 'event_stream_upgrade', tier: result.upgradeProposal.toTier });
+      }
     }
-    if (result.upgradeProposal?.notification) {
-      onNotify(result.upgradeProposal.target, {
+    for (const item of result.upgradeProposal?.notifications || []) {
+      onNotify(item.target, {
         type: 'notification:created',
         action: result.upgradeProposal.action,
-        notification: result.upgradeProposal.notification,
+        notification: item.notification,
       });
     }
     return result;
@@ -1279,6 +1534,11 @@ function createCrmHubService(db, opts = {}) {
 
     const store = resolveStore(order.storeId || envelope?.storeId, order.storeDomain || envelope?.storeDomain);
     const custIdInfo = order.customerIdentity || {};
+    const incomingPhone = normalizePhone(custIdInfo.phone || order.shippingAddress?.phone);
+    // Skip non-paid internal staff / official Meta checkout tests so they never pollute CRM abandoned counts
+    if (incomingPhone && !isRealPaidOrderRow(order) && isExcludedPhone(incomingPhone, getExcludedPhones())) {
+      return { ok: true, duplicate: false, ignoredExcluded: true, omsOrderId: order.id };
+    }
     const isHistoricalBackfill = Boolean(envelope?.isHistoricalBackfill || order.isHistoricalBackfill);
     const incomingUpdatedAt = toIsoUtc(order.updatedAt || envelope?.occurredAt, nowIso);
     const nowMs = parseIsoMs(nowIso) || Date.now();
@@ -1643,23 +1903,29 @@ function createCrmHubService(db, opts = {}) {
           Number.isFinite(ordAmtNum) &&
           ordAmtNum > 0
         ) {
-          upgradeProposal = maybeProposeTierUpgrade({
+          upgradeProposal = applyReactiveEventAndNotify({
             customerId: cid,
             proposedTier: 'S',
+            proposedStatus: 'converted',
             reason: `新成交订单 ${ordNum} ($${order.amount || '0.00'})`,
             storeId: store.storeId,
             storeDomain: store.storeDomain,
             refKey: `oms:${order.id}:S`,
+            eventKind: 'paid',
+            forceNotify: true,
             occurredAt: order.paidAt || order.placedAt || incomingUpdatedAt,
           });
         } else if (recordKind === 'abandoned' && isNewAbandoned && !order.convertedOrderId) {
-          upgradeProposal = maybeProposeTierUpgrade({
+          upgradeProposal = applyReactiveEventAndNotify({
             customerId: cid,
             proposedTier: 'A',
+            proposedStatus: 'abandoned',
             reason: `新弃单 ${ordNum} ($${order.amount || '0.00'})`,
             storeId: store.storeId,
             storeDomain: store.storeDomain,
             refKey: `oms:${order.id}:A`,
+            eventKind: 'abandoned',
+            forceNotify: true,
             occurredAt: order.placedAt || incomingUpdatedAt,
           });
         }
@@ -1684,6 +1950,14 @@ function createCrmHubService(db, opts = {}) {
         omsOrderId: outcome.omsOrderId,
         changeSeq: outcome.changeSeq,
       });
+      if (outcome.upgradeProposal?.upgraded || outcome.upgradeProposal?.statusUpgraded) {
+        onBroadcast(rootCid, {
+          type: 'customer:updated',
+          customerId: rootCid,
+          reason: 'event_stream_upgrade',
+          tier: outcome.upgradeProposal.toTier,
+        });
+      }
       if (outcome.todosChanged && outcome.todosChanged.length > 0) {
         onBroadcast(rootCid, {
           type: 'todo:changed',
@@ -1691,11 +1965,11 @@ function createCrmHubService(db, opts = {}) {
           changes: outcome.todosChanged,
         });
       }
-      if (outcome.upgradeProposal?.notification) {
-        onNotify(outcome.upgradeProposal.target, {
+      for (const item of outcome.upgradeProposal?.notifications || []) {
+        onNotify(item.target, {
           type: 'notification:created',
           action: outcome.upgradeProposal.action,
-          notification: outcome.upgradeProposal.notification,
+          notification: item.notification,
         });
       }
     }
@@ -1935,7 +2209,14 @@ function createCrmHubService(db, opts = {}) {
 
     const phones = Array.from(new Set(members.map((m) => m.primary_phone).filter(Boolean)));
     const emails = Array.from(new Set(members.map((m) => m.primary_email).filter(Boolean)));
-    const allTags = Array.from(new Set(members.flatMap((m) => safeJsonParse(m.tags_json, []))));
+    const systemTags = Array.from(new Set(members.flatMap((m) => safeJsonParse(m.tags_json, []))));
+    const agentProfiles = loadAgentProfiles(memberIds);
+    const myAgentKey = user?.role === 'agent' ? agentKeyOf(user) : '';
+    const myProfile = myAgentKey
+      ? (agentProfiles.find((p) => p.agentSite === myAgentKey) || { agentSite: myAgentKey, agentName: user.name || myAgentKey, aliasName: '', notes: '', tags: [], updatedAt: '' })
+      : null;
+    const allTags = Array.from(new Set([...systemTags, ...agentProfiles.flatMap((p) => p.tags || [])]));
+    const coAgents = buildCoAgents(touchpoints, waTouchpoints);
     const address = members.map((m) => safeJsonParse(m.address_json, null)).find(Boolean) || null;
     const birthday = members.map((m) => m.birthday).find(Boolean) || null;
     const language = members.map((m) => m.language).find(Boolean) || null;
@@ -2006,9 +2287,12 @@ function createCrmHubService(db, opts = {}) {
       };
     });
 
+    const sharedNotes = members.map((m) => m.notes).filter(Boolean).join('\n');
+    const explicitStatus = getClusterStatus(root, members);
     return {
       id: rootId,
       name: root.name,
+      displayName: (myProfile?.aliasName || '').trim() || root.name,
       firstName: root.first_name,
       lastName: root.last_name,
       primaryPhone: phones[0] || null,
@@ -2019,16 +2303,18 @@ function createCrmHubService(db, opts = {}) {
       language,
       address,
       mediaBuyer: root.media_buyer || (touchpoints[0]?.media_buyer || ''),
-      assignedOwner: root.assigned_owner || '',
-      assignedOwnerName: root.assigned_owner_name || '',
-      assignedBy: root.assigned_by || '',
-      assignedAt: root.assigned_at || null,
+      canEditCoreState: isSupRole(user),
       waStatus: phones.length ? (members.some((m) => m.wa_status === 'registered') ? 'registered' : root.wa_status) : 'unregistered',
       tier: getClusterTier(root, members),
-      customerStatus: members.map((m) => m.customer_status).find(Boolean) || (paidCount > 0 ? 'converted' : activeAbandonedCount > 0 ? 'abandoned' : ''),
-      explicitCustomerStatus: members.map((m) => m.customer_status).find(Boolean) || '',
+      customerStatus: explicitStatus || (paidCount > 0 ? 'converted' : activeAbandonedCount > 0 ? 'abandoned' : ''),
+      explicitCustomerStatus: explicitStatus,
       tags: allTags,
-      notes: members.map((m) => m.notes).filter(Boolean).join('\n'),
+      systemTags,
+      notes: myProfile ? myProfile.notes : (sharedNotes || agentProfiles.map((p) => p.notes ? `[${p.agentName}] ${p.notes}` : '').filter(Boolean).join('\n')),
+      sharedNotes,
+      agentProfiles,
+      myProfile,
+      coAgents,
       collisionBanner: buildCollisionBanner(members, touchpoints),
       stores: (() => {
         const dedup = new Map();
@@ -2151,6 +2437,9 @@ function createCrmHubService(db, opts = {}) {
 
     const allStores = listStores();
     const storeMap = new Map(allStores.map((s) => [s.storeId, s]));
+    const excludedSet = getExcludedPhones();
+    const viewerAgentKey = user.role === 'agent' ? agentKeyOf(user) : '';
+    const viewerCanEditCore = isSupRole(user);
 
     const items = [];
     for (const root of roots) {
@@ -2165,8 +2454,13 @@ function createCrmHubService(db, opts = {}) {
       const orderRows = db.prepare(`SELECT order_number, order_status, order_relation_type, fulfillment_status, record_kind, converted_order_id, amount, refunded_amount, items_json, placed_at FROM scrm_orders_mirror WHERE customer_id IN (${ph}) ORDER BY COALESCE(placed_at, synced_at) DESC`).all(...memberIds);
 
       const phones = Array.from(new Set(members.map((m) => m.primary_phone).filter(Boolean)));
+      const paidOrdersPre = orderRows.filter(isRealPaidOrderRow);
+      if (paidOrdersPre.length === 0 && phones.some((p) => isExcludedPhone(p, excludedSet))) continue;
       const emails = Array.from(new Set(members.map((m) => m.primary_email).filter(Boolean)));
-      const tags = Array.from(new Set(members.flatMap((m) => safeJsonParse(m.tags_json, []))));
+      const agentProfiles = loadAgentProfiles(memberIds);
+      const myProf = viewerAgentKey ? agentProfiles.find((p) => p.agentSite === viewerAgentKey) : null;
+      const tags = Array.from(new Set([...members.flatMap((m) => safeJsonParse(m.tags_json, [])), ...agentProfiles.flatMap((p) => p.tags || [])]));
+      const coAgents = buildCoAgents(touchpoints, waTps);
       const storeIds = Array.from(new Set(touchpoints.map((t) => t.store_id)));
       const stores = storeIds.map((sid) => {
         const meta = storeMap.get(sid);
@@ -2254,14 +2548,16 @@ function createCrmHubService(db, opts = {}) {
       const hasRepurchase = tags.includes(REPURCHASE_TAG);
       const hasCart = cartItems.length > 0;
       const isCrossStore = storeIds.length >= 2;
-      const paidOrders = orderRows.filter(isRealPaidOrderRow);
+      const paidOrders = paidOrdersPre;
       const activeAbandonedCount = orderRows.filter((o) => o.record_kind === 'abandoned' && !o.converted_order_id).length;
       const tier = getClusterTier(root, members);
-      const assignedOwner = root.assigned_owner || '';
-      const assignedOwnerName = root.assigned_owner_name || '';
-      const explicitStatus = members.map((m) => m.customer_status).find(Boolean) || '';
+      const explicitStatus = getClusterStatus(root, members);
       const customerStatus = explicitStatus || (paidOrders.length > 0 ? 'converted' : activeAbandonedCount > 0 ? 'abandoned' : '');
-      const notes = members.map((m) => m.notes).filter(Boolean).join('；');
+      const notes = Array.from(new Set([
+        ...(myProf?.notes ? [myProf.notes] : []),
+        ...agentProfiles.map((p) => p.notes).filter(Boolean),
+        ...members.map((m) => m.notes).filter(Boolean),
+      ])).join('；');
 
       if (filterKind === 'email_only' && !isEmailOnly) continue;
       if (filterKind === 'abandoned_todo' && !hasAbandonedTodo) continue;
@@ -2290,8 +2586,8 @@ function createCrmHubService(db, opts = {}) {
           ...emails,
           ...storeIds,
           ...mediaBuyers,
-          assignedOwner,
-          assignedOwnerName,
+          ...coAgents.map((a) => `${a.siteId} ${a.name}`),
+          ...agentProfiles.map((p) => p.aliasName).filter(Boolean),
           ...tags,
           notes,
           tier,
@@ -2323,7 +2619,8 @@ function createCrmHubService(db, opts = {}) {
 
       items.push({
         id: root.id,
-        name: root.name,
+        name: (myProf?.aliasName || '').trim() || root.name,
+        canonicalName: root.name,
         primaryPhone: phones[0] || null,
         phones,
         primaryEmail: emails[0] || null,
@@ -2335,18 +2632,17 @@ function createCrmHubService(db, opts = {}) {
         language,
         tier,
         customerStatus,
+        canEditCoreState: viewerCanEditCore,
         notes,
         hasWhatsApp,
         waSiteCount: new Set(waTps.map((w) => w.site_id).filter(Boolean)).size,
         waTouchpoints: waTps.map((w) => ({ siteId: w.site_id, legacyCustomerId: w.legacy_customer_id, lastMessageAt: w.last_message_at })),
+        coAgents,
+        coAgentCount: coAgents.length,
         legacySite: primaryWa?.site_id || root.legacy_site || null,
         legacyCustomerId: primaryWa?.legacy_customer_id || root.legacy_customer_id || null,
         mediaBuyers,
         mediaBuyerLabel: mediaBuyers.join(' / '),
-        assignedOwner,
-        assignedOwnerName,
-        assignedBy: root.assigned_by || '',
-        assignedAt: root.assigned_at || null,
         attributionSummary,
         firstVisitedAt,
         lastVisitedAt,
@@ -2584,14 +2880,28 @@ function createCrmHubService(db, opts = {}) {
     const root = db.prepare(`SELECT * FROM crm_customers WHERE id = ?`).get(rootId);
     if (!root) throw Object.assign(new Error('Customer not found'), { status: 404 });
 
-    const membersBefore = db.prepare(`SELECT id, tier FROM crm_customers WHERE id IN (${memberIds.map(() => '?').join(', ')})`).all(...memberIds);
+    const isSup = isSupRole(user);
+    const ph = memberIds.map(() => '?').join(', ');
+    const membersBefore = db.prepare(`SELECT id, tier, customer_status FROM crm_customers WHERE id IN (${ph})`).all(...memberIds);
     const prevTier = getClusterTier(root, membersBefore);
-    const nextName = patch.name !== undefined ? String(patch.name || '').trim().slice(0, 120) || root.name : root.name;
+    const prevStatus = getClusterStatus(root, membersBefore);
     // Normalize empty string from unrefreshed legacy tabs to mandatory default 'D'
     const nextTier = patch.tier !== undefined ? normalizeTier(patch.tier, 'D') : prevTier;
-    const nextStatus = patch.customerStatus !== undefined ? String(patch.customerStatus || '').trim().toLowerCase() : (root.customer_status || '');
+    const nextStatus = patch.customerStatus !== undefined ? String(patch.customerStatus || '').trim().toLowerCase() : prevStatus;
     if (!VALID_STATUSES.has(nextStatus)) throw Object.assign(new Error('无效的客户状态'), { status: 400 });
-    const nextNotes = patch.notes !== undefined ? String(patch.notes || '').slice(0, 4000) : (root.notes || '');
+
+    // Core customer tier & lifecycle status are team shared state driven by the event stream; ONLY supervisor/admin may override!
+    if (!isSup) {
+      const ordRows = db.prepare(`SELECT record_kind, order_status, order_relation_type, amount, converted_order_id FROM scrm_orders_mirror WHERE customer_id IN (${ph})`).all(...memberIds);
+      const effStatus = prevStatus || (ordRows.some(isRealPaidOrderRow) ? 'converted' : ordRows.some((o) => o.record_kind === 'abandoned' && !o.converted_order_id) ? 'abandoned' : '');
+      if (patch.tier !== undefined && nextTier !== prevTier) {
+        throw Object.assign(new Error('客户等级由事件流自动更新，仅主管或管理员可手动调整'), { status: 403 });
+      }
+      if (patch.customerStatus !== undefined && nextStatus !== prevStatus && nextStatus !== effStatus) {
+        throw Object.assign(new Error('客户流转状态由事件流自动更新，仅主管或管理员可手动调整'), { status: 403 });
+      }
+    }
+
     let nextBirthday = root.birthday;
     if (patch.birthday !== undefined) {
       const b = patch.birthday ? String(patch.birthday).trim() : null;
@@ -2607,31 +2917,82 @@ function createCrmHubService(db, opts = {}) {
 
     let autoResolvedNotif = null;
     withTransaction(db, () => {
-      const ph = memberIds.map(() => '?').join(', ');
+      if (!isSup) {
+        // Agent writes go strictly into their own per-agent profile row (shared read-only to colleagues, zero cross-agent overwrite)
+        const myKey = agentKeyOf(user);
+        const existingProf = db.prepare(`
+          SELECT alias_name, notes, tags_json FROM crm_customer_agent_profiles
+          WHERE customer_id = ? AND agent_site = ?
+        `).get(rootId, myKey);
+        const nextAlias = patch.aliasName !== undefined
+          ? String(patch.aliasName || '').trim().slice(0, 120)
+          : patch.name !== undefined
+            ? String(patch.name || '').trim().slice(0, 120)
+            : (existingProf?.alias_name || '');
+        const nextNotes = patch.notes !== undefined
+          ? String(patch.notes || '').slice(0, 4000)
+          : (existingProf?.notes || '');
+        const nextTags = patch.tags !== undefined
+          ? normalizeTagList(patch.tags)
+          : safeJsonParse(existingProf?.tags_json, []);
+        db.prepare(`
+          INSERT INTO crm_customer_agent_profiles(customer_id, agent_site, alias_name, notes, tags_json, updated_at)
+          VALUES (?, ?, ?, ?, ?, ?)
+          ON CONFLICT(customer_id, agent_site) DO UPDATE SET
+            alias_name = excluded.alias_name,
+            notes = excluded.notes,
+            tags_json = excluded.tags_json,
+            updated_at = excluded.updated_at
+        `).run(rootId, myKey, nextAlias, nextNotes, JSON.stringify(nextTags), nowIso);
+
+        // Objective shared facts (birthday / address) merge cleanly onto canonical root
+        if (patch.birthday !== undefined || patch.address !== undefined) {
+          db.prepare(`UPDATE crm_customers SET birthday = ?, address_json = ?, updated_at = ? WHERE id = ?`)
+            .run(nextBirthday, nextAddrJson, nowIso, rootId);
+        } else {
+          db.prepare(`UPDATE crm_customers SET updated_at = ? WHERE id = ?`).run(nowIso, rootId);
+        }
+        addTimeline({
+          customerId: rootId,
+          category: 'profile',
+          title: `${user.name || user.username} 更新了个人跟进信息`,
+          detail: [
+            patch.notes !== undefined ? '已更新备注' : '',
+            patch.tags !== undefined ? `标签 ${nextTags.length} 个` : '',
+            (patch.aliasName !== undefined || patch.name !== undefined) && nextAlias ? `备注名：${nextAlias}` : '',
+          ].filter(Boolean).join(' · ') || '已保存跟进信息',
+          actor: user.username,
+          occurredAt: nowIso,
+        });
+        return;
+      }
+
+      // Supervisor / Admin: authoritative team truth updates (propagates tier & status across whole cluster so manual downgrade sticks!)
+      const nextName = patch.name !== undefined ? String(patch.name || '').trim().slice(0, 120) || root.name : root.name;
+      const nextNotes = patch.notes !== undefined ? String(patch.notes || '').slice(0, 4000) : (root.notes || '');
       if (patch.tags !== undefined) {
         const cleanTags = normalizeTagList(patch.tags);
         db.prepare(`UPDATE crm_customers SET tags_json = '[]' WHERE id IN (${ph})`).run(...memberIds);
         db.prepare(`UPDATE crm_customers SET tags_json = ? WHERE id = ?`).run(JSON.stringify(cleanTags), rootId);
       }
-      db.prepare(`UPDATE crm_customers SET customer_status = '' WHERE id IN (${ph}) AND id != ?`).run(...memberIds, rootId);
+      db.prepare(`UPDATE crm_customers SET tier = ?, customer_status = ? WHERE id IN (${ph})`).run(nextTier, nextStatus, ...memberIds);
       db.prepare(`
         UPDATE crm_customers
-        SET name = ?, tier = ?, customer_status = ?, notes = ?, birthday = ?, address_json = ?, updated_at = ?
+        SET name = ?, notes = ?, birthday = ?, address_json = ?, updated_at = ?
         WHERE id = ?
-      `).run(nextName, nextTier, nextStatus, nextNotes, nextBirthday, nextAddrJson, nowIso, rootId);
+      `).run(nextName, nextNotes, nextBirthday, nextAddrJson, nowIso, rootId);
       if (patch.tier !== undefined && nextTier !== prevTier) {
         recordTierEvent({
           customerId: rootId,
           fromTier: prevTier,
           toTier: nextTier,
           source: 'manual',
-          reason: `${user.name || user.username} 手动调整等级`,
+          reason: `${user.name || user.username}（主管）手动调整等级`,
           actor: user.username,
           occurredAt: nowIso,
         });
-        // Auto-resolve pending upgrade suggestions satisfied by this manual tier change
         const pendings = db.prepare(`
-          SELECT id, target_owner, is_broadcast, payload_json FROM crm_notifications
+          SELECT id, target_owner, payload_json FROM crm_notifications
           WHERE customer_id = ? AND kind = 'tier_upgrade_suggestion' AND status = 'pending'
         `).all(rootId);
         for (const p of pendings) {
@@ -2641,14 +3002,14 @@ function createCrmHubService(db, opts = {}) {
               UPDATE crm_notifications SET status = 'approved', resolved_by = ?, resolved_at = ?, updated_at = ?
               WHERE id = ?
             `).run(user.username, nowIso, nowIso, p.id);
-            autoResolvedNotif = { id: p.id, targetOwner: p.target_owner, isBroadcast: Boolean(p.is_broadcast), status: 'approved' };
+            autoResolvedNotif = { id: p.id, targetOwner: p.target_owner, status: 'approved' };
           }
         }
       }
       addTimeline({
         customerId: rootId,
         category: 'profile',
-        title: `${user.name || user.username} 更新了客户档案`,
+        title: `${user.name || user.username} 更新了客户真源档案`,
         detail: [
           patch.tier !== undefined && nextTier !== prevTier ? `等级 ${prevTier} → ${nextTier}` : `等级 ${nextTier}`,
           nextStatus ? `状态 ${nextStatus}` : '',
@@ -2661,7 +3022,7 @@ function createCrmHubService(db, opts = {}) {
     onBroadcast(rootId, { type: 'customer:updated', customerId: rootId, reason: 'profile_updated' });
     if (autoResolvedNotif) {
       onNotify(
-        { targetOwner: autoResolvedNotif.targetOwner, isBroadcast: autoResolvedNotif.isBroadcast },
+        { targetOwner: autoResolvedNotif.targetOwner, customerId: rootId },
         { type: 'notification:resolved', id: autoResolvedNotif.id, status: 'approved', customerId: rootId }
       );
     }
@@ -2674,6 +3035,8 @@ function createCrmHubService(db, opts = {}) {
     if (ids.length === 0) throw Object.assign(new Error('请先选择至少一位客户'), { status: 400 });
     const cleanTags = normalizeTagList(tags);
     if (action === 'add' && cleanTags.length === 0) throw Object.assign(new Error('请输入至少一个标签'), { status: 400 });
+    const isSup = isSupRole(user);
+    const myKey = agentKeyOf(user);
     const nowIso = new Date().toISOString();
     let updated = 0;
 
@@ -2682,7 +3045,19 @@ function createCrmHubService(db, opts = {}) {
         if (!canUserAccessCustomer(user, cid)) continue;
         const { rootId, memberIds } = resolveCluster(cid);
         const ph = memberIds.map(() => '?').join(', ');
-        if (action === 'clear') {
+        if (!isSup && myKey) {
+          // Agents modify strictly their own private tag list without wiping system or colleague tags
+          const cur = db.prepare(`SELECT alias_name, notes, tags_json FROM crm_customer_agent_profiles WHERE customer_id = ? AND agent_site = ?`).get(rootId, myKey);
+          const nextTags = action === 'clear' ? [] : normalizeTagList([...safeJsonParse(cur?.tags_json, []), ...cleanTags]);
+          db.prepare(`
+            INSERT INTO crm_customer_agent_profiles(customer_id, agent_site, alias_name, notes, tags_json, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?)
+            ON CONFLICT(customer_id, agent_site) DO UPDATE SET
+              tags_json = excluded.tags_json,
+              updated_at = excluded.updated_at
+          `).run(rootId, myKey, cur?.alias_name || '', cur?.notes || '', JSON.stringify(nextTags), nowIso);
+          db.prepare(`UPDATE crm_customers SET updated_at = ? WHERE id = ?`).run(nowIso, rootId);
+        } else if (action === 'clear') {
           db.prepare(`UPDATE crm_customers SET tags_json = '[]', updated_at = ? WHERE id IN (${ph})`).run(nowIso, ...memberIds);
         } else {
           const rows = db.prepare(`SELECT tags_json FROM crm_customers WHERE id IN (${ph})`).all(...memberIds);
@@ -2740,9 +3115,15 @@ function createCrmHubService(db, opts = {}) {
     const actorLabel = user.name || user.username;
     const noteText = [userNote, `补录人：${actorLabel}`].filter(Boolean).join(' ｜ ');
     const items = itemSummary ? [{ title: itemSummary, qty: 1, price: amountStr }] : [];
-    const ownerBuyer = normalizeMediaBuyer(root.assigned_owner || (user.role === 'agent' ? (user.site || user.username) : '') || root.media_buyer || '');
+    const requestedOwner = isSupRole(user) ? String(payload.ownerUsername || payload.mediaBuyer || '').trim() : '';
+    const ownerBuyer = normalizeMediaBuyer(
+      user.role === 'agent'
+        ? (user.site || user.username)
+        : (requestedOwner || root.media_buyer || '')
+    );
     const nowIso = new Date().toISOString();
-    const upgradeToS = Boolean(payload.upgradeToS);
+    // Under reactive event-stream rules, recording a real paid manual order automatically upgrades to S + converted unless explicitly disabled
+    const upgradeToS = payload.upgradeToS !== false;
 
     let upgradedTier = false;
     let resolvedNotifs = [];
@@ -2790,26 +3171,27 @@ function createCrmHubService(db, opts = {}) {
         nowIso
       );
 
+      const mph = memberIds.map(() => '?').join(', ');
       if (upgradeToS && prevTier !== 'S') {
-        db.prepare(`UPDATE crm_customers SET tier = 'S', updated_at = ? WHERE id = ?`).run(nowIso, rootId);
+        db.prepare(`UPDATE crm_customers SET tier = 'S', customer_status = 'converted', updated_at = ? WHERE id IN (${mph})`).run(nowIso, ...memberIds);
         // Backfilled legacy orders log tier event at historical paidAt so they do NOT inflate "today's upgrades"
         recordTierEvent({
           customerId: rootId,
           fromTier: prevTier,
           toTier: 'S',
-          source: 'manual',
+          source: 'event_stream',
           reason: `${actorLabel} 补录${isLegacy ? '老站历史单' : 'WA 聊单'} ${orderNumber} ($${amountStr})`,
-          actor: user.username,
+          actor: ownerBuyer || user.username,
           occurredAt: isLegacy ? paidAtIso : nowIso,
         });
         upgradedTier = true;
-        const pendings = db.prepare(`SELECT id, target_owner, is_broadcast FROM crm_notifications WHERE customer_id = ? AND kind = 'tier_upgrade_suggestion' AND status = 'pending'`).all(rootId);
+        const pendings = db.prepare(`SELECT id, target_owner FROM crm_notifications WHERE customer_id = ? AND kind = 'tier_upgrade_suggestion' AND status = 'pending'`).all(rootId);
         for (const p of pendings) {
           db.prepare(`UPDATE crm_notifications SET status = 'approved', resolved_by = ?, resolved_at = ?, updated_at = ? WHERE id = ?`).run(user.username, nowIso, nowIso, p.id);
-          resolvedNotifs.push({ id: p.id, targetOwner: p.target_owner, isBroadcast: Boolean(p.is_broadcast) });
+          resolvedNotifs.push({ id: p.id, targetOwner: p.target_owner });
         }
       } else {
-        db.prepare(`UPDATE crm_customers SET updated_at = ? WHERE id = ?`).run(nowIso, rootId);
+        db.prepare(`UPDATE crm_customers SET customer_status = 'converted', updated_at = ? WHERE id IN (${mph})`).run(nowIso, ...memberIds);
       }
 
       addTimeline({
@@ -2827,7 +3209,7 @@ function createCrmHubService(db, opts = {}) {
     onBroadcast(rootId, { type: 'order:updated', customerId: rootId, omsOrderId, reason: 'manual_order_created' });
     if (upgradedTier) onBroadcast(rootId, { type: 'customer:updated', customerId: rootId, reason: 'manual_order_tier_s' });
     for (const rn of resolvedNotifs) {
-      onNotify({ targetOwner: rn.targetOwner, isBroadcast: rn.isBroadcast }, { type: 'notification:resolved', id: rn.id, status: 'approved', customerId: rootId });
+      onNotify({ targetOwner: rn.targetOwner, customerId: rootId }, { type: 'notification:resolved', id: rn.id, status: 'approved', customerId: rootId });
     }
     return { ok: true, omsOrderId, orderNumber, customer: getCustomer360(rootId, user) };
   }
@@ -2863,7 +3245,9 @@ function createCrmHubService(db, opts = {}) {
   }
 
   function deleteCustomer(customerId, user) {
-    if (!canUserAccessCustomer(user, customerId)) throw Object.assign(new Error('Forbidden'), { status: 403 });
+    if (!isSupRole(user)) {
+      throw Object.assign(new Error('客户属于团队共享资产，仅主管或管理员可彻底删除'), { status: 403 });
+    }
     const { rootId, memberIds } = resolveCluster(customerId);
     if (!rootId || memberIds.length === 0) throw Object.assign(new Error('Customer not found'), { status: 404 });
     const ph = memberIds.map(() => '?').join(', ');
@@ -2872,6 +3256,7 @@ function createCrmHubService(db, opts = {}) {
       removedOrders = Number(db.prepare(`SELECT COUNT(*) AS n FROM scrm_orders_mirror WHERE customer_id IN (${ph})`).get(...memberIds)?.n || 0);
       db.prepare(`DELETE FROM crm_notifications WHERE customer_id IN (${ph})`).run(...memberIds);
       db.prepare(`DELETE FROM crm_tier_events WHERE customer_id IN (${ph})`).run(...memberIds);
+      db.prepare(`DELETE FROM crm_customer_agent_profiles WHERE customer_id IN (${ph})`).run(...memberIds);
       db.prepare(`DELETE FROM crm_customer_collaborators WHERE customer_id IN (${ph})`).run(...memberIds);
       db.prepare(`DELETE FROM crm_revisit_throttle WHERE customer_id IN (${ph})`).run(...memberIds);
       db.prepare(`DELETE FROM crm_identity_links WHERE primary_customer_id IN (${ph}) OR linked_customer_id IN (${ph})`).run(...memberIds, ...memberIds);
@@ -2986,15 +3371,15 @@ function createCrmHubService(db, opts = {}) {
   function canUserSeeNotification(user, row) {
     if (!user || user.role === 'tech') return false;
     if (user.role === 'admin' || user.role === 'supervisor') return true;
-    // Agents must have touchpoint/owner access to customer-scoped notifications (incl. broadcasts)
-    // so unrelated agents never receive unopenable 403 broadcasts or act on other agents' customers.
-    const cid = String(row.customer_id || '').trim();
-    if (cid && !canUserAccessCustomer(user, cid)) return false;
+    // Strictly directed store-routed notifications: ZERO broadcast to agents.
     const t = String(row.target_owner || '').trim().toLowerCase();
-    if (Boolean(row.is_broadcast) || !t) return true;
+    if (!t) return false;
     const uname = String(user.username || '').trim().toLowerCase();
     const usite = String(user.site || '').trim().toLowerCase();
-    return t === uname || (Boolean(usite) && t === usite);
+    if (t !== uname && !(usite && t === usite)) return false;
+    const cid = String(row.customer_id || '').trim();
+    if (cid && !canUserAccessCustomer(user, cid)) return false;
+    return true;
   }
 
   function listNotifications(user, { status = 'pending', limit = 60 } = {}) {
@@ -3011,7 +3396,7 @@ function createCrmHubService(db, opts = {}) {
       FROM crm_notifications n
       LEFT JOIN crm_customers c ON c.id = n.customer_id
       WHERE ${whereStatus}
-      ${isSup ? '' : `AND (n.is_broadcast = 1 OR n.target_owner = '' OR lower(n.target_owner) IN (?, ?))`}
+      ${isSup ? '' : `AND n.target_owner != '' AND lower(n.target_owner) IN (?, ?)`}
       ORDER BY CASE n.status WHEN 'pending' THEN 0 ELSE 1 END, n.updated_at DESC, n.created_at DESC
       LIMIT ?
     `;
@@ -3027,9 +3412,9 @@ function createCrmHubService(db, opts = {}) {
       pendingCount = Number(db.prepare(`SELECT COUNT(*) AS cnt FROM crm_notifications WHERE status = 'pending'`).get()?.cnt || 0);
     } else {
       const pendingRows = db.prepare(`
-        SELECT id, customer_id, target_owner, is_broadcast FROM crm_notifications n
+        SELECT id, customer_id, target_owner FROM crm_notifications n
         WHERE n.status = 'pending'
-          AND (n.is_broadcast = 1 OR n.target_owner = '' OR lower(n.target_owner) IN (?, ?))
+          AND n.target_owner != '' AND lower(n.target_owner) IN (?, ?)
       `).all(uname, usite || uname);
       pendingCount = pendingRows.filter((r) => canUserSeeNotification(user, r)).length;
     }
@@ -3124,7 +3509,7 @@ function createCrmHubService(db, opts = {}) {
       });
     }
     onNotify(
-      { targetOwner: existing.target_owner, isBroadcast: Boolean(existing.is_broadcast) },
+      { targetOwner: existing.target_owner, customerId: existing.customer_id },
       {
         type: 'notification:resolved',
         id: notificationId,
@@ -3138,99 +3523,6 @@ function createCrmHubService(db, opts = {}) {
       alreadyResolved: false,
       upgraded: upgradedInfo,
       notification: formatNotificationRow(updated),
-    };
-  }
-
-  /**
-   * Supervisor-only formal customer ownership assignment (for collision radar & master directory).
-   * CRITICAL: NEVER blocks or removes any employee's WA/storefront/order sync touchpoints.
-   */
-  function assignCustomerOwner({ customerId = '', phone = '', name = '', ownerUsername = '', ownerName = '' } = {}, user) {
-    if (!user || (user.role !== 'admin' && user.role !== 'supervisor')) {
-      throw Object.assign(new Error('仅主管或管理员可分配客户正式归属'), { status: 403 });
-    }
-    const cleanOwner = String(ownerUsername || '').trim().toLowerCase();
-    const cleanOwnerName = cleanOwner ? (String(ownerName || '').trim() || cleanOwner) : '';
-    const nowIso = new Date().toISOString();
-
-    let resolvedRootId = null;
-    withTransaction(db, () => {
-      let targetCid = String(customerId || '').trim() || null;
-      if (targetCid) {
-        const exists = db.prepare(`SELECT id FROM crm_customers WHERE id = ?`).get(targetCid);
-        if (!exists) targetCid = null;
-      }
-      if (!targetCid && phone) {
-        const normPhone = normalizePhone(phone);
-        if (normPhone) {
-          targetCid = db.prepare(`SELECT customer_id FROM crm_customer_identities WHERE kind = 'phone' AND normalized_value = ?`).get(normPhone)?.customer_id || null;
-          if (!targetCid) {
-            const digits = normPhone.replace(/\D/g, '');
-            if (digits.length >= 7) {
-              const direct = db.prepare(`SELECT id, primary_phone FROM crm_customers WHERE primary_phone IS NOT NULL`).all()
-                .find((r) => String(r.primary_phone || '').replace(/\D/g, '') === digits);
-              if (direct) targetCid = direct.id;
-            }
-          }
-          if (!targetCid) {
-            const created = resolveOrUpsertCustomer({
-              phone: normPhone,
-              name: String(name || '').trim() || normPhone,
-              nowIso,
-            });
-            targetCid = created.customerId;
-          }
-        }
-      }
-      if (!targetCid) {
-        throw Object.assign(new Error('请提供有效的客户 ID 或手机号'), { status: 400 });
-      }
-      const { rootId } = resolveCluster(targetCid);
-      const prev = db.prepare(`SELECT assigned_owner, assigned_owner_name FROM crm_customers WHERE id = ?`).get(rootId);
-      db.prepare(`
-        UPDATE crm_customers
-        SET assigned_owner = ?, assigned_owner_name = ?, assigned_by = ?, assigned_at = ?, updated_at = ?
-        WHERE id = ?
-      `).run(cleanOwner, cleanOwnerName, cleanOwner ? user.username : '', cleanOwner ? nowIso : null, nowIso, rootId);
-
-      // Re-route any still-pending notifications for this customer based on updated ownership
-      const nextTarget = resolveNotificationTarget(rootId);
-      db.prepare(`
-        UPDATE crm_notifications
-        SET target_owner = ?, is_broadcast = ?, updated_at = ?
-        WHERE customer_id = ? AND status = 'pending'
-      `).run(nextTarget.targetOwner, nextTarget.isBroadcast, nowIso, rootId);
-
-      const prevLabel = prev?.assigned_owner_name || prev?.assigned_owner || '未分配';
-      const nextLabel = cleanOwnerName || '未分配';
-      addTimeline({
-        customerId: rootId,
-        category: 'ownership',
-        title: cleanOwner
-          ? `${user.name || user.username} 分配正式归属：${nextLabel}`
-          : `${user.name || user.username} 清除正式归属（原：${prevLabel}）`,
-        detail: `${prevLabel} → ${nextLabel}（各客服子站同步保持不受影响）`,
-        actor: user.username,
-        meta: { fromOwner: prev?.assigned_owner || '', toOwner: cleanOwner },
-        occurredAt: nowIso,
-      });
-      resolvedRootId = rootId;
-    });
-
-    onBroadcast(resolvedRootId, {
-      type: 'customer:updated',
-      customerId: resolvedRootId,
-      reason: 'owner_assigned',
-      assignedOwner: cleanOwner,
-      assignedOwnerName: cleanOwnerName,
-    });
-    return {
-      ok: true,
-      customerId: resolvedRootId,
-      assignedOwner: cleanOwner,
-      assignedOwnerName: cleanOwnerName,
-      assignedBy: cleanOwner ? user.username : '',
-      assignedAt: cleanOwner ? nowIso : null,
     };
   }
 
@@ -3280,8 +3572,9 @@ function createCrmHubService(db, opts = {}) {
       if (entry.site) agentInfoByKey.set(entry.site, entry);
     }
 
-    // Build customer cluster map in memory
-    const allCustomers = db.prepare(`SELECT id, name, primary_phone, primary_email, tier, media_buyer, assigned_owner, assigned_owner_name, created_at FROM crm_customers`).all();
+    // Build customer cluster map in memory (excluding whitelisted internal/official accounts without real paid orders)
+    const excludedSet = getExcludedPhones();
+    const allCustomers = db.prepare(`SELECT id, name, primary_phone, primary_email, tier, media_buyer, created_at FROM crm_customers`).all();
     const activeLinks = db.prepare(`SELECT primary_customer_id, linked_customer_id FROM crm_identity_links WHERE unlinked_at IS NULL`).all();
     const parentOf = new Map();
     for (const l of activeLinks) parentOf.set(l.linked_customer_id, l.primary_customer_id);
@@ -3306,10 +3599,19 @@ function createCrmHubService(db, opts = {}) {
       clusterMembers.get(rId).push(c);
     }
 
-    // Current tier funnel snapshot across all cluster roots
+    // Current tier funnel snapshot across all active (non-excluded) cluster roots
+    const paidRootSet = new Set();
+    for (const po of db.prepare(`SELECT customer_id, record_kind, order_status, order_relation_type, amount FROM scrm_orders_mirror`).all()) {
+      if (isRealPaidOrderRow(po)) paidRootSet.add(findRoot(po.customer_id));
+    }
+    const excludedRootSet = new Set();
     const funnelCounts = { D: 0, C: 0, B: 0, A: 0, S: 0 };
     const rootTierMap = new Map();
     for (const [rId, members] of clusterMembers.entries()) {
+      if (!paidRootSet.has(rId) && members.some((m) => isExcludedPhone(m.primary_phone, excludedSet))) {
+        excludedRootSet.add(rId);
+        continue;
+      }
       const root = custById.get(rId) || members[0];
       const t = getClusterTier(root, members);
       rootTierMap.set(rId, t);
@@ -3341,27 +3643,38 @@ function createCrmHubService(db, opts = {}) {
       return storeDomain || '直接 / WhatsApp';
     }
 
+    const bindingByStore = new Map();
+    for (const br of db.prepare(`SELECT store_id, username FROM crm_user_store_bindings ORDER BY created_at ASC`).all()) {
+      if (!bindingByStore.has(br.store_id)) bindingByStore.set(br.store_id, canonicalizeAgent(br.username));
+    }
+
+    // Revenue attribution: strictly where the order was placed (store -> bound agent; manual chat_sale/legacy -> order.media_buyer)
     function resolveOrderOwner(root, order) {
-      const explicit = String(root?.assigned_owner || '').trim().toLowerCase();
-      if (explicit) {
-        const info = agentInfoByKey.get(explicit);
-        return {
-          username: info?.username || explicit,
-          name: root?.assigned_owner_name || info?.name || explicit,
-          mode: 'assigned',
-        };
+      const isManual = order.store_id === 'chat_sale' || order.store_id === 'legacy_site' || String(order.oms_order_id || '').startsWith('manual_');
+      if (isManual) {
+        const mKey = canonicalizeAgent(order.media_buyer || root?.media_buyer || '');
+        if (mKey) {
+          const info = agentInfoByKey.get(mKey);
+          return {
+            username: info?.username || mKey,
+            name: info?.name || resolveAgentDisplayName(mKey) || mKey,
+            mode: 'manual_order',
+          };
+        }
+        return { username: 'unassigned', name: '未归类', mode: 'unassigned' };
       }
+      const boundKey = bindingByStore.get(order.store_id);
       const st = storeMap.get(order.store_id);
-      const fallbackKey = String(st?.assignedSite || st?.mediaBuyer || order.media_buyer || root?.media_buyer || '').trim().toLowerCase();
-      if (fallbackKey) {
-        const info = agentInfoByKey.get(fallbackKey);
+      const storeKey = canonicalizeAgent(boundKey || st?.assignedSite || st?.mediaBuyer || order.media_buyer || '');
+      if (storeKey) {
+        const info = agentInfoByKey.get(storeKey);
         return {
-          username: info?.username || fallbackKey,
-          name: info?.name || st?.mediaBuyerLabel || fallbackKey,
-          mode: 'store_default',
+          username: info?.username || storeKey,
+          name: info?.name || st?.mediaBuyerLabel || storeKey,
+          mode: 'store_order',
         };
       }
-      return { username: 'unassigned', name: '未分配', mode: 'unassigned' };
+      return { username: 'unassigned', name: '未归类', mode: 'unassigned' };
     }
 
     // Seed agent accumulators
@@ -3421,6 +3734,7 @@ function createCrmHubService(db, opts = {}) {
       if (rangeStartMs > 0 && (!eventMs || eventMs < rangeStartMs)) continue;
 
       const rId = findRoot(o.customer_id);
+      if (excludedRootSet.has(rId) && !isRealPaidOrderRow(o)) continue;
       const root = custById.get(rId);
       const owner = resolveOrderOwner(root, o);
       const bucket = ensureAgent(owner.username, owner.name);
@@ -3529,7 +3843,8 @@ function createCrmHubService(db, opts = {}) {
         else rangeTransitions.other += 1;
 
         const root = custById.get(rId);
-        const ownerKey = String(root?.assigned_owner || root?.media_buyer || '').trim().toLowerCase();
+        const actorKey = ev.actor && ev.actor !== 'system' ? canonicalizeAgent(ev.actor) : '';
+        const ownerKey = actorKey || canonicalizeAgent(root?.media_buyer || '');
         const ownerInfo = ownerKey ? agentInfoByKey.get(ownerKey) : null;
         if (ownerInfo && agentStats.has(ownerInfo.username)) {
           agentStats.get(ownerInfo.username).upgradedCustomerSet.add(rId);
@@ -3639,6 +3954,7 @@ function createCrmHubService(db, opts = {}) {
     try { runOneTimeTierBackfill(); } catch {}
     try { runZeroPaidTierCleanup(); } catch {}
     try { runMergeLaomaoToGuanghui(); } catch {}
+    try { runTeamAssetMigration(); } catch {}
   }
 
   return {
@@ -3647,6 +3963,7 @@ function createCrmHubService(db, opts = {}) {
     runOneTimeTierBackfill,
     runZeroPaidTierCleanup,
     runMergeLaomaoToGuanghui,
+    runTeamAssetMigration,
     resolveCluster,
     getUserBoundStoreIds,
     setUserBoundStoreIds,
@@ -3676,7 +3993,6 @@ function createCrmHubService(db, opts = {}) {
     resolveTodo,
     listNotifications,
     actOnNotification,
-    assignCustomerOwner,
     getMasterAnalytics,
     listStores,
     updateStoreConfig,

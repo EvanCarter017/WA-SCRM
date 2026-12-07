@@ -159,8 +159,10 @@ function createCrmWsHub({ authenticateRequest, canUserAccessCustomer }) {
 
   function broadcastNotification(target, payload) {
     if (clients.size === 0) return 0;
-    const targetOwner = String(target?.targetOwner || '').trim().toLowerCase();
-    const isBroadcast = Boolean(target?.isBroadcast) || !targetOwner;
+    const rawTargets = Array.isArray(target?.targetOwners)
+      ? target.targetOwners
+      : (target?.targetOwner ? [target.targetOwner] : []);
+    const targetSet = new Set(rawTargets.map((x) => String(x || '').trim().toLowerCase()).filter(Boolean));
     const customerId = String(target?.customerId || payload?.customerId || payload?.notification?.customerId || '').trim();
     const text = JSON.stringify({ ...payload, at: new Date().toISOString() });
     let sent = 0;
@@ -172,11 +174,10 @@ function createCrmWsHub({ authenticateRequest, canUserAccessCustomer }) {
         if (!isSup && customerId && !canUserAccessCustomer(u, customerId)) continue;
         const uname = String(u.username || '').trim().toLowerCase();
         const usite = String(u.site || '').trim().toLowerCase();
+        // Zero broadcast: unbound-store events (empty targetSet) go ONLY to supervisors/admins.
         const allowed =
           isSup ||
-          isBroadcast ||
-          uname === targetOwner ||
-          (usite && usite === targetOwner);
+          (targetSet.size > 0 && (targetSet.has(uname) || (usite && targetSet.has(usite))));
         if (allowed && sendText(c.socket, text)) sent += 1;
       } catch {}
     }

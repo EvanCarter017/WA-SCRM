@@ -43,6 +43,7 @@ const { lcTaskStartMs, lcTaskIsOverdue, lcTaskIsToday, lcLocalDateStr, lcAwaitin
 const { checkOpenwaUpstream, readManifest: readOpenwaManifest } = require('./check-openwa-upstream.cjs');
 const aiRelay = require('./ai-relay.cjs');
 const { syncSiteCustomers, loadCrmGradeOverlay, applyCrmGradeOverlay } = require('./crm-hub-sync-bridge.cjs');
+const { normalizePhone, loadExcludedPhoneSet, isExcludedPhone } = require('./crm-hub-shared.cjs');
 const { createSsoOidc } = require('./sso-oidc.cjs');
 
 const COOKIE = 'scrm_sid';
@@ -613,8 +614,13 @@ function create({ dir, siteId = 'default', now, workspaces = null }) {
     }
 
     const gradeOverlay = loadCrmGradeOverlay(dir);
-    const all = [];
-    const byPhone = new Map(); // phoneDigits -> Map<siteId, record[]>
+    const excludedSet = loadExcludedPhoneSet(dir);
+    let rawEntriesCount = 0;
+    let excludedCount = 0;
+    const uniqueBuckets = new Map(); // canonicalKey -> { recs: [], bySite: Map<siteId, rec[]> }
+    const tierRank = { D: 0, C: 1, B: 2, A: 3, S: 4 };
+    const statusRank = { '': 0, organic: 1, abandoned: 2, converted: 3 };
+
     for (const [id, employees] of [...grouped].sort(([a], [b]) => (a < b ? -1 : 1))) {
       if (!SITE_ID.test(id)) continue;
       const active = employees.filter(e => !e.disabled);
@@ -677,7 +683,19 @@ function create({ dir, siteId = 'default', now, workspaces = null }) {
             }
           }
           const phone = String(c.phone || '').trim();
-          const phoneDigits = phone.replace(/\D/g, '');
+          const normPhone = normalizePhone(phone) || normalizePhone(c.waChat);
+          if (normPhone && isExcludedPhone(normPhone, excludedSet)) {
+            excludedCount += 1;
+            continue;
+          }
+          rawEntriesCount += 1;
+          let inCount = 0, outCount = 0;
+          for (const m of mlist) {
+            if (!m || m.type === 'handoff' || m.type === 'system') continue;
+            if (m.side === 'in') inCount += 1;
+            else if (m.side === 'out') outCount += 1;
+          }
+          const phoneDigits = (normPhone || phone).replace(/\D/g, '');
           const resolvedTags = (Array.isArray(c.tags) ? c.tags : [])
             .map(tid => tagMap.get(String(tid)) || sharedTags.get(String(tid)))
             .filter(Boolean);
@@ -694,10 +712,11 @@ function create({ dir, siteId = 'default', now, workspaces = null }) {
             agentName,
             siteDisabled,
             customerId: String(c.id),
+            crmCustomerId: crmGrade?.customerId || '',
             name: String(c.name || '未命名客户'),
             initials: String(c.initials || ''),
             color: String(c.color || 'jade').replace(/[^a-z]/g, '') || 'jade',
-            phone,
+            phone: phone || normPhone || '',
             phoneDigits,
             accountName: accMap.get(String(c.account || '')) || '',
             language: String(c.language || ''),
@@ -711,6 +730,11 @@ function create({ dir, siteId = 'default', now, workspaces = null }) {
             orderNumbers,
             ordersCount: Array.isArray(c.orders) ? c.orders.length : 0,
             lastAt,
+            msgCount: inCount + outCount,
+            inCount,
+            outCount,
+            replied: inCount > 0,
+            bidirectional: inCount > 0 && outCount > 0,
             preview: String(c.preview || last?.text || '').replace(/\s+/g, ' ').trim().slice(0, 100),
             unread: Number(c.unread) || 0,
             awaiting,
@@ -718,58 +742,200 @@ function create({ dir, siteId = 'default', now, workspaces = null }) {
             overdueTasks,
             todayTasks,
             migrated: Boolean(c.migratedFrom),
-            collision: false,
-            collisionCount: 0,
-            collisionPeers: [],
           };
-          all.push(rec);
-          if (phoneDigits.length >= 7) {
-            if (!byPhone.has(phoneDigits)) byPhone.set(phoneDigits, new Map());
-            const siteBucket = byPhone.get(phoneDigits);
-            if (!siteBucket.has(id)) siteBucket.set(id, []);
-            siteBucket.get(id).push(rec);
-          }
+          // Canonical deduplication key: phone digits (normalized E.164) -> crm.db rootId -> site:cid
+          const canonKey = phoneDigits.length >= 7
+            ? `p:${phoneDigits}`
+            : crmGrade?.customerId
+              ? `c:${crmGrade.customerId}`
+              : `s:${id}:${rec.customerId}`;
+          if (!uniqueBuckets.has(canonKey)) uniqueBuckets.set(canonKey, { bySite: new Map() });
+          const bucket = uniqueBuckets.get(canonKey);
+          if (!bucket.bySite.has(id)) bucket.bySite.set(id, []);
+          bucket.bySite.get(id).push(rec);
         }
       } catch (err) {
         console.error(`site customers-dir db error site=${id} error=${err?.code || err?.name || 'unknown'}`);
       } finally { try { sdb?.close(); } catch {} }
     }
 
+    // Build global unique customer rows (1 row per customer) + folded per-site agent entries + co-following radar
+    const all = [];
     const collisions = [];
-    for (const [phoneDigits, siteMap] of byPhone.entries()) {
-      if (siteMap.size < 2) continue;
-      const flat = [];
-      for (const recs of siteMap.values()) flat.push(...recs);
-      flat.sort((a, b) => (b.lastAt || 0) - (a.lastAt || 0));
-      const peersSummary = flat.map(r => ({
-        siteId: r.siteId,
-        agentName: r.agentName,
-        customerId: r.customerId,
-        name: r.name,
-        lastAt: r.lastAt,
-        customerStatus: r.customerStatus,
-        tier: r.tier,
-      }));
-      for (const r of flat) {
-        r.collision = true;
-        r.collisionCount = siteMap.size;
-        r.collisionPeers = peersSummary.filter(p => !(p.siteId === r.siteId && p.customerId === r.customerId));
+    for (const bucket of uniqueBuckets.values()) {
+      const foldedAgents = [];
+      const tagDedup = new Map();
+      const groupSet = new Set();
+      const orderSet = new Set();
+      const noteParts = [];
+      let bestTier = '';
+      let bestStatus = '';
+      let maxOrders = 0;
+      let sumUnread = 0;
+      let sumOverdue = 0;
+      let sumToday = 0;
+      let anyAwaiting = false;
+      let maxWait = 0;
+      let anyMigrated = false;
+      let crmCustomerId = '';
+
+      for (const [sid, recs] of bucket.bySite.entries()) {
+        // Fold multiple WA accounts inside the same employee sub-site (e.g. re-bound/migrated account duplicate thread)
+        recs.sort((a, b) => (b.lastAt || 0) - (a.lastAt || 0) || (b.msgCount || 0) - (a.msgCount || 0));
+        const top = recs[0];
+        const maxIn = Math.max(...recs.map(r => r.inCount || 0));
+        const maxOut = Math.max(...recs.map(r => r.outCount || 0));
+        const siteAwaiting = recs.some(r => r.awaiting);
+        const siteWait = Math.max(...recs.map(r => r.waitMinutes || 0));
+        const acctNames = Array.from(new Set(recs.map(r => r.accountName).filter(Boolean)));
+        for (const r of recs) {
+          if (!crmCustomerId && r.crmCustomerId) crmCustomerId = r.crmCustomerId;
+          const rt = String(r.tier || '').toUpperCase();
+          if (Object.prototype.hasOwnProperty.call(tierRank, rt) && (!bestTier || tierRank[rt] > tierRank[bestTier])) bestTier = rt;
+          const rs = String(r.customerStatus || '').toLowerCase();
+          if (Object.prototype.hasOwnProperty.call(statusRank, rs) && statusRank[rs] > statusRank[bestStatus]) bestStatus = rs;
+          for (const tg of r.tags) tagDedup.set(tg.name || tg.id, tg);
+          for (const gp of r.groups) groupSet.add(gp);
+          for (const on of r.orderNumbers) orderSet.add(on);
+          if (r.notes && !noteParts.includes(r.notes)) noteParts.push(r.notes);
+          maxOrders = Math.max(maxOrders, r.ordersCount || 0);
+          sumUnread += r.unread || 0;
+          sumOverdue += r.overdueTasks || 0;
+          sumToday += r.todayTasks || 0;
+          if (r.awaiting) anyAwaiting = true;
+          if (r.waitMinutes > maxWait) maxWait = r.waitMinutes;
+          if (r.migrated) anyMigrated = true;
+        }
+        foldedAgents.push({
+          siteId: sid,
+          agentName: top.agentName,
+          siteDisabled: top.siteDisabled,
+          customerId: top.customerId,
+          name: top.name,
+          accountName: acctNames.join(' / '),
+          accountCount: recs.length,
+          lastAt: top.lastAt || 0,
+          inCount: maxIn,
+          outCount: maxOut,
+          replied: maxIn > 0,
+          bidirectional: maxIn > 0 && maxOut > 0,
+          awaiting: siteAwaiting,
+          waitMinutes: siteWait,
+          customerStatus: top.customerStatus,
+          tier: top.tier,
+          preview: top.preview,
+          source: top.source,
+          language: top.language,
+          phone: top.phone,
+          phoneDigits: top.phoneDigits,
+          initials: top.initials,
+          color: top.color,
+          engagement: top.engagement,
+        });
       }
-      collisions.push({
-        phone: flat[0].phone || '+' + phoneDigits,
-        phoneDigits,
-        siteCount: siteMap.size,
-        latestAt: flat[0].lastAt || 0,
-        entries: peersSummary,
+
+      foldedAgents.sort((a, b) => (b.lastAt || 0) - (a.lastAt || 0) || (b.inCount - a.inCount));
+      const lead = foldedAgents[0];
+      const finalTier = bestTier || lead.tier || '';
+      const finalStatus = bestStatus || lead.customerStatus || '';
+      const isMulti = foldedAgents.length >= 2;
+      const repliedAgentCount = foldedAgents.filter(a => a.replied).length;
+      const collisionType = isMulti ? (repliedAgentCount >= 2 ? 'mutual' : 'outreach') : 'none';
+      const cleanEntries = foldedAgents.map(a => ({
+        siteId: a.siteId,
+        agentName: a.agentName,
+        siteDisabled: a.siteDisabled,
+        customerId: a.customerId,
+        name: a.name,
+        accountName: a.accountName,
+        accountCount: a.accountCount,
+        lastAt: a.lastAt,
+        inCount: a.inCount,
+        outCount: a.outCount,
+        replied: a.replied,
+        bidirectional: a.bidirectional,
+        awaiting: a.awaiting,
+        waitMinutes: a.waitMinutes,
+        customerStatus: finalStatus,
+        tier: finalTier,
+      }));
+
+      // Pick best human-readable name (prefer non-placeholder / non-phone name if any agent labeled it)
+      const namedEntry = foldedAgents.find(a => a.name && a.name !== 'WhatsApp 客户' && a.name !== '未命名客户' && a.name.replace(/\D/g, '') !== a.phoneDigits);
+      const displayName = namedEntry ? namedEntry.name : lead.name;
+
+      all.push({
+        siteId: lead.siteId,
+        agentName: foldedAgents.map(a => a.agentName).join('、'),
+        siteIds: foldedAgents.map(a => a.siteId),
+        agents: cleanEntries,
+        siteDisabled: foldedAgents.every(a => a.siteDisabled),
+        customerId: lead.customerId,
+        crmCustomerId,
+        name: displayName,
+        initials: lead.initials,
+        color: lead.color,
+        phone: lead.phone || (lead.phoneDigits ? '+' + lead.phoneDigits : ''),
+        phoneDigits: lead.phoneDigits,
+        accountName: lead.accountName,
+        accountCount: foldedAgents.reduce((s, a) => s + a.accountCount, 0),
+        language: foldedAgents.map(a => a.language).find(Boolean) || '',
+        source: foldedAgents.map(a => a.source).find(s => s && s !== '未知来源') || '未知来源',
+        tier: finalTier,
+        customerStatus: finalStatus,
+        engagement: lead.engagement,
+        tags: [...tagDedup.values()],
+        groups: [...groupSet],
+        notes: noteParts.join(' ｜ ').slice(0, 240),
+        orderNumbers: [...orderSet].slice(0, 12),
+        ordersCount: Math.max(maxOrders, orderSet.size),
+        lastAt: lead.lastAt || 0,
+        preview: lead.preview,
+        unread: sumUnread,
+        awaiting: anyAwaiting,
+        waitMinutes: maxWait,
+        overdueTasks: sumOverdue,
+        todayTasks: sumToday,
+        migrated: anyMigrated,
+        collision: isMulti,
+        collisionCount: isMulti ? foldedAgents.length : 0,
+        repliedAgentCount,
+        collisionType,
+        collisionPeers: isMulti ? cleanEntries.slice(1) : [],
       });
+
+      if (isMulti) {
+        collisions.push({
+          phone: lead.phone || '+' + lead.phoneDigits,
+          phoneDigits: lead.phoneDigits,
+          crmCustomerId,
+          tier: finalTier,
+          customerStatus: finalStatus,
+          siteCount: foldedAgents.length,
+          repliedAgentCount,
+          collisionType,
+          latestAt: lead.lastAt || 0,
+          entries: cleanEntries,
+        });
+      }
     }
-    collisions.sort((a, b) => (b.siteCount - a.siteCount) || ((b.latestAt || 0) - (a.latestAt || 0)));
+
+    collisions.sort((a, b) =>
+      (a.collisionType === 'mutual' ? 0 : 1) - (b.collisionType === 'mutual' ? 0 : 1) ||
+      (b.siteCount - a.siteCount) ||
+      ((b.latestAt || 0) - (a.latestAt || 0))
+    );
     all.sort((a, b) => (b.lastAt || 0) - (a.lastAt || 0));
+    const mutualCollisionPhones = collisions.filter(c => c.collisionType === 'mutual').length;
     const result = {
       customers: all,
       collisions,
       totalCustomers: all.length,
+      rawEntriesCount,
+      excludedCount,
       collisionPhones: collisions.length,
+      mutualCollisionPhones,
+      outreachCollisionPhones: collisions.length - mutualCollisionPhones,
       generatedAt: t,
     };
     customersCache.set(cacheKey, { at: t, value: result });
@@ -1965,10 +2131,7 @@ function create({ dir, siteId = 'default', now, workspaces = null }) {
               for (const k of custKeys) {
                 const v = delta.changed[k];
                 if (k === 'customers' && Array.isArray(v)) applyCrmGradeOverlay(v, gradeOverlay, siteId);
-                else if (v && typeof v === 'object') {
-                  const g = gradeOverlay.lookup(v, siteId);
-                  if (g) { v.tier = g.tier; v.customerStatus = g.customerStatus; }
-                }
+                else if (v && typeof v === 'object') applyCrmGradeOverlay([v], gradeOverlay, siteId);
               }
             }
           }

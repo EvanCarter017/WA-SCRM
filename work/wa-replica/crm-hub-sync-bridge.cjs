@@ -17,11 +17,19 @@ const crypto = require('node:crypto');
 const { DatabaseSync } = require('node:sqlite');
 const { openCrmDb } = require('./crm-hub-db.cjs');
 const { createCrmHubService } = require('./crm-hub-service.cjs');
-const { normalizePhone, normalizeEmail, safeJsonParse } = require('./crm-hub-shared.cjs');
+const {
+  normalizePhone,
+  normalizeEmail,
+  normalizeMediaBuyer,
+  loadExcludedPhoneSet,
+  isExcludedPhone,
+  safeJsonParse,
+} = require('./crm-hub-shared.cjs');
 
 const VALID_GRADE_TIERS = new Set(['S', 'A', 'B', 'C', 'D']);
 const VALID_GRADE_STATUSES = new Set(['converted', 'abandoned', 'organic']);
 const GRADE_TIER_RANK = { D: 0, C: 1, B: 2, A: 3, S: 4 };
+const GRADE_STATUS_RANK = { '': 0, organic: 1, abandoned: 2, converted: 3 };
 
 function getCrmDbPath(dir) {
   if (!dir || typeof dir !== 'string') return null;
@@ -50,7 +58,7 @@ function withCrmService(dir, fn) {
   let db = null;
   try {
     db = openCrmDb(crmPath);
-    const service = createCrmHubService(db);
+    const service = createCrmHubService(db, { dataDir: dir });
     fn(db, service);
     return true;
   } catch (err) {
@@ -79,6 +87,7 @@ function syncWaActivity({
   const cleanChatId = String(chatId || '').trim();
   const isLid = cleanChatId.endsWith('@lid');
   if (!normPhone && !isLid) return false;
+  if (normPhone && isExcludedPhone(normPhone, loadExcludedPhoneSet(dir))) return false;
 
   const iso = Number.isNaN(Date.parse(occurredAt)) ? new Date().toISOString() : new Date(occurredAt).toISOString();
   const cleanPreview = String(preview || '').replace(/\s+/g, ' ').trim().slice(0, 200);
@@ -223,6 +232,9 @@ function syncSiteCustomers({ dir, siteId, customers, actorName = '' }) {
   const slice = customers.slice(0, 2000);
   const nowIso = new Date().toISOString();
 
+  const excludedSet = loadExcludedPhoneSet(dir);
+  const cleanSiteId = normalizeMediaBuyer(siteId).toLowerCase();
+
   return withCrmService(dir, (db, service) => {
     db.exec('BEGIN IMMEDIATE');
     try {
@@ -230,9 +242,10 @@ function syncSiteCustomers({ dir, siteId, customers, actorName = '' }) {
         if (!c || typeof c !== 'object') continue;
         if (c.isGroup || c.chatType === 'group') continue;
         if ((c.waChat && isGroupChat(c.waChat)) || (c.phone && isGroupChat(c.phone))) continue;
-        const normPhone = normalizePhone(c.phone);
+        const normPhone = normalizePhone(c.phone) || extractPhoneFromChatId(c.waChat);
         const normEmail = normalizeEmail(c.email);
         if (!normPhone && !normEmail) continue;
+        if (normPhone && isExcludedPhone(normPhone, excludedSet)) continue;
 
         const custUpdated = c.updatedAt && !Number.isNaN(Date.parse(c.updatedAt))
           ? new Date(c.updatedAt).toISOString()
@@ -260,19 +273,42 @@ function syncSiteCustomers({ dir, siteId, customers, actorName = '' }) {
           `).run(c.waChat, up.customerId, nowIso);
         }
 
-        const existing = db.prepare(`SELECT notes, tags_json, wa_status, tier, customer_status FROM crm_customers WHERE id = ?`).get(up.customerId);
+        // Single-source-of-truth: NEVER accept client-submitted tier/customerStatus overwrites from sub-site agent docs!
+        // Core state flows strictly downward (crm.db -> sub-site). Agent private alias/notes sync into per-agent profile table.
+        const existing = db.prepare(`SELECT wa_status, tier FROM crm_customers WHERE id = ?`).get(up.customerId);
         if (existing) {
-          const nextNotes = existing.notes || String(c.notes || '').trim();
-          const curTags = safeJsonParse(existing.tags_json, []);
-          const mergedTags = Array.isArray(curTags) ? curTags : [];
           const nextWa = c.waChat ? 'registered' : existing.wa_status;
-          const v1Tier = ['S', 'A', 'B', 'C', 'D'].includes(String(c.tier || '').toUpperCase()) ? String(c.tier).toUpperCase() : '';
-          const v1Status = ['converted', 'abandoned', 'organic'].includes(String(c.customerStatus || '').toLowerCase()) ? String(c.customerStatus).toLowerCase() : '';
-          const nextTier = ['S', 'A', 'B', 'C', 'D'].includes(String(existing.tier || '').toUpperCase())
+          const safeTier = VALID_GRADE_TIERS.has(String(existing.tier || '').toUpperCase())
             ? String(existing.tier).toUpperCase()
-            : (v1Tier || 'D');
-          db.prepare(`UPDATE crm_customers SET notes = ?, tags_json = ?, wa_status = ?, tier = ?, customer_status = ? WHERE id = ?`)
-            .run(nextNotes, JSON.stringify(mergedTags), nextWa, nextTier, existing.customer_status || v1Status, up.customerId);
+            : 'D';
+          db.prepare(`UPDATE crm_customers SET wa_status = ?, tier = ? WHERE id = ?`)
+            .run(nextWa, safeTier, up.customerId);
+        }
+        const { rootId } = service.resolveCluster(up.customerId);
+        if (rootId && cleanSiteId) {
+          const rawName = String(c.name || '').trim();
+          const phoneDigits = String(normPhone || '').replace(/\D/g, '');
+          const nameDigits = rawName.replace(/\D/g, '');
+          const isGenericName = !rawName || rawName === 'WhatsApp 客户' || rawName === 'Unknown user' || (phoneDigits && nameDigits === phoneDigits);
+          const localAlias = isGenericName ? '' : rawName.slice(0, 120);
+          const localNotes = String(c.notes || '').trim().slice(0, 4000);
+          if (localAlias || localNotes) {
+            const curProf = db.prepare(`SELECT alias_name, notes, tags_json FROM crm_customer_agent_profiles WHERE customer_id = ? AND agent_site = ?`).get(rootId, cleanSiteId);
+            if (!curProf) {
+              db.prepare(`
+                INSERT INTO crm_customer_agent_profiles(customer_id, agent_site, alias_name, notes, tags_json, updated_at)
+                VALUES (?, ?, ?, ?, '[]', ?)
+              `).run(rootId, cleanSiteId, localAlias, localNotes, custUpdated);
+            } else if ((!curProf.alias_name && localAlias) || (!curProf.notes && localNotes)) {
+              db.prepare(`
+                UPDATE crm_customer_agent_profiles
+                SET alias_name = CASE WHEN alias_name = '' THEN ? ELSE alias_name END,
+                    notes = CASE WHEN notes = '' THEN ? ELSE notes END,
+                    updated_at = ?
+                WHERE customer_id = ? AND agent_site = ?
+              `).run(localAlias, localNotes, custUpdated, rootId, cleanSiteId);
+            }
+          }
         }
       }
       db.exec('COMMIT');
@@ -334,23 +370,93 @@ function loadCrmGradeOverlay(dir) {
       else abandRoots.add(rId);
     }
 
+    const excludedSet = loadExcludedPhoneSet(dir, { db });
+
+    // Agent display names from auth.db + crm_stores (read-only, zero-throw)
+    const agentNames = new Map();
+    const authPath = path.join(dir, 'auth.db');
+    if (fs.existsSync(authPath)) {
+      let adb = null;
+      try {
+        adb = new DatabaseSync(authPath, { readOnly: true });
+        adb.exec('PRAGMA busy_timeout = 1500');
+        for (const u of adb.prepare(`SELECT username, site, name FROM users WHERE role = 'agent'`).all()) {
+          const nm = String(u.name || u.username || '').trim();
+          if (u.username) agentNames.set(String(u.username).toLowerCase(), nm);
+          if (u.site) agentNames.set(String(u.site).toLowerCase(), nm);
+        }
+      } catch {} finally { try { adb?.close?.(); } catch {} }
+    }
+    const storeOwners = new Map();
+    for (const s of db.prepare(`SELECT store_id, assigned_site, media_buyer, media_buyer_label FROM crm_stores`).all()) {
+      const k = normalizeMediaBuyer(s.assigned_site || s.media_buyer || '').toLowerCase();
+      if (k) {
+        const canon = k === 'mangguo' ? 'mango' : k;
+        storeOwners.set(s.store_id, canon);
+        if (!agentNames.has(canon) && s.media_buyer_label) agentNames.set(canon, String(s.media_buyer_label));
+      }
+    }
+    const storeBindings = new Map();
+    try {
+      for (const b of db.prepare(`SELECT store_id, username FROM crm_user_store_bindings`).all()) {
+        const u = normalizeMediaBuyer(b.username || '').toLowerCase();
+        if (!u) continue;
+        if (!storeBindings.has(b.store_id)) storeBindings.set(b.store_id, []);
+        storeBindings.get(b.store_id).push(u === 'mangguo' ? 'mango' : u);
+      }
+    } catch {}
+
+    const coMapByRoot = new Map();
+    const ensureCo = (rId, rawSite) => {
+      const low = normalizeMediaBuyer(rawSite || '').toLowerCase();
+      const sid = low === 'mangguo' ? 'mango' : low;
+      if (!sid) return null;
+      if (!coMapByRoot.has(rId)) coMapByRoot.set(rId, new Map());
+      const m = coMapByRoot.get(rId);
+      if (!m.has(sid)) {
+        m.set(sid, { siteId: sid, name: agentNames.get(sid) || sid, hasWa: false, hasStore: false, stores: [], lastMessageAt: null, lastSide: '' });
+      }
+      return m.get(sid);
+    };
+    const waRowsAll = db.prepare(`SELECT customer_id, site_id, legacy_customer_id, wa_chat_id, last_message_at, last_side FROM crm_wa_touchpoints`).all();
+    for (const w of waRowsAll) {
+      const rId = findRoot(w.customer_id);
+      const e = ensureCo(rId, w.site_id);
+      if (!e) continue;
+      e.hasWa = true;
+      if (w.last_message_at && (!e.lastMessageAt || Date.parse(w.last_message_at) > Date.parse(e.lastMessageAt))) {
+        e.lastMessageAt = w.last_message_at;
+        e.lastSide = w.last_side || '';
+      }
+    }
+    for (const tp of db.prepare(`SELECT customer_id, store_id, media_buyer FROM crm_store_touchpoints`).all()) {
+      const rId = findRoot(tp.customer_id);
+      const owners = storeBindings.get(tp.store_id) || [storeOwners.get(tp.store_id) || tp.media_buyer].filter(Boolean);
+      for (const o of owners) {
+        const e = ensureCo(rId, o);
+        if (!e) continue;
+        e.hasStore = true;
+        if (tp.store_id && !e.stores.includes(tp.store_id)) e.stores.push(tp.store_id);
+      }
+    }
+
     const gradeByRoot = new Map();
     for (const [rId, members] of membersByRoot.entries()) {
       const root = custById.get(rId) || members[0];
-      const rt = String(root?.tier || '').trim().toUpperCase();
-      let tier = VALID_GRADE_TIERS.has(rt) ? rt : '';
-      if (!tier) {
-        for (const m of members) {
-          const mt = String(m.tier || '').trim().toUpperCase();
-          if (VALID_GRADE_TIERS.has(mt) && (!tier || GRADE_TIER_RANK[mt] > GRADE_TIER_RANK[tier])) tier = mt;
-        }
+      let tier = '';
+      for (const m of [root, ...members]) {
+        const mt = String(m?.tier || '').trim().toUpperCase();
+        if (VALID_GRADE_TIERS.has(mt) && (!tier || GRADE_TIER_RANK[mt] > GRADE_TIER_RANK[tier])) tier = mt;
       }
       if (!tier) tier = 'D';
-      const explicitSt = [root, ...members]
-        .map((m) => String(m?.customer_status || '').trim().toLowerCase())
-        .find((s) => VALID_GRADE_STATUSES.has(s)) || '';
+      let explicitSt = '';
+      for (const m of [root, ...members]) {
+        const s = String(m?.customer_status || '').trim().toLowerCase();
+        if (VALID_GRADE_STATUSES.has(s) && GRADE_STATUS_RANK[s] > GRADE_STATUS_RANK[explicitSt]) explicitSt = s;
+      }
       const customerStatus = explicitSt || (paidRoots.has(rId) ? 'converted' : abandRoots.has(rId) ? 'abandoned' : '');
-      gradeByRoot.set(rId, { customerId: rId, tier, customerStatus });
+      const coAgents = coMapByRoot.has(rId) ? [...coMapByRoot.get(rId).values()] : [];
+      gradeByRoot.set(rId, { customerId: rId, tier, customerStatus, coAgents });
     }
 
     const byPhone = new Map();
@@ -392,7 +498,7 @@ function loadCrmGradeOverlay(dir) {
         byLegacy.set(idRow.normalized_value, g);
       }
     }
-    for (const w of db.prepare(`SELECT customer_id, site_id, legacy_customer_id, wa_chat_id FROM crm_wa_touchpoints`).all()) {
+    for (const w of waRowsAll) {
       const g = bind(w.customer_id);
       if (!g) continue;
       if (w.site_id && w.legacy_customer_id) byLegacy.set(`${w.site_id}:${w.legacy_customer_id}`, g);
@@ -430,7 +536,19 @@ function loadCrmGradeOverlay(dir) {
       return null;
     }
 
-    return { lookup };
+    function isExcluded(c) {
+      if (!c || typeof c !== 'object') return false;
+      const rawPhone = String(c.phone || '').trim();
+      if (rawPhone && isExcludedPhone(rawPhone, excludedSet)) return true;
+      const waChat = String(c.waChat || '').trim();
+      if (waChat && !isGroupChat(waChat)) {
+        const fromChat = extractPhoneFromChatId(waChat);
+        if (fromChat && isExcludedPhone(fromChat, excludedSet)) return true;
+      }
+      return false;
+    }
+
+    return { lookup, isExcluded, excludedSet };
   } catch {
     return null;
   } finally {
@@ -440,11 +558,23 @@ function loadCrmGradeOverlay(dir) {
 
 function applyCrmGradeOverlay(list, overlay, siteId = '') {
   if (!overlay || !Array.isArray(list) || !list.length) return list;
+  const selfSite = normalizeMediaBuyer(siteId || '').toLowerCase();
+  const selfCanon = selfSite === 'mangguo' ? 'mango' : selfSite;
   for (const c of list) {
+    if (!c || typeof c !== 'object') continue;
+    if (overlay.isExcluded?.(c)) {
+      c._crmExcluded = true;
+      c._crmCoAgents = [];
+      continue;
+    }
     const g = overlay.lookup(c, siteId);
     if (!g) continue;
     c.tier = g.tier;
     c.customerStatus = g.customerStatus;
+    c._crmId = g.customerId;
+    c._crmCoAgents = Array.isArray(g.coAgents)
+      ? g.coAgents.filter((a) => !selfCanon || a.siteId !== selfCanon)
+      : [];
   }
   return list;
 }

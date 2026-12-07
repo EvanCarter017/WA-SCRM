@@ -828,6 +828,28 @@
     const source = isGroup
       ? `<span class="separator"></span><span class="wa-sub-group">${cleanMode ? 'WhatsApp Group' : 'WhatsApp 群聊 · 收发与翻译'}</span>`
       : `<span class="separator"></span><span>${esc(c.source || '未知来源')}${c.campaign ? ' · ' + esc(c.campaign) : ''}</span>`;
+    // Inline co-following colleagues pill right next to chat subtitle (hidden for excluded staff/Meta accounts and clean screenshot mode)
+    let coAgentPill = '';
+    if (!isGroup && !cleanMode && !c._crmExcluded) {
+      const selfSite = String(window.WA_SITE?.user?.site || window.WA_SITE?.user?.username || '').trim().toLowerCase();
+      const fromDoc = Array.isArray(c._crmCoAgents) ? c._crmCoAgents : null;
+      const fromHub = !fromDoc || fromDoc.length === 0
+        ? (typeof window.WA_CRM_V2?.getGradeByIdentity === 'function' ? window.WA_CRM_V2.getGradeByIdentity(c)?.coAgents : null)
+        : null;
+      const rawPeers = (fromDoc && fromDoc.length ? fromDoc : (Array.isArray(fromHub) ? fromHub : []));
+      const peers = rawPeers.filter(p => p && (p.name || p.siteId) && (!selfSite || String(p.siteId || '').toLowerCase() !== selfSite));
+      if (peers.length > 0) {
+        const namesText = peers.slice(0, 3).map(p => p.name || p.siteId).join(' · ') + (peers.length > 3 ? ` +${peers.length - 3}` : '');
+        const detailLines = peers.map(p => {
+          const ch = [
+            p.hasWa ? 'WA跟进' : '',
+            p.hasStore && Array.isArray(p.stores) && p.stores.length ? `独立站 ${p.stores.join('/')}` : (p.hasStore ? '独立站' : ''),
+          ].filter(Boolean).join('+');
+          return `${p.name || p.siteId}（${ch || '已建档'}）`;
+        }).join(' · ');
+        coAgentPill = `<span class="wa-coagent-pill" data-crm2-tip-host data-crm2-tip="同时跟进：${esc(peers.map(p => p.name || p.siteId).join('、'))}" data-crm2-tip-sub="${esc(detailLines)} · 客户为团队共享资产，请留意统一报价与协作">${icon('UsersRound')}<span>共跟：${esc(namesText)}</span></span>`;
+      }
+    }
     let headExtraActions = '';
     let h = null;
     if (!isGroup) {
@@ -858,7 +880,9 @@
       chat = chat.replace(`<button class="button small" data-action="followup" data-id="${c.id}">${icon('CalendarPlus')}安排跟进</button>`, '')
         .replace(`<button class="icon-button mobile-profile" data-action="profile" data-id="${c.id}" aria-label="查看客户资料">${icon('ContactRound')}</button>`, '');
     }
-    chat = chat.replace('</span></div></div><div class="chat-heading-actions">', () => `</span><span class="separator"></span><span class="openwa-chat-number">${esc(a.number)}</span>${state}${source}</div></div><div class="chat-heading-actions">${headExtraActions}`);
+    chat = chat
+      .replace('<div class="customer-sub">', '<div class="customer-sub"><span class="wa-sub-meta">')
+      .replace('</span></div></div><div class="chat-heading-actions">', () => `</span><span class="separator"></span><span class="openwa-chat-number">${esc(a.number)}</span>${state}${source}</span>${coAgentPill}</div></div><div class="chat-heading-actions">${headExtraActions}`);
     if (a.state !== 'online') {
       chat = chat.replace(`${esc(a.name)} 待连接`, '发送已暂停')
         .replace('当前草稿会保留，连接后可继续处理。','草稿和聊天记录已保留。');

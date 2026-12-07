@@ -17,6 +17,92 @@ const RETIRED_MEDIA_BUYER_MAP = Object.freeze({
   '老毛': 'guanghui',
 });
 
+// Internal staff numbers not bound in site accounts + official platform/OTP accounts (e.g. Meta/Facebook Business).
+// Dynamic team WA accounts from all site-*.db docs (`accounts` / `accounts/*`) are merged automatically at runtime.
+const DEFAULT_EXCLUDED_PHONES = Object.freeze([
+  '+8618761388693', // 内部客服号（地瓜）
+  '+14355677812',   // 内部测试号
+  '+447710173736',  // Meta / Facebook Business 官方验证码号
+]);
+
+const excludedPhoneCache = new Map();
+const EXCLUDED_CACHE_TTL_MS = 10_000;
+
+function clearExcludedPhoneCache(dataDir) {
+  if (dataDir) excludedPhoneCache.delete(String(dataDir));
+  else excludedPhoneCache.clear();
+}
+
+function loadExcludedPhoneSet(dataDir = '', opts = {}) {
+  const dirKey = dataDir ? String(dataDir) : '';
+  const now = Date.now();
+  if (dirKey && !opts.fresh && !opts.db) {
+    const hit = excludedPhoneCache.get(dirKey);
+    if (hit && now - hit.at < EXCLUDED_CACHE_TTL_MS) return hit.set;
+  }
+  const set = new Set(DEFAULT_EXCLUDED_PHONES);
+  const addRaw = (raw) => {
+    const np = normalizePhone(raw);
+    if (np) set.add(np);
+  };
+  if (opts.db) {
+    try {
+      const row = opts.db.prepare(`SELECT value FROM crm_sync_state WHERE key = 'excluded_phones_custom'`).get();
+      if (row?.value) {
+        const parsed = safeJsonParse(row.value, []);
+        if (Array.isArray(parsed)) for (const p of parsed) addRaw(p);
+      }
+    } catch {}
+  }
+  if (dirKey) {
+    try {
+      const fs = require('node:fs');
+      const path = require('node:path');
+      const { DatabaseSync } = require('node:sqlite');
+      if (!opts.db) {
+        const crmFile = path.join(dirKey, 'crm.db');
+        if (fs.existsSync(crmFile)) {
+          let cdb = null;
+          try {
+            cdb = new DatabaseSync(crmFile, { readOnly: true });
+            cdb.exec('PRAGMA busy_timeout = 2000');
+            const row = cdb.prepare(`SELECT value FROM crm_sync_state WHERE key = 'excluded_phones_custom'`).get();
+            if (row?.value) {
+              const parsed = safeJsonParse(row.value, []);
+              if (Array.isArray(parsed)) for (const p of parsed) addRaw(p);
+            }
+          } catch {} finally { try { cdb?.close(); } catch {} }
+        }
+      }
+      const files = fs.readdirSync(dirKey).filter((f) => /^site-[a-z0-9_-]+\.db$/i.test(f) && f !== 'site-master.db');
+      for (const f of files) {
+        let sdb = null;
+        try {
+          sdb = new DatabaseSync(path.join(dirKey, f), { readOnly: true });
+          sdb.exec('PRAGMA busy_timeout = 2000');
+          const rows = sdb.prepare(`SELECT json FROM doc WHERE key = 'accounts' OR key GLOB 'accounts/*'`).all();
+          for (const r of rows) {
+            const parsed = safeJsonParse(r.json, null);
+            const arr = Array.isArray(parsed) ? parsed : (parsed && typeof parsed === 'object' ? [parsed] : []);
+            for (const a of arr) {
+              if (!a || typeof a !== 'object') continue;
+              addRaw(a.number || a.phone || '');
+            }
+          }
+        } catch {} finally { try { sdb?.close(); } catch {} }
+      }
+    } catch {}
+    excludedPhoneCache.set(dirKey, { at: now, set });
+  }
+  return set;
+}
+
+function isExcludedPhone(rawPhone, excludedSet) {
+  if (!rawPhone || !excludedSet || excludedSet.size === 0) return false;
+  const np = normalizePhone(rawPhone);
+  return Boolean(np && excludedSet.has(np));
+}
+
 function normalizeMediaBuyer(raw) {
   if (raw === null || raw === undefined) return '';
   const s = String(raw).trim();
@@ -179,6 +265,10 @@ function verifyHmacRequest({
 module.exports = {
   PRESET_STORES,
   RETIRED_MEDIA_BUYER_MAP,
+  DEFAULT_EXCLUDED_PHONES,
+  loadExcludedPhoneSet,
+  isExcludedPhone,
+  clearExcludedPhoneCache,
   normalizeMediaBuyer,
   normalizeDomain,
   normalizeEmail,

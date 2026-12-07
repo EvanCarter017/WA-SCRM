@@ -946,9 +946,13 @@ if (fs.existsSync(omsServerPath)) {
       await oms.scrmSyncService.processOutboundQueue();
       const wsOrd = await ws.nextMessage(2000);
       assert.equal(wsOrd.type, 'order:updated');
+      const wsCust = await ws.nextMessage(2000);
+      assert.equal(wsCust.type, 'customer:updated');
+      assert.equal(wsCust.tier, 'S');
       const wsNotif = await ws.nextMessage(2000);
       assert.equal(wsNotif.type, 'notification:created');
-      assert.equal(wsNotif.notification.payload.proposedTier, 'S');
+      assert.equal(wsNotif.notification.payload.toTier, 'S');
+      assert.equal(wsNotif.notification.isBroadcast, false);
 
       // Step 2: 17TRACK pushes Exception webhook to OMS -> OMS pushes to SCRM -> SCRM pins urgent red alert + WS!
       const t17Body = JSON.stringify({
