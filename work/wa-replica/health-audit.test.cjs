@@ -91,6 +91,65 @@ test('health-audit fails on epoch-ms waCursor and cursor ahead of waMaxSeq, warn
   }
 });
 
+test('health-audit validates crm.db invariants (healthy, warning on stale/single fail, error on >=3 fails & bad shipments_json)', () => {
+  const { openCrmDb } = require('./crm-hub-db.cjs');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'wa-audit-crm-'));
+  let db;
+  try {
+    const now = Date.now();
+    const iso = new Date(now).toISOString();
+    db = openCrmDb(path.join(dir, 'crm.db'));
+    db.prepare("INSERT OR REPLACE INTO crm_sync_state(key, value, updated_at) VALUES ('last_oms_cursor', '132', ?)").run(iso);
+    db.prepare("INSERT OR REPLACE INTO crm_sync_state(key, value, updated_at) VALUES ('last_oms_catchup', ?, ?)").run(
+      JSON.stringify({ at: new Date(now - 5 * 60000).toISOString(), ok: true, pulled: 2, lastCursor: 132, consecutiveFailures: 0, error: null }),
+      iso
+    );
+    db.prepare(`INSERT INTO crm_customers(id, created_at, updated_at) VALUES ('c1', ?, ?)`).run(iso, iso);
+    db.prepare(`
+      INSERT INTO scrm_orders_mirror(oms_order_id, customer_id, record_kind, store_id, store_domain, order_number, order_number_key, order_status, fulfillment_status, amount, currency, shipments_json, updated_at, synced_at)
+      VALUES ('o1', 'c1', 'order', 's0010', 'dalhoben.com', '#1', '1', 'paid', 'in_transit', '100.00', 'USD', ?, ?, ?)
+    `).run(JSON.stringify([{ trackingNumber: 'T1', events: [{ time: '2026-12-08T00:00:00Z', description: 'Scan' }] }]), iso, iso);
+    db.prepare(`
+      INSERT INTO scrm_orders_mirror(oms_order_id, customer_id, record_kind, store_id, store_domain, order_number, order_number_key, order_status, fulfillment_status, amount, currency, converted_order_id, updated_at, synced_at)
+      VALUES ('a1', 'c1', 'abandoned', 's0010', 'dalhoben.com', '#A1', 'A1', 'abandoned', 'unfulfilled', '100.00', 'USD', 'o1', ?, ?)
+    `).run(iso, iso);
+    db.close();
+    db = null;
+
+    const okRes = auditDataDir(dir, { now });
+    assert.equal(okRes.ok, true);
+    assert.deepEqual(okRes.warnings, []);
+    assert.equal(okRes.crm.cursor, 132);
+    assert.equal(okRes.crm.orders, 1);
+    assert.equal(okRes.crm.withEvents, 1);
+    assert.equal(okRes.crm.convAb, 1);
+
+    // 1 failure warns without failing; stale backup warns
+    const db2 = new DatabaseSync(path.join(dir, 'crm.db'));
+    db2.prepare("UPDATE crm_sync_state SET value = ? WHERE key = 'last_oms_catchup'").run(
+      JSON.stringify({ at: new Date(now - 2 * 60000).toISOString(), ok: false, consecutiveFailures: 1, error: 'HTTP 502' })
+    );
+    db2.close();
+    const warnRes = auditDataDir(dir, { now });
+    assert.equal(warnRes.ok, true);
+    assert(warnRes.warnings.some(w => w.includes('oms-catchup-failed(x1)')), warnRes.warnings.join('\n'));
+
+    // >=3 failures + corrupted shipments_json fail audit
+    const db3 = new DatabaseSync(path.join(dir, 'crm.db'));
+    db3.prepare("UPDATE crm_sync_state SET value = ? WHERE key = 'last_oms_catchup'").run(
+      JSON.stringify({ at: new Date(now - 2 * 60000).toISOString(), ok: false, consecutiveFailures: 3, error: 'HTTP 401' })
+    );
+    db3.prepare("UPDATE scrm_orders_mirror SET shipments_json = '{broken' WHERE oms_order_id = 'o1'").run();
+    db3.close();
+    const badRes = auditDataDir(dir, { now });
+    assert.equal(badRes.ok, false);
+    assert(badRes.errors.some(e => e.includes('oms-catchup-failed(x3)')), badRes.errors.join('\n'));
+    assert(badRes.errors.some(e => e.includes('malformed shipments_json rows=1')), badRes.errors.join('\n'));
+  } finally {
+    try { fs.rmSync(dir, { recursive: true, force: true, maxRetries: 6, retryDelay: 50 }); } catch {}
+  }
+});
+
 function startServe(env) {
   return new Promise((resolve, reject) => {
     const child = spawn(process.execPath, [path.join(__dirname, 'serve.cjs'), '0'], {

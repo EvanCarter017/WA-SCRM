@@ -32,6 +32,7 @@
     InTransit_CustomsReleased: '清关已放行',
     InTransit_Other: '干线运输中',
     OutForDelivery: '正在派送',
+    OutForDelivery_Other: '正在派送',
     AvailableForPickup: '待自提',
     Delivered_Other: '已签收',
     DeliveryFailure: '派送失败',

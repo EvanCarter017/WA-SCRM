@@ -7,7 +7,7 @@
  */
 
 const path = require('node:path');
-const { openCrmDb, runCrmHotBackup } = require('./crm-hub-db.cjs');
+const { openCrmDb, runCrmHotBackup, ensureDailyHotBackup } = require('./crm-hub-db.cjs');
 const { createCrmHubService } = require('./crm-hub-service.cjs');
 const { createCrmWsHub } = require('./crm-hub-ws.cjs');
 const { verifyHmacRequest } = require('./crm-hub-shared.cjs');
@@ -114,17 +114,32 @@ function createCrmHubApi({ dir, site, options = {} }) {
     canUserAccessCustomer: (user, customerId) => service.canUserAccessCustomer(user, customerId),
   });
 
-  // Background schedulers (cooldown promotion + 10m OMS catch-up + daily hot backup)
+  // Background schedulers (cooldown promotion + 10m OMS catch-up + resilient daily hot backup)
   const timers = [];
   if (options.enableTimers !== false) {
     const todoTickMs = options.todoPollMs ?? 5000;
     timers.push(setInterval(() => { try { service.processDueCooldownTodos(); } catch {} }, todoTickMs));
     if (omsBaseUrl) {
-      const initCatchUp = setTimeout(() => { service.catchUpFromOms().catch(() => {}); }, 2500);
+      const runScheduledCatchUp = () => {
+        service.catchUpFromOms().catch((err) => {
+          console.error(`[crm-hub] scheduled OMS catch-up failed: ${err?.message || String(err)}`);
+        });
+      };
+      const initCatchUp = setTimeout(runScheduledCatchUp, 2500);
       initCatchUp.unref();
-      timers.push(setInterval(() => { service.catchUpFromOms().catch(() => {}); }, options.omsCatchUpMs ?? 10 * 60 * 1000));
+      timers.push(setInterval(runScheduledCatchUp, options.omsCatchUpMs ?? 10 * 60 * 1000));
     }
-    timers.push(setInterval(() => { try { runCrmHotBackup(db, backupDir, 7); } catch {} }, 24 * 60 * 60 * 1000));
+    const runSafeBackup = (onlyIfStale) => {
+      try {
+        if (onlyIfStale) ensureDailyHotBackup(db, backupDir, 7);
+        else runCrmHotBackup(db, backupDir, 7);
+      } catch (err) {
+        console.error(`[crm-hub] hot backup failed: ${err?.message || String(err)}`);
+      }
+    };
+    const initBackup = setTimeout(() => runSafeBackup(true), options.startupBackupDelayMs ?? 15_000);
+    initBackup.unref();
+    timers.push(setInterval(() => runSafeBackup(false), 24 * 60 * 60 * 1000));
     for (const t of timers) t.unref();
   }
 

@@ -1942,3 +1942,56 @@ test('Bidirectional abandoned checkout recovery sets converted_order_id (paid-af
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('Sync resilience: catchUpFromOms persists last_oms_catchup (failure/recovery) and ensureDailyHotBackup skips when fresh', async () => {
+  const { ensureDailyHotBackup } = require('./crm-hub-db.cjs');
+  const dir = makeTempDir('wa-sync-res-');
+  let failMode = true;
+  const mockHq = http.createServer((req, res) => {
+    if (failMode) {
+      res.writeHead(502);
+      res.end('bad gateway');
+      return;
+    }
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ ok: true, items: [], nextCursor: 12, hasMore: false }));
+  });
+  await new Promise((r) => mockHq.listen(0, '127.0.0.1', r));
+  mockHq.unref();
+  const hqUrl = `http://127.0.0.1:${mockHq.address().port}`;
+  const app = await startTestScrmServer(dir, { omsBaseUrl: hqUrl, omsSecret: 'res-sec' });
+  try {
+    await assert.rejects(() => app.crmHub.service.catchUpFromOms(), /HTTP 502/);
+    const rowFail1 = JSON.parse(app.crmHub.db.prepare(`SELECT value FROM crm_sync_state WHERE key='last_oms_catchup'`).get().value);
+    assert.equal(rowFail1.ok, false);
+    assert.equal(rowFail1.consecutiveFailures, 1);
+    assert.match(rowFail1.error, /502/);
+
+    await assert.rejects(() => app.crmHub.service.catchUpFromOms(), /HTTP 502/);
+    const rowFail2 = JSON.parse(app.crmHub.db.prepare(`SELECT value FROM crm_sync_state WHERE key='last_oms_catchup'`).get().value);
+    assert.equal(rowFail2.consecutiveFailures, 2);
+
+    failMode = false;
+    const okRes = await app.crmHub.service.catchUpFromOms();
+    assert.equal(okRes.ok, true);
+    assert.equal(okRes.lastCursor, 12);
+    const rowOk = JSON.parse(app.crmHub.db.prepare(`SELECT value FROM crm_sync_state WHERE key='last_oms_catchup'`).get().value);
+    assert.equal(rowOk.ok, true);
+    assert.equal(rowOk.consecutiveFailures, 0);
+    assert.equal(rowOk.error, null);
+
+    // ensureDailyHotBackup runs once when absent, skips when fresh (<24h), runs again once stale
+    const bdir = path.join(dir, 'hot-baks');
+    const b1 = ensureDailyHotBackup(app.crmHub.db, bdir, 3);
+    assert.equal(b1.ran, true);
+    assert.equal(fs.existsSync(b1.file), true);
+    const b2 = ensureDailyHotBackup(app.crmHub.db, bdir, 3);
+    assert.equal(b2.ran, false);
+    const b3 = ensureDailyHotBackup(app.crmHub.db, bdir, 3, 1000, Date.now() + 5000);
+    assert.equal(b3.ran, true);
+  } finally {
+    await app.close();
+    mockHq.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

@@ -2654,47 +2654,74 @@ function createCrmHubService(db, opts = {}) {
     let cursor = curRow ? Number(curRow.value) || 0 : 0;
     let pulled = 0;
     let pages = 0;
-
-    while (pages < 100) {
-      pages += 1;
-      const candidates = [
-        `/wp-json/scrm-bridge/v1/orders?cursor=${cursor}&limit=100`,
-        `/api/oms/v1/orders/changes?cursor=${cursor}&limit=100`,
-      ];
-      let res = null;
-      for (const pathAndQuery of candidates) {
-        const headers = { Accept: 'application/json', ...signGetHeaders(customSecret, pathAndQuery) };
-        const controller = new AbortController();
-        const timer = setTimeout(() => controller.abort(), 15_000);
-        try {
-          res = await fetch(`${customBaseUrl.replace(/\/+$/, '')}${pathAndQuery}`, { method: 'GET', headers, signal: controller.signal });
-        } finally {
-          clearTimeout(timer);
-        }
-        if (res.status !== 404) break;
-      }
-      if (!res || !res.ok) throw new Error(`OMS catch-up HTTP ${res ? res.status : 'none'}`);
-      const data = await res.json();
-      const items = Array.isArray(data.items) ? data.items : [];
-      for (const ord of items) {
-        ingestOmsEvent({
-          eventId: null,
-          eventType: ord.recordKind === 'abandoned' ? 'oms.checkout.abandoned' : 'oms.order.upserted',
-          envelope: { order: ord, isHistoricalBackfill: Boolean(ord.isHistoricalBackfill), changeSeq: ord.changeSeq },
-        });
-        pulled += 1;
-      }
-      const nextCursor = Number(data.nextCursor || cursor);
-      if (nextCursor > cursor) {
-        cursor = nextCursor;
+    const writeCatchUpState = (ok, errMsg = null) => {
+      try {
+        const prevRow = db.prepare(`SELECT value FROM crm_sync_state WHERE key = 'last_oms_catchup'`).get();
+        const prevObj = prevRow ? safeJsonParse(prevRow.value, {}) : {};
+        const prevFails = Number(prevObj?.consecutiveFailures || 0);
+        const nowAt = new Date().toISOString();
+        const payload = {
+          at: nowAt,
+          ok: Boolean(ok),
+          pulled,
+          lastCursor: cursor,
+          pages,
+          consecutiveFailures: ok ? 0 : prevFails + 1,
+          error: ok ? null : String(errMsg || 'unknown error').slice(0, 240),
+        };
         db.prepare(`
-          INSERT INTO crm_sync_state(key, value, updated_at) VALUES ('last_oms_cursor', ?, ?)
+          INSERT INTO crm_sync_state(key, value, updated_at) VALUES ('last_oms_catchup', ?, ?)
           ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at
-        `).run(String(cursor), new Date().toISOString());
+        `).run(JSON.stringify(payload), nowAt);
+      } catch {}
+    };
+
+    try {
+      while (pages < 100) {
+        pages += 1;
+        const candidates = [
+          `/wp-json/scrm-bridge/v1/orders?cursor=${cursor}&limit=100`,
+          `/api/oms/v1/orders/changes?cursor=${cursor}&limit=100`,
+        ];
+        let res = null;
+        for (const pathAndQuery of candidates) {
+          const headers = { Accept: 'application/json', ...signGetHeaders(customSecret, pathAndQuery) };
+          const controller = new AbortController();
+          const timer = setTimeout(() => controller.abort(), 15_000);
+          try {
+            res = await fetch(`${customBaseUrl.replace(/\/+$/, '')}${pathAndQuery}`, { method: 'GET', headers, signal: controller.signal });
+          } finally {
+            clearTimeout(timer);
+          }
+          if (res.status !== 404) break;
+        }
+        if (!res || !res.ok) throw new Error(`OMS catch-up HTTP ${res ? res.status : 'none'}`);
+        const data = await res.json();
+        const items = Array.isArray(data.items) ? data.items : [];
+        for (const ord of items) {
+          ingestOmsEvent({
+            eventId: null,
+            eventType: ord.recordKind === 'abandoned' ? 'oms.checkout.abandoned' : 'oms.order.upserted',
+            envelope: { order: ord, isHistoricalBackfill: Boolean(ord.isHistoricalBackfill), changeSeq: ord.changeSeq },
+          });
+          pulled += 1;
+        }
+        const nextCursor = Number(data.nextCursor || cursor);
+        if (nextCursor > cursor) {
+          cursor = nextCursor;
+          db.prepare(`
+            INSERT INTO crm_sync_state(key, value, updated_at) VALUES ('last_oms_cursor', ?, ?)
+            ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at
+          `).run(String(cursor), new Date().toISOString());
+        }
+        if (!data.hasMore || items.length === 0) break;
       }
-      if (!data.hasMore || items.length === 0) break;
+      writeCatchUpState(true, null);
+      return { ok: true, pulled, lastCursor: cursor, pages };
+    } catch (err) {
+      writeCatchUpState(false, err?.message || String(err));
+      throw err;
     }
-    return { ok: true, pulled, lastCursor: cursor, pages };
   }
 
   async function refreshCustomerFingerprints(customerId, user) {

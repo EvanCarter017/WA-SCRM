@@ -8,6 +8,8 @@ const { DatabaseSync } = require('node:sqlite');
 
 const STUCK_SENDING_MS = 5 * 60 * 1000;
 const EPOCH_CURSOR_FLOOR = 1e12;
+const CRM_CATCHUP_STALE_MS = 35 * 60 * 1000;
+const CRM_BACKUP_STALE_MS = 36 * 60 * 60 * 1000;
 
 function discoverSites(dataDir) {
   const names = new Set();
@@ -107,20 +109,137 @@ function auditSite(dataDir, siteId, now) {
   return report;
 }
 
+function auditCrmDb(dataDir, now = Date.now()) {
+  const crmFile = path.join(dataDir, 'crm.db');
+  if (!fs.existsSync(crmFile)) return null;
+  const report = {
+    cursor: null,
+    orders: 0,
+    withEvents: 0,
+    activeAb: 0,
+    convAb: 0,
+    badShipmentsJson: 0,
+    catchUp: null,
+    backupCount: 0,
+    newestBackupAgeHrs: null,
+    errors: [],
+    warnings: [],
+  };
+  let db;
+  try {
+    db = new DatabaseSync(crmFile, { readOnly: true });
+    db.exec('PRAGMA busy_timeout = 2000');
+    const qc = db.prepare('PRAGMA quick_check(1)').get();
+    const qcVal = qc ? Object.values(qc)[0] : null;
+    if (qcVal !== 'ok') {
+      report.errors.push(`integrity=${String(qcVal)}`);
+    }
+    const tables = new Set(db.prepare("SELECT name FROM sqlite_master WHERE type='table'").all().map(r => r.name));
+    if (tables.has('crm_sync_state')) {
+      const curRow = db.prepare("SELECT value FROM crm_sync_state WHERE key = 'last_oms_cursor'").get();
+      if (curRow && curRow.value !== undefined && curRow.value !== null && curRow.value !== '') {
+        const cur = Number(curRow.value);
+        report.cursor = cur;
+        if (!Number.isFinite(cur) || cur < 0) {
+          report.errors.push(`invalid last_oms_cursor=${String(curRow.value)}`);
+        } else if (cur >= EPOCH_CURSOR_FLOOR) {
+          report.errors.push(`epoch-ms last_oms_cursor=${cur}`);
+        }
+      }
+      const cuRow = db.prepare("SELECT value FROM crm_sync_state WHERE key = 'last_oms_catchup'").get();
+      if (cuRow && cuRow.value) {
+        try {
+          const cu = JSON.parse(cuRow.value);
+          const atMs = Date.parse(cu.at || '');
+          const ageMin = Number.isFinite(atMs) ? Math.max(0, Math.round((now - atMs) / 60000)) : null;
+          const fails = Number(cu.consecutiveFailures || 0);
+          report.catchUp = { ok: Boolean(cu.ok), ageMin, pulled: Number(cu.pulled || 0), consecutiveFailures: fails };
+          if (!cu.ok) {
+            const msg = `oms-catchup-failed(x${Math.max(1, fails)}): ${String(cu.error || 'unknown').slice(0, 120)}`;
+            if (fails >= 3) report.errors.push(msg);
+            else report.warnings.push(msg);
+          } else if (Number.isFinite(atMs) && now - atMs > CRM_CATCHUP_STALE_MS) {
+            report.warnings.push(`oms-catchup-stale(${ageMin}m)`);
+          }
+        } catch {
+          report.warnings.push('invalid last_oms_catchup json');
+        }
+      }
+    }
+    if (tables.has('scrm_orders_mirror')) {
+      const rows = db.prepare('SELECT record_kind, converted_order_id, shipments_json FROM scrm_orders_mirror').all();
+      for (const r of rows) {
+        if (r.record_kind === 'abandoned') {
+          if (r.converted_order_id) report.convAb += 1;
+          else report.activeAb += 1;
+          continue;
+        }
+        report.orders += 1;
+        if (r.shipments_json) {
+          try {
+            const arr = JSON.parse(r.shipments_json);
+            if (!Array.isArray(arr)) {
+              report.badShipmentsJson += 1;
+            } else if (arr.some(s => s && Array.isArray(s.events) && s.events.length > 0)) {
+              report.withEvents += 1;
+            }
+          } catch {
+            report.badShipmentsJson += 1;
+          }
+        }
+      }
+      if (report.badShipmentsJson > 0) {
+        report.errors.push(`malformed shipments_json rows=${report.badShipmentsJson}`);
+      }
+    }
+  } catch (error) {
+    report.errors.push(`crm-db-error: ${error.code || error.message}`);
+  } finally {
+    try { db?.close(); } catch {}
+  }
+
+  const backupDir = path.join(dataDir, 'backups');
+  if (fs.existsSync(backupDir)) {
+    let newestMs = 0;
+    for (const f of fs.readdirSync(backupDir)) {
+      if (!f.startsWith('crm-backup-') || !f.endsWith('.db')) continue;
+      report.backupCount += 1;
+      try {
+        const mt = fs.statSync(path.join(backupDir, f)).mtimeMs;
+        if (mt > newestMs) newestMs = mt;
+      } catch {}
+    }
+    if (newestMs > 0) {
+      const ageHrs = Math.max(0, Math.round((now - newestMs) / 3600000));
+      report.newestBackupAgeHrs = ageHrs;
+      if (now - newestMs > CRM_BACKUP_STALE_MS) {
+        report.warnings.push(`crm-backup-stale(${ageHrs}h)`);
+      }
+    }
+  }
+  return report;
+}
+
 function auditDataDir(dataDir, { now = Date.now() } = {}) {
   const started = Date.now();
   const siteIds = discoverSites(dataDir);
   const sites = siteIds.map(id => auditSite(dataDir, id, now));
+  const crm = auditCrmDb(dataDir, now);
   const errors = [];
   const warnings = [];
   for (const s of sites) {
     for (const e of s.errors) errors.push(`${s.site}: ${e}`);
     for (const w of s.warnings) warnings.push(`${s.site}: ${w}`);
   }
+  if (crm) {
+    for (const e of crm.errors) errors.push(`crm: ${e}`);
+    for (const w of crm.warnings) warnings.push(`crm: ${w}`);
+  }
   return {
     ok: errors.length === 0,
     durationMs: Date.now() - started,
     sites,
+    crm,
     errors,
     warnings,
   };
@@ -134,8 +253,15 @@ if (require.main === module) {
     const extra = [...s.errors, ...s.warnings].join('; ');
     console.log(`[${tag}] site=${s.site} ver=${s.version ?? '-'} cursor=${s.waCursor ?? '-'} maxSeq=${s.waMaxSeq ?? '-'} accounts=${s.waAccounts}${extra ? ' | ' + extra : ''}`);
   }
+  if (result.crm) {
+    const c = result.crm;
+    const tag = c.errors.length ? 'FAIL' : c.warnings.length ? 'WARN' : 'OK  ';
+    const cuTxt = c.catchUp ? `${c.catchUp.ok ? 'ok' : 'err'}(${c.catchUp.ageMin ?? '-'}m)` : '-';
+    const extra = [...c.errors, ...c.warnings].join('; ');
+    console.log(`[${tag}] crm cursor=${c.cursor ?? '-'} orders=${c.orders} withEvents=${c.withEvents} activeAb=${c.activeAb} convAb=${c.convAb} catchup=${cuTxt} backups=${c.backupCount}${extra ? ' | ' + extra : ''}`);
+  }
   console.log(`health-audit ${result.ok ? 'PASS' : 'FAIL'} sites=${result.sites.length} errors=${result.errors.length} warnings=${result.warnings.length} ms=${result.durationMs}`);
   process.exit(result.ok ? 0 : 1);
 }
 
-module.exports = { auditDataDir, auditSite, discoverSites };
+module.exports = { auditDataDir, auditSite, auditCrmDb, discoverSites };

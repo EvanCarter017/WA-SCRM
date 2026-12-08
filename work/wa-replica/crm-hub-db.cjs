@@ -380,9 +380,30 @@ function runCrmHotBackup(db, backupDir, keepDays = 7) {
   return target;
 }
 
+function ensureDailyHotBackup(db, backupDir, keepDays = 7, maxAgeMs = 24 * 60 * 60 * 1000, nowMs = Date.now()) {
+  let newestMs = 0;
+  if (fs.existsSync(backupDir)) {
+    const files = fs
+      .readdirSync(backupDir)
+      .filter((f) => f.startsWith('crm-backup-') && f.endsWith('.db'));
+    for (const f of files) {
+      try {
+        const st = fs.statSync(path.join(backupDir, f));
+        if (st.mtimeMs > newestMs) newestMs = st.mtimeMs;
+      } catch {}
+    }
+  }
+  if (newestMs > 0 && nowMs - newestMs < maxAgeMs) {
+    return { ran: false, ageMs: nowMs - newestMs, newestMs };
+  }
+  const file = runCrmHotBackup(db, backupDir, keepDays);
+  return { ran: true, file };
+}
+
 module.exports = {
   openCrmDb,
   seedPresetStores,
   withTransaction,
   runCrmHotBackup,
+  ensureDailyHotBackup,
 };
