@@ -4130,7 +4130,7 @@ function lcParseDeepLinkPhone(rawPhone, { countryHint = '', hadRawPlus = false }
     } else if (tab === 'orders') {
       const os = cust.orderSummary || { paidCount: 0, totalSpent: '0.00', activeAbandonedCount: 0, inTransitOrExceptionCount: 0 };
       const orders = (cust.orders || []).slice(0, 8);
-      const stMap = { unfulfilled: '待发货', label_created: '已出单号', in_transit: '运输中', out_for_delivery: '派送中', delivered: '已妥投', exception: '物流异常', expired: '物流超时' };
+      const stMap = { unfulfilled: '待发货', label_created: '已出单号', in_transit: '运输中', out_for_delivery: '派送中', delivered: '已妥投', exception: '物流异常', expired: '物流超时', archived: '物流未同步' };
       box.innerHTML = `
         <div class="wa-info-crm-head">
           <strong>订单汇总</strong>
@@ -4145,12 +4145,20 @@ function lcParseDeepLinkPhone(rawPhone, { countryHint = '', hadRawPlus = false }
         ${orders.length ? orders.map(o => {
           const isAb = o.recordKind === 'abandoned' && !o.convertedOrderId;
           const sh = (o.shipments || [])[0];
+          const shTrackUrl = sh ? (sh.trackingUrl || (sh.trackingNumber ? `https://t.17track.net/en#nums=${encodeURIComponent(sh.trackingNumber)}` : '')) : '';
           const fillTxt = isAb && o.checkoutUrl
             ? `Hi ${cust.name || ''}, here is your checkout link (${o.currency} ${o.amount}): ${o.checkoutUrl}`.trim()
-            : sh ? `${o.orderNumber} (${sh.carrier || 'Carrier'} ${sh.trackingNumber}): ${sh.lastEventText || stMap[sh.status] || sh.status}` : '';
+            : sh
+              ? ((sh.status === 'archived' || (o.orderRelationType === 'legacy_backfill' && !(sh.events || []).length))
+                ? `${o.orderNumber} (${sh.carrier || 'Carrier'} ${sh.trackingNumber}): ${shTrackUrl}`.trim()
+                : `${o.orderNumber} (${sh.carrier || 'Carrier'} ${sh.trackingNumber}): ${sh.lastEventText || stMap[sh.status] || sh.status}`)
+              : '';
+          const relSuffix = o.orderRelationType === 'reship'
+            ? ' · 售后补发'
+            : (o.orderRelationType === 'chat_sale' ? ' · 私域成交' : (o.orderRelationType === 'legacy_backfill' ? ' · 老站补录' : ''));
           return `<div class="wa-info-order-card${isAb ? ' is-abandoned' : ''}">
             <div class="wa-info-order-top"><strong>${esc(o.orderNumber || o.checkoutId)}</strong><span>$${esc(o.amount)}</span></div>
-            <div class="wa-info-quiet">${esc(o.storeDomain)} · ${esc(isAb ? '未付弃单' : (stMap[o.fulfillmentStatus] || o.fulfillmentStatus || '处理中'))}${o.orderRelationType === 'reship' ? ' · 售后补发' : (o.orderRelationType === 'chat_sale' ? ' · 私域成交' : '')}</div>
+            <div class="wa-info-quiet">${esc(o.storeDomain)} · ${esc(isAb ? '未付弃单' : (stMap[o.fulfillmentStatus] || o.fulfillmentStatus || '处理中'))}${relSuffix}</div>
             ${sh ? `<div class="wa-info-quiet">${esc(sh.carrier || '')} ${esc(sh.trackingNumber)}</div>` : ''}
             ${fillTxt ? `<button type="button" class="wa-info-fill-btn" data-wa-fill-text="${esc(fillTxt)}">${isAb ? '填入恢复链接' : '填入物流状态'}</button>` : ''}
           </div>`;

@@ -3817,6 +3817,9 @@ svg.tech-viz-ring { width:72px; height:72px; min-width:72px; min-height:72px; fl
 .crm2-pill.is-in_transit, .crm2-pill.is-out_for_delivery, .crm2-pill.is-label_created, .crm2-pill.is-email-only { background:#e0f2fe; color:#0369a1; }
 .crm2-pill.is-reship { background:#f3e8ff; color:#7e22ce; }
 .crm2-pill.is-unfulfilled { background:#f1f5f9; color:#475569; }
+.crm2-pill.is-archived { background:#f1f5f9; border:1px solid #cbd5e1; color:#475569; }
+.crm2-archived-note { margin-top:6px; padding:6px 10px; border-radius:7px; background:#f8fafc; border:1px dashed #cbd5e1; color:#475569; font-size:12px; line-height:1.45; }
+.crm2-parcel.is-archived { background:#fafafa; border-style:dashed; }
 .crm2-pill.is-cross { background:#fff7ed; border:1px solid #fed7aa; color:#c2410c; font-size:10px; padding:1px 5px; }
 .crm2-pill.is-email-sm { background:#f0f9ff; border:1px solid #bae6fd; color:#0369a1; font-size:10px; padding:1px 5px; }
 .crm2-kpi-strip { display:grid; grid-template-columns:repeat(4, minmax(0,1fr)); gap:8px; margin-bottom:12px; }

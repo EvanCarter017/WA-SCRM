@@ -37,7 +37,7 @@ const TEAM_ASSET_KEY = 'team_asset_v1';
 const ABANDONED_RECOVERY_KEY = 'abandoned_recovery_backfill_v1';
 const ABANDONED_CLOCK_SKEW_MS = 5 * 60 * 1000;
 const VALID_MANUAL_CURRENCIES = new Set(['USD', 'EUR', 'GBP', 'CAD', 'AUD']);
-const VALID_MANUAL_FULFILL = new Set(['delivered', 'in_transit', 'label_created', 'unfulfilled']);
+const VALID_MANUAL_FULFILL = new Set(['delivered', 'in_transit', 'label_created', 'unfulfilled', 'archived']);
 
 function extractDwellSeconds(snap) {
   if (!snap || typeof snap !== 'object') return 0;
@@ -117,7 +117,7 @@ function normalizeShipmentStatus(raw, fallback = 'label_created') {
   const s = String(raw || '').trim();
   if (!s) return fallback;
   const low = s.toLowerCase().replace(/[\s-]+/g, '_');
-  if (['unfulfilled', 'label_created', 'in_transit', 'out_for_delivery', 'delivered', 'exception', 'expired'].includes(low)) {
+  if (['unfulfilled', 'label_created', 'in_transit', 'out_for_delivery', 'delivered', 'exception', 'expired', 'archived'].includes(low)) {
     return low;
   }
   if (low === 'notfound' || low === 'not_found' || low === 'inforeceived' || low === 'info_received' || low === 'pending') return 'label_created';
@@ -291,6 +291,7 @@ function deriveOrderFulfillmentFromShipments(shipments, fallback = 'unfulfilled'
   if (statuses.includes('in_transit')) return 'in_transit';
   if (statuses.includes('label_created')) return 'label_created';
   if (statuses.every((s) => s === 'delivered')) return 'delivered';
+  if (statuses.every((s) => s === 'archived')) return 'archived';
   return fallback || statuses[0] || 'unfulfilled';
 }
 

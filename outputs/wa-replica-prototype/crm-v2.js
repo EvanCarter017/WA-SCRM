@@ -20,6 +20,7 @@
     delivered: '已妥投',
     exception: '物流异常',
     expired: '物流超时',
+    archived: '物流未同步',
   };
   const SUBSTATUS_ZH = {
     InfoReceived: '已收到运单信息',
@@ -1757,12 +1758,12 @@
       if (shipments.length > 0) {
         for (const sh of shipments) {
           const sst = String(sh?.status || o.fulfillmentStatus || 'label_created').toLowerCase();
-          if (sst === 'delivered') continue;
+          if (sst === 'delivered' || sst === 'archived') continue;
           transitEntries.push({ order: o, shipment: sh, status: sst, isManualOrd });
         }
       } else {
         const fst = String(o.fulfillmentStatus || 'unfulfilled').toLowerCase();
-        if (fst !== 'delivered') {
+        if (fst !== 'delivered' && fst !== 'archived') {
           transitEntries.push({ order: o, shipment: null, status: fst, isManualOrd });
         }
       }
@@ -1858,6 +1859,9 @@
           const shipments = o.shipments || [];
           const firstEvAt = shipments[0]?.lastEventAt || shipments[0]?.events?.[0]?.time || null;
           const isCancelledOrRefunded = o.orderStatus === 'cancelled' || o.orderStatus === 'refunded';
+          const ordFulfillLow = String(o.fulfillmentStatus || 'unfulfilled').toLowerCase();
+          const isArchivedOrd = ordFulfillLow === 'archived';
+          const isLegacyBackfill = o.orderRelationType === 'legacy_backfill';
           const orderDates = [];
           if (isManualOrd) {
             orderDates.push(`付款日：${String(o.paidAt || o.placedAt || '').slice(0, 10) || '—'}`);
@@ -1865,50 +1869,63 @@
             orderDates.push(`下单：${fmtShortTime(o.placedAt)}`);
             if (o.paidAt && fmtMonthDay(o.paidAt) !== fmtMonthDay(o.placedAt)) orderDates.push(`付款：${fmtShortTime(o.paidAt)}`);
             if (o.shippedAt) orderDates.push(`发货：${fmtShortTime(o.shippedAt)}`);
-            if (o.deliveredAt) orderDates.push(`签收：${fmtShortTime(o.deliveredAt)}`);
+            if (o.deliveredAt && !isArchivedOrd) orderDates.push(`签收：${fmtShortTime(o.deliveredAt)}`);
           }
           const shipHtml = shipments.length
             ? shipments.map((sh) => {
                 const sst = String(sh.status || o.fulfillmentStatus || 'label_created').toLowerCase();
+                const isArchivedParcel = sst === 'archived' || isArchivedOrd;
                 const isActiveParcel = ['exception', 'expired', 'out_for_delivery', 'in_transit'].includes(sst);
                 const isAlertParcel = sst === 'exception' || sst === 'expired';
                 const trackUrl = sh.trackingUrl || `https://t.17track.net/en#nums=${encodeURIComponent(sh.trackingNumber || '')}`;
-                const statusMsg = `${o.orderNumber} (${sh.carrier || 'Carrier'} ${sh.trackingNumber}): ${sh.lastEventText || FULFILL_ZH[sst] || sst || 'In transit'} ${trackUrl}`;
                 const evs = Array.isArray(sh.events) ? sh.events : [];
+                const statusMsg = (isArchivedParcel || (isLegacyBackfill && evs.length === 0))
+                  ? `${o.orderNumber} (${sh.carrier || 'Carrier'} ${sh.trackingNumber}): ${trackUrl}`
+                  : `${o.orderNumber} (${sh.carrier || 'Carrier'} ${sh.trackingNumber}): ${sh.lastEventText || FULFILL_ZH[sst] || sst || 'In transit'} ${trackUrl}`;
                 const subTxt = fmtSubStatus(sh.subStatus);
                 const etaTxt = fmtEtaDate(sh.estimatedDelivery);
-                return `<div class="crm2-parcel${isAlertParcel ? ' is-alert' : ''}">
+                const noEvHint = isArchivedParcel
+                  ? '老站未接入 17TRACK 自动追踪 · 如需核实真实签收或异常请点「17TRACK」'
+                  : (isLegacyBackfill
+                    ? '老站单无 17TRACK 中转节点 · 可点「17TRACK」外链查看'
+                    : '暂无详细中转节点 · 可点「刷新物流」或 17TRACK 查看');
+                return `<div class="crm2-parcel${isAlertParcel ? ' is-alert' : ''}${isArchivedParcel ? ' is-archived' : ''}">
                   <div class="crm2-parcel-head">
                     <div class="crm2-parcel-title">
                       <strong>${esc(sh.carrier || '承运商')} <code>${esc(sh.trackingNumber)}</code></strong>
                       <span class="crm2-pill is-${esc(sst)}">${esc(FULFILL_ZH[sst] || sst || '已出单号')}</span>
                       ${subTxt ? `<span class="crm2-substatus-pill">${esc(subTxt)}</span>` : ''}
-                      ${etaTxt && sst !== 'delivered' ? `<span class="crm2-eta-pill">预计 ${esc(etaTxt)}</span>` : ''}
+                      ${etaTxt && sst !== 'delivered' && !isArchivedParcel ? `<span class="crm2-eta-pill">预计 ${esc(etaTxt)}</span>` : ''}
                     </div>
                     <div class="crm2-btn-row">
                       <button type="button" class="crm2-btn crm2-btn-sm" data-crm2-copy="${esc(sh.trackingNumber)}">复制单号</button>
                       <button type="button" class="crm2-btn crm2-btn-sm" data-crm2-fill="${esc(statusMsg)}">发送物流</button>
-                      ${sh.trackingNumber ? `<button type="button" class="crm2-btn crm2-btn-sm" data-crm2-refresh-track="${esc(o.omsOrderId)}">刷新物流</button>` : ''}
+                      ${sh.trackingNumber && !isArchivedParcel ? `<button type="button" class="crm2-btn crm2-btn-sm" data-crm2-refresh-track="${esc(o.omsOrderId)}">刷新物流</button>` : ''}
                       <a class="crm2-btn crm2-btn-sm" href="${esc(trackUrl)}" target="_blank" rel="noopener noreferrer">17TRACK</a>
                     </div>
                   </div>
-                  ${sh.lastEventText ? `<div class="crm2-parcel-last">${esc(sh.lastEventText)} <span class="crm2-muted">${esc(fmtShortTime(sh.lastEventAt))}</span></div>` : ''}
+                  ${sh.lastEventText ? `<div class="crm2-parcel-last">${esc(sh.lastEventText)}${sh.lastEventAt ? ` <span class="crm2-muted">${esc(fmtShortTime(sh.lastEventAt))}</span>` : ''}</div>` : ''}
                   ${evs.length
                     ? `<details class="crm2-tl-details"${isActiveParcel ? ' open' : ''}>
                         <summary>${isActiveParcel ? '物流轨迹' : '展开完整轨迹'} (${evs.length} 条)</summary>
                         ${renderCheckpointListHtml(evs, isAlertParcel)}
                       </details>`
-                    : `<div class="crm2-transit-hint">暂无详细中转节点 · 可点「刷新物流」或 17TRACK 查看</div>`}
+                    : `<div class="crm2-transit-hint">${noEvHint}</div>`}
                 </div>`;
               }).join('')
-            : '<div class="crm2-muted" style="margin-top:6px">暂未回传运单号</div>';
+            : (isArchivedOrd ? '' : '<div class="crm2-muted" style="margin-top:6px">暂未回传运单号</div>');
 
           const delManualBtn = isManualOrd && isSupervisorOrAdmin()
             ? `<button type="button" class="crm2-btn crm2-btn-danger crm2-btn-sm" data-crm2-del-manual-order="${esc(o.omsOrderId)}" data-ord-num="${esc(o.orderNumber)}" data-crm2-tip="删除补录订单" data-crm2-tip-sub="仅主管 / 管理员可操作，自动同步单不可删">删除</button>`
             : '';
           const ordBucket = isCancelledOrRefunded
             ? 'other'
-            : (String(o.fulfillmentStatus || 'unfulfilled').toLowerCase() === 'delivered' ? 'delivered' : 'active');
+            : (ordFulfillLow === 'delivered' ? 'delivered' : (isArchivedOrd ? 'archived' : 'active'));
+          const progressOrArchiveHtml = isCancelledOrRefunded
+            ? ''
+            : (isArchivedOrd
+              ? `<div class="crm2-archived-note" data-crm2-archived-note>${shipments.length ? '老站归档 · 仅同步下单/付款与运单号，未同步真实物流状态（不作为已签收依据，请以 17TRACK 为准）' : '老站归档 · 源表未附运单号与物流状态'}</div>`
+              : renderStepBarHtml(o.fulfillmentStatus, { placedAt: o.placedAt, shippedAt: o.shippedAt, deliveredAt: o.deliveredAt, lastEventAt: firstEvAt }));
           return `<div class="crm2-order-card${isManualOrd ? ' is-manual' : ''}${(o.fulfillmentStatus === 'exception' || o.fulfillmentStatus === 'expired') ? ' is-alert' : ''}" data-crm2-ord-bucket="${ordBucket}">
             <div class="crm2-order-head">
               <div><span class="crm2-store-tag">${esc(isManualOrd ? (o.storeDomain || (o.orderRelationType === 'legacy_backfill' ? '老站历史' : 'WA 聊单')) : `${o.storeId} · ${o.storeDomain}`)}</span> <strong>${esc(o.orderNumber)}</strong> ${relBadge}</div>
@@ -1921,7 +1938,7 @@
             </div>
             <div class="crm2-muted">商品：${esc(itemsText)}${o.paymentMethod ? ` · ${esc(o.paymentMethod)}` : ''}</div>
             <div class="crm2-order-dates">${orderDates.map((d) => `<span>${esc(d)}</span>`).join('')}</div>
-            ${!isCancelledOrRefunded ? renderStepBarHtml(o.fulfillmentStatus, { placedAt: o.placedAt, shippedAt: o.shippedAt, deliveredAt: o.deliveredAt, lastEventAt: firstEvAt }) : ''}
+            ${progressOrArchiveHtml}
             ${isManualOrd && o.note ? `<div class="crm2-muted" style="margin-top:4px">${esc(o.note)}</div>` : ''}
             ${childrenHtml}
             ${isManualOrd ? '' : shipHtml}
@@ -2009,11 +2026,16 @@
     const showPanel = (name) => activeTab === 'all' || activeTab === name;
     const activeFormalCnt = formalOrders.filter((o) => {
       const ost = String(o.orderStatus || '').toLowerCase();
-      return ost !== 'cancelled' && ost !== 'refunded' && String(o.fulfillmentStatus || 'unfulfilled').toLowerCase() !== 'delivered';
+      const fst = String(o.fulfillmentStatus || 'unfulfilled').toLowerCase();
+      return ost !== 'cancelled' && ost !== 'refunded' && fst !== 'delivered' && fst !== 'archived';
     }).length;
     const deliveredFormalCnt = formalOrders.filter((o) => {
       const ost = String(o.orderStatus || '').toLowerCase();
       return ost !== 'cancelled' && ost !== 'refunded' && String(o.fulfillmentStatus || '').toLowerCase() === 'delivered';
+    }).length;
+    const archivedFormalCnt = formalOrders.filter((o) => {
+      const ost = String(o.orderStatus || '').toLowerCase();
+      return ost !== 'cancelled' && ost !== 'refunded' && String(o.fulfillmentStatus || '').toLowerCase() === 'archived';
     }).length;
     const ordTabBadge = formalOrders.length + abandonedList.length;
     const fpCount = (c.fingerprints || []).length;
@@ -2216,6 +2238,7 @@
                 <span>履约状态</span>
                 <select name="fulfillmentStatus" class="crm2-select">
                   <option value="delivered" selected>已妥投</option>
+                  <option value="archived">物流未同步（老站归档）</option>
                   <option value="in_transit">运输中</option>
                   <option value="label_created">已出单号</option>
                   <option value="unfulfilled">待发货</option>
@@ -2259,6 +2282,7 @@
                 <button type="button" class="crm2-subchip${state.profileOrderFilter === 'active' ? ' active' : ''}" data-crm2-ord-filter="active">在途 / 待发 <b>${activeFormalCnt}</b></button>
                 <button type="button" class="crm2-subchip${state.profileOrderFilter === 'abandoned' ? ' active' : ''}" data-crm2-ord-filter="abandoned">待转化弃单 <b>${abandonedList.length}</b></button>
                 <button type="button" class="crm2-subchip${state.profileOrderFilter === 'delivered' ? ' active' : ''}" data-crm2-ord-filter="delivered">已妥投 <b>${deliveredFormalCnt}</b></button>
+                ${archivedFormalCnt ? `<button type="button" class="crm2-subchip${state.profileOrderFilter === 'archived' ? ' active' : ''}" data-crm2-ord-filter="archived">老站归档 <b>${archivedFormalCnt}</b></button>` : ''}
               </div>`
             : ''}
           <div id="crm2-orders-list-wrap">
@@ -2361,7 +2385,7 @@
     };
 
     const applyOrderSubFilter = (nextF) => {
-      const f = ['all', 'active', 'abandoned', 'delivered'].includes(nextF) ? nextF : 'all';
+      const f = ['all', 'active', 'abandoned', 'delivered', 'archived'].includes(nextF) ? nextF : 'all';
       state.profileOrderFilter = f;
       box.querySelectorAll('[data-crm2-ord-filter]').forEach((b) => b.classList.toggle('active', b.dataset.crm2OrdFilter === f));
       const wrap = box.querySelector('#crm2-orders-list-wrap');

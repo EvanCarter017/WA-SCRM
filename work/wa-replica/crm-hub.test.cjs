@@ -1995,3 +1995,103 @@ test('Sync resilience: catchUpFromOms persists last_oms_catchup (failure/recover
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('Archived legacy backfill orders preserve paid metrics & S-tier while staying out of transit/alert counts and upgrade cleanly on live tracking', async () => {
+  const dir = makeTempDir('wa-arch-');
+  let hqResp = {
+    shipment: {
+      trackingNumber: '879000117777',
+      carrier: 'FedEx',
+      status: 'delivered',
+      lastEventAt: '2026-12-08T14:00:00.000Z',
+      lastEventText: 'Delivered at FedEx station',
+      events: [{ time: '2026-12-08T14:00:00.000Z', location: 'Lares, PR', description: 'Delivered at FedEx station' }],
+    },
+  };
+  const mockHq = http.createServer((req, res) => {
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify(hqResp));
+  });
+  await new Promise((r) => mockHq.listen(0, '127.0.0.1', r));
+  mockHq.unref();
+  const hqUrl = `http://127.0.0.1:${mockHq.address().port}`;
+  const app = await startTestScrmServer(dir, { omsBaseUrl: hqUrl, omsSecret: 'arch-sec' });
+  try {
+    const res = app.crmHub.service.ingestOmsEvent({
+      eventId: 'ev_legacy_arch_1',
+      eventType: 'hq.order.upserted',
+      envelope: {
+        storeId: 'legacy_shopvialcove',
+        storeDomain: 'shopvialcove.com',
+        isHistoricalBackfill: true,
+        order: {
+          id: 'legacy:paid_arch_1',
+          recordKind: 'order',
+          orderNumber: '239158-999001',
+          orderRelationType: 'legacy_backfill',
+          orderStatus: 'paid',
+          fulfillmentStatus: 'archived',
+          amount: '220.35',
+          currency: 'USD',
+          placedAt: '2026-11-01T23:35:48.000Z',
+          paidAt: '2026-11-01T23:37:33.000Z',
+          deliveredAt: null,
+          updatedAt: '2026-11-01T23:37:33.000Z',
+          customerIdentity: { phone: '+19395559001', name: 'Arch Test Buyer' },
+          shipments: [{
+            trackingNumber: '879000117777',
+            carrier: 'FedEx',
+            status: 'archived',
+            lastEventAt: null,
+            lastEventText: '老站历史单归档 · 未同步物流状态（如需核实请点 17TRACK）',
+            events: [],
+          }],
+        },
+      },
+    });
+    assert.equal(res.todosChanged.length, 0, 'archived legacy order emits zero todos');
+    const sup = { username: 'admin', role: 'admin', name: 'Admin' };
+    const detail = app.crmHub.service.getCustomer360(res.customerId, sup);
+    assert.equal(detail.customerStatus, 'converted');
+    assert.equal(detail.orderSummary.paidCount, 1);
+    assert.equal(detail.orderSummary.totalSpent, '220.35');
+    assert.equal(detail.orderSummary.inTransitOrExceptionCount, 0, 'archived order excluded from inTransitOrExceptionCount');
+    const ord = detail.orders.find((o) => o.omsOrderId === 'legacy:paid_arch_1');
+    assert.equal(ord.fulfillmentStatus, 'archived');
+    assert.equal(ord.deliveredAt, null);
+    assert.equal(ord.shipments[0].status, 'archived');
+
+    // Manual legacy backfill accepts fulfillmentStatus='archived' with deliveredAt=null and promotes to S
+    const man = app.crmHub.service.createManualOrder(res.customerId, {
+      orderType: 'legacy_backfill',
+      placedDate: '2026-10-15',
+      amount: 100,
+      fulfillmentStatus: 'archived',
+      orderNumber: 'OLD-ARCH-1',
+    }, sup);
+    assert.equal(man.customer.tier, 'S');
+    const manOrd = man.customer.orders.find((o) => o.orderNumber === 'OLD-ARCH-1');
+    assert.equal(manOrd.fulfillmentStatus, 'archived');
+    assert.equal(manOrd.deliveredAt, null);
+    assert.equal(man.customer.orderSummary.inTransitOrExceptionCount, 0);
+
+    // Directory list shows archived status without logistics_alert flag
+    const list = app.crmHub.service.listCustomers({ q: '239158-999001' }, sup);
+    assert.equal(list.items.length, 1);
+    assert.equal(list.items[0].latestFulfillmentStatus, 'archived');
+    const alerts = app.crmHub.service.listCustomers({ filter: 'logistics_alert', q: '239158-999001' }, sup);
+    assert.equal(alerts.items.length, 0);
+
+    // If real 17TRACK tracking later becomes available, refresh upgrades archived -> delivered seamlessly
+    const ref = await app.crmHub.service.refreshOrderTracking('legacy:paid_arch_1', sup);
+    assert.equal(ref.ok, true);
+    assert.equal(ref.fulfillmentStatus, 'delivered');
+    const ordAfter = ref.customer.orders.find((o) => o.omsOrderId === 'legacy:paid_arch_1');
+    assert.equal(ordAfter.deliveredAt, '2026-12-08T14:00:00.000Z');
+    assert.equal(ordAfter.shipments[0].events.length, 1);
+  } finally {
+    await app.close();
+    mockHq.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
