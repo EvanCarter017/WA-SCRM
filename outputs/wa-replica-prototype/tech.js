@@ -1055,9 +1055,9 @@
       ${watchedHtml}
       ${signalsHtml}
       <div class="fid-master-openwa-meta">
-        <span>当前基线：<strong>${esc(m.pinnedTag || 'v0.35.0')}</strong></span>
+        <span>当前基线：<strong>${esc(m.pinnedTag || 'v0.36.0')}</strong></span>
         <span>补丁版本：<code>${esc(m.patchVersion || 'ctwa-referral-v3')}</code></span>
-        <span>配置镜像：<code>${esc(m.configuredImage || 'wa-scrm-openwa:0.35.0-ctwa')}</code></span>
+        <span>配置镜像：<code>${esc(m.configuredImage || 'wa-scrm-openwa:0.36.0-ctwa')}</code></span>
         ${eff.latestTag ? `<span>上游最新：<strong>${esc(eff.latestTag)}</strong>${eff.latestPublishedAt ? `（${esc(String(eff.latestPublishedAt).slice(0, 10))}）` : ''}</span>` : ''}
         <span>上次检查：${esc(fmtDate(m.checkedAt))}${m.cached ? '（缓存）' : ''}</span>
       </div>

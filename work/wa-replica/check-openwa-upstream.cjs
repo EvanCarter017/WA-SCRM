@@ -10,10 +10,10 @@ const CACHE_TTL_MS = 6 * 60 * 60 * 1000;
 const FETCH_TIMEOUT_MS = 8000;
 const FALLBACK_MANIFEST = {
   repo: 'rmyndharis/OpenWA',
-  pinnedVersion: '0.35.0',
-  pinnedTag: 'v0.35.0',
-  baseImage: 'ghcr.io/rmyndharis/openwa:0.35.0@sha256:9fd6fa75f4ab615ad7860416918bb2a7fc1449c2306154cefa229528b637346e',
-  patchedImage: 'wa-scrm-openwa:0.35.0-ctwa',
+  pinnedVersion: '0.36.0',
+  pinnedTag: 'v0.36.0',
+  baseImage: 'ghcr.io/rmyndharis/openwa:0.36.0@sha256:95e432943dfcbcfe3bf70cee5089ae49f7db6e98bd0fc01c4818331690eaef7d',
+  patchedImage: 'wa-scrm-openwa:0.36.0-ctwa',
   patchVersion: 'ctwa-referral-v3',
   patchSummary: 'Passthrough WhatsApp Web ctwaContext / entryPointConversionSource/App as message.adReferral, lazy-load forwarding module, and trigger on-demand primary-phone history sync during deep backfill.',
   patchedDistFiles: ['dist/engine/adapters/message-mapper.js', 'dist/engine/adapters/wwebjs-messaging.js', 'node_modules/whatsapp-web.js/src/util/Injected/Utils.js'],

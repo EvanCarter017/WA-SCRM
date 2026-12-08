@@ -1277,8 +1277,8 @@ test('GET /api/auth/openwa-monitor restricts access to tech & admin, blocks agen
       return {
         status: 200,
         json: async () => [
-          { tag_name: 'v0.36.0', name: 'v0.36.0', draft: false, prerelease: false, published_at: '2026-12-10T12:37:27Z', html_url: 'https://github.com/rmyndharis/OpenWA/releases/tag/v0.36.0', body: 'Engine updates' },
-          { tag_name: 'v0.35.0', name: 'v0.35.0', draft: false, prerelease: false, published_at: '2026-12-03T13:03:15Z', html_url: 'https://github.com/rmyndharis/OpenWA/releases/tag/v0.35.0', body: 'Base' },
+          { tag_name: 'v0.37.0', name: 'v0.37.0', draft: false, prerelease: false, published_at: '2026-12-15T12:37:27Z', html_url: 'https://github.com/rmyndharis/OpenWA/releases/tag/v0.37.0', body: 'Engine updates' },
+          { tag_name: 'v0.36.0', name: 'v0.36.0', draft: false, prerelease: false, published_at: '2026-12-07T18:59:31Z', html_url: 'https://github.com/rmyndharis/OpenWA/releases/tag/v0.36.0', body: 'Base' },
         ],
       };
     }
@@ -1310,8 +1310,8 @@ test('GET /api/auth/openwa-monitor restricts access to tech & admin, blocks agen
     const r1 = await call('/api/auth/openwa-monitor', { base, cookie: techCookie });
     assert.equal(r1.status, 200);
     assert.equal(r1.json.ok, true);
-    assert.equal(r1.json.pinnedVersion, '0.35.0');
-    assert.equal(r1.json.latestTag, 'v0.36.0');
+    assert.equal(r1.json.pinnedVersion, '0.36.0');
+    assert.equal(r1.json.latestTag, 'v0.37.0');
     assert.equal(r1.json.releasesBehind, 1);
     assert.equal(githubCalls, 1);
 
