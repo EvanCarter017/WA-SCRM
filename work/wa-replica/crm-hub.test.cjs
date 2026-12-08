@@ -1809,3 +1809,136 @@ test('T-12 logistics hardening: shipment events[] merge guard, >14d internationa
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('Bidirectional abandoned checkout recovery sets converted_order_id (paid-after, paid-before race, explicit convertedOrderId & one-time backfill)', async () => {
+  const dir = makeTempDir('wa-ab-rec-');
+  const app = await startTestScrmServer(dir);
+  try {
+    const now = Date.now();
+    const iso = (deltaMs) => new Date(now + deltaMs).toISOString();
+
+    // Case A: Abandoned arrives first -> $0 reship must NOT convert -> older paid order must NOT convert -> newer paid order DOES convert
+    app.crmHub.service.ingestOmsEvent({
+      eventId: 'ev_rec_a_ab',
+      eventType: 'checkout.abandoned',
+      envelope: {
+        storeId: 's0009', storeDomain: 'korgavex.com',
+        order: {
+          id: 's0009:chk_a1', recordKind: 'abandoned', checkoutId: 'chk_a1', orderNumber: '#CHK-A1',
+          orderStatus: 'abandoned', amount: '128.90', placedAt: iso(-600_000), updatedAt: iso(-600_000),
+          customerIdentity: { email: 'rec-a@example.com', name: 'Rec A' },
+        },
+      },
+    });
+    app.crmHub.service.ingestOmsEvent({
+      eventId: 'ev_rec_a_reship',
+      eventType: 'hq.order.upserted',
+      envelope: {
+        storeId: 's0009', storeDomain: 'korgavex.com',
+        order: {
+          id: 's0009:reship_a', recordKind: 'order', orderNumber: 'RS-A1', orderRelationType: 'reship',
+          orderStatus: 'paid', amount: '0.00', paidAt: iso(-300_000), updatedAt: iso(-300_000),
+          customerIdentity: { email: 'rec-a@example.com' },
+        },
+      },
+    });
+    app.crmHub.service.ingestOmsEvent({
+      eventId: 'ev_rec_a_oldpaid',
+      eventType: 'hq.order.upserted',
+      envelope: {
+        storeId: 's0009', storeDomain: 'korgavex.com',
+        order: {
+          id: 's0009:wc_old', recordKind: 'order', orderNumber: 'US-OLD',
+          orderStatus: 'paid', amount: '99.00', placedAt: iso(-6 * 3600_000), paidAt: iso(-6 * 3600_000), updatedAt: iso(-200_000),
+          customerIdentity: { email: 'rec-a@example.com' },
+        },
+      },
+    });
+    assert.equal(app.crmHub.db.prepare(`SELECT converted_order_id FROM scrm_orders_mirror WHERE oms_order_id='s0009:chk_a1'`).get().converted_order_id, null);
+
+    app.crmHub.service.ingestOmsEvent({
+      eventId: 'ev_rec_a_paid',
+      eventType: 'hq.order.upserted',
+      envelope: {
+        storeId: 's0009', storeDomain: 'korgavex.com',
+        order: {
+          id: 's0009:wc_12050', recordKind: 'order', orderNumber: 'US20261208520',
+          orderStatus: 'paid', amount: '128.90', placedAt: iso(-480_000), paidAt: iso(-420_000), updatedAt: iso(-100_000),
+          customerIdentity: { email: 'rec-a@example.com' },
+        },
+      },
+    });
+    assert.equal(app.crmHub.db.prepare(`SELECT converted_order_id FROM scrm_orders_mirror WHERE oms_order_id='s0009:chk_a1'`).get().converted_order_id, 's0009:wc_12050');
+
+    // Case B: Paid arrives FIRST, delayed checkout.abandoned arrives 3 minutes later -> immediately converted, 0 todo, 0 A-tier notif
+    const pb = app.crmHub.service.ingestOmsEvent({
+      eventId: 'ev_rec_b_paid',
+      eventType: 'hq.order.upserted',
+      envelope: {
+        storeId: 's0008', storeDomain: 'lumornea.com',
+        order: {
+          id: 's0008:wc_200', recordKind: 'order', orderNumber: 'US-B200',
+          orderStatus: 'paid', amount: '210.00', placedAt: iso(-300_000), paidAt: iso(-240_000), updatedAt: iso(-240_000),
+          customerIdentity: { email: 'rec-b@example.com', name: 'Rec B' },
+        },
+      },
+    });
+    const abLate = app.crmHub.service.ingestOmsEvent({
+      eventId: 'ev_rec_b_ablate',
+      eventType: 'checkout.abandoned',
+      envelope: {
+        storeId: 's0008', storeDomain: 'lumornea.com',
+        order: {
+          id: 's0008:chk_b91', recordKind: 'abandoned', checkoutId: 'chk_b91', orderNumber: '#CHK-B91',
+          orderStatus: 'abandoned', amount: '210.00', placedAt: iso(-280_000), updatedAt: iso(-60_000),
+          customerIdentity: { email: 'rec-b@example.com', name: 'Rec B' },
+        },
+      },
+    });
+    assert.equal(abLate.todosChanged.length, 0, 'already-paid late abandoned must create 0 todos');
+    assert.equal(abLate.upgradeProposal, null, 'already-paid late abandoned must not emit spurious A-tier notif');
+    assert.equal(app.crmHub.db.prepare(`SELECT converted_order_id FROM scrm_orders_mirror WHERE oms_order_id='s0008:chk_b91'`).get().converted_order_id, 's0008:wc_200');
+    assert.ok(pb.customerId);
+
+    // Case C: Explicit convertedOrderId push from T-11 resolves existing open todo
+    app.crmHub.service.ingestOmsEvent({
+      eventId: 'ev_rec_c_ab1',
+      eventType: 'checkout.abandoned',
+      envelope: {
+        storeId: 's0006', storeDomain: 'sarnovea.com',
+        order: {
+          id: 's0006:chk_c1', recordKind: 'abandoned', checkoutId: 'chk_c1', orderNumber: '#CHK-C1',
+          orderStatus: 'abandoned', amount: '149.00', placedAt: iso(-120_000), updatedAt: iso(-120_000),
+          customerIdentity: { email: 'rec-c@example.com', name: 'Rec C' },
+        },
+      },
+    });
+    app.crmHub.service.ingestOmsEvent({
+      eventId: 'ev_rec_c_ab2',
+      eventType: 'checkout.abandoned',
+      envelope: {
+        storeId: 's0006', storeDomain: 'sarnovea.com',
+        order: {
+          id: 's0006:chk_c1', recordKind: 'abandoned', checkoutId: 'chk_c1', orderNumber: '#CHK-C1',
+          status: 'recovered', convertedOrderId: 'wc_999', amount: '149.00', placedAt: iso(-120_000), updatedAt: iso(-10_000),
+          customerIdentity: { email: 'rec-c@example.com', name: 'Rec C' },
+        },
+      },
+    });
+    assert.equal(app.crmHub.db.prepare(`SELECT converted_order_id FROM scrm_orders_mirror WHERE oms_order_id='s0006:chk_c1'`).get().converted_order_id, 'wc_999');
+    assert.equal(app.crmHub.db.prepare(`SELECT status FROM crm_todos WHERE ref_order_id='s0006:chk_c1'`).get().status, 'auto_resolved_by_payment');
+
+    // Case D: One-time idempotent backfill heals pre-existing NULL converted_order_id rows
+    app.crmHub.db.prepare(`UPDATE scrm_orders_mirror SET converted_order_id = NULL WHERE oms_order_id = 's0009:chk_a1'`).run();
+    app.crmHub.db.prepare(`DELETE FROM crm_sync_state WHERE key = 'abandoned_recovery_backfill_v1'`).run();
+    const bf1 = app.crmHub.service.runAbandonedRecoveryBackfill();
+    assert.equal(bf1.skipped, false);
+    assert.equal(bf1.summary.recoveredOrders, 1);
+    assert.equal(app.crmHub.db.prepare(`SELECT converted_order_id FROM scrm_orders_mirror WHERE oms_order_id='s0009:chk_a1'`).get().converted_order_id, 's0009:wc_12050');
+    const bf2 = app.crmHub.service.runAbandonedRecoveryBackfill();
+    assert.equal(bf2.skipped, true, 'second backfill call is idempotent no-op');
+  } finally {
+    await app.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

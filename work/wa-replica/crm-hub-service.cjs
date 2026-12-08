@@ -34,6 +34,8 @@ const TIER_BACKFILL_KEY = 'tier_default_d_backfill_v1';
 const ZERO_PAID_FIX_KEY = 'tier_zero_paid_fix_v1';
 const MERGE_LAOMAO_KEY = 'merge_laomao_to_guanghui_v1';
 const TEAM_ASSET_KEY = 'team_asset_v1';
+const ABANDONED_RECOVERY_KEY = 'abandoned_recovery_backfill_v1';
+const ABANDONED_CLOCK_SKEW_MS = 5 * 60 * 1000;
 const VALID_MANUAL_CURRENCIES = new Set(['USD', 'EUR', 'GBP', 'CAD', 'AUD']);
 const VALID_MANUAL_FULFILL = new Set(['delivered', 'in_transit', 'label_created', 'unfulfilled']);
 
@@ -1022,6 +1024,71 @@ function createCrmHubService(db, opts = {}) {
     return { skipped: false, summary };
   }
 
+  /**
+   * Idempotent one-time reconciliation: mark historical abandoned checkout rows in scrm_orders_mirror
+   * with converted_order_id when the same customer cluster already completed a real paid order on the
+   * same store within [-5m, +14d] (or matching checkout_id), and close any lingering abandoned todos.
+   */
+  function runAbandonedRecoveryBackfill() {
+    const done = db.prepare(`SELECT value FROM crm_sync_state WHERE key = ?`).get(ABANDONED_RECOVERY_KEY);
+    if (done) return { skipped: true };
+    const nowIso = new Date().toISOString();
+    const summary = withTransaction(db, () => {
+      const again = db.prepare(`SELECT value FROM crm_sync_state WHERE key = ?`).get(ABANDONED_RECOVERY_KEY);
+      if (again) return null;
+      const openAb = db.prepare(`
+        SELECT oms_order_id, customer_id, store_id, checkout_id, placed_at, synced_at
+        FROM scrm_orders_mirror
+        WHERE record_kind = 'abandoned' AND (converted_order_id IS NULL OR converted_order_id = '')
+        ORDER BY placed_at ASC
+      `).all();
+      let recoveredOrders = 0;
+      let resolvedTodos = 0;
+      for (const ab of openAb) {
+        const { memberIds } = resolveCluster(ab.customer_id);
+        if (!memberIds.length) continue;
+        const ph = memberIds.map(() => '?').join(', ');
+        const abMs = parseIsoMs(ab.placed_at || ab.synced_at);
+        const paidRows = db.prepare(`
+          SELECT oms_order_id, order_number, checkout_id, order_status, order_relation_type, amount, paid_at, placed_at, synced_at
+          FROM scrm_orders_mirror
+          WHERE customer_id IN (${ph}) AND store_id = ? AND record_kind = 'order'
+            AND order_status IN ('paid', 'partially_refunded')
+            AND COALESCE(order_relation_type, 'normal') <> 'reship'
+            AND CAST(amount AS REAL) > 0
+          ORDER BY COALESCE(paid_at, placed_at, synced_at) ASC
+        `).all(...memberIds, ab.store_id);
+        const hit = paidRows.find((p) => {
+          if (ab.checkout_id && p.checkout_id && p.checkout_id === ab.checkout_id) return true;
+          const pMs = parseIsoMs(p.paid_at || p.placed_at || p.synced_at);
+          if (!abMs || !pMs) return false;
+          return pMs >= abMs - ABANDONED_CLOCK_SKEW_MS && (pMs - abMs) <= FOURTEEN_DAYS_MS;
+        });
+        if (!hit) continue;
+        db.prepare(`
+          UPDATE scrm_orders_mirror
+          SET converted_order_id = ?, synced_at = ?
+          WHERE oms_order_id = ? AND (converted_order_id IS NULL OR converted_order_id = '')
+        `).run(hit.oms_order_id, nowIso, ab.oms_order_id);
+        recoveredOrders += 1;
+        const tInfo = db.prepare(`
+          UPDATE crm_todos
+          SET status = 'auto_resolved_by_payment', resolved_at = ?, resolved_reason = ?, updated_at = ?
+          WHERE ref_order_id = ? AND kind = 'abandoned_checkout' AND status IN ('pending_cooldown', 'active')
+        `).run(nowIso, `Paid order ${hit.order_number || hit.oms_order_id}`, nowIso, ab.oms_order_id);
+        resolvedTodos += Number(tInfo.changes || 0);
+      }
+      const res = { recoveredOrders, resolvedTodos };
+      db.prepare(`
+        INSERT INTO crm_sync_state(key, value, updated_at) VALUES (?, ?, ?)
+        ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at
+      `).run(ABANDONED_RECOVERY_KEY, JSON.stringify({ ranAt: nowIso, ...res }), nowIso);
+      return res;
+    });
+    if (!summary) return { skipped: true };
+    return { skipped: false, summary };
+  }
+
   function resolveStore(rawStoreId, rawStoreDomain) {
     const dom = normalizeDomain(rawStoreDomain);
     const sid = String(rawStoreId || '').trim();
@@ -1766,13 +1833,17 @@ function createCrmHubService(db, opts = {}) {
     if (!derivedId) {
       throw Object.assign(new Error('Invalid OrderPayload (missing order.id / externalOrderId / checkoutId / orderNumber)'), { status: 422 });
     }
-    const rawStatus = String(rawOrder.orderStatus || '').trim().toLowerCase();
-    const normOrderStatus = (rawStatus === 'trash' || rawStatus === 'deleted') ? 'cancelled' : (rawOrder.orderStatus || (eventType === 'checkout.abandoned' ? 'abandoned' : 'pending_payment'));
+    const rawStatus = String(rawOrder.orderStatus || rawOrder.status || '').trim().toLowerCase();
+    const isRecoveredStatus = rawStatus === 'recovered';
+    const isAbandonedEvt = eventType === 'checkout.abandoned' || eventType === 'checkout.recovered';
+    const normOrderStatus = (rawStatus === 'trash' || rawStatus === 'deleted')
+      ? 'cancelled'
+      : (rawOrder.orderStatus || (isRecoveredStatus ? 'abandoned' : (isAbandonedEvt ? 'abandoned' : 'pending_payment')));
     const order = {
       ...rawOrder,
       id: derivedId,
       orderStatus: normOrderStatus,
-      recordKind: rawOrder.recordKind || (eventType === 'checkout.abandoned' || normOrderStatus === 'abandoned' ? 'abandoned' : 'order'),
+      recordKind: rawOrder.recordKind || (isAbandonedEvt || normOrderStatus === 'abandoned' || isRecoveredStatus ? 'abandoned' : 'order'),
       amount: rawOrder.amount ?? rawOrder.totalAmount ?? '0.00',
     };
 
@@ -1833,6 +1904,31 @@ function createCrmHubService(db, opts = {}) {
         : [];
       const snapRoot = snapMembers.find((m) => m.id === snapCluster.rootId) || snapMembers[0];
       const tierSnapshot = existing?.order_tier_snapshot || getClusterTier(snapRoot, snapMembers);
+
+      // Bidirectional recovery Case B: if a delayed checkout.abandoned arrives AFTER the buyer already paid
+      // on the same store (within [-5m, +14d] or matching checkoutId), mark converted_order_id immediately
+      // so we never raise a spurious abandoned card, todo, or bell notification.
+      let normConvertedId = String(order.convertedOrderId || existing?.converted_order_id || '').trim() || null;
+      if (recordKind === 'abandoned' && !normConvertedId && snapCluster.memberIds.length) {
+        const phC = snapCluster.memberIds.map(() => '?').join(', ');
+        const abMs = parseIsoMs(order.placedAt || incomingUpdatedAt);
+        const existingPaid = db.prepare(`
+          SELECT oms_order_id, checkout_id, paid_at, placed_at, synced_at
+          FROM scrm_orders_mirror
+          WHERE customer_id IN (${phC}) AND store_id = ? AND record_kind = 'order'
+            AND order_status IN ('paid', 'partially_refunded')
+            AND COALESCE(order_relation_type, 'normal') <> 'reship'
+            AND CAST(amount AS REAL) > 0
+          ORDER BY COALESCE(paid_at, placed_at, synced_at) ASC
+        `).all(...snapCluster.memberIds, store.storeId);
+        const matchedPaid = existingPaid.find((p) => {
+          if (order.checkoutId && p.checkout_id && p.checkout_id === order.checkoutId) return true;
+          const pMs = parseIsoMs(p.paid_at || p.placed_at || p.synced_at);
+          if (!abMs || !pMs) return false;
+          return pMs >= abMs - ABANDONED_CLOCK_SKEW_MS && (pMs - abMs) <= FOURTEEN_DAYS_MS;
+        });
+        if (matchedPaid) normConvertedId = matchedPaid.oms_order_id;
+      }
 
       db.prepare(`
         INSERT INTO scrm_orders_mirror(
@@ -1900,7 +1996,7 @@ function createCrmHubService(db, opts = {}) {
         order.orderRelationType || 'normal',
         order.parentOrderNumber || null,
         order.parentOrderId || null,
-        order.convertedOrderId || null,
+        normConvertedId,
         order.orderStatus || 'pending_payment',
         nextFulfillment,
         String(order.amount || '0.00'),
@@ -1944,10 +2040,51 @@ function createCrmHubService(db, opts = {}) {
       const olderThan14d = nowMs - occurredMs > FOURTEEN_DAYS_MS;
       const todosChanged = [];
 
+      // Bidirectional recovery Case A: any real paid order backfills converted_order_id on matching
+      // abandoned mirror rows for the same customer cluster + store (even on historical/delayed sync).
+      if (isRealPaidOrderRow({ ...order, recordKind }) && snapCluster.memberIds.length) {
+        const phR = snapCluster.memberIds.map(() => '?').join(', ');
+        const paidMsR = parseIsoMs(order.paidAt || order.placedAt || incomingUpdatedAt) || nowMs;
+        const openMirrorAb = db.prepare(`
+          SELECT oms_order_id, checkout_id, placed_at, synced_at
+          FROM scrm_orders_mirror
+          WHERE customer_id IN (${phR}) AND store_id = ? AND record_kind = 'abandoned'
+            AND (converted_order_id IS NULL OR converted_order_id = '')
+        `).all(...snapCluster.memberIds, store.storeId);
+        for (const ab of openMirrorAb) {
+          const exactChk = Boolean(order.checkoutId && ab.checkout_id && ab.checkout_id === order.checkoutId);
+          const abMsR = parseIsoMs(ab.placed_at || ab.synced_at);
+          const inWindow = Boolean(abMsR && paidMsR >= abMsR - ABANDONED_CLOCK_SKEW_MS && (paidMsR - abMsR) <= FOURTEEN_DAYS_MS);
+          if (exactChk || inWindow) {
+            db.prepare(`
+              UPDATE scrm_orders_mirror
+              SET converted_order_id = ?, synced_at = ?
+              WHERE oms_order_id = ? AND (converted_order_id IS NULL OR converted_order_id = '')
+            `).run(order.id, nowIso, ab.oms_order_id);
+          }
+        }
+      }
+
+      // Case C: explicit or auto-matched convertedOrderId on checkout.abandoned resolves any open todo for it.
+      if (recordKind === 'abandoned' && normConvertedId) {
+        const resolvedRows = db.prepare(`
+          SELECT id FROM crm_todos
+          WHERE ref_order_id = ? AND kind = 'abandoned_checkout' AND status IN ('pending_cooldown', 'active')
+        `).all(order.id);
+        for (const t of resolvedRows) {
+          db.prepare(`
+            UPDATE crm_todos
+            SET status = 'auto_resolved_by_payment', resolved_at = ?, resolved_reason = ?, updated_at = ?
+            WHERE id = ?
+          `).run(nowIso, `Recovered order ${normConvertedId}`, nowIso, t.id);
+          todosChanged.push({ id: t.id, action: 'auto_resolved_by_payment' });
+        }
+      }
+
       if (!isHistoricalBackfill && !olderThan14d) {
         // Rule 1A: Abandoned checkout -> 25-minute persisted cooldown timer (silent until due)
         // Coalesce repeated abandoned carts from the same customer cluster on the same store into 1 open todo.
-        if (order.orderStatus === 'abandoned' && !order.convertedOrderId) {
+        if (order.orderStatus === 'abandoned' && !normConvertedId) {
           const existingTodo = db.prepare(`
             SELECT id FROM crm_todos
             WHERE kind = 'abandoned_checkout' AND ref_order_id = ?
@@ -2104,7 +2241,7 @@ function createCrmHubService(db, opts = {}) {
             forceNotify: true,
             occurredAt: order.paidAt || order.placedAt || incomingUpdatedAt,
           });
-        } else if (recordKind === 'abandoned' && isNewAbandoned && !order.convertedOrderId) {
+        } else if (recordKind === 'abandoned' && isNewAbandoned && !normConvertedId) {
           upgradeProposal = applyReactiveEventAndNotify({
             customerId: cid,
             proposedTier: 'A',
@@ -4479,6 +4616,7 @@ function createCrmHubService(db, opts = {}) {
     try { runZeroPaidTierCleanup(); } catch {}
     try { runMergeLaomaoToGuanghui(); } catch {}
     try { runTeamAssetMigration(); } catch {}
+    try { runAbandonedRecoveryBackfill(); } catch {}
   }
 
   return {
@@ -4488,6 +4626,7 @@ function createCrmHubService(db, opts = {}) {
     runZeroPaidTierCleanup,
     runMergeLaomaoToGuanghui,
     runTeamAssetMigration,
+    runAbandonedRecoveryBackfill,
     resolveCluster,
     getUserBoundStoreIds,
     setUserBoundStoreIds,
