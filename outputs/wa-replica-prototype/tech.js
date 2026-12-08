@@ -99,6 +99,16 @@
     ssoTestResult: null,
     ssoToggling: '',
     ssoSearch: '',
+    proxiesData: null,
+    proxiesLoading: false,
+    proxyEditingSite: '',
+    proxyDraft: null,
+    proxyShowPass: false,
+    proxySaving: false,
+    proxyTesting: false,
+    proxyTestResult: null,
+    proxyApplying: '',
+    proxyGlobalSaving: false,
     openwaMonitor: null,
     openwaBusy: false,
     timer: null,
@@ -466,6 +476,272 @@
       say('更新账号开关失败，请重试。');
     }
     render();
+  }
+
+  function clientParseProxyLine(raw, fallbackProto = 'socks5') {
+    const s = String(raw || '').trim();
+    if (!s) return null;
+    const defP = ['http', 'https', 'socks5'].includes(fallbackProto) ? fallbackProto : 'socks5';
+    if (/^[a-z][a-z0-9+.-]*:\/\//i.test(s) || s.includes('@')) {
+      try {
+        const u = new URL(/^[a-z][a-z0-9+.-]*:\/\//i.test(s) ? s : `${defP}://${s}`);
+        let proto = u.protocol.replace(/:$/, '').toLowerCase();
+        if (proto === 'socks5h') proto = 'socks5';
+        if (!['http', 'https', 'socks5'].includes(proto)) return null;
+        const host = u.hostname.replace(/^\[|\]$/g, '');
+        const port = u.port ? Number(u.port) : (proto === 'socks5' ? 1080 : (proto === 'https' ? 443 : 8080));
+        if (!host || !Number.isInteger(port) || port < 1 || port > 65535) return null;
+        return {
+          protocol: proto,
+          host,
+          port: String(port),
+          username: u.username ? decodeURIComponent(u.username) : '',
+          password: u.password ? decodeURIComponent(u.password) : '',
+        };
+      } catch { return null; }
+    }
+    const parts = s.split(':');
+    if (parts.length === 2 || parts.length >= 4) {
+      const host = parts[0].trim();
+      const port = Number(parts[1]);
+      if (!host || !Number.isInteger(port) || port < 1 || port > 65535) return null;
+      return {
+        protocol: defP,
+        host,
+        port: String(port),
+        username: parts.length >= 4 ? parts[2] : '',
+        password: parts.length >= 4 ? parts.slice(3).join(':') : '',
+      };
+    }
+    return null;
+  }
+
+  function makeProxyDraft(siteItem) {
+    const c = siteItem?.config;
+    return {
+      quickUrl: '',
+      enabled: c ? Boolean(c.enabled) : true,
+      protocol: c?.protocol || 'socks5',
+      host: c?.host || '',
+      port: c?.port ? String(c.port) : '',
+      username: c?.username || '',
+      password: '',
+      hasPassword: Boolean(c?.hasPassword),
+      clearPassword: false,
+      failoverToDirect: c ? c.failoverToDirect !== false : true,
+      autoRecover: c ? c.autoRecover !== false : true,
+      dropDirectOnRecover: Boolean(c?.dropDirectOnRecover),
+      forceDirect: Boolean(c?.forceDirect),
+      note: c?.note || '',
+    };
+  }
+
+  function syncProxyDraftFromForm() {
+    const form = $('#tech-proxy-site-form');
+    if (!form || !state.proxyDraft) return state.proxyDraft;
+    const d = state.proxyDraft;
+    d.quickUrl = String(form.elements.quickUrl?.value || '');
+    d.protocol = String(form.elements.protocol?.value || d.protocol || 'socks5');
+    d.host = String(form.elements.host?.value || '').trim();
+    d.port = String(form.elements.port?.value || '').trim();
+    d.username = String(form.elements.username?.value || '').trim();
+    d.password = String(form.elements.password?.value || '');
+    d.clearPassword = Boolean(form.elements.clearPassword?.checked);
+    d.enabled = Boolean(form.elements.enabled?.checked);
+    d.failoverToDirect = Boolean(form.elements.failoverToDirect?.checked);
+    d.autoRecover = Boolean(form.elements.autoRecover?.checked);
+    d.dropDirectOnRecover = Boolean(form.elements.dropDirectOnRecover?.checked);
+    d.forceDirect = Boolean(form.elements.forceDirect?.checked);
+    d.note = String(form.elements.note?.value || '').trim();
+    return d;
+  }
+
+  async function loadProxies({ silent = false, refreshIp = false } = {}) {
+    if (!silent) { state.proxiesLoading = true; render(); }
+    const res = await req('/api/site/tech/proxies' + (refreshIp ? '?refreshIp=1' : ''), { timeout: 15000 });
+    state.proxiesLoading = false;
+    if (res.status === 401) { location.reload(); return; }
+    if (res.status === 200 && res.body) {
+      state.proxiesData = res.body;
+    }
+    render();
+  }
+
+  async function saveProxyGlobal(form) {
+    if (state.proxyGlobalSaving) return;
+    state.proxyGlobalSaving = true;
+    render();
+    const payload = {
+      global: {
+        probeIntervalSec: Number(form.elements.probeIntervalSec?.value || 30),
+        probeTimeoutMs: Number(form.elements.probeTimeoutMs?.value || 8000),
+        failThreshold: Number(form.elements.failThreshold?.value || 2),
+        recoverThreshold: Number(form.elements.recoverThreshold?.value || 3),
+        ipCheckIntervalSec: Number(form.elements.ipCheckIntervalSec?.value || 600),
+      },
+    };
+    const res = await req('/api/site/tech/proxies', { method: 'PUT', body: payload });
+    state.proxyGlobalSaving = false;
+    if (res.status === 401) { location.reload(); return; }
+    if (res.status === 200 && res.body?.ok) {
+      if (state.proxiesData) state.proxiesData.global = res.body.global;
+      say('全局健康探测与故障转移策略已保存，约 2 秒内热生效。');
+    } else {
+      say(res.body?.message || '保存全局策略失败，请检查参数范围。');
+    }
+    render();
+  }
+
+  async function saveProxySite({ reconnectActive = false } = {}) {
+    const sid = state.proxyEditingSite;
+    if (!sid || state.proxySaving) return;
+    const d = syncProxyDraftFromForm();
+    if (!d) return;
+    if (!d.host && d.quickUrl.trim()) {
+      const parsed = clientParseProxyLine(d.quickUrl.trim(), d.protocol);
+      if (parsed) Object.assign(d, parsed);
+    }
+    if (!d.host || !d.port) {
+      say('请填写代理主机地址与端口（或先粘贴代理串点击「解析填充」）。');
+      return;
+    }
+    const body = {
+      siteId: sid,
+      enabled: d.enabled,
+      protocol: d.protocol,
+      host: d.host,
+      port: Number(d.port),
+      username: d.username,
+      clearPassword: d.clearPassword,
+      failoverToDirect: d.failoverToDirect,
+      autoRecover: d.autoRecover,
+      dropDirectOnRecover: d.dropDirectOnRecover,
+      forceDirect: d.forceDirect,
+      note: d.note,
+      reconnectActive,
+    };
+    if (d.password) body.password = d.password;
+    state.proxySaving = true;
+    render();
+    const res = await req('/api/site/tech/proxies', { method: 'PUT', body, timeout: reconnectActive ? 60000 : 20000 });
+    state.proxySaving = false;
+    if (res.status === 401) { location.reload(); return; }
+    if (res.status === 200 && res.body?.ok) {
+      const syncInfo = res.body.openwaSync;
+      let msg = `子站 ${sid} 静态住宅代理已保存`;
+      if (reconnectActive && syncInfo?.restartedCount > 0) {
+        msg += `，已重连 ${syncInfo.restartedCount} 个在线会话生效`;
+        if (syncInfo.skippedInactive > 0) msg += `（跳过 ${syncInfo.skippedInactive} 个非在线老号）`;
+      } else if (syncInfo && !syncInfo.ok && syncInfo.error) {
+        msg += `（提示：${syncInfo.error}）`;
+      } else if (syncInfo?.updatedCount > 0 && d.enabled) {
+        msg += '；首次接入请点「重连在线会话生效」（不掉 QR）';
+      } else {
+        msg += '（热加载约 2 秒内生效）';
+      }
+      say(msg + '。');
+      state.proxyEditingSite = '';
+      state.proxyDraft = null;
+      state.proxyTestResult = null;
+      state.proxyShowPass = false;
+      await Promise.all([loadProxies({ silent: true }), loadOverview({ silent: true })]);
+    } else {
+      say(res.body?.message || '保存代理配置失败，请检查地址与端口格式。');
+      render();
+    }
+  }
+
+  async function testProxyDraft() {
+    const sid = state.proxyEditingSite;
+    if (!sid || state.proxyTesting) return;
+    const d = syncProxyDraftFromForm();
+    if (!d) return;
+    const payload = {
+      siteId: sid,
+      protocol: d.protocol,
+      host: d.host,
+      port: d.port ? Number(d.port) : undefined,
+      username: d.username,
+      clearPassword: d.clearPassword,
+      checkIp: true,
+    };
+    if (d.password) payload.password = d.password;
+    if (!d.host && d.quickUrl.trim()) payload.proxyUrl = d.quickUrl.trim();
+    state.proxyTesting = true;
+    state.proxyTestResult = null;
+    render();
+    const res = await req('/api/site/tech/proxies/test', { method: 'POST', body: payload, timeout: 25000 });
+    state.proxyTesting = false;
+    state.proxyTestResult = res.status === 200 && res.body ? res.body : { ok: false, error: '探测请求失败或超时' };
+    render();
+  }
+
+  async function runProxyAction(siteId, action, extra = {}) {
+    if (!siteId || state.proxyApplying) return;
+    state.proxyApplying = `${siteId}:${action}`;
+    render();
+    const res = await req('/api/site/tech/proxies/apply', {
+      method: 'POST',
+      body: { siteId, action, ...extra },
+      timeout: action === 'reconnect_sessions' || extra.reconnectActive ? 60000 : 20000,
+    });
+    state.proxyApplying = '';
+    if (res.status === 401) { location.reload(); return; }
+    if (res.status === 200 && res.body?.ok) {
+      const si = res.body.openwaSync;
+      if (action === 'drop_direct_tunnels') {
+        say(res.body.message || `已向 ${siteId} 下发断开旧直连隧道指令。`);
+      } else if (action === 'clear_proxy') {
+        say(`已${extra.remove ? '移除' : '停用'} ${siteId} 静态住宅代理，切回机房直连。`);
+        if (state.proxyEditingSite === siteId) { state.proxyEditingSite = ''; state.proxyDraft = null; state.proxyTestResult = null; }
+      } else if (action === 'reconnect_sessions') {
+        const rs = si?.restartedCount || 0, sk = si?.skippedInactive || 0;
+        say(rs > 0
+          ? `子站 ${siteId} 已绑定并重连 ${rs} 个在线会话${sk > 0 ? `（跳过 ${sk} 个非在线老号）` : ''}，保留登录态无需重扫 QR。`
+          : `子站 ${siteId} 代理绑定已同步（当前无在线会话需要重启${sk > 0 ? `，已跳过 ${sk} 个待重连老号` : ''}）。`);
+      } else {
+        say(`子站 ${siteId} OpenWA 代理绑定已同步。`);
+      }
+      await Promise.all([loadProxies({ silent: true }), loadOverview({ silent: true })]);
+    } else {
+      say(res.body?.openwaSync?.error || res.body?.message || res.body?.error || '执行操作失败，请稍后重试。');
+      render();
+    }
+  }
+
+  async function toggleProxyForceDirect(siteItem) {
+    if (!siteItem?.config || state.proxyApplying) return;
+    const nextForce = !siteItem.config.forceDirect;
+    state.proxyApplying = `${siteItem.siteId}:toggle`;
+    render();
+    const res = await req('/api/site/tech/proxies', {
+      method: 'PUT',
+      body: { siteId: siteItem.siteId, forceDirect: nextForce, syncOpenwa: false },
+    });
+    state.proxyApplying = '';
+    if (res.status === 200 && res.body?.ok) {
+      say(nextForce ? `子站 ${siteItem.siteId} 已临时切回机房 IP（保留代理配置）。` : `子站 ${siteItem.siteId} 已恢复使用静态住宅代理。`);
+      await Promise.all([loadProxies({ silent: true }), loadOverview({ silent: true })]);
+    } else {
+      say(res.body?.message || '切换失败，请重试。');
+      render();
+    }
+  }
+
+  function openwaOpsProxyCell(s) {
+    const p = s.proxy;
+    if (!p || !p.enabled) {
+      return `<div class="tech-px-cell"><span class="fid-master-badge is-muted">机房直连</span><button type="button" class="fid-btn slim tech-px-linkbtn" data-tech="proxyGoto" data-id="${esc(s.siteId)}">配置</button></div>`;
+    }
+    if (p.forceDirect) {
+      return `<div class="tech-px-cell"><span class="fid-master-badge is-warn" title="已手动临时切回机房直连">临时直连</span><button type="button" class="fid-btn slim tech-px-linkbtn" data-tech="proxyGoto" data-id="${esc(s.siteId)}">管理</button></div>`;
+    }
+    if (p.activeMode === 'fallback_direct') {
+      return `<div class="tech-px-cell"><span class="fid-master-badge is-danger" title="${esc(p.lastError || '静态住宅代理失效，已自动退回机房 IP')}">已退回机房</span><button type="button" class="fid-btn slim tech-px-linkbtn" data-tech="proxyGoto" data-id="${esc(s.siteId)}">排查</button></div>`;
+    }
+    const label = p.egressIp ? `住宅 ${p.egressIp}` : `住宅 · ${p.protocol}`;
+    const tip = `${p.protocol}://${p.host}:${p.port}${p.lastLatencyMs ? ` · ${p.lastLatencyMs}ms` : ''}`;
+    return `<div class="tech-px-cell"><span class="fid-master-badge is-on" title="${esc(tip)}">${esc(label)}</span><button type="button" class="fid-btn slim tech-px-linkbtn" data-tech="proxyGoto" data-id="${esc(s.siteId)}">管理</button></div>`;
   }
 
   async function loadOpenwaMonitor(force = false) {
@@ -1120,6 +1396,7 @@
         <td><strong><code>${esc(s.siteId)}</code></strong>${s.disabled ? ' <span class="fid-master-badge is-muted">已封存</span>' : ''}</td>
         <td>${wsBadge(s.workspaceState)}</td>
         <td>${waBadge(s)}</td>
+        <td>${openwaOpsProxyCell(s)}</td>
         <td>${s.accountCount > 0 ? `${s.onlineAccounts ?? (s.waStatus === 'online' ? s.accountCount : 0)} / ${s.accountCount}` : '0'}</td>
         <td>${syncCell}</td>
         <td>${fmtNum(s.seenMessages)}</td>
@@ -1270,11 +1547,236 @@
     <section class="fid-master-card ms-table-card">
       <div class="ms-card-toolbar"><div class="ms-card-title"><h2>${icon('Server')}子站容器、引擎与全量历史回填状态</h2><span>每 30 秒自动刷新 · 仅展示技术指标与数据库体量，不含任何业务内容</span></div></div>
       <div class="fid-table-scroll"><table class="fid-table fid-master-table">
-        <thead><tr><th>子站 ID</th><th>容器状态</th><th>WA 状态</th><th>绑定号</th><th>全量历史回填进度</th><th>已同步消息</th><th>事件队列</th><th>业务库 / WA库</th></tr></thead>
-        <tbody>${rows || '<tr><td colspan="8" class="fid-master-quiet">暂无子站</td></tr>'}</tbody>
+        <thead><tr><th>子站 ID</th><th>容器状态</th><th>WA 状态</th><th>出口通道</th><th>绑定号</th><th>全量历史回填进度</th><th>已同步消息</th><th>事件队列</th><th>业务库 / WA库</th></tr></thead>
+        <tbody>${rows || '<tr><td colspan="9" class="fid-master-quiet">暂无子站</td></tr>'}</tbody>
       </table></div>
     </section>
     ${openwaMonitorHTML()}`;
+  }
+
+  function proxiesTabHTML() {
+    if (state.proxiesLoading && !state.proxiesData) {
+      return '<p class="fid-master-note">正在读取各子站出口代理配置与实时探活状态…</p>';
+    }
+    const d = state.proxiesData || { global: { probeIntervalSec: 30, probeTimeoutMs: 8000, failThreshold: 2, recoverThreshold: 3, probeHost: 'web.whatsapp.com', probePort: 443, ipCheckIntervalSec: 600 }, sites: [], datacenterIp: null, relayPort: 18080 };
+    const g = d.global || {};
+    const sites = Array.isArray(d.sites) ? d.sites : [];
+    const enabledSites = sites.filter(s => s.config?.enabled);
+    const liveProxySites = enabledSites.filter(s => !s.config.forceDirect && (s.runtime?.activeMode || 'proxy') === 'proxy');
+    const fallbackSites = enabledSites.filter(s => !s.config.forceDirect && s.runtime?.activeMode === 'fallback_direct');
+    const pendingBindSites = sites.filter(s => s.needsReconnect);
+    const evLabel = kind => ({
+      failover_to_direct: ['自动退回机房', 'danger'],
+      recovered_to_proxy: ['恢复住宅 IP', 'on'],
+      config_applied: ['应用配置', 'info'],
+      mode_direct: ['切回直连', 'muted'],
+      drop_direct_tunnels: ['断开旧直连', 'warn'],
+    }[kind] || [kind, 'muted']);
+
+    const siteCards = sites.map(item => {
+      const sid = item.siteId;
+      const cfg = item.config;
+      const rt = item.runtime;
+      const ow = item.openwa || { sessions: [] };
+      const isEdit = state.proxyEditingSite === sid;
+      const busy = Boolean(state.proxyApplying && state.proxyApplying.startsWith(`${sid}:`));
+      const activeSessCnt = (ow.sessions || []).filter(x => x.active).length;
+      const boundSessCnt = (ow.sessions || []).filter(x => x.boundToRelay).length;
+      const totalSessCnt = (ow.sessions || []).length;
+
+      let statusBadge = '<span class="fid-master-badge is-muted">机房直连（未配置）</span>';
+      let cardTone = '';
+      if (cfg && !cfg.enabled) {
+        statusBadge = '<span class="fid-master-badge is-muted">已停用 · 机房直连</span>';
+      } else if (cfg?.enabled && cfg.forceDirect) {
+        statusBadge = '<span class="fid-master-badge is-warn">手动临时直连</span>';
+        cardTone = ' is-warn';
+      } else if (cfg?.enabled && rt?.activeMode === 'fallback_direct') {
+        statusBadge = '<span class="fid-master-badge is-danger"><span class="fid-master-dot danger"></span>代理失效 · 已自动退回机房 IP</span>';
+        cardTone = ' is-danger';
+      } else if (cfg?.enabled && item.needsReconnect) {
+        statusBadge = '<span class="fid-master-badge is-warn">已保存 · 待重连在线会话生效</span>';
+        cardTone = ' is-warn';
+      } else if (cfg?.enabled) {
+        const ipTxt = rt?.egressIp ? ` · 出口 ${rt.egressIp}` : '';
+        const msTxt = rt?.lastLatencyMs ? ` (${rt.lastLatencyMs}ms)` : '';
+        statusBadge = `<span class="fid-master-badge is-on"><span class="fid-master-dot on"></span>静态住宅 IP 运行中${esc(ipTxt)}${esc(msTxt)}</span>`;
+        cardTone = ' is-on';
+      }
+
+      const metaBits = [];
+      if (cfg) {
+        metaBits.push(`<span>上游：<code>${esc(cfg.maskedEndpoint || `${cfg.protocol}://${cfg.host}:${cfg.port}`)}</code></span>`);
+        if (cfg.failoverToDirect !== false) metaBits.push('<span>失效自动退回：<strong>开</strong></span>');
+        else metaBits.push('<span class="tech-px-warn-txt">失效自动退回：<strong>关（严格模式）</strong></span>');
+        if (cfg.autoRecover !== false) metaBits.push(`<span>自动恢复：<strong>开</strong>${cfg.dropDirectOnRecover ? '（强制断直连）' : ''}</span>`);
+        if (cfg.note) metaBits.push(`<span>备注：${esc(cfg.note)}</span>`);
+      } else {
+        metaBits.push('<span>当前走 AWS 机房默认出口 IP · 点击右侧可独立分配静态住宅 IP</span>');
+      }
+      if (rt && cfg?.enabled) {
+        const tun = `隧道：住宅 ${rt.activeProxyTunnels || 0} / 直连 ${rt.activeDirectTunnels || 0}`;
+        const ctrs = rt.counters ? ` · 累计回退 ${rt.counters.failovers || 0} 次 / 恢复 ${rt.counters.recoveries || 0} 次` : '';
+        metaBits.push(`<span>${esc(tun + ctrs)}</span>`);
+      }
+      if (totalSessCnt > 0) {
+        metaBits.push(`<span>OpenWA 会话：在线 ${activeSessCnt}/${totalSessCnt} · 已绑中继 ${boundSessCnt}/${totalSessCnt}</span>`);
+      }
+      if (ow.configured && !ow.hasAdminKey) {
+        metaBits.push('<span class="tech-px-warn-txt">缺少 <code>openwa-' + esc(sid) + '.admin.key</code></span>');
+      }
+
+      const alertBar = cfg?.enabled && !cfg.forceDirect && rt?.activeMode === 'fallback_direct'
+        ? `<div class="tech-px-alert is-danger">${icon('TriangleAlert')}<div><strong>已自动退回机房 IP 保障 WhatsApp 不断线</strong>（起始：${esc(fmtDate(rt.fallbackSince))} · 连续失败 ${rt.consecutiveFailures || 0} 次）。最近错误：<code>${esc(rt.lastError || '连接超时')}</code>${cfg.autoRecover !== false ? `。后台每 ${g.probeIntervalSec || 30}s 持续探测，连续成功 ${g.recoverThreshold || 3} 次后自动切回。` : ''}</div></div>`
+        : (cfg?.enabled && item.needsReconnect
+          ? `<div class="tech-px-alert is-warn">${icon('TriangleAlert')}<div>当前有 <strong>${activeSessCnt}</strong> 个在线会话尚未切入代理中继 <code>${esc(item.relayUrl)}</code>。点击「重连在线会话生效」即可切入（仅重连在线会话，<strong>跳过待重连老号</strong>，保留登录态不掉 QR）。</div></div>`
+          : (!cfg?.enabled && item.needsReconnect
+            ? `<div class="tech-px-alert is-warn">${icon('TriangleAlert')}<div>代理已停用（中继已立即切回机房直连）；如需彻底解绑 OpenWA 中继参数，可点「重连在线会话」。</div></div>`
+            : ''));
+
+      const evs = Array.isArray(rt?.events) ? rt.events : [];
+      const eventsHtml = evs.length
+        ? `<details class="tech-px-events"><summary>切换与探活日志（最近 ${evs.length} 条 · 已脱敏）</summary><div class="tech-px-evlist">${evs.map(ev => {
+            const [lbl, tone] = evLabel(ev.kind);
+            return `<div class="tech-px-evrow"><span class="fid-master-badge is-${tone}">${esc(lbl)}</span><time>${esc(fmtDate(ev.at))}</time><span>${esc(ev.reason || '')}${ev.egressIp ? ` · IP ${esc(ev.egressIp)}` : ''}${ev.latencyMs ? ` · ${ev.latencyMs}ms` : ''}</span></div>`;
+          }).join('')}</div></details>`
+        : '';
+
+      let editorHtml = '';
+      if (isEdit && state.proxyDraft) {
+        const dr = state.proxyDraft;
+        const tr = state.proxyTestResult;
+        const testBanner = tr
+          ? (tr.ok
+            ? `<div class="tech-px-test is-ok"><strong>连通正常</strong> · <code>${esc(g.probeHost || 'web.whatsapp.com')}:${g.probePort || 443}</code> TLS 握手 <strong>${tr.latencyMs}ms</strong>${tr.egressIp ? ` · 代理出口 IP：<code>${esc(tr.egressIp)}</code>${tr.datacenterIp ? (tr.ipChanged ? `（已区别于机房 IP <code>${esc(tr.datacenterIp)}</code>）` : `（⚠️ 与机房 IP <code>${esc(tr.datacenterIp)}</code> 相同！）`) : ''}` : ' · 未获取到回显 IP（但 WhatsApp 通道可达）'}</div>`
+            : `<div class="tech-px-test is-fail"><strong>连通失败</strong> · ${esc(tr.error || '无法连接代理')}${tr.latencyMs ? `（${tr.latencyMs}ms）` : ''}</div>`)
+          : '';
+        editorHtml = `<form class="tech-px-form" id="tech-proxy-site-form" data-site="${esc(sid)}">
+          <div class="tech-px-quick">
+            <label><span>一键粘贴代理串（自动解析）</span>
+              <div class="tech-px-quick-row">
+                <input type="text" name="quickUrl" class="fid-input" value="${esc(dr.quickUrl)}" placeholder="支持 socks5://user:pass@ip:port、http://user:pass@ip:port 或 ip:port:user:pass" autocomplete="off">
+                <button type="button" class="fid-btn slim" data-tech="proxyParse">解析填充</button>
+              </div>
+            </label>
+          </div>
+          <div class="tech-px-grid">
+            <label><span>协议 *</span>
+              <select name="protocol" class="fid-input">
+                <option value="socks5" ${dr.protocol === 'socks5' ? 'selected' : ''}>SOCKS5（推荐 · 远程 DNS 无泄漏 · 支持账密）</option>
+                <option value="http" ${dr.protocol === 'http' ? 'selected' : ''}>HTTP（支持账密 / IP 白名单）</option>
+                <option value="https" ${dr.protocol === 'https' ? 'selected' : ''}>HTTPS（TLS 加密代理）</option>
+              </select>
+            </label>
+            <label><span>静态住宅 IP / 域名 *</span>
+              <input type="text" name="host" class="fid-input" value="${esc(dr.host)}" placeholder="例如 203.0.113.88 或 res.proxy-vendor.com" required autocomplete="off">
+            </label>
+            <label><span>端口 *</span>
+              <input type="number" name="port" class="fid-input" min="1" max="65535" value="${esc(dr.port)}" placeholder="1080 / 8080" required>
+            </label>
+            <label><span>用户名（白名单免密可留空）</span>
+              <input type="text" name="username" class="fid-input" value="${esc(dr.username)}" placeholder="proxy_user" autocomplete="off">
+            </label>
+            <label><span>密码${dr.hasPassword ? '（已安全保存，留空不改）' : '（可选）'}</span>
+              <div class="tech-px-pass-row">
+                <input type="${state.proxyShowPass ? 'text' : 'password'}" name="password" class="fid-input" value="${esc(dr.password)}" placeholder="${dr.hasPassword ? '••••••••（留空保留原密码）' : '输入代理密码'}" autocomplete="new-password">
+                <button type="button" class="fid-btn slim" data-tech="proxyTogglePass">${state.proxyShowPass ? '隐藏' : '显示'}</button>
+              </div>
+            </label>
+            <label><span>备注（地区 / 供应商 / 到期日）</span>
+              <input type="text" name="note" class="fid-input" maxlength="120" value="${esc(dr.note)}" placeholder="如 美国俄亥俄静态住宅 · 2027-01 到期">
+            </label>
+          </div>
+          <div class="tech-px-checks">
+            <label><input type="checkbox" name="enabled" ${dr.enabled ? 'checked' : ''}><span>启用静态住宅代理</span></label>
+            <label><input type="checkbox" name="failoverToDirect" ${dr.failoverToDirect ? 'checked' : ''}><span><strong>失效自动退回机房 IP</strong>（推荐）</span></label>
+            <label><input type="checkbox" name="autoRecover" ${dr.autoRecover ? 'checked' : ''}><span>代理恢复后自动切回住宅 IP</span></label>
+            <label><input type="checkbox" name="dropDirectOnRecover" ${dr.dropDirectOnRecover ? 'checked' : ''}><span>恢复时断开旧直连隧道立即切回</span></label>
+            <label><input type="checkbox" name="forceDirect" ${dr.forceDirect ? 'checked' : ''}><span>临时手动直连机房（保留配置）</span></label>
+            ${dr.hasPassword ? `<label><input type="checkbox" name="clearPassword" ${dr.clearPassword ? 'checked' : ''}><span>清除已保存密码</span></label>` : ''}
+          </div>
+          ${testBanner}
+          <div class="tech-px-form-foot">
+            <div class="tech-px-btn-group">
+              <button type="button" class="fid-btn" data-tech="proxyTest" ${state.proxyTesting || state.proxySaving ? 'disabled' : ''}>${icon('RefreshCw')}${state.proxyTesting ? '探测中…' : '测试连通性与出口 IP'}</button>
+              ${cfg ? `<button type="button" class="fid-btn danger" data-tech="proxyRemove" data-id="${esc(sid)}" ${state.proxySaving || busy ? 'disabled' : ''}>移除代理</button>` : ''}
+            </div>
+            <div class="tech-px-btn-group">
+              <button type="button" class="fid-btn" data-tech="proxyCancel" ${state.proxySaving ? 'disabled' : ''}>取消</button>
+              <button type="submit" class="fid-btn" ${state.proxySaving ? 'disabled' : ''}>${state.proxySaving ? '保存中…' : '仅保存配置'}</button>
+              <button type="button" class="fid-btn blue" data-tech="proxySaveReconnect" ${state.proxySaving ? 'disabled' : ''}>${state.proxySaving ? '应用中…' : '保存并重连在线会话'}</button>
+            </div>
+          </div>
+        </form>`;
+      }
+
+      const showDropBtn = Boolean(cfg?.enabled && !cfg.forceDirect && rt?.activeMode === 'proxy' && (rt?.activeDirectTunnels || 0) > 0);
+      return `<article class="fid-master-card tech-px-card${cardTone}" data-tech-proxy-site="${esc(sid)}">
+        <div class="tech-px-head">
+          <div class="tech-px-id">
+            <strong><code>${esc(sid)}</code></strong>
+            ${item.disabled ? '<span class="fid-master-badge is-muted">已封存</span>' : ''}
+            ${item.workspaceState && item.workspaceState !== 'ready' ? `<span class="fid-master-badge is-muted">${esc(item.workspaceState)}</span>` : ''}
+            ${statusBadge}
+          </div>
+          <div class="tech-px-actions">
+            ${item.needsReconnect ? `<button type="button" class="fid-btn blue slim" data-tech="proxyReconnect" data-id="${esc(sid)}" ${busy ? 'disabled' : ''}>${busy ? '重连中…' : '重连在线会话生效'}</button>` : ''}
+            ${showDropBtn ? `<button type="button" class="fid-btn slim" data-tech="proxyDropDirect" data-id="${esc(sid)}" ${busy ? 'disabled' : ''}>断开旧直连隧道 (${rt.activeDirectTunnels})</button>` : ''}
+            ${cfg?.enabled ? `<button type="button" class="fid-btn slim" data-tech="proxyToggleForce" data-id="${esc(sid)}" ${busy ? 'disabled' : ''}>${cfg.forceDirect ? '恢复走住宅' : '临时直连'}</button>` : ''}
+            <button type="button" class="fid-btn slim${!cfg ? ' blue' : ''}" data-tech="proxyEdit" data-id="${esc(sid)}">${isEdit ? '收起编辑' : (cfg ? '编辑代理' : '配置静态住宅 IP')}</button>
+          </div>
+        </div>
+        <div class="tech-px-meta">${metaBits.join('')}</div>
+        ${alertBar}
+        ${editorHtml}
+        ${eventsHtml}
+      </article>`;
+    }).join('');
+
+    return `<section class="tech-px-kpis" data-tech-proxy-kpis>
+      <div class="fid-master-card tech-px-kpi"><span>已启用代理子站</span><strong>${enabledSites.length} <small>/ ${sites.length}</small></strong></div>
+      <div class="fid-master-card tech-px-kpi is-on"><span>正常走静态住宅 IP</span><strong>${liveProxySites.length}</strong></div>
+      <div class="fid-master-card tech-px-kpi${fallbackSites.length ? ' is-danger' : ''}"><span>自动退回机房 IP</span><strong>${fallbackSites.length}</strong>${fallbackSites.length ? '<small>请排查上游代理</small>' : '<small>0 故障</small>'}</div>
+      <div class="fid-master-card tech-px-kpi">
+        <div class="tech-px-kpi-top"><span>机房基准出口 IP</span><button type="button" class="fid-btn slim tech-px-linkbtn" data-tech="proxyRefreshDc">重测</button></div>
+        <strong class="tech-px-ip">${esc(d.datacenterIp || '待检测')}</strong>
+        ${pendingBindSites.length ? `<small class="tech-px-warn-txt">${pendingBindSites.length} 站待重连生效</small>` : `<small>中继端口 :${d.relayPort || 18080}（仅私网）</small>`}
+      </div>
+    </section>
+
+    <details class="fid-master-card tech-px-global">
+      <summary>
+        <span>${icon('ShieldCheck')}<strong>全局健康探测与自动回退策略</strong></span>
+        <small>每 ${g.probeIntervalSec || 30}s 探测 <code>${esc(g.probeHost || 'web.whatsapp.com')}:${g.probePort || 443}</code> · 超时 ${g.probeTimeoutMs || 8000}ms · 连续失败 ${g.failThreshold || 2} 次退回机房 · 连续成功 ${g.recoverThreshold || 3} 次自动恢复</small>
+      </summary>
+      <form id="tech-proxy-global-form" class="tech-px-global-form">
+        <div class="tech-px-grid">
+          <label><span>探测周期（15–300 秒）</span><input type="number" name="probeIntervalSec" class="fid-input" min="15" max="300" value="${esc(g.probeIntervalSec || 30)}"></label>
+          <label><span>单次超时（2000–20000 毫秒）</span><input type="number" name="probeTimeoutMs" class="fid-input" min="2000" max="20000" step="500" value="${esc(g.probeTimeoutMs || 8000)}"></label>
+          <label><span>连续失败几次退回机房（1–10）</span><input type="number" name="failThreshold" class="fid-input" min="1" max="10" value="${esc(g.failThreshold || 2)}"></label>
+          <label><span>连续成功几次恢复住宅（1–10）</span><input type="number" name="recoverThreshold" class="fid-input" min="1" max="10" value="${esc(g.recoverThreshold || 3)}"></label>
+          <label><span>出口 IP 核验周期（60–3600 秒）</span><input type="number" name="ipCheckIntervalSec" class="fid-input" min="60" max="3600" step="60" value="${esc(g.ipCheckIntervalSec || 600)}"></label>
+        </div>
+        <div class="tech-px-form-foot">
+          <span class="fid-master-quiet">单次实时连接失败时若已开启自动退回，会当场内联直连机房 IP 重试，不卡死 WhatsApp 收发。</span>
+          <button type="submit" class="fid-btn blue slim" ${state.proxyGlobalSaving ? 'disabled' : ''}>${state.proxyGlobalSaving ? '保存中…' : '保存全局策略'}</button>
+        </div>
+      </form>
+    </details>
+
+    <div class="tech-px-list" data-tech-proxy-list>
+      ${siteCards || '<p class="fid-master-note">暂无可配置的员工子站。</p>'}
+    </div>
+
+    <section class="fid-master-card tech-px-help">
+      <h3>${icon('LockKeyhole')}工作原理与安全说明</h3>
+      <ul>
+        <li><strong>协议全支持</strong>：由各子站内置私网中继（<code>:${d.relayPort || 18080}</code>，不暴露公网）转发，完整支持 <code>SOCKS5</code>（含账密认证与远程 DNS 解析，解决 Chromium 原生限制）及 <code>HTTP / HTTPS</code>。</li>
+        <li><strong>零重启故障转移</strong>：首次为某子站启用代理需点一次「重连在线会话生效」（保留登录态不掉 QR，<strong>自动跳过待重连老号防误唤醒</strong>）；之后换 IP、换密码、代理宕机退回机房 IP 及自动恢复均 <strong>热切换、不重启 OpenWA 容器或 Chromium</strong>。</li>
+        <li><strong>凭据与内网隔离</strong>：代理密码仅保存在服务端 <code>openwa-proxies.json</code>（权限 <code>600</code>），不写入 OpenWA 数据库、不回传前端明文；内置 SSRF 防护拦截内网/回环/云元数据地址；OpenWA Webhook 回调始终直连内网。</li>
+        <li><strong>新号自动继承</strong>：已启用代理的子站，员工后续新扫码绑定的 WhatsApp 账号从首包（含二维码阶段）即自动走该静态住宅 IP。</li>
+      </ul>
+    </section>`;
   }
 
   function jumpsTabHTML() {
@@ -1578,6 +2080,15 @@
 
   function sidebarHTML() {
     const openwaWarn = state.openwaMonitor?.ok && ['update-needs-repatch', 'update-low-risk'].includes(state.openwaMonitor.status);
+    const opsProxyList = state.proxiesData?.sites || state.data?.ops?.sites || [];
+    const pxFallbackCnt = opsProxyList.filter(s => {
+      const cfg = s.config || s.proxy;
+      const mode = s.runtime?.activeMode || s.proxy?.activeMode;
+      return cfg?.enabled && !cfg.forceDirect && mode === 'fallback_direct';
+    }).length;
+    const pxEnabledCnt = opsProxyList.filter(s => (s.config || s.proxy)?.enabled).length;
+    const pxBadge = pxFallbackCnt > 0 ? `回退 ${pxFallbackCnt}` : (pxEnabledCnt > 0 ? `开 ${pxEnabledCnt}` : '');
+    const pxBadgeTone = pxFallbackCnt > 0 ? 'is-danger' : (pxEnabledCnt > 0 ? 'is-on' : '');
     const navBtn = (id, labelTxt, ico, badge = '', badgeTone = '') =>
       `<button type="button" class="ms-nav-item${state.tab === id ? ' active' : ''}" data-tech="tab" data-id="${id}" title="${esc(labelTxt)}" aria-current="${state.tab === id ? 'page' : 'false'}">
         ${icon(ico)}<span class="ms-nav-label">${esc(labelTxt)}</span>
@@ -1594,6 +2105,7 @@
         ${navBtn('usage', 'AI 用量监控', 'BarChart3')}
         <div class="ms-nav-sec">引擎与基础设施</div>
         ${navBtn('ops', 'OpenWA 与子站运维', 'Server', openwaWarn ? '新版' : '', 'is-info')}
+        ${navBtn('proxies', '出口代理 IP', 'Link', pxBadge, pxBadgeTone)}
         ${navBtn('jumps', '独立站跳转协议', 'Link')}
         ${navBtn('sso', 'SSO / 通行密钥', 'LockKeyhole', state.ssoData?.config?.enabledCount ? `开 ${state.ssoData.config.enabledCount}` : 'Alpha', state.ssoData?.config?.enabledCount ? 'is-on' : '')}
         ${navBtn('system', '系统基线与隔离', 'ShieldCheck')}
@@ -1613,12 +2125,13 @@
       ai: ['AI 能力与参数配置', '统一管理全站 AI 能力总开关、默认译文语言、语气、业务背景说明与全站通用 AI 人设，实时下发至所有员工子站。'],
       usage: ['全站 AI 用量监控', '汇总各能力与各子站的脱敏调用次数与字符吞吐，不含任何客户信息与聊天原文。'],
       ops: ['OpenWA 引擎与子站运维', '监控宿主机容器配额与内存、WhatsApp 在线态、后台静默全量历史回填进度及 OpenWA 上游补丁版本。'],
+      proxies: ['静态住宅出口代理 IP', '为每个员工子站独立配置静态住宅代理（SOCKS5 / HTTP / HTTPS），内置实时探活与失效自动退回机房 IP，零重启保护 WhatsApp 不断线。'],
       jumps: ['独立站跳转协议与日志', '免 Token、免绑 WhatsApp 号：独立站电话图标直接按浏览器 Cookie 登录态跳转预填建档，并在此查看脱敏审计日志。'],
       sso: ['SSO / Passkey', '连接独立认证服务并按单个客服号粒度强制切换 Passkey 单点登录（默认全关走原生密码；开启即拦截密码直登并重定向至认证中心；/tech 始终保留运维密码）。'],
       system: ['系统安全基线与权限隔离', '查看运行时参数、HTTPS 安全策略及 Tech 运维角色的数据隔离边界。'],
     };
     const [title, desc] = meta[state.tab] || meta.ai;
-    const body = state.tab === 'usage' ? usageTabHTML() : state.tab === 'ops' ? opsTabHTML() : state.tab === 'jumps' ? jumpsTabHTML() : state.tab === 'sso' ? ssoTabHTML() : state.tab === 'system' ? systemTabHTML() : aiTabHTML();
+    const body = state.tab === 'usage' ? usageTabHTML() : state.tab === 'ops' ? opsTabHTML() : state.tab === 'proxies' ? proxiesTabHTML() : state.tab === 'jumps' ? jumpsTabHTML() : state.tab === 'sso' ? ssoTabHTML() : state.tab === 'system' ? systemTabHTML() : aiTabHTML();
 
     root.innerHTML = `<div class="ms-shell${state.navCollapsed ? ' is-collapsed' : ''}">
       ${sidebarHTML()}
@@ -1696,6 +2209,7 @@
         window.WA_ROUTER?.push(window.WA_ROUTER.build('tech.tab', { tab: state.tab }), { silent: true });
         render();
         if (state.tab === 'ops' && !state.openwaMonitor) loadOpenwaMonitor(false);
+        if (state.tab === 'proxies') loadProxies({ silent: Boolean(state.proxiesData) });
         if (state.tab === 'jumps') loadStoreJumps({ silent: Boolean(state.jumpsData) });
         if (state.tab === 'sso') loadSsoConfig({ silent: Boolean(state.ssoData) });
         return;
@@ -1703,7 +2217,95 @@
       if (act === 'toggleNav') { state.navCollapsed = !state.navCollapsed; render(); return; }
       if (act === 'toggleMobileNav') { state.navMobileOpen = !state.navMobileOpen; render(); return; }
       if (act === 'closeMobileNav') { state.navMobileOpen = false; render(); return; }
-      if (act === 'reload') { await loadOverview(); if (state.tab === 'ops') loadOpenwaMonitor(false); if (state.tab === 'jumps') loadStoreJumps(); if (state.tab === 'sso') loadSsoConfig(); return; }
+      if (act === 'reload') { await loadOverview(); if (state.tab === 'ops') loadOpenwaMonitor(false); if (state.tab === 'proxies') loadProxies(); if (state.tab === 'jumps') loadStoreJumps(); if (state.tab === 'sso') loadSsoConfig(); return; }
+      if (act === 'proxyGoto') {
+        state.tab = 'proxies';
+        state.navMobileOpen = false;
+        window.WA_ROUTER?.push(window.WA_ROUTER.build('tech.tab', { tab: 'proxies' }), { silent: true });
+        if (!state.proxiesData) {
+          await loadProxies();
+        }
+        const target = (state.proxiesData?.sites || []).find(x => x.siteId === id);
+        if (target) {
+          state.proxyEditingSite = id;
+          state.proxyDraft = makeProxyDraft(target);
+          state.proxyTestResult = null;
+          state.proxyShowPass = false;
+        }
+        render();
+        return;
+      }
+      if (act === 'proxyRefreshDc') { loadProxies({ refreshIp: true }); return; }
+      if (act === 'proxyEdit') {
+        if (state.proxyEditingSite === id) {
+          state.proxyEditingSite = '';
+          state.proxyDraft = null;
+          state.proxyTestResult = null;
+          state.proxyShowPass = false;
+        } else {
+          const item = (state.proxiesData?.sites || []).find(x => x.siteId === id);
+          state.proxyEditingSite = id || '';
+          state.proxyDraft = makeProxyDraft(item);
+          state.proxyTestResult = null;
+          state.proxyShowPass = false;
+        }
+        render();
+        return;
+      }
+      if (act === 'proxyCancel') {
+        state.proxyEditingSite = '';
+        state.proxyDraft = null;
+        state.proxyTestResult = null;
+        state.proxyShowPass = false;
+        render();
+        return;
+      }
+      if (act === 'proxyTogglePass') {
+        syncProxyDraftFromForm();
+        state.proxyShowPass = !state.proxyShowPass;
+        render();
+        return;
+      }
+      if (act === 'proxyParse') {
+        const d = syncProxyDraftFromForm();
+        const parsed = clientParseProxyLine(d?.quickUrl || '', d?.protocol || 'socks5');
+        if (!parsed) {
+          say('无法解析该代理串，请检查格式（如 socks5://user:pass@ip:port 或 ip:port:user:pass）。');
+          return;
+        }
+        Object.assign(d, parsed);
+        d.quickUrl = '';
+        d.clearPassword = false;
+        state.proxyTestResult = null;
+        say(`已解析 ${parsed.protocol.toUpperCase()}://${parsed.host}:${parsed.port}，原粘贴框已清空。`);
+        render();
+        return;
+      }
+      if (act === 'proxyTest') { await testProxyDraft(); return; }
+      if (act === 'proxySaveReconnect') {
+        if (!confirm(`确定保存并重连子站 ${state.proxyEditingSite} 当前在线的 WhatsApp 会话？\n（仅重连在线会话，跳过待重连老号；保留登录态，无需重新扫码）`)) return;
+        await saveProxySite({ reconnectActive: true });
+        return;
+      }
+      if (act === 'proxyReconnect') {
+        if (!confirm(`确定同步代理并重连子站 ${id} 的在线 WhatsApp 会话？\n（仅重连在线会话，自动跳过待重连老号；保留登录态不掉 QR）`)) return;
+        await runProxyAction(id, 'reconnect_sessions');
+        return;
+      }
+      if (act === 'proxyDropDirect') {
+        await runProxyAction(id, 'drop_direct_tunnels');
+        return;
+      }
+      if (act === 'proxyToggleForce') {
+        const item = (state.proxiesData?.sites || []).find(x => x.siteId === id);
+        if (item) await toggleProxyForceDirect(item);
+        return;
+      }
+      if (act === 'proxyRemove') {
+        if (!confirm(`确定移除子站 ${id} 的静态住宅代理配置并切回机房直连？`)) return;
+        await runProxyAction(id, 'clear_proxy', { remove: true, reconnectActive: false });
+        return;
+      }
       if (act === 'ssoTest') { testSsoConnection(); return; }
       if (act === 'ssoDisableAll') {
         if (!confirm('确定关闭所有账号的 SSO / Passkey 登录开关？已登录会话与原生密码登录不受影响。')) return;
@@ -1933,6 +2535,16 @@
         await saveSsoConnection(event.target);
         return;
       }
+      if (event.target?.id === 'tech-proxy-global-form') {
+        event.preventDefault();
+        await saveProxyGlobal(event.target);
+        return;
+      }
+      if (event.target?.id === 'tech-proxy-site-form') {
+        event.preventDefault();
+        await saveProxySite({ reconnectActive: false });
+        return;
+      }
       if (event.target?.id === 'tech-jump-builder-form') {
         event.preventDefault();
         return;
@@ -1982,6 +2594,7 @@
       state.navMobileOpen = false;
       render();
       if (state.tab === 'ops' && !state.openwaMonitor) loadOpenwaMonitor(false);
+      if (state.tab === 'proxies') loadProxies({ silent: Boolean(state.proxiesData) });
       if (state.tab === 'jumps') loadStoreJumps({ silent: Boolean(state.jumpsData) });
       if (state.tab === 'sso') loadSsoConfig({ silent: Boolean(state.ssoData) });
     });
@@ -2027,6 +2640,12 @@
     state.ssoTestResult = null;
     state.ssoToggling = '';
     state.ssoSearch = '';
+    state.proxiesData = null;
+    state.proxyEditingSite = '';
+    state.proxyDraft = null;
+    state.proxyTestResult = null;
+    state.proxyShowPass = false;
+    state.proxyApplying = '';
     const root = $('#master');
     $('#app-shell').hidden = true;
     $('#subsite-login').hidden = true;
@@ -2034,11 +2653,13 @@
     root.hidden = false;
     loadOverview();
     loadOpenwaMonitor(false);
+    if (state.tab === 'proxies') loadProxies();
     if (state.tab === 'jumps') loadStoreJumps();
     if (state.tab === 'sso') loadSsoConfig();
     state.timer = setInterval(() => {
-      if (state.active && !document.hidden && !$('#dialog')?.open && !state.dirty && !state.providerDirty) {
+      if (state.active && !document.hidden && !$('#dialog')?.open && !state.dirty && !state.providerDirty && !state.proxyEditingSite) {
         loadOverview({ silent: true });
+        if (state.tab === 'proxies') loadProxies({ silent: true });
         if (state.tab === 'jumps') loadStoreJumps({ silent: true });
       }
     }, 30000);

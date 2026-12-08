@@ -30,6 +30,18 @@ const site = process.env.WA_SCRM_DATA_DIR
   ? require('./site-api.cjs').create({ dir: process.env.WA_SCRM_DATA_DIR, siteId: process.env.WA_SCRM_SITE_ID || 'default', workspaces: require('./site-provisioner.cjs').clientFromEnv() })
   : null;
 const waLink = site ? require('./openwa-link.cjs').create({ dir: process.env.WA_SCRM_DATA_DIR, siteId: site.siteId, site }) : null;
+const egressProxyPort = Number(process.env.WA_SCRM_EGRESS_PROXY_PORT || 0);
+const egressRelay = site && egressProxyPort > 0 && site.siteId !== 'master' && site.siteId !== 'default'
+  ? require('./openwa-proxy.cjs').createSiteEgressRelay({
+      dir: process.env.WA_SCRM_DATA_DIR,
+      siteId: site.siteId,
+      host: process.env.WA_SCRM_LISTEN || '127.0.0.1',
+      port: egressProxyPort,
+    })
+  : null;
+if (egressRelay) {
+  egressRelay.ready.catch(err => console.error(`egress proxy failed site=${site.siteId} error=${err?.code || err?.message}`));
+}
 const crmHub = site && (site.siteId === 'master' || site.siteId === 'default')
   ? require('./crm-hub-api.cjs').createCrmHubApi({ dir: process.env.WA_SCRM_DATA_DIR, site })
   : null;
@@ -72,7 +84,7 @@ const SPA_ROUTE_PATTERNS = [
   /^\/followups(?:\/(?:todo|closed|history))?$/,
   /^\/master(?:\/(?:overview|inspect|directory|shared|materials|admin))?$/,
   /^\/master\/sites\/[a-z0-9][a-z0-9-]*(?:\/chat\/[^/]+)?$/,
-  /^\/tech(?:\/(?:ai|usage|ops|jumps|sso|system))?$/,
+  /^\/tech(?:\/(?:ai|usage|ops|proxies|jumps|sso|system))?$/,
 ];
 const isSpaRoute = pathname => SPA_ROUTE_PATTERNS.some(re => re.test(pathname));
 
@@ -195,6 +207,7 @@ function closeResources() {
   if (closed) return;
   closed = true;
   try { crmHub?.close?.(); } catch {}
+  try { egressRelay?.close?.(); } catch {}
   try { waLink?.close?.(); } catch {}
   try { site?.close?.(); } catch {}
   try { aiRelay.close?.(); } catch {}

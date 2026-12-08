@@ -13,7 +13,7 @@
   ]);
   const FOLLOWUP_TABS = new Set(['todo', 'closed', 'history']);
   const MASTER_TABS = new Set(['overview', 'inspect', 'directory', 'shared', 'materials', 'admin']);
-  const TECH_TABS = new Set(['ai', 'usage', 'ops', 'jumps', 'sso', 'system']);
+  const TECH_TABS = new Set(['ai', 'usage', 'ops', 'proxies', 'jumps', 'sso', 'system']);
 
   let navSeq = 0;
   let activeScope = null;

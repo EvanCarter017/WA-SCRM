@@ -178,7 +178,7 @@ test('a new sub-site: its OpenWA with a key of the platform\'s choice, a restric
   });
   assert.deepEqual(containers.get('wa-scrm-site-t1').spec, {
     Image: 'wa-scrm-server:test', Cmd: ['node', 'work/wa-replica/serve.cjs', '8080'], User: config.runAs,
-    Env: ['WA_SCRM_DATA_DIR=/data', 'WA_SCRM_SITE_ID=t1', 'WA_SCRM_OPENWA_ENV=/data/openwa-t1.env', 'WA_SCRM_LISTEN=0.0.0.0', 'TZ=Asia/Shanghai', 'WA_SCRM_AI_ENV=/run/wa-scrm/ai.env'],
+    Env: ['WA_SCRM_DATA_DIR=/data', 'WA_SCRM_SITE_ID=t1', 'WA_SCRM_OPENWA_ENV=/data/openwa-t1.env', 'WA_SCRM_LISTEN=0.0.0.0', 'WA_SCRM_EGRESS_PROXY_PORT=18080', 'TZ=Asia/Shanghai', 'WA_SCRM_AI_ENV=/run/wa-scrm/ai.env'],
     Labels: { 'wa-scrm.site': 't1', 'wa-scrm.part': 'server' },
     HostConfig: {
       NetworkMode: 'wa-scrm', RestartPolicy: { Name: 'unless-stopped' }, Memory: 256 * 1048576, PidsLimit: 256, ReadonlyRootfs: true, Init: true,
@@ -186,7 +186,8 @@ test('a new sub-site: its OpenWA with a key of the platform\'s choice, a restric
       Mounts: [{ Type: 'bind', Source: '/srv/wa-scrm/data', Target: '/data' }, { Type: 'bind', Source: '/srv/wa-scrm/ai.env', Target: '/run/wa-scrm/ai.env', ReadOnly: true }], LogConfig: { Type: 'json-file', Config: { 'max-size': '10m', 'max-file': '3' } },
     },
   }, 'what the caller sent beside the id — an image, a command, a limit — is nowhere');
-  assert.deepEqual([volumes.has('wa-scrm-openwa-t1'), keys.length, /^wa-scrm-t1-[0-9a-z]+$/.test(keys[0].name), keys[0].role], [true, 1, true, 'operator']);
+  assert.deepEqual([volumes.has('wa-scrm-openwa-t1'), keys.length, /^wa-scrm-t1-[0-9a-z]+$/.test(keys[0].name), keys[0].role, /^wa-scrm-admin-t1-[0-9a-z]+$/.test(keys[1].name), keys[1].role], [true, 2, true, 'operator', true, 'admin']);
+  assert.deepEqual([fs.statSync(path.join(dataDir, 'openwa-t1.admin.key')).mode & 0o777, fs.readFileSync(path.join(dataDir, 'openwa-t1.admin.key'), 'utf8').trim() === keys[1].apiKey], [0o600, true]);
   // the settings file: where the OpenWA is, the restricted key, where and with what secret it delivers; private
   const settings = settingsOf('t1'), lines = Object.fromEntries(settings.trim().split('\n').map(line => [line.slice(0, line.indexOf('=')), line.slice(line.indexOf('=') + 1)]));
   assert.deepEqual([Object.keys(lines), lines.OPENWA_BASE_URL, lines.OPENWA_API_KEY, lines.OPENWA_HOOK_URL, /^[0-9a-f]{64}$/.test(lines.OPENWA_HOOK_SECRET)], [['OPENWA_BASE_URL', 'OPENWA_API_KEY', 'OPENWA_HOOK_URL', 'OPENWA_HOOK_SECRET'], openwaBase, keys[0].apiKey, 'http://wa-scrm-site-t1:8080/api/wa/hook', true]);
@@ -252,7 +253,8 @@ test('a sub-site that was moved here — its OpenWA\'s data and its settings fil
   assert.equal(fs.existsSync(path.join(dataDir, 'openwa-h1.env')), false);
   mood = 'ok';
   assert.equal((await call('/sites/h1/start', { method: 'POST' })).status, 202);
-  assert.deepEqual([await settled('h1'), keys.at(-1).name.startsWith('wa-scrm-h1-'), settingsOf('h1').includes(keys.at(-1).apiKey)], [{ id: 'h1', state: 'ready' }, true, true], 'finished with the key its OpenWA was started with');
+  const h1Op = keys.find(k => k.name.startsWith('wa-scrm-h1-') && k.role === 'operator');
+  assert.deepEqual([await settled('h1'), Boolean(h1Op), Boolean(h1Op && settingsOf('h1').includes(h1Op.apiKey))], [{ id: 'h1', state: 'ready' }, true, true], 'finished with the key its OpenWA was started with');
   await call('/sites/h1/stop', { method: 'POST' });
   // the settings file without the data, and the data without the settings file
   fs.writeFileSync(path.join(dataDir, 'openwa-o1.env'), 'OPENWA_BASE_URL=x\n', { mode: 0o600 });

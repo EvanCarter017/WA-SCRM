@@ -45,6 +45,7 @@ const aiRelay = require('./ai-relay.cjs');
 const { syncSiteCustomers, loadCrmGradeOverlay, applyCrmGradeOverlay } = require('./crm-hub-sync-bridge.cjs');
 const { normalizePhone, loadExcludedPhoneSet, isExcludedPhone } = require('./crm-hub-shared.cjs');
 const { createSsoOidc } = require('./sso-oidc.cjs');
+const openwaProxy = require('./openwa-proxy.cjs');
 
 const COOKIE = 'scrm_sid';
 const TECH_COOKIE = 'scrm_tech_sid';
@@ -66,6 +67,10 @@ const TECH_SCOPED_ROUTES = new Set([
   'GET /api/site/tech/sso',
   'PUT /api/site/tech/sso',
   'POST /api/site/tech/sso/test',
+  'GET /api/site/tech/proxies',
+  'PUT /api/site/tech/proxies',
+  'POST /api/site/tech/proxies/test',
+  'POST /api/site/tech/proxies/apply',
 ]);
 const MAX_BODY = 8 * 1024 * 1024;
 // The fields that can be taken out for good, leaving no trace (see purge in site-data.cjs).
@@ -91,7 +96,7 @@ const STATUS = {
   'invalid-username': 400, 'invalid-name': 400, 'invalid-role': 400, 'own-account': 400, 'unknown-user': 404, 'username-taken': 409,
   'workspace-exists': 409, 'workspace-full': 409, 'workspace-low-memory': 409, 'workspace-busy': 409, 'workspace-unknown-site': 409, 'workspace-unavailable': 503,
   'not-found': 404, 'group-not-empty': 409, 'duplicate-name': 409, 'limit-reached': 409, 'invalid-file': 400,
-  'sso-disabled': 403, 'sso-unavailable': 502,
+  'sso-disabled': 403, 'sso-unavailable': 502, 'invalid-proxy': 400,
 };
 const problem = (code, extra = {}) => Object.assign(new Error(code), { code, ...extra });
 // What a page may report about its saving (plan 067), and the words of an error as the log keeps them: up to the
@@ -1606,6 +1611,7 @@ function create({ dir, siteId = 'default', now, workspaces = null }) {
         grouped.get(account.site).push({ disabled: account.disabled });
       }
       const made = workspaces ? await workspaces.list().catch(() => null) : null;
+      const proxyCfgAll = openwaProxy.readConfig(dir);
       const fileSize = fp => { try { return fs.statSync(fp).size; } catch { return 0; } };
 
       const totals = Object.fromEntries(SHARED_AI_CAPS.map(id => [id, { calls: 0, inputChars: 0, outputChars: 0 }]));
@@ -1678,6 +1684,21 @@ function create({ dir, siteId = 'default', now, workspaces = null }) {
             eventCount = Number(wdb.prepare('SELECT COUNT(*) AS c FROM event').get()?.c) || 0;
           } catch {} finally { try { wdb?.close(); } catch {} }
         }
+        const pRec = proxyCfgAll.sites[id] || null;
+        const pRt = openwaProxy.readRuntimeState(dir, id);
+        const proxySummary = pRec ? {
+          enabled: Boolean(pRec.enabled),
+          forceDirect: Boolean(pRec.forceDirect),
+          protocol: pRec.protocol,
+          host: pRec.host,
+          port: pRec.port,
+          activeMode: pRt?.activeMode || (pRec.enabled && !pRec.forceDirect ? 'proxy' : 'direct'),
+          healthy: pRt?.healthy ?? null,
+          egressIp: pRt?.egressIp || null,
+          lastLatencyMs: pRt?.lastLatencyMs ?? null,
+          fallbackSince: pRt?.fallbackSince || null,
+          lastError: pRt?.lastError || null,
+        } : null;
         opsSites.push({
           siteId: id,
           disabled,
@@ -1692,6 +1713,7 @@ function create({ dir, siteId = 'default', now, workspaces = null }) {
           eventCount,
           siteDbBytes: fileSize(siteFile),
           waDbBytes: fileSize(waFile),
+          proxy: proxySummary,
           _activeAccounts: activeAccounts,
           _waFile: waFile,
         });
@@ -2000,6 +2022,228 @@ function create({ dir, siteId = 'default', now, workspaces = null }) {
         console.error(`site tech sso test failed by=${actor.username} error=${plainWords(err?.message)}`);
         return { status: 200, body: { ok: false, error: err?.message || '连接独立认证服务失败' } };
       }
+    },
+    // Tech Ops Console: per-site static residential egress proxy management with automatic failover to datacenter IP.
+    // Strictly zero customer PII, phone numbers, or plaintext passwords returned/logged.
+    'GET /api/site/tech/proxies': async req => {
+      const actor = techOperator(req);
+      const q = new URL(req.url || '/', 'http://localhost').searchParams;
+      const skipIp = q.get('skipIp') === '1';
+      const refreshIp = q.get('refreshIp') === '1';
+      const relayPort = Number(process.env.WA_SCRM_EGRESS_PROXY_PORT || openwaProxy.DEFAULT_RELAY_PORT);
+      const cfg = openwaProxy.readConfig(dir);
+      const made = workspaces ? await workspaces.list().catch(() => null) : null;
+      const grouped = new Map();
+      for (const account of auth.listUsers()) {
+        if (account.role !== 'agent' || !SITE_ID.test(account.site || '')) continue;
+        if (!grouped.has(account.site)) grouped.set(account.site, []);
+        grouped.get(account.site).push({ disabled: Boolean(account.disabled) });
+      }
+      if (made?.sites) {
+        for (const ws of made.sites) {
+          if (SITE_ID.test(ws.id || '') && !grouped.has(ws.id)) grouped.set(ws.id, []);
+        }
+      }
+      for (const sid of Object.keys(cfg.sites)) {
+        if (SITE_ID.test(sid) && !grouped.has(sid)) grouped.set(sid, []);
+      }
+      const siteIds = [...grouped.keys()].sort((a, b) => (a < b ? -1 : 1));
+      const [dcInfo, siteItems] = await Promise.all([
+        skipIp ? Promise.resolve({ ip: null, checkedAt: null, cached: false }) : openwaProxy.getDatacenterBaselineIp({ force: refreshIp, timeoutMs: 3500 }).catch(() => ({ ip: null, checkedAt: null, cached: false })),
+        Promise.all(siteIds.map(async id => {
+          const emps = grouped.get(id) || [];
+          const disabled = emps.length > 0 && emps.every(e => e.disabled);
+          const wsState = made ? (made.sites.find(x => x.id === id)?.state || 'missing') : null;
+          const rec = cfg.sites[id] || null;
+          const runtime = openwaProxy.readRuntimeState(dir, id);
+          const probeOpenwa = !disabled && (!wsState || wsState === 'ready');
+          const openwa = probeOpenwa
+            ? await openwaProxy.inspectOpenwaSiteProxy({ dir, siteId: id, relayPort, timeoutMs: 2500 }).catch(() => ({ configured: false, reachable: false, hasAdminKey: false, sessions: [] }))
+            : { configured: Boolean(openwaProxy.readSiteOpenwaCreds(dir, id).baseUrl), reachable: false, hasAdminKey: Boolean(openwaProxy.readSiteOpenwaCreds(dir, id).adminKey), sessions: [] };
+          const hasUnboundActive = Boolean(rec?.enabled && openwa.sessions.some(s => s.active && !s.boundToRelay));
+          const hasStaleBoundActive = Boolean((!rec || !rec.enabled) && openwa.sessions.some(s => s.active && s.boundToRelay));
+          return {
+            siteId: id,
+            disabled,
+            workspaceState: wsState,
+            relayUrl: openwaProxy.relayUrlForSite(id, relayPort),
+            config: openwaProxy.publicSiteConfig(rec),
+            runtime,
+            openwa,
+            needsReconnect: hasUnboundActive || hasStaleBoundActive,
+          };
+        })),
+      ]);
+      console.log(`site tech proxies read user=${actor.username} sites=${siteItems.length}`);
+      return {
+        body: {
+          version: cfg.version,
+          updatedAt: cfg.updatedAt,
+          updatedBy: cfg.updatedBy,
+          global: cfg.global,
+          relayPort,
+          datacenterIp: dcInfo.ip,
+          datacenterIpCheckedAt: dcInfo.checkedAt,
+          sites: siteItems,
+        },
+      };
+    },
+    'PUT /api/site/tech/proxies': async req => {
+      const actor = techOperator(req);
+      const body = await readJson(req);
+      const relayPort = Number(process.env.WA_SCRM_EGRESS_PROXY_PORT || openwaProxy.DEFAULT_RELAY_PORT);
+      if (!body || typeof body !== 'object' || Array.isArray(body)) throw problem('invalid-request');
+
+      let cfg = openwaProxy.readConfig(dir);
+      let savedSite = undefined;
+      let openwaSync = null;
+
+      if (body.global && typeof body.global === 'object' && !Array.isArray(body.global)) {
+        cfg = openwaProxy.updateGlobalConfig(dir, body.global, { by: actor.username });
+        console.log(`site tech proxy global updated by=${actor.username} interval=${cfg.global.probeIntervalSec}s fail=${cfg.global.failThreshold} recover=${cfg.global.recoverThreshold}`);
+      }
+
+      if (body.siteId !== undefined) {
+        const sid = String(body.siteId || '').trim();
+        if (!SITE_ID.test(sid)) throw problem('invalid-request');
+        try {
+          const updated = openwaProxy.updateSiteConfig(dir, sid, body, { by: actor.username });
+          cfg = updated.config;
+          savedSite = updated.site;
+        } catch (err) {
+          throw problem(err?.code === 'invalid-proxy' ? 'invalid-proxy' : 'invalid-request', { message: err?.message || '代理配置无效' });
+        }
+        if (body.syncOpenwa !== false) {
+          openwaSync = await openwaProxy.syncOpenwaSiteProxy({
+            dir,
+            siteId: sid,
+            bindRelay: Boolean(savedSite?.enabled),
+            reconnectActive: Boolean(body.reconnectActive),
+            relayPort,
+          }).catch(err => ({ ok: false, error: openwaProxy.sanitizeErrorText(err?.message) }));
+        }
+        console.log(`site tech proxy updated by=${actor.username} site=${sid} state=${!savedSite ? 'removed' : (savedSite.enabled ? (savedSite.forceDirect ? 'force-direct' : 'enabled') : 'disabled')} proto=${savedSite?.protocol || '-'} synced=${openwaSync?.ok ? 'yes' : 'no'}`);
+      }
+
+      return {
+        body: {
+          ok: true,
+          version: cfg.version,
+          updatedAt: cfg.updatedAt,
+          updatedBy: cfg.updatedBy,
+          global: cfg.global,
+          ...(body.siteId !== undefined ? { siteId: String(body.siteId).trim(), config: openwaProxy.publicSiteConfig(savedSite), openwaSync } : {}),
+        },
+      };
+    },
+    'POST /api/site/tech/proxies/test': async req => {
+      const actor = techOperator(req);
+      const body = await readJson(req);
+      const cfg = openwaProxy.readConfig(dir);
+      const timeoutMs = cfg.global.probeTimeoutMs;
+      if (body?.mode === 'direct') {
+        const res = await openwaProxy.probeTarget(null, {
+          probeHost: cfg.global.probeHost,
+          probePort: cfg.global.probePort,
+          timeoutMs,
+          checkIp: body?.checkIp !== false,
+        });
+        console.log(`site tech proxy test-direct by=${actor.username} ok=${res.ok ? 1 : 0} ms=${res.latencyMs}`);
+        return { body: { ...res, mode: 'direct' } };
+      }
+
+      const sid = body?.siteId ? String(body.siteId).trim() : '';
+      const saved = sid && SITE_ID.test(sid) ? cfg.sites[sid] : null;
+      let endpoint;
+      try {
+        let parsed = null;
+        if (typeof body?.proxyUrl === 'string' && body.proxyUrl.trim()) {
+          parsed = openwaProxy.parseProxyString(body.proxyUrl.trim(), body?.protocol || saved?.protocol || 'socks5');
+        }
+        const protocol = parsed ? parsed.protocol : (body?.protocol ?? saved?.protocol ?? 'socks5');
+        const host = parsed ? parsed.host : (body?.host ?? saved?.host ?? '');
+        const port = parsed ? parsed.port : (body?.port ?? saved?.port ?? '');
+        const username = parsed
+          ? parsed.username
+          : (body?.username !== undefined ? String(body.username || '').trim() : (saved?.username || ''));
+        let password = saved?.password || '';
+        if (parsed && parsed.password !== '') password = parsed.password;
+        else if (body?.clearPassword === true) password = '';
+        else if (typeof body?.password === 'string' && body.password.length > 0) password = body.password;
+        else if (parsed && !saved) password = parsed.password;
+        endpoint = openwaProxy.validateUpstreamEndpoint({ protocol, host, port, username, password });
+      } catch (err) {
+        return { status: 200, body: { ok: false, error: err?.message || '代理地址格式无效' } };
+      }
+
+      const [probeRes, dcInfo] = await Promise.all([
+        openwaProxy.probeTarget(endpoint, {
+          probeHost: cfg.global.probeHost,
+          probePort: cfg.global.probePort,
+          timeoutMs,
+          checkIp: body?.checkIp !== false,
+        }),
+        body?.checkIp === false
+          ? Promise.resolve({ ip: null })
+          : openwaProxy.getDatacenterBaselineIp({ timeoutMs: 3500 }).catch(() => ({ ip: null })),
+      ]);
+      const ipChanged = Boolean(probeRes.egressIp && dcInfo.ip && probeRes.egressIp !== dcInfo.ip);
+      console.log(`site tech proxy test by=${actor.username} site=${sid || '-'} proto=${endpoint.protocol} ok=${probeRes.ok ? 1 : 0} ms=${probeRes.latencyMs}`);
+      return {
+        body: {
+          ...probeRes,
+          protocol: endpoint.protocol,
+          host: endpoint.host,
+          port: endpoint.port,
+          datacenterIp: dcInfo.ip || null,
+          ipChanged,
+        },
+      };
+    },
+    'POST /api/site/tech/proxies/apply': async req => {
+      const actor = techOperator(req);
+      const body = await readJson(req);
+      const sid = String(body?.siteId || '').trim();
+      if (!SITE_ID.test(sid)) throw problem('invalid-request');
+      const action = String(body?.action || 'reconnect_sessions').trim();
+      const relayPort = Number(process.env.WA_SCRM_EGRESS_PROXY_PORT || openwaProxy.DEFAULT_RELAY_PORT);
+
+      if (action === 'drop_direct_tunnels') {
+        const nonce = openwaProxy.bumpDropDirectNonce(dir, sid, { by: actor.username });
+        console.log(`site tech proxy drop-direct by=${actor.username} site=${sid} nonce=${nonce ?? 0}`);
+        return { body: { ok: nonce !== null, siteId: sid, action, nonce, message: nonce !== null ? '已下发断开旧直连隧道指令（约 2 秒内生效，WA 将无缝重连住宅 IP）' : '该子站未配置代理' } };
+      }
+      if (action === 'clear_proxy') {
+        const doRemove = body?.remove === true;
+        const doReconnect = Boolean(body?.reconnectActive);
+        const cfg = openwaProxy.readConfig(dir);
+        if (cfg.sites[sid]) {
+          openwaProxy.updateSiteConfig(dir, sid, doRemove ? { remove: true } : { enabled: false }, { by: actor.username });
+        }
+        const openwaSync = await openwaProxy.syncOpenwaSiteProxy({
+          dir,
+          siteId: sid,
+          bindRelay: false,
+          reconnectActive: doReconnect,
+          relayPort,
+        }).catch(err => ({ ok: false, error: openwaProxy.sanitizeErrorText(err?.message) }));
+        console.log(`site tech proxy clear by=${actor.username} site=${sid} remove=${doRemove ? 1 : 0} reconnect=${doReconnect ? 1 : 0}`);
+        return { body: { ok: true, siteId: sid, action, openwaSync } };
+      }
+      if (action === 'bind_only' || action === 'reconnect_sessions') {
+        const cfg = openwaProxy.readConfig(dir);
+        const rec = cfg.sites[sid] || null;
+        const openwaSync = await openwaProxy.syncOpenwaSiteProxy({
+          dir,
+          siteId: sid,
+          bindRelay: Boolean(rec?.enabled),
+          reconnectActive: action === 'reconnect_sessions',
+          relayPort,
+        }).catch(err => ({ ok: false, error: openwaProxy.sanitizeErrorText(err?.message) }));
+        console.log(`site tech proxy ${action} by=${actor.username} site=${sid} ok=${openwaSync?.ok ? 1 : 0} updated=${openwaSync?.updatedCount ?? 0} restarted=${openwaSync?.restartedCount ?? 0}`);
+        return { body: { ok: Boolean(openwaSync?.ok), siteId: sid, action, openwaSync } };
+      }
+      throw problem('invalid-request');
     },
     'PUT /api/site/shared': async req => {
       const actor = manager(req), body = await readJson(req);

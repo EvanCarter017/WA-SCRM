@@ -49,6 +49,7 @@ const crypto = require('node:crypto');
 const { DatabaseSync } = require('node:sqlite');
 const { parseEnv, transcribeAudio } = require('./ai-relay.cjs');
 const { syncWaActivity } = require('./crm-hub-sync-bridge.cjs');
+const openwaProxy = require('./openwa-proxy.cjs');
 
 const MAX_BODY = 16 * 1024;
 const MAX_HOOK_BODY = 4 * 1024 * 1024;
@@ -920,6 +921,7 @@ function create({ dir, siteId, site, now = () => Date.now(), sync = { every: SYN
       session = (Array.isArray(list.body) ? list.body : []).find(s => s.name === sessionName(account))?.id;
     }
     if (!session) throw problem('gateway-failed');
+    await openwaProxy.bindNewSessionIfEnabled({ dir, siteId, sessionId: session, relayPort: Number(process.env.WA_SCRM_EGRESS_PROXY_PORT || openwaProxy.DEFAULT_RELAY_PORT) }).catch(() => {});
     const hooks = await ask(config, 'GET', `/api/sessions/${session}/webhooks`);
     for (const old of (Array.isArray(hooks.body) ? hooks.body : []).filter(h => h.url === config.hookUrl)) await ask(config, 'DELETE', `/api/sessions/${session}/webhooks/${old.id}`);
     const hook = await ask(config, 'POST', `/api/sessions/${session}/webhooks`, { url: config.hookUrl, events: EVENTS, secret: config.hookSecret, retryCount: 5 });

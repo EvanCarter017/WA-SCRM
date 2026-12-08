@@ -27,6 +27,7 @@ const http = require('node:http');
 const fs = require('node:fs');
 const path = require('node:path');
 const crypto = require('node:crypto');
+const openwaProxy = require('./openwa-proxy.cjs');
 
 const SITE_ID = /^[a-z0-9][a-z0-9-]{0,39}$/;
 // Names the platform uses for its own containers; no sub-site may be called so.
@@ -161,7 +162,7 @@ function create({ config, docker, freeMb, totalMb = null, openwaUrl = openwaAddr
     Image: config.serverImage,
     Cmd: ['node', 'work/wa-replica/serve.cjs', '8080'],
     User: config.runAs,
-    Env: ['WA_SCRM_DATA_DIR=/data', `WA_SCRM_SITE_ID=${id}`, `WA_SCRM_OPENWA_ENV=/data/${names(id).settings}`, 'WA_SCRM_LISTEN=0.0.0.0', `TZ=${process.env.WA_SCRM_TZ || process.env.TZ || 'Asia/Shanghai'}`, ...(config.hostAiEnv ? ['WA_SCRM_AI_ENV=/run/wa-scrm/ai.env'] : [])],
+    Env: ['WA_SCRM_DATA_DIR=/data', `WA_SCRM_SITE_ID=${id}`, `WA_SCRM_OPENWA_ENV=/data/${names(id).settings}`, 'WA_SCRM_LISTEN=0.0.0.0', `WA_SCRM_EGRESS_PROXY_PORT=${openwaProxy.DEFAULT_RELAY_PORT}`, `TZ=${process.env.WA_SCRM_TZ || process.env.TZ || 'Asia/Shanghai'}`, ...(config.hostAiEnv ? ['WA_SCRM_AI_ENV=/run/wa-scrm/ai.env'] : [])],
     Labels: labels(id, 'server'),
     HostConfig: {
       NetworkMode: config.network, RestartPolicy: { Name: 'unless-stopped' }, Memory: config.serverMemoryMb * 1048576, PidsLimit: 256, ReadonlyRootfs: true, Init: true,
@@ -190,6 +191,14 @@ function create({ config, docker, freeMb, totalMb = null, openwaUrl = openwaAddr
     fs.writeFileSync(file, `OPENWA_BASE_URL=${openwaUrl(id)}\nOPENWA_API_KEY=${key}\nOPENWA_HOOK_URL=http://${names(id).server}:8080/api/wa/hook\nOPENWA_HOOK_SECRET=${crypto.randomBytes(32).toString('hex')}\n`, { mode: 0o600 });
     // The file belongs to the user the servers run as; that is this process itself unless it runs as root.
     if (typeof process.getuid === 'function' && process.getuid() === 0) fs.chownSync(file, uid, gid);
+    // Dedicated admin key for OpenWA per-session egress proxy PATCH /api/sessions/:id/proxy (strictly separate from operator env).
+    const madeAdmin = await fetch(openwaUrl(id) + '/api/auth/api-keys', { method: 'POST', headers: { 'X-API-Key': masterKey, 'Content-Type': 'application/json' }, body: JSON.stringify({ name: `wa-scrm-admin-${id}-${Date.now().toString(36)}`, role: 'admin' }), signal: AbortSignal.timeout(20000) }).catch(() => null);
+    const adminKey = madeAdmin?.status === 201 ? ((await madeAdmin.json().catch(() => ({}))).apiKey || '') : '';
+    if (adminKey) {
+      const adminFile = openwaProxy.adminKeyPathOf(config.dataDir, id);
+      fs.writeFileSync(adminFile, `${adminKey}\n`, { mode: 0o600 });
+      if (typeof process.getuid === 'function' && process.getuid() === 0) fs.chownSync(adminFile, uid, gid);
+    }
   }
   // Makes what is missing of a sub-site and starts it. A sub-site whose OpenWA has its data and whose settings
   // file is there already (one that was moved here, or whose containers were removed) keeps both. One whose
@@ -311,6 +320,7 @@ function create({ config, docker, freeMb, totalMb = null, openwaUrl = openwaAddr
     for (const name of [n.server, n.openwa]) ok(await docker('DELETE', `/containers/${name}?force=true`), 204, 404);
     if (volume) ok(await docker('DELETE', `/volumes/${n.volume}`), 204, 404);
     for (const file of files) fs.rmSync(file, { recursive: true, force: true });
+    openwaProxy.removeSiteProxyArtifacts(config.dataDir, id);
     return signedOut;
   }
 
