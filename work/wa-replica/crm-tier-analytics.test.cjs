@@ -1216,3 +1216,74 @@ test('8. Team-asset model: agent core-state 403 lock, per-agent shared read-only
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('9. Attribution normalization: handles storefront short keys (ig/fb/google), ignores Meta placeholders & self-domains, prioritizes IG placement, and exposes sourceChannel across list/360/lookup/analytics', async () => {
+  const { normalizeAttribution } = require('./crm-hub-shared.cjs');
+  const ig = normalizeAttribution({ source: 'ig', medium: 'paid', campaign: '52710262594978', creative: 'MG_US_ABO_C0015_1205', landingUrl: 'https://www.dalhoben.com/p/' }, 'dalhoben.com');
+  assert.equal(ig.channel, 'Instagram 广告');
+  assert.equal(ig.creative, 'MG_US_ABO_C0015_1205');
+  assert.equal(ig.summary, 'Instagram 广告 / MG_US_ABO_C0015_1205');
+
+  const igPlacement = normalizeAttribution({ source: 'fb', placement: 'Instagram_Reels', utmCampaign: 'cmp_1' }, 'dalhoben.com');
+  assert.equal(igPlacement.channel, 'Instagram 广告', 'Instagram placement must override utm_source=fb');
+
+  const mFb = normalizeAttribution({ source: 'm.facebook.com' }, 'dalhoben.com');
+  assert.equal(mFb.channel, 'Facebook 广告');
+
+  const googOrg = normalizeAttribution({ source: 'www.google.com' }, 'dalhoben.com');
+  assert.equal(googOrg.channel, 'Google 搜索');
+
+  const placeholder = normalizeAttribution({ source: '{{site_source_name}}', medium: 'paid' }, 'dalhoben.com');
+  assert.equal(placeholder.source, '');
+  assert.equal(placeholder.channel, '广告投流');
+
+  const selfRef = normalizeAttribution({ source: 'www.dalhoben.com' }, 'dalhoben.com');
+  assert.equal(selfRef, null);
+  const matrixRef = normalizeAttribution({ source: 'www.vialcoveplus.com' }, 'dalhoben.com');
+  assert.equal(matrixRef, null);
+
+  const legacy = normalizeAttribution({ firstTouchSource: 'facebook', lastTouchSource: 'facebook', adName: 'BF_2026' }, 'sarnovea.com');
+  assert.equal(legacy.channel, 'Facebook 广告');
+  assert.equal(legacy.creative, 'BF_2026');
+
+  // End-to-end check through crm-hub service list/360/lookup/analytics
+  const dir = mkTmpDir();
+  const app = await bootApp(dir);
+  try {
+    const bossCookie = await app.login('boss', 'UserPass123!');
+    const mangoCookie = await app.login('mango', 'UserPass123!');
+    const nowIso = new Date().toISOString();
+    app.crm.db.prepare(`INSERT OR IGNORE INTO crm_user_store_bindings(username, store_id, created_at) VALUES ('mango', 's0010', ?)`).run(nowIso);
+    app.crm.db.prepare(`
+      INSERT INTO crm_customers(id, name, primary_phone, media_buyer, tier, customer_status, created_at, updated_at)
+      VALUES ('c_ig_1', 'IG Buyer', '+13235551398', 'mangguo', 'S', 'converted', ?, ?)
+    `).run(nowIso, nowIso);
+    app.crm.db.prepare(`INSERT INTO crm_customer_identities(kind, normalized_value, customer_id, created_at) VALUES ('phone', '+13235551398', 'c_ig_1', ?)`).run(nowIso);
+    app.crm.db.prepare(`INSERT INTO crm_store_touchpoints(customer_id, store_id, store_domain, media_buyer, first_seen_at, last_seen_at) VALUES ('c_ig_1', 's0010', 'dalhoben.com', 'mangguo', ?, ?)`).run(nowIso, nowIso);
+    app.crm.db.prepare(`
+      INSERT INTO crm_customer_fingerprints(customer_id, store_id, store_domain, media_buyer, attribution_json, first_visited_at, last_visited_at, updated_at, synced_at)
+      VALUES ('c_ig_1', 's0010', 'dalhoben.com', 'mangguo', ?, ?, ?, ?, ?)
+    `).run(JSON.stringify({ source: 'ig', medium: 'paid', campaign: '52710262594978', creative: 'MG_US_ABO_C0015_1205' }), nowIso, nowIso, nowIso, nowIso);
+    app.crm.db.prepare(`
+      INSERT INTO scrm_orders_mirror(oms_order_id, customer_id, record_kind, store_id, store_domain, order_number, order_status, amount, currency, media_buyer, placed_at, paid_at, updated_at, synced_at)
+      VALUES ('s0010:ord_1', 'c_ig_1', 'order', 's0010', 'dalhoben.com', '#US999', 'paid', '242.90', 'USD', 'mangguo', ?, ?, ?, ?)
+    `).run(nowIso, nowIso, nowIso, nowIso);
+
+    const listRes = await (await fetch(`${app.baseUrl}/api/crm/customers`, { headers: { Cookie: mangoCookie } })).json();
+    const row = listRes.items.find((x) => x.id === 'c_ig_1');
+    assert.equal(row.sourceChannel, 'Instagram 广告');
+    assert.equal(row.attribution.creative, 'MG_US_ABO_C0015_1205');
+    assert.equal(row.attributionSummary, 'Instagram 广告 / MG_US_ABO_C0015_1205');
+
+    const lookupRes = await (await fetch(`${app.baseUrl}/api/crm/customers/lookup?phone=%2B13235551398`, { headers: { Cookie: mangoCookie } })).json();
+    assert.equal(lookupRes.customer.sourceChannel, 'Instagram 广告');
+    assert.equal(lookupRes.customer.attribution.campaign, '52710262594978');
+
+    const analytics = await (await fetch(`${app.baseUrl}/api/crm/analytics?range=30d`, { headers: { Cookie: bossCookie } })).json();
+    const ord = (analytics.recentOrders || []).find((o) => o.orderNumber === '#US999');
+    if (ord) assert.match(ord.source, /Instagram 广告/);
+  } finally {
+    await app.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

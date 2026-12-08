@@ -357,6 +357,30 @@
     copyText(text, '当前未打开聊天框，已复制到剪贴板');
   }
 
+  function formatFingerprintAttribution(fp) {
+    const raw = fp?.attribution;
+    const norm = fp?.attributionNorm || raw?._norm || null;
+    if (!raw && !norm) return '';
+    const ch = norm?.channel || '';
+    const src = norm?.source || raw?.source || raw?.lastTouchSource || raw?.firstTouchSource || raw?.utmSource || '';
+    const med = norm?.medium || raw?.medium || raw?.utmMedium || '';
+    const pl = norm?.placement || raw?.placement || '';
+    const camp = norm?.campaign || raw?.campaign || raw?.utmCampaign || '';
+    const cr = norm?.creative || raw?.creative || raw?.adName || raw?.utmContent || '';
+    const parts = [];
+    if (ch) parts.push(`来源 ${ch}${src && src !== ch ? ` (${src}${med ? '/' + med : ''})` : (med ? ` (${med})` : '')}`);
+    else if (src) parts.push(`来源 ${src}${med ? ` (${med})` : ''}`);
+    else if (med) parts.push(`媒介 ${med}`);
+    if (raw?.firstTouchSource && raw?.lastTouchSource && raw.firstTouchSource !== raw.lastTouchSource) {
+      parts.push(`首/末触 ${raw.firstTouchSource} → ${raw.lastTouchSource}`);
+    }
+    if (pl) parts.push(`版位 ${pl}`);
+    if (camp) parts.push(`系列 ${camp}`);
+    if (cr) parts.push(`创意 ${cr}`);
+    if (!parts.length) return '';
+    return `<div class="crm2-muted">广告归因：${esc(parts.join(' · '))}</div>`;
+  }
+
   function openWhatsAppForCustomer(c) {
     const phone = c?.primaryPhone || (Array.isArray(c?.phones) && c.phones[0]) || '';
     if (!phone) {
@@ -370,6 +394,33 @@
     if (email) params.set('email', email);
     const domain = (Array.isArray(c.storeDomains) && c.storeDomains[0]) || (Array.isArray(c.stores) && c.stores[0]?.storeDomain) || '';
     if (domain) params.set('store', domain);
+    const fpWithAttr = Array.isArray(c.fingerprints)
+      ? (c.fingerprints.find((f) => f?.attributionNorm?.channel) || c.fingerprints.find((f) => f?.attribution))
+      : null;
+    const attr = c.attribution || fpWithAttr?.attributionNorm || fpWithAttr?.attribution || null;
+    const srcVal = c.sourceChannel || attr?.channel || attr?.source || attr?.lastTouchSource || attr?.firstTouchSource || attr?.utmSource || '';
+    if (srcVal) params.set('source', srcVal);
+    if (attr?.medium) params.set('medium', attr.medium);
+    if (attr?.placement) params.set('placement', attr.placement);
+    const campVal = attr?.campaign || attr?.utmCampaign || '';
+    if (campVal) params.set('campaign', campVal);
+    const adVal = attr?.creative || attr?.adName || attr?.utmContent || '';
+    if (adVal) params.set('ad', adVal);
+    const addr = c.address && typeof c.address === 'object' ? c.address : null;
+    if (addr?.country) params.set('country', addr.country);
+    if (addr?.state) params.set('state', addr.state);
+    if (addr?.city) params.set('city', addr.city);
+    if (c.addressLine || addr?.address1) params.set('address', c.addressLine || addr.address1);
+    if (Array.isArray(c.orders) && c.orders.length > 0) {
+      const latestAb = c.orders.find((o) => o.recordKind === 'abandoned' && !o.convertedOrderId);
+      const latestOrd = latestAb || c.orders[0];
+      if (latestOrd?.orderNumber) {
+        params.set('order', latestOrd.orderNumber);
+        if (latestOrd.amount) params.set('amount', String(latestOrd.amount));
+        if (latestOrd.currency) params.set('currency', String(latestOrd.currency));
+        params.set('event', latestOrd.recordKind === 'abandoned' ? 'abandoned_checkout' : (latestOrd.orderStatus === 'paid' ? 'order_paid' : 'order_created'));
+      }
+    }
     location.hash = `#new-customer?${params.toString()}`;
   }
 
@@ -1562,7 +1613,7 @@
             <strong>${esc(fp.storeId)} · ${esc(fp.storeDomain)}</strong>
             <span class="crm2-muted">站点投手：${esc(fp.mediaBuyer || '—')} · 进站：${esc(fmtTime(fp.firstVisitedAt))} · 最近复访：${esc(fmtTime(fp.lastVisitedAt))}</span>
           </div>
-          ${fp.attribution ? `<div class="crm2-muted">广告归因：首触 ${esc(fp.attribution.firstTouchSource || '—')} / 末触 ${esc(fp.attribution.lastTouchSource || '—')} · 版位 ${esc(fp.attribution.placement || '—')} · UTM ${esc(fp.attribution.utmCampaign || '—')} · 广告 ${esc(fp.attribution.adName || '—')}</div>` : ''}
+          ${formatFingerprintAttribution(fp)}
           <div class="crm2-fp-grid">
             <div>
               <div class="crm2-fp-label">购物车商品 (${fp.cartItems.length})</div>
@@ -3920,6 +3971,7 @@
     refreshAnalytics: () => loadMasterAnalytics(state.analyticsRange, false),
     toggleBellPopover,
     getGradeByIdentity,
+    lookupByIdentity,
     syncGradeFromChat,
     lookupByIdentity,
     deleteCustomerByIdentity,

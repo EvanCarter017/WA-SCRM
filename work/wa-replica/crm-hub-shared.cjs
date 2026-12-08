@@ -262,6 +262,124 @@ function verifyHmacRequest({
   return { ok: true, status: 200, timestamp: tsNum, eventId };
 }
 
+const INTERNAL_REFERRER_HOSTS = new Set(
+  PRESET_STORES.map((s) => String(s.storeDomain || '').trim().toLowerCase().replace(/^www\./, '')).filter(Boolean)
+);
+const ATTR_PLACEHOLDER_RE = /^\{\{.*\}\}$|^(site_source_name|placement|campaign\.name|campaign\.id|adset\.name|ad\.name|ad\.id|\(none\)|\(not set\)|null|undefined)$/i;
+
+function cleanAttrToken(raw, maxLen = 160) {
+  const s = String(raw ?? '').trim();
+  if (!s || ATTR_PLACEHOLDER_RE.test(s) || /\{\{[^}]+\}\}/.test(s)) return '';
+  return s.slice(0, maxLen);
+}
+
+function isInternalReferrer(val, storeDomain = '') {
+  const s = String(val || '').trim().toLowerCase().replace(/^https?:\/\//, '').split('/')[0].replace(/^www\./, '');
+  if (!s) return false;
+  const sd = String(storeDomain || '').trim().toLowerCase().replace(/^https?:\/\//, '').split('/')[0].replace(/^www\./, '');
+  if (sd && (s === sd || s.endsWith('.' + sd))) return true;
+  if (INTERNAL_REFERRER_HOSTS.has(s)) return true;
+  if (/^vialcove[a-z0-9-]*\.com$/.test(s)) return true;
+  return false;
+}
+
+function resolveAttributionChannel({ source = '', placement = '', medium = '', storeDomain = '', landingParams = null } = {}) {
+  const pl = cleanAttrToken(placement || landingParams?.get?.('placement') || '', 120).toLowerCase();
+  const srcRaw = cleanAttrToken(source || landingParams?.get?.('utm_source') || '', 120);
+  const src = srcRaw.toLowerCase();
+  const med = cleanAttrToken(medium || landingParams?.get?.('utm_medium') || '', 60).toLowerCase();
+  const isPaid = /\b(paid|cpc|ppc|cpm|ads?|paidsocial|paid_social|ctwa)\b/.test(med);
+  // Placement priority: Meta often puts utm_source=fb even for Instagram Reels/Stories placements
+  if (pl && /(instagram|ig_reels|ig_story|ig_stories|ig_feed|ig_post|ig_ad|ig_explore|\big\b)/.test(pl)) {
+    return 'Instagram 广告';
+  }
+  if (src) {
+    if (isInternalReferrer(src, storeDomain)) return '';
+    if (/^(ig|instagram|ig_ad|instagram_ad)$/i.test(src) || /(^|\.)instagram\.com$|^ig\.me$|instagram/.test(src)) {
+      return 'Instagram 广告';
+    }
+    if (/^(fb|facebook|fb_ad|facebook_ad|meta|an)$/i.test(src) || /(^|\.)facebook\.com$|^fb\.me$|facebook/.test(src)) {
+      return 'Facebook 广告';
+    }
+    if (/^(tt|tiktok)$/i.test(src) || /tiktok\.com/.test(src)) {
+      return 'TikTok 广告';
+    }
+    if (/^google$/i.test(src) || /(^|\.)google\.[a-z.]+$|googlequicksearchbox/.test(src) || landingParams?.get?.('gclid')) {
+      return isPaid || Boolean(landingParams?.get?.('gclid')) ? 'Google 广告' : 'Google 搜索';
+    }
+    if (/^(yt|youtube)$/i.test(src) || /youtube\.com|youtu\.be/.test(src)) {
+      return 'YouTube';
+    }
+    if (/^(email|mail|newsletter|klaviyo|mailchimp)$/i.test(src) || /android\.gm$|mail\.google\.com/.test(src)) {
+      return '邮件营销';
+    }
+    if (/^(direct|organic|none|website|web|shop|store|shopify|woocommerce|独立站)$/i.test(src)) {
+      return '';
+    }
+    if (srcRaw === 'Facebook 广告' || srcRaw === 'Instagram 广告' || srcRaw === '广告投流') return srcRaw;
+  }
+  if (pl && /(facebook|fb_reels|fb_feed|fb_story|marketplace|messenger)/.test(pl)) {
+    return 'Facebook 广告';
+  }
+  if (isPaid) return '广告投流';
+  return '';
+}
+
+function normalizeAttribution(raw, storeDomain = '') {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const landingUrl = typeof raw.landingUrl === 'string' && /^https?:\/\/\S+$/i.test(raw.landingUrl.trim())
+    ? raw.landingUrl.trim().slice(0, 500)
+    : (typeof raw.landing_url === 'string' && /^https?:\/\/\S+$/i.test(raw.landing_url.trim()) ? raw.landing_url.trim().slice(0, 500) : '');
+  let landingParams = null;
+  if (landingUrl) {
+    try { landingParams = new URL(landingUrl).searchParams; } catch {}
+  }
+  const firstTouchSource = cleanAttrToken(raw.firstTouchSource || raw.first_touch_source || '', 120);
+  const lastTouchSource = cleanAttrToken(raw.lastTouchSource || raw.last_touch_source || '', 120);
+  const utmSource = cleanAttrToken(raw.utmSource || raw.utm_source || landingParams?.get('utm_source') || '', 120);
+  const directSource = cleanAttrToken(raw.source || '', 120);
+  const source = [directSource, lastTouchSource, firstTouchSource, utmSource].find((v) => v && !isInternalReferrer(v, storeDomain)) || '';
+  const medium = cleanAttrToken(raw.medium || raw.utmMedium || raw.utm_medium || landingParams?.get('utm_medium') || '', 60);
+  const placement = cleanAttrToken(raw.placement || landingParams?.get('placement') || '', 120);
+  const campaign = cleanAttrToken(raw.campaign || raw.utmCampaign || raw.utm_campaign || landingParams?.get('utm_campaign') || '', 160);
+  const creative = cleanAttrToken(raw.creative || raw.adName || raw.ad_name || raw.utmContent || raw.utm_content || landingParams?.get('ad_name') || landingParams?.get('utm_content') || '', 160);
+  const channel = resolveAttributionChannel({ source, placement, medium, storeDomain, landingParams });
+  const summaryParts = [];
+  if (channel) summaryParts.push(channel);
+  else if (source) summaryParts.push(source);
+  if (placement) summaryParts.push(placement);
+  if (creative) summaryParts.push(creative);
+  else if (campaign) summaryParts.push(campaign);
+  const summary = summaryParts.join(' / ');
+  if (!channel && !source && !medium && !placement && !campaign && !creative && !landingUrl) return null;
+  return {
+    channel,
+    source,
+    firstTouchSource,
+    lastTouchSource,
+    medium,
+    placement,
+    campaign,
+    creative,
+    landingUrl,
+    summary,
+  };
+}
+
+function pickPrimaryAttribution(fingerprints = []) {
+  let fallback = null;
+  for (const fp of fingerprints || []) {
+    const raw = fp && typeof fp.attribution === 'object' && fp.attribution
+      ? fp.attribution
+      : safeJsonParse(fp?.attribution_json, null);
+    const norm = normalizeAttribution(raw, fp?.store_domain || fp?.storeDomain || '');
+    if (!norm) continue;
+    if (norm.channel) return norm;
+    if (!fallback && (norm.summary || norm.campaign || norm.creative)) fallback = norm;
+  }
+  return fallback;
+}
+
 module.exports = {
   PRESET_STORES,
   RETIRED_MEDIA_BUYER_MAP,
@@ -274,6 +392,9 @@ module.exports = {
   normalizeEmail,
   normalizePhone,
   normalizeOrderNumberKey,
+  resolveAttributionChannel,
+  normalizeAttribution,
+  pickPrimaryAttribution,
   toIsoUtc,
   parseIsoMs,
   isNewerOrEqual,

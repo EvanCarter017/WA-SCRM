@@ -2147,10 +2147,41 @@
     const checkoutUrlRaw = get('checkoutUrl', 'checkout_url');
     const checkoutUrl = /^https?:\/\/\S+$/i.test(checkoutUrlRaw) ? checkoutUrlRaw.slice(0, 500) : '';
     const tags = get('tags').split(/[,，]/).map(s => s.trim().slice(0, 30)).filter(Boolean).slice(0, 8);
+    const cleanJumpToken = (raw, max = 120) => {
+      const s = String(raw || '').trim();
+      if (!s || /\{\{[^}]+\}\}/.test(s) || /^(site_source_name|placement|campaign\.name|campaign\.id|adset\.name|ad\.name|ad\.id|\(none\)|\(not set\)|null|undefined)$/i.test(s)) return '';
+      return s.slice(0, max);
+    };
+    const resolveJumpSource = (rawSrc, placementRaw, mediumRaw, storeDom) => {
+      const pl = cleanJumpToken(placementRaw, 120).toLowerCase();
+      const sRaw = cleanJumpToken(rawSrc, 80);
+      const s = sRaw.toLowerCase();
+      const med = cleanJumpToken(mediumRaw, 60).toLowerCase();
+      const isPaid = /\b(paid|cpc|ppc|cpm|ads?|paidsocial|paid_social|ctwa)\b/.test(med);
+      if (pl && /(instagram|ig_reels|ig_story|ig_stories|ig_feed|ig_post|ig_ad|ig_explore|\big\b)/.test(pl)) return 'Instagram 广告';
+      if (s) {
+        const host = s.replace(/^https?:\/\//, '').split('/')[0].replace(/^www\./, '');
+        const sd = String(storeDom || '').trim().toLowerCase().replace(/^https?:\/\//, '').split('/')[0].replace(/^www\./, '');
+        if ((sd && (host === sd || host.endsWith('.' + sd))) || /^(vialcove[a-z0-9-]*|sarnovea|rovkazar|lumornea|korgavex|dalhoben)\.com$/.test(host)) return '';
+        if (/^(ig|instagram|ig_ad|instagram_ad)$/i.test(s) || /(^|\.)instagram\.com$|^ig\.me$|instagram/.test(s)) return 'Instagram 广告';
+        if (/^(fb|facebook|fb_ad|facebook_ad|meta|an)$/i.test(s) || /(^|\.)facebook\.com$|^fb\.me$|facebook/.test(s)) return 'Facebook 广告';
+        if (/^(tt|tiktok)$/i.test(s) || /tiktok\.com/.test(s)) return 'TikTok 广告';
+        if (/^google$/i.test(s) || /(^|\.)google\.[a-z.]+$|googlequicksearchbox/.test(s)) return isPaid ? 'Google 广告' : 'Google 搜索';
+        if (/^(yt|youtube)$/i.test(s) || /youtube\.com|youtu\.be/.test(s)) return 'YouTube';
+        if (/^(email|mail|newsletter|klaviyo|mailchimp)$/i.test(s) || /android\.gm$|mail\.google\.com/.test(s)) return '邮件营销';
+        if (/^(direct|organic|none|website|web|shop|store|shopify|woocommerce|独立站)$/i.test(s)) return '';
+        return sRaw.slice(0, 40);
+      }
+      if (pl && /(facebook|fb_reels|fb_feed|fb_story|marketplace|messenger)/.test(pl)) return 'Facebook 广告';
+      if (isPaid) return '广告投流';
+      return '';
+    };
     const rawSource = get('source', 'utm_source');
-    const source = rawSource
-      ? (/^(fb|facebook)$/i.test(rawSource) ? 'Facebook 广告' : /^(ig|instagram)$/i.test(rawSource) ? 'Instagram 广告' : rawSource.slice(0, 40))
-      : '独立站';
+    const placement = cleanJumpToken(get('placement'), 120);
+    const medium = cleanJumpToken(get('medium', 'utm_medium'), 60);
+    const resolvedSource = resolveJumpSource(rawSource, placement, medium, store);
+    const hasExplicitSource = Boolean(resolvedSource);
+    const source = resolvedSource || '独立站';
     const rawLang = get('language', 'lang');
     const mappedLang = Object.hasOwn(LC_LANG_ALIASES, rawLang.toLowerCase()) ? LC_LANG_ALIASES[rawLang.toLowerCase()] : rawLang;
     let langAllowed = false;
@@ -2186,7 +2217,7 @@
       fromDeepLink: true,
       rawPhone, dialId, localPhone, e164Digits, name, country, city, state, address,
       email, store, campaign, ad, order, amount, currency, event, checkoutUrl, tags,
-      source, language, demand,
+      source, hasExplicitSource, placement, medium, language, demand,
       account: get('account'),
       waPhone: get('waPhone', 'wa_phone', 'staffPhone'),
     };
@@ -2255,6 +2286,41 @@
       lcScheduleWaCheck(form, true);
     } else {
       form?.elements?.phone?.focus();
+    }
+    // Backfill customer attribution source/campaign/ad from crm.db when deep-link omitted an explicit source
+    if (form && pf && !pf.hasExplicitSource && (pf.e164Digits || pf.rawPhone || pf.email) && typeof window.WA_CRM_V2?.lookupByIdentity === 'function') {
+      const srcSel = form.elements.source;
+      if (srcSel) {
+        srcSel.addEventListener('change', () => { srcSel.dataset.lcUserEdited = '1'; }, { once: true });
+      }
+      Promise.resolve(window.WA_CRM_V2.lookupByIdentity({
+        phone: pf.e164Digits ? '+' + pf.e164Digits : (pf.rawPhone || ''),
+        email: pf.email || '',
+      }))
+        .then(c => {
+          if (!c || !form.isConnected) return;
+          const attr = c.attribution || null;
+          const ch = String(c.sourceChannel || attr?.channel || '').trim();
+          if (ch && srcSel && !srcSel.dataset.lcUserEdited && srcSel.value === '独立站') {
+            if (![...srcSel.options].some(o => o.value === ch)) {
+              const opt = document.createElement('option');
+              opt.value = ch;
+              opt.textContent = ch;
+              srcSel.insertBefore(opt, srcSel.firstChild);
+            }
+            srcSel.value = ch;
+          }
+          if (form.elements.prefillMeta?.value && (ch || attr?.campaign || attr?.creative)) {
+            try {
+              const pm = JSON.parse(form.elements.prefillMeta.value);
+              if (ch && (!pm.source || pm.source === '独立站')) pm.source = ch;
+              if (attr?.campaign && !pm.campaign) pm.campaign = attr.campaign;
+              if (attr?.creative && !pm.ad) pm.ad = attr.creative;
+              form.elements.prefillMeta.value = JSON.stringify(pm);
+            } catch {}
+          }
+        })
+        .catch(() => {});
     }
   }
 

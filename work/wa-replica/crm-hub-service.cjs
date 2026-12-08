@@ -10,6 +10,8 @@ const {
   normalizeEmail,
   normalizePhone,
   normalizeOrderNumberKey,
+  normalizeAttribution,
+  pickPrimaryAttribution,
   toIsoUtc,
   parseIsoMs,
   isNewerOrEqual,
@@ -2316,6 +2318,14 @@ function createCrmHubService(db, opts = {}) {
       myProfile,
       coAgents,
       collisionBanner: buildCollisionBanner(members, touchpoints),
+      ...(() => {
+        const primaryAttr = pickPrimaryAttribution(fingerprints);
+        return {
+          sourceChannel: primaryAttr?.channel || '',
+          attributionSummary: primaryAttr?.summary || '',
+          attribution: primaryAttr || null,
+        };
+      })(),
       stores: (() => {
         const dedup = new Map();
         for (const tp of touchpoints) {
@@ -2349,22 +2359,27 @@ function createCrmHubService(db, opts = {}) {
         lastSide: w.last_side,
         canSendDirect: user.role === 'agent' ? w.site_id === user.site : false,
       })),
-      fingerprints: fingerprints.map((f) => ({
-        storeId: f.store_id,
-        storeDomain: f.store_domain,
-        storeCustomerId: f.store_customer_id,
-        mediaBuyer: f.media_buyer,
-        attribution: safeJsonParse(f.attribution_json, null),
-        firstVisitedAt: f.first_visited_at,
-        lastVisitedAt: f.last_visited_at,
-        followedProducts: safeJsonParse(f.followed_products_json, []),
-        viewedProducts: safeJsonParse(f.viewed_products_json, []),
-        cartItems: safeJsonParse(f.cart_items_json, []),
-        purchasedProducts: safeJsonParse(f.purchased_products_json, []),
-        tags: safeJsonParse(f.tags_json, []),
-        updatedAt: f.updated_at,
-        syncedAt: f.synced_at,
-      })),
+      fingerprints: fingerprints.map((f) => {
+        const rawAttr = safeJsonParse(f.attribution_json, null);
+        const normAttr = normalizeAttribution(rawAttr, f.store_domain || '');
+        return {
+          storeId: f.store_id,
+          storeDomain: f.store_domain,
+          storeCustomerId: f.store_customer_id,
+          mediaBuyer: f.media_buyer,
+          attribution: rawAttr ? { ...rawAttr, ...(normAttr ? { _norm: normAttr } : {}) } : null,
+          attributionNorm: normAttr,
+          firstVisitedAt: f.first_visited_at,
+          lastVisitedAt: f.last_visited_at,
+          followedProducts: safeJsonParse(f.followed_products_json, []),
+          viewedProducts: safeJsonParse(f.viewed_products_json, []),
+          cartItems: safeJsonParse(f.cart_items_json, []),
+          purchasedProducts: safeJsonParse(f.purchased_products_json, []),
+          tags: safeJsonParse(f.tags_json, []),
+          updatedAt: f.updated_at,
+          syncedAt: f.synced_at,
+        };
+      }),
       orderSummary: {
         paidCount,
         totalSpent: totalSpent.toFixed(2),
@@ -2491,7 +2506,9 @@ function createCrmHubService(db, opts = {}) {
       const firstVisits = [];
       const lastVisits = [];
       const buyerLabels = new Set();
-      let attributionSummary = '';
+      const primaryAttr = pickPrimaryAttribution(fingerprints);
+      const attributionSummary = primaryAttr?.summary || '';
+      const sourceChannel = primaryAttr?.channel || '';
 
       for (const s of stores) {
         if (s.mediaBuyerLabel) buyerLabels.add(s.mediaBuyerLabel);
@@ -2507,12 +2524,6 @@ function createCrmHubService(db, opts = {}) {
         const fpStore = storeMap.get(fp.store_id);
         if (fpStore?.mediaBuyerLabel) buyerLabels.add(fpStore.mediaBuyerLabel);
         else if (fp.media_buyer) buyerLabels.add(fp.media_buyer);
-        if (!attributionSummary) {
-          const attr = safeJsonParse(fp.attribution_json, null);
-          if (attr) {
-            attributionSummary = [attr.lastTouchSource || attr.firstTouchSource, attr.placement, attr.adName || attr.utmCampaign].filter(Boolean).join(' / ');
-          }
-        }
         for (const x of safeJsonParse(fp.followed_products_json, [])) if (x?.title) followedProducts.push(x);
         for (const x of safeJsonParse(fp.viewed_products_json, [])) if (x?.title) viewedProducts.push(x);
         for (const x of safeJsonParse(fp.cart_items_json, [])) if (x?.title) cartItems.push(x);
@@ -2643,7 +2654,16 @@ function createCrmHubService(db, opts = {}) {
         legacyCustomerId: primaryWa?.legacy_customer_id || root.legacy_customer_id || null,
         mediaBuyers,
         mediaBuyerLabel: mediaBuyers.join(' / '),
+        sourceChannel,
         attributionSummary,
+        attribution: primaryAttr ? {
+          channel: primaryAttr.channel,
+          source: primaryAttr.source,
+          medium: primaryAttr.medium,
+          placement: primaryAttr.placement,
+          campaign: primaryAttr.campaign,
+          creative: primaryAttr.creative,
+        } : null,
         firstVisitedAt,
         lastVisitedAt,
         followedProducts: followedProducts.slice(0, 6),
@@ -3629,17 +3649,11 @@ function createCrmHubService(db, opts = {}) {
 
     function resolveSourceLabel(rId, storeDomain) {
       const list = fpByRoot.get(rId) || [];
-      const preferred = (storeDomain ? list.find((f) => f.store_domain === storeDomain) : null) || list[0];
-      if (preferred?.attribution_json) {
-        const attr = safeJsonParse(preferred.attribution_json, null);
-        if (attr && typeof attr === 'object') {
-          const parts = [
-            attr.firstTouchSource || attr.lastTouchSource || attr.utmSource,
-            attr.utmCampaign || attr.adName || attr.placement,
-          ].filter(Boolean);
-          if (parts.length > 0) return parts.join(' / ');
-        }
-      }
+      const ordered = storeDomain
+        ? [...list.filter((f) => f.store_domain === storeDomain), ...list.filter((f) => f.store_domain !== storeDomain)]
+        : list;
+      const norm = pickPrimaryAttribution(ordered);
+      if (norm?.summary) return norm.summary;
       return storeDomain || '直接 / WhatsApp';
     }
 
