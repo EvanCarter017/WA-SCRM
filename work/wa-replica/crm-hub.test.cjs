@@ -1523,7 +1523,7 @@ test('Phase 2 hardening: snapshot email fallback, Rule 1B paid-time guard, and W
 });
 
 test('OMS order sync never auto-inserts into agent site DB inbox & resolve-jump attachWaTouchpoint=false leaves zero ghost touchpoint', async () => {
-  const dir = mkTmpDir();
+  const dir = makeTempDir('wa-no-inbox-');
   const app = await startTestScrmServer(dir);
   try {
     const mangoCookie = await app.login('mango');
@@ -1531,7 +1531,6 @@ test('OMS order sync never auto-inserts into agent site DB inbox & resolve-jump 
     const hadBefore = fs.existsSync(siteFile);
     const countSiteCusts = () => {
       if (!fs.existsSync(siteFile)) return 0;
-      const { DatabaseSync } = require('node:sqlite');
       const sdb = new DatabaseSync(siteFile, { readOnly: true });
       try {
         return sdb.prepare(`SELECT COUNT(*) c FROM doc WHERE key LIKE 'customers/%'`).get().c;
