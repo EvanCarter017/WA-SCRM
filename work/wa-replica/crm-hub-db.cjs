@@ -145,6 +145,7 @@ function openCrmDb(dbPath) {
       attribution_json TEXT,
       first_visited_at TEXT,
       last_visited_at TEXT,
+      dwell_seconds INTEGER NOT NULL DEFAULT 0,
       followed_products_json TEXT NOT NULL DEFAULT '[]',
       viewed_products_json TEXT NOT NULL DEFAULT '[]',
       cart_items_json TEXT NOT NULL DEFAULT '[]',
@@ -321,6 +322,9 @@ function openCrmDb(dbPath) {
 
   const ordCols = new Set(db.prepare(`PRAGMA table_info(scrm_orders_mirror)`).all().map((c) => c.name));
   if (!ordCols.has('order_tier_snapshot')) db.exec(`ALTER TABLE scrm_orders_mirror ADD COLUMN order_tier_snapshot TEXT NOT NULL DEFAULT '';`);
+
+  const fpCols = new Set(db.prepare(`PRAGMA table_info(crm_customer_fingerprints)`).all().map((c) => c.name));
+  if (!fpCols.has('dwell_seconds')) db.exec(`ALTER TABLE crm_customer_fingerprints ADD COLUMN dwell_seconds INTEGER NOT NULL DEFAULT 0;`);
 
   seedPresetStores(db);
   return db;

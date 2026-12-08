@@ -94,8 +94,10 @@ test('1. One-time tier backfill preserves manual tiers, classifies empty rows fa
   insCust.run('c_aband', 'Aband Buyer', '+17875550103', null, '', now, now);
   // Empty tier with cart items -> B
   insCust.run('c_cart', 'Cart Buyer', '+17875550104', null, '', now, now);
-  // Empty tier with viewed/followed products -> C
+  // Empty tier with qualified browse (dwell > 600s AND unique viewed products > 3) -> C
   insCust.run('c_view', 'View Buyer', '+17875550105', null, '', now, now);
+  // Empty tier with shallow browse (1 item, 0 dwell) -> remains D
+  insCust.run('c_shallow', 'Shallow Buyer', '+17875550106', null, '', now, now);
   // Empty tier with only email -> D
   insCust.run('c_email', 'Email Only', null, 'only@example.com', '', now, now);
 
@@ -112,8 +114,12 @@ test('1. One-time tier backfill preserves manual tiers, classifies empty rows fa
     VALUES ('c_cart', 'store1', 'a.example.com', '[{"title":"Item B"}]', '[]', ?, ?)
   `).run(now, now);
   db.prepare(`
-    INSERT INTO crm_customer_fingerprints(customer_id, store_id, store_domain, cart_items_json, viewed_products_json, updated_at, synced_at)
-    VALUES ('c_view', 'store1', 'a.example.com', '[]', '[{"title":"Item C"}]', ?, ?)
+    INSERT INTO crm_customer_fingerprints(customer_id, store_id, store_domain, dwell_seconds, cart_items_json, viewed_products_json, updated_at, synced_at)
+    VALUES ('c_view', 'store1', 'a.example.com', 601, '[]', '[{"productId":"p1","title":"Item 1"},{"productId":"p2","title":"Item 2"},{"productId":"p3","title":"Item 3"},{"productId":"p4","title":"Item 4"}]', ?, ?)
+  `).run(now, now);
+  db.prepare(`
+    INSERT INTO crm_customer_fingerprints(customer_id, store_id, store_domain, dwell_seconds, cart_items_json, viewed_products_json, updated_at, synced_at)
+    VALUES ('c_shallow', 'store1', 'a.example.com', 600, '[]', '[{"productId":"p1","title":"Item 1"},{"productId":"p2","title":"Item 2"},{"productId":"p3","title":"Item 3"},{"productId":"p4","title":"Item 4"}]', ?, ?)
   `).run(now, now);
 
   const svc = createCrmHubService(db);
@@ -123,6 +129,7 @@ test('1. One-time tier backfill preserves manual tiers, classifies empty rows fa
   assert.equal(getTier('c_aband'), 'A');
   assert.equal(getTier('c_cart'), 'B');
   assert.equal(getTier('c_view'), 'C');
+  assert.equal(getTier('c_shallow'), 'D', 'exact 600s is not strictly > 10 minutes');
   assert.equal(getTier('c_email'), 'D');
 
   const emptyCount = db.prepare(`SELECT COUNT(*) AS n FROM crm_customers WHERE tier IS NULL OR trim(tier) = ''`).get().n;
@@ -135,7 +142,8 @@ test('1. One-time tier backfill preserves manual tiers, classifies empty rows fa
   // Backfill must NOT inflate todayUpgradedCustomers
   const analytics = svc.getMasterAnalytics({ range: 'today' }, { username: 'boss', role: 'supervisor' });
   assert.equal(analytics.funnel.todayUpgradedCustomers, 0);
-  assert.deepEqual(analytics.funnel.counts, { D: 1, C: 1, B: 1, A: 2, S: 1 });
+  assert.deepEqual(analytics.funnel.counts, { D: 2, C: 1, B: 1, A: 2, S: 1 });
+  assert.deepEqual(analytics.funnel.rules.C, { minDwellSeconds: 600, minViewedProducts: 3, operator: 'AND', strict: true });
 
   db.close();
   fs.rmSync(dir, { recursive: true, force: true });
@@ -210,8 +218,72 @@ test('3. Event-stream reactive auto-upgrade, direct store-routed notifications (
     app.crm.service.setUserBoundStoreIds('mango', [s1.storeId]);
     app.crm.service.setUserBoundStoreIds('lijun', [s2.storeId]);
 
-    // A) Storefront dwellSeconds >= 60 on s1 -> IMMEDIATELY auto-upgrades D -> C & notifies ONLY mango!
-    const sfBody1 = JSON.stringify({
+    // A0) Below-threshold browse MUST stay D: (600s + 4 items) & (601s + 3 items) & (900s + 4 duplicate items)
+    const sendSf = async (eventId, payload) => {
+      const body = JSON.stringify(payload);
+      const r = await fetch(`${app.baseUrl}/api/hub/events`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', ...signPostHeaders('sf-test-secret', body, eventId) },
+        body,
+      });
+      assert.equal(r.status, 200);
+      return r.json();
+    };
+    const fourItems = [
+      { productId: 'p1', title: 'TR10' },
+      { productId: 'p2', title: 'TR20' },
+      { productId: 'p3', title: 'RT10' },
+      { productId: 'p4', title: 'SL5' },
+    ];
+    await sendSf('ev_sf_c_edge1', {
+      eventType: 'customer.identified',
+      storeId: s1.storeId,
+      storeDomain: s1.storeDomain,
+      customer: {
+        phone: '+17875550391',
+        name: 'Exact 10m Buyer',
+        dwellSeconds: 600,
+        viewedProducts: fourItems,
+        updatedAt: new Date(Date.now() - 4000).toISOString(),
+      },
+    });
+    await sendSf('ev_sf_c_edge2', {
+      eventType: 'customer.identified',
+      storeId: s1.storeId,
+      storeDomain: s1.storeDomain,
+      customer: {
+        phone: '+17875550392',
+        name: 'Exact 3 Items Buyer',
+        dwellSeconds: 720,
+        viewedProducts: fourItems.slice(0, 3),
+        followedProducts: [{ productId: 'p9', title: 'Follow Only' }],
+        updatedAt: new Date(Date.now() - 4000).toISOString(),
+      },
+    });
+    await sendSf('ev_sf_c_edge3', {
+      eventType: 'customer.identified',
+      storeId: s1.storeId,
+      storeDomain: s1.storeDomain,
+      customer: {
+        phone: '+17875550393',
+        name: 'Dup Product Buyer',
+        dwellSeconds: 900,
+        viewedProducts: [
+          { productId: 'p1', title: 'TR10' },
+          { productId: 'p1', title: 'TR10' },
+          { productId: 'p1', title: 'TR10' },
+          { productId: 'p1', title: 'TR10' },
+        ],
+        updatedAt: new Date(Date.now() - 4000).toISOString(),
+      },
+    });
+    for (const ph of ['+17875550391', '+17875550392', '+17875550393']) {
+      const row = app.crm.db.prepare(`SELECT tier FROM crm_customers WHERE primary_phone = ?`).get(ph);
+      assert.equal(row.tier, 'D', `${ph} must stay D when either dwell<=600 or unique viewed<=3`);
+    }
+
+    // A) Split-event accumulation: first 4 items + 300s (stays D), then revisit with 660s & empty viewedProducts -> preserves 4 items & IMMEDIATELY auto-upgrades D -> C!
+    await sendSf('ev_sf_dwell_0', {
       eventType: 'customer.identified',
       storeId: s1.storeId,
       storeDomain: s1.storeDomain,
@@ -219,21 +291,36 @@ test('3. Event-stream reactive auto-upgrade, direct store-routed notifications (
         phone: '+17875550301',
         email: 'scoped@example.com',
         name: 'Scoped Buyer',
-        dwellSeconds: 95,
+        dwellSeconds: 300,
+        viewedProducts: fourItems,
         attribution: { firstTouchSource: 'fb_ads', utmCampaign: 'spring_ret' },
+        updatedAt: new Date(Date.now() - 3000).toISOString(),
+      },
+    });
+    assert.equal(
+      app.crm.db.prepare(`SELECT tier FROM crm_customers WHERE primary_phone = '+17875550301'`).get().tier,
+      'D',
+      '300s dwell with 4 items stays D before exceeding 600s'
+    );
+    await sendSf('ev_sf_dwell_1', {
+      eventType: 'customer.revisited',
+      storeId: s1.storeId,
+      storeDomain: s1.storeDomain,
+      customer: {
+        phone: '+17875550301',
+        email: 'scoped@example.com',
+        name: 'Scoped Buyer',
+        dwellSeconds: 660,
+        viewedProducts: [],
         updatedAt: new Date(Date.now() - 2000).toISOString(),
       },
     });
-    const sfR1 = await fetch(`${app.baseUrl}/api/hub/events`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', ...signPostHeaders('sf-test-secret', sfBody1, 'ev_sf_dwell_1') },
-      body: sfBody1,
-    });
-    assert.equal(sfR1.status, 200);
 
     const mangoCusts = (await (await fetch(`${app.baseUrl}/api/crm/customers`, { headers: { Cookie: mangoCookie } })).json()).items;
     const scopedCust = mangoCusts.find((c) => c.primaryPhone === '+17875550301');
-    assert.equal(scopedCust.tier, 'C', 'reactive event stream auto-upgrades D -> C on qualified browse');
+    assert.equal(scopedCust.tier, 'C', 'reactive event stream auto-upgrades D -> C only when dwell > 600s AND unique viewed > 3');
+    const detail360 = (await (await fetch(`${app.baseUrl}/api/crm/customers/${encodeURIComponent(scopedCust.id)}`, { headers: { Cookie: mangoCookie } })).json()).customer;
+    assert.equal(detail360.fingerprints[0].dwellSeconds, 660, 'dwell_seconds persisted and exposed on 360 profile');
     assert.equal(scopedCust.customerStatus, 'organic');
     assert.equal(scopedCust.canEditCoreState, false);
 

@@ -26,13 +26,68 @@ const REPURCHASE_TAG = '已签收·待复购关怀';
 const TIER_RANK = Object.freeze({ D: 0, C: 1, B: 2, A: 3, S: 4 });
 const STATUS_RANK = Object.freeze({ '': 0, organic: 1, abandoned: 2, converted: 3 });
 const VALID_EXPLICIT_TIERS = new Set(['S', 'A', 'B', 'C', 'D']);
-const DWELL_THRESHOLD_SEC = 60;
+const DWELL_THRESHOLD_SEC = 600; // C-tier requires dwell strictly > 10 minutes (> 600s)
+const VIEWED_PRODUCTS_THRESHOLD = 3; // C-tier requires unique viewed products strictly > 3 (> 3 items)
 const TIER_BACKFILL_KEY = 'tier_default_d_backfill_v1';
 const ZERO_PAID_FIX_KEY = 'tier_zero_paid_fix_v1';
 const MERGE_LAOMAO_KEY = 'merge_laomao_to_guanghui_v1';
 const TEAM_ASSET_KEY = 'team_asset_v1';
 const VALID_MANUAL_CURRENCIES = new Set(['USD', 'EUR', 'GBP', 'CAD', 'AUD']);
 const VALID_MANUAL_FULFILL = new Set(['delivered', 'in_transit', 'label_created', 'unfulfilled']);
+
+function extractDwellSeconds(snap) {
+  if (!snap || typeof snap !== 'object') return 0;
+  const raw = snap.dwellSeconds ?? snap.browseDurationSec ?? snap.totalDwellSeconds ?? snap.stayDurationSec ?? snap.staySeconds ?? snap.sessionDurationSec ?? 0;
+  const n = Number(raw);
+  if (!Number.isFinite(n) || n <= 0) return 0;
+  return Math.round(n);
+}
+
+function viewedProductDedupKey(item, fallbackIdx = 0) {
+  if (!item || typeof item !== 'object') return '';
+  const id = String(item.productId ?? item.product_id ?? item.id ?? '').trim();
+  if (id) return `id:${id.toLowerCase()}`;
+  const sku = String(item.sku ?? '').trim();
+  if (sku) return `sku:${sku.toLowerCase()}`;
+  const slug = String(item.slug ?? item.url ?? item.permalink ?? '').trim();
+  if (slug) return `url:${slug.toLowerCase()}`;
+  const title = String(item.title ?? item.name ?? '').trim();
+  if (title) return `t:${title.toLowerCase()}`;
+  return `idx:${fallbackIdx}`;
+}
+
+function countUniqueViewedProducts(viewedList) {
+  if (!Array.isArray(viewedList) || viewedList.length === 0) return 0;
+  const seen = new Set();
+  for (let i = 0; i < viewedList.length; i++) {
+    const it = viewedList[i];
+    if (!it || typeof it !== 'object') continue;
+    const k = viewedProductDedupKey(it, i);
+    if (k) seen.add(k);
+  }
+  return seen.size;
+}
+
+function clusterMeetsCTier(fps) {
+  if (!Array.isArray(fps) || fps.length === 0) return false;
+  let totalDwell = 0;
+  const seenProducts = new Set();
+  for (const fp of fps) {
+    if (!fp) continue;
+    const ds = Number(fp.dwell_seconds ?? fp.dwellSeconds ?? 0);
+    if (Number.isFinite(ds) && ds > 0) totalDwell += Math.round(ds);
+    const viewed = Array.isArray(fp.viewedProducts) ? fp.viewedProducts : safeJsonParse(fp.viewed_products_json, []);
+    if (Array.isArray(viewed)) {
+      for (let i = 0; i < viewed.length; i++) {
+        const it = viewed[i];
+        if (!it || typeof it !== 'object') continue;
+        const k = viewedProductDedupKey(it, i);
+        if (k) seenProducts.add(k);
+      }
+    }
+  }
+  return totalDwell > DWELL_THRESHOLD_SEC && seenProducts.size > VIEWED_PRODUCTS_THRESHOLD;
+}
 
 function isRealPaidOrderRow(o) {
   if (!o) return false;
@@ -466,19 +521,14 @@ function createCrmHubService(db, opts = {}) {
                 resolvedTier = 'A';
               } else {
                 const fps = db.prepare(`
-                  SELECT cart_items_json, viewed_products_json, followed_products_json
+                  SELECT cart_items_json, viewed_products_json, dwell_seconds
                   FROM crm_customer_fingerprints WHERE customer_id IN (${ph})
                 `).all(...memberIds);
                 const hasCart = fps.some((fp) => safeJsonParse(fp.cart_items_json, []).length > 0);
                 if (hasCart) {
                   resolvedTier = 'B';
                 } else {
-                  const hasEngaged = fps.some(
-                    (fp) =>
-                      safeJsonParse(fp.viewed_products_json, []).length > 0 ||
-                      safeJsonParse(fp.followed_products_json, []).length > 0
-                  );
-                  resolvedTier = hasEngaged ? 'C' : 'D';
+                  resolvedTier = clusterMeetsCTier(fps) ? 'C' : 'D';
                 }
               }
             }
@@ -567,9 +617,9 @@ function createCrmHubService(db, opts = {}) {
         let nextTier = 'D';
         if (hasAband) nextTier = 'A';
         else {
-          const fps = db.prepare(`SELECT cart_items_json, viewed_products_json, followed_products_json FROM crm_customer_fingerprints WHERE customer_id IN (${ph})`).all(...memberIds);
+          const fps = db.prepare(`SELECT cart_items_json, viewed_products_json, dwell_seconds FROM crm_customer_fingerprints WHERE customer_id IN (${ph})`).all(...memberIds);
           if (fps.some((fp) => safeJsonParse(fp.cart_items_json, []).length > 0)) nextTier = 'B';
-          else if (fps.some((fp) => safeJsonParse(fp.viewed_products_json, []).length > 0 || safeJsonParse(fp.followed_products_json, []).length > 0)) nextTier = 'C';
+          else if (clusterMeetsCTier(fps)) nextTier = 'C';
         }
         db.prepare(`UPDATE crm_customers SET tier = ? WHERE id IN (${ph}) AND tier = 'S'`).run(nextTier, ...memberIds);
         fixed.push({ id: r.id, toTier: nextTier });
@@ -1340,7 +1390,7 @@ function createCrmHubService(db, opts = {}) {
       });
 
       const cid = resolved.customerId;
-      const existingFp = db.prepare(`SELECT updated_at, followed_products_json, viewed_products_json, cart_items_json, purchased_products_json, tags_json FROM crm_customer_fingerprints WHERE customer_id = ? AND store_domain = ?`).get(cid, store.storeDomain);
+      const existingFp = db.prepare(`SELECT updated_at, dwell_seconds, followed_products_json, viewed_products_json, cart_items_json, purchased_products_json, tags_json FROM crm_customer_fingerprints WHERE customer_id = ? AND store_domain = ?`).get(cid, store.storeDomain);
       if (existingFp && !isNewerOrEqual(incomingUpdatedAt, existingFp.updated_at)) {
         return { ok: true, duplicate: false, ignoredOutdated: true, customerId: cid };
       }
@@ -1361,14 +1411,17 @@ function createCrmHubService(db, opts = {}) {
       const cart = pickArr('cartItems', 'cart_items_json', 30);
       const purchased = pickArr('purchasedProducts', 'purchased_products_json', 50);
       const fpTags = pickArr('tags', 'tags_json', 16);
+      const prevDwell = Math.max(0, Number(existingFp?.dwell_seconds) || 0);
+      const incomingDwell = extractDwellSeconds(snap);
+      const nextDwell = Math.max(prevDwell, incomingDwell);
 
       db.prepare(`
         INSERT INTO crm_customer_fingerprints(
           customer_id, store_id, store_domain, store_customer_id, media_buyer,
-          attribution_json, first_visited_at, last_visited_at,
+          attribution_json, first_visited_at, last_visited_at, dwell_seconds,
           followed_products_json, viewed_products_json, cart_items_json,
           purchased_products_json, tags_json, updated_at, synced_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(customer_id, store_domain) DO UPDATE SET
           store_id = excluded.store_id,
           store_customer_id = COALESCE(excluded.store_customer_id, crm_customer_fingerprints.store_customer_id),
@@ -1376,6 +1429,7 @@ function createCrmHubService(db, opts = {}) {
           attribution_json = COALESCE(excluded.attribution_json, crm_customer_fingerprints.attribution_json),
           first_visited_at = COALESCE(crm_customer_fingerprints.first_visited_at, excluded.first_visited_at),
           last_visited_at = COALESCE(excluded.last_visited_at, crm_customer_fingerprints.last_visited_at),
+          dwell_seconds = MAX(crm_customer_fingerprints.dwell_seconds, excluded.dwell_seconds),
           followed_products_json = excluded.followed_products_json,
           viewed_products_json = excluded.viewed_products_json,
           cart_items_json = excluded.cart_items_json,
@@ -1392,6 +1446,7 @@ function createCrmHubService(db, opts = {}) {
         snap.attribution ? JSON.stringify(snap.attribution) : null,
         toIsoUtc(snap.firstVisitedAt, null),
         toIsoUtc(snap.lastVisitedAt, null),
+        nextDwell,
         JSON.stringify(followed),
         JSON.stringify(viewed),
         JSON.stringify(cart),
@@ -1449,7 +1504,6 @@ function createCrmHubService(db, opts = {}) {
       let upgradeProposal = null;
       const isHistSf = Boolean(envelope?.isHistoricalBackfill || snap?.isHistoricalBackfill);
       if (!isHistSf) {
-        const dwellSeconds = Number(snap.dwellSeconds ?? snap.browseDurationSec ?? 0);
         if (cart.length > 0) {
           upgradeProposal = applyReactiveEventAndNotify({
             customerId: cid,
@@ -1462,30 +1516,28 @@ function createCrmHubService(db, opts = {}) {
             eventKind: 'cart',
             occurredAt: incomingUpdatedAt,
           });
-        } else if (Number.isFinite(dwellSeconds) && dwellSeconds >= DWELL_THRESHOLD_SEC) {
-          upgradeProposal = applyReactiveEventAndNotify({
-            customerId: cid,
-            proposedTier: 'C',
-            proposedStatus: 'organic',
-            reason: `站内浏览 ${Math.round(dwellSeconds)} 秒（达标）`,
-            storeId: store.storeId,
-            storeDomain: store.storeDomain,
-            refKey: `sf:${store.storeDomain}:C`,
-            eventKind: 'browse',
-            occurredAt: incomingUpdatedAt,
-          });
-        } else if (viewed.length > 0 || followed.length > 0) {
-          upgradeProposal = applyReactiveEventAndNotify({
-            customerId: cid,
-            proposedTier: 'C',
-            proposedStatus: 'organic',
-            reason: viewed.length > 0 ? `站内浏览 ${viewed.length} 款商品` : `关注 ${followed.length} 款商品`,
-            storeId: store.storeId,
-            storeDomain: store.storeDomain,
-            refKey: `sf:${store.storeDomain}:C`,
-            eventKind: 'browse',
-            occurredAt: incomingUpdatedAt,
-          });
+        } else {
+          const { memberIds } = resolveCluster(cid);
+          const cFps = db.prepare(`SELECT dwell_seconds, viewed_products_json FROM crm_customer_fingerprints WHERE customer_id IN (${memberIds.map(() => '?').join(', ')})`).all(...memberIds);
+          if (clusterMeetsCTier(cFps)) {
+            const totalDwell = cFps.reduce((s, f) => s + Math.max(0, Number(f.dwell_seconds) || 0), 0);
+            const allViewed = cFps.flatMap((f) => (Array.isArray(f.viewedProducts) ? f.viewedProducts : safeJsonParse(f.viewed_products_json, [])));
+            const viewedCount = countUniqueViewedProducts(allViewed);
+            const mins = Math.floor(totalDwell / 60);
+            const secs = totalDwell % 60;
+            const durLabel = secs ? `${mins}分${secs}秒` : `${mins}分钟`;
+            upgradeProposal = applyReactiveEventAndNotify({
+              customerId: cid,
+              proposedTier: 'C',
+              proposedStatus: 'organic',
+              reason: `站内停留 ${durLabel}（>10分钟）且浏览 ${viewedCount} 件商品（>3件）`,
+              storeId: store.storeId,
+              storeDomain: store.storeDomain,
+              refKey: `sf:${store.storeDomain}:C`,
+              eventKind: 'browse',
+              occurredAt: incomingUpdatedAt,
+            });
+          }
         }
       }
 
@@ -2371,6 +2423,7 @@ function createCrmHubService(db, opts = {}) {
           attributionNorm: normAttr,
           firstVisitedAt: f.first_visited_at,
           lastVisitedAt: f.last_visited_at,
+          dwellSeconds: Math.max(0, Number(f.dwell_seconds) || 0),
           followedProducts: safeJsonParse(f.followed_products_json, []),
           viewedProducts: safeJsonParse(f.viewed_products_json, []),
           cartItems: safeJsonParse(f.cart_items_json, []),
@@ -3957,6 +4010,14 @@ function createCrmHubService(db, opts = {}) {
         rangeUpgradeEvents,
         transitions: rangeTransitions,
         pendingSuggestions: Number(pendingSugRow?.cnt || 0),
+        rules: {
+          C: {
+            minDwellSeconds: DWELL_THRESHOLD_SEC,
+            minViewedProducts: VIEWED_PRODUCTS_THRESHOLD,
+            operator: 'AND',
+            strict: true,
+          },
+        },
         recentUpgrades,
       },
       leaderboard,

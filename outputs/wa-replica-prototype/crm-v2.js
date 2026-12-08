@@ -40,7 +40,7 @@
     S: { label: 'S 级 · 成交客户', short: '成交客户', desc: '已付款成交客户（最高优先级）' },
     A: { label: 'A 级 · 弃单 / 高意向', short: '弃单/高意向', desc: '弃单客户 / 高意向客户' },
     B: { label: 'B 级 · 加购客户', short: '加购客户', desc: '站内已加购商品客户' },
-    C: { label: 'C 级 · 潜在 / 普通意向', short: '浏览/潜在', desc: '站内浏览达标 / 潜在 / 普通意向客户' },
+    C: { label: 'C 级 · 潜在 / 深度浏览', short: '停留>10分·>3件', desc: '站内停留时长超过 10 分钟且浏览商品超过 3 件' },
     D: { label: 'D 级 · 进站 / 邮箱客户', short: '进站/邮箱', desc: '进站客户 / 邮箱客户（默认等级）' },
   };
   function normTier(raw) {
@@ -1611,7 +1611,7 @@
       : c.fingerprints.map((fp) => `<div class="crm2-fp-block">
           <div class="crm2-fp-head">
             <strong>${esc(fp.storeId)} · ${esc(fp.storeDomain)}</strong>
-            <span class="crm2-muted">站点投手：${esc(fp.mediaBuyer || '—')} · 进站：${esc(fmtTime(fp.firstVisitedAt))} · 最近复访：${esc(fmtTime(fp.lastVisitedAt))}</span>
+            <span class="crm2-muted">站点投手：${esc(fp.mediaBuyer || '—')} · 进站：${esc(fmtTime(fp.firstVisitedAt))} · 最近复访：${esc(fmtTime(fp.lastVisitedAt))}${Number(fp.dwellSeconds) > 0 ? ` · 停留：${Math.floor(fp.dwellSeconds / 60) > 0 ? `${Math.floor(fp.dwellSeconds / 60)}分${fp.dwellSeconds % 60 ? `${fp.dwellSeconds % 60}秒` : ''}` : `${fp.dwellSeconds}秒`}` : ''}</span>
           </div>
           ${formatFingerprintAttribution(fp)}
           <div class="crm2-fp-grid">
@@ -3668,7 +3668,7 @@
               const totalC = Math.max(1, Number(f.totalCustomers || 0));
               const pct = ((cnt / totalC) * 100).toFixed(1);
               const barW = cnt > 0 ? Math.max(6, Math.round((cnt / maxFunnel) * 100)) : 0;
-              return `<button type="button" class="crm2-funnel-row is-${t}" data-crm2-funnel-tier="${t}" title="点击查看全部 ${t} 级客户">
+              return `<button type="button" class="crm2-funnel-row is-${t}" data-crm2-funnel-tier="${t}" title="${esc(RANK_META[t].desc)} · 点击查看全部 ${t} 级客户">
                 <div class="crm2-funnel-lbl">${rankBadgeHtml(t, 'sm')}<span><b>${t} 级</b><small>${esc(RANK_META[t].short)}</small></span></div>
                 <div class="crm2-funnel-track"><div class="crm2-funnel-bar is-${t}" style="width:${barW}%"></div></div>
                 <div class="crm2-funnel-val"><strong>${cnt}</strong><small>${pct}%</small></div>
