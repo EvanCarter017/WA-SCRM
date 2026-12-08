@@ -11,8 +11,11 @@ const { openCrmDb, runCrmHotBackup, ensureDailyHotBackup } = require('./crm-hub-
 const { createCrmHubService } = require('./crm-hub-service.cjs');
 const { createCrmWsHub } = require('./crm-hub-ws.cjs');
 const { verifyHmacRequest } = require('./crm-hub-shared.cjs');
+const crmEmail = require('./crm-email.cjs');
+const aiRelay = require('./ai-relay.cjs');
 
 const MAX_BODY_BYTES = 4 * 1024 * 1024;
+const MAX_EMAIL_BODY_BYTES = 18 * 1024 * 1024;
 const SEC_HEADERS = {
   'X-Content-Type-Options': 'nosniff',
   'X-Frame-Options': 'SAMEORIGIN',
@@ -77,6 +80,7 @@ function createCrmHubApi({ dir, site, options = {} }) {
     omsBaseUrl,
     omsSecret,
     storefrontSecret,
+    emailFetchImpl: options.emailFetchImpl,
     onBroadcast: (customerId, payload) => {
       wsHub?.broadcastForCustomer(customerId, payload);
     },
@@ -157,6 +161,8 @@ function createCrmHubApi({ dir, site, options = {} }) {
       pathname === '/api/hub/events' ||
       pathname === '/api/hq-sync/events' ||
       pathname === '/api/oms-sync/events' ||
+      pathname === '/api/email/inbound' ||
+      pathname === '/api/email/unsubscribe' ||
       pathname.startsWith('/api/crm/') ||
       pathname === '/api/crm'
     );
@@ -167,7 +173,50 @@ function createCrmHubApi({ dir, site, options = {} }) {
     const urlObj = new URL(req.url, 'http://localhost');
 
     try {
-      // 1. S2S Storefront Webhook: POST /api/hub/events
+      // 1. S2S Cloudflare Email Worker Inbound Webhook: POST /api/email/inbound
+      if (method === 'POST' && pathname === '/api/email/inbound') {
+        const rawBody = await readRawBody(req, MAX_EMAIL_BODY_BYTES);
+        const v = crmEmail.verifyInboundHmac({
+          headers: req.headers,
+          rawBody,
+          dataDir: dir,
+          envSecret: options.emailInboundSecret ?? process.env.WA_SCRM_EMAIL_INBOUND_SECRET,
+        });
+        if (!v.ok) {
+          return sendJson(res, v.status, { ok: false, code: v.code, error: v.error });
+        }
+        let payload;
+        try {
+          payload = JSON.parse(rawBody || '{}');
+        } catch {
+          return sendJson(res, 400, { ok: false, code: 'INVALID_JSON', error: 'Invalid JSON payload' });
+        }
+        const out = service.ingestInboundEmail(payload, { eventId: v.eventId });
+        return sendJson(res, 200, out);
+      }
+
+      // 1b. Public RFC 8058 One-Click Unsubscribe: GET/POST /api/email/unsubscribe?t=<hmacToken>
+      if ((method === 'GET' || method === 'POST') && pathname === '/api/email/unsubscribe') {
+        let token = urlObj.searchParams.get('t') || urlObj.searchParams.get('token') || '';
+        if (!token && method === 'POST') {
+          const rawPost = await readRawBody(req, 16 * 1024);
+          try {
+            const p = new URLSearchParams(rawPost);
+            token = p.get('t') || p.get('token') || '';
+          } catch {}
+        }
+        const result = service.applySignedUnsubscribe(token);
+        const html = crmEmail.renderUnsubscribeHtml(result);
+        res.writeHead(result.ok ? 200 : 400, {
+          'Content-Type': 'text/html; charset=utf-8',
+          'Cache-Control': 'no-store',
+          ...SEC_HEADERS,
+        });
+        res.end(html);
+        return;
+      }
+
+      // 1c. S2S Storefront Webhook: POST /api/hub/events
       if (method === 'POST' && pathname === '/api/hub/events') {
         const rawBody = await readRawBody(req);
         const verify = verifyHmacRequest({
@@ -412,6 +461,89 @@ function createCrmHubApi({ dir, site, options = {} }) {
         if (user.role !== 'admin' && user.role !== 'supervisor') return sendJson(res, 403, { ok: false, error: 'forbidden' });
         const result = await service.catchUpFromOms();
         return sendJson(res, 200, result);
+      }
+
+      // Phase 3 (SCRM-007): Embedded 1-on-1 Email Workbench APIs (strictly 403 for tech role)
+      if (method === 'GET' && pathname === '/api/crm/emails/threads') {
+        const filter = urlObj.searchParams.get('filter') || 'all';
+        const storeId = urlObj.searchParams.get('storeId') || '';
+        const q = urlObj.searchParams.get('q') || '';
+        const limit = Number(urlObj.searchParams.get('limit') || 60);
+        const offset = Number(urlObj.searchParams.get('offset') || 0);
+        return sendJson(res, 200, { ok: true, ...service.listEmailThreads(user, { filter, storeId, q, limit, offset }) });
+      }
+
+      const emailThreadReadMatch = pathname.match(/^\/api\/crm\/emails\/threads\/([^/]+)\/read$/);
+      if (method === 'POST' && emailThreadReadMatch) {
+        const tid = decodeURIComponent(emailThreadReadMatch[1]);
+        const body = JSON.parse((await readRawBody(req)) || '{}');
+        return sendJson(res, 200, service.markEmailThreadRead(user, tid, { unread: Boolean(body?.unread) }));
+      }
+
+      const emailThreadMatch = pathname.match(/^\/api\/crm\/emails\/threads\/([^/]+)$/);
+      if (method === 'GET' && emailThreadMatch) {
+        const tid = decodeURIComponent(emailThreadMatch[1]);
+        const markRead = urlObj.searchParams.get('markRead') !== '0';
+        return sendJson(res, 200, { ok: true, ...service.getEmailThread(user, tid, { markRead }) });
+      }
+
+      const custEmailSendMatch = pathname.match(/^\/api\/crm\/customers\/([^/]+)\/emails\/send$/);
+      if (method === 'POST' && custEmailSendMatch) {
+        const cid = decodeURIComponent(custEmailSendMatch[1]);
+        const body = JSON.parse((await readRawBody(req, MAX_EMAIL_BODY_BYTES)) || '{}');
+        const out = await service.sendCustomerEmail(user, cid, body);
+        return sendJson(res, 200, out);
+      }
+
+      const custEmailListMatch = pathname.match(/^\/api\/crm\/customers\/([^/]+)\/emails$/);
+      if (method === 'GET' && custEmailListMatch) {
+        const cid = decodeURIComponent(custEmailListMatch[1]);
+        return sendJson(res, 200, { ok: true, ...service.listCustomerEmails(user, cid) });
+      }
+
+      const emailTranslateMatch = pathname.match(/^\/api\/crm\/emails\/messages\/([^/]+)\/translate$/);
+      if (method === 'POST' && emailTranslateMatch) {
+        const mid = decodeURIComponent(emailTranslateMatch[1]);
+        const body = JSON.parse((await readRawBody(req)) || '{}');
+        const targetLang = body?.to || body?.targetLang || '中文';
+        const force = Boolean(body?.force);
+        const translateFn = options.emailTranslateFn || (async ({ text, to }) => {
+          const cfg = aiRelay.loadConfig();
+          const fb = aiRelay.loadFallbackConfig();
+          if (!cfg.configured) throw Object.assign(new Error('AI 翻译服务尚未配置'), { status: 503, code: 'AI_NOT_CONFIGURED' });
+          const r = await aiRelay.translate({ text, to }, cfg, fb);
+          return r?.text || '';
+        });
+        const out = await service.translateEmailMessage(user, mid, { targetLang, force, translateFn });
+        return sendJson(res, 200, out);
+      }
+
+      const emailAttMatch = pathname.match(/^\/api\/crm\/emails\/attachments\/([^/]+)$/);
+      if (method === 'GET' && emailAttMatch) {
+        const aid = decodeURIComponent(emailAttMatch[1]);
+        const att = service.getEmailAttachment(user, aid);
+        const inline = urlObj.searchParams.get('inline') === '1' && att.isInlineSafeImage;
+        const asciiName = att.filename.replace(/[^\x20-\x7e]/g, '_').replace(/["\\]/g, '_');
+        res.writeHead(200, {
+          'Content-Type': att.contentType,
+          'Content-Length': att.sizeBytes,
+          'Content-Disposition': `${inline ? 'inline' : 'attachment'}; filename="${asciiName}"; filename*=UTF-8''${encodeURIComponent(att.filename)}`,
+          'Cache-Control': 'private, max-age=300',
+          ...SEC_HEADERS,
+        });
+        res.end(att.buffer);
+        return;
+      }
+
+      if (method === 'POST' && pathname === '/api/crm/emails/suppression') {
+        const body = JSON.parse((await readRawBody(req)) || '{}');
+        const out = service.setEmailSuppression(user, {
+          email: body?.email,
+          storeId: body?.storeId || '',
+          suppressed: body?.suppressed !== false,
+          reason: body?.reason || '',
+        });
+        return sendJson(res, 200, out);
       }
 
       const bindMatch = pathname.match(/^\/api\/crm\/users\/([^/]+)\/stores$/);

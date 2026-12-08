@@ -309,6 +309,89 @@ function openCrmDb(dbPath) {
     CREATE INDEX IF NOT EXISTS idx_crm_notifications_inbox ON crm_notifications(status, target_owner, created_at);
     CREATE INDEX IF NOT EXISTS idx_crm_notifications_customer ON crm_notifications(customer_id, kind, status);
     CREATE INDEX IF NOT EXISTS idx_crm_notifications_ref ON crm_notifications(ref_key);
+
+    -- Phase 3 (SCRM-007): Embedded 1-on-1 Email Workbench (threads, messages, attachments, unsubscribe hard lock)
+    CREATE TABLE IF NOT EXISTS crm_email_threads (
+      id TEXT PRIMARY KEY,
+      customer_id TEXT NOT NULL REFERENCES crm_customers(id) ON DELETE CASCADE,
+      customer_email TEXT NOT NULL DEFAULT '',
+      store_id TEXT NOT NULL DEFAULT '',
+      store_domain TEXT NOT NULL DEFAULT '',
+      subject TEXT NOT NULL DEFAULT '',
+      subject_norm TEXT NOT NULL DEFAULT '',
+      last_snippet TEXT NOT NULL DEFAULT '',
+      last_direction TEXT NOT NULL DEFAULT 'inbound' CHECK (last_direction IN ('inbound', 'outbound')),
+      last_from_email TEXT NOT NULL DEFAULT '',
+      last_to_email TEXT NOT NULL DEFAULT '',
+      last_rfc_message_id TEXT NOT NULL DEFAULT '',
+      last_message_at TEXT NOT NULL,
+      message_count INTEGER NOT NULL DEFAULT 0,
+      unread_count INTEGER NOT NULL DEFAULT 0,
+      awaiting_reply INTEGER NOT NULL DEFAULT 0,
+      status TEXT NOT NULL DEFAULT 'open' CHECK (status IN ('open', 'closed', 'archived')),
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_crm_email_threads_customer ON crm_email_threads(customer_id, last_message_at);
+    CREATE INDEX IF NOT EXISTS idx_crm_email_threads_inbox ON crm_email_threads(last_message_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_crm_email_threads_subject ON crm_email_threads(customer_id, store_id, subject_norm);
+
+    CREATE TABLE IF NOT EXISTS crm_email_messages (
+      id TEXT PRIMARY KEY,
+      thread_id TEXT NOT NULL REFERENCES crm_email_threads(id) ON DELETE CASCADE,
+      customer_id TEXT NOT NULL REFERENCES crm_customers(id) ON DELETE CASCADE,
+      store_id TEXT NOT NULL DEFAULT '',
+      direction TEXT NOT NULL CHECK (direction IN ('inbound', 'outbound')),
+      status TEXT NOT NULL DEFAULT 'received' CHECK (status IN ('received', 'sent', 'failed', 'bounced')),
+      from_email TEXT NOT NULL DEFAULT '',
+      from_name TEXT NOT NULL DEFAULT '',
+      to_email TEXT NOT NULL DEFAULT '',
+      reply_to TEXT NOT NULL DEFAULT '',
+      subject TEXT NOT NULL DEFAULT '',
+      rfc_message_id TEXT NOT NULL DEFAULT '',
+      in_reply_to TEXT NOT NULL DEFAULT '',
+      references_json TEXT NOT NULL DEFAULT '[]',
+      text_body TEXT NOT NULL DEFAULT '',
+      html_body TEXT NOT NULL DEFAULT '',
+      snippet TEXT NOT NULL DEFAULT '',
+      translated_text TEXT NOT NULL DEFAULT '',
+      translated_lang TEXT NOT NULL DEFAULT '',
+      provider_message_id TEXT NOT NULL DEFAULT '',
+      error_text TEXT NOT NULL DEFAULT '',
+      sender_user TEXT NOT NULL DEFAULT '',
+      sender_prefix TEXT NOT NULL DEFAULT '',
+      occurred_at TEXT NOT NULL,
+      created_at TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_crm_email_messages_thread ON crm_email_messages(thread_id, occurred_at);
+    CREATE INDEX IF NOT EXISTS idx_crm_email_messages_rfc ON crm_email_messages(rfc_message_id);
+    CREATE INDEX IF NOT EXISTS idx_crm_email_messages_customer ON crm_email_messages(customer_id, occurred_at);
+
+    CREATE TABLE IF NOT EXISTS crm_email_attachments (
+      id TEXT PRIMARY KEY,
+      message_id TEXT NOT NULL REFERENCES crm_email_messages(id) ON DELETE CASCADE,
+      thread_id TEXT NOT NULL REFERENCES crm_email_threads(id) ON DELETE CASCADE,
+      customer_id TEXT NOT NULL REFERENCES crm_customers(id) ON DELETE CASCADE,
+      filename TEXT NOT NULL DEFAULT '',
+      content_type TEXT NOT NULL DEFAULT 'application/octet-stream',
+      size_bytes INTEGER NOT NULL DEFAULT 0,
+      storage_key TEXT NOT NULL DEFAULT '',
+      sha256 TEXT NOT NULL DEFAULT '',
+      blocked INTEGER NOT NULL DEFAULT 0,
+      skipped_reason TEXT NOT NULL DEFAULT '',
+      created_at TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_crm_email_att_message ON crm_email_attachments(message_id);
+
+    CREATE TABLE IF NOT EXISTS crm_email_suppressions (
+      email TEXT NOT NULL,
+      store_id TEXT NOT NULL DEFAULT '',
+      reason TEXT NOT NULL DEFAULT '',
+      source TEXT NOT NULL DEFAULT 'manual',
+      actor TEXT NOT NULL DEFAULT '',
+      created_at TEXT NOT NULL,
+      PRIMARY KEY (email, store_id)
+    );
   `);
 
   // Idempotent column migrations for existing crm.db files

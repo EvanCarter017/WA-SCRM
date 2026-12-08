@@ -293,6 +293,7 @@
   viewIcon = id => ({
     dashboard: 'LayoutDashboard',
     inbox: 'MessageCircle',
+    emails: 'Mail',
     numbers: 'Smartphone',
     customers: 'ContactRound',
     followups: 'ClipboardList',
@@ -312,9 +313,12 @@
     const recontact = myCustomers().filter(lcIsRecontact).length;
     const followCount = late + dueToday + recontact;
     const renderItem = (id, label) => {
+      const emailAwait = id === 'emails' && !mobile ? Number(window.WA_CRM_V2?.state?.emailCounts?.awaiting || 0) : 0;
       const badge = id === 'followups' && followCount && !mobile
         ? `<span class="nav-count" title="今日到期 ${dueToday} · 已逾期 ${late} · 复联待处理 ${recontact}">${followCount}</span>`
-        : '';
+        : id === 'emails' && !mobile
+          ? `<span class="nav-count is-email" data-crm2-email-badge${emailAwait ? '' : ' hidden'} title="待回复客户邮件">${emailAwait || ''}</span>`
+          : '';
       return `<a class="nav-item ${ui.view === id ? 'active' : ''}" href="/${id}" data-nav="${id}" aria-label="${esc(label)}" title="${esc(label)}" ${ui.view === id ? 'aria-current="page"' : ''}>${icon(viewIcon(id))}<span class="nav-label">${esc(label)}</span>${badge}</a>`;
     };
     const navGroup = (title, glyph, action, opened, ids) =>
@@ -322,6 +326,7 @@
     return (
       renderItem('dashboard', views.dashboard) +
       renderItem('inbox', views.inbox) +
+      renderItem('emails', views.emails) +
       renderItem('numbers', views.numbers) +
       '<div class="nav-caption">客户与跟进</div>' +
       navGroup('客户与跟进闭环', 'ContactRound', 'fidNavCustomers', ui.customerNavOpen, lcCustomerMenu) +
@@ -332,6 +337,11 @@
       renderItem('materials', views.materials)
     );
   };
+
+  function renderEmailInboxHost() {
+    setTimeout(() => { try { window.WA_CRM_V2?.mountEmails?.(); } catch {} }, 0);
+    return '<section class="fid-page"><div class="crm2-em-page-wrap" data-crm2-main-emails><div class="crm2-em-loading">正在加载邮件收件箱…</div></div></section>';
+  }
 
   // ============================================================================
   // Customer 360° dossier drawer

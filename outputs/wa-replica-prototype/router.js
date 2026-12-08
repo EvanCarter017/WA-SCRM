@@ -7,13 +7,13 @@
 
   const REDIRECT_KEY = 'wa_router_redirect_v1';
   const AGENT_VIEWS = new Set([
-    'dashboard', 'inbox', 'numbers', 'customers', 'followups',
+    'dashboard', 'inbox', 'emails', 'numbers', 'customers', 'followups',
     'chat-records', 'tags', 'tag-stats', 'materials', 'prices',
     'ai', 'team', 'members',
   ]);
   const FOLLOWUP_TABS = new Set(['todo', 'closed', 'history']);
   const MASTER_TABS = new Set(['overview', 'inspect', 'directory', 'shared', 'materials', 'admin']);
-  const TECH_TABS = new Set(['ai', 'usage', 'ops', 'proxies', 'jumps', 'sso', 'system']);
+  const TECH_TABS = new Set(['ai', 'usage', 'ops', 'proxies', 'email', 'jumps', 'sso', 'system']);
 
   let navSeq = 0;
   let activeScope = null;
@@ -114,6 +114,14 @@
         return { ...base, name: 'agent.chat', scope: 'agent', view: 'inbox', params: { customerId: segs[1] } };
       }
     }
+    if (segs[0] === 'emails') {
+      if (segs.length === 1) {
+        return { ...base, name: 'agent.emails', scope: 'agent', view: 'emails' };
+      }
+      if (segs.length === 2 && segs[1]) {
+        return { ...base, name: 'agent.email', scope: 'agent', view: 'emails', params: { threadId: segs[1] } };
+      }
+    }
     if (segs[0] === 'customers') {
       if (segs.length === 1) {
         return { ...base, name: 'agent.customers', scope: 'agent', view: 'customers' };
@@ -142,6 +150,8 @@
     if (name === 'auth.login') path = '/login';
     else if (name === 'agent.inbox') path = '/inbox';
     else if (name === 'agent.chat') path = params.customerId ? `/inbox/${encodeURIComponent(params.customerId)}` : '/inbox';
+    else if (name === 'agent.emails') path = '/emails';
+    else if (name === 'agent.email') path = params.threadId ? `/emails/${encodeURIComponent(params.threadId)}` : '/emails';
     else if (name === 'agent.customers') path = '/customers';
     else if (name === 'agent.customer') path = params.customerId ? `/customers/${encodeURIComponent(params.customerId)}` : '/customers';
     else if (name === 'agent.followups') {

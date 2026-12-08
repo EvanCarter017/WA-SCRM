@@ -133,9 +133,30 @@
     localBridge: null,
     pendingFocus: '',
     localOpenSeq: 0,
-    profileTab: 'overview', // 'overview' | 'orders' | 'footprint' | 'info' | 'timeline' | 'all'
+    profileTab: 'overview', // 'overview' | 'orders' | 'email' | 'footprint' | 'info' | 'timeline' | 'all'
     profileOrderFilter: 'all', // 'all' | 'active' | 'abandoned' | 'delivered'
-    profileTimelineFilter: 'all', // 'all' | 'order' | 'tracking' | 'profile' | 'wa'
+    profileTimelineFilter: 'all', // 'all' | 'order' | 'tracking' | 'profile' | 'wa' | 'email'
+    // Embedded 1-on-1 Email Workbench (Phase 3 / SCRM-007)
+    emailCounts: { all: 0, awaiting: 0, unread: 0, unreadMessages: 0, sent: 0, suppressed: 0 },
+    emailThreads: [],
+    emailThreadsLoading: false,
+    emailFilter: 'all', // 'all' | 'awaiting' | 'unread' | 'sent' | 'suppressed'
+    emailStoreFilter: 'all',
+    emailQuery: '',
+    emailSelectedThreadId: '',
+    emailThreadDetail: null,
+    emailThreadLoading: false,
+    emailAvailableChannels: [],
+    emailGlobalPolicy: null,
+    profileEmailData: null,
+    profileEmailCustomerId: '',
+    profileEmailLoading: false,
+    profileEmailThreadId: '',
+    emailHtmlOpenIds: new Set(),
+    emailPendingFiles: [],
+    emailSending: false,
+    emailAiBusy: false,
+    emailNewComposerOpen: false,
     // Follow-up merged queue
     todos: [],
     followupSource: 'all', // 'all' | 'system' | 'manual'
@@ -1044,9 +1065,9 @@
           const opsHtml = isPending
             ? `<div class="crm2-ntf-ops">
                 <button type="button" class="crm2-btn crm2-btn-sm crm2-btn-primary" data-crm2-ntf-act="read" data-id="${esc(n.id)}">知道了</button>
-                ${n.customerId ? `<button type="button" class="crm2-btn crm2-btn-sm crm2-btn-ghost" data-crm2-ntf-open="${esc(n.customerId)}">档案</button>` : ''}
+                ${n.customerId ? `<button type="button" class="crm2-btn crm2-btn-sm crm2-btn-ghost" data-crm2-ntf-open="${esc(n.customerId)}" data-crm2-ntf-tab-target="${n.kind === 'email_inbound' ? 'email' : ''}">${n.kind === 'email_inbound' ? '看邮件' : '档案'}</button>` : ''}
               </div>`
-            : `<div class="crm2-ntf-done"><span>${esc(statusZh[n.status] || n.status)}${n.resolvedBy ? ` · ${esc(n.resolvedBy)}` : ''}</span>${n.customerId ? `<button type="button" class="crm2-btn crm2-btn-sm crm2-btn-ghost" data-crm2-ntf-open="${esc(n.customerId)}">档案</button>` : ''}</div>`;
+            : `<div class="crm2-ntf-done"><span>${esc(statusZh[n.status] || n.status)}${n.resolvedBy ? ` · ${esc(n.resolvedBy)}` : ''}</span>${n.customerId ? `<button type="button" class="crm2-btn crm2-btn-sm crm2-btn-ghost" data-crm2-ntf-open="${esc(n.customerId)}" data-crm2-ntf-tab-target="${n.kind === 'email_inbound' ? 'email' : ''}">${n.kind === 'email_inbound' ? '看邮件' : '档案'}</button>` : ''}</div>`;
           return `<article class="crm2-ntf-item${isPending ? ' is-pending' : ' is-done'}">
             <div class="crm2-ntf-top">
               ${upgradeLine}
@@ -1096,7 +1117,8 @@
       b.addEventListener('click', (ev) => {
         ev.stopPropagation();
         closeBellPopover();
-        openProfile(b.dataset.crm2NtfOpen);
+        const tab = b.dataset.crm2NtfTabTarget || '';
+        openProfile(b.dataset.crm2NtfOpen, tab ? { tab } : {});
       });
     });
     pop.querySelector('[data-crm2-ntf-refresh]')?.addEventListener('click', (ev) => {
@@ -2020,7 +2042,7 @@
         </details>`
       : '';
 
-    const activeTab = ['overview', 'orders', 'footprint', 'info', 'timeline', 'all'].includes(state.profileTab)
+    const activeTab = ['overview', 'orders', 'email', 'footprint', 'info', 'timeline', 'all'].includes(state.profileTab)
       ? state.profileTab
       : 'overview';
     const showPanel = (name) => activeTab === 'all' || activeTab === name;
@@ -2047,6 +2069,7 @@
       if (k === 'tracking' || k === 'delivered') return 'tracking';
       if (k === 'profile') return 'profile';
       if (k === 'whatsapp_summary' || k === 'contact' || k === 'whatsapp') return 'wa';
+      if (k === 'email_inbound' || k === 'email_outbound' || k === 'email_suppression' || k === 'email') return 'email';
       return 'other';
     };
     const tlCatCounts = {
@@ -2055,6 +2078,7 @@
       tracking: tlList.filter((e) => tlBucketOf(e.category) === 'tracking').length,
       profile: tlList.filter((e) => tlBucketOf(e.category) === 'profile').length,
       wa: tlList.filter((e) => tlBucketOf(e.category) === 'wa').length,
+      email: tlList.filter((e) => tlBucketOf(e.category) === 'email').length,
     };
     const linkedCnt = (c.linkedIdentities || []).length;
     const infoLinkedCardHtml = linkedCnt
@@ -2067,9 +2091,12 @@
           <div class="crm2-muted">暂无手动软关联的其他档案（同手机号或同邮箱已自动合并）。</div>
         </div>`;
 
+    const emSum = c.emailSummary || {};
+    const emBadge = emSum.awaitingReplyCount > 0 ? emSum.awaitingReplyCount : (emSum.messageCount || '');
     const tabDefs = [
       { id: 'overview', label: '概览与备注', count: activeTodos.length || '', alert: activeTodos.length > 0 },
       { id: 'orders', label: '订单与物流', count: ordTabBadge, alert: alertTransitCount > 0 },
+      { id: 'email', label: '邮件往来', count: emBadge, alert: Boolean(emSum.awaitingReplyCount > 0 || emSum.suppressed) },
       { id: 'footprint', label: '站内足迹', count: fpCount, alert: false },
       { id: 'info', label: '基础资料', count: linkedCnt ? `+${linkedCnt}` : '', alert: false },
       { id: 'timeline', label: '时间线', count: tlList.length, alert: false },
@@ -2100,6 +2127,7 @@
           </div>
           <div class="crm2-btn-row">
             ${c.phones.length && state.user?.role === 'agent' ? '<button type="button" class="crm2-btn crm2-btn-green" id="crm2-btn-open-wa">发 WhatsApp</button>' : ''}
+            ${(c.primaryEmail || (c.emails && c.emails.length)) ? `<button type="button" class="crm2-btn${!c.phones.length ? ' crm2-btn-indigo' : ''}" id="crm2-btn-open-email">发邮件${emSum.awaitingReplyCount ? ` (${emSum.awaitingReplyCount})` : ''}</button>` : ''}
             ${localMatch?.id && state.user?.role === 'agent' ? '<button type="button" class="crm2-btn" id="crm2-btn-schedule-followup">安排跟进</button>' : ''}
             <button type="button" class="crm2-btn" id="crm2-btn-record-contact">登记已联系</button>
             <button type="button" class="crm2-btn" id="crm2-btn-link-open">关联身份</button>
@@ -2340,6 +2368,12 @@
           : ''}
       </section>
 
+      <section class="crm2-tab-panel" data-crm2-tab-panel="email"${showPanel('email') ? '' : ' hidden'}>
+        <div id="crm2-profile-email-host" data-crm2-email-cid="${esc(c.id)}">
+          <div class="crm2-em-loading">正在加载邮件往来…</div>
+        </div>
+      </section>
+
       <section class="crm2-tab-panel" data-crm2-tab-panel="timeline"${showPanel('timeline') ? '' : ' hidden'}>
         <div class="crm2-card">
           <div class="crm2-card-head"><h4>客户时间线 (${tlList.length})</h4></div>
@@ -2350,6 +2384,7 @@
                 ${tlCatCounts.tracking ? `<button type="button" class="crm2-subchip${state.profileTimelineFilter === 'tracking' ? ' active' : ''}" data-crm2-tl-filter="tracking">物流节点 <b>${tlCatCounts.tracking}</b></button>` : ''}
                 ${tlCatCounts.profile ? `<button type="button" class="crm2-subchip${state.profileTimelineFilter === 'profile' ? ' active' : ''}" data-crm2-tl-filter="profile">站内行为 <b>${tlCatCounts.profile}</b></button>` : ''}
                 ${tlCatCounts.wa ? `<button type="button" class="crm2-subchip${state.profileTimelineFilter === 'wa' ? ' active' : ''}" data-crm2-tl-filter="wa">WhatsApp <b>${tlCatCounts.wa}</b></button>` : ''}
+                ${tlCatCounts.email ? `<button type="button" class="crm2-subchip${state.profileTimelineFilter === 'email' ? ' active' : ''}" data-crm2-tl-filter="email">邮件 <b>${tlCatCounts.email}</b></button>` : ''}
               </div>`
             : ''}
           <div class="crm2-timeline" id="crm2-tl-list">
@@ -2361,11 +2396,14 @@
     `;
 
     const switchProfileTab = (nextTab, { scrollToBar = false } = {}) => {
-      const target = ['overview', 'orders', 'footprint', 'info', 'timeline', 'all'].includes(nextTab) ? nextTab : 'overview';
+      const target = ['overview', 'orders', 'email', 'footprint', 'info', 'timeline', 'all'].includes(nextTab) ? nextTab : 'overview';
       state.profileTab = target;
       box.querySelectorAll('[data-crm2-tab-panel]').forEach((panel) => {
         panel.hidden = !(target === 'all' || panel.dataset.crm2TabPanel === target);
       });
+      if (target === 'email' || target === 'all') {
+        ensureProfileEmailLoaded(c.id, { renderOnlyIfLoaded: target === 'all' && state.profileEmailCustomerId === c.id });
+      }
       box.querySelectorAll('.crm2-ptab[data-crm2-profile-tab]').forEach((btn) => {
         const isAct = btn.dataset.crm2ProfileTab === target;
         btn.classList.toggle('active', isAct);
@@ -2448,6 +2486,13 @@
     });
 
     box.querySelector('#crm2-btn-open-wa')?.addEventListener('click', () => openWhatsAppForCustomer(c));
+    box.querySelector('#crm2-btn-open-email')?.addEventListener('click', () => {
+      switchProfileTab('email', { scrollToBar: true });
+      setTimeout(() => box.querySelector('#crm2-profile-email-host textarea[name="text"]')?.focus(), 120);
+    });
+    if (showPanel('email')) {
+      ensureProfileEmailLoaded(c.id);
+    }
     box.querySelector('#crm2-btn-schedule-followup')?.addEventListener('click', () => {
       if (localMatch?.id && typeof window.WA_OPEN_FOLLOWUP === 'function') {
         window.WA_OPEN_FOLLOWUP(localMatch.id);
@@ -3553,7 +3598,11 @@
           const waBtn = scope === 'agent' && c.primaryPhone
             ? `<button type="button" class="crm2-btn crm2-btn-sm crm2-btn-soft" data-crm2-wa-cid="${esc(c.id)}">发消息</button>`
             : '';
-          const opsTd = `<td class="crm2-sticky-right crm2-nowrap"><div class="crm2-row-ops">${waBtn}${inspectBtn}<button type="button" class="crm2-btn crm2-btn-sm" data-crm2-open-cid="${esc(c.id)}">档案</button></div></td>`;
+          const emAwait = Number(c.emailSummary?.awaitingReplyCount || 0);
+          const emailBtn = c.primaryEmail
+            ? `<button type="button" class="crm2-btn crm2-btn-sm${!c.primaryPhone ? ' crm2-btn-indigo-soft' : ''}" data-crm2-email-cid="${esc(c.id)}" title="打开邮件往来 / 发邮件">${emAwait ? `邮件(${emAwait})` : '邮件'}</button>`
+            : '';
+          const opsTd = `<td class="crm2-sticky-right crm2-nowrap"><div class="crm2-row-ops">${waBtn}${emailBtn}${inspectBtn}<button type="button" class="crm2-btn crm2-btn-sm" data-crm2-open-cid="${esc(c.id)}">档案</button></div></td>`;
           const chkTd = `<td class="crm2-sticky-chk"><input type="checkbox" data-crm2-select-row="${esc(c.id)}" ${isSel ? 'checked' : ''} aria-label="选择 ${esc(c.name)}"></td>`;
           const nameTd = (showInlineTags) => `<td class="crm2-sticky-col">
             <div class="crm2-cust-cell">
@@ -3677,6 +3726,7 @@
             <div class="crm2-btn-row" style="margin-top:4px">
               <button type="button" class="crm2-btn crm2-btn-sm crm2-btn-primary" data-crm2-open-cid="${esc(c.id)}">查看档案</button>
               ${scope === 'agent' && c.primaryPhone ? `<button type="button" class="crm2-btn crm2-btn-sm" data-crm2-wa-cid="${esc(c.id)}">发消息</button>` : ''}
+              ${c.primaryEmail ? `<button type="button" class="crm2-btn crm2-btn-sm" data-crm2-email-cid="${esc(c.id)}">发邮件</button>` : ''}
             </div>
           </article>
         `).join('')}</div>`
@@ -3795,6 +3845,12 @@
           e.stopPropagation();
           const target = state.allCustomers.find((x) => x.id === btn.dataset.crm2WaCid);
           if (target) openWhatsAppForCustomer(target);
+        });
+      });
+      el.querySelectorAll('[data-crm2-email-cid]').forEach((btn) => {
+        btn.addEventListener('click', (e) => {
+          e.stopPropagation();
+          openProfile(btn.dataset.crm2EmailCid, { tab: 'email' });
         });
       });
       el.querySelectorAll('tbody tr[data-crm2-table-row]').forEach((tr) => {
@@ -3916,7 +3972,7 @@
     const manualRows = extractManualFollowupRows(legacyCard);
     const sysRows = (state.todos || []).map((t) => ({
       source: 'system',
-      rank: t.kind === 'logistics_exception' ? 0 : t.kind === 'logistics_expired' ? 1 : 2,
+      rank: t.kind === 'logistics_exception' ? 0 : t.kind === 'logistics_expired' ? 1 : t.kind === 'email_reply' ? 2 : 3,
       todo: t,
     }));
 
@@ -3934,19 +3990,21 @@
           if (item.source === 'system') {
             const t = item.todo;
             const detailTxt = fmtTodoDetail(t.detail);
-            const tone = t.kind === 'logistics_exception' ? 'exception' : t.kind === 'logistics_expired' ? 'expired' : 'abandoned';
-            const rowCls = t.kind === 'logistics_exception' ? 'is-urgent-red' : 'is-urgent-yellow';
+            const tone = t.kind === 'logistics_exception' ? 'exception' : t.kind === 'logistics_expired' ? 'expired' : t.kind === 'email_reply' ? 'email_reply' : 'abandoned';
+            const rowCls = t.kind === 'logistics_exception' ? 'is-urgent-red' : t.kind === 'email_reply' ? 'is-email-todo' : 'is-urgent-yellow';
+            const openTab = t.kind === 'email_reply' ? 'email' : '';
             return `<tr class="${rowCls}">
-              <td class="crm2-nowrap"><span class="crm2-pill is-${tone}">${esc(t.badge || '系统预警')}</span></td>
-              <td><button type="button" class="crm2-name-link" data-crm2-fu-open="${esc(t.customerId)}"><strong>${esc(t.customerName || t.customerId)}</strong></button></td>
+              <td class="crm2-nowrap"><span class="crm2-pill is-${tone}">${esc(t.badge || (t.kind === 'email_reply' ? '邮件待回' : '系统预警'))}</span></td>
+              <td><button type="button" class="crm2-name-link" data-crm2-fu-open="${esc(t.customerId)}" data-crm2-fu-tab="${openTab}"><strong>${esc(t.customerName || t.customerId)}</strong></button></td>
               <td>${t.storeId ? `<span class="crm2-store-tag">${esc(t.storeId)}</span>` : '<span class="crm2-cell-empty">—</span>'}</td>
               <td><strong>${esc(t.title)}</strong>${detailTxt ? `<div class="crm2-muted">${esc(detailTxt)}</div>` : ''}</td>
               <td class="crm2-nowrap">${esc(fmtShortTime(t.createdAt || t.dueAt))}</td>
-              <td class="crm2-nowrap"><span class="crm2-pill is-${tone}">${t.kind === 'logistics_exception' ? '置顶紧急' : '优先处理'}</span></td>
+              <td class="crm2-nowrap"><span class="crm2-pill is-${tone}">${t.kind === 'logistics_exception' ? '置顶紧急' : t.kind === 'email_reply' ? '高优待回' : '优先处理'}</span></td>
               <td class="crm2-nowrap">
                 <div class="crm2-btn-row">
+                  ${t.kind === 'email_reply' ? `<button type="button" class="crm2-btn crm2-btn-sm crm2-btn-indigo" data-crm2-fu-open="${esc(t.customerId)}" data-crm2-fu-tab="email">去回邮件</button>` : ''}
                   <button type="button" class="crm2-btn crm2-btn-sm crm2-btn-primary" data-crm2-fu-resolve="${esc(t.id)}">完成并闭环</button>
-                  <button type="button" class="crm2-btn crm2-btn-sm" data-crm2-fu-open="${esc(t.customerId)}">客户档案</button>
+                  <button type="button" class="crm2-btn crm2-btn-sm" data-crm2-fu-open="${esc(t.customerId)}" data-crm2-fu-tab="${openTab}">客户档案</button>
                 </div>
               </td>
             </tr>`;
@@ -3999,7 +4057,10 @@
     });
     box.querySelector('[data-crm2-fu-refresh]')?.addEventListener('click', () => loadTodos());
     box.querySelectorAll('[data-crm2-fu-open]').forEach((b) => {
-      b.addEventListener('click', () => openProfile(b.dataset.crm2FuOpen));
+      b.addEventListener('click', () => {
+        const tab = b.dataset.crm2FuTab || '';
+        openProfile(b.dataset.crm2FuOpen, tab ? { tab } : {});
+      });
     });
     box.querySelectorAll('[data-crm2-fu-resolve]').forEach((b) => {
       b.addEventListener('click', async () => {
@@ -4468,6 +4529,843 @@
     mo.observe(dlg, { childList: true, subtree: true, attributes: true, attributeFilter: ['open', 'class'] });
   }
 
+  // ============================================================================
+  // Phase 3 (SCRM-007): Embedded 1-on-1 Email Workbench (Profile Tab + /emails)
+  // ============================================================================
+  function emailSanitizeLocal(raw) {
+    let s = String(raw || '').trim().toLowerCase();
+    if (!s) return '';
+    if (s.includes('@')) s = s.split('@')[0];
+    s = s.normalize('NFKD').replace(/[\u0300-\u036f]/g, '').replace(/['"`’]/g, '');
+    s = s.replace(/[^a-z0-9._-]+/g, '.').replace(/\.{2,}/g, '.').replace(/^[._-]+|[._-]+$/g, '');
+    return s.slice(0, 40).replace(/[._-]+$/g, '');
+  }
+
+  function emailAgentRepNames() {
+    try {
+      const info = window.WA_AI_REP_INFO?.();
+      if (info && Array.isArray(info.names) && info.names.length) return info.names;
+    } catch {}
+    const el = document.getElementById('ai-rep-name-value');
+    const txt = el && !el.classList.contains('is-empty') ? String(el.textContent || '').trim() : '';
+    return txt && txt !== '点击设置' ? [txt] : [];
+  }
+
+  function emailFormatBytes(n) {
+    const num = Number(n) || 0;
+    if (num < 1024) return `${num} B`;
+    if (num < 1024 * 1024) return `${(num / 1024).toFixed(1)} KB`;
+    return `${(num / (1024 * 1024)).toFixed(2)} MB`;
+  }
+
+  function syncEmailSidebarBadges() {
+    const cnt = Number(state.emailCounts?.awaiting || 0);
+    document.querySelectorAll('[data-crm2-email-badge]').forEach((el) => {
+      el.textContent = cnt > 99 ? '99+' : (cnt ? String(cnt) : '');
+      el.hidden = cnt <= 0;
+    });
+  }
+
+  async function loadEmailThreads({ silent = false } = {}) {
+    if (!state.ready) return;
+    if (!silent) {
+      state.emailThreadsLoading = true;
+      renderMainEmailInbox();
+    }
+    try {
+      const qs = new URLSearchParams();
+      if (state.emailFilter && state.emailFilter !== 'all') qs.set('filter', state.emailFilter);
+      if (state.emailStoreFilter && state.emailStoreFilter !== 'all') qs.set('storeId', state.emailStoreFilter);
+      if (state.emailQuery.trim()) qs.set('q', state.emailQuery.trim());
+      qs.set('limit', '80');
+      const res = await api(`/api/crm/emails/threads?${qs.toString()}`);
+      if (res?.ok) {
+        state.emailThreads = res.items || [];
+        state.emailCounts = res.counts || state.emailCounts;
+        state.emailAvailableChannels = res.availableChannels || state.emailAvailableChannels;
+        state.emailGlobalPolicy = res.globalPolicy || state.emailGlobalPolicy;
+        syncEmailSidebarBadges();
+      }
+    } catch (err) {
+      if (!silent) showMsg(err?.message || '读取邮件列表失败');
+    } finally {
+      state.emailThreadsLoading = false;
+      renderMainEmailInbox();
+    }
+  }
+
+  async function loadEmailThreadDetail(threadId, { markRead = true, silent = false } = {}) {
+    if (!threadId) {
+      state.emailSelectedThreadId = '';
+      state.emailThreadDetail = null;
+      renderMainEmailInbox();
+      return;
+    }
+    state.emailSelectedThreadId = threadId;
+    if (!silent) {
+      state.emailThreadLoading = true;
+      renderMainEmailInbox();
+    }
+    try {
+      const res = await api(`/api/crm/emails/threads/${encodeURIComponent(threadId)}?markRead=${markRead ? '1' : '0'}`);
+      if (res?.ok && state.emailSelectedThreadId === threadId) {
+        state.emailThreadDetail = res;
+        if (markRead) {
+          const hit = state.emailThreads.find((t) => t.id === threadId);
+          if (hit && hit.unreadCount > 0) {
+            hit.unreadCount = 0;
+            loadEmailThreads({ silent: true });
+          }
+        }
+      }
+    } catch (err) {
+      if (!silent) showMsg(err?.message || '读取邮件会话失败');
+    } finally {
+      state.emailThreadLoading = false;
+      renderMainEmailInbox();
+    }
+  }
+
+  async function ensureProfileEmailLoaded(customerId, { force = false, renderOnlyIfLoaded = false } = {}) {
+    if (!customerId) return;
+    if (!force && state.profileEmailCustomerId === customerId && state.profileEmailData) {
+      renderProfileEmailPanel();
+      return;
+    }
+    if (renderOnlyIfLoaded) return;
+    state.profileEmailCustomerId = customerId;
+    state.profileEmailLoading = true;
+    state.profileEmailData = null;
+    state.profileEmailThreadId = '';
+    state.emailPendingFiles = [];
+    renderProfileEmailPanel();
+    try {
+      const res = await api(`/api/crm/customers/${encodeURIComponent(customerId)}/emails`);
+      if (res?.ok && state.profileEmailCustomerId === customerId) {
+        state.profileEmailData = res;
+        state.profileEmailThreadId = res.threads?.[0]?.id || '';
+      }
+    } catch (err) {
+      if (state.profileEmailCustomerId === customerId) {
+        state.profileEmailData = { error: err?.message || '加载邮件往来失败', threads: [], availableChannels: [], suppressions: [] };
+      }
+    } finally {
+      if (state.profileEmailCustomerId === customerId) {
+        state.profileEmailLoading = false;
+        renderProfileEmailPanel();
+      }
+    }
+  }
+
+  function emailMessageCardHTML(m) {
+    const isOut = m.direction === 'outbound';
+    const htmlOpen = state.emailHtmlOpenIds.has(m.id);
+    const statusTag = m.status === 'failed'
+      ? '<span class="crm2-pill is-exception">发送失败</span>'
+      : m.status === 'bounced'
+        ? '<span class="crm2-pill is-exception">硬退信</span>'
+        : isOut
+          ? '<span class="crm2-em-dir is-out">我方发出</span>'
+          : '<span class="crm2-em-dir is-in">客户来信</span>';
+    const attHtml = (m.attachments || []).length
+      ? `<div class="crm2-em-atts">${m.attachments.map((a) => {
+          if (!a.hasFile) {
+            return `<span class="crm2-em-att is-skipped" title="${esc(a.skippedReason || '未保存')}">📎 ${esc(a.filename)} (${esc(emailFormatBytes(a.sizeBytes))} · 已跳过)</span>`;
+          }
+          const attUrl = a.url || `/api/crm/emails/attachments/${encodeURIComponent(a.id)}`;
+          const thumb = a.isImage
+            ? `<img class="crm2-em-att-thumb" src="${esc(attUrl)}?inline=1" alt="${esc(a.filename)}" loading="lazy">`
+            : '<span>📎</span>';
+          return `<a class="crm2-em-att" href="${esc(attUrl)}" target="_blank" rel="noopener noreferrer" download="${esc(a.filename)}">${thumb}<span>${esc(a.filename)}</span><small>${esc(emailFormatBytes(a.sizeBytes))}</small></a>`;
+        }).join('')}</div>`
+      : '';
+    const transHtml = m.translatedText
+      ? `<div class="crm2-em-trans"><div class="crm2-em-trans-hd">译文（${esc(m.translatedLang || '中文')}）</div><div class="crm2-em-trans-body">${esc(m.translatedText)}</div></div>`
+      : '';
+    const bodyHtml = (htmlOpen && m.htmlBody)
+      ? `<iframe class="crm2-em-html-frame" sandbox="" referrerpolicy="no-referrer" title="邮件 HTML 原文" srcdoc="${esc(m.htmlBody)}"></iframe>`
+      : `<div class="crm2-em-text">${esc(m.textBody || '(无正文)')}</div>`;
+    return `<article class="crm2-em-msg ${isOut ? 'is-out' : 'is-in'}${m.status === 'failed' || m.status === 'bounced' ? ' is-err' : ''}" data-em-msg-id="${esc(m.id)}">
+      <div class="crm2-em-msg-hd">
+        <div class="crm2-em-msg-who">
+          ${statusTag}
+          <strong>${esc(m.fromName ? `${m.fromName} <${m.fromEmail}>` : m.fromEmail)}</strong>
+          <span class="crm2-muted">→ ${esc(m.toEmail)}</span>
+          ${m.senderUser ? `<span class="crm2-em-meta-chip">操作人 ${esc(m.senderUser)}</span>` : ''}
+        </div>
+        <div class="crm2-em-msg-acts">
+          <span class="crm2-muted">${esc(fmtTime(m.occurredAt))}</span>
+          <button type="button" class="crm2-btn crm2-btn-xs" data-em-translate="${esc(m.id)}">${m.translatedText ? '重新翻译' : '译为中文'}</button>
+          ${m.htmlBody ? `<button type="button" class="crm2-btn crm2-btn-xs crm2-btn-ghost" data-em-toggle-html="${esc(m.id)}">${htmlOpen ? '看纯文本' : '看 HTML'}</button>` : ''}
+        </div>
+      </div>
+      ${m.errorText ? `<div class="crm2-em-err-bar">⚠️ ${esc(m.errorText)}</div>` : ''}
+      ${bodyHtml}
+      ${transHtml}
+      ${attHtml}
+    </article>`;
+  }
+
+  function emailComposerHTML({ customerId, toEmails = [], defaultTo = '', channels = [], defaultStoreId = '', globalPolicy = null, replyThread = null, suppressedInfo = null, scopeKey = 'profile' }) {
+    const readOnlySup = isSupervisorOrAdmin() && state.user?.role === 'supervisor';
+    if (readOnlySup) {
+      return '<div class="crm2-em-readonly">当前为主管只读视角，仅查看客户邮件往来与退订状态。</div>';
+    }
+    const chList = Array.isArray(channels) ? channels : [];
+    const enabledCount = chList.filter((c) => c.enabled).length;
+    const chosenStore = chList.find((c) => c.storeId === (replyThread?.storeId || defaultStoreId)) || chList.find((c) => c.enabled) || chList[0] || null;
+    const basePrefix = chosenStore?.fromPrefix || globalPolicy?.defaultPrefix || 'support';
+    const repNames = emailAgentRepNames();
+    const firstRep = repNames[0] || '';
+    const firstRepPrefix = emailSanitizeLocal(firstRep);
+    const preferEn = chosenStore ? Boolean(chosenStore.effectiveUseEnglish) : (globalPolicy?.useAgentEnglishName !== false);
+    const initPrefix = (preferEn && firstRepPrefix) ? firstRepPrefix : basePrefix;
+    const emailDom = chosenStore?.emailDomain || chosenStore?.storeDomain || 'example.com';
+    const allowOverride = globalPolicy?.allowAgentPrefixOverride !== false;
+    const maxAtt = Number(globalPolicy?.maxAttachments || 3);
+    const maxMb = Math.round(Number(globalPolicy?.maxAttachmentBytes || 5 * 1024 * 1024) / (1024 * 1024));
+    const replySubj = replyThread ? (/^re:/i.test(replyThread.subject) ? replyThread.subject : `Re: ${replyThread.subject}`) : '';
+
+    const suppBanner = suppressedInfo
+      ? `<div class="crm2-em-supp-bar">
+          <div><strong>🚫 发信硬锁已生效</strong>：<code>${esc(suppressedInfo.email)}</code> 已退订/硬退信（原因：${esc(suppressedInfo.reason || 'unsubscribed')}），系统已禁止继续发送。</div>
+          <button type="button" class="crm2-btn crm2-btn-xs" data-em-unsuppress="${esc(suppressedInfo.email)}" data-em-store="${esc(suppressedInfo.storeId || '')}">手动解除锁定</button>
+        </div>`
+      : (defaultTo
+          ? `<div class="crm2-em-supp-quiet">
+              <span>发信将自动附带 RFC 8058 一键退订链接与线程头（<code>In-Reply-To</code>）。</span>
+              <button type="button" class="crm2-btn crm2-btn-xs crm2-btn-ghost" data-em-suppress="${esc(defaultTo)}">标记为退订</button>
+            </div>`
+          : '');
+
+    const noChanWarn = !enabledCount
+      ? '<div class="crm2-em-warn-bar">ℹ️ 当前尚无已启用的 Cloudflare 发信域名。请由运维在 <strong>/tech/email</strong> 填入对应店铺的 Account ID 与 API Token 并开启后即可直发。</div>'
+      : '';
+
+    const prefixChips = [
+      `<button type="button" class="crm2-em-pchip${initPrefix === basePrefix ? ' active' : ''}" data-em-pick-prefix="${esc(basePrefix)}">${esc(basePrefix)}@</button>`,
+      ...repNames.map((rn) => {
+        const px = emailSanitizeLocal(rn);
+        if (!px || px === basePrefix) return '';
+        return `<button type="button" class="crm2-em-pchip${initPrefix === px ? ' active' : ''}" data-em-pick-prefix="${esc(px)}" title="使用客服对外英文名「${esc(rn)}」">${esc(px)}@ (${esc(rn)})</button>`;
+      }).filter(Boolean),
+    ].join('');
+
+    const pendingFilesHtml = state.emailPendingFiles.length
+      ? `<div class="crm2-em-pending-files">${state.emailPendingFiles.map((f, i) => `<span class="crm2-em-pfile">📎 ${esc(f.filename)} <small>${esc(emailFormatBytes(f.sizeBytes))}</small><button type="button" data-em-rm-file="${i}" aria-label="移除附件">×</button></span>`).join('')}</div>`
+      : '';
+
+    return `<form class="crm2-em-composer" data-em-composer="${esc(scopeKey)}" data-em-cid="${esc(customerId)}" data-em-tid="${esc(replyThread?.id || '')}">
+      ${suppBanner}
+      ${noChanWarn}
+      <div class="crm2-em-comp-grid">
+        <label class="crm2-em-field">
+          <span>收件人邮箱</span>
+          ${toEmails.length > 1
+            ? `<select name="toEmail" class="crm2-input">${toEmails.map((em) => `<option value="${esc(em)}"${em === defaultTo ? ' selected' : ''}>${esc(em)}</option>`).join('')}</select>`
+            : `<input name="toEmail" type="email" class="crm2-input" value="${esc(defaultTo)}" placeholder="buyer@example.com" required>`}
+        </label>
+        <label class="crm2-em-field">
+          <span>发件店铺域名</span>
+          <select name="storeId" class="crm2-input">
+            ${chList.length
+              ? chList.map((ch) => `<option value="${esc(ch.storeId)}" data-domain="${esc(ch.emailDomain)}" data-base-prefix="${esc(ch.fromPrefix)}"${ch.storeId === chosenStore?.storeId ? ' selected' : ''}>${esc(ch.storeId)} · ${esc(ch.emailDomain)}${ch.enabled ? '' : '（未配置）'}</option>`).join('')
+              : '<option value="">暂无可用店铺</option>'}
+          </select>
+        </label>
+      </div>
+      <div class="crm2-em-sender-row">
+        <div class="crm2-em-prefix-box">
+          <span class="crm2-em-lbl">发件前缀（可替换 support 为英文名）</span>
+          <div class="crm2-em-prefix-line">
+            <input name="senderPrefix" type="text" class="crm2-input crm2-em-prefix-in" value="${esc(initPrefix)}" maxlength="40" placeholder="support 或英文名如 jessica"${allowOverride ? '' : ' readonly'}>
+            <span class="crm2-em-at-dom">@<b data-em-dom-preview>${esc(emailDom)}</b></span>
+            <div class="crm2-em-pchips">${prefixChips}</div>
+          </div>
+          <input type="hidden" name="agentEnglishName" value="${esc(firstRep)}">
+        </div>
+      </div>
+      <label class="crm2-em-field">
+        <span>邮件主题</span>
+        <input name="subject" type="text" class="crm2-input" value="${esc(replySubj)}" maxlength="240" placeholder="${replyThread ? '回复主题' : '例如：Quick update on your order / inquiry'}" required>
+      </label>
+      <label class="crm2-em-field">
+        <span>邮件正文</span>
+        <textarea name="text" class="crm2-input crm2-em-textarea" rows="3" placeholder="输入中文或英文正文，可点击下方「AI 译为英文」或「AI 润色」…" required></textarea>
+      </label>
+      ${pendingFilesHtml}
+      <div class="crm2-em-comp-foot">
+        <div class="crm2-em-comp-tools">
+          <label class="crm2-btn crm2-btn-sm crm2-em-file-btn">
+            📎 添加附件
+            <input type="file" data-em-file-input multiple accept=".png,.jpg,.jpeg,.gif,.webp,.pdf,.txt,.csv,.doc,.docx,.xls,.xlsx,.zip" hidden>
+          </label>
+          <span class="crm2-muted" style="font-size:11px">≤${maxAtt}个 · 单个≤${maxMb}MB</span>
+          <button type="button" class="crm2-btn crm2-btn-sm" data-em-ai="translate" ${state.emailAiBusy ? 'disabled' : ''}>🌐 AI 译为英文</button>
+          <button type="button" class="crm2-btn crm2-btn-sm" data-em-ai="polish" ${state.emailAiBusy ? 'disabled' : ''}>✨ AI 润色</button>
+        </div>
+        <button type="submit" class="crm2-btn crm2-btn-indigo" ${state.emailSending || suppressedInfo ? 'disabled' : ''}>${state.emailSending ? '发送中…' : (replyThread ? '发送回复' : '发送邮件')}</button>
+      </div>
+    </form>`;
+  }
+
+  function wireEmailAreaEvents(root, { onSent, onReload, maxFiles = 3, maxBytes = 5 * 1024 * 1024 } = {}) {
+    if (!root) return;
+    root.querySelectorAll('[data-em-toggle-html]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const id = btn.dataset.emToggleHtml;
+        if (state.emailHtmlOpenIds.has(id)) state.emailHtmlOpenIds.delete(id);
+        else state.emailHtmlOpenIds.add(id);
+        onReload({ localOnly: true });
+      });
+    });
+    root.querySelectorAll('[data-em-translate]').forEach((btn) => {
+      btn.addEventListener('click', async () => {
+        const mid = btn.dataset.emTranslate;
+        const oldTxt = btn.textContent;
+        btn.disabled = true;
+        btn.textContent = '翻译中…';
+        try {
+          const res = await api(`/api/crm/emails/messages/${encodeURIComponent(mid)}/translate`, {
+            method: 'POST',
+            body: { to: '中文', force: oldTxt === '重新翻译' },
+          });
+          if (res?.ok) {
+            showMsg(res.cached ? '已加载缓存译文' : '已翻译为中文');
+            onReload({ force: true });
+          }
+        } catch (err) {
+          showMsg(err?.message || '翻译失败');
+          btn.disabled = false;
+          btn.textContent = oldTxt;
+        }
+      });
+    });
+    root.querySelectorAll('[data-em-suppress]').forEach((btn) => {
+      btn.addEventListener('click', async () => {
+        const email = btn.dataset.emSuppress;
+        const reason = prompt(`确认将 ${email} 加入退订硬锁（禁止再发送邮件）？可填原因：`, 'customer_requested');
+        if (reason === null) return;
+        try {
+          await api('/api/crm/emails/suppression', { method: 'POST', body: { email, suppressed: true, reason: reason.trim() || 'manual_opt_out' } });
+          showMsg('已开启邮件退订硬锁');
+          onReload({ force: true });
+        } catch (err) { showMsg(err?.message || '操作失败'); }
+      });
+    });
+    root.querySelectorAll('[data-em-unsuppress]').forEach((btn) => {
+      btn.addEventListener('click', async () => {
+        const email = btn.dataset.emUnsuppress;
+        const storeId = btn.dataset.emStore || '';
+        const reason = prompt(`确认解除 ${email} 的退订硬锁？请填写核实原因（写入审计时间线）：`, 'customer_re_opted_in');
+        if (reason === null) return;
+        try {
+          await api('/api/crm/emails/suppression', { method: 'POST', body: { email, storeId, suppressed: false, reason: reason.trim() || 'manual_re_enable' } });
+          showMsg('已解除邮件退订硬锁');
+          onReload({ force: true });
+        } catch (err) { showMsg(err?.message || '操作失败'); }
+      });
+    });
+
+    const form = root.querySelector('form[data-em-composer]');
+    if (!form) return;
+    const storeSel = form.querySelector('select[name="storeId"]');
+    const prefixIn = form.querySelector('input[name="senderPrefix"]');
+    const domPreview = form.querySelector('[data-em-dom-preview]');
+    storeSel?.addEventListener('change', () => {
+      const opt = storeSel.selectedOptions[0];
+      if (opt && domPreview) domPreview.textContent = opt.dataset.domain || '';
+    });
+    form.querySelectorAll('[data-em-pick-prefix]').forEach((chip) => {
+      chip.addEventListener('click', () => {
+        if (!prefixIn) return;
+        prefixIn.value = chip.dataset.emPickPrefix || 'support';
+        form.querySelectorAll('[data-em-pick-prefix]').forEach((c) => c.classList.toggle('active', c === chip));
+      });
+    });
+    prefixIn?.addEventListener('input', () => {
+      const cur = emailSanitizeLocal(prefixIn.value);
+      form.querySelectorAll('[data-em-pick-prefix]').forEach((c) => c.classList.toggle('active', c.dataset.emPickPrefix === cur));
+    });
+
+    const fileIn = form.querySelector('[data-em-file-input]');
+    fileIn?.addEventListener('change', async () => {
+      const files = Array.from(fileIn.files || []);
+      fileIn.value = '';
+      for (const f of files) {
+        if (state.emailPendingFiles.length >= maxFiles) {
+          showMsg(`单封邮件最多添加 ${maxFiles} 个附件`);
+          break;
+        }
+        if (f.size > maxBytes) {
+          showMsg(`附件「${f.name}」超过 ${Math.round(maxBytes / (1024 * 1024))}MB 限制`);
+          continue;
+        }
+        const b64 = await new Promise((resolve, reject) => {
+          const r = new FileReader();
+          r.onload = () => resolve(String(r.result || '').split(',')[1] || '');
+          r.onerror = () => reject(new Error('读取文件失败'));
+          r.readAsDataURL(f);
+        }).catch(() => '');
+        if (!b64) continue;
+        state.emailPendingFiles.push({
+          filename: f.name,
+          contentType: f.type || 'application/octet-stream',
+          sizeBytes: f.size,
+          contentBase64: b64,
+        });
+      }
+      const box = form.querySelector('.crm2-em-pending-files');
+      const renderChips = () => state.emailPendingFiles.map((f, i) => `<span class="crm2-em-pfile">📎 ${esc(f.filename)} <small>${esc(emailFormatBytes(f.sizeBytes))}</small><button type="button" data-em-rm-file="${i}" aria-label="移除附件">×</button></span>`).join('');
+      if (box) {
+        box.innerHTML = renderChips();
+        if (!state.emailPendingFiles.length) box.remove();
+      } else if (state.emailPendingFiles.length) {
+        const div = document.createElement('div');
+        div.className = 'crm2-em-pending-files';
+        div.innerHTML = renderChips();
+        form.querySelector('.crm2-em-comp-foot')?.before(div);
+      }
+      form.querySelectorAll('[data-em-rm-file]').forEach((rb) => {
+        rb.onclick = () => {
+          state.emailPendingFiles.splice(Number(rb.dataset.emRmFile), 1);
+          rb.closest('.crm2-em-pfile')?.remove();
+        };
+      });
+    });
+    form.querySelectorAll('[data-em-rm-file]').forEach((rb) => {
+      rb.addEventListener('click', () => {
+        state.emailPendingFiles.splice(Number(rb.dataset.emRmFile), 1);
+        rb.closest('.crm2-em-pfile')?.remove();
+      });
+    });
+
+    form.querySelectorAll('[data-em-ai]').forEach((btn) => {
+      btn.addEventListener('click', async () => {
+        const mode = btn.dataset.emAi;
+        const ta = form.querySelector('textarea[name="text"]');
+        const raw = String(ta?.value || '').trim();
+        if (!raw) { showMsg('请先输入邮件正文草稿'); return; }
+        const old = btn.textContent;
+        btn.disabled = true;
+        btn.textContent = 'AI 处理中…';
+        try {
+          const endpoint = mode === 'translate' ? '/api/ai/translate' : '/api/ai/rewrite';
+          const payload = mode === 'translate'
+            ? { text: raw, to: 'English' }
+            : { text: raw, to: 'English', persona: 'Write a polite, natural, concise 1-on-1 customer support email body in English. Keep facts unchanged. Output only the email body text.' };
+          const res = await api(endpoint, { method: 'POST', body: payload });
+          const nextTxt = String(res?.text || '').trim();
+          if (nextTxt && ta) {
+            ta.value = nextTxt;
+            showMsg(mode === 'translate' ? '已译为英文，请核对后发送' : '已润色正文，请核对后发送');
+          }
+        } catch (err) {
+          showMsg(err?.message || 'AI 辅助暂不可用');
+        } finally {
+          btn.disabled = false;
+          btn.textContent = old;
+        }
+      });
+    });
+
+    form.addEventListener('submit', async (ev) => {
+      ev.preventDefault();
+      if (state.emailSending) return;
+      const cid = form.dataset.emCid;
+      const tid = form.dataset.emTid || '';
+      const fd = new FormData(form);
+      const toEmail = String(fd.get('toEmail') || '').trim();
+      const storeId = String(fd.get('storeId') || '').trim();
+      const senderPrefix = emailSanitizeLocal(fd.get('senderPrefix') || '');
+      const agentEnglishName = String(fd.get('agentEnglishName') || '').trim();
+      const subject = String(fd.get('subject') || '').trim();
+      const text = String(fd.get('text') || '').trim();
+      if (!toEmail || !subject || !text) { showMsg('请完整填写收件人、主题与正文'); return; }
+      if (!storeId) { showMsg('请选择发件店铺域名'); return; }
+      state.emailSending = true;
+      const subBtn = form.querySelector('button[type="submit"]');
+      if (subBtn) { subBtn.disabled = true; subBtn.textContent = '发送中…'; }
+      try {
+        const res = await api(`/api/crm/customers/${encodeURIComponent(cid)}/emails/send`, {
+          method: 'POST',
+          body: {
+            threadId: tid || undefined,
+            toEmail,
+            storeId,
+            senderPrefix: senderPrefix || undefined,
+            agentEnglishName: agentEnglishName || undefined,
+            subject,
+            text,
+            attachments: state.emailPendingFiles,
+          },
+        });
+        if (res?.ok) {
+          state.emailPendingFiles = [];
+          showMsg(`邮件已发出（${res.sender?.address || storeId}）`);
+          await onSent(res);
+        }
+      } catch (err) {
+        showMsg(err?.message || '邮件发送失败');
+      } finally {
+        state.emailSending = false;
+        if (subBtn) { subBtn.disabled = false; subBtn.textContent = tid ? '发送回复' : '发送邮件'; }
+      }
+    });
+  }
+
+  function renderProfileEmailPanel() {
+    const host = document.getElementById('crm2-profile-email-host');
+    if (!host) return;
+    const cid = host.dataset.crm2EmailCid;
+    if (state.profileEmailLoading) {
+      host.innerHTML = '<div class="crm2-em-loading">正在加载邮件往来…</div>';
+      return;
+    }
+    const d = state.profileEmailData;
+    if (!d || state.profileEmailCustomerId !== cid) {
+      host.innerHTML = '<div class="crm2-em-loading">等待加载…</div>';
+      return;
+    }
+    if (d.error) {
+      host.innerHTML = `<div class="crm2-card"><div class="crm2-em-err-bar">${esc(d.error)}</div><button type="button" class="crm2-btn crm2-btn-sm" data-em-prof-reload>重试</button></div>`;
+      host.querySelector('[data-em-prof-reload]')?.addEventListener('click', () => ensureProfileEmailLoaded(cid, { force: true }));
+      return;
+    }
+    const threads = d.threads || [];
+    const activeThread = state.profileEmailThreadId === '__new__'
+      ? null
+      : (threads.find((t) => t.id === state.profileEmailThreadId) || threads[0] || null);
+    const defaultTo = activeThread?.customerEmail || d.primaryEmail || d.emails?.[0] || '';
+    const activeSup = (d.suppressions || []).find((s) => s.email === String(defaultTo).toLowerCase()) || null;
+
+    const threadTabsHtml = threads.length
+      ? `<div class="crm2-em-thread-bar">
+          ${threads.map((t) => `<button type="button" class="crm2-em-tchip${activeThread?.id === t.id ? ' active' : ''}" data-em-pick-thread="${esc(t.id)}">
+            <span>${esc(t.subject || '(无主题)')}</span>
+            <small>${t.messageCount}</small>
+            ${t.awaitingReply ? '<i class="crm2-em-dot" title="待回复"></i>' : ''}
+          </button>`).join('')}
+          <button type="button" class="crm2-btn crm2-btn-xs${!activeThread ? ' crm2-btn-primary' : ''}" data-em-pick-thread="__new__">+ 新主题邮件</button>
+          <button type="button" class="crm2-btn crm2-btn-xs crm2-btn-ghost" data-em-prof-reload>刷新</button>
+        </div>`
+      : `<div class="crm2-em-thread-bar"><span class="crm2-muted">暂无历史邮件往来，可直接在下方发起第一封 1v1 邮件。</span><button type="button" class="crm2-btn crm2-btn-xs crm2-btn-ghost" data-em-prof-reload>刷新</button></div>`;
+
+    const msgsHtml = activeThread
+      ? `<div class="crm2-em-thread-head">
+          <div>
+            <h4>${esc(activeThread.subject)}</h4>
+            <div class="crm2-muted">${esc(activeThread.storeId)} (${esc(activeThread.storeDomain)}) · ${activeThread.messageCount} 封往来</div>
+          </div>
+          <div class="crm2-btn-row">
+            <button type="button" class="crm2-btn crm2-btn-xs" data-em-toggle-read="${esc(activeThread.id)}" data-em-unread="${activeThread.unreadCount > 0 ? '0' : '1'}">${activeThread.unreadCount > 0 ? '标为已读' : '标为未读'}</button>
+          </div>
+        </div>
+        <div class="crm2-em-msgs">${(activeThread.messages || []).map(emailMessageCardHTML).join('')}</div>`
+      : '';
+
+    host.innerHTML = `<div class="crm2-card crm2-em-card">
+      ${threadTabsHtml}
+      ${msgsHtml}
+      ${emailComposerHTML({
+        customerId: cid,
+        toEmails: d.emails || [],
+        defaultTo,
+        channels: d.availableChannels || [],
+        defaultStoreId: d.defaultStoreId || '',
+        globalPolicy: d.globalPolicy || null,
+        replyThread: activeThread,
+        suppressedInfo: activeSup,
+        scopeKey: 'profile',
+      })}
+    </div>`;
+
+    host.querySelector('[data-em-prof-reload]')?.addEventListener('click', () => ensureProfileEmailLoaded(cid, { force: true }));
+    host.querySelectorAll('[data-em-pick-thread]').forEach((b) => {
+      b.addEventListener('click', () => {
+        state.profileEmailThreadId = b.dataset.emPickThread;
+        state.emailPendingFiles = [];
+        renderProfileEmailPanel();
+      });
+    });
+    host.querySelector('[data-em-toggle-read]')?.addEventListener('click', async (ev) => {
+      const btn = ev.currentTarget;
+      try {
+        await api(`/api/crm/emails/threads/${encodeURIComponent(btn.dataset.emToggleRead)}/read`, {
+          method: 'POST',
+          body: { unread: btn.dataset.emUnread === '1' },
+        });
+        await ensureProfileEmailLoaded(cid, { force: true });
+        loadEmailThreads({ silent: true });
+      } catch (err) { showMsg(err?.message || '更新已读状态失败'); }
+    });
+    wireEmailAreaEvents(host, {
+      maxFiles: Number(d.globalPolicy?.maxAttachments || 3),
+      maxBytes: Number(d.globalPolicy?.maxAttachmentBytes || 5 * 1024 * 1024),
+      onReload: ({ localOnly = false } = {}) => {
+        if (localOnly) renderProfileEmailPanel();
+        else ensureProfileEmailLoaded(cid, { force: true });
+      },
+      onSent: async (res) => {
+        state.profileEmailThreadId = res?.thread?.id || state.profileEmailThreadId;
+        await Promise.all([
+          ensureProfileEmailLoaded(cid, { force: true }),
+          loadEmailThreads({ silent: true }),
+          loadTodos(),
+          loadCustomers(false),
+        ]);
+      },
+    });
+  }
+
+  function renderMainEmailInbox() {
+    const host = document.querySelector('[data-crm2-main-emails]');
+    if (!host) return;
+    if (!state.ready) {
+      host.innerHTML = '<div class="crm2-em-loading">正在连接统一客户中心…</div>';
+      return;
+    }
+    const counts = state.emailCounts || { all: 0, awaiting: 0, unread: 0, sent: 0, suppressed: 0 };
+    const filters = [
+      ['all', '全部', counts.all],
+      ['awaiting', '待回复', counts.awaiting],
+      ['unread', '未读', counts.unread],
+      ['sent', '已发出', counts.sent],
+      ['suppressed', '已退订', counts.suppressed],
+    ];
+    const chList = state.emailAvailableChannels || [];
+    const activeCount = chList.filter((c) => c.enabled).length;
+    const threads = state.emailThreads || [];
+    const detail = state.emailThreadDetail;
+    const curThread = detail?.thread && detail.thread.id === state.emailSelectedThreadId ? detail.thread : null;
+
+    const listHtml = state.emailThreadsLoading && !threads.length
+      ? '<div class="crm2-em-loading">正在加载邮件会话…</div>'
+      : threads.length
+        ? threads.map((t) => `<button type="button" class="crm2-em-row${t.id === state.emailSelectedThreadId ? ' active' : ''}${t.unreadCount > 0 ? ' is-unread' : ''}" data-em-open-thread="${esc(t.id)}">
+            <div class="crm2-em-row-top">
+              <strong class="crm2-em-row-name">${esc(t.customerName || t.customerEmail)}</strong>
+              <span class="crm2-muted">${esc(fmtRelShort(t.lastMessageAt))}</span>
+            </div>
+            <div class="crm2-em-row-subj">${esc(t.subject || '(无主题)')}</div>
+            <div class="crm2-em-row-snip">${esc(t.lastSnippet || t.customerEmail)}</div>
+            <div class="crm2-em-row-tags">
+              <span class="crm2-store-tag">${esc(t.storeId)}</span>
+              ${t.awaitingReply ? '<span class="crm2-pill is-email_reply">待回复</span>' : ''}
+              ${t.unreadCount > 0 ? `<span class="crm2-em-unread-pill">${t.unreadCount} 未读</span>` : ''}
+              ${t.suppressed ? '<span class="crm2-pill is-unsubscribed">已退订</span>' : ''}
+              <span class="crm2-muted" style="margin-left:auto">${t.messageCount} 封</span>
+            </div>
+          </button>`).join('')
+        : `<div class="crm2-em-empty-list">
+            <p>暂无符合条件的邮件会话</p>
+            <small class="crm2-muted">客户回复 <code>support@</code> 或客服英文名邮箱后将实时进入此处；也可点右上角「写新邮件」向 162+ 纯邮箱客户发起 1v1 跟进。</small>
+          </div>`;
+
+    const newEmailCustomers = (state.allCustomers || []).filter((c) => c.primaryEmail).slice(0, 120);
+    const newComposerHtml = state.emailNewComposerOpen
+      ? `<div class="crm2-em-new-pick">
+          <div class="crm2-em-thread-head">
+            <div><h4>写新邮件（选择客户）</h4><div class="crm2-muted">优先显示有邮箱的统一档案客户，发件将自动归档到客户时间线</div></div>
+            <button type="button" class="crm2-btn crm2-btn-xs" data-em-close-new>返回</button>
+          </div>
+          <label class="crm2-em-field" style="margin-bottom:10px">
+            <span>选择收件客户（共 ${newEmailCustomers.length} 位有邮箱）</span>
+            <select class="crm2-input" id="crm2-em-new-cust">
+              ${newEmailCustomers.map((c) => `<option value="${esc(c.id)}" data-email="${esc(c.primaryEmail)}" data-store="${esc(c.storeIds?.[0] || '')}">${esc(c.name || c.primaryEmail)} · ${esc(c.primaryEmail)}${c.isEmailOnly ? ' [纯邮箱]' : ''}</option>`).join('')}
+            </select>
+          </label>
+          ${newEmailCustomers.length
+            ? emailComposerHTML({
+                customerId: newEmailCustomers[0].id,
+                toEmails: [newEmailCustomers[0].primaryEmail],
+                defaultTo: newEmailCustomers[0].primaryEmail,
+                channels: chList,
+                defaultStoreId: newEmailCustomers[0].storeIds?.[0] || '',
+                globalPolicy: state.emailGlobalPolicy,
+                replyThread: null,
+                suppressedInfo: null,
+                scopeKey: 'inbox-new',
+              })
+            : '<div class="crm2-muted">当前暂无带邮箱地址的客户，请先在「客户列表」中补充客户邮箱。</div>'}
+        </div>`
+      : '';
+
+    const detailHtml = state.emailNewComposerOpen
+      ? newComposerHtml
+      : state.emailThreadLoading
+        ? '<div class="crm2-em-loading">正在加载邮件正文…</div>'
+        : curThread
+          ? `<div class="crm2-em-detail-pane">
+              <div class="crm2-em-thread-head">
+                <div>
+                  <h3>${esc(curThread.subject || '(无主题)')}</h3>
+                  <div class="crm2-muted">
+                    客户：<strong>${esc(curThread.customerName || curThread.customerEmail)}</strong>
+                    &lt;${esc(curThread.customerEmail)}&gt; · ${esc(curThread.storeId)} (${esc(curThread.storeDomain)})
+                  </div>
+                </div>
+                <div class="crm2-btn-row">
+                  <button type="button" class="crm2-btn crm2-btn-sm" data-em-inbox-read="${esc(curThread.id)}" data-em-unread="${curThread.unreadCount > 0 ? '0' : '1'}">${curThread.unreadCount > 0 ? '标为已读' : '标为未读'}</button>
+                  <button type="button" class="crm2-btn crm2-btn-sm crm2-btn-primary" data-em-open-profile="${esc(curThread.customerId)}">打开客户档案</button>
+                </div>
+              </div>
+              <div class="crm2-em-msgs">${(detail.messages || []).map(emailMessageCardHTML).join('')}</div>
+              ${emailComposerHTML({
+                customerId: curThread.customerId,
+                toEmails: [curThread.customerEmail],
+                defaultTo: curThread.customerEmail,
+                channels: detail.availableChannels || chList,
+                defaultStoreId: detail.defaultStoreId || curThread.storeId,
+                globalPolicy: detail.globalPolicy || state.emailGlobalPolicy,
+                replyThread: curThread,
+                suppressedInfo: curThread.suppression || null,
+                scopeKey: 'inbox-reply',
+              })}
+            </div>`
+          : `<div class="crm2-em-placeholder">
+              <div class="crm2-em-ph-icon">✉️</div>
+              <h4>嵌入式 1v1 邮件收件箱</h4>
+              <p class="crm2-muted">在左侧选择一封客户邮件查看往来与一键翻译回复，或点击「写新邮件」主动联系纯邮箱客户。</p>
+              <button type="button" class="crm2-btn crm2-btn-indigo" data-em-start-new>写新邮件</button>
+            </div>`;
+
+    host.innerHTML = `
+      <header class="crm2-em-topbar">
+        <div>
+          <h2 style="margin:0;font-size:18px">邮件收件箱 <small class="crm2-muted" style="font-weight:400;font-size:12px">内嵌 1v1 客户邮件 · Cloudflare 直发与 Worker 实时收信</small></h2>
+        </div>
+        <div class="crm2-btn-row">
+          <span class="crm2-em-chan-pill ${activeCount ? 'is-ok' : ''}">已启域名 ${activeCount}/${chList.length || 7}</span>
+          <button type="button" class="crm2-btn crm2-btn-sm" data-em-refresh>刷新</button>
+          <button type="button" class="crm2-btn crm2-btn-sm crm2-btn-indigo" data-em-start-new>+ 写新邮件</button>
+        </div>
+      </header>
+      <div class="crm2-em-filters">
+        <div class="crm2-chips">
+          ${filters.map(([id, lbl, cnt]) => `<button type="button" class="crm2-chip${state.emailFilter === id ? ' active' : ''}" data-em-filter="${id}">${lbl}<b>${cnt}</b></button>`).join('')}
+        </div>
+        <div class="crm2-em-search-row">
+          <select class="crm2-input crm2-em-store-sel" data-em-store-sel aria-label="按店铺筛选">
+            <option value="all">全部店铺</option>
+            ${chList.map((c) => `<option value="${esc(c.storeId)}"${state.emailStoreFilter === c.storeId ? ' selected' : ''}>${esc(c.storeId)} · ${esc(c.emailDomain)}</option>`).join('')}
+          </select>
+          <input type="search" class="crm2-input crm2-em-search" data-em-search value="${esc(state.emailQuery)}" placeholder="搜索客户、邮箱或主题…">
+        </div>
+      </div>
+      <div class="crm2-em-shell">
+        <aside class="crm2-em-list">${listHtml}</aside>
+        <section class="crm2-em-main">${detailHtml}</section>
+      </div>
+    `;
+
+    host.querySelector('[data-em-refresh]')?.addEventListener('click', () => {
+      loadEmailThreads();
+      if (state.emailSelectedThreadId) loadEmailThreadDetail(state.emailSelectedThreadId, { markRead: false, silent: true });
+    });
+    host.querySelectorAll('[data-em-start-new]').forEach((b) => {
+      b.addEventListener('click', () => {
+        state.emailNewComposerOpen = true;
+        state.emailPendingFiles = [];
+        renderMainEmailInbox();
+      });
+    });
+    host.querySelector('[data-em-close-new]')?.addEventListener('click', () => {
+      state.emailNewComposerOpen = false;
+      state.emailPendingFiles = [];
+      renderMainEmailInbox();
+    });
+    const newCustSel = host.querySelector('#crm2-em-new-cust');
+    newCustSel?.addEventListener('change', () => {
+      const opt = newCustSel.selectedOptions[0];
+      const f = host.querySelector('form[data-em-composer="inbox-new"]');
+      if (opt && f) {
+        f.dataset.emCid = opt.value;
+        const toIn = f.querySelector('[name="toEmail"]');
+        if (toIn) toIn.value = opt.dataset.email || '';
+        const stSel = f.querySelector('select[name="storeId"]');
+        if (stSel && opt.dataset.store) {
+          stSel.value = opt.dataset.store;
+          stSel.dispatchEvent(new Event('change'));
+        }
+      }
+    });
+    host.querySelectorAll('[data-em-filter]').forEach((b) => {
+      b.addEventListener('click', () => {
+        state.emailFilter = b.dataset.emFilter;
+        loadEmailThreads();
+      });
+    });
+    host.querySelector('[data-em-store-sel]')?.addEventListener('change', (e) => {
+      state.emailStoreFilter = e.target.value;
+      loadEmailThreads();
+    });
+    let qTimer = 0;
+    host.querySelector('[data-em-search]')?.addEventListener('input', (e) => {
+      state.emailQuery = e.target.value;
+      clearTimeout(qTimer);
+      qTimer = setTimeout(() => loadEmailThreads({ silent: true }), 260);
+    });
+    host.querySelectorAll('[data-em-open-thread]').forEach((b) => {
+      b.addEventListener('click', () => {
+        state.emailNewComposerOpen = false;
+        state.emailPendingFiles = [];
+        const tid = b.dataset.emOpenThread;
+        window.WA_ROUTER?.push(window.WA_ROUTER.build('agent.email', { threadId: tid }), { silent: true });
+        loadEmailThreadDetail(tid, { markRead: true });
+      });
+    });
+    host.querySelector('[data-em-open-profile]')?.addEventListener('click', (e) => {
+      openProfile(e.currentTarget.dataset.emOpenProfile, { tab: 'email' });
+    });
+    host.querySelector('[data-em-inbox-read]')?.addEventListener('click', async (e) => {
+      const btn = e.currentTarget;
+      try {
+        await api(`/api/crm/emails/threads/${encodeURIComponent(btn.dataset.emInboxRead)}/read`, {
+          method: 'POST',
+          body: { unread: btn.dataset.emUnread === '1' },
+        });
+        await Promise.all([
+          loadEmailThreads({ silent: true }),
+          loadEmailThreadDetail(btn.dataset.emInboxRead, { markRead: false, silent: true }),
+        ]);
+      } catch (err) { showMsg(err?.message || '更新失败'); }
+    });
+    wireEmailAreaEvents(host.querySelector('.crm2-em-main'), {
+      maxFiles: Number(state.emailGlobalPolicy?.maxAttachments || 3),
+      maxBytes: Number(state.emailGlobalPolicy?.maxAttachmentBytes || 5 * 1024 * 1024),
+      onReload: ({ localOnly = false } = {}) => {
+        if (localOnly) renderMainEmailInbox();
+        else if (state.emailSelectedThreadId) {
+          loadEmailThreadDetail(state.emailSelectedThreadId, { markRead: false, silent: true });
+          loadEmailThreads({ silent: true });
+        }
+      },
+      onSent: async (res) => {
+        state.emailNewComposerOpen = false;
+        const nextTid = res?.thread?.id || state.emailSelectedThreadId;
+        await Promise.all([
+          loadEmailThreads({ silent: true }),
+          nextTid ? loadEmailThreadDetail(nextTid, { markRead: false, silent: true }) : Promise.resolve(),
+          loadTodos(),
+          loadCustomers(false),
+        ]);
+      },
+    });
+  }
+
+  function mountMainEmails() {
+    const host = document.querySelector('[data-crm2-main-emails]');
+    if (!host || host.dataset.crm2EmMounted === '1') return;
+    host.dataset.crm2EmMounted = '1';
+    const curRoute = window.WA_ROUTER?.current?.();
+    if (curRoute?.name === 'agent.email' && curRoute.params?.threadId) {
+      state.emailSelectedThreadId = curRoute.params.threadId;
+      loadEmailThreadDetail(state.emailSelectedThreadId, { markRead: true });
+    }
+    loadEmailThreads();
+  }
+
   // ---- Realtime WebSocket ----
   function connectWs() {
     if (!state.ready || state.ws) return;
@@ -4491,14 +5389,14 @@
       let msg = null;
       try { msg = JSON.parse(ev.data); } catch { return; }
       if (!msg || msg.type === 'ws:ready') return;
-      if (msg.type === 'notification:created' || msg.type === 'notification:resolved') {
+      if (msg.type === 'notification:created' || msg.type === 'notification:new' || msg.type === 'notification:resolved') {
         loadNotifications('pending');
         if (state.notifTab === 'all' && state.notifOpen) loadNotifications('all');
-        if (msg.type === 'notification:created' && msg.notification) {
+        if ((msg.type === 'notification:created' || msg.type === 'notification:new') && msg.notification) {
           try {
             window.WA_NOTIFY?.notify?.({
-              title: msg.notification.title || '客户等级升级建议',
-              body: msg.notification.detail || '请点击右上角铃铛审批',
+              title: msg.notification.title || '客户新通知',
+              body: msg.notification.detail || '请点击右上角铃铛查看',
               tag: `crm-ntf-${msg.notification.id}`,
             });
           } catch {}
@@ -4508,6 +5406,20 @@
           if (isSupervisorOrAdmin() && document.querySelector('[data-crm2-master-dashboard]')) {
             loadMasterAnalytics(state.analyticsRange, false);
           }
+        }
+        return;
+      }
+      if (msg.type === 'email:inbound' || msg.type === 'email:outbound' || msg.type === 'email:read' || msg.type === 'email:suppression') {
+        loadEmailThreads({ silent: true });
+        if (msg.threadId && state.emailSelectedThreadId === msg.threadId && document.querySelector('[data-crm2-main-emails]')) {
+          loadEmailThreadDetail(msg.threadId, { markRead: false, silent: true });
+        }
+        if (state.drawerOpen && state.selectedId && msg.customerId === state.selectedId && (state.profileTab === 'email' || state.profileTab === 'all')) {
+          ensureProfileEmailLoaded(state.selectedId, { force: true });
+        }
+        if (msg.type === 'email:inbound' || msg.type === 'email:outbound') {
+          loadTodos();
+          loadCustomers(state.drawerOpen);
         }
         return;
       }
@@ -4543,8 +5455,10 @@
     mountTimer = setTimeout(() => {
       ensureTopbarTodoPill();
       updateBellBadges();
+      syncEmailSidebarBadges();
       mountMainCustomerList();
       mountMainFollowups();
+      mountMainEmails();
       mountMasterDirectory();
       mountMasterRadarOwners();
       mountMasterDashboard();
@@ -4584,7 +5498,7 @@
       state.omsConfigured = Boolean(cfg.omsConfigured);
       ensureTopbarTodoPill();
       observeMainViews();
-      await Promise.all([loadTodos(), loadNotifications('pending'), loadCustomers(false)]);
+      await Promise.all([loadTodos(), loadNotifications('pending'), loadCustomers(false), loadEmailThreads({ silent: true })]);
       scheduleMainMounts();
       connectWs();
       setInterval(scheduleMainMounts, 2500);
@@ -4626,6 +5540,7 @@
     refreshEmbedded: () => refreshAll(false),
     refreshAnalytics: () => loadMasterAnalytics(state.analyticsRange, false),
     mountMasterRadar: mountMasterRadarOwners,
+    mountEmails: mountMainEmails,
     toggleBellPopover,
     getGradeByIdentity,
     lookupByIdentity,

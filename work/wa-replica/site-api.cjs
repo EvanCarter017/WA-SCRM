@@ -46,6 +46,7 @@ const { syncSiteCustomers, loadCrmGradeOverlay, applyCrmGradeOverlay } = require
 const { normalizePhone, loadExcludedPhoneSet, isExcludedPhone } = require('./crm-hub-shared.cjs');
 const { createSsoOidc } = require('./sso-oidc.cjs');
 const openwaProxy = require('./openwa-proxy.cjs');
+const crmEmail = require('./crm-email.cjs');
 
 const COOKIE = 'scrm_sid';
 const TECH_COOKIE = 'scrm_tech_sid';
@@ -71,6 +72,10 @@ const TECH_SCOPED_ROUTES = new Set([
   'PUT /api/site/tech/proxies',
   'POST /api/site/tech/proxies/test',
   'POST /api/site/tech/proxies/apply',
+  'GET /api/site/tech/email',
+  'PUT /api/site/tech/email',
+  'POST /api/site/tech/email/secret',
+  'POST /api/site/tech/email/test',
 ]);
 const MAX_BODY = 8 * 1024 * 1024;
 // The fields that can be taken out for good, leaving no trace (see purge in site-data.cjs).
@@ -96,7 +101,7 @@ const STATUS = {
   'invalid-username': 400, 'invalid-name': 400, 'invalid-role': 400, 'own-account': 400, 'unknown-user': 404, 'username-taken': 409,
   'workspace-exists': 409, 'workspace-full': 409, 'workspace-low-memory': 409, 'workspace-busy': 409, 'workspace-unknown-site': 409, 'workspace-unavailable': 503,
   'not-found': 404, 'group-not-empty': 409, 'duplicate-name': 409, 'limit-reached': 409, 'invalid-file': 400,
-  'sso-disabled': 403, 'sso-unavailable': 502, 'invalid-proxy': 400,
+  'sso-disabled': 403, 'sso-unavailable': 502, 'invalid-proxy': 400, 'invalid-email-config': 400,
 };
 const problem = (code, extra = {}) => Object.assign(new Error(code), { code, ...extra });
 // What a page may report about its saving (plan 067), and the words of an error as the log keeps them: up to the
@@ -2244,6 +2249,120 @@ function create({ dir, siteId = 'default', now, workspaces = null }) {
         return { body: { ok: Boolean(openwaSync?.ok), siteId: sid, action, openwaSync } };
       }
       throw problem('invalid-request');
+    },
+    'GET /api/site/tech/email': async req => {
+      techOperator(req);
+      const u = new URL(req.url, 'http://localhost');
+      const checkDns = u.searchParams.get('checkDns') === '1';
+      const includeWorker = u.searchParams.get('worker') === '1';
+      const summary = crmEmail.listPublicChannels(dir);
+      let dnsByDomain = {};
+      if (checkDns) {
+        const uniqDomains = Array.from(new Set(summary.channels.map(c => c.emailDomain).filter(Boolean)));
+        const entries = await Promise.all(uniqDomains.map(async d => [d, await crmEmail.checkDomainDns(d)]));
+        dnsByDomain = Object.fromEntries(entries);
+      }
+      return {
+        body: {
+          ok: true,
+          ...summary,
+          dns: dnsByDomain,
+          ...(includeWorker ? { workerScript: crmEmail.readWorkerScript() } : {}),
+        },
+      };
+    },
+    'PUT /api/site/tech/email': async req => {
+      const actor = techOperator(req);
+      const payload = await readJson(req);
+      try {
+        if (payload?.global && typeof payload.global === 'object') {
+          crmEmail.updateGlobalConfig(dir, payload.global, { by: actor.username });
+        }
+        const targetStore = typeof payload?.storeId === 'string' ? payload.storeId.trim().toLowerCase() : '';
+        const doRemove = payload?.remove === true || payload?.clear === true;
+        const isEnabled = Boolean(payload?.enabled);
+        if (targetStore) {
+          crmEmail.updateChannelConfig(dir, targetStore, payload, { by: actor.username });
+          console.log(`site tech email channel updated by=${actor.username} store=${targetStore} remove=${doRemove ? 1 : 0} enabled=${isEnabled ? 1 : 0}`);
+        } else {
+          console.log(`site tech email global updated by=${actor.username}`);
+        }
+        return { body: { ok: true, ...crmEmail.listPublicChannels(dir) } };
+      } catch (err) {
+        throw problem(err?.code === 'invalid-email-config' ? 'invalid-email-config' : 'invalid-request', {
+          message: crmEmail.sanitizeErrorText(err?.message || '邮件通道配置无效'),
+        });
+      }
+    },
+    'POST /api/site/tech/email/secret': async req => {
+      const actor = techOperator(req);
+      const rotated = crmEmail.rotateInboundSecret(dir, { by: actor.username });
+      console.log(`site tech email inbound-key rotated by=${actor.username} tail=${rotated.tail}`);
+      return {
+        body: {
+          ok: true,
+          secret: rotated.secret,
+          tail: rotated.tail,
+          rotatedAt: rotated.rotatedAt,
+          inbound: crmEmail.listPublicChannels(dir).inbound,
+        },
+      };
+    },
+    'POST /api/site/tech/email/test': async req => {
+      const actor = techOperator(req);
+      const payload = await readJson(req);
+      const targetStore = String(payload?.storeId || '').trim().toLowerCase();
+      if (!targetStore) throw problem('invalid-email-config', { message: '请指定要测试的店铺 ID' });
+      const cfg = crmEmail.readConfig(dir);
+      const saved = cfg.channels[targetStore] || {};
+      const aid = String(payload?.accountId || saved.accountId || '').trim();
+      const apiKey = String(payload?.apiToken || saved.apiToken || '').trim();
+      if (!aid || !apiKey) {
+        throw problem('invalid-email-config', { message: '请先填写或保存 Cloudflare Account ID 与 API Token' });
+      }
+      const verify = await crmEmail.verifyCloudflareToken({ accountId: aid, apiToken: apiKey });
+      let dnsInfo = null;
+      const emailDomain = crmEmail.rootEmailDomain(payload?.emailDomain || saved.emailDomain || crmEmail.listPublicChannels(dir).channels.find(c => c.storeId === targetStore)?.emailDomain || '');
+      if (emailDomain) {
+        dnsInfo = await crmEmail.checkDomainDns(emailDomain).catch(() => null);
+      }
+      const testTo = String(payload?.testTo || '').trim().toLowerCase();
+      let sendResult = null;
+      if (testTo) {
+        const testPrefix = crmEmail.sanitizeLocalPart(payload?.fromPrefix || saved.fromPrefix || cfg.global.defaultPrefix || 'support') || 'support';
+        const testFromName = crmEmail.stripHeaderCtl(payload?.fromName || saved.fromName || crmEmail.defaultBrandForStore(targetStore, emailDomain), 80);
+        const fromAddr = `${testPrefix}@${emailDomain}`;
+        sendResult = await crmEmail.sendViaCloudflare({
+          accountId: aid,
+          apiToken: apiKey,
+          fromEmail: fromAddr,
+          fromName: testFromName,
+          to: [testTo],
+          replyTo: fromAddr,
+          subject: `[WA-SCRM] Test email from ${fromAddr}`,
+          text: `Cloudflare Email Sending test succeeded for store ${targetStore} (${fromAddr}) at ${new Date().toISOString()}.`,
+          html: crmEmail.buildOutboundHtml({
+            text: `Cloudflare Email Sending test succeeded for store ${targetStore} (${fromAddr}) at ${new Date().toISOString()}.`,
+            brandName: testFromName,
+          }),
+        });
+      }
+      const overallOk = Boolean(verify.ok && (!sendResult || sendResult.ok));
+      const errNote = sendResult && !sendResult.ok ? sendResult.error : (verify.ok ? null : verify.error);
+      if (saved.accountId || saved.apiToken) {
+        crmEmail.recordChannelTestResult(dir, targetStore, { ok: overallOk, error: errNote });
+      }
+      console.log(`site tech email test by=${actor.username} store=${targetStore} ok=${overallOk ? 1 : 0} sent=${sendResult ? (sendResult.ok ? 1 : 0) : -1}`);
+      return {
+        body: {
+          ok: overallOk,
+          storeId: targetStore,
+          verify,
+          send: sendResult,
+          dns: dnsInfo,
+          error: errNote,
+        },
+      };
     },
     'PUT /api/site/shared': async req => {
       const actor = manager(req), body = await readJson(req);

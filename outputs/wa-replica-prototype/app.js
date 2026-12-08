@@ -5,7 +5,7 @@ window.WA_START = () => {
   const UI_KEY=KEY+':'+window.WA_SITE.user.username;
   let saved=null;try{saved=JSON.parse(localStorage.getItem(UI_KEY)||'null')}catch(e){}
   let data=window.WA_SITE.data;
-  const views={dashboard:'首页',inbox:'会话管理',numbers:'号码管理',customers:'客户列表',followups:'跟进闭环','chat-records':'聊天记录',tags:'标签管理','tag-stats':'标签统计',materials:'素材管理',team:'组织架构',members:'账号管理',ai:'AI 能力',prices:'价格表'};
+  const views={dashboard:'首页',inbox:'会话管理',emails:'邮件收件箱',numbers:'号码管理',customers:'客户列表',followups:'跟进闭环','chat-records':'聊天记录',tags:'标签管理','tag-stats':'标签统计',materials:'素材管理',team:'组织架构',members:'账号管理',ai:'AI 能力',prices:'价格表'};
   const defaultTab=new URLSearchParams(location.search).get('tab'),defaultView=defaultTab==='numbers'?'numbers':defaultTab==='chat'?'inbox':'dashboard';
   const initialRouteView=()=>{const r=window.WA_ROUTER?.current();if(r&&r.scope==='agent'&&r.view&&Object.hasOwn(views,r.view))return r.view;const h=location.hash.slice(1);return Object.hasOwn(views,h)?h:defaultView;};
   const subsiteMember=data.members.find(m=>m.id===window.WA_SITE.user.username);
@@ -554,7 +554,7 @@ function lcParseDeepLinkPhone(rawPhone, { countryHint = '', hadRawPlus = false }
     if(!renderSignInState())return;
     const active=document.activeElement,action=active?.dataset?.action,actionId=active?.dataset?.id,activeId=active?.id,stage=active?.dataset?.stage,nav=active?.dataset?.nav;
     const old=$('#messages'),position=old?{customer:old.dataset.customer,top:old.scrollTop,bottom:old.scrollHeight-old.clientHeight-old.scrollTop}:null;
-    renderNav();const pages={dashboard:renderDashboard,numbers:renderOpenwaNumbers,inbox:renderInbox,accounts:renderAccounts,customers:renderCustomers,tags:renderTags,followups:renderFollowups,team:renderTeam,members:renderMembers,'chat-records':renderChatRecords,'tag-stats':renderTagStats,materials:renderMaterials,ai:renderAiPage,prices:renderPriceList};
+    renderNav();const pages={dashboard:renderDashboard,numbers:renderOpenwaNumbers,inbox:renderInbox,accounts:renderAccounts,customers:renderCustomers,tags:renderTags,followups:renderFollowups,team:renderTeam,members:renderMembers,'chat-records':renderChatRecords,'tag-stats':renderTagStats,materials:renderMaterials,ai:renderAiPage,prices:renderPriceList,emails:renderEmailInboxHost};
     $('#view').innerHTML=pages[ui.view]();paintIcons();
     if(ui.view==='inbox')requestAnimationFrame(()=>{const el=$('#messages');if(el)el.scrollTop=position&&position.customer===el.dataset.customer&&position.bottom>40?position.top:el.scrollHeight});
     let target=activeId?document.getElementById(activeId):null;
@@ -9702,6 +9702,7 @@ function lcParseDeepLinkPhone(rawPhone, { countryHint = '', hadRawPlus = false }
   viewIcon = id => ({
     dashboard: 'LayoutDashboard',
     inbox: 'MessageCircle',
+    emails: 'Mail',
     numbers: 'Smartphone',
     customers: 'ContactRound',
     followups: 'ClipboardList',
@@ -9721,9 +9722,12 @@ function lcParseDeepLinkPhone(rawPhone, { countryHint = '', hadRawPlus = false }
     const recontact = myCustomers().filter(lcIsRecontact).length;
     const followCount = late + dueToday + recontact;
     const renderItem = (id, label) => {
+      const emailAwait = id === 'emails' && !mobile ? Number(window.WA_CRM_V2?.state?.emailCounts?.awaiting || 0) : 0;
       const badge = id === 'followups' && followCount && !mobile
         ? `<span class="nav-count" title="今日到期 ${dueToday} · 已逾期 ${late} · 复联待处理 ${recontact}">${followCount}</span>`
-        : '';
+        : id === 'emails' && !mobile
+          ? `<span class="nav-count is-email" data-crm2-email-badge${emailAwait ? '' : ' hidden'} title="待回复客户邮件">${emailAwait || ''}</span>`
+          : '';
       return `<a class="nav-item ${ui.view === id ? 'active' : ''}" href="/${id}" data-nav="${id}" aria-label="${esc(label)}" title="${esc(label)}" ${ui.view === id ? 'aria-current="page"' : ''}>${icon(viewIcon(id))}<span class="nav-label">${esc(label)}</span>${badge}</a>`;
     };
     const navGroup = (title, glyph, action, opened, ids) =>
@@ -9731,6 +9735,7 @@ function lcParseDeepLinkPhone(rawPhone, { countryHint = '', hadRawPlus = false }
     return (
       renderItem('dashboard', views.dashboard) +
       renderItem('inbox', views.inbox) +
+      renderItem('emails', views.emails) +
       renderItem('numbers', views.numbers) +
       '<div class="nav-caption">客户与跟进</div>' +
       navGroup('客户与跟进闭环', 'ContactRound', 'fidNavCustomers', ui.customerNavOpen, lcCustomerMenu) +
@@ -9741,6 +9746,11 @@ function lcParseDeepLinkPhone(rawPhone, { countryHint = '', hadRawPlus = false }
       renderItem('materials', views.materials)
     );
   };
+
+  function renderEmailInboxHost() {
+    setTimeout(() => { try { window.WA_CRM_V2?.mountEmails?.(); } catch {} }, 0);
+    return '<section class="fid-page"><div class="crm2-em-page-wrap" data-crm2-main-emails><div class="crm2-em-loading">正在加载邮件收件箱…</div></div></section>';
+  }
 
   // ============================================================================
   // Customer 360° dossier drawer
@@ -15161,6 +15171,24 @@ function lcParseDeepLinkPhone(rawPhone, { countryHint = '', hadRawPlus = false }
 
   aiBackfillSkippedOutboundTranslations();
   aiDetectRelay();
+  window.WA_AI_REP_INFO = () => {
+    const s = aiSettings();
+    const list = [];
+    const seen = new Set();
+    const push = (val) => {
+      const clean = aiCleanRepName(val);
+      if (!clean) return;
+      const k = clean.toLowerCase();
+      if (seen.has(k)) return;
+      seen.add(k);
+      list.push(clean);
+    };
+    push(s.repName);
+    if (s.repNames && typeof s.repNames === 'object') {
+      for (const v of Object.values(s.repNames)) push(v);
+    }
+    return { defaultName: list[0] || '', names: list };
+  };
 
   // ============================================================================
   // The price list (plan 037). A person uploads an Excel or CSV file on the page "价格表"; the file is read in the

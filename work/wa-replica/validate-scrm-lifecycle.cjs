@@ -391,7 +391,7 @@ assert(bootSource.includes("const TECH_ENDPOINT = location.pathname === '/tech'"
 assert(siteSources['site-api.cjs'].includes("const TECH_COOKIE = 'scrm_tech_sid';") && siteSources['site-api.cjs'].includes('const TECH_SCOPED_ROUTES = new Set(['), 'site-api.cjs must isolate /tech/api/* with dedicated scrm_tech_sid cookie and route allowlist');
 assert(read(path.join(__dirname, 'serve.cjs')).includes("pathname === '/tech'") && read(path.join(__dirname, 'serve.cjs')).includes("pathname.startsWith('/tech/api/')"), 'serve.cjs must serve /tech and route /tech/api/*');
 assert(bootSource.includes("if (user.role !== 'agent') {") && bootSource.includes('return window.WA_MASTER(user);') && !bootSource.includes('主管与管理员入口尚未开放'), 'fidelity-boot.js must hand a supervisor over to the supervisor page');
-assert.deepEqual([...new Set(techSource.match(/'\/api\/[^']*'/g))].sort(), ["'/api/auth/logout'", "'/api/auth/openwa-monitor'", "'/api/site/tech/ai-config'", "'/api/site/tech/overview'", "'/api/site/tech/provider'", "'/api/site/tech/provider/test'", "'/api/site/tech/proxies'", "'/api/site/tech/proxies/apply'", "'/api/site/tech/proxies/test'", "'/api/site/tech/sso'", "'/api/site/tech/sso/test'", "'/api/site/tech/store-jumps'"], 'Tech Ops Console must never touch business customer/chat/media routes');
+assert.deepEqual([...new Set(techSource.match(/'\/api\/[^']*'/g))].sort(), ["'/api/auth/logout'", "'/api/auth/openwa-monitor'", "'/api/site/tech/ai-config'", "'/api/site/tech/email'", "'/api/site/tech/email/secret'", "'/api/site/tech/email/test'", "'/api/site/tech/overview'", "'/api/site/tech/provider'", "'/api/site/tech/provider/test'", "'/api/site/tech/proxies'", "'/api/site/tech/proxies/apply'", "'/api/site/tech/proxies/test'", "'/api/site/tech/sso'", "'/api/site/tech/sso/test'", "'/api/site/tech/store-jumps'"], 'Tech Ops Console must never touch business customer/chat/media routes');
 assert(read(path.join(__dirname, 'openwa-proxy.cjs')).includes('isBlockedInternalHost') && techSource.includes('data-tech-proxy-list') && siteSources['site-api.cjs'].includes("'GET /api/site/tech/proxies'") && read(path.join(__dirname, 'openwa-link.cjs')).includes('bindNewSessionIfEnabled'), 'EGRESS PROXY GATE: openwa-proxy.cjs, /tech/proxies UI, site-api.cjs routes and openwa-link.cjs auto-bind must stay wired with SSRF guard');
 assert(read(path.join(__dirname, 'sso-oidc.cjs')).includes('const enabledUsers = normalizeUserList(stored.enabledUsers);') && !siteSources['site-api.cjs'].includes("'/api/auth/sso/start',\n") && !read(path.join(__dirname, 'sso-oidc.cjs')).includes('attestationObject'), 'SSO client must stay decoupled OIDC-only (zero WebAuthn code) and per-account default-OFF, never mounted in /tech');
 assert(!moduleSource.includes("renderItem('ai', views.ai)"), 'agent sidebar must not expose the AI capability config page');
@@ -546,7 +546,7 @@ assert(!/\bsend\s*\(/.test(pricePage), 'the price list must not send a message')
 for (const required of ['function priceQuoteButton() {', 'function renderPriceList() {', 'window.WA_PRICE_FILE.read(new Uint8Array(await file.arrayBuffer()))', "fidButton('确认使用', 'priceUse', '', 'blue')", 'priceInsert: () => {', "box.dispatchEvent(new Event('input', { bubbles: true }));"]) {
   assert(pricePage.includes(required), `fidelity-pricelist.js is missing ${required}`);
 }
-for (const required of ["+aiGuardHTML(c)+'<span class=\"composer-tools-sep\" aria-hidden=\"true\"></span>'+priceQuoteButton()+aiRewriteButton()", "ai:'AI 能力',prices:'价格表'}", 'ai:renderAiPage,prices:renderPriceList}', "renderItem('prices', views.prices)"]) {
+for (const required of ["+aiGuardHTML(c)+'<span class=\"composer-tools-sep\" aria-hidden=\"true\"></span>'+priceQuoteButton()+aiRewriteButton()", "ai:'AI 能力',prices:'价格表'}", 'ai:renderAiPage,prices:renderPriceList,emails:renderEmailInboxHost}', "renderItem('prices', views.prices)"]) {
   assert(appJs.includes(required), `app.js is missing ${required}`);
 }
 // In the rows of the list of conversations the dot of the number is drawn only when the number is not connected.
@@ -700,7 +700,7 @@ assert(!appJs.includes('setTimeout(() => openwaPoll(pair), 2000)'), 'the QR dial
 // and as an address —; the chat page has no switch and no row of page tabs; the number and the source sit in the
 // line under the customer's name; the time of a message is inside its bubble; the message box is a toolbar above
 // one bar.
-assert(appJs.includes("inbox:'会话管理',numbers:'号码管理',") && !appJs.includes("accounts:'账号列表'"), '号码管理 must take the place of 账号列表 among the pages');
+assert(appJs.includes("inbox:'会话管理',emails:'邮件收件箱',numbers:'号码管理',") && !appJs.includes("accounts:'账号列表'"), '号码管理 must take the place of 账号列表 among the pages');
 assert(appJs.includes('numbers:renderOpenwaNumbers,') && appJs.includes("renderItem('numbers', views.numbers)") && appJs.includes("'dashboard','inbox','numbers'"), '号码管理 must be a page of its own, in the menu and among the tabs');
 assert(!appJs.includes('fid-wa-tabs') && !appJs.includes("if (fid.waTab === 'numbers') return renderOpenwaNumbers();"), 'the chat page must have no switch between numbers and chat');
 assert(appJs.includes("fidWaTab:id=>navigate(id==='numbers'?'numbers':'inbox'),"), 'a button that asks for 号码管理 must open its page');
@@ -766,7 +766,13 @@ for (const required of ['location = /api/crm/ws {', 'proxy_set_header Upgrade $h
 }
 assert(crmApiSource.includes("if (user.role === 'tech') throw Object.assign(new Error('forbidden'), { status: 403 });"), 'crm-hub-api.cjs must reject tech role with 403');
 assert(crmWsSource.includes("if (user.role === 'tech') {") && crmWsSource.includes("HTTP/1.1 403 Forbidden"), 'crm-hub-ws.cjs must reject tech role WebSocket upgrades with 403');
-assert(crmV2Source.includes("location.pathname === '/tech'") && crmV2Source.includes("location.pathname.startsWith('/tech/')") && !crmV2Source.includes('<iframe'), 'fidelity-crm-v2.js must stay disabled on /tech and never use an iframe');
+const iframeTags = crmV2Source.match(/<iframe\b[^>]*>/gi) || [];
+assert(
+  crmV2Source.includes("location.pathname === '/tech'") &&
+  crmV2Source.includes("location.pathname.startsWith('/tech/')") &&
+  iframeTags.every(tag => tag.includes('sandbox=""') && tag.includes('srcdoc=') && !/\bsrc=/.test(tag)),
+  'fidelity-crm-v2.js must stay disabled on /tech and only allow strictly sandboxed srcdoc email preview iframes'
+);
 assert(crmSharedSource.includes("digits.length === 10 && /^[2-9]/.test(digits)") && crmServiceSource.includes("(order.orderRelationType || 'normal') !== 'reship'") && crmServiceSource.includes('crm_identity_links') && read(path.join(__dirname, 'crm-hub-migrate.cjs')).includes('legacy_manual_orders'), 'CRM V2 backend must include PR/US +1 phone normalization, zero-reship guard, soft-link table, and V1 legacy order archival');
 
 // Hard Gate (AGENTS.md Sec 2 & 3.3): Zero orphan /api/crm/* business APIs, mandatory main-entry wiring, and 12 atomic customer fields.
@@ -854,6 +860,26 @@ for (const [fname, src] of [
 ]) {
   assert(!/>(?:客户 )?360° 档案</.test(src), `UNIFIED PROFILE GATE: ${fname} still exposes legacy "360° 档案" button label`);
 }
+// 10) Phase 3 (SCRM-007) embedded 1-on-1 email workbench gate (multi-CF channels, English-name prefix, worker, tech 403)
+const crmEmailSource = read(path.join(__dirname, 'crm-email.cjs'));
+const crmEmailSvcSource = read(path.join(__dirname, 'crm-email-service.cjs'));
+assert(
+  crmEmailSource.includes('/email/sending/send') &&
+  crmEmailSource.includes('resolveSenderIdentity') &&
+  crmEmailSource.includes('verifyInboundHmac') &&
+  crmEmailSource.includes('verifyUnsubToken') &&
+  crmEmailSvcSource.includes('EMAIL_UNSUBSCRIBED') &&
+  crmApiSource.includes("pathname === '/api/email/inbound'") &&
+  crmApiSource.includes("pathname === '/api/email/unsubscribe'") &&
+  siteSources['site-api.cjs'].includes("'GET /api/site/tech/email'") &&
+  techSource.includes('tech-email-store-form') &&
+  crmV2Source.includes('data-crm2-main-emails') &&
+  crmV2Source.includes('crm2-profile-email-host') &&
+  crmV2Source.includes('senderPrefix') &&
+  moduleSource.includes("renderItem('emails', views.emails)") &&
+  fs.existsSync(path.join(root, 'integrations/cf-email-worker/worker.js')),
+  'EMAIL WORKBENCH GATE: Phase 3 SCRM-007 modules, routes, main entries, /tech/email and CF Email Worker must stay wired'
+);
 const summary = {
   version: req.version,
   status: 'passed',

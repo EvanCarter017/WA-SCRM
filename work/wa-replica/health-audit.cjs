@@ -118,6 +118,10 @@ function auditCrmDb(dataDir, now = Date.now()) {
     withEvents: 0,
     activeAb: 0,
     convAb: 0,
+    emailThreads: 0,
+    emailMessages: 0,
+    emailSuppressed: 0,
+    emailChannelsEnabled: 0,
     badShipmentsJson: 0,
     catchUp: null,
     backupCount: 0,
@@ -192,12 +196,35 @@ function auditCrmDb(dataDir, now = Date.now()) {
         report.errors.push(`malformed shipments_json rows=${report.badShipmentsJson}`);
       }
     }
+    if (tables.has('crm_email_threads')) {
+      report.emailThreads = Number(db.prepare('SELECT COUNT(*) AS c FROM crm_email_threads').get()?.c || 0);
+    }
+    if (tables.has('crm_email_messages')) {
+      report.emailMessages = Number(db.prepare('SELECT COUNT(*) AS c FROM crm_email_messages').get()?.c || 0);
+    }
+    if (tables.has('crm_email_suppressions')) {
+      report.emailSuppressed = Number(db.prepare('SELECT COUNT(*) AS c FROM crm_email_suppressions').get()?.c || 0);
+    }
   } catch (error) {
     report.errors.push(`crm-db-error: ${error.code || error.message}`);
   } finally {
     try { db?.close(); } catch {}
   }
 
+  const emailCfgPath = path.join(dataDir, 'crm-email-channels.json');
+  if (fs.existsSync(emailCfgPath)) {
+    try {
+      const st = fs.statSync(emailCfgPath);
+      if (process.platform !== 'win32' && (st.mode & 0o077) !== 0) {
+        report.warnings.push(`crm-email-channels.json loose mode=${(st.mode & 0o777).toString(8)}`);
+      }
+      const parsed = JSON.parse(fs.readFileSync(emailCfgPath, 'utf8'));
+      const chs = Object.values(parsed?.channels || {});
+      report.emailChannelsEnabled = chs.filter(x => x && x.enabled && x.accountId && x.apiToken).length;
+    } catch {
+      report.errors.push('invalid crm-email-channels.json');
+    }
+  }
   const backupDir = path.join(dataDir, 'backups');
   if (fs.existsSync(backupDir)) {
     let newestMs = 0;
@@ -258,7 +285,7 @@ if (require.main === module) {
     const tag = c.errors.length ? 'FAIL' : c.warnings.length ? 'WARN' : 'OK  ';
     const cuTxt = c.catchUp ? `${c.catchUp.ok ? 'ok' : 'err'}(${c.catchUp.ageMin ?? '-'}m)` : '-';
     const extra = [...c.errors, ...c.warnings].join('; ');
-    console.log(`[${tag}] crm cursor=${c.cursor ?? '-'} orders=${c.orders} withEvents=${c.withEvents} activeAb=${c.activeAb} convAb=${c.convAb} catchup=${cuTxt} backups=${c.backupCount}${extra ? ' | ' + extra : ''}`);
+    console.log(`[${tag}] crm cursor=${c.cursor ?? '-'} orders=${c.orders} withEvents=${c.withEvents} activeAb=${c.activeAb} convAb=${c.convAb} emails=${c.emailThreads}/${c.emailMessages}(ch=${c.emailChannelsEnabled},unsub=${c.emailSuppressed}) catchup=${cuTxt} backups=${c.backupCount}${extra ? ' | ' + extra : ''}`);
   }
   console.log(`health-audit ${result.ok ? 'PASS' : 'FAIL'} sites=${result.sites.length} errors=${result.errors.length} warnings=${result.warnings.length} ms=${result.durationMs}`);
   process.exit(result.ok ? 0 : 1);

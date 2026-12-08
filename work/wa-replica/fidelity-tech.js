@@ -109,6 +109,20 @@
     proxyTestResult: null,
     proxyApplying: '',
     proxyGlobalSaving: false,
+    emailData: null,
+    emailLoading: false,
+    emailDnsLoading: false,
+    emailEditingStore: '',
+    emailDraft: null,
+    emailShowToken: false,
+    emailSaving: false,
+    emailGlobalSaving: false,
+    emailTesting: false,
+    emailTestResult: null,
+    emailRotatingSecret: false,
+    emailRevealedSecret: '',
+    emailWorkerOpen: false,
+    emailWorkerScript: '',
     openwaMonitor: null,
     openwaBusy: false,
     timer: null,
@@ -554,6 +568,204 @@
     d.forceDirect = Boolean(form.elements.forceDirect?.checked);
     d.note = String(form.elements.note?.value || '').trim();
     return d;
+  }
+
+  // ---- Phase 3 (SCRM-007): Per-store Cloudflare Email Channel Management ----
+  function makeEmailDraft(ch) {
+    return {
+      storeId: ch.storeId,
+      storeDomain: ch.storeDomain || '',
+      emailDomain: ch.emailDomain || ch.storeDomain || '',
+      cfAccountLabel: ch.cfAccountLabel || '',
+      accountId: '',
+      clearAccountId: false,
+      apiToken: '',
+      clearApiToken: false,
+      fromPrefix: ch.fromPrefix || state.emailData?.global?.defaultPrefix || 'support',
+      fromName: ch.fromName || '',
+      replyTo: ch.replyTo || '',
+      useAgentEnglishName: ch.useAgentEnglishName || 'inherit',
+      enabled: Boolean(ch.enabledFlag ?? ch.enabled),
+      note: ch.note || '',
+      testTo: '',
+    };
+  }
+
+  function syncEmailDraftFromForm() {
+    const form = $('#tech-email-store-form');
+    if (!form || !state.emailDraft) return state.emailDraft;
+    const d = state.emailDraft;
+    d.emailDomain = String(form.elements.emailDomain?.value || d.emailDomain).trim().toLowerCase();
+    d.cfAccountLabel = String(form.elements.cfAccountLabel?.value || '').trim();
+    d.accountId = String(form.elements.accountId?.value || '').trim();
+    d.clearAccountId = Boolean(form.elements.clearAccountId?.checked);
+    d.apiToken = String(form.elements.apiToken?.value || '').trim();
+    d.clearApiToken = Boolean(form.elements.clearApiToken?.checked);
+    d.fromPrefix = String(form.elements.fromPrefix?.value || 'support').trim().toLowerCase();
+    d.fromName = String(form.elements.fromName?.value || '').trim();
+    d.replyTo = String(form.elements.replyTo?.value || '').trim();
+    d.useAgentEnglishName = String(form.elements.useAgentEnglishName?.value || 'inherit');
+    d.enabled = Boolean(form.elements.enabled?.checked);
+    d.note = String(form.elements.note?.value || '').trim();
+    d.testTo = String(form.elements.testTo?.value || '').trim();
+    return d;
+  }
+
+  async function loadEmailChannels({ silent = false, checkDns = false, worker = false } = {}) {
+    if (!silent) { state.emailLoading = true; render(); }
+    if (checkDns) { state.emailDnsLoading = true; render(); }
+    const params = [];
+    if (checkDns) params.push('checkDns=1');
+    if (worker) params.push('worker=1');
+    const qs = params.length ? ('?' + params.join('&')) : '';
+    const res = await req('/api/site/tech/email' + qs, { timeout: checkDns ? 25000 : 12000 });
+    state.emailLoading = false;
+    state.emailDnsLoading = false;
+    if (res.status === 401) { location.reload(); return; }
+    if (res.status === 200 && res.body) {
+      const prevDns = state.emailData?.dns || {};
+      state.emailData = {
+        ...res.body,
+        dns: Object.keys(res.body.dns || {}).length ? res.body.dns : prevDns,
+      };
+      if (typeof res.body.workerScript === 'string' && res.body.workerScript) {
+        state.emailWorkerScript = res.body.workerScript;
+      }
+      render();
+    } else if (!silent) {
+      say(res.body?.message || '无法读取邮件通道配置。');
+      render();
+    }
+  }
+
+  async function saveEmailGlobal(form) {
+    if (state.emailGlobalSaving) return;
+    state.emailGlobalSaving = true;
+    render();
+    const payload = {
+      global: {
+        defaultPrefix: String(form.elements.defaultPrefix?.value || 'support').trim().toLowerCase() || 'support',
+        useAgentEnglishName: Boolean(form.elements.useAgentEnglishName?.checked),
+        allowAgentPrefixOverride: Boolean(form.elements.allowAgentPrefixOverride?.checked),
+        publicBaseUrl: String(form.elements.publicBaseUrl?.value || '').trim(),
+      },
+    };
+    const res = await req('/api/site/tech/email', { method: 'PUT', body: payload });
+    state.emailGlobalSaving = false;
+    if (res.status === 200 && res.body) {
+      const prevDns = state.emailData?.dns || {};
+      state.emailData = { ...res.body, dns: prevDns };
+      say('全局邮件发件策略已保存。');
+    } else {
+      say(res.body?.message || '保存全局邮件策略失败。');
+    }
+    render();
+  }
+
+  async function saveEmailChannel() {
+    if (state.emailSaving || !state.emailDraft) return;
+    const d = syncEmailDraftFromForm();
+    state.emailSaving = true;
+    render();
+    const payload = {
+      storeId: d.storeId,
+      storeDomain: d.storeDomain,
+      emailDomain: d.emailDomain,
+      cfAccountLabel: d.cfAccountLabel,
+      fromPrefix: d.fromPrefix,
+      fromName: d.fromName,
+      replyTo: d.replyTo,
+      useAgentEnglishName: d.useAgentEnglishName,
+      enabled: Boolean(d.enabled),
+      note: d.note,
+      ...(d.accountId ? { accountId: d.accountId } : {}),
+      ...(d.clearAccountId ? { clearAccountId: true } : {}),
+      ...(d.apiToken ? { apiToken: d.apiToken } : {}),
+      ...(d.clearApiToken ? { clearApiToken: true } : {}),
+    };
+    const res = await req('/api/site/tech/email', { method: 'PUT', body: payload, timeout: 15000 });
+    state.emailSaving = false;
+    if (res.status === 200 && res.body) {
+      const prevDns = state.emailData?.dns || {};
+      state.emailData = { ...res.body, dns: prevDns };
+      const fresh = (res.body.channels || []).find(x => x.storeId === d.storeId);
+      if (fresh) state.emailDraft = makeEmailDraft(fresh);
+      state.emailShowToken = false;
+      say(`店铺 ${d.storeId}（${d.emailDomain}）邮件通道已保存。`);
+    } else {
+      say(res.body?.message || '保存邮件通道失败。');
+    }
+    render();
+  }
+
+  async function removeEmailChannel(storeId) {
+    if (!confirm(`确定清空店铺 ${storeId} 已保存的 Cloudflare 邮件凭据与配置？\n（仅移除发信通道，不会删除历史客户邮件记录）`)) return;
+    const res = await req('/api/site/tech/email', { method: 'PUT', body: { storeId, remove: true } });
+    if (res.status === 200 && res.body) {
+      const prevDns = state.emailData?.dns || {};
+      state.emailData = { ...res.body, dns: prevDns };
+      if (state.emailEditingStore === storeId) {
+        state.emailEditingStore = '';
+        state.emailDraft = null;
+        state.emailTestResult = null;
+      }
+      say(`已清空店铺 ${storeId} 的邮件通道配置。`);
+    } else {
+      say(res.body?.message || '清空失败。');
+    }
+    render();
+  }
+
+  async function testEmailChannel() {
+    if (state.emailTesting || !state.emailDraft) return;
+    const d = syncEmailDraftFromForm();
+    state.emailTesting = true;
+    state.emailTestResult = null;
+    render();
+    const res = await req('/api/site/tech/email/test', {
+      method: 'POST',
+      body: {
+        storeId: d.storeId,
+        emailDomain: d.emailDomain,
+        fromPrefix: d.fromPrefix,
+        fromName: d.fromName,
+        ...(d.accountId ? { accountId: d.accountId } : {}),
+        ...(d.apiToken ? { apiToken: d.apiToken } : {}),
+        ...(d.testTo ? { testTo: d.testTo } : {}),
+      },
+      timeout: 25000,
+    });
+    state.emailTesting = false;
+    if (res.status === 200 && res.body) {
+      state.emailTestResult = res.body;
+      if (res.body.dns && state.emailData) {
+        state.emailData.dns = { ...(state.emailData.dns || {}), [d.emailDomain]: res.body.dns };
+      }
+      say(res.body.ok ? (d.testTo ? 'Token 有效且测试邮件已发出。' : 'Cloudflare Token 验证通过。') : (`检测未通过：${res.body.error || '未知错误'}`));
+      loadEmailChannels({ silent: true });
+    } else {
+      state.emailTestResult = { ok: false, error: res.body?.message || '测试请求失败' };
+      say(state.emailTestResult.error);
+      render();
+    }
+  }
+
+  async function rotateEmailInboundSecret() {
+    if (state.emailRotatingSecret) return;
+    const hasPrev = Boolean(state.emailData?.inbound?.hasSecret);
+    if (hasPrev && !confirm('确定轮换入站 Webhook 密钥？\n轮换后需同步更新所有 Cloudflare Email Worker 的 SCRM_EMAIL_SECRET 变量。')) return;
+    state.emailRotatingSecret = true;
+    render();
+    const res = await req('/api/site/tech/email/secret', { method: 'POST', body: {} });
+    state.emailRotatingSecret = false;
+    if (res.status === 200 && res.body?.secret) {
+      state.emailRevealedSecret = res.body.secret;
+      if (state.emailData && res.body.inbound) state.emailData.inbound = res.body.inbound;
+      say('已生成新入站密钥，请立即复制保存（刷新或关闭后不再回显明文）。');
+    } else {
+      say(res.body?.message || '生成入站密钥失败。');
+    }
+    render();
   }
 
   async function loadProxies({ silent = false, refreshIp = false } = {}) {
@@ -1554,6 +1766,221 @@
     ${openwaMonitorHTML()}`;
   }
 
+  function emailTabHTML() {
+    if (state.emailLoading && !state.emailData) {
+      return '<p class="fid-master-note">正在读取各店铺 Cloudflare 邮件通道与入站配置…</p>';
+    }
+    const d = state.emailData || {
+      global: { defaultPrefix: 'support', useAgentEnglishName: true, allowAgentPrefixOverride: true, publicBaseUrl: 'https://scrm.lunhuiyan.com' },
+      inbound: { url: 'https://scrm.lunhuiyan.com/api/email/inbound', hasSecret: false, secretTail: '' },
+      channels: [],
+      dns: {},
+    };
+    const g = d.global || {};
+    const inb = d.inbound || {};
+    const list = d.channels || [];
+    const dnsMap = d.dns || {};
+    const enabledCnt = list.filter(x => x.enabled).length;
+    const inboundReadyCnt = list.filter(x => dnsMap[x.emailDomain]?.inboundReady).length;
+    const dnsChecked = Object.keys(dnsMap).length > 0;
+    const ed = state.emailDraft;
+    const editingRow = ed ? list.find(x => x.storeId === ed.storeId) : null;
+
+    const dnsPill = (dom) => {
+      const info = dnsMap[dom];
+      if (!info) return '<span class="tech-px-muted">未检测</span>';
+      const outTag = info.outboundReady ? '<span class="tech-em-tag is-ok">发信 DNS ✓</span>' : '<span class="tech-em-tag is-warn">缺 cf-bounce</span>';
+      const inTag = info.inboundReady ? '<span class="tech-em-tag is-ok">收信 MX ✓</span>' : '<span class="tech-em-tag is-warn">待开 Routing</span>';
+      const dmTag = info.dmarcPolicy ? `<span class="tech-em-tag">DMARC:${esc(info.dmarcPolicy)}</span>` : '';
+      return `<div class="tech-em-dns-pills">${outTag}${inTag}${dmTag}</div>`;
+    };
+
+    const editorHtml = (ed && editingRow) ? `
+      <div class="ms-card tech-em-editor" style="margin-top:14px">
+        <div class="ms-card-head">
+          <div class="ms-card-title">
+            <h2>${icon('Mail')}配置店铺邮件通道 · ${esc(ed.storeId)}（${esc(editingRow.storeDomain)}）</h2>
+            <span>各域名独立保存所属 Cloudflare 账号的 Account ID 与 API Token（<code>0600</code> 落盘，零明文回传）</span>
+          </div>
+          <button type="button" class="button small" data-tech="emailCloseEdit">收起</button>
+        </div>
+        <form id="tech-email-store-form" class="tech-px-form">
+          <div class="tech-px-grid">
+            <label class="tech-px-field">
+              <span>发件根域名</span>
+              <input name="emailDomain" type="text" value="${esc(ed.emailDomain)}" placeholder="dalhoben.com" required>
+            </label>
+            <label class="tech-px-field">
+              <span>CF 账号备注（如：芒果 / 主账号）</span>
+              <input name="cfAccountLabel" type="text" value="${esc(ed.cfAccountLabel)}" maxlength="60" placeholder="便于区分 6 个独立 CF 账号">
+            </label>
+            <label class="tech-px-field">
+              <span>Cloudflare Account ID ${editingRow.hasAccountId ? `(已存 ${esc(editingRow.accountIdTail)}，留空保持不变)` : ''}</span>
+              <input name="accountId" type="text" value="${esc(ed.accountId)}" autocomplete="off" placeholder="${editingRow.hasAccountId ? '留空沿用已保存 ID' : '32 位十六进制 Account ID'}">
+            </label>
+            <label class="tech-px-field">
+              <span>Cloudflare API Token（Email Sending: Write）${editingRow.hasApiToken ? `(已存 ${esc(editingRow.apiTokenTail)}，留空保持)` : ''}</span>
+              <div style="display:flex;gap:6px">
+                <input name="apiToken" type="${state.emailShowToken ? 'text' : 'password'}" value="${esc(ed.apiToken)}" autocomplete="new-password" placeholder="${editingRow.hasApiToken ? '留空沿用已保存 Token' : '粘贴该账号的 API Token'}" style="flex:1">
+                <button type="button" class="button small" data-tech="emailToggleToken">${state.emailShowToken ? '隐藏' : '显示'}</button>
+              </div>
+            </label>
+            <label class="tech-px-field">
+              <span>默认发件前缀（未设英文名时使用）</span>
+              <input name="fromPrefix" type="text" value="${esc(ed.fromPrefix)}" maxlength="40" placeholder="support 或 jessica">
+            </label>
+            <label class="tech-px-field">
+              <span>默认发件品牌名</span>
+              <input name="fromName" type="text" value="${esc(ed.fromName)}" maxlength="80" placeholder="如 Dalhoben">
+            </label>
+            <label class="tech-px-field">
+              <span>客服英文名替换策略</span>
+              <select name="useAgentEnglishName">
+                <option value="inherit"${ed.useAgentEnglishName === 'inherit' ? ' selected' : ''}>跟随全局（当前：${g.useAgentEnglishName ? '自动替换为英文名' : '固定默认前缀'}）</option>
+                <option value="on"${ed.useAgentEnglishName === 'on' ? ' selected' : ''}>开启（如 jessica@${esc(ed.emailDomain)}）</option>
+                <option value="off"${ed.useAgentEnglishName === 'off' ? ' selected' : ''}>关闭（固定 ${esc(ed.fromPrefix || 'support')}@${esc(ed.emailDomain)}）</option>
+              </select>
+            </label>
+            <label class="tech-px-field">
+              <span>可选 Reply-To 覆盖（留空则与发件地址一致）</span>
+              <input name="replyTo" type="email" value="${esc(ed.replyTo)}" placeholder="留空自动回收到发件人">
+            </label>
+          </div>
+          <label class="tech-px-field" style="margin-top:8px">
+            <span>备注</span>
+            <input name="note" type="text" value="${esc(ed.note)}" maxlength="160" placeholder="例如：已在 CF 开启 Catch-All Worker">
+          </label>
+          <div class="tech-px-checks" style="margin-top:10px;display:flex;gap:16px;flex-wrap:wrap">
+            <label><input type="checkbox" name="enabled"${ed.enabled ? ' checked' : ''}> 启用该店铺 Cloudflare 直发</label>
+            ${editingRow.hasAccountId ? '<label><input type="checkbox" name="clearAccountId"> 清除已存 Account ID</label>' : ''}
+            ${editingRow.hasApiToken ? '<label><input type="checkbox" name="clearApiToken"> 清除已存 Token</label>' : ''}
+          </div>
+          <div class="tech-em-test-row" style="margin-top:12px">
+            <input name="testTo" type="email" value="${esc(ed.testTo)}" placeholder="可选：输入接收测试信的邮箱（留空仅校验 Token 与 DNS）" style="max-width:380px;flex:1">
+            <button type="button" class="button small" data-tech="emailTest"${state.emailTesting ? ' disabled' : ''}>${state.emailTesting ? '检测中…' : '验证 Token / 发测试信'}</button>
+            <button type="submit" class="button primary small"${state.emailSaving ? ' disabled' : ''}>${state.emailSaving ? '保存中…' : '保存通道配置'}</button>
+            ${editingRow.configured ? `<button type="button" class="button small danger" data-tech="emailRemove" data-id="${esc(ed.storeId)}">清空凭据</button>` : ''}
+          </div>
+          ${state.emailTestResult ? `<div class="tech-em-test-res ${state.emailTestResult.ok ? 'is-ok' : 'is-err'}">
+            <strong>${state.emailTestResult.ok ? '✅ 检测通过' : '❌ 检测失败'}</strong>
+            <span>${esc(state.emailTestResult.ok ? (state.emailTestResult.send ? `测试信已发出（id=${state.emailTestResult.send.providerMessageId || 'ok'}）` : `Token 状态：${state.emailTestResult.verify?.tokenStatus || 'active'}`) : (state.emailTestResult.error || '未知错误'))}</span>
+          </div>` : ''}
+        </form>
+      </div>` : '';
+
+    return `
+      <div class="tech-em-kpis">
+        <div class="tech-em-kpi"><small>已启用发信店铺</small><strong>${enabledCnt} / ${list.length}</strong><span>每域名支持独立 CF 账号</span></div>
+        <div class="tech-em-kpi"><small>默认发件前缀</small><strong>${esc(g.defaultPrefix || 'support')}@</strong><span>${g.useAgentEnglishName ? '自动替换为客服英文名' : '固定默认前缀'}</span></div>
+        <div class="tech-em-kpi"><small>入站 Webhook 密钥</small><strong>${inb.hasSecret ? '已配置' : '待生成'}</strong><span>${inb.hasSecret ? esc(inb.secretTail) : '用于 CF Email Worker HMAC 验签'}</span></div>
+        <div class="tech-em-kpi"><small>收信根域 MX 就绪</small><strong>${dnsChecked ? `${inboundReadyCnt} / ${list.length}` : '待检测'}</strong><span>点击「一键检测 DNS」实时核验</span></div>
+      </div>
+
+      <div class="ms-card" style="margin-top:14px">
+        <div class="ms-card-head">
+          <div class="ms-card-title">
+            <h2>${icon('Mail')}7 站 Cloudflare 邮件通道（多账号独立隔离）</h2>
+            <span>直接调用 Cloudflare Email Sending REST API，不经第三方 SMTP、不修改 WordPress 独立站</span>
+          </div>
+          <div style="display:flex;gap:8px;flex-wrap:wrap">
+            <button type="button" class="button small" data-tech="emailCheckDns"${state.emailDnsLoading ? ' disabled' : ''}>${state.emailDnsLoading ? 'DNS 检测中…' : '一键检测 DNS'}</button>
+            <button type="button" class="button small" data-tech="emailToggleWorker">${state.emailWorkerOpen ? '收起 Worker 脚本' : '获取收信 Worker 脚本'}</button>
+          </div>
+        </div>
+        <div class="ms-table-wrap">
+          <table class="ms-table tech-em-table">
+            <thead><tr>
+              <th>店铺</th><th>发件域名</th><th>归属客服</th><th>CF 账号 / Token</th><th>默认发件人 / 英文名</th><th>DNS 状态</th><th>状态</th><th>操作</th>
+            </tr></thead>
+            <tbody>
+              ${list.map(ch => `<tr>
+                <td><strong>${esc(ch.storeId)}</strong></td>
+                <td><code>${esc(ch.emailDomain)}</code>${ch.storeDomain !== ch.emailDomain ? `<div class="tech-px-muted">站域 ${esc(ch.storeDomain)}</div>` : ''}</td>
+                <td>${esc(ch.mediaBuyerLabel || ch.assignedSite || '—')}</td>
+                <td>
+                  ${ch.cfAccountLabel ? `<div><strong>${esc(ch.cfAccountLabel)}</strong></div>` : ''}
+                  <span class="tech-px-muted">${ch.hasAccountId ? `ID ${esc(ch.accountIdTail)}` : '未填 ID'} · ${ch.hasApiToken ? `Token ${esc(ch.apiTokenTail)}` : '未填 Token'}</span>
+                </td>
+                <td>
+                  <code>${esc(ch.defaultFromEmail)}</code>
+                  <div class="tech-px-muted">${ch.effectiveUseEnglish ? '优先替换为英文名@' : '固定前缀'}</div>
+                </td>
+                <td>${dnsPill(ch.emailDomain)}</td>
+                <td>
+                  ${ch.enabled
+                    ? '<span class="tech-em-tag is-ok">已启用</span>'
+                    : ch.configured
+                      ? '<span class="tech-em-tag is-warn">已存未启</span>'
+                      : '<span class="tech-em-tag">未配置</span>'}
+                  ${ch.lastTestOk === false ? `<div class="tech-px-muted" style="color:#b91c1c" title="${esc(ch.lastTestError || '')}">上次测试失败</div>` : ''}
+                </td>
+                <td>
+                  <button type="button" class="button small" data-tech="emailEdit" data-id="${esc(ch.storeId)}">${state.emailEditingStore === ch.storeId ? '收起' : '配置'}</button>
+                </td>
+              </tr>`).join('')}
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+      ${editorHtml}
+
+      <div class="ms-card" style="margin-top:14px">
+        <div class="ms-card-head">
+          <div class="ms-card-title">
+            <h2>${icon('ShieldCheck')}入站收信 Webhook 与全局英文名策略</h2>
+            <span>Tech 角色仅可管理通道凭据与 DNS，访问任何客户邮件正文接口硬返回 <code>403</code></span>
+          </div>
+        </div>
+        <div class="tech-em-inbound-box">
+          <div>
+            <strong>入站 Webhook URL（填入 Worker <code>SCRM_INBOUND_URL</code>）</strong>
+            <div style="display:flex;gap:8px;align-items:center;margin-top:4px;flex-wrap:wrap">
+              <code>${esc(inb.url)}</code>
+              <button type="button" class="button small" data-tech="emailCopyInboundUrl">复制 URL</button>
+              <button type="button" class="button small" data-tech="emailRotateSecret"${state.emailRotatingSecret ? ' disabled' : ''}>${state.emailRotatingSecret ? '生成中…' : (inb.hasSecret ? '轮换入站密钥' : '生成入站密钥')}</button>
+            </div>
+            ${state.emailRevealedSecret ? `<div class="tech-em-secret-once">
+              <strong>⚠️ 一次性显示（请立即复制到 CF Worker <code>SCRM_EMAIL_SECRET</code>，刷新后不再显示）：</strong>
+              <div style="display:flex;gap:8px;align-items:center;margin-top:6px;flex-wrap:wrap">
+                <code>${esc(state.emailRevealedSecret)}</code>
+                <button type="button" class="button small primary" data-tech="emailCopySecret">复制密钥</button>
+                <button type="button" class="button small" data-tech="emailHideSecret">我已保存</button>
+              </div>
+            </div>` : ''}
+          </div>
+          <p class="tech-px-muted" style="margin:8px 0 0">提示：开启「客服英文名发件前缀」（如 <code>jessica@dalhoben.com</code>）后，请在 Cloudflare <strong>Email → Email Routing → Routing rules</strong> 将 <strong>Catch-All</strong> 绑定到该 Worker，确保发给任意英文名的回信都能实时入库。</p>
+        </div>
+
+        ${state.emailWorkerOpen ? `<div class="tech-em-worker-box" style="margin-top:12px">
+          <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px">
+            <strong>integrations/cf-email-worker/worker.js（零 npm 依赖，直接粘贴部署）</strong>
+            <button type="button" class="button small primary" data-tech="emailCopyWorker">一键复制脚本</button>
+          </div>
+          <textarea readonly rows="10" style="width:100%;font-family:monospace;font-size:11px;padding:8px;border-radius:8px;border:1px solid #cbd5e1;background:#0f172a;color:#e2e8f0">${esc(state.emailWorkerScript || '正在读取脚本…')}</textarea>
+        </div>` : ''}
+
+        <form id="tech-email-global-form" class="tech-px-form" style="margin-top:14px;padding-top:12px;border-top:1px solid var(--line, #e2e8f0)">
+          <div class="tech-px-grid">
+            <label class="tech-px-field">
+              <span>全局默认发件前缀</span>
+              <input name="defaultPrefix" type="text" value="${esc(g.defaultPrefix || 'support')}" maxlength="40" required>
+            </label>
+            <label class="tech-px-field">
+              <span>SCRM 公网基准地址（用于退订链接与 Worker URL）</span>
+              <input name="publicBaseUrl" type="url" value="${esc(g.publicBaseUrl || 'https://scrm.lunhuiyan.com')}" required>
+            </label>
+          </div>
+          <div style="display:flex;gap:18px;flex-wrap:wrap;margin:10px 0">
+            <label><input type="checkbox" name="useAgentEnglishName"${g.useAgentEnglishName !== false ? ' checked' : ''}> 默认将 <code>support@</code> 自动替换为客服顶部设置的「对外英文名」</label>
+            <label><input type="checkbox" name="allowAgentPrefixOverride"${g.allowAgentPrefixOverride !== false ? ' checked' : ''}> 允许客服在写信框内手动切换 / 自定义英文名前缀</label>
+          </div>
+          <button type="submit" class="button small primary"${state.emailGlobalSaving ? ' disabled' : ''}>${state.emailGlobalSaving ? '保存中…' : '保存全局策略'}</button>
+        </form>
+      </div>
+    `;
+  }
+
   function proxiesTabHTML() {
     if (state.proxiesLoading && !state.proxiesData) {
       return '<p class="fid-master-note">正在读取各子站出口代理配置与实时探活状态…</p>';
@@ -2106,6 +2533,7 @@
         <div class="ms-nav-sec">引擎与基础设施</div>
         ${navBtn('ops', 'OpenWA 与子站运维', 'Server', openwaWarn ? '新版' : '', 'is-info')}
         ${navBtn('proxies', '出口代理 IP', 'Link', pxBadge, pxBadgeTone)}
+        ${navBtn('email', '邮件通道', 'Mail', state.emailData?.channels?.filter(c => c.enabled).length ? `开 ${state.emailData.channels.filter(c => c.enabled).length}` : '', state.emailData?.channels?.filter(c => c.enabled).length ? 'is-on' : '')}
         ${navBtn('jumps', '独立站跳转协议', 'Link')}
         ${navBtn('sso', 'SSO / 通行密钥', 'LockKeyhole', state.ssoData?.config?.enabledCount ? `开 ${state.ssoData.config.enabledCount}` : 'Alpha', state.ssoData?.config?.enabledCount ? 'is-on' : '')}
         ${navBtn('system', '系统基线与隔离', 'ShieldCheck')}
@@ -2126,12 +2554,13 @@
       usage: ['全站 AI 用量监控', '汇总各能力与各子站的脱敏调用次数与字符吞吐，不含任何客户信息与聊天原文。'],
       ops: ['OpenWA 引擎与子站运维', '监控宿主机容器配额与内存、WhatsApp 在线态、后台静默全量历史回填进度及 OpenWA 上游补丁版本。'],
       proxies: ['静态住宅出口代理 IP', '为每个员工子站独立配置静态住宅代理（SOCKS5 / HTTP / HTTPS），内置实时探活与失效自动退回机房 IP，零重启保护 WhatsApp 不断线。'],
+      email: ['多域名邮件通道（Cloudflare）', '为 7 个独立站分别配置所属 Cloudflare 账号的 Email Sending 发信凭据、英文名前缀策略、DNS 实时检测与 Email Worker 收信密钥（严格零业务正文访问）。'],
       jumps: ['独立站跳转协议与日志', '免 Token、免绑 WhatsApp 号：独立站电话图标直接按浏览器 Cookie 登录态跳转预填建档，并在此查看脱敏审计日志。'],
       sso: ['SSO / Passkey', '连接独立认证服务并按单个客服号粒度强制切换 Passkey 单点登录（默认全关走原生密码；开启即拦截密码直登并重定向至认证中心；/tech 始终保留运维密码）。'],
       system: ['系统安全基线与权限隔离', '查看运行时参数、HTTPS 安全策略及 Tech 运维角色的数据隔离边界。'],
     };
     const [title, desc] = meta[state.tab] || meta.ai;
-    const body = state.tab === 'usage' ? usageTabHTML() : state.tab === 'ops' ? opsTabHTML() : state.tab === 'proxies' ? proxiesTabHTML() : state.tab === 'jumps' ? jumpsTabHTML() : state.tab === 'sso' ? ssoTabHTML() : state.tab === 'system' ? systemTabHTML() : aiTabHTML();
+    const body = state.tab === 'usage' ? usageTabHTML() : state.tab === 'ops' ? opsTabHTML() : state.tab === 'proxies' ? proxiesTabHTML() : state.tab === 'email' ? emailTabHTML() : state.tab === 'jumps' ? jumpsTabHTML() : state.tab === 'sso' ? ssoTabHTML() : state.tab === 'system' ? systemTabHTML() : aiTabHTML();
 
     root.innerHTML = `<div class="ms-shell${state.navCollapsed ? ' is-collapsed' : ''}">
       ${sidebarHTML()}
@@ -2210,6 +2639,7 @@
         render();
         if (state.tab === 'ops' && !state.openwaMonitor) loadOpenwaMonitor(false);
         if (state.tab === 'proxies') loadProxies({ silent: Boolean(state.proxiesData) });
+        if (state.tab === 'email') loadEmailChannels({ silent: Boolean(state.emailData) });
         if (state.tab === 'jumps') loadStoreJumps({ silent: Boolean(state.jumpsData) });
         if (state.tab === 'sso') loadSsoConfig({ silent: Boolean(state.ssoData) });
         return;
@@ -2217,7 +2647,7 @@
       if (act === 'toggleNav') { state.navCollapsed = !state.navCollapsed; render(); return; }
       if (act === 'toggleMobileNav') { state.navMobileOpen = !state.navMobileOpen; render(); return; }
       if (act === 'closeMobileNav') { state.navMobileOpen = false; render(); return; }
-      if (act === 'reload') { await loadOverview(); if (state.tab === 'ops') loadOpenwaMonitor(false); if (state.tab === 'proxies') loadProxies(); if (state.tab === 'jumps') loadStoreJumps(); if (state.tab === 'sso') loadSsoConfig(); return; }
+      if (act === 'reload') { await loadOverview(); if (state.tab === 'ops') loadOpenwaMonitor(false); if (state.tab === 'proxies') loadProxies(); if (state.tab === 'email') loadEmailChannels(); if (state.tab === 'jumps') loadStoreJumps(); if (state.tab === 'sso') loadSsoConfig(); return; }
       if (act === 'proxyGoto') {
         state.tab = 'proxies';
         state.navMobileOpen = false;
@@ -2236,6 +2666,55 @@
         return;
       }
       if (act === 'proxyRefreshDc') { loadProxies({ refreshIp: true }); return; }
+      if (act === 'emailCheckDns') { loadEmailChannels({ silent: true, checkDns: true }); return; }
+      if (act === 'emailToggleWorker') {
+        state.emailWorkerOpen = !state.emailWorkerOpen;
+        if (state.emailWorkerOpen && !state.emailWorkerScript) {
+          loadEmailChannels({ silent: true, worker: true });
+        } else render();
+        return;
+      }
+      if (act === 'emailCopyWorker') {
+        if (state.emailWorkerScript) {
+          try { await navigator.clipboard.writeText(state.emailWorkerScript); say('已复制 worker.js 脚本。'); } catch { say('请手动全选文本框复制。'); }
+        }
+        return;
+      }
+      if (act === 'emailCopyInboundUrl') {
+        const u = state.emailData?.inbound?.url || 'https://scrm.lunhuiyan.com/api/email/inbound';
+        try { await navigator.clipboard.writeText(u); say('已复制入站 Webhook URL。'); } catch { say(u); }
+        return;
+      }
+      if (act === 'emailRotateSecret') { await rotateEmailInboundSecret(); return; }
+      if (act === 'emailCopySecret') {
+        if (state.emailRevealedSecret) {
+          try { await navigator.clipboard.writeText(state.emailRevealedSecret); say('已复制入站密钥。'); } catch { say('请手动选中复制。'); }
+        }
+        return;
+      }
+      if (act === 'emailHideSecret') { state.emailRevealedSecret = ''; render(); return; }
+      if (act === 'emailEdit') {
+        if (state.emailEditingStore === id) {
+          state.emailEditingStore = '';
+          state.emailDraft = null;
+          state.emailTestResult = null;
+        } else {
+          const row = (state.emailData?.channels || []).find(x => x.storeId === id);
+          if (row) {
+            state.emailEditingStore = id;
+            state.emailDraft = makeEmailDraft(row);
+            state.emailTestResult = null;
+            state.emailShowToken = false;
+          }
+        }
+        render();
+        setTimeout(() => document.querySelector('.tech-em-editor')?.scrollIntoView({ behavior: 'smooth', block: 'nearest' }), 30);
+        return;
+      }
+      if (act === 'emailCloseEdit') { state.emailEditingStore = ''; state.emailDraft = null; state.emailTestResult = null; render(); return; }
+      if (act === 'emailToggleToken') { syncEmailDraftFromForm(); state.emailShowToken = !state.emailShowToken; render(); return; }
+      if (act === 'emailTest') { await testEmailChannel(); return; }
+      if (act === 'emailRemove') { await removeEmailChannel(id); return; }
       if (act === 'proxyEdit') {
         if (state.proxyEditingSite === id) {
           state.proxyEditingSite = '';
@@ -2545,6 +3024,16 @@
         await saveProxySite({ reconnectActive: false });
         return;
       }
+      if (event.target?.id === 'tech-email-global-form') {
+        event.preventDefault();
+        await saveEmailGlobal(event.target);
+        return;
+      }
+      if (event.target?.id === 'tech-email-store-form') {
+        event.preventDefault();
+        await saveEmailChannel();
+        return;
+      }
       if (event.target?.id === 'tech-jump-builder-form') {
         event.preventDefault();
         return;
@@ -2595,6 +3084,7 @@
       render();
       if (state.tab === 'ops' && !state.openwaMonitor) loadOpenwaMonitor(false);
       if (state.tab === 'proxies') loadProxies({ silent: Boolean(state.proxiesData) });
+      if (state.tab === 'email') loadEmailChannels({ silent: Boolean(state.emailData) });
       if (state.tab === 'jumps') loadStoreJumps({ silent: Boolean(state.jumpsData) });
       if (state.tab === 'sso') loadSsoConfig({ silent: Boolean(state.ssoData) });
     });
@@ -2646,6 +3136,13 @@
     state.proxyTestResult = null;
     state.proxyShowPass = false;
     state.proxyApplying = '';
+    state.emailData = null;
+    state.emailEditingStore = '';
+    state.emailDraft = null;
+    state.emailTestResult = null;
+    state.emailShowToken = false;
+    state.emailRevealedSecret = '';
+    state.emailWorkerOpen = false;
     const root = $('#master');
     $('#app-shell').hidden = true;
     $('#subsite-login').hidden = true;
@@ -2654,12 +3151,14 @@
     loadOverview();
     loadOpenwaMonitor(false);
     if (state.tab === 'proxies') loadProxies();
+    if (state.tab === 'email') loadEmailChannels();
     if (state.tab === 'jumps') loadStoreJumps();
     if (state.tab === 'sso') loadSsoConfig();
     state.timer = setInterval(() => {
-      if (state.active && !document.hidden && !$('#dialog')?.open && !state.dirty && !state.providerDirty && !state.proxyEditingSite) {
+      if (state.active && !document.hidden && !$('#dialog')?.open && !state.dirty && !state.providerDirty && !state.proxyEditingSite && !state.emailEditingStore) {
         loadOverview({ silent: true });
         if (state.tab === 'proxies') loadProxies({ silent: true });
+        if (state.tab === 'email') loadEmailChannels({ silent: true });
         if (state.tab === 'jumps') loadStoreJumps({ silent: true });
       }
     }, 30000);

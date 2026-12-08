@@ -1,0 +1,561 @@
+'use strict';
+
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const http = require('node:http');
+const crypto = require('node:crypto');
+
+const crmEmail = require('./crm-email.cjs');
+const { openCrmDb } = require('./crm-hub-db.cjs');
+const { createCrmHubApi } = require('./crm-hub-api.cjs');
+const siteApi = require('./site-api.cjs');
+const { auditCrmDb } = require('./health-audit.cjs');
+
+function makeTempDir(prefix = 'scrm-email-test-') {
+  return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+}
+
+function cleanupDir(dir) {
+  try { fs.rmSync(dir, { recursive: true, force: true, maxRetries: 6, retryDelay: 50 }); } catch {}
+}
+
+function signInbound(secret, rawBody, { eventId = 'evt_' + crypto.randomBytes(6).toString('hex'), ts = Math.floor(Date.now() / 1000) } = {}) {
+  const sig = crypto.createHmac('sha256', secret).update(`${ts}.${rawBody}`, 'utf8').digest('hex');
+  return {
+    'Content-Type': 'application/json; charset=utf-8',
+    'X-Hub-Timestamp': String(ts),
+    'X-Hub-Event-Id': eventId,
+    'X-Hub-Signature': `sha256=${sig}`,
+  };
+}
+
+async function startTestServer(dir, opts = {}) {
+  const site = siteApi.create({ dir, siteId: 'master' });
+  const cfRequests = [];
+  const emailFetchImpl = opts.emailFetchImpl || (async (url, init) => {
+    const body = init?.body ? JSON.parse(init.body) : null;
+    cfRequests.push({ url, method: init?.method || 'GET', headers: init?.headers || {}, body });
+    if (url.includes('/tokens/verify')) {
+      return new Response(JSON.stringify({ success: true, result: { status: 'active' } }), { status: 200 });
+    }
+    if (opts.failSend) {
+      return new Response(JSON.stringify({ success: false, errors: [{ code: 10042, message: 'Sender domain invalid' }] }), { status: 400 });
+    }
+    return new Response(JSON.stringify({ success: true, result: { id: 'cf_msg_' + cfRequests.length } }), { status: 200 });
+  });
+  const hub = createCrmHubApi({
+    dir,
+    site,
+    options: {
+      enableTimers: false,
+      emailFetchImpl,
+      emailTranslateFn: async ({ text, to }) => `[${to}] ${text}`,
+      ...(opts.hubOptions || {}),
+    },
+  });
+  const server = http.createServer(async (req, res) => {
+    const pathname = decodeURIComponent(new URL(req.url, 'http://localhost').pathname);
+    if (hub.isHubRoute(pathname)) return hub.handle(req, res, pathname);
+    if (pathname.startsWith('/api/site/') || pathname.startsWith('/api/auth/') || pathname.startsWith('/tech/api/')) {
+      return site.handle(req, res, pathname);
+    }
+    res.writeHead(404);
+    res.end('not found');
+  });
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  const { port } = server.address();
+  const base = `http://127.0.0.1:${port}`;
+  return {
+    base,
+    site,
+    hub,
+    cfRequests,
+    close: async () => {
+      hub.close();
+      try { site.close?.(); } catch {}
+      await new Promise((r) => server.close(r));
+    },
+  };
+}
+
+async function loginCookie(base, username, password, prefix = '') {
+  const res = await fetch(`${base}${prefix}/api/auth/login`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ username, password }),
+  });
+  assert.equal(res.status, 200, `login failed for ${username}`);
+  const sc = res.headers.getSetCookie ? res.headers.getSetCookie() : [res.headers.get('set-cookie')].filter(Boolean);
+  return sc.map((c) => c.split(';')[0]).join('; ');
+}
+
+test('crm-email helpers: English-name prefix normalization, sender identity resolution, MIME/subject, DNS & error masking', async () => {
+  assert.equal(crmEmail.englishNameToPrefix('Jessica'), 'jessica');
+  assert.equal(crmEmail.englishNameToPrefix('  Alex Chen  '), 'alex.chen');
+  assert.equal(crmEmail.englishNameToPrefix("Irene O'Brien"), 'irene.obrien');
+  assert.equal(crmEmail.englishNameToPrefix('中文名字'), '');
+  assert.equal(crmEmail.sanitizeLocalPart('Support@Dalhoben.com'), 'support');
+  assert.equal(crmEmail.rootEmailDomain('v2.vialcovepeptides.com'), 'vialcovepeptides.com');
+  assert.equal(crmEmail.normalizeSubject('Re: Fwd: Re[2]: Order #12345 Status'), 'order #12345 status');
+
+  const channel = {
+    storeId: 's0010',
+    storeDomain: 'dalhoben.com',
+    emailDomain: 'dalhoben.com',
+    fromPrefix: 'support',
+    fromName: 'Dalhoben',
+    useAgentEnglishName: 'inherit',
+  };
+  const globalCfg = { defaultPrefix: 'support', useAgentEnglishName: true, allowAgentPrefixOverride: true };
+
+  // Default falls back to support@ when no English name supplied
+  const sDefault = crmEmail.resolveSenderIdentity(channel, globalCfg, {});
+  assert.equal(sDefault.address, 'support@dalhoben.com');
+  assert.equal(sDefault.name, 'Dalhoben');
+
+  // Auto-replaces support@ with agent's English name
+  const sEn = crmEmail.resolveSenderIdentity(channel, globalCfg, { agentEnglishName: 'Jessica' });
+  assert.equal(sEn.address, 'jessica@dalhoben.com');
+  assert.equal(sEn.name, 'Jessica (Dalhoben)');
+  assert.equal(sEn.usingEnglishName, true);
+
+  // Explicit custom English name prefix overrides
+  const sCustom = crmEmail.resolveSenderIdentity(channel, globalCfg, { agentEnglishName: 'Jessica', senderPrefix: 'marcus.lee' });
+  assert.equal(sCustom.address, 'marcus.lee@dalhoben.com');
+  assert.equal(sCustom.name, 'Marcus Lee (Dalhoben)');
+
+  // Explicit mode='default' restores support@
+  const sForceDef = crmEmail.resolveSenderIdentity(channel, globalCfg, { agentEnglishName: 'Jessica', senderMode: 'default' });
+  assert.equal(sForceDef.address, 'support@dalhoben.com');
+
+  // Policy off blocks unauthorized custom prefix
+  assert.throws(
+    () => crmEmail.resolveSenderIdentity(channel, { ...globalCfg, allowAgentPrefixOverride: false }, { agentEnglishName: 'Jessica', senderPrefix: 'other' }),
+    (err) => err.code === 'forbidden-prefix'
+  );
+
+  // Error sanitization removes Bearer token
+  assert.equal(crmEmail.sanitizeErrorText('Failed Authorization: Bearer cf_secret_tok_12345'), 'Failed Authorization: ***');
+
+  // DNS readiness check with mocked resolver
+  const dnsRes = await crmEmail.checkDomainDns('dalhoben.com', {
+    resolver: {
+      resolveMx: async (host) => host === 'dalhoben.com' || host === 'cf-bounce.dalhoben.com'
+        ? [{ exchange: 'route1.mx.cloudflare.net', priority: 10 }] : [],
+      resolveTxt: async (host) => {
+        if (host === 'cf-bounce.dalhoben.com' || host === 'dalhoben.com') return [['v=spf1 include:_spf.mx.cloudflare.net ~all']];
+        if (host === '_dmarc.dalhoben.com') return [['v=DMARC1; p=reject;']];
+        if (host === 'cf2024-1._domainkey.dalhoben.com') return [['v=DKIM1; k=rsa; p=ABC']];
+        return [];
+      },
+    },
+  });
+  assert.equal(dnsRes.outboundReady, true);
+  assert.equal(dnsRes.inboundReady, true);
+  assert.equal(dnsRes.dmarcPolicy, 'reject');
+  assert.equal(dnsRes.dkimFound, true);
+});
+
+test('crm-email channel config masking, permissions (0600), and attachment security guards', () => {
+  const dir = makeTempDir();
+  try {
+    const aid = '0123456789abcdef0123456789118c08';
+    const tok = 'cf_tok_super_secret_value_987654321';
+    crmEmail.updateChannelConfig(dir, 's0010', {
+      cfAccountLabel: '芒果',
+      accountId: aid,
+      apiToken: tok,
+      fromPrefix: 'support',
+      fromName: 'Dalhoben',
+      enabled: true,
+    }, { by: 'tech' });
+
+    const cfgFile = crmEmail.configPathOf(dir);
+    assert.equal(fs.existsSync(cfgFile), true);
+    if (process.platform !== 'win32') {
+      assert.equal(fs.statSync(cfgFile).mode & 0o777, 0o600);
+    }
+
+    const pub = crmEmail.listPublicChannels(dir);
+    const serialized = JSON.stringify(pub);
+    assert.equal(serialized.includes(tok), false, 'plaintext apiToken must never leak');
+    assert.equal(serialized.includes(aid), false, 'full accountId must never leak');
+    const s10 = pub.channels.find((c) => c.storeId === 's0010');
+    assert.equal(s10.enabled, true);
+    assert.equal(s10.accountIdTail, '...118c08');
+    assert.equal(s10.apiTokenTail, '...4321');
+
+    // Outbound rejects dangerous extensions
+    assert.throws(
+      () => crmEmail.validateAndDecodeAttachments([{ filename: 'evil.html', contentBase64: Buffer.from('<script>').toString('base64') }], { direction: 'outbound' }),
+      (err) => err.code === 'invalid-attachment'
+    );
+    assert.throws(
+      () => crmEmail.validateAndDecodeAttachments([{ filename: 'run.exe', contentBase64: Buffer.from('MZ').toString('base64') }], { direction: 'outbound' }),
+      (err) => err.code === 'invalid-attachment'
+    );
+    // Outbound rejects oversize (>5MB)
+    assert.throws(
+      () => crmEmail.validateAndDecodeAttachments([{ filename: 'big.pdf', contentBase64: Buffer.alloc(1024).toString('base64') }], { direction: 'outbound', maxBytes: 512 }),
+      (err) => err.code === 'invalid-attachment'
+    );
+    // Inbound keeps blocked file downgraded to application/octet-stream without crashing ingestion
+    const inb = crmEmail.validateAndDecodeAttachments([{ filename: '../../weird/page.htm', contentType: 'text/html', contentBase64: Buffer.from('<b>hi</b>').toString('base64') }], { direction: 'inbound' });
+    assert.equal(inb.length, 1);
+    assert.equal(inb[0].filename, 'page.htm');
+    assert.equal(inb[0].blocked, true);
+    assert.equal(inb[0].contentType, 'application/octet-stream');
+    // Traversal protection on readAttachmentBuffer
+    assert.equal(crmEmail.readAttachmentBuffer(dir, '../crm-email-channels.json'), null);
+  } finally {
+    cleanupDir(dir);
+  }
+});
+
+test('end-to-end Phase 3 HTTP flow: HMAC inbound, threading, English-name outbound, attachments, translation cache, todo auto-resolve, RFC 8058 unsubscribe hard-lock, and tech 403 isolation', async () => {
+  const dir = makeTempDir();
+  let srv;
+  try {
+    srv = await startTestServer(dir);
+    await srv.site.auth.createUser({ username: 'admin', password: 'AdminPass123!', name: '主管', role: 'admin', mustChange: false });
+    await srv.site.auth.createUser({ username: 'tech', password: 'TechPass123!', name: '运维', role: 'tech', mustChange: false });
+    await srv.site.auth.createUser({ username: 'mango', password: 'MangoPass123!', name: '芒果', role: 'agent', site: 'mango', mustChange: false });
+    await srv.site.auth.createUser({ username: 'lijun', password: 'LijunPass123!', name: '李军', role: 'agent', site: 'lijun', mustChange: false });
+    srv.hub.service.setUserBoundStoreIds('mango', ['s0010']);
+    srv.hub.service.setUserBoundStoreIds('lijun', ['s0006']);
+
+    const techCookie = await loginCookie(srv.base, 'tech', 'TechPass123!', '/tech');
+    const mangoCookie = await loginCookie(srv.base, 'mango', 'MangoPass123!');
+    const lijunCookie = await loginCookie(srv.base, 'lijun', 'LijunPass123!');
+    const adminCookie = await loginCookie(srv.base, 'admin', 'AdminPass123!');
+
+    // 1. Tech configures s0010 channel & rotates inbound secret (returns secret once)
+    const rotRes = await fetch(`${srv.base}/tech/api/site/tech/email/secret`, {
+      method: 'POST',
+      headers: { Cookie: techCookie, 'Content-Type': 'application/json' },
+      body: '{}',
+    });
+    assert.equal(rotRes.status, 200);
+    const rotJson = await rotRes.json();
+    assert.equal(rotJson.ok, true);
+    assert.equal(rotJson.secret.length, 64);
+    const inboundSecret = rotJson.secret;
+
+    // Subsequent GET must NOT return plaintext secret
+    const getTechRes = await fetch(`${srv.base}/tech/api/site/tech/email?worker=1`, { headers: { Cookie: techCookie } });
+    assert.equal(getTechRes.status, 200);
+    const getTechText = await getTechRes.text();
+    assert.equal(getTechText.includes(inboundSecret), false);
+    assert.equal(JSON.parse(getTechText).workerScript.includes('SCRM_EMAIL_SECRET'), true);
+
+    const putTechRes = await fetch(`${srv.base}/tech/api/site/tech/email`, {
+      method: 'PUT',
+      headers: { Cookie: techCookie, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        storeId: 's0010',
+        cfAccountLabel: '芒果CF',
+        accountId: 'abcdef0123456789abcdef0123118c08',
+        apiToken: 'cf_live_mock_token_abcdefghijklmnopqrstuvwxyz',
+        fromPrefix: 'support',
+        fromName: 'Dalhoben',
+        useAgentEnglishName: 'on',
+        enabled: true,
+      }),
+    });
+    assert.equal(putTechRes.status, 200);
+
+    // Agent MUST be rejected (403) on /api/site/tech/email
+    const agentTechRes = await fetch(`${srv.base}/api/site/tech/email`, { headers: { Cookie: mangoCookie } });
+    assert.equal(agentTechRes.status, 403);
+
+    // 2. Unsigned / bad-signature inbound webhook rejected (401)
+    const inboundPayload = {
+      fromEmail: 'alice.buyer@example.com',
+      fromName: 'Alice Buyer',
+      toEmail: 'jessica@dalhoben.com',
+      subject: 'Question about my order #9981',
+      messageId: '<buyer-msg-001@example.com>',
+      text: 'Hi Jessica, when will my package arrive?',
+      html: '<p>Hi Jessica, when will my package arrive?<script>alert(1)</script></p>',
+      attachments: [
+        { filename: 'label.txt', contentType: 'text/plain', contentBase64: Buffer.from('TRACK-123').toString('base64') },
+      ],
+    };
+    const rawInb = JSON.stringify(inboundPayload);
+    const badInb = await fetch(`${srv.base}/api/email/inbound`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: rawInb });
+    assert.equal(badInb.status, 401);
+
+    // Signed inbound succeeds & creates pure-email customer + thread + attachment + email_reply todo + notification
+    const inbHeaders = signInbound(inboundSecret, rawInb, { eventId: 'evt_em_test_001' });
+    const okInb = await fetch(`${srv.base}/api/email/inbound`, { method: 'POST', headers: inbHeaders, body: rawInb });
+    assert.equal(okInb.status, 200);
+    const inbData = await okInb.json();
+    assert.equal(inbData.ok, true);
+    assert.equal(inbData.duplicate, false);
+    assert.equal(inbData.storeId, 's0010');
+    assert.equal(inbData.attachmentCount, 1);
+    assert.ok(inbData.todoId);
+
+    // Replay same eventId is strictly idempotent
+    const dupInb = await (await fetch(`${srv.base}/api/email/inbound`, { method: 'POST', headers: inbHeaders, body: rawInb })).json();
+    assert.equal(dupInb.duplicate, true);
+
+    // 3. RBAC checks: isolated scrm_tech_sid -> 401, main tech scrm_sid -> 403, lijun cannot see s0010 thread, mango & admin CAN
+    assert.equal((await fetch(`${srv.base}/api/crm/emails/threads`, { headers: { Cookie: techCookie } })).status, 401);
+    const techMainCookie = await loginCookie(srv.base, 'tech', 'TechPass123!');
+    assert.equal((await fetch(`${srv.base}/api/crm/emails/threads`, { headers: { Cookie: techMainCookie } })).status, 403);
+    const lijunThreads = await (await fetch(`${srv.base}/api/crm/emails/threads`, { headers: { Cookie: lijunCookie } })).json();
+    assert.equal(lijunThreads.total, 0);
+    const lijunDetail = await fetch(`${srv.base}/api/crm/emails/threads/${encodeURIComponent(inbData.threadId)}`, { headers: { Cookie: lijunCookie } });
+    assert.equal(lijunDetail.status, 403);
+
+    const mangoThreads = await (await fetch(`${srv.base}/api/crm/emails/threads?filter=awaiting`, { headers: { Cookie: mangoCookie } })).json();
+    assert.equal(mangoThreads.total, 1);
+    assert.equal(mangoThreads.counts.awaiting, 1);
+    assert.equal(mangoThreads.counts.unread, 1);
+
+    const adminThreads = await (await fetch(`${srv.base}/api/crm/emails/threads`, { headers: { Cookie: adminCookie } })).json();
+    assert.equal(adminThreads.total, 1);
+
+    // 4. Customer email list + attachment download RBAC + translation caching
+    const custEmails = await (await fetch(`${srv.base}/api/crm/customers/${encodeURIComponent(inbData.customerId)}/emails`, { headers: { Cookie: mangoCookie } })).json();
+    assert.equal(custEmails.threads.length, 1);
+    const firstMsg = custEmails.threads[0].messages[0];
+    assert.equal(firstMsg.attachments.length, 1);
+    const attId = firstMsg.attachments[0].id;
+    assert.equal((await fetch(`${srv.base}/api/crm/emails/attachments/${encodeURIComponent(attId)}`, { headers: { Cookie: lijunCookie } })).status, 403);
+    const attRes = await fetch(`${srv.base}/api/crm/emails/attachments/${encodeURIComponent(attId)}`, { headers: { Cookie: mangoCookie } });
+    assert.equal(attRes.status, 200);
+    assert.equal(attRes.headers.get('x-content-type-options'), 'nosniff');
+    assert.equal(await attRes.text(), 'TRACK-123');
+
+    const tr1 = await (await fetch(`${srv.base}/api/crm/emails/messages/${encodeURIComponent(firstMsg.id)}/translate`, {
+      method: 'POST',
+      headers: { Cookie: mangoCookie, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ to: '中文' }),
+    })).json();
+    assert.equal(tr1.cached, false);
+    assert.match(tr1.translatedText, /^\[中文\] Hi Jessica/);
+    const tr2 = await (await fetch(`${srv.base}/api/crm/emails/messages/${encodeURIComponent(firstMsg.id)}/translate`, {
+      method: 'POST',
+      headers: { Cookie: mangoCookie, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ to: '中文' }),
+    })).json();
+    assert.equal(tr2.cached, true);
+
+    // 5. Reply via English name prefix (jessica@dalhoben.com) with attachment + threading headers + auto-resolve email_reply todo
+    const sendRes = await fetch(`${srv.base}/api/crm/customers/${encodeURIComponent(inbData.customerId)}/emails/send`, {
+      method: 'POST',
+      headers: { Cookie: mangoCookie, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        threadId: inbData.threadId,
+        storeId: 's0010',
+        agentEnglishName: 'Jessica',
+        text: 'Hi Alice, your parcel arrives tomorrow!',
+        attachments: [
+          { filename: 'invoice.pdf', contentType: 'application/pdf', contentBase64: Buffer.from('%PDF-1.4').toString('base64') },
+        ],
+      }),
+    });
+    assert.equal(sendRes.status, 200);
+    const sendJson = await sendRes.json();
+    assert.equal(sendJson.sender.address, 'jessica@dalhoben.com');
+    assert.equal(srv.cfRequests.length, 1);
+    const cfCall = srv.cfRequests[0];
+    assert.match(cfCall.url, /\/accounts\/abcdef0123456789abcdef0123118c08\/email\/sending\/send$/);
+    assert.deepEqual(cfCall.body.from, { address: 'jessica@dalhoben.com', name: 'Jessica (Dalhoben)' });
+    assert.equal(cfCall.body.reply_to, 'jessica@dalhoben.com');
+    assert.equal(cfCall.body.headers['In-Reply-To'], '<buyer-msg-001@example.com>');
+    assert.equal(cfCall.body.headers['List-Unsubscribe-Post'], 'List-Unsubscribe=One-Click');
+    assert.equal(cfCall.body.attachments.length, 1);
+    assert.equal(cfCall.body.attachments[0].filename, 'invoice.pdf');
+
+    // email_reply todo auto-resolved after reply
+    const todosAfter = await (await fetch(`${srv.base}/api/crm/todos?status=active`, { headers: { Cookie: mangoCookie } })).json();
+    assert.equal(todosAfter.items.filter((t) => t.kind === 'email_reply').length, 0);
+
+    // 6. Follow-up inbound email with In-Reply-To merges into SAME thread
+    const followRaw = JSON.stringify({
+      fromEmail: 'alice.buyer@example.com',
+      fromName: 'Alice Buyer',
+      toEmail: 'jessica@dalhoben.com',
+      subject: 'Re: Question about my order #9981',
+      messageId: '<buyer-msg-002@example.com>',
+      inReplyTo: cfCall.body.headers['Message-ID'],
+      text: 'Awesome, thank you!',
+    });
+    const followRes = await (await fetch(`${srv.base}/api/email/inbound`, {
+      method: 'POST',
+      headers: signInbound(inboundSecret, followRaw, { eventId: 'evt_em_test_002' }),
+      body: followRaw,
+    })).json();
+    assert.equal(followRes.threadId, inbData.threadId);
+
+    // 7. Toggle read/unread
+    const rdRes = await (await fetch(`${srv.base}/api/crm/emails/threads/${encodeURIComponent(inbData.threadId)}/read`, {
+      method: 'POST',
+      headers: { Cookie: mangoCookie, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ unread: false }),
+    })).json();
+    assert.equal(rdRes.unreadCount, 0);
+
+    // 8. RFC 8058 public one-click unsubscribe hard-locks future sends (409 EMAIL_UNSUBSCRIBED)
+    const unsubHdr = cfCall.body.headers['List-Unsubscribe'];
+    const tokenMatch = unsubHdr.match(/[?&]t=([^&>]+)/);
+    assert.ok(tokenMatch, 'expected signed List-Unsubscribe token');
+    const unsubPage = await fetch(`${srv.base}/api/email/unsubscribe?t=${tokenMatch[1]}`);
+    assert.equal(unsubPage.status, 200);
+    assert.match(await unsubPage.text(), /unsubscribed/i);
+
+    const blockedSend = await fetch(`${srv.base}/api/crm/customers/${encodeURIComponent(inbData.customerId)}/emails/send`, {
+      method: 'POST',
+      headers: { Cookie: mangoCookie, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ storeId: 's0010', subject: 'Follow up', text: 'Checking in' }),
+    });
+    assert.equal(blockedSend.status, 409);
+    assert.equal((await blockedSend.json()).code, 'EMAIL_UNSUBSCRIBED');
+
+    // Manual unblock succeeds and allows sending with custom English name prefix
+    const unblock = await (await fetch(`${srv.base}/api/crm/emails/suppression`, {
+      method: 'POST',
+      headers: { Cookie: mangoCookie, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ email: 'alice.buyer@example.com', suppressed: false, reason: 'buyer asked on WA' }),
+    })).json();
+    assert.equal(unblock.suppressed, false);
+
+    const resent = await (await fetch(`${srv.base}/api/crm/customers/${encodeURIComponent(inbData.customerId)}/emails/send`, {
+      method: 'POST',
+      headers: { Cookie: mangoCookie, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ storeId: 's0010', senderPrefix: 'claire', subject: 'Follow up', text: 'Here is your receipt' }),
+    })).json();
+    assert.equal(resent.ok, true);
+    assert.equal(resent.sender.address, 'claire@dalhoben.com');
+
+    // 9. Health audit includes email counters cleanly with 0 errors
+    const audit = auditCrmDb(dir);
+    assert.equal(audit.errors.length, 0);
+    assert.equal(audit.emailThreads, 2);
+    assert.equal(audit.emailMessages, 4);
+    assert.equal(audit.emailChannelsEnabled, 1);
+  } finally {
+    if (srv) await srv.close();
+    cleanupDir(dir);
+  }
+});
+
+test('auto-detects inbound "unsubscribe" reply and hard-bounce DSN without creating MAILER-DAEMON customer', async () => {
+  const dir = makeTempDir();
+  let srv;
+  try {
+    srv = await startTestServer(dir);
+    const rotated = crmEmail.rotateInboundSecret(dir, { by: 'test' });
+
+    const unsubRaw = JSON.stringify({
+      fromEmail: 'optout@example.com',
+      toEmail: 'support@sarnovea.com',
+      subject: 'Re: Welcome',
+      text: 'Please unsubscribe me.\n\nOn Tue, Sarnovea wrote:\n> Hello',
+    });
+    const r1 = await (await fetch(`${srv.base}/api/email/inbound`, {
+      method: 'POST',
+      headers: signInbound(rotated.secret, unsubRaw, { eventId: 'evt_optout_1' }),
+      body: unsubRaw,
+    })).json();
+    assert.equal(r1.isAutoUnsub, true);
+    assert.equal(r1.todoId, null);
+    assert.ok(srv.hub.service.isEmailSuppressed('optout@example.com', 's0006'));
+
+    // Hard bounce DSN does NOT create a MAILER-DAEMON customer when unmatched
+    const dsnRaw = JSON.stringify({
+      fromEmail: 'MAILER-DAEMON@mx.example.net',
+      toEmail: 'support@sarnovea.com',
+      subject: 'Delivery Status Notification (Failure)',
+      text: '550 5.1.1 User unknown: ghost@nowhere.invalid',
+    });
+    const r2 = await (await fetch(`${srv.base}/api/email/inbound`, {
+      method: 'POST',
+      headers: signInbound(rotated.secret, dsnRaw, { eventId: 'evt_dsn_1' }),
+      body: dsnRaw,
+    })).json();
+    assert.equal(r2.bouncedUnmatched, true);
+    const db = openCrmDb(path.join(dir, 'crm.db'));
+    const daemonCust = db.prepare(`SELECT id FROM crm_customers WHERE lower(primary_email) LIKE 'mailer-daemon%'`).get();
+    db.close();
+    assert.equal(daemonCust, undefined);
+  } finally {
+    if (srv) await srv.close();
+    cleanupDir(dir);
+  }
+});
+
+test('Cloudflare Email Worker zero-dep script parses valid ES module syntax & MIME multipart structure', async () => {
+  const script = crmEmail.readWorkerScript();
+  assert.ok(script.length > 2000);
+  assert.ok(script.includes('export default'));
+  assert.ok(script.includes('X-Hub-Signature'));
+  assert.ok(script.includes('parseMimeEntity'));
+  // Load via dynamic ESM data URL in Node 24 to syntax-verify + execute real email() handler with mock fetch
+  const mod = await import(`data:text/javascript;base64,${Buffer.from(script, 'utf8').toString('base64')}`);
+  const posted = [];
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = async (url, init) => {
+    posted.push({ url, headers: init.headers, body: init.body });
+    return new Response(JSON.stringify({ ok: true }), { status: 200 });
+  };
+  try {
+    const boundary = '----=_Part_12345';
+    const rawMime = [
+      'From: "=?UTF-8?B?QWxpY2UgQ2hlbg==?=" <alice@example.com>',
+      'To: jessica@dalhoben.com',
+      'Subject: =?UTF-8?B?T3JkZXIgIzEwMSB1cGRhdGU=?=',
+      'Message-ID: <mime-001@example.com>',
+      'In-Reply-To: <prev-001@dalhoben.com>',
+      `Content-Type: multipart/mixed; boundary="${boundary}"`,
+      '',
+      `--${boundary}`,
+      'Content-Type: text/plain; charset=utf-8',
+      'Content-Transfer-Encoding: quoted-printable',
+      '',
+      'Hello Jessica=2C please check my order!',
+      `--${boundary}`,
+      'Content-Type: text/plain; name="note.txt"',
+      'Content-Disposition: attachment; filename="note.txt"',
+      'Content-Transfer-Encoding: base64',
+      '',
+      Buffer.from('ATTACH_OK').toString('base64'),
+      `--${boundary}--`,
+    ].join('\r\n');
+    await mod.default.email(
+      {
+        from: 'alice@example.com',
+        to: 'jessica@dalhoben.com',
+        raw: new Blob([rawMime]).stream(),
+        headers: new Headers({ 'message-id': '<mime-001@example.com>', 'in-reply-to': '<prev-001@dalhoben.com>' }),
+        forward: async () => {},
+      },
+      { SCRM_INBOUND_URL: 'https://scrm.lunhuiyan.com/api/email/inbound', SCRM_EMAIL_SECRET: 'test-secret-0123456789abcdef0123456789' }
+    );
+    assert.equal(posted.length, 1);
+    const bodyObj = JSON.parse(posted[0].body);
+    assert.equal(bodyObj.fromName, 'Alice Chen');
+    assert.equal(bodyObj.fromEmail, 'alice@example.com');
+    assert.equal(bodyObj.toEmail, 'jessica@dalhoben.com');
+    assert.equal(bodyObj.subject, 'Order #101 update');
+    assert.equal(bodyObj.text.trim(), 'Hello Jessica, please check my order!');
+    assert.equal(bodyObj.attachments.length, 1);
+    assert.equal(bodyObj.attachments[0].filename, 'note.txt');
+    assert.equal(Buffer.from(bodyObj.attachments[0].contentBase64, 'base64').toString('utf8'), 'ATTACH_OK');
+    // Verify HMAC signature produced by Worker matches crmEmail.verifyInboundHmac!
+    const v = crmEmail.verifyInboundHmac({
+      headers: Object.fromEntries(Object.entries(posted[0].headers).map(([k, val]) => [k.toLowerCase(), val])),
+      rawBody: posted[0].body,
+      envSecret: 'test-secret-0123456789abcdef0123456789',
+    });
+    assert.equal(v.ok, true);
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});

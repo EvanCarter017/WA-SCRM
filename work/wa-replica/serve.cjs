@@ -80,11 +80,12 @@ const SPA_ROUTE_PATTERNS = [
   /^\/new-customer$/,
   /^\/(?:dashboard|numbers|chat-records|tags|tag-stats|materials|prices|ai|team|members)$/,
   /^\/inbox(?:\/[^/]+)?$/,
+  /^\/emails(?:\/[^/]+)?$/,
   /^\/customers(?:\/[^/]+)?$/,
   /^\/followups(?:\/(?:todo|closed|history))?$/,
   /^\/master(?:\/(?:overview|inspect|directory|shared|materials|admin))?$/,
   /^\/master\/sites\/[a-z0-9][a-z0-9-]*(?:\/chat\/[^/]+)?$/,
-  /^\/tech(?:\/(?:ai|usage|ops|proxies|jumps|sso|system))?$/,
+  /^\/tech(?:\/(?:ai|usage|ops|proxies|email|jumps|sso|system))?$/,
 ];
 const isSpaRoute = pathname => SPA_ROUTE_PATTERNS.some(re => re.test(pathname));
 

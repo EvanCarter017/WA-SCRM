@@ -1,0 +1,1278 @@
+// Unified SQLite service layer for Phase 3 (SCRM-007) embedded 1-on-1 Email Workbench.
+// Shares crm.db customers, touchpoints, todos (kind='email_reply'), notifications, timeline, and WS broadcasts.
+'use strict';
+
+const crypto = require('node:crypto');
+const { withTransaction } = require('./crm-hub-db.cjs');
+const { normalizeDomain, normalizeEmail, safeJsonParse, parseIsoMs } = require('./crm-hub-shared.cjs');
+const crmEmail = require('./crm-email.cjs');
+
+function createCrmEmailService({ db, dataDir = '', helpers = {}, defaultFetchImpl = fetch }) {
+  const {
+    resolveCluster,
+    canUserAccessCustomer,
+    getUserBoundStoreIds,
+    resolveOrUpsertCustomer,
+    addTimeline,
+    listStores,
+    isSupRole,
+    agentKeyOf,
+    resolveStoreNotificationTargets,
+    formatNotificationRow,
+    onBroadcast = () => {},
+    onNotify = () => {},
+  } = helpers;
+
+  function fetchStoresMeta() {
+    try {
+      const rows = typeof listStores === 'function' ? listStores() : [];
+      if (Array.isArray(rows) && rows.length) return rows;
+    } catch {}
+    return [];
+  }
+
+  function isEmailSuppressed(emailRaw, storeId = '') {
+    const email = normalizeEmail(emailRaw);
+    if (!email) return null;
+    const sid = String(storeId || '').trim().toLowerCase();
+    const row = db.prepare(`
+      SELECT * FROM crm_email_suppressions
+      WHERE email = ? AND (store_id = '' OR store_id = ?)
+      ORDER BY CASE WHEN store_id = ? THEN 0 ELSE 1 END, created_at DESC
+      LIMIT 1
+    `).get(email, sid, sid);
+    if (!row) return null;
+    return {
+      email: row.email,
+      storeId: row.store_id,
+      reason: row.reason,
+      source: row.source,
+      actor: row.actor,
+      createdAt: row.created_at,
+    };
+  }
+
+  function listSuppressionsForEmails(emails = []) {
+    const clean = Array.from(new Set((emails || []).map(normalizeEmail).filter(Boolean)));
+    if (!clean.length) return [];
+    const ph = clean.map(() => '?').join(', ');
+    return db.prepare(`SELECT * FROM crm_email_suppressions WHERE email IN (${ph}) ORDER BY created_at DESC`).all(...clean).map((r) => ({
+      email: r.email,
+      storeId: r.store_id,
+      reason: r.reason,
+      source: r.source,
+      actor: r.actor,
+      createdAt: r.created_at,
+    }));
+  }
+
+  function formatAttachmentRow(r) {
+    return {
+      id: r.id,
+      messageId: r.message_id,
+      filename: r.filename,
+      contentType: r.content_type,
+      sizeBytes: Number(r.size_bytes) || 0,
+      blocked: Boolean(r.blocked),
+      skippedReason: r.skipped_reason || '',
+      hasFile: Boolean(r.storage_key),
+      isImage: !r.blocked && Boolean(r.storage_key) && crmEmail.SAFE_INLINE_IMAGE_TYPES.has(String(r.content_type || '').toLowerCase()),
+      url: r.storage_key ? `/api/crm/emails/attachments/${encodeURIComponent(r.id)}` : '',
+    };
+  }
+
+  function formatMessageRow(r, attachments = []) {
+    return {
+      id: r.id,
+      threadId: r.thread_id,
+      customerId: r.customer_id,
+      storeId: r.store_id,
+      direction: r.direction,
+      status: r.status,
+      fromEmail: r.from_email,
+      fromName: r.from_name,
+      toEmail: r.to_email,
+      replyTo: r.reply_to || '',
+      subject: r.subject,
+      rfcMessageId: r.rfc_message_id || '',
+      inReplyTo: r.in_reply_to || '',
+      textBody: r.text_body || '',
+      htmlBody: r.html_body || '',
+      snippet: r.snippet || '',
+      translatedText: r.translated_text || '',
+      translatedLang: r.translated_lang || '',
+      providerMessageId: r.provider_message_id || '',
+      errorText: r.error_text || '',
+      senderUser: r.sender_user || '',
+      senderPrefix: r.sender_prefix || '',
+      attachments,
+      occurredAt: r.occurred_at,
+      createdAt: r.created_at,
+    };
+  }
+
+  function formatThreadRow(r, custRow = null, suppressedInfo = null) {
+    return {
+      id: r.id,
+      customerId: resolveCluster(r.customer_id).rootId || r.customer_id,
+      customerName: custRow?.name || r.customer_name || r.customer_email || '',
+      customerEmail: r.customer_email || custRow?.primary_email || '',
+      customerPhone: custRow?.primary_phone || null,
+      customerTier: custRow?.tier || 'D',
+      storeId: r.store_id,
+      storeDomain: r.store_domain,
+      subject: r.subject || '(No Subject)',
+      lastSnippet: r.last_snippet || '',
+      lastDirection: r.last_direction || 'inbound',
+      lastFromEmail: r.last_from_email || '',
+      lastToEmail: r.last_to_email || '',
+      lastRfcMessageId: r.last_rfc_message_id || '',
+      lastMessageAt: r.last_message_at || r.updated_at,
+      messageCount: Number(r.message_count) || 0,
+      unreadCount: Number(r.unread_count) || 0,
+      awaitingReply: Boolean(r.awaiting_reply),
+      status: r.status || 'open',
+      suppressed: Boolean(suppressedInfo),
+      suppression: suppressedInfo || null,
+      updatedAt: r.updated_at,
+      createdAt: r.created_at,
+    };
+  }
+
+  function getCustomerEmailSummary(memberIds = [], emails = []) {
+    const ids = Array.isArray(memberIds) ? memberIds.filter(Boolean) : [];
+    let agg = null;
+    if (ids.length) {
+      const ph = ids.map(() => '?').join(', ');
+      agg = db.prepare(`
+        SELECT
+          COUNT(*) AS thread_count,
+          COALESCE(SUM(message_count), 0) AS message_count,
+          COALESCE(SUM(unread_count), 0) AS unread_count,
+          COALESCE(SUM(CASE WHEN awaiting_reply = 1 THEN 1 ELSE 0 END), 0) AS awaiting_count,
+          MAX(last_message_at) AS last_email_at
+        FROM crm_email_threads
+        WHERE customer_id IN (${ph})
+      `).get(...ids);
+    }
+    const supps = listSuppressionsForEmails(emails);
+    const primarySup = supps[0] || null;
+    return {
+      threadCount: Number(agg?.thread_count) || 0,
+      messageCount: Number(agg?.message_count) || 0,
+      unreadCount: Number(agg?.unread_count) || 0,
+      awaitingReplyCount: Number(agg?.awaiting_count) || 0,
+      lastEmailAt: agg?.last_email_at || null,
+      suppressed: Boolean(primarySup),
+      suppressedReason: primarySup?.reason || '',
+    };
+  }
+
+  function buildAvailableChannelsForUser(user, customerStoreIds = []) {
+    const stores = fetchStoresMeta();
+    const pub = crmEmail.listPublicChannels(dataDir, stores);
+    const bound = getUserBoundStoreIds(user);
+    const allowedSet = bound === null
+      ? null
+      : new Set([...bound, ...(customerStoreIds || []).filter(Boolean)]);
+    const channels = pub.channels
+      .filter((ch) => allowedSet === null || allowedSet.has(ch.storeId))
+      .map((ch) => ({
+        storeId: ch.storeId,
+        storeDomain: ch.storeDomain,
+        emailDomain: ch.emailDomain,
+        enabled: ch.enabled,
+        configured: ch.configured,
+        fromPrefix: ch.fromPrefix,
+        defaultFromEmail: ch.defaultFromEmail,
+        fromName: ch.fromName,
+        replyTo: ch.replyTo,
+        useAgentEnglishName: ch.useAgentEnglishName,
+        effectiveUseEnglish: ch.effectiveUseEnglish,
+        mediaBuyerLabel: ch.mediaBuyerLabel,
+        // v2 can send via s0001 root domain if v2 itself has no override
+        inheritedFrom: (!ch.enabled && ch.storeId === 'v2' && pub.channels.some((x) => x.storeId === 's0001' && x.enabled)) ? 's0001' : null,
+      }))
+      .map((ch) => (ch.inheritedFrom ? { ...ch, enabled: true, configured: true } : ch));
+
+    let defaultStoreId = '';
+    for (const sid of customerStoreIds || []) {
+      const hit = channels.find((c) => c.storeId === sid && c.enabled);
+      if (hit) { defaultStoreId = hit.storeId; break; }
+    }
+    if (!defaultStoreId) {
+      const firstCustomer = channels.find((c) => (customerStoreIds || []).includes(c.storeId));
+      const firstEnabled = channels.find((c) => c.enabled);
+      defaultStoreId = firstEnabled?.storeId || firstCustomer?.storeId || channels[0]?.storeId || '';
+    }
+
+    return {
+      channels,
+      defaultStoreId,
+      globalPolicy: {
+        defaultPrefix: pub.global.defaultPrefix,
+        useAgentEnglishName: pub.global.useAgentEnglishName,
+        allowAgentPrefixOverride: pub.global.allowAgentPrefixOverride,
+        maxAttachmentBytes: pub.global.maxAttachmentBytes,
+        maxAttachments: pub.global.maxAttachments,
+      },
+    };
+  }
+
+  function loadMessagesForThreads(threadIds = []) {
+    if (!threadIds.length) return new Map();
+    const ph = threadIds.map(() => '?').join(', ');
+    const msgRows = db.prepare(`
+      SELECT * FROM crm_email_messages
+      WHERE thread_id IN (${ph})
+      ORDER BY occurred_at ASC, created_at ASC
+    `).all(...threadIds);
+    const msgIds = msgRows.map((m) => m.id);
+    const attByMsg = new Map();
+    if (msgIds.length) {
+      const aph = msgIds.map(() => '?').join(', ');
+      const attRows = db.prepare(`
+        SELECT * FROM crm_email_attachments
+        WHERE message_id IN (${aph})
+        ORDER BY created_at ASC
+      `).all(...msgIds);
+      for (const a of attRows) {
+        const list = attByMsg.get(a.message_id) || [];
+        list.push(formatAttachmentRow(a));
+        attByMsg.set(a.message_id, list);
+      }
+    }
+    const byThread = new Map();
+    for (const m of msgRows) {
+      const list = byThread.get(m.thread_id) || [];
+      list.push(formatMessageRow(m, attByMsg.get(m.id) || []));
+      byThread.set(m.thread_id, list);
+    }
+    return byThread;
+  }
+
+  function emitEmailNotifications({ rootId, storeId, storeDomain, threadId, custName, subject, snippet, refKey, nowIso }) {
+    const targets = typeof resolveStoreNotificationTargets === 'function'
+      ? resolveStoreNotificationTargets(storeId, storeDomain)
+      : [];
+    const recipients = targets.length > 0 ? targets : [''];
+    const title = `收到客户邮件 · ${custName || '客户'}`;
+    const detail = `${subject || '(无主题)'}${snippet ? ` — ${snippet.slice(0, 80)}` : ''}`;
+    const payload = {
+      threadId,
+      customerId: rootId,
+      customerName: custName || '',
+      storeId,
+      storeDomain,
+      subject: subject || '(无主题)',
+      eventKind: 'email_inbound',
+      occurredAt: nowIso,
+    };
+    const emitted = [];
+    for (const targetOwner of recipients) {
+      if (refKey) {
+        const dup = db.prepare(`
+          SELECT id FROM crm_notifications
+          WHERE customer_id = ? AND target_owner = ? AND ref_key = ?
+          LIMIT 1
+        `).get(rootId, targetOwner, refKey);
+        if (dup) continue;
+      }
+      const nid = `ntf_${crypto.randomUUID().replace(/-/g, '')}`;
+      db.prepare(`
+        INSERT INTO crm_notifications(
+          id, kind, customer_id, store_id, target_owner, is_broadcast, status,
+          title, detail, payload_json, ref_key, created_at, updated_at
+        ) VALUES (?, 'email_inbound', ?, ?, ?, 0, 'pending', ?, ?, ?, ?, ?, ?)
+      `).run(nid, rootId, storeId, targetOwner, title, detail, JSON.stringify(payload), refKey || '', nowIso, nowIso);
+      const row = db.prepare(`SELECT * FROM crm_notifications WHERE id = ?`).get(nid);
+      if (row) {
+        const formatted = typeof formatNotificationRow === 'function' ? formatNotificationRow(row) : row;
+        emitted.push({
+          target: { targetOwner, targetOwners: targetOwner ? [targetOwner] : [], customerId: rootId },
+          notification: formatted,
+        });
+      }
+    }
+    return emitted;
+  }
+
+  function ingestInboundEmail(payload = {}, { eventId: headerEventId = '' } = {}) {
+    const nowIso = new Date().toISOString();
+    const occurredAtRaw = payload.receivedAt || payload.occurredAt || nowIso;
+    const occurredMs = parseIsoMs(occurredAtRaw);
+    const occurredAt = Number.isFinite(occurredMs) && occurredMs > 0 ? new Date(occurredMs).toISOString() : nowIso;
+
+    const fromEmail = normalizeEmail(payload.replyTo || payload.fromEmail || payload.envelopeFrom);
+    const rawFromEmail = normalizeEmail(payload.fromEmail || payload.envelopeFrom);
+    const toEmail = normalizeEmail(payload.toEmail || payload.headerTo);
+    if (!rawFromEmail && !fromEmail) {
+      throw Object.assign(new Error('缺少有效发件人邮箱 fromEmail'), { status: 400, code: 'INVALID_EMAIL' });
+    }
+    if (!toEmail) {
+      throw Object.assign(new Error('缺少有效收件人邮箱 toEmail'), { status: 400, code: 'INVALID_EMAIL' });
+    }
+
+    const rfcMessageId = crmEmail.normalizeMessageId(payload.messageId || '');
+    const inReplyTo = crmEmail.normalizeMessageId(payload.inReplyTo || '');
+    const refIds = Array.from(new Set([
+      ...(inReplyTo ? [inReplyTo] : []),
+      ...crmEmail.extractMessageIds(payload.references || ''),
+    ]));
+    const subject = crmEmail.stripHeaderCtl(payload.subject || '(No Subject)', 240) || '(No Subject)';
+    const subjectNorm = crmEmail.normalizeSubject(subject);
+    const fromName = crmEmail.stripHeaderCtl(payload.fromName || '', 120);
+    const htmlBody = typeof payload.html === 'string' ? payload.html.slice(0, 300_000) : '';
+    const textBodyRaw = typeof payload.text === 'string' ? payload.text.slice(0, 300_000) : '';
+    const textBody = textBodyRaw.trim() ? textBodyRaw.trim() : crmEmail.htmlToPlainText(htmlBody).slice(0, 300_000);
+    const snippet = textBody.replace(/\s+/g, ' ').trim().slice(0, 200) || subject.slice(0, 120);
+
+    const eventId = crmEmail.stripHeaderCtl(headerEventId || payload.eventId || '', 160)
+      || `evt_em_in_${crypto.createHash('sha256').update(rfcMessageId || `${rawFromEmail}|${toEmail}|${subject}|${occurredAt}`).digest('hex').slice(0, 32)}`;
+
+    // Decode & validate inbound attachments BEFORE opening SQLite write transaction
+    const decodedAtts = crmEmail.validateAndDecodeAttachments(payload.attachments || [], {
+      direction: 'inbound',
+      maxCount: crmEmail.DEFAULT_MAX_ATTACHMENTS_IN,
+      maxBytes: crmEmail.DEFAULT_MAX_ATTACHMENT_BYTES,
+      maxTotalBytes: crmEmail.DEFAULT_MAX_TOTAL_BYTES,
+    });
+
+    const isHardBounce = crmEmail.autoDetectHardBounce({
+      fromEmail: rawFromEmail || fromEmail,
+      subject,
+      text: textBody,
+      headers: payload.headers || {},
+    });
+    const isAutoUnsub = !isHardBounce && crmEmail.autoDetectUnsubscribeIntent({ subject, text: textBody });
+
+    const stores = fetchStoresMeta();
+    const explicitSid = String(payload.storeId || '').trim().toLowerCase();
+    const explicitStore = explicitSid ? stores.find((s) => (s.storeId || s.store_id) === explicitSid) : null;
+    const matchedStore = explicitStore
+      ? {
+          storeId: explicitStore.storeId || explicitStore.store_id,
+          storeDomain: normalizeDomain(explicitStore.storeDomain || explicitStore.store_domain || ''),
+          assignedSite: explicitStore.assignedSite || explicitStore.assigned_site || '',
+          mediaBuyer: explicitStore.mediaBuyer || explicitStore.media_buyer || '',
+        }
+      : (crmEmail.matchStoreByRecipientDomain(toEmail, stores) || {
+          storeId: explicitSid || 'unmapped',
+          storeDomain: normalizeDomain(toEmail.split('@')[1] || ''),
+          assignedSite: '',
+          mediaBuyer: '',
+        });
+
+    let outcome = null;
+    let savedFiles = [];
+    try {
+      outcome = withTransaction(db, () => {
+        // 1. Idempotency via crm_processed_events
+        const dupEvt = db.prepare(`SELECT event_id FROM crm_processed_events WHERE event_id = ?`).get(eventId);
+        if (dupEvt) return { ok: true, duplicate: true, eventId };
+        if (rfcMessageId) {
+          const dupMsg = db.prepare(`SELECT id, thread_id, customer_id FROM crm_email_messages WHERE rfc_message_id = ? LIMIT 1`).get(rfcMessageId);
+          if (dupMsg) {
+            db.prepare(`INSERT OR IGNORE INTO crm_processed_events(event_id, source, event_type, received_at) VALUES (?, 'email_worker', 'email.inbound', ?)`).run(eventId, nowIso);
+            return { ok: true, duplicate: true, eventId, messageId: dupMsg.id, threadId: dupMsg.thread_id, customerId: dupMsg.customer_id };
+          }
+        }
+        db.prepare(`INSERT INTO crm_processed_events(event_id, source, event_type, received_at) VALUES (?, 'email_worker', 'email.inbound', ?)`).run(eventId, nowIso);
+
+        // 2. Match existing thread by In-Reply-To / References
+        let existingThread = null;
+        if (refIds.length) {
+          const rph = refIds.map(() => '?').join(', ');
+          const hitMsg = db.prepare(`
+            SELECT thread_id FROM crm_email_messages
+            WHERE rfc_message_id IN (${rph})
+            ORDER BY occurred_at DESC LIMIT 1
+          `).get(...refIds);
+          if (hitMsg?.thread_id) {
+            existingThread = db.prepare(`SELECT * FROM crm_email_threads WHERE id = ?`).get(hitMsg.thread_id) || null;
+          }
+        }
+
+        // 3. For hard bounce, resolve target customer/email from original thread instead of creating MAILER-DAEMON customer
+        let rootId = '';
+        let customerEmail = fromEmail || rawFromEmail;
+        let custName = fromName || customerEmail;
+        if (isHardBounce) {
+          if (existingThread) {
+            rootId = resolveCluster(existingThread.customer_id).rootId || existingThread.customer_id;
+            customerEmail = existingThread.customer_email || customerEmail;
+            const cr = db.prepare(`SELECT name FROM crm_customers WHERE id = ?`).get(rootId);
+            if (cr?.name) custName = cr.name;
+          } else {
+            // Best-effort match bounced recipient email mentioned in DSN body
+            const mEmails = textBody.match(/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g) || [];
+            for (const cand of mEmails) {
+              const norm = normalizeEmail(cand);
+              if (!norm || norm === toEmail || norm === rawFromEmail || norm.endsWith(`@${matchedStore.storeDomain}`)) continue;
+              const hitId = db.prepare(`SELECT customer_id FROM crm_customer_identities WHERE kind = 'email' AND normalized_value = ?`).get(norm);
+              if (hitId?.customer_id) {
+                rootId = resolveCluster(hitId.customer_id).rootId;
+                customerEmail = norm;
+                existingThread = db.prepare(`SELECT * FROM crm_email_threads WHERE customer_id = ? ORDER BY last_message_at DESC LIMIT 1`).get(rootId) || null;
+                break;
+              }
+            }
+          }
+          if (customerEmail && customerEmail !== rawFromEmail) {
+            db.prepare(`
+              INSERT OR REPLACE INTO crm_email_suppressions(email, store_id, reason, source, actor, created_at)
+              VALUES (?, '', 'hard_bounce', 'auto_dsn', 'system', ?)
+            `).run(customerEmail, nowIso);
+          }
+          if (!rootId) {
+            return { ok: true, duplicate: false, eventId, bouncedUnmatched: true };
+          }
+        } else {
+          const up = resolveOrUpsertCustomer({
+            email: customerEmail,
+            name: fromName || undefined,
+            storeId: matchedStore.storeId !== 'unmapped' ? matchedStore.storeId : undefined,
+            storeDomain: matchedStore.storeDomain || undefined,
+            mediaBuyer: matchedStore.mediaBuyer || undefined,
+            nowIso: occurredAt,
+          });
+          rootId = resolveCluster(up.customerId).rootId || up.customerId;
+          const cr = db.prepare(`SELECT name, primary_email FROM crm_customers WHERE id = ?`).get(rootId);
+          custName = cr?.name || fromName || customerEmail;
+        }
+
+        const { memberIds } = resolveCluster(rootId);
+        const effStoreId = existingThread?.store_id || matchedStore.storeId;
+        const effStoreDomain = existingThread?.store_domain || matchedStore.storeDomain;
+
+        // 4. Fallback thread match by (cluster + store + normalized subject)
+        if (!existingThread && subjectNorm && memberIds.length) {
+          const mph = memberIds.map(() => '?').join(', ');
+          existingThread = db.prepare(`
+            SELECT * FROM crm_email_threads
+            WHERE customer_id IN (${mph}) AND store_id = ? AND subject_norm = ?
+            ORDER BY last_message_at DESC LIMIT 1
+          `).get(...memberIds, effStoreId, subjectNorm) || null;
+        }
+
+        const threadId = existingThread ? existingThread.id : `eth_${crypto.randomBytes(12).toString('hex')}`;
+        const msgId = `emsg_${crypto.randomBytes(12).toString('hex')}`;
+        const msgStatus = isHardBounce ? 'bounced' : 'received';
+
+        if (!existingThread) {
+          db.prepare(`
+            INSERT INTO crm_email_threads(
+              id, customer_id, customer_email, store_id, store_domain, subject, subject_norm,
+              last_snippet, last_direction, last_from_email, last_to_email, last_rfc_message_id,
+              last_message_at, message_count, unread_count, awaiting_reply, status, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'inbound', ?, ?, ?, ?, 1, ?, ?, 'open', ?, ?)
+          `).run(
+            threadId, rootId, customerEmail, effStoreId, effStoreDomain, subject, subjectNorm,
+            snippet, rawFromEmail || customerEmail, toEmail, rfcMessageId,
+            occurredAt, isHardBounce ? 0 : 1, (isHardBounce || isAutoUnsub) ? 0 : 1, nowIso, nowIso
+          );
+        } else {
+          db.prepare(`
+            UPDATE crm_email_threads SET
+              customer_id = ?,
+              last_snippet = ?,
+              last_direction = 'inbound',
+              last_from_email = ?,
+              last_to_email = ?,
+              last_rfc_message_id = CASE WHEN ? <> '' THEN ? ELSE last_rfc_message_id END,
+              last_message_at = ?,
+              message_count = message_count + 1,
+              unread_count = unread_count + ?,
+              awaiting_reply = ?,
+              status = 'open',
+              updated_at = ?
+            WHERE id = ?
+          `).run(
+            rootId, snippet, rawFromEmail || customerEmail, toEmail,
+            rfcMessageId, rfcMessageId, occurredAt,
+            isHardBounce ? 0 : 1, (isHardBounce || isAutoUnsub) ? 0 : 1, nowIso, threadId
+          );
+        }
+
+        db.prepare(`
+          INSERT INTO crm_email_messages(
+            id, thread_id, customer_id, store_id, direction, status,
+            from_email, from_name, to_email, reply_to, subject,
+            rfc_message_id, in_reply_to, references_json,
+            text_body, html_body, snippet, error_text,
+            occurred_at, created_at
+          ) VALUES (?, ?, ?, ?, 'inbound', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        `).run(
+          msgId, threadId, rootId, effStoreId, msgStatus,
+          rawFromEmail || customerEmail, fromName, toEmail, normalizeEmail(payload.replyTo) || '', subject,
+          rfcMessageId, inReplyTo, JSON.stringify(refIds),
+          textBody, htmlBody, snippet, isHardBounce ? 'Hard bounce DSN' : '',
+          occurredAt, nowIso
+        );
+
+        // 5. Persist attachment files (0600) + rows
+        for (const att of decodedAtts) {
+          let storageKey = '';
+          if (att.buffer && dataDir) {
+            storageKey = crmEmail.saveAttachmentBuffer(dataDir, att.id, att.buffer, nowIso);
+            savedFiles.push(storageKey);
+          }
+          db.prepare(`
+            INSERT INTO crm_email_attachments(
+              id, message_id, thread_id, customer_id, filename, content_type,
+              size_bytes, storage_key, sha256, blocked, skipped_reason, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          `).run(
+            att.id, msgId, threadId, rootId, att.filename, att.contentType,
+            att.sizeBytes, storageKey, att.sha256 || '', att.blocked ? 1 : 0, att.skippedReason || '', nowIso
+          );
+        }
+
+        // 6. Auto-unsubscribe hard lock if buyer explicitly replied "unsubscribe" / "退订"
+        if (isAutoUnsub) {
+          db.prepare(`
+            INSERT OR REPLACE INTO crm_email_suppressions(email, store_id, reason, source, actor, created_at)
+            VALUES (?, '', 'reply_unsubscribe', 'inbound_keyword', 'system', ?)
+          `).run(customerEmail, nowIso);
+          addTimeline({
+            customerId: rootId,
+            storeId: effStoreId,
+            category: 'email_suppression',
+            title: '客户回复退订，已自动开启发信硬锁',
+            detail: `${customerEmail} · 主题「${subject}」`,
+            actor: 'system',
+            meta: { threadId, messageId: msgId, email: customerEmail },
+            occurredAt,
+          });
+        }
+
+        // 7. Timeline event
+        addTimeline({
+          customerId: rootId,
+          storeId: effStoreId,
+          category: 'email_inbound',
+          title: isHardBounce ? `邮件硬退信：${subject}` : `收到客户邮件：${subject}`,
+          detail: `${rawFromEmail || customerEmail} → ${toEmail}${snippet ? ` · ${snippet.slice(0, 120)}` : ''}`,
+          actor: customerEmail,
+          meta: { threadId, messageId: msgId, toEmail, fromEmail: rawFromEmail || customerEmail, isHardBounce, isAutoUnsub, attachmentCount: decodedAtts.length },
+          occurredAt,
+        });
+
+        // 8. Touch customer timestamp
+        db.prepare(`UPDATE crm_customers SET updated_at = ? WHERE id = ?`).run(nowIso, rootId);
+
+        // 9. Upsert automated email_reply todo (1 active todo per thread)
+        let todoId = null;
+        if (!isHardBounce && !isAutoUnsub) {
+          const existingTodo = db.prepare(`
+            SELECT id FROM crm_todos
+            WHERE kind = 'email_reply' AND status = 'active' AND ref_checkout_id = ?
+            LIMIT 1
+          `).get(threadId);
+          const todoTitle = `回复客户邮件：${subject.slice(0, 80)}`;
+          const todoDetail = JSON.stringify({
+            threadId,
+            messageId: msgId,
+            fromEmail: customerEmail,
+            toEmail,
+            subject,
+            snippet: snippet.slice(0, 140),
+            storeDomain: effStoreDomain,
+          });
+          if (existingTodo) {
+            todoId = existingTodo.id;
+            db.prepare(`
+              UPDATE crm_todos SET title = ?, detail_json = ?, updated_at = ? WHERE id = ?
+            `).run(todoTitle, todoDetail, nowIso, todoId);
+          } else {
+            todoId = `todo_em_${crypto.randomBytes(10).toString('hex')}`;
+            db.prepare(`
+              INSERT INTO crm_todos(
+                id, customer_id, store_id, assigned_site, kind, status, priority, badge,
+                ref_checkout_id, activated_at, title, detail_json, created_at, updated_at
+              ) VALUES (?, ?, ?, ?, 'email_reply', 'active', 'high', '邮件待回', ?, ?, ?, ?, ?, ?)
+            `).run(
+              todoId, rootId, effStoreId, matchedStore.assignedSite || '',
+              threadId, occurredAt, todoTitle, todoDetail, nowIso, nowIso
+            );
+          }
+        }
+
+        // 10. Store-routed bell notification
+        const notifications = (!isHardBounce && !isAutoUnsub)
+          ? emitEmailNotifications({
+              rootId,
+              storeId: effStoreId,
+              storeDomain: effStoreDomain,
+              threadId,
+              custName,
+              subject,
+              snippet,
+              refKey: `email_in:${eventId}`,
+              nowIso: occurredAt,
+            })
+          : [];
+
+        return {
+          ok: true,
+          duplicate: false,
+          eventId,
+          customerId: rootId,
+          threadId,
+          messageId: msgId,
+          storeId: effStoreId,
+          todoId,
+          isHardBounce,
+          isAutoUnsub,
+          attachmentCount: decodedAtts.length,
+          notifications,
+          subject,
+          snippet,
+        };
+      });
+    } catch (err) {
+      // Best-effort cleanup of newly persisted attachment blobs on rolled-back tx
+      for (const sk of savedFiles) {
+        try {
+          const p = require('node:path').join(crmEmail.filesDirOf(dataDir), sk);
+          require('node:fs').rmSync(p, { force: true });
+        } catch {}
+      }
+      throw err;
+    }
+
+    if (outcome && !outcome.duplicate && outcome.customerId) {
+      onBroadcast(outcome.customerId, {
+        type: 'email:inbound',
+        customerId: outcome.customerId,
+        threadId: outcome.threadId,
+        messageId: outcome.messageId,
+        storeId: outcome.storeId,
+        subject: outcome.subject,
+      });
+      for (const item of outcome.notifications || []) {
+        onNotify(item.target, { type: 'notification:new', notification: item.notification });
+      }
+    }
+    if (outcome && outcome.notifications) {
+      outcome.notificationCount = outcome.notifications.length;
+      delete outcome.notifications;
+    }
+    return outcome;
+  }
+
+  function listEmailThreads(user, { filter = 'all', storeId = '', q = '', limit = 60, offset = 0 } = {}) {
+    if (!user || user.role === 'tech') throw Object.assign(new Error('Forbidden'), { status: 403 });
+    const cleanFilter = String(filter || 'all').trim().toLowerCase();
+    const cleanStore = String(storeId || '').trim().toLowerCase();
+    const cleanQ = String(q || '').trim().toLowerCase();
+    const cap = Math.max(1, Math.min(200, Number(limit) || 60));
+    const skip = Math.max(0, Number(offset) || 0);
+
+    const rows = db.prepare(`
+      SELECT t.*, c.name AS c_name, c.primary_phone AS c_phone, c.primary_email AS c_email, c.tier AS c_tier
+      FROM crm_email_threads t
+      LEFT JOIN crm_customers c ON c.id = t.customer_id
+      ORDER BY t.last_message_at DESC, t.updated_at DESC
+      LIMIT 500
+    `).all();
+
+    const allEmails = rows.map((r) => normalizeEmail(r.customer_email || r.c_email)).filter(Boolean);
+    const suppList = listSuppressionsForEmails(allEmails);
+    const findSupp = (email, sid) => {
+      const e = normalizeEmail(email);
+      if (!e) return null;
+      return suppList.find((s) => s.email === e && (s.storeId === sid || s.storeId === '')) || null;
+    };
+
+    const counts = { all: 0, awaiting: 0, unread: 0, unreadMessages: 0, sent: 0, suppressed: 0 };
+    const matched = [];
+
+    for (const r of rows) {
+      if (!canUserAccessCustomer(user, r.customer_id)) continue;
+      if (cleanStore && cleanStore !== 'all' && r.store_id !== cleanStore) continue;
+      const sup = findSupp(r.customer_email || r.c_email, r.store_id);
+      const item = formatThreadRow(r, {
+        name: r.c_name,
+        primary_phone: r.c_phone,
+        primary_email: r.c_email,
+        tier: r.c_tier,
+      }, sup);
+
+      counts.all += 1;
+      if (item.awaitingReply) counts.awaiting += 1;
+      if (item.unreadCount > 0) {
+        counts.unread += 1;
+        counts.unreadMessages += item.unreadCount;
+      }
+      if (item.lastDirection === 'outbound') counts.sent += 1;
+      if (item.suppressed) counts.suppressed += 1;
+
+      if (cleanFilter === 'awaiting' && !item.awaitingReply) continue;
+      if (cleanFilter === 'unread' && item.unreadCount <= 0) continue;
+      if (cleanFilter === 'sent' && item.lastDirection !== 'outbound') continue;
+      if (cleanFilter === 'suppressed' && !item.suppressed) continue;
+
+      if (cleanQ) {
+        const hay = `${item.customerName} ${item.customerEmail} ${item.subject} ${item.lastSnippet} ${item.storeDomain} ${item.lastFromEmail} ${item.lastToEmail}`.toLowerCase();
+        if (!hay.includes(cleanQ)) continue;
+      }
+      matched.push(item);
+    }
+
+    const storeMeta = buildAvailableChannelsForUser(user, []);
+    return {
+      items: matched.slice(skip, skip + cap),
+      total: matched.length,
+      counts,
+      availableChannels: storeMeta.channels,
+      globalPolicy: storeMeta.globalPolicy,
+    };
+  }
+
+  function listCustomerEmails(user, customerId) {
+    if (!user || user.role === 'tech') throw Object.assign(new Error('Forbidden'), { status: 403 });
+    if (!canUserAccessCustomer(user, customerId)) throw Object.assign(new Error('Forbidden'), { status: 403 });
+    const { rootId, memberIds } = resolveCluster(customerId);
+    const root = db.prepare(`SELECT * FROM crm_customers WHERE id = ?`).get(rootId);
+    if (!root) throw Object.assign(new Error('Customer not found'), { status: 404 });
+
+    const ph = memberIds.map(() => '?').join(', ');
+    const emailSet = new Set();
+    if (normalizeEmail(root.primary_email)) emailSet.add(normalizeEmail(root.primary_email));
+    for (const r of db.prepare(`SELECT primary_email FROM crm_customers WHERE id IN (${ph})`).all(...memberIds)) {
+      if (normalizeEmail(r.primary_email)) emailSet.add(normalizeEmail(r.primary_email));
+    }
+    for (const r of db.prepare(`SELECT normalized_value FROM crm_customer_identities WHERE kind = 'email' AND customer_id IN (${ph})`).all(...memberIds)) {
+      if (normalizeEmail(r.normalized_value)) emailSet.add(normalizeEmail(r.normalized_value));
+    }
+    const emails = Array.from(emailSet);
+    const suppressions = listSuppressionsForEmails(emails);
+
+    const tpRows = db.prepare(`
+      SELECT store_id, last_seen_at FROM crm_store_touchpoints
+      WHERE customer_id IN (${ph})
+      ORDER BY last_seen_at DESC
+    `).all(...memberIds);
+    const custStoreIds = Array.from(new Set(tpRows.map((x) => x.store_id).filter(Boolean)));
+
+    const tRows = db.prepare(`
+      SELECT * FROM crm_email_threads
+      WHERE customer_id IN (${ph})
+      ORDER BY last_message_at DESC, updated_at DESC
+    `).all(...memberIds);
+    const msgsByThread = loadMessagesForThreads(tRows.map((t) => t.id));
+    const threads = tRows.map((t) => {
+      const sup = suppressions.find((s) => s.email === normalizeEmail(t.customer_email) && (s.storeId === t.store_id || s.storeId === '')) || null;
+      return {
+        ...formatThreadRow(t, root, sup),
+        messages: msgsByThread.get(t.id) || [],
+      };
+    });
+
+    const chanInfo = buildAvailableChannelsForUser(user, custStoreIds);
+    return {
+      customerId: rootId,
+      customerName: root.name || '',
+      primaryEmail: emails[0] || '',
+      emails,
+      suppressions,
+      threads,
+      availableChannels: chanInfo.channels,
+      defaultStoreId: chanInfo.defaultStoreId,
+      globalPolicy: chanInfo.globalPolicy,
+    };
+  }
+
+  function getEmailThread(user, threadId, { markRead = false } = {}) {
+    if (!user || user.role === 'tech') throw Object.assign(new Error('Forbidden'), { status: 403 });
+    const row = db.prepare(`SELECT * FROM crm_email_threads WHERE id = ?`).get(String(threadId || ''));
+    if (!row) throw Object.assign(new Error('邮件会话不存在'), { status: 404, code: 'NOT_FOUND' });
+    if (!canUserAccessCustomer(user, row.customer_id)) throw Object.assign(new Error('Forbidden'), { status: 403 });
+
+    const { rootId, memberIds } = resolveCluster(row.customer_id);
+    if (markRead && Number(row.unread_count) > 0) {
+      db.prepare(`UPDATE crm_email_threads SET unread_count = 0 WHERE id = ?`).run(row.id);
+      row.unread_count = 0;
+      onBroadcast(rootId, { type: 'email:read', customerId: rootId, threadId: row.id });
+    }
+    const root = db.prepare(`SELECT * FROM crm_customers WHERE id = ?`).get(rootId);
+    const ph = memberIds.map(() => '?').join(', ');
+    const tpRows = db.prepare(`SELECT store_id FROM crm_store_touchpoints WHERE customer_id IN (${ph}) ORDER BY last_seen_at DESC`).all(...memberIds);
+    const custStoreIds = Array.from(new Set([row.store_id, ...tpRows.map((x) => x.store_id)].filter(Boolean)));
+    const sup = isEmailSuppressed(row.customer_email || root?.primary_email, row.store_id);
+    const msgsByThread = loadMessagesForThreads([row.id]);
+    const chanInfo = buildAvailableChannelsForUser(user, custStoreIds);
+    return {
+      thread: formatThreadRow(row, root, sup),
+      messages: msgsByThread.get(row.id) || [],
+      suppressions: listSuppressionsForEmails([row.customer_email, root?.primary_email]),
+      availableChannels: chanInfo.channels,
+      defaultStoreId: row.store_id || chanInfo.defaultStoreId,
+      globalPolicy: chanInfo.globalPolicy,
+    };
+  }
+
+  function markEmailThreadRead(user, threadId, { unread = false } = {}) {
+    if (!user || user.role === 'tech') throw Object.assign(new Error('Forbidden'), { status: 403 });
+    const row = db.prepare(`SELECT id, customer_id FROM crm_email_threads WHERE id = ?`).get(String(threadId || ''));
+    if (!row) throw Object.assign(new Error('邮件会话不存在'), { status: 404, code: 'NOT_FOUND' });
+    if (!canUserAccessCustomer(user, row.customer_id)) throw Object.assign(new Error('Forbidden'), { status: 403 });
+    const nextUnread = unread ? 1 : 0;
+    db.prepare(`UPDATE crm_email_threads SET unread_count = ? WHERE id = ?`).run(nextUnread, row.id);
+    const rootId = resolveCluster(row.customer_id).rootId;
+    onBroadcast(rootId, { type: 'email:read', customerId: rootId, threadId: row.id, unreadCount: nextUnread });
+    return { ok: true, threadId: row.id, unreadCount: nextUnread };
+  }
+
+  async function sendCustomerEmail(user, customerId, input = {}, { fetchImpl = defaultFetchImpl } = {}) {
+    if (!user || user.role === 'tech') throw Object.assign(new Error('Forbidden'), { status: 403 });
+    if (!canUserAccessCustomer(user, customerId)) throw Object.assign(new Error('Forbidden'), { status: 403 });
+    const { rootId, memberIds } = resolveCluster(customerId);
+    const root = db.prepare(`SELECT * FROM crm_customers WHERE id = ?`).get(rootId);
+    if (!root) throw Object.assign(new Error('Customer not found'), { status: 404 });
+
+    const ph = memberIds.map(() => '?').join(', ');
+    const tpRows = db.prepare(`SELECT store_id, store_domain FROM crm_store_touchpoints WHERE customer_id IN (${ph}) ORDER BY last_seen_at DESC`).all(...memberIds);
+    const custStoreIds = Array.from(new Set(tpRows.map((x) => x.store_id).filter(Boolean)));
+
+    let thread = null;
+    if (input.threadId) {
+      thread = db.prepare(`SELECT * FROM crm_email_threads WHERE id = ?`).get(String(input.threadId));
+      if (!thread) throw Object.assign(new Error('回复的邮件会话不存在'), { status: 404, code: 'NOT_FOUND' });
+      if (resolveCluster(thread.customer_id).rootId !== rootId) {
+        throw Object.assign(new Error('邮件会话不属于该客户'), { status: 400, code: 'INVALID_THREAD' });
+      }
+    }
+
+    const toEmail = normalizeEmail(input.toEmail || thread?.customer_email || root.primary_email);
+    if (!toEmail) {
+      throw Object.assign(new Error('该客户暂无有效邮箱地址，请先补充邮箱'), { status: 400, code: 'MISSING_EMAIL' });
+    }
+
+    const reqStoreId = String(input.storeId || thread?.store_id || custStoreIds[0] || '').trim().toLowerCase();
+    if (!reqStoreId) {
+      throw Object.assign(new Error('请选择发件店铺域名'), { status: 400, code: 'MISSING_STORE' });
+    }
+
+    const bound = getUserBoundStoreIds(user);
+    if (bound !== null && !bound.includes(reqStoreId) && !custStoreIds.includes(reqStoreId)) {
+      throw Object.assign(new Error('无权使用该店铺域名发信'), { status: 403, code: 'FORBIDDEN_STORE' });
+    }
+
+    // Hard lock on unsubscribed / hard-bounced email addresses
+    const sup = isEmailSuppressed(toEmail, reqStoreId);
+    if (sup) {
+      throw Object.assign(
+        new Error(`收件人 ${toEmail} 已处于退订/拦截状态（原因：${sup.reason || 'unsubscribed'}），系统已禁止发信。如需恢复请先手动解除。`),
+        { status: 409, code: 'EMAIL_UNSUBSCRIBED' }
+      );
+    }
+
+    const subjectRaw = crmEmail.stripHeaderCtl(
+      input.subject !== undefined && String(input.subject).trim()
+        ? input.subject
+        : (thread ? (/^re:/i.test(thread.subject) ? thread.subject : `Re: ${thread.subject}`) : ''),
+      240
+    );
+    if (!subjectRaw) {
+      throw Object.assign(new Error('请输入邮件主题'), { status: 400, code: 'MISSING_SUBJECT' });
+    }
+
+    const textBody = String(input.text ?? input.body ?? '').replace(/\r\n?/g, '\n').trim();
+    const rawHtmlInput = String(input.html || '').trim();
+    if (!textBody && !rawHtmlInput) {
+      throw Object.assign(new Error('请输入邮件正文'), { status: 400, code: 'MISSING_BODY' });
+    }
+    if (textBody.length > 100_000 || rawHtmlInput.length > 200_000) {
+      throw Object.assign(new Error('邮件正文过长'), { status: 400, code: 'BODY_TOO_LONG' });
+    }
+
+    const { config: emailCfg, channel } = crmEmail.resolveRawChannelForSend(dataDir, reqStoreId);
+    if (!channel || !channel.enabled || !channel.accountId || !channel.apiToken) {
+      throw Object.assign(
+        new Error(`店铺「${reqStoreId}」尚未在运维后台 /tech/email 配置并启用 Cloudflare 发信通道`),
+        { status: 400, code: 'EMAIL_CHANNEL_NOT_CONFIGURED' }
+      );
+    }
+
+    let sender;
+    try {
+      sender = crmEmail.resolveSenderIdentity(channel, emailCfg.global, {
+        agentEnglishName: input.agentEnglishName || '',
+        senderPrefix: input.senderPrefix || '',
+        senderMode: input.senderMode || '',
+      });
+    } catch (err) {
+      throw Object.assign(err, { status: err.code === 'forbidden-prefix' ? 403 : 400 });
+    }
+
+    let attachments = [];
+    try {
+      attachments = crmEmail.validateAndDecodeAttachments(input.attachments || [], {
+        direction: 'outbound',
+        maxCount: emailCfg.global.maxAttachments,
+        maxBytes: emailCfg.global.maxAttachmentBytes,
+        maxTotalBytes: crmEmail.DEFAULT_MAX_TOTAL_BYTES,
+      });
+    } catch (err) {
+      throw Object.assign(err, { status: 400 });
+    }
+
+    // Build RFC 5322 threading headers
+    const rfcMessageId = crmEmail.generateMessageId(sender.emailDomain);
+    let inReplyTo = '';
+    const refsList = [];
+    if (thread) {
+      const prevMsgs = db.prepare(`
+        SELECT rfc_message_id, references_json FROM crm_email_messages
+        WHERE thread_id = ? AND rfc_message_id <> ''
+        ORDER BY occurred_at ASC LIMIT 20
+      `).all(thread.id);
+      for (const pm of prevMsgs) {
+        for (const r of safeJsonParse(pm.references_json, [])) {
+          if (r && !refsList.includes(r)) refsList.push(r);
+        }
+        if (pm.rfc_message_id && !refsList.includes(pm.rfc_message_id)) {
+          refsList.push(pm.rfc_message_id);
+        }
+      }
+      if (refsList.length) inReplyTo = refsList[refsList.length - 1];
+    }
+
+    // Signed RFC 8058 one-click unsubscribe header + footer link
+    const unsubSecret = crmEmail.ensureUnsubSecret(dataDir);
+    const unsubToken = crmEmail.signUnsubToken({ email: toEmail, storeId: reqStoreId }, unsubSecret);
+    const publicBase = emailCfg.global.publicBaseUrl || 'https://scrm.lunhuiyan.com';
+    const unsubUrl = `${publicBase}/api/email/unsubscribe?t=${encodeURIComponent(unsubToken)}`;
+
+    const headers = {
+      'Message-ID': rfcMessageId,
+      'List-Unsubscribe': `<${unsubUrl}>`,
+      'List-Unsubscribe-Post': 'List-Unsubscribe=One-Click',
+    };
+    if (inReplyTo) headers['In-Reply-To'] = inReplyTo;
+    if (refsList.length) headers.References = refsList.slice(-12).join(' ');
+
+    const finalText = textBody || crmEmail.htmlToPlainText(rawHtmlInput);
+    const textWithFooter = `${finalText}\n\n---\nUnsubscribe: ${unsubUrl}`;
+    const finalHtml = crmEmail.buildOutboundHtml({
+      text: finalText,
+      html: rawHtmlInput,
+      senderName: sender.name,
+      brandName: sender.brandName,
+      unsubUrl,
+    });
+
+    const sendRes = await crmEmail.sendViaCloudflare({
+      accountId: channel.accountId,
+      apiToken: channel.apiToken,
+      fromEmail: sender.address,
+      fromName: sender.name,
+      to: [toEmail],
+      replyTo: sender.replyTo,
+      subject: subjectRaw,
+      text: textWithFooter,
+      html: finalHtml,
+      headers,
+      attachments,
+      fetchImpl,
+    });
+
+    const nowIso = new Date().toISOString();
+    const snippet = finalText.replace(/\s+/g, ' ').trim().slice(0, 200) || subjectRaw.slice(0, 120);
+    const subjectNorm = crmEmail.normalizeSubject(subjectRaw);
+    const storeDomain = normalizeDomain(channel.storeDomain || sender.emailDomain);
+
+    const saved = withTransaction(db, () => {
+      const threadId = thread ? thread.id : `eth_${crypto.randomBytes(12).toString('hex')}`;
+      const msgId = `emsg_${crypto.randomBytes(12).toString('hex')}`;
+      const status = sendRes.ok ? 'sent' : 'failed';
+
+      if (!thread) {
+        db.prepare(`
+          INSERT INTO crm_email_threads(
+            id, customer_id, customer_email, store_id, store_domain, subject, subject_norm,
+            last_snippet, last_direction, last_from_email, last_to_email, last_rfc_message_id,
+            last_message_at, message_count, unread_count, awaiting_reply, status, created_at, updated_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'outbound', ?, ?, ?, ?, 1, 0, 0, 'open', ?, ?)
+        `).run(
+          threadId, rootId, toEmail, reqStoreId, storeDomain, subjectRaw, subjectNorm,
+          snippet, sender.address, toEmail, rfcMessageId, nowIso, nowIso, nowIso
+        );
+      } else if (sendRes.ok) {
+        db.prepare(`
+          UPDATE crm_email_threads SET
+            last_snippet = ?,
+            last_direction = 'outbound',
+            last_from_email = ?,
+            last_to_email = ?,
+            last_rfc_message_id = ?,
+            last_message_at = ?,
+            message_count = message_count + 1,
+            unread_count = 0,
+            awaiting_reply = 0,
+            updated_at = ?
+          WHERE id = ?
+        `).run(snippet, sender.address, toEmail, rfcMessageId, nowIso, nowIso, threadId);
+      } else {
+        db.prepare(`
+          UPDATE crm_email_threads SET message_count = message_count + 1, updated_at = ? WHERE id = ?
+        `).run(nowIso, threadId);
+      }
+
+      db.prepare(`
+        INSERT INTO crm_email_messages(
+          id, thread_id, customer_id, store_id, direction, status,
+          from_email, from_name, to_email, reply_to, subject,
+          rfc_message_id, in_reply_to, references_json,
+          text_body, html_body, snippet, provider_message_id, error_text,
+          sender_user, sender_prefix, occurred_at, created_at
+        ) VALUES (?, ?, ?, ?, 'outbound', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `).run(
+        msgId, threadId, rootId, reqStoreId, status,
+        sender.address, sender.name, toEmail, sender.replyTo, subjectRaw,
+        rfcMessageId, inReplyTo, JSON.stringify(refsList.slice(-12)),
+        finalText, finalHtml, snippet, sendRes.providerMessageId || '', sendRes.ok ? '' : (sendRes.error || '发送失败'),
+        user.username || '', sender.prefix, nowIso, nowIso
+      );
+
+      const savedAtts = [];
+      for (const att of attachments) {
+        const storageKey = (att.buffer && dataDir) ? crmEmail.saveAttachmentBuffer(dataDir, att.id, att.buffer, nowIso) : '';
+        db.prepare(`
+          INSERT INTO crm_email_attachments(
+            id, message_id, thread_id, customer_id, filename, content_type,
+            size_bytes, storage_key, sha256, blocked, skipped_reason, created_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, '', ?)
+        `).run(att.id, msgId, threadId, rootId, att.filename, att.contentType, att.sizeBytes, storageKey, att.sha256 || '', nowIso);
+        savedAtts.push(formatAttachmentRow({
+          id: att.id,
+          message_id: msgId,
+          filename: att.filename,
+          content_type: att.contentType,
+          size_bytes: att.sizeBytes,
+          storage_key: storageKey,
+          blocked: 0,
+          skipped_reason: '',
+        }));
+      }
+
+      if (sendRes.ok) {
+        // Persist email identity if customer replied/sent to a newly typed email
+        if (!normalizeEmail(root.primary_email)) {
+          db.prepare(`UPDATE crm_customers SET primary_email = ? WHERE id = ?`).run(toEmail, rootId);
+        }
+        db.prepare(`INSERT OR IGNORE INTO crm_customer_identities(kind, normalized_value, customer_id, created_at) VALUES ('email', ?, ?, ?)`).run(toEmail, rootId, nowIso);
+        db.prepare(`
+          UPDATE crm_customers
+          SET last_contact_by = ?, last_contact_channel = 'email', last_contact_at = ?, updated_at = ?
+          WHERE id = ?
+        `).run(user.username || '', nowIso, nowIso, rootId);
+
+        // Auto-resolve active email_reply todos for this thread (or customer+store)
+        db.prepare(`
+          UPDATE crm_todos
+          SET status = 'resolved', resolved_at = ?, resolved_reason = 'email_replied', updated_at = ?
+          WHERE kind = 'email_reply' AND status = 'active'
+            AND (ref_checkout_id = ? OR (customer_id IN (${ph}) AND store_id = ?))
+        `).run(nowIso, nowIso, threadId, ...memberIds, reqStoreId);
+
+        addTimeline({
+          customerId: rootId,
+          storeId: reqStoreId,
+          category: 'email_outbound',
+          title: `发送邮件：${subjectRaw}`,
+          detail: `${sender.address} → ${toEmail}${snippet ? ` · ${snippet.slice(0, 120)}` : ''}`,
+          actor: user.username || sender.address,
+          meta: { threadId, messageId: msgId, fromEmail: sender.address, toEmail, senderPrefix: sender.prefix, attachmentCount: savedAtts.length },
+          occurredAt: nowIso,
+        });
+      }
+
+      const mRow = db.prepare(`SELECT * FROM crm_email_messages WHERE id = ?`).get(msgId);
+      const tRow = db.prepare(`SELECT * FROM crm_email_threads WHERE id = ?`).get(threadId);
+      return {
+        thread: formatThreadRow(tRow, root, null),
+        message: formatMessageRow(mRow, savedAtts),
+      };
+    });
+
+    if (!sendRes.ok) {
+      throw Object.assign(new Error(`邮件发送失败：${sendRes.error}`), { status: 502, code: 'CLOUDFLARE_SEND_FAILED', threadId: saved.thread.id, messageId: saved.message.id });
+    }
+
+    onBroadcast(rootId, {
+      type: 'email:outbound',
+      customerId: rootId,
+      threadId: saved.thread.id,
+      messageId: saved.message.id,
+      storeId: reqStoreId,
+    });
+    return { ok: true, sender, thread: saved.thread, message: saved.message };
+  }
+
+  async function translateEmailMessage(user, messageId, { targetLang = '中文', force = false, translateFn } = {}) {
+    if (!user || user.role === 'tech') throw Object.assign(new Error('Forbidden'), { status: 403 });
+    const row = db.prepare(`SELECT * FROM crm_email_messages WHERE id = ?`).get(String(messageId || ''));
+    if (!row) throw Object.assign(new Error('邮件不存在'), { status: 404, code: 'NOT_FOUND' });
+    if (!canUserAccessCustomer(user, row.customer_id)) throw Object.assign(new Error('Forbidden'), { status: 403 });
+
+    const toLang = crmEmail.stripHeaderCtl(targetLang || '中文', 32) || '中文';
+    if (!force && row.translated_text && row.translated_lang === toLang) {
+      return { ok: true, messageId: row.id, translatedLang: toLang, translatedText: row.translated_text, cached: true };
+    }
+    const sourceText = String(row.text_body || crmEmail.htmlToPlainText(row.html_body) || row.subject || '').trim().slice(0, 3800);
+    if (!sourceText) {
+      return { ok: true, messageId: row.id, translatedLang: toLang, translatedText: '', cached: false };
+    }
+    if (typeof translateFn !== 'function') {
+      throw Object.assign(new Error('AI 翻译服务未配置'), { status: 503, code: 'AI_NOT_CONFIGURED' });
+    }
+    const translated = String(await translateFn({ text: sourceText, to: toLang }) || '').trim();
+    if (translated) {
+      db.prepare(`UPDATE crm_email_messages SET translated_text = ?, translated_lang = ? WHERE id = ?`).run(translated, toLang, row.id);
+    }
+    return { ok: true, messageId: row.id, translatedLang: toLang, translatedText: translated, cached: false };
+  }
+
+  function getEmailAttachment(user, attachmentId) {
+    if (!user || user.role === 'tech') throw Object.assign(new Error('Forbidden'), { status: 403 });
+    const row = db.prepare(`SELECT * FROM crm_email_attachments WHERE id = ?`).get(String(attachmentId || ''));
+    if (!row) throw Object.assign(new Error('附件不存在'), { status: 404, code: 'NOT_FOUND' });
+    if (!canUserAccessCustomer(user, row.customer_id)) throw Object.assign(new Error('Forbidden'), { status: 403 });
+    if (!row.storage_key) throw Object.assign(new Error('该附件未保存实体文件（可能超限被跳过）'), { status: 404, code: 'FILE_SKIPPED' });
+    const buffer = crmEmail.readAttachmentBuffer(dataDir, row.storage_key);
+    if (!buffer) throw Object.assign(new Error('附件文件丢失或不可读'), { status: 404, code: 'FILE_MISSING' });
+    const safeType = row.blocked ? 'application/octet-stream' : crmEmail.normalizeMime(row.content_type);
+    return {
+      id: row.id,
+      filename: crmEmail.sanitizeFilename(row.filename),
+      contentType: safeType,
+      sizeBytes: buffer.length,
+      blocked: Boolean(row.blocked),
+      isInlineSafeImage: !row.blocked && crmEmail.SAFE_INLINE_IMAGE_TYPES.has(safeType),
+      buffer,
+    };
+  }
+
+  function setEmailSuppression(user, { email, storeId = '', suppressed = true, reason = '' } = {}) {
+    if (!user || user.role === 'tech') throw Object.assign(new Error('Forbidden'), { status: 403 });
+    const normEmail = normalizeEmail(email);
+    if (!normEmail) throw Object.assign(new Error('请输入有效邮箱地址'), { status: 400, code: 'INVALID_EMAIL' });
+    const cleanStore = String(storeId || '').trim().toLowerCase();
+    const cleanReason = crmEmail.stripHeaderCtl(reason || (suppressed ? 'manual_opt_out' : 'manual_re_enable'), 120);
+
+    // Find matched customer(s) for RBAC check + timeline audit
+    const hits = db.prepare(`
+      SELECT DISTINCT customer_id FROM (
+        SELECT customer_id FROM crm_customer_identities WHERE kind = 'email' AND normalized_value = ?
+        UNION
+        SELECT id AS customer_id FROM crm_customers WHERE lower(primary_email) = ?
+      )
+    `).all(normEmail, normEmail).map((r) => resolveCluster(r.customer_id).rootId);
+    const uniqRoots = Array.from(new Set(hits.filter(Boolean)));
+
+    if (!isSupRole(user)) {
+      const hasAccess = uniqRoots.some((cid) => canUserAccessCustomer(user, cid));
+      if (!hasAccess) throw Object.assign(new Error('Forbidden'), { status: 403 });
+    }
+
+    const nowIso = new Date().toISOString();
+    withTransaction(db, () => {
+      if (suppressed) {
+        db.prepare(`
+          INSERT OR REPLACE INTO crm_email_suppressions(email, store_id, reason, source, actor, created_at)
+          VALUES (?, ?, ?, 'manual', ?, ?)
+        `).run(normEmail, cleanStore, cleanReason, user.username || agentKeyOf(user) || 'agent', nowIso);
+      } else if (cleanStore) {
+        db.prepare(`DELETE FROM crm_email_suppressions WHERE email = ? AND (store_id = ? OR store_id = '')`).run(normEmail, cleanStore);
+      } else {
+        db.prepare(`DELETE FROM crm_email_suppressions WHERE email = ?`).run(normEmail);
+      }
+      for (const cid of uniqRoots) {
+        addTimeline({
+          customerId: cid,
+          storeId: cleanStore,
+          category: 'email_suppression',
+          title: suppressed ? '已开启邮件退订硬锁' : '已解除邮件退订硬锁',
+          detail: `${normEmail} · 原因：${cleanReason}`,
+          actor: user.username || 'agent',
+          meta: { email: normEmail, storeId: cleanStore, suppressed: Boolean(suppressed), reason: cleanReason },
+          occurredAt: nowIso,
+        });
+      }
+    });
+
+    for (const cid of uniqRoots) {
+      onBroadcast(cid, { type: 'email:suppression', customerId: cid, email: normEmail, suppressed: Boolean(suppressed) });
+    }
+    return {
+      ok: true,
+      email: normEmail,
+      storeId: cleanStore,
+      suppressed: Boolean(suppressed),
+      suppression: suppressed ? isEmailSuppressed(normEmail, cleanStore) : null,
+    };
+  }
+
+  function applySignedUnsubscribe(token) {
+    const secret = crmEmail.ensureUnsubSecret(dataDir);
+    const verified = crmEmail.verifyUnsubToken(token, secret);
+    if (!verified) {
+      return { ok: false, error: 'Invalid or expired unsubscribe token.' };
+    }
+    const nowIso = new Date().toISOString();
+    const hits = db.prepare(`
+      SELECT DISTINCT customer_id FROM (
+        SELECT customer_id FROM crm_customer_identities WHERE kind = 'email' AND normalized_value = ?
+        UNION
+        SELECT id AS customer_id FROM crm_customers WHERE lower(primary_email) = ?
+      )
+    `).all(verified.email, verified.email).map((r) => resolveCluster(r.customer_id).rootId);
+    const uniqRoots = Array.from(new Set(hits.filter(Boolean)));
+
+    withTransaction(db, () => {
+      db.prepare(`
+        INSERT OR REPLACE INTO crm_email_suppressions(email, store_id, reason, source, actor, created_at)
+        VALUES (?, '', 'recipient_unsubscribe', 'one_click_link', 'recipient', ?)
+      `).run(verified.email, nowIso);
+      for (const cid of uniqRoots) {
+        addTimeline({
+          customerId: cid,
+          storeId: verified.storeId || '',
+          category: 'email_suppression',
+          title: '客户点击一键退订链接，已自动锁定发信',
+          detail: verified.email,
+          actor: 'recipient',
+          meta: { email: verified.email, storeId: verified.storeId || '', source: 'one_click_link' },
+          occurredAt: nowIso,
+        });
+      }
+    });
+    for (const cid of uniqRoots) {
+      onBroadcast(cid, { type: 'email:suppression', customerId: cid, email: verified.email, suppressed: true });
+    }
+    const brand = crmEmail.defaultBrandForStore(verified.storeId, '');
+    return { ok: true, email: verified.email, storeId: verified.storeId, brand };
+  }
+
+  return {
+    isEmailSuppressed,
+    getCustomerEmailSummary,
+    ingestInboundEmail,
+    listEmailThreads,
+    listCustomerEmails,
+    getEmailThread,
+    markEmailThreadRead,
+    sendCustomerEmail,
+    translateEmailMessage,
+    getEmailAttachment,
+    setEmailSuppression,
+    applySignedUnsubscribe,
+  };
+}
+
+module.exports = {
+  createCrmEmailService,
+};

@@ -67,7 +67,7 @@ swap('if(previous){module.decision=previous.decision;module.notes=previous.notes
       if(!revisedScope)module.decision=previous.decision;
       if(!revisedScope||previous.notes!==previousDefaultNotes[module.id])module.notes=previous.notes;
     }`);
-swap("const views={inbox:'聚合会话',accounts:'WhatsApp账号',customers:'客户列表',tags:'标签管理',followups:'跟进管理',team:'团队与权限',scope:'功能范围'};", `const views={dashboard:'首页',inbox:'会话管理',numbers:'号码管理',customers:'客户列表',followups:'跟进闭环','chat-records':'聊天记录',tags:'标签管理','tag-stats':'标签统计',materials:'素材管理',team:'组织架构',members:'账号管理',ai:'AI 能力',scope:'功能范围'};
+swap("const views={inbox:'聚合会话',accounts:'WhatsApp账号',customers:'客户列表',tags:'标签管理',followups:'跟进管理',team:'团队与权限',scope:'功能范围'};", `const views={dashboard:'首页',inbox:'会话管理',emails:'邮件收件箱',numbers:'号码管理',customers:'客户列表',followups:'跟进闭环','chat-records':'聊天记录',tags:'标签管理','tag-stats':'标签统计',materials:'素材管理',team:'组织架构',members:'账号管理',ai:'AI 能力',scope:'功能范围'};
   const defaultTab=new URLSearchParams(location.search).get('tab'),defaultView=defaultTab==='numbers'?'numbers':defaultTab==='chat'?'inbox':'dashboard';
   const initialRouteView=()=>{const r=window.WA_ROUTER?.current();if(r&&r.scope==='agent'&&r.view&&Object.hasOwn(views,r.view))return r.view;const h=location.hash.slice(1);return Object.hasOwn(views,h)?h:defaultView;};`);
 swap("view:views[location.hash.slice(1)]?location.hash.slice(1):'inbox'", "view:initialRouteView()");
@@ -169,7 +169,7 @@ swap("$('#pending-count').textContent=req.modules.filter(m=>m.decision==='待定
 cut(/^    \$\('#app-shell'\)\.dataset\.reviewPerspective=[^\n]*\n/m, 'review perspective');
 cut(/^    const reviewed=req\.review\.items[^\n]*\n/m, 'review counter');
 swap("ai:'AI 能力',scope:'功能范围'}", "ai:'AI 能力',prices:'价格表'}");
-swap('ai:renderAiPage,scope:renderScope}', 'ai:renderAiPage,prices:renderPriceList}');
+swap('ai:renderAiPage,scope:renderScope}', 'ai:renderAiPage,prices:renderPriceList,emails:renderEmailInboxHost}');
 cut(/^  function scopeCard\(m\) \{\n[\s\S]*?^  function renderScope\(\) \{\n[\s\S]*?^  \}\n/m, 'requirements page');
 cut(/^  function openReview\(\)\{[^\n]*\}\n/m, 'review panel');
 cut(/^  function exportReq\(\)\{[^\n]*\}\n/m, 'requirements export');

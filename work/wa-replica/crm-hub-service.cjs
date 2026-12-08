@@ -2,6 +2,7 @@
 
 const crypto = require('node:crypto');
 const { withTransaction } = require('./crm-hub-db.cjs');
+const { createCrmEmailService } = require('./crm-email-service.cjs');
 const {
   normalizeMediaBuyer,
   loadExcludedPhoneSet,
@@ -3052,6 +3053,7 @@ function createCrmHubService(db, opts = {}) {
         activeAbandonedCount,
         inTransitOrExceptionCount,
       },
+      emailSummary: emailService.getCustomerEmailSummary(memberIds, emails),
       orders: parsedOrders,
       legacyManualOrders: legacyManualOrders.map((l) => ({
         id: l.id,
@@ -3220,6 +3222,8 @@ function createCrmHubService(db, opts = {}) {
       const hasException = activeTodos.some((t) => t.kind === 'logistics_exception') || orderRows.some((o) => o.fulfillment_status === 'exception');
       const hasExpired = activeTodos.some((t) => t.kind === 'logistics_expired') || orderRows.some((o) => o.fulfillment_status === 'expired');
       const hasAbandonedTodo = activeTodos.some((t) => t.kind === 'abandoned_checkout');
+      const hasEmailReplyTodo = activeTodos.some((t) => t.kind === 'email_reply');
+      const emailSummary = emailService.getCustomerEmailSummary(memberIds, emails);
       const isEmailOnly = phones.length === 0 && emails.length > 0;
       const hasWhatsApp = phones.length > 0 && (members.some((m) => m.wa_status === 'registered') || waTps.length > 0);
       const hasRepurchase = tags.includes(REPURCHASE_TAG);
@@ -3284,7 +3288,9 @@ function createCrmHubService(db, opts = {}) {
       const badges = [];
       if (hasException) badges.push({ kind: 'exception', text: '物流异常' });
       if (hasExpired) badges.push({ kind: 'expired', text: '物流超时' });
+      if (hasEmailReplyTodo) badges.push({ kind: 'email_reply', text: '邮件待回' });
       if (hasAbandonedTodo) badges.push({ kind: 'abandoned', text: '弃单待催付' });
+      if (emailSummary.suppressed) badges.push({ kind: 'unsubscribed', text: '邮件已退订' });
       if (hasRepurchase) badges.push({ kind: 'repurchase', text: REPURCHASE_TAG });
 
       const totalSpent = paidOrders.reduce((sum, o) => sum + Math.max(0, (Number(o.amount) || 0) - (Number(o.refunded_amount) || 0)), 0).toFixed(2);
@@ -3353,6 +3359,7 @@ function createCrmHubService(db, opts = {}) {
         latestFulfillmentStatus: latestOrder?.fulfillment_status || null,
         activeAbandonedCount,
         activeTodoCount: activeTodos.length,
+        emailSummary,
         lastContactBy: lastContactRow?.last_contact_by || null,
         lastContactChannel: lastContactRow?.last_contact_channel || null,
         lastContactAt: lastContactRow?.last_contact_at || null,
@@ -4639,6 +4646,26 @@ function createCrmHubService(db, opts = {}) {
     };
   }
 
+  const emailService = createCrmEmailService({
+    db,
+    dataDir,
+    defaultFetchImpl: opts.emailFetchImpl || fetch,
+    helpers: {
+      resolveCluster,
+      canUserAccessCustomer,
+      getUserBoundStoreIds,
+      resolveOrUpsertCustomer,
+      addTimeline,
+      listStores,
+      isSupRole,
+      agentKeyOf,
+      resolveStoreNotificationTargets,
+      formatNotificationRow,
+      onBroadcast,
+      onNotify,
+    },
+  });
+
   if (opts.autoBackfillTier !== false) {
     try { runOneTimeTierBackfill(); } catch {}
     try { runZeroPaidTierCleanup(); } catch {}
@@ -4688,6 +4715,17 @@ function createCrmHubService(db, opts = {}) {
     getMasterAnalytics,
     listStores,
     updateStoreConfig,
+    isEmailSuppressed: emailService.isEmailSuppressed,
+    ingestInboundEmail: emailService.ingestInboundEmail,
+    listEmailThreads: emailService.listEmailThreads,
+    listCustomerEmails: emailService.listCustomerEmails,
+    getEmailThread: emailService.getEmailThread,
+    markEmailThreadRead: emailService.markEmailThreadRead,
+    sendCustomerEmail: emailService.sendCustomerEmail,
+    translateEmailMessage: emailService.translateEmailMessage,
+    getEmailAttachment: emailService.getEmailAttachment,
+    setEmailSuppression: emailService.setEmailSuppression,
+    applySignedUnsubscribe: emailService.applySignedUnsubscribe,
   };
 }
 

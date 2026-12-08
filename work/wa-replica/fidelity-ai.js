@@ -2189,3 +2189,21 @@
 
   aiBackfillSkippedOutboundTranslations();
   aiDetectRelay();
+  window.WA_AI_REP_INFO = () => {
+    const s = aiSettings();
+    const list = [];
+    const seen = new Set();
+    const push = (val) => {
+      const clean = aiCleanRepName(val);
+      if (!clean) return;
+      const k = clean.toLowerCase();
+      if (seen.has(k)) return;
+      seen.add(k);
+      list.push(clean);
+    };
+    push(s.repName);
+    if (s.repNames && typeof s.repNames === 'object') {
+      for (const v of Object.values(s.repNames)) push(v);
+    }
+    return { defaultName: list[0] || '', names: list };
+  };
