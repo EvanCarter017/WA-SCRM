@@ -126,6 +126,16 @@
       mutualCollisionPhones: 0,
       outreachCollisionPhones: 0,
       radarMode: 'all', // 'all' | 'mutual' | 'outreach'
+      radarView: 'table', // 'table' | 'cards'
+      radarAgent: 'all',
+      radarPair: '', // 'siteA|siteB'
+      radarTier: 'all', // 'all' | 'SA' | 'S' | 'A' | 'B' | 'C' | 'D'
+      radarMinAgents: 0, // 0 | 2 | 3
+      radarSort: 'mutual', // 'mutual' | 'recent' | 'agents' | 'tier' | 'heat'
+      radarQuery: '',
+      radarPage: 0,
+      radarPageSize: 10,
+      radarShowAll: false,
       filter: 'all', // 'all' | 'collision' | 'mutual' | 'wait30m' | 'wait4h' | 'overdue' | 'converted' | 'abandoned' | 'migrated'
       site: 'all',
       tier: 'all',
@@ -595,6 +605,448 @@
     return `${dirCards}<div class="fid-table-scroll" tabindex="0" aria-label="全团唯一客户检索表"><table class="fid-table fid-master-dir-table"><thead><tr>${['客户（全局唯一）', '跟进客服（点击巡检）', '真源状态与标签', 'SLA / 待办信号', '最近消息 / 订单', '操作'].map(t => `<th scope="col">${t}</th>`).join('')}</tr></thead><tbody>${body || '<tr><td colspan="6" class="fid-master-quiet">当前筛选条件下暂无匹配客户</td></tr>'}</tbody></table></div>${pager}`;
   }
 
+  const RADAR_TIER_ORDER = ['S', 'A', 'B', 'C', 'D'];
+  const RADAR_TIER_WEIGHT = { S: 5, A: 4, B: 3, C: 2, D: 1 };
+  const RADAR_SVG_TABLE = '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="18" height="18" rx="2"/><path d="M3 9h18M3 15h18M9 9v12"/></svg>';
+  const RADAR_SVG_CARDS = '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/></svg>';
+  const radarNormTier = t => {
+    const u = String(t || '').toUpperCase();
+    return RADAR_TIER_WEIGHT[u] ? u : 'D';
+  };
+  const radarDisplayName = col => {
+    const entries = rows(col?.entries);
+    const digits = String(col?.phoneDigits || '').replace(/\D/g, '');
+    const named = entries.find(e => {
+      const n = String(e.name || '').trim();
+      if (!n || n === 'WhatsApp 客户' || n === '未命名客户') return false;
+      const nd = n.replace(/\D/g, '');
+      return !digits || nd !== digits;
+    });
+    return named ? String(named.name).trim() : '';
+  };
+  const radarHeat = col => rows(col?.entries).reduce((s, e) => s + (Number(e.inCount) || 0) + (Number(e.outCount) || 0), 0);
+  const radarMaxWait = col => rows(col?.entries).reduce((m, e) => (e.awaiting ? Math.max(m, Number(e.waitMinutes) || 0) : m), -1);
+  const radarPct = (part, total) => (total > 0 ? Math.round((part / total) * 100) : 0);
+  const radarHasActiveFilter = d => Boolean(
+    (d.radarMode && d.radarMode !== 'all')
+    || (d.radarAgent && d.radarAgent !== 'all')
+    || d.radarPair
+    || (d.radarTier && d.radarTier !== 'all')
+    || Number(d.radarMinAgents || 0) > 0
+    || String(d.radarQuery || '').trim()
+  );
+
+  function radarComputeMetrics(d) {
+    const list = rows(d.collisions);
+    let mutualCnt = 0, threePlusCnt = 0, sCnt = 0, aCnt = 0, awaitingCnt = 0, foldedSlots = 0;
+    const tierCounts = { S: 0, A: 0, B: 0, C: 0, D: 0 };
+    const agentMap = new Map();
+    const pairMap = new Map();
+    for (const col of list) {
+      const isMutual = col.collisionType === 'mutual';
+      if (isMutual) mutualCnt += 1;
+      const entries = rows(col.entries);
+      if ((Number(col.siteCount) || entries.length) >= 3) threePlusCnt += 1;
+      const t = radarNormTier(col.tier);
+      tierCounts[t] += 1;
+      if (t === 'S') sCnt += 1;
+      else if (t === 'A') aCnt += 1;
+      if (entries.some(e => e.awaiting)) awaitingCnt += 1;
+      for (const e of entries) {
+        const ac = Math.max(1, Number(e.accountCount) || 1);
+        if (ac > 1) foldedSlots += (ac - 1);
+        const key = String(e.siteId || '');
+        if (!key) continue;
+        let rec = agentMap.get(key);
+        if (!rec) {
+          rec = { siteId: key, agentName: e.agentName || key, mutual: 0, outreach: 0, total: 0, awaiting: 0 };
+          agentMap.set(key, rec);
+        }
+        rec.total += 1;
+        if (isMutual) rec.mutual += 1;
+        else rec.outreach += 1;
+        if (e.awaiting) rec.awaiting += 1;
+      }
+      for (let i = 0; i < entries.length; i++) {
+        for (let j = i + 1; j < entries.length; j++) {
+          const ea = entries[i], eb = entries[j];
+          if (!ea.siteId || !eb.siteId || ea.siteId === eb.siteId) continue;
+          const [x, y] = ea.siteId < eb.siteId ? [ea, eb] : [eb, ea];
+          const pkey = `${x.siteId}|${y.siteId}`;
+          let pr = pairMap.get(pkey);
+          if (!pr) {
+            pr = { key: pkey, nameA: x.agentName || x.siteId, nameB: y.agentName || y.siteId, total: 0, mutual: 0 };
+            pairMap.set(pkey, pr);
+          }
+          pr.total += 1;
+          if (isMutual) pr.mutual += 1;
+        }
+      }
+    }
+    const agents = [...agentMap.values()].sort((a, b) => b.mutual - a.mutual || b.total - a.total || a.agentName.localeCompare(b.agentName, 'zh-CN'));
+    const pairs = [...pairMap.values()].sort((a, b) => b.mutual - a.mutual || b.total - a.total).slice(0, 5);
+    return {
+      total: list.length,
+      mutualCnt,
+      outreachCnt: list.length - mutualCnt,
+      threePlusCnt,
+      sCnt,
+      aCnt,
+      saCnt: sCnt + aCnt,
+      awaitingCnt,
+      foldedSlots,
+      tierCounts,
+      agents,
+      pairs,
+      agentMap,
+      pairMap,
+    };
+  }
+
+  function radarFilteredCollisions(d) {
+    const mode = d.radarMode || 'all';
+    const agent = d.radarAgent || 'all';
+    const pairParts = d.radarPair ? String(d.radarPair).split('|').filter(Boolean) : [];
+    const tier = d.radarTier || 'all';
+    const minAgents = Number(d.radarMinAgents || 0);
+    const q = String(d.radarQuery || '').trim().toLowerCase();
+    const qDigits = q.replace(/\D/g, '');
+    const filtered = rows(d.collisions).filter(col => {
+      if (mode === 'mutual' && col.collisionType !== 'mutual') return false;
+      if (mode === 'outreach' && col.collisionType === 'mutual') return false;
+      const entries = rows(col.entries);
+      if (agent !== 'all' && !entries.some(e => e.siteId === agent)) return false;
+      if (pairParts.length === 2 && !(entries.some(e => e.siteId === pairParts[0]) && entries.some(e => e.siteId === pairParts[1]))) return false;
+      const t = radarNormTier(col.tier);
+      if (tier === 'SA' && t !== 'S' && t !== 'A') return false;
+      else if (tier !== 'all' && tier !== 'SA' && t !== tier) return false;
+      const sc = Number(col.siteCount) || entries.length;
+      if (minAgents === 2 && sc !== 2) return false;
+      if (minAgents >= 3 && sc < 3) return false;
+      if (q) {
+        const hay = [col.phone, ...entries.flatMap(e => [e.name, e.agentName, e.siteId, e.accountName])].join(' ').toLowerCase();
+        const hitText = hay.includes(q);
+        const hitDigits = qDigits.length >= 3 && String(col.phoneDigits || '').includes(qDigits);
+        if (!hitText && !hitDigits) return false;
+      }
+      return true;
+    });
+    const sortBy = d.radarSort || 'mutual';
+    return filtered.slice().sort((a, b) => {
+      if (sortBy === 'recent') return time(b.latestAt) - time(a.latestAt);
+      if (sortBy === 'agents') return (Number(b.siteCount) || 0) - (Number(a.siteCount) || 0) || (b.collisionType === 'mutual' ? 1 : 0) - (a.collisionType === 'mutual' ? 1 : 0) || time(b.latestAt) - time(a.latestAt);
+      if (sortBy === 'tier') return (RADAR_TIER_WEIGHT[radarNormTier(b.tier)] || 0) - (RADAR_TIER_WEIGHT[radarNormTier(a.tier)] || 0) || (b.collisionType === 'mutual' ? 1 : 0) - (a.collisionType === 'mutual' ? 1 : 0) || time(b.latestAt) - time(a.latestAt);
+      if (sortBy === 'heat') return radarHeat(b) - radarHeat(a) || time(b.latestAt) - time(a.latestAt);
+      // default: mutual first, then replied agent count, then recent activity
+      return (b.collisionType === 'mutual' ? 1 : 0) - (a.collisionType === 'mutual' ? 1 : 0)
+        || (Number(b.repliedAgentCount) || 0) - (Number(a.repliedAgentCount) || 0)
+        || (Number(b.siteCount) || 0) - (Number(a.siteCount) || 0)
+        || time(b.latestAt) - time(a.latestAt);
+    });
+  }
+
+  function radarActiveChipsHTML(d, metrics) {
+    if (!radarHasActiveFilter(d)) return '';
+    const chips = [];
+    if (d.radarMode === 'mutual') chips.push(`<button type="button" class="ms-radar-ftag is-rose" data-master="radarClear" data-id="mode">类型：双向真撞 <span>×</span></button>`);
+    else if (d.radarMode === 'outreach') chips.push(`<button type="button" class="ms-radar-ftag is-amber" data-master="radarClear" data-id="mode">类型：单向触达 <span>×</span></button>`);
+    if (d.radarAgent && d.radarAgent !== 'all') {
+      const an = metrics?.agentMap?.get(d.radarAgent)?.agentName || d.radarAgent;
+      chips.push(`<button type="button" class="ms-radar-ftag" data-master="radarClear" data-id="agent">客服：${esc(an)} <span>×</span></button>`);
+    }
+    if (d.radarPair) {
+      const pr = metrics?.pairMap?.get(d.radarPair);
+      const plabel = pr ? `${pr.nameA} × ${pr.nameB}` : d.radarPair.replace('|', ' × ');
+      chips.push(`<button type="button" class="ms-radar-ftag" data-master="radarClear" data-id="pair">组合：${esc(plabel)} <span>×</span></button>`);
+    }
+    if (d.radarTier && d.radarTier !== 'all') {
+      const tl = d.radarTier === 'SA' ? '高价值 (S/A)' : `${d.radarTier} 级`;
+      chips.push(`<button type="button" class="ms-radar-ftag is-indigo" data-master="radarClear" data-id="tier">等级：${esc(tl)} <span>×</span></button>`);
+    }
+    if (Number(d.radarMinAgents || 0) === 2) chips.push(`<button type="button" class="ms-radar-ftag" data-master="radarClear" data-id="min">人数：仅 2 人 <span>×</span></button>`);
+    else if (Number(d.radarMinAgents || 0) >= 3) chips.push(`<button type="button" class="ms-radar-ftag" data-master="radarClear" data-id="min">人数：3 人及以上 <span>×</span></button>`);
+    if (String(d.radarQuery || '').trim()) chips.push(`<button type="button" class="ms-radar-ftag" data-master="radarClear" data-id="query">关键词：${esc(String(d.radarQuery).trim())} <span>×</span></button>`);
+    return `<div class="ms-radar-active-bar"><span class="ms-radar-active-lbl">已选条件：</span>${chips.join('')}<button type="button" class="ms-radar-reset-link" data-master="radarReset">重置全部</button></div>`;
+  }
+
+  function radarBodyHTML(d) {
+    const list = radarFilteredCollisions(d);
+    const totalAll = rows(d.collisions).length;
+    if (!list.length) {
+      return `<div class="ms-radar-empty">
+        <p>当前筛选条件下暂无共跟客户（全团共 ${totalAll} 位共跟客户）。</p>
+        ${radarHasActiveFilter(d) ? '<button type="button" class="fid-btn slim" data-master="radarReset">重置筛选条件</button>' : ''}
+      </div>`;
+    }
+    const pageSize = Math.max(5, Number(d.radarPageSize) || 10);
+    const showAll = Boolean(d.radarShowAll);
+    const pageCount = Math.max(1, Math.ceil(list.length / pageSize));
+    if (d.radarPage >= pageCount) d.radarPage = pageCount - 1;
+    if (d.radarPage < 0) d.radarPage = 0;
+    const start = showAll ? 0 : d.radarPage * pageSize;
+    const slice = showAll ? list : list.slice(start, start + pageSize);
+    const end = start + slice.length;
+
+    let mainHtml = '';
+    if (d.radarView === 'cards') {
+      mainHtml = `<div class="ms-radar-grid">${slice.map(col => {
+        const isMutual = col.collisionType === 'mutual';
+        const dname = radarDisplayName(col);
+        const stLabel = STATUS_MAP[col.customerStatus] || '';
+        const stCls = col.customerStatus === 'converted' ? 'ok' : col.customerStatus === 'abandoned' ? 'danger' : 'neutral';
+        const maxW = radarMaxWait(col);
+        const heat = radarHeat(col);
+        return `<article class="ms-radar-item ms-radar-tile${isMutual ? ' is-mutual' : ' is-outreach'}">
+          <div class="ms-radar-phone">
+            <div class="ms-radar-phone-main">
+              ${window.WA_RANK_BADGE ? window.WA_RANK_BADGE(radarNormTier(col.tier), 'xs') : ''}
+              <div class="ms-radar-who-txt">
+                ${dname ? `<strong class="ms-radar-cname" title="${esc(dname)}">${esc(dname)}</strong><code class="ms-radar-cphone">${esc(col.phone)}</code>` : `<code class="ms-radar-cphone is-solo">${esc(col.phone)}</code>`}
+              </div>
+            </div>
+            <span class="ms-col-badge${isMutual ? ' is-mutual' : ' is-outreach'}">${isMutual ? `双向 · ${col.siteCount}人` : `触达 · ${col.siteCount}人`}</span>
+          </div>
+          ${stLabel || maxW >= 0 || heat > 0 ? `<div class="ms-radar-tile-meta">
+            ${stLabel ? `<span class="ms-radar-st is-${stCls}">${esc(stLabel)}</span>` : ''}
+            ${maxW >= 0 ? `<span class="ms-radar-wait${maxW >= 240 ? ' is-late' : ''}">待回 ${esc(formatWait(maxW))}</span>` : ''}
+            <span class="ms-radar-tile-stat">${col.repliedAgentCount}/${col.siteCount} 有回复${heat > 0 ? ` · ${heat} 条消息` : ''}</span>
+          </div>` : ''}
+          <div class="ms-radar-entries">${rows(col.entries).map(en => {
+            const io = (Number(en.inCount) || 0) + (Number(en.outCount) || 0);
+            return `<button type="button" class="ms-radar-entry" data-master="openCust" data-id="${esc(en.siteId)}" data-cid="${esc(en.customerId)}" title="点击只读巡检 ${esc(en.agentName)} 的会话">
+              <span class="ms-radar-entry-l"><strong>${esc(en.agentName)}</strong>${en.accountCount > 1 ? ` <em class="ms-acct-fold">×${en.accountCount}号</em>` : ''}<em class="ms-reply-tag${en.replied ? ' is-in' : ''}">${en.replied ? '双向' : '未回'}</em>${en.awaiting ? '<i class="ms-wait-dot" title="待回复"></i>' : ''}</span>
+              <small>${io > 0 ? `<span class="ms-chip-io">${Number(en.inCount) || 0}↓/${Number(en.outCount) || 0}↑</span> · ` : ''}${en.lastAt ? esc(lastLabel({ lastAt: en.lastAt })) : '无互动'}</small>
+            </button>`;
+          }).join('')}</div>
+          <div class="ms-radar-owner" data-crm2-radar-owner="${esc(col.phone)}" data-crm2-radar-cid="${esc(col.crmCustomerId || '')}" data-crm2-radar-name="${esc(dname || col.entries[0]?.name || '')}"></div>
+        </article>`;
+      }).join('')}</div>`;
+    } else {
+      const trs = slice.map(col => {
+        const isMutual = col.collisionType === 'mutual';
+        const dname = radarDisplayName(col);
+        const stLabel = STATUS_MAP[col.customerStatus] || '';
+        const stCls = col.customerStatus === 'converted' ? 'ok' : col.customerStatus === 'abandoned' ? 'danger' : 'neutral';
+        const heat = radarHeat(col);
+        const maxW = radarMaxWait(col);
+        const chipsHtml = rows(col.entries).map(en => {
+          const io = (Number(en.inCount) || 0) + (Number(en.outCount) || 0);
+          return `<button type="button" class="ms-radar-chip${en.replied ? ' is-replied' : ''}${en.awaiting ? ' is-awaiting' : ''}" data-master="openCust" data-id="${esc(en.siteId)}" data-cid="${esc(en.customerId)}" title="只读巡检 ${esc(en.agentName)}（${en.replied ? '客户已回复' : '暂未回复'}${en.accountCount > 1 ? ` · 折叠 ${en.accountCount} 个号` : ''}${en.lastAt ? ` · 最近 ${lastLabel({ lastAt: en.lastAt })}` : ''}）">
+            <span class="ms-chip-name">${esc(en.agentName)}</span>${en.accountCount > 1 ? `<em class="ms-acct-fold">×${en.accountCount}号</em>` : ''}<em class="ms-reply-tag${en.replied ? ' is-in' : ''}">${en.replied ? '双向' : '未回'}</em>${io > 0 ? `<span class="ms-chip-io">${Number(en.inCount) || 0}↓/${Number(en.outCount) || 0}↑</span>` : ''}${en.awaiting ? '<i class="ms-wait-dot" aria-label="待回复"></i>' : ''}
+          </button>`;
+        }).join('');
+        return `<tr class="ms-radar-item${isMutual ? ' is-mutual' : ''}">
+          <td>
+            <div class="ms-radar-cust-cell">
+              ${window.WA_RANK_BADGE ? window.WA_RANK_BADGE(radarNormTier(col.tier), 'xs') : ''}
+              <div class="ms-radar-cust-info">
+                <div class="ms-radar-cust-line">
+                  ${dname ? `<strong class="ms-radar-cname" title="${esc(dname)}">${esc(dname)}</strong>` : `<code class="ms-radar-cphone is-solo">${esc(col.phone)}</code>`}
+                  ${stLabel ? `<span class="ms-radar-st is-${stCls}">${esc(stLabel)}</span>` : ''}
+                  ${maxW >= 0 ? `<span class="ms-radar-wait${maxW >= 240 ? ' is-late' : ''}">待回 ${esc(formatWait(maxW))}</span>` : ''}
+                </div>
+                ${dname ? `<code class="ms-radar-cphone">${esc(col.phone)}</code>` : ''}
+              </div>
+            </div>
+          </td>
+          <td>
+            <div class="ms-radar-type-cell">
+              <span class="ms-col-badge${isMutual ? ' is-mutual' : ' is-outreach'}">${isMutual ? `双向真撞 · ${col.siteCount}人` : `单向触达 · ${col.siteCount}人`}</span>
+              <small>${Number(col.repliedAgentCount) || 0}/${col.siteCount} 位收到回复</small>
+            </div>
+          </td>
+          <td><div class="ms-radar-chips">${chipsHtml}</div></td>
+          <td><div class="ms-radar-sig-slot" data-crm2-radar-owner="${esc(col.phone)}" data-crm2-radar-cid="${esc(col.crmCustomerId || '')}" data-crm2-radar-name="${esc(dname || col.entries[0]?.name || '')}" data-crm2-radar-layout="signal"><span class="crm2-owner-pill is-shared">团队共享</span></div></td>
+          <td class="ms-radar-time-cell">
+            <strong>${col.latestAt ? esc(lastLabel({ lastAt: col.latestAt })) : '—'}</strong>
+            <small>${heat > 0 ? `共 ${heat} 条` : '无消息记录'}</small>
+          </td>
+          <td class="ms-radar-act-cell"><div class="ms-radar-act-slot" data-crm2-radar-owner="${esc(col.phone)}" data-crm2-radar-cid="${esc(col.crmCustomerId || '')}" data-crm2-radar-name="${esc(dname || col.entries[0]?.name || '')}" data-crm2-radar-layout="action"></div></td>
+        </tr>`;
+      }).join('');
+      mainHtml = `<div class="fid-table-scroll ms-radar-table-wrap" tabindex="0" aria-label="多人共跟客户明细表"><table class="fid-table ms-radar-table"><thead><tr><th>客户 / 号码</th><th>共跟类型</th><th>参与客服（点击只读巡检）</th><th>商业信号</th><th>最近互动</th><th class="is-right">操作</th></tr></thead><tbody>${trs}</tbody></table></div>`;
+    }
+
+    const pagerHtml = `<div class="ms-radar-foot">
+      <span class="ms-radar-foot-meta">当前匹配 <b>${list.length}</b> / ${totalAll} 位共跟客户${list.length > pageSize ? ` · 显示第 ${start + 1}–${end} 位` : ''}</span>
+      ${list.length > pageSize ? `<div class="ms-radar-pager">
+        ${!showAll ? `<button type="button" class="fid-btn slim" data-master="radarPage" data-id="-1"${d.radarPage <= 0 ? ' disabled' : ''}>上一页</button><span class="ms-radar-page-num">${d.radarPage + 1} / ${pageCount}</span><button type="button" class="fid-btn slim" data-master="radarPage" data-id="1"${d.radarPage >= pageCount - 1 ? ' disabled' : ''}>下一页</button>` : ''}
+        <button type="button" class="fid-btn slim" data-master="toggleRadarAll">${showAll ? `分页显示 (${pageSize}/页)` : `显示全部 ${list.length} 位`}</button>
+      </div>` : ''}
+    </div>`;
+    return mainHtml + pagerHtml;
+  }
+
+  function refreshRadarBodyInPlace() {
+    const d = state.directory;
+    const metrics = radarComputeMetrics(d);
+    const activeBox = $('#master-radar-active');
+    if (activeBox) activeBox.innerHTML = radarActiveChipsHTML(d, metrics);
+    const bodyBox = $('#master-radar-body');
+    if (bodyBox) {
+      bodyBox.innerHTML = radarBodyHTML(d);
+      paintIcons(bodyBox);
+      window.WA_CRM_V2?.mountMasterRadar?.();
+    }
+  }
+
+  function radarDashboardHTML(d) {
+    if (!rows(d.collisions).length) {
+      return d.loaded
+        ? `<section class="ms-radar-clean">${icon('ShieldCheck')}<span>共跟监控正常：当前未检测到同一手机号被多名客服同时跟进。</span></section>`
+        : '';
+    }
+    const m = radarComputeMetrics(d);
+    const shareOfAll = d.totalCustomers > 0 ? ((m.total / d.totalCustomers) * 100).toFixed(1) : '0.0';
+    const mutualPct = radarPct(m.mutualCnt, m.total);
+    const outreachPct = m.total > 0 ? 100 - mutualPct : 0;
+    const saPct = radarPct(m.saCnt, m.total);
+    const hasFilter = radarHasActiveFilter(d);
+    const radarMode = d.radarMode || 'all';
+    const radarView = d.radarView || 'table';
+    const maxAgent = Math.max(1, ...m.agents.map(a => a.total));
+    const maxPair = Math.max(1, ...m.pairs.map(p => p.total));
+
+    const agentBarsHtml = m.agents.map(a => {
+      const wTrack = Math.max(8, Math.round((a.total / maxAgent) * 100));
+      const wMut = a.total > 0 ? Math.round((a.mutual / a.total) * 100) : 0;
+      const wOut = 100 - wMut;
+      const active = d.radarAgent === a.siteId;
+      const dim = d.radarAgent !== 'all' && !active;
+      return `<button type="button" class="ms-radar-bar-row${active ? ' is-active' : ''}${dim ? ' is-dim' : ''}" data-master="radarAgent" data-id="${esc(a.siteId)}" title="点击筛选 ${esc(a.agentName)} 参与的共跟客户（双向 ${a.mutual} · 单向 ${a.outreach}）">
+        <span class="ms-rbar-name">${esc(a.agentName)}</span>
+        <span class="ms-rbar-track"><span class="ms-rbar-fill" style="width:${wTrack}%">${a.mutual ? `<i class="is-mutual" style="width:${wMut}%"></i>` : ''}${a.outreach ? `<i class="is-outreach" style="width:${wOut}%"></i>` : ''}</span></span>
+        <span class="ms-rbar-num"><b>${a.total}</b>${a.mutual ? `<em>真撞 ${a.mutual}</em>` : '<em class="is-muted">单向</em>'}</span>
+      </button>`;
+    }).join('');
+
+    const tierSegsHtml = RADAR_TIER_ORDER.map(t => {
+      const n = m.tierCounts[t] || 0;
+      if (!n) return '';
+      const w = (n / m.total) * 100;
+      return `<i class="is-t-${t.toLowerCase()}" style="width:${w.toFixed(2)}%" title="${t} 级：${n} 位（${radarPct(n, m.total)}%）"></i>`;
+    }).join('');
+    const tierPillsHtml = RADAR_TIER_ORDER.map(t => {
+      const n = m.tierCounts[t] || 0;
+      const active = d.radarTier === t;
+      return `<button type="button" class="ms-rtier-pill is-t-${t.toLowerCase()}${active ? ' is-active' : ''}${!n ? ' is-zero' : ''}" data-master="radarTier" data-id="${t}"${!n ? ' disabled' : ''}><i class="ms-rdot"></i><span>${t}级</span><b>${n}</b></button>`;
+    }).join('');
+
+    const pairsHtml = m.pairs.length
+      ? m.pairs.map(p => {
+          const w = Math.max(10, Math.round((p.total / maxPair) * 100));
+          const wMut = p.total > 0 ? Math.round((p.mutual / p.total) * 100) : 0;
+          const active = d.radarPair === p.key;
+          const dim = Boolean(d.radarPair) && !active;
+          return `<button type="button" class="ms-radar-pair${active ? ' is-active' : ''}${dim ? ' is-dim' : ''}" data-master="radarPair" data-id="${esc(p.key)}" title="点击仅看 ${esc(p.nameA)} 与 ${esc(p.nameB)} 共同跟进的客户">
+            <span class="ms-rpair-lbl">${esc(p.nameA)} <i>×</i> ${esc(p.nameB)}</span>
+            <span class="ms-rpair-track"><span class="ms-rpair-fill" style="width:${w}%">${p.mutual ? `<i class="is-mutual" style="width:${wMut}%"></i>` : ''}${p.total - p.mutual ? `<i class="is-outreach" style="width:${100 - wMut}%"></i>` : ''}</span></span>
+            <span class="ms-rpair-num"><b>${p.total}</b>${p.mutual ? `<em>真撞 ${p.mutual}</em>` : ''}</span>
+          </button>`;
+        }).join('')
+      : '<p class="ms-radar-sub-empty">暂无多客服交叉组合数据</p>';
+
+    const tierOpts = [
+      ['all', '全部等级'],
+      ['SA', `高价值 S/A (${m.saCnt})`],
+      ...RADAR_TIER_ORDER.map(t => [t, `${t} 级 (${m.tierCounts[t] || 0})`]),
+    ].map(([v, l]) => `<option value="${v}"${d.radarTier === v ? ' selected' : ''}>${l}</option>`).join('');
+    const minOpts = [
+      ['0', '全部人数'],
+      ['2', '仅 2 人共跟'],
+      ['3', `3 人及以上 (${m.threePlusCnt})`],
+    ].map(([v, l]) => `<option value="${v}"${String(d.radarMinAgents || 0) === v ? ' selected' : ''}>${l}</option>`).join('');
+    const sortOpts = [
+      ['mutual', '排序：双向优先'],
+      ['recent', '排序：最近互动'],
+      ['agents', '排序：共跟人数'],
+      ['tier', '排序：客户等级'],
+      ['heat', '排序：消息热度'],
+    ].map(([v, l]) => `<option value="${v}"${(d.radarSort || 'mutual') === v ? ' selected' : ''}>${l}</option>`).join('');
+
+    return `<section class="ms-radar-card" aria-label="多人共跟监控">
+      <div class="ms-radar-head">
+        <div class="ms-radar-head-l">
+          <span class="ms-radar-ico">${icon('UsersRound')}</span>
+          <div>
+            <h2>多人共跟监控看板${d.excludedCount ? ` <span class="ms-radar-meta-pill">已过滤内部/官方号 ${d.excludedCount}</span>` : ''}${m.foldedSlots ? ` <span class="ms-radar-meta-pill">同客服多号折叠 ${m.foldedSlots} 处</span>` : ''}</h2>
+            <p>客户为团队唯一共享资产（已移除人工归属权分配）；点击上方指标、客服负荷或交叉组合即可联动下钻，点击客服芯片可只读巡检。</p>
+          </div>
+        </div>
+        <div class="ms-radar-head-ops">
+          <div class="ms-radar-seg" role="group" aria-label="明细视图切换">
+            <button type="button" class="ms-radar-seg-btn${radarView !== 'cards' ? ' active' : ''}" data-master="radarView" data-id="table">${RADAR_SVG_TABLE}<span>数据表</span></button>
+            <button type="button" class="ms-radar-seg-btn${radarView === 'cards' ? ' active' : ''}" data-master="radarView" data-id="cards">${RADAR_SVG_CARDS}<span>卡片</span></button>
+          </div>
+          <button type="button" class="fid-btn slim" data-master="toggleRadar">${icon(d.radarExpanded ? 'ChevronUp' : 'ChevronDown')}${d.radarExpanded ? '收起明细' : '展开明细'}</button>
+        </div>
+      </div>
+
+      <div class="ms-radar-kpis" role="group" aria-label="共跟核心指标">
+        <button type="button" class="ms-radar-kpi is-total${!hasFilter ? ' is-active' : ''}" data-master="radarKpi" data-id="all">
+          <span class="ms-rkpi-lbl">共跟唯一客户</span>
+          <div class="ms-rkpi-val"><strong>${m.total}</strong><em>位</em></div>
+          <span class="ms-rkpi-bar"><i style="width:${Math.min(100, Math.max(4, Number(shareOfAll) || 0))}%"></i></span>
+          <small>占全团 ${shareOfAll}% · 3人+ 共跟 ${m.threePlusCnt} 位</small>
+        </button>
+        <button type="button" class="ms-radar-kpi is-mutual${radarMode === 'mutual' ? ' is-active' : ''}" data-master="radarKpi" data-id="mutual">
+          <span class="ms-rkpi-lbl">双向真撞<b class="ms-rkpi-tag is-rose">高关注</b></span>
+          <div class="ms-rkpi-val"><strong>${m.mutualCnt}</strong><em>位</em></div>
+          <span class="ms-rkpi-bar"><i style="width:${m.mutualCnt ? Math.max(4, mutualPct) : 0}%"></i></span>
+          <small>占比 ${mutualPct}% · ≥2 位客服收到回复</small>
+        </button>
+        <button type="button" class="ms-radar-kpi is-outreach${radarMode === 'outreach' ? ' is-active' : ''}" data-master="radarKpi" data-id="outreach">
+          <span class="ms-rkpi-lbl">单向触达<b class="ms-rkpi-tag is-amber">低冲突</b></span>
+          <div class="ms-rkpi-val"><strong>${m.outreachCnt}</strong><em>位</em></div>
+          <span class="ms-rkpi-bar"><i style="width:${m.outreachCnt ? Math.max(4, outreachPct) : 0}%"></i></span>
+          <small>占比 ${outreachPct}% · ≤1 位客服收到回复</small>
+        </button>
+        <button type="button" class="ms-radar-kpi is-value${d.radarTier === 'SA' ? ' is-active' : ''}" data-master="radarKpi" data-id="sa">
+          <span class="ms-rkpi-lbl">高价值共跟<b class="ms-rkpi-tag is-indigo">S / A</b></span>
+          <div class="ms-rkpi-val"><strong>${m.saCnt}</strong><em>位</em></div>
+          <span class="ms-rkpi-bar"><i style="width:${m.saCnt ? Math.max(4, saPct) : 0}%"></i></span>
+          <small>S 级 ${m.sCnt} · A 级 ${m.aCnt} · 待回 ${m.awaitingCnt} 位</small>
+        </button>
+      </div>
+
+      ${d.radarExpanded ? `<div class="ms-radar-viz">
+        <div class="ms-radar-panel">
+          <div class="ms-rpanel-head">
+            <h3>客服共跟负荷分布</h3>
+            <span class="ms-rpanel-legend"><i><b class="is-mutual"></b>双向真撞</i><i><b class="is-outreach"></b>单向触达</i></span>
+          </div>
+          <div class="ms-rpanel-bars">${agentBarsHtml}</div>
+        </div>
+        <div class="ms-radar-panel">
+          <div class="ms-rpanel-head">
+            <h3>等级结构与高频交叉组合</h3>
+            <span class="ms-rpanel-hint">点击下钻</span>
+          </div>
+          <div class="ms-rtier-bar" aria-label="共跟客户等级占比">${tierSegsHtml}</div>
+          <div class="ms-rtier-pills">${tierPillsHtml}</div>
+          <div class="ms-rpanel-subhead"><span>高频交叉 Top 5</span><small>共跟 / 双向</small></div>
+          <div class="ms-rpanel-pairs">${pairsHtml}</div>
+        </div>
+      </div>
+
+      <div class="ms-radar-toolbar">
+        <div class="ms-radar-filters" role="tablist" aria-label="共跟类型筛选">
+          <button type="button" class="ms-pill-btn${radarMode === 'all' ? ' active' : ''}" data-master="radarMode" data-id="all">全部共跟<b>${m.total}</b></button>
+          <button type="button" class="ms-pill-btn is-danger${radarMode === 'mutual' ? ' active' : ''}" data-master="radarMode" data-id="mutual">双向真撞<b>${m.mutualCnt}</b></button>
+          <button type="button" class="ms-pill-btn${radarMode === 'outreach' ? ' active' : ''}" data-master="radarMode" data-id="outreach">单向触达<b>${m.outreachCnt}</b></button>
+        </div>
+        <div class="ms-radar-controls">
+          <div class="ms-radar-search-wrap">${icon('Search')}<input type="search" id="master-radar-search" class="fid-input" value="${esc(d.radarQuery || '')}" placeholder="搜索号码、客户名或客服…"></div>
+          <select id="master-radar-tier" class="fid-select ms-radar-sel" aria-label="按等级筛选共跟客户">${tierOpts}</select>
+          <select id="master-radar-min" class="fid-select ms-radar-sel" aria-label="按共跟人数筛选">${minOpts}</select>
+          <select id="master-radar-sort" class="fid-select ms-radar-sel" aria-label="共跟列表排序">${sortOpts}</select>
+        </div>
+      </div>
+      <div id="master-radar-active">${radarActiveChipsHTML(d, m)}</div>
+      <div id="master-radar-body">${radarBodyHTML(d)}</div>` : ''}
+    </section>`;
+  }
+
   function directoryHTML() {
     const d = state.directory;
     const cntCollision = d.customers.filter(c => c.collision).length;
@@ -606,44 +1058,7 @@
     const cntAband = d.customers.filter(c => c.customerStatus === 'abandoned').length;
     const cntMig = d.customers.filter(c => c.migrated).length;
 
-    const radarMode = d.radarMode || 'all';
-    const radarMutualCnt = d.collisions.filter(col => col.collisionType === 'mutual').length;
-    const radarOutreachCnt = d.collisions.length - radarMutualCnt;
-    const radarList = radarMode === 'mutual'
-      ? d.collisions.filter(col => col.collisionType === 'mutual')
-      : radarMode === 'outreach'
-        ? d.collisions.filter(col => col.collisionType !== 'mutual')
-        : d.collisions;
-    const radarLimit = d.radarShowAll ? radarList.length : 12;
-    const radarCard = d.collisions.length
-      ? `<section class="ms-radar-card" aria-label="多人共跟监控">
-          <div class="ms-radar-head">
-            <div>
-              <h2>${icon('UsersRound')}多人共跟监控 <span class="fid-master-badge is-danger">${d.collisions.length} 位客户</span>${radarMutualCnt ? ` <span class="fid-master-badge is-warn">双向真撞 ${radarMutualCnt}</span>` : ''}${d.excludedCount ? ` <span class="fid-master-badge is-neutral">已自动过滤内部/官方号 ${d.excludedCount} 条</span>` : ''}</h2>
-              <p>客户为<strong>团队共享唯一资产</strong>，已移除人工归属权分配；同客服多号已自动折叠。点击客服标签可只读巡检对应会话，或打开统一 360° 档案。</p>
-            </div>
-            <div class="ms-radar-head-ops">
-              ${d.radarExpanded && radarList.length > 12 ? `<button type="button" class="fid-btn slim" data-master="toggleRadarAll">${d.radarShowAll ? '仅看前 12 位' : `展开全部 ${radarList.length} 位`}</button>` : ''}
-              <button type="button" class="fid-btn slim" data-master="toggleRadar">${icon(d.radarExpanded ? 'ChevronUp' : 'ChevronDown')}${d.radarExpanded ? '收起列表' : '展开列表'}</button>
-            </div>
-          </div>
-          ${d.radarExpanded ? `<div class="ms-radar-filters" role="tablist" aria-label="共跟类型筛选">
-            <button type="button" class="ms-pill-btn${radarMode === 'all' ? ' active' : ''}" data-master="radarMode" data-id="all">全部共跟<b>${d.collisions.length}</b></button>
-            <button type="button" class="ms-pill-btn is-danger${radarMode === 'mutual' ? ' active' : ''}" data-master="radarMode" data-id="mutual">双向真撞<b>${radarMutualCnt}</b></button>
-            <button type="button" class="ms-pill-btn${radarMode === 'outreach' ? ' active' : ''}" data-master="radarMode" data-id="outreach">单向触达<b>${radarOutreachCnt}</b></button>
-          </div><div class="ms-radar-grid">${radarList.slice(0, radarLimit).map(col => `<div class="ms-radar-item${col.collisionType === 'mutual' ? ' is-mutual' : ''}">
-            <div class="ms-radar-phone">
-              <span class="ms-radar-phone-main">${col.tier && window.WA_RANK_BADGE ? window.WA_RANK_BADGE(col.tier, 'xs') : ''}<strong>${esc(col.phone)}</strong></span>
-              <span class="ms-col-badge${col.collisionType === 'mutual' ? ' is-mutual' : ' is-outreach'}">${col.collisionType === 'mutual' ? `双向 ${col.siteCount} 人` : `共跟 ${col.siteCount} 人`}</span>
-            </div>
-            <div class="ms-radar-entries">${col.entries.map(en => `<button type="button" class="ms-radar-entry" data-master="openCust" data-id="${esc(en.siteId)}" data-cid="${esc(en.customerId)}">
-              <span><strong>${esc(en.agentName)}</strong>${en.accountCount > 1 ? ` <em class="ms-acct-fold">×${en.accountCount}号</em>` : ''} · ${esc(en.name)} <em class="ms-reply-tag${en.replied ? ' is-in' : ''}">${en.replied ? '双向' : '未回'}</em></span>
-              <small>${en.lastAt ? esc(lastLabel({ lastAt: en.lastAt })) : '无互动'}</small>
-            </button>`).join('')}</div>
-            <div class="ms-radar-owner" data-crm2-radar-owner="${esc(col.phone)}" data-crm2-radar-cid="${esc(col.crmCustomerId || '')}" data-crm2-radar-name="${esc(col.entries[0]?.name || '')}"></div>
-          </div>`).join('')}</div>${!d.radarShowAll && radarList.length > 12 ? `<p class="fid-master-quiet" style="margin:8px 0 0">当前展示最近活跃的 12 位客户（双向真撞置顶），点击右上角「展开全部 ${radarList.length} 位」查看完整列表。</p>` : ''}` : ''}
-        </section>`
-      : (d.loaded ? `<section class="ms-radar-clean">${icon('ShieldCheck')}<span>共跟监控正常：当前未检测到同一手机号被多名客服同时跟进。</span></section>` : '');
+    const radarCard = radarDashboardHTML(d);
 
     const filterDefs = [
       ['all', '全部唯一客户', d.totalCustomers, ''],
@@ -1899,6 +2314,7 @@
       </div>
     </div>`;
     paintIcons(root);
+    window.WA_CRM_V2?.mountMasterRadar?.();
     window.WA_TZ?.mount(root.querySelector('[data-wa-tz-host]'));
     window.WA_NOTIFY?.mount(root.querySelector('[data-wa-notify-host]'));
     const alertTotal = sum.alertSites + sum.over4h;
@@ -1976,8 +2392,65 @@
     ovSort: id => { state.overviewSort = id || 'default'; render(); },
     toggleIdle: () => { state.idleExpanded = !state.idleExpanded; render(); },
     toggleRadar: () => { state.directory.radarExpanded = !state.directory.radarExpanded; render(); },
-    toggleRadarAll: () => { state.directory.radarShowAll = !state.directory.radarShowAll; render(); },
-    radarMode: id => { state.directory.radarMode = id || 'all'; state.directory.radarShowAll = false; render(); },
+    toggleRadarAll: () => { state.directory.radarShowAll = !state.directory.radarShowAll; state.directory.radarPage = 0; render(); },
+    radarMode: id => { state.directory.radarMode = id || 'all'; state.directory.radarPage = 0; state.directory.radarShowAll = false; render(); },
+    radarView: id => { state.directory.radarView = id === 'cards' ? 'cards' : 'table'; render(); },
+    radarKpi: id => {
+      const d = state.directory;
+      d.radarExpanded = true;
+      d.radarPage = 0;
+      d.radarShowAll = false;
+      if (id === 'all') {
+        Object.assign(d, { radarMode: 'all', radarAgent: 'all', radarPair: '', radarTier: 'all', radarMinAgents: 0, radarQuery: '' });
+      } else if (id === 'mutual' || id === 'outreach') {
+        d.radarMode = d.radarMode === id ? 'all' : id;
+      } else if (id === 'sa') {
+        d.radarTier = d.radarTier === 'SA' ? 'all' : 'SA';
+      }
+      render();
+    },
+    radarAgent: id => {
+      const d = state.directory;
+      d.radarAgent = d.radarAgent === id ? 'all' : (id || 'all');
+      d.radarPair = '';
+      d.radarPage = 0;
+      d.radarShowAll = false;
+      render();
+    },
+    radarPair: id => {
+      const d = state.directory;
+      d.radarPair = d.radarPair === id ? '' : (id || '');
+      d.radarAgent = 'all';
+      d.radarPage = 0;
+      d.radarShowAll = false;
+      render();
+    },
+    radarTier: id => {
+      const d = state.directory;
+      d.radarTier = d.radarTier === id ? 'all' : (id || 'all');
+      d.radarPage = 0;
+      d.radarShowAll = false;
+      render();
+    },
+    radarClear: id => {
+      const d = state.directory;
+      if (id === 'mode') d.radarMode = 'all';
+      else if (id === 'agent') d.radarAgent = 'all';
+      else if (id === 'pair') d.radarPair = '';
+      else if (id === 'tier') d.radarTier = 'all';
+      else if (id === 'min') d.radarMinAgents = 0;
+      else if (id === 'query') d.radarQuery = '';
+      d.radarPage = 0;
+      render();
+    },
+    radarReset: () => {
+      Object.assign(state.directory, { radarMode: 'all', radarAgent: 'all', radarPair: '', radarTier: 'all', radarMinAgents: 0, radarQuery: '', radarPage: 0, radarShowAll: false });
+      render();
+    },
+    radarPage: delta => {
+      state.directory.radarPage = Math.max(0, (Number(state.directory.radarPage) || 0) + Number(delta || 0));
+      refreshRadarBodyInPlace();
+    },
     dirJump: id => {
       state.open = null;
       state.tab = 'directory';
@@ -2330,6 +2803,24 @@
         state.directory.page = 0;
         const box = $('#master-dir-results');
         if (box) { box.innerHTML = directoryResultsHTML(); paintIcons(box); }
+        return;
+      }
+      if (event.target.id === 'master-radar-tier') {
+        state.directory.radarTier = event.target.value || 'all';
+        state.directory.radarPage = 0;
+        render();
+        return;
+      }
+      if (event.target.id === 'master-radar-min') {
+        state.directory.radarMinAgents = Number(event.target.value || 0);
+        state.directory.radarPage = 0;
+        refreshRadarBodyInPlace();
+        return;
+      }
+      if (event.target.id === 'master-radar-sort') {
+        state.directory.radarSort = event.target.value || 'mutual';
+        state.directory.radarPage = 0;
+        refreshRadarBodyInPlace();
       }
     });
     $('#dialog').addEventListener('submit', async event => {
@@ -2413,6 +2904,12 @@
         render();
         const inp = $('#master-ov-search');
         if (inp) { inp.focus(); inp.setSelectionRange(inp.value.length, inp.value.length); }
+        return;
+      }
+      if (event.target.id === 'master-radar-search') {
+        state.directory.radarQuery = event.target.value;
+        state.directory.radarPage = 0;
+        refreshRadarBodyInPlace();
         return;
       }
       if (event.target.id === 'master-dir-search') {

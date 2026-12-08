@@ -3462,16 +3462,34 @@
     slots.forEach((slot) => {
       const phone = slot.dataset.crm2RadarOwner || '';
       const directCid = slot.dataset.crm2RadarCid || '';
+      const layout = slot.dataset.crm2RadarLayout || '';
       const matched = findCustomerByPhone(phone);
       const cid = matched?.id || directCid;
       const storeHint = matched?.stores?.length ? matched.stores.map((s) => s.storeId).join(' / ') : '';
-      const paidHint = matched?.paidCount ? `已成交 ${matched.paidCount} 单 · $${esc(matched.totalSpent || '0.00')}` : (matched?.activeAbandonedCount ? `弃单 ${matched.activeAbandonedCount} 笔` : '团队共享客户');
-      const sig = `${cid}|${storeHint}|${paidHint}`;
+      const pillTone = matched?.paidCount ? 'is-paid' : (matched?.activeAbandonedCount ? 'is-aband' : 'is-shared');
+      const paidHint = matched?.paidCount
+        ? `已成交 ${matched.paidCount} 单 · $${esc(matched.totalSpent || '0.00')}`
+        : (matched?.activeAbandonedCount ? `弃单 ${matched.activeAbandonedCount} 笔` : (storeHint ? '独立站线索' : '纯 WA 共跟'));
+      const sig = `${layout}|${cid}|${storeHint}|${paidHint}`;
       if (slot.dataset.crm2OwnerRendered === sig) return;
       slot.dataset.crm2OwnerRendered = sig;
 
+      if (layout === 'signal') {
+        slot.innerHTML = `<span class="crm2-owner-pill ${pillTone}">${paidHint}</span>${storeHint ? `<small class="ms-radar-store-sub">${esc(storeHint)}</small>` : ''}`;
+        return;
+      }
+      if (layout === 'action') {
+        slot.innerHTML = cid
+          ? `<button type="button" class="crm2-btn crm2-btn-sm crm2-btn-ghost" data-crm2-radar-profile="${esc(cid)}">360° 档案</button>`
+          : '<span class="fid-master-quiet">—</span>';
+        slot.querySelector('[data-crm2-radar-profile]')?.addEventListener('click', () => {
+          if (cid) openProfile(cid);
+        });
+        return;
+      }
+
       slot.innerHTML = `
-        <span class="crm2-radar-owner-lbl"><span class="crm2-owner-pill is-shared">${paidHint}${storeHint ? ` · ${esc(storeHint)}` : ''}</span></span>
+        <span class="crm2-radar-owner-lbl"><span class="crm2-owner-pill ${pillTone}">${paidHint}${storeHint ? ` · ${esc(storeHint)}` : ''}</span></span>
         <div class="crm2-radar-owner-ctl">
           ${cid ? `<button type="button" class="crm2-btn crm2-btn-sm crm2-btn-ghost" data-crm2-radar-profile="${esc(cid)}">360° 档案</button>` : ''}
         </div>
@@ -3969,6 +3987,7 @@
     refresh: () => refreshAll(true),
     refreshEmbedded: () => refreshAll(false),
     refreshAnalytics: () => loadMasterAnalytics(state.analyticsRange, false),
+    mountMasterRadar: mountMasterRadarOwners,
     toggleBellPopover,
     getGradeByIdentity,
     lookupByIdentity,
