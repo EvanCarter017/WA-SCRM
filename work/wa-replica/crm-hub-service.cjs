@@ -2723,6 +2723,7 @@ function createCrmHubService(db, opts = {}) {
   function resolveJumpIntoCrm(payload, user) {
     if (!user || user.role === 'tech') throw Object.assign(new Error('Forbidden'), { status: 403 });
     const nowIso = new Date().toISOString();
+    const attachWa = payload?.attachWaTouchpoint !== false;
     const res = withTransaction(db, () =>
       resolveOrUpsertCustomer({
         phone: payload.phone,
@@ -2731,7 +2732,7 @@ function createCrmHubService(db, opts = {}) {
         storeDomain: payload.storeDomain || payload.site,
         name: payload.name,
         mediaBuyer: payload.mediaBuyer,
-        siteIdForWa: user.role === 'agent' ? user.site : null,
+        siteIdForWa: attachWa && user.role === 'agent' ? user.site : null,
         nowIso,
       })
     );

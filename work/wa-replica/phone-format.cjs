@@ -80,6 +80,10 @@ function lcDetectDialAndLocal(rawInput, currentDialId = 'US') {
           else if (currentDialId === 'CA' || currentDialId === 'PR') picked = currentDialId;
           else picked = 'US';
         }
+        // WhatsApp legacy mobile prefix in Mexico (+521 + 10 digits) -> normalize to 10-digit local MX so last digit is never truncated
+        if (picked === 'MX' && rest.length === 11 && rest.startsWith('1')) {
+          return { dialId: 'MX', localDigits: rest.slice(1) };
+        }
         return { dialId: picked, localDigits: rest };
       }
     }
@@ -155,6 +159,92 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
   return { ready, exact, e164, localLen: local.length, min, max };
 }
 
+function lcPhoneMatchKeys(raw) {
+  if (raw === null || raw === undefined) return [];
+  let text = String(raw).trim();
+  if (!text || /@(g\.us|lid)$/i.test(text)) return [];
+  if (text.includes('@')) text = text.split('@')[0];
+  let d = text.replace(/\D/g, '');
+  if (text.startsWith('00') && d.length >= 9) d = d.slice(2);
+  if (d.length < 7 || d.length > 15 || /^0+$/.test(d)) return [];
+  const keys = [d];
+  const add = k => { if (k && !keys.includes(k)) keys.push(k); };
+  if (d.length === 10 && /^[2-9]/.test(d)) add('1' + d);
+  else if (d.length === 11 && d.startsWith('1') && /^[2-9]/.test(d[1])) add(d.slice(1));
+  if (d.length === 12 && d.startsWith('52') && d[2] !== '1') add('521' + d.slice(2));
+  else if (d.length === 13 && d.startsWith('521')) add('52' + d.slice(3));
+  if (d.length === 12 && d.startsWith('54') && d[2] !== '9') add('549' + d.slice(2));
+  else if (d.length === 13 && d.startsWith('549')) add('54' + d.slice(3));
+  return keys;
+}
+
+function lcPhonesEquivalent(a, b) {
+  const ka = lcPhoneMatchKeys(a);
+  if (!ka.length) return false;
+  const kb = lcPhoneMatchKeys(b);
+  if (!kb.length) return false;
+  for (const k of ka) {
+    if (kb.includes(k)) return true;
+  }
+  return false;
+}
+
+// Parse storefront deep-link phone numbers without misclassifying bare 10-digit US/PR/CA numbers
+// (e.g. "3105551234" must become US +1 (310) 555-1234, never NL +31, and "+521..." must never truncate).
+function lcParseDeepLinkPhone(rawPhone, { countryHint = '', hadRawPlus = false } = {}) {
+  const fallbackDial = countryHint && LC_DIAL_CODES.some(z => z.id === countryHint) ? countryHint : 'US';
+  const text = String(rawPhone || '').trim();
+  if (!text) return { dialId: fallbackDial, localDigits: '', localPhone: '', e164Digits: '' };
+  const is00 = text.startsWith('00');
+  const hasPlus = Boolean(hadRawPlus) || text.startsWith('+') || is00;
+  const rawDigits = text.replace(/\D/g, '');
+  const cleanDigits = is00 ? rawDigits.slice(2) : rawDigits;
+  if (!cleanDigits) return { dialId: fallbackDial, localDigits: '', localPhone: '', e164Digits: '' };
+
+  const hintSpec = lcDialSpec(fallbackDial);
+  const isNanpHint = hintSpec.code === '1';
+  let det;
+  if (hasPlus) {
+    det = lcDetectDialAndLocal('+' + cleanDigits, fallbackDial);
+    // Recover "+7876744579" (explicit '+' missing leading '1' under US/PR/CA hint) only when no country prefix matched
+    if (det.dialId === 'OTHER' && isNanpHint && cleanDigits.length === 10 && /^[2-9]/.test(cleanDigits)) {
+      det = { dialId: /^(787|939)/.test(cleanDigits) ? 'PR' : fallbackDial, localDigits: cleanDigits };
+    }
+  } else if (countryHint && hintSpec.code && !isNanpHint) {
+    const mxExtra = fallbackDial === 'MX' ? 1 : 0;
+    if (
+      cleanDigits.startsWith(hintSpec.code) &&
+      cleanDigits.length >= hintSpec.code.length + hintSpec.min &&
+      cleanDigits.length <= hintSpec.code.length + hintSpec.max + mxExtra
+    ) {
+      det = lcDetectDialAndLocal('+' + cleanDigits, fallbackDial);
+    } else if (cleanDigits.length >= hintSpec.min && cleanDigits.length <= hintSpec.max) {
+      det = { dialId: fallbackDial, localDigits: cleanDigits };
+    } else if (cleanDigits.length >= 11) {
+      det = lcDetectDialAndLocal('+' + cleanDigits, fallbackDial);
+    } else {
+      det = { dialId: fallbackDial, localDigits: cleanDigits };
+    }
+  } else if (cleanDigits.length === 10 && /^[2-9]/.test(cleanDigits)) {
+    det = { dialId: /^(787|939)/.test(cleanDigits) ? 'PR' : fallbackDial, localDigits: cleanDigits };
+  } else if (cleanDigits.length === 11 && cleanDigits.startsWith('1') && /^[2-9]/.test(cleanDigits[1])) {
+    const rest = cleanDigits.slice(1);
+    det = { dialId: /^(787|939)/.test(rest) ? 'PR' : fallbackDial, localDigits: rest };
+  } else if (cleanDigits.length >= 11) {
+    det = lcDetectDialAndLocal('+' + cleanDigits, fallbackDial);
+  } else {
+    det = lcDetectDialAndLocal(cleanDigits, fallbackDial);
+  }
+
+  let dialId = det.dialId || fallbackDial;
+  if (dialId === 'US' && countryHint === 'PR') dialId = 'PR';
+  const maxLen = lcDialSpec(dialId).max || 15;
+  const localDigits = String(det.localDigits || '').replace(/\D/g, '').slice(0, maxLen);
+  const localPhone = lcFormatLocalPhone(localDigits, dialId);
+  const e164Digits = lcPhoneE164Digits(dialId, localDigits);
+  return { dialId, localDigits, localPhone, e164Digits };
+}
+
 if (typeof module !== 'undefined' && module.exports) {
   module.exports = {
     LC_DIAL_CODES,
@@ -165,5 +255,8 @@ if (typeof module !== 'undefined' && module.exports) {
     lcPhoneE164Digits,
     lcComposeFullPhone,
     lcPhoneReadyForCheck,
+    lcPhoneMatchKeys,
+    lcPhonesEquivalent,
+    lcParseDeepLinkPhone,
   };
 }

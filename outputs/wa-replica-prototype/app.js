@@ -352,6 +352,10 @@ function lcDetectDialAndLocal(rawInput, currentDialId = 'US') {
           else if (currentDialId === 'CA' || currentDialId === 'PR') picked = currentDialId;
           else picked = 'US';
         }
+        // WhatsApp legacy mobile prefix in Mexico (+521 + 10 digits) -> normalize to 10-digit local MX so last digit is never truncated
+        if (picked === 'MX' && rest.length === 11 && rest.startsWith('1')) {
+          return { dialId: 'MX', localDigits: rest.slice(1) };
+        }
         return { dialId: picked, localDigits: rest };
       }
     }
@@ -425,6 +429,92 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
   const ready = local.length >= min && e164.length >= 7 && e164.length <= 15;
   const exact = ready && spec.id !== 'OTHER' && local.length === max;
   return { ready, exact, e164, localLen: local.length, min, max };
+}
+
+function lcPhoneMatchKeys(raw) {
+  if (raw === null || raw === undefined) return [];
+  let text = String(raw).trim();
+  if (!text || /@(g\.us|lid)$/i.test(text)) return [];
+  if (text.includes('@')) text = text.split('@')[0];
+  let d = text.replace(/\D/g, '');
+  if (text.startsWith('00') && d.length >= 9) d = d.slice(2);
+  if (d.length < 7 || d.length > 15 || /^0+$/.test(d)) return [];
+  const keys = [d];
+  const add = k => { if (k && !keys.includes(k)) keys.push(k); };
+  if (d.length === 10 && /^[2-9]/.test(d)) add('1' + d);
+  else if (d.length === 11 && d.startsWith('1') && /^[2-9]/.test(d[1])) add(d.slice(1));
+  if (d.length === 12 && d.startsWith('52') && d[2] !== '1') add('521' + d.slice(2));
+  else if (d.length === 13 && d.startsWith('521')) add('52' + d.slice(3));
+  if (d.length === 12 && d.startsWith('54') && d[2] !== '9') add('549' + d.slice(2));
+  else if (d.length === 13 && d.startsWith('549')) add('54' + d.slice(3));
+  return keys;
+}
+
+function lcPhonesEquivalent(a, b) {
+  const ka = lcPhoneMatchKeys(a);
+  if (!ka.length) return false;
+  const kb = lcPhoneMatchKeys(b);
+  if (!kb.length) return false;
+  for (const k of ka) {
+    if (kb.includes(k)) return true;
+  }
+  return false;
+}
+
+// Parse storefront deep-link phone numbers without misclassifying bare 10-digit US/PR/CA numbers
+// (e.g. "3105551234" must become US +1 (310) 555-1234, never NL +31, and "+521..." must never truncate).
+function lcParseDeepLinkPhone(rawPhone, { countryHint = '', hadRawPlus = false } = {}) {
+  const fallbackDial = countryHint && LC_DIAL_CODES.some(z => z.id === countryHint) ? countryHint : 'US';
+  const text = String(rawPhone || '').trim();
+  if (!text) return { dialId: fallbackDial, localDigits: '', localPhone: '', e164Digits: '' };
+  const is00 = text.startsWith('00');
+  const hasPlus = Boolean(hadRawPlus) || text.startsWith('+') || is00;
+  const rawDigits = text.replace(/\D/g, '');
+  const cleanDigits = is00 ? rawDigits.slice(2) : rawDigits;
+  if (!cleanDigits) return { dialId: fallbackDial, localDigits: '', localPhone: '', e164Digits: '' };
+
+  const hintSpec = lcDialSpec(fallbackDial);
+  const isNanpHint = hintSpec.code === '1';
+  let det;
+  if (hasPlus) {
+    det = lcDetectDialAndLocal('+' + cleanDigits, fallbackDial);
+    // Recover "+7876744579" (explicit '+' missing leading '1' under US/PR/CA hint) only when no country prefix matched
+    if (det.dialId === 'OTHER' && isNanpHint && cleanDigits.length === 10 && /^[2-9]/.test(cleanDigits)) {
+      det = { dialId: /^(787|939)/.test(cleanDigits) ? 'PR' : fallbackDial, localDigits: cleanDigits };
+    }
+  } else if (countryHint && hintSpec.code && !isNanpHint) {
+    const mxExtra = fallbackDial === 'MX' ? 1 : 0;
+    if (
+      cleanDigits.startsWith(hintSpec.code) &&
+      cleanDigits.length >= hintSpec.code.length + hintSpec.min &&
+      cleanDigits.length <= hintSpec.code.length + hintSpec.max + mxExtra
+    ) {
+      det = lcDetectDialAndLocal('+' + cleanDigits, fallbackDial);
+    } else if (cleanDigits.length >= hintSpec.min && cleanDigits.length <= hintSpec.max) {
+      det = { dialId: fallbackDial, localDigits: cleanDigits };
+    } else if (cleanDigits.length >= 11) {
+      det = lcDetectDialAndLocal('+' + cleanDigits, fallbackDial);
+    } else {
+      det = { dialId: fallbackDial, localDigits: cleanDigits };
+    }
+  } else if (cleanDigits.length === 10 && /^[2-9]/.test(cleanDigits)) {
+    det = { dialId: /^(787|939)/.test(cleanDigits) ? 'PR' : fallbackDial, localDigits: cleanDigits };
+  } else if (cleanDigits.length === 11 && cleanDigits.startsWith('1') && /^[2-9]/.test(cleanDigits[1])) {
+    const rest = cleanDigits.slice(1);
+    det = { dialId: /^(787|939)/.test(rest) ? 'PR' : fallbackDial, localDigits: rest };
+  } else if (cleanDigits.length >= 11) {
+    det = lcDetectDialAndLocal('+' + cleanDigits, fallbackDial);
+  } else {
+    det = lcDetectDialAndLocal(cleanDigits, fallbackDial);
+  }
+
+  let dialId = det.dialId || fallbackDial;
+  if (dialId === 'US' && countryHint === 'PR') dialId = 'PR';
+  const maxLen = lcDialSpec(dialId).max || 15;
+  const localDigits = String(det.localDigits || '').replace(/\D/g, '').slice(0, maxLen);
+  const localPhone = lcFormatLocalPhone(localDigits, dialId);
+  const e164Digits = lcPhoneE164Digits(dialId, localDigits);
+  return { dialId, localDigits, localPhone, e164Digits };
 }
 
   const sameDay=(a,b=new Date())=>{const ms=lcTaskStartMs(a),bm=b instanceof Date?b.getTime():Number(b);return Number.isFinite(ms)&&Number.isFinite(bm)&&lcLocalDateStr(ms)===lcLocalDateStr(bm)};
@@ -11500,22 +11590,11 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
     const language = langAllowed || mappedLang === 'none' ? mappedLang : '';
     const countryHint = lcResolveCountryCode(get('country'), state);
 
-    let dialId = countryHint && LC_DIAL_CODES.some(z => z.id === countryHint) ? countryHint : 'US';
-    let localPhone = '';
-    let e164Digits = '';
-    if (rawPhone) {
-      const stripped = rawPhone.replace(/[^\d+]/g, '');
-      const digitsOnly = stripped.replace(/\D/g, '');
-      const hasPlus = rawPhone.trim().startsWith('+') || rawPhone.trim().startsWith('00');
-      const intlInput = hasPlus ? rawPhone.trim() : (digitsOnly.length >= 10 ? '+' + digitsOnly : digitsOnly);
-      const det = lcDetectDialAndLocal(intlInput, dialId);
-      dialId = det.dialId;
-      if (dialId === 'US' && countryHint === 'PR') dialId = 'PR';
-      const maxLen = lcDialSpec(dialId).max || 15;
-      const localDigits = det.localDigits.slice(0, maxLen);
-      localPhone = lcFormatLocalPhone(localDigits, dialId);
-      e164Digits = lcPhoneE164Digits(dialId, localDigits);
-    }
+    const hadRawPlus = /(?:^|&)(?:phone|tel|whatsapp|mobile)=\+/i.test(qs);
+    const parsedPhone = lcParseDeepLinkPhone(rawPhone, { countryHint, hadRawPlus });
+    const dialId = parsedPhone.dialId;
+    const localPhone = parsedPhone.localPhone;
+    const e164Digits = parsedPhone.e164Digits;
     const country = countryHint || lcDialSpec(dialId).country || 'US';
     const explicitDemand = get('demand', 'note', 'notes');
     const autoDemandParts = [];
@@ -11598,10 +11677,11 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
     } else {
       form?.elements?.phone?.focus();
     }
-    // Backfill customer attribution source/campaign/ad from crm.db when deep-link omitted an explicit source
-    if (form && pf && !pf.hasExplicitSource && (pf.e164Digits || pf.rawPhone || pf.email) && typeof window.WA_CRM_V2?.lookupByIdentity === 'function') {
+    // Also run CRM lookup for all deep-link opens: (1) auto-redirect if an existing @lid / legacy chat is already in inbox,
+    // (2) backfill attribution source/campaign/ad from crm.db when deep-link omitted an explicit source.
+    if (form && pf && (pf.e164Digits || pf.rawPhone || pf.email) && typeof window.WA_CRM_V2?.lookupByIdentity === 'function') {
       const srcSel = form.elements.source;
-      if (srcSel) {
+      if (srcSel && !pf.hasExplicitSource) {
         srcSel.addEventListener('change', () => { srcSel.dataset.lcUserEdited = '1'; }, { once: true });
       }
       Promise.resolve(window.WA_CRM_V2.lookupByIdentity({
@@ -11609,7 +11689,27 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
         email: pf.email || '',
       }))
         .then(c => {
-          if (!c || !form.isConnected) return;
+          if (!c || !form.isConnected || !$('#dialog')?.open) return;
+          // If user hasn't manually edited the phone, auto-open existing inbox thread matched by CRM touchpoint / _crmId
+          if (form.dataset.lcPhoneUserEdited !== '1') {
+            const mySite = String(window.WA_SITE?.site || window.WA_SITE?.user?.site || '').trim().toLowerCase();
+            const tps = Array.isArray(c.waTouchpoints) ? c.waTouchpoints : [];
+            const myTp = mySite ? tps.find(w => String(w?.siteId || w?.site_id || '').toLowerCase() === mySite) : null;
+            const existing = lcFindExistingCustomer({
+              e164Digits: pf.e164Digits,
+              email: pf.email,
+              crmId: c.id || '',
+              waChatId: myTp?.waChatId || myTp?.wa_chat_id || '',
+              legacyCustomerId: myTp?.legacyCustomerId || myTp?.legacy_customer_id || '',
+              account: pf.account,
+              waPhone: pf.waPhone,
+            });
+            if (existing) {
+              lcOpenExistingDeepLink(existing, pf, { form });
+              return;
+            }
+          }
+          if (pf.hasExplicitSource) return;
           const attr = c.attribution || null;
           const ch = String(c.sourceChannel || attr?.channel || '').trim();
           if (ch && srcSel && !srcSel.dataset.lcUserEdited && srcSel.value === '独立站') {
@@ -12077,7 +12177,7 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
       const fullPhone = lcComposeFullPhone(dialId, localRaw);
       if (!digits || digits.length < 7 || digits.length > 15) return error('请输入含区号的有效 WhatsApp 号码（7–15 位）。');
       if (spec.style === 'nanp' && digits.length !== 11) return error('北美 (+1) 号码需输入完整 10 位本地号码，如 (512) 555-0192。');
-      const dup = data.customers.find(x => fidPhoneDigits(x.phone) === digits);
+      const dup = lcFindExistingCustomer({ e164Digits: digits, waChatId: v('verifiedChat') });
       if (dup) return error(`该号码已存在于客户「${dup.name}」，请直接前往其档案跟进避免撞单。`);
       const verifiedChat = v('verifiedDigits') === digits && /^[0-9]{5,20}@(c\.us|lid)$/.test(v('verifiedChat')) ? v('verifiedChat') : '';
       if (!verifiedChat) return error('需等待该手机号通过 WhatsApp 注册检测后才可创建客户档案。');
@@ -12305,7 +12405,7 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
       e164 &&
       form.elements.verifiedDigits?.value === e164 &&
       /^[0-9]{5,20}@(c\.us|lid)$/.test(form.elements.verifiedChat?.value || '') &&
-      !data.customers.some(x => fidPhoneDigits(x.phone) === e164)
+      !lcFindExistingCustomer({ e164Digits: e164, waChatId: form.elements.verifiedChat?.value || '' })
     );
     submitBtn.disabled = !verified;
     submitBtn.title = verified ? '' : '请输入完整手机号并等待 WhatsApp 注册检测通过';
@@ -12333,14 +12433,26 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
     const readyInfo = lcPhoneReadyForCheck(dialId, form.elements.phone?.value || '');
     if (!readyInfo.ready) return lcResetWaCheck(form);
     const e164 = readyInfo.e164;
-    const dup = data.customers.find(x => fidPhoneDigits(x.phone) === e164);
-    if (dup) {
+    const readDeepLinkMeta = () => {
+      if (!form.elements.prefillMeta?.value) return null;
+      try {
+        const pm = JSON.parse(form.elements.prefillMeta.value);
+        return pm?.fromDeepLink ? pm : null;
+      } catch { return null; }
+    };
+    const showDupOrJump = dup => {
+      const pm = form.dataset.lcPhoneUserEdited !== '1' ? readDeepLinkMeta() : null;
+      if (pm) {
+        lcOpenExistingDeepLink(dup, { ...pm, e164Digits: e164, phone: '+' + e164, source: form.elements.source?.value || pm.source || '' }, { form });
+        return;
+      }
       if (form.elements.verifiedChat) form.elements.verifiedChat.value = '';
       if (form.elements.verifiedDigits) form.elements.verifiedDigits.value = '';
       lcSyncNewCustomerSubmit(form);
       lcSetWaCheckCard(form, 'warn', `${icon('TriangleAlert')}<div class="lc-wa-check-body"><span class="lc-wa-check-title">本地已有档案「${esc(dup.name)}」</span><span>无需重复创建，可直接进入会话。</span></div><button type="button" class="lc-wa-check-use is-warn" data-action="lcOpenDupCustomer" data-id="${esc(dup.id)}">打开会话</button>`);
-      return;
-    }
+    };
+    const dup = lcFindExistingCustomer({ e164Digits: e164, account: form.elements.account?.value || '' });
+    if (dup) return showDupOrJump(dup);
     const accountId = form.elements.account?.value || '';
     const a = account(accountId);
     if (!a) return;
@@ -12355,6 +12467,8 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
       : { status: 503, body: {} };
     if (!form.isConnected || form.dataset.lcCheckReq !== reqTag) return;
     if (answer.status === 200 && answer.body?.exists && /^[0-9]{5,20}@(c\.us|lid)$/.test(answer.body.whatsappId || '')) {
+      const dupByJid = lcFindExistingCustomer({ e164Digits: e164, waChatId: answer.body.whatsappId, account: accountId });
+      if (dupByJid) return showDupOrJump(dupByJid);
       if (form.elements.verifiedChat) form.elements.verifiedChat.value = answer.body.whatsappId;
       if (form.elements.verifiedDigits) form.elements.verifiedDigits.value = e164;
       lcSyncNewCustomerSubmit(form);
@@ -12411,6 +12525,7 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
     if (!input?.dataset?.lcPhoneInput) return;
     const form = input.closest('#lc-new-customer-form');
     if (!form) return;
+    form.dataset.lcPhoneUserEdited = '1';
     const dialSel = form.elements.dialCode;
     const curDial = dialSel?.value || 'US';
     const prevDigits = input.dataset.lcPrevDigits || '';
@@ -12443,6 +12558,7 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
     const form = el?.closest?.('#lc-new-customer-form');
     if (!form) return;
     if (el.name === 'dialCode') {
+      form.dataset.lcPhoneUserEdited = '1';
       const spec = lcDialSpec(el.value);
       const phoneInput = form.elements.phone;
       if (phoneInput) {
@@ -12551,47 +12667,131 @@ function lcPhoneReadyForCheck(dialId, localRaw) {
     else { try { history.replaceState(null, '', '/inbox'); } catch {} }
   }
 
-  function lcExecuteDeepLink(pf) {
-    if (!pf || window.WA_SITE?.halted?.()) return;
-    lcSyncJumpToCrm({
-      phone: pf.phone || (pf.e164Digits ? '+' + pf.e164Digits : ''),
-      email: pf.email || '',
-      name: pf.name || '',
-      storeDomain: pf.store || '',
-      site: pf.store || '',
-      storeId: pf.storeId || '',
-    });
+  function lcFindExistingCustomer(query = {}) {
+    if (!query || !Array.isArray(data?.customers)) return null;
+    const pool = (typeof myCustomers === 'function' ? myCustomers() : data.customers)
+      .filter(x => x && typeof x === 'object' && !(typeof openwaIsGroup === 'function' ? openwaIsGroup(x) : (x.isGroup || /@g\.us$/.test(String(x.waChat || '')))));
+    if (!pool.length) return null;
+
+    const wantLegacyId = String(query.legacyCustomerId || '').trim();
+    const wantWaChat = String(query.waChatId || '').trim().toLowerCase();
+    const wantKeys = new Set(lcPhoneMatchKeys(query.e164Digits || query.phone || ''));
+    // If e164Digits came empty, fall back to rawPhone; avoid adding bare rawPhone when an explicit non-NANP e164 already exists
+    if (!wantKeys.size && query.rawPhone) {
+      for (const k of lcPhoneMatchKeys(query.rawPhone)) wantKeys.add(k);
+    }
+    const wantEmail = String(query.email || '').trim().toLowerCase();
+    let wantCrmId = String(query.crmId || '').trim();
+    if (!wantCrmId && (query.e164Digits || wantEmail) && typeof window.WA_CRM_V2?.getGradeByIdentity === 'function') {
+      try {
+        const hit = window.WA_CRM_V2.getGradeByIdentity({
+          phone: query.e164Digits ? '+' + query.e164Digits : '',
+          email: wantEmail,
+        });
+        if (hit?.id) wantCrmId = String(hit.id);
+      } catch {}
+    }
+
+    const candidates = [];
+    for (const x of pool) {
+      let matched = false;
+      if (wantLegacyId && x.id === wantLegacyId) matched = true;
+      else if (wantWaChat && String(x.waChat || '').trim().toLowerCase() === wantWaChat) matched = true;
+      else if (wantCrmId && x._crmId && String(x._crmId) === wantCrmId) matched = true;
+      else if (wantKeys.size) {
+        const xKeys = lcPhoneMatchKeys(x.phone);
+        if (xKeys.some(k => wantKeys.has(k))) matched = true;
+        else if (x.waChat && /@c\.us$/i.test(String(x.waChat))) {
+          if (lcPhoneMatchKeys(x.waChat).some(k => wantKeys.has(k))) matched = true;
+        }
+      }
+      if (!matched && wantEmail && wantEmail.includes('@')) {
+        const xe = String(x.email || '').trim().toLowerCase();
+        if (xe && xe === wantEmail) {
+          // Only match on email when the local row has no conflicting phone number
+          const xKeys = lcPhoneMatchKeys(x.phone);
+          if (!wantKeys.size || !xKeys.length || xKeys.some(k => wantKeys.has(k))) matched = true;
+        }
+      }
+      if (matched) candidates.push(x);
+    }
+    if (!candidates.length) return null;
+    if (candidates.length === 1) return candidates[0];
+
+    const prefAccId = String(query.account || '').trim();
+    const prefWaDigits = query.waPhone ? fidPhoneDigits(query.waPhone) : '';
+    const prefAcc = (prefAccId && myAccounts().find(a => a.id === prefAccId)?.id)
+      || (prefWaDigits && myAccounts().find(a => lcPhonesEquivalent(a.number || '', prefWaDigits))?.id)
+      || '';
+    const score = x => {
+      let s = 0;
+      if (prefAcc && x.account === prefAcc) s += 1000;
+      if (!x.archived) s += 100;
+      if ((data.messages?.[x.id]?.length || 0) > 0) s += 50;
+      return s;
+    };
+    return candidates.slice().sort((a, b) => score(b) - score(a) || (Number(b.lastAt) || 0) - (Number(a.lastAt) || 0))[0];
+  }
+
+  function lcOpenExistingDeepLink(dup, pf = {}, { form = null } = {}) {
+    if (!dup) return false;
+    clearTimeout(lcWaCheckTimer);
+    lcWaCheckTimer = 0;
     if (ui.view !== 'inbox') {
       ui.view = 'inbox';
       if (!ui.openTabs.includes('inbox')) ui.openTabs.push('inbox');
     }
-    if (pf.e164Digits) {
-      const dup = data.customers.find(x => fidPhoneDigits(x.phone) === pf.e164Digits);
-      if (dup) {
-        fid.waTab = 'chat';
-        fid.chatOpen = true;
-        ui.customer = dup.id;
-        ui.query = '';
-        ui.conversationFilter = 'all';
-        ui.mobileChat = true;
-        close();
-        if (window.WA_ROUTER) window.WA_ROUTER.replace(window.WA_ROUTER.build('agent.chat', { customerId: dup.id }), { silent: true });
-        render();
-        requestAnimationFrame(() => document.querySelector('.conversation.selected')?.scrollIntoView({ block: 'nearest' }));
-        toast(`该号码已是客户「${dup.name}」，已为您打开聊天会话。`);
-        lcReportStoreJump({
-          outcome: 'existing',
-          event: pf.event || 'general',
-          phone: pf.e164Digits,
-          orderNumber: pf.order || '',
-          amount: pf.amount || '',
-          currency: pf.currency || '',
-          store: pf.store || '',
-          source: pf.source || '',
-        });
-        return;
-      }
+    fid.waTab = 'chat';
+    fid.chatOpen = true;
+    ui.customer = dup.id;
+    ui.query = '';
+    if (ui.account !== 'all' && dup.account !== ui.account) ui.account = 'all';
+    ui.conversationFilter = dup.archived ? 'archived' : 'all';
+    ui.mobileChat = true;
+    if ($('#dialog')?.open) close();
+    if (window.WA_ROUTER) window.WA_ROUTER.replace(window.WA_ROUTER.build('agent.chat', { customerId: dup.id }), { silent: true });
+    render();
+    requestAnimationFrame(() => document.querySelector('.conversation.selected')?.scrollIntoView({ block: 'nearest' }));
+    toast(`该号码已是客户「${dup.name}」，已直接打开聊天会话。`);
+    const alreadyLogged = form && form.dataset.lcJumpExistingLogged === dup.id;
+    if (!alreadyLogged) {
+      if (form) form.dataset.lcJumpExistingLogged = dup.id;
+      lcSyncJumpToCrm({
+        phone: dup.phone || pf.phone || (pf.e164Digits ? '+' + pf.e164Digits : ''),
+        email: pf.email || dup.email || '',
+        name: pf.name || dup.name || '',
+        storeDomain: pf.store || '',
+        site: pf.store || '',
+        storeId: pf.storeId || '',
+        attachWaTouchpoint: true,
+      });
+      lcReportStoreJump({
+        outcome: 'existing',
+        event: pf.event || 'general',
+        phone: pf.e164Digits || fidPhoneDigits(dup.phone || ''),
+        orderNumber: pf.order || '',
+        amount: pf.amount || '',
+        currency: pf.currency || '',
+        store: pf.store || '',
+        source: pf.source || '',
+      });
     }
+    return true;
+  }
+
+  function lcExecuteDeepLink(pf) {
+    if (!pf || window.WA_SITE?.halted?.()) return;
+    if (ui.view !== 'inbox') {
+      ui.view = 'inbox';
+      if (!ui.openTabs.includes('inbox')) ui.openTabs.push('inbox');
+    }
+    const dup = lcFindExistingCustomer(pf);
+    if (dup) {
+      lcOpenExistingDeepLink(dup, pf);
+      return;
+    }
+    // Do NOT pre-stamp crm_wa_touchpoints before the agent actually creates the chat
+    // (prevents ghost WA touchpoints when the number is unregistered or the agent cancels the modal).
     if (window.WA_ROUTER) window.WA_ROUTER.replace('/inbox', { silent: true });
     render();
     openLifecycleCustomerForm(pf);

@@ -1521,3 +1521,74 @@ test('Phase 2 hardening: snapshot email fallback, Rule 1B paid-time guard, and W
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('OMS order sync never auto-inserts into agent site DB inbox & resolve-jump attachWaTouchpoint=false leaves zero ghost touchpoint', async () => {
+  const dir = mkTmpDir();
+  const app = await startTestScrmServer(dir);
+  try {
+    const mangoCookie = await app.login('mango');
+    const siteFile = path.join(dir, 'site-mango.db');
+    const hadBefore = fs.existsSync(siteFile);
+    const countSiteCusts = () => {
+      if (!fs.existsSync(siteFile)) return 0;
+      const { DatabaseSync } = require('node:sqlite');
+      const sdb = new DatabaseSync(siteFile, { readOnly: true });
+      try {
+        return sdb.prepare(`SELECT COUNT(*) c FROM doc WHERE key LIKE 'customers/%'`).get().c;
+      } catch {
+        return 0;
+      } finally {
+        sdb.close();
+      }
+    };
+    const beforeCnt = countSiteCusts();
+
+    // 1) Ingest paid OMS order -> enters crm.db only, NEVER agent inbox site-mango.db
+    const ordRes = app.crmHub.service.ingestOmsEvent({
+      eventId: 'ev_no_auto_inbox_1',
+      eventType: 'order.paid',
+      envelope: {
+        storeId: 's0010',
+        storeDomain: 'dalhoben.com',
+        order: {
+          id: 's0010:wc_no_inbox_1',
+          recordKind: 'order',
+          orderNumber: '#NO-INBOX-1',
+          orderStatus: 'paid',
+          amount: '188.00',
+          placedAt: new Date().toISOString(),
+          updatedAt: new Date().toISOString(),
+          customerIdentity: { phone: '+19035558888', name: 'Order Only Buyer' },
+        },
+      },
+    });
+    assert.ok(ordRes.customerId);
+    assert.equal(fs.existsSync(siteFile), hadBefore, 'ingestOmsEvent must not materialize site DB file');
+    assert.equal(countSiteCusts(), beforeCnt, 'ingestOmsEvent must not auto-add customer into site inbox');
+    const waAfterOrder = app.crmHub.db.prepare(`SELECT COUNT(*) c FROM crm_wa_touchpoints WHERE customer_id = ?`).get(ordRes.customerId).c;
+    assert.equal(waAfterOrder, 0, 'ingestOmsEvent must not create WA touchpoint');
+
+    // 2) resolve-jump with attachWaTouchpoint: false does NOT create ghost WA touchpoint
+    const previewRes = await fetch(`${app.baseUrl}/api/crm/customers/resolve-jump`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: mangoCookie },
+      body: JSON.stringify({ phone: '+19035558888', name: 'Order Only Buyer', storeDomain: 'dalhoben.com', attachWaTouchpoint: false }),
+    });
+    assert.equal(previewRes.status, 200);
+    const waAfterPreview = app.crmHub.db.prepare(`SELECT COUNT(*) c FROM crm_wa_touchpoints WHERE customer_id = ?`).get(ordRes.customerId).c;
+    assert.equal(waAfterPreview, 0, 'attachWaTouchpoint:false must not insert ghost crm_wa_touchpoints row');
+
+    // 3) Default resolve-jump (existing or created WA chat) still links WA touchpoint cleanly
+    const linkedRes = await fetch(`${app.baseUrl}/api/crm/customers/resolve-jump`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: mangoCookie },
+      body: JSON.stringify({ phone: '+19035558888', name: 'Order Only Buyer', storeDomain: 'dalhoben.com' }),
+    });
+    assert.equal(linkedRes.status, 200);
+    const waAfterLink = app.crmHub.db.prepare(`SELECT COUNT(*) c FROM crm_wa_touchpoints WHERE customer_id = ? AND site_id = 'mango'`).get(ordRes.customerId).c;
+    assert.equal(waAfterLink, 1, 'confirmed jump attaches WA touchpoint for backward compatibility');
+  } finally {
+    await app.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

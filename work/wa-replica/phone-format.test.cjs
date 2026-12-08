@@ -7,6 +7,9 @@ const {
   lcPhoneE164Digits,
   lcComposeFullPhone,
   lcPhoneReadyForCheck,
+  lcPhoneMatchKeys,
+  lcPhonesEquivalent,
+  lcParseDeepLinkPhone,
 } = require('./phone-format.cjs');
 
 test('+1 NANP formats progressively: AAA -> (AAA) -> (AAA) BBB -> (AAA) BBB-CCCC', () => {
@@ -92,4 +95,39 @@ test('lcPhoneReadyForCheck triggers auto-check only when dial-code digits are co
   assert.equal(lcPhoneReadyForCheck('OTHER', '+4179123').ready, false);
   assert.equal(lcPhoneReadyForCheck('OTHER', '+417912345').ready, true);
   assert.equal(lcPhoneReadyForCheck('OTHER', '+417912345').exact, false);
+});
+
+test('lcParseDeepLinkPhone preserves bare 10-digit US/PR/CA numbers and +521 MX mobile numbers', () => {
+  // Bare 10-digit US numbers MUST NOT be misclassified as NL (+31), ES (+34), AU (+61), or OTHER
+  assert.deepEqual(lcParseDeepLinkPhone('(310) 555-1234'), {
+    dialId: 'US', localDigits: '3105551234', localPhone: '(310) 555-1234', e164Digits: '13105551234',
+  });
+  assert.deepEqual(lcParseDeepLinkPhone('3475559876'), {
+    dialId: 'US', localDigits: '3475559876', localPhone: '(347) 555-9876', e164Digits: '13475559876',
+  });
+  assert.deepEqual(lcParseDeepLinkPhone('7876744579'), {
+    dialId: 'PR', localDigits: '7876744579', localPhone: '(787) 674-4579', e164Digits: '17876744579',
+  });
+  // Unencoded '+' in query string decoded to space by URLSearchParams
+  assert.equal(lcParseDeepLinkPhone('17876744579', { hadRawPlus: true }).e164Digits, '17876744579');
+  // Explicit '+' missing leading '1' under US/PR hint
+  assert.equal(lcParseDeepLinkPhone('+7876744579', { countryHint: 'PR' }).e164Digits, '17876744579');
+  // Explicit non-NANP countryHint keeps local digits
+  assert.equal(lcParseDeepLinkPhone('7911123456', { countryHint: 'GB' }).e164Digits, '447911123456');
+  assert.equal(lcParseDeepLinkPhone('5512345678', { countryHint: 'MX' }).e164Digits, '525512345678');
+  // Legacy WhatsApp Mexico +521 (13 digits) never truncates last digit
+  assert.deepEqual(lcParseDeepLinkPhone('+5215512345678'), {
+    dialId: 'MX', localDigits: '5512345678', localPhone: '55 1234 5678', e164Digits: '525512345678',
+  });
+  assert.equal(lcParseDeepLinkPhone('5215512345678').e164Digits, '525512345678');
+});
+
+test('lcPhonesEquivalent matches NANP 10/11, MX 52/521, AR 54/549, and @c.us JIDs (ignores @lid/@g.us)', () => {
+  assert.equal(lcPhonesEquivalent('+1 (310) 555-1234', '3105551234'), true);
+  assert.equal(lcPhonesEquivalent('17876744579@c.us', '(787) 674-4579'), true);
+  assert.equal(lcPhonesEquivalent('+5215512345678', '+52 55 1234 5678'), true);
+  assert.equal(lcPhonesEquivalent('+5491155551234', '+54 11 5555 1234'), true);
+  assert.equal(lcPhonesEquivalent('+13105551234', '+13105551235'), false);
+  assert.deepEqual(lcPhoneMatchKeys('155512345678901@lid'), []);
+  assert.deepEqual(lcPhoneMatchKeys('12036300012345@g.us'), []);
 });
