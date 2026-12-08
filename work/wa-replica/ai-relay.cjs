@@ -37,6 +37,59 @@ const MAX_OUTPUT_TOKENS = 4096;
 // default.
 const REASONING_EFFORTS = ['none', 'minimal', 'low', 'medium', 'high'];
 const TIMEOUT_MS = Number(process.env.WA_SCRM_AI_TIMEOUT_MS) || 30000;
+const PRIMARY_FAST_FAILOVER_MS = Number(process.env.WA_SCRM_AI_PRIMARY_FAILOVER_MS) || 10000;
+const PRIMARY_REWRITE_FAILOVER_MS = Number(process.env.WA_SCRM_AI_REWRITE_FAILOVER_MS) || 20000;
+const DEFAULT_FALLBACK_COOLDOWN_MS = 180000;
+const FALLBACK_ENV_KEYS = [
+  'AI_FALLBACK_PROVIDER',
+  'AI_FALLBACK_BASE_URL',
+  'AI_FALLBACK_MODEL',
+  'AI_FALLBACK_API_KEY',
+  'AI_FALLBACK_REASONING_EFFORT',
+  'AI_FALLBACK_LIMIT_FIELD',
+  'AI_FALLBACK_MAX_OUTPUT_TOKENS',
+  'AI_FALLBACK_TIMEOUT_MS',
+];
+// Short-TTL in-process circuit breaker for the primary text channel when a fallback is configured.
+// Avoids making every single message wait through a full primary timeout during an upstream outage,
+// while automatically probing primary again after cooldown expires (or immediately on config change).
+let primaryCircuit = { sig: '', until: 0, reason: '', openedAt: 0 };
+function fallbackCooldownMs() {
+  const raw = process.env.WA_SCRM_AI_FALLBACK_COOLDOWN_MS;
+  if (raw !== undefined && raw !== '') {
+    const n = Number(raw);
+    if (Number.isFinite(n) && n >= 0) return n;
+  }
+  return DEFAULT_FALLBACK_COOLDOWN_MS;
+}
+function primarySignature(cfg) {
+  if (!cfg?.configured) return '';
+  const keyHash = crypto.createHash('sha256').update(String(cfg.key || '')).digest('hex').slice(0, 12);
+  return `${cfg.baseUrl}|${cfg.model}|${cfg.reasoning || ''}|${keyHash}`;
+}
+function resetCircuit() {
+  primaryCircuit = { sig: '', until: 0, reason: '', openedAt: 0 };
+}
+function getCircuitState(primaryCfg = loadConfig(), now = Date.now()) {
+  const sig = primarySignature(primaryCfg);
+  const open = Boolean(sig && primaryCircuit.sig === sig && primaryCircuit.until > now);
+  return {
+    open,
+    reason: open ? primaryCircuit.reason : '',
+    retryInMs: open ? Math.max(0, primaryCircuit.until - now) : 0,
+    openedAt: open && primaryCircuit.openedAt ? new Date(primaryCircuit.openedAt).toISOString() : '',
+    activeChannel: open ? 'fallback' : 'primary',
+  };
+}
+function shouldOpenCircuit(error) {
+  if (!error) return false;
+  if (error.message === 'timeout' || error.message === 'provider-unreachable') return true;
+  if (error.message === 'provider-error') {
+    const s = Number(error.upstream || 0);
+    return s === 401 || s === 402 || s === 403 || s === 404 || s === 429 || s >= 500;
+  }
+  return false;
+}
 // Services with an OpenAI-compatible /audio/transcriptions endpoint, and the model each one is asked for when
 // the settings name none.
 const VOICE_PROVIDERS = {
@@ -75,6 +128,7 @@ let kept = null;
 function close() {
   try { kept?.close?.(); } catch {}
   kept = null;
+  resetCircuit();
 }
 function translationStore() {
   const dir = process.env.WA_SCRM_DATA_DIR;
@@ -182,6 +236,38 @@ function loadConfig(valuesOverride = null) {
     baseUrl,
     model: values.AI_MODEL,
     key: values.AI_API_KEY,
+    limitField,
+    ...(reasoning ? { reasoning } : {}),
+    ...(maxOutputTokens > 0 ? { maxOutputTokens } : {}),
+    ...(timeoutMs > 0 ? { timeoutMs } : {}),
+  };
+}
+
+// Optional backup text model channel (AI_FALLBACK_*). Used automatically when the primary text model
+// fails (timeout, unreachable, 5xx/429/auth/not-found, empty or truncated reply).
+function loadFallbackConfig(valuesOverride = null) {
+  const values = valuesOverride && typeof valuesOverride === 'object' ? valuesOverride : readEffectiveEnv().values;
+  if (!values) return { configured: false, reason: 'no-settings-file' };
+  const provider = (values.AI_FALLBACK_PROVIDER || '').toLowerCase();
+  if (!provider) return { configured: false, reason: 'no-fallback-service' };
+  if (!Object.hasOwn(PROVIDERS, provider)) return { configured: false, reason: 'unsupported-fallback-provider' };
+  const preset = PROVIDERS[provider];
+  const baseUrl = (values.AI_FALLBACK_BASE_URL || preset.baseUrl).replace(/\/+$/, '');
+  if (!/^https?:\/\/\S+$/.test(baseUrl)) return { configured: false, reason: 'missing-fallback-address' };
+  if (!values.AI_FALLBACK_API_KEY) return { configured: false, reason: 'missing-key' };
+  if (!values.AI_FALLBACK_MODEL) return { configured: false, reason: 'missing-fallback-model' };
+  const reasoning = (values.AI_FALLBACK_REASONING_EFFORT || '').toLowerCase();
+  if (reasoning && !REASONING_EFFORTS.includes(reasoning)) return { configured: false, reason: 'bad-reasoning-effort' };
+  const rawLimitField = (values.AI_FALLBACK_LIMIT_FIELD || '').trim();
+  const limitField = LIMIT_FIELDS.includes(rawLimitField) ? rawLimitField : preset.limitField;
+  const maxOutputTokens = parseBoundedInt(values.AI_FALLBACK_MAX_OUTPUT_TOKENS, 256, 32768);
+  const timeoutMs = parseBoundedInt(values.AI_FALLBACK_TIMEOUT_MS, 5000, 120000);
+  return {
+    configured: true,
+    name: preset.name,
+    baseUrl,
+    model: values.AI_FALLBACK_MODEL,
+    key: values.AI_FALLBACK_API_KEY,
     limitField,
     ...(reasoning ? { reasoning } : {}),
     ...(maxOutputTokens > 0 ? { maxOutputTokens } : {}),
@@ -472,7 +558,62 @@ async function askModel(config, system, user) {
   return output.trim();
 }
 
-async function translate(input, config) {
+// Calls primary; when a configured fallback channel exists, fails over transparently on upstream
+// timeout / network / provider / empty / truncated errors and opens a short cooldown circuit so
+// subsequent messages stay fast (~1-2s) until automatic half-open probe restores primary.
+async function askModelWithFallback(primary, fallback, system, user, { fastFail = true } = {}) {
+  const hasFallback = Boolean(fallback?.configured);
+  if (!hasFallback) {
+    return { text: await askModel(primary, system, user), channel: 'primary' };
+  }
+  const sig = primarySignature(primary);
+  const now = Date.now();
+  const circuitOpen = Boolean(sig && primaryCircuit.sig === sig && primaryCircuit.until > now);
+
+  if (circuitOpen) {
+    try {
+      const text = await askModel(fallback, system, user);
+      return { text, channel: 'fallback', fallbackLabel: `${fallback.name}/${fallback.model}`, skippedPrimary: true };
+    } catch (fbErr) {
+      // Last-resort probe on primary if fallback itself errors during cooldown.
+      try {
+        const text = await askModel(primary, system, user);
+        resetCircuit();
+        return { text, channel: 'primary', recovered: true };
+      } catch {
+        throw fbErr;
+      }
+    }
+  }
+
+  const cap = fastFail ? PRIMARY_FAST_FAILOVER_MS : PRIMARY_REWRITE_FAILOVER_MS;
+  const effTimeout = Math.min(primary.timeoutMs || TIMEOUT_MS, cap);
+  const primaryAttemptCfg = effTimeout === (primary.timeoutMs || TIMEOUT_MS) ? primary : { ...primary, timeoutMs: effTimeout };
+  try {
+    const text = await askModel(primaryAttemptCfg, system, user);
+    if (primaryCircuit.sig === sig && primaryCircuit.until > 0) resetCircuit();
+    return { text, channel: 'primary' };
+  } catch (primaryErr) {
+    const pCode = primaryErr?.status ? primaryErr.message : 'internal';
+    const pDetail = primaryErr?.upstream ? `${pCode}:${primaryErr.upstream}` : pCode;
+    const cd = fallbackCooldownMs();
+    if (cd > 0 && shouldOpenCircuit(primaryErr)) {
+      const t = Date.now();
+      primaryCircuit = { sig, until: t + cd, reason: pDetail, openedAt: t };
+    }
+    try {
+      const text = await askModel(fallback, system, user);
+      return { text, channel: 'fallback', fallbackLabel: `${fallback.name}/${fallback.model}`, primaryError: pDetail };
+    } catch (fbErr) {
+      const fCode = fbErr?.status ? fbErr.message : 'internal';
+      const fDetail = fbErr?.upstream ? `${fCode}:${fbErr.upstream}` : fCode;
+      console.error(`ai fallback also failed primary=${pDetail} fallback=${fallback.model}:${fDetail}`);
+      throw fbErr;
+    }
+  }
+}
+
+async function translate(input, config, fallback = null) {
   const text = typeof input.text === 'string' ? input.text.trim() : '';
   const to = typeof input.to === 'string' ? input.to.trim() : '';
   if (!text || !LANGUAGE.test(to)) throw failure(400, 'invalid-request');
@@ -482,19 +623,22 @@ async function translate(input, config) {
   if (typeof known === 'string') return { text: known, inputChars: text.length, cached: true };
   // One on its way is waited for; its failure is the failure of every request that waits for it.
   if (translating.has(key)) return { text: await translating.get(key), inputChars: text.length, cached: true };
-  const asked = askModel(config, translationPrompt(to), text);
-  translating.set(key, asked);
+  const asked = askModelWithFallback(config, fallback, translationPrompt(to), text, { fastFail: true });
+  const shared = asked.then(r => r.text);
+  shared.catch(() => {});
+  translating.set(key, shared);
   try {
-    const translated = await asked;
+    const res = await asked;
+    const translated = res.text;
     store?.put(key, translated);
-    return { text: translated, inputChars: text.length };
+    return { ...res, text: translated, inputChars: text.length };
   } finally {
     translating.delete(key);
   }
 }
 
 // A reply the seller typed, put into the customer's language. tone, business and context are optional.
-async function reply(input, config) {
+async function reply(input, config, fallback = null) {
   const text = typeof input.text === 'string' ? input.text.trim() : '';
   const to = typeof input.to === 'string' ? input.to.trim() : '';
   const tone = input.tone === undefined ? 'casual' : input.tone;
@@ -505,13 +649,14 @@ async function reply(input, config) {
   if (text.length > MAX_TEXT || business.length > MAX_BUSINESS) throw failure(413, 'too-long');
   const oneLine = value => value.replace(/\s+/g, ' ').trim();
   const recent = context.slice(-MAX_CONTEXT_MESSAGES).map(message => ({ from: message.from, text: oneLine(message.text).slice(0, MAX_CONTEXT_TEXT) })).filter(message => message.text);
-  return { text: await askModel(config, replyPrompt({ to, tone, business: oneLine(business) }), replyTurn(text, recent)), inputChars: text.length };
+  const res = await askModelWithFallback(config, fallback, replyPrompt({ to, tone, business: oneLine(business) }), replyTurn(text, recent), { fastFail: true });
+  return { ...res, inputChars: text.length };
 }
 
 // A reply the seller typed, edited on the seller's instruction as the seller's persona, in the customer's language
 // (plan 092). The persona is optional. With count=1 (default) it returns one minimal-edit rewrite { text, preview }.
 // With count=3 it returns 3 distinct options { text, preview, options: [{ label, text, preview }] } for ghost-bubble selection.
-async function rewrite(input, config) {
+async function rewrite(input, config, fallback = null) {
   const count = input.count === undefined ? 1 : input.count;
   if (typeof count !== 'number' || ![1, 3].includes(count)) throw failure(400, 'invalid-request');
   const rawText = input.text === undefined && count === 3 ? '' : input.text;
@@ -530,10 +675,10 @@ async function rewrite(input, config) {
   if (context.some(message => !message || typeof message.text !== 'string' || !['me', 'customer'].includes(message.from) || (message.time !== undefined && typeof message.time !== 'string'))) throw failure(400, 'invalid-request');
   if (text.length > MAX_TEXT || instruction.length > MAX_INSTRUCTION || persona.length > MAX_PERSONA || notes.length > MAX_REWRITE_NOTES || now.length > MAX_NOW_LABEL) throw failure(413, 'too-long');
   if (count === 1) {
-    const answer = await askModel(config, rewritePrompt({ to, persona: persona.trim(), previewLanguage }), `Current message:\n${text}\n\nSeller's instruction: ${instruction}`);
-    const parsed = parseSingleRewrite(answer);
+    const res = await askModelWithFallback(config, fallback, rewritePrompt({ to, persona: persona.trim(), previewLanguage }), `Current message:\n${text}\n\nSeller's instruction: ${instruction}`, { fastFail: true });
+    const parsed = parseSingleRewrite(res.text);
     if (!parsed.text) throw failure(502, 'empty-result');
-    return { text: parsed.text, preview: parsed.preview, inputChars: text.length };
+    return { ...res, text: parsed.text, preview: parsed.preview, inputChars: text.length };
   }
   const oneLine = value => value.replace(/\s+/g, ' ').trim();
   const recent = context
@@ -563,11 +708,11 @@ async function rewrite(input, config) {
       'Suggest the seller\'s next reply.'
     );
   }
-  const answer = await askModel(config, rewriteOptionsPrompt({ to, persona: persona.trim(), previewLanguage, hasDraft: Boolean(text) }), parts.join('\n\n'));
-  const analysis = parseRewriteAnalysis(answer);
-  const options = parseRewriteOptions(answer);
+  const res = await askModelWithFallback(config, fallback, rewriteOptionsPrompt({ to, persona: persona.trim(), previewLanguage, hasDraft: Boolean(text) }), parts.join('\n\n'), { fastFail: false });
+  const analysis = parseRewriteAnalysis(res.text);
+  const options = parseRewriteOptions(res.text);
   if (!options.length) throw failure(502, 'empty-result');
-  return { text: options[0].text, preview: options[0].preview, options, ...(analysis ? { analysis } : {}), inputChars: text.length + instruction.length };
+  return { ...res, text: options[0].text, preview: options[0].preview, options, ...(analysis ? { analysis } : {}), inputChars: text.length + instruction.length };
 }
 
 const ACTIONS = { '/api/ai/translate': ['translate', translate], '/api/ai/reply': ['reply', reply], '/api/ai/rewrite': ['rewrite', rewrite] };
@@ -580,10 +725,12 @@ async function handle(req, res, pathname) {
       res.setHeader('Allow', 'GET');
       return sendJson(res, 405, { error: 'method-not-allowed' });
     }
-    const config = loadConfig(), voice = loadVoiceConfig();
+    const config = loadConfig(), fallback = loadFallbackConfig(), voice = loadVoiceConfig();
+    const circuit = fallback.configured ? getCircuitState(config) : { open: false, activeChannel: 'primary' };
     // voice says whether speech can be turned into text, whatever the state of the model service.
     return sendJson(res, 200, {
       ...(config.configured ? { configured: true, provider: config.name, model: config.model, ...(config.reasoning ? { reasoning: config.reasoning } : {}) } : { configured: false, reason: config.reason }),
+      ...(fallback.configured ? { fallback: { configured: true, provider: fallback.name, model: fallback.model, ...(fallback.reasoning ? { reasoning: fallback.reasoning } : {}) }, activeChannel: circuit.activeChannel } : {}),
       voice: voice.configured ? { configured: true, provider: voice.name, model: voice.model } : { configured: false, reason: voice.reason },
     });
   }
@@ -612,13 +759,17 @@ async function handle(req, res, pathname) {
       return sendJson(res, 415, { error: 'invalid-request' });
     }
     const config = loadConfig();
+    const fallback = loadFallbackConfig();
     if (!config.configured) {
       req.resume();
       return sendJson(res, 503, { error: 'not-configured', reason: config.reason });
     }
     try {
-      const result = await run(await readJson(req), config);
-      console.log(`ai ${name} ok chars=${result.inputChars}->${result.text.length} ms=${Date.now() - started}${result.cached ? ' kept' : ''}`);
+      const result = await run(await readJson(req), config, fallback);
+      const viaTag = result.channel === 'fallback'
+        ? ` via=fallback(${result.fallbackLabel || fallback.model})${result.primaryError ? ' primary=' + result.primaryError : (result.skippedPrimary ? ' circuit=open' : '')}`
+        : (result.recovered ? ' recovered=primary' : '');
+      console.log(`ai ${name} ok chars=${result.inputChars}->${result.text.length} ms=${Date.now() - started}${result.cached ? ' kept' : ''}${viaTag}`);
       const payload = result.cached ? { text: result.text, cached: true }
         : result.options ? { text: result.text, preview: result.preview, options: result.options, ...(result.analysis ? { analysis: result.analysis } : {}) }
         : result.preview === undefined ? { text: result.text } : { text: result.text, preview: result.preview };
@@ -696,6 +847,48 @@ function buildProviderEnv(payload, currentValues = {}) {
     if (voiceModel) env.VOICE_MODEL = voiceModel;
     if (voiceKey) env.VOICE_API_KEY = voiceKey;
   }
+
+  // Backup text channel: when an older/unrefreshed browser omits payload.fallback, preserve existing
+  // AI_FALLBACK_* entries untouched so saving the primary model can never silently wipe the backup key.
+  if (payload.fallback === undefined) {
+    for (const k of FALLBACK_ENV_KEYS) {
+      const existing = String(currentValues[k] || '').trim();
+      if (existing) env[k] = existing;
+    }
+  } else {
+    const fIn = payload.fallback && typeof payload.fallback === 'object' && !Array.isArray(payload.fallback) ? payload.fallback : {};
+    const fbProvider = sanitizeSingleLine(fIn.provider ?? '', 40).toLowerCase();
+    if (fbProvider) {
+      if (!Object.hasOwn(PROVIDERS, fbProvider)) throw failure(400, 'unsupported-fallback-provider');
+      const fbPreset = PROVIDERS[fbProvider];
+      const fbBaseUrl = sanitizeSingleLine(fIn.baseUrl ?? '', 300).replace(/\/+$/, '');
+      if (fbBaseUrl && !/^https?:\/\/\S+$/.test(fbBaseUrl)) throw failure(400, 'invalid-fallback-base-url');
+      if (!fbBaseUrl && !fbPreset.baseUrl) throw failure(400, 'missing-fallback-address');
+      const fbModel = sanitizeSingleLine(fIn.model ?? '', 160);
+      if (!fbModel) throw failure(400, 'missing-fallback-model');
+      const fbReasoning = sanitizeSingleLine(fIn.reasoning ?? '', 24).toLowerCase();
+      if (fbReasoning && !REASONING_EFFORTS.includes(fbReasoning)) throw failure(400, 'bad-fallback-reasoning-effort');
+      const fbLimitField = sanitizeSingleLine(fIn.limitField ?? '', 32);
+      if (fbLimitField && !LIMIT_FIELDS.includes(fbLimitField)) throw failure(400, 'invalid-request');
+      const fbMaxTokens = parseBoundedInt(fIn.maxOutputTokens, 256, 32768);
+      if (fbMaxTokens < 0) throw failure(400, 'invalid-fallback-max-tokens');
+      const fbTimeoutMs = parseBoundedInt(fIn.timeoutMs, 5000, 120000);
+      if (fbTimeoutMs < 0) throw failure(400, 'invalid-fallback-timeout');
+      const givenFbKey = sanitizeSingleLine(fIn.apiKey ?? '', 512);
+      const fbSameKey = Boolean(fIn.sameKey);
+      const fbKey = fbSameKey ? textKey
+        : fIn.clearKey ? ''
+        : (givenFbKey || String(currentValues.AI_FALLBACK_API_KEY || '').trim());
+      env.AI_FALLBACK_PROVIDER = fbProvider;
+      env.AI_FALLBACK_MODEL = fbModel;
+      if (fbBaseUrl) env.AI_FALLBACK_BASE_URL = fbBaseUrl;
+      if (fbKey) env.AI_FALLBACK_API_KEY = fbKey;
+      if (fbReasoning) env.AI_FALLBACK_REASONING_EFFORT = fbReasoning;
+      if (fbLimitField) env.AI_FALLBACK_LIMIT_FIELD = fbLimitField;
+      if (fbMaxTokens > 0 && fbMaxTokens !== MAX_OUTPUT_TOKENS) env.AI_FALLBACK_MAX_OUTPUT_TOKENS = String(fbMaxTokens);
+      if (fbTimeoutMs > 0 && fbTimeoutMs !== TIMEOUT_MS) env.AI_FALLBACK_TIMEOUT_MS = String(fbTimeoutMs);
+    }
+  }
   return env;
 }
 
@@ -705,17 +898,22 @@ function readProviderSummary(dataDir = process.env.WA_SCRM_DATA_DIR) {
   const over = overrideEnvFile(dataDir);
   const envFile = process.env.WA_SCRM_AI_ENV || '';
   const textCfg = loadConfig(eff.values);
+  const fbCfg = loadFallbackConfig(eff.values);
   const voiceCfg = loadVoiceConfig(eff.values);
   const rawTextProv = (values.AI_PROVIDER || '').toLowerCase();
+  const rawFbProv = (values.AI_FALLBACK_PROVIDER || '').toLowerCase();
   const rawVoiceProv = (values.VOICE_PROVIDER || '').toLowerCase();
   const textPreset = PROVIDERS[rawTextProv] || null;
+  const fbPreset = PROVIDERS[rawFbProv] || null;
   const voicePreset = VOICE_PROVIDERS[rawVoiceProv] || null;
+  const circuit = fbCfg.configured ? getCircuitState(textCfg) : { open: false, reason: '', retryInMs: 0, openedAt: '', activeChannel: 'primary' };
   return {
     source: eff.source,
     hasOverride: Boolean(over && fs.existsSync(over)),
     hasEnvFallback: Boolean(envFile && fs.existsSync(envFile)),
     updatedAt: values.AI_UPDATED_AT || '',
     updatedBy: values.AI_UPDATED_BY || '',
+    circuit,
     text: {
       configured: textCfg.configured,
       reason: textCfg.configured ? '' : textCfg.reason,
@@ -731,6 +929,24 @@ function readProviderSummary(dataDir = process.env.WA_SCRM_DATA_DIR) {
       timeoutMs: parseBoundedInt(values.AI_TIMEOUT_MS, 5000, 120000) > 0 ? Number(values.AI_TIMEOUT_MS) : TIMEOUT_MS,
       hasKey: Boolean(values.AI_API_KEY),
       keyHint: maskSecret(values.AI_API_KEY),
+    },
+    fallback: {
+      enabled: Boolean(rawFbProv),
+      configured: fbCfg.configured,
+      reason: fbCfg.configured ? '' : fbCfg.reason,
+      provider: rawFbProv,
+      providerName: fbCfg.configured ? fbCfg.name : (fbPreset?.name || rawFbProv || ''),
+      baseUrl: values.AI_FALLBACK_BASE_URL || fbPreset?.baseUrl || '',
+      customBaseUrl: values.AI_FALLBACK_BASE_URL || '',
+      model: values.AI_FALLBACK_MODEL || '',
+      reasoning: (values.AI_FALLBACK_REASONING_EFFORT || '').toLowerCase(),
+      limitField: LIMIT_FIELDS.includes(values.AI_FALLBACK_LIMIT_FIELD) ? values.AI_FALLBACK_LIMIT_FIELD : '',
+      effectiveLimitField: fbCfg.configured ? fbCfg.limitField : (fbPreset?.limitField || 'max_tokens'),
+      maxOutputTokens: parseBoundedInt(values.AI_FALLBACK_MAX_OUTPUT_TOKENS, 256, 32768) > 0 ? Number(values.AI_FALLBACK_MAX_OUTPUT_TOKENS) : MAX_OUTPUT_TOKENS,
+      timeoutMs: parseBoundedInt(values.AI_FALLBACK_TIMEOUT_MS, 5000, 120000) > 0 ? Number(values.AI_FALLBACK_TIMEOUT_MS) : TIMEOUT_MS,
+      hasKey: Boolean(values.AI_FALLBACK_API_KEY),
+      keyHint: maskSecret(values.AI_FALLBACK_API_KEY),
+      sameKey: Boolean(values.AI_API_KEY && values.AI_FALLBACK_API_KEY && values.AI_API_KEY === values.AI_FALLBACK_API_KEY),
     },
     voice: {
       configured: voiceCfg.configured,
@@ -762,12 +978,14 @@ function writeProviderOverride(payload, { dataDir = process.env.WA_SCRM_DATA_DIR
   const tmp = path.join(dataDir, `.ai-provider.env.tmp-${process.pid}-${crypto.randomBytes(4).toString('hex')}`);
   fs.writeFileSync(tmp, lines.join('\n') + '\n', { mode: 0o600 });
   fs.renameSync(tmp, target);
+  resetCircuit();
   return readProviderSummary(dataDir);
 }
 
 function clearProviderOverride(dataDir = process.env.WA_SCRM_DATA_DIR) {
   const target = overrideEnvFile(dataDir);
   if (target) fs.rmSync(target, { force: true });
+  resetCircuit();
   return readProviderSummary(dataDir);
 }
 
@@ -795,97 +1013,102 @@ function silentTestWav() {
   return buf;
 }
 
+async function probeTextChannel(tCfg) {
+  if (!tCfg.configured) return { ok: false, error: tCfg.reason };
+  const t0 = Date.now();
+  try {
+    const res = await fetch(tCfg.baseUrl + '/chat/completions', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + tCfg.key },
+      body: JSON.stringify({
+        model: tCfg.model,
+        messages: [
+          { role: 'system', content: 'You are a translation engine. Output only the Chinese translation.' },
+          { role: 'user', content: 'Hello' },
+        ],
+        [tCfg.limitField]: Math.min(tCfg.maxOutputTokens || 1024, 1024),
+        ...(tCfg.reasoning ? { reasoning_effort: tCfg.reasoning } : {}),
+      }),
+      signal: AbortSignal.timeout(Math.min(tCfg.timeoutMs || 15000, 15000)),
+    });
+    const raw = await res.text();
+    const ms = Date.now() - t0;
+    if (!res.ok) {
+      return { ok: false, status: res.status, ms, error: extractUpstreamError(raw) || `HTTP ${res.status}` };
+    }
+    let parsed = null;
+    try { parsed = JSON.parse(raw); } catch {}
+    const sample = String(parsed?.choices?.[0]?.message?.content || '').trim().slice(0, 80);
+    return sample
+      ? { ok: true, status: res.status, ms, sample }
+      : { ok: false, status: res.status, ms, error: parsed?.choices?.[0]?.finish_reason === 'length' ? '模型输出被 max_tokens 截断（建议调大最大输出 Token 或降低推理强度）' : '上游返回空内容（empty-result）' };
+  } catch (err) {
+    return { ok: false, ms: Date.now() - t0, error: err.name === 'TimeoutError' ? '请求超时（timeout）' : '无法连接到接口地址（provider-unreachable）' };
+  }
+}
+
 async function testProviderConfig(payload, dataDir = process.env.WA_SCRM_DATA_DIR) {
   const current = readEffectiveEnv(dataDir).values || {};
-  const useCandidate = payload && typeof payload === 'object' && (payload.text || payload.voice);
+  const useCandidate = payload && typeof payload === 'object' && (payload.text || payload.voice || payload.fallback !== undefined);
   const env = useCandidate ? buildProviderEnv(payload, current) : current;
-  const scope = payload?.scope === 'text' || payload?.scope === 'voice' ? payload.scope : 'both';
+  const scope = ['text', 'fallback', 'voice'].includes(payload?.scope) ? payload.scope : 'all';
 
-  let textResult = { skipped: true, ok: true };
-  if (scope !== 'voice') {
-    const tCfg = loadConfig(env);
-    if (!tCfg.configured) {
-      textResult = { ok: false, error: tCfg.reason };
-    } else {
-      const t0 = Date.now();
-      try {
-        const res = await fetch(tCfg.baseUrl + '/chat/completions', {
+  const runText = async () => {
+    if (scope !== 'all' && scope !== 'text') return { skipped: true, ok: true };
+    return probeTextChannel(loadConfig(env));
+  };
+  const runFallback = async () => {
+    if (scope !== 'all' && scope !== 'fallback') return { skipped: true, ok: true };
+    if (!env.AI_FALLBACK_PROVIDER) return { skipped: true, ok: true, detail: '未启用备用通道' };
+    return probeTextChannel(loadFallbackConfig(env));
+  };
+  const runVoice = async () => {
+    if (scope !== 'all' && scope !== 'voice') return { skipped: true, ok: true };
+    if (!env.VOICE_PROVIDER) return { skipped: true, ok: true, detail: '未启用语音转写' };
+    const vCfg = loadVoiceConfig(env);
+    if (!vCfg.configured) return { ok: false, error: vCfg.reason };
+    const t0 = Date.now();
+    try {
+      let res;
+      if (vCfg.native === 'gemini') {
+        res = await fetch(`${vCfg.baseUrl}/models/${encodeURIComponent(vCfg.model)}:generateContent`, {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + tCfg.key },
-          body: JSON.stringify({
-            model: tCfg.model,
-            messages: [
-              { role: 'system', content: 'You are a translation engine. Output only the Chinese translation.' },
-              { role: 'user', content: 'Hello' },
-            ],
-            [tCfg.limitField]: Math.min(tCfg.maxOutputTokens || 1024, 1024),
-            ...(tCfg.reasoning ? { reasoning_effort: tCfg.reasoning } : {}),
-          }),
-          signal: AbortSignal.timeout(Math.min(tCfg.timeoutMs || 20000, 20000)),
+          headers: { 'Content-Type': 'application/json', 'x-goog-api-key': vCfg.key },
+          body: JSON.stringify({ contents: [{ role: 'user', parts: [{ text: 'Reply OK' }] }] }),
+          signal: AbortSignal.timeout(15000),
         });
-        const raw = await res.text();
-        const ms = Date.now() - t0;
-        if (!res.ok) {
-          textResult = { ok: false, status: res.status, ms, error: extractUpstreamError(raw) || `HTTP ${res.status}` };
-        } else {
-          let parsed = null;
-          try { parsed = JSON.parse(raw); } catch {}
-          const sample = String(parsed?.choices?.[0]?.message?.content || '').trim().slice(0, 80);
-          textResult = sample
-            ? { ok: true, status: res.status, ms, sample }
-            : { ok: false, status: res.status, ms, error: parsed?.choices?.[0]?.finish_reason === 'length' ? '模型输出被 max_tokens 截断（建议调大最大输出 Token 或降低推理强度）' : '上游返回空内容（empty-result）' };
-        }
-      } catch (err) {
-        textResult = { ok: false, ms: Date.now() - t0, error: err.name === 'TimeoutError' ? '请求超时（timeout）' : '无法连接到接口地址（provider-unreachable）' };
-      }
-    }
-  }
-
-  let voiceResult = { skipped: true, ok: true };
-  if (scope !== 'text') {
-    if (!env.VOICE_PROVIDER) {
-      voiceResult = { skipped: true, ok: true, detail: '未启用语音转写' };
-    } else {
-      const vCfg = loadVoiceConfig(env);
-      if (!vCfg.configured) {
-        voiceResult = { ok: false, error: vCfg.reason };
       } else {
-        const t0 = Date.now();
-        try {
-          let res;
-          if (vCfg.native === 'gemini') {
-            res = await fetch(`${vCfg.baseUrl}/models/${encodeURIComponent(vCfg.model)}:generateContent`, {
-              method: 'POST',
-              headers: { 'Content-Type': 'application/json', 'x-goog-api-key': vCfg.key },
-              body: JSON.stringify({ contents: [{ role: 'user', parts: [{ text: 'Reply OK' }] }] }),
-              signal: AbortSignal.timeout(15000),
-            });
-          } else {
-            const form = new FormData();
-            form.append('file', new Blob([silentTestWav()], { type: 'audio/wav' }), 'ping.wav');
-            form.append('model', vCfg.model);
-            form.append('response_format', 'json');
-            res = await fetch(vCfg.baseUrl + '/audio/transcriptions', {
-              method: 'POST',
-              headers: { Authorization: 'Bearer ' + vCfg.key },
-              body: form,
-              signal: AbortSignal.timeout(15000),
-            });
-          }
-          const raw = await res.text();
-          const ms = Date.now() - t0;
-          voiceResult = res.ok
-            ? { ok: true, status: res.status, ms }
-            : { ok: false, status: res.status, ms, error: extractUpstreamError(raw) || `HTTP ${res.status}` };
-        } catch (err) {
-          voiceResult = { ok: false, ms: Date.now() - t0, error: err.name === 'TimeoutError' ? '语音接口超时（timeout）' : '无法连接到语音接口地址' };
-        }
+        const form = new FormData();
+        form.append('file', new Blob([silentTestWav()], { type: 'audio/wav' }), 'ping.wav');
+        form.append('model', vCfg.model);
+        form.append('response_format', 'json');
+        res = await fetch(vCfg.baseUrl + '/audio/transcriptions', {
+          method: 'POST',
+          headers: { Authorization: 'Bearer ' + vCfg.key },
+          body: form,
+          signal: AbortSignal.timeout(15000),
+        });
       }
+      const raw = await res.text();
+      const ms = Date.now() - t0;
+      return res.ok
+        ? { ok: true, status: res.status, ms }
+        : { ok: false, status: res.status, ms, error: extractUpstreamError(raw) || `HTTP ${res.status}` };
+    } catch (err) {
+      return { ok: false, ms: Date.now() - t0, error: err.name === 'TimeoutError' ? '语音接口超时（timeout）' : '无法连接到语音接口地址' };
     }
-  }
+  };
 
-  return { ok: Boolean(textResult.ok && voiceResult.ok), text: textResult, voice: voiceResult };
+  const [textResult, fallbackResult, voiceResult] = await Promise.all([runText(), runFallback(), runVoice()]);
+  const degraded = Boolean(!textResult.skipped && !textResult.ok && !fallbackResult.skipped && fallbackResult.ok);
+  return {
+    ok: Boolean(textResult.ok && fallbackResult.ok && voiceResult.ok),
+    degraded,
+    text: textResult,
+    fallback: fallbackResult,
+    voice: voiceResult,
+  };
 }
 
 module.exports = { handle, close, loadConfig, loadVoiceConfig, parseEnv, transcribeAudio, translationPrompt, replyPrompt, rewritePrompt, rewriteOptionsPrompt, rewriteTimeContext, parseRewriteOptions, parseRewriteAnalysis };
-Object.assign(module.exports, { PROVIDERS, VOICE_PROVIDERS, REASONING_EFFORTS, LIMIT_FIELDS, maskSecret, readProviderSummary, writeProviderOverride, clearProviderOverride, testProviderConfig });
+Object.assign(module.exports, { PROVIDERS, VOICE_PROVIDERS, REASONING_EFFORTS, LIMIT_FIELDS, maskSecret, loadFallbackConfig, getCircuitState, resetCircuit, readProviderSummary, writeProviderOverride, clearProviderOverride, testProviderConfig });

@@ -711,3 +711,151 @@ test('provider override: console-managed ai-provider.env hot-overrides ai.env, m
     delete process.env.WA_SCRM_DATA_DIR;
   }
 });
+
+test('fallback channel: auto-failover on primary 503/timeout, short circuit breaker skips dead primary, auto-recovers after cooldown, and preserves backup key across partial saves', async () => {
+  const FB_KEY = 'sk-proj-fake-backup-key-for-unit-test-9999';
+  let fbCalls = 0;
+  let fbLastBody = null;
+  let fbLastAuth = '';
+  let fbMode = 'ok';
+  const fbServer = http.createServer(async (req, res) => {
+    const chunks = [];
+    for await (const c of req) chunks.push(c);
+    fbCalls += 1;
+    fbLastAuth = req.headers.authorization || '';
+    try { fbLastBody = JSON.parse(Buffer.concat(chunks).toString('utf8')); } catch { fbLastBody = null; }
+    if (fbMode === 'error') {
+      res.writeHead(502, { 'Content-Type': 'application/json' });
+      return res.end(JSON.stringify({ error: { message: 'backup down' } }));
+    }
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ choices: [{ message: { content: '备用通道译文' }, finish_reason: 'stop' }] }));
+  });
+  await new Promise(resolve => fbServer.listen(0, '127.0.0.1', resolve));
+  const fbPort = fbServer.address().port;
+
+  let priCalls = 0;
+  let priMode = '503';
+  const priServer = http.createServer(async (req, res) => {
+    for await (const _ of req) {}
+    priCalls += 1;
+    if (priMode === '503') {
+      res.writeHead(503, { 'Content-Type': 'application/json' });
+      return res.end(JSON.stringify({ error: { message: 'overloaded' } }));
+    }
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ choices: [{ message: { content: '主通道译文' }, finish_reason: 'stop' }] }));
+  });
+  await new Promise(resolve => priServer.listen(0, '127.0.0.1', resolve));
+  const priPort = priServer.address().port;
+
+  const dir = fs.mkdtempSync(path.join(tmp, 'fb-'));
+  const prevDataDir = process.env.WA_SCRM_DATA_DIR;
+  const prevCd = process.env.WA_SCRM_AI_FALLBACK_COOLDOWN_MS;
+  process.env.WA_SCRM_DATA_DIR = dir;
+  process.env.WA_SCRM_AI_FALLBACK_COOLDOWN_MS = '120';
+  try {
+    writeEnv([
+      '# primary + fallback test',
+      'AI_PROVIDER=other',
+      `AI_BASE_URL=http://127.0.0.1:${priPort}/v1`,
+      `AI_API_KEY=${KEY}`,
+      'AI_MODEL=gemini-4-hydrogen',
+      'AI_FALLBACK_PROVIDER=openai',
+      `AI_FALLBACK_BASE_URL=http://127.0.0.1:${fbPort}/v1`,
+      `AI_FALLBACK_API_KEY=${FB_KEY}`,
+      'AI_FALLBACK_MODEL=gpt-6.2-sol',
+      'AI_FALLBACK_REASONING_EFFORT=low',
+    ]);
+    relay.resetCircuit();
+
+    // 1) Status & summary expose masked fallback metadata with zero plaintext leak
+    const sum = relay.readProviderSummary(dir);
+    assert.equal(sum.fallback.configured, true);
+    assert.equal(sum.fallback.model, 'gpt-6.2-sol');
+    assert.equal(sum.fallback.effectiveLimitField, 'max_completion_tokens');
+    assert.equal(sum.fallback.hasKey, true);
+    assert(!JSON.stringify(sum).includes(FB_KEY), 'summary must never leak fallback API key');
+
+    // 2) First request hits primary (503) -> seamlessly fails over to OpenAI fallback
+    const r1 = await call('/api/ai/translate', { body: { text: 'msg-one', to: '中文' } });
+    assert.equal(r1.status, 200);
+    assert.equal(r1.json.text, '备用通道译文');
+    assert.equal(priCalls, 1);
+    assert.equal(fbCalls, 1);
+    assert.equal(fbLastAuth, 'Bearer ' + FB_KEY);
+    assert.equal(fbLastBody.model, 'gpt-6.2-sol');
+    assert.equal(fbLastBody.reasoning_effort, 'low');
+    assert.equal(typeof fbLastBody.max_completion_tokens, 'number');
+    assert.equal(fbLastBody.max_tokens, undefined);
+
+    // 3) While circuit is open, /api/ai/status shows activeChannel=fallback and next request skips dead primary
+    const st = await call('/api/ai/status', { method: 'GET' });
+    assert.equal(st.status, 200);
+    assert.equal(st.json.activeChannel, 'fallback');
+    assert.equal(st.json.fallback.model, 'gpt-6.2-sol');
+
+    const r2 = await call('/api/ai/reply', { body: { text: 'msg-two', to: 'English' } });
+    assert.equal(r2.status, 200);
+    assert.equal(r2.json.text, '备用通道译文');
+    assert.equal(priCalls, 1, 'circuit breaker must skip primary during cooldown');
+    assert.equal(fbCalls, 2);
+
+    // 4) After cooldown expires and primary recovers, automatically probes and returns to primary
+    priMode = 'ok';
+    await new Promise(resolve => setTimeout(resolve, 160));
+    const r3 = await call('/api/ai/translate', { body: { text: 'msg-three', to: '中文' } });
+    assert.equal(r3.status, 200);
+    assert.equal(r3.json.text, '主通道译文');
+    assert.equal(priCalls, 2);
+    assert.equal(fbCalls, 2);
+    assert.equal(relay.getCircuitState().open, false);
+
+    // 5) Parallel testProviderConfig reports degraded=true when primary is 503 and fallback is 200
+    priMode = '503';
+    const probe = await relay.testProviderConfig({}, dir);
+    assert.equal(probe.ok, false);
+    assert.equal(probe.degraded, true);
+    assert.equal(probe.text.ok, false);
+    assert.equal(probe.fallback.ok, true);
+
+    // 6) Partial save from an unrefreshed client (no payload.fallback) MUST preserve AI_FALLBACK_* keys
+    const partial = relay.writeProviderOverride({
+      text: { provider: 'other', baseUrl: `http://127.0.0.1:${priPort}/v1`, model: 'gemini-4-hydrogen', apiKey: '' },
+      voice: { provider: '' },
+    }, { dataDir: dir, by: 'tech' });
+    assert.equal(partial.fallback.configured, true);
+    assert.equal(relay.loadFallbackConfig().key, FB_KEY);
+    assert.equal(relay.loadFallbackConfig().model, 'gpt-6.2-sol');
+
+    // 7) Fallback failure during open circuit falls back to primary as last resort
+    priMode = '503';
+    await call('/api/ai/translate', { body: { text: 'trip-circuit', to: '中文' } });
+    assert.equal(relay.getCircuitState().open, true);
+    priMode = 'ok';
+    fbMode = 'error';
+    const r4 = await call('/api/ai/translate', { body: { text: 'last-resort', to: '中文' } });
+    assert.equal(r4.status, 200);
+    assert.equal(r4.json.text, '主通道译文');
+    assert.equal(relay.getCircuitState().open, false);
+
+    // 8) Explicit empty fallback provider disables backup cleanly
+    const disabled = relay.writeProviderOverride({
+      text: { provider: 'other', baseUrl: `http://127.0.0.1:${priPort}/v1`, model: 'gemini-4-hydrogen', apiKey: '' },
+      fallback: { provider: '' },
+      voice: { provider: '' },
+    }, { dataDir: dir, by: 'tech' });
+    assert.equal(disabled.fallback.configured, false);
+    assert.equal(disabled.fallback.enabled, false);
+    assert(!logged.join('\n').includes(FB_KEY), 'logs must never contain fallback API key');
+  } finally {
+    relay.close();
+    if (prevDataDir === undefined) delete process.env.WA_SCRM_DATA_DIR;
+    else process.env.WA_SCRM_DATA_DIR = prevDataDir;
+    if (prevCd === undefined) delete process.env.WA_SCRM_AI_FALLBACK_COOLDOWN_MS;
+    else process.env.WA_SCRM_AI_FALLBACK_COOLDOWN_MS = prevCd;
+    fbServer.close();
+    priServer.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

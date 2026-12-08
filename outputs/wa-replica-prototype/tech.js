@@ -18,10 +18,14 @@
   const PERSONA_TEMPLATE = ['我是谁：', '我提供什么：', '产品详情与政策（具体报价请用「报价」选择）：', '优势与案例：', '沟通目标（例如：弄清需求、给出报价、约电话）：', '语气：', '需要避免的说法或承诺：', '参考回复（可选）：'].join('\n');
   const TEXT_PROVIDERS = [
     { id: 'gemini', name: 'Google Gemini（OpenAI 兼容）', baseUrl: 'https://generativelanguage.googleapis.com/v1beta/openai', modelHint: 'gemini-4-hydrogen' },
-    { id: 'openai', name: 'OpenAI', baseUrl: 'https://api.openai.com/v1', modelHint: 'gpt-6.2-astra' },
+    { id: 'openai', name: 'OpenAI', baseUrl: 'https://api.openai.com/v1', modelHint: 'gpt-6.2-sol' },
     { id: 'deepseek', name: 'DeepSeek', baseUrl: 'https://api.deepseek.com', modelHint: 'deepseek-chat' },
     { id: 'groq', name: 'Groq', baseUrl: 'https://api.groq.com/openai/v1', modelHint: 'llama-3.3-70b-versatile' },
-    { id: 'other', name: '自定义 OpenAI 兼容服务（中转 / 私有部署）', baseUrl: '', modelHint: '例如：gemini-4-hydrogen / gpt-4o-mini' },
+    { id: 'other', name: '自定义 OpenAI 兼容服务（中转 / 私有部署）', baseUrl: '', modelHint: '例如：gemini-4-hydrogen / gpt-6.2-astra' },
+  ];
+  const FALLBACK_PROVIDERS_UI = [
+    { id: '', name: '停用备用通道', baseUrl: '', modelHint: '' },
+    ...TEXT_PROVIDERS,
   ];
   const VOICE_PROVIDERS_UI = [
     { id: '', name: '停用语音转写', baseUrl: '', modelHint: '' },
@@ -55,6 +59,13 @@
     'invalid-voice-base-url': '语音接口地址必须以 http:// 或 https:// 开头',
     'missing-voice-address': '自定义语音服务必须填写接口地址',
     'missing-voice-model': '自定义语音服务必须填写模型名称',
+    'unsupported-fallback-provider': '不支持的备用通道服务商',
+    'invalid-fallback-base-url': '备用接口地址必须以 http:// 或 https:// 开头',
+    'missing-fallback-address': '自定义备用服务必须填写接口地址（Base URL）',
+    'missing-fallback-model': '启用备用通道时请填写模型名称',
+    'bad-fallback-reasoning-effort': '备用通道推理强度参数无效',
+    'invalid-fallback-max-tokens': '备用通道最大输出 Token 需为 256–32768 之间的整数',
+    'invalid-fallback-timeout': '备用通道超时时间需为 5000–120000 毫秒之间的整数',
   };
 
   const state = {
@@ -76,6 +87,7 @@
     providerTesting: false,
     providerTestResult: null,
     showTextKey: false,
+    showFallbackKey: false,
     showVoiceKey: false,
     jumpsData: null,
     jumpsLoading: false,
@@ -196,7 +208,7 @@
     };
   }
   function cloneProviderConfig(pc) {
-    const t = pc?.text || {}, v = pc?.voice || {};
+    const t = pc?.text || {}, f = pc?.fallback || {}, v = pc?.voice || {};
     return {
       text: {
         provider: t.provider || 'other',
@@ -207,6 +219,17 @@
         limitField: t.limitField || '',
         maxOutputTokens: String(t.maxOutputTokens || 4096),
         timeoutMs: String(t.timeoutMs || 30000),
+      },
+      fallback: {
+        provider: f.provider || '',
+        baseUrl: f.customBaseUrl ?? '',
+        model: f.model || '',
+        apiKey: '',
+        reasoning: f.reasoning || '',
+        limitField: f.limitField || '',
+        maxOutputTokens: String(f.maxOutputTokens || 4096),
+        timeoutMs: String(f.timeoutMs || 30000),
+        sameKey: Boolean(f.sameKey),
       },
       voice: {
         provider: v.provider || '',
@@ -229,6 +252,17 @@
         limitField: d.text.limitField,
         maxOutputTokens: d.text.maxOutputTokens.trim(),
         timeoutMs: d.text.timeoutMs.trim(),
+      },
+      fallback: {
+        provider: d.fallback.provider,
+        baseUrl: d.fallback.baseUrl.trim(),
+        model: d.fallback.model.trim(),
+        apiKey: d.fallback.sameKey ? '' : d.fallback.apiKey.trim(),
+        reasoning: d.fallback.reasoning,
+        limitField: d.fallback.limitField,
+        maxOutputTokens: d.fallback.maxOutputTokens.trim(),
+        timeoutMs: d.fallback.timeoutMs.trim(),
+        sameKey: Boolean(d.fallback.sameKey),
       },
       voice: {
         provider: d.voice.provider,
@@ -291,6 +325,7 @@
     state.providerDraft = cloneProviderConfig(res.body.providerConfig);
     state.providerDirty = false;
     state.showTextKey = false;
+    state.showFallbackKey = false;
     state.showVoiceKey = false;
     state.providerTestResult = null;
     say(reset ? '已恢复使用服务器环境变量文件（ai.env），全站即时生效。' : '模型接口与 API Key 已保存，全站主站及所有子站已即时热生效（无需重启）。');
@@ -305,7 +340,7 @@
     const res = await req('/api/site/tech/provider/test', {
       method: 'POST',
       body: providerPayloadFromDraft(),
-      timeout: 30000,
+      timeout: 40000,
     });
     state.providerTesting = false;
     if (res.status === 401) { location.reload(); return; }
@@ -500,8 +535,11 @@
     const pc = state.data?.providerConfig || {};
     const pd = state.providerDraft || cloneProviderConfig(pc);
     const tPreset = TEXT_PROVIDERS.find(p => p.id === pd.text.provider) || TEXT_PROVIDERS[TEXT_PROVIDERS.length - 1];
+    const fPreset = FALLBACK_PROVIDERS_UI.find(p => p.id === pd.fallback.provider) || FALLBACK_PROVIDERS_UI[0];
     const vPreset = VOICE_PROVIDERS_UI.find(p => p.id === pd.voice.provider) || VOICE_PROVIDERS_UI[0];
+    const fbEnabled = Boolean(pd.fallback.provider);
     const voiceEnabled = Boolean(pd.voice.provider);
+    const circuit = pc.circuit || {};
     const srcBadge = pc.source === 'console'
       ? '<span class="fid-master-badge is-on">后台手配生效中</span>'
       : pc.source === 'env'
@@ -513,18 +551,34 @@
     const testRes = state.providerTestResult;
     let testBanner = '';
     if (testRes) {
-      const tr = testRes.text || {}, vr = testRes.voice || {};
+      const tr = testRes.text || {}, fr = testRes.fallback || {}, vr = testRes.voice || {};
       const tLine = tr.skipped ? ''
         : tr.ok
-          ? `<div class="tech-test-line is-ok"><strong>文本模型</strong>：HTTP ${tr.status || 200} · ${fmtNum(tr.ms)} ms · 译文样例 <code>${esc(tr.sample || 'OK')}</code></div>`
-          : `<div class="tech-test-line is-err"><strong>文本模型</strong>：失败${tr.status ? `（HTTP ${tr.status}${tr.ms ? ` · ${fmtNum(tr.ms)} ms` : ''}）` : ''} · ${esc(tr.error || '未知错误')}</div>`;
+          ? `<div class="tech-test-line is-ok"><strong>主文本模型</strong>：HTTP ${tr.status || 200} · ${fmtNum(tr.ms)} ms · 译文样例 <code>${esc(tr.sample || 'OK')}</code></div>`
+          : `<div class="tech-test-line is-err"><strong>主文本模型</strong>：失败${tr.status ? `（HTTP ${tr.status}${tr.ms ? ` · ${fmtNum(tr.ms)} ms` : ''}）` : ''} · ${esc(tr.error || '未知错误')}</div>`;
+      const fLine = fr.skipped
+        ? (fr.detail ? `<div class="tech-test-line is-muted"><strong>备用文本通道</strong>：${esc(fr.detail)}</div>` : '')
+        : fr.ok
+          ? `<div class="tech-test-line is-ok"><strong>备用文本通道</strong>：HTTP ${fr.status || 200} · ${fmtNum(fr.ms)} ms · 译文样例 <code>${esc(fr.sample || 'OK')}</code></div>`
+          : `<div class="tech-test-line is-err"><strong>备用文本通道</strong>：失败${fr.status ? `（HTTP ${fr.status}${fr.ms ? ` · ${fmtNum(fr.ms)} ms` : ''}）` : ''} · ${esc(fr.error || '未知错误')}</div>`;
       const vLine = vr.skipped
         ? (vr.detail ? `<div class="tech-test-line is-muted"><strong>语音转写</strong>：${esc(vr.detail)}</div>` : '')
         : vr.ok
           ? `<div class="tech-test-line is-ok"><strong>语音转写</strong>：HTTP ${vr.status || 200} · ${fmtNum(vr.ms)} ms · 连通正常</div>`
           : `<div class="tech-test-line is-err"><strong>语音转写</strong>：失败${vr.status ? `（HTTP ${vr.status}${vr.ms ? ` · ${fmtNum(vr.ms)} ms` : ''}）` : ''} · ${esc(vr.error || '未知错误')}</div>`;
-      testBanner = `<div class="tech-test-banner ${testRes.ok ? 'is-ok' : 'is-err'}">${tLine}${vLine}</div>`;
+      const dLine = testRes.degraded
+        ? '<div class="tech-test-line is-warn"><strong>自动降级可用</strong>：主通道当前异常，但备用通道连通正常，线上翻译/改写将自动切至备用通道保底。</div>'
+        : '';
+      const bannerCls = testRes.ok ? 'is-ok' : (testRes.degraded ? 'is-warn' : 'is-err');
+      testBanner = `<div class="tech-test-banner ${bannerCls}">${tLine}${fLine}${vLine}${dLine}</div>`;
     }
+    const fbBadge = pc.fallback?.configured
+      ? (circuit.open
+          ? `<span class="fid-master-badge is-warn">当前已接管（${Math.max(1, Math.ceil((circuit.retryInMs || 0) / 1000))}s 后探活主通道）</span>`
+          : '<span class="fid-master-badge is-on">已就绪 · 自动降级</span>')
+      : (pc.fallback?.enabled
+          ? `<span class="fid-master-badge is-danger">异常：${esc(pc.fallback.reason || '未完成')}</span>`
+          : '<span class="fid-master-badge is-muted">未启用</span>');
     const busy = state.providerSaving || state.providerTesting;
 
     return `<section class="fid-master-card tech-provider-card">
@@ -615,6 +669,55 @@
             </label>
           </div>
         </div>
+        <div class="tech-provider-col is-fallback">
+          <div class="tech-provider-col-head">
+            <strong>备用文本通道（主通道超时 / 503 / 429 自动降级 + 3 分钟短熔断探活）</strong>
+            ${fbBadge}
+          </div>
+          <div class="tech-params-row">
+            <label class="field">备用服务商
+              <select class="fid-select" name="fallbackProvider">
+                ${FALLBACK_PROVIDERS_UI.map(p => `<option value="${esc(p.id)}" ${pd.fallback.provider === p.id ? 'selected' : ''}>${esc(p.name)}</option>`).join('')}
+              </select>
+            </label>
+            <label class="field">备用模型名称 ${fPreset.modelHint ? `<small class="tech-field-hint">建议：${esc(fPreset.modelHint)}</small>` : ''}
+              <input class="fid-input" type="text" name="fallbackModel" maxlength="160" spellcheck="false" value="${esc(pd.fallback.model)}" placeholder="${esc(fPreset.modelHint || '启用后填写模型 ID，如 gpt-6.2-sol')}" ${fbEnabled ? '' : 'disabled'}>
+            </label>
+          </div>
+          <div class="tech-params-row">
+            <label class="field">备用接口地址 Base URL ${fPreset.baseUrl ? `<small class="tech-field-hint">留空默认：${esc(fPreset.baseUrl)}</small>` : ''}
+              <input class="fid-input" type="url" name="fallbackBaseUrl" maxlength="300" spellcheck="false" value="${esc(pd.fallback.baseUrl)}" placeholder="${esc(fPreset.baseUrl || 'https://api.openai.com/v1')}" ${fbEnabled ? '' : 'disabled'}>
+            </label>
+            <label class="field">备用 API Key ${pc.fallback?.hasKey && !pd.fallback.sameKey ? `<small class="tech-field-hint">当前已存：<code>${esc(pc.fallback.keyHint)}</code>（留空保持不变）</small>` : ''}
+              <div class="tech-secret-wrap">
+                <input class="fid-input" type="${state.showFallbackKey ? 'text' : 'password'}" name="fallbackApiKey" maxlength="512" autocomplete="new-password" spellcheck="false" value="${esc(pd.fallback.sameKey ? '' : pd.fallback.apiKey)}" placeholder="${!fbEnabled ? '已停用备用通道' : pd.fallback.sameKey ? '已勾选与主文本模型共用 Key' : (pc.fallback?.hasKey ? '留空保持当前备用 Key，或粘贴新 Key 覆盖' : '粘贴备用 API Key（如 sk-proj-...）')}" ${!fbEnabled || pd.fallback.sameKey ? 'disabled' : ''}>
+                <button type="button" class="fid-btn slim" data-tech="toggleFallbackKey" ${!fbEnabled || pd.fallback.sameKey ? 'disabled' : ''}>${state.showFallbackKey ? '隐藏' : '显示'}</button>
+              </div>
+            </label>
+          </div>
+          <label class="tech-check-inline">
+            <input type="checkbox" name="fallbackSameKey" ${pd.fallback.sameKey ? 'checked' : ''} ${fbEnabled ? '' : 'disabled'}>
+            <span>与主文本模型共用同一 API Key（仅适用于同平台切换备用模型，如 Gemini 切 Flash）</span>
+          </label>
+          <div class="tech-params-row tech-params-row-4">
+            <label class="field">推理强度
+              <select class="fid-select" name="fallbackReasoning" ${fbEnabled ? '' : 'disabled'}>
+                ${REASONING_OPTS.map(([val, lbl]) => `<option value="${esc(val)}" ${pd.fallback.reasoning === val ? 'selected' : ''}>${esc(lbl)}</option>`).join('')}
+              </select>
+            </label>
+            <label class="field">Token 上限字段
+              <select class="fid-select" name="fallbackLimitField" ${fbEnabled ? '' : 'disabled'}>
+                ${LIMIT_FIELD_OPTS.map(([val, lbl]) => `<option value="${esc(val)}" ${pd.fallback.limitField === val ? 'selected' : ''}>${esc(lbl)}</option>`).join('')}
+              </select>
+            </label>
+            <label class="field">最大输出 Token
+              <input class="fid-input" type="number" name="fallbackMaxTokens" min="256" max="32768" step="64" value="${esc(pd.fallback.maxOutputTokens)}" placeholder="4096" ${fbEnabled ? '' : 'disabled'}>
+            </label>
+            <label class="field">请求超时（ms）
+              <input class="fid-input" type="number" name="fallbackTimeoutMs" min="5000" max="120000" step="1000" value="${esc(pd.fallback.timeoutMs)}" placeholder="30000" ${fbEnabled ? '' : 'disabled'}>
+            </label>
+          </div>
+        </div>
         ${testBanner}
       </form>
     </section>`;
@@ -624,7 +727,7 @@
     if (state.loading) return '<p class="fid-master-note">正在读取系统 AI 配置…</p>';
     if (state.failed || !state.data) return '<p class="fid-master-note">暂时无法读取系统配置，请点击右上角「刷新」。</p>';
     const d = state.data, cfg = state.draft || cloneConfig(d.aiConfig);
-    const textAi = d.ai?.text || {}, voiceAi = d.ai?.voice || {};
+    const textAi = d.ai?.text || {}, fbAi = d.ai?.fallback || {}, circuitAi = d.ai?.circuit || {}, voiceAi = d.ai?.voice || {};
     const personas = Array.isArray(d.personas) ? d.personas : [];
     const defPersona = personas.find(p => p.id === d.defaultPersona)?.name || '未设置';
     const rate = d.usage?.recentCount ? `${Math.round((d.usage.recentOk / d.usage.recentCount) * 100)}%` : '—';
@@ -656,10 +759,10 @@
     }).join('');
 
     return `<section class="ms-kpi-grid tech-kpi-4">
-      <div class="ms-kpi-card${textAi.configured ? '' : ' is-danger'}">
-        <span class="ms-kpi-label">文本模型接入</span>
+      <div class="ms-kpi-card${textAi.configured ? (circuitAi.open ? ' is-warn' : '') : ' is-danger'}">
+        <span class="ms-kpi-label">文本模型接入${fbAi.configured ? (circuitAi.open ? ' · 已降级备用' : ' · 含备用') : ''}</span>
         <strong class="ms-kpi-val tech-kpi-sm">${esc(textAi.configured ? textAi.provider : '未配置')}</strong>
-        <span class="ms-kpi-sub">${esc(textAi.configured ? `${textAi.model}${textAi.reasoning ? ` · ${textAi.reasoning}` : ''}` : `原因：${textAi.reason || '未连接'}`)}</span>
+        <span class="ms-kpi-sub">${esc(textAi.configured ? `${textAi.model}${textAi.reasoning ? ` · ${textAi.reasoning}` : ''}${fbAi.configured ? ` ｜ 备：${fbAi.model}` : ''}` : `原因：${textAi.reason || '未连接'}`)}</span>
       </div>
       <div class="ms-kpi-card${voiceAi.configured ? '' : ' is-warn'}">
         <span class="ms-kpi-label">语音转写服务</span>
@@ -1643,6 +1746,7 @@
         return;
       }
       if (act === 'toggleTextKey') { state.showTextKey = !state.showTextKey; render(); return; }
+      if (act === 'toggleFallbackKey') { state.showFallbackKey = !state.showFallbackKey; render(); return; }
       if (act === 'toggleVoiceKey') { state.showVoiceKey = !state.showVoiceKey; render(); return; }
       if (act === 'testProvider') { await testProviderConfig(); return; }
       if (act === 'resetProvider') { await saveProviderConfig({ reset: true }); return; }
@@ -1728,6 +1832,22 @@
           render();
           return;
         }
+        if (name === 'fallbackProvider') {
+          const prevPreset = FALLBACK_PROVIDERS_UI.find(p => p.id === d.fallback.provider);
+          d.fallback.provider = event.target.value;
+          if (prevPreset?.baseUrl && d.fallback.baseUrl === prevPreset.baseUrl) d.fallback.baseUrl = '';
+          state.providerDraft = d;
+          state.providerDirty = true;
+          render();
+          return;
+        }
+        if (name === 'fallbackSameKey') {
+          d.fallback.sameKey = Boolean(event.target.checked);
+          state.providerDraft = d;
+          state.providerDirty = true;
+          render();
+          return;
+        }
         if (name === 'voiceSameKey') {
           d.voice.sameKey = Boolean(event.target.checked);
           state.providerDraft = d;
@@ -1738,6 +1858,8 @@
         if (form) {
           d.text.reasoning = form.elements.textReasoning.value;
           d.text.limitField = form.elements.textLimitField.value;
+          if (form.elements.fallbackReasoning) d.fallback.reasoning = form.elements.fallbackReasoning.value;
+          if (form.elements.fallbackLimitField) d.fallback.limitField = form.elements.fallbackLimitField.value;
           state.providerDraft = d;
           state.providerDirty = true;
         }
@@ -1784,6 +1906,11 @@
         else if (n === 'textApiKey') d.text.apiKey = v;
         else if (n === 'textMaxTokens') d.text.maxOutputTokens = v;
         else if (n === 'textTimeoutMs') d.text.timeoutMs = v;
+        else if (n === 'fallbackModel') d.fallback.model = v;
+        else if (n === 'fallbackBaseUrl') d.fallback.baseUrl = v;
+        else if (n === 'fallbackApiKey') d.fallback.apiKey = v;
+        else if (n === 'fallbackMaxTokens') d.fallback.maxOutputTokens = v;
+        else if (n === 'fallbackTimeoutMs') d.fallback.timeoutMs = v;
         else if (n === 'voiceModel') d.voice.model = v;
         else if (n === 'voiceBaseUrl') d.voice.baseUrl = v;
         else if (n === 'voiceApiKey') d.voice.apiKey = v;
@@ -1892,6 +2019,7 @@
     state.providerDraft = null;
     state.providerTestResult = null;
     state.showTextKey = false;
+    state.showFallbackKey = false;
     state.showVoiceKey = false;
     state.jumpsData = null;
     state.jumpDraft = null;

@@ -1780,6 +1780,10 @@ function create({ dir, siteId = 'default', now, workspaces = null }) {
         text: providerConfig.text.configured
           ? { configured: true, provider: providerConfig.text.providerName, model: providerConfig.text.model, ...(providerConfig.text.reasoning ? { reasoning: providerConfig.text.reasoning } : {}) }
           : { configured: false, reason: providerConfig.text.reason },
+        fallback: providerConfig.fallback?.configured
+          ? { configured: true, provider: providerConfig.fallback.providerName, model: providerConfig.fallback.model, ...(providerConfig.fallback.reasoning ? { reasoning: providerConfig.fallback.reasoning } : {}) }
+          : { configured: false, enabled: Boolean(providerConfig.fallback?.enabled), reason: providerConfig.fallback?.reason || 'no-fallback-service' },
+        circuit: providerConfig.circuit || { open: false, activeChannel: 'primary', retryInMs: 0 },
         voice: providerConfig.voice.configured
           ? { configured: true, provider: providerConfig.voice.providerName, model: providerConfig.voice.model }
           : { configured: false, reason: providerConfig.voice.reason },
