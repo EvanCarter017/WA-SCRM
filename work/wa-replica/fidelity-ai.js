@@ -1140,8 +1140,8 @@
     const intro = hasLongDraft
       ? `检测到输入框有较长内容（${rawDraft.length} 字），选好人设并提交后将结合最近 20 条带时间聊天记录改写为 3 条${aiCustomerLanguage(c)}候选回复。`
       : rawDraft
-        ? `已将输入框内容自动带入上方「给 AI 的指令」（取消弹窗不会清空输入框）；选好人设点「生成候选回复」后，将结合最近 20 条带时间聊天记录与 360° 客户档案生成局势分析及 3 条${aiCustomerLanguage(c)}候选回复。`
-        : `选好人设并点选或填写指令，AI 将结合最近 20 条带时间聊天记录与 360° 客户档案生成局势分析及 3 条${aiCustomerLanguage(c)}候选回复（附中文译文）。`;
+        ? `已将输入框内容自动带入上方「给 AI 的指令」（取消弹窗不会清空输入框）；选好人设点「生成候选回复」后，将结合最近 20 条带时间聊天记录与客户档案生成局势分析及 3 条${aiCustomerLanguage(c)}候选回复。`
+        : `选好人设并点选或填写指令，AI 将结合最近 20 条带时间聊天记录与客户档案生成局势分析及 3 条${aiCustomerLanguage(c)}候选回复（附中文译文）。`;
     const accDefId = aiAccountDefaultPersonaId(c.account);
     const accDefName = accDefId === 'none' ? '不使用人设' : (effective.list.find(p => p.id === accDefId)?.name || '');
     const subDefName = effective.list.find(p => p.id === effective.defaultId)?.name || '';

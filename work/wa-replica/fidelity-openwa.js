@@ -1240,7 +1240,7 @@
       box.innerHTML = `<div class="wa-info-empty-crm">
         <p>暂未匹配到统一客户档案</p>
         <small>发送消息、收到订单或从客户列表建档后将自动关联。</small>
-        <button type="button" class="fid-btn slim blue" data-action="profile" data-id="${esc(localC.id)}" style="margin-top:8px">打开本地档案</button>
+        <button type="button" class="fid-btn slim blue" data-action="profile" data-id="${esc(localC.id)}" style="margin-top:8px">打开客户档案</button>
       </div>`;
       return;
     }
@@ -6240,7 +6240,7 @@
       return;
     }
     modal('会话工具', `<div class="modal-body"><div class="mobile-tool-menu">
-      <button type="button" data-action="profile" data-id="${sid}">${icon('ContactRound')}客户 360° 档案</button>
+      <button type="button" data-action="profile" data-id="${sid}">${icon('ContactRound')}客户档案</button>
       <button type="button" data-action="waAssignGroups" data-id="${sid}">${icon('Layers')}客户分组</button>
       <button type="button" data-action="assignTags" data-id="${sid}">${icon('Tags')}客户标签</button>
       <button type="button" data-action="followup" data-id="${sid}">${icon('CalendarPlus')}安排跟进</button>

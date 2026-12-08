@@ -21,6 +21,41 @@
     exception: '物流异常',
     expired: '物流超时',
   };
+  const SUBSTATUS_ZH = {
+    InfoReceived: '已收到运单信息',
+    NotFound_Other: '暂未收录轨迹',
+    NotFound_InvalidCode: '单号无效',
+    InTransit_PickedUp: '已揽收',
+    InTransit_Departure: '已离港/发往下一站',
+    InTransit_Arrival: '已到达中转站',
+    InTransit_CustomsProcessing: '清关处理中',
+    InTransit_CustomsReleased: '清关已放行',
+    InTransit_Other: '干线运输中',
+    OutForDelivery: '正在派送',
+    AvailableForPickup: '待自提',
+    Delivered_Other: '已签收',
+    DeliveryFailure: '派送失败',
+    DeliveryFailure_NoBody: '无人签收',
+    DeliveryFailure_Security: '安全/门禁受限',
+    DeliveryFailure_Rejected: '客户拒收',
+    DeliveryFailure_InvalidAddress: '地址异常',
+    Exception_Customs: '海关查验/扣留',
+    Exception_Returning: '退回发件人途中',
+    Exception_Returned: '已退回发件人',
+    Exception_Lost: '疑似丢件',
+    Exception_Damaged: '包裹破损',
+    Exception_Held: '承运商暂扣',
+    Exception_Other: '运输异常',
+    Expired_Other: '长期无更新',
+  };
+  const TRANSIT_ORDER_PRIORITY = {
+    exception: 0,
+    expired: 1,
+    out_for_delivery: 2,
+    in_transit: 3,
+    label_created: 4,
+    unfulfilled: 5,
+  };
   const REL_ZH = {
     normal: '普通单',
     reship: '售后补发',
@@ -93,6 +128,9 @@
     drawerOpen: false,
     selectedId: null,
     detail: null,
+    localBridge: null,
+    pendingFocus: '',
+    localOpenSeq: 0,
     // Follow-up merged queue
     todos: [],
     followupSource: 'all', // 'all' | 'system' | 'manual'
@@ -285,6 +323,94 @@
     if (Number.isNaN(d.getTime())) return String(iso);
     const pad = (n) => String(n).padStart(2, '0');
     return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+  }
+
+  function fmtMonthDay(iso) {
+    if (!iso) return '';
+    const d = new Date(iso);
+    if (Number.isNaN(d.getTime())) return String(iso).slice(0, 10);
+    const pad = (n) => String(n).padStart(2, '0');
+    return `${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+  }
+
+  function fmtSubStatus(raw) {
+    const s = String(raw || '').trim();
+    if (!s) return '';
+    return SUBSTATUS_ZH[s] || s.replace(/_/g, ' ');
+  }
+
+  function fmtEtaDate(raw) {
+    const s = String(raw || '').trim();
+    if (!s) return '';
+    if (/^\d{4}-\d{2}-\d{2}$/.test(s)) return s;
+    const d = new Date(s);
+    if (Number.isNaN(d.getTime())) return s;
+    const pad = (n) => String(n).padStart(2, '0');
+    return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+  }
+
+  function renderStepBarHtml(status, dates = {}) {
+    const st = String(status || 'unfulfilled').toLowerCase();
+    const isAlert = st === 'exception' || st === 'expired';
+    const isDoneAll = st === 'delivered';
+    const activeIdx = isDoneAll ? 3 : (st === 'in_transit' || st === 'out_for_delivery' || isAlert ? 2 : (st === 'label_created' ? 1 : 0));
+    const midLabel = st === 'out_for_delivery' ? '派送中' : (st === 'exception' ? '异常' : (st === 'expired' ? '超时' : '运输中'));
+    const steps = [
+      { label: '已下单', sub: fmtMonthDay(dates.placedAt) },
+      { label: '已出单号', sub: activeIdx >= 1 ? fmtMonthDay(dates.shippedAt) : '' },
+      { label: midLabel, sub: activeIdx === 2 ? fmtMonthDay(dates.lastEventAt) : '' },
+      { label: '已签收', sub: isDoneAll ? fmtMonthDay(dates.deliveredAt || dates.lastEventAt) : '' },
+    ];
+    const barCls = isDoneAll ? ' is-delivered' : (isAlert ? ' is-alert' : '');
+    return `<div class="crm2-stepbar${barCls}" role="img" aria-label="履约进度：${esc(FULFILL_ZH[st] || st)}">
+      ${steps.map((sp, idx) => {
+        const nodeCls = isDoneAll
+          ? 'is-done'
+          : (idx < activeIdx ? 'is-done' : (idx === activeIdx ? (isAlert ? 'is-alert' : 'is-cur') : 'is-pending'));
+        const lineHtml = idx < steps.length - 1
+          ? `<span class="crm2-step-line ${idx < activeIdx ? (isAlert && idx === activeIdx - 1 ? 'is-alert' : 'is-done') : ''}" aria-hidden="true"></span>`
+          : '';
+        return `<div class="crm2-step-node ${nodeCls}">
+          <span class="crm2-step-dot" aria-hidden="true"></span>
+          <span class="crm2-step-lbl">${esc(sp.label)}${sp.sub ? `<small>${esc(sp.sub)}</small>` : ''}</span>
+        </div>${lineHtml}`;
+      }).join('')}
+    </div>`;
+  }
+
+  function renderCheckpointListHtml(events, alertHead = false) {
+    if (!Array.isArray(events) || events.length === 0) return '';
+    return `<div class="crm2-tl-timeline">
+      ${events.map((ev, idx) => {
+        const isHead = idx === 0;
+        const dotCls = isHead ? (alertHead ? ' is-head is-alert' : ' is-head') : '';
+        const tStr = ev.time ? fmtShortTime(ev.time) : '时间未记录';
+        const locHtml = ev.location ? `<span class="crm2-tl-loc">${esc(ev.location)}</span>` : '';
+        return `<div class="crm2-tl-cp${dotCls}">
+          <span class="crm2-tl-dot" aria-hidden="true"></span>
+          <div class="crm2-tl-body">
+            <div class="crm2-tl-meta"><time>${esc(tStr)}</time>${locHtml}</div>
+            <div class="crm2-tl-desc">${esc(ev.description || '—')}</div>
+          </div>
+        </div>`;
+      }).join('')}
+    </div>`;
+  }
+
+  function localBridgeMatchesCustomer(localC, crmC) {
+    if (!localC || !crmC) return false;
+    if (localC._crmId && String(localC._crmId) === String(crmC.id)) return true;
+    const ld = phoneDigitsOf(localC.phone || (String(localC.waChat || '').endsWith('@lid') ? '' : String(localC.waChat || '').split('@')[0]));
+    if (ld.length >= 7) {
+      const pool = [crmC.primaryPhone, ...(crmC.phones || [])].map(phoneDigitsOf).filter((x) => x.length >= 7);
+      if (pool.some((pd) => pd === ld || (pd.length >= 10 && ld.length >= 10 && pd.slice(-10) === ld.slice(-10)))) return true;
+    }
+    const le = String(localC.email || '').trim().toLowerCase();
+    if (le) {
+      const epool = [crmC.primaryEmail, ...(crmC.emails || [])].map((x) => String(x || '').trim().toLowerCase()).filter(Boolean);
+      if (epool.includes(le)) return true;
+    }
+    return false;
   }
 
   function fmtTodoDetail(d) {
@@ -1075,7 +1201,7 @@
     return el;
   }
 
-  async function openProfile(customerId = null) {
+  async function openProfile(customerId = null, opts = {}) {
     closeInlinePopovers();
     const el = ensureProfileDrawer();
     const targetId = customerId || state.selectedId || state.customers[0]?.id || null;
@@ -1083,6 +1209,11 @@
       showMsg('未找到对应的客户档案');
       return;
     }
+    if (!opts?.keepLocalBridge) {
+      state.localOpenSeq += 1;
+      state.localBridge = null;
+    }
+    state.pendingFocus = opts?.focus || '';
     state.drawerOpen = true;
     state.selectedId = targetId;
     el.hidden = false;
@@ -1095,10 +1226,81 @@
     await loadProfileDetail(targetId);
   }
 
+  function openForLocalCustomer(localC, opts = {}) {
+    if (!state.ready || !localC || typeof localC !== 'object') return false;
+    if (localC.isGroup || localC.chatType === 'group' || /@(g\.us|broadcast)$/i.test(String(localC.waChat || ''))) return false;
+    closeInlinePopovers();
+    const el = ensureProfileDrawer();
+    const seq = ++state.localOpenSeq;
+    state.localBridge = localC;
+    state.pendingFocus = opts?.focus || '';
+    state.drawerOpen = true;
+    el.hidden = false;
+    const titleEl = document.getElementById('crm2-drawer-title');
+    if (titleEl) titleEl.textContent = `客户档案 · ${localC.name || localC.phone || localC.email || ''}`;
+    const box = document.getElementById('crm2-detail');
+    if (box) box.innerHTML = '<div class="crm2-empty">正在加载客户档案…</div>';
+    const dot = document.getElementById('crm2-ws-dot');
+    if (dot) dot.classList.toggle('is-online', Boolean(state.ws && state.ws.readyState === WebSocket.OPEN));
+
+    (async () => {
+      try {
+        const waChat = String(localC.waChat || '').trim();
+        const waPhone = waChat && !waChat.endsWith('@lid') ? waChat.split('@')[0] : '';
+        const rawPhone = String(localC.phone || waPhone || '').trim();
+        const digits = phoneDigitsOf(rawPhone);
+        const cleanPhone = digits.length >= 7 ? rawPhone : '';
+        const cleanEmail = String(localC.email || '').trim().toLowerCase();
+
+        let cid = localC._crmId || getGradeByIdentity(localC)?.id || null;
+        if (!cid) {
+          const found = await lookupByIdentity({ phone: cleanPhone, email: cleanEmail, legacyId: localC.id || '' });
+          if (found?.id) cid = found.id;
+        }
+        if (!cid && (cleanPhone || cleanEmail.includes('@'))) {
+          try {
+            const rj = await api('/api/crm/customers/resolve-jump', {
+              method: 'POST',
+              body: {
+                phone: cleanPhone || undefined,
+                email: cleanEmail.includes('@') ? cleanEmail : undefined,
+                name: String(localC.name || '').trim() || undefined,
+                attachWaTouchpoint: true,
+              },
+            });
+            cid = rj?.customerId || rj?.customer?.id || null;
+          } catch {}
+        }
+        if (seq !== state.localOpenSeq || !state.drawerOpen) return;
+        if (cid) {
+          try { localC._crmId = cid; } catch {}
+          await openProfile(cid, { keepLocalBridge: true, focus: opts?.focus || '' });
+        } else {
+          closeProfile();
+          if (typeof opts?.fallback === 'function') {
+            showMsg('该会话暂未识别手机号或邮箱，已切换本地视图');
+            opts.fallback();
+          } else {
+            showMsg('该会话暂未识别手机号或邮箱，无法匹配客户档案');
+          }
+        }
+      } catch (err) {
+        if (seq !== state.localOpenSeq || !state.drawerOpen) return;
+        closeProfile();
+        if (typeof opts?.fallback === 'function') opts.fallback();
+        else showMsg(err?.message || '加载客户档案失败');
+      }
+    })();
+    return true;
+  }
+
   function closeProfile() {
     closeInlinePopovers();
     const el = document.getElementById('crm2-profile-drawer');
+    state.localOpenSeq += 1;
     state.drawerOpen = false;
+    state.localBridge = null;
+    state.pendingFocus = '';
     if (el) el.hidden = true;
     highlightActiveRow();
   }
@@ -1525,6 +1727,95 @@
     }).join('');
 
     const formalOrders = (c.orders || []).filter((o) => o.recordKind !== 'abandoned');
+
+    // Active in-transit / unfulfilled parcel overview near the top of the profile drawer
+    const transitEntries = [];
+    for (const o of formalOrders) {
+      const ost = String(o.orderStatus || '').toLowerCase();
+      if (ost === 'cancelled' || ost === 'refunded' || ost === 'pending_payment') continue;
+      const isManualOrd = String(o.omsOrderId || '').startsWith('manual_');
+      const shipments = Array.isArray(o.shipments) ? o.shipments : [];
+      if (shipments.length > 0) {
+        for (const sh of shipments) {
+          const sst = String(sh?.status || o.fulfillmentStatus || 'label_created').toLowerCase();
+          if (sst === 'delivered') continue;
+          transitEntries.push({ order: o, shipment: sh, status: sst, isManualOrd });
+        }
+      } else {
+        const fst = String(o.fulfillmentStatus || 'unfulfilled').toLowerCase();
+        if (fst !== 'delivered') {
+          transitEntries.push({ order: o, shipment: null, status: fst, isManualOrd });
+        }
+      }
+    }
+    transitEntries.sort((a, b) => {
+      const pa = TRANSIT_ORDER_PRIORITY[a.status] ?? 9;
+      const pb = TRANSIT_ORDER_PRIORITY[b.status] ?? 9;
+      if (pa !== pb) return pa - pb;
+      return String(b.order.placedAt || '').localeCompare(String(a.order.placedAt || ''));
+    });
+    const alertTransitCount = transitEntries.filter((x) => x.status === 'exception' || x.status === 'expired').length;
+    const transitHtml = transitEntries.length > 0
+      ? `<div class="crm2-card crm2-transit-card${alertTransitCount ? ' has-alert' : ''}" data-crm2-transit-overview>
+          <div class="crm2-card-head">
+            <div class="crm2-transit-head-left">
+              <h4>在途物流速览 (${transitEntries.length})</h4>
+              ${alertTransitCount ? `<span class="crm2-pill is-exception">${alertTransitCount} 件异常待跟进</span>` : '<span class="crm2-pill is-in_transit">跟踪中</span>'}
+            </div>
+            <button type="button" class="crm2-btn crm2-btn-sm crm2-btn-ghost" id="crm2-btn-jump-orders">全部订单 (${formalOrders.length}) ↓</button>
+          </div>
+          <div class="crm2-transit-list">
+            ${transitEntries.map(({ order: o, shipment: sh, status: st, isManualOrd }) => {
+              const isAlert = st === 'exception' || st === 'expired';
+              const subTxt = sh ? fmtSubStatus(sh.subStatus) : '';
+              const etaTxt = sh ? fmtEtaDate(sh.estimatedDelivery) : '';
+              const evs = Array.isArray(sh?.events) ? sh.events : [];
+              const trackNo = sh?.trackingNumber || '';
+              const trackUrl = sh?.trackingUrl || (trackNo ? `https://t.17track.net/en#nums=${encodeURIComponent(trackNo)}` : '');
+              const statusMsg = sh
+                ? `${o.orderNumber} (${sh.carrier || 'Carrier'} ${trackNo}): ${sh.lastEventText || FULFILL_ZH[st] || st} ${trackUrl}`
+                : '';
+              const itemsBrief = (o.items || []).map((i) => `${i.title || i.sku} ×${i.qty || 1}`).join('、');
+              const relTag = o.orderRelationType === 'reship' ? '<span class="crm2-pill is-reship">售后补发</span>' : '';
+              const topEvs = evs.slice(0, 3);
+              const restEvs = evs.slice(3);
+              return `<div class="crm2-transit-item${isAlert ? ' is-alert' : ''}" data-crm2-transit-status="${esc(st)}">
+                <div class="crm2-transit-top">
+                  <div class="crm2-transit-ord">
+                    <strong>${esc(o.orderNumber)}</strong>
+                    ${relTag}
+                    <span class="crm2-muted">${esc(o.storeDomain || '')}${o.placedAt ? ` · 下单 ${esc(fmtMonthDay(o.placedAt))}` : ''} · $${esc(o.amount)}</span>
+                  </div>
+                  <div class="crm2-transit-pills">
+                    <span class="crm2-pill is-${esc(st)}">${esc(FULFILL_ZH[st] || st)}</span>
+                    ${subTxt ? `<span class="crm2-substatus-pill">${esc(subTxt)}</span>` : ''}
+                    ${etaTxt ? `<span class="crm2-eta-pill">预计 ${esc(etaTxt)}</span>` : ''}
+                  </div>
+                </div>
+                ${renderStepBarHtml(st, { placedAt: o.placedAt, shippedAt: o.shippedAt, deliveredAt: o.deliveredAt, lastEventAt: sh?.lastEventAt || evs[0]?.time })}
+                ${sh ? `
+                  <div class="crm2-transit-bar">
+                    <div class="crm2-transit-tn">
+                      <span>${esc(sh.carrier || '承运商')}</span>
+                      <code>${esc(trackNo)}</code>
+                    </div>
+                    <div class="crm2-btn-row">
+                      <button type="button" class="crm2-btn crm2-btn-sm" data-crm2-copy="${esc(trackNo)}">复制单号</button>
+                      <button type="button" class="crm2-btn crm2-btn-sm" data-crm2-fill="${esc(statusMsg)}">发送物流</button>
+                      ${!isManualOrd && trackNo ? `<button type="button" class="crm2-btn crm2-btn-sm" data-crm2-refresh-track="${esc(o.omsOrderId)}">刷新物流</button>` : ''}
+                      ${trackUrl ? `<a class="crm2-btn crm2-btn-sm" href="${esc(trackUrl)}" target="_blank" rel="noopener noreferrer">17TRACK</a>` : ''}
+                    </div>
+                  </div>
+                  ${topEvs.length
+                    ? `${renderCheckpointListHtml(topEvs, isAlert)}${restEvs.length ? `<details class="crm2-tl-details"><summary>展开其余 ${restEvs.length} 条历史节点</summary>${renderCheckpointListHtml(restEvs, false)}</details>` : ''}`
+                    : `<div class="crm2-transit-fallback">${sh.lastEventText ? `<strong>${esc(sh.lastEventText)}</strong>` : '<span class="crm2-muted">暂无最新轨迹文本</span>'}${sh.lastEventAt ? ` <span class="crm2-muted">${esc(fmtShortTime(sh.lastEventAt))}</span>` : ''}<div class="crm2-transit-hint">完整中转节点待同步 · 可点「刷新物流」或前往 17TRACK 查看</div></div>`}
+                ` : `<div class="crm2-transit-fallback"><span class="crm2-muted">已付款待仓库出单号${itemsBrief ? ` · 商品：${esc(itemsBrief)}` : ''}</span></div>`}
+              </div>`;
+            }).join('')}
+          </div>
+        </div>`
+      : '';
+
     const ordersHtml = formalOrders.length === 0
       ? '<div class="crm2-muted">暂无正式订单</div>'
       : formalOrders.map((o) => {
@@ -1546,38 +1837,57 @@
               </details>`
             : '';
           const shipments = o.shipments || [];
+          const firstEvAt = shipments[0]?.lastEventAt || shipments[0]?.events?.[0]?.time || null;
+          const isCancelledOrRefunded = o.orderStatus === 'cancelled' || o.orderStatus === 'refunded';
+          const orderDates = [];
+          if (isManualOrd) {
+            orderDates.push(`付款日：${String(o.paidAt || o.placedAt || '').slice(0, 10) || '—'}`);
+          } else {
+            orderDates.push(`下单：${fmtShortTime(o.placedAt)}`);
+            if (o.paidAt && fmtMonthDay(o.paidAt) !== fmtMonthDay(o.placedAt)) orderDates.push(`付款：${fmtShortTime(o.paidAt)}`);
+            if (o.shippedAt) orderDates.push(`发货：${fmtShortTime(o.shippedAt)}`);
+            if (o.deliveredAt) orderDates.push(`签收：${fmtShortTime(o.deliveredAt)}`);
+          }
           const shipHtml = shipments.length
             ? shipments.map((sh) => {
+                const sst = String(sh.status || o.fulfillmentStatus || 'label_created').toLowerCase();
+                const isActiveParcel = ['exception', 'expired', 'out_for_delivery', 'in_transit'].includes(sst);
+                const isAlertParcel = sst === 'exception' || sst === 'expired';
                 const trackUrl = sh.trackingUrl || `https://t.17track.net/en#nums=${encodeURIComponent(sh.trackingNumber || '')}`;
-                const statusMsg = `${o.orderNumber} (${sh.carrier || 'Carrier'} ${sh.trackingNumber}): ${sh.lastEventText || FULFILL_ZH[sh.status] || sh.status || 'In transit'} ${trackUrl}`;
-                const evs = sh.events || [];
-                return `<div class="crm2-parcel">
+                const statusMsg = `${o.orderNumber} (${sh.carrier || 'Carrier'} ${sh.trackingNumber}): ${sh.lastEventText || FULFILL_ZH[sst] || sst || 'In transit'} ${trackUrl}`;
+                const evs = Array.isArray(sh.events) ? sh.events : [];
+                const subTxt = fmtSubStatus(sh.subStatus);
+                const etaTxt = fmtEtaDate(sh.estimatedDelivery);
+                return `<div class="crm2-parcel${isAlertParcel ? ' is-alert' : ''}">
                   <div class="crm2-parcel-head">
-                    <div>
-                      <strong>${esc(sh.carrier || '承运商')} ${esc(sh.trackingNumber)}</strong>
-                      <span class="crm2-pill is-${esc(sh.status || 'label_created')}">${esc(FULFILL_ZH[sh.status] || sh.status || '已出单号')}</span>
+                    <div class="crm2-parcel-title">
+                      <strong>${esc(sh.carrier || '承运商')} <code>${esc(sh.trackingNumber)}</code></strong>
+                      <span class="crm2-pill is-${esc(sst)}">${esc(FULFILL_ZH[sst] || sst || '已出单号')}</span>
+                      ${subTxt ? `<span class="crm2-substatus-pill">${esc(subTxt)}</span>` : ''}
+                      ${etaTxt && sst !== 'delivered' ? `<span class="crm2-eta-pill">预计 ${esc(etaTxt)}</span>` : ''}
                     </div>
                     <div class="crm2-btn-row">
                       <button type="button" class="crm2-btn crm2-btn-sm" data-crm2-copy="${esc(sh.trackingNumber)}">复制单号</button>
                       <button type="button" class="crm2-btn crm2-btn-sm" data-crm2-fill="${esc(statusMsg)}">发送物流</button>
+                      ${sh.trackingNumber ? `<button type="button" class="crm2-btn crm2-btn-sm" data-crm2-refresh-track="${esc(o.omsOrderId)}">刷新物流</button>` : ''}
                       <a class="crm2-btn crm2-btn-sm" href="${esc(trackUrl)}" target="_blank" rel="noopener noreferrer">17TRACK</a>
                     </div>
                   </div>
-                  ${sh.lastEventText ? `<div class="crm2-parcel-last">${esc(sh.lastEventText)} <span class="crm2-muted">${esc(fmtTime(sh.lastEventAt))}</span></div>` : ''}
-                  ${evs.length ? `<details class="crm2-tl-details">
-                    <summary>展开完整轨迹 (${evs.length} 条)</summary>
-                    <div class="crm2-parcel-tl">
-                      ${evs.map((e) => `<div class="crm2-tl-row"><span class="crm2-muted">${esc(fmtTime(e.time))}</span> ${esc(e.location || '')} — ${esc(e.description || '')}</div>`).join('')}
-                    </div>
-                  </details>` : ''}
+                  ${sh.lastEventText ? `<div class="crm2-parcel-last">${esc(sh.lastEventText)} <span class="crm2-muted">${esc(fmtShortTime(sh.lastEventAt))}</span></div>` : ''}
+                  ${evs.length
+                    ? `<details class="crm2-tl-details"${isActiveParcel ? ' open' : ''}>
+                        <summary>${isActiveParcel ? '物流轨迹' : '展开完整轨迹'} (${evs.length} 条)</summary>
+                        ${renderCheckpointListHtml(evs, isAlertParcel)}
+                      </details>`
+                    : `<div class="crm2-transit-hint">暂无详细中转节点 · 可点「刷新物流」或 17TRACK 查看</div>`}
                 </div>`;
               }).join('')
-            : '<div class="crm2-muted" style="margin-top:4px">暂未回传运单号</div>';
+            : '<div class="crm2-muted" style="margin-top:6px">暂未回传运单号</div>';
 
           const delManualBtn = isManualOrd && isSupervisorOrAdmin()
             ? `<button type="button" class="crm2-btn crm2-btn-danger crm2-btn-sm" data-crm2-del-manual-order="${esc(o.omsOrderId)}" data-ord-num="${esc(o.orderNumber)}" data-crm2-tip="删除补录订单" data-crm2-tip-sub="仅主管 / 管理员可操作，自动同步单不可删">删除</button>`
             : '';
-          return `<div class="crm2-order-card${isManualOrd ? ' is-manual' : ''}">
+          return `<div class="crm2-order-card${isManualOrd ? ' is-manual' : ''}${(o.fulfillmentStatus === 'exception' || o.fulfillmentStatus === 'expired') ? ' is-alert' : ''}">
             <div class="crm2-order-head">
               <div><span class="crm2-store-tag">${esc(isManualOrd ? (o.storeDomain || (o.orderRelationType === 'legacy_backfill' ? '老站历史' : 'WA 聊单')) : `${o.storeId} · ${o.storeDomain}`)}</span> <strong>${esc(o.orderNumber)}</strong> ${relBadge}</div>
               <div class="crm2-order-badges">
@@ -1587,8 +1897,10 @@
                 ${delManualBtn}
               </div>
             </div>
-            <div class="crm2-muted">商品：${esc(itemsText)} · ${isManualOrd ? '付款日' : '下单'}：${esc(isManualOrd ? String(o.paidAt || o.placedAt || '').slice(0, 10) : fmtTime(o.placedAt))}${o.paymentMethod ? ` · ${esc(o.paymentMethod)}` : ''}</div>
-            ${isManualOrd && o.note ? `<div class="crm2-muted">${esc(o.note)}</div>` : ''}
+            <div class="crm2-muted">商品：${esc(itemsText)}${o.paymentMethod ? ` · ${esc(o.paymentMethod)}` : ''}</div>
+            <div class="crm2-order-dates">${orderDates.map((d) => `<span>${esc(d)}</span>`).join('')}</div>
+            ${!isCancelledOrRefunded ? renderStepBarHtml(o.fulfillmentStatus, { placedAt: o.placedAt, shippedAt: o.shippedAt, deliveredAt: o.deliveredAt, lastEventAt: firstEvAt }) : ''}
+            ${isManualOrd && o.note ? `<div class="crm2-muted" style="margin-top:4px">${esc(o.note)}</div>` : ''}
             ${childrenHtml}
             ${isManualOrd ? '' : shipHtml}
           </div>`;
@@ -1646,6 +1958,29 @@
     const lcCh = c.lastContactChannel || c.collisionBanner?.lastContactChannel || 'WhatsApp';
     const lastContactText = lcAt ? `${lcBy} · ${lcCh} · ${fmtTime(lcAt)}` : '暂无登记';
 
+    const localMatch = (state.localBridge && localBridgeMatchesCustomer(state.localBridge, c))
+      ? state.localBridge
+      : (state.user?.role === 'agent' && typeof window.WA_FIND_LOCAL_CUSTOMER === 'function' ? window.WA_FIND_LOCAL_CUSTOMER(c) : null);
+    const localQual = localMatch?.qualification && typeof localMatch.qualification === 'object' ? localMatch.qualification : {};
+    const legacyQualEntries = localMatch
+      ? [
+          ['意向等级', localMatch.intentLevel],
+          ['预计规模 / 预算', localQual.volume],
+          ['核心咨询需求', localQual.demand],
+          ['收件地区与时效', localQual.deliveryRegion],
+          ['沟通时段偏好', localQual.commWindow],
+          ['当前异议 / 卡点', localQual.objection],
+        ].filter(([, v]) => String(v || '').trim())
+      : [];
+    const legacyQualHtml = legacyQualEntries.length > 0
+      ? `<details class="crm2-legacy-archive crm2-legacy-qual" data-crm2-legacy-qual>
+          <summary>历史画像记录（只读归档 · ${legacyQualEntries.length} 项）</summary>
+          <dl class="crm2-legacy-qual-grid">
+            ${legacyQualEntries.map(([k, v]) => `<div><dt>${esc(k)}</dt><dd>${esc(String(v).trim())}</dd></div>`).join('')}
+          </dl>
+        </details>`
+      : '';
+
     box.innerHTML = `
       ${collisionHtml}
       <div class="crm2-hero-card">
@@ -1671,6 +2006,7 @@
           </div>
           <div class="crm2-btn-row">
             ${c.phones.length && state.user?.role === 'agent' ? '<button type="button" class="crm2-btn crm2-btn-green" id="crm2-btn-open-wa">发 WhatsApp</button>' : ''}
+            ${localMatch?.id && state.user?.role === 'agent' ? '<button type="button" class="crm2-btn" id="crm2-btn-schedule-followup">安排跟进</button>' : ''}
             <button type="button" class="crm2-btn" id="crm2-btn-record-contact">登记已联系</button>
             <button type="button" class="crm2-btn" id="crm2-btn-link-open">关联身份</button>
             <button type="button" class="crm2-btn crm2-btn-primary" id="crm2-btn-refresh-fp">刷新足迹</button>
@@ -1695,6 +2031,8 @@
           </div>
         </div>
       </div>
+
+      ${transitHtml}
 
       <div class="crm2-card">
         <div class="crm2-card-head">
@@ -1756,7 +2094,7 @@
       ${todosHtml}
       ${linkedHtml}
 
-      <div class="crm2-card">
+      <div class="crm2-card" id="crm2-orders-card">
         <div class="crm2-card-head">
           <h4>订单与物流追踪</h4>
           <button type="button" class="crm2-btn crm2-btn-sm crm2-btn-primary" id="crm2-btn-toggle-manual-ord">+ 补录订单</button>
@@ -1849,6 +2187,8 @@
         </div>
       </div>
 
+      ${legacyQualHtml}
+
       ${isSupervisorOrAdmin()
         ? `<div class="crm2-card crm2-danger-zone">
             <div>
@@ -1862,6 +2202,14 @@
     `;
 
     box.querySelector('#crm2-btn-open-wa')?.addEventListener('click', () => openWhatsAppForCustomer(c));
+    box.querySelector('#crm2-btn-schedule-followup')?.addEventListener('click', () => {
+      if (localMatch?.id && typeof window.WA_OPEN_FOLLOWUP === 'function') {
+        window.WA_OPEN_FOLLOWUP(localMatch.id);
+      }
+    });
+    box.querySelector('#crm2-btn-jump-orders')?.addEventListener('click', () => {
+      box.querySelector('#crm2-orders-card')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    });
     box.querySelector('[data-crm2-pick-rank]')?.addEventListener('click', (e) => {
       e.stopPropagation();
       openRankPopover(e.currentTarget, c.id, c.tier || '');
@@ -1967,6 +2315,33 @@
     });
     box.querySelectorAll('[data-crm2-copy]').forEach((b) => b.addEventListener('click', () => copyText(b.dataset.crm2Copy)));
     box.querySelectorAll('[data-crm2-fill]').forEach((b) => b.addEventListener('click', () => fillComposer(b.dataset.crm2Fill)));
+    box.querySelectorAll('[data-crm2-refresh-track]').forEach((b) => {
+      b.addEventListener('click', async () => {
+        const oid = b.dataset.crm2RefreshTrack;
+        if (!oid) return;
+        const orig = b.textContent;
+        b.disabled = true;
+        b.textContent = '刷新中…';
+        try {
+          const res = await api(`/api/crm/orders/${encodeURIComponent(oid)}/refresh-tracking`, { method: 'POST', body: {} });
+          if (res?.ok && res.customer) {
+            state.detail = res.customer;
+            renderProfileDetail();
+            const warnTxt = res.warnings?.length ? `（部分提示：${res.warnings.join('；')}）` : '';
+            showMsg(`已刷新物流轨迹（${(res.refreshed || []).length} 个运单）${warnTxt}`);
+            loadCustomers(false);
+          } else {
+            showMsg(res?.message || '暂未获取到新的物流轨迹');
+            b.disabled = false;
+            b.textContent = orig;
+          }
+        } catch (err) {
+          showMsg(`刷新失败：${err.message}`);
+          b.disabled = false;
+          b.textContent = orig;
+        }
+      });
+    });
     box.querySelectorAll('[data-crm2-resolve-todo]').forEach((b) => {
       b.addEventListener('click', async () => {
         try {
@@ -2064,6 +2439,21 @@
         }
       });
     });
+    if (state.pendingFocus) {
+      const pf = state.pendingFocus;
+      state.pendingFocus = '';
+      requestAnimationFrame(() => {
+        if (pf === 'notes') {
+          const ta = box.querySelector('#crm2-edit-notes');
+          if (ta) {
+            ta.scrollIntoView({ behavior: 'smooth', block: 'center' });
+            ta.focus({ preventScroll: true });
+          }
+        } else if (pf === 'orders') {
+          box.querySelector('#crm2-orders-card')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+        }
+      });
+    }
   }
 
   async function runLinkSearch() {
@@ -3480,7 +3870,7 @@
       }
       if (layout === 'action') {
         slot.innerHTML = cid
-          ? `<button type="button" class="crm2-btn crm2-btn-sm crm2-btn-ghost" data-crm2-radar-profile="${esc(cid)}">360° 档案</button>`
+          ? `<button type="button" class="crm2-btn crm2-btn-sm crm2-btn-ghost" data-crm2-radar-profile="${esc(cid)}">客户档案</button>`
           : '<span class="fid-master-quiet">—</span>';
         slot.querySelector('[data-crm2-radar-profile]')?.addEventListener('click', () => {
           if (cid) openProfile(cid);
@@ -3491,7 +3881,7 @@
       slot.innerHTML = `
         <span class="crm2-radar-owner-lbl"><span class="crm2-owner-pill ${pillTone}">${paidHint}${storeHint ? ` · ${esc(storeHint)}` : ''}</span></span>
         <div class="crm2-radar-owner-ctl">
-          ${cid ? `<button type="button" class="crm2-btn crm2-btn-sm crm2-btn-ghost" data-crm2-radar-profile="${esc(cid)}">360° 档案</button>` : ''}
+          ${cid ? `<button type="button" class="crm2-btn crm2-btn-sm crm2-btn-ghost" data-crm2-radar-profile="${esc(cid)}">客户档案</button>` : ''}
         </div>
       `;
       slot.querySelector('[data-crm2-radar-profile]')?.addEventListener('click', () => {
@@ -3945,7 +4335,6 @@
       state.userBindings = cfg.userBindings || [];
       state.omsConfigured = Boolean(cfg.omsConfigured);
       ensureTopbarTodoPill();
-      observeDossierDrawer();
       observeMainViews();
       await Promise.all([loadTodos(), loadNotifications('pending'), loadCustomers(false)]);
       scheduleMainMounts();
@@ -3983,6 +4372,7 @@
 
   window.WA_CRM_V2 = {
     open: openProfile,
+    openForLocalCustomer,
     close: closeProfile,
     refresh: () => refreshAll(true),
     refreshEmbedded: () => refreshAll(false),
@@ -3992,7 +4382,6 @@
     getGradeByIdentity,
     lookupByIdentity,
     syncGradeFromChat,
-    lookupByIdentity,
     deleteCustomerByIdentity,
     fillComposer,
     state,

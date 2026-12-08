@@ -22,6 +22,8 @@ const {
 const FOURTEEN_DAYS_MS = 14 * 86400 * 1000;
 const REVISIT_DEDUP_MS = 5 * 60 * 1000;
 const REFRESH_COOLDOWN_MS = 30 * 1000;
+const TRACK_REFRESH_COOLDOWN_MS = 5 * 60 * 1000;
+const BARE_TRACK_STATUS_RE = /^(?:not[\s_-]?found|info[\s_-]?received|label[\s_-]?created|in[\s_-]?transit|out[\s_-]?for[\s_-]?delivery|available[\s_-]?for[\s_-]?pickup|pick[\s_-]?up|delivered|delivery[\s_-]?failure|exception|expired|undelivered|pending|unfulfilled|alert|待发货|已出单号|运输中|派送中|已妥投|已签收|物流异常|物流超时)$/i;
 const REPURCHASE_TAG = '已签收·待复购关怀';
 const TIER_RANK = Object.freeze({ D: 0, C: 1, B: 2, A: 3, S: 4 });
 const STATUS_RANK = Object.freeze({ '': 0, organic: 1, abandoned: 2, converted: 3 });
@@ -104,6 +106,192 @@ function isRealPaidOrderRow(o) {
   );
 }
 
+function normalizeShipmentKey(sh) {
+  if (!sh || typeof sh !== 'object') return '';
+  return String(sh.trackingNumber ?? sh.tracking_number ?? sh.number ?? '').trim().toUpperCase();
+}
+
+function normalizeShipmentStatus(raw, fallback = 'label_created') {
+  const s = String(raw || '').trim();
+  if (!s) return fallback;
+  const low = s.toLowerCase().replace(/[\s-]+/g, '_');
+  if (['unfulfilled', 'label_created', 'in_transit', 'out_for_delivery', 'delivered', 'exception', 'expired'].includes(low)) {
+    return low;
+  }
+  if (low === 'notfound' || low === 'not_found' || low === 'inforeceived' || low === 'info_received' || low === 'pending') return 'label_created';
+  if (low === 'intransit' || low === 'transit') return 'in_transit';
+  if (low === 'outfordelivery' || low === 'pickup' || low === 'pick_up' || low === 'availableforpickup' || low === 'available_for_pickup') return 'out_for_delivery';
+  if (low === 'undelivered' || low === 'deliveryfailure' || low === 'delivery_failure' || low === 'alert') return 'exception';
+  return low;
+}
+
+function normalizeShipmentEvent(ev) {
+  if (!ev || typeof ev !== 'object') return null;
+  const timeRaw = String(ev.time ?? ev.time_iso ?? ev.timeIso ?? ev.occurredAt ?? ev.date ?? '').trim();
+  const location = String(ev.location ?? ev.city ?? '').trim();
+  const description = String(ev.description ?? ev.text ?? ev.detail ?? ev.message ?? '').trim();
+  const stage = String(ev.stage ?? ev.subStatus ?? ev.sub_status ?? '').trim();
+  if (!description && !timeRaw && !location) return null;
+  const out = {
+    time: timeRaw || null,
+    location,
+    description,
+  };
+  if (stage) out.stage = stage;
+  return out;
+}
+
+function normalizeShipmentEventsList(list) {
+  if (!Array.isArray(list) || list.length === 0) return [];
+  const out = [];
+  const seen = new Set();
+  for (const item of list) {
+    const n = normalizeShipmentEvent(item);
+    if (!n) continue;
+    const key = `${n.time || ''}|${n.location.toLowerCase()}|${n.description.toLowerCase()}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(n);
+  }
+  return out;
+}
+
+function mergeOneShipment(prev, inc) {
+  const prevObj = prev && typeof prev === 'object' ? prev : null;
+  const incObj = inc && typeof inc === 'object' ? inc : {};
+  const trackingNumber = String(incObj.trackingNumber ?? incObj.tracking_number ?? incObj.number ?? prevObj?.trackingNumber ?? '').trim();
+  const carrier = String(incObj.carrier ?? incObj.carrierName ?? incObj.carrier_name ?? '').trim() || String(prevObj?.carrier ?? '').trim();
+  const carrierCode = String(incObj.carrierCode ?? incObj.carrier_code ?? '').trim() || String(prevObj?.carrierCode ?? '').trim();
+  const prevStatus = prevObj?.status ? normalizeShipmentStatus(prevObj.status) : '';
+  const status = normalizeShipmentStatus(incObj.status, prevStatus || 'label_created');
+  const subStatus = String(incObj.subStatus ?? incObj.sub_status ?? '').trim() || String(prevObj?.subStatus ?? prevObj?.sub_status ?? '').trim();
+  const estimatedDelivery = String(incObj.estimatedDelivery ?? incObj.estimated_delivery ?? incObj.eta ?? '').trim()
+    || String(prevObj?.estimatedDelivery ?? prevObj?.estimated_delivery ?? prevObj?.eta ?? '').trim()
+    || null;
+  const trackingUrl = String(incObj.trackingUrl ?? incObj.tracking_url ?? '').trim() || String(prevObj?.trackingUrl ?? prevObj?.tracking_url ?? '').trim();
+
+  const prevEvs = normalizeShipmentEventsList(prevObj?.events);
+  const incEvs = normalizeShipmentEventsList(incObj.events);
+  let events = incEvs.length > 0 ? incEvs : prevEvs;
+  if (incEvs.length === 1 && prevEvs.length > 1) {
+    const combined = normalizeShipmentEventsList([...incEvs, ...prevEvs]);
+    combined.sort((a, b) => (parseIsoMs(b.time) || 0) - (parseIsoMs(a.time) || 0));
+    events = combined;
+  }
+
+  let incText = String(incObj.lastEventText ?? incObj.last_event_text ?? '').trim();
+  const prevText = String(prevObj?.lastEventText ?? prevObj?.last_event_text ?? '').trim();
+  let incAt = incObj.lastEventAt ?? incObj.last_event_at ?? null;
+  const prevAt = prevObj?.lastEventAt ?? prevObj?.last_event_at ?? null;
+
+  if (incEvs.length > 0 && (!incText || BARE_TRACK_STATUS_RE.test(incText)) && incEvs[0].description) {
+    incText = incEvs[0].location ? `${incEvs[0].description} (${incEvs[0].location})` : incEvs[0].description;
+    if (!incAt && incEvs[0].time) incAt = incEvs[0].time;
+  }
+
+  const incAtMs = parseIsoMs(incAt) || 0;
+  const prevAtMs = parseIsoMs(prevAt) || 0;
+  const incIsBare = !incText || BARE_TRACK_STATUS_RE.test(incText);
+  const prevIsRich = Boolean(prevText && !BARE_TRACK_STATUS_RE.test(prevText));
+
+  let lastEventText = incText;
+  let lastEventAt = incAt || prevAt || null;
+  if (!incText && prevText) {
+    lastEventText = prevText;
+    lastEventAt = prevAt || incAt || null;
+  } else if (incIsBare && prevIsRich && (!prevStatus || status === prevStatus) && (incAtMs === 0 || prevAtMs === 0 || incAtMs <= prevAtMs + 60_000)) {
+    lastEventText = prevText;
+    lastEventAt = prevAtMs >= incAtMs ? (prevAt || incAt) : (incAt || prevAt);
+  } else if (prevIsRich && status === prevStatus && prevAtMs > 0 && incAtMs > 0 && incAtMs < prevAtMs) {
+    lastEventText = prevText;
+    lastEventAt = prevAt;
+  }
+
+  const out = {
+    ...(prevObj || {}),
+    ...incObj,
+    trackingNumber,
+    carrier,
+    status,
+    lastEventAt,
+    lastEventText,
+  };
+  if (carrierCode) out.carrierCode = carrierCode;
+  if (subStatus) out.subStatus = subStatus;
+  else delete out.subStatus;
+  if (estimatedDelivery) out.estimatedDelivery = estimatedDelivery;
+  else delete out.estimatedDelivery;
+  if (trackingUrl) out.trackingUrl = trackingUrl;
+  if (events.length > 0) out.events = events;
+  else if (Array.isArray(out.events) && out.events.length === 0) out.events = [];
+  delete out.tracking_number;
+  delete out.carrier_code;
+  delete out.sub_status;
+  delete out.estimated_delivery;
+  delete out.tracking_url;
+  delete out.last_event_text;
+  delete out.last_event_at;
+  return out;
+}
+
+function mergeShipmentsPreservingHistory(existingRaw, incomingRaw, options = {}) {
+  const existingList = Array.isArray(existingRaw) ? existingRaw.filter((s) => s && typeof s === 'object') : [];
+  if (!Array.isArray(incomingRaw)) {
+    return existingList.map((s) => mergeOneShipment(null, s));
+  }
+  const incomingList = incomingRaw.filter((s) => s && typeof s === 'object');
+  if (incomingList.length === 0) {
+    return options.keepExistingWhenEmpty && existingList.length > 0
+      ? existingList.map((s) => mergeOneShipment(null, s))
+      : [];
+  }
+
+  const prevByKey = new Map();
+  for (const prev of existingList) {
+    const k = normalizeShipmentKey(prev);
+    if (k && !prevByKey.has(k)) prevByKey.set(k, prev);
+  }
+
+  const seenKeys = new Set();
+  const merged = [];
+  for (const inc of incomingList) {
+    const k = normalizeShipmentKey(inc);
+    const prev = k ? prevByKey.get(k) : null;
+    if (k) {
+      if (seenKeys.has(k)) {
+        const idx = merged.findIndex((x) => normalizeShipmentKey(x) === k);
+        if (idx >= 0) merged[idx] = mergeOneShipment(merged[idx], inc);
+        continue;
+      }
+      seenKeys.add(k);
+    }
+    merged.push(mergeOneShipment(prev, inc));
+  }
+
+  if (options.keepUnmentioned) {
+    for (const prev of existingList) {
+      const k = normalizeShipmentKey(prev);
+      if (k && !seenKeys.has(k)) {
+        merged.push(mergeOneShipment(null, prev));
+      }
+    }
+  }
+  return merged;
+}
+
+function deriveOrderFulfillmentFromShipments(shipments, fallback = 'unfulfilled') {
+  const list = Array.isArray(shipments) ? shipments.filter(Boolean) : [];
+  if (list.length === 0) return fallback || 'unfulfilled';
+  const statuses = list.map((s) => normalizeShipmentStatus(s.status, 'label_created'));
+  if (statuses.includes('exception')) return 'exception';
+  if (statuses.includes('expired')) return 'expired';
+  if (statuses.includes('out_for_delivery')) return 'out_for_delivery';
+  if (statuses.includes('in_transit')) return 'in_transit';
+  if (statuses.includes('label_created')) return 'label_created';
+  if (statuses.every((s) => s === 'delivered')) return 'delivered';
+  return fallback || statuses[0] || 'unfulfilled';
+}
+
 function createCrmHubService(db, opts = {}) {
   const dataDir = String(opts.dataDir || '').trim();
   const abandonedCooldownMs = opts.abandonedCooldownMs ?? 25 * 60 * 1000;
@@ -130,6 +318,8 @@ function createCrmHubService(db, opts = {}) {
   const isSupRole = (u) => Boolean(u && (u.role === 'admin' || u.role === 'supervisor'));
   const agentKeyOf = (u) => canonicalizeAgent(u?.site || u?.username || '');
   const refreshTimestamps = new Map(); // customerId -> lastMs
+  const trackingRefreshTimestamps = new Map(); // normalized trackingNumber -> lastMs
+  const trackingCooldownMs = opts.trackingRefreshCooldownMs ?? TRACK_REFRESH_COOLDOWN_MS;
 
   function normalizeTier(raw, fallback = 'D') {
     const s = String(raw ?? '').trim().toUpperCase();
@@ -1628,6 +1818,11 @@ function createCrmHubService(db, opts = {}) {
       }
 
       const prevFulfillment = existing ? existing.fulfillment_status : null;
+      const nextFulfillment = order.fulfillmentStatus || existing?.fulfillment_status || 'unfulfilled';
+      const existingShipments = existing ? safeJsonParse(existing.shipments_json, []) : [];
+      const mergedShipments = mergeShipmentsPreservingHistory(existingShipments, order.shipments, {
+        keepExistingWhenEmpty: order.orderStatus !== 'cancelled',
+      });
       const recordKind = order.recordKind || (order.orderStatus === 'abandoned' ? 'abandoned' : 'order');
       const ordNum = String(order.orderNumber || order.externalOrderId || order.checkoutId || order.id);
       const ordNumKey = normalizeOrderNumberKey(ordNum);
@@ -1707,7 +1902,7 @@ function createCrmHubService(db, opts = {}) {
         order.parentOrderId || null,
         order.convertedOrderId || null,
         order.orderStatus || 'pending_payment',
-        order.fulfillmentStatus || 'unfulfilled',
+        nextFulfillment,
         String(order.amount || '0.00'),
         String(order.refundedAmount || '0.00'),
         String(order.currency || 'USD'),
@@ -1718,7 +1913,7 @@ function createCrmHubService(db, opts = {}) {
         order.shippedAt || null,
         order.deliveredAt || null,
         JSON.stringify(Array.isArray(order.items) ? order.items : []),
-        JSON.stringify(Array.isArray(order.shipments) ? order.shipments : []),
+        JSON.stringify(mergedShipments),
         JSON.stringify(Array.isArray(order.relatedChildOrders) ? order.relatedChildOrders : []),
         order.shippingAddress ? JSON.stringify(order.shippingAddress) : null,
         String(order.note || ''),
@@ -1848,87 +2043,27 @@ function createCrmHubService(db, opts = {}) {
             todosChanged.push({ id: t.id, action: 'auto_resolved_by_payment' });
           }
         }
+      }
 
-        // Rule 2: 17TRACK exception / expired -> ZERO-DELAY urgent pinned alert todo
-        if (
-          (order.fulfillmentStatus === 'exception' || order.fulfillmentStatus === 'expired') &&
-          prevFulfillment !== order.fulfillmentStatus
-        ) {
-          const isEx = order.fulfillmentStatus === 'exception';
-          const kind = isEx ? 'logistics_exception' : 'logistics_expired';
-          const badge = isEx ? '物流异常' : '物流超时';
-          const badParcel = (order.shipments || []).find((s) => s.status === order.fulfillmentStatus) || (order.shipments || [])[0] || {};
-          const existingAlert = db.prepare(`
-            SELECT id FROM crm_todos
-            WHERE kind = ? AND ref_order_id = ? AND status = 'active'
-            LIMIT 1
-          `).get(kind, order.id);
-
-          if (!existingAlert) {
-            const todoId = `todo_${crypto.randomUUID().replace(/-/g, '')}`;
-            db.prepare(`
-              INSERT INTO crm_todos(
-                id, customer_id, store_id, assigned_site, kind, status, priority, badge,
-                ref_order_id, ref_tracking_number, due_at, activated_at, title, detail_json, created_at, updated_at
-              ) VALUES (?, ?, ?, ?, ?, 'active', 'urgent', ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            `).run(
-              todoId,
-              cid,
-              store.storeId,
-              assignedSite,
-              kind,
-              badge,
-              order.id,
-              badParcel.trackingNumber || null,
-              nowIso,
-              nowIso,
-              `${badge} · ${ordNum} (${badParcel.trackingNumber || '无单号'})`,
-              JSON.stringify({
-                orderNumber: ordNum,
-                trackingNumber: badParcel.trackingNumber || null,
-                lastEventText: badParcel.lastEventText || '',
-                storeDomain: store.storeDomain,
-              }),
-              nowIso,
-              nowIso
-            );
-            todosChanged.push({ id: todoId, action: kind });
-            addTimeline({
-              customerId: cid,
-              storeId: store.storeId,
-              category: 'tracking',
-              title: `${badge}预警 · ${ordNum}`,
-              detail: badParcel.lastEventText || `运单 ${badParcel.trackingNumber || ''} 进入 ${order.fulfillmentStatus}`,
-              actor: '17track',
-              occurredAt: incomingUpdatedAt,
-            });
-          }
-        }
-
-        // Rule 3: Delivered -> Auto repurchase care tag + timeline milestone (and close open logistics alert todos)
-        if (order.fulfillmentStatus === 'delivered' && prevFulfillment !== 'delivered') {
-          const custRow = db.prepare(`SELECT tags_json FROM crm_customers WHERE id = ?`).get(cid);
-          const nextTags = Array.from(new Set([...safeJsonParse(custRow?.tags_json, []), REPURCHASE_TAG]));
-          db.prepare(`UPDATE crm_customers SET tags_json = ?, updated_at = ? WHERE id = ?`).run(
-            JSON.stringify(nextTags),
-            nowIso,
-            cid
-          );
-          db.prepare(`
-            UPDATE crm_todos SET status = 'resolved', resolved_at = ?, resolved_reason = 'Package delivered', updated_at = ?
-            WHERE ref_order_id = ? AND kind IN ('logistics_exception', 'logistics_expired') AND status = 'active'
-          `).run(nowIso, nowIso, order.id);
-          addTimeline({
-            customerId: cid,
-            storeId: store.storeId,
-            category: 'delivered',
-            title: `包裹已妥投签收 · ${ordNum}`,
-            detail: `已自动打标「${REPURCHASE_TAG}」，可开展用药关怀与复购跟进`,
-            actor: '17track',
-            meta: { orderNumber: ordNum, deliveredAt: order.deliveredAt || incomingUpdatedAt },
-            occurredAt: order.deliveredAt || incomingUpdatedAt,
-          });
-        }
+      // Rules 2 & 3 (17TRACK exception/expired & delivered) evaluate the 14-day window
+      // against the latest tracking event / delivery timestamp rather than order.placedAt,
+      // so international parcels ordered >14d ago that fail delivery today still alert!
+      if (!isHistoricalBackfill) {
+        const logChanges = applyLogisticsRules({
+          cid,
+          store,
+          assignedSite,
+          orderId: order.id,
+          ordNum,
+          prevFulfillment,
+          nextFulfillment,
+          deliveredAt: order.deliveredAt || null,
+          shipments: mergedShipments,
+          occurredAt: incomingUpdatedAt,
+          nowIso,
+          nowMs,
+        });
+        for (const ch of logChanges) todosChanged.push(ch);
       }
 
       if (!existing && !isHistoricalBackfill) {
@@ -2028,6 +2163,319 @@ function createCrmHubService(db, opts = {}) {
       }
     }
     return outcome;
+  }
+
+  function applyLogisticsRules({
+    cid,
+    store,
+    assignedSite,
+    orderId,
+    ordNum,
+    prevFulfillment,
+    nextFulfillment,
+    deliveredAt,
+    shipments,
+    occurredAt,
+    nowIso,
+    nowMs,
+  }) {
+    const changes = [];
+    const list = Array.isArray(shipments) ? shipments : [];
+
+    // Rule 2: 17TRACK exception / expired -> ZERO-DELAY urgent pinned alert todo
+    if ((nextFulfillment === 'exception' || nextFulfillment === 'expired') && prevFulfillment !== nextFulfillment) {
+      const badParcel = list.find((s) => s.status === nextFulfillment) || list[0] || {};
+      const evIso = badParcel.lastEventAt || badParcel.events?.[0]?.time || occurredAt;
+      const evMs = parseIsoMs(evIso) || parseIsoMs(occurredAt) || nowMs;
+      if (nowMs - evMs <= FOURTEEN_DAYS_MS) {
+        const isEx = nextFulfillment === 'exception';
+        const kind = isEx ? 'logistics_exception' : 'logistics_expired';
+        const badge = isEx ? '物流异常' : '物流超时';
+        const existingAlert = db.prepare(`
+          SELECT id FROM crm_todos
+          WHERE kind = ? AND ref_order_id = ? AND status = 'active'
+          LIMIT 1
+        `).get(kind, orderId);
+        if (!existingAlert) {
+          const todoId = `todo_${crypto.randomUUID().replace(/-/g, '')}`;
+          db.prepare(`
+            INSERT INTO crm_todos(
+              id, customer_id, store_id, assigned_site, kind, status, priority, badge,
+              ref_order_id, ref_tracking_number, due_at, activated_at, title, detail_json, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, 'active', 'urgent', ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          `).run(
+            todoId,
+            cid,
+            store.storeId,
+            assignedSite,
+            kind,
+            badge,
+            orderId,
+            badParcel.trackingNumber || null,
+            nowIso,
+            nowIso,
+            `${badge} · ${ordNum} (${badParcel.trackingNumber || '无单号'})`,
+            JSON.stringify({
+              orderNumber: ordNum,
+              trackingNumber: badParcel.trackingNumber || null,
+              subStatus: badParcel.subStatus || '',
+              lastEventText: badParcel.lastEventText || '',
+              storeDomain: store.storeDomain,
+            }),
+            nowIso,
+            nowIso
+          );
+          changes.push({ id: todoId, action: kind });
+          addTimeline({
+            customerId: cid,
+            storeId: store.storeId,
+            category: 'tracking',
+            title: `${badge}预警 · ${ordNum}`,
+            detail: badParcel.lastEventText || `运单 ${badParcel.trackingNumber || ''} 进入 ${nextFulfillment}`,
+            actor: '17track',
+            occurredAt: evIso || occurredAt,
+          });
+        }
+      }
+    }
+
+    // Rule 3: Delivered -> Auto repurchase care tag + timeline milestone (and close open logistics alert todos)
+    if (nextFulfillment === 'delivered' && prevFulfillment !== 'delivered') {
+      const delivParcel = list.find((s) => s.status === 'delivered') || list[0] || {};
+      const evIso = deliveredAt || delivParcel.lastEventAt || delivParcel.events?.[0]?.time || occurredAt;
+      const evMs = parseIsoMs(evIso) || parseIsoMs(occurredAt) || nowMs;
+      if (nowMs - evMs <= FOURTEEN_DAYS_MS) {
+        const custRow = db.prepare(`SELECT tags_json FROM crm_customers WHERE id = ?`).get(cid);
+        const nextTags = Array.from(new Set([...safeJsonParse(custRow?.tags_json, []), REPURCHASE_TAG]));
+        db.prepare(`UPDATE crm_customers SET tags_json = ?, updated_at = ? WHERE id = ?`).run(
+          JSON.stringify(nextTags),
+          nowIso,
+          cid
+        );
+        const closed = db.prepare(`
+          UPDATE crm_todos SET status = 'resolved', resolved_at = ?, resolved_reason = 'Package delivered', updated_at = ?
+          WHERE ref_order_id = ? AND kind IN ('logistics_exception', 'logistics_expired') AND status = 'active'
+        `).run(nowIso, nowIso, orderId);
+        if (closed.changes > 0) changes.push({ id: orderId, action: 'resolved_by_delivery' });
+        addTimeline({
+          customerId: cid,
+          storeId: store.storeId,
+          category: 'delivered',
+          title: `包裹已妥投签收 · ${ordNum}`,
+          detail: `已自动打标「${REPURCHASE_TAG}」，可开展用药关怀与复购跟进`,
+          actor: '17track',
+          meta: { orderNumber: ordNum, deliveredAt: evIso || occurredAt },
+          occurredAt: evIso || occurredAt,
+        });
+      }
+    }
+
+    return changes;
+  }
+
+  /**
+   * Live per-order tracking refresh via HQ GET /wp-json/scrm-bridge/v1/tracking?number=<tn>
+   * Enforces per-tracking-number 5-minute cooldown and gracefully handles HQ 404 before T-10 rollout.
+   */
+  async function refreshOrderTracking(omsOrderId, user) {
+    const id = String(omsOrderId || '').trim();
+    if (!id) throw Object.assign(new Error('缺少订单 ID'), { status: 400 });
+    const ord = db.prepare(`SELECT * FROM scrm_orders_mirror WHERE oms_order_id = ?`).get(id);
+    if (!ord) throw Object.assign(new Error('未找到该订单'), { status: 404 });
+    if (!canUserAccessCustomer(user, ord.customer_id)) {
+      throw Object.assign(new Error('Forbidden'), { status: 403 });
+    }
+    if (id.startsWith('manual_')) {
+      return { ok: false, message: '手工补录订单暂不支持自动拉取物流轨迹' };
+    }
+    const existingShipments = safeJsonParse(ord.shipments_json, []);
+    const trackingNumbers = [];
+    const seenTn = new Set();
+    for (const sh of existingShipments) {
+      const tn = String(sh?.trackingNumber || '').trim();
+      const k = tn.toUpperCase();
+      if (tn && !seenTn.has(k)) {
+        seenTn.add(k);
+        trackingNumbers.push(tn);
+      }
+    }
+    if (trackingNumbers.length === 0) {
+      return { ok: false, message: '该订单暂未回传运单号' };
+    }
+    if (!omsBaseUrl) {
+      return { ok: false, unsupported: true, message: '尚未配置 HQ 同步地址，请点击 17TRACK 查看完整轨迹' };
+    }
+
+    const nowMs = Date.now();
+    const eligible = [];
+    let minWaitSec = Infinity;
+    for (const tn of trackingNumbers) {
+      const k = tn.toUpperCase();
+      const lastMs = trackingRefreshTimestamps.get(k) || 0;
+      const elapsed = nowMs - lastMs;
+      if (trackingCooldownMs > 0 && lastMs > 0 && elapsed < trackingCooldownMs) {
+        minWaitSec = Math.min(minWaitSec, Math.max(1, Math.ceil((trackingCooldownMs - elapsed) / 1000)));
+      } else {
+        eligible.push(tn);
+      }
+    }
+    if (eligible.length === 0) {
+      const retryAfterSec = Number.isFinite(minWaitSec) ? minWaitSec : 60;
+      const mins = Math.floor(retryAfterSec / 60);
+      const secs = retryAfterSec % 60;
+      const waitTxt = mins > 0 ? `${mins} 分 ${secs ? `${secs} 秒` : ''}`.trim() : `${retryAfterSec} 秒`;
+      return {
+        ok: false,
+        skippedCooldown: true,
+        retryAfterSec,
+        message: `该运单 5 分钟内已刷新过，请 ${waitTxt} 后再试`,
+      };
+    }
+
+    const fetched = [];
+    const refreshed = [];
+    const warnings = [];
+    let routeMissing = false;
+
+    for (const tn of eligible) {
+      const pathAndQuery = `/wp-json/scrm-bridge/v1/tracking?number=${encodeURIComponent(tn)}`;
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 8_000);
+      try {
+        const res = await fetch(`${omsBaseUrl}${pathAndQuery}`, {
+          method: 'GET',
+          headers: { Accept: 'application/json', ...signGetHeaders(omsSecret, pathAndQuery) },
+          signal: controller.signal,
+        });
+        clearTimeout(timer);
+        if (res.status === 404) {
+          const errBody = await res.json().catch(() => null);
+          const code = String(errBody?.code || errBody?.error || '').toLowerCase();
+          if (code === 'tracking_not_found' || code === 'not_found') {
+            warnings.push(`${tn} 暂未查到轨迹缓存`);
+            continue;
+          }
+          if (code === 'tracking_not_registered') {
+            warnings.push(`${tn} 暂未在 17TRACK 注册（未扣额度）`);
+            continue;
+          }
+          routeMissing = true;
+          break;
+        }
+        if (!res.ok) {
+          warnings.push(`${tn} HQ HTTP ${res.status}`);
+          continue;
+        }
+        const data = await res.json();
+        const items = Array.isArray(data?.shipments)
+          ? data.shipments
+          : [data?.shipment || data?.data?.shipment || data?.data || data];
+        let matched = false;
+        for (const rawSh of items) {
+          if (!rawSh || typeof rawSh !== 'object') continue;
+          const shTn = String(rawSh.trackingNumber ?? rawSh.tracking_number ?? rawSh.number ?? tn).trim();
+          if (!shTn) continue;
+          fetched.push({ ...rawSh, trackingNumber: shTn });
+          matched = true;
+        }
+        if (matched) {
+          trackingRefreshTimestamps.set(tn.toUpperCase(), Date.now());
+          refreshed.push(tn);
+        } else {
+          warnings.push(`${tn} 返回为空`);
+        }
+      } catch (err) {
+        clearTimeout(timer);
+        warnings.push(`${tn} ${err?.name === 'AbortError' ? '请求超时' : (err?.message || '网络异常')}`);
+      }
+    }
+
+    if (routeMissing) {
+      return {
+        ok: false,
+        unsupported: true,
+        message: 'HQ 暂未启用单号即时刷新接口（待独立站 T-10 上线），请先点击 17TRACK 查看完整轨迹',
+      };
+    }
+
+    if (fetched.length === 0) {
+      return {
+        ok: false,
+        warnings,
+        message: warnings.length ? `未获取到新轨迹：${warnings.join('；')}` : '暂未获取到新的物流轨迹',
+      };
+    }
+
+    const nowIso = new Date().toISOString();
+    const mergedShipments = mergeShipmentsPreservingHistory(existingShipments, fetched, {
+      keepUnmentioned: true,
+      keepExistingWhenEmpty: true,
+    });
+    const nextFulfillment = deriveOrderFulfillmentFromShipments(mergedShipments, ord.fulfillment_status);
+    const delivParcel = mergedShipments.find((s) => s.status === 'delivered');
+    const nextDeliveredAt = ord.delivered_at || (nextFulfillment === 'delivered' ? (delivParcel?.lastEventAt || nowIso) : null);
+    const nextShippedAt = ord.shipped_at || (nextFulfillment !== 'unfulfilled' ? nowIso : null);
+
+    let maxEvIso = ord.updated_at;
+    for (const sh of mergedShipments) {
+      const cand = sh.lastEventAt || sh.events?.[0]?.time;
+      if (cand && parseIsoMs(cand) > (parseIsoMs(maxEvIso) || 0)) {
+        maxEvIso = toIsoUtc(cand, maxEvIso);
+      }
+    }
+
+    const store = resolveStore(ord.store_id, ord.store_domain);
+    const assignedSite = store.assignedSite || store.mediaBuyer || '';
+    const todosChanged = withTransaction(db, () => {
+      db.prepare(`
+        UPDATE scrm_orders_mirror
+        SET shipments_json = ?,
+            fulfillment_status = ?,
+            shipped_at = COALESCE(shipped_at, ?),
+            delivered_at = COALESCE(delivered_at, ?),
+            updated_at = ?,
+            synced_at = ?
+        WHERE oms_order_id = ?
+      `).run(
+        JSON.stringify(mergedShipments),
+        nextFulfillment,
+        nextShippedAt,
+        nextDeliveredAt,
+        maxEvIso,
+        nowIso,
+        id
+      );
+      return applyLogisticsRules({
+        cid: ord.customer_id,
+        store,
+        assignedSite,
+        orderId: id,
+        ordNum: ord.order_number || id,
+        prevFulfillment: ord.fulfillment_status,
+        nextFulfillment,
+        deliveredAt: nextDeliveredAt,
+        shipments: mergedShipments,
+        occurredAt: maxEvIso,
+        nowIso,
+        nowMs: Date.now(),
+      });
+    });
+
+    const { rootId } = resolveCluster(ord.customer_id);
+    onBroadcast(rootId, { type: 'order:updated', customerId: rootId, omsOrderId: id });
+    if (todosChanged.length > 0) {
+      onBroadcast(rootId, { type: 'todo:changed', customerId: rootId, changes: todosChanged });
+    }
+
+    const skippedCooldownCount = trackingNumbers.length - eligible.length;
+    return {
+      ok: true,
+      refreshed,
+      skippedCooldownCount,
+      warnings,
+      fulfillmentStatus: nextFulfillment,
+      customer: getCustomer360(rootId, user),
+    };
   }
 
   /**
@@ -4053,6 +4501,7 @@ function createCrmHubService(db, opts = {}) {
     processDueCooldownTodos,
     catchUpFromOms,
     refreshCustomerFingerprints,
+    refreshOrderTracking,
     getCustomer360,
     listCustomers,
     lookupCustomerForAgent,
@@ -4077,5 +4526,6 @@ function createCrmHubService(db, opts = {}) {
 
 module.exports = {
   createCrmHubService,
+  mergeShipmentsPreservingHistory,
   REPURCHASE_TAG,
 };

@@ -2005,7 +2005,7 @@
     const open = state.open;
     const starred = allMsgs.filter(m => m && m.starred && !m.revoked).sort((a, b) => (b.at || 0) - (a.at || 0));
     const tabs = `<div class="ms-dossier-tabs">
-      <button type="button" class="ms-dtab${open.dossierTab !== 'starred' ? ' active' : ''}" data-master="dossierTab" data-id="profile">${icon('ContactRound')}360° 档案</button>
+      <button type="button" class="ms-dtab${open.dossierTab !== 'starred' ? ' active' : ''}" data-master="dossierTab" data-id="profile">${icon('ContactRound')}客户档案</button>
       <button type="button" class="ms-dtab${open.dossierTab === 'starred' ? ' active' : ''}" data-master="dossierTab" data-id="starred">${icon('Star')}星标${starred.length ? ` <b>${starred.length}</b>` : ''}</button>
     </div>`;
     if (open.dossierTab === 'starred') {
@@ -2015,7 +2015,7 @@
             <div class="ms-starred-body">${esc(snippet(c, m))}</div>
           </button>`).join('')
         : '<p class="fid-master-note">该会话暂无星标消息</p>';
-      return `<aside class="ms-dossier" aria-label="客户 360° 档案与星标">${tabs}<div class="ms-dossier-body">${items}</div></aside>`;
+      return `<aside class="ms-dossier" aria-label="客户档案与星标">${tabs}<div class="ms-dossier-body">${items}</div></aside>`;
     }
     const number = data.accounts.find(a => a.id === c.account);
     const tagObjs = (Array.isArray(c.tags) ? c.tags : []).map(id => resolveTag(id, data)).filter(Boolean);
@@ -2026,7 +2026,7 @@
     const orders = rows(c.orders);
     const w = masterWaitInfo(c, data);
     const mig = c.migratedFrom;
-    return `<aside class="ms-dossier" aria-label="客户 360° 档案">
+    return `<aside class="ms-dossier" aria-label="客户档案">
       ${tabs}
       <div class="ms-dossier-body">
         <section class="ms-dsec">
@@ -2106,7 +2106,7 @@
         <div class="ms-chat-head-ops">
           <input type="search" id="master-msg-search" class="fid-input ms-msg-search" value="${esc(open.msgQuery || '')}" placeholder="${clean ? 'Search messages…' : '搜索本会话消息…'}">
           <button type="button" class="fid-btn slim wa-master-trans-btn${clean ? ' is-off' : ''}" data-master="toggleHideTrans" aria-pressed="${clean ? 'true' : 'false'}" title="${clean ? '译文已隐藏 · 点击恢复显示' : '一键关闭翻译显示（方便截图）'}">${icon('Languages')}${clean ? '' : '<span>隐藏译文</span>'}</button>
-          ${!clean && !isGroup ? `<button type="button" class="fid-btn slim${open.dossierOpen ? ' tint' : ''}" data-master="toggleDossier" title="展开/收起右侧 360° 客户档案">${icon('ContactRound')}<span>360° 档案</span></button>` : ''}
+          ${!clean && !isGroup ? `<button type="button" class="fid-btn slim${open.dossierOpen ? ' tint' : ''}" data-master="toggleDossier" title="展开/收起右侧客户档案">${icon('ContactRound')}<span>客户档案</span></button>` : ''}
         </div>
       </div>
       ${pinnedHtml}

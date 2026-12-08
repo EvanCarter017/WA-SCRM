@@ -1591,3 +1591,221 @@ test('OMS order sync never auto-inserts into agent site DB inbox & resolve-jump 
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('T-12 logistics hardening: shipment events[] merge guard, >14d international parcel alert window & refresh-tracking API', async () => {
+  const dir = makeTempDir('wa-t12-track-');
+  let hqMode = 'ok';
+  const hqCalls = [];
+  const hqServer = http.createServer((req, res) => {
+    hqCalls.push(req.url);
+    const u = new URL(req.url, 'http://127.0.0.1');
+    if (u.pathname === '/wp-json/scrm-bridge/v1/tracking') {
+      if (hqMode === 'missing') {
+        res.writeHead(404, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ code: 'rest_no_route', message: 'No route was found' }));
+        return;
+      }
+      const num = u.searchParams.get('number');
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({
+        ok: true,
+        shipment: {
+          trackingNumber: num,
+          carrier: 'FedEx',
+          status: 'out_for_delivery',
+          subStatus: 'OutForDelivery',
+          estimatedDelivery: '2026-12-09',
+          lastEventAt: new Date().toISOString(),
+          lastEventText: 'On FedEx vehicle for delivery (MIAMI, FL)',
+          events: [
+            { time: new Date().toISOString(), location: 'MIAMI, FL', description: 'On FedEx vehicle for delivery' },
+            { time: new Date(Date.now() - 4 * 3600 * 1000).toISOString(), location: 'MEMPHIS, TN', description: 'Departed FedEx hub' },
+          ],
+        },
+      }));
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+  await new Promise((r) => hqServer.listen(0, '127.0.0.1', r));
+  hqServer.unref();
+  const hqUrl = `http://127.0.0.1:${hqServer.address().port}`;
+  let app = null;
+  try {
+    app = await startTestScrmServer(dir, { omsBaseUrl: hqUrl, omsSecret: 't12-hq-sec' });
+    const mangoCookie = await app.login('mango');
+    const lijunCookie = await app.login('lijun');
+
+    // 1) Shipment merge guard: later bare hq.order.upserted without events[] must preserve rich history
+    const t0 = new Date(Date.now() - 120_000).toISOString();
+    const t1 = new Date(Date.now() - 60_000).toISOString();
+    const rFull = app.crmHub.service.ingestOmsEvent({
+      eventId: 'ev_t12_rich',
+      eventType: 'hq.order.upserted',
+      envelope: {
+        storeId: 's0010',
+        storeDomain: 'dalhoben.com',
+        order: {
+          id: 's0010:wc_t12_1',
+          recordKind: 'order',
+          orderNumber: '#T12-1001',
+          orderStatus: 'paid',
+          fulfillmentStatus: 'in_transit',
+          amount: '240.00',
+          placedAt: t0,
+          updatedAt: t0,
+          customerIdentity: { phone: '+13055551201', name: 'Transit Buyer' },
+          shipments: [{
+            trackingNumber: '385012345678',
+            carrier: 'FedEx',
+            status: 'in_transit',
+            subStatus: 'InTransit_CustomsReleased',
+            estimatedDelivery: '2026-12-10',
+            trackingUrl: 'https://t.17track.net/en#nums=385012345678',
+            lastEventAt: t0,
+            lastEventText: 'International shipment release - Import (MEMPHIS, TN)',
+            events: [
+              { time: t0, location: 'MEMPHIS, TN', description: 'International shipment release - Import' },
+              { time: new Date(Date.now() - 86400 * 1000).toISOString(), location: 'ANCHORAGE, AK', description: 'Arrived at FedEx hub' },
+            ],
+          }],
+        },
+      },
+    });
+    assert.ok(rFull.customerId);
+
+    // Subsequent order update sends bare status text + empty events[]
+    app.crmHub.service.ingestOmsEvent({
+      eventId: 'ev_t12_bare',
+      eventType: 'hq.order.upserted',
+      envelope: {
+        storeId: 's0010',
+        storeDomain: 'dalhoben.com',
+        order: {
+          id: 's0010:wc_t12_1',
+          recordKind: 'order',
+          orderNumber: '#T12-1001',
+          orderStatus: 'paid',
+          fulfillmentStatus: 'in_transit',
+          amount: '240.00',
+          placedAt: t0,
+          updatedAt: t1,
+          customerIdentity: { phone: '+13055551201', name: 'Transit Buyer' },
+          shipments: [{
+            trackingNumber: '385012345678',
+            carrier: 'FedEx',
+            status: 'in_transit',
+            lastEventAt: t0,
+            lastEventText: 'InTransit',
+            events: [],
+          }],
+        },
+      },
+    });
+    const detail1 = (await (await fetch(`${app.baseUrl}/api/crm/customers/${rFull.customerId}`, { headers: { Cookie: mangoCookie } })).json()).customer;
+    const sh1 = detail1.orders[0].shipments[0];
+    assert.equal(sh1.events.length, 2, 'empty incoming events[] must preserve existing checkpoints');
+    assert.equal(sh1.subStatus, 'InTransit_CustomsReleased', 'subStatus preserved');
+    assert.equal(sh1.estimatedDelivery, '2026-12-10', 'estimatedDelivery preserved');
+    assert.equal(sh1.lastEventText, 'International shipment release - Import (MEMPHIS, TN)', 'bare status token must not overwrite rich lastEventText');
+
+    // 2) >14d international parcel placed 25 days ago transitioning to exception TODAY MUST alert (while backfill stays silent)
+    const oldPlaced = new Date(Date.now() - 25 * 86400 * 1000).toISOString();
+    const recentFail = new Date(Date.now() - 30 * 60 * 1000).toISOString();
+    const oldRes = app.crmHub.service.ingestOmsEvent({
+      eventId: 'ev_t12_old_ex',
+      eventType: 'hq.order.upserted',
+      envelope: {
+        isHistoricalBackfill: false,
+        storeId: 's0010',
+        storeDomain: 'dalhoben.com',
+        order: {
+          id: 's0010:hang-141192901',
+          recordKind: 'order',
+          orderNumber: 'hang-141192901',
+          orderStatus: 'paid',
+          fulfillmentStatus: 'exception',
+          amount: '153.65',
+          placedAt: oldPlaced,
+          updatedAt: recentFail,
+          customerIdentity: { phone: '+19205551202', name: 'Intl Exception Buyer' },
+          shipments: [{
+            trackingNumber: '385099887766',
+            carrier: 'FedEx',
+            status: 'exception',
+            subStatus: 'DeliveryFailure',
+            lastEventAt: recentFail,
+            lastEventText: 'Delivery exception - customer unavailable',
+          }],
+        },
+      },
+    });
+    assert.equal(oldRes.todosChanged.length, 1, 'recent exception on 25d-old international order must trigger urgent todo');
+    assert.equal(oldRes.todosChanged[0].action, 'logistics_exception');
+
+    // Historical backfill remains silent even with recent timestamp
+    const histRes = app.crmHub.service.ingestOmsEvent({
+      eventId: 'ev_t12_old_hist',
+      eventType: 'hq.order.upserted',
+      envelope: {
+        isHistoricalBackfill: true,
+        storeId: 's0010',
+        storeDomain: 'dalhoben.com',
+        order: {
+          id: 's0010:hang-hist-002',
+          recordKind: 'order',
+          orderNumber: 'hang-hist-002',
+          orderStatus: 'paid',
+          fulfillmentStatus: 'exception',
+          amount: '99.00',
+          placedAt: oldPlaced,
+          updatedAt: recentFail,
+          customerIdentity: { phone: '+19205551203', name: 'Hist Silent Buyer' },
+          shipments: [{ trackingNumber: '385000112233', status: 'exception', lastEventAt: recentFail }],
+        },
+      },
+    });
+    assert.equal(histRes.todosChanged.length, 0, 'isHistoricalBackfill=true must stay silent');
+
+    // 3) POST /api/crm/orders/:omsOrderId/refresh-tracking: RBAC 403, 404 rest_no_route graceful, 200 merge & 5m cooldown
+    const forbid = await fetch(`${app.baseUrl}/api/crm/orders/${encodeURIComponent('s0010:wc_t12_1')}/refresh-tracking`, {
+      method: 'POST',
+      headers: { Cookie: lijunCookie },
+    });
+    assert.equal(forbid.status, 403, 'unrelated agent gets 403');
+
+    hqMode = 'missing';
+    const rMiss = await (await fetch(`${app.baseUrl}/api/crm/orders/${encodeURIComponent('s0010:wc_t12_1')}/refresh-tracking`, {
+      method: 'POST',
+      headers: { Cookie: mangoCookie },
+    })).json();
+    assert.equal(rMiss.ok, false);
+    assert.equal(rMiss.unsupported, true, 'graceful unsupported flag when HQ T-10 route returns 404 rest_no_route');
+
+    hqMode = 'ok';
+    const rOk = await (await fetch(`${app.baseUrl}/api/crm/orders/${encodeURIComponent('s0010:wc_t12_1')}/refresh-tracking`, {
+      method: 'POST',
+      headers: { Cookie: mangoCookie },
+    })).json();
+    assert.equal(rOk.ok, true, 'refresh succeeds immediately after 404 without poisoning cooldown');
+    assert.equal(rOk.fulfillmentStatus, 'out_for_delivery');
+    const updatedOrd = rOk.customer.orders.find((o) => o.omsOrderId === 's0010:wc_t12_1');
+    assert.equal(updatedOrd.shipments[0].estimatedDelivery, '2026-12-09');
+    assert.equal(updatedOrd.shipments[0].events.length, 2);
+    assert.ok(updatedOrd.shipments[0].events[0].description.includes('On FedEx vehicle'));
+
+    const callsBeforeCool = hqCalls.length;
+    const rCool = await (await fetch(`${app.baseUrl}/api/crm/orders/${encodeURIComponent('s0010:wc_t12_1')}/refresh-tracking`, {
+      method: 'POST',
+      headers: { Cookie: mangoCookie },
+    })).json();
+    assert.equal(rCool.ok, false);
+    assert.equal(rCool.skippedCooldown, true, 'second call inside 5m hits cooldown');
+    assert.equal(hqCalls.length, callsBeforeCool, 'cooldown makes zero extra HQ requests');
+  } finally {
+    if (app) await app.close();
+    hqServer.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

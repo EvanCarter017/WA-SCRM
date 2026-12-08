@@ -115,7 +115,7 @@
     const srcCounts = new Map();
     for (const c of customers) if (c.source && c.source !== '未知来源') srcCounts.set(c.source, (srcCounts.get(c.source) || 0) + 1);
     const topSrc = [...srcCounts.entries()].sort((a, b) => b[1] - a[1])[0];
-    const customerSub = topSrc ? `${count(topSrc[1])} 位来自 ${topSrc[0]}` : '可在 360° 档案补充客户来源';
+    const customerSub = topSrc ? `${count(topSrc[1])} 位来自 ${topSrc[0]}` : '可在客户档案补充客户来源';
 
     return `<section class="fid-page dash" aria-labelledby="dashboard-title">
       <div class="dash-content">

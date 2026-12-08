@@ -322,6 +322,13 @@ function createCrmHubApi({ dir, site, options = {} }) {
         return sendJson(res, 200, service.deleteManualOrder(oid, user));
       }
 
+      const refreshTrackMatch = pathname.match(/^\/api\/crm\/orders\/([^/]+)\/refresh-tracking$/);
+      if (method === 'POST' && refreshTrackMatch) {
+        const oid = decodeURIComponent(refreshTrackMatch[1]);
+        const result = await service.refreshOrderTracking(oid, user);
+        return sendJson(res, 200, result);
+      }
+
       // Soft-link identity search / link / unlink (SCRM-002)
       if (method === 'GET' && pathname === '/api/crm/identities/search') {
         const q = urlObj.searchParams.get('q') || '';

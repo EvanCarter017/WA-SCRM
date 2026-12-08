@@ -554,7 +554,7 @@
     return `<aside class="lc-dossier customer-profile in-drawer" aria-label="${esc(c.name)}的客户档案">
       <div class="lc-dossier-head">
         <div class="lc-dossier-topbar">
-          <span class="lc-dossier-eyebrow">${icon('Layers')}SCRM 客户 360° 档案</span>
+          <span class="lc-dossier-eyebrow">${icon('Layers')}SCRM 客户档案</span>
           <div class="lc-dossier-actions">
             <button type="button" class="icon-button star-action ${c.star ? 'active' : ''}" data-action="star" ${fidActionID(c.id)} aria-label="${c.star ? '取消星标' : '星标客户'}">${icon('Star')}</button>
             <button type="button" class="icon-button" data-action="close" aria-label="关闭客户档案">${icon('X')}</button>
@@ -605,14 +605,58 @@
     </aside>`;
   };
 
+  window.WA_OPEN_FOLLOWUP = id => openFollowup(id);
+  window.WA_FIND_LOCAL_CUSTOMER = crmCust => {
+    if (!crmCust || typeof crmCust !== 'object') return null;
+    const pool = myCustomers().filter(x => x && !openwaIsGroup(x));
+    const phones = new Set();
+    const pushDigits = p => {
+      const d = String(p || '').replace(/\D+/g, '');
+      if (d.length >= 7) {
+        phones.add(d);
+        if (d.length >= 10) phones.add(d.slice(-10));
+      }
+    };
+    pushDigits(crmCust.primaryPhone);
+    for (const p of crmCust.phones || []) pushDigits(p);
+    const emails = new Set();
+    if (crmCust.primaryEmail) emails.add(String(crmCust.primaryEmail).trim().toLowerCase());
+    for (const e of crmCust.emails || []) if (e) emails.add(String(e).trim().toLowerCase());
+    const cid = String(crmCust.id || '').trim();
+    for (const x of pool) {
+      if (cid && x._crmId && String(x._crmId) === cid) return x;
+      const xd = String(x.phone || '').replace(/\D+/g, '');
+      if (xd.length >= 7 && (phones.has(xd) || (xd.length >= 10 && phones.has(xd.slice(-10))))) return x;
+      const wcRaw = String(x.waChat || '');
+      if (wcRaw && !wcRaw.endsWith('@lid')) {
+        const wc = wcRaw.split('@')[0].replace(/\D+/g, '');
+        if (wc.length >= 7 && (phones.has(wc) || (wc.length >= 10 && phones.has(wc.slice(-10))))) return x;
+      }
+      const xe = String(x.email || '').trim().toLowerCase();
+      if (xe && emails.has(xe)) return x;
+    }
+    return null;
+  };
+
   let lcSyncingRoute = false;
-  openProfile = function(id, initialTab = '', { fromRoute = false } = {}) {
+  openProfile = function(id, initialTab = '', { fromRoute = false, forceLegacy = false } = {}) {
     const c = customer(id);
     if (!c || openwaIsGroup(c) || !myCustomers().includes(c)) return;
     ui.customer = id;
-    if (initialTab) lcState.dossierTab = initialTab;
-    else if (ui.profileTab === 'notes') { lcState.dossierTab = 'notes'; ui.profileTab = 'details'; }
-    modal('客户 360° 档案', '<div class="profile-dialog">' + profileHTML(c, true) + '</div>', '', { drawer: true });
+    const wantTab = initialTab || (ui.profileTab === 'notes' ? 'notes' : '');
+    if (ui.profileTab === 'notes') ui.profileTab = 'details';
+    if (!forceLegacy && window.WA_CRM_V2?.state?.ready && typeof window.WA_CRM_V2.openForLocalCustomer === 'function') {
+      const openDlg = $('#dialog');
+      if (openDlg?.open) openDlg.close();
+      const focus = wantTab === 'notes' ? 'notes' : (wantTab === 'orders' ? 'orders' : '');
+      const handled = window.WA_CRM_V2.openForLocalCustomer(c, {
+        focus,
+        fallback: () => openProfile(id, wantTab, { fromRoute, forceLegacy: true }),
+      });
+      if (handled) return;
+    }
+    if (wantTab) lcState.dossierTab = wantTab;
+    modal('客户档案', '<div class="profile-dialog">' + profileHTML(c, true) + '</div>', '', { drawer: true });
     const dlg = $('#dialog');
     dlg.classList.add('lc-dossier-drawer');
     dlg.dataset.waDossierRoute = '1';
@@ -791,7 +835,7 @@
             ? fidButton('重开', 'taskDone', 'RotateCcw', 'slim', fidActionID(t.id))
             : fidButton('完成并闭环', 'taskDone', 'CheckCircle2', 'slim blue', fidActionID(t.id))}
           ${fidIcon('打开会话', 'openConversation', 'MessageCircle', c.id)}
-          ${fidIcon('360° 档案', 'profile', 'ContactRound', c.id)}
+          ${fidIcon('客户档案', 'profile', 'ContactRound', c.id)}
           ${fidIcon('删除待办：' + t.title, 'lcTaskDelete', 'Trash2', t.id)}
         </div></td>
       </tr>`;
@@ -882,7 +926,7 @@
         <td>${h.primary ? `<span class="lc-pill ${h.primary.tone}">${icon(h.primary.icon)}${esc(h.primary.label)}</span><span class="fid-cell-detail">${h.nextTask ? esc(dateLabel(h.nextTask.due)) : '无待办'}</span>` : '—'}</td>
         <td>${esc(openwaLastLabel(c) || '—')}${c.unread ? `<span class="fid-cell-detail">${c.unread} 条未读</span>` : ''}</td>
         <td>${esc(fidDate(c.createdAt))}<span class="fid-cell-detail">更新 ${esc(fidDate(c.updatedAt))}</span></td>
-        <td><div class="fid-icon-actions">${fidIcon('打开' + c.name + '会话', 'openConversation', 'MessageCircle', c.id)}${fidIcon('360° 客户档案：' + c.name, 'profile', 'ContactRound', c.id)}${fidIcon('安排跟进：' + c.name, 'followup', 'CalendarPlus', c.id)}</div></td>
+        <td><div class="fid-icon-actions">${fidIcon('打开' + c.name + '会话', 'openConversation', 'MessageCircle', c.id)}${fidIcon('客户档案：' + c.name, 'profile', 'ContactRound', c.id)}${fidIcon('安排跟进：' + c.name, 'followup', 'CalendarPlus', c.id)}</div></td>
       </tr>`;
     }).join('');
   };
@@ -953,7 +997,7 @@
             <div class="mob-card-actions">
               ${fidButton('发消息', 'openConversation', 'MessageCircle', 'blue slim', fidActionID(c.id))}
               ${fidButton('跟进', 'followup', 'CalendarPlus', 'slim', fidActionID(c.id))}
-              ${fidButton('360° 档案', 'profile', 'ContactRound', 'slim', fidActionID(c.id))}
+              ${fidButton('客户档案', 'profile', 'ContactRound', 'slim', fidActionID(c.id))}
             </div>
           </article>`;
         }).join('')}</div>`
@@ -1960,7 +2004,7 @@
     const starBtn = `<button type="button" class="icon-button${starCount ? ' has-dot' : ''}" data-action="openwaShowStarred" ${fidActionID(c?.id || '')} aria-label="星标消息" title="${starCount ? '星标消息（' + starCount + ' 条）' : '星标消息'}" ${!c ? 'disabled' : ''}>${icon('Star')}${starCount ? `<span class="tool-badge">${starCount > 99 ? '99+' : starCount}</span>` : ''}</button>`;
     return `<aside class="tool-rail" aria-label="会话工具">
       ${t('会话筛选', 'fidChatFilters', 'Filter')}
-      ${isGroup ? t('群成员与群简介', 'openwaGroupInfo', 'UsersRound', true) : t('客户 360° 档案', 'profile', 'ContactRound', true)}
+      ${isGroup ? t('群成员与群简介', 'openwaGroupInfo', 'UsersRound', true) : t('客户档案', 'profile', 'ContactRound', true)}
       ${t('安排客户跟进', 'followup', 'CalendarPlus', true, '', '', true)}
       ${t('客户标签', 'assignTags', 'Tags', true, '', '', true)}
       ${t('客户沟通备注', 'profileNote', 'StickyNote', true, '', '', true)}
