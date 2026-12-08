@@ -253,8 +253,10 @@ test('a sub-site that was moved here — its OpenWA\'s data and its settings fil
   assert.equal(fs.existsSync(path.join(dataDir, 'openwa-h1.env')), false);
   mood = 'ok';
   assert.equal((await call('/sites/h1/start', { method: 'POST' })).status, 202);
+  const h1State = await settled('h1');
   const h1Op = keys.find(k => k.name.startsWith('wa-scrm-h1-') && k.role === 'operator');
-  assert.deepEqual([await settled('h1'), Boolean(h1Op), Boolean(h1Op && settingsOf('h1').includes(h1Op.apiKey))], [{ id: 'h1', state: 'ready' }, true, true], 'finished with the key its OpenWA was started with');
+  const h1Admin = keys.find(k => k.name.startsWith('wa-scrm-admin-h1-') && k.role === 'admin');
+  assert.deepEqual([h1State, Boolean(h1Op), Boolean(h1Op && settingsOf('h1').includes(h1Op.apiKey)), Boolean(h1Admin && fs.readFileSync(path.join(dataDir, 'openwa-h1.admin.key'), 'utf8').trim() === h1Admin.apiKey)], [{ id: 'h1', state: 'ready' }, true, true, true], 'finished with the key its OpenWA was started with');
   await call('/sites/h1/stop', { method: 'POST' });
   // the settings file without the data, and the data without the settings file
   fs.writeFileSync(path.join(dataDir, 'openwa-o1.env'), 'OPENWA_BASE_URL=x\n', { mode: 0o600 });
@@ -373,7 +375,7 @@ test('deleting a sub-site: its numbers signed out at WhatsApp — an OpenWA that
   assert.deepEqual([removed.status, removed.json], [200, { id: 'x1', state: 'removed', signedOut: true }]);
   assert.deepEqual(sessionCalls, ['GET x1', 'POST x1 aaaa-1 logout', 'DELETE x1 aaaa-1', 'DELETE x1 aaaa-2'], 'the linked number signed out, both sessions taken away');
   assert.deepEqual(changes(from), ['DELETE /containers/wa-scrm-site-x1', 'DELETE /containers/wa-scrm-openwa-x1', 'DELETE /volumes/wa-scrm-openwa-x1']);
-  assert.deepEqual([there('x1'), fs.existsSync(path.join(dataDir, 'site-t1.db')), await stateOf('x1'), await stateOf('t1')], [[false, false, false, false, false, false], true, undefined, { id: 't1', state: 'ready' }], 'all of it is gone, nothing of another');
+  assert.deepEqual([there('x1'), fs.existsSync(path.join(dataDir, 'openwa-x1.admin.key')), fs.existsSync(path.join(dataDir, 'site-t1.db')), await stateOf('x1'), await stateOf('t1')], [[false, false, false, false, false, false], false, true, undefined, { id: 't1', state: 'ready' }], 'all of it is gone, nothing of another');
   // one that is stopped: its OpenWA is started to sign its number out
   await make('x2');
   sessions.set('x2', [{ id: 'bbbb-1', status: 'ready', phone: '15550002', polls: 0 }]);
@@ -414,7 +416,9 @@ test('deleting a sub-site: its numbers signed out at WhatsApp — an OpenWA that
   // afterwards the name is free: made anew from nothing, with a new key
   const asked = keys.length;
   await make('x1');
-  assert.deepEqual([keys.length, settingsOf('x1').includes(keys.at(-1).apiKey)], [asked + 1, true]);
+  const x1Op = keys.slice(asked).find(k => k.role === 'operator');
+  const x1Admin = keys.slice(asked).find(k => k.role === 'admin');
+  assert.deepEqual([keys.length, Boolean(x1Op && settingsOf('x1').includes(x1Op.apiKey)), Boolean(x1Admin && fs.readFileSync(path.join(dataDir, 'openwa-x1.admin.key'), 'utf8').trim() === x1Admin.apiKey)], [asked + 2, true, true]);
   assert.equal((await call('/sites/x1/remove', { method: 'POST' })).status, 200);
   // the first server's side: a sub-site that is not there is said so
   await assert.rejects(client({ url: base, secret: SECRET }).remove('x9'), { code: 'workspace-unknown-site' });
