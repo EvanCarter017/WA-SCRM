@@ -132,6 +132,9 @@
     localBridge: null,
     pendingFocus: '',
     localOpenSeq: 0,
+    profileTab: 'overview', // 'overview' | 'orders' | 'footprint' | 'info' | 'timeline' | 'all'
+    profileOrderFilter: 'all', // 'all' | 'active' | 'abandoned' | 'delivered'
+    profileTimelineFilter: 'all', // 'all' | 'order' | 'tracking' | 'profile' | 'wa'
     // Follow-up merged queue
     todos: [],
     followupSource: 'all', // 'all' | 'system' | 'manual'
@@ -1214,6 +1217,18 @@
       state.localOpenSeq += 1;
       state.localBridge = null;
     }
+    const isDifferentCustomer = targetId !== state.selectedId || !state.drawerOpen;
+    if (isDifferentCustomer) {
+      state.profileTab = opts?.tab || (opts?.focus === 'orders' ? 'orders' : 'overview');
+      state.profileOrderFilter = 'all';
+      state.profileTimelineFilter = 'all';
+    } else if (opts?.tab) {
+      state.profileTab = opts.tab;
+    } else if (opts?.focus === 'orders') {
+      state.profileTab = 'orders';
+    } else if (opts?.focus === 'notes') {
+      state.profileTab = 'overview';
+    }
     state.pendingFocus = opts?.focus || '';
     state.drawerOpen = true;
     state.selectedId = targetId;
@@ -1234,6 +1249,9 @@
     const el = ensureProfileDrawer();
     const seq = ++state.localOpenSeq;
     state.localBridge = localC;
+    state.profileTab = opts?.tab || (opts?.focus === 'orders' ? 'orders' : 'overview');
+    state.profileOrderFilter = 'all';
+    state.profileTimelineFilter = 'all';
     state.pendingFocus = opts?.focus || '';
     state.drawerOpen = true;
     el.hidden = false;
@@ -1763,7 +1781,7 @@
               <h4>在途物流速览 (${transitEntries.length})</h4>
               ${alertTransitCount ? `<span class="crm2-pill is-exception">${alertTransitCount} 件异常待跟进</span>` : '<span class="crm2-pill is-in_transit">跟踪中</span>'}
             </div>
-            <button type="button" class="crm2-btn crm2-btn-sm crm2-btn-ghost" id="crm2-btn-jump-orders">全部订单 (${formalOrders.length}) ↓</button>
+            <button type="button" class="crm2-btn crm2-btn-sm crm2-btn-ghost" id="crm2-btn-jump-orders">全部订单 (${formalOrders.length}) →</button>
           </div>
           <div class="crm2-transit-list">
             ${transitEntries.map(({ order: o, shipment: sh, status: st, isManualOrd }) => {
@@ -1778,8 +1796,8 @@
                 : '';
               const itemsBrief = (o.items || []).map((i) => `${i.title || i.sku} ×${i.qty || 1}`).join('、');
               const relTag = o.orderRelationType === 'reship' ? '<span class="crm2-pill is-reship">售后补发</span>' : '';
-              const topEvs = evs.slice(0, 3);
-              const restEvs = evs.slice(3);
+              const topEvs = evs.slice(0, 2);
+              const restEvs = evs.slice(2);
               return `<div class="crm2-transit-item${isAlert ? ' is-alert' : ''}" data-crm2-transit-status="${esc(st)}">
                 <div class="crm2-transit-top">
                   <div class="crm2-transit-ord">
@@ -1888,7 +1906,10 @@
           const delManualBtn = isManualOrd && isSupervisorOrAdmin()
             ? `<button type="button" class="crm2-btn crm2-btn-danger crm2-btn-sm" data-crm2-del-manual-order="${esc(o.omsOrderId)}" data-ord-num="${esc(o.orderNumber)}" data-crm2-tip="删除补录订单" data-crm2-tip-sub="仅主管 / 管理员可操作，自动同步单不可删">删除</button>`
             : '';
-          return `<div class="crm2-order-card${isManualOrd ? ' is-manual' : ''}${(o.fulfillmentStatus === 'exception' || o.fulfillmentStatus === 'expired') ? ' is-alert' : ''}">
+          const ordBucket = isCancelledOrRefunded
+            ? 'other'
+            : (String(o.fulfillmentStatus || 'unfulfilled').toLowerCase() === 'delivered' ? 'delivered' : 'active');
+          return `<div class="crm2-order-card${isManualOrd ? ' is-manual' : ''}${(o.fulfillmentStatus === 'exception' || o.fulfillmentStatus === 'expired') ? ' is-alert' : ''}" data-crm2-ord-bucket="${ordBucket}">
             <div class="crm2-order-head">
               <div><span class="crm2-store-tag">${esc(isManualOrd ? (o.storeDomain || (o.orderRelationType === 'legacy_backfill' ? '老站历史' : 'WA 聊单')) : `${o.storeId} · ${o.storeDomain}`)}</span> <strong>${esc(o.orderNumber)}</strong> ${relBadge}</div>
               <div class="crm2-order-badges">
@@ -1982,26 +2003,76 @@
         </details>`
       : '';
 
+    const activeTab = ['overview', 'orders', 'footprint', 'info', 'timeline', 'all'].includes(state.profileTab)
+      ? state.profileTab
+      : 'overview';
+    const showPanel = (name) => activeTab === 'all' || activeTab === name;
+    const activeFormalCnt = formalOrders.filter((o) => {
+      const ost = String(o.orderStatus || '').toLowerCase();
+      return ost !== 'cancelled' && ost !== 'refunded' && String(o.fulfillmentStatus || 'unfulfilled').toLowerCase() !== 'delivered';
+    }).length;
+    const deliveredFormalCnt = formalOrders.filter((o) => {
+      const ost = String(o.orderStatus || '').toLowerCase();
+      return ost !== 'cancelled' && ost !== 'refunded' && String(o.fulfillmentStatus || '').toLowerCase() === 'delivered';
+    }).length;
+    const ordTabBadge = formalOrders.length + abandonedList.length;
+    const fpCount = (c.fingerprints || []).length;
+    const fpTotalDwell = (c.fingerprints || []).reduce((s, f) => s + Math.max(0, Number(f.dwellSeconds) || 0), 0);
+    const tlList = Array.isArray(c.timeline) ? c.timeline : [];
+    const tlBucketOf = (cat) => {
+      const k = String(cat || '').toLowerCase();
+      if (k === 'order' || k === 'abandoned') return 'order';
+      if (k === 'tracking' || k === 'delivered') return 'tracking';
+      if (k === 'profile') return 'profile';
+      if (k === 'whatsapp_summary' || k === 'contact' || k === 'whatsapp') return 'wa';
+      return 'other';
+    };
+    const tlCatCounts = {
+      all: tlList.length,
+      order: tlList.filter((e) => tlBucketOf(e.category) === 'order').length,
+      tracking: tlList.filter((e) => tlBucketOf(e.category) === 'tracking').length,
+      profile: tlList.filter((e) => tlBucketOf(e.category) === 'profile').length,
+      wa: tlList.filter((e) => tlBucketOf(e.category) === 'wa').length,
+    };
+    const linkedCnt = (c.linkedIdentities || []).length;
+    const infoLinkedCardHtml = linkedCnt
+      ? linkedHtml
+      : `<div class="crm2-card">
+          <div class="crm2-card-head">
+            <h4>已关联身份 (0)</h4>
+            <button type="button" class="crm2-btn crm2-btn-sm" data-crm2-link-open-alt>+ 关联身份</button>
+          </div>
+          <div class="crm2-muted">暂无手动软关联的其他档案（同手机号或同邮箱已自动合并）。</div>
+        </div>`;
+
+    const tabDefs = [
+      { id: 'overview', label: '概览与备注', count: activeTodos.length || '', alert: activeTodos.length > 0 },
+      { id: 'orders', label: '订单与物流', count: ordTabBadge, alert: alertTransitCount > 0 },
+      { id: 'footprint', label: '站内足迹', count: fpCount, alert: false },
+      { id: 'info', label: '基础资料', count: linkedCnt ? `+${linkedCnt}` : '', alert: false },
+      { id: 'timeline', label: '时间线', count: tlList.length, alert: false },
+    ];
+
     box.innerHTML = `
       ${collisionHtml}
-      <div class="crm2-hero-card">
+      <div class="crm2-hero-card is-compact">
         <div class="crm2-hero-top">
           <div class="crm2-hero-id">
             ${avatarHtml(c, true)}
-            <div>
+            <div class="crm2-hero-id-text">
               <div class="crm2-hero-title-row">
                 ${rankButtonHtml(c, 'lg')}
                 <h3>${esc(c.name || '未命名客户')}</h3>
                 ${statusPillBtnHtml(c)}
               </div>
               <div class="crm2-hero-sub">
-                <span>编号 ${esc(c.id.slice(0, 14))}</span>
+                <span>${esc(c.primaryPhone || (c.phones.length ? c.phones[0] : '无手机号'))}</span>
+                ${c.primaryPhone ? `<button type="button" class="crm2-btn crm2-btn-xs crm2-btn-ghost" data-crm2-copy="${esc(c.primaryPhone)}">复制</button>` : ''}
+                ${c.primaryEmail ? `<span>·</span><span class="crm2-hero-email">${esc(c.primaryEmail)}</span><button type="button" class="crm2-btn crm2-btn-xs crm2-btn-ghost" data-crm2-copy="${esc(c.primaryEmail)}">复制</button>` : ''}
                 <span>·</span>
                 <span>语言：${esc(c.language || '—')}</span>
                 <span>·</span>
-                <span>${c.phones.length ? '手机号 / WhatsApp' : '仅邮箱'}</span>
-                ${c.primaryPhone ? `<button type="button" class="crm2-btn crm2-btn-sm crm2-btn-ghost" data-crm2-copy="${esc(c.primaryPhone)}">复制手机</button>` : ''}
-                ${c.primaryEmail ? `<button type="button" class="crm2-btn crm2-btn-sm crm2-btn-ghost" data-crm2-copy="${esc(c.primaryEmail)}">复制邮箱</button>` : ''}
+                <span>编号 ${esc(c.id.slice(0, 14))}</span>
               </div>
             </div>
           </div>
@@ -2013,194 +2084,344 @@
             <button type="button" class="crm2-btn crm2-btn-primary" id="crm2-btn-refresh-fp">刷新足迹</button>
           </div>
         </div>
-        <div class="crm2-atomic-grid" data-crm2-atomic-grid>
-          <div class="crm2-atomic-item"><span>姓名</span><strong>${esc(c.name || '未填')}</strong></div>
-          <div class="crm2-atomic-item"><span>手机号</span><strong>${esc(c.phones.join(' / ') || '未留手机号')}</strong></div>
-          <div class="crm2-atomic-item"><span>邮箱</span><strong>${esc(c.emails.join(' / ') || '未留邮箱')}</strong></div>
-          <div class="crm2-atomic-item"><span>涉及站点投手</span><strong>${esc(buyersLabel)}</strong></div>
-          <div class="crm2-atomic-item"><span>共跟客服</span><strong>${(c.coAgents || []).length ? (c.coAgents || []).map((a) => `<span class="crm2-coagent-chip">${esc(a.name || a.siteId)}${a.hasWa ? '·WA' : ''}${a.hasStore ? '·站' : ''}</span>`).join(' ') : '—'}</strong></div>
-          <div class="crm2-atomic-item"><span>地址</span><strong>${esc(addrLine || '未采集')}</strong></div>
-          <div class="crm2-atomic-item"><span>邮编</span><strong>${esc(postalCode || '未采集')}</strong></div>
-          <div class="crm2-atomic-item"><span>进站时间</span><strong>首访：${esc(fmtTime(firstVisitIso))}${lastVisitIso ? ' · 复访：' + esc(fmtTime(lastVisitIso)) : ''}</strong></div>
-          <div class="crm2-atomic-item"><span>最近人工联系</span><strong>${esc(lastContactText)}</strong></div>
-        </div>
-        <div class="crm2-meta-row">
-          <div>来源站点：${c.stores.map((s) => `<span class="crm2-store-tag">${esc(s.storeId)} ${esc(s.mediaBuyerLabel || '')} (${esc(s.storeDomain)})</span>`).join(' ') || '—'}</div>
-          <div class="crm2-birthday-form">
-            <label>客户生日：<input type="date" id="crm2-birthday-input" class="crm2-input crm2-input-sm" value="${esc(c.birthday || '')}"></label>
-            <button type="button" class="crm2-btn crm2-btn-sm" id="crm2-birthday-save">保存生日</button>
-          </div>
-        </div>
-      </div>
-
-      ${transitHtml}
-
-      <div class="crm2-card">
-        <div class="crm2-card-head">
-          <h4>${isSupervisorOrAdmin() ? '核心状态（真源）与备注' : '团队共享状态（只读）与我的跟进笔记'}</h4>
-          <button type="button" class="crm2-btn crm2-btn-sm crm2-btn-primary" id="crm2-profile-save">${isSupervisorOrAdmin() ? '保存属性' : '保存我的备注/标签'}</button>
-        </div>
-        <div class="crm2-edit-grid">
-          <div class="crm2-field crm2-field-full">
-            <span>${isSupervisorOrAdmin() ? '客户等级（真源最高级 · 主管可手动覆写）' : '客户等级（团队共享真源 · 随事件流自动更新，仅主管可手动调整）'}</span>
-            <select id="crm2-edit-tier" class="crm2-sr-select" aria-label="客户等级"${isSupervisorOrAdmin() ? '' : ' disabled'}>
-              ${TIERS.map((t) => `<option value="${t}" ${normTier(c.tier) === t ? 'selected' : ''}>${t} 级 · ${RANK_META[t].short}</option>`).join('')}
-            </select>
-            <div class="crm2-drawer-rank-bar${isSupervisorOrAdmin() ? '' : ' is-readonly'}" data-crm2-drawer-ranks>
-              ${TIERS.map((t) => `<button type="button" class="crm2-drawer-rank-card is-${t}${normTier(c.tier) === t ? ' is-active' : ''}" data-crm2-drawer-tier="${t}"${isSupervisorOrAdmin() ? '' : ' disabled'} data-crm2-tip-host data-crm2-tip="${esc(RANK_META[t].label)}" data-crm2-tip-sub="${esc(RANK_META[t].desc)}${isSupervisorOrAdmin() ? ' · 点击切换' : ' · 仅主管可手动调整'}" data-crm2-tip-tier="${t}">${rankBadgeHtml(t, 'sm')}<span>${t} 级</span></button>`).join('')}
-            </div>
-          </div>
-          <label class="crm2-field">
-            <span>${isSupervisorOrAdmin() ? '客户流转状态' : '客户流转状态（自动）'}</span>
-            <select id="crm2-edit-status" class="crm2-select"${isSupervisorOrAdmin() ? '' : ' disabled'}>
-              <option value="">自动识别（当前：${esc(CUST_STATUS_ZH[c.customerStatus] || '未标记')}）</option>
-              ${STATUS_DEFS.map(([id, lbl]) => `<option value="${id}" ${c.explicitCustomerStatus === id ? 'selected' : ''}>${lbl}</option>`).join('')}
-            </select>
-          </label>
-          ${!isSupervisorOrAdmin()
-            ? `<label class="crm2-field">
-                <span>我的备注名（不覆盖同事）</span>
-                <input id="crm2-edit-alias" class="crm2-input" value="${esc(c.myProfile?.aliasName || '')}" placeholder="留空显示真源姓名：${esc(c.name || '')}">
-              </label>`
-            : ''}
-          <label class="crm2-field">
-            <span>${isSupervisorOrAdmin() ? '系统 / 团队共享标签（逗号分隔）' : '我的标签（独立存储，不覆盖同事）'}</span>
-            <input id="crm2-edit-tags" class="crm2-input" value="${esc((isSupervisorOrAdmin() ? (c.systemTags || c.tags || []) : (c.myProfile?.tags || [])).join(', '))}" placeholder="例如：VIP, 高意向, 复购老客">
-          </label>
-          <label class="crm2-field crm2-field-full">
-            <span>${isSupervisorOrAdmin() ? '团队公共备注' : '我的跟进备注（独立存储，同事可只读查看）'}</span>
-            <textarea id="crm2-edit-notes" class="crm2-textarea" rows="2" placeholder="记录客户需求、沟通偏好或售后注意事项…">${esc(isSupervisorOrAdmin() ? (c.sharedNotes ?? c.notes ?? '') : (c.myProfile?.notes || ''))}</textarea>
-          </label>
-          ${(() => {
-            const myKey = c.myProfile?.agentSite || '';
-            const peers = (c.agentProfiles || []).filter((p) => (isSupervisorOrAdmin() || p.agentSite !== myKey) && (p.aliasName || p.notes || (p.tags && p.tags.length)));
-            const sysTags = !isSupervisorOrAdmin() && (c.systemTags || []).length
-              ? `<div class="crm2-peer-item"><strong>系统 / 公共标签</strong><div class="crm2-row-tags">${c.systemTags.map((tg) => `<span class="crm2-tag">${esc(tg)}</span>`).join('')}</div></div>`
-              : '';
-            const sharedNoteHtml = !isSupervisorOrAdmin() && c.sharedNotes && c.sharedNotes !== (c.myProfile?.notes || '')
-              ? `<div class="crm2-peer-item"><strong>团队公共备注</strong><p>${esc(c.sharedNotes)}</p></div>`
-              : '';
-            const peerCards = peers.map((p) => `<div class="crm2-peer-item">
-              <div class="crm2-peer-head"><strong>${esc(p.agentName || p.agentSite)}</strong>${p.aliasName ? `<span>备注名：${esc(p.aliasName)}</span>` : ''}${p.updatedAt ? `<small>${esc(fmtRelShort(p.updatedAt))}</small>` : ''}</div>
-              ${(p.tags || []).length ? `<div class="crm2-row-tags">${p.tags.map((tg) => `<span class="crm2-tag">${esc(tg)}</span>`).join('')}</div>` : ''}
-              ${p.notes ? `<p>${esc(p.notes)}</p>` : ''}
-            </div>`).join('');
-            return (sysTags || sharedNoteHtml || peerCards)
-              ? `<div class="crm2-field crm2-field-full crm2-peer-notes"><span>${isSupervisorOrAdmin() ? '各客服跟进笔记汇总（只读）' : '团队线索共享 · 同事备注与标签（只读）'}</span><div class="crm2-peer-list">${sysTags}${sharedNoteHtml}${peerCards}</div></div>`
-              : '';
-          })()}
+        <div class="crm2-hero-stats" data-crm2-hero-stats>
+          <button type="button" class="crm2-hstat" data-crm2-jump-tab="orders" data-crm2-jump-ord="all">
+            <span>累计成交</span>
+            <strong>${c.orderSummary.paidCount} 单 · $${esc(c.orderSummary.totalSpent)}</strong>
+          </button>
+          <button type="button" class="crm2-hstat${alertTransitCount ? ' is-alert' : (transitEntries.length ? ' is-active' : '')}" data-crm2-jump-tab="orders" data-crm2-jump-ord="active">
+            <span>在途 / 异常</span>
+            <strong>${transitEntries.length} 件${alertTransitCount ? `（${alertTransitCount} 异常）` : ''}</strong>
+          </button>
+          <button type="button" class="crm2-hstat${abandonedList.length ? ' is-warn' : ''}" data-crm2-jump-tab="orders" data-crm2-jump-ord="abandoned">
+            <span>待转化弃单</span>
+            <strong>${abandonedList.length} 笔</strong>
+          </button>
+          <button type="button" class="crm2-hstat" data-crm2-jump-tab="footprint">
+            <span>站内足迹</span>
+            <strong>${fpCount} 站${fpTotalDwell > 0 ? ` · ${Math.floor(fpTotalDwell / 60) > 0 ? `${Math.floor(fpTotalDwell / 60)}分` : `${fpTotalDwell}秒`}` : ''}</strong>
+          </button>
         </div>
       </div>
 
-      ${todosHtml}
-      ${linkedHtml}
-
-      <div class="crm2-card" id="crm2-orders-card">
-        <div class="crm2-card-head">
-          <h4>订单与物流追踪</h4>
-          <button type="button" class="crm2-btn crm2-btn-sm crm2-btn-primary" id="crm2-btn-toggle-manual-ord">+ 补录订单</button>
+      <nav class="crm2-profile-tabs" role="tablist" aria-label="客户档案模块" data-crm2-profile-tabs>
+        <div class="crm2-profile-tab-group">
+          ${tabDefs.map((t) => `<button type="button" role="tab" class="crm2-ptab${activeTab === t.id ? ' active' : ''}" data-crm2-profile-tab="${t.id}" aria-selected="${activeTab === t.id ? 'true' : 'false'}">
+            ${t.alert ? '<span class="crm2-ptab-dot" aria-hidden="true"></span>' : ''}
+            <span>${esc(t.label)}</span>
+            ${t.count !== '' && t.count !== 0 ? `<b>${esc(t.count)}</b>` : ''}
+          </button>`).join('')}
         </div>
-        <form class="crm2-manual-ord-form" id="crm2-manual-ord-form" hidden>
-          <div class="crm2-manual-ord-tip">用于补录<strong>老站历史单</strong>或<strong>WhatsApp 聊单成交单</strong>。请填写<strong>原始付款日期</strong>（老站单按该日期归档，不虚增今日/近 7 日业绩；仅主管/管理员可删除）。</div>
+        <button type="button" class="crm2-ptab-all${activeTab === 'all' ? ' active' : ''}" data-crm2-profile-tab="${activeTab === 'all' ? 'overview' : 'all'}" aria-pressed="${activeTab === 'all' ? 'true' : 'false'}" title="切换单模块聚焦或一次性展开全部内容">${activeTab === 'all' ? '收起为分栏' : '展开全部'}</button>
+      </nav>
+
+      <section class="crm2-tab-panel" data-crm2-tab-panel="overview"${showPanel('overview') ? '' : ' hidden'}>
+        ${todosHtml}
+        ${transitHtml}
+        <div class="crm2-card">
+          <div class="crm2-card-head">
+            <h4>${isSupervisorOrAdmin() ? '核心状态（真源）与备注' : '团队共享状态（只读）与我的跟进笔记'}</h4>
+            <button type="button" class="crm2-btn crm2-btn-sm crm2-btn-primary" id="crm2-profile-save">${isSupervisorOrAdmin() ? '保存属性' : '保存我的备注/标签'}</button>
+          </div>
           <div class="crm2-edit-grid">
+            <div class="crm2-field crm2-field-full">
+              <span>${isSupervisorOrAdmin() ? '客户等级（真源最高级 · 主管可手动覆写）' : '客户等级（团队共享真源 · 随事件流自动更新，仅主管可手动调整）'}</span>
+              <select id="crm2-edit-tier" class="crm2-sr-select" aria-label="客户等级"${isSupervisorOrAdmin() ? '' : ' disabled'}>
+                ${TIERS.map((t) => `<option value="${t}" ${normTier(c.tier) === t ? 'selected' : ''}>${t} 级 · ${RANK_META[t].short}</option>`).join('')}
+              </select>
+              <div class="crm2-drawer-rank-bar${isSupervisorOrAdmin() ? '' : ' is-readonly'}" data-crm2-drawer-ranks>
+                ${TIERS.map((t) => `<button type="button" class="crm2-drawer-rank-card is-${t}${normTier(c.tier) === t ? ' is-active' : ''}" data-crm2-drawer-tier="${t}"${isSupervisorOrAdmin() ? '' : ' disabled'} data-crm2-tip-host data-crm2-tip="${esc(RANK_META[t].label)}" data-crm2-tip-sub="${esc(RANK_META[t].desc)}${isSupervisorOrAdmin() ? ' · 点击切换' : ' · 仅主管可手动调整'}" data-crm2-tip-tier="${t}">${rankBadgeHtml(t, 'sm')}<span>${t} 级</span></button>`).join('')}
+              </div>
+            </div>
             <label class="crm2-field">
-              <span>订单类型 *</span>
-              <select name="orderType" class="crm2-select">
-                <option value="legacy_backfill">老站历史单</option>
-                <option value="chat_sale">WhatsApp 聊单单</option>
+              <span>${isSupervisorOrAdmin() ? '客户流转状态' : '客户流转状态（自动）'}</span>
+              <select id="crm2-edit-status" class="crm2-select"${isSupervisorOrAdmin() ? '' : ' disabled'}>
+                <option value="">自动识别（当前：${esc(CUST_STATUS_ZH[c.customerStatus] || '未标记')}）</option>
+                ${STATUS_DEFS.map(([id, lbl]) => `<option value="${id}" ${c.explicitCustomerStatus === id ? 'selected' : ''}>${lbl}</option>`).join('')}
               </select>
             </label>
-            <label class="crm2-field">
-              <span>原始付款日期 *</span>
-              <input name="placedDate" type="date" class="crm2-input" required max="${(() => { const d = new Date(); return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`; })()}">
-            </label>
-            <label class="crm2-field">
-              <span>成交金额 (必须 &gt; 0) *</span>
-              <input name="amount" type="number" step="0.01" min="0.01" max="1000000" class="crm2-input" required placeholder="例如 189.00">
-            </label>
-            <label class="crm2-field">
-              <span>订单号（留空自动生成）</span>
-              <input name="orderNumber" class="crm2-input" maxlength="64" placeholder="如 #OLD-10293">
-            </label>
-            <label class="crm2-field">
-              <span>来源站点 / 渠道</span>
-              <input name="storeDomain" class="crm2-input" maxlength="80" placeholder="如 oldstore.com 或 私域转账">
-            </label>
-            <label class="crm2-field">
-              <span>收款方式</span>
-              <input name="paymentMethod" class="crm2-input" maxlength="40" placeholder="如 PayPal / Zelle / 卡支付">
-            </label>
-            <label class="crm2-field">
-              <span>履约状态</span>
-              <select name="fulfillmentStatus" class="crm2-select">
-                <option value="delivered" selected>已妥投</option>
-                <option value="in_transit">运输中</option>
-                <option value="label_created">已出单号</option>
-                <option value="unfulfilled">待发货</option>
-              </select>
-            </label>
-            <label class="crm2-field">
-              <span>商品摘要</span>
-              <input name="itemSummary" class="crm2-input" maxlength="200" placeholder="如 Tirzepatide 15mg ×2">
-            </label>
-            ${isSupervisorOrAdmin()
+            ${!isSupervisorOrAdmin()
               ? `<label class="crm2-field">
-                  <span>业绩计入客服</span>
-                  <select name="ownerUsername" class="crm2-select">
-                    <option value="">自动（默认来源客服）</option>
-                    ${agentOptionList().map((a) => `<option value="${esc(a.username)}" ${(c.mediaBuyer || '').toLowerCase() === a.username ? 'selected' : ''}>${esc(a.name)}（${esc(a.username)}）</option>`).join('')}
-                  </select>
+                  <span>我的备注名（不覆盖同事）</span>
+                  <input id="crm2-edit-alias" class="crm2-input" value="${esc(c.myProfile?.aliasName || '')}" placeholder="留空显示真源姓名：${esc(c.name || '')}">
                 </label>`
               : ''}
-            <label class="crm2-field crm2-field-full">
-              <span>备注</span>
-              <input name="note" class="crm2-input" maxlength="400" placeholder="老站截图/核对说明（自动记录补录人${isSupervisorOrAdmin() ? '' : '并计入本人业绩'}）">
+            <label class="crm2-field">
+              <span>${isSupervisorOrAdmin() ? '系统 / 团队共享标签（逗号分隔）' : '我的标签（独立存储，不覆盖同事）'}</span>
+              <input id="crm2-edit-tags" class="crm2-input" value="${esc((isSupervisorOrAdmin() ? (c.systemTags || c.tags || []) : (c.myProfile?.tags || [])).join(', '))}" placeholder="例如：VIP, 高意向, 复购老客">
             </label>
+            <label class="crm2-field crm2-field-full">
+              <span>${isSupervisorOrAdmin() ? '团队公共备注' : '我的跟进备注（独立存储，同事可只读查看）'}</span>
+              <textarea id="crm2-edit-notes" class="crm2-textarea" rows="3" placeholder="记录客户需求、沟通偏好或售后注意事项…">${esc(isSupervisorOrAdmin() ? (c.sharedNotes ?? c.notes ?? '') : (c.myProfile?.notes || ''))}</textarea>
+            </label>
+            ${(() => {
+              const myKey = c.myProfile?.agentSite || '';
+              const peers = (c.agentProfiles || []).filter((p) => (isSupervisorOrAdmin() || p.agentSite !== myKey) && (p.aliasName || p.notes || (p.tags && p.tags.length)));
+              const sysTags = !isSupervisorOrAdmin() && (c.systemTags || []).length
+                ? `<div class="crm2-peer-item"><strong>系统 / 公共标签</strong><div class="crm2-row-tags">${c.systemTags.map((tg) => `<span class="crm2-tag">${esc(tg)}</span>`).join('')}</div></div>`
+                : '';
+              const sharedNoteHtml = !isSupervisorOrAdmin() && c.sharedNotes && c.sharedNotes !== (c.myProfile?.notes || '')
+                ? `<div class="crm2-peer-item"><strong>团队公共备注</strong><p>${esc(c.sharedNotes)}</p></div>`
+                : '';
+              const peerCards = peers.map((p) => `<div class="crm2-peer-item">
+                <div class="crm2-peer-head"><strong>${esc(p.agentName || p.agentSite)}</strong>${p.aliasName ? `<span>备注名：${esc(p.aliasName)}</span>` : ''}${p.updatedAt ? `<small>${esc(fmtRelShort(p.updatedAt))}</small>` : ''}</div>
+                ${(p.tags || []).length ? `<div class="crm2-row-tags">${p.tags.map((tg) => `<span class="crm2-tag">${esc(tg)}</span>`).join('')}</div>` : ''}
+                ${p.notes ? `<p>${esc(p.notes)}</p>` : ''}
+              </div>`).join('');
+              return (sysTags || sharedNoteHtml || peerCards)
+                ? `<div class="crm2-field crm2-field-full crm2-peer-notes"><span>${isSupervisorOrAdmin() ? '各客服跟进笔记汇总（只读）' : '团队线索共享 · 同事备注与标签（只读）'}</span><div class="crm2-peer-list">${sysTags}${sharedNoteHtml}${peerCards}</div></div>`
+                : '';
+            })()}
           </div>
-          <div class="crm2-manual-ord-foot">
-            <label class="crm2-chk-inline"><input type="checkbox" name="upgradeToS" checked><span>事件流自动升为 S 级 / 已成交（老站历史单按原付款日记录，不虚增今日升级）</span></label>
-            <div class="crm2-btn-row">
-              <button type="button" class="crm2-btn crm2-btn-sm" id="crm2-manual-ord-cancel">取消</button>
-              <button type="submit" class="crm2-btn crm2-btn-sm crm2-btn-green">确认补录</button>
+        </div>
+      </section>
+
+      <section class="crm2-tab-panel" data-crm2-tab-panel="orders"${showPanel('orders') ? '' : ' hidden'}>
+        <div class="crm2-card" id="crm2-orders-card">
+          <div class="crm2-card-head">
+            <h4>订单与物流追踪</h4>
+            <button type="button" class="crm2-btn crm2-btn-sm crm2-btn-primary" id="crm2-btn-toggle-manual-ord">+ 补录订单</button>
+          </div>
+          <form class="crm2-manual-ord-form" id="crm2-manual-ord-form" hidden>
+            <div class="crm2-manual-ord-tip">用于补录<strong>老站历史单</strong>或<strong>WhatsApp 聊单成交单</strong>。请填写<strong>原始付款日期</strong>（老站单按该日期归档，不虚增今日/近 7 日业绩；仅主管/管理员可删除）。</div>
+            <div class="crm2-edit-grid">
+              <label class="crm2-field">
+                <span>订单类型 *</span>
+                <select name="orderType" class="crm2-select">
+                  <option value="legacy_backfill">老站历史单</option>
+                  <option value="chat_sale">WhatsApp 聊单单</option>
+                </select>
+              </label>
+              <label class="crm2-field">
+                <span>原始付款日期 *</span>
+                <input name="placedDate" type="date" class="crm2-input" required max="${(() => { const d = new Date(); return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`; })()}">
+              </label>
+              <label class="crm2-field">
+                <span>成交金额 (必须 &gt; 0) *</span>
+                <input name="amount" type="number" step="0.01" min="0.01" max="1000000" class="crm2-input" required placeholder="例如 189.00">
+              </label>
+              <label class="crm2-field">
+                <span>订单号（留空自动生成）</span>
+                <input name="orderNumber" class="crm2-input" maxlength="64" placeholder="如 #OLD-10293">
+              </label>
+              <label class="crm2-field">
+                <span>来源站点 / 渠道</span>
+                <input name="storeDomain" class="crm2-input" maxlength="80" placeholder="如 oldstore.com 或 私域转账">
+              </label>
+              <label class="crm2-field">
+                <span>收款方式</span>
+                <input name="paymentMethod" class="crm2-input" maxlength="40" placeholder="如 PayPal / Zelle / 卡支付">
+              </label>
+              <label class="crm2-field">
+                <span>履约状态</span>
+                <select name="fulfillmentStatus" class="crm2-select">
+                  <option value="delivered" selected>已妥投</option>
+                  <option value="in_transit">运输中</option>
+                  <option value="label_created">已出单号</option>
+                  <option value="unfulfilled">待发货</option>
+                </select>
+              </label>
+              <label class="crm2-field">
+                <span>商品摘要</span>
+                <input name="itemSummary" class="crm2-input" maxlength="200" placeholder="如 Tirzepatide 15mg ×2">
+              </label>
+              ${isSupervisorOrAdmin()
+                ? `<label class="crm2-field">
+                    <span>业绩计入客服</span>
+                    <select name="ownerUsername" class="crm2-select">
+                      <option value="">自动（默认来源客服）</option>
+                      ${agentOptionList().map((a) => `<option value="${esc(a.username)}" ${(c.mediaBuyer || '').toLowerCase() === a.username ? 'selected' : ''}>${esc(a.name)}（${esc(a.username)}）</option>`).join('')}
+                    </select>
+                  </label>`
+                : ''}
+              <label class="crm2-field crm2-field-full">
+                <span>备注</span>
+                <input name="note" class="crm2-input" maxlength="400" placeholder="老站截图/核对说明（自动记录补录人${isSupervisorOrAdmin() ? '' : '并计入本人业绩'}）">
+              </label>
+            </div>
+            <div class="crm2-manual-ord-foot">
+              <label class="crm2-chk-inline"><input type="checkbox" name="upgradeToS" checked><span>事件流自动升为 S 级 / 已成交（老站历史单按原付款日记录，不虚增今日升级）</span></label>
+              <div class="crm2-btn-row">
+                <button type="button" class="crm2-btn crm2-btn-sm" id="crm2-manual-ord-cancel">取消</button>
+                <button type="submit" class="crm2-btn crm2-btn-sm crm2-btn-green">确认补录</button>
+              </div>
+            </div>
+          </form>
+          <div class="crm2-kpi-strip">
+            <div><span>累计成交单数</span><strong>${c.orderSummary.paidCount}</strong></div>
+            <div><span>累计消费总额</span><strong>$${esc(c.orderSummary.totalSpent)}</strong></div>
+            <div><span>活跃未付弃单</span><strong>${c.orderSummary.activeAbandonedCount}</strong></div>
+            <div><span>在途 / 异常包裹</span><strong>${c.orderSummary.inTransitOrExceptionCount}</strong></div>
+          </div>
+          ${(formalOrders.length + abandonedList.length) > 1
+            ? `<div class="crm2-subfilter-row" role="group" aria-label="订单筛选" data-crm2-ord-filters>
+                <button type="button" class="crm2-subchip${state.profileOrderFilter === 'all' ? ' active' : ''}" data-crm2-ord-filter="all">全部 <b>${formalOrders.length + abandonedList.length}</b></button>
+                <button type="button" class="crm2-subchip${state.profileOrderFilter === 'active' ? ' active' : ''}" data-crm2-ord-filter="active">在途 / 待发 <b>${activeFormalCnt}</b></button>
+                <button type="button" class="crm2-subchip${state.profileOrderFilter === 'abandoned' ? ' active' : ''}" data-crm2-ord-filter="abandoned">待转化弃单 <b>${abandonedList.length}</b></button>
+                <button type="button" class="crm2-subchip${state.profileOrderFilter === 'delivered' ? ' active' : ''}" data-crm2-ord-filter="delivered">已妥投 <b>${deliveredFormalCnt}</b></button>
+              </div>`
+            : ''}
+          <div id="crm2-orders-list-wrap">
+            ${abandonedHtml}
+            ${ordersHtml}
+          </div>
+          <div class="crm2-muted crm2-subfilter-empty" id="crm2-ord-filter-empty" hidden>当前筛选条件下暂无订单</div>
+          ${legacyHtml}
+        </div>
+      </section>
+
+      <section class="crm2-tab-panel" data-crm2-tab-panel="footprint"${showPanel('footprint') ? '' : ' hidden'}>
+        <div class="crm2-card">
+          <div class="crm2-card-head">
+            <h4>站内行为指纹 (${fpCount})</h4>
+            <button type="button" class="crm2-btn crm2-btn-sm" data-crm2-refresh-fp-alt>刷新足迹</button>
+          </div>
+          ${fpHtml}
+        </div>
+      </section>
+
+      <section class="crm2-tab-panel" data-crm2-tab-panel="info"${showPanel('info') ? '' : ' hidden'}>
+        <div class="crm2-card">
+          <div class="crm2-card-head"><h4>基础联系与归属资料</h4></div>
+          <div class="crm2-atomic-grid" data-crm2-atomic-grid>
+            <div class="crm2-atomic-item"><span>姓名</span><strong>${esc(c.name || '未填')}</strong></div>
+            <div class="crm2-atomic-item"><span>手机号</span><strong>${esc(c.phones.join(' / ') || '未留手机号')}</strong></div>
+            <div class="crm2-atomic-item"><span>邮箱</span><strong>${esc(c.emails.join(' / ') || '未留邮箱')}</strong></div>
+            <div class="crm2-atomic-item"><span>涉及站点投手</span><strong>${esc(buyersLabel)}</strong></div>
+            <div class="crm2-atomic-item"><span>共跟客服</span><strong>${(c.coAgents || []).length ? (c.coAgents || []).map((a) => `<span class="crm2-coagent-chip">${esc(a.name || a.siteId)}${a.hasWa ? '·WA' : ''}${a.hasStore ? '·站' : ''}</span>`).join(' ') : '—'}</strong></div>
+            <div class="crm2-atomic-item"><span>地址</span><strong>${esc(addrLine || '未采集')}</strong></div>
+            <div class="crm2-atomic-item"><span>邮编</span><strong>${esc(postalCode || '未采集')}</strong></div>
+            <div class="crm2-atomic-item"><span>进站时间</span><strong>首访：${esc(fmtTime(firstVisitIso))}${lastVisitIso ? ' · 复访：' + esc(fmtTime(lastVisitIso)) : ''}</strong></div>
+            <div class="crm2-atomic-item"><span>最近人工联系</span><strong>${esc(lastContactText)}</strong></div>
+          </div>
+          <div class="crm2-meta-row">
+            <div>来源站点：${c.stores.map((s) => `<span class="crm2-store-tag">${esc(s.storeId)} ${esc(s.mediaBuyerLabel || '')} (${esc(s.storeDomain)})</span>`).join(' ') || '—'}</div>
+            <div class="crm2-birthday-form">
+              <label>客户生日：<input type="date" id="crm2-birthday-input" class="crm2-input crm2-input-sm" value="${esc(c.birthday || '')}"></label>
+              <button type="button" class="crm2-btn crm2-btn-sm" id="crm2-birthday-save">保存生日</button>
             </div>
           </div>
-        </form>
-        <div class="crm2-kpi-strip">
-          <div><span>累计成交单数</span><strong>${c.orderSummary.paidCount}</strong></div>
-          <div><span>累计消费总额</span><strong>$${esc(c.orderSummary.totalSpent)}</strong></div>
-          <div><span>活跃未付弃单</span><strong>${c.orderSummary.activeAbandonedCount}</strong></div>
-          <div><span>在途 / 异常包裹</span><strong>${c.orderSummary.inTransitOrExceptionCount}</strong></div>
         </div>
-        ${abandonedHtml}
-        ${ordersHtml}
-        ${legacyHtml}
-      </div>
+        ${infoLinkedCardHtml}
+        ${legacyQualHtml}
+        ${isSupervisorOrAdmin()
+          ? `<div class="crm2-card crm2-danger-zone">
+              <div>
+                <strong>物理移除客户档案（测试号 / 无效数据）</strong>
+                <div class="crm2-muted">将从统一客户库彻底物理清除 <b>${1 + linkedCnt}</b> 份档案、<b>${formalOrders.length}</b> 笔订单、<b>${(c.orders || []).length - formalOrders.length}</b> 笔弃单及全部足迹/待办/通知（不影响手机端 WhatsApp 历史）。</div>
+                ${linkedCnt ? `<div class="crm2-danger-warn">注意：当前包含 ${linkedCnt} 份已关联身份，删除将移除整个集群；如混入真实客户，请先在上方「已关联身份」中解除绑定。</div>` : ''}
+              </div>
+              <button type="button" class="crm2-btn crm2-btn-danger crm2-btn-sm" id="crm2-btn-delete-customer">物理移除</button>
+            </div>`
+          : ''}
+      </section>
 
-      <div class="crm2-card">
-        <div class="crm2-card-head"><h4>站内行为指纹</h4></div>
-        ${fpHtml}
-      </div>
-
-      <div class="crm2-card">
-        <div class="crm2-card-head"><h4>客户时间线</h4></div>
-        <div class="crm2-timeline">
-          ${(c.timeline || []).length ? c.timeline.map((e) => `<div class="crm2-tl-row"><span class="crm2-muted">${esc(fmtTime(e.occurredAt))}</span> <strong>${esc(e.title)}</strong> ${esc(e.detail)}</div>`).join('') : '<div class="crm2-muted">暂无时间线记录</div>'}
+      <section class="crm2-tab-panel" data-crm2-tab-panel="timeline"${showPanel('timeline') ? '' : ' hidden'}>
+        <div class="crm2-card">
+          <div class="crm2-card-head"><h4>客户时间线 (${tlList.length})</h4></div>
+          ${tlList.length > 0
+            ? `<div class="crm2-subfilter-row" role="group" aria-label="时间线筛选" data-crm2-tl-filters>
+                <button type="button" class="crm2-subchip${state.profileTimelineFilter === 'all' ? ' active' : ''}" data-crm2-tl-filter="all">全部 <b>${tlCatCounts.all}</b></button>
+                ${tlCatCounts.order ? `<button type="button" class="crm2-subchip${state.profileTimelineFilter === 'order' ? ' active' : ''}" data-crm2-tl-filter="order">订单 / 弃单 <b>${tlCatCounts.order}</b></button>` : ''}
+                ${tlCatCounts.tracking ? `<button type="button" class="crm2-subchip${state.profileTimelineFilter === 'tracking' ? ' active' : ''}" data-crm2-tl-filter="tracking">物流节点 <b>${tlCatCounts.tracking}</b></button>` : ''}
+                ${tlCatCounts.profile ? `<button type="button" class="crm2-subchip${state.profileTimelineFilter === 'profile' ? ' active' : ''}" data-crm2-tl-filter="profile">站内行为 <b>${tlCatCounts.profile}</b></button>` : ''}
+                ${tlCatCounts.wa ? `<button type="button" class="crm2-subchip${state.profileTimelineFilter === 'wa' ? ' active' : ''}" data-crm2-tl-filter="wa">WhatsApp <b>${tlCatCounts.wa}</b></button>` : ''}
+              </div>`
+            : ''}
+          <div class="crm2-timeline" id="crm2-tl-list">
+            ${tlList.length ? tlList.map((e) => `<div class="crm2-tl-row" data-crm2-tl-cat="${tlBucketOf(e.category)}"><span class="crm2-muted">${esc(fmtTime(e.occurredAt))}</span> <strong>${esc(e.title)}</strong> ${esc(e.detail)}</div>`).join('') : '<div class="crm2-muted">暂无时间线记录</div>'}
+          </div>
+          <div class="crm2-muted crm2-subfilter-empty" id="crm2-tl-filter-empty" hidden>该分类暂无时间线记录</div>
         </div>
-      </div>
-
-      ${legacyQualHtml}
-
-      ${isSupervisorOrAdmin()
-        ? `<div class="crm2-card crm2-danger-zone">
-            <div>
-              <strong>物理移除客户档案（测试号 / 无效数据）</strong>
-              <div class="crm2-muted">将从统一客户库彻底物理清除 <b>${1 + (c.linkedIdentities || []).length}</b> 份档案、<b>${formalOrders.length}</b> 笔订单、<b>${(c.orders || []).length - formalOrders.length}</b> 笔弃单及全部足迹/待办/通知（不影响手机端 WhatsApp 历史）。</div>
-              ${(c.linkedIdentities || []).length ? `<div class="crm2-danger-warn">注意：当前包含 ${c.linkedIdentities.length} 份已关联身份，删除将移除整个集群；如混入真实客户，请先在上方「已关联身份」中解除绑定。</div>` : ''}
-            </div>
-            <button type="button" class="crm2-btn crm2-btn-danger crm2-btn-sm" id="crm2-btn-delete-customer">物理移除</button>
-          </div>`
-        : ''}
+      </section>
     `;
+
+    const switchProfileTab = (nextTab, { scrollToBar = false } = {}) => {
+      const target = ['overview', 'orders', 'footprint', 'info', 'timeline', 'all'].includes(nextTab) ? nextTab : 'overview';
+      state.profileTab = target;
+      box.querySelectorAll('[data-crm2-tab-panel]').forEach((panel) => {
+        panel.hidden = !(target === 'all' || panel.dataset.crm2TabPanel === target);
+      });
+      box.querySelectorAll('.crm2-ptab[data-crm2-profile-tab]').forEach((btn) => {
+        const isAct = btn.dataset.crm2ProfileTab === target;
+        btn.classList.toggle('active', isAct);
+        btn.setAttribute('aria-selected', isAct ? 'true' : 'false');
+      });
+      const allBtn = box.querySelector('.crm2-ptab-all');
+      if (allBtn) {
+        const isAll = target === 'all';
+        allBtn.classList.toggle('active', isAll);
+        allBtn.dataset.crm2ProfileTab = isAll ? 'overview' : 'all';
+        allBtn.setAttribute('aria-pressed', isAll ? 'true' : 'false');
+        allBtn.textContent = isAll ? '收起为分栏' : '展开全部';
+      }
+      if (scrollToBar) {
+        box.scrollTop = 0;
+      }
+    };
+
+    const applyOrderSubFilter = (nextF) => {
+      const f = ['all', 'active', 'abandoned', 'delivered'].includes(nextF) ? nextF : 'all';
+      state.profileOrderFilter = f;
+      box.querySelectorAll('[data-crm2-ord-filter]').forEach((b) => b.classList.toggle('active', b.dataset.crm2OrdFilter === f));
+      const wrap = box.querySelector('#crm2-orders-list-wrap');
+      if (!wrap) return;
+      let vis = 0;
+      wrap.querySelectorAll('.crm2-abandoned-card').forEach((el) => {
+        const show = f === 'all' || f === 'abandoned';
+        el.hidden = !show;
+        if (show) vis += 1;
+      });
+      wrap.querySelectorAll('.crm2-order-card[data-crm2-ord-bucket]').forEach((el) => {
+        const bk = el.dataset.crm2OrdBucket;
+        const show = f === 'all' || bk === f;
+        el.hidden = !show;
+        if (show) vis += 1;
+      });
+      const emptyEl = box.querySelector('#crm2-ord-filter-empty');
+      if (emptyEl) emptyEl.hidden = (formalOrders.length + abandonedList.length === 0) || vis > 0;
+    };
+
+    const applyTimelineSubFilter = (nextF) => {
+      const f = ['all', 'order', 'tracking', 'profile', 'wa'].includes(nextF) ? nextF : 'all';
+      state.profileTimelineFilter = f;
+      box.querySelectorAll('[data-crm2-tl-filter]').forEach((b) => b.classList.toggle('active', b.dataset.crm2TlFilter === f));
+      const wrap = box.querySelector('#crm2-tl-list');
+      if (!wrap) return;
+      let vis = 0;
+      wrap.querySelectorAll('[data-crm2-tl-cat]').forEach((el) => {
+        const show = f === 'all' || el.dataset.crm2TlCat === f;
+        el.hidden = !show;
+        if (show) vis += 1;
+      });
+      const emptyEl = box.querySelector('#crm2-tl-filter-empty');
+      if (emptyEl) emptyEl.hidden = tlList.length === 0 || vis > 0;
+    };
+
+    applyOrderSubFilter(state.profileOrderFilter);
+    applyTimelineSubFilter(state.profileTimelineFilter);
+
+    box.querySelectorAll('[data-crm2-profile-tab]').forEach((btn) => {
+      btn.addEventListener('click', () => switchProfileTab(btn.dataset.crm2ProfileTab, { scrollToBar: true }));
+    });
+    box.querySelectorAll('[data-crm2-jump-tab]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        switchProfileTab(btn.dataset.crm2JumpTab, { scrollToBar: true });
+        if (btn.dataset.crm2JumpOrd) applyOrderSubFilter(btn.dataset.crm2JumpOrd);
+      });
+    });
+    box.querySelectorAll('[data-crm2-ord-filter]').forEach((btn) => {
+      btn.addEventListener('click', () => applyOrderSubFilter(btn.dataset.crm2OrdFilter));
+    });
+    box.querySelectorAll('[data-crm2-tl-filter]').forEach((btn) => {
+      btn.addEventListener('click', () => applyTimelineSubFilter(btn.dataset.crm2TlFilter));
+    });
+    box.querySelector('[data-crm2-refresh-fp-alt]')?.addEventListener('click', () => {
+      box.querySelector('#crm2-btn-refresh-fp')?.click();
+    });
+    box.querySelector('[data-crm2-link-open-alt]')?.addEventListener('click', () => {
+      box.querySelector('#crm2-btn-link-open')?.click();
+    });
 
     box.querySelector('#crm2-btn-open-wa')?.addEventListener('click', () => openWhatsAppForCustomer(c));
     box.querySelector('#crm2-btn-schedule-followup')?.addEventListener('click', () => {
@@ -2209,7 +2430,8 @@
       }
     });
     box.querySelector('#crm2-btn-jump-orders')?.addEventListener('click', () => {
-      box.querySelector('#crm2-orders-card')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      switchProfileTab('orders', { scrollToBar: true });
+      applyOrderSubFilter('all');
     });
     box.querySelector('[data-crm2-pick-rank]')?.addEventListener('click', (e) => {
       e.stopPropagation();
@@ -2445,13 +2667,14 @@
       state.pendingFocus = '';
       requestAnimationFrame(() => {
         if (pf === 'notes') {
+          switchProfileTab('overview');
           const ta = box.querySelector('#crm2-edit-notes');
           if (ta) {
             ta.scrollIntoView({ behavior: 'smooth', block: 'center' });
             ta.focus({ preventScroll: true });
           }
         } else if (pf === 'orders') {
-          box.querySelector('#crm2-orders-card')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+          switchProfileTab('orders', { scrollToBar: true });
         }
       });
     }

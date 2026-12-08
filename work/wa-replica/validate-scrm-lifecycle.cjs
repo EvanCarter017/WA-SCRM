@@ -843,7 +843,7 @@ assert(moduleSource.includes('function lcSearchMatch(') && moduleSource.includes
 assert(openwaSource.includes('waToggleHideTrans') && read(path.join(__dirname, 'fidelity-master.js')).includes('toggleHideTrans'), 'TRANSLATION DISPLAY GATE: one-click hide/show translation toggle must exist in employee and master chat headers');
 // 9) Unified customer profile & full-trajectory logistics gate (T-12: single drawer + merge guard + refresh wiring)
 assert(moduleSource.includes('window.WA_CRM_V2.openForLocalCustomer') && moduleSource.includes('window.WA_OPEN_FOLLOWUP'), 'UNIFIED PROFILE GATE: fidelity-lifecycle.js openProfile must route directly to WA_CRM_V2.openForLocalCustomer');
-assert(crmV2Source.includes('openForLocalCustomer') && crmV2Source.includes('data-crm2-transit-overview') && crmV2Source.includes('data-crm2-refresh-track') && crmV2Source.includes('data-crm2-legacy-qual'), 'UNIFIED PROFILE GATE: fidelity-crm-v2.js must render in-transit logistics overview, refresh button and read-only legacy qual archive');
+assert(crmV2Source.includes('openForLocalCustomer') && crmV2Source.includes('data-crm2-transit-overview') && crmV2Source.includes('data-crm2-refresh-track') && crmV2Source.includes('data-crm2-legacy-qual') && crmV2Source.includes('data-crm2-profile-tabs'), 'UNIFIED PROFILE GATE: fidelity-crm-v2.js must render tabbed profile modules, in-transit logistics overview, refresh button and read-only legacy qual archive');
 assert(read(path.join(__dirname, 'crm-hub-service.cjs')).includes('mergeShipmentsPreservingHistory'), 'LOGISTICS GATE: crm-hub-service.cjs must protect shipment events[] with mergeShipmentsPreservingHistory');
 for (const [fname, src] of [
   ['build-fidelity.cjs', read(path.join(__dirname, 'build-fidelity.cjs'))],

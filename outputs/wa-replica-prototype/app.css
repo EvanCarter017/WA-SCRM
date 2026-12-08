@@ -5489,6 +5489,53 @@ svg.tech-viz-ring { width:var(--fid-px-72); height:var(--fid-px-72); min-width:v
 .crm2-legacy-qual-grid dt { font-size: var(--fid-px-11); color: #64748b; font-weight: 600; }
 .crm2-legacy-qual-grid dd { margin: var(--fid-px-2) 0 0; font-size: var(--fid-px-12); color: #1e293b; overflow-wrap: anywhere; }
 
+/* ---- Modular Tabbed Profile Drawer ---- */
+.crm2-hero-card.is-compact { padding: var(--fid-px-13) var(--fid-px-16) var(--fid-px-12); }
+.crm2-hero-card.is-compact .crm2-hero-top { margin-bottom: var(--fid-px-10); gap: var(--fid-px-10); align-items: center; }
+.crm2-hero-id-text { min-width: 0; }
+.crm2-hero-email { max-width: var(--fid-px-220); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; display: inline-block; vertical-align: bottom; }
+.crm2-btn-xs { height: var(--fid-px-20); padding: 0 var(--fid-px-6); font-size: var(--fid-px-11); border-radius: var(--fid-px-5); line-height: 1; }
+.crm2-hero-stats { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: var(--fid-px-8); padding-top: var(--fid-px-10); border-top: var(--fid-px-1) solid #e9eef6; }
+.crm2-hstat { display: flex; flex-direction: column; align-items: flex-start; gap: var(--fid-px-2); padding: var(--fid-px-7) var(--fid-px-10); border-radius: var(--fid-px-9); border: var(--fid-px-1) solid #e5ebf4; background: #ffffff; cursor: pointer; text-align: left; transition: border-color .14s ease, background .14s ease, transform .1s ease; min-width: 0; }
+.crm2-hstat:hover { border-color: #93c5fd; background: #f8fbff; }
+.crm2-hstat span { font-size: var(--fid-px-11); color: #64748b; font-weight: 500; }
+.crm2-hstat strong { font-size: var(--fid-px-13); color: #0f172a; font-weight: 700; font-variant-numeric: tabular-nums; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 100%; }
+.crm2-hstat.is-active { border-color: #bfdbfe; background: #eff6ff; }
+.crm2-hstat.is-active strong { color: #1d4ed8; }
+.crm2-hstat.is-alert { border-color: #fda4af; background: #fff1f2; }
+.crm2-hstat.is-alert strong { color: #be123c; }
+.crm2-hstat.is-warn { border-color: #fcd34d; background: #fffbeb; }
+.crm2-hstat.is-warn strong { color: #b45309; }
+
+.crm2-profile-tabs { position: sticky; top: var(--fid-px-neg-16); z-index: 6; margin: var(--fid-px-neg-2) var(--fid-px-neg-20) 0; padding: var(--fid-px-8) var(--fid-px-20); background: rgba(244, 246, 251, .95); backdrop-filter: blur(var(--fid-px-8)); border-bottom: var(--fid-px-1) solid #dfe6f0; display: flex; align-items: center; justify-content: space-between; gap: var(--fid-px-8); flex-wrap: nowrap; }
+.crm2-profile-tab-group { display: flex; align-items: center; gap: var(--fid-px-4); overflow-x: auto; scrollbar-width: none; padding: var(--fid-px-3); background: #e9eef6; border-radius: var(--fid-px-10); min-width: 0; }
+.crm2-profile-tab-group::-webkit-scrollbar { display: none; }
+.crm2-ptab { position: relative; display: inline-flex; align-items: center; gap: var(--fid-px-5); height: var(--fid-px-30); padding: 0 var(--fid-px-11); border: 0; border-radius: var(--fid-px-7); background: transparent; color: #475569; font-size: var(--fid-px-12p5); font-weight: 600; cursor: pointer; white-space: nowrap; transition: background .14s ease, color .14s ease, box-shadow .14s ease; }
+.crm2-ptab:hover { color: #0f172a; background: rgba(255, 255, 255, .55); }
+.crm2-ptab.active { background: #ffffff; color: #0f172a; box-shadow: 0 var(--fid-px-1) var(--fid-px-3) rgba(15, 23, 42, .1), 0 0 0 var(--fid-px-1) rgba(148, 163, 184, .18); }
+.crm2-ptab b { display: inline-flex; align-items: center; justify-content: center; min-width: var(--fid-px-17); height: var(--fid-px-17); padding: 0 var(--fid-px-5); border-radius: var(--fid-px-999); background: #dfe6f0; color: #334155; font-size: var(--fid-px-10p5); font-weight: 700; font-variant-numeric: tabular-nums; }
+.crm2-ptab.active b { background: #e0edff; color: #1d4ed8; }
+.crm2-ptab-dot { width: var(--fid-px-6); height: var(--fid-px-6); border-radius: var(--fid-px-999); background: #e11d48; flex: none; box-shadow: 0 0 0 var(--fid-px-2) #ffe4e6; }
+.crm2-ptab-all { flex: none; height: var(--fid-px-30); padding: 0 var(--fid-px-10); border-radius: var(--fid-px-8); border: var(--fid-px-1) solid #d5dce8; background: #ffffff; color: #475569; font-size: var(--fid-px-11p5); font-weight: 600; cursor: pointer; white-space: nowrap; transition: all .14s ease; }
+.crm2-ptab-all:hover { border-color: #93c5fd; color: #1d4ed8; background: #f8fbff; }
+.crm2-ptab-all.active { border-color: #2563eb; background: #eff6ff; color: #1d4ed8; }
+
+.crm2-tab-panel { display: flex; flex-direction: column; gap: var(--fid-px-12); min-width: 0; }
+.crm2-tab-panel[hidden] { display: none !important; }
+.crm2-tab-panel > .crm2-legacy-qual { margin-top: 0; }
+.crm2-subfilter-row { display: flex; align-items: center; flex-wrap: wrap; gap: var(--fid-px-6); margin-bottom: var(--fid-px-10); }
+.crm2-subchip { display: inline-flex; align-items: center; gap: var(--fid-px-4); height: var(--fid-px-26); padding: 0 var(--fid-px-10); border-radius: var(--fid-px-999); border: var(--fid-px-1) solid #dbe2ee; background: #f8fafc; color: #475569; font-size: var(--fid-px-11p5); font-weight: 600; cursor: pointer; transition: all .12s ease; }
+.crm2-subchip:hover { border-color: #93c5fd; color: #1d4ed8; background: #eff6ff; }
+.crm2-subchip.active { border-color: #2563eb; background: #2563eb; color: #ffffff; }
+.crm2-subchip b { font-size: var(--fid-px-10p5); font-weight: 700; opacity: .82; font-variant-numeric: tabular-nums; }
+.crm2-subfilter-empty { text-align: center; padding: var(--fid-px-18) var(--fid-px-12); background: #f8fafc; border: var(--fid-px-1) dashed #cbd5e1; border-radius: var(--fid-px-9); }
+.crm2-order-card[hidden], .crm2-abandoned-card[hidden], .crm2-tl-row[hidden] { display: none !important; }
+@media (max-width: 680px) {
+  .crm2-hero-stats { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .crm2-profile-tabs { margin: var(--fid-px-neg-2) var(--fid-px-neg-12) 0; padding: var(--fid-px-8) var(--fid-px-12); }
+  .crm2-ptab { padding: 0 var(--fid-px-9); font-size: var(--fid-px-12); }
+}
+
 .dash {
   --dash-ink: var(--color-text);
   --dash-muted: var(--color-text-muted);
