@@ -1,7 +1,7 @@
 'use strict';
 // Plan 093: signed server-to-server API for the VialCove Mail Center.
 const crypto = require('node:crypto');
-const { verifyHmacRequest } = require('./crm-hub-shared.cjs');
+const { verifyHmacRequest, normalizeMediaBuyer } = require('./crm-hub-shared.cjs');
 
 const PREFIX = '/api/mail-sync/';
 const ROUTES = new Set(['customers', 'suppressions', 'todos']);
@@ -123,7 +123,7 @@ function createMailSyncApi({ db, secret }) {
     const email = normEmail(body.email);
     const ref = String(body.ticket_ref || '').trim().slice(0, 200);
     if (!email || !ref || body.intent !== 'BUY_QUOTE') return { status: 422, out: { ok: false, code: 'INVALID_REQUEST' } };
-    const cust = db.prepare(`SELECT id FROM crm_customers WHERE lower(trim(primary_email)) = ? ORDER BY id LIMIT 1`).get(email);
+    const cust = db.prepare(`SELECT id, assigned_owner FROM crm_customers WHERE lower(trim(primary_email)) = ? ORDER BY id LIMIT 1`).get(email);
     if (!cust) return { status: 200, out: { ok: true, created: false, reason: 'NO_CUSTOMER' } };
     const existing = db.prepare(`
       SELECT id FROM crm_todos
@@ -141,12 +141,21 @@ function createMailSyncApi({ db, secret }) {
       ticketRef: ref,
       summary: String(body.summary_zh || '').slice(0, 1000),
     });
+    let site = normalizeMediaBuyer(cust.assigned_owner);
+    if (!site) {
+      const tp = db.prepare(`
+        SELECT site_id FROM crm_wa_touchpoints
+        WHERE customer_id = ? AND trim(COALESCE(site_id, '')) <> ''
+        ORDER BY last_message_at DESC LIMIT 1
+      `).get(cust.id);
+      site = tp ? String(tp.site_id).trim() : '';
+    }
     const id = `todo_ms_${crypto.randomBytes(10).toString('hex')}`;
     db.prepare(`
       INSERT INTO crm_todos(id, customer_id, store_id, assigned_site, kind, status, priority, badge,
                             activated_at, title, detail_json, created_at, updated_at)
-      VALUES (?, ?, '', '', 'manual', 'active', 'high', '邮件高意向', ?, ?, ?, ?, ?)
-    `).run(id, cust.id, occurredAt, title, detail, nowIso, nowIso);
+      VALUES (?, ?, '', ?, 'manual', 'active', 'high', '邮件高意向', ?, ?, ?, ?, ?)
+    `).run(id, cust.id, site, occurredAt, title, detail, nowIso, nowIso);
     return { status: 200, out: { ok: true, created: true, todo_id: id } };
   }
 

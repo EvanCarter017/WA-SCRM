@@ -145,3 +145,31 @@ test('todos: created once per ticket_ref, NO_CUSTOMER, priority and badge, other
     assert.equal(snapshot(s.db, watch), before);
   } finally { s.cleanup(); }
 });
+
+test('todos: assigned_site from owner, else latest touchpoint, else empty; visible to a bound user', async () => {
+  const s = setup();
+  try {
+    const mk = (ref, email) => call(s.api, 'POST', '/api/mail-sync/todos', { body: { email, intent: 'BUY_QUOTE', ticket_ref: ref, occurred_at: '2026-01-05T00:00:00Z' } });
+    const site = (r) => s.db.prepare(`SELECT assigned_site, store_id FROM crm_todos WHERE id = ?`).get(r.json.todo_id);
+    s.addCust('o1', 'owner@example.com');
+    s.db.prepare(`UPDATE crm_customers SET assigned_owner = ' guanghui ' WHERE id = 'o1'`).run();
+    s.db.prepare(`INSERT INTO crm_wa_touchpoints(customer_id, site_id, wa_chat_id, last_message_at) VALUES ('o1','other','c','2026-01-09T00:00:00Z')`).run();
+    const a = site(await mk('A', 'owner@example.com'));
+    assert.equal(a.assigned_site, 'guanghui'); assert.equal(a.store_id, '');
+
+    s.addCust('t1', 'tp@example.com');
+    s.db.prepare(`INSERT INTO crm_wa_touchpoints(customer_id, site_id, wa_chat_id, last_message_at) VALUES ('t1','old','c1','2026-01-01T00:00:00Z'), ('t1','newest','c2','2026-01-08T00:00:00Z')`).run();
+    assert.equal(site(await mk('B', 'tp@example.com')).assigned_site, 'newest');
+
+    s.addCust('n1', 'none@example.com');
+    assert.equal(site(await mk('C', 'none@example.com')).assigned_site, '');
+
+    // same WHERE shape as listTodos for a store-bound user
+    const visible = (userSite) => s.db.prepare(`
+      SELECT t.id FROM crm_todos t JOIN crm_customers c ON c.id = t.customer_id
+      WHERE t.status = 'active' AND (0 OR t.assigned_site = ?)`).all(userSite).map((r) => r.id);
+    assert.equal(visible('guanghui').length, 1);
+    assert.equal(visible('newest').length, 1);
+    assert.equal(visible('default').length, 0);
+  } finally { s.cleanup(); }
+});
