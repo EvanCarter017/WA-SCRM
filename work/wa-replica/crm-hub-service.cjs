@@ -277,6 +277,13 @@ function clusterMeetsCTier(fps) {
   return totalDwell > DWELL_THRESHOLD_SEC && seenProducts.size > VIEWED_PRODUCTS_THRESHOLD;
 }
 
+const ANON_PAID_NAME_PREFIX = '待绑定付款单 · ';
+
+function isAnonymousPlaceholderName(name, id) {
+  const n = String(name || '').trim();
+  return !n || n === id || n.startsWith(ANON_PAID_NAME_PREFIX);
+}
+
 function isRealPaidOrderRow(o) {
   if (!o) return false;
   const kind = o.record_kind ?? o.recordKind ?? 'order';
@@ -1531,7 +1538,7 @@ function createCrmHubService(db, opts = {}) {
       const existing = db.prepare(`SELECT * FROM crm_customers WHERE id = ?`).get(targetId);
       const mergedTags = Array.from(new Set([...safeJsonParse(existing.tags_json, []), ...incomingTags]));
       const nextName =
-        displayName && (!existing.name || existing.name === existing.primary_phone || existing.name === existing.primary_email || existing.name === existing.id)
+        displayName && (!existing.name || existing.name === existing.primary_phone || existing.name === existing.primary_email || isAnonymousPlaceholderName(existing.name, existing.id))
           ? displayName
           : existing.name || displayName;
       db.prepare(`
@@ -1626,7 +1633,7 @@ function createCrmHubService(db, opts = {}) {
         matchedIds.add(resolveCluster(r.customer_id).rootId);
       }
     }
-    for (const r of db.prepare(`SELECT id FROM crm_customers WHERE name LIKE ? OR primary_email LIKE ? OR primary_phone LIKE ? LIMIT 20`).all(like, like, like)) {
+    for (const r of db.prepare(`SELECT id FROM crm_customers WHERE id LIKE ? OR name LIKE ? OR primary_email LIKE ? OR primary_phone LIKE ? LIMIT 20`).all(like, like, like, like)) {
       matchedIds.add(resolveCluster(r.id).rootId);
     }
 
@@ -1638,7 +1645,7 @@ function createCrmHubService(db, opts = {}) {
       const members = db.prepare(`SELECT * FROM crm_customers WHERE id IN (${ph})`).all(...memberIds);
       const root = members.find((m) => m.id === rootId) || members[0];
       const recentOrders = db.prepare(`
-        SELECT oms_order_id, order_number, store_id, store_domain, order_status, fulfillment_status, amount, currency, placed_at
+        SELECT oms_order_id, record_kind, order_relation_type, order_number, store_id, store_domain, order_status, fulfillment_status, amount, currency, placed_at
         FROM scrm_orders_mirror
         WHERE customer_id IN (${ph})
         ORDER BY COALESCE(placed_at, synced_at) DESC
@@ -1649,6 +1656,8 @@ function createCrmHubService(db, opts = {}) {
       out.push({
         customerId: rootId,
         name: root.name,
+        tier: getClusterTier(root, members),
+        isUnboundPayment: Boolean(phones.length === 0 && emails.length === 0 && recentOrders.some(isRealPaidOrderRow)),
         primaryPhone: phones[0] || null,
         primaryEmail: emails[0] || null,
         phones,
@@ -1667,6 +1676,55 @@ function createCrmHubService(db, opts = {}) {
       });
     }
     return out.slice(0, 20);
+  }
+
+  function reclaimEmptyAnonymousShell(oldCid, keepClusterRootId = '', nowIso = new Date().toISOString()) {
+    if (!oldCid) return false;
+    const oldCust = db.prepare(`SELECT id, name, primary_phone, primary_email, notes FROM crm_customers WHERE id = ?`).get(oldCid);
+    const isEmptyShell = Boolean(
+      oldCust &&
+      !normalizePhone(oldCust.primary_phone) &&
+      !normalizeEmail(oldCust.primary_email) &&
+      isAnonymousPlaceholderName(oldCust.name, oldCust.id) &&
+      (!oldCust.notes || !String(oldCust.notes).trim())
+    );
+    if (!isEmptyShell) return false;
+    const hasCoreRef =
+      Number(db.prepare(`SELECT COUNT(*) AS n FROM crm_customer_identities WHERE customer_id = ?`).get(oldCid)?.n || 0) > 0 ||
+      Number(db.prepare(`SELECT COUNT(*) AS n FROM scrm_orders_mirror WHERE customer_id = ?`).get(oldCid)?.n || 0) > 0 ||
+      Number(db.prepare(`SELECT COUNT(*) AS n FROM legacy_manual_orders WHERE customer_id = ?`).get(oldCid)?.n || 0) > 0 ||
+      Number(db.prepare(`SELECT COUNT(*) AS n FROM crm_email_threads WHERE customer_id = ?`).get(oldCid)?.n || 0) > 0 ||
+      Number(db.prepare(`SELECT COUNT(*) AS n FROM crm_wa_touchpoints WHERE customer_id = ?`).get(oldCid)?.n || 0) > 0;
+    if (hasCoreRef) return false;
+
+    const activeLinks = db.prepare(`
+      SELECT id, primary_customer_id, linked_customer_id
+      FROM crm_identity_links
+      WHERE (primary_customer_id = ? OR linked_customer_id = ?) AND unlinked_at IS NULL
+    `).all(oldCid, oldCid);
+    if (activeLinks.length > 0) {
+      // Only reclaim linked anonymous shells when every active link simply attached oldCid as a child of keepClusterRootId.
+      const canDropRedundantLinks = Boolean(
+        keepClusterRootId &&
+        activeLinks.every((l) => l.linked_customer_id === oldCid && resolveCluster(l.primary_customer_id).rootId === keepClusterRootId)
+      );
+      if (!canDropRedundantLinks) return false;
+      for (const l of activeLinks) {
+        db.prepare(`UPDATE crm_identity_links SET unlinked_at = ? WHERE id = ?`).run(nowIso, l.id);
+      }
+    }
+
+    db.prepare(`DELETE FROM crm_tier_events WHERE customer_id = ?`).run(oldCid);
+    db.prepare(`DELETE FROM crm_timeline_events WHERE customer_id = ?`).run(oldCid);
+    db.prepare(`DELETE FROM crm_notifications WHERE customer_id = ?`).run(oldCid);
+    db.prepare(`DELETE FROM crm_todos WHERE customer_id = ?`).run(oldCid);
+    db.prepare(`DELETE FROM crm_store_touchpoints WHERE customer_id = ?`).run(oldCid);
+    db.prepare(`DELETE FROM crm_customer_fingerprints WHERE customer_id = ?`).run(oldCid);
+    db.prepare(`DELETE FROM crm_customer_agent_profiles WHERE customer_id = ?`).run(oldCid);
+    db.prepare(`DELETE FROM crm_customer_collaborators WHERE customer_id = ?`).run(oldCid);
+    db.prepare(`DELETE FROM crm_revisit_throttle WHERE customer_id = ?`).run(oldCid);
+    db.prepare(`DELETE FROM crm_customers WHERE id = ?`).run(oldCid);
+    return true;
   }
 
   function linkIdentities({ primaryCustomerId, linkedCustomerId, actor, reason = 'manual_merge', force = false }) {
@@ -1688,8 +1746,10 @@ function createCrmHubService(db, opts = {}) {
     // Conflict check: does linked cluster already carry a DIFFERENT WhatsApp phone than primary cluster?
     const pPh = primaryCluster.memberIds.map(() => '?').join(', ');
     const lPh = linkedCluster.memberIds.map(() => '?').join(', ');
-    const primaryPhones = db.prepare(`SELECT DISTINCT primary_phone FROM crm_customers WHERE id IN (${pPh}) AND primary_phone IS NOT NULL`).all(...primaryCluster.memberIds).map((r) => r.primary_phone);
-    const linkedPhones = db.prepare(`SELECT DISTINCT primary_phone FROM crm_customers WHERE id IN (${lPh}) AND primary_phone IS NOT NULL`).all(...linkedCluster.memberIds).map((r) => r.primary_phone);
+    const primaryRows = db.prepare(`SELECT id, name, primary_phone, primary_email FROM crm_customers WHERE id IN (${pPh})`).all(...primaryCluster.memberIds);
+    const linkedRows = db.prepare(`SELECT id, name, primary_phone, primary_email FROM crm_customers WHERE id IN (${lPh})`).all(...linkedCluster.memberIds);
+    const primaryPhones = Array.from(new Set(primaryRows.map((r) => r.primary_phone).filter(Boolean)));
+    const linkedPhones = Array.from(new Set(linkedRows.map((r) => r.primary_phone).filter(Boolean)));
     const conflictingPhone = linkedPhones.find((p) => primaryPhones.length > 0 && !primaryPhones.includes(p));
     if (conflictingPhone && !force) {
       return {
@@ -1700,8 +1760,28 @@ function createCrmHubService(db, opts = {}) {
       };
     }
 
+    // Auto-orient anonymous payment-link placeholder under the real identified customer so linking from either
+    // drawer never overwrites a real customer's display identity with "待绑定付款单 · ..." / "cust_xxxx".
+    const primaryRootRow = primaryRows.find((r) => r.id === primaryCluster.rootId) || primaryRows[0];
+    const primaryEmails = primaryRows.map((r) => r.primary_email).filter(Boolean);
+    const linkedEmails = linkedRows.map((r) => r.primary_email).filter(Boolean);
+    const primaryIsAnonPlaceholder = Boolean(
+      primaryRootRow &&
+      primaryPhones.length === 0 &&
+      primaryEmails.length === 0 &&
+      isAnonymousPlaceholderName(primaryRootRow.name, primaryRootRow.id)
+    );
+    const linkedHasRealIdentity = linkedPhones.length > 0 || linkedEmails.length > 0;
+    let effectivePrimary = primaryCluster;
+    let effectiveLinked = linkedCluster;
+    if (primaryIsAnonPlaceholder && linkedHasRealIdentity && (!actor || canUserAccessCustomer(actor, linkedCluster.rootId))) {
+      effectivePrimary = linkedCluster;
+      effectiveLinked = primaryCluster;
+    }
+
     const nowIso = new Date().toISOString();
     const linkId = `lnk_${crypto.randomUUID().replace(/-/g, '')}`;
+    let resolvedAbandonedCount = 0;
     withTransaction(db, () => {
       db.prepare(`
         INSERT INTO crm_identity_links(
@@ -1709,26 +1789,84 @@ function createCrmHubService(db, opts = {}) {
         ) VALUES (?, ?, ?, ?, ?, ?, ?)
       `).run(
         linkId,
-        primaryCluster.rootId,
-        linkedCluster.rootId,
+        effectivePrimary.rootId,
+        effectiveLinked.rootId,
         actor?.username || 'system',
         actor?.name || actor?.username || 'system',
         reason,
         nowIso
       );
+
+      // Reconcile open abandoned checkouts & abandoned_checkout todos when a linked external payment-link
+      // order satisfies an earlier abandoned checkout within [-5m, +14d] (same store preferred, cross-store
+      // allowed on explicit manual merge because media buyers may pull PayPal links on a separate store).
+      const mergedIds = Array.from(new Set([...effectivePrimary.memberIds, ...effectiveLinked.memberIds]));
+      const mPh = mergedIds.map(() => '?').join(', ');
+      const mergedOrders = db.prepare(`
+        SELECT oms_order_id, customer_id, record_kind, store_id, order_number, order_status, order_relation_type,
+               amount, converted_order_id, paid_at, placed_at, synced_at
+        FROM scrm_orders_mirror
+        WHERE customer_id IN (${mPh})
+      `).all(...mergedIds);
+      const realPaidOrders = mergedOrders.filter(isRealPaidOrderRow);
+      if (realPaidOrders.length > 0) {
+        const findMatchingPaid = (abStoreId, abMs) => {
+          const inWindow = realPaidOrders.filter((p) => {
+            const pMs = parseIsoMs(p.paid_at || p.placed_at || p.synced_at);
+            if (!abMs || !pMs) return true;
+            return pMs >= abMs - ABANDONED_CLOCK_SKEW_MS && (pMs - abMs) <= FOURTEEN_DAYS_MS;
+          });
+          if (!inWindow.length) return null;
+          return inWindow.find((p) => abStoreId && p.store_id === abStoreId) || inWindow[0];
+        };
+
+        for (const ab of mergedOrders) {
+          if (ab.record_kind !== 'abandoned' || ab.converted_order_id) continue;
+          const abMs = parseIsoMs(ab.placed_at || ab.synced_at);
+          const matchedPaid = findMatchingPaid(ab.store_id, abMs);
+          if (matchedPaid) {
+            db.prepare(`
+              UPDATE scrm_orders_mirror
+              SET converted_order_id = ?, synced_at = ?
+              WHERE oms_order_id = ? AND (converted_order_id IS NULL OR converted_order_id = '')
+            `).run(matchedPaid.oms_order_id, nowIso, ab.oms_order_id);
+            resolvedAbandonedCount += 1;
+          }
+        }
+
+        const openAbTodos = db.prepare(`
+          SELECT t.id, t.store_id, t.created_at, o.placed_at AS ab_placed_at
+          FROM crm_todos t
+          LEFT JOIN scrm_orders_mirror o ON o.oms_order_id = t.ref_order_id
+          WHERE t.kind = 'abandoned_checkout' AND t.status IN ('pending_cooldown', 'active')
+            AND t.customer_id IN (${mPh})
+        `).all(...mergedIds);
+        for (const t of openAbTodos) {
+          const abMs = parseIsoMs(t.ab_placed_at || t.created_at);
+          const matchedPaid = findMatchingPaid(t.store_id, abMs);
+          if (matchedPaid) {
+            db.prepare(`
+              UPDATE crm_todos
+              SET status = 'auto_resolved_by_payment', resolved_at = ?, resolved_reason = ?, updated_at = ?
+              WHERE id = ?
+            `).run(nowIso, `Linked paid order ${matchedPaid.order_number || matchedPaid.oms_order_id}`, nowIso, t.id);
+          }
+        }
+      }
+
       addTimeline({
-        customerId: primaryCluster.rootId,
+        customerId: effectivePrimary.rootId,
         category: 'merge',
         title: '人工软关联身份合并',
-        detail: `由 ${actor?.name || actor?.username || 'system'} 关联档案 ${linkedCluster.rootId}`,
+        detail: `由 ${actor?.name || actor?.username || 'system'} 关联档案 ${effectiveLinked.rootId}`,
         actor: actor?.username || 'system',
-        meta: { linkId, linkedCustomerId: linkedCluster.rootId, reason },
+        meta: { linkId, linkedCustomerId: effectiveLinked.rootId, reason, resolvedAbandonedCount },
         occurredAt: nowIso,
       });
     });
 
-    onBroadcast(primaryCluster.rootId, { type: 'customer:updated', customerId: primaryCluster.rootId, reason: 'identity_linked' });
-    return { ok: true, linkId, rootId: primaryCluster.rootId, linkedCustomerId: linkedCluster.rootId };
+    onBroadcast(effectivePrimary.rootId, { type: 'customer:updated', customerId: effectivePrimary.rootId, reason: 'identity_linked' });
+    return { ok: true, linkId, rootId: effectivePrimary.rootId, linkedCustomerId: effectiveLinked.rootId, resolvedAbandonedCount };
   }
 
   function unlinkIdentity({ linkId, actor }) {
@@ -1742,6 +1880,26 @@ function createCrmHubService(db, opts = {}) {
     const nowIso = new Date().toISOString();
     withTransaction(db, () => {
       db.prepare(`UPDATE crm_identity_links SET unlinked_at = ? WHERE id = ?`).run(nowIso, linkId);
+
+      // Lossless restore: revert any abandoned checkout's converted_order_id that pointed to a paid order
+      // on the other side of the now-separated clusters.
+      const sideA = resolveCluster(link.primary_customer_id).memberIds;
+      const sideB = resolveCluster(link.linked_customer_id).memberIds;
+      const clearCrossConverted = (abSideIds, paidSideIds) => {
+        if (!abSideIds.length || !paidSideIds.length) return;
+        const abPh = abSideIds.map(() => '?').join(', ');
+        const paidPh = paidSideIds.map(() => '?').join(', ');
+        db.prepare(`
+          UPDATE scrm_orders_mirror
+          SET converted_order_id = NULL, synced_at = ?
+          WHERE record_kind = 'abandoned'
+            AND customer_id IN (${abPh})
+            AND converted_order_id IN (SELECT oms_order_id FROM scrm_orders_mirror WHERE customer_id IN (${paidPh}))
+        `).run(nowIso, ...abSideIds, ...paidSideIds);
+      };
+      clearCrossConverted(sideA, sideB);
+      clearCrossConverted(sideB, sideA);
+
       addTimeline({
         customerId: link.primary_customer_id,
         category: 'merge',
@@ -2040,13 +2198,36 @@ function createCrmHubService(db, opts = {}) {
     const store = resolveStore(order.storeId || envelope?.storeId, order.storeDomain || envelope?.storeDomain);
     const custIdInfo = order.customerIdentity || {};
     const incomingPhone = normalizePhone(custIdInfo.phone || order.shippingAddress?.phone);
+    const incomingEmail = normalizeEmail(custIdInfo.email);
+    const cleanStoreCid = custIdInfo.storeCustomerId ? String(custIdInfo.storeCustomerId).trim() : null;
+    const incomingName = String(custIdInfo.name || order.shippingAddress?.name || '').trim();
+    const recordKind = order.recordKind || (order.orderStatus === 'abandoned' ? 'abandoned' : 'order');
+    const ordNum = String(order.orderNumber || order.externalOrderId || order.checkoutId || order.id);
+    const ordNumKey = normalizeOrderNumberKey(ordNum);
+    const changeSeq = Number(order.changeSeq || envelope?.changeSeq || 0);
+    const hasIdentity = Boolean(incomingPhone || incomingEmail || cleanStoreCid);
+    const isPaidReal = isRealPaidOrderRow({ ...order, recordKind });
+
     // Skip non-paid internal staff / official Meta checkout tests so they never pollute CRM abandoned counts
-    if (incomingPhone && !isRealPaidOrderRow(order) && isExcludedPhone(incomingPhone, getExcludedPhones())) {
+    if (incomingPhone && !isPaidReal && isExcludedPhone(incomingPhone, getExcludedPhones())) {
       return { ok: true, duplicate: false, ignoredExcluded: true, omsOrderId: order.id };
     }
     const isHistoricalBackfill = Boolean(envelope?.isHistoricalBackfill || order.isHistoricalBackfill);
     const incomingUpdatedAt = toIsoUtc(order.updatedAt || envelope?.occurredAt, nowIso);
     const nowMs = parseIsoMs(nowIso) || Date.now();
+
+    const persistChangeSeq = () => {
+      if (changeSeq > 0) {
+        const curRow = db.prepare(`SELECT value FROM crm_sync_state WHERE key = 'last_oms_cursor'`).get();
+        const prevSeq = curRow ? Number(curRow.value) || 0 : 0;
+        if (changeSeq > prevSeq) {
+          db.prepare(`
+            INSERT INTO crm_sync_state(key, value, updated_at) VALUES ('last_oms_cursor', ?, ?)
+            ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at
+          `).run(String(changeSeq), nowIso);
+        }
+      }
+    };
 
     const outcome = withTransaction(db, () => {
       if (eventId) {
@@ -2060,22 +2241,59 @@ function createCrmHubService(db, opts = {}) {
         );
       }
 
-      const resolved = resolveOrUpsertCustomer({
-        phone: custIdInfo.phone || order.shippingAddress?.phone,
-        email: custIdInfo.email,
-        storeId: store.storeId,
-        storeDomain: store.storeDomain,
-        storeCustomerId: custIdInfo.storeCustomerId,
-        name: custIdInfo.name || order.shippingAddress?.name,
-        address: order.shippingAddress || null,
-        mediaBuyer: normalizeMediaBuyer(order.mediaBuyer) || store.mediaBuyer,
-        nowIso,
-      });
-      const cid = resolved.customerId;
-
+      // Inspect existing order BEFORE resolving/creating a customer so outdated events and repeat updates on
+      // anonymous external PayPal payment-link orders never spawn duplicate cust_xxxx ghost customers!
       const existing = db.prepare(`SELECT * FROM scrm_orders_mirror WHERE oms_order_id = ?`).get(order.id);
       if (existing && !isNewerOrEqual(incomingUpdatedAt, existing.updated_at)) {
-        return { ok: true, duplicate: false, ignoredOutdated: true, customerId: cid, omsOrderId: order.id };
+        return { ok: true, duplicate: false, ignoredOutdated: true, customerId: existing.customer_id, omsOrderId: order.id };
+      }
+
+      // Guard against unpaid/cancelled $0 anonymous external PayPal payment-link stubs (no phone/email/storeCid).
+      if (!hasIdentity && !isPaidReal && recordKind !== 'abandoned') {
+        persistChangeSeq();
+        if (!existing) {
+          return { ok: true, duplicate: false, ignoredAnonymousStub: true, omsOrderId: order.id, changeSeq };
+        }
+        if (!isRealPaidOrderRow(existing) && Number(order.amount || 0) <= 0 && Number(existing.amount || 0) <= 0) {
+          db.prepare(`DELETE FROM scrm_orders_mirror WHERE oms_order_id = ?`).run(order.id);
+          reclaimEmptyAnonymousShell(existing.customer_id, '', nowIso);
+          return { ok: true, duplicate: false, ignoredAnonymousStub: true, cleanedStub: true, omsOrderId: order.id, changeSeq };
+        }
+      }
+
+      let cid = '';
+      if (!hasIdentity && existing?.customer_id) {
+        // Keep anonymous external payment-link order pinned to its existing record on tracking/status updates
+        // so manual links, notes, and tags attached by the agent are never orphaned.
+        cid = existing.customer_id;
+        if (incomingName) {
+          const exCust = db.prepare(`SELECT id, name FROM crm_customers WHERE id = ?`).get(cid);
+          if (exCust && isAnonymousPlaceholderName(exCust.name, exCust.id)) {
+            db.prepare(`UPDATE crm_customers SET name = ?, updated_at = ? WHERE id = ?`).run(incomingName, nowIso, cid);
+          }
+        }
+        if (store.storeDomain) {
+          db.prepare(`
+            INSERT INTO crm_store_touchpoints(customer_id, store_id, store_domain, media_buyer, store_customer_id, first_seen_at, last_seen_at)
+            VALUES (?, ?, ?, ?, NULL, ?, ?)
+            ON CONFLICT(customer_id, store_id) DO UPDATE SET
+              media_buyer = CASE WHEN excluded.media_buyer != '' THEN excluded.media_buyer ELSE crm_store_touchpoints.media_buyer END,
+              last_seen_at = excluded.last_seen_at
+          `).run(cid, store.storeId, store.storeDomain, normalizeMediaBuyer(order.mediaBuyer) || store.mediaBuyer || '', nowIso, nowIso);
+        }
+      } else {
+        const resolved = resolveOrUpsertCustomer({
+          phone: custIdInfo.phone || order.shippingAddress?.phone,
+          email: custIdInfo.email,
+          storeId: store.storeId,
+          storeDomain: store.storeDomain,
+          storeCustomerId: cleanStoreCid,
+          name: incomingName || (!hasIdentity && isPaidReal ? `${ANON_PAID_NAME_PREFIX}${ordNum}` : ''),
+          address: order.shippingAddress || null,
+          mediaBuyer: normalizeMediaBuyer(order.mediaBuyer) || store.mediaBuyer,
+          nowIso,
+        });
+        cid = resolved.customerId;
       }
 
       const prevFulfillment = existing ? existing.fulfillment_status : null;
@@ -2084,10 +2302,6 @@ function createCrmHubService(db, opts = {}) {
       const mergedShipments = mergeShipmentsPreservingHistory(existingShipments, order.shipments, {
         keepExistingWhenEmpty: order.orderStatus !== 'cancelled',
       });
-      const recordKind = order.recordKind || (order.orderStatus === 'abandoned' ? 'abandoned' : 'order');
-      const ordNum = String(order.orderNumber || order.externalOrderId || order.checkoutId || order.id);
-      const ordNumKey = normalizeOrderNumberKey(ordNum);
-      const changeSeq = Number(order.changeSeq || envelope?.changeSeq || 0);
       const snapCluster = resolveCluster(cid);
       const prevRootId = existing?.customer_id ? resolveCluster(existing.customer_id).rootId : '';
       const reassignedCluster = Boolean(prevRootId && snapCluster.rootId && prevRootId !== snapCluster.rootId);
@@ -2255,50 +2469,16 @@ function createCrmHubService(db, opts = {}) {
         nowIso
       );
 
-      // Reclaim temporary empty ghost customer if HQ pushed an order first with empty customerIdentity
-      // and then pushed the same order with real phone/email, moving it to the real customer cluster.
-      if (reassignedCluster && existing?.customer_id) {
-        const oldCid = existing.customer_id;
-        const oldCust = db.prepare(`SELECT id, name, primary_phone, primary_email, notes FROM crm_customers WHERE id = ?`).get(oldCid);
-        const isEmptyShell = Boolean(
-          oldCust &&
-          !normalizePhone(oldCust.primary_phone) &&
-          !normalizeEmail(oldCust.primary_email) &&
-          (!oldCust.name || oldCust.name === oldCust.id) &&
-          (!oldCust.notes || !String(oldCust.notes).trim())
-        );
-        if (isEmptyShell) {
-          const hasAnyRef =
-            Number(db.prepare(`SELECT COUNT(*) AS n FROM crm_customer_identities WHERE customer_id = ?`).get(oldCid)?.n || 0) > 0 ||
-            Number(db.prepare(`SELECT COUNT(*) AS n FROM scrm_orders_mirror WHERE customer_id = ?`).get(oldCid)?.n || 0) > 0 ||
-            Number(db.prepare(`SELECT COUNT(*) AS n FROM legacy_manual_orders WHERE customer_id = ?`).get(oldCid)?.n || 0) > 0 ||
-            Number(db.prepare(`SELECT COUNT(*) AS n FROM crm_email_threads WHERE customer_id = ?`).get(oldCid)?.n || 0) > 0 ||
-            Number(db.prepare(`SELECT COUNT(*) AS n FROM crm_wa_touchpoints WHERE customer_id = ?`).get(oldCid)?.n || 0) > 0 ||
-            Number(db.prepare(`SELECT COUNT(*) AS n FROM crm_identity_links WHERE (primary_customer_id = ? OR linked_customer_id = ?) AND unlinked_at IS NULL`).get(oldCid, oldCid)?.n || 0) > 0;
-          if (!hasAnyRef) {
-            db.prepare(`DELETE FROM crm_tier_events WHERE customer_id = ?`).run(oldCid);
-            db.prepare(`DELETE FROM crm_timeline_events WHERE customer_id = ?`).run(oldCid);
-            db.prepare(`DELETE FROM crm_notifications WHERE customer_id = ?`).run(oldCid);
-            db.prepare(`DELETE FROM crm_todos WHERE customer_id = ?`).run(oldCid);
-            db.prepare(`DELETE FROM crm_store_touchpoints WHERE customer_id = ?`).run(oldCid);
-            db.prepare(`DELETE FROM crm_customer_fingerprints WHERE customer_id = ?`).run(oldCid);
-            db.prepare(`DELETE FROM crm_customer_agent_profiles WHERE customer_id = ?`).run(oldCid);
-            db.prepare(`DELETE FROM crm_customers WHERE id = ?`).run(oldCid);
-          }
-        }
-      }
+      // Reclaim temporary empty ghost/placeholder shell when an order moves onto a real identified customer
+      // (both unlinked shells and shells already soft-linked into the same customer cluster).
+      const reclaimedShell = Boolean(
+        existing?.customer_id &&
+        existing.customer_id !== cid &&
+        reclaimEmptyAnonymousShell(existing.customer_id, snapCluster.rootId, nowIso)
+      );
 
       // Persist monotonic OMS cursor
-      if (changeSeq > 0) {
-        const curRow = db.prepare(`SELECT value FROM crm_sync_state WHERE key = 'last_oms_cursor'`).get();
-        const prevSeq = curRow ? Number(curRow.value) || 0 : 0;
-        if (changeSeq > prevSeq) {
-          db.prepare(`
-            INSERT INTO crm_sync_state(key, value, updated_at) VALUES ('last_oms_cursor', ?, ?)
-            ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at
-          `).run(String(changeSeq), nowIso);
-        }
-      }
+      persistChangeSeq();
 
       // -----------------------------------------------------------------------
       // PRD SCRM-006: Automated Todo Engine (Single-Point Store Owner Assignment)
@@ -2487,7 +2667,7 @@ function createCrmHubService(db, opts = {}) {
       if (!isHistoricalBackfill && !olderThan14d) {
         const ordAmtNum = Number(order.amount || 0);
         const wasRealPaid = Boolean(existing && isRealPaidOrderRow(existing));
-        const isNewlyPaid = !existing || !wasRealPaid || reassignedCluster;
+        const isNewlyPaid = !existing || !wasRealPaid || reassignedCluster || reclaimedShell;
         const isNewAbandoned = !existing || existing.record_kind !== 'abandoned' || reassignedCluster;
         if (
           recordKind === 'order' &&
@@ -2536,7 +2716,7 @@ function createCrmHubService(db, opts = {}) {
       };
     });
 
-    if (!outcome.duplicate && !outcome.ignoredOutdated) {
+    if (!outcome.duplicate && !outcome.ignoredOutdated && !outcome.ignoredAnonymousStub) {
       const rootCid = resolveCluster(outcome.customerId).rootId || outcome.customerId;
       onBroadcast(rootCid, {
         type: 'order:updated',
@@ -3545,6 +3725,7 @@ function createCrmHubService(db, opts = {}) {
 
       if (q) {
         const hay = [
+          root.id,
           root.name,
           ...phones,
           ...emails,
@@ -3568,7 +3749,9 @@ function createCrmHubService(db, opts = {}) {
 
       // Pin priority: 0=logistics_exception (red), 1=logistics_expired (yellow), 2=abandoned_todo, 3=normal
       const pinRank = hasException ? 0 : hasExpired ? 1 : hasAbandonedTodo ? 2 : 3;
+      const isUnlinkedPayment = phones.length === 0 && emails.length === 0 && paidOrders.length > 0;
       const badges = [];
+      if (isUnlinkedPayment) badges.push({ kind: 'unlinked_payment', text: '待绑定付款单' });
       if (hasException) badges.push({ kind: 'exception', text: '物流异常' });
       if (hasExpired) badges.push({ kind: 'expired', text: '物流超时' });
       if (hasEmailReplyTodo) badges.push({ kind: 'email_reply', text: '邮件待回' });

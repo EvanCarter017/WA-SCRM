@@ -4282,6 +4282,8 @@ svg.tech-viz-ring { width:var(--fid-px-72); height:var(--fid-px-72); min-width:v
 .crm2-pill.is-tier { background:#ede9fe; color:#6d28d9; }
 .crm2-pill.is-exception, .crm2-pill.is-refunded, .crm2-pill.is-cancelled { background:#fee2e2; color:#b91c1c; }
 .crm2-pill.is-expired, .crm2-pill.is-abandoned, .crm2-pill.is-pending_payment { background:#fef3c7; color:#b45309; }
+.crm2-pill.is-unlinked_payment { background:#eef2ff; border:var(--fid-px-1) solid #c7d2fe; color:#4338ca; }
+.crm2-unlinked-banner { margin-bottom:var(--fid-px-10); padding:var(--fid-px-9) var(--fid-px-12); border-radius:var(--fid-px-10); background:#eef2ff; border:var(--fid-px-1) solid #c7d2fe; color:#3730a3; font-size:var(--fid-px-12p5); line-height:1.5; }
 .crm2-pill.is-paid, .crm2-pill.is-delivered, .crm2-pill.is-repurchase { background:#dcfce7; color:#15803d; }
 .crm2-pill.is-in_transit, .crm2-pill.is-out_for_delivery, .crm2-pill.is-label_created, .crm2-pill.is-email-only { background:#e0f2fe; color:#0369a1; }
 .crm2-pill.is-reship { background:#f3e8ff; color:#7e22ce; }

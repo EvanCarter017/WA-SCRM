@@ -1723,6 +1723,12 @@
     const collisionHtml = c.collisionBanner?.active
       ? `<div class="crm2-collision-banner" data-crm2-collision>${esc(bannerText)}</div>`
       : '';
+    const isUnlinkedPayment = !c.primaryPhone && !(c.phones && c.phones.length) && !c.primaryEmail && !(c.emails && c.emails.length) && Number(c.orderSummary?.paidCount || 0) > 0;
+    const unlinkedPaymentHtml = isUnlinkedPayment
+      ? `<div class="crm2-unlinked-banner" data-crm2-unlinked-payment>
+          <span>外拉付款单待认领：该笔成交订单暂未回填客户手机号或邮箱，点击「关联身份」合并到对应 WhatsApp / 独立站客户后将自动同步 S 级成交并消解弃单待办。</span>
+        </div>`
+      : '';
 
     const activeTodos = (c.todos || []).filter((t) => t.status === 'active');
     const todosHtml = activeTodos.length
@@ -2115,6 +2121,7 @@
 
     box.innerHTML = `
       ${collisionHtml}
+      ${unlinkedPaymentHtml}
       <div class="crm2-hero-card is-compact">
         <div class="crm2-hero-top">
           <div class="crm2-hero-id">
@@ -2866,12 +2873,15 @@
 
   async function performSoftLink(linkedCustomerId, force) {
     try {
-      await api('/api/crm/identities/link', {
+      const res = await api('/api/crm/identities/link', {
         method: 'POST',
         body: { primaryCustomerId: state.selectedId, linkedCustomerId, force, reason: 'manual_merge' },
       });
+      if (res && res.rootId && res.rootId !== state.selectedId) {
+        state.selectedId = res.rootId;
+      }
       document.getElementById('crm2-link-modal').hidden = true;
-      showMsg('身份已软关联合并，可随时无损解绑');
+      showMsg(res?.resolvedAbandonedCount ? '身份已合并并同步成交状态，已自动消解对应弃单提醒' : '身份已软关联合并，可随时无损解绑');
       await refreshAll(true);
     } catch (err) {
       if (err.status === 409 && err.body?.requiresConfirm) {

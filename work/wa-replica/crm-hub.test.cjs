@@ -2269,6 +2269,8 @@ test('23. Order pushed first with empty customerIdentity then re-pushed with rea
     assert.equal(push1.ok, true);
     const ghostCid = push1.customerId;
     assert.notEqual(ghostCid, realCid);
+    const ghostPreview = app.crmHub.db.prepare(`SELECT name FROM crm_customers WHERE id = ?`).get(ghostCid);
+    assert.equal(ghostPreview.name, '待绑定付款单 · US202612099999', 'anonymous paid order must use readable placeholder name instead of raw cust_xxxx');
 
     // 3) Second HQ push arrives 60s later with real phone/email -> moves order to real customer, upgrades A->S / converted, and deletes empty ghost!
     const push2 = app.crmHub.service.ingestOmsEvent({
@@ -2307,6 +2309,211 @@ test('23. Order pushed first with empty customerIdentity then re-pushed with rea
     assert.equal(ghostRow, undefined, 'empty ghost customer shell must be automatically reclaimed');
     const ordSnap = app.crmHub.db.prepare(`SELECT order_tier_snapshot FROM scrm_orders_mirror WHERE oms_order_id = ?`).get('s0008:wc_99125');
     assert.equal(ordSnap.order_tier_snapshot, 'A', 'order_tier_snapshot should refresh to real customer pre-order tier A');
+  } finally {
+    await app.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('24. External PayPal payment-link hardening: ignore $0 anonymous stubs, pin repeat anonymous updates, auto-orient manual link + clear abandoned todos losslessly', async () => {
+  const dir = makeTempDir('scrm-paypal-link-');
+  const app = await startTestScrmServer(dir);
+  try {
+    const sup = { username: 'admin', role: 'admin', name: 'Admin' };
+    const gh = { username: 'guanghui', site: 'guanghui', role: 'agent', name: '光辉' };
+    const t0 = new Date(Date.now() - 180_000).toISOString();
+    const t1 = new Date(Date.now() - 120_000).toISOString();
+    const t2 = new Date(Date.now() - 60_000).toISOString();
+    const t3 = new Date().toISOString();
+
+    // 1) Unpaid / deleted $0.00 external PayPal payment-link stubs with empty customerIdentity -> MUST NOT create cust_xxxx ghosts!
+    const stubPending = app.crmHub.service.ingestOmsEvent({
+      eventId: 'evt_pp_stub_1',
+      eventType: 'hq.order.upserted',
+      envelope: {
+        order: {
+          id: 's0001:wc_pp_stub_1',
+          storeId: 's0001',
+          storeDomain: 'vialcovepeptides.com',
+          orderNumber: 'US20261209PP0',
+          orderStatus: 'pending_payment',
+          amount: '0.00',
+          currency: 'USD',
+          updatedAt: t0,
+          customerIdentity: {},
+        },
+      },
+    });
+    assert.equal(stubPending.ok, true);
+    assert.equal(stubPending.ignoredAnonymousStub, true);
+
+    const stubDel = app.crmHub.service.ingestOmsEvent({
+      eventId: 'evt_pp_stub_2',
+      eventType: 'hq.order.lifecycle',
+      envelope: {
+        order: {
+          id: 's0001:wc_pp_stub_1',
+          storeId: 's0001',
+          storeDomain: 'vialcovepeptides.com',
+          orderNumber: 'US20261209PP0',
+          orderStatus: 'deleted',
+          amount: '0.00',
+          currency: 'USD',
+          updatedAt: t1,
+          customerIdentity: {},
+        },
+      },
+    });
+    assert.equal(stubDel.ok, true);
+    assert.equal(stubDel.ignoredAnonymousStub, true);
+    assert.equal(
+      Number(app.crmHub.db.prepare(`SELECT COUNT(*) AS n FROM crm_customers`).get().n),
+      0,
+      'unpaid/deleted $0 anonymous PayPal stubs must create 0 ghost customers'
+    );
+
+    // 2) Existing A-tier WhatsApp/storefront customer with an active abandoned checkout + open todo on s0008
+    const ab = app.crmHub.service.ingestOmsEvent({
+      eventId: 'evt_pp_ab_1',
+      eventType: 'checkout.abandoned',
+      envelope: {
+        order: {
+          id: 's0008:chk_pp_1',
+          recordKind: 'abandoned',
+          storeId: 's0008',
+          storeDomain: 'lumornea.com',
+          orderNumber: '#CHK-PP-1',
+          orderStatus: 'abandoned',
+          amount: '280.00',
+          currency: 'USD',
+          placedAt: t0,
+          updatedAt: t0,
+          customerIdentity: { phone: '+17875557777', email: 'buyer.pp@example.com', name: 'Carlos PP' },
+        },
+      },
+    });
+    const realCid = ab.customerId;
+    assert.equal(app.crmHub.service.getCustomer360(realCid, sup).orderSummary.activeAbandonedCount, 1);
+    const openAbTodoBefore = app.crmHub.db.prepare(`SELECT status FROM crm_todos WHERE customer_id = ? AND kind = 'abandoned_checkout'`).get(realCid);
+    assert.ok(openAbTodoBefore && ['pending_cooldown', 'active'].includes(openAbTodoBefore.status));
+
+    // 3) Paid external PayPal link arrives with empty customerIdentity -> readable placeholder name + unlinked_payment badge
+    const ppPaid1 = app.crmHub.service.ingestOmsEvent({
+      eventId: 'evt_pp_paid_1',
+      eventType: 'hq.order.upserted',
+      envelope: {
+        order: {
+          id: 's0008:wc_pp_paid_1',
+          storeId: 's0008',
+          storeDomain: 'lumornea.com',
+          orderNumber: 'US20261209PP1',
+          orderStatus: 'paid',
+          fulfillmentStatus: 'unfulfilled',
+          amount: '280.00',
+          currency: 'USD',
+          placedAt: t1,
+          paidAt: t1,
+          updatedAt: t1,
+          customerIdentity: {},
+        },
+      },
+    });
+    assert.equal(ppPaid1.ok, true);
+    const ppCid = ppPaid1.customerId;
+    assert.notEqual(ppCid, realCid);
+    assert.equal(
+      app.crmHub.db.prepare(`SELECT name FROM crm_customers WHERE id = ?`).get(ppCid).name,
+      '待绑定付款单 · US20261209PP1'
+    );
+    const listedBeforeLink = app.crmHub.service.listCustomers({ q: 'US20261209PP1' }, gh).items;
+    assert.equal(listedBeforeLink.length, 1);
+    assert.ok(listedBeforeLink[0].badges.some((b) => b.kind === 'unlinked_payment'));
+
+    // 4) Repeat tracking update on the same anonymous PayPal order STILL with empty customerIdentity -> reuses SAME ppCid (0 duplicate ghosts!)
+    const ppTrack = app.crmHub.service.ingestOmsEvent({
+      eventId: 'evt_pp_track_1',
+      eventType: 'hq.tracking.updated',
+      envelope: {
+        order: {
+          id: 's0008:wc_pp_paid_1',
+          storeId: 's0008',
+          storeDomain: 'lumornea.com',
+          orderNumber: 'US20261209PP1',
+          orderStatus: 'paid',
+          fulfillmentStatus: 'in_transit',
+          amount: '280.00',
+          currency: 'USD',
+          placedAt: t1,
+          paidAt: t1,
+          updatedAt: t2,
+          shipments: [{ trackingNumber: 'PPTRACK123', carrier: 'USPS', status: 'in_transit' }],
+          customerIdentity: {},
+        },
+      },
+    });
+    assert.equal(ppTrack.ok, true);
+    assert.equal(ppTrack.customerId, ppCid, 'repeat anonymous update must reuse existing customer_id without spawning duplicate ghost');
+    assert.equal(Number(app.crmHub.db.prepare(`SELECT COUNT(*) AS n FROM crm_customers`).get().n), 2);
+
+    // 5) Agent starts from the 待绑定付款单 drawer and links it to Carlos PP -> auto-orients Carlos PP as rootId,
+    // elevates to S / converted, resolves abandoned checkout & todo, and removes unlinked_payment badge!
+    const linkRes = app.crmHub.service.linkIdentities({
+      primaryCustomerId: ppCid,
+      linkedCustomerId: realCid,
+      actor: gh,
+      reason: 'manual_merge',
+    });
+    assert.equal(linkRes.ok, true);
+    assert.equal(linkRes.rootId, realCid, 'manual link from anonymous placeholder must auto-orient real customer as root');
+    assert.equal(linkRes.resolvedAbandonedCount, 1);
+
+    const merged360 = app.crmHub.service.getCustomer360(realCid, gh);
+    assert.equal(merged360.name, 'Carlos PP');
+    assert.equal(merged360.tier, 'S');
+    assert.equal(merged360.customerStatus, 'converted');
+    assert.equal(merged360.orderSummary.paidCount, 1);
+    assert.equal(merged360.orderSummary.activeAbandonedCount, 0);
+    const openAbTodoAfter = app.crmHub.db.prepare(`SELECT status FROM crm_todos WHERE customer_id = ? AND kind = 'abandoned_checkout'`).get(realCid);
+    assert.equal(openAbTodoAfter.status, 'auto_resolved_by_payment');
+    const listedAfterLink = app.crmHub.service.listCustomers({ q: 'US20261209PP1' }, gh).items;
+    assert.equal(listedAfterLink.length, 1);
+    assert.equal(listedAfterLink[0].id, realCid);
+    assert.equal(listedAfterLink[0].badges.some((b) => b.kind === 'unlinked_payment'), false);
+
+    // 6) Lossless unlink restores abandoned checkout cleanly on Carlos PP
+    const unlinkRes = app.crmHub.service.unlinkIdentity({ linkId: linkRes.linkId, actor: gh });
+    assert.equal(unlinkRes.ok, true);
+    assert.equal(app.crmHub.service.getCustomer360(realCid, gh).orderSummary.activeAbandonedCount, 1);
+    assert.equal(app.crmHub.service.getCustomer360(realCid, gh).tier, 'A');
+
+    // 7) Re-link and then HQ backfills real phone/email onto the PayPal order -> moves order directly onto Carlos PP
+    // and auto-reclaims the redundant soft-linked placeholder shell!
+    const relinkRes = app.crmHub.service.linkIdentities({ primaryCustomerId: realCid, linkedCustomerId: ppCid, actor: gh });
+    assert.equal(relinkRes.ok, true);
+    const backfill = app.crmHub.service.ingestOmsEvent({
+      eventId: 'evt_pp_backfill_1',
+      eventType: 'hq.order.upserted',
+      envelope: {
+        order: {
+          id: 's0008:wc_pp_paid_1',
+          storeId: 's0008',
+          storeDomain: 'lumornea.com',
+          orderNumber: 'US20261209PP1',
+          orderStatus: 'paid',
+          fulfillmentStatus: 'in_transit',
+          amount: '280.00',
+          currency: 'USD',
+          placedAt: t1,
+          paidAt: t1,
+          updatedAt: t3,
+          customerIdentity: { phone: '+17875557777', email: 'buyer.pp@example.com', name: 'Carlos PP' },
+        },
+      },
+    });
+    assert.equal(backfill.ok, true);
+    assert.equal(backfill.customerId, realCid);
+    assert.equal(app.crmHub.db.prepare(`SELECT id FROM crm_customers WHERE id = ?`).get(ppCid), undefined, 'soft-linked anonymous shell must auto-reclaim once HQ backfills real identity');
+    assert.equal(app.crmHub.service.getCustomer360(realCid, gh).tier, 'S');
   } finally {
     await app.close();
     fs.rmSync(dir, { recursive: true, force: true });
