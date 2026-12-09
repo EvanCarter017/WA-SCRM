@@ -511,7 +511,9 @@ function createCrmHubApi({ dir, site, options = {} }) {
           const cfg = aiRelay.loadConfig();
           const fb = aiRelay.loadFallbackConfig();
           if (!cfg.configured) throw Object.assign(new Error('AI 翻译服务尚未配置'), { status: 503, code: 'AI_NOT_CONFIGURED' });
-          const r = await aiRelay.translate({ text, to }, cfg, fb);
+          const cleanText = String(text || '').trim().slice(0, 3900);
+          if (!cleanText) return '';
+          const r = await aiRelay.translate({ text: cleanText, to }, cfg, fb?.configured ? fb : null);
           return r?.text || '';
         });
         const out = await service.translateEmailMessage(user, mid, { targetLang, force, translateFn });

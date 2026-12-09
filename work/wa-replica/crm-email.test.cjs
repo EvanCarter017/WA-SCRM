@@ -9,6 +9,7 @@ const http = require('node:http');
 const crypto = require('node:crypto');
 
 const crmEmail = require('./crm-email.cjs');
+const aiRelay = require('./ai-relay.cjs');
 const { openCrmDb } = require('./crm-hub-db.cjs');
 const { createCrmHubApi } = require('./crm-hub-api.cjs');
 const siteApi = require('./site-api.cjs');
@@ -142,6 +143,7 @@ test('crm-email helpers: English-name prefix normalization, sender identity reso
 
   // Error sanitization removes Bearer token
   assert.equal(crmEmail.sanitizeErrorText('Failed Authorization: Bearer cf_secret_tok_12345'), 'Failed Authorization: ***');
+  assert.equal(typeof aiRelay.translate, 'function', 'ai-relay must export translate for email translation endpoint');
 
   // DNS readiness check with mocked resolver
   const dnsRes = await crmEmail.checkDomainDns('dalhoben.com', {

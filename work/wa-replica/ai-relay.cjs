@@ -1111,4 +1111,4 @@ async function testProviderConfig(payload, dataDir = process.env.WA_SCRM_DATA_DI
 }
 
 module.exports = { handle, close, loadConfig, loadVoiceConfig, parseEnv, transcribeAudio, translationPrompt, replyPrompt, rewritePrompt, rewriteOptionsPrompt, rewriteTimeContext, parseRewriteOptions, parseRewriteAnalysis };
-Object.assign(module.exports, { PROVIDERS, VOICE_PROVIDERS, REASONING_EFFORTS, LIMIT_FIELDS, maskSecret, loadFallbackConfig, getCircuitState, resetCircuit, readProviderSummary, writeProviderOverride, clearProviderOverride, testProviderConfig });
+Object.assign(module.exports, { PROVIDERS, VOICE_PROVIDERS, REASONING_EFFORTS, LIMIT_FIELDS, maskSecret, loadFallbackConfig, getCircuitState, resetCircuit, readProviderSummary, writeProviderOverride, clearProviderOverride, testProviderConfig, translate });
