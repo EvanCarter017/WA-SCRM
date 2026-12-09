@@ -308,12 +308,16 @@
     return `<button type="button" class="crm2-pill crm2-pill-btn is-${cls}" data-crm2-pick-status="${esc(c.id)}" data-cur-status="${esc(st)}" data-crm2-tip="点击切换客户状态">${esc(lbl)}</button>`;
   }
 
-  const WA_DEFAULT_USER_SVG = '<svg class="wa-av-svg" viewBox="0 0 48 48" aria-hidden="true" focusable="false"><circle cx="24" cy="18.6" r="7.7" fill="#ffffff"/><path d="M5.6 46c1.4-9.5 8.8-15.6 18.4-15.6S41 36.5 42.4 46V48H5.6v-2z" fill="#ffffff"/><circle cx="24" cy="24" r="23.5" fill="none" stroke="rgba(17,27,33,.07)" stroke-width="1"/></svg>';
-  const WA_DEFAULT_GROUP_SVG = '<svg class="wa-av-svg" viewBox="0 0 48 48" aria-hidden="true" focusable="false"><g fill="#ffffff" opacity=".82"><circle cx="12.6" cy="20.8" r="4.3"/><path d="M2.8 42c1-7 4.9-11.2 10.6-11.2 2 0 3.7.5 5.1 1.4V48H2.8v-6z"/><circle cx="35.4" cy="20.8" r="4.3"/><path d="M45.2 42c-1-7-4.9-11.2-10.6-11.2-2 0-3.7.5-5.1 1.4V48h15.7v-6z"/></g><path d="M11.6 42.2c1-7.8 5.6-12.5 12.4-12.5s11.4 4.7 12.4 12.5V48H11.6v-5.8z" fill="#ffffff" stroke="#dfe5e7" stroke-width="1.3" stroke-linejoin="round" paint-order="stroke fill"/><circle cx="24" cy="18.2" r="5.9" fill="#ffffff" stroke="#dfe5e7" stroke-width="1.3" paint-order="stroke fill"/><circle cx="24" cy="24" r="23.5" fill="none" stroke="rgba(17,27,33,.07)" stroke-width="1"/></svg>';
+  const WA_DEFAULT_USER_SVG = '<svg class="wa-av-svg" viewBox="0 0 48 48" fill="none" aria-hidden="true" focusable="false"><rect width="48" height="48" rx="24" fill="#eef2f7"/><circle cx="24" cy="18.2" r="7.1" fill="#94a3b8"/><path d="M8.8 44.8C10.5 36.4 16.5 30.8 24 30.8s13.5 5.6 15.2 14V48H8.8v-3.2Z" fill="#94a3b8" opacity=".92"/><circle cx="24" cy="24" r="23.4" stroke="rgba(148,163,184,.28)" stroke-width="1.2"/></svg>';
+  const WA_DEFAULT_GROUP_SVG = '<svg class="wa-av-svg" viewBox="0 0 48 48" fill="none" aria-hidden="true" focusable="false"><rect width="48" height="48" rx="24" fill="#ebf1f8"/><g fill="#94a3b8" opacity=".62"><circle cx="13.2" cy="20.4" r="4.1"/><path d="M4.2 42.4c1-6.5 4.6-10.4 9.8-10.4 1.8 0 3.4.5 4.7 1.3V48H4.2v-5.6Z"/><circle cx="34.8" cy="20.4" r="4.1"/><path d="M43.8 42.4c-1-6.5-4.6-10.4-9.8-10.4-1.8 0-3.4.5-4.7 1.3V48h14.5v-5.6Z"/></g><path d="M12.2 42.6c1-7.4 5.3-11.8 11.8-11.8s10.8 4.4 11.8 11.8V48H12.2v-5.4Z" fill="#7d90aa" stroke="#ebf1f8" stroke-width="1.5" stroke-linejoin="round" paint-order="stroke fill"/><circle cx="24" cy="18" r="5.6" fill="#7d90aa" stroke="#ebf1f8" stroke-width="1.5" paint-order="stroke fill"/><circle cx="24" cy="24" r="23.4" stroke="rgba(148,163,184,.28)" stroke-width="1.2"/></svg>';
   window.WA_DEFAULT_AVATAR_SVG = (isGroup = false) => (isGroup ? WA_DEFAULT_GROUP_SVG : WA_DEFAULT_USER_SVG);
 
   function avatarHtml(c, isLg = false) {
     return `<span class="crm2-avatar is-wa-default${isLg ? ' is-lg' : ''}" aria-hidden="true"><span class="wa-default-avatar-glyph">${WA_DEFAULT_USER_SVG}</span></span>`;
+  }
+
+  function defaultAvatarSpanHtml(extraClass = '', unreadDot = false, styleAttr = '') {
+    return `<span class="crm2-em-row-av${extraClass ? ' ' + extraClass : ''}"${styleAttr ? ` style="${styleAttr}"` : ''} aria-hidden="true"><span class="crm2-em-row-av-inner">${WA_DEFAULT_USER_SVG}</span>${unreadDot ? '<i class="crm2-em-row-unread-dot" aria-hidden="true"></i>' : ''}</span>`;
   }
 
   function fmtRelShort(iso) {
@@ -4946,7 +4950,7 @@
           : `${(c.storeIds || []).slice(0, 2).map((sid) => `<span class="crm2-store-tag">${esc(sid)}</span>`).join('')}${c.isEmailOnly ? '<span class="crm2-pill is-email-sm">纯邮箱</span>' : ''}${Number(c.activeAbandonedCount) > 0 ? '<span class="crm2-pill is-abandoned">有弃单</span>' : ''}`;
         return `<button type="button" role="option" aria-selected="${selected ? 'true' : 'false'}" class="crm2-picker-item${selected ? ' is-selected' : ''}${focused ? ' is-focused' : ''}" data-picker-idx="${idx}">
           <div class="crm2-picker-item-left">
-            <span class="crm2-em-row-av">${esc(initCh)}</span>
+            ${defaultAvatarSpanHtml()}
             <div class="crm2-picker-item-info">
               <div class="crm2-picker-item-top">
                 ${tier ? rankBadgeHtml(tier, 'xs') : ''}
@@ -5658,7 +5662,7 @@
 
     return `<aside class="crm2-em-ctx" data-crm2-em-ctx aria-label="客户上下文">
       <div class="crm2-em-ctx-head">
-        <span class="crm2-em-row-av" style="width:40px;height:40px;font-size:15px">${esc(initCh)}</span>
+        ${defaultAvatarSpanHtml('', false, 'width:40px;height:40px')}
         <div class="crm2-em-ctx-name">
           <div style="display:flex;align-items:center;gap:6px">
             ${rankBadgeHtml(tier, 'xs')}
@@ -5753,7 +5757,7 @@
             const dispName = t.customerName || t.customerEmail || '未知发件人';
             const initCh = String(dispName).trim().slice(0, 1).toUpperCase() || '?';
             return `<button type="button" class="crm2-em-row${t.id === state.emailSelectedThreadId && !state.emailNewComposerOpen ? ' active' : ''}${t.unreadCount > 0 ? ' is-unread' : ''}" data-em-open-thread="${esc(t.id)}">
-              <span class="crm2-em-row-av">${esc(initCh)}${t.unreadCount > 0 ? '<i class="crm2-em-row-unread-dot" aria-hidden="true"></i>' : ''}</span>
+              ${defaultAvatarSpanHtml('', t.unreadCount > 0)}
               <div class="crm2-em-row-body">
                 <div class="crm2-em-row-top">
                   <span class="crm2-em-row-name">${esc(dispName)}</span>
@@ -5799,7 +5803,7 @@
             <span>目标客户（点击打开客户选择器）</span>
             <button type="button" class="crm2-picker-trigger" id="crm2-em-pick-cust-btn" data-em-pick-cust>
               <div class="crm2-picker-trigger-main">
-                <span class="crm2-em-row-av">${esc(pickedIsCust ? String(pickedTarget.displayName || pickedTarget.name || '?').slice(0, 1).toUpperCase() : '@')}</span>
+                ${defaultAvatarSpanHtml()}
                 <div class="crm2-picker-trigger-text">
                   <span class="crm2-picker-trigger-name">${esc(pickedIsCust ? (pickedTarget.displayName || pickedTarget.name || pickedTarget.primaryEmail) : '未绑定已有客户（按收件邮箱自动匹配或新建档案）')}</span>
                   <span class="crm2-picker-trigger-sub">${esc(pickedIsCust ? [pickedTarget.primaryEmail || '暂无邮箱', pickedTarget.primaryPhone || '', (pickedTarget.storeIds || []).join(' / ')].filter(Boolean).join(' · ') : '支持在下方直接输入任意收件人邮箱，不会错误绑定至其他客户')}</span>

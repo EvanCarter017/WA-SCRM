@@ -662,10 +662,10 @@
 .avatar { position:relative; }
 .avatar.wa-is-default,
 .avatar:has(> .wa-default-avatar-glyph),
-.avatar:has(> .wa-group-avatar-glyph) { background:#dfe5e7 !important; color:transparent !important; overflow:hidden; }
-.openwa-avatar { position:absolute; inset:0; width:100%; height:100%; border-radius:50%; object-fit:cover; background:#dfe5e7; z-index:1; }
+.avatar:has(> .wa-group-avatar-glyph) { background:#eef2f7 !important; color:transparent !important; overflow:hidden; }
+.openwa-avatar { position:absolute; inset:0; width:100%; height:100%; border-radius:50%; object-fit:cover; background:#eef2f7; z-index:1; }
 .wa-default-avatar-glyph,
-.wa-group-avatar-glyph { position:absolute; inset:0; display:inline-flex; align-items:center; justify-content:center; border-radius:50%; overflow:hidden; background:#dfe5e7; color:#ffffff; pointer-events:none; z-index:0; }
+.wa-group-avatar-glyph { position:absolute; inset:0; display:inline-flex; align-items:center; justify-content:center; border-radius:50%; overflow:hidden; background:#eef2f7; color:#94a3b8; pointer-events:none; z-index:0; }
 .wa-av-svg { display:block; width:100%; height:100%; }
 .wa-group-avatar-glyph .icon { width:52%; height:52%; display:inline-flex; align-items:center; justify-content:center; }
 .wa-group-avatar-glyph .icon svg { width:100%; height:100%; }
@@ -4096,7 +4096,7 @@ dialog.crm2-picker-dialog::backdrop { background:rgba(15,23,42,.46); backdrop-fi
 .crm2-main-table.is-compact .crm2-avatar { width:26px; height:26px; border-radius:7px; font-size:11px; }
 .crm2-avatar.is-wa-default,
 .crm2-avatar.is-wa-default.is-lg,
-.crm2-main-table.is-compact .crm2-avatar.is-wa-default { position:relative; border-radius:50%; overflow:hidden; background:#dfe5e7; }
+.crm2-main-table.is-compact .crm2-avatar.is-wa-default { position:relative; border-radius:50%; overflow:hidden; background:#eef2f7; }
 .crm2-av-0 { background:#e0e7ff; color:#3730a3; }
 .crm2-av-1 { background:#dbeafe; color:#1d4ed8; }
 .crm2-av-2 { background:#d1fae5; color:#065f46; }
@@ -5425,24 +5425,27 @@ dialog.crm2-picker-dialog::backdrop { background:rgba(15,23,42,.46); backdrop-fi
 }
 .crm2-em-row-av {
   position: relative;
-  width: 34px;
-  height: 34px;
-  border-radius: 9px;
-  background: #f1f5f9;
-  border: 1px solid #e2e8f0;
-  color: #334155;
-  font-size: 13px;
-  font-weight: 700;
+  width: 36px;
+  height: 36px;
+  border-radius: 50%;
+  background: #eef2f7;
   display: inline-flex;
   align-items: center;
   justify-content: center;
   flex: none;
   margin-top: 1px;
 }
+.crm2-em-row-av-inner {
+  width: 100%;
+  height: 100%;
+  border-radius: 50%;
+  overflow: hidden;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
 .crm2-em-row.active .crm2-em-row-av {
-  background: #dbeafe;
-  border-color: #93c5fd;
-  color: #1d4ed8;
+  box-shadow: 0 0 0 2px #93c5fd;
 }
 .crm2-em-row-unread-dot {
   position: absolute;

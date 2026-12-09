@@ -21,7 +21,7 @@
   const rows = value => (Array.isArray(value) ? value.filter(item => item && typeof item === 'object') : []);
   const guarded = (make, instead) => { try { return make(); } catch { return instead; } };
   const tone = c => String(c?.color || '').replace(/[^a-z]/g, '') || 'jade';
-  const MASTER_DEF_USER_SVG = '<svg class="wa-av-svg" viewBox="0 0 48 48" aria-hidden="true" focusable="false"><circle cx="24" cy="18.6" r="7.7" fill="#ffffff"/><path d="M5.6 46c1.4-9.5 8.8-15.6 18.4-15.6S41 36.5 42.4 46V48H5.6v-2z" fill="#ffffff"/><circle cx="24" cy="24" r="23.5" fill="none" stroke="rgba(17,27,33,.07)" stroke-width="1"/></svg>';
+  const MASTER_DEF_USER_SVG = '<svg class="wa-av-svg" viewBox="0 0 48 48" fill="none" aria-hidden="true" focusable="false"><rect width="48" height="48" rx="24" fill="#eef2f7"/><circle cx="24" cy="18.2" r="7.1" fill="#94a3b8"/><path d="M8.8 44.8C10.5 36.4 16.5 30.8 24 30.8s13.5 5.6 15.2 14V48H8.8v-3.2Z" fill="#94a3b8" opacity=".92"/><circle cx="24" cy="24" r="23.4" stroke="rgba(148,163,184,.28)" stroke-width="1.2"/></svg>';
   const masterAvatarHtml = isGroup => {
     const svg = typeof window.WA_DEFAULT_AVATAR_SVG === 'function'
       ? window.WA_DEFAULT_AVATAR_SVG(Boolean(isGroup))
