@@ -834,6 +834,76 @@ function createCrmEmailService({ db, dataDir = '', helpers = {}, defaultFetchImp
     return { ok: true, threadId: row.id, unreadCount: nextUnread };
   }
 
+  function deleteEmailThread(user, threadId) {
+    if (!user || user.role === 'tech' || user.role === 'supervisor') {
+      throw Object.assign(new Error('当前角色无权删除邮件会话'), { status: 403, code: 'FORBIDDEN' });
+    }
+    const tid = String(threadId || '').trim();
+    const row = db.prepare(`SELECT id, customer_id, store_id FROM crm_email_threads WHERE id = ?`).get(tid);
+    if (!row) throw Object.assign(new Error('邮件会话不存在'), { status: 404, code: 'NOT_FOUND' });
+    if (!canUserAccessCustomer(user, row.customer_id)) {
+      throw Object.assign(new Error('无权删除该客户的邮件会话'), { status: 403, code: 'FORBIDDEN' });
+    }
+
+    const { rootId, memberIds } = resolveCluster(row.customer_id);
+    const ph = memberIds.map(() => '?').join(', ');
+    const likePattern = `%"threadId":"${tid}"%`;
+
+    const result = withTransaction(db, () => {
+      const storageKeys = db.prepare(`SELECT storage_key FROM crm_email_attachments WHERE thread_id = ? AND storage_key <> ''`).all(tid).map((r) => r.storage_key);
+      const removedAttachments = db.prepare(`DELETE FROM crm_email_attachments WHERE thread_id = ?`).run(tid).changes;
+      const removedMessages = db.prepare(`DELETE FROM crm_email_messages WHERE thread_id = ?`).run(tid).changes;
+      const removedThreads = db.prepare(`DELETE FROM crm_email_threads WHERE id = ?`).run(tid).changes;
+      const removedTimeline = db.prepare(`
+        DELETE FROM crm_timeline_events
+        WHERE category IN ('email_inbound', 'email_outbound')
+          AND customer_id IN (${ph})
+          AND meta_json LIKE ?
+      `).run(...memberIds, likePattern).changes;
+      const removedTodos = db.prepare(`
+        DELETE FROM crm_todos
+        WHERE kind = 'email_reply' AND ref_checkout_id = ?
+      `).run(tid).changes;
+      const removedNotifications = db.prepare(`
+        DELETE FROM crm_notifications
+        WHERE kind = 'email_inbound' AND payload_json LIKE ?
+      `).run(likePattern).changes;
+      return {
+        storageKeys,
+        removedAttachments,
+        removedMessages,
+        removedThreads,
+        removedTimeline,
+        removedTodos,
+        removedNotifications,
+      };
+    });
+
+    if (dataDir && result.storageKeys.length) {
+      for (const sk of result.storageKeys) {
+        try { crmEmail.deleteAttachmentBuffer(dataDir, sk); } catch {}
+      }
+    }
+
+    onBroadcast(rootId, {
+      type: 'email:deleted',
+      customerId: rootId,
+      threadId: tid,
+      storeId: row.store_id || '',
+    });
+
+    return {
+      ok: true,
+      deleted: true,
+      threadId: tid,
+      customerId: rootId,
+      removedMessages: result.removedMessages,
+      removedAttachments: result.removedAttachments,
+      removedTodos: result.removedTodos,
+      removedNotifications: result.removedNotifications,
+    };
+  }
+
   async function sendCustomerEmail(user, customerId, input = {}, { fetchImpl = defaultFetchImpl } = {}) {
     if (!user || user.role === 'tech') throw Object.assign(new Error('Forbidden'), { status: 403 });
 
@@ -902,6 +972,24 @@ function createCrmEmailService({ db, dataDir = '', helpers = {}, defaultFetchImp
     const toEmail = normalizeEmail(input.toEmail || thread?.customer_email || root.primary_email);
     if (!toEmail) {
       throw Object.assign(new Error('该客户暂无有效邮箱地址，请先补充邮箱'), { status: 400, code: 'MISSING_EMAIL' });
+    }
+    if (thread && input.toEmail) {
+      const threadEmail = normalizeEmail(thread.customer_email);
+      if (toEmail !== threadEmail) {
+        const knownSet = new Set([threadEmail, normalizeEmail(root.primary_email)].filter(Boolean));
+        for (const r of db.prepare(`SELECT primary_email FROM crm_customers WHERE id IN (${ph})`).all(...memberIds)) {
+          if (normalizeEmail(r.primary_email)) knownSet.add(normalizeEmail(r.primary_email));
+        }
+        for (const r of db.prepare(`SELECT normalized_value FROM crm_customer_identities WHERE kind = 'email' AND customer_id IN (${ph})`).all(...memberIds)) {
+          if (normalizeEmail(r.normalized_value)) knownSet.add(normalizeEmail(r.normalized_value));
+        }
+        if (!knownSet.has(toEmail)) {
+          throw Object.assign(
+            new Error('已有邮件会话不能将收件人更改为第三方新邮箱（防止误绑串客）。如需发送给其他邮箱，请点击右上角「写新邮件」。'),
+            { status: 400, code: 'RECIPIENT_MISMATCH_IN_THREAD' }
+          );
+        }
+      }
     }
 
     const reqStoreId = String(input.storeId || thread?.store_id || custStoreIds[0] || '').trim().toLowerCase();
@@ -1324,6 +1412,7 @@ function createCrmEmailService({ db, dataDir = '', helpers = {}, defaultFetchImp
     listCustomerEmails,
     getEmailThread,
     markEmailThreadRead,
+    deleteEmailThread,
     sendCustomerEmail,
     translateEmailMessage,
     getEmailAttachment,

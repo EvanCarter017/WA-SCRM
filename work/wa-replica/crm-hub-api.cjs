@@ -486,6 +486,10 @@ function createCrmHubApi({ dir, site, options = {} }) {
         const markRead = urlObj.searchParams.get('markRead') !== '0';
         return sendJson(res, 200, { ok: true, ...service.getEmailThread(user, tid, { markRead }) });
       }
+      if (method === 'DELETE' && emailThreadMatch) {
+        const tid = decodeURIComponent(emailThreadMatch[1]);
+        return sendJson(res, 200, service.deleteEmailThread(user, tid));
+      }
 
       const custEmailSendMatch = pathname.match(/^\/api\/crm\/customers\/([^/]+)\/emails\/send$/);
       if (method === 'POST' && custEmailSendMatch) {

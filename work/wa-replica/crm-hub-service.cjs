@@ -5021,6 +5021,7 @@ function createCrmHubService(db, opts = {}) {
     listCustomerEmails: emailService.listCustomerEmails,
     getEmailThread: emailService.getEmailThread,
     markEmailThreadRead: emailService.markEmailThreadRead,
+    deleteEmailThread: emailService.deleteEmailThread,
     sendCustomerEmail: emailService.sendCustomerEmail,
     translateEmailMessage: emailService.translateEmailMessage,
     getEmailAttachment: emailService.getEmailAttachment,

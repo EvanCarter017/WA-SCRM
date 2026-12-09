@@ -5162,13 +5162,14 @@
       ? `<div class="crm2-em-pending-files">${state.emailPendingFiles.map((f, i) => `<span class="crm2-em-pfile">📎 ${esc(f.filename)} <small>${esc(emailFormatBytes(f.sizeBytes))}</small><button type="button" data-em-rm-file="${i}" aria-label="移除附件">×</button></span>`).join('')}</div>`
       : '';
 
+    const lockReplyTo = Boolean(replyThread && toEmails.length <= 1);
     const identitySettingsHtml = `
       <div class="crm2-em-comp-grid">
         <label class="crm2-em-field">
-          <span>收件人邮箱</span>
+          <span><span>收件人邮箱</span>${lockReplyTo ? '<em class="crm2-field-hint">已锁定当前会话</em>' : ''}</span>
           ${toEmails.length > 1 && scopeKey !== 'inbox-new'
             ? `<select name="toEmail" class="crm2-select">${toEmails.map((em) => `<option value="${esc(em)}"${em === defaultTo ? ' selected' : ''}>${esc(em)}</option>`).join('')}</select>`
-            : `<input name="toEmail" type="email" class="crm2-input" value="${esc(defaultTo)}" placeholder="buyer@example.com" required>`}
+            : `<input name="toEmail" type="email" class="crm2-input" value="${esc(defaultTo)}" placeholder="buyer@example.com"${lockReplyTo ? ' readonly title="当前会话收件人已锁定；如需发给其他邮箱请点右上角「写新邮件」"' : ' required'}>`}
         </label>
         <label class="crm2-em-field">
           <span>发件店铺域名</span>
@@ -5739,6 +5740,163 @@
     </aside>`;
   }
 
+  let emCtxDismissWired = false;
+  function closeEmailThreadContextMenu() {
+    document.querySelectorAll('.crm2-em-ctx-menu').forEach((el) => el.remove());
+  }
+  function ensureEmailCtxDismissWired() {
+    if (emCtxDismissWired) return;
+    emCtxDismissWired = true;
+    document.addEventListener('click', (e) => {
+      if (!e.target?.closest?.('.crm2-em-ctx-menu') && !e.target?.closest?.('[data-em-row-menu]')) {
+        closeEmailThreadContextMenu();
+      }
+    });
+    document.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape') closeEmailThreadContextMenu();
+    });
+    window.addEventListener('resize', closeEmailThreadContextMenu);
+    window.addEventListener('scroll', (e) => {
+      if (!e.target?.closest?.('.crm2-em-ctx-menu')) closeEmailThreadContextMenu();
+    }, true);
+  }
+
+  function openEmailThreadContextMenu(thread, clientX, clientY) {
+    if (!thread) return;
+    ensureEmailCtxDismissWired();
+    closeEmailThreadContextMenu();
+    const readOnlySup = isSupervisorOrAdmin() && state.user?.role === 'supervisor';
+    const hasUnread = Number(thread.unreadCount || 0) > 0;
+    const isSupp = Boolean(thread.suppressed);
+    const ico = (d) => `<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${d}</svg>`;
+    const menu = document.createElement('div');
+    menu.className = 'crm2-em-ctx-menu';
+    menu.setAttribute('role', 'menu');
+    menu.setAttribute('aria-label', '邮件会话操作');
+    menu.dataset.emCtxThread = thread.id;
+    const headTitle = thread.customerName || thread.customerEmail || '邮件会话';
+    const headSub = (thread.customerEmail && thread.customerEmail !== headTitle)
+      ? thread.customerEmail
+      : (thread.subject || '');
+    menu.innerHTML = `
+      <div class="crm2-em-ctx-head">
+        <strong>${esc(headTitle)}</strong>
+        ${headSub ? `<small>${esc(headSub)}</small>` : ''}
+      </div>
+      <button type="button" class="crm2-em-ctx-item" role="menuitem" data-em-ctx-act="profile">
+        ${ico('<path d="M19 21v-2a4 4 0 0 0-4-4H9a4 4 0 0 0-4 4v2"/><circle cx="12" cy="7" r="4"/>')}
+        <span>打开客户档案</span>
+      </button>
+      <button type="button" class="crm2-em-ctx-item" role="menuitem" data-em-ctx-act="toggle-read">
+        ${ico(hasUnread ? '<path d="M22 13V6a2 2 0 0 0-2-2H4a2 2 0 0 0-2 2v12c0 1.1.9 2 2 2h8"/><path d="m22 7-8.97 5.7a1.94 1.94 0 0 1-2.06 0L2 7"/><path d="m16 19 2 2 4-4"/>' : '<rect width="20" height="16" x="2" y="4" rx="2"/><path d="m22 7-8.97 5.7a1.94 1.94 0 0 1-2.06 0L2 7"/>')}
+        <span>${hasUnread ? '标记为已读' : '标记为未读'}</span>
+      </button>
+      <button type="button" class="crm2-em-ctx-item" role="menuitem" data-em-ctx-act="reply">
+        ${ico('<polyline points="9 17 4 12 9 7"/><path d="M20 18v-2a4 4 0 0 0-4-4H4"/>')}
+        <span>回复此邮件</span>
+      </button>
+      <button type="button" class="crm2-em-ctx-item" role="menuitem" data-em-ctx-act="copy-email">
+        ${ico('<rect width="14" height="14" x="8" y="8" rx="2" ry="2"/><path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2"/>')}
+        <span>复制客户邮箱</span>
+      </button>
+      <button type="button" class="crm2-em-ctx-item" role="menuitem" data-em-ctx-act="copy-subject">
+        ${ico('<path d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z"/><path d="M14 2v4a2 2 0 0 0 2 2h4"/>')}
+        <span>复制邮件主题</span>
+      </button>
+      ${readOnlySup ? '' : `
+        <div class="crm2-em-ctx-sep" role="separator"></div>
+        ${thread.customerEmail ? `<button type="button" class="crm2-em-ctx-item" role="menuitem" data-em-ctx-act="toggle-suppress">
+          ${ico(isSupp ? '<circle cx="12" cy="12" r="10"/><path d="m9 12 2 2 4-4"/>' : '<circle cx="12" cy="12" r="10"/><path d="m4.9 4.9 14.2 14.2"/>')}
+          <span>${isSupp ? '解除退订锁定' : '标记为退订'}</span>
+        </button>` : ''}
+        <button type="button" class="crm2-em-ctx-item is-danger" role="menuitem" data-em-ctx-act="delete">
+          ${ico('<path d="M3 6h18"/><path d="M19 6v14c0 1-1 2-2 2H7c-1 0-2-1-2-2V6"/><path d="M8 6V4c0-1 1-2 2-2h4c1 0 2 1 2 2v2"/>')}
+          <span>删除邮件会话</span>
+        </button>
+      `}
+    `;
+    document.body.appendChild(menu);
+    const rect = menu.getBoundingClientRect();
+    const left = Math.max(8, Math.min(clientX, window.innerWidth - rect.width - 8));
+    const top = Math.max(8, Math.min(clientY, window.innerHeight - rect.height - 8));
+    menu.style.left = `${left}px`;
+    menu.style.top = `${top}px`;
+
+    menu.addEventListener('click', async (ev) => {
+      const btn = ev.target?.closest?.('[data-em-ctx-act]');
+      if (!btn) return;
+      const act = btn.dataset.emCtxAct;
+      closeEmailThreadContextMenu();
+      try {
+        if (act === 'profile') {
+          if (thread.customerId) openProfile(thread.customerId, { tab: 'email' });
+        } else if (act === 'toggle-read') {
+          await api(`/api/crm/emails/threads/${encodeURIComponent(thread.id)}/read`, {
+            method: 'POST',
+            body: { unread: !hasUnread },
+          });
+          showMsg(hasUnread ? '已标记为已读' : '已标记为未读');
+          await Promise.all([
+            loadEmailThreads({ silent: true }),
+            state.emailSelectedThreadId === thread.id ? loadEmailThreadDetail(thread.id, { markRead: false, silent: true }) : Promise.resolve(),
+          ]);
+        } else if (act === 'reply') {
+          state.emailNewComposerOpen = false;
+          state.emailPendingFiles = [];
+          window.WA_ROUTER?.push(window.WA_ROUTER.build('agent.email', { threadId: thread.id }), { silent: true });
+          await loadEmailThreadDetail(thread.id, { markRead: true });
+          setTimeout(() => {
+            document.querySelector('[data-crm2-main-emails] form[data-em-composer="inbox-reply"] textarea[name="text"]')?.focus();
+          }, 60);
+        } else if (act === 'copy-email') {
+          if (thread.customerEmail) copyText(thread.customerEmail);
+          else showMsg('该会话暂无邮箱地址');
+        } else if (act === 'copy-subject') {
+          copyText(thread.subject || '(无主题)');
+        } else if (act === 'toggle-suppress') {
+          const em = thread.customerEmail;
+          if (!em) return;
+          if (isSupp) {
+            const reason = prompt(`确认解除 ${em} 的退订硬锁？可填核实原因：`, 'customer_re_opted_in');
+            if (reason === null) return;
+            await api('/api/crm/emails/suppression', { method: 'POST', body: { email: em, storeId: thread.storeId || '', suppressed: false, reason: reason.trim() || 'manual_re_enable' } });
+            showMsg('已解除邮件退订硬锁');
+          } else {
+            const reason = prompt(`确认将 ${em} 加入退订硬锁（禁止再发送邮件）？可填原因：`, 'customer_requested');
+            if (reason === null) return;
+            await api('/api/crm/emails/suppression', { method: 'POST', body: { email: em, storeId: thread.storeId || '', suppressed: true, reason: reason.trim() || 'manual_opt_out' } });
+            showMsg('已开启邮件退订硬锁');
+          }
+          await Promise.all([
+            loadEmailThreads({ silent: true }),
+            state.emailSelectedThreadId === thread.id ? loadEmailThreadDetail(thread.id, { markRead: false, silent: true }) : Promise.resolve(),
+          ]);
+        } else if (act === 'delete') {
+          const label = thread.subject || thread.customerEmail || thread.id;
+          if (!confirm(`确认删除邮件会话「${label}」（共 ${thread.messageCount || 0} 封消息）？\n\n将同步移除关联邮件待办与未读提醒，客户的订单与客户档案不受影响。`)) {
+            return;
+          }
+          const delRes = await api(`/api/crm/emails/threads/${encodeURIComponent(thread.id)}`, { method: 'DELETE' });
+          if (delRes?.ok) {
+            if (state.emailSelectedThreadId === thread.id) {
+              state.emailSelectedThreadId = '';
+              state.emailThreadDetail = null;
+              window.WA_ROUTER?.push(window.WA_ROUTER.build('agent.emails'), { silent: true });
+            }
+            showMsg('邮件会话已删除');
+            await Promise.all([
+              loadEmailThreads({ silent: true }),
+              loadTodos(),
+              loadNotifications('pending'),
+            ]);
+          }
+        }
+      } catch (err) {
+        showMsg(err?.message || '操作失败');
+      }
+    });
+  }
+
   function renderMainEmailInbox() {
     const host = document.querySelector('[data-crm2-main-emails]');
     if (!host) return;
@@ -5766,13 +5924,15 @@
       : threads.length
         ? threads.map((t) => {
             const dispName = t.customerName || t.customerEmail || '未知发件人';
-            const initCh = String(dispName).trim().slice(0, 1).toUpperCase() || '?';
-            return `<button type="button" class="crm2-em-row${t.id === state.emailSelectedThreadId && !state.emailNewComposerOpen ? ' active' : ''}${t.unreadCount > 0 ? ' is-unread' : ''}" data-em-open-thread="${esc(t.id)}">
+            return `<div role="button" tabindex="0" class="crm2-em-row${t.id === state.emailSelectedThreadId && !state.emailNewComposerOpen ? ' active' : ''}${t.unreadCount > 0 ? ' is-unread' : ''}" data-em-open-thread="${esc(t.id)}">
               ${defaultAvatarSpanHtml('', t.unreadCount > 0)}
               <div class="crm2-em-row-body">
                 <div class="crm2-em-row-top">
                   <span class="crm2-em-row-name">${esc(dispName)}</span>
                   <span class="crm2-em-row-time">${esc(fmtRelShort(t.lastMessageAt))}</span>
+                  <button type="button" class="crm2-em-row-menu-btn" data-em-row-menu="${esc(t.id)}" aria-label="更多操作" title="更多操作（支持右键）">
+                    <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="1"/><circle cx="19" cy="12" r="1"/><circle cx="5" cy="12" r="1"/></svg>
+                  </button>
                 </div>
                 <div class="crm2-em-row-subj">${esc(t.subject || '(无主题)')}</div>
                 <div class="crm2-em-row-snip">${esc(t.lastSnippet || t.customerEmail)}</div>
@@ -5784,7 +5944,7 @@
                   <span class="crm2-muted" style="margin-left:auto;font-variant-numeric:tabular-nums">${t.messageCount} 封</span>
                 </div>
               </div>
-            </button>`;
+            </div>`;
           }).join('')
         : `<div class="crm2-em-empty-list">
             <p>暂无符合条件的邮件会话</p>
@@ -5974,13 +6134,41 @@
       clearTimeout(qTimer);
       qTimer = setTimeout(() => loadEmailThreads({ silent: true }), 260);
     });
-    host.querySelectorAll('[data-em-open-thread]').forEach((b) => {
-      b.addEventListener('click', () => {
+    const threadById = new Map(threads.map((t) => [t.id, t]));
+    host.querySelectorAll('[data-em-open-thread]').forEach((row) => {
+      const tid = row.dataset.emOpenThread;
+      const openThis = () => {
+        closeEmailThreadContextMenu();
         state.emailNewComposerOpen = false;
         state.emailPendingFiles = [];
-        const tid = b.dataset.emOpenThread;
         window.WA_ROUTER?.push(window.WA_ROUTER.build('agent.email', { threadId: tid }), { silent: true });
         loadEmailThreadDetail(tid, { markRead: true });
+      };
+      row.addEventListener('click', (e) => {
+        if (e.target?.closest?.('[data-em-row-menu]')) return;
+        openThis();
+      });
+      row.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter' || e.key === ' ') {
+          if (e.target?.closest?.('[data-em-row-menu]')) return;
+          e.preventDefault();
+          openThis();
+        }
+      });
+      row.addEventListener('contextmenu', (e) => {
+        e.preventDefault();
+        const th = threadById.get(tid);
+        if (th) openEmailThreadContextMenu(th, e.clientX, e.clientY);
+      });
+    });
+    host.querySelectorAll('[data-em-row-menu]').forEach((btn) => {
+      btn.addEventListener('click', (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        const th = threadById.get(btn.dataset.emRowMenu);
+        if (!th) return;
+        const r = btn.getBoundingClientRect();
+        openEmailThreadContextMenu(th, r.right - 180, r.bottom + 4);
       });
     });
     host.querySelectorAll('[data-em-open-profile]').forEach((b) => {
@@ -6088,16 +6276,21 @@
         }
         return;
       }
-      if (msg.type === 'email:inbound' || msg.type === 'email:outbound' || msg.type === 'email:read' || msg.type === 'email:suppression') {
+      if (msg.type === 'email:inbound' || msg.type === 'email:outbound' || msg.type === 'email:read' || msg.type === 'email:suppression' || msg.type === 'email:deleted') {
+        if (msg.type === 'email:deleted' && msg.threadId && state.emailSelectedThreadId === msg.threadId) {
+          state.emailSelectedThreadId = '';
+          state.emailThreadDetail = null;
+        }
         loadEmailThreads({ silent: true });
-        if (msg.threadId && state.emailSelectedThreadId === msg.threadId && document.querySelector('[data-crm2-main-emails]')) {
+        if (msg.type !== 'email:deleted' && msg.threadId && state.emailSelectedThreadId === msg.threadId && document.querySelector('[data-crm2-main-emails]')) {
           loadEmailThreadDetail(msg.threadId, { markRead: false, silent: true });
         }
         if (state.drawerOpen && state.selectedId && msg.customerId === state.selectedId && (state.profileTab === 'email' || state.profileTab === 'all')) {
           ensureProfileEmailLoaded(state.selectedId, { force: true });
         }
-        if (msg.type === 'email:inbound' || msg.type === 'email:outbound') {
+        if (msg.type === 'email:inbound' || msg.type === 'email:outbound' || msg.type === 'email:deleted') {
           loadTodos();
+          loadNotifications('pending');
           loadCustomers(state.drawerOpen);
         }
         return;

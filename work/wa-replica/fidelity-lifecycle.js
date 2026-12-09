@@ -313,13 +313,20 @@
     const dueToday = myTasks().filter(t => !t.done && !beforeToday(t.due) && sameDay(t.due)).length;
     const recontact = myCustomers().filter(lcIsRecontact).length;
     const followCount = late + dueToday + recontact;
+    const waUnread = myCustomers().filter(c => {
+      if (c.archived) return false;
+      const isGrp = typeof openwaIsGroup === 'function' ? openwaIsGroup(c) : Boolean(c.isGroup || /@g\.us$/i.test(String(c.waChat || '')));
+      return !isGrp && (Number(c.unread) || 0) > 0;
+    }).length;
     const renderItem = (id, label) => {
       const emailAwait = id === 'emails' && !mobile ? Number(window.WA_CRM_V2?.state?.emailCounts?.awaiting || 0) : 0;
       const badge = id === 'followups' && followCount && !mobile
         ? `<span class="nav-count" title="今日到期 ${dueToday} · 已逾期 ${late} · 复联待处理 ${recontact}">${followCount}</span>`
-        : id === 'emails' && !mobile
-          ? `<span class="nav-count is-email" data-crm2-email-badge${emailAwait ? '' : ' hidden'} title="待回复客户邮件">${emailAwait || ''}</span>`
-          : '';
+        : id === 'inbox' && !mobile
+          ? `<span class="nav-count is-wa" data-wa-inbox-badge${waUnread ? '' : ' hidden'} title="未读 WhatsApp 会话">${waUnread > 99 ? '99+' : (waUnread || '')}</span>`
+          : id === 'emails' && !mobile
+            ? `<span class="nav-count is-email" data-crm2-email-badge${emailAwait ? '' : ' hidden'} title="待回复客户邮件">${emailAwait > 99 ? '99+' : (emailAwait || '')}</span>`
+            : '';
       return `<a class="nav-item ${ui.view === id ? 'active' : ''}" href="/${id}" data-nav="${id}" aria-label="${esc(label)}" title="${esc(label)}" ${ui.view === id ? 'aria-current="page"' : ''}>${icon(viewIcon(id))}<span class="nav-label">${esc(label)}</span>${badge}</a>`;
     };
     const navGroup = (title, glyph, action, opened, ids) =>

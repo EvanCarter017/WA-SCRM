@@ -824,6 +824,21 @@ function readAttachmentBuffer(dataDir, storageKey) {
   }
 }
 
+function deleteAttachmentBuffer(dataDir, storageKey) {
+  if (!dataDir || !storageKey) return false;
+  const normKey = String(storageKey).replace(/\\/g, '/');
+  if (!/^[0-9-]{4,10}\/att_[a-f0-9]{16,32}\.bin$/.test(normKey)) return false;
+  const root = path.resolve(filesDirOf(dataDir));
+  const abs = path.resolve(root, normKey);
+  if (!abs.startsWith(root + path.sep)) return false;
+  try {
+    fs.unlinkSync(abs);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 function signUnsubToken({ email, storeId = '' }, secret) {
   const norm = normalizeEmail(email);
   if (!norm || !secret) return '';
@@ -1203,6 +1218,7 @@ module.exports = {
   validateAndDecodeAttachments,
   saveAttachmentBuffer,
   readAttachmentBuffer,
+  deleteAttachmentBuffer,
   signUnsubToken,
   verifyUnsubToken,
   verifyInboundHmac,

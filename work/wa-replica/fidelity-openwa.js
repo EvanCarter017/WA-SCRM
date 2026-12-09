@@ -6312,8 +6312,12 @@
     navigate(target);
   });
   function openwaSyncBadges() {
-    const unreadChats = myCustomers().filter(c => !openwaIsGroup(c) && (Number(c.unread) || 0) > 0).length;
+    const unreadChats = myCustomers().filter(c => !c.archived && !openwaIsGroup(c) && (Number(c.unread) || 0) > 0).length;
     window.WA_NOTIFY?.setBadge(unreadChats, { baseTitle: 'WA Desk SCRM', tone: 'unread' });
+    document.querySelectorAll('[data-wa-inbox-badge]').forEach(el => {
+      el.textContent = unreadChats > 99 ? '99+' : (unreadChats ? String(unreadChats) : '');
+      el.hidden = unreadChats <= 0;
+    });
     openwaRenderMobileShell(unreadChats);
   }
   function openwaMarkActiveRead() {

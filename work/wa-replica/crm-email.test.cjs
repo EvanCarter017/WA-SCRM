@@ -659,3 +659,89 @@ test('sendCustomerEmail resolveByEmail decouples manually typed recipient from p
     cleanupDir(dir);
   }
 });
+
+test('DELETE /api/crm/emails/threads/:id enforces RBAC, removes thread/messages/todos/notifs/timeline, and existing-thread reply rejects foreign toEmail', async () => {
+  const dir = makeTempDir();
+  let srv;
+  try {
+    srv = await startTestServer(dir);
+    await srv.site.auth.createUser({ username: 'tech', password: 'TechPass123!', name: '运维', role: 'tech', mustChange: false });
+    await srv.site.auth.createUser({ username: 'sup', password: 'SupPass123!', name: '主管', role: 'supervisor', mustChange: false });
+    await srv.site.auth.createUser({ username: 'mango', password: 'MangoPass123!', name: '芒果', role: 'agent', site: 'mango', mustChange: false });
+    await srv.site.auth.createUser({ username: 'yang', password: 'YangPass123!', name: '阳', role: 'agent', site: 'yang', mustChange: false });
+    srv.hub.service.setUserBoundStoreIds('mango', ['s0010']);
+    srv.hub.service.setUserBoundStoreIds('yang', ['s0007']);
+
+    const mangoCookie = await loginCookie(srv.base, 'mango', 'MangoPass123!');
+    const yangCookie = await loginCookie(srv.base, 'yang', 'YangPass123!');
+    const supCookie = await loginCookie(srv.base, 'sup', 'SupPass123!');
+    const techCookie = await loginCookie(srv.base, 'tech', 'TechPass123!', '/tech');
+    const techMainCookie = await loginCookie(srv.base, 'tech', 'TechPass123!');
+
+    await fetch(`${srv.base}/tech/api/site/tech/email`, {
+      method: 'PUT',
+      headers: { Cookie: techCookie, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        storeId: 's0010',
+        enabled: true,
+        emailDomain: 'dalhoben.com',
+        accountId: 'abcdef0123456789abcdef0123118c08',
+        apiToken: 'cf_test_token_del_guard_000011112222',
+      }),
+    });
+
+    const ingested = srv.hub.service.ingestInboundEmail({
+      fromEmail: 'alice.thread@example.com',
+      fromName: 'Alice Thread',
+      toEmail: 'jessica@dalhoben.com',
+      subject: 'Thread Guard & Delete Test',
+      messageId: '<alice-del-001@example.com>',
+      text: 'Hello, checking my shipment.',
+    }, { eventId: 'evt_del_test_001' });
+    assert.equal(ingested.ok, true);
+    const tid = ingested.threadId;
+    const cid = ingested.customerId;
+
+    // 1. Replying to an existing thread with a foreign email address MUST be rejected (prevents cross-binding)
+    const badReply = await fetch(`${srv.base}/api/crm/customers/${encodeURIComponent(cid)}/emails/send`, {
+      method: 'POST',
+      headers: { Cookie: mangoCookie, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        threadId: tid,
+        toEmail: 'stranger.other@example.com',
+        storeId: 's0010',
+        subject: 'Re: Thread Guard & Delete Test',
+        text: 'Should be blocked',
+      }),
+    });
+    assert.equal(badReply.status, 400);
+    const badJson = await badReply.json();
+    assert.equal(badJson.code, 'RECIPIENT_MISMATCH_IN_THREAD');
+
+    // 2. RBAC on DELETE: supervisor (read-only), tech, and unauthorized store agent MUST get 403
+    const delSup = await fetch(`${srv.base}/api/crm/emails/threads/${encodeURIComponent(tid)}`, { method: 'DELETE', headers: { Cookie: supCookie } });
+    assert.equal(delSup.status, 403);
+    const delTech = await fetch(`${srv.base}/api/crm/emails/threads/${encodeURIComponent(tid)}`, { method: 'DELETE', headers: { Cookie: techMainCookie } });
+    assert.equal(delTech.status, 403);
+    const delYang = await fetch(`${srv.base}/api/crm/emails/threads/${encodeURIComponent(tid)}`, { method: 'DELETE', headers: { Cookie: yangCookie } });
+    assert.equal(delYang.status, 403);
+
+    // 3. Authorized agent deletes the thread -> 200, cleans thread/messages/todos/notifs/timeline, preserves customer
+    const delOk = await fetch(`${srv.base}/api/crm/emails/threads/${encodeURIComponent(tid)}`, { method: 'DELETE', headers: { Cookie: mangoCookie } });
+    assert.equal(delOk.status, 200);
+    const delJson = await delOk.json();
+    assert.equal(delJson.ok, true);
+    assert.equal(delJson.deleted, true);
+    assert.equal(delJson.removedMessages, 1);
+    assert.equal(delJson.removedTodos, 1);
+    assert.equal(delJson.removedNotifications, 1);
+
+    const listAfter = await (await fetch(`${srv.base}/api/crm/emails/threads`, { headers: { Cookie: mangoCookie } })).json();
+    assert.equal(listAfter.items.length, 0);
+    const custStill = await fetch(`${srv.base}/api/crm/customers/${encodeURIComponent(cid)}`, { headers: { Cookie: mangoCookie } });
+    assert.equal(custStill.status, 200);
+  } finally {
+    await srv?.close();
+    cleanupDir(dir);
+  }
+});
