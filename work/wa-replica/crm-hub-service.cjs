@@ -2089,11 +2089,15 @@ function createCrmHubService(db, opts = {}) {
       const ordNumKey = normalizeOrderNumberKey(ordNum);
       const changeSeq = Number(order.changeSeq || envelope?.changeSeq || 0);
       const snapCluster = resolveCluster(cid);
+      const prevRootId = existing?.customer_id ? resolveCluster(existing.customer_id).rootId : '';
+      const reassignedCluster = Boolean(prevRootId && snapCluster.rootId && prevRootId !== snapCluster.rootId);
       const snapMembers = snapCluster.memberIds.length
         ? db.prepare(`SELECT id, tier FROM crm_customers WHERE id IN (${snapCluster.memberIds.map(() => '?').join(', ')})`).all(...snapCluster.memberIds)
         : [];
       const snapRoot = snapMembers.find((m) => m.id === snapCluster.rootId) || snapMembers[0];
-      const tierSnapshot = existing?.order_tier_snapshot || getClusterTier(snapRoot, snapMembers);
+      const tierSnapshot = (!reassignedCluster && existing?.order_tier_snapshot)
+        ? existing.order_tier_snapshot
+        : getClusterTier(snapRoot, snapMembers);
 
       // Bidirectional recovery Case B: if a delayed checkout.abandoned arrives AFTER the buyer already paid
       // on the same store (within [-5m, +14d] or matching checkoutId), mark converted_order_id immediately
@@ -2198,7 +2202,7 @@ function createCrmHubService(db, opts = {}) {
           related_child_orders_json = excluded.related_child_orders_json,
           shipping_address_json = COALESCE(excluded.shipping_address_json, scrm_orders_mirror.shipping_address_json),
           note = excluded.note,
-          order_tier_snapshot = COALESCE(NULLIF(scrm_orders_mirror.order_tier_snapshot, ''), excluded.order_tier_snapshot),
+          order_tier_snapshot = CASE WHEN scrm_orders_mirror.customer_id <> excluded.customer_id THEN excluded.order_tier_snapshot ELSE COALESCE(NULLIF(scrm_orders_mirror.order_tier_snapshot, ''), excluded.order_tier_snapshot) END,
           recovery_mail_status = CASE WHEN excluded.recovery_mail_status <> '' THEN excluded.recovery_mail_status ELSE scrm_orders_mirror.recovery_mail_status END,
           recovery_mail_stage = MAX(scrm_orders_mirror.recovery_mail_stage, excluded.recovery_mail_stage),
           recovery_mail_sent_at = COALESCE(excluded.recovery_mail_sent_at, scrm_orders_mirror.recovery_mail_sent_at),
@@ -2250,6 +2254,39 @@ function createCrmHubService(db, opts = {}) {
         incomingUpdatedAt,
         nowIso
       );
+
+      // Reclaim temporary empty ghost customer if HQ pushed an order first with empty customerIdentity
+      // and then pushed the same order with real phone/email, moving it to the real customer cluster.
+      if (reassignedCluster && existing?.customer_id) {
+        const oldCid = existing.customer_id;
+        const oldCust = db.prepare(`SELECT id, name, primary_phone, primary_email, notes FROM crm_customers WHERE id = ?`).get(oldCid);
+        const isEmptyShell = Boolean(
+          oldCust &&
+          !normalizePhone(oldCust.primary_phone) &&
+          !normalizeEmail(oldCust.primary_email) &&
+          (!oldCust.name || oldCust.name === oldCust.id) &&
+          (!oldCust.notes || !String(oldCust.notes).trim())
+        );
+        if (isEmptyShell) {
+          const hasAnyRef =
+            Number(db.prepare(`SELECT COUNT(*) AS n FROM crm_customer_identities WHERE customer_id = ?`).get(oldCid)?.n || 0) > 0 ||
+            Number(db.prepare(`SELECT COUNT(*) AS n FROM scrm_orders_mirror WHERE customer_id = ?`).get(oldCid)?.n || 0) > 0 ||
+            Number(db.prepare(`SELECT COUNT(*) AS n FROM legacy_manual_orders WHERE customer_id = ?`).get(oldCid)?.n || 0) > 0 ||
+            Number(db.prepare(`SELECT COUNT(*) AS n FROM crm_email_threads WHERE customer_id = ?`).get(oldCid)?.n || 0) > 0 ||
+            Number(db.prepare(`SELECT COUNT(*) AS n FROM crm_wa_touchpoints WHERE customer_id = ?`).get(oldCid)?.n || 0) > 0 ||
+            Number(db.prepare(`SELECT COUNT(*) AS n FROM crm_identity_links WHERE (primary_customer_id = ? OR linked_customer_id = ?) AND unlinked_at IS NULL`).get(oldCid, oldCid)?.n || 0) > 0;
+          if (!hasAnyRef) {
+            db.prepare(`DELETE FROM crm_tier_events WHERE customer_id = ?`).run(oldCid);
+            db.prepare(`DELETE FROM crm_timeline_events WHERE customer_id = ?`).run(oldCid);
+            db.prepare(`DELETE FROM crm_notifications WHERE customer_id = ?`).run(oldCid);
+            db.prepare(`DELETE FROM crm_todos WHERE customer_id = ?`).run(oldCid);
+            db.prepare(`DELETE FROM crm_store_touchpoints WHERE customer_id = ?`).run(oldCid);
+            db.prepare(`DELETE FROM crm_customer_fingerprints WHERE customer_id = ?`).run(oldCid);
+            db.prepare(`DELETE FROM crm_customer_agent_profiles WHERE customer_id = ?`).run(oldCid);
+            db.prepare(`DELETE FROM crm_customers WHERE id = ?`).run(oldCid);
+          }
+        }
+      }
 
       // Persist monotonic OMS cursor
       if (changeSeq > 0) {
@@ -2434,7 +2471,7 @@ function createCrmHubService(db, opts = {}) {
         for (const ch of logChanges) todosChanged.push(ch);
       }
 
-      if (!existing && !isHistoricalBackfill) {
+      if ((!existing || reassignedCluster) && !isHistoricalBackfill) {
         addTimeline({
           customerId: cid,
           storeId: store.storeId,
@@ -2450,8 +2487,8 @@ function createCrmHubService(db, opts = {}) {
       if (!isHistoricalBackfill && !olderThan14d) {
         const ordAmtNum = Number(order.amount || 0);
         const wasRealPaid = Boolean(existing && isRealPaidOrderRow(existing));
-        const isNewlyPaid = !existing || !wasRealPaid;
-        const isNewAbandoned = !existing || existing.record_kind !== 'abandoned';
+        const isNewlyPaid = !existing || !wasRealPaid || reassignedCluster;
+        const isNewAbandoned = !existing || existing.record_kind !== 'abandoned' || reassignedCluster;
         if (
           recordKind === 'order' &&
           isNewlyPaid &&

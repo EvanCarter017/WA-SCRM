@@ -2210,3 +2210,105 @@ test('Storefront auto-email status-only tracking strips body/subject, surfaces o
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('23. Order pushed first with empty customerIdentity then re-pushed with real phone/email upgrades real customer A->S and reclaims empty ghost', async () => {
+  const dir = makeTempDir('scrm-reassigned-ord-');
+  const app = await startTestScrmServer(dir);
+  try {
+    const sup = { username: 'admin', role: 'admin', name: 'Admin' };
+    const t0 = new Date(Date.now() - 120_000).toISOString();
+    const t1 = new Date(Date.now() - 60_000).toISOString();
+    const t2 = new Date().toISOString();
+
+    // 1) Existing A-tier abandoned customer
+    const ab = app.crmHub.service.ingestOmsEvent({
+      eventId: 'evt_reass_ab_1',
+      eventType: 'checkout.abandoned',
+      envelope: {
+        order: {
+          id: 's0008:chk_reass_1',
+          recordKind: 'abandoned',
+          storeId: 's0008',
+          storeDomain: 'lumornea.com',
+          orderNumber: '#CHK-S0008-999',
+          orderStatus: 'abandoned',
+          amount: '365.00',
+          currency: 'USD',
+          placedAt: t0,
+          updatedAt: t0,
+          customerIdentity: { phone: '+17875559999', email: 'ruben.reass@example.com', name: 'Ruben Reass' },
+        },
+      },
+    });
+    assert.equal(ab.ok, true);
+    const realCid = ab.customerId;
+    assert.equal(app.crmHub.service.getCustomer360(realCid, sup).tier, 'A');
+
+    // 2) First HQ push arrives with empty customerIdentity -> creates temporary empty ghost shell
+    const push1 = app.crmHub.service.ingestOmsEvent({
+      eventId: 'evt_reass_ord_1',
+      eventType: 'hq.order.upserted',
+      envelope: {
+        order: {
+          id: 's0008:wc_99125',
+          recordKind: 'order',
+          storeId: 's0008',
+          storeDomain: 'lumornea.com',
+          orderNumber: 'US202612099999',
+          orderStatus: 'paid',
+          fulfillmentStatus: 'unfulfilled',
+          amount: '365.00',
+          currency: 'USD',
+          placedAt: t1,
+          paidAt: t1,
+          updatedAt: t1,
+          customerIdentity: {},
+        },
+      },
+    });
+    assert.equal(push1.ok, true);
+    const ghostCid = push1.customerId;
+    assert.notEqual(ghostCid, realCid);
+
+    // 3) Second HQ push arrives 60s later with real phone/email -> moves order to real customer, upgrades A->S / converted, and deletes empty ghost!
+    const push2 = app.crmHub.service.ingestOmsEvent({
+      eventId: 'evt_reass_ord_2',
+      eventType: 'hq.order.upserted',
+      envelope: {
+        order: {
+          id: 's0008:wc_99125',
+          recordKind: 'order',
+          storeId: 's0008',
+          storeDomain: 'lumornea.com',
+          orderNumber: 'US202612099999',
+          orderStatus: 'paid',
+          fulfillmentStatus: 'unfulfilled',
+          amount: '365.00',
+          currency: 'USD',
+          placedAt: t1,
+          paidAt: t1,
+          updatedAt: t2,
+          customerIdentity: { phone: '+17875559999', email: 'ruben.reass@example.com', name: 'Ruben Reass' },
+        },
+      },
+    });
+    assert.equal(push2.ok, true);
+    assert.equal(push2.customerId, realCid);
+
+    const c360 = app.crmHub.service.getCustomer360(realCid, sup);
+    assert.equal(c360.tier, 'S', 'real customer MUST upgrade from A -> S when paid order reassigns from empty ghost');
+    assert.equal(c360.customerStatus, 'converted', 'real customer status MUST upgrade from abandoned -> converted');
+    assert.equal(c360.orderSummary.paidCount, 1);
+    assert.equal(c360.orderSummary.activeAbandonedCount, 0);
+    assert.ok(c360.timeline.some((e) => e.category === 'order' && String(e.title).includes('US202612099999')));
+
+    // Empty ghost customer MUST be automatically reclaimed
+    const ghostRow = app.crmHub.db.prepare(`SELECT id FROM crm_customers WHERE id = ?`).get(ghostCid);
+    assert.equal(ghostRow, undefined, 'empty ghost customer shell must be automatically reclaimed');
+    const ordSnap = app.crmHub.db.prepare(`SELECT order_tier_snapshot FROM scrm_orders_mirror WHERE oms_order_id = ?`).get('s0008:wc_99125');
+    assert.equal(ordSnap.order_tier_snapshot, 'A', 'order_tier_snapshot should refresh to real customer pre-order tier A');
+  } finally {
+    await app.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
