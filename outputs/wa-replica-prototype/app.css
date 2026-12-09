@@ -5700,12 +5700,23 @@ dialog.crm2-picker-dialog::backdrop { background:rgba(15,23,42,.46); backdrop-fi
   background: #2563eb;
   color: #ffffff;
 }
+.fid-page.crm2-em-host-page,
+.fid-page:has(.crm2-em-page-wrap) {
+  height: 100%;
+  padding: var(--fid-px-12) var(--fid-px-16) var(--fid-px-14);
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+  box-sizing: border-box;
+}
 .crm2-em-page-wrap {
   display: flex;
   flex-direction: column;
   gap: var(--fid-px-10);
-  height: calc(100dvh - var(--fid-px-84));
-  min-height: var(--fid-px-540);
+  flex: 1;
+  height: 100%;
+  min-height: 0;
+  overflow: hidden;
 }
 .crm2-em-topbar {
   display: flex;
@@ -5752,6 +5763,7 @@ dialog.crm2-picker-dialog::backdrop { background:rgba(15,23,42,.46); backdrop-fi
   gap: var(--fid-px-12);
   flex: 1;
   min-height: 0;
+  overflow: hidden;
 }
 .crm2-em-shell.has-ctx {
   grid-template-columns: var(--fid-px-304) minmax(0, 1fr) var(--fid-px-286);
@@ -5787,8 +5799,8 @@ dialog.crm2-picker-dialog::backdrop { background:rgba(15,23,42,.46); backdrop-fi
 .crm2-em-sidebar-search .crm2-select {
   height: var(--fid-px-32);
   font-size: var(--fid-px-12);
-  flex: 0 0 var(--fid-px-112);
-  padding: 0 var(--fid-px-26) 0 var(--fid-px-8);
+  flex: 0 0 var(--fid-px-96);
+  padding: 0 var(--fid-px-24) 0 var(--fid-px-8);
 }
 .crm2-em-filter-tabs {
   display: flex;
@@ -6693,11 +6705,21 @@ dialog.crm2-picker-dialog::backdrop { background:rgba(15,23,42,.46); backdrop-fi
   word-break: break-all;
 }
 @media (max-width: 900px) {
-  .crm2-em-shell {
+  .fid-page.crm2-em-host-page,
+  .fid-page:has(.crm2-em-page-wrap) {
+    height: auto;
+    min-height: 100%;
+    overflow: auto;
+    padding: var(--fid-px-12) var(--fid-px-12) var(--fid-px-80);
+  }
+  .crm2-em-shell,
+  .crm2-em-shell.has-ctx {
     grid-template-columns: 1fr;
+    overflow: visible;
   }
   .crm2-em-page-wrap {
     height: auto;
+    overflow: visible;
   }
   .crm2-em-comp-grid {
     grid-template-columns: 1fr;

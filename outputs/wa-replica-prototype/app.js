@@ -9752,7 +9752,7 @@ function lcParseDeepLinkPhone(rawPhone, { countryHint = '', hadRawPlus = false }
 
   function renderEmailInboxHost() {
     setTimeout(() => { try { window.WA_CRM_V2?.mountEmails?.(); } catch {} }, 0);
-    return '<section class="fid-page"><div class="crm2-em-page-wrap" data-crm2-main-emails><div class="crm2-em-loading">正在加载邮件管理…</div></div></section>';
+    return '<section class="fid-page crm2-em-host-page"><div class="crm2-em-page-wrap" data-crm2-main-emails><div class="crm2-em-loading">正在加载邮件管理…</div></div></section>';
   }
 
   // ============================================================================

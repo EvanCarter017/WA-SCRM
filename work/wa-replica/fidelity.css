@@ -5259,12 +5259,23 @@ dialog.crm2-picker-dialog::backdrop { background:rgba(15,23,42,.46); backdrop-fi
   background: #2563eb;
   color: #ffffff;
 }
+.fid-page.crm2-em-host-page,
+.fid-page:has(.crm2-em-page-wrap) {
+  height: 100%;
+  padding: 12px 16px 14px;
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+  box-sizing: border-box;
+}
 .crm2-em-page-wrap {
   display: flex;
   flex-direction: column;
   gap: 10px;
-  height: calc(100dvh - 84px);
-  min-height: 540px;
+  flex: 1;
+  height: 100%;
+  min-height: 0;
+  overflow: hidden;
 }
 .crm2-em-topbar {
   display: flex;
@@ -5311,6 +5322,7 @@ dialog.crm2-picker-dialog::backdrop { background:rgba(15,23,42,.46); backdrop-fi
   gap: 12px;
   flex: 1;
   min-height: 0;
+  overflow: hidden;
 }
 .crm2-em-shell.has-ctx {
   grid-template-columns: 304px minmax(0, 1fr) 286px;
@@ -5346,8 +5358,8 @@ dialog.crm2-picker-dialog::backdrop { background:rgba(15,23,42,.46); backdrop-fi
 .crm2-em-sidebar-search .crm2-select {
   height: 32px;
   font-size: 12px;
-  flex: 0 0 112px;
-  padding: 0 26px 0 8px;
+  flex: 0 0 96px;
+  padding: 0 24px 0 8px;
 }
 .crm2-em-filter-tabs {
   display: flex;
@@ -6252,11 +6264,21 @@ dialog.crm2-picker-dialog::backdrop { background:rgba(15,23,42,.46); backdrop-fi
   word-break: break-all;
 }
 @media (max-width: 900px) {
-  .crm2-em-shell {
+  .fid-page.crm2-em-host-page,
+  .fid-page:has(.crm2-em-page-wrap) {
+    height: auto;
+    min-height: 100%;
+    overflow: auto;
+    padding: 12px 12px 80px;
+  }
+  .crm2-em-shell,
+  .crm2-em-shell.has-ctx {
     grid-template-columns: 1fr;
+    overflow: visible;
   }
   .crm2-em-page-wrap {
     height: auto;
+    overflow: visible;
   }
   .crm2-em-comp-grid {
     grid-template-columns: 1fr;
