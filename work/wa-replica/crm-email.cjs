@@ -24,6 +24,7 @@ const DEFAULT_GLOBAL = Object.freeze({
   defaultPrefix: 'support',
   useAgentEnglishName: true,
   allowAgentPrefixOverride: true,
+  includeUnsubscribeFooter: false,
   maxAttachmentBytes: DEFAULT_MAX_ATTACHMENT_BYTES,
   maxAttachments: DEFAULT_MAX_ATTACHMENTS_OUT,
   publicBaseUrl: 'https://scrm.lunhuiyan.com',
@@ -178,6 +179,7 @@ function normalizeGlobal(raw = {}) {
     defaultPrefix: prefix,
     useAgentEnglishName: raw.useAgentEnglishName !== undefined ? Boolean(raw.useAgentEnglishName) : DEFAULT_GLOBAL.useAgentEnglishName,
     allowAgentPrefixOverride: raw.allowAgentPrefixOverride !== undefined ? Boolean(raw.allowAgentPrefixOverride) : DEFAULT_GLOBAL.allowAgentPrefixOverride,
+    includeUnsubscribeFooter: raw.includeUnsubscribeFooter !== undefined ? Boolean(raw.includeUnsubscribeFooter) : DEFAULT_GLOBAL.includeUnsubscribeFooter,
     maxAttachmentBytes: Number.isFinite(maxBytes) ? Math.max(256 * 1024, Math.min(10 * 1024 * 1024, Math.trunc(maxBytes))) : DEFAULT_MAX_ATTACHMENT_BYTES,
     maxAttachments: Number.isFinite(maxAtt) ? Math.max(1, Math.min(5, Math.trunc(maxAtt))) : DEFAULT_MAX_ATTACHMENTS_OUT,
     publicBaseUrl: normalizePublicBaseUrl(raw.publicBaseUrl || process.env.WA_SCRM_PUBLIC_URL || DEFAULT_GLOBAL.publicBaseUrl),
@@ -558,6 +560,16 @@ function matchStoreByRecipientDomain(emailAddress, storeList = PRESET_STORES) {
     }
   }
   return null;
+}
+
+const INTERNAL_SYSTEM_LOCAL_RE = /^(?:orders|no-?reply|donotreply|mailer|system|notifications?|wordpress|admin|billing|alerts?)$/i;
+
+function isInternalSystemSender(fromEmail, storeList = PRESET_STORES) {
+  const norm = normalizeEmail(fromEmail);
+  if (!norm) return false;
+  const [local, domRaw] = norm.split('@');
+  if (!local || !domRaw || !INTERNAL_SYSTEM_LOCAL_RE.test(local)) return false;
+  return Boolean(matchStoreByRecipientDomain(norm, storeList));
 }
 
 function generateMessageId(domain) {
@@ -1177,6 +1189,7 @@ module.exports = {
   resolveSenderIdentity,
   resolveRawChannelForSend,
   matchStoreByRecipientDomain,
+  isInternalSystemSender,
   generateMessageId,
   normalizeMessageId,
   extractMessageIds,

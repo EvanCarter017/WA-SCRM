@@ -4733,7 +4733,7 @@
         </div>`
       : (defaultTo
           ? `<div class="crm2-em-supp-quiet">
-              <span>发信将自动附带 RFC 8058 一键退订链接与线程头（<code>In-Reply-To</code>）。</span>
+              <span>1v1 真人跟进纯文本模式（默认不加营销退订头，直达客户主收件箱）；支持 <code>In-Reply-To</code> 线程归并与自动识别退订回复。</span>
               <button type="button" class="crm2-btn crm2-btn-xs crm2-btn-ghost" data-em-suppress="${esc(defaultTo)}">标记为退订</button>
             </div>`
           : '');

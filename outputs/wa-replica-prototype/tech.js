@@ -647,6 +647,7 @@
         defaultPrefix: String(form.elements.defaultPrefix?.value || 'support').trim().toLowerCase() || 'support',
         useAgentEnglishName: Boolean(form.elements.useAgentEnglishName?.checked),
         allowAgentPrefixOverride: Boolean(form.elements.allowAgentPrefixOverride?.checked),
+        includeUnsubscribeFooter: Boolean(form.elements.includeUnsubscribeFooter?.checked),
         publicBaseUrl: String(form.elements.publicBaseUrl?.value || '').trim(),
       },
     };
@@ -1974,6 +1975,7 @@
           <div style="display:flex;gap:18px;flex-wrap:wrap;margin:10px 0">
             <label><input type="checkbox" name="useAgentEnglishName"${g.useAgentEnglishName !== false ? ' checked' : ''}> 默认将 <code>support@</code> 自动替换为客服顶部设置的「对外英文名」</label>
             <label><input type="checkbox" name="allowAgentPrefixOverride"${g.allowAgentPrefixOverride !== false ? ' checked' : ''}> 允许客服在写信框内手动切换 / 自定义英文名前缀</label>
+            <label><input type="checkbox" name="includeUnsubscribeFooter"${g.includeUnsubscribeFooter === true ? ' checked' : ''}> 附带 RFC 8058 退订头与页脚（开启后易被 Gmail 归入「推广」，1v1 客服跟进建议关闭）</label>
           </div>
           <button type="submit" class="button small primary"${state.emailGlobalSaving ? ' disabled' : ''}>${state.emailGlobalSaving ? '保存中…' : '保存全局策略'}</button>
         </form>

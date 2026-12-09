@@ -375,9 +375,29 @@ test('end-to-end Phase 3 HTTP flow: HMAC inbound, threading, English-name outbou
     assert.equal(cfCall.body.reply_to, 'jessica@dalhoben.com');
     assert.equal(cfCall.body.headers['Message-ID'], undefined, 'must never pass platform-controlled Message-ID to Cloudflare');
     assert.equal(cfCall.body.headers['In-Reply-To'], '<buyer-msg-001@example.com>');
-    assert.equal(cfCall.body.headers['List-Unsubscribe-Post'], 'List-Unsubscribe=One-Click');
+    // Default 1-on-1 human follow-up mode omits bulk marketing List-Unsubscribe headers & HTML wrapper so Gmail routes to Primary
+    assert.equal(cfCall.body.headers['List-Unsubscribe'], undefined);
+    assert.equal(cfCall.body.headers['List-Unsubscribe-Post'], undefined);
+    assert.equal(cfCall.body.html, undefined);
     assert.equal(cfCall.body.attachments.length, 1);
     assert.equal(cfCall.body.attachments[0].filename, 'invoice.pdf');
+
+    // Internal store system alerts (e.g. WooCommerce orders@vialcovepeptides.com) are ignored cleanly without polluting crm.db
+    const sysRaw = JSON.stringify({
+      fromEmail: 'orders@vialcovepeptides.com',
+      fromName: 'Korgavex',
+      toEmail: 'orders@korgavex.com',
+      subject: '[Korgavex]: Order #US20261209997 has been cancelled',
+      text: 'Automated cancellation alert',
+    });
+    const sysRes = await (await fetch(`${srv.base}/api/email/inbound`, {
+      method: 'POST',
+      headers: signInbound(inboundSecret, sysRaw, { eventId: 'evt_em_sys_001' }),
+      body: sysRaw,
+    })).json();
+    assert.equal(sysRes.ok, true);
+    assert.equal(sysRes.ignored, true);
+    assert.equal(sysRes.reason, 'internal_system_sender');
 
     // email_reply todo auto-resolved after reply
     const todosAfter = await (await fetch(`${srv.base}/api/crm/todos?status=active`, { headers: { Cookie: mangoCookie } })).json();
@@ -408,11 +428,10 @@ test('end-to-end Phase 3 HTTP flow: HMAC inbound, threading, English-name outbou
     })).json();
     assert.equal(rdRes.unreadCount, 0);
 
-    // 8. RFC 8058 public one-click unsubscribe hard-locks future sends (409 EMAIL_UNSUBSCRIBED)
-    const unsubHdr = cfCall.body.headers['List-Unsubscribe'];
-    const tokenMatch = unsubHdr.match(/[?&]t=([^&>]+)/);
-    assert.ok(tokenMatch, 'expected signed List-Unsubscribe token');
-    const unsubPage = await fetch(`${srv.base}/api/email/unsubscribe?t=${tokenMatch[1]}`);
+    // 8. Opt-in RFC 8058 mode attaches List-Unsubscribe + signed one-click unsubscribe hard-locks future sends (409 EMAIL_UNSUBSCRIBED)
+    const unsubSecret = crmEmail.ensureUnsubSecret(dir);
+    const signedTok = crmEmail.signUnsubToken({ email: 'alice.buyer@example.com', storeId: 's0010' }, unsubSecret);
+    const unsubPage = await fetch(`${srv.base}/api/email/unsubscribe?t=${encodeURIComponent(signedTok)}`);
     assert.equal(unsubPage.status, 200);
     assert.match(await unsubPage.text(), /unsubscribed/i);
 
@@ -424,7 +443,7 @@ test('end-to-end Phase 3 HTTP flow: HMAC inbound, threading, English-name outbou
     assert.equal(blockedSend.status, 409);
     assert.equal((await blockedSend.json()).code, 'EMAIL_UNSUBSCRIBED');
 
-    // Manual unblock succeeds and allows sending with custom English name prefix
+    // Manual unblock succeeds and allows sending with custom English name prefix (plus optional includeUnsubscribe=true verification)
     const unblock = await (await fetch(`${srv.base}/api/crm/emails/suppression`, {
       method: 'POST',
       headers: { Cookie: mangoCookie, 'Content-Type': 'application/json' },
@@ -435,10 +454,13 @@ test('end-to-end Phase 3 HTTP flow: HMAC inbound, threading, English-name outbou
     const resent = await (await fetch(`${srv.base}/api/crm/customers/${encodeURIComponent(inbData.customerId)}/emails/send`, {
       method: 'POST',
       headers: { Cookie: mangoCookie, 'Content-Type': 'application/json' },
-      body: JSON.stringify({ storeId: 's0010', senderPrefix: 'claire', subject: 'Follow up', text: 'Here is your receipt' }),
+      body: JSON.stringify({ storeId: 's0010', senderPrefix: 'claire', subject: 'Follow up', text: 'Here is your receipt', includeUnsubscribe: true }),
     })).json();
     assert.equal(resent.ok, true);
     assert.equal(resent.sender.address, 'claire@dalhoben.com');
+    const secondCf = srv.cfRequests[1];
+    assert.equal(secondCf.body.headers['List-Unsubscribe-Post'], 'List-Unsubscribe=One-Click');
+    assert.match(secondCf.body.headers['List-Unsubscribe'], /\/api\/email\/unsubscribe\?t=/);
 
     // 9. Health audit includes email counters cleanly with 0 errors
     const audit = auditCrmDb(dir);

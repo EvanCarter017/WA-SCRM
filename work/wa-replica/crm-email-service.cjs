@@ -347,6 +347,11 @@ function createCrmEmailService({ db, dataDir = '', helpers = {}, defaultFetchImp
     const isAutoUnsub = !isHardBounce && crmEmail.autoDetectUnsubscribeIntent({ subject, text: textBody });
 
     const stores = fetchStoresMeta();
+    // Skip automated internal store/WooCommerce notifications (e.g. orders@vialcovepeptides.com -> orders@korgavex.com)
+    if (!isHardBounce && crmEmail.isInternalSystemSender(rawFromEmail || fromEmail, stores)) {
+      db.prepare(`INSERT OR IGNORE INTO crm_processed_events(event_id, source, event_type, received_at) VALUES (?, 'email_worker', 'email.inbound.ignored', ?)`).run(eventId, nowIso);
+      return { ok: true, ignored: true, reason: 'internal_system_sender', eventId };
+    }
     const explicitSid = String(payload.storeId || '').trim().toLowerCase();
     const explicitStore = explicitSid ? stores.find((s) => (s.storeId || s.store_id) === explicitSid) : null;
     const matchedStore = explicitStore
@@ -939,28 +944,34 @@ function createCrmEmailService({ db, dataDir = '', helpers = {}, defaultFetchImp
       if (refsList.length) inReplyTo = refsList[refsList.length - 1];
     }
 
-    // Signed RFC 8058 one-click unsubscribe header + footer link
-    const unsubSecret = crmEmail.ensureUnsubSecret(dataDir);
-    const unsubToken = crmEmail.signUnsubToken({ email: toEmail, storeId: reqStoreId }, unsubSecret);
-    const publicBase = emailCfg.global.publicBaseUrl || 'https://scrm.lunhuiyan.com';
-    const unsubUrl = `${publicBase}/api/email/unsubscribe?t=${encodeURIComponent(unsubToken)}`;
-
-    const headers = {
-      'List-Unsubscribe': `<${unsubUrl}>`,
-      'List-Unsubscribe-Post': 'List-Unsubscribe=One-Click',
-    };
+    // Optional RFC 8058 unsubscribe headers + footer (off by default for 1-on-1 personal follow-up so Gmail routes to Primary, not Promotions)
+    const includeUnsub = input.includeUnsubscribe !== undefined
+      ? Boolean(input.includeUnsubscribe)
+      : Boolean(emailCfg.global.includeUnsubscribeFooter);
+    const headers = {};
+    let unsubUrl = '';
+    if (includeUnsub) {
+      const unsubSecret = crmEmail.ensureUnsubSecret(dataDir);
+      const unsubToken = crmEmail.signUnsubToken({ email: toEmail, storeId: reqStoreId }, unsubSecret);
+      const publicBase = emailCfg.global.publicBaseUrl || 'https://scrm.lunhuiyan.com';
+      unsubUrl = `${publicBase}/api/email/unsubscribe?t=${encodeURIComponent(unsubToken)}`;
+      headers['List-Unsubscribe'] = `<${unsubUrl}>`;
+      headers['List-Unsubscribe-Post'] = 'List-Unsubscribe=One-Click';
+    }
     if (inReplyTo) headers['In-Reply-To'] = inReplyTo;
     if (refsList.length) headers.References = refsList.slice(-12).join(' ');
 
     const finalText = textBody || crmEmail.htmlToPlainText(rawHtmlInput);
-    const textWithFooter = `${finalText}\n\n---\nUnsubscribe: ${unsubUrl}`;
-    const finalHtml = crmEmail.buildOutboundHtml({
-      text: finalText,
-      html: rawHtmlInput,
-      senderName: sender.name,
-      brandName: sender.brandName,
-      unsubUrl,
-    });
+    const textWithFooter = unsubUrl ? `${finalText}\n\n---\nUnsubscribe: ${unsubUrl}` : finalText;
+    const finalHtml = (unsubUrl || rawHtmlInput)
+      ? crmEmail.buildOutboundHtml({
+          text: finalText,
+          html: rawHtmlInput,
+          senderName: sender.name,
+          brandName: sender.brandName,
+          unsubUrl,
+        })
+      : '';
 
     const sendRes = await crmEmail.sendViaCloudflare({
       accountId: channel.accountId,
