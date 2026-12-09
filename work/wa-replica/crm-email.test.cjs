@@ -587,3 +587,75 @@ test('Cloudflare Email Worker zero-dep script parses valid ES module syntax & MI
     globalThis.fetch = origFetch;
   }
 });
+
+test('sendCustomerEmail resolveByEmail decouples manually typed recipient from picked customer and getEmailThread returns customerSummary + replyTo', async () => {
+  const dir = makeTempDir();
+  let srv;
+  try {
+    srv = await startTestServer(dir);
+    await srv.site.auth.createUser({ username: 'tech', password: 'TechPass123!', name: '运维', role: 'tech', mustChange: false });
+    await srv.site.auth.createUser({ username: 'mango', password: 'MangoPass123!', name: '芒果', role: 'agent', site: 'mango', mustChange: false });
+    srv.hub.service.setUserBoundStoreIds('mango', ['s0010']);
+
+    const mangoCookie = await loginCookie(srv.base, 'mango', 'MangoPass123!');
+    const techCookie = await loginCookie(srv.base, 'tech', 'TechPass123!', '/tech');
+    const putCh = await fetch(`${srv.base}/tech/api/site/tech/email`, {
+      method: 'PUT',
+      headers: { Cookie: techCookie, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        storeId: 's0010',
+        enabled: true,
+        emailDomain: 'dalhoben.com',
+        accountId: 'abcdef0123456789abcdef0123118c08',
+        apiToken: 'cf_test_token_decouple_0000111122223333',
+      }),
+    });
+    assert.equal(putCh.status, 200);
+
+    // Seed Customer A with known email
+    const seedA = srv.hub.service.resolveOrUpsertCustomer({
+      email: 'existing.alpha@example.com',
+      phone: '+19205559101',
+      storeId: 's0010',
+      storeDomain: 'dalhoben.com',
+      name: 'Existing Alpha',
+    });
+
+    // Agent composes new email with a DIFFERENT manually-typed recipient address using __resolve__ / resolveByEmail=true
+    const sendRes = await fetch(`${srv.base}/api/crm/customers/__resolve__/emails/send`, {
+      method: 'POST',
+      headers: { Cookie: mangoCookie, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        resolveByEmail: true,
+        toEmail: 'fresh.recipient@example.com',
+        storeId: 's0010',
+        agentEnglishName: 'Jessica',
+        subject: 'Independent Outreach',
+        text: 'Hello fresh recipient!',
+      }),
+    });
+    assert.equal(sendRes.status, 200);
+    const sendJson = await sendRes.json();
+    assert.equal(sendJson.ok, true);
+    assert.notEqual(sendJson.thread.customerId, seedA.customerId, 'decoupled email MUST NOT bind to Customer A');
+    assert.equal(sendJson.thread.customerEmail, 'fresh.recipient@example.com');
+
+    // Verify Customer A still has 0 email threads
+    const alphaEmails = await (await fetch(`${srv.base}/api/crm/customers/${encodeURIComponent(seedA.customerId)}/emails`, {
+      headers: { Cookie: mangoCookie },
+    })).json();
+    assert.equal(alphaEmails.threads.length, 0);
+
+    // Verify getEmailThread includes customerSummary + replyTo for the 3-pane workbench
+    const detail = await (await fetch(`${srv.base}/api/crm/emails/threads/${encodeURIComponent(sendJson.thread.id)}`, {
+      headers: { Cookie: mangoCookie },
+    })).json();
+    assert.equal(detail.ok, true);
+    assert.ok(detail.customerSummary && detail.customerSummary.id === sendJson.thread.customerId);
+    assert.equal(detail.customerSummary.primaryEmail, 'fresh.recipient@example.com');
+    assert.equal(detail.messages[0].replyTo, 'jessica@dalhoben.com');
+  } finally {
+    await srv?.close();
+    cleanupDir(dir);
+  }
+});

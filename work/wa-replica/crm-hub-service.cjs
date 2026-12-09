@@ -39,6 +39,189 @@ const ABANDONED_RECOVERY_KEY = 'abandoned_recovery_backfill_v1';
 const ABANDONED_CLOCK_SKEW_MS = 5 * 60 * 1000;
 const VALID_MANUAL_CURRENCIES = new Set(['USD', 'EUR', 'GBP', 'CAD', 'AUD']);
 const VALID_MANUAL_FULFILL = new Set(['delivered', 'in_transit', 'label_created', 'unfulfilled', 'archived']);
+const VALID_RECOVERY_MAIL_STATUSES = new Set(['pending', 'sending', 'sent', 'clicked', 'recovered', 'expired', 'disabled', 'failed']);
+
+function parseOptionalIso(val) {
+  if (val === null || val === undefined || val === '') return null;
+  if (typeof val === 'number' && Number.isFinite(val) && val > 0) {
+    const ms = val < 1e12 ? val * 1000 : val;
+    return new Date(ms).toISOString();
+  }
+  const s = String(val).trim();
+  if (!s) return null;
+  if (/^\d{10,13}$/.test(s)) {
+    const n = Number(s);
+    return new Date(n < 1e12 ? n * 1000 : n).toISOString();
+  }
+  return toIsoUtc(s, null);
+}
+
+// Privacy boundary (dec_gv2nws37jd): STRICT allowlist of status-only storefront auto-email tracking fields.
+// Subject, body, HTML, and template text are NEVER stored or forwarded into SCRM.
+function sanitizeRecoveryMailMeta(raw, fallback = null) {
+  const prev = (fallback && typeof fallback === 'object') ? fallback : {};
+  const src = (raw && typeof raw === 'object') ? raw : null;
+  if (!src && !Object.keys(prev).length) return null;
+
+  const pickStatus = (v) => {
+    const low = String(v || '').trim().toLowerCase();
+    return VALID_RECOVERY_MAIL_STATUSES.has(low) ? low : '';
+  };
+  const nextStatusRaw = src ? pickStatus(src.status ?? src.recoveryStatus ?? src.recovery_status) : '';
+  const prevStatus = pickStatus(prev.status);
+  const status = nextStatusRaw || prevStatus;
+
+  const rawStage = src ? Number(src.stage ?? src.recoveryStage ?? src.recovery_stage) : NaN;
+  const prevStage = Number.isFinite(Number(prev.stage)) ? Math.max(0, Math.min(3, Math.trunc(Number(prev.stage)))) : 0;
+  const stage = Number.isFinite(rawStage) ? Math.max(prevStage, Math.max(0, Math.min(3, Math.trunc(rawStage)))) : prevStage;
+
+  const sent1At = (src ? parseOptionalIso(src.sent1At ?? src.sent1_at ?? src.sent1Ms ?? src.sent1_ms) : null) || parseOptionalIso(prev.sent1At) || null;
+  const sent2At = (src ? parseOptionalIso(src.sent2At ?? src.sent2_at ?? src.sent2Ms ?? src.sent2_ms) : null) || parseOptionalIso(prev.sent2At) || null;
+  const sent3At = (src ? parseOptionalIso(src.sent3At ?? src.sent3_at ?? src.sent3Ms ?? src.sent3_ms) : null) || parseOptionalIso(prev.sent3At) || null;
+  const clickedAt = (src ? parseOptionalIso(src.clickedAt ?? src.clicked_at ?? src.clickedMs ?? src.clicked_ms) : null) || parseOptionalIso(prev.clickedAt) || null;
+  const paidAt = (src ? parseOptionalIso(src.paidAt ?? src.paid_at ?? src.paidMs ?? src.paid_ms) : null) || parseOptionalIso(prev.paidAt) || null;
+  const lastSentCand = [
+    src ? parseOptionalIso(src.lastSentAt ?? src.last_sent_at ?? src.lastSentMs ?? src.last_sent_ms) : null,
+    parseOptionalIso(prev.lastSentAt),
+    sent1At,
+    sent2At,
+    sent3At,
+  ].filter(Boolean).sort();
+  const lastSentAt = lastSentCand.length ? lastSentCand[lastSentCand.length - 1] : null;
+  const derivedCount = [sent1At, sent2At, sent3At].filter(Boolean).length;
+  const rawCount = src ? Number(src.sentCount ?? src.sent_count) : NaN;
+  const prevCount = Number.isFinite(Number(prev.sentCount)) ? Math.max(0, Math.trunc(Number(prev.sentCount))) : 0;
+  const sentCount = Math.max(prevCount, stage, derivedCount, Number.isFinite(rawCount) ? Math.max(0, Math.min(99, Math.trunc(rawCount))) : 0);
+  const updatedAt = (src ? parseOptionalIso(src.updatedAt ?? src.updated_at) : null) || parseOptionalIso(prev.updatedAt) || lastSentAt || clickedAt || null;
+
+  if (!status && stage === 0 && sentCount === 0 && !lastSentAt && !clickedAt && !paidAt) return null;
+  const effectiveStatus = status || (paidAt ? 'recovered' : clickedAt ? 'clicked' : (stage > 0 || sentCount > 0 || lastSentAt) ? 'sent' : 'pending');
+  return {
+    status: effectiveStatus,
+    stage,
+    sentCount,
+    sent1At,
+    sent2At,
+    sent3At,
+    lastSentAt,
+    clickedAt,
+    paidAt,
+    updatedAt,
+  };
+}
+
+function sanitizeAutoEmailFunnel(raw, fallback = null) {
+  const prev = (fallback && typeof fallback === 'object') ? fallback : {};
+  const src = (raw && typeof raw === 'object') ? raw : null;
+  if (!src && !Object.keys(prev).length) return null;
+
+  const pickStatus = (v) => {
+    const low = String(v || '').trim().toLowerCase();
+    return VALID_RECOVERY_MAIL_STATUSES.has(low) ? low : '';
+  };
+  const recoveryStatus = (src ? pickStatus(src.recoveryStatus ?? src.recovery_status) : '') || pickStatus(prev.recoveryStatus);
+  const rawStage = src ? Number(src.recoveryStage ?? src.recovery_stage) : NaN;
+  const prevStage = Number.isFinite(Number(prev.recoveryStage)) ? Math.max(0, Math.min(3, Math.trunc(Number(prev.recoveryStage)))) : 0;
+  const recoveryStage = Number.isFinite(rawStage) ? Math.max(prevStage, Math.max(0, Math.min(3, Math.trunc(rawStage)))) : prevStage;
+  const recoveryLastSentAt = (src ? parseOptionalIso(src.recoveryLastSentAt ?? src.recovery_last_sent_at ?? src.recoveryLastSentMs) : null) || parseOptionalIso(prev.recoveryLastSentAt) || null;
+  const recoveryClickedAt = (src ? parseOptionalIso(src.recoveryClickedAt ?? src.recovery_clicked_at ?? src.recoveryClickedMs) : null) || parseOptionalIso(prev.recoveryClickedAt) || null;
+
+  const rawBrowse = src ? Number(src.browseReminderCount ?? src.browse_reminder_count) : NaN;
+  const prevBrowse = Number.isFinite(Number(prev.browseReminderCount)) ? Math.max(0, Math.trunc(Number(prev.browseReminderCount))) : 0;
+  const browseReminderCount = Number.isFinite(rawBrowse) ? Math.max(prevBrowse, Math.max(0, Math.min(999, Math.trunc(rawBrowse)))) : prevBrowse;
+  const browseReminderLastAt = (src ? parseOptionalIso(src.browseReminderLastAt ?? src.browse_reminder_last_at ?? src.browseReminderLastMs) : null) || parseOptionalIso(prev.browseReminderLastAt) || null;
+
+  const vipWelcomeSent = Boolean((src && (src.vipWelcomeSent ?? src.vip_welcome_sent)) || prev.vipWelcomeSent);
+  const vipWelcomeAt = (src ? parseOptionalIso(src.vipWelcomeAt ?? src.vip_welcome_at ?? src.vipWelcomeMs) : null) || parseOptionalIso(prev.vipWelcomeAt) || null;
+
+  const rawTotal = src ? Number(src.totalAutoSent ?? src.total_auto_sent) : NaN;
+  const prevTotal = Number.isFinite(Number(prev.totalAutoSent)) ? Math.max(0, Math.trunc(Number(prev.totalAutoSent))) : 0;
+  const derivedMinTotal = recoveryStage + browseReminderCount + (vipWelcomeSent ? 1 : 0);
+  const totalAutoSent = Math.max(prevTotal, derivedMinTotal, Number.isFinite(rawTotal) ? Math.max(0, Math.min(9999, Math.trunc(rawTotal))) : 0);
+
+  const lastCand = [
+    src ? parseOptionalIso(src.lastAutoEmailAt ?? src.last_auto_email_at ?? src.lastAutoEmailMs) : null,
+    parseOptionalIso(prev.lastAutoEmailAt),
+    recoveryLastSentAt,
+    browseReminderLastAt,
+    vipWelcomeAt,
+  ].filter(Boolean).sort();
+  const lastAutoEmailAt = lastCand.length ? lastCand[lastCand.length - 1] : null;
+  const updatedAt = (src ? parseOptionalIso(src.updatedAt ?? src.updated_at) : null) || parseOptionalIso(prev.updatedAt) || lastAutoEmailAt || null;
+
+  if (!recoveryStatus && recoveryStage === 0 && browseReminderCount === 0 && !vipWelcomeSent && totalAutoSent === 0 && !lastAutoEmailAt) {
+    return null;
+  }
+  return {
+    recoveryStatus,
+    recoveryStage,
+    recoveryLastSentAt,
+    recoveryClickedAt,
+    browseReminderCount,
+    browseReminderLastAt,
+    vipWelcomeSent,
+    vipWelcomeAt,
+    totalAutoSent,
+    lastAutoEmailAt,
+    updatedAt,
+  };
+}
+
+function summarizeAutoEmailTracking(orders = [], fingerprints = []) {
+  let recoveryStatus = '';
+  let recoveryStage = 0;
+  let recoveryLastSentAt = null;
+  let recoveryClickedAt = null;
+  let browseReminderCount = 0;
+  let browseReminderLastAt = null;
+  let vipWelcomeSent = false;
+  let vipWelcomeAt = null;
+  let totalAutoSent = 0;
+  let lastAutoEmailAt = null;
+
+  const laterOf = (a, b) => (!a ? b : !b ? a : (parseIsoMs(b) > parseIsoMs(a) ? b : a));
+  const statusPrio = { '': 0, pending: 1, disabled: 1, expired: 2, failed: 2, sending: 3, sent: 4, clicked: 5, recovered: 6 };
+
+  for (const o of orders) {
+    const rm = o?.recoveryMail;
+    if (!rm || typeof rm !== 'object') continue;
+    if ((statusPrio[rm.status] || 0) >= (statusPrio[recoveryStatus] || 0) && rm.status) recoveryStatus = rm.status;
+    if (Number(rm.stage) > recoveryStage) recoveryStage = Number(rm.stage);
+    recoveryLastSentAt = laterOf(recoveryLastSentAt, rm.lastSentAt || null);
+    recoveryClickedAt = laterOf(recoveryClickedAt, rm.clickedAt || null);
+    lastAutoEmailAt = laterOf(lastAutoEmailAt, rm.lastSentAt || rm.clickedAt || null);
+    totalAutoSent = Math.max(totalAutoSent, Number(rm.sentCount) || 0);
+  }
+  for (const fp of fingerprints) {
+    const af = fp?.autoEmailFunnel;
+    if (!af || typeof af !== 'object') continue;
+    if ((statusPrio[af.recoveryStatus] || 0) >= (statusPrio[recoveryStatus] || 0) && af.recoveryStatus) recoveryStatus = af.recoveryStatus;
+    if (Number(af.recoveryStage) > recoveryStage) recoveryStage = Number(af.recoveryStage);
+    recoveryLastSentAt = laterOf(recoveryLastSentAt, af.recoveryLastSentAt || null);
+    recoveryClickedAt = laterOf(recoveryClickedAt, af.recoveryClickedAt || null);
+    browseReminderCount += Math.max(0, Number(af.browseReminderCount) || 0);
+    browseReminderLastAt = laterOf(browseReminderLastAt, af.browseReminderLastAt || null);
+    if (af.vipWelcomeSent) vipWelcomeSent = true;
+    vipWelcomeAt = laterOf(vipWelcomeAt, af.vipWelcomeAt || null);
+    totalAutoSent = Math.max(totalAutoSent, Number(af.totalAutoSent) || 0);
+    lastAutoEmailAt = laterOf(lastAutoEmailAt, af.lastAutoEmailAt || null);
+  }
+
+  const hasTracking = Boolean(recoveryStatus || recoveryStage > 0 || browseReminderCount > 0 || vipWelcomeSent || totalAutoSent > 0 || lastAutoEmailAt);
+  return {
+    hasTracking,
+    recoveryStatus,
+    recoveryStage,
+    recoveryLastSentAt,
+    recoveryClickedAt,
+    browseReminderCount,
+    browseReminderLastAt,
+    vipWelcomeSent,
+    vipWelcomeAt,
+    totalAutoSent,
+    lastAutoEmailAt,
+  };
+}
 
 function extractDwellSeconds(snap) {
   if (!snap || typeof snap !== 'object') return 0;
@@ -1649,7 +1832,7 @@ function createCrmHubService(db, opts = {}) {
       });
 
       const cid = resolved.customerId;
-      const existingFp = db.prepare(`SELECT updated_at, dwell_seconds, followed_products_json, viewed_products_json, cart_items_json, purchased_products_json, tags_json FROM crm_customer_fingerprints WHERE customer_id = ? AND store_domain = ?`).get(cid, store.storeDomain);
+      const existingFp = db.prepare(`SELECT updated_at, dwell_seconds, followed_products_json, viewed_products_json, cart_items_json, purchased_products_json, tags_json, auto_email_funnel_json FROM crm_customer_fingerprints WHERE customer_id = ? AND store_domain = ?`).get(cid, store.storeDomain);
       if (existingFp && !isNewerOrEqual(incomingUpdatedAt, existingFp.updated_at)) {
         return { ok: true, duplicate: false, ignoredOutdated: true, customerId: cid };
       }
@@ -1673,14 +1856,17 @@ function createCrmHubService(db, opts = {}) {
       const prevDwell = Math.max(0, Number(existingFp?.dwell_seconds) || 0);
       const incomingDwell = extractDwellSeconds(snap);
       const nextDwell = Math.max(prevDwell, incomingDwell);
+      const prevFunnel = existingFp ? safeJsonParse(existingFp.auto_email_funnel_json, null) : null;
+      const incomingFunnel = snap.autoEmailFunnel || snap.autoEmailStatus || snap.auto_email_funnel || null;
+      const nextFunnel = sanitizeAutoEmailFunnel(incomingFunnel, prevFunnel);
 
       db.prepare(`
         INSERT INTO crm_customer_fingerprints(
           customer_id, store_id, store_domain, store_customer_id, media_buyer,
           attribution_json, first_visited_at, last_visited_at, dwell_seconds,
           followed_products_json, viewed_products_json, cart_items_json,
-          purchased_products_json, tags_json, updated_at, synced_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          purchased_products_json, tags_json, auto_email_funnel_json, updated_at, synced_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(customer_id, store_domain) DO UPDATE SET
           store_id = excluded.store_id,
           store_customer_id = COALESCE(excluded.store_customer_id, crm_customer_fingerprints.store_customer_id),
@@ -1694,6 +1880,7 @@ function createCrmHubService(db, opts = {}) {
           cart_items_json = excluded.cart_items_json,
           purchased_products_json = excluded.purchased_products_json,
           tags_json = excluded.tags_json,
+          auto_email_funnel_json = excluded.auto_email_funnel_json,
           updated_at = excluded.updated_at,
           synced_at = excluded.synced_at
       `).run(
@@ -1711,6 +1898,7 @@ function createCrmHubService(db, opts = {}) {
         JSON.stringify(cart),
         JSON.stringify(purchased),
         JSON.stringify(fpTags),
+        JSON.stringify(nextFunnel || {}),
         incomingUpdatedAt,
         nowIso
       );
@@ -1932,6 +2120,33 @@ function createCrmHubService(db, opts = {}) {
         if (matchedPaid) normConvertedId = matchedPaid.oms_order_id;
       }
 
+      const prevRecoveryMeta = existing
+        ? sanitizeRecoveryMailMeta({
+            ...safeJsonParse(existing.recovery_mail_meta_json, {}),
+            status: existing.recovery_mail_status || undefined,
+            stage: existing.recovery_mail_stage || undefined,
+            lastSentAt: existing.recovery_mail_sent_at || undefined,
+            clickedAt: existing.recovery_mail_clicked_at || undefined,
+          })
+        : null;
+      const incomingRecoveryRaw =
+        order.recoveryMail ||
+        order.recovery_mail ||
+        order.autoEmailRecovery ||
+        (order.recoveryStatus !== undefined || order.recoveryStage !== undefined || order.recovery_status !== undefined || order.recovery_stage !== undefined
+          ? {
+              status: order.recoveryStatus ?? order.recovery_status,
+              stage: order.recoveryStage ?? order.recovery_stage,
+              sent1At: order.recoverySent1At ?? order.sent1At ?? order.sent1_ms,
+              sent2At: order.recoverySent2At ?? order.sent2At ?? order.sent2_ms,
+              sent3At: order.recoverySent3At ?? order.sent3At ?? order.sent3_ms,
+              lastSentAt: order.recoveryLastSentAt ?? order.lastSentAt ?? order.last_sent_ms,
+              clickedAt: order.recoveryClickedAt ?? order.clickedAt ?? order.clicked_ms,
+              paidAt: order.recoveryPaidAt ?? order.paidAt ?? order.paid_ms,
+            }
+          : null);
+      const nextRecoveryMeta = sanitizeRecoveryMailMeta(incomingRecoveryRaw, prevRecoveryMeta);
+
       db.prepare(`
         INSERT INTO scrm_orders_mirror(
           oms_order_id, customer_id, record_kind, store_id, store_domain,
@@ -1940,7 +2155,9 @@ function createCrmHubService(db, opts = {}) {
           order_status, fulfillment_status, amount, refunded_amount, currency,
           payment_method, media_buyer, placed_at, paid_at, shipped_at, delivered_at,
           items_json, shipments_json, related_child_orders_json, shipping_address_json,
-          note, order_tier_snapshot, is_historical_backfill, change_seq, updated_at, synced_at
+          note, order_tier_snapshot, recovery_mail_status, recovery_mail_stage,
+          recovery_mail_sent_at, recovery_mail_clicked_at, recovery_mail_meta_json,
+          is_historical_backfill, change_seq, updated_at, synced_at
         ) VALUES (
           ?, ?, ?, ?, ?,
           ?, ?, ?, ?, ?,
@@ -1948,7 +2165,9 @@ function createCrmHubService(db, opts = {}) {
           ?, ?, ?, ?, ?,
           ?, ?, ?, ?, ?, ?,
           ?, ?, ?, ?,
-          ?, ?, ?, ?, ?, ?
+          ?, ?, ?, ?,
+          ?, ?, ?,
+          ?, ?, ?, ?
         )
         ON CONFLICT(oms_order_id) DO UPDATE SET
           customer_id = excluded.customer_id,
@@ -1980,6 +2199,11 @@ function createCrmHubService(db, opts = {}) {
           shipping_address_json = COALESCE(excluded.shipping_address_json, scrm_orders_mirror.shipping_address_json),
           note = excluded.note,
           order_tier_snapshot = COALESCE(NULLIF(scrm_orders_mirror.order_tier_snapshot, ''), excluded.order_tier_snapshot),
+          recovery_mail_status = CASE WHEN excluded.recovery_mail_status <> '' THEN excluded.recovery_mail_status ELSE scrm_orders_mirror.recovery_mail_status END,
+          recovery_mail_stage = MAX(scrm_orders_mirror.recovery_mail_stage, excluded.recovery_mail_stage),
+          recovery_mail_sent_at = COALESCE(excluded.recovery_mail_sent_at, scrm_orders_mirror.recovery_mail_sent_at),
+          recovery_mail_clicked_at = COALESCE(excluded.recovery_mail_clicked_at, scrm_orders_mirror.recovery_mail_clicked_at),
+          recovery_mail_meta_json = CASE WHEN excluded.recovery_mail_meta_json <> '{}' THEN excluded.recovery_mail_meta_json ELSE scrm_orders_mirror.recovery_mail_meta_json END,
           is_historical_backfill = excluded.is_historical_backfill,
           change_seq = MAX(scrm_orders_mirror.change_seq, excluded.change_seq),
           updated_at = excluded.updated_at,
@@ -2016,6 +2240,11 @@ function createCrmHubService(db, opts = {}) {
         order.shippingAddress ? JSON.stringify(order.shippingAddress) : null,
         String(order.note || ''),
         tierSnapshot,
+        nextRecoveryMeta?.status || '',
+        nextRecoveryMeta?.stage || 0,
+        nextRecoveryMeta?.lastSentAt || null,
+        nextRecoveryMeta?.clickedAt || null,
+        JSON.stringify(nextRecoveryMeta || {}),
         isHistoricalBackfill ? 1 : 0,
         changeSeq,
         incomingUpdatedAt,
@@ -2830,7 +3059,12 @@ function createCrmHubService(db, opts = {}) {
     const latestContact = members
       .filter((m) => m.last_contact_at)
       .sort((a, b) => parseIsoMs(b.last_contact_at) - parseIsoMs(a.last_contact_at))[0] || null;
-    const storeText = [...distinctStores.values()].map((s) => `${s.storeId} ${s.mediaBuyerLabel}`).join(' / ');
+    const storeText = [...distinctStores.values()].map((s) => {
+      const sid = String(s.storeId || '').trim();
+      const lbl = String(s.mediaBuyerLabel || '').trim();
+      if (!lbl || lbl.toLowerCase() === sid.toLowerCase()) return sid;
+      return `${sid} ${lbl}`;
+    }).join(' / ');
     const contactText = latestContact
       ? `最近人工跟进：[${latestContact.last_contact_by}] 于 ${latestContact.last_contact_at} 通过 [${latestContact.last_contact_channel}] 联系`
       : '尚无人工联系记录';
@@ -2918,6 +3152,13 @@ function createCrmHubService(db, opts = {}) {
       relatedChildOrders: safeJsonParse(o.related_child_orders_json, []),
       shippingAddress: safeJsonParse(o.shipping_address_json, null),
       note: o.note,
+      recoveryMail: sanitizeRecoveryMailMeta({
+        ...safeJsonParse(o.recovery_mail_meta_json, {}),
+        status: o.recovery_mail_status || undefined,
+        stage: o.recovery_mail_stage || undefined,
+        lastSentAt: o.recovery_mail_sent_at || undefined,
+        clickedAt: o.recovery_mail_clicked_at || undefined,
+      }),
       isHistoricalBackfill: Boolean(o.is_historical_backfill),
       updatedAt: o.updated_at,
     }));
@@ -3043,10 +3284,15 @@ function createCrmHubService(db, opts = {}) {
           cartItems: safeJsonParse(f.cart_items_json, []),
           purchasedProducts: safeJsonParse(f.purchased_products_json, []),
           tags: safeJsonParse(f.tags_json, []),
+          autoEmailFunnel: sanitizeAutoEmailFunnel(safeJsonParse(f.auto_email_funnel_json, null)),
           updatedAt: f.updated_at,
           syncedAt: f.synced_at,
         };
       }),
+      autoEmailSummary: summarizeAutoEmailTracking(
+        parsedOrders,
+        fingerprints.map((f) => ({ autoEmailFunnel: sanitizeAutoEmailFunnel(safeJsonParse(f.auto_email_funnel_json, null)) }))
+      ),
       orderSummary: {
         paidCount,
         totalSpent: totalSpent.toFixed(2),
@@ -3974,9 +4220,11 @@ function createCrmHubService(db, opts = {}) {
     let rows;
     if (boundStores === null) {
       rows = db.prepare(`
-        SELECT t.*, c.name AS customer_name, c.primary_phone, c.primary_email
+        SELECT t.*, c.name AS customer_name, c.primary_phone, c.primary_email,
+               o.recovery_mail_status, o.recovery_mail_stage, o.recovery_mail_sent_at, o.recovery_mail_clicked_at, o.recovery_mail_meta_json
         FROM crm_todos t
         JOIN crm_customers c ON c.id = t.customer_id
+        LEFT JOIN scrm_orders_mirror o ON o.oms_order_id = t.ref_order_id
         WHERE t.status = ?
         ORDER BY CASE t.priority WHEN 'urgent' THEN 0 WHEN 'high' THEN 1 ELSE 2 END, t.created_at DESC
         LIMIT 200
@@ -3984,9 +4232,11 @@ function createCrmHubService(db, opts = {}) {
     } else {
       const storeConds = boundStores.length > 0 ? `t.store_id IN (${boundStores.map(() => '?').join(', ')})` : '0';
       rows = db.prepare(`
-        SELECT t.*, c.name AS customer_name, c.primary_phone, c.primary_email
+        SELECT t.*, c.name AS customer_name, c.primary_phone, c.primary_email,
+               o.recovery_mail_status, o.recovery_mail_stage, o.recovery_mail_sent_at, o.recovery_mail_clicked_at, o.recovery_mail_meta_json
         FROM crm_todos t
         JOIN crm_customers c ON c.id = t.customer_id
+        LEFT JOIN scrm_orders_mirror o ON o.oms_order_id = t.ref_order_id
         WHERE t.status = ? AND (${storeConds} OR t.assigned_site = ?)
         ORDER BY CASE t.priority WHEN 'urgent' THEN 0 WHEN 'high' THEN 1 ELSE 2 END, t.created_at DESC
         LIMIT 200
@@ -4010,6 +4260,13 @@ function createCrmHubService(db, opts = {}) {
       activatedAt: r.activated_at,
       title: r.title,
       detail: safeJsonParse(r.detail_json, {}),
+      recoveryMail: sanitizeRecoveryMailMeta({
+        ...safeJsonParse(r.recovery_mail_meta_json, {}),
+        status: r.recovery_mail_status || undefined,
+        stage: r.recovery_mail_stage || undefined,
+        lastSentAt: r.recovery_mail_sent_at || undefined,
+        clickedAt: r.recovery_mail_clicked_at || undefined,
+      }),
       createdAt: r.created_at,
     }));
   }
@@ -4646,6 +4903,47 @@ function createCrmHubService(db, opts = {}) {
     };
   }
 
+  function getCustomerCompactSummary(customerId, user) {
+    try {
+      const c360 = getCustomer360(customerId, user);
+      if (!c360) return null;
+      const abandoned = (c360.orders || []).filter((o) => o.recordKind === 'abandoned' && !o.convertedOrderId);
+      return {
+        id: c360.id,
+        name: c360.name || '',
+        displayName: c360.displayName || c360.name || '',
+        tier: c360.tier || 'D',
+        customerStatus: c360.customerStatus || '',
+        primaryPhone: c360.primaryPhone || null,
+        primaryEmail: c360.primaryEmail || null,
+        phones: c360.phones || [],
+        emails: c360.emails || [],
+        language: c360.language || '',
+        stores: (c360.stores || []).map((s) => ({ storeId: s.storeId, storeDomain: s.storeDomain, mediaBuyerLabel: s.mediaBuyerLabel })),
+        paidCount: Number(c360.orderSummary?.paidCount) || 0,
+        totalSpent: c360.orderSummary?.totalSpent || '0.00',
+        activeAbandonedCount: Number(c360.orderSummary?.activeAbandonedCount) || 0,
+        inTransitOrExceptionCount: Number(c360.orderSummary?.inTransitOrExceptionCount) || 0,
+        latestAbandoned: abandoned[0]
+          ? {
+              storeDomain: abandoned[0].storeDomain,
+              amount: abandoned[0].amount,
+              currency: abandoned[0].currency,
+              placedAt: abandoned[0].placedAt,
+              recoveryMail: abandoned[0].recoveryMail || null,
+            }
+          : null,
+        autoEmailSummary: c360.autoEmailSummary || null,
+        lastContactAt: c360.lastContactAt || c360.collisionBanner?.lastContactAt || null,
+        lastContactBy: c360.lastContactBy || c360.collisionBanner?.lastContactBy || null,
+        lastContactChannel: c360.lastContactChannel || c360.collisionBanner?.lastContactChannel || null,
+        tags: (c360.tags || []).slice(0, 8),
+      };
+    } catch {
+      return null;
+    }
+  }
+
   const emailService = createCrmEmailService({
     db,
     dataDir,
@@ -4655,6 +4953,8 @@ function createCrmHubService(db, opts = {}) {
       canUserAccessCustomer,
       getUserBoundStoreIds,
       resolveOrUpsertCustomer,
+      resolveStore,
+      getCustomerCompactSummary,
       addTimeline,
       listStores,
       isSupRole,

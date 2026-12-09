@@ -5,7 +5,7 @@ window.WA_START = () => {
   const UI_KEY=KEY+':'+window.WA_SITE.user.username;
   let saved=null;try{saved=JSON.parse(localStorage.getItem(UI_KEY)||'null')}catch(e){}
   let data=window.WA_SITE.data;
-  const views={dashboard:'首页',inbox:'会话管理',emails:'邮件收件箱',numbers:'号码管理',customers:'客户列表',followups:'跟进闭环','chat-records':'聊天记录',tags:'标签管理','tag-stats':'标签统计',materials:'素材管理',team:'组织架构',members:'账号管理',ai:'AI 能力',prices:'价格表'};
+  const views={dashboard:'首页',inbox:'WhatsApp 会话',emails:'邮件管理',numbers:'号码管理',customers:'客户列表',followups:'跟进闭环','chat-records':'聊天记录',tags:'标签管理','tag-stats':'标签统计',materials:'素材管理',team:'组织架构',members:'账号管理',ai:'AI 能力',prices:'价格表'};
   const defaultTab=new URLSearchParams(location.search).get('tab'),defaultView=defaultTab==='numbers'?'numbers':defaultTab==='chat'?'inbox':'dashboard';
   const initialRouteView=()=>{const r=window.WA_ROUTER?.current();if(r&&r.scope==='agent'&&r.view&&Object.hasOwn(views,r.view))return r.view;const h=location.hash.slice(1);return Object.hasOwn(views,h)?h:defaultView;};
   const subsiteMember=data.members.find(m=>m.id===window.WA_SITE.user.username);
@@ -9134,7 +9134,7 @@ function lcParseDeepLinkPhone(rawPhone, { countryHint = '', hadRawPlus = false }
     const bar = $('#mobile-bottom-nav');
     if (!bar) return;
     const dueCount = myTasks().filter(t => !t.done).length;
-    const moreViews = ['numbers', 'tags', 'tag-stats', 'chat-records', 'materials', 'prices', 'ai', 'team', 'members'];
+    const moreViews = ['emails', 'numbers', 'tags', 'tag-stats', 'chat-records', 'materials', 'prices', 'ai', 'team', 'members'];
     const tab = (id, label, glyph, badge = 0) => {
       const active = ui.view === id;
       const badgeHTML = badge > 0 ? `<em class="mob-nav-badge">${badge > 99 ? '99+' : badge}</em>` : '';
@@ -9142,9 +9142,9 @@ function lcParseDeepLinkPhone(rawPhone, { countryHint = '', hadRawPlus = false }
     };
     const moreActive = moreViews.includes(ui.view);
     bar.innerHTML = tab('dashboard', '概览', 'LayoutDashboard')
-      + tab('inbox', '会话', 'MessageCircle', unreadChats)
       + tab('customers', '客户', 'ContactRound')
       + tab('followups', '跟进', 'ClipboardList', dueCount)
+      + tab('inbox', '会话', 'MessageCircle', unreadChats)
       + `<button type="button" class="mob-nav-item${moreActive ? ' active' : ''}" data-action="toggleSidebar" aria-label="更多功能菜单"><span class="mob-nav-ico">${icon('Menu')}</span><span>更多</span></button>`;
     paintIcons(bar);
   }
@@ -9698,7 +9698,8 @@ function lcParseDeepLinkPhone(rawPhone, { countryHint = '', hadRawPlus = false }
   // ============================================================================
   // Navigation & Sidebar Integration
   // ============================================================================
-  const lcCustomerMenu = ['customers', 'followups', 'chat-records', 'tags', 'tag-stats'];
+  const lcCustomerMenu = ['customers', 'followups', 'tags', 'tag-stats'];
+  const lcChannelMenu = ['inbox', 'emails', 'chat-records', 'numbers'];
   viewIcon = id => ({
     dashboard: 'LayoutDashboard',
     inbox: 'MessageCircle',
@@ -9734,14 +9735,16 @@ function lcParseDeepLinkPhone(rawPhone, { countryHint = '', hadRawPlus = false }
       `<button class="nav-group-button ${ids.includes(ui.view) ? 'group-active' : ''}" data-action="${action}" aria-expanded="${opened}">${icon(glyph)}<span class="nav-label">${title}</span>${icon(opened ? 'ChevronUp' : 'ChevronDown')}</button><div class="submenu" ${opened ? '' : 'hidden'}>${ids.map(id => renderItem(id, views[id])).join('')}</div>`;
     return (
       renderItem('dashboard', views.dashboard) +
+      '<div class="nav-caption">客户中心</div>' +
+      lcCustomerMenu.map(id => renderItem(id, views[id])).join('') +
+      '<div class="nav-caption">客户建联</div>' +
       renderItem('inbox', views.inbox) +
       renderItem('emails', views.emails) +
+      renderItem('chat-records', views['chat-records']) +
       renderItem('numbers', views.numbers) +
-      '<div class="nav-caption">客户与跟进</div>' +
-      navGroup('客户与跟进闭环', 'ContactRound', 'fidNavCustomers', ui.customerNavOpen, lcCustomerMenu) +
       (operationsMenu.length ? navGroup('运营管理', 'Images', 'fidNavOperations', fid.operationsOpen, operationsMenu) : '') +
       (manager() ? '<div class="nav-caption">账户与组织</div>' + navGroup('组织管理', 'Network', 'fidNavOrg', fid.orgOpen, ['team', 'members']) : '') +
-      '<div class="nav-caption">工作台设置</div>' +
+      '<div class="nav-caption">销售工具</div>' +
       renderItem('prices', views.prices) +
       renderItem('materials', views.materials)
     );
@@ -9749,7 +9752,7 @@ function lcParseDeepLinkPhone(rawPhone, { countryHint = '', hadRawPlus = false }
 
   function renderEmailInboxHost() {
     setTimeout(() => { try { window.WA_CRM_V2?.mountEmails?.(); } catch {} }, 0);
-    return '<section class="fid-page"><div class="crm2-em-page-wrap" data-crm2-main-emails><div class="crm2-em-loading">正在加载邮件收件箱…</div></div></section>';
+    return '<section class="fid-page"><div class="crm2-em-page-wrap" data-crm2-main-emails><div class="crm2-em-loading">正在加载邮件管理…</div></div></section>';
   }
 
   // ============================================================================
@@ -11443,11 +11446,12 @@ function lcParseDeepLinkPhone(rawPhone, { countryHint = '', hadRawPlus = false }
     const c = raw && !openwaIsGroup(raw) ? raw : list[0];
     if (!list.length) return toast('请先新增客户。');
     const closed = lcIsClosed(c);
+    const pickerMeta = x => `${account(x.account)?.name || '未绑号'}${x.phone ? ' · ' + x.phone : ''}${lcIsClosed(x) ? ' · 已结束跟进' : ''}`;
     fidForm(
       closed ? `重新跟进 · ${c.name}` : '安排客户下一步跟进',
       'lc-followup',
-      `${fidFormRow('目标客户', `<select class="fid-select" style="width:100%" name="customer">${list.map(x => option(x.id, `${x.name}（${account(x.account)?.name || '未绑号'}${lcIsClosed(x) ? ' · 已结束跟进' : ''}）`, c?.id)).join('')}</select>`, '', true)}
-       ${closed ? '<p class="fid-field-help" style="margin:0 0 12px">该客户已结束跟进。保存后重新纳入跟进闭环，历史记录全部保留。</p>' : ''}
+      `${fidFormRow('目标客户', `<input type="hidden" name="customer" id="lc-followup-customer" value="${esc(c.id)}"><button type="button" class="lc-picker-box" id="lc-followup-pick-btn"><span class="lc-picker-box-info"><strong id="lc-followup-pick-name">${esc(c.name)}</strong><small id="lc-followup-pick-sub">${esc(pickerMeta(c))}</small></span><span class="lc-picker-box-act">选择 / 更换客户</span></button>`, 'lc-followup-pick-btn', true)}
+       <p class="fid-field-help" id="lc-followup-closed-tip" style="margin:0 0 12px"${closed ? '' : ' hidden'}>该客户已结束跟进。保存后重新纳入跟进闭环，历史记录全部保留。</p>
        ${fidFormRow('跟进事项', `<input class="fid-input" style="width:100%" name="title" required maxlength="100" value="${esc(closed ? '重新联系并了解最新需求' : '跟进客户最新反馈')}" placeholder="写清本次跟进要达成的具体目标">`, '', true)}
        ${fidFormRow(`提醒时间（${window.WA_TZ?.shortLabel?.() || '本地'}）`, `<input class="fid-input" style="width:100%" type="datetime-local" id="lc-due-input" name="due" required value="${inputDate(new Date(Date.now() + 24 * 3600000).toISOString())}">
          <div class="lc-quick-dates">
@@ -11461,6 +11465,44 @@ function lcParseDeepLinkPhone(rawPhone, { countryHint = '', hadRawPlus = false }
       '保存跟进计划',
       { wide: true }
     );
+    const pickBtn = $('#lc-followup-pick-btn');
+    if (pickBtn) {
+      pickBtn.addEventListener('click', () => {
+        const curId = $('#lc-followup-customer')?.value || c.id;
+        const items = list.map(x => {
+          const g = window.WA_CRM_V2?.getGradeByIdentity?.(x) || '';
+          return {
+            id: x.id,
+            name: x.name,
+            phone: x.phone || '',
+            email: x.email || '',
+            accountName: account(x.account)?.name || '未绑号',
+            closed: lcIsClosed(x),
+            tier: g || '',
+          };
+        });
+        if (typeof window.WA_CRM_V2?.openCustomerPicker === 'function') {
+          window.WA_CRM_V2.openCustomerPicker({
+            title: '选择跟进客户',
+            subtitle: '按姓名、手机号、邮箱或归属号码搜索并点选目标客户',
+            initialId: curId,
+            items,
+            onPick: picked => {
+              const target = customer(picked.id);
+              if (!target) return;
+              const hid = $('#lc-followup-customer');
+              const nm = $('#lc-followup-pick-name');
+              const sub = $('#lc-followup-pick-sub');
+              const tip = $('#lc-followup-closed-tip');
+              if (hid) hid.value = target.id;
+              if (nm) nm.textContent = target.name;
+              if (sub) sub.textContent = pickerMeta(target);
+              if (tip) tip.hidden = !lcIsClosed(target);
+            },
+          });
+        }
+      });
+    }
   };
 
   function openTaskCompleteModal(taskId) {

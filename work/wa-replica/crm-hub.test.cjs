@@ -2095,3 +2095,118 @@ test('Archived legacy backfill orders preserve paid metrics & S-tier while stayi
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('Storefront auto-email status-only tracking strips body/subject, surfaces on abandoned/todos/360, and deduplicates collisionBanner labels', async () => {
+  const dir = makeTempDir('wa-auto-mail-');
+  const app = await startTestScrmServer(dir);
+  try {
+    const sup = { username: 'admin', role: 'admin', name: 'Admin' };
+    const nowIso = new Date().toISOString();
+
+    // 1) Ingest abandoned checkout with recoveryMail status PLUS forbidden subject/body/html fields -> MUST strip content!
+    const abRes = app.crmHub.service.ingestOmsEvent({
+      eventId: 'ev_ab_track_01',
+      eventType: 'checkout.abandoned',
+      envelope: {
+        storeId: 's0010',
+        storeDomain: 'dalhoben.com',
+        order: {
+          id: 's0010:chk_track_01',
+          recordKind: 'abandoned',
+          checkoutId: 'chk_track_01',
+          orderNumber: '#CHK-TRK1',
+          orderStatus: 'abandoned',
+          amount: '159.00',
+          placedAt: nowIso,
+          updatedAt: nowIso,
+          customerIdentity: { email: 'track.buyer@example.com', phone: '+17875558801', name: 'Track Buyer' },
+          recoveryMail: {
+            status: 'clicked',
+            stage: 2,
+            sentCount: 2,
+            sent1At: '2026-12-09T08:00:00.000Z',
+            sent2At: '2026-12-09T10:00:00.000Z',
+            clickedAt: '2026-12-09T10:25:00.000Z',
+            subject: 'SECRET MARKETING SUBJECT MUST BE STRIPPED',
+            body: 'SECRET MARKETING BODY MUST BE STRIPPED',
+            html: '<p>SECRET HTML</p>',
+          },
+        },
+      },
+    });
+    assert.equal(abRes.ok, true);
+
+    // 2) Ingest storefront fingerprint with autoEmailFunnel status + forbidden content fields
+    app.crmHub.service.ingestStorefrontEvent({
+      eventId: 'ev_sf_track_01',
+      eventType: 'customer.identified',
+      envelope: {
+        storeId: 's0010',
+        storeDomain: 'dalhoben.com',
+        customer: {
+          storeId: 's0010',
+          storeDomain: 'dalhoben.com',
+          email: 'track.buyer@example.com',
+          phone: '+17875558801',
+          name: 'Track Buyer',
+          autoEmailFunnel: {
+            browseReminderCount: 2,
+            browseReminderLastAt: '2026-12-09T09:15:00.000Z',
+            vipWelcomeSent: true,
+            vipWelcomeAt: '2026-12-08T12:00:00.000Z',
+            subject: 'MUST NOT STORE',
+            body: 'MUST NOT STORE',
+          },
+          updatedAt: nowIso,
+        },
+      },
+    });
+
+    // Add a legacy_shopvialcove touchpoint whose media_buyer equals store_id to verify collisionBanner deduplication
+    app.crmHub.db.prepare(`
+      INSERT INTO crm_store_touchpoints(customer_id, store_id, store_domain, media_buyer, first_seen_at, last_seen_at)
+      VALUES (?, 'legacy_shopvialcove', 'shopvialcove.com', 'legacy_shopvialcove', ?, ?)
+    `).run(abRes.customerId, nowIso, nowIso);
+
+    const c360 = app.crmHub.service.getCustomer360(abRes.customerId, sup);
+    const ord = c360.orders.find((o) => o.omsOrderId === 's0010:chk_track_01');
+    assert.ok(ord && ord.recoveryMail);
+    assert.equal(ord.recoveryMail.status, 'clicked');
+    assert.equal(ord.recoveryMail.stage, 2);
+    assert.equal(ord.recoveryMail.sentCount, 2);
+    assert.equal(ord.recoveryMail.clickedAt, '2026-12-09T10:25:00.000Z');
+    assert.equal(ord.recoveryMail.subject, undefined, 'privacy boundary: subject must never be stored');
+    assert.equal(ord.recoveryMail.body, undefined, 'privacy boundary: body must never be stored');
+    assert.equal(ord.recoveryMail.html, undefined, 'privacy boundary: html must never be stored');
+
+    assert.equal(c360.autoEmailSummary.hasTracking, true);
+    assert.equal(c360.autoEmailSummary.recoveryStatus, 'clicked');
+    assert.equal(c360.autoEmailSummary.recoveryStage, 2);
+    assert.equal(c360.autoEmailSummary.browseReminderCount, 2);
+    assert.equal(c360.autoEmailSummary.vipWelcomeSent, true);
+    assert.equal(c360.fingerprints[0].autoEmailFunnel.subject, undefined);
+    assert.equal(c360.fingerprints[0].autoEmailFunnel.body, undefined);
+
+    // Raw DB check: zero leaked marketing text anywhere in recovery_mail_meta_json or auto_email_funnel_json
+    const rawOrdRow = app.crmHub.db.prepare(`SELECT recovery_mail_meta_json FROM scrm_orders_mirror WHERE oms_order_id = ?`).get('s0010:chk_track_01');
+    assert.ok(!rawOrdRow.recovery_mail_meta_json.includes('SECRET'));
+    const rawFpRow = app.crmHub.db.prepare(`SELECT auto_email_funnel_json FROM crm_customer_fingerprints WHERE customer_id = ?`).get(abRes.customerId);
+    assert.ok(!rawFpRow.auto_email_funnel_json.includes('MUST NOT STORE'));
+
+    // Collision banner deduplicates identical storeId & mediaBuyerLabel
+    assert.ok(c360.collisionBanner && c360.collisionBanner.active);
+    assert.ok(!c360.collisionBanner.text.includes('legacy_shopvialcove legacy_shopvialcove'), `banner must not duplicate store label: ${c360.collisionBanner.text}`);
+    assert.ok(c360.collisionBanner.text.includes('legacy_shopvialcove'));
+
+    // Activate abandoned todo and verify listTodos exposes recoveryMail
+    app.crmHub.db.prepare(`UPDATE crm_todos SET status = 'active' WHERE ref_order_id = ?`).run('s0010:chk_track_01');
+    const todos = app.crmHub.service.listTodos(sup, { status: 'active' });
+    const abTodo = todos.find((t) => t.refOrderId === 's0010:chk_track_01');
+    assert.ok(abTodo && abTodo.recoveryMail);
+    assert.equal(abTodo.recoveryMail.status, 'clicked');
+    assert.equal(abTodo.recoveryMail.stage, 2);
+  } finally {
+    await app.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

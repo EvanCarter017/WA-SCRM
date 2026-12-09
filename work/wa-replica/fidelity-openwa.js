@@ -6283,7 +6283,7 @@
     const bar = $('#mobile-bottom-nav');
     if (!bar) return;
     const dueCount = myTasks().filter(t => !t.done).length;
-    const moreViews = ['numbers', 'tags', 'tag-stats', 'chat-records', 'materials', 'prices', 'ai', 'team', 'members'];
+    const moreViews = ['emails', 'numbers', 'tags', 'tag-stats', 'chat-records', 'materials', 'prices', 'ai', 'team', 'members'];
     const tab = (id, label, glyph, badge = 0) => {
       const active = ui.view === id;
       const badgeHTML = badge > 0 ? `<em class="mob-nav-badge">${badge > 99 ? '99+' : badge}</em>` : '';
@@ -6291,9 +6291,9 @@
     };
     const moreActive = moreViews.includes(ui.view);
     bar.innerHTML = tab('dashboard', '概览', 'LayoutDashboard')
-      + tab('inbox', '会话', 'MessageCircle', unreadChats)
       + tab('customers', '客户', 'ContactRound')
       + tab('followups', '跟进', 'ClipboardList', dueCount)
+      + tab('inbox', '会话', 'MessageCircle', unreadChats)
       + `<button type="button" class="mob-nav-item${moreActive ? ' active' : ''}" data-action="toggleSidebar" aria-label="更多功能菜单"><span class="mob-nav-ico">${icon('Menu')}</span><span>更多</span></button>`;
     paintIcons(bar);
   }

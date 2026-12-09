@@ -1,29 +1,109 @@
-# WA Desk SCRM：界面规范与客户跟进闭环设计说明
+# WA Desk SCRM — Design System Specification (`DESIGN.md`)
 
-## 产物与入口
+> Single source of truth for visual identity, color discipline, form controls, navigation architecture, and component contracts across **WA Desk SCRM（全渠道客户跟进工作台）**. Synthesized from Swiss-minimal high-density B2B SaaS principles (`ui-ux-pro-max`), strict craft/contrast discipline (`design-taste-frontend`), and editorial layout precision (`frontend-design`).
 
-- 项目根目录：`D:\Projects\wa-scrm`
-- 在线预览目录：`outputs/wa-replica-prototype/index.html`（本地预览默认端口 `http://127.0.0.1:56141/#followups` 或 `#dashboard`）
-- 登录界面：居中的单栏卡片（品牌、标题、说明、表单）。三种状态共用同一卡片——登录（用户名、密码）、修改临时密码（当前密码、新密码两次）、说明（服务器未启用、无法连接、主管入口尚未开放、数据已在别处更新、登录已失效），说明状态下提供「退出登录」或「刷新页面」。
-- WhatsApp 连接：号码管理的「扫码绑定」弹窗显示服务器返回的二维码（264px，自动更新），状态依次为「正在准备二维码」「等待扫码」「已扫码，正在验证」「绑定成功」；出错时显示原因和「重试」。自己发送的消息在时间后显示状态：发送中、已发送（单勾）、已送达（双勾）、已读、未发送或结果待确认（后两种带「重试」）。会话列表按最新消息排序。同一子站同一时间只有一个页面接收新消息：后打开的页面接管，原页面提示刷新。
-- 原 v0.5 快照备份：`work/wa-replica/archive-v05-fidelity.html`
+---
 
-## 视觉与框架继承
+## 1. Visual Theme & Product Positioning
 
-沿用已验证的工作台桌面骨架：240px 浅色分组侧栏、56px 顶部工具栏、51px 多页面工作页签、Lucide 矢量图标集与无外部依赖令牌体系。严格保留前期用户界面评审结论：
-- 聊手子站顶栏仅保留退出登录，不堆叠多账号身份切换器；
-- 在线聊天输入框保持清爽，不堆砌顶部快捷话术条；
-- 标签管理保持空白/自定义分组维护，不强塞预设冗余标签，并使客户列表标签格可点击查看集合；
-- 运营管理收敛为「素材管理」单页，群发与自动回复保持暂缓。
+- **Product Identity**: Omnichannel Customer-Centric SCRM (**全渠道客户跟进工作台**), NOT a "WhatsApp Business Plus" wrapper.
+- **Core Mental Model**: **Customer Profile (`客户档案`)** is the hub; **WhatsApp 会话** and **邮件管理** are peer engagement channels radiating from customer lifecycle management (`客户列表` → `跟进闭环` → `双渠道建联`).
+- **Surface Philosophy**: High-density Swiss-minimal light mode (`density-8`). Crisp `#FFFFFF` work panels over a restrained `#F8FAFC` canvas, separated by `1px solid #E2E8F0` hairlines instead of heavy drop shadows or cluttered card stacks.
 
-## 跟进闭环交互架构
+---
 
-1. **跟进闭环中心（`#followups`）**：三个视图页签——「跟进待办队列」「已结束跟进」「跟进与操作日志」；页签下方是「按标签筛选」条。内容均由人工录入，系统只提示今日到期与已逾期。
-2. **完成跟进闭环弹窗（`lc-complete-task`）**：记录跟进结果后必须在「继续跟进：安排下一次提醒」与「结束跟进」之间二选一；可在同一弹窗内折叠展开标签选择器同步更新客户标签。
-3. **结束跟进弹窗（`lc-close-engagement`）**：必填结束原因，可同步更新标签；确认后结清该客户未完成待办。
-4. **客户 360° 档案抽屉（`600px` 侧滑抽屉）**：顶部指标为最近互动；已由人安排或结束跟进的客户另有当前跟进状态、下次跟进、重新跟进次数三项（其余客户不显示任何跟进信息，「画像与跟进」栏内也没有跟进卡片）。下设「画像与跟进」「互动轨迹」「订单追踪」「沟通备注」四栏。抽屉头部提供客户等级与客户状态两个下拉框，修改即保存。「订单追踪」栏自上而下为三块：首次联系（首次联系时间与进线渠道）、订单分区（每个订单号单独一块：默认折叠，只显示标题一行；标题左侧的订单号是展开/收起按钮（前置箭头：折叠时向右、展开时向下，带 aria-expanded），其后以浅色小字显示下单时间，再后是三段进度条（每段 16×6px，间距 3px；填充段数为订单已到达的最远一步，颜色取当前状态的标签色，异常为危险色，未填充段为边框色；悬停显示状态名称），右侧依次是物流按钮、「撤销上一步」与删除按钮；块内每到达一个物流状态有一条记录——状态标记与时间，从早到晚排列，第一条为「待发货」并带下单时间；各订单按下单时间从新到旧排列；没有订单时显示一块「订单与物流」空状态）、登记订单表单（订单号、下单时间）。登记订单表单不在滚动区内：它位于抽屉底部的页脚区（上边框分隔，内边距 12px 20px 16px），始终贴底；首次联系与订单分区在其上方的滚动区内滚动。抽屉内的提示条显示在页脚上方（与页脚保持 20px 间距），不遮挡表单。同一栏重新渲染时保持滚动位置，切换栏目时回到顶部。物流状态不设下拉框，由每笔订单右侧的两个按钮更新：推进按钮只显示下一步（待发货时为「标记已发货」，已发货时为「标记已签收」），异常按钮「标记异常」在签收前可用；已签收或异常的订单不再显示这两个按钮。每次点击都会在该订单的分区内新增一条记录，提示条提供「撤销」（撤销即移除这条记录）；删除订单同样可撤销。标题始终为一行两区：左侧标题区占满剩余宽度，内容过长时在区内换行；右侧图标区固定在右上角、不换行。展开状态只是界面状态，保存在内存中，不写入订单数据，刷新后恢复为折叠；图标按钮不改变展开状态。标题右侧的操作均为图标按钮（32px 见方），悬停显示名称，靠右排列且位置固定，依次为：推进（图标取下一状态的图标，强调色；待发货时提示「标记已发货」，已发货时提示「标记已签收」）、标记异常（警示三角，危险色）、撤销上一步（回转箭头）、删除订单（垃圾桶）。「撤销上一步」始终占位：随时移除最新一条记录并回到上一个状态，已签收与异常同样可撤回，撤回后按当前状态重新显示推进与异常图标；只剩第一条「待发货」记录时置灰不可点，提示「暂无可撤销的步骤」。已签收或异常的订单不显示推进与异常两个图标，其余图标位置不变。此前保存、没有物流记录的订单按当前状态补出对应记录，未记录的时间显示为「时间未记录」。互动轨迹的筛选新增「订单记录」。
-5. **首页跟进闭环概览（`#dashboard`）**：显示跟进中（有人工待办）与已结束跟进的客户数，三类提示胶囊（客户待回复、跟进已逾期、复联待处理）点击后打开按该状态筛选的客户列表。
-6. **WhatsApp 在线聊天联动（`#inbox`）**：会话列表的客户卡片不显示跟进状态，只以客户标签概括客户状况；聊天窗顶部协同条显示客户标签，并提供安排跟进（或重新跟进）、设置标签与打开档案；已由人安排或结束跟进的客户另显示跟进状态与下次跟进时间，其余客户不显示。协同条内同样提供客户等级与客户状态两个下拉框；已评级客户在会话列表的姓名旁显示等级字母。协同条提供「移入聊天记录」，填写移入原因后把当前会话保存为快照。会话列表的每张客户卡片底部显示客户标签：单行不换行，最多三个，名称过长时截断，其余以「+N」表示，悬停可见全部；没有标签的客户不显示该行。协同条上的跟进状态与下次跟进时间是按钮：点击后跳转到跟进闭环中心并高亮该客户对应的一行——有未完成待办时为「跟进待办队列」中最近的一条待办，已结束跟进时为「已结束跟进」中的该客户；若当前的标签筛选会隐藏该客户则先清除筛选；离开跟进闭环中心后取消高亮。
-7. **客户列表（`#customers`）**：单一综合列表。搜索表单下方是「客户等级」「客户状态」两排带数量的筛选胶囊；表格新增等级、客户状态、最近互动三列，添加与更新时间合并为一列；导出包含等级与状态。
-8. **聊天记录（`#chat-records`）**：归档页，三栏布局——左侧「归档会话」列表（可搜索），中间为会话快照（只读，可搜索消息），右侧为快照信息、操作与翻译开关。顶部提供「从 WhatsApp 会话移入」。不设评分，也不做结论分类。窄屏下先显示列表，选中后显示快照与右侧面板。
-9. **AI 能力（`#ai`）**：位于侧栏「工作台设置」。页面自上而下为当前接入说明（服务器中转时显示模型服务与模型名称，否则显示「未连接」）、译文语言选择、回复语气、业务说明、发送保护开关、能力清单表（能力、说明、启停开关、调用次数、输入与输出字符）和最近调用表。停用某项能力后，对应功能不再调用也不计用量：停用接收消息翻译后，新消息不再附译文；停用发送前翻译后，快捷回复按原文发送。页面只呈现能力与用量，不含商业化内容。聊天窗内的译文标签统一为「译文」；输入框旁的语言提示说明按 Enter 会发生什么：「待翻译」（发送保护生效，且草稿不是纯数字、表情或链接）、「翻译中…」、「发送译文」、「发送原文」；提示右侧是「发送保护」开关（仅在服务器中转可用且客户语言已知时出现），输入框下方的按键说明随之变为「Enter 先翻译，再按一次发送」。聊天界面不再有翻译设置：会话工具栏、顶栏与窄屏「更多会话工具」菜单中的「翻译设置」入口以及「翻译与发送偏好」弹窗均已移除；消息带有的译文始终显示在原文下方。聊天记录页的翻译开关是该页自己的控件，不受影响。
+## 2. Color System & Strict Prohibitions
+
+### 2.1 Semantic Palette
+
+| Role | Hex | Usage |
+| :--- | :--- | :--- |
+| Canvas Background | `#F8FAFC` | Page canvas, drawer backdrop sheet, muted input backgrounds |
+| Primary Surface | `#FFFFFF` | Cards, panels, tables, inputs, active workbenches |
+| Secondary Surface | `#F1F5F9` | Table headers, quiet badges, segmented control tracks, hover tints |
+| Hairline Border | `#E2E8F0` | Structural borders, panel dividers, list separators |
+| Control Border | `#CBD5E1` | Form input / select / button resting borders (`#94A3B8` on hover) |
+| Primary Ink | `#0F172A` | Primary headings, customer names, body copy, input values |
+| Secondary Ink | `#475569` | Form labels, subtitles, table headers, secondary controls |
+| Muted Ink | `#64748B` | Timestamps, placeholders, helper metadata (`>= 4.5:1` on white) |
+| Primary Action Accent | `#2563EB` | Single primary action blue (`hover: #1D4ED8`, `soft: #EFF6FF`, `border: #BFDBFE`) |
+| Channel / Success Green | `#059669` | WhatsApp channel actions, paid/converted status (`soft: #ECFDF5`, `text: #065F46`) |
+| Warning / Recovery Amber | `#D97706` | Abandoned checkout, awaiting action, route discrepancy callouts (`soft: #FFFBEB`, `text: #92400E`) |
+| Danger / Suppression Red | `#DC2626` | Hard-bounce, unsubscribed lock, logistics exceptions, destructive confirm (`soft: #FEF2F2`, `text: #991B1B`) |
+
+### 2.2 Strict Color Prohibitions
+
+- **ZERO Violet / Indigo / Lavender Chrome**: Never use `#4F46E5`, `#5436E9`, `#6D28D9`, or purple-blue gradients on primary buttons, badges, unread pills, or topbar chrome (the sole exception is the established B-tier customer rank artwork).
+- **No Screaming Saturated Blocks**: Email translations use an editorial `border-left: 3px solid #2563EB` on `#F8FAFC` surface — never loud `#DCFCE7`/`#F0FDF4` green boxes.
+
+---
+
+## 3. Typography & Numeric Hygiene
+
+- **Font Stack**: `"HarmonyOS Sans SC", system-ui, -apple-system, "Segoe UI", "Microsoft YaHei", "SCRM Emoji", sans-serif`
+- **Monospace**: `ui-monospace, SFMono-Regular, Menlo, Consolas, monospace` (for email addresses, order IDs, tracking numbers, customer IDs)
+- **Type Scale**:
+  - Page Heading: `18px / 700 / -0.02em`
+  - Section / Card Title: `14px / 700 / #0F172A`
+  - Body / Email Prose: `13.5px / 1.65 / #0F172A`
+  - Form Input / Button: `13px / 500`
+  - Form Label: `12px / 600 / #334155`
+  - Caption / Metadata: `11.5px / 400 / #64748B`
+- **Tabular Numerals**: Always apply `font-variant-numeric: tabular-nums` on KPIs, counts, timestamps, money, and pagination.
+
+---
+
+## 4. Form Controls & Component Geometry
+
+Unified across both `.crm2-*` and `.fid-*` layers so there is zero visual mismatch between pages or drawers:
+
+- **Control Height**: `36px` standard (`32px` compact toolbar filter variant; `28px` small inline badge/action).
+- **Border Radius**: `8px` for inputs, selects, buttons, textareas; `10px–12px` for cards & modals; `999px` strictly for status capsules and filter chips.
+- **Select Styling**: Custom `appearance: none` with crisp `14px` SVG chevron (`#64748B`), `padding: 0 32px 0 12px`, preventing ugly browser-native dropdown chrome.
+- **Focus Ring**: `border-color: #2563EB; box-shadow: 0 0 0 3px rgba(37, 99, 235, 0.14); outline: none;` on `:focus` / `:focus-visible`.
+- **Read-Only Semantic Field**: Never render a disabled `<select>` as primary visible UI for read-only team-shared attributes (such as non-supervisor `客户流转状态`). Display a calm `.crm2-readonly-field` status strip with semantic pill + `团队自动识别` badge.
+- **Interactive Tag Chip Editor (`.crm2-tag-editor`)**: Replaces comma-separated raw text inputs with removable `#EFF6FF` / `#1D4ED8` chips + inline keyboard input (`Enter` / `,` to add, `×` or `Backspace` to remove).
+
+---
+
+## 5. Navigation & Information Architecture
+
+Sidebar sections flow from **Customer Core → Omnichannel Engagement → Sales Tools**:
+
+1. **工作概览**: `首页` (`/dashboard`)
+2. **客户中心** *(primary axis, always expanded)*:
+   - `客户列表` (`/customers`)
+   - `跟进闭环` (`/followups`)
+   - `标签管理` (`/tags`)
+   - `标签统计` (`/tag-stats`)
+3. **客户建联** *(peer omnichannel engagement)*:
+   - `WhatsApp 会话` (`/inbox`)
+   - `邮件管理` (`/emails`)
+   - `聊天记录` (`/chat-records`)
+   - `号码管理` (`/numbers`)
+4. **销售工具**:
+   - `价格表` (`/prices`)
+   - `素材管理` (`/materials`)
+
+All existing URLs remain 100% unchanged for zero bookmark or deep-link breakage.
+
+---
+
+## 6. Core Component Contracts
+
+### 6.1 Unified Customer Picker Modal (`WA_CRM_V2.openCustomerPicker`)
+- Replaces **all** customer `<select>` dropdowns site-wide (`邮件管理` compose-new & `安排跟进` modal).
+- Width `min(680px, calc(100vw - 32px))`, instant debounced search (name / alias / phone / email / store / tags), quick facet chips (`全部` / `有邮箱` / `纯邮箱` / `S/A 级` / `待转化弃单`), full keyboard support (`↑` / `↓` / `Enter` / `Esc`), rich rows with avatar, tier badge, contact channels, and store tags.
+
+### 6.2 Email Management 3-Pane Workbench (`/emails` · `邮件管理`)
+- **Left Pane (`316px`)**: Compact integrated filter tabs (`全部` / `待回复` / `未读` / `已发出` / `已退订`), store selector, search bar, and rich thread rows with avatar, tier dot, unread blue dot, relative time, subject, snippet, and status pills.
+- **Center Pane (`1fr`)**:
+  - Explicit **Source & Route Header** displaying `收件店铺` (`storeId · domain`), `From`, `To`, and an amber callout when `Reply-To ≠ From`.
+  - Clean message stream with refined left-accent bilingual translation block (`复制译文` / `收起译文` / `重新翻译`) and sandboxed `srcdoc` HTML toggle.
+  - **Sticky Compact Bottom Reply Dock**: single-line collapsible sender identity pill (`发件身份: jessica@dalhoben.com · 切换`), auto-focusable body box (`Ctrl/Cmd+Enter` to send), attachment chips, AI translate/polish, and suppression control.
+  - **Dedicated 「写新邮件」 Mode**: uses `openCustomerPicker` trigger card; explicitly decouples recipient customer binding when `toEmail` is edited away from the picked customer's emails (submitting `resolveByEmail: true` so the thread binds to the true owner of `toEmail`).
+- **Right Pane (`288px`, collapsible)**: Live customer context summary (tier, status, copyable phone/email, store badges, order/abandoned KPIs, **Storefront Auto-Email Recovery Tracking Capsule**, one-click 「打开完整档案」 & 「发 WhatsApp」).
+
+### 6.3 Storefront Auto-Email Tracking Status Capsules (Privacy-Safe)
+- Strictly **status-only** metadata from `wp_pc_recovery` / `wp_pc_email_log` (**ZERO** email subject or body stored or rendered).
+- Displays compact status pills on abandoned checkout cards, follow-up todo rows, footprint blocks, and the Email Management right-hand customer context pane (e.g., `挽回邮件 2/3 · 已点击`, `浏览提醒 ×1`, `VIP欢迎信已发`, `待触发自动挽回`).

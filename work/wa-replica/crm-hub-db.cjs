@@ -151,6 +151,7 @@ function openCrmDb(dbPath) {
       cart_items_json TEXT NOT NULL DEFAULT '[]',
       purchased_products_json TEXT NOT NULL DEFAULT '[]',
       tags_json TEXT NOT NULL DEFAULT '[]',
+      auto_email_funnel_json TEXT NOT NULL DEFAULT '{}',
       updated_at TEXT NOT NULL,
       synced_at TEXT NOT NULL,
       PRIMARY KEY (customer_id, store_domain)
@@ -196,6 +197,11 @@ function openCrmDb(dbPath) {
       shipping_address_json TEXT,
       note TEXT NOT NULL DEFAULT '',
       order_tier_snapshot TEXT NOT NULL DEFAULT '',
+      recovery_mail_status TEXT NOT NULL DEFAULT '',
+      recovery_mail_stage INTEGER NOT NULL DEFAULT 0,
+      recovery_mail_sent_at TEXT,
+      recovery_mail_clicked_at TEXT,
+      recovery_mail_meta_json TEXT NOT NULL DEFAULT '{}',
       is_historical_backfill INTEGER NOT NULL DEFAULT 0,
       change_seq INTEGER NOT NULL DEFAULT 0,
       updated_at TEXT NOT NULL,
@@ -405,9 +411,15 @@ function openCrmDb(dbPath) {
 
   const ordCols = new Set(db.prepare(`PRAGMA table_info(scrm_orders_mirror)`).all().map((c) => c.name));
   if (!ordCols.has('order_tier_snapshot')) db.exec(`ALTER TABLE scrm_orders_mirror ADD COLUMN order_tier_snapshot TEXT NOT NULL DEFAULT '';`);
+  if (!ordCols.has('recovery_mail_status')) db.exec(`ALTER TABLE scrm_orders_mirror ADD COLUMN recovery_mail_status TEXT NOT NULL DEFAULT '';`);
+  if (!ordCols.has('recovery_mail_stage')) db.exec(`ALTER TABLE scrm_orders_mirror ADD COLUMN recovery_mail_stage INTEGER NOT NULL DEFAULT 0;`);
+  if (!ordCols.has('recovery_mail_sent_at')) db.exec(`ALTER TABLE scrm_orders_mirror ADD COLUMN recovery_mail_sent_at TEXT;`);
+  if (!ordCols.has('recovery_mail_clicked_at')) db.exec(`ALTER TABLE scrm_orders_mirror ADD COLUMN recovery_mail_clicked_at TEXT;`);
+  if (!ordCols.has('recovery_mail_meta_json')) db.exec(`ALTER TABLE scrm_orders_mirror ADD COLUMN recovery_mail_meta_json TEXT NOT NULL DEFAULT '{}';`);
 
   const fpCols = new Set(db.prepare(`PRAGMA table_info(crm_customer_fingerprints)`).all().map((c) => c.name));
   if (!fpCols.has('dwell_seconds')) db.exec(`ALTER TABLE crm_customer_fingerprints ADD COLUMN dwell_seconds INTEGER NOT NULL DEFAULT 0;`);
+  if (!fpCols.has('auto_email_funnel_json')) db.exec(`ALTER TABLE crm_customer_fingerprints ADD COLUMN auto_email_funnel_json TEXT NOT NULL DEFAULT '{}';`);
 
   seedPresetStores(db);
   return db;

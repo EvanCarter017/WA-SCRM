@@ -13,6 +13,8 @@ function createCrmEmailService({ db, dataDir = '', helpers = {}, defaultFetchImp
     canUserAccessCustomer,
     getUserBoundStoreIds,
     resolveOrUpsertCustomer,
+    resolveStore,
+    getCustomerCompactSummary,
     addTimeline,
     listStores,
     isSupRole,
@@ -808,9 +810,11 @@ function createCrmEmailService({ db, dataDir = '', helpers = {}, defaultFetchImp
     const sup = isEmailSuppressed(row.customer_email || root?.primary_email, row.store_id);
     const msgsByThread = loadMessagesForThreads([row.id]);
     const chanInfo = buildAvailableChannelsForUser(user, custStoreIds);
+    const customerSummary = typeof getCustomerCompactSummary === 'function' ? getCustomerCompactSummary(rootId, user) : null;
     return {
       thread: formatThreadRow(row, root, sup),
       messages: msgsByThread.get(row.id) || [],
+      customerSummary,
       suppressions: listSuppressionsForEmails([row.customer_email, root?.primary_email]),
       availableChannels: chanInfo.channels,
       defaultStoreId: row.store_id || chanInfo.defaultStoreId,
@@ -832,14 +836,59 @@ function createCrmEmailService({ db, dataDir = '', helpers = {}, defaultFetchImp
 
   async function sendCustomerEmail(user, customerId, input = {}, { fetchImpl = defaultFetchImpl } = {}) {
     if (!user || user.role === 'tech') throw Object.assign(new Error('Forbidden'), { status: 403 });
-    if (!canUserAccessCustomer(user, customerId)) throw Object.assign(new Error('Forbidden'), { status: 403 });
-    const { rootId, memberIds } = resolveCluster(customerId);
-    const root = db.prepare(`SELECT * FROM crm_customers WHERE id = ?`).get(rootId);
-    if (!root) throw Object.assign(new Error('Customer not found'), { status: 404 });
+
+    const decoupledMode = !input.threadId && (customerId === '__resolve__' || Boolean(input.resolveByEmail));
+    let rootId;
+    let memberIds;
+    let root;
+    let custStoreIds = [];
+
+    if (decoupledMode) {
+      const targetEmail = normalizeEmail(input.toEmail);
+      if (!targetEmail) {
+        throw Object.assign(new Error('请输入有效的收件人邮箱地址'), { status: 400, code: 'MISSING_EMAIL' });
+      }
+      const reqStore = String(input.storeId || '').trim().toLowerCase();
+      if (!reqStore) {
+        throw Object.assign(new Error('请选择发件店铺域名'), { status: 400, code: 'MISSING_STORE' });
+      }
+      const bound = getUserBoundStoreIds(user);
+      if (bound !== null && !bound.includes(reqStore)) {
+        throw Object.assign(new Error('无权使用该店铺域名发信'), { status: 403, code: 'FORBIDDEN_STORE' });
+      }
+      const stMeta = typeof resolveStore === 'function' ? resolveStore(reqStore, '') : { storeId: reqStore, storeDomain: '' };
+      const nowResolveIso = new Date().toISOString();
+      const resolvedCust = withTransaction(db, () =>
+        resolveOrUpsertCustomer({
+          email: targetEmail,
+          storeId: stMeta.storeId || reqStore,
+          storeDomain: stMeta.storeDomain || '',
+          name: '',
+          nowIso: nowResolveIso,
+        })
+      );
+      const cl = resolveCluster(resolvedCust.customerId);
+      rootId = cl.rootId;
+      memberIds = cl.memberIds;
+      root = db.prepare(`SELECT * FROM crm_customers WHERE id = ?`).get(rootId);
+      if (!root) throw Object.assign(new Error('Customer not found'), { status: 404 });
+      const phDec = memberIds.map(() => '?').join(', ');
+      const tpRowsDec = db.prepare(`SELECT store_id, store_domain FROM crm_store_touchpoints WHERE customer_id IN (${phDec}) ORDER BY last_seen_at DESC`).all(...memberIds);
+      custStoreIds = Array.from(new Set([reqStore, ...tpRowsDec.map((x) => x.store_id)].filter(Boolean)));
+    } else {
+      if (!canUserAccessCustomer(user, customerId)) throw Object.assign(new Error('Forbidden'), { status: 403 });
+      const cl = resolveCluster(customerId);
+      rootId = cl.rootId;
+      memberIds = cl.memberIds;
+      root = db.prepare(`SELECT * FROM crm_customers WHERE id = ?`).get(rootId);
+      if (!root) throw Object.assign(new Error('Customer not found'), { status: 404 });
+
+      const ph = memberIds.map(() => '?').join(', ');
+      const tpRows = db.prepare(`SELECT store_id, store_domain FROM crm_store_touchpoints WHERE customer_id IN (${ph}) ORDER BY last_seen_at DESC`).all(...memberIds);
+      custStoreIds = Array.from(new Set(tpRows.map((x) => x.store_id).filter(Boolean)));
+    }
 
     const ph = memberIds.map(() => '?').join(', ');
-    const tpRows = db.prepare(`SELECT store_id, store_domain FROM crm_store_touchpoints WHERE customer_id IN (${ph}) ORDER BY last_seen_at DESC`).all(...memberIds);
-    const custStoreIds = Array.from(new Set(tpRows.map((x) => x.store_id).filter(Boolean)));
 
     let thread = null;
     if (input.threadId) {

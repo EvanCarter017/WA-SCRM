@@ -700,7 +700,7 @@ assert(!appJs.includes('setTimeout(() => openwaPoll(pair), 2000)'), 'the QR dial
 // and as an address —; the chat page has no switch and no row of page tabs; the number and the source sit in the
 // line under the customer's name; the time of a message is inside its bubble; the message box is a toolbar above
 // one bar.
-assert(appJs.includes("inbox:'会话管理',emails:'邮件收件箱',numbers:'号码管理',") && !appJs.includes("accounts:'账号列表'"), '号码管理 must take the place of 账号列表 among the pages');
+assert(appJs.includes("inbox:'WhatsApp 会话',emails:'邮件管理',numbers:'号码管理',") && !appJs.includes("accounts:'账号列表'"), '号码管理、WhatsApp 会话、邮件管理 must be properly titled among the pages');
 assert(appJs.includes('numbers:renderOpenwaNumbers,') && appJs.includes("renderItem('numbers', views.numbers)") && appJs.includes("'dashboard','inbox','numbers'"), '号码管理 must be a page of its own, in the menu and among the tabs');
 assert(!appJs.includes('fid-wa-tabs') && !appJs.includes("if (fid.waTab === 'numbers') return renderOpenwaNumbers();"), 'the chat page must have no switch between numbers and chat');
 assert(appJs.includes("fidWaTab:id=>navigate(id==='numbers'?'numbers':'inbox'),"), 'a button that asks for 号码管理 must open its page');
@@ -869,16 +869,26 @@ assert(
   crmEmailSource.includes('verifyInboundHmac') &&
   crmEmailSource.includes('verifyUnsubToken') &&
   crmEmailSvcSource.includes('EMAIL_UNSUBSCRIBED') &&
+  crmEmailSvcSource.includes('resolveByEmail') &&
+  crmEmailSvcSource.includes('customerSummary') &&
+  crmServiceSource.includes('sanitizeRecoveryMailMeta') &&
+  crmServiceSource.includes('sanitizeAutoEmailFunnel') &&
   crmApiSource.includes("pathname === '/api/email/inbound'") &&
   crmApiSource.includes("pathname === '/api/email/unsubscribe'") &&
   siteSources['site-api.cjs'].includes("'GET /api/site/tech/email'") &&
   techSource.includes('tech-email-store-form') &&
   crmV2Source.includes('data-crm2-main-emails') &&
   crmV2Source.includes('crm2-profile-email-host') &&
+  crmV2Source.includes('openCustomerPicker') &&
+  crmV2Source.includes('data-crm2-em-ctx') &&
+  crmV2Source.includes('data-crm2-tag-editor') &&
   crmV2Source.includes('senderPrefix') &&
+  !crmV2Source.includes('id="crm2-em-new-cust"') &&
   moduleSource.includes("renderItem('emails', views.emails)") &&
+  moduleSource.includes('lc-followup-pick-btn') &&
+  !moduleSource.includes('<select class="fid-select" style="width:100%" name="customer">') &&
   fs.existsSync(path.join(root, 'integrations/cf-email-worker/worker.js')),
-  'EMAIL WORKBENCH GATE: Phase 3 SCRM-007 modules, routes, main entries, /tech/email and CF Email Worker must stay wired'
+  'EMAIL WORKBENCH & UX GATE: Phase 3 SCRM-007 modules, 3-pane 邮件管理, unified customer picker, status-only tracking, and CF Email Worker must stay wired'
 );
 const summary = {
   version: req.version,
