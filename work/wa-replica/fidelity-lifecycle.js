@@ -1408,10 +1408,15 @@
       const hasMsgHit = Boolean(hit && hit.msgCount > 0 && hit.latestMsg);
       const previewText = isGroup && typeof openwaGroupPreview === 'function' ? openwaGroupPreview(c) : c.preview;
       const lastMsg = lcLastRealMsg(data.messages[c.id]);
-      const tickHtml = hasMsgHit ? (hit.latestMsg.side === 'out' ? lcPreviewStatusHTML(hit.latestMsg) : '') : lcPreviewStatusHTML(lastMsg);
+      const showReactPreview = Boolean(!hasMsgHit && c.lastReaction?.emoji && (c.lastReaction.unread || Number(c.lastReaction.at || 0) >= Number(lastMsg?.at || 0)));
+      const tickHtml = hasMsgHit
+        ? (hit.latestMsg.side === 'out' ? lcPreviewStatusHTML(hit.latestMsg) : '')
+        : (showReactPreview ? '' : lcPreviewStatusHTML(lastMsg));
       const previewInner = hasMsgHit
         ? `${esc(lcSearchPrefixLabel(c, hit))}${lcHighlightSnippet(hit.latestText, tokens)}`
-        : esc(previewText);
+        : showReactPreview
+          ? `<span class="wa-react-preview-badge${c.lastReaction.unread ? ' is-unread' : ''}" title="客户消息心情回应">${esc(c.lastReaction.emoji)} ${c.lastReaction.side === 'out' ? '对你的消息回应了' : '回应了消息'}</span>${c.lastReaction.text ? `<span class="wa-react-preview-quote">${esc(c.lastReaction.text)}</span>` : ''}`
+          : esc(previewText);
       const timeLabel = hasMsgHit && hit.tier === 2
         ? openwaLastLabel({ lastAt: hit.hitAt, last: hit.latestMsg.time || c.last })
         : openwaLastLabel(c);
@@ -1729,6 +1734,7 @@
     const wasUnread = Number(c.unread) > 0;
     const nextUnread = !wasUnread;
     c.unread = nextUnread ? 1 : 0;
+    if (!nextUnread && c.lastReaction?.unread) c.lastReaction = { ...c.lastReaction, unread: false };
     persist();
     render();
     if (typeof openwaCanSyncChat === 'function' && openwaCanSyncChat(c) && typeof openwaSetReadState === 'function') {
@@ -1852,6 +1858,7 @@
       data.messages[id] = [];
       c.preview = '聊天记录已清空';
       c.unread = 0;
+      delete c.lastReaction;
       persist();
       close();
       render();
@@ -2604,7 +2611,10 @@
       const list = filteredConversations().filter(c => c.unread > 0);
       if (!list.length) return;
       const before = list.map(c => [c, c.unread]);
-      for (const c of list) c.unread = 0;
+      for (const c of list) {
+        c.unread = 0;
+        if (c.lastReaction?.unread) c.lastReaction = { ...c.lastReaction, unread: false };
+      }
       persist();
       render();
       toast(`已清空 ${list.length} 个可见会话的本地未读（不影响手机 WhatsApp）。`, () => {
@@ -2701,6 +2711,7 @@
       ui.mobileChat = true;
       const wasUnread = Number(c.unread) > 0;
       c.unread = 0;
+      if (c.lastReaction?.unread) c.lastReaction = { ...c.lastReaction, unread: false };
       ui.profileTab = 'details';
       if ($('#dialog')?.open) close();
       persist();

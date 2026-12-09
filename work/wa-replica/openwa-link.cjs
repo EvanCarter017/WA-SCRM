@@ -359,7 +359,28 @@ function present({ seq, account, name, at, body }) {
   if (name === 'message.reaction') {
     const mid = String(d.messageId || d.msgId || d.id || '');
     if (!mid) return null;
-    return { ...event, kind: 'reaction', id: mid, chat: String(d.chatId || ''), emoji: String(d.emoji ?? d.reaction ?? '').slice(0, 16), fromMe: Boolean(d.fromMe), sender: String(d.senderId || d.sender || '') };
+    const chat = String(d.chatId || '');
+    const sender = String(d.senderId || d.sender || '');
+    const isGroup = Boolean(d.isGroup) || isGroupChatId(chat);
+    const stripDev = jid => String(jid || '').replace(/:\d+(?=@)/, '');
+    // OpenWA v0.36 omits `fromMe` on `message.reaction`; in 1-on-1 chats a reaction whose sender JID
+    // differs from the peer chatId (e.g. agent's own companion `:5@lid`) came from our own account.
+    const inferredFromMe = typeof d.fromMe === 'boolean'
+      ? d.fromMe
+      : Boolean(!isGroup && chat && sender && stripDev(sender) !== stripDev(chat));
+    const senderName = String(d.senderName || d.contact?.name || d.contact?.pushName || '').trim();
+    const reactAt = Number(d.timestamp) > 0 ? Number(d.timestamp) * 1000 : Date.parse(at);
+    return {
+      ...event,
+      kind: 'reaction',
+      id: mid,
+      chat,
+      emoji: String(d.emoji ?? d.reaction ?? '').slice(0, 16),
+      fromMe: inferredFromMe,
+      sender,
+      ...(senderName ? { senderName } : {}),
+      ...(Number.isFinite(reactAt) && reactAt > 0 ? { at: reactAt } : {}),
+    };
   }
   if (name === 'session.status') return { ...event, kind: 'state', state: STATES[d.status] || 'offline' };
   if (name === 'session.authenticated') return { ...event, kind: 'state', state: 'online', phone: digits(d.phone), name: String(d.pushName || '') };

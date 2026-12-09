@@ -1155,14 +1155,22 @@ test('P3-fix & reactions: POST /api/wa/react, incoming message.reaction webhook,
   const evilReact = await call('/api/wa/react', { method: 'POST', cookie: lin, headers: { Origin: 'https://evil.example' }, body: { account: 'a1', chat, id: msgId, emoji: '👍' } });
   assert.equal(evilReact.status, 403);
 
-  // 3. Incoming message.reaction webhook presents kind='reaction' on feed
+  // 3. Incoming message.reaction webhook presents kind='reaction' on feed (both explicit fromMe and OpenWA v0.36 omitted-fromMe format)
   const beforeSeq = link.store.lastEvent();
   const hookRes = await deliver(session.id, 'message.reaction', { id: 'react_evt_1', messageId: msgId, chatId: chat, emoji: '🔥', fromMe: false, senderId: chat, timestamp: Math.floor(clock / 1000) });
   assert.deepEqual([hookRes.status, hookRes.json], [200, { ok: true, stored: true }]);
+  const hookPeerV36 = await deliver(session.id, 'message.reaction', { messageId: msgId, chatId: '752111222333@lid', reaction: '❤️', senderId: '752111222333@lid' });
+  assert.equal(hookPeerV36.status, 200);
+  const hookSelfV36 = await deliver(session.id, 'message.reaction', { messageId: msgId, chatId: '752111222333@lid', reaction: '👍', senderId: '237379319234679:5@lid' });
+  assert.equal(hookSelfV36.status, 200);
   await post('/api/wa/claim', { client: 'client-react-01' });
   const evs = (await feed('client-react-01', beforeSeq)).json.events;
-  assert.equal(evs.length, 1);
+  assert.equal(evs.length, 3);
   assert.deepEqual([evs[0].kind, evs[0].id, evs[0].emoji, evs[0].fromMe], ['reaction', msgId, '🔥', false]);
+  assert.ok(evs[0].at > 0, 'reaction event must include numeric timestamp at');
+  assert.deepEqual([evs[1].emoji, evs[1].fromMe], ['❤️', false]);
+  assert.ok(evs[1].at > 0, 'v0.36 reaction without timestamp must fall back to stored delivery time');
+  assert.deepEqual([evs[2].emoji, evs[2].fromMe], ['👍', true]);
 
   // 4. Long-poll /api/wa/events re-checks session on wakeup and returns 401 when revoked (no message leak)
   const tempCookie = await member('pollrev', 'agent', 's1');

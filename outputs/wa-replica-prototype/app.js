@@ -4621,6 +4621,7 @@ function lcParseDeepLinkPhone(rawPhone, { countryHint = '', hadRawPlus = false }
     }
     if (list.at(-1) === message) Object.assign(c, { preview: text, translation: '', last: message.time, lastAt: message.at });
     c.unread = 0;
+    if (c.lastReaction?.unread) c.lastReaction = { ...c.lastReaction, unread: false };
     if (sourceText && draft(c).text.trim() === sourceText) ui.drafts[c.id] = { text: '', translated: '', source: '' };
     persist();
     if (!message.translated && !message.translatedTo) aiTranslateInbound(c, message);
@@ -5954,6 +5955,7 @@ function lcParseDeepLinkPhone(rawPhone, { countryHint = '', hadRawPlus = false }
   function openwaEmojiButton() {
     return `<button class="icon-button openwa-emoji-btn" type="button" data-action="openwaEmoji" aria-label="插入表情或发送贴图" title="表情与贴图"><span class="icon" aria-hidden="true">${OPENWA_SMILEY_SVG}</span></button>`;
   }
+  const openwaFreshReacts = new Map();
   function openwaReactionEntries(m) {
     if (!m?.reactions || typeof m.reactions !== 'object') return [];
     const list = [];
@@ -5977,9 +5979,11 @@ function lcParseDeepLinkPhone(rawPhone, { countryHint = '', hadRawPlus = false }
       if (mine) item.mine = true;
       counts.set(emoji, item);
     }
-    const pills = [...counts.values()].map(({ emoji, count, mine }) =>
-      `<button type="button" class="message-react-pill${mine ? ' is-mine' : ''}" data-wa-react-pill="${esc(emoji)}" aria-label="查看心情回应" title="查看心情回应"><span>${esc(emoji)}</span>${count > 1 ? `<small>${count}</small>` : ''}</button>`
-    ).join('');
+    const nowTs = Date.now();
+    const pills = [...counts.values()].map(({ emoji, count, mine }) => {
+      const fresh = (openwaFreshReacts.get(`${m.id}|${emoji}`) || 0) > nowTs;
+      return `<button type="button" class="message-react-pill${mine ? ' is-mine' : ''}${fresh ? ' is-fresh' : ''}" data-wa-react-pill="${esc(emoji)}" aria-label="查看心情回应" title="查看心情回应"><span>${esc(emoji)}</span>${count > 1 ? `<small>${count}</small>` : ''}</button>`;
+    }).join('');
     return `${triggers}<div class="message-reactions" aria-label="消息心情回应">${pills}</div>`;
   }
   const openwaEmojiToneClose = () => { $('#openwa-emoji-tone-pop')?.remove(); };
@@ -6616,7 +6620,7 @@ function lcParseDeepLinkPhone(rawPhone, { countryHint = '', hadRawPlus = false }
             const prevU = openwaLastWaUnread.get(key);
             openwaLastWaUnread.set(key, liveU);
             if (prevU !== undefined && prevU !== liveU) {
-              if (prevU > 0 && liveU === 0 && (Number(c.unread) || 0) > 0) {
+              if (prevU > 0 && liveU === 0 && (Number(c.unread) || 0) > 0 && !c.lastReaction?.unread) {
                 c.unread = 0;
                 changed = true;
               } else if (liveU > prevU && !openwaIsOpenVisibleChat(c) && liveU > (Number(c.unread) || 0)) {
@@ -7959,8 +7963,82 @@ function lcParseDeepLinkPhone(rawPhone, { countryHint = '', hadRawPlus = false }
     return [];
   };
 
+  const openwaStripWaDev = jid => String(jid || '').replace(/:\d+(?=@)/, '');
+  function openwaIsSelfReaction(a, c, m, e) {
+    if (e.fromMe === true) return true;
+    const sender = String(e.sender || '').trim();
+    if (!sender) return false;
+    const isGroup = openwaIsGroup(c);
+    const senderDigits = fidPhoneDigits(sender);
+    const myDigits = fidPhoneDigits(a?.number || '');
+    if (senderDigits && myDigits && senderDigits === myDigits) return true;
+    const strippedSender = openwaStripWaDev(sender);
+    const strippedChat = openwaStripWaDev(c?.waChat || e.chat || '');
+    if (!isGroup && strippedChat && strippedSender !== strippedChat) {
+      const custDigits = fidPhoneDigits(c?.phone || '');
+      if (!custDigits || senderDigits !== custDigits) return true;
+    }
+    if (/:\d+@lid$/i.test(sender) && strippedSender !== strippedChat) return true;
+    return false;
+  }
+  function openwaShowReactionAlert({ customer: c, message: m, emoji, snippet = '', senderLabel = '' }) {
+    if (!c || !m || !emoji) return;
+    let stack = document.getElementById('wa-react-toast-stack');
+    if (!stack) {
+      stack = document.createElement('div');
+      stack.id = 'wa-react-toast-stack';
+      stack.className = 'wa-react-toast-stack';
+      stack.setAttribute('aria-live', 'polite');
+      document.body.appendChild(stack);
+    }
+    const key = `${c.id}:${m.id}`;
+    stack.querySelector(`.wa-react-toast[data-react-key="${CSS.escape(key)}"]`)?.remove();
+    while (stack.children.length >= 3) stack.firstElementChild?.remove();
+
+    const who = openwaIsGroup(c) && senderLabel ? `${c.name} · ${senderLabel}` : (c.name || c.phone || '客户');
+    const actionLabel = m.side === 'out' ? `对你的消息回应了 ${emoji}` : `回应了消息 ${emoji}`;
+    const card = document.createElement('div');
+    card.className = 'wa-react-toast';
+    card.setAttribute('role', 'status');
+    card.dataset.reactKey = key;
+    card.innerHTML = `
+      <span class="wa-react-toast-emoji" aria-hidden="true">${esc(emoji)}</span>
+      <div class="wa-react-toast-body">
+        <div class="wa-react-toast-title"><strong>${esc(who)}</strong><span>${esc(actionLabel)}</span></div>
+        ${snippet ? `<div class="wa-react-toast-quote">「${esc(snippet.slice(0, 72))}」</div>` : ''}
+      </div>
+      <div class="wa-react-toast-acts">
+        <button type="button" class="wa-react-toast-go" data-react-go="1">查看</button>
+        <button type="button" class="wa-react-toast-x" data-react-close="1" aria-label="关闭提醒">×</button>
+      </div>
+    `;
+    let timer = 0;
+    const dismiss = () => {
+      clearTimeout(timer);
+      card.classList.add('is-leaving');
+      setTimeout(() => card.remove(), 180);
+    };
+    const arm = () => { clearTimeout(timer); timer = setTimeout(dismiss, 8000); };
+    card.addEventListener('mouseenter', () => clearTimeout(timer));
+    card.addEventListener('mouseleave', arm);
+    card.addEventListener('click', ev => {
+      if (ev.target?.closest?.('[data-react-close]')) {
+        ev.stopPropagation();
+        dismiss();
+        return;
+      }
+      dismiss();
+      if (c.lastReaction?.unread) c.lastReaction = { ...c.lastReaction, unread: false };
+      fid.waPendingJumpMsg = { id: m.id, wa: m.wa || '' };
+      openwaFocusCustomer(c.id);
+      setTimeout(() => openwaJumpToMessage(m.id, m.wa || ''), 160);
+    });
+    stack.appendChild(card);
+    arm();
+  }
+
   // Applies one event of the feed to the data. Returns true when something changed.
-  function openwaApply(e) {
+  function openwaApply(e, { live = false } = {}) {
     const a = data.accounts.find(a => a.id === e.account);
     if (!a) {
       // The number that is being linked right now is recorded when its dialog sees it online. What the feed
@@ -7998,15 +8076,66 @@ function lcParseDeepLinkPhone(rawPhone, { countryHint = '', hadRawPlus = false }
       return true;
     }
     if (e.kind === 'reaction') {
-      const [, m] = openwaFindMessage(a.id, e.id);
-      if (!m) return false;
-      const actor = e.fromMe ? 'me' : String(e.sender || e.chat || 'peer');
+      const [c, m] = openwaFindMessage(a.id, e.id);
+      if (!c || !m) return false;
+      const isGroup = openwaIsGroup(c);
+      const isFromMe = openwaIsSelfReaction(a, c, m, e);
+      const actor = isFromMe ? 'me' : openwaStripWaDev(e.sender || e.chat || 'peer');
       const next = m.reactions && typeof m.reactions === 'object' ? { ...m.reactions } : {};
+      const prevEmoji = String(next[actor] || '').trim();
       const nextEmoji = String(e.emoji || '').trim();
       if (nextEmoji) next[actor] = nextEmoji;
       else delete next[actor];
       if (Object.keys(next).length) m.reactions = next;
       else delete m.reactions;
+
+      if (!isFromMe && nextEmoji && nextEmoji !== prevEmoji && (m.side === 'out' || !isGroup)) {
+        const reactAt = Number(e.at) > 0 ? Number(e.at) : Date.now();
+        const snippet = String(openwaSnippet(c, m) || m.text || '[消息]').trim();
+        const senderLabel = isGroup ? String(e.senderName || '').trim() : '';
+        const visibleHere = openwaIsOpenVisibleChat(c);
+        c.lastReaction = {
+          emoji: nextEmoji,
+          msgId: m.id,
+          waId: m.wa || '',
+          text: snippet.slice(0, 80),
+          at: reactAt,
+          side: m.side || 'out',
+          actor: senderLabel,
+          unread: !visibleHere,
+        };
+        if (reactAt >= (Number(c.lastAt) || 0)) {
+          c.lastAt = reactAt;
+          c.last = openwaClock(reactAt);
+        }
+        if (!visibleHere) {
+          c.unread = (Number(c.unread) || 0) + 1;
+        }
+        openwaFreshReacts.set(`${m.id}|${nextEmoji}`, Date.now() + 3000);
+        const recentEnough = live || (Date.now() - reactAt < 10 * 60 * 1000);
+        if (recentEnough) {
+          openwaShowReactionAlert({ customer: c, message: m, emoji: nextEmoji, snippet, senderLabel });
+          if ((!visibleHere || !document.hasFocus()) && !c.muted) {
+            const titleWho = isGroup ? (c.name || 'WhatsApp 群聊') : (c.name || '客户');
+            const bodyLead = senderLabel ? `${senderLabel} ` : '';
+            window.WA_NOTIFY?.notify({
+              title: `${titleWho} 回应了 ${nextEmoji}`,
+              body: `${bodyLead}${m.side === 'out' ? '对你的消息' : '对消息'}「${snippet.slice(0, 60)}」打了 ${nextEmoji}`,
+              tag: `wa-react-${c.id}-${m.id}`,
+              onClick: () => {
+                if (c.lastReaction?.unread) c.lastReaction = { ...c.lastReaction, unread: false };
+                fid.waPendingJumpMsg = { id: m.id, wa: m.wa || '' };
+                openwaFocusCustomer(c.id);
+                setTimeout(() => openwaJumpToMessage(m.id, m.wa || ''), 160);
+              },
+            });
+          } else if (!c.muted) {
+            window.WA_NOTIFY?.playChime?.();
+          }
+        }
+      } else if (!isFromMe && !nextEmoji && c.lastReaction?.msgId === m.id && c.lastReaction?.emoji === prevEmoji) {
+        delete c.lastReaction;
+      }
       return true;
     }
     if (e.kind === 'revoked' || e.kind === 'edited') {
@@ -8085,8 +8214,9 @@ function lcParseDeepLinkPhone(rawPhone, { countryHint = '', hadRawPlus = false }
       const unreadTracker = typeof openwaLastWaUnread !== 'undefined' ? openwaLastWaUnread : null;
       const prevWaU = uKey && unreadTracker ? unreadTracker.get(uKey) : undefined;
       if (uKey && unreadTracker) unreadTracker.set(uKey, Number(e.unread) || 0);
-      if (viewing || (e.unread === 0 && (lastMsg?.side === 'out' || (typeof prevWaU === 'number' && prevWaU > 0)))) {
+      if (viewing || (e.unread === 0 && !c.lastReaction?.unread && (lastMsg?.side === 'out' || (typeof prevWaU === 'number' && prevWaU > 0)))) {
         c.unread = 0;
+        if (viewing && c.lastReaction?.unread) c.lastReaction = { ...c.lastReaction, unread: false };
       } else {
         c.unread = Math.max(Number(c.unread) || 0, e.unread);
       }
@@ -8311,7 +8441,7 @@ function lcParseDeepLinkPhone(rawPhone, { countryHint = '', hadRawPlus = false }
             : null;
           const prevLastAt = prevCust ? Number(prevCust.lastAt) || 0 : -1;
           let changed = false;
-          try { changed = openwaApply(e); } catch {}
+          try { changed = openwaApply(e, { live: caughtUp }); } catch {}
           if (changed) {
             applied = true;
             const sameOrder = prevCust && (Number(prevCust.lastAt) || 0) === prevLastAt;
@@ -9052,7 +9182,15 @@ function lcParseDeepLinkPhone(rawPhone, { countryHint = '', hadRawPlus = false }
         fid.waChatSearchIdx = null;
         fid.waPendingJumpMsg = { id: jumpId, wa: jumpWa };
       } else {
-        fid.waPendingJumpMsg = null;
+        const targetCust = customer(convBtn.dataset.id);
+        if (targetCust?.lastReaction?.unread) {
+          fid.waPendingJumpMsg = (targetCust.lastReaction.msgId || targetCust.lastReaction.waId)
+            ? { id: targetCust.lastReaction.msgId || '', wa: targetCust.lastReaction.waId || '' }
+            : null;
+          targetCust.lastReaction = { ...targetCust.lastReaction, unread: false };
+        } else {
+          fid.waPendingJumpMsg = null;
+        }
       }
     }
   }, true);
@@ -9120,8 +9258,9 @@ function lcParseDeepLinkPhone(rawPhone, { countryHint = '', hadRawPlus = false }
     ui.mobileChat = true;
     fid.waTab = 'chat';
     fid.chatOpen = true;
-    if ((Number(c.unread) || 0) > 0) {
+    if ((Number(c.unread) || 0) > 0 || c.lastReaction?.unread) {
       c.unread = 0;
+      if (c.lastReaction?.unread) c.lastReaction = { ...c.lastReaction, unread: false };
       persist();
     }
     navigate('inbox', 'push', { customerId: c.id });
@@ -9175,8 +9314,9 @@ function lcParseDeepLinkPhone(rawPhone, { countryHint = '', hadRawPlus = false }
     if (ui.view !== 'inbox' || !fid.chatOpen || document.visibilityState !== 'visible') return;
     if (matchMedia('(max-width:760px)').matches && !ui.mobileChat) return;
     const c = selectedCustomer();
-    if (!c || !(Number(c.unread) || 0)) return;
+    if (!c || (!(Number(c.unread) || 0) && !c.lastReaction?.unread)) return;
     c.unread = 0;
+    if (c.lastReaction?.unread) c.lastReaction = { ...c.lastReaction, unread: false };
     persist();
     openwaSyncBadges();
     openwaRefresh();
@@ -10821,10 +10961,15 @@ function lcParseDeepLinkPhone(rawPhone, { countryHint = '', hadRawPlus = false }
       const hasMsgHit = Boolean(hit && hit.msgCount > 0 && hit.latestMsg);
       const previewText = isGroup && typeof openwaGroupPreview === 'function' ? openwaGroupPreview(c) : c.preview;
       const lastMsg = lcLastRealMsg(data.messages[c.id]);
-      const tickHtml = hasMsgHit ? (hit.latestMsg.side === 'out' ? lcPreviewStatusHTML(hit.latestMsg) : '') : lcPreviewStatusHTML(lastMsg);
+      const showReactPreview = Boolean(!hasMsgHit && c.lastReaction?.emoji && (c.lastReaction.unread || Number(c.lastReaction.at || 0) >= Number(lastMsg?.at || 0)));
+      const tickHtml = hasMsgHit
+        ? (hit.latestMsg.side === 'out' ? lcPreviewStatusHTML(hit.latestMsg) : '')
+        : (showReactPreview ? '' : lcPreviewStatusHTML(lastMsg));
       const previewInner = hasMsgHit
         ? `${esc(lcSearchPrefixLabel(c, hit))}${lcHighlightSnippet(hit.latestText, tokens)}`
-        : esc(previewText);
+        : showReactPreview
+          ? `<span class="wa-react-preview-badge${c.lastReaction.unread ? ' is-unread' : ''}" title="客户消息心情回应">${esc(c.lastReaction.emoji)} ${c.lastReaction.side === 'out' ? '对你的消息回应了' : '回应了消息'}</span>${c.lastReaction.text ? `<span class="wa-react-preview-quote">${esc(c.lastReaction.text)}</span>` : ''}`
+          : esc(previewText);
       const timeLabel = hasMsgHit && hit.tier === 2
         ? openwaLastLabel({ lastAt: hit.hitAt, last: hit.latestMsg.time || c.last })
         : openwaLastLabel(c);
@@ -11142,6 +11287,7 @@ function lcParseDeepLinkPhone(rawPhone, { countryHint = '', hadRawPlus = false }
     const wasUnread = Number(c.unread) > 0;
     const nextUnread = !wasUnread;
     c.unread = nextUnread ? 1 : 0;
+    if (!nextUnread && c.lastReaction?.unread) c.lastReaction = { ...c.lastReaction, unread: false };
     persist();
     render();
     if (typeof openwaCanSyncChat === 'function' && openwaCanSyncChat(c) && typeof openwaSetReadState === 'function') {
@@ -11265,6 +11411,7 @@ function lcParseDeepLinkPhone(rawPhone, { countryHint = '', hadRawPlus = false }
       data.messages[id] = [];
       c.preview = '聊天记录已清空';
       c.unread = 0;
+      delete c.lastReaction;
       persist();
       close();
       render();
@@ -12017,7 +12164,10 @@ function lcParseDeepLinkPhone(rawPhone, { countryHint = '', hadRawPlus = false }
       const list = filteredConversations().filter(c => c.unread > 0);
       if (!list.length) return;
       const before = list.map(c => [c, c.unread]);
-      for (const c of list) c.unread = 0;
+      for (const c of list) {
+        c.unread = 0;
+        if (c.lastReaction?.unread) c.lastReaction = { ...c.lastReaction, unread: false };
+      }
       persist();
       render();
       toast(`已清空 ${list.length} 个可见会话的本地未读（不影响手机 WhatsApp）。`, () => {
@@ -12114,6 +12264,7 @@ function lcParseDeepLinkPhone(rawPhone, { countryHint = '', hadRawPlus = false }
       ui.mobileChat = true;
       const wasUnread = Number(c.unread) > 0;
       c.unread = 0;
+      if (c.lastReaction?.unread) c.lastReaction = { ...c.lastReaction, unread: false };
       ui.profileTab = 'details';
       if ($('#dialog')?.open) close();
       persist();
