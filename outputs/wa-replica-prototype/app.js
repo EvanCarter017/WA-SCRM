@@ -7786,6 +7786,87 @@ function lcParseDeepLinkPhone(rawPhone, { countryHint = '', hadRawPlus = false }
     return c;
   }
 
+  // Transient RAM-only cache of sync.chat metadata for unknown 1:1 chats: sync.chat alone must NEVER create a
+  // 0-message customer in the inbox, but when real sync.message events immediately follow for that chat, the
+  // newly created customer inherits phone, contact name, unread, and pin/archive/mute flags losslessly.
+  const openwaPendingChatMeta = new Map();
+  const OPENWA_PENDING_CHAT_META_MAX = 500;
+  function openwaHoldPendingChatMeta(accountId, chatId, e) {
+    const key = `${accountId}:${chatId}`;
+    if (openwaPendingChatMeta.has(key)) openwaPendingChatMeta.delete(key);
+    else if (openwaPendingChatMeta.size >= OPENWA_PENDING_CHAT_META_MAX) {
+      const oldest = openwaPendingChatMeta.keys().next().value;
+      if (oldest !== undefined) openwaPendingChatMeta.delete(oldest);
+    }
+    openwaPendingChatMeta.set(key, e);
+  }
+  function openwaTakePendingChatMeta(accountId, chatId) {
+    const key = `${accountId}:${chatId}`;
+    const held = openwaPendingChatMeta.get(key) || null;
+    if (held) openwaPendingChatMeta.delete(key);
+    return held;
+  }
+  function openwaApplyChatState(c, e, isGroup) {
+    if (isGroup) {
+      c.isGroup = true;
+      c.phone = '';
+      if (e.name) {
+        c.waName = e.name;
+        if (!c.nameManual && c.name !== e.name) {
+          c.name = e.name;
+          c.initials = initial(e.name);
+        }
+      }
+    } else {
+      if (!c.phone && e.phone) c.phone = '+' + e.phone;
+      const cleanRemoteName = String(e.name || '').trim();
+      const remoteDigits = fidPhoneDigits(cleanRemoteName);
+      const custDigits = fidPhoneDigits(c.phone || e.phone || '');
+      if (cleanRemoteName && cleanRemoteName !== e.chat && (!custDigits || remoteDigits !== custDigits)) {
+        c.waName = cleanRemoteName;
+        if (!c.nameManual && c.name !== cleanRemoteName) {
+          c.name = cleanRemoteName;
+          c.initials = initial(cleanRemoteName);
+        }
+      }
+    }
+    const lastMsg = openwaLastRealMessage(data.messages[c.id]);
+    const viewing = openwaIsOpenVisibleChat(c);
+    const uKey = c.waChat ? `${c.account}:${c.waChat}` : '';
+    const unreadTracker = typeof openwaLastWaUnread !== 'undefined' ? openwaLastWaUnread : null;
+    const prevWaU = uKey && unreadTracker ? unreadTracker.get(uKey) : undefined;
+    if (uKey && unreadTracker) unreadTracker.set(uKey, Number(e.unread) || 0);
+    if (viewing || (e.unread === 0 && !c.lastReaction?.unread && (lastMsg?.side === 'out' || (typeof prevWaU === 'number' && prevWaU > 0)))) {
+      c.unread = 0;
+      if (viewing && c.lastReaction?.unread) c.lastReaction = { ...c.lastReaction, unread: false };
+    } else {
+      c.unread = Math.max(Number(c.unread) || 0, e.unread);
+    }
+    if (e.pinned === true) {
+      c.pinned = true;
+      c.waPinned = true;
+    } else if (e.pinned === false && c.waPinned) {
+      delete c.pinned;
+      delete c.waPinned;
+    }
+    if (e.archived === true) {
+      c.archived = true;
+      c.waArchived = true;
+    } else if (e.archived === false && c.waArchived) {
+      delete c.archived;
+      delete c.waArchived;
+    }
+    if (e.muted === true) {
+      c.muted = true;
+      c.waMuted = true;
+      if (Number(e.muteExpiration) > 0) c.muteUntil = Number(e.muteExpiration);
+    } else if (e.muted === false && c.waMuted) {
+      delete c.muted;
+      delete c.waMuted;
+      delete c.muteUntil;
+    }
+  }
+
   function openwaChatFromMessageId(messageId) {
     const m = /^(?:true|false)_([0-9]{5,20}@(?:c\.us|lid)|[0-9]{5,24}(?:-[0-9]{6,15})?@g\.us)_/.exec(String(messageId || ''));
     return m ? m[1] : '';
@@ -8181,71 +8262,22 @@ function lcParseDeepLinkPhone(rawPhone, { countryHint = '', hadRawPlus = false }
       c.phone = '+' + e.phone;
     }
     if (e.kind === 'chat') {
-      // A chat that is on the number, found while catching up: its customer/group, the number where WhatsApp tells it,
-      // how many messages are unread there, and its WhatsApp pin state (preserving extra SCRM-only local pins).
+      // A chat that is on the number, found while catching up: never auto-create a 0-message 1:1 customer from
+      // sync.chat alone (hold metadata in transient RAM until an actual message arrives); groups still sync normally.
+      if (!c && !isGroup) {
+        openwaHoldPendingChatMeta(a.id, e.chat, e);
+        return false;
+      }
       const before = c ? `${c.name}|${c.phone}|${c.unread}|${Boolean(c.pinned)}|${Boolean(c.waPinned)}|${Boolean(c.archived)}|${Boolean(c.waArchived)}|${Boolean(c.muted)}|${Boolean(c.waMuted)}|${Number(c.muteUntil) || 0}` : '';
       c ||= openwaNewCustomer(a, { ...e, history: true });
-      if (isGroup) {
-        c.isGroup = true;
-        c.phone = '';
-        if (e.name) {
-          c.waName = e.name;
-          if (!c.nameManual && c.name !== e.name) {
-            c.name = e.name;
-            c.initials = initial(e.name);
-          }
-        }
-      } else {
-        if (!c.phone && e.phone) c.phone = '+' + e.phone;
-        const cleanRemoteName = String(e.name || '').trim();
-        const remoteDigits = fidPhoneDigits(cleanRemoteName);
-        const custDigits = fidPhoneDigits(c.phone || e.phone || '');
-        if (cleanRemoteName && cleanRemoteName !== e.chat && (!custDigits || remoteDigits !== custDigits)) {
-          c.waName = cleanRemoteName;
-          if (!c.nameManual && c.name !== cleanRemoteName) {
-            c.name = cleanRemoteName;
-            c.initials = initial(cleanRemoteName);
-          }
-        }
-      }
-      const lastMsg = openwaLastRealMessage(data.messages[c.id]);
-      const viewing = openwaIsOpenVisibleChat(c);
-      const uKey = c.waChat ? `${c.account}:${c.waChat}` : '';
-      const unreadTracker = typeof openwaLastWaUnread !== 'undefined' ? openwaLastWaUnread : null;
-      const prevWaU = uKey && unreadTracker ? unreadTracker.get(uKey) : undefined;
-      if (uKey && unreadTracker) unreadTracker.set(uKey, Number(e.unread) || 0);
-      if (viewing || (e.unread === 0 && !c.lastReaction?.unread && (lastMsg?.side === 'out' || (typeof prevWaU === 'number' && prevWaU > 0)))) {
-        c.unread = 0;
-        if (viewing && c.lastReaction?.unread) c.lastReaction = { ...c.lastReaction, unread: false };
-      } else {
-        c.unread = Math.max(Number(c.unread) || 0, e.unread);
-      }
-      if (e.pinned === true) {
-        c.pinned = true;
-        c.waPinned = true;
-      } else if (e.pinned === false && c.waPinned) {
-        delete c.pinned;
-        delete c.waPinned;
-      }
-      if (e.archived === true) {
-        c.archived = true;
-        c.waArchived = true;
-      } else if (e.archived === false && c.waArchived) {
-        delete c.archived;
-        delete c.waArchived;
-      }
-      if (e.muted === true) {
-        c.muted = true;
-        c.waMuted = true;
-        if (Number(e.muteExpiration) > 0) c.muteUntil = Number(e.muteExpiration);
-      } else if (e.muted === false && c.waMuted) {
-        delete c.muted;
-        delete c.waMuted;
-        delete c.muteUntil;
-      }
+      openwaApplyChatState(c, e, isGroup);
       return named || before !== `${c.name}|${c.phone}|${c.unread}|${Boolean(c.pinned)}|${Boolean(c.waPinned)}|${Boolean(c.archived)}|${Boolean(c.waArchived)}|${Boolean(c.muted)}|${Boolean(c.waMuted)}|${Number(c.muteUntil) || 0}`;
     }
-    c ||= openwaNewCustomer(a, e);
+    const pendingMeta = !c && !isGroup ? openwaTakePendingChatMeta(a.id, e.chat) : null;
+    if (!c) {
+      c = openwaNewCustomer(a, pendingMeta ? { ...e, name: e.name || pendingMeta.name, phone: e.phone || pendingMeta.phone } : e);
+      if (pendingMeta) openwaApplyChatState(c, pendingMeta, false);
+    }
     const list = data.messages[c.id] ??= conversationMessages(c);
     // e.status is the receipt the server holds for a message of the number from before the message itself: a
     // receipt that came first found no message here and was left aside.

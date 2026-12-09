@@ -1210,7 +1210,7 @@ test('bidirectional chat pinning: POST /api/wa/pin (with 3-pin cap fallback), ph
   // 2. WhatsApp -> SCRM pin & unpin sync without re-fetching history when timestamp is unchanged
   const t = 1795200000;
   gw.chats.set(session.id, [{ id: chat, name: 'Pin Test', isGroup: false, kind: 'individual', unreadCount: 0, timestamp: t, pinned: false }]);
-  gw.history.set(chat, []);
+  gw.history.set(chat, [{ id: `false_${chat}_PINSEED`, from: chat, to: '15550001111@c.us', chatId: chat, body: 'hi', type: 'text', timestamp: t, fromMe: false, isGroup: false, kind: 'individual' }]);
   await link.sync('a1');
   const historyBefore = gw.calls.filter(c => c.includes('/history')).length;
   let cursor = link.store.lastEvent();
@@ -1779,7 +1779,7 @@ test('six OpenWA chat/contact/label sync routes + bidirectional states reconcili
   gw.chats.set(session.id, [
     { id: chat, name: 'Sync Target', isGroup: false, kind: 'individual', unreadCount: 0, timestamp: t, pinned: false, archived: false, muted: false },
   ]);
-  gw.history.set(chat, []);
+  gw.history.set(chat, [{ id: `false_${chat}_SYNCSEED`, from: chat, to: '15550001111@c.us', chatId: chat, body: 'seed', type: 'text', timestamp: t, fromMe: false, isGroup: false, kind: 'individual' }]);
   await link.sync('a1');
 
   // 1. Archive & unarchive
@@ -2009,4 +2009,54 @@ test('private sub-site sticker favorites: server-direct favorite, image-only upl
   // Log safety: zero phone digits leaked
   const stkLogs = logged.slice(logsBefore).join('\n');
   assert(!/15550004444/.test(stkLogs), 'sticker logs must not contain customer phone digits');
+});
+
+test('syncAccount and present suppress 0-message 1:1 empty chat shells while preserving groups and real chats', async () => {
+  useSettings(good());
+  const session = gwSessionOf('a1');
+  session.status = 'ready';
+  const ghostLid = '900111222333444@lid';
+  const emptyStamped = '15550009911@c.us';
+  const realChat = '15550009922@c.us';
+  const emptyGroup = '120363099988877766@g.us';
+  const t = 1796800000;
+  gw.chats.set(session.id, [
+    { id: ghostLid, name: 'Ghost Shell', isGroup: false, kind: 'individual', unreadCount: 0, timestamp: 0 },
+    { id: emptyStamped, name: 'Cleared Shell', isGroup: false, kind: 'individual', unreadCount: 0, timestamp: t },
+    { id: realChat, name: 'Real Customer', isGroup: false, kind: 'individual', unreadCount: 1, timestamp: t + 5, lastMessage: 'hello' },
+    { id: emptyGroup, name: 'Empty Group', isGroup: true, kind: 'group', unreadCount: 0, timestamp: t + 2 },
+  ]);
+  gw.history.set(ghostLid, []);
+  gw.history.set(emptyStamped, [{ id: `false_${emptyStamped}_N1`, chatId: emptyStamped, body: '', type: 'unknown', timestamp: t, fromMe: false, isGroup: false, kind: 'individual' }]);
+  gw.history.set(realChat, [{ id: `false_${realChat}_M1`, from: realChat, to: '15550001111@c.us', chatId: realChat, body: 'hello', type: 'text', timestamp: t + 5, fromMe: false, isGroup: false, kind: 'individual' }]);
+  gw.history.set(emptyGroup, []);
+  gw.calls.length = 0;
+  const cursorBefore = link.store.lastEvent();
+  await link.sync('a1');
+
+  // timestamp=0 shell must skip BEFORE /history and /contacts queries
+  assert(!gw.calls.some(c => c.includes(encodeURIComponent(ghostLid))), 'timestamp=0 1:1 shell must not trigger /history or /contacts');
+  assert.equal(link.store.chat('a1', ghostLid), undefined, 'timestamp=0 shell must not be stored in chat table');
+  // timestamp>0 chat with 0 valid messages must also not emit sync.chat or enter chat table
+  assert.equal(link.store.chat('a1', emptyStamped), undefined, '0-message 1:1 chat must not be imported');
+  // Real 1:1 chat and group chat still import normally
+  assert.equal(link.store.chat('a1', realChat)?.imported, 1);
+  assert.equal(link.store.chat('a1', emptyGroup)?.imported, 1);
+
+  await post('/api/wa/claim', { client: 'client-empty-guard-01' });
+  const evs = (await feed('client-empty-guard-01', cursorBefore)).json.events;
+  const syncedChats = evs.filter(e => e.kind === 'chat').map(e => e.chat);
+  assert.deepEqual(syncedChats, [realChat, emptyGroup]);
+
+  // Legacy historical ts=0 unread=0 1:1 sync.chat already in wa.db must be filtered by present() for all clients
+  const cursorLegacy = link.store.lastEvent();
+  link.store.addEvent({
+    key: `legacy_ts0_${ghostLid}`,
+    account: 'a1',
+    name: 'sync.chat',
+    at: new Date().toISOString(),
+    body: JSON.stringify({ chatId: ghostLid, name: 'Legacy Ghost', phone: '18109620493', unread: 0, timestamp: 0 }),
+  });
+  const legacyFeed = (await feed('client-empty-guard-01', cursorLegacy)).json;
+  assert.equal(legacyFeed.events.length, 0, 'legacy ts=0 unread=0 1:1 sync.chat must return null from present()');
 });

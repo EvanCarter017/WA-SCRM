@@ -332,3 +332,80 @@ test('group chats stay isolated from 1:1 customers, preserve speaker metadata, a
   assert.equal(h.data.customers.length, 2);
   assert.equal(translated.length, 0);
 });
+
+test('standalone 1:1 sync.chat never auto-creates a 0-message customer, but pending metadata hydrates when a real message follows', () => {
+  const h = makeHarness([], {}, 'acc1');
+  const lid = '19701472285181@lid';
+
+  // 1. Standalone 1:1 sync.chat (e.g. empty shell) must NOT create any customer in inbox
+  const ghostChanged = h.openwaApply({
+    kind: 'chat',
+    account: 'acc1',
+    chat: lid,
+    name: 'Ghost Contact',
+    phone: '18105550493',
+    unread: 0,
+    at: 1796830675000,
+  });
+  assert.equal(ghostChanged, false);
+  assert.equal(h.data.customers.length, 0);
+
+  // 2. Real chat catch-up: sync.chat followed by sync.message (fromMe=true, no phone/name on message)
+  // creates the customer on the message AND inherits phone, name, unread, pinned, archived from sync.chat.
+  const realLid = '222333444555666@lid';
+  const preChanged = h.openwaApply({
+    kind: 'chat',
+    account: 'acc1',
+    chat: realLid,
+    name: 'Ana Saved',
+    phone: '34600111222',
+    unread: 2,
+    pinned: true,
+    archived: true,
+    at: 1796830700000,
+  });
+  assert.equal(preChanged, false);
+  assert.equal(h.data.customers.length, 0);
+
+  const msgChanged = h.openwaApply({
+    kind: 'message',
+    account: 'acc1',
+    chat: realLid,
+    id: `true_${realLid}_H1`,
+    fromMe: true,
+    history: true,
+    type: 'text',
+    text: 'Hello Ana',
+    name: '',
+    phone: '',
+    at: 1796830701000,
+  });
+  assert.equal(msgChanged, true);
+  assert.equal(h.data.customers.length, 1);
+  const ana = h.data.customers[0];
+  assert.equal(ana.waChat, realLid);
+  assert.equal(ana.phone, '+34600111222');
+  assert.equal(ana.name, 'Ana Saved');
+  assert.equal(ana.waName, 'Ana Saved');
+  assert.equal(ana.pinned, true);
+  assert.equal(ana.archived, true);
+  assert.equal(ana.unread, 2);
+  assert.equal(h.data.messages[ana.id].length, 1);
+
+  // 3. Subsequent sync.chat for an already-existing 1:1 customer still updates flags in-place
+  const flagChanged = h.openwaApply({
+    kind: 'chat',
+    account: 'acc1',
+    chat: realLid,
+    name: 'Ana Saved',
+    phone: '34600111222',
+    unread: 0,
+    pinned: false,
+    archived: false,
+    at: 1796830710000,
+  });
+  assert.equal(flagChanged, true);
+  assert.equal(ana.pinned, undefined);
+  assert.equal(ana.archived, undefined);
+  assert.equal(ana.unread, 0);
+});

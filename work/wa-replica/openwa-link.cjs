@@ -310,9 +310,14 @@ function present({ seq, account, name, at, body }) {
   if (name === 'sync.chat') {
     const chat = String(d.chatId || '');
     const isGroup = Boolean(d.isGroup) || isGroupChatId(chat);
+    const ts = Number(d.timestamp) || 0;
+    const unread = Number(d.unread) || 0;
+    // Empty 1:1 chat shells (timestamp=0, unread=0, e.g. materialized in WhatsApp Web by check-number/contact lookups)
+    // must never be delivered to browsers (including older unrefreshed tabs).
+    if (!isGroup && ts <= 0 && unread === 0) return null;
     return {
       ...event, kind: 'chat', chat, name: String(d.name || ''), phone: isGroup ? '' : digits(d.phone),
-      unread: Number(d.unread) || 0, at: Number(d.timestamp) > 0 ? Number(d.timestamp) * 1000 : Date.parse(at),
+      unread, at: ts > 0 ? ts * 1000 : Date.parse(at),
       ...(isGroup ? { isGroup: true } : {}),
       ...(typeof d.pinned === 'boolean' ? { pinned: d.pinned } : {}),
       ...(typeof d.archived === 'boolean' ? { archived: d.archived } : {}),
@@ -2063,6 +2068,9 @@ function create({ dir, siteId, site, now = () => Date.now(), sync = { every: SYN
         const archived = chat.archived ? 1 : 0;
         const muted = chat.muted ? 1 : 0;
         const unread = Math.max(0, Math.trunc(Number(chat.unreadCount) || 0));
+        // Skip brand-new 1:1 empty chat shells before querying history/contacts (WhatsApp Web's Store.Chat
+        // materializes timestamp=0, unread=0 shells after read-only check-number/profile lookups).
+        if (!isGroup && !known?.imported && stamp <= 0 && unread === 0 && !chat.lastMessage) continue;
         const muteExp = muted && Number(chat.muteExpiration) > 0 ? Math.trunc(Number(chat.muteExpiration)) : 0;
         const pinChanged = Boolean(known?.imported) && ((known.pinned === 1) !== Boolean(pinned));
         const archChanged = Boolean(known?.imported) && (known.archived === null ? Boolean(archived) : (known.archived === 1) !== Boolean(archived));
@@ -2095,6 +2103,9 @@ function create({ dir, siteId, site, now = () => Date.now(), sync = { every: SYN
         // A number that is no longer connected ends the run; any other refusal only skips this chat.
         if (history.status === 409 || history.status === 503) break;
         if (history.status !== 200 || !Array.isArray(history.body)) continue;
+        const validHistory = history.body.filter(m => m && typeof m.id === 'string' && m.id && !SYNC_SKIP.includes(m.type));
+        // Never auto-create a brand-new 1:1 inbox customer from a WhatsApp chat with zero real messages.
+        if (!isGroup && !known?.imported && validHistory.length === 0) continue;
         // WhatsApp names most chats by a privacy id; the contact tells the phone number where it is known. Groups have no phone.
         const contact = !isGroup && id.endsWith('@lid') ? await ask(config, 'GET', `/api/sessions/${row.session}/contacts/${encodeURIComponent(id)}`) : null;
         const phone = isGroup ? '' : (contact ? digits(contact.status === 200 ? contact.body?.number : '') : id.split('@')[0]);
@@ -2106,8 +2117,7 @@ function create({ dir, siteId, site, now = () => Date.now(), sync = { every: SYN
         // First time importing a group chat: ignore seen_message so messages whose earlier webhooks were dropped
         // before group support existed are cleanly backfilled (event.key hist_<account>_<id> stays idempotent).
         const firstGroupImport = isGroup && !known?.imported;
-        for (const m of history.body) {
-          if (!m || typeof m.id !== 'string' || !m.id || SYNC_SKIP.includes(m.type)) continue;
+        for (const m of validHistory) {
           if (!firstGroupImport && store.hasMessage(account, m.id)) continue;
           if (m.media && typeof m.media === 'object') delete m.media.data;
           if (store.addEvent({ key: `hist_${account}_${m.id}`, account, name: 'sync.message', at, body: JSON.stringify({ ...m, body: String(m.body || '').slice(0, MAX_TEXT) }) })) {
