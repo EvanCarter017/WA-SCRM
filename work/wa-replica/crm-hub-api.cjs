@@ -13,6 +13,7 @@ const { createCrmWsHub } = require('./crm-hub-ws.cjs');
 const { verifyHmacRequest } = require('./crm-hub-shared.cjs');
 const crmEmail = require('./crm-email.cjs');
 const aiRelay = require('./ai-relay.cjs');
+const { createMailSyncApi } = require('./crm-mail-sync-api.cjs');
 
 const MAX_BODY_BYTES = 4 * 1024 * 1024;
 const MAX_EMAIL_BODY_BYTES = 18 * 1024 * 1024;
@@ -72,6 +73,8 @@ function createCrmHubApi({ dir, site, options = {} }) {
   const storefrontSecret = options.storefrontSecret ?? process.env.WA_SCRM_STOREFRONT_SECRET ?? process.env.OMS_WEBHOOK_SECRET ?? 'dev-storefront-secret';
   const omsSecret = options.hqSecret ?? options.omsSecret ?? process.env.WA_SCRM_HQ_SECRET ?? process.env.WA_SCRM_OMS_SECRET ?? process.env.OMS_SCRM_SHARED_SECRET ?? 'dev-scrm-secret';
   const omsBaseUrl = String(options.hqSyncUrl ?? options.omsBaseUrl ?? process.env.WA_SCRM_HQ_SYNC_URL ?? process.env.WA_SCRM_OMS_URL ?? '').replace(/\/+$/, '');
+
+  const mailSync = createMailSyncApi({ db, secret: options.mailSyncSecret ?? process.env.WA_SCRM_MAIL_SYNC_SECRET });
 
   let wsHub = null;
   const service = createCrmHubService(db, {
@@ -163,6 +166,7 @@ function createCrmHubApi({ dir, site, options = {} }) {
       pathname === '/api/oms-sync/events' ||
       pathname === '/api/email/inbound' ||
       pathname === '/api/email/unsubscribe' ||
+      mailSync.handles(pathname) ||
       pathname.startsWith('/api/crm/') ||
       pathname === '/api/crm'
     );
@@ -173,6 +177,8 @@ function createCrmHubApi({ dir, site, options = {} }) {
     const urlObj = new URL(req.url, 'http://localhost');
 
     try {
+      if (mailSync.handles(pathname)) return await mailSync.handle(req, res, pathname);
+
       // 1. S2S Cloudflare Email Worker Inbound Webhook: POST /api/email/inbound
       if (method === 'POST' && pathname === '/api/email/inbound') {
         const rawBody = await readRawBody(req, MAX_EMAIL_BODY_BYTES);
