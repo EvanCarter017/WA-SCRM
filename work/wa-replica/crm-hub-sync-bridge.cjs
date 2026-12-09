@@ -556,10 +556,11 @@ function loadCrmGradeOverlay(dir) {
   }
 }
 
-function applyCrmGradeOverlay(list, overlay, siteId = '') {
+function applyCrmGradeOverlay(list, overlay, siteId = '', opts = {}) {
   if (!overlay || !Array.isArray(list) || !list.length) return list;
   const selfSite = normalizeMediaBuyer(siteId || '').toLowerCase();
   const selfCanon = selfSite === 'mangguo' ? 'mango' : selfSite;
+  const isolateCrossAgent = Boolean(opts?.isolateCrossAgent);
   for (const c of list) {
     if (!c || typeof c !== 'object') continue;
     if (overlay.isExcluded?.(c)) {
@@ -572,9 +573,11 @@ function applyCrmGradeOverlay(list, overlay, siteId = '') {
     c.tier = g.tier;
     c.customerStatus = g.customerStatus;
     c._crmId = g.customerId;
-    c._crmCoAgents = Array.isArray(g.coAgents)
-      ? g.coAgents.filter((a) => !selfCanon || a.siteId !== selfCanon)
-      : [];
+    c._crmCoAgents = isolateCrossAgent
+      ? []
+      : (Array.isArray(g.coAgents)
+          ? g.coAgents.filter((a) => !selfCanon || a.siteId !== selfCanon)
+          : []);
   }
   return list;
 }

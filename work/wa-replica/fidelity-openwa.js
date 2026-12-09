@@ -830,7 +830,7 @@
       : `<span class="separator"></span><span>${esc(c.source || '未知来源')}${c.campaign ? ' · ' + esc(c.campaign) : ''}</span>`;
     // Inline co-following colleagues pill right next to chat subtitle (hidden for excluded staff/Meta accounts and clean screenshot mode)
     let coAgentPill = '';
-    if (!isGroup && !cleanMode && !c._crmExcluded) {
+    if (!isGroup && !cleanMode && !c._crmExcluded && !window.WA_CRM_V2?.isCrossIsolated?.()) {
       const selfSite = String(window.WA_SITE?.user?.site || window.WA_SITE?.user?.username || '').trim().toLowerCase();
       const fromDoc = Array.isArray(c._crmCoAgents) ? c._crmCoAgents : null;
       const fromHub = !fromDoc || fromDoc.length === 0
@@ -1342,7 +1342,7 @@
       waRenderInfoCrmTab(box, tab, waInfoCrmCache.get(key), c);
     }
     const seq = ++waInfoHydrateSeq;
-    window.WA_CRM_V2?.lookupByIdentity?.({ phone: c.phone || '', email: c.email || '', legacyId: c.id }).then(cust => {
+    window.WA_CRM_V2?.lookupByIdentity?.({ customerId: c._crmId || '', waChat: c.waChat || '', phone: c.phone || '', email: c.email || '', legacyId: c.id }).then(cust => {
       if (seq !== waInfoHydrateSeq) return;
       waInfoCrmCache.set(key, cust || null);
       const cur = document.getElementById('wa-info-crm-slot');
@@ -4920,9 +4920,10 @@
   // ---- the feed ----
   function openwaNewCustomer(a, e) {
     const isGroup = Boolean(e.isGroup) || /@g\.us$/.test(String(e.chat || ''));
-    const name = isGroup ? (e.name || 'WhatsApp 群聊') : (e.name || (e.phone ? '+' + e.phone : 'WhatsApp 客户'));
+    const fmtPhone = e.phone ? (String(e.phone).startsWith('+') || String(e.phone).includes('*') ? String(e.phone) : '+' + e.phone) : '';
+    const name = isGroup ? (e.name || 'WhatsApp 群聊') : (e.name || fmtPhone || 'WhatsApp 客户');
     const nowIso = new Date().toISOString();
-    const c = { id: nextId('c'), name, initials: initial(name), color: isGroup ? 'jade' : 'blue', phone: isGroup ? '' : (e.phone ? '+' + e.phone : ''), waChat: e.chat,
+    const c = { id: nextId('c'), name, initials: initial(name), color: isGroup ? 'jade' : 'blue', phone: isGroup ? '' : fmtPhone, waChat: e.chat,
       ...(isGroup ? { isGroup: true, ...(e.name ? { waName: e.name } : {}) } : {}),
       country: a.country || '', city: '', timezone: '', language: '', owner: ui.persona, account: a.id, tags: [], engagement: 'open',
       source: isGroup ? 'WhatsApp 群聊' : '未知来源', campaign: '', ad: '', unread: 0, star: false, last: '', preview: '', translation: '', followup: null, notes: '',
@@ -5408,7 +5409,7 @@
       c.isGroup = true;
       if (c.phone) c.phone = '';
     } else if (c && !c.phone && e.phone) {
-      c.phone = '+' + e.phone;
+      c.phone = (String(e.phone).startsWith('+') || String(e.phone).includes('*')) ? String(e.phone) : ('+' + e.phone);
     }
     if (e.kind === 'chat') {
       // A chat that is on the number, found while catching up: never auto-create a 0-message 1:1 customer from

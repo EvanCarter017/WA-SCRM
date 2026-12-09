@@ -6,6 +6,7 @@ const crypto = require('node:crypto');
 const { withTransaction } = require('./crm-hub-db.cjs');
 const { normalizeDomain, normalizeEmail, safeJsonParse, parseIsoMs } = require('./crm-hub-shared.cjs');
 const crmEmail = require('./crm-email.cjs');
+const piiGuard = require('./pii-guard.cjs');
 
 function createCrmEmailService({ db, dataDir = '', helpers = {}, defaultFetchImpl = fetch }) {
   const {
@@ -15,6 +16,7 @@ function createCrmEmailService({ db, dataDir = '', helpers = {}, defaultFetchImp
     resolveOrUpsertCustomer,
     resolveStore,
     getCustomerCompactSummary,
+    getViewerMode = () => ({ isMasked: false, isCrossIsolated: false, bodyMasking: false }),
     addTimeline,
     listStores,
     isSupRole,
@@ -24,6 +26,41 @@ function createCrmEmailService({ db, dataDir = '', helpers = {}, defaultFetchImp
     onBroadcast = () => {},
     onNotify = () => {},
   } = helpers;
+
+  function maskMessageForViewer(msg, vm) {
+    if (!msg || !vm?.isMasked) return msg;
+    const isIn = msg.direction === 'inbound';
+    return {
+      ...msg,
+      fromEmail: isIn ? piiGuard.maskEmail(msg.fromEmail) : msg.fromEmail,
+      fromName: isIn ? piiGuard.maskDisplayName(msg.fromName, { fallbackEmail: msg.fromEmail }) : msg.fromName,
+      toEmail: isIn ? msg.toEmail : piiGuard.maskEmail(msg.toEmail),
+      replyTo: isIn && msg.replyTo ? piiGuard.maskEmail(msg.replyTo) : msg.replyTo,
+      subject: vm.bodyMasking ? piiGuard.maskBodyText(msg.subject) : msg.subject,
+      textBody: vm.bodyMasking ? piiGuard.maskBodyText(msg.textBody) : msg.textBody,
+      htmlBody: vm.bodyMasking ? piiGuard.maskHtmlBody(msg.htmlBody) : msg.htmlBody,
+      snippet: vm.bodyMasking ? piiGuard.maskBodyText(msg.snippet) : msg.snippet,
+      translatedText: vm.bodyMasking ? piiGuard.maskBodyText(msg.translatedText) : msg.translatedText,
+      errorText: vm.bodyMasking ? piiGuard.maskBodyText(msg.errorText) : msg.errorText,
+    };
+  }
+
+  function maskThreadForViewer(th, vm) {
+    if (!th || !vm?.isMasked) return th;
+    const isIn = th.lastDirection === 'inbound';
+    return {
+      ...th,
+      customerName: piiGuard.maskDisplayName(th.customerName, { fallbackPhone: th.customerPhone, fallbackEmail: th.customerEmail }),
+      customerEmail: piiGuard.maskEmail(th.customerEmail),
+      customerPhone: th.customerPhone ? piiGuard.maskPhone(th.customerPhone) : null,
+      subject: vm.bodyMasking ? piiGuard.maskBodyText(th.subject) : th.subject,
+      lastSnippet: vm.bodyMasking ? piiGuard.maskBodyText(th.lastSnippet) : th.lastSnippet,
+      lastFromEmail: isIn ? piiGuard.maskEmail(th.lastFromEmail) : th.lastFromEmail,
+      lastToEmail: isIn ? th.lastToEmail : piiGuard.maskEmail(th.lastToEmail),
+      suppression: th.suppression ? { ...th.suppression, email: piiGuard.maskEmail(th.suppression.email) } : null,
+      piiMasked: true,
+    };
+  }
 
   function fetchStoresMeta() {
     try {
@@ -141,21 +178,36 @@ function createCrmEmailService({ db, dataDir = '', helpers = {}, defaultFetchImp
     };
   }
 
-  function getCustomerEmailSummary(memberIds = [], emails = []) {
+  function getCustomerEmailSummary(memberIds = [], emails = [], allowedStoreIds = null) {
     const ids = Array.isArray(memberIds) ? memberIds.filter(Boolean) : [];
+    const allowedStores = Array.isArray(allowedStoreIds) ? allowedStoreIds.filter(Boolean) : null;
     let agg = null;
-    if (ids.length) {
+    if (ids.length && (!allowedStores || allowedStores.length > 0)) {
       const ph = ids.map(() => '?').join(', ');
-      agg = db.prepare(`
-        SELECT
-          COUNT(*) AS thread_count,
-          COALESCE(SUM(message_count), 0) AS message_count,
-          COALESCE(SUM(unread_count), 0) AS unread_count,
-          COALESCE(SUM(CASE WHEN awaiting_reply = 1 THEN 1 ELSE 0 END), 0) AS awaiting_count,
-          MAX(last_message_at) AS last_email_at
-        FROM crm_email_threads
-        WHERE customer_id IN (${ph})
-      `).get(...ids);
+      if (allowedStores) {
+        const sph = allowedStores.map(() => '?').join(', ');
+        agg = db.prepare(`
+          SELECT
+            COUNT(*) AS thread_count,
+            COALESCE(SUM(message_count), 0) AS message_count,
+            COALESCE(SUM(unread_count), 0) AS unread_count,
+            COALESCE(SUM(CASE WHEN awaiting_reply = 1 THEN 1 ELSE 0 END), 0) AS awaiting_count,
+            MAX(last_message_at) AS last_email_at
+          FROM crm_email_threads
+          WHERE customer_id IN (${ph}) AND store_id IN (${sph})
+        `).get(...ids, ...allowedStores);
+      } else {
+        agg = db.prepare(`
+          SELECT
+            COUNT(*) AS thread_count,
+            COALESCE(SUM(message_count), 0) AS message_count,
+            COALESCE(SUM(unread_count), 0) AS unread_count,
+            COALESCE(SUM(CASE WHEN awaiting_reply = 1 THEN 1 ELSE 0 END), 0) AS awaiting_count,
+            MAX(last_message_at) AS last_email_at
+          FROM crm_email_threads
+          WHERE customer_id IN (${ph})
+        `).get(...ids);
+      }
     }
     const supps = listSuppressionsForEmails(emails);
     const primarySup = supps[0] || null;
@@ -174,9 +226,10 @@ function createCrmEmailService({ db, dataDir = '', helpers = {}, defaultFetchImp
     const stores = fetchStoresMeta();
     const pub = crmEmail.listPublicChannels(dataDir, stores);
     const bound = getUserBoundStoreIds(user);
+    const vm = getViewerMode(user);
     const allowedSet = bound === null
       ? null
-      : new Set([...bound, ...(customerStoreIds || []).filter(Boolean)]);
+      : new Set(vm.isCrossIsolated ? bound : [...bound, ...(customerStoreIds || []).filter(Boolean)]);
     const channels = pub.channels
       .filter((ch) => allowedSet === null || allowedSet.has(ch.storeId))
       .map((ch) => ({
@@ -675,6 +728,10 @@ function createCrmEmailService({ db, dataDir = '', helpers = {}, defaultFetchImp
     const cleanQ = String(q || '').trim().toLowerCase();
     const cap = Math.max(1, Math.min(200, Number(limit) || 60));
     const skip = Math.max(0, Number(offset) || 0);
+    const vm = getViewerMode(user);
+    const boundStores = getUserBoundStoreIds(user);
+    const boundSet = vm.isCrossIsolated && Array.isArray(boundStores) ? new Set(boundStores) : null;
+    const searchCls = vm.isMasked && cleanQ ? piiGuard.classifyAgentSearchQuery(cleanQ) : { blocked: false, tail4: '' };
 
     const rows = db.prepare(`
       SELECT t.*, c.name AS c_name, c.primary_phone AS c_phone, c.primary_email AS c_email, c.tier AS c_tier
@@ -697,14 +754,16 @@ function createCrmEmailService({ db, dataDir = '', helpers = {}, defaultFetchImp
 
     for (const r of rows) {
       if (!canUserAccessCustomer(user, r.customer_id)) continue;
+      if (boundSet && !boundSet.has(r.store_id)) continue;
       if (cleanStore && cleanStore !== 'all' && r.store_id !== cleanStore) continue;
       const sup = findSupp(r.customer_email || r.c_email, r.store_id);
-      const item = formatThreadRow(r, {
+      const rawItem = formatThreadRow(r, {
         name: r.c_name,
         primary_phone: r.c_phone,
         primary_email: r.c_email,
         tier: r.c_tier,
       }, sup);
+      const item = maskThreadForViewer(rawItem, vm);
 
       counts.all += 1;
       if (item.awaitingReply) counts.awaiting += 1;
@@ -721,7 +780,11 @@ function createCrmEmailService({ db, dataDir = '', helpers = {}, defaultFetchImp
       if (cleanFilter === 'suppressed' && !item.suppressed) continue;
 
       if (cleanQ) {
-        const hay = `${item.customerName} ${item.customerEmail} ${item.subject} ${item.lastSnippet} ${item.storeDomain} ${item.lastFromEmail} ${item.lastToEmail}`.toLowerCase();
+        if (searchCls.blocked) continue;
+        const phoneTail = vm.isMasked ? piiGuard.extractDigits(r.c_phone).slice(-4) : '';
+        const hay = vm.isMasked
+          ? `${item.customerName} ${item.subject} ${item.lastSnippet} ${item.storeDomain} ${phoneTail}`.toLowerCase()
+          : `${item.customerName} ${item.customerEmail} ${item.subject} ${item.lastSnippet} ${item.storeDomain} ${item.lastFromEmail} ${item.lastToEmail}`.toLowerCase();
         if (!hay.includes(cleanQ)) continue;
       }
       matched.push(item);
@@ -740,6 +803,9 @@ function createCrmEmailService({ db, dataDir = '', helpers = {}, defaultFetchImp
   function listCustomerEmails(user, customerId) {
     if (!user || user.role === 'tech') throw Object.assign(new Error('Forbidden'), { status: 403 });
     if (!canUserAccessCustomer(user, customerId)) throw Object.assign(new Error('Forbidden'), { status: 403 });
+    const vm = getViewerMode(user);
+    const boundStores = getUserBoundStoreIds(user);
+    const boundSet = vm.isCrossIsolated && Array.isArray(boundStores) ? new Set(boundStores) : null;
     const { rootId, memberIds } = resolveCluster(customerId);
     const root = db.prepare(`SELECT * FROM crm_customers WHERE id = ?`).get(rootId);
     if (!root) throw Object.assign(new Error('Customer not found'), { status: 404 });
@@ -761,29 +827,34 @@ function createCrmEmailService({ db, dataDir = '', helpers = {}, defaultFetchImp
       WHERE customer_id IN (${ph})
       ORDER BY last_seen_at DESC
     `).all(...memberIds);
-    const custStoreIds = Array.from(new Set(tpRows.map((x) => x.store_id).filter(Boolean)));
+    const custStoreIds = Array.from(new Set(tpRows.map((x) => x.store_id).filter((sid) => sid && (!boundSet || boundSet.has(sid)))));
 
-    const tRows = db.prepare(`
+    const tRowsAll = db.prepare(`
       SELECT * FROM crm_email_threads
       WHERE customer_id IN (${ph})
       ORDER BY last_message_at DESC, updated_at DESC
     `).all(...memberIds);
+    const tRows = boundSet ? tRowsAll.filter((t) => boundSet.has(t.store_id)) : tRowsAll;
     const msgsByThread = loadMessagesForThreads(tRows.map((t) => t.id));
     const threads = tRows.map((t) => {
       const sup = suppressions.find((s) => s.email === normalizeEmail(t.customer_email) && (s.storeId === t.store_id || s.storeId === '')) || null;
       return {
-        ...formatThreadRow(t, root, sup),
-        messages: msgsByThread.get(t.id) || [],
+        ...maskThreadForViewer(formatThreadRow(t, root, sup), vm),
+        messages: (msgsByThread.get(t.id) || []).map((m) => maskMessageForViewer(m, vm)),
       };
     });
 
     const chanInfo = buildAvailableChannelsForUser(user, custStoreIds);
+    const outEmails = vm.isMasked ? emails.map(piiGuard.maskEmail) : emails;
+    const outSupps = vm.isMasked ? suppressions.map((s) => ({ ...s, email: piiGuard.maskEmail(s.email) })) : suppressions;
     return {
       customerId: rootId,
-      customerName: root.name || '',
-      primaryEmail: emails[0] || '',
-      emails,
-      suppressions,
+      customerName: vm.isMasked ? piiGuard.maskDisplayName(root.name, { firstName: root.first_name, lastName: root.last_name, fallbackPhone: root.primary_phone, fallbackEmail: emails[0] }) : (root.name || ''),
+      primaryEmail: outEmails[0] || '',
+      hasEmail: emails.length > 0,
+      piiMasked: Boolean(vm.isMasked),
+      emails: outEmails,
+      suppressions: outSupps,
       threads,
       availableChannels: chanInfo.channels,
       defaultStoreId: chanInfo.defaultStoreId,
@@ -796,6 +867,11 @@ function createCrmEmailService({ db, dataDir = '', helpers = {}, defaultFetchImp
     const row = db.prepare(`SELECT * FROM crm_email_threads WHERE id = ?`).get(String(threadId || ''));
     if (!row) throw Object.assign(new Error('邮件会话不存在'), { status: 404, code: 'NOT_FOUND' });
     if (!canUserAccessCustomer(user, row.customer_id)) throw Object.assign(new Error('Forbidden'), { status: 403 });
+    const vm = getViewerMode(user);
+    const boundStores = getUserBoundStoreIds(user);
+    if (vm.isCrossIsolated && Array.isArray(boundStores) && !boundStores.includes(row.store_id)) {
+      throw Object.assign(new Error('Forbidden'), { status: 403 });
+    }
 
     const { rootId, memberIds } = resolveCluster(row.customer_id);
     if (markRead && Number(row.unread_count) > 0) {
@@ -806,16 +882,17 @@ function createCrmEmailService({ db, dataDir = '', helpers = {}, defaultFetchImp
     const root = db.prepare(`SELECT * FROM crm_customers WHERE id = ?`).get(rootId);
     const ph = memberIds.map(() => '?').join(', ');
     const tpRows = db.prepare(`SELECT store_id FROM crm_store_touchpoints WHERE customer_id IN (${ph}) ORDER BY last_seen_at DESC`).all(...memberIds);
-    const custStoreIds = Array.from(new Set([row.store_id, ...tpRows.map((x) => x.store_id)].filter(Boolean)));
+    const custStoreIds = Array.from(new Set([row.store_id, ...tpRows.map((x) => x.store_id)].filter((sid) => sid && (!vm.isCrossIsolated || !Array.isArray(boundStores) || boundStores.includes(sid)))));
     const sup = isEmailSuppressed(row.customer_email || root?.primary_email, row.store_id);
     const msgsByThread = loadMessagesForThreads([row.id]);
     const chanInfo = buildAvailableChannelsForUser(user, custStoreIds);
     const customerSummary = typeof getCustomerCompactSummary === 'function' ? getCustomerCompactSummary(rootId, user) : null;
+    const rawSupps = listSuppressionsForEmails([row.customer_email, root?.primary_email]);
     return {
-      thread: formatThreadRow(row, root, sup),
-      messages: msgsByThread.get(row.id) || [],
+      thread: maskThreadForViewer(formatThreadRow(row, root, sup), vm),
+      messages: (msgsByThread.get(row.id) || []).map((m) => maskMessageForViewer(m, vm)),
       customerSummary,
-      suppressions: listSuppressionsForEmails([row.customer_email, root?.primary_email]),
+      suppressions: vm.isMasked ? rawSupps.map((s) => ({ ...s, email: piiGuard.maskEmail(s.email) })) : rawSupps,
       availableChannels: chanInfo.channels,
       defaultStoreId: row.store_id || chanInfo.defaultStoreId,
       globalPolicy: chanInfo.globalPolicy,
@@ -969,11 +1046,13 @@ function createCrmEmailService({ db, dataDir = '', helpers = {}, defaultFetchImp
       }
     }
 
-    const toEmail = normalizeEmail(input.toEmail || thread?.customer_email || root.primary_email);
+    const vm = getViewerMode(user);
+    const effectiveInputEmail = piiGuard.isMaskedPlaceholder(input.toEmail) ? '' : input.toEmail;
+    const toEmail = normalizeEmail(effectiveInputEmail || thread?.customer_email || root.primary_email);
     if (!toEmail) {
       throw Object.assign(new Error('该客户暂无有效邮箱地址，请先补充邮箱'), { status: 400, code: 'MISSING_EMAIL' });
     }
-    if (thread && input.toEmail) {
+    if (thread && effectiveInputEmail) {
       const threadEmail = normalizeEmail(thread.customer_email);
       if (toEmail !== threadEmail) {
         const knownSet = new Set([threadEmail, normalizeEmail(root.primary_email)].filter(Boolean));
@@ -1005,8 +1084,9 @@ function createCrmEmailService({ db, dataDir = '', helpers = {}, defaultFetchImp
     // Hard lock on unsubscribed / hard-bounced email addresses
     const sup = isEmailSuppressed(toEmail, reqStoreId);
     if (sup) {
+      const displayTarget = vm.isMasked ? piiGuard.maskEmail(toEmail) : toEmail;
       throw Object.assign(
-        new Error(`收件人 ${toEmail} 已处于退订/拦截状态（原因：${sup.reason || 'unsubscribed'}），系统已禁止发信。如需恢复请先手动解除。`),
+        new Error(`收件人 ${displayTarget} 已处于退订/拦截状态（原因：${sup.reason || 'unsubscribed'}），系统已禁止发信。如需恢复请先手动解除。`),
         { status: 409, code: 'EMAIL_UNSUBSCRIBED' }
       );
     }
@@ -1256,7 +1336,12 @@ function createCrmEmailService({ db, dataDir = '', helpers = {}, defaultFetchImp
       messageId: saved.message.id,
       storeId: reqStoreId,
     });
-    return { ok: true, sender, thread: saved.thread, message: saved.message };
+    return {
+      ok: true,
+      sender,
+      thread: maskThreadForViewer(saved.thread, vm),
+      message: maskMessageForViewer(saved.message, vm),
+    };
   }
 
   async function translateEmailMessage(user, messageId, { targetLang = '中文', force = false, translateFn } = {}) {
@@ -1264,10 +1349,17 @@ function createCrmEmailService({ db, dataDir = '', helpers = {}, defaultFetchImp
     const row = db.prepare(`SELECT * FROM crm_email_messages WHERE id = ?`).get(String(messageId || ''));
     if (!row) throw Object.assign(new Error('邮件不存在'), { status: 404, code: 'NOT_FOUND' });
     if (!canUserAccessCustomer(user, row.customer_id)) throw Object.assign(new Error('Forbidden'), { status: 403 });
+    const vm = getViewerMode(user);
 
     const toLang = crmEmail.stripHeaderCtl(targetLang || '中文', 32) || '中文';
     if (!force && row.translated_text && row.translated_lang === toLang) {
-      return { ok: true, messageId: row.id, translatedLang: toLang, translatedText: row.translated_text, cached: true };
+      return {
+        ok: true,
+        messageId: row.id,
+        translatedLang: toLang,
+        translatedText: vm.bodyMasking ? piiGuard.maskBodyText(row.translated_text) : row.translated_text,
+        cached: true,
+      };
     }
     const sourceText = String(row.text_body || crmEmail.htmlToPlainText(row.html_body) || row.subject || '').trim().slice(0, 3800);
     if (!sourceText) {
@@ -1280,7 +1372,13 @@ function createCrmEmailService({ db, dataDir = '', helpers = {}, defaultFetchImp
     if (translated) {
       db.prepare(`UPDATE crm_email_messages SET translated_text = ?, translated_lang = ? WHERE id = ?`).run(translated, toLang, row.id);
     }
-    return { ok: true, messageId: row.id, translatedLang: toLang, translatedText: translated, cached: false };
+    return {
+      ok: true,
+      messageId: row.id,
+      translatedLang: toLang,
+      translatedText: vm.bodyMasking ? piiGuard.maskBodyText(translated) : translated,
+      cached: false,
+    };
   }
 
   function getEmailAttachment(user, attachmentId) {
@@ -1303,9 +1401,26 @@ function createCrmEmailService({ db, dataDir = '', helpers = {}, defaultFetchImp
     };
   }
 
-  function setEmailSuppression(user, { email, storeId = '', suppressed = true, reason = '' } = {}) {
+  function setEmailSuppression(user, { email, customerId = '', threadId = '', storeId = '', suppressed = true, reason = '' } = {}) {
     if (!user || user.role === 'tech') throw Object.assign(new Error('Forbidden'), { status: 403 });
-    const normEmail = normalizeEmail(email);
+    const vm = getViewerMode(user);
+    let rawEmail = String(email || '').trim();
+    if (!rawEmail || piiGuard.isMaskedPlaceholder(rawEmail)) {
+      if (threadId) {
+        const th = db.prepare(`SELECT customer_email FROM crm_email_threads WHERE id = ?`).get(String(threadId).trim());
+        if (th?.customer_email) rawEmail = th.customer_email;
+      }
+      if ((!rawEmail || piiGuard.isMaskedPlaceholder(rawEmail)) && customerId) {
+        const { rootId, memberIds } = resolveCluster(customerId);
+        const root = db.prepare(`SELECT primary_email FROM crm_customers WHERE id = ?`).get(rootId);
+        if (root?.primary_email) rawEmail = root.primary_email;
+        else if (memberIds.length) {
+          const idRow = db.prepare(`SELECT normalized_value FROM crm_customer_identities WHERE kind = 'email' AND customer_id IN (${inPlaceholders(memberIds.length)}) LIMIT 1`).get(...memberIds);
+          if (idRow?.normalized_value) rawEmail = idRow.normalized_value;
+        }
+      }
+    }
+    const normEmail = normalizeEmail(rawEmail);
     if (!normEmail) throw Object.assign(new Error('请输入有效邮箱地址'), { status: 400, code: 'INVALID_EMAIL' });
     const cleanStore = String(storeId || '').trim().toLowerCase();
     const cleanReason = crmEmail.stripHeaderCtl(reason || (suppressed ? 'manual_opt_out' : 'manual_re_enable'), 120);
@@ -1354,12 +1469,13 @@ function createCrmEmailService({ db, dataDir = '', helpers = {}, defaultFetchImp
     for (const cid of uniqRoots) {
       onBroadcast(cid, { type: 'email:suppression', customerId: cid, email: normEmail, suppressed: Boolean(suppressed) });
     }
+    const suppRow = suppressed ? isEmailSuppressed(normEmail, cleanStore) : null;
     return {
       ok: true,
-      email: normEmail,
+      email: vm.isMasked ? piiGuard.maskEmail(normEmail) : normEmail,
       storeId: cleanStore,
       suppressed: Boolean(suppressed),
-      suppression: suppressed ? isEmailSuppressed(normEmail, cleanStore) : null,
+      suppression: suppRow && vm.isMasked ? { ...suppRow, email: piiGuard.maskEmail(suppRow.email) } : suppRow,
     };
   }
 

@@ -329,9 +329,14 @@ test('3. SCRM-001/AC-03: Dual-key atomic merge (PR phone + email) & historical s
 
     const cRes = await fetch(`${app.baseUrl}/api/crm/customers/${r1.customerId}`, { headers: { Cookie: mangoCookie } });
     const cData = await cRes.json();
-    assert.equal(cData.customer.primaryPhone, '+17876744579');
-    assert.equal(cData.customer.primaryEmail, 'elena.pr@example.com');
+    // Agent receives masked PII by default while Supervisor/Admin sees full plaintext
+    assert.equal(cData.customer.primaryPhone, '+1 ***-***-4579');
+    assert.equal(cData.customer.primaryEmail, 'e***r@e***.com');
     assert.equal(cData.customer.orders.length, 2);
+    const bossCookie3 = await app.login('admin');
+    const bossData = await (await fetch(`${app.baseUrl}/api/crm/customers/${r1.customerId}`, { headers: { Cookie: bossCookie3 } })).json();
+    assert.equal(bossData.customer.primaryPhone, '+17876744579');
+    assert.equal(bossData.customer.primaryEmail, 'elena.pr@example.com');
 
     // Part B: Historical split (separate phone-only + separate email-only) auto-stitched on dual-key event
     const pOnly = await postOms('ev_split_p', {
@@ -368,9 +373,16 @@ test('3. SCRM-001/AC-03: Dual-key atomic merge (PR phone + email) & historical s
       updatedAt: new Date().toISOString(),
     });
 
-    const listRes = await fetch(`${app.baseUrl}/api/crm/customers?q=stitch.me@example.com`, { headers: { Cookie: mangoCookie } });
+    // Agent cannot probe by full email (2A anti-enumeration), but CAN search by order number or last 4 digits;
+    // Admin/Supervisor can still search by full email.
+    const blockedRes = await (await fetch(`${app.baseUrl}/api/crm/customers?q=stitch.me@example.com`, { headers: { Cookie: mangoCookie } })).json();
+    assert.equal(blockedRes.blockedPiiSearch, true);
+    assert.equal(blockedRes.items.length, 0);
+    const listRes = await fetch(`${app.baseUrl}/api/crm/customers?q=%23DH-6003`, { headers: { Cookie: mangoCookie } });
     const listData = await listRes.json();
     assert.equal(listData.items.length, 1, 'Auto-stitched customer must appear once in list');
+    const adminListData = await (await fetch(`${app.baseUrl}/api/crm/customers?q=stitch.me@example.com`, { headers: { Cookie: bossCookie3 } })).json();
+    assert.equal(adminListData.items.length, 1, 'Supervisor can still search full email');
     const detail = await (await fetch(`${app.baseUrl}/api/crm/customers/${listData.items[0].id}`, { headers: { Cookie: mangoCookie } })).json();
     assert.equal(detail.customer.orders.length, 3, 'All 3 orders across both halves visible after auto-stitch');
     assert.equal(detail.customer.linkedIdentities.length, 1);
@@ -457,7 +469,10 @@ test('4. SCRM-002/AC-04: Manual soft-link merge, 409 phone conflict guard, 403 c
 
     const merged = await (await fetch(`${app.baseUrl}/api/crm/customers/${strangerId}`, { headers: { Cookie: mangoCookie } })).json();
     assert.equal(merged.customer.orders.length, 2, 'Both pre-link and mid-link orders visible on merged view');
-    assert.equal(merged.customer.primaryEmail, 'buyer10982@example.com');
+    assert.equal(merged.customer.primaryEmail, 'b***2@e***.com');
+    const bossCookie4 = await app.login('admin');
+    const bossMerged = await (await fetch(`${app.baseUrl}/api/crm/customers/${strangerId}`, { headers: { Cookie: bossCookie4 } })).json();
+    assert.equal(bossMerged.customer.primaryEmail, 'buyer10982@example.com');
 
     // Unlink -> 100% lossless separation, ZERO residue on stranger WA customer!
     const unlinkRes = await fetch(`${app.baseUrl}/api/crm/identities/unlink`, {
@@ -488,7 +503,7 @@ test('4. SCRM-002/AC-04: Manual soft-link merge, 409 phone conflict guard, 403 c
     assert.equal(conflictRes.status, 409);
     const conflictBody = await conflictRes.json();
     assert.equal(conflictBody.requiresConfirm, true);
-    assert.equal(conflictBody.conflictPhone, '+13055558888');
+    assert.equal(conflictBody.conflictPhone, '+1 ***-***-8888');
 
     const forceRes = await fetch(`${app.baseUrl}/api/crm/identities/link`, {
       method: 'POST',
@@ -552,12 +567,32 @@ test('5. SCRM-003/AC-01/AC-05: Cross-store touchpoint unlock, anti-collision ban
     });
     assert.equal(contactRes.status, 200);
 
+    const bossCookie5 = await app.login('admin');
+    // Under default 1A cross-agent isolation, each agent only sees own-store orders & NO collision banner;
+    // Supervisor sees full cross-store panorama + anti-collision banner!
     const ghView = await (await fetch(`${app.baseUrl}/api/crm/customers/${o1.customerId}`, { headers: { Cookie: ghCookie } })).json();
     const mgView = await (await fetch(`${app.baseUrl}/api/crm/customers/${o1.customerId}`, { headers: { Cookie: mangoCookie } })).json();
-    assert.equal(ghView.customer.orders.length, 2, 'Guanghui unlocks cross-store orders');
-    assert.equal(mgView.customer.orders.length, 2, 'Mango unlocks cross-store orders');
-    assert.equal(mgView.customer.collisionBanner.active, true);
-    assert.ok(mgView.customer.collisionBanner.text.includes('光辉'), 'Anti-collision banner shows who contacted last');
+    const bossView = await (await fetch(`${app.baseUrl}/api/crm/customers/${o1.customerId}`, { headers: { Cookie: bossCookie5 } })).json();
+    assert.equal(ghView.customer.orders.length, 1, '1A default: Guanghui only sees own s0008 order');
+    assert.equal(mgView.customer.orders.length, 1, '1A default: Mango only sees own s0010 order');
+    assert.equal(mgView.customer.collisionBanner, null, '1A default: collisionBanner hidden from agents');
+    assert.equal(bossView.customer.orders.length, 2, 'Supervisor sees all cross-store orders');
+    assert.equal(bossView.customer.collisionBanner.active, true);
+    assert.ok(bossView.customer.collisionBanner.text.includes('光辉'), 'Supervisor anti-collision banner shows who contacted last');
+
+    // When Supervisor disables crossAgentIsolationEnabled, both agents unlock cross-store orders + anti-collision banner
+    const offRes = await fetch(`${app.baseUrl}/api/crm/pii/policy`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json', Cookie: bossCookie5 },
+      body: JSON.stringify({ crossAgentIsolationEnabled: false }),
+    });
+    assert.equal(offRes.status, 200);
+    const ghUnlocked = await (await fetch(`${app.baseUrl}/api/crm/customers/${o1.customerId}`, { headers: { Cookie: ghCookie } })).json();
+    const mgUnlocked = await (await fetch(`${app.baseUrl}/api/crm/customers/${o1.customerId}`, { headers: { Cookie: mangoCookie } })).json();
+    assert.equal(ghUnlocked.customer.orders.length, 2, 'Guanghui unlocks cross-store orders when 1A isolation disabled');
+    assert.equal(mgUnlocked.customer.orders.length, 2, 'Mango unlocks cross-store orders when 1A isolation disabled');
+    assert.equal(mgUnlocked.customer.collisionBanner.active, true);
+    assert.ok(mgUnlocked.customer.collisionBanner.text.includes('光辉'), 'Anti-collision banner shows who contacted last when isolation off');
 
     // Lijun (s0006, zero touchpoint) sees 0 items and gets 403 on direct access
     const ljList = await (await fetch(`${app.baseUrl}/api/crm/customers`, { headers: { Cookie: lijunCookie } })).json();

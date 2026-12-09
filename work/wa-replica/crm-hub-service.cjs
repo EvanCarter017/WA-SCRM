@@ -3,6 +3,7 @@
 const crypto = require('node:crypto');
 const { withTransaction } = require('./crm-hub-db.cjs');
 const { createCrmEmailService } = require('./crm-email-service.cjs');
+const piiGuard = require('./pii-guard.cjs');
 const {
   normalizeMediaBuyer,
   loadExcludedPhoneSet,
@@ -1606,15 +1607,129 @@ function createCrmHubService(db, opts = {}) {
     return { customerId: targetId, autoStitched, store };
   }
 
+  function getViewerMode(user) {
+    return piiGuard.getEffectiveViewerMode(db, user);
+  }
+
+  function getAgentBoundStoreSet(user) {
+    if (!user || user.role !== 'agent') return null;
+    return new Set((getUserBoundStoreIds(user) || []).filter(Boolean));
+  }
+
+  function extractBestShippingName(orderRows = []) {
+    for (const o of orderRows || []) {
+      const addr = typeof o.shipping_address_json === 'string'
+        ? safeJsonParse(o.shipping_address_json, null)
+        : (o.shippingAddress || null);
+      const nm = String(addr?.name || [addr?.firstName, addr?.lastName].filter(Boolean).join(' ') || '').trim();
+      if (nm && piiGuard.isRealHumanName(nm)) return nm;
+    }
+    return '';
+  }
+
+  function computeScopedTierAndStatus({ root, members, allOrders, scopedOrders, allFingerprints, scopedFingerprints, isCrossIsolated }) {
+    const paidOrders = scopedOrders.filter(isRealPaidOrderRow);
+    const activeAbandoned = scopedOrders.filter((o) => o.record_kind === 'abandoned' && !o.converted_order_id);
+    if (!isCrossIsolated) {
+      const explicitStatus = getClusterStatus(root, members);
+      return {
+        tier: getClusterTier(root, members),
+        customerStatus: explicitStatus || (paidOrders.length > 0 ? 'converted' : activeAbandoned.length > 0 ? 'abandoned' : ''),
+        explicitStatus,
+      };
+    }
+    // Option 1A single-agent store view: if the customer ONLY has activity on this agent's bound store(s),
+    // preserve manual tier/status overrides (e.g. chat-sale VIP); if activity exists on OTHER stores too,
+    // align tier/status strictly to this agent's own visible store orders/abandoned/footprints.
+    const hasOtherStoreActivity =
+      allOrders.length > scopedOrders.length ||
+      allFingerprints.length > scopedFingerprints.length;
+    if (!hasOtherStoreActivity) {
+      const explicitStatus = getClusterStatus(root, members);
+      return {
+        tier: getClusterTier(root, members),
+        customerStatus: explicitStatus || (paidOrders.length > 0 ? 'converted' : activeAbandoned.length > 0 ? 'abandoned' : ''),
+        explicitStatus,
+      };
+    }
+    if (paidOrders.length > 0) {
+      return { tier: 'S', customerStatus: 'converted', explicitStatus: 'converted' };
+    }
+    if (activeAbandoned.length > 0) {
+      return { tier: 'A', customerStatus: 'abandoned', explicitStatus: 'abandoned' };
+    }
+    if (clusterMeetsCTier(scopedFingerprints)) {
+      return { tier: 'C', customerStatus: '', explicitStatus: '' };
+    }
+    return { tier: 'D', customerStatus: '', explicitStatus: '' };
+  }
+
+  function isSameAgentActor(rawActor, user) {
+    if (!rawActor || !user) return false;
+    const low = String(rawActor).trim().toLowerCase();
+    const checks = [user.username, user.site, user.name, agentKeyOf(user)]
+      .map((x) => String(x || '').trim().toLowerCase())
+      .filter(Boolean);
+    return checks.includes(low);
+  }
+
+  function formatNotificationForViewer(n, vm) {
+    if (!n || !vm?.isMasked) return n;
+    const out = {
+      ...n,
+      customerName: piiGuard.maskDisplayName(n.customerName, { fallbackPhone: n.customerPhone, fallbackEmail: n.customerEmail }),
+      customerPhone: n.customerPhone ? piiGuard.maskPhone(n.customerPhone) : null,
+      customerEmail: n.customerEmail ? piiGuard.maskEmail(n.customerEmail) : null,
+      title: vm.bodyMasking ? piiGuard.maskBodyText(n.title) : n.title,
+      detail: vm.bodyMasking ? piiGuard.maskBodyText(n.detail) : n.detail,
+    };
+    if (out.payload && typeof out.payload === 'object') {
+      const p = { ...out.payload };
+      if (p.customerName) p.customerName = piiGuard.maskDisplayName(p.customerName, { fallbackPhone: p.customerPhone || n.customerPhone, fallbackEmail: p.customerEmail || n.customerEmail });
+      if (p.customerPhone) p.customerPhone = piiGuard.maskPhone(p.customerPhone);
+      if (p.customerEmail) p.customerEmail = piiGuard.maskEmail(p.customerEmail);
+      if (p.fromEmail) p.fromEmail = piiGuard.maskEmail(p.fromEmail);
+      if (p.subject && vm.bodyMasking) p.subject = piiGuard.maskBodyText(p.subject);
+      if (p.snippet && vm.bodyMasking) p.snippet = piiGuard.maskBodyText(p.snippet);
+      out.payload = p;
+    }
+    return out;
+  }
+
+  function sanitizeWsPayloadForUser(user, payload) {
+    if (!payload || typeof payload !== 'object') return payload;
+    const vm = getViewerMode(user);
+    if (!vm.isMasked) return payload;
+    const out = { ...payload };
+    if (out.notification && typeof out.notification === 'object') {
+      out.notification = formatNotificationForViewer(out.notification, vm);
+    }
+    if (out.subject && vm.bodyMasking) out.subject = piiGuard.maskBodyText(out.subject);
+    if (out.preview && vm.bodyMasking) out.preview = piiGuard.maskBodyText(out.preview);
+    if (out.snippet && vm.bodyMasking) out.snippet = piiGuard.maskBodyText(out.snippet);
+    if (out.phone) out.phone = piiGuard.maskPhone(out.phone);
+    if (out.email) out.email = piiGuard.maskEmail(out.email);
+    if (out.fromEmail) out.fromEmail = piiGuard.maskEmail(out.fromEmail);
+    if (out.toEmail) out.toEmail = piiGuard.maskEmail(out.toEmail);
+    if (out.customerPhone) out.customerPhone = piiGuard.maskPhone(out.customerPhone);
+    if (out.customerEmail) out.customerEmail = piiGuard.maskEmail(out.customerEmail);
+    if (out.customerName) out.customerName = piiGuard.maskDisplayName(out.customerName, { fallbackPhone: payload.customerPhone || payload.phone, fallbackEmail: payload.customerEmail || payload.email });
+    return out;
+  }
+
   /**
    * PRD SCRM-002: Search candidates by order number (#DH-10982), email, phone, or name for manual soft-link merge.
    */
-  function searchIdentitiesForLink(rawQuery) {
+  function searchIdentitiesForLink(rawQuery, user = null) {
     const q = String(rawQuery || '').trim();
     if (!q) return [];
+    const vm = user ? getViewerMode(user) : { isMasked: false, isCrossIsolated: false, bodyMasking: false };
+    const searchCls = vm.isMasked ? piiGuard.classifyAgentSearchQuery(q) : { blocked: false, tail4: '' };
+    if (searchCls.blocked) return [];
+
     const ordKey = normalizeOrderNumberKey(q);
-    const normPhone = normalizePhone(q);
-    const normEmail = normalizeEmail(q);
+    const normPhone = vm.isMasked ? null : normalizePhone(q);
+    const normEmail = vm.isMasked ? null : normalizeEmail(q);
     const like = `%${q}%`;
 
     const matchedIds = new Set();
@@ -1633,36 +1748,70 @@ function createCrmHubService(db, opts = {}) {
         matchedIds.add(resolveCluster(r.customer_id).rootId);
       }
     }
-    for (const r of db.prepare(`SELECT id FROM crm_customers WHERE id LIKE ? OR name LIKE ? OR primary_email LIKE ? OR primary_phone LIKE ? LIMIT 20`).all(like, like, like, like)) {
-      matchedIds.add(resolveCluster(r.id).rootId);
+    if (vm.isMasked) {
+      // Option 2A: match non-phone real names, aliases, IDs, or exact last-4 phone digits (never full phone/email probing)
+      for (const r of db.prepare(`SELECT id, name FROM crm_customers WHERE id LIKE ? OR name LIKE ? LIMIT 30`).all(like, like)) {
+        if (!piiGuard.looksLikePhone(r.name) && !piiGuard.looksLikeEmail(r.name)) {
+          matchedIds.add(resolveCluster(r.id).rootId);
+        } else if (String(r.id || '').toLowerCase().includes(q.toLowerCase())) {
+          matchedIds.add(resolveCluster(r.id).rootId);
+        }
+      }
+      if (user?.role === 'agent') {
+        const myKey = agentKeyOf(user);
+        for (const r of db.prepare(`SELECT customer_id FROM crm_customer_agent_profiles WHERE agent_site = ? AND alias_name LIKE ? LIMIT 20`).all(myKey, like)) {
+          matchedIds.add(resolveCluster(r.customer_id).rootId);
+        }
+      }
+      if (searchCls.tail4) {
+        for (const r of db.prepare(`SELECT id FROM crm_customers WHERE primary_phone LIKE ? LIMIT 20`).all(`%${searchCls.tail4}`)) {
+          matchedIds.add(resolveCluster(r.id).rootId);
+        }
+      }
+    } else {
+      for (const r of db.prepare(`SELECT id FROM crm_customers WHERE id LIKE ? OR name LIKE ? OR primary_email LIKE ? OR primary_phone LIKE ? LIMIT 20`).all(like, like, like, like)) {
+        matchedIds.add(resolveCluster(r.id).rootId);
+      }
     }
 
+    const boundSet = vm.isCrossIsolated ? getAgentBoundStoreSet(user) : null;
     const out = [];
     for (const rootId of matchedIds) {
       if (!rootId) continue;
+      if (user && !canUserAccessCustomer(user, rootId)) continue;
       const { memberIds } = resolveCluster(rootId);
       const ph = memberIds.map(() => '?').join(', ');
       const members = db.prepare(`SELECT * FROM crm_customers WHERE id IN (${ph})`).all(...memberIds);
       const root = members.find((m) => m.id === rootId) || members[0];
-      const recentOrders = db.prepare(`
-        SELECT oms_order_id, record_kind, order_relation_type, order_number, store_id, store_domain, order_status, fulfillment_status, amount, currency, placed_at
+      const allRecentOrders = db.prepare(`
+        SELECT oms_order_id, record_kind, order_relation_type, order_number, store_id, store_domain, order_status, fulfillment_status, amount, currency, placed_at, shipping_address_json
         FROM scrm_orders_mirror
         WHERE customer_id IN (${ph})
         ORDER BY COALESCE(placed_at, synced_at) DESC
-        LIMIT 5
+        LIMIT 8
       `).all(...memberIds);
+      const recentOrders = boundSet ? allRecentOrders.filter((o) => boundSet.has(o.store_id)) : allRecentOrders;
       const phones = Array.from(new Set(members.map((m) => m.primary_phone).filter(Boolean)));
       const emails = Array.from(new Set(members.map((m) => m.primary_email).filter(Boolean)));
+      const shipName = extractBestShippingName(recentOrders);
+      const myProf = user?.role === 'agent'
+        ? db.prepare(`SELECT alias_name FROM crm_customer_agent_profiles WHERE customer_id = ? AND agent_site = ?`).get(rootId, agentKeyOf(user))
+        : null;
+      const dispName = vm.isMasked
+        ? piiGuard.maskDisplayName(root.name, { aliasName: myProf?.alias_name, firstName: root.first_name, lastName: root.last_name, shippingName: shipName, fallbackPhone: phones[0], fallbackEmail: emails[0] })
+        : (myProf?.alias_name || root.name);
+      const outPhones = vm.isMasked ? phones.map(piiGuard.maskPhone) : phones;
+      const outEmails = vm.isMasked ? emails.map(piiGuard.maskEmail) : emails;
       out.push({
         customerId: rootId,
-        name: root.name,
+        name: dispName,
         tier: getClusterTier(root, members),
         isUnboundPayment: Boolean(phones.length === 0 && emails.length === 0 && recentOrders.some(isRealPaidOrderRow)),
-        primaryPhone: phones[0] || null,
-        primaryEmail: emails[0] || null,
-        phones,
-        emails,
-        recentOrders: recentOrders.map((o) => ({
+        primaryPhone: outPhones[0] || null,
+        primaryEmail: outEmails[0] || null,
+        phones: outPhones,
+        emails: outEmails,
+        recentOrders: recentOrders.slice(0, 5).map((o) => ({
           omsOrderId: o.oms_order_id,
           orderNumber: o.order_number,
           storeId: o.store_id,
@@ -1752,11 +1901,13 @@ function createCrmHubService(db, opts = {}) {
     const linkedPhones = Array.from(new Set(linkedRows.map((r) => r.primary_phone).filter(Boolean)));
     const conflictingPhone = linkedPhones.find((p) => primaryPhones.length > 0 && !primaryPhones.includes(p));
     if (conflictingPhone && !force) {
+      const actorVm = actor ? getViewerMode(actor) : { isMasked: false };
+      const shownPhone = actorVm.isMasked ? piiGuard.maskPhone(conflictingPhone) : conflictingPhone;
       return {
         ok: false,
         requiresConfirm: true,
-        conflictPhone: conflictingPhone,
-        message: `该档案已关联另一个手机号 ${conflictingPhone}，是否确认合并为同一客户多号码？`,
+        conflictPhone: shownPhone,
+        message: `该档案已关联另一个手机号 ${shownPhone}，是否确认合并为同一客户多号码？`,
       };
     }
 
@@ -3296,22 +3447,55 @@ function createCrmHubService(db, opts = {}) {
     };
   }
 
+  function sanitizeTodoDetailForViewer(detail, vm) {
+    if (!detail || typeof detail !== 'object' || (!vm?.isMasked && !vm?.bodyMasking)) return detail;
+    const out = { ...detail };
+    if (vm.isMasked) {
+      if (out.email) out.email = piiGuard.maskEmail(out.email);
+      if (out.fromEmail) out.fromEmail = piiGuard.maskEmail(out.fromEmail);
+      if (out.toEmail) out.toEmail = piiGuard.maskEmail(out.toEmail);
+      if (out.phone) out.phone = piiGuard.maskPhone(out.phone);
+    }
+    if (vm.bodyMasking) {
+      if (out.subject) out.subject = piiGuard.maskBodyText(out.subject);
+      if (out.snippet) out.snippet = piiGuard.maskBodyText(out.snippet);
+      if (out.preview) out.preview = piiGuard.maskBodyText(out.preview);
+      if (out.lastEventText) out.lastEventText = piiGuard.maskBodyText(out.lastEventText);
+    }
+    return out;
+  }
+
+  function isOrderVisibleInAgentScope(o, boundSet, user) {
+    if (!boundSet) return true;
+    if (o.store_id && boundSet.has(o.store_id)) return true;
+    const isManual = o.store_id === 'chat_sale' || o.store_id === 'legacy_site' || String(o.oms_order_id || '').startsWith('manual_');
+    if (isManual) {
+      return isSameAgentActor(o.media_buyer, user) || (!o.media_buyer && boundSet.size > 0);
+    }
+    return false;
+  }
+
   function getCustomer360(customerId, user) {
     if (!canUserAccessCustomer(user, customerId)) {
       throw Object.assign(new Error('Forbidden: no touchpoint access to this customer'), { status: 403 });
     }
+    const vm = getViewerMode(user);
+    const boundSet = vm.isCrossIsolated ? getAgentBoundStoreSet(user) : null;
+    const mySiteLow = String(user?.site || '').trim().toLowerCase();
+    const myAgentKey = user?.role === 'agent' ? agentKeyOf(user) : '';
+
     const { rootId, memberIds, links } = resolveCluster(customerId);
     const ph = memberIds.map(() => '?').join(', ');
     const members = db.prepare(`SELECT * FROM crm_customers WHERE id IN (${ph}) ORDER BY created_at ASC`).all(...memberIds);
     const root = members.find((m) => m.id === rootId) || members[0];
     if (!root) return null;
 
-    const touchpoints = db.prepare(`SELECT * FROM crm_store_touchpoints WHERE customer_id IN (${ph}) ORDER BY last_seen_at DESC`).all(...memberIds);
-    const waTouchpoints = db.prepare(`SELECT * FROM crm_wa_touchpoints WHERE customer_id IN (${ph}) ORDER BY last_message_at DESC`).all(...memberIds);
-    const fingerprints = db.prepare(`SELECT * FROM crm_customer_fingerprints WHERE customer_id IN (${ph}) ORDER BY updated_at DESC`).all(...memberIds);
-    const orders = db.prepare(`SELECT * FROM scrm_orders_mirror WHERE customer_id IN (${ph}) ORDER BY COALESCE(placed_at, synced_at) DESC`).all(...memberIds);
-    const legacyManualOrders = db.prepare(`SELECT * FROM legacy_manual_orders WHERE customer_id IN (${ph}) ORDER BY placed_at DESC`).all(...memberIds);
-    const todos = db.prepare(`
+    const allTouchpoints = db.prepare(`SELECT * FROM crm_store_touchpoints WHERE customer_id IN (${ph}) ORDER BY last_seen_at DESC`).all(...memberIds);
+    const allWaTouchpoints = db.prepare(`SELECT * FROM crm_wa_touchpoints WHERE customer_id IN (${ph}) ORDER BY last_message_at DESC`).all(...memberIds);
+    const allFingerprints = db.prepare(`SELECT * FROM crm_customer_fingerprints WHERE customer_id IN (${ph}) ORDER BY updated_at DESC`).all(...memberIds);
+    const allOrders = db.prepare(`SELECT * FROM scrm_orders_mirror WHERE customer_id IN (${ph}) ORDER BY COALESCE(placed_at, synced_at) DESC`).all(...memberIds);
+    const allLegacyManualOrders = db.prepare(`SELECT * FROM legacy_manual_orders WHERE customer_id IN (${ph}) ORDER BY placed_at DESC`).all(...memberIds);
+    const allTodos = db.prepare(`
       SELECT * FROM crm_todos
       WHERE customer_id IN (${ph})
       ORDER BY CASE status WHEN 'active' THEN 0 WHEN 'pending_cooldown' THEN 1 ELSE 2 END,
@@ -3319,66 +3503,95 @@ function createCrmHubService(db, opts = {}) {
                created_at DESC
       LIMIT 50
     `).all(...memberIds);
-    const timeline = db.prepare(`
+    const allTimeline = db.prepare(`
       SELECT * FROM crm_timeline_events
       WHERE customer_id IN (${ph})
       ORDER BY occurred_at DESC, created_at DESC
       LIMIT 100
     `).all(...memberIds);
 
+    // Option 1A: strict single-agent store isolation for agents
+    const touchpoints = boundSet ? allTouchpoints.filter((tp) => boundSet.has(tp.store_id)) : allTouchpoints;
+    const waTouchpoints = vm.isCrossIsolated
+      ? allWaTouchpoints.filter((w) => mySiteLow && String(w.site_id || '').trim().toLowerCase() === mySiteLow)
+      : allWaTouchpoints;
+    const fingerprints = boundSet ? allFingerprints.filter((f) => boundSet.has(f.store_id)) : allFingerprints;
+    const orders = boundSet ? allOrders.filter((o) => isOrderVisibleInAgentScope(o, boundSet, user)) : allOrders;
+    const legacyManualOrders = vm.isCrossIsolated
+      ? allLegacyManualOrders.filter((l) => mySiteLow && String(l.source_site || '').trim().toLowerCase() === mySiteLow)
+      : allLegacyManualOrders;
+    const todos = vm.isCrossIsolated
+      ? allTodos.filter((t) => (boundSet && boundSet.has(t.store_id)) || (mySiteLow && String(t.assigned_site || '').trim().toLowerCase() === mySiteLow))
+      : allTodos;
+    const timeline = vm.isCrossIsolated
+      ? allTimeline.filter((e) => {
+          const isManualStore = e.store_id === 'legacy_site' || e.store_id === 'chat_sale';
+          if (e.store_id && !isManualStore && boundSet && !boundSet.has(e.store_id)) return false;
+          const act = String(e.actor || '').trim().toLowerCase();
+          if (act && !['system', 'oms', 'storefront', 'email'].includes(act) && !isSameAgentActor(act, user)) return false;
+          return true;
+        })
+      : allTimeline;
+
     const phones = Array.from(new Set(members.map((m) => m.primary_phone).filter(Boolean)));
     const emails = Array.from(new Set(members.map((m) => m.primary_email).filter(Boolean)));
     const systemTags = Array.from(new Set(members.flatMap((m) => safeJsonParse(m.tags_json, []))));
-    const agentProfiles = loadAgentProfiles(memberIds);
-    const myAgentKey = user?.role === 'agent' ? agentKeyOf(user) : '';
+    const allAgentProfiles = loadAgentProfiles(memberIds);
     const myProfile = myAgentKey
-      ? (agentProfiles.find((p) => p.agentSite === myAgentKey) || { agentSite: myAgentKey, agentName: user.name || myAgentKey, aliasName: '', notes: '', tags: [], updatedAt: '' })
+      ? (allAgentProfiles.find((p) => p.agentSite === myAgentKey) || { agentSite: myAgentKey, agentName: user.name || myAgentKey, aliasName: '', notes: '', tags: [], updatedAt: '' })
       : null;
-    const allTags = Array.from(new Set([...systemTags, ...agentProfiles.flatMap((p) => p.tags || [])]));
-    const coAgents = buildCoAgents(touchpoints, waTouchpoints);
-    const address = members.map((m) => safeJsonParse(m.address_json, null)).find(Boolean) || null;
+    const agentProfiles = vm.isCrossIsolated ? (myProfile ? [myProfile] : []) : allAgentProfiles;
+    const allTags = vm.isCrossIsolated
+      ? Array.from(new Set([...systemTags, ...(myProfile?.tags || [])]))
+      : Array.from(new Set([...systemTags, ...allAgentProfiles.flatMap((p) => p.tags || [])]));
+    const coAgents = vm.isCrossIsolated ? [] : buildCoAgents(touchpoints, waTouchpoints);
+    const rawAddress = members.map((m) => safeJsonParse(m.address_json, null)).find(Boolean) || null;
+    const address = vm.isMasked ? piiGuard.maskShippingAddress(rawAddress) : rawAddress;
     const birthday = members.map((m) => m.birthday).find(Boolean) || null;
     const language = members.map((m) => m.language).find(Boolean) || null;
 
-    const parsedOrders = orders.map((o) => ({
-      omsOrderId: o.oms_order_id,
-      recordKind: o.record_kind,
-      storeId: o.store_id,
-      storeDomain: o.store_domain,
-      externalOrderId: o.external_order_id,
-      checkoutId: o.checkout_id,
-      checkoutUrl: o.checkout_url,
-      orderNumber: o.order_number,
-      orderRelationType: o.order_relation_type,
-      parentOrderNumber: o.parent_order_number,
-      parentOrderId: o.parent_order_id,
-      convertedOrderId: o.converted_order_id,
-      orderStatus: o.order_status,
-      fulfillmentStatus: o.fulfillment_status,
-      amount: o.amount,
-      refundedAmount: o.refunded_amount,
-      currency: o.currency,
-      paymentMethod: o.payment_method,
-      mediaBuyer: o.media_buyer,
-      placedAt: o.placed_at,
-      paidAt: o.paid_at,
-      shippedAt: o.shipped_at,
-      deliveredAt: o.delivered_at,
-      items: safeJsonParse(o.items_json, []),
-      shipments: safeJsonParse(o.shipments_json, []),
-      relatedChildOrders: safeJsonParse(o.related_child_orders_json, []),
-      shippingAddress: safeJsonParse(o.shipping_address_json, null),
-      note: o.note,
-      recoveryMail: sanitizeRecoveryMailMeta({
-        ...safeJsonParse(o.recovery_mail_meta_json, {}),
-        status: o.recovery_mail_status || undefined,
-        stage: o.recovery_mail_stage || undefined,
-        lastSentAt: o.recovery_mail_sent_at || undefined,
-        clickedAt: o.recovery_mail_clicked_at || undefined,
-      }),
-      isHistoricalBackfill: Boolean(o.is_historical_backfill),
-      updatedAt: o.updated_at,
-    }));
+    const parsedOrders = orders.map((o) => {
+      const rawShipAddr = safeJsonParse(o.shipping_address_json, null);
+      return {
+        omsOrderId: o.oms_order_id,
+        recordKind: o.record_kind,
+        storeId: o.store_id,
+        storeDomain: o.store_domain,
+        externalOrderId: o.external_order_id,
+        checkoutId: o.checkout_id,
+        checkoutUrl: o.checkout_url,
+        orderNumber: o.order_number,
+        orderRelationType: o.order_relation_type,
+        parentOrderNumber: o.parent_order_number,
+        parentOrderId: o.parent_order_id,
+        convertedOrderId: o.converted_order_id,
+        orderStatus: o.order_status,
+        fulfillmentStatus: o.fulfillment_status,
+        amount: o.amount,
+        refundedAmount: o.refunded_amount,
+        currency: o.currency,
+        paymentMethod: o.payment_method,
+        mediaBuyer: o.media_buyer,
+        placedAt: o.placed_at,
+        paidAt: o.paid_at,
+        shippedAt: o.shipped_at,
+        deliveredAt: o.delivered_at,
+        items: safeJsonParse(o.items_json, []),
+        shipments: safeJsonParse(o.shipments_json, []),
+        relatedChildOrders: safeJsonParse(o.related_child_orders_json, []),
+        shippingAddress: vm.isMasked ? piiGuard.maskShippingAddress(rawShipAddr) : rawShipAddr,
+        note: vm.bodyMasking ? piiGuard.maskBodyText(o.note) : o.note,
+        recoveryMail: sanitizeRecoveryMailMeta({
+          ...safeJsonParse(o.recovery_mail_meta_json, {}),
+          status: o.recovery_mail_status || undefined,
+          stage: o.recovery_mail_stage || undefined,
+          lastSentAt: o.recovery_mail_sent_at || undefined,
+          clickedAt: o.recovery_mail_clicked_at || undefined,
+        }),
+        isHistoricalBackfill: Boolean(o.is_historical_backfill),
+        updatedAt: o.updated_at,
+      };
+    });
 
     // Order summary strip metrics (PRD SCRM-005)
     let paidCount = 0;
@@ -3404,36 +3617,65 @@ function createCrmHubService(db, opts = {}) {
       return {
         linkId: l.id,
         linkedCustomerId: l.linked_customer_id,
-        name: m?.name || l.linked_customer_id,
-        phone: m?.primary_phone || null,
-        email: m?.primary_email || null,
-        linkedBy: l.linked_by_name || l.linked_by_user_id,
+        name: vm.isMasked
+          ? piiGuard.maskDisplayName(m?.name || l.linked_customer_id, { firstName: m?.first_name, lastName: m?.last_name, fallbackPhone: m?.primary_phone, fallbackEmail: m?.primary_email })
+          : (m?.name || l.linked_customer_id),
+        phone: m?.primary_phone ? (vm.isMasked ? piiGuard.maskPhone(m.primary_phone) : m.primary_phone) : null,
+        email: m?.primary_email ? (vm.isMasked ? piiGuard.maskEmail(m.primary_email) : m.primary_email) : null,
+        linkedBy: vm.isCrossIsolated && !isSameAgentActor(l.linked_by_user_id, user) ? '系统' : (l.linked_by_name || l.linked_by_user_id),
         reason: l.link_reason,
         createdAt: l.created_at,
       };
     });
 
-    const sharedNotes = members.map((m) => m.notes).filter(Boolean).join('\n');
-    const explicitStatus = getClusterStatus(root, members);
+    const sharedNotes = vm.isCrossIsolated ? '' : members.map((m) => m.notes).filter(Boolean).join('\n');
+    const scopedState = computeScopedTierAndStatus({
+      root,
+      members,
+      allOrders,
+      scopedOrders: orders,
+      allFingerprints,
+      scopedFingerprints: fingerprints,
+      isCrossIsolated: vm.isCrossIsolated,
+    });
+    const shipName = extractBestShippingName(orders.length ? orders : allOrders);
+    const outPhones = vm.isMasked ? phones.map(piiGuard.maskPhone) : phones;
+    const outEmails = vm.isMasked ? emails.map(piiGuard.maskEmail) : emails;
+    const maskedCanonicalName = vm.isMasked
+      ? piiGuard.maskDisplayName(root.name, { firstName: root.first_name, lastName: root.last_name, shippingName: shipName, fallbackPhone: phones[0], fallbackEmail: emails[0] })
+      : root.name;
+    const maskedDisplayName = vm.isMasked
+      ? piiGuard.maskDisplayName(root.name, { aliasName: myProfile?.aliasName, firstName: root.first_name, lastName: root.last_name, shippingName: shipName, fallbackPhone: phones[0], fallbackEmail: emails[0] })
+      : ((myProfile?.aliasName || '').trim() || root.name);
+    const lastContactRow = members
+      .filter((m) => m.last_contact_at)
+      .sort((a, b) => parseIsoMs(b.last_contact_at) - parseIsoMs(a.last_contact_at))[0] || null;
+    const showLastContact = lastContactRow && (!vm.isCrossIsolated || isSameAgentActor(lastContactRow.last_contact_by, user));
+
     return {
       id: rootId,
-      name: root.name,
-      displayName: (myProfile?.aliasName || '').trim() || root.name,
-      firstName: root.first_name,
-      lastName: root.last_name,
-      primaryPhone: phones[0] || null,
-      primaryEmail: emails[0] || null,
-      phones,
-      emails,
+      name: maskedDisplayName,
+      canonicalName: maskedCanonicalName,
+      displayName: maskedDisplayName,
+      firstName: vm.isMasked && piiGuard.looksLikePhone(root.first_name) ? null : root.first_name,
+      lastName: vm.isMasked && piiGuard.looksLikePhone(root.last_name) ? null : root.last_name,
+      primaryPhone: outPhones[0] || null,
+      primaryEmail: outEmails[0] || null,
+      phones: outPhones,
+      emails: outEmails,
+      hasPhone: phones.length > 0,
+      hasEmail: emails.length > 0,
+      piiMasked: Boolean(vm.isMasked),
+      crossIsolated: Boolean(vm.isCrossIsolated),
       birthday,
       language,
       address,
-      mediaBuyer: root.media_buyer || (touchpoints[0]?.media_buyer || ''),
+      mediaBuyer: touchpoints[0]?.media_buyer || (vm.isCrossIsolated ? (user.site || '') : root.media_buyer || ''),
       canEditCoreState: isSupRole(user),
       waStatus: phones.length ? (members.some((m) => m.wa_status === 'registered') ? 'registered' : root.wa_status) : 'unregistered',
-      tier: getClusterTier(root, members),
-      customerStatus: explicitStatus || (paidCount > 0 ? 'converted' : activeAbandonedCount > 0 ? 'abandoned' : ''),
-      explicitCustomerStatus: explicitStatus,
+      tier: scopedState.tier,
+      customerStatus: scopedState.customerStatus,
+      explicitCustomerStatus: scopedState.explicitStatus,
       tags: allTags,
       systemTags,
       notes: myProfile ? myProfile.notes : (sharedNotes || agentProfiles.map((p) => p.notes ? `[${p.agentName}] ${p.notes}` : '').filter(Boolean).join('\n')),
@@ -3441,7 +3683,10 @@ function createCrmHubService(db, opts = {}) {
       agentProfiles,
       myProfile,
       coAgents,
-      collisionBanner: buildCollisionBanner(members, touchpoints),
+      collisionBanner: vm.isCrossIsolated ? null : buildCollisionBanner(members, touchpoints),
+      lastContactBy: showLastContact ? lastContactRow.last_contact_by : null,
+      lastContactChannel: showLastContact ? lastContactRow.last_contact_channel : null,
+      lastContactAt: showLastContact ? lastContactRow.last_contact_at : null,
       ...(() => {
         const primaryAttr = pickPrimaryAttribution(fingerprints);
         return {
@@ -3476,10 +3721,10 @@ function createCrmHubService(db, opts = {}) {
       })(),
       waTouchpoints: waTouchpoints.map((w) => ({
         siteId: w.site_id,
-        waChatId: w.wa_chat_id,
+        waChatId: vm.isMasked ? piiGuard.tokenizeChatId(db, w.wa_chat_id) : w.wa_chat_id,
         legacyCustomerId: w.legacy_customer_id,
         lastMessageAt: w.last_message_at,
-        lastPreview: w.last_preview,
+        lastPreview: vm.bodyMasking ? piiGuard.maskBodyText(w.last_preview) : w.last_preview,
         lastSide: w.last_side,
         canSendDirect: user.role === 'agent' ? w.site_id === user.site : false,
       })),
@@ -3516,7 +3761,7 @@ function createCrmHubService(db, opts = {}) {
         activeAbandonedCount,
         inTransitOrExceptionCount,
       },
-      emailSummary: emailService.getCustomerEmailSummary(memberIds, emails),
+      emailSummary: emailService.getCustomerEmailSummary(memberIds, emails, boundSet ? [...boundSet] : null),
       orders: parsedOrders,
       legacyManualOrders: legacyManualOrders.map((l) => ({
         id: l.id,
@@ -3540,27 +3785,53 @@ function createCrmHubService(db, opts = {}) {
         activatedAt: t.activated_at,
         resolvedAt: t.resolved_at,
         resolvedReason: t.resolved_reason,
-        title: t.title,
-        detail: safeJsonParse(t.detail_json, {}),
+        title: vm.bodyMasking ? piiGuard.maskBodyText(t.title) : t.title,
+        detail: sanitizeTodoDetailForViewer(safeJsonParse(t.detail_json, {}), vm),
         createdAt: t.created_at,
       })),
       linkedIdentities,
-      timeline: timeline.map((e) => ({
-        id: e.id,
-        storeId: e.store_id,
-        category: e.category,
-        title: e.title,
-        detail: e.detail,
-        actor: e.actor,
-        meta: safeJsonParse(e.meta_json, {}),
-        occurredAt: e.occurred_at,
-      })),
+      timeline: timeline.map((e) => {
+        const meta = sanitizeTodoDetailForViewer(safeJsonParse(e.meta_json, {}), vm);
+        if (vm.isMasked && meta && typeof meta === 'object') {
+          if (meta.toEmail) meta.toEmail = piiGuard.maskEmail(meta.toEmail);
+          if (meta.fromEmail && e.category === 'email_inbound') meta.fromEmail = piiGuard.maskEmail(meta.fromEmail);
+        }
+        return {
+          id: e.id,
+          storeId: e.store_id,
+          category: e.category,
+          title: vm.bodyMasking ? piiGuard.maskBodyText(e.title) : e.title,
+          detail: vm.bodyMasking ? piiGuard.maskBodyText(e.detail) : e.detail,
+          actor: e.actor,
+          meta,
+          occurredAt: e.occurred_at,
+        };
+      }),
       updatedAt: root.updated_at,
     };
   }
 
   function listCustomers(filters = {}, user) {
     if (!user || user.role === 'tech') throw Object.assign(new Error('Forbidden'), { status: 403 });
+    const vm = getViewerMode(user);
+    const boundSet = vm.isCrossIsolated ? getAgentBoundStoreSet(user) : null;
+    const mySiteLow = String(user.site || '').trim().toLowerCase();
+
+    const q = String(filters.q || '').trim().toLowerCase();
+    const filterKind = String(filters.filter || 'all');
+    const storeFilter = String(filters.storeId || '').trim();
+    const tierFilter = String(filters.tier || 'all').trim();
+    const statusFilter = String(filters.customerStatus || 'all').trim();
+    const tagFilter = String(filters.tag || '').trim().toLowerCase();
+    const channelFilter = String(filters.channel || 'all').trim();
+
+    if (vm.isCrossIsolated && filterKind === 'cross_store') {
+      return { items: [], total: 0 };
+    }
+    const searchCls = vm.isMasked && q ? piiGuard.classifyAgentSearchQuery(q) : { blocked: false, tail4: '' };
+    if (searchCls.blocked) {
+      return { items: [], total: 0, blockedPiiSearch: true };
+    }
 
     // Only list cluster roots (exclude linked child rows so merged customers never duplicate!)
     const roots = db.prepare(`
@@ -3572,14 +3843,6 @@ function createCrmHubService(db, opts = {}) {
       ORDER BY c.updated_at DESC
       LIMIT 1000
     `).all();
-
-    const q = String(filters.q || '').trim().toLowerCase();
-    const filterKind = String(filters.filter || 'all');
-    const storeFilter = String(filters.storeId || '').trim();
-    const tierFilter = String(filters.tier || 'all').trim();
-    const statusFilter = String(filters.customerStatus || 'all').trim();
-    const tagFilter = String(filters.tag || '').trim().toLowerCase();
-    const channelFilter = String(filters.channel || 'all').trim();
 
     const allStores = listStores();
     const storeMap = new Map(allStores.map((s) => [s.storeId, s]));
@@ -3593,20 +3856,33 @@ function createCrmHubService(db, opts = {}) {
       const { memberIds } = resolveCluster(root.id);
       const ph = memberIds.map(() => '?').join(', ');
       const members = db.prepare(`SELECT * FROM crm_customers WHERE id IN (${ph})`).all(...memberIds);
-      const touchpoints = db.prepare(`SELECT * FROM crm_store_touchpoints WHERE customer_id IN (${ph})`).all(...memberIds);
-      const fingerprints = db.prepare(`SELECT * FROM crm_customer_fingerprints WHERE customer_id IN (${ph}) ORDER BY updated_at DESC`).all(...memberIds);
-      const waTps = db.prepare(`SELECT site_id, wa_chat_id, legacy_customer_id, last_message_at, last_preview, last_side FROM crm_wa_touchpoints WHERE customer_id IN (${ph}) ORDER BY last_message_at DESC`).all(...memberIds);
-      const activeTodos = db.prepare(`SELECT * FROM crm_todos WHERE customer_id IN (${ph}) AND status = 'active'`).all(...memberIds);
-      const orderRows = db.prepare(`SELECT order_number, order_status, order_relation_type, fulfillment_status, record_kind, converted_order_id, amount, refunded_amount, items_json, placed_at FROM scrm_orders_mirror WHERE customer_id IN (${ph}) ORDER BY COALESCE(placed_at, synced_at) DESC`).all(...memberIds);
+      const allTouchpoints = db.prepare(`SELECT * FROM crm_store_touchpoints WHERE customer_id IN (${ph})`).all(...memberIds);
+      const allFingerprints = db.prepare(`SELECT * FROM crm_customer_fingerprints WHERE customer_id IN (${ph}) ORDER BY updated_at DESC`).all(...memberIds);
+      const allWaTps = db.prepare(`SELECT site_id, wa_chat_id, legacy_customer_id, last_message_at, last_preview, last_side FROM crm_wa_touchpoints WHERE customer_id IN (${ph}) ORDER BY last_message_at DESC`).all(...memberIds);
+      const allActiveTodos = db.prepare(`SELECT * FROM crm_todos WHERE customer_id IN (${ph}) AND status = 'active'`).all(...memberIds);
+      const allOrderRows = db.prepare(`SELECT oms_order_id, store_id, media_buyer, order_number, order_status, order_relation_type, fulfillment_status, record_kind, converted_order_id, amount, refunded_amount, items_json, shipments_json, shipping_address_json, placed_at FROM scrm_orders_mirror WHERE customer_id IN (${ph}) ORDER BY COALESCE(placed_at, synced_at) DESC`).all(...memberIds);
+
+      const touchpoints = boundSet ? allTouchpoints.filter((t) => boundSet.has(t.store_id)) : allTouchpoints;
+      const fingerprints = boundSet ? allFingerprints.filter((f) => boundSet.has(f.store_id)) : allFingerprints;
+      const waTps = vm.isCrossIsolated
+        ? allWaTps.filter((w) => mySiteLow && String(w.site_id || '').trim().toLowerCase() === mySiteLow)
+        : allWaTps;
+      const activeTodos = vm.isCrossIsolated
+        ? allActiveTodos.filter((t) => (boundSet && boundSet.has(t.store_id)) || (mySiteLow && String(t.assigned_site || '').trim().toLowerCase() === mySiteLow))
+        : allActiveTodos;
+      const orderRows = boundSet ? allOrderRows.filter((o) => isOrderVisibleInAgentScope(o, boundSet, user)) : allOrderRows;
 
       const phones = Array.from(new Set(members.map((m) => m.primary_phone).filter(Boolean)));
       const paidOrdersPre = orderRows.filter(isRealPaidOrderRow);
-      if (paidOrdersPre.length === 0 && phones.some((p) => isExcludedPhone(p, excludedSet))) continue;
+      if (allOrderRows.filter(isRealPaidOrderRow).length === 0 && phones.some((p) => isExcludedPhone(p, excludedSet))) continue;
       const emails = Array.from(new Set(members.map((m) => m.primary_email).filter(Boolean)));
-      const agentProfiles = loadAgentProfiles(memberIds);
-      const myProf = viewerAgentKey ? agentProfiles.find((p) => p.agentSite === viewerAgentKey) : null;
-      const tags = Array.from(new Set([...members.flatMap((m) => safeJsonParse(m.tags_json, [])), ...agentProfiles.flatMap((p) => p.tags || [])]));
-      const coAgents = buildCoAgents(touchpoints, waTps);
+      const allAgentProfiles = loadAgentProfiles(memberIds);
+      const myProf = viewerAgentKey ? allAgentProfiles.find((p) => p.agentSite === viewerAgentKey) : null;
+      const agentProfiles = vm.isCrossIsolated ? (myProf ? [myProf] : []) : allAgentProfiles;
+      const tags = vm.isCrossIsolated
+        ? Array.from(new Set([...members.flatMap((m) => safeJsonParse(m.tags_json, [])), ...(myProf?.tags || [])]))
+        : Array.from(new Set([...members.flatMap((m) => safeJsonParse(m.tags_json, [])), ...allAgentProfiles.flatMap((p) => p.tags || [])]));
+      const coAgents = vm.isCrossIsolated ? [] : buildCoAgents(touchpoints, waTps);
       const storeIds = Array.from(new Set(touchpoints.map((t) => t.store_id)));
       const stores = storeIds.map((sid) => {
         const meta = storeMap.get(sid);
@@ -3622,7 +3898,8 @@ function createCrmHubService(db, opts = {}) {
       if (storeFilter && !storeIds.includes(storeFilter)) continue;
 
       // Aggregate 12 user-specified atomic customer fields across the soft-linked cluster
-      const primaryAddress = members.map((m) => safeJsonParse(m.address_json, null)).find((a) => a && typeof a === 'object' && Object.values(a).some(Boolean)) || null;
+      const rawAddress = members.map((m) => safeJsonParse(m.address_json, null)).find((a) => a && typeof a === 'object' && Object.values(a).some(Boolean)) || null;
+      const primaryAddress = vm.isMasked ? piiGuard.maskShippingAddress(rawAddress) : rawAddress;
       const addressLine = primaryAddress
         ? [primaryAddress.street, primaryAddress.city, primaryAddress.state, primaryAddress.country].filter(Boolean).join(', ')
         : '';
@@ -3645,8 +3922,12 @@ function createCrmHubService(db, opts = {}) {
         if (s.mediaBuyerLabel) buyerLabels.add(s.mediaBuyerLabel);
         else if (s.mediaBuyer) buyerLabels.add(s.mediaBuyer);
       }
-      for (const m of members) {
-        if (m.media_buyer && buyerLabels.size === 0) buyerLabels.add(m.media_buyer);
+      if (!vm.isCrossIsolated) {
+        for (const m of members) {
+          if (m.media_buyer && buyerLabels.size === 0) buyerLabels.add(m.media_buyer);
+        }
+      } else if (buyerLabels.size === 0 && user.name) {
+        buyerLabels.add(user.name);
       }
 
       for (const fp of fingerprints) {
@@ -3686,22 +3967,32 @@ function createCrmHubService(db, opts = {}) {
       const hasExpired = activeTodos.some((t) => t.kind === 'logistics_expired') || orderRows.some((o) => o.fulfillment_status === 'expired');
       const hasAbandonedTodo = activeTodos.some((t) => t.kind === 'abandoned_checkout');
       const hasEmailReplyTodo = activeTodos.some((t) => t.kind === 'email_reply');
-      const emailSummary = emailService.getCustomerEmailSummary(memberIds, emails);
+      const emailSummary = emailService.getCustomerEmailSummary(memberIds, emails, boundSet ? [...boundSet] : null);
       const isEmailOnly = phones.length === 0 && emails.length > 0;
       const hasWhatsApp = phones.length > 0 && (members.some((m) => m.wa_status === 'registered') || waTps.length > 0);
       const hasRepurchase = tags.includes(REPURCHASE_TAG);
       const hasCart = cartItems.length > 0;
-      const isCrossStore = storeIds.length >= 2;
+      const isCrossStore = vm.isCrossIsolated ? false : storeIds.length >= 2;
       const paidOrders = paidOrdersPre;
       const activeAbandonedCount = orderRows.filter((o) => o.record_kind === 'abandoned' && !o.converted_order_id).length;
-      const tier = getClusterTier(root, members);
-      const explicitStatus = getClusterStatus(root, members);
-      const customerStatus = explicitStatus || (paidOrders.length > 0 ? 'converted' : activeAbandonedCount > 0 ? 'abandoned' : '');
-      const notes = Array.from(new Set([
-        ...(myProf?.notes ? [myProf.notes] : []),
-        ...agentProfiles.map((p) => p.notes).filter(Boolean),
-        ...members.map((m) => m.notes).filter(Boolean),
-      ])).join('；');
+      const scopedState = computeScopedTierAndStatus({
+        root,
+        members,
+        allOrders: allOrderRows,
+        scopedOrders: orderRows,
+        allFingerprints,
+        scopedFingerprints: fingerprints,
+        isCrossIsolated: vm.isCrossIsolated,
+      });
+      const tier = scopedState.tier;
+      const customerStatus = scopedState.customerStatus;
+      const notes = vm.isCrossIsolated
+        ? (myProf?.notes || '')
+        : Array.from(new Set([
+            ...(myProf?.notes ? [myProf.notes] : []),
+            ...agentProfiles.map((p) => p.notes).filter(Boolean),
+            ...members.map((m) => m.notes).filter(Boolean),
+          ])).join('；');
 
       if (filterKind === 'email_only' && !isEmailOnly) continue;
       if (filterKind === 'abandoned_todo' && !hasAbandonedTodo) continue;
@@ -3723,27 +4014,57 @@ function createCrmHubService(db, opts = {}) {
       }
       if (tagFilter && !tags.some((t) => String(t).toLowerCase().includes(tagFilter))) continue;
 
+      const shipName = extractBestShippingName(orderRows.length ? orderRows : allOrderRows);
+      const displayName = vm.isMasked
+        ? piiGuard.maskDisplayName(root.name, { aliasName: myProf?.aliasName, firstName: root.first_name, lastName: root.last_name, shippingName: shipName, fallbackPhone: phones[0], fallbackEmail: emails[0] })
+        : ((myProf?.aliasName || '').trim() || root.name);
+      const canonicalName = vm.isMasked
+        ? piiGuard.maskDisplayName(root.name, { firstName: root.first_name, lastName: root.last_name, shippingName: shipName, fallbackPhone: phones[0], fallbackEmail: emails[0] })
+        : root.name;
+
       if (q) {
-        const hay = [
-          root.id,
-          root.name,
-          ...phones,
-          ...emails,
-          ...storeIds,
-          ...mediaBuyers,
-          ...coAgents.map((a) => `${a.siteId} ${a.name}`),
-          ...agentProfiles.map((p) => p.aliasName).filter(Boolean),
-          ...tags,
-          notes,
-          tier,
-          addressLine,
-          postalCode,
-          ...orderRows.map((o) => o.order_number),
-          ...followedProducts.map((x) => x.title),
-          ...viewedProducts.map((x) => x.title),
-          ...cartItems.map((x) => x.title),
-          ...purchasedProducts.map((x) => x.title),
-        ].join(' ').toLowerCase();
+        const trackingNums = orderRows.flatMap((o) => safeJsonParse(o.shipments_json, []).map((s) => s?.trackingNumber || '')).filter(Boolean);
+        const hay = vm.isMasked
+          ? [
+              root.id,
+              displayName,
+              myProf?.aliasName || '',
+              ...phones.map((p) => { const t4 = piiGuard.extractDigits(p).slice(-4); return t4 ? `${t4} 尾号${t4} 尾号 ${t4}` : ''; }),
+              ...storeIds,
+              ...mediaBuyers,
+              ...tags,
+              notes,
+              tier,
+              addressLine,
+              postalCode,
+              ...orderRows.map((o) => o.order_number),
+              ...trackingNums,
+              ...followedProducts.map((x) => x.title),
+              ...viewedProducts.map((x) => x.title),
+              ...cartItems.map((x) => x.title),
+              ...purchasedProducts.map((x) => x.title),
+            ].join(' ').toLowerCase()
+          : [
+              root.id,
+              root.name,
+              ...phones,
+              ...emails,
+              ...storeIds,
+              ...mediaBuyers,
+              ...coAgents.map((a) => `${a.siteId} ${a.name}`),
+              ...agentProfiles.map((p) => p.aliasName).filter(Boolean),
+              ...tags,
+              notes,
+              tier,
+              addressLine,
+              postalCode,
+              ...orderRows.map((o) => o.order_number),
+              ...trackingNums,
+              ...followedProducts.map((x) => x.title),
+              ...viewedProducts.map((x) => x.title),
+              ...cartItems.map((x) => x.title),
+              ...purchasedProducts.map((x) => x.title),
+            ].join(' ').toLowerCase();
         if (!hay.includes(q)) continue;
       }
 
@@ -3764,16 +4085,23 @@ function createCrmHubService(db, opts = {}) {
       const lastContactRow = members
         .filter((m) => m.last_contact_at)
         .sort((a, b) => parseIsoMs(b.last_contact_at) - parseIsoMs(a.last_contact_at))[0] || null;
+      const showLastContact = lastContactRow && (!vm.isCrossIsolated || isSameAgentActor(lastContactRow.last_contact_by, user));
       const primaryWa = waTps[0] || null;
+      const outPhones = vm.isMasked ? phones.map(piiGuard.maskPhone) : phones;
+      const outEmails = vm.isMasked ? emails.map(piiGuard.maskEmail) : emails;
 
       items.push({
         id: root.id,
-        name: (myProf?.aliasName || '').trim() || root.name,
-        canonicalName: root.name,
-        primaryPhone: phones[0] || null,
-        phones,
-        primaryEmail: emails[0] || null,
-        emails,
+        name: displayName,
+        canonicalName,
+        primaryPhone: outPhones[0] || null,
+        phones: outPhones,
+        primaryEmail: outEmails[0] || null,
+        emails: outEmails,
+        hasPhone: phones.length > 0,
+        hasEmail: emails.length > 0,
+        piiMasked: Boolean(vm.isMasked),
+        crossIsolated: Boolean(vm.isCrossIsolated),
         address: primaryAddress,
         addressLine,
         postalCode,
@@ -3785,11 +4113,16 @@ function createCrmHubService(db, opts = {}) {
         notes,
         hasWhatsApp,
         waSiteCount: new Set(waTps.map((w) => w.site_id).filter(Boolean)).size,
-        waTouchpoints: waTps.map((w) => ({ siteId: w.site_id, legacyCustomerId: w.legacy_customer_id, lastMessageAt: w.last_message_at })),
+        waTouchpoints: waTps.map((w) => ({
+          siteId: w.site_id,
+          waChatId: vm.isMasked ? piiGuard.tokenizeChatId(db, w.wa_chat_id) : w.wa_chat_id,
+          legacyCustomerId: w.legacy_customer_id,
+          lastMessageAt: w.last_message_at,
+        })),
         coAgents,
         coAgentCount: coAgents.length,
-        legacySite: primaryWa?.site_id || root.legacy_site || null,
-        legacyCustomerId: primaryWa?.legacy_customer_id || root.legacy_customer_id || null,
+        legacySite: primaryWa?.site_id || (vm.isCrossIsolated ? null : root.legacy_site) || null,
+        legacyCustomerId: primaryWa?.legacy_customer_id || (vm.isCrossIsolated ? null : root.legacy_customer_id) || null,
         mediaBuyers,
         mediaBuyerLabel: mediaBuyers.join(' / '),
         sourceChannel,
@@ -3826,9 +4159,9 @@ function createCrmHubService(db, opts = {}) {
         activeAbandonedCount,
         activeTodoCount: activeTodos.length,
         emailSummary,
-        lastContactBy: lastContactRow?.last_contact_by || null,
-        lastContactChannel: lastContactRow?.last_contact_channel || null,
-        lastContactAt: lastContactRow?.last_contact_at || null,
+        lastContactBy: showLastContact ? lastContactRow.last_contact_by : null,
+        lastContactChannel: showLastContact ? lastContactRow.last_contact_channel : null,
+        lastContactAt: showLastContact ? lastContactRow.last_contact_at : null,
         badges,
         pinRank,
         updatedAt: root.updated_at,
@@ -3839,24 +4172,95 @@ function createCrmHubService(db, opts = {}) {
     return { items, total: items.length };
   }
 
-  function lookupCustomerForAgent({ phone, email, legacyId }, user) {
+  function lookupCustomerForAgent({ customerId = '', waChat = '', phone = '', email = '', legacyId = '' }, user) {
     if (!user || user.role === 'tech') throw Object.assign(new Error('Forbidden'), { status: 403 });
-    const normPhone = normalizePhone(phone);
-    const normEmail = normalizeEmail(email);
+    const vm = getViewerMode(user);
     let cid = null;
-    if (normPhone) {
+    if (customerId && String(customerId).trim()) {
+      const candidate = String(customerId).trim();
+      const row = db.prepare(`SELECT id FROM crm_customers WHERE id = ?`).get(candidate);
+      if (row) cid = row.id;
+    }
+    if (!cid && waChat) {
+      const realChat = piiGuard.resolveChatToken(db, String(waChat).trim());
+      if (realChat) {
+        const tp = db.prepare(`SELECT customer_id FROM crm_wa_touchpoints WHERE wa_chat_id = ? LIMIT 1`).get(realChat);
+        if (tp?.customer_id) cid = tp.customer_id;
+        if (!cid && realChat.endsWith('@lid')) {
+          cid = db.prepare(`SELECT customer_id FROM crm_customer_identities WHERE kind = 'wa_lid' AND normalized_value = ?`).get(realChat)?.customer_id || null;
+        }
+        if (!cid) {
+          const m = /^([0-9]{5,20})@(?:c\.us|s\.whatsapp\.net)$/i.exec(realChat);
+          const np = m ? normalizePhone(m[1]) : null;
+          if (np) cid = db.prepare(`SELECT customer_id FROM crm_customer_identities WHERE kind = 'phone' AND normalized_value = ?`).get(np)?.customer_id || null;
+        }
+      }
+    }
+    if (!cid && legacyId && user.site) {
+      cid = db.prepare(`SELECT customer_id FROM crm_customer_identities WHERE kind = 'legacy_cid' AND normalized_value = ?`).get(`${user.site}:${legacyId}`)?.customer_id || null;
+    }
+    const normPhone = (!piiGuard.isMaskedPlaceholder(phone) && (!vm.isMasked || !phone)) ? normalizePhone(phone) : (!piiGuard.isMaskedPlaceholder(phone) ? normalizePhone(phone) : null);
+    const normEmail = !piiGuard.isMaskedPlaceholder(email) ? normalizeEmail(email) : null;
+    if (!cid && normPhone) {
       cid = db.prepare(`SELECT customer_id FROM crm_customer_identities WHERE kind = 'phone' AND normalized_value = ?`).get(normPhone)?.customer_id || null;
     }
     if (!cid && normEmail) {
       cid = db.prepare(`SELECT customer_id FROM crm_customer_identities WHERE kind = 'email' AND normalized_value = ?`).get(normEmail)?.customer_id || null;
     }
-    if (!cid && legacyId && user.site) {
-      cid = db.prepare(`SELECT customer_id FROM crm_customer_identities WHERE kind = 'legacy_cid' AND normalized_value = ?`).get(`${user.site}:${legacyId}`)?.customer_id || null;
-    }
     if (!cid) return null;
     const rootId = resolveCluster(cid).rootId;
     if (!canUserAccessCustomer(user, rootId)) return null;
     return getCustomer360(rootId, user);
+  }
+
+  function resolveWaTargetForCustomer(customerId, user) {
+    if (!user || user.role === 'tech') throw Object.assign(new Error('Forbidden'), { status: 403 });
+    if (!canUserAccessCustomer(user, customerId)) {
+      throw Object.assign(new Error('Forbidden'), { status: 403 });
+    }
+    const vm = getViewerMode(user);
+    const { rootId, memberIds } = resolveCluster(customerId);
+    const ph = memberIds.map(() => '?').join(', ');
+    const members = db.prepare(`SELECT * FROM crm_customers WHERE id IN (${ph}) ORDER BY created_at ASC`).all(...memberIds);
+    const root = members.find((m) => m.id === rootId) || members[0];
+    if (!root) throw Object.assign(new Error('Customer not found'), { status: 404 });
+
+    const phones = Array.from(new Set(members.map((m) => m.primary_phone).filter(Boolean)));
+    const emails = Array.from(new Set(members.map((m) => m.primary_email).filter(Boolean)));
+    const mySite = String(user.site || '').trim();
+    const myWaTp = mySite
+      ? db.prepare(`SELECT wa_chat_id, legacy_customer_id FROM crm_wa_touchpoints WHERE customer_id IN (${ph}) AND lower(site_id) = lower(?) AND wa_chat_id IS NOT NULL ORDER BY last_message_at DESC LIMIT 1`).get(...memberIds, mySite)
+      : null;
+
+    const realPhone = phones[0] || '';
+    const digits = piiGuard.extractDigits(realPhone);
+    const realChatId = (myWaTp?.wa_chat_id && String(myWaTp.wa_chat_id).trim()) || (digits.length >= 7 ? `${digits}@c.us` : '');
+    if (!realChatId) {
+      return { ok: false, error: '该客户暂未留手机号，无法发起 WhatsApp 会话' };
+    }
+
+    const myProf = user.role === 'agent'
+      ? db.prepare(`SELECT alias_name FROM crm_customer_agent_profiles WHERE customer_id = ? AND agent_site = ?`).get(rootId, agentKeyOf(user))
+      : null;
+    const ordRows = db.prepare(`SELECT shipping_address_json FROM scrm_orders_mirror WHERE customer_id IN (${ph}) LIMIT 5`).all(...memberIds);
+    const shipName = extractBestShippingName(ordRows);
+    const outName = vm.isMasked
+      ? piiGuard.maskDisplayName(root.name, { aliasName: myProf?.alias_name, firstName: root.first_name, lastName: root.last_name, shippingName: shipName, fallbackPhone: realPhone, fallbackEmail: emails[0] })
+      : ((myProf?.alias_name || '').trim() || root.name);
+
+    const outChat = vm.isMasked ? piiGuard.tokenizeChatId(db, realChatId) : realChatId;
+    const outPhone = vm.isMasked ? piiGuard.maskPhone(realPhone) : realPhone;
+    const outEmail = vm.isMasked ? piiGuard.maskEmail(emails[0] || '') : (emails[0] || '');
+    return {
+      ok: true,
+      customerId: rootId,
+      legacyCustomerId: myWaTp?.legacy_customer_id || null,
+      waChat: outChat,
+      phone: outPhone,
+      email: outEmail,
+      name: outName,
+      masked: Boolean(vm.isMasked),
+    };
   }
 
   function resolveJumpIntoCrm(payload, user) {
@@ -4071,7 +4475,10 @@ function createCrmHubService(db, opts = {}) {
     let nextAddrJson = root.address_json;
     if (patch.address !== undefined && patch.address && typeof patch.address === 'object') {
       const cur = safeJsonParse(root.address_json, {}) || {};
-      nextAddrJson = JSON.stringify({ ...cur, ...patch.address });
+      const safePatchAddr = { ...patch.address };
+      if (piiGuard.isMaskedPlaceholder(safePatchAddr.phone)) safePatchAddr.phone = cur.phone;
+      if (piiGuard.isMaskedPlaceholder(safePatchAddr.email)) safePatchAddr.email = cur.email;
+      nextAddrJson = JSON.stringify({ ...cur, ...safePatchAddr });
     }
     const nowIso = new Date().toISOString();
 
@@ -4084,11 +4491,12 @@ function createCrmHubService(db, opts = {}) {
           SELECT alias_name, notes, tags_json FROM crm_customer_agent_profiles
           WHERE customer_id = ? AND agent_site = ?
         `).get(rootId, myKey);
-        const nextAlias = patch.aliasName !== undefined
+        const rawAlias = patch.aliasName !== undefined
           ? String(patch.aliasName || '').trim().slice(0, 120)
           : patch.name !== undefined
             ? String(patch.name || '').trim().slice(0, 120)
             : (existingProf?.alias_name || '');
+        const nextAlias = piiGuard.isMaskedPlaceholder(rawAlias) ? (existingProf?.alias_name || '') : rawAlias;
         const nextNotes = patch.notes !== undefined
           ? String(patch.notes || '').slice(0, 4000)
           : (existingProf?.notes || '');
@@ -4462,12 +4870,13 @@ function createCrmHubService(db, opts = {}) {
         LIMIT 200
       `).all(status, ...boundStores, user.site || '');
     }
+    const vm = getViewerMode(user);
     return rows.map((r) => ({
       id: r.id,
       customerId: resolveCluster(r.customer_id).rootId,
-      customerName: r.customer_name,
-      customerPhone: r.primary_phone,
-      customerEmail: r.primary_email,
+      customerName: vm.isMasked ? piiGuard.maskDisplayName(r.customer_name, { fallbackPhone: r.primary_phone, fallbackEmail: r.primary_email }) : r.customer_name,
+      customerPhone: r.primary_phone ? (vm.isMasked ? piiGuard.maskPhone(r.primary_phone) : r.primary_phone) : null,
+      customerEmail: r.primary_email ? (vm.isMasked ? piiGuard.maskEmail(r.primary_email) : r.primary_email) : null,
       storeId: r.store_id,
       assignedSite: r.assigned_site,
       kind: r.kind,
@@ -4478,8 +4887,8 @@ function createCrmHubService(db, opts = {}) {
       refTrackingNumber: r.ref_tracking_number,
       dueAt: r.due_at,
       activatedAt: r.activated_at,
-      title: r.title,
-      detail: safeJsonParse(r.detail_json, {}),
+      title: vm.bodyMasking ? piiGuard.maskBodyText(r.title) : r.title,
+      detail: sanitizeTodoDetailForViewer(safeJsonParse(r.detail_json, {}), vm),
       recoveryMail: sanitizeRecoveryMailMeta({
         ...safeJsonParse(r.recovery_mail_meta_json, {}),
         status: r.recovery_mail_status || undefined,
@@ -4590,8 +4999,9 @@ function createCrmHubService(db, opts = {}) {
       pendingCount = pendingRows.filter((r) => canUserSeeNotification(user, r)).length;
     }
 
+    const vm = getViewerMode(user);
     return {
-      items: rows.map(formatNotificationRow),
+      items: rows.map((r) => formatNotificationForViewer(formatNotificationRow(r), vm)),
       pendingCount,
     };
   }
@@ -5175,6 +5585,7 @@ function createCrmHubService(db, opts = {}) {
       resolveOrUpsertCustomer,
       resolveStore,
       getCustomerCompactSummary,
+      getViewerMode,
       addTimeline,
       listStores,
       isSupRole,
@@ -5194,9 +5605,45 @@ function createCrmHubService(db, opts = {}) {
     try { runAbandonedRecoveryBackfill(); } catch {}
   }
 
+  function getViewerPiiStatus(user) {
+    const vm = getViewerMode(user);
+    return {
+      masked: Boolean(vm.isMasked),
+      crossIsolated: Boolean(vm.isCrossIsolated),
+      bodyMasking: Boolean(vm.bodyMasking),
+      tempUnlockUntil: vm.activeGrant?.mode === 'temp_unlock' ? vm.activeGrant.expiresAt : null,
+      exempt: vm.activeGrant?.mode === 'exempt',
+      policy: vm.policy,
+    };
+  }
+
+  function getPiiOverviewForMaster(agents = []) {
+    return piiGuard.listPiiOverview(db, agents);
+  }
+
+  function updatePiiPolicyByAdmin(patch, actor) {
+    return piiGuard.updatePiiPolicy(db, patch, actor);
+  }
+
+  function grantPiiAccessByAdmin(input, actor) {
+    return piiGuard.grantPiiAccess(db, { ...input, actor });
+  }
+
+  function revokePiiAccessByAdmin(input, actor) {
+    return piiGuard.revokePiiAccess(db, { ...input, actor });
+  }
+
   return {
     REPURCHASE_TAG,
     TIER_RANK,
+    getViewerMode,
+    getViewerPiiStatus,
+    getPiiOverviewForMaster,
+    updatePiiPolicyByAdmin,
+    grantPiiAccessByAdmin,
+    revokePiiAccessByAdmin,
+    sanitizeWsPayloadForUser,
+    resolveWaTargetForCustomer,
     runOneTimeTierBackfill,
     runZeroPaidTierCleanup,
     runMergeLaomaoToGuanghui,

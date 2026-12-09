@@ -1283,7 +1283,8 @@ function lcParseDeepLinkPhone(rawPhone, { countryHint = '', hadRawPlus = false }
       <div class="fid-actions fid-filter-submit"><button class="fid-btn gradient" type="submit">${icon('Search')}搜索</button>${fidButton('重置','fidCustomerReset','RotateCw')}</div>
       <div class="fid-actions fid-tag-filter"><span>标签查询</span><span class="fid-small-note" aria-live="polite">${marked.length?marked.map(t=>esc(t.name)).join('、'):'未选'}</span>${fidButton('选择标签','fidCustomerChooseTags','Tag')}${fidButton('重置标签','fidCustomerClearFilter','X')}</div>
     </form>`;
-    const toolbar=`<div class="fid-actions fid-list-toolbar">${fidButton('批量打标签','batchTags','Tag','gradient',selected?'':'disabled')}${fidButton('清空标签','fidClearCustomerTags','Eraser','',selected?'':'disabled')}${fidButton('跟进记录','','ClipboardList','green','data-nav="followups"')}${fidButton('导出列表','fidExportCustomers','FileDown')}${fidButton('新增客户','addCustomer','Plus','slim')}${manager()&&selected?fidButton('转交客户','batchTransfer','ArrowRightLeft','slim'):''}</div>`;
+    const hideExport = Boolean(window.WA_CRM_V2?.isPiiMasked?.());
+    const toolbar=`<div class="fid-actions fid-list-toolbar">${fidButton('批量打标签','batchTags','Tag','gradient',selected?'':'disabled')}${fidButton('清空标签','fidClearCustomerTags','Eraser','',selected?'':'disabled')}${fidButton('跟进记录','','ClipboardList','green','data-nav="followups"')}${hideExport?'':fidButton('导出列表','fidExportCustomers','FileDown')}${fidButton('新增客户','addCustomer','Plus','slim')}${manager()&&selected?fidButton('转交客户','batchTransfer','ArrowRightLeft','slim'):''}</div>`;
     const header=['<input type="checkbox" id="select-all-customers" aria-label="选择当前结果全部客户">','序号','主账号信息','备注','联系人信息','标签','手机号','客户类型','国家','添加时间','更新时间','操作 '+icon('Settings2')];
     const table=fidTable('fid-customer-table',header,customerRows(),'暂无数据',true).replace('<tbody>','<tbody id="customer-rows">');
     return `<section class="fid-page"><h1 class="sr-only">客户列表</h1>${filters}${toolbar}<div class="fid-batchbar" id="batchbar" hidden><span id="selected-count">${selected}</span></div><div class="fid-table-card">${table}${fidPager(list.length,'customers',[10,20,50])}</div></section>`;
@@ -1396,6 +1397,7 @@ function lcParseDeepLinkPhone(rawPhone, { countryHint = '', hadRawPlus = false }
     for(const b of document.querySelectorAll(isTag?'[data-action="fidTagBatchDelete"]':'[data-action="fidAccountDelete"],[data-action="fidAccountNote"],[data-action="fidAccountZero"]'))b.disabled=!set.size;
   }
   function fidExportCustomers() {
+    if (window.WA_CRM_V2?.isPiiMasked?.()) { toast('隐私保护模式下禁止导出客户列表'); return; }
     const safe=v=>'"'+( /^[=+\-@\t\r]/.test(String(v??'')) ? "'" : '' )+String(v??'').replaceAll('"','""')+'"';
     const rows=[['主账号','联系人','手机号','客户类型','国家','标签'],...filteredCustomers().map(c=>[account(c.account)?.name,c.name,c.phone,c.clientType,country(c),c.tags.map(tag).filter(t=>t&&myTags().includes(t)).map(t=>t.name).join('、')])];
     const url=URL.createObjectURL(new Blob(['\uFEFF'+rows.map(r=>r.map(safe).join(',')).join('\r\n')],{type:'text/csv;charset=utf-8'})),a=document.createElement('a');a.href=url;a.download='whatsapp-客户列表.csv';a.click();setTimeout(()=>URL.revokeObjectURL(url),2000);toast('已导出当前筛选的客户列表。');
@@ -3681,7 +3683,7 @@ function lcParseDeepLinkPhone(rawPhone, { countryHint = '', hadRawPlus = false }
       : `<span class="separator"></span><span>${esc(c.source || '未知来源')}${c.campaign ? ' · ' + esc(c.campaign) : ''}</span>`;
     // Inline co-following colleagues pill right next to chat subtitle (hidden for excluded staff/Meta accounts and clean screenshot mode)
     let coAgentPill = '';
-    if (!isGroup && !cleanMode && !c._crmExcluded) {
+    if (!isGroup && !cleanMode && !c._crmExcluded && !window.WA_CRM_V2?.isCrossIsolated?.()) {
       const selfSite = String(window.WA_SITE?.user?.site || window.WA_SITE?.user?.username || '').trim().toLowerCase();
       const fromDoc = Array.isArray(c._crmCoAgents) ? c._crmCoAgents : null;
       const fromHub = !fromDoc || fromDoc.length === 0
@@ -4193,7 +4195,7 @@ function lcParseDeepLinkPhone(rawPhone, { countryHint = '', hadRawPlus = false }
       waRenderInfoCrmTab(box, tab, waInfoCrmCache.get(key), c);
     }
     const seq = ++waInfoHydrateSeq;
-    window.WA_CRM_V2?.lookupByIdentity?.({ phone: c.phone || '', email: c.email || '', legacyId: c.id }).then(cust => {
+    window.WA_CRM_V2?.lookupByIdentity?.({ customerId: c._crmId || '', waChat: c.waChat || '', phone: c.phone || '', email: c.email || '', legacyId: c.id }).then(cust => {
       if (seq !== waInfoHydrateSeq) return;
       waInfoCrmCache.set(key, cust || null);
       const cur = document.getElementById('wa-info-crm-slot');
@@ -7771,9 +7773,10 @@ function lcParseDeepLinkPhone(rawPhone, { countryHint = '', hadRawPlus = false }
   // ---- the feed ----
   function openwaNewCustomer(a, e) {
     const isGroup = Boolean(e.isGroup) || /@g\.us$/.test(String(e.chat || ''));
-    const name = isGroup ? (e.name || 'WhatsApp 群聊') : (e.name || (e.phone ? '+' + e.phone : 'WhatsApp 客户'));
+    const fmtPhone = e.phone ? (String(e.phone).startsWith('+') || String(e.phone).includes('*') ? String(e.phone) : '+' + e.phone) : '';
+    const name = isGroup ? (e.name || 'WhatsApp 群聊') : (e.name || fmtPhone || 'WhatsApp 客户');
     const nowIso = new Date().toISOString();
-    const c = { id: nextId('c'), name, initials: initial(name), color: isGroup ? 'jade' : 'blue', phone: isGroup ? '' : (e.phone ? '+' + e.phone : ''), waChat: e.chat,
+    const c = { id: nextId('c'), name, initials: initial(name), color: isGroup ? 'jade' : 'blue', phone: isGroup ? '' : fmtPhone, waChat: e.chat,
       ...(isGroup ? { isGroup: true, ...(e.name ? { waName: e.name } : {}) } : {}),
       country: a.country || '', city: '', timezone: '', language: '', owner: ui.persona, account: a.id, tags: [], engagement: 'open',
       source: isGroup ? 'WhatsApp 群聊' : '未知来源', campaign: '', ad: '', unread: 0, star: false, last: '', preview: '', translation: '', followup: null, notes: '',
@@ -8259,7 +8262,7 @@ function lcParseDeepLinkPhone(rawPhone, { countryHint = '', hadRawPlus = false }
       c.isGroup = true;
       if (c.phone) c.phone = '';
     } else if (c && !c.phone && e.phone) {
-      c.phone = '+' + e.phone;
+      c.phone = (String(e.phone).startsWith('+') || String(e.phone).includes('*')) ? String(e.phone) : ('+' + e.phone);
     }
     if (e.kind === 'chat') {
       // A chat that is on the number, found while catching up: never auto-create a 0-message 1:1 customer from
@@ -10227,13 +10230,17 @@ function lcParseDeepLinkPhone(rawPhone, { countryHint = '', hadRawPlus = false }
     const emails = new Set();
     if (crmCust.primaryEmail) emails.add(String(crmCust.primaryEmail).trim().toLowerCase());
     for (const e of crmCust.emails || []) if (e) emails.add(String(e).trim().toLowerCase());
+    const waChats = new Set();
+    if (crmCust.waChat) waChats.add(String(crmCust.waChat).trim());
+    for (const w of crmCust.waTouchpoints || []) if (w?.waChatId) waChats.add(String(w.waChatId).trim());
     const cid = String(crmCust.id || '').trim();
     for (const x of pool) {
       if (cid && x._crmId && String(x._crmId) === cid) return x;
+      if (x.waChat && waChats.has(String(x.waChat).trim())) return x;
       const xd = String(x.phone || '').replace(/\D+/g, '');
       if (xd.length >= 7 && (phones.has(xd) || (xd.length >= 10 && phones.has(xd.slice(-10))))) return x;
       const wcRaw = String(x.waChat || '');
-      if (wcRaw && !wcRaw.endsWith('@lid')) {
+      if (wcRaw && !wcRaw.endsWith('@lid') && !/^wac_[a-f0-9]{24}$/i.test(wcRaw)) {
         const wc = wcRaw.split('@')[0].replace(/\D+/g, '');
         if (wc.length >= 7 && (phones.has(wc) || (wc.length >= 10 && phones.has(wc.slice(-10))))) return x;
       }
@@ -10241,6 +10248,76 @@ function lcParseDeepLinkPhone(rawPhone, { countryHint = '', hadRawPlus = false }
       if (xe && emails.has(xe)) return x;
     }
     return null;
+  };
+  window.WA_OPEN_CRM_WA_TARGET = target => {
+    if (!target || typeof target !== 'object') return false;
+    const pool = myCustomers().filter(x => x && !openwaIsGroup(x));
+    const cid = String(target.customerId || target.id || '').trim();
+    const waChat = String(target.waChat || '').trim();
+    let existing = (cid ? pool.find(x => String(x._crmId || '') === cid) : null)
+      || (waChat ? pool.find(x => String(x.waChat || '') === waChat) : null)
+      || window.WA_FIND_LOCAL_CUSTOMER({ id: cid, waChat, primaryPhone: target.phone || '', primaryEmail: target.email || '' });
+    if (!existing) {
+      if (!waChat) return false;
+      const accts = myAccounts();
+      const onlineAcct = accts.find(a => a.state === 'online') || accts[0];
+      if (!onlineAcct) {
+        toast('当前尚无可用的 WhatsApp 号码，请先连接号码');
+        return false;
+      }
+      const nowIso = new Date().toISOString();
+      const id = nextId('c');
+      const dispName = String(target.name || target.phone || 'WhatsApp 客户').trim();
+      existing = {
+        id,
+        ...(cid ? { _crmId: cid } : {}),
+        name: dispName,
+        initials: initial(dispName),
+        color: 'jade',
+        phone: String(target.phone || '').trim(),
+        waChat,
+        ...(target.email ? { email: String(target.email).trim() } : {}),
+        country: onlineAcct.country || 'US',
+        city: '',
+        timezone: '',
+        language: '',
+        owner: onlineAcct.owner || ui.persona,
+        account: onlineAcct.id,
+        tags: [],
+        engagement: 'open',
+        source: String(target.source || target.storeDomain || 'CRM 客户列表').trim(),
+        campaign: '',
+        ad: '',
+        unread: 0,
+        star: false,
+        last: '刚刚',
+        preview: '新建客户会话',
+        translation: '',
+        followup: null,
+        notes: '',
+        contactRefs: [{ account: onlineAcct.id, owner: onlineAcct.owner || ui.persona }],
+        createdAt: nowIso,
+        updatedAt: nowIso,
+        clientType: 'CRM 一键发起',
+        reactivatedCount: 0,
+      };
+      data.customers.unshift(existing);
+      data.messages[id] = [];
+      persist();
+    } else if (cid && !existing._crmId) {
+      existing._crmId = cid;
+      persist();
+    }
+    fid.waTab = 'chat';
+    fid.chatOpen = true;
+    ui.customer = existing.id;
+    ui.query = '';
+    ui.conversationFilter = 'all';
+    ui.mobileChat = true;
+    navigate('inbox');
+    render();
+    requestAnimationFrame(() => document.querySelector('.conversation.selected')?.scrollIntoView({ block: 'nearest' }));
+    return true;
   };
 
   let lcSyncingRoute = false;
@@ -10575,7 +10652,8 @@ function lcParseDeepLinkPhone(rawPhone, { countryHint = '', hadRawPlus = false }
       <div class="lc-radar-chips" role="group" aria-label="按客户等级筛选"><span class="lc-facet-label">客户等级</span>${chip('lcCustomerTier', lcState.customerTier, 'all', '全部', pool.length)}${LC_TIERS.map(t => chip('lcCustomerTier', lcState.customerTier, t, t + ' 级', tierCount(t))).join('')}</div>
       <div class="lc-radar-chips" role="group" aria-label="按客户状态筛选"><span class="lc-facet-label">客户状态</span>${chip('lcCustomerStatusFilter', lcState.customerStatus, 'all', '全部', pool.length)}${LC_CUSTOMER_STATUSES.map(([id, label]) => chip('lcCustomerStatusFilter', lcState.customerStatus, id, label, statusCount(id))).join('')}${chip('lcCustomerStatusFilter', lcState.customerStatus, 'none', '未标记', statusCount('none'))}</div>
     </div>`;
-    const toolbar = `<div class="fid-actions fid-list-toolbar">${fidButton('批量打标签', 'batchTags', 'Tag', 'gradient', selected ? '' : 'disabled')}${fidButton('清空标签', 'fidClearCustomerTags', 'Eraser', '', selected ? '' : 'disabled')}${fidButton('跟进闭环', '', 'ClipboardList', 'green', 'data-nav="followups"')}${fidButton('导出列表', 'fidExportCustomers', 'FileDown')}${fidButton('新增客户', 'addCustomer', 'Plus', 'slim')}<span class="fid-small-note">等级与客户状态在聊天界面或客户档案中调整</span></div>`;
+    const hideExport = Boolean(window.WA_CRM_V2?.isPiiMasked?.());
+    const toolbar = `<div class="fid-actions fid-list-toolbar">${fidButton('批量打标签', 'batchTags', 'Tag', 'gradient', selected ? '' : 'disabled')}${fidButton('清空标签', 'fidClearCustomerTags', 'Eraser', '', selected ? '' : 'disabled')}${fidButton('跟进闭环', '', 'ClipboardList', 'green', 'data-nav="followups"')}${hideExport ? '' : fidButton('导出列表', 'fidExportCustomers', 'FileDown')}${fidButton('新增客户', 'addCustomer', 'Plus', 'slim')}<span class="fid-small-note">等级与客户状态在聊天界面或客户档案中调整</span></div>`;
     const header = ['<input type="checkbox" id="select-all-customers" aria-label="选择当前结果全部客户">', '序号', '主账号信息', '需求画像 / 备注', '联系人 / 来源', '等级', '客户状态', '标签', '手机号 / 地区', '跟进状态 / 下次跟进', '最近互动', '添加 / 更新时间', '操作 ' + icon('Settings2')];
     const table = fidTable('fid-customer-table', header, customerRows(), '暂无匹配客户', true).replace('<tbody>', '<tbody id="customer-rows">');
     const pagedCust = paged(list, 'customers');
@@ -10662,6 +10740,10 @@ function lcParseDeepLinkPhone(rawPhone, { countryHint = '', hadRawPlus = false }
 
   // The export of the earlier module does not know about tier and status; this one replaces it.
   fidActions.fidExportCustomers = function() {
+    if (window.WA_CRM_V2?.isPiiMasked?.()) {
+      toast('隐私保护模式下禁止导出客户列表');
+      return;
+    }
     const safe = v => '"' + (/^[=+\-@\t\r]/.test(String(v ?? '')) ? "'" : '') + String(v ?? '').replaceAll('"', '""') + '"';
     const rows = [['主账号', '联系人', '手机号', '客户等级', '客户状态', '跟进状态', '最近互动', '客户类型', '国家', '标签'],
       ...filteredCustomers().map(c => [account(c.account)?.name, c.name, c.phone, lcTier(c), lcCustomerStatusLabel(c), lcHealth(c).primary?.label || '', openwaLastLabel(c), c.clientType, country(c), c.tags.map(tag).filter(t => t && myTags().includes(t)).map(t => t.name).join('、')])];
@@ -12477,7 +12559,7 @@ function lcParseDeepLinkPhone(rawPhone, { countryHint = '', hadRawPlus = false }
       if (spec.style === 'nanp' && digits.length !== 11) return error('北美 (+1) 号码需输入完整 10 位本地号码，如 (512) 555-0192。');
       const dup = lcFindExistingCustomer({ e164Digits: digits, waChatId: v('verifiedChat') });
       if (dup) return error(`该号码已存在于客户「${dup.name}」，请直接前往其档案跟进避免撞单。`);
-      const verifiedChat = v('verifiedDigits') === digits && /^[0-9]{5,20}@(c\.us|lid)$/.test(v('verifiedChat')) ? v('verifiedChat') : '';
+      const verifiedChat = v('verifiedDigits') === digits && /^(?:[0-9]{5,20}@(c\.us|lid)|wac_[a-f0-9]{24})$/.test(v('verifiedChat')) ? v('verifiedChat') : '';
       if (!verifiedChat) return error('需等待该手机号通过 WhatsApp 注册检测后才可创建客户档案。');
       const a = account(v('account'));
       const rawName = v('name');
@@ -12702,7 +12784,7 @@ function lcParseDeepLinkPhone(rawPhone, { countryHint = '', hadRawPlus = false }
     const verified = Boolean(
       e164 &&
       form.elements.verifiedDigits?.value === e164 &&
-      /^[0-9]{5,20}@(c\.us|lid)$/.test(form.elements.verifiedChat?.value || '') &&
+      /^(?:[0-9]{5,20}@(c\.us|lid)|wac_[a-f0-9]{24})$/.test(form.elements.verifiedChat?.value || '') &&
       !lcFindExistingCustomer({ e164Digits: e164, waChatId: form.elements.verifiedChat?.value || '' })
     );
     submitBtn.disabled = !verified;
@@ -12764,7 +12846,7 @@ function lcParseDeepLinkPhone(rawPhone, { countryHint = '', hadRawPlus = false }
       ? await openwaCall('POST', 'check-number', { account: accountId, number: e164 })
       : { status: 503, body: {} };
     if (!form.isConnected || form.dataset.lcCheckReq !== reqTag) return;
-    if (answer.status === 200 && answer.body?.exists && /^[0-9]{5,20}@(c\.us|lid)$/.test(answer.body.whatsappId || '')) {
+    if (answer.status === 200 && answer.body?.exists && /^(?:[0-9]{5,20}@(c\.us|lid)|wac_[a-f0-9]{24})$/.test(answer.body.whatsappId || '')) {
       const dupByJid = lcFindExistingCustomer({ e164Digits: e164, waChatId: answer.body.whatsappId, account: accountId });
       if (dupByJid) return showDupOrJump(dupByJid);
       if (form.elements.verifiedChat) form.elements.verifiedChat.value = answer.body.whatsappId;

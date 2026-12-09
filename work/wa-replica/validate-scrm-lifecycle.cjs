@@ -498,7 +498,7 @@ assert(siteSources['site-data.cjs'].includes('const own = (target, name, value) 
 for (const required of ["const named = site ? '/site/' + site.siteId : null;", "if (named && (pathname === named + '/api/data' || pathname.startsWith(named + '/api/wa/'))) pathname = pathname.slice(named.length);"]) {
   assert(read(path.join(__dirname, 'serve.cjs')).includes(required), `serve.cjs is missing ${required}`);
 }
-for (const required of ["'GET /api/auth/sites': async req => {", "if (user.role !== 'supervisor' && user.role !== 'admin') throw problem('forbidden');", "if (user.role !== 'tech' && user.role !== 'admin') throw problem('forbidden');", "if (user.role !== 'agent') console.log(`site data read user=${user.username} role=${user.role} site=${siteId} fields=${fields ? fields.join(',') : 'all'}`);", 'const docOut = data.read(fields);', 'applyCrmGradeOverlay(docOut.data.customers, gradeOverlay, siteId);']) {
+for (const required of ["'GET /api/auth/sites': async req => {", "if (user.role !== 'supervisor' && user.role !== 'admin') throw problem('forbidden');", "if (user.role !== 'tech' && user.role !== 'admin') throw problem('forbidden');", "if (user.role !== 'agent') console.log(`site data read user=${user.username} role=${user.role} site=${siteId} fields=${fields ? fields.join(',') : 'all'}`);", 'const docOut = data.read(fields);', 'applyCrmGradeOverlay(docOut.data.customers, gradeOverlay, siteId, { isolateCrossAgent: vm.isCrossIsolated });']) {
   assert(siteSources['site-api.cjs'].includes(required), `site-api.cjs is missing ${required}`);
 }
 assert(siteSources['site-api.cjs'].includes('process.umask(0o077);') && siteSources['site-admin.cjs'].includes('process.umask(0o077);'), 'the files of the data folder must be created private');
@@ -890,6 +890,32 @@ assert(
   !moduleSource.includes('<select class="fid-select" style="width:100%" name="customer">') &&
   fs.existsSync(path.join(root, 'integrations/cf-email-worker/worker.js')),
   'EMAIL WORKBENCH & UX GATE: Phase 3 SCRM-007 modules, 3-pane 邮件管理, unified customer picker, status-only tracking, and CF Email Worker must stay wired'
+);
+// 11) Server-side Customer PII Masking & Cross-Agent Isolation Gate (Option A + 1A + 2A + Supervisor Console)
+const piiGuardSource = read(path.join(__dirname, 'pii-guard.cjs'));
+assert(
+  piiGuardSource.includes('getEffectiveViewerMode') &&
+  piiGuardSource.includes('tokenizeChatId') &&
+  piiGuardSource.includes('resolveChatToken') &&
+  piiGuardSource.includes('maskBodyText') &&
+  piiGuardSource.includes('classifyAgentSearchQuery') &&
+  siteSources['site-api.cjs'].includes('sanitizeSiteCustomerForAgent') &&
+  siteSources['site-api.cjs'].includes('restoreMaskedWriteSet') &&
+  openwaLinkSource.includes('resolveIncomingChat') &&
+  crmApiSource.includes("pathname === '/api/crm/pii/policy'") &&
+  crmApiSource.includes("pathname === '/api/crm/pii/grants'") &&
+  crmApiSource.includes("pathname === '/api/crm/pii/grants/revoke'") &&
+  crmApiSource.includes('/wa-target') &&
+  crmV2Source.includes('mountMasterPii') &&
+  crmV2Source.includes('/api/crm/pii/policy') &&
+  crmV2Source.includes('/api/crm/pii/grants/revoke') &&
+  crmV2Source.includes('/wa-target') &&
+  crmV2Source.includes('isPiiMasked') &&
+  crmV2Source.includes('isCrossIsolated') &&
+  masterSource.includes('data-crm2-master-pii') &&
+  masterSource.includes('mountMasterPii') &&
+  moduleSource.includes('WA_OPEN_CRM_WA_TARGET'),
+  'PII ISOLATION GATE: server-side PII masking, wac_ alias proxy, 1A cross-agent isolation, and Supervisor #master/admin PII console must stay wired'
 );
 const summary = {
   version: req.version,

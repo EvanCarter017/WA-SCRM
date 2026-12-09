@@ -398,6 +398,29 @@ function openCrmDb(dbPath) {
       created_at TEXT NOT NULL,
       PRIMARY KEY (email, store_id)
     );
+
+    -- Opaque deterministic WhatsApp chat handle map (wac_<24hex> <-> real chatId) for server-side PII isolation
+    CREATE TABLE IF NOT EXISTS crm_wa_chat_aliases (
+      token TEXT PRIMARY KEY,
+      chat_id TEXT NOT NULL UNIQUE,
+      created_at TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_crm_wa_aliases_chat ON crm_wa_chat_aliases(chat_id);
+
+    -- Per-agent permanent PII exemption & supervisor temporary plaintext unlock grants with audit trail
+    CREATE TABLE IF NOT EXISTS crm_pii_grants (
+      id TEXT PRIMARY KEY,
+      username TEXT NOT NULL,
+      mode TEXT NOT NULL CHECK (mode IN ('exempt', 'temp_unlock')),
+      expires_at TEXT,
+      granted_by TEXT NOT NULL DEFAULT '',
+      granted_by_name TEXT NOT NULL DEFAULT '',
+      reason TEXT NOT NULL DEFAULT '',
+      revoked_at TEXT,
+      revoked_by TEXT,
+      created_at TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_crm_pii_grants_user ON crm_pii_grants(username, revoked_at, expires_at);
   `);
 
   // Idempotent column migrations for existing crm.db files

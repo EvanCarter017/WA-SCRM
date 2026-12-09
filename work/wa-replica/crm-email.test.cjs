@@ -638,7 +638,10 @@ test('sendCustomerEmail resolveByEmail decouples manually typed recipient from p
     const sendJson = await sendRes.json();
     assert.equal(sendJson.ok, true);
     assert.notEqual(sendJson.thread.customerId, seedA.customerId, 'decoupled email MUST NOT bind to Customer A');
-    assert.equal(sendJson.thread.customerEmail, 'fresh.recipient@example.com');
+    // Under default server-side PII masking, agent sees masked email while real DB stores exact address
+    assert.equal(sendJson.thread.customerEmail, 'f***t@e***.com');
+    const dbTh = srv.hub.db.prepare('SELECT customer_email FROM crm_email_threads WHERE id = ?').get(sendJson.thread.id);
+    assert.equal(dbTh.customer_email, 'fresh.recipient@example.com');
 
     // Verify Customer A still has 0 email threads
     const alphaEmails = await (await fetch(`${srv.base}/api/crm/customers/${encodeURIComponent(seedA.customerId)}/emails`, {
@@ -652,7 +655,7 @@ test('sendCustomerEmail resolveByEmail decouples manually typed recipient from p
     })).json();
     assert.equal(detail.ok, true);
     assert.ok(detail.customerSummary && detail.customerSummary.id === sendJson.thread.customerId);
-    assert.equal(detail.customerSummary.primaryEmail, 'fresh.recipient@example.com');
+    assert.equal(detail.customerSummary.primaryEmail, 'f***t@e***.com');
     assert.equal(detail.messages[0].replyTo, 'jessica@dalhoben.com');
   } finally {
     await srv?.close();

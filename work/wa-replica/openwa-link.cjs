@@ -50,6 +50,7 @@ const { DatabaseSync } = require('node:sqlite');
 const { parseEnv, transcribeAudio } = require('./ai-relay.cjs');
 const { syncWaActivity } = require('./crm-hub-sync-bridge.cjs');
 const openwaProxy = require('./openwa-proxy.cjs');
+const piiGuard = require('./pii-guard.cjs');
 
 const MAX_BODY = 16 * 1024;
 const MAX_HOOK_BODY = 4 * 1024 * 1024;
@@ -715,9 +716,48 @@ function create({ dir, siteId, site, now = () => Date.now(), sync = { every: SYN
   }
   // Answers with the file itself. Only what mediaKind recognises is shown inside the page; everything else, and
   // anything asked for with download=1, is handed over as a download under its own name.
+  function resolveIncomingChat(raw) {
+    return piiGuard.resolveChatToken(dir, typeof raw === 'string' ? raw.trim() : '');
+  }
+  function resolveIncomingMessageId(raw) {
+    return piiGuard.resolveMessageId(dir, typeof raw === 'string' ? raw.trim() : '');
+  }
+  function maskOutcomeForViewer(outcome, actor) {
+    if (!outcome || typeof outcome !== 'object') return outcome;
+    const vm = piiGuard.getEffectiveViewerMode(dir, actor);
+    if (!vm.isMasked || !outcome.messageId) return outcome;
+    return { ...outcome, messageId: piiGuard.tokenizeMessageId(dir, outcome.messageId) };
+  }
+
+  function sanitizeWaEventForViewer(ev, vm) {
+    if (!ev || !vm?.isMasked) return ev;
+    if (ev.kind === 'state' || ev.kind === 'restriction') return ev;
+    const out = { ...ev };
+    if (out.id) out.id = piiGuard.tokenizeMessageId(dir, out.id);
+    if (ev.kind === 'receipt') return out;
+    if (out.chat) out.chat = piiGuard.tokenizeChatId(dir, out.chat);
+    if (out.sender) out.sender = piiGuard.tokenizeChatId(dir, out.sender);
+    if (out.author) out.author = piiGuard.tokenizeChatId(dir, out.author);
+    if (out.phone) out.phone = piiGuard.maskPhone(out.phone);
+    if (out.senderPhone) out.senderPhone = piiGuard.maskPhone(out.senderPhone);
+    if (out.name) out.name = piiGuard.maskDisplayName(out.name, { fallbackPhone: ev.phone });
+    if (out.senderName) out.senderName = piiGuard.maskDisplayName(out.senderName, { fallbackPhone: ev.senderPhone });
+    if (out.quoted && typeof out.quoted === 'object') {
+      out.quoted = {
+        ...out.quoted,
+        ...(out.quoted.id ? { id: piiGuard.tokenizeMessageId(dir, out.quoted.id) } : {}),
+        ...(vm.bodyMasking && typeof out.quoted.body === 'string' ? { body: piiGuard.maskBodyText(out.quoted.body) } : {}),
+      };
+    }
+    if (vm.bodyMasking) {
+      if (typeof out.text === 'string' && out.text) out.text = piiGuard.maskBodyText(out.text);
+    }
+    return out;
+  }
+
   async function media(req, url, res) {
     signedIn(req);
-    const found = await mediaOf(url.searchParams.get('account') || '', url.searchParams.get('chat') || '', url.searchParams.get('id') || '');
+    const found = await mediaOf(url.searchParams.get('account') || '', resolveIncomingChat(url.searchParams.get('chat') || ''), resolveIncomingMessageId(url.searchParams.get('id') || ''));
     const kind = mediaKind(found.bytes, found.mime);
     const shown = Boolean(kind) && url.searchParams.get('download') !== '1';
     const name = found.name || (kind ? 'whatsapp.' + MEDIA_FILE[kind] : 'whatsapp-file');
@@ -896,7 +936,7 @@ function create({ dir, siteId, site, now = () => Date.now(), sync = { every: SYN
   // then leaves the initials. What kind of picture it is, is told by its bytes.
   async function avatar(req, url, res) {
     signedIn(req);
-    const found = await avatarOf(url.searchParams.get('account') || '', url.searchParams.get('chat') || '', { cachedOnly: url.searchParams.get('cached') === '1' });
+    const found = await avatarOf(url.searchParams.get('account') || '', resolveIncomingChat(url.searchParams.get('chat') || ''), { cachedOnly: url.searchParams.get('cached') === '1' });
     const kind = found?.bytes ? mediaKind(found.bytes) : null, shown = Boolean(kind?.startsWith('image/'));
     res.writeHead(shown ? 200 : 204, {
       ...(shown ? { 'Content-Type': kind, 'Content-Length': found.bytes.length } : {}),
@@ -911,11 +951,12 @@ function create({ dir, siteId, site, now = () => Date.now(), sync = { every: SYN
   // the file, and two requests for the same voice note at the same time share one call.
   const transcribing = new Map();
   async function transcribe(req) {
-    employee(req);
+    const actor = employee(req);
+    const vm = piiGuard.getEffectiveViewerMode(dir, actor);
     const body = await readJson(req);
-    const account = String(body.account || ''), chat = String(body.chat || ''), id = String(body.id || '');
+    const account = String(body.account || ''), chat = resolveIncomingChat(String(body.chat || '')), id = resolveIncomingMessageId(String(body.id || ''));
     const found = await mediaOf(account, chat, id);
-    if (typeof found.transcript === 'string') return { text: found.transcript };
+    if (typeof found.transcript === 'string') return { text: vm.bodyMasking ? piiGuard.maskBodyText(found.transcript) : found.transcript };
     const kind = mediaKind(found.bytes, found.mime);
     if (!kind || !kind.startsWith('audio/')) throw problem('not-audio');
     const key = mediaKey(account, chat, id);
@@ -931,7 +972,7 @@ function create({ dir, siteId, site, now = () => Date.now(), sync = { every: SYN
     }
     const text = await transcribing.get(key);
     if (!text) throw problem('no-speech');
-    return { text };
+    return { text: vm.bodyMasking ? piiGuard.maskBodyText(text) : text };
   }
 
   // The number's record. When there is none yet, its session and the webhook are made at OpenWA first. An
@@ -1062,9 +1103,10 @@ function create({ dir, siteId, site, now = () => Date.now(), sync = { every: SYN
     'POST /api/wa/send': async req => {
       const actor = employee(req);
       const config = settings();
-      const { account, to, text, requestId, quotedMessageId } = await readJson(req);
-      const quoteId = quotedMessageId === undefined || quotedMessageId === null || quotedMessageId === '' ? '' : quotedMessageId;
-      if (typeof text !== 'string' || !text.trim() || typeof to !== 'string' || !CHAT.test(to) || typeof requestId !== 'string' || !CLIENT.test(requestId)) throw problem('invalid-request');
+      const { account, to: rawTo, text, requestId, quotedMessageId } = await readJson(req);
+      const to = resolveIncomingChat(rawTo);
+      const quoteId = quotedMessageId === undefined || quotedMessageId === null || quotedMessageId === '' ? '' : resolveIncomingMessageId(quotedMessageId);
+      if (typeof text !== 'string' || !text.trim() || typeof rawTo !== 'string' || !CHAT.test(to) || typeof requestId !== 'string' || !CLIENT.test(requestId)) throw problem('invalid-request');
       if (quoteId && (typeof quoteId !== 'string' || !MESSAGE.test(quoteId))) throw problem('invalid-request');
       if (text.length > MAX_TEXT) throw problem('too-long');
       const row = store.account(typeof account === 'string' ? account : '');
@@ -1072,7 +1114,7 @@ function create({ dir, siteId, site, now = () => Date.now(), sync = { every: SYN
       const digest = crypto.createHash('sha256').update(JSON.stringify(quoteId ? [row.id, to, text, quoteId] : [row.id, to, text])).digest('hex');
       const earlier = store.request(requestId);
       if (earlier && earlier.digest !== digest) throw problem('request-conflict');
-      if (earlier?.outcome) return JSON.parse(earlier.outcome);
+      if (earlier?.outcome) return maskOutcomeForViewer(JSON.parse(earlier.outcome), actor);
       if (!earlier) store.addRequest(requestId, digest);
       const endpoint = quoteId ? `/api/sessions/${row.session}/messages/reply` : `/api/sessions/${row.session}/messages/send-text`;
       const payload = quoteId ? { chatId: to, quotedMessageId: quoteId, text } : { chatId: to, text };
@@ -1091,7 +1133,7 @@ function create({ dir, siteId, site, now = () => Date.now(), sync = { every: SYN
           occurredAt: new Date(outcome.timestamp).toISOString(),
         });
         console.log(`wa send ok account=${row.id} chars=${text.length}${quoteId ? ' reply=1' : ''}`);
-        return outcome;
+        return maskOutcomeForViewer(outcome, actor);
       }
       const code = answer.status === 422 ? 'request-conflict' : answer.status === 400 ? 'send-refused' : answer.status === 404 ? 'not-connected'
         : answer.status === 409 && !String(answer.body?.code || '').startsWith('IDEMPOTENCY_') ? 'not-connected' : 'outcome-unknown';
@@ -1118,7 +1160,7 @@ function create({ dir, siteId, site, now = () => Date.now(), sync = { every: SYN
       } catch {}
       if (!details || typeof details !== 'object' || Array.isArray(details)) throw problem('invalid-request');
       const given = name => (typeof details[name] === 'string' ? details[name] : '');
-      const to = given('to'), requestId = given('requestId'), caption = given('caption').trim(), bytes = body.subarray(end + 1);
+      const to = resolveIncomingChat(given('to')), requestId = given('requestId'), caption = given('caption').trim(), bytes = body.subarray(end + 1);
       const name = given('name').replace(/[\u0000-\u001f\\/]/g, ' ').trim().slice(0, SEND_NAME_MAX);
       if (!CHAT.test(to) || !CLIENT.test(requestId) || caption.length > SEND_CAPTION_MAX || !bytes.length) throw problem('invalid-request');
       if (bytes.length > SEND_FILE_MAX) throw problem('too-long');
@@ -1128,7 +1170,7 @@ function create({ dir, siteId, site, now = () => Date.now(), sync = { every: SYN
       const digest = crypto.createHash('sha256').update(JSON.stringify([row.id, to, crypto.createHash('sha256').update(bytes).digest('hex'), name, caption])).digest('hex');
       const earlier = store.request(requestId);
       if (earlier && earlier.digest !== digest) throw problem('request-conflict');
-      if (earlier?.outcome) return JSON.parse(earlier.outcome);
+      if (earlier?.outcome) return maskOutcomeForViewer(JSON.parse(earlier.outcome), actor);
       if (!earlier) store.addRequest(requestId, digest);
       const answer = await ask(config, 'POST', `/api/sessions/${row.session}/messages/send-${type}`,
         { chatId: to, base64: bytes.toString('base64'), mimetype: mime, ...(type === 'document' ? { filename: name || 'file' } : {}), ...(caption ? { caption } : {}) },
@@ -1148,7 +1190,7 @@ function create({ dir, siteId, site, now = () => Date.now(), sync = { every: SYN
           occurredAt: new Date(outcome.timestamp).toISOString(),
         });
         console.log(`wa send ok account=${row.id} file=${type} bytes=${bytes.length}`);
-        return outcome;
+        return maskOutcomeForViewer(outcome, actor);
       }
       const code = answer.status === 422 ? 'request-conflict' : answer.status === 400 || answer.status === 413 ? 'send-refused' : answer.status === 404 ? 'not-connected'
         : answer.status === 409 && !String(answer.body?.code || '').startsWith('IDEMPOTENCY_') ? 'not-connected' : 'outcome-unknown';
@@ -1158,11 +1200,11 @@ function create({ dir, siteId, site, now = () => Date.now(), sync = { every: SYN
     // Sends a file already stored in the shared materials library (/data/materials.db + materials-files/<id>.bin)
     // directly from local disk to OpenWA so the browser never downloads and re-uploads multi-MB assets.
     'POST /api/wa/send-material': async req => {
-      employee(req);
+      const actor = employee(req);
       const config = settings();
       const body = await readJson(req);
       const given = name => (typeof body[name] === 'string' ? body[name] : '');
-      const to = given('to'), requestId = given('requestId'), materialId = given('materialId').trim();
+      const to = resolveIncomingChat(given('to')), requestId = given('requestId'), materialId = given('materialId').trim();
       const caption = given('caption').trim();
       if (!CHAT.test(to) || !CLIENT.test(requestId) || !MATERIAL_ID.test(materialId) || caption.length > SEND_CAPTION_MAX) {
         throw problem('invalid-request');
@@ -1198,7 +1240,7 @@ function create({ dir, siteId, site, now = () => Date.now(), sync = { every: SYN
       const digest = crypto.createHash('sha256').update(JSON.stringify([row.id, to, crypto.createHash('sha256').update(bytes).digest('hex'), name, caption])).digest('hex');
       const earlier = store.request(requestId);
       if (earlier && earlier.digest !== digest) throw problem('request-conflict');
-      if (earlier?.outcome) return JSON.parse(earlier.outcome);
+      if (earlier?.outcome) return maskOutcomeForViewer(JSON.parse(earlier.outcome), actor);
       if (!earlier) store.addRequest(requestId, digest);
       const answer = await ask(config, 'POST', `/api/sessions/${row.session}/messages/send-${type}`,
         { chatId: to, base64: bytes.toString('base64'), mimetype: mime, ...(type === 'document' ? { filename: name || 'file' } : {}), ...(caption ? { caption } : {}) },
@@ -1208,7 +1250,7 @@ function create({ dir, siteId, site, now = () => Date.now(), sync = { every: SYN
         mediaKeep(mediaKey(row.id, to, outcome.messageId), { mime, name, bytes });
         store.finishRequest(requestId, outcome);
         console.log(`wa send ok account=${row.id} file=${type} bytes=${bytes.length} via=material`);
-        return outcome;
+        return maskOutcomeForViewer(outcome, actor);
       }
       const code = answer.status === 422 ? 'request-conflict' : answer.status === 400 || answer.status === 413 ? 'send-refused' : answer.status === 404 ? 'not-connected'
         : answer.status === 409 && !String(answer.body?.code || '').startsWith('IDEMPOTENCY_') ? 'not-connected' : 'outcome-unknown';
@@ -1216,25 +1258,34 @@ function create({ dir, siteId, site, now = () => Date.now(), sync = { every: SYN
       throw problem(code);
     },
     'GET /api/wa/stickers': async req => {
-      employee(req);
+      const actor = employee(req);
+      const vm = piiGuard.getEffectiveViewerMode(dir, actor);
       return {
         ok: true,
         max: STICKER_MAX_COUNT,
         maxBytes: STICKER_MAX_BYTES,
-        stickers: store.stickers().map(presentSticker),
+        stickers: store.stickers().map(r => {
+          const s = presentSticker(r);
+          if (vm.isMasked && s.sourceWa) return { ...s, sourceWa: piiGuard.tokenizeMessageId(dir, s.sourceWa) };
+          return s;
+        }),
       };
     },
     'GET /api/wa/sticker-file': stickerFile,
     'POST /api/wa/stickers/favorite': async req => {
-      employee(req);
+      const actor = employee(req);
+      const vm = piiGuard.getEffectiveViewerMode(dir, actor);
       const body = await readJson(req);
       const given = name => (typeof body[name] === 'string' ? body[name].trim() : '');
-      const account = given('account'), chat = given('chat'), id = given('id');
+      const account = given('account'), chat = resolveIncomingChat(given('chat')), id = resolveIncomingMessageId(given('id'));
       if (!ACCOUNT.test(account) || !CHAT.test(chat) || !MESSAGE.test(id)) throw problem('invalid-request');
       const found = await mediaOf(account, chat, id);
       const saved = saveStickerBytes(found.bytes, found.mime || '', id);
       console.log(`wa sticker favorite ok account=${account} id=${saved.sticker.id} bytes=${saved.sticker.size} added=${saved.added ? 1 : 0}`);
-      return { ok: true, added: saved.added, sticker: saved.sticker };
+      const outSticker = vm.isMasked && saved.sticker?.sourceWa
+        ? { ...saved.sticker, sourceWa: piiGuard.tokenizeMessageId(dir, saved.sticker.sourceWa) }
+        : saved.sticker;
+      return { ok: true, added: saved.added, sticker: outSticker };
     },
     'POST /api/wa/stickers/upload': async req => {
       employee(req);
@@ -1271,8 +1322,8 @@ function create({ dir, siteId, site, now = () => Date.now(), sync = { every: SYN
       const config = settings();
       const body = await readJson(req);
       const given = name => (typeof body[name] === 'string' ? body[name].trim() : '');
-      const to = given('to'), requestId = given('requestId'), stickerId = given('stickerId');
-      const quoteId = given('quotedMessageId');
+      const to = resolveIncomingChat(given('to')), requestId = given('requestId'), stickerId = given('stickerId');
+      const quoteId = resolveIncomingMessageId(given('quotedMessageId'));
       if (!CHAT.test(to) || !CLIENT.test(requestId) || !STICKER_ID.test(stickerId)) throw problem('invalid-request');
       if (quoteId && !MESSAGE.test(quoteId)) throw problem('invalid-request');
       const row = store.account(given('account'));
@@ -1324,7 +1375,7 @@ function create({ dir, siteId, site, now = () => Date.now(), sync = { every: SYN
           occurredAt: new Date(outcome.timestamp).toISOString(),
         });
         console.log(`wa send ok account=${row.id} file=sticker bytes=${bytes.length}${quoteId ? ' reply=1' : ''}`);
-        return outcome;
+        return maskOutcomeForViewer(outcome, actor);
       }
       const upstreamMsg = String(answer.body?.message || '');
       const code = answer.status === 422 ? 'request-conflict'
@@ -1351,7 +1402,7 @@ function create({ dir, siteId, site, now = () => Date.now(), sync = { every: SYN
       return { ok: true, last: store.lastEvent() };
     },
     'GET /api/wa/events': async (req, url) => {
-      employee(req);
+      const actor = employee(req);
       const client = url.searchParams.get('client') || '';
       const after = Number(url.searchParams.get('after') || 0);
       const wait = Math.min(MAX_WAIT_SECONDS, Number(url.searchParams.get('wait') || 0));
@@ -1365,17 +1416,15 @@ function create({ dir, siteId, site, now = () => Date.now(), sync = { every: SYN
           if (after > tail) return { events: [], last: 0, tail, resetCursor: true };
           return null;
         }
-        // A receipt can reach the link before the message it is about — a message that was on the phone already
-        // and is fetched while catching up, or a delivery that was late. The page did not know the message then
-        // and could do nothing with the receipt. So a message of the number says the best receipt the link holds
-        // for it from before.
         const events = rows.map(present).filter(Boolean), own = events.filter(e => e.kind === 'message' && e.fromMe && e.id);
         const receipts = store.receiptsBefore(rows.at(-1).seq, own.map(e => e.id));
         for (const e of own) {
           const status = RECEIPTS_BEFORE.findLast(s => receipts.some(r => r.account === e.account && r.id === e.id && r.seq < e.seq && r.status === s));
           if (status) e.status = status;
         }
-        return { events, last: rows.at(-1).seq };
+        const vm = piiGuard.getEffectiveViewerMode(dir, actor);
+        const outEvents = vm.isMasked ? events.map(e => sanitizeWaEventForViewer(e, vm)) : events;
+        return { events: outEvents, last: rows.at(-1).seq };
       };
       let found = read();
       if (found?.resetCursor && wait > 0 && !draining) {
@@ -1406,8 +1455,8 @@ function create({ dir, siteId, site, now = () => Date.now(), sync = { every: SYN
       const config = settings();
       const body = await readJson(req);
       const account = typeof body.account === 'string' ? body.account : '';
-      const chat = typeof body.chat === 'string' ? body.chat : '';
-      const id = typeof body.id === 'string' ? body.id : '';
+      const chat = resolveIncomingChat(body.chat);
+      const id = resolveIncomingMessageId(body.id);
       const emoji = typeof body.emoji === 'string' ? body.emoji.trim() : null;
       if (!ACCOUNT.test(account) || !CHAT.test(chat) || !MESSAGE.test(id) || emoji === null || emoji.length > 16) throw problem('invalid-request');
       const row = store.account(account);
@@ -1418,20 +1467,21 @@ function create({ dir, siteId, site, now = () => Date.now(), sync = { every: SYN
       throw problem(code);
     },
     'POST /api/wa/forward': async req => {
-      employee(req);
+      const actor = employee(req);
+      const vm = piiGuard.getEffectiveViewerMode(dir, actor);
       const config = settings();
       const body = await readJson(req);
       const account = typeof body.account === 'string' ? body.account : '';
-      const fromChat = typeof body.fromChat === 'string' ? body.fromChat : '';
+      const fromChat = resolveIncomingChat(body.fromChat);
       const rawIds = Array.isArray(body.ids) ? body.ids : (typeof body.id === 'string' ? [body.id] : []);
-      const ids = [...new Set(rawIds.filter(x => typeof x === 'string'))];
+      const ids = [...new Set(rawIds.filter(x => typeof x === 'string').map(x => resolveIncomingMessageId(x)))];
       const rawTargets = Array.isArray(body.toChats) ? body.toChats : [];
-      const toChats = [...new Set(rawTargets.filter(t => typeof t === 'string'))];
-      if (!ACCOUNT.test(account) || !CHAT.test(fromChat) || !ids.length || ids.length > 30 || ids.length !== rawIds.length || !ids.every(x => MESSAGE.test(x)) || !toChats.length || toChats.length > 5 || toChats.length !== rawTargets.length || !toChats.every(t => CHAT.test(t))) throw problem('invalid-request');
+      const resolvedTargets = [...new Set(rawTargets.filter(t => typeof t === 'string').map(t => resolveIncomingChat(t)))];
+      if (!ACCOUNT.test(account) || !CHAT.test(fromChat) || !ids.length || ids.length > 30 || ids.length !== rawIds.length || !ids.every(x => MESSAGE.test(x)) || !resolvedTargets.length || resolvedTargets.length > 5 || resolvedTargets.length !== rawTargets.length || !resolvedTargets.every(t => CHAT.test(t))) throw problem('invalid-request');
       const row = store.account(account);
       if (!row) throw problem('unknown-account');
       const results = [];
-      for (const toChat of toChats) {
+      for (const toChat of resolvedTargets) {
         let okCount = 0, lastErr = '';
         for (const msgId of ids) {
           const answer = await ask(config, 'POST', `/api/sessions/${row.session}/messages/forward`, { fromChatId: fromChat, toChatId: toChat, messageId: msgId });
@@ -1444,7 +1494,8 @@ function create({ dir, siteId, site, now = () => Date.now(), sync = { every: SYN
             lastErr = code;
           }
         }
-        results.push(okCount === ids.length ? { chat: toChat, ok: true } : { chat: toChat, ok: okCount > 0, sent: okCount, total: ids.length, ...(lastErr ? { error: lastErr } : {}) });
+        const outChat = vm.isMasked ? piiGuard.tokenizeChatId(dir, toChat) : toChat;
+        results.push(okCount === ids.length ? { chat: outChat, ok: true } : { chat: outChat, ok: okCount > 0, sent: okCount, total: ids.length, ...(lastErr ? { error: lastErr } : {}) });
       }
       if (results.every(r => !r.ok)) throw problem(results[0].error || 'gateway-failed');
       console.log(`wa forward ok account=${row.id} msgs=${ids.length} sent=${results.filter(r => r.ok).length}/${results.length}`);
@@ -1455,8 +1506,8 @@ function create({ dir, siteId, site, now = () => Date.now(), sync = { every: SYN
       const config = settings();
       const body = await readJson(req);
       const account = typeof body.account === 'string' ? body.account : '';
-      const chat = typeof body.chat === 'string' ? body.chat : '';
-      const id = typeof body.id === 'string' ? body.id : '';
+      const chat = resolveIncomingChat(body.chat);
+      const id = resolveIncomingMessageId(body.id);
       const durationSeconds = body.durationSeconds === undefined ? 604800 : Number(body.durationSeconds);
       if (!ACCOUNT.test(account) || !CHAT.test(chat) || !MESSAGE.test(id) || ![0, 86400, 604800, 2592000].includes(durationSeconds)) throw problem('invalid-request');
       const row = store.account(account);
@@ -1477,8 +1528,8 @@ function create({ dir, siteId, site, now = () => Date.now(), sync = { every: SYN
       const config = settings();
       const body = await readJson(req);
       const account = typeof body.account === 'string' ? body.account : '';
-      const chat = typeof body.chat === 'string' ? body.chat : '';
-      const id = typeof body.id === 'string' ? body.id : '';
+      const chat = resolveIncomingChat(body.chat);
+      const id = resolveIncomingMessageId(body.id);
       if (!ACCOUNT.test(account) || !CHAT.test(chat) || !MESSAGE.test(id)) throw problem('invalid-request');
       const row = store.account(account);
       if (!row) throw problem('unknown-account');
@@ -1496,8 +1547,8 @@ function create({ dir, siteId, site, now = () => Date.now(), sync = { every: SYN
       const config = settings();
       const body = await readJson(req);
       const account = typeof body.account === 'string' ? body.account : '';
-      const chat = typeof body.chat === 'string' ? body.chat : '';
-      const id = typeof body.id === 'string' ? body.id : '';
+      const chat = resolveIncomingChat(body.chat);
+      const id = resolveIncomingMessageId(body.id);
       const star = body.star;
       if (!ACCOUNT.test(account) || !CHAT.test(chat) || !MESSAGE.test(id) || typeof star !== 'boolean') throw problem('invalid-request');
       const row = store.account(account);
@@ -1516,8 +1567,8 @@ function create({ dir, siteId, site, now = () => Date.now(), sync = { every: SYN
       const config = settings();
       const body = await readJson(req);
       const account = typeof body.account === 'string' ? body.account : '';
-      const chat = typeof body.chat === 'string' ? body.chat : '';
-      const id = typeof body.id === 'string' ? body.id : '';
+      const chat = resolveIncomingChat(body.chat);
+      const id = resolveIncomingMessageId(body.id);
       const forEveryone = body.forEveryone;
       if (!ACCOUNT.test(account) || !CHAT.test(chat) || !MESSAGE.test(id) || typeof forEveryone !== 'boolean') throw problem('invalid-request');
       const row = store.account(account);
@@ -1536,8 +1587,8 @@ function create({ dir, siteId, site, now = () => Date.now(), sync = { every: SYN
       const config = settings();
       const body = await readJson(req);
       const account = typeof body.account === 'string' ? body.account : '';
-      const chat = typeof body.chat === 'string' ? body.chat : '';
-      const id = typeof body.id === 'string' ? body.id : '';
+      const chat = resolveIncomingChat(body.chat);
+      const id = resolveIncomingMessageId(body.id);
       const text = typeof body.text === 'string' ? body.text.trim() : '';
       if (!ACCOUNT.test(account) || !CHAT.test(chat) || !MESSAGE.test(id) || !text) throw problem('invalid-request');
       if (text.length > MAX_TEXT) throw problem('too-long');
@@ -1557,7 +1608,7 @@ function create({ dir, siteId, site, now = () => Date.now(), sync = { every: SYN
       const config = settings();
       const body = await readJson(req);
       const account = typeof body.account === 'string' ? body.account : '';
-      const chat = typeof body.chat === 'string' ? body.chat : '';
+      const chat = resolveIncomingChat(body.chat);
       const block = body.block;
       if (!ACCOUNT.test(account) || !DIRECT_CHAT.test(chat) || typeof block !== 'boolean') throw problem('invalid-request');
       const row = store.account(account);
@@ -1576,7 +1627,7 @@ function create({ dir, siteId, site, now = () => Date.now(), sync = { every: SYN
       const config = settings();
       const body = await readJson(req);
       const account = typeof body.account === 'string' ? body.account : '';
-      const chat = typeof body.chat === 'string' ? body.chat : '';
+      const chat = resolveIncomingChat(body.chat);
       const rawName = typeof body.name === 'string' ? body.name.trim() : '';
       if (!ACCOUNT.test(account) || !DIRECT_CHAT.test(chat) || !rawName) throw problem('invalid-request');
       if (rawName.length > CONTACT_NAME_MAX) throw problem('too-long');
@@ -1584,7 +1635,7 @@ function create({ dir, siteId, site, now = () => Date.now(), sync = { every: SYN
       if (!row) throw problem('unknown-account');
       // OpenWA's whatsapp-web.js adapter passes userPart(contactId) as phoneNumber to saveOrEditAddressbookContact,
       // so @lid chats MUST be resolved to a real phone number before calling PUT /contacts/:contactId.
-      let num = digits(body.phone);
+      let num = piiGuard.isMaskedPlaceholder(body.phone) ? '' : digits(body.phone);
       if (num.length < 7 && chat.endsWith('@c.us')) num = digits(chat.split('@')[0]);
       if (num.length < 7 && chat.endsWith('@lid')) {
         const lookup = await ask(config, 'GET', `/api/sessions/${row.session}/contacts/${encodeURIComponent(chat)}`);
@@ -1604,7 +1655,8 @@ function create({ dir, siteId, site, now = () => Date.now(), sync = { every: SYN
       throw problem(mapWaProblem(answer));
     },
     'GET /api/wa/labels': async (req, url) => {
-      employee(req);
+      const actor = employee(req);
+      const vm = piiGuard.getEffectiveViewerMode(dir, actor);
       const config = settings();
       const account = url.searchParams.get('account') || '';
       const includeChats = url.searchParams.get('chats') !== '0';
@@ -1630,7 +1682,7 @@ function create({ dir, siteId, site, now = () => Date.now(), sync = { every: SYN
             if (ch.status === 200 && Array.isArray(ch.body)) {
               chats = ch.body
                 .filter(c => c && !c.isGroup && (c.kind || 'individual') === 'individual' && typeof c.id === 'string' && DIRECT_CHAT.test(c.id))
-                .map(c => c.id);
+                .map(c => (vm.isMasked ? piiGuard.tokenizeChatId(dir, c.id) : c.id));
             }
           } catch {}
         }
@@ -1644,7 +1696,7 @@ function create({ dir, siteId, site, now = () => Date.now(), sync = { every: SYN
       const config = settings();
       const body = await readJson(req);
       const account = typeof body.account === 'string' ? body.account : '';
-      const chat = typeof body.chat === 'string' ? body.chat : '';
+      const chat = resolveIncomingChat(body.chat);
       const labelId = typeof body.labelId === 'string' ? body.labelId.trim() : '';
       const add = body.add;
       if (!ACCOUNT.test(account) || !CHAT.test(chat) || !LABEL_ID.test(labelId) || typeof add !== 'boolean') throw problem('invalid-request');
@@ -1665,7 +1717,7 @@ function create({ dir, siteId, site, now = () => Date.now(), sync = { every: SYN
       const config = settings();
       const body = await readJson(req);
       const account = typeof body.account === 'string' ? body.account : '';
-      const chat = typeof body.chat === 'string' ? body.chat : '';
+      const chat = resolveIncomingChat(body.chat);
       const archive = body.archive;
       if (!ACCOUNT.test(account) || !CHAT.test(chat) || typeof archive !== 'boolean') throw problem('invalid-request');
       const row = store.account(account);
@@ -1684,7 +1736,7 @@ function create({ dir, siteId, site, now = () => Date.now(), sync = { every: SYN
       const config = settings();
       const body = await readJson(req);
       const account = typeof body.account === 'string' ? body.account : '';
-      const chat = typeof body.chat === 'string' ? body.chat : '';
+      const chat = resolveIncomingChat(body.chat);
       const muted = body.muted;
       if (!ACCOUNT.test(account) || !CHAT.test(chat) || typeof muted !== 'boolean') throw problem('invalid-request');
       let targetUntil = null;
@@ -1713,7 +1765,7 @@ function create({ dir, siteId, site, now = () => Date.now(), sync = { every: SYN
       const config = settings();
       const body = await readJson(req);
       const account = typeof body.account === 'string' ? body.account : '';
-      const chat = typeof body.chat === 'string' ? body.chat : '';
+      const chat = resolveIncomingChat(body.chat);
       const unread = body.unread;
       if (!ACCOUNT.test(account) || !CHAT.test(chat) || typeof unread !== 'boolean') throw problem('invalid-request');
       const row = store.account(account);
@@ -1733,7 +1785,7 @@ function create({ dir, siteId, site, now = () => Date.now(), sync = { every: SYN
       const config = settings();
       const body = await readJson(req);
       const account = typeof body.account === 'string' ? body.account : '';
-      const chat = typeof body.chat === 'string' ? body.chat : '';
+      const chat = resolveIncomingChat(body.chat);
       if (!ACCOUNT.test(account) || !CHAT.test(chat)) throw problem('invalid-request');
       const row = store.account(account);
       if (!row) throw problem('unknown-account');
@@ -1750,7 +1802,7 @@ function create({ dir, siteId, site, now = () => Date.now(), sync = { every: SYN
       const config = settings();
       const body = await readJson(req);
       const account = typeof body.account === 'string' ? body.account : '';
-      const chat = typeof body.chat === 'string' ? body.chat : '';
+      const chat = resolveIncomingChat(body.chat);
       if (!ACCOUNT.test(account) || !CHAT.test(chat)) throw problem('invalid-request');
       const row = store.account(account);
       if (!row) throw problem('unknown-account');
@@ -1768,7 +1820,7 @@ function create({ dir, siteId, site, now = () => Date.now(), sync = { every: SYN
       const config = settings();
       const body = await readJson(req);
       const account = typeof body.account === 'string' ? body.account : '';
-      const chat = typeof body.chat === 'string' ? body.chat : '';
+      const chat = resolveIncomingChat(body.chat);
       const pin = body.pin;
       if (!ACCOUNT.test(account) || !CHAT.test(chat) || typeof pin !== 'boolean') throw problem('invalid-request');
       const row = store.account(account);
@@ -1784,19 +1836,27 @@ function create({ dir, siteId, site, now = () => Date.now(), sync = { every: SYN
       throw problem(code);
     },
     'GET /api/wa/pins': async (req, url) => {
-      signedIn(req);
+      const actor = signedIn(req);
+      const vm = piiGuard.getEffectiveViewerMode(dir, actor);
+      const mapId = id => (vm.isMasked ? piiGuard.tokenizeChatId(dir, id) : id);
+      const mapObj = obj => {
+        if (!vm.isMasked || !obj) return obj;
+        const out = {};
+        for (const [k, v] of Object.entries(obj)) out[mapId(k)] = v;
+        return out;
+      };
       const config = loadConfig();
       const accounts = {};
       const states = {};
       const rows = store.accounts();
       for (const row of rows) {
-        const pinned = store.pinnedChats(row.id);
+        const pinned = store.pinnedChats(row.id).map(mapId);
         accounts[row.id] = pinned;
         states[row.id] = {
           pinned,
-          archived: store.archivedChats(row.id),
-          muted: store.mutedChats(row.id),
-          unread: store.unreadChats(row.id),
+          archived: store.archivedChats(row.id).map(mapId),
+          muted: store.mutedChats(row.id).map(mapId),
+          unread: mapObj(store.unreadChats(row.id)),
           muteExpiration: {},
         };
       }
@@ -1822,8 +1882,14 @@ function create({ dir, siteId, site, now = () => Date.now(), sync = { every: SYN
               if (u > 0) liveUnread[id] = u;
             }
             store.reconcileAccountStates(row.id, { pinnedIds: livePinned, archivedIds: liveArchived, mutedIds: liveMuted, unreadMap: liveUnread });
-            accounts[row.id] = livePinned;
-            states[row.id] = { pinned: livePinned, archived: liveArchived, muted: liveMuted, unread: liveUnread, muteExpiration: liveMuteExp };
+            accounts[row.id] = livePinned.map(mapId);
+            states[row.id] = {
+              pinned: livePinned.map(mapId),
+              archived: liveArchived.map(mapId),
+              muted: liveMuted.map(mapId),
+              unread: mapObj(liveUnread),
+              muteExpiration: mapObj(liveMuteExp),
+            };
           } catch {}
         }
       }
@@ -1839,7 +1905,8 @@ function create({ dir, siteId, site, now = () => Date.now(), sync = { every: SYN
       return { ok: true, started: true };
     },
     'POST /api/wa/check-number': async req => {
-      employee(req);
+      const actor = employee(req);
+      const vm = piiGuard.getEffectiveViewerMode(dir, actor);
       const config = settings();
       const body = await readJson(req);
       const account = typeof body.account === 'string' ? body.account : '';
@@ -1847,8 +1914,18 @@ function create({ dir, siteId, site, now = () => Date.now(), sync = { every: SYN
       if (!ACCOUNT.test(account) || numDigits.length < 7 || numDigits.length > 15) throw problem('invalid-request');
       const row = store.account(account);
       if (!row) throw problem('unknown-account');
+      const formatCheckOut = (res, cached) => {
+        if (!vm.isMasked || !res?.whatsappId) return { ...res, cached };
+        const tok = piiGuard.tokenizeChatId(dir, res.whatsappId);
+        return {
+          ...res,
+          whatsappId: tok,
+          avatarUrl: `/api/wa/avatar?account=${encodeURIComponent(row.id)}&chat=${encodeURIComponent(tok)}`,
+          cached,
+        };
+      };
       const t = now(), cacheKey = `${row.id}:${numDigits}`, hit = checkCache.get(cacheKey);
-      if (hit && t - hit.at < CHECK_CACHE_MS) return { ...hit.result, cached: true };
+      if (hit && t - hit.at < CHECK_CACHE_MS) return formatCheckOut(hit.result, true);
       while (checkTimestamps.length && t - checkTimestamps[0] >= CHECK_WINDOW_MS) checkTimestamps.shift();
       if (checkTimestamps.length >= CHECK_MAX_PER_MIN) throw problem('rate-limited');
       checkTimestamps.push(t);
@@ -1880,12 +1957,27 @@ function create({ dir, siteId, site, now = () => Date.now(), sync = { every: SYN
       }
       checkCache.set(cacheKey, { at: t, result });
       console.log(`wa check ok account=${row.id} exists=${exists ? 1 : 0}`);
-      return { ...result, cached: false };
+      return formatCheckOut(result, false);
     },
     'GET /api/wa/media': media,
     'GET /api/wa/avatar': avatar,
     'GET /api/wa/group': async (req, url) => {
-      signedIn(req);
+      const actor = signedIn(req);
+      const vm = piiGuard.getEffectiveViewerMode(dir, actor);
+      const maskGroupOut = (res, cached) => {
+        if (!vm.isMasked) return { ...res, cached };
+        return {
+          ...res,
+          description: vm.bodyMasking ? piiGuard.maskBodyText(res.description) : res.description,
+          participants: (res.participants || []).map(p => ({
+            ...p,
+            id: piiGuard.tokenizeChatId(dir, p.id),
+            number: p.number ? piiGuard.maskPhone(p.number) : '',
+            name: piiGuard.maskDisplayName(p.name, { fallbackPhone: p.number }),
+          })),
+          cached,
+        };
+      };
       const config = settings();
       const account = url.searchParams.get('account') || '';
       const chat = url.searchParams.get('chat') || '';
@@ -1895,7 +1987,7 @@ function create({ dir, siteId, site, now = () => Date.now(), sync = { every: SYN
       if (!row) throw problem('unknown-account');
       const t = now(), cacheKey = `${row.id}:${chat}`, hit = groupInfoCache.get(cacheKey);
       if (hit && ((!wantRefresh && t - hit.at < GROUP_INFO_CACHE_MS) || (wantRefresh && t - hit.at < GROUP_INFO_REFRESH_COOLDOWN_MS))) {
-        return { ...hit.result, cached: true };
+        return maskGroupOut(hit.result, true);
       }
       const answer = await ask(config, 'GET', `/api/sessions/${row.session}/groups/${encodeURIComponent(chat)}`);
       if (answer.status === 409 || (answer.status === 400 && /not started|not connected|not ready/i.test(String(answer.body?.message || '')))) throw problem('not-connected');
@@ -1935,7 +2027,7 @@ function create({ dir, siteId, site, now = () => Date.now(), sync = { every: SYN
       }
       groupInfoCache.set(cacheKey, { at: t, result });
       console.log(`wa group-info ok account=${row.id} members=${result.participantCount}`);
-      return { ...result, cached: false };
+      return maskGroupOut(result, false);
     },
     'POST /api/wa/transcribe': transcribe,
 

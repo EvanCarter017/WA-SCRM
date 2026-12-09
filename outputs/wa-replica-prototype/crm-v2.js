@@ -107,6 +107,11 @@
     stores: [],
     userBindings: [],
     omsConfigured: false,
+    piiStatus: { masked: false, crossIsolated: false, bodyMasking: false, tempUnlockUntil: null, exempt: false },
+    blockedPiiSearch: false,
+    masterPii: null,
+    masterPiiLoading: false,
+    masterPiiError: '',
     // Unified customer list filters & ergonomics
     filter: 'all',
     tier: 'all',
@@ -434,7 +439,9 @@
   function localBridgeMatchesCustomer(localC, crmC) {
     if (!localC || !crmC) return false;
     if (localC._crmId && String(localC._crmId) === String(crmC.id)) return true;
-    const ld = phoneDigitsOf(localC.phone || (String(localC.waChat || '').endsWith('@lid') ? '' : String(localC.waChat || '').split('@')[0]));
+    const lw = String(localC.waChat || '').trim();
+    if (lw && Array.isArray(crmC.waTouchpoints) && crmC.waTouchpoints.some((w) => w && String(w.waChatId || '').trim() === lw)) return true;
+    const ld = phoneDigitsOf(localC.phone || (lw.endsWith('@lid') || /^wac_[a-f0-9]{24}$/i.test(lw) ? '' : lw.split('@')[0]));
     if (ld.length >= 7) {
       const pool = [crmC.primaryPhone, ...(crmC.phones || [])].map(phoneDigitsOf).filter((x) => x.length >= 7);
       if (pool.some((pd) => pd === ld || (pd.length >= 10 && ld.length >= 10 && pd.slice(-10) === ld.slice(-10)))) return true;
@@ -541,24 +548,65 @@
     return `<div class="crm2-muted">广告归因：${esc(parts.join(' · '))}</div>`;
   }
 
-  function openWhatsAppForCustomer(c) {
+  async function openWhatsAppForCustomer(c) {
     const phone = c?.primaryPhone || (Array.isArray(c?.phones) && c.phones[0]) || '';
-    if (!phone) {
+    if (!phone && !c?.id) {
       showMsg('该客户暂未留手机号，无法发起 WhatsApp 会话');
       return;
     }
     closeProfile();
-    const params = new URLSearchParams({ phone });
-    if (c.name) params.set('name', c.name);
-    const email = c.primaryEmail || (Array.isArray(c.emails) && c.emails[0]) || '';
-    if (email) params.set('email', email);
     const domain = (Array.isArray(c.storeDomains) && c.storeDomains[0]) || (Array.isArray(c.stores) && c.stores[0]?.storeDomain) || '';
-    if (domain) params.set('store', domain);
     const fpWithAttr = Array.isArray(c.fingerprints)
       ? (c.fingerprints.find((f) => f?.attributionNorm?.channel) || c.fingerprints.find((f) => f?.attribution))
       : null;
     const attr = c.attribution || fpWithAttr?.attributionNorm || fpWithAttr?.attribution || null;
     const srcVal = c.sourceChannel || attr?.channel || attr?.source || attr?.lastTouchSource || attr?.firstTouchSource || attr?.utmSource || '';
+
+    if (typeof window.WA_OPEN_CRM_WA_TARGET === 'function') {
+      const localMatch = typeof window.WA_FIND_LOCAL_CUSTOMER === 'function' ? window.WA_FIND_LOCAL_CUSTOMER(c) : null;
+      if (localMatch && window.WA_OPEN_CRM_WA_TARGET({
+        customerId: c.id || localMatch._crmId || '',
+        waChat: localMatch.waChat || '',
+        phone: localMatch.phone || phone,
+        email: localMatch.email || c.primaryEmail || '',
+        name: localMatch.name || c.name || '',
+        storeDomain: domain,
+        source: srcVal,
+      })) {
+        return;
+      }
+      if (isPiiMasked() && c?.id) {
+        try {
+          const res = await api(`/api/crm/customers/${encodeURIComponent(c.id)}/wa-target`, { method: 'POST', body: {} });
+          if (res?.waChat && window.WA_OPEN_CRM_WA_TARGET({
+            customerId: c.id,
+            waChat: res.waChat,
+            phone: res.phone || phone,
+            email: res.email || c.primaryEmail || '',
+            name: res.name || c.name || '',
+            storeDomain: domain,
+            source: srcVal,
+          })) {
+            return;
+          }
+          showMsg('该客户暂未留手机号，无法发起 WhatsApp 会话');
+          return;
+        } catch (err) {
+          showMsg(err?.message || '无法发起 WhatsApp 会话');
+          return;
+        }
+      }
+    }
+
+    if (!phone) {
+      showMsg('该客户暂未留手机号，无法发起 WhatsApp 会话');
+      return;
+    }
+    const params = new URLSearchParams({ phone });
+    if (c.name) params.set('name', c.name);
+    const email = c.primaryEmail || (Array.isArray(c.emails) && c.emails[0]) || '';
+    if (email) params.set('email', email);
+    if (domain) params.set('store', domain);
     if (srcVal) params.set('source', srcVal);
     if (attr?.medium) params.set('medium', attr.medium);
     if (attr?.placement) params.set('placement', attr.placement);
@@ -625,6 +673,27 @@
         btn.innerHTML = `<span>待跟进</span><span class="crm2-trigger-badge" data-crm2-badge>${alertCount}</span>`;
       } else {
         btn.hidden = true;
+      }
+    }
+    // Agent topbar indicator when temporary supervisor plaintext unlock is active
+    const agentTopHost = document.querySelector('#app-shell .top-actions');
+    if (agentTopHost && state.user?.role === 'agent') {
+      let unlockEl = agentTopHost.querySelector('[data-crm2-pii-unlock-pill]');
+      const untilIso = state.piiStatus?.tempUnlockUntil || null;
+      const remMs = untilIso ? (Date.parse(untilIso) - Date.now()) : 0;
+      if (untilIso && remMs > 0) {
+        if (!unlockEl) {
+          unlockEl = document.createElement('span');
+          unlockEl.className = 'crm2-pii-unlock-pill';
+          unlockEl.dataset.crm2PiiUnlockPill = '1';
+          agentTopHost.prepend(unlockEl);
+        }
+        const remMins = Math.max(1, Math.ceil(remMs / 60000));
+        unlockEl.hidden = false;
+        unlockEl.title = `主管临时明文查看授权生效中，到期时间：${fmtTime(untilIso)}（到期自动恢复脱敏）`;
+        unlockEl.textContent = `临时明文授权 · 剩余 ${remMins} 分`;
+      } else if (unlockEl) {
+        unlockEl.hidden = true;
       }
     }
   }
@@ -740,9 +809,13 @@
 
   async function syncServerQueryFallback(queryStr) {
     const q = String(queryStr || '').trim();
-    if (!q || (!q.includes('#') && !/\d{3,}/.test(q))) {
+    if (!q || (!q.includes('#') && !q.includes('@') && !/\d{3,}/.test(q))) {
       state.serverQueryKey = '';
       state.serverQueryIds = null;
+      if (state.blockedPiiSearch) {
+        state.blockedPiiSearch = false;
+        renderUnifiedCustomerTables();
+      }
       return;
     }
     try {
@@ -750,15 +823,18 @@
       if (state.q !== q) return;
       state.serverQueryKey = q;
       state.serverQueryIds = new Set((res.items || []).map((x) => x.id));
+      state.blockedPiiSearch = Boolean(res.blockedPiiSearch);
       applyLocalFiltersAndSort(false);
     } catch {}
   }
 
   // Single-source-of-truth grade index (tier & customerStatus) synced with agent inbox UI
-  let gradeIdx = { byDigits: new Map(), byEmail: new Map(), byLegacy: new Map() };
+  let gradeIdx = { byId: new Map(), byWaChat: new Map(), byDigits: new Map(), byEmail: new Map(), byLegacy: new Map() };
   let lastGradeSig = '';
 
   function rebuildGradeIndex(notify = true) {
+    const byId = new Map();
+    const byWaChat = new Map();
     const byDigits = new Map();
     const byEmail = new Map();
     const byLegacy = new Map();
@@ -771,6 +847,7 @@
         customerStatus: STATUS_DEFS.some(([id]) => id === c.customerStatus) ? c.customerStatus : '',
         coAgents: Array.isArray(c.coAgents) ? c.coAgents : [],
       };
+      byId.set(c.id, entry);
       sigParts.push(`${c.id}:${entry.tier}:${entry.customerStatus}:${entry.coAgents.map((a) => a.siteId).join(',')}`);
       for (const p of [c.primaryPhone, ...(c.phones || [])]) {
         const d = phoneDigitsOf(p);
@@ -785,13 +862,14 @@
         if (c.legacySite) byLegacy.set(`${c.legacySite}:${c.legacyCustomerId}`, entry);
       }
       for (const w of c.waTouchpoints || []) {
+        if (w?.waChatId) byWaChat.set(String(w.waChatId).trim(), entry);
         if (w?.legacyCustomerId) {
           byLegacy.set(String(w.legacyCustomerId), entry);
           if (w.siteId) byLegacy.set(`${w.siteId}:${w.legacyCustomerId}`, entry);
         }
       }
     }
-    gradeIdx = { byDigits, byEmail, byLegacy };
+    gradeIdx = { byId, byWaChat, byDigits, byEmail, byLegacy };
     const sig = sigParts.join('|');
     if (notify && state.customersLoaded && sig !== lastGradeSig) {
       lastGradeSig = sig;
@@ -804,14 +882,17 @@
   function getGradeByIdentity(identity) {
     if (!state.customersLoaded || !identity || typeof identity !== 'object') return null;
     if (identity.isGroup || identity.chatType === 'group') return null;
+    const directCid = String(identity._crmId || identity.crmId || '').trim();
+    if (directCid && gradeIdx.byId.has(directCid)) return gradeIdx.byId.get(directCid);
     const waChat = String(identity.waChat || '').trim();
     if (waChat && /@(g\.us|broadcast)$/i.test(waChat)) return null;
+    if (waChat && gradeIdx.byWaChat.has(waChat)) return gradeIdx.byWaChat.get(waChat);
     const rawPhone = String(identity.phone || identity.primaryPhone || '').trim();
     if (rawPhone) {
       const d = phoneDigitsOf(rawPhone);
       if (d.length >= 7 && gradeIdx.byDigits.has(d)) return gradeIdx.byDigits.get(d);
     }
-    if (waChat && !waChat.endsWith('@lid')) {
+    if (waChat && !waChat.endsWith('@lid') && !/^wac_[a-f0-9]{24}$/i.test(waChat)) {
       const d = phoneDigitsOf(waChat.split('@')[0]);
       if (d.length >= 7 && gradeIdx.byDigits.has(d)) return gradeIdx.byDigits.get(d);
     }
@@ -923,6 +1004,14 @@
 
   function isSupervisorOrAdmin() {
     return state.user?.role === 'admin' || state.user?.role === 'supervisor';
+  }
+
+  function isPiiMasked() {
+    return Boolean(!isSupervisorOrAdmin() && state.piiStatus?.masked);
+  }
+
+  function isCrossIsolated() {
+    return Boolean(!isSupervisorOrAdmin() && state.piiStatus?.crossIsolated);
   }
 
   function agentOptionList() {
@@ -1304,7 +1393,13 @@
 
         let cid = localC._crmId || getGradeByIdentity(localC)?.id || null;
         if (!cid) {
-          const found = await lookupByIdentity({ phone: cleanPhone, email: cleanEmail, legacyId: localC.id || '' });
+          const found = await lookupByIdentity({
+            customerId: localC._crmId || '',
+            waChat,
+            phone: cleanPhone,
+            email: cleanEmail,
+            legacyId: localC.id || '',
+          });
           if (found?.id) cid = found.id;
         }
         if (!cid && (cleanPhone || cleanEmail.includes('@'))) {
@@ -2134,8 +2229,8 @@
               </div>
               <div class="crm2-hero-sub">
                 <span>${esc(c.primaryPhone || (c.phones.length ? c.phones[0] : '无手机号'))}</span>
-                ${c.primaryPhone ? `<button type="button" class="crm2-btn crm2-btn-xs crm2-btn-ghost" data-crm2-copy="${esc(c.primaryPhone)}">复制</button>` : ''}
-                ${c.primaryEmail ? `<span>·</span><span class="crm2-hero-email">${esc(c.primaryEmail)}</span><button type="button" class="crm2-btn crm2-btn-xs crm2-btn-ghost" data-crm2-copy="${esc(c.primaryEmail)}">复制</button>` : ''}
+                ${c.primaryPhone && !isPiiMasked() ? `<button type="button" class="crm2-btn crm2-btn-xs crm2-btn-ghost" data-crm2-copy="${esc(c.primaryPhone)}">复制</button>` : ''}
+                ${c.primaryEmail ? `<span>·</span><span class="crm2-hero-email">${esc(c.primaryEmail)}</span>${!isPiiMasked() ? `<button type="button" class="crm2-btn crm2-btn-xs crm2-btn-ghost" data-crm2-copy="${esc(c.primaryEmail)}">复制</button>` : ''}` : ''}
                 <span>·</span>
                 <span>语言：${esc(c.language || '—')}</span>
                 <span>·</span>
@@ -2240,7 +2335,9 @@
             </label>
             ${(() => {
               const myKey = c.myProfile?.agentSite || '';
-              const peers = (c.agentProfiles || []).filter((p) => (isSupervisorOrAdmin() || p.agentSite !== myKey) && (p.aliasName || p.notes || (p.tags && p.tags.length)));
+              const peers = isCrossIsolated()
+                ? []
+                : (c.agentProfiles || []).filter((p) => (isSupervisorOrAdmin() || p.agentSite !== myKey) && (p.aliasName || p.notes || (p.tags && p.tags.length)));
               const sysTags = !isSupervisorOrAdmin() && (c.systemTags || []).length
                 ? `<div class="crm2-peer-item"><strong>系统 / 公共标签</strong><div class="crm2-row-tags">${c.systemTags.map((tg) => `<span class="crm2-tag">${esc(tg)}</span>`).join('')}</div></div>`
                 : '';
@@ -2374,7 +2471,7 @@
             <div class="crm2-atomic-item"><span>手机号</span><strong>${esc(c.phones.join(' / ') || '未留手机号')}</strong></div>
             <div class="crm2-atomic-item"><span>邮箱</span><strong>${esc(c.emails.join(' / ') || '未留邮箱')}</strong></div>
             <div class="crm2-atomic-item"><span>涉及站点投手</span><strong>${esc(buyersLabel)}</strong></div>
-            <div class="crm2-atomic-item"><span>共跟客服</span><strong>${(c.coAgents || []).length ? (c.coAgents || []).map((a) => `<span class="crm2-coagent-chip">${esc(a.name || a.siteId)}${a.hasWa ? '·WA' : ''}${a.hasStore ? '·站' : ''}</span>`).join(' ') : '—'}</strong></div>
+            ${isCrossIsolated() ? '' : `<div class="crm2-atomic-item"><span>共跟客服</span><strong>${(c.coAgents || []).length ? (c.coAgents || []).map((a) => `<span class="crm2-coagent-chip">${esc(a.name || a.siteId)}${a.hasWa ? '·WA' : ''}${a.hasStore ? '·站' : ''}</span>`).join(' ') : '—'}</strong></div>`}
             <div class="crm2-atomic-item"><span>地址</span><strong>${esc(addrLine || '未采集')}</strong></div>
             <div class="crm2-atomic-item"><span>邮编</span><strong>${esc(postalCode || '未采集')}</strong></div>
             <div class="crm2-atomic-item"><span>进站时间</span><strong>首访：${esc(fmtTime(firstVisitIso))}${lastVisitIso ? ' · 复访：' + esc(fmtTime(lastVisitIso)) : ''}</strong></div>
@@ -2574,7 +2671,12 @@
       m.hidden = false;
       const inp = document.getElementById('crm2-link-q');
       inp.value = '';
-      document.getElementById('crm2-link-results').innerHTML = '<div class="crm2-muted">请输入单号、邮箱或手机号搜索待关联客户</div>';
+      inp.placeholder = isPiiMasked()
+        ? '输入订单号（如 #DH-10982）、客户姓名或手机后 4 位'
+        : '输入订单号（如 #DH-10982）或买家邮箱 / 手机号';
+      document.getElementById('crm2-link-results').innerHTML = isPiiMasked()
+        ? '<div class="crm2-muted">请输入订单号、客户姓名或手机后 4 位搜索待关联客户</div>'
+        : '<div class="crm2-muted">请输入单号、邮箱或手机号搜索待关联客户</div>';
       inp.focus();
     });
     box.querySelector('#crm2-btn-refresh-fp')?.addEventListener('click', async (e) => {
@@ -2847,6 +2949,10 @@
     out.innerHTML = '<div class="crm2-muted">搜索中…</div>';
     try {
       const res = await api(`/api/crm/identities/search?q=${encodeURIComponent(q)}`);
+      if (res.blockedPiiSearch) {
+        out.innerHTML = '<div class="crm2-pii-search-notice">隐私保护模式下不支持按完整手机号或邮箱反查，请使用订单号、客户姓名或手机后 4 位搜索。</div>';
+        return;
+      }
       const items = (res.items || []).filter((x) => x.customerId !== state.selectedId);
       if (!items.length) {
         out.innerHTML = '<div class="crm2-muted">未找到匹配的候选客户</div>';
@@ -3053,6 +3159,10 @@
   }
 
   function exportCustomersCsv() {
+    if (isPiiMasked()) {
+      showMsg('隐私保护模式下禁止导出客户列表');
+      return;
+    }
     const items = state.customers || [];
     if (!items.length) {
       showMsg('当前没有可导出的客户');
@@ -3225,7 +3335,10 @@
     const sortOpts = SORT_DEFS
       .map(([id, lbl]) => `<option value="${id}" ${state.sort === id ? 'selected' : ''}>${esc(lbl)}</option>`)
       .join('');
-    const kpiCardsHtml = SIGNAL_KPI_DEFS.map(([id, lbl, tone]) => `
+    const visibleSignalDefs = isCrossIsolated()
+      ? SIGNAL_KPI_DEFS.filter(([id]) => id !== 'cross_store')
+      : SIGNAL_KPI_DEFS;
+    const kpiCardsHtml = visibleSignalDefs.map(([id, lbl, tone]) => `
       <button type="button" class="crm2-kpi-card ${tone}${state.filter === id ? ' active' : ''}" data-crm2-main-filter="${id}">
         <span class="crm2-kpi-meta">
           <span class="crm2-kpi-lbl">${lbl}</span>
@@ -3252,7 +3365,7 @@
           ${scope === 'agent' ? '<button type="button" class="crm2-btn crm2-btn-soft" data-crm2-go-followups>跟进闭环</button>' : ''}
           ${canRunAdminSync() ? '<button type="button" class="crm2-btn" data-crm2-oms-catchup>同步订单</button>' : ''}
           ${state.user?.role === 'admin' ? '<button type="button" class="crm2-btn" data-crm2-open-binds>站点绑定</button>' : ''}
-          <button type="button" class="crm2-btn" data-crm2-export-csv>导出</button>
+          ${isPiiMasked() ? '' : '<button type="button" class="crm2-btn" data-crm2-export-csv>导出</button>'}
           <button type="button" class="crm2-btn" data-crm2-main-refresh data-crm2-tip="重新拉取最新数据">刷新</button>
           <button type="button" class="crm2-btn crm2-btn-primary" data-crm2-main-add>+ 新增客户</button>
         </div>
@@ -3262,7 +3375,7 @@
         <div class="crm2-main-filter-row">
           <div class="crm2-search-wrap">
             <span class="crm2-search-ico" aria-hidden="true">⌕</span>
-            <input type="text" class="crm2-input crm2-main-search" data-crm2-main-search value="${esc(state.q)}" placeholder="搜索姓名 / 手机 / 邮箱 / 单号">
+            <input type="text" class="crm2-input crm2-main-search" data-crm2-main-search value="${esc(state.q)}" placeholder="${isPiiMasked() ? '搜索姓名 / 订单号 / 手机后4位 / 邮编 / 地址' : '搜索姓名 / 手机 / 邮箱 / 单号'}">
             <kbd class="crm2-search-kbd" data-crm2-search-kbd ${state.q ? 'hidden' : ''}>/</kbd>
             <button type="button" class="crm2-search-clear" data-crm2-search-clear aria-label="清空搜索" ${state.q ? '' : 'hidden'}>×</button>
           </div>
@@ -3612,6 +3725,8 @@
     const allPageChecked = pageItems.length > 0 && pageItems.every((c) => state.selectedIds.has(c.id));
     const mode = state.viewMode || 'standard';
     const isCompact = state.density === 'compact';
+    const piiMasked = isPiiMasked();
+    const crossIso = isCrossIsolated();
 
     let headCells = [];
     if (mode === 'standard') {
@@ -3620,7 +3735,7 @@
         `<th scope="col" class="crm2-sticky-col">${sortThHtml('姓名 / 标签', 'name_asc', 'name_desc')}</th>`,
         `<th scope="col">${sortThHtml('等级 / 状态', 'tier_asc', 'tier_desc')}</th>`,
         `<th scope="col">联系方式</th>`,
-        `<th scope="col">来源 / 共跟 / 邮编</th>`,
+        `<th scope="col">${crossIso ? '来源 / 邮编' : '来源 / 共跟 / 邮编'}</th>`,
         `<th scope="col">${sortThHtml('站内行为 / 进站时间', 'first_visit_asc', 'last_visit_desc')}</th>`,
         `<th scope="col">${sortThHtml('订单 / 消费', 'spent_asc', 'spent_desc')}</th>`,
         `<th scope="col" class="crm2-sticky-right">操作</th>`,
@@ -3630,7 +3745,7 @@
         `<th scope="col" class="crm2-sticky-chk"><input type="checkbox" data-crm2-select-all aria-label="全选本页客户" ${allPageChecked ? 'checked' : ''}></th>`,
         `<th scope="col" class="crm2-sticky-col">${sortThHtml('姓名', 'name_asc', 'name_desc')}</th>`,
         `<th scope="col">${sortThHtml('等级', 'tier_asc', 'tier_desc')}</th>`,
-        `<th scope="col">来源 / 共跟</th>`,
+        `<th scope="col">${crossIso ? '来源' : '来源 / 共跟'}</th>`,
         `<th scope="col">${sortThHtml('进站时间', 'first_visit_asc', 'last_visit_desc')}</th>`,
         `<th scope="col">关注商品</th>`,
         `<th scope="col">购物车商品</th>`,
@@ -3647,7 +3762,7 @@
         `<th scope="col">标签</th>`,
         `<th scope="col">手机号</th>`,
         `<th scope="col">邮箱</th>`,
-        `<th scope="col">来源 / 共跟</th>`,
+        `<th scope="col">${crossIso ? '来源' : '来源 / 共跟'}</th>`,
         `<th scope="col">地址</th>`,
         `<th scope="col">邮编</th>`,
         `<th scope="col">客户生日</th>`,
@@ -3671,7 +3786,7 @@
             isOpen ? 'is-active-drawer' : '',
           ].filter(Boolean).join(' ');
           const badgeHtml = [
-            c.isCrossStore ? '<span class="crm2-pill is-cross">跨站</span>' : '',
+            !crossIso && c.isCrossStore ? '<span class="crm2-pill is-cross">跨站</span>' : '',
             c.isEmailOnly ? '<span class="crm2-pill is-email-sm">仅邮箱</span>' : '',
             ...(c.badges || []).map((b) => `<span class="crm2-pill is-${esc(b.kind)}">${esc(b.text)}</span>`),
           ].filter(Boolean).join('');
@@ -3725,17 +3840,17 @@
                 <div class="crm2-contact-stack">
                   <div class="crm2-contact-line">
                     <span class="crm2-contact-txt" title="${esc(c.primaryPhone || '')}">${esc(c.primaryPhone || '—')}</span>
-                    ${c.primaryPhone ? `<button type="button" class="crm2-copy-mini" data-crm2-copy="${esc(c.primaryPhone)}">复制</button>` : ''}
+                    ${c.primaryPhone && !piiMasked ? `<button type="button" class="crm2-copy-mini" data-crm2-copy="${esc(c.primaryPhone)}">复制</button>` : ''}
                   </div>
                   <div class="crm2-contact-line is-email">
                     <span class="crm2-contact-txt" title="${esc(c.primaryEmail || '')}">${esc(c.primaryEmail || '—')}</span>
-                    ${c.primaryEmail ? `<button type="button" class="crm2-copy-mini" data-crm2-copy="${esc(c.primaryEmail)}">复制</button>` : ''}
+                    ${c.primaryEmail && !piiMasked ? `<button type="button" class="crm2-copy-mini" data-crm2-copy="${esc(c.primaryEmail)}">复制</button>` : ''}
                   </div>
                 </div>
               </td>
               <td>
                 <div class="crm2-region-stack">
-                  <div class="crm2-row-tags"><strong style="font-size:12px">${esc(c.mediaBuyerLabel || '—')}</strong>${(c.coAgents || []).length >= 2 ? `<span class="crm2-coagent-chip" data-crm2-tip-host data-crm2-tip="多人共跟（${c.coAgents.length}人）" data-crm2-tip-sub="${esc(c.coAgents.map((a) => a.name || a.siteId).join(' · '))}">共跟 ${c.coAgents.length}人</span>` : ''}${storeTags}</div>
+                  <div class="crm2-row-tags"><strong style="font-size:12px">${esc(c.mediaBuyerLabel || '—')}</strong>${!crossIso && (c.coAgents || []).length >= 2 ? `<span class="crm2-coagent-chip" data-crm2-tip-host data-crm2-tip="多人共跟（${c.coAgents.length}人）" data-crm2-tip-sub="${esc(c.coAgents.map((a) => a.name || a.siteId).join(' · '))}">共跟 ${c.coAgents.length}人</span>` : ''}${storeTags}</div>
                   ${(zipTxt || addrTxt) ? `<div class="crm2-addr-line" title="${esc((c.addressLine || '') + (c.postalCode ? ' ' + c.postalCode : ''))}">${zipTxt}${addrTxt}</div>` : '<small class="crm2-cell-empty">未采地址</small>'}
                 </div>
               </td>
@@ -3751,7 +3866,7 @@
               ${nameTd(false)}
               <td class="crm2-nowrap">${rankButtonHtml(c, isCompact ? 'sm' : 'md')}</td>
               <td>
-                <div><strong>${esc(c.mediaBuyerLabel || '—')}</strong>${(c.coAgents || []).length >= 2 ? ` <span class="crm2-coagent-chip" data-crm2-tip-host data-crm2-tip="多人共跟（${c.coAgents.length}人）" data-crm2-tip-sub="${esc(c.coAgents.map((a) => a.name || a.siteId).join(' · '))}">共跟 ${c.coAgents.length}人</span>` : ''}</div>
+                <div><strong>${esc(c.mediaBuyerLabel || '—')}</strong>${!crossIso && (c.coAgents || []).length >= 2 ? ` <span class="crm2-coagent-chip" data-crm2-tip-host data-crm2-tip="多人共跟（${c.coAgents.length}人）" data-crm2-tip-sub="${esc(c.coAgents.map((a) => a.name || a.siteId).join(' · '))}">共跟 ${c.coAgents.length}人</span>` : ''}</div>
                 <div class="crm2-row-tags" style="margin-top:2px">${storeTags}</div>
               </td>
               <td class="crm2-nowrap">
@@ -3775,14 +3890,14 @@
             <td><div class="crm2-row-tags">${fullTagsHtml}</div></td>
             <td class="crm2-nowrap">
               <span>${esc(c.primaryPhone || '—')}</span>
-              ${c.primaryPhone ? ` <button type="button" class="crm2-copy-mini" data-crm2-copy="${esc(c.primaryPhone)}">复制</button>` : ''}
+              ${c.primaryPhone && !piiMasked ? ` <button type="button" class="crm2-copy-mini" data-crm2-copy="${esc(c.primaryPhone)}">复制</button>` : ''}
             </td>
             <td class="crm2-break">
               <span>${esc(c.primaryEmail || '—')}</span>
-              ${c.primaryEmail ? ` <button type="button" class="crm2-copy-mini" data-crm2-copy="${esc(c.primaryEmail)}">复制</button>` : ''}
+              ${c.primaryEmail && !piiMasked ? ` <button type="button" class="crm2-copy-mini" data-crm2-copy="${esc(c.primaryEmail)}">复制</button>` : ''}
             </td>
             <td>
-              <div><strong>${esc(c.mediaBuyerLabel || '—')}</strong>${(c.coAgents || []).length >= 2 ? ` <span class="crm2-coagent-chip" data-crm2-tip-host data-crm2-tip="多人共跟（${c.coAgents.length}人）" data-crm2-tip-sub="${esc(c.coAgents.map((a) => a.name || a.siteId).join(' · '))}">共跟 ${c.coAgents.length}人</span>` : ''}</div>
+              <div><strong>${esc(c.mediaBuyerLabel || '—')}</strong>${!crossIso && (c.coAgents || []).length >= 2 ? ` <span class="crm2-coagent-chip" data-crm2-tip-host data-crm2-tip="多人共跟（${c.coAgents.length}人）" data-crm2-tip-sub="${esc(c.coAgents.map((a) => a.name || a.siteId).join(' · '))}">共跟 ${c.coAgents.length}人</span>` : ''}</div>
               <div class="crm2-row-tags" style="margin-top:3px">${storeTags}</div>
               ${c.attributionSummary ? `<small class="crm2-cell-sub">${esc(c.attributionSummary)}</small>` : ''}
             </td>
@@ -3839,7 +3954,12 @@
         + `<button type="button" class="crm2-page-btn" data-crm2-page="${curPage + 1}" ${curPage >= totalPages ? 'disabled' : ''} aria-label="下一页">›</button>`
       : '';
 
+    const piiSearchNoticeHtml = (piiMasked && state.blockedPiiSearch && state.q)
+      ? '<div class="crm2-pii-search-notice">隐私保护模式下不支持按完整手机号或邮箱反查，请使用姓名、订单号、手机后 4 位、邮编或地址搜索。</div>'
+      : '';
+
     return `
+      ${piiSearchNoticeHtml}
       ${mobCardsHtml}
       <div class="crm2-hscroll-bar" ${showHbar ? '' : 'hidden'}>
         <span>${mode === 'full' ? '完整 12 项原子字段视图' : '站内行为足迹视图'} · 姓名与操作列已固定，按住 <strong>Shift + 滚轮</strong> 或点击右侧快速横移</span>
@@ -4595,6 +4715,220 @@
     }
   }
 
+  // ---- Main Entry #7: Master "/master/admin" PII Masking & Temporary Unlock Console ----
+  function computeTodayRemainingMinutes() {
+    const now = new Date();
+    const end = new Date(now.getFullYear(), now.getMonth(), now.getDate(), 23, 59, 59, 999);
+    return Math.max(15, Math.min(24 * 60, Math.ceil((end.getTime() - now.getTime()) / 60000)));
+  }
+
+  async function loadMasterPii(showLoading = true) {
+    if (!state.ready || !isSupervisorOrAdmin()) return;
+    if (showLoading && !state.masterPii) state.masterPiiLoading = true;
+    state.masterPiiError = '';
+    renderMasterPii();
+    try {
+      const res = await api('/api/crm/pii/policy');
+      state.masterPii = res;
+      state.masterPiiLoading = false;
+      renderMasterPii();
+    } catch (err) {
+      state.masterPiiLoading = false;
+      state.masterPiiError = err?.message || '读取隐私脱敏策略失败';
+      renderMasterPii();
+    }
+  }
+
+  function renderMasterPii() {
+    const host = document.querySelector('#master:not([hidden]) [data-crm2-master-pii]');
+    if (!host) return;
+    if (!isSupervisorOrAdmin()) {
+      host.innerHTML = '';
+      return;
+    }
+    if (state.masterPiiLoading && !state.masterPii) {
+      host.innerHTML = '<section class="crm2-pii-card"><p class="fid-master-note">正在读取隐私脱敏策略…</p></section>';
+      return;
+    }
+    if (state.masterPiiError && !state.masterPii) {
+      host.innerHTML = `<section class="crm2-pii-card"><p class="fid-master-note">加载失败：${esc(state.masterPiiError)}</p><button type="button" class="crm2-btn crm2-btn-sm" data-crm2-pii-reload>重试</button></section>`;
+      host.querySelector('[data-crm2-pii-reload]')?.addEventListener('click', () => loadMasterPii(true));
+      return;
+    }
+    const d = state.masterPii || {};
+    const pol = d.policy || { piiMaskingEnabled: true, bodyRegexMaskingEnabled: true, crossAgentIsolationEnabled: true };
+    const agents = Array.isArray(d.agents) ? d.agents : [];
+    const history = Array.isArray(d.history) ? d.history : [];
+
+    const stateBadge = (a) => {
+      if (a.state === 'global_off') return '<span class="crm2-pii-badge is-off">全局关闭</span>';
+      if (a.state === 'exempt') return '<span class="crm2-pii-badge is-exempt">永久豁免</span>';
+      if (a.state === 'temp_unlock') {
+        const rem = a.activeGrant?.expiresAt ? Math.max(1, Math.ceil((Date.parse(a.activeGrant.expiresAt) - Date.now()) / 60000)) : 0;
+        return `<span class="crm2-pii-badge is-temp" title="到期：${esc(fmtTime(a.activeGrant?.expiresAt))}">临时明文 · 剩 ${rem} 分</span>`;
+      }
+      return '<span class="crm2-pii-badge is-masked">脱敏保护中</span>';
+    };
+
+    const agentRows = agents.length
+      ? agents.map((a) => {
+          const uname = esc(a.username);
+          const isExempt = a.state === 'exempt';
+          const isTemp = a.state === 'temp_unlock';
+          const grantReason = a.activeGrant?.reason ? `<small class="crm2-cell-sub">原因：${esc(a.activeGrant.reason)}</small>` : '';
+          return `<tr data-crm2-pii-row="${uname}">
+            <td class="fid-master-who"><strong>${esc(a.name)}</strong><small>${uname}</small></td>
+            <td>${stateBadge(a)}${grantReason}</td>
+            <td>
+              <div class="crm2-pii-grant-ctl">
+                <select class="crm2-select" data-crm2-pii-dur="${uname}" aria-label="临时授权时长">
+                  <option value="15">15 分钟</option>
+                  <option value="30" selected>30 分钟</option>
+                  <option value="60">1 小时</option>
+                  <option value="120">2 小时</option>
+                  <option value="today">当日有效</option>
+                </select>
+                <input type="text" class="crm2-input" data-crm2-pii-reason="${uname}" maxlength="120" placeholder="授权原因（选填）">
+                <button type="button" class="crm2-btn crm2-btn-sm crm2-btn-primary" data-crm2-pii-temp="${uname}">${isTemp ? '续期临时授权' : '临时开放明文'}</button>
+                ${(isTemp || isExempt) ? `<button type="button" class="crm2-btn crm2-btn-sm crm2-btn-danger" data-crm2-pii-revoke="${uname}">立即撤销</button>` : ''}
+                <button type="button" class="crm2-btn crm2-btn-sm" data-crm2-pii-exempt="${uname}" data-exempt-cur="${isExempt ? '1' : '0'}">${isExempt ? '取消永久豁免' : '设为永久豁免'}</button>
+              </div>
+            </td>
+          </tr>`;
+        }).join('')
+      : '<tr><td colspan="3" class="fid-master-quiet">暂无在职客服账号</td></tr>';
+
+    const auditRows = history.slice(0, 12).map((h) => {
+      const modeTxt = h.mode === 'exempt' ? '永久豁免' : '临时明文授权';
+      const statusTxt = h.revokedAt
+        ? `已撤销（${fmtShortTime(h.revokedAt)} by ${h.revokedBy || '主管'}）`
+        : (h.active ? (h.expiresAt ? `生效中 · 至 ${fmtShortTime(h.expiresAt)}` : '生效中') : '已自动到期');
+      return `<div class="crm2-pii-audit-row">
+        <span><strong>${esc(h.username)}</strong> · ${modeTxt}${h.reason ? `（${esc(h.reason)}）` : ''}</span>
+        <span class="crm2-muted">${esc(h.grantedByName || h.grantedBy)} 于 ${esc(fmtShortTime(h.createdAt))} · ${esc(statusTxt)}</span>
+      </div>`;
+    }).join('');
+
+    host.innerHTML = `<section class="crm2-pii-card" data-crm2-pii-console>
+      <div class="crm2-pii-head">
+        <div>
+          <h2>客户隐私脱敏与跨站隔离控制</h2>
+          <p>服务端全链路隐藏客户手机号、邮箱与 @c.us 标识（含 F12 Network 防泄露），不影响客服正常收发 WhatsApp / 邮件与查看地址邮编；主管/管理员始终保留完整明文与全团共跟视角。</p>
+        </div>
+        <button type="button" class="crm2-btn crm2-btn-sm" data-crm2-pii-reload>刷新状态</button>
+      </div>
+      <div class="crm2-pii-switches">
+        <label class="crm2-pii-switch">
+          <input type="checkbox" data-crm2-pii-toggle="piiMaskingEnabled" ${pol.piiMaskingEnabled ? 'checked' : ''}>
+          <span><strong>客服隐私脱敏总开关</strong><small>隐藏手机号/邮箱、切换匿名 WA 句柄、禁止 CSV 导出与手机号/邮箱反查</small></span>
+        </label>
+        <label class="crm2-pii-switch">
+          <input type="checkbox" data-crm2-pii-toggle="bodyRegexMaskingEnabled" ${pol.bodyRegexMaskingEnabled ? 'checked' : ''}>
+          <span><strong>正文正则打码</strong><small>自动打码聊天与邮件正文中的手机号和邮箱（保留运单号、订单号与金额）</small></span>
+        </label>
+        <label class="crm2-pii-switch">
+          <input type="checkbox" data-crm2-pii-toggle="crossAgentIsolationEnabled" ${pol.crossAgentIsolationEnabled ? 'checked' : ''}>
+          <span><strong>客服跨站与共跟隔离</strong><small>客服端隐藏共跟/跨站标识及同事站点订单、备注与足迹（仅看自己负责站点）</small></span>
+        </label>
+      </div>
+      <div class="fid-table-scroll" tabindex="0" aria-label="客服明文临时授权表">
+        <table class="fid-table fid-master-table">
+          <thead><tr><th scope="col">客服账号</th><th scope="col">当前脱敏状态</th><th scope="col">临时明文开放与豁免操作</th></tr></thead>
+          <tbody>${agentRows}</tbody>
+        </table>
+      </div>
+      ${history.length ? `<details class="crm2-pii-audit"><summary>最近明文授权与撤销审计记录 (${history.length})</summary><div class="crm2-pii-audit-list">${auditRows}</div></details>` : ''}
+    </section>`;
+
+    host.querySelector('[data-crm2-pii-reload]')?.addEventListener('click', () => loadMasterPii(true));
+    host.querySelectorAll('[data-crm2-pii-toggle]').forEach((chk) => {
+      chk.addEventListener('change', async () => {
+        const key = chk.dataset.crm2PiiToggle;
+        const val = chk.checked;
+        chk.disabled = true;
+        try {
+          await api('/api/crm/pii/policy', { method: 'PUT', body: { [key]: val } });
+          showMsg('全局隐私脱敏策略已更新并即时生效');
+          await loadMasterPii(false);
+        } catch (err) {
+          chk.checked = !val;
+          showMsg(err?.message || '策略更新失败');
+        } finally {
+          chk.disabled = false;
+        }
+      });
+    });
+    host.querySelectorAll('[data-crm2-pii-temp]').forEach((btn) => {
+      btn.addEventListener('click', async () => {
+        const username = btn.dataset.crm2PiiTemp;
+        const durRaw = host.querySelector(`[data-crm2-pii-dur="${CSS.escape(username)}"]`)?.value || '30';
+        const durationMinutes = durRaw === 'today' ? computeTodayRemainingMinutes() : Number(durRaw || 30);
+        const reason = host.querySelector(`[data-crm2-pii-reason="${CSS.escape(username)}"]`)?.value?.trim() || '';
+        btn.disabled = true;
+        try {
+          await api('/api/crm/pii/grants', {
+            method: 'POST',
+            body: { username, mode: 'temp_unlock', durationMinutes, reason },
+          });
+          showMsg(`已为 ${username} 临时开放明文权限（${durRaw === 'today' ? '当日有效' : `${durationMinutes} 分钟`}）`);
+          await loadMasterPii(false);
+        } catch (err) {
+          showMsg(err?.message || '临时授权失败');
+        } finally {
+          btn.disabled = false;
+        }
+      });
+    });
+    host.querySelectorAll('[data-crm2-pii-revoke]').forEach((btn) => {
+      btn.addEventListener('click', async () => {
+        const username = btn.dataset.crm2PiiRevoke;
+        btn.disabled = true;
+        try {
+          await api('/api/crm/pii/grants/revoke', { method: 'POST', body: { username } });
+          showMsg(`已立即撤销 ${username} 的明文授权并恢复脱敏`);
+          await loadMasterPii(false);
+        } catch (err) {
+          showMsg(err?.message || '撤销失败');
+        } finally {
+          btn.disabled = false;
+        }
+      });
+    });
+    host.querySelectorAll('[data-crm2-pii-exempt]').forEach((btn) => {
+      btn.addEventListener('click', async () => {
+        const username = btn.dataset.crm2PiiExempt;
+        const cur = btn.dataset.exemptCur === '1';
+        btn.disabled = true;
+        try {
+          if (cur) {
+            await api('/api/crm/pii/grants/revoke', { method: 'POST', body: { username, mode: 'exempt' } });
+            showMsg(`已取消 ${username} 的永久豁免，恢复脱敏保护`);
+          } else {
+            const reason = host.querySelector(`[data-crm2-pii-reason="${CSS.escape(username)}"]`)?.value?.trim() || '主管设置永久豁免';
+            await api('/api/crm/pii/grants', { method: 'POST', body: { username, mode: 'exempt', reason } });
+            showMsg(`已将 ${username} 设为永久豁免`);
+          }
+          await loadMasterPii(false);
+        } catch (err) {
+          showMsg(err?.message || '操作失败');
+        } finally {
+          btn.disabled = false;
+        }
+      });
+    });
+  }
+
+  function mountMasterPii() {
+    if (!state.ready || !isSupervisorOrAdmin()) return;
+    const host = document.querySelector('#master:not([hidden]) [data-crm2-master-pii]');
+    if (!host) return;
+    if (!host.dataset.crm2PiiMounted) {
+      host.dataset.crm2PiiMounted = '1';
+      if (state.masterPii) renderMasterPii();
+      loadMasterPii(!state.masterPii);
+    }
+  }
+
   // Seamless link inside chat 360° drawer -> opens the same unified Customer Profile
   function observeDossierDrawer() {
     const dlg = document.getElementById('dialog');
@@ -4850,7 +5184,7 @@
         <div class="crm2-picker-controls">
           <div class="crm2-picker-search-wrap">
             <span class="crm2-picker-search-ico" aria-hidden="true">⌕</span>
-            <input type="search" class="crm2-input" data-picker-search placeholder="输入姓名、手机号、邮箱、站点或标签搜索…" autocomplete="off">
+            <input type="search" class="crm2-input" data-picker-search placeholder="${isPiiMasked() ? '输入姓名、手机后4位、站点或标签搜索…' : '输入姓名、手机号、邮箱、站点或标签搜索…'}" autocomplete="off">
             <button type="button" class="crm2-picker-clear" data-picker-clear aria-label="清空搜索" hidden>×</button>
           </div>
           <div class="crm2-chips" data-picker-facets>
@@ -5172,14 +5506,15 @@
       ? `<div class="crm2-em-pending-files">${state.emailPendingFiles.map((f, i) => `<span class="crm2-em-pfile">📎 ${esc(f.filename)} <small>${esc(emailFormatBytes(f.sizeBytes))}</small><button type="button" data-em-rm-file="${i}" aria-label="移除附件">×</button></span>`).join('')}</div>`
       : '';
 
-    const lockReplyTo = Boolean(replyThread && toEmails.length <= 1);
+    const lockToMasked = Boolean(isPiiMasked() && (replyThread || customerId) && defaultTo);
+    const lockReplyTo = Boolean((replyThread && toEmails.length <= 1) || lockToMasked);
     const identitySettingsHtml = `
       <div class="crm2-em-comp-grid">
         <label class="crm2-em-field">
-          <span><span>收件人邮箱</span>${lockReplyTo ? '<em class="crm2-field-hint">已锁定当前会话</em>' : ''}</span>
-          ${toEmails.length > 1 && scopeKey !== 'inbox-new'
+          <span><span>收件人邮箱</span>${lockToMasked ? '<em class="crm2-field-hint">已脱敏锁定 · 服务端直发真实邮箱</em>' : (lockReplyTo ? '<em class="crm2-field-hint">已锁定当前会话</em>' : '')}</span>
+          ${toEmails.length > 1 && scopeKey !== 'inbox-new' && !isPiiMasked()
             ? `<select name="toEmail" class="crm2-select">${toEmails.map((em) => `<option value="${esc(em)}"${em === defaultTo ? ' selected' : ''}>${esc(em)}</option>`).join('')}</select>`
-            : `<input name="toEmail" type="email" class="crm2-input" value="${esc(defaultTo)}" placeholder="buyer@example.com"${lockReplyTo ? ' readonly title="当前会话收件人已锁定；如需发给其他邮箱请点右上角「写新邮件」"' : ' required'}>`}
+            : `<input name="toEmail" type="${lockReplyTo ? 'text' : 'email'}" class="crm2-input" value="${esc(defaultTo)}" placeholder="buyer@example.com"${lockReplyTo ? ' readonly title="已锁定当前客户邮箱，发送时由服务端自动投递；如需发给独立新邮箱请先点取消绑定原客户或新建邮件"' : ' required'}>`}
         </label>
         <label class="crm2-em-field">
           <span>发件店铺域名</span>
@@ -5335,10 +5670,13 @@
     root.querySelectorAll('[data-em-suppress]').forEach((btn) => {
       btn.addEventListener('click', async () => {
         const email = btn.dataset.emSuppress;
+        const formEl = btn.closest('form[data-em-composer]');
+        const customerId = formEl?.dataset?.emCid || state.emailThreadDetail?.thread?.customerId || state.selectedId || '';
+        const threadId = formEl?.dataset?.emTid || state.emailThreadDetail?.thread?.id || '';
         const reason = prompt(`确认将 ${email} 加入退订硬锁（禁止再发送邮件）？可填原因：`, 'customer_requested');
         if (reason === null) return;
         try {
-          await api('/api/crm/emails/suppression', { method: 'POST', body: { email, suppressed: true, reason: reason.trim() || 'manual_opt_out' } });
+          await api('/api/crm/emails/suppression', { method: 'POST', body: { email, customerId, threadId, suppressed: true, reason: reason.trim() || 'manual_opt_out' } });
           showMsg('已开启邮件退订硬锁');
           onReload({ force: true });
         } catch (err) { showMsg(err?.message || '操作失败'); }
@@ -5348,10 +5686,13 @@
       btn.addEventListener('click', async () => {
         const email = btn.dataset.emUnsuppress;
         const storeId = btn.dataset.emStore || '';
+        const formEl = btn.closest('form[data-em-composer]');
+        const customerId = formEl?.dataset?.emCid || state.emailThreadDetail?.thread?.customerId || state.selectedId || '';
+        const threadId = formEl?.dataset?.emTid || state.emailThreadDetail?.thread?.id || '';
         const reason = prompt(`确认解除 ${email} 的退订硬锁？请填写核实原因（写入审计时间线）：`, 'customer_re_opted_in');
         if (reason === null) return;
         try {
-          await api('/api/crm/emails/suppression', { method: 'POST', body: { email, storeId, suppressed: false, reason: reason.trim() || 'manual_re_enable' } });
+          await api('/api/crm/emails/suppression', { method: 'POST', body: { email, customerId, threadId, storeId, suppressed: false, reason: reason.trim() || 'manual_re_enable' } });
           showMsg('已解除邮件退订硬锁');
           onReload({ force: true });
         } catch (err) { showMsg(err?.message || '操作失败'); }
@@ -5511,16 +5852,19 @@
       const rawCid = String(form.dataset.emCid || '').trim();
       const tid = form.dataset.emTid || '';
       const fd = new FormData(form);
-      const toEmail = String(fd.get('toEmail') || '').trim();
+      const rawToEmail = String(fd.get('toEmail') || '').trim();
       const storeId = String(fd.get('storeId') || '').trim();
       const senderPrefix = emailSanitizeLocal(fd.get('senderPrefix') || '');
       const agentEnglishName = String(fd.get('agentEnglishName') || '').trim();
       const subject = String(fd.get('subject') || '').trim();
       const text = String(fd.get('text') || '').trim();
-      if (!toEmail || !subject || !text) { showMsg('请完整填写收件人、主题与正文'); return; }
+      const hasBoundTarget = Boolean(rawCid || tid);
+      const maskedBoundSend = Boolean(isPiiMasked() && hasBoundTarget && (!rawToEmail || rawToEmail.includes('***')));
+      const toEmail = maskedBoundSend ? '' : rawToEmail;
+      if ((!toEmail && !maskedBoundSend) || !subject || !text) { showMsg('请完整填写收件人、主题与正文'); return; }
       if (!storeId) { showMsg('请选择发件店铺域名'); return; }
 
-      const shouldResolveByEmail = !tid && form.dataset.emComposer === 'inbox-new' && checkDecoupleState();
+      const shouldResolveByEmail = !tid && !maskedBoundSend && form.dataset.emComposer === 'inbox-new' && checkDecoupleState();
       const targetCid = shouldResolveByEmail || !rawCid ? '__resolve__' : rawCid;
 
       state.emailSending = true;
@@ -5717,11 +6061,11 @@
         <h5>联系方式</h5>
         <div class="crm2-em-ctx-kv">
           <span>邮箱：${esc(email || '—')}</span>
-          ${email ? `<button type="button" class="crm2-btn crm2-btn-xs crm2-btn-ghost" data-crm2-copy="${esc(email)}">复制</button>` : ''}
+          ${email && !isPiiMasked() ? `<button type="button" class="crm2-btn crm2-btn-xs crm2-btn-ghost" data-crm2-copy="${esc(email)}">复制</button>` : ''}
         </div>
         <div class="crm2-em-ctx-kv">
           <span>手机：${esc(phone || '无手机号')}</span>
-          ${phone ? `<button type="button" class="crm2-btn crm2-btn-xs crm2-btn-ghost" data-crm2-copy="${esc(phone)}">复制</button>` : ''}
+          ${phone && !isPiiMasked() ? `<button type="button" class="crm2-btn crm2-btn-xs crm2-btn-ghost" data-crm2-copy="${esc(phone)}">复制</button>` : ''}
         </div>
       </div>
 
@@ -5745,7 +6089,7 @@
 
       <div class="crm2-em-ctx-actions">
         ${cid ? `<button type="button" class="crm2-btn crm2-btn-primary" data-em-open-profile="${esc(cid)}">打开完整客户档案</button>` : ''}
-        ${phone && state.user?.role === 'agent' ? `<button type="button" class="crm2-btn crm2-btn-green" data-em-ctx-wa="${esc(phone)}" data-em-ctx-name="${esc(name)}">切换发 WhatsApp</button>` : ''}
+        ${phone && state.user?.role === 'agent' ? `<button type="button" class="crm2-btn crm2-btn-green" data-em-ctx-wa="${esc(phone)}" data-em-ctx-cid="${esc(cid || '')}" data-em-ctx-name="${esc(name)}">切换发 WhatsApp</button>` : ''}
       </div>
     </aside>`;
   }
@@ -5805,10 +6149,10 @@
         ${ico('<polyline points="9 17 4 12 9 7"/><path d="M20 18v-2a4 4 0 0 0-4-4H4"/>')}
         <span>回复此邮件</span>
       </button>
-      <button type="button" class="crm2-em-ctx-item" role="menuitem" data-em-ctx-act="copy-email">
+      ${!isPiiMasked() ? `<button type="button" class="crm2-em-ctx-item" role="menuitem" data-em-ctx-act="copy-email">
         ${ico('<rect width="14" height="14" x="8" y="8" rx="2" ry="2"/><path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2"/>')}
         <span>复制客户邮箱</span>
-      </button>
+      </button>` : ''}
       <button type="button" class="crm2-em-ctx-item" role="menuitem" data-em-ctx-act="copy-subject">
         ${ico('<path d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z"/><path d="M14 2v4a2 2 0 0 0 2 2h4"/>')}
         <span>复制邮件主题</span>
@@ -5865,16 +6209,16 @@
           copyText(thread.subject || '(无主题)');
         } else if (act === 'toggle-suppress') {
           const em = thread.customerEmail;
-          if (!em) return;
+          if (!em && !thread.id) return;
           if (isSupp) {
-            const reason = prompt(`确认解除 ${em} 的退订硬锁？可填核实原因：`, 'customer_re_opted_in');
+            const reason = prompt(`确认解除 ${em || '该客户'} 的退订硬锁？可填核实原因：`, 'customer_re_opted_in');
             if (reason === null) return;
-            await api('/api/crm/emails/suppression', { method: 'POST', body: { email: em, storeId: thread.storeId || '', suppressed: false, reason: reason.trim() || 'manual_re_enable' } });
+            await api('/api/crm/emails/suppression', { method: 'POST', body: { email: em, customerId: thread.customerId || '', threadId: thread.id, storeId: thread.storeId || '', suppressed: false, reason: reason.trim() || 'manual_re_enable' } });
             showMsg('已解除邮件退订硬锁');
           } else {
-            const reason = prompt(`确认将 ${em} 加入退订硬锁（禁止再发送邮件）？可填原因：`, 'customer_requested');
+            const reason = prompt(`确认将 ${em || '该客户'} 加入退订硬锁（禁止再发送邮件）？可填原因：`, 'customer_requested');
             if (reason === null) return;
-            await api('/api/crm/emails/suppression', { method: 'POST', body: { email: em, storeId: thread.storeId || '', suppressed: true, reason: reason.trim() || 'manual_opt_out' } });
+            await api('/api/crm/emails/suppression', { method: 'POST', body: { email: em, customerId: thread.customerId || '', threadId: thread.id, storeId: thread.storeId || '', suppressed: true, reason: reason.trim() || 'manual_opt_out' } });
             showMsg('已开启邮件退订硬锁');
           }
           await Promise.all([
@@ -6073,7 +6417,7 @@
         <aside class="crm2-em-sidebar" aria-label="邮件会话列表">
           <div class="crm2-em-sidebar-hd">
             <div class="crm2-em-sidebar-search">
-              <input type="search" class="crm2-input" data-em-search value="${esc(state.emailQuery)}" placeholder="搜索客户、邮箱或主题…">
+              <input type="search" class="crm2-input" data-em-search value="${esc(state.emailQuery)}" placeholder="${isPiiMasked() ? '搜索客户姓名或邮件主题…' : '搜索客户、邮箱或主题…'}">
               <select class="crm2-select" data-em-store-sel aria-label="按店铺筛选">
                 <option value="all">全部店铺</option>
                 ${chList.map((c) => `<option value="${esc(c.storeId)}"${state.emailStoreFilter === c.storeId ? ' selected' : ''}>${esc(c.storeId)}</option>`).join('')}
@@ -6188,8 +6532,11 @@
     });
     host.querySelector('[data-em-ctx-wa]')?.addEventListener('click', (e) => {
       const phone = e.currentTarget.dataset.emCtxWa;
+      const cid = e.currentTarget.dataset.emCtxCid || '';
       const nm = e.currentTarget.dataset.emCtxName || '';
-      if (phone) openWhatsAppChat({ primaryPhone: phone, name: nm });
+      const found = cid ? state.allCustomers.find((x) => x.id === cid) : null;
+      if (found) openWhatsAppForCustomer(found);
+      else if (cid || phone) openWhatsAppForCustomer({ id: cid, primaryPhone: phone, name: nm });
     });
     host.querySelectorAll('[data-crm2-em-ctx] [data-crm2-copy]').forEach((b) => {
       b.addEventListener('click', () => copyText(b.dataset.crm2Copy));
@@ -6344,6 +6691,7 @@
       mountMasterDirectory();
       mountMasterRadarOwners();
       mountMasterDashboard();
+      mountMasterPii();
     }, 35);
   }
 
@@ -6378,21 +6726,41 @@
       state.stores = cfg.stores || [];
       state.userBindings = cfg.userBindings || [];
       state.omsConfigured = Boolean(cfg.omsConfigured);
+      state.piiStatus = cfg.piiStatus || { masked: false, crossIsolated: false, bodyMasking: false, tempUnlockUntil: null, exempt: false };
       ensureTopbarTodoPill();
       observeMainViews();
       await Promise.all([loadTodos(), loadNotifications('pending'), loadCustomers(false), loadEmailThreads({ silent: true })]);
       scheduleMainMounts();
       connectWs();
       setInterval(scheduleMainMounts, 2500);
+      if (state.user?.role === 'agent') {
+        setInterval(async () => {
+          try {
+            const fresh = await api('/api/crm/config');
+            if (!fresh?.ok || !fresh.piiStatus) return;
+            const prevKey = JSON.stringify(state.piiStatus || {});
+            const nextKey = JSON.stringify(fresh.piiStatus || {});
+            state.piiStatus = fresh.piiStatus;
+            ensureTopbarTodoPill();
+            if (prevKey !== nextKey) {
+              document.querySelectorAll('[data-crm2-main-customers]').forEach((el) => { el.dataset.crm2Mounted = ''; });
+              await refreshAll(state.drawerOpen);
+              scheduleMainMounts();
+            }
+          } catch {}
+        }, 30000);
+      }
     } catch (err) {
       if (err && err.status === 403 && err.body && err.body.error === 'forbidden') return;
       setTimeout(initWhenSignedIn, 3000);
     }
   }
 
-  async function lookupByIdentity({ phone = '', email = '', legacyId = '' } = {}) {
+  async function lookupByIdentity({ customerId = '', waChat = '', phone = '', email = '', legacyId = '' } = {}) {
     if (!state.ready) return null;
     const qs = new URLSearchParams();
+    if (customerId) qs.set('customerId', customerId);
+    if (waChat) qs.set('waChat', waChat);
     if (phone) qs.set('phone', phone);
     if (email) qs.set('email', email);
     if (legacyId) qs.set('legacyId', legacyId);
@@ -6423,7 +6791,10 @@
     refreshEmbedded: () => refreshAll(false),
     refreshAnalytics: () => loadMasterAnalytics(state.analyticsRange, false),
     mountMasterRadar: mountMasterRadarOwners,
+    mountMasterPii,
     mountEmails: mountMainEmails,
+    isPiiMasked,
+    isCrossIsolated,
     toggleBellPopover,
     getGradeByIdentity,
     lookupByIdentity,

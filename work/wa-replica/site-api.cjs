@@ -47,6 +47,194 @@ const { normalizePhone, loadExcludedPhoneSet, isExcludedPhone } = require('./crm
 const { createSsoOidc } = require('./sso-oidc.cjs');
 const openwaProxy = require('./openwa-proxy.cjs');
 const crmEmail = require('./crm-email.cjs');
+const piiGuard = require('./pii-guard.cjs');
+
+function sanitizeSiteCustomerForAgent(raw, dir, vm) {
+  if (!raw || typeof raw !== 'object' || !vm?.isMasked) return raw;
+  const c = { ...raw };
+  const isGrp = Boolean(c.isGroup || c.chatType === 'group' || /@g\.us$/i.test(String(c.waChat || '')));
+  const rawPhone = String(c.phone || '').trim();
+  const rawEmail = String(c.email || '').trim();
+  const rawChat = String(c.waChat || '').trim();
+  if (!isGrp) {
+    const d = piiGuard.extractDigits(rawPhone);
+    const effectiveChat = rawChat || (d.length >= 7 ? `${d}@c.us` : '');
+    if (effectiveChat) c.waChat = piiGuard.tokenizeChatId(dir, effectiveChat);
+    if (rawPhone) c.phone = piiGuard.maskPhone(rawPhone);
+    if (rawEmail) c.email = piiGuard.maskEmail(rawEmail);
+    if (c.name !== undefined) {
+      c.name = piiGuard.maskDisplayName(c.name, { fallbackPhone: rawPhone, fallbackEmail: rawEmail });
+    }
+  } else if (c.name && vm.bodyMasking) {
+    c.name = piiGuard.maskBodyText(c.name);
+  }
+  if (c.lastPreview && vm.bodyMasking) c.lastPreview = piiGuard.maskBodyText(c.lastPreview);
+  if (c.preview && vm.bodyMasking) c.preview = piiGuard.maskBodyText(c.preview);
+  if (c.lastReaction && typeof c.lastReaction === 'object') {
+    c.lastReaction = {
+      ...c.lastReaction,
+      ...(c.lastReaction.senderName ? { senderName: piiGuard.maskDisplayName(c.lastReaction.senderName) } : {}),
+    };
+  }
+  if (vm.isCrossIsolated) c._crmCoAgents = [];
+  return c;
+}
+
+function sanitizeSiteMessageForAgent(raw, dir, vm) {
+  if (!raw || typeof raw !== 'object' || !vm?.isMasked) return raw;
+  const m = { ...raw };
+  if (m.wa) m.wa = piiGuard.tokenizeMessageId(dir, m.wa);
+  if (m.mediaChat) m.mediaChat = piiGuard.tokenizeChatId(dir, m.mediaChat);
+  if (m.chat) m.chat = piiGuard.tokenizeChatId(dir, m.chat);
+  if (m.chatId) m.chatId = piiGuard.tokenizeChatId(dir, m.chatId);
+  if (m.author) m.author = piiGuard.tokenizeChatId(dir, m.author);
+  if (m.senderPhone) m.senderPhone = piiGuard.maskPhone(m.senderPhone);
+  if (m.senderName) m.senderName = piiGuard.maskDisplayName(m.senderName, { fallbackPhone: raw.senderPhone });
+  if (m.quoted && typeof m.quoted === 'object') {
+    m.quoted = {
+      ...m.quoted,
+      ...(m.quoted.id ? { id: piiGuard.tokenizeMessageId(dir, m.quoted.id) } : {}),
+      ...(m.quoted.wa ? { wa: piiGuard.tokenizeMessageId(dir, m.quoted.wa) } : {}),
+      ...(vm.bodyMasking && typeof m.quoted.body === 'string' ? { body: piiGuard.maskBodyText(m.quoted.body) } : {}),
+    };
+  }
+  if (vm.bodyMasking) {
+    if (typeof m.text === 'string' && m.text) m.text = piiGuard.maskBodyText(m.text);
+    if (typeof m.body === 'string' && m.body) m.body = piiGuard.maskBodyText(m.body);
+    if (typeof m.caption === 'string' && m.caption) m.caption = piiGuard.maskBodyText(m.caption);
+    if (typeof m.translation === 'string' && m.translation) m.translation = piiGuard.maskBodyText(m.translation);
+    if (typeof m.translatedText === 'string' && m.translatedText) m.translatedText = piiGuard.maskBodyText(m.translatedText);
+    if (typeof m.quotedText === 'string' && m.quotedText) m.quotedText = piiGuard.maskBodyText(m.quotedText);
+  }
+  return m;
+}
+
+function sanitizeSiteMessagesContainer(val, dir, vm) {
+  if (!val || !vm?.isMasked) return val;
+  if (Array.isArray(val)) return val.map(m => sanitizeSiteMessageForAgent(m, dir, vm));
+  if (typeof val === 'object') {
+    const out = {};
+    for (const [k, list] of Object.entries(val)) {
+      out[k] = Array.isArray(list) ? list.map(m => sanitizeSiteMessageForAgent(m, dir, vm)) : list;
+    }
+    return out;
+  }
+  return val;
+}
+
+function sanitizeSiteFollowupForAgent(raw, vm) {
+  if (!raw || typeof raw !== 'object' || !vm?.isMasked) return raw;
+  const f = { ...raw };
+  if (f.phone) f.phone = piiGuard.maskPhone(f.phone);
+  if (f.email) f.email = piiGuard.maskEmail(f.email);
+  if (f.customerName) f.customerName = piiGuard.maskDisplayName(f.customerName, { fallbackPhone: raw.phone, fallbackEmail: raw.email });
+  if (f.note && vm.bodyMasking) f.note = piiGuard.maskBodyText(f.note);
+  return f;
+}
+
+function restoreCustomerFromExisting(incoming, existing, dir) {
+  if (!incoming || typeof incoming !== 'object') return incoming;
+  const out = { ...incoming };
+  if (typeof out.waChat === 'string' && piiGuard.isChatToken(out.waChat)) {
+    const real = piiGuard.resolveChatToken(dir, out.waChat);
+    out.waChat = real && !piiGuard.isChatToken(real) ? real : (existing?.waChat || out.waChat);
+  } else if (!out.waChat && existing?.waChat) {
+    out.waChat = existing.waChat;
+  }
+  if (existing) {
+    if (piiGuard.isMaskedPlaceholder(out.phone) || (existing.phone && out.phone === piiGuard.maskPhone(existing.phone))) {
+      out.phone = existing.phone;
+    }
+    if (piiGuard.isMaskedPlaceholder(out.email) || (existing.email && out.email === piiGuard.maskEmail(existing.email))) {
+      out.email = existing.email;
+    }
+    const existingMaskedName = piiGuard.maskDisplayName(existing.name, { fallbackPhone: existing.phone, fallbackEmail: existing.email });
+    if (piiGuard.isMaskedPlaceholder(out.name) || out.name === existingMaskedName) {
+      out.name = existing.name;
+    }
+    if (typeof out.lastPreview === 'string' && out.lastPreview.includes('[已脱敏') && existing.lastPreview) {
+      out.lastPreview = existing.lastPreview;
+    }
+    if (typeof out.preview === 'string' && out.preview.includes('[已脱敏') && existing.preview) {
+      out.preview = existing.preview;
+    }
+  } else if (!out.phone && typeof out.waChat === 'string') {
+    const m = /^([0-9]{7,16})@(?:c\.us|s\.whatsapp\.net)$/i.exec(out.waChat);
+    if (m) out.phone = `+${m[1]}`;
+  }
+  return out;
+}
+
+function restoreMessageFromExisting(incoming, existing, dir) {
+  if (!incoming || typeof incoming !== 'object') return incoming;
+  const out = { ...incoming };
+  if (typeof out.wa === 'string' && out.wa.includes('wac_')) out.wa = piiGuard.resolveMessageId(dir, out.wa);
+  if (out.quoted && typeof out.quoted === 'object') {
+    const q = { ...out.quoted };
+    if (typeof q.id === 'string' && q.id.includes('wac_')) q.id = piiGuard.resolveMessageId(dir, q.id);
+    if (typeof q.wa === 'string' && q.wa.includes('wac_')) q.wa = piiGuard.resolveMessageId(dir, q.wa);
+    out.quoted = q;
+  }
+  for (const field of ['mediaChat', 'chat', 'chatId', 'author']) {
+    if (typeof out[field] === 'string' && piiGuard.isChatToken(out[field])) {
+      const real = piiGuard.resolveChatToken(dir, out[field]);
+      if (real && !piiGuard.isChatToken(real)) out[field] = real;
+      else if (existing?.[field]) out[field] = existing[field];
+    }
+  }
+  if (existing) {
+    if (piiGuard.isMaskedPlaceholder(out.senderPhone)) out.senderPhone = existing.senderPhone;
+    if (piiGuard.isMaskedPlaceholder(out.senderName)) out.senderName = existing.senderName;
+    for (const tf of ['text', 'body', 'caption', 'translation', 'translatedText', 'quotedText']) {
+      if (typeof out[tf] === 'string' && out[tf].includes('[已脱敏') && typeof existing[tf] === 'string') {
+        out[tf] = existing[tf];
+      }
+    }
+    if (out.quoted && typeof out.quoted === 'object' && typeof out.quoted.body === 'string' && out.quoted.body.includes('[已脱敏') && existing.quoted?.body) {
+      out.quoted = { ...out.quoted, body: existing.quoted.body };
+    }
+  }
+  return out;
+}
+
+function restoreMaskedWriteSet(rawSet, currentDoc, dir) {
+  if (!rawSet || typeof rawSet !== 'object' || Array.isArray(rawSet)) return rawSet;
+  const out = { ...rawSet };
+  const curCusts = Array.isArray(currentDoc?.customers) ? currentDoc.customers : [];
+  const curCustById = new Map(curCusts.filter(c => c && c.id).map(c => [String(c.id), c]));
+  const curMsgs = currentDoc?.messages && typeof currentDoc.messages === 'object' ? currentDoc.messages : {};
+  const msgMapOf = (cid) => {
+    const arr = Array.isArray(curMsgs[cid]) ? curMsgs[cid] : [];
+    return new Map(arr.filter(m => m && (m.id || m.wa)).map(m => [String(m.id || m.wa), m]));
+  };
+
+  if (Array.isArray(out.customers)) {
+    out.customers = out.customers.map(c => restoreCustomerFromExisting(c, c?.id ? curCustById.get(String(c.id)) : null, dir));
+  }
+  if (out.messages && typeof out.messages === 'object' && !Array.isArray(out.messages)) {
+    const nextMsgs = {};
+    for (const [cid, list] of Object.entries(out.messages)) {
+      if (Array.isArray(list)) {
+        const emap = msgMapOf(cid);
+        nextMsgs[cid] = list.map(m => restoreMessageFromExisting(m, emap.get(String(m?.id || m?.wa || '')), dir));
+      } else {
+        nextMsgs[cid] = list;
+      }
+    }
+    out.messages = nextMsgs;
+  }
+  for (const [k, v] of Object.entries(out)) {
+    if (k.startsWith('customers/') && v && typeof v === 'object') {
+      const cid = k.slice('customers/'.length);
+      out[k] = restoreCustomerFromExisting(v, curCustById.get(cid) || curCustById.get(String(v.id || '')), dir);
+    } else if (k.startsWith('messages/') && Array.isArray(v)) {
+      const cid = k.slice('messages/'.length);
+      const emap = msgMapOf(cid);
+      out[k] = v.map(m => restoreMessageFromExisting(m, emap.get(String(m?.id || m?.wa || '')), dir));
+    }
+  }
+  return out;
+}
 
 const COOKIE = 'scrm_sid';
 const TECH_COOKIE = 'scrm_tech_sid';
@@ -2481,6 +2669,7 @@ function create({ dir, siteId = 'default', now, workspaces = null }) {
     'GET /api/data': req => {
       const user = signedIn(req);
       if (!mayRead(user)) throw problem('forbidden');
+      const vm = piiGuard.getEffectiveViewerMode(dir, user);
       const url = new URL(req.url, 'http://localhost');
       const asked = url.searchParams.get('fields');
       const sinceRaw = url.searchParams.get('since');
@@ -2497,9 +2686,18 @@ function create({ dir, siteId = 'default', now, workspaces = null }) {
             if (gradeOverlay) {
               for (const k of custKeys) {
                 const v = delta.changed[k];
-                if (k === 'customers' && Array.isArray(v)) applyCrmGradeOverlay(v, gradeOverlay, siteId);
-                else if (v && typeof v === 'object') applyCrmGradeOverlay([v], gradeOverlay, siteId);
+                if (k === 'customers' && Array.isArray(v)) applyCrmGradeOverlay(v, gradeOverlay, siteId, { isolateCrossAgent: vm.isCrossIsolated });
+                else if (v && typeof v === 'object') applyCrmGradeOverlay([v], gradeOverlay, siteId, { isolateCrossAgent: vm.isCrossIsolated });
               }
+            }
+          }
+          if (vm.isMasked) {
+            for (const [k, v] of Object.entries(delta.changed)) {
+              if (k === 'customers' && Array.isArray(v)) delta.changed[k] = v.map(c => sanitizeSiteCustomerForAgent(c, dir, vm));
+              else if (k.startsWith('customers/') && v && typeof v === 'object') delta.changed[k] = sanitizeSiteCustomerForAgent(v, dir, vm);
+              else if (k === 'messages' || k.startsWith('messages/')) delta.changed[k] = sanitizeSiteMessagesContainer(v, dir, vm);
+              else if (k === 'followups' && Array.isArray(v)) delta.changed[k] = v.map(f => sanitizeSiteFollowupForAgent(f, vm));
+              else if (k.startsWith('followups/') && v && typeof v === 'object') delta.changed[k] = sanitizeSiteFollowupForAgent(v, vm);
             }
           }
         }
@@ -2512,7 +2710,18 @@ function create({ dir, siteId = 'default', now, workspaces = null }) {
       const docOut = data.read(fields);
       if (Array.isArray(docOut?.data?.customers) && docOut.data.customers.length) {
         const gradeOverlay = loadCrmGradeOverlay(dir);
-        if (gradeOverlay) applyCrmGradeOverlay(docOut.data.customers, gradeOverlay, siteId);
+        if (gradeOverlay) applyCrmGradeOverlay(docOut.data.customers, gradeOverlay, siteId, { isolateCrossAgent: vm.isCrossIsolated });
+      }
+      if (vm.isMasked && docOut?.data && typeof docOut.data === 'object') {
+        if (Array.isArray(docOut.data.customers)) {
+          docOut.data.customers = docOut.data.customers.map(c => sanitizeSiteCustomerForAgent(c, dir, vm));
+        }
+        if (docOut.data.messages) {
+          docOut.data.messages = sanitizeSiteMessagesContainer(docOut.data.messages, dir, vm);
+        }
+        if (Array.isArray(docOut.data.followups)) {
+          docOut.data.followups = docOut.data.followups.map(f => sanitizeSiteFollowupForAgent(f, vm));
+        }
       }
       return { body: docOut };
     },
@@ -2521,9 +2730,17 @@ function create({ dir, siteId = 'default', now, workspaces = null }) {
       if (!mayRead(user)) throw problem('forbidden');
       if (!mayWrite(user)) throw problem('read-only');
       const body = await readJson(req);
-      const saved = data.write({ baseVersion: body.baseVersion, set: body.set, remove: body.remove, by: user.username, saveId: body.saveId });
-      if (Array.isArray(body?.set?.customers) && body.set.customers.length > 0) {
-        syncSiteCustomers({ dir, siteId, customers: body.set.customers, actorName: user.name || user.username });
+      let safeSet = body.set;
+      if (user.role === 'agent' && safeSet && typeof safeSet === 'object') {
+        const needsRestore = Object.keys(safeSet).some(k => k === 'customers' || k.startsWith('customers/') || k === 'messages' || k.startsWith('messages/'));
+        if (needsRestore) {
+          const curDoc = data.read(['customers', 'messages'])?.data || {};
+          safeSet = restoreMaskedWriteSet(safeSet, curDoc, dir);
+        }
+      }
+      const saved = data.write({ baseVersion: body.baseVersion, set: safeSet, remove: body.remove, by: user.username, saveId: body.saveId });
+      if (Array.isArray(safeSet?.customers) && safeSet.customers.length > 0) {
+        syncSiteCustomers({ dir, siteId, customers: safeSet.customers, actorName: user.name || user.username });
       }
       return { body: saved };
     },

@@ -6585,3 +6585,164 @@ dialog.crm2-picker-dialog::backdrop { background:rgba(15,23,42,.46); backdrop-fi
     grid-template-columns: 1fr;
   }
 }
+
+/* ============================================================================
+ * PII Protection, Topbar Temp-Unlock Pill & Master Privacy Governance Console
+ * ========================================================================== */
+.crm2-pii-unlock-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 28px;
+  padding: 0 10px;
+  border-radius: 999px;
+  border: 1px solid #f59e0b;
+  background: #fffbeb;
+  color: #b45309;
+  font-size: 12px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+.crm2-pii-unlock-pill[hidden] { display: none !important; }
+.crm2-pii-search-notice {
+  margin: 0 0 8px;
+  padding: 8px 12px;
+  border-radius: 9px;
+  border: 1px solid #fde68a;
+  background: #fffbeb;
+  color: #92400e;
+  font-size: 12.5px;
+  line-height: 1.45;
+}
+.crm2-ms-pii-host { display: block; }
+.crm2-pii-card {
+  background: #ffffff;
+  border: 1px solid #e2e8f0;
+  border-radius: 14px;
+  padding: 16px 18px;
+  box-shadow: 0 1px 3px rgba(15, 23, 42, .04);
+}
+.crm2-pii-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  margin-bottom: 14px;
+}
+.crm2-pii-head h2 {
+  margin: 0;
+  font-size: 15.5px;
+  font-weight: 700;
+  color: #0f172a;
+}
+.crm2-pii-head p {
+  margin: 4px 0 0;
+  font-size: 12.5px;
+  color: #64748b;
+}
+.crm2-pii-switches {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 10px;
+  margin-bottom: 16px;
+}
+.crm2-pii-switch {
+  display: flex;
+  align-items: flex-start;
+  gap: 9px;
+  padding: 11px 13px;
+  border-radius: 11px;
+  border: 1px solid #e2e8f0;
+  background: #f8fafc;
+  cursor: pointer;
+  transition: border-color .15s, background .15s;
+}
+.crm2-pii-switch:hover {
+  border-color: #93c5fd;
+  background: #f0f9ff;
+}
+.crm2-pii-switch input[type="checkbox"] {
+  margin-top: 2px;
+  width: 16px;
+  height: 16px;
+  accent-color: #2563eb;
+  flex-shrink: 0;
+}
+.crm2-pii-switch strong {
+  display: block;
+  font-size: 13px;
+  color: #0f172a;
+}
+.crm2-pii-switch small {
+  display: block;
+  margin-top: 2px;
+  font-size: 11.5px;
+  color: #64748b;
+  line-height: 1.4;
+}
+.crm2-pii-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 11.5px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+.crm2-pii-badge.is-masked { background: #eff6ff; color: #1d4ed8; border: 1px solid #bfdbfe; }
+.crm2-pii-badge.is-temp { background: #fffbeb; color: #b45309; border: 1px solid #fde68a; }
+.crm2-pii-badge.is-exempt { background: #ecfdf5; color: #047857; border: 1px solid #a7f3d0; }
+.crm2-pii-badge.is-off { background: #f1f5f9; color: #475569; border: 1px solid #cbd5e1; }
+.crm2-pii-grant-ctl {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.crm2-pii-grant-ctl .crm2-select,
+.crm2-pii-grant-ctl .crm2-input {
+  height: 30px;
+  font-size: 12px;
+  padding: 0 8px;
+}
+.crm2-pii-grant-ctl .crm2-select {
+  width: 96px;
+  min-width: 96px;
+}
+.crm2-pii-grant-ctl .crm2-input {
+  width: 165px;
+}
+.crm2-pii-audit {
+  margin-top: 14px;
+  padding-top: 12px;
+  border-top: 1px solid #e2e8f0;
+}
+.crm2-pii-audit summary {
+  cursor: pointer;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: #334155;
+}
+.crm2-pii-audit-list {
+  margin-top: 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.crm2-pii-audit-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 6px 10px;
+  border-radius: 8px;
+  background: #f8fafc;
+  font-size: 12px;
+  color: #334155;
+}
+@media (max-width: 960px) {
+  .crm2-pii-switches { grid-template-columns: 1fr; }
+}

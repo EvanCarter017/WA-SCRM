@@ -47,7 +47,7 @@ function sendControl(socket, opcode, payload = Buffer.alloc(0)) {
   } catch {}
 }
 
-function createCrmWsHub({ authenticateRequest, canUserAccessCustomer }) {
+function createCrmWsHub({ authenticateRequest, canUserAccessCustomer, sanitizePayloadForUser }) {
   const clients = new Set(); // { socket, user, alive, buf }
 
   function handleUpgrade(req, socket) {
@@ -145,12 +145,13 @@ function createCrmWsHub({ authenticateRequest, canUserAccessCustomer }) {
 
   function broadcastForCustomer(customerId, payload) {
     if (clients.size === 0) return 0;
-    const text = JSON.stringify({ ...payload, at: new Date().toISOString() });
+    const base = { ...payload, at: new Date().toISOString() };
     let sent = 0;
     for (const c of clients) {
       try {
         if (canUserAccessCustomer(c.user, customerId)) {
-          if (sendText(c.socket, text)) sent += 1;
+          const out = typeof sanitizePayloadForUser === 'function' ? sanitizePayloadForUser(c.user, base) : base;
+          if (sendText(c.socket, JSON.stringify(out))) sent += 1;
         }
       } catch {}
     }
@@ -164,7 +165,7 @@ function createCrmWsHub({ authenticateRequest, canUserAccessCustomer }) {
       : (target?.targetOwner ? [target.targetOwner] : []);
     const targetSet = new Set(rawTargets.map((x) => String(x || '').trim().toLowerCase()).filter(Boolean));
     const customerId = String(target?.customerId || payload?.customerId || payload?.notification?.customerId || '').trim();
-    const text = JSON.stringify({ ...payload, at: new Date().toISOString() });
+    const base = { ...payload, at: new Date().toISOString() };
     let sent = 0;
     for (const c of clients) {
       try {
@@ -178,7 +179,10 @@ function createCrmWsHub({ authenticateRequest, canUserAccessCustomer }) {
         const allowed =
           isSup ||
           (targetSet.size > 0 && (targetSet.has(uname) || (usite && targetSet.has(usite))));
-        if (allowed && sendText(c.socket, text)) sent += 1;
+        if (allowed) {
+          const out = typeof sanitizePayloadForUser === 'function' ? sanitizePayloadForUser(u, base) : base;
+          if (sendText(c.socket, JSON.stringify(out))) sent += 1;
+        }
       } catch {}
     }
     return sent;

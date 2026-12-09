@@ -317,7 +317,7 @@ test('3. Event-stream reactive auto-upgrade, direct store-routed notifications (
     });
 
     const mangoCusts = (await (await fetch(`${app.baseUrl}/api/crm/customers`, { headers: { Cookie: mangoCookie } })).json()).items;
-    const scopedCust = mangoCusts.find((c) => c.primaryPhone === '+17875550301');
+    const scopedCust = mangoCusts.find((c) => c.name === 'Scoped Buyer' || c.primaryPhone === '+1 ***-***-0301');
     assert.equal(scopedCust.tier, 'C', 'reactive event stream auto-upgrades D -> C only when dwell > 600s AND unique viewed > 3');
     const detail360 = (await (await fetch(`${app.baseUrl}/api/crm/customers/${encodeURIComponent(scopedCust.id)}`, { headers: { Cookie: mangoCookie } })).json()).customer;
     assert.equal(detail360.fingerprints[0].dwellSeconds, 660, 'dwell_seconds persisted and exposed on 360 profile');
@@ -1239,8 +1239,11 @@ test('8. Team-asset model: agent core-state 403 lock, per-agent shared read-only
     assert.equal(mView.myProfile.aliasName, '芒果备注');
     assert.equal(mView.myProfile.notes, '偏好英语沟通');
     assert.deepEqual(mView.myProfile.tags, ['芒果VIP']);
-    const ljPeer = mView.agentProfiles.find((p) => p.agentSite === 'lijun');
-    assert.equal(ljPeer.notes, '询价过15mg', 'colleague notes visible read-only as shared team clue');
+    // Under default 1A isolation, colleague notes/tags are hidden from agents, while Supervisor sees all
+    assert.equal(mView.agentProfiles.find((p) => p.agentSite === 'lijun'), undefined, '1A default isolates colleague notes from agent');
+    const bossView8 = (await (await fetch(`${app.baseUrl}/api/crm/customers/${encodeURIComponent(alice.id)}`, { headers: { Cookie: bossCookie } })).json()).customer;
+    const ljPeer = bossView8.agentProfiles.find((p) => p.agentSite === 'lijun');
+    assert.equal(ljPeer.notes, '询价过15mg', 'supervisor sees all colleague notes');
     assert.deepEqual(ljPeer.tags, ['李军跟进']);
 
     // Agent batch clear wipes ONLY mango's own tags, keeping system & lijun tags intact
@@ -1252,7 +1255,8 @@ test('8. Team-asset model: agent core-state 403 lock, per-agent shared read-only
     const mAfterClr = (await (await fetch(`${app.baseUrl}/api/crm/customers/${encodeURIComponent(alice.id)}`, { headers: { Cookie: mangoCookie } })).json()).customer;
     assert.deepEqual(mAfterClr.myProfile.tags, []);
     assert.deepEqual(mAfterClr.systemTags, ['系统标签']);
-    assert.deepEqual(mAfterClr.agentProfiles.find((p) => p.agentSite === 'lijun').tags, ['李军跟进']);
+    const bossAfterClr = (await (await fetch(`${app.baseUrl}/api/crm/customers/${encodeURIComponent(alice.id)}`, { headers: { Cookie: bossCookie } })).json()).customer;
+    assert.deepEqual(bossAfterClr.agentProfiles.find((p) => p.agentSite === 'lijun').tags, ['李军跟进']);
 
     // Agent CAN still record own manual chat_sale order -> auto-upgrades to S + converted & attributes to mango (2A)
     const moRes = await (await fetch(`${app.baseUrl}/api/crm/customers/${encodeURIComponent(alice.id)}/manual-orders`, {
@@ -1295,7 +1299,16 @@ test('8. Team-asset model: agent core-state 403 lock, per-agent shared read-only
     assert.deepEqual(metaChat._crmCoAgents, []);
     const aliceChat = inbox.data.customers.find((c) => c.id === 'cm_1');
     assert.equal(aliceChat.tier, 'C');
-    assert.equal(aliceChat._crmCoAgents.some((p) => p.siteId === 'lijun'), true, 'co-following peer lijun attached for chat header pill');
+    assert.deepEqual(aliceChat._crmCoAgents, [], '1A default hides co-following peer lijun from agent inbox');
+    // When Supervisor turns off crossAgentIsolationEnabled, co-following peer lijun appears immediately
+    await fetch(`${app.baseUrl}/api/crm/pii/policy`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json', Cookie: bossCookie },
+      body: JSON.stringify({ crossAgentIsolationEnabled: false }),
+    });
+    const inboxUnlocked = await (await fetch(`http://127.0.0.1:${subSrv.address().port}/api/data?fields=customers`, { headers: { Cookie: mangoCookie } })).json();
+    const aliceUnlocked = inboxUnlocked.data.customers.find((c) => c.id === 'cm_1');
+    assert.equal(aliceUnlocked._crmCoAgents.some((p) => p.siteId === 'lijun'), true, 'co-following peer lijun attached when 1A isolation disabled');
   } finally {
     if (subSrv) { subSrv.closeAllConnections?.(); await new Promise((resolve) => subSrv.close(resolve)); }
     try { subM?.close?.(); } catch {}

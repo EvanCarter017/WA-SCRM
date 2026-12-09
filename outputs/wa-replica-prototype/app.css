@@ -7027,6 +7027,167 @@ dialog.crm2-picker-dialog::backdrop { background:rgba(15,23,42,.46); backdrop-fi
   }
 }
 
+/* ============================================================================
+ * PII Protection, Topbar Temp-Unlock Pill & Master Privacy Governance Console
+ * ========================================================================== */
+.crm2-pii-unlock-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--fid-px-5);
+  height: var(--fid-px-28);
+  padding: 0 var(--fid-px-10);
+  border-radius: var(--fid-px-999);
+  border: var(--fid-px-1) solid #f59e0b;
+  background: #fffbeb;
+  color: #b45309;
+  font-size: var(--fid-px-12);
+  font-weight: 600;
+  white-space: nowrap;
+}
+.crm2-pii-unlock-pill[hidden] { display: none !important; }
+.crm2-pii-search-notice {
+  margin: 0 0 var(--fid-px-8);
+  padding: var(--fid-px-8) var(--fid-px-12);
+  border-radius: var(--fid-px-9);
+  border: var(--fid-px-1) solid #fde68a;
+  background: #fffbeb;
+  color: #92400e;
+  font-size: var(--fid-px-12p5);
+  line-height: 1.45;
+}
+.crm2-ms-pii-host { display: block; }
+.crm2-pii-card {
+  background: #ffffff;
+  border: var(--fid-px-1) solid #e2e8f0;
+  border-radius: var(--fid-px-14);
+  padding: var(--fid-px-16) var(--fid-px-18);
+  box-shadow: 0 var(--fid-px-1) var(--fid-px-3) rgba(15, 23, 42, .04);
+}
+.crm2-pii-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: var(--fid-px-12);
+  flex-wrap: wrap;
+  margin-bottom: var(--fid-px-14);
+}
+.crm2-pii-head h2 {
+  margin: 0;
+  font-size: var(--fid-px-15p5);
+  font-weight: 700;
+  color: #0f172a;
+}
+.crm2-pii-head p {
+  margin: var(--fid-px-4) 0 0;
+  font-size: var(--fid-px-12p5);
+  color: #64748b;
+}
+.crm2-pii-switches {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: var(--fid-px-10);
+  margin-bottom: var(--fid-px-16);
+}
+.crm2-pii-switch {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--fid-px-9);
+  padding: var(--fid-px-11) var(--fid-px-13);
+  border-radius: var(--fid-px-11);
+  border: var(--fid-px-1) solid #e2e8f0;
+  background: #f8fafc;
+  cursor: pointer;
+  transition: border-color .15s, background .15s;
+}
+.crm2-pii-switch:hover {
+  border-color: #93c5fd;
+  background: #f0f9ff;
+}
+.crm2-pii-switch input[type="checkbox"] {
+  margin-top: var(--fid-px-2);
+  width: var(--fid-px-16);
+  height: var(--fid-px-16);
+  accent-color: #2563eb;
+  flex-shrink: 0;
+}
+.crm2-pii-switch strong {
+  display: block;
+  font-size: var(--fid-px-13);
+  color: #0f172a;
+}
+.crm2-pii-switch small {
+  display: block;
+  margin-top: var(--fid-px-2);
+  font-size: var(--fid-px-11p5);
+  color: #64748b;
+  line-height: 1.4;
+}
+.crm2-pii-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--fid-px-4);
+  padding: var(--fid-px-2) var(--fid-px-8);
+  border-radius: var(--fid-px-999);
+  font-size: var(--fid-px-11p5);
+  font-weight: 600;
+  white-space: nowrap;
+}
+.crm2-pii-badge.is-masked { background: #eff6ff; color: #1d4ed8; border: var(--fid-px-1) solid #bfdbfe; }
+.crm2-pii-badge.is-temp { background: #fffbeb; color: #b45309; border: var(--fid-px-1) solid #fde68a; }
+.crm2-pii-badge.is-exempt { background: #ecfdf5; color: #047857; border: var(--fid-px-1) solid #a7f3d0; }
+.crm2-pii-badge.is-off { background: #f1f5f9; color: #475569; border: var(--fid-px-1) solid #cbd5e1; }
+.crm2-pii-grant-ctl {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--fid-px-6);
+}
+.crm2-pii-grant-ctl .crm2-select,
+.crm2-pii-grant-ctl .crm2-input {
+  height: var(--fid-px-30);
+  font-size: var(--fid-px-12);
+  padding: 0 var(--fid-px-8);
+}
+.crm2-pii-grant-ctl .crm2-select {
+  width: var(--fid-px-96);
+  min-width: var(--fid-px-96);
+}
+.crm2-pii-grant-ctl .crm2-input {
+  width: var(--fid-px-165);
+}
+.crm2-pii-audit {
+  margin-top: var(--fid-px-14);
+  padding-top: var(--fid-px-12);
+  border-top: var(--fid-px-1) solid #e2e8f0;
+}
+.crm2-pii-audit summary {
+  cursor: pointer;
+  font-size: var(--fid-px-12p5);
+  font-weight: 600;
+  color: #334155;
+}
+.crm2-pii-audit-list {
+  margin-top: var(--fid-px-8);
+  display: flex;
+  flex-direction: column;
+  gap: var(--fid-px-6);
+}
+.crm2-pii-audit-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--fid-px-10);
+  flex-wrap: wrap;
+  padding: var(--fid-px-6) var(--fid-px-10);
+  border-radius: var(--fid-px-8);
+  background: #f8fafc;
+  font-size: var(--fid-px-12);
+  color: #334155;
+}
+@media (max-width: 960px) {
+  .crm2-pii-switches { grid-template-columns: 1fr; }
+}
+
 .dash {
   --dash-ink: var(--color-text);
   --dash-muted: var(--color-text-muted);

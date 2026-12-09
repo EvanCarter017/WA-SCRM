@@ -2277,7 +2277,7 @@
     } else if (state.tab === 'materials') {
       mainBody = `<div class="fid-master-bar"><div><h1>${esc(curTitle)}</h1><p>${esc(curDesc)}</p></div><div class="ms-bar-ops"><button type="button" class="fid-btn" data-master="reload">${icon('RefreshCw')}刷新</button></div></div>${masterMaterialsHTML()}`;
     } else if (state.tab === 'admin') {
-      mainBody = `<div class="fid-master-bar"><div><h1>${esc(curTitle)}</h1><p>${esc(curDesc)}</p></div><div class="ms-bar-ops">${state.provisioned || state.user?.role === 'admin' ? `<button type="button" class="fid-btn blue" data-master="create">${icon('UserRoundPlus')}新建账号</button>` : ''}<button type="button" class="fid-btn" data-master="reload">${icon('RefreshCw')}刷新</button></div></div><div class="ms-admin-stack">${adminSitesHTML()}${managersHTML()}</div>`;
+      mainBody = `<div class="fid-master-bar"><div><h1>${esc(curTitle)}</h1><p>${esc(curDesc)}</p></div><div class="ms-bar-ops">${state.provisioned || state.user?.role === 'admin' ? `<button type="button" class="fid-btn blue" data-master="create">${icon('UserRoundPlus')}新建账号</button>` : ''}<button type="button" class="fid-btn" data-master="reload">${icon('RefreshCw')}刷新</button></div></div><div class="ms-admin-stack"><div class="crm2-ms-pii-host" data-crm2-master-pii></div>${adminSitesHTML()}${managersHTML()}</div>`;
     } else {
       mainBody = `<div class="fid-master-bar"><div><h1>${esc(curTitle)}</h1><p>${esc(curDesc)}</p></div><div class="ms-bar-ops"><button type="button" class="fid-btn slim" data-master="tab" data-id="inspect">${icon('ClipboardList')}子站巡检${ovAlerts ? ` (${ovAlerts})` : ''}</button>${state.provisioned || state.user?.role === 'admin' ? `<button type="button" class="fid-btn blue" data-master="create">${icon('UserRoundPlus')}新建账号</button>` : ''}<button type="button" class="fid-btn" data-master="reload">${icon('RefreshCw')}刷新</button></div></div>${alertStripHTML(sum)}<div class="crm2-ms-dash-host" data-crm2-master-dashboard></div>`;
     }
@@ -2315,6 +2315,7 @@
     </div>`;
     paintIcons(root);
     window.WA_CRM_V2?.mountMasterRadar?.();
+    window.WA_CRM_V2?.mountMasterPii?.();
     window.WA_TZ?.mount(root.querySelector('[data-wa-tz-host]'));
     window.WA_NOTIFY?.mount(root.querySelector('[data-wa-notify-host]'));
     const alertTotal = sum.alertSites + sum.over4h;

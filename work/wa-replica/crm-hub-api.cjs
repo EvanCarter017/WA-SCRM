@@ -119,6 +119,7 @@ function createCrmHubApi({ dir, site, options = {} }) {
   wsHub = createCrmWsHub({
     authenticateRequest: (req) => site?.authenticate?.(req) || null,
     canUserAccessCustomer: (user, customerId) => service.canUserAccessCustomer(user, customerId),
+    sanitizePayloadForUser: (user, payload) => service.sanitizeWsPayloadForUser(user, payload),
   });
 
   // Background schedulers (cooldown promotion + 10m OMS catch-up + resilient daily hot backup)
@@ -294,8 +295,39 @@ function createCrmHubApi({ dir, site, options = {} }) {
           boundStoreIds: service.getUserBoundStoreIds(user),
           stores: service.listStores(),
           ...(userBindings ? { userBindings } : {}),
+          piiStatus: service.getViewerPiiStatus(user),
           omsConfigured: Boolean(omsBaseUrl),
         });
+      }
+
+      if (method === 'GET' && pathname === '/api/crm/pii/policy') {
+        if (user.role !== 'admin' && user.role !== 'supervisor') return sendJson(res, 403, { ok: false, error: 'forbidden' });
+        let agents = [];
+        try {
+          agents = (site?.auth?.listUsers?.() || []).filter((u) => u.role === 'agent' && !u.disabled);
+        } catch {}
+        return sendJson(res, 200, { ok: true, ...service.getPiiOverviewForMaster(agents) });
+      }
+
+      if (method === 'PUT' && pathname === '/api/crm/pii/policy') {
+        if (user.role !== 'admin' && user.role !== 'supervisor') return sendJson(res, 403, { ok: false, error: 'forbidden' });
+        const body = JSON.parse((await readRawBody(req)) || '{}');
+        const policy = service.updatePiiPolicyByAdmin(body, user);
+        return sendJson(res, 200, { ok: true, policy });
+      }
+
+      if (method === 'POST' && pathname === '/api/crm/pii/grants') {
+        if (user.role !== 'admin' && user.role !== 'supervisor') return sendJson(res, 403, { ok: false, error: 'forbidden' });
+        const body = JSON.parse((await readRawBody(req)) || '{}');
+        const grant = service.grantPiiAccessByAdmin(body, user);
+        return sendJson(res, 200, { ok: true, grant });
+      }
+
+      if (method === 'POST' && pathname === '/api/crm/pii/grants/revoke') {
+        if (user.role !== 'admin' && user.role !== 'supervisor') return sendJson(res, 403, { ok: false, error: 'forbidden' });
+        const body = JSON.parse((await readRawBody(req)) || '{}');
+        const out = service.revokePiiAccessByAdmin(body, user);
+        return sendJson(res, 200, out);
       }
 
       if (method === 'GET' && pathname === '/api/crm/customers') {
@@ -327,6 +359,8 @@ function createCrmHubApi({ dir, site, options = {} }) {
       if (method === 'GET' && pathname === '/api/crm/customers/lookup') {
         const cust = service.lookupCustomerForAgent(
           {
+            customerId: urlObj.searchParams.get('customerId') || '',
+            waChat: urlObj.searchParams.get('waChat') || '',
             phone: urlObj.searchParams.get('phone') || '',
             email: urlObj.searchParams.get('email') || '',
             legacyId: urlObj.searchParams.get('legacyId') || '',
@@ -334,6 +368,13 @@ function createCrmHubApi({ dir, site, options = {} }) {
           user
         );
         return sendJson(res, 200, { ok: true, customer: cust });
+      }
+
+      const waTargetMatch = pathname.match(/^\/api\/crm\/customers\/([^/]+)\/wa-target$/);
+      if (method === 'POST' && waTargetMatch) {
+        const cid = decodeURIComponent(waTargetMatch[1]);
+        const target = service.resolveWaTargetForCustomer(cid, user);
+        return sendJson(res, target.ok ? 200 : 400, target);
       }
 
       if (method === 'POST' && pathname === '/api/crm/customers/resolve-jump') {
@@ -402,7 +443,7 @@ function createCrmHubApi({ dir, site, options = {} }) {
       // Soft-link identity search / link / unlink (SCRM-002)
       if (method === 'GET' && pathname === '/api/crm/identities/search') {
         const q = urlObj.searchParams.get('q') || '';
-        return sendJson(res, 200, { ok: true, items: service.searchIdentitiesForLink(q) });
+        return sendJson(res, 200, { ok: true, items: service.searchIdentitiesForLink(q, user) });
       }
 
       if (method === 'POST' && pathname === '/api/crm/identities/link') {
@@ -551,6 +592,8 @@ function createCrmHubApi({ dir, site, options = {} }) {
         const body = JSON.parse((await readRawBody(req)) || '{}');
         const out = service.setEmailSuppression(user, {
           email: body?.email,
+          customerId: body?.customerId || '',
+          threadId: body?.threadId || '',
           storeId: body?.storeId || '',
           suppressed: body?.suppressed !== false,
           reason: body?.reason || '',
