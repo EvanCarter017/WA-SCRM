@@ -919,8 +919,7 @@ function createCrmEmailService({ db, dataDir = '', helpers = {}, defaultFetchImp
       throw Object.assign(err, { status: 400 });
     }
 
-    // Build RFC 5322 threading headers
-    const rfcMessageId = crmEmail.generateMessageId(sender.emailDomain);
+    // Build RFC 5322 threading headers (Cloudflare generates Message-ID natively; passing it triggers 10202)
     let inReplyTo = '';
     const refsList = [];
     if (thread) {
@@ -947,7 +946,6 @@ function createCrmEmailService({ db, dataDir = '', helpers = {}, defaultFetchImp
     const unsubUrl = `${publicBase}/api/email/unsubscribe?t=${encodeURIComponent(unsubToken)}`;
 
     const headers = {
-      'Message-ID': rfcMessageId,
       'List-Unsubscribe': `<${unsubUrl}>`,
       'List-Unsubscribe-Post': 'List-Unsubscribe=One-Click',
     };
@@ -980,6 +978,7 @@ function createCrmEmailService({ db, dataDir = '', helpers = {}, defaultFetchImp
     });
 
     const nowIso = new Date().toISOString();
+    const rfcMessageId = sendRes.ok ? (sendRes.rfcMessageId || '') : '';
     const snippet = finalText.replace(/\s+/g, ' ').trim().slice(0, 200) || subjectRaw.slice(0, 120);
     const subjectNorm = crmEmail.normalizeSubject(subjectRaw);
     const storeDomain = normalizeDomain(channel.storeDomain || sender.emailDomain);
@@ -1007,14 +1006,14 @@ function createCrmEmailService({ db, dataDir = '', helpers = {}, defaultFetchImp
             last_direction = 'outbound',
             last_from_email = ?,
             last_to_email = ?,
-            last_rfc_message_id = ?,
+            last_rfc_message_id = CASE WHEN ? <> '' THEN ? ELSE last_rfc_message_id END,
             last_message_at = ?,
             message_count = message_count + 1,
             unread_count = 0,
             awaiting_reply = 0,
             updated_at = ?
           WHERE id = ?
-        `).run(snippet, sender.address, toEmail, rfcMessageId, nowIso, nowIso, threadId);
+        `).run(snippet, sender.address, toEmail, rfcMessageId, rfcMessageId, nowIso, nowIso, threadId);
       } else {
         db.prepare(`
           UPDATE crm_email_threads SET message_count = message_count + 1, updated_at = ? WHERE id = ?

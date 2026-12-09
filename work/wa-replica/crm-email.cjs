@@ -511,7 +511,7 @@ function resolveSenderIdentity(channel, globalCfg, { agentEnglishName = '', send
 
   const address = `${prefix}@${emailDomain}`;
   const name = displayPerson && brandName && !displayPerson.toLowerCase().includes(brandName.toLowerCase())
-    ? `${displayPerson} (${brandName})`
+    ? `${displayPerson} - ${brandName}`
     : (displayPerson || brandName || emailDomain);
   const replyTo = normalizeEmail(channel?.replyTo) || address;
 
@@ -916,25 +916,52 @@ function autoDetectUnsubscribeIntent({ subject = '', text = '' }) {
   return /^(?:please\s+)?(?:unsubscribe(?:\s+me)?|opt[\s-]?out|remove\s+me(?:\s+from\s+(?:this|your)\s+(?:mailing\s+)?list)?|stop\s+emailing(?:\s+me)?|do\s+not\s+email(?:\s+me)?|退订|取消订阅|不要再发邮件)[.!?\s。！]*$/i.test(firstPart);
 }
 
+const CF_FORBIDDEN_HEADERS = new Set([
+  'message-id',
+  'from',
+  'to',
+  'cc',
+  'bcc',
+  'subject',
+  'reply-to',
+  'date',
+  'mime-version',
+  'content-type',
+  'content-transfer-encoding',
+  'dkim-signature',
+  'return-path',
+  'received',
+]);
+
 async function verifyCloudflareToken({ accountId, apiToken, fetchImpl = fetch, timeoutMs = 10000 }) {
   const aid = String(accountId || '').trim();
   const tok = String(apiToken || '').trim();
   if (!aid || !tok) return { ok: false, status: 400, error: '缺少 Account ID 或 API Token' };
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), timeoutMs);
-  try {
-    const res = await fetchImpl(`${CF_API_BASE}/accounts/${encodeURIComponent(aid)}/tokens/verify`, {
-      method: 'GET',
-      headers: {
-        Accept: 'application/json',
-        Authorization: `Bearer ${tok}`,
-      },
-      signal: ctrl.signal,
-    });
+  const authHeaders = { Accept: 'application/json', Authorization: `Bearer ${tok}` };
+  const readJson = async (url) => {
+    const res = await fetchImpl(url, { method: 'GET', headers: authHeaders, signal: ctrl.signal });
     const text = await res.text();
     let body = null;
     try { body = JSON.parse(text); } catch {}
+    return { res, body };
+  };
+  try {
+    const isUserToken = tok.startsWith('cfut_');
+    const primaryUrl = isUserToken
+      ? `${CF_API_BASE}/user/tokens/verify`
+      : `${CF_API_BASE}/accounts/${encodeURIComponent(aid)}/tokens/verify`;
+    const { res, body } = await readJson(primaryUrl);
     if (res.ok && body?.success) {
+      // User tokens (/user/tokens/verify) do not enforce Client IP Filtering, so probe a scoped read endpoint
+      if (isUserToken) {
+        const probe = await readJson(`${CF_API_BASE}/zones?account.id=${encodeURIComponent(aid)}&per_page=1`);
+        if (!probe.res.ok || !probe.body?.success) {
+          const pErr = probe.body?.errors?.[0]?.message || `HTTP ${probe.res.status}`;
+          return { ok: false, status: probe.res.status, error: sanitizeErrorText(pErr) };
+        }
+      }
       return { ok: true, status: res.status, tokenStatus: body?.result?.status || 'active', error: null };
     }
     const errMsg = body?.errors?.[0]?.message || `HTTP ${res.status}`;
@@ -990,8 +1017,11 @@ async function sendViaCloudflare({
   const cleanHeaders = {};
   for (const [k, v] of Object.entries(headers || {})) {
     const key = stripHeaderCtl(k, 80);
+    const keyLow = key.toLowerCase();
+    // Cloudflare Email Sending rejects platform-controlled & first-class headers in custom headers (10202)
+    if (!key || CF_FORBIDDEN_HEADERS.has(keyLow) || keyLow.startsWith('arc-')) continue;
     const val = stripHeaderCtl(v, 900);
-    if (key && val) cleanHeaders[key] = val;
+    if (val) cleanHeaders[key] = val;
   }
   if (Object.keys(cleanHeaders).length) body.headers = cleanHeaders;
 
@@ -1024,10 +1054,12 @@ async function sendViaCloudflare({
     let parsed = null;
     try { parsed = JSON.parse(raw); } catch {}
     if (res.ok && parsed?.success) {
+      const providerMessageId = String(parsed?.result?.message_id || parsed?.result?.id || '').trim();
       return {
         ok: true,
         status: res.status,
-        providerMessageId: String(parsed?.result?.id || parsed?.result?.message_id || ''),
+        providerMessageId,
+        rfcMessageId: normalizeMessageId(providerMessageId),
         error: null,
       };
     }
@@ -1065,13 +1097,14 @@ async function checkDomainDns(domainRaw, { resolver = dns.promises } = {}) {
     catch { return []; }
   };
 
-  const [rootMx, rootTxt, bounceMx, bounceTxt, dmarcTxt, dkimTxt] = await Promise.all([
+  const [rootMx, rootTxt, bounceMx, bounceTxt, dmarcTxt, routingDkimTxt, sendingDkimTxt] = await Promise.all([
     safeMx(domain),
     safeTxt(domain),
     safeMx(`cf-bounce.${domain}`),
     safeTxt(`cf-bounce.${domain}`),
     safeTxt(`_dmarc.${domain}`),
     safeTxt(`cf2024-1._domainkey.${domain}`),
+    safeTxt(`cf-bounce._domainkey.${domain}`),
   ]);
 
   const hasBounceMx = bounceMx.some((x) => x.endsWith('.mx.cloudflare.net'));
@@ -1081,7 +1114,9 @@ async function checkDomainDns(domainRaw, { resolver = dns.promises } = {}) {
   const dmarcRec = dmarcTxt.find((x) => /v=dmarc1/i.test(x)) || '';
   const dmarcMatch = dmarcRec.match(/;\s*p=([a-z]+)/i);
   const dmarcPolicy = dmarcMatch ? dmarcMatch[1].toLowerCase() : (dmarcRec ? 'present' : null);
-  const dkimFound = dkimTxt.some((x) => /v=dkim1/i.test(x));
+  const routingDkimFound = routingDkimTxt.some((x) => /v=dkim1/i.test(x));
+  const sendingDkimFound = sendingDkimTxt.some((x) => /v=dkim1/i.test(x));
+  const dkimFound = sendingDkimFound || routingDkimFound;
 
   return {
     domain,
@@ -1094,6 +1129,8 @@ async function checkDomainDns(domainRaw, { resolver = dns.promises } = {}) {
     hasBounceSpf,
     dmarcPolicy,
     dkimFound,
+    sendingDkimFound,
+    routingDkimFound,
   };
 }
 

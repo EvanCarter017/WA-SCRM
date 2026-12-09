@@ -44,7 +44,10 @@ async function startTestServer(dir, opts = {}) {
     if (opts.failSend) {
       return new Response(JSON.stringify({ success: false, errors: [{ code: 10042, message: 'Sender domain invalid' }] }), { status: 400 });
     }
-    return new Response(JSON.stringify({ success: true, result: { id: 'cf_msg_' + cfRequests.length } }), { status: 200 });
+    return new Response(JSON.stringify({
+      success: true,
+      result: { id: 'cf_msg_' + cfRequests.length, message_id: `<cf-msg-${cfRequests.length}@dalhoben.com>` },
+    }), { status: 200 });
   });
   const hub = createCrmHubApi({
     dir,
@@ -119,13 +122,13 @@ test('crm-email helpers: English-name prefix normalization, sender identity reso
   // Auto-replaces support@ with agent's English name
   const sEn = crmEmail.resolveSenderIdentity(channel, globalCfg, { agentEnglishName: 'Jessica' });
   assert.equal(sEn.address, 'jessica@dalhoben.com');
-  assert.equal(sEn.name, 'Jessica (Dalhoben)');
+  assert.equal(sEn.name, 'Jessica - Dalhoben');
   assert.equal(sEn.usingEnglishName, true);
 
   // Explicit custom English name prefix overrides
   const sCustom = crmEmail.resolveSenderIdentity(channel, globalCfg, { agentEnglishName: 'Jessica', senderPrefix: 'marcus.lee' });
   assert.equal(sCustom.address, 'marcus.lee@dalhoben.com');
-  assert.equal(sCustom.name, 'Marcus Lee (Dalhoben)');
+  assert.equal(sCustom.name, 'Marcus Lee - Dalhoben');
 
   // Explicit mode='default' restores support@
   const sForceDef = crmEmail.resolveSenderIdentity(channel, globalCfg, { agentEnglishName: 'Jessica', senderMode: 'default' });
@@ -366,8 +369,9 @@ test('end-to-end Phase 3 HTTP flow: HMAC inbound, threading, English-name outbou
     assert.equal(srv.cfRequests.length, 1);
     const cfCall = srv.cfRequests[0];
     assert.match(cfCall.url, /\/accounts\/abcdef0123456789abcdef0123118c08\/email\/sending\/send$/);
-    assert.deepEqual(cfCall.body.from, { address: 'jessica@dalhoben.com', name: 'Jessica (Dalhoben)' });
+    assert.deepEqual(cfCall.body.from, { address: 'jessica@dalhoben.com', name: 'Jessica - Dalhoben' });
     assert.equal(cfCall.body.reply_to, 'jessica@dalhoben.com');
+    assert.equal(cfCall.body.headers['Message-ID'], undefined, 'must never pass platform-controlled Message-ID to Cloudflare');
     assert.equal(cfCall.body.headers['In-Reply-To'], '<buyer-msg-001@example.com>');
     assert.equal(cfCall.body.headers['List-Unsubscribe-Post'], 'List-Unsubscribe=One-Click');
     assert.equal(cfCall.body.attachments.length, 1);
@@ -384,7 +388,7 @@ test('end-to-end Phase 3 HTTP flow: HMAC inbound, threading, English-name outbou
       toEmail: 'jessica@dalhoben.com',
       subject: 'Re: Question about my order #9981',
       messageId: '<buyer-msg-002@example.com>',
-      inReplyTo: cfCall.body.headers['Message-ID'],
+      inReplyTo: '<cf-msg-1@dalhoben.com>',
       text: 'Awesome, thank you!',
     });
     const followRes = await (await fetch(`${srv.base}/api/email/inbound`, {
