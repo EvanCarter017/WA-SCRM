@@ -5181,10 +5181,12 @@
       </div>
       <div class="crm2-em-sender-row">
         <div class="crm2-em-prefix-box">
-          <span class="crm2-em-lbl">发件前缀（可一键切换为英文名或 support）</span>
+          <span class="crm2-em-lbl"><span>发件前缀</span><em class="crm2-field-hint">支持自定义或一键切换英文名 / support</em></span>
           <div class="crm2-em-prefix-line">
-            <input name="senderPrefix" type="text" class="crm2-input crm2-em-prefix-in" value="${esc(initPrefix)}" maxlength="40" placeholder="support 或英文名如 jessica"${allowOverride ? '' : ' readonly'}>
-            <span class="crm2-em-at-dom">@<b data-em-dom-preview>${esc(emailDom)}</b></span>
+            <div class="crm2-em-prefix-group">
+              <input name="senderPrefix" type="text" class="crm2-em-prefix-in" value="${esc(initPrefix)}" maxlength="40" placeholder="support / 英文名"${allowOverride ? '' : ' readonly'}>
+              <span class="crm2-em-at-dom">@<b data-em-dom-preview>${esc(emailDom)}</b></span>
+            </div>
             <div class="crm2-em-pchips">${prefixChips}</div>
           </div>
           <input type="hidden" name="agentEnglishName" value="${esc(firstRep)}">
@@ -5195,6 +5197,8 @@
         <input name="subject" type="text" class="crm2-input" value="${esc(replySubj)}" maxlength="240" placeholder="${replyThread ? '回复主题' : '例如：Quick update on your order / inquiry'}" required>
       </label>
     `;
+
+    const clipSvg = '<svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m21.44 11.05-9.19 9.19a6 6 0 0 1-8.49-8.49l8.57-8.57A4 4 0 1 1 18 8.84l-8.59 8.57a2 2 0 0 1-2.83-2.83l8.49-8.48"/></svg>';
 
     const decoupleBannerHtml = scopeKey === 'inbox-new'
       ? `<div class="crm2-em-decouple-bar" data-em-decouple-bar${isDecoupledInit ? '' : ' hidden'}>
@@ -5223,19 +5227,21 @@
         <div class="crm2-em-identity-panel" data-em-identity-panel${state.emailIdentityOpen ? '' : ' hidden'}>
           ${identitySettingsHtml}
         </div>
-        <textarea name="text" class="crm2-input crm2-em-textarea" rows="3" placeholder="输入回复正文（Ctrl/Cmd + Enter 发送），支持点击下方 AI 译为英文或润色…" required></textarea>
-        ${pendingFilesHtml}
-        <div class="crm2-em-comp-foot">
-          <div class="crm2-em-comp-tools">
-            <label class="crm2-btn crm2-btn-sm crm2-em-file-btn">
-              📎 附件
-              <input type="file" data-em-file-input multiple accept=".png,.jpg,.jpeg,.gif,.webp,.pdf,.txt,.csv,.doc,.docx,.xls,.xlsx,.zip" hidden>
-            </label>
-            <span class="crm2-muted" style="font-size:11px">≤${maxAtt}个 · ≤${maxMb}MB</span>
-            <button type="button" class="crm2-btn crm2-btn-sm" data-em-ai="translate" ${state.emailAiBusy ? 'disabled' : ''}>AI 译为英文</button>
-            <button type="button" class="crm2-btn crm2-btn-sm" data-em-ai="polish" ${state.emailAiBusy ? 'disabled' : ''}>AI 润色</button>
+        <div class="crm2-em-editor-shell">
+          <textarea name="text" class="crm2-textarea crm2-em-textarea" rows="3" placeholder="输入回复正文（Ctrl/Cmd + Enter 发送），支持点击下方 AI 译为英文或润色…" required></textarea>
+          ${pendingFilesHtml}
+          <div class="crm2-em-comp-foot">
+            <div class="crm2-em-comp-tools">
+              <label class="crm2-btn crm2-btn-sm crm2-em-file-btn">
+                ${clipSvg}<span>附件</span>
+                <input type="file" data-em-file-input multiple accept=".png,.jpg,.jpeg,.gif,.webp,.pdf,.txt,.csv,.doc,.docx,.xls,.xlsx,.zip" hidden>
+              </label>
+              <span class="crm2-muted" style="font-size:11px">≤${maxAtt}个 · ≤${maxMb}MB</span>
+              <button type="button" class="crm2-btn crm2-btn-sm" data-em-ai="translate" ${state.emailAiBusy ? 'disabled' : ''}>AI 译为英文</button>
+              <button type="button" class="crm2-btn crm2-btn-sm" data-em-ai="polish" ${state.emailAiBusy ? 'disabled' : ''}>AI 润色</button>
+            </div>
+            <button type="submit" class="crm2-btn crm2-btn-primary" ${state.emailSending || suppressedInfo ? 'disabled' : ''}>${state.emailSending ? '发送中…' : '发送回复'}</button>
           </div>
-          <button type="submit" class="crm2-btn crm2-btn-primary" ${state.emailSending || suppressedInfo ? 'disabled' : ''}>${state.emailSending ? '发送中…' : '发送回复'}</button>
         </div>
       </form>`;
     }
@@ -5245,23 +5251,28 @@
       ${noChanWarn}
       ${decoupleBannerHtml}
       ${identitySettingsHtml}
-      <label class="crm2-em-field">
-        <span>邮件正文</span>
-        <textarea name="text" class="crm2-input crm2-em-textarea" rows="5" placeholder="输入中文或英文正文（Ctrl/Cmd + Enter 发送），可点击下方「AI 译为英文」或「AI 润色」…" required></textarea>
-      </label>
-      ${pendingFilesHtml}
-      <div class="crm2-em-comp-foot">
-        <div class="crm2-em-comp-tools">
-          <label class="crm2-btn crm2-btn-sm crm2-em-file-btn">
-            📎 添加附件
-            <input type="file" data-em-file-input multiple accept=".png,.jpg,.jpeg,.gif,.webp,.pdf,.txt,.csv,.doc,.docx,.xls,.xlsx,.zip" hidden>
-          </label>
-          <span class="crm2-muted" style="font-size:11px">≤${maxAtt}个 · 单个≤${maxMb}MB · 1v1 纯文本主收件箱直发</span>
-          <button type="button" class="crm2-btn crm2-btn-sm" data-em-ai="translate" ${state.emailAiBusy ? 'disabled' : ''}>AI 译为英文</button>
-          <button type="button" class="crm2-btn crm2-btn-sm" data-em-ai="polish" ${state.emailAiBusy ? 'disabled' : ''}>AI 润色</button>
-          ${!suppressedInfo && defaultTo && scopeKey !== 'inbox-new' ? `<button type="button" class="crm2-btn crm2-btn-sm crm2-btn-ghost" data-em-suppress="${esc(defaultTo)}">标记退订</button>` : ''}
+      <div class="crm2-em-field">
+        <div class="crm2-em-lbl-row">
+          <span>邮件正文</span>
+          <em class="crm2-field-hint">Ctrl/Cmd + Enter 发送 · 1v1 纯文本主收件箱直发</em>
         </div>
-        <button type="submit" class="crm2-btn crm2-btn-primary" ${state.emailSending || suppressedInfo ? 'disabled' : ''}>${state.emailSending ? '发送中…' : (replyThread ? '发送回复' : '发送邮件')}</button>
+        <div class="crm2-em-editor-shell">
+          <textarea name="text" class="crm2-textarea crm2-em-textarea" rows="5" placeholder="输入中文或英文正文，可点击下方「AI 译为英文」或「AI 润色」…" required></textarea>
+          ${pendingFilesHtml}
+          <div class="crm2-em-comp-foot">
+            <div class="crm2-em-comp-tools">
+              <label class="crm2-btn crm2-btn-sm crm2-em-file-btn">
+                ${clipSvg}<span>添加附件</span>
+                <input type="file" data-em-file-input multiple accept=".png,.jpg,.jpeg,.gif,.webp,.pdf,.txt,.csv,.doc,.docx,.xls,.xlsx,.zip" hidden>
+              </label>
+              <span class="crm2-muted" style="font-size:11px">≤${maxAtt}个 · 单个≤${maxMb}MB</span>
+              <button type="button" class="crm2-btn crm2-btn-sm" data-em-ai="translate" ${state.emailAiBusy ? 'disabled' : ''}>AI 译为英文</button>
+              <button type="button" class="crm2-btn crm2-btn-sm" data-em-ai="polish" ${state.emailAiBusy ? 'disabled' : ''}>AI 润色</button>
+              ${!suppressedInfo && defaultTo && scopeKey !== 'inbox-new' ? `<button type="button" class="crm2-btn crm2-btn-sm crm2-btn-ghost" data-em-suppress="${esc(defaultTo)}">标记退订</button>` : ''}
+            </div>
+            <button type="submit" class="crm2-btn crm2-btn-primary" ${state.emailSending || suppressedInfo ? 'disabled' : ''}>${state.emailSending ? '发送中…' : (replyThread ? '发送回复' : '发送邮件')}</button>
+          </div>
+        </div>
       </div>
     </form>`;
   }
