@@ -325,12 +325,32 @@
   const WA_DEFAULT_GROUP_SVG = '<svg class="wa-av-svg" viewBox="0 0 48 48" fill="none" aria-hidden="true" focusable="false"><rect width="48" height="48" rx="24" fill="#ebf1f8"/><g fill="#94a3b8" opacity=".62"><circle cx="13.2" cy="20.4" r="4.1"/><path d="M4.2 42.4c1-6.5 4.6-10.4 9.8-10.4 1.8 0 3.4.5 4.7 1.3V48H4.2v-5.6Z"/><circle cx="34.8" cy="20.4" r="4.1"/><path d="M43.8 42.4c-1-6.5-4.6-10.4-9.8-10.4-1.8 0-3.4.5-4.7 1.3V48h14.5v-5.6Z"/></g><path d="M12.2 42.6c1-7.4 5.3-11.8 11.8-11.8s10.8 4.4 11.8 11.8V48H12.2v-5.4Z" fill="#7d90aa" stroke="#ebf1f8" stroke-width="1.5" stroke-linejoin="round" paint-order="stroke fill"/><circle cx="24" cy="18" r="5.6" fill="#7d90aa" stroke="#ebf1f8" stroke-width="1.5" paint-order="stroke fill"/><circle cx="24" cy="24" r="23.4" stroke="rgba(148,163,184,.28)" stroke-width="1.2"/></svg>';
   window.WA_DEFAULT_AVATAR_SVG = (isGroup = false) => (isGroup ? WA_DEFAULT_GROUP_SVG : WA_DEFAULT_USER_SVG);
 
-  function avatarHtml(c, isLg = false) {
-    return `<span class="crm2-avatar is-wa-default${isLg ? ' is-lg' : ''}" aria-hidden="true"><span class="wa-default-avatar-glyph">${WA_DEFAULT_USER_SVG}</span></span>`;
+  function waAvatarImgHtml(custRef, { allowPhoneLookup = false } = {}) {
+    if (!custRef || typeof window.WA_GET_AVATAR_URL !== 'function') return '';
+    let target = custRef;
+    const cid = String(custRef.id || custRef.customerId || '').trim();
+    if (cid && Array.isArray(state.allCustomers) && state.allCustomers.length) {
+      const full = state.allCustomers.find((x) => x && x.id === cid);
+      if (full) {
+        target = {
+          ...full,
+          primaryPhone: full.primaryPhone || custRef.primaryPhone || custRef.customerPhone || '',
+          primaryEmail: full.primaryEmail || custRef.primaryEmail || custRef.customerEmail || '',
+          waAvatarChat: custRef.waAvatarChat || full.waAvatarChat || '',
+        };
+      }
+    }
+    const url = window.WA_GET_AVATAR_URL(target, { allowPhoneLookup });
+    return url ? `<img class="openwa-avatar" src="${esc(url)}" alt="" loading="lazy">` : '';
   }
 
-  function defaultAvatarSpanHtml(extraClass = '', unreadDot = false, styleAttr = '') {
-    return `<span class="crm2-em-row-av${extraClass ? ' ' + extraClass : ''}"${styleAttr ? ` style="${styleAttr}"` : ''} aria-hidden="true"><span class="crm2-em-row-av-inner">${WA_DEFAULT_USER_SVG}</span>${unreadDot ? '<i class="crm2-em-row-unread-dot" aria-hidden="true"></i>' : ''}</span>`;
+  function avatarHtml(c, isLg = false) {
+    const waImg = waAvatarImgHtml(c, { allowPhoneLookup: Boolean(isLg) });
+    return `<span class="crm2-avatar is-wa-default${isLg ? ' is-lg' : ''}" aria-hidden="true"><span class="wa-default-avatar-glyph">${WA_DEFAULT_USER_SVG}</span>${waImg}</span>`;
+  }
+
+  function defaultAvatarSpanHtml(extraClass = '', unreadDot = false, styleAttr = '', waImg = '') {
+    return `<span class="crm2-em-row-av${extraClass ? ' ' + extraClass : ''}"${styleAttr ? ` style="${styleAttr}"` : ''} aria-hidden="true"><span class="crm2-em-row-av-inner">${WA_DEFAULT_USER_SVG}</span>${waImg}${unreadDot ? '<i class="crm2-em-row-unread-dot" aria-hidden="true"></i>' : ''}</span>`;
   }
 
   function fmtRelShort(iso) {
@@ -5786,16 +5806,17 @@
     return (/^[\u4e00-\u9fff]/.test(chars[0]) ? chars[0] : chars.slice(0, 2).join('')).toUpperCase();
   }
 
-  function emailAvatarHtml(name, email, { isOut = false, unreadDot = false, size = 36, extraClass = '' } = {}) {
+  function emailAvatarHtml(name, email, { isOut = false, unreadDot = false, size = 36, extraClass = '', customer = null, allowPhoneLookup = false } = {}) {
     const initials = emailExtractInitials(name, email);
     const szStyle = `width:${size}px;height:${size}px;font-size:${Math.round(size * 0.36)}px`;
+    const waImg = !isOut && customer ? waAvatarImgHtml(customer, { allowPhoneLookup }) : '';
     if (!initials) {
-      return defaultAvatarSpanHtml(extraClass, unreadDot, szStyle);
+      return defaultAvatarSpanHtml(extraClass, unreadDot, szStyle, waImg);
     }
     const pal = isOut
       ? { bg: '#dbeafe', fg: '#1d4ed8', bd: '#93c5fd' }
       : EMAIL_AV_PALETTES[emailHashIndex(email || name, EMAIL_AV_PALETTES.length)];
-    return `<span class="crm2-em-row-av is-mono${isOut ? ' is-out' : ''}${extraClass ? ' ' + extraClass : ''}" style="${szStyle};background:${pal.bg};color:${pal.fg};border:1px solid ${pal.bd}" aria-hidden="true"><span>${esc(initials)}</span>${unreadDot ? '<i class="crm2-em-row-unread-dot" aria-hidden="true"></i>' : ''}</span>`;
+    return `<span class="crm2-em-row-av is-mono${isOut ? ' is-out' : ''}${extraClass ? ' ' + extraClass : ''}" style="${szStyle};background:${pal.bg};color:${pal.fg};border:1px solid ${pal.bd}" aria-hidden="true"><span>${esc(initials)}</span>${waImg}${unreadDot ? '<i class="crm2-em-row-unread-dot" aria-hidden="true"></i>' : ''}</span>`;
   }
 
   function emailStoreTagHtml(storeId, labelText = '') {
@@ -5940,7 +5961,7 @@
     return parts.join('；').slice(0, 600);
   }
 
-  function emailMessageCardHTML(m) {
+  function emailMessageCardHTML(m, customerRef = null) {
     const isOut = m.direction === 'outbound';
     const htmlOpen = state.emailHtmlOpenIds.has(m.id);
     const transHidden = state.emailHiddenTransIds.has(m.id);
@@ -5994,7 +6015,7 @@
     return `<article class="crm2-em-msg ${isOut ? 'is-out' : 'is-in'}${m.status === 'failed' || m.status === 'bounced' ? ' is-err' : ''}" data-em-msg-id="${esc(m.id)}">
       <div class="crm2-em-msg-hd">
         <div class="crm2-em-msg-lead">
-          ${emailAvatarHtml(senderDisplay, m.fromEmail, { isOut, size: 34 })}
+          ${emailAvatarHtml(senderDisplay, m.fromEmail, { isOut, size: 34, customer: isOut ? null : customerRef, allowPhoneLookup: !isOut })}
           <div class="crm2-em-msg-who">
             <div class="crm2-em-msg-who-line">
               <strong class="crm2-em-sender-name">${esc(senderDisplay)}</strong>
@@ -6829,7 +6850,7 @@
             <button type="button" class="crm2-btn crm2-btn-xs" data-em-toggle-read="${esc(activeThread.id)}" data-em-unread="${activeThread.unreadCount > 0 ? '0' : '1'}">${activeThread.unreadCount > 0 ? '标为已读' : '标为未读'}</button>
           </div>
         </div>
-        <div class="crm2-em-msgs" style="margin-bottom:12px">${(activeThread.messages || []).map(emailMessageCardHTML).join('')}</div>`
+        <div class="crm2-em-msgs" style="margin-bottom:12px">${(activeThread.messages || []).map((m) => emailMessageCardHTML(m, state.detail || { id: cid, primaryEmail: activeThread.customerEmail, primaryPhone: activeThread.customerPhone, waAvatarChat: activeThread.waAvatarChat || '' })).join('')}</div>`
       : '';
 
     host.innerHTML = `<div class="crm2-card crm2-em-card">
@@ -6930,7 +6951,7 @@
 
     return `<aside class="crm2-em-ctx" data-crm2-em-ctx aria-label="客户上下文">
       <div class="crm2-em-ctx-head">
-        ${emailAvatarHtml(name, email, { size: 42 })}
+        ${emailAvatarHtml(name, email, { size: 42, customer: summary || { id: cid, primaryEmail: email, primaryPhone: thread?.customerPhone, waAvatarChat: thread?.waAvatarChat || '' }, allowPhoneLookup: true })}
         <div class="crm2-em-ctx-name">
           <div style="display:flex;align-items:center;gap:6px">
             ${rankBadgeHtml(tier, 'xs')}
@@ -7207,8 +7228,9 @@
       : threads.length
         ? threads.map((t) => {
             const dispName = t.customerName || t.customerEmail || '未知发件人';
+            const avRef = { id: t.customerId, primaryEmail: t.customerEmail, primaryPhone: t.customerPhone, waAvatarChat: t.waAvatarChat || '' };
             return `<div role="button" tabindex="0" class="crm2-em-row${t.id === state.emailSelectedThreadId && !state.emailNewComposerOpen ? ' active' : ''}${t.unreadCount > 0 ? ' is-unread' : ''}" data-em-open-thread="${esc(t.id)}">
-              ${emailAvatarHtml(dispName, t.customerEmail, { unreadDot: t.unreadCount > 0, size: 36 })}
+              ${emailAvatarHtml(dispName, t.customerEmail, { unreadDot: t.unreadCount > 0, size: 36, customer: avRef, allowPhoneLookup: true })}
               <div class="crm2-em-row-body">
                 <div class="crm2-em-row-top">
                   <span class="crm2-em-row-name">${esc(dispName)}</span>
@@ -7307,7 +7329,7 @@
                 </div>
               </div>
               <div class="crm2-em-scroll" data-em-scroll-tid="${esc(curThread.id)}">
-                <div class="crm2-em-msgs">${(detail.messages || []).map(emailMessageCardHTML).join('')}</div>
+                <div class="crm2-em-msgs">${(detail.messages || []).map((m) => emailMessageCardHTML(m, detail.customerSummary || { id: curThread.customerId, primaryEmail: curThread.customerEmail, primaryPhone: curThread.customerPhone, waAvatarChat: curThread.waAvatarChat || '' })).join('')}</div>
               </div>
               <div class="crm2-em-reply-dock">
                 ${emailComposerHTML({

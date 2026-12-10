@@ -53,6 +53,7 @@ function createCrmEmailService({ db, dataDir = '', helpers = {}, defaultFetchImp
       customerName: piiGuard.maskDisplayName(th.customerName, { fallbackPhone: th.customerPhone, fallbackEmail: th.customerEmail }),
       customerEmail: piiGuard.maskEmail(th.customerEmail),
       customerPhone: th.customerPhone ? piiGuard.maskPhone(th.customerPhone) : null,
+      waAvatarChat: th.waAvatarChat ? piiGuard.tokenizeChatId(db, th.waAvatarChat) : '',
       subject: vm.bodyMasking ? piiGuard.maskBodyText(th.subject) : th.subject,
       lastSnippet: vm.bodyMasking ? piiGuard.maskBodyText(th.lastSnippet) : th.lastSnippet,
       lastFromEmail: isIn ? piiGuard.maskEmail(th.lastFromEmail) : th.lastFromEmail,
@@ -157,6 +158,10 @@ function createCrmEmailService({ db, dataDir = '', helpers = {}, defaultFetchImp
       customerName: custRow?.name || r.customer_name || r.customer_email || '',
       customerEmail: r.customer_email || custRow?.primary_email || '',
       customerPhone: custRow?.primary_phone || null,
+      waAvatarChat: (() => {
+        const d = String(custRow?.primary_phone || '').replace(/\D+/g, '');
+        return d.length >= 7 ? `${d}@c.us` : '';
+      })(),
       customerTier: custRow?.tier || 'D',
       storeId: r.store_id,
       storeDomain: r.store_domain,

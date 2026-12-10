@@ -997,6 +997,8 @@ assert(
     // (3) Email Management visual redesign & Gmail-style structured quote renderer
     crmV2Source.includes('renderStructuredEmailQuoteHtml') &&
     crmV2Source.includes('emailAvatarHtml') &&
+    crmV2Source.includes('waAvatarImgHtml') &&
+    openwaSource.includes('window.WA_GET_AVATAR_URL =') &&
     crmV2Source.includes('emailStoreTagHtml') &&
     crmV2Source.includes('crm2-em-q-block') &&
     crmV2Source.includes('crm2-em-ellipsis-pill') &&

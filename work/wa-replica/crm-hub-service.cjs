@@ -4020,6 +4020,13 @@ function createCrmHubService(db, opts = {}) {
         lastSide: w.last_side,
         canSendDirect: user.role === 'agent' ? w.site_id === user.site : false,
       })),
+      waAvatarChat: (() => {
+        const tp = (user?.role === 'agent' && user?.site ? waTouchpoints.find((w) => w.site_id === user.site && w.wa_chat_id) : null) || waTouchpoints.find((w) => w.wa_chat_id);
+        const pd = String(phones[0] || '').replace(/\D+/g, '');
+        const raw = tp?.wa_chat_id || (pd.length >= 7 ? `${pd}@c.us` : '');
+        if (!raw) return '';
+        return vm.isMasked ? piiGuard.tokenizeChatId(db, raw) : raw;
+      })(),
       fingerprints: fingerprints.map((f) => {
         const rawAttr = safeJsonParse(f.attribution_json, null);
         const normAttr = normalizeAttribution(rawAttr, f.store_domain || '');
@@ -4412,6 +4419,12 @@ function createCrmHubService(db, opts = {}) {
           legacyCustomerId: w.legacy_customer_id,
           lastMessageAt: w.last_message_at,
         })),
+        waAvatarChat: (() => {
+          const pd = String(phones[0] || '').replace(/\D+/g, '');
+          const raw = primaryWa?.wa_chat_id || (pd.length >= 7 ? `${pd}@c.us` : '');
+          if (!raw) return '';
+          return vm.isMasked ? piiGuard.tokenizeChatId(db, raw) : raw;
+        })(),
         waLids: waLids.map((lid) => (vm.isMasked ? piiGuard.tokenizeChatId(db, lid) : lid)),
         coAgents,
         coAgentCount: coAgents.length,
@@ -5850,6 +5863,7 @@ function createCrmHubService(db, opts = {}) {
         primaryEmail: c360.primaryEmail || null,
         phones: c360.phones || [],
         emails: c360.emails || [],
+        waAvatarChat: c360.waAvatarChat || '',
         language: c360.language || '',
         stores: (c360.stores || []).map((s) => ({ storeId: s.storeId, storeDomain: s.storeDomain, mediaBuyerLabel: s.mediaBuyerLabel })),
         paidCount: Number(c360.orderSummary?.paidCount) || 0,

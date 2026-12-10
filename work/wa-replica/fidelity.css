@@ -5842,10 +5842,16 @@ dialog.crm2-picker-dialog::backdrop { background:rgba(15,23,42,.46); backdrop-fi
 .crm2-em-row.active .crm2-em-row-av {
   box-shadow: 0 0 0 2px #93c5fd;
 }
+.crm2-em-row-av .openwa-avatar,
+.crm2-avatar .openwa-avatar {
+  border-radius: 50%;
+  background: transparent;
+}
 .crm2-em-row-unread-dot {
   position: absolute;
   top: -3px;
   right: -3px;
+  z-index: 3;
   width: 9px;
   height: 9px;
   border-radius: 50%;

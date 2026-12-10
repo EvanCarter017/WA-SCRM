@@ -418,6 +418,37 @@
     const cachedOnly = account(c.account)?.state !== 'online' ? '&amp;cached=1' : '';
     return grpGlyph + `<img class="openwa-avatar" src="/api/wa/avatar?account=${encodeURIComponent(c.account)}&amp;chat=${chatParam}${cachedOnly}" alt="" loading="lazy">`;
   }
+  window.WA_GET_AVATAR_URL = (crmCust, { allowPhoneLookup = false } = {}) => {
+    if (!crmCust || typeof crmCust !== 'object') return '';
+    const local = typeof window.WA_FIND_LOCAL_CUSTOMER === 'function' ? window.WA_FIND_LOCAL_CUSTOMER(crmCust) : null;
+    if (local && local.account) {
+      const a = account(local.account);
+      if (a?.linked) {
+        const digits = fidPhoneDigits(local.phone || '');
+        const chat = local.waChat || (digits.length >= 7 ? digits + '@c.us' : '');
+        if (chat) {
+          const cachedOnly = a.state !== 'online' ? '&cached=1' : '';
+          return `/api/wa/avatar?account=${encodeURIComponent(local.account)}&chat=${encodeURIComponent(chat)}${cachedOnly}`;
+        }
+      }
+    }
+    if (!allowPhoneLookup) return '';
+    const tokenOrJid = String(crmCust.waAvatarChat || '').trim();
+    let targetChat = '';
+    if (tokenOrJid) {
+      targetChat = tokenOrJid;
+    } else {
+      const rawPhone = crmCust.primaryPhone || crmCust.customerPhone || (Array.isArray(crmCust.phones) && crmCust.phones[0]) || '';
+      const digits = fidPhoneDigits(rawPhone);
+      if (digits.length >= 7) targetChat = digits + '@c.us';
+    }
+    if (!targetChat) return '';
+    const a = (data.accounts || []).find(x => x && x.linked && x.state === 'online')
+      || (data.accounts || []).find(x => x && x.linked);
+    if (!a) return '';
+    const cachedOnly = a.state !== 'online' ? '&cached=1' : '';
+    return `/api/wa/avatar?account=${encodeURIComponent(a.id)}&chat=${encodeURIComponent(targetChat)}${cachedOnly}`;
+  };
   function openwaSelfAvatar(c, classes = 'small') {
     const owner = c?.account ? c : customer(c?.customerId);
     const a = account(owner?.account || c?.accountId);
