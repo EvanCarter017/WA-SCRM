@@ -257,6 +257,18 @@ function countUniqueViewedProducts(viewedList) {
   return seen.size;
 }
 
+function clusterMeetsBTier(fps) {
+  if (!Array.isArray(fps) || fps.length === 0) return false;
+  for (const fp of fps) {
+    if (!fp) continue;
+    const cart = Array.isArray(fp.cartItems) ? fp.cartItems : safeJsonParse(fp.cart_items_json, []);
+    if (Array.isArray(cart) && cart.length > 0) return true;
+    const tags = Array.isArray(fp.tags) ? fp.tags : safeJsonParse(fp.tags_json, []);
+    if (Array.isArray(tags) && tags.some((t) => /^(?:lead_|coupon_)/i.test(String(t || '').trim()))) return true;
+  }
+  return false;
+}
+
 function clusterMeetsCTier(fps) {
   if (!Array.isArray(fps) || fps.length === 0) return false;
   let totalDwell = 0;
@@ -523,6 +535,138 @@ function createCrmHubService(db, opts = {}) {
       throw Object.assign(new Error('无效的客户等级'), { status: 400 });
     }
     return s;
+  }
+
+  function collectClusterIdentities(memberIds, members = []) {
+    const phones = [];
+    const seenPhones = new Set();
+    const addPhone = (p) => {
+      const s = String(p || '').trim();
+      if (!s || seenPhones.has(s)) return;
+      seenPhones.add(s);
+      phones.push(s);
+    };
+    const emails = [];
+    const seenEmails = new Set();
+    const addEmail = (em) => {
+      const s = String(em || '').trim().toLowerCase();
+      if (!s || seenEmails.has(s)) return;
+      seenEmails.add(s);
+      emails.push(s);
+    };
+    const waLids = [];
+    const seenLids = new Set();
+    for (const m of members || []) {
+      addPhone(m?.primary_phone);
+      addEmail(m?.primary_email);
+    }
+    if (Array.isArray(memberIds) && memberIds.length > 0) {
+      const ph = memberIds.map(() => '?').join(', ');
+      const idRows = db.prepare(`
+        SELECT kind, normalized_value
+        FROM crm_customer_identities
+        WHERE customer_id IN (${ph}) AND kind IN ('phone', 'email', 'wa_lid')
+        ORDER BY created_at ASC
+      `).all(...memberIds);
+      for (const r of idRows) {
+        if (r.kind === 'phone') addPhone(r.normalized_value);
+        else if (r.kind === 'email') addEmail(r.normalized_value);
+        else if (r.kind === 'wa_lid') {
+          const lid = String(r.normalized_value || '').trim();
+          if (lid && !seenLids.has(lid)) {
+            seenLids.add(lid);
+            waLids.push(lid);
+          }
+        }
+      }
+    }
+    return { phones, emails, waLids };
+  }
+
+  function syncClusterTierAndStatus(customerId, nowIso = new Date().toISOString(), { allowDowngrade = false } = {}) {
+    const { rootId, memberIds } = resolveCluster(customerId);
+    if (!rootId || memberIds.length === 0) return null;
+    const ph = memberIds.map(() => '?').join(', ');
+    const members = db.prepare(`SELECT id, tier, customer_status FROM crm_customers WHERE id IN (${ph})`).all(...memberIds);
+    const root = members.find((m) => m.id === rootId) || members[0];
+    if (!root) return null;
+
+    const orders = db.prepare(`
+      SELECT record_kind, order_status, order_relation_type, amount, converted_order_id
+      FROM scrm_orders_mirror
+      WHERE customer_id IN (${ph})
+    `).all(...memberIds);
+    const fps = db.prepare(`
+      SELECT cart_items_json, viewed_products_json, dwell_seconds, tags_json
+      FROM crm_customer_fingerprints
+      WHERE customer_id IN (${ph})
+    `).all(...memberIds);
+
+    let derivedTier = 'D';
+    let derivedStatus = '';
+    if (orders.some(isRealPaidOrderRow)) {
+      derivedTier = 'S';
+      derivedStatus = 'converted';
+    } else if (orders.some((o) => o.record_kind === 'abandoned' && !o.converted_order_id)) {
+      derivedTier = 'A';
+      derivedStatus = 'abandoned';
+    } else if (clusterMeetsBTier(fps)) {
+      derivedTier = 'B';
+      derivedStatus = 'organic';
+    } else if (clusterMeetsCTier(fps)) {
+      derivedTier = 'C';
+      derivedStatus = 'organic';
+    }
+
+    let finalTier = derivedTier;
+    let finalStatus = derivedStatus;
+    if (!allowDowngrade) {
+      const curT = getClusterTier(root, members);
+      const curSt = getClusterStatus(root, members);
+      finalTier = TIER_RANK[curT] >= TIER_RANK[derivedTier] ? curT : derivedTier;
+      finalStatus = STATUS_RANK[curSt] >= STATUS_RANK[derivedStatus] ? curSt : derivedStatus;
+    } else {
+      const hasManual = db.prepare(`
+        SELECT 1 FROM crm_tier_events
+        WHERE customer_id IN (${ph}) AND source IN ('manual', 'suggestion_approved')
+        LIMIT 1
+      `).get(...memberIds);
+      if (hasManual) {
+        const curT = getClusterTier(root, members);
+        finalTier = TIER_RANK[curT] >= TIER_RANK[derivedTier] ? curT : derivedTier;
+      }
+    }
+
+    const needsUpdate = members.some(
+      (m) => String(m.tier || '').trim().toUpperCase() !== finalTier || String(m.customer_status || '').trim().toLowerCase() !== finalStatus
+    );
+    if (needsUpdate) {
+      db.prepare(`
+        UPDATE crm_customers
+        SET tier = ?, customer_status = ?, updated_at = ?
+        WHERE id IN (${ph})
+      `).run(finalTier, finalStatus, nowIso, ...memberIds);
+    }
+    return { rootId, memberIds, tier: finalTier, customerStatus: finalStatus, updated: needsUpdate };
+  }
+
+  function reconcileAllClusterTiers(nowIso = new Date().toISOString()) {
+    const roots = db.prepare(`
+      SELECT id FROM crm_customers
+      WHERE id NOT IN (SELECT linked_customer_id FROM crm_identity_links WHERE unlinked_at IS NULL)
+    `).all();
+    let updatedClusters = 0;
+    const details = [];
+    withTransaction(db, () => {
+      for (const r of roots) {
+        const res = syncClusterTierAndStatus(r.id, nowIso, { allowDowngrade: false });
+        if (res?.updated) {
+          updatedClusters += 1;
+          details.push({ rootId: res.rootId, tier: res.tier, customerStatus: res.customerStatus, memberCount: res.memberIds.length });
+        }
+      }
+    });
+    return { ok: true, scannedClusters: roots.length, updatedClusters, details };
   }
 
   function getClusterTier(root, members) {
@@ -1484,6 +1628,7 @@ function createCrmHubService(db, opts = {}) {
             id, primary_customer_id, linked_customer_id, linked_by_user_id, linked_by_name, link_reason, created_at
           ) VALUES (?, ?, ?, 'system', '双键自动合流', 'auto_dual_key_stitch', ?)
         `).run(linkId, primaryRoot, secondaryRoot, nowIso);
+        syncClusterTierAndStatus(primaryRoot, nowIso, { allowDowngrade: false });
         addTimeline({
           customerId: primaryRoot,
           storeId: store.storeId,
@@ -1658,8 +1803,11 @@ function createCrmHubService(db, opts = {}) {
     if (activeAbandoned.length > 0) {
       return { tier: 'A', customerStatus: 'abandoned', explicitStatus: 'abandoned' };
     }
+    if (clusterMeetsBTier(scopedFingerprints)) {
+      return { tier: 'B', customerStatus: 'organic', explicitStatus: 'organic' };
+    }
     if (clusterMeetsCTier(scopedFingerprints)) {
-      return { tier: 'C', customerStatus: '', explicitStatus: '' };
+      return { tier: 'C', customerStatus: 'organic', explicitStatus: 'organic' };
     }
     return { tier: 'D', customerStatus: '', explicitStatus: '' };
   }
@@ -1722,59 +1870,106 @@ function createCrmHubService(db, opts = {}) {
    */
   function searchIdentitiesForLink(rawQuery, user = null) {
     const q = String(rawQuery || '').trim();
-    if (!q) return [];
     const vm = user ? getViewerMode(user) : { isMasked: false, isCrossIsolated: false, bodyMasking: false };
-    const searchCls = vm.isMasked ? piiGuard.classifyAgentSearchQuery(q) : { blocked: false, tail4: '' };
-    if (searchCls.blocked) return [];
-
-    const ordKey = normalizeOrderNumberKey(q);
-    const normPhone = vm.isMasked ? null : normalizePhone(q);
-    const normEmail = vm.isMasked ? null : normalizeEmail(q);
-    const like = `%${q}%`;
-
+    const boundSet = vm.isCrossIsolated ? getAgentBoundStoreSet(user) : null;
     const matchedIds = new Set();
-    if (ordKey) {
-      for (const r of db.prepare(`SELECT DISTINCT customer_id FROM scrm_orders_mirror WHERE order_number_key = ? OR order_number LIKE ? LIMIT 20`).all(ordKey, like)) {
-        matchedIds.add(resolveCluster(r.customer_id).rootId);
+
+    if (!q) {
+      // Empty query -> suggest recent 7-day same-store orders & active abandoned checkouts for 1-click WA chat linking!
+      const sinceIso = new Date(Date.now() - 7 * 24 * 60 * 60 * 1000).toISOString();
+      const recentRows = db.prepare(`
+        SELECT customer_id, store_id, record_kind, order_status, amount, COALESCE(paid_at, placed_at, synced_at) AS ts
+        FROM scrm_orders_mirror
+        WHERE COALESCE(paid_at, placed_at, synced_at) >= ?
+          AND (
+            (record_kind = 'order' AND order_status IN ('paid', 'partially_refunded') AND CAST(amount AS REAL) > 0)
+            OR (record_kind = 'abandoned' AND (converted_order_id IS NULL OR converted_order_id = ''))
+          )
+        ORDER BY CASE WHEN record_kind = 'order' THEN 0 ELSE 1 END, ts DESC
+        LIMIT 80
+      `).all(sinceIso);
+      for (const r of recentRows) {
+        if (boundSet && !boundSet.has(r.store_id)) continue;
+        const rid = resolveCluster(r.customer_id).rootId;
+        if (rid) matchedIds.add(rid);
+        if (matchedIds.size >= 15) break;
       }
-    }
-    if (normPhone) {
-      for (const r of db.prepare(`SELECT customer_id FROM crm_customer_identities WHERE kind = 'phone' AND normalized_value = ?`).all(normPhone)) {
-        matchedIds.add(resolveCluster(r.customer_id).rootId);
-      }
-    }
-    if (normEmail) {
-      for (const r of db.prepare(`SELECT customer_id FROM crm_customer_identities WHERE kind = 'email' AND normalized_value = ?`).all(normEmail)) {
-        matchedIds.add(resolveCluster(r.customer_id).rootId);
-      }
-    }
-    if (vm.isMasked) {
-      // Option 2A: match non-phone real names, aliases, IDs, or exact last-4 phone digits (never full phone/email probing)
-      for (const r of db.prepare(`SELECT id, name FROM crm_customers WHERE id LIKE ? OR name LIKE ? LIMIT 30`).all(like, like)) {
-        if (!piiGuard.looksLikePhone(r.name) && !piiGuard.looksLikeEmail(r.name)) {
-          matchedIds.add(resolveCluster(r.id).rootId);
-        } else if (String(r.id || '').toLowerCase().includes(q.toLowerCase())) {
-          matchedIds.add(resolveCluster(r.id).rootId);
-        }
-      }
-      if (user?.role === 'agent') {
-        const myKey = agentKeyOf(user);
-        for (const r of db.prepare(`SELECT customer_id FROM crm_customer_agent_profiles WHERE agent_site = ? AND alias_name LIKE ? LIMIT 20`).all(myKey, like)) {
+    } else {
+      const searchCls = vm.isMasked ? piiGuard.classifyAgentSearchQuery(q) : { blocked: false, tail4: '' };
+      if (searchCls.blocked) return [];
+
+      const ordKey = normalizeOrderNumberKey(q);
+      const normPhone = vm.isMasked ? null : normalizePhone(q);
+      const normEmail = vm.isMasked ? null : normalizeEmail(q);
+      const like = `%${q}%`;
+
+      if (ordKey) {
+        for (const r of db.prepare(`SELECT DISTINCT customer_id FROM scrm_orders_mirror WHERE order_number_key = ? OR order_number LIKE ? LIMIT 20`).all(ordKey, like)) {
           matchedIds.add(resolveCluster(r.customer_id).rootId);
         }
       }
-      if (searchCls.tail4) {
-        for (const r of db.prepare(`SELECT id FROM crm_customers WHERE primary_phone LIKE ? LIMIT 20`).all(`%${searchCls.tail4}`)) {
-          matchedIds.add(resolveCluster(r.id).rootId);
+      // Amount search (e.g. "318" or "$318" or "318.00") against recent 30-day orders/abandoned checkouts
+      const amtMatch = /^\$?\s*(\d{2,5}(?:\.\d{1,2})?)$/.exec(q);
+      if (amtMatch) {
+        const amtNum = Number(amtMatch[1]);
+        if (Number.isFinite(amtNum) && amtNum >= 10) {
+          const since30d = new Date(Date.now() - 30 * 24 * 60 * 60 * 1000).toISOString();
+          for (const r of db.prepare(`
+            SELECT DISTINCT customer_id, store_id
+            FROM scrm_orders_mirror
+            WHERE COALESCE(paid_at, placed_at, synced_at) >= ?
+              AND ABS(CAST(amount AS REAL) - ?) < 0.015
+            ORDER BY COALESCE(paid_at, placed_at, synced_at) DESC
+            LIMIT 20
+          `).all(since30d, amtNum)) {
+            if (boundSet && !boundSet.has(r.store_id)) continue;
+            matchedIds.add(resolveCluster(r.customer_id).rootId);
+          }
         }
       }
-    } else {
-      for (const r of db.prepare(`SELECT id FROM crm_customers WHERE id LIKE ? OR name LIKE ? OR primary_email LIKE ? OR primary_phone LIKE ? LIMIT 20`).all(like, like, like, like)) {
-        matchedIds.add(resolveCluster(r.id).rootId);
+      if (normPhone) {
+        for (const r of db.prepare(`SELECT customer_id FROM crm_customer_identities WHERE kind = 'phone' AND normalized_value = ?`).all(normPhone)) {
+          matchedIds.add(resolveCluster(r.customer_id).rootId);
+        }
+      }
+      if (normEmail) {
+        for (const r of db.prepare(`SELECT customer_id FROM crm_customer_identities WHERE kind = 'email' AND normalized_value = ?`).all(normEmail)) {
+          matchedIds.add(resolveCluster(r.customer_id).rootId);
+        }
+      }
+      if (vm.isMasked) {
+        // Option 2A: match non-phone real names, aliases, IDs, or exact last-4 phone digits (never full phone/email probing)
+        for (const r of db.prepare(`SELECT id, name FROM crm_customers WHERE id LIKE ? OR name LIKE ? LIMIT 30`).all(like, like)) {
+          if (!piiGuard.looksLikePhone(r.name) && !piiGuard.looksLikeEmail(r.name)) {
+            matchedIds.add(resolveCluster(r.id).rootId);
+          } else if (String(r.id || '').toLowerCase().includes(q.toLowerCase())) {
+            matchedIds.add(resolveCluster(r.id).rootId);
+          }
+        }
+        if (user?.role === 'agent') {
+          const myKey = agentKeyOf(user);
+          for (const r of db.prepare(`SELECT customer_id FROM crm_customer_agent_profiles WHERE agent_site = ? AND alias_name LIKE ? LIMIT 20`).all(myKey, like)) {
+            matchedIds.add(resolveCluster(r.customer_id).rootId);
+          }
+        }
+        if (searchCls.tail4) {
+          for (const r of db.prepare(`SELECT id FROM crm_customers WHERE primary_phone LIKE ? LIMIT 20`).all(`%${searchCls.tail4}`)) {
+            matchedIds.add(resolveCluster(r.id).rootId);
+          }
+          for (const r of db.prepare(`SELECT customer_id FROM crm_customer_identities WHERE kind = 'phone' AND normalized_value LIKE ? LIMIT 20`).all(`%${searchCls.tail4}`)) {
+            matchedIds.add(resolveCluster(r.customer_id).rootId);
+          }
+        }
+      } else {
+        for (const r of db.prepare(`SELECT id FROM crm_customers WHERE id LIKE ? OR name LIKE ? OR primary_email LIKE ? OR primary_phone LIKE ? LIMIT 20`).all(like, like, like, like)) {
+          matchedIds.add(resolveCluster(r.id).rootId);
+        }
+        for (const r of db.prepare(`SELECT customer_id FROM crm_customer_identities WHERE kind IN ('phone', 'email') AND normalized_value LIKE ? LIMIT 20`).all(like)) {
+          matchedIds.add(resolveCluster(r.customer_id).rootId);
+        }
       }
     }
 
-    const boundSet = vm.isCrossIsolated ? getAgentBoundStoreSet(user) : null;
     const out = [];
     for (const rootId of matchedIds) {
       if (!rootId) continue;
@@ -1784,15 +1979,16 @@ function createCrmHubService(db, opts = {}) {
       const members = db.prepare(`SELECT * FROM crm_customers WHERE id IN (${ph})`).all(...memberIds);
       const root = members.find((m) => m.id === rootId) || members[0];
       const allRecentOrders = db.prepare(`
-        SELECT oms_order_id, record_kind, order_relation_type, order_number, store_id, store_domain, order_status, fulfillment_status, amount, currency, placed_at, shipping_address_json
+        SELECT oms_order_id, record_kind, order_relation_type, order_number, store_id, store_domain, order_status, fulfillment_status, amount, currency, placed_at, converted_order_id, shipping_address_json
         FROM scrm_orders_mirror
         WHERE customer_id IN (${ph})
         ORDER BY COALESCE(placed_at, synced_at) DESC
         LIMIT 8
       `).all(...memberIds);
+      const allFps = db.prepare(`SELECT store_id, cart_items_json, viewed_products_json, dwell_seconds, tags_json FROM crm_customer_fingerprints WHERE customer_id IN (${ph})`).all(...memberIds);
       const recentOrders = boundSet ? allRecentOrders.filter((o) => boundSet.has(o.store_id)) : allRecentOrders;
-      const phones = Array.from(new Set(members.map((m) => m.primary_phone).filter(Boolean)));
-      const emails = Array.from(new Set(members.map((m) => m.primary_email).filter(Boolean)));
+      const scopedFps = boundSet ? allFps.filter((f) => boundSet.has(f.store_id)) : allFps;
+      const { phones, emails } = collectClusterIdentities(memberIds, members);
       const shipName = extractBestShippingName(recentOrders);
       const myProf = user?.role === 'agent'
         ? db.prepare(`SELECT alias_name FROM crm_customer_agent_profiles WHERE customer_id = ? AND agent_site = ?`).get(rootId, agentKeyOf(user))
@@ -1802,10 +1998,20 @@ function createCrmHubService(db, opts = {}) {
         : (myProf?.alias_name || root.name);
       const outPhones = vm.isMasked ? phones.map(piiGuard.maskPhone) : phones;
       const outEmails = vm.isMasked ? emails.map(piiGuard.maskEmail) : emails;
+      const scopedState = computeScopedTierAndStatus({
+        root,
+        members,
+        allOrders: allRecentOrders,
+        scopedOrders: recentOrders,
+        allFingerprints: allFps,
+        scopedFingerprints: scopedFps,
+        isCrossIsolated: vm.isCrossIsolated,
+      });
       out.push({
         customerId: rootId,
         name: dispName,
-        tier: getClusterTier(root, members),
+        tier: scopedState.tier,
+        customerStatus: scopedState.customerStatus,
         isUnboundPayment: Boolean(phones.length === 0 && emails.length === 0 && recentOrders.some(isRealPaidOrderRow)),
         primaryPhone: outPhones[0] || null,
         primaryEmail: outEmails[0] || null,
@@ -1813,6 +2019,7 @@ function createCrmHubService(db, opts = {}) {
         emails: outEmails,
         recentOrders: recentOrders.slice(0, 5).map((o) => ({
           omsOrderId: o.oms_order_id,
+          recordKind: o.record_kind,
           orderNumber: o.order_number,
           storeId: o.store_id,
           storeDomain: o.store_domain,
@@ -1897,8 +2104,8 @@ function createCrmHubService(db, opts = {}) {
     const lPh = linkedCluster.memberIds.map(() => '?').join(', ');
     const primaryRows = db.prepare(`SELECT id, name, primary_phone, primary_email FROM crm_customers WHERE id IN (${pPh})`).all(...primaryCluster.memberIds);
     const linkedRows = db.prepare(`SELECT id, name, primary_phone, primary_email FROM crm_customers WHERE id IN (${lPh})`).all(...linkedCluster.memberIds);
-    const primaryPhones = Array.from(new Set(primaryRows.map((r) => r.primary_phone).filter(Boolean)));
-    const linkedPhones = Array.from(new Set(linkedRows.map((r) => r.primary_phone).filter(Boolean)));
+    const primaryPhones = collectClusterIdentities(primaryCluster.memberIds, primaryRows).phones;
+    const linkedPhones = collectClusterIdentities(linkedCluster.memberIds, linkedRows).phones;
     const conflictingPhone = linkedPhones.find((p) => primaryPhones.length > 0 && !primaryPhones.includes(p));
     if (conflictingPhone && !force) {
       const actorVm = actor ? getViewerMode(actor) : { isMasked: false };
@@ -1922,10 +2129,24 @@ function createCrmHubService(db, opts = {}) {
       primaryEmails.length === 0 &&
       isAnonymousPlaceholderName(primaryRootRow.name, primaryRootRow.id)
     );
+    const primaryOrderCount = Number(
+      db.prepare(`SELECT COUNT(*) AS n FROM scrm_orders_mirror WHERE customer_id IN (${pPh})`).get(...primaryCluster.memberIds)?.n || 0
+    );
+    const linkedOrderCount = Number(
+      db.prepare(`SELECT COUNT(*) AS n FROM scrm_orders_mirror WHERE customer_id IN (${lPh})`).get(...linkedCluster.memberIds)?.n || 0
+    );
+    const primaryNameStr = String(primaryRootRow?.name || '').trim();
+    const primaryIsGenericWaShell = Boolean(
+      primaryOrderCount === 0 &&
+      (!primaryNameStr || primaryNameStr === 'WhatsApp 客户' || primaryNameStr === 'Unknown user' || piiGuard.looksLikePhone(primaryNameStr))
+    );
     const linkedHasRealIdentity = linkedPhones.length > 0 || linkedEmails.length > 0;
     let effectivePrimary = primaryCluster;
     let effectiveLinked = linkedCluster;
-    if (primaryIsAnonPlaceholder && linkedHasRealIdentity && (!actor || canUserAccessCustomer(actor, linkedCluster.rootId))) {
+    if (
+      ((primaryIsAnonPlaceholder && linkedHasRealIdentity) || (primaryIsGenericWaShell && linkedOrderCount > 0)) &&
+      (!actor || canUserAccessCustomer(actor, linkedCluster.rootId))
+    ) {
       effectivePrimary = linkedCluster;
       effectiveLinked = primaryCluster;
     }
@@ -2005,6 +2226,8 @@ function createCrmHubService(db, opts = {}) {
         }
       }
 
+      syncClusterTierAndStatus(effectivePrimary.rootId, nowIso, { allowDowngrade: false });
+
       addTimeline({
         customerId: effectivePrimary.rootId,
         category: 'merge',
@@ -2050,6 +2273,8 @@ function createCrmHubService(db, opts = {}) {
       };
       clearCrossConverted(sideA, sideB);
       clearCrossConverted(sideB, sideA);
+      syncClusterTierAndStatus(link.primary_customer_id, nowIso, { allowDowngrade: true });
+      syncClusterTierAndStatus(link.linked_customer_id, nowIso, { allowDowngrade: true });
 
       addTimeline({
         customerId: link.primary_customer_id,
@@ -3533,8 +3758,7 @@ function createCrmHubService(db, opts = {}) {
         })
       : allTimeline;
 
-    const phones = Array.from(new Set(members.map((m) => m.primary_phone).filter(Boolean)));
-    const emails = Array.from(new Set(members.map((m) => m.primary_email).filter(Boolean)));
+    const { phones, emails } = collectClusterIdentities(memberIds, members);
     const systemTags = Array.from(new Set(members.flatMap((m) => safeJsonParse(m.tags_json, []))));
     const allAgentProfiles = loadAgentProfiles(memberIds);
     const myProfile = myAgentKey
@@ -3872,10 +4096,9 @@ function createCrmHubService(db, opts = {}) {
         : allActiveTodos;
       const orderRows = boundSet ? allOrderRows.filter((o) => isOrderVisibleInAgentScope(o, boundSet, user)) : allOrderRows;
 
-      const phones = Array.from(new Set(members.map((m) => m.primary_phone).filter(Boolean)));
+      const { phones, emails, waLids } = collectClusterIdentities(memberIds, members);
       const paidOrdersPre = orderRows.filter(isRealPaidOrderRow);
       if (allOrderRows.filter(isRealPaidOrderRow).length === 0 && phones.some((p) => isExcludedPhone(p, excludedSet))) continue;
-      const emails = Array.from(new Set(members.map((m) => m.primary_email).filter(Boolean)));
       const allAgentProfiles = loadAgentProfiles(memberIds);
       const myProf = viewerAgentKey ? allAgentProfiles.find((p) => p.agentSite === viewerAgentKey) : null;
       const agentProfiles = vm.isCrossIsolated ? (myProf ? [myProf] : []) : allAgentProfiles;
@@ -4119,6 +4342,7 @@ function createCrmHubService(db, opts = {}) {
           legacyCustomerId: w.legacy_customer_id,
           lastMessageAt: w.last_message_at,
         })),
+        waLids: waLids.map((lid) => (vm.isMasked ? piiGuard.tokenizeChatId(db, lid) : lid)),
         coAgents,
         coAgentCount: coAgents.length,
         legacySite: primaryWa?.site_id || (vm.isCrossIsolated ? null : root.legacy_site) || null,
@@ -4225,8 +4449,7 @@ function createCrmHubService(db, opts = {}) {
     const root = members.find((m) => m.id === rootId) || members[0];
     if (!root) throw Object.assign(new Error('Customer not found'), { status: 404 });
 
-    const phones = Array.from(new Set(members.map((m) => m.primary_phone).filter(Boolean)));
-    const emails = Array.from(new Set(members.map((m) => m.primary_email).filter(Boolean)));
+    const { phones, emails } = collectClusterIdentities(memberIds, members);
     const mySite = String(user.site || '').trim();
     const myWaTp = mySite
       ? db.prepare(`SELECT wa_chat_id, legacy_customer_id FROM crm_wa_touchpoints WHERE customer_id IN (${ph}) AND lower(site_id) = lower(?) AND wa_chat_id IS NOT NULL ORDER BY last_message_at DESC LIMIT 1`).get(...memberIds, mySite)
@@ -5655,6 +5878,7 @@ function createCrmHubService(db, opts = {}) {
     runMergeLaomaoToGuanghui,
     runTeamAssetMigration,
     runAbandonedRecoveryBackfill,
+    reconcileAllClusterTiers,
     resolveCluster,
     getUserBoundStoreIds,
     setUserBoundStoreIds,

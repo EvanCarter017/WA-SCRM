@@ -869,6 +869,10 @@
           if (w.siteId) byLegacy.set(`${w.siteId}:${w.legacyCustomerId}`, entry);
         }
       }
+      for (const lid of c.waLids || []) {
+        const cleanLid = String(lid || '').trim();
+        if (cleanLid) byWaChat.set(cleanLid, entry);
+      }
     }
     gradeIdx = { byId, byWaChat, byDigits, byEmail, byLegacy };
     const sig = sigParts.join('|');
@@ -1292,21 +1296,6 @@
         </header>
         <section class="crm2-drawer-body" id="crm2-detail"></section>
       </aside>
-      <div class="crm2-modal-backdrop" id="crm2-link-modal" hidden>
-        <div class="crm2-modal">
-          <div class="crm2-modal-head">
-            <strong>关联已有订单 / 邮箱客户（无损合并）</strong>
-            <button type="button" class="crm2-btn" id="crm2-link-close">取消</button>
-          </div>
-          <div class="crm2-modal-body">
-            <div class="crm2-search-row">
-              <input id="crm2-link-q" class="crm2-input" placeholder="输入订单号（如 #DH-10982）或买家邮箱 / 手机号">
-              <button type="button" class="crm2-btn crm2-btn-primary" id="crm2-link-search-btn">搜索</button>
-            </div>
-            <div id="crm2-link-results" class="crm2-link-results"></div>
-          </div>
-        </div>
-      </div>
     `;
     document.body.appendChild(el);
 
@@ -1316,14 +1305,43 @@
     el.querySelector('#crm2-btn-close').addEventListener('click', closeProfile);
     el.querySelector('[data-crm2-nav-prev]').addEventListener('click', () => stepDrawerCustomer(-1));
     el.querySelector('[data-crm2-nav-next]').addEventListener('click', () => stepDrawerCustomer(1));
-    el.querySelector('#crm2-link-close').addEventListener('click', () => {
-      el.querySelector('#crm2-link-modal').hidden = true;
-    });
-    el.querySelector('#crm2-link-search-btn').addEventListener('click', () => runLinkSearch());
-    el.querySelector('#crm2-link-q').addEventListener('keydown', (e) => {
-      if (e.key === 'Enter') runLinkSearch();
-    });
     return el;
+  }
+
+  function ensureLinkModal() {
+    let m = document.getElementById('crm2-link-modal');
+    if (m) return m;
+    m = document.createElement('div');
+    m.className = 'crm2-modal-backdrop';
+    m.id = 'crm2-link-modal';
+    m.hidden = true;
+    m.innerHTML = `
+      <div class="crm2-modal">
+        <div class="crm2-modal-head">
+          <strong>关联已有订单 / 邮箱客户（无损合并）</strong>
+          <button type="button" class="crm2-btn" id="crm2-link-close">取消</button>
+        </div>
+        <div class="crm2-modal-body">
+          <div class="crm2-search-row">
+            <input id="crm2-link-q" class="crm2-input" placeholder="输入订单号（如 PR2026...）、金额（如 318）、姓名或手机后 4 位">
+            <button type="button" class="crm2-btn crm2-btn-primary" id="crm2-link-search-btn">搜索</button>
+          </div>
+          <div id="crm2-link-results" class="crm2-link-results"></div>
+        </div>
+      </div>
+    `;
+    document.body.appendChild(m);
+    m.addEventListener('click', (e) => {
+      if (e.target === m) m.hidden = true;
+    });
+    m.querySelector('#crm2-link-close').addEventListener('click', () => {
+      m.hidden = true;
+    });
+    m.querySelector('#crm2-link-search-btn').addEventListener('click', () => runLinkSearch({ allowEmpty: true }));
+    m.querySelector('#crm2-link-q').addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') runLinkSearch({ allowEmpty: true });
+    });
+    return m;
   }
 
   async function openProfile(customerId = null, opts = {}) {
@@ -2668,17 +2686,7 @@
       }
     });
     box.querySelector('#crm2-btn-link-open')?.addEventListener('click', () => {
-      const m = document.getElementById('crm2-link-modal');
-      m.hidden = false;
-      const inp = document.getElementById('crm2-link-q');
-      inp.value = '';
-      inp.placeholder = isPiiMasked()
-        ? '输入订单号（如 #DH-10982）、客户姓名或手机后 4 位'
-        : '输入订单号（如 #DH-10982）或买家邮箱 / 手机号';
-      document.getElementById('crm2-link-results').innerHTML = isPiiMasked()
-        ? '<div class="crm2-muted">请输入订单号、客户姓名或手机后 4 位搜索待关联客户</div>'
-        : '<div class="crm2-muted">请输入单号、邮箱或手机号搜索待关联客户</div>';
-      inp.focus();
+      openLinkModal(c.id);
     });
     box.querySelector('#crm2-btn-refresh-fp')?.addEventListener('click', async (e) => {
       const btn = e.currentTarget;
@@ -2943,27 +2951,92 @@
     }
   }
 
-  async function runLinkSearch() {
+  function openLinkModal(customerId, { hintQuery = '', localChat = null } = {}) {
+    const m = ensureLinkModal();
+    if (customerId) state.selectedId = customerId;
+    state._linkFromLocalChat = localChat || null;
+    if (!m) return;
+    m.hidden = false;
+    const inp = document.getElementById('crm2-link-q');
+    inp.value = String(hintQuery || '').trim();
+    inp.placeholder = isPiiMasked()
+      ? '输入订单号（如 PR2026...）、金额（如 318）、姓名或手机后 4 位'
+      : '输入订单号、金额（如 318）、客户姓名、邮箱或手机号';
+    inp.focus();
+    runLinkSearch({ allowEmpty: true });
+  }
+
+  async function openLinkModalForChat(localC, { hintQuery = '' } = {}) {
+    if (!localC || typeof localC !== 'object') return false;
+    try {
+      const waChat = String(localC.waChat || '').trim();
+      const waPhone = waChat && !waChat.endsWith('@lid') && !/^wac_[a-f0-9]{24}$/i.test(waChat) ? waChat.split('@')[0] : '';
+      const rawPhone = String(localC.phone || waPhone || '').trim();
+      const cleanPhone = rawPhone.includes('*') ? '' : (phoneDigitsOf(rawPhone).length >= 7 ? rawPhone : '');
+      const cleanEmail = String(localC.email || '').trim().toLowerCase();
+      let cid = localC._crmId || getGradeByIdentity(localC)?.id || null;
+      if (!cid) {
+        const found = await lookupByIdentity({
+          customerId: localC._crmId || '',
+          waChat,
+          phone: cleanPhone,
+          email: cleanEmail.includes('*') ? '' : cleanEmail,
+          legacyId: localC.id || '',
+        });
+        if (found?.id) cid = found.id;
+      }
+      if (!cid && (cleanPhone || cleanEmail.includes('@'))) {
+        try {
+          const rj = await api('/api/crm/customers/resolve-jump', {
+            method: 'POST',
+            body: {
+              phone: cleanPhone || undefined,
+              email: cleanEmail.includes('@') && !cleanEmail.includes('*') ? cleanEmail : undefined,
+              name: String(localC.name || '').trim() || undefined,
+              attachWaTouchpoint: true,
+            },
+          });
+          cid = rj?.customerId || rj?.customer?.id || null;
+        } catch {}
+      }
+      if (!cid) {
+        showMsg('该会话暂未入库客户档案，请先发送/接收一条消息或刷新后重试');
+        return false;
+      }
+      try { localC._crmId = cid; } catch {}
+      openLinkModal(cid, { hintQuery, localChat: localC });
+      return true;
+    } catch (err) {
+      showMsg(err?.message || '打开关联窗口失败');
+      return false;
+    }
+  }
+
+  async function runLinkSearch({ allowEmpty = false } = {}) {
     const q = document.getElementById('crm2-link-q').value.trim();
     const out = document.getElementById('crm2-link-results');
-    if (!q) return;
-    out.innerHTML = '<div class="crm2-muted">搜索中…</div>';
+    if (!q && !allowEmpty) return;
+    out.innerHTML = `<div class="crm2-muted">${q ? '搜索中…' : '正在加载近期本店订单与弃单…'}</div>`;
     try {
       const res = await api(`/api/crm/identities/search?q=${encodeURIComponent(q)}`);
       if (res.blockedPiiSearch) {
-        out.innerHTML = '<div class="crm2-pii-search-notice">隐私保护模式下不支持按完整手机号或邮箱反查，请使用订单号、客户姓名或手机后 4 位搜索。</div>';
+        out.innerHTML = '<div class="crm2-pii-search-notice">隐私保护模式下不支持按完整手机号或邮箱反查，请使用订单号、金额、客户姓名或手机后 4 位搜索。</div>';
         return;
       }
       const items = (res.items || []).filter((x) => x.customerId !== state.selectedId);
       if (!items.length) {
-        out.innerHTML = '<div class="crm2-muted">未找到匹配的候选客户</div>';
+        out.innerHTML = `<div class="crm2-muted">${q ? '未找到匹配的候选客户' : '近 7 天暂无可关联的近期订单，请在上方输入订单号、金额、姓名或手机后 4 位搜索'}</div>`;
         return;
       }
-      out.innerHTML = items.map((cand) => {
-        const ordSummary = (cand.recentOrders || []).map((o) => `${o.orderNumber} ($${o.amount})`).join('、') || '暂无订单';
+      const headerHtml = !q
+        ? '<div class="crm2-muted" style="margin-bottom:6px;font-size:12px">近 7 天本店已成交 / 弃单客户（客户换号下单时可直接一键关联）：</div>'
+        : '';
+      out.innerHTML = headerHtml + items.map((cand) => {
+        const ordSummary = (cand.recentOrders || []).map((o) => `${o.orderNumber} ($${o.amount}${o.recordKind === 'abandoned' ? ' 弃单' : ' 已付'})`).join('、') || '暂无订单';
+        const tierTxt = cand.tier ? `${cand.tier}级` : '';
         return `<div class="crm2-link-cand">
           <div>
-            <strong>${esc(cand.name)}</strong>
+            <strong>${esc(cand.name)}</strong>${tierTxt ? ` <span class="crm2-pill is-tier" style="margin-left:4px">${esc(tierTxt)}</span>` : ''}
             <div class="crm2-muted">${esc(cand.primaryPhone || '无手机')} · ${esc(cand.primaryEmail || '无邮箱')}</div>
             <div class="crm2-muted">订单：${esc(ordSummary)}</div>
           </div>
@@ -2989,7 +3062,18 @@
       }
       document.getElementById('crm2-link-modal').hidden = true;
       showMsg(res?.resolvedAbandonedCount ? '身份已合并并同步成交状态，已自动消解对应弃单提醒' : '身份已软关联合并，可随时无损解绑');
-      await refreshAll(true);
+      const localChat = state._linkFromLocalChat;
+      state._linkFromLocalChat = null;
+      if (localChat && res?.rootId) {
+        try { localChat._crmId = res.rootId; } catch {}
+      }
+      await refreshAll(state.drawerOpen);
+      if (localChat) {
+        await hydrateChatGrade(localChat);
+      }
+      if (typeof window.WA_SITE?.reloadFullData === 'function') {
+        await window.WA_SITE.reloadFullData().catch(() => {});
+      }
     } catch (err) {
       if (err.status === 409 && err.body?.requiresConfirm) {
         if (window.confirm(err.body.message || '该客户已关联其他手机号，是否仍确认合并为同一客户多号码？')) {
@@ -6947,6 +7031,56 @@
     }
   }
 
+  async function hydrateChatGrade(localC) {
+    if (!state.ready || !localC || typeof localC !== 'object') return null;
+    if (localC.isGroup || localC.chatType === 'group' || /@(g\.us|broadcast)$/i.test(String(localC.waChat || ''))) return null;
+    try {
+      const waChat = String(localC.waChat || '').trim();
+      const rawPhone = String(localC.phone || '').trim();
+      const cleanPhone = rawPhone.includes('*') ? '' : rawPhone;
+      const rawEmail = String(localC.email || '').trim();
+      const cleanEmail = rawEmail.includes('*') ? '' : rawEmail;
+      const found = await lookupByIdentity({
+        customerId: localC._crmId || '',
+        waChat,
+        phone: cleanPhone,
+        email: cleanEmail,
+        legacyId: localC.id || '',
+      });
+      if (!found || !found.id) return null;
+      const nextTier = normTier(found.tier);
+      const nextStatus = STATUS_DEFS.some(([id]) => id === found.customerStatus) ? found.customerStatus : '';
+      const entry = {
+        id: found.id,
+        tier: nextTier,
+        customerStatus: nextStatus,
+        coAgents: Array.isArray(found.coAgents) ? found.coAgents : [],
+      };
+      const changed =
+        localC._crmId !== found.id ||
+        localC.tier !== nextTier ||
+        (localC.customerStatus || '') !== nextStatus;
+      localC._crmId = found.id;
+      localC.tier = nextTier;
+      localC.customerStatus = nextStatus;
+      gradeIdx.byId.set(found.id, entry);
+      if (waChat) gradeIdx.byWaChat.set(waChat, entry);
+      const d = phoneDigitsOf(cleanPhone);
+      if (d.length >= 7) gradeIdx.byDigits.set(d, entry);
+      if (cleanEmail) gradeIdx.byEmail.set(cleanEmail.toLowerCase(), entry);
+      if (localC.id) {
+        gradeIdx.byLegacy.set(String(localC.id), entry);
+        if (state.user?.site) gradeIdx.byLegacy.set(`${state.user.site}:${localC.id}`, entry);
+      }
+      if (changed) {
+        try { window.dispatchEvent(new CustomEvent('wa-crm-grades-updated')); } catch {}
+      }
+      return entry;
+    } catch {
+      return null;
+    }
+  }
+
   async function deleteCustomerByIdentity(identity = {}) {
     const found = await lookupByIdentity(identity);
     if (!found || !found.id) return { ok: true, deleted: false };
@@ -6972,6 +7106,8 @@
     toggleBellPopover,
     getGradeByIdentity,
     lookupByIdentity,
+    hydrateChatGrade,
+    openLinkModalForChat,
     syncGradeFromChat,
     deleteCustomerByIdentity,
     fillComposer,

@@ -1489,14 +1489,34 @@
   const waInfoCrmCache = new Map();
   let waInfoHydrateSeq = 0;
 
+  function waExtractChatLinkHint(localC) {
+    const list = (localC && Array.isArray(data.messages?.[localC.id])) ? data.messages[localC.id] : [];
+    const recent = list.slice(-25).reverse();
+    for (const m of recent) {
+      const txt = String(m?.text || m?.body || '');
+      const ordM = /\b(?:US|PR|CA|UK|AU|EU|DH|VC|CHK)[-_]?\d{6,14}\b/i.exec(txt) || /#CHK-[A-Z0-9-]+/i.exec(txt);
+      if (ordM) return ordM[0];
+    }
+    return '';
+  }
+
   function waRenderInfoCrmTab(box, tab, cust, localC) {
     if (!box) return;
+    const bindLinkBtn = () => {
+      box.querySelectorAll('[data-wa-link-order]').forEach(b => b.addEventListener('click', () => {
+        window.WA_CRM_V2?.openLinkModalForChat?.(localC, { hintQuery: waExtractChatLinkHint(localC) });
+      }));
+    };
     if (!cust) {
       box.innerHTML = `<div class="wa-info-empty-crm">
         <p>暂未匹配到统一客户档案</p>
-        <small>发送消息、收到订单或从客户列表建档后将自动关联。</small>
-        <button type="button" class="fid-btn slim blue" data-action="profile" data-id="${esc(localC.id)}" style="margin-top:8px">打开客户档案</button>
+        <small>若客户用其他手机号在独立站下单，可直接关联已有订单。</small>
+        <div style="display:flex;gap:8px;justify-content:center;flex-wrap:wrap;margin-top:8px">
+          <button type="button" class="fid-btn slim blue" data-wa-link-order>关联已有订单</button>
+          <button type="button" class="fid-btn slim" data-action="profile" data-id="${esc(localC.id)}">打开客户档案</button>
+        </div>
       </div>`;
+      bindLinkBtn();
       return;
     }
     if (tab === 'crm') {
@@ -1512,7 +1532,10 @@
       box.innerHTML = `
         <div class="wa-info-crm-head">
           <div class="crm2-row-tags">${cust.tier ? (window.WA_RANK_BADGE ? window.WA_RANK_BADGE(cust.tier, 'sm') : `<span class="crm2-pill is-tier">${esc(cust.tier)} 级</span>`) : ''} ${cust.customerStatus ? `<span class="crm2-pill is-paid">${esc(cust.customerStatus === 'converted' ? '已成交' : cust.customerStatus === 'abandoned' ? '弃单' : '自然线索')}</span>` : ''}</div>
-          <button type="button" class="wa-info-text-btn" data-wa-open-full-crm="${esc(cust.id)}">完整档案 ↗</button>
+          <div style="display:flex;gap:8px;align-items:center">
+            <button type="button" class="wa-info-text-btn" data-wa-link-order>关联订单</button>
+            <button type="button" class="wa-info-text-btn" data-wa-open-full-crm="${esc(cust.id)}">完整档案 ↗</button>
+          </div>
         </div>
         ${cust.collisionBanner?.active ? `<div class="wa-info-collision">${esc(cust.collisionBanner.text.replace(/\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z/g, fDate))}</div>` : ''}
         <div class="wa-info-kv-list">
@@ -1538,7 +1561,10 @@
       box.innerHTML = `
         <div class="wa-info-crm-head">
           <strong>订单汇总</strong>
-          <button type="button" class="wa-info-text-btn" data-wa-open-full-crm="${esc(cust.id)}">全部详情 ↗</button>
+          <div style="display:flex;gap:8px;align-items:center">
+            <button type="button" class="wa-info-text-btn" data-wa-link-order>+ 关联订单</button>
+            <button type="button" class="wa-info-text-btn" data-wa-open-full-crm="${esc(cust.id)}">全部详情 ↗</button>
+          </div>
         </div>
         <div class="wa-info-kpi">
           <div><span>成交</span><strong>${os.paidCount}</strong></div>
@@ -1566,8 +1592,13 @@
             ${sh ? `<div class="wa-info-quiet">${esc(sh.carrier || '')} ${esc(sh.trackingNumber)}</div>` : ''}
             ${fillTxt ? `<button type="button" class="wa-info-fill-btn" data-wa-fill-text="${esc(fillTxt)}">${isAb ? '填入恢复链接' : '填入物流状态'}</button>` : ''}
           </div>`;
-        }).join('') : '<div class="wa-info-quiet" style="padding:12px 0;text-align:center">暂无订单记录</div>'}`;
+        }).join('') : `<div class="wa-info-empty-crm" style="padding:14px 6px">
+          <p style="margin:0 0 4px">暂无订单记录</p>
+          <small>客户换了其他手机号下单？可直接关联对应订单并同步成交等级。</small>
+          <button type="button" class="fid-btn slim blue" data-wa-link-order style="margin-top:8px">关联已有订单 / 客户</button>
+        </div>`}`;
     }
+    bindLinkBtn();
     box.querySelectorAll('[data-wa-open-full-crm]').forEach(b => b.addEventListener('click', () => window.WA_CRM_V2?.open?.(b.dataset.waOpenFullCrm)));
     box.querySelectorAll('[data-wa-fill-text]').forEach(b => b.addEventListener('click', () => window.WA_CRM_V2?.fillComposer?.(b.dataset.waFillText)));
   }
@@ -5194,6 +5225,11 @@
     if (!isGroup && !e.fromMe && !e.history) c.needsFirstReply = true;
     data.customers.unshift(c);
     data.messages[c.id] = [];
+    if (!isGroup) {
+      setTimeout(() => {
+        if (!window.WA_SITE?.halted?.()) window.WA_CRM_V2?.hydrateChatGrade?.(c);
+      }, 450);
+    }
     return c;
   }
 
@@ -5232,6 +5268,9 @@
       if (!c.phone && e.phone) {
         const pStr = String(e.phone).trim();
         c.phone = (pStr.startsWith('+') || pStr.includes('*')) ? pStr : ('+' + pStr);
+        if (!c._crmId) {
+          setTimeout(() => { if (!window.WA_SITE?.halted?.()) window.WA_CRM_V2?.hydrateChatGrade?.(c); }, 350);
+        }
       }
       const cleanRemoteName = String(e.name || '').trim();
       const remoteIsMasked = cleanRemoteName.startsWith('客户 · 尾号 ') || cleanRemoteName.includes('***');
@@ -5955,6 +5994,14 @@
   document.addEventListener('visibilitychange', () => {
     if (!document.hidden) openwaSyncPins(true).catch(() => {});
   });
+  window.addEventListener('wa-crm-grades-updated', () => {
+    waInfoCrmCache.clear();
+    if (fid.waInfoOpen && ui.customer) {
+      const cur = customer(ui.customer);
+      if (cur) waHydrateInfoPane(cur);
+    }
+  });
+
   // Refresh smoothly when another device (phone/desktop) updates the same agent sub-site.
   window.addEventListener('wa-remote-synced', () => {
     if (window.WA_SITE.halted()) return;

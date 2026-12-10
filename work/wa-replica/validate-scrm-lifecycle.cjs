@@ -903,6 +903,10 @@ assert(
   siteSources['site-api.cjs'].includes('restoreMaskedWriteSet') &&
   siteSources['site-api.cjs'].includes('createWaRawLookup') &&
   siteSources['site-api.cjs'].includes('repairSiteMaskedData') &&
+  crmServiceSource.includes('collectClusterIdentities') &&
+  crmServiceSource.includes('reconcileAllClusterTiers') &&
+  crmV2Source.includes('hydrateChatGrade') &&
+  crmV2Source.includes('openLinkModalForChat') &&
   read(path.join(__dirname, 'fidelity-boot.js')).includes('reloadFullData') &&
   openwaLinkSource.includes('resolveIncomingChat') &&
   crmApiSource.includes("pathname === '/api/crm/pii/policy'") &&

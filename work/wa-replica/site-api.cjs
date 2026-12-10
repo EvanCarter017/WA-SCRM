@@ -3442,8 +3442,19 @@ function create({ dir, siteId = 'default', now, workspaces = null }) {
         }
       }
       const saved = data.write({ baseVersion: body.baseVersion, set: safeSet, remove: body.remove, by: user.username, saveId: body.saveId });
-      if (Array.isArray(safeSet?.customers) && safeSet.customers.length > 0) {
-        syncSiteCustomers({ dir, siteId, customers: safeSet.customers, actorName: user.name || user.username });
+      if (safeSet && typeof safeSet === 'object' && !Array.isArray(safeSet)) {
+        const toSync = [];
+        if (Array.isArray(safeSet.customers) && safeSet.customers.length > 0) {
+          toSync.push(...safeSet.customers);
+        }
+        for (const [k, v] of Object.entries(safeSet)) {
+          if (k.startsWith('customers/') && v && typeof v === 'object' && !Array.isArray(v)) {
+            toSync.push(v);
+          }
+        }
+        if (toSync.length > 0) {
+          syncSiteCustomers({ dir, siteId, customers: toSync, actorName: user.name || user.username });
+        }
       }
       return { body: saved };
     },

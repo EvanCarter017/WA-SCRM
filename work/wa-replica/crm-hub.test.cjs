@@ -2554,3 +2554,193 @@ test('24. External PayPal payment-link hardening: ignore $0 anonymous stubs, pin
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('25. Secondary identity visibility, 1A B-tier parity across CRM & WA overlay, granular PUT sync, auto-orient WA shell & smart link search', async () => {
+  const dir = makeTempDir('crm-sync-grade-');
+  const app = await startTestScrmServer(dir);
+  const mangoSite = siteApi.create({ dir, siteId: 'mango' });
+  const mangoSrv = http.createServer((req, res) => mangoSite.handle(req, res, String(req.url || '/').split('?')[0]));
+  await new Promise((r) => mangoSrv.listen(0, '127.0.0.1', r));
+  const mangoUrl = `http://127.0.0.1:${mangoSrv.address().port}`;
+  try {
+    const admin = { username: 'admin', name: 'Admin', role: 'admin', site: 'master' };
+    const mango = { username: 'mango', name: '芒果', role: 'agent', site: 'mango' };
+    const gh = { username: 'guanghui', name: '光辉', role: 'agent', site: 'guanghui' };
+    const { loadCrmGradeOverlay, applyCrmGradeOverlay } = require('./crm-hub-sync-bridge.cjs');
+    const nowIso = new Date().toISOString();
+
+    // 1) Multi-phone + cross-store cluster: old WA shell + s0010 cart/lead (typo phone) + s0008 abandoned (real phone +19394306716)
+    const oldWa = app.crmHub.service.resolveOrUpsertCustomer({
+      phone: '+17873970460',
+      name: '+17873970460',
+      siteIdForWa: 'guanghui',
+      waChatId: '156440006271149@lid',
+      nowIso: '2026-11-27T10:00:00.000Z',
+    });
+    const leadS10 = app.crmHub.service.ingestStorefrontEvent({
+      eventId: 'evt_dania_s10_lead',
+      eventType: 'customer.identified',
+      envelope: {
+        storeId: 's0010',
+        storeDomain: 'dalhoben.com',
+        mediaBuyer: 'mango',
+        occurredAt: '2026-12-03T22:12:00.000Z',
+        customer: {
+          email: 'dania@example.com',
+          phone: '+19394306717',
+          name: 'Dania Villanueva',
+          tags: ['lead_slide_cart_unlock', 'coupon_vipfirst10'],
+          cartItems: [{ sku: 'TR60', title: 'Tirzepatide - 60mg*10vials', qty: 1, unitPrice: '199.00' }],
+        },
+      },
+    });
+    assert.equal(leadS10.ok, true);
+
+    app.crmHub.service.resolveOrUpsertCustomer({
+      phone: '+19394306716',
+      email: 'dania@example.com',
+      storeId: 's0008',
+      storeDomain: 'lumornea.com',
+      mediaBuyer: 'guanghui',
+      nowIso: '2026-12-07T22:47:00.000Z',
+    });
+    app.crmHub.service.resolveOrUpsertCustomer({
+      phone: '+17873970460',
+      email: 'dania@example.com',
+      storeId: 's0008',
+      storeDomain: 'lumornea.com',
+      mediaBuyer: 'guanghui',
+      nowIso: '2026-12-07T22:49:00.000Z',
+    });
+    const abS08 = app.crmHub.service.ingestOmsEvent({
+      eventId: 'evt_dania_s08_ab',
+      eventType: 'checkout.abandoned',
+      envelope: {
+        order: {
+          id: 's0008:chk_s0008_5155',
+          checkoutId: 'chk_s0008_5155',
+          recordKind: 'abandoned',
+          storeId: 's0008',
+          storeDomain: 'lumornea.com',
+          orderNumber: '#CHK-S0008-5155',
+          orderStatus: 'abandoned',
+          amount: '1202.00',
+          currency: 'USD',
+          placedAt: nowIso,
+          customerIdentity: { phone: '+19394306716', email: 'dania@example.com', name: 'Dania Villanueva' },
+        },
+      },
+    });
+    assert.equal(abS08.ok, true);
+
+    // ALL cluster members synced to tier='A', customer_status='abandoned'
+    const rootRow = app.crmHub.db.prepare(`SELECT tier, customer_status FROM crm_customers WHERE id = ?`).get(oldWa.customerId);
+    assert.equal(rootRow.tier, 'A', 'auto_dual_key_stitch + abandoned checkout must keep cluster root at tier A');
+    assert.equal(rootRow.customer_status, 'abandoned');
+
+    // Secondary phone +19394306716 returned & searchable by admin and masked agents (tail4)
+    const adminSearch = app.crmHub.service.listCustomers({ q: '9394306716' }, admin).items;
+    assert.equal(adminSearch.length, 1, 'admin MUST find customer by secondary identity phone +19394306716');
+    assert.ok(adminSearch[0].phones.includes('+19394306716'), 'listCustomers.phones must include secondary identity phone');
+    assert.equal(adminSearch[0].tier, 'A');
+    const detail360 = app.crmHub.service.getCustomer360(oldWa.customerId, admin);
+    assert.ok(detail360.phones.includes('+19394306716'), 'getCustomer360.phones must include secondary identity phone');
+
+    // 1A cross-agent isolation parity across CRM list & WA overlay (B/organic for s0010 cart/lead; A/abandoned for s0008)
+    const ghList = app.crmHub.service.listCustomers({ q: '6716' }, gh).items;
+    assert.equal(ghList.length, 1, 'masked agent can search secondary phone by tail4');
+    assert.equal(ghList[0].tier, 'A');
+    assert.equal(ghList[0].customerStatus, 'abandoned');
+
+    const mangoList = app.crmHub.service.listCustomers({ q: '6716' }, mango).items;
+    assert.equal(mangoList.length, 1);
+    assert.equal(mangoList[0].tier, 'B', '1A scoped CRM view must classify s0010 cart/lead customer as B, not D');
+    assert.equal(mangoList[0].customerStatus, 'organic');
+
+    const ov = loadCrmGradeOverlay(dir);
+    const ghLocal = [{ id: 'c_gh', phone: '+1 (939) 430-6716', waChat: '14698032439491@lid' }];
+    const mangoLocal = [{ id: 'c_mg', phone: '+1 (939) 430-6716', waChat: '14698032439491@lid' }];
+    applyCrmGradeOverlay(ghLocal, ov, 'guanghui', { isolateCrossAgent: true });
+    applyCrmGradeOverlay(mangoLocal, ov, 'mango', { isolateCrossAgent: true });
+    assert.equal(ghLocal[0].tier, 'A');
+    assert.equal(ghLocal[0].customerStatus, 'abandoned');
+    assert.equal(mangoLocal[0].tier, 'B', '1A WA grade overlay must match CRM scoped tier (B/organic)');
+    assert.equal(mangoLocal[0].customerStatus, 'organic');
+
+    // 2) Granular PUT /api/data ('customers/<id>') immediately syncs new WA chat into crm.db!
+    const mangoCookie = await app.login('mango');
+    const curSnap = await (await fetch(`${mangoUrl}/api/data`, { headers: { Cookie: mangoCookie } })).json();
+    const putGran = await fetch(`${mangoUrl}/api/data`, {
+      method: 'PUT',
+      headers: { Cookie: mangoCookie, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        baseVersion: curSnap.version,
+        set: {
+          'customers/c_gran_0702': {
+            id: 'c_gran_0702',
+            name: 'WhatsApp 客户',
+            phone: '+17873080702',
+            waChat: '273474224447564@lid',
+            account: 'a1',
+            owner: 'mango',
+            updatedAt: nowIso,
+          },
+        },
+      }),
+    });
+    assert.equal(putGran.status, 200);
+    const waShellId = app.crmHub.db.prepare(`SELECT customer_id FROM crm_customer_identities WHERE kind = 'phone' AND normalized_value = '+17873080702'`).get()?.customer_id;
+    assert.ok(waShellId, 'granular customers/<id> PUT must sync brand-new WA chat directly into crm.db');
+    const waLidBound = app.crmHub.db.prepare(`SELECT customer_id FROM crm_customer_identities WHERE kind = 'wa_lid' AND normalized_value = '273474224447564@lid'`).get();
+    assert.equal(waLidBound?.customer_id, waShellId);
+
+    // 3) Smart link search: empty query suggests recent 7-day same-store paid order + amount search ("318") matches!
+    const paidDiffPhone = app.crmHub.service.ingestOmsEvent({
+      eventId: 'evt_emmanuel_318',
+      eventType: 'hq.order.upserted',
+      envelope: {
+        order: {
+          id: 's0010:wc_emmanuel_318',
+          storeId: 's0010',
+          storeDomain: 'dalhoben.com',
+          orderNumber: 'PR20261210429',
+          orderStatus: 'paid',
+          fulfillmentStatus: 'unfulfilled',
+          amount: '318.00',
+          currency: 'USD',
+          placedAt: nowIso,
+          paidAt: nowIso,
+          customerIdentity: { phone: '+17879391030', email: 'bredaema22@gmail.com', name: 'Emmanuel Cortes' },
+        },
+      },
+    });
+    assert.equal(paidDiffPhone.ok, true);
+    const recentSuggest = app.crmHub.service.searchIdentitiesForLink('', mango);
+    assert.ok(recentSuggest.some((x) => x.customerId === paidDiffPhone.customerId), 'empty link search suggests recent same-store paid order');
+    assert.ok(!recentSuggest.some((x) => x.recentOrders.some((o) => o.storeId === 's0008')), '1A isolation hides other-store orders in link suggestions');
+    const byAmount = app.crmHub.service.searchIdentitiesForLink('318', mango);
+    assert.ok(byAmount.some((x) => x.customerId === paidDiffPhone.customerId), 'amount search matches $318 paid order');
+
+    // 4) Linking unnamed 0-order WA shell (+17873080702) -> Emmanuel Cortes (S-tier, $318) auto-orients Emmanuel Cortes as root,
+    //    elevates both members to S / converted, and lossless unlink restores WA shell back to D!
+    const linkShell = app.crmHub.service.linkIdentities({
+      primaryCustomerId: waShellId,
+      linkedCustomerId: paidDiffPhone.customerId,
+      actor: mango,
+      force: true,
+    });
+    assert.equal(linkShell.ok, true);
+    assert.equal(linkShell.rootId, paidDiffPhone.customerId, 'linking unnamed 0-order WA shell with real paid customer must auto-orient paid customer as root');
+    assert.equal(app.crmHub.db.prepare(`SELECT tier, customer_status FROM crm_customers WHERE id = ?`).get(waShellId).tier, 'S');
+    const unlinked = app.crmHub.service.unlinkIdentity({ linkId: linkShell.linkId, actor: mango });
+    assert.equal(unlinked.ok, true);
+    assert.equal(app.crmHub.db.prepare(`SELECT tier, customer_status FROM crm_customers WHERE id = ?`).get(waShellId).tier, 'D', 'lossless unlink restores 0-order WA shell back to D');
+    assert.equal(app.crmHub.db.prepare(`SELECT tier, customer_status FROM crm_customers WHERE id = ?`).get(paidDiffPhone.customerId).tier, 'S');
+  } finally {
+    mangoSite.close();
+    mangoSrv.closeAllConnections?.();
+    await new Promise((r) => mangoSrv.close(r));
+    await app.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

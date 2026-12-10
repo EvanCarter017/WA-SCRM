@@ -17,6 +17,7 @@ const crypto = require('node:crypto');
 const { DatabaseSync } = require('node:sqlite');
 const { openCrmDb } = require('./crm-hub-db.cjs');
 const { createCrmHubService } = require('./crm-hub-service.cjs');
+const piiGuard = require('./pii-guard.cjs');
 const {
   normalizePhone,
   normalizeEmail,
@@ -242,20 +243,24 @@ function syncSiteCustomers({ dir, siteId, customers, actorName = '' }) {
         if (!c || typeof c !== 'object') continue;
         if (c.isGroup || c.chatType === 'group') continue;
         if ((c.waChat && isGroupChat(c.waChat)) || (c.phone && isGroupChat(c.phone))) continue;
-        const normPhone = normalizePhone(c.phone) || extractPhoneFromChatId(c.waChat);
-        const normEmail = normalizeEmail(c.email);
+        const cleanPhoneRaw = piiGuard.isMaskedPlaceholder(c.phone) ? '' : c.phone;
+        const cleanEmailRaw = piiGuard.isMaskedPlaceholder(c.email) ? '' : c.email;
+        const cleanChatRaw = piiGuard.isChatToken(c.waChat) ? piiGuard.resolveChatToken(dir, c.waChat) : c.waChat;
+        const normPhone = normalizePhone(cleanPhoneRaw) || extractPhoneFromChatId(cleanChatRaw);
+        const normEmail = normalizeEmail(cleanEmailRaw);
         if (!normPhone && !normEmail) continue;
         if (normPhone && isExcludedPhone(normPhone, excludedSet)) continue;
 
         const custUpdated = c.updatedAt && !Number.isNaN(Date.parse(c.updatedAt))
           ? new Date(c.updatedAt).toISOString()
           : nowIso;
+        const rawCustName = piiGuard.isMaskedPlaceholder(c.name) ? '' : String(c.name || '').trim();
         const up = service.resolveOrUpsertCustomer({
           phone: normPhone,
           email: normEmail,
-          name: String(c.name || '').trim() || undefined,
+          name: rawCustName || undefined,
           siteIdForWa: siteId,
-          waChatId: typeof c.waChat === 'string' && c.waChat ? c.waChat : undefined,
+          waChatId: typeof cleanChatRaw === 'string' && cleanChatRaw && !piiGuard.isChatToken(cleanChatRaw) ? cleanChatRaw : undefined,
           nowIso: custUpdated,
         });
         if (!up?.customerId) continue;
@@ -266,18 +271,18 @@ function syncSiteCustomers({ dir, siteId, customers, actorName = '' }) {
             VALUES ('legacy_cid', ?, ?, ?)
           `).run(`${siteId}:${String(c.id)}`, up.customerId, nowIso);
         }
-        if (typeof c.waChat === 'string' && c.waChat.endsWith('@lid')) {
+        if (typeof cleanChatRaw === 'string' && cleanChatRaw.endsWith('@lid')) {
           db.prepare(`
             INSERT OR IGNORE INTO crm_customer_identities(kind, normalized_value, customer_id, created_at)
             VALUES ('wa_lid', ?, ?, ?)
-          `).run(c.waChat, up.customerId, nowIso);
+          `).run(cleanChatRaw, up.customerId, nowIso);
         }
 
         // Single-source-of-truth: NEVER accept client-submitted tier/customerStatus overwrites from sub-site agent docs!
         // Core state flows strictly downward (crm.db -> sub-site). Agent private alias/notes sync into per-agent profile table.
         const existing = db.prepare(`SELECT wa_status, tier FROM crm_customers WHERE id = ?`).get(up.customerId);
         if (existing) {
-          const nextWa = c.waChat ? 'registered' : existing.wa_status;
+          const nextWa = cleanChatRaw ? 'registered' : existing.wa_status;
           const safeTier = VALID_GRADE_TIERS.has(String(existing.tier || '').toUpperCase())
             ? String(existing.tier).toUpperCase()
             : 'D';
@@ -286,7 +291,7 @@ function syncSiteCustomers({ dir, siteId, customers, actorName = '' }) {
         }
         const { rootId } = service.resolveCluster(up.customerId);
         if (rootId && cleanSiteId) {
-          const rawName = String(c.name || '').trim();
+          const rawName = rawCustName;
           const phoneDigits = String(normPhone || '').replace(/\D/g, '');
           const nameDigits = rawName.replace(/\D/g, '');
           const isGenericName = !rawName || rawName === 'WhatsApp 客户' || rawName === 'Unknown user' || (phoneDigits && nameDigits === phoneDigits);
@@ -359,15 +364,36 @@ function loadCrmGradeOverlay(dir) {
 
     const paidRoots = new Set();
     const abandRoots = new Set();
+    const ordersByRoot = new Map();
     for (const o of db.prepare(`
-      SELECT customer_id, record_kind, order_status, converted_order_id
+      SELECT customer_id, store_id, record_kind, order_status, order_relation_type, amount, converted_order_id
       FROM scrm_orders_mirror
-      WHERE (record_kind = 'order' AND order_status IN ('paid', 'partially_refunded') AND COALESCE(order_relation_type, 'normal') != 'reship' AND CAST(amount AS REAL) > 0)
-         OR (record_kind = 'abandoned' AND (converted_order_id IS NULL OR converted_order_id = ''))
     `).all()) {
       const rId = findRoot(o.customer_id);
-      if (o.record_kind === 'order') paidRoots.add(rId);
-      else abandRoots.add(rId);
+      const isPaid = o.record_kind === 'order' && ['paid', 'partially_refunded'].includes(String(o.order_status || '').toLowerCase()) && String(o.order_relation_type || 'normal') !== 'reship' && Number(o.amount || 0) > 0;
+      const isActiveAb = o.record_kind === 'abandoned' && !o.converted_order_id;
+      if (isPaid) paidRoots.add(rId);
+      if (isActiveAb) abandRoots.add(rId);
+      if (!ordersByRoot.has(rId)) ordersByRoot.set(rId, []);
+      ordersByRoot.get(rId).push({ storeId: String(o.store_id || ''), isPaid, isActiveAb });
+    }
+    const fpsByRoot = new Map();
+    for (const fp of db.prepare(`
+      SELECT customer_id, store_id, cart_items_json, viewed_products_json, dwell_seconds, tags_json
+      FROM crm_customer_fingerprints
+    `).all()) {
+      const rId = findRoot(fp.customer_id);
+      const cart = safeJsonParse(fp.cart_items_json, []);
+      const tags = safeJsonParse(fp.tags_json, []);
+      const viewed = safeJsonParse(fp.viewed_products_json, []);
+      const hasCartOrLead = (Array.isArray(cart) && cart.length > 0) ||
+        (Array.isArray(tags) && tags.some((t) => /^(?:lead_|coupon_)/i.test(String(t || '').trim())));
+      const dwell = Math.max(0, Math.round(Number(fp.dwell_seconds || 0)));
+      const viewedKeys = Array.isArray(viewed)
+        ? viewed.map((it, idx) => (it && typeof it === 'object' ? String(it.sku || it.title || it.url || idx).trim().toLowerCase() : '')).filter(Boolean)
+        : [];
+      if (!fpsByRoot.has(rId)) fpsByRoot.set(rId, []);
+      fpsByRoot.get(rId).push({ storeId: String(fp.store_id || ''), hasCartOrLead, dwell, viewedKeys });
     }
 
     const excludedSet = loadExcludedPhoneSet(dir, { db });
@@ -388,11 +414,20 @@ function loadCrmGradeOverlay(dir) {
       } catch {} finally { try { adb?.close?.(); } catch {} }
     }
     const storeOwners = new Map();
+    const boundStoresByAgent = new Map();
+    const addAgentStore = (rawAgent, sid) => {
+      const low = normalizeMediaBuyer(rawAgent || '').toLowerCase();
+      const canon = low === 'mangguo' ? 'mango' : low;
+      if (!canon || !sid) return;
+      if (!boundStoresByAgent.has(canon)) boundStoresByAgent.set(canon, new Set());
+      boundStoresByAgent.get(canon).add(String(sid));
+    };
     for (const s of db.prepare(`SELECT store_id, assigned_site, media_buyer, media_buyer_label FROM crm_stores`).all()) {
       const k = normalizeMediaBuyer(s.assigned_site || s.media_buyer || '').toLowerCase();
       if (k) {
         const canon = k === 'mangguo' ? 'mango' : k;
         storeOwners.set(s.store_id, canon);
+        addAgentStore(canon, s.store_id);
         if (!agentNames.has(canon) && s.media_buyer_label) agentNames.set(canon, String(s.media_buyer_label));
       }
     }
@@ -401,8 +436,10 @@ function loadCrmGradeOverlay(dir) {
       for (const b of db.prepare(`SELECT store_id, username FROM crm_user_store_bindings`).all()) {
         const u = normalizeMediaBuyer(b.username || '').toLowerCase();
         if (!u) continue;
+        const canon = u === 'mangguo' ? 'mango' : u;
         if (!storeBindings.has(b.store_id)) storeBindings.set(b.store_id, []);
-        storeBindings.get(b.store_id).push(u === 'mangguo' ? 'mango' : u);
+        storeBindings.get(b.store_id).push(canon);
+        addAgentStore(canon, b.store_id);
       }
     } catch {}
 
@@ -548,7 +585,29 @@ function loadCrmGradeOverlay(dir) {
       return false;
     }
 
-    return { lookup, isExcluded, excludedSet };
+    function scopeGradeForAgent(g, agentCanon) {
+      if (!g || !agentCanon) return g;
+      const boundSet = boundStoresByAgent.get(agentCanon) || new Set();
+      const allOrds = ordersByRoot.get(g.customerId) || [];
+      const allFps = fpsByRoot.get(g.customerId) || [];
+      const scopedOrds = allOrds.filter((o) => boundSet.has(o.storeId));
+      const scopedFps = allFps.filter((f) => boundSet.has(f.storeId));
+      const hasOtherStoreActivity = allOrds.length > scopedOrds.length || allFps.length > scopedFps.length;
+      if (!hasOtherStoreActivity) return g;
+      if (scopedOrds.some((o) => o.isPaid)) return { ...g, tier: 'S', customerStatus: 'converted' };
+      if (scopedOrds.some((o) => o.isActiveAb)) return { ...g, tier: 'A', customerStatus: 'abandoned' };
+      if (scopedFps.some((f) => f.hasCartOrLead)) return { ...g, tier: 'B', customerStatus: 'organic' };
+      let totalDwell = 0;
+      const seenViews = new Set();
+      for (const f of scopedFps) {
+        totalDwell += f.dwell;
+        for (const k of f.viewedKeys) seenViews.add(k);
+      }
+      if (totalDwell > 180 && seenViews.size > 1) return { ...g, tier: 'C', customerStatus: 'organic' };
+      return { ...g, tier: 'D', customerStatus: '' };
+    }
+
+    return { lookup, scopeGradeForAgent, isExcluded, excludedSet };
   } catch {
     return null;
   } finally {
@@ -568,8 +627,11 @@ function applyCrmGradeOverlay(list, overlay, siteId = '', opts = {}) {
       c._crmCoAgents = [];
       continue;
     }
-    const g = overlay.lookup(c, siteId);
-    if (!g) continue;
+    const gRaw = overlay.lookup(c, siteId);
+    if (!gRaw) continue;
+    const g = (isolateCrossAgent && selfCanon && typeof overlay.scopeGradeForAgent === 'function')
+      ? overlay.scopeGradeForAgent(gRaw, selfCanon)
+      : gRaw;
     c.tier = g.tier;
     c.customerStatus = g.customerStatus;
     c._crmId = g.customerId;

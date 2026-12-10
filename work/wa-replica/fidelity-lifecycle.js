@@ -3056,6 +3056,7 @@
         storeDomain: pfMeta?.store || '',
         site: pfMeta?.store || '',
       });
+      setTimeout(() => { window.WA_CRM_V2?.hydrateChatGrade?.(c); }, 350);
       if (pfMeta?.fromDeepLink) {
         lcReportStoreJump({
           outcome: 'created',
