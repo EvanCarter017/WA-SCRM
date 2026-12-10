@@ -4188,13 +4188,27 @@ dialog.crm2-picker-dialog::backdrop { background:rgba(15,23,42,.46); backdrop-fi
 .crm2-table-scroll.is-space-pan.is-panning { cursor: grabbing !important; }
 .crm2-table-scroll.is-space-pan .crm2-main-table,
 .crm2-table-scroll.is-space-pan .crm2-main-table * { pointer-events: none !important; cursor: inherit !important; }
-.crm2-table-scroll.is-space-pan .crm2-sticky-chk,
-.crm2-table-scroll.is-space-pan .crm2-sticky-col,
-.crm2-table-scroll.is-space-pan .crm2-sticky-right {
+.crm2-table-scroll.is-space-pan td.crm2-sticky-chk,
+.crm2-table-scroll.is-space-pan td.crm2-sticky-col,
+.crm2-table-scroll.is-space-pan td.crm2-sticky-right {
   position: static !important;
+  left: auto !important;
+  right: auto !important;
   box-shadow: none !important;
   border-left: none !important;
   border-right: 1px solid #eef2f7 !important;
+}
+.crm2-table-scroll.is-space-pan th.crm2-sticky-chk,
+.crm2-table-scroll.is-space-pan th.crm2-sticky-col,
+.crm2-table-scroll.is-space-pan th.crm2-sticky-right {
+  position: sticky !important;
+  top: 0 !important;
+  left: auto !important;
+  right: auto !important;
+  z-index: 3 !important;
+  box-shadow: none !important;
+  border-left: none !important;
+  border-right: 1px solid #dfe6f0 !important;
 }
 .crm2-pan-hud {
   position: fixed;
