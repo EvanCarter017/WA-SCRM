@@ -41,7 +41,7 @@ const appJs = read(path.join(out, 'app.js'));
 // materials library (/api/site/materials*), storefront jump audit log (/api/site/store-jump), unified CRM jump sync
 // (/api/crm/customers/resolve-jump), and its own static emoji catalog (/emoji-data.json).
 assert(!/\b(WebSocket|XMLHttpRequest)\s*\(/.test(appJs), 'app.js must not open sockets or use XMLHttpRequest');
-for (const call of appJs.match(/\bfetch\s*\([^)]{0,40}/g) || []) assert(/^fetch\('(\/api\/(ai|wa|site\/materials|site\/store-jump|crm\/customers\/resolve-jump)|\/emoji-data\.json')/.test(call), `app.js may only call the AI relay, OpenWA link, materials API, store jump log, CRM jump sync or static emoji catalog of its own server, found: ${call}`);
+for (const call of appJs.match(/\bfetch\s*\([^)]{0,40}/g) || []) assert(/^fetch\('(\/api\/(ai|wa|auth\/wa-slots|site\/materials|site\/store-jump|crm\/customers\/resolve-jump)|\/emoji-data\.json')/.test(call), `app.js may only call the AI relay, OpenWA link, WA slot quota API, materials API, store jump log, CRM jump sync or static emoji catalog of its own server, found: ${call}`);
 const emojiDataSrc = read(path.join(__dirname, 'emoji-data.json'));
 assert.equal(read(path.join(out, 'emoji-data.json')), emojiDataSrc, 'emoji-data.json must be the built copy');
 const emojiCatalog = JSON.parse(emojiDataSrc);
@@ -391,11 +391,11 @@ assert(bootSource.includes("const TECH_ENDPOINT = location.pathname === '/tech'"
 assert(siteSources['site-api.cjs'].includes("const TECH_COOKIE = 'scrm_tech_sid';") && siteSources['site-api.cjs'].includes('const TECH_SCOPED_ROUTES = new Set(['), 'site-api.cjs must isolate /tech/api/* with dedicated scrm_tech_sid cookie and route allowlist');
 assert(read(path.join(__dirname, 'serve.cjs')).includes("pathname === '/tech'") && read(path.join(__dirname, 'serve.cjs')).includes("pathname.startsWith('/tech/api/')"), 'serve.cjs must serve /tech and route /tech/api/*');
 assert(bootSource.includes("if (user.role !== 'agent') {") && bootSource.includes('return window.WA_MASTER(user);') && !bootSource.includes('主管与管理员入口尚未开放'), 'fidelity-boot.js must hand a supervisor over to the supervisor page');
-assert.deepEqual([...new Set(techSource.match(/'\/api\/[^']*'/g))].sort(), ["'/api/auth/logout'", "'/api/auth/openwa-monitor'", "'/api/site/tech/ai-config'", "'/api/site/tech/email'", "'/api/site/tech/email/secret'", "'/api/site/tech/email/test'", "'/api/site/tech/overview'", "'/api/site/tech/provider'", "'/api/site/tech/provider/test'", "'/api/site/tech/proxies'", "'/api/site/tech/proxies/apply'", "'/api/site/tech/proxies/test'", "'/api/site/tech/sso'", "'/api/site/tech/sso/test'", "'/api/site/tech/store-jumps'"], 'Tech Ops Console must never touch business customer/chat/media routes');
+assert.deepEqual([...new Set(techSource.match(/'\/api\/[^']*'/g))].sort(), ["'/api/auth/logout'", "'/api/auth/openwa-monitor'", "'/api/auth/wa-slots/quota'", "'/api/site/tech/ai-config'", "'/api/site/tech/email'", "'/api/site/tech/email/secret'", "'/api/site/tech/email/test'", "'/api/site/tech/overview'", "'/api/site/tech/provider'", "'/api/site/tech/provider/test'", "'/api/site/tech/proxies'", "'/api/site/tech/proxies/apply'", "'/api/site/tech/proxies/test'", "'/api/site/tech/sso'", "'/api/site/tech/sso/test'", "'/api/site/tech/store-jumps'"], 'Tech Ops Console must never touch business customer/chat/media routes');
 assert(read(path.join(__dirname, 'openwa-proxy.cjs')).includes('isBlockedInternalHost') && techSource.includes('data-tech-proxy-list') && siteSources['site-api.cjs'].includes("'GET /api/site/tech/proxies'") && read(path.join(__dirname, 'openwa-link.cjs')).includes('bindNewSessionIfEnabled'), 'EGRESS PROXY GATE: openwa-proxy.cjs, /tech/proxies UI, site-api.cjs routes and openwa-link.cjs auto-bind must stay wired with SSRF guard');
 assert(read(path.join(__dirname, 'sso-oidc.cjs')).includes('const enabledUsers = normalizeUserList(stored.enabledUsers);') && !siteSources['site-api.cjs'].includes("'/api/auth/sso/start',\n") && !read(path.join(__dirname, 'sso-oidc.cjs')).includes('attestationObject'), 'SSO client must stay decoupled OIDC-only (zero WebAuthn code) and per-account default-OFF, never mounted in /tech');
 assert(!moduleSource.includes("renderItem('ai', views.ai)"), 'agent sidebar must not expose the AI capability config page');
-assert.deepEqual([...new Set(masterSource.match(/'\/api\/[^']*'/g))].sort(), ["'/api/auth/logout'", "'/api/auth/sites/customers'", "'/api/auth/sites/data'", "'/api/auth/sites/media'", "'/api/auth/sites/overview'", "'/api/auth/users'", "'/api/auth/users/disable'", "'/api/auth/users/enable'", "'/api/auth/users/handover'", "'/api/auth/users/remove'", "'/api/auth/users/reset'", "'/api/data'", "'/api/site/materials'", "'/api/site/shared'", "'/api/wa/media?account='", "'/api/wa/status'"], 'the supervisor page asks an unexpected address');
+assert.deepEqual([...new Set(masterSource.match(/'\/api\/[^']*'/g))].sort(), ["'/api/auth/logout'", "'/api/auth/sites/customers'", "'/api/auth/sites/data'", "'/api/auth/sites/media'", "'/api/auth/sites/overview'", "'/api/auth/users'", "'/api/auth/users/disable'", "'/api/auth/users/enable'", "'/api/auth/users/handover'", "'/api/auth/users/remove'", "'/api/auth/users/reset'", "'/api/auth/wa-slots'", "'/api/data'", "'/api/site/materials'", "'/api/site/shared'", "'/api/wa/media?account='", "'/api/wa/status'"], 'the supervisor page asks an unexpected address');
 // What the page changes goes through audited helpers only: accounts/logout (POST) and master shared assets (PUT/DELETE /api/site/shared) — never to a sub-site, which it only reads.
 assert.deepEqual(masterSource.match(/method: '[A-Z]+'/g), ["method: 'POST'"], 'the supervisor page must send account/logout changes through one helper');
 assert.deepEqual([...new Set(masterSource.match(/\bpost\([^,]+,/g))].sort(), ["post('/api/auth/logout',", "post('/api/auth/users',", "post('/api/auth/users/handover',", "post('/api/auth/users/remove',", "post('/api/auth/users/reset',", "post(on ? '/api/auth/users/enable' : '/api/auth/users/disable',"], 'the supervisor page must change accounts only, and sign out');
@@ -411,7 +411,7 @@ assert(siteSources['site-auth.cjs'].includes('async function createUser({ userna
 const provisionerSource = read(path.join(__dirname, 'site-provisioner.cjs')), deploy = name => read(path.join(__dirname, '../../deploy', name));
 assert(read(path.join(__dirname, 'serve.cjs')).includes("server.listen(port, process.env.WA_SCRM_LISTEN || '127.0.0.1', () => {"), 'the server must listen on this machine only unless it is told otherwise');
 assert(provisionerSource.includes("if (given.length !== secret.length || !crypto.timingSafeEqual(given, secret)) throw problem('not-allowed');") && provisionerSource.indexOf("throw problem('not-allowed')") < provisionerSource.indexOf('const route = routes['), 'the provisioner must check the shared secret before it looks at what is asked');
-assert.deepEqual([...new Set(provisionerSource.match(/(?<![.\w])body\.[A-Za-z]+/g))], ['body.id'], 'the provisioner must take nothing but the id of a sub-site from a request');
+assert.deepEqual([...new Set(provisionerSource.match(/(?<![.\w])body\.[A-Za-z]+/g))].sort(), ['body.id', 'body.slot'], 'the provisioner must take nothing but the id of a sub-site (and optional extra slot id) from a request');
 assert(provisionerSource.includes("const SITE_ID = /^[a-z0-9][a-z0-9-]{0,39}$/;") && provisionerSource.includes("const RESERVED = ['master', 'gateway', 'provisioner'];") && provisionerSource.includes("const known = id => { if (typeof id !== 'string' || !SITE_ID.test(id) || RESERVED.includes(id)) throw problem('invalid-request'); return id; };"), 'the provisioner must accept only the id of a sub-site');
 assert(!/child_process|execSync|spawn\(/.test(provisionerSource), 'the provisioner must talk to the Docker Engine only, and run no command itself');
 assert(/^FROM node:24-slim@sha256:[0-9a-f]{64}$/m.test(deploy('Dockerfile')) && deploy('Dockerfile').includes('USER 1000:1000'), 'the image of the servers must be built on a pinned base and run as an ordinary user');
@@ -428,7 +428,7 @@ for (const required of ['resolver 127.0.0.11 valid=5s ipv6=off;', 'location ~ ^/
 assert(provisionerSource.indexOf("throw problem('not-allowed')") < provisionerSource.indexOf("new URL(req.url, 'http://localhost')"), 'the provisioner must check the shared secret before it reads the address');
 assert(provisionerSource.includes("work.set(id, 'stopping');") && provisionerSource.includes("if (fresh) await docker('DELETE', `/volumes/${n.volume}`).catch(() => {});") && provisionerSource.includes("const volume = ok(await docker('GET', `/volumes/${n.volume}`), 200, 404), fresh = volume.status === 404;") && !/Number\(env\.WA_SCRM_[A-Z_]+\) \|\|/.test(provisionerSource), 'the provisioner must be busy while it stops a sub-site, take away a volume it made for nothing, and take a 0 among its settings as meant');
 assert(serveSource.includes("const raw = req.url.split('?')[0];") && serveSource.includes('|%2f|%5c|') && serveSource.includes("raw.split('/').some(part => ") && serveSource.includes(".test(part))) return sendJson(res, 400, { error: 'invalid-request' });"), 'the server must refuse an address that a gateway could read differently: a backslash, an encoded slash or backslash, an empty part, a part of dots');
-for (const required of ['proxy_request_buffering off;', 'proxy_max_temp_file_size 0;', 'if ($request_uri ~* "^[^?]*(\\x5c|%2f|%5c|//|/(\\.|%2e){1,2}(/|\\?|$))") { return 400; }', 'location = /api/wa/hook { return 404; }', 'location ~ ^/site/[a-z0-9][a-z0-9-]*/api/wa/hook$ { return 404; }', 'access_log /dev/stdout plain;', 'client_max_body_size 16k;']) {
+for (const required of ['proxy_request_buffering off;', 'proxy_max_temp_file_size 0;', 'if ($request_uri ~* "^[^?]*(\\x5c|%2f|%5c|//|/(\\.|%2e){1,2}(/|\\?|$))") { return 400; }', 'location ~ ^/api/wa/hook(?:/|$) { return 404; }', 'location ~ ^/site/[a-z0-9][a-z0-9-]*/api/wa/hook(?:/|$) { return 404; }', 'access_log /dev/stdout plain;', 'client_max_body_size 16k;']) {
   assert(deploy('gateway.conf').includes(required), `deploy/gateway.conf is missing ${required}`);
 }
 assert(!/log_format[^;]*\$(request|request_uri|args|query_string)\b/.test(deploy('gateway.conf')), 'the gateway must not write a query string into its log');
@@ -455,7 +455,7 @@ const asksFirst = apiSource.indexOf("const site = body.role === 'agent' ? await 
 assert(asksFirst > 0 && asksFirst < apiSource.indexOf('const { user, password } = await auth.createUser({ username: body.username, name: body.name, role: body.role, site,'), 'the sub-site of a new employee must be asked for before the account is made');
 assert(apiSource.indexOf('auth.setDisabled(target.username, true);') < apiSource.indexOf('...(await workspaceOff(actor, target))') && apiSource.indexOf('const workspace = await workspaceOn(actor, target);') > 0 && apiSource.indexOf('const workspace = await workspaceOn(actor, target);') < apiSource.indexOf('auth.setDisabled(target.username, false);'), 'an account must be off before its sub-site is stopped, and a sub-site started before its account is on');
 assert(read(path.join(__dirname, 'serve.cjs')).includes("workspaces: require('./site-provisioner.cjs').clientFromEnv() })"), 'the server must take its client of the provisioner from the environment');
-assert(provisionerSource.includes("throw problem(['exists', 'full', 'low-memory', 'busy', 'unknown-site'].includes(answer?.error) ? 'workspace-' + answer.error : 'workspace-unavailable');") && provisionerSource.includes('const named = (id, action) => `/sites/${encodeURIComponent(id)}/${action}`;'), 'the first server\'s client must name a refusal by its reason, and an id must not reach into the address');
+assert(provisionerSource.includes("throw problem(['exists', 'full', 'low-memory', 'busy', 'unknown-site', 'unknown-slot', 'slot-limit'].includes(answer?.error) ? 'workspace-' + answer.error : 'workspace-unavailable');") && provisionerSource.includes('const named = (id, action) => `/sites/${encodeURIComponent(id)}/${action}`;'), 'the first server\'s client must name a refusal by its reason, and an id must not reach into the address');
 assert(masterSource.includes('const kind = state.provisioned') && masterSource.includes('state.provisioned = !state.failed && list.body.provisioned === true;') && masterSource.includes("const answer = await post('/api/auth/users', values);"), 'the supervisor page must offer an employee only where the server says that sub-sites are made');
 // An account can be deleted for good: by a supervisor or an administrator, never one's own, an administrator's
 // only by an administrator, its sessions with it. An employee's sub-site goes with the last account of it — the
@@ -485,10 +485,10 @@ for (const required of ['const SIGN_OUT_BUDGET_MS = 60000;', 'const SESSIONS_AT_
 assert(deploy('upgrade.sh').indexOf('-t -q || { echo "deploy/gateway.conf has an error: nothing was changed" >&2; exit 1; }') > 0 && deploy('upgrade.sh').indexOf('-t -q ||') < deploy('upgrade.sh').indexOf('"${COMPOSE[@]}" up -d\n'), 'the upgrade script must try the gateway\'s configuration before it changes anything');
 assert(masterSource.includes("if (phone && (asking.isConnected || !$('#dialog').open)) showDialog('账号已删除', `<p>账号已删除。${NOT_SIGNED_OUT}</p>`, DONE);"), 'the note about the phone must not be lost when the dialog was closed meanwhile');
 assert(read(path.join(__dirname, 'ai-relay.cjs')).includes("const translationKey = (to, text) => crypto.createHash('sha256').update(to + '\\n' + text).digest('hex');"), 'the fingerprint of a translation must be the relay\'s own');
-for (const required of ["'POST /sites/remove': async (body, id) => {", "work.set(id, 'removing');", "const files = [n.settings, ...['site', 'wa'].flatMap(kind => ['', '-wal', '-shm'].map(end => `${kind}-${id}.db${end}`)), `wa-media-${id}`].map(name => path.join(config.dataDir, name));", "const signedOut = await signOut(id, parts, volume);", "/^\\/sites\\/([^/]+)\\/(start|stop|remove)$/"]) {
+for (const required of ["'POST /sites/remove': async (body, id) => {", "work.set(id, 'removing');", "const baseFiles = [...['site', 'wa'].flatMap(kind => ['', '-wal', '-shm'].map(end => `${kind}-${id}.db${end}`)), `wa-media-${id}`, `wa-stickers-${id}`].map(name => path.join(config.dataDir, name));", "const res = await signOutSlot(id, s, info, vol);", "/^\\/sites\\/([^/]+)\\/(start|stop|remove)$/"]) {
   assert(provisionerSource.includes(required), `site-provisioner.cjs is missing ${required}`);
 }
-assert(provisionerSource.indexOf('const signedOut = await signOut(id, parts, volume);') < provisionerSource.indexOf("for (const name of [n.server, n.openwa]) ok(await docker('DELETE', `/containers/${name}?force=true`), 204, 404);"), 'the numbers of a sub-site must be signed out before its containers are taken away');
+assert(provisionerSource.indexOf('const res = await signOutSlot(id, s, info, vol);') < provisionerSource.indexOf("for (const name of containersToDel) ok(await docker('DELETE', `/containers/${name}?force=true`), 204, 404);"), 'the numbers of a sub-site must be signed out before its containers are taken away');
 assert(masterSource.includes("if (form.elements.confirm.value.trim().toLowerCase() !== username) return removeForm(username, '输入的登录名不一致。');") && masterSource.includes("const answer = await post('/api/auth/users/remove', { username });"), 'the supervisor page must ask for the sign-in name to be typed before an account is deleted');
 assert(!/演示|原型|评审|本机|示例|体验/.test(masterSource) && !/WA_SITE|localStorage|sessionStorage/.test(masterSource), 'the supervisor page must not speak of a demonstration, nor touch the app or the browser\'s storage');
 // Under a sub-site's name the server gives its data and its WhatsApp link only; the supervisor page takes what a
@@ -605,7 +605,7 @@ for (const required of ["const openwaListKey = () => [ui.account, ui.conversatio
   assert(openwaSource.includes(required), `fidelity-openwa.js is missing ${required}`);
 }
 assert(read(path.join(__dirname, 'fidelity-ai.js')).includes('openwaKeepPlaying(() => {'), 'the redraw after a translation must keep a playing voice note');
-for (const required of ["fetch('/api/wa/' + path, {", "openwaCall('POST', 'link', pair.expired ? { account: pair.accountId, fresh: true } : { account: pair.accountId })", 'const openwaQrLife = 90000;', "openwaCall('POST', 'claim', { client: openwaClient })", 'events?after=${Number(data.waCursor) || 0}&client=${openwaClient}&wait=${caughtUp ? 25 : 0}', "openwaCall('POST', 'send', {", "requestId: message.request", "window.WA_SITE.halt('已在其他页面打开'", "if (e.kind === 'chat') {", 'openwaHoldPendingChatMeta(', 'function openwaJoinTwins() {', "if (!c && e.kind === 'message' && e.fromMe) {", 'if (!e.fromMe && !e.history) {', 'send = function() {', "document.addEventListener('compositionstart'"]) {
+for (const required of ["fetch('/api/wa/' + path, {", "openwaCall('POST', 'link', payload)", "...(pair.expired ? { fresh: true } : {})", 'const openwaQrLife = 90000;', "openwaCall('POST', 'claim', { client: openwaClient })", 'events?after=${Number(data.waCursor) || 0}&client=${openwaClient}&wait=${caughtUp ? 25 : 0}', "openwaCall('POST', 'send', {", "requestId: message.request", "window.WA_SITE.halt('已在其他页面打开'", "if (e.kind === 'chat') {", 'openwaHoldPendingChatMeta(', 'function openwaJoinTwins() {', "if (!c && e.kind === 'message' && e.fromMe) {", 'if (!e.fromMe && !e.history) {', 'send = function() {', "document.addEventListener('compositionstart'"]) {
   assert(openwaSource.includes(required), `fidelity-openwa.js is missing ${required}`);
 }
 assert(read(path.join(__dirname, 'openwa-link.cjs')).includes('if (!isGroup && !known?.imported && validHistory.length === 0) continue;'), 'openwa-link.cjs must skip importing 0-message 1:1 empty chat shells');
@@ -917,6 +917,48 @@ assert(
   moduleSource.includes('WA_OPEN_CRM_WA_TARGET'),
   'PII ISOLATION GATE: server-side PII masking, wac_ alias proxy, 1A cross-agent isolation, and Supervisor #master/admin PII console must stay wired'
 );
+// 12) Multi-OpenWA Container Isolation Gate (1-account-per-container, per-slot proxy, quota self-service, lossless migrate-slot)
+{
+  const openwaSlotsSource = read(path.join(__dirname, 'openwa-slots.cjs'));
+  const provSrc = read(path.join(__dirname, 'site-provisioner.cjs'));
+  const openwaProxySource = read(path.join(__dirname, 'openwa-proxy.cjs'));
+  const gatewayConfSource = read(path.join(root, 'deploy/gateway.conf'));
+  const upgradeShSource = read(path.join(root, 'deploy/upgrade.sh'));
+  const techBuiltJs = read(path.join(out, 'tech.js'));
+  const masterBuiltJs = read(path.join(out, 'master.js'));
+  assert(
+    openwaSlotsSource.includes('function slotNames(') &&
+    openwaSlotsSource.includes('function relayPortForSlot(') &&
+    openwaSlotsSource.includes('function updateQuotaConfig(') &&
+    provSrc.includes("'GET /slots'") &&
+    provSrc.includes("'POST /sites/slots'") &&
+    provSrc.includes("'POST /sites/slots/remove'") &&
+    provSrc.includes('createSlot:') &&
+    provSrc.includes('removeSlot:') &&
+    openwaProxySource.includes('function createMultiSlotEgressRelay(') &&
+    openwaProxySource.includes('function removeSlotProxyArtifacts(') &&
+    openwaLinkSource.includes("'GET /api/wa/slots'") &&
+    openwaLinkSource.includes("'POST /api/wa/migrate-slot'") &&
+    openwaLinkSource.includes('settingsForRow(') &&
+    openwaLinkSource.includes('slot-occupied') &&
+    openwaLinkSource.includes('slot-required') &&
+    siteSources['site-api.cjs'].includes("'GET /api/auth/wa-slots'") &&
+    siteSources['site-api.cjs'].includes("'POST /api/auth/wa-slots'") &&
+    siteSources['site-api.cjs'].includes("'POST /api/auth/wa-slots/remove'") &&
+    siteSources['site-api.cjs'].includes("'PUT /api/auth/wa-slots/quota'") &&
+    gatewayConfSource.includes('location ~ ^/api/wa/hook(?:/|$)') &&
+    upgradeShSource.includes('wa-scrm.site') &&
+    upgradeShSource.includes('agg[site]') &&
+    appJs.includes('/api/auth/wa-slots') &&
+    appJs.includes('openwaMigrateSlotAsk') &&
+    appJs.includes('migrate-slot') &&
+    techBuiltJs.includes('/api/auth/wa-slots/quota') &&
+    techBuiltJs.includes('proxyKey') &&
+    masterBuiltJs.includes('/api/auth/wa-slots') &&
+    masterBuiltJs.includes('waSlotsManage'),
+    'MULTI-OPENWA GATE: 1-account-per-container provisioner, per-slot proxy relay, openwa-link routing, master quota APIs, and all 3 UI entries must stay wired'
+  );
+}
 const summary = {
   version: req.version,
   status: 'passed',

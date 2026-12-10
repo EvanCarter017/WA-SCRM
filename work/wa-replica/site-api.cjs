@@ -46,6 +46,7 @@ const { syncSiteCustomers, loadCrmGradeOverlay, applyCrmGradeOverlay } = require
 const { normalizePhone, loadExcludedPhoneSet, isExcludedPhone } = require('./crm-hub-shared.cjs');
 const { createSsoOidc } = require('./sso-oidc.cjs');
 const openwaProxy = require('./openwa-proxy.cjs');
+const openwaSlots = require('./openwa-slots.cjs');
 const crmEmail = require('./crm-email.cjs');
 const piiGuard = require('./pii-guard.cjs');
 
@@ -248,6 +249,10 @@ const TECH_SCOPED_ROUTES = new Set([
   'GET /api/auth/session',
   'POST /api/auth/password',
   'GET /api/auth/openwa-monitor',
+  'GET /api/auth/wa-slots',
+  'POST /api/auth/wa-slots',
+  'POST /api/auth/wa-slots/remove',
+  'PUT /api/auth/wa-slots/quota',
   'GET /api/site/tech/overview',
   'PUT /api/site/tech/ai-config',
   'PUT /api/site/tech/provider',
@@ -287,7 +292,8 @@ const STATUS = {
   'invalid-request': 400, 'invalid-password': 400, 'key-conflict': 400, 'not-signed-in': 401, 'invalid-credentials': 401,
   'password-change-required': 403, 'forbidden': 403, 'read-only': 403, 'version-conflict': 409, 'too-long': 413, 'too-many-attempts': 429,
   'invalid-username': 400, 'invalid-name': 400, 'invalid-role': 400, 'own-account': 400, 'unknown-user': 404, 'username-taken': 409,
-  'workspace-exists': 409, 'workspace-full': 409, 'workspace-low-memory': 409, 'workspace-busy': 409, 'workspace-unknown-site': 409, 'workspace-unavailable': 503,
+  'workspace-exists': 409, 'workspace-full': 409, 'workspace-low-memory': 409, 'workspace-busy': 409, 'workspace-unknown-site': 409, 'workspace-unknown-slot': 404, 'workspace-slot-limit': 409, 'workspace-unavailable': 503,
+  'slot-quota-reached': 409, 'slot-occupied': 409,
   'not-found': 404, 'group-not-empty': 409, 'duplicate-name': 409, 'limit-reached': 409, 'invalid-file': 400,
   'sso-disabled': 403, 'sso-unavailable': 502, 'invalid-proxy': 400, 'invalid-email-config': 400,
 };
@@ -1585,6 +1591,216 @@ function create({ dir, siteId = 'default', now, workspaces = null }) {
       const state = site => (made ? { state: made.sites.find(entry => entry.id === site)?.state || 'missing' } : {});
       return { body: { sites: [...sites].sort(([a], [b]) => (a < b ? -1 : 1)).map(([site, employees]) => ({ site, employees, ...state(site) })), ...(workspaces ? { provisioned: true } : {}) } };
     },
+    // Quota-bounded multi-OpenWA container slot management (1 WhatsApp number per isolated OpenWA container).
+    // Only master holds provisioner credentials; agents may only inspect/create/release slots for their own site.
+    'GET /api/auth/wa-slots': async req => {
+      const actor = signedIn(req);
+      const quotaCfg = openwaSlots.readQuotaConfig(dir);
+      const readSiteAccountSlots = targetSite => {
+        const waFile = path.join(dir, `wa-${targetSite}.db`);
+        if (!fs.existsSync(waFile)) return [];
+        let wdb = null;
+        try {
+          wdb = new DatabaseSync(waFile, { readOnly: true });
+          wdb.exec('PRAGMA busy_timeout = 3000');
+          const cols = wdb.prepare('PRAGMA table_info(account)').all().map(c => c.name);
+          const hasSlot = cols.includes('slot');
+          const rows = wdb.prepare(hasSlot ? 'SELECT id, session, slot FROM account ORDER BY at, id' : 'SELECT id, session FROM account ORDER BY at, id').all();
+          return rows.map(r => ({ id: r.id, session: r.session, slot: openwaSlots.normalizeSlot(r.slot) || openwaSlots.PRIMARY_SLOT }));
+        } catch {
+          return [];
+        } finally {
+          try { wdb?.close(); } catch {}
+        }
+      };
+      const buildSiteView = (targetSite, wsEntry, roomInfo) => {
+        const accs = readSiteAccountSlots(targetSite);
+        const accsBySlot = new Map();
+        for (const a of accs) {
+          if (!accsBySlot.has(a.slot)) accsBySlot.set(a.slot, []);
+          accsBySlot.get(a.slot).push(a.id);
+        }
+        const wsSlotsMap = new Map((Array.isArray(wsEntry?.slots) ? wsEntry.slots : []).map(s => [s.slot, s]));
+        const slotSet = new Set([openwaSlots.PRIMARY_SLOT]);
+        for (const s of wsSlotsMap.keys()) slotSet.add(s);
+        for (const s of openwaSlots.discoverSlotEnvFiles(dir, targetSite)) slotSet.add(s);
+        for (const s of accsBySlot.keys()) slotSet.add(s);
+        const maxSlots = openwaSlots.effectiveMaxSlots(quotaCfg, targetSite);
+        const slots = [...slotSet].sort(openwaSlots.compareSlots).map(slot => {
+          const wsSlot = wsSlotsMap.get(slot) || null;
+          const n = openwaSlots.slotNames(targetSite, slot);
+          const envReady = wsSlot ? Boolean(wsSlot.envReady) : fs.existsSync(path.join(dir, n.settings));
+          const accountIds = accsBySlot.get(slot) || [];
+          const state = wsSlot?.state || (envReady ? 'ready' : 'missing');
+          const primary = openwaSlots.isPrimarySlot(slot);
+          return {
+            slot,
+            slotNum: openwaSlots.slotNumber(slot),
+            primary,
+            container: n.openwa,
+            state,
+            health: wsSlot?.health || '',
+            envReady,
+            ...(wsSlot?.reason ? { reason: wsSlot.reason } : {}),
+            accountCount: accountIds.length,
+            accountIds,
+            occupied: accountIds.length > 0,
+            shared: accountIds.length > 1,
+            removable: !primary && accountIds.length === 0 && !['starting', 'stopping', 'removing'].includes(state),
+          };
+        });
+        const existingCount = slots.filter(s => s.primary || s.state !== 'missing' || s.envReady).length;
+        const canCreate = Boolean(workspaces) && existingCount < maxSlots && (!roomInfo || roomInfo.canStartSlot !== false);
+        return {
+          siteId: targetSite,
+          workspaceState: wsEntry?.state || null,
+          maxSlots,
+          isCustomQuota: Object.hasOwn(quotaCfg.sites, targetSite),
+          usedSlots: existingCount,
+          accountCount: accs.length,
+          canCreate,
+          slots,
+        };
+      };
+
+      if (actor.role === 'agent') {
+        const targetSite = actor.site;
+        if (!SITE_ID.test(targetSite || '')) throw problem('forbidden');
+        const ws = workspaces && typeof workspaces.listSlots === 'function'
+          ? await workspaces.listSlots(targetSite).catch(() => null)
+          : null;
+        const view = buildSiteView(targetSite, ws, ws?.room || null);
+        return {
+          body: {
+            provisioned: Boolean(workspaces),
+            defaultMaxSlots: quotaCfg.defaultMaxSlots,
+            ...view,
+            room: ws?.room || null,
+          },
+        };
+      }
+
+      if (!['supervisor', 'admin', 'tech'].includes(actor.role)) throw problem('forbidden');
+      const wsAll = workspaces && typeof workspaces.listSlots === 'function'
+        ? await workspaces.listSlots().catch(() => null)
+        : null;
+      const wsBySite = new Map((wsAll?.sites || []).map(x => [x.id, x]));
+      const agentSites = new Map();
+      for (const account of auth.listUsers()) {
+        if (account.role !== 'agent' || !SITE_ID.test(account.site || '')) continue;
+        if (!agentSites.has(account.site)) agentSites.set(account.site, []);
+        agentSites.get(account.site).push({ username: account.username, name: account.name, disabled: Boolean(account.disabled) });
+      }
+      for (const sid of wsBySite.keys()) if (SITE_ID.test(sid) && !agentSites.has(sid)) agentSites.set(sid, []);
+      const sites = [...agentSites.entries()].sort(([a], [b]) => (a < b ? -1 : 1)).map(([sid, employees]) => ({
+        ...buildSiteView(sid, wsBySite.get(sid) || null, wsAll?.room || null),
+        disabled: employees.length > 0 && employees.every(e => e.disabled),
+        ...(actor.role === 'tech' ? {} : { employees }),
+      }));
+      return {
+        body: {
+          provisioned: Boolean(workspaces),
+          defaultMaxSlots: quotaCfg.defaultMaxSlots,
+          quotaVersion: quotaCfg.version,
+          updatedAt: quotaCfg.updatedAt,
+          updatedBy: quotaCfg.updatedBy,
+          room: wsAll?.room || null,
+          sites,
+        },
+      };
+    },
+    'POST /api/auth/wa-slots': async req => {
+      const actor = signedIn(req);
+      const body = await readJson(req);
+      let targetSite = '';
+      if (actor.role === 'agent') {
+        targetSite = actor.site;
+        if (body?.siteId && String(body.siteId).trim() !== targetSite) throw problem('forbidden');
+      } else if (['supervisor', 'admin', 'tech'].includes(actor.role)) {
+        targetSite = String(body?.siteId || '').trim();
+      } else {
+        throw problem('forbidden');
+      }
+      if (!SITE_ID.test(targetSite) || RESERVED.includes(targetSite)) throw problem('invalid-request');
+      if (!workspaces || typeof workspaces.createSlot !== 'function') throw problem('workspace-unavailable');
+      const requestedSlot = body?.slot !== undefined && body.slot !== null && body.slot !== ''
+        ? openwaSlots.normalizeSlot(body.slot)
+        : '';
+      if (body?.slot !== undefined && body.slot !== null && body.slot !== '' && (!requestedSlot || openwaSlots.isPrimarySlot(requestedSlot))) {
+        throw problem('invalid-request');
+      }
+      const quotaCfg = openwaSlots.readQuotaConfig(dir);
+      const maxSlots = openwaSlots.effectiveMaxSlots(quotaCfg, targetSite);
+      const current = typeof workspaces.listSlots === 'function'
+        ? await workspaces.listSlots(targetSite).catch(() => null)
+        : null;
+      const existingSlots = new Set([openwaSlots.PRIMARY_SLOT]);
+      for (const s of (current?.slots || [])) {
+        if (s.primary || s.state !== 'missing' || s.envReady) existingSlots.add(s.slot);
+      }
+      for (const s of openwaSlots.discoverSlotEnvFiles(dir, targetSite)) existingSlots.add(s);
+      if (existingSlots.size >= maxSlots) {
+        throw problem('slot-quota-reached', { maxSlots, usedSlots: existingSlots.size });
+      }
+      const created = await workspaces.createSlot(targetSite, requestedSlot);
+      console.log(`site wa-slot created by=${actor.username} role=${actor.role} site=${targetSite} slot=${created.slot}`);
+      return {
+        status: 202,
+        body: { ok: true, siteId: targetSite, slot: created.slot, state: created.state || 'starting', maxSlots },
+      };
+    },
+    'POST /api/auth/wa-slots/remove': async req => {
+      const actor = signedIn(req);
+      const body = await readJson(req);
+      const slot = openwaSlots.normalizeSlot(body?.slot);
+      if (!slot || openwaSlots.isPrimarySlot(slot)) throw problem('invalid-request');
+      let targetSite = '';
+      if (actor.role === 'agent') {
+        targetSite = actor.site;
+        if (body?.siteId && String(body.siteId).trim() !== targetSite) throw problem('forbidden');
+      } else if (['supervisor', 'admin', 'tech'].includes(actor.role)) {
+        targetSite = String(body?.siteId || '').trim();
+      } else {
+        throw problem('forbidden');
+      }
+      if (!SITE_ID.test(targetSite) || RESERVED.includes(targetSite)) throw problem('invalid-request');
+      if (!workspaces || typeof workspaces.removeSlot !== 'function') throw problem('workspace-unavailable');
+      if (actor.role === 'agent') {
+        const waFile = path.join(dir, `wa-${targetSite}.db`);
+        if (fs.existsSync(waFile)) {
+          let wdb = null;
+          let count = 0;
+          try {
+            wdb = new DatabaseSync(waFile, { readOnly: true });
+            wdb.exec('PRAGMA busy_timeout = 3000');
+            const cols = wdb.prepare('PRAGMA table_info(account)').all().map(c => c.name);
+            if (cols.includes('slot')) {
+              count = Number(wdb.prepare("SELECT COUNT(*) AS c FROM account WHERE COALESCE(NULLIF(slot, ''), '1') = ?").get(slot)?.c || 0);
+            }
+          } catch {} finally { try { wdb?.close(); } catch {} }
+          if (count > 0) throw problem('slot-occupied');
+        }
+      }
+      const removed = await workspaces.removeSlot(targetSite, slot);
+      console.log(`site wa-slot removed by=${actor.username} role=${actor.role} site=${targetSite} slot=${slot}`);
+      return {
+        body: { ok: true, siteId: targetSite, slot, state: 'removed', signedOut: removed?.signedOut ?? null },
+      };
+    },
+    'PUT /api/auth/wa-slots/quota': async req => {
+      const actor = signedIn(req);
+      if (!['supervisor', 'admin', 'tech'].includes(actor.role)) throw problem('forbidden');
+      const body = await readJson(req);
+      if (!body || typeof body !== 'object' || Array.isArray(body)) throw problem('invalid-request');
+      let updated;
+      try {
+        updated = openwaSlots.updateQuotaConfig(dir, body, { by: actor.username });
+      } catch (err) {
+        throw problem('invalid-request', { message: err?.message || '配额参数无效' });
+      }
+      console.log(`site wa-slot quota updated by=${actor.username} role=${actor.role} default=${updated.defaultMaxSlots}`);
+      return { body: { ok: true, quota: updated } };
+    },
     // Lightweight cross-site operations summary for supervisors and administrators (split-compatible, read-only).
     'GET /api/auth/sites/overview': async req => {
       const actor = manager(req);
@@ -1803,7 +2019,11 @@ function create({ dir, siteId = 'default', now, workspaces = null }) {
         if (!grouped.has(account.site)) grouped.set(account.site, []);
         grouped.get(account.site).push({ disabled: account.disabled });
       }
-      const made = workspaces ? await workspaces.list().catch(() => null) : null;
+      const [made, madeSlots] = await Promise.all([
+        workspaces ? workspaces.list().catch(() => null) : Promise.resolve(null),
+        workspaces && typeof workspaces.listSlots === 'function' ? workspaces.listSlots().catch(() => null) : Promise.resolve(null),
+      ]);
+      const quotaCfgAll = openwaSlots.readQuotaConfig(dir);
       const proxyCfgAll = openwaProxy.readConfig(dir);
       const fileSize = fp => { try { return fs.statSync(fp).size; } catch { return 0; } };
 
@@ -1865,7 +2085,13 @@ function create({ dir, siteId = 'default', now, workspaces = null }) {
           try {
             wdb = new DatabaseSync(waFile, { readOnly: true });
             wdb.exec('PRAGMA busy_timeout = 5000');
-            activeAccounts = wdb.prepare('SELECT id, session FROM account').all();
+            const accCols = wdb.prepare('PRAGMA table_info(account)').all().map(c => c.name);
+            const hasSlotCol = accCols.includes('slot');
+            activeAccounts = wdb.prepare(hasSlotCol ? 'SELECT id, session, slot FROM account' : 'SELECT id, session FROM account').all().map(r => ({
+              id: r.id,
+              session: r.session,
+              slot: openwaSlots.normalizeSlot(r.slot) || openwaSlots.PRIMARY_SLOT,
+            }));
             accountCount = activeAccounts.length;
             const cols = wdb.prepare('PRAGMA table_info(chat)').all().map(c => c.name);
             const hasDeep = cols.includes('deep_synced');
@@ -1877,6 +2103,32 @@ function create({ dir, siteId = 'default', now, workspaces = null }) {
             eventCount = Number(wdb.prepare('SELECT COUNT(*) AS c FROM event').get()?.c) || 0;
           } catch {} finally { try { wdb?.close(); } catch {} }
         }
+        const wsSlotEntry = madeSlots?.sites?.find(x => x.id === id) || null;
+        const slotSet = new Set([openwaSlots.PRIMARY_SLOT]);
+        for (const s of (wsSlotEntry?.slots || [])) slotSet.add(s.slot);
+        for (const s of openwaSlots.discoverSlotEnvFiles(dir, id)) slotSet.add(s);
+        for (const a of activeAccounts) slotSet.add(a.slot);
+        const slotList = [...slotSet].sort(openwaSlots.compareSlots).map(slot => {
+          const wsInfo = wsSlotEntry?.slots?.find(x => x.slot === slot) || null;
+          const pKey = openwaSlots.makeProxyKey(id, slot);
+          const rec = pKey ? (proxyCfgAll.sites[pKey] || null) : null;
+          const rt = openwaProxy.readRuntimeState(dir, id, slot);
+          return {
+            slot,
+            slotNum: openwaSlots.slotNumber(slot),
+            primary: openwaSlots.isPrimarySlot(slot),
+            state: wsInfo?.state || (fs.existsSync(path.join(dir, openwaSlots.slotNames(id, slot).settings)) ? 'ready' : 'missing'),
+            accountCount: activeAccounts.filter(a => a.slot === slot).length,
+            proxy: rec ? {
+              enabled: Boolean(rec.enabled),
+              forceDirect: Boolean(rec.forceDirect),
+              protocol: rec.protocol,
+              activeMode: rt?.activeMode || (rec.enabled && !rec.forceDirect ? 'proxy' : 'direct'),
+              egressIp: rt?.egressIp || null,
+            } : null,
+          };
+        });
+        const activeSlotCount = slotList.filter(s => s.primary || s.state !== 'missing').length;
         const pRec = proxyCfgAll.sites[id] || null;
         const pRt = openwaProxy.readRuntimeState(dir, id);
         const proxySummary = pRec ? {
@@ -1899,6 +2151,9 @@ function create({ dir, siteId = 'default', now, workspaces = null }) {
           waStatus,
           accountCount,
           onlineAccounts,
+          slotCount: activeSlotCount,
+          maxSlots: openwaSlots.effectiveMaxSlots(quotaCfgAll, id),
+          slots: slotList,
           totalChats,
           importedChats,
           deepSyncedChats,
@@ -1939,22 +2194,30 @@ function create({ dir, siteId = 'default', now, workspaces = null }) {
         if (!accs.length) return;
 
         let states = null;
-        const envPath = path.join(dir, `openwa-${entry.siteId}.env`);
-        const env = (!entry.disabled && (!entry.workspaceState || entry.workspaceState === 'ready')) ? readEnvKV(envPath) : null;
-        if (env?.OPENWA_BASE_URL && env?.OPENWA_API_KEY) {
-          try {
-            const res = await fetch(`${env.OPENWA_BASE_URL.replace(/\/$/, '')}/api/sessions`, {
-              headers: { 'X-API-Key': env.OPENWA_API_KEY },
-              signal: AbortSignal.timeout(2500),
-            });
-            if (res.ok) {
-              const list = await res.json();
-              if (Array.isArray(list)) {
-                const byId = new Map(list.map(s => [s.id, s]));
-                states = accs.map(a => mapLiveSession(byId.get(a.session)?.status));
+        if (!entry.disabled && (!entry.workspaceState || entry.workspaceState === 'ready')) {
+          const accSlots = [...new Set(accs.map(a => a.slot || openwaSlots.PRIMARY_SLOT))];
+          const bySlotSessions = new Map();
+          await Promise.all(accSlots.map(async slot => {
+            const sn = openwaSlots.slotNames(entry.siteId, slot);
+            const env = sn ? readEnvKV(path.join(dir, sn.settings)) : null;
+            if (!env?.OPENWA_BASE_URL || !env?.OPENWA_API_KEY) return;
+            try {
+              const res = await fetch(`${env.OPENWA_BASE_URL.replace(/\/$/, '')}/api/sessions`, {
+                headers: { 'X-API-Key': env.OPENWA_API_KEY },
+                signal: AbortSignal.timeout(2500),
+              });
+              if (res.ok) {
+                const list = await res.json();
+                if (Array.isArray(list)) bySlotSessions.set(slot, new Map(list.map(s => [s.id, s])));
               }
-            }
-          } catch {}
+            } catch {}
+          }));
+          if (bySlotSessions.size > 0) {
+            states = accs.map(a => {
+              const map = bySlotSessions.get(a.slot || openwaSlots.PRIMARY_SLOT);
+              return map ? mapLiveSession(map.get(a.session)?.status) : 'reconnect';
+            });
+          }
         }
 
         // Fallback to local wa-<id>.db events when OpenWA container is stopped or unreachable (e.g. local/unit tests).
@@ -2024,6 +2287,8 @@ function create({ dir, siteId = 'default', now, workspaces = null }) {
           ops: {
             provisioned: Boolean(workspaces),
             room: made?.room || null,
+            openwaRoom: madeSlots?.room || null,
+            defaultMaxSlots: quotaCfgAll.defaultMaxSlots,
             sites: opsSites,
           },
           runtime: {
@@ -2216,7 +2481,7 @@ function create({ dir, siteId = 'default', now, workspaces = null }) {
         return { status: 200, body: { ok: false, error: err?.message || '连接独立认证服务失败' } };
       }
     },
-    // Tech Ops Console: per-site static residential egress proxy management with automatic failover to datacenter IP.
+    // Tech Ops Console: per-site & per-slot static residential egress proxy management with automatic failover to datacenter IP.
     // Strictly zero customer PII, phone numbers, or plaintext passwords returned/logged.
     'GET /api/site/tech/proxies': async req => {
       const actor = techOperator(req);
@@ -2225,7 +2490,10 @@ function create({ dir, siteId = 'default', now, workspaces = null }) {
       const refreshIp = q.get('refreshIp') === '1';
       const relayPort = Number(process.env.WA_SCRM_EGRESS_PROXY_PORT || openwaProxy.DEFAULT_RELAY_PORT);
       const cfg = openwaProxy.readConfig(dir);
-      const made = workspaces ? await workspaces.list().catch(() => null) : null;
+      const [made, madeSlots] = await Promise.all([
+        workspaces ? workspaces.list().catch(() => null) : Promise.resolve(null),
+        workspaces && typeof workspaces.listSlots === 'function' ? workspaces.listSlots().catch(() => null) : Promise.resolve(null),
+      ]);
       const grouped = new Map();
       for (const account of auth.listUsers()) {
         if (account.role !== 'agent' || !SITE_ID.test(account.site || '')) continue;
@@ -2237,37 +2505,70 @@ function create({ dir, siteId = 'default', now, workspaces = null }) {
           if (SITE_ID.test(ws.id || '') && !grouped.has(ws.id)) grouped.set(ws.id, []);
         }
       }
-      for (const sid of Object.keys(cfg.sites)) {
-        if (SITE_ID.test(sid) && !grouped.has(sid)) grouped.set(sid, []);
+      for (const rawKey of Object.keys(cfg.sites)) {
+        const parsed = openwaSlots.parseProxyKey(rawKey);
+        if (parsed && SITE_ID.test(parsed.siteId) && !grouped.has(parsed.siteId)) grouped.set(parsed.siteId, []);
       }
       const siteIds = [...grouped.keys()].sort((a, b) => (a < b ? -1 : 1));
+      const inspectOneSlot = async (id, slot, disabled, wsState, slotState) => {
+        const pKey = openwaSlots.makeProxyKey(id, slot);
+        const sn = openwaSlots.slotNames(id, slot);
+        const slotPort = openwaProxy.relayPortForSlot(slot, relayPort);
+        const rec = cfg.sites[pKey] || null;
+        const runtime = openwaProxy.readRuntimeState(dir, id, slot);
+        const probeOpenwa = !disabled && (!wsState || wsState === 'ready') && (!slotState || slotState === 'ready');
+        const creds = openwaProxy.readSiteOpenwaCreds(dir, id, slot);
+        const openwa = probeOpenwa
+          ? await openwaProxy.inspectOpenwaSiteProxy({ dir, siteId: id, slot, relayPort, timeoutMs: 2500 }).catch(() => ({ configured: false, reachable: false, hasAdminKey: false, slot, relayPort: slotPort, sessions: [] }))
+          : { configured: Boolean(creds.baseUrl), reachable: false, hasAdminKey: Boolean(creds.adminKey), slot, relayPort: slotPort, sessions: [] };
+        const hasUnboundActive = Boolean(rec?.enabled && openwa.sessions.some(s => s.active && !s.boundToRelay));
+        const hasStaleBoundActive = Boolean((!rec || !rec.enabled) && openwa.sessions.some(s => s.active && s.boundToRelay));
+        return {
+          siteId: id,
+          slot,
+          slotNum: openwaSlots.slotNumber(slot),
+          primary: openwaSlots.isPrimarySlot(slot),
+          proxyKey: pKey,
+          container: sn.openwa,
+          disabled,
+          workspaceState: wsState,
+          slotState: slotState || (openwa.configured ? 'ready' : 'missing'),
+          relayPort: slotPort,
+          relayUrl: openwaProxy.relayUrlForSlot(id, slot, relayPort),
+          config: openwaProxy.publicSiteConfig(rec),
+          runtime,
+          openwa,
+          needsReconnect: hasUnboundActive || hasStaleBoundActive,
+        };
+      };
       const [dcInfo, siteItems] = await Promise.all([
         skipIp ? Promise.resolve({ ip: null, checkedAt: null, cached: false }) : openwaProxy.getDatacenterBaselineIp({ force: refreshIp, timeoutMs: 3500 }).catch(() => ({ ip: null, checkedAt: null, cached: false })),
         Promise.all(siteIds.map(async id => {
           const emps = grouped.get(id) || [];
           const disabled = emps.length > 0 && emps.every(e => e.disabled);
           const wsState = made ? (made.sites.find(x => x.id === id)?.state || 'missing') : null;
-          const rec = cfg.sites[id] || null;
-          const runtime = openwaProxy.readRuntimeState(dir, id);
-          const probeOpenwa = !disabled && (!wsState || wsState === 'ready');
-          const openwa = probeOpenwa
-            ? await openwaProxy.inspectOpenwaSiteProxy({ dir, siteId: id, relayPort, timeoutMs: 2500 }).catch(() => ({ configured: false, reachable: false, hasAdminKey: false, sessions: [] }))
-            : { configured: Boolean(openwaProxy.readSiteOpenwaCreds(dir, id).baseUrl), reachable: false, hasAdminKey: Boolean(openwaProxy.readSiteOpenwaCreds(dir, id).adminKey), sessions: [] };
-          const hasUnboundActive = Boolean(rec?.enabled && openwa.sessions.some(s => s.active && !s.boundToRelay));
-          const hasStaleBoundActive = Boolean((!rec || !rec.enabled) && openwa.sessions.some(s => s.active && s.boundToRelay));
+          const wsSlotEntry = madeSlots?.sites?.find(x => x.id === id) || null;
+          const slotSet = new Set([openwaSlots.PRIMARY_SLOT]);
+          for (const s of (wsSlotEntry?.slots || [])) slotSet.add(s.slot);
+          for (const s of openwaSlots.discoverSlotEnvFiles(dir, id)) slotSet.add(s);
+          for (const rawKey of Object.keys(cfg.sites)) {
+            const parsed = openwaSlots.parseProxyKey(rawKey);
+            if (parsed && parsed.siteId === id) slotSet.add(parsed.slot);
+          }
+          const orderedSlots = [...slotSet].sort(openwaSlots.compareSlots);
+          const slotItems = await Promise.all(orderedSlots.map(slot => {
+            const st = wsSlotEntry?.slots?.find(x => x.slot === slot)?.state || null;
+            return inspectOneSlot(id, slot, disabled, wsState, st);
+          }));
+          const primary = slotItems[0];
           return {
-            siteId: id,
-            disabled,
-            workspaceState: wsState,
-            relayUrl: openwaProxy.relayUrlForSite(id, relayPort),
-            config: openwaProxy.publicSiteConfig(rec),
-            runtime,
-            openwa,
-            needsReconnect: hasUnboundActive || hasStaleBoundActive,
+            ...primary,
+            slots: slotItems,
           };
         })),
       ]);
-      console.log(`site tech proxies read user=${actor.username} sites=${siteItems.length}`);
+      const flatSlots = siteItems.flatMap(s => s.slots || []);
+      console.log(`site tech proxies read user=${actor.username} sites=${siteItems.length} slots=${flatSlots.length}`);
       return {
         body: {
           version: cfg.version,
@@ -2278,6 +2579,7 @@ function create({ dir, siteId = 'default', now, workspaces = null }) {
           datacenterIp: dcInfo.ip,
           datacenterIpCheckedAt: dcInfo.checkedAt,
           sites: siteItems,
+          slots: flatSlots,
         },
       };
     },
@@ -2289,6 +2591,7 @@ function create({ dir, siteId = 'default', now, workspaces = null }) {
 
       let cfg = openwaProxy.readConfig(dir);
       let savedSite = undefined;
+      let savedTarget = null;
       let openwaSync = null;
 
       if (body.global && typeof body.global === 'object' && !Array.isArray(body.global)) {
@@ -2297,10 +2600,11 @@ function create({ dir, siteId = 'default', now, workspaces = null }) {
       }
 
       if (body.siteId !== undefined) {
-        const sid = String(body.siteId || '').trim();
-        if (!SITE_ID.test(sid)) throw problem('invalid-request');
+        const target = openwaProxy.resolveTargetKey(String(body.siteId || '').trim(), body.slot);
+        if (!target) throw problem('invalid-request');
+        savedTarget = target;
         try {
-          const updated = openwaProxy.updateSiteConfig(dir, sid, body, { by: actor.username });
+          const updated = openwaProxy.updateSiteConfig(dir, target.siteId, body, { by: actor.username, slot: target.slot });
           cfg = updated.config;
           savedSite = updated.site;
         } catch (err) {
@@ -2309,13 +2613,14 @@ function create({ dir, siteId = 'default', now, workspaces = null }) {
         if (body.syncOpenwa !== false) {
           openwaSync = await openwaProxy.syncOpenwaSiteProxy({
             dir,
-            siteId: sid,
+            siteId: target.siteId,
+            slot: target.slot,
             bindRelay: Boolean(savedSite?.enabled),
             reconnectActive: Boolean(body.reconnectActive),
             relayPort,
           }).catch(err => ({ ok: false, error: openwaProxy.sanitizeErrorText(err?.message) }));
         }
-        console.log(`site tech proxy updated by=${actor.username} site=${sid} state=${!savedSite ? 'removed' : (savedSite.enabled ? (savedSite.forceDirect ? 'force-direct' : 'enabled') : 'disabled')} proto=${savedSite?.protocol || '-'} synced=${openwaSync?.ok ? 'yes' : 'no'}`);
+        console.log(`site tech proxy updated by=${actor.username} site=${target.key} state=${!savedSite ? 'removed' : (savedSite.enabled ? (savedSite.forceDirect ? 'force-direct' : 'enabled') : 'disabled')} proto=${savedSite?.protocol || '-'} synced=${openwaSync?.ok ? 'yes' : 'no'}`);
       }
 
       return {
@@ -2325,7 +2630,7 @@ function create({ dir, siteId = 'default', now, workspaces = null }) {
           updatedAt: cfg.updatedAt,
           updatedBy: cfg.updatedBy,
           global: cfg.global,
-          ...(body.siteId !== undefined ? { siteId: String(body.siteId).trim(), config: openwaProxy.publicSiteConfig(savedSite), openwaSync } : {}),
+          ...(savedTarget ? { siteId: savedTarget.siteId, slot: savedTarget.slot, proxyKey: savedTarget.key, config: openwaProxy.publicSiteConfig(savedSite), openwaSync } : {}),
         },
       };
     },
@@ -2345,8 +2650,8 @@ function create({ dir, siteId = 'default', now, workspaces = null }) {
         return { body: { ...res, mode: 'direct' } };
       }
 
-      const sid = body?.siteId ? String(body.siteId).trim() : '';
-      const saved = sid && SITE_ID.test(sid) ? cfg.sites[sid] : null;
+      const target = body?.siteId ? openwaProxy.resolveTargetKey(String(body.siteId).trim(), body?.slot) : null;
+      const saved = target ? cfg.sites[target.key] : null;
       let endpoint;
       try {
         let parsed = null;
@@ -2381,7 +2686,7 @@ function create({ dir, siteId = 'default', now, workspaces = null }) {
           : openwaProxy.getDatacenterBaselineIp({ timeoutMs: 3500 }).catch(() => ({ ip: null })),
       ]);
       const ipChanged = Boolean(probeRes.egressIp && dcInfo.ip && probeRes.egressIp !== dcInfo.ip);
-      console.log(`site tech proxy test by=${actor.username} site=${sid || '-'} proto=${endpoint.protocol} ok=${probeRes.ok ? 1 : 0} ms=${probeRes.latencyMs}`);
+      console.log(`site tech proxy test by=${actor.username} site=${target?.key || '-'} proto=${endpoint.protocol} ok=${probeRes.ok ? 1 : 0} ms=${probeRes.latencyMs}`);
       return {
         body: {
           ...probeRes,
@@ -2396,45 +2701,47 @@ function create({ dir, siteId = 'default', now, workspaces = null }) {
     'POST /api/site/tech/proxies/apply': async req => {
       const actor = techOperator(req);
       const body = await readJson(req);
-      const sid = String(body?.siteId || '').trim();
-      if (!SITE_ID.test(sid)) throw problem('invalid-request');
+      const target = openwaProxy.resolveTargetKey(String(body?.siteId || '').trim(), body?.slot);
+      if (!target) throw problem('invalid-request');
       const action = String(body?.action || 'reconnect_sessions').trim();
       const relayPort = Number(process.env.WA_SCRM_EGRESS_PROXY_PORT || openwaProxy.DEFAULT_RELAY_PORT);
 
       if (action === 'drop_direct_tunnels') {
-        const nonce = openwaProxy.bumpDropDirectNonce(dir, sid, { by: actor.username });
-        console.log(`site tech proxy drop-direct by=${actor.username} site=${sid} nonce=${nonce ?? 0}`);
-        return { body: { ok: nonce !== null, siteId: sid, action, nonce, message: nonce !== null ? '已下发断开旧直连隧道指令（约 2 秒内生效，WA 将无缝重连住宅 IP）' : '该子站未配置代理' } };
+        const nonce = openwaProxy.bumpDropDirectNonce(dir, target.siteId, { by: actor.username, slot: target.slot });
+        console.log(`site tech proxy drop-direct by=${actor.username} site=${target.key} nonce=${nonce ?? 0}`);
+        return { body: { ok: nonce !== null, siteId: target.siteId, slot: target.slot, proxyKey: target.key, action, nonce, message: nonce !== null ? '已下发断开旧直连隧道指令（约 2 秒内生效，WA 将无缝重连住宅 IP）' : '该容器槽位未配置代理' } };
       }
       if (action === 'clear_proxy') {
         const doRemove = body?.remove === true;
         const doReconnect = Boolean(body?.reconnectActive);
         const cfg = openwaProxy.readConfig(dir);
-        if (cfg.sites[sid]) {
-          openwaProxy.updateSiteConfig(dir, sid, doRemove ? { remove: true } : { enabled: false }, { by: actor.username });
+        if (cfg.sites[target.key]) {
+          openwaProxy.updateSiteConfig(dir, target.siteId, doRemove ? { remove: true } : { enabled: false }, { by: actor.username, slot: target.slot });
         }
         const openwaSync = await openwaProxy.syncOpenwaSiteProxy({
           dir,
-          siteId: sid,
+          siteId: target.siteId,
+          slot: target.slot,
           bindRelay: false,
           reconnectActive: doReconnect,
           relayPort,
         }).catch(err => ({ ok: false, error: openwaProxy.sanitizeErrorText(err?.message) }));
-        console.log(`site tech proxy clear by=${actor.username} site=${sid} remove=${doRemove ? 1 : 0} reconnect=${doReconnect ? 1 : 0}`);
-        return { body: { ok: true, siteId: sid, action, openwaSync } };
+        console.log(`site tech proxy clear by=${actor.username} site=${target.key} remove=${doRemove ? 1 : 0} reconnect=${doReconnect ? 1 : 0}`);
+        return { body: { ok: true, siteId: target.siteId, slot: target.slot, proxyKey: target.key, action, openwaSync } };
       }
       if (action === 'bind_only' || action === 'reconnect_sessions') {
         const cfg = openwaProxy.readConfig(dir);
-        const rec = cfg.sites[sid] || null;
+        const rec = cfg.sites[target.key] || null;
         const openwaSync = await openwaProxy.syncOpenwaSiteProxy({
           dir,
-          siteId: sid,
+          siteId: target.siteId,
+          slot: target.slot,
           bindRelay: Boolean(rec?.enabled),
           reconnectActive: action === 'reconnect_sessions',
           relayPort,
         }).catch(err => ({ ok: false, error: openwaProxy.sanitizeErrorText(err?.message) }));
-        console.log(`site tech proxy ${action} by=${actor.username} site=${sid} ok=${openwaSync?.ok ? 1 : 0} updated=${openwaSync?.updatedCount ?? 0} restarted=${openwaSync?.restartedCount ?? 0}`);
-        return { body: { ok: Boolean(openwaSync?.ok), siteId: sid, action, openwaSync } };
+        console.log(`site tech proxy ${action} by=${actor.username} site=${target.key} ok=${openwaSync?.ok ? 1 : 0} updated=${openwaSync?.updatedCount ?? 0} restarted=${openwaSync?.restartedCount ?? 0}`);
+        return { body: { ok: Boolean(openwaSync?.ok), siteId: target.siteId, slot: target.slot, proxyKey: target.key, action, openwaSync } };
       }
       throw problem('invalid-request');
     },

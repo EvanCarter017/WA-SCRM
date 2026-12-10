@@ -324,18 +324,19 @@
 .openwa-panel-head { display:flex; justify-content:space-between; align-items:flex-start; gap:8px; padding:16px 20px; }
 .openwa-panel-head .fid-heading { margin:0; }
 .openwa-panel-head .tag { white-space:nowrap; flex-shrink:0; }
-.fid-numbers-table { min-width:820px; }
+.fid-numbers-table { min-width:980px; }
 .fid-numbers-table th,.fid-numbers-table td { text-align:center; }
 .fid-numbers-table th { height:39px; font-size:13px; font-weight:650; }
 .fid-numbers-table td { height:64px; padding-inline:8px; }
 .fid-numbers-table td.fid-large-empty { height:175px; text-align:center; }
-.fid-numbers-table col:nth-child(1) { width:21%; }
-.fid-numbers-table col:nth-child(2) { width:10%; }
-.fid-numbers-table col:nth-child(3) { width:9%; }
-.fid-numbers-table col:nth-child(4) { width:19%; }
-.fid-numbers-table col:nth-child(5) { width:6%; }
-.fid-numbers-table col:nth-child(6) { width:11%; }
-.fid-numbers-table col:nth-child(7) { width:24%; }
+.fid-numbers-table col:nth-child(1) { width:16%; }
+.fid-numbers-table col:nth-child(2) { width:8%; }
+.fid-numbers-table col:nth-child(3) { width:17%; }
+.fid-numbers-table col:nth-child(4) { width:7%; }
+.fid-numbers-table col:nth-child(5) { width:14%; }
+.fid-numbers-table col:nth-child(6) { width:5%; }
+.fid-numbers-table col:nth-child(7) { width:8%; }
+.fid-numbers-table col:nth-child(8) { width:25%; }
 .openwa-row-meta { display:block; color:var(--color-text-muted); margin-top:3px; font-size:12px; }
 .openwa-row-actions { display:flex; justify-content:center; align-items:center; gap:5px; flex-wrap:wrap; }
 .openwa-row-actions .fid-btn { min-height:30px; padding:0 8px; font-size:12px; }
@@ -478,7 +479,7 @@
   .fidelity .fid-wa .inbox-layout { display:flex; min-height:0; height:calc(100dvh - 78px); }
   .openwa-panel-head { padding:12px; }
   .fid-numbers-table { min-width:0; }
-  .fid-numbers-table colgroup,.fid-numbers-table tr>:nth-child(n+3):nth-child(-n+6) { display:none; }
+  .fid-numbers-table colgroup,.fid-numbers-table tr>:nth-child(n+3):nth-child(-n+7) { display:none; }
   .fid-numbers-table th:first-child { width:44%; }
   .fid-numbers-table th:nth-child(2) { width:21%; }
   .fid-numbers-table th,.fid-numbers-table td { padding-inline:8px; }
@@ -5182,6 +5183,8 @@ dialog.crm2-picker-dialog::backdrop { background:rgba(15,23,42,.46); backdrop-fi
 }
 
 /* Tech Ops: per-site static residential egress proxy console (/tech/proxies) */
+.fid-master-table.tech-ops-table { table-layout: auto; min-width: 1020px; }
+.fid-master-table.tech-ops-table th, .fid-master-table.tech-ops-table td { white-space: nowrap; padding-inline: 10px; }
 .tech-px-cell { display: inline-flex; align-items: center; gap: 6px; flex-wrap: nowrap; }
 .tech-px-linkbtn { min-height: 22px; padding: 0 7px; font-size: 11px; }
 .tech-px-kpis { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; }
@@ -6746,3 +6749,32 @@ dialog.crm2-picker-dialog::backdrop { background:rgba(15,23,42,.46); backdrop-fi
 @media (max-width: 960px) {
   .crm2-pii-switches { grid-template-columns: 1fr; }
 }
+
+/* ---- Multi-OpenWA Container Isolation (Slot Pills, Quota & Idle Slots) ---- */
+.openwa-quota-chip { display: inline-flex; align-items: center; gap: 6px; padding: 5px 11px; border-radius: 999px; background: #eff6ff; border: 1px solid #bfdbfe; color: #1d4ed8; font-size: 12.5px; font-weight: 500; }
+.openwa-quota-chip .icon { width: 14px; height: 14px; }
+.openwa-quota-chip.is-full { background: #fef3c7; border-color: #fde68a; color: #92400e; }
+.openwa-slot-cell { display: inline-flex; align-items: center; justify-content: center; gap: 5px; flex-wrap: wrap; }
+.openwa-slot-pill { display: inline-flex; align-items: center; gap: 4px; padding: 2px 8px; border-radius: 6px; background: #eef2ff; border: 1px solid #c7d2fe; color: #3730a3; font-size: 11.5px; font-weight: 600; white-space: nowrap; }
+.openwa-slot-pill.is-warn { background: #fef3c7; border-color: #fcd34d; color: #92400e; }
+.openwa-egress-chip { display: inline-flex; align-items: center; gap: 4px; padding: 2px 8px; border-radius: 999px; font-size: 11.5px; font-weight: 500; white-space: nowrap; }
+.openwa-egress-chip.is-ok { background: #dcfce7; color: #166534; }
+.openwa-egress-chip.is-warn { background: #fef3c7; color: #92400e; }
+.openwa-egress-chip.is-danger { background: #fee2e2; color: #991b1b; }
+.openwa-egress-chip.is-muted { background: #f1f5f9; color: #64748b; }
+.openwa-idle-slots { margin-top: 14px; padding: 12px 16px; border-top: 1px solid #e5ebf4; background: #f8fafc; border-radius: 0 0 12px 12px; }
+.openwa-idle-slots-head { display: flex; align-items: baseline; gap: 10px; flex-wrap: wrap; margin-bottom: 10px; }
+.openwa-idle-slots-head strong { font-size: 13px; color: #0f172a; }
+.openwa-idle-slots-head span { font-size: 12px; color: #64748b; }
+.openwa-idle-slots-list { display: flex; flex-direction: column; gap: 8px; }
+.openwa-idle-slot-card { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; padding: 9px 12px; background: #ffffff; border: 1px solid #dde5f0; border-radius: 9px; }
+.openwa-idle-slot-info, .openwa-idle-slot-ops { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.openwa-pair-slot-note { margin-top: 4px; font-size: 12.5px; color: #1d4ed8; }
+.tech-px-slot-tag { display: inline-flex; align-items: center; gap: 4px; padding: 2px 7px; border-radius: 6px; background: #eef2ff; border: 1px solid #c7d2fe; color: #3730a3; font-size: 11.5px; font-weight: 600; }
+.ms-slot-badge { display: inline-flex; align-items: center; gap: 4px; padding: 2px 7px; border-radius: 6px; background: #f1f5f9; color: #334155; font-size: 11.5px; font-weight: 600; margin-left: 6px; }
+.ms-slot-badge.is-multi { background: #eef2ff; color: #3730a3; }
+.ms-slot-list { display: flex; flex-direction: column; gap: 8px; margin: 12px 0; }
+.ms-slot-row { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; padding: 9px 12px; border-radius: 9px; border: 1px solid #e2e8f0; background: #f8fafc; }
+.ms-slot-row-left { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; font-size: 12.5px; }
+.ms-slot-quota-bar { display: flex; align-items: flex-end; gap: 10px; flex-wrap: wrap; padding: 10px 12px; border-radius: 9px; border: 1px solid #dde5f0; background: #ffffff; }
+.ms-slot-quota-bar label { display: flex; flex-direction: column; gap: 4px; font-size: 12px; color: #334155; font-weight: 500; }

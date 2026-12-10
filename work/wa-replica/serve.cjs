@@ -29,14 +29,17 @@ const port = Number(process.argv[2] || 56141);
 const site = process.env.WA_SCRM_DATA_DIR
   ? require('./site-api.cjs').create({ dir: process.env.WA_SCRM_DATA_DIR, siteId: process.env.WA_SCRM_SITE_ID || 'default', workspaces: require('./site-provisioner.cjs').clientFromEnv() })
   : null;
-const waLink = site ? require('./openwa-link.cjs').create({ dir: process.env.WA_SCRM_DATA_DIR, siteId: site.siteId, site }) : null;
 const egressProxyPort = Number(process.env.WA_SCRM_EGRESS_PROXY_PORT || 0);
+const isolateOpenwaSlots = process.env.WA_SCRM_OPENWA_ISOLATE_SLOTS === '0'
+  ? false
+  : (process.env.WA_SCRM_OPENWA_ISOLATE_SLOTS === '1' || Boolean(site && egressProxyPort > 0 && site.siteId !== 'master' && site.siteId !== 'default'));
+const waLink = site ? require('./openwa-link.cjs').create({ dir: process.env.WA_SCRM_DATA_DIR, siteId: site.siteId, site, isolateSlots: isolateOpenwaSlots }) : null;
 const egressRelay = site && egressProxyPort > 0 && site.siteId !== 'master' && site.siteId !== 'default'
-  ? require('./openwa-proxy.cjs').createSiteEgressRelay({
+  ? require('./openwa-proxy.cjs').createMultiSlotEgressRelay({
       dir: process.env.WA_SCRM_DATA_DIR,
       siteId: site.siteId,
       host: process.env.WA_SCRM_LISTEN || '127.0.0.1',
-      port: egressProxyPort,
+      basePort: egressProxyPort,
     })
   : null;
 if (egressRelay) {

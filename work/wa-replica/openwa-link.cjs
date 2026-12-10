@@ -50,6 +50,7 @@ const { DatabaseSync } = require('node:sqlite');
 const { parseEnv, transcribeAudio } = require('./ai-relay.cjs');
 const { syncWaActivity } = require('./crm-hub-sync-bridge.cjs');
 const openwaProxy = require('./openwa-proxy.cjs');
+const openwaSlots = require('./openwa-slots.cjs');
 const piiGuard = require('./pii-guard.cjs');
 
 const MAX_BODY = 16 * 1024;
@@ -149,8 +150,8 @@ const RECEIPTS = ['sent', 'delivered', 'read', 'played', 'failed'];
 const RECEIPTS_BEFORE = ['delivered', 'read', 'played'];
 const STATUS = {
   'invalid-request': 400, 'send-refused': 400, 'not-signed-in': 401, 'bad-signature': 401, 'password-change-required': 403, 'forbidden': 403,
-  'read-only': 403, 'unknown-account': 404, 'media-unavailable': 404, 'material-not-found': 404, 'sticker-not-found': 404, 'not-connected': 409, 'sticker-limit': 409, 'not-audio': 415, 'not-image': 415, 'no-speech': 422, 'rate-limited': 429, 'transcription-failed': 502, 'request-conflict': 409, 'outcome-unknown': 409, 'taken-over': 409,
-  'too-long': 413, 'not-supported': 501, 'gateway-refused': 502, 'gateway-unreachable': 502, 'gateway-failed': 502, 'not-configured': 503,
+  'read-only': 403, 'unknown-account': 404, 'media-unavailable': 404, 'material-not-found': 404, 'sticker-not-found': 404, 'not-connected': 409, 'sticker-limit': 409, 'slot-occupied': 409, 'slot-required': 409, 'not-audio': 415, 'not-image': 415, 'no-speech': 422, 'rate-limited': 429, 'transcription-failed': 502, 'request-conflict': 409, 'outcome-unknown': 409, 'taken-over': 409,
+  'too-long': 413, 'not-supported': 501, 'gateway-refused': 502, 'gateway-unreachable': 502, 'gateway-failed': 502, 'not-configured': 503, 'slot-not-ready': 503,
 };
 const problem = (code, extra = {}) => Object.assign(new Error(code), { code, ...extra });
 const digits = value => String(value || '').replace(/\D/g, '');
@@ -164,8 +165,7 @@ const mapWaProblem = (answer, { business = false } = {}) => {
 };
 
 // Returns { configured: true, baseUrl, key, hookUrl, hookSecret } or { configured: false, reason }.
-function loadConfig() {
-  const file = process.env.WA_SCRM_OPENWA_ENV;
+function loadConfigFromFile(file) {
   if (!file) return { configured: false, reason: 'no-settings-file' };
   let values;
   try {
@@ -179,6 +179,10 @@ function loadConfig() {
   if (!/^https?:\/\/\S+$/.test(values.OPENWA_HOOK_URL || '')) return { configured: false, reason: 'missing-hook-address' };
   if ((values.OPENWA_HOOK_SECRET || '').length < 32) return { configured: false, reason: 'missing-hook-secret' };
   return { configured: true, baseUrl, key: values.OPENWA_API_KEY, hookUrl: values.OPENWA_HOOK_URL, hookSecret: values.OPENWA_HOOK_SECRET };
+}
+
+function loadConfig(file = process.env.WA_SCRM_OPENWA_ENV) {
+  return loadConfigFromFile(file);
 }
 
 function sendJson(res, status, body) {
@@ -421,19 +425,38 @@ function openStore(file, now) {
     CREATE INDEX IF NOT EXISTS idx_sent_at ON sent(at);
     CREATE INDEX IF NOT EXISTS idx_sticker_order ON sticker(used_at DESC, created_at DESC);
   `);
+  try { db.exec("ALTER TABLE account ADD COLUMN slot TEXT NOT NULL DEFAULT '1'"); } catch {}
   try { db.exec('ALTER TABLE chat ADD COLUMN pinned INTEGER'); } catch {}
   try { db.exec('ALTER TABLE chat ADD COLUMN deep_synced INTEGER NOT NULL DEFAULT 0'); } catch {}
   try { db.exec('ALTER TABLE chat ADD COLUMN archived INTEGER'); } catch {}
   try { db.exec('ALTER TABLE chat ADD COLUMN muted INTEGER'); } catch {}
   try { db.exec('ALTER TABLE chat ADD COLUMN unread INTEGER'); } catch {}
+  const normAccount = row => (row ? { ...row, slot: openwaSlots.normalizeSlot(row.slot) || openwaSlots.PRIMARY_SLOT } : row);
   const stamp = () => new Date(now()).toISOString();
   const walTimer = setInterval(() => { try { db.exec('PRAGMA wal_checkpoint(TRUNCATE)'); } catch {} }, 6 * 60 * 60 * 1000);
   walTimer.unref();
   return {
-    accounts: () => db.prepare('SELECT id, session, hook FROM account ORDER BY at, id').all(),
-    account: id => db.prepare('SELECT id, session, hook FROM account WHERE id = ?').get(id),
-    accountOfSession: session => db.prepare('SELECT id, session, hook FROM account WHERE session = ?').get(session),
-    addAccount: (id, session, hook) => db.prepare('INSERT INTO account (id, session, hook, at) VALUES (?, ?, ?, ?)').run(id, session, hook, stamp()),
+    accounts: () => db.prepare('SELECT id, session, hook, slot FROM account ORDER BY at, id').all().map(normAccount),
+    account: id => normAccount(db.prepare('SELECT id, session, hook, slot FROM account WHERE id = ?').get(id)),
+    accountsInSlot: slot => {
+      const s = openwaSlots.normalizeSlot(slot) || openwaSlots.PRIMARY_SLOT;
+      return db.prepare("SELECT id, session, hook, slot FROM account WHERE COALESCE(NULLIF(slot, ''), '1') = ? ORDER BY at, id").all(s).map(normAccount);
+    },
+    accountOfSession: (session, slot = null) => {
+      if (slot) {
+        const s = openwaSlots.normalizeSlot(slot) || openwaSlots.PRIMARY_SLOT;
+        return normAccount(db.prepare("SELECT id, session, hook, slot FROM account WHERE session = ? AND COALESCE(NULLIF(slot, ''), '1') = ?").get(session, s));
+      }
+      return normAccount(db.prepare('SELECT id, session, hook, slot FROM account WHERE session = ?').get(session));
+    },
+    addAccount: (id, session, hook, slot = openwaSlots.PRIMARY_SLOT) => {
+      const s = openwaSlots.normalizeSlot(slot) || openwaSlots.PRIMARY_SLOT;
+      return db.prepare('INSERT INTO account (id, session, hook, slot, at) VALUES (?, ?, ?, ?, ?)').run(id, session, hook, s, stamp());
+    },
+    updateAccountSlot: (id, session, hook, slot) => {
+      const s = openwaSlots.normalizeSlot(slot) || openwaSlots.PRIMARY_SLOT;
+      return db.prepare('UPDATE account SET session = ?, hook = ?, slot = ?, at = ? WHERE id = ?').run(session, hook, s, stamp(), id);
+    },
     removeAccount: id => {
       db.prepare('DELETE FROM account WHERE id = ?').run(id);
       db.prepare('DELETE FROM chat WHERE account = ?').run(id);
@@ -525,7 +548,7 @@ function openStore(file, now) {
 // site is what site-api.cjs's create() returned; it says who is signed in.
 // sync says how the link catches up: every (milliseconds between two rounds; 0 for none), pause (between two
 // chats), delay (before a run that something triggered).
-function create({ dir, siteId, site, now = () => Date.now(), sync = { every: SYNC_EVERY_MS, pause: SYNC_PAUSE_MS, delay: 3000 }, deepSync = { limit: DEEP_SYNC_LIMIT, pause: DEEP_SYNC_PAUSE_MS, delay: DEEP_SYNC_DELAY_MS, timeout: DEEP_SYNC_TIMEOUT_MS }, qrIdleMs = QR_IDLE_MS }) {
+function create({ dir, siteId, site, now = () => Date.now(), sync = { every: SYNC_EVERY_MS, pause: SYNC_PAUSE_MS, delay: 3000 }, deepSync = { limit: DEEP_SYNC_LIMIT, pause: DEEP_SYNC_PAUSE_MS, delay: DEEP_SYNC_DELAY_MS, timeout: DEEP_SYNC_TIMEOUT_MS }, qrIdleMs = QR_IDLE_MS, isolateSlots = process.env.WA_SCRM_OPENWA_ISOLATE_SLOTS === '1' }) {
   const store = openStore(path.join(dir, `wa-${siteId}.db`), now);
   const waiting = new Set();
   const wake = () => { for (const release of [...waiting]) release(); };
@@ -536,16 +559,69 @@ function create({ dir, siteId, site, now = () => Date.now(), sync = { every: SYN
     clearTimeout(timer);
     scanTimers.delete(account);
   };
+  function envFileForSlot(rawSlot = openwaSlots.PRIMARY_SLOT) {
+    const slot = openwaSlots.normalizeSlot(rawSlot) || openwaSlots.PRIMARY_SLOT;
+    if (slot === openwaSlots.PRIMARY_SLOT) {
+      if (process.env.WA_SCRM_OPENWA_ENV) return process.env.WA_SCRM_OPENWA_ENV;
+      const n = openwaSlots.slotNames(siteId, slot);
+      return n ? path.join(dir, n.settings) : '';
+    }
+    const n = openwaSlots.slotNames(siteId, slot);
+    if (!n) return '';
+    const inData = path.join(dir, n.settings);
+    if (fs.existsSync(inData)) return inData;
+    if (process.env.WA_SCRM_OPENWA_ENV) {
+      const sibling = path.join(path.dirname(process.env.WA_SCRM_OPENWA_ENV), n.settings);
+      if (fs.existsSync(sibling)) return sibling;
+    }
+    return inData;
+  }
+  function loadConfigForSlot(rawSlot = openwaSlots.PRIMARY_SLOT) {
+    const slot = openwaSlots.normalizeSlot(rawSlot) || openwaSlots.PRIMARY_SLOT;
+    const cfg = loadConfigFromFile(envFileForSlot(slot));
+    return { ...cfg, slot };
+  }
+  function discoverConfiguredSlots() {
+    const candidates = new Set([openwaSlots.PRIMARY_SLOT]);
+    for (const s of openwaSlots.discoverSlotEnvFiles(dir, siteId)) candidates.add(s);
+    if (process.env.WA_SCRM_OPENWA_ENV) {
+      const envDir = path.dirname(process.env.WA_SCRM_OPENWA_ENV);
+      if (envDir !== dir) {
+        for (const s of openwaSlots.discoverSlotEnvFiles(envDir, siteId)) candidates.add(s);
+      }
+    }
+    const found = [];
+    for (const slot of [...candidates].sort(openwaSlots.compareSlots)) {
+      const cfg = loadConfigForSlot(slot);
+      if (cfg.configured) found.push(cfg);
+    }
+    return found;
+  }
+  function settingsForSlot(rawSlot = openwaSlots.PRIMARY_SLOT) {
+    const cfg = loadConfigForSlot(rawSlot);
+    if (!cfg.configured) throw problem('not-configured');
+    return cfg;
+  }
+  function ensureAnyConfigured() {
+    const list = discoverConfiguredSlots();
+    if (!list.length) throw problem('not-configured');
+    return list;
+  }
+  function settingsForRow(row) {
+    return settingsForSlot(row?.slot || openwaSlots.PRIMARY_SLOT);
+  }
   async function stopIdleQr(account, reason = 'qr-timeout') {
     clearScanTimer(account);
-    const config = loadConfig(), row = store.account(account);
-    if (!config.configured || !row) return { ok: true, stopped: false };
+    const row = store.account(account);
+    if (!row) return { ok: true, stopped: false };
+    const config = loadConfigForSlot(row.slot);
+    if (!config.configured) return { ok: true, stopped: false };
     const session = await ask(config, 'GET', `/api/sessions/${row.session}`);
     if (session.status !== 200) return { ok: true, stopped: false };
     if (!['created', 'initializing', 'qr_ready'].includes(session.body?.status)) return { ok: true, stopped: false };
     const stopped = await ask(config, 'POST', `/api/sessions/${row.session}/stop`);
     if (stopped.status === 200 || stopped.status === 400) {
-      console.log(`wa link stop account=${row.id} reason=${reason}`);
+      console.log(`wa link stop account=${row.id} slot=${row.slot} reason=${reason}`);
       return { ok: true, stopped: stopped.status === 200 };
     }
     return { ok: true, stopped: false };
@@ -563,16 +639,24 @@ function create({ dir, siteId, site, now = () => Date.now(), sync = { every: SYN
   }
   async function sweepIdleQr() {
     if (qrIdleMs <= 0) return;
-    const config = loadConfig();
-    if (!config.configured) return;
     const rows = store.accounts();
     if (!rows.length) return;
-    const list = await ask(config, 'GET', '/api/sessions');
-    if (list.status !== 200 || !Array.isArray(list.body)) return;
+    const bySlot = new Map();
     for (const row of rows) {
-      const session = list.body.find(s => s.id === row.session);
-      if (session?.status === 'qr_ready') armScanTimer(row.id, { reset: false });
-      else if (session && session.status !== 'created' && session.status !== 'initializing') clearScanTimer(row.id);
+      if (!bySlot.has(row.slot)) bySlot.set(row.slot, []);
+      bySlot.get(row.slot).push(row);
+    }
+    for (const [slot, slotRows] of bySlot) {
+      const config = loadConfigForSlot(slot);
+      if (!config.configured) continue;
+      let list;
+      try { list = await ask(config, 'GET', '/api/sessions'); } catch { continue; }
+      if (list.status !== 200 || !Array.isArray(list.body)) continue;
+      for (const row of slotRows) {
+        const session = list.body.find(s => s.id === row.session);
+        if (session?.status === 'qr_ready') armScanTimer(row.id, { reset: false });
+        else if (session && session.status !== 'created' && session.status !== 'initializing') clearScanTimer(row.id);
+      }
     }
   }
   // Multiple devices/tabs of the same agent sub-site can subscribe to the event feed concurrently without kicking
@@ -602,9 +686,9 @@ function create({ dir, siteId, site, now = () => Date.now(), sync = { every: SYN
     return user;
   }
   function settings() {
-    const config = loadConfig();
-    if (!config.configured) throw problem('not-configured');
-    return config;
+    const list = discoverConfiguredSlots();
+    if (!list.length) throw problem('not-configured');
+    return list[0];
   }
   const sessionName = account => `${siteId}-${account}`;
   const view = (account, session, missing = 'missing') => ({
@@ -706,7 +790,7 @@ function create({ dir, siteId, site, now = () => Date.now(), sync = { every: SYN
       if ((mediaMissing.get(key) || 0) > now()) throw problem('media-unavailable');
       const row = store.account(account);
       if (!row) throw problem('unknown-account');
-      found = await mediaFetch(settings(), row, chat, id);
+      found = await mediaFetch(settingsForRow(row), row, chat, id);
       if (!found) {
         mediaMissing.set(key, now() + MEDIA_RETRY_MS);
         throw problem('media-unavailable');
@@ -919,7 +1003,7 @@ function create({ dir, siteId, site, now = () => Date.now(), sync = { every: SYN
     const row = store.account(account);
     if (!row) throw problem('unknown-account');
     if (!avatarLooking.has(key)) {
-      const config = settings(), looked = avatarLine.then(() => avatarLook(config, row, chat));
+      const config = settingsForRow(row), looked = avatarLine.then(() => avatarLook(config, row, chat));
       avatarLine = looked.catch(() => {});
       avatarLooking.set(key, looked.then(picture => {
         avatarKeep(key, picture);
@@ -975,12 +1059,25 @@ function create({ dir, siteId, site, now = () => Date.now(), sync = { every: SYN
     return { text: vm.bodyMasking ? piiGuard.maskBodyText(text) : text };
   }
 
-  // The number's record. When there is none yet, its session and the webhook are made at OpenWA first. An
-  // earlier attempt that stopped half-way is completed: a session of that name is taken over, and a webhook
-  // that already points here is replaced, because its secret may be an older one.
-  async function ensureAccount(config, account) {
-    const known = store.account(account);
-    if (known) return known;
+  function resolveSlotForNewAccount(preferredSlot = '') {
+    const configured = discoverConfiguredSlots();
+    if (!configured.length) throw problem('not-configured');
+    const strict = Boolean(isolateSlots) || configured.length > 1 || Boolean(preferredSlot);
+    if (preferredSlot) {
+      const norm = openwaSlots.normalizeSlot(preferredSlot);
+      if (!norm) throw problem('invalid-request');
+      const cfg = configured.find(c => c.slot === norm);
+      if (!cfg) throw problem('slot-not-ready');
+      if (strict && store.accountsInSlot(norm).length > 0) throw problem('slot-occupied');
+      return cfg;
+    }
+    const empty = configured.find(c => store.accountsInSlot(c.slot).length === 0);
+    if (empty) return empty;
+    if (strict) throw problem('slot-required');
+    return configured[0];
+  }
+
+  async function provisionSessionOnSlot(config, account) {
     const made = await ask(config, 'POST', '/api/sessions', { name: sessionName(account) });
     let session = made.status === 201 ? made.body?.id : null;
     if (made.status === 409) {
@@ -988,13 +1085,29 @@ function create({ dir, siteId, site, now = () => Date.now(), sync = { every: SYN
       session = (Array.isArray(list.body) ? list.body : []).find(s => s.name === sessionName(account))?.id;
     }
     if (!session) throw problem('gateway-failed');
-    await openwaProxy.bindNewSessionIfEnabled({ dir, siteId, sessionId: session, relayPort: Number(process.env.WA_SCRM_EGRESS_PROXY_PORT || openwaProxy.DEFAULT_RELAY_PORT) }).catch(() => {});
+    await openwaProxy.bindNewSessionIfEnabled({
+      dir,
+      siteId,
+      slot: config.slot,
+      sessionId: session,
+      relayPort: Number(process.env.WA_SCRM_EGRESS_PROXY_PORT || openwaProxy.DEFAULT_RELAY_PORT),
+    }).catch(() => {});
     const hooks = await ask(config, 'GET', `/api/sessions/${session}/webhooks`);
     for (const old of (Array.isArray(hooks.body) ? hooks.body : []).filter(h => h.url === config.hookUrl)) await ask(config, 'DELETE', `/api/sessions/${session}/webhooks/${old.id}`);
     const hook = await ask(config, 'POST', `/api/sessions/${session}/webhooks`, { url: config.hookUrl, events: EVENTS, secret: config.hookSecret, retryCount: 5 });
     if (hook.status !== 201 || !hook.body?.id) throw problem('gateway-failed');
-    store.addAccount(account, session, hook.body.id);
-    return store.account(account);
+    return { session, hookId: hook.body.id };
+  }
+
+  // The number's record. When there is none yet, picks a free isolated OpenWA container slot (enforcing 1 account
+  // per container whenever isolation is active) and creates its session + webhook there.
+  async function ensureAccount(account, preferredSlot = '') {
+    const known = store.account(account);
+    if (known) return { row: known, config: settingsForRow(known) };
+    const config = resolveSlotForNewAccount(preferredSlot);
+    const { session, hookId } = await provisionSessionOnSlot(config, account);
+    store.addAccount(account, session, hookId, config.slot);
+    return { row: store.account(account), config };
   }
 
   // The number's state for the page; while it waits for the scan, with the QR code.
@@ -1005,31 +1118,160 @@ function create({ dir, siteId, site, now = () => Date.now(), sync = { every: SYN
     return { ...state, qr: qr.status === 200 ? String(qr.body?.qrCode || '') : '' };
   }
 
-  const routes = {
-    'GET /api/wa/status': async req => {
-      signedIn(req);
-      const config = loadConfig();
-      if (!config.configured) return { configured: false, reason: config.reason };
+  async function probeAllConfiguredSlots() {
+    const configured = discoverConfiguredSlots();
+    if (!configured.length) {
+      const primary = loadConfigForSlot(openwaSlots.PRIMARY_SLOT);
+      return { configured: false, reason: primary.reason, slotConfigs: [], sessionsBySlot: new Map() };
+    }
+    const sessionsBySlot = new Map();
+    await Promise.all(configured.map(async cfg => {
       let sessions = null;
       try {
-        const list = await ask(config, 'GET', '/api/sessions');
+        const list = await ask(cfg, 'GET', '/api/sessions');
         if (list.status === 200 && Array.isArray(list.body)) sessions = list.body;
       } catch (error) {
         if (!error.code) throw error;
       }
-      return { configured: true, reachable: Boolean(sessions), accounts: store.accounts().map(row => view(row.id, sessions?.find(s => s.id === row.session), sessions ? 'missing' : 'unknown')) };
+      sessionsBySlot.set(cfg.slot, sessions);
+    }));
+    return { configured: true, slotConfigs: configured, sessionsBySlot };
+  }
+
+  async function handleHook(req, rawSlot = openwaSlots.PRIMARY_SLOT) {
+    const slot = openwaSlots.normalizeSlot(rawSlot) || openwaSlots.PRIMARY_SLOT;
+    const config = settingsForSlot(slot);
+    const raw = await readRaw(req, MAX_HOOK_BODY);
+    if (!signed(raw, req.headers['x-openwa-signature'], config.hookSecret)) throw problem('bad-signature');
+    let delivery = null;
+    try {
+      delivery = JSON.parse(raw.toString('utf8'));
+    } catch {}
+    if (!delivery || typeof delivery.event !== 'string' || typeof delivery.sessionId !== 'string' || typeof delivery.idempotencyKey !== 'string' || !delivery.idempotencyKey) throw problem('invalid-request');
+    const row = store.accountOfSession(delivery.sessionId, slot);
+    if (!row || !EVENTS.includes(delivery.event)) return { ok: true, stored: false };
+    const data = delivery.data && typeof delivery.data === 'object' ? delivery.data : {};
+    // The bytes of a picture or a recording are not kept here; they are fetched from OpenWA when needed.
+    if (data.media && typeof data.media === 'object') delete data.media.data;
+    const at = Number.isNaN(Date.parse(delivery.timestamp)) ? new Date(now()).toISOString() : new Date(delivery.timestamp).toISOString();
+    const stored = store.addEvent({ key: delivery.idempotencyKey, account: row.id, name: delivery.event, at, body: JSON.stringify(data) });
+    if (stored) {
+      console.log(`wa hook stored event=${delivery.event} account=${row.id} slot=${slot}`);
+      wake();
+      // Record webhook message IDs for deduplication without advancing chat.stamp, so the next catch-up still verifies
+      // history and recovers any earlier or same-second message whose webhook dropped.
+      if ((delivery.event === 'message.received' || delivery.event === 'message.sent') && typeof data.id === 'string' && data.id) {
+        store.markMessage(row.id, data.id);
+        const msgChat = String(data.chatId || (data.fromMe ? data.to : data.from) || '');
+        if (sync.every > 0 && isGroupChatId(msgChat) && !store.chat(row.id, msgChat)) syncSoon(row.id);
+        if (msgChat && !isGroupChatId(msgChat)) {
+          syncWaActivity({
+            dir,
+            siteId,
+            chatId: msgChat,
+            name: data.fromMe ? '' : String(data.pushName || data.notifyName || data.senderName || ''),
+            side: data.fromMe ? 'out' : 'in',
+            preview: String(data.body || data.text || data.caption || (data.media ? `[${data.media.mimetype || 'media'}]` : '')),
+            actorName: siteId,
+            messageId: data.id ? String(data.id) : '',
+            occurredAt: at,
+          });
+        }
+      }
+      if (delivery.event === 'session.authenticated' || delivery.event === 'session.disconnected' || (delivery.event === 'session.status' && ['ready', 'disconnected', 'failed', 'stopped'].includes(data.status))) clearScanTimer(row.id);
+      if (delivery.event === 'session.authenticated' || (delivery.event === 'session.status' && data.status === 'ready')) syncSoon(row.id);
+    }
+    return { ok: true, stored };
+  }
+
+  const routes = {
+    'GET /api/wa/status': async req => {
+      signedIn(req);
+      const probed = await probeAllConfiguredSlots();
+      if (!probed.configured) return { configured: false, reason: probed.reason };
+      const reachable = [...probed.sessionsBySlot.values()].some(Boolean);
+      return {
+        configured: true,
+        reachable,
+        accounts: store.accounts().map(row => {
+          const sessions = probed.sessionsBySlot.get(row.slot) || null;
+          return view(row.id, sessions?.find(s => s.id === row.session), sessions ? 'missing' : 'unknown');
+        }),
+      };
+    },
+    'GET /api/wa/slots': async req => {
+      signedIn(req);
+      const probed = await probeAllConfiguredSlots();
+      if (!probed.configured) {
+        return { configured: false, reason: probed.reason, isolateSlots: Boolean(isolateSlots), accounts: [], slots: [] };
+      }
+      const rows = store.accounts();
+      const accountsBySlot = new Map();
+      for (const row of rows) {
+        if (!accountsBySlot.has(row.slot)) accountsBySlot.set(row.slot, []);
+        accountsBySlot.get(row.slot).push(row);
+      }
+      const slotSet = new Set(probed.slotConfigs.map(c => c.slot));
+      for (const s of accountsBySlot.keys()) slotSet.add(s);
+      const proxyCfgAll = openwaProxy.readConfig(dir);
+      const safeProxySummary = slot => {
+        const key = openwaSlots.makeProxyKey(siteId, slot);
+        const rec = key ? proxyCfgAll.sites[key] : null;
+        if (!rec || !rec.enabled) return { enabled: false, activeMode: 'direct', forceDirect: false, healthy: null };
+        const rt = openwaProxy.readRuntimeState(dir, siteId, slot);
+        return {
+          enabled: true,
+          forceDirect: Boolean(rec.forceDirect),
+          activeMode: rec.forceDirect ? 'direct' : (rt?.activeMode || 'proxy'),
+          healthy: rt?.healthy ?? null,
+        };
+      };
+      const slots = [...slotSet].sort(openwaSlots.compareSlots).map(slot => {
+        const cfg = probed.slotConfigs.find(c => c.slot === slot);
+        const sessions = probed.sessionsBySlot.get(slot) || null;
+        const slotAccs = accountsBySlot.get(slot) || [];
+        return {
+          slot,
+          slotNum: openwaSlots.slotNumber(slot),
+          primary: openwaSlots.isPrimarySlot(slot),
+          configured: Boolean(cfg?.configured),
+          reachable: Boolean(sessions),
+          accountIds: slotAccs.map(r => r.id),
+          occupied: slotAccs.length > 0,
+          shared: slotAccs.length > 1,
+          proxy: safeProxySummary(slot),
+        };
+      });
+      const accounts = rows.map(row => {
+        const sessions = probed.sessionsBySlot.get(row.slot) || null;
+        const slotAccs = accountsBySlot.get(row.slot) || [];
+        return {
+          ...view(row.id, sessions?.find(s => s.id === row.session), sessions ? 'missing' : 'unknown'),
+          slot: row.slot,
+          slotNum: openwaSlots.slotNumber(row.slot),
+          sharedSlot: slotAccs.length > 1,
+          proxy: safeProxySummary(row.slot),
+        };
+      });
+      const reachable = [...probed.sessionsBySlot.values()].some(Boolean);
+      return { configured: true, reachable, isolateSlots: Boolean(isolateSlots), accounts, slots };
     },
     'POST /api/wa/link': async req => {
       employee(req);
-      const config = settings();
-      const { account, fresh } = await readJson(req);
+      ensureAnyConfigured();
+      const { account, fresh, slot: rawSlot } = await readJson(req);
       if (typeof account !== 'string' || !ACCOUNT.test(account)) throw problem('invalid-request');
-      let row = await ensureAccount(config, account);
+      const preferredSlot = rawSlot !== undefined && rawSlot !== null && rawSlot !== '' ? openwaSlots.normalizeSlot(rawSlot) : '';
+      if (rawSlot !== undefined && rawSlot !== null && rawSlot !== '' && !preferredSlot) throw problem('invalid-request');
+      let { row, config } = await ensureAccount(account, preferredSlot);
       let session = await ask(config, 'GET', `/api/sessions/${row.session}`);
       if (session.status === 404) {
-        // The session is gone at OpenWA (removed there): start over with a new one.
+        // The session is gone at OpenWA (removed there): recreate on the same slot container.
+        const keepSlot = row.slot;
         store.removeAccount(account);
-        row = await ensureAccount(config, account);
+        const recreated = await provisionSessionOnSlot(config, account);
+        store.addAccount(account, recreated.session, recreated.hookId, keepSlot);
+        row = store.account(account);
         session = await ask(config, 'GET', `/api/sessions/${row.session}`);
       }
       if (session.status !== 200) throw problem('gateway-failed');
@@ -1048,21 +1290,61 @@ function create({ dir, siteId, site, now = () => Date.now(), sync = { every: SYN
       const result = await linkView(config, row, session.body);
       if (['starting', 'scan'].includes(result.state)) armScanTimer(account, { reset: true });
       else clearScanTimer(account);
-      console.log(`wa link ok account=${account} state=${result.state}`);
+      console.log(`wa link ok account=${account} state=${result.state} slot=${row.slot}`);
       return result;
+    },
+    'POST /api/wa/migrate-slot': async req => {
+      employee(req);
+      ensureAnyConfigured();
+      const body = await readJson(req);
+      const account = typeof body.account === 'string' ? body.account : '';
+      const targetSlot = body.targetSlot !== undefined && body.targetSlot !== null && body.targetSlot !== ''
+        ? openwaSlots.normalizeSlot(body.targetSlot)
+        : '';
+      if (!ACCOUNT.test(account) || !targetSlot) throw problem('invalid-request');
+      const row = store.account(account);
+      if (!row) throw problem('unknown-account');
+      if (row.slot === targetSlot) throw problem('invalid-request');
+      const targetConfig = loadConfigForSlot(targetSlot);
+      if (!targetConfig.configured) throw problem('slot-not-ready');
+      if (store.accountsInSlot(targetSlot).length > 0) throw problem('slot-occupied');
+
+      clearScanTimer(row.id);
+      const previousSlot = row.slot;
+      const oldConfig = loadConfigForSlot(previousSlot);
+      if (oldConfig.configured) {
+        await ask(oldConfig, 'POST', `/api/sessions/${row.session}/logout`).catch(() => {});
+        await ask(oldConfig, 'DELETE', `/api/sessions/${row.session}`).catch(() => {});
+      }
+
+      const { session: newSessionId, hookId } = await provisionSessionOnSlot(targetConfig, row.id);
+      store.updateAccountSlot(row.id, newSessionId, hookId, targetSlot);
+      const updatedRow = store.account(row.id);
+      let session = await ask(targetConfig, 'GET', `/api/sessions/${updatedRow.session}`);
+      if (session.status === 200 && ['created', 'disconnected', 'stopped', 'failed'].includes(session.body.status)) {
+        const started = await ask(targetConfig, 'POST', `/api/sessions/${updatedRow.session}/start`);
+        session = started.status === 200 ? started : await ask(targetConfig, 'GET', `/api/sessions/${updatedRow.session}`);
+      }
+      if (session.status !== 200) throw problem('gateway-failed');
+      const result = await linkView(targetConfig, updatedRow, session.body);
+      if (['starting', 'scan'].includes(result.state)) armScanTimer(row.id, { reset: true });
+      else clearScanTimer(row.id);
+      console.log(`wa migrate-slot ok account=${row.id} from=${previousSlot} to=${targetSlot} state=${result.state}`);
+      return { ...result, slot: targetSlot, previousSlot };
     },
     'POST /api/wa/link/stop': async req => {
       employee(req);
-      settings();
+      ensureAnyConfigured();
       const { account } = await readJson(req);
       if (typeof account !== 'string' || !ACCOUNT.test(account)) throw problem('invalid-request');
       return stopIdleQr(account, 'client-stop');
     },
     'GET /api/wa/link': async (req, url) => {
       employee(req);
-      const config = settings();
+      ensureAnyConfigured();
       const row = store.account(url.searchParams.get('account') || '');
       if (!row) throw problem('unknown-account');
+      const config = settingsForRow(row);
       const session = await ask(config, 'GET', `/api/sessions/${row.session}`);
       if (session.status === 404) {
         clearScanTimer(row.id);
@@ -1076,10 +1358,11 @@ function create({ dir, siteId, site, now = () => Date.now(), sync = { every: SYN
     },
     'POST /api/wa/unlink': async req => {
       employee(req);
-      const config = settings();
+      ensureAnyConfigured();
       const { account } = await readJson(req);
       const row = store.account(typeof account === 'string' ? account : '');
       if (!row) throw problem('unknown-account');
+      const config = settingsForRow(row);
       clearScanTimer(row.id);
       // Logging out fails for a session that is not running; removing the session is what counts.
       await ask(config, 'POST', `/api/sessions/${row.session}/logout`);
@@ -1095,14 +1378,14 @@ function create({ dir, siteId, site, now = () => Date.now(), sync = { every: SYN
         timers.delete(deepTimer);
         deepTimers.delete(row.id);
       }
-      console.log(`wa unlink ok account=${row.id}`);
+      console.log(`wa unlink ok account=${row.id} slot=${row.slot}`);
       return { ok: true };
     },
     // requestId names one press of the send button. Repeating a request never sends twice: an answer that was
     // already "sent" is given again, and OpenWA gets the same idempotency key until it has answered.
     'POST /api/wa/send': async req => {
       const actor = employee(req);
-      const config = settings();
+      ensureAnyConfigured();
       const { account, to: rawTo, text, requestId, quotedMessageId } = await readJson(req);
       const to = resolveIncomingChat(rawTo);
       const quoteId = quotedMessageId === undefined || quotedMessageId === null || quotedMessageId === '' ? '' : resolveIncomingMessageId(quotedMessageId);
@@ -1111,6 +1394,7 @@ function create({ dir, siteId, site, now = () => Date.now(), sync = { every: SYN
       if (text.length > MAX_TEXT) throw problem('too-long');
       const row = store.account(typeof account === 'string' ? account : '');
       if (!row) throw problem('unknown-account');
+      const config = settingsForRow(row);
       const digest = crypto.createHash('sha256').update(JSON.stringify(quoteId ? [row.id, to, text, quoteId] : [row.id, to, text])).digest('hex');
       const earlier = store.request(requestId);
       if (earlier && earlier.digest !== digest) throw problem('request-conflict');
@@ -1148,7 +1432,7 @@ function create({ dir, siteId, site, now = () => Date.now(), sync = { every: SYN
     // was sent is kept beside the media that came in, so the page can show it at once.
     'POST /api/wa/send-file': async req => {
       const actor = employee(req);
-      const config = settings();
+      ensureAnyConfigured();
       if (mediaType(req.headers['content-type']) !== 'application/octet-stream') {
         req.resume();
         throw problem('invalid-request');
@@ -1166,6 +1450,7 @@ function create({ dir, siteId, site, now = () => Date.now(), sync = { every: SYN
       if (bytes.length > SEND_FILE_MAX) throw problem('too-long');
       const row = store.account(given('account'));
       if (!row) throw problem('unknown-account');
+      const config = settingsForRow(row);
       const { type, mime } = sendForm(bytes, mediaType(given('type')));
       const digest = crypto.createHash('sha256').update(JSON.stringify([row.id, to, crypto.createHash('sha256').update(bytes).digest('hex'), name, caption])).digest('hex');
       const earlier = store.request(requestId);
@@ -1201,7 +1486,7 @@ function create({ dir, siteId, site, now = () => Date.now(), sync = { every: SYN
     // directly from local disk to OpenWA so the browser never downloads and re-uploads multi-MB assets.
     'POST /api/wa/send-material': async req => {
       const actor = employee(req);
-      const config = settings();
+      ensureAnyConfigured();
       const body = await readJson(req);
       const given = name => (typeof body[name] === 'string' ? body[name] : '');
       const to = resolveIncomingChat(given('to')), requestId = given('requestId'), materialId = given('materialId').trim();
@@ -1211,6 +1496,7 @@ function create({ dir, siteId, site, now = () => Date.now(), sync = { every: SYN
       }
       const row = store.account(given('account'));
       if (!row) throw problem('unknown-account');
+      const config = settingsForRow(row);
       const matDbPath = path.join(dir, 'materials.db');
       if (!fs.existsSync(matDbPath)) throw problem('material-not-found');
       let meta = null;
@@ -1319,7 +1605,7 @@ function create({ dir, siteId, site, now = () => Date.now(), sync = { every: SYN
     },
     'POST /api/wa/send-sticker': async req => {
       const actor = employee(req);
-      const config = settings();
+      ensureAnyConfigured();
       const body = await readJson(req);
       const given = name => (typeof body[name] === 'string' ? body[name].trim() : '');
       const to = resolveIncomingChat(given('to')), requestId = given('requestId'), stickerId = given('stickerId');
@@ -1328,6 +1614,7 @@ function create({ dir, siteId, site, now = () => Date.now(), sync = { every: SYN
       if (quoteId && !MESSAGE.test(quoteId)) throw problem('invalid-request');
       const row = store.account(given('account'));
       if (!row) throw problem('unknown-account');
+      const config = settingsForRow(row);
       const stk = store.sticker(stickerId);
       if (!stk) throw problem('sticker-not-found');
       let bytes;
@@ -1452,7 +1739,7 @@ function create({ dir, siteId, site, now = () => Date.now(), sync = { every: SYN
     },
     'POST /api/wa/react': async req => {
       employee(req);
-      const config = settings();
+      ensureAnyConfigured();
       const body = await readJson(req);
       const account = typeof body.account === 'string' ? body.account : '';
       const chat = resolveIncomingChat(body.chat);
@@ -1461,6 +1748,7 @@ function create({ dir, siteId, site, now = () => Date.now(), sync = { every: SYN
       if (!ACCOUNT.test(account) || !CHAT.test(chat) || !MESSAGE.test(id) || emoji === null || emoji.length > 16) throw problem('invalid-request');
       const row = store.account(account);
       if (!row) throw problem('unknown-account');
+      const config = settingsForRow(row);
       const answer = await ask(config, 'POST', `/api/sessions/${row.session}/messages/react`, { chatId: chat, messageId: id, emoji });
       if (answer.status === 200 || answer.status === 201) return { ok: true, emoji };
       const code = answer.status === 400 ? 'send-refused' : answer.status === 404 ? 'media-unavailable' : answer.status === 409 ? 'not-connected' : 'gateway-failed';
@@ -1469,7 +1757,7 @@ function create({ dir, siteId, site, now = () => Date.now(), sync = { every: SYN
     'POST /api/wa/forward': async req => {
       const actor = employee(req);
       const vm = piiGuard.getEffectiveViewerMode(dir, actor);
-      const config = settings();
+      ensureAnyConfigured();
       const body = await readJson(req);
       const account = typeof body.account === 'string' ? body.account : '';
       const fromChat = resolveIncomingChat(body.fromChat);
@@ -1480,6 +1768,7 @@ function create({ dir, siteId, site, now = () => Date.now(), sync = { every: SYN
       if (!ACCOUNT.test(account) || !CHAT.test(fromChat) || !ids.length || ids.length > 30 || ids.length !== rawIds.length || !ids.every(x => MESSAGE.test(x)) || !resolvedTargets.length || resolvedTargets.length > 5 || resolvedTargets.length !== rawTargets.length || !resolvedTargets.every(t => CHAT.test(t))) throw problem('invalid-request');
       const row = store.account(account);
       if (!row) throw problem('unknown-account');
+      const config = settingsForRow(row);
       const results = [];
       for (const toChat of resolvedTargets) {
         let okCount = 0, lastErr = '';
@@ -1503,7 +1792,7 @@ function create({ dir, siteId, site, now = () => Date.now(), sync = { every: SYN
     },
     'POST /api/wa/message/pin': async req => {
       employee(req);
-      const config = settings();
+      ensureAnyConfigured();
       const body = await readJson(req);
       const account = typeof body.account === 'string' ? body.account : '';
       const chat = resolveIncomingChat(body.chat);
@@ -1512,6 +1801,7 @@ function create({ dir, siteId, site, now = () => Date.now(), sync = { every: SYN
       if (!ACCOUNT.test(account) || !CHAT.test(chat) || !MESSAGE.test(id) || ![0, 86400, 604800, 2592000].includes(durationSeconds)) throw problem('invalid-request');
       const row = store.account(account);
       if (!row) throw problem('unknown-account');
+      const config = settingsForRow(row);
       // OpenWA v0.33.0 PinMessageDto caps cloud pin duration at 30 days (2592000s); permanent (0) syncs 30d to WhatsApp while SCRM pins indefinitely.
       const waDurationSeconds = durationSeconds === 0 ? 2592000 : durationSeconds;
       const answer = await ask(config, 'POST', `/api/sessions/${row.session}/messages/pin`, { chatId: chat, messageId: id, durationSeconds: waDurationSeconds });
@@ -1525,7 +1815,7 @@ function create({ dir, siteId, site, now = () => Date.now(), sync = { every: SYN
     },
     'POST /api/wa/message/unpin': async req => {
       employee(req);
-      const config = settings();
+      ensureAnyConfigured();
       const body = await readJson(req);
       const account = typeof body.account === 'string' ? body.account : '';
       const chat = resolveIncomingChat(body.chat);
@@ -1533,6 +1823,7 @@ function create({ dir, siteId, site, now = () => Date.now(), sync = { every: SYN
       if (!ACCOUNT.test(account) || !CHAT.test(chat) || !MESSAGE.test(id)) throw problem('invalid-request');
       const row = store.account(account);
       if (!row) throw problem('unknown-account');
+      const config = settingsForRow(row);
       const answer = await ask(config, 'POST', `/api/sessions/${row.session}/messages/unpin`, { chatId: chat, messageId: id });
       if (answer.status === 200 || answer.status === 201) {
         console.log(`wa msg-unpin ok account=${row.id}`);
@@ -1544,7 +1835,7 @@ function create({ dir, siteId, site, now = () => Date.now(), sync = { every: SYN
     },
     'POST /api/wa/message/star': async req => {
       employee(req);
-      const config = settings();
+      ensureAnyConfigured();
       const body = await readJson(req);
       const account = typeof body.account === 'string' ? body.account : '';
       const chat = resolveIncomingChat(body.chat);
@@ -1553,6 +1844,7 @@ function create({ dir, siteId, site, now = () => Date.now(), sync = { every: SYN
       if (!ACCOUNT.test(account) || !CHAT.test(chat) || !MESSAGE.test(id) || typeof star !== 'boolean') throw problem('invalid-request');
       const row = store.account(account);
       if (!row) throw problem('unknown-account');
+      const config = settingsForRow(row);
       const answer = await ask(config, 'POST', `/api/sessions/${row.session}/messages/star`, { chatId: chat, messageId: id, star });
       if (answer.status === 200 || answer.status === 201) {
         console.log(`wa msg-star ok account=${row.id} star=${star ? 1 : 0}`);
@@ -1564,7 +1856,7 @@ function create({ dir, siteId, site, now = () => Date.now(), sync = { every: SYN
     },
     'POST /api/wa/message/delete': async req => {
       employee(req);
-      const config = settings();
+      ensureAnyConfigured();
       const body = await readJson(req);
       const account = typeof body.account === 'string' ? body.account : '';
       const chat = resolveIncomingChat(body.chat);
@@ -1573,6 +1865,7 @@ function create({ dir, siteId, site, now = () => Date.now(), sync = { every: SYN
       if (!ACCOUNT.test(account) || !CHAT.test(chat) || !MESSAGE.test(id) || typeof forEveryone !== 'boolean') throw problem('invalid-request');
       const row = store.account(account);
       if (!row) throw problem('unknown-account');
+      const config = settingsForRow(row);
       const answer = await ask(config, 'POST', `/api/sessions/${row.session}/messages/delete`, { chatId: chat, messageId: id, forEveryone });
       if (answer.status === 200 || answer.status === 201) {
         console.log(`wa msg-delete ok account=${row.id} everyone=${forEveryone ? 1 : 0}`);
@@ -1584,7 +1877,7 @@ function create({ dir, siteId, site, now = () => Date.now(), sync = { every: SYN
     },
     'POST /api/wa/message/edit': async req => {
       employee(req);
-      const config = settings();
+      ensureAnyConfigured();
       const body = await readJson(req);
       const account = typeof body.account === 'string' ? body.account : '';
       const chat = resolveIncomingChat(body.chat);
@@ -1594,6 +1887,7 @@ function create({ dir, siteId, site, now = () => Date.now(), sync = { every: SYN
       if (text.length > MAX_TEXT) throw problem('too-long');
       const row = store.account(account);
       if (!row) throw problem('unknown-account');
+      const config = settingsForRow(row);
       const answer = await ask(config, 'POST', `/api/sessions/${row.session}/messages/edit`, { chatId: chat, messageId: id, body: text });
       if (answer.status === 200 || answer.status === 201) {
         console.log(`wa msg-edit ok account=${row.id} chars=${text.length}`);
@@ -1605,7 +1899,7 @@ function create({ dir, siteId, site, now = () => Date.now(), sync = { every: SYN
     },
     'POST /api/wa/contact/block': async req => {
       employee(req);
-      const config = settings();
+      ensureAnyConfigured();
       const body = await readJson(req);
       const account = typeof body.account === 'string' ? body.account : '';
       const chat = resolveIncomingChat(body.chat);
@@ -1613,6 +1907,7 @@ function create({ dir, siteId, site, now = () => Date.now(), sync = { every: SYN
       if (!ACCOUNT.test(account) || !DIRECT_CHAT.test(chat) || typeof block !== 'boolean') throw problem('invalid-request');
       const row = store.account(account);
       if (!row) throw problem('unknown-account');
+      const config = settingsForRow(row);
       const answer = await ask(config, block ? 'POST' : 'DELETE', `/api/sessions/${row.session}/contacts/${encodeURIComponent(chat)}/block`);
       if (answer.status === 200 || answer.status === 201 || answer.status === 204) {
         console.log(`wa block ok account=${row.id} block=${block ? 1 : 0}`);
@@ -1624,7 +1919,7 @@ function create({ dir, siteId, site, now = () => Date.now(), sync = { every: SYN
     },
     'POST /api/wa/contact/name': async req => {
       employee(req);
-      const config = settings();
+      ensureAnyConfigured();
       const body = await readJson(req);
       const account = typeof body.account === 'string' ? body.account : '';
       const chat = resolveIncomingChat(body.chat);
@@ -1633,6 +1928,7 @@ function create({ dir, siteId, site, now = () => Date.now(), sync = { every: SYN
       if (rawName.length > CONTACT_NAME_MAX) throw problem('too-long');
       const row = store.account(account);
       if (!row) throw problem('unknown-account');
+      const config = settingsForRow(row);
       // OpenWA's whatsapp-web.js adapter passes userPart(contactId) as phoneNumber to saveOrEditAddressbookContact,
       // so @lid chats MUST be resolved to a real phone number before calling PUT /contacts/:contactId.
       let num = piiGuard.isMaskedPlaceholder(body.phone) ? '' : digits(body.phone);
@@ -1657,12 +1953,13 @@ function create({ dir, siteId, site, now = () => Date.now(), sync = { every: SYN
     'GET /api/wa/labels': async (req, url) => {
       const actor = employee(req);
       const vm = piiGuard.getEffectiveViewerMode(dir, actor);
-      const config = settings();
+      ensureAnyConfigured();
       const account = url.searchParams.get('account') || '';
       const includeChats = url.searchParams.get('chats') !== '0';
       if (!ACCOUNT.test(account)) throw problem('invalid-request');
       const row = store.account(account);
       if (!row) throw problem('unknown-account');
+      const config = settingsForRow(row);
       const list = await ask(config, 'GET', `/api/sessions/${row.session}/labels`);
       if (list.status !== 200 || !Array.isArray(list.body)) {
         throw problem(mapWaProblem(list, { business: true }));
@@ -1693,7 +1990,7 @@ function create({ dir, siteId, site, now = () => Date.now(), sync = { every: SYN
     },
     'POST /api/wa/labels/chat': async req => {
       employee(req);
-      const config = settings();
+      ensureAnyConfigured();
       const body = await readJson(req);
       const account = typeof body.account === 'string' ? body.account : '';
       const chat = resolveIncomingChat(body.chat);
@@ -1702,6 +1999,7 @@ function create({ dir, siteId, site, now = () => Date.now(), sync = { every: SYN
       if (!ACCOUNT.test(account) || !CHAT.test(chat) || !LABEL_ID.test(labelId) || typeof add !== 'boolean') throw problem('invalid-request');
       const row = store.account(account);
       if (!row) throw problem('unknown-account');
+      const config = settingsForRow(row);
       const answer = add
         ? await ask(config, 'POST', `/api/sessions/${row.session}/labels/chat/${encodeURIComponent(chat)}`, { labelId })
         : await ask(config, 'DELETE', `/api/sessions/${row.session}/labels/chat/${encodeURIComponent(chat)}/${encodeURIComponent(labelId)}`);
@@ -1714,7 +2012,7 @@ function create({ dir, siteId, site, now = () => Date.now(), sync = { every: SYN
     },
     'POST /api/wa/archive': async req => {
       employee(req);
-      const config = settings();
+      ensureAnyConfigured();
       const body = await readJson(req);
       const account = typeof body.account === 'string' ? body.account : '';
       const chat = resolveIncomingChat(body.chat);
@@ -1722,6 +2020,7 @@ function create({ dir, siteId, site, now = () => Date.now(), sync = { every: SYN
       if (!ACCOUNT.test(account) || !CHAT.test(chat) || typeof archive !== 'boolean') throw problem('invalid-request');
       const row = store.account(account);
       if (!row) throw problem('unknown-account');
+      const config = settingsForRow(row);
       const answer = await ask(config, 'POST', `/api/sessions/${row.session}/chats/archive`, { chatId: chat, archive });
       if (answer.status === 200 || answer.status === 201) {
         const synced = answer.body?.success !== false;
@@ -1733,7 +2032,7 @@ function create({ dir, siteId, site, now = () => Date.now(), sync = { every: SYN
     },
     'POST /api/wa/mute': async req => {
       employee(req);
-      const config = settings();
+      ensureAnyConfigured();
       const body = await readJson(req);
       const account = typeof body.account === 'string' ? body.account : '';
       const chat = resolveIncomingChat(body.chat);
@@ -1751,6 +2050,7 @@ function create({ dir, siteId, site, now = () => Date.now(), sync = { every: SYN
       }
       const row = store.account(account);
       if (!row) throw problem('unknown-account');
+      const config = settingsForRow(row);
       const answer = await ask(config, 'POST', `/api/sessions/${row.session}/chats/mute`, { chatId: chat, muteUntil: targetUntil });
       if (answer.status === 200 || answer.status === 201) {
         const synced = answer.body?.success !== false;
@@ -1762,7 +2062,7 @@ function create({ dir, siteId, site, now = () => Date.now(), sync = { every: SYN
     },
     'POST /api/wa/read': async req => {
       employee(req);
-      const config = settings();
+      ensureAnyConfigured();
       const body = await readJson(req);
       const account = typeof body.account === 'string' ? body.account : '';
       const chat = resolveIncomingChat(body.chat);
@@ -1770,6 +2070,7 @@ function create({ dir, siteId, site, now = () => Date.now(), sync = { every: SYN
       if (!ACCOUNT.test(account) || !CHAT.test(chat) || typeof unread !== 'boolean') throw problem('invalid-request');
       const row = store.account(account);
       if (!row) throw problem('unknown-account');
+      const config = settingsForRow(row);
       const endpoint = unread ? 'unread' : 'read';
       const answer = await ask(config, 'POST', `/api/sessions/${row.session}/chats/${endpoint}`, { chatId: chat });
       if (answer.status === 200 || answer.status === 201) {
@@ -1782,13 +2083,14 @@ function create({ dir, siteId, site, now = () => Date.now(), sync = { every: SYN
     },
     'POST /api/wa/chat/clear': async req => {
       employee(req);
-      const config = settings();
+      ensureAnyConfigured();
       const body = await readJson(req);
       const account = typeof body.account === 'string' ? body.account : '';
       const chat = resolveIncomingChat(body.chat);
       if (!ACCOUNT.test(account) || !CHAT.test(chat)) throw problem('invalid-request');
       const row = store.account(account);
       if (!row) throw problem('unknown-account');
+      const config = settingsForRow(row);
       const answer = await ask(config, 'DELETE', `/api/sessions/${row.session}/chats/${encodeURIComponent(chat)}/messages`);
       if (answer.status === 200 || answer.status === 201 || answer.status === 204) {
         const synced = answer.body?.success !== false;
@@ -1799,13 +2101,14 @@ function create({ dir, siteId, site, now = () => Date.now(), sync = { every: SYN
     },
     'POST /api/wa/chat/delete': async req => {
       employee(req);
-      const config = settings();
+      ensureAnyConfigured();
       const body = await readJson(req);
       const account = typeof body.account === 'string' ? body.account : '';
       const chat = resolveIncomingChat(body.chat);
       if (!ACCOUNT.test(account) || !CHAT.test(chat)) throw problem('invalid-request');
       const row = store.account(account);
       if (!row) throw problem('unknown-account');
+      const config = settingsForRow(row);
       const answer = await ask(config, 'POST', `/api/sessions/${row.session}/chats/delete`, { chatId: chat });
       if (answer.status === 200 || answer.status === 201 || answer.status === 204) {
         const synced = answer.body?.success !== false;
@@ -1817,7 +2120,7 @@ function create({ dir, siteId, site, now = () => Date.now(), sync = { every: SYN
     },
     'POST /api/wa/pin': async req => {
       employee(req);
-      const config = settings();
+      ensureAnyConfigured();
       const body = await readJson(req);
       const account = typeof body.account === 'string' ? body.account : '';
       const chat = resolveIncomingChat(body.chat);
@@ -1825,6 +2128,7 @@ function create({ dir, siteId, site, now = () => Date.now(), sync = { every: SYN
       if (!ACCOUNT.test(account) || !CHAT.test(chat) || typeof pin !== 'boolean') throw problem('invalid-request');
       const row = store.account(account);
       if (!row) throw problem('unknown-account');
+      const config = settingsForRow(row);
       const answer = await ask(config, 'POST', `/api/sessions/${row.session}/chats/pin`, { chatId: chat, pin });
       if (answer.status === 200 || answer.status === 201) {
         const synced = answer.body?.success !== false;
@@ -1845,7 +2149,7 @@ function create({ dir, siteId, site, now = () => Date.now(), sync = { every: SYN
         for (const [k, v] of Object.entries(obj)) out[mapId(k)] = v;
         return out;
       };
-      const config = loadConfig();
+      const configuredSlots = discoverConfiguredSlots();
       const accounts = {};
       const states = {};
       const rows = store.accounts();
@@ -1861,11 +2165,13 @@ function create({ dir, siteId, site, now = () => Date.now(), sync = { every: SYN
         };
       }
       const wantLive = url.searchParams.get('live') === '1';
-      if (wantLive && config.configured && rows.length && now() - lastPinSyncAt >= 10000) {
+      if (wantLive && configuredSlots.length && rows.length && now() - lastPinSyncAt >= 10000) {
         lastPinSyncAt = now();
         for (const row of rows) {
+          const rowCfg = loadConfigForSlot(row.slot);
+          if (!rowCfg.configured) continue;
           try {
-            const list = await ask(config, 'GET', `/api/sessions/${row.session}/chats?limit=1000`);
+            const list = await ask(rowCfg, 'GET', `/api/sessions/${row.session}/chats?limit=1000`);
             if (list.status !== 200 || !Array.isArray(list.body)) continue;
             const livePinned = [], liveArchived = [], liveMuted = [], liveUnread = {}, liveMuteExp = {};
             for (const chat of list.body) {
@@ -1897,7 +2203,7 @@ function create({ dir, siteId, site, now = () => Date.now(), sync = { every: SYN
     },
     'POST /api/wa/sync': async req => {
       employee(req);
-      settings();
+      ensureAnyConfigured();
       const t = now();
       if (t - lastManualSyncAt < 15000) return { ok: true, started: false };
       lastManualSyncAt = t;
@@ -1907,13 +2213,14 @@ function create({ dir, siteId, site, now = () => Date.now(), sync = { every: SYN
     'POST /api/wa/check-number': async req => {
       const actor = employee(req);
       const vm = piiGuard.getEffectiveViewerMode(dir, actor);
-      const config = settings();
+      ensureAnyConfigured();
       const body = await readJson(req);
       const account = typeof body.account === 'string' ? body.account : '';
       const numDigits = typeof body.number === 'string' ? digits(body.number) : '';
       if (!ACCOUNT.test(account) || numDigits.length < 7 || numDigits.length > 15) throw problem('invalid-request');
       const row = store.account(account);
       if (!row) throw problem('unknown-account');
+      const config = settingsForRow(row);
       const formatCheckOut = (res, cached) => {
         if (!vm.isMasked || !res?.whatsappId) return { ...res, cached };
         const tok = piiGuard.tokenizeChatId(dir, res.whatsappId);
@@ -1978,13 +2285,14 @@ function create({ dir, siteId, site, now = () => Date.now(), sync = { every: SYN
           cached,
         };
       };
-      const config = settings();
+      ensureAnyConfigured();
       const account = url.searchParams.get('account') || '';
       const chat = url.searchParams.get('chat') || '';
       const wantRefresh = url.searchParams.get('refresh') === '1';
       if (!ACCOUNT.test(account) || !GROUP_CHAT.test(chat)) throw problem('invalid-request');
       const row = store.account(account);
       if (!row) throw problem('unknown-account');
+      const config = settingsForRow(row);
       const t = now(), cacheKey = `${row.id}:${chat}`, hit = groupInfoCache.get(cacheKey);
       if (hit && ((!wantRefresh && t - hit.at < GROUP_INFO_CACHE_MS) || (wantRefresh && t - hit.at < GROUP_INFO_REFRESH_COOLDOWN_MS))) {
         return maskGroupOut(hit.result, true);
@@ -2031,56 +2339,17 @@ function create({ dir, siteId, site, now = () => Date.now(), sync = { every: SYN
     },
     'POST /api/wa/transcribe': transcribe,
 
-    'POST /api/wa/hook': async req => {
-      const config = settings();
-      const raw = await readRaw(req, MAX_HOOK_BODY);
-      if (!signed(raw, req.headers['x-openwa-signature'], config.hookSecret)) throw problem('bad-signature');
-      let delivery = null;
-      try {
-        delivery = JSON.parse(raw.toString('utf8'));
-      } catch {}
-      if (!delivery || typeof delivery.event !== 'string' || typeof delivery.sessionId !== 'string' || typeof delivery.idempotencyKey !== 'string' || !delivery.idempotencyKey) throw problem('invalid-request');
-      const row = store.accountOfSession(delivery.sessionId);
-      if (!row || !EVENTS.includes(delivery.event)) return { ok: true, stored: false };
-      const data = delivery.data && typeof delivery.data === 'object' ? delivery.data : {};
-      // The bytes of a picture or a recording are not kept here; they are fetched from OpenWA when needed.
-      if (data.media && typeof data.media === 'object') delete data.media.data;
-      const at = Number.isNaN(Date.parse(delivery.timestamp)) ? new Date(now()).toISOString() : new Date(delivery.timestamp).toISOString();
-      const stored = store.addEvent({ key: delivery.idempotencyKey, account: row.id, name: delivery.event, at, body: JSON.stringify(data) });
-      if (stored) {
-        console.log(`wa hook stored event=${delivery.event} account=${row.id}`);
-        wake();
-        // Record webhook message IDs for deduplication without advancing chat.stamp, so the next catch-up still verifies
-        // history and recovers any earlier or same-second message whose webhook dropped.
-        if ((delivery.event === 'message.received' || delivery.event === 'message.sent') && typeof data.id === 'string' && data.id) {
-          store.markMessage(row.id, data.id);
-          const msgChat = String(data.chatId || (data.fromMe ? data.to : data.from) || '');
-          if (sync.every > 0 && isGroupChatId(msgChat) && !store.chat(row.id, msgChat)) syncSoon(row.id);
-          if (msgChat && !isGroupChatId(msgChat)) {
-            syncWaActivity({
-              dir,
-              siteId,
-              chatId: msgChat,
-              name: data.fromMe ? '' : String(data.pushName || data.notifyName || data.senderName || ''),
-              side: data.fromMe ? 'out' : 'in',
-              preview: String(data.body || data.text || data.caption || (data.media ? `[${data.media.mimetype || 'media'}]` : '')),
-              actorName: siteId,
-              messageId: data.id ? String(data.id) : '',
-              occurredAt: at,
-            });
-          }
-        }
-        if (delivery.event === 'session.authenticated' || delivery.event === 'session.disconnected' || (delivery.event === 'session.status' && ['ready', 'disconnected', 'failed', 'stopped'].includes(data.status))) clearScanTimer(row.id);
-        if (delivery.event === 'session.authenticated' || (delivery.event === 'session.status' && data.status === 'ready')) syncSoon(row.id);
-      }
-      return { ok: true, stored };
-    },
+    'POST /api/wa/hook': async req => handleHook(req, openwaSlots.PRIMARY_SLOT),
   };
 
   async function handle(req, res, pathname) {
-    const route = routes[`${req.method} ${pathname}`];
+    const slotHookMatch = pathname.match(/^\/api\/wa\/hook\/(s[2-8])$/);
+    const isHookRoute = pathname === '/api/wa/hook' || Boolean(slotHookMatch);
+    const route = slotHookMatch
+      ? (req.method === 'POST' ? (r => handleHook(r, slotHookMatch[1])) : null)
+      : routes[`${req.method} ${pathname}`];
     if (!route) {
-      const known = Object.keys(routes).some(key => key.endsWith(' ' + pathname));
+      const known = Boolean(slotHookMatch) || Object.keys(routes).some(key => key.endsWith(' ' + pathname));
       return sendJson(res, known ? 405 : 404, { error: known ? 'method-not-allowed' : 'not-found' });
     }
     // A page of another site must not act with this site's cookie: check Sec-Fetch-Site and Origin against Host.
@@ -2094,7 +2363,7 @@ function create({ dir, siteId, site, now = () => Date.now(), sync = { every: SYN
         return hasPort ? u.host.toLowerCase() !== host : u.hostname.toLowerCase() !== host;
       } catch { return true; }
     })();
-    if (pathname !== '/api/wa/hook' && req.method !== 'GET' && (req.headers['sec-fetch-site'] === 'cross-site' || badOrigin)) {
+    if (!isHookRoute && req.method !== 'GET' && (req.headers['sec-fetch-site'] === 'cross-site' || badOrigin)) {
       req.resume();
       return sendJson(res, 403, { error: 'forbidden' });
     }
@@ -2142,9 +2411,10 @@ function create({ dir, siteId, site, now = () => Date.now(), sync = { every: SYN
     });
   }
   async function syncAccount(account) {
-    const config = loadConfig();
     const row = store.account(account);
-    if (!config.configured || !row || syncing.has(account)) return;
+    if (!row || syncing.has(account)) return;
+    const config = loadConfigForSlot(row.slot);
+    if (!config.configured) return;
     syncing.add(account);
     let chats = 0, messages = 0;
     try {
@@ -2238,9 +2508,10 @@ function create({ dir, siteId, site, now = () => Date.now(), sync = { every: SYN
   async function deepSyncAccount(account) {
     const limit = Math.max(0, Math.trunc(Number(deepSync?.limit) || 0));
     if (draining || limit <= 0 || deepSyncing.has(account)) return { chats: 0, messages: 0 };
-    const config = loadConfig();
     const row = store.account(account);
-    if (!config.configured || !row) return { chats: 0, messages: 0 };
+    if (!row) return { chats: 0, messages: 0 };
+    const config = loadConfigForSlot(row.slot);
+    if (!config.configured) return { chats: 0, messages: 0 };
     const pending = store.pendingDeepChats(account);
     if (!pending.length) return { chats: 0, messages: 0 };
     deepSyncing.add(account);

@@ -145,6 +145,7 @@
       radarExpanded: true,
     },
     shared: { version: 0, priceList: null, quickReplies: [], tagGroups: [], personas: [], defaultPersona: '' },
+    waSlots: { loaded: false, provisioned: false, defaultMaxSlots: 2, sites: [], room: null },
     materials: { loaded: false, zones: [], groups: [], items: [], zone: 'public', type: 'all', group: '', query: '' },
     pendingPrice: null,
     idleExpanded: false,
@@ -251,13 +252,23 @@
       render();
     }
     const tzOff = window.WA_TZ ? window.WA_TZ.offset() : new Date().getTimezoneOffset();
-    const [list, accounts, sharedRes, matRes] = await Promise.all([
+    const [list, accounts, sharedRes, matRes, waSlotsRes] = await Promise.all([
       get('/api/auth/sites/overview' + '?tzOffset=' + tzOff),
       get('/api/auth/users'),
       get('/api/site/shared'),
       get('/api/site/materials'),
+      get('/api/auth/wa-slots'),
     ]);
     if (seq !== state.loadSeq) return;
+    if (waSlotsRes.status === 200 && waSlotsRes.body && typeof waSlotsRes.body === 'object') {
+      state.waSlots = {
+        loaded: true,
+        provisioned: Boolean(waSlotsRes.body.provisioned),
+        defaultMaxSlots: Number(waSlotsRes.body.defaultMaxSlots || 2),
+        sites: rows(waSlotsRes.body.sites),
+        room: waSlotsRes.body.room || null,
+      };
+    }
     state.failed = list.status !== 200;
     state.users = accounts.status === 200 ? rows(accounts.body.users) : [];
     state.provisioned = !state.failed && list.body.provisioned === true;
@@ -394,7 +405,14 @@
   }
 
   function siteRowHTML(entry, { compactActs = false } = {}) {
-    const who = `<strong>${esc(names(entry))}</strong><small>${esc(entry.employees.map(e => e.username).join('、'))}</small>`;
+    const slotRec = !compactActs ? state.waSlots.sites.find(x => x.siteId === entry.siteId) : null;
+    const slotPill = slotRec
+      ? `<span class="ms-slot-badge${slotRec.usedSlots > 1 ? ' is-multi' : ''}" title="独立 OpenWA 容器槽位：已开 ${slotRec.usedSlots} / 配额上限 ${slotRec.maxSlots}">容器 ${slotRec.usedSlots}/${slotRec.maxSlots}</span>`
+      : '';
+    const slotBtn = !compactActs && state.waSlots.loaded
+      ? `<button type="button" class="fid-btn slim" data-master="waSlotsManage" data-id="${esc(entry.siteId)}">${icon('Server')}容器配额</button>`
+      : '';
+    const who = `<strong>${esc(names(entry))}${slotPill}</strong><small>${esc(entry.employees.map(e => e.username).join('、'))}</small>`;
     const acts = `<div class="fid-master-acts">${entry.employees.map(e => `<span>${entry.employees.length > 1 ? esc(e.username) + (e.disabled ? '（已停用）' : '') + '：' : ''}${accountActs(e)}</span>`).join('')}</div>`;
     if (entry.workspaceState === 'stopped') {
       return `<tr>
@@ -402,11 +420,11 @@
         <td><span class="fid-master-badge is-muted fid-master-stopped-badge">已停用封存</span></td>
         <td><strong>${entry.totalCustomers || 0}</strong></td>
         <td colspan="3" class="fid-master-quiet">工作区已停机封存（历史客户与已缓存媒体完整保留，支持只读查阅）</td>
-        <td><button type="button" class="fid-btn tint slim" data-master="open" data-id="${esc(entry.siteId)}">${icon('MessagesSquare')}只读查看</button>${compactActs ? '' : acts}</td>
+        <td><div class="ms-row-ops"><button type="button" class="fid-btn tint slim" data-master="open" data-id="${esc(entry.siteId)}">${icon('MessagesSquare')}只读查看</button>${slotBtn}</div>${compactActs ? '' : acts}</td>
       </tr>`;
     }
     if (entry.workspaceState && entry.workspaceState !== 'ready') {
-      return `<tr><td class="fid-master-who">${who}</td><td colspan="5" class="fid-master-quiet">${esc(workspaceText(entry.workspaceState))}</td><td>${compactActs ? '<button type="button" class="fid-btn slim" data-master="tab" data-id="admin">账号管理</button>' : acts}</td></tr>`;
+      return `<tr><td class="fid-master-who">${who}</td><td colspan="5" class="fid-master-quiet">${esc(workspaceText(entry.workspaceState))}</td><td>${compactActs ? '<button type="button" class="fid-btn slim" data-master="tab" data-id="admin">账号管理</button>' : `<div class="ms-row-ops">${slotBtn}</div>${acts}`}</td></tr>`;
     }
     const st = effectiveWaStatus(entry);
     const [stLabel, stTone] = WA_BADGE[st] || WA_BADGE.unlinked;
@@ -431,7 +449,7 @@
       <td>${waitHtml}</td>
       <td>${followHtml}</td>
       <td>${msgHtml}</td>
-      <td><div class="ms-row-ops"><button type="button" class="fid-btn tint slim" data-master="open" data-id="${esc(entry.siteId)}">${icon('MessagesSquare')}巡检</button>${compactActs ? `<button type="button" class="fid-btn slim" data-master="dirBySite" data-id="${esc(entry.siteId)}">客户</button>` : ''}</div>${compactActs ? '' : acts}</td>
+      <td><div class="ms-row-ops"><button type="button" class="fid-btn tint slim" data-master="open" data-id="${esc(entry.siteId)}">${icon('MessagesSquare')}巡检</button>${slotBtn}${compactActs ? `<button type="button" class="fid-btn slim" data-master="dirBySite" data-id="${esc(entry.siteId)}">客户</button>` : ''}</div>${compactActs ? '' : acts}</td>
     </tr>`;
   }
 
@@ -1121,8 +1139,11 @@
     const rowsHtml = state.sites.map(entry => guarded(() => siteRowHTML(entry), `<tr><td class="fid-master-who"><strong>${esc(entry.siteId || '')}</strong></td><td colspan="6" class="fid-master-quiet">数据读取异常</td></tr>`)).join('');
     return `<section class="fid-master-card ms-table-card">
       <div class="ms-card-toolbar">
-        <div class="ms-card-title"><h2>${icon('UsersRound')}员工账号与独立工作区生命周期</h2><span>支持一键过户交接、重置密码、停用封存（保留全部历史与媒体）及彻底销毁</span></div>
-        ${state.provisioned || state.user?.role === 'admin' ? `<button type="button" class="fid-btn blue slim" data-master="create">${icon('UserRoundPlus')}新建账号</button>` : ''}
+        <div class="ms-card-title"><h2>${icon('UsersRound')}员工账号与独立工作区生命周期</h2><span>支持一机一号多 OpenWA 容器槽位配额、一键过户交接、重置密码、停用封存及彻底销毁</span></div>
+        <div class="ms-bar-ops">
+          ${state.waSlots.loaded ? `<button type="button" class="fid-btn slim" data-master="waSlotsGlobal">${icon('Server')}默认容器配额（${state.waSlots.defaultMaxSlots}）</button>` : ''}
+          ${state.provisioned || state.user?.role === 'admin' ? `<button type="button" class="fid-btn blue slim" data-master="create">${icon('UserRoundPlus')}新建账号</button>` : ''}
+        </div>
       </div>
       <div class="fid-table-scroll" tabindex="0" aria-label="员工账号生命周期表"><table class="fid-table fid-master-table"><thead><tr>${['员工', 'WhatsApp 状态', '客户数', '待我回复', '今日/逾期待办', '今日出站（网页占比）', '生命周期操作'].map(title => `<th scope="col">${title}</th>`).join('')}</tr></thead><tbody>${rowsHtml}</tbody></table></div>
     </section>`;
@@ -1254,6 +1275,78 @@
     say(answer.status === 200 ? (on ? '账号已启用' : '账号已停用封存') + also : problemText(answer));
     load();
   }
+  async function waSlotsRequest(method, sub = '', body = null) {
+    try {
+      const res = await fetch('/api/auth/wa-slots' + sub, {
+        method,
+        headers: body ? { 'Content-Type': 'application/json' } : {},
+        body: body ? JSON.stringify(body) : undefined,
+      });
+      let json = {};
+      try { json = await res.json(); } catch {}
+      return { status: res.status, body: json };
+    } catch {
+      return { status: 0, body: {} };
+    }
+  }
+  async function reloadWaSlots() {
+    const res = await waSlotsRequest('GET', '');
+    if (res.status === 200 && res.body) {
+      state.waSlots = {
+        loaded: true,
+        provisioned: Boolean(res.body.provisioned),
+        defaultMaxSlots: Number(res.body.defaultMaxSlots || 2),
+        sites: rows(res.body.sites),
+        room: res.body.room || null,
+      };
+    }
+    return state.waSlots;
+  }
+  function waSlotsGlobalDialog() {
+    const cur = state.waSlots.defaultMaxSlots || 2;
+    const rm = state.waSlots.room;
+    const roomTip = rm ? `当前宿主机 OpenWA 容器：运行 ${rm.runningOpenwa} / 上限 ${rm.maxOpenwa}，可用内存 ${Math.round((rm.freeMb || 0) / 102.4) / 10} GB。` : '';
+    showDialog('全站默认独立容器配额', `<form id="master-wa-slots-global" class="fid-master-form" novalidate>
+      <p>每位客服在配额范围内，点击「扫码绑定」新增 WhatsApp 号码时会自动创建并启动独立的 OpenWA 容器（一机一号隔离，降低风控关联）。${roomTip ? '<br>' + esc(roomTip) : ''}</p>
+      <label class="field">默认单客服最大独立容器数（1–8）<input type="number" name="defaultMaxSlots" min="1" max="8" required value="${cur}"></label>
+      <p class="fid-master-problem" role="alert" hidden></p>
+    </form>`, '<button type="button" class="fid-btn" data-master="close">取消</button><button type="submit" form="master-wa-slots-global" class="fid-btn blue">保存默认配额</button>');
+  }
+  function waSlotsDialog(siteId) {
+    const rec = state.waSlots.sites.find(s => s.siteId === siteId);
+    if (!rec) return say('未找到该子站的容器槽位信息，请先刷新。');
+    const rm = state.waSlots.room;
+    const listHtml = (rec.slots || []).map(s => {
+      const tone = s.state === 'ready' ? 'on' : s.state === 'starting' ? 'warn' : s.state === 'failed' ? 'danger' : 'muted';
+      const stTxt = { ready: '运行中', starting: '启动中…', stopping: '停止中', stopped: '已停机', failed: '异常', missing: '未创建' }[s.state] || s.state;
+      const accTxt = s.accountCount > 0 ? `已绑 ${s.accountCount} 个号${s.shared ? '（历史共容）' : ''}` : '空闲（0 号）';
+      const delBtn = !s.primary && state.waSlots.provisioned && !['starting', 'stopping', 'removing'].includes(s.state)
+        ? `<button type="button" class="fid-btn danger slim" data-master="waSlotRemove" data-id="${esc(siteId)}" data-slot="${esc(s.slot)}">销毁此容器</button>`
+        : (s.primary ? '<span class="fid-master-quiet">主容器</span>' : '');
+      return `<div class="ms-slot-row">
+        <div class="ms-slot-row-left">
+          <strong>${s.primary ? '主容器 #1' : `独立容器 #${s.slotNum} (${esc(s.slot)})`}</strong>
+          <span class="fid-master-badge is-${tone}">${esc(stTxt)}</span>
+          <span class="fid-master-quiet">${esc(accTxt)}</span>
+        </div>
+        <div>${delBtn}</div>
+      </div>`;
+    }).join('');
+    const canAdd = state.waSlots.provisioned && rec.canCreate;
+    showDialog(`独立容器槽位管理 · ${siteId}`, `
+      <form id="master-wa-slots-site" class="ms-slot-quota-bar" data-site="${esc(siteId)}" novalidate>
+        <label>单客服容器上限（1–8；留空继承默认 ${state.waSlots.defaultMaxSlots}）
+          <input type="number" name="maxSlots" class="fid-input" min="1" max="8" placeholder="默认 ${state.waSlots.defaultMaxSlots}" value="${rec.isCustomQuota ? rec.maxSlots : ''}">
+        </label>
+        <button type="submit" class="fid-btn blue slim">保存配额</button>
+        ${canAdd ? `<button type="button" class="fid-btn slim" data-master="waSlotAdd" data-id="${esc(siteId)}">${icon('Plus')}预建新独立容器</button>` : ''}
+      </form>
+      <p class="fid-master-quiet" style="margin-top:8px">已用槽位：<strong>${rec.usedSlots} / ${rec.maxSlots}</strong>${rm ? ` · 主机 OpenWA 总容器 ${rm.runningOpenwa}/${rm.maxOpenwa}` : ''}</p>
+      <div class="ms-slot-list">${listHtml}</div>
+      <p class="fid-master-problem" role="alert" hidden></p>
+    `, '<button type="button" class="fid-btn" data-master="close">关闭</button>');
+  }
+
   function removeForm(username, problem = '') {
     const account = state.users.find(user => user.username === username) || { username, role: 'agent' };
     const shared = state.sites.some(entry => entry.employees.length > 1 && entry.employees.some(e => e.username === username));
@@ -2581,6 +2674,29 @@
     },
     create: () => createForm(),
     handover: username => handoverForm(username),
+    waSlotsGlobal: () => waSlotsGlobalDialog(),
+    waSlotsManage: async siteId => { await reloadWaSlots(); waSlotsDialog(siteId); },
+    waSlotAdd: async siteId => {
+      const res = await waSlotsRequest('POST', '', { siteId });
+      if (res.status !== 202 && res.status !== 200) {
+        return setDialogProblem(res.body?.error === 'slot-quota-reached' ? '已达到该客服的容器上限，请先调高配额。' : (res.body?.error === 'workspace-low-memory' ? '主机可用内存不足。' : '创建独立容器失败。'));
+      }
+      say(`已开始为 ${siteId} 启动独立容器 ${res.body.slot}（约 20 秒就绪）。`);
+      await reloadWaSlots();
+      waSlotsDialog(siteId);
+      render();
+    },
+    waSlotRemove: async (siteId, el) => {
+      const slot = el?.dataset?.slot || '';
+      if (!siteId || !slot || slot === '1') return;
+      if (!confirm(`确定销毁 ${siteId} 的独立容器 ${slot}？该容器内绑定的号码将被退出并删除数据卷。`)) return;
+      const res = await waSlotsRequest('POST', '/remove', { siteId, slot });
+      if (res.status !== 200) return setDialogProblem('销毁容器失败，请稍后重试。');
+      say(`已销毁 ${siteId} 的独立容器 ${slot}。`);
+      await reloadWaSlots();
+      waSlotsDialog(siteId);
+      render();
+    },
     close: closeDialog,
     copy: () => {
       const input = $('#master-secret');
@@ -2859,6 +2975,30 @@
         if (!name) return setDialogProblem('请填写标签名称。');
         const next = state.shared.tagGroups.map(g => g.id === gid ? { ...g, tags: [...rows(g.tags), { id: nextPubId('t_'), name: name.slice(0, 24), color }] } : g);
         return saveShared({ sharedTagGroups: next }, '标准标签已添加并同步全站。', { inDialog: true });
+      }
+      if (form.id === 'master-wa-slots-global') {
+        const val = Number(form.elements.defaultMaxSlots?.value);
+        if (!Number.isInteger(val) || val < 1 || val > 8) return setDialogProblem('默认容器配额需为 1–8 的整数。');
+        const res = await waSlotsRequest('PUT', '/quota', { defaultMaxSlots: val });
+        if (res.status !== 200) return setDialogProblem(res.body?.message || '保存失败。');
+        closeDialog();
+        say(`全站默认容器配额已更新为 ${val}。`);
+        await reloadWaSlots();
+        return render();
+      }
+      if (form.id === 'master-wa-slots-site') {
+        const sid = form.dataset.site;
+        const raw = String(form.elements.maxSlots?.value || '').trim();
+        const maxSlots = raw === '' ? null : Number(raw);
+        if (maxSlots !== null && (!Number.isInteger(maxSlots) || maxSlots < 1 || maxSlots > 8)) {
+          return setDialogProblem('单客服配额需为 1–8 的整数，或留空继承默认值。');
+        }
+        const res = await waSlotsRequest('PUT', '/quota', { siteId: sid, maxSlots });
+        if (res.status !== 200) return setDialogProblem(res.body?.message || '保存失败。');
+        say(maxSlots === null ? `${sid} 已恢复继承全站默认配额。` : `${sid} 独立容器配额已更新为 ${maxSlots}。`);
+        await reloadWaSlots();
+        waSlotsDialog(sid);
+        return render();
       }
       if (form.id === 'master-mat-group') {
         const zone = form.elements.zone.value, name = form.elements.name.value.trim(), note = form.elements.note.value.trim();

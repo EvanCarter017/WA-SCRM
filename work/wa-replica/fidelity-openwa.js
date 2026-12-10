@@ -4,6 +4,8 @@
   let openwaPairing = null;
   // What the server said about the link: null until asked, then { configured, reachable }.
   let openwaServer = null;
+  // Multi-OpenWA container slots & quota cache (runtime-only, never persisted into site DB).
+  let openwaSlotsMeta = { loaded: false, provisioned: false, isolateSlots: false, maxSlots: 2, usedSlots: 1, canCreate: false, slots: [], accountsById: new Map(), room: null };
   const openwaClient = 'p' + Date.now().toString(36) + Math.random().toString(36).slice(2, 10);
   // OpenWA renews a QR code in rounds: the first code of a round after about a minute, five more every twenty
   // seconds, then nothing for about a minute until the next round. The longest it shows one code is about seventy
@@ -31,11 +33,98 @@
       return { status: 0, body: {} };
     }
   }
+  async function openwaAuthSlotsCall(method, sub = '', body = null) {
+    try {
+      const response = await fetch('/api/auth/wa-slots' + sub, {
+        method,
+        headers: body ? { 'Content-Type': 'application/json' } : {},
+        body: body ? JSON.stringify(body) : undefined,
+      });
+      let answer = {};
+      try { answer = await response.json(); } catch (e) {}
+      return { status: response.status, body: answer };
+    } catch (e) {
+      return { status: 0, body: {} };
+    }
+  }
+  async function openwaLoadSlotsMeta({ renderAfter = true } = {}) {
+    const [waRes, authRes] = await Promise.all([
+      openwaCall('GET', 'slots'),
+      openwaAuthSlotsCall('GET', ''),
+    ]);
+    const accountsById = new Map();
+    const waSlotMap = new Map();
+    if (waRes.status === 200 && waRes.body) {
+      if (Array.isArray(waRes.body.accounts)) {
+        for (const acc of waRes.body.accounts) {
+          if (acc?.account) accountsById.set(acc.account, acc);
+        }
+      }
+      if (Array.isArray(waRes.body.slots)) {
+        for (const s of waRes.body.slots) waSlotMap.set(s.slot, s);
+      }
+    }
+    const mergedSlots = [];
+    const seen = new Set();
+    const authBody = authRes.status === 200 && authRes.body ? authRes.body : null;
+    if (authBody && Array.isArray(authBody.slots)) {
+      for (const s of authBody.slots) {
+        const waInfo = waSlotMap.get(s.slot) || null;
+        seen.add(s.slot);
+        mergedSlots.push({
+          ...s,
+          reachable: waInfo ? Boolean(waInfo.reachable) : (s.state === 'ready'),
+          proxy: waInfo?.proxy || null,
+          shared: waInfo ? Boolean(waInfo.shared) : Boolean(s.shared),
+          occupied: waInfo ? Boolean(waInfo.occupied) : Boolean(s.occupied),
+          accountIds: waInfo?.accountIds || s.accountIds || [],
+        });
+      }
+    }
+    for (const [slot, waInfo] of waSlotMap) {
+      if (seen.has(slot)) continue;
+      mergedSlots.push({
+        slot,
+        slotNum: waInfo.slotNum || (slot === '1' ? 1 : Number(String(slot).slice(1)) || 2),
+        primary: Boolean(waInfo.primary || slot === '1'),
+        state: waInfo.reachable ? 'ready' : 'starting',
+        envReady: Boolean(waInfo.configured),
+        reachable: Boolean(waInfo.reachable),
+        accountIds: waInfo.accountIds || [],
+        accountCount: (waInfo.accountIds || []).length,
+        occupied: Boolean(waInfo.occupied),
+        shared: Boolean(waInfo.shared),
+        removable: false,
+        proxy: waInfo.proxy || null,
+      });
+    }
+    mergedSlots.sort((a, b) => (a.slotNum || 99) - (b.slotNum || 99));
+    openwaSlotsMeta = {
+      loaded: true,
+      provisioned: Boolean(authBody?.provisioned),
+      isolateSlots: Boolean(waRes.status === 200 && waRes.body?.isolateSlots),
+      maxSlots: Number(authBody?.maxSlots || 2),
+      usedSlots: Number(authBody?.usedSlots || mergedSlots.length || 1),
+      canCreate: Boolean(authBody?.canCreate),
+      slots: mergedSlots,
+      accountsById,
+      room: authBody?.room || null,
+    };
+    if (renderAfter && ui.view === 'numbers') render();
+    return openwaSlotsMeta;
+  }
   function openwaStopScan(accountId, { keepalive = false } = {}) {
     if (!accountId) return;
     fetch('/api/wa/link/stop', { method: 'POST', keepalive, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ account: accountId }) }).catch(() => {});
   }
   const openwaProblem = answer => answer.status === 0 ? '无法连接服务器，请检查网络后重试。'
+    : answer.body?.error === 'slot-quota-reached' ? `独立容器槽位已达配额上限（${answer.body?.usedSlots || openwaSlotsMeta.usedSlots}/${answer.body?.maxSlots || openwaSlotsMeta.maxSlots}），请联系主管扩容或先释放闲置容器。`
+    : answer.body?.error === 'slot-occupied' ? '该独立容器槽位已绑定其他号码（一机一号隔离限制），请使用空闲槽位或新增独立容器。'
+    : answer.body?.error === 'slot-required' ? '现有容器槽位均已绑定号码，需先创建新的独立 OpenWA 容器再绑定新号。'
+    : answer.body?.error === 'slot-not-ready' ? '新独立 OpenWA 容器仍在初始化中，请稍候片刻后重试。'
+    : answer.body?.error === 'workspace-low-memory' ? '服务器可用内存不足，暂时无法启动新的独立 OpenWA 容器，请联系运维或先释放闲置容器。'
+    : answer.body?.error === 'workspace-full' || answer.body?.error === 'workspace-slot-limit' ? '服务器独立 OpenWA 容器数量已达上限，请联系运维扩容或释放闲置容器。'
+    : answer.body?.error === 'workspace-busy' ? '独立容器正在启动或回收中，请稍后再试。'
     : answer.status === 503 ? '服务器尚未接入 WhatsApp 连接，请联系管理员。'
     : answer.status === 502 ? 'WhatsApp 连接服务暂时不可用，请稍后重试。'
     : answer.status === 501 ? '当前 WhatsApp 引擎暂不支持此操作。'
@@ -500,26 +589,82 @@
 
   // 号码管理 is a page of its own (plan 090): the menu leads to it, and the chat page has no switch any more.
   function openwaNumbersTop() {
-    return `<div class="fid-wa-top">${fidButton('扫码绑定','openwaBind','QrCode','gradient')}</div>`;
+    const quotaChip = openwaSlotsMeta.loaded
+      ? `<span class="openwa-quota-chip${openwaSlotsMeta.usedSlots >= openwaSlotsMeta.maxSlots ? ' is-full' : ''}" title="每个 WhatsApp 号码运行在独立的 OpenWA 容器中以降低风控关联">${icon('Server')}独立容器槽位：<strong>${openwaSlotsMeta.usedSlots} / ${openwaSlotsMeta.maxSlots}</strong></span>`
+      : '';
+    return `<div class="fid-wa-top">${fidButton('扫码绑定','openwaBind','QrCode','gradient')}${quotaChip}${fidButton('刷新状态','openwaRefreshSlotsBtn','RefreshCw','slim')}</div>`;
+  }
+
+  function openwaProxyBadgeHTML(proxy) {
+    if (!proxy || !proxy.enabled) return '<span class="openwa-egress-chip is-muted">机房直连</span>';
+    if (proxy.forceDirect) return '<span class="openwa-egress-chip is-warn">临时直连</span>';
+    if (proxy.activeMode === 'fallback_direct') return '<span class="openwa-egress-chip is-danger" title="住宅代理故障已自动退回机房 IP 保活">已退回机房</span>';
+    return '<span class="openwa-egress-chip is-ok">静态住宅代理</span>';
+  }
+
+  function openwaSlotCellHTML(a) {
+    const meta = openwaSlotsMeta.accountsById.get(a.id) || null;
+    if (!meta) return '<span class="openwa-egress-chip is-muted">未分配槽位</span>';
+    const slotLabel = `容器 #${meta.slotNum || (meta.slot === '1' ? 1 : 2)}`;
+    const sharedTag = meta.sharedSlot
+      ? '<span class="openwa-slot-pill is-warn" title="历史共容容器：建议空闲时段迁移至独立新容器以降低风控关联">共容 · 建议迁出</span>'
+      : '';
+    return `<div class="openwa-slot-cell"><span class="openwa-slot-pill">${esc(slotLabel)}</span>${sharedTag}${openwaProxyBadgeHTML(meta.proxy)}</div>`;
+  }
+
+  function openwaIdleSlotsHTML() {
+    if (!openwaSlotsMeta.loaded) return '';
+    const idleExtras = (openwaSlotsMeta.slots || []).filter(s => !s.primary && !s.occupied);
+    if (!idleExtras.length) return '';
+    const items = idleExtras.map(s => {
+      const busy = ['starting', 'stopping', 'removing'].includes(s.state);
+      const ready = s.state === 'ready' && s.envReady;
+      const stTxt = s.state === 'starting' ? '正在初始化…' : s.state === 'failed' ? '启动异常' : ready ? '空闲可用' : (s.state || '待就绪');
+      const tone = ready ? 'is-ok' : (s.state === 'failed' ? 'is-danger' : 'is-warn');
+      return `<div class="openwa-idle-slot-card">
+        <div class="openwa-idle-slot-info">
+          <span class="openwa-slot-pill">独立容器 #${s.slotNum}</span>
+          <span class="openwa-egress-chip ${tone}">${esc(stTxt)}</span>
+          ${openwaProxyBadgeHTML(s.proxy)}
+        </div>
+        <div class="openwa-idle-slot-ops">
+          ${ready ? fidButton('在此槽位扫码', 'openwaBindSlot', 'QrCode', 'tint slim', fidActionID(s.slot)) : ''}
+          ${s.removable && !busy ? fidButton('释放闲置容器', 'openwaReleaseSlotAsk', 'Trash2', 'slim', fidActionID(s.slot)) : ''}
+        </div>
+      </div>`;
+    }).join('');
+    return `<div class="openwa-idle-slots" data-openwa-idle-slots>
+      <div class="openwa-idle-slots-head"><strong>闲置独立容器槽位</strong><span>可直接扫码绑定新号，或释放以回收服务器内存</span></div>
+      <div class="openwa-idle-slots-list">${items}</div>
+    </div>`;
   }
 
   function renderOpenwaNumbers() {
+    if (!openwaSlotsMeta.loaded && openwaServer?.configured) {
+      openwaLoadSlotsMeta({ renderAfter: true }).catch(() => {});
+    }
     const list = myAccounts();
     const chatCounts = new Map();
     for (const c of myCustomers()) chatCounts.set(c.account, (chatCounts.get(c.account) || 0) + 1);
     const rows = list.map(a => {
       const count = chatCounts.get(a.id) || 0;
+      const slotMeta = openwaSlotsMeta.accountsById.get(a.id) || null;
       const migrateBtn = count > 0 ? fidButton('迁移至新号','openwaMigrate','ArrowRightLeft','slim',fidActionID(a.id)) : '';
+      const isolateBtn = slotMeta?.sharedSlot && a.state !== 'pending'
+        ? fidButton('迁至独立容器','openwaMigrateSlotAsk','Server','tint slim',fidActionID(a.id))
+        : '';
       const actions = a.state === 'pending'
         ? fidButton('扫码绑定','openwaBind','QrCode','tint',fidActionID(a.id)) + migrateBtn
         : fidButton('进入聊天','openwaOpenChat','MessageCircle',a.state==='online'?'tint':'',fidActionID(a.id)) +
           (a.state==='online' ? '' : fidButton('重新连接','connect','RefreshCw','tint',fidActionID(a.id))) +
+          isolateBtn +
           migrateBtn +
           fidButton('解除绑定','openwaUnlinkAsk','','slim',fidActionID(a.id));
       const personaCell = typeof aiAccountPersonaSelectHtml === 'function' ? aiAccountPersonaSelectHtml(a.id, false) : '—';
       return `<tr>
         <td><strong>${esc(a.name)}</strong><span class="openwa-row-meta">${esc(a.number)}</span></td>
         <td><span class="state-text ${a.state==='reconnect'?'warn':''}"><span class="state-dot ${a.state==='reconnect'?'warning':a.state==='pending'?'offline':''}"></span>${openwaState(a)}</span></td>
+        <td>${openwaSlotCellHTML(a)}</td>
         <td>${esc(member(a.owner)?.name||'未分配')}</td>
         <td>${personaCell}</td>
         <td>${chatCounts.get(a.id)||0}</td>
@@ -531,11 +676,16 @@
       : !openwaServer.reachable ? '<span class="tag slate">连接服务暂时不可用</span>' : '';
     const cards = list.length ? `<div class="mob-card-list mob-number-cards">${list.map(a => {
       const count = chatCounts.get(a.id) || 0;
+      const slotMeta = openwaSlotsMeta.accountsById.get(a.id) || null;
       const migrateBtn = count > 0 ? fidButton('迁移','openwaMigrate','ArrowRightLeft','slim',fidActionID(a.id)) : '';
+      const isolateBtn = slotMeta?.sharedSlot && a.state !== 'pending'
+        ? fidButton('迁独立容器','openwaMigrateSlotAsk','Server','tint slim',fidActionID(a.id))
+        : '';
       const actions = a.state === 'pending'
         ? fidButton('扫码绑定','openwaBind','QrCode','blue slim',fidActionID(a.id)) + migrateBtn
         : fidButton('进入聊天','openwaOpenChat','MessageCircle',a.state==='online'?'blue slim':'slim',fidActionID(a.id)) +
           (a.state==='online' ? '' : fidButton('重连','connect','RefreshCw','tint slim',fidActionID(a.id))) +
+          isolateBtn +
           migrateBtn +
           fidButton('解绑','openwaUnlinkAsk','','slim danger',fidActionID(a.id));
       return `<article class="mob-card">
@@ -543,6 +693,7 @@
           <div class="mob-card-title-wrap"><strong>${esc(a.name)}</strong><small>${esc(a.number || '未绑定号码')}</small></div>
           <span class="state-text ${a.state==='reconnect'?'warn':''}"><span class="state-dot ${a.state==='reconnect'?'warning':a.state==='pending'?'offline':''}"></span>${openwaState(a)}</span>
         </div>
+        <div class="mob-card-meta">${openwaSlotCellHTML(a)}</div>
         <div class="mob-card-meta"><span>会话 ${count}</span><span>·</span><span>活跃 ${esc(a.lastSync||'—')}</span></div>
         ${typeof aiAccountPersonaSelectHtml === 'function' ? `<div class="mob-card-persona"><small>默认人设</small>${aiAccountPersonaSelectHtml(a.id, true)}</div>` : ''}
         <div class="mob-card-actions">${actions}</div>
@@ -551,9 +702,10 @@
     return `<section class="fid-page fid-wa fid-wa-numbers">
       ${openwaNumbersTop()}
       <div class="fid-table-card openwa-panel">
-        <div class="openwa-panel-head">${fidHead('号码管理','通过 OpenWA 关联 WhatsApp Business 号码，并可按号码独立指定默认 AI 人设。')}<div class="openwa-head-tools">${typeof aiSubsitePersonaSelectHtml === 'function' ? aiSubsitePersonaSelectHtml() : ''}${notice}</div></div>
+        <div class="openwa-panel-head">${fidHead('号码管理','一机一号独立 OpenWA 容器隔离；支持配额内自动创建独立容器、独立静态住宅 IP 出口与按号设置默认 AI 人设。')}<div class="openwa-head-tools">${typeof aiSubsitePersonaSelectHtml === 'function' ? aiSubsitePersonaSelectHtml() : ''}${notice}</div></div>
         ${cards}
-        ${fidTable('fid-numbers-table',['WhatsApp 号码','连接状态','负责人','默认 AI 人设','会话','最近活跃','操作'],rows,'还没有号码，点击「扫码绑定」开始。',true,'Smartphone')}
+        ${fidTable('fid-numbers-table',['WhatsApp 号码','连接状态','独立容器 / 出口','负责人','默认 AI 人设','会话','最近活跃','操作'],rows,'还没有号码，点击「扫码绑定」开始。',true,'Smartphone')}
+        ${openwaIdleSlotsHTML()}
       </div>
     </section>`;
   }
@@ -574,17 +726,21 @@
 
   function openwaShowPairing() {
     const pair = openwaPairing;
-    const title = pair.mode === 'bind' ? '扫码绑定 WhatsApp Business' : '重新连接';
+    const title = pair.mode === 'migrate-slot' ? '迁移至独立 OpenWA 容器'
+      : pair.mode === 'bind' ? '扫码绑定 WhatsApp Business' : '重新连接';
     const description = pair.label ? `<p>${esc(pair.label)}</p>` : '';
+    const slotTag = pair.targetSlot ? `<p class="openwa-pair-slot-note">目标容器：<strong>独立容器 #${esc(pair.targetSlot === '1' ? '1' : String(pair.targetSlot).replace(/^s/i, ''))}</strong>（一机一号隔离）</p>` : '';
     const status = pair.phase === 'scan' && pair.qr
       ? `<div class="openwa-qr" role="img" aria-label="WhatsApp 关联设备二维码"><img alt="" width="264" height="264" src="${esc(pair.qr)}"></div><div class="openwa-pair-state"><span class="state-dot warning"></span>等待扫码</div>`
       : pair.phase === 'error'
         ? `<div class="openwa-pair-state openwa-pair-error" role="alert" tabindex="-1"><span class="state-dot offline"></span><strong>${esc(pair.error)}</strong></div>`
-        : `<div class="openwa-pair-state" role="status" tabindex="-1">${icon('LoaderCircle')}<strong>${pair.phase === 'verifying' ? '已扫码，正在验证…' : pair.mode === 'bind' ? '正在准备二维码…' : '正在恢复连接…'}</strong></div>`;
+        : pair.phase === 'provisioning'
+          ? `<div class="openwa-pair-state" role="status" tabindex="-1">${icon('LoaderCircle')}<strong>${esc(pair.provisionMsg || '正在为新号码启动独立 OpenWA 容器，约需 15–30 秒…')}</strong></div>`
+          : `<div class="openwa-pair-state" role="status" tabindex="-1">${icon('LoaderCircle')}<strong>${pair.phase === 'verifying' ? '已扫码，正在验证…' : pair.mode === 'bind' || pair.mode === 'migrate-slot' ? '正在准备二维码…' : '正在恢复连接…'}</strong></div>`;
     openwaDialogContent(title, `<div id="openwa-dialog-body" class="modal-body openwa-pair-body">
-      <div class="openwa-pair-copy"><strong>在手机上打开 WhatsApp Business</strong><p>选择「关联设备」→「关联新设备」，扫描二维码。</p>${description}</div>
+      <div class="openwa-pair-copy"><strong>在手机上打开 WhatsApp Business</strong><p>选择「关联设备」→「关联新设备」，扫描二维码。</p>${description}${slotTag}</div>
       ${status}
-      <p class="openwa-pair-hint">二维码会自动更换；扫码没有成功时，请等新的二维码出现后再扫。绑定后，这个号码的新消息会显示在在线聊天里。</p>
+      <p class="openwa-pair-hint">${pair.mode === 'migrate-slot' ? '迁移过程完整保留全部历史聊天记录、客户档案与标签，仅需当前号码重新扫码 1 次。' : '二维码会自动更换；扫码没有成功时，请等新的二维码出现后再扫。绑定后，这个号码的新消息会显示在在线聊天里。'}</p>
     </div>`, fidButton('取消','close')+(pair.phase === 'error' ? fidButton(pair.expired ? '刷新二维码' : '重试','openwaRetry','RefreshCw','blue') : ''),
       pair.phase === 'error' ? '[data-action="openwaRetry"]' : '.openwa-pair-state');
   }
@@ -602,12 +758,108 @@
     openwaShowPairing();
   }
 
+  async function openwaEnsureFreeSlot(pair) {
+    const meta = await openwaLoadSlotsMeta({ renderAfter: false });
+    if (openwaPairing !== pair) return null;
+    if (pair.targetSlot) {
+      const matched = (meta.slots || []).find(s => s.slot === pair.targetSlot);
+      if (matched && matched.state === 'ready' && matched.envReady && !matched.occupied) return matched.slot;
+    }
+    const existingEmpty = (meta.slots || []).find(s => s.state === 'ready' && s.envReady && !s.occupied);
+    if (existingEmpty) {
+      pair.targetSlot = existingEmpty.slot;
+      return existingEmpty.slot;
+    }
+    // Check if an extra slot is already booting from an earlier request
+    let booting = (meta.slots || []).find(s => !s.occupied && s.state === 'starting');
+    if (!booting) {
+      if (!meta.provisioned) {
+        if (!meta.isolateSlots) return '';
+        Object.assign(pair, { phase: 'error', qr: '', error: '当前所有容器槽位均已占用，请联系管理员扩容。' });
+        openwaShowPairing();
+        return null;
+      }
+      if (meta.usedSlots >= meta.maxSlots) {
+        Object.assign(pair, { phase: 'error', qr: '', error: `独立容器槽位已达上限（${meta.usedSlots} / ${meta.maxSlots}），请联系主管扩容或先释放闲置容器。` });
+        openwaShowPairing();
+        return null;
+      }
+      Object.assign(pair, { phase: 'provisioning', qr: '', error: '', provisionMsg: '正在创建独立 OpenWA 容器，约需 15–30 秒…' });
+      openwaShowPairing();
+      const created = await openwaAuthSlotsCall('POST', '', {});
+      if (openwaPairing !== pair) return null;
+      if (created.status !== 202 && created.status !== 200) {
+        Object.assign(pair, { phase: 'error', qr: '', error: openwaProblem(created) });
+        openwaShowPairing();
+        return null;
+      }
+      booting = { slot: created.body.slot, slotNum: Number(String(created.body.slot || '').replace(/^s/i, '')) || 2 };
+    }
+    const targetSlot = booting.slot;
+    const slotNum = booting.slotNum || Number(String(targetSlot).replace(/^s/i, '')) || 2;
+    pair.targetSlot = targetSlot;
+    Object.assign(pair, { phase: 'provisioning', qr: '', error: '', provisionMsg: `正在启动独立容器 #${slotNum}，请稍候…` });
+    openwaShowPairing();
+    const deadline = Date.now() + 95000;
+    while (Date.now() < deadline) {
+      await openwaWait(2000);
+      if (openwaPairing !== pair) return null;
+      const next = await openwaLoadSlotsMeta({ renderAfter: false });
+      const found = (next.slots || []).find(s => s.slot === targetSlot);
+      if (found && found.state === 'ready' && found.envReady) {
+        pair.startedAt = Date.now();
+        Object.assign(pair, { phase: 'starting', provisionMsg: '' });
+        openwaShowPairing();
+        return targetSlot;
+      }
+      if (found && found.state === 'failed') {
+        Object.assign(pair, { phase: 'error', qr: '', error: '独立容器启动失败，请重试或联系运维排查。' });
+        openwaShowPairing();
+        return null;
+      }
+    }
+    Object.assign(pair, { phase: 'error', qr: '', error: '独立容器启动超时，请点击「重试」检查状态。' });
+    openwaShowPairing();
+    return null;
+  }
+
   async function openwaRequestLink(pair) {
-    const answer = await openwaCall('POST', 'link', pair.expired ? { account: pair.accountId, fresh: true } : { account: pair.accountId });
+    if (pair.mode === 'migrate-slot') {
+      const targetSlot = await openwaEnsureFreeSlot(pair);
+      if (openwaPairing !== pair || !targetSlot) return;
+      const answer = await openwaCall('POST', 'migrate-slot', { account: pair.accountId, targetSlot });
+      if (openwaPairing !== pair) return openwaAbandon(pair);
+      if (answer.status === 200) {
+        pair.migratedDone = true;
+        openwaLoadSlotsMeta({ renderAfter: true }).catch(() => {});
+        openwaPairStep(pair, answer.body);
+      } else {
+        Object.assign(pair, { phase: 'error', qr: '', error: openwaProblem(answer) });
+        openwaShowPairing();
+      }
+      if (openwaPairing === pair && pair.phase !== 'error') openwaNextPoll(pair);
+      return;
+    }
+    let slotToUse = pair.targetSlot || '';
+    const isNewAccount = pair.mode === 'bind' && !openwaSlotsMeta.accountsById.has(pair.accountId);
+    if (isNewAccount && !pair.expired) {
+      const readySlot = await openwaEnsureFreeSlot(pair);
+      if (openwaPairing !== pair) return;
+      if (readySlot === null) return;
+      slotToUse = readySlot;
+    }
+    const payload = {
+      account: pair.accountId,
+      ...(pair.expired ? { fresh: true } : {}),
+      ...(slotToUse ? { slot: slotToUse } : {}),
+    };
+    const answer = await openwaCall('POST', 'link', payload);
     if (openwaPairing !== pair) return openwaAbandon(pair);
     if (answer.status === 200) pair.expired = false;
-    if (answer.status === 200) openwaPairStep(pair, answer.body);
-    else {
+    if (answer.status === 200) {
+      openwaLoadSlotsMeta({ renderAfter: false }).catch(() => {});
+      openwaPairStep(pair, answer.body);
+    } else {
       Object.assign(pair, { phase: 'error', qr: '', error: openwaProblem(answer) });
       openwaShowPairing();
     }
@@ -661,10 +913,10 @@
     }
   }
 
-  function openwaBeginPairing(mode, a) {
+  function openwaBeginPairing(mode, a, { targetSlot = '' } = {}) {
     if (openwaServer && !openwaServer.configured) return toast('服务器尚未接入 WhatsApp 连接，请联系管理员。');
     if (openwaPairing) openwaAbandon(openwaPairing);
-    const pair = openwaPairing = { mode, accountId: a?.id || nextId('a'), label: a ? a.name + (fidPhoneDigits(a.number).length >= 7 ? ' · ' + a.number : '') : '', phase: 'starting', qr: '', error: '', held: [], startedAt: Date.now(), scanSince: 0, qrAt: 0, pollErrors: 0, polling: false };
+    const pair = openwaPairing = { mode, accountId: a?.id || nextId('a'), targetSlot: targetSlot || '', label: a ? a.name + (fidPhoneDigits(a.number).length >= 7 ? ' · ' + a.number : '') : '', phase: 'starting', provisionMsg: '', qr: '', error: '', held: [], startedAt: Date.now(), scanSince: 0, qrAt: 0, pollErrors: 0, polling: false };
     openwaShowPairing();
     openwaRequestLink(pair);
   }
@@ -692,15 +944,17 @@
     // What the feed brought for this number before it was recorded here.
     for (const e of pair.held) openwaApply(e);
     persist();
+    openwaLoadSlotsMeta({ renderAfter: true }).catch(() => {});
     render();
     const bind = pair.mode === 'bind';
-    const action = bind ? 'openwaOpenChat' : 'openwaReturnToChat';
+    const migrated = pair.mode === 'migrate-slot';
+    const action = (bind || migrated) ? 'openwaOpenChat' : 'openwaReturnToChat';
     const inChat = ui.view === 'inbox';
-    const label = !bind && inChat && fid.chatOpen ? '返回当前会话' : '进入在线聊天';
-    openwaDialogContent(bind ? '绑定成功' : '连接已恢复', `<div id="openwa-dialog-body" class="modal-body openwa-pair-body">
+    const label = !bind && !migrated && inChat && fid.chatOpen ? '返回当前会话' : '进入在线聊天';
+    openwaDialogContent(migrated ? '已迁移至独立容器' : bind ? '绑定成功' : '连接已恢复', `<div id="openwa-dialog-body" class="modal-body openwa-pair-body">
       <div class="openwa-success-mark">${icon('Check')}</div>
       <div class="openwa-pair-copy"><strong>${esc(a.name)}</strong><p>${esc(a.number)} · 在线</p></div>
-      <p class="openwa-pair-hint">${bind ? '客户给这个号码发消息后，会话会显示在在线聊天里。' : '原有会话和草稿已保留。'}</p>
+      <p class="openwa-pair-hint">${migrated ? '该号码已独立运行在专属 OpenWA 容器中，全部历史聊天记录完整保留。' : bind ? '客户给这个号码发消息后，会话会显示在在线聊天里。' : '原有会话和草稿已保留。'}</p>
     </div>`, fidButton('完成','close')+fidButton(label,action,'ArrowRight','blue',fidActionID(a.id)),
       `[data-action="${action}"]`);
   }
@@ -5669,6 +5923,7 @@
                 }
               }
               if (applied) persist();
+              openwaLoadSlotsMeta({ renderAfter: true }).catch(() => {});
               openwaSyncPins(true).catch(() => {});
               openwaCall('POST', 'sync', {}).catch(() => {});
             }
@@ -6133,10 +6388,53 @@
       if (id && a?.state !== 'pending') return;
       openwaBeginPairing('bind',a);
     },
+    openwaBindSlot: slot => {
+      if (!slot) return;
+      openwaBeginPairing('bind', null, { targetSlot: slot });
+    },
+    openwaMigrateSlotAsk: id => {
+      const a = openwaVisibleAccount(id);
+      if (!a || a.state === 'pending') return;
+      fidConfirm(
+        '迁至独立容器',
+        `将号码「${a.name}」从历史共容容器迁出到独立 OpenWA 容器？\n\n全部聊天记录、客户档案与标签都会原样保留；迁移完成后仅需该号码重新扫码 1 次即可恢复收发（如暂无空闲槽位将在配额内自动拉起新容器）。`,
+        'openwaMigrateSlotDo',
+        id
+      );
+    },
+    openwaMigrateSlotDo: id => {
+      const a = openwaVisibleAccount(id);
+      if (!a) return;
+      close();
+      openwaBeginPairing('migrate-slot', a);
+    },
+    openwaReleaseSlotAsk: slot => {
+      if (!slot || slot === '1') return;
+      const num = String(slot).replace(/^s/i, '');
+      fidConfirm(
+        '释放闲置独立容器',
+        `确认释放闲置的「独立容器 #${num}」？\n释放后将回收该容器占用的服务器内存，同时清除该槽位的代理配置；日后绑定新号时可在配额内自动重新创建。`,
+        'openwaReleaseSlotDo',
+        slot
+      );
+    },
+    openwaReleaseSlotDo: async slot => {
+      if (!slot || slot === '1') return;
+      close();
+      toast('正在释放闲置容器…');
+      const res = await openwaAuthSlotsCall('POST', '/remove', { slot });
+      if (res.status !== 200) return toast(openwaProblem(res));
+      toast(`独立容器 #${String(slot).replace(/^s/i, '')} 已释放。`);
+      await openwaLoadSlotsMeta({ renderAfter: true });
+    },
+    openwaRefreshSlotsBtn: async () => {
+      await openwaLoadSlotsMeta({ renderAfter: true });
+      toast('已刷新容器与连接状态。');
+    },
     openwaRetry:()=>{
       const pair = openwaPairing;
       if (pair?.phase !== 'error') return;
-      Object.assign(pair, { phase: 'starting', qr: '', error: '', scanSince: 0, qrAt: 0, startedAt: Date.now(), pollErrors: 0 });
+      Object.assign(pair, { phase: 'starting', provisionMsg: '', qr: '', error: '', scanSince: 0, qrAt: 0, startedAt: Date.now(), pollErrors: 0 });
       openwaShowPairing();
       openwaRequestLink(pair);
     },
@@ -6160,6 +6458,7 @@
       if (answer.status !== 200 && answer.status !== 404) return toast(openwaProblem(answer));
       Object.assign(a, { state: 'pending', linked: false, linkState: '', lastSync: '已解除绑定' });
       persist();
+      openwaLoadSlotsMeta({ renderAfter: true }).catch(() => {});
       render();
       toast('已解除绑定。');
     },

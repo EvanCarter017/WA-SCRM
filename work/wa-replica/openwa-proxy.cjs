@@ -10,8 +10,10 @@ const tls = require('node:tls');
 const http = require('node:http');
 const dns = require('node:dns');
 const crypto = require('node:crypto');
+const openwaSlots = require('./openwa-slots.cjs');
 
 const SITE_ID_RE = /^[a-z0-9][a-z0-9-]{0,39}$/;
+const PROXY_KEY_RE = openwaSlots.PROXY_KEY_RE;
 const VALID_PROTOCOLS = new Set(['http', 'https', 'socks5']);
 const DEFAULT_RELAY_PORT = 18080;
 const MAX_EVENTS = 20;
@@ -284,20 +286,43 @@ function normalizeSiteRecord(raw) {
   };
 }
 
+function resolveTargetKey(siteIdOrKey, rawSlot) {
+  const parsed = openwaSlots.parseProxyKey(siteIdOrKey);
+  if (!parsed) return null;
+  const slot = rawSlot !== undefined && rawSlot !== null && rawSlot !== ''
+    ? openwaSlots.normalizeSlot(rawSlot)
+    : parsed.slot;
+  if (!slot) return null;
+  const key = openwaSlots.makeProxyKey(parsed.siteId, slot);
+  return key ? { siteId: parsed.siteId, slot, key } : null;
+}
+
 function configPathOf(dir) {
   return path.join(dir, 'openwa-proxies.json');
 }
 
-function runtimeStatePathOf(dir, siteId) {
-  return path.join(dir, `openwa-proxy-state-${siteId}.json`);
+function runtimeStatePathOf(dir, siteId, rawSlot) {
+  const t = resolveTargetKey(siteId, rawSlot);
+  if (!t) return path.join(dir, `openwa-proxy-state-${siteId}.json`);
+  return path.join(dir, openwaSlots.slotNames(t.siteId, t.slot).runtimeState);
 }
 
-function adminKeyPathOf(dir, siteId) {
-  return path.join(dir, `openwa-${siteId}.admin.key`);
+function adminKeyPathOf(dir, siteId, rawSlot) {
+  const t = resolveTargetKey(siteId, rawSlot);
+  if (!t) return path.join(dir, `openwa-${siteId}.admin.key`);
+  return path.join(dir, openwaSlots.slotNames(t.siteId, t.slot).adminKey);
+}
+
+function relayPortForSlot(rawSlot = openwaSlots.PRIMARY_SLOT, basePort = DEFAULT_RELAY_PORT) {
+  return openwaSlots.relayPortForSlot(rawSlot, basePort);
 }
 
 function relayUrlForSite(siteId, port = DEFAULT_RELAY_PORT) {
   return `http://wa-scrm-site-${siteId}:${Number(port) || DEFAULT_RELAY_PORT}`;
+}
+
+function relayUrlForSlot(siteId, rawSlot = openwaSlots.PRIMARY_SLOT, basePort = DEFAULT_RELAY_PORT) {
+  return openwaSlots.relayUrlForSlot(siteId, rawSlot, basePort);
 }
 
 function readConfig(dir) {
@@ -305,7 +330,7 @@ function readConfig(dir) {
   const sites = {};
   if (raw?.sites && typeof raw.sites === 'object') {
     for (const [sid, rec] of Object.entries(raw.sites)) {
-      if (!SITE_ID_RE.test(sid)) continue;
+      if (!PROXY_KEY_RE.test(sid)) continue;
       const norm = normalizeSiteRecord(rec);
       if (norm) sites[sid] = norm;
     }
@@ -379,23 +404,25 @@ function validateUpstreamEndpoint({ protocol, host, port, username, password }, 
   return { protocol: proto, host: cleanHost, port: p, username: user, password: pass };
 }
 
-function updateSiteConfig(dir, siteId, input, { by = 'tech', allowPrivateUpstream = false } = {}) {
-  if (!SITE_ID_RE.test(String(siteId || ''))) {
-    throw Object.assign(new Error('无效的子站 ID'), { code: 'invalid-request' });
+function updateSiteConfig(dir, siteId, input, { by = 'tech', allowPrivateUpstream = false, slot } = {}) {
+  const target = resolveTargetKey(siteId, slot !== undefined ? slot : input?.slot);
+  if (!target) {
+    throw Object.assign(new Error('无效的子站 ID 或槽位'), { code: 'invalid-request' });
   }
+  const key = target.key;
   const cfg = readConfig(dir);
   const nowIso = new Date().toISOString();
 
   if (input?.remove === true || input?.clear === true) {
-    delete cfg.sites[siteId];
+    delete cfg.sites[key];
     cfg.version += 1;
     cfg.updatedAt = nowIso;
     cfg.updatedBy = by;
     writeConfig(dir, cfg);
-    return { config: cfg, site: null };
+    return { config: cfg, site: null, key, siteId: target.siteId, slot: target.slot };
   }
 
-  const prev = cfg.sites[siteId] || null;
+  const prev = cfg.sites[key] || null;
   let parsed = null;
   if (typeof input?.proxyUrl === 'string' && input.proxyUrl.trim()) {
     parsed = parseProxyString(input.proxyUrl.trim(), input.protocol || prev?.protocol || 'socks5');
@@ -430,12 +457,12 @@ function updateSiteConfig(dir, siteId, input, { by = 'tech', allowPrivateUpstrea
     updatedAt: nowIso,
     updatedBy: by,
   };
-  cfg.sites[siteId] = nextSite;
+  cfg.sites[key] = nextSite;
   cfg.version += 1;
   cfg.updatedAt = nowIso;
   cfg.updatedBy = by;
   writeConfig(dir, cfg);
-  return { config: cfg, site: nextSite };
+  return { config: cfg, site: nextSite, key, siteId: target.siteId, slot: target.slot };
 }
 
 function updateGlobalConfig(dir, patch, { by = 'tech' } = {}) {
@@ -448,12 +475,13 @@ function updateGlobalConfig(dir, patch, { by = 'tech' } = {}) {
   return cfg;
 }
 
-function bumpDropDirectNonce(dir, siteId, { by = 'tech' } = {}) {
-  if (!SITE_ID_RE.test(String(siteId || ''))) {
-    throw Object.assign(new Error('无效的子站 ID'), { code: 'invalid-request' });
+function bumpDropDirectNonce(dir, siteId, { by = 'tech', slot } = {}) {
+  const target = resolveTargetKey(siteId, slot);
+  if (!target) {
+    throw Object.assign(new Error('无效的子站 ID 或槽位'), { code: 'invalid-request' });
   }
   const cfg = readConfig(dir);
-  const rec = cfg.sites[siteId];
+  const rec = cfg.sites[target.key];
   if (!rec) return null;
   rec.dropDirectNonce = (rec.dropDirectNonce || 0) + 1;
   rec.updatedAt = new Date().toISOString();
@@ -465,9 +493,10 @@ function bumpDropDirectNonce(dir, siteId, { by = 'tech' } = {}) {
   return rec.dropDirectNonce;
 }
 
-function readRuntimeState(dir, siteId) {
-  if (!SITE_ID_RE.test(String(siteId || ''))) return null;
-  return readJsonSafe(runtimeStatePathOf(dir, siteId), null);
+function readRuntimeState(dir, siteId, rawSlot) {
+  const target = resolveTargetKey(siteId, rawSlot);
+  if (!target) return null;
+  return readJsonSafe(runtimeStatePathOf(dir, target.siteId, target.slot), null);
 }
 
 // Buffered socket reader helper for SOCKS5 / HTTP CONNECT handshakes (never drops trailing bytes).
@@ -849,6 +878,7 @@ function parseAuthority(raw) {
 function createSiteEgressRelay({
   dir,
   siteId,
+  slot = openwaSlots.PRIMARY_SLOT,
   host = '0.0.0.0',
   port = DEFAULT_RELAY_PORT,
   reloadIntervalMs = 2000,
@@ -858,6 +888,8 @@ function createSiteEgressRelay({
   disableTimers = false,
   onLog = msg => console.log(msg),
 }) {
+  const normSlot = openwaSlots.normalizeSlot(slot) || openwaSlots.PRIMARY_SLOT;
+  const proxyKey = openwaSlots.makeProxyKey(siteId, normSlot) || siteId;
   const startedAt = new Date().toISOString();
   const proxySockets = new Set();
   const directSockets = new Set();
@@ -909,6 +941,8 @@ function createSiteEgressRelay({
   function snapshot() {
     return {
       siteId,
+      slot: normSlot,
+      proxyKey,
       relayPort: listeningPort,
       pid: process.pid,
       startedAt,
@@ -945,7 +979,7 @@ function createSiteEgressRelay({
   function persistNow() {
     if (!dir || closed) return;
     try {
-      atomicWriteJson(runtimeStatePathOf(dir, siteId), snapshot(), 0o600);
+      atomicWriteJson(runtimeStatePathOf(dir, siteId, normSlot), snapshot(), 0o600);
     } catch {}
   }
 
@@ -1009,7 +1043,7 @@ function createSiteEgressRelay({
     const full = readConfig(dir);
     const prevInterval = globalCfg.probeIntervalSec;
     globalCfg = full.global;
-    const next = full.sites[siteId] || null;
+    const next = full.sites[proxyKey] || null;
     const prevSig = lastConfigSig;
     const nextSig = endpointSig(next);
     const prevMode = activeMode;
@@ -1321,7 +1355,7 @@ function createSiteEgressRelay({
       server.off('error', reject);
       listeningPort = server.address()?.port || port;
       persistNow();
-      onLog(`egress proxy listening site=${siteId} host=${host} port=${listeningPort} mode=${activeMode}`);
+      onLog(`egress proxy listening site=${siteId} slot=${normSlot} host=${host} port=${listeningPort} mode=${activeMode}`);
       resolve(listeningPort);
     });
   });
@@ -1352,7 +1386,101 @@ function createSiteEgressRelay({
   };
 }
 
-// ---- OpenWA per-site env & admin key helpers (never log key contents!) ----
+/**
+ * Dynamic multi-slot egress relay manager for one sub-site container:
+ * - Slot '1' always listens on basePort (default 18080) for 100% legacy compatibility.
+ * - Extra slots 's2'..'s8' automatically start/stop on basePort + (slotNum - 1) whenever their
+ *   openwa-<siteId>-s<N>.env or openwa-proxies.json key appears/disappears (zero sub-site restart).
+ */
+function createMultiSlotEgressRelay({
+  dir,
+  siteId,
+  host = '0.0.0.0',
+  basePort = DEFAULT_RELAY_PORT,
+  syncIntervalMs = 2000,
+  disableTimers = false,
+  onLog = msg => console.log(msg),
+  ...relayOpts
+}) {
+  const relays = new Map();
+  let closed = false;
+  let syncTimer = null;
+
+  function desiredExtraSlots() {
+    const out = new Set();
+    if (!dir) return out;
+    for (const s of openwaSlots.discoverSlotEnvFiles(dir, siteId)) {
+      if (!openwaSlots.isPrimarySlot(s)) out.add(s);
+    }
+    const cfg = readConfig(dir);
+    const prefix = `${siteId}:`;
+    for (const key of Object.keys(cfg.sites || {})) {
+      if (!key.startsWith(prefix)) continue;
+      const slot = openwaSlots.normalizeSlot(key.slice(prefix.length));
+      if (slot && !openwaSlots.isPrimarySlot(slot)) out.add(slot);
+    }
+    return out;
+  }
+
+  function startSlotRelay(slot) {
+    if (closed || relays.has(slot)) return relays.get(slot) || null;
+    const port = relayPortForSlot(slot, basePort);
+    const relay = createSiteEgressRelay({
+      dir,
+      siteId,
+      slot,
+      host,
+      port,
+      disableTimers,
+      onLog,
+      ...relayOpts,
+    });
+    relay.ready.catch(err => onLog(`egress proxy failed site=${siteId} slot=${slot} port=${port} error=${err?.code || err?.message}`));
+    relays.set(slot, relay);
+    return relay;
+  }
+
+  function reconcile() {
+    if (closed) return;
+    const wanted = desiredExtraSlots();
+    for (const slot of [...wanted].sort(openwaSlots.compareSlots)) {
+      if (!relays.has(slot)) startSlotRelay(slot);
+    }
+    for (const [slot, relay] of [...relays.entries()]) {
+      if (openwaSlots.isPrimarySlot(slot)) continue;
+      if (!wanted.has(slot)) {
+        relays.delete(slot);
+        relay.close().catch(() => {});
+        try { fs.rmSync(runtimeStatePathOf(dir, siteId, slot), { force: true }); } catch {}
+        onLog(`egress proxy stopped site=${siteId} slot=${slot}`);
+      }
+    }
+  }
+
+  const primary = startSlotRelay(openwaSlots.PRIMARY_SLOT);
+  reconcile();
+  if (!disableTimers && syncIntervalMs > 0) {
+    syncTimer = setInterval(() => { try { reconcile(); } catch {} }, syncIntervalMs);
+    syncTimer.unref();
+  }
+
+  return {
+    ready: primary.ready,
+    relays,
+    reconcile,
+    snapshotAll: () => Object.fromEntries([...relays.entries()].map(([s, r]) => [s, r.snapshot()])),
+    close: async () => {
+      if (closed) return;
+      closed = true;
+      if (syncTimer) { clearInterval(syncTimer); syncTimer = null; }
+      const closing = [...relays.values()].map(r => r.close().catch(() => {}));
+      relays.clear();
+      await Promise.all(closing);
+    },
+  };
+}
+
+// ---- OpenWA per-site / per-slot env & admin key helpers (never log key contents!) ----
 
 function parseSimpleEnvFile(filePath) {
   const out = {};
@@ -1372,24 +1500,26 @@ function parseSimpleEnvFile(filePath) {
   return out;
 }
 
-function readSiteOpenwaCreds(dir, siteId) {
-  if (!dir || !SITE_ID_RE.test(String(siteId || ''))) {
-    return { baseUrl: '', apiKey: '', adminKey: '' };
+function readSiteOpenwaCreds(dir, siteId, rawSlot = openwaSlots.PRIMARY_SLOT) {
+  const target = resolveTargetKey(siteId, rawSlot);
+  if (!dir || !target) {
+    return { baseUrl: '', apiKey: '', adminKey: '', slot: openwaSlots.PRIMARY_SLOT };
   }
-  const env = parseSimpleEnvFile(path.join(dir, `openwa-${siteId}.env`));
+  const n = openwaSlots.slotNames(target.siteId, target.slot);
+  const env = parseSimpleEnvFile(path.join(dir, n.settings));
   const baseUrl = String(env.OPENWA_BASE_URL || '').replace(/\/+$/, '');
   const apiKey = String(env.OPENWA_API_KEY || '').trim();
   let adminKey = String(env.OPENWA_ADMIN_KEY || '').trim();
   if (!adminKey) {
     try {
-      const fp = adminKeyPathOf(dir, siteId);
+      const fp = adminKeyPathOf(dir, target.siteId, target.slot);
       const st = fs.lstatSync(fp, { throwIfNoEntry: false });
       if (st?.isFile() && st.size <= 512) {
         adminKey = fs.readFileSync(fp, 'utf8').trim();
       }
     } catch {}
   }
-  return { baseUrl, apiKey, adminKey };
+  return { baseUrl, apiKey, adminKey, slot: target.slot };
 }
 
 async function openwaJson(fetchImpl, baseUrl, key, method, pathname, body, timeoutMs = 12000) {
@@ -1412,11 +1542,13 @@ async function openwaJson(fetchImpl, baseUrl, key, method, pathname, body, timeo
   }
 }
 
-async function inspectOpenwaSiteProxy({ dir, siteId, relayPort = DEFAULT_RELAY_PORT, fetchImpl = fetch, timeoutMs = 5000 }) {
-  const creds = readSiteOpenwaCreds(dir, siteId);
-  const expectedHost = `wa-scrm-site-${siteId}:${relayPort}`;
+async function inspectOpenwaSiteProxy({ dir, siteId, slot = openwaSlots.PRIMARY_SLOT, relayPort = DEFAULT_RELAY_PORT, exactRelayPort = null, fetchImpl = fetch, timeoutMs = 5000 }) {
+  const target = resolveTargetKey(siteId, slot) || { siteId, slot: openwaSlots.PRIMARY_SLOT };
+  const effectivePort = exactRelayPort !== null ? Number(exactRelayPort) : relayPortForSlot(target.slot, relayPort);
+  const creds = readSiteOpenwaCreds(dir, target.siteId, target.slot);
+  const expectedHost = `wa-scrm-site-${target.siteId}:${effectivePort}`;
   if (!creds.baseUrl || (!creds.apiKey && !creds.adminKey)) {
-    return { configured: false, reachable: false, hasAdminKey: Boolean(creds.adminKey), expectedHost, sessions: [] };
+    return { configured: false, reachable: false, hasAdminKey: Boolean(creds.adminKey), expectedHost, slot: target.slot, relayPort: effectivePort, sessions: [] };
   }
   const listKey = creds.adminKey || creds.apiKey;
   const listRes = await openwaJson(fetchImpl, creds.baseUrl, listKey, 'GET', '/api/sessions', undefined, timeoutMs);
@@ -1426,6 +1558,8 @@ async function inspectOpenwaSiteProxy({ dir, siteId, relayPort = DEFAULT_RELAY_P
       reachable: false,
       hasAdminKey: Boolean(creds.adminKey),
       expectedHost,
+      slot: target.slot,
+      relayPort: effectivePort,
       error: listRes.error || `HTTP ${listRes.status}`,
       sessions: [],
     };
@@ -1462,12 +1596,14 @@ async function inspectOpenwaSiteProxy({ dir, siteId, relayPort = DEFAULT_RELAY_P
     reachable: true,
     hasAdminKey: Boolean(creds.adminKey),
     expectedHost,
+    slot: target.slot,
+    relayPort: effectivePort,
     sessions,
   };
 }
 
 /**
- * Binds (or clears) OpenWA per-session proxyUrl to point at the site's internal egress relay.
+ * Binds (or clears) OpenWA per-session proxyUrl to point at the slot's internal egress relay.
  * Credentials of the real static residential proxy are NEVER sent to OpenWA.
  * When reconnectActive=true, ONLY currently active sessions are stopped and restarted
  * (disconnected / reconnect / qr_ready / stopped sessions are NEVER auto-started!).
@@ -1475,22 +1611,27 @@ async function inspectOpenwaSiteProxy({ dir, siteId, relayPort = DEFAULT_RELAY_P
 async function syncOpenwaSiteProxy({
   dir,
   siteId,
+  slot = openwaSlots.PRIMARY_SLOT,
   bindRelay,
   reconnectActive = false,
   relayPort = DEFAULT_RELAY_PORT,
+  exactRelayPort = null,
   fetchImpl = fetch,
   waitMs = 800,
 }) {
-  const creds = readSiteOpenwaCreds(dir, siteId);
-  const desiredUrl = bindRelay ? relayUrlForSite(siteId, relayPort) : null;
-  const expectedHost = `wa-scrm-site-${siteId}:${relayPort}`;
+  const target = resolveTargetKey(siteId, slot) || { siteId, slot: openwaSlots.PRIMARY_SLOT };
+  const effectivePort = exactRelayPort !== null ? Number(exactRelayPort) : relayPortForSlot(target.slot, relayPort);
+  const creds = readSiteOpenwaCreds(dir, target.siteId, target.slot);
+  const desiredUrl = bindRelay ? relayUrlForSite(target.siteId, effectivePort) : null;
+  const expectedHost = `wa-scrm-site-${target.siteId}:${effectivePort}`;
+  const adminKeyName = openwaSlots.slotNames(target.siteId, target.slot)?.adminKey || `openwa-${target.siteId}.admin.key`;
   if (!creds.baseUrl) {
-    return { ok: false, error: '该子站尚未配置 OpenWA 连接信息', hasAdminKey: false, reachable: false, sessions: [] };
+    return { ok: false, error: '该容器槽位尚未配置 OpenWA 连接信息', hasAdminKey: false, reachable: false, sessions: [] };
   }
   if (!creds.adminKey) {
     return {
       ok: false,
-      error: '缺少 OpenWA 管理密钥 (openwa-<site>.admin.key)，配置已保存但无法自动绑定 OpenWA 会话',
+      error: `缺少 OpenWA 管理密钥 (${adminKeyName})，配置已保存但无法自动绑定 OpenWA 会话`,
       hasAdminKey: false,
       reachable: false,
       sessions: [],
@@ -1584,6 +1725,8 @@ async function syncOpenwaSiteProxy({
     hasAdminKey: true,
     reachable: true,
     desiredHost: bindRelay ? expectedHost : null,
+    slot: target.slot,
+    relayPort: effectivePort,
     updatedCount,
     restartedCount,
     skippedInactive,
@@ -1594,16 +1737,18 @@ async function syncOpenwaSiteProxy({
 
 /**
  * Called by openwa-link.cjs right after creating a brand-new session so newly scanned WA accounts
- * automatically inherit the site's static residential proxy relay before QR launch.
+ * automatically inherit that container slot's static residential proxy relay before QR launch.
  */
-async function bindNewSessionIfEnabled({ dir, siteId, sessionId, relayPort = DEFAULT_RELAY_PORT, fetchImpl = fetch }) {
-  if (!dir || !siteId || !sessionId || !SITE_ID_RE.test(siteId)) return { bound: false };
+async function bindNewSessionIfEnabled({ dir, siteId, slot = openwaSlots.PRIMARY_SLOT, sessionId, relayPort = DEFAULT_RELAY_PORT, exactRelayPort = null, fetchImpl = fetch }) {
+  const target = resolveTargetKey(siteId, slot);
+  if (!dir || !target || !sessionId) return { bound: false };
   const cfg = readConfig(dir);
-  const rec = cfg.sites[siteId];
+  const rec = cfg.sites[target.key];
   if (!rec || !rec.enabled) return { bound: false };
-  const creds = readSiteOpenwaCreds(dir, siteId);
+  const creds = readSiteOpenwaCreds(dir, target.siteId, target.slot);
   if (!creds.baseUrl || !creds.adminKey) return { bound: false, reason: 'no-admin-key' };
-  const desired = relayUrlForSite(siteId, relayPort);
+  const effectivePort = exactRelayPort !== null ? Number(exactRelayPort) : relayPortForSlot(target.slot, relayPort);
+  const desired = relayUrlForSite(target.siteId, effectivePort);
   const res = await openwaJson(
     fetchImpl,
     creds.baseUrl,
@@ -1613,7 +1758,7 @@ async function bindNewSessionIfEnabled({ dir, siteId, sessionId, relayPort = DEF
     { proxyUrl: desired },
     8000
   );
-  return { bound: res.status === 200, status: res.status };
+  return { bound: res.status === 200, status: res.status, slot: target.slot, relayPort: effectivePort };
 }
 
 // Cached datacenter baseline IP lookup (15 min TTL)
@@ -1631,15 +1776,42 @@ async function getDatacenterBaselineIp({ force = false, timeoutMs = 5000 } = {})
   return { ip: cachedDirectIp.ip, checkedAt: cachedDirectIp.checkedAt ? new Date(cachedDirectIp.checkedAt).toISOString() : null, cached: Boolean(cachedDirectIp.ip) };
 }
 
-function removeSiteProxyArtifacts(dir, siteId) {
-  if (!dir || !SITE_ID_RE.test(String(siteId || ''))) return;
-  for (const fp of [adminKeyPathOf(dir, siteId), runtimeStatePathOf(dir, siteId)]) {
+function removeSlotProxyArtifacts(dir, siteId, rawSlot) {
+  const target = resolveTargetKey(siteId, rawSlot);
+  if (!dir || !target) return;
+  for (const fp of [adminKeyPathOf(dir, target.siteId, target.slot), runtimeStatePathOf(dir, target.siteId, target.slot)]) {
     try { fs.rmSync(fp, { force: true }); } catch {}
   }
   try {
     const cfg = readConfig(dir);
-    if (cfg.sites[siteId]) {
-      delete cfg.sites[siteId];
+    if (cfg.sites[target.key]) {
+      delete cfg.sites[target.key];
+      cfg.version += 1;
+      cfg.updatedAt = new Date().toISOString();
+      cfg.updatedBy = 'provisioner-remove';
+      writeConfig(dir, cfg);
+    }
+  } catch {}
+}
+
+function removeSiteProxyArtifacts(dir, siteId) {
+  if (!dir || !SITE_ID_RE.test(String(siteId || ''))) return;
+  for (const s of openwaSlots.ALL_SLOTS) {
+    for (const fp of [adminKeyPathOf(dir, siteId, s), runtimeStatePathOf(dir, siteId, s)]) {
+      try { fs.rmSync(fp, { force: true }); } catch {}
+    }
+  }
+  try {
+    const cfg = readConfig(dir);
+    let changed = false;
+    const prefix = `${siteId}:`;
+    for (const key of Object.keys(cfg.sites)) {
+      if (key === siteId || key.startsWith(prefix)) {
+        delete cfg.sites[key];
+        changed = true;
+      }
+    }
+    if (changed) {
       cfg.version += 1;
       cfg.updatedAt = new Date().toISOString();
       cfg.updatedBy = 'provisioner-remove';
@@ -1659,10 +1831,13 @@ module.exports = {
   parseProxyString,
   validateUpstreamEndpoint,
   normalizeGlobalConfig,
+  resolveTargetKey,
   configPathOf,
   runtimeStatePathOf,
   adminKeyPathOf,
+  relayPortForSlot,
   relayUrlForSite,
+  relayUrlForSlot,
   readConfig,
   writeConfig,
   publicSiteConfig,
@@ -1677,10 +1852,12 @@ module.exports = {
   fetchIpViaTunnel,
   probeTarget,
   createSiteEgressRelay,
+  createMultiSlotEgressRelay,
   readSiteOpenwaCreds,
   inspectOpenwaSiteProxy,
   syncOpenwaSiteProxy,
   bindNewSessionIfEnabled,
   getDatacenterBaselineIp,
+  removeSlotProxyArtifacts,
   removeSiteProxyArtifacts,
 };

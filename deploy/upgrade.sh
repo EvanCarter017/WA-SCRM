@@ -41,15 +41,14 @@ if [[ "$OPENWA" == wa-scrm-openwa:* ]]; then
 else
   docker image inspect "$OPENWA" > /dev/null 2>&1 || { echo "fetching $OPENWA"; docker pull -q "$OPENWA" > /dev/null; }
 fi
-# Optional explicit OpenWA rollout: pass --renew-openwa [site] to recreate running OpenWA container(s) onto the
-# new patched image while keeping their named Docker volume (WhatsApp auth session stays signed in, zero QR re-scan).
+# Optional explicit OpenWA rollout: pass --renew-openwa [site] [slot] to recreate running OpenWA container(s) onto the
+# new patched image while keeping their named Docker volumes (WhatsApp auth sessions stay signed in, zero QR re-scan).
 RENEW_OPENWA="${2:-}"
 RENEW_SITE="${3:-}"
-# The sub-sites, each known by its OpenWA. Where that runs, the server is made anew by the provisioner — also a
-# server that an earlier run of this script took away and could not bring back. Where it is stopped, the server
-# is only removed and gets the new image when the sub-site is started the next time. A sub-site that cannot be
-# started does not keep the others waiting: the script then ends with an error, and can be run again.
-# A new server counts once it answers, as the image's own health check finds.
+RENEW_SLOT="${4:-}"
+# The sub-sites, each known by its OpenWA container(s) (primary slot 1 + optional extra slots s2..s8).
+# Deduplicate by wa-scrm.site so multi-OpenWA sub-sites have their server renewed ONCE, and leave ALL OpenWA containers
+# untouched unless --renew-openwa is explicitly passed.
 answers() { [ "$(docker container inspect -f '{{if .State.Health}}{{.State.Health.Status}}{{end}}' "wa-scrm-site-$1" 2> /dev/null)" = healthy ]; }
 LEFT=0
 while read -r SITE STATE; do
@@ -63,7 +62,7 @@ while read -r SITE STATE; do
   fi
   if [ "$STATE" = running ] || [ "$STATE" = restarting ]; then
     if ! docker container inspect -f '{{.State.Running}}' "wa-scrm-openwa-$SITE" 2> /dev/null | grep -q true; then
-      echo "sub-site $SITE: its OpenWA is no longer running; skipping site renewal" >&2
+      echo "sub-site $SITE: its primary OpenWA is no longer running; skipping site renewal" >&2
       LEFT=1
       continue
     fi
@@ -73,10 +72,29 @@ while read -r SITE STATE; do
   # A server that could not be taken away would be started again as it is, with the old image.
   if docker container inspect "wa-scrm-site-$SITE" > /dev/null 2>&1; then echo "sub-site $SITE: its old server could NOT be removed" >&2; LEFT=1; continue; fi
   if [ "$WANT_OPENWA_RENEW" = 1 ]; then
-    echo "renewing openwa for sub-site $SITE -> $OPENWA"
-    docker stop -t 15 "wa-scrm-openwa-$SITE" > /dev/null 2>&1 || true
-    docker rm -f "wa-scrm-openwa-$SITE" > /dev/null 2>&1 || true
-    if docker container inspect "wa-scrm-openwa-$SITE" > /dev/null 2>&1; then echo "sub-site $SITE: its old OpenWA could NOT be removed" >&2; LEFT=1; continue; fi
+    OPENWA_TARGETS=()
+    if [ -n "$RENEW_SLOT" ]; then
+      if [ "$RENEW_SLOT" = "1" ]; then
+        OPENWA_TARGETS=("wa-scrm-openwa-$SITE")
+      else
+        OPENWA_TARGETS=("wa-scrm-openwa-$SITE-$RENEW_SLOT")
+      fi
+    else
+      while IFS= read -r CTR; do
+        [ -n "$CTR" ] && OPENWA_TARGETS+=("$CTR")
+      done < <(docker ps -a --filter "label=wa-scrm.site=$SITE" --filter "label=wa-scrm.part=openwa" --format '{{.Names}}' | sort)
+    fi
+    RENEW_ERR=0
+    for OPENWA_CTR in "${OPENWA_TARGETS[@]}"; do
+      echo "renewing openwa $OPENWA_CTR -> $OPENWA"
+      docker stop -t 15 "$OPENWA_CTR" > /dev/null 2>&1 || true
+      docker rm -f "$OPENWA_CTR" > /dev/null 2>&1 || true
+      if docker container inspect "$OPENWA_CTR" > /dev/null 2>&1; then
+        echo "sub-site $SITE: old OpenWA $OPENWA_CTR could NOT be removed" >&2
+        RENEW_ERR=1
+      fi
+    done
+    if [ "$RENEW_ERR" = 1 ]; then LEFT=1; continue; fi
   fi
   if [ "$STATE" != running ] && [ "$STATE" != restarting ]; then
     echo "sub-site $SITE is stopped; it gets the new image when it is started"
@@ -90,7 +108,14 @@ while read -r SITE STATE; do
     sleep 2
   done
   if answers "$SITE"; then echo "sub-site $SITE renewed"; else echo "sub-site $SITE: its new server does NOT answer" >&2; LEFT=1; fi
-done < <(docker ps -a --filter label=wa-scrm.part=openwa --format '{{.Label "wa-scrm.site"}} {{.State}}')
+done < <(docker ps -a --filter label=wa-scrm.part=openwa --format '{{.Label "wa-scrm.site"}} {{.State}}' | awk '
+  {
+    site = $1; st = $2;
+    if (!(site in agg)) agg[site] = st;
+    if (st == "running" || st == "restarting") agg[site] = st;
+  }
+  END { for (s in agg) print s, agg[s]; }
+' | sort)
 [ "$LEFT" = 0 ] || { echo "not every sub-site was started again: see above, then run this script once more" >&2; exit 1; }
 # Post-deploy verification: confirm image parity across master/provisioner/sub-sites and sub-site DB invariants (<1s).
 TARGET_IMG_ID=$(docker image inspect -f '{{.Id}}' "$IMAGE")

@@ -5,6 +5,7 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const { DatabaseSync } = require('node:sqlite');
+const openwaSlots = require('./openwa-slots.cjs');
 
 const STUCK_SENDING_MS = 5 * 60 * 1000;
 const EPOCH_CURSOR_FLOOR = 1e12;
@@ -32,6 +33,7 @@ function auditSite(dataDir, siteId, now) {
     waCursor: null,
     waMaxSeq: null,
     waAccounts: 0,
+    waSlots: 0,
     stuckSending: 0,
     errors: [],
     warnings: [],
@@ -91,8 +93,20 @@ function auditSite(dataDir, siteId, now) {
         report.waMaxSeq = Number(row?.m ?? 0);
       }
       if (tables.has('account')) {
-        const row = wdb.prepare('SELECT COUNT(*) AS c FROM account').get();
-        report.waAccounts = Number(row?.c ?? 0);
+        const cols = wdb.prepare('PRAGMA table_info(account)').all().map(c => c.name);
+        const hasSlot = cols.includes('slot');
+        const accRows = wdb.prepare(hasSlot ? 'SELECT id, slot FROM account' : 'SELECT id FROM account').all();
+        report.waAccounts = accRows.length;
+        const envSlots = new Set(openwaSlots.discoverSlotEnvFiles(dataDir, siteId));
+        const allSlots = new Set(envSlots);
+        for (const r of accRows) {
+          const s = openwaSlots.normalizeSlot(r.slot) || openwaSlots.PRIMARY_SLOT;
+          allSlots.add(s);
+          if (!openwaSlots.isPrimarySlot(s) && !envSlots.has(s)) {
+            report.warnings.push(`missing-slot-env(${s})`);
+          }
+        }
+        report.waSlots = allSlots.size;
       }
     } catch (error) {
       report.errors.push(`wa-db-error: ${error.code || error.message}`);
@@ -278,7 +292,7 @@ if (require.main === module) {
   for (const s of result.sites) {
     const tag = s.errors.length ? 'FAIL' : s.warnings.length ? 'WARN' : 'OK  ';
     const extra = [...s.errors, ...s.warnings].join('; ');
-    console.log(`[${tag}] site=${s.site} ver=${s.version ?? '-'} cursor=${s.waCursor ?? '-'} maxSeq=${s.waMaxSeq ?? '-'} accounts=${s.waAccounts}${extra ? ' | ' + extra : ''}`);
+    console.log(`[${tag}] site=${s.site} ver=${s.version ?? '-'} cursor=${s.waCursor ?? '-'} maxSeq=${s.waMaxSeq ?? '-'} accounts=${s.waAccounts} slots=${s.waSlots}${extra ? ' | ' + extra : ''}`);
   }
   if (result.crm) {
     const c = result.crm;

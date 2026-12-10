@@ -805,9 +805,32 @@
     render();
   }
 
+  function proxyEntries() {
+    const d = state.proxiesData;
+    if (!d) return [];
+    const list = Array.isArray(d.slots) && d.slots.length ? d.slots : (Array.isArray(d.sites) ? d.sites : []);
+    return list.map(x => ({
+      ...x,
+      slot: x.slot || '1',
+      slotNum: x.slotNum || (x.slot && x.slot !== '1' ? Number(String(x.slot).replace(/^s/i, '')) || 2 : 1),
+      primary: x.primary !== undefined ? Boolean(x.primary) : (!x.slot || x.slot === '1'),
+      proxyKey: x.proxyKey || (x.slot && x.slot !== '1' ? `${x.siteId}:${x.slot}` : x.siteId),
+    }));
+  }
+  function findProxyEntry(keyOrSite) {
+    if (!keyOrSite) return null;
+    const all = proxyEntries();
+    return all.find(x => x.proxyKey === keyOrSite) || all.find(x => x.siteId === keyOrSite) || null;
+  }
+  function proxyLabelOf(item) {
+    if (!item) return '';
+    return item.primary ? `${item.siteId} · 主容器 #1` : `${item.siteId} · 独立容器 #${item.slotNum} (${item.slot})`;
+  }
+
   async function saveProxySite({ reconnectActive = false } = {}) {
-    const sid = state.proxyEditingSite;
-    if (!sid || state.proxySaving) return;
+    const key = state.proxyEditingSite;
+    const entry = findProxyEntry(key);
+    if (!key || !entry || state.proxySaving) return;
     const d = syncProxyDraftFromForm();
     if (!d) return;
     if (!d.host && d.quickUrl.trim()) {
@@ -819,7 +842,8 @@
       return;
     }
     const body = {
-      siteId: sid,
+      siteId: entry.siteId,
+      slot: entry.slot,
       enabled: d.enabled,
       protocol: d.protocol,
       host: d.host,
@@ -841,7 +865,7 @@
     if (res.status === 401) { location.reload(); return; }
     if (res.status === 200 && res.body?.ok) {
       const syncInfo = res.body.openwaSync;
-      let msg = `子站 ${sid} 静态住宅代理已保存`;
+      let msg = `${proxyLabelOf(entry)} 静态住宅代理已保存`;
       if (reconnectActive && syncInfo?.restartedCount > 0) {
         msg += `，已重连 ${syncInfo.restartedCount} 个在线会话生效`;
         if (syncInfo.skippedInactive > 0) msg += `（跳过 ${syncInfo.skippedInactive} 个非在线老号）`;
@@ -865,12 +889,14 @@
   }
 
   async function testProxyDraft() {
-    const sid = state.proxyEditingSite;
-    if (!sid || state.proxyTesting) return;
+    const key = state.proxyEditingSite;
+    const entry = findProxyEntry(key);
+    if (!key || !entry || state.proxyTesting) return;
     const d = syncProxyDraftFromForm();
     if (!d) return;
     const payload = {
-      siteId: sid,
+      siteId: entry.siteId,
+      slot: entry.slot,
       protocol: d.protocol,
       host: d.host,
       port: d.port ? Number(d.port) : undefined,
@@ -889,13 +915,15 @@
     render();
   }
 
-  async function runProxyAction(siteId, action, extra = {}) {
-    if (!siteId || state.proxyApplying) return;
-    state.proxyApplying = `${siteId}:${action}`;
+  async function runProxyAction(keyOrSite, action, extra = {}) {
+    const entry = findProxyEntry(keyOrSite);
+    if (!entry || state.proxyApplying) return;
+    const lbl = proxyLabelOf(entry);
+    state.proxyApplying = `${entry.proxyKey}:${action}`;
     render();
     const res = await req('/api/site/tech/proxies/apply', {
       method: 'POST',
-      body: { siteId, action, ...extra },
+      body: { siteId: entry.siteId, slot: entry.slot, action, ...extra },
       timeout: action === 'reconnect_sessions' || extra.reconnectActive ? 60000 : 20000,
     });
     state.proxyApplying = '';
@@ -903,17 +931,17 @@
     if (res.status === 200 && res.body?.ok) {
       const si = res.body.openwaSync;
       if (action === 'drop_direct_tunnels') {
-        say(res.body.message || `已向 ${siteId} 下发断开旧直连隧道指令。`);
+        say(res.body.message || `已向 ${lbl} 下发断开旧直连隧道指令。`);
       } else if (action === 'clear_proxy') {
-        say(`已${extra.remove ? '移除' : '停用'} ${siteId} 静态住宅代理，切回机房直连。`);
-        if (state.proxyEditingSite === siteId) { state.proxyEditingSite = ''; state.proxyDraft = null; state.proxyTestResult = null; }
+        say(`已${extra.remove ? '移除' : '停用'} ${lbl} 静态住宅代理，切回机房直连。`);
+        if (state.proxyEditingSite === entry.proxyKey) { state.proxyEditingSite = ''; state.proxyDraft = null; state.proxyTestResult = null; }
       } else if (action === 'reconnect_sessions') {
         const rs = si?.restartedCount || 0, sk = si?.skippedInactive || 0;
         say(rs > 0
-          ? `子站 ${siteId} 已绑定并重连 ${rs} 个在线会话${sk > 0 ? `（跳过 ${sk} 个非在线老号）` : ''}，保留登录态无需重扫 QR。`
-          : `子站 ${siteId} 代理绑定已同步（当前无在线会话需要重启${sk > 0 ? `，已跳过 ${sk} 个待重连老号` : ''}）。`);
+          ? `${lbl} 已绑定并重连 ${rs} 个在线会话${sk > 0 ? `（跳过 ${sk} 个非在线老号）` : ''}，保留登录态无需重扫 QR。`
+          : `${lbl} 代理绑定已同步（当前无在线会话需要重启${sk > 0 ? `，已跳过 ${sk} 个待重连老号` : ''}）。`);
       } else {
-        say(`子站 ${siteId} OpenWA 代理绑定已同步。`);
+        say(`${lbl} OpenWA 代理绑定已同步。`);
       }
       await Promise.all([loadProxies({ silent: true }), loadOverview({ silent: true })]);
     } else {
@@ -925,15 +953,17 @@
   async function toggleProxyForceDirect(siteItem) {
     if (!siteItem?.config || state.proxyApplying) return;
     const nextForce = !siteItem.config.forceDirect;
-    state.proxyApplying = `${siteItem.siteId}:toggle`;
+    const pKey = siteItem.proxyKey || siteItem.siteId;
+    const lbl = proxyLabelOf(siteItem);
+    state.proxyApplying = `${pKey}:toggle`;
     render();
     const res = await req('/api/site/tech/proxies', {
       method: 'PUT',
-      body: { siteId: siteItem.siteId, forceDirect: nextForce, syncOpenwa: false },
+      body: { siteId: siteItem.siteId, slot: siteItem.slot || '1', forceDirect: nextForce, syncOpenwa: false },
     });
     state.proxyApplying = '';
     if (res.status === 200 && res.body?.ok) {
-      say(nextForce ? `子站 ${siteItem.siteId} 已临时切回机房 IP（保留代理配置）。` : `子站 ${siteItem.siteId} 已恢复使用静态住宅代理。`);
+      say(nextForce ? `${lbl} 已临时切回机房 IP（保留代理配置）。` : `${lbl} 已恢复使用静态住宅代理。`);
       await Promise.all([loadProxies({ silent: true }), loadOverview({ silent: true })]);
     } else {
       say(res.body?.message || '切换失败，请重试。');
@@ -1605,10 +1635,14 @@
       const syncCell = s.totalChats > 0
         ? `<div class="tech-progress"><div class="tech-progress-bar"><span style="width:${pct}%"></span></div><small>${s.deepSyncedChats} / ${s.totalChats}（${pct}%）</small></div>`
         : '<span class="fid-master-quiet">—</span>';
+      const slotCnt = Number(s.slotCount) || 1;
+      const maxSlots = Number(s.maxSlots) || 2;
+      const slotCell = `<div class="tech-px-cell"><span class="fid-master-badge ${slotCnt > 1 ? 'is-info' : 'is-muted'}">${slotCnt} / ${maxSlots} 容器</span><button type="button" class="fid-btn slim tech-px-linkbtn" data-tech="opsQuotaEdit" data-id="${esc(s.siteId)}" data-cur="${maxSlots}">配额</button></div>`;
       return `<tr>
         <td><strong><code>${esc(s.siteId)}</code></strong>${s.disabled ? ' <span class="fid-master-badge is-muted">已封存</span>' : ''}</td>
         <td>${wsBadge(s.workspaceState)}</td>
         <td>${waBadge(s)}</td>
+        <td>${slotCell}</td>
         <td>${openwaOpsProxyCell(s)}</td>
         <td>${s.accountCount > 0 ? `${s.onlineAccounts ?? (s.waStatus === 'online' ? s.accountCount : 0)} / ${s.accountCount}` : '0'}</td>
         <td>${syncCell}</td>
@@ -1618,11 +1652,13 @@
       </tr>`;
     }).join('');
 
-    // Card 1: Container Quota telemetry
+    // Card 1: Container Quota telemetry (sites + total isolated OpenWA containers)
+    const openwaRoom = ops.openwaRoom || null;
     const quotaMax = room ? Math.max(1, Number(room.max) || 0) : Math.max(1, sites.length);
     const quotaUsed = room ? Math.max(0, Number(room.running) || 0) : sites.length;
     const quotaFree = room ? Math.max(0, quotaMax - quotaUsed) : 0;
     const quotaPct = room ? Math.min(100, Math.round((quotaUsed / quotaMax) * 100)) : 100;
+    const openwaSub = openwaRoom ? `OpenWA 总容器 ${openwaRoom.runningOpenwa}/${openwaRoom.maxOpenwa}` : '';
     const quotaTone = !room ? 'is-muted' : (!room.canStart ? 'is-danger' : quotaPct >= 85 ? 'is-warn' : 'is-indigo');
     const quotaColor = quotaTone === 'is-danger' ? '#ef4444' : quotaTone === 'is-warn' ? '#f59e0b' : '#4f46e5';
     const quotaPill = !room ? ['手动部署', 'muted'] : (!room.canStart ? ['近上限', 'danger'] : [`可扩容 +${quotaFree}`, 'info']);
@@ -1692,7 +1728,7 @@
         <div class="tech-viz-body">
           <div class="tech-viz-num">
             <div class="tech-viz-val-row"><strong>${quotaUsed}</strong><small>${room ? `/ ${quotaMax} 槽位` : '个子站'}</small></div>
-            <span class="tech-viz-sub">${room ? (room.canStart ? `空闲 ${quotaFree} 槽，支持直接扩容` : '配额或内存已近上限') : '未接入自动编排器'}</span>
+            <span class="tech-viz-sub">${room ? (openwaSub ? esc(openwaSub) : (room.canStart ? `空闲 ${quotaFree} 槽可立即扩容` : '配额或内存已近上限')) : '未接入自动编排器'}</span>
           </div>
           ${techRingSVG(quotaPct, quotaColor, `${quotaPct}%`, '占用')}
         </div>
@@ -1759,9 +1795,9 @@
     </section>
     <section class="fid-master-card ms-table-card">
       <div class="ms-card-toolbar"><div class="ms-card-title"><h2>${icon('Server')}子站容器、引擎与全量历史回填状态</h2><span>每 30 秒自动刷新 · 仅展示技术指标与数据库体量，不含任何业务内容</span></div></div>
-      <div class="fid-table-scroll"><table class="fid-table fid-master-table">
-        <thead><tr><th>子站 ID</th><th>容器状态</th><th>WA 状态</th><th>出口通道</th><th>绑定号</th><th>全量历史回填进度</th><th>已同步消息</th><th>事件队列</th><th>业务库 / WA库</th></tr></thead>
-        <tbody>${rows || '<tr><td colspan="9" class="fid-master-quiet">暂无子站</td></tr>'}</tbody>
+      <div class="fid-table-scroll"><table class="fid-table fid-master-table tech-ops-table">
+        <thead><tr><th>子站 ID</th><th>容器状态</th><th>WA 状态</th><th>独立容器 / 配额</th><th>出口通道</th><th>绑定号</th><th>全量历史回填进度</th><th>已同步消息</th><th>事件队列</th><th>业务库 / WA库</th></tr></thead>
+        <tbody>${rows || '<tr><td colspan="10" class="fid-master-quiet">暂无子站</td></tr>'}</tbody>
       </table></div>
     </section>
     ${openwaMonitorHTML()}`;
@@ -1987,9 +2023,9 @@
     if (state.proxiesLoading && !state.proxiesData) {
       return '<p class="fid-master-note">正在读取各子站出口代理配置与实时探活状态…</p>';
     }
-    const d = state.proxiesData || { global: { probeIntervalSec: 30, probeTimeoutMs: 8000, failThreshold: 2, recoverThreshold: 3, probeHost: 'web.whatsapp.com', probePort: 443, ipCheckIntervalSec: 600 }, sites: [], datacenterIp: null, relayPort: 18080 };
+    const d = state.proxiesData || { global: { probeIntervalSec: 30, probeTimeoutMs: 8000, failThreshold: 2, recoverThreshold: 3, probeHost: 'web.whatsapp.com', probePort: 443, ipCheckIntervalSec: 600 }, sites: [], slots: [], datacenterIp: null, relayPort: 18080 };
     const g = d.global || {};
-    const sites = Array.isArray(d.sites) ? d.sites : [];
+    const sites = proxyEntries();
     const enabledSites = sites.filter(s => s.config?.enabled);
     const liveProxySites = enabledSites.filter(s => !s.config.forceDirect && (s.runtime?.activeMode || 'proxy') === 'proxy');
     const fallbackSites = enabledSites.filter(s => !s.config.forceDirect && s.runtime?.activeMode === 'fallback_direct');
@@ -2004,11 +2040,15 @@
 
     const siteCards = sites.map(item => {
       const sid = item.siteId;
+      const pKey = item.proxyKey || sid;
+      const slotTagHtml = item.primary
+        ? '<span class="tech-px-slot-tag">主容器 #1</span>'
+        : `<span class="tech-px-slot-tag">独立容器 #${item.slotNum} (${esc(item.slot)})</span>`;
       const cfg = item.config;
       const rt = item.runtime;
       const ow = item.openwa || { sessions: [] };
-      const isEdit = state.proxyEditingSite === sid;
-      const busy = Boolean(state.proxyApplying && state.proxyApplying.startsWith(`${sid}:`));
+      const isEdit = state.proxyEditingSite === pKey;
+      const busy = Boolean(state.proxyApplying && state.proxyApplying.startsWith(`${pKey}:`));
       const activeSessCnt = (ow.sessions || []).filter(x => x.active).length;
       const boundSessCnt = (ow.sessions || []).filter(x => x.boundToRelay).length;
       const totalSessCnt = (ow.sessions || []).length;
@@ -2034,6 +2074,7 @@
       }
 
       const metaBits = [];
+      metaBits.push(`<span>中继：<code>:${esc(item.relayPort || d.relayPort || 18080)}</code></span>`);
       if (cfg) {
         metaBits.push(`<span>上游：<code>${esc(cfg.maskedEndpoint || `${cfg.protocol}://${cfg.host}:${cfg.port}`)}</code></span>`);
         if (cfg.failoverToDirect !== false) metaBits.push('<span>失效自动退回：<strong>开</strong></span>');
@@ -2041,7 +2082,7 @@
         if (cfg.autoRecover !== false) metaBits.push(`<span>自动恢复：<strong>开</strong>${cfg.dropDirectOnRecover ? '（强制断直连）' : ''}</span>`);
         if (cfg.note) metaBits.push(`<span>备注：${esc(cfg.note)}</span>`);
       } else {
-        metaBits.push('<span>当前走 AWS 机房默认出口 IP · 点击右侧可独立分配静态住宅 IP</span>');
+        metaBits.push('<span>当前走 AWS 机房默认出口 IP · 点击右侧可为此容器独立分配静态住宅 IP</span>');
       }
       if (rt && cfg?.enabled) {
         const tun = `隧道：住宅 ${rt.activeProxyTunnels || 0} / 直连 ${rt.activeDirectTunnels || 0}`;
@@ -2052,7 +2093,8 @@
         metaBits.push(`<span>OpenWA 会话：在线 ${activeSessCnt}/${totalSessCnt} · 已绑中继 ${boundSessCnt}/${totalSessCnt}</span>`);
       }
       if (ow.configured && !ow.hasAdminKey) {
-        metaBits.push('<span class="tech-px-warn-txt">缺少 <code>openwa-' + esc(sid) + '.admin.key</code></span>');
+        const keyFile = item.primary ? `openwa-${sid}.admin.key` : `openwa-${sid}-${item.slot}.admin.key`;
+        metaBits.push('<span class="tech-px-warn-txt">缺少 <code>' + esc(keyFile) + '</code></span>');
       }
 
       const alertBar = cfg?.enabled && !cfg.forceDirect && rt?.activeMode === 'fallback_direct'
@@ -2080,7 +2122,7 @@
             ? `<div class="tech-px-test is-ok"><strong>连通正常</strong> · <code>${esc(g.probeHost || 'web.whatsapp.com')}:${g.probePort || 443}</code> TLS 握手 <strong>${tr.latencyMs}ms</strong>${tr.egressIp ? ` · 代理出口 IP：<code>${esc(tr.egressIp)}</code>${tr.datacenterIp ? (tr.ipChanged ? `（已区别于机房 IP <code>${esc(tr.datacenterIp)}</code>）` : `（⚠️ 与机房 IP <code>${esc(tr.datacenterIp)}</code> 相同！）`) : ''}` : ' · 未获取到回显 IP（但 WhatsApp 通道可达）'}</div>`
             : `<div class="tech-px-test is-fail"><strong>连通失败</strong> · ${esc(tr.error || '无法连接代理')}${tr.latencyMs ? `（${tr.latencyMs}ms）` : ''}</div>`)
           : '';
-        editorHtml = `<form class="tech-px-form" id="tech-proxy-site-form" data-site="${esc(sid)}">
+        editorHtml = `<form class="tech-px-form" id="tech-proxy-site-form" data-site="${esc(pKey)}">
           <div class="tech-px-quick">
             <label><span>一键粘贴代理串（自动解析）</span>
               <div class="tech-px-quick-row">
@@ -2128,7 +2170,7 @@
           <div class="tech-px-form-foot">
             <div class="tech-px-btn-group">
               <button type="button" class="fid-btn" data-tech="proxyTest" ${state.proxyTesting || state.proxySaving ? 'disabled' : ''}>${icon('RefreshCw')}${state.proxyTesting ? '探测中…' : '测试连通性与出口 IP'}</button>
-              ${cfg ? `<button type="button" class="fid-btn danger" data-tech="proxyRemove" data-id="${esc(sid)}" ${state.proxySaving || busy ? 'disabled' : ''}>移除代理</button>` : ''}
+              ${cfg ? `<button type="button" class="fid-btn danger" data-tech="proxyRemove" data-id="${esc(pKey)}" ${state.proxySaving || busy ? 'disabled' : ''}>移除代理</button>` : ''}
             </div>
             <div class="tech-px-btn-group">
               <button type="button" class="fid-btn" data-tech="proxyCancel" ${state.proxySaving ? 'disabled' : ''}>取消</button>
@@ -2140,19 +2182,20 @@
       }
 
       const showDropBtn = Boolean(cfg?.enabled && !cfg.forceDirect && rt?.activeMode === 'proxy' && (rt?.activeDirectTunnels || 0) > 0);
-      return `<article class="fid-master-card tech-px-card${cardTone}" data-tech-proxy-site="${esc(sid)}">
+      return `<article class="fid-master-card tech-px-card${cardTone}" data-tech-proxy-site="${esc(pKey)}">
         <div class="tech-px-head">
           <div class="tech-px-id">
             <strong><code>${esc(sid)}</code></strong>
+            ${slotTagHtml}
             ${item.disabled ? '<span class="fid-master-badge is-muted">已封存</span>' : ''}
-            ${item.workspaceState && item.workspaceState !== 'ready' ? `<span class="fid-master-badge is-muted">${esc(item.workspaceState)}</span>` : ''}
+            ${item.slotState && item.slotState !== 'ready' ? `<span class="fid-master-badge is-muted">${esc(item.slotState)}</span>` : ''}
             ${statusBadge}
           </div>
           <div class="tech-px-actions">
-            ${item.needsReconnect ? `<button type="button" class="fid-btn blue slim" data-tech="proxyReconnect" data-id="${esc(sid)}" ${busy ? 'disabled' : ''}>${busy ? '重连中…' : '重连在线会话生效'}</button>` : ''}
-            ${showDropBtn ? `<button type="button" class="fid-btn slim" data-tech="proxyDropDirect" data-id="${esc(sid)}" ${busy ? 'disabled' : ''}>断开旧直连隧道 (${rt.activeDirectTunnels})</button>` : ''}
-            ${cfg?.enabled ? `<button type="button" class="fid-btn slim" data-tech="proxyToggleForce" data-id="${esc(sid)}" ${busy ? 'disabled' : ''}>${cfg.forceDirect ? '恢复走住宅' : '临时直连'}</button>` : ''}
-            <button type="button" class="fid-btn slim${!cfg ? ' blue' : ''}" data-tech="proxyEdit" data-id="${esc(sid)}">${isEdit ? '收起编辑' : (cfg ? '编辑代理' : '配置静态住宅 IP')}</button>
+            ${item.needsReconnect ? `<button type="button" class="fid-btn blue slim" data-tech="proxyReconnect" data-id="${esc(pKey)}" ${busy ? 'disabled' : ''}>${busy ? '重连中…' : '重连在线会话生效'}</button>` : ''}
+            ${showDropBtn ? `<button type="button" class="fid-btn slim" data-tech="proxyDropDirect" data-id="${esc(pKey)}" ${busy ? 'disabled' : ''}>断开旧直连隧道 (${rt.activeDirectTunnels})</button>` : ''}
+            ${cfg?.enabled ? `<button type="button" class="fid-btn slim" data-tech="proxyToggleForce" data-id="${esc(pKey)}" ${busy ? 'disabled' : ''}>${cfg.forceDirect ? '恢复走住宅' : '临时直连'}</button>` : ''}
+            <button type="button" class="fid-btn slim${!cfg ? ' blue' : ''}" data-tech="proxyEdit" data-id="${esc(pKey)}">${isEdit ? '收起编辑' : (cfg ? '编辑代理' : '配置静态住宅 IP')}</button>
           </div>
         </div>
         <div class="tech-px-meta">${metaBits.join('')}</div>
@@ -2163,13 +2206,13 @@
     }).join('');
 
     return `<section class="tech-px-kpis" data-tech-proxy-kpis>
-      <div class="fid-master-card tech-px-kpi"><span>已启用代理子站</span><strong>${enabledSites.length} <small>/ ${sites.length}</small></strong></div>
+      <div class="fid-master-card tech-px-kpi"><span>已启用代理容器槽位</span><strong>${enabledSites.length} <small>/ ${sites.length}</small></strong></div>
       <div class="fid-master-card tech-px-kpi is-on"><span>正常走静态住宅 IP</span><strong>${liveProxySites.length}</strong></div>
       <div class="fid-master-card tech-px-kpi${fallbackSites.length ? ' is-danger' : ''}"><span>自动退回机房 IP</span><strong>${fallbackSites.length}</strong>${fallbackSites.length ? '<small>请排查上游代理</small>' : '<small>0 故障</small>'}</div>
       <div class="fid-master-card tech-px-kpi">
         <div class="tech-px-kpi-top"><span>机房基准出口 IP</span><button type="button" class="fid-btn slim tech-px-linkbtn" data-tech="proxyRefreshDc">重测</button></div>
         <strong class="tech-px-ip">${esc(d.datacenterIp || '待检测')}</strong>
-        ${pendingBindSites.length ? `<small class="tech-px-warn-txt">${pendingBindSites.length} 站待重连生效</small>` : `<small>中继端口 :${d.relayPort || 18080}（仅私网）</small>`}
+        ${pendingBindSites.length ? `<small class="tech-px-warn-txt">${pendingBindSites.length} 个槽位待重连生效</small>` : `<small>中继端口 :${d.relayPort || 18080}+（每容器独立）</small>`}
       </div>
     </section>
 
@@ -2650,6 +2693,25 @@
       if (act === 'toggleMobileNav') { state.navMobileOpen = !state.navMobileOpen; render(); return; }
       if (act === 'closeMobileNav') { state.navMobileOpen = false; render(); return; }
       if (act === 'reload') { await loadOverview(); if (state.tab === 'ops') loadOpenwaMonitor(false); if (state.tab === 'proxies') loadProxies(); if (state.tab === 'email') loadEmailChannels(); if (state.tab === 'jumps') loadStoreJumps(); if (state.tab === 'sso') loadSsoConfig(); return; }
+      if (act === 'opsQuotaEdit') {
+        const cur = Number(btn.dataset.cur || 2);
+        const raw = prompt(`设置子站 ${id} 的独立 OpenWA 容器槽位上限（1–8；留空恢复全站默认）：`, String(cur));
+        if (raw === null) return;
+        const trimmed = raw.trim();
+        const maxSlots = trimmed === '' ? null : Number(trimmed);
+        if (maxSlots !== null && (!Number.isInteger(maxSlots) || maxSlots < 1 || maxSlots > 8)) {
+          say('槽位上限需为 1–8 的整数。');
+          return;
+        }
+        const res = await req('/api/auth/wa-slots/quota', { method: 'PUT', body: { siteId: id, maxSlots } });
+        if (res.status === 200 && res.body?.ok) {
+          say(maxSlots === null ? `子站 ${id} 已恢复继承全站默认配额（${res.body.quota?.defaultMaxSlots || 2}）。` : `子站 ${id} 容器槽位上限已更新为 ${maxSlots}。`);
+          await loadOverview({ silent: true });
+        } else {
+          say(res.body?.message || '更新容器配额失败。');
+        }
+        return;
+      }
       if (act === 'proxyGoto') {
         state.tab = 'proxies';
         state.navMobileOpen = false;
@@ -2657,9 +2719,9 @@
         if (!state.proxiesData) {
           await loadProxies();
         }
-        const target = (state.proxiesData?.sites || []).find(x => x.siteId === id);
+        const target = findProxyEntry(id);
         if (target) {
-          state.proxyEditingSite = id;
+          state.proxyEditingSite = target.proxyKey;
           state.proxyDraft = makeProxyDraft(target);
           state.proxyTestResult = null;
           state.proxyShowPass = false;
@@ -2724,8 +2786,8 @@
           state.proxyTestResult = null;
           state.proxyShowPass = false;
         } else {
-          const item = (state.proxiesData?.sites || []).find(x => x.siteId === id);
-          state.proxyEditingSite = id || '';
+          const item = findProxyEntry(id);
+          state.proxyEditingSite = item ? item.proxyKey : (id || '');
           state.proxyDraft = makeProxyDraft(item);
           state.proxyTestResult = null;
           state.proxyShowPass = false;
@@ -2778,7 +2840,7 @@
         return;
       }
       if (act === 'proxyToggleForce') {
-        const item = (state.proxiesData?.sites || []).find(x => x.siteId === id);
+        const item = findProxyEntry(id);
         if (item) await toggleProxyForceDirect(item);
         return;
       }
