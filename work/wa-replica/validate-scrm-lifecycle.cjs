@@ -991,6 +991,9 @@ assert(
     siteSources['site-api.cjs'].includes("'POST /api/site/scripts/use':") &&
     scriptsUiSrc.includes('window.WA_SCRIPTS =') &&
     scriptsUiSrc.includes('scr-slash-pop') &&
+    scriptsUiSrc.includes('Ctrl+Enter填入') &&
+    scriptsUiSrc.includes('(ev.ctrlKey || ev.metaKey)') &&
+    scriptsUiSrc.includes('(event.ctrlKey || event.metaKey)') &&
     appJs.includes("scripts:'话术库'") &&
     appJs.includes('scripts:renderScripts') &&
     masterSource.includes("navBtn('scripts', '话术库'") &&

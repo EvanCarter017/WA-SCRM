@@ -432,7 +432,7 @@
       <div class="scr-pop-hd">
         <div class="scr-pop-search-wrap">
           ${icon('Search')}
-          <input type="search" id="scr-pop-search" class="scr-pop-search" placeholder="搜索话术标题、/快捷码、中文说明或正文…（↑↓选择，Enter填入）" autocomplete="off">
+          <input type="search" id="scr-pop-search" class="scr-pop-search" placeholder="搜索话术标题、/快捷码、中文说明或正文…（↑↓选择，Ctrl+Enter填入）" autocomplete="off">
         </div>
         <button type="button" class="fid-btn slim" data-scr-pop-manage>管理话术库</button>
         <button type="button" class="scr-pop-close" data-scr-pop-close aria-label="关闭">×</button>
@@ -444,7 +444,7 @@
       <div class="scr-pop-list" id="scr-pop-list"></div>
       <div class="scr-pop-foot">
         <span>支持 <code>{{客户名}}</code> / <code>{{顾问名}}</code> 自动替换 · 置顶与高频话术优先展示</span>
-        <span class="scr-pop-kbd-hint"><kbd>↑</kbd><kbd>↓</kbd> 切换 · <kbd>Enter</kbd> 填入 · <kbd>Esc</kbd> 关闭</span>
+        <span class="scr-pop-kbd-hint"><kbd>↑</kbd><kbd>↓</kbd> 切换 · <kbd>Ctrl</kbd>+<kbd>Enter</kbd> 填入 · <kbd>Esc</kbd> 关闭</span>
       </div>
     `;
     document.body.appendChild(pop);
@@ -473,8 +473,9 @@
         ev.preventDefault();
         scrView.popIdx = (scrView.popIdx - 1 + rows.length) % rows.length;
         scrHighlightPopoverRow();
-      } else if (ev.key === 'Enter' && !ev.isComposing) {
+      } else if (ev.key === 'Enter' && (ev.ctrlKey || ev.metaKey) && !ev.isComposing && ev.keyCode !== 229) {
         ev.preventDefault();
+        ev.stopPropagation();
         const activeId = rows[scrView.popIdx]?.dataset?.scrPopRow;
         if (activeId) scrApplyPickedScript(activeId, 'fill');
       }
@@ -492,6 +493,7 @@
         }
         scrView.popIdx = 0;
         scrRenderPopoverBody();
+        searchEl?.focus();
         return;
       }
       const gBtn = ev.target.closest('[data-scr-pop-group]');
@@ -499,6 +501,7 @@
         scrView.popGroup = gBtn.dataset.scrPopGroup;
         scrView.popIdx = 0;
         scrRenderPopoverBody();
+        searchEl?.focus();
         return;
       }
       const sendBtn = ev.target.closest('[data-scr-pop-send]');
@@ -746,7 +749,7 @@
     scrView.slashOpen = true;
     scrView.slashQuery = query;
     if (scrView.slashIdx >= hits.length) scrView.slashIdx = 0;
-    menu.innerHTML = `<div class="scr-slash-hd"><span>话术库快捷呼出</span><small>↑↓选择 · Enter填入 · Esc关闭</small></div>`
+    menu.innerHTML = `<div class="scr-slash-hd"><span>话术库快捷呼出</span><small>↑↓选择 · Ctrl+Enter填入 · Esc关闭</small></div>`
       + hits.map((it, idx) => `
         <button type="button" class="scr-slash-row${idx === scrView.slashIdx ? ' is-active' : ''}" data-scr-slash-id="${esc(it.id)}" role="option" aria-selected="${idx === scrView.slashIdx}">
           <div class="scr-slash-top">
@@ -873,23 +876,29 @@
       if (!rows.length) return;
       if (event.key === 'Escape') {
         event.preventDefault();
-        event.stopPropagation();
+        event.stopImmediatePropagation();
         scrCloseSlashMenu();
       } else if (event.key === 'ArrowDown') {
         event.preventDefault();
-        event.stopPropagation();
+        event.stopImmediatePropagation();
         scrView.slashIdx = (scrView.slashIdx + 1) % rows.length;
         rows.forEach((r, i) => r.classList.toggle('is-active', i === scrView.slashIdx));
       } else if (event.key === 'ArrowUp') {
         event.preventDefault();
-        event.stopPropagation();
+        event.stopImmediatePropagation();
         scrView.slashIdx = (scrView.slashIdx - 1 + rows.length) % rows.length;
         rows.forEach((r, i) => r.classList.toggle('is-active', i === scrView.slashIdx));
-      } else if ((event.key === 'Enter' || event.key === 'Tab') && !event.isComposing) {
+      } else if (event.key === 'Enter' && (event.ctrlKey || event.metaKey) && !event.isComposing && event.keyCode !== 229) {
         event.preventDefault();
-        event.stopPropagation();
+        event.stopImmediatePropagation();
+        if (typeof aiLoneReset === 'function') aiLoneReset();
         const pickId = rows[scrView.slashIdx]?.dataset?.scrSlashId;
         if (pickId) scrPickSlashItem(pickId);
+      } else if (event.key === 'Enter' && !event.ctrlKey && !event.metaKey && !event.shiftKey && !event.altKey && !event.isComposing && event.keyCode !== 229) {
+        // Plain Enter must not pick the quick script (requires Ctrl+Enter) and must not accidentally send raw "/..." text.
+        event.preventDefault();
+        event.stopImmediatePropagation();
+        if (typeof aiLoneReset === 'function') aiLoneReset();
       }
     }
   }, true);
