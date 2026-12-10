@@ -8,9 +8,8 @@
     rich: '图文',
     video: '视频',
     audio: '音频',
-    text: '文本',
   };
-  const MAT_EDIT_TYPES = [['image', '图片'], ['document', '文档/PDF'], ['rich', '图文'], ['video', '视频'], ['audio', '音频'], ['text', '文本']];
+  const MAT_EDIT_TYPES = [['image', '图片'], ['document', '文档/PDF'], ['rich', '图文'], ['video', '视频'], ['audio', '音频']];
   const MAT_FILE_MAX = 16 * 1024 * 1024;
   const matStore = {
     loaded: false,
@@ -404,7 +403,6 @@
     const defaultGroup = item ? item.groupId : (operationsView.zone === defaultZone && operationsView.group && operationsView.group !== '__none' ? operationsView.group : '');
     const defaultType = item ? item.type : (operationsView.type !== 'all' ? operationsView.type : 'image');
     const acceptFor = t => t === 'image' || t === 'rich' ? 'image/jpeg,image/png,image/gif,image/webp' : t === 'video' ? 'video/mp4,video/webm' : t === 'audio' ? 'audio/*' : '';
-    const isText = defaultType === 'text';
     const existingNote = item?.hasFile ? `<div class="mat-upload-kept">当前文件：<strong>${esc(item.fileName)}</strong>（${esc(matSize(item.fileSize))}），不重选则保留原文件。</div>` : '';
     fidForm(item ? '编辑素材' : '上传 / 新增素材', 'fid-ops-asset',
       `<input type="hidden" name="id" value="${esc(item?.id || '')}">` +
@@ -412,10 +410,10 @@
       fidFormRow('所属分组', `<select class="fid-select" id="mat-item-group" name="groupId" style="width:100%">${matGroupOptionsForZone(defaultZone, defaultGroup)}</select>`, 'mat-item-group') +
       fidFormRow('素材类型', `<select class="fid-select" id="mat-item-type" name="type" style="width:100%">${MAT_EDIT_TYPES.map(([k, v]) => option(k, v, defaultType)).join('')}</select>`, 'mat-item-type', true) +
       fidFormRow('素材名称', `<input class="fid-input" id="mat-item-title" name="title" maxlength="80" style="width:100%" value="${esc(item?.title || '')}" placeholder="例如：TR30 批次 COA 检测报告、西林瓶包装实拍" required>`, 'mat-item-title', true) +
-      `<div id="mat-file-row"${isText ? ' hidden' : ''}>` +
-        fidFormRow('上传文件', `<input class="fid-input" id="mat-item-file" type="file" name="file" accept="${esc(acceptFor(defaultType))}" style="width:100%;height:auto;min-height:34px;padding:5px 8px"><span class="fid-field-help">支持图片、PDF、音视频及常见文档，单个文件最大 16 MB。</span>${existingNote}<div id="mat-file-preview" class="mat-file-preview"></div>`, 'mat-item-file', !item) +
+      `<div id="mat-file-row">` +
+        fidFormRow('上传文件', `<input class="fid-input" id="mat-item-file" type="file" name="file" accept="${esc(acceptFor(defaultType))}" style="width:100%;height:auto;min-height:34px;padding:5px 8px"><span class="fid-field-help">支持图片、PDF、音视频及常见文档，单个文件最大 16 MB（纯文本话术请前往「话术库」管理）。</span>${existingNote}<div id="mat-file-preview" class="mat-file-preview"></div>`, 'mat-item-file', !item) +
       `</div>` +
-      fidFormRow(isText ? '文本内容' : '附带文案', `<textarea class="fid-input" id="mat-item-body" name="body" rows="4" maxlength="4000" style="width:100%" placeholder="${isText ? '输入常用话术或文本素材内容' : '选填：图片/PDF 发送时自动带上的文字说明'}">${esc(item?.body || '')}</textarea><span class="fid-field-help" id="mat-body-help">${isText ? '必填；在聊天中选择此素材时可直接填入输入框。' : '选填；发送文件时可一并作为说明文字发出。'}</span>`, 'mat-item-body', isText),
+      fidFormRow('附带说明', `<textarea class="fid-input" id="mat-item-body" name="body" rows="4" maxlength="4000" style="width:100%" placeholder="选填：图片/PDF 发送时自动带上的文字说明">${esc(item?.body || '')}</textarea><span class="fid-field-help" id="mat-body-help">选填；发送文件时可一并作为说明文字发出。</span>`, 'mat-item-body', false),
       item ? '保存修改' : '上传并保存', { wide: true });
   }
 
@@ -522,7 +520,7 @@
 
   // ---- Chat composer "素材" button & picker modal ----
   function materialsPickerButton() {
-    return `<button type="button" class="composer-chip" data-action="materialsPick" aria-label="素材库" title="从公共素材区或员工文件夹选择图片、PDF、视频或文案发给客户">${icon('Images')}<span>素材</span></button>`;
+    return `<button type="button" class="composer-chip" data-action="materialsPick" aria-label="素材库" title="从公共素材区或员工文件夹选择图片、PDF、视频或音频发给客户">${icon('Images')}<span>素材</span></button>`;
   }
 
   function matPickerCardsHTML() {
@@ -779,17 +777,8 @@
       return;
     }
     if (input.id === 'mat-item-type') {
-      const isText = input.value === 'text';
-      const fRow = $('#mat-file-row');
-      if (fRow) fRow.hidden = isText;
       const fInput = $('#mat-item-file');
       if (fInput) fInput.accept = input.value === 'image' || input.value === 'rich' ? 'image/jpeg,image/png,image/gif,image/webp' : input.value === 'video' ? 'video/mp4,video/webm' : input.value === 'audio' ? 'audio/*' : '';
-      const bodyLabel = document.querySelector('#dialog label[for="mat-item-body"]');
-      if (bodyLabel) bodyLabel.innerHTML = isText ? '<b class="fid-required">*</b>文本内容' : '附带文案';
-      const bodyHelp = $('#mat-body-help');
-      if (bodyHelp) bodyHelp.textContent = isText ? '必填；在聊天中选择此素材时可直接填入输入框。' : '选填；发送文件时可一并作为说明文字发出。';
-      const bodyTa = $('#mat-item-body');
-      if (bodyTa) bodyTa.placeholder = isText ? '输入常用话术或文本素材内容' : '选填：图片/PDF 发送时自动带上的文字说明';
       return;
     }
     if (input.id === 'mat-item-file') {

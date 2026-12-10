@@ -37,6 +37,7 @@ const { DatabaseSync } = require('node:sqlite');
 const { openAuth, validPassword } = require('./site-auth.cjs');
 const { openData } = require('./site-data.cjs');
 const { openMaterials, MAX_FILE_BYTES: MAX_MATERIAL_BYTES, MAX_THUMB_BYTES: MAX_MATERIAL_THUMB_BYTES } = require('./materials-store.cjs');
+const { openScripts } = require('./scripts-store.cjs');
 const openStoreHooks = require('./store-hooks.cjs');
 const { RESERVED } = require('./site-provisioner.cjs');
 const { lcTaskStartMs, lcTaskIsOverdue, lcTaskIsToday, lcLocalDateStr, lcAwaitingTaskSuppressed } = require('./task-dates.cjs');
@@ -690,7 +691,7 @@ const STATUS = {
   'invalid-username': 400, 'invalid-name': 400, 'invalid-role': 400, 'own-account': 400, 'unknown-user': 404, 'username-taken': 409,
   'workspace-exists': 409, 'workspace-full': 409, 'workspace-low-memory': 409, 'workspace-busy': 409, 'workspace-unknown-site': 409, 'workspace-unknown-slot': 404, 'workspace-slot-limit': 409, 'workspace-unavailable': 503,
   'slot-quota-reached': 409, 'slot-occupied': 409,
-  'not-found': 404, 'group-not-empty': 409, 'duplicate-name': 409, 'limit-reached': 409, 'invalid-file': 400,
+  'not-found': 404, 'group-not-empty': 409, 'duplicate-name': 409, 'limit-reached': 409, 'invalid-file': 400, 'invalid-shortcut': 400,
   'sso-disabled': 403, 'sso-unavailable': 502, 'invalid-proxy': 400, 'invalid-email-config': 400,
 };
 const problem = (code, extra = {}) => Object.assign(new Error(code), { code, ...extra });
@@ -968,6 +969,11 @@ function create({ dir, siteId = 'default', now, workspaces = null }) {
   function materialsData() {
     if (!materialsStore) materialsStore = openMaterials({ dir, now });
     return materialsStore;
+  }
+  let scriptsStore = null;
+  function scriptsData() {
+    if (!scriptsStore) scriptsStore = openScripts({ dir, now });
+    return scriptsStore;
   }
   const currentTime = () => (typeof now === 'function' ? now() : Date.now());
   let hooksStore = null;
@@ -3349,6 +3355,65 @@ function create({ dir, siteId = 'default', now, workspaces = null }) {
       res.end(file.bytes);
       return SENT;
     },
+    // Standalone Scripts Library: global read/send for business roles (agents/supervisors/admins); tech ops excluded.
+    'GET /api/site/scripts': (req, res) => {
+      const user = businessUser(req);
+      const store = scriptsData();
+      const etag = `"scr-v${store.getVersion()}-${user.username}"`;
+      if (String(req.headers['if-none-match'] || '').split(',').some(t => t.trim().replace(/^W\//, '') === etag)) {
+        res.writeHead(304, { ETag: etag, 'Cache-Control': 'no-cache', ...SEC_HEADERS });
+        res.end();
+        return SENT;
+      }
+      return { headers: { ETag: etag }, body: store.list(user, auth.listUsers()) };
+    },
+    'POST /api/site/scripts/groups': async req => {
+      const user = businessUser(req), body = await readJson(req);
+      const saved = scriptsData().createGroup(user, body);
+      console.log(`site script group created by=${user.username} zone=${saved.group.zone}`);
+      return { body: saved };
+    },
+    'PUT /api/site/scripts/groups': async req => {
+      const user = businessUser(req), body = await readJson(req);
+      const saved = scriptsData().updateGroup(user, body);
+      console.log(`site script group updated by=${user.username} zone=${saved.group.zone}`);
+      return { body: saved };
+    },
+    'DELETE /api/site/scripts/groups': async req => {
+      const user = businessUser(req), body = await readJson(req);
+      const saved = scriptsData().deleteGroup(user, body);
+      console.log(`site script group deleted by=${user.username}`);
+      return { body: saved };
+    },
+    'POST /api/site/scripts/item': async req => {
+      const user = businessUser(req), body = await readJson(req);
+      const saved = scriptsData().saveItem(user, body);
+      console.log(`site script saved by=${user.username} zone=${saved.item.zone} id=${saved.item.id}`);
+      return { body: saved };
+    },
+    'POST /api/site/scripts/pin': async req => {
+      const user = businessUser(req), body = await readJson(req);
+      const saved = scriptsData().togglePin(user, body);
+      console.log(`site script pin toggled by=${user.username} id=${saved.item.id} pinned=${saved.item.pinned ? 1 : 0}`);
+      return { body: saved };
+    },
+    'POST /api/site/scripts/use': async req => {
+      const user = businessUser(req), body = await readJson(req);
+      const saved = scriptsData().recordUse(user, body);
+      return { body: saved };
+    },
+    'POST /api/site/scripts/move': async req => {
+      const user = businessUser(req), body = await readJson(req);
+      const saved = scriptsData().moveItems(user, body);
+      console.log(`site script moved by=${user.username} count=${saved.moved}`);
+      return { body: saved };
+    },
+    'DELETE /api/site/scripts/item': async req => {
+      const user = businessUser(req), body = await readJson(req);
+      const saved = scriptsData().deleteItems(user, body);
+      console.log(`site script deleted by=${user.username} count=${saved.deleted}`);
+      return { body: saved };
+    },
     // An account deleted for good, with its sessions — and an employee's sub-site with it (workspaceRemove).
     'POST /api/auth/users/remove': async req => {
       const actor = manager(req), target = managed(actor, (await readJson(req)).username);
@@ -3503,7 +3568,7 @@ function create({ dir, siteId = 'default', now, workspaces = null }) {
     }
   }
 
-  return { handle, authenticate, allows, auth, data, siteId, close: () => { auth.close(); data.close(); if (sharedStore && sharedStore !== data) sharedStore.close(); if (materialsStore) materialsStore.close(); if (hooksStore) hooksStore.close(); } };
+  return { handle, authenticate, allows, auth, data, siteId, close: () => { auth.close(); data.close(); if (sharedStore && sharedStore !== data) sharedStore.close(); if (materialsStore) materialsStore.close(); if (scriptsStore) scriptsStore.close(); if (hooksStore) hooksStore.close(); } };
 }
 
 module.exports = { create, COOKIE, TECH_COOKIE, SITE_COOKIE, repairSiteMaskedData };

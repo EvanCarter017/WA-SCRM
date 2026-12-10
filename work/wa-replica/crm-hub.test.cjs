@@ -2744,3 +2744,136 @@ test('25. Secondary identity visibility, 1A B-tier parity across CRM & WA overla
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('A/B tier cart & abandoned amount tracking: latest-per-store dedup (no 3x inflation) + 1A cross-agent isolation', async () => {
+  const dir = makeTempDir('wa-crm-cart-amt-');
+  const app = await startTestScrmServer(dir);
+  try {
+    const admin = { username: 'admin', name: '主管', role: 'supervisor' };
+    const guanghui = { username: 'guanghui', name: '光辉', role: 'agent', site: 'guanghui' };
+    const mango = { username: 'mango', name: '芒果', role: 'agent', site: 'mango' };
+
+    app.crmHub.service.updatePiiPolicyByAdmin({ maskContactInfo: true, isolateCrossAgent: true }, admin);
+
+    const t1 = '2026-12-10T01:00:00.000Z';
+    const t2 = '2026-12-10T02:00:00.000Z';
+    const t3 = '2026-12-10T03:00:00.000Z';
+
+    // Same customer Dania has 3 progressive abandoned checkouts on s0008 (guanghui: $199 -> $550 -> $1202)
+    // AND a B-tier cart ($199) on s0010 (mango).
+    app.crmHub.service.ingestOmsEvent({
+      eventId: 'evt_ab_d1',
+      eventType: 'checkout.abandoned',
+      envelope: {
+        storeId: 's0008',
+        storeDomain: 'lumornea.com',
+        order: {
+          checkoutId: 'chk_d1',
+          orderNumber: '#CHK-D1',
+          totalAmount: '199.00',
+          updatedAt: t1,
+          customerIdentity: { phone: '+19394306716', email: 'dania@example.com', name: 'Dania V' },
+        },
+      },
+    });
+    app.crmHub.service.ingestOmsEvent({
+      eventId: 'evt_ab_d2',
+      eventType: 'checkout.abandoned',
+      envelope: {
+        storeId: 's0008',
+        storeDomain: 'lumornea.com',
+        order: {
+          checkoutId: 'chk_d2',
+          orderNumber: '#CHK-D2',
+          totalAmount: '550.00',
+          updatedAt: t2,
+          customerIdentity: { phone: '+19394306716', email: 'dania@example.com', name: 'Dania V' },
+        },
+      },
+    });
+    const ab3 = app.crmHub.service.ingestOmsEvent({
+      eventId: 'evt_ab_d3',
+      eventType: 'checkout.abandoned',
+      envelope: {
+        storeId: 's0008',
+        storeDomain: 'lumornea.com',
+        order: {
+          checkoutId: 'chk_d3',
+          orderNumber: '#CHK-D3',
+          totalAmount: '1202.00',
+          updatedAt: t3,
+          customerIdentity: { phone: '+19394306716', email: 'dania@example.com', name: 'Dania V' },
+        },
+      },
+    });
+    assert.equal(ab3.ok, true);
+
+    // B-tier cart snapshot on s0010 (mango): 2 x $99.50 = $199.00
+    app.crmHub.service.ingestStorefrontEvent({
+      eventId: 'evt_cart_d_s10',
+      eventType: 'customer.identified',
+      envelope: {
+        storeId: 's0010',
+        storeDomain: 'dalhoben.com',
+        mediaBuyer: 'mango',
+        occurredAt: t3,
+        customer: {
+          phone: '+19394306716',
+          email: 'dania@example.com',
+          name: 'Dania V',
+          cartItems: [{ sku: 'TR30', title: 'Tirzepatide 30mg', price: 99.5, qty: 2 }],
+        },
+      },
+    });
+
+    // Pure B-tier customer with lineTotal on s0010
+    app.crmHub.service.ingestStorefrontEvent({
+      eventId: 'evt_cart_b_only',
+      eventType: 'customer.identified',
+      envelope: {
+        storeId: 's0010',
+        storeDomain: 'dalhoben.com',
+        mediaBuyer: 'mango',
+        occurredAt: t3,
+        customer: {
+          email: 'bcart@example.com',
+          name: 'B Cart Lead',
+          cartItems: [{ sku: 'RT10', title: 'Retatrutide 10mg', lineTotal: '245.50', qty: 1 }],
+        },
+      },
+    });
+
+    // 1. Guanghui (s0008, 1A isolated): sees ONLY latest s0008 abandoned ($1202.00, NOT $1951.00), cartAmount $0.00
+    const ghList = app.crmHub.service.listCustomers({ limit: 50 }, guanghui);
+    const daniaGh = ghList.items.find((x) => x.id === ab3.customerId);
+    assert.ok(daniaGh);
+    assert.equal(daniaGh.tier, 'A');
+    assert.equal(daniaGh.abandonedAmount, '1202.00');
+    assert.equal(daniaGh.cartAmount, '0.00');
+    assert.equal(daniaGh.potentialAmount, '1202.00');
+
+    // 2. Mango (s0010, 1A isolated): sees Dania as B-tier with ONLY s0010 cart ($199.00), NOT s0008's $1202 abandoned!
+    const mgList = app.crmHub.service.listCustomers({ limit: 50 }, mango);
+    const daniaMg = mgList.items.find((x) => x.id === ab3.customerId);
+    assert.ok(daniaMg);
+    assert.equal(daniaMg.tier, 'B');
+    assert.equal(daniaMg.abandonedAmount, '0.00');
+    assert.equal(daniaMg.cartAmount, '199.00');
+    assert.equal(daniaMg.potentialAmount, '199.00');
+
+    const bLeadMg = mgList.items.find((x) => x.name === 'B Cart Lead');
+    assert.ok(bLeadMg);
+    assert.equal(bLeadMg.tier, 'B');
+    assert.equal(bLeadMg.cartAmount, '245.50');
+    assert.equal(bLeadMg.potentialAmount, '245.50');
+
+    // 3. Admin (cross-store view): sees both latest s0008 abandoned ($1202) and s0010 cart ($199) -> potential $1401.00
+    const adm360 = app.crmHub.service.getCustomer360(ab3.customerId, admin);
+    assert.equal(adm360.orderSummary.abandonedAmount, '1202.00');
+    assert.equal(adm360.orderSummary.cartAmount, '199.00');
+    assert.equal(adm360.orderSummary.potentialAmount, '1401.00');
+  } finally {
+    await app.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

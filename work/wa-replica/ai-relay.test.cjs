@@ -859,3 +859,97 @@ test('fallback channel: auto-failover on primary 503/timeout, short circuit brea
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('email channel alignment: /api/ai/reply and /api/ai/rewrite support channel=email with 1-shot & 3-option modes and reject unknown channel', async () => {
+  configure();
+  upstream.mode = 'ok';
+  upstream.calls.length = 0;
+  try {
+    // 1. /api/ai/reply with channel='email' uses email-tailored prompt (no WhatsApp chat bubble rules)
+    upstream.answer = 'Hi Aarron,\n\nWe shipped your parcel via FedEx priority and it arrives in 5 days.\n\nBest,\nJessica';
+    const rep = await call('/api/ai/reply', {
+      body: {
+        channel: 'email',
+        text: '你好Aarron，我们已经发了FedEx特快，5天送达。',
+        to: '英语',
+        tone: 'friendly',
+        business: '肽类科研试剂独立站 1v1 顾问',
+        context: [{ from: 'customer', text: 'When will my package arrive?' }],
+      },
+    });
+    assert.equal(rep.status, 200);
+    assert(rep.json.text.includes('FedEx priority'));
+    const [repSys] = upstream.calls[0].body.messages;
+    assert(repSys.content.includes('1-on-1 customer support emails'), 'replyPrompt must adapt to email channel');
+    assert(!repSys.content.includes('WhatsApp'), 'email reply prompt must not tell model it is WhatsApp');
+
+    // 2. /api/ai/rewrite (count=1, channel='email') forwards context + notes and returns [Message]/[Preview]
+    upstream.calls.length = 0;
+    upstream.answer = '[Message]\nHi Aarron,\n\nThank you for checking in. Your order is prioritized via FedEx VIP.\n[Preview]\n你好 Aarron，感谢联系，您的订单已优先安排 FedEx VIP 渠道。';
+    const rw1 = await call('/api/ai/rewrite', {
+      body: {
+        channel: 'email',
+        count: 1,
+        text: 'Hi Aarron, your order is sent by FedEx VIP.',
+        to: '英语',
+        instruction: '润色得更专业温和',
+        persona: '我是谁：Dalhoben 专属顾问 Jessica',
+        previewLanguage: '中文',
+        notes: '已成交 S 级客户',
+        context: [{ from: 'customer', text: 'I am worried about delivery speed.' }],
+      },
+    });
+    assert.equal(rw1.status, 200);
+    assert(rw1.json.text.includes('FedEx VIP'));
+    assert(rw1.json.preview.includes('FedEx VIP'));
+    const [rw1Sys, rw1User] = upstream.calls[0].body.messages;
+    assert(rw1Sys.content.includes('1-on-1 customer support email'), 'rewritePrompt must adapt to email channel');
+    assert(rw1User.content.includes('已成交 S 级客户'), 'count=1 rewrite must include customer notes');
+    assert(rw1User.content.includes('I am worried about delivery speed.'), 'count=1 rewrite must include recent email thread context');
+
+    // 3. /api/ai/rewrite (count=3, channel='email') returns analysis + 3 distinct email options
+    upstream.calls.length = 0;
+    upstream.answer = [
+      '[Analysis]',
+      '客户核心顾虑是配送时效与信任，建议直接给到明确时效承诺。',
+      '[Option 1 | 专业安抚]',
+      'Hi Aarron,\n\nI completely understand your concern. Your parcel is already queued on FedEx VIP (5 business days).',
+      '[Preview]',
+      '你好 Aarron，完全理解您的顾虑，包裹已走 FedEx VIP（5 个工作日内送达）。',
+      '[Option 2 | 简明确认]',
+      'Hi Aarron,\n\nQuick update: we upgraded your shipment to FedEx VIP for 5-day delivery.',
+      '[Preview]',
+      '你好 Aarron，同步进度：我们已为您免费升级 FedEx VIP 5日达。',
+      '[Option 3 | 顾问背书]',
+      'Hi Aarron,\n\nI will personally track your FedEx VIP shipment until it arrives safely.',
+      '[Preview]',
+      '你好 Aarron，我会亲自跟进您的 FedEx VIP 快递直到安全签收。',
+    ].join('\n');
+    const rw3 = await call('/api/ai/rewrite', {
+      body: {
+        channel: 'email',
+        count: 3,
+        text: '',
+        to: '英语',
+        instruction: '打消信任顾虑',
+        persona: '我是谁：Dalhoben 专属顾问 Jessica',
+        previewLanguage: '中文',
+        context: [{ from: 'customer', text: 'Does VialCove actually deliver?' }],
+      },
+    });
+    assert.equal(rw3.status, 200);
+    assert.equal(rw3.json.options.length, 3);
+    assert(rw3.json.analysis.includes('配送时效'));
+    assert(upstream.calls[0].body.messages[0].content.includes('1-on-1 email replies'));
+
+    // 4. Invalid channel is rejected with 400
+    const badCh = await call('/api/ai/reply', { body: { channel: 'sms', text: 'hi', to: '英语' } });
+    assert.equal(badCh.status, 400);
+    assert.equal(badCh.json.error, 'invalid-request');
+    const badChRw = await call('/api/ai/rewrite', { body: { channel: 'telegram', text: 'hi', to: '英语', instruction: 'ok', previewLanguage: '中文' } });
+    assert.equal(badChRw.status, 400);
+    assert.equal(badChRw.json.error, 'invalid-request');
+  } finally {
+    upstream.answer = null;
+  }
+});

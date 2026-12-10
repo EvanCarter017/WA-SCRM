@@ -153,13 +153,14 @@ swap("icon('PanelsTopLeft')+'</div>'+req.review.items.map", "icon('PanelsTopLeft
 js = js.replaceAll('Replica UI v0.1', 'SCRM 跟进闭环原型');
 const customerPages = read(__dirname, 'fidelity-customer-pages.js');
 const operationsPages = read(__dirname, 'fidelity-operations.js');
+const scriptsPages = read(__dirname, 'fidelity-scripts.js');
 const openwaPages = read(__dirname, 'fidelity-openwa.js');
 const dashboardPage = read(__dirname, 'fidelity-dashboard.js');
 const lifecyclePages = read(__dirname, 'fidelity-lifecycle.js');
 const aiPages = read(__dirname, 'fidelity-ai.js');
 const pricePages = read(__dirname, 'fidelity-pricelist.js');
 const subsiteSession = read(__dirname, 'fidelity-subsite.js');
-swap('  render();\n})();', [read(__dirname, 'fidelity-ui.js'), customerPages, operationsPages, openwaPages, dashboardPage, lifecyclePages, aiPages, pricePages, subsiteSession].join('\n') + '\n  render();\n  window.initWAElementReview(toast);\n})();');
+swap('  render();\n})();', [read(__dirname, 'fidelity-ui.js'), customerPages, operationsPages, scriptsPages, openwaPages, dashboardPage, lifecyclePages, aiPages, pricePages, subsiteSession].join('\n') + '\n  render();\n  window.initWAElementReview(toast);\n})();');
 // Reviewer tools removed (plan 019): the review panel, the requirements page with its export, and the notes
 // tool. The app no longer loads the requirement records; they remain a build-time record in requirements.json.
 const cut = (pattern, what) => { const next = js.replace(pattern, ''); assert(next !== js, 'Missing reviewer-tool code: ' + what); js = next; };
@@ -168,8 +169,8 @@ swap('{version:6,data,requirements:req,', '{version:6,data,');
 swap("$('#pending-count').textContent=req.modules.filter(m=>m.decision==='待定').length;$('.scope-link').classList.toggle('active',ui.view==='scope');", '');
 cut(/^    \$\('#app-shell'\)\.dataset\.reviewPerspective=[^\n]*\n/m, 'review perspective');
 cut(/^    const reviewed=req\.review\.items[^\n]*\n/m, 'review counter');
-swap("ai:'AI 能力',scope:'功能范围'}", "ai:'AI 能力',prices:'价格表'}");
-swap('ai:renderAiPage,scope:renderScope}', 'ai:renderAiPage,prices:renderPriceList,emails:renderEmailInboxHost}');
+swap("ai:'AI 能力',scope:'功能范围'}", "ai:'AI 能力',prices:'价格表',scripts:'话术库'}");
+swap('ai:renderAiPage,scope:renderScope}', 'ai:renderAiPage,prices:renderPriceList,scripts:renderScripts,emails:renderEmailInboxHost}');
 cut(/^  function scopeCard\(m\) \{\n[\s\S]*?^  function renderScope\(\) \{\n[\s\S]*?^  \}\n/m, 'requirements page');
 cut(/^  function openReview\(\)\{[^\n]*\}\n/m, 'review panel');
 cut(/^  function exportReq\(\)\{[^\n]*\}\n/m, 'requirements export');
@@ -290,7 +291,7 @@ swap("lastDay=day;return separator+'<div class=\"message-row '+(m.side==='out'?'
 // The message box (aligned with web.whatsapp.com): a clean slim toolbar above one unified white pill input bar
 // (+ for files, the message, emoji picker, round WhatsApp-green send button) on a soft gray bar.
 swap("return '<div class=\"composer\"><div id=\"translation-preview\">'+previewHTML(c)+'</div><div class=\"composer-input\"><textarea id=\"composer-text\" aria-label=\"消息内容\" placeholder=\"输入消息…\">'+esc(d.text)+'</textarea><div class=\"composer-controls\"><div class=\"composer-tools\">'+openwaAttachButton()+'<button class=\"icon-button\" data-action=\"quickAll\" aria-label=\"选择快捷回复\">'+icon('MessageSquareText')+'</button>'+priceQuoteButton()+'<span class=\"language-hint\">'+icon('Languages')+esc(aiLanguageLabel(c))+' · '+aiDraftHint(c)+'</span>'+aiGuardHTML(c)+'</div><button class=\"send-button\" data-action=\"send\" aria-label=\"发送消息\"'+(!enabled?' disabled':'')+'>发送 '+icon('Send')+'</button></div></div><div class=\"composer-foot\"><span>'+icon('Keyboard')+aiEnterHint(c)+'</span><span>'+(online?'草稿自动保存':'号码待连接 · 草稿已保留')+'</span></div></div>';",
-  "return '<div class=\"composer\"><div id=\"ai-lang-mismatch\">'+aiLanguageMismatchHTML(c)+'</div><div id=\"translation-preview\">'+previewHTML(c)+'</div><div class=\"composer-tools\">'+aiLanguagePicker(c)+aiGuardHTML(c)+'<span class=\"composer-tools-sep\" aria-hidden=\"true\"></span>'+priceQuoteButton()+aiRewriteButton()+materialsPickerButton()+(openwaIsGroup(c)?'':'<button type=\"button\" class=\"composer-chip\" data-action=\"assignTags\" data-id=\"'+esc(c.id)+'\" aria-label=\"设置标签\" title=\"设置标签 / 选择列表\">'+icon('Tags')+'<span>设置标签</span></button><button type=\"button\" class=\"composer-chip\" data-action=\"profile\" data-id=\"'+esc(c.id)+'\" aria-label=\"客户档案\" title=\"查看客户档案\">'+icon('ContactRound')+'<span>客户档案</span></button>')+'<span class=\"language-hint\" data-state=\"'+esc(aiDraftBadge(c))+'\"'+(aiDraftBadge(c)?'':' hidden')+'>'+esc(aiDraftBadge(c))+'</span><span class=\"composer-keys\" title=\"'+esc(aiEnterHint(c))+'\">'+esc(aiKeysShort(c))+'</span></div><div class=\"composer-input\">'+openwaAttachButton()+'<textarea id=\"composer-text\" rows=\"1\" aria-label=\"消息内容\" placeholder=\"输入消息…\">'+esc(d.text)+'</textarea>'+openwaEmojiButton()+'<button class=\"send-button\" data-action=\"send\" aria-label=\"发送消息\"'+(!enabled?' disabled':'')+'>'+icon('Send')+'</button></div></div>';");
+  "return '<div class=\"composer\"><div id=\"ai-lang-mismatch\">'+aiLanguageMismatchHTML(c)+'</div><div id=\"translation-preview\">'+previewHTML(c)+'</div><div class=\"composer-tools\">'+aiLanguagePicker(c)+aiGuardHTML(c)+'<span class=\"composer-tools-sep\" aria-hidden=\"true\"></span>'+priceQuoteButton()+aiRewriteButton()+scriptsPickerButton()+materialsPickerButton()+(openwaIsGroup(c)?'':'<button type=\"button\" class=\"composer-chip\" data-action=\"assignTags\" data-id=\"'+esc(c.id)+'\" aria-label=\"设置标签\" title=\"设置标签 / 选择列表\">'+icon('Tags')+'<span>设置标签</span></button><button type=\"button\" class=\"composer-chip\" data-action=\"profile\" data-id=\"'+esc(c.id)+'\" aria-label=\"客户档案\" title=\"查看客户档案\">'+icon('ContactRound')+'<span>客户档案</span></button>')+'<span class=\"language-hint\" data-state=\"'+esc(aiDraftBadge(c))+'\"'+(aiDraftBadge(c)?'':' hidden')+'>'+esc(aiDraftBadge(c))+'</span><span class=\"composer-keys\" title=\"'+esc(aiEnterHint(c))+'\">'+esc(aiKeysShort(c))+'</span></div><div class=\"composer-input\">'+openwaAttachButton()+'<textarea id=\"composer-text\" rows=\"1\" aria-label=\"消息内容\" placeholder=\"输入消息，或输入 / 快捷呼出话术…\">'+esc(d.text)+'</textarea>'+openwaEmojiButton()+'<button class=\"send-button\" data-action=\"send\" aria-label=\"发送消息\"'+(!enabled?' disabled':'')+'>'+icon('Send')+'</button></div></div>';");
 // The narrow-screen tools of a conversation lead to 号码管理, which took the place of 账号列表.
 swap("<a href=\"#accounts\" data-nav=\"accounts\">'+icon('Settings2')+'账号管理</a></div></div>')}", "<a href=\"#numbers\" data-nav=\"numbers\">'+icon('Smartphone')+'号码管理</a></div></div>')}");
 // Quick replies were retired across the chat UI: strip baseline openQuick / fillQuick / quickAll leftovers.

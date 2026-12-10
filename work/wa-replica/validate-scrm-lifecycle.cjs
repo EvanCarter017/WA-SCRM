@@ -41,7 +41,7 @@ const appJs = read(path.join(out, 'app.js'));
 // materials library (/api/site/materials*), storefront jump audit log (/api/site/store-jump), unified CRM jump sync
 // (/api/crm/customers/resolve-jump), and its own static emoji catalog (/emoji-data.json).
 assert(!/\b(WebSocket|XMLHttpRequest)\s*\(/.test(appJs), 'app.js must not open sockets or use XMLHttpRequest');
-for (const call of appJs.match(/\bfetch\s*\([^)]{0,40}/g) || []) assert(/^fetch\('(\/api\/(ai|wa|auth\/wa-slots|site\/materials|site\/store-jump|crm\/customers\/resolve-jump)|\/emoji-data\.json')/.test(call), `app.js may only call the AI relay, OpenWA link, WA slot quota API, materials API, store jump log, CRM jump sync or static emoji catalog of its own server, found: ${call}`);
+for (const call of appJs.match(/\bfetch\s*\([^)]{0,40}/g) || []) assert(/^fetch\('(\/api\/(ai|wa|auth\/wa-slots|site\/materials|site\/scripts|site\/store-jump|crm\/customers\/resolve-jump)|\/emoji-data\.json')/.test(call), `app.js may only call the AI relay, OpenWA link, WA slot quota API, materials/scripts API, store jump log, CRM jump sync or static emoji catalog of its own server, found: ${call}`);
 const emojiDataSrc = read(path.join(__dirname, 'emoji-data.json'));
 assert.equal(read(path.join(out, 'emoji-data.json')), emojiDataSrc, 'emoji-data.json must be the built copy');
 const emojiCatalog = JSON.parse(emojiDataSrc);
@@ -221,7 +221,7 @@ assert(fs.existsSync(path.join(out, 'requirements.json')), 'the requirement reco
 for (const required of ["fetch('/api/ai/reply', {", 'function aiTranslateDraft(c, text)', 'function aiGuardActive(c)', 'function aiGuardNeutral(text)', 'function aiDraftHint(c)', 'function aiEnterHint(c)', 'function aiGuardHTML(c)', 'const aiOldSend = send;', 'data-ai-setting="tone"', 'data-ai-setting="business"', 'data-ai-setting="sendGuard"']) {
   assert(aiSource.includes(required), `fidelity-ai.js is missing ${required}`);
 }
-for (const required of ["const ACTIONS = { '/api/ai/translate': ['translate', translate], '/api/ai/reply': ['reply', reply], '/api/ai/rewrite': ['rewrite', rewrite] };", 'function replyPrompt({ to, tone, business })', 'const MAX_CONTEXT_MESSAGES = 6;']) {
+for (const required of ["const ACTIONS = { '/api/ai/translate': ['translate', translate], '/api/ai/reply': ['reply', reply], '/api/ai/rewrite': ['rewrite', rewrite] };", "function replyPrompt({ to, tone, business, channel = 'whatsapp' })", 'const MAX_CONTEXT_MESSAGES = 6;']) {
   assert(relaySource.includes(required), `ai-relay.cjs is missing ${required}`);
 }
 for (const required of ['aiDraftBadge(c)', '<span class="composer-keys"']) {
@@ -395,7 +395,7 @@ assert.deepEqual([...new Set(techSource.match(/'\/api\/[^']*'/g))].sort(), ["'/a
 assert(read(path.join(__dirname, 'openwa-proxy.cjs')).includes('isBlockedInternalHost') && techSource.includes('data-tech-proxy-list') && siteSources['site-api.cjs'].includes("'GET /api/site/tech/proxies'") && read(path.join(__dirname, 'openwa-link.cjs')).includes('bindNewSessionIfEnabled'), 'EGRESS PROXY GATE: openwa-proxy.cjs, /tech/proxies UI, site-api.cjs routes and openwa-link.cjs auto-bind must stay wired with SSRF guard');
 assert(read(path.join(__dirname, 'sso-oidc.cjs')).includes('const enabledUsers = normalizeUserList(stored.enabledUsers);') && !siteSources['site-api.cjs'].includes("'/api/auth/sso/start',\n") && !read(path.join(__dirname, 'sso-oidc.cjs')).includes('attestationObject'), 'SSO client must stay decoupled OIDC-only (zero WebAuthn code) and per-account default-OFF, never mounted in /tech');
 assert(!moduleSource.includes("renderItem('ai', views.ai)"), 'agent sidebar must not expose the AI capability config page');
-assert.deepEqual([...new Set(masterSource.match(/'\/api\/[^']*'/g))].sort(), ["'/api/auth/logout'", "'/api/auth/sites/customers'", "'/api/auth/sites/data'", "'/api/auth/sites/media'", "'/api/auth/sites/overview'", "'/api/auth/users'", "'/api/auth/users/disable'", "'/api/auth/users/enable'", "'/api/auth/users/handover'", "'/api/auth/users/remove'", "'/api/auth/users/reset'", "'/api/auth/wa-slots'", "'/api/data'", "'/api/site/materials'", "'/api/site/shared'", "'/api/wa/media?account='", "'/api/wa/status'"], 'the supervisor page asks an unexpected address');
+assert.deepEqual([...new Set(masterSource.match(/'\/api\/[^']*'/g))].sort(), ["'/api/auth/logout'", "'/api/auth/sites/customers'", "'/api/auth/sites/data'", "'/api/auth/sites/media'", "'/api/auth/sites/overview'", "'/api/auth/users'", "'/api/auth/users/disable'", "'/api/auth/users/enable'", "'/api/auth/users/handover'", "'/api/auth/users/remove'", "'/api/auth/users/reset'", "'/api/auth/wa-slots'", "'/api/data'", "'/api/site/materials'", "'/api/site/scripts'", "'/api/site/shared'", "'/api/wa/media?account='", "'/api/wa/status'"], 'the supervisor page asks an unexpected address');
 // What the page changes goes through audited helpers only: accounts/logout (POST) and master shared assets (PUT/DELETE /api/site/shared) — never to a sub-site, which it only reads.
 assert.deepEqual(masterSource.match(/method: '[A-Z]+'/g), ["method: 'POST'"], 'the supervisor page must send account/logout changes through one helper');
 assert.deepEqual([...new Set(masterSource.match(/\bpost\([^,]+,/g))].sort(), ["post('/api/auth/logout',", "post('/api/auth/users',", "post('/api/auth/users/handover',", "post('/api/auth/users/remove',", "post('/api/auth/users/reset',", "post(on ? '/api/auth/users/enable' : '/api/auth/users/disable',"], 'the supervisor page must change accounts only, and sign out');
@@ -546,7 +546,7 @@ assert(!/\bsend\s*\(/.test(pricePage), 'the price list must not send a message')
 for (const required of ['function priceQuoteButton() {', 'function renderPriceList() {', 'window.WA_PRICE_FILE.read(new Uint8Array(await file.arrayBuffer()))', "fidButton('确认使用', 'priceUse', '', 'blue')", 'priceInsert: () => {', "box.dispatchEvent(new Event('input', { bubbles: true }));"]) {
   assert(pricePage.includes(required), `fidelity-pricelist.js is missing ${required}`);
 }
-for (const required of ["+aiGuardHTML(c)+'<span class=\"composer-tools-sep\" aria-hidden=\"true\"></span>'+priceQuoteButton()+aiRewriteButton()", "ai:'AI 能力',prices:'价格表'}", 'ai:renderAiPage,prices:renderPriceList,emails:renderEmailInboxHost}', "renderItem('prices', views.prices)"]) {
+for (const required of ["+aiGuardHTML(c)+'<span class=\"composer-tools-sep\" aria-hidden=\"true\"></span>'+priceQuoteButton()+aiRewriteButton()", "ai:'AI 能力',prices:'价格表',scripts:'话术库'}", 'ai:renderAiPage,prices:renderPriceList,scripts:renderScripts,emails:renderEmailInboxHost}', "renderItem('prices', views.prices)"]) {
   assert(appJs.includes(required), `app.js is missing ${required}`);
 }
 // In the rows of the list of conversations the dot of the number is drawn only when the number is not connected.
@@ -620,7 +620,7 @@ for (const word of ['演示', '原型', '评审', '本机', '示例', '体验'])
 }
 assert(appJs.includes("materials:'素材管理'") && appJs.includes('materials:renderMaterials'), 'the materials screen must have its title and route');
 assert(appJs.includes("renderItem('materials', views.materials)"), 'the materials screen must appear in the sidebar menu');
-assert(appJs.includes('priceQuoteButton()+aiRewriteButton()+materialsPickerButton()'), 'the 素材 picker chip must sit in the composer toolbar');
+assert(appJs.includes('priceQuoteButton()+aiRewriteButton()+scriptsPickerButton()+materialsPickerButton()'), 'the 话术 & 素材 picker chips must sit in the composer toolbar');
 assert(fs.existsSync(path.join(__dirname, 'materials-store.cjs')) && read(path.join(__dirname, 'site-api.cjs')).includes("'GET /api/site/materials':"), 'server-backed materials endpoints must exist');
 for (const gone of ['<span>本地演示</span>', '演示消息', '模拟扫码', '模拟掉线', '模拟新客进线', '模拟对方回复', '模拟客户复联', '添加演示附件', '演示来源', '首响回复', '首次主动触达', '自动建立']) {
   assert(!appJs.includes(gone), `app.js still contains ${gone}`);
@@ -723,7 +723,7 @@ for (const required of ["{ id: 'reply.rewrite', name: '改写回复',", "capabil
 for (const required of ['async function openwaSendDirect(c, { text, requestId, preview = \'\', zhStale = false, sourceText = \'\' }) {', 'if (typeof aiClearCandidates === \'function\') aiClearCandidates(c.id, false);']) {
   assert(openwaSource.includes(required), `fidelity-openwa.js is missing ${required}`);
 }
-for (const required of ["'/api/ai/rewrite': ['rewrite', rewrite]", 'function rewritePrompt({ to, persona, previewLanguage })', 'function rewriteOptionsPrompt({ to, persona, previewLanguage, hasDraft })', 'function parseRewriteOptions(answer)', 'const MAX_INSTRUCTION = 300;', 'const MAX_PERSONA = 4000;', "result.preview === undefined ? { text: result.text } : { text: result.text, preview: result.preview }"]) {
+for (const required of ["'/api/ai/rewrite': ['rewrite', rewrite]", "function rewritePrompt({ to, persona, previewLanguage, channel = 'whatsapp' })", "function rewriteOptionsPrompt({ to, persona, previewLanguage, hasDraft, channel = 'whatsapp' })", 'function parseRewriteOptions(answer)', 'const MAX_INSTRUCTION = 300;', 'const MAX_PERSONA = 4000;', "result.preview === undefined ? { text: result.text } : { text: result.text, preview: result.preview }"]) {
   assert(relaySource.includes(required), `ai-relay.cjs is missing ${required}`);
 }
 assert(!/persona/i.test(relaySource.slice(relaySource.indexOf('function replyPrompt('), relaySource.indexOf('function replyTurn('))) && !/persona/i.test(aiSource.slice(aiSource.indexOf('function aiOutboundInput('), aiSource.indexOf('// Send guard.'))), 'translating a reply must not use a persona');
@@ -964,6 +964,48 @@ assert(
     masterBuiltJs.includes('/api/auth/wa-slots') &&
     masterBuiltJs.includes('waSlotsManage'),
     'MULTI-OPENWA GATE: 1-account-per-container provisioner, per-slot proxy relay, openwa-link routing, master quota APIs, and all 3 UI entries must stay wired'
+  );
+}
+// 13) Phase A 4 Business Improvements Gate: A/B cart & abandoned amount + Space pan + standalone Scripts Library + Email visual/quote/AI alignment
+{
+  const scriptsStoreSrc = read(path.join(__dirname, 'scripts-store.cjs'));
+  const materialsStoreSrc = read(path.join(__dirname, 'materials-store.cjs'));
+  const scriptsUiSrc = read(path.join(__dirname, 'fidelity-scripts.js'));
+  const opsUiSrc = read(path.join(__dirname, 'fidelity-operations.js'));
+  assert(
+    // (1) Customer list A/B cart & abandoned amount + Space-hold canvas drag mode
+    crmServiceSource.includes('computeScopedCartAndAbandonedAmounts') &&
+    crmV2Source.includes('crm2-pot-amt') &&
+    crmV2Source.includes('crm2-cart-total-chip') &&
+    crmV2Source.includes('ensureTableSpacePanWired') &&
+    crmV2Source.includes('crm2-pan-hud') &&
+    crmV2Source.includes('is-space-pan') &&
+    // (2) Standalone Scripts Library stripped from Materials Library
+    scriptsStoreSrc.includes('migrateLegacyTextMaterials') &&
+    scriptsStoreSrc.includes('recordUse') &&
+    scriptsStoreSrc.includes('togglePin') &&
+    materialsStoreSrc.includes("VALID_TYPES = new Set(['image', 'document', 'video', 'audio', 'rich'])") &&
+    !opsUiSrc.includes("['text',") &&
+    siteSources['site-api.cjs'].includes("'GET /api/site/scripts':") &&
+    siteSources['site-api.cjs'].includes("'POST /api/site/scripts/pin':") &&
+    siteSources['site-api.cjs'].includes("'POST /api/site/scripts/use':") &&
+    scriptsUiSrc.includes('window.WA_SCRIPTS =') &&
+    scriptsUiSrc.includes('scr-slash-pop') &&
+    appJs.includes("scripts:'话术库'") &&
+    appJs.includes('scripts:renderScripts') &&
+    masterSource.includes("navBtn('scripts', '话术库'") &&
+    // (3) Email Management visual redesign & Gmail-style structured quote renderer
+    crmV2Source.includes('renderStructuredEmailQuoteHtml') &&
+    crmV2Source.includes('emailAvatarHtml') &&
+    crmV2Source.includes('emailStoreTagHtml') &&
+    crmV2Source.includes('crm2-em-q-block') &&
+    crmV2Source.includes('crm2-em-ellipsis-pill') &&
+    // (4) Email AI Translate & AI Polish aligned to WhatsApp engine via WA_AI_BRIDGE + channel:'email'
+    aiSource.includes('window.WA_AI_BRIDGE =') &&
+    relaySource.includes("channel = 'whatsapp'") &&
+    crmV2Source.includes('window.WA_AI_BRIDGE') &&
+    crmV2Source.includes("channel: 'email'"),
+    'PHASE A 4-IMPROVEMENTS GATE: A/B cart amount, Space canvas pan, standalone Scripts Library (text removed from Materials), Gmail quote UI, and WA_AI_BRIDGE email alignment must stay wired'
   );
 }
 const summary = {

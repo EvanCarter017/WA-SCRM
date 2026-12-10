@@ -269,6 +269,74 @@ function clusterMeetsBTier(fps) {
   return false;
 }
 
+function computeScopedCartAndAbandonedAmounts(fingerprints, orderRows) {
+  // Latest cart snapshot per store (avoids double counting older snapshots for same store)
+  const latestFpByStore = new Map();
+  for (const fp of Array.isArray(fingerprints) ? fingerprints : []) {
+    if (!fp) continue;
+    const sk = String(fp.store_id || fp.storeId || fp.store_domain || fp.storeDomain || '__default__').trim().toLowerCase();
+    const ts = Math.max(
+      parseIsoMs(fp.last_visited_at || fp.lastVisitedAt),
+      parseIsoMs(fp.updated_at || fp.updatedAt),
+      parseIsoMs(fp.synced_at || fp.syncedAt)
+    );
+    const prev = latestFpByStore.get(sk);
+    if (!prev || ts >= prev.ts) latestFpByStore.set(sk, { fp, ts });
+  }
+  const cartByStore = new Map();
+  let cartSum = 0;
+  for (const [sk, { fp }] of latestFpByStore.entries()) {
+    const cart = Array.isArray(fp.cartItems) ? fp.cartItems : safeJsonParse(fp.cart_items_json, []);
+    if (!Array.isArray(cart)) continue;
+    let storeCart = 0;
+    for (const it of cart) {
+      if (!it || typeof it !== 'object') continue;
+      const unit = Number(it.unitPrice ?? it.unit_price ?? it.price ?? 0);
+      const qty = Math.max(1, Number(it.qty ?? it.quantity ?? 1) || 1);
+      if (Number.isFinite(unit) && unit > 0) storeCart += unit * qty;
+      else {
+        const line = Number(it.lineTotal ?? it.line_total ?? 0);
+        if (Number.isFinite(line) && line > 0) storeCart += line;
+      }
+    }
+    if (storeCart > 0) {
+      cartByStore.set(sk, storeCart);
+      cartSum += storeCart;
+    }
+  }
+  // Latest active abandoned checkout per store (prevents progressive cart-edit checkouts from multiplying 3x)
+  const latestAbByStore = new Map();
+  for (const o of Array.isArray(orderRows) ? orderRows : []) {
+    if (!o) continue;
+    const kind = o.record_kind ?? o.recordKind ?? '';
+    const conv = o.converted_order_id ?? o.convertedOrderId ?? null;
+    if (kind !== 'abandoned' || conv) continue;
+    const sk = String(o.store_id || o.storeId || o.store_domain || o.storeDomain || '__default__').trim().toLowerCase();
+    const ts = Math.max(parseIsoMs(o.placed_at || o.placedAt), parseIsoMs(o.updated_at || o.updatedAt));
+    const amt = Math.max(0, Number(o.amount || 0) || 0);
+    const prev = latestAbByStore.get(sk);
+    if (!prev || ts > prev.ts || (ts === prev.ts && amt > prev.amt)) {
+      latestAbByStore.set(sk, { amt, ts });
+    }
+  }
+  let abandonedSum = 0;
+  for (const { amt } of latestAbByStore.values()) abandonedSum += amt;
+  // Per-store potential: abandoned checkout supersedes same-store cart snapshot (no double count),
+  // while distinct stores with independent carts/abandoned checkouts sum cleanly.
+  const allStoreKeys = new Set([...cartByStore.keys(), ...latestAbByStore.keys()]);
+  let potentialSum = 0;
+  for (const sk of allStoreKeys) {
+    const ab = latestAbByStore.get(sk)?.amt || 0;
+    const ct = cartByStore.get(sk) || 0;
+    potentialSum += ab > 0 ? ab : ct;
+  }
+  return {
+    cartAmount: cartSum.toFixed(2),
+    abandonedAmount: abandonedSum.toFixed(2),
+    potentialAmount: potentialSum.toFixed(2),
+  };
+}
+
 function clusterMeetsCTier(fps) {
   if (!Array.isArray(fps) || fps.length === 0) return false;
   let totalDwell = 0;
@@ -3984,6 +4052,7 @@ function createCrmHubService(db, opts = {}) {
         totalSpent: totalSpent.toFixed(2),
         activeAbandonedCount,
         inTransitOrExceptionCount,
+        ...computeScopedCartAndAbandonedAmounts(fingerprints, parsedOrders),
       },
       emailSummary: emailService.getCustomerEmailSummary(memberIds, emails, boundSet ? [...boundSet] : null),
       orders: parsedOrders,
@@ -4304,6 +4373,7 @@ function createCrmHubService(db, opts = {}) {
       if (hasRepurchase) badges.push({ kind: 'repurchase', text: REPURCHASE_TAG });
 
       const totalSpent = paidOrders.reduce((sum, o) => sum + Math.max(0, (Number(o.amount) || 0) - (Number(o.refunded_amount) || 0)), 0).toFixed(2);
+      const { cartAmount, abandonedAmount, potentialAmount } = computeScopedCartAndAbandonedAmounts(fingerprints, orderRows);
       const latestOrder = orderRows.find((o) => o.record_kind === 'order') || null;
       const lastContactRow = members
         .filter((m) => m.last_contact_at)
@@ -4378,6 +4448,9 @@ function createCrmHubService(db, opts = {}) {
         ordersCount: orderRows.filter((o) => o.record_kind === 'order').length,
         paidCount: paidOrders.length,
         totalSpent,
+        cartAmount,
+        abandonedAmount,
+        potentialAmount,
         latestOrderNumber: latestOrder?.order_number || null,
         latestFulfillmentStatus: latestOrder?.fulfillment_status || null,
         activeAbandonedCount,

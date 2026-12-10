@@ -137,11 +137,12 @@
     const providerId = aiRuntime.provider;
     return Promise.resolve()
       .then(() => AI_PROVIDERS[providerId].run(capabilityId, input))
-      .then(output => ({ text: String(output?.text || ''), kept: output?.cached === true, preview: String(output?.preview || ''), options: Array.isArray(output?.options) ? output.options : null }), () => ({ text: '', kept: false, preview: '', options: null }))
-      .then(({ text, kept, preview, options }) => {
+      .then(output => ({ text: String(output?.text || ''), kept: output?.cached === true, preview: String(output?.preview || ''), options: Array.isArray(output?.options) ? output.options : null, analysis: String(output?.analysis || '') }), () => ({ text: '', kept: false, preview: '', options: null, analysis: '' }))
+      .then(({ text, kept, preview, options, analysis }) => {
         if (aiHalted()) { aiStopQueues(); return { ok: false, text: '', skipped: true }; }
         const result = { ok: Boolean(text), text };
         if (options) result.options = options;
+        if (analysis) result.analysis = analysis;
         // A translation the server had kept was not made again: it is no call to the model service.
         if (!kept) aiRecordUsage(capabilityId, providerId, input, result, meta);
         if (preview) result.preview = preview;
@@ -165,7 +166,14 @@
     return fetch('/api/ai/reply', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ text: input.text, to: input.to, tone: input.tone, business: input.business, context: input.context }),
+      body: JSON.stringify({
+        text: input.text,
+        to: input.to,
+        tone: input.tone,
+        business: input.business,
+        context: input.context,
+        ...(input.channel ? { channel: input.channel } : {}),
+      }),
     }).then(response => response.json().then(body => response.ok ? { text: body.text } : Promise.reject(new Error('relay ' + body.error))));
   }
 
@@ -182,6 +190,7 @@
         persona: input.persona,
         previewLanguage: input.previewLanguage,
         ...(input.count ? { count: input.count } : {}),
+        ...(input.channel ? { channel: input.channel } : {}),
         ...(Array.isArray(input.context) ? { context: input.context } : {}),
         ...(typeof input.notes === 'string' && input.notes ? { notes: input.notes } : {}),
         ...(typeof input.now === 'string' && input.now ? { now: input.now } : {}),
@@ -2206,4 +2215,52 @@
       for (const v of Object.values(s.repNames)) push(v);
     }
     return { defaultName: list[0] || '', names: list };
+  };
+  // Shared underlying AI engine bridge so Email Management aligns 100% with WhatsApp translation & AI assistant
+  // (same relay, primary/fallback failover, personas, rep-name lock, business/tone settings, time context & usage ledger).
+  window.WA_AI_BRIDGE = {
+    isConfigured: () => aiRuntime.provider === 'server',
+    isCapEnabled: (id) => aiCapEnabled(id),
+    getLanguages: () => AI_CUSTOMER_LANGUAGES.slice(),
+    getSettings: () => {
+      const s = aiSettings();
+      return { readLanguage: s.readLanguage || '中文', tone: s.tone || 'casual', business: s.business || '', repName: aiRepName() };
+    },
+    getEffectivePersonas: () => aiEffectivePersonas(),
+    applyRepName: (personaText, repName) => aiApplyRepName(personaText, repName),
+    getTimeContext: () => aiCurrentTimeContext(),
+    runReply: ({ text, to, context = [], customerId = '', channel = 'email' }) => {
+      const s = aiSettings();
+      return aiRun('translate.outbound', {
+        text,
+        to: to || AI_DEFAULT_LANGUAGE,
+        tone: s.tone || 'casual',
+        business: s.business || '',
+        context: Array.isArray(context) ? context.slice(-6) : [],
+        channel,
+      }, { customerId });
+    },
+    runRewrite: ({ text = '', to, instruction, personaId = '', repName = '', previewLanguage = '', context = [], notes = '', count = 1, customerId = '', channel = 'email' }) => {
+      const s = aiSettings();
+      const eff = aiEffectivePersonas(s);
+      let personaText = '';
+      if (personaId !== 'none') {
+        const chosen = (personaId && eff.list.find(p => p.id === personaId))
+          || eff.list.find(p => p.id === eff.defaultId)
+          || null;
+        if (chosen?.text) personaText = aiApplyRepName(chosen.text, repName || aiRepName());
+      }
+      return aiRun('reply.rewrite', {
+        text,
+        to: to || AI_DEFAULT_LANGUAGE,
+        instruction,
+        persona: personaText,
+        previewLanguage: previewLanguage || s.readLanguage || '中文',
+        count: count === 3 ? 3 : 1,
+        context: Array.isArray(context) ? context.slice(-16) : [],
+        notes: String(notes || '').slice(0, 600),
+        now: aiCurrentTimeContext(),
+        channel,
+      }, { customerId });
+    },
   };

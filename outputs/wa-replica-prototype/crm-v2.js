@@ -162,6 +162,13 @@
     emailPendingFiles: [],
     emailSending: false,
     emailAiBusy: false,
+    emailAiLang: '英语',
+    emailAiPanelOpen: false,
+    emailAiMode: 'polish', // 'polish' (count=1) | 'options' (count=3)
+    emailAiPersonaId: '',
+    emailAiInstruction: '',
+    emailAiResult: null,
+    emailAiUndoDraft: '',
     emailNewComposerOpen: false,
     emailNewTarget: null,
     emailCtxOpen: true,
@@ -783,6 +790,8 @@
       if (sortKey === 'tier_desc') return (RANK_ORDER[b.tier || ''] ?? 5) - (RANK_ORDER[a.tier || ''] ?? 5) || parseMs(b.updatedAt) - parseMs(a.updatedAt);
       if (sortKey === 'spent_desc') return (Number(b.totalSpent) || 0) - (Number(a.totalSpent) || 0) || (b.paidCount || 0) - (a.paidCount || 0);
       if (sortKey === 'spent_asc') return (Number(a.totalSpent) || 0) - (Number(b.totalSpent) || 0);
+      if (sortKey === 'cart_desc') return (Number(b.potentialAmount) || Number(b.abandonedAmount) || Number(b.cartAmount) || 0) - (Number(a.potentialAmount) || Number(a.abandonedAmount) || Number(a.cartAmount) || 0) || (Number(b.totalSpent) || 0) - (Number(a.totalSpent) || 0);
+      if (sortKey === 'cart_asc') return (Number(a.potentialAmount) || Number(a.abandonedAmount) || Number(a.cartAmount) || 0) - (Number(b.potentialAmount) || Number(b.abandonedAmount) || Number(b.cartAmount) || 0);
       if (sortKey === 'orders_desc') return (b.paidCount || 0) - (a.paidCount || 0) || (Number(b.totalSpent) || 0) - (Number(a.totalSpent) || 0);
       if (sortKey === 'last_visit_desc') return parseMs(b.lastVisitedAt || b.firstVisitedAt) - parseMs(a.lastVisitedAt || a.firstVisitedAt);
       if (sortKey === 'first_visit_desc') return parseMs(b.firstVisitedAt) - parseMs(a.firstVisitedAt);
@@ -3254,7 +3263,7 @@
       return;
     }
     const q = (v) => `"${String(v ?? '').replace(/"/g, '""')}"`;
-    const headers = ['姓名', '等级', '客户状态', '标签', '手机号', '邮箱', '来源站点投手', '来源站点', '地址', '邮编', '客户生日', '首次进站', '最近复访', '关注商品', '购物车商品', '浏览商品', '购买商品', '成交单数', '累计消费(USD)', '备注'];
+    const headers = ['姓名', '等级', '客户状态', '标签', '手机号', '邮箱', '来源站点投手', '来源站点', '地址', '邮编', '客户生日', '首次进站', '最近复访', '关注商品', '购物车商品', '购物车/弃单追踪金额(USD)', '浏览商品', '购买商品', '成交单数', '累计消费(USD)', '备注'];
     const lines = [headers.map(q).join(',')];
     for (const c of items) {
       lines.push([
@@ -3273,6 +3282,7 @@
         fmtShortTime(c.lastVisitedAt),
         (c.followedProducts || []).map((x) => x.title).join('; '),
         (c.cartItems || []).map((x) => `${x.title} x${x.qty || 1}`).join('; '),
+        c.potentialAmount || c.abandonedAmount || c.cartAmount || '0.00',
         (c.viewedProducts || []).map((x) => `${x.title}(${x.viewCount || 1}次)`).join('; '),
         (c.purchasedProducts || []).map((x) => `${x.title} x${x.totalQty || 1}`).join('; '),
         c.paidCount || 0,
@@ -3365,7 +3375,28 @@
   }
 
   // ---- Single Unified Customer List (used in both left sidebar #customers AND #master/directory) ----
-  function fmtProductsCell(arr, mode) {
+  function fmtUsdMoney(val) {
+    const n = Number(val || 0);
+    if (!Number.isFinite(n) || n <= 0) return '0.00';
+    return n.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+  }
+
+  function fmtProductsCell(arr, mode, cust = null) {
+    if (mode === 'cart' && cust) {
+      const abAmt = Number(cust.abandonedAmount || 0);
+      const cartAmt = Number(cust.cartAmount || 0);
+      const t = normTier(cust.tier);
+      const chipAmt = t === 'A' && abAmt > 0 ? abAmt : (cartAmt > 0 ? cartAmt : abAmt);
+      const chipCls = t === 'A' && abAmt > 0 ? ' is-ab' : '';
+      const chipLbl = t === 'A' && abAmt > 0 ? '弃单' : '加购';
+      const amtChip = chipAmt > 0
+        ? `<div><span class="crm2-cart-total-chip${chipCls}" title="实时追踪购物车/弃单价值">${chipLbl} $${fmtUsdMoney(chipAmt)}</span></div>`
+        : '';
+      if (!Array.isArray(arr) || arr.length === 0) return amtChip || '<span class="crm2-cell-empty">—</span>';
+      const visible = arr.slice(0, 2).map((x) => `<div class="crm2-prod-line is-cart">${esc(x.title)} <b>×${esc(x.qty || 1)}</b></div>`).join('');
+      const extra = arr.length > 2 ? `<small class="crm2-cell-more">+${arr.length - 2} 项</small>` : '';
+      return amtChip + visible + extra;
+    }
     if (!Array.isArray(arr) || arr.length === 0) return '<span class="crm2-cell-empty">—</span>';
     const visible = arr.slice(0, 2).map((x) => {
       if (mode === 'cart') return `<div class="crm2-prod-line is-cart">${esc(x.title)} <b>×${esc(x.qty || 1)}</b></div>`;
@@ -3390,6 +3421,7 @@
     ['default', '默认排序'],
     ['tier_asc', '等级 S → D'],
     ['spent_desc', '消费从高到低'],
+    ['cart_desc', '加购/弃单金额 ↓'],
     ['orders_desc', '成交单数最多'],
     ['last_visit_desc', '最近复访'],
     ['first_visit_desc', '最新进站'],
@@ -3568,9 +3600,15 @@
       if (!state.customersLoaded) { el.textContent = '正在加载…'; return; }
       const total = pool.length;
       const shown = state.customers.length;
+      const abScope = state.customers.filter((c) => {
+        const t = normTier(c.tier);
+        return t === 'A' || t === 'B';
+      });
+      const abPotSum = abScope.reduce((sum, c) => sum + (Number(c.potentialAmount) || Number(c.abandonedAmount) || Number(c.cartAmount) || 0), 0);
+      const potSuffix = abPotSum > 0 ? ` · A/B 购物车追踪 $${fmtUsdMoney(abPotSum)}` : '';
       el.textContent = shown === total
-        ? `共 ${total} 位客户 · 点击任意行打开档案，点击段位快速评级`
-        : `已筛选 ${shown} / ${total} 位客户`;
+        ? `共 ${total} 位客户${potSuffix} · 长按 Space 可拖动画布`
+        : `已筛选 ${shown} / ${total} 位客户${potSuffix}`;
     });
   }
 
@@ -3772,9 +3810,10 @@
     const view = Number(c.viewedCount || (c.viewedProducts || []).length || 0);
     const follow = Number(c.followedCount || (c.followedProducts || []).length || 0);
     const buy = Number(c.purchasedCount || (c.purchasedProducts || []).length || 0);
+    const cartAmt = Number(c.cartAmount || 0);
     const tip = (arr, lbl) => (arr && arr.length) ? `${lbl}：${arr.map((x) => x.title).join('、')}` : '';
     const pills = [
-      cart > 0 ? `<span class="crm2-bpill is-cart" title="${esc(tip(c.cartItems, '购物车商品'))}">加购 ${cart}</span>` : '',
+      cart > 0 ? `<span class="crm2-bpill is-cart" title="${esc(tip(c.cartItems, '购物车商品'))}">加购 ${cart}${cartAmt > 0 ? ` · $${fmtUsdMoney(cartAmt)}` : ''}</span>` : '',
       buy > 0 ? `<span class="crm2-bpill is-buy" title="${esc(tip(c.purchasedProducts, '购买商品'))}">已购 ${buy}</span>` : '',
       view > 0 ? `<span class="crm2-bpill is-view" title="${esc(tip(c.viewedProducts, '浏览商品'))}">浏览 ${view}</span>` : '',
       follow > 0 ? `<span class="crm2-bpill is-follow" title="${esc(tip(c.followedProducts, '关注商品'))}">关注 ${follow}</span>` : '',
@@ -3885,7 +3924,24 @@
             ? `<span class="crm2-pill is-${esc(c.latestFulfillmentStatus)}">${esc(FULFILL_ZH[c.latestFulfillmentStatus] || c.latestFulfillmentStatus)}</span>`
             : '';
           const spentNum = Number(c.totalSpent || 0);
+          const abAmt = Number(c.abandonedAmount || 0);
+          const cartAmt = Number(c.cartAmount || 0);
+          const tierNorm = normTier(c.tier);
           const spentHtml = `<span class="crm2-spent-amt${spentNum <= 0 ? ' is-zero' : ''}">$${esc(c.totalSpent || '0.00')}</span> <span class="crm2-order-cnt">· ${c.paidCount || 0} 单</span>`;
+          let orderPrimaryHtml = `<div>${spentHtml}</div>`;
+          let potSubBadge = '';
+          if (spentNum <= 0 && (c.paidCount || 0) === 0) {
+            if ((tierNorm === 'A' || abAmt > 0) && (abAmt > 0 || cartAmt > 0)) {
+              const shownAmt = abAmt > 0 ? abAmt : cartAmt;
+              orderPrimaryHtml = `<div><span class="crm2-pot-amt is-abandoned" title="A类弃单最新待转化购物车金额">弃单 $${fmtUsdMoney(shownAmt)}</span></div>`;
+            } else if ((tierNorm === 'B' || cartAmt > 0) && cartAmt > 0) {
+              orderPrimaryHtml = `<div><span class="crm2-pot-amt is-cart" title="B类客户实时加购车金额">购物车 $${fmtUsdMoney(cartAmt)}</span></div>`;
+            }
+          } else if (abAmt > 0) {
+            potSubBadge = `<span class="crm2-pot-amt is-abandoned is-sub">待付弃单 $${fmtUsdMoney(abAmt)}</span>`;
+          } else if (cartAmt > 0 && tierNorm === 'B') {
+            potSubBadge = `<span class="crm2-pot-amt is-cart is-sub">新加购 $${fmtUsdMoney(cartAmt)}</span>`;
+          }
           const inspectBtn = scope === 'master' && c.legacySite && c.legacyCustomerId
             ? `<button type="button" class="crm2-btn crm2-btn-sm" data-master="openCust" data-id="${esc(c.legacySite)}" data-cid="${esc(c.legacyCustomerId)}">巡检</button>`
             : '';
@@ -3909,8 +3965,8 @@
           </td>`;
           const gradeTd = `<td class="crm2-nowrap"><div class="crm2-grade-cell">${rankButtonHtml(c, isCompact ? 'sm' : 'md')}${statusPillBtnHtml(c)}</div></td>`;
           const orderTd = `<td class="crm2-nowrap crm2-order-col">
-            <div>${spentHtml}</div>
-            ${(c.activeAbandonedCount || fulfillBadge) ? `<div class="crm2-row-tags" style="margin-top:3px">${fulfillBadge}${c.activeAbandonedCount ? `<span class="crm2-warn-txt">弃单 ${c.activeAbandonedCount}</span>` : ''}</div>` : ''}
+            ${orderPrimaryHtml}
+            ${(c.activeAbandonedCount || fulfillBadge || potSubBadge) ? `<div class="crm2-row-tags" style="margin-top:3px">${fulfillBadge}${potSubBadge}${c.activeAbandonedCount ? `<span class="crm2-warn-txt">弃单 ${c.activeAbandonedCount} 笔</span>` : ''}</div>` : ''}
             ${c.lastContactAt ? `<small class="crm2-cell-sub" title="最近联系：${esc(fmtShortTime(c.lastContactAt))}">${esc(c.lastContactBy || '')} · ${esc(fmtRelShort(c.lastContactAt))}</small>` : ''}
           </td>`;
 
@@ -3959,7 +4015,7 @@
                 ${c.lastVisitedAt ? `<small class="crm2-cell-sub">复：${esc(fmtShortTime(c.lastVisitedAt))}</small>` : ''}
               </td>
               <td>${fmtProductsCell(c.followedProducts, 'followed')}</td>
-              <td>${fmtProductsCell(c.cartItems, 'cart')}</td>
+              <td>${fmtProductsCell(c.cartItems, 'cart', c)}</td>
               <td>${fmtProductsCell(c.viewedProducts, 'viewed')}</td>
               <td>${fmtProductsCell(c.purchasedProducts, 'purchased')}</td>
               ${orderTd}
@@ -3994,7 +4050,7 @@
               ${c.lastVisitedAt ? `<small class="crm2-cell-sub">复：${esc(fmtShortTime(c.lastVisitedAt))}</small>` : ''}
             </td>
             <td>${fmtProductsCell(c.followedProducts, 'followed')}</td>
-            <td>${fmtProductsCell(c.cartItems, 'cart')}</td>
+            <td>${fmtProductsCell(c.cartItems, 'cart', c)}</td>
             <td>${fmtProductsCell(c.viewedProducts, 'viewed')}</td>
             <td>${fmtProductsCell(c.purchasedProducts, 'purchased')}</td>
             ${orderTd}
@@ -4016,7 +4072,7 @@
             </div>
             <div class="crm2-muted">手机：${esc(c.primaryPhone || '—')} · 邮箱：${esc(c.primaryEmail || '—')}</div>
             <div class="crm2-muted">地址：${esc(c.addressLine || '—')} · 邮编：${esc(c.postalCode || '—')} · 生日：${esc(c.birthday || '未填')}</div>
-            <div class="crm2-muted">关注 ${c.followedCount || 0} · 加购 ${c.cartCount || 0} · 浏览 ${c.viewedCount || 0} · 已购 ${c.purchasedCount || 0} · <strong>$${esc(c.totalSpent || '0.00')}</strong></div>
+            <div class="crm2-muted">关注 ${c.followedCount || 0} · 加购 ${c.cartCount || 0} · 浏览 ${c.viewedCount || 0} · 已购 ${c.purchasedCount || 0} · ${Number(c.totalSpent || 0) > 0 ? `<strong>$${esc(c.totalSpent)}</strong>` : (Number(c.potentialAmount || 0) > 0 ? `<strong style="color:${normTier(c.tier) === 'A' ? '#c2410c' : '#6d28d9'}">${normTier(c.tier) === 'A' ? '弃单' : '购物车'} $${fmtUsdMoney(c.potentialAmount)}</strong>` : '<strong>$0.00</strong>')}</div>
             <div class="crm2-btn-row" style="margin-top:4px">
               <button type="button" class="crm2-btn crm2-btn-sm crm2-btn-primary" data-crm2-open-cid="${esc(c.id)}">查看档案</button>
               ${scope === 'agent' && c.primaryPhone ? `<button type="button" class="crm2-btn crm2-btn-sm" data-crm2-wa-cid="${esc(c.id)}">发消息</button>` : ''}
@@ -4047,7 +4103,7 @@
       ${piiSearchNoticeHtml}
       ${mobCardsHtml}
       <div class="crm2-hscroll-bar" ${showHbar ? '' : 'hidden'}>
-        <span>${mode === 'full' ? '完整 12 项原子字段视图' : '站内行为足迹视图'} · 姓名与操作列已固定，按住 <strong>Shift + 滚轮</strong> 或点击右侧快速横移</span>
+        <span>${mode === 'full' ? '完整 12 项原子字段视图' : '站内行为足迹视图'} · 长按 <kbd class="crm2-kbd">Space</kbd> 键即可像拖动整张大图一样自由平移全表，或按住 <strong>Shift + 滚轮</strong> 横移</span>
         <span class="crm2-hscroll-btns">
           <button type="button" class="crm2-hscroll-btn" data-crm2-hscroll="-420">◀ 左移</button>
           <button type="button" class="crm2-hscroll-btn" data-crm2-hscroll="420">右移 ▶</button>
@@ -4071,6 +4127,157 @@
     `;
   }
 
+  // ---- Space-Hold Canvas Drag Mode for Customer Table (Figma/Photoshop Hand Tool) ----
+  const spacePan = {
+    wired: false,
+    active: false,
+    dragging: false,
+    scroller: null,
+    startX: 0,
+    startY: 0,
+    startL: 0,
+    startT: 0,
+    vx: 0,
+    vy: 0,
+    lastX: 0,
+    lastY: 0,
+    lastT: 0,
+    raf: 0,
+    suppressClickUntil: 0,
+  };
+
+  function getVisibleCustomerTableScrollers() {
+    return [...document.querySelectorAll('#app-shell:not([hidden]) [data-crm2-main-customers] .crm2-table-scroll, #master:not([hidden]) [data-crm2-master-directory] .crm2-table-scroll')]
+      .filter((el) => el.offsetParent !== null && el.getBoundingClientRect().width > 0);
+  }
+
+  function ensurePanHud() {
+    let hud = document.getElementById('crm2-pan-hud');
+    if (hud) return hud;
+    hud = document.createElement('div');
+    hud.id = 'crm2-pan-hud';
+    hud.className = 'crm2-pan-hud';
+    hud.setAttribute('role', 'status');
+    hud.setAttribute('aria-live', 'polite');
+    hud.innerHTML = '<span>✋ 画布拖拽模式 · 按住鼠标左键自由拖看全部列 · 松开 <kbd class="crm2-kbd">Space</kbd> 恢复正常</span>';
+    document.body.appendChild(hud);
+    return hud;
+  }
+
+  function isSpacePanBlockedByContext(target) {
+    if (state.drawerOpen) return true;
+    if (document.querySelector('dialog[open], .crm2-modal-backdrop:not([hidden]), .crm2-picker-backdrop:not([hidden]), .crm2-link-backdrop:not([hidden])')) return true;
+    if (!target || typeof target.closest !== 'function') return false;
+    if (target.closest('input, textarea, select, [contenteditable="true"], [role="textbox"]')) return true;
+    return false;
+  }
+
+  function stopSpacePanMomentum() {
+    if (spacePan.raf) { cancelAnimationFrame(spacePan.raf); spacePan.raf = 0; }
+  }
+
+  function exitSpacePanMode() {
+    const wasActive = spacePan.active || spacePan.dragging;
+    spacePan.active = false;
+    spacePan.dragging = false;
+    spacePan.scroller = null;
+    if (wasActive) {
+      document.querySelectorAll('.crm2-table-scroll.is-space-pan').forEach((el) => {
+        el.classList.remove('is-space-pan', 'is-panning');
+        updateScrollShadows(el);
+      });
+      const hud = document.getElementById('crm2-pan-hud');
+      if (hud) hud.classList.remove('is-show');
+    }
+  }
+
+  function ensureTableSpacePanWired() {
+    if (spacePan.wired) return;
+    spacePan.wired = true;
+
+    document.addEventListener('keydown', (e) => {
+      if (e.code !== 'Space' && e.key !== ' ') return;
+      if (e.ctrlKey || e.metaKey || e.altKey || e.isComposing) return;
+      if (isSpacePanBlockedByContext(e.target)) return;
+      const scrollers = getVisibleCustomerTableScrollers();
+      if (!scrollers.length) return;
+      e.preventDefault();
+      if (spacePan.active) return;
+      spacePan.active = true;
+      stopSpacePanMomentum();
+      closeInlinePopovers();
+      scrollers.forEach((el) => el.classList.add('is-space-pan'));
+      ensurePanHud().classList.add('is-show');
+    }, true);
+
+    document.addEventListener('keyup', (e) => {
+      if (e.code === 'Space' || e.key === ' ') exitSpacePanMode();
+    }, true);
+
+    window.addEventListener('blur', exitSpacePanMode);
+    document.addEventListener('visibilitychange', () => { if (document.hidden) exitSpacePanMode(); });
+
+    document.addEventListener('mousedown', (e) => {
+      if (!spacePan.active || e.button !== 0) return;
+      const scroller = e.target?.closest?.('.crm2-table-scroll.is-space-pan');
+      if (!scroller) return;
+      e.preventDefault();
+      stopSpacePanMomentum();
+      spacePan.dragging = true;
+      spacePan.scroller = scroller;
+      spacePan.startX = e.clientX;
+      spacePan.startY = e.clientY;
+      spacePan.startL = scroller.scrollLeft;
+      spacePan.startT = scroller.scrollTop;
+      spacePan.lastX = e.clientX;
+      spacePan.lastY = e.clientY;
+      spacePan.lastT = performance.now();
+      spacePan.vx = 0;
+      spacePan.vy = 0;
+      spacePan.suppressClickUntil = Date.now() + 350;
+      scroller.classList.add('is-panning');
+    }, true);
+
+    window.addEventListener('mousemove', (e) => {
+      if (!spacePan.dragging || !spacePan.scroller) return;
+      e.preventDefault();
+      const scroller = spacePan.scroller;
+      const dx = e.clientX - spacePan.startX;
+      const dy = e.clientY - spacePan.startY;
+      scroller.scrollLeft = spacePan.startL - dx;
+      scroller.scrollTop = spacePan.startT - dy;
+      const now = performance.now();
+      const dt = Math.max(8, now - spacePan.lastT);
+      spacePan.vx = ((e.clientX - spacePan.lastX) / dt) * 16;
+      spacePan.vy = ((e.clientY - spacePan.lastY) / dt) * 16;
+      spacePan.lastX = e.clientX;
+      spacePan.lastY = e.clientY;
+      spacePan.lastT = now;
+      spacePan.suppressClickUntil = Date.now() + 260;
+    }, { passive: false });
+
+    window.addEventListener('mouseup', () => {
+      if (!spacePan.dragging) return;
+      const scroller = spacePan.scroller;
+      spacePan.dragging = false;
+      spacePan.scroller = null;
+      if (scroller) scroller.classList.remove('is-panning');
+      let vx = spacePan.vx;
+      let vy = spacePan.vy;
+      if (scroller && (Math.abs(vx) > 0.8 || Math.abs(vy) > 0.8)) {
+        const glide = () => {
+          vx *= 0.91;
+          vy *= 0.91;
+          if (Math.abs(vx) < 0.3 && Math.abs(vy) < 0.3) { spacePan.raf = 0; return; }
+          scroller.scrollLeft -= vx;
+          scroller.scrollTop -= vy;
+          spacePan.raf = requestAnimationFrame(glide);
+        };
+        spacePan.raf = requestAnimationFrame(glide);
+      }
+    });
+  }
+
   function updateScrollShadows(scroller) {
     if (!scroller) return;
     const left = scroller.scrollLeft > 4;
@@ -4080,6 +4287,7 @@
   }
 
   function renderUnifiedCustomerTables(errorMsg = '', opts = {}) {
+    ensureTableSpacePanWired();
     document.querySelectorAll('[data-crm2-table-body]').forEach((el) => {
       const prevScroll = el.querySelector('.crm2-table-scroll');
       const keepLeft = opts.resetScrollLeft ? 0 : (prevScroll ? prevScroll.scrollLeft : 0);
@@ -4154,6 +4362,7 @@
       });
       el.querySelectorAll('tbody tr[data-crm2-table-row]').forEach((tr) => {
         tr.addEventListener('click', (e) => {
+          if (spacePan.active || Date.now() < spacePan.suppressClickUntil) return;
           if (e.target.closest('button, a, input, select, label, [data-master]')) return;
           if (window.getSelection?.()?.toString?.()) return;
           openProfile(tr.dataset.crm2TableRow);
@@ -5112,10 +5321,17 @@
     if (!threadId) {
       state.emailSelectedThreadId = '';
       state.emailThreadDetail = null;
+      state.emailAiResult = null;
+      state.emailAiUndoDraft = '';
       renderMainEmailInbox();
       return;
     }
+    const switched = state.emailSelectedThreadId !== threadId;
     state.emailSelectedThreadId = threadId;
+    if (switched) {
+      state.emailAiResult = null;
+      state.emailAiUndoDraft = '';
+    }
     if (!silent) {
       state.emailThreadLoading = true;
       renderMainEmailInbox();
@@ -5124,6 +5340,9 @@
       const res = await api(`/api/crm/emails/threads/${encodeURIComponent(threadId)}?markRead=${markRead ? '1' : '0'}`);
       if (res?.ok && state.emailSelectedThreadId === threadId) {
         state.emailThreadDetail = res;
+        if (switched) {
+          state.emailAiLang = emailInferTargetLang(res.customerSummary, res.thread);
+        }
         if (markRead) {
           const hit = state.emailThreads.find((t) => t.id === threadId);
           if (hit && hit.unreadCount > 0) {
@@ -5152,6 +5371,8 @@
     state.profileEmailData = null;
     state.profileEmailThreadId = '';
     state.emailPendingFiles = [];
+    state.emailAiResult = null;
+    state.emailAiUndoDraft = '';
     renderProfileEmailPanel();
     try {
       const res = await api(`/api/crm/customers/${encodeURIComponent(customerId)}/emails`);
@@ -5528,6 +5749,197 @@
     return { main, quoted, quoteLines: quoted.split('\n').length };
   }
 
+  const EMAIL_AV_PALETTES = [
+    { bg: '#e0e7ff', fg: '#3730a3', bd: '#c7d2fe' },
+    { bg: '#d1fae5', fg: '#065f46', bd: '#a7f3d0' },
+    { bg: '#ffedd5', fg: '#9a3412', bd: '#fed7aa' },
+    { bg: '#fce7f3', fg: '#9d174d', bd: '#fbcfe8' },
+    { bg: '#e0f2fe', fg: '#075985', bd: '#bae6fd' },
+    { bg: '#ede9fe', fg: '#5b21b6', bd: '#ddd6fe' },
+    { bg: '#ccfbf1', fg: '#115e59', bd: '#99f6e4' },
+    { bg: '#fef3c7', fg: '#92400e', bd: '#fde68a' },
+  ];
+
+  function emailHashIndex(seed, mod) {
+    const s = String(seed || 'x');
+    let h = 2166136261;
+    for (let i = 0; i < s.length; i += 1) {
+      h ^= s.charCodeAt(i);
+      h = Math.imul(h, 16777619);
+    }
+    return Math.abs(h) % mod;
+  }
+
+  function emailExtractInitials(name, email) {
+    const raw = String(name || '').trim();
+    const isPhoneOrMask = !raw || /^[\d+\s().-]{6,}$/.test(raw) || raw.includes('尾号') || raw.includes('***');
+    const clean = isPhoneOrMask
+      ? String(email || '').split('@')[0].replace(/[._+-]+/g, ' ').trim()
+      : raw.replace(/\s*[-–—|]\s*.+$/, '').trim();
+    if (!clean || clean.includes('***')) return '';
+    const words = clean.split(/\s+/).filter(Boolean);
+    if (words.length >= 2 && /^[A-Za-z]/.test(words[0]) && /^[A-Za-z]/.test(words[1])) {
+      return (words[0][0] + words[1][0]).toUpperCase();
+    }
+    const chars = Array.from(clean.replace(/[^\p{L}\p{N}]/gu, ''));
+    if (!chars.length) return '';
+    return (/^[\u4e00-\u9fff]/.test(chars[0]) ? chars[0] : chars.slice(0, 2).join('')).toUpperCase();
+  }
+
+  function emailAvatarHtml(name, email, { isOut = false, unreadDot = false, size = 36, extraClass = '' } = {}) {
+    const initials = emailExtractInitials(name, email);
+    const szStyle = `width:${size}px;height:${size}px;font-size:${Math.round(size * 0.36)}px`;
+    if (!initials) {
+      return defaultAvatarSpanHtml(extraClass, unreadDot, szStyle);
+    }
+    const pal = isOut
+      ? { bg: '#dbeafe', fg: '#1d4ed8', bd: '#93c5fd' }
+      : EMAIL_AV_PALETTES[emailHashIndex(email || name, EMAIL_AV_PALETTES.length)];
+    return `<span class="crm2-em-row-av is-mono${isOut ? ' is-out' : ''}${extraClass ? ' ' + extraClass : ''}" style="${szStyle};background:${pal.bg};color:${pal.fg};border:1px solid ${pal.bd}" aria-hidden="true"><span>${esc(initials)}</span>${unreadDot ? '<i class="crm2-em-row-unread-dot" aria-hidden="true"></i>' : ''}</span>`;
+  }
+
+  function emailStoreTagHtml(storeId, labelText = '') {
+    const id = String(storeId || '').trim();
+    const toneIdx = emailHashIndex(id, 6);
+    return `<span class="crm2-store-tag crm2-em-st is-st-${toneIdx}">${esc(labelText || id)}</span>`;
+  }
+
+  function renderFormattedEmailTextHtml(rawText) {
+    const escaped = esc(rawText || '');
+    return escaped.replace(/(https?:\/\/[^\s<>"')]+)/gi, (url) => {
+      const cleanUrl = url.replace(/[.,;:!?]+$/, '');
+      const trail = url.slice(cleanUrl.length);
+      const disp = cleanUrl.length > 62 ? `${cleanUrl.slice(0, 56)}…` : cleanUrl;
+      return `<a class="crm2-em-link" href="${cleanUrl}" target="_blank" rel="noopener noreferrer">${disp}</a>${trail}`;
+    });
+  }
+
+  function renderStructuredEmailQuoteHtml(quotedRaw) {
+    const lines = String(quotedRaw || '').replace(/\r\n/g, '\n').split('\n');
+    const blocks = [];
+    let cur = null;
+    const flush = () => {
+      if (!cur) return;
+      if (cur.type === 'attr') {
+        blocks.push(`<div class="crm2-em-q-attr">${esc(cur.lines.join(' ').trim())}</div>`);
+      } else {
+        const joined = cur.lines.join('\n').replace(/^\n+|\n+$/g, '').replace(/\n{3,}/g, '\n\n');
+        if (joined.trim()) {
+          const depth = Math.min(3, Math.max(1, cur.depth));
+          blocks.push(`<blockquote class="crm2-em-q-block is-d${depth}">${renderFormattedEmailTextHtml(joined)}</blockquote>`);
+        }
+      }
+      cur = null;
+    };
+    const isAttrLine = (s) => (
+      /^on\s+.{4,200}\s+wrote:\s*$/i.test(s) ||
+      /^on\s+.{4,200}$/i.test(s) ||
+      /^wrote:\s*$/i.test(s) ||
+      /^在\s*.{4,140}\s*写道[:：]\s*$/.test(s) ||
+      /^-{3,}\s*(?:original message|forwarded message|原始邮件|转发的邮件)\s*-{3,}$/i.test(s) ||
+      /^_{10,}$/.test(s) ||
+      /^(?:from|sent|date|to|subject|发件人|发送时间|收件人|主题)\s*[:：]\s*.+/i.test(s)
+    );
+    for (let i = 0; i < lines.length; i += 1) {
+      const line = lines[i];
+      const qm = /^((?:>\s*)+)(.*)$/.exec(line.trimStart());
+      if (qm) {
+        const depth = (qm[1].match(/>/g) || []).length;
+        const text = qm[2].replace(/^ /, '');
+        const trimmedInner = text.trim();
+        if (depth >= 1 && (/^on\s+.{4,200}\s+wrote:\s*$/i.test(trimmedInner) || /^在\s*.{4,140}\s*写道[:：]\s*$/.test(trimmedInner))) {
+          flush();
+          blocks.push(`<div class="crm2-em-q-attr is-nested">${esc(trimmedInner)}</div>`);
+          continue;
+        }
+        if (!cur || cur.type !== 'quote' || cur.depth !== depth) {
+          flush();
+          cur = { type: 'quote', depth, lines: [] };
+        }
+        cur.lines.push(text);
+        continue;
+      }
+      const tr = line.trim();
+      if (!tr) {
+        if (cur && cur.type === 'quote') cur.lines.push('');
+        continue;
+      }
+      if (isAttrLine(tr)) {
+        if (cur && cur.type === 'attr' && /^wrote:\s*$/i.test(tr)) {
+          cur.lines.push(tr);
+          flush();
+        } else {
+          flush();
+          cur = { type: 'attr', lines: [tr] };
+          const nextTr = (lines[i + 1] || '').trim();
+          if (!(/^on\s+/i.test(tr) && !/wrote:\s*$/i.test(tr) && /wrote:\s*$/i.test(nextTr))) {
+            flush();
+          }
+        }
+        continue;
+      }
+      if (!cur || cur.type !== 'quote' || cur.depth !== 1) {
+        flush();
+        cur = { type: 'quote', depth: 1, lines: [] };
+      }
+      cur.lines.push(line);
+    }
+    flush();
+    return blocks.join('') || `<blockquote class="crm2-em-q-block is-d1">${renderFormattedEmailTextHtml(quotedRaw)}</blockquote>`;
+  }
+
+  function emailInferTargetLang(summary, thread) {
+    const raw = String(summary?.language || '').trim().toLowerCase();
+    if (raw.startsWith('es')) return '西班牙语';
+    if (raw.startsWith('pt')) return '葡萄牙语';
+    if (raw.startsWith('fr')) return '法语';
+    if (raw.startsWith('de')) return '德语';
+    if (raw.startsWith('it')) return '意大利语';
+    if (raw.startsWith('zh')) return '中文';
+    if (raw.startsWith('en')) return '英语';
+    return '英语';
+  }
+
+  const EMAIL_AI_CHIPS = [
+    ['润色自然专业', '把当前草稿润色成自然、地道、专业的 1v1 客服邮件正文，保留所有事实、单号和金额不变'],
+    ['更温和亲切', '语气更温和真诚有温度，像真人顾问亲自关怀客户，分段自然清晰'],
+    ['精简干练', '保持核心信息不变，精简冗余表达，让客户在手机上一眼看清重点与下一步'],
+    ['弃单温和催付', '结合客户弃单与邮件上下文，写一封礼貌自然、无压迫感的关心与协助完成订单邮件'],
+    ['打消信任顾虑', '针对客户对产品品质、安全、配送或品牌名的顾虑，专业真诚地打消疑虑并给出具体承诺'],
+    ['物流/售后安抚', '先真诚理解并安抚客户情绪，不找借口，清晰说明当前处理进度与我将亲自跟进到底的承诺'],
+  ];
+
+  function emailBuildThreadContext(detail) {
+    const msgs = Array.isArray(detail?.messages) ? detail.messages : [];
+    return msgs.slice(-12).map((m) => {
+      const split = splitEmailQuotedBody(m.textBody || '');
+      const clean = String(split.main || m.textBody || '').replace(/\s+/g, ' ').trim().slice(0, 500);
+      if (!clean) return null;
+      return {
+        from: m.direction === 'outbound' ? 'me' : 'customer',
+        text: clean,
+        ...(m.occurredAt ? { time: fmtShortTime(m.occurredAt) } : {}),
+      };
+    }).filter(Boolean);
+  }
+
+  function emailBuildCustomerNotes(summary, thread) {
+    const parts = [];
+    const nm = summary?.displayName || summary?.name || thread?.customerName || '';
+    if (nm && !nm.includes('***') && !nm.includes('尾号') && !/^[\d+\s().-]{6,}$/.test(nm)) {
+      parts.push(`客户姓名：${nm}`);
+    }
+    if (summary?.tier) parts.push(`等级：${summary.tier}级`);
+    if (summary?.customerStatus) parts.push(`状态：${CUST_STATUS_ZH[summary.customerStatus] || summary.customerStatus}`);
+    if (Number(summary?.paidCount) > 0) parts.push(`已成交 ${summary.paidCount} 单（$${summary.totalSpent || '0.00'}）`);
+    if (Number(summary?.activeAbandonedCount) > 0) parts.push(`待转化弃单 ${summary.activeAbandonedCount} 笔`);
+    if (Number(summary?.inTransitOrExceptionCount) > 0) parts.push(`在途/异常包裹 ${summary.inTransitOrExceptionCount} 件`);
+    if (thread?.storeDomain) parts.push(`往来店铺：${thread.storeDomain}`);
+    if (thread?.subject) parts.push(`邮件主题：${thread.subject}`);
+    if (Array.isArray(summary?.tags) && summary.tags.length) parts.push(`标签：${summary.tags.slice(0, 6).join('、')}`);
+    return parts.join('；').slice(0, 600);
+  }
+
   function emailMessageCardHTML(m) {
     const isOut = m.direction === 'outbound';
     const htmlOpen = state.emailHtmlOpenIds.has(m.id);
@@ -5557,7 +5969,7 @@
     const transHtml = m.translatedText && !transHidden
       ? `<div class="crm2-em-trans">
           <div class="crm2-em-trans-hd">
-            <span>译文（${esc(m.translatedLang || '中文')}）</span>
+            <span>中文译文（${esc(m.translatedLang || '中文')}）</span>
             <div class="crm2-em-trans-acts">
               <button type="button" class="crm2-btn crm2-btn-xs crm2-btn-ghost" data-crm2-copy="${esc(m.translatedText)}">复制译文</button>
               <button type="button" class="crm2-btn crm2-btn-xs crm2-btn-ghost" data-em-toggle-trans="${esc(m.id)}">收起</button>
@@ -5567,40 +5979,48 @@
         </div>`
       : '';
     const splitBody = splitEmailQuotedBody(m.textBody || '');
+    const mainClean = splitBody.main || m.textBody || '';
     const plainBodyHtml = splitBody.quoted
-      ? `<div class="crm2-em-text">${esc(splitBody.main)}</div>
+      ? `<div class="crm2-em-text">${renderFormattedEmailTextHtml(mainClean)}</div>
          <details class="crm2-em-quote-fold">
-           <summary>展开历史引用原文（${splitBody.quoteLines} 行）</summary>
-           <div class="crm2-em-quote-body">${esc(splitBody.quoted)}</div>
+           <summary title="展开或收起历史往来引用"><span class="crm2-em-ellipsis-pill" aria-hidden="true">···</span><span>查看历史引用（${splitBody.quoteLines} 行）</span></summary>
+           <div class="crm2-em-quote-body">${renderStructuredEmailQuoteHtml(splitBody.quoted)}</div>
          </details>`
-      : `<div class="crm2-em-text">${esc(m.textBody || '(无正文)')}</div>`;
+      : `<div class="crm2-em-text">${mainClean ? renderFormattedEmailTextHtml(mainClean) : '<span class="crm2-muted">(无正文)</span>'}</div>`;
     const bodyHtml = (htmlOpen && m.htmlBody)
       ? `<iframe class="crm2-em-html-frame" sandbox="" referrerpolicy="no-referrer" title="邮件 HTML 原文" srcdoc="${esc(m.htmlBody)}"></iframe>`
       : plainBodyHtml;
+    const senderDisplay = m.fromName || m.fromEmail || '未知发件人';
     return `<article class="crm2-em-msg ${isOut ? 'is-out' : 'is-in'}${m.status === 'failed' || m.status === 'bounced' ? ' is-err' : ''}" data-em-msg-id="${esc(m.id)}">
       <div class="crm2-em-msg-hd">
-        <div class="crm2-em-msg-who">
-          <div class="crm2-em-msg-who-line">
-            ${statusTag}
-            <strong>${esc(m.fromName || m.fromEmail)}</strong>
-            ${m.senderUser ? `<span class="crm2-em-meta-chip">操作人 ${esc(m.senderUser)}</span>` : ''}
-            ${m.storeId ? `<span class="crm2-store-tag">${esc(m.storeId)}</span>` : ''}
-          </div>
-          <div class="crm2-em-msg-route">
-            <span>From: <code>${esc(m.fromEmail || '—')}</code></span>
-            <span>→ To: <code>${esc(m.toEmail || '—')}</code></span>
-            ${hasReplyToDiff ? `<span class="crm2-em-replyto-diff" title="邮件头 Reply-To 与发件人 From 不同，回复将寄往 Reply-To 地址">Reply-To: ${esc(m.replyTo)}</span>` : ''}
+        <div class="crm2-em-msg-lead">
+          ${emailAvatarHtml(senderDisplay, m.fromEmail, { isOut, size: 34 })}
+          <div class="crm2-em-msg-who">
+            <div class="crm2-em-msg-who-line">
+              <strong class="crm2-em-sender-name">${esc(senderDisplay)}</strong>
+              ${m.fromEmail && m.fromEmail !== senderDisplay ? `<span class="crm2-em-sender-addr">&lt;${esc(m.fromEmail)}&gt;</span>` : ''}
+              ${statusTag}
+              ${m.senderUser ? `<span class="crm2-em-meta-chip">顾问 ${esc(m.senderUser)}</span>` : ''}
+              ${m.storeId ? emailStoreTagHtml(m.storeId) : ''}
+            </div>
+            <div class="crm2-em-msg-route">
+              <span>收件人：${esc(m.toEmail || '—')}</span>
+              ${hasReplyToDiff ? `<span class="crm2-em-replyto-diff" title="邮件头 Reply-To 与发件人 From 不同，回复将寄往 Reply-To 地址">Reply-To: ${esc(m.replyTo)}</span>` : ''}
+            </div>
           </div>
         </div>
         <div class="crm2-em-msg-acts">
-          <span class="crm2-muted" style="font-variant-numeric:tabular-nums">${esc(fmtTime(m.occurredAt))}</span>
-          ${m.translatedText && transHidden ? `<button type="button" class="crm2-btn crm2-btn-xs" data-em-toggle-trans="${esc(m.id)}">显示译文</button>` : ''}
-          <button type="button" class="crm2-btn crm2-btn-xs" data-em-translate="${esc(m.id)}">${m.translatedText ? '重新翻译' : '译为中文'}</button>
-          ${m.htmlBody ? `<button type="button" class="crm2-btn crm2-btn-xs crm2-btn-ghost" data-em-toggle-html="${esc(m.id)}">${htmlOpen ? '纯文本' : 'HTML 原文'}</button>` : ''}
+          <time class="crm2-em-msg-time">${esc(fmtTime(m.occurredAt))}</time>
+          <div class="crm2-em-msg-btns">
+            ${m.translatedText && transHidden ? `<button type="button" class="crm2-btn crm2-btn-xs" data-em-toggle-trans="${esc(m.id)}">显示译文</button>` : ''}
+            <button type="button" class="crm2-btn crm2-btn-xs" data-em-translate="${esc(m.id)}">${m.translatedText ? '重译' : '译为中文'}</button>
+            ${m.htmlBody ? `<button type="button" class="crm2-btn crm2-btn-xs crm2-btn-ghost" data-em-toggle-html="${esc(m.id)}">${htmlOpen ? '纯文本' : 'HTML 视图'}</button>` : ''}
+            ${mainClean ? `<button type="button" class="crm2-btn crm2-btn-xs crm2-btn-ghost" data-crm2-copy="${esc(mainClean)}">复制</button>` : ''}
+          </div>
         </div>
       </div>
       ${m.errorText ? `<div class="crm2-em-err-bar">发送异常：${esc(m.errorText)}</div>` : ''}
-      ${bodyHtml}
+      <div class="crm2-em-body-wrap">${bodyHtml}</div>
       ${transHtml}
       ${attHtml}
     </article>`;
@@ -5690,6 +6110,42 @@
     `;
 
     const clipSvg = '<svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m21.44 11.05-9.19 9.19a6 6 0 0 1-8.49-8.49l8.57-8.57A4 4 0 1 1 18 8.84l-8.59 8.57a2 2 0 0 1-2.83-2.83l8.49-8.48"/></svg>';
+    const scriptSvg = '<svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/><path d="M8 9h8"/><path d="M8 13h5"/></svg>';
+    const sparkSvg = '<svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9.937 15.5A2 2 0 0 0 8.5 14.063l-6.135-1.582a.5.5 0 0 1 0-.962L8.5 9.936A2 2 0 0 0 9.937 8.5l1.582-6.135a.5.5 0 0 1 .963 0L14.063 8.5A2 2 0 0 0 15.5 9.937l6.135 1.581a.5.5 0 0 1 0 .964L15.5 14.063a2 2 0 0 0-1.437 1.437l-1.582 6.135a.5.5 0 0 1-.963 0z"/></svg>';
+    const langSvg = '<svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m5 8 6 6"/><path d="m4 14 6-6 2-3"/><path d="M2 5h12"/><path d="M7 2h1"/><path d="m22 22-5-10-5 10"/><path d="M14 18h6"/></svg>';
+
+    const aiLangs = (typeof window.WA_AI_BRIDGE?.getLanguages === 'function' ? window.WA_AI_BRIDGE.getLanguages() : null) || ['英语', '西班牙语', '葡萄牙语', '法语', '德语', '意大利语', '日语', '中文'];
+    const curAiLang = aiLangs.includes(state.emailAiLang) ? state.emailAiLang : '英语';
+    const aiLangSelectHtml = `<select class="crm2-em-ai-lang" data-em-ai-lang aria-label="AI 目标语言" title="选择 AI 译文与润色的目标语言">${aiLangs.slice(0, 12).map((l) => `<option value="${esc(l)}"${l === curAiLang ? ' selected' : ''}>${esc(l)}</option>`).join('')}</select>`;
+    const effPersonas = typeof window.WA_AI_BRIDGE?.getEffectivePersonas === 'function' ? window.WA_AI_BRIDGE.getEffectivePersonas() : { list: [], defaultId: '' };
+    const personaOptsHtml = [
+      `<option value="">${effPersonas.list.length ? `跟随团队默认（${esc(effPersonas.list.find((p) => p.id === effPersonas.defaultId)?.name || '默认')}）` : '未配置人设（通用顾问）'}</option>`,
+      ...effPersonas.list.map((p) => `<option value="${esc(p.id)}"${state.emailAiPersonaId === p.id ? ' selected' : ''}>${esc(p.name)}</option>`),
+      `<option value="none"${state.emailAiPersonaId === 'none' ? ' selected' : ''}>不使用人设</option>`,
+    ].join('');
+
+    const aiPanelHtml = `<div class="crm2-em-ai-panel" data-em-ai-panel${state.emailAiPanelOpen ? '' : ' hidden'}>
+      <div class="crm2-em-ai-panel-hd">
+        <div class="crm2-em-ai-panel-title">${sparkSvg}<strong>邮件 AI 润色 / 撰写助手</strong><span class="crm2-em-ai-badge">与 WhatsApp 共享人设与引擎</span></div>
+        <div class="crm2-em-ai-panel-ctrl">
+          <select class="crm2-select crm2-em-ai-persona" data-em-ai-persona aria-label="选择 AI 人设">${personaOptsHtml}</select>
+          <div class="crm2-em-ai-mode-seg" role="group" aria-label="润色模式">
+            <button type="button" class="${state.emailAiMode !== 'options' ? 'active' : ''}" data-em-ai-mode="polish">精修 1 版</button>
+            <button type="button" class="${state.emailAiMode === 'options' ? 'active' : ''}" data-em-ai-mode="options">3 套策略方案</button>
+          </div>
+          <button type="button" class="crm2-btn crm2-btn-xs crm2-btn-ghost" data-em-ai-panel-close aria-label="关闭 AI 面板">×</button>
+        </div>
+      </div>
+      <div class="crm2-em-ai-chips">
+        ${EMAIL_AI_CHIPS.map(([lbl, ins]) => `<button type="button" class="crm2-em-ai-chip" data-em-ai-chip="${esc(ins)}">${esc(lbl)}</button>`).join('')}
+      </div>
+      <div class="crm2-em-ai-cmd-row">
+        <input type="text" class="crm2-input crm2-em-ai-ins" data-em-ai-ins value="${esc(state.emailAiInstruction)}" maxlength="300" placeholder="输入给 AI 的润色/写作要求（例如：更礼貌地解释物流时效、提醒满 380 免邮…）">
+        <button type="button" class="crm2-btn crm2-btn-sm crm2-btn-primary" data-em-ai-run ${state.emailAiBusy ? 'disabled' : ''}>${state.emailAiBusy ? '生成中…' : '开始生成'}</button>
+      </div>
+      <div class="crm2-em-ai-result-host" data-em-ai-result-host></div>
+    </div>
+    <div class="crm2-em-ai-preview-host" data-em-ai-preview-host hidden></div>`;
 
     const decoupleBannerHtml = scopeKey === 'inbox-new'
       ? `<div class="crm2-em-decouple-bar" data-em-decouple-bar${isDecoupledInit ? '' : ' hidden'}>
@@ -5706,7 +6162,7 @@
         ${noChanWarn}
         <div class="crm2-em-identity-bar">
           <div class="crm2-em-identity-summary">
-            <span class="crm2-muted">发件身份</span>
+            <span class="crm2-muted">发件</span>
             <code data-em-identity-addr>${esc(initPrefix)}@${esc(emailDom)}</code>
             <span class="crm2-muted">→ ${esc(defaultTo)}</span>
           </div>
@@ -5718,18 +6174,22 @@
         <div class="crm2-em-identity-panel" data-em-identity-panel${state.emailIdentityOpen ? '' : ' hidden'}>
           ${identitySettingsHtml}
         </div>
+        ${aiPanelHtml}
         <div class="crm2-em-editor-shell">
-          <textarea name="text" class="crm2-textarea crm2-em-textarea" rows="3" placeholder="输入回复正文（Ctrl/Cmd + Enter 发送），支持点击下方 AI 译为英文或润色…" required></textarea>
+          <textarea name="text" class="crm2-textarea crm2-em-textarea" rows="3" placeholder="输入回复正文（Ctrl/Cmd + Enter 发送），支持「话术库」「AI 译文」与「AI 润色」…" required></textarea>
           ${pendingFilesHtml}
           <div class="crm2-em-comp-foot">
             <div class="crm2-em-comp-tools">
-              <label class="crm2-btn crm2-btn-sm crm2-em-file-btn">
+              <label class="crm2-btn crm2-btn-sm crm2-em-file-btn" title="最多 ${maxAtt} 个附件，单个 ≤${maxMb}MB">
                 ${clipSvg}<span>附件</span>
                 <input type="file" data-em-file-input multiple accept=".png,.jpg,.jpeg,.gif,.webp,.pdf,.txt,.csv,.doc,.docx,.xls,.xlsx,.zip" hidden>
               </label>
-              <span class="crm2-muted" style="font-size:11px">≤${maxAtt}个 · ≤${maxMb}MB</span>
-              <button type="button" class="crm2-btn crm2-btn-sm" data-em-ai="translate" ${state.emailAiBusy ? 'disabled' : ''}>AI 译为英文</button>
-              <button type="button" class="crm2-btn crm2-btn-sm" data-em-ai="polish" ${state.emailAiBusy ? 'disabled' : ''}>AI 润色</button>
+              <button type="button" class="crm2-btn crm2-btn-sm" data-em-scripts-pick title="从话术库快速搜索并插入高频话术">${scriptSvg}<span>话术库</span></button>
+              <span class="crm2-em-tool-sep" aria-hidden="true"></span>
+              ${aiLangSelectHtml}
+              <button type="button" class="crm2-btn crm2-btn-sm crm2-em-ai-btn" data-em-ai="translate" ${state.emailAiBusy ? 'disabled' : ''}>${langSvg}<span>AI 译文</span></button>
+              <button type="button" class="crm2-btn crm2-btn-sm crm2-em-ai-btn is-polish${state.emailAiPanelOpen ? ' active' : ''}" data-em-ai-panel-toggle ${state.emailAiBusy ? 'disabled' : ''}>${sparkSvg}<span>AI 润色</span></button>
+              <button type="button" class="crm2-btn crm2-btn-xs crm2-btn-ghost" data-em-ai-undo hidden>撤销还原</button>
             </div>
             <button type="submit" class="crm2-btn crm2-btn-primary" ${state.emailSending || suppressedInfo ? 'disabled' : ''}>${state.emailSending ? '发送中…' : '发送回复'}</button>
           </div>
@@ -5747,18 +6207,22 @@
           <span>邮件正文</span>
           <em class="crm2-field-hint">Ctrl/Cmd + Enter 发送 · 1v1 纯文本主收件箱直发</em>
         </div>
+        ${aiPanelHtml}
         <div class="crm2-em-editor-shell">
-          <textarea name="text" class="crm2-textarea crm2-em-textarea" rows="5" placeholder="输入中文或英文正文，可点击下方「AI 译为英文」或「AI 润色」…" required></textarea>
+          <textarea name="text" class="crm2-textarea crm2-em-textarea" rows="5" placeholder="输入中文或外文正文，支持「话术库」「AI 译文」与「AI 润色」…" required></textarea>
           ${pendingFilesHtml}
           <div class="crm2-em-comp-foot">
             <div class="crm2-em-comp-tools">
-              <label class="crm2-btn crm2-btn-sm crm2-em-file-btn">
+              <label class="crm2-btn crm2-btn-sm crm2-em-file-btn" title="最多 ${maxAtt} 个附件，单个 ≤${maxMb}MB">
                 ${clipSvg}<span>添加附件</span>
                 <input type="file" data-em-file-input multiple accept=".png,.jpg,.jpeg,.gif,.webp,.pdf,.txt,.csv,.doc,.docx,.xls,.xlsx,.zip" hidden>
               </label>
-              <span class="crm2-muted" style="font-size:11px">≤${maxAtt}个 · 单个≤${maxMb}MB</span>
-              <button type="button" class="crm2-btn crm2-btn-sm" data-em-ai="translate" ${state.emailAiBusy ? 'disabled' : ''}>AI 译为英文</button>
-              <button type="button" class="crm2-btn crm2-btn-sm" data-em-ai="polish" ${state.emailAiBusy ? 'disabled' : ''}>AI 润色</button>
+              <button type="button" class="crm2-btn crm2-btn-sm" data-em-scripts-pick title="从话术库快速搜索并插入高频话术">${scriptSvg}<span>话术库</span></button>
+              <span class="crm2-em-tool-sep" aria-hidden="true"></span>
+              ${aiLangSelectHtml}
+              <button type="button" class="crm2-btn crm2-btn-sm crm2-em-ai-btn" data-em-ai="translate" ${state.emailAiBusy ? 'disabled' : ''}>${langSvg}<span>AI 译文</span></button>
+              <button type="button" class="crm2-btn crm2-btn-sm crm2-em-ai-btn is-polish${state.emailAiPanelOpen ? ' active' : ''}" data-em-ai-panel-toggle ${state.emailAiBusy ? 'disabled' : ''}>${sparkSvg}<span>AI 润色</span></button>
+              <button type="button" class="crm2-btn crm2-btn-xs crm2-btn-ghost" data-em-ai-undo hidden>撤销还原</button>
               ${!suppressedInfo && defaultTo && scopeKey !== 'inbox-new' ? `<button type="button" class="crm2-btn crm2-btn-sm crm2-btn-ghost" data-em-suppress="${esc(defaultTo)}">标记退订</button>` : ''}
             </div>
             <button type="submit" class="crm2-btn crm2-btn-primary" ${state.emailSending || suppressedInfo ? 'disabled' : ''}>${state.emailSending ? '发送中…' : (replyThread ? '发送回复' : '发送邮件')}</button>
@@ -5962,34 +6426,303 @@
       });
     });
 
-    form.querySelectorAll('[data-em-ai]').forEach((btn) => {
+    // ---- Scripts Library quick-insert button inside Email Composer ----
+    form.querySelector('[data-em-scripts-pick]')?.addEventListener('click', (ev) => {
+      if (typeof window.WA_SCRIPTS?.openPicker !== 'function') {
+        showMsg('话术库模块暂不可用');
+        return;
+      }
+      const curDetail = state.emailThreadDetail;
+      const curCustName = curDetail?.customerSummary?.displayName || curDetail?.customerSummary?.name || curDetail?.thread?.customerName || state.emailNewTarget?.name || '';
+      const curStoreDom = curDetail?.thread?.storeDomain || storeSel?.selectedOptions?.[0]?.dataset?.domain || '';
+      const repEn = form.querySelector('input[name="agentEnglishName"]')?.value || emailAgentRepNames()[0] || '';
+      window.WA_SCRIPTS.openPicker({
+        mode: 'email',
+        anchorEl: ev.currentTarget,
+        customerName: curCustName,
+        repName: repEn,
+        storeName: curStoreDom,
+        onInsert: (text) => {
+          if (!taBody) return;
+          const cur = taBody.value;
+          taBody.value = cur.trim() ? `${cur.trimEnd()}\n\n${text}` : text;
+          taBody.focus();
+          showMsg('已插入话术至邮件正文');
+        },
+      });
+    });
+
+    // ---- Email-native AI Translate & AI Polish (aligned 100% with WhatsApp AI engine via WA_AI_BRIDGE) ----
+    const aiLangSel = form.querySelector('[data-em-ai-lang]');
+    const aiPanel = form.querySelector('[data-em-ai-panel]');
+    const aiPersonaSel = form.querySelector('[data-em-ai-persona]');
+    const aiInsIn = form.querySelector('[data-em-ai-ins]');
+    const aiRunBtn = form.querySelector('[data-em-ai-run]');
+    const aiResultHost = form.querySelector('[data-em-ai-result-host]');
+    const aiPreviewHost = form.querySelector('[data-em-ai-preview-host]');
+    const aiUndoBtn = form.querySelector('[data-em-ai-undo]');
+    const aiToggleBtn = form.querySelector('[data-em-ai-panel-toggle]');
+
+    const applyAiTextToBody = (newText, toastLabel = '已填入邮件正文，可随时点「撤销还原」') => {
+      if (!taBody || !newText) return;
+      state.emailAiUndoDraft = taBody.value;
+      taBody.value = newText;
+      if (aiUndoBtn) aiUndoBtn.hidden = false;
+      taBody.focus();
+      showMsg(toastLabel);
+    };
+
+    aiUndoBtn?.addEventListener('click', () => {
+      if (!taBody) return;
+      taBody.value = state.emailAiUndoDraft || '';
+      state.emailAiUndoDraft = '';
+      aiUndoBtn.hidden = true;
+      taBody.focus();
+      showMsg('已还原为修改前原稿');
+    });
+
+    aiLangSel?.addEventListener('change', () => {
+      state.emailAiLang = aiLangSel.value || '英语';
+    });
+    aiPersonaSel?.addEventListener('change', () => {
+      state.emailAiPersonaId = aiPersonaSel.value || '';
+    });
+    aiInsIn?.addEventListener('input', () => {
+      state.emailAiInstruction = aiInsIn.value;
+    });
+    aiInsIn?.addEventListener('keydown', (ev) => {
+      if (ev.key === 'Enter' && !ev.isComposing) {
+        ev.preventDefault();
+        aiRunBtn?.click();
+      }
+    });
+
+    const renderEmailAiResult = () => {
+      const res = state.emailAiResult;
+      if (!res) {
+        if (aiResultHost) aiResultHost.innerHTML = '';
+        if (aiPreviewHost) { aiPreviewHost.innerHTML = ''; aiPreviewHost.hidden = true; }
+        return;
+      }
+      if (res.kind === 'translate' && aiPreviewHost) {
+        aiPreviewHost.hidden = false;
+        aiPreviewHost.innerHTML = `
+          <div class="crm2-em-ai-trans-card">
+            <div class="crm2-em-ai-trans-hd">
+              <span>AI 译文预览（目标语：<strong>${esc(res.targetLang)}</strong> · 已结合上下文与团队语气）</span>
+              <div class="crm2-btn-row">
+                <button type="button" class="crm2-btn crm2-btn-xs crm2-btn-primary" data-em-ai-apply-trans>一键替换正文</button>
+                <button type="button" class="crm2-btn crm2-btn-xs" data-em-ai-copy-trans>复制</button>
+                <button type="button" class="crm2-btn crm2-btn-xs crm2-btn-ghost" data-em-ai-dismiss>收起</button>
+              </div>
+            </div>
+            <div class="crm2-em-ai-trans-text">${esc(res.text)}</div>
+          </div>`;
+        aiPreviewHost.querySelector('[data-em-ai-apply-trans]')?.addEventListener('click', () => {
+          applyAiTextToBody(res.text, `已替换为 ${res.targetLang} 译文，核对后发送`);
+          state.emailAiResult = null;
+          renderEmailAiResult();
+        });
+        aiPreviewHost.querySelector('[data-em-ai-copy-trans]')?.addEventListener('click', () => copyText(res.text));
+        aiPreviewHost.querySelector('[data-em-ai-dismiss]')?.addEventListener('click', () => {
+          state.emailAiResult = null;
+          renderEmailAiResult();
+        });
+        return;
+      }
+      if (!aiResultHost) return;
+      if (aiPreviewHost) { aiPreviewHost.innerHTML = ''; aiPreviewHost.hidden = true; }
+      const opts = Array.isArray(res.options) && res.options.length
+        ? res.options
+        : [{ label: '精修方案', text: res.text, preview: res.preview || '' }];
+      const idx = Math.min(Math.max(0, Number(res.activeOpt) || 0), opts.length - 1);
+      const cur = opts[idx];
+      const tabsHtml = opts.length > 1
+        ? `<div class="crm2-em-ai-opt-tabs">${opts.map((o, i) => `<button type="button" class="crm2-em-ai-opt-tab${i === idx ? ' active' : ''}" data-em-ai-opt="${i}">方案 ${i + 1}${o.label ? ` · ${esc(o.label)}` : ''}</button>`).join('')}</div>`
+        : '';
+      aiResultHost.innerHTML = `
+        <div class="crm2-em-ai-out">
+          ${res.analysis ? `<div class="crm2-em-ai-analysis"><strong>局势与写作策略：</strong>${esc(res.analysis)}</div>` : ''}
+          ${tabsHtml}
+          <div class="crm2-em-ai-out-grid">
+            <div class="crm2-em-ai-out-col">
+              <div class="crm2-em-ai-out-lbl">邮件正文（${esc(res.targetLang)}）</div>
+              <div class="crm2-em-ai-out-txt">${esc(cur.text)}</div>
+            </div>
+            ${cur.preview ? `<div class="crm2-em-ai-out-col is-cn">
+              <div class="crm2-em-ai-out-lbl">中文含义核对</div>
+              <div class="crm2-em-ai-out-txt">${esc(cur.preview)}</div>
+            </div>` : ''}
+          </div>
+          <div class="crm2-em-ai-out-acts">
+            <button type="button" class="crm2-btn crm2-btn-sm crm2-btn-primary" data-em-ai-apply-opt>一键填入邮件正文</button>
+            <button type="button" class="crm2-btn crm2-btn-sm" data-em-ai-copy-opt>复制正文</button>
+            <button type="button" class="crm2-btn crm2-btn-sm crm2-btn-ghost" data-em-ai-clear-out>清空结果</button>
+          </div>
+        </div>`;
+      aiResultHost.querySelectorAll('[data-em-ai-opt]').forEach((b) => {
+        b.addEventListener('click', () => {
+          res.activeOpt = Number(b.dataset.emAiOpt) || 0;
+          renderEmailAiResult();
+        });
+      });
+      aiResultHost.querySelector('[data-em-ai-apply-opt]')?.addEventListener('click', () => {
+        applyAiTextToBody(cur.text, '已填入 AI 润色正文，可随时点「撤销还原」');
+      });
+      aiResultHost.querySelector('[data-em-ai-copy-opt]')?.addEventListener('click', () => copyText(cur.text));
+      aiResultHost.querySelector('[data-em-ai-clear-out]')?.addEventListener('click', () => {
+        state.emailAiResult = null;
+        renderEmailAiResult();
+      });
+    };
+
+    aiToggleBtn?.addEventListener('click', () => {
+      state.emailAiPanelOpen = !state.emailAiPanelOpen;
+      if (aiPanel) aiPanel.hidden = !state.emailAiPanelOpen;
+      aiToggleBtn.classList.toggle('active', state.emailAiPanelOpen);
+      if (state.emailAiPanelOpen) {
+        if (!state.emailAiInstruction) {
+          const hasDraft = Boolean(String(taBody?.value || '').trim());
+          state.emailAiInstruction = hasDraft ? EMAIL_AI_CHIPS[0][1] : '结合历史往来邮件与客户档案，写一封自然真诚的跟进回复邮件';
+          if (aiInsIn) aiInsIn.value = state.emailAiInstruction;
+        }
+        aiInsIn?.focus();
+      }
+    });
+    form.querySelector('[data-em-ai-panel-close]')?.addEventListener('click', () => {
+      state.emailAiPanelOpen = false;
+      if (aiPanel) aiPanel.hidden = true;
+      aiToggleBtn?.classList.remove('active');
+    });
+    form.querySelectorAll('[data-em-ai-mode]').forEach((mb) => {
+      mb.addEventListener('click', () => {
+        state.emailAiMode = mb.dataset.emAiMode === 'options' ? 'options' : 'polish';
+        form.querySelectorAll('[data-em-ai-mode]').forEach((x) => x.classList.toggle('active', x === mb));
+      });
+    });
+    form.querySelectorAll('[data-em-ai-chip]').forEach((cb) => {
+      cb.addEventListener('click', () => {
+        state.emailAiInstruction = cb.dataset.emAiChip || '';
+        if (aiInsIn) aiInsIn.value = state.emailAiInstruction;
+        aiRunBtn?.click();
+      });
+    });
+
+    const getEmailAiRuntimeContext = () => {
+      const activeDetail = (form.dataset.emTid && state.emailThreadDetail?.thread?.id === form.dataset.emTid)
+        ? state.emailThreadDetail
+        : null;
+      const summary = activeDetail?.customerSummary || state.detail || null;
+      const thread = activeDetail?.thread || null;
+      const context = emailBuildThreadContext(activeDetail);
+      const notes = emailBuildCustomerNotes(summary, thread);
+      const repName = String(form.querySelector('input[name="agentEnglishName"]')?.value || '').trim()
+        || String(prefixIn?.value || '').trim()
+        || emailAgentRepNames()[0] || '';
+      const customerId = form.dataset.emCid || thread?.customerId || '';
+      return { context, notes, repName, customerId };
+    };
+
+    aiRunBtn?.addEventListener('click', async () => {
+      const rawDraft = String(taBody?.value || '').trim();
+      const ins = String(aiInsIn?.value || '').trim();
+      const count = (!rawDraft || state.emailAiMode === 'options') ? 3 : 1;
+      if (!ins && !rawDraft) { showMsg('请先输入润色要求或点选上方快捷指令'); return; }
+      const targetLang = aiLangSel?.value || state.emailAiLang || '英语';
+      const finalIns = ins || EMAIL_AI_CHIPS[0][1];
+      const { context, notes, repName, customerId } = getEmailAiRuntimeContext();
+      state.emailAiBusy = true;
+      aiRunBtn.disabled = true;
+      aiRunBtn.textContent = count === 3 ? '生成 3 方案中…' : 'AI 润色中…';
+      try {
+        let res = null;
+        if (typeof window.WA_AI_BRIDGE?.runRewrite === 'function') {
+          if (!window.WA_AI_BRIDGE.isConfigured()) throw new Error('AI 服务尚未配置，请联系运维在 /tech/ai 配置');
+          if (!window.WA_AI_BRIDGE.isCapEnabled('reply.rewrite')) throw new Error('「AI 改写/润色」已在运维中心停用');
+          res = await window.WA_AI_BRIDGE.runRewrite({
+            text: rawDraft,
+            to: targetLang,
+            instruction: finalIns,
+            personaId: aiPersonaSel?.value || state.emailAiPersonaId || '',
+            repName,
+            context,
+            notes,
+            count,
+            customerId,
+            channel: 'email',
+          });
+          if (!res?.ok) throw new Error('AI 润色暂未返回有效结果，请重试');
+        } else {
+          res = await api('/api/ai/rewrite', {
+            method: 'POST',
+            body: {
+              text: rawDraft,
+              to: targetLang,
+              instruction: finalIns,
+              previewLanguage: '中文',
+              count,
+              context,
+              notes,
+              channel: 'email',
+            },
+          });
+        }
+        state.emailAiResult = {
+          kind: count === 3 ? 'options' : 'polish',
+          text: String(res.text || '').trim(),
+          preview: String(res.preview || '').trim(),
+          options: Array.isArray(res.options) ? res.options : null,
+          analysis: String(res.analysis || '').trim(),
+          activeOpt: 0,
+          targetLang,
+        };
+        renderEmailAiResult();
+      } catch (err) {
+        showMsg(err?.message || 'AI 润色暂不可用');
+      } finally {
+        state.emailAiBusy = false;
+        aiRunBtn.disabled = false;
+        aiRunBtn.textContent = '开始生成';
+      }
+    });
+
+    form.querySelectorAll('[data-em-ai="translate"]').forEach((btn) => {
       btn.addEventListener('click', async () => {
-        const mode = btn.dataset.emAi;
-        const ta = form.querySelector('textarea[name="text"]');
-        const raw = String(ta?.value || '').trim();
+        const raw = String(taBody?.value || '').trim();
         if (!raw) { showMsg('请先输入邮件正文草稿'); return; }
-        const old = btn.textContent;
+        const targetLang = aiLangSel?.value || state.emailAiLang || '英语';
+        const { context, customerId } = getEmailAiRuntimeContext();
+        const oldHtml = btn.innerHTML;
+        state.emailAiBusy = true;
         btn.disabled = true;
-        btn.textContent = 'AI 处理中…';
+        btn.textContent = '翻译中…';
         try {
-          const endpoint = mode === 'translate' ? '/api/ai/translate' : '/api/ai/rewrite';
-          const payload = mode === 'translate'
-            ? { text: raw, to: 'English' }
-            : { text: raw, to: 'English', persona: 'Write a polite, natural, concise 1-on-1 customer support email body in English. Keep facts unchanged. Output only the email body text.' };
-          const res = await api(endpoint, { method: 'POST', body: payload });
-          const nextTxt = String(res?.text || '').trim();
-          if (nextTxt && ta) {
-            ta.value = nextTxt;
-            showMsg(mode === 'translate' ? '已译为英文，请核对后发送' : '已润色正文，请核对后发送');
+          let nextTxt = '';
+          if (typeof window.WA_AI_BRIDGE?.runReply === 'function') {
+            if (!window.WA_AI_BRIDGE.isConfigured()) throw new Error('AI 服务尚未配置，请联系运维在 /tech/ai 配置');
+            if (!window.WA_AI_BRIDGE.isCapEnabled('translate.outbound')) throw new Error('「发送前翻译」已在运维中心停用');
+            const r = await window.WA_AI_BRIDGE.runReply({ text: raw, to: targetLang, context, customerId, channel: 'email' });
+            if (!r?.ok) throw new Error('未能获取译文，请稍后重试');
+            nextTxt = String(r.text || '').trim();
+          } else {
+            const r = await api('/api/ai/reply', { method: 'POST', body: { text: raw, to: targetLang, context, channel: 'email' } });
+            nextTxt = String(r?.text || '').trim();
+          }
+          if (nextTxt) {
+            state.emailAiResult = { kind: 'translate', text: nextTxt, targetLang };
+            renderEmailAiResult();
           }
         } catch (err) {
-          showMsg(err?.message || 'AI 辅助暂不可用');
+          showMsg(err?.message || 'AI 译文暂不可用');
         } finally {
+          state.emailAiBusy = false;
           btn.disabled = false;
-          btn.textContent = old;
+          btn.innerHTML = oldHtml;
         }
       });
     });
+
+    renderEmailAiResult();
 
     form.addEventListener('submit', async (ev) => {
       ev.preventDefault();
@@ -6121,6 +6854,8 @@
       b.addEventListener('click', () => {
         state.profileEmailThreadId = b.dataset.emPickThread;
         state.emailPendingFiles = [];
+        state.emailAiResult = null;
+        state.emailAiUndoDraft = '';
         renderProfileEmailPanel();
       });
     });
@@ -6195,7 +6930,7 @@
 
     return `<aside class="crm2-em-ctx" data-crm2-em-ctx aria-label="客户上下文">
       <div class="crm2-em-ctx-head">
-        ${defaultAvatarSpanHtml('', false, 'width:40px;height:40px')}
+        ${emailAvatarHtml(name, email, { size: 42 })}
         <div class="crm2-em-ctx-name">
           <div style="display:flex;align-items:center;gap:6px">
             ${rankBadgeHtml(tier, 'xs')}
@@ -6206,19 +6941,19 @@
       </div>
 
       <div class="crm2-em-ctx-kpis">
-        <div class="crm2-em-ctx-kpi">
+        <div class="crm2-em-ctx-kpi is-blue">
           <span>累计成交</span>
           <strong>${Number(summary?.paidCount) || 0} 单</strong>
         </div>
-        <div class="crm2-em-ctx-kpi">
+        <div class="crm2-em-ctx-kpi is-green">
           <span>成交金额</span>
           <strong>$${esc(summary?.totalSpent || '0.00')}</strong>
         </div>
-        <div class="crm2-em-ctx-kpi">
+        <div class="crm2-em-ctx-kpi is-teal">
           <span>在途 / 异常</span>
           <strong>${Number(summary?.inTransitOrExceptionCount) || 0} 件</strong>
         </div>
-        <div class="crm2-em-ctx-kpi">
+        <div class="crm2-em-ctx-kpi is-amber">
           <span>待转化弃单</span>
           <strong>${Number(summary?.activeAbandonedCount) || 0} 笔</strong>
         </div>
@@ -6473,7 +7208,7 @@
         ? threads.map((t) => {
             const dispName = t.customerName || t.customerEmail || '未知发件人';
             return `<div role="button" tabindex="0" class="crm2-em-row${t.id === state.emailSelectedThreadId && !state.emailNewComposerOpen ? ' active' : ''}${t.unreadCount > 0 ? ' is-unread' : ''}" data-em-open-thread="${esc(t.id)}">
-              ${defaultAvatarSpanHtml('', t.unreadCount > 0)}
+              ${emailAvatarHtml(dispName, t.customerEmail, { unreadDot: t.unreadCount > 0, size: 36 })}
               <div class="crm2-em-row-body">
                 <div class="crm2-em-row-top">
                   <span class="crm2-em-row-name">${esc(dispName)}</span>
@@ -6485,7 +7220,7 @@
                 <div class="crm2-em-row-subj">${esc(t.subject || '(无主题)')}</div>
                 <div class="crm2-em-row-snip">${esc(t.lastSnippet || t.customerEmail)}</div>
                 <div class="crm2-em-row-tags">
-                  <span class="crm2-store-tag">${esc(t.storeId)}</span>
+                  ${emailStoreTagHtml(t.storeId)}
                   ${t.awaitingReply ? '<span class="crm2-pill is-email_reply">待回复</span>' : ''}
                   ${t.unreadCount > 0 ? `<span class="crm2-em-unread-pill">${t.unreadCount}</span>` : ''}
                   ${t.suppressed ? '<span class="crm2-pill is-unsubscribed">已退订</span>' : ''}
@@ -6559,7 +7294,7 @@
                   <div class="crm2-em-route-strip">
                     <strong>${esc(curThread.customerName || curThread.customerEmail)}</strong>
                     <code>${esc(curThread.customerEmail)}</code>
-                    <span class="crm2-store-tag">${esc(curThread.storeId)} · ${esc(curThread.storeDomain)}</span>
+                    ${emailStoreTagHtml(curThread.storeId, `${curThread.storeId} · ${curThread.storeDomain}`)}
                     ${curThread.awaitingReply ? '<span class="crm2-pill is-email_reply">待回复</span>' : ''}
                     ${curThread.suppressed ? '<span class="crm2-pill is-unsubscribed">已退订</span>' : ''}
                   </div>
@@ -6637,12 +7372,16 @@
       b.addEventListener('click', () => {
         state.emailNewComposerOpen = true;
         state.emailPendingFiles = [];
+        state.emailAiResult = null;
+        state.emailAiUndoDraft = '';
         renderMainEmailInbox();
       });
     });
     host.querySelector('[data-em-close-new]')?.addEventListener('click', () => {
       state.emailNewComposerOpen = false;
       state.emailPendingFiles = [];
+      state.emailAiResult = null;
+      state.emailAiUndoDraft = '';
       renderMainEmailInbox();
     });
     host.querySelector('[data-em-toggle-ctx]')?.addEventListener('click', () => {

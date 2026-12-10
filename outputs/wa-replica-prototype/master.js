@@ -16,6 +16,11 @@
     headers: binary ? { 'Content-Type': 'application/octet-stream' } : { 'Content-Type': 'application/json' },
     body: binary ? new Blob([JSON.stringify(binary.meta) + '\n', ...(binary.thumb && binary.thumb.size > 0 ? [binary.thumb] : []), binary.file]) : JSON.stringify(json),
   }).then(async response => ({ status: response.status, body: await response.json().catch(() => ({})) }), () => ({ status: 0, body: {} }));
+  const scrWrite = (method, subPath, json) => fetch('/api/site/scripts' + subPath, {
+    method,
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(json),
+  }).then(async response => ({ status: response.status, body: await response.json().catch(() => ({})) }), () => ({ status: 0, body: {} }));
   // The address of a sub-site's own server for read-only GET API calls.
   const at = (site, path) => '/site/' + encodeURIComponent(site) + path;
   const rows = value => (Array.isArray(value) ? value.filter(item => item && typeof item === 'object') : []);
@@ -147,6 +152,7 @@
     shared: { version: 0, priceList: null, quickReplies: [], tagGroups: [], personas: [], defaultPersona: '' },
     waSlots: { loaded: false, provisioned: false, defaultMaxSlots: 2, sites: [], room: null },
     materials: { loaded: false, zones: [], groups: [], items: [], zone: 'public', type: 'all', group: '', query: '' },
+    scripts: { loaded: false, zones: [], groups: [], items: [], zone: 'public', group: '', query: '', onlyPinned: false },
     pendingPrice: null,
     idleExpanded: false,
     provisioned: false,
@@ -252,11 +258,12 @@
       render();
     }
     const tzOff = window.WA_TZ ? window.WA_TZ.offset() : new Date().getTimezoneOffset();
-    const [list, accounts, sharedRes, matRes, waSlotsRes] = await Promise.all([
+    const [list, accounts, sharedRes, matRes, scrRes, waSlotsRes] = await Promise.all([
       get('/api/auth/sites/overview' + '?tzOffset=' + tzOff),
       get('/api/auth/users'),
       get('/api/site/shared'),
       get('/api/site/materials'),
+      get('/api/site/scripts'),
       get('/api/auth/wa-slots'),
     ]);
     if (seq !== state.loadSeq) return;
@@ -288,6 +295,14 @@
         zones: rows(matRes.body.zones),
         groups: rows(matRes.body.groups),
         items: rows(matRes.body.items),
+      });
+    }
+    if (scrRes.status === 200 && scrRes.body && typeof scrRes.body === 'object') {
+      Object.assign(state.scripts, {
+        loaded: true,
+        zones: rows(scrRes.body.zones),
+        groups: rows(scrRes.body.groups),
+        items: rows(scrRes.body.items),
       });
     }
     const baseSites = state.failed ? [] : rows(list.body.sites);
@@ -1554,7 +1569,7 @@
   }
 
   // ---- supervisor materials library tab (public zone + all employee folders) ----
-  const MAT_TYPE_LABELS = { all: '全部', image: '图片', document: '文档/PDF', rich: '图文', video: '视频', audio: '音频', text: '文本' };
+  const MAT_TYPE_LABELS = { all: '全部', image: '图片', document: '文档/PDF', rich: '图文', video: '视频', audio: '音频' };
   const matBytesLabel = n => (!n ? '' : n < 1024 ? `${n} B` : n < 1024 * 1024 ? `${Math.max(1, Math.round(n / 1024))} KB` : `${(n / 1024 / 1024).toFixed(1)} MB`);
   const matUrl = (item, dl = false, thumb = false) => `/api/site/materials/file?id=${encodeURIComponent(item.id)}${item.fileSha ? `&v=${encodeURIComponent(item.fileSha.slice(0, 12))}` : ''}${thumb && !dl ? '&thumb=1' : ''}${dl ? '&download=1' : ''}`;
   async function masterMatBuildThumb(file) {
@@ -1677,14 +1692,14 @@
     const t = item ? item.type : (state.materials.type === 'all' ? 'image' : state.materials.type);
     const zOpts = state.materials.zones.map(x => `<option value="${esc(x.id)}"${x.id === z ? ' selected' : ''}>${esc(x.name)}</option>`).join('');
     const gOpts = '<option value="">未分组</option>' + state.materials.groups.filter(g => g.zone === z).map(g => `<option value="${esc(g.id)}"${g.id === item?.groupId ? ' selected' : ''}>${esc(g.name)}</option>`).join('');
-    const tOpts = [['image', '图片'], ['document', '文档/PDF'], ['rich', '图文'], ['video', '视频'], ['audio', '音频'], ['text', '文本']].map(([k, v]) => `<option value="${k}"${k === t ? ' selected' : ''}>${v}</option>`).join('');
+    const tOpts = [['image', '图片'], ['document', '文档/PDF'], ['rich', '图文'], ['video', '视频'], ['audio', '音频']].map(([k, v]) => `<option value="${k}"${k === t ? ' selected' : ''}>${v}</option>`).join('');
     showDialog(item ? '编辑素材' : '上传 / 新增素材', `<form id="master-mat-item" class="fid-master-form" data-id="${esc(id)}" novalidate>
       <label class="field"><span>存放区域</span><select id="master-mat-zone-sel" name="zone">${zOpts}</select></label>
       <label class="field"><span>所属分组</span><select id="master-mat-group-sel" name="groupId">${gOpts}</select></label>
       <label class="field"><span>素材类型</span><select name="type">${tOpts}</select></label>
       <label class="field"><span>素材名称</span><input name="title" maxlength="80" required value="${esc(item?.title || '')}" placeholder="输入素材名称"></label>
-      <label class="field"><span>上传文件（≤16 MB，文本类型可不选）</span><input type="file" name="file">${item?.hasFile ? `<small class="fid-master-quiet">当前文件：${esc(item.fileName)}（不重选则保留）</small>` : ''}</label>
-      <label class="field"><span>文案 / 文本内容</span><textarea name="body" rows="4" maxlength="4000">${esc(item?.body || '')}</textarea></label>
+      <label class="field"><span>上传文件（≤16 MB，纯文本话术请至「话术库」）</span><input type="file" name="file">${item?.hasFile ? `<small class="fid-master-quiet">当前文件：${esc(item.fileName)}（不重选则保留）</small>` : ''}</label>
+      <label class="field"><span>附带说明</span><textarea name="body" rows="4" maxlength="4000">${esc(item?.body || '')}</textarea></label>
       <p id="master-form-error" class="form-error" role="alert"></p>
     </form>`, '<button type="button" class="fid-btn" data-master="close">取消</button><button type="submit" form="master-mat-item" class="fid-btn blue">保存</button>');
   }
@@ -1700,6 +1715,107 @@
       : '';
     const txt = item.body ? `<pre class="mat-preview-text">${esc(item.body)}</pre>` : '';
     showDialog(item.title, `<div class="mat-preview-body">${media}${txt}</div>`, `${item.hasFile ? `<a class="fid-btn blue" href="${esc(url)}" target="_blank" rel="noopener">新窗口打开</a><a class="fid-btn" href="${esc(matUrl(item, true))}" download>下载</a>` : ''}<button type="button" class="fid-btn" data-master="close">关闭</button>`);
+  }
+
+  // ---- supervisor standalone scripts library tab ----
+  const scrZoneTitle = id => {
+    const z = state.scripts.zones.find(x => x.id === id);
+    return !z ? id : z.kind === 'public' ? '公共区' : z.ownerName;
+  };
+  const scrGrpTitle = gid => (!gid ? '未分组' : state.scripts.groups.find(g => g.id === gid)?.name || '未分组');
+  async function reloadScripts() {
+    const res = await get('/api/site/scripts');
+    if (res.status === 200 && res.body) {
+      Object.assign(state.scripts, { loaded: true, zones: rows(res.body.zones), groups: rows(res.body.groups), items: rows(res.body.items) });
+      render();
+    }
+  }
+  function masterScriptsHTML() {
+    const s = state.scripts;
+    const activeZone = s.zone;
+    const zoneItems = s.items.filter(x => activeZone === 'all' || x.zone === activeZone);
+    const list = zoneItems.filter(x => {
+      if (s.onlyPinned && !x.pinned) return false;
+      if (s.group === '__none' && x.groupId) return false;
+      if (s.group && s.group !== '__none' && x.groupId !== s.group) return false;
+      if (s.query) {
+        const q = s.query.trim().toLowerCase().replace(/^\/+/, '');
+        if (q && ![x.title, x.shortcut, x.cnSummary, x.body, x.createdByName, scrGrpTitle(x.groupId)].join(' ').toLowerCase().includes(q)) return false;
+      }
+      return true;
+    });
+    const zoneTabs = [
+      `<button type="button" class="mat-zone-tab${activeZone === 'all' ? ' active' : ''}" data-master="scrZone" data-id="all">${icon('Layers')}<span>全部区域</span><small>${s.items.length}</small></button>`,
+      ...s.zones.map(z => `<button type="button" class="mat-zone-tab${activeZone === z.id ? ' active' : ''}${z.kind === 'public' ? ' is-public' : ''}" data-master="scrZone" data-id="${esc(z.id)}">${icon(z.kind === 'public' ? 'UsersRound' : 'UserRound')}<span>${esc(z.kind === 'public' ? '公共话术区' : z.ownerName)}</span><small>${z.itemCount}</small></button>`),
+    ].join('');
+    const zGroups = activeZone === 'all' ? [] : s.groups.filter(g => g.zone === activeZone);
+    const groupBar = `<div class="mat-master-groups">
+      <button type="button" class="mat-type-chip${!s.onlyPinned && s.group === '' ? ' active' : ''}" data-master="scrGroup" data-id="">全部话术</button>
+      <button type="button" class="mat-type-chip${s.onlyPinned ? ' active' : ''}" data-master="scrPinned" data-id="1">★ 置顶常用</button>
+      ${activeZone !== 'all' ? `<button type="button" class="mat-type-chip${!s.onlyPinned && s.group === '__none' ? ' active' : ''}" data-master="scrGroup" data-id="__none">未分组</button>` : ''}
+      ${zGroups.map(g => `<span class="mat-master-gchip"><button type="button" class="mat-type-chip${!s.onlyPinned && s.group === g.id ? ' active' : ''}" data-master="scrGroup" data-id="${esc(g.id)}">${esc(g.name)}</button><button type="button" class="mat-master-gx" data-master="scrGroupDel" data-id="${esc(g.id)}" title="删除空分组">×</button></span>`).join('')}
+      ${activeZone !== 'all' ? `<button type="button" class="fid-btn slim" data-master="scrGroupAdd">${icon('Plus')}新建分组</button>` : ''}
+    </div>`;
+    const cards = list.map(item => `
+      <article class="scr-card${item.pinned ? ' is-pinned' : ''}">
+        <div class="scr-card-head">
+          <div class="scr-card-title-row">
+            <button type="button" class="scr-pin-btn${item.pinned ? ' is-pinned' : ''}" data-master="scrPin" data-id="${esc(item.id)}" title="${item.pinned ? '取消置顶' : '置顶'}">${icon(item.pinned ? 'PinOff' : 'Pin')}</button>
+            <strong class="scr-card-title">${esc(item.title)}</strong>
+            ${item.shortcut ? `<code class="scr-shortcut-tag">/${esc(item.shortcut)}</code>` : ''}
+          </div>
+          <div class="scr-card-ops">
+            <button type="button" class="fid-btn slim" data-master="scrEdit" data-id="${esc(item.id)}">编辑</button>
+            <button type="button" class="fid-btn slim fid-danger" data-master="scrDelete" data-id="${esc(item.id)}">删除</button>
+          </div>
+        </div>
+        ${item.cnSummary ? `<div class="scr-card-cn">${esc(item.cnSummary)}</div>` : ''}
+        <div class="scr-card-body">${esc(item.body)}</div>
+        <div class="scr-card-foot">
+          <div class="mat-card-meta">
+            <span class="mat-badge ${item.zone === 'public' ? 'pub' : 'emp'}">${esc(scrZoneTitle(item.zone))}</span>
+            ${item.groupId ? `<span class="mat-badge grp">${esc(scrGrpTitle(item.groupId))}</span>` : ''}
+            ${item.useCount > 0 ? `<span class="scr-use-badge">已用 ${item.useCount} 次</span>` : ''}
+            <span class="mat-meta-quiet">${esc(item.createdByName)}</span>
+          </div>
+        </div>
+      </article>
+    `).join('');
+    return `<section class="fid-master-card mat-master-panel">
+      <div class="mat-zones">${zoneTabs}</div>
+      <div class="mat-toolbar">
+        <input type="search" id="master-scr-search" class="fid-input" style="flex:1;min-width:200px" value="${esc(s.query)}" placeholder="搜索话术标题、/快捷码、中文说明或正文…">
+        <button type="button" class="fid-btn blue" data-master="scrAdd">${icon('Plus')}新建话术</button>
+      </div>
+      ${groupBar}
+      ${cards ? `<div class="scr-grid">${cards}</div>` : '<p class="fid-master-quiet">当前区域暂无话术。</p>'}
+    </section>`;
+  }
+  function masterScrGroupForm() {
+    const z = state.scripts.zone === 'all' ? 'public' : state.scripts.zone;
+    const opts = state.scripts.zones.map(x => `<option value="${esc(x.id)}"${x.id === z ? ' selected' : ''}>${esc(x.name)}</option>`).join('');
+    showDialog('新建话术分组', `<form id="master-scr-group" class="fid-master-form" novalidate>
+      <label class="field"><span>所属区域</span><select name="zone">${opts}</select></label>
+      <label class="field"><span>分组名称</span><input name="name" maxlength="30" required placeholder="例如：破冰开场、弃单挽回、物流安抚"></label>
+      <label class="field"><span>备注</span><input name="note" maxlength="120" placeholder="选填"></label>
+      <p id="master-form-error" class="form-error" role="alert"></p>
+    </form>`, '<button type="button" class="fid-btn" data-master="close">取消</button><button type="submit" form="master-scr-group" class="fid-btn blue">保存</button>');
+  }
+  function masterScrItemForm(id = '') {
+    const item = id ? state.scripts.items.find(x => x.id === id) : null;
+    const z = item ? item.zone : (state.scripts.zone === 'all' ? 'public' : state.scripts.zone);
+    const zOpts = state.scripts.zones.map(x => `<option value="${esc(x.id)}"${x.id === z ? ' selected' : ''}>${esc(x.name)}</option>`).join('');
+    const gOpts = '<option value="">未分组</option>' + state.scripts.groups.filter(g => g.zone === z).map(g => `<option value="${esc(g.id)}"${g.id === item?.groupId ? ' selected' : ''}>${esc(g.name)}</option>`).join('');
+    showDialog(item ? '编辑话术' : '新建话术', `<form id="master-scr-item" class="fid-master-form" data-id="${esc(id)}" novalidate>
+      <label class="field"><span>存放区域</span><select id="master-scr-zone-sel" name="zone">${zOpts}</select></label>
+      <label class="field"><span>所属分组</span><select id="master-scr-group-sel" name="groupId">${gOpts}</select></label>
+      <label class="field"><span>话术标题</span><input name="title" maxlength="80" required value="${esc(item?.title || '')}" placeholder="输入话术标题"></label>
+      <label class="field"><span>快捷码（选填，如 ship / pay）</span><input name="shortcut" maxlength="24" value="${esc(item?.shortcut || '')}" placeholder="在聊天框输入 /快捷码 呼出"></label>
+      <label class="field"><span>中文场景说明（选填）</span><input name="cnSummary" maxlength="300" value="${esc(item?.cnSummary || '')}" placeholder="一句话说明适用时机与中文含义"></label>
+      <label class="field"><span>话术正文（支持 {{客户名}}、{{顾问名}}）</span><textarea name="body" rows="5" maxlength="4000" required>${esc(item?.body || '')}</textarea></label>
+      <label class="field" style="display:flex;align-items:center;gap:6px"><input type="checkbox" name="pinned" value="1"${item?.pinned ? ' checked' : ''} style="width:auto"><span>置顶为常用话术</span></label>
+      <p id="master-form-error" class="form-error" role="alert"></p>
+    </form>`, '<button type="button" class="fid-btn" data-master="close">取消</button><button type="submit" form="master-scr-item" class="fid-btn blue">保存</button>');
   }
 
   // ---- read-only 3-column sub-site inspection (customers, full WhatsApp thread, 360° dossier & starred messages) ----
@@ -2333,6 +2449,7 @@
         ${navBtn('directory', '全团客户与撞单', 'UsersRound', sum.collisions ? `撞单 ${sum.collisions}` : '', 'is-warn')}
         <div class="ms-nav-sec">团队资产</div>
         ${navBtn('shared', '团队公共资产', 'Tags')}
+        ${navBtn('scripts', '话术库', 'MessageSquareText')}
         ${navBtn('materials', '素材管理', 'Images')}
         <div class="ms-nav-sec">组织与系统</div>
         ${navBtn('admin', '账号与权限管理', 'ShieldCheck')}
@@ -2352,7 +2469,8 @@
       inspect: ['子站巡检', '实时汇总全团号码健康度、客户增长、SLA 超时未回、逾期待办与网页发送占比。'],
       directory: ['全团唯一客户与共跟监控', '一客一行全局去重检索客户、手机号、订单号与标签，直观查看多位客服共跟情况并支持只读巡检。'],
       shared: ['团队公共资产', '维护全站通用价格表、AI 人设与统一标准标签组，所有员工子站实时只读同步。'],
-      materials: ['素材管理', '统一管理公共素材区与各员工文件夹；所有成员均可全局查看、预览并在聊天中一键发送。'],
+      scripts: ['话术库', '统一维护全员公共高频话术区与各员工话术文件夹；客服在 WhatsApp 与邮件回复中均可一键调用。'],
+      materials: ['素材管理', '统一管理公共素材区与各员工文件夹（图片、PDF、音视频）；所有成员均可全局查看、预览并在聊天中一键发送。'],
       admin: ['账号与权限管理', '管理员工独立工作区生命周期、主管、运维与管理员账号权限。'],
     };
     const activeTab = state.open ? (state.open.returnTab || 'overview') : state.tab;
@@ -2367,6 +2485,8 @@
       mainBody = `<div class="fid-master-bar"><div><h1>${esc(curTitle)}</h1><p>${esc(curDesc)}</p></div><div class="ms-bar-ops"><button type="button" class="fid-btn" data-master="reload">${icon('RefreshCw')}刷新全团数据</button></div></div>${directoryHTML()}`;
     } else if (state.tab === 'shared') {
       mainBody = `<div class="fid-master-bar"><div><h1>${esc(curTitle)}</h1><p>${esc(curDesc)}</p></div><div class="ms-bar-ops"><button type="button" class="fid-btn" data-master="reload">${icon('RefreshCw')}刷新</button></div></div>${sharedHTML()}`;
+    } else if (state.tab === 'scripts') {
+      mainBody = `<div class="fid-master-bar"><div><h1>${esc(curTitle)}</h1><p>${esc(curDesc)}</p></div><div class="ms-bar-ops"><button type="button" class="fid-btn" data-master="reload">${icon('RefreshCw')}刷新</button></div></div>${masterScriptsHTML()}`;
     } else if (state.tab === 'materials') {
       mainBody = `<div class="fid-master-bar"><div><h1>${esc(curTitle)}</h1><p>${esc(curDesc)}</p></div><div class="ms-bar-ops"><button type="button" class="fid-btn" data-master="reload">${icon('RefreshCw')}刷新</button></div></div>${masterMaterialsHTML()}`;
     } else if (state.tab === 'admin') {
@@ -2474,10 +2594,11 @@
     tab: id => {
       state.open = null;
       state.navMobileOpen = false;
-      state.tab = ['overview', 'inspect', 'directory', 'shared', 'materials', 'admin'].includes(id) ? id : 'overview';
+      state.tab = ['overview', 'inspect', 'directory', 'shared', 'scripts', 'materials', 'admin'].includes(id) ? id : 'overview';
       window.WA_ROUTER?.push(window.WA_ROUTER.build('master.tab', { tab: state.tab }), { silent: true });
       render();
       if (state.tab === 'materials') reloadMaterials();
+      if (state.tab === 'scripts') reloadScripts();
       if (state.tab === 'directory' && !state.directory.loaded) loadDirectory(false);
     },
     toggleNav: () => { state.navCollapsed = !state.navCollapsed; render(); },
@@ -2586,6 +2707,7 @@
       if (state.open) return openSite(state.open.site, state.open.customer, state.open.filter, state.open.returnTab, { fromRoute: true });
       if (state.tab === 'directory') return loadDirectory(false);
       if (state.tab === 'materials') return reloadMaterials();
+      if (state.tab === 'scripts') return reloadScripts();
       if (state.tab === 'overview') window.WA_CRM_V2?.refreshAnalytics?.();
       return load();
     },
@@ -2820,6 +2942,26 @@
       const res = await matWrite('DELETE', '/item', { json: { ids: [id] } });
       if (res.status === 200) await reloadMaterials();
     },
+    scrZone: id => { state.scripts.zone = id; state.scripts.group = ''; state.scripts.onlyPinned = false; render(); },
+    scrGroup: id => { state.scripts.group = id; state.scripts.onlyPinned = false; render(); },
+    scrPinned: () => { state.scripts.onlyPinned = !state.scripts.onlyPinned; state.scripts.group = ''; render(); },
+    scrGroupAdd: () => masterScrGroupForm(),
+    scrGroupDel: async id => {
+      const res = await scrWrite('DELETE', '/groups', { id });
+      if (res.status === 200) { if (state.scripts.group === id) state.scripts.group = ''; await reloadScripts(); }
+      else say('请先移动或删除该分组内的话术。');
+    },
+    scrAdd: () => masterScrItemForm(''),
+    scrEdit: id => masterScrItemForm(id),
+    scrPin: async id => {
+      const res = await scrWrite('POST', '/pin', { id });
+      if (res.status === 200) await reloadScripts();
+    },
+    scrDelete: async id => {
+      if (!confirm('确定删除这条话术？删除后无法恢复。')) return;
+      const res = await scrWrite('DELETE', '/item', { ids: [id] });
+      if (res.status === 200) await reloadScripts();
+    },
   };
 
   let masterWired = false;
@@ -2863,9 +3005,10 @@
     }
     state.open = null;
     state.navMobileOpen = false;
-    state.tab = ['overview', 'inspect', 'directory', 'shared', 'materials', 'admin'].includes(route.params.tab) ? route.params.tab : 'overview';
+    state.tab = ['overview', 'inspect', 'directory', 'shared', 'scripts', 'materials', 'admin'].includes(route.params.tab) ? route.params.tab : 'overview';
     render();
     if (state.tab === 'materials') reloadMaterials();
+    if (state.tab === 'scripts') reloadScripts();
     if (state.tab === 'directory' && !state.directory.loaded) loadDirectory(false);
   }
 
@@ -2879,7 +3022,7 @@
     if (initRoute?.scope === 'master') {
       if (initRoute.name === 'master.tab') {
         state.open = null;
-        state.tab = ['overview', 'inspect', 'directory', 'shared', 'materials', 'admin'].includes(initRoute.params.tab) ? initRoute.params.tab : 'overview';
+        state.tab = ['overview', 'inspect', 'directory', 'shared', 'scripts', 'materials', 'admin'].includes(initRoute.params.tab) ? initRoute.params.tab : 'overview';
       }
       if (initRoute.canonical) window.WA_ROUTER?.replace(initRoute.canonical, { silent: true });
     } else {
@@ -3013,8 +3156,7 @@
         const title = form.elements.title.value.trim(), body = form.elements.body.value.trim();
         const file = form.elements.file?.files?.[0] || null;
         if (!title) return setDialogProblem('请填写素材名称。');
-        if (type === 'text' && !body) return setDialogProblem('请填写文本内容。');
-        if (type !== 'text' && !file && !id) return setDialogProblem('请选择要上传的文件。');
+        if (!file && !id) return setDialogProblem('请选择要上传的文件。');
         const thumb = file && (type === 'image' || type === 'rich') ? await masterMatBuildThumb(file) : null;
         const meta = {
           ...(id ? { id } : {}),
@@ -3022,12 +3164,31 @@
           ...(file ? { fileName: file.name, fileType: file.type } : {}),
           ...(thumb ? { thumbBytes: thumb.size, thumbType: thumb.type } : {}),
         };
-        const res = file && type !== 'text'
+        const res = file
           ? await matWrite('POST', '/item', { binary: { meta, file, thumb } })
           : await matWrite('POST', '/item', { json: meta });
         if (res.status !== 200) return setDialogProblem('上传或保存失败，请检查文件格式与大小（≤16 MB）。');
         closeDialog();
         return reloadMaterials();
+      }
+      if (form.id === 'master-scr-group') {
+        const zone = form.elements.zone.value, name = form.elements.name.value.trim(), note = form.elements.note.value.trim();
+        if (!name) return setDialogProblem('请填写分组名称。');
+        const res = await scrWrite('POST', '/groups', { zone, name, note });
+        if (res.status !== 200) return setDialogProblem('保存失败（可能已有同名分组）。');
+        closeDialog();
+        return reloadScripts();
+      }
+      if (form.id === 'master-scr-item') {
+        const id = form.dataset.id, zone = form.elements.zone.value, groupId = form.elements.groupId.value;
+        const title = form.elements.title.value.trim(), body = form.elements.body.value.trim();
+        const shortcut = form.elements.shortcut.value.trim(), cnSummary = form.elements.cnSummary.value.trim();
+        const pinned = Boolean(form.elements.pinned?.checked);
+        if (!title || !body) return setDialogProblem('请填写话术标题和正文。');
+        const res = await scrWrite('POST', '/item', { ...(id ? { id } : {}), zone, groupId, title, body, shortcut, cnSummary, pinned });
+        if (res.status !== 200) return setDialogProblem(res.body?.error === 'invalid-shortcut' ? '快捷码仅支持英文字母、数字、横线或下划线。' : '保存失败。');
+        closeDialog();
+        return reloadScripts();
       }
     });
     $('#dialog').addEventListener('change', event => {
@@ -3035,6 +3196,10 @@
       if (event.target.id === 'master-mat-zone-sel') {
         const gSel = $('#master-mat-group-sel');
         if (gSel) gSel.innerHTML = '<option value="">未分组</option>' + state.materials.groups.filter(g => g.zone === event.target.value).map(g => `<option value="${esc(g.id)}">${esc(g.name)}</option>`).join('');
+      }
+      if (event.target.id === 'master-scr-zone-sel') {
+        const gSel = $('#master-scr-group-sel');
+        if (gSel) gSel.innerHTML = '<option value="">未分组</option>' + state.scripts.groups.filter(g => g.zone === event.target.value).map(g => `<option value="${esc(g.id)}">${esc(g.name)}</option>`).join('');
       }
     });
     $('#dialog').addEventListener('close', () => { if (state.active) closeDialog(); });
@@ -3064,6 +3229,13 @@
         state.materials.query = event.target.value;
         render();
         const inp = $('#master-mat-search');
+        if (inp) { inp.focus(); inp.setSelectionRange(inp.value.length, inp.value.length); }
+        return;
+      }
+      if (event.target.id === 'master-scr-search') {
+        state.scripts.query = event.target.value;
+        render();
+        const inp = $('#master-scr-search');
         if (inp) { inp.focus(); inp.setSelectionRange(inp.value.length, inp.value.length); }
         return;
       }

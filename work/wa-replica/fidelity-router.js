@@ -8,11 +8,11 @@
   const REDIRECT_KEY = 'wa_router_redirect_v1';
   const AGENT_VIEWS = new Set([
     'dashboard', 'inbox', 'emails', 'numbers', 'customers', 'followups',
-    'chat-records', 'tags', 'tag-stats', 'materials', 'prices',
+    'chat-records', 'tags', 'tag-stats', 'materials', 'scripts', 'prices',
     'ai', 'team', 'members',
   ]);
   const FOLLOWUP_TABS = new Set(['todo', 'closed', 'history']);
-  const MASTER_TABS = new Set(['overview', 'inspect', 'directory', 'shared', 'materials', 'admin']);
+  const MASTER_TABS = new Set(['overview', 'inspect', 'directory', 'shared', 'materials', 'scripts', 'admin']);
   const TECH_TABS = new Set(['ai', 'usage', 'ops', 'proxies', 'email', 'jumps', 'sso', 'system']);
 
   let navSeq = 0;

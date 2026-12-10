@@ -19,7 +19,7 @@ const MAX_GROUP_NOTE = 120;
 const ZONE_ID = /^(public|[a-z0-9][a-z0-9_-]{0,39})$/;
 const GROUP_ID = /^mg_[a-z0-9]{6,32}$/;
 const ITEM_ID = /^mat_[a-z0-9]{6,32}$/;
-const VALID_TYPES = new Set(['image', 'document', 'video', 'audio', 'rich', 'text']);
+const VALID_TYPES = new Set(['image', 'document', 'video', 'audio', 'rich']);
 const INLINE_MIMES = new Set([
   'image/jpeg', 'image/png', 'image/gif', 'image/webp',
   'video/mp4', 'video/webm',
@@ -212,7 +212,7 @@ function openMaterials({ dir, now = () => Date.now() }) {
   function list(user, users = []) {
     const version = getVersion();
     const groups = db.prepare('SELECT * FROM material_groups ORDER BY zone ASC, created_at ASC').all().map(rowToGroup);
-    const items = db.prepare('SELECT * FROM materials ORDER BY updated_at DESC, id DESC').all().map(rowToItem);
+    const items = db.prepare("SELECT * FROM materials WHERE type != 'text' ORDER BY updated_at DESC, id DESC").all().map(rowToItem);
     const myZone = userZone(user);
     const counts = new Map();
     for (const item of items) counts.set(item.zone, (counts.get(item.zone) || 0) + 1);

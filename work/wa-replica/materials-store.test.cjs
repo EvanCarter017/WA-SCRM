@@ -134,6 +134,13 @@ test('materials: global reachability, public zone writable by all, employee fold
     const badDel = await srv.req(cLijun, 'DELETE', '/api/site/materials/item', { json: { ids: [yangPdf.json.item.id] } });
     assert.equal(badDel.status, 403);
 
+    // 5b. Text type is stripped out of Materials Library (moved to standalone Scripts Library)
+    const rejectText = await srv.req(cYang, 'POST', '/api/site/materials/item', {
+      json: { zone: 'public', type: 'text', title: '纯文本话术', body: 'Hello from old materials' },
+    });
+    assert.equal(rejectText.status, 400);
+    assert.equal(rejectText.json.error, 'invalid-request');
+
     // 6. Supervisor CAN move Yang's PDF to public and delete empty group
     const moveRes = await srv.req(cAdmin, 'POST', '/api/site/materials/move', { json: { ids: [yangPdf.json.item.id], zone: 'public', groupId: '' } });
     assert.equal(moveRes.status, 200);
