@@ -6357,6 +6357,59 @@ dialog.crm2-picker-dialog::backdrop { background:rgba(15,23,42,.46); backdrop-fi
   line-height: 1.65;
   color: #0f172a;
 }
+.crm2-em-quote-fold {
+  margin-top: var(--fid-px-8);
+  border-top: var(--fid-px-1) dashed #e2e8f0;
+  padding-top: var(--fid-px-6);
+}
+.crm2-em-quote-fold > summary {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--fid-px-5);
+  cursor: pointer;
+  list-style: none;
+  font-size: var(--fid-px-11p5);
+  font-weight: 600;
+  color: #64748b;
+  background: #f1f5f9;
+  border: var(--fid-px-1) solid #e2e8f0;
+  border-radius: var(--fid-px-999);
+  padding: var(--fid-px-2) var(--fid-px-10);
+  user-select: none;
+  transition: background .15s ease, color .15s ease, border-color .15s ease;
+}
+.crm2-em-quote-fold > summary::-webkit-details-marker { display: none; }
+.crm2-em-quote-fold > summary:hover {
+  background: #e2e8f0;
+  color: #334155;
+}
+.crm2-em-quote-fold[open] > summary {
+  background: #eff6ff;
+  border-color: #bfdbfe;
+  color: #1d4ed8;
+}
+.crm2-em-quote-body {
+  margin-top: var(--fid-px-8);
+  padding: var(--fid-px-8) var(--fid-px-12);
+  border-left: var(--fid-px-3) solid #cbd5e1;
+  background: #f8fafc;
+  border-radius: 0 var(--fid-px-6) var(--fid-px-6) 0;
+  white-space: pre-wrap;
+  word-break: break-word;
+  font-size: var(--fid-px-12p5);
+  line-height: 1.55;
+  color: #64748b;
+}
+.crm2-btn-await-clear {
+  background: #ecfdf5 !important;
+  border-color: #a7f3d0 !important;
+  color: #047857 !important;
+  font-weight: 600;
+}
+.crm2-btn-await-clear:hover {
+  background: #d1fae5 !important;
+  border-color: #6ee7b7 !important;
+}
 .crm2-em-html-frame {
   width: 100%;
   min-height: var(--fid-px-260);

@@ -748,3 +748,128 @@ test('DELETE /api/crm/emails/threads/:id enforces RBAC, removes thread/messages/
     cleanupDir(dir);
   }
 });
+
+test('RFC 5322 mixed-case Message-ID preservation, >20-msg latest In-Reply-To, and awaiting_reply <-> email_reply todo sync', async () => {
+  // 1. Mixed-case Message-ID local-part preserved while domain lowercased
+  assert.equal(
+    crmEmail.normalizeMessageId('<CAGcykAYbJqV6t2MTrq3bBnfs@MAIL.GMAIL.COM>'),
+    '<CAGcykAYbJqV6t2MTrq3bBnfs@mail.gmail.com>'
+  );
+  assert.deepEqual(
+    crmEmail.extractMessageIds('<AbC123@Example.COM> <abc123@example.com> <XyZ987@Mail.Gmail.Com>'),
+    ['<AbC123@example.com>', '<XyZ987@mail.gmail.com>']
+  );
+
+  const dir = makeTempDir();
+  let srv;
+  try {
+    srv = await startTestServer(dir);
+    await srv.site.auth.createUser({ username: 'tech', password: 'TechPass123!', name: '运维', role: 'tech', mustChange: false });
+    await srv.site.auth.createUser({ username: 'mango', password: 'MangoPass123!', name: '芒果', role: 'agent', site: 'mango', mustChange: false });
+    await srv.site.auth.createUser({ username: 'sup', password: 'SupPass123!', name: '主管', role: 'supervisor', mustChange: false });
+    srv.hub.service.setUserBoundStoreIds('mango', ['s0010']);
+
+    const techCookie = await loginCookie(srv.base, 'tech', 'TechPass123!', '/tech');
+    const mangoCookie = await loginCookie(srv.base, 'mango', 'MangoPass123!');
+    const supCookie = await loginCookie(srv.base, 'sup', 'SupPass123!');
+
+    await fetch(`${srv.base}/tech/api/site/tech/email`, {
+      method: 'PUT',
+      headers: { Cookie: techCookie, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        storeId: 's0010',
+        enabled: true,
+        emailDomain: 'dalhoben.com',
+        accountId: 'abcdef0123456789abcdef0123118c08',
+        apiToken: 'cf_test_token_awaiting_000011112222',
+      }),
+    });
+
+    // 2. Ingest 23 inbound emails with mixed-case Message-IDs into same thread -> reply must link to #23 (NOT #20!)
+    let tid = '';
+    let cid = '';
+    const baseMs = Date.parse('2026-12-10T10:00:00.000Z');
+    for (let i = 1; i <= 23; i += 1) {
+      const msgId = `<MixedCaseMsg_${String(i).padStart(2, '0')}@MAIL.GMAIL.COM>`;
+      const prevId = i > 1 ? `<mixedcasemsg_${String(i - 1).padStart(2, '0')}@mail.gmail.com>` : '';
+      const r = srv.hub.service.ingestInboundEmail({
+        fromEmail: 'longthread.buyer@gmail.com',
+        fromName: 'Long Thread Buyer',
+        toEmail: 'jessica@dalhoben.com',
+        subject: i === 1 ? 'Long Thread Check' : 'Re: Long Thread Check',
+        messageId: msgId,
+        inReplyTo: prevId,
+        text: `Inbound message #${i}`,
+        occurredAt: new Date(baseMs + i * 60000).toISOString(),
+      }, { eventId: `evt_long_${i}` });
+      assert.equal(r.ok, true);
+      if (i === 1) {
+        tid = r.threadId;
+        cid = r.customerId;
+      } else {
+        assert.equal(r.threadId, tid, 'case-insensitive In-Reply-To must stay in the same thread');
+      }
+    }
+
+    // 3. Toggle awaiting=false via POST /api/crm/emails/threads/:id/awaiting -> clears awaitingReply + resolves email_reply todo
+    const supDenied = await fetch(`${srv.base}/api/crm/emails/threads/${encodeURIComponent(tid)}/awaiting`, {
+      method: 'POST',
+      headers: { Cookie: supCookie, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ awaiting: false }),
+    });
+    assert.equal(supDenied.status, 403);
+
+    const clearRes = await fetch(`${srv.base}/api/crm/emails/threads/${encodeURIComponent(tid)}/awaiting`, {
+      method: 'POST',
+      headers: { Cookie: mangoCookie, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ awaiting: false }),
+    });
+    assert.equal(clearRes.status, 200);
+    assert.equal((await clearRes.json()).awaitingReply, false);
+
+    const detailAfterClear = await (await fetch(`${srv.base}/api/crm/emails/threads/${encodeURIComponent(tid)}?markRead=0`, { headers: { Cookie: mangoCookie } })).json();
+    assert.equal(detailAfterClear.thread.awaitingReply, false);
+    const todosAfterClear = await (await fetch(`${srv.base}/api/crm/todos?status=active`, { headers: { Cookie: mangoCookie } })).json();
+    assert.equal(todosAfterClear.items.filter((t) => t.kind === 'email_reply').length, 0);
+
+    // 4. Toggle awaiting=true restores awaitingReply + active email_reply todo, and resolving the todo clears awaitingReply again
+    const restoreRes = await fetch(`${srv.base}/api/crm/emails/threads/${encodeURIComponent(tid)}/awaiting`, {
+      method: 'POST',
+      headers: { Cookie: mangoCookie, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ awaiting: true }),
+    });
+    assert.equal(restoreRes.status, 200);
+    assert.equal((await restoreRes.json()).awaitingReply, true);
+    const todosRestored = await (await fetch(`${srv.base}/api/crm/todos?status=active`, { headers: { Cookie: mangoCookie } })).json();
+    const emTodo = todosRestored.items.find((t) => t.kind === 'email_reply');
+    assert.ok(emTodo, 'restoring awaiting must recreate active email_reply todo');
+
+    const resolveRes = await fetch(`${srv.base}/api/crm/todos/${encodeURIComponent(emTodo.id)}/resolve`, {
+      method: 'POST',
+      headers: { Cookie: mangoCookie, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ status: 'resolved', reason: 'done from followups' }),
+    });
+    assert.equal(resolveRes.status, 200);
+    const detailAfterTodoResolve = await (await fetch(`${srv.base}/api/crm/emails/threads/${encodeURIComponent(tid)}?markRead=0`, { headers: { Cookie: mangoCookie } })).json();
+    assert.equal(detailAfterTodoResolve.thread.awaitingReply, false);
+
+    // 5. Sending reply on >20-message thread sets In-Reply-To to message #23 with exact mixed-case preserved
+    const sendRes = await fetch(`${srv.base}/api/crm/customers/${encodeURIComponent(cid)}/emails/send`, {
+      method: 'POST',
+      headers: { Cookie: mangoCookie, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        threadId: tid,
+        storeId: 's0010',
+        subject: 'Re: Long Thread Check',
+        text: 'Replying to #23!',
+      }),
+    });
+    assert.equal(sendRes.status, 200);
+    const cfSent = srv.cfRequests.at(-1);
+    assert.equal(cfSent.body.headers['In-Reply-To'], '<MixedCaseMsg_23@mail.gmail.com>');
+    assert.ok(cfSent.body.headers.References.endsWith('<MixedCaseMsg_23@mail.gmail.com>'));
+  } finally {
+    await srv?.close();
+    cleanupDir(dir);
+  }
+});

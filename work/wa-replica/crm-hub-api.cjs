@@ -527,6 +527,13 @@ function createCrmHubApi({ dir, site, options = {} }) {
         return sendJson(res, 200, service.markEmailThreadRead(user, tid, { unread: Boolean(body?.unread) }));
       }
 
+      const emailThreadAwaitingMatch = pathname.match(/^\/api\/crm\/emails\/threads\/([^/]+)\/awaiting$/);
+      if (method === 'POST' && emailThreadAwaitingMatch) {
+        const tid = decodeURIComponent(emailThreadAwaitingMatch[1]);
+        const body = JSON.parse((await readRawBody(req)) || '{}');
+        return sendJson(res, 200, service.markEmailThreadAwaiting(user, tid, { awaiting: Boolean(body?.awaiting) }));
+      }
+
       const emailThreadMatch = pathname.match(/^\/api\/crm\/emails\/threads\/([^/]+)$/);
       if (method === 'GET' && emailThreadMatch) {
         const tid = decodeURIComponent(emailThreadMatch[1]);

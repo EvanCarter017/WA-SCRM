@@ -577,12 +577,23 @@ function generateMessageId(domain) {
   return `<scrm.${Date.now().toString(36)}.${crypto.randomBytes(8).toString('hex')}@${cleanDom}>`;
 }
 
+function canonicalizeMessageIdInner(rawInner) {
+  const s = String(rawInner || '').trim();
+  if (!s) return '';
+  const at = s.lastIndexOf('@');
+  if (at > 0 && at < s.length - 1) {
+    // RFC 5322 Sec 3.6.4: id-left is case-sensitive (Gmail/Cloudflare use mixed-case IDs); domain is case-insensitive
+    return `${s.slice(0, at)}@${s.slice(at + 1).toLowerCase()}`;
+  }
+  return s;
+}
+
 function normalizeMessageId(raw) {
   const s = stripHeaderCtl(raw, 256);
   if (!s) return '';
   const m = s.match(/<([^>\s]{3,240})>/);
-  if (m) return `<${m[1].toLowerCase()}>`;
-  if (s.includes('@') && !/\s/.test(s)) return `<${s.toLowerCase()}>`;
+  if (m) return `<${canonicalizeMessageIdInner(m[1])}>`;
+  if (s.includes('@') && !/\s/.test(s)) return `<${canonicalizeMessageIdInner(s)}>`;
   return '';
 }
 
@@ -593,9 +604,10 @@ function extractMessageIds(raw) {
   const re = /<([^>\s]{3,240})>/g;
   let m;
   while ((m = re.exec(s)) !== null) {
-    const id = `<${m[1].toLowerCase()}>`;
-    if (!seen.has(id)) {
-      seen.add(id);
+    const id = `<${canonicalizeMessageIdInner(m[1])}>`;
+    const key = id.toLowerCase();
+    if (!seen.has(key)) {
+      seen.add(key);
       out.push(id);
     }
     if (out.length >= 25) break;

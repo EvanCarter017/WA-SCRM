@@ -4911,6 +4911,12 @@ function createCrmHubService(db, opts = {}) {
       UPDATE crm_todos SET status = ?, resolved_at = ?, resolved_reason = ?, updated_at = ?
       WHERE id = ?
     `).run(nextStatus, nowIso, reason || `Marked by ${user.username}`, nowIso, todoId);
+    if (row.kind === 'email_reply' && row.ref_checkout_id) {
+      const changed = db.prepare(`UPDATE crm_email_threads SET awaiting_reply = 0, updated_at = ? WHERE id = ? AND awaiting_reply <> 0`).run(nowIso, row.ref_checkout_id).changes;
+      if (changed > 0) {
+        onBroadcast(row.customer_id, { type: 'email:awaiting', customerId: row.customer_id, threadId: row.ref_checkout_id, awaitingReply: false });
+      }
+    }
     onBroadcast(row.customer_id, { type: 'todo:changed', customerId: row.customer_id, todoId, action: nextStatus });
     return { ok: true, id: todoId, status: nextStatus };
   }
@@ -5688,6 +5694,7 @@ function createCrmHubService(db, opts = {}) {
     listCustomerEmails: emailService.listCustomerEmails,
     getEmailThread: emailService.getEmailThread,
     markEmailThreadRead: emailService.markEmailThreadRead,
+    markEmailThreadAwaiting: emailService.markEmailThreadAwaiting,
     deleteEmailThread: emailService.deleteEmailThread,
     sendCustomerEmail: emailService.sendCustomerEmail,
     translateEmailMessage: emailService.translateEmailMessage,

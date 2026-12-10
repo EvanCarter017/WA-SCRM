@@ -431,7 +431,7 @@ function createCrmEmailService({ db, dataDir = '', helpers = {}, defaultFetchImp
         const dupEvt = db.prepare(`SELECT event_id FROM crm_processed_events WHERE event_id = ?`).get(eventId);
         if (dupEvt) return { ok: true, duplicate: true, eventId };
         if (rfcMessageId) {
-          const dupMsg = db.prepare(`SELECT id, thread_id, customer_id FROM crm_email_messages WHERE rfc_message_id = ? LIMIT 1`).get(rfcMessageId);
+          const dupMsg = db.prepare(`SELECT id, thread_id, customer_id FROM crm_email_messages WHERE LOWER(rfc_message_id) = LOWER(?) LIMIT 1`).get(rfcMessageId);
           if (dupMsg) {
             db.prepare(`INSERT OR IGNORE INTO crm_processed_events(event_id, source, event_type, received_at) VALUES (?, 'email_worker', 'email.inbound', ?)`).run(eventId, nowIso);
             return { ok: true, duplicate: true, eventId, messageId: dupMsg.id, threadId: dupMsg.thread_id, customerId: dupMsg.customer_id };
@@ -439,15 +439,16 @@ function createCrmEmailService({ db, dataDir = '', helpers = {}, defaultFetchImp
         }
         db.prepare(`INSERT INTO crm_processed_events(event_id, source, event_type, received_at) VALUES (?, 'email_worker', 'email.inbound', ?)`).run(eventId, nowIso);
 
-        // 2. Match existing thread by In-Reply-To / References
+        // 2. Match existing thread by In-Reply-To / References (case-insensitive to stay compatible with legacy rows)
         let existingThread = null;
         if (refIds.length) {
-          const rph = refIds.map(() => '?').join(', ');
+          const refLow = refIds.map((x) => x.toLowerCase());
+          const rph = refLow.map(() => '?').join(', ');
           const hitMsg = db.prepare(`
             SELECT thread_id FROM crm_email_messages
-            WHERE rfc_message_id IN (${rph})
+            WHERE LOWER(rfc_message_id) IN (${rph})
             ORDER BY occurred_at DESC LIMIT 1
-          `).get(...refIds);
+          `).get(...refLow);
           if (hitMsg?.thread_id) {
             existingThread = db.prepare(`SELECT * FROM crm_email_threads WHERE id = ?`).get(hitMsg.thread_id) || null;
           }
@@ -911,6 +912,62 @@ function createCrmEmailService({ db, dataDir = '', helpers = {}, defaultFetchImp
     return { ok: true, threadId: row.id, unreadCount: nextUnread };
   }
 
+  function markEmailThreadAwaiting(user, threadId, { awaiting = false } = {}) {
+    if (!user || user.role === 'tech' || user.role === 'supervisor') {
+      throw Object.assign(new Error('当前角色无权修改待回复状态'), { status: 403, code: 'FORBIDDEN' });
+    }
+    const row = db.prepare(`SELECT * FROM crm_email_threads WHERE id = ?`).get(String(threadId || ''));
+    if (!row) throw Object.assign(new Error('邮件会话不存在'), { status: 404, code: 'NOT_FOUND' });
+    if (!canUserAccessCustomer(user, row.customer_id)) throw Object.assign(new Error('Forbidden'), { status: 403 });
+    const vm = getViewerMode(user);
+    const boundStores = getUserBoundStoreIds(user);
+    if (vm.isCrossIsolated && Array.isArray(boundStores) && !boundStores.includes(row.store_id)) {
+      throw Object.assign(new Error('Forbidden'), { status: 403 });
+    }
+    const nextAwaiting = awaiting ? 1 : 0;
+    const nowIso = new Date().toISOString();
+    const rootId = resolveCluster(row.customer_id).rootId;
+
+    withTransaction(db, () => {
+      db.prepare(`UPDATE crm_email_threads SET awaiting_reply = ?, updated_at = ? WHERE id = ?`).run(nextAwaiting, nowIso, row.id);
+      if (nextAwaiting === 0) {
+        db.prepare(`
+          UPDATE crm_todos
+          SET status = 'resolved', resolved_at = ?, resolved_reason = ?, updated_at = ?
+          WHERE kind = 'email_reply' AND status = 'active' AND ref_checkout_id = ?
+        `).run(nowIso, `Marked no reply needed by ${user.username || 'agent'}`, nowIso, row.id);
+      } else {
+        const activeTodo = db.prepare(`
+          SELECT id FROM crm_todos
+          WHERE kind = 'email_reply' AND status = 'active' AND ref_checkout_id = ?
+          LIMIT 1
+        `).get(row.id);
+        if (!activeTodo) {
+          const stMeta = fetchStoresMeta().find((s) => (s.storeId || s.store_id) === row.store_id);
+          const assignedSite = stMeta?.assignedSite || stMeta?.assigned_site || '';
+          const todoId = `todo_em_${crypto.randomBytes(10).toString('hex')}`;
+          const todoTitle = `回复客户邮件：${String(row.subject || '(无主题)').slice(0, 80)}`;
+          const todoDetail = JSON.stringify({
+            threadId: row.id,
+            fromEmail: row.customer_email || '',
+            subject: row.subject || '',
+            snippet: String(row.last_snippet || '').slice(0, 140),
+            storeDomain: row.store_domain || '',
+          });
+          db.prepare(`
+            INSERT INTO crm_todos(
+              id, customer_id, store_id, assigned_site, kind, status, priority, badge,
+              ref_checkout_id, activated_at, title, detail_json, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, 'email_reply', 'active', 'high', '邮件待回', ?, ?, ?, ?, ?, ?)
+          `).run(todoId, rootId, row.store_id || '', assignedSite, row.id, nowIso, todoTitle, todoDetail, nowIso, nowIso);
+        }
+      }
+    });
+
+    onBroadcast(rootId, { type: 'email:awaiting', customerId: rootId, threadId: row.id, awaitingReply: Boolean(nextAwaiting) });
+    return { ok: true, threadId: row.id, awaitingReply: Boolean(nextAwaiting) };
+  }
+
   function deleteEmailThread(user, threadId) {
     if (!user || user.role === 'tech' || user.role === 'supervisor') {
       throw Object.assign(new Error('当前角色无权删除邮件会话'), { status: 403, code: 'FORBIDDEN' });
@@ -1141,24 +1198,31 @@ function createCrmEmailService({ db, dataDir = '', helpers = {}, defaultFetchImp
       throw Object.assign(err, { status: 400 });
     }
 
-    // Build RFC 5322 threading headers (Cloudflare generates Message-ID natively; passing it triggers 10202)
+    // Build RFC 5322 threading headers from the latest 20 messages (DESC LIMIT 20 reversed so >20-msg threads stay linked to the newest email)
     let inReplyTo = '';
     const refsList = [];
+    const refsSeen = new Set();
+    const pushRef = (rawId) => {
+      const id = crmEmail.normalizeMessageId(rawId);
+      if (!id) return;
+      const key = id.toLowerCase();
+      if (refsSeen.has(key)) return;
+      refsSeen.add(key);
+      refsList.push(id);
+    };
     if (thread) {
       const prevMsgs = db.prepare(`
         SELECT rfc_message_id, references_json FROM crm_email_messages
         WHERE thread_id = ? AND rfc_message_id <> ''
-        ORDER BY occurred_at ASC LIMIT 20
-      `).all(thread.id);
+        ORDER BY occurred_at DESC, id DESC LIMIT 20
+      `).all(thread.id).reverse();
       for (const pm of prevMsgs) {
-        for (const r of safeJsonParse(pm.references_json, [])) {
-          if (r && !refsList.includes(r)) refsList.push(r);
-        }
-        if (pm.rfc_message_id && !refsList.includes(pm.rfc_message_id)) {
-          refsList.push(pm.rfc_message_id);
-        }
+        for (const r of safeJsonParse(pm.references_json, [])) pushRef(r);
+        pushRef(pm.rfc_message_id);
       }
-      if (refsList.length) inReplyTo = refsList[refsList.length - 1];
+      const newestMsgId = prevMsgs.length ? crmEmail.normalizeMessageId(prevMsgs[prevMsgs.length - 1].rfc_message_id) : '';
+      if (newestMsgId) inReplyTo = newestMsgId;
+      else if (refsList.length) inReplyTo = refsList[refsList.length - 1];
     }
 
     // Optional RFC 8058 unsubscribe headers + footer (off by default for 1-on-1 personal follow-up so Gmail routes to Primary, not Promotions)
@@ -1528,6 +1592,7 @@ function createCrmEmailService({ db, dataDir = '', helpers = {}, defaultFetchImp
     listCustomerEmails,
     getEmailThread,
     markEmailThreadRead,
+    markEmailThreadAwaiting,
     deleteEmailThread,
     sendCustomerEmail,
     translateEmailMessage,

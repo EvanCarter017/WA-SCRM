@@ -166,6 +166,7 @@
     emailNewTarget: null,
     emailCtxOpen: true,
     emailIdentityOpen: false,
+    emailScrollPendingBottom: false,
     // Follow-up merged queue
     todos: [],
     followupSource: 'all', // 'all' | 'system' | 'manual'
@@ -5391,6 +5392,58 @@
     setTimeout(() => searchIn?.focus(), 20);
   }
 
+  function splitEmailQuotedBody(rawText) {
+    const raw = String(rawText || '').replace(/\r\n/g, '\n');
+    if (!raw.trim()) return { main: '', quoted: '', quoteLines: 0 };
+    const lines = raw.split('\n');
+    const isAttrHeader = (idx) => {
+      const cur = lines[idx].trim();
+      const next = (lines[idx + 1] || '').trim();
+      const pair = `${cur} ${next}`.trim();
+      if (/^-{3,}\s*(?:original message|forwarded message|原始邮件|转发的邮件)\s*-{3,}$/i.test(cur)) return true;
+      if (/^_{10,}$/.test(cur) && idx + 1 < lines.length && /^(?:from|发件人)\s*[:：]/i.test(next)) return true;
+      if (/^on\s+.{4,180}\s+wrote:\s*$/i.test(cur)) return true;
+      if (/^on\s+.{4,180}$/i.test(cur) && /^.*wrote:\s*$/i.test(next)) return true;
+      if (/^在\s*.{4,120}\s*写道[:：]\s*$/.test(cur)) return true;
+      if (/^on\s+.{4,220}\s+wrote:\s*$/i.test(pair) && idx + 2 < lines.length && (lines[idx + 2].trim() === '' || lines[idx + 2].trim().startsWith('>'))) return true;
+      return false;
+    };
+    const hasQuotedTail = (startIdx) => {
+      let qCount = 0;
+      for (let j = startIdx; j < lines.length; j += 1) {
+        if (lines[j].trim().startsWith('>')) qCount += 1;
+      }
+      return qCount >= 1;
+    };
+    let splitAt = -1;
+    for (let i = 1; i < lines.length; i += 1) {
+      if (isAttrHeader(i) && (hasQuotedTail(i + 1) || /^-{3,}|^_{10,}/.test(lines[i].trim()))) {
+        splitAt = i;
+        break;
+      }
+    }
+    if (splitAt < 0) {
+      let firstQuote = -1;
+      let qLines = 0;
+      for (let i = lines.length - 1; i >= 0; i -= 1) {
+        const tr = lines[i].trim();
+        if (!tr) continue;
+        if (tr.startsWith('>')) {
+          firstQuote = i;
+          qLines += 1;
+        } else {
+          break;
+        }
+      }
+      if (firstQuote > 0 && qLines >= 2) splitAt = firstQuote;
+    }
+    if (splitAt <= 0) return { main: raw.trimEnd(), quoted: '', quoteLines: 0 };
+    const main = lines.slice(0, splitAt).join('\n').trimEnd();
+    const quoted = lines.slice(splitAt).join('\n').trim();
+    if (!main.trim() || !quoted) return { main: raw.trimEnd(), quoted: '', quoteLines: 0 };
+    return { main, quoted, quoteLines: quoted.split('\n').length };
+  }
+
   function emailMessageCardHTML(m) {
     const isOut = m.direction === 'outbound';
     const htmlOpen = state.emailHtmlOpenIds.has(m.id);
@@ -5429,9 +5482,17 @@
           <div class="crm2-em-trans-body">${esc(m.translatedText)}</div>
         </div>`
       : '';
+    const splitBody = splitEmailQuotedBody(m.textBody || '');
+    const plainBodyHtml = splitBody.quoted
+      ? `<div class="crm2-em-text">${esc(splitBody.main)}</div>
+         <details class="crm2-em-quote-fold">
+           <summary>展开历史引用原文（${splitBody.quoteLines} 行）</summary>
+           <div class="crm2-em-quote-body">${esc(splitBody.quoted)}</div>
+         </details>`
+      : `<div class="crm2-em-text">${esc(m.textBody || '(无正文)')}</div>`;
     const bodyHtml = (htmlOpen && m.htmlBody)
       ? `<iframe class="crm2-em-html-frame" sandbox="" referrerpolicy="no-referrer" title="邮件 HTML 原文" srcdoc="${esc(m.htmlBody)}"></iframe>`
-      : `<div class="crm2-em-text">${esc(m.textBody || '(无正文)')}</div>`;
+      : plainBodyHtml;
     return `<article class="crm2-em-msg ${isOut ? 'is-out' : 'is-in'}${m.status === 'failed' || m.status === 'bounced' ? ' is-err' : ''}" data-em-msg-id="${esc(m.id)}">
       <div class="crm2-em-msg-hd">
         <div class="crm2-em-msg-who">
@@ -5947,6 +6008,7 @@
             </div>
           </div>
           <div class="crm2-btn-row">
+            ${!(isSupervisorOrAdmin() && state.user?.role === 'supervisor') ? `<button type="button" class="crm2-btn crm2-btn-xs${activeThread.awaitingReply ? ' crm2-btn-await-clear' : ''}" data-em-toggle-awaiting="${esc(activeThread.id)}" data-em-awaiting="${activeThread.awaitingReply ? '0' : '1'}">${activeThread.awaitingReply ? '取消待回复' : '标为待回复'}</button>` : ''}
             <button type="button" class="crm2-btn crm2-btn-xs" data-em-toggle-read="${esc(activeThread.id)}" data-em-unread="${activeThread.unreadCount > 0 ? '0' : '1'}">${activeThread.unreadCount > 0 ? '标为已读' : '标为未读'}</button>
           </div>
         </div>
@@ -5978,6 +6040,23 @@
         renderProfileEmailPanel();
       });
     });
+    host.querySelector('[data-em-toggle-awaiting]')?.addEventListener('click', async (ev) => {
+      const btn = ev.currentTarget;
+      const nextAwaiting = btn.dataset.emAwaiting === '1';
+      try {
+        await api(`/api/crm/emails/threads/${encodeURIComponent(btn.dataset.emToggleAwaiting)}/awaiting`, {
+          method: 'POST',
+          body: { awaiting: nextAwaiting },
+        });
+        showMsg(nextAwaiting ? '已标记为待回复' : '已取消待回复，关联邮件待办已清除');
+        await Promise.all([
+          ensureProfileEmailLoaded(cid, { force: true }),
+          loadEmailThreads({ silent: true }),
+          loadTodos(),
+          loadCustomers(false),
+        ]);
+      } catch (err) { showMsg(err?.message || '更新待回复状态失败'); }
+    });
     host.querySelector('[data-em-toggle-read]')?.addEventListener('click', async (ev) => {
       const btn = ev.currentTarget;
       try {
@@ -6004,6 +6083,10 @@
           loadTodos(),
           loadCustomers(false),
         ]);
+        requestAnimationFrame(() => {
+          const lastMsg = document.querySelector('#crm2-profile-email-host .crm2-em-msg:last-child');
+          if (lastMsg) lastMsg.scrollIntoView({ block: 'nearest' });
+        });
       },
     });
   }
@@ -6121,6 +6204,7 @@
     closeEmailThreadContextMenu();
     const readOnlySup = isSupervisorOrAdmin() && state.user?.role === 'supervisor';
     const hasUnread = Number(thread.unreadCount || 0) > 0;
+    const isAwaiting = Boolean(thread.awaitingReply);
     const isSupp = Boolean(thread.suppressed);
     const ico = (d) => `<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${d}</svg>`;
     const menu = document.createElement('div');
@@ -6145,6 +6229,10 @@
         ${ico(hasUnread ? '<path d="M22 13V6a2 2 0 0 0-2-2H4a2 2 0 0 0-2 2v12c0 1.1.9 2 2 2h8"/><path d="m22 7-8.97 5.7a1.94 1.94 0 0 1-2.06 0L2 7"/><path d="m16 19 2 2 4-4"/>' : '<rect width="20" height="16" x="2" y="4" rx="2"/><path d="m22 7-8.97 5.7a1.94 1.94 0 0 1-2.06 0L2 7"/>')}
         <span>${hasUnread ? '标记为已读' : '标记为未读'}</span>
       </button>
+      ${readOnlySup ? '' : `<button type="button" class="crm2-em-ctx-item" role="menuitem" data-em-ctx-act="toggle-awaiting">
+        ${ico(isAwaiting ? '<path d="M20 6 9 17l-5-5"/>' : '<circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/>')}
+        <span>${isAwaiting ? '取消待回复（无需回复）' : '标记为待回复'}</span>
+      </button>`}
       <button type="button" class="crm2-em-ctx-item" role="menuitem" data-em-ctx-act="reply">
         ${ico('<polyline points="9 17 4 12 9 7"/><path d="M20 18v-2a4 4 0 0 0-4-4H4"/>')}
         <span>回复此邮件</span>
@@ -6194,9 +6282,22 @@
             loadEmailThreads({ silent: true }),
             state.emailSelectedThreadId === thread.id ? loadEmailThreadDetail(thread.id, { markRead: false, silent: true }) : Promise.resolve(),
           ]);
+        } else if (act === 'toggle-awaiting') {
+          await api(`/api/crm/emails/threads/${encodeURIComponent(thread.id)}/awaiting`, {
+            method: 'POST',
+            body: { awaiting: !isAwaiting },
+          });
+          showMsg(isAwaiting ? '已取消待回复，关联邮件待办已清除' : '已标记为待回复');
+          await Promise.all([
+            loadEmailThreads({ silent: true }),
+            state.emailSelectedThreadId === thread.id ? loadEmailThreadDetail(thread.id, { markRead: false, silent: true }) : Promise.resolve(),
+            loadTodos(),
+            loadCustomers(false),
+          ]);
         } else if (act === 'reply') {
           state.emailNewComposerOpen = false;
           state.emailPendingFiles = [];
+          state.emailScrollPendingBottom = true;
           window.WA_ROUTER?.push(window.WA_ROUTER.build('agent.email', { threadId: thread.id }), { silent: true });
           await loadEmailThreadDetail(thread.id, { markRead: true });
           setTimeout(() => {
@@ -6258,6 +6359,15 @@
       host.innerHTML = '<div class="crm2-em-loading">正在连接客户中心…</div>';
       return;
     }
+    const prevListEl = host.querySelector('.crm2-em-list');
+    const prevListScroll = prevListEl ? prevListEl.scrollTop : null;
+    const prevMsgEl = host.querySelector('.crm2-em-scroll');
+    const prevMsgTid = prevMsgEl?.dataset?.emScrollTid || '';
+    const prevMsgScroll = prevMsgEl ? prevMsgEl.scrollTop : null;
+    const wasNearBottom = prevMsgEl
+      ? (prevMsgEl.scrollHeight - prevMsgEl.clientHeight - prevMsgEl.scrollTop <= 80)
+      : true;
+    const readOnlySup = isSupervisorOrAdmin() && state.user?.role === 'supervisor';
     const counts = state.emailCounts || { all: 0, awaiting: 0, unread: 0, sent: 0, suppressed: 0 };
     const filters = [
       ['all', '全部', counts.all],
@@ -6371,12 +6481,13 @@
                   </div>
                 </div>
                 <div class="crm2-btn-row">
+                  ${readOnlySup ? '' : `<button type="button" class="crm2-btn crm2-btn-sm${curThread.awaitingReply ? ' crm2-btn-await-clear' : ''}" data-em-inbox-awaiting="${esc(curThread.id)}" data-em-awaiting="${curThread.awaitingReply ? '0' : '1'}" title="${curThread.awaitingReply ? '标记为无需回复，清除待回复状态与邮件待办' : '重新标记为待回复'}">${curThread.awaitingReply ? '取消待回复' : '标为待回复'}</button>`}
                   <button type="button" class="crm2-btn crm2-btn-sm" data-em-inbox-read="${esc(curThread.id)}" data-em-unread="${curThread.unreadCount > 0 ? '0' : '1'}">${curThread.unreadCount > 0 ? '标为已读' : '标为未读'}</button>
                   <button type="button" class="crm2-btn crm2-btn-sm" data-em-toggle-ctx>${state.emailCtxOpen ? '隐藏客户侧栏' : '客户侧栏'}</button>
                   <button type="button" class="crm2-btn crm2-btn-sm crm2-btn-primary" data-em-open-profile="${esc(curThread.customerId)}">客户档案</button>
                 </div>
               </div>
-              <div class="crm2-em-scroll">
+              <div class="crm2-em-scroll" data-em-scroll-tid="${esc(curThread.id)}">
                 <div class="crm2-em-msgs">${(detail.messages || []).map(emailMessageCardHTML).join('')}</div>
               </div>
               <div class="crm2-em-reply-dock">
@@ -6495,6 +6606,7 @@
         closeEmailThreadContextMenu();
         state.emailNewComposerOpen = false;
         state.emailPendingFiles = [];
+        state.emailScrollPendingBottom = true;
         window.WA_ROUTER?.push(window.WA_ROUTER.build('agent.email', { threadId: tid }), { silent: true });
         loadEmailThreadDetail(tid, { markRead: true });
       };
@@ -6541,6 +6653,23 @@
     host.querySelectorAll('[data-crm2-em-ctx] [data-crm2-copy]').forEach((b) => {
       b.addEventListener('click', () => copyText(b.dataset.crm2Copy));
     });
+    host.querySelector('[data-em-inbox-awaiting]')?.addEventListener('click', async (e) => {
+      const btn = e.currentTarget;
+      const nextAwaiting = btn.dataset.emAwaiting === '1';
+      try {
+        await api(`/api/crm/emails/threads/${encodeURIComponent(btn.dataset.emInboxAwaiting)}/awaiting`, {
+          method: 'POST',
+          body: { awaiting: nextAwaiting },
+        });
+        showMsg(nextAwaiting ? '已标记为待回复' : '已取消待回复，关联邮件待办已清除');
+        await Promise.all([
+          loadEmailThreads({ silent: true }),
+          loadEmailThreadDetail(btn.dataset.emInboxAwaiting, { markRead: false, silent: true }),
+          loadTodos(),
+          loadCustomers(false),
+        ]);
+      } catch (err) { showMsg(err?.message || '更新待回复状态失败'); }
+    });
     host.querySelector('[data-em-inbox-read]')?.addEventListener('click', async (e) => {
       const btn = e.currentTarget;
       try {
@@ -6567,6 +6696,7 @@
       onSent: async (res) => {
         state.emailNewComposerOpen = false;
         state.emailNewTarget = null;
+        state.emailScrollPendingBottom = true;
         const nextTid = res?.thread?.id || state.emailSelectedThreadId;
         await Promise.all([
           loadEmailThreads({ silent: true }),
@@ -6576,6 +6706,31 @@
         ]);
       },
     });
+
+    const nextListEl = host.querySelector('.crm2-em-list');
+    if (nextListEl && prevListScroll !== null) nextListEl.scrollTop = prevListScroll;
+    const nextMsgEl = host.querySelector('.crm2-em-scroll');
+    if (nextMsgEl && curThread) {
+      const pinBottom = Boolean(state.emailScrollPendingBottom || prevMsgTid !== curThread.id || wasNearBottom);
+      if (pinBottom) {
+        nextMsgEl.scrollTop = nextMsgEl.scrollHeight;
+        state.emailScrollPendingBottom = false;
+        requestAnimationFrame(() => {
+          const curEl = document.querySelector('[data-crm2-main-emails] .crm2-em-scroll');
+          if (curEl && curEl.dataset.emScrollTid === curThread.id) {
+            curEl.scrollTop = curEl.scrollHeight;
+          }
+        });
+        nextMsgEl.querySelectorAll('img.crm2-em-att-thumb').forEach((img) => {
+          img.addEventListener('load', () => {
+            const curEl = document.querySelector('[data-crm2-main-emails] .crm2-em-scroll');
+            if (curEl && curEl.dataset.emScrollTid === curThread.id) curEl.scrollTop = curEl.scrollHeight;
+          }, { once: true });
+        });
+      } else if (prevMsgScroll !== null) {
+        nextMsgEl.scrollTop = prevMsgScroll;
+      }
+    }
   }
 
   function mountMainEmails() {
@@ -6633,19 +6788,22 @@
         }
         return;
       }
-      if (msg.type === 'email:inbound' || msg.type === 'email:outbound' || msg.type === 'email:read' || msg.type === 'email:suppression' || msg.type === 'email:deleted') {
+      if (msg.type === 'email:inbound' || msg.type === 'email:outbound' || msg.type === 'email:read' || msg.type === 'email:awaiting' || msg.type === 'email:suppression' || msg.type === 'email:deleted') {
         if (msg.type === 'email:deleted' && msg.threadId && state.emailSelectedThreadId === msg.threadId) {
           state.emailSelectedThreadId = '';
           state.emailThreadDetail = null;
         }
         loadEmailThreads({ silent: true });
+        if (msg.type === 'email:outbound' && msg.threadId && state.emailSelectedThreadId === msg.threadId) {
+          state.emailScrollPendingBottom = true;
+        }
         if (msg.type !== 'email:deleted' && msg.threadId && state.emailSelectedThreadId === msg.threadId && document.querySelector('[data-crm2-main-emails]')) {
           loadEmailThreadDetail(msg.threadId, { markRead: false, silent: true });
         }
         if (state.drawerOpen && state.selectedId && msg.customerId === state.selectedId && (state.profileTab === 'email' || state.profileTab === 'all')) {
           ensureProfileEmailLoaded(state.selectedId, { force: true });
         }
-        if (msg.type === 'email:inbound' || msg.type === 'email:outbound' || msg.type === 'email:deleted') {
+        if (msg.type === 'email:inbound' || msg.type === 'email:outbound' || msg.type === 'email:awaiting' || msg.type === 'email:deleted') {
           loadTodos();
           loadNotifications('pending');
           loadCustomers(state.drawerOpen);
