@@ -168,6 +168,8 @@ const gateway = http.createServer((req, res) => {
       if (gw.sendMode === 'unknown') return answer(409, { message: 'outcome unknown', error: 'Conflict', statusCode: 409, code: 'IDEMPOTENCY_OUTCOME_UNKNOWN' });
       if (gw.sendMode === 'reused') return answer(422, { message: 'key reused', error: 'Unprocessable Entity', statusCode: 422, code: 'IDEMPOTENCY_KEY_REUSED' });
       if (gw.sendMode === 'quote-missing') return fail(404, 'Not Found', 'Quoted message not found');
+      if (gw.sendMode === 'msg-missing') return fail(404, 'Not Found', `Message ${body.quotedMessageId} not found in chat ${body.chatId}`);
+      if (gw.sendMode === 'session-missing') return fail(404, 'Not Found', `Session '${sessionId}' not found`);
       if (!gw.replies.has(key)) gw.replies.set(key, { messageId: `true_${body.chatId}_3EB0${gw.replies.size}`, timestamp: Math.floor(clock / 1000) });
       return answer(201, gw.replies.get(key));
     }
@@ -1404,6 +1406,18 @@ test('WhatsApp message actions (reply, forward, pin/unpin, star, edit, delete), 
   assert.deepEqual(gw.sends.at(-1).body, { chatId: chat1, quotedMessageId: msgId, text: 'Got it!' });
   assert.equal((await post('/api/wa/send', { account: 'a1', to: chat1, text: 'Got it!', requestId: 'req-reply-0001', quotedMessageId: 'false_other_999' })).status, 409);
   assert.equal((await post('/api/wa/send', { account: 'a1', to: chat1, text: 'Bad', requestId: 'req-reply-0002', quotedMessageId: 'x' })).status, 400);
+  // Out-of-window quoted message 404 maps to 404 quoted-message-unavailable (never 409 not-connected);
+  // session-missing 404 or non-quoted 404 still maps to 409 not-connected.
+  gw.sendMode = 'msg-missing';
+  const repMiss = await post('/api/wa/send', { account: 'a1', to: chat1, text: 'Old quote', requestId: 'req-reply-0003', quotedMessageId: msgId });
+  assert.deepEqual([repMiss.status, repMiss.json], [404, { error: 'quoted-message-unavailable' }]);
+  gw.sendMode = 'session-missing';
+  const repSessMiss = await post('/api/wa/send', { account: 'a1', to: chat1, text: 'Sess miss', requestId: 'req-reply-0004', quotedMessageId: msgId });
+  assert.deepEqual([repSessMiss.status, repSessMiss.json], [409, { error: 'not-connected' }]);
+  gw.sendMode = 'msg-missing';
+  const plainMiss = await post('/api/wa/send', { account: 'a1', to: chat1, text: 'No quote 404', requestId: 'req-reply-0005' });
+  assert.deepEqual([plainMiss.status, plainMiss.json], [409, { error: 'not-connected' }]);
+  gw.sendMode = 'ok';
 
   // 2. Forward single id or multi-message ids to 1..5 targets (rejects >5 chats, >30 msgs, or duplicates)
   const fwd = await post('/api/wa/forward', { account: 'a1', fromChat: chat1, toChats: [chat1, chat2], id: msgId });
@@ -1991,10 +2005,10 @@ test('private sub-site sticker favorites: server-direct favorite, image-only upl
   const listAfter = (await call('/api/wa/stickers', { cookie: lin })).json.stickers.map(s => s.id);
   assert.deepEqual(listAfter, [stkId, up1.json.sticker.id]);
 
-  // Missing quoted message 404 maps to 400 send-refused (not 409 not-connected)
+  // Missing quoted message 404 maps to 404 quoted-message-unavailable (not 409 not-connected)
   gw.sendMode = 'quote-missing';
   const qMiss = await post('/api/wa/send-sticker', { account: 'a1', to: chat, requestId: 'stk-req-0002', stickerId: stkId, quotedMessageId: quoteId });
-  assert.deepEqual([qMiss.status, qMiss.json], [400, { error: 'send-refused' }]);
+  assert.deepEqual([qMiss.status, qMiss.json], [404, { error: 'quoted-message-unavailable' }]);
   gw.sendMode = 'ok';
 
   // 5. Delete (idempotent) + cleanup of .bin file + 404 thereafter

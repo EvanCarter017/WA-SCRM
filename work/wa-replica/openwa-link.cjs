@@ -150,7 +150,7 @@ const RECEIPTS = ['sent', 'delivered', 'read', 'played', 'failed'];
 const RECEIPTS_BEFORE = ['delivered', 'read', 'played'];
 const STATUS = {
   'invalid-request': 400, 'send-refused': 400, 'not-signed-in': 401, 'bad-signature': 401, 'password-change-required': 403, 'forbidden': 403,
-  'read-only': 403, 'unknown-account': 404, 'media-unavailable': 404, 'material-not-found': 404, 'sticker-not-found': 404, 'not-connected': 409, 'sticker-limit': 409, 'slot-occupied': 409, 'slot-required': 409, 'not-audio': 415, 'not-image': 415, 'no-speech': 422, 'rate-limited': 429, 'transcription-failed': 502, 'request-conflict': 409, 'outcome-unknown': 409, 'taken-over': 409,
+  'read-only': 403, 'unknown-account': 404, 'media-unavailable': 404, 'quoted-message-unavailable': 404, 'material-not-found': 404, 'sticker-not-found': 404, 'not-connected': 409, 'sticker-limit': 409, 'slot-occupied': 409, 'slot-required': 409, 'not-audio': 415, 'not-image': 415, 'no-speech': 422, 'rate-limited': 429, 'transcription-failed': 502, 'request-conflict': 409, 'outcome-unknown': 409, 'taken-over': 409,
   'too-long': 413, 'not-supported': 501, 'gateway-refused': 502, 'gateway-unreachable': 502, 'gateway-failed': 502, 'not-configured': 503, 'slot-not-ready': 503,
 };
 const problem = (code, extra = {}) => Object.assign(new Error(code), { code, ...extra });
@@ -1419,8 +1419,12 @@ function create({ dir, siteId, site, now = () => Date.now(), sync = { every: SYN
         console.log(`wa send ok account=${row.id} chars=${text.length}${quoteId ? ' reply=1' : ''}`);
         return maskOutcomeForViewer(outcome, actor);
       }
-      const code = answer.status === 422 ? 'request-conflict' : answer.status === 400 ? 'send-refused' : answer.status === 404 ? 'not-connected'
-        : answer.status === 409 && !String(answer.body?.code || '').startsWith('IDEMPOTENCY_') ? 'not-connected' : 'outcome-unknown';
+      const upstreamMsg = String(answer.body?.message || '');
+      const code = answer.status === 422 ? 'request-conflict'
+        : answer.status === 400 ? 'send-refused'
+        : answer.status === 404 ? (quoteId && !/\bsession\b/i.test(upstreamMsg) ? 'quoted-message-unavailable' : 'not-connected')
+        : answer.status === 409 && !String(answer.body?.code || '').startsWith('IDEMPOTENCY_') ? 'not-connected'
+        : 'outcome-unknown';
       console.error(`wa send failed account=${row.id} error=${code} upstream=${answer.status}`);
       throw problem(code);
     },
@@ -1667,7 +1671,7 @@ function create({ dir, siteId, site, now = () => Date.now(), sync = { every: SYN
       const upstreamMsg = String(answer.body?.message || '');
       const code = answer.status === 422 ? 'request-conflict'
         : answer.status === 400 || answer.status === 413 ? 'send-refused'
-        : answer.status === 404 ? (quoteId && /quot/i.test(upstreamMsg) ? 'send-refused' : 'not-connected')
+        : answer.status === 404 ? (quoteId && !/\bsession\b/i.test(upstreamMsg) ? 'quoted-message-unavailable' : 'not-connected')
         : answer.status === 409 && !String(answer.body?.code || '').startsWith('IDEMPOTENCY_') ? 'not-connected'
         : 'outcome-unknown';
       console.error(`wa send failed account=${row.id} file=sticker error=${code} upstream=${answer.status}`);

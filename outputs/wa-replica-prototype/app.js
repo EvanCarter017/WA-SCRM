@@ -3413,12 +3413,13 @@ function lcParseDeepLinkPhone(rawPhone, { countryHint = '', hadRawPlus = false }
   function openwaMessageMark(m) {
     if (typeof openwaCleanMode === 'function' && openwaCleanMode()) {
       if (m.status === 'sending') return icon('Clock3');
-      if (m.status === 'failed') return `<span class="openwa-mark warn">${icon('TriangleAlert')}Not sent</span>`;
+      if (m.status === 'failed') return `<span class="openwa-mark warn">${icon('TriangleAlert')}${m.error === 'quoted-message-unavailable' ? 'Quote too old' : 'Not sent'}</span>`;
       if (m.status === 'unknown') return `<span class="openwa-mark warn">${icon('ClockAlert')}Pending</span>`;
       if (m.status === 'read' || m.status === 'played') return `<span class="openwa-mark read">${icon('CheckCheck')}</span>`;
       return icon(m.status === 'delivered' ? 'CheckCheck' : 'Check');
     }
     if (m.status === 'sending') return icon('Clock3') + '<span>发送中</span>';
+    if (m.status === 'failed' && m.error === 'quoted-message-unavailable') return `<span class="openwa-mark warn" title="被引用的早期消息已超出 WhatsApp 缓存窗口（约最近 100 条），无法带引用发出">${icon('TriangleAlert')}引用已过窗</span>` + (openwaCanResend(m) ? `<button type="button" class="link" data-action="openwaResendNoQuote" ${fidActionID(m.id)}>取消引用重发</button>` : '');
     if (m.status === 'failed') return `<span class="openwa-mark warn">${icon('TriangleAlert')}未发送</span>` + (openwaCanResend(m) ? `<button type="button" class="link" data-action="openwaResend" ${fidActionID(m.id)}>重试</button>` : '');
     if (m.status === 'unknown') return `<span class="openwa-mark warn">${icon('ClockAlert')}结果待确认</span>` + (openwaCanResend(m) ? `<button type="button" class="link" data-action="openwaResend" ${fidActionID(m.id)}>重试</button>` : '');
     if (m.status === 'read' || m.status === 'played') return `<span class="openwa-mark read">${icon('CheckCheck')}已读</span>`;
@@ -4813,7 +4814,11 @@ function lcParseDeepLinkPhone(rawPhone, { countryHint = '', hadRawPlus = false }
       const open = answer.status === 0 || answer.status === 502 || errCode === 'outcome-unknown';
       Object.assign(message, { status: open ? 'unknown' : 'failed', error: errCode });
       if (!open) delete message.to;
-      toast(open ? '发送结果待确认，可稍后在消息旁重试。' : errCode === 'not-connected' ? '号码未连接，消息没有发出。' : errCode === 'no-number' ? '这位客户没有可用的 WhatsApp 号码。' : '消息没有发出，可在消息旁重试。');
+      toast(open ? '发送结果待确认，可稍后在消息旁重试。'
+        : errCode === 'quoted-message-unavailable' ? '被引用的早期消息已超出 WhatsApp 缓存窗口，请取消引用后发送。'
+        : errCode === 'not-connected' ? '号码未连接，消息没有发出。'
+        : errCode === 'no-number' ? '这位客户没有可用的 WhatsApp 号码。'
+        : '消息没有发出，可在消息旁重试。');
     }
     persist();
     openwaRefresh();
@@ -4849,6 +4854,7 @@ function lcParseDeepLinkPhone(rawPhone, { countryHint = '', hadRawPlus = false }
         return { ok: true, message: already, reconciled: true };
       }
       const message = open ? '发送结果待确认。可再点「发送」沿用同一幂等单号重试，不会重复发出。'
+        : errCode === 'quoted-message-unavailable' ? '被引用的早期消息已超出 WhatsApp 缓存窗口，请取消引用后发送。'
         : errCode === 'not-connected' ? '号码未连接，消息没有发出。'
         : errCode === 'request-conflict' ? '内容已变更，请重新点击「发送」。'
         : '消息没有发出，可稍后再点「发送」重试。';
@@ -6388,6 +6394,7 @@ function lcParseDeepLinkPhone(rawPhone, { countryHint = '', hadRawPlus = false }
     if (err === 'not-image' || answer?.status === 415) return '仅支持 WebP（含动态）、PNG、JPG、GIF 图片。';
     if (err === 'media-unavailable') return '贴图原文件暂时无法读取，请稍后重试。';
     if (err === 'sticker-not-found') return '该贴图已从收藏夹移除。';
+    if (err === 'quoted-message-unavailable') return '被引用的早期消息已超出 WhatsApp 缓存窗口，请取消引用后发送贴图。';
     if (err === 'not-connected') return '号码未连接，贴图没有发出。';
     if (err === 'send-refused') return 'WhatsApp 拒绝发送该贴图，请检查图片格式或引用消息。';
     if (err === 'outcome-unknown' || answer?.status === 0 || answer?.status === 502) return '发送结果待确认，可再点一次该贴图沿用同一单号重试，不会重复发出。';
@@ -9319,6 +9326,16 @@ function lcParseDeepLinkPhone(rawPhone, { countryHint = '', hadRawPlus = false }
       const c = selectedCustomer(), m = c && (data.messages[c.id] || []).find(m => m.id === id);
       if (!openwaCanResend(m)) return;
       if (account(c.account)?.state !== 'online') return toast('号码尚未连接，暂时不能重试。');
+      openwaPrepareResend(m);
+      persist();
+      openwaRefresh();
+      openwaDeliver(c, m);
+    },
+    openwaResendNoQuote:id=>{
+      const c = selectedCustomer(), m = c && (data.messages[c.id] || []).find(m => m.id === id);
+      if (!openwaCanResend(m)) return;
+      if (account(c.account)?.state !== 'online') return toast('号码尚未连接，暂时不能重试。');
+      delete m.quoted;
       openwaPrepareResend(m);
       persist();
       openwaRefresh();
