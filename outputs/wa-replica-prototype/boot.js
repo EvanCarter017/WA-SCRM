@@ -747,6 +747,33 @@
       return { applied, changedKeys, removedKeys };
     }
 
+    async function reloadFullData() {
+      if (stopped) return { ok: false, applied: false };
+      await flushNow().catch(() => {});
+      if (stopped) return { ok: false, applied: false };
+      if (pulling) {
+        try { await pulling; } catch {}
+      }
+      pulling = (async () => {
+        try {
+          const answer = await request('/api/data', { timeout: SAVE_TIMEOUT });
+          if (stopped) return { ok: false, applied: false };
+          if (answer.status === 401) {
+            stop('登录已失效', '请刷新页面后重新登录；本页最近一次修改没有保存。');
+            return { ok: false, applied: false };
+          }
+          if (answer.status !== 200 || typeof answer.body?.version !== 'number') return { ok: false, applied: false };
+          const result = applyRemoteSync(answer.body);
+          return { ok: true, ...result };
+        } catch {
+          return { ok: false, applied: false };
+        } finally {
+          pulling = null;
+        }
+      })();
+      return pulling;
+    }
+
     async function pullRemoteChanges({ fromConflict = false } = {}) {
       if (stopped) return { ok: false, applied: false };
       if (pulling) return pulling;
@@ -1034,6 +1061,7 @@
     window.WA_SITE.shared = shared;
     window.WA_SITE.refreshShared = refreshShared;
     window.WA_SITE.syncNow = () => pullRemoteChanges();
+    window.WA_SITE.reloadFullData = () => reloadFullData();
     $('#subsite-login').hidden = true;
     $('#app-shell').hidden = false;
     $('.skip-link').hidden = false;

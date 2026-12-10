@@ -6892,7 +6892,13 @@
       connectWs();
       setInterval(scheduleMainMounts, 2500);
       if (state.user?.role === 'agent') {
-        setInterval(async () => {
+        let lastPiiCheckAt = Date.now();
+        let piiChecking = false;
+        const checkPiiStatusUpdate = async (force = false) => {
+          if (piiChecking) return;
+          if (!force && Date.now() - lastPiiCheckAt < 5000) return;
+          piiChecking = true;
+          lastPiiCheckAt = Date.now();
           try {
             const fresh = await api('/api/crm/config');
             if (!fresh?.ok || !fresh.piiStatus) return;
@@ -6902,11 +6908,21 @@
             ensureTopbarTodoPill();
             if (prevKey !== nextKey) {
               document.querySelectorAll('[data-crm2-main-customers]').forEach((el) => { el.dataset.crm2Mounted = ''; });
-              await refreshAll(state.drawerOpen);
+              await Promise.all([
+                refreshAll(state.drawerOpen),
+                typeof window.WA_SITE?.reloadFullData === 'function' ? window.WA_SITE.reloadFullData().catch(() => {}) : Promise.resolve(),
+              ]);
               scheduleMainMounts();
             }
-          } catch {}
-        }, 30000);
+          } catch {} finally {
+            piiChecking = false;
+          }
+        };
+        setInterval(() => { checkPiiStatusUpdate(true); }, 30000);
+        document.addEventListener('visibilitychange', () => {
+          if (document.visibilityState === 'visible') checkPiiStatusUpdate(false);
+        });
+        window.addEventListener('focus', () => { checkPiiStatusUpdate(false); });
       }
     } catch (err) {
       if (err && err.status === 403 && err.body && err.body.error === 'forbidden') return;

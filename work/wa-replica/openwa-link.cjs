@@ -422,6 +422,8 @@ function openStore(file, now) {
     CREATE INDEX IF NOT EXISTS idx_event_account_name_seq ON event(account, name, seq);
     CREATE INDEX IF NOT EXISTS idx_event_name_seq ON event(name, seq);
     CREATE INDEX IF NOT EXISTS idx_event_ack_msg ON event(name, COALESCE(json_extract(body, '$.messageId'), json_extract(body, '$.id')), seq) WHERE name = 'message.ack';
+    CREATE INDEX IF NOT EXISTS idx_event_chat_seq ON event(name, json_extract(body, '$.chatId'), seq);
+    CREATE INDEX IF NOT EXISTS idx_event_msg_id ON event(COALESCE(json_extract(body, '$.messageId'), json_extract(body, '$.id')));
     CREATE INDEX IF NOT EXISTS idx_sent_at ON sent(at);
     CREATE INDEX IF NOT EXISTS idx_sticker_order ON sticker(used_at DESC, created_at DESC);
   `);

@@ -5229,13 +5229,19 @@
         }
       }
     } else {
-      if (!c.phone && e.phone) c.phone = '+' + e.phone;
+      if (!c.phone && e.phone) {
+        const pStr = String(e.phone).trim();
+        c.phone = (pStr.startsWith('+') || pStr.includes('*')) ? pStr : ('+' + pStr);
+      }
       const cleanRemoteName = String(e.name || '').trim();
+      const remoteIsMasked = cleanRemoteName.startsWith('客户 · 尾号 ') || cleanRemoteName.includes('***');
+      const curWaIsReal = Boolean(c.waName && !String(c.waName).startsWith('客户 · 尾号 ') && !String(c.waName).includes('***'));
+      const curNameIsReal = Boolean(c.name && !String(c.name).startsWith('客户 · 尾号 ') && !String(c.name).includes('***'));
       const remoteDigits = fidPhoneDigits(cleanRemoteName);
       const custDigits = fidPhoneDigits(c.phone || e.phone || '');
       if (cleanRemoteName && cleanRemoteName !== e.chat && (!custDigits || remoteDigits !== custDigits)) {
-        c.waName = cleanRemoteName;
-        if (!c.nameManual && c.name !== cleanRemoteName) {
+        if (!remoteIsMasked || !curWaIsReal) c.waName = cleanRemoteName;
+        if (!c.nameManual && c.name !== cleanRemoteName && (!remoteIsMasked || !curNameIsReal)) {
           c.name = cleanRemoteName;
           c.initials = initial(cleanRemoteName);
         }

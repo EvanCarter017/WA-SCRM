@@ -50,6 +50,182 @@ const openwaSlots = require('./openwa-slots.cjs');
 const crmEmail = require('./crm-email.cjs');
 const piiGuard = require('./pii-guard.cjs');
 
+function computeSafeInitials(name) {
+  const s = String(name || '').trim();
+  if (!s) return 'WA';
+  const cleaned = s.replace(/^\+/, '').replace(/[^\p{L}\p{N}\s]/gu, ' ').trim();
+  const parts = cleaned.split(/\s+/).filter(Boolean);
+  if (parts.length >= 2) return (parts[0][0] + parts[1][0]).toUpperCase();
+  if (parts.length === 1) return parts[0].slice(0, 2).toUpperCase();
+  return s.slice(0, 2).toUpperCase();
+}
+
+function hasMaskedText(val) {
+  return typeof val === 'string' && val.includes('[已脱敏');
+}
+
+function createWaRawLookup(dir, siteId) {
+  let waDb = null;
+  let waTried = false;
+  let crmDb = null;
+  let crmTried = false;
+  const chatCache = new Map();
+  const msgCache = new Map();
+
+  function getWaDb() {
+    if (waTried) return waDb;
+    waTried = true;
+    if (!dir || !siteId) return null;
+    const waFile = path.join(dir, `wa-${siteId}.db`);
+    if (!fs.existsSync(waFile)) return null;
+    try {
+      waDb = new DatabaseSync(waFile, { readOnly: true });
+      waDb.exec('PRAGMA busy_timeout = 3000');
+    } catch {
+      try { waDb?.close(); } catch {}
+      waDb = null;
+    }
+    return waDb;
+  }
+
+  function getCrmDb() {
+    if (crmTried) return crmDb;
+    crmTried = true;
+    if (!dir) return null;
+    const crmFile = path.join(dir, 'crm.db');
+    if (!fs.existsSync(crmFile)) return null;
+    try {
+      crmDb = new DatabaseSync(crmFile, { readOnly: true });
+      crmDb.exec('PRAGMA busy_timeout = 3000');
+    } catch {
+      try { crmDb?.close(); } catch {}
+      crmDb = null;
+    }
+    return crmDb;
+  }
+
+  function getChatMeta(rawChatId) {
+    const chatId = String(rawChatId || '').trim();
+    if (!chatId || piiGuard.isChatToken(chatId)) return null;
+    if (chatCache.has(chatId)) return chatCache.get(chatId);
+    const meta = { phone: '', name: '', latestBody: '' };
+    const wdb = getWaDb();
+    if (wdb) {
+      try {
+        const sc = wdb.prepare(
+          "SELECT body FROM event WHERE name = 'sync.chat' AND json_extract(body, '$.chatId') = ? ORDER BY seq DESC LIMIT 1"
+        ).get(chatId);
+        if (sc?.body) {
+          const d = JSON.parse(sc.body);
+          const pd = piiGuard.extractDigits(d.phone);
+          if (pd.length >= 7) meta.phone = `+${pd}`;
+          const nm = String(d.name || '').trim();
+          if (nm && !piiGuard.isMaskedPlaceholder(nm)) meta.name = nm;
+        }
+      } catch {}
+      try {
+        const rows = wdb.prepare(
+          "SELECT name, body FROM event WHERE name IN ('message.received', 'message.sent', 'sync.message') AND (json_extract(body, '$.chatId') = ? OR json_extract(body, '$.from') = ?) ORDER BY seq DESC LIMIT 10"
+        ).all(chatId, chatId);
+        for (const r of rows) {
+          let d;
+          try { d = JSON.parse(r.body); } catch { continue; }
+          if (!meta.latestBody && typeof d.body === 'string' && d.body.trim()) {
+            meta.latestBody = d.body.trim();
+          }
+          if (!d.fromMe) {
+            if (!meta.phone) {
+              const pd = piiGuard.extractDigits(d.senderPhone);
+              if (pd.length >= 7) meta.phone = `+${pd}`;
+            }
+            if (!meta.name) {
+              const nm = String(d.contact?.name || d.contact?.pushName || d.notifyName || '').trim();
+              if (nm && !piiGuard.isMaskedPlaceholder(nm)) meta.name = nm;
+            }
+          }
+          if (meta.phone && meta.name && meta.latestBody) break;
+        }
+      } catch {}
+    }
+    if (!meta.phone) {
+      const m = /^([0-9]{7,16})@(?:c\.us|s\.whatsapp\.net)$/i.exec(chatId);
+      if (m) meta.phone = `+${m[1]}`;
+    }
+    if ((!meta.phone || !meta.name) && chatId.endsWith('@lid')) {
+      const cdb = getCrmDb();
+      if (cdb) {
+        try {
+          const row = cdb.prepare(
+            `SELECT c.primary_phone, c.name
+             FROM crm_customer_identities i
+             JOIN crm_customers c ON c.id = i.customer_id
+             WHERE i.kind = 'wa_lid' AND i.normalized_value = ?
+             LIMIT 1`
+          ).get(chatId);
+          if (row) {
+            if (!meta.phone && row.primary_phone && !piiGuard.isMaskedPlaceholder(row.primary_phone)) {
+              const pd = piiGuard.extractDigits(row.primary_phone);
+              if (pd.length >= 7) meta.phone = `+${pd}`;
+            }
+            if (!meta.name && row.name && !piiGuard.isMaskedPlaceholder(row.name)) {
+              meta.name = String(row.name).trim();
+            }
+          }
+        } catch {}
+      }
+    }
+    const result = (meta.phone || meta.name || meta.latestBody) ? meta : null;
+    chatCache.set(chatId, result);
+    return result;
+  }
+
+  function getMessageMeta(rawMsgId) {
+    const msgId = String(rawMsgId || '').trim();
+    if (!msgId || msgId.includes('wac_')) return null;
+    if (msgCache.has(msgId)) return msgCache.get(msgId);
+    const meta = { text: '', quotedBody: '', senderPhone: '', senderName: '' };
+    const wdb = getWaDb();
+    if (wdb) {
+      try {
+        const rows = wdb.prepare(
+          "SELECT name, body FROM event WHERE COALESCE(json_extract(body, '$.messageId'), json_extract(body, '$.id')) = ? AND name IN ('message.edited', 'message.received', 'message.sent', 'sync.message') ORDER BY seq DESC LIMIT 6"
+        ).all(msgId);
+        for (const r of rows) {
+          let d;
+          try { d = JSON.parse(r.body); } catch { continue; }
+          if (!meta.text && typeof d.body === 'string' && d.body) {
+            meta.text = d.body;
+          }
+          if (!meta.quotedBody && d.quotedMessage && typeof d.quotedMessage.body === 'string' && d.quotedMessage.body) {
+            meta.quotedBody = d.quotedMessage.body.slice(0, 500);
+          }
+          if (!meta.senderPhone) {
+            const authorNum = typeof d.author === 'string' ? (/^([0-9]{5,20})@c\.us$/.exec(d.author)?.[1] || '') : '';
+            const pd = piiGuard.extractDigits(d.senderPhone) || authorNum;
+            if (pd.length >= 7) meta.senderPhone = pd;
+          }
+          if (!meta.senderName) {
+            const sn = String(d.contact?.name || d.contact?.pushName || d.notifyName || '').trim();
+            if (sn && !piiGuard.isMaskedPlaceholder(sn)) meta.senderName = sn;
+          }
+        }
+      } catch {}
+    }
+    const result = (meta.text || meta.quotedBody || meta.senderPhone || meta.senderName) ? meta : null;
+    msgCache.set(msgId, result);
+    return result;
+  }
+
+  function close() {
+    try { waDb?.close(); } catch {}
+    try { crmDb?.close(); } catch {}
+    waDb = null;
+    crmDb = null;
+  }
+
+  return { getChatMeta, getMessageMeta, close };
+}
+
 function sanitizeSiteCustomerForAgent(raw, dir, vm) {
   if (!raw || typeof raw !== 'object' || !vm?.isMasked) return raw;
   const c = { ...raw };
@@ -66,15 +242,22 @@ function sanitizeSiteCustomerForAgent(raw, dir, vm) {
     if (c.name !== undefined) {
       c.name = piiGuard.maskDisplayName(c.name, { fallbackPhone: rawPhone, fallbackEmail: rawEmail });
     }
-  } else if (c.name && vm.bodyMasking) {
-    c.name = piiGuard.maskBodyText(c.name);
+    if (c.waName !== undefined && c.waName) {
+      c.waName = piiGuard.maskDisplayName(c.waName, { fallbackPhone: rawPhone, fallbackEmail: rawEmail });
+    }
+  } else {
+    if (c.name && vm.bodyMasking) c.name = piiGuard.maskBodyText(c.name);
+    if (c.waName && vm.bodyMasking) c.waName = piiGuard.maskBodyText(c.waName);
   }
   if (c.lastPreview && vm.bodyMasking) c.lastPreview = piiGuard.maskBodyText(c.lastPreview);
   if (c.preview && vm.bodyMasking) c.preview = piiGuard.maskBodyText(c.preview);
   if (c.lastReaction && typeof c.lastReaction === 'object') {
     c.lastReaction = {
       ...c.lastReaction,
+      ...(c.lastReaction.waId ? { waId: piiGuard.tokenizeMessageId(dir, c.lastReaction.waId) } : {}),
+      ...(c.lastReaction.actor ? { actor: piiGuard.maskDisplayName(c.lastReaction.actor) } : {}),
       ...(c.lastReaction.senderName ? { senderName: piiGuard.maskDisplayName(c.lastReaction.senderName) } : {}),
+      ...(vm.bodyMasking && typeof c.lastReaction.text === 'string' ? { text: piiGuard.maskBodyText(c.lastReaction.text) } : {}),
     };
   }
   if (vm.isCrossIsolated) c._crmCoAgents = [];
@@ -91,6 +274,16 @@ function sanitizeSiteMessageForAgent(raw, dir, vm) {
   if (m.author) m.author = piiGuard.tokenizeChatId(dir, m.author);
   if (m.senderPhone) m.senderPhone = piiGuard.maskPhone(m.senderPhone);
   if (m.senderName) m.senderName = piiGuard.maskDisplayName(m.senderName, { fallbackPhone: raw.senderPhone });
+  if (m.reactions && typeof m.reactions === 'object' && !Array.isArray(m.reactions)) {
+    const maskedReacts = {};
+    for (const [rk, rv] of Object.entries(m.reactions)) {
+      const nextKey = piiGuard.shouldTokenizeChatId(rk)
+        ? piiGuard.tokenizeChatId(dir, rk)
+        : piiGuard.tokenizeMessageId(dir, rk);
+      maskedReacts[nextKey] = rv;
+    }
+    m.reactions = maskedReacts;
+  }
   if (m.quoted && typeof m.quoted === 'object') {
     m.quoted = {
       ...m.quoted,
@@ -103,6 +296,7 @@ function sanitizeSiteMessageForAgent(raw, dir, vm) {
     if (typeof m.text === 'string' && m.text) m.text = piiGuard.maskBodyText(m.text);
     if (typeof m.body === 'string' && m.body) m.body = piiGuard.maskBodyText(m.body);
     if (typeof m.caption === 'string' && m.caption) m.caption = piiGuard.maskBodyText(m.caption);
+    if (typeof m.translated === 'string' && m.translated) m.translated = piiGuard.maskBodyText(m.translated);
     if (typeof m.translation === 'string' && m.translation) m.translation = piiGuard.maskBodyText(m.translation);
     if (typeof m.translatedText === 'string' && m.translatedText) m.translatedText = piiGuard.maskBodyText(m.translatedText);
     if (typeof m.quotedText === 'string' && m.quotedText) m.quotedText = piiGuard.maskBodyText(m.quotedText);
@@ -133,7 +327,7 @@ function sanitizeSiteFollowupForAgent(raw, vm) {
   return f;
 }
 
-function restoreCustomerFromExisting(incoming, existing, dir) {
+function restoreCustomerFromExisting(incoming, existing, dir, waLookup = null) {
   if (!incoming || typeof incoming !== 'object') return incoming;
   const out = { ...incoming };
   if (typeof out.waChat === 'string' && piiGuard.isChatToken(out.waChat)) {
@@ -142,31 +336,106 @@ function restoreCustomerFromExisting(incoming, existing, dir) {
   } else if (!out.waChat && existing?.waChat) {
     out.waChat = existing.waChat;
   }
+
+  const isGrp = Boolean(out.isGroup || out.chatType === 'group' || /@g\.us$/i.test(String(out.waChat || '')));
+  const hadMaskedName = piiGuard.isMaskedPlaceholder(out.name);
+
   if (existing) {
-    if (piiGuard.isMaskedPlaceholder(out.phone) || (existing.phone && out.phone === piiGuard.maskPhone(existing.phone))) {
+    if (existing.phone && !piiGuard.isMaskedPlaceholder(existing.phone) &&
+        (piiGuard.isMaskedPlaceholder(out.phone) || out.phone === piiGuard.maskPhone(existing.phone))) {
       out.phone = existing.phone;
     }
-    if (piiGuard.isMaskedPlaceholder(out.email) || (existing.email && out.email === piiGuard.maskEmail(existing.email))) {
+    if (existing.email && !piiGuard.isMaskedPlaceholder(existing.email) &&
+        (piiGuard.isMaskedPlaceholder(out.email) || out.email === piiGuard.maskEmail(existing.email))) {
       out.email = existing.email;
     }
     const existingMaskedName = piiGuard.maskDisplayName(existing.name, { fallbackPhone: existing.phone, fallbackEmail: existing.email });
-    if (piiGuard.isMaskedPlaceholder(out.name) || out.name === existingMaskedName) {
+    if (existing.name && !piiGuard.isMaskedPlaceholder(existing.name) &&
+        (piiGuard.isMaskedPlaceholder(out.name) || out.name === existingMaskedName)) {
       out.name = existing.name;
     }
-    if (typeof out.lastPreview === 'string' && out.lastPreview.includes('[已脱敏') && existing.lastPreview) {
+    if (out.waName !== undefined) {
+      const existingMaskedWaName = existing.waName
+        ? piiGuard.maskDisplayName(existing.waName, { fallbackPhone: existing.phone, fallbackEmail: existing.email })
+        : '';
+      if (piiGuard.isMaskedPlaceholder(out.waName) || (existingMaskedWaName && out.waName === existingMaskedWaName)) {
+        if (existing.waName && !piiGuard.isMaskedPlaceholder(existing.waName)) out.waName = existing.waName;
+        else delete out.waName;
+      }
+    }
+    if (hasMaskedText(out.lastPreview) && existing.lastPreview && !hasMaskedText(existing.lastPreview)) {
       out.lastPreview = existing.lastPreview;
     }
-    if (typeof out.preview === 'string' && out.preview.includes('[已脱敏') && existing.preview) {
+    if (hasMaskedText(out.preview) && existing.preview && !hasMaskedText(existing.preview)) {
       out.preview = existing.preview;
     }
-  } else if (!out.phone && typeof out.waChat === 'string') {
-    const m = /^([0-9]{7,16})@(?:c\.us|s\.whatsapp\.net)$/i.exec(out.waChat);
-    if (m) out.phone = `+${m[1]}`;
   }
+
+  // Fallback recovery from raw OpenWA event store / CRM for brand-new (or previously polluted) customers synced while masked.
+  const needsPhoneRecovery = !isGrp && (!out.phone || piiGuard.isMaskedPlaceholder(out.phone));
+  const needsNameRecovery = !isGrp && piiGuard.isMaskedPlaceholder(out.name);
+  const needsWaNameRecovery = !isGrp && piiGuard.isMaskedPlaceholder(out.waName);
+  const needsPreviewRecovery = hasMaskedText(out.preview) || hasMaskedText(out.lastPreview);
+  if ((needsPhoneRecovery || needsNameRecovery || needsWaNameRecovery || needsPreviewRecovery) && typeof out.waChat === 'string' && out.waChat) {
+    const meta = waLookup?.getChatMeta?.(out.waChat) || null;
+    if (needsPhoneRecovery) {
+      if (meta?.phone) {
+        out.phone = meta.phone;
+      } else {
+        const m = /^([0-9]{7,16})@(?:c\.us|s\.whatsapp\.net)$/i.exec(out.waChat);
+        if (m) out.phone = `+${m[1]}`;
+      }
+    }
+    if (needsNameRecovery) {
+      const candidate = (meta?.name && !piiGuard.isMaskedPlaceholder(meta.name))
+        ? meta.name
+        : (out.phone && !piiGuard.isMaskedPlaceholder(out.phone) ? out.phone : '');
+      if (candidate) out.name = candidate;
+    }
+    if (needsWaNameRecovery) {
+      if (meta?.name && !piiGuard.isMaskedPlaceholder(meta.name)) out.waName = meta.name;
+      else delete out.waName;
+    }
+    if (meta?.latestBody && !hasMaskedText(meta.latestBody)) {
+      if (hasMaskedText(out.preview)) out.preview = meta.latestBody;
+      if (hasMaskedText(out.lastPreview)) out.lastPreview = meta.latestBody;
+    }
+  }
+
+  if (hadMaskedName && out.name && !piiGuard.isMaskedPlaceholder(out.name)) {
+    if (!out.initials || out.initials === '客·' || out.initials === '客') {
+      out.initials = existing?.initials && existing.initials !== '客·' ? existing.initials : computeSafeInitials(out.name);
+    }
+  }
+
+  if (out.lastReaction && typeof out.lastReaction === 'object') {
+    const lr = { ...out.lastReaction };
+    if (typeof lr.waId === 'string' && lr.waId.includes('wac_')) {
+      lr.waId = piiGuard.resolveMessageId(dir, lr.waId);
+    }
+    if (piiGuard.isMaskedPlaceholder(lr.actor)) {
+      if (existing?.lastReaction?.actor && !piiGuard.isMaskedPlaceholder(existing.lastReaction.actor)) lr.actor = existing.lastReaction.actor;
+      else lr.actor = '';
+    }
+    if (piiGuard.isMaskedPlaceholder(lr.senderName)) {
+      if (existing?.lastReaction?.senderName && !piiGuard.isMaskedPlaceholder(existing.lastReaction.senderName)) lr.senderName = existing.lastReaction.senderName;
+      else delete lr.senderName;
+    }
+    if (hasMaskedText(lr.text)) {
+      if (existing?.lastReaction?.text && !hasMaskedText(existing.lastReaction.text)) {
+        lr.text = existing.lastReaction.text;
+      } else if (lr.waId) {
+        const mm = waLookup?.getMessageMeta?.(lr.waId);
+        if (mm?.text) lr.text = mm.text.slice(0, 80);
+      }
+    }
+    out.lastReaction = lr;
+  }
+
   return out;
 }
 
-function restoreMessageFromExisting(incoming, existing, dir) {
+function restoreMessageFromExisting(incoming, existing, dir, waLookup = null) {
   if (!incoming || typeof incoming !== 'object') return incoming;
   const out = { ...incoming };
   if (typeof out.wa === 'string' && out.wa.includes('wac_')) out.wa = piiGuard.resolveMessageId(dir, out.wa);
@@ -183,22 +452,66 @@ function restoreMessageFromExisting(incoming, existing, dir) {
       else if (existing?.[field]) out[field] = existing[field];
     }
   }
+  if (out.reactions && typeof out.reactions === 'object' && !Array.isArray(out.reactions)) {
+    let changed = false;
+    const nextReacts = {};
+    for (const [rk, rv] of Object.entries(out.reactions)) {
+      const resolvedKey = rk.includes('wac_') ? piiGuard.resolveMessageId(dir, rk) : rk;
+      if (resolvedKey !== rk) changed = true;
+      nextReacts[resolvedKey] = rv;
+    }
+    if (changed) out.reactions = nextReacts;
+  }
   if (existing) {
-    if (piiGuard.isMaskedPlaceholder(out.senderPhone)) out.senderPhone = existing.senderPhone;
-    if (piiGuard.isMaskedPlaceholder(out.senderName)) out.senderName = existing.senderName;
-    for (const tf of ['text', 'body', 'caption', 'translation', 'translatedText', 'quotedText']) {
-      if (typeof out[tf] === 'string' && out[tf].includes('[已脱敏') && typeof existing[tf] === 'string') {
+    if (piiGuard.isMaskedPlaceholder(out.senderPhone) && existing.senderPhone && !piiGuard.isMaskedPlaceholder(existing.senderPhone)) {
+      out.senderPhone = existing.senderPhone;
+    }
+    if (piiGuard.isMaskedPlaceholder(out.senderName) && existing.senderName && !piiGuard.isMaskedPlaceholder(existing.senderName)) {
+      out.senderName = existing.senderName;
+    }
+    for (const tf of ['text', 'body', 'caption', 'translated', 'translation', 'translatedText', 'quotedText']) {
+      if (hasMaskedText(out[tf]) && typeof existing[tf] === 'string' && !hasMaskedText(existing[tf])) {
         out[tf] = existing[tf];
       }
     }
-    if (out.quoted && typeof out.quoted === 'object' && typeof out.quoted.body === 'string' && out.quoted.body.includes('[已脱敏') && existing.quoted?.body) {
+    if (out.quoted && typeof out.quoted === 'object' && hasMaskedText(out.quoted.body) && existing.quoted?.body && !hasMaskedText(existing.quoted.body)) {
       out.quoted = { ...out.quoted, body: existing.quoted.body };
     }
   }
+
+  // Fallback recovery from raw OpenWA event store for brand-new messages synced while masked.
+  const needsWaMsg = Boolean(
+    out.wa && (
+      piiGuard.isMaskedPlaceholder(out.senderPhone) ||
+      piiGuard.isMaskedPlaceholder(out.senderName) ||
+      hasMaskedText(out.text) ||
+      hasMaskedText(out.body) ||
+      hasMaskedText(out.caption) ||
+      (out.quoted && typeof out.quoted === 'object' && hasMaskedText(out.quoted.body))
+    )
+  );
+  if (needsWaMsg && waLookup) {
+    const mm = waLookup.getMessageMeta(out.wa);
+    if (mm) {
+      if (piiGuard.isMaskedPlaceholder(out.senderPhone) && mm.senderPhone) out.senderPhone = mm.senderPhone;
+      if (piiGuard.isMaskedPlaceholder(out.senderName) && mm.senderName) out.senderName = mm.senderName;
+      if (hasMaskedText(out.text) && mm.text) out.text = mm.text;
+      if (hasMaskedText(out.body) && mm.text) out.body = mm.text;
+      if (hasMaskedText(out.caption) && mm.text) out.caption = mm.text;
+      if (out.quoted && typeof out.quoted === 'object' && hasMaskedText(out.quoted.body) && mm.quotedBody) {
+        out.quoted = { ...out.quoted, body: mm.quotedBody };
+      }
+    }
+  }
+  // Never freeze a masked machine-translation string into SQLite when the underlying text was restored.
+  for (const tf of ['translated', 'translation', 'translatedText']) {
+    if (hasMaskedText(out[tf])) out[tf] = '';
+  }
+
   return out;
 }
 
-function restoreMaskedWriteSet(rawSet, currentDoc, dir) {
+function restoreMaskedWriteSet(rawSet, currentDoc, dir, siteId = '') {
   if (!rawSet || typeof rawSet !== 'object' || Array.isArray(rawSet)) return rawSet;
   const out = { ...rawSet };
   const curCusts = Array.isArray(currentDoc?.customers) ? currentDoc.customers : [];
@@ -208,33 +521,116 @@ function restoreMaskedWriteSet(rawSet, currentDoc, dir) {
     const arr = Array.isArray(curMsgs[cid]) ? curMsgs[cid] : [];
     return new Map(arr.filter(m => m && (m.id || m.wa)).map(m => [String(m.id || m.wa), m]));
   };
-
-  if (Array.isArray(out.customers)) {
-    out.customers = out.customers.map(c => restoreCustomerFromExisting(c, c?.id ? curCustById.get(String(c.id)) : null, dir));
-  }
-  if (out.messages && typeof out.messages === 'object' && !Array.isArray(out.messages)) {
-    const nextMsgs = {};
-    for (const [cid, list] of Object.entries(out.messages)) {
-      if (Array.isArray(list)) {
+  const waLookup = createWaRawLookup(dir, siteId);
+  try {
+    if (Array.isArray(out.customers)) {
+      out.customers = out.customers.map(c => restoreCustomerFromExisting(c, c?.id ? curCustById.get(String(c.id)) : null, dir, waLookup));
+    }
+    if (out.messages && typeof out.messages === 'object' && !Array.isArray(out.messages)) {
+      const nextMsgs = {};
+      for (const [cid, list] of Object.entries(out.messages)) {
+        if (Array.isArray(list)) {
+          const emap = msgMapOf(cid);
+          nextMsgs[cid] = list.map(m => restoreMessageFromExisting(m, emap.get(String(m?.id || m?.wa || '')), dir, waLookup));
+        } else {
+          nextMsgs[cid] = list;
+        }
+      }
+      out.messages = nextMsgs;
+    }
+    for (const [k, v] of Object.entries(out)) {
+      if (k.startsWith('customers/') && v && typeof v === 'object') {
+        const cid = k.slice('customers/'.length);
+        out[k] = restoreCustomerFromExisting(v, curCustById.get(cid) || curCustById.get(String(v.id || '')), dir, waLookup);
+      } else if (k.startsWith('messages/') && Array.isArray(v)) {
+        const cid = k.slice('messages/'.length);
         const emap = msgMapOf(cid);
-        nextMsgs[cid] = list.map(m => restoreMessageFromExisting(m, emap.get(String(m?.id || m?.wa || '')), dir));
-      } else {
-        nextMsgs[cid] = list;
+        out[k] = v.map(m => restoreMessageFromExisting(m, emap.get(String(m?.id || m?.wa || '')), dir, waLookup));
       }
     }
-    out.messages = nextMsgs;
-  }
-  for (const [k, v] of Object.entries(out)) {
-    if (k.startsWith('customers/') && v && typeof v === 'object') {
-      const cid = k.slice('customers/'.length);
-      out[k] = restoreCustomerFromExisting(v, curCustById.get(cid) || curCustById.get(String(v.id || '')), dir);
-    } else if (k.startsWith('messages/') && Array.isArray(v)) {
-      const cid = k.slice('messages/'.length);
-      const emap = msgMapOf(cid);
-      out[k] = v.map(m => restoreMessageFromExisting(m, emap.get(String(m?.id || m?.wa || '')), dir));
-    }
+  } finally {
+    waLookup.close();
   }
   return out;
+}
+
+function repairSiteMaskedData({ dir, siteId, dryRun = false }) {
+  if (!dir || !siteId) return { ok: false, error: 'missing-args' };
+  const store = openData(path.join(dir, `site-${siteId}.db`));
+  const waLookup = createWaRawLookup(dir, siteId);
+  try {
+    const snap = store.read(['customers', 'messages']);
+    const curCustomers = Array.isArray(snap?.data?.customers) ? snap.data.customers : [];
+    const curMessages = snap?.data?.messages && typeof snap.data.messages === 'object' ? snap.data.messages : {};
+    const patch = {};
+    const repairedCustomers = [];
+    const repairedMessageThreads = [];
+    const restoredCustObjects = [];
+
+    for (const c of curCustomers) {
+      if (!c || !c.id) continue;
+      const before = JSON.stringify(c);
+      const restored = restoreCustomerFromExisting(c, null, dir, waLookup);
+      // Preserve non-masked agent fields from c while replacing masked fields from restored.
+      const merged = { ...c };
+      for (const field of ['waChat', 'phone', 'name', 'waName', 'initials', 'preview', 'lastPreview', 'lastReaction']) {
+        if (restored[field] !== undefined) merged[field] = restored[field];
+        else if (field === 'waName' && piiGuard.isMaskedPlaceholder(c.waName)) delete merged.waName;
+      }
+      const after = JSON.stringify(merged);
+      if (after !== before) {
+        patch[`customers/${c.id}`] = merged;
+        restoredCustObjects.push(merged);
+        repairedCustomers.push({
+          id: c.id,
+          before: { name: c.name, waName: c.waName, phone: c.phone, waChat: c.waChat },
+          after: { name: merged.name, waName: merged.waName, phone: merged.phone, waChat: merged.waChat },
+        });
+      }
+    }
+
+    for (const [cid, list] of Object.entries(curMessages)) {
+      if (!Array.isArray(list) || !list.length) continue;
+      let changedCount = 0;
+      const nextList = list.map((m) => {
+        const before = JSON.stringify(m);
+        const restored = restoreMessageFromExisting(m, null, dir, waLookup);
+        if (JSON.stringify(restored) !== before) changedCount += 1;
+        return restored;
+      });
+      if (changedCount > 0) {
+        patch[`messages/${cid}`] = nextList;
+        repairedMessageThreads.push({ customerId: cid, repairedMessages: changedCount });
+      }
+    }
+
+    let newVersion = snap.version;
+    if (!dryRun && Object.keys(patch).length > 0) {
+      const saved = store.write({
+        baseVersion: snap.version,
+        set: patch,
+        by: 'pii-repair',
+      });
+      newVersion = saved.version;
+      if (restoredCustObjects.length > 0) {
+        syncSiteCustomers({ dir, siteId, customers: restoredCustObjects, actorName: siteId });
+      }
+    }
+
+    return {
+      ok: true,
+      siteId,
+      dryRun,
+      version: newVersion,
+      repairedCustomerCount: repairedCustomers.length,
+      repairedMessageThreadCount: repairedMessageThreads.length,
+      repairedCustomers,
+      repairedMessageThreads,
+    };
+  } finally {
+    waLookup.close();
+    store.close();
+  }
 }
 
 const COOKIE = 'scrm_sid';
@@ -3042,7 +3438,7 @@ function create({ dir, siteId = 'default', now, workspaces = null }) {
         const needsRestore = Object.keys(safeSet).some(k => k === 'customers' || k.startsWith('customers/') || k === 'messages' || k.startsWith('messages/'));
         if (needsRestore) {
           const curDoc = data.read(['customers', 'messages'])?.data || {};
-          safeSet = restoreMaskedWriteSet(safeSet, curDoc, dir);
+          safeSet = restoreMaskedWriteSet(safeSet, curDoc, dir, siteId);
         }
       }
       const saved = data.write({ baseVersion: body.baseVersion, set: safeSet, remove: body.remove, by: user.username, saveId: body.saveId });
@@ -3099,4 +3495,4 @@ function create({ dir, siteId = 'default', now, workspaces = null }) {
   return { handle, authenticate, allows, auth, data, siteId, close: () => { auth.close(); data.close(); if (sharedStore && sharedStore !== data) sharedStore.close(); if (materialsStore) materialsStore.close(); if (hooksStore) hooksStore.close(); } };
 }
 
-module.exports = { create, COOKIE, TECH_COOKIE, SITE_COOKIE };
+module.exports = { create, COOKIE, TECH_COOKIE, SITE_COOKIE, repairSiteMaskedData };

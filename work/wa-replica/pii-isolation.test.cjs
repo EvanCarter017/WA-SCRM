@@ -716,6 +716,226 @@ test('2. Full-stack zero-leak: CRM/Email/WS/Sub-site/OpenWA masking, PUT write-b
     assert.equal(overview.policy.piiMaskingEnabled, true);
     assert.ok(overview.agents.some((a) => a.username === 'mango' && a.state === 'masked'));
     assert.ok(overview.history.some((h) => h.username === 'mango' && h.reason === '核对异常快递单' && h.revokedAt));
+
+    // I) Brand-new @lid WA customer & message synced while masked -> PUT /api/data MUST restore real phone/name/waName/text/senderPhone/reactions from wa-<siteId>.db
+    const lidChat = '220129992437785@lid';
+    const grpChat = '120363428096261809@g.us';
+    const rawMsgId = `false_${lidChat}_NEWMASKEDMSG01`;
+    const rawGrpMsgId = `false_${grpChat}_NEWMASKEDGRP01_${lidChat}`;
+    const waDb2 = new DatabaseSync(path.join(dir, 'wa-mango.db'));
+    waDb2.prepare(`INSERT INTO event(key, account, name, at, body) VALUES (?, 'a1', 'sync.chat', ?, ?)`).run(
+      'k_sync_chat_lid_1490',
+      new Date().toISOString(),
+      JSON.stringify({ chatId: lidChat, phone: '17875681490', name: '+1 (787) 568-1490', unread: 1, timestamp: Math.floor(Date.now() / 1000) })
+    );
+    waDb2.prepare(`INSERT INTO event(key, account, name, at, body) VALUES (?, 'a1', 'sync.message', ?, ?)`).run(
+      'k_sync_msg_lid_1490',
+      new Date().toISOString(),
+      JSON.stringify({
+        id: rawMsgId,
+        from: lidChat,
+        chatId: lidChat,
+        body: 'Contact me at +86 188 9974 7671 please',
+        type: 'text',
+        timestamp: Math.floor(Date.now() / 1000),
+        fromMe: false,
+        kind: 'individual',
+        senderPhone: '17875681490',
+        contact: { pushName: '+1 (787) 568-1490' },
+      })
+    );
+    waDb2.prepare(`INSERT INTO event(key, account, name, at, body) VALUES (?, 'a1', 'message.received', ?, ?)`).run(
+      'k_grp_msg_1490',
+      new Date().toISOString(),
+      JSON.stringify({
+        id: rawGrpMsgId,
+        from: grpChat,
+        chatId: grpChat,
+        body: 'Group phone +86 188 9974 7671',
+        type: 'text',
+        timestamp: Math.floor(Date.now() / 1000),
+        fromMe: false,
+        isGroup: true,
+        kind: 'group',
+        author: lidChat,
+        senderPhone: '85246426847',
+        contact: { pushName: 'Alice' },
+      })
+    );
+    waDb2.close();
+
+    // Masked agent reads /api/wa/events -> receives tokenized chat/id & masked phone/name/text
+    const claimRes = await (await fetch(`${app.baseUrl}/api/wa/claim`, {
+      method: 'POST',
+      headers: { Cookie: mangoCookie, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ client: 'cli_pii_test' }),
+    })).json();
+    assert.equal(claimRes.ok, true);
+    const evRes = await (await fetch(`${app.baseUrl}/api/wa/events?after=0&client=cli_pii_test&wait=0`, {
+      headers: { Cookie: mangoCookie },
+    })).json();
+    const chatEv = evRes.events.find((e) => e.kind === 'chat');
+    const msgEv = evRes.events.find((e) => e.kind === 'message' && !e.isGroup);
+    const grpMsgEv = evRes.events.find((e) => e.kind === 'message' && e.isGroup);
+    assert.ok(chatEv && msgEv && grpMsgEv, 'all 3 masked WA events delivered');
+    assert.match(chatEv.chat, /^wac_[a-f0-9]{24}$/);
+    assert.equal(chatEv.phone, '+1 ***-***-1490');
+    assert.equal(chatEv.name, '客户 · 尾号 1490');
+    assert.ok(msgEv.text.includes('[已脱敏号码 ***7671]'));
+    assert.equal(grpMsgEv.senderPhone, '***-***-6847');
+
+    // Simulate masked browser creating brand-new granular customer (including legacy ++1 bug) & messages + tokenized reaction key
+    const preVer = app.site.data.read().version;
+    const putNewRes = await fetch(`${app.baseUrl}/api/data`, {
+      method: 'PUT',
+      headers: { Cookie: mangoCookie, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        baseVersion: preVer,
+        set: {
+          'customers/c_new_lid_1490': {
+            id: 'c_new_lid_1490',
+            name: chatEv.name,
+            waName: chatEv.name,
+            initials: '客·',
+            phone: '+' + chatEv.phone, // simulates legacy ++1 ***-***-1490
+            waChat: chatEv.chat,
+            account: 'a1',
+            owner: 'mango',
+            preview: msgEv.text,
+          },
+          'messages/c_new_lid_1490': [
+            {
+              id: 'm_new_1',
+              side: 'in',
+              wa: msgEv.id,
+              text: msgEv.text,
+              translated: '联系我 [已脱敏号码 ***7671]',
+              reactions: { [chatEv.chat]: '❤️' },
+              at: Date.now(),
+            },
+            {
+              id: 'm_new_grp_1',
+              side: 'in',
+              wa: grpMsgEv.id,
+              text: grpMsgEv.text,
+              senderPhone: grpMsgEv.senderPhone,
+              senderName: grpMsgEv.senderName,
+              author: grpMsgEv.author,
+              at: Date.now(),
+            },
+          ],
+        },
+      }),
+    });
+    assert.equal(putNewRes.status, 200);
+
+    // Raw SQLite MUST contain 100% real unmasked values (ZERO *** / 尾号 / wac_ / [已脱敏)
+    const rawAfterNew = app.site.data.read().data;
+    const savedNewCust = rawAfterNew.customers.find((c) => c.id === 'c_new_lid_1490');
+    assert.ok(savedNewCust, 'new customer persisted');
+    assert.equal(savedNewCust.waChat, lidChat, 'waChat resolved to real @lid');
+    assert.equal(savedNewCust.phone, '+17875681490', 'new @lid customer real phone recovered from wa-mango.db');
+    assert.equal(savedNewCust.name, '+1 (787) 568-1490', 'new @lid customer real name recovered from wa-mango.db');
+    assert.equal(savedNewCust.waName, '+1 (787) 568-1490', 'new @lid customer real waName recovered from wa-mango.db');
+    assert.notEqual(savedNewCust.initials, '客·', 'initials recomputed cleanly');
+    assert.ok(savedNewCust.preview.includes('+86 188 9974 7671'), 'preview restored from raw wa-mango.db');
+
+    const savedNewMsgs = rawAfterNew.messages.c_new_lid_1490;
+    assert.equal(savedNewMsgs[0].wa, rawMsgId);
+    assert.ok(savedNewMsgs[0].text.includes('+86 188 9974 7671'), 'brand-new message body restored');
+    assert.equal(savedNewMsgs[0].translated, '', 'contaminated masked machine translation cleared');
+    assert.deepEqual(savedNewMsgs[0].reactions, { [lidChat]: '❤️' }, 'reaction sender key de-tokenized to real @lid');
+    assert.equal(savedNewMsgs[1].senderPhone, '85246426847', 'group senderPhone restored from wa-mango.db');
+    assert.equal(savedNewMsgs[1].author, lidChat);
+
+    // While STILL masked, GET /api/data MUST mask waName & tokenize reactions keys
+    const maskedSiteAgain = await (await fetch(`${app.baseUrl}/api/data`, { headers: { Cookie: mangoCookie } })).json();
+    const maskedNewCust = maskedSiteAgain.data.customers.find((c) => c.id === 'c_new_lid_1490');
+    assert.equal(maskedNewCust.name, '客户 · 尾号 1490');
+    assert.equal(maskedNewCust.waName, '客户 · 尾号 1490');
+    assert.equal(maskedNewCust.phone, '+1 ***-***-1490');
+    const maskedNewMsg = maskedSiteAgain.data.messages.c_new_lid_1490[0];
+    assert.ok(!JSON.stringify(maskedNewMsg.reactions).includes(lidChat), 'reaction keys tokenized on masked read');
+    assert.ok(Object.keys(maskedNewMsg.reactions).every((k) => /^wac_[a-f0-9]{24}$/.test(k)));
+
+    // Grant exempt -> GET /api/data IMMEDIATELY reveals real unmasked info!
+    const exemptRes = await fetch(`${app.baseUrl}/api/crm/pii/grants`, {
+      method: 'POST',
+      headers: { Cookie: bossCookie, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ username: 'mango', mode: 'exempt', reason: '测试永久豁免' }),
+    });
+    assert.equal(exemptRes.status, 200);
+    const unlockedSite = await (await fetch(`${app.baseUrl}/api/data`, { headers: { Cookie: mangoCookie } })).json();
+    const unlockedCust = unlockedSite.data.customers.find((c) => c.id === 'c_new_lid_1490');
+    assert.equal(unlockedCust.phone, '+17875681490', 'after exempt, GET /api/data immediately shows real phone');
+    assert.equal(unlockedCust.name, '+1 (787) 568-1490', 'after exempt, GET /api/data immediately shows real name');
+    assert.equal(unlockedCust.waName, '+1 (787) 568-1490', 'after exempt, GET /api/data immediately shows real waName');
+    assert.ok(unlockedSite.data.messages.c_new_lid_1490[0].text.includes('+86 188 9974 7671'));
+
+    // Unrefreshed masked tab sending stale masked payload AFTER exempt MUST NOT overwrite real SQLite data!
+    const stalePutRes = await fetch(`${app.baseUrl}/api/data`, {
+      method: 'PUT',
+      headers: { Cookie: mangoCookie, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        baseVersion: unlockedSite.version,
+        set: {
+          'customers/c_new_lid_1490': {
+            ...maskedNewCust,
+            notes: 'Updated from unrefreshed tab',
+          },
+        },
+      }),
+    });
+    assert.equal(stalePutRes.status, 200);
+    const afterStalePut = app.site.data.read().data.customers.find((c) => c.id === 'c_new_lid_1490');
+    assert.equal(afterStalePut.phone, '+17875681490', 'unrefreshed masked tab cannot corrupt phone after exempt');
+    assert.equal(afterStalePut.waName, '+1 (787) 568-1490', 'unrefreshed masked tab cannot corrupt waName after exempt');
+    assert.equal(afterStalePut.notes, 'Updated from unrefreshed tab');
+
+    // J) repairSiteMaskedData heals already-polluted SQLite rows losslessly & is idempotent
+    const pollVer = app.site.data.read().version;
+    app.site.data.write({
+      baseVersion: pollVer,
+      by: 'simulate-legacy-bug',
+      set: {
+        'customers/c_polluted_1': {
+          id: 'c_polluted_1',
+          name: '客户 · 尾号 1490',
+          waName: '客户 · 尾号 1490',
+          initials: '客·',
+          phone: '++1 ***-***-1490',
+          waChat: lidChat,
+          account: 'a1',
+          owner: 'mango',
+        },
+        'messages/c_polluted_1': [
+          {
+            id: 'm_poll_1',
+            side: 'in',
+            wa: rawMsgId,
+            text: 'Contact me at [已脱敏号码 ***7671] please',
+            reactions: { [chatEv.chat]: '👍' },
+            at: Date.now(),
+          },
+        ],
+      },
+    });
+    const rep1 = siteApi.repairSiteMaskedData({ dir, siteId: 'mango' });
+    assert.equal(rep1.ok, true);
+    assert.equal(rep1.repairedCustomerCount, 1);
+    assert.equal(rep1.repairedMessageThreadCount, 1);
+    const healedDoc = app.site.data.read().data;
+    const healedCust = healedDoc.customers.find((c) => c.id === 'c_polluted_1');
+    assert.equal(healedCust.phone, '+17875681490');
+    assert.equal(healedCust.name, '+1 (787) 568-1490');
+    assert.equal(healedCust.waName, '+1 (787) 568-1490');
+    assert.notEqual(healedCust.initials, '客·');
+    assert.ok(healedDoc.messages.c_polluted_1[0].text.includes('+86 188 9974 7671'));
+    assert.deepEqual(healedDoc.messages.c_polluted_1[0].reactions, { [lidChat]: '👍' });
+    // Second run is a clean 0-change no-op
+    const rep2 = siteApi.repairSiteMaskedData({ dir, siteId: 'mango' });
+    assert.equal(rep2.repairedCustomerCount, 0);
+    assert.equal(rep2.repairedMessageThreadCount, 0);
   } finally {
     if (app) await app.close();
     if (fakeWa) {

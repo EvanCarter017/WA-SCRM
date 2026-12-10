@@ -901,6 +901,9 @@ assert(
   piiGuardSource.includes('classifyAgentSearchQuery') &&
   siteSources['site-api.cjs'].includes('sanitizeSiteCustomerForAgent') &&
   siteSources['site-api.cjs'].includes('restoreMaskedWriteSet') &&
+  siteSources['site-api.cjs'].includes('createWaRawLookup') &&
+  siteSources['site-api.cjs'].includes('repairSiteMaskedData') &&
+  read(path.join(__dirname, 'fidelity-boot.js')).includes('reloadFullData') &&
   openwaLinkSource.includes('resolveIncomingChat') &&
   crmApiSource.includes("pathname === '/api/crm/pii/policy'") &&
   crmApiSource.includes("pathname === '/api/crm/pii/grants'") &&
