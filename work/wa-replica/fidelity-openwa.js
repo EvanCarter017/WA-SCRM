@@ -276,9 +276,51 @@
     return `<div class="wa-msg-sender is-c${openwaSenderToneIndex(m)}"><span>${esc(label)}</span>${phoneHint}</div>`;
   }
   function openwaGroupPreview(c) {
-    const raw = String(c?.preview || '');
+    let raw = String(c?.preview || '');
     if (!openwaIsGroup(c) || !raw) return raw;
     const last = openwaLastRealMessage(data.messages[c.id]);
+    if (raw.includes('@')) {
+      const cacheKey = c.account && c.waChat ? `${c.account}:${c.waChat}` : '';
+      const participants = Array.isArray(openwaGroupInfoCache.get(cacheKey)?.data?.participants)
+        ? openwaGroupInfoCache.get(cacheKey).data.participants
+        : [];
+      const localMap = openwaGroupMemberMap(c);
+      const idToLabel = new Map();
+      const t4ToLabel = new Map();
+      const t4Dup = new Set();
+      const addT4 = (n, lbl) => {
+        const d = fidPhoneDigits(n || '');
+        if (d.length < 4 || !lbl) return;
+        const t4 = d.slice(-4);
+        if (t4ToLabel.has(t4) && t4ToLabel.get(t4) !== lbl) t4Dup.add(t4);
+        else t4ToLabel.set(t4, lbl);
+      };
+      for (const p of participants) {
+        const masked = String(p.number || '').includes('*');
+        const num = masked ? '' : fidPhoneDigits(p.number || '');
+        const lbl = p.isSelf ? localMap.selfName : String(p.name || (p.id ? localMap.byAuthor.get(p.id) : '') || (num ? localMap.byPhone.get(num)?.name : '') || '').trim();
+        if (!lbl) continue;
+        if (p.id) idToLabel.set(String(p.id), lbl);
+        if (num) idToLabel.set(num, lbl);
+        addT4(p.number || String(p.id || '').split('@')[0], lbl);
+      }
+      const msgMids = Array.isArray(last?.mentionedIds) ? last.mentionedIds.map(x => String(x || '')) : [];
+      raw = raw.replace(/@\[已脱敏号码\s*\*{2,}([0-9]{4})\]/g, (_, t4) => {
+        for (const mid of msgMids) {
+          const hitP = participants.find(p => p && String(p.id || '') === mid);
+          if (hitP && idToLabel.has(mid)) {
+            const pt = fidPhoneDigits(hitP.number || String(hitP.id || '').split('@')[0]).slice(-4);
+            if (!pt || pt === t4) return '@' + idToLabel.get(mid);
+          }
+        }
+        if (t4ToLabel.has(t4) && !t4Dup.has(t4)) return '@' + t4ToLabel.get(t4);
+        return `@尾号 ${t4}`;
+      });
+      raw = raw.replace(/(^|[\s\u3000(\[（【])@([0-9]{5,20})(?=$|[\s\u3000,，.。!！?？:：;；)\]）】])/g, (full, pre, ds) => {
+        const lbl = idToLabel.get(ds) || (!t4Dup.has(ds.slice(-4)) ? t4ToLabel.get(ds.slice(-4)) : '');
+        return lbl ? `${pre}@${lbl}` : full;
+      });
+    }
     if (!last || last.side !== 'in' || last.revoked) return raw;
     const sender = openwaSenderLabel(last);
     if (!sender) return raw;
@@ -374,6 +416,103 @@
     const raw = openwaRawCaption(c, m);
     return openwaCleanMode() ? openwaCleanPlaceholder(raw, m) : raw;
   };
+  // Formats message body text safely (always HTML-escaped first) and renders WhatsApp group @mentions as
+  // crisp WhatsApp-style green highlight pills, resolving raw @<digits> JID user parts into readable member names.
+  function openwaCaptionHTML(c, m, caption) {
+    const raw = String(caption || '');
+    if (!raw) return '';
+    if (!c || !openwaIsGroup(c) || !raw.includes('@')) return esc(raw);
+    const cacheKey = c.account && c.waChat ? `${c.account}:${c.waChat}` : '';
+    const cached = cacheKey ? openwaGroupInfoCache.get(cacheKey)?.data : null;
+    if (!cached && cacheKey && c.account && account(c.account)?.state === 'online' && typeof openwaFetchGroupInfo === 'function') {
+      openwaFetchGroupInfo(c, { silent: true });
+    }
+    const localMap = openwaGroupMemberMap(c);
+    const idToLabel = new Map();
+    const tail4ToLabel = new Map();
+    const tail4Ambiguous = new Set();
+    const knownNames = new Set();
+    const addTail4 = (rawNum, label) => {
+      const d = fidPhoneDigits(rawNum || '');
+      if (d.length < 4 || !label) return;
+      const t4 = d.slice(-4);
+      if (tail4ToLabel.has(t4) && tail4ToLabel.get(t4) !== label) tail4Ambiguous.add(t4);
+      else tail4ToLabel.set(t4, label);
+    };
+    for (const nm of (Array.isArray(m?.mentionNames) ? m.mentionNames : [])) {
+      const clean = String(nm || '').trim();
+      if (clean) knownNames.add(clean);
+    }
+    const participants = Array.isArray(cached?.participants) ? cached.participants : [];
+    for (const p of participants) {
+      const isMaskedNum = String(p.number || '').includes('*');
+      const num = isMaskedNum ? '' : fidPhoneDigits(p.number || '');
+      const rawIdPart = String(p.id || '').split('@')[0];
+      const isSelf = Boolean(p.isSelf || (localMap.selfDigits && num && num === localMap.selfDigits));
+      const crmHit = num ? localMap.byPhone.get(num) : null;
+      const authorHit = p.id ? localMap.byAuthor.get(p.id) : '';
+      const label = isSelf
+        ? localMap.selfName
+        : (p.name || crmHit?.name || authorHit || (p.number ? (String(p.number).startsWith('+') || isMaskedNum ? String(p.number) : '+' + p.number) : ''));
+      if (label) {
+        if (p.id) idToLabel.set(String(p.id), label);
+        if (num) idToLabel.set(num, label);
+        if (rawIdPart && /^[0-9]{5,20}$/.test(rawIdPart)) idToLabel.set(rawIdPart, label);
+        addTail4(p.number || rawIdPart, label);
+        knownNames.add(label);
+      }
+    }
+    for (const [d, hit] of localMap.byPhone.entries()) {
+      if (d && hit?.name && !idToLabel.has(d)) idToLabel.set(d, hit.name);
+      if (d && hit?.name) addTail4(d, hit.name);
+    }
+    for (const [auth, nm] of localMap.byAuthor.entries()) {
+      const part = String(auth || '').split('@')[0];
+      if (auth && nm && !idToLabel.has(String(auth))) idToLabel.set(String(auth), nm);
+      if (part && nm && !idToLabel.has(part)) idToLabel.set(part, nm);
+    }
+    // Single-pass token placeholder substitution prevents double-wrapping or HTML injection.
+    const tokens = [];
+    const stash = (label, isAll = false) => {
+      const idx = tokens.length;
+      tokens.push(`<span class="wa-mention-tag${isAll ? ' is-all' : ''}">@${esc(label)}</span>`);
+      return `\u0001M${idx}\u0002`;
+    };
+    let work = raw;
+    work = work.replace(/(^|[\s\u3000(\[（【])@(所有人|everyone)(?=$|[\s\u3000,，.。!！?？:：;；)\]）】])/gi, (_, pre, word) => pre + stash(word, true));
+    // Masked-agent mode: site-api.cjs masks raw @<digits> into @[已脱敏号码 ***7812].
+    // Resolve cleanly into @<memberName> via tokenized mentionedIds or unique participant tail-4!
+    const msgMentionIds = Array.isArray(m?.mentionedIds) ? m.mentionedIds.map(x => String(x || '').trim()).filter(Boolean) : [];
+    work = work.replace(/@\[已脱敏号码\s*\*{2,}([0-9]{4})\]/g, (_, tail4) => {
+      for (const mid of msgMentionIds) {
+        const hitP = participants.find(p => p && String(p.id || '') === mid);
+        if (hitP) {
+          const pTail = fidPhoneDigits(hitP.number || String(hitP.id || '').split('@')[0]).slice(-4);
+          const lbl = idToLabel.get(mid);
+          if (lbl && (!pTail || pTail === tail4)) return stash(lbl, false);
+        }
+      }
+      if (msgMentionIds.length === 1 && idToLabel.has(msgMentionIds[0])) return stash(idToLabel.get(msgMentionIds[0]), false);
+      if (tail4ToLabel.has(tail4) && !tail4Ambiguous.has(tail4)) return stash(tail4ToLabel.get(tail4), false);
+      return stash(`尾号 ${tail4}`, false);
+    });
+    const namesSorted = [...knownNames].filter(Boolean).sort((a, b) => b.length - a.length);
+    for (const nm of namesSorted) {
+      const needle = '@' + nm;
+      if (work.includes(needle)) work = work.split(needle).join(stash(nm, false));
+    }
+    work = work.replace(/(^|[\s\u3000(\[（【])@([0-9]{5,20})(?=$|[\s\u3000,，.。!！?？:：;；)\]）】])/g, (full, pre, digitsStr) => {
+      const resolved = idToLabel.get(digitsStr);
+      if (resolved) return pre + stash(resolved, false);
+      if (msgMentionIds.length) return pre + stash(digitsStr, false);
+      return full;
+    });
+    let safe = esc(work);
+    for (let i = 0; i < tokens.length; i += 1) {
+      safe = safe.split(`\u0001M${i}\u0002`).join(tokens[i]);
+    }
+    return safe;
+  }
   // Media that cannot be had — gone from the phone, or the number is not connected — gives way to a short note.
   document.addEventListener('error', event => {
     const el = event.target, holder = el.closest?.('.openwa-media');
@@ -1166,9 +1305,10 @@
       chat = chat.replace(`<button class="button small" data-action="followup" data-id="${c.id}">${icon('CalendarPlus')}安排跟进</button>`, '')
         .replace(`<button class="icon-button mobile-profile" data-action="profile" data-id="${c.id}" aria-label="查看客户资料">${icon('ContactRound')}</button>`, '');
     }
+    const acctNumHtml = a.number ? `<span class="separator"></span><span class="openwa-chat-number">${esc(a.number)}</span>` : '';
     chat = chat
       .replace('<div class="customer-sub">', '<div class="customer-sub"><span class="wa-sub-meta">')
-      .replace('</span></div></div><div class="chat-heading-actions">', () => `</span><span class="separator"></span><span class="openwa-chat-number">${esc(a.number)}</span>${state}${source}</span>${coAgentPill}</div></div><div class="chat-heading-actions">${headExtraActions}`);
+      .replace('</span></div></div><div class="chat-heading-actions">', () => `</span>${acctNumHtml}${state}${source}</span>${coAgentPill}</div></div><div class="chat-heading-actions">${headExtraActions}`);
     if (a.state !== 'online') {
       chat = chat.replace(`${esc(a.name)} 待连接`, '发送已暂停')
         .replace('当前草稿会保留，连接后可继续处理。','草稿和聊天记录已保留。');
@@ -1641,11 +1781,8 @@
       const cacheKey = `${c.account}:${c.waChat}`;
       const acct = account(c.account);
       if (!openwaGroupInfoCache.has(cacheKey) && c.waChat && acct?.linked && acct?.state === 'online') {
-        openwaCall('GET', `group?account=${encodeURIComponent(c.account)}&chat=${encodeURIComponent(c.waChat)}`).then(res => {
-          openwaGroupInfoCache.set(cacheKey, { at: Date.now(), data: res?.ok && res.group ? res.group : null });
-          if (res?.ok && res.group && fid.waInfoOpen && ui.customer === c.id) render();
-        }).catch(() => {
-          openwaGroupInfoCache.set(cacheKey, { at: Date.now(), data: null });
+        openwaFetchGroupInfo(c, { silent: true }).then(info => {
+          if (info && fid.waInfoOpen && ui.customer === c.id) render();
         });
       }
       return;
@@ -2003,6 +2140,7 @@
           text: message.text,
           requestId: message.request,
           ...(message.quoted?.id ? { quotedMessageId: message.quoted.id } : {}),
+          ...(Array.isArray(message.mentions) && message.mentions.length ? { mentions: message.mentions } : {}),
         })
       : { status: 400, body: { error: 'no-number' } };
     const list = data.messages[c.id] || [];
@@ -2784,6 +2922,329 @@
     }
     return { selfDigits, selfName: a?.name || '当前号码', byPhone, byAuthor };
   }
+  const openwaGroupInfoPending = new Map();
+  async function openwaFetchGroupInfo(c, { refresh = false, silent = false } = {}) {
+    if (!c || !openwaIsGroup(c) || !c.account || !c.waChat) return null;
+    const cacheKey = `${c.account}:${c.waChat}`;
+    const cached = openwaGroupInfoCache.get(cacheKey);
+    const freshEnough = !refresh && cached?.data && (Date.now() - cached.at < 5 * 60 * 1000);
+    if (freshEnough) return cached.data;
+    if (!refresh && openwaGroupInfoPending.has(cacheKey)) return openwaGroupInfoPending.get(cacheKey);
+    const a = account(c.account);
+    if (a?.state !== 'online') return cached?.data || null;
+    const qs = `group?account=${encodeURIComponent(c.account)}&chat=${encodeURIComponent(c.waChat)}${refresh ? '&refresh=1' : ''}`;
+    const promise = openwaCall('GET', qs).then(answer => {
+      openwaGroupInfoPending.delete(cacheKey);
+      if (answer.status !== 200 || !answer.body?.ok) return cached?.data || null;
+      const info = answer.body;
+      openwaGroupInfoCache.set(cacheKey, { at: Date.now(), data: info });
+      if (info.name) {
+        c.waName = info.name;
+        if (!c.nameManual && c.name !== info.name) {
+          c.name = info.name;
+          c.initials = initial(info.name);
+          persist();
+        }
+      }
+      if (openwaMentionState.open && openwaMentionState.customerId === c.id) openwaMentionRender();
+      if (silent && ui.view === 'inbox' && ui.customer === c.id && fid.chatOpen) openwaRefresh();
+      return info;
+    }).catch(() => {
+      openwaGroupInfoPending.delete(cacheKey);
+      return cached?.data || null;
+    });
+    openwaGroupInfoPending.set(cacheKey, promise);
+    return promise;
+  }
+
+  // ---- WhatsApp Group "@" Mention Picker ----
+  // Typing "@" in any group chat composer opens a WhatsApp-Web-aligned mention popup above the input bar.
+  // Supports "@所有人" (all group participants) + individual members (with avatars, names, roles, and instant filter),
+  // full keyboard navigation (↑↓, Enter/Tab/Ctrl+Enter, Esc), and PII-safe token resolution on the server.
+  const openwaMentionState = { open: false, customerId: '', query: '', start: 0, end: 0, idx: 0, items: [] };
+  const openwaMentionDraft = new Map(); // customerId -> Map<displayLabel, { id, display, all? }>
+
+  function openwaMentionEnsureEl() {
+    let el = document.getElementById('wa-mention-pop');
+    if (el) return el;
+    el = document.createElement('div');
+    el.id = 'wa-mention-pop';
+    el.className = 'wa-mention-pop';
+    el.hidden = true;
+    el.setAttribute('role', 'listbox');
+    el.setAttribute('aria-label', '提及群成员');
+    document.body.appendChild(el);
+    el.addEventListener('mousedown', ev => {
+      const row = ev.target.closest('[data-wa-mention-idx]');
+      if (!row) return;
+      ev.preventDefault();
+      openwaMentionPick(Number(row.dataset.waMentionIdx));
+    });
+    return el;
+  }
+
+  function openwaMentionClose() {
+    openwaMentionState.open = false;
+    openwaMentionState.items = [];
+    const el = document.getElementById('wa-mention-pop');
+    if (el) el.hidden = true;
+  }
+
+  function openwaGroupMentionMembers(c) {
+    if (!c || !openwaIsGroup(c)) return { members: [], loading: false };
+    const cacheKey = `${c.account}:${c.waChat}`;
+    const cached = openwaGroupInfoCache.get(cacheKey)?.data || null;
+    const loading = openwaGroupInfoPending.has(cacheKey);
+    const localMap = openwaGroupMemberMap(c);
+    const out = [];
+    const seen = new Set();
+    const pushMember = m => {
+      const key = m.id || m.num || m.displayName;
+      if (!key || seen.has(key)) return;
+      seen.add(key);
+      out.push(m);
+    };
+    if (cached?.participants?.length) {
+      for (const p of cached.participants) {
+        const isMaskedNum = String(p.number || '').includes('*');
+        const num = isMaskedNum ? '' : fidPhoneDigits(p.number || '');
+        const tail4 = fidPhoneDigits(p.number || '').slice(-4);
+        const isSelf = Boolean(p.isSelf || (localMap.selfDigits && num && num === localMap.selfDigits));
+        if (isSelf) continue;
+        const crmHit = num ? localMap.byPhone.get(num) : null;
+        const authorHit = p.id ? localMap.byAuthor.get(p.id) : '';
+        const phoneStr = p.number
+          ? (String(p.number).startsWith('+') || isMaskedNum ? String(p.number) : '+' + p.number)
+          : '';
+        const displayName = String(p.name || crmHit?.name || authorHit || phoneStr || (p.id ? String(p.id).split('@')[0] : '群成员')).trim();
+        pushMember({
+          id: p.id || (num ? `${num}@c.us` : ''),
+          num,
+          tail4,
+          phoneStr,
+          displayName,
+          role: p.role || 'member',
+        });
+      }
+    } else {
+      // Fallback before /api/wa/group resolves: derive active group speakers from message history.
+      for (const m of (data.messages[c.id] || [])) {
+        if (!m || m.side !== 'in') continue;
+        const isMaskedNum = String(m.senderPhone || '').includes('*');
+        const num = isMaskedNum ? '' : fidPhoneDigits(m.senderPhone || '');
+        const tail4 = fidPhoneDigits(m.senderPhone || '').slice(-4);
+        const id = String(m.author || '').trim() || (num ? num + '@c.us' : '');
+        const phoneStr = m.senderPhone ? (String(m.senderPhone).startsWith('+') || isMaskedNum ? String(m.senderPhone) : '+' + m.senderPhone) : '';
+        const displayName = String(m.senderName || phoneStr || (id ? id.split('@')[0] : '')).trim();
+        if (!id || !displayName) continue;
+        pushMember({ id, num, tail4, phoneStr, displayName, role: 'member' });
+      }
+    }
+    return { members: out, loading };
+  }
+
+  function openwaMentionRender() {
+    const box = $('#composer-text');
+    const c = selectedCustomer();
+    if (!box || !c || !openwaIsGroup(c) || ui.view !== 'inbox') { openwaMentionClose(); return; }
+    const val = box.value;
+    const caret = typeof box.selectionStart === 'number' ? box.selectionStart : val.length;
+    const before = val.slice(0, caret);
+    const match = /(^|[\s\u3000(\[（【])@([^\s@\n]{0,40})$/.exec(before);
+    if (!match) { openwaMentionClose(); return; }
+    const query = match[2] || '';
+    const start = caret - query.length - 1;
+    const cacheKey = `${c.account}:${c.waChat}`;
+    if (!openwaGroupInfoCache.has(cacheKey) && c.waChat && account(c.account)?.state === 'online') {
+      openwaFetchGroupInfo(c, { silent: false });
+    }
+    const { members, loading } = openwaGroupMentionMembers(c);
+    const q = query.trim().toLowerCase();
+    const qd = q.replace(/\D/g, '');
+    const items = [];
+    if (!q || '所有人'.includes(q) || 'all'.startsWith(q) || 'everyone'.startsWith(q)) {
+      items.push({ all: true, id: '__all__', displayName: '所有人', sub: '提及此聊天中的所有成员' });
+    }
+    for (const m of members) {
+      if (q) {
+        const ok = m.displayName.toLowerCase().includes(q)
+          || m.phoneStr.toLowerCase().includes(q)
+          || (qd.length >= 2 && (m.num ? m.num.includes(qd) : (m.tail4 && m.tail4.includes(qd))));
+        if (!ok) continue;
+      }
+      items.push(m);
+      if (items.length >= 30) break;
+    }
+    const menu = openwaMentionEnsureEl();
+    openwaMentionState.open = true;
+    openwaMentionState.customerId = c.id;
+    openwaMentionState.query = query;
+    openwaMentionState.start = start;
+    openwaMentionState.end = caret;
+    openwaMentionState.items = items;
+    if (openwaMentionState.idx >= items.length) openwaMentionState.idx = 0;
+
+    const tones = ['jade', 'blue', 'purple', 'peach', 'gold', 'slate'];
+    const rowsHtml = items.length ? items.map((it, idx) => {
+      const act = idx === openwaMentionState.idx;
+      if (it.all) {
+        return `<button type="button" class="wa-mention-row is-all${act ? ' is-active' : ''}" data-wa-mention-idx="${idx}" role="option" aria-selected="${act}">
+          <span class="wa-mention-all-av" aria-hidden="true">${icon('UsersRound')}</span>
+          <span class="wa-mention-main">
+            <strong class="wa-mention-name">所有人</strong>
+            <small class="wa-mention-sub">提及此聊天中的所有成员${members.length ? `（${members.length} 人）` : ''}</small>
+          </span>
+        </button>`;
+      }
+      let h = 0;
+      const k = it.num || it.id || it.displayName;
+      for (let i = 0; i < k.length; i += 1) h = (h * 31 + k.charCodeAt(i)) >>> 0;
+      const memberChat = (it.id && String(it.id).startsWith('wac_'))
+        ? it.id
+        : openwaSenderChatId({ author: it.id, senderPhone: it.num });
+      const av = avatar({
+        name: it.displayName,
+        color: tones[h % tones.length],
+        ...(c.account && memberChat ? { account: c.account, waChat: memberChat } : {}),
+      }, 'small');
+      const roleTag = it.role === 'owner' ? '<span class="wa-mention-role is-owner">群主</span>'
+        : it.role === 'admin' ? '<span class="wa-mention-role is-admin">管理员</span>' : '';
+      const subText = it.phoneStr && it.phoneStr !== it.displayName ? it.phoneStr : '';
+      return `<button type="button" class="wa-mention-row${act ? ' is-active' : ''}" data-wa-mention-idx="${idx}" role="option" aria-selected="${act}">
+        ${av}
+        <span class="wa-mention-main">
+          <span class="wa-mention-name-row"><strong class="wa-mention-name">${esc(it.displayName)}</strong>${roleTag}</span>
+          ${subText ? `<small class="wa-mention-sub">${esc(subText)}</small>` : ''}
+        </span>
+      </button>`;
+    }).join('') : `<div class="wa-mention-empty">${loading ? '正在加载群成员…' : '没有匹配的群成员'}</div>`;
+
+    menu.innerHTML = `<div class="wa-mention-hd"><span>提及群成员</span><small>↑↓选择 · Enter填入 · Esc关闭</small></div><div class="wa-mention-list">${rowsHtml}</div>`;
+    paintIcons(menu);
+    const comp = box.closest('.composer') || box;
+    const compR = comp.getBoundingClientRect();
+    const boxR = box.getBoundingClientRect();
+    const w = Math.min(340, Math.max(272, Math.min(boxR.width, window.innerWidth - 24)));
+    menu.style.width = `${Math.round(w)}px`;
+    menu.style.left = `${Math.max(12, Math.min(window.innerWidth - w - 12, Math.round(boxR.left)))}px`;
+    menu.style.bottom = `${Math.max(12, Math.round(window.innerHeight - compR.top + 8))}px`;
+    menu.hidden = false;
+  }
+
+  function openwaMentionHighlight() {
+    const menu = document.getElementById('wa-mention-pop');
+    if (!menu) return;
+    const rows = [...menu.querySelectorAll('[data-wa-mention-idx]')];
+    rows.forEach((r, i) => {
+      const act = i === openwaMentionState.idx;
+      r.classList.toggle('is-active', act);
+      r.setAttribute('aria-selected', String(act));
+      if (act) r.scrollIntoView({ block: 'nearest' });
+    });
+  }
+
+  function openwaMentionPick(idx) {
+    const item = openwaMentionState.items[idx];
+    const box = $('#composer-text');
+    const c = selectedCustomer();
+    const { start, end } = openwaMentionState;
+    openwaMentionClose();
+    if (!item || !box || !c) return;
+    const label = item.all ? '所有人' : item.displayName;
+    const insert = `@${label} `;
+    const val = box.value;
+    const nextVal = val.slice(0, start) + insert + val.slice(end);
+    let bag = openwaMentionDraft.get(c.id);
+    if (!bag) { bag = new Map(); openwaMentionDraft.set(c.id, bag); }
+    bag.set(label, { id: item.id, display: label, all: Boolean(item.all) });
+    box.value = nextVal;
+    const nextPos = start + insert.length;
+    box.dispatchEvent(new Event('input', { bubbles: true }));
+    box.focus({ preventScroll: true });
+    try { box.setSelectionRange(nextPos, nextPos); } catch {}
+  }
+
+  function openwaCollectOutgoingMentions(c, text) {
+    if (!c || !openwaIsGroup(c) || !String(text || '').includes('@')) return { mentions: [], mentionNames: [] };
+    const bag = openwaMentionDraft.get(c.id);
+    const mentions = [];
+    const seen = new Set();
+    const mentionNames = [];
+    const addEntry = (id, display, all = false) => {
+      if (!id || seen.has(id)) return;
+      seen.add(id);
+      mentions.push({ id, display, ...(all ? { all: true } : {}) });
+    };
+    const expandAll = () => {
+      const { members } = openwaGroupMentionMembers(c);
+      for (const m of members) addEntry(m.id, '所有人', true);
+    };
+    if (/(^|[\s\u3000])@(所有人|everyone)(?=$|[\s\u3000,，.。!！?？])/i.test(text)) {
+      expandAll();
+      mentionNames.push('所有人');
+    }
+    if (bag && bag.size) {
+      for (const [display, entry] of bag.entries()) {
+        if (!text.includes('@' + display)) continue;
+        if (entry.all) {
+          expandAll();
+          if (!mentionNames.includes('所有人')) mentionNames.push('所有人');
+        } else {
+          addEntry(entry.id, display, false);
+          if (!mentionNames.includes(display)) mentionNames.push(display);
+        }
+      }
+    }
+    return { mentions, mentionNames };
+  }
+
+  function openwaMentionsMatchEcho(m, echoText) {
+    if (!m || !Array.isArray(m.mentionNames) || !m.mentionNames.length) return false;
+    const norm = s => String(s || '').trim().replace(/@[^\s@\u3000]+/g, '@_');
+    return norm(m.text) === norm(echoText);
+  }
+
+  document.addEventListener('input', event => {
+    if (event.target?.id === 'composer-text') openwaMentionRender();
+  });
+  document.addEventListener('click', event => {
+    if (event.target?.id === 'composer-text') { openwaMentionRender(); return; }
+    if (openwaMentionState.open && !event.target?.closest?.('#wa-mention-pop, [data-action="waInsertMention"]')) {
+      openwaMentionClose();
+    }
+  });
+  document.addEventListener('focusout', event => {
+    if (event.target?.id === 'composer-text' && openwaMentionState.open) {
+      setTimeout(openwaMentionClose, 120);
+    }
+  });
+  document.addEventListener('keydown', event => {
+    if (!openwaMentionState.open || event.target?.id !== 'composer-text') return;
+    const len = openwaMentionState.items.length;
+    if (event.key === 'Escape') {
+      event.preventDefault();
+      event.stopImmediatePropagation();
+      openwaMentionClose();
+      return;
+    }
+    if (!len) return;
+    if (event.key === 'ArrowDown') {
+      event.preventDefault();
+      event.stopImmediatePropagation();
+      openwaMentionState.idx = (openwaMentionState.idx + 1) % len;
+      openwaMentionHighlight();
+    } else if (event.key === 'ArrowUp') {
+      event.preventDefault();
+      event.stopImmediatePropagation();
+      openwaMentionState.idx = (openwaMentionState.idx - 1 + len) % len;
+      openwaMentionHighlight();
+    } else if ((event.key === 'Enter' || event.key === 'Tab') && !event.isComposing && event.keyCode !== 229) {
+      event.preventDefault();
+      event.stopImmediatePropagation();
+      if (typeof aiLoneReset === 'function') aiLoneReset();
+      openwaMentionPick(openwaMentionState.idx);
+    }
+  }, true);
   function openwaOpenGroupInfo(customerId, { refresh = false } = {}) {
     const c = customer(customerId) || selectedCustomer();
     if (!c || !openwaIsGroup(c)) return;
@@ -4422,14 +4883,33 @@
   }
   document.addEventListener('contextmenu', event => {
     const bubble = event.target.closest?.('#messages .message-row .message-bubble');
-    if (!bubble) return;
+    if (bubble) {
+      if (window.getSelection()?.toString().trim()) return;
+      const row = bubble.closest('.message-row'), c = selectedCustomer();
+      if (openwaIsMsgSelectMode(c)) { event.preventDefault(); return; }
+      const m = c && (data.messages[c.id] || []).find(item => item.id === row?.dataset.msgId || (row?.dataset.waId && item.wa === row.dataset.waId));
+      if (!c || !m) return;
+      event.preventDefault();
+      if (typeof lcChatMenuClose === 'function') lcChatMenuClose();
+      openwaReactBarOpen(c, m, event.clientX, event.clientY, bubble);
+      return;
+    }
+    // Right-click on any blank area of the open chat canvas opens the WhatsApp-Web-style chat action menu.
+    const inMessages = event.target.closest?.('#messages');
+    const inPane = !inMessages && event.target.closest?.('.chat-pane:not(.fid-chat-blank)');
+    if (!inMessages && !inPane) return;
+    if (inPane && event.target.closest?.('.chat-head, .composer, .wa-info-pane, .wa-chat-search-bar, .wa-msg-select-bar, .wa-pinned-banner, .source-strip, .connection-banner, .lc-snooze-bar, input, textarea, select, button, a')) return;
     if (window.getSelection()?.toString().trim()) return;
-    const row = bubble.closest('.message-row'), c = selectedCustomer();
-    if (openwaIsMsgSelectMode(c)) { event.preventDefault(); return; }
-    const m = c && (data.messages[c.id] || []).find(item => item.id === row?.dataset.msgId || (row?.dataset.waId && item.wa === row.dataset.waId));
-    if (!c || !m) return;
+    const c = selectedCustomer();
+    if (!c || !fid.chatOpen) return;
     event.preventDefault();
-    openwaReactBarOpen(c, m, event.clientX, event.clientY, bubble);
+    openwaReactBarClose();
+    openwaReactDetailClose();
+    openwaEmojiClose();
+    openwaMentionClose();
+    if (typeof lcChatMenuOpen === 'function') {
+      lcChatMenuOpen(c, event.clientX, event.clientY, { canvas: true });
+    }
   });
   // Touch long-press on message bubbles opens the WhatsApp reaction & action menu on mobile devices (no hover/right-click).
   {
@@ -5070,7 +5550,8 @@
     if (captionChanged) delete item.to;
     const to = item.to || c.waChat || digits + '@c.us';
     item.to = to;
-    const details = JSON.stringify({ account: c.account, to, requestId: item.request, name: item.file.name, type: item.file.type, caption });
+    const { mentions: capMentions } = caption ? openwaCollectOutgoingMentions(c, caption) : { mentions: [] };
+    const details = JSON.stringify({ account: c.account, to, requestId: item.request, name: item.file.name, type: item.file.type, caption, ...(capMentions.length ? { mentions: capMentions } : {}) });
     let answer;
     try {
       if (item.materialId) {
@@ -5220,6 +5701,7 @@
     const text = el.value.trim(), held = openwaFiles.get(c.id);
     if (!text && !held) return;
     openwaEmojiClose();
+    openwaMentionClose();
     const d = draft(c), outgoing = d.translated && d.source === text ? d.translated : text;
     // With files attached, the text is the caption of the first: they go out together.
     if (held) return openwaSendFiles(c, held, text, outgoing);
@@ -5227,9 +5709,11 @@
     if (typeof aiClearCandidates === 'function') aiClearCandidates(c.id, false);
     const reply = openwaReplyMap.get(c.id) || null;
     if (reply) openwaReplyMap.delete(c.id);
+    const { mentions, mentionNames } = openwaCollectOutgoingMentions(c, outgoing);
+    if (mentions.length) openwaMentionDraft.delete(c.id);
     // Raw outbound sends skip translation only when already written in the reading language; pasted/typed foreign
     // text and replies put into the customer's language are translated back into the reading language after sending (plan 066).
-    const message = { id: nextId('m'), side: 'out', text: outgoing, time: openwaClock(), at: Date.now(), request: nextId('r'), status: 'sending', ...(reply ? { quoted: { id: reply.id, localId: reply.localId, side: reply.side, sender: reply.sender, body: reply.body } } : {}), ...(outgoing === text && aiLikelyInReadLanguage(outgoing, aiSettings().readLanguage) ? { translatedTo: aiSettings().readLanguage } : {}) };
+    const message = { id: nextId('m'), side: 'out', text: outgoing, time: openwaClock(), at: Date.now(), request: nextId('r'), status: 'sending', ...(mentions.length ? { mentions, mentionNames } : {}), ...(reply ? { quoted: { id: reply.id, localId: reply.localId, side: reply.side, sender: reply.sender, body: reply.body } } : {}), ...(outgoing === text && aiLikelyInReadLanguage(outgoing, aiSettings().readLanguage) ? { translatedTo: aiSettings().readLanguage } : {}) };
     (data.messages[c.id] ??= conversationMessages(c)).push(message);
     Object.assign(c, { preview: outgoing, last: message.time, lastAt: message.at, unread: 0 });
     ui.drafts[c.id] = { text: '', translated: '', source: '' };
@@ -5785,9 +6269,10 @@
       // What this page sent comes back through the feed: it is the message that is still waiting for its answer, or
       // the one whose answer never came (结果待确认: the page was closed while it was on its way, or the answer was
       // lost) — taken for another message, the reply would show twice (plan 075).
-      const mine = list.find(m => m.side === 'out' && !m.wa && ['sending', 'unknown'].includes(m.status) && m.text === e.text);
+      const mine = list.find(m => m.side === 'out' && !m.wa && ['sending', 'unknown'].includes(m.status) && (m.text === e.text || openwaMentionsMatchEcho(m, e.text)));
       if (mine) {
         Object.assign(mine, { wa: e.id, status: e.status || 'sent' });
+        if (Array.isArray(e.mentionedIds) && e.mentionedIds.length && !mine.mentionedIds) mine.mentionedIds = e.mentionedIds;
         if (e.quoted && !mine.quoted) mine.quoted = e.quoted;
         if (e.forwarded) mine.forwarded = true;
         if (!isGroup && e.adReferral) {
@@ -5797,7 +6282,7 @@
         return true;
       }
     }
-    const message = { id: nextId('m'), side: e.fromMe ? 'out' : 'in', text, time: openwaClock(e.at), at: e.at, wa: e.id, type: e.type, ...(e.media?.name ? { file: e.media.name } : {}), ...(!isGroup && e.adReferral ? { adReferral: e.adReferral } : {}), ...(e.quoted ? { quoted: e.quoted } : {}), ...(e.forwarded ? { forwarded: true } : {}), ...(isGroup && !e.fromMe && e.senderName ? { senderName: e.senderName } : {}), ...(isGroup && !e.fromMe && e.senderPhone ? { senderPhone: e.senderPhone } : {}), ...(isGroup && !e.fromMe && e.author ? { author: e.author } : {}), ...(e.fromMe ? { status: e.status || 'sent' } : {}) };
+    const message = { id: nextId('m'), side: e.fromMe ? 'out' : 'in', text, time: openwaClock(e.at), at: e.at, wa: e.id, type: e.type, ...(e.media?.name ? { file: e.media.name } : {}), ...(!isGroup && e.adReferral ? { adReferral: e.adReferral } : {}), ...(e.quoted ? { quoted: e.quoted } : {}), ...(Array.isArray(e.mentionedIds) && e.mentionedIds.length ? { mentionedIds: e.mentionedIds } : {}), ...(e.forwarded ? { forwarded: true } : {}), ...(isGroup && !e.fromMe && e.senderName ? { senderName: e.senderName } : {}), ...(isGroup && !e.fromMe && e.senderPhone ? { senderPhone: e.senderPhone } : {}), ...(isGroup && !e.fromMe && e.author ? { author: e.author } : {}), ...(e.fromMe ? { status: e.status || 'sent' } : {}) };
     if (!isGroup && e.adReferral) openwaApplyAdReferral(c, e.adReferral);
     // A file this page is sending comes through the feed before the server has answered: it is the page's own
     // message, marked like everything the page sends.
@@ -5855,11 +6340,11 @@
   function openwaFlushStale() {
     if (!openwaStale) return;
     setTimeout(() => {
-      if (openwaStale && !document.querySelector('.chat-menu, .msg-action-wrap')) openwaRefresh();
+      if (openwaStale && !document.querySelector('.chat-menu, .msg-action-wrap, #wa-mention-pop:not([hidden])')) openwaRefresh();
     }, 0);
   }
   function openwaRefresh() {
-    if (openwaComposing || document.activeElement?.id === 'chat-name-input' || document.querySelector('.chat-menu, .msg-action-wrap')) return void (openwaStale = true);
+    if (openwaComposing || document.activeElement?.id === 'chat-name-input' || document.querySelector('.chat-menu, .msg-action-wrap, #wa-mention-pop:not([hidden])')) return void (openwaStale = true);
     const chosenFrom = document.activeElement?.tagName === 'SELECT' && document.activeElement.closest('.lc-chat-strip, .source-strip, .composer-tools');
     if (chosenFrom && openwaHold !== -1) {
       openwaHold ||= setTimeout(() => {
@@ -6606,6 +7091,20 @@
     openwaCancelReply:()=>openwaCancelReply(),
     openwaShowStarred:id=>openwaShowStarred(id),
     openwaGroupInfo:id=>openwaOpenGroupInfo(id),
+    waInsertMention: () => {
+      const c = selectedCustomer(), box = $('#composer-text');
+      if (!c || !openwaIsGroup(c) || !box) return;
+      const start = typeof box.selectionStart === 'number' ? box.selectionStart : box.value.length;
+      const end = typeof box.selectionEnd === 'number' ? box.selectionEnd : start;
+      const prevCh = start > 0 ? box.value[start - 1] : '';
+      const prefix = prevCh && !/[\s\u3000(\[（【]/.test(prevCh) ? ' @' : '@';
+      box.value = box.value.slice(0, start) + prefix + box.value.slice(end);
+      const pos = start + prefix.length;
+      box.focus({ preventScroll: true });
+      try { box.setSelectionRange(pos, pos); } catch {}
+      box.dispatchEvent(new Event('input', { bubbles: true }));
+      openwaMentionRender();
+    },
     openwaToggleBlock:id=>openwaToggleBlock(id),
     openwaImportWaLabels:()=>openwaImportWaLabels('group'),
     openwaImportWaLabelsToTags:()=>openwaImportWaLabels('tag'),

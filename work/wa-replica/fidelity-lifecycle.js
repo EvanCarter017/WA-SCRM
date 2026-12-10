@@ -1632,27 +1632,34 @@
   };
   let lcChatMenuLastW = innerWidth;
   // The menu at a place on the screen (kept inside it), with the focus on its item.
-  function lcChatMenuOpen(c, x, y) {
+  // opts.canvas = true opens the WhatsApp-Web-style blank chat canvas context menu (with search/select messages/close chat).
+  function lcChatMenuOpen(c, x, y, opts = {}) {
     lcChatMenuClose();
     lcChatMenuOpenedAt = Date.now();
+    const isCanvas = Boolean(opts?.canvas);
     const mobile = matchMedia('(max-width:760px)').matches;
     const menu = document.createElement('div');
-    menu.className = 'chat-menu' + (mobile ? ' is-sheet' : '');
+    menu.className = 'chat-menu' + (isCanvas ? ' is-canvas-menu' : '') + (mobile ? ' is-sheet' : '');
     menu.setAttribute('role', 'menu');
-    menu.setAttribute('aria-label', `${c.name}的会话`);
+    menu.setAttribute('aria-label', isCanvas ? `${c.name}的聊天区操作` : `${c.name}的会话`);
     const isGroup = openwaIsGroup(c);
     const hasUnread = Number(c.unread) > 0;
+    const starCount = (data.messages[c.id] || []).filter(m => m && m.starred && !m.revoked).length;
     menu.innerHTML = (mobile ? `<span class="wa-sheet-handle" aria-hidden="true"></span><div class="chat-menu-head"><strong>${esc(c.name)}</strong><small>${esc(isGroup ? 'WhatsApp 群聊' : (c.phone || ''))}</small></div>` : '')
       + `<button type="button" class="chat-menu-item" role="menuitem" data-info-chat="${esc(c.id)}">${icon(isGroup ? 'UsersRound' : 'UserRoundPlus')}${isGroup ? '群组信息' : '联系人信息'}</button>`
-      + `<button type="button" class="chat-menu-item" role="menuitem" data-archive-chat="${esc(c.id)}">${icon('Archive')}${c.archived ? '取消归档' : '归档聊天'}</button>`
+      + (isCanvas ? `<button type="button" class="chat-menu-item" role="menuitem" data-search-chat="${esc(c.id)}">${icon('Search')}搜索消息</button>` : '')
+      + (isCanvas ? `<button type="button" class="chat-menu-item" role="menuitem" data-select-msgs-chat="${esc(c.id)}">${icon('CheckCircle2')}选择消息</button>` : '')
       + `<button type="button" class="chat-menu-item" role="menuitem" data-mute-chat="${esc(c.id)}">${icon(c.muted ? 'Bell' : 'BellOff')}${c.muted ? '取消静音' : '静音通知'}</button>`
       + `<button type="button" class="chat-menu-item" role="menuitem" data-pin-chat="${esc(c.id)}">${icon(c.pinned ? 'PinOff' : 'Pin')}${c.pinned ? '取消置顶' : '置顶'}</button>`
       + `<button type="button" class="chat-menu-item" role="menuitem" data-unread-chat="${esc(c.id)}">${icon('Mail')}${hasUnread ? '标记为已读' : '标记为未读'}</button>`
       + (isGroup ? '' : `<button type="button" class="chat-menu-item" role="menuitem" data-star-chat="${esc(c.id)}">${icon('Heart')}${c.star ? '移出“特别关注”' : '添加到“特别关注”'}</button>`)
-      + (isGroup ? '' : `<button type="button" class="chat-menu-item" role="menuitem" data-group-chat="${esc(c.id)}">${icon('Layers')}更改列表</button>`)
+      + (isGroup ? '' : `<button type="button" class="chat-menu-item" role="menuitem" data-group-chat="${esc(c.id)}">${icon('Layers')}${isCanvas ? '添加到列表' : '更改列表'}</button>`)
       + (isGroup ? '' : `<button type="button" class="chat-menu-item" role="menuitem" data-tag-chat="${esc(c.id)}">${icon('Tag')}设置标签</button>`)
-      + (isGroup ? '' : `<button type="button" class="chat-menu-item" role="menuitem" data-select-chat="${esc(c.id)}">${icon('CheckCircle2')}多选会话</button>`)
+      + (isCanvas ? `<button type="button" class="chat-menu-item" role="menuitem" data-starred-msgs-chat="${esc(c.id)}">${icon('Star')}已加星标消息${starCount ? ` (${starCount})` : ''}</button>` : '')
+      + `<button type="button" class="chat-menu-item" role="menuitem" data-archive-chat="${esc(c.id)}">${icon('Archive')}${c.archived ? '取消归档' : '归档聊天'}</button>`
+      + (!isCanvas && !isGroup ? `<button type="button" class="chat-menu-item" role="menuitem" data-select-chat="${esc(c.id)}">${icon('CheckCircle2')}多选会话</button>` : '')
       + (!isGroup && (lcAwaitingReply(c) || lcIsRecontact(c)) ? `<button type="button" class="chat-menu-item" role="menuitem" data-ack-chat="${esc(c.id)}">${icon('Check')}标为无需回复</button>` : '')
+      + (isCanvas ? `<button type="button" class="chat-menu-item" role="menuitem" data-close-chat="${esc(c.id)}">${icon('XCircle')}关闭聊天</button>` : '')
       + `<div class="chat-menu-sep" role="separator"></div>`
       + (isGroup ? '' : `<button type="button" class="chat-menu-item${c.blocked ? '' : ' is-danger'}" role="menuitem" data-block-chat="${esc(c.id)}">${icon('Ban')}${c.blocked ? '取消拉黑' : '拉黑'}</button>`)
       + `<button type="button" class="chat-menu-item" role="menuitem" data-clear-chat="${esc(c.id)}">${icon('Eraser')}清空聊天</button>`
@@ -1669,8 +1676,14 @@
     paintIcons(menu);
     if (!mobile) {
       const box = menu.getBoundingClientRect();
-      menu.style.left = `${Math.max(8, Math.min(x, innerWidth - box.width - 8))}px`;
-      menu.style.top = `${Math.max(8, Math.min(y, innerHeight - box.height - 8))}px`;
+      const pad = 12;
+      const left = Math.max(pad, Math.min(x, innerWidth - box.width - pad));
+      const fitsBelow = y + box.height + pad <= innerHeight;
+      const top = fitsBelow
+        ? Math.max(pad, y)
+        : Math.max(pad, Math.min(y - box.height, innerHeight - box.height - pad));
+      menu.style.left = `${Math.round(left)}px`;
+      menu.style.top = `${Math.round(top)}px`;
     }
     menu.querySelector('button')?.focus({ preventScroll: true });
   }
@@ -2016,6 +2029,38 @@
       render();
       return;
     }
+    const searchItem = event.target.closest?.('[data-search-chat]');
+    if (searchItem) {
+      lcChatMenuClose();
+      if (!fid.waChatSearchOpen) fidActions.waToggleChatSearch?.();
+      else $('#wa-chat-search-input')?.focus();
+      return;
+    }
+    const selMsgsItem = event.target.closest?.('[data-select-msgs-chat]');
+    if (selMsgsItem) {
+      const c = customer(selMsgsItem.dataset.selectMsgsChat) || selectedCustomer();
+      lcChatMenuClose();
+      if (c && typeof openwaEnterMsgSelect === 'function') openwaEnterMsgSelect(c);
+      return;
+    }
+    const starredItem = event.target.closest?.('[data-starred-msgs-chat]');
+    if (starredItem) {
+      const id = starredItem.dataset.starredMsgsChat;
+      lcChatMenuClose();
+      if (typeof openwaShowStarred === 'function') openwaShowStarred(id);
+      return;
+    }
+    const closeChatItem = event.target.closest?.('[data-close-chat]');
+    if (closeChatItem) {
+      lcChatMenuClose();
+      if (typeof openwaExitMsgSelect === 'function') openwaExitMsgSelect(false);
+      fid.chatOpen = false;
+      fid.waInfoOpen = false;
+      fid.waChatSearchOpen = false;
+      ui.mobileChat = false;
+      render();
+      return;
+    }
     const archItem = event.target.closest?.('[data-archive-chat]');
     if (archItem) return lcToggleArchiveChat(archItem.dataset.archiveChat);
     const muteItem = event.target.closest?.('[data-mute-chat]');
@@ -2047,15 +2092,17 @@
     const menu = document.querySelector('.chat-menu');
     if (!menu || event.key !== 'Escape') return;
     event.preventDefault();
-    const id = menu.querySelector('[data-pin-chat]').dataset.pinChat;
+    const isCanvas = menu.classList.contains('is-canvas-menu');
+    const id = menu.querySelector('[data-pin-chat]')?.dataset?.pinChat || '';
     lcChatMenuClose();
-    [...document.querySelectorAll('#conversation-list .conversation[data-id]')].find(row => row.dataset.id === id)?.focus();
+    if (isCanvas) $('#composer-text')?.focus({ preventScroll: true });
+    else if (id) [...document.querySelectorAll('#conversation-list .conversation[data-id]')].find(row => row.dataset.id === id)?.focus();
   });
   addEventListener('scroll', event => {
     if (event.target?.closest?.('.chat-menu') || matchMedia('(max-width:760px)').matches) return;
     if (!document.querySelector('.chat-menu')) return;
     const t = event.target;
-    if (t !== document && t !== document.documentElement && t !== document.body && t?.id !== 'conversation-list') return;
+    if (t !== document && t !== document.documentElement && t !== document.body && t?.id !== 'conversation-list' && t?.id !== 'messages') return;
     if (Date.now() - lcChatMenuOpenedAt < 250 || Date.now() < (window.__waIgnoreMenuScrollUntil || 0)) return;
     lcChatMenuClose();
   }, true);

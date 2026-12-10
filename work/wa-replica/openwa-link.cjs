@@ -345,6 +345,9 @@ function present({ seq, account, name, at, body }) {
     const authorNum = author ? (/^([0-9]{5,20})@c\.us$/.exec(author)?.[1] || '') : '';
     const senderName = isGroup && !fromMe ? String(d.contact?.name || d.contact?.pushName || d.notifyName || '').trim() : '';
     const senderPhone = isGroup && !fromMe ? (digits(d.senderPhone) || authorNum) : '';
+    const mentionedIds = Array.isArray(d.mentionedIds)
+      ? [...new Set(d.mentionedIds.map(x => String(x || '').trim()).filter(x => DIRECT_CHAT.test(x)))].slice(0, 100)
+      : [];
     return {
       ...event, kind: 'message', id: String(d.id || ''), chat, fromMe, type: String(d.type || 'text'), text: String(d.body || ''),
       at: Number(d.timestamp) > 0 ? Number(d.timestamp) * 1000 : Date.parse(at),
@@ -357,6 +360,7 @@ function present({ seq, account, name, at, body }) {
       ...(author ? { author } : {}),
       ...(adReferral ? { adReferral } : {}),
       ...(quoted ? { quoted } : {}),
+      ...(mentionedIds.length ? { mentionedIds } : {}),
       ...(d.isForwarded === true ? { forwarded: true } : {}),
       // Fetched while catching up, not delivered as it happened: the page takes it over without treating it as news.
       ...(name === 'sync.message' ? { history: true } : {}),
@@ -693,10 +697,15 @@ function create({ dir, siteId, site, now = () => Date.now(), sync = { every: SYN
     return list[0];
   }
   const sessionName = account => `${siteId}-${account}`;
-  const view = (account, session, missing = 'missing') => ({
-    account, state: session ? STATES[session.status] || 'offline' : missing, phone: digits(session?.phone), name: String(session?.pushName || ''),
-    error: String(session?.lastError || ''), restricted: Boolean(session?.restriction),
-  });
+  const accountPhones = new Map();
+  const view = (account, session, missing = 'missing') => {
+    const ph = digits(session?.phone);
+    if (ph) accountPhones.set(account, ph);
+    return {
+      account, state: session ? STATES[session.status] || 'offline' : missing, phone: ph, name: String(session?.pushName || ''),
+      error: String(session?.lastError || ''), restricted: Boolean(session?.restriction),
+    };
+  };
 
   // ---- the media of a message ----
   const mediaDir = path.join(dir, `wa-media-${siteId}`);
@@ -835,10 +844,63 @@ function create({ dir, siteId, site, now = () => Date.now(), sync = { every: SYN
         ...(vm.bodyMasking && typeof out.quoted.body === 'string' ? { body: piiGuard.maskBodyText(out.quoted.body) } : {}),
       };
     }
+    if (Array.isArray(out.mentionedIds) && out.mentionedIds.length) {
+      if (typeof out.text === 'string' && out.text && out.text.includes('@')) {
+        const grp = groupInfoCache.get(`${ev.account}:${ev.chat}`)?.result;
+        const parts = Array.isArray(grp?.participants) ? grp.participants : [];
+        if (parts.length) {
+          for (const rawMid of ev.mentionedIds) {
+            const up = String(rawMid || '').split('@')[0];
+            if (!up || !out.text.includes('@' + up)) continue;
+            const hit = parts.find(p => p.id === rawMid || (p.number && p.number === up) || (p.id && p.id.split('@')[0] === up));
+            if (hit?.name) {
+              const safeName = piiGuard.maskDisplayName(hit.name, { fallbackPhone: hit.number });
+              if (safeName) out.text = out.text.split('@' + up).join('@' + safeName);
+            }
+          }
+        }
+      }
+      out.mentionedIds = out.mentionedIds.map(id => piiGuard.tokenizeChatId(dir, id));
+    }
     if (vm.bodyMasking) {
       if (typeof out.text === 'string' && out.text) out.text = piiGuard.maskBodyText(out.text);
     }
     return out;
+  }
+
+  // Resolves outgoing WhatsApp group @mentions (accepting raw JIDs or masked wac_ tokens, either string[] or
+  // { id, display }[]), rewrites @display into WhatsApp wire format @<jidUserPart> for individual mentions,
+  // and returns { wireText, mentionJids } so OpenWA triggers native WhatsApp mention highlights & notifications.
+  function resolveOutgoingMentions(rawText, rawMentions) {
+    if (!Array.isArray(rawMentions) || !rawMentions.length) return { wireText: rawText, mentionJids: [] };
+    const seen = new Set();
+    const mentionJids = [];
+    const replacements = [];
+    for (const entry of rawMentions.slice(0, 200)) {
+      const rawId = typeof entry === 'string' ? entry : (entry && typeof entry.id === 'string' ? entry.id : '');
+      const display = entry && typeof entry === 'object' && typeof entry.display === 'string' ? entry.display.trim().slice(0, 80) : '';
+      const isAll = Boolean(entry && typeof entry === 'object' && entry.all);
+      const resolved = resolveIncomingChat(rawId.trim());
+      if (!DIRECT_CHAT.test(resolved)) continue;
+      if (!seen.has(resolved)) {
+        seen.add(resolved);
+        mentionJids.push(resolved);
+      }
+      if (!isAll && display) {
+        const userPart = resolved.split('@')[0];
+        if (userPart) replacements.push({ display, userPart });
+      }
+    }
+    let wireText = String(rawText || '');
+    if (replacements.length) {
+      // Replace longest display names first to avoid partial prefix collisions (e.g. "@VialCove 李军" before "@VialCove").
+      replacements.sort((a, b) => b.display.length - a.display.length);
+      for (const { display, userPart } of replacements) {
+        const needle = '@' + display;
+        if (wireText.includes(needle)) wireText = wireText.split(needle).join('@' + userPart);
+      }
+    }
+    return { wireText, mentionJids };
   }
 
   async function media(req, url, res) {
@@ -1388,22 +1450,29 @@ function create({ dir, siteId, site, now = () => Date.now(), sync = { every: SYN
     'POST /api/wa/send': async req => {
       const actor = employee(req);
       ensureAnyConfigured();
-      const { account, to: rawTo, text, requestId, quotedMessageId } = await readJson(req);
+      const { account, to: rawTo, text, requestId, quotedMessageId, mentions: rawMentions } = await readJson(req);
       const to = resolveIncomingChat(rawTo);
       const quoteId = quotedMessageId === undefined || quotedMessageId === null || quotedMessageId === '' ? '' : resolveIncomingMessageId(quotedMessageId);
       if (typeof text !== 'string' || !text.trim() || typeof rawTo !== 'string' || !CHAT.test(to) || typeof requestId !== 'string' || !CLIENT.test(requestId)) throw problem('invalid-request');
       if (quoteId && (typeof quoteId !== 'string' || !MESSAGE.test(quoteId))) throw problem('invalid-request');
-      if (text.length > MAX_TEXT) throw problem('too-long');
+      if (rawMentions !== undefined && !Array.isArray(rawMentions)) throw problem('invalid-request');
+      const { wireText, mentionJids } = isGroupChatId(to) ? resolveOutgoingMentions(text, rawMentions) : { wireText: text, mentionJids: [] };
+      if (wireText.length > MAX_TEXT) throw problem('too-long');
       const row = store.account(typeof account === 'string' ? account : '');
       if (!row) throw problem('unknown-account');
       const config = settingsForRow(row);
-      const digest = crypto.createHash('sha256').update(JSON.stringify(quoteId ? [row.id, to, text, quoteId] : [row.id, to, text])).digest('hex');
+      const digestTuple = [row.id, to, wireText];
+      if (quoteId) digestTuple.push(quoteId);
+      if (mentionJids.length) digestTuple.push(mentionJids);
+      const digest = crypto.createHash('sha256').update(JSON.stringify(digestTuple)).digest('hex');
       const earlier = store.request(requestId);
       if (earlier && earlier.digest !== digest) throw problem('request-conflict');
       if (earlier?.outcome) return maskOutcomeForViewer(JSON.parse(earlier.outcome), actor);
       if (!earlier) store.addRequest(requestId, digest);
       const endpoint = quoteId ? `/api/sessions/${row.session}/messages/reply` : `/api/sessions/${row.session}/messages/send-text`;
-      const payload = quoteId ? { chatId: to, quotedMessageId: quoteId, text } : { chatId: to, text };
+      const payload = quoteId
+        ? { chatId: to, quotedMessageId: quoteId, text: wireText, ...(mentionJids.length ? { mentions: mentionJids } : {}) }
+        : { chatId: to, text: wireText, ...(mentionJids.length ? { mentions: mentionJids } : {}) };
       const answer = await ask(config, 'POST', endpoint, payload, { 'Idempotency-Key': `${siteId}-${requestId}` });
       if ((answer.status === 201 || answer.status === 200) && answer.body?.messageId) {
         const outcome = { messageId: String(answer.body.messageId), timestamp: Number(answer.body.timestamp) > 0 ? Number(answer.body.timestamp) * 1000 : now() };
@@ -1418,7 +1487,7 @@ function create({ dir, siteId, site, now = () => Date.now(), sync = { every: SYN
           messageId: outcome.messageId,
           occurredAt: new Date(outcome.timestamp).toISOString(),
         });
-        console.log(`wa send ok account=${row.id} chars=${text.length}${quoteId ? ' reply=1' : ''}`);
+        console.log(`wa send ok account=${row.id} chars=${wireText.length}${quoteId ? ' reply=1' : ''}${mentionJids.length ? ' mentions=' + mentionJids.length : ''}`);
         return maskOutcomeForViewer(outcome, actor);
       }
       const upstreamMsg = String(answer.body?.message || '');
@@ -1458,13 +1527,14 @@ function create({ dir, siteId, site, now = () => Date.now(), sync = { every: SYN
       if (!row) throw problem('unknown-account');
       const config = settingsForRow(row);
       const { type, mime } = sendForm(bytes, mediaType(given('type')));
-      const digest = crypto.createHash('sha256').update(JSON.stringify([row.id, to, crypto.createHash('sha256').update(bytes).digest('hex'), name, caption])).digest('hex');
+      const { wireText: wireCaption, mentionJids } = isGroupChatId(to) ? resolveOutgoingMentions(caption, details.mentions) : { wireText: caption, mentionJids: [] };
+      const digest = crypto.createHash('sha256').update(JSON.stringify(mentionJids.length ? [row.id, to, crypto.createHash('sha256').update(bytes).digest('hex'), name, wireCaption, mentionJids] : [row.id, to, crypto.createHash('sha256').update(bytes).digest('hex'), name, wireCaption])).digest('hex');
       const earlier = store.request(requestId);
       if (earlier && earlier.digest !== digest) throw problem('request-conflict');
       if (earlier?.outcome) return maskOutcomeForViewer(JSON.parse(earlier.outcome), actor);
       if (!earlier) store.addRequest(requestId, digest);
       const answer = await ask(config, 'POST', `/api/sessions/${row.session}/messages/send-${type}`,
-        { chatId: to, base64: bytes.toString('base64'), mimetype: mime, ...(type === 'document' ? { filename: name || 'file' } : {}), ...(caption ? { caption } : {}) },
+        { chatId: to, base64: bytes.toString('base64'), mimetype: mime, ...(type === 'document' ? { filename: name || 'file' } : {}), ...(wireCaption ? { caption: wireCaption } : {}), ...(mentionJids.length ? { mentions: mentionJids } : {}) },
         { 'Idempotency-Key': `${siteId}-${requestId}` }, SEND_FILE_TIMEOUT_MS);
       if (answer.status === 201 && answer.body?.messageId) {
         const outcome = { messageId: String(answer.body.messageId), timestamp: Number(answer.body.timestamp) > 0 ? Number(answer.body.timestamp) * 1000 : now(), type, ...(name ? { file: name } : {}) };
@@ -2310,14 +2380,43 @@ function create({ dir, siteId, site, now = () => Date.now(), sync = { every: SYN
       if (answer.status !== 200 || !answer.body || typeof answer.body !== 'object') throw problem('gateway-failed');
       const raw = answer.body;
       const rawParts = Array.isArray(raw.participants) ? raw.participants : [];
+      // OpenWA's /groups/:gid often omits contact pushNames; enrich cleanly from /contacts in one cached call.
+      const contactNames = new Map();
+      if (rawParts.some(p => !String(p?.name || p?.pushName || p?.notifyName || '').trim())) {
+        try {
+          const cRes = await ask(config, 'GET', `/api/sessions/${row.session}/contacts`);
+          const cArr = cRes.status === 200 ? (Array.isArray(cRes.body) ? cRes.body : (Array.isArray(cRes.body?.contacts) ? cRes.body.contacts : [])) : [];
+          for (const ct of cArr) {
+            const cName = String(ct?.name || ct?.pushName || ct?.pushname || ct?.verifiedName || ct?.shortName || '').trim().slice(0, 80);
+            if (!cName) continue;
+            const cId = String(ct?.id || '').trim();
+            const cNum = digits(ct?.number || ct?.phone || '') || (/^([0-9]{5,20})@c\.us$/.exec(cId)?.[1] || '');
+            if (cId && !contactNames.has(cId)) contactNames.set(cId, cName);
+            if (cNum && !contactNames.has(cNum)) contactNames.set(cNum, cName);
+          }
+        } catch {}
+      }
       const rank = p => (p.role === 'owner' ? 0 : p.role === 'admin' ? 1 : 2);
+      let selfDigits = accountPhones.get(row.id) || digits(raw.me || raw.selfPhone || '');
+      if (!selfDigits && site?.data?.read) {
+        try {
+          const accts = site.data.read(['accounts'])?.data?.accounts;
+          const hitA = Array.isArray(accts) ? accts.find(a => a && a.id === row.id) : null;
+          selfDigits = digits(hitA?.phone || hitA?.number || '');
+        } catch {}
+      }
       const participants = rawParts.slice(0, GROUP_INFO_MAX_PARTICIPANTS).map(p => {
         const id = String(p?.id || '').trim().slice(0, 80);
         const idNum = /^([0-9]{5,20})@c\.us$/.exec(id)?.[1] || '';
         const number = digits(p?.number || p?.phone || '') || idNum;
-        const name = String(p?.name || p?.pushName || p?.notifyName || '').trim().slice(0, 80);
+        const rawName = String(p?.name || p?.pushName || p?.notifyName || '').trim().slice(0, 80)
+          || contactNames.get(id)
+          || (number ? contactNames.get(number) : '')
+          || '';
+        const name = rawName && digits(rawName) !== number ? rawName : '';
         const role = p?.isSuperAdmin ? 'owner' : p?.isAdmin ? 'admin' : 'member';
-        return { id, number, name, role };
+        const isSelf = Boolean(selfDigits && number && number === selfDigits);
+        return { id, number, name, role, ...(isSelf ? { isSelf: true } : {}) };
       }).filter(p => p.id || p.number);
       participants.sort((a, b) => rank(a) - rank(b) || (a.number || a.id).localeCompare(b.number || b.id));
       const rawCreated = Number(raw.createdAt) || 0;

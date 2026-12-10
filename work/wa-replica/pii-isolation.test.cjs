@@ -936,6 +936,51 @@ test('2. Full-stack zero-leak: CRM/Email/WS/Sub-site/OpenWA masking, PUT write-b
     const rep2 = siteApi.repairSiteMaskedData({ dir, siteId: 'mango' });
     assert.equal(rep2.repairedCustomerCount, 0);
     assert.equal(rep2.repairedMessageThreadCount, 0);
+
+    // K) Group message mentionedIds tokenization on masked read + real JID restoration on write-back
+    // First revoke mango's exempt grant so mango is masked again
+    const revMentionRes = await fetch(`${app.baseUrl}/api/crm/pii/grants/revoke`, {
+      method: 'POST',
+      headers: { Cookie: bossCookie, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ username: 'mango' }),
+    });
+    assert.equal(revMentionRes.status, 200);
+    const mVer0 = app.site.data.read().version;
+    app.site.data.write({
+      baseVersion: mVer0,
+      by: 'seed-group-mention',
+      set: {
+        'messages/c_group_pii_test': [
+          {
+            id: 'mg_pii_1',
+            side: 'in',
+            author: '14323608942@c.us',
+            senderName: 'Langer',
+            text: '@14355677812 please check today list',
+            mentionedIds: ['14355677812@c.us'],
+            at: Date.now(),
+          },
+        ],
+      },
+    });
+    const maskedMentionRead = await (await fetch(`${app.baseUrl}/api/data`, { headers: { Cookie: mangoCookie } })).json();
+    const maskedM = maskedMentionRead.data.messages.c_group_pii_test[0];
+    assert.ok(Array.isArray(maskedM.mentionedIds) && maskedM.mentionedIds.length === 1);
+    assert.match(maskedM.mentionedIds[0], /^wac_[a-f0-9]{24}$/, 'masked agent must receive opaque wac_ token in mentionedIds');
+    assert.ok(!JSON.stringify(maskedM).includes('14355677812'), 'no raw mentioned phone digits in masked message');
+    const wbRes = await fetch(`${app.baseUrl}/api/data`, {
+      method: 'PUT',
+      headers: { Cookie: mangoCookie, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        baseVersion: maskedMentionRead.version,
+        set: { 'messages/c_group_pii_test': [{ ...maskedM, starred: true }] },
+      }),
+    });
+    assert.equal(wbRes.status, 200);
+    const storedAfterWb = app.site.data.read().data.messages.c_group_pii_test[0];
+    assert.deepEqual(storedAfterWb.mentionedIds, ['14355677812@c.us'], 'write-back must restore real JID in mentionedIds');
+    assert.equal(storedAfterWb.text, '@14355677812 please check today list', 'write-back must preserve raw mention text');
+    assert.equal(storedAfterWb.starred, true);
   } finally {
     if (app) await app.close();
     if (fakeWa) {

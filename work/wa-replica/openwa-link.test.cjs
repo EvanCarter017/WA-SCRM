@@ -133,6 +133,7 @@ const gateway = http.createServer((req, res) => {
       gw.contactNames.push({ sessionId, contactId: decodeURIComponent(third), body });
       return answer(200, { success: true, message: 'saved' });
     }
+    if (action === 'contacts' && !third) return answer(200, [...gw.contacts.values()]);
     if (action === 'contacts') return gw.contacts.has(decodeURIComponent(third)) ? answer(200, gw.contacts.get(decodeURIComponent(third))) : fail(404, 'Not Found', 'Contact not found');
     if (action === 'groups' && third && !fourth) {
       if (!started) return fail(400, 'Bad Request', `Session '${sessionId}' is not active`);
@@ -1669,26 +1670,27 @@ test('GET /api/wa/group returns sorted read-only group metadata and members, cac
     ['15550001111', 'admin'],
     ['15550003333', 'member'],
   ], 'participants sorted owner -> admin -> member');
-  assert.equal(gw.calls.length, 1);
+  const groupCalls = () => gw.calls.filter(c => c.includes('/groups/')).length;
+  assert.equal(groupCalls(), 1);
 
   // Supervisor reads cached result without hitting OpenWA
   const r2 = await call(`/api/wa/group?account=a1&chat=${encodeURIComponent(gid)}`, { cookie: sup });
   assert.equal(r2.status, 200);
   assert.equal(r2.json.cached, true);
-  assert.equal(gw.calls.length, 1);
+  assert.equal(groupCalls(), 1);
 
   // Refresh within 15s cooldown returns cached copy
   const r3 = await call(`/api/wa/group?account=a1&chat=${encodeURIComponent(gid)}&refresh=1`, { cookie: lin });
   assert.equal(r3.status, 200);
   assert.equal(r3.json.cached, true);
-  assert.equal(gw.calls.length, 1);
+  assert.equal(groupCalls(), 1);
 
   // After 16s, refresh=1 hits OpenWA again
   clock += 16 * 1000;
   const r4 = await call(`/api/wa/group?account=a1&chat=${encodeURIComponent(gid)}&refresh=1`, { cookie: lin });
   assert.equal(r4.status, 200);
   assert.equal(r4.json.cached, false);
-  assert.equal(gw.calls.length, 2);
+  assert.equal(groupCalls(), 2);
 
   // Log contains only account + count, never group name or member phone numbers
   const gLogs = logged.filter(line => line.startsWith('wa group-info '));
@@ -2073,4 +2075,93 @@ test('syncAccount and present suppress 0-message 1:1 empty chat shells while pre
   });
   const legacyFeed = (await feed('client-empty-guard-01', cursorLegacy)).json;
   assert.equal(legacyFeed.events.length, 0, 'legacy ts=0 unread=0 1:1 sync.chat must return null from present()');
+});
+
+test('group @mentions: /api/wa/group enriches names from /contacts, /api/wa/send rewrites @display -> @jidUser and resolves masked tokens', async () => {
+  useSettings(good());
+  if (!gwSessionOf('a1')) await post('/api/wa/link', { account: 'a1' });
+  const session = gwSessionOf('a1');
+  session.status = 'ready';
+  session.phone = '15550001111';
+  await call('/api/wa/status', { cookie: lin });
+  const gid = '120363055566677788@g.us';
+  const selfNum = '15550001111';
+  gw.contacts.set('14323608942@c.us', { id: '14323608942@c.us', number: '14323608942', pushName: 'Langer' });
+  gw.contacts.set('14355677812@c.us', { id: '14355677812@c.us', number: '14355677812', pushName: 'SweetPotato' });
+  gw.groups.set(gid, {
+    id: gid,
+    name: 'Mention Test Group',
+    participants: [
+      { id: '14323608942@c.us', number: '14323608942', isAdmin: false, isSuperAdmin: false },
+      { id: '14355677812@c.us', number: '14355677812', isAdmin: true, isSuperAdmin: true },
+      ...(selfNum ? [{ id: `${selfNum}@c.us`, number: selfNum, isAdmin: false, isSuperAdmin: false }] : []),
+    ],
+  });
+
+  // 1. GET /api/wa/group enriches participant names from OpenWA /contacts and marks isSelf
+  const gRes = await call(`/api/wa/group?account=a1&chat=${encodeURIComponent(gid)}`, { cookie: lin });
+  assert.equal(gRes.status, 200);
+  const byNum = Object.fromEntries(gRes.json.participants.map(p => [p.number, p.name]));
+  assert.equal(byNum['14323608942'], 'Langer');
+  assert.equal(byNum['14355677812'], 'SweetPotato');
+  if (selfNum) {
+    const selfP = gRes.json.participants.find(p => p.number === selfNum);
+    assert.equal(selfP?.isSelf, true, 'account own participant must carry isSelf=true');
+  }
+
+  // 2. POST /api/wa/send rewrites @Langer -> @14323608942 on the wire and forwards mentions JIDs to OpenWA
+  gw.sends.length = 0;
+  const s1 = await post('/api/wa/send', {
+    account: 'a1',
+    to: gid,
+    text: '@Langer please check this order',
+    requestId: 'req-mention-001',
+    mentions: [{ id: '14323608942@c.us', display: 'Langer' }],
+  });
+  assert.equal(s1.status, 200);
+  assert.equal(gw.sends.length, 1);
+  assert.equal(gw.sends[0].body.text, '@14323608942 please check this order');
+  assert.deepEqual(gw.sends[0].body.mentions, ['14323608942@c.us']);
+
+  // 3. @所有人 keeps clean "@所有人" text while passing all participants in mentions array, and resolves masked wac_ tokens!
+  const piiGuard = require('./pii-guard.cjs');
+  const maskedToken1 = piiGuard.tokenizeChatId(path.join(tmp, 'main'), '14323608942@c.us');
+  const maskedToken2 = piiGuard.tokenizeChatId(path.join(tmp, 'main'), '14355677812@c.us');
+  const s2 = await post('/api/wa/send', {
+    account: 'a1',
+    to: gid,
+    text: '@所有人 下午三点对账',
+    requestId: 'req-mention-002',
+    mentions: [
+      { id: maskedToken1, display: '所有人', all: true },
+      { id: maskedToken2, display: '所有人', all: true },
+    ],
+  });
+  assert.equal(s2.status, 200);
+  assert.equal(gw.sends.length, 2);
+  assert.equal(gw.sends[1].body.text, '@所有人 下午三点对账');
+  assert.deepEqual(gw.sends[1].body.mentions, ['14323608942@c.us', '14355677812@c.us']);
+
+  // 4. Inbound webhook message.received preserves mentionedIds
+  const cBefore = link.store.lastEvent();
+  const hRes = await deliver(session.id, 'message.received', {
+    id: `false_${gid}_MENTIONIN1`,
+    chatId: gid,
+    from: gid,
+    to: '15550001111@c.us',
+    author: '14323608942@c.us',
+    body: '@14355677812 check materials',
+    type: 'text',
+    timestamp: Math.floor(clock / 1000),
+    fromMe: false,
+    isGroup: true,
+    kind: 'group',
+    mentionedIds: ['14355677812@c.us'],
+  }, { key: 'hook-mention-in-1' });
+  assert.equal(hRes.status, 200);
+  await post('/api/wa/claim', { client: 'client-mention-check' });
+  const evs = (await feed('client-mention-check', cBefore)).json.events;
+  const hit = evs.find(e => e.id === `false_${gid}_MENTIONIN1`);
+  assert.ok(hit, 'inbound group mention message must appear in feed');
+  assert.deepEqual(hit.mentionedIds, ['14355677812@c.us']);
 });

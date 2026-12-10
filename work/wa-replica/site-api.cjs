@@ -273,6 +273,9 @@ function sanitizeSiteMessageForAgent(raw, dir, vm) {
   if (m.chat) m.chat = piiGuard.tokenizeChatId(dir, m.chat);
   if (m.chatId) m.chatId = piiGuard.tokenizeChatId(dir, m.chatId);
   if (m.author) m.author = piiGuard.tokenizeChatId(dir, m.author);
+  if (Array.isArray(m.mentionedIds) && m.mentionedIds.length) {
+    m.mentionedIds = m.mentionedIds.map(id => (piiGuard.shouldTokenizeChatId(id) ? piiGuard.tokenizeChatId(dir, id) : id));
+  }
   if (m.senderPhone) m.senderPhone = piiGuard.maskPhone(m.senderPhone);
   if (m.senderName) m.senderName = piiGuard.maskDisplayName(m.senderName, { fallbackPhone: raw.senderPhone });
   if (m.reactions && typeof m.reactions === 'object' && !Array.isArray(m.reactions)) {
@@ -452,6 +455,16 @@ function restoreMessageFromExisting(incoming, existing, dir, waLookup = null) {
       if (real && !piiGuard.isChatToken(real)) out[field] = real;
       else if (existing?.[field]) out[field] = existing[field];
     }
+  }
+  if (Array.isArray(out.mentionedIds) && out.mentionedIds.length) {
+    out.mentionedIds = out.mentionedIds.map((id, idx) => {
+      if (typeof id === 'string' && piiGuard.isChatToken(id)) {
+        const real = piiGuard.resolveChatToken(dir, id);
+        if (real && !piiGuard.isChatToken(real)) return real;
+        if (Array.isArray(existing?.mentionedIds) && existing.mentionedIds[idx]) return existing.mentionedIds[idx];
+      }
+      return id;
+    });
   }
   if (out.reactions && typeof out.reactions === 'object' && !Array.isArray(out.reactions)) {
     let changed = false;

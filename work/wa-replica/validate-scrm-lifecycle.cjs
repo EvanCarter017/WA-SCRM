@@ -305,7 +305,7 @@ assert(moduleSource.includes("        unread: 0, star: false, last: '刚刚', pr
 assert(moduleSource.includes("      data.customers.unshift(c);\n      // A customer made by hand starts with an empty conversation (plan 076)") && moduleSource.includes("      data.messages[id] = [];\n      lcLog(id, 'profile', '手动建档');\n") && appJs.includes("      data.messages[id] = [];\n      lcLog(id, 'profile', '手动建档');\n"), 'a customer made by hand must start with an empty conversation');
 // A reply whose outcome is open (结果待确认: the page was closed while it was on its way, or the answer was lost) is
 // matched with its copy from the WhatsApp feed like a reply still on its way, so that it does not show twice (plan 075).
-for (const required of ["(m.wa ? m.wa === e.id : ['sending', 'unknown'].includes(m.status) && m.text === e.text)", "const mine = list.find(m => m.side === 'out' && !m.wa && ['sending', 'unknown'].includes(m.status) && m.text === e.text);"]) {
+for (const required of ["(m.wa ? m.wa === e.id : ['sending', 'unknown'].includes(m.status) && m.text === e.text)", "const mine = list.find(m => m.side === 'out' && !m.wa && ['sending', 'unknown'].includes(m.status) && (m.text === e.text || openwaMentionsMatchEcho(m, e.text)));"]) {
   assert(openwaSource.includes(required) && appJs.includes(required), 'a reply whose outcome is open must be matched with its copy from the feed: ' + required.slice(0, 60));
 }
 assert(!openwaSource.includes("m.status === 'sending' && m.text === e.text"), 'no copy from the feed may be matched with replies on their way only');
@@ -558,7 +558,7 @@ assert(openwaSource.includes("const state = a.state === 'online' ? '' : `<span c
 for (const required of ['function openwaMediaUrl(c, m) {', "'/api/wa/media?account=' + encodeURIComponent(owner.account)", 'function openwaMediaHTML(c, m) {', 'function openwaKeepPlaying(draw) {', "...(e.media?.name ? { file: e.media.name } : {})"]) {
   assert(openwaSource.includes(required), `fidelity-openwa.js is missing ${required}`);
 }
-assert(appJs.includes("caption=openwaCaption(c,m),") && appJs.includes("<div class=\"message-bubble\">'+openwaMediaHTML(c,m)+(caption?'<div class=\"message-text\">'+esc(caption)"), 'a message bubble must show its media and the text under it');
+assert(appJs.includes("caption=openwaCaption(c,m),") && appJs.includes("<div class=\"message-bubble\">'+openwaMediaHTML(c,m)+(caption?'<div class=\"message-text\">'+(typeof openwaCaptionHTML==='function'?openwaCaptionHTML(c,m,caption):esc(caption))"), 'a message bubble must show its media and the text under it');
 // A file is attached to a message and sent with it: the button stands where the baseline had its made-up one, the
 // file goes to the server as it is, what the page sends is marked like every message, and what was just sent or
 // has just arrived stays in view.
@@ -994,6 +994,10 @@ assert(
     scriptsUiSrc.includes('Ctrl+Enter填入') &&
     scriptsUiSrc.includes('(ev.ctrlKey || ev.metaKey)') &&
     scriptsUiSrc.includes('(event.ctrlKey || event.metaKey)') &&
+    openwaSource.includes('wa-mention-pop') &&
+    openwaSource.includes('openwaCaptionHTML') &&
+    openwaSource.includes('{ canvas: true }') &&
+    read(path.join(__dirname, 'openwa-link.cjs')).includes('resolveOutgoingMentions') &&
     appJs.includes("scripts:'话术库'") &&
     appJs.includes('scripts:renderScripts') &&
     masterSource.includes("navBtn('scripts', '话术库'") &&
