@@ -4,6 +4,7 @@ const crypto = require('node:crypto');
 const { withTransaction } = require('./crm-hub-db.cjs');
 const { createCrmEmailService } = require('./crm-email-service.cjs');
 const piiGuard = require('./pii-guard.cjs');
+const avatarVault = require('./crm-avatar-vault.cjs');
 const {
   normalizeMediaBuyer,
   loadExcludedPhoneSet,
@@ -5954,6 +5955,70 @@ function createCrmHubService(db, opts = {}) {
     return piiGuard.revokePiiAccess(db, { ...input, actor });
   }
 
+  function collectClusterAvatarKeys(customerId) {
+    const { rootId, memberIds } = resolveCluster(customerId);
+    const ph = memberIds.map(() => '?').join(', ');
+    const members = db.prepare(`SELECT id, primary_phone FROM crm_customers WHERE id IN (${ph})`).all(...memberIds);
+    const phones = [];
+    const chats = [];
+    for (const m of members) if (m?.primary_phone) phones.push(m.primary_phone);
+    for (const r of db.prepare(`SELECT kind, normalized_value FROM crm_customer_identities WHERE customer_id IN (${ph}) AND kind IN ('phone', 'wa_lid')`).all(...memberIds)) {
+      if (r.kind === 'phone') phones.push(r.normalized_value);
+      else if (r.kind === 'wa_lid') chats.push(r.normalized_value);
+    }
+    for (const w of db.prepare(`SELECT wa_chat_id FROM crm_wa_touchpoints WHERE customer_id IN (${ph}) AND wa_chat_id IS NOT NULL AND wa_chat_id != ''`).all(...memberIds)) {
+      chats.push(w.wa_chat_id);
+    }
+    return { rootId, keys: { customerIds: memberIds, phones, chats } };
+  }
+
+  function getCustomerAvatar(customerId, user) {
+    if (!user || user.role === 'tech') throw Object.assign(new Error('Forbidden'), { status: 403 });
+    if (!canUserAccessCustomer(user, customerId)) throw Object.assign(new Error('Forbidden'), { status: 403 });
+    if (!dataDir) return null;
+    const { keys } = collectClusterAvatarKeys(customerId);
+    return avatarVault.lookupAvatar(dataDir, keys, { expandCrm: false });
+  }
+
+  function uploadCustomerAvatar(customerId, { bytes, dataUrl }, user) {
+    if (!user || user.role === 'tech') throw Object.assign(new Error('Forbidden'), { status: 403 });
+    if (!canUserAccessCustomer(user, customerId)) throw Object.assign(new Error('Forbidden'), { status: 403 });
+    if (!dataDir) throw Object.assign(new Error('Avatar vault unavailable'), { status: 503 });
+    let buf = Buffer.isBuffer(bytes) ? bytes : null;
+    if (!buf && typeof dataUrl === 'string' && dataUrl.trim()) {
+      const m = /^data:image\/(?:jpeg|jpg|png|webp|gif);base64,([A-Za-z0-9+/=\s]+)$/i.exec(dataUrl.trim());
+      if (!m) throw Object.assign(new Error('仅支持 JPG / PNG / WebP / GIF 格式图片'), { status: 415 });
+      buf = Buffer.from(m[1].replace(/\s+/g, ''), 'base64');
+    }
+    if (!buf || !buf.length) throw Object.assign(new Error('请提供有效的图片文件'), { status: 400 });
+    if (buf.length > avatarVault.MAX_AVATAR_BYTES) throw Object.assign(new Error('头像图片不能超过 1MB'), { status: 413 });
+    const { rootId, keys } = collectClusterAvatarKeys(customerId);
+    const saved = avatarVault.saveAvatar(dataDir, keys, {
+      bytes: buf,
+      source: 'manual',
+      by: user.username || user.site || 'user',
+      expandCrm: false,
+    });
+    return {
+      ok: true,
+      customerId: rootId,
+      avatarVersion: String(Date.now()),
+      mime: saved.mime,
+      size: saved.size,
+      source: saved.source,
+      keysWritten: saved.keysWritten,
+    };
+  }
+
+  function clearCustomerManualAvatar(customerId, user) {
+    if (!user || user.role === 'tech') throw Object.assign(new Error('Forbidden'), { status: 403 });
+    if (!canUserAccessCustomer(user, customerId)) throw Object.assign(new Error('Forbidden'), { status: 403 });
+    if (!dataDir) return { ok: true, cleared: 0 };
+    const { rootId, keys } = collectClusterAvatarKeys(customerId);
+    const out = avatarVault.clearManualAvatar(dataDir, keys, { expandCrm: false });
+    return { ok: true, customerId: rootId, cleared: out.cleared };
+  }
+
   return {
     REPURCHASE_TAG,
     TIER_RANK,
@@ -5963,6 +6028,9 @@ function createCrmHubService(db, opts = {}) {
     updatePiiPolicyByAdmin,
     grantPiiAccessByAdmin,
     revokePiiAccessByAdmin,
+    getCustomerAvatar,
+    uploadCustomerAvatar,
+    clearCustomerManualAvatar,
     sanitizeWsPayloadForUser,
     resolveWaTargetForCustomer,
     runOneTimeTierBackfill,

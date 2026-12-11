@@ -406,6 +406,54 @@ function createCrmHubApi({ dir, site, options = {} }) {
         return sendJson(res, 200, result);
       }
 
+      const custAvatarMatch = pathname.match(/^\/api\/crm\/customers\/([^/]+)\/avatar$/);
+      if (custAvatarMatch) {
+        const cid = decodeURIComponent(custAvatarMatch[1]);
+        if (method === 'GET') {
+          const found = service.getCustomerAvatar(cid, user);
+          if (!found?.bytes) {
+            res.writeHead(204, {
+              'Cache-Control': 'no-store',
+              'Content-Security-Policy': "sandbox; default-src 'none'",
+              ...SEC_HEADERS,
+            });
+            res.end();
+            return;
+          }
+          res.writeHead(200, {
+            'Content-Type': found.mime,
+            'Content-Length': found.bytes.length,
+            'Cache-Control': 'private, max-age=300',
+            'Content-Security-Policy': "sandbox; default-src 'none'",
+            ...SEC_HEADERS,
+          });
+          res.end(found.bytes);
+          return;
+        }
+        if (method === 'POST') {
+          const ct = String(req.headers['content-type'] || '').split(';')[0].trim().toLowerCase();
+          if (ct.startsWith('image/')) {
+            const chunks = [];
+            let size = 0;
+            await new Promise((resolve, reject) => {
+              req.on('data', (c) => {
+                size += c.length;
+                if (size > 1.5 * 1024 * 1024) { reject(Object.assign(new Error('头像图片不能超过 1MB'), { status: 413 })); req.destroy(); return; }
+                chunks.push(c);
+              });
+              req.on('end', resolve);
+              req.on('error', reject);
+            });
+            return sendJson(res, 200, service.uploadCustomerAvatar(cid, { bytes: Buffer.concat(chunks) }, user));
+          }
+          const body = JSON.parse((await readRawBody(req, 2 * 1024 * 1024)) || '{}');
+          return sendJson(res, 200, service.uploadCustomerAvatar(cid, { dataUrl: body?.dataUrl || '' }, user));
+        }
+        if (method === 'DELETE') {
+          return sendJson(res, 200, service.clearCustomerManualAvatar(cid, user));
+        }
+      }
+
       const birthdayMatch = pathname.match(/^\/api\/crm\/customers\/([^/]+)\/birthday$/);
       if (method === 'POST' && birthdayMatch) {
         const cid = decodeURIComponent(birthdayMatch[1]);

@@ -325,8 +325,10 @@
   const WA_DEFAULT_GROUP_SVG = '<svg class="wa-av-svg" viewBox="0 0 48 48" fill="none" aria-hidden="true" focusable="false"><rect width="48" height="48" rx="24" fill="#ebf1f8"/><g fill="#94a3b8" opacity=".62"><circle cx="13.2" cy="20.4" r="4.1"/><path d="M4.2 42.4c1-6.5 4.6-10.4 9.8-10.4 1.8 0 3.4.5 4.7 1.3V48H4.2v-5.6Z"/><circle cx="34.8" cy="20.4" r="4.1"/><path d="M43.8 42.4c-1-6.5-4.6-10.4-9.8-10.4-1.8 0-3.4.5-4.7 1.3V48h14.5v-5.6Z"/></g><path d="M12.2 42.6c1-7.4 5.3-11.8 11.8-11.8s10.8 4.4 11.8 11.8V48H12.2v-5.4Z" fill="#7d90aa" stroke="#ebf1f8" stroke-width="1.5" stroke-linejoin="round" paint-order="stroke fill"/><circle cx="24" cy="18" r="5.6" fill="#7d90aa" stroke="#ebf1f8" stroke-width="1.5" paint-order="stroke fill"/><circle cx="24" cy="24" r="23.4" stroke="rgba(148,163,184,.28)" stroke-width="1.2"/></svg>';
   window.WA_DEFAULT_AVATAR_SVG = (isGroup = false) => (isGroup ? WA_DEFAULT_GROUP_SVG : WA_DEFAULT_USER_SVG);
 
+  const crmAvatarVersions = new Map(); // customerId -> manual upload version string
+
   function waAvatarImgHtml(custRef, { allowPhoneLookup = false } = {}) {
-    if (!custRef || typeof window.WA_GET_AVATAR_URL !== 'function') return '';
+    if (!custRef) return '';
     let target = custRef;
     const cid = String(custRef.id || custRef.customerId || '').trim();
     if (cid && Array.isArray(state.allCustomers) && state.allCustomers.length) {
@@ -340,8 +342,16 @@
         };
       }
     }
-    const url = window.WA_GET_AVATAR_URL(target, { allowPhoneLookup });
-    return url ? `<img class="openwa-avatar" src="${esc(url)}" alt="" loading="lazy">` : '';
+    const manualVer = cid ? crmAvatarVersions.get(cid) : '';
+    if (cid && manualVer) {
+      return `<img class="openwa-avatar" src="${esc(`/api/crm/customers/${encodeURIComponent(cid)}/avatar?v=${encodeURIComponent(manualVer)}`)}" alt="" loading="lazy">`;
+    }
+    const waUrl = typeof window.WA_GET_AVATAR_URL === 'function' ? window.WA_GET_AVATAR_URL(target, { allowPhoneLookup }) : '';
+    if (waUrl) return `<img class="openwa-avatar" src="${esc(waUrl)}" alt="" loading="lazy">`;
+    if (cid) {
+      return `<img class="openwa-avatar" src="${esc(`/api/crm/customers/${encodeURIComponent(cid)}/avatar`)}" alt="" loading="lazy">`;
+    }
+    return '';
   }
 
   function avatarHtml(c, isLg = false) {
@@ -2308,7 +2318,13 @@
       <div class="crm2-hero-card is-compact">
         <div class="crm2-hero-top">
           <div class="crm2-hero-id">
-            ${avatarHtml(c, true)}
+            <div class="crm2-avatar-upload-wrap">
+              <button type="button" class="crm2-avatar-upload-btn" id="crm2-btn-upload-avatar" title="点击上传/更换客户头像（永久保存至 SCRM 资产库，不受 WhatsApp 掉线影响）；右键可恢复自动获取" aria-label="上传或更换客户头像">
+                ${avatarHtml(c, true)}
+                <span class="crm2-avatar-upload-badge" aria-hidden="true">换图</span>
+              </button>
+              <input type="file" id="crm2-avatar-file-input" accept="image/jpeg,image/png,image/webp,image/gif" hidden>
+            </div>
             <div class="crm2-hero-id-text">
               <div class="crm2-hero-title-row">
                 ${rankButtonHtml(c, 'lg')}
@@ -2917,6 +2933,61 @@
       });
     });
     const manualForm = box.querySelector('#crm2-manual-ord-form');
+    const avatarBtn = box.querySelector('#crm2-btn-upload-avatar');
+    const avatarInput = box.querySelector('#crm2-avatar-file-input');
+    const avatarKeysFor = () => [
+      c.id,
+      c.waAvatarChat || '',
+      ...((c.waTouchpoints || []).map((w) => w?.waChatId || '')),
+      ...(c.waLids || []),
+      ...((c.phones || []).map((p) => { const d = phoneDigitsOf(p); return d.length >= 7 ? `${d}@c.us` : ''; })),
+    ].filter(Boolean);
+    avatarBtn?.addEventListener('click', () => {
+      if (avatarInput) { avatarInput.value = ''; avatarInput.click(); }
+    });
+    avatarBtn?.addEventListener('contextmenu', async (e) => {
+      e.preventDefault();
+      if (!window.confirm('恢复使用 WhatsApp 自动获取的客户头像吗？（仅清除手动上传覆盖）')) return;
+      try {
+        await api(`/api/crm/customers/${encodeURIComponent(c.id)}/avatar`, { method: 'DELETE' });
+        crmAvatarVersions.delete(c.id);
+        window.WA_BUMP_AVATAR_VERSION?.(avatarKeysFor(), String(Date.now()));
+        showMsg('已恢复自动获取客户头像');
+        renderProfileDetail();
+        renderUnifiedCustomerTables();
+      } catch (err) {
+        showMsg(`操作失败：${err.message}`);
+      }
+    });
+    avatarInput?.addEventListener('change', async () => {
+      const file = avatarInput.files?.[0];
+      if (!file) return;
+      if (file.size > 1024 * 1024) {
+        showMsg('头像图片不能超过 1MB，请压缩后再试');
+        return;
+      }
+      try {
+        const dataUrl = await new Promise((resolve, reject) => {
+          const fr = new FileReader();
+          fr.onload = () => resolve(String(fr.result || ''));
+          fr.onerror = () => reject(new Error('读取图片失败'));
+          fr.readAsDataURL(file);
+        });
+        const res = await api(`/api/crm/customers/${encodeURIComponent(c.id)}/avatar`, {
+          method: 'POST',
+          body: { dataUrl },
+        });
+        const ver = String(res?.avatarVersion || Date.now());
+        crmAvatarVersions.set(c.id, ver);
+        window.WA_BUMP_AVATAR_VERSION?.(avatarKeysFor(), ver);
+        showMsg('客户头像已永久保存到 SCRM 资产库');
+        renderProfileDetail();
+        renderUnifiedCustomerTables();
+      } catch (err) {
+        showMsg(`上传头像失败：${err.message}`);
+      }
+    });
+
     box.querySelector('#crm2-btn-toggle-manual-ord')?.addEventListener('click', () => {
       if (!manualForm) return;
       manualForm.hidden = !manualForm.hidden;

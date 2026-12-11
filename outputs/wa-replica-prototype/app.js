@@ -4334,22 +4334,50 @@ function lcParseDeepLinkPhone(rawPhone, { countryHint = '', hadRawPlus = false }
   }
   const openwaAvatarEmpty = new Map(); // src -> expiresAtMs (prevents repeated 204 img flash on redraw)
   const OPENWA_AVATAR_EMPTY_TTL_MS = 10 * 60 * 1000;
+  const OPENWA_AVATAR_EPOCH = 2; // bumped to clear legacy 1h browser-cached 204 responses
+  const openwaAvatarVersions = new Map(); // chat/cid -> version string
+  function openwaAvatarVerFor(chat, cid = '') {
+    return openwaAvatarVersions.get(String(chat || '')) || (cid ? openwaAvatarVersions.get(String(cid)) : '') || String(OPENWA_AVATAR_EPOCH);
+  }
+  window.WA_BUMP_AVATAR_VERSION = (keys = [], ver = String(Date.now())) => {
+    const cleanVer = String(ver || Date.now());
+    const list = Array.isArray(keys) ? keys : [keys];
+    for (const k of list) {
+      const s = String(k || '').trim();
+      if (s) openwaAvatarVersions.set(s, cleanVer);
+    }
+    openwaAvatarEmpty.clear();
+    if (typeof render === 'function' && ui.view === 'inbox') render();
+  };
   function openwaAvatar(c) {
     const isGroup = openwaIsGroup(c);
     const grpGlyph = isGroup
       ? `<span class="wa-group-avatar-glyph" aria-hidden="true">${openwaDefaultAvatarSvg(true)}</span>`
       : `<span class="wa-default-avatar-glyph" aria-hidden="true">${openwaDefaultAvatarSvg(false)}</span>`;
     const digits = fidPhoneDigits(c.phone || '');
-    if (!c.account || !account(c.account)?.linked || (!c.waChat && digits.length < 7)) return grpGlyph;
-    const chatParam = encodeURIComponent(c.waChat || digits + '@c.us');
+    const waLinked = Boolean(c.account && account(c.account)?.linked && (c.waChat || digits.length >= 7));
+    if (!waLinked) {
+      if (!isGroup && c._crmId) {
+        const av = encodeURIComponent(openwaAvatarVerFor(c.waChat || '', c._crmId));
+        const crmSrc = `/api/crm/customers/${encodeURIComponent(c._crmId)}/avatar?av=${av}`;
+        if ((openwaAvatarEmpty.get(crmSrc) || 0) <= Date.now()) {
+          return grpGlyph + `<img class="openwa-avatar" src="${esc(crmSrc)}" alt="" loading="lazy">`;
+        }
+      }
+      return grpGlyph;
+    }
+    const rawChat = c.waChat || digits + '@c.us';
+    const chatParam = encodeURIComponent(rawChat);
     const cachedOnly = account(c.account)?.state !== 'online' ? '&cached=1' : '';
-    const src = `/api/wa/avatar?account=${encodeURIComponent(c.account)}&chat=${chatParam}${cachedOnly}`;
+    const av = encodeURIComponent(openwaAvatarVerFor(rawChat, c._crmId || c.id || ''));
+    const src = `/api/wa/avatar?account=${encodeURIComponent(c.account)}&chat=${chatParam}${cachedOnly}&av=${av}`;
     const emptyUntil = openwaAvatarEmpty.get(src) || 0;
     if (emptyUntil > Date.now()) return grpGlyph;
     return grpGlyph + `<img class="openwa-avatar" src="${esc(src)}" alt="" loading="lazy">`;
   }
   window.WA_GET_AVATAR_URL = (crmCust, { allowPhoneLookup = false } = {}) => {
     if (!crmCust || typeof crmCust !== 'object') return '';
+    const cid = String(crmCust.id || crmCust.customerId || '').trim();
     const local = typeof window.WA_FIND_LOCAL_CUSTOMER === 'function' ? window.WA_FIND_LOCAL_CUSTOMER(crmCust) : null;
     if (local && local.account) {
       const a = account(local.account);
@@ -4358,7 +4386,8 @@ function lcParseDeepLinkPhone(rawPhone, { countryHint = '', hadRawPlus = false }
         const chat = local.waChat || (digits.length >= 7 ? digits + '@c.us' : '');
         if (chat) {
           const cachedOnly = a.state !== 'online' ? '&cached=1' : '';
-          return `/api/wa/avatar?account=${encodeURIComponent(local.account)}&chat=${encodeURIComponent(chat)}${cachedOnly}`;
+          const av = encodeURIComponent(openwaAvatarVerFor(chat, cid || local._crmId || local.id || ''));
+          return `/api/wa/avatar?account=${encodeURIComponent(local.account)}&chat=${encodeURIComponent(chat)}${cachedOnly}&av=${av}`;
         }
       }
     }
@@ -4377,7 +4406,8 @@ function lcParseDeepLinkPhone(rawPhone, { countryHint = '', hadRawPlus = false }
       || (data.accounts || []).find(x => x && x.linked);
     if (!a) return '';
     const cachedOnly = a.state !== 'online' ? '&cached=1' : '';
-    return `/api/wa/avatar?account=${encodeURIComponent(a.id)}&chat=${encodeURIComponent(targetChat)}${cachedOnly}`;
+    const av = encodeURIComponent(openwaAvatarVerFor(targetChat, cid));
+    return `/api/wa/avatar?account=${encodeURIComponent(a.id)}&chat=${encodeURIComponent(targetChat)}${cachedOnly}&av=${av}`;
   };
   function openwaSelfAvatar(c, classes = 'small') {
     const owner = c?.account ? c : customer(c?.customerId);
@@ -9587,11 +9617,20 @@ function lcParseDeepLinkPhone(rawPhone, { countryHint = '', hadRawPlus = false }
       const remoteIsMasked = cleanRemoteName.startsWith('客户 · 尾号 ') || cleanRemoteName.includes('***');
       const curWaIsReal = Boolean(c.waName && !String(c.waName).startsWith('客户 · 尾号 ') && !String(c.waName).includes('***'));
       const curNameIsReal = Boolean(c.name && !String(c.name).startsWith('客户 · 尾号 ') && !String(c.name).includes('***'));
+      const isWeakName = raw => {
+        if (typeof openwaIsWeakCustomerName === 'function') return openwaIsWeakCustomerName(raw);
+        const s = String(raw || '').trim();
+        return !s || /^(?:whatsapp\s*客户|unknown\s*user|未知客户|新客户|客户)$/i.test(s) || /^\+?\d[\d\s().-]{5,}$/.test(s) || !/[\p{L}\p{N}]/u.test(s);
+      };
+      const curNameIsStrong = Boolean(curNameIsReal && !isWeakName(c.name));
+      const remoteIsStrong = Boolean(cleanRemoteName && !remoteIsMasked && !isWeakName(cleanRemoteName));
+      const remoteExtendsCur = Boolean(curNameIsStrong && remoteIsStrong && cleanRemoteName.length > String(c.name || '').length && cleanRemoteName.toLowerCase().startsWith(String(c.name || '').toLowerCase()));
       const remoteDigits = fidPhoneDigits(cleanRemoteName);
       const custDigits = fidPhoneDigits(c.phone || e.phone || '');
       if (cleanRemoteName && cleanRemoteName !== e.chat && (!custDigits || remoteDigits !== custDigits)) {
         if (!remoteIsMasked || !curWaIsReal) c.waName = cleanRemoteName;
-        if (!c.nameManual && c.name !== cleanRemoteName && (!remoteIsMasked || !curNameIsReal)) {
+        // OpenWA pipe pushName never degrades an already-curated strong SCRM customer name.
+        if (!c.nameManual && c.name !== cleanRemoteName && (!remoteIsMasked || !curNameIsReal) && (!curNameIsStrong || remoteExtendsCur)) {
           c.name = cleanRemoteName;
           c.initials = initial(cleanRemoteName);
         }

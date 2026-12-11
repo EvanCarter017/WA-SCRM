@@ -409,6 +409,29 @@ test('standalone 1:1 sync.chat never auto-creates a 0-message customer, but pend
   assert.equal(ana.pinned, undefined);
   assert.equal(ana.archived, undefined);
   assert.equal(ana.unread, 0);
+
+  // 4. OpenWA pipe pushName lock: weak/short remote pushName NEVER degrades an existing strong SCRM name
+  h.openwaApply({
+    kind: 'chat',
+    account: 'acc1',
+    chat: realLid,
+    name: '🫧',
+    phone: '34600111222',
+    unread: 0,
+    at: 1796830720000,
+  });
+  assert.equal(ana.name, 'Ana Saved', 'emoji pushName must not overwrite strong customer name');
+  assert.equal(ana.waName, '🫧', 'pipe pushName still stored on waName for reference');
+  h.openwaApply({
+    kind: 'chat',
+    account: 'acc1',
+    chat: realLid,
+    name: 'Ana',
+    phone: '34600111222',
+    unread: 0,
+    at: 1796830730000,
+  });
+  assert.equal(ana.name, 'Ana Saved', 'shorter nickname pushName must not overwrite full curated name');
 });
 
 test('openwaMergeMigratedCustomer preserves read/delivered receipts, reactions, translations, S-tier, curated names, legacy quote-guard, and exact handoff divider', () => {

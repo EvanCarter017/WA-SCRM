@@ -52,6 +52,7 @@ const { syncWaActivity } = require('./crm-hub-sync-bridge.cjs');
 const openwaProxy = require('./openwa-proxy.cjs');
 const openwaSlots = require('./openwa-slots.cjs');
 const piiGuard = require('./pii-guard.cjs');
+const avatarVault = require('./crm-avatar-vault.cjs');
 
 const MAX_BODY = 16 * 1024;
 const MAX_HOOK_BODY = 4 * 1024 * 1024;
@@ -1019,12 +1020,27 @@ function create({ dir, siteId, site, now = () => Date.now(), sync = { every: SYN
       return null;
     }
   }
-  // The note is written last, as for media. A picture that is gone is not kept any longer.
-  function avatarKeep(key, picture) {
+  // The note is written last, as for media.
+  // OpenWA is treated as a low-availability pipe: once a real image was captured, a later `none`
+  // response (privacy / rate-limit / account swap) NEVER deletes the saved `.bin` file.
+  function avatarKeep(key, picture, chat = '') {
     fs.mkdirSync(mediaDir, { recursive: true, mode: 0o700 });
-    if (picture) fs.writeFileSync(path.join(mediaDir, key + '.bin'), picture.bytes, { mode: 0o600 });
-    else fs.rmSync(path.join(mediaDir, key + '.bin'), { force: true });
-    fs.writeFileSync(path.join(mediaDir, key + '.json'), JSON.stringify(picture ? { mime: picture.mime, at: now() } : { none: true, at: now() }), { mode: 0o600 });
+    if (picture) {
+      fs.writeFileSync(path.join(mediaDir, key + '.bin'), picture.bytes, { mode: 0o600 });
+      fs.writeFileSync(path.join(mediaDir, key + '.json'), JSON.stringify({ mime: picture.mime, at: now() }), { mode: 0o600 });
+      if (chat) {
+        try {
+          avatarVault.saveAvatar(dir, { chat }, { bytes: picture.bytes, source: 'openwa', now: now() });
+        } catch {}
+      }
+      return;
+    }
+    const prev = avatarKept(key);
+    if (prev?.bytes && prev.bytes.length > 0) {
+      fs.writeFileSync(path.join(mediaDir, key + '.json'), JSON.stringify({ mime: prev.mime || 'image/jpeg', at: now(), pipeNoneAt: now() }), { mode: 0o600 });
+      return;
+    }
+    fs.writeFileSync(path.join(mediaDir, key + '.json'), JSON.stringify({ none: true, at: now() }), { mode: 0o600 });
   }
   // Looks a picture up: { mime, bytes }, null when the chat has none, or a failure when that cannot be told now.
   async function avatarLook(config, row, chat) {
@@ -1056,7 +1072,8 @@ function create({ dir, siteId, site, now = () => Date.now(), sync = { every: SYN
   const avatarMissing = new Map(), avatarLooking = new Map();
   let avatarLine = Promise.resolve();
   // When a newly bound / migrated account gets no avatar from WhatsApp (e.g. customer privacy = "My Contacts"),
-  // fall back cleanly to a cached profile picture already on disk under a sibling account of the same site.
+  // fall back cleanly to: (1) a cached `.bin` already on disk under a sibling account of this site, or
+  // (2) the durable SCRM customer avatar vault (<dir>/crm-avatars/), surviving account deletion & cross-site swaps.
   function avatarFallbackFromSiblingAccounts(account, chat) {
     try {
       for (const other of store.accounts()) {
@@ -1065,27 +1082,34 @@ function create({ dir, siteId, site, now = () => Date.now(), sync = { every: SYN
         if (otherKept?.bytes && otherKept.bytes.length > 0) return otherKept;
       }
     } catch {}
+    try {
+      const durable = avatarVault.lookupAvatar(dir, { chat });
+      if (durable?.bytes && durable.bytes.length > 0) return durable;
+    } catch {}
     return null;
   }
-  // The picture of one chat as it is handed out now: what was kept, looked up first when that is older than a
-  // day. Null when nothing is known of it.
+  // The picture of one chat as it is handed out now: manual SCRM avatar always wins; otherwise what was kept
+  // (refreshed after a day when online, never deleted on `none`), with sibling + durable vault fallback.
   async function avatarOf(account, chat, { cachedOnly = false } = {}) {
     if (!ACCOUNT.test(account) || !CHAT.test(chat)) throw problem('invalid-request');
+    const row = store.account(account);
+    if (!row) throw problem('unknown-account');
+    try {
+      const manual = avatarVault.lookupAvatar(dir, { chat }, { manualOnly: true });
+      if (manual?.bytes && manual.bytes.length > 0) return manual;
+    } catch {}
     const key = avatarKey(account, chat), kept = avatarKept(key);
     if (cachedOnly) {
-      if (!store.account(account)) throw problem('unknown-account');
       return (kept?.bytes ? kept : null) || avatarFallbackFromSiblingAccounts(account, chat) || kept;
     }
     if ((kept && now() - kept.at < AVATAR_FRESH_MS) || (avatarMissing.get(key) || 0) > now()) {
       return (kept?.bytes ? kept : null) || avatarFallbackFromSiblingAccounts(account, chat) || kept;
     }
-    const row = store.account(account);
-    if (!row) throw problem('unknown-account');
     if (!avatarLooking.has(key)) {
       const config = settingsForRow(row), looked = avatarLine.then(() => avatarLook(config, row, chat));
       avatarLine = looked.catch(() => {});
       avatarLooking.set(key, looked.then(picture => {
-        avatarKeep(key, picture);
+        avatarKeep(key, picture, chat);
         console.log(`wa avatar ok account=${row.id} ${picture ? 'bytes=' + picture.bytes.length : 'none'}`);
       }, error => {
         avatarMissing.set(key, now() + MEDIA_RETRY_MS);
@@ -1097,7 +1121,7 @@ function create({ dir, siteId, site, now = () => Date.now(), sync = { every: SYN
     return (fresh?.bytes ? fresh : null) || avatarFallbackFromSiblingAccounts(account, chat) || fresh;
   }
   // Answers with the picture, or with "no content" when the chat has none or nothing can be told now: the page
-  // then leaves the initials. What kind of picture it is, is told by its bytes.
+  // then leaves the initials. Empty 204 responses use `no-store` so browsers never pin a stale missing avatar.
   async function avatar(req, url, res) {
     signedIn(req);
     const found = await avatarOf(url.searchParams.get('account') || '', resolveIncomingChat(url.searchParams.get('chat') || ''), { cachedOnly: url.searchParams.get('cached') === '1' });
@@ -1106,7 +1130,7 @@ function create({ dir, siteId, site, now = () => Date.now(), sync = { every: SYN
       ...(shown ? { 'Content-Type': kind, 'Content-Length': found.bytes.length } : {}),
       'X-Content-Type-Options': 'nosniff',
       'Content-Security-Policy': "sandbox; default-src 'none'",
-      'Cache-Control': `private, max-age=${found ? 3600 : 600}`,
+      'Cache-Control': shown ? 'private, max-age=3600' : 'no-store',
     });
     res.end(shown ? found.bytes : undefined);
     return SENT;

@@ -6356,6 +6356,20 @@ dialog.crm2-picker-dialog::backdrop { background:rgba(15,23,42,.46); backdrop-fi
   border-radius: 50%;
   background: transparent;
 }
+.crm2-avatar-upload-wrap { position:relative; flex-shrink:0; }
+.crm2-avatar-upload-btn {
+  position:relative; display:inline-flex; align-items:center; justify-content:center;
+  padding:0; border:none; background:transparent; border-radius:50%; cursor:pointer;
+}
+.crm2-avatar-upload-btn:focus-visible { outline:var(--fid-px-2) solid #2563eb; outline-offset:var(--fid-px-2); }
+.crm2-avatar-upload-badge {
+  position:absolute; inset:0; border-radius:50%;
+  display:flex; align-items:center; justify-content:center;
+  background:rgba(15,23,42,.56); color:#fff; font-size:var(--fid-px-10p5); font-weight:600;
+  opacity:0; transition:opacity .16s ease; pointer-events:none;
+}
+.crm2-avatar-upload-btn:hover .crm2-avatar-upload-badge,
+.crm2-avatar-upload-btn:focus-visible .crm2-avatar-upload-badge { opacity:1; }
 .crm2-em-row-unread-dot {
   position: absolute;
   top: var(--fid-px-neg-3);

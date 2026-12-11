@@ -3000,3 +3000,90 @@ test('28. Archived legacy_* paid orders remain visible in isolated agent scope (
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('29. Durable CRM Customer Avatar Vault API (GET/POST/DELETE /api/crm/customers/:id/avatar) enforces access control, magic-byte safety, and manual precedence', async () => {
+  const dir = makeTempDir('crm-avatar-vault-');
+  const app = await startTestScrmServer(dir);
+  try {
+    const mangoCookie = await app.login('mango');
+    const lijunCookie = await app.login('lijun');
+    const techCookie = await app.login('techops');
+    const nowIso = new Date().toISOString();
+
+    const r = app.crmHub.service.ingestOmsEvent({
+      eventId: 'evt_av_jenn',
+      eventType: 'order.paid',
+      envelope: {
+        storeId: 's0010',
+        storeDomain: 'dalhoben.com',
+        mediaBuyer: 'mangguo',
+        order: {
+          id: 's0010:wc_av_1',
+          recordKind: 'order',
+          orderNumber: '#AV-100',
+          orderStatus: 'paid',
+          amount: '120.00',
+          placedAt: nowIso,
+          paidAt: nowIso,
+          updatedAt: nowIso,
+          customerIdentity: { phone: '+17876087945', name: 'Jennifer Gonzalez' },
+        },
+      },
+    });
+    const cid = r.customerId;
+
+    // 1. No avatar yet -> 204 with Cache-Control: no-store
+    const emptyRes = await fetch(`${app.baseUrl}/api/crm/customers/${encodeURIComponent(cid)}/avatar`, { headers: { Cookie: mangoCookie } });
+    assert.equal(emptyRes.status, 204);
+    assert.equal(emptyRes.headers.get('cache-control'), 'no-store');
+
+    // 2. Tech role & unrelated agent (lijun) get 403
+    const techRes = await fetch(`${app.baseUrl}/api/crm/customers/${encodeURIComponent(cid)}/avatar`, { headers: { Cookie: techCookie } });
+    assert.equal(techRes.status, 403);
+    const lijunRes = await fetch(`${app.baseUrl}/api/crm/customers/${encodeURIComponent(cid)}/avatar`, { headers: { Cookie: lijunCookie } });
+    assert.equal(lijunRes.status, 403);
+
+    // 3. Reject non-image XSS payload with 415
+    const badRes = await fetch(`${app.baseUrl}/api/crm/customers/${encodeURIComponent(cid)}/avatar`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: mangoCookie },
+      body: JSON.stringify({ dataUrl: 'data:image/png;base64,' + Buffer.from('<svg onload=alert(1)>').toString('base64') }),
+    });
+    assert.equal(badRes.status, 415);
+
+    // 4. Upload real JPEG via JSON dataUrl -> 200, persists into durable vault, GET returns exact bytes
+    const jpeg = Buffer.concat([Buffer.from([0xff, 0xd8, 0xff, 0xe0]), Buffer.alloc(320, 7)]);
+    const upRes = await fetch(`${app.baseUrl}/api/crm/customers/${encodeURIComponent(cid)}/avatar`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: mangoCookie },
+      body: JSON.stringify({ dataUrl: 'data:image/jpeg;base64,' + jpeg.toString('base64') }),
+    });
+    assert.equal(upRes.status, 200);
+    const upJson = await upRes.json();
+    assert.equal(upJson.ok, true);
+    assert.equal(upJson.source, 'manual');
+
+    const getRes = await fetch(`${app.baseUrl}/api/crm/customers/${encodeURIComponent(cid)}/avatar`, { headers: { Cookie: mangoCookie } });
+    assert.equal(getRes.status, 200);
+    assert.equal(getRes.headers.get('content-type'), 'image/jpeg');
+    assert.equal(Buffer.from(await getRes.arrayBuffer()).equals(jpeg), true);
+
+    // 5. Pipe auto-save (`source: 'openwa'`) MUST NOT overwrite manual avatar
+    const avatarVault = require('./crm-avatar-vault.cjs');
+    const pngPipe = Buffer.concat([Buffer.from('\x89PNG\r\n\x1a\n', 'latin1'), Buffer.alloc(240, 3)]);
+    avatarVault.saveAvatar(dir, { phone: '+17876087945' }, { bytes: pngPipe, source: 'openwa' });
+    const stillManual = await fetch(`${app.baseUrl}/api/crm/customers/${encodeURIComponent(cid)}/avatar`, { headers: { Cookie: mangoCookie } });
+    assert.equal(stillManual.status, 200);
+    assert.equal(stillManual.headers.get('content-type'), 'image/jpeg');
+
+    // 6. DELETE clears manual override cleanly -> 204 no-store
+    const delRes = await fetch(`${app.baseUrl}/api/crm/customers/${encodeURIComponent(cid)}/avatar`, { method: 'DELETE', headers: { Cookie: mangoCookie } });
+    assert.equal(delRes.status, 200);
+    const afterDel = await fetch(`${app.baseUrl}/api/crm/customers/${encodeURIComponent(cid)}/avatar`, { headers: { Cookie: mangoCookie } });
+    assert.equal(afterDel.status, 204);
+    assert.equal(afterDel.headers.get('cache-control'), 'no-store');
+  } finally {
+    await app.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

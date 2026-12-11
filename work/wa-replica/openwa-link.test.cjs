@@ -1000,14 +1000,15 @@ test('the picture of a customer: looked up through OpenWA, fetched once and kept
   clock += 2 * 60 * 60 * 1000;
   const next = await Promise.all([avatar(q(chat)), avatar(q(chat)), avatar(q(chat))]);
   assert.deepEqual([next.map(n => n.status), next.map(n => n.type), next.every(n => n.bytes.equals(png)), lookups(), fetches()], [[200, 200, 200], ['image/png', 'image/png', 'image/png'], true, 2, 2]);
-  // no picture: "no content", and that is kept for a day too
+  // no picture: "no content" with Cache-Control: no-store so browsers never pin a stale empty avatar
   const none = await avatar(q(lid));
-  assert.deepEqual([none.status, none.type, none.cache, none.bytes.length, lookups()], [204, null, 'private, max-age=3600', 0, 3]);
+  assert.deepEqual([none.status, none.type, none.cache, none.bytes.length, lookups()], [204, null, 'no-store', 0, 3]);
   assert.deepEqual([(await avatar(q(lid))).status, lookups(), fs.existsSync(file(lid, '.json')), fs.existsSync(file(lid, '.bin'))], [204, 3, true, false]);
-  // a picture that is gone is not kept any longer
+  // low-availability pipe rule: once a picture was captured, OpenWA later returning `none` NEVER deletes the cached .bin
   gw.pictures.delete(chat);
   clock += 25 * 60 * 60 * 1000;
-  assert.deepEqual([(await avatar(q(chat))).status, fs.existsSync(file(chat, '.bin')), lookups()], [204, false, 4]);
+  const preserved = await avatar(q(chat));
+  assert.deepEqual([preserved.status, preserved.bytes.equals(png), fs.existsSync(file(chat, '.bin')), lookups()], [200, true, true, 4]);
   // what cannot be told now is not kept: asked again after ten minutes, and what was kept before is still handed out
   gw.pictures.set(other, jpeg);
   assert.equal((await avatar(q(other))).status, 200);
@@ -1019,7 +1020,7 @@ test('the picture of a customer: looked up through OpenWA, fetched once and kept
   assert.deepEqual([(await avatar(q(other))).status, lookups()], [200, before + 1], 'not asked again at once');
   gw.pictures.set('15550004444@c.us', 'unknown');
   const unknown = await avatar(q('15550004444@c.us'));
-  assert.deepEqual([unknown.status, unknown.cache, fs.existsSync(file('15550004444@c.us', '.json'))], [204, 'private, max-age=600', false], 'nothing known and nothing kept');
+  assert.deepEqual([unknown.status, unknown.cache, fs.existsSync(file('15550004444@c.us', '.json'))], [204, 'no-store', false], 'nothing known and nothing kept');
   clock += 11 * 60 * 1000;
   gw.pictures.set(other, png);
   assert.deepEqual([(await avatar(q(other))).bytes.equals(png), lookups()], [true, before + 3], 'asked again later');
@@ -2233,4 +2234,19 @@ test('GET /api/wa/avatar falls back to sibling account cached avatar when migrat
   });
   assert.equal(r2.status, 200, 'new migrated account must fall back to sibling cached avatar on disk');
   assert((Buffer.from(await r2.arrayBuffer())).equals(jpeg));
+
+  // Durable vault rule: manual vault avatar ALWAYS overrides OpenWA with 0 upstream calls
+  const avatarVault = require('./crm-avatar-vault.cjs');
+  const pngManual = Buffer.concat([Buffer.from('\x89PNG\r\n\x1a\n', 'latin1'), Buffer.alloc(350, 8)]);
+  const vaultChat = '999888777666555@lid';
+  gw.pictures.set(vaultChat, jpeg);
+  const rv1 = await fetch(`http://127.0.0.1:${port}/api/wa/avatar?account=a9&chat=${encodeURIComponent(vaultChat)}`, { headers: { Cookie: lin } });
+  assert.equal(rv1.status, 200);
+  avatarVault.saveAvatar(path.join(tmp, 'main'), { chat: vaultChat }, { bytes: pngManual, source: 'manual', by: 'lin' });
+  const callsBeforeManual = gw.calls.length;
+  const rv2 = await fetch(`http://127.0.0.1:${port}/api/wa/avatar?account=a9&chat=${encodeURIComponent(vaultChat)}`, { headers: { Cookie: lin } });
+  assert.equal(rv2.status, 200);
+  assert.equal(rv2.headers.get('content-type'), 'image/png');
+  assert((Buffer.from(await rv2.arrayBuffer())).equals(pngManual));
+  assert.equal(gw.calls.length, callsBeforeManual, 'manual vault avatar must short-circuit without calling OpenWA');
 });

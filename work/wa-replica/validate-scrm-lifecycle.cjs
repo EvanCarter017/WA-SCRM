@@ -576,7 +576,7 @@ for (const required of ["'POST /api/wa/send-file': async req => {", "if (mediaTy
 // and the server takes a picture only from WhatsApp's own servers or from the gateway.
 for (const required of [
   'function openwaAvatar(c) {',
-  "if (!c.account || !account(c.account)?.linked || (!c.waChat && digits.length < 7)) return grpGlyph;",
+  'const waLinked = Boolean(c.account && account(c.account)?.linked && (c.waChat || digits.length >= 7));',
   "if (event.target.classList?.contains('openwa-avatar')) {",
   'openwaAvatarEmpty.set(',
   'function openwaPickMigratedName(',
@@ -586,6 +586,9 @@ for (const required of [
 assert(read(path.join(__dirname, 'fidelity-ai.js')).includes('function aiPatchMessageTranslationDom('), 'fidelity-ai.js must patch translations in-place without full DOM flicker');
 assert(read(path.join(__dirname, 'fidelity-crm-v2.js')).includes('function deriveCarrierShippedAt('), 'fidelity-crm-v2.js must prioritize carrier tracking timestamps for shippedAt stepper');
 assert(read(path.join(__dirname, 'openwa-link.cjs')).includes('function avatarFallbackFromSiblingAccounts('), 'openwa-link.cjs must support sibling-account cached avatar fallback');
+assert(read(path.join(__dirname, 'openwa-link.cjs')).includes("'Cache-Control': shown ? 'private, max-age=3600' : 'no-store'"), 'openwa-link.cjs must never long-cache empty 204 avatars');
+assert(fs.existsSync(path.join(__dirname, 'crm-avatar-vault.cjs')), 'crm-avatar-vault.cjs must exist for durable customer avatar storage');
+assert(read(path.join(__dirname, 'fidelity-crm-v2.js')).includes('crm2-btn-upload-avatar'), 'fidelity-crm-v2.js must expose manual customer avatar upload in drawer');
 assert(appJs.includes("+esc(c.initials||c.initial||initial(c.name))+openwaAvatar(c)+'</span>';"), 'every avatar must offer the customer\'s picture');
 for (const required of ["'GET /api/wa/avatar': avatar,", 'const AVATAR_FRESH_MS = 24 * 60 * 60 * 1000;', "if (address.origin !== new URL(config.baseUrl).origin && !(address.protocol === 'https:' && AVATAR_HOSTS.test(address.hostname))) throw problem('gateway-failed');", "response = await fetch(address, { redirect: 'error', signal: AbortSignal.timeout(TIMEOUT_MS) });"]) {
   assert(read(path.join(__dirname, 'openwa-link.cjs')).includes(required), `openwa-link.cjs is missing ${required}`);
