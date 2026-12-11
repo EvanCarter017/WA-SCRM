@@ -336,6 +336,7 @@ function present({ seq, account, name, at, body }) {
     const chat = String(d.chatId || (fromMe ? d.to : d.from) || '');
     const isGroup = Boolean(d.isGroup) || d.kind === 'group' || isGroupChatId(chat);
     if (d.isStatusBroadcast || chat === 'status@broadcast' || !CHAT.test(chat) || !['individual', 'group'].includes(d.kind || (isGroup ? 'group' : 'individual'))) return null;
+    if (d.hdCopyOf || (d.metadata && typeof d.metadata === 'object' && d.metadata.hdCopyOf)) return null;
     const number = !isGroup ? /^([0-9]{5,20})@c\.us$/.exec(chat) : null;
     const adReferral = !isGroup ? normalizeAdReferral(d.adReferral || d.referral || d.ctwaContext) : null;
     const quoted = d.quotedMessage && typeof d.quotedMessage === 'object' && (d.quotedMessage.id || d.quotedMessage.body)

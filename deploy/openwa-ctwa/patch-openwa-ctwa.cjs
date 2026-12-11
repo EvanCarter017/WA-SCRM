@@ -9,9 +9,13 @@ const assert = require('node:assert/strict');
 const TARGET = process.env.OPENWA_MAPPER_PATH || '/app/dist/engine/adapters/message-mapper.js';
 const UTILS_TARGET = process.env.OPENWA_WWEBJS_UTILS_PATH || '/app/node_modules/whatsapp-web.js/src/util/Injected/Utils.js';
 const MESSAGING_TARGET = process.env.OPENWA_WWEBJS_MESSAGING_PATH || '/app/dist/engine/adapters/wwebjs-messaging.js';
+const EVENTS_TARGET = process.env.OPENWA_WWEBJS_EVENTS_PATH || '/app/dist/engine/adapters/wwebjs-message-events.js';
 const MARKER = '/* WA-SCRM-CTWA-PATCH:v1 */';
 const FWD_MARKER = '/* WA-SCRM-FORWARD-LAZY-PATCH:v1 */';
 const DEEP_HIST_MARKER = '/* WA-SCRM-DEEP-HISTORY-SYNC-PATCH:v1 */';
+const HD_META_MARKER = '/* WA-SCRM-HD-COPY-META-PATCH:v1 */';
+const HD_FILTER_MARKER = '/* WA-SCRM-HD-DUAL-UPLOAD-FILTER-PATCH:v1 */';
+const FWD_OWN_FILTER_MARKER = '/* WA-SCRM-FORWARD-OWN-FILTER-PATCH:v1 */';
 
 const HELPER = `${MARKER}
 function extractAdReferral(msg) {
@@ -806,19 +810,291 @@ async function selfTestDeepHistorySync(filePath = MESSAGING_TARGET) {
   }
 }
 
+const HD_META_ANCHOR = `        msg.isEphemeral = message.isEphemeral;
+        msg.isStatusV3 = message.isStatusV3;`;
+
+const HD_META_PATCHED = `        msg.isEphemeral = message.isEphemeral;
+        msg.isStatusV3 = message.isStatusV3;
+        ${HD_META_MARKER}
+        try {
+            const rawAssoc = msg.associationType ?? message.associationType ?? message.__x_associationType;
+            if (rawAssoc != null) msg.associationType = rawAssoc;
+            const rawViewMode = msg.viewMode ?? message.viewMode ?? message.__x_viewMode;
+            if (rawViewMode != null) msg.viewMode = rawViewMode;
+            const rawKind = msg.kind ?? message.kind ?? message.__x_kind;
+            if (rawKind != null) msg.kind = rawKind;
+            const rawParent = msg.parentMsgKey ?? message.parentMsgKey ?? message.__x_parentMsgKey;
+            if (rawParent != null) {
+                msg.parentMsgKey = typeof rawParent === 'string'
+                    ? rawParent
+                    : (rawParent._serialized || rawParent.$1 || (typeof rawParent.toString === 'function' ? rawParent.toString() : undefined));
+            }
+        } catch {}`;
+
+function applyHdMetaPatch(filePath = UTILS_TARGET) {
+  let src = fs.readFileSync(filePath, 'utf8');
+  if (src.includes(HD_META_MARKER)) return { patched: false, already: true };
+  const idx = src.indexOf(HD_META_ANCHOR);
+  assert(idx >= 0, `OpenWA HD metadata anchor missing in ${filePath}. Upstream whatsapp-web.js may have changed Utils.js.`);
+  src = src.slice(0, idx) + HD_META_PATCHED + src.slice(idx + HD_META_ANCHOR.length);
+  fs.writeFileSync(filePath, src, 'utf8');
+  return { patched: true, already: false };
+}
+
+function selfTestHdMeta(filePath = UTILS_TARGET) {
+  const src = fs.readFileSync(filePath, 'utf8');
+  assert(src.includes(HD_META_MARKER), 'HD metadata marker missing after patch');
+  const start = src.indexOf('window.WWebJS.getMessageModel = (message) => {');
+  assert(start >= 0, 'window.WWebJS.getMessageModel missing');
+  const end = src.indexOf('    };\n', start);
+  assert(end > start, 'window.WWebJS.getMessageModel closing brace missing');
+  const snippet = src.slice(start, end + 7);
+  const win = {
+    WWebJS: {},
+    require(name) {
+      if (name === 'WALinkify') return { findLinks: () => [] };
+      return undefined;
+    },
+  };
+  new Function('window', snippet)(win);
+
+  const hdChild = win.WWebJS.getMessageModel({
+    id: { _serialized: 'true_1@lid_HD1', remote: { _serialized: '1@lid' } },
+    type: 'image',
+    body: '',
+    isEphemeral: false,
+    isStatusV3: false,
+    associationType: 'HD_IMAGE_DUAL_UPLOAD',
+    viewMode: 'HIDDEN',
+    kind: 'associatedImage',
+    parentMsgKey: { _serialized: 'true_1@lid_PARENT1' },
+    serialize() {
+      return { id: { _serialized: 'true_1@lid_HD1', remote: { _serialized: '1@lid' } }, type: 'image', body: '' };
+    },
+  });
+  assert.equal(hdChild.associationType, 'HD_IMAGE_DUAL_UPLOAD');
+  assert.equal(hdChild.viewMode, 'HIDDEN');
+  assert.equal(hdChild.kind, 'associatedImage');
+  assert.equal(hdChild.parentMsgKey, 'true_1@lid_PARENT1');
+
+  const hdDollarKey = win.WWebJS.getMessageModel({
+    id: { $1: 'true_1@lid_HD2', remote: { $1: '1@lid' } },
+    type: 'video',
+    body: '',
+    __x_associationType: 'HD_VIDEO_DUAL_UPLOAD',
+    __x_viewMode: 'HIDDEN',
+    __x_parentMsgKey: { $1: 'true_1@lid_PARENT2' },
+    serialize() {
+      return { id: { $1: 'true_1@lid_HD2', remote: { $1: '1@lid' } }, type: 'video', body: '' };
+    },
+  });
+  assert.equal(hdDollarKey.associationType, 'HD_VIDEO_DUAL_UPLOAD');
+  assert.equal(hdDollarKey.viewMode, 'HIDDEN');
+  assert.equal(hdDollarKey.parentMsgKey, 'true_1@lid_PARENT2');
+
+  const plain = win.WWebJS.getMessageModel({
+    id: { _serialized: 'true_1@lid_PLAIN', remote: { _serialized: '1@lid' } },
+    type: 'image',
+    body: '',
+    serialize() {
+      return { id: { _serialized: 'true_1@lid_PLAIN', remote: { _serialized: '1@lid' } }, type: 'image', body: '' };
+    },
+  });
+  assert.equal(plain.associationType, undefined);
+  assert.equal(plain.viewMode, undefined);
+  assert.equal(plain.parentMsgKey, undefined);
+}
+
+const HD_FILTER_ANCHOR = `function isNotice(msg, logger) {
+    if (!NOTICE_TYPES.has(msg.type))
+        return false;`;
+
+const HD_FILTER_PATCHED = `${HD_FILTER_MARKER}
+const HD_DUAL_UPLOAD_TYPES = new Set([
+    'HD_IMAGE_DUAL_UPLOAD',
+    'HD_VIDEO_DUAL_UPLOAD',
+    'HEVC_VIDEO_DUAL_UPLOAD',
+    'AV1_VIDEO_DUAL_UPLOAD',
+    'STREAMED_HD_VIDEO_DUAL_UPLOAD',
+    'ORIGINAL_VIDEO_DUAL_UPLOAD',
+    'ORIGINAL_IMAGE_DUAL_UPLOAD',
+    'STREAMED_HEVC_VIDEO_DUAL_UPLOAD',
+    '5', '10', '19', '21', '22', '23', '24', '25',
+]);
+function isHiddenDualUploadCopy(msg) {
+    try {
+        const raw = msg && typeof msg._data === 'object' && msg._data ? msg._data : null;
+        if (!raw)
+            return false;
+        const assoc = raw.associationType != null ? String(raw.associationType).trim().toUpperCase() : '';
+        const viewMode = raw.viewMode != null ? String(raw.viewMode).trim().toUpperCase() : '';
+        if (assoc && (HD_DUAL_UPLOAD_TYPES.has(assoc) || assoc.endsWith('_DUAL_UPLOAD'))) {
+            return true;
+        }
+        if (viewMode === 'HIDDEN' && assoc !== 'MEDIA_ALBUM' && assoc !== 'MEDIA_POLL') {
+            const msgType = String((msg && msg.type) || raw.type || '').toLowerCase();
+            const rawKind = String(raw.kind || '').toLowerCase();
+            if (raw.parentMsgKey || rawKind === 'associatedimage' || rawKind === 'associatedvideo' || msgType === 'image' || msgType === 'video') {
+                return true;
+            }
+        }
+        return false;
+    }
+    catch {
+        return false;
+    }
+}
+function isNotice(msg, logger) {
+    if (isHiddenDualUploadCopy(msg)) {
+        const raw = msg && typeof msg._data === 'object' && msg._data ? msg._data : {};
+        const msgId = (0, whatsapp_web_js_types_1.readWid)(msg && msg.id);
+        const assoc = raw.associationType != null ? String(raw.associationType) : '-';
+        const viewMode = raw.viewMode != null ? String(raw.viewMode) : '-';
+        const parentKey = raw.parentMsgKey != null ? String(raw.parentMsgKey) : '-';
+        logger?.log?.(\`[wa-scrm-hd-drop] id=\${msgId || '-'} assoc=\${assoc} viewMode=\${viewMode} parent=\${parentKey}\`);
+        return true;
+    }
+    if (!NOTICE_TYPES.has(msg.type))
+        return false;`;
+
+function applyHdDualUploadFilterPatch(filePath = EVENTS_TARGET) {
+  let src = fs.readFileSync(filePath, 'utf8');
+  if (src.includes(HD_FILTER_MARKER)) return { patched: false, already: true };
+  const idx = src.indexOf(HD_FILTER_ANCHOR);
+  assert(idx >= 0, `OpenWA HD dual-upload filter anchor missing in ${filePath}. Upstream OpenWA may have changed wwebjs-message-events.js.`);
+  src = src.slice(0, idx) + HD_FILTER_PATCHED + src.slice(idx + HD_FILTER_ANCHOR.length);
+  fs.writeFileSync(filePath, src, 'utf8');
+  return { patched: true, already: false };
+}
+
+function selfTestHdDualUploadFilter(filePath = EVENTS_TARGET) {
+  const src = fs.readFileSync(filePath, 'utf8');
+  assert(src.includes(HD_FILTER_MARKER), 'HD dual-upload filter marker missing after patch');
+  const start = src.indexOf(HD_FILTER_MARKER);
+  const end = src.indexOf('\nfunction isUnlistedContentless(', start);
+  assert(start >= 0 && end > start, 'patched isNotice block bounds missing in wwebjs-message-events.js');
+  const block = src.slice(start, end);
+  const fn = new Function('NOTICE_TYPES', 'whatsapp_web_js_types_1', `${block}\nreturn { isNotice, isHiddenDualUploadCopy };`);
+  const { isNotice } = fn(
+    new Set(['e2e_notification', 'gp2', 'album', 'protocol']),
+    { readWid: id => (typeof id === 'string' ? id : (id && (id._serialized || id.$1)) || '') }
+  );
+  const logs = [];
+  const logger = { log: m => logs.push(m), debug() {} };
+
+  // Must DROP all dual-upload HD children (string enums, proto numeric ids, future *_DUAL_UPLOAD, hidden associated media)
+  assert.equal(isNotice({ id: { _serialized: 'true_1@lid_HD1' }, type: 'image', _data: { associationType: 'HD_IMAGE_DUAL_UPLOAD', viewMode: 'HIDDEN', parentMsgKey: 'true_1@lid_P1' } }, logger), true);
+  assert.equal(isNotice({ id: { _serialized: 'true_1@lid_HD2' }, type: 'video', _data: { associationType: 'HD_VIDEO_DUAL_UPLOAD', viewMode: 'HIDDEN', parentMsgKey: 'true_1@lid_P2' } }, logger), true);
+  assert.equal(isNotice({ id: { _serialized: 'true_1@lid_HD3' }, type: 'image', _data: { associationType: 10, parentMsgKey: 'true_1@lid_P3' } }, logger), true);
+  assert.equal(isNotice({ id: { _serialized: 'true_1@lid_HD4' }, type: 'video', _data: { associationType: 5, parentMsgKey: 'true_1@lid_P4' } }, logger), true);
+  assert.equal(isNotice({ id: { _serialized: 'true_1@lid_HD5' }, type: 'image', _data: { associationType: 'ULTRA_HD_IMAGE_DUAL_UPLOAD' } }, logger), true);
+  assert.equal(isNotice({ id: { _serialized: 'true_1@lid_HD6' }, type: 'image', _data: { viewMode: 'HIDDEN', kind: 'associatedImage', parentMsgKey: 'true_1@lid_P6' } }, logger), true);
+  // Safe when logger is undefined (e.g. wwebjs-chats.js lastMessage)
+  assert.equal(isNotice({ id: { _serialized: 'true_1@lid_HD7' }, type: 'image', _data: { associationType: 'HD_IMAGE_DUAL_UPLOAD' } }), true);
+  assert.ok(logs.some(l => l.includes('[wa-scrm-hd-drop]') && l.includes('HD_IMAGE_DUAL_UPLOAD')));
+
+  // Must KEEP standard HD parent, MEDIA_ALBUM photos, MEDIA_POLL photos, and ordinary messages
+  assert.equal(isNotice({ id: { _serialized: 'true_1@lid_P1' }, type: 'image', _data: { viewMode: 'VISIBLE' } }, logger), false);
+  assert.equal(isNotice({ id: { _serialized: 'true_1@lid_ALB1' }, type: 'image', _data: { associationType: 'MEDIA_ALBUM', viewMode: 'MEDIA_ALBUM', parentMsgKey: 'true_1@lid_ALB_PARENT' } }, logger), false);
+  assert.equal(isNotice({ id: { _serialized: 'true_1@lid_ALB2' }, type: 'image', _data: { associationType: 1, viewMode: 'MEDIA_ALBUM', parentMsgKey: 'true_1@lid_ALB_PARENT' } }, logger), false);
+  assert.equal(isNotice({ id: { _serialized: 'true_1@lid_POLL1' }, type: 'image', _data: { associationType: 'MEDIA_POLL', viewMode: 'POLL_MEDIA' } }, logger), false);
+  assert.equal(isNotice({ id: { _serialized: 'true_1@lid_TXT1' }, type: 'chat', _data: {} }, logger), false);
+  assert.equal(isNotice({ id: { _serialized: 'true_1@lid_DOC1' }, type: 'document', _data: { viewMode: 'VISIBLE' } }, logger), false);
+  // Original notice types stay dropped
+  assert.equal(isNotice({ id: { _serialized: 'false_1@lid_N1' }, type: 'e2e_notification', _data: {} }, logger), true);
+}
+
+const FWD_OWN_FILTER_ANCHOR = `        return (await chat?.fetchMessages({ fromMe: true })) ?? [];
+    }
+    async reactToMessage(`;
+
+const FWD_OWN_FILTER_PATCHED = `        ${FWD_OWN_FILTER_MARKER}
+        const own = (await chat?.fetchMessages({ fromMe: true })) ?? [];
+        return own.filter(m => !(0, wwebjs_message_events_1.isNotice)(m, this.host.logger));
+    }
+    async reactToMessage(`;
+
+function applyLoadedOwnMessagesFilterPatch(filePath = MESSAGING_TARGET) {
+  let src = fs.readFileSync(filePath, 'utf8');
+  if (src.includes(FWD_OWN_FILTER_MARKER)) return { patched: false, already: true };
+  const idx = src.indexOf(FWD_OWN_FILTER_ANCHOR);
+  assert(idx >= 0, `OpenWA loadedOwnMessages filter anchor missing in ${filePath}. Upstream OpenWA may have changed wwebjs-messaging.js.`);
+  src = src.slice(0, idx) + FWD_OWN_FILTER_PATCHED + src.slice(idx + FWD_OWN_FILTER_ANCHOR.length);
+  fs.writeFileSync(filePath, src, 'utf8');
+  return { patched: true, already: false };
+}
+
+async function selfTestLoadedOwnMessagesFilter(filePath = MESSAGING_TARGET) {
+  const src = fs.readFileSync(filePath, 'utf8');
+  assert(src.includes(FWD_OWN_FILTER_MARKER), 'loadedOwnMessages filter marker missing after patch');
+  const start = src.indexOf('async loadedOwnMessages(chatId) {');
+  const end = src.indexOf('\n    async reactToMessage(', start);
+  assert(start >= 0 && end > start, 'loadedOwnMessages bounds missing in wwebjs-messaging.js');
+  const methodSrc = src.slice(start, end);
+  const cls = new Function('wwebjs_chats_1', 'wwebjs_message_events_1', `return class { ${methodSrc} };`)(
+    { recoverGroupChatById: () => null },
+    { isNotice: m => Boolean(m && m._data && m._data.associationType === 'HD_IMAGE_DUAL_UPLOAD') }
+  );
+  const inst = new cls();
+  inst.host = { logger: { log() {} } };
+  inst.client = () => ({
+    getChatById: async () => ({
+      fetchMessages: async () => [
+        { id: { _serialized: 'true_1@lid_PARENT' }, type: 'image', _data: { viewMode: 'VISIBLE' } },
+        { id: { _serialized: 'true_1@lid_HDCHILD' }, type: 'image', _data: { associationType: 'HD_IMAGE_DUAL_UPLOAD', viewMode: 'HIDDEN' } },
+      ],
+    }),
+  });
+  const own = await inst.loadedOwnMessages('1@lid');
+  assert.equal(own.length, 1, 'loadedOwnMessages must filter out hidden HD child copy');
+  assert.equal(own[0].id._serialized, 'true_1@lid_PARENT');
+}
+
 if (require.main === module) {
   (async () => {
     const res = applyPatch(TARGET);
     selfTest(TARGET);
     const fwd = applyForwardPatch(UTILS_TARGET);
     await selfTestForward(UTILS_TARGET);
+    const hdMeta = applyHdMetaPatch(UTILS_TARGET);
+    selfTestHdMeta(UTILS_TARGET);
+    const hdFilter = applyHdDualUploadFilterPatch(EVENTS_TARGET);
+    selfTestHdDualUploadFilter(EVENTS_TARGET);
     const deep = applyDeepHistorySyncPatch(MESSAGING_TARGET);
     await selfTestDeepHistorySync(MESSAGING_TARGET);
-    console.log(`openwa-ctwa-patch ok patched=${res.patched ? 1 : 0} already=${res.already ? 1 : 0} fwdPatched=${fwd.patched ? 1 : 0} fwdAlready=${fwd.already ? 1 : 0} deepPatched=${deep.patched ? 1 : 0} deepAlready=${deep.already ? 1 : 0}`);
+    const ownFilter = applyLoadedOwnMessagesFilterPatch(MESSAGING_TARGET);
+    await selfTestLoadedOwnMessagesFilter(MESSAGING_TARGET);
+    console.log(
+      `openwa-ctwa-patch ok patched=${res.patched ? 1 : 0} already=${res.already ? 1 : 0}`
+      + ` fwdPatched=${fwd.patched ? 1 : 0} fwdAlready=${fwd.already ? 1 : 0}`
+      + ` hdMetaPatched=${hdMeta.patched ? 1 : 0} hdMetaAlready=${hdMeta.already ? 1 : 0}`
+      + ` hdFilterPatched=${hdFilter.patched ? 1 : 0} hdFilterAlready=${hdFilter.already ? 1 : 0}`
+      + ` deepPatched=${deep.patched ? 1 : 0} deepAlready=${deep.already ? 1 : 0}`
+      + ` ownFilterPatched=${ownFilter.patched ? 1 : 0} ownFilterAlready=${ownFilter.already ? 1 : 0}`
+    );
   })().catch(err => {
     console.error(err);
     process.exit(1);
   });
 }
 
-module.exports = { applyPatch, selfTest, applyForwardPatch, selfTestForward, applyDeepHistorySyncPatch, selfTestDeepHistorySync, MARKER, FWD_MARKER, DEEP_HIST_MARKER };
+module.exports = {
+  applyPatch,
+  selfTest,
+  applyForwardPatch,
+  selfTestForward,
+  applyHdMetaPatch,
+  selfTestHdMeta,
+  applyHdDualUploadFilterPatch,
+  selfTestHdDualUploadFilter,
+  applyDeepHistorySyncPatch,
+  selfTestDeepHistorySync,
+  applyLoadedOwnMessagesFilterPatch,
+  selfTestLoadedOwnMessagesFilter,
+  MARKER,
+  FWD_MARKER,
+  DEEP_HIST_MARKER,
+  HD_META_MARKER,
+  HD_FILTER_MARKER,
+  FWD_OWN_FILTER_MARKER,
+};

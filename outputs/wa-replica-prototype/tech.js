@@ -1449,7 +1449,7 @@
     const pinnedTag = eff?.pinnedTag || (eff?.pinnedVersion ? `v${eff.pinnedVersion}` : '—');
     const latestTag = eff?.latestTag || (eff?.latestVersion ? `v${eff.latestVersion}` : '—');
     const behind = Number(eff?.releasesBehind) || 0;
-    const patchText = eff?.isPatchedImage ? `CTWA 补丁 (${eff.patchVersion || 'ctwa-referral-v3'})` : '官方原版镜像';
+    const patchText = eff?.isPatchedImage ? `CTWA 补丁 (${eff.patchVersion || 'ctwa-referral-v4'})` : '官方原版镜像';
     const pubDate = eff?.latestPublishedAt ? String(eff.latestPublishedAt).slice(0, 10) : '';
     const latestSub = !eff?.latestTag
       ? (busy ? '正在查询 GitHub Release…' : '暂无上游版本数据')
@@ -1575,7 +1575,7 @@
       ${signalsHtml}
       <div class="fid-master-openwa-meta">
         <span>当前基线：<strong>${esc(m.pinnedTag || 'v0.36.0')}</strong></span>
-        <span>补丁版本：<code>${esc(m.patchVersion || 'ctwa-referral-v3')}</code></span>
+        <span>补丁版本：<code>${esc(m.patchVersion || 'ctwa-referral-v4')}</code></span>
         <span>配置镜像：<code>${esc(m.configuredImage || 'wa-scrm-openwa:0.36.0-ctwa')}</code></span>
         ${eff.latestTag ? `<span>上游最新：<strong>${esc(eff.latestTag)}</strong>${eff.latestPublishedAt ? `（${esc(String(eff.latestPublishedAt).slice(0, 10))}）` : ''}</span>` : ''}
         <span>上次检查：${esc(fmtDate(m.checkedAt))}${m.cached ? '（缓存）' : ''}</span>

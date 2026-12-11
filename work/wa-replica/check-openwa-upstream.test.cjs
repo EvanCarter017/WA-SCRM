@@ -5,7 +5,20 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { checkOpenwaUpstream, compareSemver, bumpKind, readManifest } = require('./check-openwa-upstream.cjs');
-const { applyPatch, selfTest, applyForwardPatch, selfTestForward, applyDeepHistorySyncPatch, selfTestDeepHistorySync } = require('../../deploy/openwa-ctwa/patch-openwa-ctwa.cjs');
+const {
+  applyPatch,
+  selfTest,
+  applyForwardPatch,
+  selfTestForward,
+  applyHdMetaPatch,
+  selfTestHdMeta,
+  applyHdDualUploadFilterPatch,
+  selfTestHdDualUploadFilter,
+  applyDeepHistorySyncPatch,
+  selfTestDeepHistorySync,
+  applyLoadedOwnMessagesFilterPatch,
+  selfTestLoadedOwnMessagesFilter,
+} = require('../../deploy/openwa-ctwa/patch-openwa-ctwa.cjs');
 
 test('semver comparison and bump classification handle v-prefixes and prereleases', () => {
   assert.equal(compareSemver('v0.31.0', '0.31.0'), 0);
@@ -120,10 +133,21 @@ function buildIncomingMessageBase(msg) {
   selfTest(fixture);
   const r2 = applyPatch(fixture);
   assert.equal(r2.already, true);
-  assert.equal(readManifest().patchVersion, 'ctwa-referral-v3');
+  assert.equal(readManifest().patchVersion, 'ctwa-referral-v4');
 
   const utilsFixture = path.join(dir, 'Utils.js');
-  fs.writeFileSync(utilsFixture, `    window.WWebJS.forwardMessage = async (chatId, msgId) => {
+  fs.writeFileSync(utilsFixture, `    window.WWebJS.getMessageModel = (message) => {
+        const msg = message.serialize();
+
+        const { findLinks } = window.require('WALinkify');
+
+        msg.isEphemeral = message.isEphemeral;
+        msg.isStatusV3 = message.isStatusV3;
+        msg.links = findLinks(message.body).map((link) => ({ link: link.href }));
+        return msg;
+    };
+
+    window.WWebJS.forwardMessage = async (chatId, msgId) => {
         const msg =
             window.require('WAWebCollections').Msg.get(msgId);
         const chat = await window.WWebJS.getChat(chatId, { getAsModel: false });
@@ -139,9 +163,37 @@ function buildIncomingMessageBase(msg) {
   assert.equal(applyForwardPatch(utilsFixture).patched, true);
   await selfTestForward(utilsFixture);
   assert.equal(applyForwardPatch(utilsFixture).already, true);
+  assert.equal(applyHdMetaPatch(utilsFixture).patched, true);
+  selfTestHdMeta(utilsFixture);
+  assert.equal(applyHdMetaPatch(utilsFixture).already, true);
+
+  const eventsFixture = path.join(dir, 'wwebjs-message-events.js');
+  fs.writeFileSync(eventsFixture, `const NOTICE_TYPES = new Set(['e2e_notification', 'gp2', 'album']);
+function isNotice(msg, logger) {
+    if (!NOTICE_TYPES.has(msg.type))
+        return false;
+    logger?.debug('Dropping notice');
+    return true;
+}
+function isUnlistedContentless(msg, logger) {
+    return false;
+}
+`);
+  assert.equal(applyHdDualUploadFilterPatch(eventsFixture).patched, true);
+  selfTestHdDualUploadFilter(eventsFixture);
+  assert.equal(applyHdDualUploadFilterPatch(eventsFixture).already, true);
 
   const msgFixture = path.join(dir, 'wwebjs-messaging.js');
   fs.writeFileSync(msgFixture, `class X {
+    async loadedOwnMessages(chatId) {
+        const chat = await this.client()
+            .getChatById(chatId)
+            .catch(error => (0, wwebjs_chats_1.recoverGroupChatById)(this.host, 'forwardMessage', chatId, error));
+        return (await chat?.fetchMessages({ fromMe: true })) ?? [];
+    }
+    async reactToMessage(chatId, messageId, emoji) {
+        return;
+    }
     async getChatHistory(chatId, limit = 50, includeMedia = false, mediaMaxBytes, signal) {
         const safeLimit = Number.isFinite(limit) && limit >= 1 ? Math.trunc(limit) : 50;
         let chatWid;
@@ -158,5 +210,8 @@ function buildIncomingMessageBase(msg) {
   assert.equal(applyDeepHistorySyncPatch(msgFixture).patched, true);
   await selfTestDeepHistorySync(msgFixture);
   assert.equal(applyDeepHistorySyncPatch(msgFixture).already, true);
+  assert.equal(applyLoadedOwnMessagesFilterPatch(msgFixture).patched, true);
+  await selfTestLoadedOwnMessagesFilter(msgFixture);
+  assert.equal(applyLoadedOwnMessagesFilterPatch(msgFixture).already, true);
   fs.rmSync(dir, { recursive: true, force: true });
 });

@@ -4,10 +4,11 @@
   "pinnedTag": "v0.36.0",
   "baseImage": "ghcr.io/rmyndharis/openwa:0.36.0@sha256:95e432943dfcbcfe3bf70cee5089ae49f7db6e98bd0fc01c4818331690eaef7d",
   "patchedImage": "wa-scrm-openwa:0.36.0-ctwa",
-  "patchVersion": "ctwa-referral-v3",
-  "patchSummary": "Passthrough WhatsApp Web ctwaContext / entryPointConversionSource / entryPointConversionApp as message.adReferral (including non-standard interactive/CTWA types), lazy-load WAWebForwardMessageFlow.react, trigger on-demand primary-phone history sync, and request placeholder resend for historical ciphertext stubs.",
+  "patchVersion": "ctwa-referral-v4",
+  "patchSummary": "Passthrough WhatsApp Web ctwaContext / entryPointConversionSource / entryPointConversionApp as message.adReferral (including non-standard interactive/CTWA types), lazy-load WAWebForwardMessageFlow.react, filter hidden HD/dual-upload child copies across wwebjs events/history/forwards, trigger on-demand primary-phone history sync, and request placeholder resend for historical ciphertext stubs.",
   "patchedDistFiles": [
     "dist/engine/adapters/message-mapper.js",
+    "dist/engine/adapters/wwebjs-message-events.js",
     "dist/engine/adapters/wwebjs-messaging.js",
     "node_modules/whatsapp-web.js/src/util/Injected/Utils.js"
   ],

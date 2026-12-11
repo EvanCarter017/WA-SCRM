@@ -1514,6 +1514,50 @@ test('WhatsApp message actions (reply, forward, pin/unpin, star, edit, delete), 
   assert.equal(evs.length, 1);
   assert.deepEqual(evs[0].quoted, { id: msgId, body: 'Original question' });
   assert.equal(evs[0].forwarded, true);
+
+  // 9. Feed present() drops hidden HD dual-upload child copies (hdCopyOf / metadata.hdCopyOf) while keeping parent images
+  const hdCursor = link.store.lastEvent();
+  await deliver(session.id, 'message.sent', {
+    id: `true_${chat1}_HD_PARENT`,
+    from: '15550000000@c.us',
+    to: chat1,
+    chatId: chat1,
+    body: '',
+    type: 'image',
+    timestamp: Math.floor(clock / 1000),
+    fromMe: true,
+    isGroup: false,
+    kind: 'individual',
+  });
+  await deliver(session.id, 'message.sent', {
+    id: `true_${chat1}_HD_CHILD_1`,
+    from: '15550000000@c.us',
+    to: chat1,
+    chatId: chat1,
+    body: '',
+    type: 'image',
+    timestamp: Math.floor(clock / 1000),
+    fromMe: true,
+    isGroup: false,
+    kind: 'individual',
+    hdCopyOf: `true_${chat1}_HD_PARENT`,
+  });
+  await deliver(session.id, 'message.sent', {
+    id: `true_${chat1}_HD_CHILD_2`,
+    from: '15550000000@c.us',
+    to: chat1,
+    chatId: chat1,
+    body: '',
+    type: 'image',
+    timestamp: Math.floor(clock / 1000),
+    fromMe: true,
+    isGroup: false,
+    kind: 'individual',
+    metadata: { hdCopyOf: `true_${chat1}_HD_PARENT` },
+  });
+  const hdEvs = (await feed('client-qf-01', hdCursor)).json.events;
+  assert.equal(hdEvs.length, 1, 'HD dual-upload child copies must be filtered from SCRM feed');
+  assert.equal(hdEvs[0].id, `true_${chat1}_HD_PARENT`);
 });
 
 test('silent deep history backfill pulls messages beyond 50 newest-first, deduplicates, persists deep_synced, and resumes after disconnect', async () => {
