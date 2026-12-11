@@ -2877,3 +2877,126 @@ test('A/B tier cart & abandoned amount tracking: latest-per-store dedup (no 3x i
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('28. Archived legacy_* paid orders remain visible in isolated agent scope (S-tier) while other modern stores stay isolated', async () => {
+  const dir = makeTempDir('crm-legacy-scope-');
+  const app = await startTestScrmServer(dir);
+  try {
+    const mango = { username: 'mango', site: 'mango', name: '芒果', role: 'agent' };
+    const nowIso = new Date().toISOString();
+
+    // Legacy paid order on legacy_shopvialcove (media_buyer='') + abandoned checkout on s0010 (like Jennifer Gonzalez)
+    const rLeg = app.crmHub.service.ingestOmsEvent({
+      eventId: 'evt_leg_jenn_1',
+      eventType: 'order.paid',
+      envelope: {
+        storeId: 'legacy_shopvialcove',
+        storeDomain: 'shopvialcove.com',
+        mediaBuyer: '',
+        isHistoricalBackfill: true,
+        order: {
+          id: 'legacy_shopvialcove:239158-928507',
+          recordKind: 'order',
+          orderNumber: '239158-928507',
+          orderStatus: 'paid',
+          amount: '205.00',
+          placedAt: '2026-11-08T16:46:36.000Z',
+          paidAt: '2026-11-08T16:46:36.000Z',
+          updatedAt: nowIso,
+          customerIdentity: { phone: '+17876087945', email: 'jenn@example.com', name: 'Jennifer Gonzalez' },
+        },
+      },
+    });
+    assert.equal(rLeg.ok, true);
+    // Simulate initial_backfill S-tier mark on crm_customers (exact production state for legacy_shopvialcove buyers)
+    app.crmHub.db.prepare(`UPDATE crm_customers SET tier = 'S', customer_status = 'converted' WHERE id = ?`).run(rLeg.customerId);
+    app.crmHub.service.ingestOmsEvent({
+      eventId: 'evt_leg_jenn_chk',
+      eventType: 'checkout.abandoned',
+      envelope: {
+        storeId: 's0010',
+        storeDomain: 'dalhoben.com',
+        mediaBuyer: 'mangguo',
+        order: {
+          checkoutId: 'chk_jenn_1',
+          orderNumber: '#CHK-S0010-1',
+          totalAmount: '180.00',
+          updatedAt: nowIso,
+          customerIdentity: { phone: '+17876087945', email: 'jenn@example.com', name: 'Jennifer Gonzalez' },
+        },
+      },
+    });
+    // Also attach another agent's modern store paid order (s0008) on a separate customer to verify isolation holds
+    const rOther = app.crmHub.service.ingestOmsEvent({
+      eventId: 'evt_other_s0008_paid',
+      eventType: 'order.paid',
+      envelope: {
+        storeId: 's0008',
+        storeDomain: 'lumornea.com',
+        mediaBuyer: 'guanghui',
+        order: {
+          id: 's0008:wc_other_1',
+          recordKind: 'order',
+          orderNumber: '#OTHER-88',
+          orderStatus: 'paid',
+          amount: '300.00',
+          placedAt: nowIso,
+          paidAt: nowIso,
+          updatedAt: nowIso,
+          customerIdentity: { phone: '+17875559999', name: 'Cross Agent Buyer' },
+        },
+      },
+    });
+    app.crmHub.service.ingestOmsEvent({
+      eventId: 'evt_other_s0010_chk',
+      eventType: 'checkout.abandoned',
+      envelope: {
+        storeId: 's0010',
+        storeDomain: 'dalhoben.com',
+        mediaBuyer: 'mangguo',
+        order: {
+          checkoutId: 'chk_other_10',
+          orderNumber: '#CHK-S0010-OTHER',
+          totalAmount: '99.00',
+          updatedAt: nowIso,
+          customerIdentity: { phone: '+17875559999', name: 'Cross Agent Buyer' },
+        },
+      },
+    });
+
+    // Jennifer Gonzalez: mango MUST see S / converted (legacy_shopvialcove paid order visible, NOT downgraded to A / abandoned!)
+    const jenn360 = app.crmHub.service.getCustomer360(rLeg.customerId, mango);
+    assert.equal(jenn360.tier, 'S');
+    assert.equal(jenn360.customerStatus, 'converted');
+    assert.ok(jenn360.orders.some((o) => o.orderNumber === '239158-928507'));
+
+    const mgList = app.crmHub.service.listCustomers({ limit: 50 }, mango);
+    const jennRow = mgList.items.find((x) => x.id === rLeg.customerId);
+    assert.ok(jennRow);
+    assert.equal(jennRow.tier, 'S');
+    assert.equal(jennRow.customerStatus, 'converted');
+
+    // Cross Agent Buyer: mango MUST NOT see s0008 paid order -> stays A / abandoned on mango's own s0010 view!
+    const other360 = app.crmHub.service.getCustomer360(rOther.customerId, mango);
+    assert.equal(other360.tier, 'A');
+    assert.equal(other360.customerStatus, 'abandoned');
+    assert.equal(other360.orders.some((o) => o.storeId === 's0008'), false);
+
+    // WA Inbox grade overlay (crm-hub-sync-bridge.cjs) must match 100%: Jennifer stays S/converted, Cross Agent stays A/abandoned
+    const { loadCrmGradeOverlay, applyCrmGradeOverlay } = require('./crm-hub-sync-bridge.cjs');
+    const overlay = loadCrmGradeOverlay(dir);
+    assert.ok(overlay);
+    const waChats = [
+      { id: 'c_jenn', phone: '+17876087945', tier: 'D', customerStatus: '' },
+      { id: 'c_other', phone: '+17875559999', tier: 'D', customerStatus: '' },
+    ];
+    applyCrmGradeOverlay(waChats, overlay, 'mango', { isolateCrossAgent: true });
+    assert.equal(waChats[0].tier, 'S');
+    assert.equal(waChats[0].customerStatus, 'converted');
+    assert.equal(waChats[1].tier, 'A');
+    assert.equal(waChats[1].customerStatus, 'abandoned');
+  } finally {
+    await app.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

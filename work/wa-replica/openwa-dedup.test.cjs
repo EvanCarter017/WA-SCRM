@@ -62,6 +62,7 @@ function makeHarness(initialCustomers = [], initialMessages = {}, accountId = 'a
     aiClearCandidates: () => {},
     openwaFocusCustomer: () => {},
     toast: () => {},
+    setTimeout: () => 0,
     clearTimeout: () => {},
     window: { WA_NOTIFY: null },
   };
@@ -408,4 +409,128 @@ test('standalone 1:1 sync.chat never auto-creates a 0-message customer, but pend
   assert.equal(ana.pinned, undefined);
   assert.equal(ana.archived, undefined);
   assert.equal(ana.unread, 0);
+});
+
+test('openwaMergeMigratedCustomer preserves read/delivered receipts, reactions, translations, S-tier, curated names, legacy quote-guard, and exact handoff divider', () => {
+  const migrateCode = extractSlice(
+    '  function openwaIsWeakCustomerName(raw) {',
+    '  async function openwaExecuteMigrate('
+  );
+  const legacyFnCode = extractSlice(
+    '  function openwaIsLegacyMsg(c, m) {',
+    '  function openwaLastRealMessage(list) {'
+  );
+  let idSeq = 0;
+  const fromAcc = { id: 'amwu9dkddr850', name: 'VialCove', number: '+13032461035', createdAt: '2026-12-01T00:00:00.000Z' };
+  const toAcc = { id: 'amxjdpbhprd9d', name: 'vialcove', number: '+13142247402', createdAt: '2026-12-11T19:28:54.603Z' };
+  const tOld1 = Date.parse('2026-12-09T12:15:24.000Z');
+  const tOld2 = Date.parse('2026-12-09T12:18:00.000Z');
+  const tNew1 = Date.parse('2026-12-11T21:47:43.000Z');
+
+  const oldCust = {
+    id: 'cmwu9e5kmmwk5', account: fromAcc.id, name: 'Jennifer Gonzalez', waName: 'Jennifer Gonzalez',
+    phone: '+17876087945', waChat: '75243649531977@lid', tier: 'S', customerStatus: 'converted',
+    tags: ['tag_vip'], source: 'Facebook 广告', notes: 'Old VIP note',
+  };
+  const newCust = {
+    id: 'cmxjdqgk0hip0', account: toAcc.id, name: 'Jenn', waName: 'Jenn',
+    phone: '+17876087945', waChat: '75243649531977@lid', tier: 'A', customerStatus: 'abandoned',
+    tags: [], source: 'Facebook 广告', notes: '',
+  };
+  const data = {
+    accounts: [fromAcc, toAcc],
+    customers: [newCust, oldCust],
+    messages: {
+      cmwu9e5kmmwk5: [
+        { id: 'mo1', wa: 'true_75243649531977@lid_AAA', side: 'out', type: 'text', text: 'Promo msg', at: tOld1, status: 'read', reactions: { '75243649531977@lid': '❤️' }, translated: '促销消息', translatedTo: '中文', legacyAccount: fromAcc.id },
+        { id: 'mo2', wa: 'true_75243649531977@lid_BBB', side: 'out', type: 'text', text: '5 days shipping', at: tOld2, status: 'delivered', reactions: { '75243649531977@lid': '❤️' }, legacyAccount: fromAcc.id },
+      ],
+      cmxjdqgk0hip0: [
+        // Synced copies from WhatsApp Change-Number (downgraded to status:'sent', missing reactions & translated)
+        { id: 'mn1', wa: 'true_75243649531977@lid_AAA', side: 'out', type: 'text', text: 'Promo msg', at: tOld1 + 1000, status: 'sent' },
+        { id: 'mn2', wa: 'true_75243649531977@lid_BBB', side: 'out', type: 'text', text: '5 days shipping', at: tOld2, status: 'sent' },
+        // New message sent after migration on new number
+        { id: 'mn3', wa: 'true_75243649531977@lid_NEW', side: 'out', type: 'text', text: 'Hi Jennifer! New WA line', at: tNew1, status: 'delivered' },
+      ],
+    },
+    tasks: [], activities: {}, chatArchives: [],
+  };
+  const ui = { persona: 'mango', customer: oldCust.id, drafts: {} };
+  const sandbox = {
+    data, ui,
+    nextId: p => `${p}${++idSeq}`,
+    initial: s => String(s || '').trim().slice(0, 1) || '客',
+    conversationMessages: c => (data.messages[c.id] ??= []),
+    openwaLastRealMessage: list => [...(list || [])].reverse().find(m => m && m.type !== 'handoff' && m.side !== 'sys') || null,
+    openwaClock: () => '03:28',
+    openwaSnippet: (_c, m) => String(m?.text || ''),
+    aiExplicitLanguage: c => c?.language || '',
+    addActivity: () => {},
+  };
+  vm.runInNewContext(
+    `${legacyFnCode}\n${migrateCode}\nthis.__exports = { openwaIsWeakCustomerName, openwaPickMigratedName, openwaMergeMigratedCustomer, openwaIsLegacyMsg };`,
+    sandbox,
+    { filename: 'fidelity-openwa-migrate-slice.js' }
+  );
+  const { openwaIsWeakCustomerName, openwaPickMigratedName, openwaMergeMigratedCustomer, openwaIsLegacyMsg } = sandbox.__exports;
+
+  // Name heuristics
+  assert.equal(openwaIsWeakCustomerName('+1 (919) 271-3434'), true);
+  assert.equal(openwaIsWeakCustomerName('🫧'), true);
+  assert.equal(openwaPickMigratedName('+1 (919) 271-3434', 'Jaime Rey'), 'Jaime Rey');
+  assert.equal(openwaPickMigratedName('🫧', 'Yamilet'), 'Yamilet');
+  assert.equal(openwaPickMigratedName('Jenn', 'Jennifer Gonzalez'), 'Jennifer Gonzalez');
+
+  const now = Date.parse('2026-12-11T22:45:00.000Z');
+  openwaMergeMigratedCustomer(newCust, oldCust, fromAcc, toAcc, true, now);
+
+  assert.equal(data.customers.length, 1);
+  assert.equal(newCust.name, 'Jennifer Gonzalez');
+  assert.equal(newCust.initials, 'J');
+  assert.equal(newCust.tier, 'S');
+  assert.equal(newCust.customerStatus, 'converted');
+  assert.deepEqual([...newCust.tags], ['tag_vip']);
+  assert.equal(ui.customer, newCust.id);
+
+  // Deduplicated: 2 old + 1 handoff divider + 1 new = 4 items (never doubled to 6!)
+  const msgs = data.messages[newCust.id];
+  assert.equal(msgs.length, 4);
+  assert.equal(msgs[0].wa, 'true_75243649531977@lid_AAA');
+  assert.equal(msgs[0].status, 'read');
+  assert.equal(msgs[0].reactions['75243649531977@lid'], '❤️');
+  assert.equal(msgs[0].translated, '促销消息');
+  assert.equal(openwaIsLegacyMsg(newCust, msgs[0]), true);
+
+  assert.equal(msgs[1].wa, 'true_75243649531977@lid_BBB');
+  assert.equal(msgs[1].status, 'delivered');
+  assert.equal(msgs[1].reactions['75243649531977@lid'], '❤️');
+  assert.equal(openwaIsLegacyMsg(newCust, msgs[1]), true);
+
+  assert.equal(msgs[2].type, 'handoff');
+  assert.ok(msgs[2].at > msgs[1].at && msgs[2].at < msgs[3].at, 'divider strictly between old history and new message');
+  assert.equal(msgs[3].wa, 'true_75243649531977@lid_NEW');
+  assert.equal(openwaIsLegacyMsg(newCust, msgs[3]), false);
+});
+
+test('fidelity-crm-v2 deriveCarrierShippedAt & fmtEtaLabel prefer real carrier label date over backfill shippedAt', () => {
+  const crmSrc = fs.readFileSync(path.join(__dirname, 'fidelity-crm-v2.js'), 'utf8');
+  const s = crmSrc.indexOf('  function fmtEtaDate(raw) {');
+  const e = crmSrc.indexOf('  function renderStepBarHtml(status, dates = {}) {', s);
+  assert(s !== -1 && e !== -1);
+  const box = {};
+  vm.runInNewContext(`${crmSrc.slice(s, e)}\nthis.__ex = { deriveCarrierShippedAt, fmtEtaLabel };`, box);
+  const { deriveCarrierShippedAt, fmtEtaLabel } = box.__ex;
+
+  const shipments = [{
+    trackingNumber: '386241855887',
+    events: [
+      { stage: 'out_for_delivery', time: '2026-12-11T16:34:00Z' },
+      { stage: 'picked_up', time: '2026-12-08T10:15:00Z' },
+      { stage: 'label_created', time: '2026-12-07T08:00:00Z' },
+    ],
+  }];
+  assert.equal(deriveCarrierShippedAt(shipments, '2026-12-11T20:03:54Z'), '2026-12-07T08:00:00Z');
+  assert.equal(deriveCarrierShippedAt([], '2026-12-11T20:03:54Z'), '2026-12-11T20:03:54Z');
+  assert.equal(fmtEtaLabel('2026-12-11', '2026-12-11T16:34:00Z'), '原预计 2026-12-11');
+  assert.equal(fmtEtaLabel('2026-12-15', '2026-12-11T16:34:00Z'), '预计 2026-12-15');
 });

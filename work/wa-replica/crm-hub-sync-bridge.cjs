@@ -366,7 +366,7 @@ function loadCrmGradeOverlay(dir) {
     const abandRoots = new Set();
     const ordersByRoot = new Map();
     for (const o of db.prepare(`
-      SELECT customer_id, store_id, record_kind, order_status, order_relation_type, amount, converted_order_id
+      SELECT customer_id, oms_order_id, store_id, media_buyer, record_kind, order_status, order_relation_type, amount, converted_order_id
       FROM scrm_orders_mirror
     `).all()) {
       const rId = findRoot(o.customer_id);
@@ -374,8 +374,16 @@ function loadCrmGradeOverlay(dir) {
       const isActiveAb = o.record_kind === 'abandoned' && !o.converted_order_id;
       if (isPaid) paidRoots.add(rId);
       if (isActiveAb) abandRoots.add(rId);
+      const buyerLow = normalizeMediaBuyer(o.media_buyer || '').toLowerCase();
+      const buyerCanon = buyerLow === 'mangguo' ? 'mango' : buyerLow;
       if (!ordersByRoot.has(rId)) ordersByRoot.set(rId, []);
-      ordersByRoot.get(rId).push({ storeId: String(o.store_id || ''), isPaid, isActiveAb });
+      ordersByRoot.get(rId).push({
+        storeId: String(o.store_id || ''),
+        omsOrderId: String(o.oms_order_id || ''),
+        buyerCanon,
+        isPaid,
+        isActiveAb,
+      });
     }
     const fpsByRoot = new Map();
     for (const fp of db.prepare(`
@@ -585,12 +593,22 @@ function loadCrmGradeOverlay(dir) {
       return false;
     }
 
+    function isOrderInAgentScope(o, boundSet, agentCanon) {
+      if (o.storeId && boundSet.has(o.storeId)) return true;
+      const sid = String(o.storeId || '').trim().toLowerCase();
+      const isManualOrLegacy = sid === 'chat_sale' || sid === 'legacy_site' || sid.startsWith('legacy_') || String(o.omsOrderId || '').startsWith('manual_');
+      if (isManualOrLegacy) {
+        return (o.buyerCanon && o.buyerCanon === agentCanon) || (!o.buyerCanon && boundSet.size > 0);
+      }
+      return false;
+    }
+
     function scopeGradeForAgent(g, agentCanon) {
       if (!g || !agentCanon) return g;
       const boundSet = boundStoresByAgent.get(agentCanon) || new Set();
       const allOrds = ordersByRoot.get(g.customerId) || [];
       const allFps = fpsByRoot.get(g.customerId) || [];
-      const scopedOrds = allOrds.filter((o) => boundSet.has(o.storeId));
+      const scopedOrds = allOrds.filter((o) => isOrderInAgentScope(o, boundSet, agentCanon));
       const scopedFps = allFps.filter((f) => boundSet.has(f.storeId));
       const hasOtherStoreActivity = allOrds.length > scopedOrds.length || allFps.length > scopedFps.length;
       if (!hasOtherStoreActivity) return g;

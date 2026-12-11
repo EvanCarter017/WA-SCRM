@@ -2047,14 +2047,14 @@ function createCrmHubService(db, opts = {}) {
       const members = db.prepare(`SELECT * FROM crm_customers WHERE id IN (${ph})`).all(...memberIds);
       const root = members.find((m) => m.id === rootId) || members[0];
       const allRecentOrders = db.prepare(`
-        SELECT oms_order_id, record_kind, order_relation_type, order_number, store_id, store_domain, order_status, fulfillment_status, amount, currency, placed_at, converted_order_id, shipping_address_json
+        SELECT oms_order_id, record_kind, order_relation_type, order_number, store_id, store_domain, media_buyer, order_status, fulfillment_status, amount, currency, placed_at, converted_order_id, shipping_address_json
         FROM scrm_orders_mirror
         WHERE customer_id IN (${ph})
         ORDER BY COALESCE(placed_at, synced_at) DESC
         LIMIT 8
       `).all(...memberIds);
       const allFps = db.prepare(`SELECT store_id, cart_items_json, viewed_products_json, dwell_seconds, tags_json FROM crm_customer_fingerprints WHERE customer_id IN (${ph})`).all(...memberIds);
-      const recentOrders = boundSet ? allRecentOrders.filter((o) => boundSet.has(o.store_id)) : allRecentOrders;
+      const recentOrders = boundSet ? allRecentOrders.filter((o) => isOrderVisibleInAgentScope(o, boundSet, user)) : allRecentOrders;
       const scopedFps = boundSet ? allFps.filter((f) => boundSet.has(f.store_id)) : allFps;
       const { phones, emails } = collectClusterIdentities(memberIds, members);
       const shipName = extractBestShippingName(recentOrders);
@@ -3758,11 +3758,16 @@ function createCrmHubService(db, opts = {}) {
     return out;
   }
 
+  function isLegacyStoreId(storeId) {
+    const s = String(storeId || '').trim().toLowerCase();
+    return s === 'legacy_site' || s.startsWith('legacy_');
+  }
+
   function isOrderVisibleInAgentScope(o, boundSet, user) {
     if (!boundSet) return true;
     if (o.store_id && boundSet.has(o.store_id)) return true;
-    const isManual = o.store_id === 'chat_sale' || o.store_id === 'legacy_site' || String(o.oms_order_id || '').startsWith('manual_');
-    if (isManual) {
+    const isManualOrLegacy = o.store_id === 'chat_sale' || isLegacyStoreId(o.store_id) || String(o.oms_order_id || '').startsWith('manual_');
+    if (isManualOrLegacy) {
       return isSameAgentActor(o.media_buyer, user) || (!o.media_buyer && boundSet.size > 0);
     }
     return false;
@@ -3818,7 +3823,7 @@ function createCrmHubService(db, opts = {}) {
       : allTodos;
     const timeline = vm.isCrossIsolated
       ? allTimeline.filter((e) => {
-          const isManualStore = e.store_id === 'legacy_site' || e.store_id === 'chat_sale';
+          const isManualStore = isLegacyStoreId(e.store_id) || e.store_id === 'chat_sale';
           if (e.store_id && !isManualStore && boundSet && !boundSet.has(e.store_id)) return false;
           const act = String(e.actor || '').trim().toLowerCase();
           if (act && !['system', 'oms', 'storefront', 'email'].includes(act) && !isSameAgentActor(act, user)) return false;

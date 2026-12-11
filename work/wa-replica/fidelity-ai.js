@@ -290,6 +290,7 @@
   // withdrawn message, not a text without letters. A transcribed incoming voice note translates its transcript.
   const aiVoiceText = m => ((m.type === 'voice' || m.type === 'audio') && m.transcript ? String(m.transcript).trim() : '');
   function aiTranslatable(message) {
+    if (!message || message.side === 'sys' || message.type === 'handoff') return false;
     const voice = aiVoiceText(message);
     if (voice) return !message.revoked && message.side === 'in' && !aiGuardNeutral(voice);
     const text = String(message.text || '').trim();
@@ -297,6 +298,78 @@
   }
   const aiWantsTranslation = (message, language) => aiTranslatable(message) && !aiAsked.has(message.id)
     && (message.translatedTo ? message.translatedTo !== language : !message.translated);
+
+  let aiRedrawTimer = 0;
+  let aiRedrawTarget = null;
+  let aiPersistTimer = 0;
+  function aiSchedulePersist() {
+    if (aiPersistTimer) return;
+    aiPersistTimer = setTimeout(() => {
+      aiPersistTimer = 0;
+      persist();
+    }, 600);
+  }
+  function aiScheduleRedraw(c) {
+    aiRedrawTarget = c;
+    if (aiRedrawTimer) return;
+    aiRedrawTimer = setTimeout(() => {
+      aiRedrawTimer = 0;
+      const target = aiRedrawTarget;
+      aiRedrawTarget = null;
+      if (target) aiRedraw(target);
+    }, 220);
+  }
+  // Patches a single message row's translation block in-place so bulk translation of synced history
+  // never tears down #messages.innerHTML or flashes avatars/media every 300ms.
+  function aiPatchMessageTranslationDom(c, m) {
+    const box = $('#messages');
+    if (ui.view !== 'inbox' || !box || box.dataset.customer !== c.id || !m?.id) return false;
+    let row = null;
+    for (const el of box.querySelectorAll('.message-row[data-msg-id]')) {
+      if (el.dataset.msgId === String(m.id)) { row = el; break; }
+    }
+    if (!row) return false;
+    const bubble = row.querySelector('.message-bubble');
+    if (!bubble) return false;
+    const atBottom = box.scrollHeight - box.clientHeight - box.scrollTop <= 40;
+    const fromEnd = box.scrollHeight - box.scrollTop;
+    const showTranslation = ui.receiveTranslation && !(typeof fid !== 'undefined' && fid.waHideTranslations);
+    const metaHtml = '<span class="message-meta">' + (typeof openwaMessageMetaPrefix === 'function' ? openwaMessageMetaPrefix(m) : '') + esc(openwaTimeLabel(m)) + (m.side === 'out' ? openwaMessageMark(m) : '') + '</span>';
+    const existingTrans = bubble.querySelector('.message-translation:not(.ai-transcript)');
+    const textEl = bubble.querySelector('.message-text');
+    if (m.translated && showTranslation) {
+      if (textEl) textEl.querySelector('.message-meta')?.remove();
+      const directMeta = [...bubble.children].find(ch => ch.classList?.contains('message-meta'));
+      if (directMeta) directMeta.remove();
+      const html = `<div class="message-translation"><span class="translation-label">${icon('Languages')}译文</span><div>${esc(m.translated)}${metaHtml}</div></div>`;
+      if (existingTrans) existingTrans.outerHTML = html;
+      else bubble.insertAdjacentHTML('beforeend', html);
+      const added = bubble.querySelector('.message-translation:not(.ai-transcript)');
+      if (added) paintIcons(added);
+    } else {
+      const pendingHtml = aiTranslationPendingHTML(c, m);
+      if (existingTrans) {
+        if (pendingHtml) {
+          existingTrans.outerHTML = pendingHtml;
+          const added = bubble.querySelector('.message-translation:not(.ai-transcript)');
+          if (added) paintIcons(added);
+        } else {
+          existingTrans.remove();
+        }
+      } else if (pendingHtml) {
+        bubble.insertAdjacentHTML('beforeend', pendingHtml);
+        const added = bubble.querySelector('.message-translation:not(.ai-transcript)');
+        if (added) paintIcons(added);
+      }
+      if (!bubble.querySelector('.message-meta')) {
+        if (textEl) textEl.insertAdjacentHTML('beforeend', metaHtml);
+        else bubble.insertAdjacentHTML('beforeend', metaHtml);
+      }
+    }
+    if (atBottom) openwaShowEnd();
+    else box.scrollTop = box.scrollHeight - fromEnd;
+    return true;
+  }
 
   // Puts messages of a customer in the line. `first` puts them in front of what waits already: the conversation
   // on screen comes before messages that arrive elsewhere.
@@ -309,7 +382,14 @@
     if (first) aiWaiting.unshift(...pairs);
     else aiWaiting.push(...pairs);
     if (pairs.length && ui.view === 'inbox' && $('#messages')?.dataset.customer === c.id) {
-      queueMicrotask(() => aiRedraw(c));
+      queueMicrotask(() => {
+        // Only patch pending indicators for the newest few messages; avoid tearing down entire #messages DOM on open.
+        let anyMissed = false;
+        for (const [, msg] of pairs.slice(0, 12)) {
+          if (!aiPatchMessageTranslationDom(c, msg)) anyMissed = true;
+        }
+        if (anyMissed && pairs.length <= 4) aiScheduleRedraw(c);
+      });
     }
     aiTranslateNext();
   }
@@ -330,8 +410,9 @@
           if (result.text.trim() === text.trim()) delete message.translated;
           else message.translated = result.text;
           if (message.translated && c.preview === text) c.translation = message.translated;
-          persist();
-          aiRedraw(c);
+          if (aiWaiting.length > 0) aiSchedulePersist();
+          else persist();
+          if (!aiPatchMessageTranslationDom(c, message)) aiScheduleRedraw(c);
         } else {
           if (!result.ok && !result.skipped) {
             aiTranslateFailed.add(message.id);
@@ -343,7 +424,7 @@
               aiPausedUntil = Date.now() + AI_TRANSLATE_PAUSE_MS;
             }
           }
-          aiRedraw(c);
+          if (!aiPatchMessageTranslationDom(c, message)) aiScheduleRedraw(c);
         }
         aiTranslateNext();
       });

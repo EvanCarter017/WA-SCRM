@@ -416,15 +416,52 @@
     return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
   }
 
+  function deriveCarrierShippedAt(shipments, fallbackShippedAt) {
+    const list = Array.isArray(shipments) ? shipments : (shipments ? [shipments] : []);
+    let labelAt = null;
+    let pickedAt = null;
+    let earliestAt = null;
+    const minIso = (cur, cand) => {
+      if (!cand) return cur;
+      const t = Date.parse(cand);
+      if (!Number.isFinite(t)) return cur;
+      if (!cur) return cand;
+      return t < Date.parse(cur) ? cand : cur;
+    };
+    for (const sh of list) {
+      const evs = Array.isArray(sh?.events) ? sh.events : [];
+      for (const ev of evs) {
+        if (!ev?.time) continue;
+        const st = String(ev.stage || '').toLowerCase();
+        if (st === 'label_created') labelAt = minIso(labelAt, ev.time);
+        else if (st === 'picked_up') pickedAt = minIso(pickedAt, ev.time);
+        earliestAt = minIso(earliestAt, ev.time);
+      }
+    }
+    return labelAt || pickedAt || earliestAt || fallbackShippedAt || null;
+  }
+
+  function fmtEtaLabel(estimatedDelivery, lastEventAt) {
+    const etaTxt = fmtEtaDate(estimatedDelivery);
+    if (!etaTxt) return '';
+    const etaMs = Date.parse(String(estimatedDelivery || '').trim());
+    const lastMs = Date.parse(String(lastEventAt || '').trim());
+    if (Number.isFinite(etaMs) && Number.isFinite(lastMs) && lastMs - etaMs > 12 * 3600 * 1000) {
+      return `原预计 ${etaTxt}`;
+    }
+    return `预计 ${etaTxt}`;
+  }
+
   function renderStepBarHtml(status, dates = {}) {
     const st = String(status || 'unfulfilled').toLowerCase();
     const isAlert = st === 'exception' || st === 'expired';
     const isDoneAll = st === 'delivered';
     const activeIdx = isDoneAll ? 3 : (st === 'in_transit' || st === 'out_for_delivery' || isAlert ? 2 : (st === 'label_created' ? 1 : 0));
     const midLabel = st === 'out_for_delivery' ? '派送中' : (st === 'exception' ? '异常' : (st === 'expired' ? '超时' : '运输中'));
+    const shippedDate = dates.carrierShippedAt || dates.shippedAt;
     const steps = [
       { label: '已下单', sub: fmtMonthDay(dates.placedAt) },
-      { label: '已出单号', sub: activeIdx >= 1 ? fmtMonthDay(dates.shippedAt) : '' },
+      { label: '已出单号', sub: activeIdx >= 1 ? fmtMonthDay(shippedDate) : '' },
       { label: midLabel, sub: activeIdx === 2 ? fmtMonthDay(dates.lastEventAt) : '' },
       { label: '已签收', sub: isDoneAll ? fmtMonthDay(dates.deliveredAt || dates.lastEventAt) : '' },
     ];
@@ -1969,8 +2006,10 @@
             ${transitEntries.map(({ order: o, shipment: sh, status: st, isManualOrd }) => {
               const isAlert = st === 'exception' || st === 'expired';
               const subTxt = sh ? fmtSubStatus(sh.subStatus) : '';
-              const etaTxt = sh ? fmtEtaDate(sh.estimatedDelivery) : '';
               const evs = Array.isArray(sh?.events) ? sh.events : [];
+              const lastEvAt = sh?.lastEventAt || evs[0]?.time;
+              const etaLabel = sh ? fmtEtaLabel(sh.estimatedDelivery, lastEvAt) : '';
+              const carrierShippedAt = deriveCarrierShippedAt(sh ? [sh] : o.shipments, o.shippedAt);
               const trackNo = sh?.trackingNumber || '';
               const trackUrl = sh?.trackingUrl || (trackNo ? `https://t.17track.net/en#nums=${encodeURIComponent(trackNo)}` : '');
               const statusMsg = sh
@@ -1990,10 +2029,10 @@
                   <div class="crm2-transit-pills">
                     <span class="crm2-pill is-${esc(st)}">${esc(FULFILL_ZH[st] || st)}</span>
                     ${subTxt ? `<span class="crm2-substatus-pill">${esc(subTxt)}</span>` : ''}
-                    ${etaTxt ? `<span class="crm2-eta-pill">预计 ${esc(etaTxt)}</span>` : ''}
+                    ${etaLabel ? `<span class="crm2-eta-pill">${esc(etaLabel)}</span>` : ''}
                   </div>
                 </div>
-                ${renderStepBarHtml(st, { placedAt: o.placedAt, shippedAt: o.shippedAt, deliveredAt: o.deliveredAt, lastEventAt: sh?.lastEventAt || evs[0]?.time })}
+                ${renderStepBarHtml(st, { placedAt: o.placedAt, shippedAt: o.shippedAt, carrierShippedAt, deliveredAt: o.deliveredAt, lastEventAt: lastEvAt })}
                 ${sh ? `
                   <div class="crm2-transit-bar">
                     <div class="crm2-transit-tn">
@@ -2049,7 +2088,8 @@
           } else {
             orderDates.push(`下单：${fmtShortTime(o.placedAt)}`);
             if (o.paidAt && fmtMonthDay(o.paidAt) !== fmtMonthDay(o.placedAt)) orderDates.push(`付款：${fmtShortTime(o.paidAt)}`);
-            if (o.shippedAt) orderDates.push(`发货：${fmtShortTime(o.shippedAt)}`);
+            const carrierShippedAt = deriveCarrierShippedAt(shipments, o.shippedAt);
+            if (carrierShippedAt) orderDates.push(`发货：${fmtShortTime(carrierShippedAt)}`);
             if (o.deliveredAt && !isArchivedOrd) orderDates.push(`签收：${fmtShortTime(o.deliveredAt)}`);
           }
           const shipHtml = shipments.length
@@ -2064,7 +2104,7 @@
                   ? `${o.orderNumber} (${sh.carrier || 'Carrier'} ${sh.trackingNumber}): ${trackUrl}`
                   : `${o.orderNumber} (${sh.carrier || 'Carrier'} ${sh.trackingNumber}): ${sh.lastEventText || FULFILL_ZH[sst] || sst || 'In transit'} ${trackUrl}`;
                 const subTxt = fmtSubStatus(sh.subStatus);
-                const etaTxt = fmtEtaDate(sh.estimatedDelivery);
+                const etaLabel = fmtEtaLabel(sh.estimatedDelivery, sh.lastEventAt || evs[0]?.time);
                 const noEvHint = isArchivedParcel
                   ? '老站未接入 17TRACK 自动追踪 · 如需核实真实签收或异常请点「17TRACK」'
                   : (isLegacyBackfill
@@ -2076,7 +2116,7 @@
                       <strong>${esc(sh.carrier || '承运商')} <code>${esc(sh.trackingNumber)}</code></strong>
                       <span class="crm2-pill is-${esc(sst)}">${esc(FULFILL_ZH[sst] || sst || '已出单号')}</span>
                       ${subTxt ? `<span class="crm2-substatus-pill">${esc(subTxt)}</span>` : ''}
-                      ${etaTxt && sst !== 'delivered' && !isArchivedParcel ? `<span class="crm2-eta-pill">预计 ${esc(etaTxt)}</span>` : ''}
+                      ${etaLabel && sst !== 'delivered' && !isArchivedParcel ? `<span class="crm2-eta-pill">${esc(etaLabel)}</span>` : ''}
                     </div>
                     <div class="crm2-btn-row">
                       <button type="button" class="crm2-btn crm2-btn-sm" data-crm2-copy="${esc(sh.trackingNumber)}">复制单号</button>
@@ -2106,7 +2146,7 @@
             ? ''
             : (isArchivedOrd
               ? `<div class="crm2-archived-note" data-crm2-archived-note>${shipments.length ? '老站归档 · 仅同步下单/付款与运单号，未同步真实物流状态（不作为已签收依据，请以 17TRACK 为准）' : '老站归档 · 源表未附运单号与物流状态'}</div>`
-              : renderStepBarHtml(o.fulfillmentStatus, { placedAt: o.placedAt, shippedAt: o.shippedAt, deliveredAt: o.deliveredAt, lastEventAt: firstEvAt }));
+              : renderStepBarHtml(o.fulfillmentStatus, { placedAt: o.placedAt, shippedAt: o.shippedAt, carrierShippedAt: deriveCarrierShippedAt(shipments, o.shippedAt), deliveredAt: o.deliveredAt, lastEventAt: firstEvAt }));
           return `<div class="crm2-order-card${isManualOrd ? ' is-manual' : ''}${(o.fulfillmentStatus === 'exception' || o.fulfillmentStatus === 'expired') ? ' is-alert' : ''}" data-crm2-ord-bucket="${ordBucket}">
             <div class="crm2-order-head">
               <div><span class="crm2-store-tag">${esc(isManualOrd ? (o.storeDomain || (o.orderRelationType === 'legacy_backfill' ? '老站历史' : 'WA 聊单')) : `${o.storeId} · ${o.storeDomain}`)}</span> <strong>${esc(o.orderNumber)}</strong> ${relBadge}</div>

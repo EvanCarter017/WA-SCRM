@@ -1055,6 +1055,18 @@ function create({ dir, siteId, site, now = () => Date.now(), sync = { every: SYN
   }
   const avatarMissing = new Map(), avatarLooking = new Map();
   let avatarLine = Promise.resolve();
+  // When a newly bound / migrated account gets no avatar from WhatsApp (e.g. customer privacy = "My Contacts"),
+  // fall back cleanly to a cached profile picture already on disk under a sibling account of the same site.
+  function avatarFallbackFromSiblingAccounts(account, chat) {
+    try {
+      for (const other of store.accounts()) {
+        if (!other?.id || other.id === account) continue;
+        const otherKept = avatarKept(avatarKey(other.id, chat));
+        if (otherKept?.bytes && otherKept.bytes.length > 0) return otherKept;
+      }
+    } catch {}
+    return null;
+  }
   // The picture of one chat as it is handed out now: what was kept, looked up first when that is older than a
   // day. Null when nothing is known of it.
   async function avatarOf(account, chat, { cachedOnly = false } = {}) {
@@ -1062,9 +1074,11 @@ function create({ dir, siteId, site, now = () => Date.now(), sync = { every: SYN
     const key = avatarKey(account, chat), kept = avatarKept(key);
     if (cachedOnly) {
       if (!store.account(account)) throw problem('unknown-account');
-      return kept;
+      return (kept?.bytes ? kept : null) || avatarFallbackFromSiblingAccounts(account, chat) || kept;
     }
-    if ((kept && now() - kept.at < AVATAR_FRESH_MS) || (avatarMissing.get(key) || 0) > now()) return kept;
+    if ((kept && now() - kept.at < AVATAR_FRESH_MS) || (avatarMissing.get(key) || 0) > now()) {
+      return (kept?.bytes ? kept : null) || avatarFallbackFromSiblingAccounts(account, chat) || kept;
+    }
     const row = store.account(account);
     if (!row) throw problem('unknown-account');
     if (!avatarLooking.has(key)) {
@@ -1079,7 +1093,8 @@ function create({ dir, siteId, site, now = () => Date.now(), sync = { every: SYN
       }).finally(() => avatarLooking.delete(key)));
     }
     await avatarLooking.get(key);
-    return avatarKept(key);
+    const fresh = avatarKept(key);
+    return (fresh?.bytes ? fresh : null) || avatarFallbackFromSiblingAccounts(account, chat) || fresh;
   }
   // Answers with the picture, or with "no content" when the chat has none or nothing can be told now: the page
   // then leaves the initials. What kind of picture it is, is told by its bytes.

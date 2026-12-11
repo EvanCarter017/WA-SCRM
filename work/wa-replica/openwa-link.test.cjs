@@ -2209,3 +2209,28 @@ test('group @mentions: /api/wa/group enriches names from /contacts, /api/wa/send
   assert.ok(hit, 'inbound group mention message must appear in feed');
   assert.deepEqual(hit.mentionedIds, ['14355677812@c.us']);
 });
+
+test('GET /api/wa/avatar falls back to sibling account cached avatar when migrated account gets none', async () => {
+  useSettings(good());
+  if (!gwSessionOf('a1')) await post('/api/wa/link', { account: 'a1' });
+  gwSessionOf('a1').status = 'ready';
+  const siblingChat = '239904189583560@lid';
+  const jpeg = Buffer.concat([Buffer.from([0xff, 0xd8, 0xff, 0xe0]), Buffer.alloc(320, 7)]);
+  // Cache real avatar under old account a1
+  gw.pictures.set(siblingChat, jpeg);
+  const r1 = await fetch(`http://127.0.0.1:${port}/api/wa/avatar?account=a1&chat=${encodeURIComponent(siblingChat)}`, {
+    headers: { Cookie: lin },
+  });
+  assert.equal(r1.status, 200);
+  assert((Buffer.from(await r1.arrayBuffer())).equals(jpeg));
+
+  // Link migrated sibling account a9 where WhatsApp hides profile picture (returns none)
+  if (!gwSessionOf('a9')) await post('/api/wa/link', { account: 'a9' });
+  gwSessionOf('a9').status = 'ready';
+  gw.pictures.delete(siblingChat);
+  const r2 = await fetch(`http://127.0.0.1:${port}/api/wa/avatar?account=a9&chat=${encodeURIComponent(siblingChat)}`, {
+    headers: { Cookie: lin },
+  });
+  assert.equal(r2.status, 200, 'new migrated account must fall back to sibling cached avatar on disk');
+  assert((Buffer.from(await r2.arrayBuffer())).equals(jpeg));
+});

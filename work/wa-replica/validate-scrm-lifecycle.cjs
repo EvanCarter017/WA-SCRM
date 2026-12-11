@@ -574,9 +574,18 @@ for (const required of ["'POST /api/wa/send-file': async req => {", "if (mediaTy
 }
 // A customer shows the profile picture WhatsApp gives for the chat, over the initials: every avatar offers it,
 // and the server takes a picture only from WhatsApp's own servers or from the gateway.
-for (const required of ['function openwaAvatar(c) {', "if (!c.account || !account(c.account)?.linked || (!c.waChat && digits.length < 7)) return grpGlyph;", "if (event.target.classList?.contains('openwa-avatar')) event.target.remove();"]) {
+for (const required of [
+  'function openwaAvatar(c) {',
+  "if (!c.account || !account(c.account)?.linked || (!c.waChat && digits.length < 7)) return grpGlyph;",
+  "if (event.target.classList?.contains('openwa-avatar')) {",
+  'openwaAvatarEmpty.set(',
+  'function openwaPickMigratedName(',
+]) {
   assert(openwaSource.includes(required), `fidelity-openwa.js is missing ${required}`);
 }
+assert(read(path.join(__dirname, 'fidelity-ai.js')).includes('function aiPatchMessageTranslationDom('), 'fidelity-ai.js must patch translations in-place without full DOM flicker');
+assert(read(path.join(__dirname, 'fidelity-crm-v2.js')).includes('function deriveCarrierShippedAt('), 'fidelity-crm-v2.js must prioritize carrier tracking timestamps for shippedAt stepper');
+assert(read(path.join(__dirname, 'openwa-link.cjs')).includes('function avatarFallbackFromSiblingAccounts('), 'openwa-link.cjs must support sibling-account cached avatar fallback');
 assert(appJs.includes("+esc(c.initials||c.initial||initial(c.name))+openwaAvatar(c)+'</span>';"), 'every avatar must offer the customer\'s picture');
 for (const required of ["'GET /api/wa/avatar': avatar,", 'const AVATAR_FRESH_MS = 24 * 60 * 60 * 1000;', "if (address.origin !== new URL(config.baseUrl).origin && !(address.protocol === 'https:' && AVATAR_HOSTS.test(address.hostname))) throw problem('gateway-failed');", "response = await fetch(address, { redirect: 'error', signal: AbortSignal.timeout(TIMEOUT_MS) });"]) {
   assert(read(path.join(__dirname, 'openwa-link.cjs')).includes(required), `openwa-link.cjs is missing ${required}`);
@@ -839,7 +848,7 @@ for (const forbidden of ['V1 本地 WA', 'V1 历史', 'V1 子站', 'crm.db', 'si
 for (const tok of ['data-archive-chat', 'data-mute-chat', 'data-unread-chat', 'data-star-chat', 'data-block-chat', 'data-clear-chat', 'data-remove-chat', 'lcRemoveCustomerFullDo', 'function lcPreviewStatusHTML(']) {
   assert(moduleSource.includes(tok), `WA UX GATE: fidelity-lifecycle.js missing ${tok}`);
 }
-for (const tok of ['wa-new-chat-circle', 'wa-search-pill', 'function waInfoPaneHTML(', 'wa-info-pane', 'wa-inchat-search', 'function openwaSenderChatId(', 'wa-group-avatar-glyph', 'wa-default-avatar-glyph', '&amp;cached=1']) {
+for (const tok of ['wa-new-chat-circle', 'wa-search-pill', 'function waInfoPaneHTML(', 'wa-info-pane', 'wa-inchat-search', 'function openwaSenderChatId(', 'wa-group-avatar-glyph', 'wa-default-avatar-glyph', '&cached=1']) {
   assert(openwaSource.includes(tok), `WA UX GATE: fidelity-openwa.js missing ${tok}`);
 }
 assert(moduleSource.includes('window.WA_RANK_BADGE') && !moduleSource.includes('pwa-rank-wings'), 'RANK BADGE GATE: fidelity-lifecycle.js must delegate to window.WA_RANK_BADGE (no legacy span shield markup)');

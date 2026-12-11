@@ -546,6 +546,8 @@
     if (typeof window.WA_DEFAULT_AVATAR_SVG === 'function') return window.WA_DEFAULT_AVATAR_SVG(isGroup);
     return isGroup ? icon('UsersRound') : OPENWA_DEF_USER_SVG;
   }
+  const openwaAvatarEmpty = new Map(); // src -> expiresAtMs (prevents repeated 204 img flash on redraw)
+  const OPENWA_AVATAR_EMPTY_TTL_MS = 10 * 60 * 1000;
   function openwaAvatar(c) {
     const isGroup = openwaIsGroup(c);
     const grpGlyph = isGroup
@@ -554,8 +556,11 @@
     const digits = fidPhoneDigits(c.phone || '');
     if (!c.account || !account(c.account)?.linked || (!c.waChat && digits.length < 7)) return grpGlyph;
     const chatParam = encodeURIComponent(c.waChat || digits + '@c.us');
-    const cachedOnly = account(c.account)?.state !== 'online' ? '&amp;cached=1' : '';
-    return grpGlyph + `<img class="openwa-avatar" src="/api/wa/avatar?account=${encodeURIComponent(c.account)}&amp;chat=${chatParam}${cachedOnly}" alt="" loading="lazy">`;
+    const cachedOnly = account(c.account)?.state !== 'online' ? '&cached=1' : '';
+    const src = `/api/wa/avatar?account=${encodeURIComponent(c.account)}&chat=${chatParam}${cachedOnly}`;
+    const emptyUntil = openwaAvatarEmpty.get(src) || 0;
+    if (emptyUntil > Date.now()) return grpGlyph;
+    return grpGlyph + `<img class="openwa-avatar" src="${esc(src)}" alt="" loading="lazy">`;
   }
   window.WA_GET_AVATAR_URL = (crmCust, { allowPhoneLookup = false } = {}) => {
     if (!crmCust || typeof crmCust !== 'object') return '';
@@ -625,7 +630,11 @@
     return avatar(clean ? { ...peer, initials: ' ', name: openwaCleanName(peer.name, peer.waName, peer.phone, 'C') } : peer, 'msg-avatar');
   }
   document.addEventListener('error', event => {
-    if (event.target.classList?.contains('openwa-avatar')) event.target.remove();
+    if (event.target.classList?.contains('openwa-avatar')) {
+      const src = event.target.getAttribute('src') || '';
+      if (src) openwaAvatarEmpty.set(src, Date.now() + OPENWA_AVATAR_EMPTY_TTL_MS);
+      event.target.remove();
+    }
   }, true);
   // Drawing a conversation again must not stop a voice note or a video that is playing: its element takes the
   // place of its redrawn twin. Every full redraw goes through here; so does the AI module's own redraw.
@@ -2554,6 +2563,7 @@
   }
   function openwaStartReply(c, m) {
     if (!c || !m || !m.wa || m.revoked) return;
+    if (openwaIsLegacyMsg(c, m)) return toast('迁移前的旧号历史消息不支持引用回复。');
     openwaReplyMap.set(c.id, {
       id: m.wa,
       localId: m.id,
@@ -5740,7 +5750,7 @@
     if (!isGroup && !e.fromMe && !e.history) c.needsFirstReply = true;
     data.customers.unshift(c);
     data.messages[c.id] = [];
-    if (!isGroup) {
+    if (!isGroup && typeof setTimeout === 'function') {
       setTimeout(() => {
         if (!window.WA_SITE?.halted?.()) window.WA_CRM_V2?.hydrateChatGrade?.(c);
       }, 450);
@@ -5783,7 +5793,7 @@
       if (!c.phone && e.phone) {
         const pStr = String(e.phone).trim();
         c.phone = (pStr.startsWith('+') || pStr.includes('*')) ? pStr : ('+' + pStr);
-        if (!c._crmId) {
+        if (!c._crmId && typeof setTimeout === 'function') {
           setTimeout(() => { if (!window.WA_SITE?.halted?.()) window.WA_CRM_V2?.hydrateChatGrade?.(c); }, 350);
         }
       }
@@ -6541,31 +6551,103 @@
   }, 30000);
 
   // ---- Account Handoff Migration (old/banned account -> new account with historical divider & media preservation) ----
+  function openwaIsWeakCustomerName(raw) {
+    const s = String(raw || '').trim();
+    if (!s) return true;
+    if (/^(?:whatsapp\s*客户|unknown\s*user|未知客户|新客户|客户)$/i.test(s)) return true;
+    if (/^\+?\d[\d\s().-]{5,}$/.test(s)) return true;
+    // Pure emoji / punctuation without any letters or CJK characters
+    if (!/[\p{L}\p{N}]/u.test(s)) return true;
+    return false;
+  }
+  function openwaPickMigratedName(keepName, dropName) {
+    const kn = String(keepName || '').trim();
+    const dn = String(dropName || '').trim();
+    if (!dn) return kn;
+    if (!kn) return dn;
+    const kWeak = openwaIsWeakCustomerName(kn);
+    const dWeak = openwaIsWeakCustomerName(dn);
+    if (kWeak && !dWeak) return dn;
+    if (!kWeak && !dWeak && dn.length > kn.length && dn.toLowerCase().startsWith(kn.toLowerCase())) return dn;
+    return kn;
+  }
   function openwaMergeMigratedCustomer(keep, drop, fromAcc, toAcc, insertDivider, now) {
     const order = ['sending', 'unknown', 'failed', 'sent', 'delivered', 'read', 'played'];
     const keepList = data.messages[keep.id] ??= conversationMessages(keep);
     const dropList = data.messages[drop.id] ??= conversationMessages(drop);
-    const oldMaxAt = dropList.reduce((mx, m) => Math.max(mx, Number(m?.at) || 0), 0);
+    const oldMaxAt = dropList.reduce((mx, m) => (m && m.type !== 'handoff' ? Math.max(mx, Number(m.at) || 0) : mx), 0);
     const newMinAt = keepList.reduce((mn, m) => (m && m.type !== 'handoff' && Number(m.at) > 0 ? Math.min(mn, Number(m.at)) : mn), Infinity);
+    const toAccCreatedMs = Date.parse(toAcc?.createdAt || '') || 0;
+    const matchedKeepMsgs = new Set();
     for (const m of dropList) {
       if (!m) continue;
       if (m.type === 'handoff') {
         if (!keepList.some(x => x.id === m.id)) keepList.push(m);
         continue;
       }
-      const same = m.wa && keepList.find(x => x.wa === m.wa && (x.legacyAccount || '') === (m.legacyAccount || ''));
+      // Match by WA message ID regardless of legacyAccount (critical when WhatsApp Change-Number already
+      // synced the same history into the new account), with a tight timestamp+side+text fallback.
+      let same = m.wa ? keepList.find(x => x && x.type !== 'handoff' && x.wa && x.wa === m.wa) : null;
+      if (!same && Number(m.at) > 0) {
+        const mt = String(m.text || '').trim();
+        const mType = m.type || 'text';
+        same = keepList.find(x => x && x.type !== 'handoff' && !matchedKeepMsgs.has(x)
+          && x.side === m.side
+          && (x.type || 'text') === mType
+          && Math.abs((Number(x.at) || 0) - Number(m.at)) <= 2000
+          && String(x.text || '').trim() === mt);
+      }
       if (!same) keepList.push(m);
       else {
+        matchedKeepMsgs.add(same);
         if (order.indexOf(m.status) > order.indexOf(same.status)) same.status = m.status;
         if (m.reactions && typeof m.reactions === 'object') same.reactions = { ...(same.reactions || {}), ...m.reactions };
         if (m.starred) same.starred = true;
+        if (m.translated && !same.translated) same.translated = m.translated;
+        if (m.translatedTo && !same.translatedTo) same.translatedTo = m.translatedTo;
+        if (m.transcript && !same.transcript) same.transcript = m.transcript;
         if (m.mediaAccount && !same.mediaAccount) same.mediaAccount = m.mediaAccount;
         if (m.mediaChat && !same.mediaChat) same.mediaChat = m.mediaChat;
         if (m.legacyAccount && !same.legacyAccount) same.legacyAccount = m.legacyAccount;
       }
     }
     if (insertDivider) {
-      const dividerAt = Number.isFinite(newMinAt) && newMinAt > oldMaxAt ? Math.min(now, newMinAt - 1) : Math.max(oldMaxAt + 1, now);
+      // Remove duplicate divider for the same migration pair if re-run
+      for (let i = keepList.length - 1; i >= 0; i--) {
+        const x = keepList[i];
+        if (x?.type === 'handoff' && x.handoff?.fromAccountId === fromAcc.id && x.handoff?.toAccountId === toAcc.id) {
+          keepList.splice(i, 1);
+        }
+      }
+      let dividerAt;
+      if (Number.isFinite(newMinAt) && newMinAt > oldMaxAt) {
+        dividerAt = Math.min(now, newMinAt - 1);
+      } else {
+        // Phone Change-Number case: keepList already synced old history. Place divider strictly after
+        // old-number history (<= boundaryFloor) and strictly before the first genuine new-number message.
+        const boundaryFloor = Math.max(oldMaxAt, toAccCreatedMs ? toAccCreatedMs - 60_000 : 0);
+        const lastOldAt = keepList.reduce((mx, m) => {
+          if (!m || m.type === 'handoff' || m.side === 'sys') return mx;
+          const at = Number(m.at) || 0;
+          return (at <= boundaryFloor || matchedKeepMsgs.has(m)) ? Math.max(mx, at) : mx;
+        }, oldMaxAt);
+        const firstNewAt = keepList.reduce((mn, m) => {
+          if (!m || m.type === 'handoff' || m.side === 'sys' || matchedKeepMsgs.has(m)) return mn;
+          const at = Number(m.at) || 0;
+          return at > boundaryFloor ? Math.min(mn, at) : mn;
+        }, Infinity);
+        if (Number.isFinite(firstNewAt)) {
+          dividerAt = firstNewAt > lastOldAt + 1
+            ? Math.min(firstNewAt - 1, Math.max(lastOldAt + 1, toAccCreatedMs || (firstNewAt - 1)))
+            : (lastOldAt + 1);
+        } else {
+          dividerAt = lastOldAt > 0 ? Math.max(lastOldAt + 1, toAccCreatedMs || now) : (toAccCreatedMs || now);
+        }
+      }
+      for (const m of keepList) {
+        if (!m || m.type === 'handoff' || m.side === 'sys') continue;
+        if ((Number(m.at) || 0) < dividerAt && !m.legacyAccount) m.legacyAccount = fromAcc.id;
+      }
       keepList.push({
         id: nextId('m'),
         side: 'sys',
@@ -6580,7 +6662,7 @@
           toAccountId: toAcc.id,
           toAccountName: toAcc.name,
           toAccountNumber: toAcc.number || '',
-          at: now,
+          at: dividerAt,
         },
       });
     }
@@ -6602,15 +6684,24 @@
     }
     if (!refs.some(x => x.account === toAcc.id)) refs.push({ account: toAcc.id, owner: toAcc.owner || ui.persona });
     const keepSource = keep.source && keep.source !== '未知来源' ? keep.source : (drop.source || '未知来源');
+    const mergedName = openwaPickMigratedName(keep.name, drop.name);
+    const mergedWaName = openwaPickMigratedName(keep.waName, drop.waName);
+    const tierRank = t => ({ D: 1, C: 2, B: 3, A: 4, S: 5 }[String(t || '').toUpperCase()] || 0);
+    const statusRank = s => ({ '': 0, organic: 1, abandoned: 2, converted: 3 }[String(s || '').toLowerCase()] || 0);
+    const mergedTier = tierRank(drop.tier) > tierRank(keep.tier) ? drop.tier : (keep.tier || drop.tier || '');
+    const mergedStatus = statusRank(drop.customerStatus) > statusRank(keep.customerStatus) ? drop.customerStatus : (keep.customerStatus || drop.customerStatus || '');
     Object.assign(keep, {
+      ...(mergedName ? { name: mergedName, initials: initial(mergedName) } : {}),
+      ...(mergedWaName ? { waName: mergedWaName } : {}),
+      ...(keep.nameManual || drop.nameManual ? { nameManual: true } : {}),
       unread: Math.max(Number(keep.unread) || 0, Number(drop.unread) || 0),
       star: Boolean(keep.star || drop.star),
       pinned: Boolean(keep.pinned || drop.pinned),
       tags: [...new Set([...(keep.tags || []), ...(drop.tags || [])])],
       ...((keep.groups?.length || drop.groups?.length) ? { groups: [...new Set([...(keep.groups || []), ...(drop.groups || [])])] } : {}),
       notes,
-      tier: keep.tier || drop.tier || '',
-      customerStatus: keep.customerStatus || drop.customerStatus || '',
+      tier: mergedTier,
+      customerStatus: mergedStatus,
       qualification: qual,
       source: keepSource,
       campaign: keep.campaign || drop.campaign || '',
@@ -6622,7 +6713,7 @@
       ...(mergedOrders.length ? { orders: mergedOrders } : {}),
       ...(keep.aiPersona || drop.aiPersona ? { aiPersona: keep.aiPersona || drop.aiPersona } : {}),
       ...(ackAt ? { ackAt } : {}),
-      ...(last ? { preview: openwaSnippet(keep, last), translation: '', last: last.time || openwaClock(last.at), lastAt: last.at || keep.lastAt || 0 } : {}),
+      ...(last ? { preview: openwaSnippet(keep, last), translation: last.translated || '', last: last.time || openwaClock(last.at), lastAt: last.at || keep.lastAt || 0 } : {}),
     });
     if (!ui.drafts[keep.id]?.text && ui.drafts[drop.id]?.text) ui.drafts[keep.id] = ui.drafts[drop.id];
     delete ui.drafts[drop.id];
@@ -6640,10 +6731,12 @@
     if (!fromAcc || !toAcc || fromAcc.id === toAcc.id || !selectedCustomers.length) return { ok: false, movedCount: 0 };
     const now = Date.now();
     const targetByPhone = new Map();
+    const targetByChat = new Map();
     for (const x of data.customers) {
       if (x.account !== toAcc.id) continue;
       const d = fidPhoneDigits(x.phone);
       if (d.length >= 7 && !targetByPhone.has(d)) targetByPhone.set(d, x);
+      if (x.waChat && !targetByChat.has(x.waChat)) targetByChat.set(x.waChat, x);
     }
     let movedCount = 0, mergedCount = 0;
     for (const c of selectedCustomers) {
@@ -6659,7 +6752,7 @@
         if (m.pinnedAt) m.pinSynced = false;
       }
       const d = fidPhoneDigits(c.phone);
-      const twin = d.length >= 7 ? targetByPhone.get(d) : null;
+      const twin = (d.length >= 7 ? targetByPhone.get(d) : null) || (c.waChat ? targetByChat.get(c.waChat) : null);
       if (twin) {
         openwaMergeMigratedCustomer(twin, c, fromAcc, toAcc, insertDivider, now);
         mergedCount += 1;
