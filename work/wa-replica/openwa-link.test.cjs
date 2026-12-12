@@ -278,7 +278,7 @@ test.after(() => {
 
 test('without settings the link says so; every route but the hook needs the sub-site\'s employee', async () => {
   useSettings(null);
-  assert.deepEqual((await call('/api/wa/status', { cookie: lin })).json, { configured: false, reason: 'no-settings-file' });
+  assert.deepEqual((await call('/api/wa/status', { cookie: lin })).json, { configured: false, reason: 'no-settings-file', engine: { healthy: true, durableMedia: true, avatarVault: true, outboxQueued: 0, outboxFailed: 0 } });
   assert.deepEqual([(await post('/api/wa/link', { account: 'a1' })).status, (await post('/api/wa/link', { account: 'a1' })).json], [503, { error: 'not-configured' }]);
   assert.deepEqual((await deliver('x', 'session.status', {})).json, { error: 'not-configured' });
   for (const [values, reason] of [[{ ...good(), OPENWA_BASE_URL: 'localhost:2785' }, 'missing-address'], [{ ...good(), OPENWA_API_KEY: '' }, 'missing-key'], [{ ...good(), OPENWA_HOOK_URL: '' }, 'missing-hook-address'], [{ ...good(), OPENWA_HOOK_SECRET: 'too-short' }, 'missing-hook-secret']]) {
@@ -292,7 +292,7 @@ test('without settings the link says so; every route but the hook needs the sub-
   const other = await member('eve', 'agent', 'elsewhere');
   assert.deepEqual([(await call('/api/wa/status', { cookie: other })).status, (await post('/api/wa/link', { account: 'a1' }, other)).status], [403, 403]);
   const boss = await member('boss', 'supervisor', null);
-  assert.deepEqual((await call('/api/wa/status', { cookie: boss })).json, { configured: true, reachable: true, accounts: [] }, 'a supervisor reads the status');
+  assert.deepEqual((await call('/api/wa/status', { cookie: boss })).json, { configured: true, reachable: true, engine: { healthy: true, durableMedia: true, avatarVault: true, outboxQueued: 0, outboxFailed: 0 }, accounts: [] }, 'a supervisor reads the status');
   for (const [pathname, body] of [['/api/wa/link', { account: 'a1' }], ['/api/wa/link/stop', { account: 'a1' }], ['/api/wa/unlink', { account: 'a1' }], ['/api/wa/send', { account: 'a1', to: '15550001111@c.us', text: 'x', requestId: 'req-00000000' }], ['/api/wa/claim', { client: 'client-0001' }]]) {
     assert.deepEqual((await post(pathname, body, boss)).json, { error: 'read-only' }, pathname);
   }
@@ -322,7 +322,7 @@ test('linking a number creates its session and webhook at OpenWA once, starts it
   assert.deepEqual((await call('/api/wa/link?account=a1', { cookie: lin })).json, { account: 'a1', state: 'online', phone: '15550009999', name: 'Lin Shop', error: '', restricted: false }, 'no QR code once the number is linked');
   const linked = await post('/api/wa/link', { account: 'a1' });
   assert.deepEqual([linked.json.state, gw.calls.filter(c => c.endsWith('/start')).length], ['online', 1], 'a running session is not started again');
-  assert.deepEqual((await call('/api/wa/status', { cookie: lin })).json, { configured: true, reachable: true, accounts: [{ account: 'a1', state: 'online', phone: '15550009999', name: 'Lin Shop', error: '', restricted: false }] });
+  assert.deepEqual((await call('/api/wa/status', { cookie: lin })).json, { configured: true, reachable: true, engine: { healthy: true, durableMedia: true, avatarVault: true, outboxQueued: 0, outboxFailed: 0 }, accounts: [{ account: 'a1', state: 'online', phone: '15550009999', name: 'Lin Shop', error: '', restricted: false }] });
   Object.assign(session, { status: 'action_required', lastError: 'Passkey step', restriction: { kind: 'temporary' } });
   assert.deepEqual((await call('/api/wa/link?account=a1', { cookie: lin })).json, { account: 'a1', state: 'attention', phone: '15550009999', name: 'Lin Shop', error: 'Passkey step', restricted: true });
   Object.assign(session, { status: 'ready', lastError: null, restriction: null });
@@ -1122,7 +1122,7 @@ test('the preview server: /api/wa/ is off without a data folder and asks for sig
     const login = await fetch(on.base + '/api/auth/login', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ username: 'lia', password }) });
     const cookie = login.headers.get('set-cookie').split(';')[0];
     assert.equal((await call('/api/auth/password', { base: on.base, method: 'POST', cookie, body: { current: password, next: PASSWORD } })).status, 200);
-    assert.deepEqual((await call('/api/wa/status', { base: on.base, cookie })).json, { configured: true, reachable: true, accounts: [] });
+    assert.deepEqual((await call('/api/wa/status', { base: on.base, cookie })).json, { configured: true, reachable: true, engine: { healthy: true, durableMedia: true, avatarVault: true, outboxQueued: 0, outboxFailed: 0 }, accounts: [] });
     const linked = await call('/api/wa/link', { base: on.base, method: 'POST', cookie, body: { account: 'b1' } });
     assert.deepEqual([linked.status, linked.json.state, Boolean([...gw.sessions.values()].find(s => s.name === 'default-b1'))], [200, 'scan', true]);
     assert.equal((await call('/api/wa/hook', { base: on.base, method: 'POST', body: '{}' })).status, 401, 'the hook is there and wants a signature');
