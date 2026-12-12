@@ -191,12 +191,21 @@ test(
       // Verify /api/site/shared writes & reads live from PG 'master' workspace
       const shPut = await reqJson(base, 'PUT', '/api/site/shared', {
         cookie: adminCookie,
-        body: { baseVersion: 0, set: { priceList: { currency: 'USD', rows: [{ sku: 'RT10', price: 100 }] } } },
+        body: {
+          baseVersion: 0,
+          set: {
+            sharedPriceList: {
+              currency: 'USD',
+              columns: { code: 'SKU', name: 'Product', spec: 'Spec', prices: ['Price'] },
+              rows: [{ code: 'RT10', name: 'RT10', spec: '10mg', prices: ['$100'] }],
+            },
+          },
+        },
       });
       assert.equal(shPut.status, 200);
       const shRead = await reqJson(base, 'GET', '/mango/api/site/shared', { cookie: mangoCookie });
       assert.equal(shRead.status, 200);
-      assert.equal(shRead.json.data.priceList.currency, 'USD');
+      assert.equal(shRead.json.priceList.currency, 'USD');
 
       // Verify supervisor overview reads live from PG without site-*.db!
       const ov = await reqJson(base, 'GET', '/api/auth/sites/overview', { cookie: adminCookie });
@@ -216,14 +225,14 @@ test(
       // 4. Admin reveals mango's immutable static token and grants it to yang!
       const wsList = await reqJson(base, 'GET', '/api/v3/workspaces', { cookie: adminCookie });
       const mangoWs = wsList.json.workspaces.find(w => w.slug === 'mango');
-      assert.ok(mangoWs && mangoWs.workspace_uid, 'mango workspace must exist in PG');
-      const tokRes = await reqJson(base, 'POST', `/api/v3/workspaces/${encodeURIComponent(mangoWs.workspace_uid)}/token`, { cookie: adminCookie });
+      assert.ok(mangoWs && mangoWs.workspaceUid, 'mango workspace must exist in PG');
+      const tokRes = await reqJson(base, 'POST', `/api/v3/workspaces/${encodeURIComponent(mangoWs.workspaceUid)}/token`, { cookie: adminCookie });
       assert.equal(tokRes.status, 200);
       assert.match(tokRes.json.token, /^wstk_/);
 
       const grantRes = await reqJson(base, 'POST', '/api/v3/workspaces/inherit', {
         cookie: adminCookie,
-        body: { token: tokRes.json.token, targetUsername: 'yang', accessLevel: 'owner' },
+        body: { token: tokRes.json.token, username: 'yang', reason: 'Wave M2B live test' },
       });
       assert.equal(grantRes.status, 200);
       assert.equal(grantRes.json.ok, true);
@@ -265,7 +274,7 @@ test(
       // 7. LIVE REVOKE: Admin revokes yang's grant -> yang IMMEDIATELY loses access to mango's chats AND CRM customers, keeping ONLY c_y1!
       const revRes = await reqJson(base, 'POST', '/api/v3/workspaces/grants/revoke', {
         cookie: adminCookie,
-        body: { grantId: grantRes.json.grant.grant_id },
+        body: { workspaceUid: mangoWs.workspaceUid, username: 'yang' },
       });
       assert.equal(revRes.status, 200);
       yangSite.pgBridge.invalidateGrantCache('yang');

@@ -1439,8 +1439,12 @@
     if (compEnd >= 0) chat = chat.slice(0, compEnd) + mobComposerTrayHTML(c) + chat.slice(compEnd);
     if (!isGroup && mobCrmOpen) chat = chat.replace('<section class="chat-pane', '<section class="chat-pane is-mob-crm-open');
     if (mobComposerTray) chat = chat.replace('data-action="openwaAttach"', 'data-action="openwaAttach" aria-expanded="true"');
-    // While a file is on its way the send button waits.
-    if (openwaFiles.get(c.id)?.sending) chat = chat.replace('data-action="send" aria-label="发送消息">', 'data-action="send" aria-label="发送消息" disabled>');
+    // Wave M2A: allow queuing text replies into SCRM Outbox even when OpenWA pipe is offline.
+    if (openwaFiles.get(c.id)?.sending) {
+      chat = chat.replace('data-action="send" aria-label="发送消息">', 'data-action="send" aria-label="发送消息" disabled>');
+    } else if (account(c.account)?.state !== 'online' && draft(c).text.trim() && !openwaFiles.get(c.id)) {
+      chat = chat.replace('data-action="send" aria-label="发送消息" disabled>', 'data-action="send" aria-label="离线加入待发队列">');
+    }
     if (openwaIsMsgSelectMode(c)) {
       chat = chat.replace('<section class="chat-pane', '<section class="chat-pane is-msg-selecting');
       chat = chat.replace('<div class="messages"', '<div class="messages is-msg-select"');
@@ -5584,7 +5588,24 @@
   updateSendState = function(c) {
     openwaBaseSendState(c);
     const button = document.querySelector('[data-action="send"]');
-    if (button && c && openwaFiles.get(c.id)?.sending) button.disabled = true;
+    if (!button || !c) return;
+    const online = account(c.account)?.state === 'online';
+    const hasText = Boolean(draft(c).text.trim());
+    const held = openwaFiles.get(c.id);
+    if (held?.sending) {
+      button.disabled = true;
+      return;
+    }
+    // Wave M2A: text replies can always be enqueued into SCRM durable outbox even while OpenWA pipe is offline.
+    if (!online) {
+      button.disabled = !hasText || Boolean(held);
+      button.setAttribute('aria-label', '离线加入待发队列');
+      button.title = 'OpenWA 离线：发送将存入 SCRM 持久化待发队列，恢复后自动投递';
+    } else {
+      button.disabled = !hasText && !held && !ui.attachment;
+      button.setAttribute('aria-label', '发送消息');
+      button.title = '';
+    }
   };
   document.addEventListener('change', event => {
     if (event.target.id !== 'openwa-file') return;
