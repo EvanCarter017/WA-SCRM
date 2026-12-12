@@ -17,6 +17,7 @@ const http = require('node:http');
 const { DatabaseSync } = require('node:sqlite');
 
 const siteApi = require('../site-api.cjs');
+const openwaLink = require('../openwa-link.cjs');
 const { createCrmHubApi } = require('../crm-hub-api.cjs');
 const { openCrmDb } = require('../crm-hub-db.cjs');
 const { createV3GovernanceApi } = require('./v3-governance-api.cjs');
@@ -103,15 +104,15 @@ test(
         .run('oms_m1', 'cust_mango_1', 'order', 's0010', 'mango.example.com', '#10001', 'paid', 'normal', '507.00', nowIso, nowIso, nowIso);
       cdb.close();
 
-      // Create a minimal wa-mango.db with MAX(seq) = 10 for health-audit verification
-      const waDb = new DatabaseSync(path.join(dir, 'wa-mango.db'));
-      waDb.exec(`CREATE TABLE event (seq INTEGER PRIMARY KEY AUTOINCREMENT, key TEXT UNIQUE, account TEXT, name TEXT, at TEXT, body TEXT);
-        CREATE TABLE account (id TEXT PRIMARY KEY, session TEXT, slot TEXT DEFAULT '1');
-        INSERT INTO account(id, session, slot) VALUES ('acc_m1', 'sess_m1', '1');`);
+      // Create a genuine wa-mango.db via openwaLink with MAX(seq) = 10 for shadow-sync & health-audit verification
+      const tempSiteForWa = siteApi.create({ dir, siteId: 'mango' });
+      const waSeed = openwaLink.create({ dir, siteId: 'mango', settingsFile: path.join(dir, 'no-openwa.env'), site: tempSiteForWa, sync: { every: 0 }, deepSync: { auto: false, limit: 0 } });
+      waSeed.store.addAccount('accM1', 'sessM1', 'hkM1', '1');
       for (let i = 1; i <= 10; i++) {
-        waDb.prepare(`INSERT INTO event(key, account, name, at, body) VALUES (?, 'acc_m1', 'message.received', ?, '{}')`).run(`k_${i}`, nowIso);
+        waSeed.store.addEvent({ key: `k_${i}`, account: 'accM1', name: 'message.received', at: nowIso, body: '{}' });
       }
-      waDb.close();
+      waSeed.close();
+      await tempSiteForWa.close();
 
       // Boot master, mango, and yang site-api instances with WA_SCRM_PG_LIVE_DOCS=1
       masterSite = siteApi.create({ dir, siteId: 'master' });
