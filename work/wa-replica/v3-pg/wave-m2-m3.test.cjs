@@ -95,6 +95,8 @@ test(
         .run('s0020', 'yang.example.com', 'Yang Store', 'yang', nowIso);
       cdb.prepare(`INSERT OR REPLACE INTO crm_customers (id, name, primary_phone, primary_email, tier, customer_status, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`)
         .run('cust_mango_1', 'Gianna Mango', '+17873156274', 'gianna@example.com', 'S', 'converted', nowIso, nowIso);
+      cdb.prepare(`INSERT OR REPLACE INTO crm_customer_identities (kind, normalized_value, customer_id, created_at) VALUES ('phone', '+17873156274', 'cust_mango_1', ?)`)
+        .run(nowIso);
       cdb.prepare(`INSERT OR REPLACE INTO crm_store_touchpoints (customer_id, store_id, store_domain, first_seen_at, last_seen_at) VALUES (?, ?, ?, ?, ?)`)
         .run('cust_mango_1', 's0010', 'mango.example.com', nowIso, nowIso);
       cdb.prepare(`INSERT OR REPLACE INTO scrm_orders_mirror (oms_order_id, customer_id, record_kind, store_id, store_domain, order_number, order_status, order_relation_type, amount, placed_at, updated_at, synced_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
@@ -287,7 +289,8 @@ test(
 
       const yCrmAfterRevoke = await reqJson(base, 'GET', '/yang/api/crm/customers', { cookie: yangCookie });
       assert.equal(yCrmAfterRevoke.status, 200);
-      assert.equal(yCrmAfterRevoke.json.items.length, 0, 'CRM access to mango customer must end immediately after revoke');
+      assert.equal(yCrmAfterRevoke.json.items.some(x => x.id === 'cust_mango_1'), false, 'CRM access to mango customer must end immediately after revoke (zero touchpoint bleed)');
+      assert.equal(yCrmAfterRevoke.json.items.length, 1, 'yang must see only own newly created customer c_y1');
 
       // 8. SHADOW SYNC GUARD: running shadow-sync with pgLiveDocs=true must NEVER overwrite live PG v3_workspace_docs!
       const syncReport = await runShadowSync({

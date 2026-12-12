@@ -3655,11 +3655,12 @@ function create({ dir, siteId = 'default', now, workspaces = null, pgBridge: inj
       }
       if (safeSet && typeof safeSet === 'object' && !Array.isArray(safeSet)) {
         const toSync = [];
+        const isOwnSiteCustomer = c => c && typeof c === 'object' && !Array.isArray(c) && !c._inheritedWorkspaceSlug && !c._readOnly;
         if (Array.isArray(safeSet.customers) && safeSet.customers.length > 0) {
-          toSync.push(...safeSet.customers);
+          toSync.push(...safeSet.customers.filter(isOwnSiteCustomer));
         }
         for (const [k, v] of Object.entries(safeSet)) {
-          if (k.startsWith('customers/') && v && typeof v === 'object' && !Array.isArray(v)) {
+          if (k.startsWith('customers/') && isOwnSiteCustomer(v)) {
             toSync.push(v);
           }
         }
