@@ -7,7 +7,7 @@ const aiRelay = require('./ai-relay.cjs');
 
 const workspace = path.resolve(__dirname, '../..');
 const root = path.join(workspace, 'outputs/wa-replica-prototype');
-const BUILD_FILES = ['index.html', 'boot.js', 'app.js', 'app.css', 'master.js', 'tech.js', 'router.js', 'crm-v2.js'];
+const BUILD_FILES = ['index.html', 'boot.js', 'app.js', 'app.css', 'master.js', 'tech.js', 'router.js', 'crm-v2.js', 'v3-gov.js'];
 function computeAppBuild() {
   const hash = crypto.createHash('sha256');
   let count = 0;
@@ -47,6 +47,9 @@ if (egressRelay) {
 }
 const crmHub = site && (site.siteId === 'master' || site.siteId === 'default')
   ? require('./crm-hub-api.cjs').createCrmHubApi({ dir: process.env.WA_SCRM_DATA_DIR, site })
+  : null;
+const v3Gov = site && (site.siteId === 'master' || site.siteId === 'default')
+  ? require('./v3-pg/v3-governance-api.cjs').createV3GovernanceApi({ dir: process.env.WA_SCRM_DATA_DIR, site })
   : null;
 // A sub-site's server also answers under the sub-site's name, for its data and its WhatsApp link:
 // /site/<id>/api/data and /site/<id>/api/wa/… are /api/data and /api/wa/… of the sub-site <id>. The supervisor
@@ -168,6 +171,8 @@ const server = http.createServer(async (req, res) => {
     if (named && (pathname === named + '/api/data' || pathname.startsWith(named + '/api/wa/'))) pathname = pathname.slice(named.length);
     if (crmHub && crmHub.isHubRoute(pathname)) {
       await crmHub.handle(req, res, pathname);
+    } else if (v3Gov && v3Gov.isV3Route(pathname)) {
+      await v3Gov.handle(req, res, pathname);
     } else if (isSiteRoute(pathname)) {
       if (site) await site.handle(req, res, pathname);
       else if (pathname === '/api/site/status' || pathname === '/tech/api/site/status') sendJson(res, 200, { enabled: false });
@@ -210,6 +215,7 @@ let closed = false;
 function closeResources() {
   if (closed) return;
   closed = true;
+  try { v3Gov?.close?.(); } catch {}
   try { crmHub?.close?.(); } catch {}
   try { egressRelay?.close?.(); } catch {}
   try { waLink?.close?.(); } catch {}

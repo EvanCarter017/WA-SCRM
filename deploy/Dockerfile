@@ -3,7 +3,10 @@
 #   docker build -f deploy/Dockerfile -t wa-scrm-server:current .
 FROM node:24-slim@sha256:dc26ae92c9fb15cf6b1d63e20f0944b2efe0f115b20e00be48fb23fceb061c54
 WORKDIR /app
+COPY work/wa-replica/v3-pg/package.json work/wa-replica/v3-pg/package-lock.json /tmp/v3-pg-deps/
+RUN cd /tmp/v3-pg-deps && npm ci --omit=dev --no-audit --no-fund
 COPY work/wa-replica ./work/wa-replica
+RUN rm -rf /app/work/wa-replica/v3-pg/node_modules && mv /tmp/v3-pg-deps/node_modules /app/work/wa-replica/v3-pg/node_modules && rm -rf /tmp/v3-pg-deps && chmod -R a+rX /app/work/wa-replica/v3-pg/node_modules
 COPY outputs/wa-replica-prototype ./outputs/wa-replica-prototype
 COPY deploy/openwa-ctwa/patch-manifest.json ./deploy/openwa-ctwa/patch-manifest.json
 COPY integrations/cf-email-worker ./integrations/cf-email-worker

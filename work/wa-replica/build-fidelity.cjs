@@ -493,7 +493,7 @@ const tokenCSS = read(base,'tokens.css')+'\n:root {\n'+Object.entries(palette).m
 const assets = {
   'index.html':index,'app.js':js,'app.css':read(base,'app.css')+'\n'+fidelityCSS,
   'tokens.css':tokenCSS,'components.css':read(base,'components.css'),
-  'icons.js':iconJS,'router.js':read(__dirname,'fidelity-router.js'),'boot.js':read(__dirname,'fidelity-boot.js'),'master.js':master,'tech.js':tech,'pricefile.js':read(__dirname,'fidelity-pricefile.js'),'crm-v2.js':read(__dirname,'fidelity-crm-v2.js'),
+  'icons.js':iconJS,'router.js':read(__dirname,'fidelity-router.js'),'boot.js':read(__dirname,'fidelity-boot.js'),'master.js':master,'tech.js':tech,'pricefile.js':read(__dirname,'fidelity-pricefile.js'),'crm-v2.js':read(__dirname,'fidelity-crm-v2.js'),'v3-gov.js':read(__dirname,'v3-pg/v3-governance-ui.js'),
   'emoji-data.json':read(__dirname,'emoji-data.json'),
   'lucide-license.txt':read(base,'lucide-license.txt'),
   'requirements.json':JSON.stringify(requirement,null,2)+'\n',

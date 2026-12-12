@@ -1,0 +1,9 @@
+{
+  "name": "wa-scrm-v3-sandbox",
+  "version": "3.0.0-sandbox",
+  "private": true,
+  "description": "WA-SCRM V3 PostgreSQL Governance & Workspace Token Sandbox (isolated branch)",
+  "dependencies": {
+    "pg": "^8.13.1"
+  }
+}

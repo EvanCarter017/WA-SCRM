@@ -1,0 +1,11 @@
+FROM node:24-slim
+WORKDIR /app
+COPY work/wa-replica/v3-pg/package.json work/wa-replica/v3-pg/package-lock.json ./work/wa-replica/v3-pg/
+RUN cd work/wa-replica/v3-pg && npm ci --omit=dev --no-audit --no-fund
+COPY work/wa-replica/v3-pg ./work/wa-replica/v3-pg
+COPY work/wa-replica/pii-guard.cjs ./work/wa-replica/pii-guard.cjs
+COPY work/wa-replica/crm-hub-shared.cjs ./work/wa-replica/crm-hub-shared.cjs
+COPY outputs/wa-replica-prototype ./outputs/wa-replica-prototype
+USER 1000:1000
+EXPOSE 8143
+CMD ["node", "work/wa-replica/v3-pg/v3-sandbox-server.cjs", "8143"]

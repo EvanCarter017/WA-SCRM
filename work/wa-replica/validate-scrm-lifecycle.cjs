@@ -1029,6 +1029,48 @@ assert(
     'PHASE A 4-IMPROVEMENTS GATE: A/B cart amount, Space canvas pan, standalone Scripts Library (text removed from Materials), Gmail quote UI, and WA_AI_BRIDGE email alignment must stay wired'
   );
 }
+// 14) V3 PostgreSQL Governance & Wave M1 Shadow-Sync Gate (Zero Orphan /api/v3/* APIs + Internal PG Isolation)
+{
+  const v3GovApiSrc = read(path.join(__dirname, 'v3-pg/v3-governance-api.cjs'));
+  const v3ShadowSrc = read(path.join(__dirname, 'v3-pg/shadow-sync.cjs'));
+  const v3MigSrc = read(path.join(__dirname, 'v3-pg/migrate-from-sqlite.cjs'));
+  const v3UiSrc = read(path.join(__dirname, 'v3-pg/v3-governance-ui.js'));
+  const v3UiBuilt = read(path.join(out, 'v3-gov.js'));
+  const healthAuditSrc = read(path.join(__dirname, 'health-audit.cjs'));
+  const composeSrc = read(path.join(root, 'deploy/compose.yml'));
+  const dockerfileSrc = read(path.join(root, 'deploy/Dockerfile'));
+
+  assert.equal(v3UiBuilt, v3UiSrc, 'v3-gov.js must be the exact built copy of v3-pg/v3-governance-ui.js');
+  new vm.Script(v3UiBuilt, { filename: 'v3-gov.js' });
+  assert(indexHtml.includes('<script src="/v3-gov.js"></script>'), 'index.html must load /v3-gov.js');
+  assert(
+    serveSource.includes("'v3-gov.js'") &&
+    serveSource.includes("require('./v3-pg/v3-governance-api.cjs')") &&
+    serveSource.includes('v3Gov.isV3Route(pathname)') &&
+    v3MigSrc.includes('isManualOrLegacyOrder') &&
+    v3ShadowSrc.includes('captureConsistentSnapshot') &&
+    v3ShadowSrc.includes('evaluateParity') &&
+    healthAuditSrc.includes('async function auditPgShadow(') &&
+    composeSrc.includes('container_name: wa-scrm-pg') &&
+    dockerfileSrc.includes('v3-pg/package.json') &&
+    dockerfileSrc.includes('npm ci --omit=dev'),
+    'V3 WAVE M1 GATE: serve.cjs, v3-governance-api, shadow-sync, legacy-order parity, health-audit, compose wa-scrm-pg, and Dockerfile pg deps must stay wired'
+  );
+  // Guarantee wa-scrm-pg NEVER publishes a host port in deploy/compose.yml
+  const pgBlock = composeSrc.slice(composeSrc.indexOf('container_name: wa-scrm-pg'));
+  assert(!/\bports:/i.test(pgBlock), 'SECURITY GATE: wa-scrm-pg must stay strictly internal on wa-scrm network (no ports:)');
+  // Automatic Zero-Orphan /api/v3/* API Detector: every backend /api/v3/* route MUST be called by built v3-gov.js
+  const v3Routes = new Set();
+  for (const m of v3GovApiSrc.matchAll(/pathname === '(\/api\/v3\/[^']+)'/g)) v3Routes.add(m[1]);
+  assert(v3Routes.size >= 8, `Expected >= 8 /api/v3/* static routes in v3-governance-api.cjs, found ${v3Routes.size}`);
+  for (const route of v3Routes) {
+    assert(v3UiBuilt.includes(route), `ORPHAN V3 API DETECTED: ${route} in v3-governance-api.cjs is not wired in built v3-gov.js`);
+  }
+  assert(
+    v3GovApiSrc.includes('\\/api\\/v3\\/workspaces\\/(ws_') && v3UiBuilt.includes('/api/v3/workspaces/${encodeURIComponent(uid)}/token'),
+    'ORPHAN V3 API DETECTED: POST /api/v3/workspaces/:uid/token must be wired in built v3-gov.js'
+  );
+}
 const summary = {
   version: req.version,
   status: 'passed',

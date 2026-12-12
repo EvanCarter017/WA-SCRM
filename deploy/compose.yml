@@ -63,6 +63,11 @@ services:
       - WA_SCRM_OMS_SECRET=${WA_SCRM_OMS_SECRET:-}
       - WA_SCRM_STOREFRONT_SECRET=${WA_SCRM_STOREFRONT_SECRET:-}
       - WA_SCRM_MAIL_SYNC_SECRET=${WA_SCRM_MAIL_SYNC_SECRET:-}
+      - WA_SCRM_PG_ADMIN_URL=${WA_SCRM_PG_ADMIN_URL:-}
+      - WA_SCRM_PG_URL=${WA_SCRM_PG_URL:-}
+      - WA_SCRM_PG_APP_PASSWORD=${WA_SCRM_PG_APP_PASSWORD:-}
+      - WA_SCRM_V3_VAULT_KEY=${WA_SCRM_V3_VAULT_KEY:-}
+      - WA_SCRM_V3_SHADOW_SYNC_MS=${WA_SCRM_V3_SHADOW_SYNC_MS:-900000}
       - TZ=${WA_SCRM_TZ:-Asia/Shanghai}
     volumes:
       - ${WA_SCRM_HOST_DATA_DIR:?}:/data
@@ -118,6 +123,31 @@ services:
       - /var/run/docker.sock:/var/run/docker.sock
       - ${WA_SCRM_HOST_DATA_DIR:?}:/data
       - ${WA_SCRM_HOST_SECRET:?}:/run/wa-scrm/provisioner.secret:ro
+    networks:
+      - platform
+    logging: *logging
+
+  # V3 Single-Truth PostgreSQL 16 (Wave M1 shadow truth + immutable workspace token vault).
+  # Strictly internal on the `wa-scrm` Docker network — NEVER published on host ports.
+  pg:
+    image: postgres:16-alpine
+    container_name: wa-scrm-pg
+    restart: unless-stopped
+    security_opt:
+      - 'no-new-privileges:true'
+    mem_limit: ${WA_SCRM_PG_MEMORY_MB:-512}m
+    environment:
+      - POSTGRES_DB=${WA_SCRM_PG_DB:-wa_scrm_v3}
+      - POSTGRES_USER=${WA_SCRM_PG_ADMIN_USER:-scrm_admin}
+      - POSTGRES_PASSWORD=${WA_SCRM_PG_ADMIN_PASSWORD:?}
+      - TZ=${WA_SCRM_TZ:-Asia/Shanghai}
+    volumes:
+      - ${WA_SCRM_HOST_PG_DIR:?}:/var/lib/postgresql/data
+    healthcheck:
+      test: ['CMD-SHELL', 'pg_isready -U ${WA_SCRM_PG_ADMIN_USER:-scrm_admin} -d ${WA_SCRM_PG_DB:-wa_scrm_v3}']
+      interval: 15s
+      timeout: 5s
+      retries: 5
     networks:
       - platform
     logging: *logging

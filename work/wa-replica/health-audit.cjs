@@ -286,23 +286,103 @@ function auditDataDir(dataDir, { now = Date.now() } = {}) {
   };
 }
 
-if (require.main === module) {
-  const dataDir = process.argv[2] || process.env.WA_SCRM_DATA_DIR || '/data';
-  const result = auditDataDir(dataDir);
-  for (const s of result.sites) {
-    const tag = s.errors.length ? 'FAIL' : s.warnings.length ? 'WARN' : 'OK  ';
-    const extra = [...s.errors, ...s.warnings].join('; ');
-    console.log(`[${tag}] site=${s.site} ver=${s.version ?? '-'} cursor=${s.waCursor ?? '-'} maxSeq=${s.waMaxSeq ?? '-'} accounts=${s.waAccounts} slots=${s.waSlots}${extra ? ' | ' + extra : ''}`);
+async function auditPgShadow(env = process.env) {
+  const connUrl = env.WA_SCRM_PG_ADMIN_URL || env.WA_SCRM_V3_PG_ADMIN_URL || env.WA_SCRM_PG_URL || env.WA_SCRM_V3_PG_APP_URL || '';
+  if (!connUrl) return null;
+  const report = {
+    configured: true,
+    ok: false,
+    version: '',
+    workspaces: 0,
+    tokenVault: 0,
+    persons: 0,
+    scopedCustomers: 0,
+    orders: 0,
+    rlsForcedTables: 0,
+    lastSyncAt: null,
+    driftCount: null,
+    errors: [],
+    warnings: [],
+  };
+  let Client;
+  try {
+    ({ Client } = require('./v3-pg/node_modules/pg'));
+  } catch {
+    try { ({ Client } = require('pg')); } catch (err) {
+      report.warnings.push(`pg-module-missing: ${err?.code || err?.message}`);
+      report.ok = true;
+      return report;
+    }
   }
-  if (result.crm) {
-    const c = result.crm;
-    const tag = c.errors.length ? 'FAIL' : c.warnings.length ? 'WARN' : 'OK  ';
-    const cuTxt = c.catchUp ? `${c.catchUp.ok ? 'ok' : 'err'}(${c.catchUp.ageMin ?? '-'}m)` : '-';
-    const extra = [...c.errors, ...c.warnings].join('; ');
-    console.log(`[${tag}] crm cursor=${c.cursor ?? '-'} orders=${c.orders} withEvents=${c.withEvents} activeAb=${c.activeAb} convAb=${c.convAb} emails=${c.emailThreads}/${c.emailMessages}(ch=${c.emailChannelsEnabled},unsub=${c.emailSuppressed}) catchup=${cuTxt} backups=${c.backupCount}${extra ? ' | ' + extra : ''}`);
+  const client = new Client({ connectionString: connUrl, connectionTimeoutMillis: 3000 });
+  try {
+    await client.connect();
+    report.version = String((await client.query(`SELECT current_setting('server_version') AS v`)).rows[0]?.v || '');
+    const rlsRes = await client.query(`SELECT COUNT(*)::int AS c FROM pg_class WHERE relnamespace = 'public'::regnamespace AND relname LIKE 'v3_%' AND relrowsecurity = true AND relforcerowsecurity = true`);
+    report.rlsForcedTables = Number(rlsRes.rows[0]?.c || 0);
+    if (report.rlsForcedTables < 20) {
+      report.warnings.push(`rls-forced-tables-low(${report.rlsForcedTables})`);
+    }
+    const cnt = async tbl => Number((await client.query(`SELECT COUNT(*)::int AS c FROM ${tbl}`)).rows[0]?.c || 0);
+    report.workspaces = await cnt('v3_workspaces');
+    report.tokenVault = await cnt('v3_workspace_token_vault');
+    report.persons = await cnt('v3_persons');
+    report.scopedCustomers = await cnt('v3_scoped_customers');
+    report.orders = await cnt('v3_orders');
+    if (report.workspaces > 0 && report.tokenVault < report.workspaces) {
+      report.errors.push(`token-vault-short(${report.tokenVault}<${report.workspaces})`);
+    }
+    const syncRow = await client.query(`SELECT value FROM v3_sync_state WHERE key = 'v3_shadow_sync_last'`);
+    if (syncRow.rows.length > 0) {
+      try {
+        const parsed = JSON.parse(syncRow.rows[0].value);
+        report.lastSyncAt = parsed.at || null;
+        report.driftCount = Number(parsed?.parity?.driftCount ?? 0);
+        if (report.driftCount > 0) {
+          report.warnings.push(`shadow-parity-drift(${report.driftCount})`);
+        }
+      } catch {
+        report.warnings.push('invalid-shadow-sync-state');
+      }
+    }
+    report.ok = report.errors.length === 0;
+  } catch (error) {
+    report.errors.push(`pg-error: ${error.code || error.message}`);
+    report.ok = false;
+  } finally {
+    try { await client.end(); } catch {}
   }
-  console.log(`health-audit ${result.ok ? 'PASS' : 'FAIL'} sites=${result.sites.length} errors=${result.errors.length} warnings=${result.warnings.length} ms=${result.durationMs}`);
-  process.exit(result.ok ? 0 : 1);
+  return report;
 }
 
-module.exports = { auditDataDir, auditSite, auditCrmDb, discoverSites };
+if (require.main === module) {
+  (async () => {
+    const dataDir = process.argv[2] || process.env.WA_SCRM_DATA_DIR || '/data';
+    const result = auditDataDir(dataDir);
+    for (const s of result.sites) {
+      const tag = s.errors.length ? 'FAIL' : s.warnings.length ? 'WARN' : 'OK  ';
+      const extra = [...s.errors, ...s.warnings].join('; ');
+      console.log(`[${tag}] site=${s.site} ver=${s.version ?? '-'} cursor=${s.waCursor ?? '-'} maxSeq=${s.waMaxSeq ?? '-'} accounts=${s.waAccounts} slots=${s.waSlots}${extra ? ' | ' + extra : ''}`);
+    }
+    if (result.crm) {
+      const c = result.crm;
+      const tag = c.errors.length ? 'FAIL' : c.warnings.length ? 'WARN' : 'OK  ';
+      const cuTxt = c.catchUp ? `${c.catchUp.ok ? 'ok' : 'err'}(${c.catchUp.ageMin ?? '-'}m)` : '-';
+      const extra = [...c.errors, ...c.warnings].join('; ');
+      console.log(`[${tag}] crm cursor=${c.cursor ?? '-'} orders=${c.orders} withEvents=${c.withEvents} activeAb=${c.activeAb} convAb=${c.convAb} emails=${c.emailThreads}/${c.emailMessages}(ch=${c.emailChannelsEnabled},unsub=${c.emailSuppressed}) catchup=${cuTxt} backups=${c.backupCount}${extra ? ' | ' + extra : ''}`);
+    }
+    const pg = await auditPgShadow();
+    if (pg) {
+      for (const e of pg.errors) result.errors.push(`pg: ${e}`);
+      for (const w of pg.warnings) result.warnings.push(`pg: ${w}`);
+      result.ok = result.errors.length === 0;
+      const tag = pg.errors.length ? 'FAIL' : pg.warnings.length ? 'WARN' : 'OK  ';
+      const extra = [...pg.errors, ...pg.warnings].join('; ');
+      console.log(`[${tag}] pg v=${pg.version || '-'} rls=${pg.rlsForcedTables} ws=${pg.workspaces} tokens=${pg.tokenVault} persons=${pg.persons} scoped=${pg.scopedCustomers} orders=${pg.orders} drift=${pg.driftCount ?? '-'}${extra ? ' | ' + extra : ''}`);
+    }
+    console.log(`health-audit ${result.ok ? 'PASS' : 'FAIL'} sites=${result.sites.length} errors=${result.errors.length} warnings=${result.warnings.length} ms=${result.durationMs}`);
+    process.exit(result.ok ? 0 : 1);
+  })();
+}
+
+module.exports = { auditDataDir, auditSite, auditCrmDb, auditPgShadow, discoverSites };
