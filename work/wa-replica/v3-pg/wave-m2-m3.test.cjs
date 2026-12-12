@@ -20,7 +20,7 @@ const siteApi = require('../site-api.cjs');
 const { createCrmHubApi } = require('../crm-hub-api.cjs');
 const { openCrmDb } = require('../crm-hub-db.cjs');
 const { createV3GovernanceApi } = require('./v3-governance-api.cjs');
-const { runShadowSync, evaluateParity } = require('./shadow-sync.cjs');
+const { evaluateParity } = require('./shadow-sync.cjs');
 const healthAudit = require('../health-audit.cjs');
 
 const PG_ADMIN_URL = process.env.WA_SCRM_PG_TEST_ADMIN_URL || '';
@@ -292,13 +292,10 @@ test(
       assert.equal(yCrmAfterRevoke.json.items.some(x => x.id === 'cust_mango_1'), false, 'CRM access to mango customer must end immediately after revoke (zero touchpoint bleed)');
       assert.equal(yCrmAfterRevoke.json.items.length, 1, 'yang must see only own newly created customer c_y1');
 
-      // 8. SHADOW SYNC GUARD: running shadow-sync with pgLiveDocs=true must NEVER overwrite live PG v3_workspace_docs!
-      const syncReport = await runShadowSync({
-        dataDir: dir,
-        pools: masterSite.pgBridge.pools,
-        vaultKey: process.env.WA_SCRM_V3_VAULT_KEY,
-        pgLiveDocs: true,
-      });
+      // 8. SHADOW SYNC GUARD: running POST /api/v3/shadow/sync with pgLiveDocs=true must NEVER overwrite live PG v3_workspace_docs!
+      const syncHttp = await reqJson(base, 'POST', '/api/v3/shadow/sync', { cookie: adminCookie, body: {} });
+      assert.equal(syncHttp.status, 200);
+      const syncReport = syncHttp.json.report;
       assert.equal(syncReport.ok, true);
       assert.equal(syncReport.mode, 'wave_m2_m3_pg_live');
       assert.equal(syncReport.parity.driftCount, 0);
