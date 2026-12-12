@@ -182,8 +182,8 @@ test('live PostgreSQL Wave M1 shadow-sync, legacy S-tier parity, token reveal, i
 
   // Seed realistic SQLite CRM + site data including legacy_shopvialcove paid order + multi-store overlap
   const crmDb = openCrmDb(path.join(dir, 'crm.db'));
-  crmDb.prepare(`INSERT INTO crm_stores(store_id, store_domain, media_buyer, media_buyer_label, assigned_site, enabled, updated_at) VALUES (?, ?, ?, ?, ?, 1, ?)`).run('s0010', 'dalhoben.com', 'mango', '芒果', 'mango', new Date().toISOString());
-  crmDb.prepare(`INSERT INTO crm_stores(store_id, store_domain, media_buyer, media_buyer_label, assigned_site, enabled, updated_at) VALUES (?, ?, ?, ?, ?, 1, ?)`).run('s0011', 'yangstore.com', 'yang', '阳', 'yang', new Date().toISOString());
+  crmDb.prepare(`INSERT OR REPLACE INTO crm_stores(store_id, store_domain, media_buyer, media_buyer_label, assigned_site, enabled, updated_at) VALUES (?, ?, ?, ?, ?, 1, ?)`).run('s0010', 'dalhoben.com', 'mango', '芒果', 'mango', new Date().toISOString());
+  crmDb.prepare(`INSERT OR REPLACE INTO crm_stores(store_id, store_domain, media_buyer, media_buyer_label, assigned_site, enabled, updated_at) VALUES (?, ?, ?, ?, ?, 1, ?)`).run('s0011', 'yangstore.com', 'yang', '阳', 'yang', new Date().toISOString());
   crmDb.prepare(`INSERT INTO crm_customers(id, name, primary_phone, primary_email, tier, customer_status, legacy_site, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`).run('cust_jennifer', 'Jennifer Gonzalez', '+17876087945', 'jenn@example.com', 'S', 'converted', 'mango', new Date().toISOString(), new Date().toISOString());
   crmDb.prepare(`INSERT INTO crm_store_touchpoints(customer_id, store_id, media_buyer, first_seen_at, last_seen_at) VALUES (?, ?, ?, ?, ?)`).run('cust_jennifer', 's0010', 'mango', new Date().toISOString(), new Date().toISOString());
   crmDb.prepare(`INSERT INTO crm_wa_touchpoints(customer_id, site_id, wa_chat_id, legacy_customer_id, last_message_at, last_preview, last_side) VALUES (?, ?, ?, ?, ?, ?, ?)`).run('cust_jennifer', 'mango', '17876087945@c.us', 'c_jenn', new Date().toISOString(), 'Hi', 'out');
