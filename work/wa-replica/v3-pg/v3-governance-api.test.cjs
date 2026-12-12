@@ -13,7 +13,7 @@ const { captureConsistentSnapshot, evaluateParity } = require('./shadow-sync.cjs
 const { createV3GovernanceApi } = require('./v3-governance-api.cjs');
 const siteApi = require('../site-api.cjs');
 const { openCrmDb } = require('../crm-hub-db.cjs');
-const { openSiteData } = require('../site-data.cjs');
+const { openData } = require('../site-data.cjs');
 
 function makeTempDir(prefix) {
   return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
@@ -197,8 +197,8 @@ test('live PostgreSQL Wave M1 shadow-sync, legacy S-tier parity, token reveal, i
   crmDb.prepare(`INSERT INTO scrm_orders_mirror(oms_order_id, customer_id, record_kind, store_id, store_domain, media_buyer, order_number, order_status, amount, currency, updated_at, synced_at) VALUES ('ord_cross_m', 'cust_cross', 'order', 's0010', 'dalhoben.com', 'mango', '#M1', 'paid', 300, 'USD', ?, ?)`).run(new Date().toISOString(), new Date().toISOString());
   crmDb.close();
 
-  const mangoDoc = openSiteData(path.join(dir, 'site-mango.db'));
-  mangoDoc.save({ baseVersion: 0, set: { customers: [{ id: 'c_jenn', name: 'Jennifer Gonzalez', phone: '+17876087945' }] }, by: 'mango' });
+  const mangoDoc = openData(path.join(dir, 'site-mango.db'));
+  mangoDoc.write({ baseVersion: 0, set: { customers: [{ id: 'c_jenn', name: 'Jennifer Gonzalez', phone: '+17876087945' }] }, by: 'mango' });
   mangoDoc.close();
 
   const v3Gov = createV3GovernanceApi({
