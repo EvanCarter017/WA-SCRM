@@ -210,8 +210,8 @@ test(
       // Verify supervisor overview reads live from PG without site-*.db!
       const ov = await reqJson(base, 'GET', '/api/auth/sites/overview', { cookie: adminCookie });
       assert.equal(ov.status, 200);
-      const mangoOv = ov.json.sites.find(s => s.site === 'mango');
-      assert.ok(mangoOv && mangoOv.customers === 1, 'supervisor overview must read live customer count from PG');
+      const mangoOv = ov.json.sites.find(s => s.siteId === 'mango');
+      assert.ok(mangoOv && mangoOv.totalCustomers === 1, 'supervisor overview must read live customer count from PG');
 
       // 3. Before token grant: Yang sees ZERO mango chats and ZERO mango CRM customers
       const yDataBefore = await reqJson(base, 'GET', '/yang/api/data', { cookie: yangCookie });
