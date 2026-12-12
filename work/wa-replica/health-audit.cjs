@@ -336,13 +336,52 @@ async function auditPgShadow(env = process.env, { dataDir = null, siteReports = 
     if (report.workspaces > 0 && report.tokenVault < report.workspaces) {
       report.errors.push(`token-vault-short(${report.tokenVault}<${report.workspaces})`);
     }
-    // Wave M2B/M3: when PG holds live workspace docs (site-*.db archived), audit waCursor <= waMaxSeq & stuckSending straight from PG!
-    if (Array.isArray(siteReports) && siteReports.length > 0 && (liveDocs || siteReports.some(s => s.version === null))) {
-      const wsMap = new Map((await client.query(`SELECT slug, workspace_uid FROM v3_workspaces WHERE slug <> 'master'`)).rows.map(r => [r.slug, r.workspace_uid]));
+    // Wave M2B/M3/M4A: when PG holds live workspace docs & WA stores (site-*.db & wa-*.db archived),
+    // discover all non-master sub-sites directly from PG and audit version, waMaxSeq, waAccounts, waSlots, waCursor <= waMaxSeq & stuckSending!
+    if (Array.isArray(siteReports) && (liveDocs || siteReports.some(s => s.version === null || s.waMaxSeq === null))) {
+      const wsRows = (await client.query(`SELECT slug, workspace_uid FROM v3_workspaces WHERE slug <> 'master' ORDER BY slug ASC`)).rows;
+      const wsMap = new Map(wsRows.map(r => [r.slug, r.workspace_uid]));
+      const bySite = new Map(siteReports.map(s => [s.site, s]));
+      if (liveDocs) {
+        for (const r of wsRows) {
+          if (!bySite.has(r.slug)) {
+            const added = {
+              site: r.slug,
+              version: null,
+              waCursor: null,
+              waMaxSeq: null,
+              waAccounts: 0,
+              waSlots: 0,
+              stuckSending: 0,
+              errors: [],
+              warnings: [],
+            };
+            siteReports.push(added);
+            bySite.set(r.slug, added);
+          }
+        }
+        siteReports.sort((a, b) => a.site.localeCompare(b.site));
+      }
       for (const s of siteReports) {
-        if (s.version !== null && !liveDocs) continue;
         const wsUid = wsMap.get(s.site);
         if (!wsUid) continue;
+        if (liveDocs || s.waMaxSeq === null) {
+          const seqRow = await client.query(`SELECT COALESCE(MAX(seq), 0)::bigint AS m FROM v3_wa_events WHERE workspace_uid = $1`, [wsUid]);
+          s.waMaxSeq = Number(seqRow.rows[0]?.m ?? 0);
+          const accRows = (await client.query(`SELECT account_id AS id, slot FROM v3_wa_accounts WHERE workspace_uid = $1`, [wsUid])).rows;
+          s.waAccounts = accRows.length;
+          const envSlots = new Set(dataDir ? openwaSlots.discoverSlotEnvFiles(dataDir, s.site) : []);
+          const allSlots = new Set(envSlots);
+          for (const r of accRows) {
+            const sl = openwaSlots.normalizeSlot(r.slot) || openwaSlots.PRIMARY_SLOT;
+            allSlots.add(sl);
+            if (!openwaSlots.isPrimarySlot(sl) && dataDir && !envSlots.has(sl)) {
+              s.warnings.push(`missing-slot-env(${sl})`);
+            }
+          }
+          s.waSlots = allSlots.size;
+        }
+        if (s.version !== null && !liveDocs) continue;
         const verRow = await client.query(`SELECT COALESCE(MAX(version), 0)::bigint AS v FROM v3_workspace_saves WHERE workspace_uid = $1`, [wsUid]);
         s.version = Number(verRow.rows[0]?.v ?? 0);
         const curRow = await client.query(`SELECT value_json FROM v3_workspace_docs WHERE workspace_uid = $1 AND key = 'waCursor'`, [wsUid]);

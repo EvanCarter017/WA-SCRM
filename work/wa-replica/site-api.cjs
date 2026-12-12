@@ -1020,12 +1020,23 @@ function create({ dir, siteId = 'default', now, workspaces = null, pgBridge: inj
   }
   let materialsStore = null;
   function materialsData() {
-    if (!materialsStore) materialsStore = openMaterials({ dir, now });
+    if (!materialsStore) {
+      materialsStore = usePgLiveDocs
+        ? require('./v3-pg/pg-materials-store.cjs').createPgMaterialsStore({ dir, pgBridge, now })
+        : openMaterials({ dir, now });
+    }
     return materialsStore;
+  }
+  async function readMaterialMetaInternal(id) {
+    return materialsData().readMeta(id);
   }
   let scriptsStore = null;
   function scriptsData() {
-    if (!scriptsStore) scriptsStore = openScripts({ dir, now });
+    if (!scriptsStore) {
+      scriptsStore = usePgLiveDocs
+        ? require('./v3-pg/pg-scripts-store.cjs').createPgScriptsStore({ pgBridge, now })
+        : openScripts({ dir, now });
+    }
     return scriptsStore;
   }
   const currentTime = () => (typeof now === 'function' ? now() : Date.now());
@@ -1239,7 +1250,20 @@ function create({ dir, siteId = 'default', now, workspaces = null, pgBridge: inj
       }
     }
     const waFile = path.join(dir, `wa-${id}.db`);
-    if (fs.existsSync(waFile)) {
+    if (usePgLiveDocs) {
+      try {
+        await pgBridge.ensureReady();
+        const pgWa = require('./v3-pg/pg-wa-store.cjs');
+        const ov = await pgWa.readSiteWaOverviewFromPg(pgBridge.pools, id, dayStartMs);
+        if (ov) {
+          result.waStatus = ov.waStatus;
+          result.todayWebSentCount = ov.todayWebSentCount;
+        }
+      } catch (err) {
+        result.snapshotError = true;
+        console.error(`site overview pg-wa error site=${id} error=${err?.code || err?.name || 'unknown'}`);
+      }
+    } else if (fs.existsSync(waFile)) {
       let wdb = null;
       try {
         wdb = new DatabaseSync(waFile, { readOnly: true });
@@ -2116,7 +2140,15 @@ function create({ dir, siteId = 'default', now, workspaces = null, pgBridge: inj
     'GET /api/auth/wa-slots': async req => {
       const actor = signedIn(req);
       const quotaCfg = openwaSlots.readQuotaConfig(dir);
-      const readSiteAccountSlots = targetSite => {
+      const readSiteAccountSlots = async targetSite => {
+        if (usePgLiveDocs) {
+          try {
+            await pgBridge.ensureReady();
+            return await require('./v3-pg/pg-wa-store.cjs').listSiteAccountsFromPg(pgBridge.pools, targetSite);
+          } catch {
+            return [];
+          }
+        }
         const waFile = path.join(dir, `wa-${targetSite}.db`);
         if (!fs.existsSync(waFile)) return [];
         let wdb = null;
@@ -2133,8 +2165,8 @@ function create({ dir, siteId = 'default', now, workspaces = null, pgBridge: inj
           try { wdb?.close(); } catch {}
         }
       };
-      const buildSiteView = (targetSite, wsEntry, roomInfo) => {
-        const accs = readSiteAccountSlots(targetSite);
+      const buildSiteView = async (targetSite, wsEntry, roomInfo) => {
+        const accs = await readSiteAccountSlots(targetSite);
         const accsBySlot = new Map();
         for (const a of accs) {
           if (!accsBySlot.has(a.slot)) accsBySlot.set(a.slot, []);
@@ -2189,7 +2221,7 @@ function create({ dir, siteId = 'default', now, workspaces = null, pgBridge: inj
         const ws = workspaces && typeof workspaces.listSlots === 'function'
           ? await workspaces.listSlots(targetSite).catch(() => null)
           : null;
-        const view = buildSiteView(targetSite, ws, ws?.room || null);
+        const view = await buildSiteView(targetSite, ws, ws?.room || null);
         return {
           body: {
             provisioned: Boolean(workspaces),
@@ -2212,11 +2244,11 @@ function create({ dir, siteId = 'default', now, workspaces = null, pgBridge: inj
         agentSites.get(account.site).push({ username: account.username, name: account.name, disabled: Boolean(account.disabled) });
       }
       for (const sid of wsBySite.keys()) if (SITE_ID.test(sid) && !agentSites.has(sid)) agentSites.set(sid, []);
-      const sites = [...agentSites.entries()].sort(([a], [b]) => (a < b ? -1 : 1)).map(([sid, employees]) => ({
-        ...buildSiteView(sid, wsBySite.get(sid) || null, wsAll?.room || null),
+      const sites = await Promise.all([...agentSites.entries()].sort(([a], [b]) => (a < b ? -1 : 1)).map(async ([sid, employees]) => ({
+        ...(await buildSiteView(sid, wsBySite.get(sid) || null, wsAll?.room || null)),
         disabled: employees.length > 0 && employees.every(e => e.disabled),
         ...(actor.role === 'tech' ? {} : { employees }),
-      }));
+      })));
       return {
         body: {
           provisioned: Boolean(workspaces),
@@ -2286,19 +2318,28 @@ function create({ dir, siteId = 'default', now, workspaces = null, pgBridge: inj
       if (!SITE_ID.test(targetSite) || RESERVED.includes(targetSite)) throw problem('invalid-request');
       if (!workspaces || typeof workspaces.removeSlot !== 'function') throw problem('workspace-unavailable');
       if (actor.role === 'agent') {
-        const waFile = path.join(dir, `wa-${targetSite}.db`);
-        if (fs.existsSync(waFile)) {
-          let wdb = null;
+        if (usePgLiveDocs) {
           let count = 0;
           try {
-            wdb = new DatabaseSync(waFile, { readOnly: true });
-            wdb.exec('PRAGMA busy_timeout = 3000');
-            const cols = wdb.prepare('PRAGMA table_info(account)').all().map(c => c.name);
-            if (cols.includes('slot')) {
-              count = Number(wdb.prepare("SELECT COUNT(*) AS c FROM account WHERE COALESCE(NULLIF(slot, ''), '1') = ?").get(slot)?.c || 0);
-            }
-          } catch {} finally { try { wdb?.close(); } catch {} }
+            await pgBridge.ensureReady();
+            count = await require('./v3-pg/pg-wa-store.cjs').countSiteSlotAccountsFromPg(pgBridge.pools, targetSite, slot);
+          } catch {}
           if (count > 0) throw problem('slot-occupied');
+        } else {
+          const waFile = path.join(dir, `wa-${targetSite}.db`);
+          if (fs.existsSync(waFile)) {
+            let wdb = null;
+            let count = 0;
+            try {
+              wdb = new DatabaseSync(waFile, { readOnly: true });
+              wdb.exec('PRAGMA busy_timeout = 3000');
+              const cols = wdb.prepare('PRAGMA table_info(account)').all().map(c => c.name);
+              if (cols.includes('slot')) {
+                count = Number(wdb.prepare("SELECT COUNT(*) AS c FROM account WHERE COALESCE(NULLIF(slot, ''), '1') = ?").get(slot)?.c || 0);
+              }
+            } catch {} finally { try { wdb?.close(); } catch {} }
+            if (count > 0) throw problem('slot-occupied');
+          }
         }
       }
       const removed = await workspaces.removeSlot(targetSite, slot);
@@ -2616,10 +2657,24 @@ function create({ dir, siteId = 'default', now, workspaces = null, pgBridge: inj
         }
         usageBySite.push({ siteId: id, disabled, calls: sCalls, inputChars: sIn, outputChars: sOut, byCapability: siteCaps });
 
-        // 2. Numeric-only OpenWA & deep-history backfill telemetry (live OpenWA /api/sessions probe + wa-<id>.db stats; zero JIDs / phone numbers).
+        // 2. Numeric-only OpenWA & deep-history backfill telemetry (live OpenWA /api/sessions probe + PG/SQLite WA stats; zero JIDs / phone numbers).
         let waStatus = 'unlinked', accountCount = 0, onlineAccounts = 0, totalChats = 0, importedChats = 0, deepSyncedChats = 0, seenMessages = 0, eventCount = 0;
         let activeAccounts = [];
-        if (fs.existsSync(waFile)) {
+        if (usePgLiveDocs) {
+          try {
+            await pgBridge.ensureReady();
+            const tel = await require('./v3-pg/pg-wa-store.cjs').readSiteWaTechTelemetryFromPg(pgBridge.pools, id);
+            if (tel) {
+              activeAccounts = tel.activeAccounts;
+              accountCount = tel.accountCount;
+              totalChats = tel.totalChats;
+              importedChats = tel.importedChats;
+              deepSyncedChats = tel.deepSyncedChats;
+              seenMessages = tel.seenMessages;
+              eventCount = tel.eventCount;
+            }
+          } catch {}
+        } else if (fs.existsSync(waFile)) {
           let wdb = null;
           try {
             wdb = new DatabaseSync(waFile, { readOnly: true });
@@ -2759,8 +2814,25 @@ function create({ dir, siteId = 'default', now, workspaces = null, pgBridge: inj
           }
         }
 
-        // Fallback to local wa-<id>.db events when OpenWA container is stopped or unreachable (e.g. local/unit tests).
-        if (!states && fs.existsSync(waFile)) {
+        // Fallback to PG16 or local wa-<id>.db events when OpenWA container is stopped or unreachable (e.g. local/unit tests).
+        if (!states && usePgLiveDocs) {
+          try {
+            await pgBridge.ensureReady();
+            const stMap = await require('./v3-pg/pg-wa-store.cjs').readSiteAccountEventStatesFromPg(pgBridge.pools, entry.siteId, accs.map(a => a.id));
+            states = [];
+            for (const a of accs) {
+              const info = stMap.get(a.id) || { latest: null, lastMsgSeq: 0 };
+              const latest = info.latest;
+              const lastMsgSeq = info.lastMsgSeq || 0;
+              if (!latest) { states.push(lastMsgSeq > 0 ? 'online' : 'scan'); continue; }
+              let st = 'reconnect';
+              if (latest.name === 'session.authenticated') st = 'online';
+              else if (latest.name === 'session.status') st = mapLiveSession(latest.body?.status);
+              if (st === 'reconnect' && lastMsgSeq > latest.seq) st = 'online';
+              states.push(st);
+            }
+          } catch {}
+        } else if (!states && fs.existsSync(waFile)) {
           let wdb = null;
           try {
             wdb = new DatabaseSync(waFile, { readOnly: true });
@@ -3417,60 +3489,60 @@ function create({ dir, siteId = 'default', now, workspaces = null, pgBridge: inj
       return { body: saved };
     },
     // Shared materials library: global read/send for business roles (agents/supervisors/admins); tech ops excluded.
-    'GET /api/site/materials': (req, res) => {
+    'GET /api/site/materials': async (req, res) => {
       const user = businessUser(req);
       const store = materialsData();
-      const etag = `"mat-v${store.getVersion()}-${user.username}"`;
+      const etag = `"mat-v${await store.getVersion()}-${user.username}"`;
       if (String(req.headers['if-none-match'] || '').split(',').some(t => t.trim().replace(/^W\//, '') === etag)) {
         res.writeHead(304, { ETag: etag, 'Cache-Control': 'no-cache', ...SEC_HEADERS });
         res.end();
         return SENT;
       }
-      return { headers: { ETag: etag }, body: store.list(user, auth.listUsers()) };
+      return { headers: { ETag: etag }, body: await store.list(user, auth.listUsers()) };
     },
     'POST /api/site/materials/groups': async req => {
       const user = businessUser(req), body = await readJson(req);
-      const saved = materialsData().createGroup(user, body);
+      const saved = await materialsData().createGroup(user, body);
       console.log(`site material group created by=${user.username} zone=${saved.group.zone}`);
       return { body: saved };
     },
     'PUT /api/site/materials/groups': async req => {
       const user = businessUser(req), body = await readJson(req);
-      const saved = materialsData().updateGroup(user, body);
+      const saved = await materialsData().updateGroup(user, body);
       console.log(`site material group updated by=${user.username} zone=${saved.group.zone}`);
       return { body: saved };
     },
     'DELETE /api/site/materials/groups': async req => {
       const user = businessUser(req), body = await readJson(req);
-      const saved = materialsData().deleteGroup(user, body);
+      const saved = await materialsData().deleteGroup(user, body);
       console.log(`site material group deleted by=${user.username}`);
       return { body: saved };
     },
     'POST /api/site/materials/item': async req => {
       const user = businessUser(req);
       const { meta, fileBytes, thumbBytes } = await readMaterialUpload(req);
-      const saved = materialsData().saveItem(user, meta, fileBytes, thumbBytes);
+      const saved = await materialsData().saveItem(user, meta, fileBytes, thumbBytes);
       console.log(`site material saved by=${user.username} zone=${saved.item.zone} type=${saved.item.type} bytes=${saved.item.fileSize}${saved.item.hasThumb ? ' thumb=1' : ''}`);
       return { body: saved };
     },
     'POST /api/site/materials/move': async req => {
       const user = businessUser(req), body = await readJson(req);
-      const saved = materialsData().moveItems(user, body);
+      const saved = await materialsData().moveItems(user, body);
       console.log(`site material moved by=${user.username} count=${saved.moved}`);
       return { body: saved };
     },
     'DELETE /api/site/materials/item': async req => {
       const user = businessUser(req), body = await readJson(req);
-      const saved = materialsData().deleteItems(user, body);
+      const saved = await materialsData().deleteItems(user, body);
       console.log(`site material deleted by=${user.username} count=${saved.deleted}`);
       return { body: saved };
     },
-    'GET /api/site/materials/file': (req, res) => {
+    'GET /api/site/materials/file': async (req, res) => {
       businessUser(req);
       const query = new URL(req.url, 'http://localhost').searchParams;
       const download = query.get('download') === '1';
       const wantThumb = query.get('thumb') === '1' && !download;
-      const file = materialsData().readFile(query.get('id') || '', { thumb: wantThumb });
+      const file = await materialsData().readFile(query.get('id') || '', { thumb: wantThumb });
       const hasVersion = Boolean(query.get('v'));
       const cacheControl = !download && hasVersion && (!wantThumb || file.isThumb)
         ? 'private, max-age=31536000, immutable'
@@ -3493,61 +3565,61 @@ function create({ dir, siteId = 'default', now, workspaces = null, pgBridge: inj
       return SENT;
     },
     // Standalone Scripts Library: global read/send for business roles (agents/supervisors/admins); tech ops excluded.
-    'GET /api/site/scripts': (req, res) => {
+    'GET /api/site/scripts': async (req, res) => {
       const user = businessUser(req);
       const store = scriptsData();
-      const etag = `"scr-v${store.getVersion()}-${user.username}"`;
+      const etag = `"scr-v${await store.getVersion()}-${user.username}"`;
       if (String(req.headers['if-none-match'] || '').split(',').some(t => t.trim().replace(/^W\//, '') === etag)) {
         res.writeHead(304, { ETag: etag, 'Cache-Control': 'no-cache', ...SEC_HEADERS });
         res.end();
         return SENT;
       }
-      return { headers: { ETag: etag }, body: store.list(user, auth.listUsers()) };
+      return { headers: { ETag: etag }, body: await store.list(user, auth.listUsers()) };
     },
     'POST /api/site/scripts/groups': async req => {
       const user = businessUser(req), body = await readJson(req);
-      const saved = scriptsData().createGroup(user, body);
+      const saved = await scriptsData().createGroup(user, body);
       console.log(`site script group created by=${user.username} zone=${saved.group.zone}`);
       return { body: saved };
     },
     'PUT /api/site/scripts/groups': async req => {
       const user = businessUser(req), body = await readJson(req);
-      const saved = scriptsData().updateGroup(user, body);
+      const saved = await scriptsData().updateGroup(user, body);
       console.log(`site script group updated by=${user.username} zone=${saved.group.zone}`);
       return { body: saved };
     },
     'DELETE /api/site/scripts/groups': async req => {
       const user = businessUser(req), body = await readJson(req);
-      const saved = scriptsData().deleteGroup(user, body);
+      const saved = await scriptsData().deleteGroup(user, body);
       console.log(`site script group deleted by=${user.username}`);
       return { body: saved };
     },
     'POST /api/site/scripts/item': async req => {
       const user = businessUser(req), body = await readJson(req);
-      const saved = scriptsData().saveItem(user, body);
+      const saved = await scriptsData().saveItem(user, body);
       console.log(`site script saved by=${user.username} zone=${saved.item.zone} id=${saved.item.id}`);
       return { body: saved };
     },
     'POST /api/site/scripts/pin': async req => {
       const user = businessUser(req), body = await readJson(req);
-      const saved = scriptsData().togglePin(user, body);
+      const saved = await scriptsData().togglePin(user, body);
       console.log(`site script pin toggled by=${user.username} id=${saved.item.id} pinned=${saved.item.pinned ? 1 : 0}`);
       return { body: saved };
     },
     'POST /api/site/scripts/use': async req => {
       const user = businessUser(req), body = await readJson(req);
-      const saved = scriptsData().recordUse(user, body);
+      const saved = await scriptsData().recordUse(user, body);
       return { body: saved };
     },
     'POST /api/site/scripts/move': async req => {
       const user = businessUser(req), body = await readJson(req);
-      const saved = scriptsData().moveItems(user, body);
+      const saved = await scriptsData().moveItems(user, body);
       console.log(`site script moved by=${user.username} count=${saved.moved}`);
       return { body: saved };
     },
     'DELETE /api/site/scripts/item': async req => {
       const user = businessUser(req), body = await readJson(req);
-      const saved = scriptsData().deleteItems(user, body);
+      const saved = await scriptsData().deleteItems(user, body);
       console.log(`site script deleted by=${user.username} count=${saved.deleted}`);
       return { body: saved };
     },
@@ -3719,7 +3791,7 @@ function create({ dir, siteId = 'default', now, workspaces = null, pgBridge: inj
   }
 
   return {
-    handle, authenticate, allows, auth, data, pgBridge, readDocInternal, writeDocInternal, siteId,
+    handle, authenticate, allows, auth, data, pgBridge, readDocInternal, writeDocInternal, readMaterialMetaInternal, siteId,
     close: () => {
       auth.close();
       try { data?.close?.(); } catch {}

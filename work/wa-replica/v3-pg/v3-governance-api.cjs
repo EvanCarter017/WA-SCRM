@@ -428,12 +428,18 @@ function createV3GovernanceApi({
     }
   }
 
+  function notifyCrmChange(reason = 'crm_mutation', delayMs = 8000) {
+    if (closed) return;
+    shadowSync.scheduleSoon(reason, delayMs);
+  }
+
   return {
     enabled: true,
     isV3Route,
     handle,
     ensureReady,
     shadowSync,
+    notifyCrmChange,
     pools,
     close,
   };

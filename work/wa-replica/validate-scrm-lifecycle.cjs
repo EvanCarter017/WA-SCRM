@@ -595,7 +595,7 @@ for (const required of ["'GET /api/wa/avatar': avatar,", 'const AVATAR_FRESH_MS 
 }
 // A receipt that reached the link before its message is not lost: the feed gives the message the best receipt
 // from before, and the page takes it — for a new message and for one it has already.
-for (const required of ["const RECEIPTS_BEFORE = ['delivered', 'read', 'played'];", 'const receipts = store.receiptsBefore(rows.at(-1).seq, own.map(e => e.id));', 'const status = RECEIPTS_BEFORE.findLast(s => receipts.some(r => r.account === e.account && r.id === e.id && r.seq < e.seq && r.status === s));']) {
+for (const required of ["const RECEIPTS_BEFORE = ['delivered', 'read', 'played'];", 'const receipts = await store.receiptsBefore(rows.at(-1).seq, own.map(e => e.id));', 'const status = RECEIPTS_BEFORE.findLast(s => receipts.some(r => r.account === e.account && r.id === e.id && r.seq < e.seq && r.status === s));']) {
   assert(read(path.join(__dirname, 'openwa-link.cjs')).includes(required), `openwa-link.cjs is missing ${required}`);
 }
 for (const required of ["...(e.fromMe ? { status: e.status || 'sent' } : {}) };", "Object.assign(mine, { wa: e.id, status: e.status || 'sent' });", "if (known.side !== 'out' || !e.status || order.indexOf(e.status) <= order.indexOf(known.status)) return named;"]) {
@@ -1131,6 +1131,32 @@ assert(
     composeSrc.includes('WA_SCRM_PG_LIVE_DOCS=${WA_SCRM_PG_LIVE_DOCS:-0}') &&
     healthAuditSrc.includes('const liveDocs = env.WA_SCRM_PG_LIVE_DOCS === \'1\';'),
     'WAVE M2B/M3 GATE: pg-doc-bridge, site-api live docs, crm-hub grant inheritance, provisioner stateless env, compose, and health-audit must stay wired'
+  );
+
+  // 17. Wave M4A Gate: 100% Stateless Sub-Sites (PG16 Live WA Store + Scripts Store + Materials Store + Change-Triggered CRM Sync)
+  const pgWaSrc = read(path.join(__dirname, 'v3-pg/pg-wa-store.cjs'));
+  const pgScriptsSrc = read(path.join(__dirname, 'v3-pg/pg-scripts-store.cjs'));
+  const pgMaterialsSrc = read(path.join(__dirname, 'v3-pg/pg-materials-store.cjs'));
+  assert(
+    pgWaSrc.includes('function createPgWaStore(') &&
+    pgWaSrc.includes('pg_advisory_xact_lock') &&
+    pgWaSrc.includes('readSiteWaOverviewFromPg') &&
+    pgWaSrc.includes('readSiteWaTechTelemetryFromPg') &&
+    pgScriptsSrc.includes('function createPgScriptsStore(') &&
+    pgMaterialsSrc.includes('function createPgMaterialsStore(') &&
+    openwaLinkSrc.includes('const usePgLiveWa =') &&
+    openwaLinkSrc.includes("require('./v3-pg/pg-wa-store.cjs')") &&
+    openwaLinkSrc.includes('readMaterialMetaInternal') &&
+    siteSources['site-api.cjs'].includes("require('./v3-pg/pg-materials-store.cjs')") &&
+    siteSources['site-api.cjs'].includes("require('./v3-pg/pg-scripts-store.cjs')") &&
+    siteSources['site-api.cjs'].includes('readSiteWaOverviewFromPg') &&
+    v3MigSrc.includes('skipWaStores = false') &&
+    v3MigSrc.includes('skipScriptsMaterials = false') &&
+    v3ShadowSrc.includes('function scheduleSoon(') &&
+    v3GovApiSrc.includes('function notifyCrmChange(') &&
+    serveSource.includes('v3Gov.notifyCrmChange?.(') &&
+    healthAuditSrc.includes('SELECT COALESCE(MAX(seq), 0)::bigint AS m FROM v3_wa_events'),
+    'WAVE M4A GATE: pg-wa-store, pg-scripts-store, pg-materials-store, openwa-link PG live switch, site-api PG live WA/scripts/materials, health-audit zero-wa-db discovery, and near-realtime CRM sync must stay wired'
   );
 }
 const summary = {

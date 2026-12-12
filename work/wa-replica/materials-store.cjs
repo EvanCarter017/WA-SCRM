@@ -496,6 +496,12 @@ function openMaterials({ dir, now = () => Date.now() }) {
     };
   }
 
+  function readMeta(id) {
+    const mid = String(id || '').trim();
+    if (!ITEM_ID.test(mid)) return null;
+    return db.prepare('SELECT id, file_name, file_mime, file_size FROM materials WHERE id = ?').get(mid) || null;
+  }
+
   return {
     list,
     createGroup,
@@ -506,6 +512,7 @@ function openMaterials({ dir, now = () => Date.now() }) {
     moveItems,
     deleteItems,
     readFile,
+    readMeta,
     getVersion,
     close: () => db.close(),
   };

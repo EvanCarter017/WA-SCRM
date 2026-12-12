@@ -87,7 +87,7 @@ function extractPhoneFromWaChat(chatId) {
   return digits.length >= 7 ? `+${digits}` : '';
 }
 
-async function migrateSnapshotToPg({ snapshotDir, pools, vaultKey, pruneMissing = false, skipSiteDocs = false }) {
+async function migrateSnapshotToPg({ snapshotDir, pools, vaultKey, pruneMissing = false, skipSiteDocs = false, skipWaStores = false, skipScriptsMaterials = false }) {
   const ro = name => {
     const p = path.join(snapshotDir, name);
     return fs.existsSync(p) ? new DatabaseSync(p, { readOnly: true }) : null;
@@ -857,7 +857,8 @@ async function migrateSnapshotToPg({ snapshotDir, pools, vaultKey, pruneMissing 
       }
 
       // 7. Migrate ALL wa-*.db (6 sub-sites) -> v3_wa_* tables (batch-inserted for high speed!)
-      const waFiles = fs.readdirSync(snapshotDir).filter(f => /^wa-[a-z0-9_-]+\.db$/.test(f));
+      // In Wave M4A (`skipWaStores: true`), PG `v3_wa_*` IS the live write source of truth: NEVER overwrite!
+      const waFiles = skipWaStores ? [] : fs.readdirSync(snapshotDir).filter(f => /^wa-[a-z0-9_-]+\.db$/.test(f));
       for (const f of waFiles) {
         const slug = f.slice('wa-'.length, -'.db'.length);
         const wsUid = slugToWsUid.get(slug);
@@ -886,7 +887,14 @@ async function migrateSnapshotToPg({ snapshotDir, pools, vaultKey, pruneMissing 
             await client.query(
               `INSERT INTO v3_wa_chats(workspace_uid, account_id, chat_id, stamp, imported, pinned, archived, muted, unread, deep_synced)
                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
-               ON CONFLICT(workspace_uid, account_id, chat_id) DO UPDATE SET stamp = GREATEST(v3_wa_chats.stamp, EXCLUDED.stamp)`,
+               ON CONFLICT(workspace_uid, account_id, chat_id) DO UPDATE SET
+                 stamp = GREATEST(v3_wa_chats.stamp, EXCLUDED.stamp),
+                 imported = (v3_wa_chats.imported OR EXCLUDED.imported),
+                 pinned = COALESCE(EXCLUDED.pinned, v3_wa_chats.pinned),
+                 archived = COALESCE(EXCLUDED.archived, v3_wa_chats.archived),
+                 muted = COALESCE(EXCLUDED.muted, v3_wa_chats.muted),
+                 unread = COALESCE(EXCLUDED.unread, v3_wa_chats.unread),
+                 deep_synced = GREATEST(v3_wa_chats.deep_synced, EXCLUDED.deep_synced)`,
               [
                 wsUid, ch.account, ch.chat, Number(ch.stamp || 0), Boolean(ch.imported),
                 ch.pinned === null ? null : Boolean(ch.pinned),
@@ -946,20 +954,51 @@ async function migrateSnapshotToPg({ snapshotDir, pools, vaultKey, pruneMissing 
               [wsUid, sk.id, sk.sha, sk.mime, Number(sk.size || 0), sk.source_wa || '', Number(sk.created_at || 0), Number(sk.used_at || 0)]
             );
           }
+          try {
+            const hasOutbox = wdb.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='outbox'").get();
+            if (hasOutbox) {
+              const obRows = wdb.prepare('SELECT * FROM outbox').all();
+              for (const ob of obRows) {
+                await client.query(
+                  `INSERT INTO v3_wa_outbox
+                     (workspace_uid, id, account_id, chat_id, customer_id, text, request_id, quoted_message_id, mentions_json, status, attempts, last_error, message_id, created_by, created_at, updated_at, sent_at)
+                   VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9::jsonb, $10, $11, $12, $13, $14, $15, $16, $17)
+                   ON CONFLICT(workspace_uid, id) DO NOTHING`,
+                  [
+                    wsUid, ob.id, ob.account, ob.chat, ob.customer_id || '', cleanPgText(ob.text || ''),
+                    ob.request_id, ob.quoted_message_id || '', safePgJsonString(ob.mentions_json, []),
+                    ob.status || 'queued', Number(ob.attempts || 0), ob.last_error || '', ob.message_id || '',
+                    ob.created_by || '', Number(ob.created_at || 0), Number(ob.updated_at || 0), Number(ob.sent_at || 0),
+                  ]
+                );
+              }
+            }
+          } catch {}
         } finally {
           wdb.close();
         }
       }
 
-      // 8. Migrate scripts.db & materials.db
-      const mapZone = z => (z === 'public' ? 'public' : (slugToWsUid.get(String(z || '').toLowerCase()) || z));
-      if (scriptsDb) {
+      // 8. Migrate scripts.db & materials.db (keep human-readable zone slug: 'public' or site slug!)
+      // In Wave M4A (`skipScriptsMaterials: true`), PG `v3_scripts*` & `v3_materials*` ARE live: NEVER overwrite!
+      const normZoneSlug = z => String(z || 'public').trim().toLowerCase() || 'public';
+      if (!skipScriptsMaterials && scriptsDb) {
+        try {
+          const sv = scriptsDb.prepare("SELECT val FROM script_meta WHERE key = 'version'").get()?.val;
+          if (sv && /^\d+$/.test(String(sv))) {
+            await client.query(
+              `INSERT INTO v3_sync_state(key, value, updated_at) VALUES ('scripts_version', $1, NOW())
+               ON CONFLICT(key) DO UPDATE SET value = GREATEST(COALESCE(NULLIF(v3_sync_state.value, ''), '1')::bigint, $1::bigint)::text, updated_at = NOW()`,
+              [String(sv)]
+            );
+          }
+        } catch {}
         for (const g of scriptsDb.prepare('SELECT * FROM script_groups').all()) {
           await client.query(
             `INSERT INTO v3_script_groups(id, zone, name, note, created_by, created_by_name, created_at, updated_at)
              VALUES ($1, $2, $3, $4, $5, $6, COALESCE($7::timestamptz, NOW()), COALESCE($8::timestamptz, NOW()))
              ON CONFLICT(id) DO UPDATE SET zone = EXCLUDED.zone, name = EXCLUDED.name, note = EXCLUDED.note, updated_at = EXCLUDED.updated_at`,
-            [g.id, mapZone(g.zone), g.name, g.note || '', g.created_by, g.created_by_name, safeTs(g.created_at), safeTs(g.updated_at)]
+            [g.id, normZoneSlug(g.zone), g.name, g.note || '', g.created_by, g.created_by_name, safeTs(g.created_at), safeTs(g.updated_at)]
           );
         }
         const sRows = scriptsDb.prepare('SELECT * FROM scripts').all();
@@ -972,31 +1011,49 @@ async function migrateSnapshotToPg({ snapshotDir, pools, vaultKey, pruneMissing 
                zone = EXCLUDED.zone, group_id = EXCLUDED.group_id, title = EXCLUDED.title, body = EXCLUDED.body,
                cn_summary = EXCLUDED.cn_summary, shortcut = EXCLUDED.shortcut, pinned = EXCLUDED.pinned,
                use_count = EXCLUDED.use_count, last_used_at = EXCLUDED.last_used_at, updated_at = EXCLUDED.updated_at`,
-            [s.id, mapZone(s.zone), s.group_id || '', s.title, s.body, s.cn_summary || '', s.shortcut || '', Boolean(s.pinned), Number(s.use_count || 0), s.last_used_at || '', s.created_by, s.created_by_name, safeTs(s.created_at), safeTs(s.updated_at)]
+            [s.id, normZoneSlug(s.zone), s.group_id || '', s.title, s.body, s.cn_summary || '', s.shortcut || '', Boolean(s.pinned), Number(s.use_count || 0), s.last_used_at || '', s.created_by, s.created_by_name, safeTs(s.created_at), safeTs(s.updated_at)]
           );
         }
       }
-      if (materialsDb) {
+      if (!skipScriptsMaterials && materialsDb) {
+        try {
+          const mv = materialsDb.prepare("SELECT val FROM material_meta WHERE key = 'version'").get()?.val;
+          if (mv && /^\d+$/.test(String(mv))) {
+            await client.query(
+              `INSERT INTO v3_sync_state(key, value, updated_at) VALUES ('materials_version', $1, NOW())
+               ON CONFLICT(key) DO UPDATE SET value = GREATEST(COALESCE(NULLIF(v3_sync_state.value, ''), '1')::bigint, $1::bigint)::text, updated_at = NOW()`,
+              [String(mv)]
+            );
+          }
+        } catch {}
         for (const g of materialsDb.prepare('SELECT * FROM material_groups').all()) {
           await client.query(
             `INSERT INTO v3_material_groups(id, zone, name, note, created_by, created_by_name, created_at, updated_at)
              VALUES ($1, $2, $3, $4, $5, $6, COALESCE($7::timestamptz, NOW()), COALESCE($8::timestamptz, NOW()))
              ON CONFLICT(id) DO UPDATE SET zone = EXCLUDED.zone, name = EXCLUDED.name, note = EXCLUDED.note, updated_at = EXCLUDED.updated_at`,
-            [g.id, mapZone(g.zone), g.name, g.note || '', g.created_by, g.created_by_name, safeTs(g.created_at), safeTs(g.updated_at)]
+            [g.id, normZoneSlug(g.zone), g.name, g.note || '', g.created_by, g.created_by_name, safeTs(g.created_at), safeTs(g.updated_at)]
           );
         }
         const mRows = materialsDb.prepare('SELECT * FROM materials').all();
         sourceCounts.materials = mRows.length;
         for (const m of mRows) {
+          const fMime = m.file_mime || m.mime || '';
+          const fSize = Number(m.file_size ?? m.size ?? 0) || 0;
+          const fSha = m.file_sha || m.sha256 || '';
+          const tMime = m.thumb_mime || '';
+          const tSize = Number(m.thumb_size || 0) || 0;
+          const sKey = m.storage_key || (fSize > 0 ? `${m.id}.bin` : '');
+          const tKey = m.thumb_key || (tSize > 0 ? `${m.id}.thumb` : '');
           await client.query(
-            `INSERT INTO v3_materials(id, zone, group_id, type, title, body, file_name, mime, size, storage_key, thumb_key, sha256, created_by, created_by_name, created_at, updated_at)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, COALESCE($15::timestamptz, NOW()), COALESCE($16::timestamptz, NOW()))
+            `INSERT INTO v3_materials(id, zone, group_id, type, title, body, file_name, mime, size, storage_key, thumb_key, thumb_mime, thumb_size, sha256, created_by, created_by_name, created_at, updated_at)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, COALESCE($17::timestamptz, NOW()), COALESCE($18::timestamptz, NOW()))
              ON CONFLICT(id) DO UPDATE SET
                zone = EXCLUDED.zone, group_id = EXCLUDED.group_id, type = EXCLUDED.type, title = EXCLUDED.title,
                body = EXCLUDED.body, file_name = EXCLUDED.file_name, mime = EXCLUDED.mime, size = EXCLUDED.size,
-               storage_key = EXCLUDED.storage_key, thumb_key = EXCLUDED.thumb_key, sha256 = EXCLUDED.sha256,
+               storage_key = EXCLUDED.storage_key, thumb_key = EXCLUDED.thumb_key,
+               thumb_mime = EXCLUDED.thumb_mime, thumb_size = EXCLUDED.thumb_size, sha256 = EXCLUDED.sha256,
                updated_at = EXCLUDED.updated_at`,
-            [m.id, mapZone(m.zone), m.group_id || '', m.type, m.title, m.body || '', m.file_name || '', m.mime || '', Number(m.size || 0), m.storage_key || '', m.thumb_key || '', m.sha256 || '', m.created_by, m.created_by_name, safeTs(m.created_at), safeTs(m.updated_at)]
+            [m.id, normZoneSlug(m.zone), m.group_id || '', m.type, m.title, m.body || '', m.file_name || '', fMime, fSize, sKey, tKey, tMime, tSize, fSha, m.created_by, m.created_by_name, safeTs(m.created_at), safeTs(m.updated_at)]
           );
         }
       }

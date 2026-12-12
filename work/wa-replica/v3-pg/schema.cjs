@@ -48,7 +48,12 @@ const ADMIN_ONLY_TABLES = [
 
 async function initV3Schema(adminPool, { appPassword = process.env.WA_SCRM_V3_PG_APP_PASSWORD || 'sandbox_v3_app_pass_2026' } = {}) {
   const client = await adminPool.connect();
+  let lockHeld = false;
   try {
+    // Serialize concurrent schema bootstrap across master + all stateless sub-site containers!
+    await client.query(`SELECT pg_advisory_lock(hashtext('wa_scrm_v3_init_schema_lock'))`);
+    lockHeld = true;
+
     // 1. Create dedicated NON-SUPERUSER application role `scrm_app` (NOBYPASSRLS is mandatory so RLS executes!)
     const safePass = String(appPassword).replace(/'/g, "''");
     await client.query(`
@@ -539,6 +544,8 @@ async function initV3Schema(adminPool, { appPassword = process.env.WA_SCRM_V3_PG
         UNIQUE (workspace_uid, event_key)
       );
       CREATE INDEX IF NOT EXISTS idx_v3_wa_events_ws_seq ON v3_wa_events(workspace_uid, seq);
+      CREATE INDEX IF NOT EXISTS idx_v3_wa_events_ws_acc_seq ON v3_wa_events(workspace_uid, account_id, seq DESC);
+      CREATE INDEX IF NOT EXISTS idx_v3_wa_events_ws_name_seq ON v3_wa_events(workspace_uid, name, seq);
 
       CREATE TABLE IF NOT EXISTS v3_wa_seen_messages (
         workspace_uid TEXT NOT NULL REFERENCES v3_workspaces(workspace_uid) ON DELETE CASCADE,
@@ -665,12 +672,16 @@ async function initV3Schema(adminPool, { appPassword = process.env.WA_SCRM_V3_PG
         size INTEGER NOT NULL DEFAULT 0,
         storage_key TEXT NOT NULL DEFAULT '',
         thumb_key TEXT NOT NULL DEFAULT '',
+        thumb_mime TEXT NOT NULL DEFAULT '',
+        thumb_size INTEGER NOT NULL DEFAULT 0,
         sha256 TEXT NOT NULL DEFAULT '',
         created_by TEXT NOT NULL,
         created_by_name TEXT NOT NULL,
         created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
         updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
       );
+      ALTER TABLE v3_materials ADD COLUMN IF NOT EXISTS thumb_mime TEXT NOT NULL DEFAULT '';
+      ALTER TABLE v3_materials ADD COLUMN IF NOT EXISTS thumb_size INTEGER NOT NULL DEFAULT 0;
 
       CREATE TABLE IF NOT EXISTS v3_processed_events (
         event_id TEXT PRIMARY KEY,
@@ -694,48 +705,56 @@ async function initV3Schema(adminPool, { appPassword = process.env.WA_SCRM_V3_PG
       REVOKE UPDATE, DELETE ON v3_workspace_audit_log FROM scrm_app;
     `);
 
-    // 5. Enable + FORCE Row-Level Security on ALL tenant-scoped tables!
-    for (const tbl of TENANT_TABLES) {
+    // 5-7. Atomic RLS policy refresh (single transaction so scrm_app never sees a policy gap)
+    await client.query('BEGIN');
+    try {
+      for (const tbl of TENANT_TABLES) {
+        await client.query(`
+          ALTER TABLE ${tbl} ENABLE ROW LEVEL SECURITY;
+          ALTER TABLE ${tbl} FORCE ROW LEVEL SECURITY;
+          DROP POLICY IF EXISTS p_ws_isolation ON ${tbl};
+          CREATE POLICY p_ws_isolation ON ${tbl}
+            FOR ALL
+            TO scrm_app
+            USING (v3_can_access_workspace(workspace_uid))
+            WITH CHECK (v3_can_access_workspace(workspace_uid));
+        `);
+      }
+
+      for (const tbl of ADMIN_ONLY_TABLES) {
+        await client.query(`
+          ALTER TABLE ${tbl} ENABLE ROW LEVEL SECURITY;
+          ALTER TABLE ${tbl} FORCE ROW LEVEL SECURITY;
+          DROP POLICY IF EXISTS p_admin_only ON ${tbl};
+          CREATE POLICY p_admin_only ON ${tbl}
+            FOR ALL
+            TO scrm_app
+            USING (v3_is_privileged())
+            WITH CHECK (v3_is_privileged());
+        `);
+      }
+
       await client.query(`
-        ALTER TABLE ${tbl} ENABLE ROW LEVEL SECURITY;
-        ALTER TABLE ${tbl} FORCE ROW LEVEL SECURITY;
-        DROP POLICY IF EXISTS p_ws_isolation ON ${tbl};
-        CREATE POLICY p_ws_isolation ON ${tbl}
+        ALTER TABLE v3_workspaces ENABLE ROW LEVEL SECURITY;
+        ALTER TABLE v3_workspaces FORCE ROW LEVEL SECURITY;
+        DROP POLICY IF EXISTS p_ws_self ON v3_workspaces;
+        CREATE POLICY p_ws_self ON v3_workspaces
           FOR ALL
           TO scrm_app
           USING (v3_can_access_workspace(workspace_uid))
-          WITH CHECK (v3_can_access_workspace(workspace_uid));
-      `);
-    }
-
-    // 6. Enable + FORCE Row-Level Security on Admin/Supervisor-ONLY tables (token vault + global person panorama)!
-    for (const tbl of ADMIN_ONLY_TABLES) {
-      await client.query(`
-        ALTER TABLE ${tbl} ENABLE ROW LEVEL SECURITY;
-        ALTER TABLE ${tbl} FORCE ROW LEVEL SECURITY;
-        DROP POLICY IF EXISTS p_admin_only ON ${tbl};
-        CREATE POLICY p_admin_only ON ${tbl}
-          FOR ALL
-          TO scrm_app
-          USING (v3_is_privileged())
           WITH CHECK (v3_is_privileged());
       `);
+      await client.query('COMMIT');
+    } catch (policyErr) {
+      await client.query('ROLLBACK').catch(() => {});
+      throw policyErr;
     }
-
-    // 7. Workspace registry itself: agents can ONLY see workspaces they have active grants for!
-    await client.query(`
-      ALTER TABLE v3_workspaces ENABLE ROW LEVEL SECURITY;
-      ALTER TABLE v3_workspaces FORCE ROW LEVEL SECURITY;
-      DROP POLICY IF EXISTS p_ws_self ON v3_workspaces;
-      CREATE POLICY p_ws_self ON v3_workspaces
-        FOR ALL
-        TO scrm_app
-        USING (v3_can_access_workspace(workspace_uid))
-        WITH CHECK (v3_is_privileged());
-    `);
 
     return { ok: true, tenantTables: TENANT_TABLES.length, adminOnlyTables: ADMIN_ONLY_TABLES.length };
   } finally {
+    if (lockHeld) {
+      await client.query(`SELECT pg_advisory_unlock(hashtext('wa_scrm_v3_init_schema_lock'))`).catch(() => {});
+    }
     client.release();
   }
 }

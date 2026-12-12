@@ -621,7 +621,16 @@ function openStore(file, now) {
 // sync says how the link catches up: every (milliseconds between two rounds; 0 for none), pause (between two
 // chats), delay (before a run that something triggered).
 function create({ dir, siteId, site, now = () => Date.now(), sync = { every: SYNC_EVERY_MS, pause: SYNC_PAUSE_MS, delay: 3000 }, deepSync = { limit: DEEP_SYNC_LIMIT, pause: DEEP_SYNC_PAUSE_MS, delay: DEEP_SYNC_DELAY_MS, timeout: DEEP_SYNC_TIMEOUT_MS }, qrIdleMs = QR_IDLE_MS, isolateSlots = process.env.WA_SCRM_OPENWA_ISOLATE_SLOTS === '1' }) {
-  const store = openStore(path.join(dir, `wa-${siteId}.db`), now);
+  const usePgLiveWa = Boolean(site?.pgBridge?.configured && site?.pgBridge?.liveDocs);
+  const store = usePgLiveWa
+    ? require('./v3-pg/pg-wa-store.cjs').createPgWaStore({
+        siteId,
+        pgBridge: site.pgBridge,
+        now,
+        eventsKept: EVENTS_KEPT,
+        deepSyncVersion: DEEP_SYNC_VERSION,
+      })
+    : openStore(path.join(dir, `wa-${siteId}.db`), now);
   const waiting = new Set();
   const wake = () => { for (const release of [...waiting]) release(); };
   const scanTimers = new Map();
@@ -684,7 +693,7 @@ function create({ dir, siteId, site, now = () => Date.now(), sync = { every: SYN
   }
   async function stopIdleQr(account, reason = 'qr-timeout') {
     clearScanTimer(account);
-    const row = store.account(account);
+    const row = await store.account(account);
     if (!row) return { ok: true, stopped: false };
     const config = loadConfigForSlot(row.slot);
     if (!config.configured) return { ok: true, stopped: false };
@@ -711,7 +720,7 @@ function create({ dir, siteId, site, now = () => Date.now(), sync = { every: SYN
   }
   async function sweepIdleQr() {
     if (qrIdleMs <= 0) return;
-    const rows = store.accounts();
+    const rows = await store.accounts();
     if (!rows.length) return;
     const bySlot = new Map();
     for (const row of rows) {
@@ -865,7 +874,7 @@ function create({ dir, siteId, site, now = () => Date.now(), sync = { every: SYN
     let found = mediaKept(key);
     if (!found) {
       if ((mediaMissing.get(key) || 0) > now()) throw problem('media-unavailable');
-      const row = store.account(account);
+      const row = await store.account(account);
       if (!row) throw problem('unknown-account');
       found = await mediaFetch(settingsForRow(row), row, chat, id);
       if (!found) {
@@ -1015,30 +1024,30 @@ function create({ dir, siteId, site, now = () => Date.now(), sync = { every: SYN
       url: `/api/wa/sticker-file?id=${encodeURIComponent(r.id)}`,
     };
   }
-  function saveStickerBytes(bytes, declaredMime = '', sourceWa = '') {
+  async function saveStickerBytes(bytes, declaredMime = '', sourceWa = '') {
     if (!Buffer.isBuffer(bytes) || bytes.length === 0) throw problem('invalid-request');
     if (bytes.length > STICKER_MAX_BYTES) throw problem('too-long');
     const kind = mediaKind(bytes, mediaType(declaredMime));
     if (!kind || !STICKER_MIMES.has(kind)) throw problem('not-image');
     const sha = crypto.createHash('sha256').update(bytes).digest('hex');
-    const existing = store.stickerBySha(sha);
+    const existing = await store.stickerBySha(sha);
     if (existing) {
       if (!fs.existsSync(stickerPathOf(existing.id))) writeStickerAtomic(existing.id, bytes);
       if (sourceWa && !existing.source_wa) {
-        store.setStickerSourceWa(existing.id, sourceWa);
+        await store.setStickerSourceWa(existing.id, sourceWa);
         existing.source_wa = sourceWa;
       }
       return { added: false, sticker: presentSticker(existing) };
     }
-    if (store.stickerCount() >= STICKER_MAX_COUNT) throw problem('sticker-limit');
+    if ((await store.stickerCount()) >= STICKER_MAX_COUNT) throw problem('sticker-limit');
     const id = `stk_${crypto.randomBytes(8).toString('hex')}`;
     const createdAt = now();
     writeStickerAtomic(id, bytes);
     try {
-      store.addSticker({ id, sha, mime: kind, size: bytes.length, sourceWa, createdAt });
+      await store.addSticker({ id, sha, mime: kind, size: bytes.length, sourceWa, createdAt });
     } catch (error) {
       removeStickerFile(id);
-      const race = store.stickerBySha(sha);
+      const race = await store.stickerBySha(sha);
       if (race) return { added: false, sticker: presentSticker(race) };
       throw error;
     }
@@ -1048,7 +1057,7 @@ function create({ dir, siteId, site, now = () => Date.now(), sync = { every: SYN
     employee(req);
     const id = url.searchParams.get('id') || '';
     if (!STICKER_ID.test(id)) throw problem('invalid-request');
-    const row = store.sticker(id);
+    const row = await store.sticker(id);
     if (!row) throw problem('sticker-not-found');
     let bytes;
     try {
@@ -1138,9 +1147,9 @@ function create({ dir, siteId, site, now = () => Date.now(), sync = { every: SYN
   // When a newly bound / migrated account gets no avatar from WhatsApp (e.g. customer privacy = "My Contacts"),
   // fall back cleanly to: (1) a cached `.bin` already on disk under a sibling account of this site, or
   // (2) the durable SCRM customer avatar vault (<dir>/crm-avatars/), surviving account deletion & cross-site swaps.
-  function avatarFallbackFromSiblingAccounts(account, chat) {
+  async function avatarFallbackFromSiblingAccounts(account, chat) {
     try {
-      for (const other of store.accounts()) {
+      for (const other of await store.accounts()) {
         if (!other?.id || other.id === account) continue;
         const otherKept = avatarKept(avatarKey(other.id, chat));
         if (otherKept?.bytes && otherKept.bytes.length > 0) return otherKept;
@@ -1156,7 +1165,7 @@ function create({ dir, siteId, site, now = () => Date.now(), sync = { every: SYN
   // (refreshed after a day when online, never deleted on `none`), with sibling + durable vault fallback.
   async function avatarOf(account, chat, { cachedOnly = false } = {}) {
     if (!ACCOUNT.test(account) || !CHAT.test(chat)) throw problem('invalid-request');
-    const row = store.account(account);
+    const row = await store.account(account);
     if (!row) throw problem('unknown-account');
     try {
       const manual = avatarVault.lookupAvatar(dir, { chat }, { manualOnly: true });
@@ -1164,10 +1173,10 @@ function create({ dir, siteId, site, now = () => Date.now(), sync = { every: SYN
     } catch {}
     const key = avatarKey(account, chat), kept = avatarKept(key);
     if (cachedOnly) {
-      return (kept?.bytes ? kept : null) || avatarFallbackFromSiblingAccounts(account, chat) || kept;
+      return (kept?.bytes ? kept : null) || (await avatarFallbackFromSiblingAccounts(account, chat)) || kept;
     }
     if ((kept && now() - kept.at < AVATAR_FRESH_MS) || (avatarMissing.get(key) || 0) > now()) {
-      return (kept?.bytes ? kept : null) || avatarFallbackFromSiblingAccounts(account, chat) || kept;
+      return (kept?.bytes ? kept : null) || (await avatarFallbackFromSiblingAccounts(account, chat)) || kept;
     }
     if (!avatarLooking.has(key)) {
       const config = settingsForRow(row), looked = avatarLine.then(() => avatarLook(config, row, chat));
@@ -1182,7 +1191,7 @@ function create({ dir, siteId, site, now = () => Date.now(), sync = { every: SYN
     }
     await avatarLooking.get(key);
     const fresh = avatarKept(key);
-    return (fresh?.bytes ? fresh : null) || avatarFallbackFromSiblingAccounts(account, chat) || fresh;
+    return (fresh?.bytes ? fresh : null) || (await avatarFallbackFromSiblingAccounts(account, chat)) || fresh;
   }
   // Answers with the picture, or with "no content" when the chat has none or nothing can be told now: the page
   // then leaves the initials. Empty 204 responses use `no-store` so browsers never pin a stale missing avatar.
@@ -1227,7 +1236,7 @@ function create({ dir, siteId, site, now = () => Date.now(), sync = { every: SYN
     return { text: vm.bodyMasking ? piiGuard.maskBodyText(text) : text };
   }
 
-  function resolveSlotForNewAccount(preferredSlot = '') {
+  async function resolveSlotForNewAccount(preferredSlot = '') {
     const configured = discoverConfiguredSlots();
     if (!configured.length) throw problem('not-configured');
     const strict = Boolean(isolateSlots) || configured.length > 1 || Boolean(preferredSlot);
@@ -1236,10 +1245,13 @@ function create({ dir, siteId, site, now = () => Date.now(), sync = { every: SYN
       if (!norm) throw problem('invalid-request');
       const cfg = configured.find(c => c.slot === norm);
       if (!cfg) throw problem('slot-not-ready');
-      if (strict && store.accountsInSlot(norm).length > 0) throw problem('slot-occupied');
+      if (strict && (await store.accountsInSlot(norm)).length > 0) throw problem('slot-occupied');
       return cfg;
     }
-    const empty = configured.find(c => store.accountsInSlot(c.slot).length === 0);
+    let empty = null;
+    for (const c of configured) {
+      if ((await store.accountsInSlot(c.slot)).length === 0) { empty = c; break; }
+    }
     if (empty) return empty;
     if (strict) throw problem('slot-required');
     return configured[0];
@@ -1270,12 +1282,12 @@ function create({ dir, siteId, site, now = () => Date.now(), sync = { every: SYN
   // The number's record. When there is none yet, picks a free isolated OpenWA container slot (enforcing 1 account
   // per container whenever isolation is active) and creates its session + webhook there.
   async function ensureAccount(account, preferredSlot = '') {
-    const known = store.account(account);
+    const known = await store.account(account);
     if (known) return { row: known, config: settingsForRow(known) };
-    const config = resolveSlotForNewAccount(preferredSlot);
+    const config = await resolveSlotForNewAccount(preferredSlot);
     const { session, hookId } = await provisionSessionOnSlot(config, account);
-    store.addAccount(account, session, hookId, config.slot);
-    return { row: store.account(account), config };
+    await store.addAccount(account, session, hookId, config.slot);
+    return { row: await store.account(account), config };
   }
 
   // The number's state for the page; while it waits for the scan, with the QR code.
@@ -1316,25 +1328,25 @@ function create({ dir, siteId, site, now = () => Date.now(), sync = { every: SYN
       delivery = JSON.parse(raw.toString('utf8'));
     } catch {}
     if (!delivery || typeof delivery.event !== 'string' || typeof delivery.sessionId !== 'string' || typeof delivery.idempotencyKey !== 'string' || !delivery.idempotencyKey) throw problem('invalid-request');
-    const row = store.accountOfSession(delivery.sessionId, slot);
+    const row = await store.accountOfSession(delivery.sessionId, slot);
     if (!row || !EVENTS.includes(delivery.event)) return { ok: true, stored: false };
     const data = delivery.data && typeof delivery.data === 'object' ? delivery.data : {};
     // The bytes of a picture or a recording are not kept here; they are fetched from OpenWA when needed.
     if (data.media && typeof data.media === 'object') delete data.media.data;
     const at = Number.isNaN(Date.parse(delivery.timestamp)) ? new Date(now()).toISOString() : new Date(delivery.timestamp).toISOString();
-    const stored = store.addEvent({ key: delivery.idempotencyKey, account: row.id, name: delivery.event, at, body: JSON.stringify(data) });
+    const stored = await store.addEvent({ key: delivery.idempotencyKey, account: row.id, name: delivery.event, at, body: JSON.stringify(data) });
     if (stored) {
       console.log(`wa hook stored event=${delivery.event} account=${row.id} slot=${slot}`);
       wake();
       // Record webhook message IDs for deduplication without advancing chat.stamp, so the next catch-up still verifies
       // history and recovers any earlier or same-second message whose webhook dropped.
       if ((delivery.event === 'message.received' || delivery.event === 'message.sent') && typeof data.id === 'string' && data.id) {
-        store.markMessage(row.id, data.id);
+        await store.markMessage(row.id, data.id);
         const msgChat = String(data.chatId || (data.fromMe ? data.to : data.from) || '');
         if ((data.hasMedia || data.media) && msgChat && CHAT.test(msgChat) && MESSAGE.test(data.id)) {
           scheduleWarmMediaArchive(row, msgChat, data.id);
         }
-        if (sync.every > 0 && isGroupChatId(msgChat) && !store.chat(row.id, msgChat)) syncSoon(row.id);
+        if (sync.every > 0 && isGroupChatId(msgChat) && !(await store.chat(row.id, msgChat))) syncSoon(row.id);
         if (msgChat && !isGroupChatId(msgChat)) {
           syncWaActivity({
             dir,
@@ -1361,7 +1373,7 @@ function create({ dir, siteId, site, now = () => Date.now(), sync = { every: SYN
   const routes = {
     'GET /api/wa/status': async req => {
       signedIn(req);
-      const counts = store.outboxCounts();
+      const counts = await store.outboxCounts();
       const probed = await probeAllConfiguredSlots();
       if (!probed.configured) {
         return {
@@ -1375,7 +1387,7 @@ function create({ dir, siteId, site, now = () => Date.now(), sync = { every: SYN
         configured: true,
         reachable,
         engine: { healthy: true, durableMedia: true, avatarVault: true, outboxQueued: counts.queued, outboxFailed: counts.failed },
-        accounts: store.accounts().map(row => {
+        accounts: (await store.accounts()).map(row => {
           const sessions = probed.sessionsBySlot.get(row.slot) || null;
           return view(row.id, sessions?.find(s => s.id === row.session), sessions ? 'missing' : 'unknown');
         }),
@@ -1387,7 +1399,7 @@ function create({ dir, siteId, site, now = () => Date.now(), sync = { every: SYN
       if (!probed.configured) {
         return { configured: false, reason: probed.reason, isolateSlots: Boolean(isolateSlots), accounts: [], slots: [] };
       }
-      const rows = store.accounts();
+      const rows = await store.accounts();
       const accountsBySlot = new Map();
       for (const row of rows) {
         if (!accountsBySlot.has(row.slot)) accountsBySlot.set(row.slot, []);
@@ -1450,10 +1462,10 @@ function create({ dir, siteId, site, now = () => Date.now(), sync = { every: SYN
       if (session.status === 404) {
         // The session is gone at OpenWA (removed there): recreate on the same slot container.
         const keepSlot = row.slot;
-        store.removeAccount(account);
+        await store.removeAccount(account);
         const recreated = await provisionSessionOnSlot(config, account);
-        store.addAccount(account, recreated.session, recreated.hookId, keepSlot);
-        row = store.account(account);
+        await store.addAccount(account, recreated.session, recreated.hookId, keepSlot);
+        row = await store.account(account);
         session = await ask(config, 'GET', `/api/sessions/${row.session}`);
       }
       if (session.status !== 200) throw problem('gateway-failed');
@@ -1484,12 +1496,12 @@ function create({ dir, siteId, site, now = () => Date.now(), sync = { every: SYN
         ? openwaSlots.normalizeSlot(body.targetSlot)
         : '';
       if (!ACCOUNT.test(account) || !targetSlot) throw problem('invalid-request');
-      const row = store.account(account);
+      const row = await store.account(account);
       if (!row) throw problem('unknown-account');
       if (row.slot === targetSlot) throw problem('invalid-request');
       const targetConfig = loadConfigForSlot(targetSlot);
       if (!targetConfig.configured) throw problem('slot-not-ready');
-      if (store.accountsInSlot(targetSlot).length > 0) throw problem('slot-occupied');
+      if ((await store.accountsInSlot(targetSlot)).length > 0) throw problem('slot-occupied');
 
       clearScanTimer(row.id);
       const previousSlot = row.slot;
@@ -1500,8 +1512,8 @@ function create({ dir, siteId, site, now = () => Date.now(), sync = { every: SYN
       }
 
       const { session: newSessionId, hookId } = await provisionSessionOnSlot(targetConfig, row.id);
-      store.updateAccountSlot(row.id, newSessionId, hookId, targetSlot);
-      const updatedRow = store.account(row.id);
+      await store.updateAccountSlot(row.id, newSessionId, hookId, targetSlot);
+      const updatedRow = await store.account(row.id);
       let session = await ask(targetConfig, 'GET', `/api/sessions/${updatedRow.session}`);
       if (session.status === 200 && ['created', 'disconnected', 'stopped', 'failed'].includes(session.body.status)) {
         const started = await ask(targetConfig, 'POST', `/api/sessions/${updatedRow.session}/start`);
@@ -1524,7 +1536,7 @@ function create({ dir, siteId, site, now = () => Date.now(), sync = { every: SYN
     'GET /api/wa/link': async (req, url) => {
       employee(req);
       ensureAnyConfigured();
-      const row = store.account(url.searchParams.get('account') || '');
+      const row = await store.account(url.searchParams.get('account') || '');
       if (!row) throw problem('unknown-account');
       const config = settingsForRow(row);
       const session = await ask(config, 'GET', `/api/sessions/${row.session}`);
@@ -1542,7 +1554,7 @@ function create({ dir, siteId, site, now = () => Date.now(), sync = { every: SYN
       employee(req);
       ensureAnyConfigured();
       const { account } = await readJson(req);
-      const row = store.account(typeof account === 'string' ? account : '');
+      const row = await store.account(typeof account === 'string' ? account : '');
       if (!row) throw problem('unknown-account');
       const config = settingsForRow(row);
       clearScanTimer(row.id);
@@ -1550,7 +1562,7 @@ function create({ dir, siteId, site, now = () => Date.now(), sync = { every: SYN
       await ask(config, 'POST', `/api/sessions/${row.session}/logout`);
       const removed = await ask(config, 'DELETE', `/api/sessions/${row.session}`);
       if (removed.status !== 204 && removed.status !== 404) throw problem('gateway-failed');
-      store.removeAccount(row.id);
+      await store.removeAccount(row.id);
       for (const k of checkCache.keys()) if (k.startsWith(row.id + ':')) checkCache.delete(k);
       for (const k of groupInfoCache.keys()) if (k.startsWith(row.id + ':')) groupInfoCache.delete(k);
       for (const k of deepRetry.keys()) if (k.startsWith(row.id + ':')) deepRetry.delete(k);
@@ -1576,17 +1588,17 @@ function create({ dir, siteId, site, now = () => Date.now(), sync = { every: SYN
       if (rawMentions !== undefined && !Array.isArray(rawMentions)) throw problem('invalid-request');
       const { wireText, mentionJids } = isGroupChatId(to) ? resolveOutgoingMentions(text, rawMentions) : { wireText: text, mentionJids: [] };
       if (wireText.length > MAX_TEXT) throw problem('too-long');
-      const row = store.account(typeof account === 'string' ? account : '');
+      const row = await store.account(typeof account === 'string' ? account : '');
       if (!row) throw problem('unknown-account');
       const config = settingsForRow(row);
       const digestTuple = [row.id, to, wireText];
       if (quoteId) digestTuple.push(quoteId);
       if (mentionJids.length) digestTuple.push(mentionJids);
       const digest = crypto.createHash('sha256').update(JSON.stringify(digestTuple)).digest('hex');
-      const earlier = store.request(requestId);
+      const earlier = await store.request(requestId);
       if (earlier && earlier.digest !== digest) throw problem('request-conflict');
       if (earlier?.outcome) return maskOutcomeForViewer(JSON.parse(earlier.outcome), actor);
-      if (!earlier) store.addRequest(requestId, digest);
+      if (!earlier) await store.addRequest(requestId, digest);
       const endpoint = quoteId ? `/api/sessions/${row.session}/messages/reply` : `/api/sessions/${row.session}/messages/send-text`;
       const payload = quoteId
         ? { chatId: to, quotedMessageId: quoteId, text: wireText, ...(mentionJids.length ? { mentions: mentionJids } : {}) }
@@ -1594,7 +1606,7 @@ function create({ dir, siteId, site, now = () => Date.now(), sync = { every: SYN
       const answer = await ask(config, 'POST', endpoint, payload, { 'Idempotency-Key': `${siteId}-${requestId}` });
       if ((answer.status === 201 || answer.status === 200) && answer.body?.messageId) {
         const outcome = { messageId: String(answer.body.messageId), timestamp: Number(answer.body.timestamp) > 0 ? Number(answer.body.timestamp) * 1000 : now() };
-        store.finishRequest(requestId, outcome);
+        await store.finishRequest(requestId, outcome);
         syncWaActivity({
           dir,
           siteId,
@@ -1641,23 +1653,23 @@ function create({ dir, siteId, site, now = () => Date.now(), sync = { every: SYN
       const name = given('name').replace(/[\u0000-\u001f\\/]/g, ' ').trim().slice(0, SEND_NAME_MAX);
       if (!CHAT.test(to) || !CLIENT.test(requestId) || caption.length > SEND_CAPTION_MAX || !bytes.length) throw problem('invalid-request');
       if (bytes.length > SEND_FILE_MAX) throw problem('too-long');
-      const row = store.account(given('account'));
+      const row = await store.account(given('account'));
       if (!row) throw problem('unknown-account');
       const config = settingsForRow(row);
       const { type, mime } = sendForm(bytes, mediaType(given('type')));
       const { wireText: wireCaption, mentionJids } = isGroupChatId(to) ? resolveOutgoingMentions(caption, details.mentions) : { wireText: caption, mentionJids: [] };
       const digest = crypto.createHash('sha256').update(JSON.stringify(mentionJids.length ? [row.id, to, crypto.createHash('sha256').update(bytes).digest('hex'), name, wireCaption, mentionJids] : [row.id, to, crypto.createHash('sha256').update(bytes).digest('hex'), name, wireCaption])).digest('hex');
-      const earlier = store.request(requestId);
+      const earlier = await store.request(requestId);
       if (earlier && earlier.digest !== digest) throw problem('request-conflict');
       if (earlier?.outcome) return maskOutcomeForViewer(JSON.parse(earlier.outcome), actor);
-      if (!earlier) store.addRequest(requestId, digest);
+      if (!earlier) await store.addRequest(requestId, digest);
       const answer = await ask(config, 'POST', `/api/sessions/${row.session}/messages/send-${type}`,
         { chatId: to, base64: bytes.toString('base64'), mimetype: mime, ...(type === 'document' ? { filename: name || 'file' } : {}), ...(wireCaption ? { caption: wireCaption } : {}), ...(mentionJids.length ? { mentions: mentionJids } : {}) },
         { 'Idempotency-Key': `${siteId}-${requestId}` }, SEND_FILE_TIMEOUT_MS);
       if (answer.status === 201 && answer.body?.messageId) {
         const outcome = { messageId: String(answer.body.messageId), timestamp: Number(answer.body.timestamp) > 0 ? Number(answer.body.timestamp) * 1000 : now(), type, ...(name ? { file: name } : {}) };
         mediaKeep(mediaKey(row.id, to, outcome.messageId), { mime, name, bytes });
-        store.finishRequest(requestId, outcome);
+        await store.finishRequest(requestId, outcome);
         syncWaActivity({
           dir,
           siteId,
@@ -1688,21 +1700,25 @@ function create({ dir, siteId, site, now = () => Date.now(), sync = { every: SYN
       if (!CHAT.test(to) || !CLIENT.test(requestId) || !MATERIAL_ID.test(materialId) || caption.length > SEND_CAPTION_MAX) {
         throw problem('invalid-request');
       }
-      const row = store.account(given('account'));
+      const row = await store.account(given('account'));
       if (!row) throw problem('unknown-account');
       const config = settingsForRow(row);
-      const matDbPath = path.join(dir, 'materials.db');
-      if (!fs.existsSync(matDbPath)) throw problem('material-not-found');
       let meta = null;
-      let mdb = null;
-      try {
-        mdb = new DatabaseSync(matDbPath, { readOnly: true });
-        mdb.exec('PRAGMA busy_timeout = 2000');
-        meta = mdb.prepare('SELECT id, file_name, file_mime, file_size FROM materials WHERE id = ?').get(materialId) || null;
-      } catch {
-        throw problem('material-not-found');
-      } finally {
-        try { mdb?.close(); } catch {}
+      if (site?.readMaterialMetaInternal) {
+        meta = await site.readMaterialMetaInternal(materialId).catch(() => null);
+      } else {
+        const matDbPath = path.join(dir, 'materials.db');
+        if (!fs.existsSync(matDbPath)) throw problem('material-not-found');
+        let mdb = null;
+        try {
+          mdb = new DatabaseSync(matDbPath, { readOnly: true });
+          mdb.exec('PRAGMA busy_timeout = 2000');
+          meta = mdb.prepare('SELECT id, file_name, file_mime, file_size FROM materials WHERE id = ?').get(materialId) || null;
+        } catch {
+          throw problem('material-not-found');
+        } finally {
+          try { mdb?.close(); } catch {}
+        }
       }
       if (!meta || !meta.file_name || !(Number(meta.file_size) > 0)) throw problem('material-not-found');
       if (Number(meta.file_size) > SEND_FILE_MAX) throw problem('too-long');
@@ -1718,17 +1734,17 @@ function create({ dir, siteId, site, now = () => Date.now(), sync = { every: SYN
       const name = String(meta.file_name || '').replace(/[\u0000-\u001f\\/]/g, ' ').trim().slice(0, SEND_NAME_MAX);
       const { type, mime } = sendForm(bytes, mediaType(String(meta.file_mime || '')));
       const digest = crypto.createHash('sha256').update(JSON.stringify([row.id, to, crypto.createHash('sha256').update(bytes).digest('hex'), name, caption])).digest('hex');
-      const earlier = store.request(requestId);
+      const earlier = await store.request(requestId);
       if (earlier && earlier.digest !== digest) throw problem('request-conflict');
       if (earlier?.outcome) return maskOutcomeForViewer(JSON.parse(earlier.outcome), actor);
-      if (!earlier) store.addRequest(requestId, digest);
+      if (!earlier) await store.addRequest(requestId, digest);
       const answer = await ask(config, 'POST', `/api/sessions/${row.session}/messages/send-${type}`,
         { chatId: to, base64: bytes.toString('base64'), mimetype: mime, ...(type === 'document' ? { filename: name || 'file' } : {}), ...(caption ? { caption } : {}) },
         { 'Idempotency-Key': `${siteId}-${requestId}` }, SEND_FILE_TIMEOUT_MS);
       if (answer.status === 201 && answer.body?.messageId) {
         const outcome = { messageId: String(answer.body.messageId), timestamp: Number(answer.body.timestamp) > 0 ? Number(answer.body.timestamp) * 1000 : now(), type, ...(name ? { file: name } : {}) };
         mediaKeep(mediaKey(row.id, to, outcome.messageId), { mime, name, bytes });
-        store.finishRequest(requestId, outcome);
+        await store.finishRequest(requestId, outcome);
         console.log(`wa send ok account=${row.id} file=${type} bytes=${bytes.length} via=material`);
         return maskOutcomeForViewer(outcome, actor);
       }
@@ -1744,7 +1760,7 @@ function create({ dir, siteId, site, now = () => Date.now(), sync = { every: SYN
         ok: true,
         max: STICKER_MAX_COUNT,
         maxBytes: STICKER_MAX_BYTES,
-        stickers: store.stickers().map(r => {
+        stickers: (await store.stickers()).map(r => {
           const s = presentSticker(r);
           if (vm.isMasked && s.sourceWa) return { ...s, sourceWa: piiGuard.tokenizeMessageId(dir, s.sourceWa) };
           return s;
@@ -1760,7 +1776,7 @@ function create({ dir, siteId, site, now = () => Date.now(), sync = { every: SYN
       const account = given('account'), chat = resolveIncomingChat(given('chat')), id = resolveIncomingMessageId(given('id'));
       if (!ACCOUNT.test(account) || !CHAT.test(chat) || !MESSAGE.test(id)) throw problem('invalid-request');
       const found = await mediaOf(account, chat, id);
-      const saved = saveStickerBytes(found.bytes, found.mime || '', id);
+      const saved = await saveStickerBytes(found.bytes, found.mime || '', id);
       console.log(`wa sticker favorite ok account=${account} id=${saved.sticker.id} bytes=${saved.sticker.size} added=${saved.added ? 1 : 0}`);
       const outSticker = vm.isMasked && saved.sticker?.sourceWa
         ? { ...saved.sticker, sourceWa: piiGuard.tokenizeMessageId(dir, saved.sticker.sourceWa) }
@@ -1783,7 +1799,7 @@ function create({ dir, siteId, site, now = () => Date.now(), sync = { every: SYN
       if (!details || typeof details !== 'object' || Array.isArray(details)) throw problem('invalid-request');
       const declared = typeof details.type === 'string' ? details.type : '';
       const bytes = body.subarray(end + 1);
-      const saved = saveStickerBytes(bytes, declared, '');
+      const saved = await saveStickerBytes(bytes, declared, '');
       console.log(`wa sticker upload ok id=${saved.sticker.id} bytes=${saved.sticker.size} added=${saved.added ? 1 : 0}`);
       return { ok: true, added: saved.added, sticker: saved.sticker };
     },
@@ -1792,7 +1808,7 @@ function create({ dir, siteId, site, now = () => Date.now(), sync = { every: SYN
       const body = await readJson(req);
       const id = typeof body.id === 'string' ? body.id.trim() : '';
       if (!STICKER_ID.test(id)) throw problem('invalid-request');
-      const deleted = store.deleteSticker(id);
+      const deleted = await store.deleteSticker(id);
       removeStickerFile(id);
       console.log(`wa sticker delete ok id=${id} deleted=${deleted ? 1 : 0}`);
       return { ok: true, id, deleted };
@@ -1806,10 +1822,10 @@ function create({ dir, siteId, site, now = () => Date.now(), sync = { every: SYN
       const quoteId = resolveIncomingMessageId(given('quotedMessageId'));
       if (!CHAT.test(to) || !CLIENT.test(requestId) || !STICKER_ID.test(stickerId)) throw problem('invalid-request');
       if (quoteId && !MESSAGE.test(quoteId)) throw problem('invalid-request');
-      const row = store.account(given('account'));
+      const row = await store.account(given('account'));
       if (!row) throw problem('unknown-account');
       const config = settingsForRow(row);
-      const stk = store.sticker(stickerId);
+      const stk = await store.sticker(stickerId);
       if (!stk) throw problem('sticker-not-found');
       let bytes;
       try {
@@ -1822,10 +1838,10 @@ function create({ dir, siteId, site, now = () => Date.now(), sync = { every: SYN
       const kind = mediaKind(bytes, stk.mime);
       if (!kind || !STICKER_MIMES.has(kind)) throw problem('not-image');
       const digest = crypto.createHash('sha256').update(JSON.stringify(['sticker', row.id, to, stk.sha, quoteId])).digest('hex');
-      const earlier = store.request(requestId);
+      const earlier = await store.request(requestId);
       if (earlier && earlier.digest !== digest) throw problem('request-conflict');
       if (earlier?.outcome) return JSON.parse(earlier.outcome);
-      if (!earlier) store.addRequest(requestId, digest);
+      if (!earlier) await store.addRequest(requestId, digest);
       const answer = await ask(
         config,
         'POST',
@@ -1843,8 +1859,8 @@ function create({ dir, siteId, site, now = () => Date.now(), sync = { every: SYN
           usedAt,
         };
         mediaKeep(mediaKey(row.id, to, outcome.messageId), { mime: kind, name: `sticker.${MEDIA_FILE[kind] || 'webp'}`, bytes });
-        store.touchSticker(stk.id, usedAt);
-        store.finishRequest(requestId, outcome);
+        await store.touchSticker(stk.id, usedAt);
+        await store.finishRequest(requestId, outcome);
         syncWaActivity({
           dir,
           siteId,
@@ -1880,7 +1896,7 @@ function create({ dir, siteId, site, now = () => Date.now(), sync = { every: SYN
         if (exclusiveHolder && exclusiveHolder !== client) exclusiveHolder = null;
         touchClient(client);
       }
-      return { ok: true, last: store.lastEvent() };
+      return { ok: true, last: await store.lastEvent() };
     },
     'GET /api/wa/events': async (req, url) => {
       const actor = employee(req);
@@ -1889,16 +1905,16 @@ function create({ dir, siteId, site, now = () => Date.now(), sync = { every: SYN
       const wait = Math.min(MAX_WAIT_SECONDS, Number(url.searchParams.get('wait') || 0));
       if (!CLIENT.test(client) || !Number.isInteger(after) || after < 0 || !(wait >= 0)) throw problem('invalid-request');
       touchClient(client);
-      const read = () => {
+      const read = async () => {
         if (exclusiveHolder && exclusiveHolder !== client) throw problem('taken-over');
-        const rows = store.eventsAfter(after, FEED_PAGE);
+        const rows = await store.eventsAfter(after, FEED_PAGE);
         if (!rows.length) {
-          const tail = store.lastEvent();
+          const tail = await store.lastEvent();
           if (after > tail) return { events: [], last: 0, tail, resetCursor: true };
           return null;
         }
         const events = rows.map(present).filter(Boolean), own = events.filter(e => e.kind === 'message' && e.fromMe && e.id);
-        const receipts = store.receiptsBefore(rows.at(-1).seq, own.map(e => e.id));
+        const receipts = await store.receiptsBefore(rows.at(-1).seq, own.map(e => e.id));
         for (const e of own) {
           const status = RECEIPTS_BEFORE.findLast(s => receipts.some(r => r.account === e.account && r.id === e.id && r.seq < e.seq && r.status === s));
           if (status) e.status = status;
@@ -1907,7 +1923,7 @@ function create({ dir, siteId, site, now = () => Date.now(), sync = { every: SYN
         const outEvents = vm.isMasked ? events.map(e => sanitizeWaEventForViewer(e, vm)) : events;
         return { events: outEvents, last: rows.at(-1).seq };
       };
-      let found = read();
+      let found = await read();
       if (found?.resetCursor && wait > 0 && !draining) {
         await new Promise(resolve => setTimeout(resolve, Math.min(wait * 1000, 200)));
         employee(req);
@@ -1927,7 +1943,7 @@ function create({ dir, siteId, site, now = () => Date.now(), sync = { every: SYN
         // Re-verify session after long-poll wait so revoked/handed-over sessions never receive newly arrived events.
         employee(req);
         if (draining) return { events: [], last: after };
-        found = read();
+        found = await read();
       }
       return found || { events: [], last: after };
     },
@@ -1940,7 +1956,7 @@ function create({ dir, siteId, site, now = () => Date.now(), sync = { every: SYN
       const id = resolveIncomingMessageId(body.id);
       const emoji = typeof body.emoji === 'string' ? body.emoji.trim() : null;
       if (!ACCOUNT.test(account) || !CHAT.test(chat) || !MESSAGE.test(id) || emoji === null || emoji.length > 16) throw problem('invalid-request');
-      const row = store.account(account);
+      const row = await store.account(account);
       if (!row) throw problem('unknown-account');
       const config = settingsForRow(row);
       const answer = await ask(config, 'POST', `/api/sessions/${row.session}/messages/react`, { chatId: chat, messageId: id, emoji });
@@ -1960,7 +1976,7 @@ function create({ dir, siteId, site, now = () => Date.now(), sync = { every: SYN
       const rawTargets = Array.isArray(body.toChats) ? body.toChats : [];
       const resolvedTargets = [...new Set(rawTargets.filter(t => typeof t === 'string').map(t => resolveIncomingChat(t)))];
       if (!ACCOUNT.test(account) || !CHAT.test(fromChat) || !ids.length || ids.length > 30 || ids.length !== rawIds.length || !ids.every(x => MESSAGE.test(x)) || !resolvedTargets.length || resolvedTargets.length > 5 || resolvedTargets.length !== rawTargets.length || !resolvedTargets.every(t => CHAT.test(t))) throw problem('invalid-request');
-      const row = store.account(account);
+      const row = await store.account(account);
       if (!row) throw problem('unknown-account');
       const config = settingsForRow(row);
       const results = [];
@@ -1993,7 +2009,7 @@ function create({ dir, siteId, site, now = () => Date.now(), sync = { every: SYN
       const id = resolveIncomingMessageId(body.id);
       const durationSeconds = body.durationSeconds === undefined ? 604800 : Number(body.durationSeconds);
       if (!ACCOUNT.test(account) || !CHAT.test(chat) || !MESSAGE.test(id) || ![0, 86400, 604800, 2592000].includes(durationSeconds)) throw problem('invalid-request');
-      const row = store.account(account);
+      const row = await store.account(account);
       if (!row) throw problem('unknown-account');
       const config = settingsForRow(row);
       // OpenWA v0.33.0 PinMessageDto caps cloud pin duration at 30 days (2592000s); permanent (0) syncs 30d to WhatsApp while SCRM pins indefinitely.
@@ -2015,7 +2031,7 @@ function create({ dir, siteId, site, now = () => Date.now(), sync = { every: SYN
       const chat = resolveIncomingChat(body.chat);
       const id = resolveIncomingMessageId(body.id);
       if (!ACCOUNT.test(account) || !CHAT.test(chat) || !MESSAGE.test(id)) throw problem('invalid-request');
-      const row = store.account(account);
+      const row = await store.account(account);
       if (!row) throw problem('unknown-account');
       const config = settingsForRow(row);
       const answer = await ask(config, 'POST', `/api/sessions/${row.session}/messages/unpin`, { chatId: chat, messageId: id });
@@ -2036,7 +2052,7 @@ function create({ dir, siteId, site, now = () => Date.now(), sync = { every: SYN
       const id = resolveIncomingMessageId(body.id);
       const star = body.star;
       if (!ACCOUNT.test(account) || !CHAT.test(chat) || !MESSAGE.test(id) || typeof star !== 'boolean') throw problem('invalid-request');
-      const row = store.account(account);
+      const row = await store.account(account);
       if (!row) throw problem('unknown-account');
       const config = settingsForRow(row);
       const answer = await ask(config, 'POST', `/api/sessions/${row.session}/messages/star`, { chatId: chat, messageId: id, star });
@@ -2057,7 +2073,7 @@ function create({ dir, siteId, site, now = () => Date.now(), sync = { every: SYN
       const id = resolveIncomingMessageId(body.id);
       const forEveryone = body.forEveryone;
       if (!ACCOUNT.test(account) || !CHAT.test(chat) || !MESSAGE.test(id) || typeof forEveryone !== 'boolean') throw problem('invalid-request');
-      const row = store.account(account);
+      const row = await store.account(account);
       if (!row) throw problem('unknown-account');
       const config = settingsForRow(row);
       const answer = await ask(config, 'POST', `/api/sessions/${row.session}/messages/delete`, { chatId: chat, messageId: id, forEveryone });
@@ -2079,7 +2095,7 @@ function create({ dir, siteId, site, now = () => Date.now(), sync = { every: SYN
       const text = typeof body.text === 'string' ? body.text.trim() : '';
       if (!ACCOUNT.test(account) || !CHAT.test(chat) || !MESSAGE.test(id) || !text) throw problem('invalid-request');
       if (text.length > MAX_TEXT) throw problem('too-long');
-      const row = store.account(account);
+      const row = await store.account(account);
       if (!row) throw problem('unknown-account');
       const config = settingsForRow(row);
       const answer = await ask(config, 'POST', `/api/sessions/${row.session}/messages/edit`, { chatId: chat, messageId: id, body: text });
@@ -2099,7 +2115,7 @@ function create({ dir, siteId, site, now = () => Date.now(), sync = { every: SYN
       const chat = resolveIncomingChat(body.chat);
       const block = body.block;
       if (!ACCOUNT.test(account) || !DIRECT_CHAT.test(chat) || typeof block !== 'boolean') throw problem('invalid-request');
-      const row = store.account(account);
+      const row = await store.account(account);
       if (!row) throw problem('unknown-account');
       const config = settingsForRow(row);
       const answer = await ask(config, block ? 'POST' : 'DELETE', `/api/sessions/${row.session}/contacts/${encodeURIComponent(chat)}/block`);
@@ -2120,7 +2136,7 @@ function create({ dir, siteId, site, now = () => Date.now(), sync = { every: SYN
       const rawName = typeof body.name === 'string' ? body.name.trim() : '';
       if (!ACCOUNT.test(account) || !DIRECT_CHAT.test(chat) || !rawName) throw problem('invalid-request');
       if (rawName.length > CONTACT_NAME_MAX) throw problem('too-long');
-      const row = store.account(account);
+      const row = await store.account(account);
       if (!row) throw problem('unknown-account');
       const config = settingsForRow(row);
       // OpenWA's whatsapp-web.js adapter passes userPart(contactId) as phoneNumber to saveOrEditAddressbookContact,
@@ -2151,7 +2167,7 @@ function create({ dir, siteId, site, now = () => Date.now(), sync = { every: SYN
       const account = url.searchParams.get('account') || '';
       const includeChats = url.searchParams.get('chats') !== '0';
       if (!ACCOUNT.test(account)) throw problem('invalid-request');
-      const row = store.account(account);
+      const row = await store.account(account);
       if (!row) throw problem('unknown-account');
       const config = settingsForRow(row);
       const list = await ask(config, 'GET', `/api/sessions/${row.session}/labels`);
@@ -2191,7 +2207,7 @@ function create({ dir, siteId, site, now = () => Date.now(), sync = { every: SYN
       const labelId = typeof body.labelId === 'string' ? body.labelId.trim() : '';
       const add = body.add;
       if (!ACCOUNT.test(account) || !CHAT.test(chat) || !LABEL_ID.test(labelId) || typeof add !== 'boolean') throw problem('invalid-request');
-      const row = store.account(account);
+      const row = await store.account(account);
       if (!row) throw problem('unknown-account');
       const config = settingsForRow(row);
       const answer = add
@@ -2212,13 +2228,13 @@ function create({ dir, siteId, site, now = () => Date.now(), sync = { every: SYN
       const chat = resolveIncomingChat(body.chat);
       const archive = body.archive;
       if (!ACCOUNT.test(account) || !CHAT.test(chat) || typeof archive !== 'boolean') throw problem('invalid-request');
-      const row = store.account(account);
+      const row = await store.account(account);
       if (!row) throw problem('unknown-account');
       const config = settingsForRow(row);
       const answer = await ask(config, 'POST', `/api/sessions/${row.session}/chats/archive`, { chatId: chat, archive });
       if (answer.status === 200 || answer.status === 201) {
         const synced = answer.body?.success !== false;
-        if (synced) store.setChatArchived(row.id, chat, archive);
+        if (synced) await store.setChatArchived(row.id, chat, archive);
         console.log(`wa archive ok account=${row.id} archive=${archive ? 1 : 0} synced=${synced ? 1 : 0}`);
         return { ok: true, archive, synced };
       }
@@ -2242,13 +2258,13 @@ function create({ dir, siteId, site, now = () => Date.now(), sync = { every: SYN
           targetUntil = n;
         }
       }
-      const row = store.account(account);
+      const row = await store.account(account);
       if (!row) throw problem('unknown-account');
       const config = settingsForRow(row);
       const answer = await ask(config, 'POST', `/api/sessions/${row.session}/chats/mute`, { chatId: chat, muteUntil: targetUntil });
       if (answer.status === 200 || answer.status === 201) {
         const synced = answer.body?.success !== false;
-        if (synced) store.setChatMuted(row.id, chat, muted);
+        if (synced) await store.setChatMuted(row.id, chat, muted);
         console.log(`wa mute ok account=${row.id} muted=${muted ? 1 : 0} synced=${synced ? 1 : 0}`);
         return { ok: true, muted, muteUntil: targetUntil, synced };
       }
@@ -2262,14 +2278,14 @@ function create({ dir, siteId, site, now = () => Date.now(), sync = { every: SYN
       const chat = resolveIncomingChat(body.chat);
       const unread = body.unread;
       if (!ACCOUNT.test(account) || !CHAT.test(chat) || typeof unread !== 'boolean') throw problem('invalid-request');
-      const row = store.account(account);
+      const row = await store.account(account);
       if (!row) throw problem('unknown-account');
       const config = settingsForRow(row);
       const endpoint = unread ? 'unread' : 'read';
       const answer = await ask(config, 'POST', `/api/sessions/${row.session}/chats/${endpoint}`, { chatId: chat });
       if (answer.status === 200 || answer.status === 201) {
         const synced = answer.body?.success !== false;
-        if (synced) store.setChatUnread(row.id, chat, unread ? 1 : 0);
+        if (synced) await store.setChatUnread(row.id, chat, unread ? 1 : 0);
         console.log(`wa read ok account=${row.id} unread=${unread ? 1 : 0} synced=${synced ? 1 : 0}`);
         return { ok: true, unread, synced };
       }
@@ -2282,7 +2298,7 @@ function create({ dir, siteId, site, now = () => Date.now(), sync = { every: SYN
       const account = typeof body.account === 'string' ? body.account : '';
       const chat = resolveIncomingChat(body.chat);
       if (!ACCOUNT.test(account) || !CHAT.test(chat)) throw problem('invalid-request');
-      const row = store.account(account);
+      const row = await store.account(account);
       if (!row) throw problem('unknown-account');
       const config = settingsForRow(row);
       const answer = await ask(config, 'DELETE', `/api/sessions/${row.session}/chats/${encodeURIComponent(chat)}/messages`);
@@ -2300,13 +2316,13 @@ function create({ dir, siteId, site, now = () => Date.now(), sync = { every: SYN
       const account = typeof body.account === 'string' ? body.account : '';
       const chat = resolveIncomingChat(body.chat);
       if (!ACCOUNT.test(account) || !CHAT.test(chat)) throw problem('invalid-request');
-      const row = store.account(account);
+      const row = await store.account(account);
       if (!row) throw problem('unknown-account');
       const config = settingsForRow(row);
       const answer = await ask(config, 'POST', `/api/sessions/${row.session}/chats/delete`, { chatId: chat });
       if (answer.status === 200 || answer.status === 201 || answer.status === 204) {
         const synced = answer.body?.success !== false;
-        if (synced) store.deleteChatRow(row.id, chat);
+        if (synced) await store.deleteChatRow(row.id, chat);
         console.log(`wa chat-delete ok account=${row.id} synced=${synced ? 1 : 0}`);
         return { ok: true, synced };
       }
@@ -2320,13 +2336,13 @@ function create({ dir, siteId, site, now = () => Date.now(), sync = { every: SYN
       const chat = resolveIncomingChat(body.chat);
       const pin = body.pin;
       if (!ACCOUNT.test(account) || !CHAT.test(chat) || typeof pin !== 'boolean') throw problem('invalid-request');
-      const row = store.account(account);
+      const row = await store.account(account);
       if (!row) throw problem('unknown-account');
       const config = settingsForRow(row);
       const answer = await ask(config, 'POST', `/api/sessions/${row.session}/chats/pin`, { chatId: chat, pin });
       if (answer.status === 200 || answer.status === 201) {
         const synced = answer.body?.success !== false;
-        if (synced) store.setChatPinned(row.id, chat, pin);
+        if (synced) await store.setChatPinned(row.id, chat, pin);
         console.log(`wa pin ok account=${row.id} pin=${pin ? 1 : 0} synced=${synced ? 1 : 0}`);
         return { ok: true, pin, synced, ...(synced ? {} : { reason: 'pin-limit' }) };
       }
@@ -2346,15 +2362,15 @@ function create({ dir, siteId, site, now = () => Date.now(), sync = { every: SYN
       const configuredSlots = discoverConfiguredSlots();
       const accounts = {};
       const states = {};
-      const rows = store.accounts();
+      const rows = await store.accounts();
       for (const row of rows) {
-        const pinned = store.pinnedChats(row.id).map(mapId);
+        const pinned = (await store.pinnedChats(row.id)).map(mapId);
         accounts[row.id] = pinned;
         states[row.id] = {
           pinned,
-          archived: store.archivedChats(row.id).map(mapId),
-          muted: store.mutedChats(row.id).map(mapId),
-          unread: mapObj(store.unreadChats(row.id)),
+          archived: (await store.archivedChats(row.id)).map(mapId),
+          muted: (await store.mutedChats(row.id)).map(mapId),
+          unread: mapObj(await store.unreadChats(row.id)),
           muteExpiration: {},
         };
       }
@@ -2381,7 +2397,7 @@ function create({ dir, siteId, site, now = () => Date.now(), sync = { every: SYN
               const u = Math.max(0, Math.trunc(Number(chat.unreadCount) || 0));
               if (u > 0) liveUnread[id] = u;
             }
-            store.reconcileAccountStates(row.id, { pinnedIds: livePinned, archivedIds: liveArchived, mutedIds: liveMuted, unreadMap: liveUnread });
+            await store.reconcileAccountStates(row.id, { pinnedIds: livePinned, archivedIds: liveArchived, mutedIds: liveMuted, unreadMap: liveUnread });
             accounts[row.id] = livePinned.map(mapId);
             states[row.id] = {
               pinned: livePinned.map(mapId),
@@ -2412,7 +2428,7 @@ function create({ dir, siteId, site, now = () => Date.now(), sync = { every: SYN
       const account = typeof body.account === 'string' ? body.account : '';
       const numDigits = typeof body.number === 'string' ? digits(body.number) : '';
       if (!ACCOUNT.test(account) || numDigits.length < 7 || numDigits.length > 15) throw problem('invalid-request');
-      const row = store.account(account);
+      const row = await store.account(account);
       if (!row) throw problem('unknown-account');
       const config = settingsForRow(row);
       const formatCheckOut = (res, cached) => {
@@ -2484,7 +2500,7 @@ function create({ dir, siteId, site, now = () => Date.now(), sync = { every: SYN
       const chat = url.searchParams.get('chat') || '';
       const wantRefresh = url.searchParams.get('refresh') === '1';
       if (!ACCOUNT.test(account) || !GROUP_CHAT.test(chat)) throw problem('invalid-request');
-      const row = store.account(account);
+      const row = await store.account(account);
       if (!row) throw problem('unknown-account');
       const config = settingsForRow(row);
       const t = now(), cacheKey = `${row.id}:${chat}`, hit = groupInfoCache.get(cacheKey);
@@ -2568,8 +2584,8 @@ function create({ dir, siteId, site, now = () => Date.now(), sync = { every: SYN
     'GET /api/wa/outbox': async req => {
       const actor = employee(req);
       const vm = piiGuard.getEffectiveViewerMode(dir, actor);
-      const rows = store.outboxList({ limit: 100 });
-      const counts = store.outboxCounts();
+      const rows = await store.outboxList({ limit: 100 });
+      const counts = await store.outboxCounts();
       return {
         ok: true,
         counts,
@@ -2592,21 +2608,21 @@ function create({ dir, siteId, site, now = () => Date.now(), sync = { every: SYN
       const mentions = Array.isArray(body.mentions) ? body.mentions : [];
       if (!ACCOUNT.test(account) || !CHAT.test(to) || !text.trim() || text.length > MAX_TEXT) throw problem('invalid-request');
       if (quoteId && !MESSAGE.test(quoteId)) throw problem('invalid-request');
-      const existing = store.outboxByRequest(requestId);
+      const existing = await store.outboxByRequest(requestId);
       if (existing) {
-        return { ok: true, deduplicated: true, item: formatOutboxForViewer(existing, vm), counts: store.outboxCounts() };
+        return { ok: true, deduplicated: true, item: formatOutboxForViewer(existing, vm), counts: await store.outboxCounts() };
       }
       const id = `ob_${crypto.randomBytes(10).toString('hex')}`;
-      const created = store.outboxEnqueue({
+      const created = await store.outboxEnqueue({
         id, account, chat: to, customerId, text: text.trim(), requestId, quotedMessageId: quoteId, mentions, createdBy: actor.username || siteId,
       });
       console.log(`wa outbox enqueued id=${id} account=${account} chars=${text.trim().length}`);
       // Best-effort non-blocking immediate flush if account is currently online
-      if (body.tryImmediate && store.account(account)) {
+      if (body.tryImmediate && await store.account(account)) {
         const res = await deliverOutboxItem(created, actor).catch(() => null);
-        if (res?.item) return { ok: true, delivered: res.delivered, item: formatOutboxForViewer(res.item, vm), counts: store.outboxCounts() };
+        if (res?.item) return { ok: true, delivered: res.delivered, item: formatOutboxForViewer(res.item, vm), counts: await store.outboxCounts() };
       }
-      return { ok: true, delivered: false, item: formatOutboxForViewer(created, vm), counts: store.outboxCounts() };
+      return { ok: true, delivered: false, item: formatOutboxForViewer(created, vm), counts: await store.outboxCounts() };
     },
     'POST /api/wa/outbox/retry': async req => {
       const actor = employee(req);
@@ -2617,44 +2633,44 @@ function create({ dir, siteId, site, now = () => Date.now(), sync = { every: SYN
         ? body.targetAccount.trim()
         : '';
       if (id) {
-        let item = store.outboxGet(id);
+        let item = await store.outboxGet(id);
         if (!item) throw problem('outbox-not-found');
         if (item.status === 'sent' || item.status === 'cancelled') {
-          return { ok: true, delivered: item.status === 'sent', item: formatOutboxForViewer(item, vm), counts: store.outboxCounts() };
+          return { ok: true, delivered: item.status === 'sent', item: formatOutboxForViewer(item, vm), counts: await store.outboxCounts() };
         }
         if (targetAccount && targetAccount !== item.account) {
-          item = store.outboxUpdate(id, { account: targetAccount, status: 'queued', lastError: '' });
+          item = await store.outboxUpdate(id, { account: targetAccount, status: 'queued', lastError: '' });
         } else if (item.status === 'failed') {
-          item = store.outboxUpdate(id, { status: 'queued', lastError: '' });
+          item = await store.outboxUpdate(id, { status: 'queued', lastError: '' });
         }
         const res = await deliverOutboxItem(item, actor);
-        return { ok: true, delivered: res.delivered, error: res.error || '', item: formatOutboxForViewer(res.item, vm), counts: store.outboxCounts() };
+        return { ok: true, delivered: res.delivered, error: res.error || '', item: formatOutboxForViewer(res.item, vm), counts: await store.outboxCounts() };
       }
       // Retry all queued/failed for a given account (or all accounts)
       const acctFilter = typeof body.account === 'string' && ACCOUNT.test(body.account.trim()) ? body.account.trim() : '';
-      const rows = store.outboxList({ limit: 50 }).filter(r => ['queued', 'failed'].includes(r.status) && (!acctFilter || r.account === acctFilter));
+      const rows = (await store.outboxList({ limit: 50 })).filter(r => ['queued', 'failed'].includes(r.status) && (!acctFilter || r.account === acctFilter));
       let sent = 0, failed = 0;
       for (const r of rows) {
         let cur = r;
-        if (targetAccount && targetAccount !== cur.account) cur = store.outboxUpdate(cur.id, { account: targetAccount, status: 'queued', lastError: '' });
-        else if (cur.status === 'failed') cur = store.outboxUpdate(cur.id, { status: 'queued', lastError: '' });
+        if (targetAccount && targetAccount !== cur.account) cur = await store.outboxUpdate(cur.id, { account: targetAccount, status: 'queued', lastError: '' });
+        else if (cur.status === 'failed') cur = await store.outboxUpdate(cur.id, { status: 'queued', lastError: '' });
         const res = await deliverOutboxItem(cur, actor);
         if (res.delivered) sent += 1;
         else failed += 1;
       }
-      return { ok: true, attempted: rows.length, sent, failed, counts: store.outboxCounts() };
+      return { ok: true, attempted: rows.length, sent, failed, counts: await store.outboxCounts() };
     },
     'POST /api/wa/outbox/cancel': async req => {
       const actor = employee(req);
       const vm = piiGuard.getEffectiveViewerMode(dir, actor);
       const body = await readJson(req);
       const id = typeof body.id === 'string' ? body.id.trim() : '';
-      const item = store.outboxGet(id);
+      const item = await store.outboxGet(id);
       if (!item) throw problem('outbox-not-found');
-      if (item.status === 'sent') return { ok: true, item: formatOutboxForViewer(item, vm), counts: store.outboxCounts() };
-      const updated = store.outboxUpdate(id, { status: 'cancelled' });
+      if (item.status === 'sent') return { ok: true, item: formatOutboxForViewer(item, vm), counts: await store.outboxCounts() };
+      const updated = await store.outboxUpdate(id, { status: 'cancelled' });
       console.log(`wa outbox cancelled id=${id} by=${actor.username || siteId}`);
-      return { ok: true, item: formatOutboxForViewer(updated, vm), counts: store.outboxCounts() };
+      return { ok: true, item: formatOutboxForViewer(updated, vm), counts: await store.outboxCounts() };
     },
     'POST /api/wa/handoff-account': async req => {
       const actor = employee(req);
@@ -2663,9 +2679,9 @@ function create({ dir, siteId, site, now = () => Date.now(), sync = { every: SYN
       const toAccount = typeof body.toAccount === 'string' ? body.toAccount.trim() : '';
       if (!ACCOUNT.test(fromAccount) || !ACCOUNT.test(toAccount) || fromAccount === toAccount) throw problem('invalid-request');
       // Re-route any queued/failed outbox items on fromAccount -> toAccount atomically too
-      const pendingOutbox = store.outboxList({ limit: 200 }).filter(r => r.account === fromAccount && ['queued', 'failed'].includes(r.status));
+      const pendingOutbox = (await store.outboxList({ limit: 200 })).filter(r => r.account === fromAccount && ['queued', 'failed'].includes(r.status));
       for (const ob of pendingOutbox) {
-        store.outboxUpdate(ob.id, { account: toAccount, status: 'queued', lastError: '' });
+        await store.outboxUpdate(ob.id, { account: toAccount, status: 'queued', lastError: '' });
       }
       const result = await waHandoff.handoffAccountThreads({
         dir,
@@ -2677,7 +2693,7 @@ function create({ dir, siteId, site, now = () => Date.now(), sync = { every: SYN
         now,
       });
       console.log(`wa handoff-account ok site=${siteId} from=${fromAccount} to=${toAccount} merged=${result.merged} moved=${result.moved} outboxRerouted=${pendingOutbox.length}`);
-      if (pendingOutbox.length > 0 && store.account(toAccount)) {
+      if (pendingOutbox.length > 0 && await store.account(toAccount)) {
         flushOutboxForAccount(toAccount).catch(() => {});
       }
       return { ...result, outboxRerouted: pendingOutbox.length };
@@ -2779,18 +2795,18 @@ function create({ dir, siteId, site, now = () => Date.now(), sync = { every: SYN
 
   const outboxFlushing = new Set();
   async function deliverOutboxItem(item, actor = null) {
-    const cur = store.outboxGet(item.id);
+    const cur = await store.outboxGet(item.id);
     if (!cur || !['queued', 'failed'].includes(cur.status)) {
       return { delivered: cur?.status === 'sent', item: cur || item, error: '' };
     }
-    const row = store.account(cur.account);
+    const row = await store.account(cur.account);
     if (!row) {
-      const updated = store.outboxUpdate(cur.id, { status: 'failed', attempts: Number(cur.attempts || 0) + 1, lastError: 'account-not-linked' });
+      const updated = await store.outboxUpdate(cur.id, { status: 'failed', attempts: Number(cur.attempts || 0) + 1, lastError: 'account-not-linked' });
       return { delivered: false, item: updated, error: 'account-not-linked' };
     }
     const config = loadConfigForSlot(row.slot);
     if (!config.configured) {
-      const updated = store.outboxUpdate(cur.id, { status: 'queued', lastError: 'not-configured' });
+      const updated = await store.outboxUpdate(cur.id, { status: 'queued', lastError: 'not-configured' });
       return { delivered: false, item: updated, error: 'not-configured' };
     }
     let mentions = [];
@@ -2799,14 +2815,14 @@ function create({ dir, siteId, site, now = () => Date.now(), sync = { every: SYN
     const quoteId = cur.quoted_message_id || '';
     const digestTuple = [row.id, cur.chat, wireText, ...(quoteId ? [quoteId] : []), ...(mentionJids.length ? [mentionJids] : [])];
     const digest = crypto.createHash('sha256').update(JSON.stringify(digestTuple)).digest('hex');
-    const earlier = store.request(cur.request_id);
+    const earlier = await store.request(cur.request_id);
     if (earlier?.outcome) {
       const out = JSON.parse(earlier.outcome);
-      const done = store.outboxUpdate(cur.id, { status: 'sent', messageId: String(out.messageId || ''), sentAt: Number(out.timestamp || now()), lastError: '' });
+      const done = await store.outboxUpdate(cur.id, { status: 'sent', messageId: String(out.messageId || ''), sentAt: Number(out.timestamp || now()), lastError: '' });
       return { delivered: true, item: done, error: '' };
     }
-    if (!earlier) store.addRequest(cur.request_id, digest);
-    store.outboxUpdate(cur.id, { status: 'sending', attempts: Number(cur.attempts || 0) + 1 });
+    if (!earlier) await store.addRequest(cur.request_id, digest);
+    await store.outboxUpdate(cur.id, { status: 'sending', attempts: Number(cur.attempts || 0) + 1 });
     const endpoint = quoteId ? `/api/sessions/${row.session}/messages/reply` : `/api/sessions/${row.session}/messages/send-text`;
     const payload = quoteId
       ? { chatId: cur.chat, quotedMessageId: quoteId, text: wireText, ...(mentionJids.length ? { mentions: mentionJids } : {}) }
@@ -2815,8 +2831,8 @@ function create({ dir, siteId, site, now = () => Date.now(), sync = { every: SYN
       const answer = await ask(config, 'POST', endpoint, payload, { 'Idempotency-Key': `${siteId}-${cur.request_id}` });
       if ((answer.status === 201 || answer.status === 200) && answer.body?.messageId) {
         const outcome = { messageId: String(answer.body.messageId), timestamp: Number(answer.body.timestamp) > 0 ? Number(answer.body.timestamp) * 1000 : now() };
-        store.finishRequest(cur.request_id, outcome);
-        const done = store.outboxUpdate(cur.id, { status: 'sent', messageId: outcome.messageId, sentAt: outcome.timestamp, lastError: '' });
+        await store.finishRequest(cur.request_id, outcome);
+        const done = await store.outboxUpdate(cur.id, { status: 'sent', messageId: outcome.messageId, sentAt: outcome.timestamp, lastError: '' });
         syncWaActivity({
           dir,
           siteId,
@@ -2827,7 +2843,7 @@ function create({ dir, siteId, site, now = () => Date.now(), sync = { every: SYN
           messageId: outcome.messageId,
           occurredAt: new Date(outcome.timestamp).toISOString(),
         });
-        store.addEvent({
+        await store.addEvent({
           key: `outbox_sent_${cur.id}`,
           account: row.id,
           name: 'outbox.delivered',
@@ -2851,21 +2867,21 @@ function create({ dir, siteId, site, now = () => Date.now(), sync = { every: SYN
       const transient = errCode === 'not-connected' || errCode === 'gateway-failed';
       const nextAttempts = Number(cur.attempts || 0) + 1;
       const nextStatus = transient && nextAttempts < 5 ? 'queued' : 'failed';
-      const upd = store.outboxUpdate(cur.id, { status: nextStatus, lastError: errCode });
+      const upd = await store.outboxUpdate(cur.id, { status: nextStatus, lastError: errCode });
       return { delivered: false, item: upd, error: errCode };
     } catch (err) {
       const errCode = err?.code || 'gateway-unreachable';
       const transient = ['gateway-unreachable', 'not-connected', 'gateway-failed'].includes(errCode);
       const nextAttempts = Number(cur.attempts || 0) + 1;
       const nextStatus = transient && nextAttempts < 5 ? 'queued' : 'failed';
-      const upd = store.outboxUpdate(cur.id, { status: nextStatus, lastError: errCode });
+      const upd = await store.outboxUpdate(cur.id, { status: nextStatus, lastError: errCode });
       return { delivered: false, item: upd, error: errCode };
     }
   }
 
   async function flushOutboxForAccount(accountId) {
     if (draining || !accountId || outboxFlushing.has(accountId)) return;
-    const due = store.outboxDueForAccount(accountId);
+    const due = await store.outboxDueForAccount(accountId);
     if (!due.length) return;
     outboxFlushing.add(accountId);
     try {
@@ -2911,7 +2927,7 @@ function create({ dir, siteId, site, now = () => Date.now(), sync = { every: SYN
     });
   }
   async function syncAccount(account) {
-    const row = store.account(account);
+    const row = await store.account(account);
     if (!row || syncing.has(account)) return;
     const config = loadConfigForSlot(row.slot);
     if (!config.configured) return;
@@ -2926,7 +2942,7 @@ function create({ dir, siteId, site, now = () => Date.now(), sync = { every: SYN
         const id = String(chat.id || ''), stamp = Number(chat.timestamp) || 0;
         if (!isAllowedChatKind(id, chat.kind, chat.isGroup)) continue;
         const isGroup = Boolean(chat.isGroup) || chat.kind === 'group' || isGroupChatId(id);
-        const known = store.chat(account, id);
+        const known = await store.chat(account, id);
         const pinned = chat.pinned ? 1 : 0;
         const archived = chat.archived ? 1 : 0;
         const muted = chat.muted ? 1 : 0;
@@ -2942,13 +2958,13 @@ function create({ dir, siteId, site, now = () => Date.now(), sync = { every: SYN
         if (known?.imported && stamp <= known.stamp) {
           if (!pinChanged && !archChanged && !muteChanged && !unreadChanged) {
             if (known.archived === null || known.muted === null || known.unread === null) {
-              store.keepChat(account, id, stamp, true, pinned, archived, muted, unread);
+              await store.keepChat(account, id, stamp, true, pinned, archived, muted, unread);
             }
             continue;
           }
           const at = new Date(now()).toISOString();
           const phone = isGroup ? '' : (id.endsWith('@c.us') ? id.split('@')[0] : '');
-          store.addEvent({
+          await store.addEvent({
             key: `chat_state_${account}_${id}_${pinned}_${archived}_${muted}_${unread}_${now()}`,
             account, name: 'sync.chat', at,
             body: JSON.stringify({
@@ -2958,7 +2974,7 @@ function create({ dir, siteId, site, now = () => Date.now(), sync = { every: SYN
               ...(isGroup ? { isGroup: true } : {}),
             }),
           });
-          store.keepChat(account, id, stamp, true, pinned, archived, muted, unread);
+          await store.keepChat(account, id, stamp, true, pinned, archived, muted, unread);
           wake();
           continue;
         }
@@ -2976,19 +2992,19 @@ function create({ dir, siteId, site, now = () => Date.now(), sync = { every: SYN
         const pinField = pinned ? { pinned: true } : known?.pinned === 1 ? { pinned: false } : {};
         const archField = archived ? { archived: true } : known?.archived === 1 ? { archived: false } : {};
         const muteField = muted ? { muted: true, ...(muteExp > 0 ? { muteExpiration: muteExp } : {}) } : known?.muted === 1 ? { muted: false } : {};
-        store.addEvent({ key: `chat_${account}_${id}_${stamp}`, account, name: 'sync.chat', at, body: JSON.stringify({ chatId: id, name: String(chat.name || ''), phone, unread, timestamp: stamp, ...(isGroup ? { isGroup: true } : {}), ...pinField, ...archField, ...muteField }) });
+        await store.addEvent({ key: `chat_${account}_${id}_${stamp}`, account, name: 'sync.chat', at, body: JSON.stringify({ chatId: id, name: String(chat.name || ''), phone, unread, timestamp: stamp, ...(isGroup ? { isGroup: true } : {}), ...pinField, ...archField, ...muteField }) });
         // First time importing a group chat: ignore seen_message so messages whose earlier webhooks were dropped
         // before group support existed are cleanly backfilled (event.key hist_<account>_<id> stays idempotent).
         const firstGroupImport = isGroup && !known?.imported;
         for (const m of validHistory) {
-          if (!firstGroupImport && store.hasMessage(account, m.id)) continue;
+          if (!firstGroupImport && await store.hasMessage(account, m.id)) continue;
           if (m.media && typeof m.media === 'object') delete m.media.data;
-          if (store.addEvent({ key: `hist_${account}_${m.id}`, account, name: 'sync.message', at, body: JSON.stringify({ ...m, body: String(m.body || '').slice(0, MAX_TEXT) }) })) {
-            store.markMessage(account, m.id);
+          if (await store.addEvent({ key: `hist_${account}_${m.id}`, account, name: 'sync.message', at, body: JSON.stringify({ ...m, body: String(m.body || '').slice(0, MAX_TEXT) }) })) {
+            await store.markMessage(account, m.id);
             messages += 1;
           }
         }
-        store.keepChat(account, id, stamp, true, pinned, archived, muted, unread);
+        await store.keepChat(account, id, stamp, true, pinned, archived, muted, unread);
         chats += 1;
         wake();
         if (sync.pause) await sleepDrainable(sync.pause);
@@ -2998,7 +3014,7 @@ function create({ dir, siteId, site, now = () => Date.now(), sync = { every: SYN
     } finally {
       syncing.delete(account);
       if (chats) console.log(`wa sync ok account=${account} chats=${chats} messages=${messages}`);
-      if (!draining && (sync.every > 0 || deepSync?.auto === true) && (deepSync?.limit || 0) > 0 && store.pendingDeepChats(account).length > 0) {
+      if (!draining && (sync.every > 0 || deepSync?.auto === true) && (deepSync?.limit || 0) > 0 && (await store.pendingDeepChats(account)).length > 0) {
         deepSyncSoon(account);
       }
     }
@@ -3009,11 +3025,11 @@ function create({ dir, siteId, site, now = () => Date.now(), sync = { every: SYN
   async function deepSyncAccount(account) {
     const limit = Math.max(0, Math.trunc(Number(deepSync?.limit) || 0));
     if (draining || limit <= 0 || deepSyncing.has(account)) return { chats: 0, messages: 0 };
-    const row = store.account(account);
+    const row = await store.account(account);
     if (!row) return { chats: 0, messages: 0 };
     const config = loadConfigForSlot(row.slot);
     if (!config.configured) return { chats: 0, messages: 0 };
-    const pending = store.pendingDeepChats(account);
+    const pending = await store.pendingDeepChats(account);
     if (!pending.length) return { chats: 0, messages: 0 };
     deepSyncing.add(account);
     let chats = 0, messages = 0;
@@ -3021,10 +3037,10 @@ function create({ dir, siteId, site, now = () => Date.now(), sync = { every: SYN
     const pause = deepSync?.pause === undefined ? DEEP_SYNC_PAUSE_MS : Number(deepSync.pause);
     try {
       for (const id of pending) {
-        if (draining || !store.account(account)) break;
+        if (draining || !(await store.account(account))) break;
         // Yield to higher-priority incremental sync so live catch-up is never slowed down.
         while (syncing.has(account) && !draining) await sleepDrainable(2000);
-        if (draining || !store.account(account)) break;
+        if (draining || !(await store.account(account))) break;
         const retryKey = `${account}:${id}`;
         if ((deepRetry.get(retryKey) || 0) > now()) continue;
         let history;
@@ -3037,7 +3053,7 @@ function create({ dir, siteId, site, now = () => Date.now(), sync = { every: SYN
         }
         if (history.status === 409 || history.status === 503 || history.status === 501) break;
         if (history.status === 404 || history.status === 400) {
-          store.markChatDeepSynced(account, id);
+          await store.markChatDeepSynced(account, id);
           deepRetry.delete(retryKey);
           continue;
         }
@@ -3050,15 +3066,15 @@ function create({ dir, siteId, site, now = () => Date.now(), sync = { every: SYN
         let added = 0;
         for (const m of history.body) {
           if (!m || typeof m.id !== 'string' || !m.id || SYNC_SKIP.includes(m.type)) continue;
-          if (!isGroup && store.hasMessage(account, m.id)) continue;
+          if (!isGroup && await store.hasMessage(account, m.id)) continue;
           if (m.media && typeof m.media === 'object') delete m.media.data;
-          if (store.addEvent({ key: `hist_${account}_${m.id}`, account, name: 'sync.message', at, body: JSON.stringify({ ...m, body: String(m.body || '').slice(0, MAX_TEXT) }) })) {
-            store.markMessage(account, m.id);
+          if (await store.addEvent({ key: `hist_${account}_${m.id}`, account, name: 'sync.message', at, body: JSON.stringify({ ...m, body: String(m.body || '').slice(0, MAX_TEXT) }) })) {
+            await store.markMessage(account, m.id);
             added += 1;
             messages += 1;
           }
         }
-        store.markChatDeepSynced(account, id);
+        await store.markChatDeepSynced(account, id);
         deepRetry.delete(retryKey);
         chats += 1;
         if (added > 0) wake();
@@ -3072,7 +3088,7 @@ function create({ dir, siteId, site, now = () => Date.now(), sync = { every: SYN
     }
     return { chats, messages };
   }
-  const syncAll = async () => { await sweepIdleQr().catch(() => {}); for (const row of store.accounts()) await syncAccount(row.id); };
+  const syncAll = async () => { await sweepIdleQr().catch(() => {}); for (const row of await store.accounts()) await syncAccount(row.id); };
   const timers = new Set();
   function deepSyncSoon(account) {
     if (draining || deepSyncing.has(account) || deepTimers.has(account)) return;

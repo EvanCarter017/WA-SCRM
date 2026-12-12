@@ -85,7 +85,7 @@ test(
     process.env.WA_SCRM_PG_LIVE_DOCS = '1';
     process.env.WA_SCRM_V3_VAULT_KEY = 'wave-m2-m3-test-vault-key-2026-0123456789';
 
-    let masterSite, mangoSite, yangSite, crmApi, v3Gov, server;
+    let masterSite, mangoSite, yangSite, crmApi, mangoCrm, yangCrm, v3Gov, server;
     try {
       // Seed crm.db with two stores (s0010 -> mango, s0020 -> yang) and one customer on mango's store
       const cdb = openCrmDb(path.join(dir, 'crm.db'));
@@ -104,16 +104,6 @@ test(
         .run('oms_m1', 'cust_mango_1', 'order', 's0010', 'mango.example.com', '#10001', 'paid', 'normal', '507.00', nowIso, nowIso, nowIso);
       cdb.close();
 
-      // Create a genuine wa-mango.db via openwaLink with MAX(seq) = 10 for shadow-sync & health-audit verification
-      const tempSiteForWa = siteApi.create({ dir, siteId: 'mango' });
-      const waSeed = openwaLink.create({ dir, siteId: 'mango', settingsFile: path.join(dir, 'no-openwa.env'), site: tempSiteForWa, sync: { every: 0 }, deepSync: { auto: false, limit: 0 } });
-      waSeed.store.addAccount('accM1', 'sessM1', 'hkM1', '1');
-      for (let i = 1; i <= 10; i++) {
-        waSeed.store.addEvent({ key: `k_${i}`, account: 'accM1', name: 'message.received', at: nowIso, body: '{}' });
-      }
-      waSeed.close();
-      await tempSiteForWa.close();
-
       // Boot master, mango, and yang site-api instances with WA_SCRM_PG_LIVE_DOCS=1
       masterSite = siteApi.create({ dir, siteId: 'master' });
       mangoSite = siteApi.create({ dir, siteId: 'mango' });
@@ -129,9 +119,19 @@ test(
       await masterSite.pgBridge.syncAuthUserToPg({ username: 'mango', name: 'Jessica', role: 'agent', site: 'mango' });
       await masterSite.pgBridge.syncAuthUserToPg({ username: 'yang', name: 'Yang', role: 'agent', site: 'yang' });
 
+      // Seed genuine WA account & 10 events via PG-live openwaLink (ZERO wa-mango.db created!)
+      const waSeed = openwaLink.create({ dir, siteId: 'mango', settingsFile: path.join(dir, 'no-openwa.env'), site: mangoSite, sync: { every: 0 }, deepSync: { auto: false, limit: 0 } });
+      await waSeed.store.addAccount('accM1', 'sessM1', 'hkM1', '1');
+      for (let i = 1; i <= 10; i++) {
+        await waSeed.store.addEvent({ key: `k_${i}`, account: 'accM1', name: 'message.received', at: nowIso, body: '{}' });
+      }
+      waSeed.close();
+
       v3Gov = createV3GovernanceApi({ dir, site: masterSite, autoSchedule: false });
       await v3Gov.ensureReady();
-      crmApi = createCrmHubApi({ dir, site: masterSite });
+      crmApi = createCrmHubApi({ dir, site: masterSite, options: { enableTimers: false } });
+      mangoCrm = createCrmHubApi({ dir, site: mangoSite, options: { enableTimers: false } });
+      yangCrm = createCrmHubApi({ dir, site: yangSite, options: { enableTimers: false } });
 
       // Route /master/*, /mango/*, /yang/* onto the three stateless site-api instances
       server = http.createServer(async (req, res) => {
@@ -139,19 +139,13 @@ test(
         if (pathname.startsWith('/mango/')) {
           req.url = req.url.slice('/mango'.length);
           const sub = pathname.slice('/mango'.length);
-          if (sub.startsWith('/api/crm/')) {
-            const mangoCrm = createCrmHubApi({ dir, site: mangoSite });
-            return mangoCrm.handle(req, res, sub);
-          }
+          if (sub.startsWith('/api/crm/')) return mangoCrm.handle(req, res, sub);
           return mangoSite.handle(req, res, sub);
         }
         if (pathname.startsWith('/yang/')) {
           req.url = req.url.slice('/yang'.length);
           const sub = pathname.slice('/yang'.length);
-          if (sub.startsWith('/api/crm/')) {
-            const yangCrm = createCrmHubApi({ dir, site: yangSite });
-            return yangCrm.handle(req, res, sub);
-          }
+          if (sub.startsWith('/api/crm/')) return yangCrm.handle(req, res, sub);
           return yangSite.handle(req, res, sub);
         }
         if (v3Gov.isV3Route(pathname)) return v3Gov.handle(req, res, pathname);
@@ -329,7 +323,11 @@ test(
       const siteDbFilesEnd = fs.readdirSync(dir).filter(f => /^site-.*\.db/.test(f));
       assert.deepEqual(siteDbFilesEnd, [], 'zero site-*.db files must exist at end of Wave M3 test');
     } finally {
-      await new Promise(r => server?.close(r));
+      server?.closeAllConnections?.();
+      await new Promise(r => (server ? server.close(r) : r()));
+      crmApi?.close?.();
+      mangoCrm?.close?.();
+      yangCrm?.close?.();
       await v3Gov?.close?.();
       await yangSite?.close?.();
       await mangoSite?.close?.();

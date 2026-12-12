@@ -289,8 +289,8 @@
     host.innerHTML = `
       <div class="v3-gov-hd">
         <div>
-          <h3 class="v3-gov-title">${isLiveDocs ? 'V3 空间令牌治理与 PostgreSQL 实时真源台' : 'V3 空间令牌治理与 PostgreSQL 影子真源台'} <span class="v3-gov-badge">${isLiveDocs ? 'Wave M2/M3 实时真源 · 无状态子站 · 内核级 RLS' : 'Wave M1 影子运行 · 内核级 RLS'}</span></h3>
-          <p class="v3-gov-sub">${isLiveDocs ? '子站工作区文档已全面切流至 PostgreSQL 16 单一真源（0 本地子站 site-*.db 依赖）。每个空间初始化时生成不可变 256 位静态长哈希令牌（AES-256-GCM 加密），新人凭令牌 0 复制实时继承历史聊天与 CRM 权限，随时单键收回。' : '每个子站空间在初始化时生成不可变 256 位静态长哈希令牌（AES-256-GCM 加密存库，仅主管/管理员可见）。当前线上实时读写仍由 SQLite 稳定承载，PostgreSQL 16 持续零中断影子对账。'}</p>
+          <h3 class="v3-gov-title">${isLiveDocs ? 'V3 空间令牌治理与 PostgreSQL 实时真源台' : 'V3 空间令牌治理与 PostgreSQL 影子真源台'} <span class="v3-gov-badge">${isLiveDocs ? 'Wave M4A 实时真源 · 零本地子站库 · 内核级 RLS' : 'Wave M1 影子运行 · 内核级 RLS'}</span></h3>
+          <p class="v3-gov-sub">${isLiveDocs ? '子站文档、OpenWA 事件流/待发队列、话术库与素材库已 100% 切流至 PostgreSQL 16 单一真源（0 本地 site-*.db / wa-*.db / scripts.db / materials.db），CRM 变更秒级同步。每个空间初始化时生成不可变 256 位静态长哈希令牌（AES-256-GCM 加密），新人凭令牌 0 复制实时继承历史聊天与 CRM 权限，随时单键收回。' : '每个子站空间在初始化时生成不可变 256 位静态长哈希令牌（AES-256-GCM 加密存库，仅主管/管理员可见）。当前线上实时读写仍由 SQLite 稳定承载，PostgreSQL 16 持续零中断影子对账。'}</p>
         </div>
         <div class="v3-gov-hd-actions">
           <button type="button" class="v3-gov-btn primary" data-v3-shadow-sync="1" ${state.syncing ? 'disabled' : ''}>${state.syncing ? '正在热快照对账…' : (isLiveDocs ? '立即全库对账' : '立即影子对账')}</button>

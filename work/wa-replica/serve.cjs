@@ -171,6 +171,9 @@ const server = http.createServer(async (req, res) => {
     if (named && (pathname === named + '/api/data' || pathname.startsWith(named + '/api/wa/'))) pathname = pathname.slice(named.length);
     if (crmHub && crmHub.isHubRoute(pathname)) {
       await crmHub.handle(req, res, pathname);
+      if (v3Gov && req.method !== 'GET' && req.method !== 'HEAD' && res.statusCode < 400) {
+        v3Gov.notifyCrmChange?.('crm_http_mutation');
+      }
     } else if (v3Gov && v3Gov.isV3Route(pathname)) {
       await v3Gov.handle(req, res, pathname);
     } else if (isSiteRoute(pathname)) {

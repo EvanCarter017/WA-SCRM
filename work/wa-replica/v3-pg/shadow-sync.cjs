@@ -100,11 +100,21 @@ function evaluateParity(sourceCounts, pgCounts, { pgLiveDocs = false } = {}) {
     pgLiveDocs
       ? { key: 'workspaceDocs', label: '子站文档键 (PG 实时真源)', sqlite: pgCounts.workspaceDocs, pg: pgCounts.workspaceDocs, mode: 'pg_live' }
       : { key: 'workspaceDocs', label: '子站文档键', sqlite: sourceCounts.siteDocsTotal, pg: pgCounts.workspaceDocs, mode: 'gte' },
-    { key: 'waAccounts', label: 'OpenWA 绑定号', sqlite: sourceCounts.waAccountsTotal, pg: pgCounts.waAccounts, mode: 'gte' },
-    { key: 'waChats', label: 'WhatsApp 聊天索引', sqlite: sourceCounts.waChatsTotal, pg: pgCounts.waChats, mode: 'gte' },
-    { key: 'waEvents', label: 'WhatsApp 事件流', sqlite: sourceCounts.waEventsTotal, pg: pgCounts.waEvents, mode: 'gte' },
-    { key: 'scripts', label: '话术库条目', sqlite: sourceCounts.scripts, pg: pgCounts.scripts, mode: 'gte' },
-    { key: 'materials', label: '素材库条目', sqlite: sourceCounts.materials, pg: pgCounts.materials, mode: 'gte' },
+    pgLiveDocs
+      ? { key: 'waAccounts', label: 'OpenWA 绑定号 (PG 实时真源)', sqlite: pgCounts.waAccounts, pg: pgCounts.waAccounts, mode: 'pg_live' }
+      : { key: 'waAccounts', label: 'OpenWA 绑定号', sqlite: sourceCounts.waAccountsTotal, pg: pgCounts.waAccounts, mode: 'gte' },
+    pgLiveDocs
+      ? { key: 'waChats', label: 'WhatsApp 聊天索引 (PG 实时真源)', sqlite: pgCounts.waChats, pg: pgCounts.waChats, mode: 'pg_live' }
+      : { key: 'waChats', label: 'WhatsApp 聊天索引', sqlite: sourceCounts.waChatsTotal, pg: pgCounts.waChats, mode: 'gte' },
+    pgLiveDocs
+      ? { key: 'waEvents', label: 'WhatsApp 事件流 (PG 实时真源)', sqlite: pgCounts.waEvents, pg: pgCounts.waEvents, mode: 'pg_live' }
+      : { key: 'waEvents', label: 'WhatsApp 事件流', sqlite: sourceCounts.waEventsTotal, pg: pgCounts.waEvents, mode: 'gte' },
+    pgLiveDocs
+      ? { key: 'scripts', label: '话术库条目 (PG 实时真源)', sqlite: pgCounts.scripts, pg: pgCounts.scripts, mode: 'pg_live' }
+      : { key: 'scripts', label: '话术库条目', sqlite: sourceCounts.scripts, pg: pgCounts.scripts, mode: 'gte' },
+    pgLiveDocs
+      ? { key: 'materials', label: '素材库条目 (PG 实时真源)', sqlite: pgCounts.materials, pg: pgCounts.materials, mode: 'pg_live' }
+      : { key: 'materials', label: '素材库条目', sqlite: sourceCounts.materials, pg: pgCounts.materials, mode: 'gte' },
   ];
   const checks = specs.map(s => {
     const sqliteNum = Number(s.sqlite || 0);
@@ -158,6 +168,8 @@ function createShadowSyncManager({
           vaultKey,
           pruneMissing: true,
           skipSiteDocs: Boolean(pgLiveDocs),
+          skipWaStores: Boolean(pgLiveDocs),
+          skipScriptsMaterials: Boolean(pgLiveDocs),
         });
         const parity = evaluateParity(mig.sourceCounts, mig.pgCounts, { pgLiveDocs: Boolean(pgLiveDocs) });
         // Refresh excluded staff account phones into crm.db sync_state so CRM stays accurate even after site-*.db archival!
@@ -290,15 +302,33 @@ function createShadowSyncManager({
     timer.unref?.();
   }
 
+  let debounceTimer = null;
+  function scheduleSoon(reason = 'crm_mutation', delayMs = 8000) {
+    if (closed) return;
+    if (debounceTimer) return;
+    debounceTimer = setTimeout(() => {
+      debounceTimer = null;
+      if (closed || running) return;
+      runShadowSync({ trigger: reason }).catch(err => {
+        console.error(`v3 near-realtime sync error (${reason}):`, err?.code || err?.message || err);
+      });
+    }, Math.max(1500, Number(delayMs) || 8000));
+    debounceTimer.unref?.();
+  }
+
   function close() {
     closed = true;
+    if (debounceTimer) {
+      clearTimeout(debounceTimer);
+      debounceTimer = null;
+    }
     if (timer) {
       clearInterval(timer);
       timer = null;
     }
   }
 
-  return { runShadowSync, getStatus, close };
+  return { runShadowSync, scheduleSoon, getStatus, close };
 }
 
 module.exports = {
