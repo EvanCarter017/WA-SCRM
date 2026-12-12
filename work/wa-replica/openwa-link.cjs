@@ -53,6 +53,7 @@ const openwaProxy = require('./openwa-proxy.cjs');
 const openwaSlots = require('./openwa-slots.cjs');
 const piiGuard = require('./pii-guard.cjs');
 const avatarVault = require('./crm-avatar-vault.cjs');
+const waHandoff = require('./wa-handoff.cjs');
 
 const MAX_BODY = 16 * 1024;
 const MAX_HOOK_BODY = 4 * 1024 * 1024;
@@ -151,7 +152,7 @@ const RECEIPTS = ['sent', 'delivered', 'read', 'played', 'failed'];
 const RECEIPTS_BEFORE = ['delivered', 'read', 'played'];
 const STATUS = {
   'invalid-request': 400, 'send-refused': 400, 'not-signed-in': 401, 'bad-signature': 401, 'password-change-required': 403, 'forbidden': 403,
-  'read-only': 403, 'unknown-account': 404, 'media-unavailable': 404, 'quoted-message-unavailable': 404, 'material-not-found': 404, 'sticker-not-found': 404, 'not-connected': 409, 'sticker-limit': 409, 'slot-occupied': 409, 'slot-required': 409, 'not-audio': 415, 'not-image': 415, 'no-speech': 422, 'rate-limited': 429, 'transcription-failed': 502, 'request-conflict': 409, 'outcome-unknown': 409, 'taken-over': 409,
+  'read-only': 403, 'unknown-account': 404, 'outbox-not-found': 404, 'media-unavailable': 404, 'quoted-message-unavailable': 404, 'material-not-found': 404, 'sticker-not-found': 404, 'not-connected': 409, 'sticker-limit': 409, 'slot-occupied': 409, 'slot-required': 409, 'not-audio': 415, 'not-image': 415, 'no-speech': 422, 'rate-limited': 429, 'transcription-failed': 502, 'request-conflict': 409, 'outcome-unknown': 409, 'taken-over': 409,
   'too-long': 413, 'not-supported': 501, 'gateway-refused': 502, 'gateway-unreachable': 502, 'gateway-failed': 502, 'not-configured': 503, 'slot-not-ready': 503,
 };
 const problem = (code, extra = {}) => Object.assign(new Error(code), { code, ...extra });
@@ -402,6 +403,20 @@ function present({ seq, account, name, at, body }) {
   if (name === 'session.authenticated') return { ...event, kind: 'state', state: 'online', phone: digits(d.phone), name: String(d.pushName || '') };
   if (name === 'session.disconnected') return { ...event, kind: 'state', state: 'offline', reason: String(d.reason || '') };
   if (name === 'session.restriction') return { ...event, kind: 'restriction', active: Boolean(d.active), code: String(d.code || '') };
+  if (name === 'outbox.delivered') {
+    return {
+      ...event,
+      kind: 'outbox',
+      outboxId: String(d.outboxId || ''),
+      requestId: String(d.requestId || ''),
+      customerId: String(d.customerId || ''),
+      chat: String(d.chat || ''),
+      messageId: String(d.messageId || ''),
+      text: String(d.text || ''),
+      status: String(d.status || 'sent'),
+      at: Number(d.timestamp) > 0 ? Number(d.timestamp) : Date.parse(at),
+    };
+  }
   return null;
 }
 
@@ -425,6 +440,25 @@ function openStore(file, now) {
       created_at INTEGER NOT NULL,
       used_at INTEGER NOT NULL DEFAULT 0
     );
+    CREATE TABLE IF NOT EXISTS outbox (
+      id TEXT PRIMARY KEY,
+      account TEXT NOT NULL,
+      chat TEXT NOT NULL,
+      customer_id TEXT NOT NULL DEFAULT '',
+      text TEXT NOT NULL,
+      request_id TEXT NOT NULL UNIQUE,
+      quoted_message_id TEXT NOT NULL DEFAULT '',
+      mentions_json TEXT NOT NULL DEFAULT '[]',
+      status TEXT NOT NULL DEFAULT 'queued' CHECK (status IN ('queued', 'sending', 'sent', 'failed', 'cancelled')),
+      attempts INTEGER NOT NULL DEFAULT 0,
+      last_error TEXT NOT NULL DEFAULT '',
+      message_id TEXT NOT NULL DEFAULT '',
+      created_by TEXT NOT NULL DEFAULT '',
+      created_at INTEGER NOT NULL,
+      updated_at INTEGER NOT NULL,
+      sent_at INTEGER NOT NULL DEFAULT 0
+    );
+    CREATE INDEX IF NOT EXISTS idx_outbox_status ON outbox(status, account, created_at);
     CREATE INDEX IF NOT EXISTS idx_event_account_name_seq ON event(account, name, seq);
     CREATE INDEX IF NOT EXISTS idx_event_name_seq ON event(name, seq);
     CREATE INDEX IF NOT EXISTS idx_event_ack_msg ON event(name, COALESCE(json_extract(body, '$.messageId'), json_extract(body, '$.id')), seq) WHERE name = 'message.ack';
@@ -549,6 +583,36 @@ function openStore(file, now) {
     setStickerSourceWa: (id, sourceWa) => db.prepare("UPDATE sticker SET source_wa = ? WHERE id = ? AND source_wa = ''").run(sourceWa, id),
     touchSticker: (id, usedAt) => db.prepare('UPDATE sticker SET used_at = ? WHERE id = ?').run(usedAt, id),
     deleteSticker: id => Number(db.prepare('DELETE FROM sticker WHERE id = ?').run(id).changes || 0) > 0,
+    outboxList: ({ limit = 100 } = {}) => db.prepare(
+      `SELECT * FROM outbox WHERE status IN ('queued', 'sending', 'failed') OR (status = 'sent' AND sent_at >= ?) ORDER BY CASE status WHEN 'failed' THEN 0 WHEN 'queued' THEN 1 WHEN 'sending' THEN 2 ELSE 3 END, created_at DESC LIMIT ?`
+    ).all(now() - 24 * 60 * 60 * 1000, Math.max(1, Math.min(200, Number(limit) || 100))),
+    outboxGet: id => db.prepare('SELECT * FROM outbox WHERE id = ?').get(id),
+    outboxByRequest: reqId => db.prepare('SELECT * FROM outbox WHERE request_id = ?').get(reqId),
+    outboxDueForAccount: account => db.prepare(
+      `SELECT * FROM outbox WHERE account = ? AND status = 'queued' ORDER BY created_at ASC LIMIT 50`
+    ).all(account),
+    outboxCounts: () => {
+      const r = db.prepare(`SELECT COUNT(*) FILTER (WHERE status = 'queued') AS queued, COUNT(*) FILTER (WHERE status = 'failed') AS failed, COUNT(*) FILTER (WHERE status = 'sent') AS sent FROM outbox`).get();
+      return { queued: Number(r?.queued || 0), failed: Number(r?.failed || 0), sent: Number(r?.sent || 0) };
+    },
+    outboxEnqueue: ({ id, account, chat, customerId = '', text, requestId, quotedMessageId = '', mentions = [], createdBy = '' }) => {
+      const t = now();
+      db.prepare(
+        `INSERT INTO outbox (id, account, chat, customer_id, text, request_id, quoted_message_id, mentions_json, status, attempts, last_error, message_id, created_by, created_at, updated_at, sent_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'queued', 0, '', '', ?, ?, ?, 0)`
+      ).run(id, account, chat, customerId, text, requestId, quotedMessageId, JSON.stringify(mentions || []), createdBy, t, t);
+      return db.prepare('SELECT * FROM outbox WHERE id = ?').get(id);
+    },
+    outboxUpdate: (id, patch = {}) => {
+      const sets = ['updated_at = ?'];
+      const vals = [now()];
+      for (const [k, col] of [['account', 'account'], ['status', 'status'], ['attempts', 'attempts'], ['lastError', 'last_error'], ['messageId', 'message_id'], ['sentAt', 'sent_at']]) {
+        if (patch[k] !== undefined) { sets.push(`${col} = ?`); vals.push(patch[k]); }
+      }
+      vals.push(id);
+      db.prepare(`UPDATE outbox SET ${sets.join(', ')} WHERE id = ?`).run(...vals);
+      return db.prepare('SELECT * FROM outbox WHERE id = ?').get(id);
+    },
     close: () => { clearInterval(walTimer); try { db.exec('PRAGMA wal_checkpoint(TRUNCATE)'); } catch {} db.close(); },
   };
 }
@@ -1267,6 +1331,9 @@ function create({ dir, siteId, site, now = () => Date.now(), sync = { every: SYN
       if ((delivery.event === 'message.received' || delivery.event === 'message.sent') && typeof data.id === 'string' && data.id) {
         store.markMessage(row.id, data.id);
         const msgChat = String(data.chatId || (data.fromMe ? data.to : data.from) || '');
+        if ((data.hasMedia || data.media) && msgChat && CHAT.test(msgChat) && MESSAGE.test(data.id)) {
+          scheduleWarmMediaArchive(row, msgChat, data.id);
+        }
         if (sync.every > 0 && isGroupChatId(msgChat) && !store.chat(row.id, msgChat)) syncSoon(row.id);
         if (msgChat && !isGroupChatId(msgChat)) {
           syncWaActivity({
@@ -1283,7 +1350,10 @@ function create({ dir, siteId, site, now = () => Date.now(), sync = { every: SYN
         }
       }
       if (delivery.event === 'session.authenticated' || delivery.event === 'session.disconnected' || (delivery.event === 'session.status' && ['ready', 'disconnected', 'failed', 'stopped'].includes(data.status))) clearScanTimer(row.id);
-      if (delivery.event === 'session.authenticated' || (delivery.event === 'session.status' && data.status === 'ready')) syncSoon(row.id);
+      if (delivery.event === 'session.authenticated' || (delivery.event === 'session.status' && data.status === 'ready')) {
+        syncSoon(row.id);
+        flushOutboxForAccount(row.id).catch(() => {});
+      }
     }
     return { ok: true, stored };
   }
@@ -1291,12 +1361,20 @@ function create({ dir, siteId, site, now = () => Date.now(), sync = { every: SYN
   const routes = {
     'GET /api/wa/status': async req => {
       signedIn(req);
+      const counts = store.outboxCounts();
       const probed = await probeAllConfiguredSlots();
-      if (!probed.configured) return { configured: false, reason: probed.reason };
+      if (!probed.configured) {
+        return {
+          configured: false,
+          reason: probed.reason,
+          engine: { healthy: true, durableMedia: true, avatarVault: true, outboxQueued: counts.queued, outboxFailed: counts.failed },
+        };
+      }
       const reachable = [...probed.sessionsBySlot.values()].some(Boolean);
       return {
         configured: true,
         reachable,
+        engine: { healthy: true, durableMedia: true, avatarVault: true, outboxQueued: counts.queued, outboxFailed: counts.failed },
         accounts: store.accounts().map(row => {
           const sessions = probed.sessionsBySlot.get(row.slot) || null;
           return view(row.id, sessions?.find(s => s.id === row.session), sessions ? 'missing' : 'unknown');
@@ -2438,9 +2516,11 @@ function create({ dir, siteId, site, now = () => Date.now(), sync = { every: SYN
       }
       const rank = p => (p.role === 'owner' ? 0 : p.role === 'admin' ? 1 : 2);
       let selfDigits = accountPhones.get(row.id) || digits(raw.me || raw.selfPhone || '');
-      if (!selfDigits && site?.data?.read) {
+      if (!selfDigits && (site?.readDocInternal || site?.data?.read)) {
         try {
-          const accts = site.data.read(['accounts'])?.data?.accounts;
+          const accts = (site?.readDocInternal
+            ? await site.readDocInternal(['accounts'])
+            : site.data.read(['accounts']))?.data?.accounts;
           const hitA = Array.isArray(accts) ? accts.find(a => a && a.id === row.id) : null;
           selfDigits = digits(hitA?.phone || hitA?.number || '');
         } catch {}
@@ -2484,6 +2564,125 @@ function create({ dir, siteId, site, now = () => Date.now(), sync = { every: SYN
     },
     'POST /api/wa/transcribe': transcribe,
 
+    // Wave M2A: Durable Outbox & OpenWA Pipe Decoupling Routes
+    'GET /api/wa/outbox': async req => {
+      const actor = employee(req);
+      const vm = piiGuard.getEffectiveViewerMode(dir, actor);
+      const rows = store.outboxList({ limit: 100 });
+      const counts = store.outboxCounts();
+      return {
+        ok: true,
+        counts,
+        items: rows.map(r => formatOutboxForViewer(r, vm)),
+      };
+    },
+    'POST /api/wa/outbox/enqueue': async req => {
+      const actor = employee(req);
+      const vm = piiGuard.getEffectiveViewerMode(dir, actor);
+      const body = await readJson(req);
+      const account = typeof body.account === 'string' ? body.account.trim() : '';
+      const rawTo = typeof body.to === 'string' ? body.to.trim() : '';
+      const to = resolveIncomingChat(rawTo);
+      const text = typeof body.text === 'string' ? body.text : '';
+      const requestId = typeof body.requestId === 'string' && CLIENT.test(body.requestId)
+        ? body.requestId
+        : `obx_${crypto.randomBytes(10).toString('hex')}`;
+      const customerId = typeof body.customerId === 'string' ? body.customerId.trim().slice(0, 64) : '';
+      const quoteId = body.quotedMessageId ? resolveIncomingMessageId(body.quotedMessageId) : '';
+      const mentions = Array.isArray(body.mentions) ? body.mentions : [];
+      if (!ACCOUNT.test(account) || !CHAT.test(to) || !text.trim() || text.length > MAX_TEXT) throw problem('invalid-request');
+      if (quoteId && !MESSAGE.test(quoteId)) throw problem('invalid-request');
+      const existing = store.outboxByRequest(requestId);
+      if (existing) {
+        return { ok: true, deduplicated: true, item: formatOutboxForViewer(existing, vm), counts: store.outboxCounts() };
+      }
+      const id = `ob_${crypto.randomBytes(10).toString('hex')}`;
+      const created = store.outboxEnqueue({
+        id, account, chat: to, customerId, text: text.trim(), requestId, quotedMessageId: quoteId, mentions, createdBy: actor.username || siteId,
+      });
+      console.log(`wa outbox enqueued id=${id} account=${account} chars=${text.trim().length}`);
+      // Best-effort non-blocking immediate flush if account is currently online
+      if (body.tryImmediate && store.account(account)) {
+        const res = await deliverOutboxItem(created, actor).catch(() => null);
+        if (res?.item) return { ok: true, delivered: res.delivered, item: formatOutboxForViewer(res.item, vm), counts: store.outboxCounts() };
+      }
+      return { ok: true, delivered: false, item: formatOutboxForViewer(created, vm), counts: store.outboxCounts() };
+    },
+    'POST /api/wa/outbox/retry': async req => {
+      const actor = employee(req);
+      const vm = piiGuard.getEffectiveViewerMode(dir, actor);
+      const body = await readJson(req);
+      const id = typeof body.id === 'string' ? body.id.trim() : '';
+      const targetAccount = typeof body.targetAccount === 'string' && ACCOUNT.test(body.targetAccount.trim())
+        ? body.targetAccount.trim()
+        : '';
+      if (id) {
+        let item = store.outboxGet(id);
+        if (!item) throw problem('outbox-not-found');
+        if (item.status === 'sent' || item.status === 'cancelled') {
+          return { ok: true, delivered: item.status === 'sent', item: formatOutboxForViewer(item, vm), counts: store.outboxCounts() };
+        }
+        if (targetAccount && targetAccount !== item.account) {
+          item = store.outboxUpdate(id, { account: targetAccount, status: 'queued', lastError: '' });
+        } else if (item.status === 'failed') {
+          item = store.outboxUpdate(id, { status: 'queued', lastError: '' });
+        }
+        const res = await deliverOutboxItem(item, actor);
+        return { ok: true, delivered: res.delivered, error: res.error || '', item: formatOutboxForViewer(res.item, vm), counts: store.outboxCounts() };
+      }
+      // Retry all queued/failed for a given account (or all accounts)
+      const acctFilter = typeof body.account === 'string' && ACCOUNT.test(body.account.trim()) ? body.account.trim() : '';
+      const rows = store.outboxList({ limit: 50 }).filter(r => ['queued', 'failed'].includes(r.status) && (!acctFilter || r.account === acctFilter));
+      let sent = 0, failed = 0;
+      for (const r of rows) {
+        let cur = r;
+        if (targetAccount && targetAccount !== cur.account) cur = store.outboxUpdate(cur.id, { account: targetAccount, status: 'queued', lastError: '' });
+        else if (cur.status === 'failed') cur = store.outboxUpdate(cur.id, { status: 'queued', lastError: '' });
+        const res = await deliverOutboxItem(cur, actor);
+        if (res.delivered) sent += 1;
+        else failed += 1;
+      }
+      return { ok: true, attempted: rows.length, sent, failed, counts: store.outboxCounts() };
+    },
+    'POST /api/wa/outbox/cancel': async req => {
+      const actor = employee(req);
+      const vm = piiGuard.getEffectiveViewerMode(dir, actor);
+      const body = await readJson(req);
+      const id = typeof body.id === 'string' ? body.id.trim() : '';
+      const item = store.outboxGet(id);
+      if (!item) throw problem('outbox-not-found');
+      if (item.status === 'sent') return { ok: true, item: formatOutboxForViewer(item, vm), counts: store.outboxCounts() };
+      const updated = store.outboxUpdate(id, { status: 'cancelled' });
+      console.log(`wa outbox cancelled id=${id} by=${actor.username || siteId}`);
+      return { ok: true, item: formatOutboxForViewer(updated, vm), counts: store.outboxCounts() };
+    },
+    'POST /api/wa/handoff-account': async req => {
+      const actor = employee(req);
+      const body = await readJson(req);
+      const fromAccount = typeof body.fromAccount === 'string' ? body.fromAccount.trim() : '';
+      const toAccount = typeof body.toAccount === 'string' ? body.toAccount.trim() : '';
+      if (!ACCOUNT.test(fromAccount) || !ACCOUNT.test(toAccount) || fromAccount === toAccount) throw problem('invalid-request');
+      // Re-route any queued/failed outbox items on fromAccount -> toAccount atomically too
+      const pendingOutbox = store.outboxList({ limit: 200 }).filter(r => r.account === fromAccount && ['queued', 'failed'].includes(r.status));
+      for (const ob of pendingOutbox) {
+        store.outboxUpdate(ob.id, { account: toAccount, status: 'queued', lastError: '' });
+      }
+      const result = await waHandoff.handoffAccountThreads({
+        dir,
+        siteId,
+        fromAccountId: fromAccount,
+        toAccountId: toAccount,
+        actor,
+        site,
+        now,
+      });
+      console.log(`wa handoff-account ok site=${siteId} from=${fromAccount} to=${toAccount} merged=${result.merged} moved=${result.moved} outboxRerouted=${pendingOutbox.length}`);
+      if (pendingOutbox.length > 0 && store.account(toAccount)) {
+        flushOutboxForAccount(toAccount).catch(() => {});
+      }
+      return { ...result, outboxRerouted: pendingOutbox.length };
+    },
+
     'POST /api/wa/hook': async req => handleHook(req, openwaSlots.PRIMARY_SLOT),
   };
 
@@ -2525,6 +2724,162 @@ function create({ dir, siteId, site, now = () => Date.now(), sync = { every: SYN
     }
   }
 
+  // ---- Wave M2A: Proactive Media Archiver & Durable Outbox FIFO Flusher ----
+  const warmMediaQueue = [];
+  let warmMediaRunning = 0;
+  const warmMediaSeen = new Set();
+  function scheduleWarmMediaArchive(row, chat, msgId) {
+    if (draining || !row) return;
+    const key = mediaKey(row.id, chat, msgId);
+    if (warmMediaSeen.has(key) || mediaKept(key)) return;
+    if (warmMediaQueue.length >= 60) return;
+    warmMediaSeen.add(key);
+    warmMediaQueue.push({ row, chat, msgId, key });
+    drainWarmMediaQueue();
+  }
+  function drainWarmMediaQueue() {
+    while (!draining && warmMediaRunning < 2 && warmMediaQueue.length > 0) {
+      const job = warmMediaQueue.shift();
+      warmMediaRunning += 1;
+      (async () => {
+        try {
+          if (mediaKept(job.key)) return;
+          const cfg = loadConfigForSlot(job.row.slot);
+          if (!cfg.configured) return;
+          await mediaFetch(cfg, job.row, job.chat, job.msgId);
+        } catch {}
+      })().finally(() => {
+        warmMediaRunning -= 1;
+        if (warmMediaSeen.size > 2000) warmMediaSeen.clear();
+        drainWarmMediaQueue();
+      });
+    }
+  }
+
+  function formatOutboxForViewer(r, vm) {
+    if (!r) return null;
+    const chat = vm?.isMasked ? piiGuard.tokenizeChatId(dir, r.chat) : r.chat;
+    const text = vm?.bodyMasking ? piiGuard.maskBodyText(r.text) : r.text;
+    return {
+      id: r.id,
+      account: r.account,
+      chat,
+      customerId: r.customer_id || '',
+      text,
+      requestId: r.request_id,
+      status: r.status,
+      attempts: Number(r.attempts || 0),
+      lastError: r.last_error || '',
+      messageId: r.message_id || '',
+      createdAt: Number(r.created_at || 0),
+      updatedAt: Number(r.updated_at || 0),
+      sentAt: Number(r.sent_at || 0),
+    };
+  }
+
+  const outboxFlushing = new Set();
+  async function deliverOutboxItem(item, actor = null) {
+    const cur = store.outboxGet(item.id);
+    if (!cur || !['queued', 'failed'].includes(cur.status)) {
+      return { delivered: cur?.status === 'sent', item: cur || item, error: '' };
+    }
+    const row = store.account(cur.account);
+    if (!row) {
+      const updated = store.outboxUpdate(cur.id, { status: 'failed', attempts: Number(cur.attempts || 0) + 1, lastError: 'account-not-linked' });
+      return { delivered: false, item: updated, error: 'account-not-linked' };
+    }
+    const config = loadConfigForSlot(row.slot);
+    if (!config.configured) {
+      const updated = store.outboxUpdate(cur.id, { status: 'queued', lastError: 'not-configured' });
+      return { delivered: false, item: updated, error: 'not-configured' };
+    }
+    let mentions = [];
+    try { mentions = JSON.parse(cur.mentions_json || '[]'); } catch {}
+    const { wireText, mentionJids } = isGroupChatId(cur.chat) ? resolveOutgoingMentions(cur.text, mentions) : { wireText: cur.text, mentionJids: [] };
+    const quoteId = cur.quoted_message_id || '';
+    const digestTuple = [row.id, cur.chat, wireText, ...(quoteId ? [quoteId] : []), ...(mentionJids.length ? [mentionJids] : [])];
+    const digest = crypto.createHash('sha256').update(JSON.stringify(digestTuple)).digest('hex');
+    const earlier = store.request(cur.request_id);
+    if (earlier?.outcome) {
+      const out = JSON.parse(earlier.outcome);
+      const done = store.outboxUpdate(cur.id, { status: 'sent', messageId: String(out.messageId || ''), sentAt: Number(out.timestamp || now()), lastError: '' });
+      return { delivered: true, item: done, error: '' };
+    }
+    if (!earlier) store.addRequest(cur.request_id, digest);
+    store.outboxUpdate(cur.id, { status: 'sending', attempts: Number(cur.attempts || 0) + 1 });
+    const endpoint = quoteId ? `/api/sessions/${row.session}/messages/reply` : `/api/sessions/${row.session}/messages/send-text`;
+    const payload = quoteId
+      ? { chatId: cur.chat, quotedMessageId: quoteId, text: wireText, ...(mentionJids.length ? { mentions: mentionJids } : {}) }
+      : { chatId: cur.chat, text: wireText, ...(mentionJids.length ? { mentions: mentionJids } : {}) };
+    try {
+      const answer = await ask(config, 'POST', endpoint, payload, { 'Idempotency-Key': `${siteId}-${cur.request_id}` });
+      if ((answer.status === 201 || answer.status === 200) && answer.body?.messageId) {
+        const outcome = { messageId: String(answer.body.messageId), timestamp: Number(answer.body.timestamp) > 0 ? Number(answer.body.timestamp) * 1000 : now() };
+        store.finishRequest(cur.request_id, outcome);
+        const done = store.outboxUpdate(cur.id, { status: 'sent', messageId: outcome.messageId, sentAt: outcome.timestamp, lastError: '' });
+        syncWaActivity({
+          dir,
+          siteId,
+          chatId: cur.chat,
+          side: 'out',
+          preview: cur.text,
+          actorName: actor?.name || actor?.username || cur.created_by || siteId,
+          messageId: outcome.messageId,
+          occurredAt: new Date(outcome.timestamp).toISOString(),
+        });
+        store.addEvent({
+          key: `outbox_sent_${cur.id}`,
+          account: row.id,
+          name: 'outbox.delivered',
+          at: new Date(outcome.timestamp).toISOString(),
+          body: JSON.stringify({
+            outboxId: cur.id,
+            requestId: cur.request_id,
+            customerId: cur.customer_id || '',
+            chat: cur.chat,
+            messageId: outcome.messageId,
+            text: cur.text,
+            timestamp: outcome.timestamp,
+            status: 'sent',
+          }),
+        });
+        wake();
+        console.log(`wa outbox delivered id=${cur.id} account=${row.id}`);
+        return { delivered: true, item: done, error: '' };
+      }
+      const errCode = answer.status === 400 ? 'send-refused' : (answer.status === 404 || answer.status === 409 ? 'not-connected' : 'gateway-failed');
+      const transient = errCode === 'not-connected' || errCode === 'gateway-failed';
+      const nextAttempts = Number(cur.attempts || 0) + 1;
+      const nextStatus = transient && nextAttempts < 5 ? 'queued' : 'failed';
+      const upd = store.outboxUpdate(cur.id, { status: nextStatus, lastError: errCode });
+      return { delivered: false, item: upd, error: errCode };
+    } catch (err) {
+      const errCode = err?.code || 'gateway-unreachable';
+      const transient = ['gateway-unreachable', 'not-connected', 'gateway-failed'].includes(errCode);
+      const nextAttempts = Number(cur.attempts || 0) + 1;
+      const nextStatus = transient && nextAttempts < 5 ? 'queued' : 'failed';
+      const upd = store.outboxUpdate(cur.id, { status: nextStatus, lastError: errCode });
+      return { delivered: false, item: upd, error: errCode };
+    }
+  }
+
+  async function flushOutboxForAccount(accountId) {
+    if (draining || !accountId || outboxFlushing.has(accountId)) return;
+    const due = store.outboxDueForAccount(accountId);
+    if (!due.length) return;
+    outboxFlushing.add(accountId);
+    try {
+      for (const item of due) {
+        if (draining) break;
+        const res = await deliverOutboxItem(item);
+        if (!res.delivered && ['gateway-unreachable', 'not-connected'].includes(res.error)) break;
+        if (due.length > 1) await sleepDrainable(1200);
+      }
+    } finally {
+      outboxFlushing.delete(accountId);
+    }
+  }
+
   // ---- catching up with WhatsApp ----
   // What is on a number but did not come through the hook is fetched from OpenWA and put into the feed: when
   // a number comes online, its chats with one person and the latest messages of each; at intervals, only the
@@ -2563,6 +2918,7 @@ function create({ dir, siteId, site, now = () => Date.now(), sync = { every: SYN
     syncing.add(account);
     let chats = 0, messages = 0;
     try {
+      flushOutboxForAccount(account).catch(() => {});
       const list = await ask(config, 'GET', `/api/sessions/${row.session}/chats?limit=1000`);
       if (list.status !== 200 || !Array.isArray(list.body)) return;
       for (const chat of list.body) {

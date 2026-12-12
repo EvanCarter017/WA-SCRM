@@ -7766,6 +7766,80 @@ dialog.crm2-picker-dialog::backdrop { background:rgba(15,23,42,.46); backdrop-fi
 .ms-slot-quota-bar { display: flex; align-items: flex-end; gap: var(--fid-px-10); flex-wrap: wrap; padding: var(--fid-px-10) var(--fid-px-12); border-radius: var(--fid-px-9); border: var(--fid-px-1) solid #dde5f0; background: #ffffff; }
 .ms-slot-quota-bar label { display: flex; flex-direction: column; gap: var(--fid-px-4); font-size: var(--fid-px-12); color: #334155; font-weight: 500; }
 
+/* Wave M2A: Durable Outbox Strip & OpenWA Low-Availability Pipe Resilience */
+.wa-outbox-strip {
+  margin: 0 var(--fid-px-12) var(--fid-px-6);
+  padding: var(--fid-px-8) var(--fid-px-12);
+  border-radius: var(--fid-px-10);
+  background: #fffbeb;
+  border: var(--fid-px-1) solid #fde68a;
+  font-size: var(--fid-px-12);
+  color: #78350f;
+}
+.wa-obx-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: var(--fid-px-6);
+}
+.wa-obx-head span {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--fid-px-6);
+  flex-wrap: wrap;
+}
+.wa-obx-head small {
+  color: #92400e;
+  font-weight: 400;
+}
+.wa-obx-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--fid-px-8);
+  padding: var(--fid-px-5) var(--fid-px-8);
+  border-radius: var(--fid-px-7);
+  background: #ffffff;
+  border: var(--fid-px-1) solid #fef3c7;
+  margin-top: var(--fid-px-4);
+  flex-wrap: wrap;
+}
+.wa-obx-main {
+  display: flex;
+  align-items: center;
+  gap: var(--fid-px-7);
+  min-width: 0;
+  flex: 1;
+}
+.wa-obx-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: var(--fid-px-1) var(--fid-px-7);
+  border-radius: var(--fid-px-999);
+  font-size: var(--fid-px-11);
+  font-weight: 600;
+  white-space: nowrap;
+  background: #fef3c7;
+  color: #b45309;
+}
+.wa-obx-badge.is-fail {
+  background: #fee2e2;
+  color: #b91c1c;
+}
+.wa-obx-text {
+  color: #1e293b;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: var(--fid-px-420);
+}
+.wa-obx-ops {
+  display: flex;
+  align-items: center;
+  gap: var(--fid-px-5);
+  flex-wrap: wrap;
+}
+
 .dash {
   --dash-ink: var(--color-text);
   --dash-muted: var(--color-text-muted);

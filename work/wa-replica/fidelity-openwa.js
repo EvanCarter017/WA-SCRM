@@ -1221,13 +1221,65 @@
   }
   function openwaConnBannerHTML(c) {
     if (openwaConn.offline || (openwaServer?.configured && !openwaServer.reachable)) {
-      return `<div class="openwa-conn-banner is-error" role="alert"><span>${icon('TriangleAlert')}与服务器的消息连接已中断，正在自动重连…</span><a class="fid-btn slim" href="/numbers" data-nav="numbers">前往号码管理</a></div>`;
+      const qCnt = Number(openwaOutbox.counts?.queued || 0);
+      return `<div class="openwa-conn-banner is-error" role="alert"><span>${icon('TriangleAlert')}OpenWA 传输管道暂时中断（SCRM 逻辑引擎、历史记录、头像与邮件均正常）${qCnt ? ` · 待发队列 ${qCnt} 条` : ''}</span><a class="fid-btn slim" href="/numbers" data-nav="numbers">前往号码管理</a></div>`;
     }
     if (!c) {
       const dropped = myAccounts().find(a => a.state === 'reconnect' || a.state === 'missing');
-      if (dropped) return `<div class="openwa-conn-banner is-warn" role="alert"><span>${icon('TriangleAlert')}号码「${esc(dropped.name)}」已断开连接，请及时重连以免漏消息。</span><a class="fid-btn slim" href="/numbers" data-nav="numbers">去扫码重连</a></div>`;
+      if (dropped) return `<div class="openwa-conn-banner is-warn" role="alert"><span>${icon('TriangleAlert')}号码「${esc(dropped.name)}」OpenWA 管道已断开；SCRM 历史与资料完整保留，新消息可自动排队或转邮件。</span><a class="fid-btn slim" href="/numbers" data-nav="numbers">去扫码重连</a></div>`;
     }
     return '';
+  }
+
+  // Wave M2A: Server-backed Durable Outbox state (OpenWA low-availability pipe decoupling)
+  const openwaOutbox = { loaded: false, items: [], counts: { queued: 0, failed: 0, sent: 0 } };
+  async function openwaLoadOutbox({ renderAfter = false } = {}) {
+    const answer = await openwaCall('GET', 'outbox');
+    if (answer.status === 200 && answer.body?.ok) {
+      openwaOutbox.loaded = true;
+      openwaOutbox.items = Array.isArray(answer.body.items) ? answer.body.items : [];
+      openwaOutbox.counts = answer.body.counts || { queued: 0, failed: 0, sent: 0 };
+      if (renderAfter) openwaRefresh();
+    }
+    return openwaOutbox;
+  }
+  function openwaOutboxForCustomer(c) {
+    if (!c) return [];
+    const cid = String(c.id || '');
+    const chat = String(c.waChat || '');
+    const dg = fidPhoneDigits(c.phone);
+    return (openwaOutbox.items || []).filter(it => {
+      if (!it || !['queued', 'sending', 'failed'].includes(it.status)) return false;
+      if (cid && it.customerId && it.customerId === cid) return true;
+      if (chat && it.chat === chat) return true;
+      if (dg.length >= 7 && String(it.chat || '').replace(/\D+/g, '') === dg) return true;
+      return false;
+    });
+  }
+  function openwaOutboxStripHTML(c) {
+    const list = openwaOutboxForCustomer(c);
+    if (!list.length) return '';
+    const altOnline = myAccounts().find(x => x.id !== c.account && x.state === 'online') || null;
+    const rows = list.slice(0, 4).map(it => {
+      const isFail = it.status === 'failed';
+      const badge = isFail ? `<span class="wa-obx-badge is-fail">投递失败 (${esc(it.lastError || 'offline')})</span>` : '<span class="wa-obx-badge">排队待发 · 恢复自动投递</span>';
+      const rerouteBtn = altOnline
+        ? `<button type="button" class="fid-btn slim tint" data-action="openwaOutboxReroute" data-id="${esc(it.id)}" data-target="${esc(altOnline.id)}" title="切至在线号「${esc(altOnline.name)}」立即重发">切在线号发</button>`
+        : '';
+      return `<div class="wa-obx-row" data-obx-id="${esc(it.id)}">
+        <div class="wa-obx-main">${badge}<span class="wa-obx-text">${esc(it.text)}</span></div>
+        <div class="wa-obx-ops">
+          <button type="button" class="fid-btn slim" data-action="openwaOutboxRetry" data-id="${esc(it.id)}">立即重投</button>
+          ${rerouteBtn}
+          ${!openwaIsGroup(c) ? `<button type="button" class="fid-btn slim" data-action="openwaFallbackEmail" data-id="${esc(c.id)}" data-obx-text="${esc(it.text)}">转邮件</button>` : ''}
+          <button type="button" class="fid-btn slim danger" data-action="openwaOutboxCancel" data-id="${esc(it.id)}">取消</button>
+        </div>
+      </div>`;
+    }).join('');
+    return `<div class="wa-outbox-strip" role="region" aria-label="SCRM 持久化待发队列" data-wa-outbox-strip="1">
+      <div class="wa-obx-head"><span>${icon('Clock')}<strong>SCRM 待发队列（${list.length} 条）</strong><small>OpenWA 管道恢复后自动按序重投，绝不丢消息</small></span></div>
+      ${rows}
+    </div>`;
   }
 
   const openwaIsMobile = () => matchMedia('(max-width:760px)').matches;
@@ -1349,12 +1401,14 @@
       .replace('<div class="customer-sub">', '<div class="customer-sub"><span class="wa-sub-meta">')
       .replace('</span></div></div><div class="chat-heading-actions">', () => `</span>${acctNumHtml}${state}${source}</span>${coAgentPill}</div></div><div class="chat-heading-actions">${headExtraActions}`);
     if (a.state !== 'online') {
-      chat = chat.replace(`${esc(a.name)} 待连接`, '发送已暂停')
-        .replace('当前草稿会保留，连接后可继续处理。','草稿和聊天记录已保留。');
+      chat = chat.replace(`${esc(a.name)} 待连接`, 'OpenWA 传输管道离线 · SCRM 引擎正常')
+        .replace('当前草稿会保留，连接后可继续处理。', '历史记录、头像与客户资料均永久保留；直接发送将自动存入 SCRM 待发队列（管道恢复自动重投），也可一键改发邮件。');
       const label = a.state === 'pending' ? '扫码绑定' : '重新连接';
-      chat = chat.replace('>重新连接</button>', `>${label}</button><a class="fid-btn slim" href="/numbers" data-nav="numbers">前往号码管理</a>`);
+      const emailFallbackBtn = !isGroup ? `<button type="button" class="fid-btn slim tint" data-action="openwaFallbackEmail" data-id="${esc(c.id)}">${icon('Mail')}改发邮件</button>` : '';
+      chat = chat.replace('>重新连接</button>', `>${label}</button>${emailFallbackBtn}<a class="fid-btn slim" href="/numbers" data-nav="numbers">前往号码管理</a>`);
     }
     const connBanner = openwaConnBannerHTML(c);
+    const outboxStrip = openwaOutboxStripHTML(c);
     const pinBanner = openwaPinnedBannerHTML(c);
     const blockBanner = isGroup ? '' : openwaBlockedBannerHTML(c);
     const mobUrgentRibbon = !isGroup && (h?.overdue || h?.recontact) && !mobCrmOpen
@@ -1372,6 +1426,7 @@
       : '';
     const topBanners = chatSearchBar + mobUrgentRibbon + connBanner + pinBanner + blockBanner;
     if (topBanners) chat = chat.replace('<div class="messages"', () => topBanners + '<div class="messages"');
+    if (outboxStrip) chat = chat.replace('<div class="composer', () => outboxStrip + '<div class="composer');
     if (isGroup) chat = chat.replace('<section class="chat-pane', '<section class="chat-pane is-group-chat');
     if (fid.waHideTranslations) {
       chat = chat.replace('<section class="chat-pane', '<section class="chat-pane is-hide-translations')
@@ -5737,12 +5792,39 @@
   send = function() {
     const c = selectedCustomer(), el = $('#composer-text');
     if (!c || !el) return;
-    if (account(c.account)?.state !== 'online') return toast('号码尚未连接，草稿会保留。');
     const text = el.value.trim(), held = openwaFiles.get(c.id);
     if (!text && !held) return;
+    const d = draft(c), outgoing = d.translated && d.source === text ? d.translated : text;
+    if (account(c.account)?.state !== 'online') {
+      if (held) return toast('号码尚未连接，附件暂不支持离线排队，草稿已保留。');
+      const digits = fidPhoneDigits(c.phone);
+      const to = c.waChat || (digits.length >= 7 ? digits + '@c.us' : '');
+      if (!to) return toast('这位客户没有可用的 WhatsApp 号码，请改发邮件。');
+      const reply = openwaReplyMap.get(c.id) || null;
+      const requestId = nextId('obx');
+      openwaCall('POST', 'outbox/enqueue', {
+        account: c.account,
+        to,
+        customerId: c.id,
+        text: outgoing,
+        requestId,
+        ...(reply?.id ? { quotedMessageId: reply.id } : {}),
+      }).then(ans => {
+        if (ans.status === 200 && ans.body?.ok) {
+          ui.drafts[c.id] = { text: '', translated: '', source: '' };
+          if (reply) openwaReplyMap.delete(c.id);
+          openwaLoadOutbox({ renderAfter: true }).catch(() => {});
+          persist();
+          openwaRefresh();
+          toast('OpenWA 管道离线，消息已存入 SCRM 待发队列（恢复后自动重投）。');
+        } else {
+          toast('号码尚未连接，入队失败，草稿已保留。');
+        }
+      });
+      return;
+    }
     openwaEmojiClose();
     openwaMentionClose();
-    const d = draft(c), outgoing = d.translated && d.source === text ? d.translated : text;
     // With files attached, the text is the caption of the first: they go out together.
     if (held) return openwaSendFiles(c, held, text, outgoing);
     // Any active outgoing message auto-cancels pending AI candidate ghost bubbles for this chat.
@@ -6169,6 +6251,21 @@
       if (e.active) toast(`WhatsApp 限制了 ${a.name} 的使用，请在手机上查看。`);
       return true;
     }
+    if (e.kind === 'outbox') {
+      openwaLoadOutbox({ renderAfter: true }).catch(() => {});
+      const c = data.customers.find(x => (e.customerId && x.id === e.customerId) || (x.account === a.id && x.waChat === e.chat));
+      if (c && e.messageId) {
+        const list = data.messages[c.id] ??= conversationMessages(c);
+        if (!list.some(m => m.wa === e.messageId)) {
+          const sentAt = openwaAfterHandoffAt(list, e.at || Date.now());
+          list.push({ id: nextId('m'), side: 'out', text: e.text || '', time: openwaClock(sentAt), at: sentAt, wa: e.messageId, request: e.requestId || '', status: 'sent' });
+          list.sort((x, y) => (x.at || 0) - (y.at || 0));
+          if (e.text) Object.assign(c, { preview: e.text, last: openwaClock(sentAt), lastAt: sentAt });
+          return true;
+        }
+      }
+      return false;
+    }
     if (e.kind === 'receipt') {
       const [, m] = openwaFindMessage(a.id, e.id);
       const order = ['sending', 'unknown', 'sent', 'delivered', 'read', 'played'];
@@ -6541,8 +6638,11 @@
               }
               if (applied) persist();
               openwaLoadSlotsMeta({ renderAfter: true }).catch(() => {});
+              openwaLoadOutbox({ renderAfter: true }).catch(() => {});
               openwaSyncPins(true).catch(() => {});
               openwaCall('POST', 'sync', {}).catch(() => {});
+            } else {
+              openwaLoadOutbox({ renderAfter: true }).catch(() => {});
             }
           }
           applied = true;
@@ -7067,14 +7167,46 @@
       if (submitBtn) submitBtn.disabled = true;
       setLabel('正在准备迁移…');
       try {
-        const res = await openwaExecuteMigrate({
-          fromAcc,
-          toAcc,
-          selectedCustomers,
-          insertDivider: Boolean($('#wa-mig-divider')?.checked),
-          unlinkOld: Boolean(unlinkBox?.checked && !unlinkBox.disabled),
-          onProgress: setLabel,
-        });
+        const useServerAtomicHandoff = mode === 'all' && Boolean($('#wa-mig-divider')?.checked);
+        let res;
+        if (useServerAtomicHandoff) {
+          setLabel('正在执行服务端原子无损交接…');
+          const apiRes = await openwaCall('POST', 'handoff-account', {
+            fromAccount: fromAcc.id,
+            toAccount: toAcc.id,
+          });
+          if (apiRes.status === 200 && apiRes.body?.ok) {
+            if (Boolean(unlinkBox?.checked && !unlinkBox.disabled) && fromAcc.linked) {
+              await openwaCall('POST', 'unlink', { account: fromAcc.id }).catch(() => {});
+            }
+            if (typeof window.WA_SITE?.reloadFullData === 'function') {
+              const fresh = await window.WA_SITE.reloadFullData();
+              if (fresh?.data) Object.assign(data, fresh.data);
+            }
+            close();
+            openwaOpenChat(toAcc.id);
+            toast(`服务端原子无损交接完成：合并 ${apiRes.body.merged || 0} 位、平移 ${apiRes.body.moved || 0} 位，待发队列自动切流 ${apiRes.body.outboxRerouted || 0} 条。`);
+            res = { ok: true };
+          } else {
+            res = await openwaExecuteMigrate({
+              fromAcc,
+              toAcc,
+              selectedCustomers,
+              insertDivider: Boolean($('#wa-mig-divider')?.checked),
+              unlinkOld: Boolean(unlinkBox?.checked && !unlinkBox.disabled),
+              onProgress: setLabel,
+            });
+          }
+        } else {
+          res = await openwaExecuteMigrate({
+            fromAcc,
+            toAcc,
+            selectedCustomers,
+            insertDivider: Boolean($('#wa-mig-divider')?.checked),
+            unlinkOld: Boolean(unlinkBox?.checked && !unlinkBox.disabled),
+            onProgress: setLabel,
+          });
+        }
         if (!res?.ok && submitBtn) {
           submitBtn.disabled = false;
           setLabel('重试保存迁移');
@@ -7188,6 +7320,43 @@
       persist();
       openwaRefresh();
       openwaDeliver(c, m);
+    },
+    openwaOutboxRetry: async id => {
+      if (!id) return;
+      const res = await openwaCall('POST', 'outbox/retry', { id });
+      await openwaLoadOutbox({ renderAfter: true });
+      if (res.status === 200 && res.body?.delivered) toast('待发消息已成功发出！');
+      else toast('管道尚未恢复，消息仍保留在 SCRM 待发队列中。');
+    },
+    openwaOutboxReroute: async (id, btn) => {
+      const targetAccount = btn?.dataset?.target || myAccounts().find(x => x.state === 'online')?.id || '';
+      if (!id || !targetAccount) return toast('当前没有可用的在线备用号。');
+      const res = await openwaCall('POST', 'outbox/retry', { id, targetAccount });
+      await openwaLoadOutbox({ renderAfter: true });
+      if (res.status === 200 && res.body?.delivered) toast('已切换在线号码并发送成功！');
+      else toast('已切换目标号码至待发队列，待连接稳定后自动发送。');
+    },
+    openwaOutboxCancel: async id => {
+      if (!id) return;
+      const res = await openwaCall('POST', 'outbox/cancel', { id });
+      if (res.status === 200) {
+        await openwaLoadOutbox({ renderAfter: true });
+        toast('已取消该条待发消息。');
+      }
+    },
+    openwaFallbackEmail: (id, btn) => {
+      const c = data.customers.find(x => x.id === id) || selectedCustomer();
+      const draftTxt = btn?.dataset?.obxText || ($('#composer-text')?.value || '').trim();
+      if (draftTxt && navigator.clipboard?.writeText) {
+        navigator.clipboard.writeText(draftTxt).catch(() => {});
+      }
+      if (c && typeof window.WA_CRM_V2?.openForLocalCustomer === 'function') {
+        window.WA_CRM_V2.openForLocalCustomer(c, { tab: 'email' });
+        if (draftTxt) toast('已打开客户邮件面板，草稿内容已复制到剪贴板可直接粘贴发送。');
+      } else {
+        navigate('emails');
+        if (draftTxt) toast('已切换至邮件管理，草稿内容已复制到剪贴板。');
+      }
     },
     openwaAttach:()=>{
       if (openwaIsMobile()) {

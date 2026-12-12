@@ -199,6 +199,7 @@
       : null;
 
     const st = state.shadowStatus || {};
+    const isLiveDocs = Boolean(st.pgLiveDocs || st.mode === 'wave_m2_m3_pg_live');
     const last = st.lastSync || null;
     const parity = last?.parity || null;
     const driftCount = parity ? Number(parity.driftCount || 0) : null;
@@ -280,26 +281,26 @@
             <div class="v3-gov-field full"><label>继承老空间的静态长哈希令牌（可选，支持空格/逗号分隔多个）</label><input name="inheritTokens" id="v3-inherit-token-input" placeholder="粘贴上方「查看静态令牌」获取的 wstk_... 长哈希令牌"></div>
           </div>
           <div class="v3-gov-actions">
-            <button type="submit" class="v3-gov-btn primary">预建 V3 独立空间并无缝继承</button>
-            <span style="font-size:12px;color:#64748b">Wave M1 影子治理期：令牌与继承关系落库 PostgreSQL 16 真源，Wave M2 切流后自动生效</span>
+            <button type="submit" class="v3-gov-btn primary">${isLiveDocs ? '新建 V3 独立空间并无缝继承' : '预建 V3 独立空间并无缝继承'}</button>
+            <span style="font-size:12px;color:#64748b">${isLiveDocs ? 'PostgreSQL 16 实时真源已切流：令牌继承与内核级 RLS 即时生效，零数据复制' : 'Wave M1 影子治理期：令牌与继承关系落库 PostgreSQL 16 真源，Wave M2 切流后自动生效'}</span>
           </div>
         </form>`;
 
     host.innerHTML = `
       <div class="v3-gov-hd">
         <div>
-          <h3 class="v3-gov-title">V3 空间令牌治理与 PostgreSQL 影子真源台 <span class="v3-gov-badge">Wave M1 影子运行 · 内核级 RLS</span></h3>
-          <p class="v3-gov-sub">每个子站空间在初始化时生成不可变 256 位静态长哈希令牌（AES-256-GCM 加密存库，仅主管/管理员可见）。当前线上实时读写仍由 SQLite 稳定承载，PostgreSQL 16 持续零中断影子对账。</p>
+          <h3 class="v3-gov-title">${isLiveDocs ? 'V3 空间令牌治理与 PostgreSQL 实时真源台' : 'V3 空间令牌治理与 PostgreSQL 影子真源台'} <span class="v3-gov-badge">${isLiveDocs ? 'Wave M2/M3 实时真源 · 无状态子站 · 内核级 RLS' : 'Wave M1 影子运行 · 内核级 RLS'}</span></h3>
+          <p class="v3-gov-sub">${isLiveDocs ? '子站工作区文档已全面切流至 PostgreSQL 16 单一真源（0 本地子站 site-*.db 依赖）。每个空间初始化时生成不可变 256 位静态长哈希令牌（AES-256-GCM 加密），新人凭令牌 0 复制实时继承历史聊天与 CRM 权限，随时单键收回。' : '每个子站空间在初始化时生成不可变 256 位静态长哈希令牌（AES-256-GCM 加密存库，仅主管/管理员可见）。当前线上实时读写仍由 SQLite 稳定承载，PostgreSQL 16 持续零中断影子对账。'}</p>
         </div>
         <div class="v3-gov-hd-actions">
-          <button type="button" class="v3-gov-btn primary" data-v3-shadow-sync="1" ${state.syncing ? 'disabled' : ''}>${state.syncing ? '正在热快照对账…' : '立即影子对账'}</button>
+          <button type="button" class="v3-gov-btn primary" data-v3-shadow-sync="1" ${state.syncing ? 'disabled' : ''}>${state.syncing ? '正在热快照对账…' : (isLiveDocs ? '立即全库对账' : '立即影子对账')}</button>
           <button type="button" class="v3-gov-btn" data-v3-reload="1" ${state.loading ? 'disabled' : ''}>刷新治理态</button>
         </div>
       </div>
       <div class="v3-gov-shadow-strip" data-v3-shadow-strip="1">
         <div class="v3-gov-shadow-meta">
           <span class="v3-gov-dot ${dotCls}"></span>
-          <span>PostgreSQL ${esc(st.pgVersion || '16')} · <b>只读影子模式（线上无切换）</b></span>
+          <span>PostgreSQL ${esc(st.pgVersion || '16')} · <b>${isLiveDocs ? '实时真源模式（子站无状态 + 令牌继承实时生效）' : '只读影子模式（线上无切换）'}</b></span>
           ${parityBadge}
           <span>最近对账：<b>${esc(fmtTime(last?.at))}</b>${last?.durationMs ? ` (${last.durationMs}ms)` : ''}</span>
           ${avatarInfo ? `<span>${avatarInfo}</span>` : ''}

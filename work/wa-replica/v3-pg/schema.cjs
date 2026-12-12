@@ -36,6 +36,7 @@ const TENANT_TABLES = [
   'v3_wa_seen_messages',
   'v3_wa_sent',
   'v3_wa_stickers',
+  'v3_wa_outbox',
 ];
 
 const ADMIN_ONLY_TABLES = [
@@ -566,6 +567,30 @@ async function initV3Schema(adminPool, { appPassword = process.env.WA_SCRM_V3_PG
         used_at BIGINT NOT NULL DEFAULT 0,
         PRIMARY KEY (workspace_uid, id)
       );
+
+      -- Durable WhatsApp Outbox (OpenWA low-availability transport decoupling)
+      CREATE TABLE IF NOT EXISTS v3_wa_outbox (
+        workspace_uid TEXT NOT NULL REFERENCES v3_workspaces(workspace_uid) ON DELETE CASCADE,
+        id TEXT NOT NULL,
+        account_id TEXT NOT NULL,
+        chat_id TEXT NOT NULL,
+        customer_id TEXT NOT NULL DEFAULT '',
+        text TEXT NOT NULL,
+        request_id TEXT NOT NULL,
+        quoted_message_id TEXT NOT NULL DEFAULT '',
+        mentions_json JSONB NOT NULL DEFAULT '[]'::jsonb,
+        status TEXT NOT NULL DEFAULT 'queued' CHECK (status IN ('queued', 'sending', 'sent', 'failed', 'cancelled')),
+        attempts INTEGER NOT NULL DEFAULT 0,
+        last_error TEXT NOT NULL DEFAULT '',
+        message_id TEXT NOT NULL DEFAULT '',
+        created_by TEXT NOT NULL DEFAULT '',
+        created_at BIGINT NOT NULL DEFAULT 0,
+        updated_at BIGINT NOT NULL DEFAULT 0,
+        sent_at BIGINT NOT NULL DEFAULT 0,
+        PRIMARY KEY (workspace_uid, id),
+        UNIQUE (workspace_uid, request_id)
+      );
+      CREATE INDEX IF NOT EXISTS idx_v3_wa_outbox_status ON v3_wa_outbox(workspace_uid, status, account_id, created_at);
 
       -- PII Governance, Shared Libraries & Sync State
       CREATE TABLE IF NOT EXISTS v3_wa_chat_aliases (

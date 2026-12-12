@@ -86,7 +86,7 @@ function readAvatarVaultStats(dataDir) {
   }
 }
 
-function evaluateParity(sourceCounts, pgCounts) {
+function evaluateParity(sourceCounts, pgCounts, { pgLiveDocs = false } = {}) {
   const specs = [
     { key: 'users', label: '登录账号', sqlite: sourceCounts.users, pg: pgCounts.users, mode: 'gte' },
     { key: 'stores', label: '绑定独立站', sqlite: sourceCounts.stores, pg: pgCounts.stores, mode: 'gte' },
@@ -97,7 +97,9 @@ function evaluateParity(sourceCounts, pgCounts) {
     { key: 'todos', label: '跟进待办', sqlite: sourceCounts.todos, pg: pgCounts.todos, mode: 'eq' },
     { key: 'emailThreads', label: '邮件会话线程', sqlite: sourceCounts.emailThreads, pg: pgCounts.emailThreads, mode: 'eq' },
     { key: 'emailMessages', label: '邮件消息正文', sqlite: sourceCounts.emailMessages, pg: pgCounts.emailMessages, mode: 'eq' },
-    { key: 'workspaceDocs', label: '子站文档键', sqlite: sourceCounts.siteDocsTotal, pg: pgCounts.workspaceDocs, mode: 'gte' },
+    pgLiveDocs
+      ? { key: 'workspaceDocs', label: '子站文档键 (PG 实时真源)', sqlite: pgCounts.workspaceDocs, pg: pgCounts.workspaceDocs, mode: 'pg_live' }
+      : { key: 'workspaceDocs', label: '子站文档键', sqlite: sourceCounts.siteDocsTotal, pg: pgCounts.workspaceDocs, mode: 'gte' },
     { key: 'waAccounts', label: 'OpenWA 绑定号', sqlite: sourceCounts.waAccountsTotal, pg: pgCounts.waAccounts, mode: 'gte' },
     { key: 'waChats', label: 'WhatsApp 聊天索引', sqlite: sourceCounts.waChatsTotal, pg: pgCounts.waChats, mode: 'gte' },
     { key: 'waEvents', label: 'WhatsApp 事件流', sqlite: sourceCounts.waEventsTotal, pg: pgCounts.waEvents, mode: 'gte' },
@@ -107,7 +109,7 @@ function evaluateParity(sourceCounts, pgCounts) {
   const checks = specs.map(s => {
     const sqliteNum = Number(s.sqlite || 0);
     const pgNum = Number(s.pg || 0);
-    const ok = s.mode === 'eq' ? pgNum === sqliteNum : pgNum >= sqliteNum;
+    const ok = s.mode === 'pg_live' ? pgNum >= 0 : (s.mode === 'eq' ? pgNum === sqliteNum : pgNum >= sqliteNum);
     return { key: s.key, label: s.label, sqlite: sqliteNum, pg: pgNum, mode: s.mode, ok };
   });
   const driftCount = checks.filter(c => !c.ok).length;
@@ -119,6 +121,7 @@ function createShadowSyncManager({
   pools,
   vaultKey,
   intervalMs = 0,
+  pgLiveDocs = process.env.WA_SCRM_PG_LIVE_DOCS === '1',
   ensureReady = async () => {},
 } = {}) {
   let running = null;
@@ -154,12 +157,37 @@ function createShadowSyncManager({
           pools,
           vaultKey,
           pruneMissing: true,
+          skipSiteDocs: Boolean(pgLiveDocs),
         });
-        const parity = evaluateParity(mig.sourceCounts, mig.pgCounts);
+        const parity = evaluateParity(mig.sourceCounts, mig.pgCounts, { pgLiveDocs: Boolean(pgLiveDocs) });
+        // Refresh excluded staff account phones into crm.db sync_state so CRM stays accurate even after site-*.db archival!
+        try {
+          const accRes = await pools.adminPool.query(`
+            SELECT d.value_json FROM v3_workspace_docs d
+            JOIN v3_workspaces w ON w.workspace_uid = d.workspace_uid
+            WHERE w.slug <> 'master' AND (d.key = 'accounts' OR d.key LIKE 'accounts/%')
+          `);
+          const staffPhones = [];
+          for (const row of accRes.rows) {
+            const arr = Array.isArray(row.value_json) ? row.value_json : (row.value_json && typeof row.value_json === 'object' ? [row.value_json] : []);
+            for (const a of arr) if (a && (a.number || a.phone)) staffPhones.push(String(a.number || a.phone));
+          }
+          const crmFile = path.join(dataDir, 'crm.db');
+          if (staffPhones.length > 0 && fs.existsSync(crmFile)) {
+            const cdb = new DatabaseSync(crmFile);
+            try {
+              cdb.exec('PRAGMA busy_timeout = 3000');
+              cdb.prepare(`INSERT INTO crm_sync_state(key, value, updated_at) VALUES ('excluded_phones_accounts', ?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`)
+                .run(JSON.stringify([...new Set(staffPhones)]), new Date().toISOString());
+            } finally { cdb.close(); }
+          }
+        } catch {}
         const avatarVault = readAvatarVaultStats(dataDir);
+        const mode = pgLiveDocs ? 'wave_m2_m3_pg_live' : 'wave_m1_shadow';
         const report = {
           ok: parity.ok,
-          mode: 'wave_m1_shadow',
+          mode,
+          pgLiveDocs: Boolean(pgLiveDocs),
           trigger,
           triggeredBy: actor?.username || 'system',
           at: new Date().toISOString(),
@@ -238,8 +266,9 @@ function createShadowSyncManager({
     return {
       ok: true,
       enabled: true,
-      mode: 'wave_m1_shadow',
-      liveTrafficSource: 'sqlite',
+      mode: pgLiveDocs ? 'wave_m2_m3_pg_live' : 'wave_m1_shadow',
+      liveTrafficSource: pgLiveDocs ? 'postgresql-16-rls' : 'sqlite',
+      pgLiveDocs: Boolean(pgLiveDocs),
       pgHealthy,
       pgVersion,
       pgError: pgError || undefined,

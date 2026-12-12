@@ -87,7 +87,7 @@ function extractPhoneFromWaChat(chatId) {
   return digits.length >= 7 ? `+${digits}` : '';
 }
 
-async function migrateSnapshotToPg({ snapshotDir, pools, vaultKey, pruneMissing = false }) {
+async function migrateSnapshotToPg({ snapshotDir, pools, vaultKey, pruneMissing = false, skipSiteDocs = false }) {
   const ro = name => {
     const p = path.join(snapshotDir, name);
     return fs.existsSync(p) ? new DatabaseSync(p, { readOnly: true }) : null;
@@ -804,51 +804,55 @@ async function migrateSnapshotToPg({ snapshotDir, pools, vaultKey, pruneMissing 
       }
 
       // 6. Migrate ALL site-*.db (master + 6 sub-sites) -> v3_workspace_docs / saves / save_ids
-      for (const f of siteFiles) {
-        const slug = f.slice('site-'.length, -'.db'.length);
-        const wsUid = slugToWsUid.get(slug);
-        if (!wsUid) continue;
-        const sdb = ro(f);
-        try {
-          const docs = sdb.prepare('SELECT key, json FROM doc').all();
-          const saves = sdb.prepare('SELECT version, at, by, keys FROM saves').all();
-          const saveIds = sdb.prepare('SELECT id, version FROM save_ids').all();
-          sourceCounts.siteDocsTotal += docs.length;
-          sourceCounts.siteSavesTotal += saves.length;
-          for (const d of docs) {
-            const cleanJson = safePgJsonString(d.json, null);
-            await client.query(
-              `INSERT INTO v3_workspace_docs(workspace_uid, key, value_json, updated_at)
-               VALUES ($1, $2, $3::jsonb, NOW())
-               ON CONFLICT(workspace_uid, key) DO UPDATE SET value_json = EXCLUDED.value_json, updated_at = NOW()`,
-              [wsUid, cleanPgText(d.key), cleanJson]
-            );
+      // In Wave M2B/M3 (`skipSiteDocs: true`), PostgreSQL `v3_workspace_docs` IS the live write source of truth:
+      // NEVER overwrite live PG docs from archived/legacy SQLite `site-*.db` files!
+      if (!skipSiteDocs) {
+        for (const f of siteFiles) {
+          const slug = f.slice('site-'.length, -'.db'.length);
+          const wsUid = slugToWsUid.get(slug);
+          if (!wsUid) continue;
+          const sdb = ro(f);
+          try {
+            const docs = sdb.prepare('SELECT key, json FROM doc').all();
+            const saves = sdb.prepare('SELECT version, at, by, keys FROM saves').all();
+            const saveIds = sdb.prepare('SELECT id, version FROM save_ids').all();
+            sourceCounts.siteDocsTotal += docs.length;
+            sourceCounts.siteSavesTotal += saves.length;
+            for (const d of docs) {
+              const cleanJson = safePgJsonString(d.json, null);
+              await client.query(
+                `INSERT INTO v3_workspace_docs(workspace_uid, key, value_json, updated_at)
+                 VALUES ($1, $2, $3::jsonb, NOW())
+                 ON CONFLICT(workspace_uid, key) DO UPDATE SET value_json = EXCLUDED.value_json, updated_at = NOW()`,
+                [wsUid, cleanPgText(d.key), cleanJson]
+              );
+            }
+            if (pruneMissing && docs.length > 0) {
+              const validDocKeys = docs.map(d => cleanPgText(d.key));
+              await client.query(
+                `DELETE FROM v3_workspace_docs WHERE workspace_uid = $1 AND NOT (key = ANY($2::text[]))`,
+                [wsUid, validDocKeys]
+              );
+            }
+            for (const sv of saves) {
+              await client.query(
+                `INSERT INTO v3_workspace_saves(workspace_uid, version, at, by, keys)
+                 VALUES ($1, $2, COALESCE($3::timestamptz, NOW()), $4, $5)
+                 ON CONFLICT(workspace_uid, version) DO NOTHING`,
+                [wsUid, Number(sv.version), safeTs(sv.at), sv.by || '', sv.keys || '']
+              );
+            }
+            for (const sid of saveIds) {
+              await client.query(
+                `INSERT INTO v3_workspace_save_ids(workspace_uid, save_id, version)
+                 VALUES ($1, $2, $3)
+                 ON CONFLICT(workspace_uid, save_id) DO NOTHING`,
+                [wsUid, sid.id, Number(sid.version)]
+              );
+            }
+          } finally {
+            sdb.close();
           }
-          if (pruneMissing && docs.length > 0) {
-            const validDocKeys = docs.map(d => cleanPgText(d.key));
-            await client.query(
-              `DELETE FROM v3_workspace_docs WHERE workspace_uid = $1 AND NOT (key = ANY($2::text[]))`,
-              [wsUid, validDocKeys]
-            );
-          }
-          for (const sv of saves) {
-            await client.query(
-              `INSERT INTO v3_workspace_saves(workspace_uid, version, at, by, keys)
-               VALUES ($1, $2, COALESCE($3::timestamptz, NOW()), $4, $5)
-               ON CONFLICT(workspace_uid, version) DO NOTHING`,
-              [wsUid, Number(sv.version), safeTs(sv.at), sv.by || '', sv.keys || '']
-            );
-          }
-          for (const sid of saveIds) {
-            await client.query(
-              `INSERT INTO v3_workspace_save_ids(workspace_uid, save_id, version)
-               VALUES ($1, $2, $3)
-               ON CONFLICT(workspace_uid, save_id) DO NOTHING`,
-              [wsUid, sid.id, Number(sid.version)]
-            );
-          }
-        } finally {
-          sdb.close();
         }
       }
 

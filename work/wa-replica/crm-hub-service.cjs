@@ -1578,19 +1578,39 @@ function createCrmHubService(db, opts = {}) {
     return { rootId, memberIds, links };
   }
 
+  function getUserAllowedSites(user) {
+    if (!user) return [];
+    const list = [];
+    if (user.site) list.push(String(user.site).trim().toLowerCase());
+    if (Array.isArray(user.grantedSites)) {
+      for (const s of user.grantedSites) {
+        const clean = String(s || '').trim().toLowerCase();
+        if (clean) list.push(clean);
+      }
+    }
+    return Array.from(new Set(list));
+  }
+
   function getUserBoundStoreIds(user) {
     if (!user) return [];
     if (user.role === 'tech') return [];
     if (user.role === 'admin' || user.role === 'supervisor') return null; // full access
     const explicit = db.prepare(`SELECT store_id FROM crm_user_store_bindings WHERE username = ?`).all(user.username).map((r) => r.store_id);
-    if (explicit.length > 0) return explicit;
-    const site = String(user.site || '').trim().toLowerCase();
+    const allowedSites = getUserAllowedSites(user);
     const uname = String(user.username || '').trim().toLowerCase();
-    const derived = db.prepare(`
-      SELECT store_id FROM crm_stores
-      WHERE lower(assigned_site) IN (?, ?) OR lower(media_buyer) IN (?, ?)
-    `).all(site, uname, site, uname).map((r) => r.store_id);
-    return Array.from(new Set(derived));
+    const keys = Array.from(new Set([...allowedSites, uname].filter(Boolean)));
+    let derived = [];
+    if (keys.length > 0) {
+      const kph = keys.map(() => '?').join(', ');
+      derived = db.prepare(`
+        SELECT store_id FROM crm_stores
+        WHERE lower(assigned_site) IN (${kph}) OR lower(media_buyer) IN (${kph})
+      `).all(...keys, ...keys).map((r) => r.store_id);
+    }
+    // If agent holds inherited V3 workspaces, union explicit + inherited derived stores; otherwise keep explicit precedence
+    const hasInherited = Array.isArray(user.grantedSites) && user.grantedSites.some((s) => String(s || '').trim().toLowerCase() !== String(user.site || '').trim().toLowerCase());
+    if (explicit.length > 0 && !hasInherited) return explicit;
+    return Array.from(new Set([...explicit, ...derived]));
   }
 
   function setUserBoundStoreIds(username, storeIds) {
@@ -1623,12 +1643,14 @@ function createCrmHubService(db, opts = {}) {
       if (hitStore) return true;
     }
 
-    if (user.site) {
+    const allowedSites = getUserAllowedSites(user);
+    if (allowedSites.length > 0) {
+      const sph = allowedSites.map(() => '?').join(', ');
       const hitWa = db.prepare(`
         SELECT 1 FROM crm_wa_touchpoints
-        WHERE customer_id IN (${ph}) AND site_id = ?
+        WHERE customer_id IN (${ph}) AND lower(site_id) IN (${sph})
         LIMIT 1
-      `).get(...memberIds, user.site);
+      `).get(...memberIds, ...allowedSites);
       if (hitWa) return true;
     }
 
@@ -3780,7 +3802,7 @@ function createCrmHubService(db, opts = {}) {
     }
     const vm = getViewerMode(user);
     const boundSet = vm.isCrossIsolated ? getAgentBoundStoreSet(user) : null;
-    const mySiteLow = String(user?.site || '').trim().toLowerCase();
+    const allowedSiteSet = new Set(getUserAllowedSites(user));
     const myAgentKey = user?.role === 'agent' ? agentKeyOf(user) : '';
 
     const { rootId, memberIds, links } = resolveCluster(customerId);
@@ -3812,15 +3834,15 @@ function createCrmHubService(db, opts = {}) {
     // Option 1A: strict single-agent store isolation for agents
     const touchpoints = boundSet ? allTouchpoints.filter((tp) => boundSet.has(tp.store_id)) : allTouchpoints;
     const waTouchpoints = vm.isCrossIsolated
-      ? allWaTouchpoints.filter((w) => mySiteLow && String(w.site_id || '').trim().toLowerCase() === mySiteLow)
+      ? allWaTouchpoints.filter((w) => allowedSiteSet.has(String(w.site_id || '').trim().toLowerCase()))
       : allWaTouchpoints;
     const fingerprints = boundSet ? allFingerprints.filter((f) => boundSet.has(f.store_id)) : allFingerprints;
     const orders = boundSet ? allOrders.filter((o) => isOrderVisibleInAgentScope(o, boundSet, user)) : allOrders;
     const legacyManualOrders = vm.isCrossIsolated
-      ? allLegacyManualOrders.filter((l) => mySiteLow && String(l.source_site || '').trim().toLowerCase() === mySiteLow)
+      ? allLegacyManualOrders.filter((l) => allowedSiteSet.has(String(l.source_site || '').trim().toLowerCase()))
       : allLegacyManualOrders;
     const todos = vm.isCrossIsolated
-      ? allTodos.filter((t) => (boundSet && boundSet.has(t.store_id)) || (mySiteLow && String(t.assigned_site || '').trim().toLowerCase() === mySiteLow))
+      ? allTodos.filter((t) => (boundSet && boundSet.has(t.store_id)) || allowedSiteSet.has(String(t.assigned_site || '').trim().toLowerCase()))
       : allTodos;
     const timeline = vm.isCrossIsolated
       ? allTimeline.filter((e) => {
@@ -4121,7 +4143,7 @@ function createCrmHubService(db, opts = {}) {
     if (!user || user.role === 'tech') throw Object.assign(new Error('Forbidden'), { status: 403 });
     const vm = getViewerMode(user);
     const boundSet = vm.isCrossIsolated ? getAgentBoundStoreSet(user) : null;
-    const mySiteLow = String(user.site || '').trim().toLowerCase();
+    const allowedSiteSet = new Set(getUserAllowedSites(user));
 
     const q = String(filters.q || '').trim().toLowerCase();
     const filterKind = String(filters.filter || 'all');
@@ -4171,10 +4193,10 @@ function createCrmHubService(db, opts = {}) {
       const touchpoints = boundSet ? allTouchpoints.filter((t) => boundSet.has(t.store_id)) : allTouchpoints;
       const fingerprints = boundSet ? allFingerprints.filter((f) => boundSet.has(f.store_id)) : allFingerprints;
       const waTps = vm.isCrossIsolated
-        ? allWaTps.filter((w) => mySiteLow && String(w.site_id || '').trim().toLowerCase() === mySiteLow)
+        ? allWaTps.filter((w) => allowedSiteSet.has(String(w.site_id || '').trim().toLowerCase()))
         : allWaTps;
       const activeTodos = vm.isCrossIsolated
-        ? allActiveTodos.filter((t) => (boundSet && boundSet.has(t.store_id)) || (mySiteLow && String(t.assigned_site || '').trim().toLowerCase() === mySiteLow))
+        ? allActiveTodos.filter((t) => (boundSet && boundSet.has(t.store_id)) || allowedSiteSet.has(String(t.assigned_site || '').trim().toLowerCase()))
         : allActiveTodos;
       const orderRows = boundSet ? allOrderRows.filter((o) => isOrderVisibleInAgentScope(o, boundSet, user)) : allOrderRows;
 
@@ -5173,17 +5195,19 @@ function createCrmHubService(db, opts = {}) {
         LIMIT 200
       `).all(status);
     } else {
+      const allowedSites = getUserAllowedSites(user);
       const storeConds = boundStores.length > 0 ? `t.store_id IN (${boundStores.map(() => '?').join(', ')})` : '0';
+      const siteConds = allowedSites.length > 0 ? `lower(t.assigned_site) IN (${allowedSites.map(() => '?').join(', ')})` : '0';
       rows = db.prepare(`
         SELECT t.*, c.name AS customer_name, c.primary_phone, c.primary_email,
                o.recovery_mail_status, o.recovery_mail_stage, o.recovery_mail_sent_at, o.recovery_mail_clicked_at, o.recovery_mail_meta_json
         FROM crm_todos t
         JOIN crm_customers c ON c.id = t.customer_id
         LEFT JOIN scrm_orders_mirror o ON o.oms_order_id = t.ref_order_id
-        WHERE t.status = ? AND (${storeConds} OR t.assigned_site = ?)
+        WHERE t.status = ? AND (${storeConds} OR ${siteConds})
         ORDER BY CASE t.priority WHEN 'urgent' THEN 0 WHEN 'high' THEN 1 ELSE 2 END, t.created_at DESC
         LIMIT 200
-      `).all(status, ...boundStores, user.site || '');
+      `).all(status, ...boundStores, ...allowedSites);
     }
     const vm = getViewerMode(user);
     return rows.map((r) => ({

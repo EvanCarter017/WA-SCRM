@@ -7324,3 +7324,77 @@ dialog.crm2-picker-dialog::backdrop { background:rgba(15,23,42,.46); backdrop-fi
 .ms-slot-row-left { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; font-size: 12.5px; }
 .ms-slot-quota-bar { display: flex; align-items: flex-end; gap: 10px; flex-wrap: wrap; padding: 10px 12px; border-radius: 9px; border: 1px solid #dde5f0; background: #ffffff; }
 .ms-slot-quota-bar label { display: flex; flex-direction: column; gap: 4px; font-size: 12px; color: #334155; font-weight: 500; }
+
+/* Wave M2A: Durable Outbox Strip & OpenWA Low-Availability Pipe Resilience */
+.wa-outbox-strip {
+  margin: 0 12px 6px;
+  padding: 8px 12px;
+  border-radius: 10px;
+  background: #fffbeb;
+  border: 1px solid #fde68a;
+  font-size: 12px;
+  color: #78350f;
+}
+.wa-obx-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 6px;
+}
+.wa-obx-head span {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.wa-obx-head small {
+  color: #92400e;
+  font-weight: 400;
+}
+.wa-obx-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 5px 8px;
+  border-radius: 7px;
+  background: #ffffff;
+  border: 1px solid #fef3c7;
+  margin-top: 4px;
+  flex-wrap: wrap;
+}
+.wa-obx-main {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+  flex: 1;
+}
+.wa-obx-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 7px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  white-space: nowrap;
+  background: #fef3c7;
+  color: #b45309;
+}
+.wa-obx-badge.is-fail {
+  background: #fee2e2;
+  color: #b91c1c;
+}
+.wa-obx-text {
+  color: #1e293b;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 420px;
+}
+.wa-obx-ops {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex-wrap: wrap;
+}

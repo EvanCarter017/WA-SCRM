@@ -941,14 +941,21 @@ function techCookieHeader(req, token, maxAgeSeconds) {
 // The cookie that names an employee's sub-site, for as long as a session lasts at most; anyone else's is taken away.
 const siteCookie = (req, user) => (user?.role === 'agent' && SITE_ID.test(String(user.site || '')) ? cookieHeader(req, user.site, 30 * 24 * 60 * 60, SITE_COOKIE) : cookieHeader(req, '', 0, SITE_COOKIE));
 
-function create({ dir, siteId = 'default', now, workspaces = null }) {
+function create({ dir, siteId = 'default', now, workspaces = null, pgBridge: injectedPgBridge = null }) {
   const openwaFetch = arguments[0]?.openwaFetch || null;
   if (!SITE_ID.test(siteId)) throw new Error('WA_SCRM_SITE_ID must be lower-case letters, digits and hyphens');
   // The databases hold password hashes and customer data: every file this process creates from now on is private.
   process.umask(0o077);
   fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
   const auth = openAuth(path.join(dir, 'auth.db'), { now });
-  const data = openData(path.join(dir, `site-${siteId}.db`), { now });
+  const pgBridge = injectedPgBridge || ((process.env.WA_SCRM_PG_URL || process.env.WA_SCRM_V3_PG_APP_URL)
+    ? require('./v3-pg/pg-doc-bridge.cjs').createPgDocBridge({
+        initSchema: siteId === 'master' || siteId === 'default',
+      })
+    : { configured: false, liveDocs: false, async close() {} });
+  const usePgLiveDocs = Boolean(pgBridge?.configured && pgBridge?.liveDocs);
+  // Wave M3 Stateless Sub-Sites: when PG16 live docs is enabled, do NOT open or create local site-<id>.db!
+  const data = usePgLiveDocs ? null : openData(path.join(dir, `site-${siteId}.db`), { now });
   const ssoOidc = createSsoOidc({ dir, now: () => (typeof now === 'function' ? now() : Date.now()), fetchImpl: arguments[0]?.ssoFetch || globalThis.fetch });
   function publicOrigin(req) {
     const secure = process.env.WA_SCRM_COOKIE_SECURE === '1' || req.headers['x-forwarded-proto'] === 'https';
@@ -972,11 +979,44 @@ function create({ dir, siteId = 'default', now, workspaces = null }) {
     if (!s || !s.startsWith('/') || s.startsWith('//') || s.startsWith('/tech') || /[\r\n\\]/.test(s)) return '/';
     return s.slice(0, 200);
   };
-  // Team public assets live exclusively in site-master.db so sub-site databases are never touched by managers.
-  let sharedStore = siteId === 'master' ? data : null;
+  // Team public assets live exclusively in site-master.db (or PG 'master' workspace when PG live docs is active).
+  let sharedStore = (!usePgLiveDocs && siteId === 'master') ? data : null;
   function sharedData() {
+    if (usePgLiveDocs) return null;
     if (!sharedStore) sharedStore = openData(path.join(dir, 'site-master.db'), { now });
     return sharedStore;
+  }
+  async function readSharedDoc(fields) {
+    if (usePgLiveDocs) return pgBridge.readSystemDoc('master', fields, { autoCreate: true });
+    return sharedData().read(fields);
+  }
+  async function writeSharedDoc(payload) {
+    if (usePgLiveDocs) return pgBridge.writeSystemDoc('master', payload);
+    return sharedData().write(payload);
+  }
+  async function purgeSharedDoc(payload) {
+    if (usePgLiveDocs) return pgBridge.purgeSystemField('master', payload);
+    return sharedData().purge(payload);
+  }
+  async function readDocInternal(fields = null) {
+    if (usePgLiveDocs) return pgBridge.readSystemDoc(siteId, fields, { autoCreate: true });
+    return data.read(fields);
+  }
+  async function writeDocInternal(payload) {
+    if (usePgLiveDocs) return pgBridge.writeSystemDoc(siteId, payload);
+    return data.write(payload);
+  }
+  function refreshExcludedAccountsInCrm(phones) {
+    try {
+      const crmFile = path.join(dir, 'crm.db');
+      if (!phones.length || !fs.existsSync(crmFile)) return;
+      const cdb = new DatabaseSync(crmFile);
+      try {
+        cdb.exec('PRAGMA busy_timeout = 3000');
+        cdb.prepare(`INSERT INTO crm_sync_state(key, value, updated_at) VALUES ('excluded_phones_accounts', ?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`)
+          .run(JSON.stringify([...new Set(phones)]), new Date().toISOString());
+      } finally { cdb.close(); }
+    } catch {}
   }
   let materialsStore = null;
   function materialsData() {
@@ -1008,8 +1048,16 @@ function create({ dir, siteId = 'default', now, workspaces = null }) {
   const OPENWA_REFRESH_COOLDOWN_MS = 15000;
   const openwaMonitorInflight = new Map();
   let openwaLastOkRefreshAt = 0;
-  // Read-only sub-site document assembly compatible with split (customers/*, chatArchives/*, messages/*) and legacy keys.
-  function readSubsiteDocReadOnly(id, fields = null) {
+  // Read-only sub-site document assembly compatible with PG16 live docs and legacy SQLite site-*.db.
+  async function readSubsiteDocReadOnly(id, fields = null) {
+    if (usePgLiveDocs) {
+      const doc = await pgBridge.readSystemDoc(id, fields, { autoCreate: false });
+      if (Array.isArray(doc?.data?.customers) && doc.data.customers.length) {
+        const gradeOverlay = loadCrmGradeOverlay(dir);
+        if (gradeOverlay) applyCrmGradeOverlay(doc.data.customers, gradeOverlay, id);
+      }
+      return doc;
+    }
     const siteFile = path.join(dir, `site-${id}.db`);
     if (!fs.existsSync(siteFile)) return { version: 0, data: {} };
     let sdb = null;
@@ -1043,8 +1091,8 @@ function create({ dir, siteId = 'default', now, workspaces = null }) {
       try { sdb?.close(); } catch {}
     }
   }
-  // Read-only cross-site summary compatible with both split (customers/<id>) and legacy monolithic doc rows.
-  function readSiteSnapshot(id, tzOffset) {
+  // Read-only cross-site summary compatible with PG16 live docs and legacy SQLite site-*.db.
+  async function readSiteSnapshot(id, tzOffset) {
     const t = currentTime();
     const result = {
       waStatus: 'unlinked',
@@ -1073,14 +1121,39 @@ function create({ dir, siteId = 'default', now, workspaces = null }) {
     const todayLocal = lcLocalDateStr(t, tzOffset);
     const dayStartMs = lcTaskStartMs(todayLocal, tzOffset);
     const siteFile = path.join(dir, `site-${id}.db`);
-    if (fs.existsSync(siteFile)) {
+    let hasSiteDoc = false;
+    const customers = [];
+    let tasks = [], accounts = [];
+    const messages = new Map();
+    if (usePgLiveDocs) {
+      try {
+        const pgDoc = await pgBridge.readSystemDoc(id, ['customers', 'tasks', 'accounts', 'messages', 'priceList', 'ai'], { autoCreate: false });
+        const d = pgDoc?.data || {};
+        if (pgDoc?.version > 0 || Object.keys(d).length > 0) {
+          hasSiteDoc = true;
+          if (Array.isArray(d.customers)) customers.push(...d.customers);
+          if (Array.isArray(d.tasks)) tasks = d.tasks;
+          if (Array.isArray(d.accounts)) accounts = d.accounts;
+          if (d.messages && typeof d.messages === 'object') {
+            for (const [cid, list] of Object.entries(d.messages)) if (Array.isArray(list)) messages.set(cid, list);
+          }
+          if (d.priceList && Array.isArray(d.priceList.rows) && d.priceList.rows.length) {
+            result.priceListSummary = { file: String(d.priceList.file || ''), rows: d.priceList.rows.length, currency: String(d.priceList.currency || '') };
+          }
+          if (d.ai && Array.isArray(d.ai.personas) && d.ai.personas.length) {
+            result.personasSummary = { count: d.ai.personas.length, names: d.ai.personas.slice(0, 5).map(p => String(p?.name || '')).filter(Boolean) };
+          }
+        }
+      } catch (err) {
+        result.snapshotError = true;
+        console.error(`site overview pg error site=${id} error=${err?.code || err?.name || 'unknown'}`);
+      }
+    } else if (fs.existsSync(siteFile)) {
       let sdb = null;
       try {
         sdb = new DatabaseSync(siteFile, { readOnly: true });
         sdb.exec('PRAGMA busy_timeout = 5000');
-        const customers = [];
-        let tasks = [], accounts = [];
-        const messages = new Map();
+        hasSiteDoc = true;
         for (const { key, json } of sdb.prepare("SELECT key, json FROM doc WHERE key IN ('customers', 'tasks', 'accounts', 'messages', 'priceList', 'ai') OR key GLOB 'customers/*' OR key GLOB 'messages/*'").all()) {
           let parsed;
           try { parsed = JSON.parse(json); } catch { continue; }
@@ -1097,6 +1170,13 @@ function create({ dir, siteId = 'default', now, workspaces = null }) {
             result.personasSummary = { count: parsed.personas.length, names: parsed.personas.slice(0, 5).map(p => String(p?.name || '')).filter(Boolean) };
           }
         }
+      } catch (err) {
+        result.snapshotError = true;
+        console.error(`site overview site-db error site=${id} error=${err?.code || err?.name || 'unknown'}`);
+      } finally { try { sdb?.close(); } catch {} }
+    }
+    if (hasSiteDoc) {
+      try {
         const openTasksByCustomer = new Map();
         const sortMs = due => { const ms = lcTaskStartMs(due, tzOffset); return Number.isFinite(ms) ? ms : Infinity; };
         for (const task of tasks) {
@@ -1155,8 +1235,8 @@ function create({ dir, siteId = 'default', now, workspaces = null }) {
         else if (accounts.some(a => a && a.state === 'pending')) result.waStatus = 'unlinked';
       } catch (err) {
         result.snapshotError = true;
-        console.error(`site overview site-db error site=${id} error=${err?.code || err?.name || 'unknown'}`);
-      } finally { try { sdb?.close(); } catch {} }
+        console.error(`site overview compute error site=${id} error=${err?.code || err?.name || 'unknown'}`);
+      }
     }
     const waFile = path.join(dir, `wa-${id}.db`);
     if (fs.existsSync(waFile)) {
@@ -1209,7 +1289,7 @@ function create({ dir, siteId = 'default', now, workspaces = null }) {
   }
 
   // Read-only cross-site customer directory & duplicate-phone collision radar for supervisors and administrators.
-  function readAllSiteCustomers(tzOffset) {
+  async function readAllSiteCustomers(tzOffset) {
     const t = currentTime();
     const cacheKey = `${tzOffset ?? 'local'}`;
     const cached = customersCache.get(cacheKey);
@@ -1217,7 +1297,7 @@ function create({ dir, siteId = 'default', now, workspaces = null }) {
 
     const sharedTags = new Map();
     try {
-      const sh = sharedData().read(['sharedTagGroups']);
+      const sh = await readSharedDoc(['sharedTagGroups']);
       for (const g of Array.isArray(sh?.data?.sharedTagGroups) ? sh.data.sharedTagGroups : []) {
         for (const tg of Array.isArray(g?.tags) ? g.tags : []) {
           if (tg?.id && tg?.name) sharedTags.set(String(tg.id), { id: String(tg.id), name: String(tg.name), color: String(tg.color || 'blue'), team: true });
@@ -1247,26 +1327,40 @@ function create({ dir, siteId = 'default', now, workspaces = null }) {
       const agentName = shown.map(e => e.name + (e.disabled ? '（已停用）' : '')).join('、');
       const siteDisabled = active.length === 0;
       const siteFile = path.join(dir, `site-${id}.db`);
-      if (!fs.existsSync(siteFile)) continue;
+      if (!usePgLiveDocs && !fs.existsSync(siteFile)) continue;
       let sdb = null;
       try {
-        sdb = new DatabaseSync(siteFile, { readOnly: true });
-        sdb.exec('PRAGMA busy_timeout = 5000');
         const customers = [];
         let tasks = [], accounts = [], localTags = [], chatGroups = [];
         const messages = new Map();
-        for (const { key, json } of sdb.prepare("SELECT key, json FROM doc WHERE key IN ('customers', 'tasks', 'accounts', 'tags', 'chatGroups', 'messages') OR key GLOB 'customers/*' OR key GLOB 'messages/*'").all()) {
-          let parsed;
-          try { parsed = JSON.parse(json); } catch { continue; }
-          if (key === 'customers' && Array.isArray(parsed)) customers.push(...parsed);
-          else if (key.startsWith('customers/') && parsed && typeof parsed === 'object') customers.push(parsed);
-          else if (key === 'tasks' && Array.isArray(parsed)) tasks = parsed;
-          else if (key === 'accounts' && Array.isArray(parsed)) accounts = parsed;
-          else if (key === 'tags' && Array.isArray(parsed)) localTags = parsed;
-          else if (key === 'chatGroups' && Array.isArray(parsed)) chatGroups = parsed;
-          else if (key === 'messages' && parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-            for (const [cid, list] of Object.entries(parsed)) if (Array.isArray(list)) messages.set(cid, list);
-          } else if (key.startsWith('messages/') && Array.isArray(parsed)) messages.set(key.slice(9), parsed);
+        if (usePgLiveDocs) {
+          const pgDoc = await pgBridge.readSystemDoc(id, ['customers', 'tasks', 'accounts', 'tags', 'chatGroups', 'messages'], { autoCreate: false });
+          const d = pgDoc?.data || {};
+          if (!pgDoc?.version && !Object.keys(d).length) continue;
+          if (Array.isArray(d.customers)) customers.push(...d.customers);
+          if (Array.isArray(d.tasks)) tasks = d.tasks;
+          if (Array.isArray(d.accounts)) accounts = d.accounts;
+          if (Array.isArray(d.tags)) localTags = d.tags;
+          if (Array.isArray(d.chatGroups)) chatGroups = d.chatGroups;
+          if (d.messages && typeof d.messages === 'object') {
+            for (const [cid, list] of Object.entries(d.messages)) if (Array.isArray(list)) messages.set(cid, list);
+          }
+        } else {
+          sdb = new DatabaseSync(siteFile, { readOnly: true });
+          sdb.exec('PRAGMA busy_timeout = 5000');
+          for (const { key, json } of sdb.prepare("SELECT key, json FROM doc WHERE key IN ('customers', 'tasks', 'accounts', 'tags', 'chatGroups', 'messages') OR key GLOB 'customers/*' OR key GLOB 'messages/*'").all()) {
+            let parsed;
+            try { parsed = JSON.parse(json); } catch { continue; }
+            if (key === 'customers' && Array.isArray(parsed)) customers.push(...parsed);
+            else if (key.startsWith('customers/') && parsed && typeof parsed === 'object') customers.push(parsed);
+            else if (key === 'tasks' && Array.isArray(parsed)) tasks = parsed;
+            else if (key === 'accounts' && Array.isArray(parsed)) accounts = parsed;
+            else if (key === 'tags' && Array.isArray(parsed)) localTags = parsed;
+            else if (key === 'chatGroups' && Array.isArray(parsed)) chatGroups = parsed;
+            else if (key === 'messages' && parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+              for (const [cid, list] of Object.entries(parsed)) if (Array.isArray(list)) messages.set(cid, list);
+            } else if (key.startsWith('messages/') && Array.isArray(parsed)) messages.set(key.slice(9), parsed);
+          }
         }
         const accMap = new Map(accounts.filter(a => a?.id).map(a => [String(a.id), String(a.name || '')]));
         const tagMap = new Map(localTags.filter(tg => tg?.id).map(tg => [String(tg.id), { id: String(tg.id), name: String(tg.name || ''), color: String(tg.color || 'slate'), team: false }]));
@@ -1674,13 +1768,23 @@ function create({ dir, siteId = 'default', now, workspaces = null }) {
   // work is done in batches, and the server answers other requests between them.
   async function forgetTranslations(id) {
     const file = path.join(dir, `site-${id}.db`), storeFile = path.join(dir, 'ai-translations.db');
-    if (!fs.existsSync(file) || !fs.existsSync(storeFile)) return;
-    const source = new DatabaseSync(file), db = new DatabaseSync(storeFile);
+    if (!fs.existsSync(storeFile)) return;
+    if (!usePgLiveDocs && !fs.existsSync(file)) return;
+    const source = usePgLiveDocs ? null : new DatabaseSync(file);
+    const db = new DatabaseSync(storeFile);
     try {
-      source.exec('PRAGMA busy_timeout = 5000');
+      if (source) source.exec('PRAGMA busy_timeout = 5000');
       db.exec('PRAGMA busy_timeout = 5000');
+      const pgDoc = usePgLiveDocs ? (await pgBridge.readSystemDoc(id, ['messages', 'ai'], { autoCreate: false }))?.data || {} : null;
       // The messages one by one: a part is one customer's messages; the field stored whole is a map of them.
       const messages = function* () {
+        if (pgDoc) {
+          const map = pgDoc.messages && typeof pgDoc.messages === 'object' ? pgDoc.messages : {};
+          for (const list of Object.values(map)) {
+            for (const message of Array.isArray(list) ? list : []) if (message && typeof message === 'object') yield message;
+          }
+          return;
+        }
         for (const { json } of source.prepare("SELECT json FROM doc WHERE key = 'messages' OR key LIKE 'messages/%' ORDER BY key").iterate()) {
           let value = null;
           try {
@@ -1694,7 +1798,8 @@ function create({ dir, siteId = 'default', now, workspaces = null }) {
       const languages = new Set();
       const language = value => { if (typeof value === 'string' && value.trim() && languages.size < TRANSLATION_LANGUAGES) languages.add(value.trim()); };
       try {
-        language(JSON.parse(source.prepare("SELECT json FROM doc WHERE key = 'ai'").get()?.json ?? 'null')?.readLanguage);
+        if (pgDoc) language(pgDoc.ai?.readLanguage);
+        else language(JSON.parse(source.prepare("SELECT json FROM doc WHERE key = 'ai'").get()?.json ?? 'null')?.readLanguage);
       } catch {}
       for (const message of messages()) language(message.translatedTo);
       const fingerprint = (language, text) => crypto.createHash('sha256').update(language + '\n' + text).digest('hex');
@@ -1725,7 +1830,7 @@ function create({ dir, siteId = 'default', now, workspaces = null }) {
       }
       console.log(`site workspace translations removed site=${id} rows=${rows}`);
     } finally {
-      source.close();
+      try { source?.close(); } catch {}
       db.close();
     }
   }
@@ -2229,7 +2334,7 @@ function create({ dir, siteId = 'default', now, workspaces = null }) {
         grouped.get(account.site).push({ username: account.username, name: account.name, disabled: account.disabled });
       }
       const made = workspaces ? await workspaces.list().catch(() => null) : null;
-      const sites = [...grouped].sort(([a], [b]) => (a < b ? -1 : 1)).map(([id, employees]) => {
+      const sites = await Promise.all([...grouped].sort(([a], [b]) => (a < b ? -1 : 1)).map(async ([id, employees]) => {
         const active = employees.filter(e => !e.disabled);
         const shown = active.length ? active : employees;
         const ws = made ? (made.sites.find(entry => entry.id === id)?.state || 'missing') : null;
@@ -2239,24 +2344,24 @@ function create({ dir, siteId = 'default', now, workspaces = null }) {
           employees,
           disabled: active.length === 0,
           ...(ws ? { workspaceState: ws } : {}),
-          ...readSiteSnapshot(id, tzOffset),
+          ...(await readSiteSnapshot(id, tzOffset)),
         };
-      });
+      }));
       console.log(`site overview read user=${actor.username} sites=${sites.length}`);
       return { body: { sites, ...(workspaces ? { provisioned: true } : {}) } };
     },
     // Cross-site read-only customer directory & duplicate-phone collision radar for supervisors and administrators.
-    'GET /api/auth/sites/customers': req => {
+    'GET /api/auth/sites/customers': async req => {
       const actor = manager(req);
       const rawTz = new URL(req.url || '/', 'http://localhost').searchParams.get('tzOffset');
       const parsedTz = rawTz !== null && /^-?\d+$/.test(rawTz.trim()) ? Number(rawTz.trim()) : undefined;
       const tzOffset = Number.isFinite(parsedTz) && parsedTz >= -840 && parsedTz <= 840 ? parsedTz : undefined;
-      const directory = readAllSiteCustomers(tzOffset);
+      const directory = await readAllSiteCustomers(tzOffset);
       console.log(`site customers read user=${actor.username} customers=${directory.totalCustomers} collisions=${directory.collisionPhones}`);
       return { body: directory };
     },
     // Read-only direct inspection of any sub-site DB (including stopped/archived workspaces) from master.
-    'GET /api/auth/sites/data': req => {
+    'GET /api/auth/sites/data': async req => {
       const actor = manager(req);
       const url = new URL(req.url || '/', 'http://localhost');
       const targetSite = url.searchParams.get('site') || '';
@@ -2265,7 +2370,7 @@ function create({ dir, siteId = 'default', now, workspaces = null }) {
       const fields = asked === null ? null : asked.split(',');
       if (fields && (fields.length > 20 || !fields.every(field => FIELD.test(field)))) throw problem('invalid-request');
       console.log(`site data read user=${actor.username} role=${actor.role} site=${targetSite} fields=${fields ? fields.join(',') : 'all'}`);
-      return { body: readSubsiteDocReadOnly(targetSite, fields) };
+      return { body: await readSubsiteDocReadOnly(targetSite, fields) };
     },
     // Read-only cached media reader on master for archived/stopped sub-sites (/data/wa-media-<site>).
     'GET /api/auth/sites/media': (req, res) => {
@@ -2348,6 +2453,9 @@ function create({ dir, siteId = 'default', now, workspaces = null }) {
       const given = Boolean(body.password);
       const site = body.role === 'agent' ? await newWorkspace(actor, body, given) : null;
       const { user, password } = await auth.createUser({ username: body.username, name: body.name, role: body.role, site, password: given ? body.password : undefined, mustChange: !given });
+      if (pgBridge?.configured) {
+        await pgBridge.syncAuthUserToPg({ username: user.username, name: user.name, role: user.role, site: user.site, mustChange: user.mustChangePassword, disabled: false, actor });
+      }
       console.log(`site account created by=${actor.username} user=${user.username} role=${user.role}`);
       return { body: { user: brief(user), ...(given ? {} : { password }) } };
     },
@@ -2360,6 +2468,9 @@ function create({ dir, siteId = 'default', now, workspaces = null }) {
     'POST /api/auth/users/disable': async req => {
       const actor = manager(req), target = managed(actor, (await readJson(req)).username);
       auth.setDisabled(target.username, true);
+      if (pgBridge?.configured) {
+        await pgBridge.syncAuthUserToPg({ username: target.username, name: target.name, role: target.role, site: target.site, disabled: true, actor });
+      }
       overviewCache.clear();
       customersCache.clear();
       console.log(`site account disabled by=${actor.username} user=${target.username}`);
@@ -2369,6 +2480,9 @@ function create({ dir, siteId = 'default', now, workspaces = null }) {
       const actor = manager(req), target = managed(actor, (await readJson(req)).username);
       const workspace = await workspaceOn(actor, target);
       auth.setDisabled(target.username, false);
+      if (pgBridge?.configured) {
+        await pgBridge.syncAuthUserToPg({ username: target.username, name: target.name, role: target.role, site: target.site, disabled: false, actor });
+      }
       overviewCache.clear();
       customersCache.clear();
       console.log(`site account enabled by=${actor.username} user=${target.username}`);
@@ -2386,15 +2500,18 @@ function create({ dir, siteId = 'default', now, workspaces = null }) {
       if (target.role === 'agent' && nextLogin !== target.username && auth.listUsers().some(u => u.site === nextLogin && u.site !== target.site)) throw problem('username-taken');
       const workspace = target.role === 'agent' && target.disabled ? await workspaceOn(actor, target) : {};
       const result = await auth.handoverUser(target.username, { name: body.name, newUsername: body.newUsername, password: body.password });
+      if (pgBridge?.configured) {
+        await pgBridge.syncAuthUserToPg({ username: result.user.username, name: result.user.name, role: result.user.role, site: result.user.site, disabled: false, actor });
+      }
       overviewCache.clear();
       customersCache.clear();
       console.log(`site account handover by=${actor.username} from=${result.oldUsername} to=${result.user.username} site=${result.user.site || '-'}`);
       return { body: { user: { ...brief(result.user), site: result.user.site }, password: result.password, ...workspace } };
     },
-    // Team public assets stored exclusively in site-master.db: readable by every signed-in user, writable by managers only.
-    'GET /api/site/shared': (req, res) => {
+    // Team public assets stored exclusively in site-master.db (or PG 'master' workspace): readable by every signed-in user, writable by managers only.
+    'GET /api/site/shared': async (req, res) => {
       signedIn(req);
-      const doc = sharedData().read(SHARED_KEYS);
+      const doc = await readSharedDoc(SHARED_KEYS);
       const etag = `"shared-v${doc.version}"`;
       if (String(req.headers['if-none-match'] || '').split(',').some(t => t.trim().replace(/^W\//, '') === etag)) {
         res.writeHead(304, { ETag: etag, 'Cache-Control': 'no-cache', ...SEC_HEADERS });
@@ -2421,7 +2538,7 @@ function create({ dir, siteId = 'default', now, workspaces = null }) {
     'GET /api/site/tech/overview': async req => {
       const actor = techOperator(req);
       const t = currentTime();
-      const doc = sharedData().read(['sharedAiConfig', 'sharedPersonas']);
+      const doc = await readSharedDoc(['sharedAiConfig', 'sharedPersonas']);
       const sp = doc.data.sharedPersonas && typeof doc.data.sharedPersonas === 'object' ? doc.data.sharedPersonas : null;
       const sharedPersonas = Array.isArray(sp?.list) ? sp.list : [];
       const sharedDefaultPersona = sharedPersonas.some(p => p.id === sp?.defaultId) ? sp.defaultId : (sharedPersonas[0]?.id || '');
@@ -2457,38 +2574,45 @@ function create({ dir, siteId = 'default', now, workspaces = null }) {
         // 1. Aggregate numeric-only AI usage counters from doc.key = 'ai' (zero customer/message data read).
         const siteCaps = Object.fromEntries(SHARED_AI_CAPS.map(c => [c, { calls: 0, inputChars: 0, outputChars: 0 }]));
         let sCalls = 0, sIn = 0, sOut = 0;
-        if (fs.existsSync(siteFile)) {
+        let aiParsed = null;
+        if (usePgLiveDocs) {
+          try {
+            const pgAi = await pgBridge.readSystemDoc(id, ['ai'], { autoCreate: false });
+            if (pgAi?.data?.ai && typeof pgAi.data.ai === 'object') aiParsed = pgAi.data.ai;
+          } catch {}
+        } else if (fs.existsSync(siteFile)) {
           let sdb = null;
           try {
             sdb = new DatabaseSync(siteFile, { readOnly: true });
             sdb.exec('PRAGMA busy_timeout = 5000');
             const aiRow = sdb.prepare("SELECT json FROM doc WHERE key = 'ai'").get();
-            if (aiRow?.json) {
-              const parsed = JSON.parse(aiRow.json);
-              if (parsed?.totals && typeof parsed.totals === 'object') {
-                for (const cap of SHARED_AI_CAPS) {
-                  const rec = parsed.totals[cap];
-                  if (!rec || typeof rec !== 'object') continue;
-                  const c = Math.max(0, Number(rec.calls) || 0);
-                  const ic = Math.max(0, Number(rec.inputChars) || 0);
-                  const oc = Math.max(0, Number(rec.outputChars) || 0);
-                  siteCaps[cap] = { calls: c, inputChars: ic, outputChars: oc };
-                  totals[cap].calls += c;
-                  totals[cap].inputChars += ic;
-                  totals[cap].outputChars += oc;
-                  sCalls += c; sIn += ic; sOut += oc;
-                  totalCalls += c; totalInputChars += ic; totalOutputChars += oc;
-                }
-              }
-              if (Array.isArray(parsed?.usage)) {
-                for (const u of parsed.usage) {
-                  if (!u || typeof u !== 'object') continue;
-                  recentCount += 1;
-                  if (u.ok) recentOk += 1;
-                }
-              }
-            }
+            if (aiRow?.json) aiParsed = JSON.parse(aiRow.json);
           } catch {} finally { try { sdb?.close(); } catch {} }
+        }
+        if (aiParsed) {
+          const parsed = aiParsed;
+          if (parsed?.totals && typeof parsed.totals === 'object') {
+            for (const cap of SHARED_AI_CAPS) {
+              const rec = parsed.totals[cap];
+              if (!rec || typeof rec !== 'object') continue;
+              const c = Math.max(0, Number(rec.calls) || 0);
+              const ic = Math.max(0, Number(rec.inputChars) || 0);
+              const oc = Math.max(0, Number(rec.outputChars) || 0);
+              siteCaps[cap] = { calls: c, inputChars: ic, outputChars: oc };
+              totals[cap].calls += c;
+              totals[cap].inputChars += ic;
+              totals[cap].outputChars += oc;
+              sCalls += c; sIn += ic; sOut += oc;
+              totalCalls += c; totalInputChars += ic; totalOutputChars += oc;
+            }
+          }
+          if (Array.isArray(parsed?.usage)) {
+            for (const u of parsed.usage) {
+              if (!u || typeof u !== 'object') continue;
+              recentCount += 1;
+              if (u.ok) recentOk += 1;
+            }
+          }
         }
         usageBySite.push({ siteId: id, disabled, calls: sCalls, inputChars: sIn, outputChars: sOut, byCapability: siteCaps });
 
@@ -2732,9 +2856,9 @@ function create({ dir, siteId = 'default', now, workspaces = null }) {
       }
       if (!Object.keys(rawSet).length) throw problem('invalid-request');
       const cleanSet = validateSharedSet(rawSet);
-      const saved = sharedData().write({ baseVersion: body.baseVersion, set: cleanSet, remove: [], by: actor.username, saveId: body.saveId });
+      const saved = await writeSharedDoc({ baseVersion: body.baseVersion, set: cleanSet, remove: [], by: actor.username, saveId: body.saveId });
       console.log(`site tech ai-config updated by=${actor.username} keys=${Object.keys(cleanSet).join(',')}`);
-      const fresh = sharedData().read(['sharedAiConfig', 'sharedPersonas']);
+      const fresh = await readSharedDoc(['sharedAiConfig', 'sharedPersonas']);
       const sp = fresh.data.sharedPersonas && typeof fresh.data.sharedPersonas === 'object' ? fresh.data.sharedPersonas : null;
       const sharedPersonas = Array.isArray(sp?.list) ? sp.list : [];
       const sharedDefaultPersona = sharedPersonas.some(p => p.id === sp?.defaultId) ? sp.defaultId : (sharedPersonas[0]?.id || '');
@@ -3280,7 +3404,7 @@ function create({ dir, siteId = 'default', now, workspaces = null }) {
       const removeKeys = body.remove === undefined ? [] : Array.isArray(body.remove) ? body.remove : null;
       if (!setKeys || !removeKeys || [...setKeys, ...removeKeys].some(key => !SHARED_KEYS.includes(key))) throw problem('invalid-request');
       const cleanSet = validateSharedSet(body.set);
-      const saved = sharedData().write({ baseVersion: body.baseVersion, set: cleanSet, remove: removeKeys, by: actor.username, saveId: body.saveId });
+      const saved = await writeSharedDoc({ baseVersion: body.baseVersion, set: cleanSet, remove: removeKeys, by: actor.username, saveId: body.saveId });
       console.log(`site shared updated by=${actor.username} keys=${[...setKeys, ...removeKeys].join(',')}`);
       return { body: saved };
     },
@@ -3288,7 +3412,7 @@ function create({ dir, siteId = 'default', now, workspaces = null }) {
       const actor = manager(req), body = await readJson(req);
       const field = body.field;
       if (!SHARED_PURGEABLE.includes(field)) throw problem('invalid-request');
-      const saved = sharedData().purge({ baseVersion: body.baseVersion, field, by: actor.username });
+      const saved = await purgeSharedDoc({ baseVersion: body.baseVersion, field, by: actor.username });
       console.log(`site shared purged by=${actor.username} field=${field}`);
       return { body: saved };
     },
@@ -3447,7 +3571,7 @@ function create({ dir, siteId = 'default', now, workspaces = null }) {
       console.error(`site page save failed user=${user.username} site=${user.site || '-'} kind=${kind} status=${status ?? '-'} error=${words}`);
       return { body: { ok: true } };
     },
-    'GET /api/data': req => {
+    'GET /api/data': async req => {
       const user = signedIn(req);
       if (!mayRead(user)) throw problem('forbidden');
       const vm = piiGuard.getEffectiveViewerMode(dir, user);
@@ -3459,7 +3583,9 @@ function create({ dir, siteId = 'default', now, workspaces = null }) {
         const since = Number(sinceRaw);
         if (!Number.isSafeInteger(since)) throw problem('invalid-request');
         if (user.role !== 'agent') console.log(`site data read user=${user.username} role=${user.role} site=${siteId} since=${since}`);
-        const delta = data.readSince(since);
+        const delta = usePgLiveDocs
+          ? await pgBridge.readSinceForUser(siteId, since, user)
+          : data.readSince(since);
         if (delta && delta.changed && typeof delta.changed === 'object') {
           const custKeys = Object.keys(delta.changed).filter(k => k === 'customers' || k.startsWith('customers/'));
           if (custKeys.length) {
@@ -3488,7 +3614,9 @@ function create({ dir, siteId = 'default', now, workspaces = null }) {
       if (fields && (fields.length > 20 || !fields.every(field => FIELD.test(field)))) throw problem('invalid-request');
       // Who is not the sub-site's own employee leaves a line for every read: who, which sub-site, which fields.
       if (user.role !== 'agent') console.log(`site data read user=${user.username} role=${user.role} site=${siteId} fields=${fields ? fields.join(',') : 'all'}`);
-      const docOut = data.read(fields);
+      const docOut = usePgLiveDocs
+        ? await pgBridge.readForUser(siteId, fields, user)
+        : data.read(fields);
       if (Array.isArray(docOut?.data?.customers) && docOut.data.customers.length) {
         const gradeOverlay = loadCrmGradeOverlay(dir);
         if (gradeOverlay) applyCrmGradeOverlay(docOut.data.customers, gradeOverlay, siteId, { isolateCrossAgent: vm.isCrossIsolated });
@@ -3515,11 +3643,16 @@ function create({ dir, siteId = 'default', now, workspaces = null }) {
       if (user.role === 'agent' && safeSet && typeof safeSet === 'object') {
         const needsRestore = Object.keys(safeSet).some(k => k === 'customers' || k.startsWith('customers/') || k === 'messages' || k.startsWith('messages/'));
         if (needsRestore) {
-          const curDoc = data.read(['customers', 'messages'])?.data || {};
+          const curDoc = (usePgLiveDocs ? await pgBridge.readSystemDoc(siteId, ['customers', 'messages']) : data.read(['customers', 'messages']))?.data || {};
           safeSet = restoreMaskedWriteSet(safeSet, curDoc, dir, siteId);
         }
       }
-      const saved = data.write({ baseVersion: body.baseVersion, set: safeSet, remove: body.remove, by: user.username, saveId: body.saveId });
+      const saved = usePgLiveDocs
+        ? await pgBridge.writeForUser(siteId, { baseVersion: body.baseVersion, set: safeSet, remove: body.remove, by: user.username, saveId: body.saveId }, user)
+        : data.write({ baseVersion: body.baseVersion, set: safeSet, remove: body.remove, by: user.username, saveId: body.saveId });
+      if (usePgLiveDocs && safeSet && (Object.hasOwn(safeSet, 'accounts') || Object.keys(safeSet).some(k => k.startsWith('accounts/')))) {
+        pgBridge.listAllWorkspaceAccountPhones().then(refreshExcludedAccountsInCrm).catch(() => {});
+      }
       if (safeSet && typeof safeSet === 'object' && !Array.isArray(safeSet)) {
         const toSync = [];
         if (Array.isArray(safeSet.customers) && safeSet.customers.length > 0) {
@@ -3543,7 +3676,10 @@ function create({ dir, siteId = 'default', now, workspaces = null }) {
       if (!mayWrite(user)) throw problem('read-only');
       const body = await readJson(req);
       if (!PURGEABLE.includes(body.field)) throw problem('invalid-request');
-      return { body: data.purge({ baseVersion: body.baseVersion, field: body.field, by: user.username }) };
+      const purged = usePgLiveDocs
+        ? await pgBridge.purgeForUser(siteId, { baseVersion: body.baseVersion, field: body.field, by: user.username }, user)
+        : data.purge({ baseVersion: body.baseVersion, field: body.field, by: user.username });
+      return { body: purged };
     },
   };
 
@@ -3581,7 +3717,18 @@ function create({ dir, siteId = 'default', now, workspaces = null }) {
     }
   }
 
-  return { handle, authenticate, allows, auth, data, siteId, close: () => { auth.close(); data.close(); if (sharedStore && sharedStore !== data) sharedStore.close(); if (materialsStore) materialsStore.close(); if (scriptsStore) scriptsStore.close(); if (hooksStore) hooksStore.close(); } };
+  return {
+    handle, authenticate, allows, auth, data, pgBridge, readDocInternal, writeDocInternal, siteId,
+    close: () => {
+      auth.close();
+      try { data?.close?.(); } catch {}
+      try { if (sharedStore && sharedStore !== data) sharedStore.close(); } catch {}
+      try { if (materialsStore) materialsStore.close(); } catch {}
+      try { if (scriptsStore) scriptsStore.close(); } catch {}
+      try { if (hooksStore) hooksStore.close(); } catch {}
+      try { pgBridge?.close?.(); } catch {}
+    },
+  };
 }
 
 module.exports = { create, COOKIE, TECH_COOKIE, SITE_COOKIE, repairSiteMaskedData };

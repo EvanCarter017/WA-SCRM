@@ -286,11 +286,13 @@ function auditDataDir(dataDir, { now = Date.now() } = {}) {
   };
 }
 
-async function auditPgShadow(env = process.env) {
+async function auditPgShadow(env = process.env, { dataDir = null, siteReports = null, now = Date.now() } = {}) {
   const connUrl = env.WA_SCRM_PG_ADMIN_URL || env.WA_SCRM_V3_PG_ADMIN_URL || env.WA_SCRM_PG_URL || env.WA_SCRM_V3_PG_APP_URL || '';
   if (!connUrl) return null;
+  const liveDocs = env.WA_SCRM_PG_LIVE_DOCS === '1';
   const report = {
     configured: true,
+    liveDocs,
     ok: false,
     version: '',
     workspaces: 0,
@@ -298,6 +300,7 @@ async function auditPgShadow(env = process.env) {
     persons: 0,
     scopedCustomers: 0,
     orders: 0,
+    workspaceDocs: 0,
     rlsForcedTables: 0,
     lastSyncAt: null,
     driftCount: null,
@@ -329,8 +332,42 @@ async function auditPgShadow(env = process.env) {
     report.persons = await cnt('v3_persons');
     report.scopedCustomers = await cnt('v3_scoped_customers');
     report.orders = await cnt('v3_orders');
+    report.workspaceDocs = await cnt('v3_workspace_docs');
     if (report.workspaces > 0 && report.tokenVault < report.workspaces) {
       report.errors.push(`token-vault-short(${report.tokenVault}<${report.workspaces})`);
+    }
+    // Wave M2B/M3: when PG holds live workspace docs (site-*.db archived), audit waCursor <= waMaxSeq & stuckSending straight from PG!
+    if (Array.isArray(siteReports) && siteReports.length > 0 && (liveDocs || siteReports.some(s => s.version === null))) {
+      const wsMap = new Map((await client.query(`SELECT slug, workspace_uid FROM v3_workspaces WHERE slug <> 'master'`)).rows.map(r => [r.slug, r.workspace_uid]));
+      for (const s of siteReports) {
+        if (s.version !== null && !liveDocs) continue;
+        const wsUid = wsMap.get(s.site);
+        if (!wsUid) continue;
+        const verRow = await client.query(`SELECT COALESCE(MAX(version), 0)::bigint AS v FROM v3_workspace_saves WHERE workspace_uid = $1`, [wsUid]);
+        s.version = Number(verRow.rows[0]?.v ?? 0);
+        const curRow = await client.query(`SELECT value_json FROM v3_workspace_docs WHERE workspace_uid = $1 AND key = 'waCursor'`, [wsUid]);
+        if (curRow.rows.length) {
+          const parsed = Number(curRow.rows[0].value_json);
+          s.waCursor = parsed;
+          if (!Number.isFinite(parsed) || parsed < 0) s.errors.push(`pg invalid waCursor=${String(curRow.rows[0].value_json)}`);
+          else if (parsed >= EPOCH_CURSOR_FLOOR) s.errors.push(`pg epoch-ms waCursor=${parsed}`);
+          else if (s.waMaxSeq !== null && parsed > s.waMaxSeq) s.errors.push(`pg waCursor(${parsed}) > waMaxSeq(${s.waMaxSeq})`);
+        }
+        const msgRows = (await client.query(`SELECT value_json FROM v3_workspace_docs WHERE workspace_uid = $1 AND (key = 'messages' OR key LIKE 'messages/%')`, [wsUid])).rows;
+        let stuck = 0;
+        for (const mr of msgRows) {
+          const v = mr.value_json;
+          const lists = Array.isArray(v) ? [v] : (v && typeof v === 'object' ? Object.values(v) : []);
+          for (const list of lists) {
+            if (!Array.isArray(list)) continue;
+            for (const m of list) {
+              if (m && m.side === 'out' && m.status === 'sending' && Number(m.at) > 0 && now - Number(m.at) > STUCK_SENDING_MS) stuck += 1;
+            }
+          }
+        }
+        s.stuckSending = stuck;
+        if (stuck > 0) s.warnings.push(`pg stuck sending messages=${stuck}`);
+      }
     }
     const syncRow = await client.query(`SELECT value FROM v3_sync_state WHERE key = 'v3_shadow_sync_last'`);
     if (syncRow.rows.length > 0) {
@@ -359,27 +396,34 @@ if (require.main === module) {
   (async () => {
     const dataDir = process.argv[2] || process.env.WA_SCRM_DATA_DIR || '/data';
     const result = auditDataDir(dataDir);
+    const pg = await auditPgShadow(process.env, { dataDir, siteReports: result.sites });
+    // Re-collect errors/warnings in case PG live docs populated per-site waCursor/stuckSending checks
+    result.errors = [];
+    result.warnings = [];
     for (const s of result.sites) {
+      for (const e of s.errors) result.errors.push(`${s.site}: ${e}`);
+      for (const w of s.warnings) result.warnings.push(`${s.site}: ${w}`);
       const tag = s.errors.length ? 'FAIL' : s.warnings.length ? 'WARN' : 'OK  ';
       const extra = [...s.errors, ...s.warnings].join('; ');
       console.log(`[${tag}] site=${s.site} ver=${s.version ?? '-'} cursor=${s.waCursor ?? '-'} maxSeq=${s.waMaxSeq ?? '-'} accounts=${s.waAccounts} slots=${s.waSlots}${extra ? ' | ' + extra : ''}`);
     }
     if (result.crm) {
       const c = result.crm;
+      for (const e of c.errors) result.errors.push(`crm: ${e}`);
+      for (const w of c.warnings) result.warnings.push(`crm: ${w}`);
       const tag = c.errors.length ? 'FAIL' : c.warnings.length ? 'WARN' : 'OK  ';
       const cuTxt = c.catchUp ? `${c.catchUp.ok ? 'ok' : 'err'}(${c.catchUp.ageMin ?? '-'}m)` : '-';
       const extra = [...c.errors, ...c.warnings].join('; ');
       console.log(`[${tag}] crm cursor=${c.cursor ?? '-'} orders=${c.orders} withEvents=${c.withEvents} activeAb=${c.activeAb} convAb=${c.convAb} emails=${c.emailThreads}/${c.emailMessages}(ch=${c.emailChannelsEnabled},unsub=${c.emailSuppressed}) catchup=${cuTxt} backups=${c.backupCount}${extra ? ' | ' + extra : ''}`);
     }
-    const pg = await auditPgShadow();
     if (pg) {
       for (const e of pg.errors) result.errors.push(`pg: ${e}`);
       for (const w of pg.warnings) result.warnings.push(`pg: ${w}`);
-      result.ok = result.errors.length === 0;
       const tag = pg.errors.length ? 'FAIL' : pg.warnings.length ? 'WARN' : 'OK  ';
       const extra = [...pg.errors, ...pg.warnings].join('; ');
-      console.log(`[${tag}] pg v=${pg.version || '-'} rls=${pg.rlsForcedTables} ws=${pg.workspaces} tokens=${pg.tokenVault} persons=${pg.persons} scoped=${pg.scopedCustomers} orders=${pg.orders} drift=${pg.driftCount ?? '-'}${extra ? ' | ' + extra : ''}`);
+      console.log(`[${tag}] pg v=${pg.version || '-'} mode=${pg.liveDocs ? 'live' : 'shadow'} rls=${pg.rlsForcedTables} ws=${pg.workspaces} tokens=${pg.tokenVault} docs=${pg.workspaceDocs} persons=${pg.persons} scoped=${pg.scopedCustomers} orders=${pg.orders} drift=${pg.driftCount ?? '-'}${extra ? ' | ' + extra : ''}`);
     }
+    result.ok = result.errors.length === 0;
     console.log(`health-audit ${result.ok ? 'PASS' : 'FAIL'} sites=${result.sites.length} errors=${result.errors.length} warnings=${result.warnings.length} ms=${result.durationMs}`);
     process.exit(result.ok ? 0 : 1);
   })();

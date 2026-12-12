@@ -448,7 +448,7 @@ assert(compose.includes('      - WA_SCRM_OPENWA_MEMORY_MB=${WA_SCRM_OPENWA_MEMOR
 // can be refused. Switched off, the account is off before its sub-site is stopped; switched on, the sub-site
 // is started before the account is on. The page offers an employee only where the server says so.
 const apiSource = siteSources['site-api.cjs'];
-for (const required of ["function create({ dir, siteId = 'default', now, workspaces = null }) {", 'const EMPLOYEE = /^[a-z0-9][a-z0-9-]{1,30}[a-z0-9]$/;', "if (!EMPLOYEE.test(id) || RESERVED.includes(id)) throw problem('invalid-username');", "if (error.code !== 'workspace-exists' || auth.listUsers().some(user => user.site === id)) throw error;", "if (!workspaces || target.role !== 'agent' || auth.listUsers().some(user => user.site === target.site && !user.disabled)) return {};", '...(workspaces ? { provisioned: true } : {})']) {
+for (const required of ["function create({ dir, siteId = 'default', now, workspaces = null, pgBridge: injectedPgBridge = null }) {", 'const EMPLOYEE = /^[a-z0-9][a-z0-9-]{1,30}[a-z0-9]$/;', "if (!EMPLOYEE.test(id) || RESERVED.includes(id)) throw problem('invalid-username');", "if (error.code !== 'workspace-exists' || auth.listUsers().some(user => user.site === id)) throw error;", "if (!workspaces || target.role !== 'agent' || auth.listUsers().some(user => user.site === target.site && !user.disabled)) return {};", '...(workspaces ? { provisioned: true } : {})']) {
   assert(apiSource.includes(required), `site-api.cjs is missing ${required}`);
 }
 const asksFirst = apiSource.indexOf("const site = body.role === 'agent' ? await newWorkspace(actor, body, given) : null;");
@@ -498,7 +498,7 @@ assert(siteSources['site-data.cjs'].includes('const own = (target, name, value) 
 for (const required of ["const named = site ? '/site/' + site.siteId : null;", "if (named && (pathname === named + '/api/data' || pathname.startsWith(named + '/api/wa/'))) pathname = pathname.slice(named.length);"]) {
   assert(read(path.join(__dirname, 'serve.cjs')).includes(required), `serve.cjs is missing ${required}`);
 }
-for (const required of ["'GET /api/auth/sites': async req => {", "if (user.role !== 'supervisor' && user.role !== 'admin') throw problem('forbidden');", "if (user.role !== 'tech' && user.role !== 'admin') throw problem('forbidden');", "if (user.role !== 'agent') console.log(`site data read user=${user.username} role=${user.role} site=${siteId} fields=${fields ? fields.join(',') : 'all'}`);", 'const docOut = data.read(fields);', 'applyCrmGradeOverlay(docOut.data.customers, gradeOverlay, siteId, { isolateCrossAgent: vm.isCrossIsolated });']) {
+for (const required of ["'GET /api/auth/sites': async req => {", "if (user.role !== 'supervisor' && user.role !== 'admin') throw problem('forbidden');", "if (user.role !== 'tech' && user.role !== 'admin') throw problem('forbidden');", "if (user.role !== 'agent') console.log(`site data read user=${user.username} role=${user.role} site=${siteId} fields=${fields ? fields.join(',') : 'all'}`);", 'const docOut = usePgLiveDocs', 'applyCrmGradeOverlay(docOut.data.customers, gradeOverlay, siteId, { isolateCrossAgent: vm.isCrossIsolated });']) {
   assert(siteSources['site-api.cjs'].includes(required), `site-api.cjs is missing ${required}`);
 }
 assert(siteSources['site-api.cjs'].includes('process.umask(0o077);') && siteSources['site-admin.cjs'].includes('process.umask(0o077);'), 'the files of the data folder must be created private');
@@ -1069,6 +1069,68 @@ assert(
   assert(
     v3GovApiSrc.includes('\\/api\\/v3\\/workspaces\\/(ws_') && v3UiBuilt.includes('/api/v3/workspaces/${encodeURIComponent(uid)}/token'),
     'ORPHAN V3 API DETECTED: POST /api/v3/workspaces/:uid/token must be wired in built v3-gov.js'
+  );
+
+  // 15. Wave M2A Gate: OpenWA Low-Availability Transport Pipe (Durable Outbox + Proactive Media Archiver + Server Atomic Handoff)
+  const waHandoffSrc = read(path.join(__dirname, 'wa-handoff.cjs'));
+  const openwaLinkSrc = read(path.join(__dirname, 'openwa-link.cjs'));
+  assert(
+    waHandoffSrc.includes('async function handoffAccountThreads(') &&
+    waHandoffSrc.includes('function mergeMessageLists(') &&
+    waHandoffSrc.includes('m.legacyAccount = fromAccountId') &&
+    waHandoffSrc.includes("type: 'handoff'") &&
+    openwaLinkSrc.includes('CREATE TABLE IF NOT EXISTS outbox') &&
+    openwaLinkSrc.includes('scheduleWarmMediaArchive') &&
+    openwaLinkSrc.includes('flushOutboxForAccount') &&
+    openwaLinkSrc.includes("'GET /api/wa/outbox'") &&
+    openwaLinkSrc.includes("'POST /api/wa/outbox/enqueue'") &&
+    openwaLinkSrc.includes("'POST /api/wa/outbox/retry'") &&
+    openwaLinkSrc.includes("'POST /api/wa/outbox/cancel'") &&
+    openwaLinkSrc.includes("'POST /api/wa/handoff-account'"),
+    'WAVE M2A GATE: wa-handoff.cjs and openwa-link.cjs must retain durable outbox, proactive media archiver, and atomic handoff API'
+  );
+  for (const wiredCall of [
+    "openwaCall('GET', 'outbox')",
+    "openwaCall('POST', 'outbox/enqueue'",
+    "openwaCall('POST', 'outbox/retry'",
+    "openwaCall('POST', 'outbox/cancel'",
+    "openwaCall('POST', 'handoff-account'",
+  ]) {
+    assert(
+      openwaSource.includes(wiredCall) && appJs.includes(wiredCall),
+      `ORPHAN WAVE M2A API DETECTED: ${wiredCall} must be wired in fidelity-openwa.js and built app.js`
+    );
+  }
+  assert(
+    appJs.includes('openwaOutboxStripHTML') && appJs.includes('openwaFallbackEmail') && builtCss.includes('.wa-outbox-strip'),
+    'WAVE M2A UI GATE: outbox strip, email fallback, and outbox styles must be wired in built app.js and app.css'
+  );
+
+  // 16. Wave M2B / M3 Gate: Live PostgreSQL 16 Workspace Docs, Live Static-Token Inheritance, and Stateless Sub-Sites
+  const pgBridgeSrc = read(path.join(__dirname, 'v3-pg/pg-doc-bridge.cjs'));
+  const wsDocStoreSrc = read(path.join(__dirname, 'v3-pg/workspace-doc-store.cjs'));
+  const crmSvcSrc = read(path.join(__dirname, 'crm-hub-service.cjs'));
+  const crmApiSrc = read(path.join(__dirname, 'crm-hub-api.cjs'));
+  const crmSharedSrc = read(path.join(__dirname, 'crm-hub-shared.cjs'));
+  assert(
+    pgBridgeSrc.includes('function createPgDocBridge(') &&
+    pgBridgeSrc.includes('stripInheritedFromWriteSet') &&
+    pgBridgeSrc.includes('getActiveGrantedSiteSlugs') &&
+    pgBridgeSrc.includes('syncAuthUserToPg') &&
+    wsDocStoreSrc.includes('async function purgeWorkspaceField(') &&
+    siteSources['site-api.cjs'].includes('const usePgLiveDocs =') &&
+    siteSources['site-api.cjs'].includes('pgBridge.readForUser(') &&
+    siteSources['site-api.cjs'].includes('pgBridge.writeForUser(') &&
+    crmSvcSrc.includes('function getUserAllowedSites(') &&
+    crmApiSrc.includes('getActiveGrantedSiteSlugs') &&
+    crmSharedSrc.includes('excluded_phones_accounts') &&
+    v3MigSrc.includes('skipSiteDocs = false') &&
+    v3ShadowSrc.includes("mode: pgLiveDocs ? 'wave_m2_m3_pg_live' : 'wave_m1_shadow'") &&
+    provisionerSource.includes('WA_SCRM_PG_LIVE_DOCS=') &&
+    provisionerSource.includes('WA_SCRM_PG_URL=') &&
+    composeSrc.includes('WA_SCRM_PG_LIVE_DOCS=${WA_SCRM_PG_LIVE_DOCS:-0}') &&
+    healthAuditSrc.includes('const liveDocs = env.WA_SCRM_PG_LIVE_DOCS === \'1\';'),
+    'WAVE M2B/M3 GATE: pg-doc-bridge, site-api live docs, crm-hub grant inheritance, provisioner stateless env, compose, and health-audit must stay wired'
   );
 }
 const summary = {

@@ -274,6 +274,10 @@ function createCrmHubApi({ dir, site, options = {} }) {
         return sendJson(res, 403, { ok: false, error: 'forbidden' });
       }
       const user = requireBusinessUser(req);
+      if (user.role === 'agent' && site?.pgBridge?.configured) {
+        const grantedSites = await site.pgBridge.getActiveGrantedSiteSlugs(user.username);
+        if (grantedSites.length > 0) user.grantedSites = grantedSites;
+      }
 
       if (method === 'GET' && pathname === '/api/crm/config') {
         let userBindings = undefined;

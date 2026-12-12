@@ -13,7 +13,7 @@ const { sanitizeJsonValue } = require('./pg-json.cjs');
 const KEY_RE = /^[A-Za-z][A-Za-z0-9]{0,39}(\/[A-Za-z0-9_.-]{1,80})?$/;
 const SAVE_ID_RE = /^[A-Za-z0-9_-]{8,64}$/;
 const SPLIT_LISTS = new Set(['customers', 'chatArchives']);
-const MAX_VALUE = 2 * 1024 * 1024;
+const MAX_VALUE = 16 * 1024 * 1024;
 
 const problem = (code, status = 400, extra = {}) => Object.assign(new Error(code), { code, status, ...extra });
 const own = (target, name, value) => Object.defineProperty(target, name, { value, enumerable: true, writable: true, configurable: true });
@@ -211,4 +211,46 @@ async function writeWorkspaceDoc(client, workspaceUid, { baseVersion, set = {}, 
   return { version: next, idempotentReplay: false };
 }
 
-module.exports = { readWorkspaceDoc, readWorkspaceDocSince, writeWorkspaceDoc, KEY_RE, SAVE_ID_RE };
+/**
+ * Purges a field completely from `v3_workspace_docs` and erases its key trace from `v3_workspace_saves`
+ * (matches `site-data.cjs` `purge()` semantics 100%).
+ */
+async function purgeWorkspaceField(client, workspaceUid, { baseVersion, field, by = 'agent' } = {}) {
+  if (typeof field !== 'string' || !KEY_RE.test(field) || field.includes('/')) {
+    throw problem('invalid-request', 400);
+  }
+  if (!Number.isInteger(baseVersion)) throw problem('invalid-request', 400);
+
+  await client.query(`SELECT pg_advisory_xact_lock(hashtext($1))`, [`wsdoc:${workspaceUid}`]);
+  const current = await currentVersion(client, workspaceUid);
+  if (baseVersion !== current) {
+    throw problem('version-conflict', 409, { version: current });
+  }
+  await client.query(
+    `DELETE FROM v3_workspace_docs WHERE workspace_uid = $1 AND (key = $2 OR key LIKE $3)`,
+    [workspaceUid, field, `${field}/%`]
+  );
+  // Scrub field name from historical saves key log
+  const saves = (await client.query(
+    `SELECT version, keys FROM v3_workspace_saves WHERE workspace_uid = $1`,
+    [workspaceUid]
+  )).rows;
+  for (const row of saves) {
+    const parts = String(row.keys || '').split(' ').filter(k => k && k !== field && !k.startsWith(field + '/'));
+    const nextKeys = parts.join(' ');
+    if (nextKeys !== row.keys) {
+      await client.query(
+        `UPDATE v3_workspace_saves SET keys = $3 WHERE workspace_uid = $1 AND version = $2`,
+        [workspaceUid, row.version, nextKeys]
+      );
+    }
+  }
+  const next = current + 1;
+  await client.query(
+    `INSERT INTO v3_workspace_saves(workspace_uid, version, at, by, keys) VALUES ($1, $2, NOW(), $3, '')`,
+    [workspaceUid, next, String(by)]
+  );
+  return { version: next };
+}
+
+module.exports = { readWorkspaceDoc, readWorkspaceDocSince, writeWorkspaceDoc, purgeWorkspaceField, KEY_RE, SAVE_ID_RE };

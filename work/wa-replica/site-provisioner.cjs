@@ -325,7 +325,15 @@ function create({ config, docker, freeMb, totalMb = null, openwaUrl = openwaAddr
     Image: config.serverImage,
     Cmd: ['node', 'work/wa-replica/serve.cjs', '8080'],
     User: config.runAs,
-    Env: ['WA_SCRM_DATA_DIR=/data', `WA_SCRM_SITE_ID=${id}`, `WA_SCRM_OPENWA_ENV=/data/${names(id).settings}`, 'WA_SCRM_LISTEN=0.0.0.0', `WA_SCRM_EGRESS_PROXY_PORT=${openwaProxy.DEFAULT_RELAY_PORT}`, `TZ=${process.env.WA_SCRM_TZ || process.env.TZ || 'Asia/Shanghai'}`, ...(config.hostAiEnv ? ['WA_SCRM_AI_ENV=/run/wa-scrm/ai.env'] : [])],
+    Env: [
+      'WA_SCRM_DATA_DIR=/data', `WA_SCRM_SITE_ID=${id}`, `WA_SCRM_OPENWA_ENV=/data/${names(id).settings}`, 'WA_SCRM_LISTEN=0.0.0.0', `WA_SCRM_EGRESS_PROXY_PORT=${openwaProxy.DEFAULT_RELAY_PORT}`, `TZ=${process.env.WA_SCRM_TZ || process.env.TZ || 'Asia/Shanghai'}`,
+      ...(config.hostAiEnv ? ['WA_SCRM_AI_ENV=/run/wa-scrm/ai.env'] : []),
+      ...(config.pgUrl ? [`WA_SCRM_PG_URL=${config.pgUrl}`] : []),
+      ...(config.pgAdminUrl ? [`WA_SCRM_PG_ADMIN_URL=${config.pgAdminUrl}`] : []),
+      ...(config.pgAppPassword ? [`WA_SCRM_PG_APP_PASSWORD=${config.pgAppPassword}`] : []),
+      ...(config.pgLiveDocs ? [`WA_SCRM_PG_LIVE_DOCS=${config.pgLiveDocs}`] : []),
+      ...(config.v3VaultKey ? [`WA_SCRM_V3_VAULT_KEY=${config.v3VaultKey}`] : []),
+    ],
     Labels: labels(id, 'server'),
     HostConfig: {
       NetworkMode: config.network, RestartPolicy: { Name: 'unless-stopped' }, Memory: config.serverMemoryMb * 1048576, PidsLimit: 256, ReadonlyRootfs: true, Init: true,
@@ -832,6 +840,11 @@ function configFromEnv(env = process.env) {
     maxSites: number('WA_SCRM_MAX_SITES', 4), minFreeMb: number('WA_SCRM_MIN_FREE_MB', 1400), openwaMemoryMb: number('WA_SCRM_OPENWA_MEMORY_MB', 1536), serverMemoryMb: number('WA_SCRM_SERVER_MEMORY_MB', 256),
     ...(env.WA_SCRM_MAX_OPENWA_CONTAINERS !== undefined && env.WA_SCRM_MAX_OPENWA_CONTAINERS !== '' ? { maxOpenwa: number('WA_SCRM_MAX_OPENWA_CONTAINERS', 12) } : {}),
     ...(env.WA_SCRM_OPENWA_SLOT_MEMORY_MB !== undefined && env.WA_SCRM_OPENWA_SLOT_MEMORY_MB !== '' ? { openwaSlotMemoryMb: number('WA_SCRM_OPENWA_SLOT_MEMORY_MB', 2048) } : {}),
+    ...(env.WA_SCRM_PG_URL ? { pgUrl: env.WA_SCRM_PG_URL } : {}),
+    ...(env.WA_SCRM_PG_ADMIN_URL ? { pgAdminUrl: env.WA_SCRM_PG_ADMIN_URL } : {}),
+    ...(env.WA_SCRM_PG_APP_PASSWORD ? { pgAppPassword: env.WA_SCRM_PG_APP_PASSWORD } : {}),
+    ...(env.WA_SCRM_PG_LIVE_DOCS ? { pgLiveDocs: env.WA_SCRM_PG_LIVE_DOCS } : {}),
+    ...(env.WA_SCRM_V3_VAULT_KEY ? { v3VaultKey: env.WA_SCRM_V3_VAULT_KEY } : {}),
   };
 }
 // The host's free and total memory in MB, as the kernel reckons what can be had without swapping.

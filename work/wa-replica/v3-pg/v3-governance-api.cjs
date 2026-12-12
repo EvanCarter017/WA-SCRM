@@ -137,11 +137,15 @@ function createV3GovernanceApi({
   const effectiveAppUrl = appUrl || adminUrl;
   const effectiveAppPass = appPassword || extractPasswordFromUrl(effectiveAppUrl);
   const { createPgPools } = require('./pg-pool.cjs');
-  const pools = injectedPools || createPgPools({ adminUrl: effectiveAdminUrl, appUrl: effectiveAppUrl, max: 16 });
+  const sharedBridgePools = !injectedPools && site?.pgBridge?.configured && site?.pgBridge?.pools ? site.pgBridge.pools : null;
+  const pools = injectedPools || sharedBridgePools || createPgPools({ adminUrl: effectiveAdminUrl, appUrl: effectiveAppUrl, max: 16 });
   const pgAuth = createPgAuth(pools);
+  const pgLiveDocs = process.env.WA_SCRM_PG_LIVE_DOCS === '1' || Boolean(site?.pgBridge?.liveDocs);
 
   let schemaReady = false;
   let schemaInitPromise = null;
+  let bootRetryTimer = null;
+  let closed = false;
   async function ensureReady() {
     if (schemaReady) return;
     if (!schemaInitPromise) {
@@ -155,16 +159,30 @@ function createV3GovernanceApi({
     await schemaInitPromise;
   }
 
-  // Trigger non-blocking background schema init so startup never delays HTTP server bind
-  ensureReady().catch(err => {
-    console.error('v3 pg schema bootstrap deferred:', err?.code || err?.message || err);
-  });
+  // Self-healing startup retry loop (eliminates cold-boot ECONNREFUSED race against wa-scrm-pg initdb)
+  {
+    let bootAttempts = 0;
+    const tryBoot = () => {
+      if (closed || schemaReady) return;
+      bootAttempts += 1;
+      ensureReady().catch(err => {
+        if (bootAttempts <= 15 && !closed) {
+          bootRetryTimer = setTimeout(tryBoot, 2000);
+          bootRetryTimer.unref?.();
+        } else {
+          console.error('v3 pg schema bootstrap failed after retries:', err?.code || err?.message || err);
+        }
+      });
+    };
+    tryBoot();
+  }
 
   const shadowSync = createShadowSyncManager({
     dataDir: dir,
     pools,
     vaultKey,
     intervalMs: shadowIntervalMs,
+    pgLiveDocs,
     ensureReady,
   });
 
@@ -217,7 +235,8 @@ function createV3GovernanceApi({
         return sendJson(res, 200, {
           ok: true,
           enabled: true,
-          mode: 'wave_m1_shadow',
+          mode: pgLiveDocs ? 'wave_m2_m3_pg_live' : 'wave_m1_shadow',
+          pgLiveDocs,
           primaryWorkspaceUid,
           workspaces: rows.map(r => ({
             workspaceUid: r.workspace_uid,
@@ -256,7 +275,7 @@ function createV3GovernanceApi({
         const list = await pools.withTenantTx({ role: user.role, username: user.username }, client =>
           gov.listWorkspacesOverview(client, user)
         );
-        return sendJson(res, 200, { ok: true, mode: 'wave_m1_shadow', workspaces: list });
+        return sendJson(res, 200, { ok: true, mode: pgLiveDocs ? 'wave_m2_m3_pg_live' : 'wave_m1_shadow', pgLiveDocs, workspaces: list });
       }
 
       // 4. Reveal Immutable Static Inheritance Token (Admin/Supervisor + append-only audit)
@@ -283,6 +302,12 @@ function createV3GovernanceApi({
           .filter(Boolean);
 
         const created = await pgAuth.createUser({ username, name: name || username, role: 'agent', legacySite: slug, password, mustChange: false });
+        // Also mirror login account into auth.db when running alongside site-api.cjs so newcomer can sign in immediately!
+        if (site?.auth && !site.auth.listUsers().some(u => u.username === username)) {
+          try {
+            await site.auth.createUser({ username, name: name || username, role: 'agent', site: slug, password, mustChange: false });
+          } catch {}
+        }
         const result = await pools.withTenantTx({ role: user.role, username: user.username }, async client => {
           const wsInit = await gov.ensureWorkspace(client, { slug, displayName, actor: user, vaultKey });
           const wsUid = wsInit.workspace.workspace_uid;
@@ -303,7 +328,8 @@ function createV3GovernanceApi({
           }
           return { workspaceUid: wsUid, slug, tokenPrefix: wsInit.workspace.token_prefix, inherited };
         });
-        return sendJson(res, 200, { ok: true, mode: 'wave_m1_shadow', user: created.user, ...result });
+        site?.pgBridge?.invalidateGrantCache?.(username);
+        return sendJson(res, 200, { ok: true, mode: pgLiveDocs ? 'wave_m2_m3_pg_live' : 'wave_m1_shadow', pgLiveDocs, user: created.user, ...result });
       }
 
       // 6. Grant Workspace Inheritance to Existing User by Immutable Static Token
@@ -317,6 +343,7 @@ function createV3GovernanceApi({
             reason: body.reason || 'admin_token_grant',
           })
         );
+        site?.pgBridge?.invalidateGrantCache?.(body.username);
         return sendJson(res, 200, { ok: true, alreadyActive: out.alreadyActive, workspace: out.workspace, grant: out.grant });
       }
 
@@ -331,6 +358,7 @@ function createV3GovernanceApi({
             reason: body.reason || 'admin_revoke',
           })
         );
+        site?.pgBridge?.invalidateGrantCache?.(body.username);
         return sendJson(res, 200, out);
       }
 
@@ -389,8 +417,13 @@ function createV3GovernanceApi({
   }
 
   async function close() {
+    closed = true;
+    if (bootRetryTimer) {
+      clearTimeout(bootRetryTimer);
+      bootRetryTimer = null;
+    }
     shadowSync.close();
-    if (!injectedPools) {
+    if (!injectedPools && !sharedBridgePools) {
       await pools.close();
     }
   }
