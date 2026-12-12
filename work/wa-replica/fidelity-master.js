@@ -1810,7 +1810,7 @@
       <label class="field"><span>存放区域</span><select id="master-scr-zone-sel" name="zone">${zOpts}</select></label>
       <label class="field"><span>所属分组</span><select id="master-scr-group-sel" name="groupId">${gOpts}</select></label>
       <label class="field"><span>话术标题</span><input name="title" maxlength="80" required value="${esc(item?.title || '')}" placeholder="输入话术标题"></label>
-      <label class="field"><span>快捷码（选填，如 ship / pay）</span><input name="shortcut" maxlength="24" value="${esc(item?.shortcut || '')}" placeholder="在聊天框输入 /快捷码 呼出"></label>
+      <label class="field"><span>快捷码（选填，如 ship / pay）</span><input name="shortcut" maxlength="24" value="${esc(item?.shortcut || '')}" placeholder="选填，便于在话术库中快速搜索定位"></label>
       <label class="field"><span>中文场景说明（选填）</span><input name="cnSummary" maxlength="300" value="${esc(item?.cnSummary || '')}" placeholder="一句话说明适用时机与中文含义"></label>
       <label class="field"><span>话术正文（支持 {{客户名}}、{{顾问名}}）</span><textarea name="body" rows="5" maxlength="4000" required>${esc(item?.body || '')}</textarea></label>
       <label class="field" style="display:flex;align-items:center;gap:6px"><input type="checkbox" name="pinned" value="1"${item?.pinned ? ' checked' : ''} style="width:auto"><span>置顶为常用话术</span></label>

@@ -2024,6 +2024,7 @@
       lcChatMenuClose();
       ui.customer = id;
       fid.chatOpen = true;
+      fid.waScriptsOpen = false;
       fid.waInfoOpen = true;
       fid.waInfoTab = 'info';
       render();
@@ -2156,8 +2157,11 @@
       `<button type="button" class="icon-button${cls ? ' ' + cls : ''}" data-action="${action}" ${fidActionID(c?.id || '')} ${extra} aria-label="${label}" title="${label}" ${(needs && !c) || (noGroup && isGroup) ? 'disabled' : ''}>${icon(glyph)}</button>`;
     const starCount = c ? (data.messages[c.id] || []).filter(m => m.starred && !m.revoked).length : 0;
     const starBtn = `<button type="button" class="icon-button${starCount ? ' has-dot' : ''}" data-action="openwaShowStarred" ${fidActionID(c?.id || '')} aria-label="星标消息" title="${starCount ? '星标消息（' + starCount + ' 条）' : '星标消息'}" ${!c ? 'disabled' : ''}>${icon('Star')}${starCount ? `<span class="tool-badge">${starCount > 99 ? '99+' : starCount}</span>` : ''}</button>`;
+    const scriptsOpen = Boolean(fid.waScriptsOpen);
+    const scriptsBtn = `<button type="button" class="icon-button${scriptsOpen ? ' is-active' : ''}" data-action="waToggleScriptsDrawer" aria-label="话术库" aria-pressed="${scriptsOpen}" title="${scriptsOpen ? '收起话术库抽屉' : '展开话术库抽屉'}">${icon('MessageSquareText')}</button>`;
     return `<aside class="tool-rail" aria-label="会话工具">
       ${t('会话筛选', 'fidChatFilters', 'Filter')}
+      ${scriptsBtn}
       ${isGroup ? t('群成员与群简介', 'openwaGroupInfo', 'UsersRound', true) : t('客户档案', 'profile', 'ContactRound', true)}
       ${t('安排客户跟进', 'followup', 'CalendarPlus', true, '', '', true)}
       ${t('客户标签', 'assignTags', 'Tags', true, '', '', true)}

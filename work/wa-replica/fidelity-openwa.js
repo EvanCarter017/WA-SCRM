@@ -1903,7 +1903,7 @@
   }
 
   function waInfoPaneHTML(c) {
-    if (!c || !fid.waInfoOpen) return '';
+    if (!c || !fid.waInfoOpen || fid.waScriptsOpen) return '';
     const isGroup = openwaIsGroup(c);
     const hasCrmV2 = Boolean(window.WA_CRM_V2);
     const tab = (isGroup || !hasCrmV2) ? 'info' : (['info', 'crm', 'orders'].includes(fid.waInfoTab) ? fid.waInfoTab : 'info');
@@ -2171,9 +2171,11 @@
     const blankBanner = !c ? openwaConnBannerHTML(null) : '';
     const rows = hasChat ? conversationRows() : (scope.length ? '<div class="fid-wa-empty">还没有会话</div>'
       : `<div class="fid-wa-empty">${fidButton('前往号码管理','fidWaTab','Smartphone','tint',fidActionID('numbers'))}</div>`);
-    const infoOpen = Boolean(c && fid.waInfoOpen);
+    const scriptsOpen = Boolean(fid.waScriptsOpen);
+    const infoOpen = Boolean(c && fid.waInfoOpen && !scriptsOpen);
     setTimeout(() => {
       if (infoOpen) waHydrateInfoPane(c);
+      if (scriptsOpen && typeof scrHydrateDrawer === 'function') scrHydrateDrawer();
       if (fid.waChatSearchOpen && fid.waChatSearchQuery) {
         const pendingTarget = fid.waPendingJumpMsg || null;
         fid.waPendingJumpMsg = null;
@@ -2181,7 +2183,7 @@
       }
     }, 0);
     return `<section class="inbox-page fid-wa"><h1 class="sr-only">会话管理</h1>
-      <div class="inbox-layout ${ui.mobileChat&&c?'mobile-chat':'mobile-list'}${infoOpen ? ' is-info-open' : ''}">
+      <div class="inbox-layout ${ui.mobileChat&&c?'mobile-chat':'mobile-list'}${infoOpen ? ' is-info-open' : ''}${scriptsOpen ? ' is-scripts-open' : ''}">
         <section class="conversation-pane" aria-label="会话列表"><div class="conversation-top">
           ${lcWakeBannerHTML()}
           <div class="wa-pane-header">
@@ -2205,6 +2207,7 @@
         </div><div class="conversation-list" id="conversation-list">${archivedStrip}${rows}</div><div class="wa-pane-resizer" id="wa-pane-resizer" role="separator" aria-orientation="vertical" aria-label="调整会话列表宽度" title="拖动调整会话列表宽度（双击恢复默认）"></div></section>
         ${c?chatHTML(c):`<section class="chat-pane fid-chat-blank">${blankBanner}<div>${icon('MessageCircle')}<span>${blank}</span><small>客户给你的号码发消息后，会话会显示在这里</small></div></section>`}
         ${waInfoPaneHTML(c)}
+        ${typeof waScriptsDrawerHTML === 'function' ? waScriptsDrawerHTML(c) : ''}
         ${toolsRailHTML(c)}
       </div></section>`;
   };
@@ -6528,11 +6531,15 @@
     const box = $('#messages'), atBottom = !box || box.scrollHeight - box.clientHeight - box.scrollTop <= 40, top = box?.scrollTop;
     const prevHeight = box?.scrollHeight || 0, prevCustomer = box?.dataset?.customer || '';
     const listTop = $('#conversation-list')?.scrollTop;
+    const scrListTop = $('#scr-drawer-list')?.scrollTop;
     window.__waIgnoreMenuScrollUntil = Date.now() + 180;
     render();
     if ($('#conversation-list') && listTop) {
       window.__waIgnoreMenuScrollUntil = Date.now() + 180;
       $('#conversation-list').scrollTop = listTop;
+    }
+    if ($('#scr-drawer-list') && scrListTop) {
+      $('#scr-drawer-list').scrollTop = scrListTop;
     }
     if (!atBottom && $('#messages')) requestAnimationFrame(() => {
       const again = $('#messages');
@@ -7432,7 +7439,10 @@
     openwaImportWaLabelsToTags:()=>openwaImportWaLabels('tag'),
     waToggleInfoPane: () => {
       fid.waInfoOpen = !fid.waInfoOpen;
-      if (fid.waInfoOpen && !fid.waInfoTab) fid.waInfoTab = 'info';
+      if (fid.waInfoOpen) {
+        fid.waScriptsOpen = false;
+        if (!fid.waInfoTab) fid.waInfoTab = 'info';
+      }
       render();
     },
     waInfoClose: () => {
@@ -7603,7 +7613,10 @@
       const c = selectedCustomer();
       if (c) {
         fid.waInfoOpen = !fid.waInfoOpen;
-        if (fid.waInfoOpen && !fid.waInfoTab) fid.waInfoTab = 'info';
+        if (fid.waInfoOpen) {
+          fid.waScriptsOpen = false;
+          if (!fid.waInfoTab) fid.waInfoTab = 'info';
+        }
         render();
         return;
       }
@@ -7633,6 +7646,7 @@
     const starCount = (data.messages[c.id] || []).filter(m => m.starred && !m.revoked).length;
     if (openwaIsGroup(c)) {
       modal('群聊工具', `<div class="modal-body"><div class="mobile-tool-menu">
+        <button type="button" data-action="waOpenScriptsFromMobile">${icon('MessageSquareText')}话术库</button>
         <button type="button" data-action="openwaGroupInfo" data-id="${sid}">${icon('UsersRound')}群成员与群简介</button>
         <button type="button" data-action="openwaShowStarred" data-id="${sid}">${icon('Star')}星标消息${starCount ? ` (${starCount})` : ''}</button>
         <a href="/numbers" data-nav="numbers">${icon('Smartphone')}号码管理</a>
@@ -7640,6 +7654,7 @@
       return;
     }
     modal('会话工具', `<div class="modal-body"><div class="mobile-tool-menu">
+      <button type="button" data-action="waOpenScriptsFromMobile">${icon('MessageSquareText')}话术库</button>
       <button type="button" data-action="profile" data-id="${sid}">${icon('ContactRound')}客户档案</button>
       <button type="button" data-action="waAssignGroups" data-id="${sid}">${icon('Layers')}客户分组</button>
       <button type="button" data-action="assignTags" data-id="${sid}">${icon('Tags')}客户标签</button>

@@ -1,6 +1,7 @@
   // Standalone High-Frequency Scripts Library (public zone + employee folders) backed by /api/site/scripts*.
-  // Partition & write rules match materials library 1-to-1, while UX is tailored for rapid search,
-  // bilingual CN/EN preview, pin/frequency ranking, floating composer picker (WhatsApp & Email), and "/" slash trigger.
+  // Partition & write rules match materials library 1-to-1. In WhatsApp #inbox it docks as a persistent right-side
+  // drawer toggled from the right tool-rail (with default-collapsed personal category accordions & direct click-to-fill),
+  // and in Email #emails it opens via window.WA_SCRIPTS.openPicker with the same category & search logic.
   const scrStore = {
     loaded: false,
     loading: false,
@@ -20,20 +21,28 @@
     query: '',
     onlyPinned: false,
     selection: new Set(),
+    drawerZone: 'all',
+    drawerGroup: '',
+    drawerQuery: '',
+    drawerOnlyPinned: false,
+    drawerExpandedGroups: new Set(),
     popOpen: false,
     popZone: 'all',
     popGroup: '',
     popQuery: '',
     popOnlyPinned: false,
+    popExpandedGroups: new Set(),
     popIdx: 0,
-    popCtx: null, // { mode: 'wa' | 'email', customerName, repName, storeName, onInsert, onSend, anchorEl }
-    slashOpen: false,
-    slashQuery: '',
-    slashIdx: 0,
+    popCtx: null, // { mode: 'email', customerName, repName, storeName, onInsert, anchorEl }
   };
   ui.pageSizes.scripts ||= 30;
 
   const scrZoneInfo = id => scrStore.zones.find(z => z.id === id) || null;
+  const scrIsPersonalZone = id => {
+    if (!id || id === 'all' || id === 'public') return false;
+    const z = scrZoneInfo(id);
+    return Boolean(z && z.kind !== 'public');
+  };
   const scrCanEditZone = id => Boolean(scrZoneInfo(id)?.editable);
   const scrEditableZones = () => scrStore.zones.filter(z => z.editable);
   const scrZoneLabel = id => {
@@ -109,6 +118,20 @@
         if (scrView.group && scrView.group !== '__none' && !scrStore.groups.some(g => g.id === scrView.group)) {
           scrView.group = '';
         }
+        if (scrView.drawerZone !== 'all' && !scrStore.zones.some(z => z.id === scrView.drawerZone)) {
+          scrView.drawerZone = 'all';
+          scrView.drawerGroup = '';
+        }
+        if (scrView.drawerGroup && scrView.drawerGroup !== '__none' && !scrStore.groups.some(g => g.id === scrView.drawerGroup)) {
+          scrView.drawerGroup = '';
+        }
+        if (scrView.popZone !== 'all' && !scrStore.zones.some(z => z.id === scrView.popZone)) {
+          scrView.popZone = 'all';
+          scrView.popGroup = '';
+        }
+        if (scrView.popGroup && scrView.popGroup !== '__none' && !scrStore.groups.some(g => g.id === scrView.popGroup)) {
+          scrView.popGroup = '';
+        }
         const validIds = new Set(scrStore.items.map(x => x.id));
         for (const id of [...scrView.selection]) if (!validIds.has(id)) scrView.selection.delete(id);
       } else {
@@ -121,8 +144,8 @@
     } finally {
       scrStore.loading = false;
       if (ui.view === 'scripts') render();
+      if (ui.view === 'inbox' && fid.waScriptsOpen) scrRenderDrawerBody();
       if (scrView.popOpen) scrRenderPopoverBody();
-      if (scrView.slashOpen) scrRenderSlashMenu();
     }
   }
 
@@ -230,12 +253,12 @@
     </aside>`;
 
     const zoneBanner = activeZone === 'all'
-      ? '<span class="fid-small-note">全局检索公共话术区与所有同事话术；在 WhatsApp 与邮件回复框点击「话术库」或输入 <code>/</code> 即可极速填入。支持变量 <code>{{客户名}}</code>、<code>{{顾问名}}</code>。</span>'
+      ? '<span class="fid-small-note">全局检索公共话术区与所有同事话术；在 WhatsApp 右侧功能栏可展开常驻「话术库」抽屉，点击条目直接填入输入框。支持变量 <code>{{客户名}}</code>、<code>{{顾问名}}</code>。</span>'
       : zoneObj?.kind === 'public'
-        ? '<span class="fid-small-note">全员共享公共话术区：置顶与高频使用话术自动排在前列；支持在 WhatsApp 输入 <code>/快捷码</code> 或点击工具栏一键调用。</span>'
+        ? '<span class="fid-small-note">全员共享公共话术区：置顶与高频使用话术自动排在前列；在 WhatsApp 右侧常驻抽屉与邮件回复框中均可一键填入。</span>'
         : zoneObj?.editable
-          ? `<span class="fid-small-note">${zoneObj.isMine ? '你的个人高频话术库：可自由增删置顶，同事也可全局查阅并在聊天/邮件中复用。' : `正在管理「${esc(zoneObj.ownerName)}」的话术区（主管权限）。`}</span>`
-          : `<span class="fid-small-note mat-readonly-note">${icon('LockKeyhole')}<span>归属：${esc(zoneObj?.ownerName || '')}（全员可复制与调用发送，不可修改他人话术）</span></span>`;
+          ? `<span class="fid-small-note">${zoneObj.isMine ? '你的个人高频话术库：可自由增删分类与置顶，在右侧常驻抽屉中默认按个人分类折叠展示。' : `正在管理「${esc(zoneObj.ownerName)}」的话术区（主管权限）。`}</span>`
+          : `<span class="fid-small-note mat-readonly-note">${icon('LockKeyhole')}<span>归属：${esc(zoneObj?.ownerName || '')}（全员可复制与调用填入，不可修改他人话术）</span></span>`;
 
     const cards = page.map(item => {
       const canEdit = scrCanEditZone(item.zone);
@@ -277,7 +300,7 @@
           : `<div class="fid-ops-empty"><p>${scrView.query || scrView.onlyPinned ? '没有匹配的话术。' : '当前区域还没有话术。'}</p>${canEditCurrentZone ? fidButton('新建话术', 'scrAdd', 'Plus', 'blue') : ''}</div>`;
 
     return `<section class="fid-page fid-ops-scripts"><div class="fid-panel">
-      ${fidHead('话术库', '独立高频文本话术中心：分区权限与素材库一致，支持中文场景标注、置顶排序、/ 快捷触发及 WhatsApp / 邮件一键调用。')}
+      ${fidHead('话术库', '独立高频文本话术中心：分区权限与素材库一致，支持中文场景标注、个人分类折叠、置顶排序及 WhatsApp 右侧常驻抽屉一键填入。')}
       <div class="mat-zones" role="tablist" aria-label="话术区域">${zoneTabs}</div>
       <div class="mat-zone-sub">${zoneBanner}</div>
       <div class="mat-toolbar">
@@ -340,22 +363,22 @@
     fidConfirm('删除话术分组', `确定删除空分组「${g.name}」？`, 'scrGroupDeleteConfirmed', id, 'danger');
   }
 
-  function openScriptItemForm(id = '') {
+  function openScriptItemForm(id = '', forcedZone = '') {
     const item = id ? scrStore.items.find(x => x.id === id) : null;
     const editable = scrEditableZones();
     if (!editable.length) return toast('当前没有可写入的话术区域。');
     if (item && !scrCanEditZone(item.zone)) return toast('无权编辑他人的话术。');
-    const defaultZone = item ? item.zone : (scrView.zone !== 'all' && scrCanEditZone(scrView.zone) ? scrView.zone : 'public');
+    const defaultZone = item ? item.zone : (forcedZone && scrCanEditZone(forcedZone) ? forcedZone : (scrView.zone !== 'all' && scrCanEditZone(scrView.zone) ? scrView.zone : 'public'));
     const defaultGroup = item ? item.groupId : (scrView.zone === defaultZone && scrView.group && scrView.group !== '__none' ? scrView.group : '');
     fidForm(item ? '编辑话术' : '新建话术', 'scr-item',
       `<input type="hidden" name="id" value="${esc(item?.id || '')}">` +
       fidFormRow('存放区域', `<select class="fid-select" id="scr-item-zone" name="zone" style="width:100%">${editable.map(z => option(z.id, z.name, defaultZone)).join('')}</select>`, 'scr-item-zone', true) +
       fidFormRow('场景分组', `<select class="fid-select" id="scr-item-group" name="groupId" style="width:100%">${scrGroupOptionsForZone(defaultZone, defaultGroup)}</select>`, 'scr-item-group') +
       fidFormRow('话术标题', `<input class="fid-input" id="scr-item-title" name="title" maxlength="80" style="width:100%" value="${esc(item?.title || '')}" placeholder="例如：弃单首轮温和跟进、满额包邮说明" required>`, 'scr-item-title', true) +
-      fidFormRow('快捷码', `<input class="fid-input" id="scr-item-shortcut" name="shortcut" maxlength="24" style="width:100%" value="${esc(item?.shortcut || '')}" placeholder="选填，如 ship 或 pay（在聊天框输入 /ship 即刻呼出）">`, 'scr-item-shortcut') +
+      fidFormRow('快捷码', `<input class="fid-input" id="scr-item-shortcut" name="shortcut" maxlength="24" style="width:100%" value="${esc(item?.shortcut || '')}" placeholder="选填，如 ship 或 pay（便于在话术库搜索定位）">`, 'scr-item-shortcut') +
       fidFormRow('中文说明', `<input class="fid-input" id="scr-item-cn" name="cnSummary" maxlength="300" style="width:100%" value="${esc(item?.cnSummary || '')}" placeholder="选填：一句话说明这条外文话术的意思与适用时机">`, 'scr-item-cn') +
-      fidFormRow('话术正文', `<textarea class="fid-input" id="scr-item-body" name="body" rows="5" maxlength="4000" style="width:100%" placeholder="输入实际发送的话术内容，支持变量 {{客户名}}、{{顾问名}}、{{店铺名}}" required>${esc(item?.body || '')}</textarea><span class="fid-field-help">发送或填入时自动替换 <code>{{客户名}}</code> 与 <code>{{顾问名}}</code>；可先填入输入框再做微调。</span>`, 'scr-item-body', true) +
-      `<div class="fid-form-row"><span class="fid-form-label">常用置顶</span><div><label class="fid-ops-check"><input type="checkbox" name="pinned" value="1"${item?.pinned ? ' checked' : ''}>置顶在话术列表和快捷面板最上方</label></div></div>`,
+      fidFormRow('话术正文', `<textarea class="fid-input" id="scr-item-body" name="body" rows="5" maxlength="4000" style="width:100%" placeholder="输入实际发送的话术内容，支持变量 {{客户名}}、{{顾问名}}、{{店铺名}}" required>${esc(item?.body || '')}</textarea><span class="fid-field-help">点击话术条目填入输入框时自动替换 <code>{{客户名}}</code> 与 <code>{{顾问名}}</code>；可先微调后再发送。</span>`, 'scr-item-body', true) +
+      `<div class="fid-form-row"><span class="fid-form-label">常用置顶</span><div><label class="fid-ops-check"><input type="checkbox" name="pinned" value="1"${item?.pinned ? ' checked' : ''}>置顶在话术列表和右侧抽屉最上方</label></div></div>`,
       item ? '保存修改' : '保存话术', { wide: true });
   }
 
@@ -414,11 +437,233 @@
     toast(`已删除 ${res.body?.deleted || ids.length} 条话术。`);
   }
 
-  // ---- Entry #2: High-Frequency Floating Script Picker (WhatsApp & Email) ----
-  function scriptsPickerButton() {
-    return `<button type="button" class="composer-chip" data-action="scriptsPick" aria-label="话术库" title="快速搜索并填入高频话术（也可在输入框输入 / 触发）">${icon('MessageSquareText')}<span>话术</span></button>`;
+  // ---- Shared Card & Personal Collapsible Group Renderers (Docked WA Drawer + Email Picker) ----
+  function scrItemCardHTML(item, { surface = 'drawer', showZone = false, showGroup = false, isActive = false } = {}) {
+    return `<div class="scr-drawer-item${isActive ? ' is-active' : ''}${item.pinned ? ' is-pinned' : ''}" data-scr-fill="${esc(item.id)}" data-scr-surface="${surface}" role="button" tabindex="0" title="点击直接填入输入框">
+      <div class="scr-drawer-item-hd">
+        <div class="scr-drawer-item-head-left">
+          ${item.pinned ? '<span class="scr-pop-pin" title="已置顶">★</span>' : ''}
+          <strong class="scr-drawer-item-title">${esc(item.title)}</strong>
+          ${item.shortcut ? `<code class="scr-shortcut-tag">/${esc(item.shortcut)}</code>` : ''}
+        </div>
+        <button type="button" class="scr-drawer-copy-btn" data-scr-copy="${esc(item.id)}" data-scr-surface="${surface}" title="复制话术" aria-label="复制话术">${icon('Copy')}</button>
+      </div>
+      ${item.cnSummary ? `<div class="scr-drawer-item-cn">${esc(item.cnSummary)}</div>` : ''}
+      <div class="scr-drawer-item-body">${esc(item.body)}</div>
+      ${(showZone || (showGroup && item.groupId) || item.useCount > 0) ? `<div class="scr-drawer-item-meta">
+        ${showZone ? `<span class="mat-badge ${item.zone === 'public' ? 'pub' : 'emp'}">${esc(scrZoneLabel(item.zone))}</span>` : ''}
+        ${showGroup && item.groupId ? `<span class="mat-badge grp">${esc(scrGroupName(item.groupId))}</span>` : ''}
+        ${item.useCount > 0 ? `<small class="scr-pop-use">${item.useCount}次</small>` : ''}
+      </div>` : ''}
+    </div>`;
   }
 
+  function scrPersonalBucketsForZone(zoneId, matchingItems) {
+    const zoneGroups = scrStore.groups.filter(g => g.zone === zoneId);
+    const validIds = new Set(zoneGroups.map(g => g.id));
+    const buckets = zoneGroups.map(g => ({
+      key: g.id,
+      name: g.name,
+      note: g.note || '',
+      items: matchingItems.filter(it => it.groupId === g.id),
+    }));
+    const ungrouped = matchingItems.filter(it => !it.groupId || !validIds.has(it.groupId));
+    if (ungrouped.length) {
+      buckets.push({ key: '__none', name: '未分组', note: '', items: ungrouped });
+    }
+    return buckets;
+  }
+
+  function scrRenderSurfaceBodyHTML({ zoneId, groupId, query, onlyPinned, expandedSet, surface, highlightIdx = -1 }) {
+    if (scrStore.loading && !scrStore.loaded) {
+      return '<div class="scr-pop-empty">正在加载话术库…</div>';
+    }
+    if (scrStore.error) {
+      return `<div class="scr-pop-empty">${esc(scrStore.error)}</div>`;
+    }
+    const cleanQ = String(query || '').trim();
+    const usePersonalAccordion = !onlyPinned && scrIsPersonalZone(zoneId);
+    if (usePersonalAccordion) {
+      const matched = scrFilteredItems({ zone: zoneId, group: '', query: cleanQ, onlyPinned: false });
+      let buckets = scrPersonalBucketsForZone(zoneId, matched);
+      if (cleanQ) buckets = buckets.filter(b => b.items.length > 0);
+      if (!buckets.length) {
+        return `<div class="scr-pop-empty">${cleanQ ? '没有匹配的话术。' : '当前个人话术区暂无分类或话术，点击「新建」即可添加。'}</div>`;
+      }
+      const allOpen = buckets.length > 0 && buckets.every(b => expandedSet.has(b.key));
+      const toolbar = cleanQ ? '' : `<div class="scr-acc-bar">
+        <span>按个人分类折叠 · 共 ${buckets.length} 类</span>
+        ${buckets.length > 1 ? `<button type="button" class="scr-acc-all-btn" data-scr-acc-all="${surface}" data-scr-acc-mode="${allOpen ? 'collapse' : 'expand'}">${allOpen ? '全部折叠' : '展开全部'}</button>` : ''}
+      </div>`;
+      return toolbar + `<div class="scr-acc-list">${buckets.map(b => {
+        const isOpen = cleanQ ? true : expandedSet.has(b.key);
+        return `<section class="scr-acc-group${isOpen ? ' is-open' : ''}" data-scr-acc-group="${esc(b.key)}">
+          <button type="button" class="scr-acc-hd" data-scr-acc-toggle="${surface}" data-scr-acc-key="${esc(b.key)}" aria-expanded="${isOpen}" title="${esc(b.note || b.name)}">
+            <span class="scr-acc-chev">${icon(isOpen ? 'ChevronDown' : 'ChevronRight')}</span>
+            <span class="scr-acc-name">${esc(b.name)}</span>
+            <span class="scr-acc-cnt">${b.items.length}</span>
+          </button>
+          <div class="scr-acc-body"${isOpen ? '' : ' hidden'}>
+            ${b.items.length
+              ? b.items.map(it => scrItemCardHTML(it, { surface, showZone: false, showGroup: false })).join('')
+              : '<div class="scr-acc-empty">该分类下暂无话术</div>'}
+          </div>
+        </section>`;
+      }).join('')}</div>`;
+    }
+    const list = scrFilteredItems({
+      zone: zoneId,
+      group: groupId,
+      query: cleanQ,
+      onlyPinned,
+    }).slice(0, 80);
+    if (!list.length) {
+      return `<div class="scr-pop-empty">${cleanQ || onlyPinned ? '没有匹配的话术。' : '暂无话术。点击上方「新建」或前往「话术库」即可新增。'}</div>`;
+    }
+    const showZone = onlyPinned || zoneId === 'all';
+    const showGroup = !groupId;
+    return list.map((item, idx) => scrItemCardHTML(item, {
+      surface,
+      showZone,
+      showGroup,
+      isActive: highlightIdx >= 0 && idx === highlightIdx,
+    })).join('');
+  }
+
+  function scrZonesHTML(activeZone, onlyPinned, attrName) {
+    const pinCnt = scrStore.items.filter(x => x.pinned).length;
+    return [
+      `<button type="button" class="scr-chip${!onlyPinned && activeZone === 'all' ? ' active' : ''}" data-${attrName}="all">全部 (${scrStore.items.length})</button>`,
+      `<button type="button" class="scr-chip is-pin${onlyPinned ? ' active' : ''}" data-${attrName}="__pinned">★ 置顶 (${pinCnt})</button>`,
+      ...scrStore.zones.map(z => `<button type="button" class="scr-chip${!onlyPinned && activeZone === z.id ? ' active' : ''}" data-${attrName}="${esc(z.id)}">${esc(z.kind === 'public' ? '公共区' : z.isMine ? '我的' : z.ownerName)} (${z.itemCount})</button>`),
+    ].join('');
+  }
+
+  function scrGroupsHTML(activeZone, activeGroup, onlyPinned, attrName) {
+    if (onlyPinned || scrIsPersonalZone(activeZone)) return { html: '', hidden: true };
+    const groups = activeZone === 'all' ? scrStore.groups : scrStore.groups.filter(g => g.zone === activeZone);
+    if (!groups.length) return { html: '', hidden: true };
+    const html = `<button type="button" class="scr-gchip${activeGroup === '' ? ' active' : ''}" data-${attrName}="">全部分组</button>`
+      + groups.map(g => `<button type="button" class="scr-gchip${activeGroup === g.id ? ' active' : ''}" data-${attrName}="${esc(g.id)}">${esc(g.name)}</button>`).join('');
+    return { html, hidden: false };
+  }
+
+  // ---- Entry #2: WhatsApp Persistent Right-Side Docked Scripts Drawer (Toggled from .tool-rail) ----
+  function waScriptsDrawerHTML() {
+    if (!fid.waScriptsOpen) return '';
+    const zonesHtml = scrZonesHTML(scrView.drawerZone, scrView.drawerOnlyPinned, 'scr-drawer-zone');
+    const grp = scrGroupsHTML(scrView.drawerZone, scrView.drawerGroup, scrView.drawerOnlyPinned, 'scr-drawer-group');
+    const listHtml = scrRenderSurfaceBodyHTML({
+      zoneId: scrView.drawerZone,
+      groupId: scrView.drawerGroup,
+      query: scrView.drawerQuery,
+      onlyPinned: scrView.drawerOnlyPinned,
+      expandedSet: scrView.drawerExpandedGroups,
+      surface: 'drawer',
+    });
+    return `<aside class="wa-scripts-drawer" id="wa-scripts-drawer" aria-label="话术库常驻抽屉">
+      <header class="wa-scr-head">
+        <div class="wa-scr-head-title">
+          ${icon('MessageSquareText')}
+          <strong>话术库</strong>
+          <span class="wa-scr-total" id="scr-drawer-total">${scrStore.items.length}</span>
+        </div>
+        <div class="wa-scr-head-ops">
+          <button type="button" class="wa-scr-head-btn" data-action="scrAddFromDrawer" title="新建话术" aria-label="新建话术">${icon('Plus')}<span>新建</span></button>
+          <button type="button" class="wa-scr-head-btn" data-scr-drawer-manage title="打开完整话术库管理页">管理</button>
+          <button type="button" class="icon-button wa-scr-close-btn" data-action="waCloseScriptsDrawer" aria-label="收起话术库" title="收起话术库">${icon('X')}</button>
+        </div>
+      </header>
+      <div class="wa-scr-search-row">
+        <div class="wa-scr-search-wrap">
+          ${icon('Search')}
+          <input type="search" id="scr-drawer-search" class="wa-scr-search" value="${esc(scrView.drawerQuery)}" placeholder="搜索标题、关键词、中文说明或正文…" autocomplete="off" aria-label="搜索话术">
+          <button type="button" class="wa-scr-search-clear" id="scr-drawer-search-clear" data-scr-drawer-clear aria-label="清空搜索" title="清空搜索"${scrView.drawerQuery ? '' : ' hidden'}>${icon('X')}</button>
+        </div>
+      </div>
+      <div class="wa-scr-filters">
+        <div class="wa-scr-zones" id="scr-drawer-zones" role="tablist" aria-label="话术区域">${zonesHtml}</div>
+        <div class="wa-scr-groups" id="scr-drawer-groups"${grp.hidden ? ' hidden' : ''}>${grp.html}</div>
+      </div>
+      <div class="wa-scr-list" id="scr-drawer-list">${listHtml}</div>
+      <div class="wa-scr-foot">
+        <span>点击条目直接填入 · 变量 <code>{{客户名}}</code> <code>{{顾问名}}</code></span>
+      </div>
+    </aside>`;
+  }
+
+  function scrHydrateDrawer() {
+    if (!fid.waScriptsOpen) return;
+    if (!scrStore.loaded && !scrStore.loading) scrLoad(false);
+  }
+
+  function scrRenderDrawerBody(keepScroll = false) {
+    const drawer = document.getElementById('wa-scripts-drawer');
+    if (!drawer) return;
+    const totalEl = drawer.querySelector('#scr-drawer-total');
+    const zEl = drawer.querySelector('#scr-drawer-zones');
+    const gEl = drawer.querySelector('#scr-drawer-groups');
+    const lEl = drawer.querySelector('#scr-drawer-list');
+    const prevTop = keepScroll && lEl ? lEl.scrollTop : 0;
+    if (totalEl) totalEl.textContent = String(scrStore.items.length);
+    if (zEl) zEl.innerHTML = scrZonesHTML(scrView.drawerZone, scrView.drawerOnlyPinned, 'scr-drawer-zone');
+    if (gEl) {
+      const grp = scrGroupsHTML(scrView.drawerZone, scrView.drawerGroup, scrView.drawerOnlyPinned, 'scr-drawer-group');
+      gEl.innerHTML = grp.html;
+      gEl.hidden = grp.hidden;
+    }
+    if (lEl) {
+      lEl.innerHTML = scrRenderSurfaceBodyHTML({
+        zoneId: scrView.drawerZone,
+        groupId: scrView.drawerGroup,
+        query: scrView.drawerQuery,
+        onlyPinned: scrView.drawerOnlyPinned,
+        expandedSet: scrView.drawerExpandedGroups,
+        surface: 'drawer',
+      });
+      paintIcons(lEl);
+      if (keepScroll) lEl.scrollTop = prevTop;
+    }
+  }
+
+  function scrFillWaComposer(id, cardEl) {
+    const item = scrStore.items.find(x => x.id === id);
+    if (!item) return;
+    const c = selectedCustomer();
+    const box = $('#composer-text');
+    if (!c || !box) {
+      toast('请先选择左侧会话，再点击话术填入输入框。');
+      return;
+    }
+    const rep = typeof aiRepName === 'function' ? aiRepName(c.account) : '';
+    const resolved = scrResolveTemplate(item.body, { customerName: c.name || '', repName: rep, storeName: '' });
+    scrRecordUse(item.id);
+    const cur = box.value;
+    box.value = cur.trim() ? `${cur.trimEnd()}\n${resolved}` : resolved;
+    box.dispatchEvent(new Event('input', { bubbles: true }));
+    box.focus();
+    try { box.setSelectionRange(box.value.length, box.value.length); } catch {}
+    if (cardEl) {
+      cardEl.classList.remove('is-just-filled');
+      void cardEl.offsetWidth;
+      cardEl.classList.add('is-just-filled');
+      const cnt = cardEl.querySelector('.scr-pop-use');
+      if (cnt) cnt.textContent = `${item.useCount}次`;
+      setTimeout(() => cardEl.classList.remove('is-just-filled'), 650);
+    }
+  }
+
+  function scrCopyWaItem(id) {
+    const item = scrStore.items.find(x => x.id === id);
+    if (!item) return;
+    const c = selectedCustomer();
+    const rep = c && typeof aiRepName === 'function' ? aiRepName(c.account) : '';
+    const resolved = c ? scrResolveTemplate(item.body, { customerName: c.name || '', repName: rep, storeName: '' }) : item.body;
+    scrRecordUse(item.id);
+    scrCopyText(resolved, `已复制话术「${item.title}」。`);
+  }
+
+  // ---- Entry #3: Email Composer Script Picker (window.WA_SCRIPTS.openPicker) ----
   function ensureScriptPopover() {
     let pop = document.getElementById('scr-quick-popover');
     if (pop) return pop;
@@ -427,12 +672,12 @@
     pop.className = 'scr-pop';
     pop.hidden = true;
     pop.setAttribute('role', 'dialog');
-    pop.setAttribute('aria-label', '快捷话术面板');
+    pop.setAttribute('aria-label', '话术库选择面板');
     pop.innerHTML = `
       <div class="scr-pop-hd">
         <div class="scr-pop-search-wrap">
           ${icon('Search')}
-          <input type="search" id="scr-pop-search" class="scr-pop-search" placeholder="搜索话术标题、/快捷码、中文说明或正文…（↑↓选择，Ctrl+Enter填入）" autocomplete="off">
+          <input type="search" id="scr-pop-search" class="scr-pop-search" placeholder="搜索话术标题、关键词、中文说明或正文…" autocomplete="off">
         </div>
         <button type="button" class="fid-btn slim" data-scr-pop-manage>管理话术库</button>
         <button type="button" class="scr-pop-close" data-scr-pop-close aria-label="关闭">×</button>
@@ -443,8 +688,7 @@
       </div>
       <div class="scr-pop-list" id="scr-pop-list"></div>
       <div class="scr-pop-foot">
-        <span>支持 <code>{{客户名}}</code> / <code>{{顾问名}}</code> 自动替换 · 置顶与高频话术优先展示</span>
-        <span class="scr-pop-kbd-hint"><kbd>↑</kbd><kbd>↓</kbd> 切换 · <kbd>Ctrl</kbd>+<kbd>Enter</kbd> 填入 · <kbd>Esc</kbd> 关闭</span>
+        <span>点击话术条目直接填入 · 个人话术区默认按分类折叠 · 支持 <code>{{客户名}}</code> / <code>{{顾问名}}</code></span>
       </div>
     `;
     document.body.appendChild(pop);
@@ -463,7 +707,7 @@
     });
     searchEl?.addEventListener('keydown', (ev) => {
       if (ev.key === 'Escape') { ev.preventDefault(); closeScriptsPopover(); return; }
-      const rows = [...pop.querySelectorAll('[data-scr-pop-row]')];
+      const rows = [...pop.querySelectorAll('[data-scr-fill][data-scr-surface="pop"]')];
       if (!rows.length) return;
       if (ev.key === 'ArrowDown') {
         ev.preventDefault();
@@ -476,7 +720,7 @@
       } else if (ev.key === 'Enter' && (ev.ctrlKey || ev.metaKey) && !ev.isComposing && ev.keyCode !== 229) {
         ev.preventDefault();
         ev.stopPropagation();
-        const activeId = rows[scrView.popIdx]?.dataset?.scrPopRow;
+        const activeId = rows[scrView.popIdx]?.dataset?.scrFill;
         if (activeId) scrApplyPickedScript(activeId, 'fill');
       }
     });
@@ -504,14 +748,30 @@
         searchEl?.focus();
         return;
       }
-      const sendBtn = ev.target.closest('[data-scr-pop-send]');
-      if (sendBtn) { scrApplyPickedScript(sendBtn.dataset.scrPopSend, 'send'); return; }
-      const copyBtn = ev.target.closest('[data-scr-pop-copy]');
-      if (copyBtn) { scrApplyPickedScript(copyBtn.dataset.scrPopCopy, 'copy'); return; }
-      const fillBtn = ev.target.closest('[data-scr-pop-fill]');
-      if (fillBtn) { scrApplyPickedScript(fillBtn.dataset.scrPopFill, 'fill'); return; }
-      const row = ev.target.closest('[data-scr-pop-row]');
-      if (row) { scrApplyPickedScript(row.dataset.scrPopRow, 'fill'); }
+      const accBtn = ev.target.closest('[data-scr-acc-toggle="pop"]');
+      if (accBtn) {
+        const key = accBtn.dataset.scrAccKey;
+        if (scrView.popExpandedGroups.has(key)) scrView.popExpandedGroups.delete(key);
+        else scrView.popExpandedGroups.add(key);
+        scrRenderPopoverBody(true);
+        return;
+      }
+      const accAll = ev.target.closest('[data-scr-acc-all="pop"]');
+      if (accAll) {
+        const mode = accAll.dataset.scrAccMode;
+        if (mode === 'collapse') {
+          scrView.popExpandedGroups.clear();
+        } else {
+          const matched = scrFilteredItems({ zone: scrView.popZone, group: '', query: '', onlyPinned: false });
+          for (const b of scrPersonalBucketsForZone(scrView.popZone, matched)) scrView.popExpandedGroups.add(b.key);
+        }
+        scrRenderPopoverBody(true);
+        return;
+      }
+      const copyBtn = ev.target.closest('[data-scr-copy][data-scr-surface="pop"]');
+      if (copyBtn) { ev.stopPropagation(); scrApplyPickedScript(copyBtn.dataset.scrCopy, 'copy'); return; }
+      const row = ev.target.closest('[data-scr-fill][data-scr-surface="pop"]');
+      if (row) { scrApplyPickedScript(row.dataset.scrFill, 'fill'); }
     });
     return pop;
   }
@@ -519,7 +779,7 @@
   function scrHighlightPopoverRow() {
     const pop = document.getElementById('scr-quick-popover');
     if (!pop) return;
-    const rows = [...pop.querySelectorAll('[data-scr-pop-row]')];
+    const rows = [...pop.querySelectorAll('[data-scr-fill][data-scr-surface="pop"]')];
     rows.forEach((r, i) => {
       const act = i === scrView.popIdx;
       r.classList.toggle('is-active', act);
@@ -527,79 +787,37 @@
     });
   }
 
-  function scrRenderPopoverBody() {
+  function scrRenderPopoverBody(keepScroll = false) {
     const pop = document.getElementById('scr-quick-popover');
     if (!pop) return;
     const zEl = pop.querySelector('#scr-pop-zones');
     const gEl = pop.querySelector('#scr-pop-groups');
     const lEl = pop.querySelector('#scr-pop-list');
-    const pinCnt = scrStore.items.filter(x => x.pinned).length;
-    if (zEl) {
-      zEl.innerHTML = [
-        `<button type="button" class="scr-chip${!scrView.popOnlyPinned && scrView.popZone === 'all' ? ' active' : ''}" data-scr-pop-zone="all">全部 (${scrStore.items.length})</button>`,
-        `<button type="button" class="scr-chip is-pin${scrView.popOnlyPinned ? ' active' : ''}" data-scr-pop-zone="__pinned">★ 置顶 (${pinCnt})</button>`,
-        ...scrStore.zones.map(z => `<button type="button" class="scr-chip${!scrView.popOnlyPinned && scrView.popZone === z.id ? ' active' : ''}" data-scr-pop-zone="${esc(z.id)}">${esc(z.kind === 'public' ? '公共区' : z.isMine ? '我的' : z.ownerName)} (${z.itemCount})</button>`),
-      ].join('');
-    }
+    const prevTop = keepScroll && lEl ? lEl.scrollTop : 0;
+    if (zEl) zEl.innerHTML = scrZonesHTML(scrView.popZone, scrView.popOnlyPinned, 'scr-pop-zone');
     if (gEl) {
-      const groups = scrView.popZone === 'all' ? scrStore.groups : scrStore.groups.filter(g => g.zone === scrView.popZone);
-      if (!groups.length) {
-        gEl.innerHTML = '';
-        gEl.hidden = true;
-      } else {
-        gEl.hidden = false;
-        gEl.innerHTML = `<button type="button" class="scr-gchip${scrView.popGroup === '' ? ' active' : ''}" data-scr-pop-group="">全部分组</button>`
-          + groups.map(g => `<button type="button" class="scr-gchip${scrView.popGroup === g.id ? ' active' : ''}" data-scr-pop-group="${esc(g.id)}">${esc(g.name)}</button>`).join('');
-      }
+      const grp = scrGroupsHTML(scrView.popZone, scrView.popGroup, scrView.popOnlyPinned, 'scr-pop-group');
+      gEl.innerHTML = grp.html;
+      gEl.hidden = grp.hidden;
     }
     if (!lEl) return;
-    if (scrStore.loading && !scrStore.loaded) {
-      lEl.innerHTML = '<div class="scr-pop-empty">正在加载话术库…</div>';
-      return;
-    }
-    if (scrStore.error) {
-      lEl.innerHTML = `<div class="scr-pop-empty">${esc(scrStore.error)}</div>`;
-      return;
-    }
-    const list = scrFilteredItems({
-      zone: scrView.popZone,
-      group: scrView.popGroup,
+    lEl.innerHTML = scrRenderSurfaceBodyHTML({
+      zoneId: scrView.popZone,
+      groupId: scrView.popGroup,
       query: scrView.popQuery,
       onlyPinned: scrView.popOnlyPinned,
-    }).slice(0, 60);
-    if (!list.length) {
-      lEl.innerHTML = '<div class="scr-pop-empty">暂无匹配的话术。点击右上角「管理话术库」即可新增常用话术。</div>';
-      return;
-    }
-    if (scrView.popIdx >= list.length) scrView.popIdx = 0;
-    const allowDirectSend = Boolean(scrView.popCtx?.onSend);
-    lEl.innerHTML = list.map((item, idx) => `
-      <div class="scr-pop-item${idx === scrView.popIdx ? ' is-active' : ''}${item.pinned ? ' is-pinned' : ''}" data-scr-pop-row="${esc(item.id)}">
-        <div class="scr-pop-item-main">
-          <div class="scr-pop-item-hd">
-            ${item.pinned ? '<span class="scr-pop-pin" title="已置顶">★</span>' : ''}
-            <strong>${esc(item.title)}</strong>
-            ${item.shortcut ? `<code class="scr-shortcut-tag">/${esc(item.shortcut)}</code>` : ''}
-            <span class="mat-badge ${item.zone === 'public' ? 'pub' : 'emp'}">${esc(scrZoneLabel(item.zone))}</span>
-            ${item.groupId ? `<span class="mat-badge grp">${esc(scrGroupName(item.groupId))}</span>` : ''}
-            ${item.useCount > 0 ? `<small class="scr-pop-use">${item.useCount}次</small>` : ''}
-          </div>
-          ${item.cnSummary ? `<div class="scr-pop-item-cn">${esc(item.cnSummary)}</div>` : ''}
-          <div class="scr-pop-item-body">${esc(item.body)}</div>
-        </div>
-        <div class="scr-pop-item-ops">
-          <button type="button" class="fid-btn slim blue" data-scr-pop-fill="${esc(item.id)}">填入</button>
-          ${allowDirectSend ? `<button type="button" class="fid-btn slim" data-scr-pop-send="${esc(item.id)}">直发</button>` : ''}
-          <button type="button" class="fid-btn slim" data-scr-pop-copy="${esc(item.id)}">复制</button>
-        </div>
-      </div>
-    `).join('');
+      expandedSet: scrView.popExpandedGroups,
+      surface: 'pop',
+      highlightIdx: scrIsPersonalZone(scrView.popZone) ? -1 : scrView.popIdx,
+    });
+    paintIcons(lEl);
+    if (keepScroll) lEl.scrollTop = prevTop;
   }
 
   function scrPositionPopover(pop, anchorEl) {
     const vw = window.innerWidth;
     const vh = window.innerHeight;
-    const w = Math.min(620, vw - 24);
+    const w = Math.min(540, vw - 24);
     const h = Math.min(440, Math.max(280, vh - 120));
     pop.style.width = `${w}px`;
     pop.style.maxHeight = `${h}px`;
@@ -625,6 +843,7 @@
     scrView.popOpen = true;
     scrView.popQuery = '';
     scrView.popIdx = 0;
+    scrView.popExpandedGroups = new Set();
     scrView.popCtx = ctx;
     const searchEl = pop.querySelector('#scr-pop-search');
     if (searchEl) searchEl.value = '';
@@ -653,133 +872,12 @@
       closeScriptsPopover();
       return;
     }
-    if (mode === 'send' && typeof ctx.onSend === 'function') {
-      closeScriptsPopover();
-      ctx.onSend(text, item);
-      return;
-    }
     if (typeof ctx.onInsert === 'function') {
       closeScriptsPopover();
       ctx.onInsert(text, item);
       return;
     }
     closeScriptsPopover();
-  }
-
-  function openWaScriptsPicker(anchorEl) {
-    const c = selectedCustomer();
-    if (!c) return;
-    const isOnline = account(c.account)?.state === 'online';
-    const rep = typeof aiRepName === 'function' ? aiRepName(c.account) : '';
-    openScriptsPopover({
-      mode: 'wa',
-      anchorEl,
-      customerName: c.name || '',
-      repName: rep,
-      storeName: '',
-      onInsert: (text) => {
-        const box = $('#composer-text');
-        if (!box) return;
-        const cur = box.value;
-        box.value = cur.trim() ? `${cur.trimEnd()}\n${text}` : text;
-        box.dispatchEvent(new Event('input', { bubbles: true }));
-        box.focus();
-      },
-      onSend: isOnline ? (text) => {
-        const box = $('#composer-text');
-        if (!box) return;
-        box.value = text;
-        box.dispatchEvent(new Event('input', { bubbles: true }));
-        if (typeof send === 'function') send();
-      } : null,
-    });
-  }
-
-  // ---- Entry #3: WhatsApp "/" Slash-Command Fast Autocomplete ----
-  function ensureSlashMenu() {
-    let el = document.getElementById('scr-slash-pop');
-    if (el) return el;
-    el = document.createElement('div');
-    el.id = 'scr-slash-pop';
-    el.className = 'scr-slash-pop';
-    el.hidden = true;
-    el.setAttribute('role', 'listbox');
-    el.setAttribute('aria-label', '快捷话术联想');
-    document.body.appendChild(el);
-    el.addEventListener('mousedown', (ev) => {
-      const row = ev.target.closest('[data-scr-slash-id]');
-      if (!row) return;
-      ev.preventDefault();
-      scrPickSlashItem(row.dataset.scrSlashId);
-    });
-    return el;
-  }
-
-  function scrCloseSlashMenu() {
-    scrView.slashOpen = false;
-    const el = document.getElementById('scr-slash-pop');
-    if (el) el.hidden = true;
-  }
-
-  function scrSlashMatches(q) {
-    const clean = String(q || '').trim().toLowerCase();
-    const all = scrStore.items;
-    if (!clean) return all.slice(0, 8);
-    const exactShort = [];
-    const rest = [];
-    for (const item of all) {
-      const sc = String(item.shortcut || '').toLowerCase();
-      if (sc && sc.startsWith(clean)) { exactShort.push(item); continue; }
-      const hay = [sc, item.title, item.cnSummary, item.body].join(' ').toLowerCase();
-      if (hay.includes(clean)) rest.push(item);
-    }
-    return [...exactShort, ...rest].slice(0, 8);
-  }
-
-  function scrRenderSlashMenu() {
-    const box = $('#composer-text');
-    if (!box || ui.view !== 'inbox') { scrCloseSlashMenu(); return; }
-    const val = box.value;
-    if (!val.startsWith('/') || val.includes('\n')) { scrCloseSlashMenu(); return; }
-    if (!scrStore.loaded && !scrStore.loading) scrLoad(false);
-    const query = val.slice(1).trim();
-    const hits = scrSlashMatches(query);
-    if (!hits.length) { scrCloseSlashMenu(); return; }
-    const menu = ensureSlashMenu();
-    scrView.slashOpen = true;
-    scrView.slashQuery = query;
-    if (scrView.slashIdx >= hits.length) scrView.slashIdx = 0;
-    menu.innerHTML = `<div class="scr-slash-hd"><span>话术库快捷呼出</span><small>↑↓选择 · Ctrl+Enter填入 · Esc关闭</small></div>`
-      + hits.map((it, idx) => `
-        <button type="button" class="scr-slash-row${idx === scrView.slashIdx ? ' is-active' : ''}" data-scr-slash-id="${esc(it.id)}" role="option" aria-selected="${idx === scrView.slashIdx}">
-          <div class="scr-slash-top">
-            ${it.shortcut ? `<code class="scr-shortcut-tag">/${esc(it.shortcut)}</code>` : ''}
-            <strong>${esc(it.title)}</strong>
-            ${it.cnSummary ? `<span class="scr-slash-cn">${esc(it.cnSummary)}</span>` : ''}
-          </div>
-          <div class="scr-slash-prev">${esc(it.body.slice(0, 120))}</div>
-        </button>
-      `).join('');
-    const r = box.getBoundingClientRect();
-    const w = Math.min(540, Math.max(320, r.width));
-    menu.style.width = `${Math.round(w)}px`;
-    menu.style.left = `${Math.max(12, Math.min(window.innerWidth - w - 12, Math.round(r.left)))}px`;
-    menu.style.bottom = `${Math.max(12, Math.round(window.innerHeight - r.top + 8))}px`;
-    menu.hidden = false;
-  }
-
-  function scrPickSlashItem(id) {
-    const item = scrStore.items.find(x => x.id === id);
-    const box = $('#composer-text');
-    const c = selectedCustomer();
-    scrCloseSlashMenu();
-    if (!item || !box) return;
-    const rep = c && typeof aiRepName === 'function' ? aiRepName(c.account) : '';
-    const resolved = scrResolveTemplate(item.body, { customerName: c?.name || '', repName: rep });
-    scrRecordUse(item.id);
-    box.value = resolved;
-    box.dispatchEvent(new Event('input', { bubbles: true }));
-    box.focus();
   }
 
   function updateScriptsFilter(changes) {
@@ -803,10 +901,20 @@
       close();
       if (res.status !== 200) return toast(scrErrorText(res.body?.error));
       if (scrView.group === id) scrView.group = '';
+      if (scrView.drawerGroup === id) scrView.drawerGroup = '';
+      if (scrView.popGroup === id) scrView.popGroup = '';
+      scrView.drawerExpandedGroups.delete(id);
+      scrView.popExpandedGroups.delete(id);
       await scrLoad(true);
       toast('话术分组已删除。');
     },
     scrAdd: () => openScriptItemForm(''),
+    scrAddFromDrawer: () => {
+      const preferred = scrView.drawerZone !== 'all' && scrCanEditZone(scrView.drawerZone)
+        ? scrView.drawerZone
+        : (scrCanEditZone(scrStore.myZone) ? scrStore.myZone : 'public');
+      openScriptItemForm('', preferred);
+    },
     scrEdit: openScriptItemForm,
     scrCopy: id => {
       const item = scrStore.items.find(x => x.id === id);
@@ -830,7 +938,26 @@
       if (scrView.selection.size) fidConfirm('批量删除话术', `确定删除已选的 ${scrView.selection.size} 条话术？删除后无法恢复。`, 'scrDeleteConfirmed', '', 'danger');
     },
     scrDeleteConfirmed: () => scrDeleteIds([...scrView.selection]),
-    scriptsPick: (_, el) => openWaScriptsPicker(el || document.querySelector('[data-action="scriptsPick"]')),
+    waToggleScriptsDrawer: () => {
+      fid.waScriptsOpen = !fid.waScriptsOpen;
+      if (fid.waScriptsOpen) {
+        fid.waInfoOpen = false;
+        if (!scrStore.loaded && !scrStore.loading) scrLoad(false);
+      }
+      render();
+    },
+    waCloseScriptsDrawer: () => {
+      if (!fid.waScriptsOpen) return;
+      fid.waScriptsOpen = false;
+      render();
+    },
+    waOpenScriptsFromMobile: () => {
+      close();
+      fid.waInfoOpen = false;
+      fid.waScriptsOpen = true;
+      if (!scrStore.loaded && !scrStore.loading) scrLoad(false);
+      render();
+    },
   });
 
   Object.assign(fidForms, {
@@ -845,8 +972,73 @@
     if (turn) scrView.selection.clear();
     if (scrView.popOpen) {
       const pop = document.getElementById('scr-quick-popover');
-      if (pop && !pop.contains(event.target) && !event.target.closest('[data-action="scriptsPick"], [data-em-scripts-pick]')) {
+      if (pop && !pop.contains(event.target) && !event.target.closest('[data-em-scripts-pick]')) {
         closeScriptsPopover();
+      }
+    }
+    const drawer = event.target.closest('#wa-scripts-drawer');
+    if (drawer) {
+      if (event.target.closest('[data-scr-drawer-manage]')) {
+        navigate('scripts');
+        return;
+      }
+      if (event.target.closest('[data-scr-drawer-clear]')) {
+        scrView.drawerQuery = '';
+        const inp = drawer.querySelector('#scr-drawer-search');
+        if (inp) { inp.value = ''; inp.focus(); }
+        const clr = drawer.querySelector('#scr-drawer-search-clear');
+        if (clr) clr.hidden = true;
+        scrRenderDrawerBody(false);
+        return;
+      }
+      const zBtn = event.target.closest('[data-scr-drawer-zone]');
+      if (zBtn) {
+        const val = zBtn.dataset.scrDrawerZone;
+        if (val === '__pinned') {
+          scrView.drawerOnlyPinned = !scrView.drawerOnlyPinned;
+        } else {
+          scrView.drawerOnlyPinned = false;
+          scrView.drawerZone = val;
+          scrView.drawerGroup = '';
+        }
+        scrRenderDrawerBody(false);
+        return;
+      }
+      const gBtn = event.target.closest('[data-scr-drawer-group]');
+      if (gBtn) {
+        scrView.drawerGroup = gBtn.dataset.scrDrawerGroup;
+        scrRenderDrawerBody(false);
+        return;
+      }
+      const accBtn = event.target.closest('[data-scr-acc-toggle="drawer"]');
+      if (accBtn) {
+        const key = accBtn.dataset.scrAccKey;
+        if (scrView.drawerExpandedGroups.has(key)) scrView.drawerExpandedGroups.delete(key);
+        else scrView.drawerExpandedGroups.add(key);
+        scrRenderDrawerBody(true);
+        return;
+      }
+      const accAll = event.target.closest('[data-scr-acc-all="drawer"]');
+      if (accAll) {
+        const mode = accAll.dataset.scrAccMode;
+        if (mode === 'collapse') {
+          scrView.drawerExpandedGroups.clear();
+        } else {
+          const matched = scrFilteredItems({ zone: scrView.drawerZone, group: '', query: '', onlyPinned: false });
+          for (const b of scrPersonalBucketsForZone(scrView.drawerZone, matched)) scrView.drawerExpandedGroups.add(b.key);
+        }
+        scrRenderDrawerBody(true);
+        return;
+      }
+      const copyBtn = event.target.closest('[data-scr-copy][data-scr-surface="drawer"]');
+      if (copyBtn) {
+        event.stopPropagation();
+        scrCopyWaItem(copyBtn.dataset.scrCopy);
+        return;
+      }
+      const fillCard = event.target.closest('[data-scr-fill][data-scr-surface="drawer"]');
+      if (fillCard) {
+        scrFillWaComposer(fillCard.dataset.scrFill, fillCard);
       }
     }
   }, true);
@@ -860,8 +1052,11 @@
       if (inp) { inp.focus(); inp.setSelectionRange(inp.value.length, inp.value.length); }
       return;
     }
-    if (event.target.id === 'composer-text') {
-      scrRenderSlashMenu();
+    if (event.target.id === 'scr-drawer-search') {
+      scrView.drawerQuery = event.target.value;
+      const clr = document.getElementById('scr-drawer-search-clear');
+      if (clr) clr.hidden = !scrView.drawerQuery;
+      scrRenderDrawerBody(false);
     }
   });
 
@@ -870,44 +1065,20 @@
       closeScriptsPopover();
       return;
     }
-    if (event.target.id === 'composer-text' && scrView.slashOpen) {
-      const menu = document.getElementById('scr-slash-pop');
-      const rows = menu ? [...menu.querySelectorAll('[data-scr-slash-id]')] : [];
-      if (!rows.length) return;
-      if (event.key === 'Escape') {
-        event.preventDefault();
-        event.stopImmediatePropagation();
-        scrCloseSlashMenu();
-      } else if (event.key === 'ArrowDown') {
-        event.preventDefault();
-        event.stopImmediatePropagation();
-        scrView.slashIdx = (scrView.slashIdx + 1) % rows.length;
-        rows.forEach((r, i) => r.classList.toggle('is-active', i === scrView.slashIdx));
-      } else if (event.key === 'ArrowUp') {
-        event.preventDefault();
-        event.stopImmediatePropagation();
-        scrView.slashIdx = (scrView.slashIdx - 1 + rows.length) % rows.length;
-        rows.forEach((r, i) => r.classList.toggle('is-active', i === scrView.slashIdx));
-      } else if (event.key === 'Enter' && (event.ctrlKey || event.metaKey) && !event.isComposing && event.keyCode !== 229) {
-        event.preventDefault();
-        event.stopImmediatePropagation();
-        if (typeof aiLoneReset === 'function') aiLoneReset();
-        const pickId = rows[scrView.slashIdx]?.dataset?.scrSlashId;
-        if (pickId) scrPickSlashItem(pickId);
-      } else if (event.key === 'Enter' && !event.ctrlKey && !event.metaKey && !event.shiftKey && !event.altKey && !event.isComposing && event.keyCode !== 229) {
-        // Plain Enter must not pick the quick script (requires Ctrl+Enter) and must not accidentally send raw "/..." text.
-        event.preventDefault();
-        event.stopImmediatePropagation();
-        if (typeof aiLoneReset === 'function') aiLoneReset();
-      }
+    if (event.target.id === 'scr-drawer-search' && event.key === 'Escape' && scrView.drawerQuery) {
+      event.preventDefault();
+      scrView.drawerQuery = '';
+      event.target.value = '';
+      const clr = document.getElementById('scr-drawer-search-clear');
+      if (clr) clr.hidden = true;
+      scrRenderDrawerBody(false);
+      return;
+    }
+    if ((event.key === 'Enter' || event.key === ' ') && event.target.matches?.('[data-scr-fill][data-scr-surface="drawer"]')) {
+      event.preventDefault();
+      scrFillWaComposer(event.target.dataset.scrFill, event.target);
     }
   }, true);
-
-  document.addEventListener('focusout', event => {
-    if (event.target.id === 'composer-text') {
-      setTimeout(scrCloseSlashMenu, 120);
-    }
-  });
 
   document.addEventListener('change', event => {
     const input = event.target;

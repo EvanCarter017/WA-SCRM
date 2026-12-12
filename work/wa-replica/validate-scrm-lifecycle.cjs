@@ -632,7 +632,8 @@ for (const word of ['演示', '原型', '评审', '本机', '示例', '体验'])
 }
 assert(appJs.includes("materials:'素材管理'") && appJs.includes('materials:renderMaterials'), 'the materials screen must have its title and route');
 assert(appJs.includes("renderItem('materials', views.materials)"), 'the materials screen must appear in the sidebar menu');
-assert(appJs.includes('priceQuoteButton()+aiRewriteButton()+scriptsPickerButton()+materialsPickerButton()'), 'the 话术 & 素材 picker chips must sit in the composer toolbar');
+assert(appJs.includes('priceQuoteButton()+aiRewriteButton()+materialsPickerButton()') && !appJs.includes('scriptsPickerButton()'), 'the composer toolbar must keep 报价/AI助手/素材 and omit the retired floating 话术/快捷回复 picker chip');
+assert(appJs.includes('data-action="waToggleScriptsDrawer"') && appJs.includes('waScriptsDrawerHTML'), 'the persistent Scripts Library right-side drawer must be wired into the right tool-rail and inbox layout');
 assert(fs.existsSync(path.join(__dirname, 'materials-store.cjs')) && read(path.join(__dirname, 'site-api.cjs')).includes("'GET /api/site/materials':"), 'server-backed materials endpoints must exist');
 for (const gone of ['<span>本地演示</span>', '演示消息', '模拟扫码', '模拟掉线', '模拟新客进线', '模拟对方回复', '模拟客户复联', '添加演示附件', '演示来源', '首响回复', '首次主动触达', '自动建立']) {
   assert(!appJs.includes(gone), `app.js still contains ${gone}`);
@@ -1002,10 +1003,14 @@ assert(
     siteSources['site-api.cjs'].includes("'POST /api/site/scripts/pin':") &&
     siteSources['site-api.cjs'].includes("'POST /api/site/scripts/use':") &&
     scriptsUiSrc.includes('window.WA_SCRIPTS =') &&
-    scriptsUiSrc.includes('scr-slash-pop') &&
-    scriptsUiSrc.includes('Ctrl+Enter填入') &&
-    scriptsUiSrc.includes('(ev.ctrlKey || ev.metaKey)') &&
-    scriptsUiSrc.includes('(event.ctrlKey || event.metaKey)') &&
+    scriptsUiSrc.includes('waScriptsDrawerHTML') &&
+    scriptsUiSrc.includes('waToggleScriptsDrawer') &&
+    scriptsUiSrc.includes('scr-acc-group') &&
+    scriptsUiSrc.includes('scrFillWaComposer') &&
+    !scriptsUiSrc.includes('scr-slash-pop') &&
+    !scriptsUiSrc.includes('scriptsPickerButton') &&
+    openwaSource.includes('waScriptsDrawerHTML') &&
+    openwaSource.includes('is-scripts-open') &&
     openwaSource.includes('wa-mention-pop') &&
     openwaSource.includes('openwaCaptionHTML') &&
     openwaSource.includes('{ canvas: true }') &&
