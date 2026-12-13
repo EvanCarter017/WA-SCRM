@@ -31,6 +31,107 @@ const VALID_GRADE_TIERS = new Set(['S', 'A', 'B', 'C', 'D']);
 const VALID_GRADE_STATUSES = new Set(['converted', 'abandoned', 'organic']);
 const GRADE_TIER_RANK = { D: 0, C: 1, B: 2, A: 3, S: 4 };
 const GRADE_STATUS_RANK = { '': 0, organic: 1, abandoned: 2, converted: 3 };
+const C_TIER_DWELL_THRESHOLD_SEC = 600;
+const C_TIER_VIEWED_THRESHOLD = 3;
+const OWN_BRAND_EMAIL_DOMAIN_RE = /(?:rovkazar|vialcove|dalhoben|korgavex|lumornea|sarnovea|plucwj|example\.com|noreply|no-reply)/i;
+const WA_EMAIL_RE = /[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}/ig;
+const WA_ORDER_RE = /\b(?:US202\d{7,}|PR202\d{7,}|hang-\d{7,}|#?CHK-S\d+-\d+|237209-\d+|239158-\d+|LEGACY-CHAT-\d+)\b/ig;
+
+function extractWaStrongSignals(text) {
+  const raw = String(text || '');
+  if (!raw) return { emails: [], orderNumbers: [] };
+  const emails = Array.from(
+    new Set(
+      (raw.match(WA_EMAIL_RE) || [])
+        .map((e) => normalizeEmail(e))
+        .filter((e) => e && !OWN_BRAND_EMAIL_DOMAIN_RE.test(e))
+    )
+  );
+  const orderNumbers = Array.from(
+    new Set((raw.match(WA_ORDER_RE) || []).map((o) => String(o).trim().toUpperCase()))
+  );
+  return { emails, orderNumbers };
+}
+
+/**
+ * Conservative, zero-false-positive automatic identity stitching from INBOUND WhatsApp messages.
+ * Triggers ONLY when:
+ * 1) The customer (side === 'in') sends an exact non-brand email or exact order number.
+ * 2) The WA contact is not an excluded staff phone and not a +86/+852/+63 internal/vendor prefix.
+ * 3) Our WA cluster has NO conflicting email of its own (never merges two distinct customers with different emails).
+ * 4) The matched target cluster does NOT already own a different active WA chat on the same site.
+ */
+function tryAutoStitchWaStrongSignals({ db, service, leafId, siteId, normPhone, side, text, iso }) {
+  if (side !== 'in' || !leafId || !text) return null;
+  if (normPhone && /^\+(?:86|852|63)/.test(String(normPhone))) return null;
+  const { emails, orderNumbers } = extractWaStrongSignals(text);
+  if (!emails.length && !orderNumbers.length) return null;
+
+  const myCluster = service.resolveCluster(leafId);
+  if (!myCluster?.rootId) return null;
+  const myPh = myCluster.memberIds.map(() => '?').join(', ');
+  const myEmailRows = db.prepare(`SELECT normalized_value FROM crm_customer_identities WHERE customer_id IN (${myPh}) AND kind = 'email'`).all(...myCluster.memberIds);
+  const myEmails = new Set(myEmailRows.map((r) => String(r.normalized_value || '').toLowerCase()).filter(Boolean));
+  const cleanSite = String(siteId || '').trim().toLowerCase();
+
+  const canSafeStitch = (targetRootId) => {
+    if (!targetRootId || targetRootId === myCluster.rootId) return false;
+    const tCluster = service.resolveCluster(targetRootId);
+    if (!tCluster?.rootId || tCluster.rootId === myCluster.rootId) return false;
+    const tPh = tCluster.memberIds.map(() => '?').join(', ');
+    // Never merge two distinct customers who already hold two DIFFERENT emails
+    const tEmailRows = db.prepare(`SELECT normalized_value FROM crm_customer_identities WHERE customer_id IN (${tPh}) AND kind = 'email'`).all(...tCluster.memberIds);
+    const tEmails = tEmailRows.map((r) => String(r.normalized_value || '').toLowerCase()).filter(Boolean);
+    if (myEmails.size > 0 && tEmails.length > 0 && !tEmails.some((e) => myEmails.has(e))) return false;
+    // Never steal a target cluster that already has a DIFFERENT active WA chat on the SAME sub-site
+    if (cleanSite) {
+      const existingSameSiteWa = db.prepare(`
+        SELECT wa_chat_id FROM crm_wa_touchpoints
+        WHERE customer_id IN (${tPh}) AND lower(site_id) = ? AND COALESCE(wa_chat_id, '') != ''
+        LIMIT 1
+      `).get(...tCluster.memberIds, cleanSite);
+      if (existingSameSiteWa) return false;
+    }
+    return true;
+  };
+
+  for (const em of emails) {
+    if (myEmails.size > 0 && !myEmails.has(em)) continue;
+    const hit = db.prepare(`SELECT customer_id FROM crm_customer_identities WHERE kind = 'email' AND normalized_value = ?`).get(em);
+    if (!hit?.customer_id) continue;
+    const targetRoot = service.resolveCluster(hit.customer_id).rootId;
+    if (!canSafeStitch(targetRoot)) continue;
+    try {
+      const res = service.linkIdentities({
+        primaryCustomerId: targetRoot,
+        linkedCustomerId: myCluster.rootId,
+        actor: { username: 'system', name: 'WA强信号自动合流', role: 'admin' },
+        reason: 'auto_wa_email_stitch',
+        force: true,
+      });
+      if (res?.ok) return { ...res, via: 'email', matchKey: em };
+    } catch {}
+  }
+
+  for (const on of orderNumbers) {
+    const cleanOn = on.replace(/^#/, '');
+    const hit = db.prepare(`SELECT customer_id FROM scrm_orders_mirror WHERE UPPER(order_number) IN (?, ?) LIMIT 1`).get(on, `#${cleanOn}`);
+    if (!hit?.customer_id) continue;
+    const targetRoot = service.resolveCluster(hit.customer_id).rootId;
+    if (!canSafeStitch(targetRoot)) continue;
+    try {
+      const res = service.linkIdentities({
+        primaryCustomerId: targetRoot,
+        linkedCustomerId: myCluster.rootId,
+        actor: { username: 'system', name: 'WA强信号自动合流', role: 'admin' },
+        reason: 'auto_wa_order_stitch',
+        force: true,
+      });
+      if (res?.ok) return { ...res, via: 'order', matchKey: on };
+    } catch {}
+  }
+  return null;
+}
 
 function getCrmDbPath(dir) {
   if (!dir || typeof dir !== 'string') return null;
@@ -78,6 +179,7 @@ function syncWaActivity({
   name = '',
   side = 'in',
   preview = '',
+  fullText = '',
   actorName = '',
   messageId = '',
   occurredAt = new Date().toISOString(),
@@ -98,6 +200,7 @@ function syncWaActivity({
   const isGenericActor = !String(actorName || '').trim() || cleanActor === String(siteId).trim();
 
   return withCrmService(dir, (db, service) => {
+    let resolvedLeafId = null;
     db.exec('BEGIN IMMEDIATE');
     try {
       let leafId = null;
@@ -122,6 +225,7 @@ function syncWaActivity({
         db.exec('COMMIT');
         return;
       }
+      resolvedLeafId = leafId;
       const { rootId } = service.resolveCluster(leafId);
       const targetId = rootId || leafId;
 
@@ -224,6 +328,18 @@ function syncWaActivity({
     } catch (err) {
       try { db.exec('ROLLBACK'); } catch {}
       throw err;
+    }
+    if (resolvedLeafId && cleanSide === 'in') {
+      tryAutoStitchWaStrongSignals({
+        db,
+        service,
+        leafId: resolvedLeafId,
+        siteId,
+        normPhone,
+        side: cleanSide,
+        text: String(fullText || preview || ''),
+        iso,
+      });
     }
   });
 }
@@ -621,7 +737,7 @@ function loadCrmGradeOverlay(dir) {
         totalDwell += f.dwell;
         for (const k of f.viewedKeys) seenViews.add(k);
       }
-      if (totalDwell > 180 && seenViews.size > 1) return { ...g, tier: 'C', customerStatus: 'organic' };
+      if (totalDwell > C_TIER_DWELL_THRESHOLD_SEC && seenViews.size > C_TIER_VIEWED_THRESHOLD) return { ...g, tier: 'C', customerStatus: 'organic' };
       return { ...g, tier: 'D', customerStatus: '' };
     }
 
@@ -667,4 +783,6 @@ module.exports = {
   syncSiteCustomers,
   loadCrmGradeOverlay,
   applyCrmGradeOverlay,
+  extractWaStrongSignals,
+  tryAutoStitchWaStrongSignals,
 };

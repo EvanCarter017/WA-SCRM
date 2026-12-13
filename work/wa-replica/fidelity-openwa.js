@@ -2176,6 +2176,9 @@
     setTimeout(() => {
       if (infoOpen) waHydrateInfoPane(c);
       if (scriptsOpen && typeof scrHydrateDrawer === 'function') scrHydrateDrawer();
+      if (c && !openwaIsGroup(c) && typeof window.WA_CRM_V2?.hydrateInboxLinkBanner === 'function') {
+        window.WA_CRM_V2.hydrateInboxLinkBanner(c);
+      }
       if (fid.waChatSearchOpen && fid.waChatSearchQuery) {
         const pendingTarget = fid.waPendingJumpMsg || null;
         fid.waPendingJumpMsg = null;

@@ -135,6 +135,7 @@
     drawerOpen: false,
     selectedId: null,
     detail: null,
+    detailSuggestions: [],
     localBridge: null,
     pendingFocus: '',
     localOpenSeq: 0,
@@ -1883,12 +1884,154 @@
     }
   });
 
+  const inboxSugCache = new Map(); // crmCustomerId -> { ts, items }
+  const INBOX_SUG_TTL_MS = 60 * 1000;
+  function clearLinkSugCache(cid = '') {
+    if (cid) inboxSugCache.delete(String(cid));
+    else inboxSugCache.clear();
+  }
+
+  function renderLinkSuggestionsCardHtml(c, items) {
+    if (!c || !Array.isArray(items) || !items.length) return '';
+    return `<div class="crm2-card crm2-sug-card" data-crm2-sug-card>
+      <div class="crm2-card-head">
+        <h4>疑似同人 · 建议合并 (${items.length})</h4>
+        <span class="crm2-muted" style="font-size:11.5px">合并后同步独立站订单与等级，支持随时无损解绑</span>
+      </div>
+      <div class="crm2-sug-list">
+        ${items.map((it) => {
+          const contactLine = [it.phone, it.email].filter(Boolean).join(' · ') || '无手机/邮箱';
+          const ordBits = [];
+          if (it.paidCount > 0) ordBits.push(`已成交 ${it.paidCount} 单`);
+          if (it.abandonedCount > 0) ordBits.push(`弃单 ${it.abandonedCount} 笔`);
+          if (it.stores && it.stores.length) ordBits.push(it.stores[0]);
+          return `<div class="crm2-sug-row" data-crm2-sug-cand="${esc(it.candidateId)}">
+            <div class="crm2-sug-meta">
+              <div class="crm2-sug-title">
+                ${rankBadgeHtml(it.tier || 'D', 'xs')}
+                <strong>${esc(it.name || it.candidateId)}</strong>
+                ${ordBits.length ? `<span class="crm2-sug-stat">${esc(ordBits.join(' · '))}</span>` : ''}
+              </div>
+              <div class="crm2-muted" style="font-size:12px">${esc(contactLine)}</div>
+              <div class="crm2-sug-reason">${esc(it.reason || '跨渠道疑似同一客户')}</div>
+            </div>
+            <div class="crm2-sug-ops">
+              <button type="button" class="crm2-btn crm2-btn-sm crm2-btn-primary" data-crm2-sug-link="${esc(it.candidateId)}" data-crm2-sug-primary="${esc(c.id)}">一键关联</button>
+              <button type="button" class="crm2-btn crm2-btn-sm" data-crm2-sug-dismiss="${esc(it.candidateId)}" data-crm2-sug-primary="${esc(c.id)}">忽略</button>
+            </div>
+          </div>`;
+        }).join('')}
+      </div>
+    </div>`;
+  }
+
+  async function executeSuggestedLink(primaryId, candidateId, { force = false, localChat = null, onDone = null } = {}) {
+    if (!primaryId || !candidateId) return null;
+    try {
+      const res = await api('/api/crm/identities/link', {
+        method: 'POST',
+        body: { primaryCustomerId: primaryId, linkedCustomerId: candidateId, force, reason: 'suggested_merge' },
+      });
+      clearLinkSugCache();
+      if (res && res.rootId && state.selectedId === primaryId) {
+        state.selectedId = res.rootId;
+      }
+      if (localChat && res?.rootId) {
+        try { localChat._crmId = res.rootId; } catch {}
+      }
+      showMsg(res?.resolvedAbandonedCount ? '已合并关联身份并同步成交状态，已自动消解对应弃单' : '已合并关联身份并同步等级，可随时无损解绑');
+      await refreshAll(state.drawerOpen);
+      if (localChat) {
+        await hydrateChatGrade(localChat);
+      }
+      if (typeof window.WA_SITE?.reloadFullData === 'function') {
+        await window.WA_SITE.reloadFullData().catch(() => {});
+      }
+      if (typeof onDone === 'function') onDone(res);
+      return res;
+    } catch (err) {
+      if (err.status === 409 && err.body?.requiresConfirm && !force) {
+        if (window.confirm(err.body.message || '该档案已关联另一个手机号，是否确认合并为同一客户多号码？')) {
+          return executeSuggestedLink(primaryId, candidateId, { force: true, localChat, onDone });
+        }
+        return null;
+      }
+      showMsg(err.message || '关联失败');
+      return null;
+    }
+  }
+
+  async function dismissSuggestedLink(customerId, candidateId, { onDone = null } = {}) {
+    if (!customerId || !candidateId) return false;
+    try {
+      await api(`/api/crm/customers/${encodeURIComponent(customerId)}/link-suggestions/dismiss`, {
+        method: 'POST',
+        body: { candidateId },
+      });
+      clearLinkSugCache();
+      state.detailSuggestions = (state.detailSuggestions || []).filter((x) => x.candidateId !== candidateId);
+      showMsg('已忽略该疑似同人推荐');
+      if (typeof onDone === 'function') onDone();
+      return true;
+    } catch (err) {
+      showMsg(err.message || '操作失败');
+      return false;
+    }
+  }
+
+  function bindDetailSuggestionHandlers(slotEl, primaryId) {
+    if (!slotEl) return;
+    slotEl.querySelectorAll('[data-crm2-sug-link]').forEach((btn) => {
+      btn.addEventListener('click', async () => {
+        const candId = btn.dataset.crm2SugLink;
+        const pId = btn.dataset.crm2SugPrimary || primaryId;
+        btn.disabled = true;
+        const ok = await executeSuggestedLink(pId, candId);
+        if (!ok && btn.isConnected) btn.disabled = false;
+      });
+    });
+    slotEl.querySelectorAll('[data-crm2-sug-dismiss]').forEach((btn) => {
+      btn.addEventListener('click', async () => {
+        const candId = btn.dataset.crm2SugDismiss;
+        const pId = btn.dataset.crm2SugPrimary || primaryId;
+        btn.disabled = true;
+        await dismissSuggestedLink(pId, candId, {
+          onDone: () => {
+            if (state.detail && state.detail.id === pId) {
+              const s = document.getElementById('crm2-link-sug-slot');
+              if (s) {
+                s.innerHTML = renderLinkSuggestionsCardHtml(state.detail, state.detailSuggestions);
+                bindDetailSuggestionHandlers(s, pId);
+              }
+            }
+          },
+        });
+      });
+    });
+  }
+
+  async function fetchLinkSuggestionsForDetail(customerId) {
+    if (!customerId || !state.ready) return;
+    try {
+      const res = await api(`/api/crm/customers/${encodeURIComponent(customerId)}/link-suggestions`);
+      if (state.selectedId !== customerId && state.detail?.id !== customerId) return;
+      state.detailSuggestions = Array.isArray(res?.items) ? res.items : [];
+      const slot = document.getElementById('crm2-link-sug-slot');
+      if (slot && state.detail) {
+        slot.innerHTML = renderLinkSuggestionsCardHtml(state.detail, state.detailSuggestions);
+        bindDetailSuggestionHandlers(slot, state.detail.id);
+      }
+    } catch {}
+  }
+
   async function loadProfileDetail(customerId) {
     state.selectedId = customerId;
+    state.detailSuggestions = [];
     try {
       const res = await api(`/api/crm/customers/${encodeURIComponent(customerId)}`);
       state.detail = res.customer;
       renderProfileDetail();
+      fetchLinkSuggestionsForDetail(res.customer?.id || customerId);
     } catch (err) {
       const box = document.getElementById('crm2-detail');
       if (box) box.innerHTML = `<div class="crm2-empty">${esc(err.message)}</div>`;
@@ -2383,6 +2526,7 @@
       </nav>
 
       <section class="crm2-tab-panel" data-crm2-tab-panel="overview"${showPanel('overview') ? '' : ' hidden'}>
+        <div id="crm2-link-sug-slot">${renderLinkSuggestionsCardHtml(c, state.detailSuggestions)}</div>
         ${todosHtml}
         ${transitHtml}
         <div class="crm2-card">
@@ -3066,6 +3210,7 @@
       b.addEventListener('click', async () => {
         try {
           await api('/api/crm/identities/unlink', { method: 'POST', body: { linkId: b.dataset.crm2Unlink } });
+          clearLinkSugCache();
           showMsg('已无损解除关联，档案与订单已分离还原');
           await refreshAll(true);
         } catch (err) {
@@ -3073,6 +3218,7 @@
         }
       });
     });
+    bindDetailSuggestionHandlers(box.querySelector('#crm2-link-sug-slot'), c.id);
     if (state.pendingFocus) {
       const pf = state.pendingFocus;
       state.pendingFocus = '';
@@ -7773,6 +7919,7 @@
         state.drawerOpen ||
         document.querySelector('[data-crm2-main-customers], [data-crm2-master-directory]')
       ) {
+        if (msg.type === 'customer:updated' || msg.type === 'order:updated') clearLinkSugCache();
         loadCustomers(state.drawerOpen);
       }
       if (isSupervisorOrAdmin() && document.querySelector('[data-crm2-master-dashboard]')) {
@@ -7962,6 +8109,98 @@
     return { ok: true, deleted: true, deletedId: found.id };
   }
 
+  async function hydrateInboxLinkBanner(localC) {
+    const host = document.getElementById('crm2-inbox-sug-host');
+    if (!host) return;
+    if (!state.ready || !localC || typeof localC !== 'object') {
+      host.hidden = true;
+      host.innerHTML = '';
+      return;
+    }
+    const localId = String(localC.id || '');
+    if (host.dataset.localCid !== localId) return;
+    if (localC.isGroup || localC.chatType === 'group' || /@(g\.us|broadcast)$/i.test(String(localC.waChat || ''))) {
+      host.hidden = true;
+      host.innerHTML = '';
+      return;
+    }
+    let cid = localC._crmId || getGradeByIdentity(localC)?.id || '';
+    if (!cid) {
+      const hit = await hydrateChatGrade(localC);
+      cid = hit?.id || '';
+    }
+    if (!cid) {
+      if (host.isConnected && host.dataset.localCid === localId) {
+        host.hidden = true;
+        host.innerHTML = '';
+      }
+      return;
+    }
+    let items = null;
+    const cached = inboxSugCache.get(cid);
+    if (cached && (Date.now() - cached.ts) < INBOX_SUG_TTL_MS) {
+      items = cached.items;
+    } else {
+      try {
+        const res = await api(`/api/crm/customers/${encodeURIComponent(cid)}/link-suggestions`);
+        items = Array.isArray(res?.items) ? res.items : [];
+        inboxSugCache.set(cid, { ts: Date.now(), items });
+      } catch {
+        items = [];
+      }
+    }
+    if (!host.isConnected || host.dataset.localCid !== localId) return;
+    if (!items || !items.length) {
+      host.hidden = true;
+      host.innerHTML = '';
+      return;
+    }
+    const top = items[0];
+    const metaParts = [
+      top.email || top.phone || '',
+      top.paidCount > 0 ? `已成交 ${top.paidCount} 单` : (top.abandonedCount > 0 ? `弃单 ${top.abandonedCount} 笔` : ''),
+      top.reason || '',
+    ].filter(Boolean);
+    host.innerHTML = `<div class="crm2-inbox-sug-bar" role="region" aria-label="疑似同人关联建议">
+      <div class="crm2-inbox-sug-text">
+        <span class="crm2-inbox-sug-tag">疑似同人</span>
+        ${rankBadgeHtml(top.tier || 'D', 'xs')}
+        <strong>${esc(top.name || top.candidateId)}</strong>
+        ${metaParts.length ? `<span class="crm2-inbox-sug-meta">${esc(metaParts.join(' · '))}</span>` : ''}
+      </div>
+      <div class="crm2-inbox-sug-ops">
+        <button type="button" class="crm2-btn crm2-btn-sm crm2-btn-primary" data-crm2-inbox-sug-link="${esc(top.candidateId)}">一键关联</button>
+        <button type="button" class="crm2-btn crm2-btn-sm" data-crm2-inbox-sug-dismiss="${esc(top.candidateId)}">忽略</button>
+        ${items.length > 1 ? `<button type="button" class="crm2-btn crm2-btn-sm" data-crm2-inbox-sug-more>更多(${items.length})</button>` : ''}
+      </div>
+    </div>`;
+    host.hidden = false;
+    host.querySelector('[data-crm2-inbox-sug-link]')?.addEventListener('click', async (ev) => {
+      const btn = ev.currentTarget;
+      btn.disabled = true;
+      const res = await executeSuggestedLink(cid, top.candidateId, {
+        localChat: localC,
+        onDone: () => {
+          host.hidden = true;
+          host.innerHTML = '';
+        },
+      });
+      if (!res && btn.isConnected) btn.disabled = false;
+    });
+    host.querySelector('[data-crm2-inbox-sug-dismiss]')?.addEventListener('click', async (ev) => {
+      const btn = ev.currentTarget;
+      btn.disabled = true;
+      await dismissSuggestedLink(cid, top.candidateId, {
+        onDone: () => {
+          hydrateInboxLinkBanner(localC);
+        },
+      });
+    });
+    host.querySelector('[data-crm2-inbox-sug-more]')?.addEventListener('click', () => {
+      openProfile(cid);
+    });
+  }
+
   window.WA_CRM_V2 = {
     open: openProfile,
     openForLocalCustomer,
@@ -7979,6 +8218,7 @@
     getGradeByIdentity,
     lookupByIdentity,
     hydrateChatGrade,
+    hydrateInboxLinkBanner,
     openLinkModalForChat,
     syncGradeFromChat,
     deleteCustomerByIdentity,

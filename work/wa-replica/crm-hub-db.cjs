@@ -280,6 +280,15 @@ function openCrmDb(dbPath) {
       updated_at TEXT NOT NULL
     );
 
+    CREATE TABLE IF NOT EXISTS crm_link_dismissals (
+      customer_id TEXT NOT NULL,
+      candidate_id TEXT NOT NULL,
+      dismissed_by TEXT NOT NULL DEFAULT '',
+      dismissed_at TEXT NOT NULL,
+      PRIMARY KEY (customer_id, candidate_id)
+    );
+    CREATE INDEX IF NOT EXISTS idx_crm_link_dismissals_cand ON crm_link_dismissals(candidate_id);
+
     CREATE TABLE IF NOT EXISTS crm_tier_events (
       id TEXT PRIMARY KEY,
       customer_id TEXT NOT NULL REFERENCES crm_customers(id) ON DELETE CASCADE,

@@ -3087,3 +3087,251 @@ test('29. Durable CRM Customer Avatar Vault API (GET/POST/DELETE /api/crm/custom
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('30. Storefront lead_*/coupon_* B-tier reactive upgrade, WA inbound strong-signal auto-stitching & suspected-duplicate link suggestions', async () => {
+  const dir = makeTempDir('wa-crm-multimap-');
+  const app = await startTestScrmServer(dir);
+  const { syncWaActivity } = require('./crm-hub-sync-bridge.cjs');
+  try {
+    await app.site.auth.createUser({ username: 'yang', name: 'Yang', role: 'agent', site: 'yang', password: 'Password123!', mustChange: false });
+    app.crmHub.service.setUserBoundStoreIds('yang', ['s0007'], { username: 'admin' });
+    app.crmHub.service.setUserBoundStoreIds('mango', ['s0010'], { username: 'admin' });
+    const adminCookie = await app.login('admin');
+    const yangCookie = await app.login('yang');
+
+    const nowIso = new Date().toISOString();
+
+    // 1. Storefront lead_exit_bottom_sheet with 0 cart items MUST immediately upgrade D -> B (organic)
+    const sfLead = app.crmHub.service.ingestStorefrontEvent({
+      eventId: 'ev_sf_lead_b1',
+      eventType: 'customer.identified',
+      envelope: {
+        storeId: 's0007',
+        storeDomain: 'rovkazar.com',
+        occurredAt: nowIso,
+        customer: {
+          email: 'lead.coupon@example.com',
+          name: 'Lead Coupon User',
+          mediaBuyer: 'yang',
+          tags: ['lead_exit_bottom_sheet', 'coupon_vipfirst10'],
+          cartItems: [],
+          viewedProducts: [],
+          dwellSeconds: 20,
+          updatedAt: nowIso,
+        },
+      },
+    });
+    const leadRow = app.crmHub.db.prepare(`SELECT tier, customer_status FROM crm_customers WHERE id = ?`).get(sfLead.customerId);
+    assert.equal(leadRow.tier, 'B', 'lead_*/coupon_* storefront event must immediately upgrade to B tier');
+    assert.equal(leadRow.customer_status, 'organic', 'lead_*/coupon_* storefront event must set organic status');
+
+    // 2. WA inbound email auto-stitching: phone-only WA chat mentions email of A-tier abandoned customer -> auto-linked & upgraded D -> A
+    const abEmail = app.crmHub.service.ingestOmsEvent({
+      eventId: 'ev_ab_zhaelie',
+      eventType: 'checkout.abandoned',
+      envelope: {
+        storeId: 's0007',
+        storeDomain: 'rovkazar.com',
+        mediaBuyer: 'yang',
+        order: {
+          id: 's0007:chk_zh1',
+          recordKind: 'abandoned',
+          checkoutId: 'chk_zh1',
+          orderNumber: '#CHK-S0007-101',
+          orderStatus: 'abandoned',
+          amount: '159.00',
+          placedAt: nowIso,
+          updatedAt: nowIso,
+          customerIdentity: { email: 'zhaelie90@gmail.com', name: 'ZHaelie Rodriguez' },
+        },
+      },
+    });
+    const waZhOk = syncWaActivity({
+      dir,
+      siteId: 'yang',
+      phone: '+17879490472',
+      chatId: '17879490472@c.us',
+      name: 'ZHaelie',
+      side: 'in',
+      preview: 'My email is zhaelie90@gmail.com',
+      fullText: 'Hola! My email is zhaelie90@gmail.com please check my cart',
+      occurredAt: nowIso,
+    });
+    assert.equal(waZhOk, true);
+    const zhDetail = await (await fetch(`${app.baseUrl}/api/crm/customers/${encodeURIComponent(abEmail.customerId)}`, { headers: { Cookie: yangCookie } })).json();
+    const zhAdmin = await (await fetch(`${app.baseUrl}/api/crm/customers/${encodeURIComponent(abEmail.customerId)}`, { headers: { Cookie: adminCookie } })).json();
+    assert.equal(zhDetail.customer.tier, 'A', 'auto-stitched WA customer must inherit A tier');
+    assert.ok(zhAdmin.customer.phones.includes('+17879490472'), 'merged cluster must hold WA phone');
+    assert.ok(zhDetail.customer.phones.some((p) => p.endsWith('0472')), 'agent view must expose masked merged WA phone');
+
+    // 3. WA inbound exact order number auto-stitching: different phone sends PR20261210429 -> auto-links to S-tier order cluster
+    const paidOrd = app.crmHub.service.ingestOmsEvent({
+      eventId: 'ev_paid_emmanuel',
+      eventType: 'hq.order.upserted',
+      envelope: {
+        storeId: 's0007',
+        storeDomain: 'rovkazar.com',
+        mediaBuyer: 'yang',
+        order: {
+          id: 's0007:wc_318',
+          recordKind: 'order',
+          orderNumber: 'PR20261210429',
+          orderStatus: 'paid',
+          amount: '318.00',
+          placedAt: nowIso,
+          paidAt: nowIso,
+          updatedAt: nowIso,
+          customerIdentity: { phone: '+17879391030', email: 'emmanuel@example.com', name: 'Emmanuel Cortes' },
+        },
+      },
+    });
+    const waAltOk = syncWaActivity({
+      dir,
+      siteId: 'yang',
+      phone: '+17873080702',
+      chatId: '17873080702@c.us',
+      name: 'Emmanuel Alt',
+      side: 'in',
+      preview: 'Order PR20261210429',
+      fullText: 'Hi checking on my order PR20261210429',
+      occurredAt: nowIso,
+    });
+    assert.equal(waAltOk, true);
+    const emmJson = await (await fetch(`${app.baseUrl}/api/crm/customers/${encodeURIComponent(paidOrd.customerId)}`, { headers: { Cookie: yangCookie } })).json();
+    const emmAdmin = await (await fetch(`${app.baseUrl}/api/crm/customers/${encodeURIComponent(paidOrd.customerId)}`, { headers: { Cookie: adminCookie } })).json();
+    assert.equal(emmJson.customer.tier, 'S');
+    assert.ok(emmAdmin.customer.phones.includes('+17873080702'), 'inbound exact order number must auto-stitch');
+
+    // 4. Anti-false-positive guards: outbound email & +86 colleague must NOT auto-stitch
+    const otherCust = app.crmHub.service.ingestOmsEvent({
+      eventId: 'ev_ab_other',
+      eventType: 'checkout.abandoned',
+      envelope: {
+        storeId: 's0007',
+        storeDomain: 'rovkazar.com',
+        mediaBuyer: 'yang',
+        order: {
+          id: 's0007:chk_other1',
+          recordKind: 'abandoned',
+          checkoutId: 'chk_other1',
+          orderNumber: '#CHK-S0007-102',
+          orderStatus: 'abandoned',
+          amount: '188.00',
+          placedAt: nowIso,
+          updatedAt: nowIso,
+          customerIdentity: { email: 'melissa.other@gmail.com', name: 'Melissa Other' },
+        },
+      },
+    });
+    syncWaActivity({
+      dir,
+      siteId: 'yang',
+      phone: '+17062671836',
+      chatId: '17062671836@c.us',
+      name: 'Agent Colleague',
+      side: 'out',
+      preview: 'Check melissa.other@gmail.com',
+      fullText: 'Please follow up melissa.other@gmail.com',
+      occurredAt: nowIso,
+    });
+    syncWaActivity({
+      dir,
+      siteId: 'yang',
+      phone: '+8613800138000',
+      chatId: '8613800138000@c.us',
+      name: 'Internal Staff',
+      side: 'in',
+      preview: 'melissa.other@gmail.com',
+      fullText: 'melissa.other@gmail.com',
+      occurredAt: nowIso,
+    });
+    const otherDetail = await (await fetch(`${app.baseUrl}/api/crm/customers/${encodeURIComponent(otherCust.customerId)}`, { headers: { Cookie: yangCookie } })).json();
+    assert.equal(otherDetail.customer.phones.length, 0, 'outbound email & +86 staff must NOT auto-stitch');
+
+    // 5. Medium-signal suspected-duplicate link suggestions + bidirectional dismiss + cross-store isolation
+    const abSoraya = app.crmHub.service.ingestOmsEvent({
+      eventId: 'ev_ab_soraya',
+      eventType: 'checkout.abandoned',
+      envelope: {
+        storeId: 's0007',
+        storeDomain: 'rovkazar.com',
+        mediaBuyer: 'yang',
+        order: {
+          id: 's0007:chk_sor1',
+          recordKind: 'abandoned',
+          checkoutId: 'chk_sor1',
+          orderNumber: '#CHK-S0007-201',
+          orderStatus: 'abandoned',
+          amount: '249.00',
+          placedAt: nowIso,
+          updatedAt: nowIso,
+          customerIdentity: { email: 'dkalhomeschool@gmail.com', name: 'Soraya Andujar' },
+        },
+      },
+    });
+    // Cross-store customer with same first name on mango's s0010 MUST NOT leak into yang's suggestions
+    app.crmHub.service.ingestOmsEvent({
+      eventId: 'ev_ab_soraya_mango',
+      eventType: 'checkout.abandoned',
+      envelope: {
+        storeId: 's0010',
+        storeDomain: 'dalhoben.com',
+        mediaBuyer: 'mango',
+        order: {
+          id: 's0010:chk_sor_m',
+          recordKind: 'abandoned',
+          checkoutId: 'chk_sor_m',
+          orderNumber: '#CHK-S0010-201',
+          orderStatus: 'abandoned',
+          amount: '249.00',
+          placedAt: nowIso,
+          updatedAt: nowIso,
+          customerIdentity: { email: 'soraya.mango@gmail.com', name: 'Soraya Mango' },
+        },
+      },
+    });
+    syncWaActivity({
+      dir,
+      siteId: 'yang',
+      phone: '+17875851807',
+      chatId: '17875851807@c.us',
+      name: 'Soraya',
+      side: 'in',
+      preview: 'Hi I tried paying $249.00',
+      fullText: 'Hi I tried paying $249.00 just now',
+      occurredAt: nowIso,
+    });
+    const waSorayaId = app.crmHub.db.prepare(`SELECT customer_id FROM crm_customer_identities WHERE kind = 'phone' AND normalized_value = '+17875851807'`).get()?.customer_id;
+    assert.ok(waSorayaId, 'Soraya WA customer must exist in crm.db');
+    assert.notEqual(app.crmHub.service.resolveCluster(waSorayaId).rootId, abSoraya.customerId, 'name + dollar amount alone should NOT auto-stitch silently');
+
+    const sugRes = await fetch(`${app.baseUrl}/api/crm/customers/${encodeURIComponent(waSorayaId)}/link-suggestions`, {
+      headers: { Cookie: yangCookie },
+    });
+    assert.equal(sugRes.status, 200);
+    const sugJson = await sugRes.json();
+    assert.equal(sugJson.ok, true);
+    assert.equal(sugJson.items.length, 1, 'must suggest only same-store Soraya Andujar and exclude mango cross-store Soraya');
+    assert.equal(sugJson.items[0].candidateId, abSoraya.customerId);
+    assert.equal(sugJson.items[0].tier, 'A');
+
+    // Dismissing suggestion suppresses it bidirectionally
+    const disRes = await fetch(`${app.baseUrl}/api/crm/customers/${encodeURIComponent(waSorayaId)}/link-suggestions/dismiss`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: yangCookie },
+      body: JSON.stringify({ candidateId: abSoraya.customerId }),
+    });
+    assert.equal(disRes.status, 200);
+    const sugAfter = await (await fetch(`${app.baseUrl}/api/crm/customers/${encodeURIComponent(waSorayaId)}/link-suggestions`, {
+      headers: { Cookie: yangCookie },
+    })).json();
+    assert.equal(sugAfter.items.length, 0, 'dismissed candidate must stay hidden');
+    const sugRev = await (await fetch(`${app.baseUrl}/api/crm/customers/${encodeURIComponent(abSoraya.customerId)}/link-suggestions`, {
+      headers: { Cookie: yangCookie },
+    })).json();
+    assert.equal(sugRev.items.length, 0, 'dismissed pair must also stay hidden in reverse direction');
+  } finally {
+    await app.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

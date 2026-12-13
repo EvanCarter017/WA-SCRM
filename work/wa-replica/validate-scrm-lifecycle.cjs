@@ -1164,6 +1164,26 @@ assert(
     'WAVE M4A GATE: pg-wa-store, pg-scripts-store, pg-materials-store, openwa-link PG live switch, site-api PG live WA/scripts/materials, health-audit zero-wa-db discovery, and near-realtime CRM sync must stay wired'
   );
 }
+// 18) Storefront lead/coupon B-tier reactive upgrade, WA strong-signal auto-stitching & suspected-duplicate assisted merge gate
+{
+  const syncBridgeSrc = read(path.join(__dirname, 'crm-hub-sync-bridge.cjs'));
+  const crmDbSrc = read(path.join(__dirname, 'crm-hub-db.cjs'));
+  assert(
+    crmServiceSource.includes('matchedLeadTag') &&
+    crmServiceSource.includes('function getLinkSuggestions(') &&
+    crmServiceSource.includes('function dismissLinkSuggestion(') &&
+    crmDbSrc.includes('CREATE TABLE IF NOT EXISTS crm_link_dismissals') &&
+    syncBridgeSrc.includes('function extractWaStrongSignals(') &&
+    syncBridgeSrc.includes('function tryAutoStitchWaStrongSignals(') &&
+    syncBridgeSrc.includes('C_TIER_DWELL_THRESHOLD_SEC = 600') &&
+    openwaLinkSource.includes('fullText:') &&
+    crmV2Source.includes('id="crm2-link-sug-slot"') &&
+    crmV2Source.includes('hydrateInboxLinkBanner') &&
+    moduleSource.includes('id="crm2-inbox-sug-host"') &&
+    openwaSource.includes('hydrateInboxLinkBanner'),
+    'MULTI-MAPPING & EVENT-TIER GATE: storefront lead_* B-tier upgrade, WA strong-signal auto-stitch, and suspected-duplicate 1-click merge UI in both drawer & inbox must stay wired'
+  );
+}
 const summary = {
   version: req.version,
   status: 'passed',

@@ -2334,6 +2334,303 @@ function createCrmHubService(db, opts = {}) {
     return { ok: true, linkId, rootId: effectivePrimary.rootId, linkedCustomerId: effectiveLinked.rootId, resolvedAbandonedCount };
   }
 
+  const OWN_BRAND_EMAIL_RE = /(?:rovkazar|vialcove|dalhoben|korgavex|lumornea|sarnovea|plucwj|example\.com|noreply|no-reply)/i;
+  const GENERIC_FIRST_NAMES = new Set(['whatsapp', 'unknown', 'customer', 'client', 'friend', 'amigo', 'amiga', 'there', 'dear', 'hola', 'hello', 'order', 'payment', 'support', 'admin', 'user', 'test']);
+
+  function extractSuggestionNameTokens(rows, aliases = [], timelineRows = []) {
+    const fullNames = new Set();
+    const firstTokens = new Set();
+    const cleanTok = (raw) => {
+      const s = String(raw || '')
+        .replace(/[\u{1F000}-\u{1FFFF}\u2600-\u27BF]/gu, ' ')
+        .replace(/[^\p{L}\s.'-]/gu, ' ')
+        .replace(/\s+/g, ' ')
+        .trim();
+      return s;
+    };
+    const addName = (raw) => {
+      const s = String(raw || '').trim();
+      if (!s || piiGuard.looksLikePhone(s) || piiGuard.looksLikeEmail(s) || isAnonymousPlaceholderName(s, '')) return;
+      const cleaned = cleanTok(s);
+      if (!cleaned) return;
+      const low = cleaned.toLowerCase();
+      if (low.length >= 5 && low.includes(' ')) fullNames.add(low);
+      const first = low.split(/\s+/)[0].replace(/[^a-z\u00c0-\u024f]/gi, '');
+      if (first.length >= 4 && !GENERIC_FIRST_NAMES.has(first)) firstTokens.add(first);
+    };
+    for (const r of rows) {
+      addName(r.name);
+      addName(r.first_name);
+      if (r.first_name && r.last_name) addName(`${r.first_name} ${r.last_name}`);
+    }
+    for (const a of aliases) addName(a);
+    for (const tl of timelineRows) {
+      const detail = String(tl.detail || '');
+      const m = detail.match(/\b(?:Hi|Hello|Hola|Dear)\s+([A-Z][a-z\u00c0-\u024f]{3,16})\b/);
+      if (m) {
+        const fn = m[1].toLowerCase();
+        if (!GENERIC_FIRST_NAMES.has(fn)) firstTokens.add(fn);
+      }
+    }
+    return { fullNames, firstTokens };
+  }
+
+  function getLinkSuggestions(customerId, user) {
+    if (!canUserAccessCustomer(user, customerId)) {
+      throw Object.assign(new Error('Forbidden'), { status: 403 });
+    }
+    const { rootId, memberIds } = resolveCluster(customerId);
+    if (!rootId || memberIds.length === 0) {
+      throw Object.assign(new Error('Customer not found'), { status: 404 });
+    }
+    const ph = memberIds.map(() => '?').join(', ');
+    const members = db.prepare(`SELECT * FROM crm_customers WHERE id IN (${ph})`).all(...memberIds);
+    const { phones, emails } = collectClusterIdentities(memberIds, members);
+    const excludedSet = getExcludedPhones();
+    if (phones.some((p) => isExcludedPhone(p, excludedSet))) {
+      return { ok: true, customerId: rootId, items: [] };
+    }
+    const hasNonCustomerPrefix = phones.length > 0 && phones.every((p) => /^\+(?:86|852|63)/.test(String(p || '')));
+    if (hasNonCustomerPrefix && emails.length === 0) {
+      return { ok: true, customerId: rootId, items: [] };
+    }
+
+    const dismissed = new Set();
+    try {
+      for (const r of db.prepare(`SELECT candidate_id FROM crm_link_dismissals WHERE customer_id = ?`).all(rootId)) {
+        dismissed.add(r.candidate_id);
+      }
+    } catch {}
+
+    const vm = getViewerMode(user);
+    const boundSet = user?.role === 'agent' ? getAgentBoundStoreSet(user) : null;
+    const allStores = listStores();
+    const storeMap = new Map(allStores.map((s) => [s.storeId, s]));
+
+    const myAliases = db.prepare(`SELECT alias_name FROM crm_customer_agent_profiles WHERE customer_id IN (${ph}) AND alias_name != ''`).all(...memberIds).map((r) => r.alias_name);
+    const myWaTimeline = db.prepare(`
+      SELECT detail, occurred_at, meta_json FROM crm_timeline_events
+      WHERE customer_id IN (${ph}) AND category = 'whatsapp_summary'
+      ORDER BY occurred_at DESC LIMIT 80
+    `).all(...memberIds);
+    const myTokens = extractSuggestionNameTokens(members, myAliases, myWaTimeline);
+
+    const candidateScores = new Map(); // candRootId -> { score, reason, signal }
+    const offer = (candRootId, score, reason, signal) => {
+      if (!candRootId || candRootId === rootId || dismissed.has(candRootId)) return;
+      if (!canUserAccessCustomer(user, candRootId)) return;
+      const prev = candidateScores.get(candRootId);
+      if (!prev || score > prev.score) {
+        candidateScores.set(candRootId, { score, reason, signal });
+      }
+    };
+
+    // Signal 1: Email or exact order number mentioned in WA timeline matching another cluster
+    const emailRe = /[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}/ig;
+    const orderRe = /\b(?:US202\d{7,}|PR202\d{7,}|hang-\d{7,}|#?CHK-S\d+-\d+|237209-\d+|239158-\d+|LEGACY-CHAT-\d+)\b/ig;
+    const dollarRe = /\$\s*(\d{2,5}(?:\.\d{1,2})?)\b/g;
+    const mentionedAmounts = [];
+    for (const tl of myWaTimeline) {
+      const txt = String(tl.detail || '');
+      const ems = (txt.match(emailRe) || []).map((x) => normalizeEmail(x)).filter((x) => x && !OWN_BRAND_EMAIL_RE.test(x));
+      for (const em of ems) {
+        const hit = db.prepare(`SELECT customer_id FROM crm_customer_identities WHERE kind = 'email' AND normalized_value = ?`).get(em);
+        if (hit?.customer_id) {
+          const cr = resolveCluster(hit.customer_id).rootId;
+          offer(cr, 96, `聊天提及邮箱命中该档案`, 'timeline_email');
+        }
+      }
+      const ords = (txt.match(orderRe) || []).map((x) => x.toUpperCase());
+      for (const on of ords) {
+        const oHit = db.prepare(`SELECT customer_id, store_id, order_number FROM scrm_orders_mirror WHERE UPPER(order_number) IN (?, ?) LIMIT 1`).get(on, `#${on.replace(/^#/, '')}`);
+        if (oHit?.customer_id) {
+          if (boundSet && oHit.store_id && !boundSet.has(oHit.store_id)) continue;
+          const cr = resolveCluster(oHit.customer_id).rootId;
+          offer(cr, 98, `聊天提及订单 ${oHit.order_number} 命中该档案`, 'timeline_order');
+        }
+      }
+      let dm;
+      dollarRe.lastIndex = 0;
+      const tlMs = parseIsoMs(tl.occurred_at);
+      while ((dm = dollarRe.exec(txt)) !== null) {
+        const amt = Number(dm[1]);
+        if (Number.isFinite(amt) && amt >= 40 && amt <= 10000 && tlMs > 0) {
+          mentionedAmounts.push({ amt, ms: tlMs });
+        }
+      }
+    }
+
+    // Signal 2: Exact dollar amount mentioned in chat matching a same-store order within ±3 hours without WA touchpoint on this site
+    if (mentionedAmounts.length > 0) {
+      const mySiteLow = user?.role === 'agent' ? canonicalizeAgent(user.site || user.username) : '';
+      const seenAmts = new Set();
+      for (const { amt, ms } of mentionedAmounts.slice(0, 12)) {
+        const key = `${amt.toFixed(2)}:${Math.floor(ms / 3600000)}`;
+        if (seenAmts.has(key)) continue;
+        seenAmts.add(key);
+        const loIso = new Date(ms - 3 * 3600 * 1000).toISOString();
+        const hiIso = new Date(ms + 3 * 3600 * 1000).toISOString();
+        const oRows = db.prepare(`
+          SELECT customer_id, store_id, order_number, record_kind, amount, placed_at
+          FROM scrm_orders_mirror
+          WHERE ABS(CAST(amount AS REAL) - ?) < 0.02
+            AND COALESCE(paid_at, placed_at, synced_at) BETWEEN ? AND ?
+          LIMIT 10
+        `).all(amt, loIso, hiIso);
+        for (const o of oRows) {
+          if (boundSet && !boundSet.has(o.store_id)) continue;
+          const cr = resolveCluster(o.customer_id).rootId;
+          if (!cr || cr === rootId) continue;
+          if (mySiteLow) {
+            const crMem = resolveCluster(cr).memberIds;
+            const hasWa = db.prepare(`SELECT 1 FROM crm_wa_touchpoints WHERE customer_id IN (${crMem.map(() => '?').join(', ')}) AND lower(site_id) = ? LIMIT 1`).get(...crMem, mySiteLow);
+            if (hasWa) continue;
+          }
+          offer(cr, 92, `聊天金额 $${Number(o.amount).toFixed(2)} 与同站${o.record_kind === 'abandoned' ? '弃单' : '订单'} ${o.order_number || ''} 时间吻合`, 'amount_time');
+        }
+      }
+    }
+
+    // Signal 3: Complementary-channel name / email-prefix match (phone-only WA <-> email-only high-tier S/A/B in same store)
+    const isPhoneOnly = phones.length > 0 && emails.length === 0;
+    const isEmailOnly = emails.length > 0 && phones.length === 0;
+    if ((isPhoneOnly || isEmailOnly) && (myTokens.fullNames.size > 0 || myTokens.firstTokens.size > 0)) {
+      const compRoots = isPhoneOnly
+        ? db.prepare(`
+            SELECT c.id, c.name, c.first_name, c.last_name, c.primary_phone, c.primary_email, c.tier
+            FROM crm_customers c
+            WHERE COALESCE(c.primary_phone, '') = ''
+              AND COALESCE(c.primary_email, '') != ''
+              AND c.tier IN ('S', 'A', 'B')
+              AND NOT EXISTS (SELECT 1 FROM crm_identity_links l WHERE l.linked_customer_id = c.id AND l.unlinked_at IS NULL)
+            LIMIT 400
+          `).all()
+        : db.prepare(`
+            SELECT c.id, c.name, c.first_name, c.last_name, c.primary_phone, c.primary_email, c.tier
+            FROM crm_customers c
+            WHERE COALESCE(c.primary_phone, '') != ''
+              AND COALESCE(c.primary_email, '') = ''
+              AND NOT EXISTS (SELECT 1 FROM crm_identity_links l WHERE l.linked_customer_id = c.id AND l.unlinked_at IS NULL)
+            LIMIT 400
+          `).all();
+
+      for (const cr of compRoots) {
+        const cRoot = resolveCluster(cr.id).rootId;
+        if (!cRoot || cRoot === rootId || dismissed.has(cRoot)) continue;
+        if (!canUserAccessCustomer(user, cRoot)) continue;
+        const cMem = resolveCluster(cRoot).memberIds;
+        const cPh = cMem.map(() => '?').join(', ');
+        const cRows = db.prepare(`SELECT id, name, first_name, last_name, primary_phone, primary_email FROM crm_customers WHERE id IN (${cPh})`).all(...cMem);
+        const cIdents = collectClusterIdentities(cMem, cRows);
+        if (isPhoneOnly && cIdents.phones.length > 0) continue;
+        if (isEmailOnly && cIdents.emails.length > 0) continue;
+        if (cIdents.phones.some((p) => isExcludedPhone(p, excludedSet))) continue;
+
+        const cAliases = db.prepare(`SELECT alias_name FROM crm_customer_agent_profiles WHERE customer_id IN (${cPh}) AND alias_name != ''`).all(...cMem).map((r) => r.alias_name);
+        const cTokens = extractSuggestionNameTokens(cRows, cAliases, []);
+        const cEmailLocals = cIdents.emails.map((e) => String(e).split('@')[0].toLowerCase().replace(/[^a-z]/g, ''));
+
+        let matched = false;
+        for (const fn of myTokens.fullNames) {
+          if (cTokens.fullNames.has(fn)) {
+            offer(cRoot, 95, '同站全名精确匹配（互补联系方式）', 'name_full');
+            matched = true;
+            break;
+          }
+        }
+        if (!matched) {
+          for (const tok of myTokens.firstTokens) {
+            if (cTokens.firstTokens.has(tok)) {
+              offer(cRoot, 84, `同站姓名「${tok}」高度吻合（互补联系方式）`, 'name_first');
+              matched = true;
+              break;
+            }
+            if (isPhoneOnly && tok.length >= 5 && cEmailLocals.some((loc) => loc.startsWith(tok))) {
+              offer(cRoot, 82, `姓名与同站邮箱前缀「${tok}」吻合`, 'name_email_prefix');
+              matched = true;
+              break;
+            }
+          }
+        }
+      }
+    }
+
+    const out = [];
+    for (const [candRootId, meta] of candidateScores.entries()) {
+      const { memberIds: cMem } = resolveCluster(candRootId);
+      const cPh = cMem.map(() => '?').join(', ');
+      const cRows = db.prepare(`SELECT * FROM crm_customers WHERE id IN (${cPh})`).all(...cMem);
+      const cRoot = cRows.find((r) => r.id === candRootId) || cRows[0];
+      if (!cRoot) continue;
+      const cIdents = collectClusterIdentities(cMem, cRows);
+      const allOrds = db.prepare(`SELECT record_kind, store_id, order_status, order_relation_type, amount, converted_order_id, shipping_address_json FROM scrm_orders_mirror WHERE customer_id IN (${cPh})`).all(...cMem);
+      const scopedOrds = boundSet ? allOrds.filter((o) => isOrderVisibleInAgentScope(o, boundSet, user)) : allOrds;
+      const allFps = db.prepare(`SELECT store_id, cart_items_json, viewed_products_json, dwell_seconds, tags_json FROM crm_customer_fingerprints WHERE customer_id IN (${cPh})`).all(...cMem);
+      const scopedFps = boundSet ? allFps.filter((f) => boundSet.has(f.store_id)) : allFps;
+      const paidCount = scopedOrds.filter(isRealPaidOrderRow).length;
+      const abandonedCount = scopedOrds.filter((o) => o.record_kind === 'abandoned' && !o.converted_order_id).length;
+      const allTps = db.prepare(`SELECT DISTINCT store_id, store_domain FROM crm_store_touchpoints WHERE customer_id IN (${cPh})`).all(...cMem);
+      const scopedTps = boundSet ? allTps.filter((t) => boundSet.has(t.store_id)) : allTps;
+      const stores = scopedTps.map((t) => storeMap.get(t.store_id)?.storeDomain || t.store_domain || t.store_id);
+      const scopedState = computeScopedTierAndStatus({
+        root: cRoot,
+        members: cRows,
+        allOrders: allOrds,
+        scopedOrders: scopedOrds,
+        allFingerprints: allFps,
+        scopedFingerprints: scopedFps,
+        isCrossIsolated: vm.isCrossIsolated,
+      });
+      const tier = scopedState.tier;
+      const customerStatus = scopedState.customerStatus;
+      const rawPhone = cIdents.phones[0] || '';
+      const rawEmail = cIdents.emails[0] || '';
+      const shipName = extractBestShippingName(scopedOrds);
+      const myProf = user?.role === 'agent'
+        ? db.prepare(`SELECT alias_name FROM crm_customer_agent_profiles WHERE customer_id = ? AND agent_site = ?`).get(candRootId, agentKeyOf(user))
+        : null;
+      const displayName = vm.isMasked
+        ? piiGuard.maskDisplayName(cRoot.name, { aliasName: myProf?.alias_name, firstName: cRoot.first_name, lastName: cRoot.last_name, shippingName: shipName, fallbackPhone: rawPhone, fallbackEmail: rawEmail })
+        : (myProf?.alias_name || cRoot.name || rawPhone || rawEmail || candRootId);
+      out.push({
+        candidateId: candRootId,
+        name: displayName,
+        tier,
+        customerStatus,
+        phone: rawPhone ? (vm.isMasked ? piiGuard.maskPhone(rawPhone) : rawPhone) : '',
+        email: rawEmail ? (vm.isMasked ? piiGuard.maskEmail(rawEmail) : rawEmail) : '',
+        stores,
+        paidCount,
+        abandonedCount,
+        score: meta.score,
+        reason: meta.reason,
+        signal: meta.signal,
+      });
+    }
+
+    out.sort((a, b) => (b.score - a.score) || ((TIER_RANK[b.tier] || 0) - (TIER_RANK[a.tier] || 0)));
+    return { ok: true, customerId: rootId, items: out.slice(0, 5) };
+  }
+
+  function dismissLinkSuggestion(customerId, candidateId, user) {
+    if (!canUserAccessCustomer(user, customerId)) {
+      throw Object.assign(new Error('Forbidden'), { status: 403 });
+    }
+    const rootA = resolveCluster(customerId).rootId;
+    const rootB = resolveCluster(candidateId).rootId;
+    if (!rootA || !rootB || rootA === rootB) {
+      throw Object.assign(new Error('Invalid customer or candidate'), { status: 400 });
+    }
+    const nowIso = new Date().toISOString();
+    const actor = String(user?.username || 'system');
+    withTransaction(db, () => {
+      const ins = db.prepare(`INSERT OR REPLACE INTO crm_link_dismissals(customer_id, candidate_id, dismissed_by, dismissed_at) VALUES (?, ?, ?, ?)`);
+      ins.run(rootA, rootB, actor, nowIso);
+      ins.run(rootB, rootA, actor, nowIso);
+    });
+    return { ok: true, customerId: rootA, candidateId: rootB };
+  }
+
   function unlinkIdentity({ linkId, actor }) {
     const link = db.prepare(`SELECT * FROM crm_identity_links WHERE id = ?`).get(linkId);
     if (!link) throw Object.assign(new Error('Identity link not found'), { status: 404 });
@@ -2576,16 +2873,17 @@ function createCrmHubService(db, opts = {}) {
       let upgradeProposal = null;
       const isHistSf = Boolean(envelope?.isHistoricalBackfill || snap?.isHistoricalBackfill);
       if (!isHistSf) {
-        if (cart.length > 0) {
+        const matchedLeadTag = fpTags.find((t) => /^(?:lead_|coupon_)/i.test(String(t || '').trim())) || '';
+        if (cart.length > 0 || matchedLeadTag) {
           upgradeProposal = applyReactiveEventAndNotify({
             customerId: cid,
             proposedTier: 'B',
             proposedStatus: 'organic',
-            reason: `独立站加购 ${cart.length} 件商品`,
+            reason: cart.length > 0 ? `独立站加购 ${cart.length} 件商品` : `独立站留资/领券 (${matchedLeadTag})`,
             storeId: store.storeId,
             storeDomain: store.storeDomain,
             refKey: `sf:${store.storeDomain}:B`,
-            eventKind: 'cart',
+            eventKind: cart.length > 0 ? 'cart' : 'lead',
             occurredAt: incomingUpdatedAt,
           });
         } else {
@@ -6071,6 +6369,8 @@ function createCrmHubService(db, opts = {}) {
     searchIdentitiesForLink,
     linkIdentities,
     unlinkIdentity,
+    getLinkSuggestions,
+    dismissLinkSuggestion,
     ingestStorefrontEvent,
     ingestOmsEvent,
     processDueCooldownTodos,

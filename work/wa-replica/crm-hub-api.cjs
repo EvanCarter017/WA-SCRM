@@ -492,6 +492,19 @@ function createCrmHubApi({ dir, site, options = {} }) {
         return sendJson(res, 200, result);
       }
 
+      const linkSugMatch = pathname.match(/^\/api\/crm\/customers\/([^/]+)\/link-suggestions$/);
+      if (method === 'GET' && linkSugMatch) {
+        const cid = decodeURIComponent(linkSugMatch[1]);
+        return sendJson(res, 200, service.getLinkSuggestions(cid, user));
+      }
+
+      const linkDismissMatch = pathname.match(/^\/api\/crm\/customers\/([^/]+)\/link-suggestions\/dismiss$/);
+      if (method === 'POST' && linkDismissMatch) {
+        const cid = decodeURIComponent(linkDismissMatch[1]);
+        const body = JSON.parse((await readRawBody(req)) || '{}');
+        return sendJson(res, 200, service.dismissLinkSuggestion(cid, body.candidateId, user));
+      }
+
       // Soft-link identity search / link / unlink (SCRM-002)
       if (method === 'GET' && pathname === '/api/crm/identities/search') {
         const q = urlObj.searchParams.get('q') || '';

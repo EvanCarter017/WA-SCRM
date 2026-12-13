@@ -6133,6 +6133,9 @@ function lcParseDeepLinkPhone(rawPhone, { countryHint = '', hadRawPlus = false }
     setTimeout(() => {
       if (infoOpen) waHydrateInfoPane(c);
       if (scriptsOpen && typeof scrHydrateDrawer === 'function') scrHydrateDrawer();
+      if (c && !openwaIsGroup(c) && typeof window.WA_CRM_V2?.hydrateInboxLinkBanner === 'function') {
+        window.WA_CRM_V2.hydrateInboxLinkBanner(c);
+      }
       if (fid.waChatSearchOpen && fid.waChatSearchQuery) {
         const pendingTarget = fid.waPendingJumpMsg || null;
         fid.waPendingJumpMsg = null;
@@ -14076,7 +14079,8 @@ function lcParseDeepLinkPhone(rawPhone, { countryHint = '', hadRawPlus = false }
         ${fidButton('移入聊天记录', 'fidArchiveOpen', 'Archive', 'slim', fidActionID(c.id) + ' title="移入聊天记录"')}
       </div>
     </div>`;
-    return html.replace('<div class="source-strip">', strip + '<div class="source-strip">');
+    const sugHost = `<div class="crm2-inbox-sug-host" id="crm2-inbox-sug-host" data-local-cid="${cid}" hidden></div>`;
+    return html.replace('<div class="source-strip">', strip + sugHost + '<div class="source-strip">');
   };
 
   toolsRailHTML = function(c) {
@@ -15678,6 +15682,10 @@ function lcParseDeepLinkPhone(rawPhone, { countryHint = '', hadRawPlus = false }
   window.addEventListener('wa-crm-grades-updated', () => {
     const shell = $('#app-shell');
     if (!shell || shell.hidden) return;
+    const curSel = ui.view === 'inbox' && ui.customer ? customer(ui.customer) : null;
+    if (curSel && !openwaIsGroup(curSel) && typeof window.WA_CRM_V2?.hydrateInboxLinkBanner === 'function') {
+      window.WA_CRM_V2.hydrateInboxLinkBanner(curSel);
+    }
     const list = typeof myCustomers === 'function' ? myCustomers() : [];
     const sig = list.map(c => `${c.id}:${lcTier(c)}:${lcCustomerStatus(c)}`).join('|');
     if (sig === lcLastGradeSig) return;

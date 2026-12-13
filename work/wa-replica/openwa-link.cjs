@@ -1348,13 +1348,15 @@ function create({ dir, siteId, site, now = () => Date.now(), sync = { every: SYN
         }
         if (sync.every > 0 && isGroupChatId(msgChat) && !(await store.chat(row.id, msgChat))) syncSoon(row.id);
         if (msgChat && !isGroupChatId(msgChat)) {
+          const rawMsgText = String(data.body || data.text || data.caption || (data.media ? `[${data.media.mimetype || 'media'}]` : ''));
           syncWaActivity({
             dir,
             siteId,
             chatId: msgChat,
             name: data.fromMe ? '' : String(data.pushName || data.notifyName || data.senderName || ''),
             side: data.fromMe ? 'out' : 'in',
-            preview: String(data.body || data.text || data.caption || (data.media ? `[${data.media.mimetype || 'media'}]` : '')),
+            preview: rawMsgText,
+            fullText: rawMsgText,
             actorName: siteId,
             messageId: data.id ? String(data.id) : '',
             occurredAt: at,
@@ -1613,6 +1615,7 @@ function create({ dir, siteId, site, now = () => Date.now(), sync = { every: SYN
           chatId: to,
           side: 'out',
           preview: text,
+          fullText: text,
           actorName: actor?.name || actor?.username || siteId,
           messageId: outcome.messageId,
           occurredAt: new Date(outcome.timestamp).toISOString(),
@@ -2839,6 +2842,7 @@ function create({ dir, siteId, site, now = () => Date.now(), sync = { every: SYN
           chatId: cur.chat,
           side: 'out',
           preview: cur.text,
+          fullText: cur.text,
           actorName: actor?.name || actor?.username || cur.created_by || siteId,
           messageId: outcome.messageId,
           occurredAt: new Date(outcome.timestamp).toISOString(),
