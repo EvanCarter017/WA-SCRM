@@ -1184,6 +1184,21 @@ assert(
     'MULTI-MAPPING & EVENT-TIER GATE: storefront lead_* B-tier upgrade, WA strong-signal auto-stitch, and suspected-duplicate 1-click merge UI in both drawer & inbox must stay wired'
   );
 }
+// 19) Single-tab deep-link reuse gate (BroadcastChannel pre-boot handoff + trusted-origin postMessage zero-reload jump)
+{
+  const bootSrc = read(path.join(__dirname, 'fidelity-boot.js'));
+  assert(
+    bootSrc.includes("const DEEPLINK_CHANNEL = 'wa_scrm_deeplink_v1'") &&
+    bootSrc.includes('function tryHandoffDeepLinkToExistingTab(') &&
+    bootSrc.includes("window.name = 'wa_scrm_desk'") &&
+    moduleSource.includes("new BroadcastChannel('wa_scrm_deeplink_v1')") &&
+    moduleSource.includes('function lcIsTrustedStoreOrigin(') &&
+    moduleSource.includes("msg.type !== 'wa-scrm:deeplink'") &&
+    moduleSource.includes('window.WA_SCRM_DEEPLINK') &&
+    techSource.includes('function openInWaScrm('),
+    'SINGLE-TAB DEEPLINK GATE: pre-boot BroadcastChannel handoff, trusted-origin postMessage zero-reload handler, and tech openInWaScrm snippet must stay wired'
+  );
+}
 const summary = {
   version: req.version,
   status: 'passed',

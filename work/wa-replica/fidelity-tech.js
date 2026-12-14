@@ -2277,8 +2277,25 @@
       `  return '${location.origin}/#new-customer?' + p.toString();`,
       `}`,
       ``,
-      `// 电话图标固定 target="wa_scrm_desk"，复用已打开的 SCRM 标签页、零刷屏：`,
-      `// <a href={buildScrmJumpUrl(order)} target="wa_scrm_desk" title="在 SCRM 添加客户">📞</a>`,
+      `// 复用已打开的 SCRM 标签页（0 新增标签页、0 重刷、自动切焦点）：`,
+      `// 重要：不要写 target="_blank" 或 rel="noreferrer" / "noopener"，否则会切断窗口复用！`,
+      `let _waScrmWin = null;`,
+      `function openInWaScrm(url, event) {`,
+      `  if (event && (event.metaKey || event.ctrlKey || event.shiftKey || event.button === 1)) return;`,
+      `  if (event) event.preventDefault();`,
+      `  const origin = '${location.origin}';`,
+      `  if (_waScrmWin && !_waScrmWin.closed) {`,
+      `    try {`,
+      `      _waScrmWin.postMessage({ type: 'wa-scrm:deeplink', url, nonce: String(Date.now()) }, origin);`,
+      `      _waScrmWin.focus();`,
+      `      return;`,
+      `    } catch {}`,
+      `  }`,
+      `  _waScrmWin = window.open(url, 'wa_scrm_desk');`,
+      `  try { _waScrmWin?.focus?.(); } catch {}`,
+      `}`,
+      `// React / HTML 用法：`,
+      `// <a href={url} target="wa_scrm_desk" onClick={(e) => openInWaScrm(url, e)} title="一键跳转 WA Desk SCRM 建档跟进">📞</a>`,
     ].join('\n');
 
     const eventBadge = ev => {
@@ -2392,7 +2409,7 @@
           </div>
           <div class="tech-params-foot">
             <button type="button" class="fid-btn slim" data-tech="copyBuiltJump">${icon('Copy')}复制此链接</button>
-            <a id="tech-jump-test-link" class="fid-btn blue" href="${esc(builtUrl)}" target="wa_scrm_desk">${icon('ExternalLink')}一键试跳到 SCRM</a>
+            <a id="tech-jump-test-link" class="fid-btn blue" href="${esc(builtUrl)}" target="wa_scrm_desk" data-tech="openBuiltJump">${icon('ExternalLink')}一键试跳到 SCRM</a>
           </div>
         </form>
       </section>
@@ -2405,7 +2422,7 @@
         <pre class="tech-code-pre" id="tech-jump-snippet-code">${esc(snippet)}</pre>
         <div class="tech-hook-notes">
           <strong>归属与换号免疫：</strong>点击后自动沿用员工本机已登录的 SCRM Cookie 归属子站，弹窗默认选中在线 WhatsApp 接待号（多号可下拉切换）；即使 WhatsApp 封号换号，独立站零改动。
-          <br><strong>复用已开标签页：</strong>链接固定 <code>target="wa_scrm_desk"</code> 并使用 <code>#new-customer?...</code> 锚点，已打开 SCRM 时 0 秒弹窗不重刷页面；未登录状态下同样自动保留参数，登录后立刻弹窗。
+          <br><strong>复用已开标签页：</strong>链接固定 <code>target="wa_scrm_desk"</code>（切勿加 <code>rel="noreferrer"</code>），点击通过 <code>openInWaScrm</code> 发送 <code>postMessage</code> 原位 0 刷新直达；即便从旧链接新开临时页，SCRM 也会在启动前通过同源 <code>BroadcastChannel</code> 无感转交给已打开的 SCRM 标签页并自动关闭临时页，绝不触发「已在其他页面打开」。
           <br><strong>自动去重与 WA 核验：</strong>老客手机号直接打开现有聊天会话；新客自动触发 OpenWA 核验，未注册 WhatsApp 将红字拦截不可建档，已注册点「创建」一步入档并记入下方日志。
         </div>
       </section>
@@ -2903,6 +2920,21 @@
       if (act === 'copyBuiltJump') {
         const u = buildJumpUrl(state.jumpDraft);
         say(copyText(u) ? '已复制生成的跳转链接。' : '复制失败，请手动复制。');
+        return;
+      }
+      if (act === 'openBuiltJump') {
+        event.preventDefault();
+        const u = buildJumpUrl(state.jumpDraft);
+        if (state.scrmTestWin && !state.scrmTestWin.closed) {
+          try {
+            state.scrmTestWin.postMessage({ type: 'wa-scrm:deeplink', url: u, nonce: String(Date.now()) }, location.origin);
+            state.scrmTestWin.focus();
+            say('已复用原 SCRM 标签页并发送跳转指令。');
+            return;
+          } catch {}
+        }
+        state.scrmTestWin = window.open(u, 'wa_scrm_desk');
+        try { state.scrmTestWin?.focus?.(); } catch {}
         return;
       }
       if (act === 'copyJumpSnippet') {

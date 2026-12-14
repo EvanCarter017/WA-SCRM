@@ -15558,6 +15558,7 @@ function lcParseDeepLinkPhone(rawPhone, { countryHint = '', hadRawPlus = false }
 
   function lcExecuteDeepLink(pf) {
     if (!pf || window.WA_SITE?.halted?.()) return;
+    try { window.WA_CRM_V2?.close?.(); } catch {}
     if (ui.view !== 'inbox') {
       ui.view = 'inbox';
       if (!ui.openTabs.includes('inbox')) ui.openTabs.push('inbox');
@@ -15573,6 +15574,203 @@ function lcParseDeepLinkPhone(rawPhone, { countryHint = '', hadRawPlus = false }
     render();
     openLifecycleCustomerForm(pf);
   }
+
+  // ============================================================================
+  // Single-tab deep-link reuse:
+  // 1) Same-origin BroadcastChannel('wa_scrm_deeplink_v1'): absorbs new #new-customer tabs BEFORE
+  //    they claim the OpenWA feed (eliminates duplicate tabs & "已在其他页面打开" takeovers).
+  // 2) Cross-origin window.postMessage({ type: 'wa-scrm:deeplink', url }): lets storefront admin
+  //    reuse & focus an existing wa_scrm_desk window with 0 reload, verified against crm_stores allowlist.
+  // ============================================================================
+  const lcHandledDeepLinkNonces = new Set();
+  const lcExtraStoreDomains = new Set();
+  let lcExtraDomainsLoading = null;
+  let lcTitleFlashTimer = 0;
+  let lcTitleBase = '';
+
+  function lcExtractRegistrableDomain(raw) {
+    const host = String(raw || '').trim().toLowerCase().replace(/^https?:\/\//, '').split('/')[0].split(':')[0].replace(/\.+$/, '');
+    if (!host || !host.includes('.')) return '';
+    const stripped = host.replace(/^(?:www|v2|hq|admin|shop|store|app)\./, '');
+    return stripped.includes('.') ? stripped : host;
+  }
+
+  function lcCollectAllowedStoreDomains() {
+    const domains = new Set(lcExtraStoreDomains);
+    const stores = window.WA_CRM_V2?.state?.stores;
+    if (Array.isArray(stores)) {
+      for (const s of stores) {
+        const d = lcExtractRegistrableDomain(s?.storeDomain || s?.store_domain || '');
+        if (d) domains.add(d);
+      }
+    }
+    return domains;
+  }
+
+  async function lcEnsureStoreDomainsLoaded() {
+    if (lcCollectAllowedStoreDomains().size > 0) return;
+    if (lcExtraDomainsLoading) return lcExtraDomainsLoading;
+    lcExtraDomainsLoading = new Promise(resolve => {
+      const deadline = Date.now() + 1500;
+      const poll = () => {
+        if (lcCollectAllowedStoreDomains().size > 0 || window.WA_CRM_V2?.state?.ready || Date.now() >= deadline) {
+          resolve();
+          return;
+        }
+        setTimeout(poll, 80);
+      };
+      poll();
+    }).finally(() => { lcExtraDomainsLoading = null; });
+    return lcExtraDomainsLoading;
+  }
+
+  function lcIsTrustedStoreOrigin(origin) {
+    if (!origin || typeof origin !== 'string') return false;
+    if (origin === location.origin) return true;
+    let u;
+    try { u = new URL(origin); } catch { return false; }
+    const host = String(u.hostname || '').toLowerCase().replace(/\.+$/, '');
+    const selfHost = String(location.hostname || '').toLowerCase();
+    if ((selfHost === '127.0.0.1' || selfHost === 'localhost') && (host === '127.0.0.1' || host === 'localhost') && (u.protocol === 'http:' || u.protocol === 'https:')) {
+      return true;
+    }
+    if (u.protocol !== 'https:') return false;
+    const allowed = lcCollectAllowedStoreDomains();
+    for (const base of allowed) {
+      if (host === base || host.endsWith('.' + base)) return true;
+    }
+    return false;
+  }
+
+  function lcFlashTabForBackgroundDeepLink(pf) {
+    if (!document.hidden) return;
+    const who = pf?.name || (pf?.e164Digits ? `+${pf.e164Digits}` : pf?.rawPhone) || '客户';
+    try {
+      window.WA_NOTIFY?.notify?.({
+        title: '独立站客户跳转 · 点击切回 SCRM',
+        body: `已在原 SCRM 标签页打开「${who}」，点击通知立即切回窗口`,
+        tag: 'wa-scrm-deeplink',
+        forceDesktop: false,
+      });
+    } catch {}
+    try {
+      if (!lcTitleBase) lcTitleBase = document.title;
+      clearInterval(lcTitleFlashTimer);
+      let tick = 0;
+      const flashText = `【客户跳转】${who} · WA Desk SCRM`;
+      document.title = flashText;
+      const stopFlash = () => {
+        clearInterval(lcTitleFlashTimer);
+        lcTitleFlashTimer = 0;
+        if (lcTitleBase) {
+          document.title = lcTitleBase;
+          lcTitleBase = '';
+        }
+      };
+      lcTitleFlashTimer = setInterval(() => {
+        if (!document.hidden || ++tick > 20) { stopFlash(); return; }
+        document.title = tick % 2 === 0 ? flashText : lcTitleBase;
+      }, 1000);
+      document.addEventListener('visibilitychange', () => { if (!document.hidden) stopFlash(); }, { once: true });
+    } catch {}
+  }
+
+  function lcAcceptExternalDeepLink(payload, { source = 'relay' } = {}) {
+    if (window.WA_SITE?.halted?.() || window.WA_SITE?.user?.role !== 'agent') return false;
+    const shell = $('#app-shell');
+    if (!shell || shell.hidden) return false;
+    let search = '';
+    let hash = '';
+    let pathname = '';
+    if (typeof payload === 'string') {
+      try {
+        const u = new URL(payload, location.origin);
+        if (u.origin !== location.origin) return false;
+        search = u.search;
+        hash = u.hash;
+        pathname = u.pathname;
+      } catch {
+        return false;
+      }
+    } else if (payload && typeof payload === 'object') {
+      if (typeof payload.url === 'string' && payload.url.trim()) {
+        return lcAcceptExternalDeepLink(payload.url.trim(), { source });
+      }
+      if (typeof payload.href === 'string' && payload.href.trim()) {
+        return lcAcceptExternalDeepLink(payload.href.trim(), { source });
+      }
+      search = String(payload.search || '');
+      hash = String(payload.hash || '');
+      pathname = String(payload.pathname || '');
+    } else {
+      return false;
+    }
+    const pf = lcParseDeepLink(search, hash, pathname);
+    if (!pf) return false;
+    lcExecuteDeepLink(pf);
+    try { window.focus(); } catch {}
+    if (source === 'broadcast') lcFlashTabForBackgroundDeepLink(pf);
+    return true;
+  }
+
+  if (typeof BroadcastChannel === 'function') {
+    try {
+      const dlChannel = new BroadcastChannel('wa_scrm_deeplink_v1');
+      dlChannel.onmessage = ev => {
+        const msg = ev?.data;
+        if (!msg || msg.type !== 'deeplink_handoff') return;
+        if (window.WA_SITE?.halted?.() || window.WA_SITE?.user?.role !== 'agent') return;
+        const shell = $('#app-shell');
+        if (!shell || shell.hidden) return;
+        const nonce = String(msg.nonce || '');
+        if (nonce && lcHandledDeepLinkNonces.has(nonce)) {
+          try { dlChannel.postMessage({ type: 'deeplink_ack', nonce }); } catch {}
+          return;
+        }
+        const ok = lcAcceptExternalDeepLink({
+          href: msg.href,
+          pathname: msg.pathname,
+          search: msg.search,
+          hash: msg.hash,
+        }, { source: 'broadcast' });
+        if (ok) {
+          if (nonce) {
+            lcHandledDeepLinkNonces.add(nonce);
+            if (lcHandledDeepLinkNonces.size > 80) lcHandledDeepLinkNonces.clear();
+          }
+          try { dlChannel.postMessage({ type: 'deeplink_ack', nonce }); } catch {}
+        }
+      };
+      window.addEventListener('pagehide', () => { try { dlChannel.close(); } catch {} }, { once: true });
+    } catch {}
+  }
+
+  window.addEventListener('message', async ev => {
+    const msg = ev?.data;
+    if (!msg || typeof msg !== 'object') return;
+    if (msg.type !== 'wa-scrm:deeplink' && msg.type !== 'wa-scrm:new-customer') return;
+    if (window.WA_SITE?.halted?.() || window.WA_SITE?.user?.role !== 'agent') return;
+    if (!lcIsTrustedStoreOrigin(ev.origin)) {
+      await lcEnsureStoreDomainsLoaded();
+      if (!lcIsTrustedStoreOrigin(ev.origin)) return;
+    }
+    const nonce = String(msg.nonce || '');
+    if (nonce && lcHandledDeepLinkNonces.has(nonce)) {
+      try { ev.source?.postMessage?.({ type: 'wa-scrm:deeplink-ack', ok: true, nonce }, ev.origin); } catch {}
+      return;
+    }
+    const ok = lcAcceptExternalDeepLink(msg.url || msg, { source: 'postMessage' });
+    if (ok && nonce) {
+      lcHandledDeepLinkNonces.add(nonce);
+      if (lcHandledDeepLinkNonces.size > 80) lcHandledDeepLinkNonces.clear();
+    }
+    try { ev.source?.postMessage?.({ type: 'wa-scrm:deeplink-ack', ok: Boolean(ok), nonce }, ev.origin); } catch {}
+  });
+
+  window.WA_SCRM_DEEPLINK = {
+    handleUrl: url => lcAcceptExternalDeepLink(url, { source: 'api' }),
+    isTrustedOrigin: lcIsTrustedStoreOrigin,
+  };
 
   // Unified Agent SPA Route Synchronization (supports direct URL reload, deep links, and mobile Back stack).
   function lcApplyAgentRoute(route, meta = {}) {

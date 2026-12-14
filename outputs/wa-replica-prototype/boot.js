@@ -166,7 +166,70 @@
   }
   const busy = (form, on) => { form.querySelector('button[type="submit"]').disabled = on; };
 
+  const DEEPLINK_CHANNEL = 'wa_scrm_deeplink_v1';
+  function isDeepLinkLocation(loc = location) {
+    const hash = String(loc.hash || '');
+    if (/^#new-customer\?/i.test(hash)) return true;
+    const pn = String(loc.pathname || '').replace(/\/+$/, '') || '/';
+    if (pn === '/new-customer') return true;
+    if (pn === '/' && loc.search) {
+      try {
+        const sp = new URLSearchParams(loc.search);
+        if (sp.get('phone') || sp.get('action') === 'new-customer') return true;
+      } catch {}
+    }
+    return false;
+  }
+
+  function tryHandoffDeepLinkToExistingTab() {
+    if (TECH_ENDPOINT || typeof BroadcastChannel !== 'function' || !isDeepLinkLocation(location)) {
+      return Promise.resolve(false);
+    }
+    return new Promise(resolve => {
+      let bc = null;
+      let done = false;
+      const nonce = (globalThis.crypto?.randomUUID ? crypto.randomUUID() : `dl_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`);
+      const finish = handedOff => {
+        if (done) return;
+        done = true;
+        clearTimeout(timer);
+        try { bc?.close?.(); } catch {}
+        resolve(handedOff);
+      };
+      const timer = setTimeout(() => finish(false), 180);
+      try {
+        bc = new BroadcastChannel(DEEPLINK_CHANNEL);
+        bc.onmessage = ev => {
+          const msg = ev?.data;
+          if (msg && msg.type === 'deeplink_ack' && msg.nonce === nonce) {
+            finish(true);
+          }
+        };
+        bc.postMessage({
+          type: 'deeplink_handoff',
+          nonce,
+          href: location.href,
+          pathname: location.pathname,
+          search: location.search,
+          hash: location.hash,
+        });
+      } catch {
+        finish(false);
+      }
+    });
+  }
+
   async function begin() {
+    if (await tryHandoffDeepLinkToExistingTab()) {
+      show(
+        '已转交至已打开的 SCRM 标签页',
+        '已在原有 WA Desk SCRM 标签页触发客户跳转/建档，本临时页将自动关闭；如浏览器未自动关闭，请直接切回原 SCRM 标签页。',
+        null
+      );
+      try { window.close(); } catch {}
+      setTimeout(() => { try { window.close(); } catch {} }, 80);
+      return;
+    }
     window.WA_ROUTER?.normalizeLegacy();
     let status, me;
     try {
@@ -316,6 +379,7 @@
     }
     if (landing) window.WA_ROUTER?.replace(landing, { silent: true });
     window.WA_ROUTER?.setScope('agent');
+    try { if (!window.name) window.name = 'wa_scrm_desk'; } catch {}
     let loaded, sharedRes;
     try {
       [loaded, sharedRes] = await Promise.all([
