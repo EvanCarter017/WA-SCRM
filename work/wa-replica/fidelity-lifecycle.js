@@ -3664,25 +3664,29 @@
     return stripped.includes('.') ? stripped : host;
   }
 
+  const lcBuiltinTrustedStoreDomains = ['vialcoveresearch.com', 'vialcovepeptides.com'];
+
   function lcCollectAllowedStoreDomains() {
-    const domains = new Set(lcExtraStoreDomains);
+    const domains = new Set([...lcBuiltinTrustedStoreDomains, ...lcExtraStoreDomains]);
     const stores = window.WA_CRM_V2?.state?.stores;
     if (Array.isArray(stores)) {
       for (const s of stores) {
-        const d = lcExtractRegistrableDomain(s?.storeDomain || s?.store_domain || '');
-        if (d) domains.add(d);
+        const d1 = lcExtractRegistrableDomain(s?.storeDomain || s?.store_domain || '');
+        if (d1) domains.add(d1);
+        const d2 = lcExtractRegistrableDomain(s?.apiBaseUrl || s?.api_base_url || '');
+        if (d2) domains.add(d2);
       }
     }
     return domains;
   }
 
   async function lcEnsureStoreDomainsLoaded() {
-    if (lcCollectAllowedStoreDomains().size > 0) return;
+    if (window.WA_CRM_V2?.state?.ready) return;
     if (lcExtraDomainsLoading) return lcExtraDomainsLoading;
     lcExtraDomainsLoading = new Promise(resolve => {
       const deadline = Date.now() + 1500;
       const poll = () => {
-        if (lcCollectAllowedStoreDomains().size > 0 || window.WA_CRM_V2?.state?.ready || Date.now() >= deadline) {
+        if (window.WA_CRM_V2?.state?.ready || Date.now() >= deadline) {
           resolve();
           return;
         }

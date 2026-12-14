@@ -1193,6 +1193,7 @@ assert(
     bootSrc.includes("window.name = 'wa_scrm_desk'") &&
     moduleSource.includes("new BroadcastChannel('wa_scrm_deeplink_v1')") &&
     moduleSource.includes('function lcIsTrustedStoreOrigin(') &&
+    moduleSource.includes("'vialcoveresearch.com'") &&
     moduleSource.includes("msg.type !== 'wa-scrm:deeplink'") &&
     moduleSource.includes('window.WA_SCRM_DEEPLINK') &&
     techSource.includes('function openInWaScrm('),
