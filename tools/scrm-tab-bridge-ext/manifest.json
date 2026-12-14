@@ -1,0 +1,55 @@
+{
+  "manifest_version": 3,
+  "name": "WA Desk SCRM 智能跳转桥",
+  "short_name": "WA SCRM Bridge",
+  "version": "1.0.0",
+  "description": "从独立站后台点击 WA Desk SCRM 跳转按钮时，零闪屏、不新建标签页、跨窗口瞬间聚焦已有 SCRM 标签页并原地触发建档或打开聊天。",
+  "permissions": [
+    "tabs",
+    "scripting"
+  ],
+  "host_permissions": [
+    "https://scrm.lunhuiyan.com/*"
+  ],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "action": {
+    "default_title": "一键切回 WA Desk SCRM",
+    "default_icon": {
+      "16": "icons/icon16.png",
+      "48": "icons/icon48.png",
+      "128": "icons/icon128.png"
+    }
+  },
+  "icons": {
+    "16": "icons/icon16.png",
+    "48": "icons/icon48.png",
+    "128": "icons/icon128.png"
+  },
+  "content_scripts": [
+    {
+      "matches": [
+        "https://*.vialcoveresearch.com/*",
+        "https://vialcoveresearch.com/*",
+        "https://*.vialcovepeptides.com/*",
+        "https://vialcovepeptides.com/*",
+        "https://*.dalhoben.com/*",
+        "https://dalhoben.com/*",
+        "https://*.korgavex.com/*",
+        "https://korgavex.com/*",
+        "https://*.lumornea.com/*",
+        "https://lumornea.com/*",
+        "https://*.rovkazar.com/*",
+        "https://rovkazar.com/*",
+        "https://*.sarnovea.com/*",
+        "https://sarnovea.com/*"
+      ],
+      "js": [
+        "content.js"
+      ],
+      "run_at": "document_start",
+      "all_frames": true
+    }
+  ]
+}
