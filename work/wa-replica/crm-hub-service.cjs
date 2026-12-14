@@ -3899,12 +3899,9 @@ function createCrmHubService(db, opts = {}) {
       if (isSupRole(user)) return true;
       const cleanSid = String(sid || '').trim();
       if (!cleanSid) return false;
-      const bound = getUserBoundStoreIds(user.username);
-      if (bound.length > 0) return bound.includes(cleanSid);
-      const st = db.prepare(`SELECT assigned_site, media_buyer FROM crm_stores WHERE store_id = ?`).get(cleanSid);
-      if (!st) return false;
-      const ak = agentKeyOf(user);
-      return Boolean(ak && (canonicalizeAgent(st.assigned_site) === ak || canonicalizeAgent(st.media_buyer) === ak));
+      const bound = getUserBoundStoreIds(user);
+      if (bound === null) return true;
+      return Array.isArray(bound) && bound.includes(cleanSid);
     };
 
     if (omsOrderId) {
