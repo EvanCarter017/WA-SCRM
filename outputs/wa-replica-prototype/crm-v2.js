@@ -2195,6 +2195,7 @@
                     <div class="crm2-btn-row">
                       <button type="button" class="crm2-btn crm2-btn-sm" data-crm2-copy="${esc(trackNo)}">复制单号</button>
                       <button type="button" class="crm2-btn crm2-btn-sm" data-crm2-fill="${esc(statusMsg)}">发送物流</button>
+                      ${!isManualOrd ? `<button type="button" class="crm2-btn crm2-btn-sm crm2-btn-poster" data-crm2-poster-ord="${esc(o.omsOrderId)}" data-crm2-poster-no="${esc(o.orderNumber || '')}">履约图</button>` : ''}
                       ${!isManualOrd && trackNo ? `<button type="button" class="crm2-btn crm2-btn-sm" data-crm2-refresh-track="${esc(o.omsOrderId)}">刷新物流</button>` : ''}
                       ${trackUrl ? `<a class="crm2-btn crm2-btn-sm" href="${esc(trackUrl)}" target="_blank" rel="noopener noreferrer">17TRACK</a>` : ''}
                     </div>
@@ -2202,7 +2203,7 @@
                   ${topEvs.length
                     ? `${renderCheckpointListHtml(topEvs, isAlert)}${restEvs.length ? `<details class="crm2-tl-details"><summary>展开其余 ${restEvs.length} 条历史节点</summary>${renderCheckpointListHtml(restEvs, false)}</details>` : ''}`
                     : `<div class="crm2-transit-fallback">${sh.lastEventText ? `<strong>${esc(sh.lastEventText)}</strong>` : '<span class="crm2-muted">暂无最新轨迹文本</span>'}${sh.lastEventAt ? ` <span class="crm2-muted">${esc(fmtShortTime(sh.lastEventAt))}</span>` : ''}<div class="crm2-transit-hint">完整中转节点待同步 · 可点「刷新物流」或前往 17TRACK 查看</div></div>`}
-                ` : `<div class="crm2-transit-fallback"><span class="crm2-muted">已付款待仓库出单号${itemsBrief ? ` · 商品：${esc(itemsBrief)}` : ''}</span></div>`}
+                ` : `<div class="crm2-transit-fallback crm2-transit-fallback-row"><span class="crm2-muted">已付款待仓库出单号${itemsBrief ? ` · 商品：${esc(itemsBrief)}` : ''}</span>${!isManualOrd ? `<button type="button" class="crm2-btn crm2-btn-sm crm2-btn-poster" data-crm2-poster-ord="${esc(o.omsOrderId)}" data-crm2-poster-no="${esc(o.orderNumber || '')}">履约图</button>` : ''}</div>`}
               </div>`;
             }).join('')}
           </div>
@@ -2307,6 +2308,7 @@
                 <span class="crm2-pill is-${esc(o.orderStatus)}">${esc(ORDER_STATUS_ZH[o.orderStatus] || o.orderStatus)}</span>
                 <span class="crm2-pill is-${esc(o.fulfillmentStatus)}">${esc(FULFILL_ZH[o.fulfillmentStatus] || o.fulfillmentStatus)}</span>
                 <strong>$${esc(o.amount)} ${esc(o.currency)}</strong>
+                ${!isManualOrd && !isCancelledOrRefunded ? `<button type="button" class="crm2-btn crm2-btn-sm crm2-btn-poster" data-crm2-poster-ord="${esc(o.omsOrderId)}" data-crm2-poster-no="${esc(o.orderNumber || '')}">履约图</button>` : ''}
                 ${delManualBtn}
               </div>
             </div>
@@ -3038,6 +3040,16 @@
     });
     box.querySelectorAll('[data-crm2-copy]').forEach((b) => b.addEventListener('click', () => copyText(b.dataset.crm2Copy)));
     box.querySelectorAll('[data-crm2-fill]').forEach((b) => b.addEventListener('click', () => fillComposer(b.dataset.crm2Fill)));
+    box.querySelectorAll('[data-crm2-poster-ord]').forEach((b) => {
+      b.addEventListener('click', () => {
+        openOrderPosterModal({
+          omsOrderId: b.dataset.crm2PosterOrd || '',
+          orderNo: b.dataset.crm2PosterNo || '',
+          customerId: c.id || '',
+          customerDetail: c,
+        });
+      });
+    });
     box.querySelectorAll('[data-crm2-refresh-track]').forEach((b) => {
       b.addEventListener('click', async () => {
         const oid = b.dataset.crm2RefreshTrack;
@@ -5638,16 +5650,24 @@
 
   async function ensureProfileEmailLoaded(customerId, { force = false, renderOnlyIfLoaded = false } = {}) {
     if (!customerId) return;
-    if (!force && state.profileEmailCustomerId === customerId && state.profileEmailData) {
-      renderProfileEmailPanel();
+    if (!force && state.profileEmailCustomerId === customerId && (state.profileEmailData || state.profileEmailLoading)) {
+      if (state.profileEmailData) renderProfileEmailPanel();
       return;
     }
     if (renderOnlyIfLoaded) return;
+    const sameCust = state.profileEmailCustomerId === customerId;
     state.profileEmailCustomerId = customerId;
     state.profileEmailLoading = true;
     state.profileEmailData = null;
     state.profileEmailThreadId = '';
-    state.emailPendingFiles = [];
+    if (state.pendingPosterEmailFile && (!state.pendingPosterEmailFile.customerId || state.pendingPosterEmailFile.customerId === customerId)) {
+      const f = state.pendingPosterEmailFile.file;
+      state.emailPendingFiles = state.emailPendingFiles.filter((x) => x.filename !== f.filename);
+      state.emailPendingFiles.push(f);
+      state.pendingPosterEmailFile = null;
+    } else if (!sameCust) {
+      state.emailPendingFiles = [];
+    }
     state.emailAiResult = null;
     state.emailAiUndoDraft = '';
     renderProfileEmailPanel();
@@ -7269,6 +7289,7 @@
 
       <div class="crm2-em-ctx-actions">
         ${cid ? `<button type="button" class="crm2-btn crm2-btn-primary" data-em-open-profile="${esc(cid)}">打开完整客户档案</button>` : ''}
+        ${cid && Number(summary?.paidCount) > 0 ? `<button type="button" class="crm2-btn crm2-btn-poster" data-em-open-poster="${esc(cid)}">生成订单履约图</button>` : ''}
         ${phone && state.user?.role === 'agent' ? `<button type="button" class="crm2-btn crm2-btn-green" data-em-ctx-wa="${esc(phone)}" data-em-ctx-cid="${esc(cid || '')}" data-em-ctx-name="${esc(name)}">切换发 WhatsApp</button>` : ''}
       </div>
     </aside>`;
@@ -7744,6 +7765,17 @@
         openProfile(e.currentTarget.dataset.emOpenProfile, { tab: 'email' });
       });
     });
+    host.querySelectorAll('[data-em-open-poster]').forEach((b) => {
+      b.addEventListener('click', (e) => {
+        const targetCid = e.currentTarget.dataset.emOpenPoster || '';
+        const found = targetCid ? state.allCustomers.find((x) => x.id === targetCid) : null;
+        openOrderPosterModal({
+          customerId: targetCid,
+          customerDetail: found || null,
+          fromEmailView: true,
+        });
+      });
+    });
     host.querySelector('[data-em-ctx-wa]')?.addEventListener('click', (e) => {
       const phone = e.currentTarget.dataset.emCtxWa;
       const cid = e.currentTarget.dataset.emCtxCid || '';
@@ -8201,10 +8233,466 @@
     });
   }
 
+  // ============================================================================
+  // One-Click Order Fulfillment Poster Preview & Attachment Bridge (Plan A)
+  // ============================================================================
+  const POSTER_LANG_LABELS = { auto: '自动', en: '英文 EN', es: '西语 ES', zh: '中文 ZH' };
+  const POSTER_TRACK_LABELS = {
+    delivered: '已签收',
+    out_for_delivery: '派送中',
+    in_transit: '运输中',
+    label_created: '已出单号',
+    info_received: '已录单',
+    exception: '物流异常',
+    expired: '物流超时',
+    not_found: '待揽收',
+    unfulfilled: '待发货',
+  };
+
+  let posterModalState = null;
+
+  function blobToBase64(blob) {
+    return new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => {
+        const s = String(reader.result || '');
+        const idx = s.indexOf(',');
+        resolve(idx >= 0 ? s.slice(idx + 1) : s);
+      };
+      reader.onerror = () => reject(new Error('图片编码失败'));
+      reader.readAsDataURL(blob);
+    });
+  }
+
+  function formatPosterBytes(bytes) {
+    const n = Number(bytes) || 0;
+    if (n >= 1024 * 1024) return `${(n / (1024 * 1024)).toFixed(2)} MB`;
+    if (n >= 1024) return `${Math.round(n / 1024)} KB`;
+    return `${n} B`;
+  }
+
+  async function waitForWaComposer(timeoutMs = 1800) {
+    const start = Date.now();
+    while (Date.now() - start < timeoutMs) {
+      if (document.querySelector('#composer-text') && typeof window.WA_OPENWA_SYNC?.attachFiles === 'function') {
+        return true;
+      }
+      await new Promise((r) => setTimeout(r, 80));
+    }
+    return false;
+  }
+
+  function ensurePosterDialog() {
+    let dlg = document.getElementById('crm2-poster-dialog');
+    if (!dlg) {
+      dlg = document.createElement('dialog');
+      dlg.id = 'crm2-poster-dialog';
+      dlg.className = 'crm2-poster-dialog';
+      dlg.setAttribute('aria-labelledby', 'crm2-poster-title');
+      dlg.addEventListener('click', (ev) => {
+        if (ev.target === dlg) {
+          const r = dlg.getBoundingClientRect();
+          if (ev.clientX < r.left || ev.clientX > r.right || ev.clientY < r.top || ev.clientY > r.bottom) dlg.close();
+        }
+      });
+      document.body.appendChild(dlg);
+    }
+    return dlg;
+  }
+
+  function renderPosterModal() {
+    const dlg = ensurePosterDialog();
+    const ps = posterModalState;
+    if (!ps) return;
+    const meta = ps.meta;
+    const isAgent = state.user?.role === 'agent';
+    const lockedMask = Boolean(meta?.maskPrivacyLocked || isPiiMasked());
+    const effectiveMask = lockedMask ? true : Boolean(ps.maskPrivacy);
+    const activeOrderNo = meta?.orderNo || ps.orderNo || '';
+    const imgUrl = meta?.imageProxyUrl || (meta?.posterToken ? `/api/crm/orders/poster/image?token=${encodeURIComponent(meta.posterToken)}` : '');
+    const dlUrl = meta?.downloadUrl || (imgUrl ? `${imgUrl}&download=1` : '');
+    const recentOrders = Array.isArray(meta?.recentOrders) ? meta.recentOrders : [];
+    const activeLangCode = String(meta?.lang || '').toUpperCase();
+    const cacheBadge = meta
+      ? (meta.cacheHit
+          ? '<span class="crm2-poster-pill is-hit">缓存秒出</span>'
+          : `<span class="crm2-poster-pill is-fresh">实时渲染 ${meta.renderMs ? `${meta.renderMs}ms` : ''}</span>`)
+      : '';
+    const trackTxt = meta?.trackingNumber
+      ? `<span>运单 <code>${esc(meta.trackingNumber)}</code>${meta.trackingState ? ` · ${esc(POSTER_TRACK_LABELS[String(meta.trackingState).toLowerCase()] || meta.trackingState)}` : ''}</span>`
+      : '<span>暂未绑定运单号</span>';
+    const supPhotos = Number(meta?.photoCounts?.supplier) || 0;
+    const fwdPhotos = Number(meta?.photoCounts?.forwarder) || 0;
+    const photoTxt = `<span>实拍图：仓库 ${supPhotos} 张 · 货代 ${fwdPhotos} 张</span>`;
+    const dimTxt = meta?.width && meta?.height
+      ? `<span>${meta.width}×${meta.height} · ${esc(formatPosterBytes(meta.sizeBytes))}</span>`
+      : (meta?.sizeBytes ? `<span>${esc(formatPosterBytes(meta.sizeBytes))}</span>` : '');
+
+    const orderSelectHtml = recentOrders.length > 1
+      ? `<label class="crm2-poster-ctrl-ord">
+          <span>切换订单</span>
+          <select class="crm2-select crm2-poster-ord-sel" id="crm2-poster-ord-sel" ${ps.loading ? 'disabled' : ''}>
+            ${recentOrders.map((ro) => {
+              const dt = ro.createdAt ? fmtMonthDay(ro.createdAt) : '';
+              const lbl = `${ro.orderNo}${ro.total ? ` · ${ro.total}` : ''}${dt ? ` · ${dt}` : ''}`;
+              const sel = String(ro.orderNo || '').toUpperCase() === String(activeOrderNo || '').toUpperCase() ? ' selected' : '';
+              return `<option value="${esc(ro.orderNo)}" data-store="${esc(ro.storeId || '')}"${sel}>${esc(lbl)}</option>`;
+            }).join('')}
+          </select>
+        </label>`
+      : '';
+
+    const langSegHtml = `<div class="crm2-poster-lang-seg" role="group" aria-label="出图语言">
+      ${['auto', 'en', 'es', 'zh'].map((code) => {
+        const active = ps.lang === code;
+        const label = code === 'auto' && active && activeLangCode ? `自动 (${activeLangCode})` : POSTER_LANG_LABELS[code];
+        return `<button type="button" class="crm2-poster-seg-btn${active ? ' active' : ''}" data-poster-lang="${code}" ${ps.loading ? 'disabled' : ''}>${esc(label)}</button>`;
+      }).join('')}
+    </div>`;
+
+    let canvasHtml = '';
+    if (ps.error) {
+      canvasHtml = `<div class="crm2-poster-empty is-err">
+        <strong>生成履约图失败</strong>
+        <p>${esc(ps.error)}</p>
+        <button type="button" class="crm2-btn crm2-btn-primary" data-poster-retry>重新生成</button>
+      </div>`;
+    } else if (ps.loading && !imgUrl) {
+      canvasHtml = `<div class="crm2-poster-empty">
+        <div class="crm2-poster-spinner" aria-hidden="true"></div>
+        <strong>正在向 HQ 履约引擎生成高清海报…</strong>
+        <p>自动合成商品缩略图、仓库/物流实拍图与 17TRACK 实时轨迹，通常 0.5–3 秒内完成</p>
+      </div>`;
+    } else if (imgUrl) {
+      canvasHtml = `<div class="crm2-poster-stage${ps.zoomed ? ' is-zoomed' : ''}">
+        ${ps.loading ? '<div class="crm2-poster-busy-overlay"><div class="crm2-poster-spinner" aria-hidden="true"></div><span>正在重新生成履约图…</span></div>' : ''}
+        <img id="crm2-poster-img" class="crm2-poster-img" src="${esc(imgUrl)}" alt="订单 ${esc(activeOrderNo)} 履约海报" title="点击切换适配窗口 / 100% 原图细节">
+      </div>`;
+    }
+
+    const canAttachEmail = Boolean(isAgent || state.user?.role === 'admin');
+    const waBusy = ps.attachingWa;
+    const emBusy = ps.attachingEmail;
+
+    dlg.innerHTML = `<div class="crm2-poster-sheet">
+      <header class="crm2-poster-head">
+        <div class="crm2-poster-head-l">
+          <h3 id="crm2-poster-title">订单履约出图</h3>
+          ${activeOrderNo ? `<span class="crm2-poster-ord-badge">#${esc(activeOrderNo)}</span>` : ''}
+          ${meta?.storeId ? `<span class="crm2-store-tag">${esc(meta.storeId)}${meta.storeDomain ? ` · ${esc(meta.storeDomain)}` : ''}</span>` : ''}
+          ${cacheBadge}
+        </div>
+        <div class="crm2-poster-head-r">
+          ${imgUrl ? `<button type="button" class="crm2-btn crm2-btn-sm" data-poster-zoom>${ps.zoomed ? '适合窗口' : '100% 细节'}</button>` : ''}
+          <button type="button" class="crm2-btn crm2-btn-sm" data-poster-close aria-label="关闭">关闭</button>
+        </div>
+      </header>
+      <div class="crm2-poster-toolbar">
+        ${orderSelectHtml}
+        ${langSegHtml}
+        <label class="crm2-poster-mask-toggle${lockedMask ? ' is-locked' : ''}" title="${lockedMask ? '隐私保护模式已开启，系统自动强制打码' : '勾选后对姓名、地址、邮编与手机号隐私打码'}">
+          <input type="checkbox" id="crm2-poster-mask" ${effectiveMask ? 'checked' : ''} ${lockedMask || ps.loading ? 'disabled' : ''}>
+          <span>隐私打码${lockedMask ? '（已强锁）' : ''}</span>
+        </label>
+        <button type="button" class="crm2-btn crm2-btn-sm" data-poster-fresh ${ps.loading ? 'disabled' : ''} title="向 17TRACK 零额度刷新最新轨迹并重新出图">${ps.loading && ps.freshRequested ? '刷新中…' : '刷新轨迹重出图'}</button>
+      </div>
+      ${meta ? `<div class="crm2-poster-meta">${trackTxt}${photoTxt}${dimTxt}</div>` : ''}
+      <div class="crm2-poster-body">${canvasHtml}</div>
+      <footer class="crm2-poster-foot">
+        <div class="crm2-poster-foot-l">
+          ${isAgent ? `<button type="button" class="crm2-btn crm2-btn-green" data-poster-attach-wa ${!imgUrl || ps.loading || waBusy ? 'disabled' : ''}>${waBusy ? '正在填入…' : '填入 WhatsApp 附件栏'}</button>` : ''}
+          ${canAttachEmail ? `<button type="button" class="crm2-btn crm2-btn-indigo" data-poster-attach-email ${!imgUrl || ps.loading || emBusy ? 'disabled' : ''}>${emBusy ? '正在加入…' : '作为邮件附件'}</button>` : ''}
+        </div>
+        <div class="crm2-poster-foot-r">
+          ${dlUrl ? `<a class="crm2-btn" href="${esc(dlUrl)}" download="${esc(meta.filename || 'order-poster.jpg')}">下载原图 JPG</a>` : ''}
+          <button type="button" class="crm2-btn" data-poster-close>取消</button>
+        </div>
+      </footer>
+    </div>`;
+
+    dlg.querySelectorAll('[data-poster-close]').forEach((b) => b.addEventListener('click', () => dlg.close()));
+    dlg.querySelector('[data-poster-zoom]')?.addEventListener('click', () => {
+      ps.zoomed = !ps.zoomed;
+      renderPosterModal();
+    });
+    dlg.querySelector('#crm2-poster-img')?.addEventListener('click', () => {
+      ps.zoomed = !ps.zoomed;
+      renderPosterModal();
+    });
+    dlg.querySelector('#crm2-poster-ord-sel')?.addEventListener('change', (ev) => {
+      const sel = ev.currentTarget;
+      const opt = sel.options[sel.selectedIndex];
+      ps.omsOrderId = '';
+      ps.orderNo = sel.value || '';
+      ps.storeId = opt?.dataset?.store || '';
+      ps.freshRequested = false;
+      loadOrderPoster({ fresh: false });
+    });
+    dlg.querySelectorAll('[data-poster-lang]').forEach((b) => {
+      b.addEventListener('click', () => {
+        const nextLang = b.dataset.posterLang || 'auto';
+        if (nextLang === ps.lang && ps.meta) return;
+        ps.lang = nextLang;
+        ps.freshRequested = false;
+        loadOrderPoster({ fresh: false });
+      });
+    });
+    dlg.querySelector('#crm2-poster-mask')?.addEventListener('change', (ev) => {
+      if (lockedMask) return;
+      ps.maskPrivacy = Boolean(ev.currentTarget.checked);
+      ps.freshRequested = false;
+      loadOrderPoster({ fresh: false });
+    });
+    dlg.querySelector('[data-poster-fresh]')?.addEventListener('click', () => {
+      ps.freshRequested = true;
+      loadOrderPoster({ fresh: true });
+    });
+    dlg.querySelector('[data-poster-retry]')?.addEventListener('click', () => {
+      loadOrderPoster({ fresh: false });
+    });
+    dlg.querySelector('[data-poster-attach-wa]')?.addEventListener('click', () => attachPosterToWhatsApp());
+    dlg.querySelector('[data-poster-attach-email]')?.addEventListener('click', () => attachPosterToEmail());
+
+    if (!dlg.open) dlg.showModal();
+  }
+
+  async function loadOrderPoster({ fresh = false } = {}) {
+    const ps = posterModalState;
+    if (!ps) return;
+    const reqId = ++ps.reqSeq;
+    ps.loading = true;
+    ps.error = '';
+    renderPosterModal();
+    try {
+      const qs = new URLSearchParams();
+      if (ps.omsOrderId) qs.set('omsOrderId', ps.omsOrderId);
+      if (ps.orderNo) qs.set('orderNo', ps.orderNo);
+      if (ps.customerId) qs.set('customerId', ps.customerId);
+      if (ps.storeId) qs.set('storeId', ps.storeId);
+      if (!ps.omsOrderId && !ps.orderNo && !ps.customerId) {
+        if (ps.phone) qs.set('phone', ps.phone);
+        if (ps.email) qs.set('email', ps.email);
+      }
+      qs.set('lang', ps.lang || 'auto');
+      qs.set('maskPrivacy', ps.maskPrivacy ? '1' : '0');
+      if (fresh) qs.set('fresh', '1');
+      const res = await api(`/api/crm/orders/poster?${qs.toString()}`);
+      if (!posterModalState || posterModalState.reqSeq !== reqId) return;
+      ps.meta = res;
+      if (res?.orderNo) ps.orderNo = res.orderNo;
+      if (res?.storeId) ps.storeId = res.storeId;
+      if (res?.maskPrivacyLocked) ps.maskPrivacy = true;
+      ps.loading = false;
+      ps.freshRequested = false;
+      renderPosterModal();
+    } catch (err) {
+      if (!posterModalState || posterModalState.reqSeq !== reqId) return;
+      ps.loading = false;
+      ps.freshRequested = false;
+      ps.error = err?.message || '履约图生成失败，请稍后重试';
+      renderPosterModal();
+    }
+  }
+
+  async function fetchCurrentPosterBlob() {
+    const meta = posterModalState?.meta;
+    if (!meta?.imageProxyUrl) throw new Error('请先等待履约图生成完成');
+    const r = await fetch(meta.imageProxyUrl, { credentials: 'same-origin' });
+    if (!r.ok) {
+      const errBody = await r.json().catch(() => null);
+      throw new Error(errBody?.error || `图片读取失败（HTTP ${r.status}）`);
+    }
+    const blob = await r.blob();
+    if (!blob || !blob.size) throw new Error('图片内容为空');
+    return {
+      blob,
+      filename: meta.filename || `VialCove_${meta.orderNo || 'Order'}.jpg`,
+      mimeType: meta.mimeType || blob.type || 'image/jpeg',
+    };
+  }
+
+  async function attachPosterToWhatsApp() {
+    const ps = posterModalState;
+    if (!ps?.meta?.imageProxyUrl || ps.attachingWa) return;
+    ps.attachingWa = true;
+    renderPosterModal();
+    try {
+      const { blob, filename, mimeType } = await fetchCurrentPosterBlob();
+      const file = new File([blob], filename, { type: mimeType });
+      const dlg = document.getElementById('crm2-poster-dialog');
+      if (dlg?.open) dlg.close();
+
+      let attached = false;
+      if (ps.fromChat && document.querySelector('#composer-text') && typeof window.WA_OPENWA_SYNC?.attachFiles === 'function') {
+        attached = window.WA_OPENWA_SYNC.attachFiles([file]);
+      } else {
+        const custTarget = ps.customerDetail
+          || (ps.customerId ? state.allCustomers.find((x) => x.id === ps.customerId) : null)
+          || (ps.customerId || ps.phone ? { id: ps.customerId, primaryPhone: ps.phone, primaryEmail: ps.email, name: ps.customerName || '' } : null);
+        if (custTarget) {
+          await openWhatsAppForCustomer(custTarget);
+          const ready = await waitForWaComposer(2000);
+          if (ready && typeof window.WA_OPENWA_SYNC?.attachFiles === 'function') {
+            attached = window.WA_OPENWA_SYNC.attachFiles([file]);
+          }
+        } else if (document.querySelector('#composer-text') && typeof window.WA_OPENWA_SYNC?.attachFiles === 'function') {
+          attached = window.WA_OPENWA_SYNC.attachFiles([file]);
+        }
+      }
+      if (attached) {
+        showMsg(`已将履约图（${filename}）填入 WhatsApp 附件栏，确认后按发送即可`);
+      } else {
+        showMsg('请先打开该客户的 WhatsApp 会话窗口后再填入附件（也可先下载 JPG 手动发送）');
+      }
+    } catch (err) {
+      showMsg(`填入附件失败：${err?.message || '未知错误'}`);
+    } finally {
+      if (posterModalState) {
+        posterModalState.attachingWa = false;
+        const dlg = document.getElementById('crm2-poster-dialog');
+        if (dlg?.open) renderPosterModal();
+      }
+    }
+  }
+
+  async function attachPosterToEmail() {
+    const ps = posterModalState;
+    if (!ps?.meta?.imageProxyUrl || ps.attachingEmail) return;
+    ps.attachingEmail = true;
+    renderPosterModal();
+    try {
+      const { blob, filename, mimeType } = await fetchCurrentPosterBlob();
+      const b64 = await blobToBase64(blob);
+      const maxAtt = Number(state.emailMeta?.globalPolicy?.maxAttachments || 3);
+      state.emailPendingFiles = state.emailPendingFiles.filter((f) => f.filename !== filename);
+      if (state.emailPendingFiles.length >= maxAtt) {
+        throw new Error(`待发邮件附件已达上限（最多 ${maxAtt} 个），请先移除旧附件`);
+      }
+      const fileObj = {
+        filename,
+        contentType: mimeType,
+        sizeBytes: blob.size,
+        contentBase64: b64,
+      };
+      state.emailPendingFiles.push(fileObj);
+      state.pendingPosterEmailFile = { customerId: ps.customerId || state.detail?.id || '', file: fileObj };
+      const dlg = document.getElementById('crm2-poster-dialog');
+      if (dlg?.open) dlg.close();
+
+      // Sync visible email composer chips (main email view or 360° drawer email tab)
+      const refreshVisibleEmailChips = () => {
+        const forms = document.querySelectorAll('form[data-em-composer]');
+        forms.forEach((form) => {
+          const chipsHtml = state.emailPendingFiles
+            .map((f, i) => `<span class="crm2-em-pfile">📎 ${esc(f.filename)} <small>${esc(emailFormatBytes(f.sizeBytes))}</small><button type="button" data-em-rm-file="${i}" aria-label="移除附件">×</button></span>`)
+            .join('');
+          let box = form.querySelector('.crm2-em-pending-files');
+          if (!box) {
+            box = document.createElement('div');
+            box.className = 'crm2-em-pending-files';
+            const bar = form.querySelector('.crm2-em-comp-foot');
+            if (bar) bar.before(box);
+            else form.appendChild(box);
+          }
+          box.innerHTML = chipsHtml;
+          box.querySelectorAll('[data-em-rm-file]').forEach((rb) => {
+            rb.addEventListener('click', () => {
+              const idx = Number(rb.dataset.emRmFile);
+              if (Number.isInteger(idx) && idx >= 0) {
+                state.emailPendingFiles.splice(idx, 1);
+                refreshVisibleEmailChips();
+              }
+            });
+          });
+        });
+      };
+
+      if (ps.fromEmailView && document.querySelector('#crm2-main-email-host form[data-em-composer]')) {
+        state.pendingPosterEmailFile = null;
+        refreshVisibleEmailChips();
+        document.querySelector('#crm2-main-email-host textarea[name="text"]')?.focus();
+      } else if (state.drawerOpen && state.detail?.id) {
+        await ensureProfileEmailLoaded(state.detail.id);
+        const emTabBtn = document.querySelector('[data-crm2-profile-tab="email"]');
+        if (emTabBtn) emTabBtn.click();
+        else state.profileTab = 'email';
+        refreshVisibleEmailChips();
+        document.querySelector('#crm2-profile-email-host textarea[name="text"]')?.focus();
+      } else if (ps.customerId) {
+        await openProfile(ps.customerId, { tab: 'email' });
+        refreshVisibleEmailChips();
+        document.querySelector('#crm2-profile-email-host textarea[name="text"]')?.focus();
+      } else {
+        state.pendingPosterEmailFile = null;
+        refreshVisibleEmailChips();
+      }
+      showMsg(`已将履约图加入邮件待发附件（${formatPosterBytes(blob.size)}）`);
+    } catch (err) {
+      showMsg(`加入邮件附件失败：${err?.message || '未知错误'}`);
+    } finally {
+      if (posterModalState) {
+        posterModalState.attachingEmail = false;
+        const dlg = document.getElementById('crm2-poster-dialog');
+        if (dlg?.open) renderPosterModal();
+      }
+    }
+  }
+
+  function openOrderPosterModal(opts = {}) {
+    posterModalState = {
+      omsOrderId: String(opts.omsOrderId || '').trim(),
+      orderNo: String(opts.orderNo || '').trim(),
+      customerId: String(opts.customerId || '').trim(),
+      storeId: String(opts.storeId || '').trim(),
+      phone: String(opts.phone || '').trim(),
+      email: String(opts.email || '').trim(),
+      customerName: String(opts.customerName || '').trim(),
+      customerDetail: opts.customerDetail || null,
+      fromChat: Boolean(opts.fromChat),
+      fromEmailView: Boolean(opts.fromEmailView),
+      lang: String(opts.lang || 'auto'),
+      maskPrivacy: isPiiMasked() ? true : Boolean(opts.maskPrivacy),
+      freshRequested: false,
+      zoomed: false,
+      loading: true,
+      attachingWa: false,
+      attachingEmail: false,
+      error: '',
+      meta: null,
+      reqSeq: 0,
+    };
+    renderPosterModal();
+    loadOrderPoster({ fresh: false });
+  }
+
+  async function openOrderPosterForChat(localCust) {
+    if (!localCust) return;
+    let cid = String(localCust._crmId || '').trim();
+    if (!cid) {
+      try {
+        const looked = await lookupByIdentity({
+          phone: localCust.phone || '',
+          email: localCust.email || '',
+          waChat: localCust.waChat || '',
+        });
+        if (looked?.id) cid = looked.id;
+      } catch {}
+    }
+    openOrderPosterModal({
+      customerId: cid,
+      phone: cid ? '' : (localCust.phone || ''),
+      email: cid ? '' : (localCust.email || ''),
+      customerName: localCust.name || '',
+      fromChat: true,
+    });
+  }
+
   window.WA_CRM_V2 = {
     open: openProfile,
     openForLocalCustomer,
     openCustomerPicker,
+    openOrderPoster: openOrderPosterModal,
+    openOrderPosterForChat,
     close: closeProfile,
     refresh: () => refreshAll(true),
     refreshEmbedded: () => refreshAll(false),

@@ -19,6 +19,7 @@ const {
   parseIsoMs,
   isNewerOrEqual,
   safeJsonParse,
+  canonicalizeGetTarget,
   signGetHeaders,
 } = require('./crm-hub-shared.cjs');
 
@@ -596,6 +597,11 @@ function createCrmHubService(db, opts = {}) {
   const refreshTimestamps = new Map(); // customerId -> lastMs
   const trackingRefreshTimestamps = new Map(); // normalized trackingNumber -> lastMs
   const trackingCooldownMs = opts.trackingRefreshCooldownMs ?? TRACK_REFRESH_COOLDOWN_MS;
+  const posterFetchImpl = typeof opts.posterFetchImpl === 'function' ? opts.posterFetchImpl : fetch;
+  const posterTokenCache = new Map(); // posterToken -> { ownerUsername, customerId, storeId, imageUrl, filename, mimeType, buffer, expiresAtMs, createdAtMs }
+  const POSTER_MAX_CACHE = 150;
+  const POSTER_MAX_BYTES = 10 * 1024 * 1024;
+  const POSTER_ALLOWED_LANGS = new Set(['auto', 'en', 'es', 'zh']);
 
   function normalizeTier(raw, fallback = 'D') {
     const s = String(raw ?? '').trim().toUpperCase();
@@ -3828,6 +3834,382 @@ function createCrmHubService(db, opts = {}) {
     };
   }
 
+  function prunePosterTokenCache(nowMs = Date.now()) {
+    for (const [k, v] of posterTokenCache.entries()) {
+      if (!v || v.expiresAtMs <= nowMs) posterTokenCache.delete(k);
+    }
+    while (posterTokenCache.size > POSTER_MAX_CACHE) {
+      const oldestKey = posterTokenCache.keys().next().value;
+      if (!oldestKey) break;
+      posterTokenCache.delete(oldestKey);
+    }
+  }
+
+  function listCustomerMirrorOrdersForPoster(customerId) {
+    if (!customerId) return [];
+    const { memberIds } = resolveCluster(customerId);
+    if (!memberIds.length) return [];
+    const ph = memberIds.map(() => '?').join(', ');
+    return db.prepare(`
+      SELECT oms_order_id, store_id, store_domain, order_number, order_status, fulfillment_status, amount, currency, placed_at, paid_at, updated_at
+      FROM scrm_orders_mirror
+      WHERE customer_id IN (${ph})
+        AND oms_order_id NOT LIKE 'manual_%'
+        AND lower(COALESCE(order_status, '')) NOT IN ('abandoned', 'cancelled', 'refunded', 'failed')
+      ORDER BY COALESCE(paid_at, placed_at, updated_at) DESC
+      LIMIT 10
+    `).all(...memberIds);
+  }
+
+  /**
+   * Same-origin authenticated proxy for HQ Order Fulfillment Poster API:
+   * GET /wp-json/scrm-bridge/v1/orders/poster (HMAC-SHA256 GET signed with omsSecret).
+   * Enforces customer/store tenant isolation and forces maskPrivacy=1 whenever PII masking is active.
+   */
+  async function fetchOrderPoster(query = {}, user) {
+    if (!user) throw Object.assign(new Error('Unauthorized'), { status: 401, code: 'UNAUTHORIZED' });
+    if (user.role === 'tech') throw Object.assign(new Error('Forbidden'), { status: 403, code: 'FORBIDDEN' });
+    if (!omsBaseUrl) {
+      throw Object.assign(new Error('尚未配置 HQ 履约出图服务地址（WA_SCRM_HQ_SYNC_URL）'), { status: 503, code: 'POSTER_UNAVAILABLE' });
+    }
+
+    const vm = getViewerMode(user);
+    const forceMaskPrivacy = Boolean(vm?.isMasked);
+    const maskPrivacy = forceMaskPrivacy
+      ? true
+      : (String(query.maskPrivacy ?? '0') === '1' || query.maskPrivacy === true);
+    const rawLang = String(query.lang || 'auto').trim().toLowerCase();
+    const lang = POSTER_ALLOWED_LANGS.has(rawLang) ? rawLang : 'auto';
+    const fresh = String(query.fresh ?? '0') === '1' || query.fresh === true ? '1' : '0';
+    const showPartners = String(query.showPartners ?? '1') === '0' || query.showPartners === false ? '0' : '1';
+
+    const omsOrderId = String(query.omsOrderId || '').trim();
+    const rawOrderNo = String(query.orderNo || query.orderNumber || '').trim();
+    const rawCustomerId = String(query.customerId || '').trim();
+    const rawPhone = String(query.phone || '').trim();
+    const rawEmail = String(query.email || '').trim();
+    const rawStoreId = String(query.storeId || '').trim();
+
+    let resolvedCustomerId = '';
+    let resolvedStoreId = '';
+    let mirrorOrders = [];
+    const hqParams = { format: 'json', lang, maskPrivacy: maskPrivacy ? '1' : '0', fresh, showPartners };
+
+    const canAgentAccessStore = (sid) => {
+      if (isSupRole(user)) return true;
+      const cleanSid = String(sid || '').trim();
+      if (!cleanSid) return false;
+      const bound = getUserBoundStoreIds(user.username);
+      if (bound.length > 0) return bound.includes(cleanSid);
+      const st = db.prepare(`SELECT assigned_site, media_buyer FROM crm_stores WHERE store_id = ?`).get(cleanSid);
+      if (!st) return false;
+      const ak = agentKeyOf(user);
+      return Boolean(ak && (canonicalizeAgent(st.assigned_site) === ak || canonicalizeAgent(st.media_buyer) === ak));
+    };
+
+    if (omsOrderId) {
+      if (omsOrderId.startsWith('manual_')) {
+        throw Object.assign(new Error('手工补录订单暂不支持生成履约出图'), { status: 400, code: 'MANUAL_ORDER_UNSUPPORTED' });
+      }
+      const ord = db.prepare(`SELECT * FROM scrm_orders_mirror WHERE oms_order_id = ?`).get(omsOrderId);
+      if (!ord) throw Object.assign(new Error('未找到该订单记录'), { status: 404, code: 'ORDER_NOT_FOUND' });
+      if (!canUserAccessCustomer(user, ord.customer_id)) {
+        throw Object.assign(new Error('无权查看该客户订单履约图'), { status: 403, code: 'FORBIDDEN' });
+      }
+      resolvedCustomerId = resolveCluster(ord.customer_id).rootId;
+      resolvedStoreId = String(ord.store_id || '').trim();
+      mirrorOrders = listCustomerMirrorOrdersForPoster(resolvedCustomerId);
+      const ordNum = String(ord.order_number || '').trim();
+      if (ordNum) {
+        hqParams.orderNo = ordNum;
+      } else if (resolvedStoreId && /^\d+$/.test(omsOrderId)) {
+        hqParams.storeId = resolvedStoreId;
+        hqParams.orderId = omsOrderId;
+      } else {
+        throw Object.assign(new Error('该订单缺少可查询的订单编号'), { status: 400, code: 'MISSING_IDENTIFIER' });
+      }
+    } else if (rawOrderNo) {
+      const normKey = normalizeOrderNumberKey(rawOrderNo);
+      const allCand = db.prepare(`SELECT * FROM scrm_orders_mirror WHERE upper(replace(ltrim(COALESCE(order_number,''), '#'), ' ', '')) = ? LIMIT 5`).all(normKey.replace(/\s+/g, ''));
+      const matchedOrd = allCand.find((o) => !String(o.oms_order_id || '').startsWith('manual_')) || allCand[0] || null;
+      if (matchedOrd) {
+        if (String(matchedOrd.oms_order_id || '').startsWith('manual_')) {
+          throw Object.assign(new Error('手工补录订单暂不支持生成履约出图'), { status: 400, code: 'MANUAL_ORDER_UNSUPPORTED' });
+        }
+        if (!canUserAccessCustomer(user, matchedOrd.customer_id)) {
+          throw Object.assign(new Error('无权查看该订单履约图'), { status: 403, code: 'FORBIDDEN' });
+        }
+        resolvedCustomerId = resolveCluster(matchedOrd.customer_id).rootId;
+        resolvedStoreId = String(matchedOrd.store_id || '').trim();
+        mirrorOrders = listCustomerMirrorOrdersForPoster(resolvedCustomerId);
+        hqParams.orderNo = String(matchedOrd.order_number || rawOrderNo).trim();
+      } else if (rawCustomerId) {
+        if (!canUserAccessCustomer(user, rawCustomerId)) {
+          throw Object.assign(new Error('无权查看该客户订单履约图'), { status: 403, code: 'FORBIDDEN' });
+        }
+        if (rawStoreId && !canAgentAccessStore(rawStoreId)) {
+          throw Object.assign(new Error('无权访问该店铺订单履约图'), { status: 403, code: 'FORBIDDEN' });
+        }
+        resolvedCustomerId = resolveCluster(rawCustomerId).rootId;
+        resolvedStoreId = rawStoreId;
+        mirrorOrders = listCustomerMirrorOrdersForPoster(resolvedCustomerId);
+        hqParams.orderNo = rawOrderNo;
+      } else if (isSupRole(user)) {
+        hqParams.orderNo = rawOrderNo;
+      } else {
+        throw Object.assign(new Error('无权按订单号跨范围查询履约图'), { status: 403, code: 'FORBIDDEN' });
+      }
+    } else if (rawCustomerId) {
+      if (!canUserAccessCustomer(user, rawCustomerId)) {
+        throw Object.assign(new Error('无权查看该客户订单履约图'), { status: 403, code: 'FORBIDDEN' });
+      }
+      const cl = resolveCluster(rawCustomerId);
+      resolvedCustomerId = cl.rootId;
+      mirrorOrders = listCustomerMirrorOrdersForPoster(resolvedCustomerId);
+      if (mirrorOrders.length > 0 && mirrorOrders[0].order_number) {
+        hqParams.orderNo = String(mirrorOrders[0].order_number).trim();
+        resolvedStoreId = String(mirrorOrders[0].store_id || '').trim();
+      } else {
+        const ids = collectClusterIdentities(cl.memberIds, cl.members);
+        if (ids.phones[0]) hqParams.phone = ids.phones[0];
+        else if (ids.emails[0]) hqParams.email = ids.emails[0];
+        else throw Object.assign(new Error('该客户暂无正式订单，也未留存可查单的手机号或邮箱'), { status: 404, code: 'ORDER_NOT_FOUND' });
+      }
+    } else if (rawPhone || rawEmail) {
+      if (forceMaskPrivacy) {
+        throw Object.assign(new Error('隐私保护模式下请通过客户档案或会话入口生成履约图'), { status: 403, code: 'PII_MASKED_FORBIDDEN' });
+      }
+      const looked = lookupCustomerForAgent({ phone: rawPhone, email: rawEmail }, user);
+      if (looked?.id) {
+        resolvedCustomerId = resolveCluster(looked.id).rootId;
+        mirrorOrders = listCustomerMirrorOrdersForPoster(resolvedCustomerId);
+        if (mirrorOrders.length > 0 && mirrorOrders[0].order_number) {
+          hqParams.orderNo = String(mirrorOrders[0].order_number).trim();
+          resolvedStoreId = String(mirrorOrders[0].store_id || '').trim();
+        } else {
+          const cl = resolveCluster(resolvedCustomerId);
+          const ids = collectClusterIdentities(cl.memberIds, cl.members);
+          if (ids.phones[0]) hqParams.phone = ids.phones[0];
+          else if (ids.emails[0]) hqParams.email = ids.emails[0];
+        }
+      } else {
+        const np = normalizePhone(rawPhone);
+        const ne = normalizeEmail(rawEmail);
+        if (np) hqParams.phone = np;
+        else if (ne) hqParams.email = ne;
+        else throw Object.assign(new Error('缺少有效的订单号、手机号或邮箱'), { status: 400, code: 'MISSING_IDENTIFIER' });
+      }
+    } else {
+      throw Object.assign(new Error('请提供订单号或客户信息'), { status: 400, code: 'MISSING_IDENTIFIER' });
+    }
+
+    const qs = Object.entries(hqParams)
+      .filter(([, v]) => v !== undefined && v !== null && v !== '')
+      .map(([k, v]) => `${encodeURIComponent(k)}=${encodeURIComponent(String(v))}`)
+      .join('&');
+    const canonical = canonicalizeGetTarget(`/wp-json/scrm-bridge/v1/orders/poster?${qs}`);
+
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 25_000);
+    let res;
+    try {
+      res = await posterFetchImpl(`${omsBaseUrl}${canonical}`, {
+        method: 'GET',
+        headers: { Accept: 'application/json', ...signGetHeaders(omsSecret, canonical) },
+        signal: controller.signal,
+      });
+    } catch (err) {
+      clearTimeout(timer);
+      const msg = err?.name === 'AbortError' ? '履约出图请求超时（请稍后重试）' : `连接 HQ 出图服务失败：${err?.message || '网络异常'}`;
+      throw Object.assign(new Error(msg), { status: 502, code: 'POSTER_UPSTREAM_ERROR' });
+    }
+    clearTimeout(timer);
+
+    const data = await res.json().catch(() => null);
+    if (!res.ok || !data || data.ok === false) {
+      const code = String(data?.code || data?.error || '').toUpperCase() || `HTTP_${res.status}`;
+      const friendly = {
+        MISSING_IDENTIFIER: '缺少订单查询标识',
+        SIGNATURE_MISMATCH: 'HQ 鉴权签名校验失败，请联系运维检查 WA_SCRM_HQ_SECRET',
+        TIMESTAMP_EXPIRED: '服务器时钟偏差超出允许范围，请稍后重试',
+        ORDER_NOT_FOUND: 'HQ 暂未查到该客户的正式已付订单',
+        POSTER_RENDER_FAILED: '履约出图渲染队列繁忙，请稍后重试',
+        POSTER_DISABLED: 'HQ 履约出图功能当前已关闭',
+      }[code] || data?.message || data?.error || `HQ 履约出图异常（HTTP ${res.status}）`;
+      const status = res.status >= 400 && res.status < 600 ? res.status : 502;
+      throw Object.assign(new Error(friendly), { status, code });
+    }
+
+    const hqStoreId = String(data.storeId || resolvedStoreId || '').trim();
+    if (!isSupRole(user) && !resolvedCustomerId && hqStoreId && !canAgentAccessStore(hqStoreId)) {
+      throw Object.assign(new Error('该订单属于其他店铺，当前账号无权查看'), { status: 403, code: 'FORBIDDEN' });
+    }
+
+    const rawImageUrl = String(data.imageUrl || '').trim();
+    let parsedImgUrl;
+    let parsedBaseUrl;
+    try {
+      parsedImgUrl = new URL(rawImageUrl);
+      parsedBaseUrl = new URL(omsBaseUrl);
+    } catch {
+      throw Object.assign(new Error('HQ 返回了无效的图片地址'), { status: 502, code: 'POSTER_INVALID_URL' });
+    }
+    if (parsedImgUrl.origin !== parsedBaseUrl.origin) {
+      throw Object.assign(new Error('HQ 返回的图片地址不在同源域名内，已拦截'), { status: 502, code: 'POSTER_UNTRUSTED_URL' });
+    }
+
+    const filename = String(data.filename || `VialCove_${data.orderNo || 'Order'}_${String(data.lang || 'EN').toUpperCase()}.jpg`)
+      .replace(/[^A-Za-z0-9._-]/g, '_')
+      .slice(0, 120);
+    const mimeType = /^image\/(jpeg|jpg|png|webp)$/i.test(String(data.mimeType || ''))
+      ? String(data.mimeType).toLowerCase().replace('image/jpg', 'image/jpeg')
+      : 'image/jpeg';
+    const nowMs = Date.now();
+    const expMs = parseIsoMs(data.expiresAt) || (nowMs + 14 * 60 * 1000);
+    const expiresAtMs = Math.min(expMs, nowMs + 15 * 60 * 1000);
+
+    prunePosterTokenCache(nowMs);
+    const posterToken = `pt_${crypto.randomBytes(18).toString('base64url')}`;
+    posterTokenCache.set(posterToken, {
+      ownerUsername: String(user.username || '').trim().toLowerCase(),
+      ownerRole: user.role || 'agent',
+      customerId: resolvedCustomerId,
+      storeId: hqStoreId,
+      imageUrl: rawImageUrl,
+      filename,
+      mimeType,
+      buffer: null,
+      expiresAtMs,
+      createdAtMs: nowMs,
+    });
+
+    // Merge HQ recentOrders with local mirrored formal orders so agents can switch across orders cleanly.
+    const recentByKey = new Map();
+    const pushRecent = (item) => {
+      const no = String(item?.orderNo || item?.orderNumber || '').trim();
+      const key = normalizeOrderNumberKey(no);
+      if (!key) return;
+      if (!recentByKey.has(key)) {
+        recentByKey.set(key, {
+          orderNo: no,
+          storeId: String(item.storeId || '').trim(),
+          status: String(item.status || item.orderStatus || '').trim(),
+          isPaid: item.isPaid !== false,
+          total: String(item.total || (item.amount !== undefined ? `${item.amount} ${item.currency || 'USD'}` : '')).trim(),
+          createdAt: item.createdAt || item.paidAt || item.placedAt || null,
+        });
+      }
+    };
+    if (Array.isArray(data.recentOrders)) {
+      for (const ro of data.recentOrders) {
+        if (!isSupRole(user) && ro?.storeId && !canAgentAccessStore(ro.storeId)) continue;
+        pushRecent(ro);
+      }
+    }
+    for (const mo of mirrorOrders) {
+      pushRecent({
+        orderNo: mo.order_number,
+        storeId: mo.store_id,
+        status: mo.order_status,
+        isPaid: true,
+        amount: mo.amount,
+        currency: mo.currency || 'USD',
+        paidAt: mo.paid_at,
+        placedAt: mo.placed_at,
+      });
+    }
+    if (data.orderNo) {
+      pushRecent({ orderNo: data.orderNo, storeId: hqStoreId, status: 'paid', isPaid: true });
+    }
+    const recentOrders = [...recentByKey.values()]
+      .sort((a, b) => (parseIsoMs(b.createdAt) || 0) - (parseIsoMs(a.createdAt) || 0))
+      .slice(0, 8);
+
+    const encToken = encodeURIComponent(posterToken);
+    return {
+      ok: true,
+      posterToken,
+      imageProxyUrl: `/api/crm/orders/poster/image?token=${encToken}`,
+      downloadUrl: `/api/crm/orders/poster/image?token=${encToken}&download=1`,
+      cacheHit: Boolean(data.cacheHit),
+      renderMs: Number(data.renderMs) || 0,
+      orderNo: String(data.orderNo || hqParams.orderNo || ''),
+      storeId: hqStoreId,
+      storeDomain: String(data.storeDomain || ''),
+      lang: String(data.lang || lang),
+      langSource: String(data.langSource || ''),
+      maskPrivacy: Boolean(data.maskPrivacy ?? maskPrivacy),
+      maskPrivacyLocked: forceMaskPrivacy,
+      width: Number(data.width) || 0,
+      height: Number(data.height) || 0,
+      sizeBytes: Number(data.sizeBytes) || 0,
+      mimeType,
+      filename,
+      expiresAt: new Date(expiresAtMs).toISOString(),
+      trackingNumber: String(data.trackingNumber || ''),
+      trackingState: String(data.trackingState || ''),
+      photoCounts: data.photoCounts && typeof data.photoCounts === 'object'
+        ? { supplier: Number(data.photoCounts.supplier) || 0, forwarder: Number(data.photoCounts.forwarder) || 0 }
+        : { supplier: 0, forwarder: 0 },
+      recentOrders,
+    };
+  }
+
+  /**
+   * Streams the cached/signed HQ poster JPEG through SCRM same-origin (satisfies CSP img-src 'self' & zero external browser calls).
+   */
+  async function fetchOrderPosterImage(token, user) {
+    if (!user) throw Object.assign(new Error('Unauthorized'), { status: 401, code: 'UNAUTHORIZED' });
+    if (user.role === 'tech') throw Object.assign(new Error('Forbidden'), { status: 403, code: 'FORBIDDEN' });
+    const cleanToken = String(token || '').trim();
+    if (!cleanToken) throw Object.assign(new Error('缺少图片令牌'), { status: 400, code: 'MISSING_TOKEN' });
+
+    const nowMs = Date.now();
+    prunePosterTokenCache(nowMs);
+    const entry = posterTokenCache.get(cleanToken);
+    if (!entry || entry.expiresAtMs <= nowMs) {
+      posterTokenCache.delete(cleanToken);
+      throw Object.assign(new Error('履约图临时链接已过期，请重新生成'), { status: 410, code: 'LINK_EXPIRED' });
+    }
+    const actor = String(user.username || '').trim().toLowerCase();
+    if (entry.ownerUsername !== actor && !isSupRole(user)) {
+      throw Object.assign(new Error('无权访问该履约图片'), { status: 403, code: 'FORBIDDEN' });
+    }
+    if (entry.buffer && Buffer.isBuffer(entry.buffer)) {
+      return { buffer: entry.buffer, mimeType: entry.mimeType, filename: entry.filename, sizeBytes: entry.buffer.length };
+    }
+
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 20_000);
+    let res;
+    try {
+      res = await posterFetchImpl(entry.imageUrl, { method: 'GET', signal: controller.signal });
+    } catch (err) {
+      clearTimeout(timer);
+      throw Object.assign(new Error(`拉取履约图片失败：${err?.name === 'AbortError' ? '超时' : (err?.message || '网络异常')}`), { status: 502, code: 'POSTER_IMAGE_FETCH_FAILED' });
+    }
+    clearTimeout(timer);
+
+    if (res.status === 410) {
+      posterTokenCache.delete(cleanToken);
+      throw Object.assign(new Error('履约图临时链接已过期，请重新生成'), { status: 410, code: 'LINK_EXPIRED' });
+    }
+    if (!res.ok) {
+      throw Object.assign(new Error(`拉取履约图片失败（HTTP ${res.status}）`), { status: 502, code: 'POSTER_IMAGE_FETCH_FAILED' });
+    }
+    const ct = String(res.headers?.get?.('content-type') || entry.mimeType || 'image/jpeg').split(';')[0].trim().toLowerCase();
+    if (!ct.startsWith('image/')) {
+      throw Object.assign(new Error('HQ 返回的履约图内容类型异常'), { status: 502, code: 'POSTER_INVALID_IMAGE' });
+    }
+    const buf = Buffer.from(await res.arrayBuffer());
+    if (!buf.length || buf.length > POSTER_MAX_BYTES) {
+      throw Object.assign(new Error('履约图片大小超出安全限制'), { status: 502, code: 'POSTER_INVALID_SIZE' });
+    }
+    entry.buffer = buf;
+    entry.mimeType = ct;
+    return { buffer: buf, mimeType: ct, filename: entry.filename, sizeBytes: buf.length };
+  }
+
   /**
    * PRD SCRM-006: Promote due SQLite-persisted 25m abandoned cooldown todos to active (survives server restarts!).
    */
@@ -6377,6 +6759,8 @@ function createCrmHubService(db, opts = {}) {
     catchUpFromOms,
     refreshCustomerFingerprints,
     refreshOrderTracking,
+    fetchOrderPoster,
+    fetchOrderPosterImage,
     getCustomer360,
     listCustomers,
     lookupCustomerForAgent,

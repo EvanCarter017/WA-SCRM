@@ -84,6 +84,7 @@ function createCrmHubApi({ dir, site, options = {} }) {
     omsSecret,
     storefrontSecret,
     emailFetchImpl: options.emailFetchImpl,
+    posterFetchImpl: options.posterFetchImpl,
     onBroadcast: (customerId, payload) => {
       wsHub?.broadcastForCustomer(customerId, payload);
     },
@@ -490,6 +491,41 @@ function createCrmHubApi({ dir, site, options = {} }) {
         const oid = decodeURIComponent(refreshTrackMatch[1]);
         const result = await service.refreshOrderTracking(oid, user);
         return sendJson(res, 200, result);
+      }
+
+      if (method === 'GET' && pathname === '/api/crm/orders/poster') {
+        const result = await service.fetchOrderPoster(
+          {
+            omsOrderId: urlObj.searchParams.get('omsOrderId') || '',
+            orderNo: urlObj.searchParams.get('orderNo') || urlObj.searchParams.get('orderNumber') || '',
+            customerId: urlObj.searchParams.get('customerId') || '',
+            storeId: urlObj.searchParams.get('storeId') || '',
+            phone: urlObj.searchParams.get('phone') || '',
+            email: urlObj.searchParams.get('email') || '',
+            lang: urlObj.searchParams.get('lang') || 'auto',
+            maskPrivacy: urlObj.searchParams.get('maskPrivacy') || '0',
+            fresh: urlObj.searchParams.get('fresh') || '0',
+            showPartners: urlObj.searchParams.get('showPartners') || '1',
+          },
+          user
+        );
+        return sendJson(res, 200, result);
+      }
+
+      if (method === 'GET' && pathname === '/api/crm/orders/poster/image') {
+        const token = urlObj.searchParams.get('token') || '';
+        const img = await service.fetchOrderPosterImage(token, user);
+        const asDownload = urlObj.searchParams.get('download') === '1';
+        const asciiName = img.filename.replace(/[^\x20-\x7e]/g, '_').replace(/["\\]/g, '_');
+        res.writeHead(200, {
+          'Content-Type': img.mimeType,
+          'Content-Length': img.sizeBytes,
+          'Content-Disposition': `${asDownload ? 'attachment' : 'inline'}; filename="${asciiName}"; filename*=UTF-8''${encodeURIComponent(img.filename)}`,
+          'Cache-Control': 'private, max-age=300',
+          ...SEC_HEADERS,
+        });
+        res.end(img.buffer);
+        return;
       }
 
       const linkSugMatch = pathname.match(/^\/api\/crm\/customers\/([^/]+)\/link-suggestions$/);

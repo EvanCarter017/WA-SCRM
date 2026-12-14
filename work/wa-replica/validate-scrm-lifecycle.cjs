@@ -1219,6 +1219,28 @@ assert(
     'BRIDGE EXT GATE: topbar extension guide button (agent + master), modal guide, and .zip download headers must stay wired'
   );
 }
+// 21) Order fulfillment poster proxy & multi-entry UI wiring gate (zero external browser img fetch, PII mask enforcement)
+{
+  const crmApiSrc = read(path.join(__dirname, 'crm-hub-api.cjs'));
+  const crmSvcSrc = read(path.join(__dirname, 'crm-hub-service.cjs'));
+  const crmV2Src = read(path.join(__dirname, 'fidelity-crm-v2.js'));
+  assert(
+    crmApiSrc.includes("pathname === '/api/crm/orders/poster'") &&
+    crmApiSrc.includes("pathname === '/api/crm/orders/poster/image'") &&
+    crmSvcSrc.includes('async function fetchOrderPoster(') &&
+    crmSvcSrc.includes('async function fetchOrderPosterImage(') &&
+    crmSvcSrc.includes('const forceMaskPrivacy = Boolean(vm?.isMasked);') &&
+    crmSvcSrc.includes('parsedImgUrl.origin !== parsedBaseUrl.origin') &&
+    crmV2Src.includes('/api/crm/orders/poster?') &&
+    crmV2Src.includes('data-crm2-poster-ord=') &&
+    crmV2Src.includes('data-em-open-poster=') &&
+    crmV2Src.includes('openOrderPosterForChat') &&
+    openwaSource.includes('waOrderPoster:') &&
+    openwaSource.includes('attachFiles:') &&
+    appJs.includes('data-action="waOrderPoster"'),
+    'ORDER POSTER GATE: same-origin poster proxy, PII forced mask, SSRF check, 360 drawer/WA toolbar/email wiring must stay intact'
+  );
+}
 const summary = {
   version: req.version,
   status: 'passed',

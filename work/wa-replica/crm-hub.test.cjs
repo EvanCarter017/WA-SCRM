@@ -3335,3 +3335,190 @@ test('30. Storefront lead_*/coupon_* B-tier reactive upgrade, WA inbound strong-
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('Order fulfillment poster same-origin proxy: HMAC GET signing, RAM caching, cross-tenant 403, PII forced maskPrivacy=1 & SSRF guard', async () => {
+  const dir = makeTempDir('wa-poster-proxy-');
+  const HQ_SECRET = 'poster-hq-test-secret-0123456789';
+  const FAKE_JPG = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46, 0x00, 0x01, 0xff, 0xd9]);
+  const hqRequests = [];
+  let imageFetchCount = 0;
+  let forceBadImageUrl = false;
+
+  const hqServer = http.createServer((req, res) => {
+    const u = new URL(req.url, 'http://127.0.0.1');
+    if (u.pathname === '/wp-json/scrm-bridge/v1/orders/poster') {
+      const check = verifyHmacRequest({
+        method: 'GET',
+        url: req.url,
+        headers: req.headers,
+        secret: HQ_SECRET,
+      });
+      if (!check.ok) {
+        res.writeHead(401, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: false, code: 'SIGNATURE_MISMATCH' }));
+        return;
+      }
+      const orderNo = u.searchParams.get('orderNo') || '';
+      const langParam = u.searchParams.get('lang') || 'auto';
+      const resolvedLang = langParam === 'auto' ? (orderNo.startsWith('PR') ? 'es' : 'en') : langParam;
+      const maskPrivacy = u.searchParams.get('maskPrivacy') === '1';
+      const fresh = u.searchParams.get('fresh') === '1';
+      hqRequests.push({ orderNo, lang: langParam, maskPrivacy, fresh });
+
+      const base = `http://127.0.0.1:${hqServer.address().port}`;
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({
+        ok: true,
+        cacheHit: !fresh,
+        renderMs: fresh ? 620 : 18,
+        orderNo: orderNo || 'PR20261212948',
+        storeId: 's0010',
+        storeDomain: 'dalhoben.com',
+        lang: resolvedLang,
+        langSource: langParam === 'auto' ? 'order_prefix_pr' : 'explicit',
+        maskPrivacy,
+        width: 1740,
+        height: 4184,
+        sizeBytes: FAKE_JPG.length,
+        mimeType: 'image/jpeg',
+        filename: `VialCove_${orderNo || 'PR20261212948'}_${resolvedLang.toUpperCase()}.jpg`,
+        imageUrl: forceBadImageUrl
+          ? 'https://evil.example.com/steal.jpg'
+          : `${base}/wp-json/scrm-bridge/v1/orders/poster/file?token=tok_demo_${resolvedLang}`,
+        expiresAt: new Date(Date.now() + 15 * 60 * 1000).toISOString(),
+        trackingNumber: '386628257247',
+        trackingState: 'in_transit',
+        photoCounts: { supplier: 2, forwarder: 1 },
+        recentOrders: [
+          { orderNo: 'PR20261212948', storeId: 's0010', status: 'completed', isPaid: true, total: '221.90 USD', createdAt: '2026-12-12T04:53:31.000Z' },
+          { orderNo: 'US20261201111', storeId: 's0010', status: 'completed', isPaid: true, total: '194.00 USD', createdAt: '2026-12-01T04:53:31.000Z' },
+        ],
+      }));
+      return;
+    }
+    if (u.pathname === '/wp-json/scrm-bridge/v1/orders/poster/file') {
+      imageFetchCount += 1;
+      res.writeHead(200, { 'Content-Type': 'image/jpeg', 'Content-Length': FAKE_JPG.length });
+      res.end(FAKE_JPG);
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+  await new Promise((r) => hqServer.listen(0, '127.0.0.1', r));
+  hqServer.unref();
+  const hqUrl = `http://127.0.0.1:${hqServer.address().port}`;
+
+  let app = null;
+  try {
+    app = await startTestScrmServer(dir, { omsBaseUrl: hqUrl, omsSecret: HQ_SECRET });
+    const mangoCookie = await app.login('mango');
+    const lijunCookie = await app.login('lijun');
+    const adminCookie = await app.login('admin');
+
+    const nowIso = new Date().toISOString();
+    const ordRes = app.crmHub.service.ingestOmsEvent({
+      eventId: 'ev_poster_ord_1',
+      eventType: 'order.paid',
+      envelope: {
+        storeId: 's0010',
+        storeDomain: 'dalhoben.com',
+        order: {
+          id: 's0010:wc_poster_948',
+          recordKind: 'order',
+          orderNumber: 'PR20261212948',
+          orderStatus: 'paid',
+          fulfillmentStatus: 'in_transit',
+          amount: '221.90',
+          placedAt: nowIso,
+          paidAt: nowIso,
+          updatedAt: nowIso,
+          customerIdentity: { phone: '+19392878467', email: 'wilmer@example.com', name: 'Wilmer Crespo' },
+        },
+      },
+    });
+    assert.ok(ordRes.customerId);
+
+    // 0) Disable default-ON PII masking first so we test unmasked mode cleanly before re-enabling PII mask lock
+    const piiOff = await fetch(`${app.baseUrl}/api/crm/pii/policy`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json', Cookie: adminCookie },
+      body: JSON.stringify({ piiMaskingEnabled: false }),
+    });
+    assert.equal(piiOff.status, 200);
+
+    // 1) Valid request by omsOrderId returns same-origin proxy URL (never leaks raw HQ imageUrl)
+    const p1 = await fetch(`${app.baseUrl}/api/crm/orders/poster?omsOrderId=${encodeURIComponent('s0010:wc_poster_948')}&lang=auto`, {
+      headers: { Cookie: mangoCookie },
+    });
+    assert.equal(p1.status, 200);
+    const j1 = await p1.json();
+    assert.equal(j1.ok, true);
+    assert.equal(j1.orderNo, 'PR20261212948');
+    assert.equal(j1.lang, 'es');
+    assert.equal(j1.maskPrivacy, false);
+    assert.equal(j1.maskPrivacyLocked, false);
+    assert.equal(j1.imageUrl, undefined, 'must never expose raw external HQ imageUrl to browser');
+    assert.ok(j1.imageProxyUrl.startsWith('/api/crm/orders/poster/image?token='));
+    assert.equal(j1.photoCounts.supplier, 2);
+    assert.equal(j1.recentOrders.length, 2);
+
+    // 2) Streaming image proxy hits HQ once and serves 2nd request from RAM cache
+    const img1 = await fetch(`${app.baseUrl}${j1.imageProxyUrl}`, { headers: { Cookie: mangoCookie } });
+    assert.equal(img1.status, 200);
+    assert.equal(img1.headers.get('content-type'), 'image/jpeg');
+    assert.ok(String(img1.headers.get('content-disposition') || '').includes('inline;'));
+    const bytes1 = Buffer.from(await img1.arrayBuffer());
+    assert.deepEqual(bytes1, FAKE_JPG);
+    assert.equal(imageFetchCount, 1);
+
+    const img2 = await fetch(`${app.baseUrl}${j1.downloadUrl}`, { headers: { Cookie: mangoCookie } });
+    assert.equal(img2.status, 200);
+    assert.ok(String(img2.headers.get('content-disposition') || '').includes('attachment;'));
+    assert.equal(imageFetchCount, 1, 'second fetch (download/attach) must reuse RAM-cached buffer');
+
+    // 3) Cross-tenant agent (lijun) cannot query mango's order OR fetch mango's posterToken image
+    const crossMeta = await fetch(`${app.baseUrl}/api/crm/orders/poster?omsOrderId=${encodeURIComponent('s0010:wc_poster_948')}`, {
+      headers: { Cookie: lijunCookie },
+    });
+    assert.equal(crossMeta.status, 403);
+    const crossImg = await fetch(`${app.baseUrl}${j1.imageProxyUrl}`, { headers: { Cookie: lijunCookie } });
+    assert.equal(crossImg.status, 403);
+
+    // 4) Manual order rejected cleanly with 400
+    const manualRes = await fetch(`${app.baseUrl}/api/crm/orders/poster?omsOrderId=manual_abc123`, {
+      headers: { Cookie: mangoCookie },
+    });
+    assert.equal(manualRes.status, 400);
+
+    // 5) PII masking ON forces maskPrivacy=1 to HQ even when agent passes maskPrivacy=0!
+    const piiOn = await fetch(`${app.baseUrl}/api/crm/pii/policy`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json', Cookie: adminCookie },
+      body: JSON.stringify({ piiMaskingEnabled: true }),
+    });
+    assert.equal(piiOn.status, 200);
+    const pMasked = await fetch(`${app.baseUrl}/api/crm/orders/poster?customerId=${encodeURIComponent(ordRes.customerId)}&maskPrivacy=0&fresh=1`, {
+      headers: { Cookie: mangoCookie },
+    });
+    assert.equal(pMasked.status, 200);
+    const jMasked = await pMasked.json();
+    assert.equal(jMasked.maskPrivacy, true);
+    assert.equal(jMasked.maskPrivacyLocked, true);
+    assert.equal(hqRequests.at(-1).maskPrivacy, true, 'HQ request MUST force maskPrivacy=1 when PII masking is enabled');
+    assert.equal(hqRequests.at(-1).fresh, true);
+
+    // 6) SSRF check: untrusted external imageUrl from upstream is rejected with 502
+    forceBadImageUrl = true;
+    const pBad = await fetch(`${app.baseUrl}/api/crm/orders/poster?omsOrderId=${encodeURIComponent('s0010:wc_poster_948')}`, {
+      headers: { Cookie: adminCookie },
+    });
+    assert.equal(pBad.status, 502);
+    const jBad = await pBad.json();
+    assert.equal(jBad.code, 'POSTER_UNTRUSTED_URL');
+  } finally {
+    if (app) await app.close();
+    hqServer.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

@@ -1294,6 +1294,7 @@
     return `<div class="mob-composer-tray${mobComposerTray ? ' is-open' : ''}" id="mob-composer-tray" ${mobComposerTray ? '' : 'hidden'} aria-label="快捷工具面板">
       ${tile('图片 / 文件', '相册或附件', 'Image', 'data-action="openwaPickFile"', 'is-emerald')}
       ${tile('素材库', '公共与个人', 'Images', 'data-action="materialsPick"', 'is-blue')}
+      ${isGroup ? '' : tile('订单履约图', '实拍与物流海报', 'Image', `data-action="waOrderPoster" data-id="${esc(c.id)}"`, 'is-sky')}
       ${tile('价格表报价', '多选算总价', 'ListOrdered', 'data-action="priceQuote"', 'is-amber')}
       ${tile('AI 助手', '指令生成回复', 'Sparkles', 'data-ai-rewrite', 'is-violet')}
       ${tile(isGroup ? '群聊语言' : '客户语言', langLabel || '默认英语', 'Languages', `data-action="mobPickLanguage" data-id="${esc(c.id)}"`, 'is-sky')}
@@ -3770,6 +3771,14 @@
       }
       if (touched) { persist(); openwaRefresh(); }
       return openwaSyncChatLabels(matches.map(c => ({ c, added, removed })), { silent: false, baseMessage: '客户属性已保存' });
+    },
+    attachFiles: (files) => {
+      const list = Array.isArray(files) ? files : [files];
+      if (!list.length) return false;
+      const c = selectedCustomer();
+      if (!c || ui.view !== 'inbox' || !$('#composer-text')) return false;
+      openwaAttach(list);
+      return true;
     },
   };
   let openwaLabelsImporting = false;
@@ -7423,6 +7432,20 @@
     openwaCancelReply:()=>openwaCancelReply(),
     openwaShowStarred:id=>openwaShowStarred(id),
     openwaGroupInfo:id=>openwaOpenGroupInfo(id),
+    waOrderPoster: (id) => {
+      const c = (id && customer(id)) || selectedCustomer();
+      if (!c || openwaIsGroup(c)) return;
+      if (mobComposerTray) {
+        mobComposerTray = false;
+        const tray = $('#mob-composer-tray');
+        if (tray) { tray.hidden = true; tray.classList.remove('is-open'); }
+      }
+      if (typeof window.WA_CRM_V2?.openOrderPosterForChat === 'function') {
+        window.WA_CRM_V2.openOrderPosterForChat(c);
+      } else {
+        toast('履约出图模块尚未加载，请刷新页面重试。');
+      }
+    },
     waInsertMention: () => {
       const c = selectedCustomer(), box = $('#composer-text');
       if (!c || !openwaIsGroup(c) || !box) return;

@@ -585,7 +585,7 @@ function lcParseDeepLinkPhone(rawPhone, { countryHint = '', hadRawPlus = false }
   }
   function composerHTML(c) {
     const d=draft(c),online=account(c.account)?.state==='online',enabled=online&&(d.text.trim()||ui.attachment);
-    return '<div class="composer"><div id="ai-lang-mismatch">'+aiLanguageMismatchHTML(c)+'</div><div id="translation-preview">'+previewHTML(c)+'</div><div class="composer-tools">'+aiLanguagePicker(c)+aiGuardHTML(c)+'<span class="composer-tools-sep" aria-hidden="true"></span>'+priceQuoteButton()+aiRewriteButton()+materialsPickerButton()+(openwaIsGroup(c)?'<button type="button" class="composer-chip" data-action="waInsertMention" aria-label="提及群成员" title="提及群成员（输入 @ 也可快速呼出）">'+icon('AtSign')+'<span>提及</span></button>':'<button type="button" class="composer-chip" data-action="assignTags" data-id="'+esc(c.id)+'" aria-label="设置标签" title="设置标签 / 选择列表">'+icon('Tags')+'<span>设置标签</span></button><button type="button" class="composer-chip" data-action="profile" data-id="'+esc(c.id)+'" aria-label="客户档案" title="查看客户档案">'+icon('ContactRound')+'<span>客户档案</span></button>')+'<span class="language-hint" data-state="'+esc(aiDraftBadge(c))+'"'+(aiDraftBadge(c)?'':' hidden')+'>'+esc(aiDraftBadge(c))+'</span><span class="composer-keys" title="'+esc(aiEnterHint(c))+'">'+esc(aiKeysShort(c))+'</span></div><div class="composer-input">'+openwaAttachButton()+'<textarea id="composer-text" rows="1" aria-label="消息内容" placeholder="'+(openwaIsGroup(c)?'输入消息，输入 @ 提及群成员…':'输入消息…')+'">'+esc(d.text)+'</textarea>'+openwaEmojiButton()+'<button class="send-button" data-action="send" aria-label="发送消息"'+(!enabled?' disabled':'')+'>'+icon('Send')+'</button></div></div>';
+    return '<div class="composer"><div id="ai-lang-mismatch">'+aiLanguageMismatchHTML(c)+'</div><div id="translation-preview">'+previewHTML(c)+'</div><div class="composer-tools">'+aiLanguagePicker(c)+aiGuardHTML(c)+'<span class="composer-tools-sep" aria-hidden="true"></span>'+priceQuoteButton()+aiRewriteButton()+materialsPickerButton()+(openwaIsGroup(c)?'<button type="button" class="composer-chip" data-action="waInsertMention" aria-label="提及群成员" title="提及群成员（输入 @ 也可快速呼出）">'+icon('AtSign')+'<span>提及</span></button>':'<button type="button" class="composer-chip" data-action="waOrderPoster" data-id="'+esc(c.id)+'" aria-label="订单履约图" title="一键生成当前客户订单的高清履约图（实拍图 + 实时物流轨迹），预览确认后填入发送附件">'+icon('Image')+'<span>履约图</span></button><button type="button" class="composer-chip" data-action="assignTags" data-id="'+esc(c.id)+'" aria-label="设置标签" title="设置标签 / 选择列表">'+icon('Tags')+'<span>设置标签</span></button><button type="button" class="composer-chip" data-action="profile" data-id="'+esc(c.id)+'" aria-label="客户档案" title="查看客户档案">'+icon('ContactRound')+'<span>客户档案</span></button>')+'<span class="language-hint" data-state="'+esc(aiDraftBadge(c))+'"'+(aiDraftBadge(c)?'':' hidden')+'>'+esc(aiDraftBadge(c))+'</span><span class="composer-keys" title="'+esc(aiEnterHint(c))+'">'+esc(aiKeysShort(c))+'</span></div><div class="composer-input">'+openwaAttachButton()+'<textarea id="composer-text" rows="1" aria-label="消息内容" placeholder="'+(openwaIsGroup(c)?'输入消息，输入 @ 提及群成员…':'输入消息…')+'">'+esc(d.text)+'</textarea>'+openwaEmojiButton()+'<button class="send-button" data-action="send" aria-label="发送消息"'+(!enabled?' disabled':'')+'>'+icon('Send')+'</button></div></div>';
   }
   function previewHTML(c){const d=draft(c);if(!d.translated&&!ui.attachment)return '';return (d.translated?'<div class="translation-preview"><small>发送前预览 · '+esc(aiCustomerLanguage(c))+'译文</small>'+esc(d.translated)+'</div>':'')+(ui.attachment?'<div class="translation-preview"><small>附件</small>'+esc(ui.attachment)+' <button class="link" data-action="removeAttachment">移除</button></div>':'')}
   function localTime(c){const tz=c?.timezone||window.WA_TZ?.zone?.()||'';try{return tz?new Intl.DateTimeFormat('zh-CN',{hour:'2-digit',minute:'2-digit',hour12:false,timeZone:tz}).format(new Date()):lcFormatClock()}catch(e){return lcFormatClock()}}
@@ -5251,6 +5251,7 @@ function lcParseDeepLinkPhone(rawPhone, { countryHint = '', hadRawPlus = false }
     return `<div class="mob-composer-tray${mobComposerTray ? ' is-open' : ''}" id="mob-composer-tray" ${mobComposerTray ? '' : 'hidden'} aria-label="快捷工具面板">
       ${tile('图片 / 文件', '相册或附件', 'Image', 'data-action="openwaPickFile"', 'is-emerald')}
       ${tile('素材库', '公共与个人', 'Images', 'data-action="materialsPick"', 'is-blue')}
+      ${isGroup ? '' : tile('订单履约图', '实拍与物流海报', 'Image', `data-action="waOrderPoster" data-id="${esc(c.id)}"`, 'is-sky')}
       ${tile('价格表报价', '多选算总价', 'ListOrdered', 'data-action="priceQuote"', 'is-amber')}
       ${tile('AI 助手', '指令生成回复', 'Sparkles', 'data-ai-rewrite', 'is-violet')}
       ${tile(isGroup ? '群聊语言' : '客户语言', langLabel || '默认英语', 'Languages', `data-action="mobPickLanguage" data-id="${esc(c.id)}"`, 'is-sky')}
@@ -7727,6 +7728,14 @@ function lcParseDeepLinkPhone(rawPhone, { countryHint = '', hadRawPlus = false }
       }
       if (touched) { persist(); openwaRefresh(); }
       return openwaSyncChatLabels(matches.map(c => ({ c, added, removed })), { silent: false, baseMessage: '客户属性已保存' });
+    },
+    attachFiles: (files) => {
+      const list = Array.isArray(files) ? files : [files];
+      if (!list.length) return false;
+      const c = selectedCustomer();
+      if (!c || ui.view !== 'inbox' || !$('#composer-text')) return false;
+      openwaAttach(list);
+      return true;
     },
   };
   let openwaLabelsImporting = false;
@@ -11380,6 +11389,20 @@ function lcParseDeepLinkPhone(rawPhone, { countryHint = '', hadRawPlus = false }
     openwaCancelReply:()=>openwaCancelReply(),
     openwaShowStarred:id=>openwaShowStarred(id),
     openwaGroupInfo:id=>openwaOpenGroupInfo(id),
+    waOrderPoster: (id) => {
+      const c = (id && customer(id)) || selectedCustomer();
+      if (!c || openwaIsGroup(c)) return;
+      if (mobComposerTray) {
+        mobComposerTray = false;
+        const tray = $('#mob-composer-tray');
+        if (tray) { tray.hidden = true; tray.classList.remove('is-open'); }
+      }
+      if (typeof window.WA_CRM_V2?.openOrderPosterForChat === 'function') {
+        window.WA_CRM_V2.openOrderPosterForChat(c);
+      } else {
+        toast('履约出图模块尚未加载，请刷新页面重试。');
+      }
+    },
     waInsertMention: () => {
       const c = selectedCustomer(), box = $('#composer-text');
       if (!c || !openwaIsGroup(c) || !box) return;

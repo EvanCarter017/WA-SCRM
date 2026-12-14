@@ -7705,3 +7705,300 @@ dialog.wa-ext-dialog::backdrop { background:rgba(15,23,42,.48); backdrop-filter:
   gap: 6px;
   flex: none;
 }
+
+/* Order Fulfillment Poster button & preview modal */
+.crm2-btn-poster {
+  background: #ecfdf5 !important;
+  border-color: #6ee7b7 !important;
+  color: #065f46 !important;
+  font-weight: 600;
+}
+.crm2-btn-poster:hover {
+  background: #d1fae5 !important;
+  border-color: #34d399 !important;
+  color: #064e3b !important;
+}
+.crm2-transit-fallback-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+dialog.crm2-poster-dialog {
+  padding: 0;
+  border: none;
+  border-radius: 16px;
+  width: min(780px, calc(100vw - 24px));
+  height: min(860px, calc(100vh - 28px));
+  max-height: calc(100vh - 28px);
+  background: #ffffff;
+  color: #0f172a;
+  box-shadow: 0 24px 64px rgba(15, 23, 42, .26), 0 4px 16px rgba(15, 23, 42, .1);
+  overflow: hidden;
+  margin: auto;
+}
+dialog.crm2-poster-dialog::backdrop {
+  background: rgba(15, 23, 42, .52);
+  backdrop-filter: blur(3px);
+}
+.crm2-poster-sheet {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  min-height: 0;
+}
+.crm2-poster-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 14px 18px;
+  border-bottom: 1px solid #e2e8f0;
+  background: linear-gradient(135deg, #f0fdfa 0%, #eff6ff 100%);
+  flex: none;
+}
+.crm2-poster-head-l {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+.crm2-poster-head-l h3 {
+  margin: 0;
+  font-size: 15.5px;
+  font-weight: 700;
+  color: #0f172a;
+}
+.crm2-poster-head-r {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex: none;
+}
+.crm2-poster-ord-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: #0f172a;
+  color: #ffffff;
+  font-size: 12px;
+  font-weight: 700;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+}
+.crm2-poster-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+}
+.crm2-poster-pill.is-hit {
+  background: #ecfdf5;
+  color: #047857;
+  border: 1px solid #a7f3d0;
+}
+.crm2-poster-pill.is-fresh {
+  background: #eff6ff;
+  color: #1d4ed8;
+  border: 1px solid #bfdbfe;
+}
+.crm2-poster-toolbar {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 10px 18px;
+  border-bottom: 1px solid #e2e8f0;
+  background: #f8fafc;
+  flex: none;
+}
+.crm2-poster-ctrl-ord {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  color: #475569;
+  font-weight: 600;
+}
+.crm2-poster-ord-sel {
+  height: 30px;
+  font-size: 12px;
+  max-width: 240px;
+}
+.crm2-poster-lang-seg {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px;
+  border-radius: 8px;
+  background: #e2e8f0;
+  gap: 2px;
+}
+.crm2-poster-seg-btn {
+  border: none;
+  background: transparent;
+  color: #475569;
+  font-size: 12px;
+  font-weight: 600;
+  padding: 4px 10px;
+  border-radius: 6px;
+  cursor: pointer;
+  transition: background .12s ease, color .12s ease;
+}
+.crm2-poster-seg-btn.active {
+  background: #ffffff;
+  color: #0f172a;
+  box-shadow: 0 1px 2px rgba(15, 23, 42, .12);
+}
+.crm2-poster-seg-btn:disabled {
+  opacity: .55;
+  cursor: not-allowed;
+}
+.crm2-poster-mask-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 12px;
+  color: #334155;
+  font-weight: 600;
+  cursor: pointer;
+  user-select: none;
+}
+.crm2-poster-mask-toggle.is-locked {
+  color: #0f766e;
+  cursor: not-allowed;
+}
+.crm2-poster-meta {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  flex-wrap: wrap;
+  padding: 7px 18px;
+  border-bottom: 1px solid #eef2f6;
+  background: #ffffff;
+  font-size: 12px;
+  color: #475569;
+  flex: none;
+}
+.crm2-poster-meta code {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  background: #f1f5f9;
+  padding: 1px 5px;
+  border-radius: 4px;
+  color: #0f172a;
+}
+.crm2-poster-body {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  background: #1e293b;
+  display: flex;
+  justify-content: center;
+  align-items: flex-start;
+  padding: 18px;
+}
+.crm2-poster-stage {
+  position: relative;
+  display: flex;
+  justify-content: center;
+  width: 100%;
+}
+.crm2-poster-img {
+  display: block;
+  max-width: min(100%, 480px);
+  height: auto;
+  border-radius: 10px;
+  box-shadow: 0 16px 40px rgba(0, 0, 0, .42);
+  background: #ffffff;
+  cursor: zoom-in;
+}
+.crm2-poster-stage.is-zoomed .crm2-poster-img {
+  max-width: none;
+  width: min(100%, 720px);
+  cursor: zoom-out;
+}
+.crm2-poster-busy-overlay {
+  position: absolute;
+  inset: 0;
+  background: rgba(15, 23, 42, .56);
+  color: #ffffff;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  border-radius: 10px;
+  font-size: 13px;
+  font-weight: 600;
+  z-index: 2;
+}
+.crm2-poster-empty {
+  margin: auto;
+  max-width: 420px;
+  text-align: center;
+  color: #e2e8f0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
+  padding: 28px 18px;
+}
+.crm2-poster-empty strong {
+  font-size: 15px;
+  color: #ffffff;
+}
+.crm2-poster-empty p {
+  margin: 0;
+  font-size: 12.5px;
+  color: #cbd5e1;
+  line-height: 1.55;
+}
+.crm2-poster-empty.is-err strong {
+  color: #fecaca;
+}
+.crm2-poster-spinner {
+  width: 30px;
+  height: 30px;
+  border-radius: 999px;
+  border: 3px solid rgba(255, 255, 255, .24);
+  border-top-color: #34d399;
+  animation: crm2PosterSpin .75s linear infinite;
+}
+@keyframes crm2PosterSpin {
+  to { transform: rotate(360deg); }
+}
+.crm2-poster-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 12px 18px;
+  border-top: 1px solid #e2e8f0;
+  background: #ffffff;
+  flex: none;
+}
+.crm2-poster-foot-l,
+.crm2-poster-foot-r {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+@media(max-width:640px) {
+  dialog.crm2-poster-dialog {
+    width: calc(100vw - 12px);
+    height: calc(100vh - 16px);
+    max-height: calc(100vh - 16px);
+    border-radius: 12px;
+  }
+  .crm2-poster-body {
+    padding: 10px;
+  }
+  .crm2-poster-foot {
+    padding: 10px 12px;
+  }
+}
