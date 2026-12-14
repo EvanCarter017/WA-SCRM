@@ -1200,6 +1200,25 @@ assert(
     'SINGLE-TAB DEEPLINK GATE: pre-boot BroadcastChannel handoff, trusted-origin postMessage zero-reload handler, and tech openInWaScrm snippet must stay wired'
   );
 }
+// 20) Topbar browser extension guide & direct ZIP download gate (replaces Passkey topbar button in agent & master shells)
+{
+  const bootSrc = read(path.join(__dirname, 'fidelity-boot.js'));
+  const masterSrc = read(path.join(__dirname, 'fidelity-master.js'));
+  const zipOut = path.join(out, 'downloads/wa-scrm-tab-bridge-ext.zip');
+  assert(fs.existsSync(zipOut), 'BRIDGE EXT GATE: built outputs/wa-replica-prototype/downloads/wa-scrm-tab-bridge-ext.zip is missing');
+  const zipHead = fs.readFileSync(zipOut).subarray(0, 4);
+  assert(zipHead[0] === 0x50 && zipHead[1] === 0x4b && zipHead[2] === 0x03 && zipHead[3] === 0x04, 'BRIDGE EXT GATE: built ZIP header invalid');
+  assert(
+    indexHtml.includes('id="wa-bridge-ext-btn"') &&
+    !indexHtml.includes('id="wa-passkey-btn"') &&
+    masterSrc.includes('data-master="openBridgeGuide"') &&
+    bootSrc.includes('window.WA_BRIDGE_GUIDE') &&
+    bootSrc.includes("'/downloads/wa-scrm-tab-bridge-ext.zip'") &&
+    serveSource.includes("'.zip': 'application/zip'") &&
+    serveSource.includes('Content-Disposition'),
+    'BRIDGE EXT GATE: topbar extension guide button (agent + master), modal guide, and .zip download headers must stay wired'
+  );
+}
 const summary = {
   version: req.version,
   status: 'passed',

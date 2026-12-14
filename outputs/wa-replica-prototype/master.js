@@ -2518,7 +2518,7 @@
             <div class="wa-notify-host" data-wa-notify-host="master"></div>
             <button type="button" class="icon-button fid-notify ms-notify-btn" data-crm2-bell-btn="master" aria-label="通知中心" title="通知中心（客户等级升级建议）">${icon('Bell')}<span class="header-count" data-crm2-bell-count hidden></span></button>
             <span class="fid-master-user">${esc(state.user.name)}（${esc(state.user.username)}）</span>
-            <button type="button" class="fid-btn slim wa-passkey-btn" data-master="openPasskey" ${window.WA_SSO?.isUserEnabled?.() ? '' : 'hidden'} title="绑定或管理 Apple Passkey / 通行密钥（Alpha）" aria-label="管理通行密钥">${icon('LockKeyhole')}<span class="wa-passkey-label">通行密钥</span></button>
+            <button type="button" class="fid-btn slim wa-bridge-btn${window.WA_BRIDGE_GUIDE?.isInstalled?.() ? ' is-installed' : ''}" data-master="openBridgeGuide" title="${window.WA_BRIDGE_GUIDE?.isInstalled?.() ? `WA Desk SCRM 智能跳转桥 v${esc(window.WA_BRIDGE_GUIDE.version())} 已就绪（点击查看说明或下载）` : '安装 WA Desk SCRM 智能跳转桥插件（独立站零闪屏切回当前标签页）'}" aria-label="跳转插件安装指引">${icon('Puzzle')}<span class="wa-bridge-label">跳转插件</span><span class="wa-bridge-dot" aria-hidden="true"></span></button>
             <button type="button" class="fid-btn slim ms-leave-btn" data-master="leave" aria-label="退出登录">${icon('LogOut')}<span class="ms-leave-label">退出登录</span></button>
           </div>
         </header>
@@ -2775,6 +2775,9 @@
       await post('/api/auth/logout', {});
       window.WA_ROUTER?.replace('/login', { silent: true });
       location.reload();
+    },
+    openBridgeGuide: () => {
+      window.WA_BRIDGE_GUIDE?.open?.();
     },
     openPasskey: () => {
       window.WA_SSO?.openEnroll?.();

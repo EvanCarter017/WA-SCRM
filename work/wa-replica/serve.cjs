@@ -65,6 +65,7 @@ const mime = {
   '.json': 'application/json; charset=utf-8',
   '.woff2': 'font/woff2',
   '.ttf': 'font/ttf',
+  '.zip': 'application/zip',
 };
 
 const SEC_HEADERS = {
@@ -140,6 +141,7 @@ async function serveFile(req, res, pathname) {
     ETag: tag,
     ...SEC_HEADERS,
     ...(path.extname(file) === '.html' ? { 'Content-Security-Policy': PAGE_CSP } : {}),
+    ...(path.extname(file) === '.zip' ? { 'Content-Disposition': `attachment; filename="${path.basename(file)}"` } : {}),
   };
   if (String(req.headers['if-none-match'] || '').split(',').some(asked => asked.trim().replace(/^W\//, '') === tag)) {
     res.writeHead(304, kept);

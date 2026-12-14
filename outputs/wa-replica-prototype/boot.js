@@ -334,6 +334,195 @@
   });
   $('#wa-passkey-btn')?.addEventListener('click', () => { openSsoEnroll(); });
 
+  // Browser Extension Install Guide (replaces topbar Passkey entry in agent & master shells)
+  const BRIDGE_EXT_VERSION = '1.0.1';
+  const BRIDGE_EXT_ZIP_URL = '/downloads/wa-scrm-tab-bridge-ext.zip';
+  const escHtml = v => String(v ?? '').replace(/[&<>"']/g, ch => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[ch]));
+  const bridgeInstalledVersion = () => String(document.documentElement?.dataset?.waScrmBridgeExt || '').trim();
+
+  function syncBridgeButtons() {
+    const ver = bridgeInstalledVersion();
+    const installed = Boolean(ver);
+    const titleText = installed
+      ? `WA Desk SCRM 智能跳转桥 v${ver} 已就绪（点击查看说明或重新下载）`
+      : '安装 WA Desk SCRM 智能跳转桥插件（独立站零闪屏切回当前标签页）';
+    for (const btn of document.querySelectorAll('#wa-bridge-ext-btn, [data-master="openBridgeGuide"]')) {
+      btn.classList.toggle('is-installed', installed);
+      btn.title = titleText;
+      paintIcons(btn);
+    }
+  }
+
+  function bridgeToast(msg) {
+    const box = $('#toast');
+    if (!box) return;
+    const dlg = $('#wa-bridge-guide-dialog');
+    const host = dlg?.open ? dlg : document.body;
+    if (box.parentElement !== host) host.append(box);
+    box.textContent = msg;
+    box.classList.add('show');
+    clearTimeout(bridgeToast._t);
+    bridgeToast._t = setTimeout(() => box.classList.remove('show'), 2800);
+  }
+
+  async function copyBridgeText(text, hostEl = null) {
+    try {
+      if (navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(text);
+        return true;
+      }
+    } catch {}
+    try {
+      const ta = document.createElement('textarea');
+      ta.value = text;
+      ta.setAttribute('readonly', '');
+      ta.style.cssText = 'position:fixed;top:-9999px;left:-9999px;opacity:0;';
+      const host = hostEl || ($('#wa-bridge-guide-dialog')?.open ? $('#wa-bridge-guide-dialog') : document.body);
+      host.append(ta);
+      ta.focus({ preventScroll: true });
+      ta.select();
+      const ok = document.execCommand('copy');
+      ta.remove();
+      return Boolean(ok);
+    } catch {
+      return false;
+    }
+  }
+
+  function openBridgeGuide() {
+    if (TECH_ENDPOINT) return;
+    let dlg = $('#wa-bridge-guide-dialog');
+    if (!dlg) {
+      dlg = document.createElement('dialog');
+      dlg.id = 'wa-bridge-guide-dialog';
+      dlg.className = 'wa-ext-dialog';
+      dlg.setAttribute('aria-labelledby', 'wa-ext-guide-title');
+      dlg.addEventListener('click', ev => {
+        if (ev.target === dlg) {
+          const r = dlg.getBoundingClientRect();
+          if (ev.clientX < r.left || ev.clientX > r.right || ev.clientY < r.top || ev.clientY > r.bottom) dlg.close();
+        }
+      });
+      dlg.addEventListener('close', () => {
+        const box = $('#toast');
+        if (box && box.parentElement === dlg) document.body.append(box);
+      });
+      document.body.append(dlg);
+    }
+    const ver = bridgeInstalledVersion();
+    const installed = Boolean(ver);
+    const brandSvg = '<svg viewBox="0 0 40 40" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true"><defs><linearGradient id="waExtGrad" x1="4" y1="3" x2="36" y2="37" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="#10b981"/><stop offset="52%" stop-color="#0d9488"/><stop offset="100%" stop-color="#2563eb"/></linearGradient></defs><rect width="40" height="40" rx="11" fill="url(#waExtGrad)"/><path d="M20 8.5C13.37 8.5 8 13.42 8 19.5c0 2.48.9 4.77 2.42 6.62L9.2 31.3a.85.85 0 0 0 1.07 1.02l5.26-1.56c1.38.48 2.89.74 4.47.74 6.63 0 12-4.92 12-11S26.63 8.5 20 8.5Z" fill="#ffffff" fill-opacity="0.97"/><path d="M13.5 16.5l2.55 6.8 3.95-5.15 3.95 5.15 2.55-6.8" stroke="url(#waExtGrad)" stroke-width="2.55" stroke-linecap="round" stroke-linejoin="round"/><circle cx="30.5" cy="9.5" r="3.2" fill="#34d399" stroke="#ffffff" stroke-width="1.6"/></svg>';
+    const statusHtml = installed
+      ? `<div class="wa-ext-status is-ready">
+          <span class="wa-ext-status-ico" data-icon="CheckCircle2"></span>
+          <div class="wa-ext-status-body">
+            <strong>已检测到本机已安装智能跳转桥（v${escHtml(ver)} · 生效中）</strong>
+            <p>在独立站后台点击绿色 WA 跳转按钮时，将自动 0 闪屏、0 刷新切回当前 SCRM 标签页（支持跨窗口自动置顶）。</p>
+          </div>
+        </div>`
+      : `<div class="wa-ext-status is-pending">
+          <span class="wa-ext-status-ico" data-icon="Zap"></span>
+          <div class="wa-ext-status-body">
+            <strong>30 秒装好 · 彻底解决独立站跳转重复开标签页问题</strong>
+            <div class="wa-ext-pills">
+              <span>0 闪屏 / 0 新标签页</span>
+              <span>跨窗口自动置顶聚焦</span>
+              <span>0 刷新不丢草稿</span>
+            </div>
+          </div>
+        </div>`;
+
+    dlg.innerHTML = `<div class="wa-ext-sheet">
+      <header class="wa-ext-head">
+        <div class="wa-ext-head-brand">
+          <span class="wa-ext-logo">${brandSvg}</span>
+          <div>
+            <h2 id="wa-ext-guide-title">WA Desk SCRM 智能跳转桥</h2>
+            <div class="wa-ext-sub"><span class="wa-ext-ver">v${escHtml(BRIDGE_EXT_VERSION)}</span><span>Edge / Chrome 浏览器扩展 · 零第三方依赖</span></div>
+          </div>
+        </div>
+        <button type="button" class="icon-button wa-ext-close" data-ext-close aria-label="关闭弹窗"><span data-icon="X"></span></button>
+      </header>
+      <div class="wa-ext-body">
+        ${statusHtml}
+        <div class="wa-ext-dl-card">
+          <div class="wa-ext-dl-meta">
+            <strong>${installed ? '需要更新或重装？重新获取插件包' : '第一步：下载内部插件安装包'}</strong>
+            <span>文件名 <code>wa-scrm-tab-bridge-ext.zip</code> · Windows / macOS 通用 · 仅约 20 KB</span>
+          </div>
+          <a class="fid-btn gradient wa-ext-dl-btn" href="${BRIDGE_EXT_ZIP_URL}" download="wa-scrm-tab-bridge-ext.zip"><span data-icon="Download"></span><span>一键下载插件包</span></a>
+        </div>
+        <ol class="wa-ext-steps">
+          <li>
+            <span class="wa-ext-step-num">1</span>
+            <div class="wa-ext-step-content">
+              <strong>下载并解压压缩包</strong>
+              <p>点击上方按钮下载后，右键<strong>全部解压</strong>，会得到一个 <code>scrm-tab-bridge-ext</code> 文件夹（建议放到桌面或文档固定目录，安装后请勿删除）。</p>
+            </div>
+          </li>
+          <li>
+            <span class="wa-ext-step-num">2</span>
+            <div class="wa-ext-step-content">
+              <strong>打开浏览器扩展管理页</strong>
+              <p>因浏览器安全限制网页无法直接跳转系统设置页，请点下方按钮复制地址，粘贴到地址栏后按回车：</p>
+              <div class="wa-ext-copy-row">
+                <button type="button" class="wa-ext-copy-btn" data-ext-copy="edge://extensions/"><span class="wa-ext-browser-tag is-edge">Edge</span><code>edge://extensions/</code><span class="wa-ext-copy-state" data-icon="Copy"></span></button>
+                <button type="button" class="wa-ext-copy-btn" data-ext-copy="chrome://extensions/"><span class="wa-ext-browser-tag is-chrome">Chrome</span><code>chrome://extensions/</code><span class="wa-ext-copy-state" data-icon="Copy"></span></button>
+              </div>
+            </div>
+          </li>
+          <li>
+            <span class="wa-ext-step-num">3</span>
+            <div class="wa-ext-step-content">
+              <strong>开启「开发人员模式」并加载文件夹</strong>
+              <p>打开扩展管理页中的<strong>开发人员模式（Developer mode）</strong>开关 → 点击<strong>加载解压缩的扩展（Load unpacked）</strong>→ 选中第 1 步解压出来的 <code>scrm-tab-bridge-ext</code> 文件夹。</p>
+            </div>
+          </li>
+          <li>
+            <span class="wa-ext-step-num">4</span>
+            <div class="wa-ext-step-content">
+              <strong>刷新独立站页面即可生效</strong>
+              <p>刷新已打开的独立站管理后台页面，再点击绿色 WA 跳转按钮即可原地切回当前 SCRM 页；刷新本页后，顶栏按钮也会自动亮绿显示「已就绪」。</p>
+            </div>
+          </li>
+        </ol>
+        <footer class="wa-ext-foot">
+          <span data-icon="ShieldCheck"></span>
+          <span>安全最小权限：仅授权独立站后台域名与 <code>scrm.lunhuiyan.com</code>，不读取 Cookie、不访问无关网页、不外传任何数据；点击浏览器右上角插件图标还可随时一键切回 SCRM。</span>
+        </footer>
+      </div>
+    </div>`;
+
+    paintIcons(dlg);
+    dlg.querySelector('[data-ext-close]')?.addEventListener('click', () => dlg.close());
+    dlg.querySelectorAll('[data-ext-copy]').forEach(btn => {
+      btn.addEventListener('click', async () => {
+        const val = btn.dataset.extCopy || '';
+        const ok = await copyBridgeText(val);
+        if (ok) {
+          btn.classList.add('is-copied');
+          bridgeToast(`已复制 ${val}，请粘贴到浏览器地址栏回车打开`);
+          setTimeout(() => btn.classList.remove('is-copied'), 2000);
+        } else {
+          bridgeToast(`请手动在地址栏输入 ${val}`);
+        }
+      });
+    });
+    if (!dlg.open) dlg.showModal();
+  }
+
+  window.WA_BRIDGE_GUIDE = {
+    version: bridgeInstalledVersion,
+    latestVersion: BRIDGE_EXT_VERSION,
+    downloadUrl: BRIDGE_EXT_ZIP_URL,
+    isInstalled: () => Boolean(bridgeInstalledVersion()),
+    syncButtons: syncBridgeButtons,
+    open: openBridgeGuide,
+  };
+  $('#wa-bridge-ext-btn')?.addEventListener('click', () => { openBridgeGuide(); });
+  window.addEventListener('wa-scrm-bridge:ready', () => { syncBridgeButtons(); });
+  syncBridgeButtons();
+
   async function enter(user, site) {
     if (user.mustChangePassword) return show('请先修改临时密码', `${user.name}，你正在使用管理员发放的临时密码。设置自己的密码后才能进入工作台。`, 'password', { leave: true });
     const landing = window.WA_ROUTER?.resolveLanding(user.role, { techEndpoint: TECH_ENDPOINT }) || '';
@@ -1132,6 +1321,7 @@
     $('.fid-sign-out').title = `已登录：${user.name}（${user.username}）`;
     window.WA_NOTIFY?.mount(document.querySelector('[data-wa-notify-host="app"]'));
     refreshSsoStatus({ forLogin: false });
+    syncBridgeButtons();
     window.WA_START();
     // A new sub-site, or one with a new member entry, is saved right away.
     save(data);
