@@ -511,7 +511,7 @@ function loadCrmGradeOverlay(dir) {
       const tags = safeJsonParse(fp.tags_json, []);
       const viewed = safeJsonParse(fp.viewed_products_json, []);
       const hasCartOrLead = (Array.isArray(cart) && cart.length > 0) ||
-        (Array.isArray(tags) && tags.some((t) => /^(?:lead_|coupon_)/i.test(String(t || '').trim())));
+        (Array.isArray(tags) && tags.some((t) => /^(?:v\d+_)?(?:lead_|coupon_)/i.test(String(t || '').trim())));
       const dwell = Math.max(0, Math.round(Number(fp.dwell_seconds || 0)));
       const viewedKeys = Array.isArray(viewed)
         ? viewed.map((it, idx) => (it && typeof it === 'object' ? String(it.sku || it.title || it.url || idx).trim().toLowerCase() : '')).filter(Boolean)

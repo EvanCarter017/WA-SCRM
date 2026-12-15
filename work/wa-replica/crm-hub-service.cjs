@@ -266,7 +266,7 @@ function clusterMeetsBTier(fps) {
     const cart = Array.isArray(fp.cartItems) ? fp.cartItems : safeJsonParse(fp.cart_items_json, []);
     if (Array.isArray(cart) && cart.length > 0) return true;
     const tags = Array.isArray(fp.tags) ? fp.tags : safeJsonParse(fp.tags_json, []);
-    if (Array.isArray(tags) && tags.some((t) => /^(?:lead_|coupon_)/i.test(String(t || '').trim()))) return true;
+    if (Array.isArray(tags) && tags.some((t) => /^(?:v\d+_)?(?:lead_|coupon_)/i.test(String(t || '').trim()))) return true;
   }
   return false;
 }
@@ -2879,7 +2879,7 @@ function createCrmHubService(db, opts = {}) {
       let upgradeProposal = null;
       const isHistSf = Boolean(envelope?.isHistoricalBackfill || snap?.isHistoricalBackfill);
       if (!isHistSf) {
-        const matchedLeadTag = fpTags.find((t) => /^(?:lead_|coupon_)/i.test(String(t || '').trim())) || '';
+        const matchedLeadTag = fpTags.find((t) => /^(?:v\d+_)?(?:lead_|coupon_)/i.test(String(t || '').trim())) || '';
         if (cart.length > 0 || matchedLeadTag) {
           upgradeProposal = applyReactiveEventAndNotify({
             customerId: cid,
@@ -4846,7 +4846,7 @@ function createCrmHubService(db, opts = {}) {
         WHERE l.linked_customer_id = c.id AND l.unlinked_at IS NULL
       )
       ORDER BY c.updated_at DESC
-      LIMIT 1000
+      LIMIT 20000
     `).all();
 
     const allStores = listStores();

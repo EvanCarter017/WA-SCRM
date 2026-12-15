@@ -52,6 +52,11 @@ function loadExcludedPhoneSet(dataDir = '', opts = {}) {
         const parsed = safeJsonParse(row.value, []);
         if (Array.isArray(parsed)) for (const p of parsed) addRaw(p);
       }
+      const accRow = opts.db.prepare(`SELECT value FROM crm_sync_state WHERE key = 'excluded_phones_accounts'`).get();
+      if (accRow?.value) {
+        const parsedAcc = safeJsonParse(accRow.value, []);
+        if (Array.isArray(parsedAcc)) for (const p of parsedAcc) addRaw(p);
+      }
     } catch {}
   }
   if (dirKey) {

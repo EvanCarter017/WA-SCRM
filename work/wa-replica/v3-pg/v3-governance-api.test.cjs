@@ -57,6 +57,17 @@ test('legacy_* & manual orders align with S/converted grading while ignoring res
     orders: [{ record_kind: 'order', order_status: 'paid', order_relation_type: 'reship', amount: 90 }],
   });
   assert.deepEqual(reshipOnly, { tier: 'D', customerStatus: '' });
+
+  // Align B/C rules strictly with crm-hub-service.cjs (v2_lead_*/lead_*/coupon_*/cart -> B; dwell>600 && viewed>3 -> C; light view -> D)
+  assert.deepEqual(computeScopedGrade({
+    fingerprints: [{ cart_items_json: '[]', tags_json: '["v2_lead_checkout_blur"]', viewed_products_json: '[]', dwell_seconds: 10 }],
+  }), { tier: 'B', customerStatus: 'organic' });
+  assert.deepEqual(computeScopedGrade({
+    fingerprints: [{ cart_items_json: '[]', tags_json: '[]', viewed_products_json: '[{"sku":"a"},{"sku":"b"},{"sku":"c"},{"sku":"d"}]', dwell_seconds: 650 }],
+  }), { tier: 'C', customerStatus: 'organic' });
+  assert.deepEqual(computeScopedGrade({
+    fingerprints: [{ cart_items_json: '[]', tags_json: '[]', viewed_products_json: '[{"sku":"a"}]', dwell_seconds: 30 }],
+  }), { tier: 'D', customerStatus: '' });
 });
 
 test('evaluateParity detects exact match vs drift accurately', () => {

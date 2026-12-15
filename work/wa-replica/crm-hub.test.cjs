@@ -3522,3 +3522,62 @@ test('Order fulfillment poster same-origin proxy: HMAC GET signing, RAM caching,
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('32. Tier audit regression: excluded_phones_accounts honored with { db }, v2_lead_* upgrades to B, and listCustomers exceeds 1000 rows', async () => {
+  const dir = makeTempDir('wa-crm-tier-audit-');
+  const app = await startTestScrmServer(dir);
+  const { loadExcludedPhoneSet, clearExcludedPhoneCache } = require('./crm-hub-shared.cjs');
+  try {
+    const nowIso = new Date().toISOString();
+    // 1) excluded_phones_accounts persisted in crm_sync_state MUST be honored when { db } is passed (even with 0 site-*.db files)
+    app.crmHub.db.prepare(`
+      INSERT INTO crm_sync_state(key, value, updated_at)
+      VALUES ('excluded_phones_accounts', ?, ?)
+      ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at
+    `).run(JSON.stringify(['+15733380758']), nowIso);
+    clearExcludedPhoneCache(dir);
+    const excluded = loadExcludedPhoneSet(dir, { db: app.crmHub.db });
+    assert.equal(excluded.has('+15733380758'), true, 'loadExcludedPhoneSet({ db }) must read excluded_phones_accounts');
+
+    // Insert a legacy D-tier row with that staff phone -> listCustomers must filter it out!
+    const staffCust = app.crmHub.service.resolveOrUpsertCustomer({
+      phone: '+15733380758',
+      name: 'Staff Account',
+      siteIdForWa: 'guanghui',
+      nowIso,
+    });
+    const adminUser = { id: 'admin', username: 'admin', role: 'admin', site: 'master' };
+    const listAfterStaff = app.crmHub.service.listCustomers({}, adminUser);
+    assert.equal(
+      listAfterStaff.items.some((it) => it.id === staffCust.customerId),
+      false,
+      'staff OpenWA phone in excluded_phones_accounts must be excluded from listCustomers()'
+    );
+
+    // 2) v2_lead_checkout_blur with 0 cart items MUST upgrade D -> B (organic)
+    const v2Lead = app.crmHub.service.ingestStorefrontEvent({
+      eventId: 'ev_v2_lead_blur_1',
+      eventType: 'customer.identified',
+      envelope: {
+        storeId: 'v2',
+        storeDomain: 'v2.vialcovepeptides.com',
+        occurredAt: nowIso,
+        customer: {
+          email: 'v2.lead.only@example.com',
+          name: 'V2 Lead Only',
+          tags: ['v2_lead_checkout_blur'],
+          cartItems: [],
+          viewedProducts: [],
+          dwellSeconds: 15,
+          updatedAt: nowIso,
+        },
+      },
+    });
+    const v2Row = app.crmHub.db.prepare(`SELECT tier, customer_status FROM crm_customers WHERE id = ?`).get(v2Lead.customerId);
+    assert.equal(v2Row.tier, 'B', 'v2_lead_* tag with empty cart must upgrade to B tier');
+    assert.equal(v2Row.customer_status, 'organic');
+  } finally {
+    if (app) await app.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

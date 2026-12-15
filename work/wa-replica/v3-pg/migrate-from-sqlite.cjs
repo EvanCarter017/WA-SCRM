@@ -64,14 +64,27 @@ function computeScopedGrade({ orders = [], fingerprints = [], legacyTier = 'D', 
   if (hasPaid) return { tier: 'S', customerStatus: 'converted' };
   const hasActiveAb = orders.some(o => o.record_kind === 'abandoned' && !o.converted_order_id && String(o.order_status || '').toLowerCase() !== 'recovered');
   if (hasActiveAb) return { tier: 'A', customerStatus: 'abandoned' };
-  const hasCartOrBrowse = fingerprints.some(fp => {
+  const hasCartOrLead = fingerprints.some(fp => {
     const cart = safeJson(fp.cart_items_json, []);
-    const viewed = safeJson(fp.viewed_products_json, []);
-    const followed = safeJson(fp.followed_products_json, []);
     const tags = safeJson(fp.tags_json, []);
-    return cart.length > 0 || viewed.length > 0 || followed.length > 0 || tags.length > 0;
+    return (Array.isArray(cart) && cart.length > 0) ||
+      (Array.isArray(tags) && tags.some(t => /^(?:v\d+_)?(?:lead_|coupon_)/i.test(String(t || '').trim())));
   });
-  if (hasCartOrBrowse) return { tier: 'B', customerStatus: 'organic' };
+  if (hasCartOrLead) return { tier: 'B', customerStatus: 'organic' };
+  let totalDwell = 0;
+  const viewedSet = new Set();
+  for (const fp of fingerprints) {
+    totalDwell += Math.max(0, Math.round(Number(fp.dwell_seconds || 0)));
+    const viewed = safeJson(fp.viewed_products_json, []);
+    if (Array.isArray(viewed)) {
+      viewed.forEach((it, idx) => {
+        if (!it || typeof it !== 'object') return;
+        const k = String(it.productId ?? it.product_id ?? it.id ?? it.sku ?? it.slug ?? it.url ?? it.title ?? it.name ?? idx).trim().toLowerCase();
+        if (k) viewedSet.add(k);
+      });
+    }
+  }
+  if (totalDwell > 600 && viewedSet.size > 3) return { tier: 'C', customerStatus: 'organic' };
   if (isSingleWorkspace) {
     const lt = ['S', 'A', 'B', 'C', 'D'].includes(String(legacyTier || '').toUpperCase()) ? String(legacyTier).toUpperCase() : 'D';
     const ls = ['converted', 'abandoned', 'organic', ''].includes(String(legacyStatus || '')) ? String(legacyStatus || '') : '';
