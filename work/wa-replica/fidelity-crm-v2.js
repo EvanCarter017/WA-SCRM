@@ -4137,12 +4137,27 @@
     const pageItems = allFiltered.slice(startIdx, startIdx + state.pageSize);
     const allPageChecked = pageItems.length > 0 && pageItems.every((c) => state.selectedIds.has(c.id));
     const mode = state.viewMode || 'standard';
+    const isStaffStandard = mode === 'standard' && scope === 'agent' && state.user?.role === 'agent';
+    const countryNames = isStaffStandard && typeof Intl !== 'undefined' && typeof Intl.DisplayNames === 'function'
+      ? new Intl.DisplayNames('zh-CN', { type: 'region', fallback: 'none' }) : null;
     const isCompact = state.density === 'compact';
     const piiMasked = isPiiMasked();
     const crossIso = isCrossIsolated();
 
     let headCells = [];
-    if (mode === 'standard') {
+    if (isStaffStandard) {
+      headCells = [
+        `<th scope="col" class="crm2-sticky-chk"><input type="checkbox" data-crm2-select-all aria-label="全选本页客户" ${allPageChecked ? 'checked' : ''}></th>`,
+        `<th scope="col" class="crm2-sticky-col">${sortThHtml('姓名 / 标签', 'name_asc', 'name_desc')}</th>`,
+        `<th scope="col">国家</th>`,
+        `<th scope="col" class="crm2-grade-head">${sortThHtml('等级', 'tier_asc', 'tier_desc')}</th>`,
+        `<th scope="col">联系方式</th>`,
+        `<th scope="col">${sortThHtml('进站时间', 'first_visit_asc', 'last_visit_desc')}</th>`,
+        `<th scope="col">${sortThHtml('订单 / 购物车价值', 'spent_asc', 'spent_desc')}</th>`,
+        `<th scope="col">最近下单时间</th>`,
+        `<th scope="col" class="crm2-sticky-right">操作</th>`,
+      ];
+    } else if (mode === 'standard') {
       headCells = [
         `<th scope="col" class="crm2-sticky-chk"><input type="checkbox" data-crm2-select-all aria-label="全选本页客户" ${allPageChecked ? 'checked' : ''}></th>`,
         `<th scope="col" class="crm2-sticky-col">${sortThHtml('姓名 / 标签', 'name_asc', 'name_desc')}</th>`,
@@ -4198,13 +4213,27 @@
             isSel ? 'is-selected' : '',
             isOpen ? 'is-active-drawer' : '',
           ].filter(Boolean).join(' ');
+          let badges = c.badges || [];
+          let inlineTags = c.tags || [];
+          if (isStaffStandard) {
+            const repurchaseTag = '已签收·待复购关怀';
+            const showDelivered = badges.some((b) => b.kind === 'repurchase' || String(b.text || '').trim() === repurchaseTag)
+              || inlineTags.some((t) => String(t || '').trim() === repurchaseTag);
+            const keepLabel = (text) => text !== '弃单待催付' && text !== repurchaseTag && !(showDelivered && text === '已签收');
+            badges = badges.filter((b) => b.kind !== 'abandoned' && b.kind !== 'repurchase' && keepLabel(String(b.text || '').trim()));
+            if (showDelivered) badges.push({ kind: 'repurchase', text: '已签收' });
+            inlineTags = inlineTags.filter((t) => {
+              const tag = String(t || '').trim();
+              return !/^(?:v\d+_)?lead_/i.test(tag) && keepLabel(tag);
+            });
+          }
           const badgeHtml = [
             !crossIso && c.isCrossStore ? '<span class="crm2-pill is-cross">跨站</span>' : '',
             c.isEmailOnly ? '<span class="crm2-pill is-email-sm">仅邮箱</span>' : '',
-            ...(c.badges || []).map((b) => `<span class="crm2-pill is-${esc(b.kind)}">${esc(b.text)}</span>`),
+            ...badges.map((b) => `<span class="crm2-pill is-${esc(b.kind)}">${esc(b.text)}</span>`),
           ].filter(Boolean).join('');
-          const inlineTagsHtml = (c.tags || []).slice(0, 2).map((t) => `<span class="crm2-tag-chip" title="${esc(t)}">${esc(t)}</span>`).join('')
-            + ((c.tags || []).length > 2 ? `<small class="crm2-cell-more">+${c.tags.length - 2}</small>` : '');
+          const inlineTagsHtml = inlineTags.slice(0, 2).map((t) => `<span class="crm2-tag-chip" title="${esc(t)}">${esc(t)}</span>`).join('')
+            + (inlineTags.length > 2 ? `<small class="crm2-cell-more">+${inlineTags.length - 2}</small>` : '');
           const fullTagsHtml = (c.tags || []).length
             ? c.tags.slice(0, 3).map((t) => `<span class="crm2-tag-chip" title="${esc(t)}">${esc(t)}</span>`).join('') + (c.tags.length > 3 ? `<small class="crm2-cell-more">+${c.tags.length - 3}</small>` : '')
             : '<span class="crm2-cell-empty">—</span>';
@@ -4252,7 +4281,7 @@
               </div>
             </div>
           </td>`;
-          const gradeTd = `<td class="crm2-nowrap"><div class="crm2-grade-cell">${rankButtonHtml(c, isCompact ? 'sm' : 'md')}${statusPillBtnHtml(c)}</div></td>`;
+          const gradeTd = `<td class="crm2-nowrap"><div class="crm2-grade-cell">${rankButtonHtml(c, isCompact ? 'sm' : 'md')}${isStaffStandard ? '' : statusPillBtnHtml(c)}</div></td>`;
           const orderTd = `<td class="crm2-nowrap crm2-order-col">
             ${orderPrimaryHtml}
             ${(c.activeAbandonedCount || fulfillBadge || potSubBadge) ? `<div class="crm2-row-tags" style="margin-top:3px">${fulfillBadge}${potSubBadge}${c.activeAbandonedCount ? `<span class="crm2-warn-txt">弃单 ${c.activeAbandonedCount} 笔</span>` : ''}</div>` : ''}
@@ -4260,13 +4289,7 @@
           </td>`;
 
           if (mode === 'standard') {
-            const addrTxt = c.addressLine ? `<span style="overflow:hidden;text-overflow:ellipsis">${esc(c.addressLine)}</span>` : '';
-            const zipTxt = c.postalCode ? `<span class="crm2-zip-chip" title="邮编">${esc(c.postalCode)}</span>` : '';
-            return `<tr class="${rowCls}" data-crm2-table-row="${esc(c.id)}">
-              ${chkTd}
-              ${nameTd(true)}
-              ${gradeTd}
-              <td>
+            const contactTd = `<td>
                 <div class="crm2-contact-stack">
                   <div class="crm2-contact-line">
                     <span class="crm2-contact-txt" title="${esc(c.primaryPhone || '')}">${esc(c.primaryPhone || '—')}</span>
@@ -4277,7 +4300,45 @@
                     ${c.primaryEmail && !piiMasked ? `<button type="button" class="crm2-copy-mini" data-crm2-copy="${esc(c.primaryEmail)}">复制</button>` : ''}
                   </div>
                 </div>
-              </td>
+              </td>`;
+            if (isStaffStandard) {
+              const country = String(c.address?.country || '').trim();
+              const code = country.toUpperCase();
+              const countryLabel = /^[a-z]{2}$/i.test(country) && code !== 'ZZ'
+                ? countryNames?.of(code) || (code === 'US' ? '美国' : country)
+                : country || '—';
+              let valueHtml = '—';
+              if (tierNorm === 'A' || tierNorm === 'B') {
+                const amount = tierNorm === 'A' && abAmt > 0 ? abAmt : cartAmt;
+                if (Number.isFinite(amount) && amount > 0) {
+                  valueHtml = `<span class="crm2-spent-amt">$${esc(fmtUsdMoney(amount))}</span>`;
+                }
+                if (Number.isSafeInteger(c.cartQuantity) && c.cartQuantity > 0) {
+                  const cartTip = c.cartItems?.length ? `购物车商品：${c.cartItems.map((x) => x.title).join('、')}` : '';
+                  valueHtml += `<small class="crm2-cell-sub" title="${esc(cartTip)}">加购 ${esc(c.cartQuantity)} 件</small>`;
+                }
+              } else if (c.paidCount > 0) {
+                valueHtml = spentHtml;
+              }
+              return `<tr class="${rowCls}" data-crm2-table-row="${esc(c.id)}">
+                ${chkTd}
+                ${nameTd(true)}
+                <td><span class="crm2-country-name" title="${esc(countryLabel)}">${esc(countryLabel)}</span></td>
+                ${gradeTd}
+                ${contactTd}
+                <td class="crm2-time-cell">${esc(fmtShortTime(c.firstVisitedAt))}</td>
+                <td class="crm2-nowrap crm2-order-col">${valueHtml}</td>
+                <td class="crm2-time-cell">${esc(fmtShortTime(c.latestOrderAt))}</td>
+                ${opsTd}
+              </tr>`;
+            }
+            const addrTxt = c.addressLine ? `<span style="overflow:hidden;text-overflow:ellipsis">${esc(c.addressLine)}</span>` : '';
+            const zipTxt = c.postalCode ? `<span class="crm2-zip-chip" title="邮编">${esc(c.postalCode)}</span>` : '';
+            return `<tr class="${rowCls}" data-crm2-table-row="${esc(c.id)}">
+              ${chkTd}
+              ${nameTd(true)}
+              ${gradeTd}
+              ${contactTd}
               <td>
                 <div class="crm2-region-stack">
                   <div class="crm2-row-tags"><strong style="font-size:12px">${esc(c.mediaBuyerLabel || '—')}</strong>${!crossIso && (c.coAgents || []).length >= 2 ? `<span class="crm2-coagent-chip" data-crm2-tip-host data-crm2-tip="多人共跟（${c.coAgents.length}人）" data-crm2-tip-sub="${esc(c.coAgents.map((a) => a.name || a.siteId).join(' · '))}">共跟 ${c.coAgents.length}人</span>` : ''}${storeTags}</div>
@@ -4399,7 +4460,7 @@
         </span>
       </div>
       <div class="crm2-table-scroll" tabindex="0" aria-label="客户列表">
-        <table class="crm2-main-table is-view-${mode} is-scope-${scope}${isCompact ? ' is-compact' : ''}">
+        <table class="crm2-main-table is-view-${mode} is-scope-${scope}${isCompact ? ' is-compact' : ''}${isStaffStandard ? ' is-staff-standard' : ''}">
           <thead><tr>${headCells.join('')}</tr></thead>
           <tbody>${rowsHtml}</tbody>
         </table>

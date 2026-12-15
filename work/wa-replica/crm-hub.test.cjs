@@ -1139,9 +1139,12 @@ test('9. Live subsite WAL sync bridge (OpenWA + PUT /api/data) & 12-field listCu
     assert.equal(twelve.birthday, '1993-04-12');
     assert.ok(twelve.mediaBuyerLabel.includes('芒果'));
     assert.equal(twelve.firstVisitedAt, '2026-11-01T10:00:00.000Z');
+    assert.equal(twelve.latestOrderAt, null);
     assert.equal(twelve.followedProducts[0].title, 'BPC-157');
     assert.equal(twelve.viewedProducts[0].viewCount, 5);
     assert.equal(twelve.cartItems[0].qty, 2);
+    assert.equal(twelve.cartCount, 1);
+    assert.equal(twelve.cartQuantity, 2);
     assert.equal(twelve.purchasedProducts[0].totalQty, 3);
     assert.equal(twelve.lastContactBy, '光辉', 'Live OpenWA send updates lastContactBy in crm.db');
     assert.equal(twelve.lastContactChannel, 'WhatsApp');
@@ -2668,6 +2671,7 @@ test('25. Secondary identity visibility, 1A B-tier parity across CRM & WA overla
     assert.equal(ghList.length, 1, 'masked agent can search secondary phone by tail4');
     assert.equal(ghList[0].tier, 'A');
     assert.equal(ghList[0].customerStatus, 'abandoned');
+    assert.equal(ghList[0].latestOrderAt, null, 'An abandoned checkout is not an order');
 
     const mangoList = app.crmHub.service.listCustomers({ q: '6716' }, mango).items;
     assert.equal(mangoList.length, 1);
@@ -2869,6 +2873,7 @@ test('A/B tier cart & abandoned amount tracking: latest-per-store dedup (no 3x i
     assert.equal(daniaGh.abandonedAmount, '1202.00');
     assert.equal(daniaGh.cartAmount, '0.00');
     assert.equal(daniaGh.potentialAmount, '1202.00');
+    assert.equal(daniaGh.cartQuantity, 0, 'Other stores must not contribute cart quantities');
 
     // 2. Mango (s0010, 1A isolated): sees Dania as B-tier with ONLY s0010 cart ($199.00), NOT s0008's $1202 abandoned!
     const mgList = app.crmHub.service.listCustomers({ limit: 50 }, mango);
@@ -2878,6 +2883,8 @@ test('A/B tier cart & abandoned amount tracking: latest-per-store dedup (no 3x i
     assert.equal(daniaMg.abandonedAmount, '0.00');
     assert.equal(daniaMg.cartAmount, '199.00');
     assert.equal(daniaMg.potentialAmount, '199.00');
+    assert.equal(daniaMg.cartCount, 1);
+    assert.equal(daniaMg.cartQuantity, 2);
 
     const bLeadMg = mgList.items.find((x) => x.name === 'B Cart Lead');
     assert.ok(bLeadMg);
@@ -2890,6 +2897,48 @@ test('A/B tier cart & abandoned amount tracking: latest-per-store dedup (no 3x i
     assert.equal(adm360.orderSummary.abandonedAmount, '1202.00');
     assert.equal(adm360.orderSummary.cartAmount, '199.00');
     assert.equal(adm360.orderSummary.potentialAmount, '1401.00');
+    assert.equal('cartQuantity' in adm360.orderSummary, false);
+
+    // Quantities include lines beyond the six-item preview, even without prices.
+    const multi = app.crmHub.service.ingestStorefrontEvent({
+      eventId: 'evt_cart_quantity_s10',
+      eventType: 'customer.identified',
+      nowIso: t1,
+      envelope: {
+        storeId: 's0010',
+        storeDomain: 'dalhoben.com',
+        mediaBuyer: 'mango',
+        occurredAt: t1,
+        customer: {
+          email: 'cartqty@example.com',
+          cartItems: [
+            { title: 'First', qty: 3 }, { title: 'Second', quantity: '2' },
+            { title: 'Missing' }, { title: 'Zero', qty: 0 },
+            { title: 'Invalid', qty: 'unknown' }, { title: 'Infinite', qty: 'Infinity' },
+            { title: 'Seventh', qty: 4 },
+          ],
+        },
+      },
+    });
+    const multiRow = app.crmHub.service.listCustomers({}, mango).items.find((x) => x.id === multi.customerId);
+    assert.ok(multiRow);
+    assert.equal(multiRow.cartItems.length, 6);
+    assert.equal(multiRow.cartCount, 7);
+    assert.equal(multiRow.cartQuantity, 13);
+    assert.equal(multiRow.cartAmount, '0.00');
+
+    // Linked snapshots in the same store retain all rows, but only the latest cart contributes units and value.
+    const linked = app.crmHub.service.linkIdentities({
+      primaryCustomerId: bLeadMg.id,
+      linkedCustomerId: multi.customerId,
+      actor: mango,
+    });
+    assert.equal(linked.ok, true);
+    const linkedRow = app.crmHub.service.listCustomers({}, mango).items.find((x) => x.id === linked.rootId);
+    assert.ok(linkedRow);
+    assert.equal(linkedRow.cartCount, 8);
+    assert.equal(linkedRow.cartQuantity, 1);
+    assert.equal(linkedRow.cartAmount, '245.50');
   } finally {
     await app.close();
     fs.rmSync(dir, { recursive: true, force: true });
@@ -2993,8 +3042,11 @@ test('28. Archived legacy_* paid orders remain visible in isolated agent scope (
     assert.ok(jennRow);
     assert.equal(jennRow.tier, 'S');
     assert.equal(jennRow.customerStatus, 'converted');
+    assert.equal(jennRow.latestOrderAt, '2026-11-08T16:46:36.000Z');
 
     // Cross Agent Buyer: mango MUST NOT see s0008 paid order -> stays A / abandoned on mango's own s0010 view!
+    const otherRow = mgList.items.find((x) => x.id === rOther.customerId);
+    assert.equal(otherRow?.latestOrderAt, null, 'Hidden store orders must not expose their timestamps');
     const other360 = app.crmHub.service.getCustomer360(rOther.customerId, mango);
     assert.equal(other360.tier, 'A');
     assert.equal(other360.customerStatus, 'abandoned');
