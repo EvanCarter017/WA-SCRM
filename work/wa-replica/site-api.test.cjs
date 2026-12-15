@@ -1,5 +1,20 @@
 // Tests of the accounts, the sessions and the data store of a sub-site.
 // Run with Node 22.13 or newer:  node --test work/wa-replica/site-api.test.cjs
+// Hard guard: scrub production PG16 / container env vars so running inside a prod container stays 100% isolated.
+for (const envKey of [
+  'WA_SCRM_PG_URL',
+  'WA_SCRM_PG_ADMIN_URL',
+  'WA_SCRM_PG_APP_PASSWORD',
+  'WA_SCRM_PG_LIVE_DOCS',
+  'WA_SCRM_V3_PG_APP_URL',
+  'WA_SCRM_V3_PG_ADMIN_URL',
+  'WA_SCRM_V3_PG_APP_PASSWORD',
+  'WA_SCRM_SITE',
+  'WA_SCRM_DATA_DIR',
+  'WA_SCRM_BIND',
+]) {
+  delete process.env[envKey];
+}
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const http = require('node:http');

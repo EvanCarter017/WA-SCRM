@@ -1,5 +1,22 @@
 'use strict';
 
+// Hard guard: prevent local SQLite unit tests from ever inheriting live production PG16 / site env vars
+// when executed inside a running production container (e.g. docker exec wa-scrm-master node --test ...).
+for (const envKey of [
+  'WA_SCRM_PG_URL',
+  'WA_SCRM_PG_ADMIN_URL',
+  'WA_SCRM_PG_APP_PASSWORD',
+  'WA_SCRM_PG_LIVE_DOCS',
+  'WA_SCRM_V3_PG_APP_URL',
+  'WA_SCRM_V3_PG_ADMIN_URL',
+  'WA_SCRM_V3_PG_APP_PASSWORD',
+  'WA_SCRM_SITE',
+  'WA_SCRM_DATA_DIR',
+  'WA_SCRM_BIND',
+]) {
+  delete process.env[envKey];
+}
+
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
@@ -2683,6 +2700,7 @@ test('25. Secondary identity visibility, 1A B-tier parity across CRM & WA overla
             waChat: '273474224447564@lid',
             account: 'a1',
             owner: 'mango',
+            tags: [],
             updatedAt: nowIso,
           },
         },

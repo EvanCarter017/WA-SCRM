@@ -200,7 +200,7 @@
     if (signal === 'overdue') return h.overdue;
     return signal === 'recontact' && h.recontact;
   }
-  const lcHasFollowTags = c => lcState.followTags.every(id => c.tags.includes(id));
+  const lcHasFollowTags = c => lcState.followTags.every(id => Array.isArray(c.tags) && c.tags.includes(id));
 
   function lcLog(customerId, category, text, extra = {}) {
     const entry = {
@@ -270,19 +270,21 @@
   // Apply the tag checkboxes embedded in a follow-up dialog. Tags the current agent cannot see stay untouched.
   function lcApplyFormTags(c, f) {
     if (f.get('tagsTouched') !== '1') return;
+    const cur = Array.isArray(c.tags) ? c.tags : [];
     const allowed = new Set(myTags().map(t => t.id));
     const chosen = f.getAll('tags').map(String).filter(id => allowed.has(id));
-    const next = [...new Set([...c.tags.filter(id => !allowed.has(id)), ...chosen])];
-    if (next.length === c.tags.length && next.every(id => c.tags.includes(id))) return;
+    const next = [...new Set([...cur.filter(id => !allowed.has(id)), ...chosen])];
+    if (next.length === cur.length && next.every(id => cur.includes(id))) return;
     c.tags = next;
     lcLog(c.id, 'profile', '同步更新客户标签');
   }
 
   // Collapsed tag picker for follow-up dialogs; '' when the agent has no tags yet.
   function lcTagDetails(c) {
-    const choices = fidTagChoices(c.tags);
+    const cur = Array.isArray(c.tags) ? c.tags : [];
+    const choices = fidTagChoices(cur);
     return choices
-      ? `<details class="lc-tag-details"><summary>同步更新客户标签（当前 ${c.tags.length} 个）</summary><input type="hidden" name="tagsTouched" value="1"><div class="fid-tag-picker">${choices}</div></details>`
+      ? `<details class="lc-tag-details"><summary>同步更新客户标签（当前 ${cur.length} 个）</summary><input type="hidden" name="tagsTouched" value="1"><div class="fid-tag-picker">${choices}</div></details>`
       : '';
   }
 
@@ -1004,7 +1006,8 @@
     return rows.map((c, i) => {
       const a = account(c.account);
       const h = lcHealth(c);
-      const assigned = tags.filter(t => c.tags.includes(t.id));
+      const cTags = Array.isArray(c.tags) ? c.tags : [];
+      const assigned = tags.filter(t => cTags.includes(t.id));
       const first = assigned[0];
       const tagPreview = first ? `<span class="tag ${esc(first.color)}">${esc(first.name)}</span>` : '<span>0 个</span>';
       const tagDetail = assigned.length > 1 ? `<small>+${assigned.length - 1}</small>` : icon('ChevronRight');
@@ -1159,7 +1162,7 @@
     }
     const safe = v => '"' + (/^[=+\-@\t\r]/.test(String(v ?? '')) ? "'" : '') + String(v ?? '').replaceAll('"', '""') + '"';
     const rows = [['主账号', '联系人', '手机号', '客户等级', '客户状态', '跟进状态', '最近互动', '客户类型', '国家', '标签'],
-      ...filteredCustomers().map(c => [account(c.account)?.name, c.name, c.phone, lcTier(c), lcCustomerStatusLabel(c), lcHealth(c).primary?.label || '', openwaLastLabel(c), c.clientType, country(c), c.tags.map(tag).filter(t => t && myTags().includes(t)).map(t => t.name).join('、')])];
+      ...filteredCustomers().map(c => [account(c.account)?.name, c.name, c.phone, lcTier(c), lcCustomerStatusLabel(c), lcHealth(c).primary?.label || '', openwaLastLabel(c), c.clientType, country(c), (Array.isArray(c.tags) ? c.tags : []).map(tag).filter(t => t && myTags().includes(t)).map(t => t.name).join('、')])];
     const url = URL.createObjectURL(new Blob(['\uFEFF' + rows.map(r => r.map(safe).join(',')).join('\r\n')], { type: 'text/csv;charset=utf-8' }));
     const a = document.createElement('a');
     a.href = url;
@@ -2808,7 +2811,7 @@
     removeTag: (id, btn) => {
       const c = customer(btn?.dataset?.customer), removed = tag(id);
       if (!c || !myCustomers().includes(c)) return;
-      c.tags = c.tags.filter(t => t !== id);
+      c.tags = (Array.isArray(c.tags) ? c.tags : []).filter(t => t !== id);
       lcLog(c.id, 'profile', `移除标签「${removed?.name || ''}」`);
       persist();
       render();

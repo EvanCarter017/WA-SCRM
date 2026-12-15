@@ -948,7 +948,16 @@ function create({ dir, siteId = 'default', now, workspaces = null, pgBridge: inj
   process.umask(0o077);
   fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
   const auth = openAuth(path.join(dir, 'auth.db'), { now });
-  const pgBridge = injectedPgBridge || ((process.env.WA_SCRM_PG_URL || process.env.WA_SCRM_V3_PG_APP_URL)
+  const rawPgUrl = process.env.WA_SCRM_PG_URL || process.env.WA_SCRM_V3_PG_APP_URL || '';
+  const inNodeTest = Boolean(process.env.NODE_TEST_CONTEXT || process.execArgv.includes('--test'));
+  const isLoopbackPg = (() => {
+    try {
+      const h = new URL(rawPgUrl).hostname.toLowerCase();
+      return h === '127.0.0.1' || h === 'localhost' || h === '::1' || h === '[::1]';
+    } catch { return false; }
+  })();
+  const allowAutoPg = Boolean(rawPgUrl) && (!inNodeTest || isLoopbackPg || process.env.WA_SCRM_ALLOW_REMOTE_PG_IN_TEST === '1');
+  const pgBridge = injectedPgBridge || (allowAutoPg
     ? require('./v3-pg/pg-doc-bridge.cjs').createPgDocBridge({
         initSchema: siteId === 'master' || siteId === 'default',
       })

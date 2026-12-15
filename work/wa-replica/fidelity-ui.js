@@ -33,7 +33,7 @@
   const fidRole = id => data.roleGroups.find(r=>r.id===id);
   const fidGroupList = () => [...fidSharedTagGroups(), ...data.tagGroups];
   const fidBaseTags=tagsHTML;
-  tagsHTML=function(c,max=99,remove=false){const allowed=new Set(myTags().map(t=>t.id));return fidBaseTags({...c,tags:c.tags.filter(id=>allowed.has(id))},max,remove);};
+  tagsHTML=function(c,max=99,remove=false){const allowed=new Set(myTags().map(t=>t.id));const list=Array.isArray(c?.tags)?c.tags:[];return fidBaseTags({...c,tags:list.filter(id=>allowed.has(id))},max,remove);};
   function fidMigrateTags() {
     if (!Array.isArray(data.tagDefs)) return;
 
@@ -51,7 +51,7 @@
       return true;
     });
     if (aliases.size) {
-      for (const c of data.customers) c.tags = [...new Set(c.tags.map(id=>aliases.get(id)??id))];
+      for (const c of data.customers) c.tags = [...new Set((Array.isArray(c.tags)?c.tags:[]).map(id=>aliases.get(id)??id))];
     }
     delete data.tagDefs;
   }
@@ -63,6 +63,7 @@
       {id:'agent',name:'聊手',enabled:true,view:[...fidPerms],write:['会话管理','客户列表','跟进记录'],created:fidDay(-7),builtIn:true},
     ];
     for (const [i,c] of data.customers.entries()) {
+      if (!Array.isArray(c.tags)) c.tags = [];
       c.createdAt ||= fidDay(-i-2);
       c.updatedAt ||= fidDay(-Math.min(i,3));
       c.clientType ||= i===4?'新增线索-补录':c.contactRefs?.length>1?'重复线索':'新增线索-实时';
@@ -117,7 +118,7 @@
     return menuLink('dashboard',views.dashboard)+menuLink('accounts',views.accounts)+menuLink('inbox',views.inbox)+'<div class="nav-caption">客户运营</div>'+navGroup('客户管理','ContactRound','fidNavCustomers',ui.customerNavOpen,customerMenu)+navGroup('运营管理','ChartColumn','fidNavOperations',fid.operationsOpen,operationsMenu)+(manager()?'<div class="nav-caption">账户与组织</div>'+navGroup('组织管理','Network','fidNavOrg',fid.orgOpen,['team','members']):'');
   };
 
-  const fidTagCount = (id, customers=myCustomers().filter(c=>!openwaIsGroup(c))) => customers.filter(c=>c.tags.includes(id)).length;
+  const fidTagCount = (id, customers=myCustomers().filter(c=>!openwaIsGroup(c))) => customers.filter(c=>Array.isArray(c.tags)&&c.tags.includes(id)).length;
   const fidGroupForCreate = () => ui.tagGroup==='all' ? fidGroupList().find(canEditGroup) : group(ui.tagGroup);
   renderTags = function() {
     const groups=fidGroupList();
@@ -251,10 +252,11 @@
     const removed=new Set(selected.map(t=>t.id));
     const assignments=new Map();
     for (const c of data.customers) {
-      const assigned=c.tags.filter(id=>removed.has(id));
+      const curTags = Array.isArray(c.tags) ? c.tags : [];
+      const assigned=curTags.filter(id=>removed.has(id));
       if (!assigned.length) continue;
       assignments.set(c.id,assigned);
-      c.tags=c.tags.filter(id=>!removed.has(id));
+      c.tags=curTags.filter(id=>!removed.has(id));
     }
     data.tags=data.tags.filter(t=>!removed.has(t.id));
     fid.customerTags=fid.customerTags.filter(id=>!removed.has(id));
@@ -385,8 +387,8 @@
     const tags = myTags();
     const single = records.length === 1;
     const existingRows = tags.map(t => {
-      const allHave = records.length > 0 && records.every(c => c.tags.includes(t.id));
-      const someHave = records.some(c => c.tags.includes(t.id));
+      const allHave = records.length > 0 && records.every(c => Array.isArray(c.tags) && c.tags.includes(t.id));
+      const someHave = records.some(c => Array.isArray(c.tags) && c.tags.includes(t.id));
       const mixed = !single && someHave && !allHave;
       return `<label class="wa-list-row" data-wa-list-name="${esc(t.name.toLowerCase())}">
         <span class="wa-card-tag is-${esc(t.color || 'blue')}">${esc(t.name)}</span>
@@ -449,7 +451,8 @@
   function fidViewCustomerTags(id) {
     const c=myCustomers().find(item=>item.id===id);
     if(!c)return;
-    const assigned=myTags().filter(t=>c.tags.includes(t.id));
+    const cTags=Array.isArray(c.tags)?c.tags:[];
+    const assigned=myTags().filter(t=>cTags.includes(t.id));
     const sections=fidGroupList().map(g=>{
       const tags=assigned.filter(t=>t.group===g.id);
       if(!tags.length)return '';
@@ -465,13 +468,13 @@
   const fidInRange=(date,start,end)=>{const day=fidDate(date).slice(0,10);return (!start||day>=start)&&(!end||day<=end)};
   const fidMatch=(s,q)=>String(s??'').toLowerCase().includes(q.trim().toLowerCase());
   const fidPhoneDigits = value => String(value ?? '').replace(/\D/g, '');
-  const fidCustomerHasTags=c=>fid.customerTags.every(id=>c.tags.includes(id));
+  const fidCustomerHasTags=c=>fid.customerTags.every(id=>Array.isArray(c.tags)&&c.tags.includes(id));
   filteredCustomers = function() {
     return myCustomers().filter(c=>{
       if(openwaIsGroup(c))return false;
       if(!fid.customerPlatform || fid.customerCountry!=='all'&&c.country!==fid.customerCountry || fid.customerType!=='all'&&c.clientType!==fid.customerType)return false;
       if(ui.customerStage!=='all'&&c.stage!==ui.customerStage||manager()&&ui.customerOwner!=='all'&&c.owner!==ui.customerOwner)return false;
-      if(!fidInRange(c.createdAt,fid.customerStart,fid.customerEnd)||!fidCustomerHasTags(c)||ui.customerTag!=='all'&&!c.tags.includes(ui.customerTag))return false;
+      if(!fidInRange(c.createdAt,fid.customerStart,fid.customerEnd)||!fidCustomerHasTags(c)||ui.customerTag!=='all'&&!(Array.isArray(c.tags)&&c.tags.includes(ui.customerTag)))return false;
       const fields={name:c.name,phone:c.phone,account:account(c.account)?.name,note:c.notes,source:c.source};
       if(fid.customerField==='phone'){const qd=ui.customerQuery.replace(/\D/g,'');if(qd.length>=4&&fidPhoneDigits(c.phone).includes(qd))return true;}
       return fidMatch(fields[fid.customerField],ui.customerQuery);
@@ -480,7 +483,8 @@
   customerRows = function() {
     const rows=paged(filteredCustomers(),'customers'), tags=myTags();
     return rows.map((c,i)=>{
-      const a=account(c.account), assigned=tags.filter(t=>c.tags.includes(t.id)), first=assigned[0];
+      const cTags=Array.isArray(c.tags)?c.tags:[];
+      const a=account(c.account), assigned=tags.filter(t=>cTags.includes(t.id)), first=assigned[0];
       const tagPreview=first?`<span class="tag ${esc(first.color)}">${esc(first.name)}</span>`:'<span>0 个</span>';
       const tagDetail=assigned.length>1?`<small>+${assigned.length-1}</small>`:icon('ChevronRight');
       return `<tr>
@@ -627,7 +631,7 @@
   function fidExportCustomers() {
     if (window.WA_CRM_V2?.isPiiMasked?.()) { toast('隐私保护模式下禁止导出客户列表'); return; }
     const safe=v=>'"'+( /^[=+\-@\t\r]/.test(String(v??'')) ? "'" : '' )+String(v??'').replaceAll('"','""')+'"';
-    const rows=[['主账号','联系人','手机号','客户类型','国家','标签'],...filteredCustomers().map(c=>[account(c.account)?.name,c.name,c.phone,c.clientType,country(c),c.tags.map(tag).filter(t=>t&&myTags().includes(t)).map(t=>t.name).join('、')])];
+    const rows=[['主账号','联系人','手机号','客户类型','国家','标签'],...filteredCustomers().map(c=>[account(c.account)?.name,c.name,c.phone,c.clientType,country(c),(Array.isArray(c.tags)?c.tags:[]).map(tag).filter(t=>t&&myTags().includes(t)).map(t=>t.name).join('、')])];
     const url=URL.createObjectURL(new Blob(['\uFEFF'+rows.map(r=>r.map(safe).join(',')).join('\r\n')],{type:'text/csv;charset=utf-8'})),a=document.createElement('a');a.href=url;a.download='whatsapp-客户列表.csv';a.click();setTimeout(()=>URL.revokeObjectURL(url),2000);toast('已导出当前筛选的客户列表。');
   }
   const fidConversationFilters = {all:'全部',reply:'待我回复',followup:'待跟进',unread:'未读',star:'星标'};
@@ -659,7 +663,7 @@
     fidCustomerPlatform:()=>{fid.customerPlatform=!fid.customerPlatform;ui.selected.clear();ui.pages.customers=0;render();},
     fidCustomerReset:()=>{fidResetCustomerFilters();render();},
     fidClearCustomerTags:()=>{if(ui.selected.size)fidConfirm('清空标签','清空所选客户的可见标签？','fidDoClearCustomerTags');},
-    fidDoClearCustomerTags:()=>{const scope=new Set(myTags().map(t=>t.id)),before=[];for(const c of myCustomers()){if(!ui.selected.has(c.id))continue;before.push([c,c.tags]);c.tags=c.tags.filter(id=>!scope.has(id));addActivity(c.id,'清空可见标签');}persist();close();render();toast('已清空所选客户的可见标签。',()=>{for(const [c,t] of before)c.tags=t;persist();render()});},
+    fidDoClearCustomerTags:()=>{const scope=new Set(myTags().map(t=>t.id)),before=[];for(const c of myCustomers()){if(!ui.selected.has(c.id))continue;const cur=Array.isArray(c.tags)?c.tags:[];before.push([c,cur]);c.tags=cur.filter(id=>!scope.has(id));addActivity(c.id,'清空可见标签');}persist();close();render();toast('已清空所选客户的可见标签。',()=>{for(const [c,t] of before)c.tags=t;persist();render()});},
     fidExportCustomers,
     fidAccountPlatform:()=>{fid.accountPlatform=!fid.accountPlatform;fid.accountChecked.clear();ui.pages.accounts=0;render();},
     fidAccountReset:()=>{fid.accountChecked.clear();Object.assign(fid,{accountField:'name',accountPlatform:true,accountChannel:'all'});ui.accountQuery='';ui.accountStatus='all';ui.pages.accounts=0;render();},
