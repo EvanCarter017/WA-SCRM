@@ -1159,6 +1159,38 @@ dialog>#toast,dialog>#toast.show{transform:none}
 .price-confirm-table col:nth-child(3) { width:19%; }
 .price-confirm-table col:nth-child(4) { width:15%; }
 .price-confirm-table .fid-input { width:100%; text-align:center; }
+.price-adjust-card { margin-top:var(--fid-px-12); border:var(--fid-px-1) solid var(--fid-frame); border-radius:var(--fid-px-10); background:var(--color-surface); overflow:hidden; }
+.price-adjust-row { display:flex; align-items:center; justify-content:space-between; gap:var(--fid-px-12); padding:var(--fid-px-10) var(--fid-px-14); border-bottom:var(--fid-px-1) solid var(--fid-frame); }
+.price-adjust-head { display:flex; flex-wrap:wrap; align-items:baseline; gap:var(--fid-px-4) var(--fid-px-8); min-width:0; }
+.price-adjust-label { font-size:var(--fid-px-13); font-weight:600; color:var(--fid-ink); }
+.price-adjust-hint { font-size:var(--fid-px-12); color:var(--fid-quiet); }
+.price-adjust-ctrl { display:flex; align-items:center; gap:var(--fid-px-10); flex:none; }
+.price-shipping-input { width:var(--fid-px-128) !important; text-align:center; }
+.price-adjust-val { min-width:var(--fid-px-74); text-align:right; font-size:var(--fid-px-13p5); font-weight:600; font-variant-numeric:tabular-nums; color:var(--fid-quiet); }
+.price-adjust-val.is-shipping-pos { color:var(--fid-ink); }
+.price-adjust-val.is-discount { color:#059669; }
+.price-adjust-coupons { padding:var(--fid-px-10) var(--fid-px-14); border-bottom:var(--fid-px-1) solid var(--fid-frame); display:flex; flex-direction:column; gap:var(--fid-px-8); }
+.price-adjust-coupons-head { display:flex; align-items:center; justify-content:space-between; gap:var(--fid-px-10); }
+.price-coupon-empty { margin:0; font-size:var(--fid-px-12); color:var(--fid-quiet); }
+.price-coupon-list { display:flex; flex-direction:column; gap:var(--fid-px-8); }
+.price-coupon-row { display:grid; grid-template-columns:minmax(var(--fid-px-130),1.4fr) var(--fid-px-104) minmax(var(--fid-px-92),.9fr) var(--fid-px-74) auto; align-items:center; gap:var(--fid-px-8); }
+.price-coupon-row .fid-input, .price-coupon-row .fid-select { width:100%; min-width:0; }
+.price-coupon-val { text-align:center; }
+.price-quote .fid-input.is-invalid { border-color:#ef4444; background:#fef2f2; }
+.price-confirm-summary { display:flex; align-items:center; justify-content:space-between; gap:var(--fid-px-12); padding:var(--fid-px-11) var(--fid-px-14); background:#f8fafc; }
+.price-summary-left { display:flex; flex-direction:column; gap:var(--fid-px-2); min-width:0; }
+.price-summary-breakdown { font-size:var(--fid-px-12p5); color:var(--fid-quiet); font-variant-numeric:tabular-nums; }
+.price-summary-warn { font-size:var(--fid-px-12); color:#d97706; font-weight:500; }
+.price-summary-total { display:flex; align-items:baseline; gap:var(--fid-px-10); flex:none; margin-left:auto; }
+.price-summary-total span { font-size:var(--fid-px-13); color:var(--fid-quiet); font-weight:600; }
+.price-summary-total strong { font-size:var(--fid-px-18); font-weight:700; color:var(--fid-ink); font-variant-numeric:tabular-nums; }
+@media(max-width:760px) {
+  .price-adjust-row { flex-direction:column; align-items:stretch; }
+  .price-adjust-ctrl { justify-content:space-between; }
+  .price-coupon-row { grid-template-columns:1fr 1fr; }
+  .price-coupon-row .price-coupon-name { grid-column:1 / -1; }
+  .price-confirm-summary { flex-direction:column; align-items:flex-end; }
+}
 /* Where the conversation is narrow the button shows its icon only, and stands close to its neighbours. */
 @media(max-width:1000px) {
   .price-quote-button { margin-left:0; padding:var(--fid-px-2) var(--fid-px-4); }

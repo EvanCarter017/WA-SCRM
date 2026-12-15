@@ -18,7 +18,7 @@
   const PRICE_QUOTE_ROWS = 50;
   const PRICE_MATCH_VISIBLE = 3;
   const priceMatchExpanded = new Set();
-  const priceView = { query: '', quote: '', pending: null, picked: [], source: 'shared', quoteList: null };
+  const priceView = { query: '', quote: '', pending: null, picked: [], shipping: '', shippingBadInput: false, coupons: [], source: 'shared', quoteList: null };
   ui.pageSizes.prices ||= 20;
 
   // Personal override of this sub-site, and universal team price list published on master (personal overrides shared).
@@ -122,10 +122,40 @@
     const seen = new Set(items.map(item => priceHeaderCurrency(list.columns.prices[item.at] || '')));
     return seen.size > 1;
   };
+  const priceShippingValid = raw => raw === '' || /^\d+(\.\d+)?$/.test(raw);
+  const priceShippingShowInvalid = () => Boolean(priceView.shippingBadInput) || !priceShippingValid(priceView.shipping);
+  const priceShippingNumber = raw => (priceView.shippingBadInput ? NaN : (raw === '' ? 0 : (priceShippingValid(raw) ? Number(Number(raw).toFixed(2)) : NaN)));
+  const priceCouponValid = c => Boolean(c) && !c.badInput && (c.mode === 'amount' || c.mode === 'percent') && /^\d+(\.\d+)?$/.test(String(c.value ?? '')) && (c.mode !== 'percent' || Number(c.value) <= 100);
+  const priceCouponShowInvalid = c => Boolean(c) && (Boolean(c.badInput) || (String(c.value ?? '') !== '' && !priceCouponValid(c)));
+  const priceCouponAmount = (c, subtotal) => {
+    if (!priceCouponValid(c) || !Number.isFinite(subtotal)) return NaN;
+    const v = Number(c.value);
+    if (c.mode === 'percent') return Number(((subtotal * v) / 100).toFixed(2));
+    return Number(v.toFixed(2));
+  };
+  const priceSubtotalNumber = (list, items) => {
+    if (!items.length || !items.every(priceValid) || priceMixedCurrencies(list, items)) return NaN;
+    return items.reduce((acc, item) => acc + Math.round(priceAmount(item) * 10000), 0) / 10000;
+  };
+  const priceQuoteSummary = (list, items) => {
+    const subtotal = priceSubtotalNumber(list, items);
+    if (!Number.isFinite(subtotal)) return { valid: false, subtotal: NaN, shipping: NaN, discount: NaN, total: NaN, clamped: false, hasAdjust: false, coupons: [] };
+    const shipping = priceShippingNumber(priceView.shipping);
+    const coupons = priceView.coupons.map(c => ({ ...c, amount: priceCouponAmount(c, subtotal) }));
+    if (!Number.isFinite(shipping) || coupons.some(c => !Number.isFinite(c.amount))) {
+      return { valid: false, subtotal, shipping, discount: NaN, total: NaN, clamped: false, hasAdjust: false, coupons };
+    }
+    const discount = coupons.reduce((acc, c) => acc + Math.round(c.amount * 10000), 0) / 10000;
+    const rawTotal = (Math.round(subtotal * 10000) + Math.round(shipping * 10000) - Math.round(discount * 10000)) / 10000;
+    const clamped = rawTotal < 0;
+    const total = clamped ? 0 : rawTotal;
+    const hasAdjust = shipping > 0 || coupons.some(c => c.amount > 0);
+    return { valid: true, subtotal, shipping, discount, total, clamped, hasAdjust, coupons };
+  };
   const priceTotalText = (list, items) => {
-    if (!items.length || !items.every(priceValid) || priceMixedCurrencies(list, items)) return '—';
-    const sum = items.reduce((acc, item) => acc + Math.round(priceAmount(item) * 10000), 0) / 10000;
-    return priceShown(list, items[0].at, priceFigure(sum));
+    const sum = priceQuoteSummary(list, items);
+    if (!sum.valid) return '—';
+    return priceShown(list, items[0].at, priceFigure(sum.total));
   };
 
   // ---- page: #prices (价格表) ----
@@ -288,7 +318,7 @@
   }
   function priceQuoteOpen() {
     if (!selectedCustomer() || !$('#composer-text')) return;
-    Object.assign(priceView, { quote: '', picked: [], source: priceList() ? 'personal' : 'shared' });
+    Object.assign(priceView, { quote: '', picked: [], shipping: '', shippingBadInput: false, coupons: [], source: priceList() ? 'personal' : 'shared' });
     priceView.quoteList = activeQuoteList();
     priceQuoteShow();
     const before = window.WA_SITE?.shared?.version ?? -1;
@@ -297,7 +327,7 @@
       if (!$('#dialog')?.open || !$('#price-quote-rows') || priceView.picked.length > 0) return;
       if (priceView.source === 'personal' && priceList()) return;
       const keepSource = priceList() ? 'personal' : 'shared';
-      Object.assign(priceView, { picked: [], source: keepSource });
+      Object.assign(priceView, { picked: [], shipping: '', shippingBadInput: false, coupons: [], source: keepSource });
       priceView.quoteList = activeQuoteList();
       priceQuoteShow();
     });
@@ -311,11 +341,16 @@
     }
   });
   // The confirm window (plan 080): the ticked products in the order ticked, each with its quantity, its unit price
-  // — and, when the list has several price columns, the column — its amount, and the total.
-  function priceConfirmOpen() {
+  // — and, when the list has several price columns, the column — its amount, editable shipping, custom coupons, and total.
+  function priceConfirmOpen(focusSelector = '') {
     const list = priceQuoteList();
     priceView.picked = priceView.picked.filter(item => list?.rows[item.row]?.prices[item.at]);
-    const items = priceView.picked, several = list && list.columns.prices.length > 1, ready = items.length > 0 && items.every(priceValid);
+    const items = priceView.picked, several = list && list.columns.prices.length > 1;
+    const mixed = priceMixedCurrencies(list, items);
+    const sum = priceQuoteSummary(list, items);
+    const ready = items.length > 0 && items.every(priceValid) && (mixed || sum.valid);
+    const sampleAt = items[0]?.at ?? 0;
+    const fmt = n => (Number.isFinite(n) && list ? priceShown(list, sampleAt, priceFigure(n)) : '—');
     const rows = items.map((item, i) => {
       const entry = list.rows[item.row];
       const columns = several ? `<select class="fid-select" data-price-tier="${i}" aria-label="价格列">${entry.prices.map((value, at) => (value ? option(String(at), `${priceColumnName(list.columns.prices[at]) || `价格 ${at + 1}`}：${priceShown(list, at, value)}`, String(item.at)) : '')).join('')}</select>` : '';
@@ -325,16 +360,108 @@
         <td id="price-amount-${i}">${esc(priceValid(item) ? priceShown(list, item.at, priceFigure(priceAmount(item))) : '—')}</td>
         <td>${fidButton('删除', 'priceDrop', '', 'slim', fidActionID(String(i)))}</td></tr>`;
     }).join('');
+    const subtotalText = Number.isFinite(sum.subtotal) ? fmt(sum.subtotal) : '—';
+    const shippingBad = priceShippingShowInvalid();
+    const shippingValid = !shippingBad;
+    const shippingNum = priceShippingNumber(priceView.shipping);
+    const shippingShown = !mixed && shippingValid ? (shippingNum > 0 ? `+${fmt(shippingNum)}` : fmt(0)) : '—';
+    const couponRows = priceView.coupons.map((c, i) => {
+      const cBad = priceCouponShowInvalid(c);
+      const cAmt = Number.isFinite(sum.subtotal) ? priceCouponAmount(c, sum.subtotal) : NaN;
+      const cShown = !mixed && Number.isFinite(cAmt) ? (cAmt > 0 ? `-${fmt(cAmt)}` : fmt(0)) : '—';
+      const badClass = cBad ? ' is-invalid' : '';
+      return `<div class="price-coupon-row" data-price-coupon-row="${i}">
+        <input type="text" class="fid-input price-coupon-name" data-price-coupon-name="${i}" maxlength="40" placeholder="券名/码（选填，如 VIP10）" value="${esc(c.name)}" aria-label="优惠券名称" ${mixed ? 'disabled' : ''}>
+        <select class="fid-select price-coupon-mode" data-price-coupon-mode="${i}" aria-label="优惠方式" ${mixed ? 'disabled' : ''}>
+          ${option('amount', '立减金额', c.mode)}${option('percent', '折扣 (%)', c.mode)}
+        </select>
+        <input type="number" class="fid-input price-coupon-val${badClass}" min="0" ${c.mode === 'percent' ? 'max="100"' : ''} step="any" inputmode="decimal" data-price-coupon-val="${i}" placeholder="${c.mode === 'percent' ? '折扣 %（如 10）' : '填写优惠额度'}" value="${esc(c.value)}" aria-label="优惠额度"${cBad ? ' aria-invalid="true"' : ''} ${mixed ? 'disabled' : ''}>
+        <span class="price-adjust-val is-discount" id="price-coupon-shown-${i}">${esc(cShown)}</span>
+        ${fidButton('删除', 'priceCouponDrop', '', 'slim', fidActionID(String(i)))}
+      </div>`;
+    }).join('');
+    const breakdownParts = [];
+    if (sum.valid && sum.hasAdjust) {
+      breakdownParts.push(`小计 ${fmt(sum.subtotal)}`);
+      if (sum.shipping > 0) breakdownParts.push(`运费 +${fmt(sum.shipping)}`);
+      if (sum.discount > 0) breakdownParts.push(`优惠 -${fmt(sum.discount)}`);
+    }
     const total = priceTotalText(list, items);
+    const adjustHTML = `<div class="price-adjust-card">
+      <div class="price-adjust-row is-shipping">
+        <div class="price-adjust-head"><label class="price-adjust-label" for="price-shipping-input">运费</label><span class="price-adjust-hint">${mixed ? '多币种报价暂不支持运费合计' : '选填，留空或填 0 不计入'}</span></div>
+        <div class="price-adjust-ctrl">
+          <input type="number" class="fid-input price-shipping-input${shippingBad ? ' is-invalid' : ''}" id="price-shipping-input" min="0" step="any" inputmode="decimal" placeholder="0" value="${esc(priceView.shipping)}" aria-label="运费"${shippingBad ? ' aria-invalid="true"' : ''} ${mixed ? 'disabled' : ''}>
+          <span class="price-adjust-val${shippingNum > 0 ? ' is-shipping-pos' : ''}" id="price-shipping-shown">${esc(shippingShown)}</span>
+        </div>
+      </div>
+      <div class="price-adjust-coupons">
+        <div class="price-adjust-coupons-head">
+          <div class="price-adjust-head"><span class="price-adjust-label">优惠券</span><span class="price-adjust-hint">支持自定义添加立减金额或百分比折扣</span></div>
+          ${fidButton('+ 添加优惠券', 'priceCouponAdd', '', 'slim', mixed ? 'disabled' : '')}
+        </div>
+        ${couponRows ? `<div class="price-coupon-list">${couponRows}</div>` : '<p class="price-coupon-empty">暂无优惠券，点击右侧「+ 添加优惠券」添加并填写优惠额度</p>'}
+      </div>
+      <div class="price-confirm-summary">
+        <div class="price-summary-left">
+          <span class="price-summary-breakdown" id="price-confirm-breakdown">${esc(breakdownParts.join(' · '))}</span>
+          <span class="price-summary-warn" id="price-confirm-clamp" ${sum.clamped ? '' : 'hidden'}>优惠总额已超订单金额，合计按 0 计</span>
+        </div>
+        <div class="price-summary-total"><span>合计</span><strong id="price-confirm-total">${esc(total)}</strong></div>
+      </div>
+    </div>`;
     fidDialog('确认报价', `<div class="modal-body price-quote">${items.length
-      ? `<div class="fid-table-scroll"><table class="fid-table price-confirm-table"><colgroup><col><col><col><col><col></colgroup><thead><tr><th scope="col">产品</th><th scope="col">数量</th><th scope="col">单价</th><th scope="col">金额</th><th scope="col"><span class="sr-only">删除</span></th></tr></thead><tbody>${rows}</tbody><tfoot><tr><th scope="row" colspan="3">合计</th><td id="price-confirm-total">${esc(total)}</td><td></td></tr></tfoot></table></div>
-      <p class="price-note">数量与单价可以修改，金额与合计随之计算。放入消息框后不会自动发送。</p>`
+      ? `<div class="fid-table-scroll"><table class="fid-table price-confirm-table"><colgroup><col><col><col><col><col></colgroup><thead><tr><th scope="col">产品</th><th scope="col">数量</th><th scope="col">单价</th><th scope="col">金额</th><th scope="col"><span class="sr-only">删除</span></th></tr></thead><tbody>${rows}</tbody><tfoot><tr><th scope="row" colspan="3">商品小计</th><td id="price-confirm-subtotal">${esc(subtotalText)}</td><td></td></tr></tfoot></table></div>
+      ${adjustHTML}
+      <p class="price-note">数量、单价、运费与优惠券均可编辑，合计实时计算并在生成报价时一并计入。放入消息框后不会自动发送。</p>`
       : '<div class="price-quote-empty"><p>没有选中的产品</p></div>'}</div>`, `${fidButton('返回列表', 'priceBack')}${fidButton('放入消息框', 'priceInsert', '', 'blue', `id="price-confirm-insert" ${ready ? '' : 'disabled'}`)}${fidButton('取 消', 'close')}`, true);
+    if (focusSelector) $(focusSelector)?.focus();
   }
-  // The amounts, the total and 放入消息框 follow what is typed in the confirm window.
+  // The amounts, shipping, coupons, total and 放入消息框 follow what is typed in the confirm window.
   function priceConfirmTotals() {
-    const list = priceQuoteList(), items = priceView.picked, ready = items.length > 0 && items.every(priceValid);
+    const list = priceQuoteList(), items = priceView.picked;
+    const mixed = priceMixedCurrencies(list, items);
+    const sum = priceQuoteSummary(list, items);
+    const ready = items.length > 0 && items.every(priceValid) && (mixed || sum.valid);
+    const sampleAt = items[0]?.at ?? 0;
+    const fmt = n => (Number.isFinite(n) && list ? priceShown(list, sampleAt, priceFigure(n)) : '—');
     items.forEach((item, i) => { const cell = $(`#price-amount-${i}`); if (cell) cell.textContent = priceValid(item) ? priceShown(list, item.at, priceFigure(priceAmount(item))) : '—'; });
+    const subCell = $('#price-confirm-subtotal');
+    if (subCell) subCell.textContent = Number.isFinite(sum.subtotal) ? fmt(sum.subtotal) : '—';
+    const shipInput = $('#price-shipping-input'), shipCell = $('#price-shipping-shown');
+    const shipBad = priceShippingShowInvalid(), shipOk = !shipBad, shipNum = priceShippingNumber(priceView.shipping);
+    if (shipInput) {
+      shipInput.classList.toggle('is-invalid', shipBad);
+      if (shipBad) shipInput.setAttribute('aria-invalid', 'true');
+      else shipInput.removeAttribute('aria-invalid');
+    }
+    if (shipCell) {
+      shipCell.textContent = !mixed && shipOk ? (shipNum > 0 ? `+${fmt(shipNum)}` : fmt(0)) : '—';
+      shipCell.classList.toggle('is-shipping-pos', !mixed && shipOk && shipNum > 0);
+    }
+    priceView.coupons.forEach((c, i) => {
+      const valInput = $(`[data-price-coupon-val="${i}"]`), cell = $(`#price-coupon-shown-${i}`);
+      const cBad = priceCouponShowInvalid(c);
+      if (valInput) {
+        valInput.classList.toggle('is-invalid', cBad);
+        if (cBad) valInput.setAttribute('aria-invalid', 'true');
+        else valInput.removeAttribute('aria-invalid');
+      }
+      const amt = Number.isFinite(sum.subtotal) ? priceCouponAmount(c, sum.subtotal) : NaN;
+      if (cell) cell.textContent = !mixed && Number.isFinite(amt) ? (amt > 0 ? `-${fmt(amt)}` : fmt(0)) : '—';
+    });
+    const breakdown = $('#price-confirm-breakdown');
+    if (breakdown) {
+      const parts = [];
+      if (sum.valid && sum.hasAdjust) {
+        parts.push(`小计 ${fmt(sum.subtotal)}`);
+        if (sum.shipping > 0) parts.push(`运费 +${fmt(sum.shipping)}`);
+        if (sum.discount > 0) parts.push(`优惠 -${fmt(sum.discount)}`);
+      }
+      breakdown.textContent = parts.join(' · ');
+    }
+    const clampWarn = $('#price-confirm-clamp');
+    if (clampWarn) clampWarn.hidden = !sum.clamped;
     const total = $('#price-confirm-total');
     if (total) total.textContent = priceTotalText(list, items);
     const button = $('#price-confirm-insert');
@@ -370,6 +497,9 @@
       if (priceView.source === src) return;
       priceView.source = src;
       priceView.picked = [];
+      priceView.shipping = '';
+      priceView.shippingBadInput = false;
+      priceView.coupons = [];
       priceView.quoteList = activeQuoteList();
       priceQuoteShow();
     },
@@ -380,16 +510,42 @@
       priceView.picked.splice(Number(id), 1);
       priceConfirmOpen();
     },
-    // Puts one line per product — "Product Alpha PRDA01: $40 x 10 = $400" — and the total at the end of the message
-    // box, in the order the products were ticked (plan 080). The message is not sent.
+    priceCouponAdd: () => {
+      priceView.coupons.push({ name: '', mode: 'amount', value: '', badInput: false });
+      priceConfirmOpen(`[data-price-coupon-name="${priceView.coupons.length - 1}"]`);
+    },
+    priceCouponDrop: id => {
+      priceView.coupons.splice(Number(id), 1);
+      priceConfirmOpen();
+    },
+    // Puts one line per product — "Product Alpha PRDA01: $40 x 10 = $400" — optional shipping & coupons, and the total
+    // at the end of the message box, in the order the products were ticked (plan 080). The message is not sent.
     priceInsert: () => {
       const list = priceQuoteList(), box = $('#composer-text'), items = priceView.picked;
+      const mixed = priceMixedCurrencies(list, items);
+      const sum = priceQuoteSummary(list, items);
       if (!list || !box || !items.length || !items.every(item => priceValid(item) && list.rows[item.row]?.prices[item.at])) return;
+      if (!mixed && !sum.valid) return;
       const lines = items.map(item => `${priceLine(list, list.rows[item.row], item.at, priceUnitFigure(Number(item.price)))} x ${Number(item.qty)} = ${priceShown(list, item.at, priceFigure(priceAmount(item)))}`);
       const total = priceTotalText(list, items);
+      if (sum.valid && sum.hasAdjust) {
+        const fmt = n => priceShown(list, items[0].at, priceFigure(n));
+        lines.push(`Subtotal: ${fmt(sum.subtotal)}`);
+        if (sum.shipping > 0) lines.push(`Shipping: ${fmt(sum.shipping)}`);
+        for (const cp of sum.coupons) {
+          if (!(cp.amount > 0)) continue;
+          const tag = String(cp.name || '').trim();
+          const pct = cp.mode === 'percent' ? `${priceUnitFigure(Number(cp.value))}% off` : '';
+          const detail = [tag, pct].filter(Boolean).join(', ');
+          lines.push(`${detail ? `Coupon (${detail})` : 'Coupon'}: -${fmt(cp.amount)}`);
+        }
+      }
       if (total !== '—') lines.push(`Total: ${total}`);
       close();
       priceView.picked = [];
+      priceView.shipping = '';
+      priceView.shippingBadInput = false;
+      priceView.coupons = [];
       priceView.quoteList = null;
       const before = box.value.replace(/\s+$/, '');
       box.value = (before ? before + '\n' : '') + lines.join('\n');
@@ -428,6 +584,20 @@
       if (!item) return;
       item[input.dataset.priceQty !== undefined ? 'qty' : 'price'] = input.value.trim();
       priceConfirmTotals();
+    } else if (input.id === 'price-shipping-input') {
+      priceView.shippingBadInput = Boolean(input.validity?.badInput);
+      priceView.shipping = input.value.trim();
+      priceConfirmTotals();
+    } else if (input.dataset.priceCouponName !== undefined) {
+      const c = priceView.coupons[Number(input.dataset.priceCouponName)];
+      if (!c) return;
+      c.name = input.value;
+    } else if (input.dataset.priceCouponVal !== undefined) {
+      const c = priceView.coupons[Number(input.dataset.priceCouponVal)];
+      if (!c) return;
+      c.badInput = Boolean(input.validity?.badInput);
+      c.value = input.value.trim();
+      priceConfirmTotals();
     }
   });
   // A product ticked or unticked in the list (it starts with quantity 1 and the price of its first price column), or
@@ -444,5 +614,16 @@
       if (!value) return;
       Object.assign(item, { at, price: priceUnitFigure(priceNumber(value)) });
       priceConfirmOpen();
+    } else if (input.dataset?.priceCouponMode !== undefined) {
+      const idx = Number(input.dataset.priceCouponMode), c = priceView.coupons[idx];
+      if (!c) return;
+      c.mode = input.value === 'percent' ? 'percent' : 'amount';
+      const valInput = $(`[data-price-coupon-val="${idx}"]`);
+      if (valInput) {
+        valInput.placeholder = c.mode === 'percent' ? '折扣 %（如 10）' : '填写优惠额度';
+        if (c.mode === 'percent') valInput.setAttribute('max', '100');
+        else valInput.removeAttribute('max');
+      }
+      priceConfirmTotals();
     }
   });

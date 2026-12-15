@@ -659,6 +659,9 @@ for (const required of ['<input type="checkbox" data-price-pick="${row}" ${picke
   assert(pricePage.includes(required) && appJs.includes(required), `the quote dialog must tick products and confirm quantities and prices: ${required.slice(0, 60)}`);
 }
 assert(!pricePage.includes('pricePick: id =>') && !pricePage.includes('data-action="pricePick"') && !pricePage.includes('data-action="priceInsert" data-id='), 'a price is not clicked to tick it or to put it in at once any more');
+for (const required of ['id="price-shipping-input"', 'priceCouponAdd', 'priceCouponDrop', 'data-price-coupon-name="${i}"', 'data-price-coupon-mode="${i}"', 'data-price-coupon-val="${i}"', 'priceQuoteSummary', 'lines.push(`Shipping: ${fmt(sum.shipping)}`);']) {
+  assert(pricePage.includes(required) && appJs.includes(required), `the quote confirm dialog must support editable shipping and custom coupons: ${required}`);
+}
 // The translation shortcut (plans 060 and 062): set under a gear beside the customer's language by pressing it —
 // any key, any combination, or modifier keys on their own; in the message box it translates what was typed and
 // shows it above the box. It is caught before the page's own handling of Enter, so that a shortcut with Enter
