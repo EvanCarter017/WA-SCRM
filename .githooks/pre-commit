@@ -1,0 +1,57 @@
+#!/usr/bin/env node
+const fs = require('node:fs');
+const { execFileSync } = require('node:child_process');
+const { TextDecoder } = require('node:util');
+
+function reject(reason) {
+  console.error(`提交已拦截：${reason} 请按 AGENTS.md 复核当前工作树的 scrm-change.json。`);
+  process.exit(1);
+}
+
+function git(...args) {
+  try {
+    const output = execFileSync('git', args, { stdio: ['ignore', 'pipe', 'pipe'] });
+    return new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(output).replace(/\r?\n$/, '');
+  } catch {
+    reject(`无法执行 git ${args[0]} 或读取其结果。`);
+  }
+}
+
+const recordPath = git('rev-parse', '--git-path', 'scrm-change.json');
+let record;
+try {
+  const content = new TextDecoder('utf-8', { fatal: true }).decode(fs.readFileSync(recordPath));
+  record = JSON.parse(content);
+} catch (error) {
+  reject(error.code === 'ENOENT' ? '缺少变更记录。' : '变更记录无法读取或不是有效的 UTF-8 JSON。');
+}
+
+if (!record || typeof record !== 'object' || Array.isArray(record)) {
+  reject('变更记录必须是 JSON 对象。');
+}
+for (const key of ['authorization', 'upstream', 'downstream', 'verification', 'rollback']) {
+  if (typeof record[key] !== 'string' || !record[key].trim()) {
+    reject(`${key} 必须是非空字符串。`);
+  }
+}
+if (!Array.isArray(record.unresolved) || record.unresolved.length !== 0) {
+  reject('仍有待确认事项或未明确填写 unresolved 空数组。');
+}
+if (record.base !== git('rev-parse', 'HEAD')) {
+  reject('base 与当前 HEAD 不符。');
+}
+if (!Array.isArray(record.files) || record.files.some(file => typeof file !== 'string' || !file)) {
+  reject('files 必须是仓库相对路径数组。');
+}
+const files = new Set(record.files);
+if (files.size !== record.files.length) {
+  reject('files 包含重复路径。');
+}
+const staged = git('diff', '--cached', '--name-only', '--no-renames', '-z', 'HEAD', '--').split('\0');
+staged.pop(); // Git 以 NUL 结束每个路径，未暂存任何路径时输出为空。
+if (files.size !== staged.length || staged.some(file => !files.has(file))) {
+  reject('files 与实际暂存路径不一致，存在越界或遗漏。');
+}
+if (record.tree !== git('write-tree')) {
+  reject('tree 与当前暂存快照不符。');
+}
