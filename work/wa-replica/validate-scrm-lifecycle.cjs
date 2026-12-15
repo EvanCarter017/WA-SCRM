@@ -817,6 +817,29 @@ for (const route of allCrmRoutes) {
 // Main-entry wiring assertions (no dual-track V1/V2 split):
 // 1) Left sidebar Customer List (#customers) embeds unified crm.db table
 assert(crmV2Source.includes('data-crm2-main-customers') && crmV2Source.includes('mountMainCustomerList'), 'MAIN ENTRY GATE: left sidebar Customer List must natively embed crm.db table');
+// Both entries use one responsive standard row and the existing delegated actions.
+{
+  for (const scope of ['agent', 'master']) {
+    assert(crmV2Source.includes(`buildUnifiedToolbarHtml('${scope}')`) &&
+      crmV2Source.includes(`data-crm2-table-body data-crm2-scope="${scope}"`), `Customer list disconnected for ${scope}`);
+  }
+  const standard = crmV2Source.slice(crmV2Source.indexOf('function customerListActions('), crmV2Source.indexOf('function buildPageNumbers('));
+  const table = crmV2Source.slice(crmV2Source.indexOf('function renderUnifiedTableHtml('), crmV2Source.indexOf('const spacePan ='));
+  const wiring = crmV2Source.slice(crmV2Source.indexOf('function renderUnifiedCustomerTables('), crmV2Source.indexOf('function mountMainCustomerList('));
+  assert(table.includes("if (mode === 'standard') return standardCustomerRowHtml(") &&
+    table.includes("mode === 'standard' ? '' : pageItems.length") &&
+    standard.includes('customerListSummary(c)') && standard.includes('customerListMoney(') &&
+    standard.includes('isPiiMasked()') && standard.includes('isCrossIsolated()') &&
+    wiring.includes('renderUnifiedTableHtml(scope, errorMsg)'), 'Customer list must share the same data and restrictions on desktop and mobile');
+  for (const attr of ['data-crm2-open-cid', 'data-crm2-email-cid', 'data-crm2-wa-cid', 'data-crm2-copy', 'data-crm2-pick-status']) {
+    assert(standard.includes(attr) && wiring.includes(`querySelectorAll('[${attr}]')`), `Missing customer list action or listener: ${attr}`);
+  }
+  for (const label of ['联系方式', '客户类型', '商品与来源', '金额', '最近动态']) {
+    assert(table.includes(label), `Missing standard customer column: ${label}`);
+  }
+  assert(builtCss.includes('.crm2-table-scroll.is-list-standard') && builtCss.includes('grid-area:actions') &&
+    builtCss.includes('.crm2-list-action.is-message'), 'Missing responsive customer list actions in app.css');
+}
 // 2) Left sidebar Follow-up Centre (#followups) integrates crm.db automated todos
 assert(crmV2Source.includes('data-crm2-main-followups') && crmV2Source.includes('mountMainFollowups'), 'MAIN ENTRY GATE: left sidebar Follow-up Centre must natively display crm.db automated todos');
 // 3) Storefront one-click jump (#new-customer) syncs into crm.db via /api/crm/customers/resolve-jump
