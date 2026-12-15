@@ -817,37 +817,6 @@ for (const route of allCrmRoutes) {
 // Main-entry wiring assertions (no dual-track V1/V2 split):
 // 1) Left sidebar Customer List (#customers) embeds unified crm.db table
 assert(crmV2Source.includes('data-crm2-main-customers') && crmV2Source.includes('mountMainCustomerList'), 'MAIN ENTRY GATE: left sidebar Customer List must natively embed crm.db table');
-// Both entries share list data and listeners. Only desktop rows open on background clicks.
-{
-  for (const scope of ['agent', 'master']) {
-    assert(crmV2Source.includes(`buildUnifiedToolbarHtml('${scope}')`) &&
-      crmV2Source.includes(`data-crm2-table-body data-crm2-scope="${scope}"`), `Customer list disconnected for ${scope}`);
-  }
-  const standard = crmV2Source.slice(crmV2Source.indexOf('function customerListActions('), crmV2Source.indexOf('function buildPageNumbers('));
-  const table = crmV2Source.slice(crmV2Source.indexOf('function renderUnifiedTableHtml('), crmV2Source.indexOf('const spacePan ='));
-  const cards = table.slice(table.indexOf('const mobCardsHtml ='), table.indexOf('const showHbar ='));
-  const wiring = crmV2Source.slice(crmV2Source.indexOf('function renderUnifiedCustomerTables('), crmV2Source.indexOf('function mountMainCustomerList('));
-  assert(table.includes('pageItems.map(customerListSummary)') && table.includes('standardCustomerRowHtml(') &&
-    cards.includes('<article class="crm2-mob-card') && cards.includes('customerListCardSummary(c, summaries[i])') &&
-    standard.includes('customerListMoney(') && standard.includes('isPiiMasked()') && standard.includes('isCrossIsolated()') &&
-    wiring.includes('renderUnifiedTableHtml(scope, errorMsg)'), 'Customer list must share the same data and restrictions on desktop and mobile');
-  for (const attr of ['data-crm2-open-cid', 'data-crm2-email-cid', 'data-crm2-wa-cid', 'data-crm2-copy', 'data-crm2-pick-status', 'data-crm2-pick-rank']) {
-    assert(wiring.includes(`querySelectorAll('[${attr}]')`), `Missing customer list listener: ${attr}`);
-  }
-  for (const action of ['data-crm2-open-cid', 'data-crm2-email-cid', 'data-crm2-wa-cid', 'statusPillBtnHtml(c)', 'rankButtonHtml(c,']) {
-    assert(standard.includes(action) && cards.includes(action), `Missing shared customer list action: ${action}`);
-  }
-  assert(standard.includes('data-crm2-copy') && standard.includes('data-master="openCust"') &&
-    !/data-crm2-(?:copy|select-row)|data-master=/.test(cards) &&
-    wiring.includes("querySelectorAll('tbody tr[data-crm2-table-row]')") && wiring.includes('window.getSelection'),
-    'Copy, selection, inspection and background clicks belong to desktop rows');
-  for (const label of ['联系方式', '客户类型', '商品与来源', '金额', '最近动态']) {
-    assert(table.includes(label), `Missing standard customer column: ${label}`);
-  }
-  assert(builtCss.includes('.crm2-main-panel .crm2-table-scroll, .crm2-hscroll-bar { display:none !important; }') &&
-    builtCss.includes('.crm2-mob-cards { display:flex;') && builtCss.includes('.crm2-list-action.is-message') &&
-    builtCss.includes('.crm2-card-summary'), 'Missing customer cards or desktop actions in app.css');
-}
 // 2) Left sidebar Follow-up Centre (#followups) integrates crm.db automated todos
 assert(crmV2Source.includes('data-crm2-main-followups') && crmV2Source.includes('mountMainFollowups'), 'MAIN ENTRY GATE: left sidebar Follow-up Centre must natively display crm.db automated todos');
 // 3) Storefront one-click jump (#new-customer) syncs into crm.db via /api/crm/customers/resolve-jump

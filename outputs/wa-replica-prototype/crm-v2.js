@@ -790,12 +790,6 @@
     return Number.isNaN(t) ? 0 : t;
   }
 
-  function listProductTitle(item) {
-    const name = String(item?.title || '').trim();
-    const placeholder = /^(?:[-—–\s\d#]+|(?:未知|未命名)?(?:商品|产品|item|product)\s*[#x×]?\s*\d*|unknown(?: product)?|untitled|default title|n\/a|null|undefined|(?:v\d+_)?(?:lead|coupon)_.*)$/i;
-    return placeholder.test(name) ? '' : name;
-  }
-
   function hasSignal(c, sig) {
     const badges = c.badges || [];
     if (sig === 'logistics_alert') return badges.some((b) => b.kind === 'exception' || b.kind === 'expired') || c.latestFulfillmentStatus === 'exception' || c.latestFulfillmentStatus === 'expired';
@@ -3708,7 +3702,7 @@
     ['converted', '已成交', 'is-ok'],
     ['abandoned_todo', '弃单待催付', 'is-warn'],
     ['has_cart', '有加购', 'is-amber'],
-    ['cross_store', '跨站老客', 'is-blue'],
+    ['cross_store', '跨站老客', 'is-violet'],
     ['logistics_alert', '物流异常', 'is-danger'],
   ];
 
@@ -3750,17 +3744,22 @@
     const visibleSignalDefs = isCrossIsolated()
       ? SIGNAL_KPI_DEFS.filter(([id]) => id !== 'cross_store')
       : SIGNAL_KPI_DEFS;
-    const shortLabels = { all: '全部', converted: '成交', abandoned_todo: '待催付', has_cart: '加购', cross_store: '跨站', logistics_alert: '物流异常', delivered_repurchase: '回访' };
-    const signalTab = (id, label, tone, attrs = '') =>
-      `<button type="button" class="crm2-list-tab ${tone}${state.filter === id ? ' active' : ''}" data-crm2-main-filter="${id}" aria-pressed="${state.filter === id}" ${attrs}><span class="crm2-tab-label">${label}</span><span class="crm2-tab-short">${shortLabels[id]}</span><b data-crm2-sig-cnt="${id}">0</b></button>`;
-    const tierChip = (id) => {
-      const tip = id === 'all'
-        ? ' data-crm2-tip-host data-crm2-tip="全部客户等级" data-crm2-tip-sub="显示 S / A / B / C / D 全部客户"'
-        : ` data-crm2-tip-host data-crm2-tip="${esc(RANK_META[id].label)}" data-crm2-tip-sub="${esc(RANK_META[id].desc)} · 点击筛选" data-crm2-tip-tier="${id}"`;
-      const text = `${id === 'all' ? '全部' : id}<b data-crm2-tier-cnt="${id}">0</b>`;
-      return `<button type="button" class="crm2-list-tier${state.tier === id ? ' active' : ''}" data-crm2-tier="${id}" aria-pressed="${state.tier === id}"${tip}>${text}</button>`;
+    const kpiCardsHtml = visibleSignalDefs.map(([id, lbl, tone]) => `
+      <button type="button" class="crm2-kpi-card ${tone}${state.filter === id ? ' active' : ''}" data-crm2-main-filter="${id}">
+        <span class="crm2-kpi-meta">
+          <span class="crm2-kpi-lbl">${lbl}</span>
+          <strong class="crm2-kpi-val" data-crm2-sig-cnt="${id}">0</strong>
+        </span>
+        <span class="crm2-kpi-dot" aria-hidden="true"></span>
+      </button>
+    `).join('');
+    const tierChip = (id, innerHtml, extraCls = '') => {
+      const tipAttrs = id === 'all'
+        ? ` data-crm2-tip-host data-crm2-tip="全部客户等级" data-crm2-tip-sub="显示 S / A / B / C / D 全部客户"`
+        : (RANK_META[id] ? ` data-crm2-tip-host data-crm2-tip="${esc(RANK_META[id].label)}" data-crm2-tip-sub="${esc(RANK_META[id].desc)} · 点击筛选" data-crm2-tip-tier="${id}"` : '');
+      return `<button type="button" class="crm2-chip ${extraCls}${state.tier === id ? ' active' : ''}" data-crm2-tier="${id}"${tipAttrs}>${innerHtml}<b data-crm2-tier-cnt="${id}">0</b></button>`;
     };
-    const viewBtn = (id, lbl) => `<button type="button" class="crm2-seg-btn${state.viewMode === id ? ' active' : ''}" data-crm2-view="${id}" aria-pressed="${state.viewMode === id}">${lbl}</button>`;
+    const viewBtn = (id, lbl) => `<button type="button" class="crm2-seg-btn${state.viewMode === id ? ' active' : ''}" data-crm2-view="${id}">${lbl}</button>`;
 
     return `
       <div class="crm2-ws-header" data-crm2-ws-header="${scope}">
@@ -3777,21 +3776,12 @@
           <button type="button" class="crm2-btn crm2-btn-primary" data-crm2-main-add>+ 新增客户</button>
         </div>
       </div>
+      <div class="crm2-signal-strip" data-crm2-signal-strip="${scope}">${kpiCardsHtml}</div>
       <div class="crm2-main-toolbar" data-crm2-table-toolbar="${scope}">
-        <div class="crm2-rank-strip">
-          <div class="crm2-signal-strip" data-crm2-signal-strip="${scope}" role="group" aria-label="按客户情况筛选">
-            ${visibleSignalDefs.map(([id, label, tone]) => signalTab(id, label, tone)).join('')}
-            ${signalTab('delivered_repurchase', '已签收待复购', '', 'data-crm2-repurchase-chip hidden')}
-          </div>
-          <div class="crm2-facet-line" role="group" aria-label="按客户等级筛选">
-            <span class="crm2-facet-label">等级</span>
-            ${['all', ...TIERS].map(tierChip).join('')}
-          </div>
-        </div>
         <div class="crm2-main-filter-row">
           <div class="crm2-search-wrap">
             <span class="crm2-search-ico" aria-hidden="true">⌕</span>
-            <input type="text" class="crm2-input crm2-main-search" data-crm2-main-search aria-label="搜索客户" value="${esc(state.q)}" placeholder="${isPiiMasked() ? '搜索姓名 / 订单号 / 手机后4位 / 邮编 / 地址' : '搜索姓名 / 手机 / 邮箱 / 单号'}">
+            <input type="text" class="crm2-input crm2-main-search" data-crm2-main-search value="${esc(state.q)}" placeholder="${isPiiMasked() ? '搜索姓名 / 订单号 / 手机后4位 / 邮编 / 地址' : '搜索姓名 / 手机 / 邮箱 / 单号'}">
             <kbd class="crm2-search-kbd" data-crm2-search-kbd ${state.q ? 'hidden' : ''}>/</kbd>
             <button type="button" class="crm2-search-clear" data-crm2-search-clear aria-label="清空搜索" ${state.q ? '' : 'hidden'}>×</button>
           </div>
@@ -3811,7 +3801,15 @@
           <button type="button" class="crm2-btn crm2-btn-ghost" data-crm2-density-btn data-crm2-tip="切换舒适 / 紧凑行高">${state.density === 'compact' ? '舒适' : '紧凑'}</button>
           <button type="button" class="crm2-btn crm2-reset-btn${hasActiveFilters() ? ' has-filters' : ''}" data-crm2-main-reset>重置</button>
         </div>
-        <div class="crm2-active-tags" data-crm2-active-tags></div>
+        <div class="crm2-rank-strip">
+          <div class="crm2-facet-line">
+            <span class="crm2-facet-label">客户等级</span>
+            ${tierChip('all', '全部')}
+            ${TIERS.map((t) => tierChip(t, `${rankBadgeHtml(t, 'sm')}`, `is-rank-chip is-${t} `)).join('')}
+            <button type="button" class="crm2-chip${state.filter === 'delivered_repurchase' ? ' active' : ''}" data-crm2-main-filter="delivered_repurchase" data-crm2-repurchase-chip hidden>已签收待复购<b data-crm2-sig-cnt="delivered_repurchase">0</b></button>
+          </div>
+          <div class="crm2-active-tags" data-crm2-active-tags></div>
+        </div>
       </div>
     `;
   }
@@ -3875,7 +3873,7 @@
     const pool = state.allCustomers || [];
     const setCnt = (sel, n) => document.querySelectorAll(sel).forEach((el) => {
       el.textContent = String(n);
-      el.classList.toggle('has-num', n > 0);
+      if (el.classList.contains('crm2-kpi-val')) el.classList.toggle('has-num', n > 0);
     });
     setCnt('[data-crm2-tier-cnt="all"]', pool.length);
     for (const t of TIERS) setCnt(`[data-crm2-tier-cnt="${t}"]`, pool.filter((c) => normTier(c.tier) === t).length);
@@ -3891,7 +3889,15 @@
       if (!state.customersLoaded) { el.textContent = '正在加载…'; return; }
       const total = pool.length;
       const shown = state.customers.length;
-      el.textContent = shown === total ? '' : `已筛选 ${shown} / ${total} 位`;
+      const abScope = state.customers.filter((c) => {
+        const t = normTier(c.tier);
+        return t === 'A' || t === 'B';
+      });
+      const abPotSum = abScope.reduce((sum, c) => sum + (Number(c.potentialAmount) || Number(c.abandonedAmount) || Number(c.cartAmount) || 0), 0);
+      const potSuffix = abPotSum > 0 ? ` · A/B 购物车追踪 $${fmtUsdMoney(abPotSum)}` : '';
+      el.textContent = shown === total
+        ? `共 ${total} 位客户${potSuffix} · 长按 Space 可拖动画布`
+        : `已筛选 ${shown} / ${total} 位客户${potSuffix}`;
     });
   }
 
@@ -3953,13 +3959,9 @@
     const cs = container.querySelector('[data-crm2-main-cstatus]'); if (cs) cs.value = state.customerStatus;
     const ch = container.querySelector('[data-crm2-main-channel]'); if (ch) ch.value = state.channel;
     const so = container.querySelector('[data-crm2-main-sort]'); if (so) so.value = state.sort;
-    for (const [attr, key] of [['data-crm2-tier', state.tier], ['data-crm2-main-filter', state.filter], ['data-crm2-view', state.viewMode]]) {
-      container.querySelectorAll(`[${attr}]`).forEach((button) => {
-        const active = button.getAttribute(attr) === key;
-        button.classList.toggle('active', active);
-        button.setAttribute('aria-pressed', String(active));
-      });
-    }
+    container.querySelectorAll('[data-crm2-tier]').forEach((x) => x.classList.toggle('active', x.dataset.crm2Tier === state.tier));
+    container.querySelectorAll('[data-crm2-main-filter]').forEach((x) => x.classList.toggle('active', x.dataset.crm2MainFilter === state.filter));
+    container.querySelectorAll('[data-crm2-view]').forEach((x) => x.classList.toggle('active', x.dataset.crm2View === state.viewMode));
     const dBtn = container.querySelector('[data-crm2-density-btn]');
     if (dBtn) dBtn.textContent = state.density === 'compact' ? '舒适' : '紧凑';
   }
@@ -4084,184 +4086,33 @@
     renderBatchToolbarState();
   }
 
-  function sortThHtml(label, ascKey, descKey, hint = '') {
+  function sortThHtml(label, ascKey, descKey) {
     const isAsc = state.sort === ascKey;
     const isDesc = state.sort === descKey;
     const next = isDesc ? ascKey : (isAsc ? 'default' : descKey);
     const ico = isAsc ? '▲' : isDesc ? '▼' : '⇅';
-    const tip = hint ? ` title="${esc(hint)}" aria-label="${esc(label)}，${esc(hint)}"` : '';
-    return `<button type="button" class="crm2-th-sort${isAsc || isDesc ? ' is-sorted' : ''}" data-crm2-sort-col="${next}"${tip}>${esc(label)}<span class="crm2-sort-ico">${ico}</span></button>`;
+    return `<button type="button" class="crm2-th-sort${isAsc || isDesc ? ' is-sorted' : ''}" data-crm2-sort-col="${next}">${esc(label)}<span class="crm2-sort-ico">${ico}</span></button>`;
   }
 
-  // 只用当前权限范围内的实付、未转化结账和购物车快照。等级可被人工调整，不能用来推算订单。
-  function listTransaction(c) {
-    const spent = Number(c.totalSpent) || 0;
-    const due = Number(c.abandonedAmount) || 0;
-    const cart = Number(c.cartAmount) || 0;
-    const paid = Number(c.paidCount) > 0 || spent > 0;
-    const pending = due > 0 || Number(c.activeAbandonedCount) > 0 || c.badges?.some((b) => b.kind === 'abandoned');
-    const hasCart = hasSignal(c, 'has_cart');
-    return { paid, pending, hasCart, spent, due, cart };
-  }
-
-  function listActivity(c) {
-    return [
-      ['最近联系', c.lastContactAt],
-      ['最近访问', c.lastVisitedAt],
-      ['首次记录', c.firstVisitedAt],
-    ].map(([label, at]) => ({ label, at, stamp: parseMs(at) }))
-      .filter((x) => x.stamp).sort((a, b) => b.stamp - a.stamp)[0];
-  }
-
-  function customerListSummary(c) {
-    const kinds = new Set((c.badges || []).map((b) => b.kind));
-    const transaction = listTransaction(c);
-    const { paid, pending, hasCart } = transaction;
-    let type;
-    // 真实状态由原状态控件显示，摘要只补充不同的信息。
-    if (paid) type = Number(c.paidCount) > 1 ? '复购客户' : c.customerStatus === 'converted' ? '' : '成交客户';
-    else if (pending) type = c.customerStatus === 'abandoned' ? '' : '弃单客户';
-    else if (hasCart) type = '加购客户';
-    else if (c.customerStatus === 'converted' || c.customerStatus === 'abandoned') type = '';
-    else if (normTier(c.tier) === 'A') type = '高意向线索';
-    else if (c.tags?.some((tag) => /^(?:v\d+_)?lead_/i.test(String(tag).trim()))) type = '已留资';
-    else if (c.followedProducts?.some(listProductTitle)) type = '关注线索';
-    else if (c.viewedProducts?.some(listProductTitle)) type = '浏览线索';
-    else if (c.isEmailOnly) type = '邮箱线索';
-    else type = c.customerStatus === 'organic' ? '' : '普通线索';
-
-    let alert = '';
-    if (c.pinRank === 0 || kinds.has('exception') || c.latestFulfillmentStatus === 'exception') alert = '物流异常';
-    else if (c.pinRank === 1 || kinds.has('expired') || c.latestFulfillmentStatus === 'expired') alert = '物流超时';
-    else if (kinds.has('unlinked_payment')) alert = '待绑定付款单';
-    else if (kinds.has('repurchase') && !pending) alert = '签收回访';
-
-    // 商品名可能只是同步时的默认占位，跳过后继续找有名称的商品。
-    const products = [
-      ['加购', hasCart ? c.cartItems : [], c.cartCount],
-      ['已购', c.purchasedProducts, c.purchasedCount],
-      ['关注', c.followedProducts, c.followedCount],
-      ['浏览', c.viewedProducts, c.viewedCount],
-    ];
-    let product = '';
-    let behavior = '';
-    const productTips = [];
-    for (const [label, items, count] of products) {
-      const names = new Set((items || []).map(listProductTitle).filter(Boolean));
-      const total = Number(count || items?.length || 0);
-      if (total > 0) productTips.push(`${label} ${total}${names.size ? '：' + [...names].join('、') : ''}`);
-      if (product || !names.size) continue;
-      product = names.values().next().value;
-      behavior = label + (names.size > 1 && !(count > items.length) ? ` ${names.size} 款` : '');
-    }
-    const source = c.sourceChannel || c.mediaBuyerLabel || '';
-    return { type, alert, product, behavior, source, productTips, activity: listActivity(c), ...transaction,
-      suppressed: c.emailSummary?.suppressed || kinds.has('unsubscribed'),
-      awaiting: Number(c.emailSummary?.awaitingReplyCount) || (kinds.has('email_reply') ? 1 : 0) };
-  }
-
-  function customerListMoney(s, paidCount) {
-    const money = (n) => n > 0 ? `$${fmtUsdMoney(n)}` : '';
-    const paid = money(s.spent) || '$0.00';
-    const due = money(s.due);
-    const cart = money(s.cart);
-    if (s.paid) {
-      const orders = paidCount > 0 ? `${Number(paidCount)} 单` : '';
-      const sub = s.pending ? `待付 ${due}` : s.hasCart ? `购物车 ${cart}` : ['已付', orders].filter(Boolean).join(' · ');
-      return `<strong>${s.pending || s.hasCart ? '已付 ' : ''}${paid}</strong><small class="${s.pending ? 'is-due' : s.hasCart ? '' : 'is-paid'}">${esc(sub)}</small>`;
-    }
-    if (s.pending) return `${due ? `<strong>${due}</strong>` : ''}<small class="is-due">待付款</small>`;
-    if (s.hasCart && cart) return `<strong>${cart}</strong><small>购物车</small>`;
-    return '';
-  }
-
-  const customerListIcons = {
-    profile: '<path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7S2 12 2 12Z"/><circle cx="12" cy="12" r="3"/>',
-    email: '<rect x="2.5" y="4.5" width="19" height="15" rx="2"/><path d="m3 6 9 7 9-7"/>',
-    message: '<path d="M21 11.5a9 9 0 0 1-13.2 8L3 21l1.5-4.8A9 9 0 1 1 21 11.5Z"/><path d="M8 12h.2m3.7 0h.2m3.7 0h.2" stroke-width="2.8"/>',
-  };
-
-  function customerListActions(c, scope) {
-    const action = (kind, attr, label) => `<button type="button" class="crm2-list-action is-${kind}" ${attr}="${esc(c.id)}" aria-label="${label} · ${esc(c.name || '未命名客户')}" title="${label}"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">${customerListIcons[kind]}</svg></button>`;
-    return `<div class="crm2-list-actions">
-      ${scope === 'agent' && c.primaryPhone ? action('message', 'data-crm2-wa-cid', '发送 WhatsApp 消息') : ''}
-      ${c.primaryEmail ? action('email', 'data-crm2-email-cid', '查看邮件往来 / 发邮件') : ''}
-      ${scope === 'master' && c.legacySite && c.legacyCustomerId ? `<button type="button" class="crm2-list-action is-inspect" data-master="openCust" data-id="${esc(c.legacySite)}" data-cid="${esc(c.legacyCustomerId)}" aria-label="巡检客户 · ${esc(c.name || '未命名客户')}" title="巡检客户">巡检</button>` : ''}
-      ${action('profile', 'data-crm2-open-cid', '查看客户档案')}
-    </div>`;
-  }
-
-  const listCountries = new Intl.DisplayNames('zh-CN', { type: 'region' });
-
-  function standardCustomerRowHtml(c, scope, rowCls, chkTd, s) {
-    const country = String(c.address?.country || '').trim();
-    const region = [/^[a-z]{2}$/i.test(country) ? listCountries.of(country.toUpperCase()) : country, c.address?.state].filter(Boolean).join(' · ');
-    const shared = !isCrossIsolated() && !c.crossIsolated;
-    const peers = shared && c.coAgents?.length >= 2
-      ? `<span class="crm2-list-peers" data-crm2-tip-host data-crm2-tip="多人共跟" data-crm2-tip-sub="${esc(c.coAgents.map((a) => a.name || a.siteId).join(' · '))}">共跟 ${c.coAgents.length} 人</span>` : '';
-    const crossStore = shared && c.isCrossStore;
-    const store = crossStore ? '' : c.storeIds?.[0];
-    const location = region && store
-      ? `${esc(region)}<span class="crm2-list-store-id"> · ${esc(store)}</span>`
-      : esc([region, crossStore ? '跨站' : store].filter(Boolean).join(' · '));
-    const nameTip = [c.name || '未命名客户', c.tags?.length && `标签：${c.tags.join('、')}`,
-      c.addressLine && `地址：${c.addressLine}`, c.postalCode && `邮编：${c.postalCode}`].filter(Boolean).join('\n');
-    const stores = shared && c.stores?.length
-      ? c.stores.map((x) => [x.storeId, x.storeDomain].filter(Boolean).join(' '))
-      : shared ? c.storeIds : [store];
-    const productTip = [...s.productTips, c.sourceChannel && `来源：${c.sourceChannel}`,
-      c.mediaBuyerLabel && `投手：${c.mediaBuyerLabel}`, ...(stores || [])].filter(Boolean).join('\n');
-    const visitTip = [c.firstVisitedAt && `首次进站：${fmtShortTime(c.firstVisitedAt)}`,
-      c.lastVisitedAt && `最近复访：${fmtShortTime(c.lastVisitedAt)}`,
-      c.lastContactAt && `最近联系：${fmtShortTime(c.lastContactAt)} ${c.lastContactBy || ''}`].filter(Boolean).join('\n');
-    const contact = (value, label, flags = '') => {
-      if (!value && !flags) return '';
-      const copy = value && !isPiiMasked() && !c.piiMasked
-        ? `<button type="button" class="crm2-copy-mini" data-crm2-copy="${esc(value)}" aria-label="复制${label} ${esc(value)}" title="复制${label}">复制</button>` : '';
-      return `<div class="crm2-contact-line${label === '邮箱' ? ' crm2-list-email' : ''}">
-        <span class="crm2-list-contact" title="${esc(value)}">${esc(value)}</span>${copy}${flags}
-      </div>`;
-    };
-    const productInfo = s.behavior && s.source
-      ? `${esc(s.behavior)}<span class="crm2-list-source"> · ${esc(s.source)}</span>` : esc(s.behavior || s.source);
-    const status = statusPillBtnHtml(c);
-    return `<tr class="${rowCls}" data-crm2-table-row="${esc(c.id)}">
-      ${chkTd}
-      <td class="crm2-sticky-col" title="${esc(nameTip)}">
-        <button type="button" class="crm2-name-link" data-crm2-open-cid="${esc(c.id)}">${esc(c.name || '未命名客户')}</button>
-        ${location || peers ? `<small class="crm2-list-location"><span>${location}</span>${peers}</small>` : ''}
-      </td>
-      <td class="crm2-list-type">
-        <div class="crm2-grade-cell">${rankButtonHtml(c, 'xs')}${s.type ? esc(s.type) : status}</div>
-        <div class="crm2-list-status">${s.type ? status : ''}${customerListAlert(s)}</div>
-      </td>
-      <td class="crm2-list-contacts">${contact(c.primaryPhone, '手机号')}${contact(c.primaryEmail, '邮箱', customerListEmailFlags(s))}</td>
-      <td class="crm2-list-product" title="${esc(productTip)}">${s.product ? `<div>${esc(s.product)}</div>` : ''}${productInfo ? `<small>${productInfo}</small>` : ''}</td>
-      <td class="crm2-list-activity" title="${esc(visitTip)}">${s.activity ? `<time datetime="${esc(s.activity.at)}">${esc(fmtRelShort(s.activity.at))}</time><small>${s.activity.label}</small>` : ''}</td>
-      <td class="crm2-list-money">${customerListMoney(s, c.paidCount)}</td>
-      <td class="crm2-sticky-right">${customerListActions(c, scope)}</td>
-    </tr>`;
-  }
-
-  function customerListAlert(s) {
-    return s.alert ? `<small class="crm2-list-alert${s.alert === '签收回访' ? ' is-followup' : ''}">${s.alert}</small>` : '';
-  }
-
-  function customerListEmailFlags(s) {
-    return [
-      s.suppressed ? '<span class="is-stop">已退订</span>' : '',
-      s.awaiting > 0 ? `<span class="is-reply">待回 ${s.awaiting}</span>` : '',
-    ].join('');
-  }
-
-  function customerListCardSummary(c, s) {
-    const productInfo = [s.behavior, s.source].filter(Boolean).join(' · ');
-    const details = [c.primaryPhone, c.primaryEmail].filter(Boolean).join(' · ');
-    return `<div class="crm2-card-summary">
-      <div class="crm2-list-email">${esc(details)}${customerListEmailFlags(s)}</div>
-      <div class="crm2-list-product">${s.product ? `<div>${esc(s.product)}</div>` : ''}${productInfo ? `<small>${esc(productInfo)}</small>` : ''}</div>
-      <div class="crm2-list-money">${customerListMoney(s, c.paidCount)}</div>
-      <div class="crm2-list-activity">${s.activity ? `${s.activity.label} ${esc(fmtRelShort(s.activity.at))}` : ''}${customerListAlert(s)}</div>
+  function fmtBehaviorSummary(c) {
+    const cart = Number(c.cartCount || (c.cartItems || []).length || 0);
+    const view = Number(c.viewedCount || (c.viewedProducts || []).length || 0);
+    const follow = Number(c.followedCount || (c.followedProducts || []).length || 0);
+    const buy = Number(c.purchasedCount || (c.purchasedProducts || []).length || 0);
+    const cartAmt = Number(c.cartAmount || 0);
+    const tip = (arr, lbl) => (arr && arr.length) ? `${lbl}：${arr.map((x) => x.title).join('、')}` : '';
+    const pills = [
+      cart > 0 ? `<span class="crm2-bpill is-cart" title="${esc(tip(c.cartItems, '购物车商品'))}">加购 ${cart}${cartAmt > 0 ? ` · $${fmtUsdMoney(cartAmt)}` : ''}</span>` : '',
+      buy > 0 ? `<span class="crm2-bpill is-buy" title="${esc(tip(c.purchasedProducts, '购买商品'))}">已购 ${buy}</span>` : '',
+      view > 0 ? `<span class="crm2-bpill is-view" title="${esc(tip(c.viewedProducts, '浏览商品'))}">浏览 ${view}</span>` : '',
+      follow > 0 ? `<span class="crm2-bpill is-follow" title="${esc(tip(c.followedProducts, '关注商品'))}">关注 ${follow}</span>` : '',
+    ].filter(Boolean).join('');
+    const visitText = c.lastVisitedAt
+      ? `复访 ${fmtRelShort(c.lastVisitedAt)}`
+      : c.firstVisitedAt ? `进站 ${fmtRelShort(c.firstVisitedAt)}` : '';
+    return `<div class="crm2-behav-stack">
+      <div class="crm2-behav-pills">${pills || '<span class="crm2-cell-empty">暂无站内足迹</span>'}</div>
+      ${visitText ? `<small class="crm2-cell-sub" title="首次进站：${esc(fmtShortTime(c.firstVisitedAt))}${c.lastVisitedAt ? ' · 最近复访：' + esc(fmtShortTime(c.lastVisitedAt)) : ''}">${esc(visitText)}</small>` : ''}
     </div>`;
   }
 
@@ -4294,12 +4145,12 @@
     if (mode === 'standard') {
       headCells = [
         `<th scope="col" class="crm2-sticky-chk"><input type="checkbox" data-crm2-select-all aria-label="全选本页客户" ${allPageChecked ? 'checked' : ''}></th>`,
-        `<th scope="col" class="crm2-sticky-col">${sortThHtml('客户', 'name_asc', 'name_desc', '按姓名排序')}</th>`,
-        `<th scope="col" class="crm2-list-type">${sortThHtml('客户类型', 'tier_asc', 'tier_desc', '按客户等级排序')}</th>`,
-        `<th scope="col" class="crm2-list-contacts">联系方式</th>`,
-        `<th scope="col" class="crm2-list-product">商品与来源</th>`,
-        `<th scope="col" class="crm2-list-activity">${sortThHtml('最近动态', 'first_visit_asc', 'last_visit_desc', '按最近复访降序、首次进站升序、默认顺序切换')}</th>`,
-        `<th scope="col" class="crm2-list-money">${sortThHtml('金额', 'spent_asc', 'spent_desc', '按累计消费金额排序')}</th>`,
+        `<th scope="col" class="crm2-sticky-col">${sortThHtml('姓名 / 标签', 'name_asc', 'name_desc')}</th>`,
+        `<th scope="col">${sortThHtml('等级 / 状态', 'tier_asc', 'tier_desc')}</th>`,
+        `<th scope="col">联系方式</th>`,
+        `<th scope="col">${crossIso ? '来源 / 邮编' : '来源 / 共跟 / 邮编'}</th>`,
+        `<th scope="col">${sortThHtml('站内行为 / 进站时间', 'first_visit_asc', 'last_visit_desc')}</th>`,
+        `<th scope="col">${sortThHtml('订单 / 消费', 'spent_asc', 'spent_desc')}</th>`,
         `<th scope="col" class="crm2-sticky-right">操作</th>`,
       ];
     } else if (mode === 'behavior') {
@@ -4338,9 +4189,8 @@
       ];
     }
 
-    const summaries = mode === 'standard' ? pageItems.map(customerListSummary) : null;
     const rowsHtml = pageItems.length
-      ? pageItems.map((c, i) => {
+      ? pageItems.map((c) => {
           const isSel = state.selectedIds.has(c.id);
           const isOpen = state.drawerOpen && state.selectedId === c.id;
           const rowCls = [
@@ -4348,13 +4198,13 @@
             isSel ? 'is-selected' : '',
             isOpen ? 'is-active-drawer' : '',
           ].filter(Boolean).join(' ');
-          const chkTd = `<td class="crm2-sticky-chk"><input type="checkbox" data-crm2-select-row="${esc(c.id)}" ${isSel ? 'checked' : ''} aria-label="选择 ${esc(c.name || '未命名客户')}"></td>`;
-          if (mode === 'standard') return standardCustomerRowHtml(c, scope, rowCls, chkTd, summaries[i]);
           const badgeHtml = [
             !crossIso && c.isCrossStore ? '<span class="crm2-pill is-cross">跨站</span>' : '',
             c.isEmailOnly ? '<span class="crm2-pill is-email-sm">仅邮箱</span>' : '',
             ...(c.badges || []).map((b) => `<span class="crm2-pill is-${esc(b.kind)}">${esc(b.text)}</span>`),
           ].filter(Boolean).join('');
+          const inlineTagsHtml = (c.tags || []).slice(0, 2).map((t) => `<span class="crm2-tag-chip" title="${esc(t)}">${esc(t)}</span>`).join('')
+            + ((c.tags || []).length > 2 ? `<small class="crm2-cell-more">+${c.tags.length - 2}</small>` : '');
           const fullTagsHtml = (c.tags || []).length
             ? c.tags.slice(0, 3).map((t) => `<span class="crm2-tag-chip" title="${esc(t)}">${esc(t)}</span>`).join('') + (c.tags.length > 3 ? `<small class="crm2-cell-more">+${c.tags.length - 3}</small>` : '')
             : '<span class="crm2-cell-empty">—</span>';
@@ -4392,12 +4242,13 @@
             ? `<button type="button" class="crm2-btn crm2-btn-sm${!c.primaryPhone ? ' crm2-btn-indigo-soft' : ''}" data-crm2-email-cid="${esc(c.id)}" title="打开邮件往来 / 发邮件">${emAwait ? `邮件(${emAwait})` : '邮件'}</button>`
             : '';
           const opsTd = `<td class="crm2-sticky-right crm2-nowrap"><div class="crm2-row-ops">${waBtn}${emailBtn}${inspectBtn}<button type="button" class="crm2-btn crm2-btn-sm" data-crm2-open-cid="${esc(c.id)}">档案</button></div></td>`;
-          const nameTd = `<td class="crm2-sticky-col">
+          const chkTd = `<td class="crm2-sticky-chk"><input type="checkbox" data-crm2-select-row="${esc(c.id)}" ${isSel ? 'checked' : ''} aria-label="选择 ${esc(c.name)}"></td>`;
+          const nameTd = (showInlineTags) => `<td class="crm2-sticky-col">
             <div class="crm2-cust-cell">
               ${avatarHtml(c)}
               <div class="crm2-cust-info">
                 <button type="button" class="crm2-name-link" data-crm2-open-cid="${esc(c.id)}" title="${esc(c.name || '未命名客户')}">${esc(c.name || '未命名客户')}</button>
-                ${badgeHtml ? `<div class="crm2-row-tags">${badgeHtml}</div>` : ''}
+                ${(badgeHtml || (showInlineTags && inlineTagsHtml)) ? `<div class="crm2-row-tags">${badgeHtml}${showInlineTags ? inlineTagsHtml : ''}</div>` : ''}
               </div>
             </div>
           </td>`;
@@ -4408,10 +4259,41 @@
             ${c.lastContactAt ? `<small class="crm2-cell-sub" title="最近联系：${esc(fmtShortTime(c.lastContactAt))}">${esc(c.lastContactBy || '')} · ${esc(fmtRelShort(c.lastContactAt))}</small>` : ''}
           </td>`;
 
+          if (mode === 'standard') {
+            const addrTxt = c.addressLine ? `<span style="overflow:hidden;text-overflow:ellipsis">${esc(c.addressLine)}</span>` : '';
+            const zipTxt = c.postalCode ? `<span class="crm2-zip-chip" title="邮编">${esc(c.postalCode)}</span>` : '';
+            return `<tr class="${rowCls}" data-crm2-table-row="${esc(c.id)}">
+              ${chkTd}
+              ${nameTd(true)}
+              ${gradeTd}
+              <td>
+                <div class="crm2-contact-stack">
+                  <div class="crm2-contact-line">
+                    <span class="crm2-contact-txt" title="${esc(c.primaryPhone || '')}">${esc(c.primaryPhone || '—')}</span>
+                    ${c.primaryPhone && !piiMasked ? `<button type="button" class="crm2-copy-mini" data-crm2-copy="${esc(c.primaryPhone)}">复制</button>` : ''}
+                  </div>
+                  <div class="crm2-contact-line is-email">
+                    <span class="crm2-contact-txt" title="${esc(c.primaryEmail || '')}">${esc(c.primaryEmail || '—')}</span>
+                    ${c.primaryEmail && !piiMasked ? `<button type="button" class="crm2-copy-mini" data-crm2-copy="${esc(c.primaryEmail)}">复制</button>` : ''}
+                  </div>
+                </div>
+              </td>
+              <td>
+                <div class="crm2-region-stack">
+                  <div class="crm2-row-tags"><strong style="font-size:12px">${esc(c.mediaBuyerLabel || '—')}</strong>${!crossIso && (c.coAgents || []).length >= 2 ? `<span class="crm2-coagent-chip" data-crm2-tip-host data-crm2-tip="多人共跟（${c.coAgents.length}人）" data-crm2-tip-sub="${esc(c.coAgents.map((a) => a.name || a.siteId).join(' · '))}">共跟 ${c.coAgents.length}人</span>` : ''}${storeTags}</div>
+                  ${(zipTxt || addrTxt) ? `<div class="crm2-addr-line" title="${esc((c.addressLine || '') + (c.postalCode ? ' ' + c.postalCode : ''))}">${zipTxt}${addrTxt}</div>` : '<small class="crm2-cell-empty">未采地址</small>'}
+                </div>
+              </td>
+              <td>${fmtBehaviorSummary(c)}</td>
+              ${orderTd}
+              ${opsTd}
+            </tr>`;
+          }
+
           if (mode === 'behavior') {
             return `<tr class="${rowCls}" data-crm2-table-row="${esc(c.id)}">
               ${chkTd}
-              ${nameTd}
+              ${nameTd(false)}
               <td class="crm2-nowrap">${rankButtonHtml(c, isCompact ? 'sm' : 'md')}</td>
               <td>
                 <div><strong>${esc(c.mediaBuyerLabel || '—')}</strong>${!crossIso && (c.coAgents || []).length >= 2 ? ` <span class="crm2-coagent-chip" data-crm2-tip-host data-crm2-tip="多人共跟（${c.coAgents.length}人）" data-crm2-tip-sub="${esc(c.coAgents.map((a) => a.name || a.siteId).join(' · '))}">共跟 ${c.coAgents.length}人</span>` : ''}</div>
@@ -4433,7 +4315,7 @@
           // 'full' — all 12 explicit atomic fields as standalone columns
           return `<tr class="${rowCls}" data-crm2-table-row="${esc(c.id)}">
             ${chkTd}
-            ${nameTd}
+            ${nameTd(false)}
             ${gradeTd}
             <td><div class="crm2-row-tags">${fullTagsHtml}</div></td>
             <td class="crm2-nowrap">
@@ -4467,7 +4349,7 @@
       : `<tr><td colspan="${headCells.length}" class="crm2-empty">没有符合当前筛选条件的客户 · <button type="button" class="crm2-btn crm2-btn-sm" data-crm2-empty-reset>清空筛选</button></td></tr>`;
 
     const mobCardsHtml = pageItems.length
-      ? `<div class="crm2-mob-cards">${pageItems.map((c, i) => `
+      ? `<div class="crm2-mob-cards">${pageItems.map((c) => `
           <article class="crm2-mob-card ${c.pinRank === 0 ? 'is-urgent-red' : c.pinRank === 1 ? 'is-urgent-yellow' : ''}" data-crm2-table-row="${esc(c.id)}">
             <div class="crm2-row-top">
               <div style="display:flex;align-items:center;gap:7px;min-width:0">
@@ -4475,15 +4357,11 @@
                 <strong style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(c.name || '未命名客户')}</strong>
                 ${statusPillBtnHtml(c)}
               </div>
-              ${summaries
-                ? (summaries[i].type ? `<span class="crm2-store-tag">${esc(summaries[i].type)}</span>` : '')
-                : `<span class="crm2-store-tag">${esc(c.mediaBuyerLabel || '未归属')}</span>`}
+              <span class="crm2-store-tag">${esc(c.mediaBuyerLabel || '未归属')}</span>
             </div>
-            ${summaries ? customerListCardSummary(c, summaries[i]) : `
-              <div class="crm2-muted">手机：${esc(c.primaryPhone || '—')} · 邮箱：${esc(c.primaryEmail || '—')}</div>
-              <div class="crm2-muted">地址：${esc(c.addressLine || '—')} · 邮编：${esc(c.postalCode || '—')} · 生日：${esc(c.birthday || '未填')}</div>
-              <div class="crm2-muted">关注 ${c.followedCount || 0} · 加购 ${c.cartCount || 0} · 浏览 ${c.viewedCount || 0} · 已购 ${c.purchasedCount || 0} · ${Number(c.totalSpent || 0) > 0 ? `<strong>$${esc(c.totalSpent)}</strong>` : (Number(c.potentialAmount || 0) > 0 ? `<strong style="color:${normTier(c.tier) === 'A' ? '#c2410c' : '#6d28d9'}">${normTier(c.tier) === 'A' ? '弃单' : '购物车'} $${fmtUsdMoney(c.potentialAmount)}</strong>` : '<strong>$0.00</strong>')}</div>
-            `}
+            <div class="crm2-muted">手机：${esc(c.primaryPhone || '—')} · 邮箱：${esc(c.primaryEmail || '—')}</div>
+            <div class="crm2-muted">地址：${esc(c.addressLine || '—')} · 邮编：${esc(c.postalCode || '—')} · 生日：${esc(c.birthday || '未填')}</div>
+            <div class="crm2-muted">关注 ${c.followedCount || 0} · 加购 ${c.cartCount || 0} · 浏览 ${c.viewedCount || 0} · 已购 ${c.purchasedCount || 0} · ${Number(c.totalSpent || 0) > 0 ? `<strong>$${esc(c.totalSpent)}</strong>` : (Number(c.potentialAmount || 0) > 0 ? `<strong style="color:${normTier(c.tier) === 'A' ? '#c2410c' : '#6d28d9'}">${normTier(c.tier) === 'A' ? '弃单' : '购物车'} $${fmtUsdMoney(c.potentialAmount)}</strong>` : '<strong>$0.00</strong>')}</div>
             <div class="crm2-btn-row" style="margin-top:4px">
               <button type="button" class="crm2-btn crm2-btn-sm crm2-btn-primary" data-crm2-open-cid="${esc(c.id)}">查看档案</button>
               ${scope === 'agent' && c.primaryPhone ? `<button type="button" class="crm2-btn crm2-btn-sm" data-crm2-wa-cid="${esc(c.id)}">发消息</button>` : ''}
@@ -4496,11 +4374,6 @@
     const showHbar = mode !== 'standard';
     const rangeStart = total === 0 ? 0 : startIdx + 1;
     const rangeEnd = Math.min(total, startIdx + pageItems.length);
-    const abPotSum = allFiltered.reduce((sum, c) => {
-      const tier = normTier(c.tier);
-      return tier === 'A' || tier === 'B'
-        ? sum + (Number(c.potentialAmount) || Number(c.abandonedAmount) || Number(c.cartAmount) || 0) : sum;
-    }, 0);
     const pageNums = buildPageNumbers(curPage, totalPages);
     const pageBtnsHtml = totalPages > 1
       ? `<button type="button" class="crm2-page-btn" data-crm2-page="${curPage - 1}" ${curPage <= 1 ? 'disabled' : ''} aria-label="上一页">‹</button>`
@@ -4532,7 +4405,7 @@
         </table>
       </div>
       <div class="crm2-table-foot">
-        <span>显示第 <strong>${rangeStart}–${rangeEnd}</strong> 条，共 <strong>${total}</strong> 位${total !== state.allCustomers.length ? `（总库 ${state.allCustomers.length} 位）` : ''}${abPotSum > 0 ? ` · A/B 购物车追踪 $${fmtUsdMoney(abPotSum)}` : ''}</span>
+        <span>显示第 <strong>${rangeStart}–${rangeEnd}</strong> 条，共 <strong>${total}</strong> 位${total !== state.allCustomers.length ? `（总库 ${state.allCustomers.length} 位）` : ''}</span>
         <div class="crm2-pager-controls">
           <select class="crm2-pager-size" data-crm2-page-size aria-label="每页显示条数">
             ${[25, 50, 100].map((n) => `<option value="${n}" ${state.pageSize === n ? 'selected' : ''}>${n} 条/页</option>`).join('')}
