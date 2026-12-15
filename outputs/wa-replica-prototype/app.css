@@ -4936,12 +4936,12 @@ dialog.crm2-picker-dialog::backdrop { background:rgba(15,23,42,.46); backdrop-fi
 
 .crm2-zip-chip { display:inline-block; padding:0 var(--fid-px-5); border-radius:var(--fid-px-4); background:#f1f5f9; color:#334155; font-size:var(--fid-px-10p5); font-weight:700; font-variant-numeric:tabular-nums; flex:none; }
 
-/* One customer row across both directories and screen sizes. */
+/* Standard desktop row. Mobile uses the same summary inside the existing cards. */
 .crm2-main-table.is-view-standard { table-layout:fixed; font-variant-numeric:tabular-nums; }
 .crm2-main-table.is-view-standard .crm2-sticky-col { width:14.5%; min-width:0; max-width:none; }
 .crm2-main-table.is-view-standard .crm2-sticky-right { width:var(--fid-px-122); min-width:0; }
 .is-view-standard .crm2-list-contacts { width:20%; }
-.is-view-standard .crm2-list-type { width:11.5%; }
+.is-view-standard .crm2-list-type { width:var(--fid-px-136); }
 .is-view-standard .crm2-list-money { width:12%; text-align:right; }
 .is-view-standard .crm2-list-activity { width:11%; text-align:right; }
 .crm2-main-table.is-view-standard tbody td { height:var(--fid-px-64); padding-block:var(--fid-px-6); line-height:var(--fid-px-19); border-color:#e2e8f0; }
@@ -4954,16 +4954,17 @@ dialog.crm2-picker-dialog::backdrop { background:rgba(15,23,42,.46); backdrop-fi
   min-width:0; max-width:100%; white-space:nowrap; overflow:hidden; text-overflow:ellipsis;
 }
 .crm2-list-peers { flex:none; color:#1d4ed8; }
-.crm2-list-email { display:flex; align-items:center; gap:var(--fid-px-6); min-width:0; font-size:var(--fid-px-12); color:#475569; }
+.crm2-contact-line, .crm2-list-email { display:flex; align-items:center; gap:var(--fid-px-4); min-width:0; }
+.crm2-list-email { font-size:var(--fid-px-12); color:#475569; }
 .crm2-list-email .is-stop, .crm2-list-email .is-reply { font-weight:600; white-space:nowrap; color:#991b1b; }
 .crm2-list-email .is-reply { color:#92400e; }
-.crm2-list-contact, .crm2-list-status { display:block; background:none; border:0; padding:0; text-align:left; }
-.crm2-list-contacts > .crm2-list-contact, .crm2-list-email:only-child { font-size:var(--fid-px-13); color:#0f172a; }
+.crm2-list-contact { user-select:text; cursor:text; }
+.crm2-list-contacts .crm2-contact-line:first-child { font-size:var(--fid-px-13); color:#0f172a; }
+.crm2-list-status { display:flex; gap:var(--fid-px-4); align-items:center; }
+.crm2-list-type .crm2-pill { padding:var(--fid-px-1) var(--fid-px-4); flex:none; }
 .crm2-list-money strong { font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace; }
-button.crm2-list-contact:hover, .crm2-list-status:hover { color:#1d4ed8; text-decoration:underline; }
 .crm2-list-type .crm2-grade-cell { font-weight:500; white-space:nowrap; }
-.is-view-standard td .crm2-list-alert { font-weight:600; color:#991b1b; white-space:normal; }
-.crm2-list-type .crm2-grade-cell > div { min-width:0; }
+.is-view-standard td .crm2-list-alert, .crm2-card-summary .crm2-list-alert { font-weight:600; color:#991b1b; font-size:var(--fid-px-11); }
 .crm2-list-money > * { white-space:normal; overflow-wrap:anywhere; }
 .is-view-standard .is-urgent-yellow .crm2-list-alert, .is-view-standard td .is-due { color:#92400e; }
 .is-view-standard td :is(.is-paid, .is-followup) { color:#065f46; }
@@ -5055,16 +5056,18 @@ button.crm2-list-contact:hover, .crm2-list-status:hover { color:#1d4ed8; text-de
 .crm2-bind-check { display:flex; align-items:center; gap:var(--fid-px-6); cursor:pointer; }
 
 @media(min-width:901px) and (max-width:1180px) {
-  .crm2-main-table.is-view-standard .crm2-list-activity { display:none; }
   .crm2-main-table.is-view-standard :is(th, td) { padding-inline:var(--fid-px-4); }
   .crm2-main-table.is-view-standard .crm2-sticky-chk { width:var(--fid-px-26); min-width:var(--fid-px-26); }
   .crm2-main-table.is-view-standard .crm2-sticky-col { left:var(--fid-px-26); }
   .crm2-main-table.is-view-standard .crm2-sticky-right { width:var(--fid-px-106); padding-right:var(--fid-px-4) !important; }
-  .is-view-standard .crm2-list-contacts { width:23%; }
-  .is-view-standard .crm2-list-type, .is-view-standard .crm2-list-money { width:var(--fid-px-100); }
+  .is-view-standard .crm2-list-contacts { width:19%; }
+  .is-view-standard .crm2-list-type { width:var(--fid-px-124); }
+  .is-view-standard .crm2-list-activity { width:var(--fid-px-76); }
+  .crm2-list-type .crm2-pill { padding-inline:var(--fid-px-2); }
+  .crm2-list-contacts .crm2-contact-line { gap:var(--fid-px-2); }
+  .crm2-list-contacts .crm2-copy-mini { padding-inline:var(--fid-px-3); }
   .crm2-list-type .crm2-grade-cell { gap:var(--fid-px-3); font-size:var(--fid-px-12); }
   .crm2-list-type .pwa-rank-readonly { padding:0; }
-  .is-view-standard td .crm2-list-alert { font-size:var(--fid-px-11p5); }
   .crm2-list-store-id { display:none; }
   .crm2-list-money strong { font-size:var(--fid-px-12p5); }
   .crm2-list-actions { gap:var(--fid-px-3); }
@@ -5080,7 +5083,21 @@ button.crm2-list-contact:hover, .crm2-list-status:hover { color:#1d4ed8; text-de
   .is-view-standard td.crm2-list-product small { line-height:var(--fid-px-16); }
   .is-view-standard .crm2-list-money > *, .is-view-standard td .crm2-list-alert { line-height:var(--fid-px-16); }
 }
-@media(min-width:921px) and (max-width:1000px) {
+@media(min-width:901px) and (max-width:1015px) {
+  .crm2-main-table.is-view-standard :is(th, td) { padding-inline:var(--fid-px-2); }
+  .crm2-main-table.is-view-standard .crm2-sticky-col { width:13%; }
+  .crm2-main-table.is-view-standard .crm2-sticky-right { width:var(--fid-px-92); }
+  .is-view-standard .crm2-list-type { width:var(--fid-px-99); }
+  .is-view-standard .crm2-list-contacts { width:19.5%; }
+  .is-view-standard .crm2-list-activity { width:10.5%; }
+  .is-view-standard .crm2-list-money { width:13%; }
+  .is-view-standard .crm2-th-sort, .crm2-list-actions, .crm2-list-status { gap:var(--fid-px-2); }
+  .crm2-list-action { width:var(--fid-px-25); height:var(--fid-px-26); }
+  .crm2-list-action.is-inspect { width:var(--fid-px-32); }
+  .is-view-standard .crm2-name-link, .crm2-list-contacts .crm2-contact-line:first-child { font-size:var(--fid-px-12); }
+  .crm2-list-type .crm2-pill, .is-view-standard td .crm2-list-alert { font-size:var(--fid-px-10p5); }
+  .crm2-list-email .is-stop, .crm2-list-email .is-reply { font-size:var(--fid-px-11); }
+  .crm2-list-money strong { font-size:var(--fid-px-12); }
   .crm2-list-product > div { font-size:var(--fid-px-12); }
   .crm2-list-source { display:none; }
 }
@@ -5100,42 +5117,19 @@ button.crm2-list-contact:hover, .crm2-list-status:hover { color:#1d4ed8; text-de
   .crm2-tab-label { display:none; }
   .crm2-tab-short { display:inline; }
   .crm2-main-panel .crm2-active-tags { margin-left:0; }
-  .crm2-main-panel .crm2-table-scroll:not(.is-list-standard), .crm2-hscroll-bar { display:none !important; }
-  .crm2-main-panel .crm2-table-scroll.is-list-standard,
-  #master .crm2-main-panel .crm2-table-scroll.is-list-standard { overflow:visible; max-height:none; min-height:0; flex:none; }
-  .crm2-main-table.is-view-standard, .is-view-standard :is(thead, tbody) { display:block; }
-  .crm2-main-table.is-view-standard thead tr { display:flex; background:#f8fafc; border-bottom:var(--fid-px-1) solid #e2e8f0; }
-  .crm2-main-table.is-view-standard th:not(.crm2-sticky-chk) { display:none; }
-  .crm2-main-table.is-view-standard th.crm2-sticky-chk { display:flex; gap:var(--fid-px-5); align-items:center; padding-block:var(--fid-px-6); max-width:none; width:auto; margin-left:var(--fid-px-6); border:0; position:static; }
-  .crm2-main-table.is-view-standard th.crm2-sticky-chk::after { content:'全选本页'; }
-  .is-view-standard tr[data-crm2-table-row] {
-    display:grid; align-items:center; gap:var(--fid-px-3) var(--fid-px-7); padding:var(--fid-px-8) var(--fid-px-12); border-bottom:var(--fid-px-1) solid #e2e8f0;
-    grid-template-columns:var(--fid-px-16) minmax(0,1fr) minmax(var(--fid-px-118), 38%);
-    grid-template-areas:'check customer type' 'contacts contacts contacts' 'product product money' 'activity activity actions';
+  .crm2-main-panel .crm2-table-scroll, .crm2-hscroll-bar { display:none !important; }
+  .crm2-card-summary { display:grid; grid-template-columns:minmax(0,1fr) auto; align-items:center; gap:var(--fid-px-4) var(--fid-px-8); font-size:var(--fid-px-13); }
+  .crm2-card-summary .crm2-list-email, .crm2-card-summary .crm2-list-activity {
+    grid-column:1 / -1; display:flex; flex-wrap:wrap; gap:var(--fid-px-4) var(--fid-px-8); overflow-wrap:anywhere; font-size:var(--fid-px-12); color:#475569;
   }
-  .is-view-standard.is-compact tr[data-crm2-table-row] { padding-block:var(--fid-px-5); row-gap:var(--fid-px-1); }
-  .is-view-standard tr.is-selected { background:#eff6ff; }
-  .is-view-standard tr.is-urgent-red { box-shadow:inset var(--fid-px-3) 0 #dc2626; }
-  .is-view-standard tr.is-urgent-yellow { box-shadow:inset var(--fid-px-3) 0 #d97706; }
-  .crm2-main-table.is-view-standard tbody tr[data-crm2-table-row] td {
-    position:static; display:block; padding:0 !important; border:0; box-shadow:none; background:transparent;
-    min-width:0; max-width:none; width:auto; height:auto;
-    line-height:var(--fid-px-18);
-  }
-  .is-view-standard td.crm2-sticky-chk { grid-area:check; }
-  .is-view-standard td.crm2-sticky-col { grid-area:customer; }
-  .is-view-standard td.crm2-list-type { grid-area:type; justify-self:end; }
-  .is-view-standard td.crm2-list-product { grid-area:product; }
-  .is-view-standard td.crm2-list-money { grid-area:money; }
-  .is-view-standard td.crm2-sticky-right { grid-area:actions; }
-  .crm2-main-table.is-view-standard tbody tr[data-crm2-table-row] .crm2-list-contacts {
-    grid-area:contacts; display:flex; flex-wrap:wrap; align-items:center; gap:var(--fid-px-1) var(--fid-px-10);
-  }
-  .is-view-standard td.crm2-list-activity { grid-area:activity; text-align:left; font-size:var(--fid-px-12); color:#475569; }
-  .is-view-standard td.crm2-list-activity small { display:inline; margin-left:var(--fid-px-5); }
-  .crm2-list-action { width:var(--fid-px-36); height:var(--fid-px-36); }
+  .crm2-card-summary .crm2-list-money { grid-column:2; max-width:var(--fid-px-132); text-align:right; }
+  .crm2-card-summary small { display:block; font-size:var(--fid-px-12); color:#64748b; }
+  .crm2-card-summary .is-due { color:#92400e; }
+  .crm2-card-summary .crm2-list-alert.is-followup, .crm2-card-summary .is-paid { color:#065f46; }
+  .crm2-card-summary > :empty { display:none; }
   .crm2-main-panel .crm2-table-foot { padding:var(--fid-px-8); gap:var(--fid-px-6); }
-  .crm2-main-panel .crm2-pager-controls { gap:var(--fid-px-4); }
+  .crm2-main-panel .crm2-pager-controls { gap:var(--fid-px-4); max-width:100%; flex-wrap:nowrap; overflow-x:auto; padding:var(--fid-px-3); }
+  .crm2-main-panel .crm2-pager-controls > * { flex:none; }
   .crm2-batch-dock { bottom:calc(var(--fid-px-62) + env(safe-area-inset-bottom)); width:max-content; gap:var(--fid-px-5); padding:var(--fid-px-8); }
   .crm2-kpi-strip, .crm2-atomic-grid { grid-template-columns:repeat(2, minmax(0,1fr)); }
   .crm2-fp-grid, .crm2-edit-grid, .crm2-bind-checks { grid-template-columns:1fr; }
