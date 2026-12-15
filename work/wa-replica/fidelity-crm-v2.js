@@ -3776,7 +3776,7 @@
           <button type="button" class="crm2-btn crm2-btn-primary" data-crm2-main-add>+ 新增客户</button>
         </div>
       </div>
-      <div class="crm2-signal-strip" data-crm2-signal-strip="${scope}">${kpiCardsHtml}</div>
+      <div class="crm2-signal-strip is-cols-${visibleSignalDefs.length}" data-crm2-signal-strip="${scope}">${kpiCardsHtml}</div>
       <div class="crm2-main-toolbar" data-crm2-table-toolbar="${scope}">
         <div class="crm2-main-filter-row">
           <div class="crm2-search-wrap">
@@ -3873,7 +3873,13 @@
     const pool = state.allCustomers || [];
     const setCnt = (sel, n) => document.querySelectorAll(sel).forEach((el) => {
       el.textContent = String(n);
-      if (el.classList.contains('crm2-kpi-val')) el.classList.toggle('has-num', n > 0);
+      if (el.classList.contains('crm2-kpi-val')) {
+        el.classList.toggle('has-num', n > 0);
+        el.closest('.crm2-kpi-card')?.classList.toggle('is-zero', n === 0);
+      }
+      if (el.hasAttribute('data-crm2-tier-cnt') && el.dataset.crm2TierCnt !== 'all') {
+        el.closest('.crm2-chip')?.classList.toggle('is-zero-tier', n === 0);
+      }
     });
     setCnt('[data-crm2-tier-cnt="all"]', pool.length);
     for (const t of TIERS) setCnt(`[data-crm2-tier-cnt="${t}"]`, pool.filter((c) => normTier(c.tier) === t).length);
@@ -3894,10 +3900,16 @@
         return t === 'A' || t === 'B';
       });
       const abPotSum = abScope.reduce((sum, c) => sum + (Number(c.potentialAmount) || Number(c.abandonedAmount) || Number(c.cartAmount) || 0), 0);
-      const potSuffix = abPotSum > 0 ? ` · A/B 购物车追踪 $${fmtUsdMoney(abPotSum)}` : '';
-      el.textContent = shown === total
-        ? `共 ${total} 位客户${potSuffix} · 长按 Space 可拖动画布`
-        : `已筛选 ${shown} / ${total} 位客户${potSuffix}`;
+      const potChip = abPotSum > 0
+        ? `<span class="crm2-sub-metric" title="A/B 类客户当前待转化弃单与购物车总金额">A/B 购物车追踪 <b>$${esc(fmtUsdMoney(abPotSum))}</b></span>`
+        : '';
+      const countHtml = shown === total
+        ? `<span class="crm2-sub-count">共 <b>${total}</b> 位客户</span>`
+        : `<span class="crm2-sub-count">已筛选 <b>${shown}</b> / ${total} 位客户</span>`;
+      const hintHtml = shown === total
+        ? '<span class="crm2-sub-hint">长按 <kbd class="crm2-kbd">Space</kbd> 可拖动画布</span>'
+        : '';
+      el.innerHTML = `${countHtml}${potChip}${hintHtml}`;
     });
   }
 
@@ -4149,12 +4161,12 @@
       headCells = [
         `<th scope="col" class="crm2-sticky-chk"><input type="checkbox" data-crm2-select-all aria-label="全选本页客户" ${allPageChecked ? 'checked' : ''}></th>`,
         `<th scope="col" class="crm2-sticky-col">${sortThHtml('姓名 / 标签', 'name_asc', 'name_desc')}</th>`,
-        `<th scope="col">国家</th>`,
-        `<th scope="col" class="crm2-grade-head">${sortThHtml('等级', 'tier_asc', 'tier_desc')}</th>`,
-        `<th scope="col">联系方式</th>`,
-        `<th scope="col">${sortThHtml('进站时间', 'first_visit_asc', 'last_visit_desc')}</th>`,
-        `<th scope="col">${sortThHtml('订单 / 购物车价值', 'spent_asc', 'spent_desc')}</th>`,
-        `<th scope="col">最近下单时间</th>`,
+        `<th scope="col" class="crm2-col-country">国家</th>`,
+        `<th scope="col" class="crm2-grade-head crm2-col-grade">${sortThHtml('等级', 'tier_asc', 'tier_desc')}</th>`,
+        `<th scope="col" class="crm2-col-contact">联系方式</th>`,
+        `<th scope="col" class="crm2-col-time">${sortThHtml('进站时间', 'first_visit_asc', 'last_visit_desc')}</th>`,
+        `<th scope="col" class="crm2-col-value">${sortThHtml('订单 / 购物车价值', 'spent_asc', 'spent_desc')}</th>`,
+        `<th scope="col" class="crm2-col-time">最近下单时间</th>`,
         `<th scope="col" class="crm2-sticky-right">操作</th>`,
       ];
     } else if (mode === 'standard') {
@@ -4281,7 +4293,7 @@
               </div>
             </div>
           </td>`;
-          const gradeTd = `<td class="crm2-nowrap"><div class="crm2-grade-cell">${rankButtonHtml(c, isCompact ? 'sm' : 'md')}${isStaffStandard ? '' : statusPillBtnHtml(c)}</div></td>`;
+          const gradeTd = `<td class="crm2-nowrap${isStaffStandard ? ' crm2-col-grade' : ''}"><div class="crm2-grade-cell">${rankButtonHtml(c, isCompact ? 'sm' : 'md')}${isStaffStandard ? '' : statusPillBtnHtml(c)}</div></td>`;
           const orderTd = `<td class="crm2-nowrap crm2-order-col">
             ${orderPrimaryHtml}
             ${(c.activeAbandonedCount || fulfillBadge || potSubBadge) ? `<div class="crm2-row-tags" style="margin-top:3px">${fulfillBadge}${potSubBadge}${c.activeAbandonedCount ? `<span class="crm2-warn-txt">弃单 ${c.activeAbandonedCount} 笔</span>` : ''}</div>` : ''}
@@ -4289,14 +4301,14 @@
           </td>`;
 
           if (mode === 'standard') {
-            const contactTd = `<td>
+            const contactTd = `<td${isStaffStandard ? ' class="crm2-col-contact"' : ''}>
                 <div class="crm2-contact-stack">
                   <div class="crm2-contact-line">
-                    <span class="crm2-contact-txt" title="${esc(c.primaryPhone || '')}">${esc(c.primaryPhone || '—')}</span>
+                    <span class="crm2-contact-txt${c.primaryPhone ? '' : ' crm2-cell-empty'}" title="${esc(c.primaryPhone || '')}">${esc(c.primaryPhone || '—')}</span>
                     ${c.primaryPhone && !piiMasked ? `<button type="button" class="crm2-copy-mini" data-crm2-copy="${esc(c.primaryPhone)}">复制</button>` : ''}
                   </div>
                   <div class="crm2-contact-line is-email">
-                    <span class="crm2-contact-txt" title="${esc(c.primaryEmail || '')}">${esc(c.primaryEmail || '—')}</span>
+                    <span class="crm2-contact-txt${c.primaryEmail ? '' : ' crm2-cell-empty'}" title="${esc(c.primaryEmail || '')}">${esc(c.primaryEmail || '—')}</span>
                     ${c.primaryEmail && !piiMasked ? `<button type="button" class="crm2-copy-mini" data-crm2-copy="${esc(c.primaryEmail)}">复制</button>` : ''}
                   </div>
                 </div>
@@ -4307,28 +4319,37 @@
               const countryLabel = /^[a-z]{2}$/i.test(country) && code !== 'ZZ'
                 ? countryNames?.of(code) || (code === 'US' ? '美国' : country)
                 : country || '—';
-              let valueHtml = '—';
+              const countryHtml = countryLabel === '—'
+                ? '<span class="crm2-cell-empty">—</span>'
+                : `<span class="crm2-country-name" title="${esc(countryLabel)}">${esc(countryLabel)}</span>`;
+              let valueHtml = '';
               if (tierNorm === 'A' || tierNorm === 'B') {
-                const amount = tierNorm === 'A' && abAmt > 0 ? abAmt : cartAmt;
+                const isAbandonedVal = tierNorm === 'A' && abAmt > 0;
+                const amount = isAbandonedVal ? abAmt : cartAmt;
                 if (Number.isFinite(amount) && amount > 0) {
-                  valueHtml = `<span class="crm2-spent-amt">$${esc(fmtUsdMoney(amount))}</span>`;
+                  valueHtml = `<span class="crm2-spent-amt ${isAbandonedVal ? 'is-pot-abandoned' : 'is-pot-cart'}" title="${isAbandonedVal ? 'A类待转化弃单金额（未成交）' : 'B类实时加购车金额（未成交）'}">$${esc(fmtUsdMoney(amount))}</span>`;
                 }
                 if (Number.isSafeInteger(c.cartQuantity) && c.cartQuantity > 0) {
                   const cartTip = c.cartItems?.length ? `购物车商品：${c.cartItems.map((x) => x.title).join('、')}` : '';
-                  valueHtml += `<small class="crm2-cell-sub" title="${esc(cartTip)}">加购 ${esc(c.cartQuantity)} 件</small>`;
+                  valueHtml += `<small class="crm2-cell-sub crm2-cart-qty ${isAbandonedVal ? 'is-ab' : 'is-cart'}" title="${esc(cartTip)}">加购 ${esc(c.cartQuantity)} 件</small>`;
                 }
+                if (!valueHtml) valueHtml = '<span class="crm2-cell-empty">—</span>';
               } else if (c.paidCount > 0) {
-                valueHtml = spentHtml;
+                valueHtml = `<span class="crm2-spent-amt is-paid">$${esc(c.totalSpent || '0.00')}</span> <span class="crm2-order-cnt is-paid">· ${c.paidCount || 0} 单</span>`;
+              } else {
+                valueHtml = '<span class="crm2-cell-empty">—</span>';
               }
+              const firstVisitTxt = fmtShortTime(c.firstVisitedAt);
+              const latestOrderTxt = fmtShortTime(c.latestOrderAt);
               return `<tr class="${rowCls}" data-crm2-table-row="${esc(c.id)}">
                 ${chkTd}
                 ${nameTd(true)}
-                <td><span class="crm2-country-name" title="${esc(countryLabel)}">${esc(countryLabel)}</span></td>
+                <td class="crm2-col-country">${countryHtml}</td>
                 ${gradeTd}
                 ${contactTd}
-                <td class="crm2-time-cell">${esc(fmtShortTime(c.firstVisitedAt))}</td>
-                <td class="crm2-nowrap crm2-order-col">${valueHtml}</td>
-                <td class="crm2-time-cell">${esc(fmtShortTime(c.latestOrderAt))}</td>
+                <td class="crm2-time-cell crm2-col-time">${firstVisitTxt === '—' ? '<span class="crm2-cell-empty">—</span>' : esc(firstVisitTxt)}</td>
+                <td class="crm2-nowrap crm2-order-col crm2-col-value">${valueHtml}</td>
+                <td class="crm2-time-cell crm2-col-time">${latestOrderTxt === '—' ? '<span class="crm2-cell-empty">—</span>' : esc(latestOrderTxt)}</td>
                 ${opsTd}
               </tr>`;
             }
@@ -4630,8 +4651,10 @@
 
   function updateScrollShadows(scroller) {
     if (!scroller) return;
+    const top = scroller.scrollTop > 2;
     const left = scroller.scrollLeft > 4;
     const right = scroller.scrollLeft + scroller.clientWidth < scroller.scrollWidth - 4;
+    scroller.classList.toggle('is-scrolled-top', top);
     scroller.classList.toggle('is-scrolled-left', left);
     scroller.classList.toggle('is-scrolled-right', right);
   }
