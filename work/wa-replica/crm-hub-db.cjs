@@ -192,6 +192,7 @@ function openCrmDb(dbPath) {
       shipped_at TEXT,
       delivered_at TEXT,
       items_json TEXT NOT NULL DEFAULT '[]',
+      pricing_json TEXT NOT NULL DEFAULT '{}',
       shipments_json TEXT NOT NULL DEFAULT '[]',
       related_child_orders_json TEXT NOT NULL DEFAULT '[]',
       shipping_address_json TEXT,
@@ -480,6 +481,7 @@ function openCrmDb(dbPath) {
   if (!ordCols.has('recovery_mail_sent_at')) db.exec(`ALTER TABLE scrm_orders_mirror ADD COLUMN recovery_mail_sent_at TEXT;`);
   if (!ordCols.has('recovery_mail_clicked_at')) db.exec(`ALTER TABLE scrm_orders_mirror ADD COLUMN recovery_mail_clicked_at TEXT;`);
   if (!ordCols.has('recovery_mail_meta_json')) db.exec(`ALTER TABLE scrm_orders_mirror ADD COLUMN recovery_mail_meta_json TEXT NOT NULL DEFAULT '{}';`);
+  if (!ordCols.has('pricing_json')) db.exec(`ALTER TABLE scrm_orders_mirror ADD COLUMN pricing_json TEXT NOT NULL DEFAULT '{}';`);
 
   const fpCols = new Set(db.prepare(`PRAGMA table_info(crm_customer_fingerprints)`).all().map((c) => c.name));
   if (!fpCols.has('dwell_seconds')) db.exec(`ALTER TABLE crm_customer_fingerprints ADD COLUMN dwell_seconds INTEGER NOT NULL DEFAULT 0;`);

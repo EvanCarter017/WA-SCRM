@@ -3158,6 +3158,46 @@ function createCrmHubService(db, opts = {}) {
             }
           : null);
       const nextRecoveryMeta = sanitizeRecoveryMailMeta(incomingRecoveryRaw, prevRecoveryMeta);
+      const prevPricing = existing ? safeJsonParse(existing.pricing_json, {}) : {};
+      const rawPricing = (order.pricing && typeof order.pricing === 'object') ? order.pricing : {};
+      const pickMoney = (...vals) => {
+        for (const v of vals) {
+          if (v === undefined || v === null || v === '') continue;
+          const n = Number(v);
+          if (Number.isFinite(n)) return n.toFixed(2);
+        }
+        return null;
+      };
+      const nextPricing = { ...(prevPricing && typeof prevPricing === 'object' ? prevPricing : {}) };
+      const pSub = pickMoney(rawPricing.subtotal, rawPricing.itemsSubtotal, order.subtotal, order.itemsSubtotal, order.subtotalAmount);
+      const pShip = pickMoney(rawPricing.shippingFee, rawPricing.shipping, rawPricing.shippingAmount, order.shippingFee, order.shippingTotal, order.shippingAmount);
+      const pProt = pickMoney(rawPricing.protectionFee, rawPricing.shippingProtection, rawPricing.insuranceFee, order.protectionFee, order.shippingProtection, order.insuranceFee);
+      const pDisc = pickMoney(rawPricing.discount, rawPricing.discountAmount, order.discount, order.discountTotal, order.discountAmount);
+      const pTax = pickMoney(rawPricing.tax, rawPricing.taxAmount, order.tax, order.taxTotal, order.taxAmount);
+      if (pSub !== null) nextPricing.subtotal = pSub;
+      if (pShip !== null) nextPricing.shippingFee = pShip;
+      if (pProt !== null) nextPricing.protectionFee = pProt;
+      if (pDisc !== null) nextPricing.discount = pDisc;
+      if (pTax !== null) nextPricing.tax = pTax;
+      const pShipMethod = String(rawPricing.shippingMethod ?? order.shippingMethod ?? order.shippingMethodName ?? '').trim();
+      if (pShipMethod) nextPricing.shippingMethod = pShipMethod.slice(0, 160);
+      const pShipDetail = String(rawPricing.shippingDetail ?? order.shippingDetail ?? '').trim();
+      if (pShipDetail) nextPricing.shippingDetail = pShipDetail.slice(0, 240);
+      const pProtLabel = String(rawPricing.protectionLabel ?? order.protectionLabel ?? '').trim();
+      if (pProtLabel) nextPricing.protectionLabel = pProtLabel.slice(0, 120);
+      const pCoupons = Array.isArray(rawPricing.couponCodes)
+        ? rawPricing.couponCodes
+        : (Array.isArray(order.couponCodes) ? order.couponCodes : (order.couponCode ? [order.couponCode] : null));
+      if (pCoupons && pCoupons.length) {
+        nextPricing.couponCodes = Array.from(new Set(pCoupons.map((x) => String(x || '').trim()).filter(Boolean))).slice(0, 10);
+      }
+      if (Array.isArray(rawPricing.fees) && rawPricing.fees.length) {
+        nextPricing.fees = rawPricing.fees.slice(0, 10).map((f) => ({
+          label: String(f?.label || f?.name || '').trim().slice(0, 100),
+          amount: pickMoney(f?.amount, f?.total) ?? '0.00',
+        })).filter((f) => f.label);
+      }
+      const nextPricingJson = JSON.stringify(nextPricing);
 
       db.prepare(`
         INSERT INTO scrm_orders_mirror(
@@ -3166,7 +3206,7 @@ function createCrmHubService(db, opts = {}) {
           order_relation_type, parent_order_number, parent_order_id, converted_order_id,
           order_status, fulfillment_status, amount, refunded_amount, currency,
           payment_method, media_buyer, placed_at, paid_at, shipped_at, delivered_at,
-          items_json, shipments_json, related_child_orders_json, shipping_address_json,
+          items_json, pricing_json, shipments_json, related_child_orders_json, shipping_address_json,
           note, order_tier_snapshot, recovery_mail_status, recovery_mail_stage,
           recovery_mail_sent_at, recovery_mail_clicked_at, recovery_mail_meta_json,
           is_historical_backfill, change_seq, updated_at, synced_at
@@ -3176,7 +3216,7 @@ function createCrmHubService(db, opts = {}) {
           ?, ?, ?, ?,
           ?, ?, ?, ?, ?,
           ?, ?, ?, ?, ?, ?,
-          ?, ?, ?, ?,
+          ?, ?, ?, ?, ?,
           ?, ?, ?, ?,
           ?, ?, ?,
           ?, ?, ?, ?
@@ -3205,7 +3245,8 @@ function createCrmHubService(db, opts = {}) {
           paid_at = COALESCE(excluded.paid_at, scrm_orders_mirror.paid_at),
           shipped_at = COALESCE(excluded.shipped_at, scrm_orders_mirror.shipped_at),
           delivered_at = COALESCE(excluded.delivered_at, scrm_orders_mirror.delivered_at),
-          items_json = excluded.items_json,
+          items_json = CASE WHEN excluded.items_json <> '[]' THEN excluded.items_json ELSE scrm_orders_mirror.items_json END,
+          pricing_json = CASE WHEN excluded.pricing_json <> '{}' THEN excluded.pricing_json ELSE scrm_orders_mirror.pricing_json END,
           shipments_json = excluded.shipments_json,
           related_child_orders_json = excluded.related_child_orders_json,
           shipping_address_json = COALESCE(excluded.shipping_address_json, scrm_orders_mirror.shipping_address_json),
@@ -3247,6 +3288,7 @@ function createCrmHubService(db, opts = {}) {
         order.shippedAt || null,
         order.deliveredAt || null,
         JSON.stringify(Array.isArray(order.items) ? order.items : []),
+        nextPricingJson,
         JSON.stringify(mergedShipments),
         JSON.stringify(Array.isArray(order.relatedChildOrders) ? order.relatedChildOrders : []),
         order.shippingAddress ? JSON.stringify(order.shippingAddress) : null,
@@ -4597,6 +4639,7 @@ function createCrmHubService(db, opts = {}) {
         shippedAt: o.shipped_at,
         deliveredAt: o.delivered_at,
         items: safeJsonParse(o.items_json, []),
+        pricing: safeJsonParse(o.pricing_json, {}),
         shipments: safeJsonParse(o.shipments_json, []),
         relatedChildOrders: safeJsonParse(o.related_child_orders_json, []),
         shippingAddress: vm.isMasked ? piiGuard.maskShippingAddress(rawShipAddr) : rawShipAddr,

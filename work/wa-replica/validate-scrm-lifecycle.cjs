@@ -807,7 +807,12 @@ const regexCrmRoutes = [...crmApiSource.matchAll(/pathname\.match\(\/\^\\\/api\\
 );
 const allCrmRoutes = [...new Set([...literalCrmRoutes, ...regexCrmRoutes])];
 assert(allCrmRoutes.length >= 10, 'expected /api/crm/* route inventory from crm-hub-api.cjs');
+// Explicitly retired UI triggers whose backend API remains active for server/admin sync & tests
+const RETIRED_UI_CRM_ROUTES = new Set([
+  '/api/crm/customers/:param/refresh-fingerprint', // User retired drawer footprint UI (2026-12-17); backend data & tests kept intact
+]);
 for (const route of allCrmRoutes) {
+  if (RETIRED_UI_CRM_ROUTES.has(route)) continue;
   if (route.includes(':param')) {
     const parts = route.split(':param');
     const prefix = parts[0];
@@ -820,6 +825,13 @@ for (const route of allCrmRoutes) {
     assert(frontendBundles.includes(route), `ORPHAN API GATE: backend route ${route} has 0 callers in built frontend bundles`);
   }
 }
+// Profile drawer UX upgrades: collapsible embedded order mini-card + paid orders downward tooltip + footprint tab retired
+assert(
+  crmV2Source.includes('crm2-ord-mini-details') &&
+  crmV2Source.includes('data-crm2-paid-tooltip') &&
+  !crmV2Source.includes('data-crm2-tab-panel="footprint"'),
+  'PROFILE DRAWER GATE: embedded collapsible order mini-card, paid orders downward tooltip, and retired footprint drawer panel must stay intact'
+);
 
 // Main-entry wiring assertions (no dual-track V1/V2 split):
 // 1) Left sidebar Customer List (#customers) embeds unified crm.db table

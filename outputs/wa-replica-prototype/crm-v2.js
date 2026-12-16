@@ -2234,6 +2234,251 @@
 
     const formalOrders = (c.orders || []).filter((o) => o.recordKind !== 'abandoned');
 
+    const fmtTzParts = (iso, tz) => {
+      if (!iso) return '';
+      const d = new Date(iso);
+      if (Number.isNaN(d.getTime())) return '';
+      try {
+        const ps = new Intl.DateTimeFormat('en-CA', {
+          timeZone: tz,
+          year: 'numeric',
+          month: '2-digit',
+          day: '2-digit',
+          hour: '2-digit',
+          minute: '2-digit',
+          second: '2-digit',
+          hour12: false,
+        }).formatToParts(d);
+        const get = (t) => ps.find((p) => p.type === t)?.value || '00';
+        const hh = get('hour') === '24' ? '00' : get('hour');
+        return {
+          full: `${get('year')}-${get('month')}-${get('day')} ${hh}:${get('minute')}:${get('second')}`,
+          mdhm: `${get('month')}-${get('day')} ${hh}:${get('minute')}`,
+        };
+      } catch {
+        return null;
+      }
+    };
+
+    const parseOrderItemMeta = (it) => {
+      const rawTitle = String(it?.productName || it?.title || it?.sku || '未命名商品').trim();
+      const hasGiftTag = Boolean(it?.isGift) || /\(\s*(?:free\s*gift|gift|赠品|满赠)\s*\)/i.test(rawTitle);
+      const cleanTitle = rawTitle.replace(/\s*\(\s*(?:free\s*gift|gift|赠品|满赠)\s*\)\s*/gi, '').trim() || rawTitle;
+      let name = String(it?.productName || '').trim();
+      let spec = String(it?.spec || it?.variant || '').trim();
+      if (!name) {
+        const m = cleanTitle.match(/^(.+?)\s+[-–—]\s+(\d[^-–—]*)$/);
+        if (m) {
+          name = m[1].trim();
+          if (!spec) spec = m[2].trim();
+        } else {
+          name = cleanTitle;
+        }
+      }
+      const sku = String(it?.sku || '').trim();
+      const spu = String(it?.spu || '').trim();
+      const qty = Math.max(1, Number(it?.qty ?? it?.quantity ?? 1) || 1);
+      const rawUnit = it?.unitPrice ?? it?.unit_price ?? it?.price;
+      const unitNum = (rawUnit !== undefined && rawUnit !== null && rawUnit !== '' && Number.isFinite(Number(rawUnit))) ? Number(rawUnit) : NaN;
+      const rawLine = it?.lineTotal ?? it?.line_total;
+      const lineNum = (rawLine !== undefined && rawLine !== null && rawLine !== '' && Number.isFinite(Number(rawLine)))
+        ? Number(rawLine)
+        : (Number.isFinite(unitNum) ? unitNum * qty : NaN);
+      const rawImg = String(it?.imageUrl || it?.image_url || it?.thumbnail || '').trim();
+      const imageUrl = (/^https?:\/\//i.test(rawImg) || rawImg.startsWith('/')) ? rawImg : '';
+      const giftLabel = String(it?.giftLabel || '满赠赠品').trim() || '满赠赠品';
+      return { name, spec, sku, spu, qty, unitNum, lineNum, isGift: hasGiftTag, giftLabel, imageUrl };
+    };
+
+    const renderOrderMiniCardHtml = (o) => {
+      const cur = String(o.currency || 'USD').trim() || 'USD';
+      const ordAmt = Number(o.amount || 0);
+      const rawItems = Array.isArray(o.items) ? o.items : [];
+      const parsedItems = rawItems.map(parseOrderItemMeta);
+      const totalQty = parsedItems.reduce((s, it) => s + it.qty, 0);
+      const hasAnyPricedItem = parsedItems.some((it) => (!it.isGift && Number.isFinite(it.unitNum) && it.unitNum > 0) || (Number.isFinite(it.lineNum) && it.lineNum > 0));
+      const p = (o.pricing && typeof o.pricing === 'object') ? o.pricing : {};
+      const hasPricingBreakdown = ['subtotal', 'shippingFee', 'protectionFee', 'discount', 'tax'].some((k) => p[k] !== undefined && p[k] !== null && p[k] !== '');
+
+      const placedLa = fmtTzParts(o.placedAt, 'America/Los_Angeles');
+      const placedBj = fmtTzParts(o.placedAt, 'Asia/Shanghai');
+      const paidLa = fmtTzParts(o.paidAt, 'America/Los_Angeles');
+      const createdLine = placedLa
+        ? `创建：<b>${esc(placedLa.full)}</b>${placedBj ? ` <span class="crm2-muted">（美西 ${esc(placedLa.mdhm)} / 北京 ${esc(placedBj.mdhm)}）</span>` : ''}`
+        : (o.placedAt ? `创建：<b>${esc(fmtTime(o.placedAt))}</b>` : '');
+      const paidLine = paidLa
+        ? `支付：<b>${esc(paidLa.full)}</b>`
+        : (o.paidAt ? `支付：<b>${esc(fmtTime(o.paidAt))}</b>` : '');
+
+      const statusBadges = [];
+      const ostLow = String(o.orderStatus || '').toLowerCase();
+      const fstLow = String(o.fulfillmentStatus || '').toLowerCase();
+      if (fstLow === 'delivered') statusBadges.push('<span class="crm2-ord-mini-pill is-done">已完成</span>');
+      if (ostLow) statusBadges.push(`<span class="crm2-ord-mini-pill is-${esc(ostLow)}">${esc(ORDER_STATUS_ZH[ostLow] || ostLow)}</span>`);
+      if (fstLow && fstLow !== 'archived') statusBadges.push(`<span class="crm2-ord-mini-pill is-ful-${esc(fstLow)}">${esc(FULFILL_ZH[fstLow] || fstLow)}</span>`);
+
+      const rowsHtml = parsedItems.length === 0
+        ? '<div class="crm2-ord-mini-empty">暂无商品明细记录</div>'
+        : parsedItems.map((it) => {
+            const effectiveGift = it.isGift || (hasAnyPricedItem && ordAmt > 0 && Number.isFinite(it.unitNum) && it.unitNum === 0);
+            const showPrice = hasAnyPricedItem || (ordAmt === 0 && Number.isFinite(it.unitNum));
+            const unitText = showPrice && Number.isFinite(it.unitNum)
+              ? `${it.unitNum.toFixed(2)} ${cur} × <b>${it.qty}</b>`
+              : `× <b>${it.qty}</b>`;
+            const lineText = showPrice && Number.isFinite(it.lineNum)
+              ? `${it.lineNum.toFixed(2)} ${cur}`
+              : (effectiveGift ? `0.00 ${cur}` : '—');
+            const metaParts = [];
+            if (it.spu) metaParts.push(`SPU: ${esc(it.spu)}`);
+            if (it.sku) metaParts.push(`SKU: ${esc(it.sku)}`);
+            if (it.spec) metaParts.push(`规格: ${esc(it.spec)}`);
+            const thumbCode = (it.sku || it.name.slice(0, 4)).slice(0, 5).toUpperCase();
+            const thumbHtml = it.imageUrl
+              ? `<img class="crm2-ord-mini-thumb-img" src="${esc(it.imageUrl)}" alt="" loading="lazy">`
+              : `<span class="crm2-ord-mini-thumb-ph" aria-hidden="true">${esc(thumbCode)}</span>`;
+            return `<div class="crm2-ord-mini-row">
+              <div class="crm2-ord-mini-prod">
+                <div class="crm2-ord-mini-thumb">${thumbHtml}</div>
+                <div class="crm2-ord-mini-prod-text">
+                  <div class="crm2-ord-mini-prod-title">
+                    <strong>${esc(it.name)}</strong>
+                    ${effectiveGift ? `<span class="crm2-ord-mini-gift">${esc(it.giftLabel)}</span>` : ''}
+                  </div>
+                  ${metaParts.length ? `<div class="crm2-ord-mini-prod-meta">${metaParts.map((m) => `<span>${m}</span>`).join('')}</div>` : ''}
+                </div>
+              </div>
+              <div class="crm2-ord-mini-qty">${unitText}</div>
+              <div class="crm2-ord-mini-sub">${esc(lineText)}</div>
+            </div>`;
+          }).join('');
+
+      const feeLines = [];
+      if (hasPricingBreakdown) {
+        if (p.subtotal !== undefined && p.subtotal !== null && p.subtotal !== '') {
+          feeLines.push(`<div class="crm2-ord-mini-fee"><span>商品价格</span><strong>${esc(Number(p.subtotal).toFixed(2))} ${esc(cur)}</strong></div>`);
+        }
+        if (p.shippingFee !== undefined && p.shippingFee !== null && p.shippingFee !== '') {
+          const shipLbl = p.shippingMethod ? `运费（${esc(p.shippingMethod)}）` : '运费';
+          feeLines.push(`<div class="crm2-ord-mini-fee"><span>${shipLbl}</span><strong>${esc(Number(p.shippingFee).toFixed(2))} ${esc(cur)}</strong></div>`);
+        }
+        if (p.protectionFee !== undefined && p.protectionFee !== null && p.protectionFee !== '') {
+          feeLines.push(`<div class="crm2-ord-mini-fee"><span>${esc(p.protectionLabel || 'Shipping & Customs Protection')}</span><strong>${esc(Number(p.protectionFee).toFixed(2))} ${esc(cur)}</strong></div>`);
+        }
+        if (Array.isArray(p.fees)) {
+          for (const f of p.fees) {
+            if (!f?.label) continue;
+            feeLines.push(`<div class="crm2-ord-mini-fee"><span>${esc(f.label)}</span><strong>${esc(Number(f.amount || 0).toFixed(2))} ${esc(cur)}</strong></div>`);
+          }
+        }
+        if (p.discount !== undefined && p.discount !== null && Number(p.discount) > 0) {
+          const cpn = Array.isArray(p.couponCodes) && p.couponCodes.length ? `（${esc(p.couponCodes.join(', '))}）` : '';
+          feeLines.push(`<div class="crm2-ord-mini-fee is-discount"><span>优惠折扣${cpn}</span><strong>-${esc(Number(p.discount).toFixed(2))} ${esc(cur)}</strong></div>`);
+        }
+        if (p.tax !== undefined && p.tax !== null && p.tax !== '') {
+          feeLines.push(`<div class="crm2-ord-mini-fee"><span>税费</span><strong>${esc(Number(p.tax).toFixed(2))} ${esc(cur)}</strong></div>`);
+        }
+      } else {
+        if (o.paymentMethod) {
+          feeLines.push(`<div class="crm2-ord-mini-fee"><span>支付方式</span><span>${esc(o.paymentMethod)}</span></div>`);
+        }
+        if (ordAmt > 0 && !hasAnyPricedItem) {
+          feeLines.push('<div class="crm2-ord-mini-fee is-pending"><span>单品价与运费明细</span><span>待独立站 / HQ 同步补全</span></div>');
+        }
+      }
+
+      const ordLabel = String(o.orderNumber || o.omsOrderId || '').replace(/^#/, '');
+      const summaryQty = totalQty > 0 ? `共 ${totalQty} 件` : '查看明细';
+      return `<details class="crm2-ord-mini-details" data-crm2-ord-mini="${esc(o.omsOrderId || ordLabel)}">
+        <summary class="crm2-ord-mini-summary">
+          <span class="crm2-ord-mini-caret" aria-hidden="true">▸</span>
+          <span class="crm2-ord-mini-sum-label">订单商品卡片</span>
+          <span class="crm2-ord-mini-sum-cnt">${esc(summaryQty)}</span>
+          <span class="crm2-ord-mini-sum-total">${esc(Number.isFinite(ordAmt) ? ordAmt.toFixed(2) : String(o.amount || '0.00'))} ${esc(cur)}</span>
+          <span class="crm2-ord-mini-sum-toggle"><em class="is-closed">点击展开</em><em class="is-open">收起</em></span>
+        </summary>
+        <div class="crm2-ord-mini-card">
+          <div class="crm2-ord-mini-head">
+            <div class="crm2-ord-mini-head-top">
+              <strong class="crm2-ord-mini-no">#${esc(ordLabel)}</strong>
+              <div class="crm2-ord-mini-pills">${statusBadges.join('')}</div>
+            </div>
+            ${(createdLine || paidLine) ? `<div class="crm2-ord-mini-times">${createdLine ? `<span>${createdLine}</span>` : ''}${paidLine ? `<span>${paidLine}</span>` : ''}</div>` : ''}
+          </div>
+          <div class="crm2-ord-mini-table">
+            <div class="crm2-ord-mini-thead">
+              <span>商品名称与规格</span>
+              <span class="is-r">单价 × 数量</span>
+              <span class="is-r">小计</span>
+            </div>
+            <div class="crm2-ord-mini-tbody">${rowsHtml}</div>
+          </div>
+          <div class="crm2-ord-mini-foot">
+            ${feeLines.join('')}
+            <div class="crm2-ord-mini-total-row">
+              <strong>订单总价</strong>
+              <strong>${esc(Number.isFinite(ordAmt) ? ordAmt.toFixed(2) : String(o.amount || '0.00'))} ${esc(cur)}</strong>
+            </div>
+          </div>
+        </div>
+      </details>`;
+    };
+
+    const paidFormalOrders = formalOrders
+      .filter((o) => {
+        const ost = String(o.orderStatus || '').toLowerCase();
+        const rel = String(o.orderRelationType || 'normal').toLowerCase();
+        return (ost === 'paid' || ost === 'partially_refunded' || ost === 'completed') && rel !== 'reship' && Number(o.amount || 0) > 0;
+      })
+      .sort((a, b) => String(b.paidAt || b.placedAt || '').localeCompare(String(a.paidAt || a.placedAt || '')));
+    const nonPaidExtraCnt = Math.max(0, formalOrders.length - paidFormalOrders.length);
+    const paidTooltipHtml = (() => {
+      const head = `<div class="crm2-paid-tip-head">
+        <strong>每笔成交订单汇总</strong>
+        <span>${paidFormalOrders.length} 单 · $${esc(c.orderSummary.totalSpent)}</span>
+      </div>`;
+      if (!paidFormalOrders.length) {
+        return `<div class="crm2-hstat-tooltip" role="tooltip" data-crm2-paid-tooltip>
+          ${head}
+          <div class="crm2-paid-tip-empty">暂无已成交正式订单${abandonedList.length ? `（当前有 ${abandonedList.length} 笔待转化弃单）` : ''}</div>
+        </div>`;
+      }
+      const listHtml = paidFormalOrders.map((o) => {
+        const fst = String(o.fulfillmentStatus || 'unfulfilled').toLowerCase();
+        const items = Array.isArray(o.items) ? o.items : [];
+        const totalQty = items.reduce((s, it) => s + Math.max(1, Number(it?.qty ?? it?.quantity ?? 1) || 1), 0);
+        const firstParsed = items.length ? parseOrderItemMeta(items[0]) : null;
+        const itemSummary = firstParsed
+          ? `${firstParsed.name}${firstParsed.sku ? ` (${firstParsed.sku})` : ''} ×${firstParsed.qty}${items.length > 1 ? ` 等 ${totalQty} 件` : ''}`
+          : '无商品明细';
+        const dtIso = o.paidAt || o.placedAt || '';
+        const dtStr = dtIso ? String(dtIso).slice(0, 10) : '—';
+        const ordNo = String(o.orderNumber || o.omsOrderId || '').replace(/^#/, '');
+        const netAmt = Math.max(0, Number(o.amount || 0) - Number(o.refundedAmount || 0)).toFixed(2);
+        return `<div class="crm2-paid-tip-row">
+          <div class="crm2-paid-tip-top">
+            <div class="crm2-paid-tip-id">
+              <strong>#${esc(ordNo)}</strong>
+              <span class="crm2-pill is-${esc(fst)}">${esc(FULFILL_ZH[fst] || fst)}</span>
+            </div>
+            <strong class="crm2-paid-tip-amt">$${esc(netAmt)}</strong>
+          </div>
+          <div class="crm2-paid-tip-sub">
+            <span>${esc(dtStr)}</span>
+            ${o.storeDomain ? `<span>· ${esc(o.storeDomain)}</span>` : ''}
+            <span class="crm2-paid-tip-items">· ${esc(itemSummary)}</span>
+          </div>
+        </div>`;
+      }).join('');
+      const footNote = nonPaidExtraCnt > 0
+        ? `另含 ${nonPaidExtraCnt} 笔补发 / 未付 / 取消单 · 点击上方卡片查看全部`
+        : '点击上方卡片进入「订单与物流」查看完整记录';
+      return `<div class="crm2-hstat-tooltip" role="tooltip" data-crm2-paid-tooltip>
+        ${head}
+        <div class="crm2-paid-tip-list">${listHtml}</div>
+        <div class="crm2-paid-tip-foot">${esc(footNote)}</div>
+      </div>`;
+    })();
+
     // Active in-transit / unfulfilled parcel overview near the top of the profile drawer
     const transitEntries = [];
     for (const o of formalOrders) {
@@ -2283,7 +2528,6 @@
               const statusMsg = sh
                 ? `${o.orderNumber} (${sh.carrier || 'Carrier'} ${trackNo}): ${sh.lastEventText || FULFILL_ZH[st] || st} ${trackUrl}`
                 : '';
-              const itemsBrief = (o.items || []).map((i) => `${i.title || i.sku} ×${i.qty || 1}`).join('、');
               const relTag = o.orderRelationType === 'reship' ? '<span class="crm2-pill is-reship">售后补发</span>' : '';
               const topEvs = evs.slice(0, 2);
               const restEvs = evs.slice(2);
@@ -2318,7 +2562,8 @@
                   ${topEvs.length
                     ? `${renderCheckpointListHtml(topEvs, isAlert)}${restEvs.length ? `<details class="crm2-tl-details"><summary>展开其余 ${restEvs.length} 条历史节点</summary>${renderCheckpointListHtml(restEvs, false)}</details>` : ''}`
                     : `<div class="crm2-transit-fallback">${sh.lastEventText ? `<strong>${esc(sh.lastEventText)}</strong>` : '<span class="crm2-muted">暂无最新轨迹文本</span>'}${sh.lastEventAt ? ` <span class="crm2-muted">${esc(fmtShortTime(sh.lastEventAt))}</span>` : ''}<div class="crm2-transit-hint">完整中转节点待同步 · 可点「刷新物流」或前往 17TRACK 查看</div></div>`}
-                ` : `<div class="crm2-transit-fallback crm2-transit-fallback-row"><span class="crm2-muted">已付款待仓库出单号${itemsBrief ? ` · 商品：${esc(itemsBrief)}` : ''}</span>${!isManualOrd ? `<button type="button" class="crm2-btn crm2-btn-sm crm2-btn-poster" data-crm2-poster-ord="${esc(o.omsOrderId)}" data-crm2-poster-no="${esc(o.orderNumber || '')}">履约图</button>` : ''}</div>`}
+                ` : `<div class="crm2-transit-fallback crm2-transit-fallback-row"><span class="crm2-muted">已付款待仓库出单号</span>${!isManualOrd ? `<button type="button" class="crm2-btn crm2-btn-sm crm2-btn-poster" data-crm2-poster-ord="${esc(o.omsOrderId)}" data-crm2-poster-no="${esc(o.orderNumber || '')}">履约图</button>` : ''}</div>`}
+                ${renderOrderMiniCardHtml(o)}
               </div>`;
             }).join('')}
           </div>
@@ -2328,7 +2573,6 @@
     const ordersHtml = formalOrders.length === 0
       ? '<div class="crm2-muted">暂无正式订单</div>'
       : formalOrders.map((o) => {
-          const itemsText = (o.items || []).map((i) => `${i.title || i.sku}${i.sku ? ' (' + i.sku + ')' : ''} ×${i.qty || 1}`).join('、') || '—';
           const isManualOrd = String(o.omsOrderId || '').startsWith('manual_');
           const relBadge = o.orderRelationType && o.orderRelationType !== 'normal'
             ? `<span class="crm2-pill ${isManualOrd ? 'is-manual-ord' : 'is-reship'}">${esc(REL_ZH[o.orderRelationType] || o.orderRelationType)}${o.parentOrderNumber ? ' ← ' + esc(o.parentOrderNumber) : ''}</span>`
@@ -2427,12 +2671,12 @@
                 ${delManualBtn}
               </div>
             </div>
-            <div class="crm2-muted">商品：${esc(itemsText)}${o.paymentMethod ? ` · ${esc(o.paymentMethod)}` : ''}</div>
-            <div class="crm2-order-dates">${orderDates.map((d) => `<span>${esc(d)}</span>`).join('')}</div>
+            <div class="crm2-order-dates">${orderDates.map((d) => `<span>${esc(d)}</span>`).join('')}${o.paymentMethod ? `<span>支付：${esc(o.paymentMethod)}</span>` : ''}</div>
             ${progressOrArchiveHtml}
             ${isManualOrd && o.note ? `<div class="crm2-muted" style="margin-top:4px">${esc(o.note)}</div>` : ''}
             ${childrenHtml}
             ${isManualOrd ? '' : shipHtml}
+            ${renderOrderMiniCardHtml(o)}
           </div>`;
         }).join('');
 
@@ -2447,35 +2691,6 @@
           </div>
         </details>`
       : '';
-
-    const fpHtml = (c.fingerprints || []).length === 0
-      ? '<div class="crm2-muted">暂无站内行为足迹（可点击上方「刷新足迹」实时拉取）</div>'
-      : c.fingerprints.map((fp) => `<div class="crm2-fp-block">
-          <div class="crm2-fp-head">
-            <strong>${esc(fp.storeId)} · ${esc(fp.storeDomain)}</strong>
-            <span class="crm2-muted">站点投手：${esc(fp.mediaBuyer || '—')} · 进站：${esc(fmtTime(fp.firstVisitedAt))} · 最近复访：${esc(fmtTime(fp.lastVisitedAt))}${Number(fp.dwellSeconds) > 0 ? ` · 停留：${Math.floor(fp.dwellSeconds / 60) > 0 ? `${Math.floor(fp.dwellSeconds / 60)}分${fp.dwellSeconds % 60 ? `${fp.dwellSeconds % 60}秒` : ''}` : `${fp.dwellSeconds}秒`}` : ''}</span>
-          </div>
-          ${formatFingerprintAttribution(fp)}
-          ${fp.autoEmailFunnel ? renderAutoEmailSummaryHtml(fp.autoEmailFunnel) : ''}
-          <div class="crm2-fp-grid">
-            <div>
-              <div class="crm2-fp-label">购物车商品 (${fp.cartItems.length})</div>
-              ${fp.cartItems.length ? fp.cartItems.map((x) => `<div class="crm2-fp-item">${esc(x.title)} ×${esc(x.qty || 1)} ($${esc(x.unitPrice || x.price || '0')})</div>`).join('') : '<div class="crm2-muted">空</div>'}
-            </div>
-            <div>
-              <div class="crm2-fp-label">浏览商品（访问过什么产品 · ${fp.viewedProducts.length}）</div>
-              ${fp.viewedProducts.length ? fp.viewedProducts.map((x) => `<div class="crm2-fp-item">${esc(x.title)}（浏览 ${esc(x.viewCount || 1)} 次）</div>`).join('') : '<div class="crm2-muted">无</div>'}
-            </div>
-            <div>
-              <div class="crm2-fp-label">关注商品 (${fp.followedProducts.length})</div>
-              ${fp.followedProducts.length ? fp.followedProducts.map((x) => `<div class="crm2-fp-item">${esc(x.title)}${x.price ? ' ($' + esc(x.price) + ')' : ''}</div>`).join('') : '<div class="crm2-muted">无</div>'}
-            </div>
-            <div>
-              <div class="crm2-fp-label">购买商品 (${fp.purchasedProducts.length})</div>
-              ${fp.purchasedProducts.length ? fp.purchasedProducts.map((x) => `<div class="crm2-fp-item">${esc(x.title)} 累计 ${esc(x.totalQty || 1)} 件</div>`).join('') : '<div class="crm2-muted">无</div>'}
-            </div>
-          </div>
-        </div>`).join('');
 
     const addrLine = c.address
       ? [c.address.street, c.address.city, c.address.state, c.address.country].filter(Boolean).join(', ')
@@ -2512,7 +2727,7 @@
         </details>`
       : '';
 
-    const activeTab = ['overview', 'orders', 'email', 'footprint', 'info', 'timeline', 'all'].includes(state.profileTab)
+    const activeTab = ['overview', 'orders', 'email', 'info', 'timeline', 'all'].includes(state.profileTab)
       ? state.profileTab
       : 'overview';
     const showPanel = (name) => activeTab === 'all' || activeTab === name;
@@ -2530,8 +2745,6 @@
       return ost !== 'cancelled' && ost !== 'refunded' && String(o.fulfillmentStatus || '').toLowerCase() === 'archived';
     }).length;
     const ordTabBadge = formalOrders.length + abandonedList.length;
-    const fpCount = (c.fingerprints || []).length;
-    const fpTotalDwell = (c.fingerprints || []).reduce((s, f) => s + Math.max(0, Number(f.dwellSeconds) || 0), 0);
     const tlList = Array.isArray(c.timeline) ? c.timeline : [];
     const tlBucketOf = (cat) => {
       const k = String(cat || '').toLowerCase();
@@ -2567,7 +2780,6 @@
       { id: 'overview', label: '概览与备注', count: activeTodos.length || '', alert: activeTodos.length > 0 },
       { id: 'orders', label: '订单与物流', count: ordTabBadge, alert: alertTransitCount > 0 },
       { id: 'email', label: '邮件往来', count: emBadge, alert: Boolean(emSum.awaitingReplyCount > 0 || emSum.suppressed) },
-      { id: 'footprint', label: '站内足迹', count: fpCount, alert: false },
       { id: 'info', label: '基础资料', count: linkedCnt ? `+${linkedCnt}` : '', alert: false },
       { id: 'timeline', label: '时间线', count: tlList.length, alert: false },
     ];
@@ -2609,14 +2821,16 @@
             ${localMatch?.id && state.user?.role === 'agent' ? '<button type="button" class="crm2-btn" id="crm2-btn-schedule-followup">安排跟进</button>' : ''}
             <button type="button" class="crm2-btn" id="crm2-btn-record-contact">登记已联系</button>
             <button type="button" class="crm2-btn" id="crm2-btn-link-open">关联身份</button>
-            <button type="button" class="crm2-btn crm2-btn-primary" id="crm2-btn-refresh-fp">刷新足迹</button>
           </div>
         </div>
         <div class="crm2-hero-stats" data-crm2-hero-stats>
-          <button type="button" class="crm2-hstat" data-crm2-jump-tab="orders" data-crm2-jump-ord="all">
-            <span>累计成交</span>
-            <strong>${c.orderSummary.paidCount} 单 · $${esc(c.orderSummary.totalSpent)}</strong>
-          </button>
+          <div class="crm2-hstat-wrap is-paid-tip" data-crm2-paid-summary-host>
+            <button type="button" class="crm2-hstat" data-crm2-jump-tab="orders" data-crm2-jump-ord="all" aria-label="累计成交，悬停查看每笔订单汇总">
+              <span class="crm2-hstat-label-row"><span>累计成交</span><em class="crm2-hstat-tip-hint" aria-hidden="true">明细 ▾</em></span>
+              <strong>${c.orderSummary.paidCount} 单 · $${esc(c.orderSummary.totalSpent)}</strong>
+            </button>
+            ${paidTooltipHtml}
+          </div>
           <button type="button" class="crm2-hstat${alertTransitCount ? ' is-alert' : (transitEntries.length ? ' is-active' : '')}" data-crm2-jump-tab="orders" data-crm2-jump-ord="active">
             <span>在途 / 异常</span>
             <strong>${transitEntries.length} 件${alertTransitCount ? `（${alertTransitCount} 异常）` : ''}</strong>
@@ -2624,10 +2838,6 @@
           <button type="button" class="crm2-hstat${abandonedList.length ? ' is-warn' : ''}" data-crm2-jump-tab="orders" data-crm2-jump-ord="abandoned">
             <span>待转化弃单</span>
             <strong>${abandonedList.length} 笔</strong>
-          </button>
-          <button type="button" class="crm2-hstat" data-crm2-jump-tab="footprint">
-            <span>站内足迹</span>
-            <strong>${fpCount} 站${fpTotalDwell > 0 ? ` · ${Math.floor(fpTotalDwell / 60) > 0 ? `${Math.floor(fpTotalDwell / 60)}分` : `${fpTotalDwell}秒`}` : ''}</strong>
           </button>
         </div>
       </div>
@@ -2819,16 +3029,6 @@
         </div>
       </section>
 
-      <section class="crm2-tab-panel" data-crm2-tab-panel="footprint"${showPanel('footprint') ? '' : ' hidden'}>
-        <div class="crm2-card">
-          <div class="crm2-card-head">
-            <h4>站内行为指纹 (${fpCount})</h4>
-            <button type="button" class="crm2-btn crm2-btn-sm" data-crm2-refresh-fp-alt>刷新足迹</button>
-          </div>
-          ${fpHtml}
-        </div>
-      </section>
-
       <section class="crm2-tab-panel" data-crm2-tab-panel="info"${showPanel('info') ? '' : ' hidden'}>
         <div class="crm2-card">
           <div class="crm2-card-head"><h4>基础联系与归属资料</h4></div>
@@ -2904,7 +3104,7 @@
     `;
 
     const switchProfileTab = (nextTab, { scrollToBar = false } = {}) => {
-      const target = ['overview', 'orders', 'email', 'footprint', 'info', 'timeline', 'all'].includes(nextTab) ? nextTab : 'overview';
+      const target = ['overview', 'orders', 'email', 'info', 'timeline', 'all'].includes(nextTab) ? nextTab : 'overview';
       state.profileTab = target;
       box.querySelectorAll('[data-crm2-tab-panel]').forEach((panel) => {
         panel.hidden = !(target === 'all' || panel.dataset.crm2TabPanel === target);
@@ -2986,9 +3186,6 @@
     box.querySelectorAll('[data-crm2-tl-filter]').forEach((btn) => {
       btn.addEventListener('click', () => applyTimelineSubFilter(btn.dataset.crm2TlFilter));
     });
-    box.querySelector('[data-crm2-refresh-fp-alt]')?.addEventListener('click', () => {
-      box.querySelector('#crm2-btn-refresh-fp')?.click();
-    });
     box.querySelector('[data-crm2-link-open-alt]')?.addEventListener('click', () => {
       box.querySelector('#crm2-btn-link-open')?.click();
     });
@@ -3045,20 +3242,6 @@
     });
     box.querySelector('#crm2-btn-link-open')?.addEventListener('click', () => {
       openLinkModal(c.id);
-    });
-    box.querySelector('#crm2-btn-refresh-fp')?.addEventListener('click', async (e) => {
-      const btn = e.currentTarget;
-      btn.disabled = true;
-      try {
-        const res = await api(`/api/crm/customers/${encodeURIComponent(c.id)}/refresh-fingerprint`, { method: 'POST', body: {} });
-        state.detail = res.customer;
-        renderProfileDetail();
-        showMsg(res.warnings?.length ? `部分站点拉取超时，已保留缓存：${res.warnings.join('; ')}` : `已实时刷新足迹 (${res.refreshed.join(', ') || '无变动'})`);
-      } catch (err) {
-        showMsg(err.message);
-      } finally {
-        btn.disabled = false;
-      }
     });
     box.querySelector('#crm2-birthday-save')?.addEventListener('click', async () => {
       const val = document.getElementById('crm2-birthday-input').value;

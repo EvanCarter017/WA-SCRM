@@ -3668,6 +3668,75 @@ test('32. Tier audit regression: excluded_phones_accounts honored with { db }, v
     assert.equal(detailHit?.firstName, 'Francisco');
     assert.equal(detailHit?.lastName, 'Carballo');
     assert.equal(detailHit?.myProfile?.aliasName, 'Paco Duran');
+
+    // 4) Order pricing breakdown & rich item fields persist across tracking-only updates and surface on getCustomer360
+    const tOrd1 = new Date(Date.now() - 30_000).toISOString();
+    const tOrd2 = new Date().toISOString();
+    const pricedOrd = app.crmHub.service.ingestOmsEvent({
+      eventId: 'evt_priced_ord_1',
+      eventType: 'hq.order.upserted',
+      envelope: {
+        order: {
+          id: 's0010:wc_priced_12116',
+          storeId: 's0010',
+          storeDomain: 'dalhoben.com',
+          orderNumber: 'US20261212629',
+          orderStatus: 'paid',
+          fulfillmentStatus: 'label_created',
+          amount: '312.90',
+          currency: 'USD',
+          placedAt: tOrd1,
+          paidAt: tOrd1,
+          updatedAt: tOrd1,
+          customerIdentity: { phone: '+19399691308', email: 'paco.test@example.com', name: 'Francisco Carballo' },
+          items: [
+            { spu: '11265', sku: 'BB30', productName: 'BPC-157 + TB-500', spec: '30mg*10vials', title: 'BPC-157 + TB-500 - 30mg*10vials', qty: 1, unitPrice: '279.00', lineTotal: '279.00', imageUrl: 'https://dalhoben.com/img/bb30.jpg', isGift: false },
+            { spu: '11423', sku: 'BA10', productName: 'Bacteriostatic Water 0.9%', spec: '10ml*10vials', title: 'Bacteriostatic Water 0.9% - 10ml*10vials', qty: 1, unitPrice: '0.00', lineTotal: '0.00', isGift: true, giftLabel: '满赠赠品' },
+          ],
+          pricing: {
+            subtotal: '279.00',
+            shippingFee: '19.00',
+            shippingMethod: 'Standard Tracked Air · FedEx (5-7 Business Days)',
+            protectionFee: '14.90',
+            protectionLabel: 'Shipping & Customs Protection',
+            tax: '0.00',
+          },
+        },
+      },
+    });
+    assert.equal(pricedOrd.ok, true);
+    // Subsequent tracking-only update omitting pricing & items must NOT erase stored pricing or rich items
+    const trackOnly = app.crmHub.service.ingestOmsEvent({
+      eventId: 'evt_priced_ord_2',
+      eventType: 'hq.tracking.updated',
+      envelope: {
+        order: {
+          id: 's0010:wc_priced_12116',
+          storeId: 's0010',
+          storeDomain: 'dalhoben.com',
+          orderNumber: 'US20261212629',
+          orderStatus: 'paid',
+          fulfillmentStatus: 'in_transit',
+          amount: '312.90',
+          currency: 'USD',
+          updatedAt: tOrd2,
+          customerIdentity: { phone: '+19399691308', email: 'paco.test@example.com', name: 'Francisco Carballo' },
+          items: [],
+          shipments: [{ carrier: 'FedEx', trackingNumber: '386628253366', status: 'in_transit' }],
+        },
+      },
+    });
+    assert.equal(trackOnly.ok, true);
+    const detailAfter = app.crmHub.service.getCustomer360(pricedOrd.customerId, mangoUser);
+    const ordHit = detailAfter.orders.find((o) => o.orderNumber === 'US20261212629');
+    assert.ok(ordHit);
+    assert.equal(ordHit.items.length, 2, 'rich items must survive tracking-only update');
+    assert.equal(ordHit.items[0].spu, '11265');
+    assert.equal(ordHit.items[0].unitPrice, '279.00');
+    assert.equal(ordHit.pricing.subtotal, '279.00');
+    assert.equal(ordHit.pricing.shippingFee, '19.00');
+    assert.equal(ordHit.pricing.protectionFee, '14.90');
+    assert.equal(ordHit.pricing.tax, '0.00');
   } finally {
     if (app) await app.close();
     fs.rmSync(dir, { recursive: true, force: true });
