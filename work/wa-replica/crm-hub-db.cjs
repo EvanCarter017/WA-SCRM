@@ -463,6 +463,21 @@ function openCrmDb(dbPath) {
       created_at TEXT NOT NULL
     );
     CREATE INDEX IF NOT EXISTS idx_crm_pii_grants_user ON crm_pii_grants(username, revoked_at, expires_at);
+
+    -- Read-only Storefront/HQ product catalog & pricing snapshot cache (Single Source of Truth = Storefront/HQ)
+    CREATE TABLE IF NOT EXISTS crm_catalog_snapshots (
+      scope_key TEXT PRIMARY KEY,
+      snapshot_version TEXT NOT NULL DEFAULT '',
+      etag TEXT NOT NULL DEFAULT '',
+      currency TEXT NOT NULL DEFAULT 'USD',
+      source TEXT NOT NULL DEFAULT 'vialcove-hq',
+      item_count INTEGER NOT NULL DEFAULT 0,
+      generated_at TEXT,
+      synced_at TEXT NOT NULL,
+      last_checked_at TEXT,
+      last_error TEXT NOT NULL DEFAULT '',
+      payload_json TEXT NOT NULL DEFAULT '{}'
+    );
   `);
 
   // Idempotent column migrations for existing crm.db files

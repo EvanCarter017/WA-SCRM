@@ -2276,7 +2276,7 @@
         }
       }
       const sku = String(it?.sku || '').trim();
-      const spu = String(it?.spu || '').trim();
+      let spu = String(it?.spu || '').trim();
       const qty = Math.max(1, Number(it?.qty ?? it?.quantity ?? 1) || 1);
       const rawUnit = it?.unitPrice ?? it?.unit_price ?? it?.price;
       const unitNum = (rawUnit !== undefined && rawUnit !== null && rawUnit !== '' && Number.isFinite(Number(rawUnit))) ? Number(rawUnit) : NaN;
@@ -2284,7 +2284,16 @@
       const lineNum = (rawLine !== undefined && rawLine !== null && rawLine !== '' && Number.isFinite(Number(rawLine)))
         ? Number(rawLine)
         : (Number.isFinite(unitNum) ? unitNum * qty : NaN);
-      const rawImg = String(it?.imageUrl || it?.image_url || it?.thumbnail || '').trim();
+      let rawImg = String(it?.imageUrl || it?.image_url || it?.thumbnail || '').trim();
+      // Enrich missing thumbnail/SPU from read-only Storefront catalog snapshot (NEVER overwrite historical unitPrice!)
+      if ((!rawImg || !spu) && sku && Array.isArray(window.WA_SITE?.catalog?.items)) {
+        const skuLow = sku.toLowerCase();
+        const catHit = window.WA_SITE.catalog.items.find((ci) => String(ci?.sku || ci?.shortCode || '').trim().toLowerCase() === skuLow);
+        if (catHit) {
+          if (!rawImg && catHit.imageUrl) rawImg = String(catHit.imageUrl).trim();
+          if (!spu && catHit.spu) spu = String(catHit.spu).trim();
+        }
+      }
       const imageUrl = (/^https?:\/\//i.test(rawImg) || rawImg.startsWith('/')) ? rawImg : '';
       const giftLabel = String(it?.giftLabel || '满赠赠品').trim() || '满赠赠品';
       return { name, spec, sku, spu, qty, unitNum, lineNum, isGift: hasGiftTag, giftLabel, imageUrl };

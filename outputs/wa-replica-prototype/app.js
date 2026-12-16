@@ -17127,12 +17127,35 @@ function lcParseDeepLinkPhone(rawPhone, { countryHint = '', hadRawPlus = false }
       const gapText = gapHrs === null ? '' : (gapHrs >= 24 ? `，距上次回复约${Math.round(gapHrs / 24)}天` : `，距上次回复约${gapHrs}小时`);
       parts.push(`最近互动：客户已回复${inbound.length}条${gapText}`);
     }
+    // Enrich AI context with live Storefront catalog snapshot prices for SKUs/products mentioned in recent chat (read-only SSOT)
+    const cat = window.WA_SITE?.catalog;
+    if (cat?.available && Array.isArray(cat.items) && cat.items.length) {
+      const recentTxt = msgs.slice(-6).map(m => String(m.text || m.transcript || '')).join(' ').toLowerCase();
+      const matched = [];
+      const seenSku = new Set();
+      for (const it of cat.items) {
+        if (!it || it.status === 'inactive') continue;
+        const sku = String(it.sku || it.shortCode || '').trim();
+        const name = String(it.productName || '').trim();
+        if (!sku || seenSku.has(sku)) continue;
+        const skuRe = new RegExp(`(?:^|[^a-z0-9])${sku.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?:$|[^a-z0-9])`, 'i');
+        const hitSku = skuRe.test(recentTxt);
+        const hitName = name.length >= 5 && recentTxt.includes(name.toLowerCase());
+        if (hitSku || hitName) {
+          seenSku.add(sku);
+          const stockTag = it.stockStatus === 'out_of_stock' ? '[缺货]' : '';
+          matched.push(`${sku}(${name}${it.spec ? ' ' + it.spec : ''}): $${it.unitPrice}${stockTag}`);
+          if (matched.length >= 6) break;
+        }
+      }
+      if (matched.length) parts.push(`独立站实时报价参考：${matched.join('，')}`);
+    }
     const notes = String(c.notes || '').replace(/\s+/g, ' ').trim();
     const base = parts.join('；');
-    if (!notes) return base.slice(0, 600);
+    if (!notes) return base.slice(0, 760);
     const prefix = base ? `${base}；私密备注：` : '私密备注：';
-    const remain = 600 - prefix.length;
-    if (remain <= 0) return base.slice(0, 600);
+    const remain = 760 - prefix.length;
+    if (remain <= 0) return base.slice(0, 760);
     return prefix + notes.slice(0, remain);
   }
   function aiClearCandidates(customerId, redraw = true) {
@@ -18560,29 +18583,36 @@ function lcParseDeepLinkPhone(rawPhone, { countryHint = '', hadRawPlus = false }
   };
 
   // ============================================================================
-  // The price list (plan 037). A person uploads an Excel or CSV file on the page "价格表"; the file is read in the
-  // browser (pricefile.js) and its products replace the list. In a conversation the button "报价" beside the
-  // message box finds products; the products ticked there are checked in a confirm window — quantity, unit price,
-  // amount and total — and go into the message box together (plans 078, 080). Nothing here sends a message, suggests
-  // a product by itself or calls a server; a price is shown as the file gives it, with the sign of the currency
-  // chosen for the list when it was uploaded (plans 059, 078).
+  // Read-only Storefront / HQ Catalog Snapshot & Quote Workbench (Phase 2).
+  // Storefront / HQ is the Single Source of Truth for SKUs, prices, stock,
+  // US/PR tiered shipping rules, Shipping & Customs Protection, gift tiers,
+  // and public coupon presets. SCRM caches a read-only snapshot (synced via
+  // fidelity-boot.js -> /api/crm/catalog/snapshot & /api/crm/catalog/sync).
+  // Neither pricefile.js nor this module calls a server directly or sends a
+  // message automatically; confirmed quotes only populate #composer-text.
   // ============================================================================
-  const PRICE_MESSAGES = {
-    'too-large': '文件超过 5 MB，无法作为价格表。',
-    'too-long': '价格表的内容过多，请精简后再上传。',
-    'too-many-rows': '价格表的行数过多，请拆分或精简后再上传。',
-    'old-excel': '这是旧版 Excel（.xls）文件。请在 Excel 中另存为 .xlsx 或 CSV 后再上传。',
-    unreadable: '无法读取这个文件。请上传 Excel（.xlsx）或 CSV 文件。',
-    'no-table': '文件里没有找到表格：需要一行表头和至少一行产品。',
-    'no-prices': '文件里没有找到价格列：价格一列的内容应为数字。',
-  };
   const PRICE_QUOTE_ROWS = 50;
   const PRICE_MATCH_VISIBLE = 3;
   const priceMatchExpanded = new Set();
-  const priceView = { query: '', quote: '', pending: null, picked: [], shipping: '', shippingBadInput: false, coupons: [], source: 'shared', quoteList: null };
+  const priceView = {
+    query: '',
+    category: 'all',
+    quote: '',
+    picked: [],
+    region: 'US',
+    shippingRuleCode: '',
+    shippingAuto: true,
+    shipping: '',
+    shippingBadInput: false,
+    protectionOn: false,
+    includeGifts: false,
+    coupons: [],
+    syncing: false,
+    rulesOpen: false,
+    quoteList: null,
+  };
   ui.pageSizes.prices ||= 20;
 
-  // Personal override of this sub-site, and universal team price list published on master (personal overrides shared).
   const priceValidList = list => (list && Array.isArray(list.rows) && Array.isArray(list.columns?.prices) ? list : null);
   function priceList() {
     return priceValidList(data.priceList);
@@ -18590,81 +18620,109 @@ function lcParseDeepLinkPhone(rawPhone, { countryHint = '', hadRawPlus = false }
   function sharedPriceList() {
     return priceValidList(window.WA_SITE?.shared?.priceList);
   }
+  function rawCatalogSnapshot() {
+    const c = window.WA_SITE?.catalog;
+    return c && typeof c === 'object' ? c : null;
+  }
+  function catalogPriceList() {
+    const cat = rawCatalogSnapshot();
+    if (!cat?.available || !Array.isArray(cat.items) || !cat.items.length) return null;
+    const cur = String(cat.currency || 'USD').trim().toUpperCase() || 'USD';
+    const rows = cat.items
+      .filter(it => it && it.status !== 'inactive')
+      .map(it => {
+        const sku = String(it.sku || it.shortCode || '').trim();
+        const name = String(it.productName || it.displayTitle || sku).trim();
+        const spec = String(it.spec || '').trim();
+        const img = String(it.imageUrl || '').trim();
+        return {
+          code: sku,
+          spu: String(it.spu || '').trim(),
+          name,
+          spec,
+          category: String(it.category || '').trim(),
+          imageUrl: (/^https?:\/\//i.test(img) || img.startsWith('/')) ? img : '',
+          compareAtPrice: it.compareAtPrice ? String(it.compareAtPrice) : '',
+          stockStatus: String(it.stockStatus || 'in_stock'),
+          aliases: Array.isArray(it.aliases) ? it.aliases : [],
+          tierPricing: Array.isArray(it.tierPricing) ? it.tierPricing : [],
+          prices: [String(it.unitPrice ?? '')],
+        };
+      })
+      .filter(r => r.code || r.name);
+    if (!rows.length) return null;
+    return {
+      file: '独立站实时报价快照',
+      at: cat.syncedAt || cat.generatedAt || '',
+      by: '独立站 / HQ',
+      currency: cur,
+      isCatalogSnapshot: true,
+      snapshotVersion: String(cat.snapshotVersion || ''),
+      stale: Boolean(cat.stale),
+      lastError: String(cat.lastError || ''),
+      columns: { code: 'SKU', name: '产品名称', spec: '规格', prices: [`官网售价 (${cur})`] },
+      rows,
+    };
+  }
+  // Primary source is always the read-only Storefront/HQ snapshot; legacy manual lists only act as offline fallback.
   function effectivePriceList() {
-    return priceList() || sharedPriceList() || null;
+    return catalogPriceList() || sharedPriceList() || priceList() || null;
   }
   function activeQuoteList() {
-    const shared = sharedPriceList(), mine = priceList();
-    if (priceView.source === 'personal' && mine) return mine;
-    if (priceView.source === 'shared' && shared) return shared;
-    return mine || shared || null;
+    return effectivePriceList();
   }
   // Snapshot of the list currently displayed in an open quote dialog so background refreshes never shift row indexes.
   function priceQuoteList() {
     return priceValidList(priceView.quoteList) || activeQuoteList();
   }
+
   // Letters and digits only, in lower case: "PRD-A 01" is found by "prda01".
   const priceFold = value => String(value ?? '').toLowerCase().replace(/[\s\-_./]+/g, '');
-  // The products that carry every word of the query in their code, name or specification; those whose code
-  // starts with the query come first.
-  function priceMatches(query, list = priceList()) {
+  function priceMatches(query, list = effectivePriceList(), category = 'all') {
     if (!list) return [];
+    let base = list.rows;
+    if (category && category !== 'all') {
+      base = base.filter(e => String(e.category || '') === category);
+    }
     const words = String(query || '').trim().split(/\s+/).map(priceFold).filter(Boolean);
-    if (!words.length) return list.rows;
+    if (!words.length) return base;
     const whole = words.join('');
-    const found = list.rows.filter(entry => {
-      const hay = [entry.code, entry.name, entry.spec].map(priceFold).join(' ');
+    const found = base.filter(entry => {
+      const hay = [entry.code, entry.spu, entry.name, entry.spec, entry.category, ...(Array.isArray(entry.aliases) ? entry.aliases : [])].map(priceFold).join(' ');
       return words.every(word => hay.includes(word));
     });
     return [...found.filter(entry => priceFold(entry.code).startsWith(whole)), ...found.filter(entry => !priceFold(entry.code).startsWith(whole))];
   }
-  // The currency a price column's header names: "Price ($)" gives "$40", "USD" gives "USD 40", none gives "40".
-  // A price that carries its own sign in the file ("$40") stays as it is.
+
   const PRICE_CURRENCY = /US\$|HK\$|[$€£¥₹₽₩₫฿]|\b(?:USD|EUR|GBP|CNY|RMB|HKD|JPY|AUD|CAD|SGD|MXN|BRL|INR|AED|SAR)\b/i;
   const PRICE_CURRENCY_WORDS = [[/美元|美金/, '$'], [/欧元/, '€'], [/英镑/, '£'], [/人民币/, '¥']];
   function priceMoney(label, value) {
     const sign = PRICE_CURRENCY.exec(label || '')?.[0] || PRICE_CURRENCY_WORDS.find(([word]) => word.test(label || ''))?.[1] || '';
     return !sign || /[$€£¥]/.test(value) ? value : /^[A-Za-z]{3}$/.test(sign) ? `${sign.toUpperCase()} ${value}` : sign + value;
   }
-  // What a price column is called once the currency is taken out of its header: "100+ ($)" is "100+".
   const priceColumnName = label => String(label || '').replace(PRICE_CURRENCY, '').replace(/[（(]\s*[）)]/g, '').replace(/\s+/g, ' ').trim();
-  // The currency of the whole list, chosen in the confirm dialog of an upload (plan 059): one of these codes, or ''
-  // for none. The choice starts on the currency the price columns' headers name. A list saved before the choice
-  // existed has no currency and shows every price in the currency its own column's header names, as before.
   const PRICE_CURRENCIES = [['USD', '美元'], ['EUR', '欧元'], ['CNY', '人民币'], ['GBP', '英镑'], ['HKD', '港币'], ['JPY', '日元'], ['AUD', '澳元'], ['CAD', '加元'], ['SGD', '新加坡元'], ['MXN', '墨西哥比索'], ['BRL', '巴西雷亚尔'], ['INR', '印度卢比'], ['AED', '阿联酋迪拉姆'], ['SAR', '沙特里亚尔'], ['RUB', '俄罗斯卢布'], ['KRW', '韩元'], ['VND', '越南盾'], ['THB', '泰铢']];
   const PRICE_SIGN_CODES = { 'US$': 'USD', 'HK$': 'HKD', $: 'USD', '€': 'EUR', '£': 'GBP', '¥': 'CNY', '₹': 'INR', '₽': 'RUB', '₩': 'KRW', '₫': 'VND', '฿': 'THB', RMB: 'CNY' };
-  // The sign that stands for the list's currency in front of a price (plan 078): "$40", not "USD 40". The other
-  // dollars and the yen have signs of their own, so that "$" always means US dollars; a currency without a common
-  // sign (AED, SAR) keeps its code: "AED 40".
   const PRICE_SYMBOLS = { USD: '$', EUR: '€', GBP: '£', CNY: '¥', JPY: 'JP¥', HKD: 'HK$', AUD: 'A$', CAD: 'C$', SGD: 'S$', MXN: 'MX$', BRL: 'R$', INR: '₹', RUB: '₽', KRW: '₩', VND: '₫', THB: '฿' };
-  // The currency a header names, as a code: "Price ($)" gives USD, "售价（人民币）" gives CNY, "售价" gives ''.
   function priceHeaderCurrency(label) {
     const sign = PRICE_CURRENCY.exec(label || '')?.[0]?.toUpperCase();
     const word = PRICE_CURRENCY_WORDS.find(([pattern]) => pattern.test(label || ''))?.[1];
     return sign ? PRICE_SIGN_CODES[sign] || sign : PRICE_SIGN_CODES[word] || '';
   }
   const priceCurrencyLabel = code => `${code} ${PRICE_CURRENCIES.find(([known]) => known === code)?.[1] || ''}`.trim();
-  // A price as the page shows and quotes it: with the sign of the list's currency ("$40"; plan 078), or with none
-  // when none was chosen. A price that carries its own sign in the file ("$40") stays as it is.
   function priceShown(list, at, value) {
     if (list.currency === undefined) return priceMoney(list.columns.prices[at], value);
     return list.currency && !/[$€£¥]/.test(value) ? (PRICE_SYMBOLS[list.currency] || list.currency + ' ') + value : value;
   }
-  // A price column's head: as the file names it; once a currency was chosen for the list, without the header's own
-  // currency and with the chosen one: "Price ($)" with EUR chosen is "Price（EUR）".
   const priceHead = (list, label, i) => (list.currency === undefined ? label || `价格 ${i + 1}` : `${priceColumnName(label) || `价格 ${i + 1}`}${list.currency ? `（${list.currency}）` : ''}`);
   const priceHeads = list => [list.columns.code || '简称', ...(list.columns.name ? [list.columns.name] : []), ...(list.columns.spec ? [list.columns.spec] : []), ...list.columns.prices.map((label, i) => priceHead(list, label, i))];
   const priceCells = (list, entry) => [entry.code, ...(list.columns.name ? [entry.name] : []), ...(list.columns.spec ? [entry.spec] : []), ...list.columns.prices.map((label, i) => entry.prices[i] || '')];
-  // The line of a product, e.g. "Product Alpha PRDA01 (100*10 Units): $40", with the list's price or the unit price
-  // given in the confirm window (plan 080). With several price columns the line says which one: "... : $10.5 (100+)".
   function priceLine(list, entry, at, value = entry.prices[at]) {
     const label = list.columns.prices[at] || '';
     const column = list.columns.prices.length > 1 ? priceColumnName(label) : '';
     return `${[entry.name, entry.code].filter(Boolean).join(' ')}${entry.spec ? ` (${entry.spec})` : ''}: ${priceShown(list, at, value)}${column ? ` (${column})` : ''}`;
   }
-  // Figures of the confirm window (plan 080): a single price of the file as a number ("1,200.50" is 1200.5; ranges
-  // like "$10-20" or notes are NaN so the agent enters the confirmed unit price), unit prices keep up to 6 decimals
-  // without trailing zeros ($0.004 stays $0.004), line amounts round cleanly and Total sums the displayed line amounts.
+
   const PRICE_SINGLE = /^[-+]?(?:US\$|HK\$|[$€£¥₹₽₩₫฿]\s?)?(\d{1,3}(?:,\d{3})+|\d+)(?:\.(\d+))?(?:\s?(?:US\$|HK\$|[$€£¥₹₽₩₫฿]))?$/;
   const priceNumber = value => {
     const m = PRICE_SINGLE.exec(String(value ?? '').trim());
@@ -18672,7 +18730,12 @@ function lcParseDeepLinkPhone(rawPhone, { countryHint = '', hadRawPlus = false }
     return Number(m[1].replace(/,/g, '') + (m[2] ? '.' + m[2] : ''));
   };
   const priceUnitFigure = number => (Number.isFinite(number) ? String(Number(number.toFixed(6))) : '');
-  const priceFigure = number => (Number.isFinite(number) ? String(Number(number.toFixed(number > 0 && number < 0.01 ? 4 : 2))) : '');
+  const priceFigure = number => {
+    if (!Number.isFinite(number)) return '';
+    if (number > 0 && number < 0.01) return String(Number(number.toFixed(4)));
+    const rounded = Number(number.toFixed(2));
+    return Number.isInteger(rounded) ? String(rounded) : rounded.toFixed(2);
+  };
   const priceValid = item => /^\d+$/.test(item.qty) && Number(item.qty) >= 1 && /^\d+(\.\d+)?$/.test(item.price);
   const priceAmount = item => {
     const raw = Number(item.qty) * Number(item.price);
@@ -18683,6 +18746,88 @@ function lcParseDeepLinkPhone(rawPhone, { countryHint = '', hadRawPlus = false }
     const seen = new Set(items.map(item => priceHeaderCurrency(list.columns.prices[item.at] || '')));
     return seen.size > 1;
   };
+
+  // ---- Storefront rule evaluators (Shipping tiers, Protection tiers, Gift tiers, Coupons) ----
+  function priceDetectCustomerRegion(c) {
+    if (!c) return 'US';
+    const rawPhone = String(c.phone || c.waChat || '').replace(/\D+/g, '');
+    if (/^1?(?:787|939)\d{7}$/.test(rawPhone)) return 'PR';
+    const lang = String(c.language || '').toLowerCase();
+    if (/es-pr|波多黎各|puerto\s*rico/.test(lang)) return 'PR';
+    const st = String(c.state || c.country || '').toUpperCase();
+    if (st === 'PR') return 'PR';
+    return 'US';
+  }
+  function priceMatchTierFee(tiers, subtotal, fallbackFee = 0) {
+    if (!Number.isFinite(subtotal)) return NaN;
+    if (Array.isArray(tiers) && tiers.length) {
+      for (const t of tiers) {
+        const min = t.minSubtotal !== undefined && t.minSubtotal !== null && t.minSubtotal !== '' ? Number(t.minSubtotal) : -Infinity;
+        const max = t.maxSubtotal !== undefined && t.maxSubtotal !== null && t.maxSubtotal !== '' ? Number(t.maxSubtotal) : Infinity;
+        if (subtotal >= min - 1e-6 && subtotal <= max + 1e-6) {
+          const fee = Number(t.fee);
+          if (Number.isFinite(fee)) return Number(fee.toFixed(2));
+        }
+      }
+      const last = tiers[tiers.length - 1];
+      if (last && Number.isFinite(Number(last.fee))) return Number(Number(last.fee).toFixed(2));
+    }
+    const fb = Number(fallbackFee);
+    return Number.isFinite(fb) ? Number(fb.toFixed(2)) : 0;
+  }
+  function priceRuleRegions(r) {
+    if (Array.isArray(r?.regions) && r.regions.length) return r.regions.map(x => String(x).toUpperCase());
+    if (typeof r?.region === 'string' && r.region.trim()) return [r.region.trim().toUpperCase()];
+    return [];
+  }
+  function priceShippingRulesForRegion(region = priceView.region) {
+    const cat = rawCatalogSnapshot();
+    const rules = Array.isArray(cat?.shippingRules) ? cat.shippingRules : [];
+    const rUp = String(region || 'US').toUpperCase();
+    const filtered = rules.filter(r => {
+      const regs = priceRuleRegions(r);
+      return !regs.length || regs.includes(rUp);
+    });
+    return filtered.length ? filtered : rules;
+  }
+  function priceActiveShippingRule() {
+    if (!priceView.shippingRuleCode) return null;
+    const rules = priceShippingRulesForRegion(priceView.region);
+    return rules.find(r => String(r.code || r.id || '') === priceView.shippingRuleCode) || null;
+  }
+  function priceCalcProtectionFee(subtotal) {
+    const pr = rawCatalogSnapshot()?.protectionRule;
+    if (!pr || pr.enabled === false || !Number.isFinite(subtotal) || subtotal <= 0) return 0;
+    return priceMatchTierFee(pr.tiers, subtotal, pr.minFee || 0);
+  }
+  function priceEvaluateGifts(subtotal, region = priceView.region) {
+    const rules = Array.isArray(rawCatalogSnapshot()?.giftRules) ? rawCatalogSnapshot().giftRules : [];
+    const rUp = String(region || 'US').toUpperCase();
+    const regRules = rules
+      .filter(g => {
+        const regs = priceRuleRegions(g);
+        return !regs.length || regs.includes(rUp);
+      })
+      .sort((a, b) => Number(a.minSubtotal || 0) - Number(b.minSubtotal || 0));
+    if (!regRules.length || !Number.isFinite(subtotal)) return { unlocked: [], next: null, gap: 0 };
+    const unlocked = regRules.filter(g => subtotal + 1e-6 >= Number(g.minSubtotal || 0));
+    const next = regRules.find(g => subtotal + 1e-6 < Number(g.minSubtotal || 0)) || null;
+    const gap = next ? Math.max(0, Number((Number(next.minSubtotal || 0) - subtotal).toFixed(2))) : 0;
+    return { unlocked, next, gap };
+  }
+  function priceSyncAutoShipping(list, items) {
+    if (!priceView.shippingAuto || !priceView.shippingRuleCode) return;
+    const rule = priceActiveShippingRule();
+    if (!rule) return;
+    const sub = priceSubtotalNumber(list, items);
+    if (!Number.isFinite(sub)) return;
+    const fee = priceMatchTierFee(rule.tiers, sub, rule.fee);
+    if (Number.isFinite(fee)) {
+      priceView.shipping = fee === 0 ? '0' : priceFigure(fee);
+      priceView.shippingBadInput = false;
+    }
+  }
+
   const priceShippingValid = raw => raw === '' || /^\d+(\.\d+)?$/.test(raw);
   const priceShippingShowInvalid = () => Boolean(priceView.shippingBadInput) || !priceShippingValid(priceView.shipping);
   const priceShippingNumber = raw => (priceView.shippingBadInput ? NaN : (raw === '' ? 0 : (priceShippingValid(raw) ? Number(Number(raw).toFixed(2)) : NaN)));
@@ -18700,18 +18845,19 @@ function lcParseDeepLinkPhone(rawPhone, { countryHint = '', hadRawPlus = false }
   };
   const priceQuoteSummary = (list, items) => {
     const subtotal = priceSubtotalNumber(list, items);
-    if (!Number.isFinite(subtotal)) return { valid: false, subtotal: NaN, shipping: NaN, discount: NaN, total: NaN, clamped: false, hasAdjust: false, coupons: [] };
+    if (!Number.isFinite(subtotal)) return { valid: false, subtotal: NaN, shipping: NaN, protection: 0, discount: NaN, total: NaN, clamped: false, hasAdjust: false, coupons: [] };
     const shipping = priceShippingNumber(priceView.shipping);
+    const protection = priceView.protectionOn ? priceCalcProtectionFee(subtotal) : 0;
     const coupons = priceView.coupons.map(c => ({ ...c, amount: priceCouponAmount(c, subtotal) }));
     if (!Number.isFinite(shipping) || coupons.some(c => !Number.isFinite(c.amount))) {
-      return { valid: false, subtotal, shipping, discount: NaN, total: NaN, clamped: false, hasAdjust: false, coupons };
+      return { valid: false, subtotal, shipping, protection, discount: NaN, total: NaN, clamped: false, hasAdjust: false, coupons };
     }
     const discount = coupons.reduce((acc, c) => acc + Math.round(c.amount * 10000), 0) / 10000;
-    const rawTotal = (Math.round(subtotal * 10000) + Math.round(shipping * 10000) - Math.round(discount * 10000)) / 10000;
+    const rawTotal = (Math.round(subtotal * 10000) + Math.round(shipping * 10000) + Math.round(protection * 10000) - Math.round(discount * 10000)) / 10000;
     const clamped = rawTotal < 0;
     const total = clamped ? 0 : rawTotal;
-    const hasAdjust = shipping > 0 || coupons.some(c => c.amount > 0);
-    return { valid: true, subtotal, shipping, discount, total, clamped, hasAdjust, coupons };
+    const hasAdjust = shipping > 0 || (priceView.shippingRuleCode && shipping === 0) || protection > 0 || coupons.some(c => c.amount > 0);
+    return { valid: true, subtotal, shipping, protection, discount, total, clamped, hasAdjust, coupons };
   };
   const priceTotalText = (list, items) => {
     const sum = priceQuoteSummary(list, items);
@@ -18719,81 +18865,155 @@ function lcParseDeepLinkPhone(rawPhone, { countryHint = '', hadRawPlus = false }
     return priceShown(list, items[0].at, priceFigure(sum.total));
   };
 
-  // ---- page: #prices (价格表) ----
+  function priceStockBadgeHtml(stockStatus) {
+    const s = String(stockStatus || 'in_stock').toLowerCase();
+    if (s === 'out_of_stock') return '<span class="price-stock-pill is-oos">缺货</span>';
+    if (s === 'low_stock') return '<span class="price-stock-pill is-low">低库存</span>';
+    return '<span class="price-stock-pill is-ok">现货</span>';
+  }
+  function priceThumbHtml(entry) {
+    if (entry.imageUrl) {
+      return `<img class="price-thumb-img" src="${esc(entry.imageUrl)}" alt="" loading="lazy">`;
+    }
+    const code = String(entry.code || entry.name || 'SKU').slice(0, 5).toUpperCase();
+    return `<span class="price-thumb-ph" aria-hidden="true">${esc(code)}</span>`;
+  }
+
+  // ---- page: #prices (价格表 · 独立站只读报价快照) ----
+  function priceRulesSummaryHTML() {
+    const cat = rawCatalogSnapshot();
+    if (!cat?.available) return '';
+    const ships = Array.isArray(cat.shippingRules) ? cat.shippingRules : [];
+    const pr = cat.protectionRule;
+    const gifts = Array.isArray(cat.giftRules) ? cat.giftRules : [];
+    const coupons = Array.isArray(cat.couponPresets) ? cat.couponPresets : [];
+    if (!ships.length && !pr && !gifts.length && !coupons.length) return '';
+    const shipCards = ships.map(r => {
+      const regs = priceRuleRegions(r);
+      const reg = regs.length ? `[${regs.join('/')}] ` : '';
+      const tierStr = Array.isArray(r.tiers) && r.tiers.length
+        ? r.tiers.map(t => {
+            const fee = Number(t.fee) === 0 ? '免邮' : `$${Number(t.fee).toFixed(0)}`;
+            if (t.minSubtotal && t.maxSubtotal) return `$${Number(t.minSubtotal).toFixed(0)}–$${Number(t.maxSubtotal).toFixed(0)}: ${fee}`;
+            if (t.minSubtotal) return `≥$${Number(t.minSubtotal).toFixed(0)}: ${fee}`;
+            if (t.maxSubtotal) return `≤$${Number(t.maxSubtotal).toFixed(0)}: ${fee}`;
+            return fee;
+          }).join(' · ')
+        : `$${r.fee}`;
+      return `<div class="price-rule-line"><strong>${esc(reg + (r.label || r.code))}</strong><span>${esc(tierStr)}</span></div>`;
+    }).join('');
+    const protStr = pr && Array.isArray(pr.tiers) && pr.tiers.length
+      ? pr.tiers.map(t => {
+          const fee = `$${Number(t.fee).toFixed(2)}`;
+          if (t.minSubtotal && t.maxSubtotal) return `$${Number(t.minSubtotal).toFixed(0)}–$${Number(t.maxSubtotal).toFixed(0)}: ${fee}`;
+          if (t.minSubtotal) return `≥$${Number(t.minSubtotal).toFixed(0)}: ${fee}`;
+          return `≤$${Number(t.maxSubtotal).toFixed(0)}: ${fee}`;
+        }).join(' · ')
+      : '';
+    const giftStr = gifts.map(g => `<div class="price-rule-line"><span>${esc(g.label || `${g.giftSku} ×${g.giftQty || 1}`)}</span></div>`).join('');
+    const couponStr = coupons.map(c => `<span class="price-coupon-tag"><code>${esc(c.code)}</code> ${c.type === 'percent' ? `${esc(c.value)}% off` : `-$${esc(c.value)}`}${Number(c.minSubtotal) > 0 ? ` (满$${Number(c.minSubtotal).toFixed(0)})` : ''}</span>`).join('');
+    return `<details class="price-rules-strip" data-price-rules-strip${priceView.rulesOpen ? ' open' : ''}>
+      <summary>
+        <strong>独立站配套规则速查</strong>
+        <span>${ships.length} 套运费 · ${pr?.tiers?.length || 0} 档保障费 · ${gifts.length} 档满赠 · ${coupons.length} 个公开优惠码（聊单报价弹窗自动套用）</span>
+      </summary>
+      <div class="price-rules-grid">
+        ${ships.length ? `<div class="price-rule-box"><h5>运费阶梯</h5>${shipCards}</div>` : ''}
+        ${protStr ? `<div class="price-rule-box"><h5>${esc(pr.label || 'Shipping & Customs Protection')}</h5><div class="price-rule-line"><span>${esc(protStr)}</span></div></div>` : ''}
+        ${gifts.length ? `<div class="price-rule-box"><h5>满赠门槛</h5>${giftStr}</div>` : ''}
+        ${coupons.length ? `<div class="price-rule-box"><h5>公开优惠码</h5><div class="price-coupon-tags">${couponStr}</div></div>` : ''}
+      </div>
+    </details>`;
+  }
+
   function priceTableHTML() {
     const list = effectivePriceList();
-    const found = priceMatches(priceView.query, list);
-    const heads = ['序号', ...(list ? priceHeads(list) : ['简称', '名称', '规格', '价格'])].map(esc);
+    const found = priceMatches(priceView.query, list, priceView.category);
+    if (!list) {
+      return fidTable('price-table', ['序号', '商品', '规格', '分类', '官网售价', '库存'], '', '尚未同步独立站报价快照，请点击上方「立即同步最新报价」。', true, 'FileText');
+    }
+    if (list.isCatalogSnapshot) {
+      const heads = ['序号', '商品（SKU / 名称）', '规格', '分类', `官网售价（${list.currency || 'USD'}）`, '库存状态'].map(esc);
+      const rows = paged(found, 'prices').map((entry, i) => {
+        const priceVal = entry.prices[0] || '';
+        const shownPrice = priceVal ? priceShown(list, 0, priceVal) : '—';
+        const cmpNum = Number(entry.compareAtPrice || 0);
+        const curNum = Number(priceVal || 0);
+        const cmpHtml = Number.isFinite(cmpNum) && cmpNum > curNum ? `<del class="price-compare-at">${esc(priceShown(list, 0, priceFigure(cmpNum)))}</del>` : '';
+        return `<tr>
+          <td>${rowNumber('prices', i)}</td>
+          <td><div class="price-cat-cell"><div class="price-thumb">${priceThumbHtml(entry)}</div><div class="price-cat-main"><strong>${esc(entry.name || entry.code)}</strong><div class="price-cat-sub"><code>${esc(entry.code)}</code>${entry.spu ? ` <span>SPU ${esc(entry.spu)}</span>` : ''}</div></div></div></td>
+          <td>${esc(entry.spec || '—')}</td>
+          <td>${entry.category ? `<span class="price-cat-badge">${esc(entry.category)}</span>` : '—'}</td>
+          <td class="price-num-cell"><strong>${esc(shownPrice)}</strong>${cmpHtml}</td>
+          <td>${priceStockBadgeHtml(entry.stockStatus)}</td>
+        </tr>`;
+      }).join('');
+      return fidTable('price-table', heads, rows, '没有匹配的产品', true, 'FileText') + fidPager(found.length, 'prices', [20, 50, 100]);
+    }
+    const heads = ['序号', ...priceHeads(list)].map(esc);
     const rows = paged(found, 'prices').map((entry, i) => `<tr><td>${rowNumber('prices', i)}</td>${priceCells(list, entry).map(cell => `<td>${esc(cell || '—')}</td>`).join('')}</tr>`).join('');
-    return fidTable('price-table', heads, rows, list ? '没有匹配的产品' : '还没有价格表。请在主管主站上传全站通用价格表，或在此上传本子站专属价格表。', true, 'FileText') + fidPager(found.length, 'prices', [20, 50, 100]);
+    return fidTable('price-table', heads, rows, '没有匹配的产品', true, 'FileText') + fidPager(found.length, 'prices', [20, 50, 100]);
   }
+
   function renderPriceList() {
-    const list = priceList(), shared = sharedPriceList(), active = effectivePriceList();
-    const sharedNote = list && shared
-      ? `<div class="price-shared-banner is-override"><strong>本子站已使用个人价格表覆盖全站通用表</strong><span>当前聊天自动识别产品价格与「报价」默认按本子站个人表生效（共 ${list.rows.length} 项）；彻底删除个人表后将自动恢复全站通用表（${esc(shared.file || '全站通用价格表')} · ${shared.rows.length} 项）。</span></div>`
-      : shared
-        ? `<div class="price-shared-banner"><strong>当前使用全站通用价格表</strong><span>${esc(shared.file || '全站通用价格表')} · 共 ${shared.rows.length} 个产品${shared.currency ? `（${esc(priceCurrencyLabel(shared.currency))}）` : ''}。全站所有子站自动生效；如需单独调整本子站报价，可在下方上传个人表进行覆盖。</span></div>`
-        : '';
-    const about = list
-      ? `本子站覆盖表：${list.file || '未命名文件'}，共 ${list.rows.length} 个产品${list.currency === undefined ? '' : list.currency ? `，售价币种 ${priceCurrencyLabel(list.currency)}` : '，售价不显示币种'}，${fidDate(list.at)} 由 ${member(list.by)?.name || list.by || '—'} 上传`
-      : shared
-        ? `当前生效：全站通用表（${shared.rows.length} 个产品，未设置本子站覆盖）`
-        : '尚未上传价格表';
+    const cat = rawCatalogSnapshot();
+    const list = effectivePriceList();
+    const legacyMine = priceList();
+    const isSnap = Boolean(list?.isCatalogSnapshot);
+    const categories = isSnap
+      ? Array.from(new Set(list.rows.map(r => r.category).filter(Boolean)))
+      : [];
+    if (priceView.category !== 'all' && !categories.includes(priceView.category)) priceView.category = 'all';
+
+    const banner = isSnap
+      ? `<div class="price-shared-banner${list.stale ? ' is-override' : ''}" data-price-catalog-banner>
+          <strong>独立站实时报价快照（只读真源）</strong>
+          <span>版本 <code>${esc(list.snapshotVersion || '—')}</code> · 共 <strong>${list.rows.length}</strong> 个在售商品（${esc(priceCurrencyLabel(list.currency || 'USD'))}） · 同步于 ${esc(list.at ? fidDate(list.at) : '—')}${list.stale ? ' · 快照已超 24 小时，建议点击刷新' : ''}${list.lastError ? ` · 最近同步异常：${esc(list.lastError)}` : ''}</span>
+        </div>`
+      : `<div class="price-shared-banner is-override" data-price-catalog-banner>
+          <strong>等待同步独立站报价快照</strong>
+          <span>${cat?.lastError ? `最近同步提示：${esc(cat.lastError)} · ` : ''}请点击下方「立即同步最新报价」从独立站 / HQ 拉取最新商品价格与优惠规则。${list ? `（当前临时降级展示历史缓存表 ${list.rows.length} 项）` : ''}</span>
+        </div>`;
+
+    const catPills = categories.length > 1
+      ? `<div class="price-cat-chips" role="tablist" aria-label="商品分类">
+          <button type="button" class="price-cat-chip${priceView.category === 'all' ? ' active' : ''}" data-action="priceCategory" data-id="all">全部 (${list.rows.length})</button>
+          ${categories.map(catName => {
+            const cnt = list.rows.filter(r => r.category === catName).length;
+            return `<button type="button" class="price-cat-chip${priceView.category === catName ? ' active' : ''}" data-action="priceCategory" data-id="${esc(catName)}">${esc(catName)} (${cnt})</button>`;
+          }).join('')}
+        </div>`
+      : '';
+
     return `<section class="fid-page"><div class="fid-panel price-panel">
-      ${fidHead('价格表', '全站通用价格表由主站统一维护并自动覆盖全站子站；如需为本子站单独调整价格，可上传一份 Excel（.xlsx）或 CSV 文件进行覆盖。')}
-      ${sharedNote}
+      ${fidHead('价格表', '商品目录、售价、库存、运费档位、保障费、满赠门槛与公开优惠码均由独立站 / HQ 自动同步（只读快照，无需手工上传 Excel）。')}
+      ${banner}
       <div class="fid-actions price-toolbar">
-        ${fidButton(shared && !list ? '上传覆盖价格表' : '上传价格表', 'priceUpload', 'File', 'blue')}
-        <input type="file" id="price-file" accept=".xlsx,.csv,text/csv,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" hidden>
-        <input type="search" class="fid-input" id="price-search" aria-label="搜索价格表" placeholder="搜索简称 / 名称 / 规格" value="${esc(priceView.query)}" ${active ? '' : 'disabled'}>
-        ${list ? fidButton('彻底删除价格表', 'priceClear', 'Trash2') : ''}
-        <span class="fid-small-note" id="price-about">${esc(about)}</span>
+        ${fidButton(priceView.syncing ? '正在同步…' : '立即同步最新报价', 'priceSyncCatalog', 'RefreshCw', 'blue', priceView.syncing ? 'disabled' : '')}
+        <input type="search" class="fid-input" id="price-search" aria-label="搜索价格表" placeholder="搜索 SKU / SPU / 商品名称 / 规格" value="${esc(priceView.query)}" ${list ? '' : 'disabled'}>
+        ${legacyMine ? fidButton('彻底删除旧手工表', 'priceClear', 'Trash2') : ''}
       </div>
-      <p class="price-note">文件要求：一张表，第一行为表头；内容为数字的列会被识别为价格（可以有多列），其余各列从左到右依次为产品简称、名称、规格。上传个人表会覆盖当前子站报价，删除个人表后自动恢复全站通用表。</p>
+      ${priceRulesSummaryHTML()}
+      ${catPills}
       <div class="fid-table-card" id="price-table-card">${priceTableHTML()}</div>
     </div></section>`;
   }
+
   function priceRefreshTable() {
     const card = $('#price-table-card');
     if (!card) return;
     card.innerHTML = priceTableHTML();
     paintIcons(card);
   }
-  const priceProblem = code => fidDialog('无法使用这个文件', `<div class="modal-body"><p>${esc(PRICE_MESSAGES[code] || PRICE_MESSAGES.unreadable)}</p></div>`, fidButton('知道了', 'close', '', 'blue'));
-  // A file was chosen: read it here in the browser and show what was found before anything is replaced.
-  async function priceRead(file) {
-    if (!file) return;
-    if (file.size > window.WA_PRICE_FILE.LIMITS.bytes) return priceProblem('too-large');
-    let list;
-    try {
-      list = await window.WA_PRICE_FILE.read(new Uint8Array(await file.arrayBuffer()));
-    } catch (problem) {
-      return priceProblem(problem?.code);
-    }
-    priceView.pending = { file: String(file.name || '').slice(0, 120), columns: list.columns, rows: list.rows };
-    const heads = priceHeads(list).map(esc), first = list.rows.slice(0, 5);
-    const names = [['简称', list.columns.code], ['名称', list.columns.name], ['规格', list.columns.spec], ['价格', list.columns.prices.join('、')]].filter(([, label]) => label);
-    const start = list.columns.prices.map(priceHeaderCurrency).find(Boolean) || '';
-    fidDialog('确认价格表', `<div class="modal-body price-preview">
-      <p>文件：<strong>${esc(priceView.pending.file)}</strong></p>
-      <p>读取到 <strong>${list.rows.length}</strong> 个产品${list.skipped ? `，另有 ${list.skipped} 行没有价格，已略过` : ''}。各列按表头识别为：${names.map(([name, label]) => `${name} = ${esc(label)}`).join('；')}。</p>
-      ${fidFormRow('售价币种', `<select class="fid-select" id="price-currency">${option('', '不显示币种', start)}${PRICE_CURRENCIES.map(([code]) => option(code, priceCurrencyLabel(code), start)).join('')}</select><span class="fid-field-help">报价时每个价格前都带上这个币种的符号，例如「$40」；没有通用符号的币种写代码，例如「AED 40」。${start ? '已按表头选好，可以更改。' : ''}</span>`, 'price-currency')}
-      <div class="fid-table-scroll"><table class="fid-table price-table"><thead><tr>${heads.map(head => `<th scope="col">${head}</th>`).join('')}</tr></thead><tbody>${first.map(entry => `<tr>${priceCells(list, entry).map(cell => `<td>${esc(cell || '—')}</td>`).join('')}</tr>`).join('')}</tbody></table></div>
-      <p class="price-note">${list.rows.length > first.length ? `以上为前 ${first.length} 个产品。` : ''}确认后将${priceList() ? '替换当前价格表' : '作为价格表使用'}。</p>
-    </div>`, fidButton('确认使用', 'priceUse', '', 'blue') + fidButton('取 消', 'close'), true);
-  }
 
   // ---- conversation: the button "报价", its dialog, and inline bubble quote match box ----
-  // Called by the message box (see build-fidelity.cjs); a function declaration, so it exists from the start.
   function priceQuoteButton() {
-    return `<button type="button" class="price-quote-button" data-action="priceQuote" aria-label="报价" title="从价格表选择产品，把价格放入消息框">${icon('ListOrdered')}<span>报价</span></button>`;
+    return `<button type="button" class="price-quote-button" data-action="priceQuote" aria-label="报价" title="从独立站实时报价快照选择产品，把报价放入消息框">${icon('ListOrdered')}<span>报价</span></button>`;
   }
-  // Sub-site personal price list overrides the universal team price list when uploaded.
   function priceMatchSources() {
-    const mine = priceList(), shared = sharedPriceList();
-    if (mine) return [{ src: 'personal', list: mine }];
-    if (shared) return [{ src: 'shared', list: shared }];
-    return [];
+    const active = effectivePriceList();
+    return active ? [{ src: active.isCatalogSnapshot ? 'catalog' : 'legacy', list: active }] : [];
   }
   function priceMatchDollar(list, at, value) {
     const shown = priceShown(list, at, value);
@@ -18805,7 +19025,6 @@ function lcParseDeepLinkPhone(rawPhone, { countryHint = '', hadRawPlus = false }
     const body = typeof openwaCaption === 'function' ? openwaCaption(c, m) : (m.text || '');
     return String(body || m.transcript || '').trim();
   }
-  // Renders a compact quote card beside both inbound and outbound bubbles when message text matches catalog items.
   function priceMatchSideHTML(c, m) {
     const matcher = window.WA_PRICE_FILE?.match;
     if (typeof matcher !== 'function') return '';
@@ -18838,76 +19057,99 @@ function lcParseDeepLinkPhone(rawPhone, { countryHint = '', hadRawPlus = false }
       : '';
     return `<aside class="wa-price-match-box" aria-label="匹配报价">${rows}${toggle}</aside>`;
   }
+
   function priceQuoteRows() {
     const list = priceQuoteList();
-    if (!list) return `<div class="price-quote-empty"><p>还没有价格表。</p>${fidButton('去上传价格表', 'priceOpenPage', 'File', 'blue')}</div>`;
-    const found = priceMatches(priceView.quote, list);
+    if (!list) return `<div class="price-quote-empty"><p>尚未同步独立站报价快照。</p>${fidButton('立即同步最新报价', 'priceSyncCatalog', 'RefreshCw', 'blue')}</div>`;
+    const found = priceMatches(priceView.quote, list, 'all');
     if (!found.length) return '<div class="price-quote-empty"><p>没有匹配的产品</p></div>';
     const several = list.columns.prices.length > 1;
     const rows = found.slice(0, PRICE_QUOTE_ROWS).map(entry => {
-      // A box on the left ticks the product (plan 080); its prices are shown, and chosen in the confirm window.
       const row = list.rows.indexOf(entry), picked = priceView.picked.some(item => item.row === row);
       const prices = entry.prices.map((value, at) => (value ? `<span>${several && priceColumnName(list.columns.prices[at]) ? `<small>${esc(priceColumnName(list.columns.prices[at]))}</small> ` : ''}${esc(priceShown(list, at, value))}</span>` : '')).join('');
-      return `<li class="price-quote-row"><label class="price-quote-product"><input type="checkbox" data-price-pick="${row}" ${picked ? 'checked' : ''}><strong>${esc(entry.code)}</strong>${entry.name ? ` <span>${esc(entry.name)}</span>` : ''}${entry.spec ? ` <small>${esc(entry.spec)}</small>` : ''}</label><span class="price-quote-prices">${prices}</span></li>`;
+      const oosBadge = entry.stockStatus === 'out_of_stock' ? ' <span class="price-stock-pill is-oos">缺货</span>' : (entry.stockStatus === 'low_stock' ? ' <span class="price-stock-pill is-low">低库存</span>' : '');
+      const thumb = list.isCatalogSnapshot ? `<span class="price-thumb is-sm">${priceThumbHtml(entry)}</span>` : '';
+      return `<li class="price-quote-row"><label class="price-quote-product"><input type="checkbox" data-price-pick="${row}" ${picked ? 'checked' : ''}>${thumb}<strong>${esc(entry.code)}</strong>${entry.name ? ` <span>${esc(entry.name)}</span>` : ''}${entry.spec ? ` <small>${esc(entry.spec)}</small>` : ''}${oosBadge}</label><span class="price-quote-prices">${prices}</span></li>`;
     }).join('');
     const more = found.length - PRICE_QUOTE_ROWS;
     return `<ul class="price-quote-list">${rows}</ul>${more > 0 ? `<p class="price-note">还有 ${more} 个产品未显示，请继续输入以缩小范围。</p>` : ''}`;
   }
-  // Says how many products are ticked; 确认 needs at least one.
   function priceQuoteCount() {
     const count = $('#price-quote-count'), button = $('#price-quote-confirm');
     if (count) count.textContent = `已选 ${priceView.picked.length} 项`;
     if (button) button.disabled = !priceView.picked.length;
   }
-  // Segmented tabs when both personal override and universal list exist; personal override takes default priority.
   function priceQuoteShow() {
-    const shared = sharedPriceList(), mine = priceList(), active = priceQuoteList();
-    const isPersonal = priceView.source === 'personal' && Boolean(mine);
-    const switcher = shared && mine
-      ? `<div class="price-source-tabs" role="tablist" aria-label="价格表来源">
-          <button type="button" role="tab" class="price-source-tab${isPersonal ? ' active' : ''}" data-action="priceSource" data-id="personal" aria-selected="${isPersonal}">本子站覆盖表 (${mine.rows.length})</button>
-          <button type="button" role="tab" class="price-source-tab${!isPersonal ? ' active' : ''}" data-action="priceSource" data-id="shared" aria-selected="${!isPersonal}">全站通用表 (${shared.rows.length})</button>
+    const active = priceQuoteList();
+    const isSnap = Boolean(active?.isCatalogSnapshot);
+    const sourceBar = isSnap
+      ? `<div class="price-source-bar">
+          <p class="price-source-tag"><span class="fid-shared-badge">独立站实时快照</span> 共 ${active.rows.length} 个产品${active.at ? ` · 同步于 ${esc(fidDate(active.at))}` : ''}${active.stale ? ' · 建议刷新' : ''}</p>
+          <button type="button" class="fid-btn slim" data-action="priceSyncCatalog"${priceView.syncing ? ' disabled' : ''}>${priceView.syncing ? '同步中…' : '同步最新'}</button>
         </div>`
-      : shared ? `<p class="price-source-tag"><span class="fid-shared-badge">全站通用表</span> ${esc(shared.file || '')}（共 ${shared.rows.length} 个产品）</p>` : '';
+      : active
+        ? `<p class="price-source-tag"><span class="fid-shared-badge">缓存价格表</span> ${esc(active.file || '')}（共 ${active.rows.length} 个产品）</p>`
+        : '';
     fidDialog('报价', `<div class="modal-body price-quote">
-      ${switcher}
-      <input type="search" class="fid-input" id="price-quote-search" aria-label="查找产品" placeholder="输入产品简称或名称查找" value="${esc(priceView.quote)}" ${active ? '' : 'disabled'}>
-      <p class="price-note">勾选左侧方框选择产品，可以多选；查找其他产品时，已选的保留。点击「确认」后核对数量和单价，再放入消息框，不会自动发送。</p>
+      ${sourceBar}
+      <input type="search" class="fid-input" id="price-quote-search" aria-label="查找产品" placeholder="输入 SKU / 名称 / 规格查找（例如 TR30、BB30）" value="${esc(priceView.quote)}" ${active ? '' : 'disabled'}>
+      <p class="price-note">勾选左侧方框选择产品，可以多选；查找其他产品时，已选的保留。点击「确认」后自动套用独立站运费阶梯、保障费、满赠与优惠码，放入消息框后不会自动发送。</p>
       <div id="price-quote-rows">${priceQuoteRows()}</div>
     </div>`, `<span class="fid-small-note" id="price-quote-count">已选 ${priceView.picked.length} 项</span>${fidButton('确认', 'priceConfirm', '', 'blue', `id="price-quote-confirm" ${priceView.picked.length ? '' : 'disabled'}`)}${fidButton('关 闭', 'close')}`, true);
     $('#price-quote-search')?.focus();
   }
   function priceQuoteOpen() {
-    if (!selectedCustomer() || !$('#composer-text')) return;
-    Object.assign(priceView, { quote: '', picked: [], shipping: '', shippingBadInput: false, coupons: [], source: priceList() ? 'personal' : 'shared' });
+    const c = selectedCustomer();
+    if (!c || !$('#composer-text')) return;
+    const region = priceDetectCustomerRegion(c);
+    const regRules = priceShippingRulesForRegion(region);
+    const defRule = regRules.find(r => r.isDefault || r.default) || regRules[0] || null;
+    Object.assign(priceView, {
+      quote: '',
+      picked: [],
+      region,
+      shippingRuleCode: defRule ? String(defRule.code || defRule.id || '') : '',
+      shippingAuto: Boolean(defRule),
+      shipping: '',
+      shippingBadInput: false,
+      protectionOn: false,
+      includeGifts: false,
+      coupons: [],
+    });
     priceView.quoteList = activeQuoteList();
     priceQuoteShow();
-    const before = window.WA_SITE?.shared?.version ?? -1;
-    window.WA_SITE?.refreshShared?.(true)?.then(() => {
-      if ((window.WA_SITE?.shared?.version ?? -1) === before) return;
+    window.WA_SITE?.refreshCatalog?.(false)?.then(() => {
       if (!$('#dialog')?.open || !$('#price-quote-rows') || priceView.picked.length > 0) return;
-      if (priceView.source === 'personal' && priceList()) return;
-      const keepSource = priceList() ? 'personal' : 'shared';
-      Object.assign(priceView, { picked: [], shipping: '', shippingBadInput: false, coupons: [], source: keepSource });
-      priceView.quoteList = activeQuoteList();
-      priceQuoteShow();
+      const next = activeQuoteList();
+      if (next && next.snapshotVersion !== priceView.quoteList?.snapshotVersion) {
+        priceView.quoteList = next;
+        priceQuoteShow();
+      }
     });
   }
   window.addEventListener('wa-shared-updated', () => {
     if ($('#dialog')?.open) return;
-    if (ui.view === 'inbox') {
-      openwaRefresh();
-    } else if (['prices', 'ai', 'tags', 'customers', 'followups', 'tag-stats'].includes(ui.view)) {
-      render();
-    }
+    if (ui.view === 'inbox') openwaRefresh();
+    else if (['prices', 'ai', 'tags', 'customers', 'followups', 'tag-stats'].includes(ui.view)) render();
   });
-  // The confirm window (plan 080): the ticked products in the order ticked, each with its quantity, its unit price
-  // — and, when the list has several price columns, the column — its amount, editable shipping, custom coupons, and total.
+  window.addEventListener('wa-catalog-updated', () => {
+    if ($('#dialog')?.open) {
+      if ($('#price-quote-rows') && priceView.picked.length === 0) {
+        priceView.quoteList = activeQuoteList();
+        priceQuoteShow();
+      }
+      return;
+    }
+    if (ui.view === 'inbox') openwaRefresh();
+    else if (ui.view === 'prices') render();
+  });
+
   function priceConfirmOpen(focusSelector = '') {
     const list = priceQuoteList();
     priceView.picked = priceView.picked.filter(item => list?.rows[item.row]?.prices[item.at]);
     const items = priceView.picked, several = list && list.columns.prices.length > 1;
     const mixed = priceMixedCurrencies(list, items);
+    priceSyncAutoShipping(list, items);
     const sum = priceQuoteSummary(list, items);
     const ready = items.length > 0 && items.every(priceValid) && (mixed || sum.valid);
     const sampleAt = items[0]?.at ?? 0;
@@ -18925,14 +19167,72 @@ function lcParseDeepLinkPhone(rawPhone, { countryHint = '', hadRawPlus = false }
     const shippingBad = priceShippingShowInvalid();
     const shippingValid = !shippingBad;
     const shippingNum = priceShippingNumber(priceView.shipping);
-    const shippingShown = !mixed && shippingValid ? (shippingNum > 0 ? `+${fmt(shippingNum)}` : fmt(0)) : '—';
+    const shippingShown = !mixed && shippingValid ? (shippingNum > 0 ? `+${fmt(shippingNum)}` : (priceView.shippingRuleCode ? '免邮 ($0)' : fmt(0))) : '—';
+
+    const cat = rawCatalogSnapshot();
+    const regRules = priceShippingRulesForRegion(priceView.region);
+    const hasCatRules = Boolean(cat?.available && regRules.length);
+    const protRule = cat?.protectionRule && cat.protectionRule.enabled !== false ? cat.protectionRule : null;
+    const protFee = protRule && Number.isFinite(sum.subtotal) ? priceCalcProtectionFee(sum.subtotal) : 0;
+    const giftEval = priceEvaluateGifts(sum.subtotal, priceView.region);
+    const couponPresets = Array.isArray(cat?.couponPresets) ? cat.couponPresets : [];
+
+    const regionBarHtml = hasCatRules
+      ? `<div class="price-region-bar">
+          <span class="price-adjust-label">收件地区与物流</span>
+          <div class="price-region-tabs" role="group" aria-label="收件地区">
+            <button type="button" class="price-region-tab${priceView.region === 'US' ? ' active' : ''}" data-action="priceRegion" data-id="US">US 美国本土</button>
+            <button type="button" class="price-region-tab${priceView.region === 'PR' ? ' active' : ''}" data-action="priceRegion" data-id="PR">PR 波多黎各</button>
+          </div>
+          <select class="fid-select price-ship-rule-select" id="price-shipping-rule" aria-label="运费渠道" title="${esc((regRules.find(r => String(r.code || r.id || '') === priceView.shippingRuleCode)?.label) || '')}" ${mixed ? 'disabled' : ''}>
+            ${regRules.map(r => option(String(r.code || r.id || ''), r.label || r.name || r.code, priceView.shippingRuleCode)).join('')}
+            ${option('', '手动输入 / 不套用规则', priceView.shippingRuleCode)}
+          </select>
+        </div>`
+      : '';
+
+    const protRowHtml = protRule && !mixed
+      ? `<div class="price-adjust-row is-protection">
+          <label class="price-prot-check-wrap">
+            <input type="checkbox" id="price-protection-check" ${priceView.protectionOn ? 'checked' : ''}>
+            <span class="price-adjust-label">${esc(protRule.label || 'Shipping & Customs Protection')}</span>
+            <span class="price-adjust-hint" id="price-prot-hint">按商品小计自动匹配 4 档阶梯（当前 ${esc(fmt(protFee))}）</span>
+          </label>
+          <span class="price-adjust-val${priceView.protectionOn && protFee > 0 ? ' is-shipping-pos' : ''}" id="price-prot-shown">${esc(priceView.protectionOn ? `+${fmt(protFee)}` : fmt(0))}</span>
+        </div>`
+      : '';
+
+    const giftHtml = (() => {
+      if (mixed || (!giftEval.unlocked.length && !giftEval.next)) return '';
+      const unlockedText = giftEval.unlocked.map(g => g.label || `${g.giftSku} ×${g.giftQty || 1}`).join('；');
+      const nextText = giftEval.next ? `再凑 ${fmt(giftEval.gap)} 可解锁：${giftEval.next.label || giftEval.next.giftSku}` : '';
+      return `<div class="price-gift-banner${giftEval.unlocked.length ? ' is-unlocked' : ''}" id="price-gift-banner">
+        <div class="price-gift-main">
+          ${giftEval.unlocked.length ? `<strong>已达满赠：</strong><span>${esc(unlockedText)}</span>` : `<strong>满赠提示：</strong><span>${esc(nextText)}</span>`}
+          ${giftEval.unlocked.length && nextText ? `<small>${esc(nextText)}</small>` : ''}
+        </div>
+        ${giftEval.unlocked.length ? `<label class="price-gift-opt"><input type="checkbox" id="price-gift-include" ${priceView.includeGifts ? 'checked' : ''}><span>附带满赠说明</span></label>` : ''}
+      </div>`;
+    })();
+
+    const presetChipsHtml = couponPresets.length && !mixed
+      ? `<div class="price-preset-coupons">
+          <span class="price-preset-label">独立站公开券：</span>
+          ${couponPresets.map((cp, idx) => {
+            const desc = cp.type === 'percent' ? `${cp.value}% off` : `-$${cp.value}`;
+            const minNote = Number(cp.minSubtotal) > 0 ? ` 满$${Number(cp.minSubtotal).toFixed(0)}` : '';
+            return `<button type="button" class="price-preset-chip" data-action="priceCouponPreset" data-id="${idx}" title="${esc(cp.label || cp.code)}">+ ${esc(cp.code)} (${esc(desc + minNote)})</button>`;
+          }).join('')}
+        </div>`
+      : '';
+
     const couponRows = priceView.coupons.map((c, i) => {
       const cBad = priceCouponShowInvalid(c);
       const cAmt = Number.isFinite(sum.subtotal) ? priceCouponAmount(c, sum.subtotal) : NaN;
       const cShown = !mixed && Number.isFinite(cAmt) ? (cAmt > 0 ? `-${fmt(cAmt)}` : fmt(0)) : '—';
       const badClass = cBad ? ' is-invalid' : '';
       return `<div class="price-coupon-row" data-price-coupon-row="${i}">
-        <input type="text" class="fid-input price-coupon-name" data-price-coupon-name="${i}" maxlength="40" placeholder="券名/码（选填，如 VIP10）" value="${esc(c.name)}" aria-label="优惠券名称" ${mixed ? 'disabled' : ''}>
+        <input type="text" class="fid-input price-coupon-name" data-price-coupon-name="${i}" maxlength="40" placeholder="券名/码（选填，如 VIPFIRST10）" value="${esc(c.name)}" aria-label="优惠券名称" ${mixed ? 'disabled' : ''}>
         <select class="fid-select price-coupon-mode" data-price-coupon-mode="${i}" aria-label="优惠方式" ${mixed ? 'disabled' : ''}>
           ${option('amount', '立减金额', c.mode)}${option('percent', '折扣 (%)', c.mode)}
         </select>
@@ -18941,27 +19241,34 @@ function lcParseDeepLinkPhone(rawPhone, { countryHint = '', hadRawPlus = false }
         ${fidButton('删除', 'priceCouponDrop', '', 'slim', fidActionID(String(i)))}
       </div>`;
     }).join('');
+
     const breakdownParts = [];
     if (sum.valid && sum.hasAdjust) {
       breakdownParts.push(`小计 ${fmt(sum.subtotal)}`);
       if (sum.shipping > 0) breakdownParts.push(`运费 +${fmt(sum.shipping)}`);
+      else if (priceView.shippingRuleCode && sum.shipping === 0) breakdownParts.push('运费 免邮');
+      if (sum.protection > 0) breakdownParts.push(`保障 +${fmt(sum.protection)}`);
       if (sum.discount > 0) breakdownParts.push(`优惠 -${fmt(sum.discount)}`);
     }
     const total = priceTotalText(list, items);
     const adjustHTML = `<div class="price-adjust-card">
+      ${regionBarHtml}
       <div class="price-adjust-row is-shipping">
-        <div class="price-adjust-head"><label class="price-adjust-label" for="price-shipping-input">运费</label><span class="price-adjust-hint">${mixed ? '多币种报价暂不支持运费合计' : '选填，留空或填 0 不计入'}</span></div>
+        <div class="price-adjust-head"><label class="price-adjust-label" for="price-shipping-input">运费</label><span class="price-adjust-hint">${mixed ? '多币种报价暂不支持运费合计' : (priceView.shippingAuto && priceView.shippingRuleCode ? '已按独立站阶梯自动计算，仍可随时手改' : '选填，留空或填 0 不计入')}</span></div>
         <div class="price-adjust-ctrl">
           <input type="number" class="fid-input price-shipping-input${shippingBad ? ' is-invalid' : ''}" id="price-shipping-input" min="0" step="any" inputmode="decimal" placeholder="0" value="${esc(priceView.shipping)}" aria-label="运费"${shippingBad ? ' aria-invalid="true"' : ''} ${mixed ? 'disabled' : ''}>
           <span class="price-adjust-val${shippingNum > 0 ? ' is-shipping-pos' : ''}" id="price-shipping-shown">${esc(shippingShown)}</span>
         </div>
       </div>
+      ${protRowHtml}
+      ${giftHtml}
       <div class="price-adjust-coupons">
         <div class="price-adjust-coupons-head">
-          <div class="price-adjust-head"><span class="price-adjust-label">优惠券</span><span class="price-adjust-hint">支持自定义添加立减金额或百分比折扣</span></div>
+          <div class="price-adjust-head"><span class="price-adjust-label">优惠券</span><span class="price-adjust-hint">可一键点选独立站公开券，或自定义添加立减/折扣</span></div>
           ${fidButton('+ 添加优惠券', 'priceCouponAdd', '', 'slim', mixed ? 'disabled' : '')}
         </div>
-        ${couponRows ? `<div class="price-coupon-list">${couponRows}</div>` : '<p class="price-coupon-empty">暂无优惠券，点击右侧「+ 添加优惠券」添加并填写优惠额度</p>'}
+        ${presetChipsHtml}
+        ${couponRows ? `<div class="price-coupon-list">${couponRows}</div>` : '<p class="price-coupon-empty">暂无优惠券，可点选上方独立站公开券或点击「+ 添加优惠券」</p>'}
       </div>
       <div class="price-confirm-summary">
         <div class="price-summary-left">
@@ -18971,17 +19278,19 @@ function lcParseDeepLinkPhone(rawPhone, { countryHint = '', hadRawPlus = false }
         <div class="price-summary-total"><span>合计</span><strong id="price-confirm-total">${esc(total)}</strong></div>
       </div>
     </div>`;
+
     fidDialog('确认报价', `<div class="modal-body price-quote">${items.length
       ? `<div class="fid-table-scroll"><table class="fid-table price-confirm-table"><colgroup><col><col><col><col><col></colgroup><thead><tr><th scope="col">产品</th><th scope="col">数量</th><th scope="col">单价</th><th scope="col">金额</th><th scope="col"><span class="sr-only">删除</span></th></tr></thead><tbody>${rows}</tbody><tfoot><tr><th scope="row" colspan="3">商品小计</th><td id="price-confirm-subtotal">${esc(subtotalText)}</td><td></td></tr></tfoot></table></div>
       ${adjustHTML}
-      <p class="price-note">数量、单价、运费与优惠券均可编辑，合计实时计算并在生成报价时一并计入。放入消息框后不会自动发送。</p>`
+      <p class="price-note">数量、单价、运费、保障费与优惠券均可调整（仅影响本次聊天报价，不会修改独立站价格）；放入消息框后不会自动发送。</p>`
       : '<div class="price-quote-empty"><p>没有选中的产品</p></div>'}</div>`, `${fidButton('返回列表', 'priceBack')}${fidButton('放入消息框', 'priceInsert', '', 'blue', `id="price-confirm-insert" ${ready ? '' : 'disabled'}`)}${fidButton('取 消', 'close')}`, true);
     if (focusSelector) $(focusSelector)?.focus();
   }
-  // The amounts, shipping, coupons, total and 放入消息框 follow what is typed in the confirm window.
+
   function priceConfirmTotals() {
     const list = priceQuoteList(), items = priceView.picked;
     const mixed = priceMixedCurrencies(list, items);
+    priceSyncAutoShipping(list, items);
     const sum = priceQuoteSummary(list, items);
     const ready = items.length > 0 && items.every(priceValid) && (mixed || sum.valid);
     const sampleAt = items[0]?.at ?? 0;
@@ -18990,6 +19299,9 @@ function lcParseDeepLinkPhone(rawPhone, { countryHint = '', hadRawPlus = false }
     const subCell = $('#price-confirm-subtotal');
     if (subCell) subCell.textContent = Number.isFinite(sum.subtotal) ? fmt(sum.subtotal) : '—';
     const shipInput = $('#price-shipping-input'), shipCell = $('#price-shipping-shown');
+    if (shipInput && priceView.shippingAuto && document.activeElement !== shipInput) {
+      shipInput.value = priceView.shipping;
+    }
     const shipBad = priceShippingShowInvalid(), shipOk = !shipBad, shipNum = priceShippingNumber(priceView.shipping);
     if (shipInput) {
       shipInput.classList.toggle('is-invalid', shipBad);
@@ -18997,8 +19309,27 @@ function lcParseDeepLinkPhone(rawPhone, { countryHint = '', hadRawPlus = false }
       else shipInput.removeAttribute('aria-invalid');
     }
     if (shipCell) {
-      shipCell.textContent = !mixed && shipOk ? (shipNum > 0 ? `+${fmt(shipNum)}` : fmt(0)) : '—';
+      shipCell.textContent = !mixed && shipOk ? (shipNum > 0 ? `+${fmt(shipNum)}` : (priceView.shippingRuleCode ? '免邮 ($0)' : fmt(0))) : '—';
       shipCell.classList.toggle('is-shipping-pos', !mixed && shipOk && shipNum > 0);
+    }
+    const protHint = $('#price-prot-hint'), protShown = $('#price-prot-shown');
+    const liveProt = Number.isFinite(sum.subtotal) ? priceCalcProtectionFee(sum.subtotal) : 0;
+    if (protHint) protHint.textContent = `按商品小计自动匹配 4 档阶梯（当前 ${fmt(liveProt)}）`;
+    if (protShown) {
+      protShown.textContent = priceView.protectionOn ? `+${fmt(liveProt)}` : fmt(0);
+      protShown.classList.toggle('is-shipping-pos', priceView.protectionOn && liveProt > 0);
+    }
+    const giftBanner = $('#price-gift-banner');
+    if (giftBanner && !mixed) {
+      const ge = priceEvaluateGifts(sum.subtotal, priceView.region);
+      giftBanner.classList.toggle('is-unlocked', ge.unlocked.length > 0);
+      const mainEl = giftBanner.querySelector('.price-gift-main');
+      if (mainEl) {
+        const uTxt = ge.unlocked.map(g => g.label || `${g.giftSku} ×${g.giftQty || 1}`).join('；');
+        const nTxt = ge.next ? `再凑 ${fmt(ge.gap)} 可解锁：${ge.next.label || ge.next.giftSku}` : '';
+        mainEl.innerHTML = (ge.unlocked.length ? `<strong>已达满赠：</strong><span>${esc(uTxt)}</span>` : `<strong>满赠提示：</strong><span>${esc(nTxt)}</span>`)
+          + (ge.unlocked.length && nTxt ? `<small>${esc(nTxt)}</small>` : '');
+      }
     }
     priceView.coupons.forEach((c, i) => {
       const valInput = $(`[data-price-coupon-val="${i}"]`), cell = $(`#price-coupon-shown-${i}`);
@@ -19017,6 +19348,8 @@ function lcParseDeepLinkPhone(rawPhone, { countryHint = '', hadRawPlus = false }
       if (sum.valid && sum.hasAdjust) {
         parts.push(`小计 ${fmt(sum.subtotal)}`);
         if (sum.shipping > 0) parts.push(`运费 +${fmt(sum.shipping)}`);
+        else if (priceView.shippingRuleCode && sum.shipping === 0) parts.push('运费 免邮');
+        if (sum.protection > 0) parts.push(`保障 +${fmt(sum.protection)}`);
         if (sum.discount > 0) parts.push(`优惠 -${fmt(sum.discount)}`);
       }
       breakdown.textContent = parts.join(' · ');
@@ -19030,43 +19363,57 @@ function lcParseDeepLinkPhone(rawPhone, { countryHint = '', hadRawPlus = false }
   }
 
   Object.assign(fidActions, {
-    priceUpload: () => $('#price-file')?.click(),
-    priceUse: () => {
-      const pending = priceView.pending;
-      if (!pending) return;
-      const chosen = $('#price-currency')?.value || '', currency = PRICE_CURRENCIES.some(([code]) => code === chosen) ? chosen : '';
-      data.priceList = { file: pending.file, at: new Date().toISOString(), by: ui.persona, currency, columns: pending.columns, rows: pending.rows };
-      Object.assign(priceView, { pending: null, query: '' });
-      ui.pages.prices = 0;
-      persist();
-      close();
-      render();
-      toast(`价格表已更新，共 ${pending.rows.length} 个产品${currency ? `，售价币种 ${currency}` : ''}。`);
+    priceSyncCatalog: async () => {
+      if (priceView.syncing) return;
+      priceView.syncing = true;
+      if ($('#dialog')?.open && $('#price-quote-rows')) priceQuoteShow();
+      else if (ui.view === 'prices') render();
+      try {
+        const res = await window.WA_SITE?.refreshCatalog?.(true);
+        if (res?.degraded) {
+          toast(`独立站同步暂不可用，已保留缓存快照（${res.error || '请稍后重试'}）。`);
+        } else if (res?.available) {
+          toast(`独立站报价快照已同步：共 ${res.itemCount || res.items?.length || 0} 个在售商品。`);
+        } else {
+          toast('未能拉取到独立站报价快照，请稍后重试。');
+        }
+      } finally {
+        priceView.syncing = false;
+        if ($('#dialog')?.open && $('#price-quote-rows')) {
+          priceView.quoteList = activeQuoteList();
+          priceQuoteShow();
+        } else if (ui.view === 'prices') {
+          render();
+        }
+      }
     },
-    priceClear: () => { if (priceList()) fidConfirm('彻底删除价格表', '价格表会从系统中彻底删除：页面上、服务器保存的数据和保存记录里都不再留下它，无法恢复。删除后，聊天界面的「报价」将没有可选的产品；已经放进消息或草稿里的报价不受影响。确认彻底删除？', 'priceClearDo'); },
-    // The server takes the list out with every trace of it (WA_SITE.purge); only then is it gone from the page.
+    priceCategory: catName => {
+      priceView.category = catName || 'all';
+      ui.pages.prices = 0;
+      render();
+    },
+    priceClear: () => { if (priceList()) fidConfirm('彻底删除旧手工表', '将清除历史上在本子站手工上传的旧价格表及记录（不影响独立站实时报价快照）。确认彻底删除？', 'priceClearDo'); },
     priceClearDo: async () => {
       close();
       if (!(await window.WA_SITE.purge('priceList'))) return toast('价格表没有删除：暂时无法连接服务器，请稍后重试。');
-      Object.assign(priceView, { pending: null, query: '' });
+      Object.assign(priceView, { query: '' });
       render();
-      toast('价格表已彻底删除，没有留下记录。');
+      toast('旧手工价格表已彻底删除。');
     },
     priceQuote: priceQuoteOpen,
-    priceSource: src => {
-      if (src !== 'shared' && src !== 'personal') return;
-      if (priceView.source === src) return;
-      priceView.source = src;
-      priceView.picked = [];
-      priceView.shipping = '';
-      priceView.shippingBadInput = false;
-      priceView.coupons = [];
-      priceView.quoteList = activeQuoteList();
-      priceQuoteShow();
-    },
     priceOpenPage: () => { close(); navigate('prices'); },
     priceConfirm: () => { if (priceView.picked.length) priceConfirmOpen(); },
     priceBack: priceQuoteShow,
+    priceRegion: reg => {
+      if (reg !== 'US' && reg !== 'PR') return;
+      if (priceView.region === reg) return;
+      priceView.region = reg;
+      const rules = priceShippingRulesForRegion(reg);
+      const def = rules.find(r => r.isDefault || r.default) || rules[0] || null;
+      priceView.shippingRuleCode = def ? String(def.code || def.id || '') : '';
+      priceView.shippingAuto = Boolean(def);
+      priceConfirmOpen();
+    },
     priceDrop: id => {
       priceView.picked.splice(Number(id), 1);
       priceConfirmOpen();
@@ -19075,12 +19422,29 @@ function lcParseDeepLinkPhone(rawPhone, { countryHint = '', hadRawPlus = false }
       priceView.coupons.push({ name: '', mode: 'amount', value: '', badInput: false });
       priceConfirmOpen(`[data-price-coupon-name="${priceView.coupons.length - 1}"]`);
     },
+    priceCouponPreset: idxStr => {
+      const presets = Array.isArray(rawCatalogSnapshot()?.couponPresets) ? rawCatalogSnapshot().couponPresets : [];
+      const cp = presets[Number(idxStr)];
+      if (!cp) return;
+      const exists = priceView.coupons.some(x => String(x.name || '').trim().toUpperCase() === String(cp.code || '').toUpperCase());
+      if (exists) return toast(`已添加优惠券 ${cp.code}`);
+      const sub = priceSubtotalNumber(priceQuoteList(), priceView.picked);
+      if (Number(cp.minSubtotal) > 0 && Number.isFinite(sub) && sub < Number(cp.minSubtotal)) {
+        toast(`${cp.code} 需满 $${Number(cp.minSubtotal).toFixed(0)}，当前小计 $${priceFigure(sub)}（仍已加入供参考）`);
+      }
+      priceView.coupons.push({
+        name: String(cp.code || ''),
+        mode: cp.type === 'percent' ? 'percent' : 'amount',
+        value: String(cp.value ?? ''),
+        badInput: false,
+      });
+      priceConfirmOpen();
+    },
     priceCouponDrop: id => {
       priceView.coupons.splice(Number(id), 1);
       priceConfirmOpen();
     },
-    // Puts one line per product — "Product Alpha PRDA01: $40 x 10 = $400" — optional shipping & coupons, and the total
-    // at the end of the message box, in the order the products were ticked (plan 080). The message is not sent.
+    // Puts one line per product, optional shipping/protection/coupons/free-gift note, and total into #composer-text (never sends).
     priceInsert: () => {
       const list = priceQuoteList(), box = $('#composer-text'), items = priceView.picked;
       const mixed = priceMixedCurrencies(list, items);
@@ -19092,7 +19456,16 @@ function lcParseDeepLinkPhone(rawPhone, { countryHint = '', hadRawPlus = false }
       if (sum.valid && sum.hasAdjust) {
         const fmt = n => priceShown(list, items[0].at, priceFigure(n));
         lines.push(`Subtotal: ${fmt(sum.subtotal)}`);
-        if (sum.shipping > 0) lines.push(`Shipping: ${fmt(sum.shipping)}`);
+        const shipRule = priceActiveShippingRule();
+        if (sum.shipping > 0) {
+          lines.push(shipRule?.label ? `Shipping (${shipRule.label}): ${fmt(sum.shipping)}` : `Shipping: ${fmt(sum.shipping)}`);
+        } else if (shipRule) {
+          lines.push(`Shipping (${shipRule.label || shipRule.code}): FREE (${fmt(0)})`);
+        }
+        if (sum.protection > 0) {
+          const protLabel = rawCatalogSnapshot()?.protectionRule?.label || 'Shipping & Customs Protection';
+          lines.push(`${protLabel}: ${fmt(sum.protection)}`);
+        }
         for (const cp of sum.coupons) {
           if (!(cp.amount > 0)) continue;
           const tag = String(cp.name || '').trim();
@@ -19101,13 +19474,16 @@ function lcParseDeepLinkPhone(rawPhone, { countryHint = '', hadRawPlus = false }
           lines.push(`${detail ? `Coupon (${detail})` : 'Coupon'}: -${fmt(cp.amount)}`);
         }
       }
+      if (priceView.includeGifts && sum.valid) {
+        const ge = priceEvaluateGifts(sum.subtotal, priceView.region);
+        if (ge.unlocked.length) {
+          const giftNames = ge.unlocked.map(g => (Array.isArray(g.giftSkus) && g.giftSkus.length > 1 ? `${g.giftSkus.join(' or ')} x${g.giftQty || 1}` : `${g.giftSku} x${g.giftQty || 1}`)).join(', ');
+          lines.push(`Free Gift Included: ${giftNames}`);
+        }
+      }
       if (total !== '—') lines.push(`Total: ${total}`);
       close();
-      priceView.picked = [];
-      priceView.shipping = '';
-      priceView.shippingBadInput = false;
-      priceView.coupons = [];
-      priceView.quoteList = null;
+      Object.assign(priceView, { picked: [], shipping: '', shippingBadInput: false, shippingRuleCode: '', shippingAuto: true, protectionOn: false, includeGifts: false, coupons: [], quoteList: null });
       const before = box.value.replace(/\s+$/, '');
       box.value = (before ? before + '\n' : '') + lines.join('\n');
       box.dispatchEvent(new Event('input', { bubbles: true }));
@@ -19123,12 +19499,6 @@ function lcParseDeepLinkPhone(rawPhone, { countryHint = '', hadRawPlus = false }
     },
   });
 
-  document.addEventListener('change', event => {
-    if (event.target.id !== 'price-file') return;
-    const file = event.target.files?.[0];
-    event.target.value = '';
-    priceRead(file);
-  });
   document.addEventListener('input', event => {
     const input = event.target;
     if (input.id === 'price-search') {
@@ -19146,6 +19516,7 @@ function lcParseDeepLinkPhone(rawPhone, { countryHint = '', hadRawPlus = false }
       item[input.dataset.priceQty !== undefined ? 'qty' : 'price'] = input.value.trim();
       priceConfirmTotals();
     } else if (input.id === 'price-shipping-input') {
+      priceView.shippingAuto = false;
       priceView.shippingBadInput = Boolean(input.validity?.badInput);
       priceView.shipping = input.value.trim();
       priceConfirmTotals();
@@ -19161,11 +19532,23 @@ function lcParseDeepLinkPhone(rawPhone, { countryHint = '', hadRawPlus = false }
       priceConfirmTotals();
     }
   });
-  // A product ticked or unticked in the list (it starts with quantity 1 and the price of its first price column), or
-  // another price column chosen for a product in the confirm window (its unit price becomes that column's).
+
   document.addEventListener('change', event => {
     const input = event.target, list = priceQuoteList();
-    if (input.dataset?.pricePick !== undefined) {
+    if (input.id === 'price-shipping-rule') {
+      priceView.shippingRuleCode = input.value;
+      priceView.shippingAuto = Boolean(input.value);
+      if (!input.value) {
+        priceView.shipping = '';
+        priceView.shippingBadInput = false;
+      }
+      priceConfirmOpen();
+    } else if (input.id === 'price-protection-check') {
+      priceView.protectionOn = Boolean(input.checked);
+      priceConfirmTotals();
+    } else if (input.id === 'price-gift-include') {
+      priceView.includeGifts = Boolean(input.checked);
+    } else if (input.dataset?.pricePick !== undefined) {
       const row = Number(input.dataset.pricePick), entry = list?.rows[row], at = entry ? entry.prices.findIndex(Boolean) : -1;
       priceView.picked = priceView.picked.filter(item => item.row !== row);
       if (input.checked && at >= 0) priceView.picked.push({ row, at, qty: '1', price: priceUnitFigure(priceNumber(entry.prices[at])) });
@@ -19188,6 +19571,12 @@ function lcParseDeepLinkPhone(rawPhone, { countryHint = '', hadRawPlus = false }
       priceConfirmTotals();
     }
   });
+
+  document.addEventListener('toggle', event => {
+    if (event.target?.matches?.('[data-price-rules-strip]')) {
+      priceView.rulesOpen = Boolean(event.target.open);
+    }
+  }, true);
 
   // Signing in happens before the app starts (fidelity-boot.js). The app shows itself and offers signing out,
   // which saves what is pending, ends the session on the server and returns to the sign-in screen.

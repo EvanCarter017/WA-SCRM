@@ -3742,3 +3742,252 @@ test('32. Tier audit regression: excluded_phones_accounts honored with { db }, v
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('33. Phase 2 Storefront read-only catalog snapshot: HMAC GET sync, ETag 304, 503 degraded cache, hq.catalog.updated webhook, storeOverrides & tech 403', async () => {
+  const dir = makeTempDir('wa-crm-catalog-');
+  const hqSecret = 'catalog-hq-test-secret';
+  let hqMode = 'v1'; // 'v1' | 'v2' | 'down'
+  const hqCalls = [];
+
+  const makePayload = (ver, priceBb30) => ({
+    ok: true,
+    snapshotVersion: ver,
+    generatedAt: new Date().toISOString(),
+    currency: 'USD',
+    items: [
+      {
+        spu: '11265',
+        sku: 'BB30',
+        shortCode: 'BB30',
+        productName: 'BPC-157 + TB-500',
+        spec: '30mg*10vials',
+        displayTitle: 'BPC-157 + TB-500 - 30mg*10vials',
+        category: 'Recovery',
+        imageUrl: 'https://vialcoveresearch.com/wp-content/uploads/bb30.jpg',
+        unitPrice: priceBb30,
+        compareAtPrice: '319.00',
+        status: 'active',
+        stockStatus: 'in_stock',
+        aliases: ['BPC', 'TB500', 'BB30'],
+        sortOrder: 10,
+      },
+      {
+        spu: '11423',
+        sku: 'BA10',
+        shortCode: 'BA10',
+        productName: 'Bacteriostatic Water 0.9%',
+        spec: '10ml*10vials',
+        displayTitle: 'Bacteriostatic Water 0.9% - 10ml*10vials',
+        category: 'Supplies',
+        imageUrl: 'https://vialcoveresearch.com/wp-content/uploads/ba10.jpg',
+        unitPrice: '39.00',
+        status: 'active',
+        stockStatus: 'out_of_stock',
+        aliases: ['BAC', 'BA10'],
+        sortOrder: 20,
+      },
+    ],
+    shippingRules: [
+      {
+        id: 'us_std',
+        region: 'US',
+        carrier: 'FedEx',
+        label: 'Standard Tracked Air · FedEx (5–7 Business Days)',
+        freeThreshold: 380,
+        tiers: [
+          { minSubtotal: 0, maxSubtotal: 99.99, fee: 49 },
+          { minSubtotal: 100, maxSubtotal: 219.99, fee: 39 },
+          { minSubtotal: 220, maxSubtotal: 379.99, fee: 19 },
+          { minSubtotal: 380, maxSubtotal: null, fee: 0 },
+        ],
+      },
+      {
+        id: 'pr_island',
+        region: 'PR',
+        carrier: 'FedEx',
+        label: 'Island Priority Air · FedEx (4–6 Business Days)',
+        freeThreshold: 285,
+        tiers: [
+          { minSubtotal: 0, maxSubtotal: 99.99, fee: 55 },
+          { minSubtotal: 100, maxSubtotal: 184.99, fee: 45 },
+          { minSubtotal: 185, maxSubtotal: 284.99, fee: 22 },
+          { minSubtotal: 285, maxSubtotal: null, fee: 0 },
+        ],
+      },
+    ],
+    protectionRule: {
+      enabled: true,
+      label: 'Shipping & Customs Protection',
+      mode: 'tiered',
+      tiers: [
+        { minSubtotal: 0, maxSubtotal: 159.99, fee: 9.9 },
+        { minSubtotal: 160, maxSubtotal: 319.99, fee: 14.9 },
+        { minSubtotal: 320, maxSubtotal: 599.99, fee: 19.9 },
+        { minSubtotal: 600, maxSubtotal: null, fee: 24.9 },
+      ],
+    },
+    giftRules: [
+      { id: 'us_g1', region: 'US', minSubtotal: 220, giftSku: 'BA10', giftName: 'Bacteriostatic Water 0.9%', giftQty: 1 },
+      { id: 'pr_g1', region: 'PR', minSubtotal: 185, giftSku: 'BA10', giftName: 'Bacteriostatic Water 0.9%', giftQty: 1 },
+    ],
+    couponPresets: [
+      { code: 'ADDON5', type: 'fixed', value: 5, minSubtotal: 0, label: '$5 off add-on' },
+      { code: 'VIPFIRST10', type: 'fixed', value: 10, minSubtotal: 75, label: '$10 off $75+' },
+      { code: 'WELCOME5', type: 'percent', value: 5, minSubtotal: 0, label: '5% off' },
+    ],
+    storeOverrides: {
+      v2: {
+        storeDomain: 'v2.vialcovepeptides.com',
+        shippingRules: [
+          { id: 'v2_us', region: 'US', carrier: 'UPS', label: 'V2 Direct UPS', freeThreshold: 300, tiers: [{ minSubtotal: 0, maxSubtotal: 299.99, fee: 25 }, { minSubtotal: 300, maxSubtotal: null, fee: 0 }] },
+        ],
+      },
+    },
+  });
+
+  const hqServer = http.createServer((req, res) => {
+    const u = new URL(req.url, 'http://127.0.0.1');
+    const auth = verifyHmacRequest({
+      method: req.method,
+      url: req.url,
+      headers: req.headers,
+      rawBody: '',
+      secret: hqSecret,
+    });
+    hqCalls.push({
+      path: u.pathname,
+      ifNoneMatch: req.headers['if-none-match'] || '',
+      authOk: auth.ok,
+      mode: hqMode,
+    });
+    if (!auth.ok) {
+      res.writeHead(401, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: false, error: auth.error }));
+      return;
+    }
+    if (u.pathname !== '/wp-json/scrm-bridge/v1/catalog/snapshot') {
+      res.writeHead(404);
+      res.end();
+      return;
+    }
+    if (hqMode === 'down') {
+      res.writeHead(503, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: false, error: 'hq_maintenance' }));
+      return;
+    }
+    const ver = hqMode === 'v2' ? 'cat_20261217_v2' : 'cat_20261217_v1';
+    const etag = `W/"${ver}"`;
+    if (req.headers['if-none-match'] === etag) {
+      res.writeHead(304, { ETag: etag });
+      res.end();
+      return;
+    }
+    const payload = makePayload(ver, hqMode === 'v2' ? '289.00' : '279.00');
+    res.writeHead(200, { 'Content-Type': 'application/json', ETag: etag });
+    res.end(JSON.stringify(payload));
+  });
+  await new Promise((r) => hqServer.listen(0, '127.0.0.1', r));
+  hqServer.unref();
+  const hqUrl = `http://127.0.0.1:${hqServer.address().port}`;
+
+  let app = null;
+  try {
+    app = await startTestScrmServer(dir, { omsBaseUrl: hqUrl, omsSecret: hqSecret });
+    const mangoCookie = await app.login('mango');
+    const adminCookie = await app.login('admin');
+    const techCookie = await app.login('techops');
+
+    // 1) tech role strictly gets 403 on both snapshot GET and sync POST
+    const techGet = await fetch(`${app.baseUrl}/api/crm/catalog/snapshot`, { headers: { Cookie: techCookie } });
+    assert.equal(techGet.status, 403);
+    const techPost = await fetch(`${app.baseUrl}/api/crm/catalog/sync`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: techCookie },
+      body: JSON.stringify({ force: true }),
+    });
+    assert.equal(techPost.status, 403);
+
+    // 2) First GET /api/crm/catalog/snapshot lazy-syncs from HQ with valid HMAC GET signature
+    const snap1Res = await fetch(`${app.baseUrl}/api/crm/catalog/snapshot`, { headers: { Cookie: mangoCookie } });
+    assert.equal(snap1Res.status, 200);
+    const snap1 = await snap1Res.json();
+    assert.equal(snap1.ok, true);
+    assert.equal(snap1.available, true);
+    assert.equal(snap1.snapshotVersion, 'cat_20261217_v1');
+    assert.equal(snap1.itemCount, 2);
+    assert.equal(snap1.items[0].sku, 'BB30');
+    assert.equal(snap1.items[0].unitPrice, '279.00');
+    assert.equal(snap1.shippingRules.length, 2);
+    assert.equal(snap1.protectionRule.tiers.length, 4);
+    assert.equal(snap1.giftRules.length, 2);
+    assert.equal(snap1.couponPresets.length, 3);
+    assert.equal(hqCalls.length, 1);
+    assert.equal(hqCalls[0].authOk, true);
+
+    // 3) ?storeId=v2 merges storeOverrides.v2 shippingRules cleanly
+    const snapV2StoreRes = await fetch(`${app.baseUrl}/api/crm/catalog/snapshot?storeId=v2`, { headers: { Cookie: mangoCookie } });
+    assert.equal(snapV2StoreRes.status, 200);
+    const snapV2Store = await snapV2StoreRes.json();
+    assert.equal(snapV2Store.shippingRules.length, 1);
+    assert.equal(snapV2Store.shippingRules[0].id, 'v2_us');
+    assert.equal(hqCalls.length, 1, 'cached read must not hit HQ again');
+
+    // 4) Non-forced sync sends If-None-Match ETag and honors HTTP 304 without rewriting items
+    const sync304 = await app.crmHub.service.syncCatalogSnapshotFromHq({ force: false, trigger: 'poll' });
+    assert.equal(sync304.ok, true);
+    assert.equal(sync304.unchanged, true);
+    assert.equal(hqCalls.at(-1).ifNoneMatch, 'W/"cat_20261217_v1"');
+
+    // 5) HQ outage (503) during manual POST /api/crm/catalog/sync preserves cached snapshot cleanly (degraded=true)
+    hqMode = 'down';
+    const downRes = await fetch(`${app.baseUrl}/api/crm/catalog/sync`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: adminCookie },
+      body: JSON.stringify({ force: true }),
+    });
+    assert.equal(downRes.status, 200);
+    const downBody = await downRes.json();
+    assert.equal(downBody.degraded, true);
+    assert.equal(downBody.available, true);
+    assert.equal(downBody.itemCount, 2, 'cached items must remain intact on HQ 503');
+    assert.equal(downBody.items[0].unitPrice, '279.00');
+    assert.ok(String(downBody.lastError || downBody.error || '').includes('503'));
+
+    // 6) HQ recovers with v2 -> signed hq.catalog.updated webhook triggers background refresh to v2
+    hqMode = 'v2';
+    const webhookBody = JSON.stringify({
+      eventId: 'ev_cat_upd_v2_1',
+      eventType: 'hq.catalog.updated',
+      snapshotVersion: 'cat_20261217_v2',
+    });
+    const whHeaders = signPostHeaders(hqSecret, webhookBody, 'ev_cat_upd_v2_1');
+    const whRes = await fetch(`${app.baseUrl}/api/hq-sync/events`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', ...whHeaders },
+      body: webhookBody,
+    });
+    assert.equal(whRes.status, 200);
+    const whJson = await whRes.json();
+    assert.equal(whJson.ok, true);
+    assert.equal(whJson.triggerCatalogSync, true);
+
+    // Wait briefly for the non-blocking webhook refresh to persist v2
+    let updatedSnap = null;
+    for (let i = 0; i < 20; i++) {
+      await new Promise((r) => setTimeout(r, 50));
+      const r = await fetch(`${app.baseUrl}/api/crm/catalog/snapshot`, { headers: { Cookie: mangoCookie } });
+      const j = await r.json();
+      if (j.snapshotVersion === 'cat_20261217_v2') {
+        updatedSnap = j;
+        break;
+      }
+    }
+    assert.ok(updatedSnap, 'hq.catalog.updated webhook must refresh snapshot to cat_20261217_v2');
+    assert.equal(updatedSnap.items[0].unitPrice, '289.00');
+    assert.equal(updatedSnap.lastError, '');
+  } finally {
+    if (app) await app.close();
+    hqServer.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

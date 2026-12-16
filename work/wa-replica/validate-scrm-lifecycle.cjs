@@ -268,7 +268,7 @@ for (const required of ["new DatabaseSync(path.join(dir, 'ai-translations.db'))"
 }
 assert(appJs.includes('shown=m.translated&&showTranslation;') && appJs.includes("(shown?'<div class=\"message-translation\">") && !appJs.includes("m.side==='in'&&m.translated"), 'a translation must be shown below a message of either side');
 const bootSource = read(path.join(__dirname, 'fidelity-boot.js'));
-for (const call of bootSource.match(/request\('[^']*'/g) || []) assert(/^request\('\/api\/(site\/(status|report|shared)|auth\/(session|login|logout|password|sso\/(status|enroll))|data)'$/.test(call), `fidelity-boot.js calls an unexpected address: ${call}`);
+for (const call of bootSource.match(/request\('[^']*'/g) || []) assert(/^request\('\/api\/(site\/(status|report|shared)|auth\/(session|login|logout|password|sso\/(status|enroll))|crm\/catalog\/(snapshot|sync)|data)'$/.test(call), `fidelity-boot.js calls an unexpected address: ${call}`);
 assert(!bootSource.includes('openwa-monitor'), 'fidelity-boot.js must not poll OpenWA upstream updates (moved to Tech Ops)');
 assert(!indexHtml.includes('data-wa-openwa-host'), 'agent topbar must not expose OpenWA update tracker');
 assert(!/\bfetch\s*\(\s*['"`]/.test(bootSource), 'fidelity-boot.js must send every request through its request helper');
@@ -395,10 +395,10 @@ assert.deepEqual([...new Set(techSource.match(/'\/api\/[^']*'/g))].sort(), ["'/a
 assert(read(path.join(__dirname, 'openwa-proxy.cjs')).includes('isBlockedInternalHost') && techSource.includes('data-tech-proxy-list') && siteSources['site-api.cjs'].includes("'GET /api/site/tech/proxies'") && read(path.join(__dirname, 'openwa-link.cjs')).includes('bindNewSessionIfEnabled'), 'EGRESS PROXY GATE: openwa-proxy.cjs, /tech/proxies UI, site-api.cjs routes and openwa-link.cjs auto-bind must stay wired with SSRF guard');
 assert(read(path.join(__dirname, 'sso-oidc.cjs')).includes('const enabledUsers = normalizeUserList(stored.enabledUsers);') && !siteSources['site-api.cjs'].includes("'/api/auth/sso/start',\n") && !read(path.join(__dirname, 'sso-oidc.cjs')).includes('attestationObject'), 'SSO client must stay decoupled OIDC-only (zero WebAuthn code) and per-account default-OFF, never mounted in /tech');
 assert(!moduleSource.includes("renderItem('ai', views.ai)"), 'agent sidebar must not expose the AI capability config page');
-assert.deepEqual([...new Set(masterSource.match(/'\/api\/[^']*'/g))].sort(), ["'/api/auth/logout'", "'/api/auth/sites/customers'", "'/api/auth/sites/data'", "'/api/auth/sites/media'", "'/api/auth/sites/overview'", "'/api/auth/users'", "'/api/auth/users/disable'", "'/api/auth/users/enable'", "'/api/auth/users/handover'", "'/api/auth/users/remove'", "'/api/auth/users/reset'", "'/api/auth/wa-slots'", "'/api/data'", "'/api/site/materials'", "'/api/site/scripts'", "'/api/site/shared'", "'/api/wa/media?account='", "'/api/wa/status'"], 'the supervisor page asks an unexpected address');
-// What the page changes goes through audited helpers only: accounts/logout (POST) and master shared assets (PUT/DELETE /api/site/shared) — never to a sub-site, which it only reads.
-assert.deepEqual(masterSource.match(/method: '[A-Z]+'/g), ["method: 'POST'"], 'the supervisor page must send account/logout changes through one helper');
-assert.deepEqual([...new Set(masterSource.match(/\bpost\([^,]+,/g))].sort(), ["post('/api/auth/logout',", "post('/api/auth/users',", "post('/api/auth/users/handover',", "post('/api/auth/users/remove',", "post('/api/auth/users/reset',", "post(on ? '/api/auth/users/enable' : '/api/auth/users/disable',"], 'the supervisor page must change accounts only, and sign out');
+assert.deepEqual([...new Set(masterSource.match(/'\/api\/[^']*'/g))].sort(), ["'/api/auth/logout'", "'/api/auth/sites/customers'", "'/api/auth/sites/data'", "'/api/auth/sites/media'", "'/api/auth/sites/overview'", "'/api/auth/users'", "'/api/auth/users/disable'", "'/api/auth/users/enable'", "'/api/auth/users/handover'", "'/api/auth/users/remove'", "'/api/auth/users/reset'", "'/api/auth/wa-slots'", "'/api/crm/catalog/snapshot'", "'/api/crm/catalog/sync'", "'/api/data'", "'/api/site/materials'", "'/api/site/scripts'", "'/api/site/shared'", "'/api/wa/media?account='", "'/api/wa/status'"], 'the supervisor page asks an unexpected address');
+// What the page changes goes through audited helpers only: accounts/logout/catalog-sync (POST) and master shared assets (PUT/DELETE /api/site/shared) — never to a sub-site, which it only reads.
+assert.deepEqual(masterSource.match(/method: '[A-Z]+'/g), ["method: 'POST'"], 'the supervisor page must send account/logout/catalog-sync changes through one helper');
+assert.deepEqual([...new Set(masterSource.match(/\bpost\([^,]+,/g))].sort(), ["post('/api/auth/logout',", "post('/api/auth/users',", "post('/api/auth/users/handover',", "post('/api/auth/users/remove',", "post('/api/auth/users/reset',", "post('/api/crm/catalog/sync',", "post(on ? '/api/auth/users/enable' : '/api/auth/users/disable',"], 'the supervisor page must change accounts, trigger catalog sync, and sign out only');
 assert(masterSource.includes("const at = (site, path) => '/site/' + encodeURIComponent(site) + path;") && !/fetch\(at\(/.test(masterSource), 'the supervisor page must ask each sub-site under its own name, and only ask');
 for (const required of ["'GET /api/auth/users': req => {", "'POST /api/auth/users': async req => {", "const isOpsOrSup = body.role === 'supervisor' || body.role === 'tech';", "if (target.username === actor.username) throw problem('own-account');", "if (target.role !== 'agent' && actor.role !== 'admin') throw problem('forbidden');", 'console.log(`site account created by=${actor.username} user=${user.username} role=${user.role}`);']) {
   assert(siteSources['site-api.cjs'].includes(required), `site-api.cjs is missing ${required}`);
@@ -550,9 +550,10 @@ for (const [name, source] of [['fidelity-pricefile.js', priceReader], ['fidelity
   assert(!/\b(?:fetch|XMLHttpRequest|WebSocket|eval|importScripts)\s*\(|new Function\b/.test(source), `${name} must not call a server or run text as code`);
 }
 assert(!/\bsend\s*\(/.test(pricePage), 'the price list must not send a message');
-for (const required of ['function priceQuoteButton() {', 'function renderPriceList() {', 'window.WA_PRICE_FILE.read(new Uint8Array(await file.arrayBuffer()))', "fidButton('确认使用', 'priceUse', '', 'blue')", 'priceInsert: () => {', "box.dispatchEvent(new Event('input', { bubbles: true }));"]) {
+for (const required of ['function priceQuoteButton() {', 'function renderPriceList() {', 'function catalogPriceList() {', "fidButton(priceView.syncing ? '正在同步…' : '立即同步最新报价', 'priceSyncCatalog', 'RefreshCw', 'blue'", 'priceInsert: () => {', "box.dispatchEvent(new Event('input', { bubbles: true }));"]) {
   assert(pricePage.includes(required), `fidelity-pricelist.js is missing ${required}`);
 }
+assert(!pricePage.includes('id="price-file"'), 'manual Excel upload input must be retired from #prices in favor of read-only Storefront snapshot');
 for (const required of ["+aiGuardHTML(c)+'<span class=\"composer-tools-sep\" aria-hidden=\"true\"></span>'+priceQuoteButton()+aiRewriteButton()", "ai:'AI 能力',prices:'价格表',scripts:'话术库'}", 'ai:renderAiPage,prices:renderPriceList,scripts:renderScripts,emails:renderEmailInboxHost}', "renderItem('prices', views.prices)"]) {
   assert(appJs.includes(required), `app.js is missing ${required}`);
 }
@@ -608,9 +609,8 @@ for (const required of ["const RECEIPTS_BEFORE = ['delivered', 'read', 'played']
 for (const required of ["...(e.fromMe ? { status: e.status || 'sent' } : {}) };", "Object.assign(mine, { wa: e.id, status: e.status || 'sent' });", "if (known.side !== 'out' || !e.status || order.indexOf(e.status) <= order.indexOf(known.status)) return named;"]) {
   assert(openwaSource.includes(required), `fidelity-openwa.js is missing ${required}`);
 }
-// The price list is taken out for good: the page asks the server to remove it with every trace, never by an
-// ordinary save that would name it in the log of saves.
-for (const required of ["if (!(await window.WA_SITE.purge('priceList'))) return toast('价格表没有删除：暂时无法连接服务器，请稍后重试。');", "fidButton('彻底删除价格表', 'priceClear', 'Trash2')"]) {
+// Legacy manual priceList purge remains available to cleanly remove pre-snapshot manual sub-site overrides.
+for (const required of ["if (!(await window.WA_SITE.purge('priceList'))) return toast('价格表没有删除：暂时无法连接服务器，请稍后重试。');", "fidButton('彻底删除旧手工表', 'priceClear', 'Trash2')"]) {
   assert(read(path.join(__dirname, 'fidelity-pricelist.js')).includes(required), `fidelity-pricelist.js is missing ${required}`);
 }
 assert(!read(path.join(__dirname, 'fidelity-pricelist.js')).includes('delete data.priceList'), 'the price list must not be removed by an ordinary save');
@@ -648,26 +648,18 @@ for (const gone of ['<span>本地演示</span>', '演示消息', '模拟扫码',
 for (const required of ['const day=openwaDayLabel(m),separator=', "(m.side==='out'?openwaMessageMark(m):'')", 'list=openwaOrder(list);', '  function send() {}\n']) {
   assert(appJs.includes(required), `app.js is missing ${required}`);
 }
-// One currency for the whole price list, chosen in the confirm dialog of an upload (plan 059). It starts on the
-// currency the headers name; every price the page shows or quotes carries it, and a list saved before the choice
-// existed keeps the currencies of its headers.
-for (const required of ['<select class="fid-select" id="price-currency">', "const start = list.columns.prices.map(priceHeaderCurrency).find(Boolean) || '';", 'if (list.currency === undefined) return priceMoney(list.columns.prices[at], value);', "return list.currency && !/[$€£¥]/.test(value) ? (PRICE_SYMBOLS[list.currency] || list.currency + ' ') + value : value;", "const chosen = $('#price-currency')?.value || '', currency = PRICE_CURRENCIES.some(([code]) => code === chosen) ? chosen : '';", 'data.priceList = { file: pending.file, at: new Date().toISOString(), by: ui.persona, currency, columns: pending.columns, rows: pending.rows };', '${esc(priceShown(list, at, value))}</span>', ': ${priceShown(list, at, value)}']) {
+// Storefront / HQ Read-Only Catalog Snapshot currency & quote formatting gate (Phase 2).
+for (const required of ['if (list.currency === undefined) return priceMoney(list.columns.prices[at], value);', "return list.currency && !/[$€£¥]/.test(value) ? (PRICE_SYMBOLS[list.currency] || list.currency + ' ') + value : value;", '${esc(priceShown(list, at, value))}</span>', ': ${priceShown(list, at, value)}', 'priceShippingRulesForRegion', 'priceCalcProtectionFee', 'priceEvaluateGifts', 'priceCouponPreset']) {
   assert(pricePage.includes(required), `fidelity-pricelist.js is missing ${required}`);
   assert(appJs.includes(required), `app.js is missing ${required}`);
 }
 assert.equal(pricePage.match(/priceMoney\(/g).length, 2, 'a price must be shown and quoted only through priceShown');
-// The quote dialog (plans 078, 080): a box on the left ticks a product, the ticks stay while the search changes; 确认
-// opens a confirm window with the ticked products in the order ticked — quantity (a whole number, at least 1), unit
-// price (and price column), amount, total — where a product can be deleted and 返回列表 goes back to the ticks; 放入消息框
-// puts one line per product ("Product Alpha PRDA01: $40 x 10 = $400") and the total ("Total: $440"). Prices carry the
-// sign of their currency: "$40", not "USD 40" — the other dollars and the yen with signs of their own, AED and SAR with
-// their codes.
-for (const required of ['<input type="checkbox" data-price-pick="${row}" ${picked ? \'checked\' : \'\'}>', "fidButton('确认', 'priceConfirm', '', 'blue', `id=\"price-quote-confirm\" ${priceView.picked.length ? '' : 'disabled'}`)", "fidDialog('确认报价',", 'data-price-qty="${i}"', 'data-price-unit="${i}"', "fidButton('删除', 'priceDrop', '', 'slim', fidActionID(String(i)))", "fidButton('返回列表', 'priceBack')", "const priceValid = item => /^\\d+$/.test(item.qty) && Number(item.qty) >= 1 && /^\\d+(\\.\\d+)?$/.test(item.price);", "const lines = items.map(item => `${priceLine(list, list.rows[item.row], item.at, priceUnitFigure(Number(item.price)))} x ${Number(item.qty)} = ${priceShown(list, item.at, priceFigure(priceAmount(item)))}`);", "const total = priceTotalText(list, items);", "box.value = (before ? before + '\\n' : '') + lines.join('\\n');", "const PRICE_SYMBOLS = { USD: '$', EUR: '€', GBP: '£', CNY: '¥', JPY: 'JP¥', HKD: 'HK$', AUD: 'A$', CAD: 'C$', SGD: 'S$', MXN: 'MX$', BRL: 'R$', INR: '₹', RUB: '₽', KRW: '₩', VND: '₫', THB: '฿' };", '例如「$40」']) {
+for (const required of ['<input type="checkbox" data-price-pick="${row}" ${picked ? \'checked\' : \'\'}>', "fidButton('确认', 'priceConfirm', '', 'blue', `id=\"price-quote-confirm\" ${priceView.picked.length ? '' : 'disabled'}`)", "fidDialog('确认报价',", 'data-price-qty="${i}"', 'data-price-unit="${i}"', "fidButton('删除', 'priceDrop', '', 'slim', fidActionID(String(i)))", "fidButton('返回列表', 'priceBack')", "const priceValid = item => /^\\d+$/.test(item.qty) && Number(item.qty) >= 1 && /^\\d+(\\.\\d+)?$/.test(item.price);", "const lines = items.map(item => `${priceLine(list, list.rows[item.row], item.at, priceUnitFigure(Number(item.price)))} x ${Number(item.qty)} = ${priceShown(list, item.at, priceFigure(priceAmount(item)))}`);", "const total = priceTotalText(list, items);", "box.value = (before ? before + '\\n' : '') + lines.join('\\n');", "const PRICE_SYMBOLS = { USD: '$', EUR: '€', GBP: '£', CNY: '¥', JPY: 'JP¥', HKD: 'HK$', AUD: 'A$', CAD: 'C$', SGD: 'S$', MXN: 'MX$', BRL: 'R$', INR: '₹', RUB: '₽', KRW: '₩', VND: '₫', THB: '฿' };"]) {
   assert(pricePage.includes(required) && appJs.includes(required), `the quote dialog must tick products and confirm quantities and prices: ${required.slice(0, 60)}`);
 }
 assert(!pricePage.includes('pricePick: id =>') && !pricePage.includes('data-action="pricePick"') && !pricePage.includes('data-action="priceInsert" data-id='), 'a price is not clicked to tick it or to put it in at once any more');
-for (const required of ['id="price-shipping-input"', 'priceCouponAdd', 'priceCouponDrop', 'data-price-coupon-name="${i}"', 'data-price-coupon-mode="${i}"', 'data-price-coupon-val="${i}"', 'priceQuoteSummary', 'lines.push(`Shipping: ${fmt(sum.shipping)}`);']) {
-  assert(pricePage.includes(required) && appJs.includes(required), `the quote confirm dialog must support editable shipping and custom coupons: ${required}`);
+for (const required of ['id="price-shipping-input"', 'id="price-shipping-rule"', 'id="price-protection-check"', 'priceCouponAdd', 'priceCouponDrop', 'data-price-coupon-name="${i}"', 'data-price-coupon-mode="${i}"', 'data-price-coupon-val="${i}"', 'priceQuoteSummary']) {
+  assert(pricePage.includes(required) && appJs.includes(required), `the quote confirm dialog must support snapshot shipping tiers, protection, and custom/preset coupons: ${required}`);
 }
 // The translation shortcut (plans 060 and 062): set under a gear beside the customer's language by pressing it —
 // any key, any combination, or modifier keys on their own; in the message box it translates what was typed and
@@ -1261,6 +1253,29 @@ assert(
     openwaSource.includes('attachFiles:') &&
     appJs.includes('data-action="waOrderPoster"'),
     'ORDER POSTER GATE: same-origin poster proxy, PII forced mask, SSRF check, 360 drawer/WA toolbar/email wiring must stay intact'
+  );
+}
+// 22) Storefront / HQ Read-Only Catalog Snapshot Gate (Phase 2: Single Source of Truth, zero manual Excel upload)
+{
+  const crmDbSrc = read(path.join(__dirname, 'crm-hub-db.cjs'));
+  const crmSvcSrc = read(path.join(__dirname, 'crm-hub-service.cjs'));
+  const crmApiSrc = read(path.join(__dirname, 'crm-hub-api.cjs'));
+  const masterSrc = read(path.join(__dirname, 'fidelity-master.js'));
+  assert(
+    crmDbSrc.includes('CREATE TABLE IF NOT EXISTS crm_catalog_snapshots') &&
+    crmSvcSrc.includes('function getCatalogSnapshot(') &&
+    crmSvcSrc.includes('async function syncCatalogSnapshotFromHq(') &&
+    crmSvcSrc.includes('hq.catalog.updated') &&
+    crmApiSrc.includes("pathname === '/api/crm/catalog/snapshot'") &&
+    crmApiSrc.includes("pathname === '/api/crm/catalog/sync'") &&
+    bootSource.includes('wa-catalog-updated') &&
+    bootSource.includes('refreshCatalog') &&
+    masterSrc.includes('/api/crm/catalog/snapshot') &&
+    masterSrc.includes('/api/crm/catalog/sync') &&
+    !masterSrc.includes('id="master-price-file"') &&
+    aiSource.includes('window.WA_SITE?.catalog') &&
+    crmV2Source.includes('window.WA_SITE?.catalog'),
+    'CATALOG SNAPSHOT GATE: Storefront read-only snapshot table, sync API, webhook, boot cache, Master read-only card, AI price enrichment, and legacy order thumbnail enrichment must stay wired'
   );
 }
 const summary = {

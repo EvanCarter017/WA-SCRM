@@ -569,11 +569,12 @@
     if (landing) window.WA_ROUTER?.replace(landing, { silent: true });
     window.WA_ROUTER?.setScope('agent');
     try { if (!window.name) window.name = 'wa_scrm_desk'; } catch {}
-    let loaded, sharedRes;
+    let loaded, sharedRes, catalogRes;
     try {
-      [loaded, sharedRes] = await Promise.all([
+      [loaded, sharedRes, catalogRes] = await Promise.all([
         request('/api/data'),
         request('/api/site/shared').catch(() => ({ status: 0, body: {} })),
+        request('/api/crm/catalog/snapshot').catch(() => ({ status: 0, body: {} })),
       ]);
     } catch {
       return show('无法连接服务器', '请稍后刷新重试。');
@@ -592,7 +593,11 @@
           aiConfig: sharedRes.body.aiConfig && typeof sharedRes.body.aiConfig === 'object' ? sharedRes.body.aiConfig : null,
         }
       : { version: 0, priceList: null, quickReplies: [], tagGroups: [], personas: [], defaultPersona: '', aiConfig: null };
-    return start(user, site, loaded.body, shared, sharedOk);
+    const catalogOk = catalogRes?.status === 200 && catalogRes.body && typeof catalogRes.body === 'object';
+    const catalog = catalogOk
+      ? { ...catalogRes.body }
+      : { ok: false, available: false, stale: false, snapshotVersion: '', currency: 'USD', source: 'vialcove-hq', itemCount: 0, syncedAt: null, lastCheckedAt: null, lastError: '', items: [], shippingRules: [], protectionRule: null, giftRules: [], couponPresets: [], storeOverrides: {} };
+    return start(user, site, loaded.body, shared, sharedOk, catalog, catalogOk);
   }
 
   // One [key, value] per saved part: a whole top-level field, or one entry of a split map / ID-keyed list.
@@ -615,7 +620,7 @@
   // the WhatsApp feed last — a page that is closed halfway reads the feed again from the position that was saved.
   const order = key => (key === 'waCursor' ? 2 : key.includes('/') ? 1 : 0);
 
-  function start(user, site, { version, data }, shared = { version: 0, priceList: null, quickReplies: [], tagGroups: [], personas: [], defaultPersona: '' }, sharedLoaded = true) {
+  function start(user, site, { version, data }, shared = { version: 0, priceList: null, quickReplies: [], tagGroups: [], personas: [], defaultPersona: '' }, sharedLoaded = true, catalog = { ok: false, available: false, stale: false, snapshotVersion: '', currency: 'USD', source: 'vialcove-hq', itemCount: 0, syncedAt: null, lastCheckedAt: null, lastError: '', items: [], shippingRules: [], protectionRule: null, giftRules: [], couponPresets: [], storeOverrides: {} }, catalogLoaded = false) {
     const ensureCustomerShape = c => {
       if (c && typeof c === 'object' && !Array.isArray(c.tags)) c.tags = [];
     };
@@ -1305,9 +1310,38 @@
       })();
       return sharedInflight;
     }
+    let catalogFetchedAt = catalogLoaded ? Date.now() : 0, catalogInflight = null;
+    async function refreshCatalog(force = false) {
+      if (stopped) return catalog;
+      if (!force && catalogFetchedAt && Date.now() - catalogFetchedAt < 60000) return catalog;
+      if (catalogInflight) return catalogInflight;
+      catalogInflight = (async () => {
+        try {
+          const prevVer = catalog.snapshotVersion || '';
+          const prevSync = catalog.syncedAt || '';
+          const res = force
+            ? await request('/api/crm/catalog/sync', { method: 'POST', timeout: 20000, body: { force: true } })
+            : await request('/api/crm/catalog/snapshot', { timeout: SAVE_TIMEOUT });
+          if (res.status === 200 && res.body && typeof res.body === 'object') {
+            catalogFetchedAt = Date.now();
+            Object.assign(catalog, res.body);
+            if (force || catalog.snapshotVersion !== prevVer || catalog.syncedAt !== prevSync) {
+              window.dispatchEvent(new CustomEvent('wa-catalog-updated', { detail: { force, degraded: Boolean(res.body.degraded), error: res.body.error || '' } }));
+            }
+          }
+        } catch (err) {
+          if (force) return { ...catalog, degraded: true, error: err?.message || '同步失败' };
+        } finally {
+          catalogInflight = null;
+        }
+        return catalog;
+      })();
+      return catalogInflight;
+    }
     document.addEventListener('visibilitychange', () => {
       if (document.visibilityState === 'visible' && !stopped) {
         refreshShared(false);
+        refreshCatalog(false);
         pullRemoteChanges();
       }
     });
@@ -1320,6 +1354,8 @@
     window.WA_SITE = { user, site, data, save, idle, flushNow, signOut, halt: stop, halted: () => stopped, purge };
     window.WA_SITE.shared = shared;
     window.WA_SITE.refreshShared = refreshShared;
+    window.WA_SITE.catalog = catalog;
+    window.WA_SITE.refreshCatalog = refreshCatalog;
     window.WA_SITE.syncNow = () => pullRemoteChanges();
     window.WA_SITE.reloadFullData = () => reloadFullData();
     $('#subsite-login').hidden = true;

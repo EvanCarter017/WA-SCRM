@@ -258,15 +258,19 @@
       render();
     }
     const tzOff = window.WA_TZ ? window.WA_TZ.offset() : new Date().getTimezoneOffset();
-    const [list, accounts, sharedRes, matRes, scrRes, waSlotsRes] = await Promise.all([
+    const [list, accounts, sharedRes, matRes, scrRes, waSlotsRes, catRes] = await Promise.all([
       get('/api/auth/sites/overview' + '?tzOffset=' + tzOff),
       get('/api/auth/users'),
       get('/api/site/shared'),
       get('/api/site/materials'),
       get('/api/site/scripts'),
       get('/api/auth/wa-slots'),
+      get('/api/crm/catalog/snapshot'),
     ]);
     if (seq !== state.loadSeq) return;
+    if (catRes.status === 200 && catRes.body && typeof catRes.body === 'object') {
+      state.catalog = catRes.body;
+    }
     if (waSlotsRes.status === 200 && waSlotsRes.body && typeof waSlotsRes.body === 'object') {
       state.waSlots = {
         loaded: true,
@@ -1528,20 +1532,20 @@
   function sharedHTML() {
     const pl = state.shared.priceList, groups = state.shared.tagGroups, personas = state.shared.personas;
     const plCount = Array.isArray(pl?.rows) ? pl.rows.length : 0;
-    const hasSubsitePrice = state.sites.some(s => s.priceListSummary && s.priceListSummary.rows > 0);
+    const cat = state.catalog || null;
+    const catCount = Number(cat?.itemCount || (Array.isArray(cat?.items) ? cat.items.length : 0));
     const hasSubsitePersonas = state.sites.some(s => s.personasSummary && s.personasSummary.count > 0);
     const priceSection = `<section class="fid-master-card">
       <div class="fid-master-card-head">
-        <div><h2>${icon('FileText')}全站通用价格表</h2><p>存储在主站，全站所有子站自动生效（聊天自动识别产品价格 + 报价弹窗）；各子站可单独上传个人表覆盖。</p></div>
+        <div><h2>${icon('FileText')}独立站实时报价快照（只读真源）</h2><p>商品售价、库存、运费档位、Shipping &amp; Customs Protection、满赠与公开优惠码均自动从独立站 / HQ 拉取，全站子站「报价」弹窗与 AI 助手实时消费，无需手工上传 Excel。</p></div>
         <div class="fid-master-card-ops">
-          <button type="button" class="fid-btn blue slim" data-master="sharedPricePick">${icon('File')}上传 / 替换价格表</button>
-          <input type="file" id="master-price-file" accept=".xlsx,.csv,text/csv,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" hidden>
-          ${hasSubsitePrice ? `<button type="button" class="fid-btn tint slim" data-master="sharedPriceImport">${icon('Copy')}从现有子站导入</button>` : ''}
-          ${pl && plCount ? `<button type="button" class="fid-btn slim" data-master="sharedPriceExport">${icon('Download')}导出 CSV</button>` : ''}
-          ${pl ? `<button type="button" class="fid-btn slim" data-master="sharedPriceDelete">${icon('Trash2')}彻底删除</button>` : ''}
+          <button type="button" class="fid-btn blue slim" data-master="catalogSyncNow"${state.catalogSyncing ? ' disabled' : ''}>${icon('RefreshCw')}${state.catalogSyncing ? '同步中…' : '立即同步最新报价'}</button>
+          ${pl ? `<button type="button" class="fid-btn slim" data-master="sharedPriceDelete">${icon('Trash2')}清理旧手工表 (${plCount})</button>` : ''}
         </div>
       </div>
-      ${pl ? `<p class="fid-master-quiet">当前生效：<strong>${esc(pl.file || '全站通用价格表')}</strong> · 共 <strong>${plCount}</strong> 个产品${pl.currency ? ` · 币种 ${esc(pl.currency)}` : ''} · 更新于 ${esc(fullDate(pl.at))}</p>` : '<p class="fid-master-quiet">尚未发布全站通用价格表。</p>'}
+      ${cat?.available
+        ? `<p class="fid-master-quiet">当前快照版本：<code>${esc(cat.snapshotVersion || '—')}</code> · 共 <strong>${catCount}</strong> 个在售商品（${esc(cat.currency || 'USD')}） · ${(cat.shippingRules || []).length} 套运费 · ${(cat.giftRules || []).length} 档满赠 · ${(cat.couponPresets || []).length} 个公开优惠码 · 同步于 ${esc(fullDate(cat.syncedAt))}${cat.stale ? ' · <strong style="color:#b45309">快照已超 24 小时，建议刷新</strong>' : ''}${cat.lastError ? ` · <span style="color:#be123c">上次检查异常：${esc(cat.lastError)}</span>` : ''}</p>`
+        : `<p class="fid-master-quiet">尚未拉取到独立站报价快照，点击右上角「立即同步最新报价」即可拉取。${cat?.lastError ? `（${esc(cat.lastError)}）` : ''}</p>`}
     </section>`;
     const personaRows = personas.map(p => `<tr><td><strong>${esc(p.name)}</strong></td><td><span class="fid-ai-persona-text">${esc(String(p.text || '').replace(/\s+/g, ' ').slice(0, 140))}</span></td><td>${p.id === state.shared.defaultPersona ? '<span class="lc-pill ok">默认</span>' : `<button type="button" class="fid-btn slim" data-master="sharedPersonaDefault" data-id="${esc(p.id)}">设为默认</button>`}</td><td><button type="button" class="link" data-master="sharedPersonaEdit" data-id="${esc(p.id)}">编辑</button> <button type="button" class="link danger" data-master="sharedPersonaDelete" data-id="${esc(p.id)}">删除</button></td></tr>`).join('');
     const personaSection = `<section class="fid-master-card">
@@ -2835,6 +2839,26 @@
     disableDo: username => switchAccount(username, false),
     enable: username => switchAccount(username, true),
     remove: username => removeForm(username),
+    catalogSyncNow: async () => {
+      if (state.catalogSyncing) return;
+      state.catalogSyncing = true;
+      render();
+      try {
+        const res = await post('/api/crm/catalog/sync', { force: true });
+        const body = res.body || {};
+        if (res.status === 200 && body && typeof body === 'object') {
+          state.catalog = body;
+          say(body.degraded
+            ? `独立站同步暂不可用，已保留缓存快照（${body.error || '请稍后重试'}）。`
+            : `独立站报价快照已更新：共 ${Number(body.itemCount || 0)} 个产品（${body.snapshotVersion || ''}）。`);
+        } else {
+          say(body?.error || '同步独立站报价快照失败，请稍后重试。');
+        }
+      } finally {
+        state.catalogSyncing = false;
+        render();
+      }
+    },
     sharedPricePick: () => $('#master-price-file')?.click(),
     sharedPriceImport: () => sharedPriceImportDialog(),
     sharedPriceImportDo: async site => {

@@ -85,6 +85,7 @@ function createCrmHubApi({ dir, site, options = {} }) {
     storefrontSecret,
     emailFetchImpl: options.emailFetchImpl,
     posterFetchImpl: options.posterFetchImpl,
+    catalogFetchImpl: options.catalogFetchImpl,
     onBroadcast: (customerId, payload) => {
       wsHub?.broadcastForCustomer(customerId, payload);
     },
@@ -137,6 +138,15 @@ function createCrmHubApi({ dir, site, options = {} }) {
       const initCatchUp = setTimeout(runScheduledCatchUp, 2500);
       initCatchUp.unref();
       timers.push(setInterval(runScheduledCatchUp, options.omsCatchUpMs ?? 10 * 60 * 1000));
+
+      const runCatalogSync = () => {
+        service.syncCatalogSnapshotFromHq({ force: false, trigger: 'scheduled' }).catch((err) => {
+          console.error(`[crm-hub] scheduled catalog snapshot sync failed: ${err?.message || String(err)}`);
+        });
+      };
+      const initCatSync = setTimeout(runCatalogSync, 4000);
+      initCatSync.unref();
+      timers.push(setInterval(runCatalogSync, options.catalogSyncMs ?? 15 * 60 * 1000));
     }
     const runSafeBackup = (onlyIfStale) => {
       try {
@@ -266,6 +276,11 @@ function createCrmHubApi({ dir, site, options = {} }) {
           eventType: String(parsed.eventType || defaultEvt).trim(),
           envelope: parsed,
         });
+        if (result?.triggerCatalogSync) {
+          service.syncCatalogSnapshotFromHq({ force: false, trigger: 'webhook' }).catch((err) => {
+            console.error(`[crm-hub] webhook catalog sync failed: ${err?.message || String(err)}`);
+          });
+        }
         return sendJson(res, 200, result);
       }
 
@@ -278,6 +293,27 @@ function createCrmHubApi({ dir, site, options = {} }) {
       if (user.role === 'agent' && site?.pgBridge?.configured) {
         const grantedSites = await site.pgBridge.getActiveGrantedSiteSlugs(user.username);
         if (grantedSites.length > 0) user.grantedSites = grantedSites;
+      }
+
+      if (method === 'GET' && pathname === '/api/crm/catalog/snapshot') {
+        const storeId = String(urlObj.searchParams.get('storeId') || '').trim();
+        let snap = service.getCatalogSnapshot(user, { storeId });
+        if (!snap.available && omsBaseUrl) {
+          snap = await service.syncCatalogSnapshotFromHq({ force: false, trigger: 'lazy_read', actor: user.username, storeId });
+        }
+        return sendJson(res, 200, snap);
+      }
+
+      if (method === 'POST' && pathname === '/api/crm/catalog/sync') {
+        const body = JSON.parse((await readRawBody(req)) || '{}');
+        const storeId = String(body?.storeId || '').trim();
+        const out = await service.syncCatalogSnapshotFromHq({
+          force: body?.force !== false,
+          trigger: 'manual',
+          actor: user.username,
+          storeId,
+        });
+        return sendJson(res, 200, out);
       }
 
       if (method === 'GET' && pathname === '/api/crm/config') {

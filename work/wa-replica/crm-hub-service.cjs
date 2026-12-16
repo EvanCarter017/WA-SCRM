@@ -621,6 +621,9 @@ function createCrmHubService(db, opts = {}) {
   const trackingRefreshTimestamps = new Map(); // normalized trackingNumber -> lastMs
   const trackingCooldownMs = opts.trackingRefreshCooldownMs ?? TRACK_REFRESH_COOLDOWN_MS;
   const posterFetchImpl = typeof opts.posterFetchImpl === 'function' ? opts.posterFetchImpl : fetch;
+  const catalogFetchImpl = typeof opts.catalogFetchImpl === 'function' ? opts.catalogFetchImpl : fetch;
+  const CATALOG_STALE_MS = 24 * 60 * 60 * 1000;
+  let catalogSyncInflight = null;
   const posterTokenCache = new Map(); // posterToken -> { ownerUsername, customerId, storeId, imageUrl, filename, mimeType, buffer, expiresAtMs, createdAtMs }
   const POSTER_MAX_CACHE = 150;
   const POSTER_MAX_BYTES = 10 * 1024 * 1024;
@@ -2965,6 +2968,25 @@ function createCrmHubService(db, opts = {}) {
    * mirror order, and execute Automated Todo Engine.
    */
   function ingestOmsEvent({ eventId = null, eventType = 'hq.order.upserted', envelope, nowIso = new Date().toISOString() }) {
+    if (eventType === 'hq.catalog.updated' || eventType === 'catalog.updated' || eventType === 'catalog.snapshot.updated') {
+      if (eventId) {
+        if (db.prepare(`SELECT 1 FROM crm_processed_events WHERE event_id = ?`).get(eventId)) {
+          return { ok: true, duplicate: true, eventId, eventType };
+        }
+        db.prepare(`INSERT INTO crm_processed_events(event_id, source, event_type, received_at) VALUES (?, 'oms', ?, ?)`).run(
+          eventId,
+          eventType,
+          nowIso
+        );
+      }
+      return {
+        ok: true,
+        accepted: true,
+        eventType,
+        snapshotVersion: String(envelope?.snapshotVersion || ''),
+        triggerCatalogSync: true,
+      };
+    }
     const rawOrder = envelope && envelope.order ? envelope.order : envelope;
     if (!rawOrder || typeof rawOrder !== 'object') {
       throw Object.assign(new Error('Invalid OrderPayload'), { status: 422 });
@@ -6803,6 +6825,239 @@ function createCrmHubService(db, opts = {}) {
     return { ok: true, customerId: rootId, cleared: out.cleared };
   }
 
+  // ---------------------------------------------------------------------------
+  // Read-only Storefront/HQ Catalog & Pricing Snapshot Cache (PRD Phase 2)
+  // ---------------------------------------------------------------------------
+  function readCatalogSnapshotRow(scopeKey = 'global') {
+    try {
+      return db.prepare(`SELECT * FROM crm_catalog_snapshots WHERE scope_key = ?`).get(scopeKey) || null;
+    } catch {
+      return null;
+    }
+  }
+
+  function formatCatalogSnapshotRow(row, { storeId = '' } = {}) {
+    if (!row) {
+      return {
+        ok: true,
+        available: false,
+        stale: false,
+        snapshotVersion: '',
+        etag: '',
+        currency: 'USD',
+        source: 'vialcove-hq',
+        storeId: String(storeId || '').trim().toLowerCase() || 'global',
+        itemCount: 0,
+        generatedAt: null,
+        syncedAt: null,
+        lastCheckedAt: null,
+        lastError: '',
+        items: [],
+        shippingRules: [],
+        protectionRule: null,
+        giftRules: [],
+        couponPresets: [],
+        storeOverrides: {},
+      };
+    }
+    const payload = safeJsonParse(row.payload_json, {});
+    const items = Array.isArray(payload.items) ? payload.items : [];
+    const storeOverrides = (payload.storeOverrides && typeof payload.storeOverrides === 'object') ? payload.storeOverrides : {};
+    const sid = String(storeId || '').trim().toLowerCase();
+    const override = sid && storeOverrides[sid] && typeof storeOverrides[sid] === 'object' ? storeOverrides[sid] : null;
+    const shippingRules = Array.isArray(override?.shippingRules) && override.shippingRules.length
+      ? override.shippingRules
+      : (Array.isArray(payload.shippingRules) ? payload.shippingRules : []);
+    const protectionRule = override?.protectionRule && typeof override.protectionRule === 'object'
+      ? override.protectionRule
+      : (payload.protectionRule && typeof payload.protectionRule === 'object' ? payload.protectionRule : null);
+    const giftRules = Array.isArray(override?.giftRules) && override.giftRules.length
+      ? override.giftRules
+      : (Array.isArray(payload.giftRules) ? payload.giftRules : []);
+    const couponPresets = Array.isArray(override?.couponPresets) && override.couponPresets.length
+      ? override.couponPresets
+      : (Array.isArray(payload.couponPresets) ? payload.couponPresets : []);
+    const syncedMs = parseIsoMs(row.synced_at);
+    const stale = Boolean(syncedMs && (Date.now() - syncedMs > CATALOG_STALE_MS));
+    return {
+      ok: true,
+      available: items.length > 0,
+      stale,
+      snapshotVersion: row.snapshot_version || payload.snapshotVersion || '',
+      etag: row.etag || '',
+      currency: row.currency || payload.currency || 'USD',
+      source: row.source || payload.source || 'vialcove-hq',
+      storeId: sid || 'global',
+      itemCount: items.length,
+      generatedAt: row.generated_at || payload.generatedAt || null,
+      syncedAt: row.synced_at || null,
+      lastCheckedAt: row.last_checked_at || row.synced_at || null,
+      lastError: row.last_error || '',
+      items,
+      shippingRules,
+      protectionRule,
+      giftRules,
+      couponPresets,
+      storeOverrides,
+    };
+  }
+
+  function getCatalogSnapshot(user, { storeId = '' } = {}) {
+    if (user && user.role === 'tech') {
+      throw Object.assign(new Error('Forbidden'), { status: 403, code: 'FORBIDDEN' });
+    }
+    const row = readCatalogSnapshotRow('global');
+    return formatCatalogSnapshotRow(row, { storeId });
+  }
+
+  async function syncCatalogSnapshotFromHq({ force = false, trigger = 'manual', actor = '', storeId = '' } = {}) {
+    if (catalogSyncInflight) return catalogSyncInflight;
+    const job = (async () => {
+      const cachedRow = readCatalogSnapshotRow('global');
+      if (!omsBaseUrl || !omsSecret) {
+        return {
+          ...formatCatalogSnapshotRow(cachedRow, { storeId }),
+          degraded: true,
+          error: 'HQ 同步地址或密钥未配置',
+        };
+      }
+      const nowIso = new Date().toISOString();
+      const pathAndQuery = '/wp-json/scrm-bridge/v1/catalog/snapshot';
+      const headers = {
+        Accept: 'application/json',
+        ...signGetHeaders(omsSecret, pathAndQuery),
+      };
+      if (!force && cachedRow?.snapshot_version) {
+        headers['If-None-Match'] = cachedRow.etag || `W/"${cachedRow.snapshot_version}"`;
+      }
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 15_000);
+      try {
+        const res = await catalogFetchImpl(`${omsBaseUrl}${pathAndQuery}`, {
+          method: 'GET',
+          headers,
+          signal: controller.signal,
+        });
+        if (res.status === 304) {
+          if (cachedRow) {
+            db.prepare(`UPDATE crm_catalog_snapshots SET last_checked_at = ?, last_error = '' WHERE scope_key = 'global'`).run(nowIso);
+          }
+          return {
+            ...formatCatalogSnapshotRow(readCatalogSnapshotRow('global'), { storeId }),
+            unchanged: true,
+            trigger,
+          };
+        }
+        if (!res.ok) {
+          const errMsg = `HQ catalog HTTP ${res.status}`;
+          if (cachedRow) {
+            db.prepare(`UPDATE crm_catalog_snapshots SET last_checked_at = ?, last_error = ? WHERE scope_key = 'global'`).run(nowIso, errMsg);
+          }
+          return {
+            ...formatCatalogSnapshotRow(readCatalogSnapshotRow('global'), { storeId }),
+            degraded: true,
+            error: errMsg,
+            trigger,
+          };
+        }
+        const data = await res.json();
+        if (data?.unchanged === true) {
+          if (cachedRow) {
+            db.prepare(`UPDATE crm_catalog_snapshots SET last_checked_at = ?, last_error = '' WHERE scope_key = 'global'`).run(nowIso);
+          }
+          return {
+            ...formatCatalogSnapshotRow(readCatalogSnapshotRow('global'), { storeId }),
+            unchanged: true,
+            trigger,
+          };
+        }
+        if (!data || !Array.isArray(data.items) || data.items.length === 0) {
+          const errMsg = 'HQ 报价快照返回空商品目录，已保留本地缓存';
+          if (cachedRow) {
+            db.prepare(`UPDATE crm_catalog_snapshots SET last_checked_at = ?, last_error = ? WHERE scope_key = 'global'`).run(nowIso, errMsg);
+          }
+          return {
+            ...formatCatalogSnapshotRow(readCatalogSnapshotRow('global'), { storeId }),
+            degraded: true,
+            error: errMsg,
+            trigger,
+          };
+        }
+        const version = String(data.snapshotVersion || '').trim();
+        const etag = String(res.headers?.get?.('etag') || (version ? `W/"${version}"` : '')).trim();
+        const currency = String(data.currency || 'USD').trim().toUpperCase() || 'USD';
+        const source = String(data.source || 'vialcove-hq').trim() || 'vialcove-hq';
+        const generatedAt = toIsoUtc(data.generatedAt, nowIso);
+        const cleanPayload = {
+          snapshotVersion: version,
+          generatedAt,
+          currency,
+          source,
+          items: data.items,
+          shippingRules: Array.isArray(data.shippingRules) ? data.shippingRules : [],
+          protectionRule: data.protectionRule && typeof data.protectionRule === 'object' ? data.protectionRule : null,
+          giftRules: Array.isArray(data.giftRules) ? data.giftRules : [],
+          couponPresets: Array.isArray(data.couponPresets) ? data.couponPresets : [],
+          storeOverrides: data.storeOverrides && typeof data.storeOverrides === 'object' ? data.storeOverrides : {},
+        };
+        db.prepare(`
+          INSERT INTO crm_catalog_snapshots(
+            scope_key, snapshot_version, etag, currency, source, item_count,
+            generated_at, synced_at, last_checked_at, last_error, payload_json
+          ) VALUES ('global', ?, ?, ?, ?, ?, ?, ?, ?, '', ?)
+          ON CONFLICT(scope_key) DO UPDATE SET
+            snapshot_version = excluded.snapshot_version,
+            etag = excluded.etag,
+            currency = excluded.currency,
+            source = excluded.source,
+            item_count = excluded.item_count,
+            generated_at = excluded.generated_at,
+            synced_at = excluded.synced_at,
+            last_checked_at = excluded.last_checked_at,
+            last_error = '',
+            payload_json = excluded.payload_json
+        `).run(
+          version,
+          etag,
+          currency,
+          source,
+          cleanPayload.items.length,
+          generatedAt,
+          nowIso,
+          nowIso,
+          JSON.stringify(cleanPayload)
+        );
+        return {
+          ...formatCatalogSnapshotRow(readCatalogSnapshotRow('global'), { storeId }),
+          updated: true,
+          trigger,
+          actor: String(actor || ''),
+        };
+      } catch (err) {
+        const errMsg = err?.name === 'AbortError' ? 'HQ 报价快照拉取超时' : String(err?.message || 'HQ 报价快照拉取失败').slice(0, 180);
+        if (cachedRow) {
+          try {
+            db.prepare(`UPDATE crm_catalog_snapshots SET last_checked_at = ?, last_error = ? WHERE scope_key = 'global'`).run(nowIso, errMsg);
+          } catch {}
+        }
+        return {
+          ...formatCatalogSnapshotRow(readCatalogSnapshotRow('global'), { storeId }),
+          degraded: true,
+          error: errMsg,
+          trigger,
+        };
+      } finally {
+        clearTimeout(timer);
+      }
+    })();
+    catalogSyncInflight = job;
+    try {
+      return await job;
+    } finally {
+      if (catalogSyncInflight === job) catalogSyncInflight = null;
+    }
+  }
+
   return {
     REPURCHASE_TAG,
     TIER_RANK,
@@ -6810,6 +7065,8 @@ function createCrmHubService(db, opts = {}) {
     getViewerPiiStatus,
     getPiiOverviewForMaster,
     updatePiiPolicyByAdmin,
+    getCatalogSnapshot,
+    syncCatalogSnapshotFromHq,
     grantPiiAccessByAdmin,
     revokePiiAccessByAdmin,
     getCustomerAvatar,

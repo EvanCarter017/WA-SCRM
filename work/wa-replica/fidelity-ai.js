@@ -991,12 +991,35 @@
       const gapText = gapHrs === null ? '' : (gapHrs >= 24 ? `，距上次回复约${Math.round(gapHrs / 24)}天` : `，距上次回复约${gapHrs}小时`);
       parts.push(`最近互动：客户已回复${inbound.length}条${gapText}`);
     }
+    // Enrich AI context with live Storefront catalog snapshot prices for SKUs/products mentioned in recent chat (read-only SSOT)
+    const cat = window.WA_SITE?.catalog;
+    if (cat?.available && Array.isArray(cat.items) && cat.items.length) {
+      const recentTxt = msgs.slice(-6).map(m => String(m.text || m.transcript || '')).join(' ').toLowerCase();
+      const matched = [];
+      const seenSku = new Set();
+      for (const it of cat.items) {
+        if (!it || it.status === 'inactive') continue;
+        const sku = String(it.sku || it.shortCode || '').trim();
+        const name = String(it.productName || '').trim();
+        if (!sku || seenSku.has(sku)) continue;
+        const skuRe = new RegExp(`(?:^|[^a-z0-9])${sku.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?:$|[^a-z0-9])`, 'i');
+        const hitSku = skuRe.test(recentTxt);
+        const hitName = name.length >= 5 && recentTxt.includes(name.toLowerCase());
+        if (hitSku || hitName) {
+          seenSku.add(sku);
+          const stockTag = it.stockStatus === 'out_of_stock' ? '[缺货]' : '';
+          matched.push(`${sku}(${name}${it.spec ? ' ' + it.spec : ''}): $${it.unitPrice}${stockTag}`);
+          if (matched.length >= 6) break;
+        }
+      }
+      if (matched.length) parts.push(`独立站实时报价参考：${matched.join('，')}`);
+    }
     const notes = String(c.notes || '').replace(/\s+/g, ' ').trim();
     const base = parts.join('；');
-    if (!notes) return base.slice(0, 600);
+    if (!notes) return base.slice(0, 760);
     const prefix = base ? `${base}；私密备注：` : '私密备注：';
-    const remain = 600 - prefix.length;
-    if (remain <= 0) return base.slice(0, 600);
+    const remain = 760 - prefix.length;
+    if (remain <= 0) return base.slice(0, 760);
     return prefix + notes.slice(0, remain);
   }
   function aiClearCandidates(customerId, redraw = true) {
