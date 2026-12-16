@@ -586,6 +586,99 @@
     }
   }
 
+  const NAME_TITLE_PREFIX_RE = /^(?:mr|mrs|ms|miss|dr|prof|sr|sra|srta)\.?$/i;
+  const NAME_PLACEHOLDER_RE = /^(?:未命名客户|未填|独立站|whatsapp|unknown|customer|contact|client|guest|user|buyer)$/i;
+  const NAME_COPY_SVG = '<svg class="crm2-np-svg" viewBox="0 0 24 24" width="11" height="11" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>';
+
+  function cleanLatinNameTokens(raw) {
+    const str = String(raw || '').trim();
+    if (!str) return [];
+    if (str.includes('@') || str.includes('***') || str.includes('[已脱敏') || /尾号|未命名|独立站/.test(str)) return [];
+    if (/\d/.test(str)) return [];
+    if (!/[A-Za-zÀ-ÖØ-öø-ÿ]/.test(str)) return [];
+    // Strip decorative symbols/emoji while preserving Latin diacritics, hyphens, apostrophes and spaces.
+    const cleaned = str.replace(/[^A-Za-zÀ-ÖØ-öø-ÿ'\-.\s]/g, ' ').replace(/\s+/g, ' ').trim();
+    if (!cleaned) return [];
+    let tokens = cleaned.split(' ')
+      .map((t) => t.replace(/^['.\-]+|['\-]+$/g, ''))
+      .filter((t) => /[A-Za-zÀ-ÖØ-öø-ÿ]/.test(t));
+    if (!tokens.length) return [];
+    if (tokens.length === 1 && NAME_PLACEHOLDER_RE.test(tokens[0])) return [];
+    // Deduplicate accidental doubled full names from checkout forms (e.g. "Jason Theriot Jason Theriot").
+    if (tokens.length >= 2 && tokens.length % 2 === 0) {
+      const half = tokens.length / 2;
+      const sameHalf = tokens.slice(0, half).every((t, idx) => t.toLowerCase() === tokens[half + idx].toLowerCase());
+      if (sameHalf) tokens = tokens.slice(0, half);
+    }
+    if (tokens.length >= 2 && NAME_TITLE_PREFIX_RE.test(tokens[0])) {
+      tokens = tokens.slice(1);
+    }
+    return tokens;
+  }
+
+  function splitWesternName(raw) {
+    const tokens = cleanLatinNameTokens(raw);
+    if (!tokens.length) return { first: '', last: '' };
+    if (tokens.length === 1) return { first: tokens[0], last: '' };
+    return { first: tokens[0], last: tokens.slice(1).join(' ') };
+  }
+
+  // Resolves separated First Name (名) & Last Name (姓) for Western/Hispanic names.
+  // Priority (owner decision): 1) split current display/alias name first (e.g. "Paco Duran" -> Paco / Duran),
+  // 2) preserve exact storefront firstName/lastName when no distinct alias overrides it or when displayName is non-name.
+  function resolveCustomerNameParts(c) {
+    if (!c || typeof c !== 'object') return { first: '', last: '', storeFirst: '', storeLast: '' };
+    const dbFirst = cleanLatinNameTokens(c.firstName).join(' ');
+    const dbLast = cleanLatinNameTokens(c.lastName).join(' ');
+    const aliasRaw = String(c.myProfile?.aliasName || c.aliasName || '').trim();
+    const primaryRaw = String(aliasRaw || c.displayName || c.name || '').trim();
+    const primaryTokens = cleanLatinNameTokens(primaryRaw);
+    const primarySplit = splitWesternName(primaryRaw);
+    const dbFullNorm = [dbFirst, dbLast].filter(Boolean).join(' ').toLowerCase();
+    const primaryNorm = primaryTokens.join(' ').toLowerCase();
+
+    let first = '';
+    let last = '';
+    if (primarySplit.first) {
+      if (!aliasRaw && dbFirst && dbFullNorm && primaryNorm === dbFullNorm) {
+        first = dbFirst;
+        last = dbLast;
+      } else {
+        first = primarySplit.first;
+        last = primarySplit.last;
+      }
+    } else if (dbFirst || dbLast) {
+      first = dbFirst;
+      last = dbLast;
+    }
+
+    const storeDiffers = Boolean(
+      dbFirst && first && (dbFirst.toLowerCase() !== first.toLowerCase() || (dbLast && dbLast.toLowerCase() !== last.toLowerCase()))
+    );
+    return {
+      first,
+      last,
+      storeFirst: storeDiffers ? dbFirst : '',
+      storeLast: storeDiffers ? dbLast : '',
+    };
+  }
+
+  function namePartsHtml(c, variant = 'list') {
+    const p = resolveCustomerNameParts(c);
+    if (!p.first && !p.last) return '';
+    const isSm = variant === 'list';
+    const isHero = variant === 'hero';
+    const firstHtml = p.first
+      ? `<button type="button" class="crm2-fname-copy-btn${isSm ? ' is-sm' : ''}" data-crm2-copy="${esc(p.first)}" data-crm2-copy-msg="${esc(`已复制客户名：${p.first}`)}" title="${esc(`点击直接复制客户名（First Name）：${p.first}`)}"><em class="crm2-np-tag is-first">名</em><span class="crm2-np-val">${esc(p.first)}</span>${NAME_COPY_SVG}${isHero ? '<span class="crm2-np-copy-txt">复制名</span>' : ''}</button>`
+      : '';
+    const lastHtml = p.last
+      ? (isSm
+          ? `<span class="crm2-lname-pill is-sm" title="${esc(`姓氏（Last Name）：${p.last}`)}"><em class="crm2-np-tag is-last">姓</em><span class="crm2-np-val">${esc(p.last)}</span></span>`
+          : `<button type="button" class="crm2-lname-pill is-copyable" data-crm2-copy="${esc(p.last)}" data-crm2-copy-msg="${esc(`已复制客户姓：${p.last}`)}" title="${esc(`姓氏（Last Name）：${p.last} · 点击可复制`)}"><em class="crm2-np-tag is-last">姓</em><span class="crm2-np-val">${esc(p.last)}</span></button>`)
+      : (isHero ? '<span class="crm2-lname-pill is-empty" title="暂未采集到姓氏"><em class="crm2-np-tag is-last">姓</em><span class="crm2-np-val">—</span></span>' : '');
+    return `<div class="crm2-name-parts is-${esc(variant)}" data-crm2-name-parts="${esc(variant)}">${firstHtml}${lastHtml}</div>`;
+  }
+
   function fillComposer(text) {
     const composer =
       document.querySelector('#composer-text, #composer textarea, #composer input, textarea[data-composer], .composer textarea, #msg-input');
@@ -2498,6 +2591,7 @@
                 <h3>${esc(c.name || '未命名客户')}</h3>
                 ${statusPillBtnHtml(c)}
               </div>
+              ${namePartsHtml(c, 'hero')}
               <div class="crm2-hero-sub">
                 <span>${esc(c.primaryPhone || (c.phones.length ? c.phones[0] : '无手机号'))}</span>
                 ${c.primaryPhone && !isPiiMasked() ? `<button type="button" class="crm2-btn crm2-btn-xs crm2-btn-ghost" data-crm2-copy="${esc(c.primaryPhone)}">复制</button>` : ''}
@@ -2739,7 +2833,18 @@
         <div class="crm2-card">
           <div class="crm2-card-head"><h4>基础联系与归属资料</h4></div>
           <div class="crm2-atomic-grid" data-crm2-atomic-grid>
-            <div class="crm2-atomic-item"><span>姓名</span><strong>${esc(c.name || '未填')}</strong></div>
+            <div class="crm2-atomic-item">
+              <span>姓名</span>
+              <strong>${esc(c.name || '未填')}</strong>
+              ${(() => {
+                const np = resolveCustomerNameParts(c);
+                const mainRow = namePartsHtml(c, 'info');
+                const storeRow = np.storeFirst
+                  ? `<div class="crm2-store-realname">独立站实名：<button type="button" class="crm2-fname-copy-btn is-sm is-subtle" data-crm2-copy="${esc(np.storeFirst)}" data-crm2-copy-msg="${esc(`已复制独立站实名：${np.storeFirst}`)}" title="点击复制独立站下单名"><em class="crm2-np-tag is-first">名</em><span class="crm2-np-val">${esc(np.storeFirst)}</span>${NAME_COPY_SVG}</button>${np.storeLast ? `<span class="crm2-lname-pill is-sm"><em class="crm2-np-tag is-last">姓</em><span class="crm2-np-val">${esc(np.storeLast)}</span></span>` : ''}</div>`
+                  : '';
+                return mainRow + storeRow;
+              })()}
+            </div>
             <div class="crm2-atomic-item"><span>手机号</span><strong>${esc(c.phones.join(' / ') || '未留手机号')}</strong></div>
             <div class="crm2-atomic-item"><span>邮箱</span><strong>${esc(c.emails.join(' / ') || '未留邮箱')}</strong></div>
             <div class="crm2-atomic-item"><span>涉及站点投手</span><strong>${esc(buyersLabel)}</strong></div>
@@ -3060,7 +3165,10 @@
         btn.disabled = false;
       }
     });
-    box.querySelectorAll('[data-crm2-copy]').forEach((b) => b.addEventListener('click', () => copyText(b.dataset.crm2Copy)));
+    box.querySelectorAll('[data-crm2-copy]').forEach((b) => b.addEventListener('click', (e) => {
+      e.stopPropagation();
+      copyText(b.dataset.crm2Copy, b.dataset.crm2CopyMsg || `已复制：${b.dataset.crm2Copy}`);
+    }));
     box.querySelectorAll('[data-crm2-fill]').forEach((b) => b.addEventListener('click', () => fillComposer(b.dataset.crm2Fill)));
     box.querySelectorAll('[data-crm2-poster-ord]').forEach((b) => {
       b.addEventListener('click', () => {
@@ -4311,6 +4419,7 @@
               ${avatarHtml(c)}
               <div class="crm2-cust-info">
                 <button type="button" class="crm2-name-link" data-crm2-open-cid="${esc(c.id)}" title="${esc(c.name || '未命名客户')}">${esc(c.name || '未命名客户')}</button>
+                ${namePartsHtml(c, 'list')}
                 ${(badgeHtml || (showInlineTags && inlineTagsHtml)) ? `<div class="crm2-row-tags">${badgeHtml}${showInlineTags ? inlineTagsHtml : ''}</div>` : ''}
               </div>
             </div>
@@ -4733,7 +4842,7 @@
       el.querySelectorAll('[data-crm2-copy]').forEach((btn) => {
         btn.addEventListener('click', (e) => {
           e.stopPropagation();
-          copyText(btn.dataset.crm2Copy, `已复制：${btn.dataset.crm2Copy}`);
+          copyText(btn.dataset.crm2Copy, btn.dataset.crm2CopyMsg || `已复制：${btn.dataset.crm2Copy}`);
         });
       });
       el.querySelectorAll('[data-crm2-open-cid]').forEach((btn) => {
@@ -6658,7 +6767,10 @@
   function wireEmailAreaEvents(root, { onSent, onReload, maxFiles = 3, maxBytes = 5 * 1024 * 1024 } = {}) {
     if (!root) return;
     root.querySelectorAll('[data-crm2-copy]').forEach((btn) => {
-      btn.addEventListener('click', () => copyText(btn.dataset.crm2Copy));
+      btn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        copyText(btn.dataset.crm2Copy, btn.dataset.crm2CopyMsg || `已复制：${btn.dataset.crm2Copy}`);
+      });
     });
     root.querySelectorAll('[data-em-toggle-html]').forEach((btn) => {
       btn.addEventListener('click', () => {
@@ -7359,6 +7471,7 @@
             ${rankBadgeHtml(tier, 'xs')}
             <strong>${esc(name)}</strong>
           </div>
+          ${namePartsHtml(summary || { name }, 'email')}
           <div class="crm2-muted">${esc(CUST_STATUS_ZH[summary?.customerStatus] || '客户档案')}</div>
         </div>
       </div>
@@ -7718,6 +7831,7 @@
                   <h3>${esc(curThread.subject || '(无主题)')}</h3>
                   <div class="crm2-em-route-strip">
                     <strong>${esc(curThread.customerName || curThread.customerEmail)}</strong>
+                    ${namePartsHtml(detail.customerSummary || { name: curThread.customerName || '' }, 'email-head')}
                     <code>${esc(curThread.customerEmail)}</code>
                     ${emailStoreTagHtml(curThread.storeId, `${curThread.storeId} · ${curThread.storeDomain}`)}
                     ${curThread.awaitingReply ? '<span class="crm2-pill is-email_reply">待回复</span>' : ''}
@@ -7910,8 +8024,11 @@
       if (found) openWhatsAppForCustomer(found);
       else if (cid || phone) openWhatsAppForCustomer({ id: cid, primaryPhone: phone, name: nm });
     });
-    host.querySelectorAll('[data-crm2-em-ctx] [data-crm2-copy]').forEach((b) => {
-      b.addEventListener('click', () => copyText(b.dataset.crm2Copy));
+    host.querySelectorAll('[data-crm2-em-ctx] [data-crm2-copy], .crm2-em-thread-head [data-crm2-copy]').forEach((b) => {
+      b.addEventListener('click', (e) => {
+        e.stopPropagation();
+        copyText(b.dataset.crm2Copy, b.dataset.crm2CopyMsg || `已复制：${b.dataset.crm2Copy}`);
+      });
     });
     host.querySelector('[data-em-inbox-awaiting]')?.addEventListener('click', async (e) => {
       const btn = e.currentTarget;

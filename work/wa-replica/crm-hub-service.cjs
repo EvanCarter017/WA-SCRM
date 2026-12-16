@@ -4672,13 +4672,16 @@ function createCrmHubService(db, opts = {}) {
       .sort((a, b) => parseIsoMs(b.last_contact_at) - parseIsoMs(a.last_contact_at))[0] || null;
     const showLastContact = lastContactRow && (!vm.isCrossIsolated || isSameAgentActor(lastContactRow.last_contact_by, user));
 
+    const rawFirstName = root.first_name || members.map((m) => m.first_name).find(Boolean) || null;
+    const rawLastName = root.last_name || members.map((m) => m.last_name).find(Boolean) || null;
+
     return {
       id: rootId,
       name: maskedDisplayName,
       canonicalName: maskedCanonicalName,
       displayName: maskedDisplayName,
-      firstName: vm.isMasked && piiGuard.looksLikePhone(root.first_name) ? null : root.first_name,
-      lastName: vm.isMasked && piiGuard.looksLikePhone(root.last_name) ? null : root.last_name,
+      firstName: vm.isMasked && piiGuard.looksLikePhone(rawFirstName) ? null : rawFirstName,
+      lastName: vm.isMasked && piiGuard.looksLikePhone(rawLastName) ? null : rawLastName,
       primaryPhone: outPhones[0] || null,
       primaryEmail: outEmails[0] || null,
       phones: outPhones,
@@ -5118,11 +5121,16 @@ function createCrmHubService(db, opts = {}) {
       const primaryWa = waTps[0] || null;
       const outPhones = vm.isMasked ? phones.map(piiGuard.maskPhone) : phones;
       const outEmails = vm.isMasked ? emails.map(piiGuard.maskEmail) : emails;
+      const rawFirstName = root.first_name || members.map((m) => m.first_name).find(Boolean) || null;
+      const rawLastName = root.last_name || members.map((m) => m.last_name).find(Boolean) || null;
 
       items.push({
         id: root.id,
         name: displayName,
         canonicalName,
+        firstName: vm.isMasked && piiGuard.looksLikePhone(rawFirstName) ? null : rawFirstName,
+        lastName: vm.isMasked && piiGuard.looksLikePhone(rawLastName) ? null : rawLastName,
+        aliasName: (myProf?.aliasName || '').trim() || '',
         primaryPhone: outPhones[0] || null,
         phones: outPhones,
         primaryEmail: outEmails[0] || null,
@@ -6591,6 +6599,9 @@ function createCrmHubService(db, opts = {}) {
         id: c360.id,
         name: c360.name || '',
         displayName: c360.displayName || c360.name || '',
+        firstName: c360.firstName || null,
+        lastName: c360.lastName || null,
+        aliasName: (c360.myProfile?.aliasName || '').trim() || '',
         tier: c360.tier || 'D',
         customerStatus: c360.customerStatus || '',
         primaryPhone: c360.primaryPhone || null,

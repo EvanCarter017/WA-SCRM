@@ -3646,6 +3646,28 @@ test('32. Tier audit regression: excluded_phones_accounts honored with { db }, v
     const v2Row = app.crmHub.db.prepare(`SELECT tier, customer_status FROM crm_customers WHERE id = ?`).get(v2Lead.customerId);
     assert.equal(v2Row.tier, 'B', 'v2_lead_* tag with empty cart must upgrade to B tier');
     assert.equal(v2Row.customer_status, 'organic');
+
+    // 3) Structured firstName / lastName / aliasName returned consistently in listCustomers, getCustomer360 & compact summary
+    const namedCust = app.crmHub.service.resolveOrUpsertCustomer({
+      phone: '+19399691308',
+      email: 'paco.test@example.com',
+      name: 'Francisco Carballo',
+      firstName: 'Francisco',
+      lastName: 'Carballo',
+      siteIdForWa: 'mango',
+      nowIso,
+    });
+    const mangoUser = { id: 'mango', username: 'mango', role: 'agent', site: 'mango' };
+    app.crmHub.service.updateCustomerProfile(namedCust.customerId, { aliasName: 'Paco Duran' }, mangoUser);
+    const listHit = app.crmHub.service.listCustomers({}, mangoUser).items.find((it) => it.id === namedCust.customerId);
+    assert.equal(listHit?.name, 'Paco Duran');
+    assert.equal(listHit?.aliasName, 'Paco Duran');
+    assert.equal(listHit?.firstName, 'Francisco');
+    assert.equal(listHit?.lastName, 'Carballo');
+    const detailHit = app.crmHub.service.getCustomer360(namedCust.customerId, mangoUser);
+    assert.equal(detailHit?.firstName, 'Francisco');
+    assert.equal(detailHit?.lastName, 'Carballo');
+    assert.equal(detailHit?.myProfile?.aliasName, 'Paco Duran');
   } finally {
     if (app) await app.close();
     fs.rmSync(dir, { recursive: true, force: true });
