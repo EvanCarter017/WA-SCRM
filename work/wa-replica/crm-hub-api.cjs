@@ -316,6 +316,19 @@ function createCrmHubApi({ dir, site, options = {} }) {
         return sendJson(res, 200, out);
       }
 
+      if (method === 'GET' && pathname === '/api/crm/catalog/image') {
+        const img = await service.fetchCatalogImage(user, urlObj.searchParams.get('k') || '');
+        res.writeHead(200, {
+          'Content-Type': img.mimeType,
+          'Content-Length': img.sizeBytes,
+          'Cache-Control': 'private, max-age=86400',
+          'Content-Security-Policy': "default-src 'none'",
+          ...SEC_HEADERS,
+        });
+        res.end(img.buffer);
+        return;
+      }
+
       if (method === 'GET' && pathname === '/api/crm/config') {
         let userBindings = undefined;
         if (user.role === 'admin' || user.role === 'supervisor') {

@@ -1265,9 +1265,12 @@ assert(
     crmDbSrc.includes('CREATE TABLE IF NOT EXISTS crm_catalog_snapshots') &&
     crmSvcSrc.includes('function getCatalogSnapshot(') &&
     crmSvcSrc.includes('async function syncCatalogSnapshotFromHq(') &&
+    crmSvcSrc.includes('async function fetchCatalogImage(') &&
+    crmSvcSrc.includes('function registerCatalogImageUrl(') &&
     crmSvcSrc.includes('hq.catalog.updated') &&
     crmApiSrc.includes("pathname === '/api/crm/catalog/snapshot'") &&
     crmApiSrc.includes("pathname === '/api/crm/catalog/sync'") &&
+    crmApiSrc.includes("pathname === '/api/crm/catalog/image'") &&
     bootSource.includes('wa-catalog-updated') &&
     bootSource.includes('refreshCatalog') &&
     masterSrc.includes('/api/crm/catalog/snapshot') &&

@@ -2294,7 +2294,7 @@
           if (!spu && catHit.spu) spu = String(catHit.spu).trim();
         }
       }
-      const imageUrl = (/^https?:\/\//i.test(rawImg) || rawImg.startsWith('/')) ? rawImg : '';
+      const imageUrl = (rawImg.startsWith('/api/crm/catalog/image') || rawImg.startsWith('/')) ? rawImg : '';
       const giftLabel = String(it?.giftLabel || '满赠赠品').trim() || '满赠赠品';
       return { name, spec, sku, spu, qty, unitNum, lineNum, isGift: hasGiftTag, giftLabel, imageUrl };
     };
@@ -2343,7 +2343,7 @@
             if (it.spec) metaParts.push(`规格: ${esc(it.spec)}`);
             const thumbCode = (it.sku || it.name.slice(0, 4)).slice(0, 5).toUpperCase();
             const thumbHtml = it.imageUrl
-              ? `<img class="crm2-ord-mini-thumb-img" src="${esc(it.imageUrl)}" alt="" loading="lazy">`
+              ? `<img class="crm2-ord-mini-thumb-img" src="${esc(it.imageUrl)}" data-thumb-code="${esc(thumbCode)}" alt="" loading="lazy">`
               : `<span class="crm2-ord-mini-thumb-ph" aria-hidden="true">${esc(thumbCode)}</span>`;
             return `<div class="crm2-ord-mini-row">
               <div class="crm2-ord-mini-prod">
@@ -9377,6 +9377,17 @@
     fillComposer,
     state,
   };
+
+  document.addEventListener('error', (event) => {
+    const img = event.target;
+    if (img?.tagName === 'IMG' && img.classList?.contains('crm2-ord-mini-thumb-img')) {
+      const ph = document.createElement('span');
+      ph.className = 'crm2-ord-mini-thumb-ph';
+      ph.setAttribute('aria-hidden', 'true');
+      ph.textContent = img.dataset.thumbCode || 'SKU';
+      img.replaceWith(ph);
+    }
+  }, true);
 
   if (document.readyState === 'loading') {
     document.addEventListener('DOMContentLoaded', () => setTimeout(initWhenSignedIn, 400));

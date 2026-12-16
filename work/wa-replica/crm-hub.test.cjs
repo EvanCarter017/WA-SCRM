@@ -3749,6 +3749,11 @@ test('33. Phase 2 Storefront read-only catalog snapshot: HMAC GET sync, ETag 304
   let hqMode = 'v1'; // 'v1' | 'v2' | 'down'
   const hqCalls = [];
 
+  let hqUrl = '';
+  let imgFetchCount = 0;
+  // Valid 1x1 blue PNG
+  const TINY_PNG = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==', 'base64');
+
   const makePayload = (ver, priceBb30) => ({
     ok: true,
     snapshotVersion: ver,
@@ -3763,7 +3768,7 @@ test('33. Phase 2 Storefront read-only catalog snapshot: HMAC GET sync, ETag 304
         spec: '30mg*10vials',
         displayTitle: 'BPC-157 + TB-500 - 30mg*10vials',
         category: 'Recovery',
-        imageUrl: 'https://vialcoveresearch.com/wp-content/uploads/bb30.jpg',
+        imageUrl: `${hqUrl}/wp-content/uploads/bb30.png`,
         unitPrice: priceBb30,
         compareAtPrice: '319.00',
         status: 'active',
@@ -3779,7 +3784,7 @@ test('33. Phase 2 Storefront read-only catalog snapshot: HMAC GET sync, ETag 304
         spec: '10ml*10vials',
         displayTitle: 'Bacteriostatic Water 0.9% - 10ml*10vials',
         category: 'Supplies',
-        imageUrl: 'https://vialcoveresearch.com/wp-content/uploads/ba10.jpg',
+        imageUrl: `${hqUrl}/wp-content/uploads/ba10.png`,
         unitPrice: '39.00',
         status: 'active',
         stockStatus: 'out_of_stock',
@@ -3847,6 +3852,12 @@ test('33. Phase 2 Storefront read-only catalog snapshot: HMAC GET sync, ETag 304
 
   const hqServer = http.createServer((req, res) => {
     const u = new URL(req.url, 'http://127.0.0.1');
+    if (u.pathname.startsWith('/wp-content/uploads/') && u.pathname.endsWith('.png')) {
+      imgFetchCount += 1;
+      res.writeHead(200, { 'Content-Type': 'image/png', 'Content-Length': TINY_PNG.length });
+      res.end(TINY_PNG);
+      return;
+    }
     const auth = verifyHmacRequest({
       method: req.method,
       url: req.url,
@@ -3888,7 +3899,7 @@ test('33. Phase 2 Storefront read-only catalog snapshot: HMAC GET sync, ETag 304
   });
   await new Promise((r) => hqServer.listen(0, '127.0.0.1', r));
   hqServer.unref();
-  const hqUrl = `http://127.0.0.1:${hqServer.address().port}`;
+  hqUrl = `http://127.0.0.1:${hqServer.address().port}`;
 
   let app = null;
   try {
@@ -3985,6 +3996,49 @@ test('33. Phase 2 Storefront read-only catalog snapshot: HMAC GET sync, ETag 304
     assert.ok(updatedSnap, 'hq.catalog.updated webhook must refresh snapshot to cat_20261217_v2');
     assert.equal(updatedSnap.items[0].unitPrice, '289.00');
     assert.equal(updatedSnap.lastError, '');
+
+    // 7) Same-origin catalog image proxy: rewrites external imageUrl -> /api/crm/catalog/image?k=<16hex>,
+    //    serves PNG bytes with disk cache, blocks unknown keys (404 SSRF-proof) and tech role (403)
+    const imgUrl = updatedSnap.items[0].imageUrl;
+    assert.match(imgUrl, /^\/api\/crm\/catalog\/image\?k=[a-f0-9]{16}$/);
+    const imgTech = await fetch(`${app.baseUrl}${imgUrl}`, { headers: { Cookie: techCookie } });
+    assert.equal(imgTech.status, 403);
+    const imgUnknown = await fetch(`${app.baseUrl}/api/crm/catalog/image?k=0000000000000000`, { headers: { Cookie: mangoCookie } });
+    assert.equal(imgUnknown.status, 404);
+    const imgRes1 = await fetch(`${app.baseUrl}${imgUrl}`, { headers: { Cookie: mangoCookie } });
+    assert.equal(imgRes1.status, 200);
+    assert.equal(imgRes1.headers.get('content-type'), 'image/png');
+    const bytes1 = Buffer.from(await imgRes1.arrayBuffer());
+    assert.deepEqual(bytes1, TINY_PNG);
+    assert.equal(imgFetchCount, 1);
+    const imgRes2 = await fetch(`${app.baseUrl}${imgUrl}`, { headers: { Cookie: mangoCookie } });
+    assert.equal(imgRes2.status, 200);
+    assert.equal(imgFetchCount, 1, 'second image fetch must hit disk cache with zero upstream request');
+
+    // 8) getCustomer360 also rewrites order items[].imageUrl to same-origin proxy
+    const ordImgRes = app.crmHub.service.ingestOmsEvent({
+      eventId: 'ev_cat_img_ord_1',
+      eventType: 'hq.order.upserted',
+      envelope: {
+        order: {
+          id: 's0010:wc_img_test_1',
+          storeId: 's0010',
+          storeDomain: 'dalhoben.com',
+          orderNumber: 'PR20261208745',
+          orderStatus: 'paid',
+          fulfillmentStatus: 'delivered',
+          amount: '279.00',
+          placedAt: new Date().toISOString(),
+          updatedAt: new Date().toISOString(),
+          customerIdentity: { phone: '+17875551999', name: 'Hector Image Test' },
+          items: [
+            { sku: 'BB30', spu: '11265', title: 'BPC-157 + TB-500', qty: 1, unitPrice: '279.00', imageUrl: `${hqUrl}/wp-content/uploads/bb30.png` },
+          ],
+        },
+      },
+    });
+    const detail360 = app.crmHub.service.getCustomer360(ordImgRes.customerId, { id: 'admin', username: 'admin', role: 'admin', site: null });
+    assert.match(detail360.orders[0].items[0].imageUrl, /^\/api\/crm\/catalog\/image\?k=[a-f0-9]{16}$/);
   } finally {
     if (app) await app.close();
     hqServer.close();

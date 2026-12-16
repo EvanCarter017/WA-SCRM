@@ -1,6 +1,8 @@
 'use strict';
 
 const crypto = require('node:crypto');
+const fs = require('node:fs');
+const path = require('node:path');
 const { withTransaction } = require('./crm-hub-db.cjs');
 const { createCrmEmailService } = require('./crm-email-service.cjs');
 const piiGuard = require('./pii-guard.cjs');
@@ -4660,7 +4662,13 @@ function createCrmHubService(db, opts = {}) {
         paidAt: o.paid_at,
         shippedAt: o.shipped_at,
         deliveredAt: o.delivered_at,
-        items: safeJsonParse(o.items_json, []),
+        items: safeJsonParse(o.items_json, []).map((it) => {
+          if (!it || typeof it !== 'object') return it;
+          const rawImg = String(it.imageUrl || it.image_url || it.thumbnail || '').trim();
+          if (!rawImg) return it;
+          const proxied = registerCatalogImageUrl(rawImg);
+          return proxied && proxied !== it.imageUrl ? { ...it, imageUrl: proxied } : it;
+        }),
         pricing: safeJsonParse(o.pricing_json, {}),
         shipments: safeJsonParse(o.shipments_json, []),
         relatedChildOrders: safeJsonParse(o.related_child_orders_json, []),
@@ -6827,7 +6835,157 @@ function createCrmHubService(db, opts = {}) {
 
   // ---------------------------------------------------------------------------
   // Read-only Storefront/HQ Catalog & Pricing Snapshot Cache (PRD Phase 2)
+  // + Same-Origin Disk-Cached Product Image Proxy (keeps PAGE_CSP img-src 'self')
   // ---------------------------------------------------------------------------
+  const CATALOG_IMG_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+  const CATALOG_IMG_MAX_BYTES = 5 * 1024 * 1024;
+  const catalogImageUrlByKey = new Map();
+  const catalogImageInflight = new Map();
+  let catalogImageIndexHydratedAt = 0;
+
+  function registerCatalogImageUrl(rawUrl) {
+    const clean = String(rawUrl || '').trim();
+    if (!clean) return '';
+    if (clean.startsWith('/api/crm/catalog/image?') || clean.startsWith('/')) return clean;
+    let parsed;
+    try {
+      parsed = new URL(clean);
+    } catch {
+      return '';
+    }
+    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return '';
+    const key = crypto.createHash('sha256').update(clean).digest('hex').slice(0, 16);
+    catalogImageUrlByKey.set(key, clean);
+    return `/api/crm/catalog/image?k=${key}`;
+  }
+
+  function hydrateCatalogImageIndexFromDb(force = false) {
+    const now = Date.now();
+    if (!force && catalogImageIndexHydratedAt && now - catalogImageIndexHydratedAt < 30_000) return;
+    catalogImageIndexHydratedAt = now;
+    try {
+      const catRow = readCatalogSnapshotRow('global');
+      if (catRow?.payload_json) {
+        const p = safeJsonParse(catRow.payload_json, {});
+        for (const it of Array.isArray(p.items) ? p.items : []) {
+          if (it?.imageUrl) registerCatalogImageUrl(it.imageUrl);
+        }
+      }
+      const ordRows = db.prepare(`SELECT items_json FROM scrm_orders_mirror WHERE items_json LIKE '%http%'`).all();
+      for (const r of ordRows) {
+        for (const it of safeJsonParse(r.items_json, [])) {
+          const u = it?.imageUrl || it?.image_url || it?.thumbnail;
+          if (u) registerCatalogImageUrl(u);
+        }
+      }
+    } catch {}
+  }
+
+  function detectSafeCatalogImageMime(buf) {
+    if (!Buffer.isBuffer(buf) || buf.length < 12) return '';
+    if (buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47 && buf[4] === 0x0d && buf[5] === 0x0a && buf[6] === 0x1a && buf[7] === 0x0a) {
+      return 'image/png';
+    }
+    if (buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) {
+      return 'image/jpeg';
+    }
+    const head6 = buf.subarray(0, 6).toString('ascii');
+    if (head6 === 'GIF87a' || head6 === 'GIF89a') {
+      return 'image/gif';
+    }
+    if (buf.subarray(0, 4).toString('ascii') === 'RIFF' && buf.subarray(8, 12).toString('ascii') === 'WEBP') {
+      return 'image/webp';
+    }
+    return '';
+  }
+
+  async function fetchCatalogImage(user, rawKey) {
+    if (!user || user.role === 'tech') {
+      throw Object.assign(new Error('Forbidden'), { status: 403, code: 'FORBIDDEN' });
+    }
+    const key = String(rawKey || '').trim().toLowerCase();
+    if (!/^[a-f0-9]{16}$/.test(key)) {
+      throw Object.assign(new Error('Invalid catalog image key'), { status: 400, code: 'INVALID_IMAGE_KEY' });
+    }
+    let targetUrl = catalogImageUrlByKey.get(key);
+    if (!targetUrl) {
+      hydrateCatalogImageIndexFromDb(true);
+      targetUrl = catalogImageUrlByKey.get(key);
+    }
+    if (!targetUrl) {
+      throw Object.assign(new Error('Catalog image not found'), { status: 404, code: 'IMAGE_NOT_FOUND' });
+    }
+
+    const cacheDir = dataDir ? path.join(dataDir, 'catalog-images') : '';
+    const binPath = cacheDir ? path.join(cacheDir, `${key}.bin`) : '';
+    const mimePath = cacheDir ? path.join(cacheDir, `${key}.mime`) : '';
+    if (binPath && mimePath) {
+      try {
+        const st = fs.statSync(binPath);
+        if (st.isFile() && st.size > 0 && Date.now() - st.mtimeMs < CATALOG_IMG_TTL_MS) {
+          const mimeType = fs.readFileSync(mimePath, 'utf8').trim();
+          if (/^image\/(png|jpeg|webp|gif)$/.test(mimeType)) {
+            const buffer = fs.readFileSync(binPath);
+            return { buffer, mimeType, sizeBytes: buffer.length, cached: true };
+          }
+        }
+      } catch {}
+    }
+
+    if (catalogImageInflight.has(key)) return catalogImageInflight.get(key);
+    const job = (async () => {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 10_000);
+      try {
+        const res = await catalogFetchImpl(targetUrl, {
+          method: 'GET',
+          headers: {
+            Accept: 'image/webp,image/png,image/jpeg,image/gif,*/*;q=0.8',
+            'User-Agent': 'WA-SCRM-CatalogProxy/1.0',
+          },
+          redirect: 'follow',
+          signal: controller.signal,
+        });
+        if (!res.ok) {
+          throw Object.assign(new Error(`Upstream image HTTP ${res.status}`), { status: 502, code: 'UPSTREAM_IMAGE_ERROR' });
+        }
+        const buf = Buffer.from(await res.arrayBuffer());
+        if (!buf.length || buf.length > CATALOG_IMG_MAX_BYTES) {
+          throw Object.assign(new Error('Upstream image size out of range'), { status: 502, code: 'UPSTREAM_IMAGE_SIZE' });
+        }
+        const mimeType = detectSafeCatalogImageMime(buf);
+        if (!mimeType) {
+          throw Object.assign(new Error('Upstream response is not a valid image'), { status: 502, code: 'UPSTREAM_IMAGE_INVALID' });
+        }
+        if (cacheDir) {
+          try {
+            fs.mkdirSync(cacheDir, { recursive: true });
+            const suffix = `.tmp.${process.pid}.${Date.now()}`;
+            fs.writeFileSync(binPath + suffix, buf);
+            fs.renameSync(binPath + suffix, binPath);
+            fs.writeFileSync(mimePath + suffix, mimeType, 'utf8');
+            fs.renameSync(mimePath + suffix, mimePath);
+          } catch {}
+        }
+        return { buffer: buf, mimeType, sizeBytes: buf.length, cached: false };
+      } catch (err) {
+        if (err?.status) throw err;
+        throw Object.assign(new Error(err?.name === 'AbortError' ? 'Upstream image fetch timeout' : 'Upstream image fetch failed'), {
+          status: 502,
+          code: 'UPSTREAM_IMAGE_FETCH_FAILED',
+        });
+      } finally {
+        clearTimeout(timer);
+      }
+    })();
+    catalogImageInflight.set(key, job);
+    try {
+      return await job;
+    } finally {
+      if (catalogImageInflight.get(key) === job) catalogImageInflight.delete(key);
+    }
+  }
+
   function readCatalogSnapshotRow(scopeKey = 'global') {
     try {
       return db.prepare(`SELECT * FROM crm_catalog_snapshots WHERE scope_key = ?`).get(scopeKey) || null;
@@ -6861,7 +7019,14 @@ function createCrmHubService(db, opts = {}) {
       };
     }
     const payload = safeJsonParse(row.payload_json, {});
-    const items = Array.isArray(payload.items) ? payload.items : [];
+    const rawItems = Array.isArray(payload.items) ? payload.items : [];
+    const items = rawItems.map((it) => {
+      if (!it || typeof it !== 'object') return it;
+      const rawImg = String(it.imageUrl || '').trim();
+      if (!rawImg) return it;
+      const proxied = registerCatalogImageUrl(rawImg);
+      return proxied && proxied !== it.imageUrl ? { ...it, imageUrl: proxied } : it;
+    });
     const storeOverrides = (payload.storeOverrides && typeof payload.storeOverrides === 'object') ? payload.storeOverrides : {};
     const sid = String(storeId || '').trim().toLowerCase();
     const override = sid && storeOverrides[sid] && typeof storeOverrides[sid] === 'object' ? storeOverrides[sid] : null;
@@ -7067,6 +7232,7 @@ function createCrmHubService(db, opts = {}) {
     updatePiiPolicyByAdmin,
     getCatalogSnapshot,
     syncCatalogSnapshotFromHq,
+    fetchCatalogImage,
     grantPiiAccessByAdmin,
     revokePiiAccessByAdmin,
     getCustomerAvatar,

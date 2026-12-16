@@ -18641,7 +18641,7 @@ function lcParseDeepLinkPhone(rawPhone, { countryHint = '', hadRawPlus = false }
           name,
           spec,
           category: String(it.category || '').trim(),
-          imageUrl: (/^https?:\/\//i.test(img) || img.startsWith('/')) ? img : '',
+          imageUrl: (img.startsWith('/api/crm/catalog/image') || img.startsWith('/')) ? img : '',
           compareAtPrice: it.compareAtPrice ? String(it.compareAtPrice) : '',
           stockStatus: String(it.stockStatus || 'in_stock'),
           aliases: Array.isArray(it.aliases) ? it.aliases : [],
@@ -18872,10 +18872,10 @@ function lcParseDeepLinkPhone(rawPhone, { countryHint = '', hadRawPlus = false }
     return '<span class="price-stock-pill is-ok">现货</span>';
   }
   function priceThumbHtml(entry) {
-    if (entry.imageUrl) {
-      return `<img class="price-thumb-img" src="${esc(entry.imageUrl)}" alt="" loading="lazy">`;
-    }
     const code = String(entry.code || entry.name || 'SKU').slice(0, 5).toUpperCase();
+    if (entry.imageUrl && entry.imageUrl.startsWith('/')) {
+      return `<img class="price-thumb-img" src="${esc(entry.imageUrl)}" data-thumb-code="${esc(code)}" alt="" loading="lazy">`;
+    }
     return `<span class="price-thumb-ph" aria-hidden="true">${esc(code)}</span>`;
   }
 
@@ -19575,6 +19575,17 @@ function lcParseDeepLinkPhone(rawPhone, { countryHint = '', hadRawPlus = false }
   document.addEventListener('toggle', event => {
     if (event.target?.matches?.('[data-price-rules-strip]')) {
       priceView.rulesOpen = Boolean(event.target.open);
+    }
+  }, true);
+
+  document.addEventListener('error', event => {
+    const img = event.target;
+    if (img?.tagName === 'IMG' && img.classList?.contains('price-thumb-img')) {
+      const ph = document.createElement('span');
+      ph.className = 'price-thumb-ph';
+      ph.setAttribute('aria-hidden', 'true');
+      ph.textContent = img.dataset.thumbCode || 'SKU';
+      img.replaceWith(ph);
     }
   }, true);
 
