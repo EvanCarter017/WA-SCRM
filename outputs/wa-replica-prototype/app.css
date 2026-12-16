@@ -7684,6 +7684,73 @@ dialog.wa-ext-dialog::backdrop { background:rgba(15,23,42,.48); backdrop-filter:
 .crm2-em-ai-btn.is-polish:hover:not(:disabled),
 .crm2-em-ai-btn.is-polish.active { background: #e0e7ff; border-color: #818cf8; color: #3730a3; }
 
+/* Email Anti-Phishing Shield Button & Blocked Log Modal */
+.crm2-btn-danger-soft { color: #b91c1c; border-color: #fecaca; background: #fef2f2; }
+.crm2-btn-danger-soft:hover:not(:disabled) { background: #fee2e2; border-color: #fca5a5; color: #991b1b; }
+.crm2-em-blk-btn { display: inline-flex; align-items: center; gap: var(--fid-px-5); }
+.crm2-em-blk-cnt {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: var(--fid-px-18);
+  height: var(--fid-px-18);
+  padding: 0 var(--fid-px-5);
+  border-radius: var(--fid-px-999);
+  background: #fee2e2;
+  color: #b91c1c;
+  font-size: var(--fid-px-11);
+  font-weight: 700;
+}
+.crm2-em-blk-modal { width: min(var(--fid-px-760), 94vw); max-height: 84vh; display: flex; flex-direction: column; }
+.crm2-em-blk-tabs { display: flex; gap: var(--fid-px-6); padding: var(--fid-px-10) var(--fid-px-18) 0; border-bottom: var(--fid-px-1) solid #e2e8f0; background: #f8fafc; }
+.crm2-em-blk-tab {
+  border: 0;
+  background: transparent;
+  padding: var(--fid-px-8) var(--fid-px-12);
+  font-size: var(--fid-px-13);
+  font-weight: 600;
+  color: #64748b;
+  border-bottom: var(--fid-px-2) solid transparent;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  gap: var(--fid-px-6);
+}
+.crm2-em-blk-tab.active { color: #1d4ed8; border-bottom-color: #2563eb; }
+.crm2-em-blk-tab b { font-size: var(--fid-px-11); padding: var(--fid-px-1) var(--fid-px-6); border-radius: var(--fid-px-999); background: #e2e8f0; color: #475569; }
+.crm2-em-blk-tab.active b { background: #dbeafe; color: #1d4ed8; }
+.crm2-em-blk-body { overflow-y: auto; padding: var(--fid-px-14) var(--fid-px-18) var(--fid-px-18); flex: 1; }
+.crm2-em-blk-list { display: flex; flex-direction: column; gap: var(--fid-px-10); }
+.crm2-em-blk-card {
+  border: var(--fid-px-1) solid #e2e8f0;
+  border-radius: var(--fid-px-10);
+  padding: var(--fid-px-10) var(--fid-px-12);
+  background: #ffffff;
+  display: flex;
+  flex-direction: column;
+  gap: var(--fid-px-5);
+}
+.crm2-em-blk-top { display: flex; align-items: center; gap: var(--fid-px-7); flex-wrap: wrap; }
+.crm2-em-blk-subj { font-size: var(--fid-px-13); color: #0f172a; flex: 1; min-width: var(--fid-px-160); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.crm2-em-blk-pill { font-size: var(--fid-px-11); font-weight: 700; padding: var(--fid-px-1) var(--fid-px-7); border-radius: var(--fid-px-999); flex: none; }
+.crm2-em-blk-pill.is-phish { background: #fee2e2; color: #b91c1c; }
+.crm2-em-blk-pill.is-spam { background: #fef3c7; color: #b45309; }
+.crm2-em-blk-meta { display: flex; flex-wrap: wrap; gap: var(--fid-px-10); font-size: var(--fid-px-12); color: #475569; }
+.crm2-em-blk-meta code, .crm2-em-blk-row-main code { font-size: var(--fid-px-11p5); background: #f1f5f9; padding: var(--fid-px-1) var(--fid-px-5); border-radius: var(--fid-px-5); color: #0f172a; }
+.crm2-em-blk-reason { font-size: var(--fid-px-12); color: #991b1b; font-weight: 600; }
+.crm2-em-blk-snip { font-size: var(--fid-px-12); color: #64748b; line-height: 1.45; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
+.crm2-em-blk-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--fid-px-10);
+  padding: var(--fid-px-9) var(--fid-px-12);
+  border: var(--fid-px-1) solid #e2e8f0;
+  border-radius: var(--fid-px-9);
+  background: #ffffff;
+}
+.crm2-em-blk-row-main { display: flex; align-items: center; gap: var(--fid-px-8); flex-wrap: wrap; min-width: 0; font-size: var(--fid-px-12p5); }
+
 /* Email-Native Inline AI Panel & Translation Preview */
 .crm2-em-ai-panel {
   border: var(--fid-px-1) solid #c7d2fe;

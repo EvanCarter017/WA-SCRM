@@ -7243,6 +7243,73 @@ dialog.wa-ext-dialog::backdrop { background:rgba(15,23,42,.48); backdrop-filter:
 .crm2-em-ai-btn.is-polish:hover:not(:disabled),
 .crm2-em-ai-btn.is-polish.active { background: #e0e7ff; border-color: #818cf8; color: #3730a3; }
 
+/* Email Anti-Phishing Shield Button & Blocked Log Modal */
+.crm2-btn-danger-soft { color: #b91c1c; border-color: #fecaca; background: #fef2f2; }
+.crm2-btn-danger-soft:hover:not(:disabled) { background: #fee2e2; border-color: #fca5a5; color: #991b1b; }
+.crm2-em-blk-btn { display: inline-flex; align-items: center; gap: 5px; }
+.crm2-em-blk-cnt {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 18px;
+  height: 18px;
+  padding: 0 5px;
+  border-radius: 999px;
+  background: #fee2e2;
+  color: #b91c1c;
+  font-size: 11px;
+  font-weight: 700;
+}
+.crm2-em-blk-modal { width: min(760px, 94vw); max-height: 84vh; display: flex; flex-direction: column; }
+.crm2-em-blk-tabs { display: flex; gap: 6px; padding: 10px 18px 0; border-bottom: 1px solid #e2e8f0; background: #f8fafc; }
+.crm2-em-blk-tab {
+  border: 0;
+  background: transparent;
+  padding: 8px 12px;
+  font-size: 13px;
+  font-weight: 600;
+  color: #64748b;
+  border-bottom: 2px solid transparent;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.crm2-em-blk-tab.active { color: #1d4ed8; border-bottom-color: #2563eb; }
+.crm2-em-blk-tab b { font-size: 11px; padding: 1px 6px; border-radius: 999px; background: #e2e8f0; color: #475569; }
+.crm2-em-blk-tab.active b { background: #dbeafe; color: #1d4ed8; }
+.crm2-em-blk-body { overflow-y: auto; padding: 14px 18px 18px; flex: 1; }
+.crm2-em-blk-list { display: flex; flex-direction: column; gap: 10px; }
+.crm2-em-blk-card {
+  border: 1px solid #e2e8f0;
+  border-radius: 10px;
+  padding: 10px 12px;
+  background: #ffffff;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+.crm2-em-blk-top { display: flex; align-items: center; gap: 7px; flex-wrap: wrap; }
+.crm2-em-blk-subj { font-size: 13px; color: #0f172a; flex: 1; min-width: 160px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.crm2-em-blk-pill { font-size: 11px; font-weight: 700; padding: 1px 7px; border-radius: 999px; flex: none; }
+.crm2-em-blk-pill.is-phish { background: #fee2e2; color: #b91c1c; }
+.crm2-em-blk-pill.is-spam { background: #fef3c7; color: #b45309; }
+.crm2-em-blk-meta { display: flex; flex-wrap: wrap; gap: 10px; font-size: 12px; color: #475569; }
+.crm2-em-blk-meta code, .crm2-em-blk-row-main code { font-size: 11.5px; background: #f1f5f9; padding: 1px 5px; border-radius: 5px; color: #0f172a; }
+.crm2-em-blk-reason { font-size: 12px; color: #991b1b; font-weight: 600; }
+.crm2-em-blk-snip { font-size: 12px; color: #64748b; line-height: 1.45; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
+.crm2-em-blk-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 9px 12px;
+  border: 1px solid #e2e8f0;
+  border-radius: 9px;
+  background: #ffffff;
+}
+.crm2-em-blk-row-main { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; min-width: 0; font-size: 12.5px; }
+
 /* Email-Native Inline AI Panel & Translation Preview */
 .crm2-em-ai-panel {
   border: 1px solid #c7d2fe;

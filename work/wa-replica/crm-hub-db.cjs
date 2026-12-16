@@ -408,6 +408,38 @@ function openCrmDb(dbPath) {
       PRIMARY KEY (email, store_id)
     );
 
+    -- Inbound anti-phishing / anti-spam persistent blocklist & read-only blocked audit log
+    CREATE TABLE IF NOT EXISTS crm_email_blocklist (
+      id TEXT PRIMARY KEY,
+      match_type TEXT NOT NULL CHECK (match_type IN ('email', 'domain')),
+      match_value TEXT NOT NULL UNIQUE,
+      category TEXT NOT NULL DEFAULT 'phishing',
+      reason TEXT NOT NULL DEFAULT '',
+      source TEXT NOT NULL DEFAULT 'manual',
+      actor TEXT NOT NULL DEFAULT '',
+      created_at TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_crm_email_blocklist_val ON crm_email_blocklist(match_type, match_value);
+
+    CREATE TABLE IF NOT EXISTS crm_email_blocked_log (
+      id TEXT PRIMARY KEY,
+      event_id TEXT NOT NULL DEFAULT '',
+      store_id TEXT NOT NULL DEFAULT '',
+      store_domain TEXT NOT NULL DEFAULT '',
+      from_email TEXT NOT NULL DEFAULT '',
+      reply_to TEXT NOT NULL DEFAULT '',
+      from_name TEXT NOT NULL DEFAULT '',
+      to_email TEXT NOT NULL DEFAULT '',
+      subject TEXT NOT NULL DEFAULT '',
+      snippet TEXT NOT NULL DEFAULT '',
+      category TEXT NOT NULL DEFAULT 'phishing',
+      reason TEXT NOT NULL DEFAULT '',
+      rule_code TEXT NOT NULL DEFAULT '',
+      occurred_at TEXT NOT NULL,
+      created_at TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_crm_email_blocked_log_time ON crm_email_blocked_log(occurred_at DESC);
+
     -- Opaque deterministic WhatsApp chat handle map (wac_<24hex> <-> real chatId) for server-side PII isolation
     CREATE TABLE IF NOT EXISTS crm_wa_chat_aliases (
       token TEXT PRIMARY KEY,

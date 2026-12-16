@@ -532,7 +532,7 @@ for (const required of ['function aiCustomerLanguage(c) {', 'function aiLanguage
 for (const required of ['const LOCALE_PROFILES = {', 'function resolveLocaleProfile(to)', 'function localePromptGuidance(to, channel', "'es-PR': {", "'es-US': {"]) {
   assert(read(path.join(__dirname, 'ai-relay.cjs')).includes(required), `ai-relay.cjs is missing ${required}`);
 }
-for (const required of ['function crmCustomerIsPr(info)', 'getLocaleHintByIdentity:', "return isPr ? '西班牙语 (波多黎各)' : '西班牙语 (美国·拉美)';", 'function resolveCustomerNameParts(c)', 'function namePartsHtml(c,', 'crm2-fname-copy-btn']) {
+for (const required of ['function crmCustomerIsPr(info)', 'getLocaleHintByIdentity:', "return isPr ? '西班牙语 (波多黎各)' : '西班牙语 (美国·拉美)';", 'function resolveCustomerNameParts(c)', 'function namePartsHtml(c,', 'crm2-fname-copy-btn', 'function openEmailBlockedModal()', 'markEmailThreadAsSpamAction(', '/api/crm/emails/blocked', '/mark-spam', '/api/crm/emails/blocklist/']) {
   assert(read(path.join(__dirname, 'fidelity-crm-v2.js')).includes(required), `fidelity-crm-v2.js is missing ${required}`);
 }
 assert(read(path.join(__dirname, 'fidelity-lifecycle.js')).includes("'es-pr': '西班牙语 (波多黎各)'"), 'fidelity-lifecycle.js must map es-pr deeplink alias');

@@ -873,3 +873,160 @@ test('RFC 5322 mixed-case Message-ID preservation, >20-msg latest In-Reply-To, a
     cleanupDir(dir);
   }
 });
+
+test('anti-phishing & anti-spam shield: blocks Meta impersonation, cross-domain Reply-To & agency spam before creating customers, whitelists real buyers, and supports manual mark-spam + blocked log UI APIs', async () => {
+  const dir = makeTempDir();
+  let srv;
+  try {
+    srv = await startTestServer(dir);
+    await srv.site.auth.createUser({ username: 'mango', password: 'MangoPass123!', name: '芒果', role: 'agent', site: 'mango', mustChange: false });
+    srv.hub.service.setUserBoundStoreIds('mango', ['s0010', 's0007']);
+    const mangoCookie = await loginCookie(srv.base, 'mango', 'MangoPass123!');
+    const rotated = crmEmail.rotateInboundSecret(dir, { by: 'test' });
+
+    const postInbound = async (payload, eventId) => {
+      const raw = JSON.stringify(payload);
+      const res = await fetch(`${srv.base}/api/email/inbound`, {
+        method: 'POST',
+        headers: signInbound(rotated.secret, raw, { eventId }),
+        body: raw,
+      });
+      assert.equal(res.status, 200);
+      return res.json();
+    };
+
+    // 1. Classic Meta Policy Review phishing with cross-domain Reply-To -> BLOCKED, 0 customer created
+    const phish1 = await postInbound({
+      fromName: 'Meta Account Review',
+      fromEmail: 's19575@kts.ac.th',
+      replyTo: '100280090020@r1.deped.gov.ph',
+      toEmail: 'jessica@dalhoben.com',
+      subject: 'Your Page and Ad Account Review Information',
+      text: 'Meta Notice of Copyright and Intellectual Property Violation. Dear VialCove, Permission to use copyrighted content on one platform may not extend to other advertising placements.',
+    }, 'evt_phish_meta_1');
+    assert.equal(phish1.blocked, true);
+    assert.equal(phish1.category, 'phishing');
+
+    // 2. Meta Blue Badge phishing -> BLOCKED
+    const phish2 = await postInbound({
+      fromName: 'Meta Business',
+      fromEmail: 'jrpsp3180@jamaathpublicschool.org',
+      replyTo: 'ais0656805399@gmail.com',
+      toEmail: 'jessica@dalhoben.com',
+      subject: 'Your Page Has Received the Blue Badge — Please Confirm Your Details',
+      text: 'Meta Your Badge Nomination is Ready. Administrative Notice Nomination #VB-5135 Pending Verification.',
+    }, 'evt_phish_meta_2');
+    assert.equal(phish2.blocked, true);
+
+    // 3. Overseas B2B agency / commission spam -> BLOCKED
+    const spam1 = await postInbound({
+      fromName: 'MY NAME IS MAJENTO',
+      fromEmail: 'mhddigitalexpert2@gmail.com',
+      toEmail: 'orders@rovkazar.com',
+      subject: '(No Subject)',
+      text: "Bonjour orders, Your products are very interesting. However, your store isn't converting visitors. I'll fix that within 7 days.",
+    }, 'evt_spam_agency_1');
+    assert.equal(spam1.blocked, true);
+    assert.equal(spam1.category, 'spam');
+
+    const spam2 = await postInbound({
+      fromName: 'ABIDEEN',
+      fromEmail: 'abideenbloom010@gmail.com',
+      toEmail: 'orders@rovkazar.com',
+      subject: '(No Subject)',
+      text: "Orders, if I generate 100 orders for your store before New Year, can we agree on a 2% commission? Let's talk: https://wa.me/2348060240425",
+    }, 'evt_spam_agency_2');
+    assert.equal(spam2.blocked, true);
+
+    // Confirm ZERO polluted customers created in crm.db!
+    const db = openCrmDb(path.join(dir, 'crm.db'));
+    assert.equal(db.prepare(`SELECT COUNT(*) AS n FROM crm_customers`).get().n, 0, 'blocked phishing/spam must create 0 customer records');
+    assert.equal(db.prepare(`SELECT COUNT(*) AS n FROM crm_email_threads`).get().n, 0, 'blocked phishing/spam must create 0 threads');
+    db.close();
+
+    // 4. Legitimate new buyer citing real order # (even from unknown email) -> ALLOWED!
+    const realBuyer = await postInbound({
+      fromName: 'Berenicze Questell',
+      fromEmail: 'b.questell.alt@gmail.com',
+      toEmail: 'jessica@dalhoben.com',
+      subject: 'Hi',
+      text: 'Hola equipo, consulto por mi Pedido #PR20261211844 (Tirzepatide - 30mg*10vials).',
+    }, 'evt_real_buyer_1');
+    assert.equal(realBuyer.blocked, undefined);
+    assert.ok(realBuyer.threadId);
+
+    // 5. Verified existing S-tier customer -> ALWAYS whitelisted even if mentioning "Facebook" or "store"
+    srv.hub.service.resolveOrUpsertCustomer({
+      email: 'vip.buyer@gmail.com',
+      phone: '+17875551234',
+      name: 'VIP Buyer',
+      storeId: 's0010',
+      storeDomain: 'dalhoben.com',
+      nowIso: new Date().toISOString(),
+    });
+    const vipMsg = await postInbound({
+      fromName: 'VIP Buyer',
+      fromEmail: 'vip.buyer@gmail.com',
+      toEmail: 'jessica@dalhoben.com',
+      subject: 'Saw your Facebook page',
+      text: 'Hey I saw your Facebook ad and your store page, when does my next box ship?',
+    }, 'evt_vip_buyer_1');
+    assert.equal(vipMsg.blocked, undefined);
+    assert.ok(vipMsg.threadId);
+
+    // 6. Manual mark-spam on an unknown novel spam thread: blocklists email, deletes thread, purges empty D-tier shell, and blocks future mail from same sender
+    const novel = await postInbound({
+      fromName: 'Random Cold Pitch',
+      fromEmail: 'novel.spammer@weird-domain.example',
+      toEmail: 'jessica@dalhoben.com',
+      subject: 'Partnership hello',
+      text: 'Hello dear friend please contact us for collaboration.',
+    }, 'evt_novel_1');
+    assert.ok(novel.threadId);
+    const markRes = await (await fetch(`${srv.base}/api/crm/emails/threads/${encodeURIComponent(novel.threadId)}/mark-spam`, {
+      method: 'POST',
+      headers: { Cookie: mangoCookie, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ blockDomain: false, reason: '手动确认骚扰邮件' }),
+    })).json();
+    assert.equal(markRes.ok, true);
+    assert.equal(markRes.customerPurged, true);
+    assert.ok(markRes.blockedEntries.includes('novel.spammer@weird-domain.example'));
+
+    // Subsequent inbound from manually blocklisted sender is immediately blocked!
+    const repeat = await postInbound({
+      fromName: 'Random Cold Pitch',
+      fromEmail: 'novel.spammer@weird-domain.example',
+      toEmail: 'jessica@dalhoben.com',
+      subject: 'Following up again',
+      text: 'Checking again.',
+    }, 'evt_novel_2');
+    assert.equal(repeat.blocked, true);
+
+    // 7. GET /api/crm/emails/blocked respects PII masking for masked agents and returns plaintext for admin, and DELETE removes manual entry
+    await srv.site.auth.createUser({ username: 'admin', password: 'AdminPass123!', name: '主管', role: 'admin', site: 'master', mustChange: false });
+    const adminCookie = await loginCookie(srv.base, 'admin', 'AdminPass123!');
+
+    const blkAgent = await (await fetch(`${srv.base}/api/crm/emails/blocked?limit=50`, { headers: { Cookie: mangoCookie } })).json();
+    assert.equal(blkAgent.ok, true);
+    assert.ok(blkAgent.totalBlocked >= 6);
+    assert.ok(blkAgent.logs.every((l) => l.fromEmail !== 's19575@kts.ac.th'), 'PII-masked agent must not receive plaintext blocked email');
+    assert.ok(blkAgent.blocklist.length >= 1);
+
+    const blkAdmin = await (await fetch(`${srv.base}/api/crm/emails/blocked?limit=50`, { headers: { Cookie: adminCookie } })).json();
+    assert.equal(blkAdmin.ok, true);
+    assert.ok(blkAdmin.totalBlocked >= 6);
+    assert.ok(blkAdmin.logs.some((l) => l.fromEmail === 's19575@kts.ac.th'));
+    const blItem = blkAdmin.blocklist.find((b) => b.matchValue === 'novel.spammer@weird-domain.example');
+    assert.ok(blItem);
+
+    const delBl = await (await fetch(`${srv.base}/api/crm/emails/blocklist/${encodeURIComponent(blItem.id)}`, {
+      method: 'DELETE',
+      headers: { Cookie: mangoCookie },
+    })).json();
+    assert.equal(delBl.ok, true);
+    assert.equal(delBl.removed, true);
+  } finally {
+    await srv?.close();
+    cleanupDir(dir);
+  }
+});

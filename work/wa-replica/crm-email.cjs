@@ -955,6 +955,137 @@ function autoDetectUnsubscribeIntent({ subject = '', text = '' }) {
   return /^(?:please\s+)?(?:unsubscribe(?:\s+me)?|opt[\s-]?out|remove\s+me(?:\s+from\s+(?:this|your)\s+(?:mailing\s+)?list)?|stop\s+emailing(?:\s+me)?|do\s+not\s+email(?:\s+me)?|退订|取消订阅|不要再发邮件)[.!?\s。！]*$/i.test(firstPart);
 }
 
+const PUBLIC_EMAIL_DOMAINS = new Set([
+  'gmail.com', 'googlemail.com', 'yahoo.com', 'ymail.com', 'rocketmail.com',
+  'outlook.com', 'hotmail.com', 'live.com', 'msn.com', 'icloud.com', 'me.com', 'mac.com',
+  'aol.com', 'protonmail.com', 'proton.me', 'zoho.com', 'gmx.com', 'mail.com',
+  'qq.com', '163.com', '126.com', 'sina.com', 'foxmail.com',
+]);
+
+const OFFICIAL_PLATFORM_DOMAINS = [
+  {
+    brand: 'Meta / Facebook',
+    brandRe: /\b(?:meta|facebook|instagram|whatsapp\s*(?:support|business|policy|team))\b/i,
+    officialDomains: ['meta.com', 'facebook.com', 'facebookmail.com', 'fb.com', 'instagram.com', 'whatsapp.com'],
+  },
+  {
+    brand: 'Shopify',
+    brandRe: /\bshopify\s*(?:support|compliance|legal|trust|safety|policy|billing|partner|team)\b/i,
+    officialDomains: ['shopify.com'],
+  },
+  {
+    brand: 'PayPal',
+    brandRe: /\bpaypal\s*(?:support|security|resolution|compliance|billing|service)\b/i,
+    officialDomains: ['paypal.com'],
+  },
+  {
+    brand: 'Stripe',
+    brandRe: /\bstripe\s*(?:support|compliance|risk|billing|verification)\b/i,
+    officialDomains: ['stripe.com'],
+  },
+  {
+    brand: 'Google Ads',
+    brandRe: /\bgoogle\s*(?:ads|policy|support|billing|compliance)\b/i,
+    officialDomains: ['google.com', 'youtube.com'],
+  },
+  {
+    brand: 'Cloudflare',
+    brandRe: /\bcloudflare\s*(?:support|trust|safety|abuse|billing)\b/i,
+    officialDomains: ['cloudflare.com'],
+  },
+];
+
+function emailDomainOf(addr) {
+  const s = String(addr || '').trim().toLowerCase();
+  const at = s.lastIndexOf('@');
+  return at > 0 ? s.slice(at + 1).replace(/[^a-z0-9.-]/g, '') : '';
+}
+
+function domainMatchesAny(domain, officialList) {
+  if (!domain) return false;
+  return officialList.some((d) => domain === d || domain.endsWith(`.${d}`));
+}
+
+// High-precision inbound phishing & unsolicited B2B agency spam detector.
+// Only invoked for unverified unknown senders (existing threads & verified customers with orders/footprints/WA bypass this).
+function detectInboundSpamOrPhishing({ fromEmail = '', replyTo = '', fromName = '', subject = '', text = '', html = '' } = {}) {
+  const fromDom = emailDomainOf(fromEmail);
+  const replyDom = emailDomainOf(replyTo);
+  const nameRaw = String(fromName || '').trim();
+  const subjRaw = String(subject || '').trim();
+  const bodyPlain = String(text || '').trim() || htmlToPlainText(html || '');
+  const bodyHead = bodyPlain.slice(0, 1800);
+  const combined = `${nameRaw}\n${subjRaw}\n${bodyHead}`;
+  const hasRealOrderNo = /(?:#|\border\s*#?\s*|pedido\s*#?\s*)(?:PR|US|CA|UK|EU|AU|DH|RV|LM|KG|hang-)\d{6,}/i.test(combined);
+
+  // 1. Platform / Brand Impersonation Phishing (e.g. fake Meta/Facebook copyright, ad suspension, blue badge notices)
+  const phishingThreatRe = /(?:notice\s+of\s+copyright|intellectual\s+property\s+(?:violation|review|enforcement|infringement)|trademark\s+infringement|copyright\s+(?:compliance|violation|infringement)|your\s+(?:facebook\s+)?page\s+(?:has\s+been\s+suspended|and\s+ad\s+account|intellectual\s+property|advertisements|has\s+received\s+the\s+blue\s+badge)|advertising\s+policy\s+violation|unauthorized\s+facebook\s+branding|blue\s+badge\s*[—–-]|badge\s+nomination|violation\s*#\s*[a-z0-9-]+|case\s+cs-\d+|appeal\s+by\s*:|advertising\s+standards\s+and\s+community\s+standards|campaign\s+suspension\s+or\s+restrictions\s+on\s+page|meta\s+(?:policy|account|copyright|integrity)\s*(?:review|support|notification)|permanently\s+(?:disabled|suspended)\s+(?:your\s+)?(?:page|ad\s+account))/i;
+  for (const plat of OFFICIAL_PLATFORM_DOMAINS) {
+    const claimsBrand = plat.brandRe.test(nameRaw) || plat.brandRe.test(subjRaw) || plat.brandRe.test(bodyHead.slice(0, 400));
+    if (claimsBrand && !domainMatchesAny(fromDom, plat.officialDomains) && phishingThreatRe.test(combined)) {
+      return {
+        blocked: true,
+        category: 'phishing',
+        ruleCode: 'phishing_brand_impersonation',
+        reason: `冒充 ${plat.brand} 官方版权/封号/蓝标钓鱼（非官方域 ${fromDom || '未知'}）`,
+      };
+    }
+  }
+
+  // 2. Cross-Domain Spoofed Reply-To Hijack (compromised school/gov/foreign accounts redirecting replies to attacker inbox)
+  const hasCrossDomainReplyTo = Boolean(fromDom && replyDom && fromDom !== replyDom);
+  const compromisedEduGovRe = /\.(?:ac\.[a-z]{2}|edu\.[a-z]{2}|gov\.[a-z]{2}|gob\.[a-z]{2}|sch\.[a-z]{2})$|(?:^|\.)(?:school|publicschool|euroschool|deped|continental\.edu|unn\.edu|kts\.ac)/i;
+  const suspiciousPolicySenderRe = /\b(?:meta|facebook|copyright|trademark|policy\s+review|account\s+review|intellectual\s+property|enforcement\s+alert|brand\s*compliance|violation|ad\s+account|blue\s+badge)\b/i;
+  if (hasCrossDomainReplyTo && !hasRealOrderNo) {
+    if (compromisedEduGovRe.test(fromDom) || compromisedEduGovRe.test(replyDom)) {
+      return {
+        blocked: true,
+        category: 'phishing',
+        ruleCode: 'phishing_spoofed_reply_to',
+        reason: `跨域名 Reply-To 劫持 + 疑似被盗校园/机构邮箱（${fromDom} → ${replyDom}）`,
+      };
+    }
+    if (suspiciousPolicySenderRe.test(nameRaw) || suspiciousPolicySenderRe.test(subjRaw)) {
+      return {
+        blocked: true,
+        category: 'phishing',
+        ruleCode: 'phishing_spoofed_reply_to',
+        reason: `跨域名 Reply-To 冒充平台审核通知（${fromDom} → ${replyDom}）`,
+      };
+    }
+  }
+
+  // 3. Unsolicited Overseas B2B Agency / Store-Growth / SEO / Commission Sales Spam (skipped if message cites a real order #)
+  if (!hasRealOrderNo) {
+    const directAgencySpamRe = /(?:your\s+store\s+(?:isn'?t|is\s+not)\s+converting|improve\s+your\s+store\s+growth|growth\s+idea\s+for\s+your\s+store|generate\s+\d+\+?\s+orders\s+for\s+your\s+store|agree\s+on\s+a\s+\d+%\s+commission|boost\s+your\s+(?:store|shopify|woocommerce)\s+sales|increase\s+your\s+store(?:'s)?\s+(?:traffic|sales|conversion)|store\s+growth\s+and\s+productivity|fix\s+that\s+within\s+\d+\s+days|redesign\s+your\s+(?:online\s+|shopify\s+|woocommerce\s+)?store|free\s+seo\s+audit|rank\s+(?:your\s+)?(?:store|website)\s+#?1\s+on\s+google)/i;
+    if (directAgencySpamRe.test(combined)) {
+      return {
+        blocked: true,
+        category: 'spam',
+        ruleCode: 'spam_agency_pitch',
+        reason: '海外代运营 / 店铺增长 / 佣金刷单推销垃圾邮件',
+      };
+    }
+    const mentionsStore = /\b(?:your\s+store|your\s+shop|your\s+website|your\s+ecommerce|your\s+e-commerce)\b/i.test(combined);
+    const coldPitchCues = [
+      /kindly\s+share\s+your\s+whatsapp/i.test(combined),
+      /wa\.me\/(?:234|91|92|880|233|254)\d{6,}/i.test(combined),
+      /\b(?:commission|conversion\s+rate|seo\s+expert|shopify\s+expert|digital\s+marketing\s+expert|marketing\s+agency|sales\s+funnel)\b/i.test(combined),
+      /\b(?:let'?s\s+talk|i'?ll\s+fix\s+that|generate\s+\d+\s+orders)\b/i.test(combined),
+    ].filter(Boolean).length;
+    if (mentionsStore && coldPitchCues >= 2) {
+      return {
+        blocked: true,
+        category: 'spam',
+        ruleCode: 'spam_agency_pitch',
+        reason: '陌生建站/代运营营销推销垃圾邮件',
+      };
+    }
+  }
+
+  return { blocked: false };
+}
+
 const CF_FORBIDDEN_HEADERS = new Set([
   'message-id',
   'from',
@@ -1236,6 +1367,9 @@ module.exports = {
   verifyInboundHmac,
   autoDetectHardBounce,
   autoDetectUnsubscribeIntent,
+  PUBLIC_EMAIL_DOMAINS,
+  emailDomainOf,
+  detectInboundSpamOrPhishing,
   verifyCloudflareToken,
   sendViaCloudflare,
   checkDomainDns,

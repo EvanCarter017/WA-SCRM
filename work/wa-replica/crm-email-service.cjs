@@ -363,8 +363,13 @@ function createCrmEmailService({ db, dataDir = '', helpers = {}, defaultFetchImp
     const occurredMs = parseIsoMs(occurredAtRaw);
     const occurredAt = Number.isFinite(occurredMs) && occurredMs > 0 ? new Date(occurredMs).toISOString() : nowIso;
 
-    const fromEmail = normalizeEmail(payload.replyTo || payload.fromEmail || payload.envelopeFrom);
     const rawFromEmail = normalizeEmail(payload.fromEmail || payload.envelopeFrom);
+    const rawReplyTo = normalizeEmail(payload.replyTo || '');
+    const fromDomain = crmEmail.emailDomainOf(rawFromEmail);
+    const replyDomain = crmEmail.emailDomainOf(rawReplyTo);
+    const crossDomainReply = Boolean(fromDomain && replyDomain && fromDomain !== replyDomain);
+    // Avoid letting a spoofed cross-domain Reply-To hijack customer identity when rawFromEmail is present
+    const fromEmail = crossDomainReply ? rawFromEmail : normalizeEmail(rawReplyTo || rawFromEmail);
     const toEmail = normalizeEmail(payload.toEmail || payload.headerTo);
     if (!rawFromEmail && !fromEmail) {
       throw Object.assign(new Error('缺少有效发件人邮箱 fromEmail'), { status: 400, code: 'INVALID_EMAIL' });
@@ -428,6 +433,67 @@ function createCrmEmailService({ db, dataDir = '', helpers = {}, defaultFetchImp
           mediaBuyer: '',
         });
 
+    function matchEmailBlocklist(emails = []) {
+      const cleanEmails = Array.from(new Set(emails.map((e) => normalizeEmail(e)).filter(Boolean)));
+      if (!cleanEmails.length) return null;
+      const eph = cleanEmails.map(() => '?').join(', ');
+      const exactHit = db.prepare(`SELECT * FROM crm_email_blocklist WHERE match_type = 'email' AND match_value IN (${eph}) LIMIT 1`).get(...cleanEmails);
+      if (exactHit) return exactHit;
+      const domains = Array.from(new Set(cleanEmails.map((e) => crmEmail.emailDomainOf(e)).filter((d) => d && !crmEmail.PUBLIC_EMAIL_DOMAINS.has(d))));
+      if (domains.length) {
+        const dph = domains.map(() => '?').join(', ');
+        const domHit = db.prepare(`SELECT * FROM crm_email_blocklist WHERE match_type = 'domain' AND match_value IN (${dph}) LIMIT 1`).get(...domains);
+        if (domHit) return domHit;
+      }
+      return null;
+    }
+
+    function isVerifiedExistingCustomer(emails = []) {
+      const cleanEmails = Array.from(new Set(emails.map((e) => normalizeEmail(e)).filter(Boolean)));
+      if (!cleanEmails.length) return false;
+      const eph = cleanEmails.map(() => '?').join(', ');
+      const idRows = db.prepare(`SELECT DISTINCT customer_id FROM crm_customer_identities WHERE kind = 'email' AND normalized_value IN (${eph})`).all(...cleanEmails);
+      const rootIds = Array.from(new Set(idRows.map((r) => resolveCluster(r.customer_id).rootId || r.customer_id).filter(Boolean)));
+      for (const rid of rootIds) {
+        const { memberIds } = resolveCluster(rid);
+        if (!memberIds.length) continue;
+        const mph = memberIds.map(() => '?').join(', ');
+        const hasNonD = db.prepare(`SELECT 1 FROM crm_customers WHERE id IN (${mph}) AND tier IN ('S','A','B','C') LIMIT 1`).get(...memberIds);
+        if (hasNonD) return true;
+        const hasOrder = db.prepare(`SELECT 1 FROM scrm_orders_mirror WHERE customer_id IN (${mph}) LIMIT 1`).get(...memberIds);
+        if (hasOrder) return true;
+        const hasFp = db.prepare(`SELECT 1 FROM crm_customer_fingerprints WHERE customer_id IN (${mph}) LIMIT 1`).get(...memberIds);
+        if (hasFp) return true;
+        const hasWa = db.prepare(`SELECT 1 FROM crm_wa_touchpoints WHERE customer_id IN (${mph}) LIMIT 1`).get(...memberIds);
+        if (hasWa) return true;
+        const hasPhone = db.prepare(`SELECT 1 FROM crm_customer_identities WHERE customer_id IN (${mph}) AND kind = 'phone' LIMIT 1`).get(...memberIds);
+        if (hasPhone) return true;
+        const hasOutbound = db.prepare(`SELECT 1 FROM crm_email_messages WHERE customer_id IN (${mph}) AND direction = 'outbound' LIMIT 1`).get(...memberIds);
+        if (hasOutbound) return true;
+      }
+      return false;
+    }
+
+    function recordBlockedInbound({ category = 'phishing', ruleCode = '', reason = '' } = {}) {
+      const logId = `eblk_${crypto.randomBytes(10).toString('hex')}`;
+      db.prepare(`
+        INSERT INTO crm_email_blocked_log(
+          id, event_id, store_id, store_domain, from_email, reply_to, from_name, to_email,
+          subject, snippet, category, reason, rule_code, occurred_at, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `).run(
+        logId, eventId, matchedStore.storeId || '', matchedStore.storeDomain || '',
+        rawFromEmail || fromEmail || '', rawReplyTo || '', fromName || '', toEmail || '',
+        subject, snippet, category, reason, ruleCode, occurredAt, nowIso
+      );
+      // Keep audit log bounded to latest 500 blocked items
+      db.prepare(`
+        DELETE FROM crm_email_blocked_log
+        WHERE id NOT IN (SELECT id FROM crm_email_blocked_log ORDER BY occurred_at DESC, created_at DESC LIMIT 500)
+      `).run();
+      return logId;
+    }
+
     let outcome = null;
     let savedFiles = [];
     try {
@@ -442,9 +508,8 @@ function createCrmEmailService({ db, dataDir = '', helpers = {}, defaultFetchImp
             return { ok: true, duplicate: true, eventId, messageId: dupMsg.id, threadId: dupMsg.thread_id, customerId: dupMsg.customer_id };
           }
         }
-        db.prepare(`INSERT INTO crm_processed_events(event_id, source, event_type, received_at) VALUES (?, 'email_worker', 'email.inbound', ?)`).run(eventId, nowIso);
 
-        // 2. Match existing thread by In-Reply-To / References (case-insensitive to stay compatible with legacy rows)
+        // 2. Match existing thread by In-Reply-To / References BEFORE anti-spam (replies to our threads are always whitelisted)
         let existingThread = null;
         if (refIds.length) {
           const refLow = refIds.map((x) => x.toLowerCase());
@@ -458,6 +523,38 @@ function createCrmEmailService({ db, dataDir = '', helpers = {}, defaultFetchImp
             existingThread = db.prepare(`SELECT * FROM crm_email_threads WHERE id = ?`).get(hitMsg.thread_id) || null;
           }
         }
+
+        // 2.5 Anti-Phishing & Anti-Spam Shield BEFORE resolveOrUpsertCustomer (zero customer-pool pollution!)
+        if (!isHardBounce && !existingThread) {
+          const senderEmails = [rawFromEmail, rawReplyTo, fromEmail].filter(Boolean);
+          const manualBlock = matchEmailBlocklist(senderEmails);
+          if (manualBlock) {
+            db.prepare(`INSERT INTO crm_processed_events(event_id, source, event_type, received_at) VALUES (?, 'email_worker', 'email.inbound.blocked', ?)`).run(eventId, nowIso);
+            const logId = recordBlockedInbound({
+              category: manualBlock.category || 'phishing',
+              ruleCode: manualBlock.match_type === 'domain' ? 'blocklist_domain' : 'blocklist_email',
+              reason: manualBlock.reason || `命中黑名单（${manualBlock.match_value}）`,
+            });
+            return { ok: true, blocked: true, logId, category: manualBlock.category || 'phishing', ruleCode: 'blocklist', reason: manualBlock.reason || manualBlock.match_value, eventId };
+          }
+          if (!isVerifiedExistingCustomer(senderEmails)) {
+            const verdict = crmEmail.detectInboundSpamOrPhishing({
+              fromEmail: rawFromEmail || fromEmail,
+              replyTo: rawReplyTo,
+              fromName,
+              subject,
+              text: textBody,
+              html: htmlBody,
+            });
+            if (verdict.blocked) {
+              db.prepare(`INSERT INTO crm_processed_events(event_id, source, event_type, received_at) VALUES (?, 'email_worker', 'email.inbound.blocked', ?)`).run(eventId, nowIso);
+              const logId = recordBlockedInbound(verdict);
+              return { ok: true, blocked: true, logId, category: verdict.category, ruleCode: verdict.ruleCode, reason: verdict.reason, eventId };
+            }
+          }
+        }
+
+        db.prepare(`INSERT INTO crm_processed_events(event_id, source, event_type, received_at) VALUES (?, 'email_worker', 'email.inbound', ?)`).run(eventId, nowIso);
 
         // 3. For hard bounce, resolve target customer/email from original thread instead of creating MAILER-DAEMON customer
         let rootId = '';
@@ -707,6 +804,10 @@ function createCrmEmailService({ db, dataDir = '', helpers = {}, defaultFetchImp
       throw err;
     }
 
+    if (outcome && outcome.blocked) {
+      console.log(`email inbound blocked category=${outcome.category || 'phishing'} rule=${outcome.ruleCode || 'unknown'} store=${matchedStore.storeId || '-'}`);
+      return outcome;
+    }
     if (outcome && !outcome.duplicate && outcome.customerId) {
       onBroadcast(outcome.customerId, {
         type: 'email:inbound',
@@ -755,7 +856,16 @@ function createCrmEmailService({ db, dataDir = '', helpers = {}, defaultFetchImp
       return suppList.find((s) => s.email === e && (s.storeId === sid || s.storeId === '')) || null;
     };
 
-    const counts = { all: 0, awaiting: 0, unread: 0, unreadMessages: 0, sent: 0, suppressed: 0 };
+    const counts = { all: 0, awaiting: 0, unread: 0, unreadMessages: 0, sent: 0, suppressed: 0, blocked: 0 };
+    if (boundSet) {
+      const bArr = Array.from(boundSet);
+      if (bArr.length) {
+        const bph = bArr.map(() => '?').join(', ');
+        counts.blocked = Number(db.prepare(`SELECT COUNT(*) AS n FROM crm_email_blocked_log WHERE store_id IN (${bph})`).get(...bArr)?.n || 0);
+      }
+    } else {
+      counts.blocked = Number(db.prepare(`SELECT COUNT(*) AS n FROM crm_email_blocked_log`).get()?.n || 0);
+    }
     const matched = [];
 
     for (const r of rows) {
@@ -1041,6 +1151,197 @@ function createCrmEmailService({ db, dataDir = '', helpers = {}, defaultFetchImp
       removedTodos: result.removedTodos,
       removedNotifications: result.removedNotifications,
     };
+  }
+
+  // Marks an inbound phishing/spam thread: adds sender & reply-to addresses to persistent blocklist,
+  // records an audit entry in crm_email_blocked_log, deletes the thread, and safely purges the customer
+  // ONLY when it is a 0-order, 0-footprint, 0-WA, 0-phone, 0-remaining-thread, D-tier polluted shell.
+  function markEmailThreadAsSpam(user, threadId, { blockDomain = false, reason = '' } = {}) {
+    if (!user || user.role === 'tech') {
+      throw Object.assign(new Error('当前角色无权标记钓鱼/垃圾邮件'), { status: 403, code: 'FORBIDDEN' });
+    }
+    const tid = String(threadId || '').trim();
+    const row = db.prepare(`SELECT * FROM crm_email_threads WHERE id = ?`).get(tid);
+    if (!row) throw Object.assign(new Error('邮件会话不存在'), { status: 404, code: 'NOT_FOUND' });
+    if (!canUserAccessCustomer(user, row.customer_id)) {
+      throw Object.assign(new Error('无权操作该客户的邮件会话'), { status: 403, code: 'FORBIDDEN' });
+    }
+    const vm = getViewerMode(user);
+    const boundStores = getUserBoundStoreIds(user);
+    if (vm.isCrossIsolated && Array.isArray(boundStores) && !boundStores.includes(row.store_id)) {
+      throw Object.assign(new Error('Forbidden'), { status: 403 });
+    }
+
+    const { rootId, memberIds } = resolveCluster(row.customer_id);
+    const ph = memberIds.map(() => '?').join(', ');
+    const likePattern = `%"threadId":"${tid}"%`;
+    const nowIso = new Date().toISOString();
+    const actor = String(user.username || user.name || 'agent');
+    const cleanReason = crmEmail.stripHeaderCtl(reason || '手动标记为钓鱼/垃圾邮件', 180);
+
+    const out = withTransaction(db, () => {
+      const inMsgs = db.prepare(`
+        SELECT from_email, reply_to, from_name, to_email, subject, snippet, occurred_at
+        FROM crm_email_messages
+        WHERE thread_id = ? AND direction = 'inbound'
+        ORDER BY occurred_at DESC
+      `).all(tid);
+      const emailCandidates = new Set();
+      if (normalizeEmail(row.customer_email)) emailCandidates.add(normalizeEmail(row.customer_email));
+      for (const m of inMsgs) {
+        if (normalizeEmail(m.from_email)) emailCandidates.add(normalizeEmail(m.from_email));
+        if (normalizeEmail(m.reply_to)) emailCandidates.add(normalizeEmail(m.reply_to));
+      }
+
+      const blockedEntries = [];
+      const insBlock = db.prepare(`
+        INSERT INTO crm_email_blocklist(id, match_type, match_value, category, reason, source, actor, created_at)
+        VALUES (?, ?, ?, 'phishing', ?, 'manual', ?, ?)
+        ON CONFLICT(match_value) DO UPDATE SET reason = excluded.reason, actor = excluded.actor
+      `);
+      for (const em of emailCandidates) {
+        insBlock.run(`blk_${crypto.randomBytes(8).toString('hex')}`, 'email', em, cleanReason, actor, nowIso);
+        blockedEntries.push(em);
+        if (blockDomain) {
+          const dom = crmEmail.emailDomainOf(em);
+          if (dom && !crmEmail.PUBLIC_EMAIL_DOMAINS.has(dom)) {
+            insBlock.run(`blk_${crypto.randomBytes(8).toString('hex')}`, 'domain', dom, `${cleanReason}（整域拉黑）`, actor, nowIso);
+            blockedEntries.push(`@${dom}`);
+          }
+        }
+      }
+
+      const sample = inMsgs[0] || {};
+      db.prepare(`
+        INSERT INTO crm_email_blocked_log(
+          id, event_id, store_id, store_domain, from_email, reply_to, from_name, to_email,
+          subject, snippet, category, reason, rule_code, occurred_at, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'phishing', ?, 'manual_mark_spam', ?, ?)
+      `).run(
+        `eblk_${crypto.randomBytes(10).toString('hex')}`,
+        `manual_${tid}`,
+        row.store_id || '',
+        row.store_domain || '',
+        sample.from_email || row.customer_email || '',
+        sample.reply_to || '',
+        sample.from_name || '',
+        sample.to_email || '',
+        sample.subject || row.subject || '(No Subject)',
+        sample.snippet || row.last_snippet || '',
+        cleanReason,
+        sample.occurred_at || row.last_message_at || nowIso,
+        nowIso
+      );
+
+      const storageKeys = db.prepare(`SELECT storage_key FROM crm_email_attachments WHERE thread_id = ? AND storage_key <> ''`).all(tid).map((r) => r.storage_key);
+      db.prepare(`DELETE FROM crm_email_attachments WHERE thread_id = ?`).run(tid);
+      db.prepare(`DELETE FROM crm_email_messages WHERE thread_id = ?`).run(tid);
+      db.prepare(`DELETE FROM crm_email_threads WHERE id = ?`).run(tid);
+      db.prepare(`DELETE FROM crm_timeline_events WHERE category IN ('email_inbound', 'email_outbound') AND customer_id IN (${ph}) AND meta_json LIKE ?`).run(...memberIds, likePattern);
+      db.prepare(`DELETE FROM crm_todos WHERE kind = 'email_reply' AND ref_checkout_id = ?`).run(tid);
+      db.prepare(`DELETE FROM crm_notifications WHERE kind = 'email_inbound' AND payload_json LIKE ?`).run(likePattern);
+
+      // Strict empty-shell check: purge customer ONLY when zero real business signals exist
+      const hasNonD = Boolean(db.prepare(`SELECT 1 FROM crm_customers WHERE id IN (${ph}) AND tier <> 'D' LIMIT 1`).get(...memberIds));
+      const orderCnt = Number(db.prepare(`SELECT COUNT(*) AS n FROM scrm_orders_mirror WHERE customer_id IN (${ph})`).get(...memberIds)?.n || 0);
+      const legacyOrdCnt = Number(db.prepare(`SELECT COUNT(*) AS n FROM legacy_manual_orders WHERE customer_id IN (${ph})`).get(...memberIds)?.n || 0);
+      const fpCnt = Number(db.prepare(`SELECT COUNT(*) AS n FROM crm_customer_fingerprints WHERE customer_id IN (${ph})`).get(...memberIds)?.n || 0);
+      const waCnt = Number(db.prepare(`SELECT COUNT(*) AS n FROM crm_wa_touchpoints WHERE customer_id IN (${ph})`).get(...memberIds)?.n || 0);
+      const phoneCnt = Number(db.prepare(`SELECT COUNT(*) AS n FROM crm_customer_identities WHERE customer_id IN (${ph}) AND kind = 'phone'`).get(...memberIds)?.n || 0);
+      const remThreads = Number(db.prepare(`SELECT COUNT(*) AS n FROM crm_email_threads WHERE customer_id IN (${ph})`).get(...memberIds)?.n || 0);
+
+      let customerPurged = false;
+      if (!hasNonD && orderCnt === 0 && legacyOrdCnt === 0 && fpCnt === 0 && waCnt === 0 && phoneCnt === 0 && remThreads === 0) {
+        db.prepare(`DELETE FROM crm_notifications WHERE customer_id IN (${ph})`).run(...memberIds);
+        db.prepare(`DELETE FROM crm_tier_events WHERE customer_id IN (${ph})`).run(...memberIds);
+        db.prepare(`DELETE FROM crm_customer_agent_profiles WHERE customer_id IN (${ph})`).run(...memberIds);
+        db.prepare(`DELETE FROM crm_customer_collaborators WHERE customer_id IN (${ph})`).run(...memberIds);
+        db.prepare(`DELETE FROM crm_revisit_throttle WHERE customer_id IN (${ph})`).run(...memberIds);
+        db.prepare(`DELETE FROM crm_identity_links WHERE primary_customer_id IN (${ph}) OR linked_customer_id IN (${ph})`).run(...memberIds, ...memberIds);
+        db.prepare(`DELETE FROM crm_todos WHERE customer_id IN (${ph})`).run(...memberIds);
+        db.prepare(`DELETE FROM crm_timeline_events WHERE customer_id IN (${ph})`).run(...memberIds);
+        db.prepare(`DELETE FROM crm_store_touchpoints WHERE customer_id IN (${ph})`).run(...memberIds);
+        db.prepare(`DELETE FROM crm_customer_identities WHERE customer_id IN (${ph})`).run(...memberIds);
+        db.prepare(`DELETE FROM crm_customers WHERE id IN (${ph})`).run(...memberIds);
+        customerPurged = true;
+      }
+
+      return { storageKeys, blockedEntries, customerPurged };
+    });
+
+    if (dataDir && out.storageKeys.length) {
+      for (const sk of out.storageKeys) {
+        try { crmEmail.deleteAttachmentBuffer(dataDir, sk); } catch {}
+      }
+    }
+
+    onBroadcast(rootId, { type: 'email:deleted', customerId: rootId, threadId: tid, storeId: row.store_id || '' });
+    if (out.customerPurged) {
+      onBroadcast(rootId, { type: 'customer:deleted', customerId: rootId });
+    }
+    return {
+      ok: true,
+      threadId: tid,
+      customerId: rootId,
+      blockedEntries: out.blockedEntries,
+      customerPurged: out.customerPurged,
+    };
+  }
+
+  function listBlockedEmails(user, { limit = 60 } = {}) {
+    if (!user || user.role === 'tech') throw Object.assign(new Error('Forbidden'), { status: 403 });
+    const vm = getViewerMode(user);
+    const boundStores = getUserBoundStoreIds(user);
+    const cap = Math.min(Math.max(1, Number(limit) || 60), 200);
+    let logRows = [];
+    let totalBlocked = 0;
+    if (vm.isCrossIsolated && Array.isArray(boundStores)) {
+      if (boundStores.length) {
+        const bph = boundStores.map(() => '?').join(', ');
+        totalBlocked = Number(db.prepare(`SELECT COUNT(*) AS n FROM crm_email_blocked_log WHERE store_id IN (${bph})`).get(...boundStores)?.n || 0);
+        logRows = db.prepare(`SELECT * FROM crm_email_blocked_log WHERE store_id IN (${bph}) ORDER BY occurred_at DESC, created_at DESC LIMIT ?`).all(...boundStores, cap);
+      }
+    } else {
+      totalBlocked = Number(db.prepare(`SELECT COUNT(*) AS n FROM crm_email_blocked_log`).get()?.n || 0);
+      logRows = db.prepare(`SELECT * FROM crm_email_blocked_log ORDER BY occurred_at DESC, created_at DESC LIMIT ?`).all(cap);
+    }
+    const blRows = db.prepare(`SELECT * FROM crm_email_blocklist ORDER BY created_at DESC LIMIT 200`).all();
+    return {
+      totalBlocked,
+      logs: logRows.map((r) => ({
+        id: r.id,
+        storeId: r.store_id,
+        storeDomain: r.store_domain,
+        fromEmail: vm.isMasked && r.from_email ? piiGuard.maskEmail(r.from_email) : r.from_email,
+        replyTo: vm.isMasked && r.reply_to ? piiGuard.maskEmail(r.reply_to) : r.reply_to,
+        fromName: r.from_name,
+        toEmail: r.to_email,
+        subject: r.subject,
+        snippet: vm.bodyMasking ? piiGuard.maskBodyText(r.snippet) : r.snippet,
+        category: r.category,
+        reason: r.reason,
+        ruleCode: r.rule_code,
+        occurredAt: r.occurred_at,
+      })),
+      blocklist: blRows.map((b) => ({
+        id: b.id,
+        matchType: b.match_type,
+        matchValue: vm.isMasked && b.match_type === 'email' ? piiGuard.maskEmail(b.match_value) : b.match_value,
+        category: b.category,
+        reason: b.reason,
+        source: b.source,
+        actor: b.actor,
+        createdAt: b.created_at,
+      })),
+    };
+  }
+
+  function removeEmailBlocklistEntry(user, id) {
+    if (!user || user.role === 'tech') throw Object.assign(new Error('Forbidden'), { status: 403 });
+    const cleanId = String(id || '').trim();
+    if (!cleanId) throw Object.assign(new Error('缺少黑名单 ID'), { status: 400 });
+    const ch = db.prepare(`DELETE FROM crm_email_blocklist WHERE id = ?`).run(cleanId).changes;
+    return { ok: true, id: cleanId, removed: ch > 0 };
   }
 
   async function sendCustomerEmail(user, customerId, input = {}, { fetchImpl = defaultFetchImpl } = {}) {
@@ -1599,6 +1900,9 @@ function createCrmEmailService({ db, dataDir = '', helpers = {}, defaultFetchImp
     markEmailThreadRead,
     markEmailThreadAwaiting,
     deleteEmailThread,
+    markEmailThreadAsSpam,
+    listBlockedEmails,
+    removeEmailBlocklistEntry,
     sendCustomerEmail,
     translateEmailMessage,
     getEmailAttachment,

@@ -7607,6 +7607,10 @@
           ${ico(isSupp ? '<circle cx="12" cy="12" r="10"/><path d="m9 12 2 2 4-4"/>' : '<circle cx="12" cy="12" r="10"/><path d="m4.9 4.9 14.2 14.2"/>')}
           <span>${isSupp ? '解除退订锁定' : '标记为退订'}</span>
         </button>` : ''}
+        <button type="button" class="crm2-em-ctx-item is-danger" role="menuitem" data-em-ctx-act="mark-spam">
+          ${ico('<path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10"/><path d="m9.5 9.5 5 5"/><path d="m14.5 9.5-5 5"/>')}
+          <span>标为钓鱼/垃圾并拉黑</span>
+        </button>
         <button type="button" class="crm2-em-ctx-item is-danger" role="menuitem" data-em-ctx-act="delete">
           ${ico('<path d="M3 6h18"/><path d="M19 6v14c0 1-1 2-2 2H7c-1 0-2-1-2-2V6"/><path d="M8 6V4c0-1 1-2 2-2h4c1 0 2 1 2 2v2"/>')}
           <span>删除邮件会话</span>
@@ -7682,6 +7686,8 @@
             loadEmailThreads({ silent: true }),
             state.emailSelectedThreadId === thread.id ? loadEmailThreadDetail(thread.id, { markRead: false, silent: true }) : Promise.resolve(),
           ]);
+        } else if (act === 'mark-spam') {
+          await markEmailThreadAsSpamAction(thread);
         } else if (act === 'delete') {
           const label = thread.subject || thread.customerEmail || thread.id;
           if (!confirm(`确认删除邮件会话「${label}」（共 ${thread.messageCount || 0} 封消息）？\n\n将同步移除关联邮件待办与未读提醒，客户的订单与客户档案不受影响。`)) {
@@ -7706,6 +7712,157 @@
         showMsg(err?.message || '操作失败');
       }
     });
+  }
+
+  async function markEmailThreadAsSpamAction(thread) {
+    if (!thread || !thread.id) return;
+    const label = thread.subject || thread.customerEmail || thread.id;
+    if (!confirm(`确认将「${label}」标为钓鱼/垃圾邮件？\n\n系统将：\n1. 永久拉黑该发件邮箱及 Reply-To 地址，拦截后续同类骚扰\n2. 删除本邮件会话及关联待办提醒\n3. 若对应客户为 0 订单 / 0 足迹 / 0 手机号的空壳假档，自动彻底清出客户池（真实客户不受影响）`)) {
+      return;
+    }
+    const res = await api(`/api/crm/emails/threads/${encodeURIComponent(thread.id)}/mark-spam`, {
+      method: 'POST',
+      body: { blockDomain: false, reason: '邮件工作台手动标为钓鱼/垃圾' },
+    });
+    if (res?.ok) {
+      if (state.emailSelectedThreadId === thread.id) {
+        state.emailSelectedThreadId = '';
+        state.emailThreadDetail = null;
+        window.WA_ROUTER?.push(window.WA_ROUTER.build('agent.emails'), { silent: true });
+      }
+      const blkCnt = Array.isArray(res.blockedEntries) ? res.blockedEntries.length : 0;
+      showMsg(res.customerPurged
+        ? `已拉黑 ${blkCnt} 个钓鱼地址并清除污染假客户档案`
+        : `已拉黑 ${blkCnt} 个地址并删除该垃圾会话（真实客户档案已保留）`);
+      await Promise.all([
+        loadEmailThreads({ silent: true }),
+        loadTodos(),
+        loadNotifications('pending'),
+        loadCustomers(false),
+      ]);
+    }
+  }
+
+  async function openEmailBlockedModal() {
+    document.getElementById('crm2-em-blocked-modal')?.remove();
+    const wrap = document.createElement('div');
+    wrap.id = 'crm2-em-blocked-modal';
+    wrap.className = 'crm2-modal-backdrop';
+    wrap.innerHTML = `
+      <div class="crm2-modal crm2-em-blk-modal" role="dialog" aria-modal="true" aria-label="邮件反钓鱼拦截记录与黑名单">
+        <div class="crm2-modal-head">
+          <div>
+            <h3>反钓鱼 / 垃圾邮件拦截记录</h3>
+            <p class="crm2-muted" style="margin:2px 0 0;font-size:12px">建档前自动拦截，不污染客户池、不产生待办与通知；已有订单/往来的真实客户自动白名单放行。</p>
+          </div>
+          <button type="button" class="crm2-icon-btn" data-em-blk-close aria-label="关闭">×</button>
+        </div>
+        <div class="crm2-em-blk-tabs" role="tablist">
+          <button type="button" class="crm2-em-blk-tab active" data-em-blk-tab="logs">拦截记录 <b data-em-blk-log-cnt>0</b></button>
+          <button type="button" class="crm2-em-blk-tab" data-em-blk-tab="list">已拉黑名单 <b data-em-blk-list-cnt>0</b></button>
+        </div>
+        <div class="crm2-modal-body crm2-em-blk-body" data-em-blk-body>
+          <div class="crm2-muted" style="padding:20px 0;text-align:center">正在加载拦截记录…</div>
+        </div>
+      </div>
+    `;
+    document.body.appendChild(wrap);
+
+    let activeTab = 'logs';
+    let payload = { totalBlocked: 0, logs: [], blocklist: [] };
+
+    const closeModal = () => {
+      wrap.remove();
+      document.removeEventListener('keydown', onKey);
+    };
+    const onKey = (ev) => { if (ev.key === 'Escape') closeModal(); };
+    document.addEventListener('keydown', onKey);
+    wrap.addEventListener('click', (ev) => { if (ev.target === wrap) closeModal(); });
+    wrap.querySelector('[data-em-blk-close]')?.addEventListener('click', closeModal);
+
+    const renderBody = () => {
+      const bodyEl = wrap.querySelector('[data-em-blk-body]');
+      const logCntEl = wrap.querySelector('[data-em-blk-log-cnt]');
+      const listCntEl = wrap.querySelector('[data-em-blk-list-cnt]');
+      if (logCntEl) logCntEl.textContent = String(payload.totalBlocked || payload.logs.length || 0);
+      if (listCntEl) listCntEl.textContent = String(payload.blocklist.length || 0);
+      wrap.querySelectorAll('[data-em-blk-tab]').forEach((b) => b.classList.toggle('active', b.dataset.emBlkTab === activeTab));
+      if (!bodyEl) return;
+
+      if (activeTab === 'logs') {
+        if (!payload.logs.length) {
+          bodyEl.innerHTML = '<div class="crm2-muted" style="padding:28px 0;text-align:center">暂无拦截记录，反钓鱼与反推销护盾持续运行中。</div>';
+          return;
+        }
+        bodyEl.innerHTML = `<div class="crm2-em-blk-list">${payload.logs.map((item) => `
+          <div class="crm2-em-blk-card">
+            <div class="crm2-em-blk-top">
+              <span class="crm2-em-blk-pill ${item.category === 'spam' ? 'is-spam' : 'is-phish'}">${item.category === 'spam' ? '推销垃圾' : '钓鱼拦截'}</span>
+              ${item.storeId ? emailStoreTagHtml(item.storeId, item.storeDomain || item.storeId) : ''}
+              <strong class="crm2-em-blk-subj">${esc(item.subject || '(无主题)')}</strong>
+              <time class="crm2-muted">${esc(fmtTime(item.occurredAt))}</time>
+            </div>
+            <div class="crm2-em-blk-meta">
+              <span>发件：<code>${esc(item.fromEmail || '—')}</code>${item.fromName ? `（${esc(item.fromName)}）` : ''}</span>
+              ${item.replyTo && item.replyTo !== item.fromEmail ? `<span>Reply-To：<code>${esc(item.replyTo)}</code></span>` : ''}
+            </div>
+            <div class="crm2-em-blk-reason">命中原因：${esc(item.reason || item.ruleCode || '反垃圾规则')}</div>
+            ${item.snippet ? `<div class="crm2-em-blk-snip">${esc(item.snippet)}</div>` : ''}
+          </div>
+        `).join('')}</div>`;
+      } else {
+        if (!payload.blocklist.length) {
+          bodyEl.innerHTML = '<div class="crm2-muted" style="padding:28px 0;text-align:center">暂无手动拉黑名单。</div>';
+          return;
+        }
+        bodyEl.innerHTML = `<div class="crm2-em-blk-list">${payload.blocklist.map((b) => `
+          <div class="crm2-em-blk-row">
+            <div class="crm2-em-blk-row-main">
+              <span class="crm2-em-blk-pill is-phish">${b.matchType === 'domain' ? '整域' : '邮箱'}</span>
+              <code>${esc(b.matchValue)}</code>
+              <span class="crm2-muted">${esc(b.reason || '手动拉黑')} · ${esc(b.actor || 'system')} · ${esc(fmtShortTime(b.createdAt))}</span>
+            </div>
+            <button type="button" class="crm2-btn crm2-btn-xs" data-em-blk-remove="${esc(b.id)}">解除拉黑</button>
+          </div>
+        `).join('')}</div>`;
+        bodyEl.querySelectorAll('[data-em-blk-remove]').forEach((btn) => {
+          btn.addEventListener('click', async () => {
+            const bid = btn.dataset.emBlkRemove;
+            btn.disabled = true;
+            try {
+              await api(`/api/crm/emails/blocklist/${encodeURIComponent(bid)}`, { method: 'DELETE' });
+              payload.blocklist = payload.blocklist.filter((x) => x.id !== bid);
+              showMsg('已从黑名单移除');
+              renderBody();
+            } catch (err) {
+              showMsg(err?.message || '移除失败');
+              btn.disabled = false;
+            }
+          });
+        });
+      }
+    };
+
+    wrap.querySelectorAll('[data-em-blk-tab]').forEach((b) => {
+      b.addEventListener('click', () => {
+        activeTab = b.dataset.emBlkTab;
+        renderBody();
+      });
+    });
+
+    try {
+      const res = await api('/api/crm/emails/blocked?limit=80');
+      if (res?.ok) {
+        payload = {
+          totalBlocked: Number(res.totalBlocked || 0),
+          logs: Array.isArray(res.logs) ? res.logs : [],
+          blocklist: Array.isArray(res.blocklist) ? res.blocklist : [],
+        };
+      }
+    } catch (err) {
+      showMsg(err?.message || '加载拦截记录失败');
+    }
+    renderBody();
   }
 
   function renderMainEmailInbox() {
@@ -7841,6 +7998,7 @@
                 <div class="crm2-btn-row">
                   ${readOnlySup ? '' : `<button type="button" class="crm2-btn crm2-btn-sm${curThread.awaitingReply ? ' crm2-btn-await-clear' : ''}" data-em-inbox-awaiting="${esc(curThread.id)}" data-em-awaiting="${curThread.awaitingReply ? '0' : '1'}" title="${curThread.awaitingReply ? '标记为无需回复，清除待回复状态与邮件待办' : '重新标记为待回复'}">${curThread.awaitingReply ? '取消待回复' : '标为待回复'}</button>`}
                   <button type="button" class="crm2-btn crm2-btn-sm" data-em-inbox-read="${esc(curThread.id)}" data-em-unread="${curThread.unreadCount > 0 ? '0' : '1'}">${curThread.unreadCount > 0 ? '标为已读' : '标为未读'}</button>
+                  <button type="button" class="crm2-btn crm2-btn-sm crm2-btn-danger-soft" data-em-inbox-spam="${esc(curThread.id)}" title="拉黑发件人与 Reply-To，删除该垃圾会话，并自动清理无订单空壳假客户">标为钓鱼/拉黑</button>
                   <button type="button" class="crm2-btn crm2-btn-sm" data-em-toggle-ctx>${state.emailCtxOpen ? '隐藏客户侧栏' : '客户侧栏'}</button>
                   <button type="button" class="crm2-btn crm2-btn-sm crm2-btn-primary" data-em-open-profile="${esc(curThread.customerId)}">客户档案</button>
                 </div>
@@ -7878,6 +8036,7 @@
         </div>
         <div class="crm2-btn-row">
           <span class="crm2-em-chan-pill ${activeCount ? 'is-ok' : ''}">已启域名 ${activeCount}/${chList.length || 7}</span>
+          <button type="button" class="crm2-btn crm2-btn-sm crm2-em-blk-btn" data-em-open-blocked title="查看自动拦截的钓鱼/推销邮件记录与黑名单">拦截记录${Number(counts.blocked || 0) > 0 ? `<span class="crm2-em-blk-cnt">${Number(counts.blocked)}</span>` : ''}</button>
           <button type="button" class="crm2-btn crm2-btn-sm" data-em-refresh>刷新</button>
           <button type="button" class="crm2-btn crm2-btn-sm crm2-btn-primary" data-em-start-new>+ 写新邮件</button>
         </div>
@@ -7903,6 +8062,9 @@
       </div>
     `;
 
+    host.querySelector('[data-em-open-blocked]')?.addEventListener('click', () => {
+      openEmailBlockedModal();
+    });
     host.querySelector('[data-em-refresh]')?.addEventListener('click', () => {
       loadEmailThreads();
       if (state.emailSelectedThreadId) loadEmailThreadDetail(state.emailSelectedThreadId, { markRead: false, silent: true });
@@ -8059,6 +8221,14 @@
           loadEmailThreadDetail(btn.dataset.emInboxRead, { markRead: false, silent: true }),
         ]);
       } catch (err) { showMsg(err?.message || '更新失败'); }
+    });
+    host.querySelector('[data-em-inbox-spam]')?.addEventListener('click', async () => {
+      if (!curThread) return;
+      try {
+        await markEmailThreadAsSpamAction(curThread);
+      } catch (err) {
+        showMsg(err?.message || '标记钓鱼/拉黑失败');
+      }
     });
     wireEmailAreaEvents(host.querySelector('.crm2-em-main'), {
       maxFiles: Number(state.emailGlobalPolicy?.maxAttachments || 3),

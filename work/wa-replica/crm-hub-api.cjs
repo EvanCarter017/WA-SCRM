@@ -635,6 +635,27 @@ function createCrmHubApi({ dir, site, options = {} }) {
         return sendJson(res, 200, service.markEmailThreadAwaiting(user, tid, { awaiting: Boolean(body?.awaiting) }));
       }
 
+      const emailThreadSpamMatch = pathname.match(/^\/api\/crm\/emails\/threads\/([^/]+)\/mark-spam$/);
+      if (method === 'POST' && emailThreadSpamMatch) {
+        const tid = decodeURIComponent(emailThreadSpamMatch[1]);
+        const body = JSON.parse((await readRawBody(req)) || '{}');
+        return sendJson(res, 200, service.markEmailThreadAsSpam(user, tid, {
+          blockDomain: Boolean(body?.blockDomain),
+          reason: typeof body?.reason === 'string' ? body.reason : '',
+        }));
+      }
+
+      if (method === 'GET' && pathname === '/api/crm/emails/blocked') {
+        const limit = Number(urlObj.searchParams.get('limit') || 60);
+        return sendJson(res, 200, { ok: true, ...service.listBlockedEmails(user, { limit }) });
+      }
+
+      const emailBlocklistDelMatch = pathname.match(/^\/api\/crm\/emails\/blocklist\/([^/]+)$/);
+      if (method === 'DELETE' && emailBlocklistDelMatch) {
+        const bid = decodeURIComponent(emailBlocklistDelMatch[1]);
+        return sendJson(res, 200, service.removeEmailBlocklistEntry(user, bid));
+      }
+
       const emailThreadMatch = pathname.match(/^\/api\/crm\/emails\/threads\/([^/]+)$/);
       if (method === 'GET' && emailThreadMatch) {
         const tid = decodeURIComponent(emailThreadMatch[1]);
