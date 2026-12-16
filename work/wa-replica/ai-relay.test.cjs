@@ -953,3 +953,101 @@ test('email channel alignment: /api/ai/reply and /api/ai/rewrite support channel
     upstream.answer = null;
   }
 });
+
+test('regional locale profiles: es-PR, es-US/legacy Spanish, es-MX, en-US, pt-BR, channel differentiation, and Caribbean inbound hints', async () => {
+  configure();
+  upstream.mode = 'ok';
+
+  // 1. Resolver maps Chinese display names, legacy names, and BCP-47 tags accurately
+  assert.equal(relay.resolveLocaleProfile('西班牙语 (波多黎各)')?.id, 'es-PR');
+  assert.equal(relay.resolveLocaleProfile('es-PR')?.id, 'es-PR');
+  assert.equal(relay.resolveLocaleProfile('西班牙语 (美国·拉美)')?.id, 'es-US');
+  assert.equal(relay.resolveLocaleProfile('西班牙语')?.id, 'es-US');
+  assert.equal(relay.resolveLocaleProfile('Español')?.id, 'es-US');
+  assert.equal(relay.resolveLocaleProfile('es-419')?.id, 'es-US');
+  assert.equal(relay.resolveLocaleProfile('西班牙语 (墨西哥)')?.id, 'es-MX');
+  assert.equal(relay.resolveLocaleProfile('西班牙语 (西班牙)')?.id, 'es-ES');
+  assert.equal(relay.resolveLocaleProfile('英语')?.id, 'en-US');
+  assert.equal(relay.resolveLocaleProfile('en-GB'), null);
+  assert.equal(relay.resolveLocaleProfile('英式英语'), null);
+  assert.equal(relay.resolveLocaleProfile('葡萄牙语')?.id, 'pt-BR');
+  assert.equal(relay.resolveLocaleProfile('日语'), null);
+
+  // 2. es-PR WhatsApp vs Email prompt differentiation and anti-pattern guardrails (no double spaces)
+  const prWa = relay.replyPrompt({ to: '西班牙语 (波多黎各)', tone: 'friendly', business: 'VialCove wellness', channel: 'whatsapp' });
+  assert(!prWa.includes('  '), 'es-PR WhatsApp replyPrompt must not contain double spaces');
+  assert(prWa.includes('Puerto Rican Spanish, es-PR'));
+  assert(prWa.includes('culto-conversacional'));
+  assert(prWa.includes('mirror warm "usted"'));
+  assert(prWa.includes('vosotros') && prWa.includes('wepa') && prWa.includes('chequear') && prWa.includes('¡A la orden!'));
+
+  const prEmail = relay.replyPrompt({ to: '西班牙语 (波多黎各)', tone: 'friendly', business: 'VialCove wellness', channel: 'email' });
+  assert(!prEmail.includes('  '), 'es-PR Email replyPrompt must not contain double spaces');
+  assert(prEmail.includes('polished warm personal email'));
+  assert(prEmail.includes('número de rastreo (tracking)'));
+  assert(prEmail.includes('"verificar" or "revisar"'));
+
+  // 3. Legacy '西班牙语' gets US/LatAm guardrails (no Spain es-ES drift)
+  const legacyEs = relay.replyPrompt({ to: '西班牙语', tone: 'casual', business: '', channel: 'whatsapp' });
+  assert(legacyEs.includes('US & Latin American Spanish, es-US / es-419'));
+  assert(legacyEs.includes('NEVER use Spain-specific forms'));
+
+  // 4. Inbound translationPrompt includes Caribbean/PR colloquial & Spanglish comprehension hints
+  const inboundZh = relay.translationPrompt('中文');
+  assert(inboundZh.includes('Spanglish') && inboundZh.includes('chequear') && inboundZh.includes('bregar') && inboundZh.includes('aunk'));
+
+  // 5. HTTP endpoints accept new regional language names cleanly and inject locale guidance + persona precedence
+  upstream.calls.length = 0;
+  const rPrReply = await call('/api/ai/reply', { body: { text: '我帮你查一下物流单号，有更新马上告诉你', to: '西班牙语 (波多黎各)', channel: 'whatsapp' } });
+  assert.equal(rPrReply.status, 200);
+  assert(upstream.calls[0].body.messages[0].content.includes('Puerto Rican Spanish, es-PR'));
+
+  upstream.calls.length = 0;
+  const rUsReply = await call('/api/ai/reply', { body: { text: '包裹已发出', to: '西班牙语 (美国·拉美)', channel: 'email' } });
+  assert.equal(rUsReply.status, 200);
+  assert(upstream.calls[0].body.messages[0].content.includes('US & Latin American Spanish, es-US / es-419, polished personal email'));
+
+  upstream.calls.length = 0;
+  upstream.answer = '[Message]\n¡Claro! Déjame chequear tu orden ahora mismo.\n[Preview]\n好的！我马上帮你查一下订单。';
+  try {
+    const rPrRw = await call('/api/ai/rewrite', {
+      body: {
+        count: 1,
+        text: '我查一下订单',
+        to: '西班牙语 (波多黎各)',
+        instruction: '更温暖自然',
+        persona: '我是谁：专属顾问 Jessica',
+        previewLanguage: '中文',
+        channel: 'whatsapp',
+      },
+    });
+    assert.equal(rPrRw.status, 200);
+    const sys1 = upstream.calls[0].body.messages[0].content;
+    assert(sys1.includes('Puerto Rican Spanish, es-PR'));
+    assert(sys1.includes("follow the persona's tone, character, addressing rules, and emoji restraint"));
+  } finally {
+    upstream.answer = null;
+  }
+
+  upstream.calls.length = 0;
+  upstream.answer = '[Analysis]\n客户为波多黎各老客。\n[Option 1 | 温暖跟进]\n¡Hola! Cualquier cosita me dejas saber, ¡a la orden!\n[Preview]\n你好！有什么需要随时告诉我，随时效劳！';
+  try {
+    const rPrRw3 = await call('/api/ai/rewrite', {
+      body: {
+        count: 3,
+        text: '',
+        to: '西班牙语 (波多黎各)',
+        instruction: '跟进客户',
+        persona: '我是谁：专属顾问 Jessica',
+        previewLanguage: '中文',
+        channel: 'whatsapp',
+      },
+    });
+    assert.equal(rPrRw3.status, 200);
+    const sys3 = upstream.calls[0].body.messages[0].content;
+    assert(sys3.includes('Puerto Rican Spanish, es-PR'));
+    assert(sys3.includes("follow the persona's tone, character, addressing rules, and emoji restraint"));
+  } finally {
+    upstream.answer = null;
+  }
+});

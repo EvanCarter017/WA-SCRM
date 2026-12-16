@@ -236,6 +236,15 @@ function sanitizeSiteCustomerForAgent(raw, dir, vm) {
   const rawChat = String(c.waChat || '').trim();
   if (!isGrp) {
     const d = piiGuard.extractDigits(rawPhone);
+    const chatDigits = rawChat && !rawChat.endsWith('@lid') ? piiGuard.extractDigits(rawChat.split('@')[0]) : '';
+    const locText = [c.country, c.city, c.demand].filter(Boolean).join(' ');
+    if (
+      /^1(?:787|939)\d{7}$/.test(d) || /^(?:787|939)\d{7}$/.test(d)
+      || /^1(?:787|939)\d{7}$/.test(chatDigits) || /^(?:787|939)\d{7}$/.test(chatDigits)
+      || /(?:^|[\s,·(])PR(?:$|[\s,·)])|puerto\s*rico|波多黎各|\b00[6-9]\d{2}\b/i.test(locText)
+    ) {
+      c._regionHint = 'PR';
+    }
     const effectiveChat = rawChat || (d.length >= 7 ? `${d}@c.us` : '');
     if (effectiveChat) c.waChat = piiGuard.tokenizeChatId(dir, effectiveChat);
     if (rawPhone) c.phone = piiGuard.maskPhone(rawPhone);
@@ -334,6 +343,7 @@ function sanitizeSiteFollowupForAgent(raw, vm) {
 function restoreCustomerFromExisting(incoming, existing, dir, waLookup = null) {
   if (!incoming || typeof incoming !== 'object') return incoming;
   const out = { ...incoming };
+  delete out._regionHint;
   if (typeof out.waChat === 'string' && piiGuard.isChatToken(out.waChat)) {
     const real = piiGuard.resolveChatToken(dir, out.waChat);
     out.waChat = real && !piiGuard.isChatToken(real) ? real : (existing?.waChat || out.waChat);

@@ -38,6 +38,26 @@ const TIER_BACKFILL_KEY = 'tier_default_d_backfill_v1';
 const ZERO_PAID_FIX_KEY = 'tier_zero_paid_fix_v1';
 const MERGE_LAOMAO_KEY = 'merge_laomao_to_guanghui_v1';
 const TEAM_ASSET_KEY = 'team_asset_v1';
+
+// Computes a non-PII regional hint ('PR' or '') from raw phone/address/language before PII masking,
+// so agent views with PII masking enabled still accurately detect Puerto Rico localization signals.
+function detectRegionHint({ phones = [], address = null, language = '' } = {}) {
+  const rawLang = String(language || '').trim().toLowerCase();
+  if (/^es-pr\b|波多黎各|puerto\s*rico/.test(rawLang)) return 'PR';
+  for (const p of Array.isArray(phones) ? phones : []) {
+    const d = String(p || '').replace(/\D+/g, '');
+    if (/^1(?:787|939)\d{7}$/.test(d) || /^(?:787|939)\d{7}$/.test(d)) return 'PR';
+  }
+  if (address && typeof address === 'object') {
+    const country = String(address.country || address.country_code || '').trim().toUpperCase();
+    if (country === 'PR' || /PUERTO\s*RICO|波多黎各/.test(country)) return 'PR';
+    const st = String(address.state || address.province || address.province_code || '').trim().toUpperCase();
+    if (st === 'PR' || /PUERTO\s*RICO|波多黎各/.test(st)) return 'PR';
+    const zip = String(address.postalCode || address.postal_code || address.zip || '').trim();
+    if (/^00[6-9]\d{2}(?:-\d{4})?$/.test(zip)) return 'PR';
+  }
+  return '';
+}
 const ABANDONED_RECOVERY_KEY = 'abandoned_recovery_backfill_v1';
 const ABANDONED_CLOCK_SKEW_MS = 5 * 60 * 1000;
 const VALID_MANUAL_CURRENCIES = new Set(['USD', 'EUR', 'GBP', 'CAD', 'AUD']);
@@ -4670,6 +4690,7 @@ function createCrmHubService(db, opts = {}) {
       birthday,
       language,
       address,
+      regionHint: detectRegionHint({ phones, address: rawAddress, language }),
       mediaBuyer: touchpoints[0]?.media_buyer || (vm.isCrossIsolated ? (user.site || '') : root.media_buyer || ''),
       canEditCoreState: isSupRole(user),
       waStatus: phones.length ? (members.some((m) => m.wa_status === 'registered') ? 'registered' : root.wa_status) : 'unregistered',
@@ -5115,6 +5136,7 @@ function createCrmHubService(db, opts = {}) {
         postalCode,
         birthday,
         language,
+        regionHint: detectRegionHint({ phones, address: rawAddress, language }),
         tier,
         customerStatus,
         canEditCoreState: viewerCanEditCore,
@@ -6577,6 +6599,8 @@ function createCrmHubService(db, opts = {}) {
         emails: c360.emails || [],
         waAvatarChat: c360.waAvatarChat || '',
         language: c360.language || '',
+        address: c360.address || null,
+        regionHint: c360.regionHint || '',
         stores: (c360.stores || []).map((s) => ({ storeId: s.storeId, storeDomain: s.storeDomain, mediaBuyerLabel: s.mediaBuyerLabel })),
         paidCount: Number(c360.orderSummary?.paidCount) || 0,
         totalSpent: c360.orderSummary?.totalSpent || '0.00',

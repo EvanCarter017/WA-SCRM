@@ -15,7 +15,9 @@
     server: { name: '服务器中转', run: (capabilityId, input) => capabilityId === 'voice.transcribe' ? aiRelayTranscribe(input) : capabilityId === 'reply.rewrite' ? aiRelayRewrite(input) : capabilityId === 'translate.outbound' ? aiRelayReply(input) : aiRelayTranslate(input) },
   };
   // Languages offered for a customer: the language replies are put into. Any other language can be typed in.
-  const AI_CUSTOMER_LANGUAGES = ['英语', '西班牙语', '葡萄牙语', '法语', '德语', '意大利语', '荷兰语', '波兰语', '俄语', '土耳其语', '阿拉伯语', '印地语', '印尼语', '马来语', '越南语', '泰语', '菲律宾语', '日语', '韩语', '中文'];
+  const AI_SPANISH_PR = '西班牙语 (波多黎各)';
+  const AI_SPANISH_US = '西班牙语 (美国·拉美)';
+  const AI_CUSTOMER_LANGUAGES = ['英语', AI_SPANISH_PR, AI_SPANISH_US, '葡萄牙语', '法语', '德语', '意大利语', '荷兰语', '波兰语', '俄语', '土耳其语', '阿拉伯语', '印地语', '印尼语', '马来语', '越南语', '泰语', '菲律宾语', '日语', '韩语', '中文'];
   // A language name as the relay accepts it: letters of any script, spaces and a few separators.
   const AI_LANGUAGE_NAME = /^[\p{L}\p{M} ()·-]{1,40}$/u;
   // Default customer language is English at read time (owner decision 2026-11-28); unset chats keep language ''
@@ -1790,24 +1792,61 @@
     const opts = listed.map(language => option(language, language, explicit ? current : '')).join('');
     return `<label class="ai-language-pick" title="客户语言（默认英语，可随时切换）">${icon('Languages')}<span class="sr-only">客户语言</span><select class="fid-select" data-ai-language="${esc(c.id)}" aria-label="客户语言">${defaultOpt}${opts}${option(AI_NO_LANGUAGE, '不翻译（发原文）', current ? '' : AI_NO_LANGUAGE)}${option('__other', '其他语言…', '')}</select></label>${aiShortcutGear()}`;
   }
-  // Lightweight non-blocking mismatch hint for chats still on unlocked default English when the customer writes in
-  // Chinese or another clear non-English language. Clicking either button locks the chat's language and dismisses it.
-  const AI_SPANISH_WORDS = /\b(hola|gracias|buenos|buenas|saludos|disculpa|quiero|necesito|cuanto|cuánto|precio|envio|envío|pueden|puede|por\s+favor|nevera|tengo|estoy|tambien|también|donde|dónde|como|cómo|querida|querido|feliz|navidad|están|estan|para|pero|siempre|cuando)\b/gi;
+  // Lightweight non-blocking mismatch & dialect hint:
+  // 1) For chats on unlocked default English, scans recent inbound messages (never forcing English-speaking PR customers to Spanish).
+  //    When Spanish is detected, combines phone area code (+1-787/+1-939), customer country/city/demand, and CRM address/language hints
+  //    to suggest Puerto Rican Spanish (es-PR) vs US/Latin American Spanish (es-US / es-419).
+  // 2) For legacy '西班牙语' chats on Puerto Rico customers, offers a one-click non-destructive upgrade to Puerto Rican Spanish.
+  const AI_SPANISH_WORDS = /\b(hola|gracias|buenos|buenas|buen|saludos|disculpa|disculpe|quiero|necesito|cuanto|cuánto|precio|envio|envío|pueden|puede|puedo|por\s+favor|favor|nevera|tengo|estoy|tambien|también|donde|dónde|como|cómo|querida|querido|feliz|navidad|están|estan|para|pero|siempre|cuando|cuándo|orden|estatus|chequear|chequea|paquete|recibo|recibí|recibi|llegó|llego|ayuda|ayudarme|tardes|días|dias|noches|claro|perfecto|espero|bregar|cosita|dejas|saber|aunk|entonces|porque|aquí|aqui|todavía|todavia|todavía|mucha|muchas|mucho|usted|contigo|mándame|mandame|envíame|enviame)\b/gi;
+  const AI_ENGLISH_WORDS = /\b(hello|hey|thanks|thank|please|shipping|delivered|received|would|could|should|need|want|have|this|that|your|with|from|when|where|what|will|about|just|here|there|they|them|been|were|does|didn't|don't|can't|won't|I'm|I've|my|you)\b/gi;
   const AI_PORTUGUESE_WORDS = /\b(olá|ola|obrigado|obrigada|você|voce|preço|bom\s+dia|boa\s+tarde|tudo\s+bem|quanto\s+custa|preciso|entrega)\b/gi;
   const AI_FRENCH_WORDS = /\b(bonjour|bonsoir|merci|combien|livraison|voudrais|besoin|pouvez|tarif|commande|salut|aujourd'hui|ça)\b/gi;
   const AI_GERMAN_WORDS = /\b(guten\s+tag|hallo|danke|bitte|wie\s+viel|können|möchte|lieferung|bestellung|versand)\b/gi;
+  function aiCustomerIsPr(c) {
+    if (!c || typeof c !== 'object') return false;
+    if (String(c._regionHint || c.regionHint || '').trim().toUpperCase() === 'PR') return true;
+    const phoneSources = [c.phone];
+    const waChat = String(c.waChat || '').trim();
+    if (waChat && !waChat.endsWith('@lid') && !/@(g\.us|broadcast)$/i.test(waChat)) {
+      phoneSources.push(waChat.split('@')[0]);
+    }
+    for (const raw of phoneSources) {
+      const digits = String(raw || '').replace(/\D+/g, '');
+      if (/^1(?:787|939)\d{7}$/.test(digits) || /^(?:787|939)\d{7}$/.test(digits)) return true;
+    }
+    const locText = [c.country, c.city, c.demand].filter(Boolean).join(' ');
+    if (/(?:^|[\s,·(])PR(?:$|[\s,·)])|puerto\s*rico|波多黎各|\b00[6-9]\d{2}\b/i.test(locText)) return true;
+    const crmHint = typeof window.WA_CRM_V2?.getLocaleHintByIdentity === 'function' ? window.WA_CRM_V2.getLocaleHintByIdentity(c) : null;
+    if (crmHint?.isPr || /^es-pr\b/i.test(String(crmHint?.crmLanguage || ''))) return true;
+    return false;
+  }
   function aiDetectMismatch(c) {
-    if (!c || aiExplicitLanguage(c)) return null;
-    const list = (data.messages[c.id] || []).slice(-12).reverse();
-    let snippet = '';
+    if (!c) return null;
+    const explicit = aiExplicitLanguage(c);
+    const isPr = aiCustomerIsPr(c);
+    if (explicit) {
+      if (explicit === '西班牙语' && isPr && !c.prLangUpgradeDismissed) {
+        return {
+          label: '该客户位于波多黎各，当前为通用西班牙语',
+          target: AI_SPANISH_PR,
+          action: '切为波多黎各西语',
+          keepText: '保持通用',
+          dismissPrUpgrade: true,
+        };
+      }
+      return null;
+    }
+    const list = (data.messages[c.id] || []).slice(-20).reverse();
+    const snippets = [];
     for (const m of list) {
       if (m.side !== 'in' || m.revoked) continue;
       const raw = aiVoiceText(m) || String(m.text || '').trim();
       if (!raw || raw === openwaMediaText[m.type] || raw === '[消息]' || aiGuardNeutral(raw)) continue;
-      snippet = raw;
-      break;
+      snippets.push(raw);
+      if (snippets.length >= 6) break;
     }
-    if (!snippet) return null;
+    if (!snippets.length) return null;
+    const snippet = snippets.join(' ');
     const count = rx => (snippet.match(rx) || []).length;
     const distinct = rx => new Set((snippet.match(rx) || []).map(w => w.toLowerCase())).size;
     if (count(/[\u3040-\u30FF]/g) >= 2) return { label: '疑似日语消息', target: '日语', action: '切为日语' };
@@ -1818,15 +1857,29 @@
     const ptHits = distinct(AI_PORTUGUESE_WORDS);
     if (/[ãõÃÕ]/.test(snippet) || (/[çÇ]/.test(snippet) && ptHits >= 1) || ptHits >= 2) return { label: '疑似葡萄牙语消息', target: '葡萄牙语', action: '切为葡萄牙语' };
     const esHits = distinct(AI_SPANISH_WORDS);
-    if (/[¿¡ñÑ]/.test(snippet) || (/[áéíóúüÁÉÍÓÚÜ]/.test(snippet) && esHits >= 1) || esHits >= 2) return { label: '疑似西班牙语消息', target: '西班牙语', action: '切为西班牙语' };
-    if (distinct(AI_FRENCH_WORDS) >= 2) return { label: '疑似法语消息', target: '法语', action: '切为法语' };
-    if (/ß/.test(snippet) || distinct(AI_GERMAN_WORDS) >= 2) return { label: '疑似德语消息', target: '德语', action: '切为德语' };
+    const enHits = distinct(AI_ENGLISH_WORDS);
+    const hasEsPunct = /[¿¡ñÑ]/.test(snippet);
+    const hasEsAccent = /[áéíóúüÁÉÍÓÚÜ]/.test(snippet);
+    const spanishDetected = (hasEsPunct && esHits >= 1 && esHits * 2 >= enHits)
+      || (hasEsAccent && esHits >= 1 && esHits >= enHits)
+      || (esHits >= 2 && esHits >= enHits);
+    if (spanishDetected) {
+      return isPr
+        ? { label: '检测到波多黎各西语客户', target: AI_SPANISH_PR, action: '切为波多黎各西语' }
+        : { label: '疑似西班牙语消息', target: AI_SPANISH_US, action: '切为美拉西语' };
+    }
+    if (distinct(AI_FRENCH_WORDS) >= 2 && distinct(AI_FRENCH_WORDS) >= enHits) return { label: '疑似法语消息', target: '法语', action: '切为法语' };
+    if (/ß/.test(snippet) || (distinct(AI_GERMAN_WORDS) >= 2 && distinct(AI_GERMAN_WORDS) >= enHits)) return { label: '疑似德语消息', target: '德语', action: '切为德语' };
     return null;
   }
   function aiLanguageMismatchHTML(c) {
     const hit = aiDetectMismatch(c);
     if (!hit) return '';
-    return `<div class="ai-lang-mismatch" role="status"><span>${icon('Languages')}${esc(hit.label)}，当前默认按英语回复</span><button type="button" class="ai-mismatch-btn is-primary" data-ai-lang-quick="${esc(hit.target)}" data-customer="${esc(c.id)}">${esc(hit.action)}</button><button type="button" class="ai-mismatch-btn" data-ai-lang-quick="${AI_DEFAULT_LANGUAGE}" data-customer="${esc(c.id)}">保持英语</button></div>`;
+    const leadText = hit.dismissPrUpgrade ? hit.label : `${hit.label}，当前默认按英语回复`;
+    const keepBtn = hit.dismissPrUpgrade
+      ? `<button type="button" class="ai-mismatch-btn" data-ai-lang-dismiss-pr="${esc(c.id)}">${esc(hit.keepText || '保持通用')}</button>`
+      : `<button type="button" class="ai-mismatch-btn" data-ai-lang-quick="${AI_DEFAULT_LANGUAGE}" data-customer="${esc(c.id)}">保持英语</button>`;
+    return `<div class="ai-lang-mismatch" role="status"><span>${icon('Languages')}${esc(leadText)}</span><button type="button" class="ai-mismatch-btn is-primary" data-ai-lang-quick="${esc(hit.target)}" data-customer="${esc(c.id)}">${esc(hit.action)}</button>${keepBtn}</div>`;
   }
   // Sets the customer's language ('none' for explicit opt-out, '' for read-time default). A translation made for another
   // language no longer fits the draft, so the draft goes back to what was typed.
@@ -2173,6 +2226,17 @@
       const c = customer(langQuick.dataset.customer);
       if (c) aiSetLanguage(c, langQuick.dataset.aiLangQuick);
     }
+    const langDismissPr = event.target.closest?.('[data-ai-lang-dismiss-pr]');
+    if (langDismissPr) {
+      const c = customer(langDismissPr.dataset.aiLangDismissPr);
+      if (c) {
+        c.prLangUpgradeDismissed = true;
+        persist();
+        const mismatch = $('#ai-lang-mismatch');
+        if (mismatch) { mismatch.innerHTML = aiLanguageMismatchHTML(c); paintIcons(mismatch); }
+        toast('已保持通用西班牙语，可随时在下方语言栏切换。');
+      }
+    }
     const chip = event.target.closest?.('[data-ai-rewrite-chip]');
     if (chip) {
       const input = $('#ai-rewrite-instruction');
@@ -2229,7 +2293,8 @@
       if (!c) return;
       const cur = aiCustomerLanguage(c);
       const explicit = aiExplicitLanguage(c);
-      const opts = AI_CUSTOMER_LANGUAGES.map(l => {
+      const listed = !cur || AI_CUSTOMER_LANGUAGES.includes(cur) ? AI_CUSTOMER_LANGUAGES : [cur, ...AI_CUSTOMER_LANGUAGES];
+      const opts = listed.map(l => {
         const active = explicit && cur === l;
         return `<button type="button" class="mob-lang-opt${active ? ' active' : ''}" data-mob-lang-pick="${esc(l)}" data-customer="${esc(c.id)}"><span>${esc(l)}</span>${active ? icon('Check') : ''}</button>`;
       }).join('');
@@ -2282,6 +2347,15 @@
 
   aiBackfillSkippedOutboundTranslations();
   aiDetectRelay();
+  window.addEventListener('wa-crm-grades-updated', () => {
+    if (ui.view !== 'inbox') return;
+    const box = $('#messages'), mismatch = $('#ai-lang-mismatch');
+    const c = box ? customer(box.dataset.customer) : null;
+    if (c && mismatch) {
+      mismatch.innerHTML = aiLanguageMismatchHTML(c);
+      paintIcons(mismatch);
+    }
+  });
   window.WA_AI_REP_INFO = () => {
     const s = aiSettings();
     const list = [];

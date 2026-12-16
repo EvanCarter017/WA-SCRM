@@ -1455,7 +1455,7 @@ dialog>#toast,dialog>#toast.show{transform:none}
 .fidelity .fid-wa .composer-tools { display:flex; flex-wrap:wrap; align-items:center; gap:var(--fid-px-5) var(--fid-px-6); min-width:0; min-height:var(--fid-px-26); font-size:var(--fid-px-12); }
 .fidelity .fid-wa .composer-tools>* { flex:none; margin:0; }
 .fidelity .fid-wa .composer-tools .ai-language-pick { display:inline-flex; align-items:center; gap:var(--fid-px-5); margin:0; padding:0 var(--fid-px-2) 0 var(--fid-px-6); height:var(--fid-px-26); border:var(--fid-px-1) solid color-mix(in srgb,var(--color-text) 10%,transparent); border-radius:var(--fid-px-999); background:var(--color-surface); color:var(--color-text-muted); box-shadow:0 var(--fid-px-1) var(--fid-px-2) var(--fid-shadow); }
-.fidelity .fid-wa .composer-tools .ai-language-pick .fid-select { height:var(--fid-px-24); width:auto; max-width:var(--fid-px-136); border:0; border-radius:var(--fid-px-999); background:transparent; padding:0 var(--fid-px-6) 0 var(--fid-px-2); font-size:var(--fid-px-12); color:var(--color-text); }
+.fidelity .fid-wa .composer-tools .ai-language-pick .fid-select { height:var(--fid-px-24); width:auto; max-width:var(--fid-px-176); border:0; border-radius:var(--fid-px-999); background:transparent; padding:0 var(--fid-px-6) 0 var(--fid-px-2); font-size:var(--fid-px-12); color:var(--color-text); }
 .fidelity .fid-wa .composer-tools .ai-language-pick .fid-select:focus { outline:none; }
 .fidelity .fid-wa .composer-tools .ai-language-pick:focus-within { border-color:var(--fid-mint); }
 .fidelity .fid-wa .composer-tools .ai-shortcut-gear { width:var(--fid-px-26); height:var(--fid-px-26); border-radius:50%; color:var(--color-text-muted); }
@@ -3684,7 +3684,7 @@ svg.tech-viz-ring { width:var(--fid-px-72); height:var(--fid-px-72); min-width:v
   .fidelity .fid-wa .composer-tools .composer-keys,
   .fidelity .fid-wa .composer-tools .composer-tools-sep { display:none !important; }
   .fidelity .fid-wa .composer-tools .ai-language-pick { height:var(--fid-px-32); padding:0 var(--fid-px-4) 0 var(--fid-px-8); background:#ffffff; }
-  .fidelity .fid-wa .composer-tools .ai-language-pick .fid-select { height:var(--fid-px-30); font-size:var(--fid-px-13); max-width:var(--fid-px-116); }
+  .fidelity .fid-wa .composer-tools .ai-language-pick .fid-select { height:var(--fid-px-30); font-size:var(--fid-px-13); max-width:var(--fid-px-156); }
   .fidelity .fid-wa .composer-tools .ai-mob-translate-btn {
     display:inline-flex !important;
     align-items:center;

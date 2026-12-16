@@ -910,6 +910,26 @@
   let gradeIdx = { byId: new Map(), byWaChat: new Map(), byDigits: new Map(), byEmail: new Map(), byLegacy: new Map() };
   let lastGradeSig = '';
 
+  function crmCustomerIsPr(info) {
+    if (!info || typeof info !== 'object') return false;
+    if (String(info.regionHint || info._regionHint || '').trim().toUpperCase() === 'PR') return true;
+    const rawLang = String(info.language || info.crmLanguage || '').trim().toLowerCase();
+    if (/^es-pr\b|波多黎各|puerto\s*rico/.test(rawLang)) return true;
+    const phones = [info.primaryPhone, info.phone, ...(Array.isArray(info.phones) ? info.phones : [])];
+    for (const p of phones) {
+      const d = phoneDigitsOf(p);
+      if (/^1(?:787|939)\d{7}$/.test(d) || /^(?:787|939)\d{7}$/.test(d)) return true;
+    }
+    const addr = info.address && typeof info.address === 'object' ? info.address : null;
+    const country = String(addr?.country || addr?.country_code || info.country || '').trim().toUpperCase();
+    if (country === 'PR' || /PUERTO\s*RICO|波多黎各/.test(country)) return true;
+    const st = String(addr?.state || addr?.province || addr?.province_code || info.state || '').trim().toUpperCase();
+    if (st === 'PR' || /PUERTO\s*RICO|波多黎各/.test(st)) return true;
+    const zip = String(addr?.zip || addr?.postal_code || info.postalCode || info.zip || '').trim();
+    if (/^00[6-9]\d{2}(?:-\d{4})?$/.test(zip)) return true;
+    return false;
+  }
+
   function rebuildGradeIndex(notify = true) {
     const byId = new Map();
     const byWaChat = new Map();
@@ -924,9 +944,11 @@
         tier: normTier(c.tier),
         customerStatus: STATUS_DEFS.some(([id]) => id === c.customerStatus) ? c.customerStatus : '',
         coAgents: Array.isArray(c.coAgents) ? c.coAgents : [],
+        isPr: crmCustomerIsPr(c),
+        crmLanguage: String(c.language || '').trim(),
       };
       byId.set(c.id, entry);
-      sigParts.push(`${c.id}:${entry.tier}:${entry.customerStatus}:${entry.coAgents.map((a) => a.siteId).join(',')}`);
+      sigParts.push(`${c.id}:${entry.tier}:${entry.customerStatus}:${entry.isPr ? 'PR' : ''}:${entry.crmLanguage}:${entry.coAgents.map((a) => a.siteId).join(',')}`);
       for (const p of [c.primaryPhone, ...(c.phones || [])]) {
         const d = phoneDigitsOf(p);
         if (d.length >= 7) byDigits.set(d, entry);
@@ -5714,7 +5736,7 @@
       if (res?.ok && state.emailSelectedThreadId === threadId) {
         state.emailThreadDetail = res;
         if (switched) {
-          state.emailAiLang = emailInferTargetLang(res.customerSummary, res.thread);
+          state.emailAiLang = emailInferTargetLang(res.customerSummary, res.thread, res.messages);
         }
         if (markRead) {
           const hit = state.emailThreads.find((t) => t.id === threadId);
@@ -5760,6 +5782,8 @@
       if (res?.ok && state.profileEmailCustomerId === customerId) {
         state.profileEmailData = res;
         state.profileEmailThreadId = res.threads?.[0]?.id || '';
+        const firstThread = res.threads?.[0] || null;
+        state.emailAiLang = emailInferTargetLang(state.detail || null, firstThread, firstThread?.messages);
       }
     } catch (err) {
       if (state.profileEmailCustomerId === customerId) {
@@ -6270,15 +6294,30 @@
     return blocks.join('') || `<blockquote class="crm2-em-q-block is-d1">${renderFormattedEmailTextHtml(quotedRaw)}</blockquote>`;
   }
 
-  function emailInferTargetLang(summary, thread) {
+  function emailInferTargetLang(summary, thread, messages = null) {
     const raw = String(summary?.language || '').trim().toLowerCase();
-    if (raw.startsWith('es')) return '西班牙语';
-    if (raw.startsWith('pt')) return '葡萄牙语';
-    if (raw.startsWith('fr')) return '法语';
-    if (raw.startsWith('de')) return '德语';
-    if (raw.startsWith('it')) return '意大利语';
-    if (raw.startsWith('zh')) return '中文';
-    if (raw.startsWith('en')) return '英语';
+    const isPr = crmCustomerIsPr(summary) || crmCustomerIsPr({ primaryPhone: thread?.customerPhone || '' });
+    if (/^es-pr\b|波多黎各|puerto\s*rico/.test(raw)) return '西班牙语 (波多黎各)';
+    if (/^es-mx\b|墨西哥/.test(raw)) return '西班牙语 (墨西哥)';
+    if (raw.startsWith('es') || raw.includes('西班牙语') || raw.includes('español') || raw.includes('spanish')) {
+      return isPr ? '西班牙语 (波多黎各)' : '西班牙语 (美国·拉美)';
+    }
+    if (raw.startsWith('pt') || raw.includes('葡萄牙语')) return '葡萄牙语';
+    if (raw.startsWith('fr') || raw.includes('法语')) return '法语';
+    if (raw.startsWith('de') || raw.includes('德语')) return '德语';
+    if (raw.startsWith('it') || raw.includes('意大利语')) return '意大利语';
+    if (raw.startsWith('zh') || raw.includes('中文')) return '中文';
+    if (raw.startsWith('en') || raw.includes('英语')) return '英语';
+    // When CRM language is empty, inspect recent inbound email text (never force PR English customers into Spanish).
+    const inboundList = Array.isArray(messages) ? messages.filter((m) => m && m.direction === 'inbound' && m.textBody) : [];
+    const sample = inboundList.slice(-3).map((m) => splitEmailQuotedBody(m.textBody || '').main || '').join(' ').trim();
+    if (sample) {
+      const esMatches = new Set((sample.match(/\b(hola|gracias|buenos|buenas|saludos|disculpa|quiero|necesito|cuanto|cuánto|precio|envio|envío|orden|estatus|chequear|ayuda|favor|tengo|estoy|donde|dónde|como|cómo|para|pero)\b/gi) || []).map((w) => w.toLowerCase())).size;
+      const enMatches = new Set((sample.match(/\b(hello|thanks|thank|please|order|shipping|tracking|received|would|could|need|want|have|this|that|your|with|from)\b/gi) || []).map((w) => w.toLowerCase())).size;
+      if ((/[¿¡ñÑ]/.test(sample) && esMatches >= 1) || (esMatches >= 2 && esMatches >= enMatches)) {
+        return isPr ? '西班牙语 (波多黎各)' : '西班牙语 (美国·拉美)';
+      }
+    }
     return '英语';
   }
 
@@ -6496,9 +6535,11 @@
     const sparkSvg = '<svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9.937 15.5A2 2 0 0 0 8.5 14.063l-6.135-1.582a.5.5 0 0 1 0-.962L8.5 9.936A2 2 0 0 0 9.937 8.5l1.582-6.135a.5.5 0 0 1 .963 0L14.063 8.5A2 2 0 0 0 15.5 9.937l6.135 1.581a.5.5 0 0 1 0 .964L15.5 14.063a2 2 0 0 0-1.437 1.437l-1.582 6.135a.5.5 0 0 1-.963 0z"/></svg>';
     const langSvg = '<svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m5 8 6 6"/><path d="m4 14 6-6 2-3"/><path d="M2 5h12"/><path d="M7 2h1"/><path d="m22 22-5-10-5 10"/><path d="M14 18h6"/></svg>';
 
-    const aiLangs = (typeof window.WA_AI_BRIDGE?.getLanguages === 'function' ? window.WA_AI_BRIDGE.getLanguages() : null) || ['英语', '西班牙语', '葡萄牙语', '法语', '德语', '意大利语', '日语', '中文'];
-    const curAiLang = aiLangs.includes(state.emailAiLang) ? state.emailAiLang : '英语';
-    const aiLangSelectHtml = `<select class="crm2-em-ai-lang" data-em-ai-lang aria-label="AI 目标语言" title="选择 AI 译文与润色的目标语言">${aiLangs.slice(0, 12).map((l) => `<option value="${esc(l)}"${l === curAiLang ? ' selected' : ''}>${esc(l)}</option>`).join('')}</select>`;
+    const aiLangs = (typeof window.WA_AI_BRIDGE?.getLanguages === 'function' ? window.WA_AI_BRIDGE.getLanguages() : null) || ['英语', '西班牙语 (波多黎各)', '西班牙语 (美国·拉美)', '葡萄牙语', '法语', '德语', '意大利语', '日语', '中文'];
+    const baseLangOpts = aiLangs.slice(0, 12);
+    const curAiLang = String(state.emailAiLang || '').trim() || '英语';
+    const langOpts = baseLangOpts.includes(curAiLang) ? baseLangOpts : [curAiLang, ...baseLangOpts];
+    const aiLangSelectHtml = `<select class="crm2-em-ai-lang" data-em-ai-lang aria-label="AI 目标语言" title="选择 AI 译文与润色的目标语言">${langOpts.map((l) => `<option value="${esc(l)}"${l === curAiLang ? ' selected' : ''}>${esc(l)}</option>`).join('')}</select>`;
     const effPersonas = typeof window.WA_AI_BRIDGE?.getEffectivePersonas === 'function' ? window.WA_AI_BRIDGE.getEffectivePersonas() : { list: [], defaultId: '' };
     const personaOptsHtml = [
       `<option value="">${effPersonas.list.length ? `跟随团队默认（${esc(effPersonas.list.find((p) => p.id === effPersonas.defaultId)?.name || '默认')}）` : '未配置人设（通用顾问）'}</option>`,
@@ -6644,7 +6685,7 @@
         try {
           const res = await api(`/api/crm/emails/messages/${encodeURIComponent(mid)}/translate`, {
             method: 'POST',
-            body: { to: '中文', force: oldTxt === '重新翻译' },
+            body: { to: '中文', force: oldTxt === '重译' || oldTxt === '重新翻译' },
           });
           if (res?.ok) {
             state.emailHiddenTransIds.delete(mid);
@@ -7781,6 +7822,7 @@
         allowManualEmail: true,
         onPick: (picked) => {
           state.emailNewTarget = picked;
+          state.emailAiLang = emailInferTargetLang(picked, null, null);
           renderMainEmailInbox();
         },
       });
@@ -8190,11 +8232,16 @@
         tier: nextTier,
         customerStatus: nextStatus,
         coAgents: Array.isArray(found.coAgents) ? found.coAgents : [],
+        isPr: crmCustomerIsPr(found),
+        crmLanguage: String(found.language || '').trim(),
       };
+      const prevEntry = gradeIdx.byId.get(found.id);
       const changed =
         localC._crmId !== found.id ||
         localC.tier !== nextTier ||
-        (localC.customerStatus || '') !== nextStatus;
+        (localC.customerStatus || '') !== nextStatus ||
+        Boolean(prevEntry?.isPr) !== entry.isPr ||
+        String(prevEntry?.crmLanguage || '') !== entry.crmLanguage;
       localC._crmId = found.id;
       localC.tier = nextTier;
       localC.customerStatus = nextStatus;
@@ -8788,6 +8835,10 @@
     isCrossIsolated,
     toggleBellPopover,
     getGradeByIdentity,
+    getLocaleHintByIdentity: (identity) => {
+      const hit = getGradeByIdentity(identity);
+      return hit ? { isPr: Boolean(hit.isPr), crmLanguage: String(hit.crmLanguage || '') } : null;
+    },
     lookupByIdentity,
     hydrateChatGrade,
     hydrateInboxLinkBanner,

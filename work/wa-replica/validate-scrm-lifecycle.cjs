@@ -526,9 +526,16 @@ for (const required of ["{ id: 'voice.transcribe', name: '语音转文字',", "f
 assert(read(path.join(__dirname, 'fidelity-openwa.js')).includes("aria-label=\"语音\"></audio></div>` + aiTranscriptHTML(c, m);"), 'a voice note must show its words or the button that asks for them');
 // The customer's language is chosen in the conversation; nothing presets it, and the helpers that read it exist
 // from the start of the page (the follow-up module reads a language while it starts up).
-for (const required of ['function aiCustomerLanguage(c) {', 'function aiLanguageLabel(c) {', 'function aiLanguagePicker(c) {', "fidForms['ai-language-form'] = (f, v) => {", 'data-ai-language=', "to: aiCustomerLanguage(c),"]) {
+for (const required of ['function aiCustomerLanguage(c) {', 'function aiLanguageLabel(c) {', 'function aiLanguagePicker(c) {', 'function aiCustomerIsPr(c) {', "const AI_SPANISH_PR = '西班牙语 (波多黎各)';", "const AI_SPANISH_US = '西班牙语 (美国·拉美)';", "fidForms['ai-language-form'] = (f, v) => {", 'data-ai-language=', "to: aiCustomerLanguage(c),"]) {
   assert(read(path.join(__dirname, 'fidelity-ai.js')).includes(required), `fidelity-ai.js is missing ${required}`);
 }
+for (const required of ['const LOCALE_PROFILES = {', 'function resolveLocaleProfile(to)', 'function localePromptGuidance(to, channel', "'es-PR': {", "'es-US': {"]) {
+  assert(read(path.join(__dirname, 'ai-relay.cjs')).includes(required), `ai-relay.cjs is missing ${required}`);
+}
+for (const required of ['function crmCustomerIsPr(info)', 'getLocaleHintByIdentity:', "return isPr ? '西班牙语 (波多黎各)' : '西班牙语 (美国·拉美)';"]) {
+  assert(read(path.join(__dirname, 'fidelity-crm-v2.js')).includes(required), `fidelity-crm-v2.js is missing ${required}`);
+}
+assert(read(path.join(__dirname, 'fidelity-lifecycle.js')).includes("'es-pr': '西班牙语 (波多黎各)'"), 'fidelity-lifecycle.js must map es-pr deeplink alias');
 assert(!/language: '其他'/.test(read(path.join(__dirname, 'fidelity-openwa.js'))), 'a customer made from a WhatsApp chat must not get a preset language');
 assert(read(path.join(__dirname, 'fidelity-openwa.js')).includes("const chosenFrom = document.activeElement?.tagName === 'SELECT' && document.activeElement.closest('.lc-chat-strip, .source-strip, .composer-tools');"), 'a refresh must not draw the page again under a list box that is being chosen from');
 assert.equal((appJs.match(/\.language (===|!==) '其他'/g) || []).length, 1, 'whether a customer has a language is asked through aiCustomerLanguage, the only place that knows the old value');

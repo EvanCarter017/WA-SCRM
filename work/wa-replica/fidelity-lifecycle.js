@@ -2328,19 +2328,22 @@
     ['OTHER', '其他地区'],
   ];
   const LC_LANG_ALIASES = {
-    en: '', english: '', 英语: '', 英文: '',
-    es: '西班牙语', spanish: '西班牙语', español: '西班牙语', 西班牙语: '西班牙语',
-    pt: '葡萄牙语', portuguese: '葡萄牙语', português: '葡萄牙语', 葡萄牙语: '葡萄牙语',
+    en: '', 'en-us': '', 'en-gb': '', english: '', 英语: '', 英文: '',
+    'es-pr': '西班牙语 (波多黎各)', 波多黎各西语: '西班牙语 (波多黎各)', '西班牙语 (波多黎各)': '西班牙语 (波多黎各)',
+    'es-us': '西班牙语 (美国·拉美)', 'es-419': '西班牙语 (美国·拉美)', '西班牙语 (美国·拉美)': '西班牙语 (美国·拉美)',
+    'es-mx': '西班牙语 (墨西哥)', '西班牙语 (墨西哥)': '西班牙语 (墨西哥)',
+    es: '西班牙语 (美国·拉美)', spanish: '西班牙语 (美国·拉美)', español: '西班牙语 (美国·拉美)', 西班牙语: '西班牙语 (美国·拉美)',
+    pt: '葡萄牙语', 'pt-br': '葡萄牙语', portuguese: '葡萄牙语', português: '葡萄牙语', 葡萄牙语: '葡萄牙语',
     fr: '法语', french: '法语', français: '法语', 法语: '法语',
     de: '德语', german: '德语', deutsch: '德语', 德语: '德语',
-    it: '意大利语', italian: '意大利语', 意大利语: '意大利语',
+    it: '意大利语', italian: '意大利语', italiano: '意大利语', 意大利语: '意大利语',
     ar: '阿拉伯语', arabic: '阿拉伯语', 阿拉伯语: '阿拉伯语',
     ru: '俄语', russian: '俄语', 俄语: '俄语',
     ja: '日语', japanese: '日语', 日语: '日语',
     ko: '韩语', korean: '韩语', 韩语: '韩语',
     vi: '越南语', vietnamese: '越南语', 越南语: '越南语',
     id: '印尼语', indonesian: '印尼语', 印尼语: '印尼语',
-    zh: '中文', chinese: '中文', 中文: '中文',
+    zh: '中文', 'zh-cn': '中文', 'zh-tw': '中文', chinese: '中文', 中文: '中文',
   };
   function lcResolveCountryCode(rawCountry, rawState) {
     const st = String(rawState || '').trim().toUpperCase();
@@ -2427,19 +2430,23 @@
     const resolvedSource = resolveJumpSource(rawSource, placement, medium, store);
     const hasExplicitSource = Boolean(resolvedSource);
     const source = resolvedSource || '独立站';
-    const rawLang = get('language', 'lang');
-    const mappedLang = Object.hasOwn(LC_LANG_ALIASES, rawLang.toLowerCase()) ? LC_LANG_ALIASES[rawLang.toLowerCase()] : rawLang;
-    let langAllowed = false;
-    try { langAllowed = typeof AI_CUSTOMER_LANGUAGES !== 'undefined' && AI_CUSTOMER_LANGUAGES.includes(mappedLang); } catch {}
-    const language = langAllowed || mappedLang === 'none' ? mappedLang : '';
     const countryHint = lcResolveCountryCode(get('country'), state);
-
     const hadRawPlus = /(?:^|&)(?:phone|tel|whatsapp|mobile)=\+/i.test(qs);
     const parsedPhone = lcParseDeepLinkPhone(rawPhone, { countryHint, hadRawPlus });
     const dialId = parsedPhone.dialId;
     const localPhone = parsedPhone.localPhone;
     const e164Digits = parsedPhone.e164Digits;
     const country = countryHint || lcDialSpec(dialId).country || 'US';
+    const isPrDeepLink = country === 'PR' || /^1(?:787|939)\d{7}$/.test(e164Digits) || /\b00[6-9]\d{2}\b/.test(address);
+    const rawLang = get('language', 'lang');
+    const rawLangKey = rawLang.toLowerCase();
+    let mappedLang = Object.hasOwn(LC_LANG_ALIASES, rawLangKey) ? LC_LANG_ALIASES[rawLangKey] : rawLang;
+    if (isPrDeepLink && mappedLang === '西班牙语 (美国·拉美)' && rawLangKey !== 'es-mx') {
+      mappedLang = '西班牙语 (波多黎各)';
+    }
+    let langAllowed = false;
+    try { langAllowed = typeof AI_CUSTOMER_LANGUAGES !== 'undefined' && AI_CUSTOMER_LANGUAGES.includes(mappedLang); } catch {}
+    const language = langAllowed || mappedLang === 'none' ? mappedLang : '';
     const explicitDemand = get('demand', 'note', 'notes');
     const autoDemandParts = [];
     if (order) autoDemandParts.push(`${event === 'abandoned_checkout' ? '弃单' : '订单'} ${order}`);
