@@ -2432,9 +2432,13 @@
       .sort((a, b) => String(b.paidAt || b.placedAt || '').localeCompare(String(a.paidAt || a.placedAt || '')));
     const nonPaidExtraCnt = Math.max(0, formalOrders.length - paidFormalOrders.length);
     const paidTooltipHtml = (() => {
+      const totalBoughtUnits = paidFormalOrders.reduce((sum, o) => {
+        const items = Array.isArray(o.items) ? o.items : [];
+        return sum + items.reduce((s, it) => s + Math.max(1, Number(it?.qty ?? it?.quantity ?? 1) || 1), 0);
+      }, 0);
       const head = `<div class="crm2-paid-tip-head">
-        <strong>每笔成交订单汇总</strong>
-        <span>${paidFormalOrders.length} 单 · $${esc(c.orderSummary.totalSpent)}</span>
+        <strong>客户成交商品明细</strong>
+        <span>${paidFormalOrders.length} 单${totalBoughtUnits > 0 ? ` · 共 ${totalBoughtUnits} 件` : ''} · 累计 $${esc(c.orderSummary.totalSpent)}</span>
       </div>`;
       if (!paidFormalOrders.length) {
         return `<div class="crm2-hstat-tooltip" role="tooltip" data-crm2-paid-tooltip>
@@ -2444,34 +2448,80 @@
       }
       const listHtml = paidFormalOrders.map((o) => {
         const fst = String(o.fulfillmentStatus || 'unfulfilled').toLowerCase();
-        const items = Array.isArray(o.items) ? o.items : [];
-        const totalQty = items.reduce((s, it) => s + Math.max(1, Number(it?.qty ?? it?.quantity ?? 1) || 1), 0);
-        const firstParsed = items.length ? parseOrderItemMeta(items[0]) : null;
-        const itemSummary = firstParsed
-          ? `${firstParsed.name}${firstParsed.sku ? ` (${firstParsed.sku})` : ''} ×${firstParsed.qty}${items.length > 1 ? ` 等 ${totalQty} 件` : ''}`
-          : '无商品明细';
+        const cur = String(o.currency || 'USD').trim() || 'USD';
+        const curSym = cur === 'USD' ? '$' : `${cur} `;
+        const ordAmt = Number(o.amount || 0);
+        const netAmt = Math.max(0, ordAmt - Number(o.refundedAmount || 0)).toFixed(2);
+        const rawItems = Array.isArray(o.items) ? o.items : [];
+        const parsed = rawItems.map(parseOrderItemMeta);
+        const ordQty = parsed.reduce((s, it) => s + it.qty, 0);
+        const hasAnyPriced = parsed.some((it) => (!it.isGift && Number.isFinite(it.unitNum) && it.unitNum > 0) || (Number.isFinite(it.lineNum) && it.lineNum > 0));
         const dtIso = o.paidAt || o.placedAt || '';
-        const dtStr = dtIso ? String(dtIso).slice(0, 10) : '—';
+        const dtStr = dtIso ? fmtShortTime(dtIso) : '时间未知';
         const ordNo = String(o.orderNumber || o.omsOrderId || '').replace(/^#/, '');
-        const netAmt = Math.max(0, Number(o.amount || 0) - Number(o.refundedAmount || 0)).toFixed(2);
-        return `<div class="crm2-paid-tip-row">
-          <div class="crm2-paid-tip-top">
-            <div class="crm2-paid-tip-id">
-              <strong>#${esc(ordNo)}</strong>
+        const p = (o.pricing && typeof o.pricing === 'object') ? o.pricing : {};
+
+        const itemRowsHtml = parsed.length === 0
+          ? '<div class="crm2-paid-tip-noitems">暂无商品明细</div>'
+          : `<div class="crm2-paid-tip-tbl">
+              <div class="crm2-paid-tip-th">
+                <span>商品与规格</span>
+                <span class="is-r">单价</span>
+                <span class="is-r">数量</span>
+                <span class="is-r">小计</span>
+              </div>
+              ${parsed.map((it) => {
+                const effGift = it.isGift || (hasAnyPriced && ordAmt > 0 && Number.isFinite(it.unitNum) && it.unitNum === 0);
+                const showPrice = hasAnyPriced || (ordAmt === 0 && Number.isFinite(it.unitNum));
+                const unitStr = showPrice && Number.isFinite(it.unitNum)
+                  ? `${curSym}${it.unitNum.toFixed(2)}`
+                  : (effGift ? `${curSym}0.00` : '待同步');
+                const subStr = showPrice && Number.isFinite(it.lineNum)
+                  ? `${curSym}${it.lineNum.toFixed(2)}`
+                  : (effGift ? `${curSym}0.00` : '—');
+                const metaTxt = [it.spec, it.sku ? `SKU:${it.sku}` : ''].filter(Boolean).join(' · ');
+                return `<div class="crm2-paid-tip-item">
+                  <div class="crm2-paid-tip-iname">
+                    <span class="crm2-paid-tip-ititle">${esc(it.name)}${effGift ? ' <em class="crm2-paid-tip-gift">满赠</em>' : ''}</span>
+                    ${metaTxt ? `<small>${esc(metaTxt)}</small>` : ''}
+                  </div>
+                  <span class="is-r${unitStr === '待同步' ? ' is-muted' : ''}">${esc(unitStr)}</span>
+                  <span class="is-r is-qty">×${it.qty}</span>
+                  <span class="is-r is-sub${subStr === '—' ? ' is-muted' : ''}">${esc(subStr)}</span>
+                </div>`;
+              }).join('')}
+            </div>`;
+
+        const extraFees = [];
+        if (p.subtotal !== undefined && p.subtotal !== null && p.subtotal !== '') extraFees.push(`商品 ${curSym}${Number(p.subtotal).toFixed(2)}`);
+        if (p.shippingFee !== undefined && p.shippingFee !== null && p.shippingFee !== '') extraFees.push(`运费 ${curSym}${Number(p.shippingFee).toFixed(2)}`);
+        if (p.protectionFee !== undefined && p.protectionFee !== null && p.protectionFee !== '') extraFees.push(`保障 ${curSym}${Number(p.protectionFee).toFixed(2)}`);
+        if (p.discount !== undefined && p.discount !== null && Number(p.discount) > 0) extraFees.push(`优惠 -${curSym}${Number(p.discount).toFixed(2)}`);
+        if (p.tax !== undefined && p.tax !== null && Number(p.tax) > 0) extraFees.push(`税费 ${curSym}${Number(p.tax).toFixed(2)}`);
+        const footLeft = extraFees.length
+          ? extraFees.join(' · ')
+          : (!hasAnyPriced && ordAmt > 0 ? '单品价待独立站/HQ 补推' : `共 ${parsed.length} 种 · ${ordQty} 件`);
+
+        return `<div class="crm2-paid-tip-ord" data-crm2-paid-tip-ord="${esc(ordNo)}">
+          <div class="crm2-paid-tip-ord-head">
+            <div class="crm2-paid-tip-ord-meta">
+              <strong class="crm2-paid-tip-time">${esc(dtStr)}</strong>
+              <span class="crm2-paid-tip-no">#${esc(ordNo)}</span>
               <span class="crm2-pill is-${esc(fst)}">${esc(FULFILL_ZH[fst] || fst)}</span>
+              ${o.storeDomain ? `<span class="crm2-paid-tip-dom">${esc(o.storeDomain)}</span>` : ''}
             </div>
-            <strong class="crm2-paid-tip-amt">$${esc(netAmt)}</strong>
+            <span class="crm2-paid-tip-cnt">共 ${ordQty} 件</span>
           </div>
-          <div class="crm2-paid-tip-sub">
-            <span>${esc(dtStr)}</span>
-            ${o.storeDomain ? `<span>· ${esc(o.storeDomain)}</span>` : ''}
-            <span class="crm2-paid-tip-items">· ${esc(itemSummary)}</span>
+          ${itemRowsHtml}
+          <div class="crm2-paid-tip-ord-foot">
+            <span class="crm2-paid-tip-fees">${esc(footLeft)}</span>
+            <strong class="crm2-paid-tip-ord-total">订单小计 ${esc(curSym)}${esc(netAmt)}</strong>
           </div>
         </div>`;
       }).join('');
       const footNote = nonPaidExtraCnt > 0
-        ? `另含 ${nonPaidExtraCnt} 笔补发 / 未付 / 取消单 · 点击上方卡片查看全部`
-        : '点击上方卡片进入「订单与物流」查看完整记录';
+        ? `另含 ${nonPaidExtraCnt} 笔补发 / 未付 / 取消单 · 悬停可滚动浏览，点击上方卡片进入完整订单`
+        : '悬停可滚动浏览全部订单与商品 · 点击上方卡片进入「订单与物流」';
       return `<div class="crm2-hstat-tooltip" role="tooltip" data-crm2-paid-tooltip>
         ${head}
         <div class="crm2-paid-tip-list">${listHtml}</div>
