@@ -331,8 +331,9 @@
     if (!row) return false;
     const bubble = row.querySelector('.message-bubble');
     if (!bubble) return false;
-    const atBottom = box.scrollHeight - box.clientHeight - box.scrollTop <= 40;
-    const fromEnd = box.scrollHeight - box.scrollTop;
+    const atBottom = typeof openwaAtEnd === 'boolean' ? openwaAtEnd : (box.scrollHeight - box.clientHeight - box.scrollTop <= 40);
+    const prevScrollH = box.scrollHeight;
+    const rowAboveViewport = !atBottom && row.getBoundingClientRect().bottom <= box.getBoundingClientRect().top + 2;
     const showTranslation = ui.receiveTranslation && !(typeof fid !== 'undefined' && fid.waHideTranslations);
     const metaHtml = '<span class="message-meta">' + (typeof openwaMessageMetaPrefix === 'function' ? openwaMessageMetaPrefix(m) : '') + esc(openwaTimeLabel(m)) + (m.side === 'out' ? openwaMessageMark(m) : '') + '</span>';
     const existingTrans = bubble.querySelector('.message-translation:not(.ai-transcript)');
@@ -367,7 +368,7 @@
       }
     }
     if (atBottom) openwaShowEnd();
-    else box.scrollTop = box.scrollHeight - fromEnd;
+    else if (rowAboveViewport && box.scrollHeight !== prevScrollH) box.scrollTop += (box.scrollHeight - prevScrollH);
     return true;
   }
 
@@ -1914,7 +1915,8 @@
   function aiRedraw(c) {
     const box = $('#messages');
     if (ui.view !== 'inbox' || !box || box.dataset.customer !== c.id) return;
-    const atBottom = box.scrollHeight - box.clientHeight - box.scrollTop <= 40, fromEnd = box.scrollHeight - box.scrollTop;
+    const atBottom = typeof openwaAtEnd === 'boolean' ? openwaAtEnd : (box.scrollHeight - box.clientHeight - box.scrollTop <= 40), fromEnd = box.scrollHeight - box.scrollTop;
+    const anchor = !atBottom && typeof openwaCaptureScrollAnchor === 'function' ? openwaCaptureScrollAnchor(box) : null;
     openwaKeepPlaying(() => {
       box.innerHTML = messagesHTML(c);
     });
@@ -1925,6 +1927,7 @@
     // so that a picture that takes its height a moment later keeps it there instead of reading as someone scrolling
     // away. Further up, what is being read stays where it is while translations come in above it.
     if (atBottom) openwaShowEnd();
+    else if (anchor && typeof openwaSetScrollAnchor === 'function') openwaSetScrollAnchor(box, anchor);
     else box.scrollTop = box.scrollHeight - fromEnd;
   }
   // Turns one voice note into text and keeps the text on the message. Incoming voice transcripts are translated

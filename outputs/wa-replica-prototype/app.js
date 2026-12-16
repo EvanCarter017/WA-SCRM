@@ -553,10 +553,10 @@ function lcParseDeepLinkPhone(rawPhone, { countryHint = '', hadRawPlus = false }
   function render() {
     if(!renderSignInState())return;
     const active=document.activeElement,action=active?.dataset?.action,actionId=active?.dataset?.id,activeId=active?.id,stage=active?.dataset?.stage,nav=active?.dataset?.nav;
-    const old=$('#messages'),position=old?{customer:old.dataset.customer,top:old.scrollTop,bottom:old.scrollHeight-old.clientHeight-old.scrollTop}:null;
+    const old=$('#messages'),openwaPrevScroll=typeof openwaCaptureMessagesScroll==='function'?openwaCaptureMessagesScroll():null,position=old?{customer:old.dataset.customer,top:old.scrollTop,bottom:old.scrollHeight-old.clientHeight-old.scrollTop}:null;
     renderNav();const pages={dashboard:renderDashboard,numbers:renderOpenwaNumbers,inbox:renderInbox,accounts:renderAccounts,customers:renderCustomers,tags:renderTags,followups:renderFollowups,team:renderTeam,members:renderMembers,'chat-records':renderChatRecords,'tag-stats':renderTagStats,materials:renderMaterials,ai:renderAiPage,prices:renderPriceList,scripts:renderScripts,emails:renderEmailInboxHost};
     $('#view').innerHTML=pages[ui.view]();paintIcons();
-    if(ui.view==='inbox')requestAnimationFrame(()=>{const el=$('#messages');if(el)el.scrollTop=position&&position.customer===el.dataset.customer&&position.bottom>40?position.top:el.scrollHeight});
+    if(ui.view==='inbox'){if(typeof openwaApplyMessagesScroll==='function')openwaApplyMessagesScroll(openwaPrevScroll);else requestAnimationFrame(()=>{const el=$('#messages');if(el)el.scrollTop=position&&position.customer===el.dataset.customer&&position.bottom>40?position.top:el.scrollHeight});}
     let target=activeId?document.getElementById(activeId):null;
     if(!target&&action)target=[...document.querySelectorAll('[data-action]')].find(e=>e.dataset.action===action&&e.dataset.id===actionId);
     if(!target&&stage)target=document.querySelector('[data-stage="'+stage+'"]');
@@ -1558,6 +1558,9 @@ function lcParseDeepLinkPhone(rawPhone, { countryHint = '', hadRawPlus = false }
     if(nav?.dataset.nav==='followups')fid.followMode='history';
     if(action==='openConversation'){
       fid.waTab='chat';fid.chatOpen=true;
+      if(!(btn.dataset.jumpMsg||btn.dataset.jumpWa)||!btn.dataset.searchQ){
+        fid.waChatSearchOpen=false;fid.waChatSearchQuery='';fid.waChatSearchIdx=null;fid.waPendingJumpMsg=null;
+      }
       const targetC=customer(btn.dataset.id);
       if(targetC&&Number(targetC.unread)>0&&typeof openwaSetReadState==='function')openwaSetReadState(targetC,false,{silent:true});
     }
@@ -4677,41 +4680,217 @@ function lcParseDeepLinkPhone(rawPhone, { countryHint = '', hadRawPlus = false }
   const openwaDraw = render;
   render = function() {
     openwaKeepPlaying(openwaDraw);
-    // Once the draw has put the conversation where it belongs: is its end in view?
-    requestAnimationFrame(openwaNoteEnd);
     const list = $('#conversation-list');
     if (!list) return;
     if (openwaListPlace.key === openwaListKey() && openwaListPlace.top) window.__waIgnoreMenuScrollUntil = Date.now() + 180;
     if (openwaListPlace.key !== openwaListKey()) Object.assign(openwaListPlace, { key: openwaListKey(), top: 0 });
     else if (openwaListPlace.top) list.scrollTop = openwaListPlace.top;
   };
-  // A picture or a video takes its height only once it has loaded, and a line above the message box takes room
-  // from the conversation. A conversation that showed its end goes on showing it then: what was just sent, or has
-  // just arrived, is not left below the edge. Whether the end is in view is noted, with where the conversation
-  // stood, after every draw and whenever the page itself moves the conversation.
+  // Deterministic bottom-pin & message-row anchor controller for #messages:
+  // - Synchronous scroll positioning inside render() eliminates microtask/background-tab rAF races (scrollTop=0 trap).
+  // - Layout shifts (lazy images, async CRM banners, translation patches, composer/sidebar resize, font load)
+  //   keep the chat glued to the bottom whenever openwaAtEnd is true, without falsely flipping openwaAtEnd to false.
+  // - Intentional user scroll-up yields immediately and preserves exact message-row anchor across background refreshes.
   let openwaAtEnd = true, openwaEndTop = 0;
+  let openwaScrollCustomer = '';
+  let openwaLastScrollH = 0, openwaLastClientH = 0;
+  let openwaScrollRaf = 0;
+  let openwaPinUntil = 0;
+  let openwaUserScrollUntil = 0;
+  let openwaSavedAnchor = null;
+  let openwaResizeObs = null;
+  let openwaResizeObservedEl = null;
+
+  function openwaCancelScrollRaf() {
+    if (openwaScrollRaf) {
+      cancelAnimationFrame(openwaScrollRaf);
+      openwaScrollRaf = 0;
+    }
+  }
+  function openwaCaptureScrollAnchor(box) {
+    if (!box) return null;
+    const cid = box.dataset.customer || '';
+    const boxTop = box.getBoundingClientRect().top;
+    for (const row of box.querySelectorAll('.message-row[data-msg-id]')) {
+      const r = row.getBoundingClientRect();
+      if (r.bottom > boxTop + 4) {
+        return { customer: cid, msgId: row.dataset.msgId || '', offset: r.top - boxTop, top: box.scrollTop };
+      }
+    }
+    return { customer: cid, msgId: '', offset: 0, top: box.scrollTop };
+  }
+  function openwaSetScrollAnchor(box, anchor) {
+    if (!box || !anchor) return;
+    window.__waIgnoreMenuScrollUntil = Date.now() + 180;
+    if (anchor.msgId) {
+      const boxTop = box.getBoundingClientRect().top;
+      for (const row of box.querySelectorAll('.message-row[data-msg-id]')) {
+        if (row.dataset.msgId === anchor.msgId) {
+          const curRelTop = row.getBoundingClientRect().top - boxTop;
+          box.scrollTop = Math.max(0, box.scrollTop + (curRelTop - anchor.offset));
+          openwaNoteEnd();
+          return;
+        }
+      }
+    }
+    box.scrollTop = Math.max(0, Number(anchor.top) || 0);
+    openwaNoteEnd();
+  }
   function openwaNoteEnd() {
     const box = $('#messages');
     if (!box) return;
     openwaAtEnd = box.scrollHeight - box.clientHeight - box.scrollTop <= 40;
     openwaEndTop = box.scrollTop;
+    openwaLastScrollH = box.scrollHeight;
+    openwaLastClientH = box.clientHeight;
+    openwaScrollCustomer = box.dataset.customer || '';
+    if (openwaAtEnd) openwaSavedAnchor = null;
+    else openwaSavedAnchor = openwaCaptureScrollAnchor(box);
   }
   function openwaShowEnd() {
     const box = $('#messages');
     if (!box) return;
     window.__waIgnoreMenuScrollUntil = Date.now() + 180;
     box.scrollTop = box.scrollHeight;
-    openwaNoteEnd();
+    openwaAtEnd = true;
+    openwaEndTop = box.scrollTop;
+    openwaLastScrollH = box.scrollHeight;
+    openwaLastClientH = box.clientHeight;
+    openwaScrollCustomer = box.dataset.customer || '';
+    openwaSavedAnchor = null;
   }
-  // Scrolling by hand changes the note. What the page did itself was noted when it happened: its scroll event
-  // comes later, when a picture may have taken its height, and must not look like someone scrolling away.
+  function openwaSchedulePinConfirm(cid) {
+    openwaCancelScrollRaf();
+    openwaScrollRaf = requestAnimationFrame(() => {
+      openwaScrollRaf = 0;
+      const box = $('#messages');
+      if (!box || (cid && box.dataset.customer !== cid)) return;
+      if (openwaAtEnd) openwaShowEnd();
+    });
+  }
+  function openwaAttachMessagesObserver(box) {
+    if (typeof ResizeObserver !== 'function') return;
+    if (!openwaResizeObs) {
+      openwaResizeObs = new ResizeObserver(() => {
+        const cur = $('#messages');
+        if (!cur) return;
+        if (openwaAtEnd) {
+          openwaShowEnd();
+        } else {
+          openwaLastScrollH = cur.scrollHeight;
+          openwaLastClientH = cur.clientHeight;
+        }
+      });
+    }
+    if (openwaResizeObservedEl !== box) {
+      openwaResizeObs.disconnect();
+      openwaResizeObservedEl = box || null;
+      if (box) openwaResizeObs.observe(box);
+    }
+  }
+  function openwaCaptureMessagesScroll() {
+    const box = $('#messages');
+    if (!box) return null;
+    const cid = box.dataset.customer || '';
+    const sameCust = Boolean(cid && openwaScrollCustomer === cid);
+    const atBottom = sameCust
+      ? openwaAtEnd
+      : (box.scrollHeight - box.clientHeight - box.scrollTop <= 48);
+    const anchor = atBottom ? null : openwaCaptureScrollAnchor(box);
+    if (anchor) openwaSavedAnchor = anchor;
+    return { customer: cid, atBottom, anchor };
+  }
+  function openwaApplyMessagesScroll(prev) {
+    openwaCancelScrollRaf();
+    const box = $('#messages');
+    if (!box) {
+      openwaScrollCustomer = '';
+      openwaSavedAnchor = null;
+      openwaAttachMessagesObserver(null);
+      return;
+    }
+    const cid = box.dataset.customer || '';
+    openwaAttachMessagesObserver(box);
+    const switched = !prev || prev.customer !== cid || openwaScrollCustomer !== cid;
+    if (switched) {
+      openwaScrollCustomer = cid;
+      openwaSavedAnchor = null;
+      openwaAtEnd = true;
+      openwaPinUntil = Date.now() + 800;
+      openwaShowEnd();
+      openwaSchedulePinConfirm(cid);
+      return;
+    }
+    if (prev.atBottom || openwaAtEnd) {
+      openwaShowEnd();
+      openwaSchedulePinConfirm(cid);
+      return;
+    }
+    const anchor = prev.anchor || (openwaSavedAnchor?.customer === cid ? openwaSavedAnchor : null);
+    if (anchor) openwaSetScrollAnchor(box, anchor);
+    else openwaShowEnd();
+  }
+  function openwaMarkUserScrollIntent() {
+    openwaUserScrollUntil = Date.now() + 400;
+    openwaPinUntil = 0;
+    openwaCancelScrollRaf();
+  }
+  function openwaSnapBottomOnFocus() {
+    if (ui.view !== 'inbox' || !fid.chatOpen) return;
+    if (matchMedia('(max-width:760px)').matches && !ui.mobileChat) return;
+    const box = $('#messages');
+    if (!box) return;
+    if (fid.waChatSearchOpen && fid.waChatSearchQuery) return;
+    openwaAtEnd = true;
+    openwaSavedAnchor = null;
+    openwaPinUntil = Date.now() + 800;
+    openwaShowEnd();
+    openwaSchedulePinConfirm(box.dataset.customer || '');
+  }
+  document.addEventListener('wheel', event => {
+    if (event.target?.closest?.('#messages') && event.deltaY < 0) openwaMarkUserScrollIntent();
+  }, { capture: true, passive: true });
+  document.addEventListener('touchstart', event => {
+    if (event.target?.closest?.('#messages')) openwaMarkUserScrollIntent();
+  }, { capture: true, passive: true });
+  document.addEventListener('pointerdown', event => {
+    const box = event.target?.id === 'messages' ? event.target : null;
+    if (box && event.offsetX >= box.clientWidth - 2) {
+      openwaUserScrollUntil = Date.now() + 1200;
+      openwaPinUntil = 0;
+      openwaCancelScrollRaf();
+    }
+  }, true);
+  document.addEventListener('keydown', event => {
+    if (event.target?.id === 'messages' && ['PageUp', 'ArrowUp', 'Home'].includes(event.key)) openwaMarkUserScrollIntent();
+  }, true);
+  // Scrolling by hand changes the note. Layout growth/shrink while pinned keeps the bottom in view instead of drifting.
   document.addEventListener('scroll', event => {
-    if (event.target.id === 'messages' && event.target.scrollTop !== openwaEndTop) openwaNoteEnd();
+    if (event.target.id !== 'messages') return;
+    const box = event.target;
+    const now = Date.now();
+    const layoutChanged = box.scrollHeight !== openwaLastScrollH || box.clientHeight !== openwaLastClientH;
+    if (box.scrollTop === openwaEndTop && !layoutChanged) return;
+    if (openwaAtEnd) {
+      const userActive = now <= openwaUserScrollUntil;
+      const inPinWindow = now <= openwaPinUntil;
+      const scrolledUpManually = box.scrollTop < openwaEndTop - 4 && (userActive || (!layoutChanged && !inPinWindow));
+      if (!scrolledUpManually) {
+        if (box.scrollHeight - box.clientHeight - box.scrollTop > 2) openwaShowEnd();
+        else openwaNoteEnd();
+        return;
+      }
+    }
+    openwaNoteEnd();
   }, true);
   for (const type of ['load', 'loadedmetadata']) {
     document.addEventListener(type, event => {
       const box = event.target.closest?.('.openwa-media') && $('#messages');
       if (box && box.contains(event.target) && openwaAtEnd) openwaShowEnd();
+      else {
+        const msgBox = event.target?.closest?.('#messages');
+        if (msgBox && (event.target.tagName === 'IMG' || event.target.tagName === 'VIDEO') && openwaAtEnd) openwaShowEnd();
+      }
     }, true);
   }
   // The text font (plan 081) comes after the first drawing, and its letters take other room than the ones drawn
@@ -6032,7 +6211,21 @@ function lcParseDeepLinkPhone(rawPhone, { countryHint = '', hadRawPlus = false }
     fid.waChatSearchIdx = idx;
     const hitEl = hits[idx];
     hitEl.classList.add('wa-search-current');
-    hitEl.scrollIntoView({ behavior: target ? 'auto' : 'smooth', block: 'center' });
+    openwaCancelScrollRaf();
+    openwaAtEnd = false;
+    openwaPinUntil = 0;
+    openwaUserScrollUntil = Date.now() + 900;
+    const msgBox = $('#messages');
+    if (msgBox) {
+      const bRect = msgBox.getBoundingClientRect();
+      const hRect = hitEl.getBoundingClientRect();
+      const nextTop = Math.max(0, msgBox.scrollTop + (hRect.top - bRect.top) - Math.max(0, (bRect.height - hRect.height) / 2));
+      msgBox.scrollTo({ top: nextTop, behavior: 'auto' });
+      openwaNoteEnd();
+    } else {
+      hitEl.scrollIntoView({ behavior: 'auto', block: 'center' });
+      openwaNoteEnd();
+    }
     if (target) {
       hitEl.classList.remove('is-flash');
       void hitEl.offsetWidth;
@@ -6611,7 +6804,15 @@ function lcParseDeepLinkPhone(rawPhone, { countryHint = '', hadRawPlus = false }
       toast('原消息不在当前已加载的聊天记录中。');
       return false;
     }
-    row.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    openwaCancelScrollRaf();
+    openwaAtEnd = false;
+    openwaPinUntil = 0;
+    openwaUserScrollUntil = Date.now() + 900;
+    const bRect = box.getBoundingClientRect();
+    const rRect = row.getBoundingClientRect();
+    const nextTop = Math.max(0, box.scrollTop + (rRect.top - bRect.top) - Math.max(0, (bRect.height - rRect.height) / 2));
+    box.scrollTo({ top: nextTop, behavior: 'smooth' });
+    setTimeout(openwaNoteEnd, 500);
     row.classList.remove('is-flash');
     void row.offsetWidth;
     row.classList.add('is-flash');
@@ -10501,8 +10702,6 @@ function lcParseDeepLinkPhone(rawPhone, { countryHint = '', hadRawPlus = false }
     openwaStale = false;
     const el = document.activeElement, id = $('#view').contains(el) ? el.id : '';
     const range = id && typeof el.selectionStart === 'number' ? [el.selectionStart, el.selectionEnd] : null;
-    const box = $('#messages'), atBottom = !box || box.scrollHeight - box.clientHeight - box.scrollTop <= 40, top = box?.scrollTop;
-    const prevHeight = box?.scrollHeight || 0, prevCustomer = box?.dataset?.customer || '';
     const listTop = $('#conversation-list')?.scrollTop;
     const scrListTop = $('#scr-drawer-list')?.scrollTop;
     window.__waIgnoreMenuScrollUntil = Date.now() + 180;
@@ -10514,14 +10713,6 @@ function lcParseDeepLinkPhone(rawPhone, { countryHint = '', hadRawPlus = false }
     if ($('#scr-drawer-list') && scrListTop) {
       $('#scr-drawer-list').scrollTop = scrListTop;
     }
-    if (!atBottom && $('#messages')) requestAnimationFrame(() => {
-      const again = $('#messages');
-      if (!again) return;
-      // Preserve exact viewport anchor when silent background history prepends older messages above current view.
-      const delta = prevCustomer && again.dataset.customer === prevCustomer ? Math.max(0, again.scrollHeight - prevHeight) : 0;
-      window.__waIgnoreMenuScrollUntil = Date.now() + 180;
-      again.scrollTop = top + delta;
-    });
     const again = id && document.getElementById(id);
     if (again) {
       if (again !== document.activeElement) again.focus({ preventScroll: true });
@@ -11525,7 +11716,7 @@ function lcParseDeepLinkPhone(rawPhone, { countryHint = '', hadRawPlus = false }
         fid.waChatSearchIdx = null;
       }
       render();
-      if (fid.waChatSearchOpen) setTimeout(() => document.getElementById('wa-inchat-search-input')?.focus(), 20);
+      if (fid.waChatSearchOpen) setTimeout(() => document.getElementById('wa-inchat-search-input')?.focus({ preventScroll: true }), 20);
     },
     waChatSearchStep: dir => waApplyInChatSearch(Number(dir) || 1),
     waHeaderMenuToggle: (_, btn) => {
@@ -11582,14 +11773,13 @@ function lcParseDeepLinkPhone(rawPhone, { countryHint = '', hadRawPlus = false }
         fid.waChatSearchIdx = null;
         fid.waPendingJumpMsg = { id: jumpId, wa: jumpWa };
       } else {
+        fid.waChatSearchOpen = false;
+        fid.waChatSearchQuery = '';
+        fid.waChatSearchIdx = null;
+        fid.waPendingJumpMsg = null;
         const targetCust = customer(convBtn.dataset.id);
         if (targetCust?.lastReaction?.unread) {
-          fid.waPendingJumpMsg = (targetCust.lastReaction.msgId || targetCust.lastReaction.waId)
-            ? { id: targetCust.lastReaction.msgId || '', wa: targetCust.lastReaction.waId || '' }
-            : null;
           targetCust.lastReaction = { ...targetCust.lastReaction, unread: false };
-        } else {
-          fid.waPendingJumpMsg = null;
         }
       }
     }
@@ -11727,9 +11917,15 @@ function lcParseDeepLinkPhone(rawPhone, { countryHint = '', hadRawPlus = false }
     openwaRefresh();
     openwaSetReadState(c, false, { silent: true });
   }
-  window.addEventListener('focus', () => openwaMarkActiveRead());
+  window.addEventListener('focus', () => {
+    openwaSnapBottomOnFocus();
+    openwaMarkActiveRead();
+  });
   document.addEventListener('visibilitychange', () => {
-    if (document.visibilityState === 'visible') openwaMarkActiveRead();
+    if (document.visibilityState === 'visible') {
+      openwaSnapBottomOnFocus();
+      openwaMarkActiveRead();
+    }
   });
   document.addEventListener('pointerdown', event => {
     if (event.button === 0 && event.target.closest?.('.chat-pane')) openwaMarkActiveRead();
@@ -16264,8 +16460,9 @@ function lcParseDeepLinkPhone(rawPhone, { countryHint = '', hadRawPlus = false }
     if (!row) return false;
     const bubble = row.querySelector('.message-bubble');
     if (!bubble) return false;
-    const atBottom = box.scrollHeight - box.clientHeight - box.scrollTop <= 40;
-    const fromEnd = box.scrollHeight - box.scrollTop;
+    const atBottom = typeof openwaAtEnd === 'boolean' ? openwaAtEnd : (box.scrollHeight - box.clientHeight - box.scrollTop <= 40);
+    const prevScrollH = box.scrollHeight;
+    const rowAboveViewport = !atBottom && row.getBoundingClientRect().bottom <= box.getBoundingClientRect().top + 2;
     const showTranslation = ui.receiveTranslation && !(typeof fid !== 'undefined' && fid.waHideTranslations);
     const metaHtml = '<span class="message-meta">' + (typeof openwaMessageMetaPrefix === 'function' ? openwaMessageMetaPrefix(m) : '') + esc(openwaTimeLabel(m)) + (m.side === 'out' ? openwaMessageMark(m) : '') + '</span>';
     const existingTrans = bubble.querySelector('.message-translation:not(.ai-transcript)');
@@ -16300,7 +16497,7 @@ function lcParseDeepLinkPhone(rawPhone, { countryHint = '', hadRawPlus = false }
       }
     }
     if (atBottom) openwaShowEnd();
-    else box.scrollTop = box.scrollHeight - fromEnd;
+    else if (rowAboveViewport && box.scrollHeight !== prevScrollH) box.scrollTop += (box.scrollHeight - prevScrollH);
     return true;
   }
 
@@ -17847,7 +18044,8 @@ function lcParseDeepLinkPhone(rawPhone, { countryHint = '', hadRawPlus = false }
   function aiRedraw(c) {
     const box = $('#messages');
     if (ui.view !== 'inbox' || !box || box.dataset.customer !== c.id) return;
-    const atBottom = box.scrollHeight - box.clientHeight - box.scrollTop <= 40, fromEnd = box.scrollHeight - box.scrollTop;
+    const atBottom = typeof openwaAtEnd === 'boolean' ? openwaAtEnd : (box.scrollHeight - box.clientHeight - box.scrollTop <= 40), fromEnd = box.scrollHeight - box.scrollTop;
+    const anchor = !atBottom && typeof openwaCaptureScrollAnchor === 'function' ? openwaCaptureScrollAnchor(box) : null;
     openwaKeepPlaying(() => {
       box.innerHTML = messagesHTML(c);
     });
@@ -17858,6 +18056,7 @@ function lcParseDeepLinkPhone(rawPhone, { countryHint = '', hadRawPlus = false }
     // so that a picture that takes its height a moment later keeps it there instead of reading as someone scrolling
     // away. Further up, what is being read stays where it is while translations come in above it.
     if (atBottom) openwaShowEnd();
+    else if (anchor && typeof openwaSetScrollAnchor === 'function') openwaSetScrollAnchor(box, anchor);
     else box.scrollTop = box.scrollHeight - fromEnd;
   }
   // Turns one voice note into text and keeps the text on the message. Incoming voice transcripts are translated

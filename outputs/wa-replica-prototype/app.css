@@ -5574,6 +5574,7 @@ dialog.crm2-picker-dialog::backdrop { background:rgba(15,23,42,.46); backdrop-fi
   background-image:radial-gradient(rgba(17,27,33,.042) var(--fid-px-1), transparent var(--fid-px-1));
   background-size:var(--fid-px-22) var(--fid-px-22);
 }
+.fidelity .fid-wa .messages { position:relative; overflow-anchor:none; }
 .fidelity .fid-wa .chat-heading {
   background:#ffffff; border-bottom:var(--fid-px-1) solid #e9edef;
   display:flex; align-items:center; gap:var(--fid-px-10); overflow:hidden;

@@ -93,6 +93,10 @@ swap('切换主管视角查看团队</h2><p>聊手默认只查看自己负责的
 swap('当前聊手只能使用公共标签，请切换主管视角维护。', '当前聊手可以使用公共标签，由主管维护。');
 js = js.replaceAll("ui.view==='team'&&!manager()", "['team','members'].includes(ui.view)&&!manager()").replaceAll("id!=='team'||manager()", "!['team','members'].includes(id)||manager()");
 swap('  function render() {\n', '  function render() {\n    if(!renderSignInState())return;\n');
+swap("const old=$('#messages'),position=old?{customer:old.dataset.customer,top:old.scrollTop,bottom:old.scrollHeight-old.clientHeight-old.scrollTop}:null;",
+  "const old=$('#messages'),openwaPrevScroll=typeof openwaCaptureMessagesScroll==='function'?openwaCaptureMessagesScroll():null,position=old?{customer:old.dataset.customer,top:old.scrollTop,bottom:old.scrollHeight-old.clientHeight-old.scrollTop}:null;");
+swap("if(ui.view==='inbox')requestAnimationFrame(()=>{const el=$('#messages');if(el)el.scrollTop=position&&position.customer===el.dataset.customer&&position.bottom>40?position.top:el.scrollHeight});",
+  "if(ui.view==='inbox'){if(typeof openwaApplyMessagesScroll==='function')openwaApplyMessagesScroll(openwaPrevScroll);else requestAnimationFrame(()=>{const el=$('#messages');if(el)el.scrollTop=position&&position.customer===el.dataset.customer&&position.bottom>40?position.top:el.scrollHeight});}");
 swap('const pages={inbox:renderInbox', 'const pages={dashboard:renderDashboard,numbers:renderOpenwaNumbers,inbox:renderInbox');
 swap('team:renderTeam,scope:renderScope', "team:renderTeam,members:renderMembers,'chat-records':renderChatRecords,'tag-stats':renderTagStats,materials:renderMaterials,ai:renderAiPage,scope:renderScope");
 swap("'P-AUTO':'关键词自动回复、欢迎语及群发是否需要，本轮未预先纳入。'", "'P-AUTO':'关键词回复和欢迎语回复暂缓。','P-BROADCAST':'群发任务和在线聊天的群发功能暂缓。','P-LIFECYCLE':'客户全生命周期看板与阶段漏斗暂缓。','P-PIPELINES':'生命周期流程配置暂缓。','P-DEALS':'报价、订单与复购台账暂缓。','P-CHAT-REVIEW':'把 WhatsApp 会话的快照移入聊天记录，用于绩效复盘与审核。','P-AI':'翻译等 AI 功能经由统一接入点调用，可逐项启停并逐次记录用量。'");

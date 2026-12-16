@@ -786,6 +786,9 @@
     if(nav?.dataset.nav==='followups')fid.followMode='history';
     if(action==='openConversation'){
       fid.waTab='chat';fid.chatOpen=true;
+      if(!(btn.dataset.jumpMsg||btn.dataset.jumpWa)||!btn.dataset.searchQ){
+        fid.waChatSearchOpen=false;fid.waChatSearchQuery='';fid.waChatSearchIdx=null;fid.waPendingJumpMsg=null;
+      }
       const targetC=customer(btn.dataset.id);
       if(targetC&&Number(targetC.unread)>0&&typeof openwaSetReadState==='function')openwaSetReadState(targetC,false,{silent:true});
     }

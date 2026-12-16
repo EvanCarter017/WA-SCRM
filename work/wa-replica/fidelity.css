@@ -5133,6 +5133,7 @@ dialog.crm2-picker-dialog::backdrop { background:rgba(15,23,42,.46); backdrop-fi
   background-image:radial-gradient(rgba(17,27,33,.042) 1px, transparent 1px);
   background-size:22px 22px;
 }
+.fidelity .fid-wa .messages { position:relative; overflow-anchor:none; }
 .fidelity .fid-wa .chat-heading {
   background:#ffffff; border-bottom:1px solid #e9edef;
   display:flex; align-items:center; gap:10px; overflow:hidden;
