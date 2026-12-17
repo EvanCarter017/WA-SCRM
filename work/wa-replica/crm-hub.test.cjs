@@ -4045,3 +4045,251 @@ test('33. Phase 2 Storefront read-only catalog snapshot: HMAC GET sync, ETag 304
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('34. First-contact initiation engine: CTWA ad, storefront, organic referral, agent outreach, noise shield, immutability, migration safety & backfill', async () => {
+  const dir = makeTempDir('wa-crm-init-');
+  const { syncWaActivity, loadCrmGradeOverlay, applyCrmGradeOverlay } = require('./crm-hub-sync-bridge.cjs');
+  const { runInitiationBackfill } = require('./backfill-initiation.cjs');
+  let app = null;
+  try {
+    app = await startTestScrmServer(dir);
+    const mangoCookie = await app.login('mango');
+    const adminCookie = await app.login('admin');
+    const t0 = '2026-12-17T10:00:00.000Z';
+    const t1 = '2026-12-17T10:01:00.000Z';
+
+    // 1) Live CTWA Ad inbound -> customer / ctwa_ad, greetingEligible=true, immutable on later replies
+    syncWaActivity({
+      dir,
+      siteId: 'mango',
+      chatId: '17875550101@c.us',
+      name: 'Ad Buyer',
+      side: 'in',
+      preview: 'What is the minimum order quantity?',
+      fullText: 'What is the minimum order quantity?',
+      adReferral: { platform: 'facebook', sourceId: 'ad_123', headline: 'Peptide Direct' },
+      isLive: true,
+      occurredAt: t0,
+    });
+    // Later agent reply must NOT flip initiation
+    syncWaActivity({
+      dir,
+      siteId: 'mango',
+      chatId: '17875550101@c.us',
+      side: 'out',
+      preview: 'Hi there!',
+      fullText: 'Hi there!',
+      actorName: 'Jessica',
+      isLive: true,
+      occurredAt: t1,
+    });
+    // Later migration / second site contact must NOT re-mark greetingEligible
+    syncWaActivity({
+      dir,
+      siteId: 'yang',
+      chatId: '17875550101@c.us',
+      side: 'in',
+      preview: 'Found your new number!',
+      fullText: 'Found your new number!',
+      isLive: true,
+      occurredAt: '2026-12-17T11:00:00.000Z',
+    });
+
+    // 2) Live Storefront inbound (customer already had storefront footprint before messaging)
+    app.crmHub.service.ingestStorefrontEvent({
+      eventId: 'ev_init_sf_prior_1',
+      eventType: 'customer.identified',
+      envelope: {
+        storeId: 's0010',
+        storeDomain: 'dalhoben.com',
+        occurredAt: '2026-12-17T09:50:00.000Z',
+        customer: {
+          phone: '+17875550102',
+          email: 'sf.buyer@example.com',
+          name: 'Store Buyer',
+          cartItems: [{ sku: 'TR30', title: 'Tirzepatide 30mg', qty: 1 }],
+          updatedAt: '2026-12-17T09:50:00.000Z',
+        },
+      },
+    });
+    syncWaActivity({
+      dir,
+      siteId: 'mango',
+      chatId: '17875550102@c.us',
+      name: 'Store Buyer',
+      side: 'in',
+      preview: 'Hi, I have a question about shipping',
+      fullText: 'Hi, I have a question about shipping',
+      isLive: true,
+      occurredAt: t0,
+    });
+
+    // 3) Live Storefront inbound via explicit order text (even without prior DB record)
+    syncWaActivity({
+      dir,
+      siteId: 'mango',
+      chatId: '17875550103@c.us',
+      name: 'Order Inquiry',
+      side: 'in',
+      preview: 'Hola equipo de Sarnovea, consulto por mi Pedido #PR20261213696',
+      fullText: 'Hola equipo de Sarnovea, consulto por mi Pedido #PR20261213696',
+      isLive: true,
+      occurredAt: t0,
+    });
+
+    // 4) Live Organic / Friend Referral inbound -> customer / direct_referral, greetingEligible=true
+    syncWaActivity({
+      dir,
+      siteId: 'mango',
+      chatId: '17875550104@c.us',
+      name: 'Friend Referral',
+      side: 'in',
+      preview: 'Hi, my friend gave me your number for peptides',
+      fullText: 'Hi, my friend gave me your number for peptides',
+      isLive: true,
+      occurredAt: t0,
+    });
+
+    // 5) Live Agent Outreach first -> agent / agent_outreach, greetingEligible=false even after customer replies
+    syncWaActivity({
+      dir,
+      siteId: 'mango',
+      chatId: '17875550105@c.us',
+      side: 'out',
+      preview: 'Hi! Saw your cart on VialCove',
+      fullText: 'Hi! Saw your cart on VialCove',
+      actorName: 'Jessica',
+      isLive: true,
+      occurredAt: t0,
+    });
+    syncWaActivity({
+      dir,
+      siteId: 'mango',
+      chatId: '17875550105@c.us',
+      name: 'Outreach Reply',
+      side: 'in',
+      preview: 'Oh thanks for reaching out!',
+      fullText: 'Oh thanks for reaching out!',
+      isLive: true,
+      occurredAt: t1,
+    });
+
+    // 6) System OTP & Chinese B2B spam -> system_noise, greetingEligible=false
+    syncWaActivity({
+      dir,
+      siteId: 'mango',
+      chatId: '17875550106@c.us',
+      side: 'in',
+      preview: '04349 是你的 Facebook 验证码',
+      fullText: '04349 是你的 Facebook 验证码',
+      isLive: true,
+      occurredAt: t0,
+    });
+    syncWaActivity({
+      dir,
+      siteId: 'mango',
+      chatId: '17875550107@c.us',
+      side: 'in',
+      preview: '你好 你在找什么收款渠道 条纹 还是p p',
+      fullText: '你好 你在找什么收款渠道 条纹 还是p p',
+      isLive: true,
+      occurredAt: t0,
+    });
+
+    // 7) Verify API filters & getCustomer360 & overlay
+    const allRes = await fetch(`${app.baseUrl}/api/crm/customers`, { headers: { Cookie: adminCookie } });
+    assert.equal(allRes.status, 200);
+    const allItems = (await allRes.json()).items;
+    const byPhone = (p) => allItems.find((x) => x.primaryPhone === p);
+
+    assert.equal(byPhone('+17875550101')?.initiation?.channel, 'ctwa_ad');
+    assert.equal(byPhone('+17875550101')?.initiation?.initiatedBy, 'customer');
+    assert.equal(byPhone('+17875550101')?.initiation?.greetingEligible, true);
+
+    assert.equal(byPhone('+17875550102')?.initiation?.channel, 'storefront_wa');
+    assert.equal(byPhone('+17875550102')?.initiation?.greetingEligible, true);
+
+    assert.equal(byPhone('+17875550103')?.initiation?.channel, 'storefront_wa');
+    assert.equal(byPhone('+17875550103')?.initiation?.greetingEligible, true);
+
+    assert.equal(byPhone('+17875550104')?.initiation?.channel, 'direct_referral');
+    assert.equal(byPhone('+17875550104')?.initiation?.greetingEligible, true);
+
+    assert.equal(byPhone('+17875550105')?.initiation?.channel, 'agent_outreach');
+    assert.equal(byPhone('+17875550105')?.initiation?.initiatedBy, 'agent');
+    assert.equal(byPhone('+17875550105')?.initiation?.greetingEligible, false);
+
+    assert.equal(byPhone('+17875550106')?.initiation?.channel, 'system_noise');
+    assert.equal(byPhone('+17875550106')?.initiation?.greetingEligible, false);
+    assert.equal(byPhone('+17875550107')?.initiation?.channel, 'system_noise');
+    assert.equal(byPhone('+17875550107')?.initiation?.greetingEligible, false);
+
+    // Filter ?initiatedBy=customer must return ONLY the 4 real customer-initiated contacts (excluding agent & noise!)
+    const custOnlyRes = await fetch(`${app.baseUrl}/api/crm/customers?initiatedBy=customer`, { headers: { Cookie: mangoCookie } });
+    const custOnly = (await custOnlyRes.json()).items;
+    assert.equal(custOnly.length, 4);
+    assert.ok(custOnly.every((x) => x.initiation?.initiatedBy === 'customer'));
+
+    // Filter ?initiationChannel=ctwa_ad returns ONLY the CTWA ad contact
+    const adOnlyRes = await fetch(`${app.baseUrl}/api/crm/customers?initiationChannel=ctwa_ad`, { headers: { Cookie: mangoCookie } });
+    const adOnly = (await adOnlyRes.json()).items;
+    assert.equal(adOnly.length, 1);
+    assert.equal(adOnly[0].id, byPhone('+17875550101').id);
+    assert.equal(adOnly[0].initiation?.channel, 'ctwa_ad');
+
+    // Verify yang's second-site touchpoint on +17875550101 is NOT marked greetingEligible (migrated/returning customer)
+    const yangTp = app.crmHub.db.prepare(`
+      SELECT initiation_detail_json FROM crm_wa_touchpoints WHERE site_id = 'yang' AND wa_chat_id = '17875550101@c.us'
+    `).get();
+    assert.equal(JSON.parse(yangTp.initiation_detail_json).isFirstTouchEver, false);
+
+    // Verify overlay attaches _crmInitiation to subsite customer objects
+    const overlay = loadCrmGradeOverlay(dir);
+    const localList = [{ id: 'loc1', phone: '+17875550101', waChat: '17875550101@c.us' }];
+    applyCrmGradeOverlay(localList, overlay, 'mango');
+    assert.equal(localList[0]._crmInitiation?.channel, 'ctwa_ad');
+    assert.equal(localList[0]._crmInitiation?.shortLabel, '主动 · 广告');
+
+    // 8) Historical backfill: normal historical chat gets classified with greetingEligible=0; >=200 msgs -> unknown_history
+    const histCust1 = app.crmHub.service.resolveOrUpsertCustomer({ phone: '+17875550201', name: 'Hist Lead', siteIdForWa: 'mango' });
+    const histCust2 = app.crmHub.service.resolveOrUpsertCustomer({ phone: '+17875550202', name: 'Long Old Chat', siteIdForWa: 'mango' });
+    const longMsgs = Array.from({ length: 205 }, (_, i) => ({ side: i % 2 === 0 ? 'in' : 'out', text: `msg ${i}`, at: Date.parse('2026-10-01T00:00:00Z') + i * 60000 }));
+    const bfStats = runInitiationBackfill({
+      db: app.crmHub.db,
+      dir,
+      apply: true,
+      records: [
+        {
+          siteId: 'mango',
+          localId: 'h1',
+          customer: { id: 'h1', phone: '+17875550201', name: 'Hist Lead' },
+          messages: [
+            { type: 'handoff', text: 'migrated', at: Date.parse('2026-11-10T00:00:00Z') },
+            { side: 'in', text: 'Hello, saw your products!', at: Date.parse('2026-11-01T00:00:00Z') },
+            { side: 'out', text: 'Welcome!', at: Date.parse('2026-11-01T00:05:00Z') },
+          ],
+        },
+        {
+          siteId: 'mango',
+          localId: 'h2',
+          customer: { id: 'h2', phone: '+17875550202', name: 'Long Old Chat' },
+          messages: longMsgs,
+        },
+      ],
+    });
+    assert.equal(bfStats.byChannel.direct_referral, 1);
+    assert.equal(bfStats.byChannel.unknown_history, 1);
+    const h1Row = app.crmHub.db.prepare(`SELECT initiated_by, initiation_channel, greeting_eligible, initiation_locked FROM crm_customers WHERE id = ?`).get(histCust1.customerId);
+    assert.equal(h1Row.initiated_by, 'customer');
+    assert.equal(h1Row.initiation_channel, 'direct_referral');
+    assert.equal(h1Row.greeting_eligible, 0, 'historical backfill MUST NEVER set greeting_eligible=1');
+    assert.equal(h1Row.initiation_locked, 1);
+    const h2Row = app.crmHub.db.prepare(`SELECT initiated_by, initiation_channel, greeting_eligible FROM crm_customers WHERE id = ?`).get(histCust2.customerId);
+    assert.equal(h2Row.initiated_by, 'unknown_history');
+    assert.equal(h2Row.initiation_channel, 'unknown_history');
+    assert.equal(h2Row.greeting_eligible, 0);
+  } finally {
+    if (app) await app.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

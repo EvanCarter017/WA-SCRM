@@ -111,6 +111,13 @@ function openCrmDb(dbPath) {
       last_message_at TEXT,
       last_preview TEXT NOT NULL DEFAULT '',
       last_side TEXT NOT NULL DEFAULT '',
+      first_side TEXT NOT NULL DEFAULT '',
+      first_message_at TEXT,
+      first_preview TEXT NOT NULL DEFAULT '',
+      initiated_by TEXT NOT NULL DEFAULT '',
+      initiation_channel TEXT NOT NULL DEFAULT '',
+      initiation_detail_json TEXT NOT NULL DEFAULT '{}',
+      initiation_locked INTEGER NOT NULL DEFAULT 0,
       PRIMARY KEY (customer_id, site_id)
     );
     CREATE INDEX IF NOT EXISTS idx_crm_wa_touchpoints_site ON crm_wa_touchpoints(site_id);
@@ -488,6 +495,22 @@ function openCrmDb(dbPath) {
   if (!custCols.has('assigned_owner_name')) db.exec(`ALTER TABLE crm_customers ADD COLUMN assigned_owner_name TEXT NOT NULL DEFAULT '';`);
   if (!custCols.has('assigned_by')) db.exec(`ALTER TABLE crm_customers ADD COLUMN assigned_by TEXT NOT NULL DEFAULT '';`);
   if (!custCols.has('assigned_at')) db.exec(`ALTER TABLE crm_customers ADD COLUMN assigned_at TEXT;`);
+  if (!custCols.has('initiated_by')) db.exec(`ALTER TABLE crm_customers ADD COLUMN initiated_by TEXT NOT NULL DEFAULT '';`);
+  if (!custCols.has('initiation_channel')) db.exec(`ALTER TABLE crm_customers ADD COLUMN initiation_channel TEXT NOT NULL DEFAULT '';`);
+  if (!custCols.has('initiated_at')) db.exec(`ALTER TABLE crm_customers ADD COLUMN initiated_at TEXT;`);
+  if (!custCols.has('initiation_site')) db.exec(`ALTER TABLE crm_customers ADD COLUMN initiation_site TEXT NOT NULL DEFAULT '';`);
+  if (!custCols.has('initiation_detail_json')) db.exec(`ALTER TABLE crm_customers ADD COLUMN initiation_detail_json TEXT NOT NULL DEFAULT '{}';`);
+  if (!custCols.has('initiation_locked')) db.exec(`ALTER TABLE crm_customers ADD COLUMN initiation_locked INTEGER NOT NULL DEFAULT 0;`);
+  if (!custCols.has('greeting_eligible')) db.exec(`ALTER TABLE crm_customers ADD COLUMN greeting_eligible INTEGER NOT NULL DEFAULT 0;`);
+
+  const waTpCols = new Set(db.prepare(`PRAGMA table_info(crm_wa_touchpoints)`).all().map((c) => c.name));
+  if (!waTpCols.has('first_side')) db.exec(`ALTER TABLE crm_wa_touchpoints ADD COLUMN first_side TEXT NOT NULL DEFAULT '';`);
+  if (!waTpCols.has('first_message_at')) db.exec(`ALTER TABLE crm_wa_touchpoints ADD COLUMN first_message_at TEXT;`);
+  if (!waTpCols.has('first_preview')) db.exec(`ALTER TABLE crm_wa_touchpoints ADD COLUMN first_preview TEXT NOT NULL DEFAULT '';`);
+  if (!waTpCols.has('initiated_by')) db.exec(`ALTER TABLE crm_wa_touchpoints ADD COLUMN initiated_by TEXT NOT NULL DEFAULT '';`);
+  if (!waTpCols.has('initiation_channel')) db.exec(`ALTER TABLE crm_wa_touchpoints ADD COLUMN initiation_channel TEXT NOT NULL DEFAULT '';`);
+  if (!waTpCols.has('initiation_detail_json')) db.exec(`ALTER TABLE crm_wa_touchpoints ADD COLUMN initiation_detail_json TEXT NOT NULL DEFAULT '{}';`);
+  if (!waTpCols.has('initiation_locked')) db.exec(`ALTER TABLE crm_wa_touchpoints ADD COLUMN initiation_locked INTEGER NOT NULL DEFAULT 0;`);
 
   const ordCols = new Set(db.prepare(`PRAGMA table_info(scrm_orders_mirror)`).all().map((c) => c.name));
   if (!ordCols.has('order_tier_snapshot')) db.exec(`ALTER TABLE scrm_orders_mirror ADD COLUMN order_tier_snapshot TEXT NOT NULL DEFAULT '';`);

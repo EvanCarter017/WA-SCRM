@@ -1281,6 +1281,33 @@ assert(
     'CATALOG SNAPSHOT GATE: Storefront read-only snapshot table, sync API, webhook, boot cache, Master read-only card, AI price enrichment, and legacy order thumbnail enrichment must stay wired'
   );
 }
+// 23) First-Contact Initiation & Inbound Source Identification Engine Gate (Phase 1 auto-greeting foundation)
+{
+  const crmDbSrc = read(path.join(__dirname, 'crm-hub-db.cjs'));
+  const syncBridgeSrc = read(path.join(__dirname, 'crm-hub-sync-bridge.cjs'));
+  const openwaLinkSrc = read(path.join(__dirname, 'openwa-link.cjs'));
+  const crmSvcSrc = read(path.join(__dirname, 'crm-hub-service.cjs'));
+  const crmApiSrc = read(path.join(__dirname, 'crm-hub-api.cjs'));
+  assert(
+    fs.existsSync(path.join(__dirname, 'crm-initiation.cjs')) &&
+    fs.existsSync(path.join(__dirname, 'backfill-initiation.cjs')) &&
+    crmDbSrc.includes('initiation_channel') &&
+    crmDbSrc.includes('initiation_locked') &&
+    crmDbSrc.includes('greeting_eligible') &&
+    openwaLinkSrc.includes('adReferral: hookAdRef') &&
+    openwaLinkSrc.includes('isLive: true') &&
+    syncBridgeSrc.includes('classifyFirstContact(') &&
+    syncBridgeSrc.includes('c._crmInitiation =') &&
+    crmSvcSrc.includes('function resolveClusterInitiation(') &&
+    crmApiSrc.includes("urlObj.searchParams.get('initiatedBy')") &&
+    crmApiSrc.includes("urlObj.searchParams.get('initiationChannel')") &&
+    crmV2Source.includes('data-crm2-main-init') &&
+    crmV2Source.includes('data-crm2-initiation-info') &&
+    openwaSource.includes('wa-init-pill') &&
+    openwaSource.includes('_crmInitiation'),
+    'INITIATION ENGINE GATE: crm-initiation.cjs, backfill-initiation.cjs, live OpenWA adReferral/isLive bridge, cluster locking, listCustomers filters, and all UI entry badges must stay wired'
+  );
+}
 const summary = {
   version: req.version,
   status: 'passed',

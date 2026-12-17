@@ -5485,7 +5485,17 @@ function lcParseDeepLinkPhone(rawPhone, { countryHint = '', hadRawPlus = false }
     const source = isGroup
       ? `<span class="separator"></span><span class="wa-sub-group">${cleanMode ? 'WhatsApp Group' : 'WhatsApp 群聊 · 收发与翻译'}</span>`
       : `<span class="separator"></span><span>${esc(c.source || '未知来源')}${c.campaign ? ' · ' + esc(c.campaign) : ''}</span>`;
-    // Inline co-following colleagues pill right next to chat subtitle (hidden for excluded staff/Meta accounts and clean screenshot mode)
+    // Inline co-following colleagues pill & first-contact initiation pill right next to chat subtitle
+    let initPill = '';
+    if (!isGroup && !cleanMode && !c._crmExcluded) {
+      const initInfo = c._crmInitiation
+        || (typeof window.WA_CRM_V2?.getGradeByIdentity === 'function' ? window.WA_CRM_V2.getGradeByIdentity(c)?.initiation : null);
+      if (initInfo && (initInfo.shortLabel || initInfo.label)) {
+        const tone = String(initInfo.tone || 'unknown').replace(/[^a-z0-9_-]/gi, '');
+        const tip = `${initInfo.label || initInfo.shortLabel}${initInfo.greetingEligible ? ' · 新客实时首触（符合自动开场白条件）' : ''}`;
+        initPill = `<span class="wa-init-pill is-${esc(tone)}" data-wa-init-channel="${esc(initInfo.channel || '')}" title="${esc(tip)}">${esc(initInfo.shortLabel || initInfo.label)}</span>`;
+      }
+    }
     let coAgentPill = '';
     if (!isGroup && !cleanMode && !c._crmExcluded && !window.WA_CRM_V2?.isCrossIsolated?.()) {
       const selfSite = String(window.WA_SITE?.user?.site || window.WA_SITE?.user?.username || '').trim().toLowerCase();
@@ -5540,7 +5550,7 @@ function lcParseDeepLinkPhone(rawPhone, { countryHint = '', hadRawPlus = false }
     const acctNumHtml = a.number ? `<span class="separator"></span><span class="openwa-chat-number">${esc(a.number)}</span>` : '';
     chat = chat
       .replace('<div class="customer-sub">', '<div class="customer-sub"><span class="wa-sub-meta">')
-      .replace('</span></div></div><div class="chat-heading-actions">', () => `</span>${acctNumHtml}${state}${source}</span>${coAgentPill}</div></div><div class="chat-heading-actions">${headExtraActions}`);
+      .replace('</span></div></div><div class="chat-heading-actions">', () => `</span>${acctNumHtml}${state}${source}</span>${initPill}${coAgentPill}</div></div><div class="chat-heading-actions">${headExtraActions}`);
     if (a.state !== 'online') {
       chat = chat.replace(`${esc(a.name)} 待连接`, 'OpenWA 传输管道离线 · SCRM 引擎正常')
         .replace('当前草稿会保留，连接后可继续处理。', '历史记录、头像与客户资料均永久保留；直接发送将自动存入 SCRM 待发队列（管道恢复自动重投），也可一键改发邮件。');

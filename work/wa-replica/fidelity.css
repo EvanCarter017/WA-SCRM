@@ -896,7 +896,7 @@
 .chat-name-row.is-dossier .chat-name-input { width:min(240px, 50vw); font-size:15px; }
 .fidelity .fid-wa .chat-person .customer-sub { flex-wrap:nowrap; white-space:nowrap; overflow:hidden; min-width:0; }
 .fidelity .fid-wa .chat-person .customer-sub>span { flex:none; }
-.fidelity .fid-wa .chat-person .customer-sub>span:not(.wa-coagent-pill):last-child,
+.fidelity .fid-wa .chat-person .customer-sub>span:not(.wa-coagent-pill):not(.wa-init-pill):last-child,
 .fidelity .fid-wa .chat-person .customer-sub>span.wa-sub-meta { flex:0 1 auto; min-width:0; overflow:hidden; text-overflow:ellipsis; }
 .fidelity .fid-wa .chat-pane .source-strip { display:none; }
 .fidelity .messages { gap:2px; padding:10px 3% 8px; }
@@ -5287,11 +5287,12 @@ dialog.crm2-picker-dialog::backdrop { background:rgba(15,23,42,.46); backdrop-fi
 .fidelity .fid-wa .chat-heading .customer-sub > .wa-sub-meta > .separator {
   display:inline-block; vertical-align:middle; margin:0 6px;
 }
-.fidelity .fid-wa .chat-heading .customer-sub > span:not(.wa-sub-meta):not(.wa-coagent-pill) { display:inline; }
+.fidelity .fid-wa .chat-heading .customer-sub > span:not(.wa-sub-meta):not(.wa-coagent-pill):not(.wa-init-pill) { display:inline; }
 .fidelity .fid-wa .chat-heading .customer-sub > .separator {
   display:inline-block; vertical-align:middle; margin:0 6px;
 }
-.fidelity .fid-wa .chat-heading .chat-person .customer-sub > span.wa-coagent-pill {
+.fidelity .fid-wa .chat-heading .chat-person .customer-sub > span.wa-coagent-pill,
+.fidelity .fid-wa .chat-heading .chat-person .customer-sub > span.wa-init-pill {
   display:inline-flex; flex:0 0 auto; min-width:max-content; overflow:visible; text-overflow:clip; margin-left:0;
 }
 .fidelity .fid-wa .chat-heading-actions {
@@ -5364,7 +5365,9 @@ dialog.crm2-picker-dialog::backdrop { background:rgba(15,23,42,.46); backdrop-fi
 .fid-master-chat.is-hide-translations .wa-msg-legacy,
 .fid-master-chat.is-hide-translations .ms-arch-strip,
 .fidelity .chat-pane.is-hide-translations .wa-coagent-pill,
-.fid-master-chat.is-hide-translations .wa-coagent-pill { display:none !important; }
+.fid-master-chat.is-hide-translations .wa-coagent-pill,
+.fidelity .chat-pane.is-hide-translations .wa-init-pill,
+.fid-master-chat.is-hide-translations .wa-init-pill { display:none !important; }
 .fidelity .chat-pane.is-hide-translations .customer-sub { gap:8px; }
 .fidelity .chat-pane.is-hide-translations .composer { padding-top:8px; }
 
@@ -8532,3 +8535,34 @@ dialog.crm2-poster-dialog::backdrop {
     padding: 10px 12px;
   }
 }
+
+/* ---- First-contact initiation pills (Customer List, Profile Drawer, Master Directory & WA Header) ---- */
+.crm2-init-pill,
+.wa-init-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  height: 19px;
+  padding: 0 7px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1;
+  white-space: nowrap;
+  vertical-align: middle;
+  border: 1px solid transparent;
+}
+.wa-init-pill { margin-left: 6px; }
+.crm2-init-pill.is-ad,
+.wa-init-pill.is-ad { background: #ecfdf5; color: #047857; border-color: #a7f3d0; }
+.crm2-init-pill.is-store,
+.wa-init-pill.is-store { background: #eff6ff; color: #1d4ed8; border-color: #bfdbfe; }
+.crm2-init-pill.is-direct,
+.wa-init-pill.is-direct { background: #f0f9ff; color: #0369a1; border-color: #bae6fd; }
+.crm2-init-pill.is-agent,
+.wa-init-pill.is-agent { background: #f1f5f9; color: #475569; border-color: #cbd5e1; }
+.crm2-init-pill.is-noise,
+.wa-init-pill.is-noise { background: #fff1f2; color: #be123c; border-color: #fecdd3; }
+.crm2-init-pill.is-unknown,
+.wa-init-pill.is-unknown { background: #f8fafc; color: #64748b; border-color: #e2e8f0; }
+.crm2-select.crm2-main-init { min-width: 126px; }

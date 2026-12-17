@@ -26,6 +26,11 @@ const {
   isExcludedPhone,
   safeJsonParse,
 } = require('./crm-hub-shared.cjs');
+const {
+  classifyFirstContact,
+  formatInitiationOutput,
+  normalizeAdReferralSignal,
+} = require('./crm-initiation.cjs');
 
 const VALID_GRADE_TIERS = new Set(['S', 'A', 'B', 'C', 'D']);
 const VALID_GRADE_STATUSES = new Set(['converted', 'abandoned', 'organic']);
@@ -182,6 +187,8 @@ function syncWaActivity({
   fullText = '',
   actorName = '',
   messageId = '',
+  adReferral = null,
+  isLive = false,
   occurredAt = new Date().toISOString(),
 }) {
   if (!dir || !siteId) return false;
@@ -226,18 +233,173 @@ function syncWaActivity({
         return;
       }
       resolvedLeafId = leafId;
-      const { rootId } = service.resolveCluster(leafId);
+      const { rootId, memberIds } = service.resolveCluster(leafId);
       const targetId = rootId || leafId;
+      const clusterIds = memberIds && memberIds.length ? memberIds : [targetId];
+      const phCluster = clusterIds.map(() => '?').join(', ');
+
+      const existingSiteTp = db.prepare(`
+        SELECT first_side, first_message_at, initiated_by, initiation_channel, initiation_detail_json, initiation_locked
+        FROM crm_wa_touchpoints
+        WHERE customer_id = ? AND site_id = ?
+      `).get(leafId, siteId);
+      const existingClusterTps = db.prepare(`
+        SELECT customer_id, site_id, initiation_locked
+        FROM crm_wa_touchpoints
+        WHERE customer_id IN (${phCluster})
+          AND (
+            initiation_locked = 1
+            OR last_side IN ('in', 'out')
+            OR first_side IN ('in', 'out')
+          )
+      `).all(...clusterIds);
+      const rootInit = db.prepare(`
+        SELECT initiated_by, initiation_channel, initiated_at, initiation_site, initiation_detail_json, initiation_locked, greeting_eligible
+        FROM crm_customers
+        WHERE id = ?
+      `).get(targetId);
+
+      const normAd = normalizeAdReferralSignal(adReferral);
+      const isFirstTouchEver = Boolean(!rootInit?.initiation_locked && existingClusterTps.length === 0);
+      let firstContactClass = null;
+
+      if (!existingSiteTp || !existingSiteTp.initiation_locked) {
+        let hasPriorStoreRecord = false;
+        let priorStoreDomain = '';
+        let hasPriorPaidOrder = false;
+        let customStoreDomains = [];
+        if (cleanSide === 'in') {
+          const cutoffIso = new Date(Date.parse(iso) + 5 * 60 * 1000).toISOString();
+          const stHit = db.prepare(`
+            SELECT store_domain, first_seen_at
+            FROM crm_store_touchpoints
+            WHERE customer_id IN (${phCluster}) AND first_seen_at <= ?
+            ORDER BY first_seen_at ASC LIMIT 1
+          `).get(...clusterIds, cutoffIso);
+          const fpHit = !stHit
+            ? db.prepare(`
+                SELECT store_domain, COALESCE(first_visited_at, updated_at) AS seen_at
+                FROM crm_customer_fingerprints
+                WHERE customer_id IN (${phCluster}) AND COALESCE(first_visited_at, updated_at) <= ?
+                ORDER BY seen_at ASC LIMIT 1
+              `).get(...clusterIds, cutoffIso)
+            : null;
+          const ordHit = db.prepare(`
+            SELECT store_domain, record_kind, order_status, order_relation_type, amount
+            FROM scrm_orders_mirror
+            WHERE customer_id IN (${phCluster}) AND COALESCE(placed_at, synced_at) <= ?
+            ORDER BY COALESCE(placed_at, synced_at) ASC
+          `).all(...clusterIds, cutoffIso);
+          hasPriorPaidOrder = ordHit.some(
+            (o) => o.record_kind === 'order' && ['paid', 'partially_refunded'].includes(String(o.order_status || '').toLowerCase()) && String(o.order_relation_type || 'normal') !== 'reship' && Number(o.amount || 0) > 0
+          );
+          if (stHit || fpHit || ordHit.length > 0) {
+            hasPriorStoreRecord = true;
+            priorStoreDomain = stHit?.store_domain || fpHit?.store_domain || ordHit[0]?.store_domain || '';
+          }
+          try {
+            customStoreDomains = db.prepare(`SELECT store_domain FROM crm_stores WHERE enabled = 1`).all().map((r) => r.store_domain).filter(Boolean);
+          } catch {}
+        }
+        firstContactClass = classifyFirstContact({
+          side: cleanSide,
+          text: String(fullText || preview || ''),
+          adReferral: normAd,
+          hasPriorStoreRecord,
+          priorStoreDomain,
+          hasPriorPaidOrder,
+          customStoreDomains,
+          isLive: Boolean(isLive),
+          isFirstTouchEver,
+          isHistoryTruncated: false,
+          isExcluded: false,
+        });
+      }
 
       db.prepare(`
-        INSERT INTO crm_wa_touchpoints(customer_id, site_id, wa_chat_id, last_message_at, last_preview, last_side)
-        VALUES (?, ?, ?, ?, ?, ?)
+        INSERT INTO crm_wa_touchpoints(
+          customer_id, site_id, wa_chat_id, last_message_at, last_preview, last_side,
+          first_side, first_message_at, first_preview, initiated_by, initiation_channel, initiation_detail_json, initiation_locked
+        )
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(customer_id, site_id) DO UPDATE SET
           wa_chat_id = COALESCE(excluded.wa_chat_id, crm_wa_touchpoints.wa_chat_id),
           last_message_at = CASE WHEN excluded.last_message_at >= COALESCE(crm_wa_touchpoints.last_message_at, '') THEN excluded.last_message_at ELSE crm_wa_touchpoints.last_message_at END,
           last_preview = CASE WHEN excluded.last_preview != '' AND excluded.last_message_at >= COALESCE(crm_wa_touchpoints.last_message_at, '') THEN excluded.last_preview ELSE crm_wa_touchpoints.last_preview END,
-          last_side = CASE WHEN excluded.last_message_at >= COALESCE(crm_wa_touchpoints.last_message_at, '') THEN excluded.last_side ELSE crm_wa_touchpoints.last_side END
-      `).run(leafId, siteId, cleanChatId || null, iso, cleanPreview, cleanSide);
+          last_side = CASE WHEN excluded.last_message_at >= COALESCE(crm_wa_touchpoints.last_message_at, '') THEN excluded.last_side ELSE crm_wa_touchpoints.last_side END,
+          first_side = CASE WHEN crm_wa_touchpoints.initiation_locked = 1 THEN crm_wa_touchpoints.first_side ELSE excluded.first_side END,
+          first_message_at = CASE WHEN crm_wa_touchpoints.initiation_locked = 1 THEN crm_wa_touchpoints.first_message_at ELSE excluded.first_message_at END,
+          first_preview = CASE WHEN crm_wa_touchpoints.initiation_locked = 1 THEN crm_wa_touchpoints.first_preview ELSE excluded.first_preview END,
+          initiated_by = CASE WHEN crm_wa_touchpoints.initiation_locked = 1 THEN crm_wa_touchpoints.initiated_by ELSE excluded.initiated_by END,
+          initiation_channel = CASE WHEN crm_wa_touchpoints.initiation_locked = 1 THEN crm_wa_touchpoints.initiation_channel ELSE excluded.initiation_channel END,
+          initiation_detail_json = CASE WHEN crm_wa_touchpoints.initiation_locked = 1 THEN crm_wa_touchpoints.initiation_detail_json ELSE excluded.initiation_detail_json END,
+          initiation_locked = CASE WHEN crm_wa_touchpoints.initiation_locked = 1 THEN 1 ELSE excluded.initiation_locked END
+      `).run(
+        leafId,
+        siteId,
+        cleanChatId || null,
+        iso,
+        cleanPreview,
+        cleanSide,
+        firstContactClass ? cleanSide : (existingSiteTp?.first_side || ''),
+        firstContactClass ? iso : (existingSiteTp?.first_message_at || null),
+        firstContactClass ? cleanPreview : '',
+        firstContactClass ? firstContactClass.initiatedBy : (existingSiteTp?.initiated_by || ''),
+        firstContactClass ? firstContactClass.channel : (existingSiteTp?.initiation_channel || ''),
+        firstContactClass ? JSON.stringify(firstContactClass.detail || {}) : (existingSiteTp?.initiation_detail_json || '{}'),
+        firstContactClass ? 1 : Number(existingSiteTp?.initiation_locked || 0)
+      );
+
+      // Late CTWA adReferral enrichment on the very first message (never flips agent <-> customer)
+      if (existingSiteTp?.initiation_locked && existingSiteTp.initiation_channel === 'direct_referral' && normAd) {
+        const mergedDetail = {
+          ...safeJsonParse(existingSiteTp.initiation_detail_json, {}),
+          reason: 'ctwa_ad_referral',
+          platform: normAd.platform,
+          ...(normAd.sourceId ? { sourceId: normAd.sourceId } : {}),
+          ...(normAd.headline ? { headline: normAd.headline } : {}),
+        };
+        db.prepare(`
+          UPDATE crm_wa_touchpoints
+          SET initiation_channel = 'ctwa_ad', initiation_detail_json = ?
+          WHERE customer_id = ? AND site_id = ?
+        `).run(JSON.stringify(mergedDetail), leafId, siteId);
+      }
+
+      if (firstContactClass && !rootInit?.initiation_locked) {
+        db.prepare(`
+          UPDATE crm_customers
+          SET initiated_by = ?,
+              initiation_channel = ?,
+              initiated_at = ?,
+              initiation_site = ?,
+              initiation_detail_json = ?,
+              initiation_locked = 1,
+              greeting_eligible = ?
+          WHERE id = ? AND initiation_locked = 0
+        `).run(
+          firstContactClass.initiatedBy,
+          firstContactClass.channel,
+          iso,
+          siteId,
+          JSON.stringify(firstContactClass.detail || {}),
+          firstContactClass.greetingEligible ? 1 : 0,
+          targetId
+        );
+      } else if (rootInit?.initiation_locked && rootInit.initiation_channel === 'direct_referral' && normAd) {
+        const mergedRootDetail = {
+          ...safeJsonParse(rootInit.initiation_detail_json, {}),
+          reason: 'ctwa_ad_referral',
+          platform: normAd.platform,
+          ...(normAd.sourceId ? { sourceId: normAd.sourceId } : {}),
+          ...(normAd.headline ? { headline: normAd.headline } : {}),
+        };
+        db.prepare(`
+          UPDATE crm_customers
+          SET initiation_channel = 'ctwa_ad', initiation_detail_json = ?
+          WHERE id = ?
+        `).run(JSON.stringify(mergedRootDetail), targetId);
+      }
 
       db.prepare(`UPDATE crm_customers SET wa_status = 'registered', updated_at = CASE WHEN ? > updated_at THEN ? ELSE updated_at END WHERE id = ?`).run(iso, iso, leafId);
 
@@ -406,6 +568,22 @@ function syncSiteCustomers({ dir, siteId, customers, actorName = '' }) {
             .run(nextWa, safeTier, up.customerId);
         }
         const { rootId } = service.resolveCluster(up.customerId);
+        // Upgrade direct_referral -> ctwa_ad when subsite doc carries Meta CTWA adReferral (e.g. @lid mapped after first hook)
+        const docAdRef = normalizeAdReferralSignal(c.adReferral);
+        if (rootId && docAdRef) {
+          const curInit = db.prepare(`SELECT initiation_channel, initiation_detail_json FROM crm_customers WHERE id = ?`).get(rootId);
+          if (curInit && curInit.initiation_channel === 'direct_referral') {
+            const merged = {
+              ...safeJsonParse(curInit.initiation_detail_json, {}),
+              reason: 'ctwa_ad_referral',
+              platform: docAdRef.platform,
+              ...(docAdRef.sourceId ? { sourceId: docAdRef.sourceId } : {}),
+              ...(docAdRef.headline ? { headline: docAdRef.headline } : {}),
+            };
+            db.prepare(`UPDATE crm_customers SET initiation_channel = 'ctwa_ad', initiation_detail_json = ? WHERE id = ?`).run(JSON.stringify(merged), rootId);
+            db.prepare(`UPDATE crm_wa_touchpoints SET initiation_channel = 'ctwa_ad', initiation_detail_json = ? WHERE customer_id = ? AND site_id = ? AND initiation_channel = 'direct_referral'`).run(JSON.stringify(merged), up.customerId, siteId);
+          }
+        }
         if (rootId && cleanSiteId) {
           const rawName = rawCustName;
           const phoneDigits = String(normPhone || '').replace(/\D/g, '');
@@ -452,7 +630,15 @@ function loadCrmGradeOverlay(dir) {
   try {
     db = new DatabaseSync(crmPath, { readOnly: true });
     db.exec('PRAGMA busy_timeout = 3000');
-    const customers = db.prepare(`SELECT id, primary_phone, primary_email, tier, customer_status, legacy_site, legacy_customer_id FROM crm_customers`).all();
+    const custColSet = new Set(db.prepare(`PRAGMA table_info(crm_customers)`).all().map((c) => c.name));
+    const hasInitCols = custColSet.has('initiated_by') && custColSet.has('initiation_channel');
+    const customers = db.prepare(
+      hasInitCols
+        ? `SELECT id, primary_phone, primary_email, tier, customer_status, legacy_site, legacy_customer_id,
+                  initiated_by, initiation_channel, initiated_at, initiation_site, greeting_eligible, initiation_detail_json
+           FROM crm_customers`
+        : `SELECT id, primary_phone, primary_email, tier, customer_status, legacy_site, legacy_customer_id FROM crm_customers`
+    ).all();
     if (!customers.length) return null;
 
     const links = db.prepare(`SELECT primary_customer_id, linked_customer_id FROM crm_identity_links WHERE unlinked_at IS NULL`).all();
@@ -579,7 +765,16 @@ function loadCrmGradeOverlay(dir) {
       }
       return m.get(sid);
     };
-    const waRowsAll = db.prepare(`SELECT customer_id, site_id, legacy_customer_id, wa_chat_id, last_message_at, last_side FROM crm_wa_touchpoints`).all();
+    const waColSet = new Set(db.prepare(`PRAGMA table_info(crm_wa_touchpoints)`).all().map((c) => c.name));
+    const hasWaInitCols = waColSet.has('initiated_by') && waColSet.has('initiation_channel');
+    const waRowsAll = db.prepare(
+      hasWaInitCols
+        ? `SELECT customer_id, site_id, legacy_customer_id, wa_chat_id, last_message_at, last_side,
+                  first_message_at, initiated_by, initiation_channel, initiation_detail_json
+           FROM crm_wa_touchpoints`
+        : `SELECT customer_id, site_id, legacy_customer_id, wa_chat_id, last_message_at, last_side FROM crm_wa_touchpoints`
+    ).all();
+    const siteInitByRoot = new Map();
     for (const w of waRowsAll) {
       const rId = findRoot(w.customer_id);
       const e = ensureCo(rId, w.site_id);
@@ -588,6 +783,26 @@ function loadCrmGradeOverlay(dir) {
       if (w.last_message_at && (!e.lastMessageAt || Date.parse(w.last_message_at) > Date.parse(e.lastMessageAt))) {
         e.lastMessageAt = w.last_message_at;
         e.lastSide = w.last_side || '';
+      }
+      if (hasWaInitCols && (w.initiated_by || w.initiation_channel)) {
+        const sLow = normalizeMediaBuyer(w.site_id || '').toLowerCase();
+        const sCanon = sLow === 'mangguo' ? 'mango' : sLow;
+        if (sCanon) {
+          if (!siteInitByRoot.has(rId)) siteInitByRoot.set(rId, {});
+          const prevSiteInit = siteInitByRoot.get(rId)[sCanon];
+          const curTs = Date.parse(w.first_message_at || '') || 0;
+          const prevTs = Date.parse(prevSiteInit?.initiatedAt || '') || 0;
+          if (!prevSiteInit || (curTs > 0 && (prevTs === 0 || curTs < prevTs))) {
+            siteInitByRoot.get(rId)[sCanon] = formatInitiationOutput({
+              initiatedBy: w.initiated_by,
+              channel: w.initiation_channel,
+              initiatedAt: w.first_message_at || null,
+              siteId: sCanon,
+              greetingEligible: Boolean(safeJsonParse(w.initiation_detail_json, {}).isLive && safeJsonParse(w.initiation_detail_json, {}).isFirstTouchEver && w.initiated_by === 'customer'),
+              detail: safeJsonParse(w.initiation_detail_json, {}),
+            });
+          }
+        }
       }
     }
     for (const tp of db.prepare(`SELECT customer_id, store_id, media_buyer FROM crm_store_touchpoints`).all()) {
@@ -617,7 +832,24 @@ function loadCrmGradeOverlay(dir) {
       }
       const customerStatus = explicitSt || (paidRoots.has(rId) ? 'converted' : abandRoots.has(rId) ? 'abandoned' : '');
       const coAgents = coMapByRoot.has(rId) ? [...coMapByRoot.get(rId).values()] : [];
-      gradeByRoot.set(rId, { customerId: rId, tier, customerStatus, coAgents });
+      let initiation = null;
+      if (hasInitCols) {
+        const initSource = [root, ...members]
+          .filter((m) => m && (m.initiated_by || m.initiation_channel))
+          .sort((a, b) => (Date.parse(a.initiated_at || '') || Number.MAX_SAFE_INTEGER) - (Date.parse(b.initiated_at || '') || Number.MAX_SAFE_INTEGER))[0];
+        if (initSource) {
+          initiation = formatInitiationOutput({
+            initiatedBy: initSource.initiated_by,
+            channel: initSource.initiation_channel,
+            initiatedAt: initSource.initiated_at || null,
+            siteId: initSource.initiation_site || '',
+            greetingEligible: Boolean(initSource.greeting_eligible),
+            detail: safeJsonParse(initSource.initiation_detail_json, {}),
+          });
+        }
+      }
+      const siteInitiations = siteInitByRoot.get(rId) || {};
+      gradeByRoot.set(rId, { customerId: rId, tier, customerStatus, coAgents, initiation, siteInitiations });
     }
 
     const byPhone = new Map();
@@ -769,6 +1001,9 @@ function applyCrmGradeOverlay(list, overlay, siteId = '', opts = {}) {
     c.tier = g.tier;
     c.customerStatus = g.customerStatus;
     c._crmId = g.customerId;
+    c._crmInitiation = (isolateCrossAgent && selfCanon)
+      ? (g.siteInitiations?.[selfCanon] || (g.initiation?.siteId && normalizeMediaBuyer(g.initiation.siteId).toLowerCase() === selfCanon ? g.initiation : null))
+      : (g.initiation || (selfCanon && g.siteInitiations?.[selfCanon]) || null);
     c._crmCoAgents = isolateCrossAgent
       ? []
       : (Array.isArray(g.coAgents)

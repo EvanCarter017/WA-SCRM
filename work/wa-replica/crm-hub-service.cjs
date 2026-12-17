@@ -7,6 +7,7 @@ const { withTransaction } = require('./crm-hub-db.cjs');
 const { createCrmEmailService } = require('./crm-email-service.cjs');
 const piiGuard = require('./pii-guard.cjs');
 const avatarVault = require('./crm-avatar-vault.cjs');
+const { formatInitiationOutput } = require('./crm-initiation.cjs');
 const {
   normalizeMediaBuyer,
   loadExcludedPhoneSet,
@@ -4562,6 +4563,65 @@ function createCrmHubService(db, opts = {}) {
     return false;
   }
 
+  function resolveClusterInitiation({ root, members = [], waTps = [], isCrossIsolated = false, selfSite = '' } = {}) {
+    const cleanSelf = normalizeMediaBuyer(selfSite || '').toLowerCase();
+    const selfCanon = cleanSelf === 'mangguo' ? 'mango' : cleanSelf;
+    const normSite = (s) => {
+      const low = normalizeMediaBuyer(s || '').toLowerCase();
+      return low === 'mangguo' ? 'mango' : low;
+    };
+    const fromWaRow = (w) => {
+      if (!w || (!w.initiated_by && !w.initiation_channel)) return null;
+      const detail = safeJsonParse(w.initiation_detail_json, {});
+      return formatInitiationOutput({
+        initiatedBy: w.initiated_by,
+        channel: w.initiation_channel,
+        initiatedAt: w.first_message_at || null,
+        siteId: w.site_id || '',
+        greetingEligible: Boolean(detail.isLive && detail.isFirstTouchEver && w.initiated_by === 'customer'),
+        detail,
+      });
+    };
+    const fromCustRow = (m) => {
+      if (!m || (!m.initiated_by && !m.initiation_channel)) return null;
+      return formatInitiationOutput({
+        initiatedBy: m.initiated_by,
+        channel: m.initiation_channel,
+        initiatedAt: m.initiated_at || null,
+        siteId: m.initiation_site || '',
+        greetingEligible: Boolean(m.greeting_eligible),
+        detail: safeJsonParse(m.initiation_detail_json, {}),
+      });
+    };
+    const byEarliest = (a, b) => (parseIsoMs(a?.initiatedAt) || Number.MAX_SAFE_INTEGER) - (parseIsoMs(b?.initiatedAt) || Number.MAX_SAFE_INTEGER);
+
+    if (isCrossIsolated && selfCanon) {
+      const myWaInits = (Array.isArray(waTps) ? waTps : [])
+        .filter((w) => normSite(w.site_id) === selfCanon)
+        .map(fromWaRow)
+        .filter(Boolean)
+        .sort(byEarliest);
+      if (myWaInits.length) return myWaInits[0];
+      const myCustInits = [root, ...(Array.isArray(members) ? members : [])]
+        .filter((m) => m && normSite(m.initiation_site) === selfCanon)
+        .map(fromCustRow)
+        .filter(Boolean)
+        .sort(byEarliest);
+      return myCustInits[0] || null;
+    }
+
+    const custInits = [root, ...(Array.isArray(members) ? members : [])]
+      .map(fromCustRow)
+      .filter(Boolean)
+      .sort(byEarliest);
+    if (custInits.length) return custInits[0];
+    const waInits = (Array.isArray(waTps) ? waTps : [])
+      .map(fromWaRow)
+      .filter(Boolean)
+      .sort(byEarliest);
+    return waInits[0] || null;
+  }
+
   function getCustomer360(customerId, user) {
     if (!canUserAccessCustomer(user, customerId)) {
       throw Object.assign(new Error('Forbidden: no touchpoint access to this customer'), { status: 403 });
@@ -4786,10 +4846,18 @@ function createCrmHubService(db, opts = {}) {
       lastContactAt: showLastContact ? lastContactRow.last_contact_at : null,
       ...(() => {
         const primaryAttr = pickPrimaryAttribution(fingerprints);
+        const initiation = resolveClusterInitiation({
+          root,
+          members,
+          waTps: waTouchpoints,
+          isCrossIsolated: vm.isCrossIsolated,
+          selfSite: user?.site || user?.username || '',
+        });
         return {
           sourceChannel: primaryAttr?.channel || '',
           attributionSummary: primaryAttr?.summary || '',
           attribution: primaryAttr || null,
+          initiation,
         };
       })(),
       stores: (() => {
@@ -4823,6 +4891,10 @@ function createCrmHubService(db, opts = {}) {
         lastMessageAt: w.last_message_at,
         lastPreview: vm.bodyMasking ? piiGuard.maskBodyText(w.last_preview) : w.last_preview,
         lastSide: w.last_side,
+        firstSide: w.first_side || '',
+        firstMessageAt: w.first_message_at || null,
+        initiatedBy: w.initiated_by || '',
+        initiationChannel: w.initiation_channel || '',
         canSendDirect: user.role === 'agent' ? w.site_id === user.site : false,
       })),
       waAvatarChat: (() => {
@@ -4929,6 +5001,8 @@ function createCrmHubService(db, opts = {}) {
     const statusFilter = String(filters.customerStatus || 'all').trim();
     const tagFilter = String(filters.tag || '').trim().toLowerCase();
     const channelFilter = String(filters.channel || 'all').trim();
+    const initiatedByFilter = String(filters.initiatedBy || 'all').trim();
+    const initiationChannelFilter = String(filters.initiationChannel || 'all').trim();
 
     if (vm.isCrossIsolated && filterKind === 'cross_store') {
       return { items: [], total: 0 };
@@ -4963,7 +5037,7 @@ function createCrmHubService(db, opts = {}) {
       const members = db.prepare(`SELECT * FROM crm_customers WHERE id IN (${ph})`).all(...memberIds);
       const allTouchpoints = db.prepare(`SELECT * FROM crm_store_touchpoints WHERE customer_id IN (${ph})`).all(...memberIds);
       const allFingerprints = db.prepare(`SELECT * FROM crm_customer_fingerprints WHERE customer_id IN (${ph}) ORDER BY updated_at DESC`).all(...memberIds);
-      const allWaTps = db.prepare(`SELECT site_id, wa_chat_id, legacy_customer_id, last_message_at, last_preview, last_side FROM crm_wa_touchpoints WHERE customer_id IN (${ph}) ORDER BY last_message_at DESC`).all(...memberIds);
+      const allWaTps = db.prepare(`SELECT site_id, wa_chat_id, legacy_customer_id, last_message_at, last_preview, last_side, first_side, first_message_at, initiated_by, initiation_channel, initiation_detail_json FROM crm_wa_touchpoints WHERE customer_id IN (${ph}) ORDER BY last_message_at DESC`).all(...memberIds);
       const allActiveTodos = db.prepare(`SELECT * FROM crm_todos WHERE customer_id IN (${ph}) AND status = 'active'`).all(...memberIds);
       const allOrderRows = db.prepare(`SELECT oms_order_id, store_id, media_buyer, order_number, order_status, order_relation_type, fulfillment_status, record_kind, converted_order_id, amount, refunded_amount, items_json, shipments_json, shipping_address_json, placed_at FROM scrm_orders_mirror WHERE customer_id IN (${ph}) ORDER BY COALESCE(placed_at, synced_at) DESC`).all(...memberIds);
 
@@ -5118,6 +5192,24 @@ function createCrmHubService(db, opts = {}) {
       }
       if (tagFilter && !tags.some((t) => String(t).toLowerCase().includes(tagFilter))) continue;
 
+      const initiation = resolveClusterInitiation({
+        root,
+        members,
+        waTps,
+        isCrossIsolated: vm.isCrossIsolated,
+        selfSite: user?.site || user?.username || '',
+      });
+      if (initiatedByFilter && initiatedByFilter !== 'all') {
+        if (initiatedByFilter === 'none') {
+          if (initiation) continue;
+        } else if (initiation?.initiatedBy !== initiatedByFilter) {
+          continue;
+        }
+      }
+      if (initiationChannelFilter && initiationChannelFilter !== 'all') {
+        if (initiation?.channel !== initiationChannelFilter) continue;
+      }
+
       const shipName = extractBestShippingName(orderRows.length ? orderRows : allOrderRows);
       const displayName = vm.isMasked
         ? piiGuard.maskDisplayName(root.name, { aliasName: myProf?.aliasName, firstName: root.first_name, lastName: root.last_name, shippingName: shipName, fallbackPhone: phones[0], fallbackEmail: emails[0] })
@@ -5245,6 +5337,7 @@ function createCrmHubService(db, opts = {}) {
         mediaBuyerLabel: mediaBuyers.join(' / '),
         sourceChannel,
         attributionSummary,
+        initiation,
         attribution: primaryAttr ? {
           channel: primaryAttr.channel,
           source: primaryAttr.source,

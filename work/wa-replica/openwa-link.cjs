@@ -1349,16 +1349,27 @@ function create({ dir, siteId, site, now = () => Date.now(), sync = { every: SYN
         if (sync.every > 0 && isGroupChatId(msgChat) && !(await store.chat(row.id, msgChat))) syncSoon(row.id);
         if (msgChat && !isGroupChatId(msgChat)) {
           const rawMsgText = String(data.body || data.text || data.caption || (data.media ? `[${data.media.mimetype || 'media'}]` : ''));
+          const hookAdRef = normalizeAdReferral(data.adReferral || data.referral || data.ctwaContext);
+          let resolvedHookPhone = String(data.senderPhone || '').trim();
+          if (!resolvedHookPhone && msgChat.endsWith('@lid')) {
+            try {
+              const knownChat = await store.chat(row.id, msgChat);
+              if (knownChat?.phone) resolvedHookPhone = String(knownChat.phone).trim();
+            } catch {}
+          }
           syncWaActivity({
             dir,
             siteId,
             chatId: msgChat,
+            phone: resolvedHookPhone,
             name: data.fromMe ? '' : String(data.pushName || data.notifyName || data.senderName || ''),
             side: data.fromMe ? 'out' : 'in',
             preview: rawMsgText,
             fullText: rawMsgText,
             actorName: siteId,
             messageId: data.id ? String(data.id) : '',
+            adReferral: hookAdRef,
+            isLive: true,
             occurredAt: at,
           });
         }
@@ -1618,6 +1629,7 @@ function create({ dir, siteId, site, now = () => Date.now(), sync = { every: SYN
           fullText: text,
           actorName: actor?.name || actor?.username || siteId,
           messageId: outcome.messageId,
+          isLive: true,
           occurredAt: new Date(outcome.timestamp).toISOString(),
         });
         console.log(`wa send ok account=${row.id} chars=${wireText.length}${quoteId ? ' reply=1' : ''}${mentionJids.length ? ' mentions=' + mentionJids.length : ''}`);
@@ -1681,6 +1693,7 @@ function create({ dir, siteId, site, now = () => Date.now(), sync = { every: SYN
           preview: caption || `[文件] ${name || type}`,
           actorName: actor?.name || actor?.username || siteId,
           messageId: outcome.messageId,
+          isLive: true,
           occurredAt: new Date(outcome.timestamp).toISOString(),
         });
         console.log(`wa send ok account=${row.id} file=${type} bytes=${bytes.length}`);
@@ -1872,6 +1885,7 @@ function create({ dir, siteId, site, now = () => Date.now(), sync = { every: SYN
           preview: '[贴图]',
           actorName: actor?.name || actor?.username || siteId,
           messageId: outcome.messageId,
+          isLive: true,
           occurredAt: new Date(outcome.timestamp).toISOString(),
         });
         console.log(`wa send ok account=${row.id} file=sticker bytes=${bytes.length}${quoteId ? ' reply=1' : ''}`);
@@ -2845,6 +2859,7 @@ function create({ dir, siteId, site, now = () => Date.now(), sync = { every: SYN
           fullText: cur.text,
           actorName: actor?.name || actor?.username || cur.created_by || siteId,
           messageId: outcome.messageId,
+          isLive: true,
           occurredAt: new Date(outcome.timestamp).toISOString(),
         });
         await store.addEvent({

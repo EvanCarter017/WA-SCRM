@@ -392,6 +392,8 @@ function createCrmHubApi({ dir, site, options = {} }) {
             tier: urlObj.searchParams.get('tier') || 'all',
             customerStatus: urlObj.searchParams.get('customerStatus') || 'all',
             channel: urlObj.searchParams.get('channel') || 'all',
+            initiatedBy: urlObj.searchParams.get('initiatedBy') || 'all',
+            initiationChannel: urlObj.searchParams.get('initiationChannel') || 'all',
             tag: urlObj.searchParams.get('tag') || '',
             q: urlObj.searchParams.get('q') || '',
           },

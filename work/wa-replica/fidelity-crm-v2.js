@@ -71,6 +71,42 @@
     abandoned: '弃单',
     organic: '自然线索',
   };
+  const INITIATION_FILTER_DEFS = [
+    ['all', '全部建联方式'],
+    ['customer', '客户主动进线（全部）'],
+    ['ctwa_ad', '├ 广告主动进线'],
+    ['storefront_wa', '├ 独立站主动来加'],
+    ['direct_referral', '└ 自然 / 推荐来加'],
+    ['agent_outreach', '客服主动触达'],
+    ['system_noise', '系统 / 噪音'],
+    ['unknown_history', '历史不可考'],
+  ];
+  const INITIATION_LABEL_MAP = {
+    customer: '客户主动进线',
+    ctwa_ad: '广告主动进线',
+    storefront_wa: '独立站主动来加',
+    direct_referral: '自然/推荐来加',
+    agent_outreach: '客服主动触达',
+    system_noise: '系统/噪音',
+    unknown_history: '历史不可考',
+  };
+  function initiationPillHtml(init, compact = true) {
+    if (!init || (!init.initiatedBy && !init.channel)) return '';
+    const tone = String(init.tone || 'unknown').replace(/[^a-z0-9_-]/gi, '');
+    const text = compact ? (init.shortLabel || init.label || '') : (init.label || init.shortLabel || '');
+    if (!text) return '';
+    const atStr = init.initiatedAt ? ` · 首次建联 ${fmtTime(init.initiatedAt)}` : '';
+    const greetNote = init.greetingEligible
+      ? ' · 符合新客自动开场白条件'
+      : (init.initiatedBy === 'customer' ? ' · 存量/老客不重复触发开场白' : ' · 不触发自动开场白');
+    return `<span class="crm2-init-pill is-${esc(tone)}" data-crm2-init-channel="${esc(init.channel || '')}" title="${esc((init.label || text) + atStr + greetNote)}">${esc(text)}</span>`;
+  }
+  function matchesInitiationFilter(c, filterVal) {
+    if (!filterVal || filterVal === 'all') return true;
+    const init = c?.initiation;
+    if (filterVal === 'customer') return init?.initiatedBy === 'customer';
+    return init?.channel === filterVal;
+  }
   const TIERS = ['S', 'A', 'B', 'C', 'D'];
   const RANK_ORDER = { S: 0, A: 1, B: 2, C: 3, D: 4, '': 4 };
   const RANK_META = {
@@ -117,6 +153,7 @@
     tier: 'all',
     customerStatus: 'all',
     channel: 'all',
+    initiationFilter: 'all',
     storeId: '',
     q: '',
     sort: 'default', // 'default' | 'tier_asc' | 'spent_desc' | 'orders_desc' | 'last_visit_desc' | 'first_visit_desc' | 'last_contact_desc' | 'name_asc'
@@ -929,6 +966,7 @@
       if (state.storeId && !(c.storeIds || []).includes(state.storeId)) return false;
       if (state.channel === 'whatsapp' && !(c.phones || []).length) return false;
       if (state.channel === 'email_only' && !c.isEmailOnly) return false;
+      if (state.initiationFilter && state.initiationFilter !== 'all' && !matchesInitiationFilter(c, state.initiationFilter)) return false;
       if (state.tier && state.tier !== 'all') {
         const effTier = normTier(c.tier);
         if (effTier !== (state.tier === 'none' ? 'D' : state.tier)) return false;
@@ -1037,11 +1075,12 @@
         tier: normTier(c.tier),
         customerStatus: STATUS_DEFS.some(([id]) => id === c.customerStatus) ? c.customerStatus : '',
         coAgents: Array.isArray(c.coAgents) ? c.coAgents : [],
+        initiation: c.initiation || null,
         isPr: crmCustomerIsPr(c),
         crmLanguage: String(c.language || '').trim(),
       };
       byId.set(c.id, entry);
-      sigParts.push(`${c.id}:${entry.tier}:${entry.customerStatus}:${entry.isPr ? 'PR' : ''}:${entry.crmLanguage}:${entry.coAgents.map((a) => a.siteId).join(',')}`);
+      sigParts.push(`${c.id}:${entry.tier}:${entry.customerStatus}:${entry.initiation?.channel || ''}:${entry.isPr ? 'PR' : ''}:${entry.crmLanguage}:${entry.coAgents.map((a) => a.siteId).join(',')}`);
       for (const p of [c.primaryPhone, ...(c.phones || [])]) {
         const d = phoneDigitsOf(p);
         if (d.length >= 7) byDigits.set(d, entry);
@@ -2861,6 +2900,7 @@
                 ${rankButtonHtml(c, 'lg')}
                 <h3>${esc(c.name || '未命名客户')}</h3>
                 ${statusPillBtnHtml(c)}
+                ${initiationPillHtml(c.initiation, true)}
               </div>
               ${namePartsHtml(c, 'hero')}
               <div class="crm2-hero-sub">
@@ -3111,6 +3151,11 @@
             <div class="crm2-atomic-item"><span>地址</span><strong>${esc(addrLine || '未采集')}</strong></div>
             <div class="crm2-atomic-item"><span>邮编</span><strong>${esc(postalCode || '未采集')}</strong></div>
             <div class="crm2-atomic-item"><span>进站时间</span><strong>首访：${esc(fmtTime(firstVisitIso))}${lastVisitIso ? ' · 复访：' + esc(fmtTime(lastVisitIso)) : ''}</strong></div>
+            <div class="crm2-atomic-item" data-crm2-initiation-info>
+              <span>首次建联</span>
+              <strong>${c.initiation ? `${initiationPillHtml(c.initiation, false)}${c.initiation.initiatedAt ? ` <small class="crm2-muted">${esc(fmtTime(c.initiation.initiatedAt))}</small>` : ''}` : '暂未建联'}</strong>
+              ${c.initiation ? `<div class="crm2-muted" style="font-size:11.5px;margin-top:2px">${c.initiation.greetingEligible ? '实时新客首条主动进线 · 符合后续自动开场白条件' : (c.initiation.initiatedBy === 'customer' ? '存量/老客或非首触 · 自动开场白将自动跳过' : (c.initiation.channel === 'system_noise' ? '已识别为系统/非客户噪音 · 已屏蔽' : '客服主动触达或超长历史会话 · 不触发自动开场白'))}</div>` : ''}
+            </div>
             <div class="crm2-atomic-item"><span>最近人工联系</span><strong>${esc(lastContactText)}</strong></div>
           </div>
           <div class="crm2-meta-row">
@@ -4096,6 +4141,7 @@
       state.tier !== 'all' ||
       state.customerStatus !== 'all' ||
       state.channel !== 'all' ||
+      state.initiationFilter !== 'all' ||
       Boolean(state.storeId) ||
       Boolean(state.q)
     );
@@ -4163,6 +4209,9 @@
             <option value="all" ${state.channel === 'all' ? 'selected' : ''}>全部渠道</option>
             <option value="whatsapp" ${state.channel === 'whatsapp' ? 'selected' : ''}>有手机 / WA</option>
             <option value="email_only" ${state.channel === 'email_only' ? 'selected' : ''}>仅邮箱</option>
+          </select>
+          <select class="crm2-select crm2-main-init" data-crm2-main-init aria-label="按首次建联方式筛选">
+            ${INITIATION_FILTER_DEFS.map(([id, lbl]) => `<option value="${id}" ${state.initiationFilter === id ? 'selected' : ''}>${esc(lbl)}</option>`).join('')}
           </select>
           <select class="crm2-select crm2-main-sort" data-crm2-main-sort aria-label="排序方式">${sortOpts}</select>
           <div class="crm2-seg" role="group" aria-label="切换表格视图">
@@ -4296,6 +4345,7 @@
       pills.push(['store', `站点：${state.storeId}${st?.mediaBuyerLabel ? ' ' + st.mediaBuyerLabel : ''}`]);
     }
     if (state.channel !== 'all') pills.push(['channel', `渠道：${state.channel === 'whatsapp' ? '有手机/WA' : '仅邮箱'}`]);
+    if (state.initiationFilter !== 'all') pills.push(['init', `建联：${INITIATION_LABEL_MAP[state.initiationFilter] || state.initiationFilter}`]);
     if (state.q) pills.push(['q', `搜索：${state.q.slice(0, 18)}`]);
 
     document.querySelectorAll('[data-crm2-reset-btn], [data-crm2-main-reset]').forEach((b) => {
@@ -4312,6 +4362,7 @@
           if (k === 'cstatus') state.customerStatus = 'all';
           if (k === 'store') state.storeId = '';
           if (k === 'channel') state.channel = 'all';
+          if (k === 'init') state.initiationFilter = 'all';
           if (k === 'q') { state.q = ''; state.serverQueryKey = ''; state.serverQueryIds = null; }
           if (panel) syncToolbarControls(panel);
           applyLocalFiltersAndSort(true);
@@ -4342,6 +4393,7 @@
     const st = container.querySelector('[data-crm2-main-store]'); if (st) st.value = state.storeId;
     const cs = container.querySelector('[data-crm2-main-cstatus]'); if (cs) cs.value = state.customerStatus;
     const ch = container.querySelector('[data-crm2-main-channel]'); if (ch) ch.value = state.channel;
+    const ini = container.querySelector('[data-crm2-main-init]'); if (ini) ini.value = state.initiationFilter;
     const so = container.querySelector('[data-crm2-main-sort]'); if (so) so.value = state.sort;
     container.querySelectorAll('[data-crm2-tier]').forEach((x) => x.classList.toggle('active', x.dataset.crm2Tier === state.tier));
     container.querySelectorAll('[data-crm2-main-filter]').forEach((x) => x.classList.toggle('active', x.dataset.crm2MainFilter === state.filter));
@@ -4400,6 +4452,10 @@
       state.channel = e.target.value;
       applyLocalFiltersAndSort(true);
     });
+    container.querySelector('[data-crm2-main-init]')?.addEventListener('change', (e) => {
+      state.initiationFilter = e.target.value;
+      applyLocalFiltersAndSort(true);
+    });
     container.querySelector('[data-crm2-main-sort]')?.addEventListener('change', (e) => {
       state.sort = e.target.value;
       applyLocalFiltersAndSort(true);
@@ -4423,6 +4479,7 @@
       state.tier = 'all';
       state.customerStatus = 'all';
       state.channel = 'all';
+      state.initiationFilter = 'all';
       state.storeId = '';
       state.q = '';
       state.sort = 'default';
@@ -4612,6 +4669,7 @@
             });
           }
           const badgeHtml = [
+            initiationPillHtml(c.initiation, true),
             !crossIso && c.isCrossStore ? '<span class="crm2-pill is-cross">跨站</span>' : '',
             c.isEmailOnly ? '<span class="crm2-pill is-email-sm">仅邮箱</span>' : '',
             ...badges.map((b) => `<span class="crm2-pill is-${esc(b.kind)}">${esc(b.text)}</span>`),
@@ -9386,6 +9444,8 @@
       ph.setAttribute('aria-hidden', 'true');
       ph.textContent = img.dataset.thumbCode || 'SKU';
       img.replaceWith(ph);
+    } else if (img?.tagName === 'IMG' && img.classList?.contains('openwa-avatar') && img.closest('#master, #crm2-drawer')) {
+      img.remove();
     }
   }, true);
 
