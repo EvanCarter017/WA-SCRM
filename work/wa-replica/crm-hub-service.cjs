@@ -14,6 +14,11 @@ const {
   isExcludedPhone,
   normalizeDomain,
   normalizeEmail,
+  isTrailingPlusEmail,
+  canonicalizeEmail,
+  emailsCanonicallyMatch,
+  findEmailIdentityMatches,
+  findBestEmailCustomerId,
   normalizePhone,
   normalizeOrderNumberKey,
   normalizeAttribution,
@@ -1717,10 +1722,13 @@ function createCrmHubService(db, opts = {}) {
     tags,
     siteIdForWa,
     waChatId,
+    preferIncomingEmail = false,
     nowIso = new Date().toISOString(),
   }) {
     const normPhone = normalizePhone(phone);
-    const normEmail = normalizeEmail(email);
+    const rawNormEmail = normalizeEmail(email);
+    const trailingPlusEmail = isTrailingPlusEmail(rawNormEmail);
+    const normEmail = trailingPlusEmail ? canonicalizeEmail(rawNormEmail) : rawNormEmail;
     const store = resolveStore(storeId, storeDomain);
     const normMediaBuyer = normalizeMediaBuyer(mediaBuyer) || store.mediaBuyer || '';
     const cleanStoreCid = storeCustomerId ? String(storeCustomerId).trim() : null;
@@ -1733,7 +1741,7 @@ function createCrmHubService(db, opts = {}) {
     };
 
     const byPhone = findById('phone', normPhone);
-    const byEmail = findById('email', normEmail);
+    const byEmail = findBestEmailCustomerId(db, normEmail);
     const byStoreCid = findById('store_cid', storeCidKey);
 
     let targetId = byPhone || byEmail || byStoreCid || null;
@@ -1809,17 +1817,41 @@ function createCrmHubService(db, opts = {}) {
     } else {
       const existing = db.prepare(`SELECT * FROM crm_customers WHERE id = ?`).get(targetId);
       const mergedTags = Array.from(new Set([...safeJsonParse(existing.tags_json, []), ...incomingTags]));
+      let nextPrimaryEmail = existing.primary_email || null;
+      if (!nextPrimaryEmail && normEmail) {
+        nextPrimaryEmail = normEmail;
+      } else if (nextPrimaryEmail && normEmail && !trailingPlusEmail && nextPrimaryEmail !== normEmail) {
+        const existingNorm = normalizeEmail(nextPrimaryEmail);
+        if (existingNorm && emailsCanonicallyMatch(existingNorm, normEmail)) {
+          const existingLocal = existingNorm.split('@')[0];
+          const incomingLocal = normEmail.split('@')[0];
+          const extendsPlusTag =
+            incomingLocal.includes('+') &&
+            incomingLocal.length > existingLocal.length &&
+            (existingLocal.includes('+') ? incomingLocal.startsWith(existingLocal) : incomingLocal.startsWith(`${existingLocal}+`));
+          if (isTrailingPlusEmail(existingNorm) || preferIncomingEmail || extendsPlusTag) {
+            nextPrimaryEmail = normEmail;
+          }
+        }
+      }
+      const existingNameIsEmailPlaceholder = Boolean(
+        existing.name && (
+          existing.name === existing.primary_email ||
+          (existing.primary_email && emailsCanonicallyMatch(existing.name, existing.primary_email)) ||
+          (normEmail && emailsCanonicallyMatch(existing.name, normEmail))
+        )
+      );
       const nextName =
-        displayName && (!existing.name || existing.name === existing.primary_phone || existing.name === existing.primary_email || isAnonymousPlaceholderName(existing.name, existing.id))
+        displayName && (!existing.name || existing.name === existing.primary_phone || existingNameIsEmailPlaceholder || isAnonymousPlaceholderName(existing.name, existing.id))
           ? displayName
-          : existing.name || displayName;
+          : (existingNameIsEmailPlaceholder && nextPrimaryEmail ? nextPrimaryEmail : (existing.name || displayName));
       db.prepare(`
         UPDATE crm_customers SET
           name = ?,
           first_name = COALESCE(?, first_name),
           last_name = COALESCE(?, last_name),
           primary_phone = COALESCE(primary_phone, ?),
-          primary_email = COALESCE(primary_email, ?),
+          primary_email = ?,
           birthday = COALESCE(?, birthday),
           language = COALESCE(?, language),
           address_json = COALESCE(?, address_json),
@@ -1833,7 +1865,7 @@ function createCrmHubService(db, opts = {}) {
         firstName ? String(firstName).trim() : null,
         lastName ? String(lastName).trim() : null,
         normPhone,
-        normEmail,
+        nextPrimaryEmail,
         birthday || null,
         language ? String(language).trim() : null,
         address ? JSON.stringify(address) : null,
@@ -2059,7 +2091,7 @@ function createCrmHubService(db, opts = {}) {
         }
       }
       if (normEmail) {
-        for (const r of db.prepare(`SELECT customer_id FROM crm_customer_identities WHERE kind = 'email' AND normalized_value = ?`).all(normEmail)) {
+        for (const r of findEmailIdentityMatches(db, normEmail)) {
           matchedIds.add(resolveCluster(r.customer_id).rootId);
         }
       }
@@ -2469,9 +2501,9 @@ function createCrmHubService(db, opts = {}) {
       const txt = String(tl.detail || '');
       const ems = (txt.match(emailRe) || []).map((x) => normalizeEmail(x)).filter((x) => x && !OWN_BRAND_EMAIL_RE.test(x));
       for (const em of ems) {
-        const hit = db.prepare(`SELECT customer_id FROM crm_customer_identities WHERE kind = 'email' AND normalized_value = ?`).get(em);
-        if (hit?.customer_id) {
-          const cr = resolveCluster(hit.customer_id).rootId;
+        const hitCid = findBestEmailCustomerId(db, em);
+        if (hitCid) {
+          const cr = resolveCluster(hitCid).rootId;
           offer(cr, 96, `聊天提及邮箱命中该档案`, 'timeline_email');
         }
       }
@@ -3110,6 +3142,7 @@ function createCrmHubService(db, opts = {}) {
           name: incomingName || (!hasIdentity && isPaidReal ? `${ANON_PAID_NAME_PREFIX}${ordNum}` : ''),
           address: order.shippingAddress || null,
           mediaBuyer: normalizeMediaBuyer(order.mediaBuyer) || store.mediaBuyer,
+          preferIncomingEmail: Boolean(isPaidReal),
           nowIso,
         });
         cid = resolved.customerId;
@@ -5421,7 +5454,7 @@ function createCrmHubService(db, opts = {}) {
       cid = db.prepare(`SELECT customer_id FROM crm_customer_identities WHERE kind = 'phone' AND normalized_value = ?`).get(normPhone)?.customer_id || null;
     }
     if (!cid && normEmail) {
-      cid = db.prepare(`SELECT customer_id FROM crm_customer_identities WHERE kind = 'email' AND normalized_value = ?`).get(normEmail)?.customer_id || null;
+      cid = findBestEmailCustomerId(db, normEmail);
     }
     if (!cid) return null;
     const rootId = resolveCluster(cid).rootId;

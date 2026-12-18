@@ -4,7 +4,16 @@
 
 const crypto = require('node:crypto');
 const { withTransaction } = require('./crm-hub-db.cjs');
-const { normalizeDomain, normalizeEmail, safeJsonParse, parseIsoMs } = require('./crm-hub-shared.cjs');
+const {
+  normalizeDomain,
+  normalizeEmail,
+  isTrailingPlusEmail,
+  emailsCanonicallyMatch,
+  findEmailIdentityMatches,
+  findBestEmailCustomerId,
+  safeJsonParse,
+  parseIsoMs,
+} = require('./crm-hub-shared.cjs');
 const crmEmail = require('./crm-email.cjs');
 const piiGuard = require('./pii-guard.cjs');
 
@@ -451,9 +460,13 @@ function createCrmEmailService({ db, dataDir = '', helpers = {}, defaultFetchImp
     function isVerifiedExistingCustomer(emails = []) {
       const cleanEmails = Array.from(new Set(emails.map((e) => normalizeEmail(e)).filter(Boolean)));
       if (!cleanEmails.length) return false;
-      const eph = cleanEmails.map(() => '?').join(', ');
-      const idRows = db.prepare(`SELECT DISTINCT customer_id FROM crm_customer_identities WHERE kind = 'email' AND normalized_value IN (${eph})`).all(...cleanEmails);
-      const rootIds = Array.from(new Set(idRows.map((r) => resolveCluster(r.customer_id).rootId || r.customer_id).filter(Boolean)));
+      const matchedCids = new Set();
+      for (const e of cleanEmails) {
+        for (const m of findEmailIdentityMatches(db, e)) {
+          if (m?.customer_id) matchedCids.add(m.customer_id);
+        }
+      }
+      const rootIds = Array.from(new Set(Array.from(matchedCids).map((cid) => resolveCluster(cid).rootId || cid).filter(Boolean)));
       for (const rid of rootIds) {
         const { memberIds } = resolveCluster(rid);
         if (!memberIds.length) continue;
@@ -572,9 +585,9 @@ function createCrmEmailService({ db, dataDir = '', helpers = {}, defaultFetchImp
             for (const cand of mEmails) {
               const norm = normalizeEmail(cand);
               if (!norm || norm === toEmail || norm === rawFromEmail || norm.endsWith(`@${matchedStore.storeDomain}`)) continue;
-              const hitId = db.prepare(`SELECT customer_id FROM crm_customer_identities WHERE kind = 'email' AND normalized_value = ?`).get(norm);
-              if (hitId?.customer_id) {
-                rootId = resolveCluster(hitId.customer_id).rootId;
+              const hitCid = findBestEmailCustomerId(db, norm);
+              if (hitCid) {
+                rootId = resolveCluster(hitCid).rootId;
                 customerEmail = norm;
                 existingThread = db.prepare(`SELECT * FROM crm_email_threads WHERE customer_id = ? ORDER BY last_message_at DESC LIMIT 1`).get(rootId) || null;
                 break;
@@ -589,6 +602,51 @@ function createCrmEmailService({ db, dataDir = '', helpers = {}, defaultFetchImp
           }
           if (!rootId) {
             return { ok: true, duplicate: false, eventId, bouncedUnmatched: true };
+          }
+        } else if (existingThread && existingThread.customer_id) {
+          // Lock replies onto the existing thread's customer cluster so Gmail +tag stripping or an
+          // alternate reply mailbox can never hijack the thread away from the original customer.
+          const threadRoot = resolveCluster(existingThread.customer_id).rootId || existingThread.customer_id;
+          const existingCust = db.prepare(`SELECT id, name, primary_email FROM crm_customers WHERE id = ?`).get(threadRoot);
+          if (existingCust) {
+            rootId = existingCust.id;
+            custName = existingCust.name || fromName || customerEmail;
+            const { memberIds: threadMembers } = resolveCluster(rootId);
+            const tph = threadMembers.map(() => '?').join(', ');
+            const knownClusterEmails = [
+              existingThread.customer_email,
+              existingCust.primary_email,
+              ...db.prepare(`SELECT normalized_value FROM crm_customer_identities WHERE kind = 'email' AND customer_id IN (${tph})`).all(...threadMembers).map((r) => r.normalized_value),
+            ].filter(Boolean);
+            if (
+              customerEmail &&
+              !isTrailingPlusEmail(customerEmail) &&
+              knownClusterEmails.some((e) => emailsCanonicallyMatch(e, customerEmail))
+            ) {
+              db.prepare(`INSERT OR IGNORE INTO crm_customer_identities(kind, normalized_value, customer_id, created_at) VALUES ('email', ?, ?, ?)`).run(
+                customerEmail, rootId, occurredAt
+              );
+            }
+            if (matchedStore.storeDomain) {
+              db.prepare(`
+                INSERT INTO crm_store_touchpoints(customer_id, store_id, store_domain, media_buyer, store_customer_id, first_seen_at, last_seen_at)
+                VALUES (?, ?, ?, ?, NULL, ?, ?)
+                ON CONFLICT(customer_id, store_id) DO UPDATE SET
+                  last_seen_at = excluded.last_seen_at
+              `).run(rootId, matchedStore.storeId, matchedStore.storeDomain, matchedStore.mediaBuyer || '', occurredAt, occurredAt);
+            }
+          } else {
+            const up = resolveOrUpsertCustomer({
+              email: customerEmail,
+              name: fromName || undefined,
+              storeId: matchedStore.storeId !== 'unmapped' ? matchedStore.storeId : undefined,
+              storeDomain: matchedStore.storeDomain || undefined,
+              mediaBuyer: matchedStore.mediaBuyer || undefined,
+              nowIso: occurredAt,
+            });
+            rootId = resolveCluster(up.customerId).rootId || up.customerId;
+            const cr = db.prepare(`SELECT name, primary_email FROM crm_customers WHERE id = ?`).get(rootId);
+            custName = cr?.name || fromName || customerEmail;
           }
         } else {
           const up = resolveOrUpsertCustomer({
@@ -693,10 +751,17 @@ function createCrmEmailService({ db, dataDir = '', helpers = {}, defaultFetchImp
 
         // 6. Auto-unsubscribe hard lock if buyer explicitly replied "unsubscribe" / "退订"
         if (isAutoUnsub) {
-          db.prepare(`
-            INSERT OR REPLACE INTO crm_email_suppressions(email, store_id, reason, source, actor, created_at)
-            VALUES (?, '', 'reply_unsubscribe', 'inbound_keyword', 'system', ?)
-          `).run(customerEmail, nowIso);
+          const unsubTargets = new Set([customerEmail]);
+          const threadEmailNorm = normalizeEmail(existingThread?.customer_email);
+          if (threadEmailNorm && emailsCanonicallyMatch(customerEmail, threadEmailNorm)) {
+            unsubTargets.add(threadEmailNorm);
+          }
+          for (const uEmail of unsubTargets) {
+            db.prepare(`
+              INSERT OR REPLACE INTO crm_email_suppressions(email, store_id, reason, source, actor, created_at)
+              VALUES (?, '', 'reply_unsubscribe', 'inbound_keyword', 'system', ?)
+            `).run(uEmail, nowIso);
+          }
           addTimeline({
             customerId: rootId,
             storeId: effStoreId,
@@ -1425,7 +1490,8 @@ function createCrmEmailService({ db, dataDir = '', helpers = {}, defaultFetchImp
         for (const r of db.prepare(`SELECT normalized_value FROM crm_customer_identities WHERE kind = 'email' AND customer_id IN (${ph})`).all(...memberIds)) {
           if (normalizeEmail(r.normalized_value)) knownSet.add(normalizeEmail(r.normalized_value));
         }
-        if (!knownSet.has(toEmail)) {
+        const knownArr = Array.from(knownSet);
+        if (!knownSet.has(toEmail) && !knownArr.some((k) => emailsCanonicallyMatch(k, toEmail))) {
           throw Object.assign(
             new Error('已有邮件会话不能将收件人更改为第三方新邮箱（防止误绑串客）。如需发送给其他邮箱，请点击右上角「写新邮件」。'),
             { status: 400, code: 'RECIPIENT_MISMATCH_IN_THREAD' }
@@ -1796,13 +1862,11 @@ function createCrmEmailService({ db, dataDir = '', helpers = {}, defaultFetchImp
     const cleanReason = crmEmail.stripHeaderCtl(reason || (suppressed ? 'manual_opt_out' : 'manual_re_enable'), 120);
 
     // Find matched customer(s) for RBAC check + timeline audit
-    const hits = db.prepare(`
-      SELECT DISTINCT customer_id FROM (
-        SELECT customer_id FROM crm_customer_identities WHERE kind = 'email' AND normalized_value = ?
-        UNION
-        SELECT id AS customer_id FROM crm_customers WHERE lower(primary_email) = ?
-      )
-    `).all(normEmail, normEmail).map((r) => resolveCluster(r.customer_id).rootId);
+    const aliasCids = findEmailIdentityMatches(db, normEmail).map((r) => r.customer_id);
+    const hits = [
+      ...aliasCids,
+      ...db.prepare(`SELECT id AS customer_id FROM crm_customers WHERE lower(primary_email) = ?`).all(normEmail).map((r) => r.customer_id),
+    ].map((cid) => resolveCluster(cid).rootId);
     const uniqRoots = Array.from(new Set(hits.filter(Boolean)));
 
     if (!isSupRole(user)) {
@@ -1856,13 +1920,11 @@ function createCrmEmailService({ db, dataDir = '', helpers = {}, defaultFetchImp
       return { ok: false, error: 'Invalid or expired unsubscribe token.' };
     }
     const nowIso = new Date().toISOString();
-    const hits = db.prepare(`
-      SELECT DISTINCT customer_id FROM (
-        SELECT customer_id FROM crm_customer_identities WHERE kind = 'email' AND normalized_value = ?
-        UNION
-        SELECT id AS customer_id FROM crm_customers WHERE lower(primary_email) = ?
-      )
-    `).all(verified.email, verified.email).map((r) => resolveCluster(r.customer_id).rootId);
+    const aliasCids = findEmailIdentityMatches(db, verified.email).map((r) => r.customer_id);
+    const hits = [
+      ...aliasCids,
+      ...db.prepare(`SELECT id AS customer_id FROM crm_customers WHERE lower(primary_email) = ?`).all(verified.email).map((r) => r.customer_id),
+    ].map((cid) => resolveCluster(cid).rootId);
     const uniqRoots = Array.from(new Set(hits.filter(Boolean)));
 
     withTransaction(db, () => {

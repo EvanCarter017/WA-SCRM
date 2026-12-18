@@ -21,6 +21,8 @@ const piiGuard = require('./pii-guard.cjs');
 const {
   normalizePhone,
   normalizeEmail,
+  emailsCanonicallyMatch,
+  findBestEmailCustomerId,
   normalizeMediaBuyer,
   loadExcludedPhoneSet,
   isExcludedPhone,
@@ -87,7 +89,8 @@ function tryAutoStitchWaStrongSignals({ db, service, leafId, siteId, normPhone, 
     // Never merge two distinct customers who already hold two DIFFERENT emails
     const tEmailRows = db.prepare(`SELECT normalized_value FROM crm_customer_identities WHERE customer_id IN (${tPh}) AND kind = 'email'`).all(...tCluster.memberIds);
     const tEmails = tEmailRows.map((r) => String(r.normalized_value || '').toLowerCase()).filter(Boolean);
-    if (myEmails.size > 0 && tEmails.length > 0 && !tEmails.some((e) => myEmails.has(e))) return false;
+    const myEmailList = Array.from(myEmails);
+    if (myEmailList.length > 0 && tEmails.length > 0 && !tEmails.some((e) => myEmailList.some((me) => emailsCanonicallyMatch(me, e)))) return false;
     // Never steal a target cluster that already has a DIFFERENT active WA chat on the SAME sub-site
     if (cleanSite) {
       const existingSameSiteWa = db.prepare(`
@@ -101,10 +104,10 @@ function tryAutoStitchWaStrongSignals({ db, service, leafId, siteId, normPhone, 
   };
 
   for (const em of emails) {
-    if (myEmails.size > 0 && !myEmails.has(em)) continue;
-    const hit = db.prepare(`SELECT customer_id FROM crm_customer_identities WHERE kind = 'email' AND normalized_value = ?`).get(em);
-    if (!hit?.customer_id) continue;
-    const targetRoot = service.resolveCluster(hit.customer_id).rootId;
+    if (myEmails.size > 0 && !Array.from(myEmails).some((me) => emailsCanonicallyMatch(me, em))) continue;
+    const hitCid = findBestEmailCustomerId(db, em);
+    if (!hitCid) continue;
+    const targetRoot = service.resolveCluster(hitCid).rootId;
     if (!canSafeStitch(targetRoot)) continue;
     try {
       const res = service.linkIdentities({

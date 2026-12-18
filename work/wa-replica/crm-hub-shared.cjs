@@ -138,6 +138,146 @@ function normalizeEmail(raw) {
   return s;
 }
 
+const PLUS_ADDRESS_EMAIL_DOMAINS = Object.freeze(new Set([
+  'gmail.com',
+  'googlemail.com',
+  'icloud.com',
+  'me.com',
+  'mac.com',
+  'outlook.com',
+  'hotmail.com',
+  'live.com',
+  'msn.com',
+  'proton.me',
+  'protonmail.com',
+  'fastmail.com',
+  'fastmail.fm',
+]));
+
+function isTrailingPlusEmail(raw) {
+  const norm = normalizeEmail(raw);
+  if (!norm) return false;
+  return /\+@/.test(norm);
+}
+
+/**
+ * Provider-safe canonical email for identity deduplication (never replaces outbound primary_email):
+ * - Strips `+tag` plus-addressing ONLY for providers that guarantee plus-aliases route to the same mailbox
+ *   (Gmail/Googlemail, iCloud, Outlook/Hotmail/Live, Proton, Fastmail).
+ * - Maps `googlemail.com` -> `gmail.com`.
+ * - Preserves non-listed custom/corporate domains verbatim (zero cross-user collision risk).
+ */
+function canonicalizeEmail(raw) {
+  const norm = normalizeEmail(raw);
+  if (!norm) return null;
+  const at = norm.indexOf('@');
+  if (at <= 0) return norm;
+  let local = norm.slice(0, at);
+  let domain = norm.slice(at + 1);
+  if (!PLUS_ADDRESS_EMAIL_DOMAINS.has(domain)) return norm;
+  if (domain === 'googlemail.com') domain = 'gmail.com';
+  const plusIdx = local.indexOf('+');
+  if (plusIdx > 0) local = local.slice(0, plusIdx);
+  return `${local}@${domain}`;
+}
+
+function emailsCanonicallyMatch(a, b) {
+  const na = normalizeEmail(a);
+  const nb = normalizeEmail(b);
+  if (!na || !nb) return false;
+  if (na === nb) return true;
+  return canonicalizeEmail(na) === canonicalizeEmail(nb);
+}
+
+/**
+ * Find all crm_customer_identities(kind='email') rows matching `rawEmail` either verbatim or
+ * via provider-safe canonical +tag alias, using O(log N) B-tree lookups on PRIMARY KEY(kind, normalized_value).
+ */
+function findEmailIdentityMatches(db, rawEmail) {
+  const norm = normalizeEmail(rawEmail);
+  if (!norm || !db) return [];
+  const exactRows = db.prepare(
+    `SELECT customer_id, normalized_value FROM crm_customer_identities WHERE kind = 'email' AND normalized_value = ?`
+  ).all(norm);
+
+  const at = norm.indexOf('@');
+  const domain = at > 0 ? norm.slice(at + 1) : '';
+  if (!PLUS_ADDRESS_EMAIL_DOMAINS.has(domain)) {
+    return exactRows.map((r) => ({ customer_id: r.customer_id, normalized_value: r.normalized_value, exact: true }));
+  }
+
+  const canon = canonicalizeEmail(norm);
+  const cAt = canon ? canon.indexOf('@') : -1;
+  if (cAt <= 0) {
+    return exactRows.map((r) => ({ customer_id: r.customer_id, normalized_value: r.normalized_value, exact: true }));
+  }
+  const baseLocal = canon.slice(0, cAt);
+  const canonDomain = canon.slice(cAt + 1);
+  const domains = canonDomain === 'gmail.com' ? ['gmail.com', 'googlemail.com'] : [canonDomain];
+
+  const byKey = new Map();
+  const pushRow = (r, exact) => {
+    if (!r?.customer_id) return;
+    const key = `${r.customer_id}|${r.normalized_value}`;
+    const prev = byKey.get(key);
+    if (!prev || (exact && !prev.exact)) {
+      byKey.set(key, { customer_id: r.customer_id, normalized_value: r.normalized_value, exact: Boolean(exact) });
+    }
+  };
+  for (const r of exactRows) pushRow(r, true);
+
+  for (const dom of domains) {
+    const baseAddr = `${baseLocal}@${dom}`;
+    if (baseAddr === norm) continue;
+    const baseHit = db.prepare(
+      `SELECT customer_id, normalized_value FROM crm_customer_identities WHERE kind = 'email' AND normalized_value = ?`
+    ).get(baseAddr);
+    if (baseHit) pushRow(baseHit, false);
+  }
+
+  // ASCII '+' (43) .. ',' (44) scans only `<baseLocal>+*` rows on the (kind, normalized_value) PK index
+  const lo = `${baseLocal}+`;
+  const hi = `${baseLocal},`;
+  const plusRows = db.prepare(
+    `SELECT customer_id, normalized_value FROM crm_customer_identities WHERE kind = 'email' AND normalized_value >= ? AND normalized_value < ? LIMIT 32`
+  ).all(lo, hi);
+  for (const r of plusRows) {
+    if (canonicalizeEmail(r.normalized_value) === canon) {
+      pushRow(r, r.normalized_value === norm);
+    }
+  }
+  return Array.from(byKey.values());
+}
+
+const EMAIL_MATCH_TIER_PRI = Object.freeze({ S: 5, A: 4, B: 3, C: 2, D: 1 });
+
+function findBestEmailCustomerId(db, rawEmail) {
+  const matches = findEmailIdentityMatches(db, rawEmail);
+  if (!matches.length) return null;
+  const byCid = new Map();
+  for (const m of matches) {
+    const prev = byCid.get(m.customer_id);
+    if (!prev || (m.exact && !prev.exact)) byCid.set(m.customer_id, m);
+  }
+  const cids = Array.from(byCid.keys());
+  if (cids.length === 1) return cids[0];
+  const ph = cids.map(() => '?').join(', ');
+  const custRows = db.prepare(`SELECT id, tier, created_at FROM crm_customers WHERE id IN (${ph})`).all(...cids);
+  const custById = new Map(custRows.map((c) => [c.id, c]));
+  cids.sort((a, b) => {
+    const ca = custById.get(a);
+    const cb = custById.get(b);
+    const ta = EMAIL_MATCH_TIER_PRI[String(ca?.tier || '').toUpperCase()] || 0;
+    const tb = EMAIL_MATCH_TIER_PRI[String(cb?.tier || '').toUpperCase()] || 0;
+    if (tb !== ta) return tb - ta;
+    const ea = byCid.get(a)?.exact ? 1 : 0;
+    const eb = byCid.get(b)?.exact ? 1 : 0;
+    if (eb !== ea) return eb - ea;
+    return parseIsoMs(ca?.created_at) - parseIsoMs(cb?.created_at);
+  });
+  return cids[0];
+}
+
 /**
  * PRD 5.3 phone normalization iron rule:
  * - Strip spaces, '-', '()', '.', etc.; leading '00' -> '+'
@@ -400,6 +540,12 @@ module.exports = {
   normalizeMediaBuyer,
   normalizeDomain,
   normalizeEmail,
+  PLUS_ADDRESS_EMAIL_DOMAINS,
+  isTrailingPlusEmail,
+  canonicalizeEmail,
+  emailsCanonicallyMatch,
+  findEmailIdentityMatches,
+  findBestEmailCustomerId,
   normalizePhone,
   normalizeOrderNumberKey,
   resolveAttributionChannel,

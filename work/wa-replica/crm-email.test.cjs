@@ -12,6 +12,7 @@ const crmEmail = require('./crm-email.cjs');
 const aiRelay = require('./ai-relay.cjs');
 const { openCrmDb } = require('./crm-hub-db.cjs');
 const { createCrmHubApi } = require('./crm-hub-api.cjs');
+const { canonicalizeEmail, isTrailingPlusEmail, emailsCanonicallyMatch } = require('./crm-hub-shared.cjs');
 const siteApi = require('./site-api.cjs');
 const { auditCrmDb } = require('./health-audit.cjs');
 
@@ -1025,6 +1026,235 @@ test('anti-phishing & anti-spam shield: blocks Meta impersonation, cross-domain 
     })).json();
     assert.equal(delBl.ok, true);
     assert.equal(delBl.removed, true);
+  } finally {
+    await srv?.close();
+    cleanupDir(dir);
+  }
+});
+
+test('Email +tag canonical dedup (checkout blur + reverse batch) and inbound reply thread-customer lock', async () => {
+  // 1. Pure canonicalization & trailing-plus guards
+  assert.equal(canonicalizeEmail('IBenHanna+Dalhoben@Gmail.COM'), 'ibenhanna@gmail.com');
+  assert.equal(canonicalizeEmail('ibenhanna+@gmail.com'), 'ibenhanna@gmail.com');
+  assert.equal(canonicalizeEmail('ibenhanna+tag@googlemail.com'), 'ibenhanna@gmail.com');
+  assert.equal(canonicalizeEmail('buyer+vip@icloud.com'), 'buyer@icloud.com');
+  assert.equal(canonicalizeEmail('buyer+shop@outlook.com'), 'buyer@outlook.com');
+  assert.equal(canonicalizeEmail('buyer+shop@proton.me'), 'buyer@proton.me');
+  assert.equal(canonicalizeEmail('buyer+shop@company.example'), 'buyer+shop@company.example');
+  assert.equal(canonicalizeEmail('+leading@gmail.com'), '+leading@gmail.com');
+  assert.equal(isTrailingPlusEmail('ibenhanna+@gmail.com'), true);
+  assert.equal(isTrailingPlusEmail('ibenhanna+dalhoben@gmail.com'), false);
+  assert.equal(emailsCanonicallyMatch('ibenhanna+dalhoben@gmail.com', 'ibenhanna@gmail.com'), true);
+  assert.equal(emailsCanonicallyMatch('ibenhanna+dalhoben@googlemail.com', 'ibenhanna+other@gmail.com'), true);
+  assert.equal(emailsCanonicallyMatch('a+1@company.example', 'a@company.example'), false);
+
+  const dir = makeTempDir();
+  let srv;
+  try {
+    srv = await startTestServer(dir);
+    await srv.site.auth.createUser({ username: 'tech', password: 'TechPass123!', name: '运维', role: 'tech', mustChange: false });
+    await srv.site.auth.createUser({ username: 'mango', password: 'MangoPass123!', name: '芒果', role: 'agent', site: 'mango', mustChange: false });
+    await srv.site.auth.createUser({ username: 'admin', password: 'AdminPass123!', name: '主管', role: 'admin', site: 'master', mustChange: false });
+    srv.hub.service.setUserBoundStoreIds('mango', ['s0010']);
+
+    const techCookie = await loginCookie(srv.base, 'tech', 'TechPass123!', '/tech');
+    const mangoCookie = await loginCookie(srv.base, 'mango', 'MangoPass123!');
+    const adminCookie = await loginCookie(srv.base, 'admin', 'AdminPass123!');
+
+    await fetch(`${srv.base}/tech/api/site/tech/email`, {
+      method: 'PUT',
+      headers: { Cookie: techCookie, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        storeId: 's0010',
+        enabled: true,
+        emailDomain: 'dalhoben.com',
+        accountId: 'abcdef0123456789abcdef0123118c08',
+        apiToken: 'cf_test_token_plus_alias_00001111',
+      }),
+    });
+
+    // 2. Forward progressive checkout_blur typing sequence + paid order -> MUST collapse into 1 single S-tier customer
+    const seq = [
+      { email: 'ibenhanna@gmail.com', at: '2026-12-12T09:53:27.000Z' },
+      { email: 'ibenhanna+@gmail.com', at: '2026-12-12T09:53:38.000Z' },
+      { email: 'ibenhanna+da@gmail.com', at: '2026-12-12T09:53:41.000Z' },
+      { email: 'ibenhanna+dalhob@gmail.com', at: '2026-12-12T09:53:46.000Z' },
+      { email: 'ibenhanna+dalhoben@gmail.com', at: '2026-12-12T09:53:48.000Z' },
+    ];
+    for (let i = 0; i < seq.length; i += 1) {
+      srv.hub.service.ingestStorefrontEvent({
+        eventId: `evt_blur_fwd_${i}`,
+        eventType: 'customer.identified',
+        envelope: {
+          storeId: 's0010',
+          storeDomain: 'dalhoben.com',
+          occurredAt: seq[i].at,
+          customer: {
+            email: seq[i].email,
+            tags: ['lead_checkout_blur'],
+            updatedAt: seq[i].at,
+          },
+        },
+        nowIso: seq[i].at,
+      });
+    }
+
+    const paidRes = srv.hub.service.ingestOmsEvent({
+      eventId: 'evt_oms_ben_paid',
+      eventType: 'order.created',
+      envelope: {
+        storeId: 's0010',
+        storeDomain: 'dalhoben.com',
+        occurredAt: '2026-12-12T09:55:32.000Z',
+        order: {
+          externalOrderId: 'wc_12116',
+          orderNumber: 'US20261212629',
+          orderStatus: 'paid',
+          fulfillmentStatus: 'unfulfilled',
+          amount: '312.90',
+          currency: 'USD',
+          placedAt: '2026-12-12T09:55:04.000Z',
+          paidAt: '2026-12-12T09:55:32.000Z',
+          customerIdentity: {
+            email: 'ibenhanna+dalhoben@gmail.com',
+            phone: '+19512607898',
+            name: 'Benjamin Hanna',
+            storeCustomerId: '36',
+          },
+          items: [{ sku: 'BB30', title: 'BPC-157 + TB-500 - 30mg*10vials', qty: 1, unitPrice: '279.00' }],
+        },
+      },
+      nowIso: '2026-12-12T09:55:32.000Z',
+    });
+    assert.equal(paidRes.ok, true);
+
+    const benRows = srv.hub.db.prepare(`SELECT * FROM crm_customers WHERE primary_email LIKE 'ibenhanna%'`).all();
+    assert.equal(benRows.length, 1, 'progressive checkout_blur + paid order must collapse to 1 customer');
+    const ben = benRows[0];
+    assert.equal(ben.tier, 'S');
+    assert.equal(ben.name, 'Benjamin Hanna');
+    assert.equal(ben.primary_email, 'ibenhanna+dalhoben@gmail.com');
+    const junkTrailingId = srv.hub.db.prepare(`SELECT 1 FROM crm_customer_identities WHERE kind = 'email' AND normalized_value = 'ibenhanna+@gmail.com'`).get();
+    assert.equal(junkTrailingId, undefined, 'trailing-plus partial email must not be stored verbatim');
+
+    // Searching by base email ibenhanna@gmail.com must return Benjamin Hanna
+    const searchRes = await (await fetch(`${srv.base}/api/crm/customers?q=${encodeURIComponent('ibenhanna@gmail.com')}`, {
+      headers: { Cookie: adminCookie },
+    })).json();
+    assert.equal(searchRes.items.length, 1);
+    assert.equal(searchRes.items[0].id, ben.id);
+
+    // 3. Reverse batch arrival order (+shop -> +sh -> + -> base) must also collapse and preserve full +shop email
+    const revSeq = ['alice+shop@icloud.com', 'alice+sh@icloud.com', 'alice+@icloud.com', 'alice@icloud.com'];
+    for (let i = 0; i < revSeq.length; i += 1) {
+      srv.hub.service.ingestStorefrontEvent({
+        eventId: `evt_blur_rev_${i}`,
+        eventType: 'customer.identified',
+        envelope: {
+          storeId: 's0010',
+          storeDomain: 'dalhoben.com',
+          occurredAt: '2026-12-12T10:00:00.000Z',
+          customer: { email: revSeq[i], tags: ['lead_checkout_blur'], updatedAt: '2026-12-12T10:00:00.000Z' },
+        },
+        nowIso: '2026-12-12T10:00:00.000Z',
+      });
+    }
+    const aliceRows = srv.hub.db.prepare(`SELECT * FROM crm_customers WHERE primary_email LIKE 'alice%'`).all();
+    assert.equal(aliceRows.length, 1);
+    assert.equal(aliceRows[0].primary_email, 'alice+shop@icloud.com');
+
+    // 4. Send outbound email to ibenhanna+dalhoben@gmail.com, then simulate:
+    //    (a) reply from stripped base ibenhanna@gmail.com (even if a legacy B-tier shell exists in DB!)
+    //    (b) reply from a completely different secondary work mailbox ben.work@corp.example
+    //    In BOTH cases, the thread MUST remain anchored to S-tier Benjamin Hanna (never hijacked!).
+    const outRes = await fetch(`${srv.base}/api/crm/customers/${encodeURIComponent(ben.id)}/emails/send`, {
+      method: 'POST',
+      headers: { Cookie: mangoCookie, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        storeId: 's0010',
+        toEmail: 'ibenhanna+dalhoben@gmail.com',
+        subject: 'Regarding your VialCove order #US20261212629',
+        text: 'Hi Benjamin, thank you for your order!',
+      }),
+    });
+    assert.equal(outRes.status, 200);
+    const outJson = await outRes.json();
+    const outThreadId = outJson.thread?.id || outJson.threadId;
+    assert.ok(outThreadId);
+    const outMsgRow = srv.hub.db.prepare(`SELECT rfc_message_id FROM crm_email_messages WHERE thread_id = ? ORDER BY occurred_at DESC LIMIT 1`).get(outThreadId);
+    assert.ok(outMsgRow?.rfc_message_id);
+
+    // Inject a legacy B-tier shell owning ibenhanna@gmail.com to prove existingThread lock beats legacy split too
+    const legacyShellId = 'cust_legacy_b_shell_test';
+    srv.hub.db.prepare(`
+      INSERT INTO crm_customers(id, name, primary_email, tier, customer_status, created_at, updated_at)
+      VALUES (?, 'ibenhanna', 'ibenhanna@gmail.com', 'B', 'organic', '2026-12-12T09:54:03.199Z', '2026-12-12T09:54:03.199Z')
+    `).run(legacyShellId);
+    srv.hub.db.prepare(`
+      INSERT OR REPLACE INTO crm_customer_identities(kind, normalized_value, customer_id, created_at)
+      VALUES ('email', 'ibenhanna@gmail.com', ?, '2026-12-12T09:54:03.199Z')
+    `).run(legacyShellId);
+
+    const replyBase = srv.hub.service.ingestInboundEmail({
+      fromEmail: 'ibenhanna@gmail.com',
+      fromName: 'ibenhanna',
+      toEmail: 'jessica@dalhoben.com',
+      subject: 'Re: Regarding your VialCove order #US20261212629',
+      messageId: '<ben-reply-base-001@mail.gmail.com>',
+      inReplyTo: outMsgRow.rfc_message_id,
+      text: 'Coa on the bb 30 - Benjamin Hanna',
+    }, { eventId: 'evt_ben_reply_base_1' });
+    assert.equal(replyBase.ok, true);
+    assert.equal(replyBase.threadId, outThreadId);
+    assert.equal(replyBase.customerId, ben.id, 'reply from stripped base Gmail must stay locked on S-tier Benjamin');
+
+    const threadAfterBase = srv.hub.db.prepare(`SELECT customer_id, customer_email FROM crm_email_threads WHERE id = ?`).get(outThreadId);
+    assert.equal(threadAfterBase.customer_id, ben.id);
+    assert.equal(threadAfterBase.customer_email, 'ibenhanna+dalhoben@gmail.com');
+
+    // Reply from a completely separate secondary work email -> still stays locked on Benjamin, creates 0 stray customers
+    const replyWork = srv.hub.service.ingestInboundEmail({
+      fromEmail: 'ben.work@corp.example',
+      fromName: 'Benjamin (Work)',
+      toEmail: 'jessica@dalhoben.com',
+      subject: 'Re: Regarding your VialCove order #US20261212629',
+      messageId: '<ben-reply-work-002@corp.example>',
+      inReplyTo: outMsgRow.rfc_message_id,
+      text: 'Following up from my work email.',
+    }, { eventId: 'evt_ben_reply_work_2' });
+    assert.equal(replyWork.ok, true);
+    assert.equal(replyWork.threadId, outThreadId);
+    assert.equal(replyWork.customerId, ben.id);
+    const strayWork = srv.hub.db.prepare(`SELECT id FROM crm_customers WHERE primary_email = 'ben.work@corp.example'`).get();
+    assert.equal(strayWork, undefined, 'secondary mailbox reply to existing thread must not spawn a stray customer shell');
+
+    // Replying in thread to canonical alias ibenhanna@gmail.com is allowed, while stranger@example.com stays blocked
+    const okAliasReply = await fetch(`${srv.base}/api/crm/customers/${encodeURIComponent(ben.id)}/emails/send`, {
+      method: 'POST',
+      headers: { Cookie: mangoCookie, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        threadId: outThreadId,
+        toEmail: 'ibenhanna@gmail.com',
+        storeId: 's0010',
+        subject: 'Re: Regarding your VialCove order #US20261212629',
+        text: 'Sending COA to your base Gmail too.',
+      }),
+    });
+    assert.equal(okAliasReply.status, 200);
+
+    const badStrangerReply = await fetch(`${srv.base}/api/crm/customers/${encodeURIComponent(ben.id)}/emails/send`, {
+      method: 'POST',
+      headers: { Cookie: mangoCookie, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        threadId: outThreadId,
+        toEmail: 'stranger@example.com',
+        storeId: 's0010',
+        subject: 'Re: Regarding your VialCove order #US20261212629',
+        text: 'Should be blocked.',
+      }),
+    });
+    assert.equal(badStrangerReply.status, 400);
+    assert.equal((await badStrangerReply.json()).code, 'RECIPIENT_MISMATCH_IN_THREAD');
   } finally {
     await srv?.close();
     cleanupDir(dir);
