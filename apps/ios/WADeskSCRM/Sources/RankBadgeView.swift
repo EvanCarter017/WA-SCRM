@@ -1,298 +1,403 @@
 import SwiftUI
 
-/// 1:1 native SwiftUI port of desktop WA-SCRM's commercial 3D metallic faceted rank emblems
-/// (`WA_RANK_BADGE` in `fidelity-crm-v2.js`, Racing Sans One vector geometry, viewBox 0 0 47.9 48).
+/// Mobile-native commercial certification shield badges for S / A / B / C / D customer tiers.
+/// Dual-coded by BOTH geometric silhouette AND commercial color hierarchy for instant 0.2s mobile scanning:
+/// - S: Black-Gold Hexagonal Crown Shield (黑金皇冠六边形盾牌)
+/// - A: Crimson-Gold Double-Rim Diamond Shield (红金双层菱形盾)
+/// - B: Enterprise Cobalt Verified Shield (商务蓝认证盾)
+/// - C: Emerald Commercial Seal Circle (翡翠极简圆章)
+/// - D: Minimalist Slate Ring (极简雾灰细环 — visually recedes so S/A/B pop)
 public enum CustomerRankStyle {
     public enum Size {
-        case xs // 20pt: chat row, nav bar
-        case sm // 24pt: customer list, filter chips
-        case md // 30pt: customer dossier header
-        case lg // 46pt: hero showcase
+        case xs // 21pt: chat row & nav bar
+        case sm // 25pt: customer list & filter pills
+        case md // 32pt: customer profile header
+        case lg // 48pt: hero display
 
-        var dimension: CGFloat {
+        public var dimension: CGFloat {
             switch self {
-            case .xs: return 20
-            case .sm: return 24
-            case .md: return 30
-            case .lg: return 46
+            case .xs: return 21
+            case .sm: return 25
+            case .md: return 32
+            case .lg: return 48
             }
         }
 
-        var rimWidth: CGFloat {
+        var fontSize: CGFloat {
             switch self {
-            case .xs: return 2.2
-            case .sm: return 1.9
-            case .md: return 1.65
-            case .lg: return 1.35
+            case .xs: return 10.5
+            case .sm: return 12
+            case .md: return 15
+            case .lg: return 22
+            }
+        }
+
+        var strokeWidth: CGFloat {
+            switch self {
+            case .xs: return 1.15
+            case .sm: return 1.3
+            case .md: return 1.5
+            case .lg: return 2.0
             }
         }
     }
 
-    public static let svgPaths: [String: String] = [
-        "S": "M29.7 16.3Q29.9 15.4 29.9 13.9Q29.9 13 29.8 12.2Q29.7 11.3 29.4 10.7Q29.1 10 28.5 9.6Q27.9 9.2 27 9.2Q25.9 9.2 25.1 9.7Q24.2 10.2 23.5 10.9Q22.8 11.6 22.5 12.6Q22.1 13.6 22.1 14.6Q22.1 16.1 22.9 16.9Q23.7 17.7 24.9 18.3Q26.2 18.8 27.8 19.1Q29.5 19.5 31.2 20Q32.7 20.4 34.1 21Q35.6 21.6 36.7 22.7Q37.9 23.8 38.6 25.5Q39.3 27.2 39.3 29.8Q39.3 33.5 37.8 36Q36.3 38.5 33.8 40Q31.2 41.6 27.7 42.3Q24.2 43 20.1 43Q15.9 43 13.2 42.4Q10.6 41.9 9.1 41.3Q7.2 40.5 6.4 39.5L8.4 31.5H18.6Q18.5 32.1 18.5 33Q18.4 33.9 18.4 34.4Q18.4 35.1 18.6 35.8Q18.8 36.6 19.1 37.2Q19.5 37.9 20.2 38.3Q20.9 38.7 22 38.7Q23.1 38.7 24 38.2Q24.9 37.6 25.6 36.9Q26.2 36.1 26.5 35.1Q26.8 34.2 26.8 33.2Q26.8 31.9 26.2 31.1Q25.6 30.2 24.5 29.6Q23.5 29 22.1 28.5Q20.7 28.1 19.3 27.6Q17.9 27.2 16.4 26.6Q14.8 26.1 13.5 25Q12.3 24 11.4 22.4Q10.6 20.8 10.6 18.3Q10.6 14.5 12.5 12Q14.3 9.5 17.2 7.9Q20.1 6.3 23.5 5.7Q27 5 30.1 5Q34.1 5 37.1 6Q40 6.9 41.5 8.2L39.4 16.3Z",
-        "A": "M41.4 42.5H27.8L27 33.3H16.2L12.1 42.5H6.5L23.6 5.6H37.4ZM18.2 29H26.6L25.3 13.2Z",
-        "B": "M41.8 14Q41.8 15.7 41.3 17Q40.8 18.4 39.9 19.4Q39.1 20.5 37.9 21.3Q36.7 22.1 35.3 22.8Q36 23 36.8 23.5Q37.7 24 38.5 24.9Q39.3 25.8 39.9 27.1Q40.4 28.5 40.4 30.5Q40.4 33.1 39.3 35.3Q38.2 37.5 36.1 39.1Q33.9 40.7 30.7 41.6Q27.5 42.5 23.4 42.5H6.1L14 5.6H29.3Q31.5 5.6 33.8 5.9Q36 6.2 37.8 7.2Q39.6 8.1 40.7 9.7Q41.8 11.4 41.8 14ZM26 21.1Q27.2 21.1 28.1 20.3Q29 19.5 29.6 18.4Q30.2 17.3 30.5 16Q30.8 14.7 30.8 13.6Q30.8 11.9 30 10.7Q29.2 9.5 27.5 9.5H25.8L23.3 21.1ZM21.8 38.9Q23.5 38.9 24.7 37.9Q25.8 36.9 26.6 35.4Q27.4 34 27.7 32.4Q28 30.8 28 29.6Q28 27.5 27.2 26.3Q26.3 25.1 24.4 25.1H22.3L19.4 38.9Z",
-        "C": "M36.5 39.4Q35.1 40.1 33.6 40.8Q32 41.4 30.3 41.9Q28.5 42.4 26.5 42.7Q24.4 43 21.9 43Q14.1 43 9.9 39.5Q5.7 36 5.7 27.9Q5.7 23.2 7.2 19Q8.6 14.8 11.5 11.7Q14.3 8.6 18.5 6.8Q22.7 5 28.1 5Q30.7 5 32.8 5.3Q34.9 5.7 36.6 6.3Q38.4 6.8 39.7 7.4Q41.1 8.1 42.2 8.7L40.1 19.5H29.6Q29.7 18.9 29.8 18Q29.9 17 29.9 16.1Q30 15.1 30 14.2Q30.1 13.3 30.1 12.6Q30.1 12.2 30 11.5Q30 10.9 29.7 10.4Q29.5 9.8 29 9.4Q28.5 9 27.7 9Q26.2 9 24.9 10.3Q23.7 11.5 22.7 13.6Q21.7 15.6 21 18.3Q20.2 20.9 19.7 23.6Q19.2 26.3 18.9 28.9Q18.7 31.5 18.7 33.5Q18.7 34.1 18.7 35Q18.8 35.8 19.1 36.7Q19.4 37.5 20 38.1Q20.6 38.6 21.7 38.6Q23.5 38.6 25.1 36.4Q26.8 34.2 28.1 28.4H38.9Z",
-        "D": "M5 42.5 12.9 5.6H28.5Q32.1 5.6 34.8 6.3Q37.5 7 39.3 8.7Q41.1 10.4 42 13.1Q42.9 15.9 42.9 19.8Q42.9 24.1 41.8 28.2Q40.7 32.2 38.2 35.4Q35.7 38.6 31.7 40.6Q27.6 42.5 21.7 42.5ZM21 38.5Q22.9 38.5 24.4 36.9Q25.8 35.3 26.9 32.8Q28 30.3 28.7 27.3Q29.4 24.3 29.9 21.5Q30.3 18.7 30.5 16.5Q30.7 14.3 30.7 13.4Q30.7 11.6 30 10.6Q29.3 9.5 27.5 9.5H24.7L18.5 38.5Z",
-    ]
-
-    public static func parseSVGPath(_ d: String) -> Path {
-        var path = Path()
-        let chars = Array(d)
-        var i = 0
-        var cmd: Character = " "
-        var current = CGPoint.zero
-
-        func skipSeparators() {
-            while i < chars.count && (chars[i] == " " || chars[i] == "," || chars[i] == "\n" || chars[i] == "\t") {
-                i += 1
-            }
-        }
-
-        func hasNumberNext() -> Bool {
-            skipSeparators()
-            guard i < chars.count else { return false }
-            let ch = chars[i]
-            return ch.isNumber || ch == "-" || ch == "+" || ch == "."
-        }
-
-        func readNumber() -> CGFloat {
-            skipSeparators()
-            var start = i
-            if i < chars.count && (chars[i] == "-" || chars[i] == "+") { i += 1 }
-            var seenDot = false
-            while i < chars.count {
-                let ch = chars[i]
-                if ch.isNumber {
-                    i += 1
-                } else if ch == "." && !seenDot {
-                    seenDot = true
-                    i += 1
-                } else {
-                    break
-                }
-            }
-            let token = String(chars[start..<i])
-            return CGFloat(Double(token) ?? 0)
-        }
-
-        while i < chars.count {
-            skipSeparators()
-            guard i < chars.count else { break }
-            let ch = chars[i]
-            if ch.isLetter {
-                cmd = ch
-                i += 1
-            }
-            switch cmd {
-            case "M":
-                let x = readNumber()
-                let y = readNumber()
-                current = CGPoint(x: x, y: y)
-                path.move(to: current)
-                // Per SVG spec, extra coordinate pairs after M are implicit L commands
-                cmd = "L"
-            case "L":
-                while hasNumberNext() {
-                    let x = readNumber()
-                    let y = readNumber()
-                    current = CGPoint(x: x, y: y)
-                    path.addLine(to: current)
-                }
-            case "H":
-                while hasNumberNext() {
-                    let x = readNumber()
-                    current = CGPoint(x: x, y: current.y)
-                    path.addLine(to: current)
-                }
-            case "V":
-                while hasNumberNext() {
-                    let y = readNumber()
-                    current = CGPoint(x: current.x, y: y)
-                    path.addLine(to: current)
-                }
-            case "Q":
-                while hasNumberNext() {
-                    let cx = readNumber()
-                    let cy = readNumber()
-                    let x = readNumber()
-                    let y = readNumber()
-                    current = CGPoint(x: x, y: y)
-                    path.addQuadCurve(to: current, control: CGPoint(x: cx, y: cy))
-                }
-            case "Z", "z":
-                path.closeSubpath()
-                cmd = " "
-            default:
-                i += 1
-            }
-        }
-        return path
+    public static func normalize(_ raw: String) -> String {
+        let k = raw.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+        return ["S", "A", "B", "C", "D"].contains(k) ? k : "D"
     }
 
-    static func gradientStops(for tier: String) -> [Gradient.Stop] {
-        switch tier {
-        case "S": // Molten 24K Gold
-            return [
-                .init(color: hex(0xFFFEF5), location: 0.00),
-                .init(color: hex(0xFDE68A), location: 0.18),
-                .init(color: hex(0xF59E0B), location: 0.42),
-                .init(color: hex(0xB45309), location: 0.58),
-                .init(color: hex(0xFBBF24), location: 0.78),
-                .init(color: hex(0x78350F), location: 1.00),
-            ]
-        case "A": // Ruby Crimson
-            return [
-                .init(color: hex(0xFFF1F2), location: 0.00),
-                .init(color: hex(0xFB7185), location: 0.18),
-                .init(color: hex(0xEF4444), location: 0.46),
-                .init(color: hex(0xDC2626), location: 0.76),
-                .init(color: hex(0x881337), location: 1.00),
-            ]
-        case "B": // Royal Amethyst
-            return [
-                .init(color: hex(0xFAF5FF), location: 0.00),
-                .init(color: hex(0xE9D5FF), location: 0.20),
-                .init(color: hex(0xA855F7), location: 0.48),
-                .init(color: hex(0x7E22CE), location: 0.76),
-                .init(color: hex(0x4C1D95), location: 1.00),
-            ]
-        case "C": // Emerald Jade
-            return [
-                .init(color: hex(0xECFDF5), location: 0.00),
-                .init(color: hex(0x6EE7B7), location: 0.20),
-                .init(color: hex(0x10B981), location: 0.48),
-                .init(color: hex(0x059669), location: 0.76),
-                .init(color: hex(0x065F46), location: 1.00),
-            ]
-        default: // D: Brushed Chrome Steel
-            return [
-                .init(color: hex(0xFFFFFF), location: 0.00),
-                .init(color: hex(0xF1F5F9), location: 0.22),
-                .init(color: hex(0xCBD5E1), location: 0.43),
-                .init(color: hex(0x64748B), location: 0.60),
-                .init(color: hex(0xE2E8F0), location: 0.80),
-                .init(color: hex(0x475569), location: 1.00),
-            ]
+    public static func commercialTitle(for tier: String) -> String {
+        switch normalize(tier) {
+        case "S": return "S 级 · 黑金核心大客"
+        case "A": return "A 级 · 高价值重点客"
+        case "B": return "B 级 · 认证潜力客户"
+        case "C": return "C 级 · 常规跟进客户"
+        default:  return "D 级 · 新进线索"
         }
-    }
-
-    static func colors(for tier: String) -> (depth: Color, rim: Color, lip: Color, lipOpacity: Double, glow: Color) {
-        switch tier {
-        case "S": return (hex(0x5C3105), hex(0x3D1E02), hex(0xFFFEF0), 0.82, hex(0xF59E0B).opacity(0.45))
-        case "A": return (hex(0x5E081C), hex(0x3F0412), hex(0xFFE4E6), 0.72, hex(0xEF4444).opacity(0.35))
-        case "B": return (hex(0x2E1065), hex(0x1B073E), hex(0xF3E8FF), 0.72, hex(0xA855F7).opacity(0.35))
-        case "C": return (hex(0x064E3B), hex(0x02291F), hex(0xD1FAE5), 0.72, hex(0x10B981).opacity(0.30))
-        default:  return (hex(0x334155), hex(0x0F172A), hex(0xFFFFFF), 0.85, Color.black.opacity(0.16))
-        }
-    }
-
-    private static func hex(_ value: UInt32) -> Color {
-        Color(
-            red: Double((value >> 16) & 0xFF) / 255.0,
-            green: Double((value >> 8) & 0xFF) / 255.0,
-            blue: Double(value & 0xFF) / 255.0
-        )
     }
 }
+
+// MARK: - Custom Commercial Shield Shapes
+
+/// S-Tier: Vertical Hexagonal Shield with subtle rounded corners
+public struct HexShieldShape: Shape {
+    public init() {}
+
+    public func path(in rect: CGRect) -> Path {
+        let w = rect.width
+        let h = rect.height
+        let cx = rect.midX
+        let insetX = w * 0.08
+        let pts: [CGPoint] = [
+            CGPoint(x: cx, y: rect.minY + h * 0.03),
+            CGPoint(x: rect.maxX - insetX, y: rect.minY + h * 0.25),
+            CGPoint(x: rect.maxX - insetX, y: rect.minY + h * 0.72),
+            CGPoint(x: cx, y: rect.maxY - h * 0.03),
+            CGPoint(x: rect.minX + insetX, y: rect.minY + h * 0.72),
+            CGPoint(x: rect.minX + insetX, y: rect.minY + h * 0.25),
+        ]
+        return roundedPolygonPath(points: pts, cornerRadius: min(w, h) * 0.11)
+    }
+}
+
+/// S-Tier Top Crest: Crisp 3-Peak Miniature Gold Crown
+public struct MiniCrownShape: Shape {
+    public init() {}
+
+    public func path(in rect: CGRect) -> Path {
+        let w = rect.width
+        let h = rect.height
+        var p = Path()
+        p.move(to: CGPoint(x: rect.minX + w * 0.12, y: rect.maxY))
+        p.addLine(to: CGPoint(x: rect.minX, y: rect.minY + h * 0.28))
+        p.addLine(to: CGPoint(x: rect.minX + w * 0.30, y: rect.minY + h * 0.56))
+        p.addLine(to: CGPoint(x: rect.midX, y: rect.minY))
+        p.addLine(to: CGPoint(x: rect.maxX - w * 0.30, y: rect.minY + h * 0.56))
+        p.addLine(to: CGPoint(x: rect.maxX, y: rect.minY + h * 0.28))
+        p.addLine(to: CGPoint(x: rect.maxX - w * 0.12, y: rect.maxY))
+        p.closeSubpath()
+        return p
+    }
+}
+
+/// A-Tier: Rounded Commercial Diamond / Lozenge Shield
+public struct DiamondShieldShape: Shape {
+    public init() {}
+
+    public func path(in rect: CGRect) -> Path {
+        let pad = min(rect.width, rect.height) * 0.04
+        let pts: [CGPoint] = [
+            CGPoint(x: rect.midX, y: rect.minY + pad),
+            CGPoint(x: rect.maxX - pad, y: rect.midY),
+            CGPoint(x: rect.midX, y: rect.maxY - pad),
+            CGPoint(x: rect.minX + pad, y: rect.midY),
+        ]
+        return roundedPolygonPath(points: pts, cornerRadius: min(rect.width, rect.height) * 0.14)
+    }
+}
+
+/// B-Tier: Enterprise Verified Curved Crest Shield (Salesforce / WeCom aesthetic)
+public struct EnterpriseShieldShape: Shape {
+    public init() {}
+
+    public func path(in rect: CGRect) -> Path {
+        let w = rect.width
+        let h = rect.height
+        let x0 = rect.minX + w * 0.10
+        let x1 = rect.maxX - w * 0.10
+        let yTop = rect.minY + h * 0.13
+        let yMid = rect.minY + h * 0.55
+
+        var p = Path()
+        p.move(to: CGPoint(x: rect.midX, y: rect.minY + h * 0.04))
+        p.addQuadCurve(to: CGPoint(x: x1, y: yTop), control: CGPoint(x: rect.midX + w * 0.25, y: rect.minY + h * 0.05))
+        p.addLine(to: CGPoint(x: x1, y: yMid))
+        p.addCurve(
+            to: CGPoint(x: rect.midX, y: rect.maxY - h * 0.04),
+            control1: CGPoint(x: x1, y: rect.minY + h * 0.78),
+            control2: CGPoint(x: rect.midX + w * 0.18, y: rect.minY + h * 0.90)
+        )
+        p.addCurve(
+            to: CGPoint(x: x0, y: yMid),
+            control1: CGPoint(x: rect.midX - w * 0.18, y: rect.minY + h * 0.90),
+            control2: CGPoint(x: x0, y: rect.minY + h * 0.78)
+        )
+        p.addLine(to: CGPoint(x: x0, y: yTop))
+        p.addQuadCurve(to: CGPoint(x: rect.midX, y: rect.minY + h * 0.04), control: CGPoint(x: rect.midX - w * 0.25, y: rect.minY + h * 0.05))
+        p.closeSubpath()
+        return p
+    }
+}
+
+private func roundedPolygonPath(points: [CGPoint], cornerRadius: CGFloat) -> Path {
+    guard points.count >= 3 else { return Path() }
+    var path = Path()
+    let count = points.count
+    for i in 0..<count {
+        let prev = points[(i - 1 + count) % count]
+        let curr = points[i]
+        let next = points[(i + 1) % count]
+
+        let v1 = CGVector(dx: prev.x - curr.x, dy: prev.y - curr.y)
+        let v2 = CGVector(dx: next.x - curr.x, dy: next.y - curr.y)
+        let len1 = max(0.001, hypot(v1.dx, v1.dy))
+        let len2 = max(0.001, hypot(v2.dx, v2.dy))
+        let r = min(cornerRadius, len1 * 0.35, len2 * 0.35)
+
+        let pStart = CGPoint(x: curr.x + v1.dx / len1 * r, y: curr.y + v1.dy / len1 * r)
+        let pEnd = CGPoint(x: curr.x + v2.dx / len2 * r, y: curr.y + v2.dy / len2 * r)
+
+        if i == 0 {
+            path.move(to: pStart)
+        } else {
+            path.addLine(to: pStart)
+        }
+        path.addQuadCurve(to: pEnd, control: curr)
+    }
+    path.closeSubpath()
+    return path
+}
+
+// MARK: - Main Mobile Commercial Rank Emblem View
 
 struct CustomerRankBadgeView: View {
     let tier: String
     var size: CustomerRankStyle.Size = .xs
 
-    private var normalizedTier: String {
-        let k = tier.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
-        return ["S", "A", "B", "C", "D"].contains(k) ? k : "D"
-    }
+    @Environment(\.colorScheme) private var colorScheme
+
+    private var k: String { CustomerRankStyle.normalize(tier) }
 
     var body: some View {
-        let k = normalizedTier
-        let dim = (k == "S" && (size == .md || size == .lg)) ? size.dimension + 2 : size.dimension
-        let palette = CustomerRankStyle.colors(for: k)
-        let stops = CustomerRankStyle.gradientStops(for: k)
-        let rawPath = CustomerRankStyle.parseSVGPath(CustomerRankStyle.svgPaths[k] ?? CustomerRankStyle.svgPaths["D"]!)
-
-        Canvas { ctx, canvasSize in
-            let scaleX = canvasSize.width / 47.9
-            let scaleY = canvasSize.height / 48.0
-            let scale = min(scaleX, scaleY)
-            let tx = (canvasSize.width - 47.9 * scale) / 2
-            let ty = (canvasSize.height - 48.0 * scale) / 2
-
-            ctx.translateBy(x: tx, y: ty)
-            ctx.scaleBy(x: scale, y: scale)
-
-            let fillStyle = FillStyle(eoFill: true)
-
-            // 1. 3D Extruded Depth Shadow (translate 1.3, 1.9)
-            var depthCtx = ctx
-            depthCtx.translateBy(x: 1.35, y: 1.95)
-            depthCtx.fill(rawPath, with: .color(palette.depth), style: fillStyle)
-
-            // 2. Dark Outer Rim Stroke (simulates SVG paint-order: stroke fill)
-            ctx.stroke(
-                rawPath,
-                with: .color(palette.rim),
-                style: StrokeStyle(lineWidth: size.rimWidth * 2.0, lineJoin: .round)
-            )
-
-            // 3. Multi-Stop Metallic Gradient Fill
-            let grad = Gradient(stops: stops)
-            let startPt = (k == "S" || k == "D") ? CGPoint(x: 16, y: 5) : CGPoint(x: 18, y: 5)
-            let endPt = (k == "S" || k == "D") ? CGPoint(x: 32, y: 43) : CGPoint(x: 30, y: 43)
-            ctx.fill(
-                rawPath,
-                with: .linearGradient(grad, startPoint: startPt, endPoint: endPt),
-                style: fillStyle
-            )
-
-            // 4. Clipped Top-Left Glossy Bevel Facet + Inner Specular Lip
-            ctx.drawLayer { clipped in
-                clipped.clip(to: rawPath, style: fillStyle)
-
-                var facet = Path()
-                facet.move(to: CGPoint(x: 0, y: 0))
-                facet.addLine(to: CGPoint(x: 47.9, y: 0))
-                facet.addLine(to: CGPoint(x: 47.9, y: 18))
-                facet.addLine(to: CGPoint(x: 0, y: 25))
-                facet.closeSubpath()
-
-                let facetGrad = Gradient(stops: [
-                    .init(color: .white.opacity(0.48), location: 0.0),
-                    .init(color: .white.opacity(0.12), location: 0.55),
-                    .init(color: .white.opacity(0.0), location: 1.0),
-                ])
-                clipped.fill(
-                    facet,
-                    with: .linearGradient(facetGrad, startPoint: CGPoint(x: 20, y: 4), endPoint: CGPoint(x: 26, y: 25))
-                )
-
-                if size == .md || size == .lg {
-                    clipped.stroke(
-                        rawPath,
-                        with: .color(palette.lip.opacity(palette.lipOpacity)),
-                        style: StrokeStyle(lineWidth: 1.0, lineJoin: .round)
-                    )
-                }
-            }
-
-            // 5. Four-point Diamond Sparkle on S-tier (exact desktop coordinates)
-            if k == "S" && size != .xs {
-                var spark = Path()
-                spark.move(to: CGPoint(x: 40.6, y: 3.8))
-                spark.addLine(to: CGPoint(x: 41.4, y: 6.2))
-                spark.addLine(to: CGPoint(x: 43.8, y: 7.0))
-                spark.addLine(to: CGPoint(x: 41.4, y: 7.8))
-                spark.addLine(to: CGPoint(x: 40.6, y: 10.2))
-                spark.addLine(to: CGPoint(x: 39.8, y: 7.8))
-                spark.addLine(to: CGPoint(x: 37.4, y: 7.0))
-                spark.addLine(to: CGPoint(x: 39.8, y: 6.2))
-                spark.closeSubpath()
-                ctx.fill(spark, with: .color(Color(red: 1.0, green: 0.99, blue: 0.92)))
+        Group {
+            switch k {
+            case "S":
+                sBlackGoldHexShield
+            case "A":
+                aCrimsonGoldDiamondShield
+            case "B":
+                bEnterpriseCobaltShield
+            case "C":
+                cEmeraldSeal
+            default:
+                dMinimalSlateRing
             }
         }
+        .accessibilityLabel(CustomerRankStyle.commercialTitle(for: k))
+    }
+
+    // S: 黑金皇冠六边形盾牌
+    private var sBlackGoldHexShield: some View {
+        let dim = size.dimension + (size == .xs ? 1 : 2)
+        let goldGrad = LinearGradient(
+            colors: [
+                Color(red: 254 / 255, green: 243 / 255, blue: 199 / 255), // #FEF3C7
+                Color(red: 245 / 255, green: 158 / 255, blue: 11 / 255),  // #F59E0B
+                Color(red: 217 / 255, green: 119 / 255, blue: 6 / 255),   // #D97706
+                Color(red: 253 / 255, green: 230 / 255, blue: 138 / 255), // #FDE68A
+            ],
+            startPoint: .topLeading,
+            endPoint: .bottomTrailing
+        )
+        let obsidianGrad = LinearGradient(
+            colors: [
+                Color(red: 48 / 255, green: 45 / 255, blue: 40 / 255),
+                Color(red: 24 / 255, green: 24 / 255, blue: 27 / 255),
+                Color(red: 12 / 255, green: 12 / 255, blue: 14 / 255),
+            ],
+            startPoint: .topLeading,
+            endPoint: .bottomTrailing
+        )
+
+        return ZStack(alignment: .top) {
+            HexShieldShape()
+                .fill(obsidianGrad)
+                .overlay(
+                    HexShieldShape()
+                        .stroke(goldGrad, lineWidth: size.strokeWidth + 0.3)
+                )
+                .overlay(
+                    HexShieldShape()
+                        .inset(by: size.strokeWidth + 1.0)
+                        .stroke(Color(red: 253 / 255, green: 230 / 255, blue: 138 / 255).opacity(0.32), lineWidth: 0.6)
+                )
+                .overlay {
+                    Text("S")
+                        .font(.system(size: size.fontSize, weight: .heavy, design: .rounded))
+                        .foregroundStyle(goldGrad)
+                        .offset(y: size == .xs ? 1.0 : 1.4)
+                }
+                .padding(.top, size == .xs ? 2.5 : 3.5)
+
+            // Crisp miniature gold crown seated at top crest
+            MiniCrownShape()
+                .fill(goldGrad)
+                .frame(width: dim * 0.44, height: dim * 0.24)
+                .shadow(color: Color.black.opacity(0.35), radius: 0.8, y: 0.5)
+        }
+        .frame(width: dim, height: dim + (size == .xs ? 2.5 : 3.5))
+        .shadow(color: Color(red: 217 / 255, green: 119 / 255, blue: 6 / 255).opacity(0.34), radius: 2.5, y: 1)
+    }
+
+    // A: 红金双层菱形盾
+    private var aCrimsonGoldDiamondShield: some View {
+        let dim = size.dimension + 1
+        let crimsonGrad = LinearGradient(
+            colors: [
+                Color(red: 244 / 255, green: 63 / 255, blue: 94 / 255),  // #F43F5E
+                Color(red: 225 / 255, green: 29 / 255, blue: 72 / 255),  // #E11D48
+                Color(red: 159 / 255, green: 18 / 255, blue: 57 / 255),  // #9F1239
+            ],
+            startPoint: .topLeading,
+            endPoint: .bottomTrailing
+        )
+        let champagneRim = LinearGradient(
+            colors: [
+                Color(red: 254 / 255, green: 243 / 255, blue: 199 / 255),
+                Color(red: 245 / 255, green: 158 / 255, blue: 11 / 255),
+            ],
+            startPoint: .top,
+            endPoint: .bottom
+        )
+
+        return ZStack {
+            DiamondShieldShape()
+                .fill(crimsonGrad)
+                .overlay(
+                    DiamondShieldShape()
+                        .stroke(champagneRim, lineWidth: size.strokeWidth + 0.15)
+                )
+                .overlay(
+                    DiamondShieldShape()
+                        .scale(0.80)
+                        .stroke(Color.white.opacity(0.35), lineWidth: 0.6)
+                )
+
+            Text("A")
+                .font(.system(size: size.fontSize - 0.5, weight: .heavy, design: .rounded))
+                .foregroundStyle(.white)
+        }
         .frame(width: dim, height: dim)
-        .shadow(color: palette.glow, radius: k == "S" ? 3 : 1.5, y: 1)
-        .accessibilityLabel("客户等级 \(k) 级")
+        .shadow(color: Color(red: 225 / 255, green: 29 / 255, blue: 72 / 255).opacity(0.28), radius: 2, y: 1)
+    }
+
+    // B: 商务蓝认证盾
+    private var bEnterpriseCobaltShield: some View {
+        let dim = size.dimension
+        let cobaltGrad = LinearGradient(
+            colors: [
+                Color(red: 59 / 255, green: 130 / 255, blue: 246 / 255), // #3B82F6
+                Color(red: 37 / 255, green: 99 / 255, blue: 235 / 255),  // #2563EB
+                Color(red: 29 / 255, green: 78 / 255, blue: 216 / 255),  // #1D4ED8
+            ],
+            startPoint: .top,
+            endPoint: .bottom
+        )
+
+        return ZStack {
+            EnterpriseShieldShape()
+                .fill(cobaltGrad)
+                .overlay(
+                    EnterpriseShieldShape()
+                        .stroke(Color(red: 191 / 255, green: 219 / 255, blue: 254 / 255).opacity(0.85), lineWidth: size.strokeWidth * 0.85)
+                )
+
+            Text("B")
+                .font(.system(size: size.fontSize - 0.5, weight: .bold, design: .rounded))
+                .foregroundStyle(.white)
+                .offset(y: -0.5)
+        }
+        .frame(width: dim, height: dim)
+        .shadow(color: Color(red: 37 / 255, green: 99 / 255, blue: 235 / 255).opacity(0.22), radius: 1.8, y: 0.8)
+    }
+
+    // C: 翡翠极简圆章
+    private var cEmeraldSeal: some View {
+        let dim = size.dimension - 1
+        let emeraldGrad = LinearGradient(
+            colors: [
+                Color(red: 16 / 255, green: 185 / 255, blue: 129 / 255), // #10B981
+                Color(red: 5 / 255, green: 150 / 255, blue: 105 / 255),  // #059669
+            ],
+            startPoint: .topLeading,
+            endPoint: .bottomTrailing
+        )
+
+        return ZStack {
+            Circle()
+                .fill(emeraldGrad)
+                .overlay(
+                    Circle()
+                        .inset(by: 1.8)
+                        .stroke(Color.white.opacity(0.45), lineWidth: 0.7)
+                )
+
+            Text("C")
+                .font(.system(size: size.fontSize - 0.5, weight: .bold, design: .rounded))
+                .foregroundStyle(.white)
+        }
+        .frame(width: dim, height: dim)
+    }
+
+    // D: 极简雾灰细环（视觉自动退后，不抢 S/A/B 的风头）
+    private var dMinimalSlateRing: some View {
+        let dim = size.dimension - 2
+        let bg = colorScheme == .dark
+            ? Color(red: 30 / 255, green: 41 / 255, blue: 59 / 255)
+            : Color(red: 241 / 255, green: 245 / 255, blue: 249 / 255)
+        let ring = colorScheme == .dark
+            ? Color(red: 100 / 255, green: 116 / 255, blue: 139 / 255)
+            : Color(red: 148 / 255, green: 163 / 255, blue: 184 / 255)
+        let ink = colorScheme == .dark
+            ? Color(red: 203 / 255, green: 213 / 255, blue: 225 / 255)
+            : Color(red: 100 / 255, green: 116 / 255, blue: 139 / 255)
+
+        return ZStack {
+            Circle()
+                .fill(bg)
+                .overlay(
+                    Circle()
+                        .strokeBorder(ring, lineWidth: size.strokeWidth * 0.9)
+                )
+
+            Text("D")
+                .font(.system(size: size.fontSize - 1, weight: .semibold, design: .rounded))
+                .foregroundStyle(ink)
+        }
+        .frame(width: dim, height: dim)
+    }
+}
+
+private extension HexShieldShape {
+    func inset(by amount: CGFloat) -> some Shape {
+        InsetHexShieldShape(inset: amount)
+    }
+}
+
+private struct InsetHexShieldShape: Shape {
+    let inset: CGFloat
+    func path(in rect: CGRect) -> Path {
+        HexShieldShape().path(in: rect.insetBy(dx: inset, dy: inset))
     }
 }
