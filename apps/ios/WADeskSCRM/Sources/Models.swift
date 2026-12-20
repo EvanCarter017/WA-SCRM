@@ -85,6 +85,66 @@ public struct ChatMessage: Codable, Sendable, Identifiable, Hashable {
     public let media: ChatMediaInfo?
     public let timestampMs: Int64
     public let at: String
+    public var reactions: [String] = []
+    public var edited: Bool = false
+
+    enum CodingKeys: String, CodingKey {
+        case id, waId, chatId, account, side, type, text, translation, translatedTo
+        case senderName, senderPhone, quotedId, quotedText, status, hasMedia, media
+        case timestampMs, at, reactions, edited
+    }
+
+    public init(
+        id: String, waId: String, chatId: String, account: String, side: String, type: String,
+        text: String, translation: String, translatedTo: String, senderName: String, senderPhone: String,
+        quotedId: String, quotedText: String, status: String, hasMedia: Bool, media: ChatMediaInfo?,
+        timestampMs: Int64, at: String, reactions: [String] = [], edited: Bool = false
+    ) {
+        self.id = id
+        self.waId = waId
+        self.chatId = chatId
+        self.account = account
+        self.side = side
+        self.type = type
+        self.text = text
+        self.translation = translation
+        self.translatedTo = translatedTo
+        self.senderName = senderName
+        self.senderPhone = senderPhone
+        self.quotedId = quotedId
+        self.quotedText = quotedText
+        self.status = status
+        self.hasMedia = hasMedia
+        self.media = media
+        self.timestampMs = timestampMs
+        self.at = at
+        self.reactions = reactions
+        self.edited = edited
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(String.self, forKey: .id)
+        waId = try c.decodeIfPresent(String.self, forKey: .waId) ?? ""
+        chatId = try c.decodeIfPresent(String.self, forKey: .chatId) ?? ""
+        account = try c.decodeIfPresent(String.self, forKey: .account) ?? ""
+        side = try c.decodeIfPresent(String.self, forKey: .side) ?? "in"
+        type = try c.decodeIfPresent(String.self, forKey: .type) ?? "text"
+        text = try c.decodeIfPresent(String.self, forKey: .text) ?? ""
+        translation = try c.decodeIfPresent(String.self, forKey: .translation) ?? ""
+        translatedTo = try c.decodeIfPresent(String.self, forKey: .translatedTo) ?? ""
+        senderName = try c.decodeIfPresent(String.self, forKey: .senderName) ?? ""
+        senderPhone = try c.decodeIfPresent(String.self, forKey: .senderPhone) ?? ""
+        quotedId = try c.decodeIfPresent(String.self, forKey: .quotedId) ?? ""
+        quotedText = try c.decodeIfPresent(String.self, forKey: .quotedText) ?? ""
+        status = try c.decodeIfPresent(String.self, forKey: .status) ?? ""
+        hasMedia = try c.decodeIfPresent(Bool.self, forKey: .hasMedia) ?? false
+        media = try c.decodeIfPresent(ChatMediaInfo.self, forKey: .media)
+        timestampMs = try c.decodeIfPresent(Int64.self, forKey: .timestampMs) ?? 0
+        at = try c.decodeIfPresent(String.self, forKey: .at) ?? ""
+        reactions = try c.decodeIfPresent([String].self, forKey: .reactions) ?? []
+        edited = try c.decodeIfPresent(Bool.self, forKey: .edited) ?? false
+    }
 }
 
 public struct ChatMessagesResponse: Codable, Sendable {
@@ -112,6 +172,38 @@ public struct CustomerDetailProfile: Sendable, Equatable {
     public var tasks: [FollowupTask]
 }
 
+public struct FollowupOverviewItem: Identifiable, Sendable, Hashable {
+    public var id: String { task.id }
+    public let task: FollowupTask
+    public let chat: ChatSummary
+    public let isOverdue: Bool
+    public let isToday: Bool
+}
+
+public struct GroupMemberItem: Identifiable, Codable, Sendable, Hashable {
+    public let id: String
+    public let name: String
+    public let phone: String
+    public let role: String // "superadmin" | "admin" | "member"
+}
+
+public struct GroupInfoDetail: Codable, Sendable, Equatable {
+    public let chatId: String
+    public let subject: String
+    public let description: String
+    public let participantCount: Int
+    public let members: [GroupMemberItem]
+}
+
+public struct WAAccountStatus: Identifiable, Codable, Sendable, Equatable {
+    public var id: String { account }
+    public let account: String
+    public let state: String // "online" | "offline" | "scan" | "attention" | "failed"
+    public let phone: String
+    public let name: String
+    public let restricted: Bool
+}
+
 public struct AIRewriteOption: Identifiable, Sendable, Equatable {
     public let id: String
     public let strategy: String
@@ -134,6 +226,33 @@ public struct QuickScriptItem: Identifiable, Sendable, Equatable {
     public let title: String
     public let foreignText: String
     public let chineseHint: String
+    public var pinned: Bool = false
+}
+
+public struct QuoteCatalogItem: Identifiable, Sendable, Equatable {
+    public let id: String
+    public let sku: String
+    public let name: String
+    public let unitPrice: Double
+    public let currency: String
+    public let moq: Int
+    public let unit: String
+}
+
+public struct MaterialAssetItem: Identifiable, Sendable, Equatable {
+    public let id: String
+    public let group: String
+    public let title: String
+    public let kind: String // "image" | "pdf" | "video"
+    public let sizeLabel: String
+    public let caption: String
+}
+
+public struct NumberCheckResult: Sendable, Equatable {
+    public let phone: String
+    public let registered: Bool
+    public let chatId: String
+    public let displayName: String
 }
 
 public struct InAppPushBanner: Identifiable, Sendable, Equatable {

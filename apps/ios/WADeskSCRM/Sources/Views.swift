@@ -33,6 +33,17 @@ enum WADeskTheme {
         return fmt.string(from: date)
     }
 
+    static func formatDayDivider(_ timestampMs: Int64) -> String {
+        guard timestampMs > 0 else { return "今天" }
+        let date = Date(timeIntervalSince1970: Double(timestampMs) / 1000.0)
+        let cal = Calendar.current
+        if cal.isDateInToday(date) { return "今天" }
+        if cal.isDateInYesterday(date) { return "昨天" }
+        let fmt = DateFormatter()
+        fmt.dateFormat = cal.isDate(date, equalTo: Date(), toGranularity: .year) ? "M月d日" : "yyyy年M月d日"
+        return fmt.string(from: date)
+    }
+
     static func formatBubbleTime(_ timestampMs: Int64) -> String {
         guard timestampMs > 0 else { return "" }
         let date = Date(timeIntervalSince1970: Double(timestampMs) / 1000.0)
@@ -153,7 +164,7 @@ struct LoginView: View {
                     }
                     Text("WA Desk SCRM")
                         .font(.title2.bold())
-                    Text("外贸客服移动端工作台")
+                    Text("外贸客服移动端工作台 · v1a")
                         .font(.subheadline)
                         .foregroundStyle(.secondary)
                 }
@@ -204,7 +215,7 @@ struct LoginView: View {
 
                 HStack {
                     Rectangle().fill(Color(.separator)).frame(height: 0.5)
-                    Text("UI/UX 验收体验")
+                    Text("沙盒验收模式")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                     Rectangle().fill(Color(.separator)).frame(height: 0.5)
@@ -216,7 +227,7 @@ struct LoginView: View {
                 } label: {
                     HStack(spacing: 8) {
                         Image(systemName: "sparkles")
-                        Text("进入离线演示模式（Mock 业务数据）")
+                        Text(appState.mockStore.isRealSnapshot ? "进入真实业务只读快照（\(appState.mockStore.snapshotSiteName)）" : "进入离线演示模式（Mock 业务数据）")
                             .font(.subheadline.weight(.semibold))
                     }
                     .frame(maxWidth: .infinity)
@@ -228,7 +239,7 @@ struct LoginView: View {
 
                 Spacer()
 
-                Text("v\(appState.appVersion) · SwiftUI 原生端")
+                Text("v\(appState.appVersion) · SwiftUI 原生端 v1a")
                     .font(.caption2)
                     .foregroundStyle(.tertiary)
                     .padding(.bottom, 8)
@@ -254,9 +265,14 @@ struct MainTabView: View {
                 .badge(appState.groupUnreadCount)
                 .tag(1)
 
+            FollowupsTabView()
+                .tabItem { Label("跟进", systemImage: "checklist") }
+                .badge(appState.pendingFollowupBadge)
+                .tag(2)
+
             SettingsView()
                 .tabItem { Label("我的", systemImage: "person.crop.circle.fill") }
-                .tag(2)
+                .tag(3)
         }
         .tint(WADeskTheme.brandTeal)
     }
@@ -267,6 +283,7 @@ struct SettingsView: View {
     @State private var confirmLogout = false
 
     var body: some View {
+        @Bindable var state = appState
         NavigationStack {
             List {
                 if let session = appState.session {
@@ -284,14 +301,12 @@ struct SettingsView: View {
                                 HStack(spacing: 6) {
                                     Text(session.displayName)
                                         .font(.headline)
-                                    if appState.isDemoMode {
-                                        Text("演示模式")
-                                            .font(.caption2.weight(.semibold))
-                                            .foregroundStyle(WADeskTheme.brandTeal)
-                                            .padding(.horizontal, 6)
-                                            .padding(.vertical, 2)
-                                            .background(WADeskTheme.brandTeal.opacity(0.14), in: Capsule())
-                                    }
+                                    Text(appState.isDemoMode ? (appState.mockStore.isRealSnapshot ? "真实快照" : "演示模式") : "线上实时")
+                                        .font(.caption2.weight(.semibold))
+                                        .foregroundStyle(appState.isDemoMode ? WADeskTheme.brandTeal : .green)
+                                        .padding(.horizontal, 6)
+                                        .padding(.vertical, 2)
+                                        .background((appState.isDemoMode ? WADeskTheme.brandTeal : Color.green).opacity(0.14), in: Capsule())
                                 }
                                 Text("账号：\(session.username) · 子站：\(session.site)")
                                     .font(.caption)
@@ -300,6 +315,42 @@ struct SettingsView: View {
                         }
                         .padding(.vertical, 4)
                     }
+                }
+
+                Section("WhatsApp 号码连接状态") {
+                    if appState.waAccounts.isEmpty {
+                        Text("暂无已绑定号码")
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                    } else {
+                        ForEach(appState.waAccounts) { acc in
+                            HStack(spacing: 10) {
+                                Circle()
+                                    .fill(acc.state == "online" ? Color.green : (acc.state == "attention" ? Color.orange : Color.red))
+                                    .frame(width: 9, height: 9)
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(acc.name.isEmpty ? acc.account : acc.name)
+                                        .font(.subheadline.weight(.medium))
+                                    Text(acc.phone.isEmpty ? acc.account : acc.phone)
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                }
+                                Spacer()
+                                Text(acc.state == "online" ? "在线" : (acc.state == "offline" ? "离线" : acc.state))
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(acc.state == "online" ? .green : .orange)
+                            }
+                        }
+                    }
+                }
+
+                Section("聊单 AI 与翻译偏好") {
+                    Toggle("自动显示中文译文", isOn: $state.autoShowTranslations)
+                    Toggle("发送前译文核对保护", isOn: $state.sendGuardEnabled)
+                    Toggle("静音群聊系统推送", isOn: Binding(
+                        get: { appState.muteGroupPush },
+                        set: { val in Task { await appState.updateGroupPushMute(val) } }
+                    ))
                 }
 
                 if appState.isDemoMode {
@@ -313,30 +364,34 @@ struct SettingsView: View {
                     }
                 }
 
-                Section("系统通知与版本") {
+                Section("推送通道与版本") {
                     LabeledContent("APNs 杀进程推送") {
-                        Text(appState.isDemoMode ? "演示模式（已就绪）" : (appState.pushRegistered ? "已绑定设备" : "待真机授权"))
+                        Text(appState.isDemoMode ? "沙盒验收中（协议已就绪）" : (appState.pushRegistered ? "已绑定设备" : "待真机授权"))
                             .foregroundStyle(appState.pushRegistered ? .green : .secondary)
                     }
-                    LabeledContent("客户端版本", value: "v\(appState.appVersion)")
+                    LabeledContent("实时事件通道") {
+                        Text(appState.isDemoMode ? "本地沙盒" : (appState.sseConnected ? "SSE 已连接" : "重连中…"))
+                            .foregroundStyle(appState.sseConnected ? .green : .secondary)
+                    }
+                    LabeledContent("客户端版本", value: "v\(appState.appVersion) (v1a)")
                     if let ver = appState.versionInfo {
-                        LabeledContent("服务器版本", value: "v\(ver.latestVersion)")
+                        LabeledContent("服务器最新版本", value: "v\(ver.latestVersion)")
                     }
                 }
 
                 Section {
-                    Button(appState.isDemoMode ? "退出演示模式（切换账号）" : "退出登录", role: .destructive) {
+                    Button(appState.isDemoMode ? "退出演示模式（切换线上登录）" : "退出登录", role: .destructive) {
                         confirmLogout = true
                     }
                 }
             }
             .navigationTitle("我的")
             .confirmationDialog(
-                appState.isDemoMode ? "确定退出演示模式？" : "确定退出当前账号并解绑本机推送？",
+                appState.isDemoMode ? "确定退出演示模式并回到登录页？" : "确定退出当前账号并解绑本机推送？",
                 isPresented: $confirmLogout,
                 titleVisibility: .visible
             ) {
-                Button(appState.isDemoMode ? "退出演示模式" : "退出登录", role: .destructive) {
+                Button(appState.isDemoMode ? "回到登录页" : "退出登录", role: .destructive) {
                     Task { await appState.logout() }
                 }
                 Button("取消", role: .cancel) {}

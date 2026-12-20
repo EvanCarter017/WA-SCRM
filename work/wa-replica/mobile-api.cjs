@@ -128,29 +128,38 @@ function normalizeMessage(m, fallbackChatId = '', fallbackAccount = '') {
   if (!m || typeof m !== 'object') return null;
   const side = m.side === 'out' || m.fromMe ? 'out' : (m.side === 'sys' || m.type === 'handoff' ? 'sys' : 'in');
   const ts = parseStampMs(m.ts || m.at || m.timestamp || m.time);
-  const text = String(m.text ?? m.body ?? m.caption ?? '');
-  const id = String(m.waId || m.id || '');
+  const rawText = String(m.text ?? m.body ?? m.caption ?? m.transcript ?? '');
+  const revoked = Boolean(m.revoked || m.status === 'revoked');
+  const waId = String(m.wa || m.waId || (m.id && !String(m.id).startsWith('m_') ? m.id : ''));
+  const id = String(m.id || waId || '');
+  const quotedId = String(m.quotedId || m.quotedMessageId || (typeof m.quoted === 'object' && m.quoted ? m.quoted.id || '' : ''));
+  const quotedText = String(m.quotedText || (typeof m.quoted === 'string' ? m.quoted : (m.quoted?.text || m.quoted?.body || '')));
+  const rawType = String(m.type || (m.media ? (m.media.kind || 'media') : 'text')).toLowerCase();
+  const inferredKind = rawType === 'voice' ? 'audio' : (['image', 'sticker', 'video', 'document', 'audio'].includes(rawType) ? rawType : '');
+  const mediaObj = m.media && typeof m.media === 'object'
+    ? {
+        mime: String(m.media.mime || m.media.mimetype || ''),
+        filename: String(m.media.filename || m.media.name || ''),
+        kind: String(m.media.kind || inferredKind),
+      }
+    : (inferredKind ? { mime: '', filename: String(m.file?.name || m.file || ''), kind: inferredKind } : null);
   return {
-    id: id || `m_${ts}_${crypto.createHash('sha1').update(`${side}|${text}`).digest('hex').slice(0, 8)}`,
-    waId: String(m.waId || (m.id && !String(m.id).startsWith('m_') ? m.id : '')),
+    id: id || `m_${ts}_${crypto.createHash('sha1').update(`${side}|${rawText}`).digest('hex').slice(0, 8)}`,
+    waId,
     chatId: String(m.chatId || m.chat || fallbackChatId || ''),
     account: String(m.account || fallbackAccount || ''),
     side,
-    type: String(m.type || (m.media ? (m.media.kind || 'media') : 'text')),
-    text,
-    translation: String(m.translation || ''),
+    type: rawType,
+    text: revoked ? '已撤回一条消息' : rawText,
+    translation: revoked ? '' : String(m.translated || m.translation || ''),
     translatedTo: String(m.translatedTo || ''),
     senderName: String(m.senderName || m.authorName || ''),
     senderPhone: String(m.senderPhone || ''),
-    quotedId: String(m.quotedId || m.quotedMessageId || ''),
-    quotedText: String(m.quotedText || ''),
-    status: String(m.status || ''),
-    hasMedia: Boolean(m.hasMedia || m.media),
-    media: m.media && typeof m.media === 'object' ? {
-      mime: String(m.media.mime || m.media.mimetype || ''),
-      filename: String(m.media.filename || m.media.name || ''),
-      kind: String(m.media.kind || ''),
-    } : null,
+    quotedId,
+    quotedText: quotedText.slice(0, 160),
+    status: revoked ? 'revoked' : String(m.status || ''),
+    hasMedia: Boolean(m.hasMedia || mediaObj || m.file),
+    media: mediaObj,
     timestampMs: ts,
     at: ts ? new Date(ts).toISOString() : String(m.at || ''),
   };
@@ -217,21 +226,21 @@ function createMobileApi({ dir, siteId, site, waLink = null, apnsPush = null, no
         chatId: waChat || cid,
         customerId: cid,
         account: String(c.account || ''),
-        name: String(c.name || c.pushName || c.phone || waChat || cid),
+        name: String(c.name || c.waName || c.pushName || c.phone || waChat || cid),
         phone: String(c.phone || ''),
         isGroup,
         unread: Math.max(0, Math.trunc(Number(c.unread) || 0)),
-        pinned: Boolean(c.pinned),
-        muted: Boolean(c.muted),
+        pinned: Boolean(c.pinned || c.star),
+        muted: Boolean(c.muted || c.waMuted),
         archived: Boolean(c.archived),
         tags: Array.isArray(c.tags) ? c.tags.map(String) : [],
         tier: String(c.tier || ''),
-        status: String(c.status || ''),
+        status: String(c.customerStatus || c.status || ''),
         notes: String(c.notes || ''),
         engagement: String(c.engagement || 'open'),
-        lastMessageText: lastMsg ? (lastMsg.text || (lastMsg.hasMedia ? '[媒体消息]' : '')) : String(c.lastMessage || ''),
+        lastMessageText: lastMsg ? (lastMsg.text || (lastMsg.hasMedia ? '[媒体消息]' : '')) : String(c.preview || c.lastMessage || ''),
         lastMessageSide: lastMsg ? lastMsg.side : '',
-        lastMessageAt: lastMsg ? lastMsg.timestampMs : parseStampMs(c.lastActiveAt || c.updatedAt),
+        lastMessageAt: lastMsg ? lastMsg.timestampMs : parseStampMs(c.lastAt || c.lastActiveAt || c.updatedAt),
         messages: msgList,
         seenIds,
       };
@@ -489,6 +498,7 @@ function createMobileApi({ dir, siteId, site, waLink = null, apnsPush = null, no
         const st = String(patch.status || '').trim().toLowerCase();
         if (!CUSTOMER_STATUSES.has(st)) throw problem('invalid-request');
         updated.status = st;
+        updated.customerStatus = st;
       }
       updated.updatedAt = new Date(now()).toISOString();
       const setPayload = { [`customers/${updated.id}`]: updated };

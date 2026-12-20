@@ -16,14 +16,27 @@ final class AppState {
     var groupChats: [ChatSummary] = []
     var directUnreadCount: Int = 0
     var groupUnreadCount: Int = 0
+    var followupItems: [FollowupOverviewItem] = []
+    var waAccounts: [WAAccountStatus] = []
     var versionInfo: MobileVersionInfo?
     var apnsToken: String?
     var pushRegistered: Bool = false
+    var sseConnected: Bool = false
+    var lastEventSeq: Int = 0
+
+    // User preferences
+    var autoShowTranslations: Bool = true
+    var muteGroupPush: Bool = false
+    var sendGuardEnabled: Bool = true
+
+    // Navigation & overlays
     var selectedTab: Int = 0
     var pendingDeepLinkChatId: String?
     var activeBanner: InAppPushBanner?
     var isBusy: Bool = false
     var errorMessage: String?
+
+    private var sseTask: Task<Void, Never>?
 
     init(api: MobileAPIClient = MobileAPIClient(), keychain: KeychainStore = KeychainStore()) {
         self.api = api
@@ -48,20 +61,27 @@ final class AppState {
         Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.1.0"
     }
 
+    var pendingFollowupBadge: Int {
+        followupItems.filter { !$0.task.done }.count
+    }
+
     func bootstrap() async {
-        if ProcessInfo.processInfo.arguments.contains("--demo-mode") {
+        if ProcessInfo.processInfo.arguments.contains("--demo-mode") || (session == nil && mockStore.isRealSnapshot) {
             enterDemoMode()
             return
         }
         if let session {
             await api.configure(token: session.token, site: session.site)
             await refreshAllChats()
+            await refreshWAStatus()
             await requestPushPermissionAndRegister()
+            startLiveSSE()
         }
         versionInfo = try? await api.checkVersion(currentVersion: appVersion)
     }
 
     func enterDemoMode() {
+        stopLiveSSE()
         isDemoMode = true
         errorMessage = nil
         session = StoredSession(
@@ -70,6 +90,7 @@ final class AppState {
             username: mockStore.snapshotSiteName,
             displayName: mockStore.snapshotDisplayName
         )
+        waAccounts = mockStore.waAccounts
         versionInfo = MobileVersionInfo(
             platform: "ios",
             latestVersion: appVersion,
@@ -94,13 +115,16 @@ final class AppState {
             isDemoMode = false
             self.session = stored
             await refreshAllChats()
+            await refreshWAStatus()
             await requestPushPermissionAndRegister()
+            startLiveSSE()
         } catch {
             errorMessage = error.localizedDescription
         }
     }
 
     func logout() async {
+        stopLiveSSE()
         if !isDemoMode {
             await api.logout(deviceToken: apnsToken)
             keychain.clearSession()
@@ -109,6 +133,8 @@ final class AppState {
         session = nil
         directChats = []
         groupChats = []
+        followupItems = []
+        waAccounts = []
         directUnreadCount = 0
         groupUnreadCount = 0
         pushRegistered = false
@@ -130,6 +156,7 @@ final class AppState {
             groupChats = gRes.chats
             directUnreadCount = dRes.directUnreadCount
             groupUnreadCount = gRes.groupUnreadCount
+            lastEventSeq = max(dRes.lastEventSeq, gRes.lastEventSeq)
             try? await UNUserNotificationCenter.current().setBadgeCount(dRes.directUnreadCount + dRes.groupUnreadCount)
         } catch let MobileAPIError.httpStatus(code, _) where code == 401 {
             await logout()
@@ -138,11 +165,51 @@ final class AppState {
         }
     }
 
+    func refreshWAStatus() async {
+        if isDemoMode {
+            waAccounts = mockStore.waAccounts
+            return
+        }
+        if let list = try? await api.fetchWAStatus() {
+            waAccounts = list
+        }
+    }
+
     func syncFromMockStore(search: String = "") {
         directChats = mockStore.listDirect(search: search)
         groupChats = mockStore.listGroups(search: search)
         directUnreadCount = mockStore.directUnreadTotal
         groupUnreadCount = mockStore.groupUnreadTotal
+        followupItems = mockStore.followupOverviewItems()
+    }
+
+    func startLiveSSE() {
+        guard !isDemoMode, session != nil else { return }
+        stopLiveSSE()
+        sseTask = Task { [weak self] in
+            while !Task.isCancelled {
+                guard let self else { return }
+                let cursor = self.lastEventSeq
+                do {
+                    self.sseConnected = true
+                    let stream = await self.api.streamEvents(after: cursor)
+                    for try await ev in stream {
+                        if ev.event == "wa" {
+                            await self.refreshAllChats()
+                        }
+                    }
+                } catch {
+                    self.sseConnected = false
+                }
+                try? await Task.sleep(for: .seconds(4))
+            }
+        }
+    }
+
+    func stopLiveSSE() {
+        sseTask?.cancel()
+        sseTask = nil
+        sseConnected = false
     }
 
     func togglePin(chatId: String) {
@@ -150,6 +217,13 @@ final class AppState {
             mockStore.togglePinned(chatId: chatId)
             syncFromMockStore()
             UIImpactFeedbackGenerator(style: .light).impactOccurred()
+            return
+        }
+        if let chat = chatById(chatId) {
+            Task {
+                try? await api.setPinned(account: chat.account, chatId: chat.chatId, pinned: !chat.pinned)
+                await refreshAllChats()
+            }
         }
     }
 
@@ -158,6 +232,13 @@ final class AppState {
             mockStore.toggleUnread(chatId: chatId)
             syncFromMockStore()
             UIImpactFeedbackGenerator(style: .light).impactOccurred()
+            return
+        }
+        if let chat = chatById(chatId) {
+            Task {
+                try? await api.markRead(account: chat.account, chatId: chat.chatId, unread: chat.unread == 0)
+                await refreshAllChats()
+            }
         }
     }
 
@@ -166,6 +247,13 @@ final class AppState {
             mockStore.toggleMuted(chatId: chatId)
             syncFromMockStore()
             UIImpactFeedbackGenerator(style: .light).impactOccurred()
+            return
+        }
+        if let chat = chatById(chatId) {
+            Task {
+                try? await api.setMuted(account: chat.account, chatId: chat.chatId, muted: !chat.muted)
+                await refreshAllChats()
+            }
         }
     }
 
@@ -173,6 +261,39 @@ final class AppState {
         if isDemoMode {
             mockStore.markRead(chatId: chatId)
             syncFromMockStore()
+            return
+        }
+        if let chat = chatById(chatId), chat.unread > 0 {
+            Task {
+                try? await api.markRead(account: chat.account, chatId: chat.chatId, unread: false)
+                await refreshAllChats()
+            }
+        }
+    }
+
+    func toggleFollowupTask(customerId: String, taskId: String, chatId: String) {
+        if isDemoMode {
+            mockStore.toggleTask(customerId: customerId, taskId: taskId)
+            syncFromMockStore()
+            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+            return
+        }
+        Task {
+            try? await api.patchCustomer(chatId: chatId, name: nil, tier: nil, status: nil, tags: nil, notes: nil, toggleTaskId: taskId)
+            await refreshAllChats()
+        }
+    }
+
+    func addFollowupTask(customerId: String, chatId: String, title: String, due: String) {
+        if isDemoMode {
+            mockStore.addTask(customerId: customerId, title: title, due: due)
+            syncFromMockStore()
+            UINotificationFeedbackGenerator().notificationOccurred(.success)
+            return
+        }
+        Task {
+            try? await api.patchCustomer(chatId: chatId, name: nil, tier: nil, status: nil, tags: nil, notes: nil, addTaskTitle: title, addTaskDue: due)
+            await refreshAllChats()
         }
     }
 
@@ -212,6 +333,12 @@ final class AppState {
         }
     }
 
+    func updateGroupPushMute(_ muted: Bool) async {
+        muteGroupPush = muted
+        guard !isDemoMode, let token = apnsToken else { return }
+        await handleReceivedAPNsToken(token)
+    }
+
     private func handleReceivedAPNsToken(_ token: String) async {
         apnsToken = token
         guard session != nil, !isDemoMode else { return }
@@ -225,7 +352,8 @@ final class AppState {
                 deviceToken: token,
                 environment: env,
                 deviceName: UIDevice.current.name,
-                appVersion: appVersion
+                appVersion: appVersion,
+                mutedGroups: muteGroupPush
             )
             pushRegistered = true
         } catch {

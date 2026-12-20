@@ -190,15 +190,30 @@ struct CustomerCardSheet: View {
     }
 
     private func save() {
-        appState.mockStore.updateCustomer(
-            chatId: chatId,
-            name: name.trimmingCharacters(in: .whitespacesAndNewlines),
-            tier: tier,
-            status: status,
-            tags: tags,
-            notes: notes
-        )
-        appState.syncFromMockStore()
+        let cleanName = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        if appState.isDemoMode {
+            appState.mockStore.updateCustomer(
+                chatId: chatId,
+                name: cleanName,
+                tier: tier,
+                status: status,
+                tags: tags,
+                notes: notes
+            )
+            appState.syncFromMockStore()
+        } else {
+            Task {
+                try? await appState.api.patchCustomer(
+                    chatId: chatId,
+                    name: cleanName,
+                    tier: tier,
+                    status: status,
+                    tags: tags,
+                    notes: notes
+                )
+                await appState.refreshAllChats()
+            }
+        }
         savedNotice = true
         Task {
             try? await Task.sleep(for: .milliseconds(700))

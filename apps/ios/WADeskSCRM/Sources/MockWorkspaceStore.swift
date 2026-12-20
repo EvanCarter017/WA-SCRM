@@ -34,6 +34,20 @@ enum LocalMediaResolver {
         let url = documentsDir.appendingPathComponent(rel)
         return UIImage(contentsOfFile: url.path)
     }
+
+    static func saveTemporaryPhoto(_ image: UIImage) -> String? {
+        guard let data = image.jpegData(compressionQuality: 0.82) else { return nil }
+        let dir = documentsDir.appendingPathComponent("media", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let name = "local_\(UUID().uuidString.prefix(8)).jpg"
+        let target = dir.appendingPathComponent(name)
+        do {
+            try data.write(to: target)
+            return "media/\(name)"
+        } catch {
+            return nil
+        }
+    }
 }
 
 @MainActor
@@ -49,35 +63,67 @@ final class MockWorkspaceStore {
     private var countryByChat: [String: String]
     private var tasksByCustomer: [String: [FollowupTask]]
 
-    let quickScripts: [QuickScriptItem] = [
+    var quickScripts: [QuickScriptItem] = [
         QuickScriptItem(
             id: "qs1",
             category: "报价",
             title: "500件阶梯报价与交期",
             foreignText: "For 500 pcs, our factory-direct price is $18.50/unit FOB Shenzhen, lead time 5–7 business days with DHL Express door-to-door.",
-            chineseHint: "500件工厂直供价 $18.50/件，5-7个工作日出货，支持DHL直达。"
+            chineseHint: "500件工厂直供价 $18.50/件，5-7个工作日出货，支持DHL直达。",
+            pinned: true
         ),
         QuickScriptItem(
             id: "qs2",
             category: "物流",
             title: "发单号与签收跟进",
             foreignText: "Your parcel has been picked up by DHL! Tracking #8492017462 — estimated delivery in 4–6 working days. I'll keep an eye on it for you.",
-            chineseHint: "包裹已交DHL揽收，单号8492017462，预计4-6个工作日送达，我会持续盯单。"
+            chineseHint: "包裹已交DHL揽收，单号8492017462，预计4-6个工作日送达，我会持续盯单。",
+            pinned: true
         ),
         QuickScriptItem(
             id: "qs3",
             category: "破冰",
             title: "新询盘礼貌开场",
             foreignText: "Hi! Thanks for reaching out. Could you share the quantity and destination country so I can prepare an accurate landed quote for you?",
-            chineseHint: "您好，感谢咨询！麻烦告知大概采购数量和目的国家，我马上给您核算含运费报价。"
+            chineseHint: "您好，感谢咨询！麻烦告知大概采购数量和目的国家，我马上给您核算含运费报价。",
+            pinned: false
         ),
         QuickScriptItem(
             id: "qs4",
             category: "促单",
             title: "样品确认后推进首单",
             foreignText: "Glad to hear the sample quality met your expectations! If we lock the 300-unit trial batch this week, I can reserve priority production slots for you.",
-            chineseHint: "很高兴样品让您满意！本周确认300件试单我可以帮您优先锁产线排期。"
+            chineseHint: "很高兴样品让您满意！本周确认300件试单我可以帮您优先锁产线排期。",
+            pinned: false
         ),
+        QuickScriptItem(
+            id: "qs5",
+            category: "收款",
+            title: "付款方式说明（T/T & PayPal）",
+            foreignText: "We accept 30% deposit via Bank T/T, Wise, or PayPal before production, and 70% balance against packing inspection photos before dispatch.",
+            chineseHint: "支持T/T银行转账、Wise或PayPal，30%定金排产，出货前发验货图付尾款。",
+            pinned: false
+        ),
+    ]
+
+    let quoteCatalog: [QuoteCatalogItem] = [
+        QuoteCatalogItem(id: "q1", sku: "PRO-500-EM", name: "祖母绿硬质礼盒主款", unitPrice: 18.20, currency: "$", moq: 100, unit: "pcs"),
+        QuoteCatalogItem(id: "q2", sku: "STD-200-MT", name: "哑光经典款（支持压印Logo）", unitPrice: 14.80, currency: "$", moq: 200, unit: "pcs"),
+        QuoteCatalogItem(id: "q3", sku: "BOX-GIFT-01", name: "定制加厚天地盖礼盒", unitPrice: 2.40, currency: "$", moq: 100, unit: "pcs"),
+        QuoteCatalogItem(id: "q4", sku: "DDP-AIR-MX", name: "墨西哥/欧美空派双清包税运费", unitPrice: 3.10, currency: "$", moq: 50, unit: "pcs"),
+        QuoteCatalogItem(id: "q5", sku: "SMP-KIT-05", name: "5件装高质样品套组（含DHL）", unitPrice: 65.00, currency: "$", moq: 1, unit: "set"),
+    ]
+
+    let materialAssets: [MaterialAssetItem] = [
+        MaterialAssetItem(id: "mat_1", group: "产品实拍", title: "2026 热销新品九宫格高清图", kind: "image", sizeLabel: "1.8 MB", caption: "Here is our 2026 best-seller lineup with real studio photos."),
+        MaterialAssetItem(id: "mat_2", group: "产品实拍", title: "定制礼盒烫金工艺微距实拍", kind: "image", sizeLabel: "2.1 MB", caption: "Close-up of our gold-foil custom logo box finish."),
+        MaterialAssetItem(id: "mat_3", group: "报价与手册", title: "2026 英文完整产品目录.pdf", kind: "pdf", sizeLabel: "6.4 MB", caption: "Attached is our full 2026 wholesale product catalog (USD pricing)."),
+        MaterialAssetItem(id: "mat_4", group: "工厂资质", title: "深圳厂区质检与装柜实拍视频", kind: "video", sizeLabel: "8.2 MB", caption: "Quick walkthrough of our QC line and export packing process."),
+    ]
+
+    let waAccounts: [WAAccountStatus] = [
+        WAAccountStatus(account: "wa_main", state: "online", phone: "+86 138 0013 8000", name: "主业务号 · S1", restricted: false),
+        WAAccountStatus(account: "wa_backup", state: "online", phone: "+852 5123 4567", name: "欧美大客专号 · S2", restricted: false),
     ]
 
     init(allowLocalSeed: Bool = true) {
@@ -95,6 +141,18 @@ final class MockWorkspaceStore {
             self.languageByChat = seed.languageByChat
             self.countryByChat = seed.countryByChat
             self.tasksByCustomer = seed.tasksByCustomer
+            // Ensure real snapshot still has actionable sample follow-up items if none were recorded yet, so Tab 3 is verifiable.
+            if self.tasksByCustomer.isEmpty, let first = seed.directChats.first {
+                self.tasksByCustomer[first.customerId] = [
+                    FollowupTask(id: "t_demo_1", customerId: first.customerId, title: "跟进客户最新报价反馈并确认交期", due: "今天 18:00", done: false)
+                ]
+                if seed.directChats.count > 1 {
+                    let second = seed.directChats[1]
+                    self.tasksByCustomer[second.customerId] = [
+                        FollowupTask(id: "t_demo_2", customerId: second.customerId, title: "二次触达客户确认样品 / 订单细节", due: "已逾期 · 昨天", done: false)
+                    ]
+                }
+            }
             return
         }
 
@@ -310,10 +368,10 @@ final class MockWorkspaceStore {
                 FollowupTask(id: "t2", customerId: "c_sofia", title: "确认定制贴标 AI 设计稿尺寸", due: "明天 11:00", done: false),
             ],
             "c_marcus": [
-                FollowupTask(id: "t3", customerId: "c_marcus", title: "发 DHL 揽收单号并同步预计签收日", due: "今天 19:30", done: false),
+                FollowupTask(id: "t3", customerId: "c_marcus", title: "发 DHL 揽收单号并同步预计签收日", due: "已逾期 · 昨天", done: false),
             ],
             "c_elena": [
-                FollowupTask(id: "t4", customerId: "c_elena", title: "发 200 件小批 Logo 定制方案促成首单", due: "明天 15:00", done: false),
+                FollowupTask(id: "t4", customerId: "c_elena", title: "发 200 件小批 Logo 定制方案促成首单", due: "今天 20:00", done: false),
             ],
         ]
 
@@ -326,7 +384,7 @@ final class MockWorkspaceStore {
                     translation: "你好！我们已经收到 100 件样品了，我们的客户非常喜欢这个包装质感。",
                     translatedTo: "zh", senderName: "Sofia Martinez", senderPhone: "5215512345678",
                     quotedId: "", quotedText: "", status: "read", hasMedia: false, media: nil,
-                    timestampMs: nowMs - 42 * min, at: ""
+                    timestampMs: nowMs - 26 * hour, at: "", reactions: ["❤️"]
                 ),
                 ChatMessage(
                     id: "m_s2", waId: "wa_s2", chatId: "5215512345678@c.us", account: "wa_main",
@@ -476,13 +534,9 @@ final class MockWorkspaceStore {
         ]
     }
 
-    func listDirect(search: String) -> [ChatSummary] {
-        sortAndFilter(directChats, search: search)
-    }
-
-    func listGroups(search: String) -> [ChatSummary] {
-        sortAndFilter(groupChats, search: search)
-    }
+    func listDirect(search: String) -> [ChatSummary] { sortAndFilter(directChats, search: search) }
+    func listGroups(search: String) -> [ChatSummary] { sortAndFilter(groupChats, search: search) }
+    func listAllChats() -> [ChatSummary] { directChats + groupChats }
 
     var directUnreadTotal: Int { directChats.reduce(0) { $0 + $1.unread } }
     var groupUnreadTotal: Int { groupChats.reduce(0) { $0 + $1.unread } }
@@ -502,37 +556,122 @@ final class MockWorkspaceStore {
             notes: notesByChat[chatId] ?? "",
             engagement: "open",
             customerLanguage: languageByChat[chatId] ?? "英语 (en-US)",
-            countryLabel: countryByChat[chatId] ?? "海外客户",
+            countryLabel: countryByChat[chatId] ?? (c.isGroup ? "WhatsApp 群聊" : "海外客户"),
             tasks: tasksByCustomer[c.customerId] ?? []
         )
     }
 
-    func markRead(chatId: String) {
-        mutateChat(chatId) { $0.unread = 0 }
+    func followupOverviewItems() -> [FollowupOverviewItem] {
+        var items: [FollowupOverviewItem] = []
+        for c in directChats {
+            let tasks = tasksByCustomer[c.customerId] ?? []
+            for t in tasks {
+                let overdue = !t.done && (t.due.contains("逾期") || t.due.contains("昨天"))
+                let today = !t.done && t.due.contains("今天")
+                items.append(FollowupOverviewItem(task: t, chat: c, isOverdue: overdue, isToday: today))
+            }
+        }
+        return items.sorted { a, b in
+            if a.task.done != b.task.done { return !a.task.done }
+            if a.isOverdue != b.isOverdue { return a.isOverdue }
+            if a.isToday != b.isToday { return a.isToday }
+            return a.chat.lastMessageAt > b.chat.lastMessageAt
+        }
     }
 
-    func toggleUnread(chatId: String) {
-        mutateChat(chatId) { $0.unread = $0.unread > 0 ? 0 : 1 }
+    func groupInfo(for chatId: String) -> GroupInfoDetail {
+        let g = chat(for: chatId)
+        let msgs = messagesByChat[chatId] ?? []
+        var seen = Set<String>()
+        var derived: [GroupMemberItem] = [
+            GroupMemberItem(id: "gm_self", name: "\(snapshotDisplayName)（我）", phone: "+86 138 0013 8000", role: "superadmin")
+        ]
+        for m in msgs where !m.senderName.isEmpty && !seen.contains(m.senderName) {
+            seen.insert(m.senderName)
+            derived.append(GroupMemberItem(
+                id: "gm_\(derived.count)",
+                name: m.senderName,
+                phone: m.senderPhone.isEmpty ? "群内成员" : m.senderPhone,
+                role: derived.count == 1 ? "admin" : "member"
+            ))
+        }
+        if derived.count < 3 {
+            derived.append(GroupMemberItem(id: "gm_ops", name: "出货协同 · 仓库", phone: "+86 139 2210 8899", role: "admin"))
+            derived.append(GroupMemberItem(id: "gm_qc", name: "质检专员", phone: "+86 137 6601 2345", role: "member"))
+        }
+        return GroupInfoDetail(
+            chatId: chatId,
+            subject: g?.name ?? "WhatsApp 群聊",
+            description: "用于客户订单进度、物流报关与多方确认沟通。",
+            participantCount: max(derived.count, 5),
+            members: derived
+        )
     }
 
-    func togglePinned(chatId: String) {
-        mutateChat(chatId) { $0.pinned.toggle() }
-    }
+    func markRead(chatId: String) { mutateChat(chatId) { $0.unread = 0 } }
+    func toggleUnread(chatId: String) { mutateChat(chatId) { $0.unread = $0.unread > 0 ? 0 : 1 } }
+    func togglePinned(chatId: String) { mutateChat(chatId) { $0.pinned.toggle() } }
+    func toggleMuted(chatId: String) { mutateChat(chatId) { $0.muted.toggle() } }
 
-    func toggleMuted(chatId: String) {
-        mutateChat(chatId) { $0.muted.toggle() }
+    func checkNumber(_ rawPhone: String) -> NumberCheckResult {
+        let digits = rawPhone.filter(\.isNumber)
+        let valid = digits.count >= 7
+        return NumberCheckResult(
+            phone: rawPhone,
+            registered: valid,
+            chatId: "\(digits)@c.us",
+            displayName: valid ? "新客户 +\(digits)" : rawPhone
+        )
     }
 
     @discardableResult
-    func appendOutgoing(chatId: String, text: String, chinesePreview: String = "", quoted: ChatMessage? = nil) -> ChatMessage {
+    func ensureNewDirectChat(phone: String, name: String) -> ChatSummary {
+        let digits = phone.filter(\.isNumber)
+        let chatId = "\(digits)@c.us"
+        if let existing = chat(for: chatId) { return existing }
+        let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
+        let cleanName = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        let created = ChatSummary(
+            chatId: chatId,
+            customerId: "c_new_\(digits.suffix(6))",
+            account: "wa_main",
+            name: cleanName.isEmpty ? "+\(digits)" : cleanName,
+            phone: "+\(digits)",
+            isGroup: false,
+            unread: 0,
+            pinned: false,
+            muted: false,
+            archived: false,
+            tags: ["主动新建"],
+            tier: "B",
+            status: "organic",
+            lastMessageText: "新建客户档案，点击发送第一条消息",
+            lastMessageSide: "out",
+            lastMessageAt: nowMs,
+            avatarUrl: ""
+        )
+        directChats.insert(created, at: 0)
+        messagesByChat[chatId] = []
+        return created
+    }
+
+    @discardableResult
+    func appendOutgoing(
+        chatId: String,
+        text: String,
+        chinesePreview: String = "",
+        quoted: ChatMessage? = nil,
+        media: ChatMediaInfo? = nil,
+        type: String = "text"
+    ) -> ChatMessage {
         let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
         let msg = ChatMessage(
             id: "m_out_\(UUID().uuidString.prefix(8))",
             waId: "wa_out_\(nowMs)",
             chatId: chatId,
-            account: "wa_main",
+            account: chat(for: chatId)?.account ?? "wa_main",
             side: "out",
-            type: "text",
+            type: type,
             text: text,
             translation: chinesePreview,
             translatedTo: chinesePreview.isEmpty ? "" : "zh",
@@ -541,14 +680,15 @@ final class MockWorkspaceStore {
             quotedId: quoted?.id ?? "",
             quotedText: quoted.map { $0.text.isEmpty ? "[媒体消息]" : String($0.text.prefix(80)) } ?? "",
             status: "sent",
-            hasMedia: false,
-            media: nil,
+            hasMedia: media != nil,
+            media: media,
             timestampMs: nowMs,
             at: ""
         )
         messagesByChat[chatId, default: []].append(msg)
+        let preview = text.isEmpty ? (media?.kind == "image" ? "[图片]" : "[文件]") : text
         mutateChat(chatId) {
-            $0.lastMessageText = text
+            $0.lastMessageText = preview
             $0.lastMessageSide = "out"
             $0.lastMessageAt = nowMs
             $0.unread = 0
@@ -560,6 +700,49 @@ final class MockWorkspaceStore {
         guard var list = messagesByChat[chatId], let idx = list.firstIndex(where: { $0.id == messageId }) else { return }
         list[idx].status = "read"
         messagesByChat[chatId] = list
+    }
+
+    func toggleReaction(chatId: String, messageId: String, emoji: String) {
+        guard var list = messagesByChat[chatId], let idx = list.firstIndex(where: { $0.id == messageId }) else { return }
+        if let existing = list[idx].reactions.firstIndex(of: emoji) {
+            list[idx].reactions.remove(at: existing)
+        } else {
+            list[idx].reactions.append(emoji)
+        }
+        messagesByChat[chatId] = list
+    }
+
+    func editMessage(chatId: String, messageId: String, newText: String) {
+        guard var list = messagesByChat[chatId], let idx = list.firstIndex(where: { $0.id == messageId }) else { return }
+        list[idx].text = newText
+        list[idx].edited = true
+        messagesByChat[chatId] = list
+        if idx == list.count - 1 {
+            mutateChat(chatId) { $0.lastMessageText = newText }
+        }
+    }
+
+    func forwardMessage(_ msg: ChatMessage, toChatIds: [String]) {
+        for targetId in toChatIds {
+            _ = appendOutgoing(
+                chatId: targetId,
+                text: msg.text,
+                chinesePreview: msg.translation,
+                media: msg.media,
+                type: msg.type
+            )
+        }
+    }
+
+    func translateSingleMessage(chatId: String, messageId: String) -> ChatMessage? {
+        guard var list = messagesByChat[chatId], let idx = list.firstIndex(where: { $0.id == messageId }) else { return nil }
+        if list[idx].translation.isEmpty {
+            let orig = list[idx].text
+            list[idx].translation = "【中文译文】\(orig)"
+            list[idx].translatedTo = "zh"
+            messagesByChat[chatId] = list
+        }
+        return list[idx]
     }
 
     func revokeMessage(chatId: String, messageId: String) {
@@ -576,8 +759,8 @@ final class MockWorkspaceStore {
             list[idx].text = "Hola, necesitamos asegurar que las 500 cajas lleguen antes del 15 del próximo mes para nuestra campaña."
             list[idx].translation = "你好，我们需要确保这 500 套在下个月 15 号之前送达，赶上我们的促销活动。"
         } else {
-            list[idx].text = "Oi! Pode repetir o mesmo pedido do mês passado, 300 unidades na cor preta por favor."
-            list[idx].translation = "嗨！麻烦照上个月的订单再补一单，300 件黑色款谢谢。"
+            list[idx].text = "Hi, can you confirm the shipping schedule and share the invoice once ready?"
+            list[idx].translation = "你好，麻烦确认一下发货排期，发票准备好后发我一下。"
         }
         list[idx].translatedTo = "zh"
         messagesByChat[chatId] = list
@@ -684,7 +867,7 @@ final class MockWorkspaceStore {
             id: "t_\(UUID().uuidString.prefix(6))",
             customerId: customerId,
             title: title,
-            due: due.isEmpty ? "明天 10:00" : due,
+            due: due.isEmpty ? "今天 18:00" : due,
             done: false
         )
         tasksByCustomer[customerId, default: []].insert(task, at: 0)

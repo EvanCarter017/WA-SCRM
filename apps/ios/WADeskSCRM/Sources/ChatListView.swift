@@ -4,6 +4,7 @@ enum InboxFilter: String, CaseIterable, Identifiable {
     case all = "全部"
     case unread = "未读"
     case pinned = "置顶"
+    case vip = "VIP"
 
     var id: String { rawValue }
 }
@@ -16,6 +17,7 @@ struct ChatListView: View {
     @State private var searchText = ""
     @State private var filter: InboxFilter = .all
     @State private var navPath = NavigationPath()
+    @State private var showNewChatSheet = false
 
     private var sourceChats: [ChatSummary] {
         isGroupTab ? appState.groupChats : appState.directChats
@@ -30,6 +32,8 @@ struct ChatListView: View {
             byFilter = sourceChats.filter { $0.unread > 0 }
         case .pinned:
             byFilter = sourceChats.filter { $0.pinned }
+        case .vip:
+            byFilter = sourceChats.filter { $0.tier.uppercased() == "S" || $0.tier.uppercased() == "A" }
         }
         let q = searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard !q.isEmpty else { return byFilter }
@@ -83,29 +87,29 @@ struct ChatListView: View {
                                         .opacity(0)
                                 )
                                 .listRowInsets(EdgeInsets(top: 10, leading: 14, bottom: 10, trailing: 14))
-                            .swipeActions(edge: .leading, allowsFullSwipe: true) {
-                                Button {
-                                    appState.toggleUnread(chatId: chat.chatId)
-                                } label: {
-                                    Label(chat.unread > 0 ? "标为已读" : "标为未读", systemImage: chat.unread > 0 ? "envelope.open.fill" : "envelope.badge.fill")
+                                .swipeActions(edge: .leading, allowsFullSwipe: true) {
+                                    Button {
+                                        appState.toggleUnread(chatId: chat.chatId)
+                                    } label: {
+                                        Label(chat.unread > 0 ? "标为已读" : "标为未读", systemImage: chat.unread > 0 ? "envelope.open.fill" : "envelope.badge.fill")
+                                    }
+                                    .tint(.blue)
                                 }
-                                .tint(.blue)
-                            }
-                            .swipeActions(edge: .trailing, allowsFullSwipe: false) {
-                                Button {
-                                    appState.toggleMute(chatId: chat.chatId)
-                                } label: {
-                                    Label(chat.muted ? "取消静音" : "静音", systemImage: chat.muted ? "bell.fill" : "bell.slash.fill")
-                                }
-                                .tint(.orange)
+                                .swipeActions(edge: .trailing, allowsFullSwipe: false) {
+                                    Button {
+                                        appState.toggleMute(chatId: chat.chatId)
+                                    } label: {
+                                        Label(chat.muted ? "取消静音" : "静音", systemImage: chat.muted ? "bell.fill" : "bell.slash.fill")
+                                    }
+                                    .tint(.orange)
 
-                                Button {
-                                    appState.togglePin(chatId: chat.chatId)
-                                } label: {
-                                    Label(chat.pinned ? "取消置顶" : "置顶", systemImage: chat.pinned ? "pin.slash.fill" : "pin.fill")
+                                    Button {
+                                        appState.togglePin(chatId: chat.chatId)
+                                    } label: {
+                                        Label(chat.pinned ? "取消置顶" : "置顶", systemImage: chat.pinned ? "pin.slash.fill" : "pin.fill")
+                                    }
+                                    .tint(WADeskTheme.brandTeal)
                                 }
-                                .tint(WADeskTheme.brandTeal)
-                            }
                         }
                     }
                     .listStyle(.plain)
@@ -116,18 +120,34 @@ struct ChatListView: View {
             }
             .navigationTitle(title)
             .navigationBarTitleDisplayMode(.large)
-            .searchable(text: $searchText, placement: .navigationBarDrawer(displayMode: .automatic), prompt: isGroupTab ? "搜索群聊名称或消息" : "搜索客户、备注、标签或消息")
+            .searchable(text: $searchText, placement: .navigationBarDrawer(displayMode: .automatic), prompt: isGroupTab ? "搜索群聊名称或消息" : "搜索客户、手机号、标签或消息")
             .toolbar {
-                if appState.isDemoMode {
-                    ToolbarItem(placement: .topBarTrailing) {
+                if !isGroupTab {
+                    ToolbarItemGroup(placement: .topBarTrailing) {
+                        if appState.isDemoMode {
+                            Button {
+                                appState.triggerDemoIncomingPush()
+                            } label: {
+                                Image(systemName: "bell.badge")
+                                    .accessibilityLabel("模拟来信通知")
+                            }
+                        }
                         Button {
-                            appState.triggerDemoIncomingPush()
+                            showNewChatSheet = true
                         } label: {
-                            Image(systemName: "bell.badge")
-                                .accessibilityLabel("模拟来信通知")
+                            Image(systemName: "square.and.pencil")
+                                .accessibilityLabel("新建客户会话")
                         }
                     }
                 }
+            }
+            .sheet(isPresented: $showNewChatSheet) {
+                NewChatSheet { createdChatId in
+                    showNewChatSheet = false
+                    navPath.append(createdChatId)
+                }
+                .presentationDetents([.medium])
+                .presentationDragIndicator(.visible)
             }
             .navigationDestination(for: String.self) { chatId in
                 if let chat = appState.chatById(chatId) {
@@ -184,8 +204,8 @@ struct ChatListView: View {
                 .foregroundStyle(WADeskTheme.brandTeal)
             Text(
                 appState.mockStore.isRealSnapshot
-                    ? "真实只读快照（\(appState.mockStore.snapshotSiteName) · 本地沙盒，发送不会外发）· 左右滑动置顶/标未读"
-                    : "离线演示数据 · 试试左右滑动会话置顶/标未读，或点右上角铃铛模拟来信"
+                    ? "真实只读快照（\(appState.mockStore.snapshotSiteName) · 沙盒安全隔离，发送不外发）· 左右滑动置顶/未读"
+                    : "离线演示数据 · 左右滑动置顶/未读，点右上角铃铛模拟来信或新建会话"
             )
                 .font(.caption)
                 .foregroundStyle(.secondary)
@@ -196,7 +216,9 @@ struct ChatListView: View {
 }
 
 struct ChatRowView: View {
+    @Environment(AppState.self) private var appState
     let chat: ChatSummary
+    @State private var remoteAvatar: UIImage?
 
     private var initials: String {
         let clean = chat.name.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -206,7 +228,7 @@ struct ChatRowView: View {
     var body: some View {
         HStack(spacing: 12) {
             ZStack(alignment: .bottomTrailing) {
-                if let avatarImg = LocalMediaResolver.loadAvatarImage(relativePath: chat.avatarUrl) {
+                if let avatarImg = LocalMediaResolver.loadAvatarImage(relativePath: chat.avatarUrl) ?? remoteAvatar {
                     Image(uiImage: avatarImg)
                         .resizable()
                         .scaledToFill()
@@ -293,9 +315,109 @@ struct ChatRowView: View {
                                 .padding(.vertical, 1.5)
                                 .background(Color(.tertiarySystemFill), in: Capsule())
                         }
+                        if chat.tags.count > 3 {
+                            Text("+\(chat.tags.count - 3)")
+                                .font(.system(size: 10, weight: .medium))
+                                .foregroundStyle(.tertiary)
+                        }
                     }
                 }
             }
+        }
+        .task(id: chat.avatarUrl) {
+            guard !appState.isDemoMode, chat.avatarUrl.hasPrefix("/api/"), remoteAvatar == nil else { return }
+            if let data = await appState.api.fetchBinary(relativePath: chat.avatarUrl),
+               let img = UIImage(data: data) {
+                remoteAvatar = img
+            }
+        }
+    }
+}
+
+struct NewChatSheet: View {
+    @Environment(AppState.self) private var appState
+    @Environment(\.dismiss) private var dismiss
+    let onOpenChat: (String) -> Void
+
+    @State private var phoneInput = ""
+    @State private var remarkName = ""
+    @State private var checking = false
+    @State private var checkResult: NumberCheckResult?
+    @State private var errorMsg: String?
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section("输入客户 WhatsApp 手机号（含国家区号）") {
+                    TextField("例如：+1 310 555 0199 或 5215512345678", text: $phoneInput)
+                        .keyboardType(.phonePad)
+                    TextField("客户备注名（可选）", text: $remarkName)
+                }
+
+                Section {
+                    Button {
+                        Task { await check() }
+                    } label: {
+                        HStack {
+                            if checking { ProgressView().controlSize(.small) }
+                            Text(checking ? "正在向 WhatsApp 核验注册状态…" : "验证该号码是否已注册 WhatsApp")
+                        }
+                    }
+                    .disabled(checking || phoneInput.filter(\.isNumber).count < 6)
+                }
+
+                if let res = checkResult {
+                    Section("核验结果") {
+                        HStack {
+                            Image(systemName: res.registered ? "checkmark.seal.fill" : "xmark.octagon.fill")
+                                .foregroundStyle(res.registered ? .green : .orange)
+                            Text(res.registered ? "已开通 WhatsApp（可直接发起对话）" : "未检测到有效 WhatsApp 账号")
+                                .font(.subheadline)
+                        }
+                        if res.registered {
+                            Button {
+                                let created = appState.mockStore.ensureNewDirectChat(phone: phoneInput, name: remarkName)
+                                appState.syncFromMockStore()
+                                onOpenChat(created.chatId)
+                            } label: {
+                                Label("立即进入聊天页", systemImage: "paperplane.fill")
+                                    .font(.headline)
+                                    .frame(maxWidth: .infinity)
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .tint(WADeskTheme.brandTeal)
+                        }
+                    }
+                }
+
+                if let err = errorMsg {
+                    Text(err).font(.caption).foregroundStyle(.red)
+                }
+            }
+            .navigationTitle("新建会话 / 查号")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    Button("关闭") { dismiss() }
+                }
+            }
+        }
+    }
+
+    private func check() async {
+        checking = true
+        errorMsg = nil
+        defer { checking = false }
+        if appState.isDemoMode {
+            try? await Task.sleep(for: .milliseconds(350))
+            checkResult = appState.mockStore.checkNumber(phoneInput)
+            return
+        }
+        let account = appState.waAccounts.first?.account ?? "wa1"
+        do {
+            checkResult = try await appState.api.checkNumber(account: account, number: phoneInput)
+        } catch {
+            errorMsg = error.localizedDescription
         }
     }
 }
