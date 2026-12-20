@@ -1917,9 +1917,7 @@ private struct MessageBubbleSurface: View {
                     .font(.system(size: 10).monospacedDigit())
                     .foregroundStyle(.secondary)
                 if isOutgoing && !isRevoked {
-                    Image(systemName: message.status == "read" ? "checkmark.circle.fill" : "checkmark")
-                        .font(.system(size: 10))
-                        .foregroundStyle(message.status == "read" ? WADeskTheme.primaryBlue : .secondary)
+                    WhatsAppReceiptTickView(status: message.status, compact: false)
                 }
             }
         }

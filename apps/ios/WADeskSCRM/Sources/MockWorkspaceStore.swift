@@ -454,10 +454,20 @@ final class MockWorkspaceStore {
                 }
                 self.tagDefs = inferred
             }
-            // Hydrate per-chat language from languageByChat if missing on ChatSummary
+            // Hydrate per-chat language & lastMessageStatus from snapshot messages when absent on ChatSummary
             for i in self.directChats.indices {
-                if self.directChats[i].language.isEmpty, let lang = self.languageByChat[self.directChats[i].chatId] {
+                let cid = self.directChats[i].chatId
+                if self.directChats[i].language.isEmpty, let lang = self.languageByChat[cid] {
                     self.directChats[i].language = Self.normalizeLanguageCode(lang)
+                }
+                if self.directChats[i].lastMessageStatus.isEmpty, let lastSt = self.messagesByChat[cid]?.last?.status {
+                    self.directChats[i].lastMessageStatus = lastSt
+                }
+            }
+            for i in self.groupChats.indices {
+                let gid = self.groupChats[i].chatId
+                if self.groupChats[i].lastMessageStatus.isEmpty, let lastSt = self.messagesByChat[gid]?.last?.status {
+                    self.groupChats[i].lastMessageStatus = lastSt
                 }
             }
             return
@@ -1293,6 +1303,7 @@ final class MockWorkspaceStore {
         mutateChat(chatId) {
             $0.lastMessageText = preview
             $0.lastMessageSide = "out"
+            $0.lastMessageStatus = "sent"
             $0.lastMessageAt = nowMs
             $0.unread = 0
             $0.recontactAckAt = nowMs
@@ -1347,7 +1358,11 @@ final class MockWorkspaceStore {
         }
         messagesByChat[chatId] = list
         if let last = list.last {
-            mutateChat(chatId) { $0.lastMessageText = last.text }
+            mutateChat(chatId) {
+                $0.lastMessageText = last.text
+                $0.lastMessageSide = last.side
+                $0.lastMessageStatus = last.status
+            }
         }
     }
 
@@ -1660,6 +1675,7 @@ final class MockWorkspaceStore {
         directChats[idx].unread += 1
         directChats[idx].lastMessageText = body
         directChats[idx].lastMessageSide = "in"
+        directChats[idx].lastMessageStatus = ""
         directChats[idx].lastMessageAt = nowMs
 
         let suffix = directChats[idx].engagement == "closed" ? "【复联待处理】" : ""

@@ -253,6 +253,7 @@ function createMobileApi({ dir, siteId, site, waLink = null, apnsPush = null, no
         createdAt: String(c.createdAt || ''),
         lastMessageText: lastMsg ? (lastMsg.text || (lastMsg.hasMedia ? '[媒体消息]' : '')) : String(c.preview || c.lastMessage || ''),
         lastMessageSide: lastMsg ? lastMsg.side : '',
+        lastMessageStatus: lastMsg ? String(lastMsg.status || '') : '',
         lastMessageAt: lastMsg ? lastMsg.timestampMs : parseStampMs(c.lastAt || c.lastActiveAt || c.updatedAt),
         messages: msgList,
         seenIds,
@@ -306,6 +307,7 @@ function createMobileApi({ dir, siteId, site, waLink = null, apnsPush = null, no
               createdAt: '',
               lastMessageText: '',
               lastMessageSide: '',
+              lastMessageStatus: '',
               lastMessageAt: 0,
               messages: [],
               seenIds: new Set(),
@@ -345,6 +347,7 @@ function createMobileApi({ dir, siteId, site, waLink = null, apnsPush = null, no
               entry.lastMessageAt = nm.timestampMs;
               entry.lastMessageText = nm.text || (nm.hasMedia ? '[媒体消息]' : '');
               entry.lastMessageSide = nm.side;
+              entry.lastMessageStatus = String(nm.status || '');
             }
           }
         }
@@ -423,6 +426,7 @@ function createMobileApi({ dir, siteId, site, waLink = null, apnsPush = null, no
       createdAt: entry.createdAt || '',
       lastMessageText: entry.lastMessageText,
       lastMessageSide: entry.lastMessageSide,
+      lastMessageStatus: entry.lastMessageStatus || '',
       lastMessageAt: entry.lastMessageAt,
       avatarUrl: entry.account && entry.chatId
         ? `/api/wa/avatar?account=${encodeURIComponent(entry.account)}&chat=${encodeURIComponent(entry.chatId)}`

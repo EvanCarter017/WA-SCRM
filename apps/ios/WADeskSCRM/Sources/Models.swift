@@ -181,6 +181,7 @@ public struct ChatSummary: Codable, Sendable, Identifiable, Hashable {
     public var createdAt: String
     public var lastMessageText: String
     public var lastMessageSide: String
+    public var lastMessageStatus: String
     public var lastMessageAt: Int64
     public let avatarUrl: String
 
@@ -188,7 +189,7 @@ public struct ChatSummary: Codable, Sendable, Identifiable, Hashable {
         case chatId, customerId, account, name, phone, isGroup, unread, pinned, star, muted, archived, blocked
         case tags, groups, tier, status, engagement, closedReason, closedAt, reactivatedCount, recontactAckAt
         case source, campaign, language, aiPersona, createdAt
-        case lastMessageText, lastMessageSide, lastMessageAt, avatarUrl
+        case lastMessageText, lastMessageSide, lastMessageStatus, lastMessageAt, avatarUrl
     }
 
     public init(
@@ -220,6 +221,7 @@ public struct ChatSummary: Codable, Sendable, Identifiable, Hashable {
         createdAt: String = "",
         lastMessageText: String,
         lastMessageSide: String,
+        lastMessageStatus: String = "",
         lastMessageAt: Int64,
         avatarUrl: String
     ) {
@@ -251,6 +253,7 @@ public struct ChatSummary: Codable, Sendable, Identifiable, Hashable {
         self.createdAt = createdAt
         self.lastMessageText = lastMessageText
         self.lastMessageSide = lastMessageSide
+        self.lastMessageStatus = lastMessageStatus
         self.lastMessageAt = lastMessageAt
         self.avatarUrl = avatarUrl
     }
@@ -285,6 +288,7 @@ public struct ChatSummary: Codable, Sendable, Identifiable, Hashable {
         createdAt = try c.decodeIfPresent(String.self, forKey: .createdAt) ?? ""
         lastMessageText = try c.decodeIfPresent(String.self, forKey: .lastMessageText) ?? ""
         lastMessageSide = try c.decodeIfPresent(String.self, forKey: .lastMessageSide) ?? ""
+        lastMessageStatus = try c.decodeIfPresent(String.self, forKey: .lastMessageStatus) ?? ""
         lastMessageAt = try c.decodeIfPresent(Int64.self, forKey: .lastMessageAt) ?? 0
         avatarUrl = try c.decodeIfPresent(String.self, forKey: .avatarUrl) ?? ""
     }

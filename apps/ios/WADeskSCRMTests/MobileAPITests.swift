@@ -259,4 +259,21 @@ final class MobileAPITests: XCTestCase {
         // Missing file path returns nil cleanly without throwing
         XCTAssertNil(LocalMediaResolver.loadAvatarImage(relativePath: "avatars/does-not-exist-999.jpg"))
     }
+
+    func testWhatsAppReceiptStateMappingAndShapes() {
+        XCTAssertEqual(WhatsAppReceiptState(rawStatus: "pending"), .pending)
+        XCTAssertEqual(WhatsAppReceiptState(rawStatus: "sending"), .pending)
+        XCTAssertEqual(WhatsAppReceiptState(rawStatus: "queued"), .pending)
+        XCTAssertEqual(WhatsAppReceiptState(rawStatus: "sent"), .sent)
+        XCTAssertEqual(WhatsAppReceiptState(rawStatus: ""), .sent)
+        XCTAssertEqual(WhatsAppReceiptState(rawStatus: "delivered"), .delivered)
+        XCTAssertEqual(WhatsAppReceiptState(rawStatus: "read"), .read)
+        XCTAssertEqual(WhatsAppReceiptState(rawStatus: "played"), .read)
+        XCTAssertEqual(WhatsAppReceiptState(rawStatus: "failed"), .failed)
+        XCTAssertEqual(WhatsAppReceiptState(rawStatus: "revoked"), .hidden)
+
+        let rect = CGRect(x: 0, y: 0, width: 16, height: 10)
+        XCTAssertFalse(WhatsAppSingleTickShape().path(in: rect).isEmpty)
+        XCTAssertFalse(WhatsAppDoubleTickShape().path(in: rect).isEmpty)
+    }
 }

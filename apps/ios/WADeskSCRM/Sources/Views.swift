@@ -12,6 +12,12 @@ enum WADeskTheme {
     static let outBubbleLight = Color(red: 236 / 255, green: 253 / 255, blue: 245 / 255)  // #ECFDF5
     static let outBubbleDark = Color(red: 12 / 255, green: 68 / 255, blue: 54 / 255)
 
+    // WhatsApp Business iOS authentic receipt tick colors
+    static let waReadBlueLight = Color(red: 52 / 255, green: 183 / 255, blue: 241 / 255) // #34B7F1
+    static let waReadBlueDark = Color(red: 83 / 255, green: 189 / 255, blue: 235 / 255)  // #53BDEB
+    static let waTickGrayLight = Color(red: 134 / 255, green: 150 / 255, blue: 160 / 255) // #8696A0
+    static let waTickGrayDark = Color(red: 154 / 255, green: 166 / 255, blue: 178 / 255)  // #9AA6B2
+
     static func tierColor(_ tier: String) -> Color {
         switch tier.uppercased() {
         case "S": return warningAmber
@@ -69,6 +75,130 @@ enum WADeskTheme {
         let fmt = DateFormatter()
         fmt.dateFormat = "HH:mm"
         return fmt.string(from: date)
+    }
+}
+
+// MARK: - WhatsApp Business iOS Authentic Receipt Ticks (clock / ✓ / ✓✓ gray / ✓✓ blue / failed)
+
+public enum WhatsAppReceiptState: Equatable, Sendable {
+    case pending
+    case sent
+    case delivered
+    case read
+    case failed
+    case hidden
+
+    public init(rawStatus: String) {
+        switch rawStatus.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "pending", "sending", "queued", "clock":
+            self = .pending
+        case "delivered":
+            self = .delivered
+        case "read", "played":
+            self = .read
+        case "failed", "error":
+            self = .failed
+        case "revoked":
+            self = .hidden
+        default:
+            self = .sent
+        }
+    }
+
+    public var accessibilityLabel: String {
+        switch self {
+        case .pending: return "发送中"
+        case .sent: return "已发送"
+        case .delivered: return "已送达"
+        case .read: return "已读"
+        case .failed: return "发送失败"
+        case .hidden: return ""
+        }
+    }
+}
+
+/// Crisp WhatsApp single check tick (`✓`)
+public struct WhatsAppSingleTickShape: Shape {
+    public init() {}
+
+    public func path(in rect: CGRect) -> Path {
+        let w = rect.width
+        let h = rect.height
+        var p = Path()
+        p.move(to: CGPoint(x: rect.minX + w * 0.14, y: rect.minY + h * 0.54))
+        p.addLine(to: CGPoint(x: rect.minX + w * 0.39, y: rect.minY + h * 0.82))
+        p.addLine(to: CGPoint(x: rect.minX + w * 0.88, y: rect.minY + h * 0.20))
+        return p
+    }
+}
+
+/// Authentic WhatsApp overlapping double check ticks (`✓✓` — parallel up-strokes with crisp tucked gap)
+public struct WhatsAppDoubleTickShape: Shape {
+    public init() {}
+
+    public func path(in rect: CGRect) -> Path {
+        let w = rect.width
+        let h = rect.height
+        var p = Path()
+        // First (left) checkmark
+        p.move(to: CGPoint(x: rect.minX + w * 0.06, y: rect.minY + h * 0.55))
+        p.addLine(to: CGPoint(x: rect.minX + w * 0.28, y: rect.minY + h * 0.82))
+        p.addLine(to: CGPoint(x: rect.minX + w * 0.64, y: rect.minY + h * 0.18))
+        // Second (right) tucked checkmark (parallel up-stroke, clean gap)
+        p.move(to: CGPoint(x: rect.minX + w * 0.45, y: rect.minY + h * 0.71))
+        p.addLine(to: CGPoint(x: rect.minX + w * 0.55, y: rect.minY + h * 0.82))
+        p.addLine(to: CGPoint(x: rect.minX + w * 0.92, y: rect.minY + h * 0.18))
+        return p
+    }
+}
+
+struct WhatsAppReceiptTickView: View {
+    let status: String
+    var compact: Bool = false
+
+    @Environment(\.colorScheme) private var colorScheme
+
+    private var state: WhatsAppReceiptState { WhatsAppReceiptState(rawStatus: status) }
+
+    private var tickGray: Color {
+        colorScheme == .dark ? WADeskTheme.waTickGrayDark : WADeskTheme.waTickGrayLight
+    }
+
+    private var readBlue: Color {
+        colorScheme == .dark ? WADeskTheme.waReadBlueDark : WADeskTheme.waReadBlueLight
+    }
+
+    var body: some View {
+        let lineW: CGFloat = compact ? 1.35 : 1.45
+        let style = StrokeStyle(lineWidth: lineW, lineCap: .round, lineJoin: .round)
+
+        Group {
+            switch state {
+            case .pending:
+                Image(systemName: "clock")
+                    .font(.system(size: compact ? 10.5 : 10, weight: .medium))
+                    .foregroundStyle(tickGray)
+            case .sent:
+                WhatsAppSingleTickShape()
+                    .stroke(tickGray, style: style)
+                    .frame(width: compact ? 11.5 : 12, height: compact ? 9.5 : 10)
+            case .delivered:
+                WhatsAppDoubleTickShape()
+                    .stroke(tickGray, style: style)
+                    .frame(width: compact ? 15 : 16, height: compact ? 9.5 : 10)
+            case .read:
+                WhatsAppDoubleTickShape()
+                    .stroke(readBlue, style: style)
+                    .frame(width: compact ? 15 : 16, height: compact ? 9.5 : 10)
+            case .failed:
+                Image(systemName: "exclamationmark.circle.fill")
+                    .font(.system(size: compact ? 11.5 : 11))
+                    .foregroundStyle(WADeskTheme.dangerRed)
+            case .hidden:
+                EmptyView()
+            }
+        }
+        .accessibilityLabel(state.accessibilityLabel)
     }
 }
 

@@ -549,9 +549,12 @@ struct ChatRowView: View {
 
                 HStack(alignment: .center, spacing: 6) {
                     if chat.lastMessageSide == "out" {
-                        Image(systemName: "checkmark.circle.fill")
-                            .font(.system(size: 11))
-                            .foregroundStyle(WADeskTheme.waGreen.opacity(0.75))
+                        let resolvedStatus = chat.lastMessageStatus.isEmpty
+                            ? (appState.isDemoMode ? (appState.mockStore.messages(for: chat.chatId).last?.status ?? "sent") : "sent")
+                            : chat.lastMessageStatus
+                        if resolvedStatus != "revoked" {
+                            WhatsAppReceiptTickView(status: resolvedStatus, compact: true)
+                        }
                     }
                     Text(chat.lastMessageText.isEmpty ? "暂无消息" : chat.lastMessageText)
                         .font(.subheadline)
