@@ -1997,6 +1997,7 @@ function createCrmHubService(db, opts = {}) {
       if (p.fromEmail) p.fromEmail = piiGuard.maskEmail(p.fromEmail);
       if (p.subject && vm.bodyMasking) p.subject = piiGuard.maskBodyText(p.subject);
       if (p.snippet && vm.bodyMasking) p.snippet = piiGuard.maskBodyText(p.snippet);
+      if (p.reason && vm.bodyMasking) p.reason = piiGuard.maskBodyText(p.reason);
       out.payload = p;
     }
     return out;
@@ -3527,8 +3528,10 @@ function createCrmHubService(db, opts = {}) {
       // Rules 2 & 3 (17TRACK exception/expired & delivered) evaluate the 14-day window
       // against the latest tracking event / delivery timestamp rather than order.placedAt,
       // so international parcels ordered >14d ago that fail delivery today still alert!
+      const logisticsNotifications = [];
+      const logisticsResolvedNotifications = [];
       if (!isHistoricalBackfill) {
-        const logChanges = applyLogisticsRules({
+        const logRes = applyLogisticsRules({
           cid,
           store,
           assignedSite,
@@ -3537,12 +3540,15 @@ function createCrmHubService(db, opts = {}) {
           prevFulfillment,
           nextFulfillment,
           deliveredAt: order.deliveredAt || null,
+          prevShipments: existingShipments,
           shipments: mergedShipments,
           occurredAt: incomingUpdatedAt,
           nowIso,
           nowMs,
         });
-        for (const ch of logChanges) todosChanged.push(ch);
+        for (const ch of logRes.changes) todosChanged.push(ch);
+        for (const n of logRes.notifications) logisticsNotifications.push(n);
+        for (const rn of logRes.resolvedNotifications || []) logisticsResolvedNotifications.push(rn);
       }
 
       if ((!existing || reassignedCluster) && !isHistoricalBackfill) {
@@ -3607,6 +3613,8 @@ function createCrmHubService(db, opts = {}) {
         changeSeq,
         todosChanged,
         upgradeProposal,
+        logisticsNotifications,
+        logisticsResolvedNotifications,
       };
     });
 
@@ -3640,8 +3648,140 @@ function createCrmHubService(db, opts = {}) {
           notification: item.notification,
         });
       }
+      for (const item of outcome.logisticsNotifications || []) {
+        onNotify(item.target, {
+          type: 'notification:created',
+          action: item.action || 'logistics_alert',
+          notification: item.notification,
+        });
+      }
+      for (const item of outcome.logisticsResolvedNotifications || []) {
+        onNotify(item.target, {
+          type: 'notification:resolved',
+          id: item.id,
+          status: 'read',
+          customerId: rootCid,
+        });
+      }
     }
     return outcome;
+  }
+
+  function classifyLogisticsAlertSignal(parcel = {}, fulfillmentStatus = 'exception') {
+    const sub = String(parcel?.subStatus || '').trim();
+    const latestEv = Array.isArray(parcel?.events) && parcel.events.length ? parcel.events[0] : null;
+    const stage = String(latestEv?.stage || '').trim();
+    const text = String(parcel?.lastEventText || latestEv?.description || '').trim();
+    const combined = `${sub} ${stage} ${text}`.toLowerCase();
+
+    let returnTrackingNumber = '';
+    const retMatch = /(?:return\s+tracking\s*(?:number|no\.?|#)?|退回单号)\s*[:：#]?\s*([A-Za-z0-9-]{8,40})/i.exec(text);
+    if (retMatch && retMatch[1]) returnTrackingNumber = retMatch[1].trim();
+
+    if (/exception_returned|\breturned\s+to\s+(?:sender|shipper)\b|已退回发件人/i.test(combined)) {
+      return { severityKey: 'returned', labelZh: '已退回发件人', rank: 4, returnTrackingNumber };
+    }
+    if (/exception_returning|\breturning\b|return(?:ing)?\s+(?:package\s+)?to\s+(?:shipper|sender)|return\s+tracking\s+number|退回发件人|退运/i.test(combined)) {
+      return { severityKey: 'returning', labelZh: '退回发件人途中', rank: 3, returnTrackingNumber };
+    }
+    if (/exception_lost|\b(?:lost|destroyed|abandoned|unable to locate)\b|疑似丢件|丢件|销毁/i.test(combined)) {
+      return { severityKey: 'lost', labelZh: '疑似丢件/销毁', rank: 3, returnTrackingNumber };
+    }
+    if (/delivery[_\s-]?failure|undelivered|undeliverable|delivery\s+attempt|refused|rejected|insufficient\s+address|incorrect\s+address|派送失败|拒收/i.test(combined)) {
+      return { severityKey: 'delivery_failed', labelZh: '派送失败/拒收', rank: 2, returnTrackingNumber };
+    }
+    if (/exception_customs|clearance\s+delay|\bcustoms\b|import.*hold|海关|清关/i.test(combined)) {
+      return { severityKey: 'customs', labelZh: '海关查验/扣留', rank: 2, returnTrackingNumber };
+    }
+    if (fulfillmentStatus === 'expired') {
+      return { severityKey: 'expired', labelZh: '物流超时', rank: 1, returnTrackingNumber };
+    }
+    return { severityKey: 'exception', labelZh: '物流异常', rank: 1, returnTrackingNumber };
+  }
+
+  function emitLogisticsNotification({
+    cid,
+    store,
+    orderId,
+    ordNum,
+    kind,
+    badge,
+    signal,
+    parcel = {},
+    isEscalation = false,
+    occurredAt,
+    nowIso,
+    refKey,
+  }) {
+    const { rootId, memberIds } = resolveCluster(cid);
+    if (!rootId || memberIds.length === 0) return [];
+    const ph = memberIds.map(() => '?').join(', ');
+    const members = db.prepare(`SELECT id, name, primary_phone, primary_email, tier FROM crm_customers WHERE id IN (${ph})`).all(...memberIds);
+    const root = members.find((m) => m.id === rootId) || members[0];
+    if (!root) return [];
+
+    const currentTier = getClusterTier(root, members);
+    const custName = root.name || root.primary_phone || root.primary_email || rootId;
+    const targets = resolveStoreNotificationTargets(store.storeId, store.storeDomain);
+    const recipients = targets.length > 0 ? targets : [''];
+
+    const tn = String(parcel?.trackingNumber || '').trim();
+    const carrier = String(parcel?.carrier || '').trim();
+    const evText = String(parcel?.lastEventText || '').trim().slice(0, 140);
+    const retSuffix = signal.returnTrackingNumber ? ` · 退回单号 ${signal.returnTrackingNumber}` : '';
+    const title = isEscalation
+      ? `物流异常升级：${signal.labelZh} · ${ordNum}`
+      : (signal.labelZh && signal.labelZh !== badge ? `${badge}：${signal.labelZh} · ${ordNum}` : `${badge} · ${ordNum}`);
+    const parcelDesc = `${carrier ? `${carrier} ` : ''}${tn || '无单号'}${retSuffix}`;
+    const reason = `${ordNum} (${parcelDesc}) · ${signal.labelZh}${evText ? `：${evText}` : ''}`;
+    const detail = `${custName} · ${reason}${store.storeDomain ? ` (${store.storeDomain})` : ''}`;
+
+    const payload = {
+      customerName: custName,
+      customerPhone: root.primary_phone || null,
+      customerEmail: root.primary_email || null,
+      currentTier,
+      toTier: currentTier,
+      orderId,
+      orderNumber: ordNum,
+      trackingNumber: tn || null,
+      returnTrackingNumber: signal.returnTrackingNumber || null,
+      carrier,
+      severityKey: signal.severityKey,
+      severityLabel: signal.labelZh,
+      isEscalation: Boolean(isEscalation),
+      reason,
+      storeId: store.storeId || '',
+      storeDomain: store.storeDomain || '',
+      occurredAt,
+    };
+
+    const cleanRef = String(refKey || '').trim();
+    const created = [];
+    for (const targetOwner of recipients) {
+      if (cleanRef) {
+        const dup = db.prepare(`
+          SELECT id FROM crm_notifications
+          WHERE customer_id = ? AND target_owner = ? AND ref_key = ?
+          LIMIT 1
+        `).get(rootId, targetOwner, cleanRef);
+        if (dup) continue;
+      }
+      const id = `ntf_${crypto.randomUUID().replace(/-/g, '')}`;
+      db.prepare(`
+        INSERT INTO crm_notifications(
+          id, kind, customer_id, store_id, target_owner, is_broadcast, status,
+          title, detail, payload_json, ref_key, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, 0, 'pending', ?, ?, ?, ?, ?, ?)
+      `).run(id, kind, rootId, store.storeId || '', targetOwner, title, detail, JSON.stringify(payload), cleanRef, nowIso, nowIso);
+      const row = db.prepare(`SELECT * FROM crm_notifications WHERE id = ?`).get(id);
+      created.push({
+        action: isEscalation ? 'logistics_escalated' : kind,
+        target: { targetOwner, targetOwners: targetOwner ? [targetOwner] : [], customerId: rootId },
+        notification: formatNotificationRow(row),
+      });
+    }
+    return created;
   }
 
   function applyLogisticsRules({
@@ -3653,15 +3793,19 @@ function createCrmHubService(db, opts = {}) {
     prevFulfillment,
     nextFulfillment,
     deliveredAt,
+    prevShipments = [],
     shipments,
     occurredAt,
     nowIso,
     nowMs,
   }) {
     const changes = [];
+    const notifications = [];
+    const resolvedNotifications = [];
     const list = Array.isArray(shipments) ? shipments : [];
+    const prevList = Array.isArray(prevShipments) ? prevShipments : [];
 
-    // Rule 2: 17TRACK exception / expired -> ZERO-DELAY urgent pinned alert todo
+    // Rule 2: 17TRACK exception / expired -> ZERO-DELAY urgent pinned alert todo + directed bell/desktop notification
     if ((nextFulfillment === 'exception' || nextFulfillment === 'expired') && prevFulfillment !== nextFulfillment) {
       const badParcel = list.find((s) => s.status === nextFulfillment) || list[0] || {};
       const evIso = badParcel.lastEventAt || badParcel.events?.[0]?.time || occurredAt;
@@ -3670,6 +3814,7 @@ function createCrmHubService(db, opts = {}) {
         const isEx = nextFulfillment === 'exception';
         const kind = isEx ? 'logistics_exception' : 'logistics_expired';
         const badge = isEx ? '物流异常' : '物流超时';
+        const signal = classifyLogisticsAlertSignal(badParcel, nextFulfillment);
         const existingAlert = db.prepare(`
           SELECT id FROM crm_todos
           WHERE kind = ? AND ref_order_id = ? AND status = 'active'
@@ -3697,6 +3842,9 @@ function createCrmHubService(db, opts = {}) {
             JSON.stringify({
               orderNumber: ordNum,
               trackingNumber: badParcel.trackingNumber || null,
+              returnTrackingNumber: signal.returnTrackingNumber || null,
+              severityKey: signal.severityKey,
+              severityLabel: signal.labelZh,
               subStatus: badParcel.subStatus || '',
               lastEventText: badParcel.lastEventText || '',
               storeDomain: store.storeDomain,
@@ -3709,16 +3857,111 @@ function createCrmHubService(db, opts = {}) {
             customerId: cid,
             storeId: store.storeId,
             category: 'tracking',
-            title: `${badge}预警 · ${ordNum}`,
+            title: `${badge}预警（${signal.labelZh}）· ${ordNum}`,
             detail: badParcel.lastEventText || `运单 ${badParcel.trackingNumber || ''} 进入 ${nextFulfillment}`,
             actor: '17track',
             occurredAt: evIso || occurredAt,
           });
         }
+        const ntfList = emitLogisticsNotification({
+          cid,
+          store,
+          orderId,
+          ordNum,
+          kind,
+          badge,
+          signal,
+          parcel: badParcel,
+          isEscalation: false,
+          occurredAt: evIso || occurredAt,
+          nowIso,
+          refKey: `logistics:${orderId}:${kind}:${signal.severityKey}:${signal.returnTrackingNumber || badParcel.trackingNumber || '0'}`,
+        });
+        for (const n of ntfList) notifications.push(n);
+      }
+    } else if (nextFulfillment === 'exception' && prevFulfillment === 'exception') {
+      // Rule 2B: Secondary escalation while already in exception (e.g. customs clearance delay -> returning to shipper / lost)
+      const nextBad = list.find((s) => s.status === 'exception') || list[0] || {};
+      const prevBad = prevList.find((s) => s.trackingNumber && s.trackingNumber === nextBad.trackingNumber)
+        || prevList.find((s) => s.status === 'exception')
+        || prevList[0]
+        || {};
+      const nextSig = classifyLogisticsAlertSignal(nextBad, 'exception');
+      const prevSig = classifyLogisticsAlertSignal(prevBad, 'exception');
+      const escalated = (
+        nextSig.rank > prevSig.rank ||
+        (nextSig.severityKey !== prevSig.severityKey && ['returning', 'returned', 'lost', 'delivery_failed'].includes(nextSig.severityKey)) ||
+        Boolean(nextSig.returnTrackingNumber && nextSig.returnTrackingNumber !== prevSig.returnTrackingNumber)
+      );
+      if (escalated) {
+        const evIso = nextBad.lastEventAt || nextBad.events?.[0]?.time || occurredAt;
+        const evMs = parseIsoMs(evIso) || parseIsoMs(occurredAt) || nowMs;
+        if (nowMs - evMs <= FOURTEEN_DAYS_MS) {
+          const detailJson = JSON.stringify({
+            orderNumber: ordNum,
+            trackingNumber: nextBad.trackingNumber || null,
+            returnTrackingNumber: nextSig.returnTrackingNumber || null,
+            severityKey: nextSig.severityKey,
+            severityLabel: nextSig.labelZh,
+            subStatus: nextBad.subStatus || '',
+            lastEventText: nextBad.lastEventText || '',
+            storeDomain: store.storeDomain,
+          });
+          const nextTitle = `物流异常（${nextSig.labelZh}）· ${ordNum} (${nextBad.trackingNumber || '无单号'})`;
+          const existingAlert = db.prepare(`
+            SELECT id FROM crm_todos
+            WHERE kind = 'logistics_exception' AND ref_order_id = ? AND status = 'active'
+            LIMIT 1
+          `).get(orderId);
+          if (existingAlert) {
+            db.prepare(`
+              UPDATE crm_todos
+              SET title = ?, detail_json = ?, ref_tracking_number = COALESCE(?, ref_tracking_number), updated_at = ?
+              WHERE id = ?
+            `).run(nextTitle, detailJson, nextBad.trackingNumber || null, nowIso, existingAlert.id);
+            changes.push({ id: existingAlert.id, action: 'logistics_exception_escalated' });
+          } else {
+            const todoId = `todo_${crypto.randomUUID().replace(/-/g, '')}`;
+            db.prepare(`
+              INSERT INTO crm_todos(
+                id, customer_id, store_id, assigned_site, kind, status, priority, badge,
+                ref_order_id, ref_tracking_number, due_at, activated_at, title, detail_json, created_at, updated_at
+              ) VALUES (?, ?, ?, ?, 'logistics_exception', 'active', 'urgent', '物流异常', ?, ?, ?, ?, ?, ?, ?, ?)
+            `).run(
+              todoId, cid, store.storeId, assignedSite, orderId, nextBad.trackingNumber || null,
+              nowIso, nowIso, nextTitle, detailJson, nowIso, nowIso
+            );
+            changes.push({ id: todoId, action: 'logistics_exception_escalated' });
+          }
+          addTimeline({
+            customerId: cid,
+            storeId: store.storeId,
+            category: 'tracking',
+            title: `物流异常升级（${nextSig.labelZh}）· ${ordNum}`,
+            detail: nextBad.lastEventText || `运单 ${nextBad.trackingNumber || ''} 升级为 ${nextSig.labelZh}`,
+            actor: '17track',
+            occurredAt: evIso || occurredAt,
+          });
+          const ntfList = emitLogisticsNotification({
+            cid,
+            store,
+            orderId,
+            ordNum,
+            kind: 'logistics_exception',
+            badge: '物流异常',
+            signal: nextSig,
+            parcel: nextBad,
+            isEscalation: true,
+            occurredAt: evIso || occurredAt,
+            nowIso,
+            refKey: `logistics:${orderId}:escalation:${nextSig.severityKey}:${nextSig.returnTrackingNumber || nextBad.trackingNumber || '0'}`,
+          });
+          for (const n of ntfList) notifications.push(n);
+        }
       }
     }
 
-    // Rule 3: Delivered -> Auto repurchase care tag + timeline milestone (and close open logistics alert todos)
+    // Rule 3: Delivered -> Auto repurchase care tag + timeline milestone (and close open logistics alert todos & pending alerts)
     if (nextFulfillment === 'delivered' && prevFulfillment !== 'delivered') {
       const delivParcel = list.find((s) => s.status === 'delivered') || list[0] || {};
       const evIso = deliveredAt || delivParcel.lastEventAt || delivParcel.events?.[0]?.time || occurredAt;
@@ -3736,6 +3979,33 @@ function createCrmHubService(db, opts = {}) {
           WHERE ref_order_id = ? AND kind IN ('logistics_exception', 'logistics_expired') AND status = 'active'
         `).run(nowIso, nowIso, orderId);
         if (closed.changes > 0) changes.push({ id: orderId, action: 'resolved_by_delivery' });
+        const { rootId: delivRootId, memberIds: delivMembers } = resolveCluster(cid);
+        if (delivMembers.length) {
+          const dph = delivMembers.map(() => '?').join(', ');
+          const pendings = db.prepare(`
+            SELECT id, target_owner FROM crm_notifications
+            WHERE customer_id IN (${dph})
+              AND kind IN ('logistics_exception', 'logistics_expired')
+              AND status = 'pending'
+              AND ref_key LIKE ?
+          `).all(...delivMembers, `logistics:${orderId}:%`);
+          if (pendings.length) {
+            db.prepare(`
+              UPDATE crm_notifications
+              SET status = 'read', resolved_by = '17track', resolved_at = ?, updated_at = ?
+              WHERE customer_id IN (${dph})
+                AND kind IN ('logistics_exception', 'logistics_expired')
+                AND status = 'pending'
+                AND ref_key LIKE ?
+            `).run(nowIso, nowIso, ...delivMembers, `logistics:${orderId}:%`);
+            for (const rn of pendings) {
+              resolvedNotifications.push({
+                id: rn.id,
+                target: { targetOwner: rn.target_owner, targetOwners: rn.target_owner ? [rn.target_owner] : [], customerId: delivRootId || cid },
+              });
+            }
+          }
+        }
         addTimeline({
           customerId: cid,
           storeId: store.storeId,
@@ -3749,7 +4019,7 @@ function createCrmHubService(db, opts = {}) {
       }
     }
 
-    return changes;
+    return { changes, notifications, resolvedNotifications };
   }
 
   /**
@@ -3905,7 +4175,7 @@ function createCrmHubService(db, opts = {}) {
 
     const store = resolveStore(ord.store_id, ord.store_domain);
     const assignedSite = store.assignedSite || store.mediaBuyer || '';
-    const todosChanged = withTransaction(db, () => {
+    const logRes = withTransaction(db, () => {
       db.prepare(`
         UPDATE scrm_orders_mirror
         SET shipments_json = ?,
@@ -3933,6 +4203,7 @@ function createCrmHubService(db, opts = {}) {
         prevFulfillment: ord.fulfillment_status,
         nextFulfillment,
         deliveredAt: nextDeliveredAt,
+        prevShipments: existingShipments,
         shipments: mergedShipments,
         occurredAt: maxEvIso,
         nowIso,
@@ -3942,8 +4213,23 @@ function createCrmHubService(db, opts = {}) {
 
     const { rootId } = resolveCluster(ord.customer_id);
     onBroadcast(rootId, { type: 'order:updated', customerId: rootId, omsOrderId: id });
-    if (todosChanged.length > 0) {
-      onBroadcast(rootId, { type: 'todo:changed', customerId: rootId, changes: todosChanged });
+    if (logRes.changes.length > 0) {
+      onBroadcast(rootId, { type: 'todo:changed', customerId: rootId, changes: logRes.changes });
+    }
+    for (const item of logRes.notifications || []) {
+      onNotify(item.target, {
+        type: 'notification:created',
+        action: item.action || 'logistics_alert',
+        notification: item.notification,
+      });
+    }
+    for (const item of logRes.resolvedNotifications || []) {
+      onNotify(item.target, {
+        type: 'notification:resolved',
+        id: item.id,
+        status: 'read',
+        customerId: rootId,
+      });
     }
 
     const skippedCooldownCount = trackingNumbers.length - eligible.length;

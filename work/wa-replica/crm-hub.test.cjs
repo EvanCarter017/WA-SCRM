@@ -4293,3 +4293,254 @@ test('34. First-contact initiation engine: CTWA ad, storefront, organic referral
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('35. Logistics exception/expired instant bell + desktop notifications, secondary return-to-shipper escalation, RBAC & delivery auto-resolve', async () => {
+  const dir = makeTempDir('scrm-log-ntf-');
+  let app = null;
+  try {
+    app = await startTestScrmServer(dir);
+    app.crmHub.service.setUserBoundStoreIds('guanghui', ['s0008']);
+    app.crmHub.service.setUserBoundStoreIds('mango', ['s0010']);
+
+    const ghCookie = await app.login('guanghui');
+    const mangoCookie = await app.login('mango');
+    const adminCookie = await app.login('admin');
+
+    const t0 = new Date(Date.now() - 3 * 3600 * 1000).toISOString();
+    const t1 = new Date(Date.now() - 2 * 3600 * 1000).toISOString();
+    const t2 = new Date(Date.now() - 1 * 3600 * 1000).toISOString();
+    const t3 = new Date().toISOString();
+
+    // 1) Initial paid order in_transit -> creates S-tier upgrade notification, 0 logistics alerts
+    const r0 = app.crmHub.service.ingestOmsEvent({
+      eventId: 'evt_log_ntf_0',
+      eventType: 'hq.order.upserted',
+      envelope: {
+        storeId: 's0008',
+        storeDomain: 'lumornea.com',
+        occurredAt: t0,
+        order: {
+          id: 's0008:wc_12113',
+          externalOrderId: 'wc_12113',
+          orderNumber: 'US20261207676',
+          orderStatus: 'paid',
+          fulfillmentStatus: 'in_transit',
+          amount: '564.90',
+          currency: 'USD',
+          placedAt: t0,
+          paidAt: t0,
+          updatedAt: t0,
+          customerIdentity: { name: 'Robert Smythe', email: 'robert.smythe@example.com', phone: '+19285551234' },
+          shipments: [{ trackingNumber: '386395316157', carrier: 'FedEx', status: 'in_transit', lastEventText: 'Arrived at FedEx hub', lastEventAt: t0 }],
+        },
+      },
+      nowIso: t0,
+    });
+    assert.equal(r0.ok, true);
+    assert.equal((r0.logisticsNotifications || []).length, 0);
+
+    // 2) First entry into exception (customs clearance delay) -> directed notification to guanghui ONLY (0 to mango)
+    const r1 = app.crmHub.service.ingestOmsEvent({
+      eventId: 'evt_log_ntf_1',
+      eventType: 'hq.tracking.updated',
+      envelope: {
+        storeId: 's0008',
+        storeDomain: 'lumornea.com',
+        occurredAt: t1,
+        order: {
+          id: 's0008:wc_12113',
+          externalOrderId: 'wc_12113',
+          orderNumber: 'US20261207676',
+          orderStatus: 'paid',
+          fulfillmentStatus: 'exception',
+          amount: '564.90',
+          currency: 'USD',
+          updatedAt: t1,
+          customerIdentity: { name: 'Robert Smythe', email: 'robert.smythe@example.com', phone: '+19285551234' },
+          shipments: [{
+            trackingNumber: '386395316157',
+            carrier: 'FedEx',
+            status: 'exception',
+            lastEventText: 'Clearance delay - Import, Description provided is insufficient to classify commodity.',
+            lastEventAt: t1,
+          }],
+        },
+      },
+      nowIso: t1,
+    });
+    assert.equal(r1.ok, true);
+    assert.equal(r1.logisticsNotifications.length, 1);
+    assert.equal(r1.logisticsNotifications[0].notification.kind, 'logistics_exception');
+    assert.equal(r1.logisticsNotifications[0].notification.targetOwner, 'guanghui');
+    assert.match(r1.logisticsNotifications[0].notification.title, /海关查验\/扣留.*US20261207676/);
+
+    // Duplicate customs push must NOT create a 2nd notification
+    const r1Dup = app.crmHub.service.ingestOmsEvent({
+      eventId: 'evt_log_ntf_1_dup',
+      eventType: 'hq.tracking.updated',
+      envelope: {
+        storeId: 's0008',
+        storeDomain: 'lumornea.com',
+        occurredAt: t1,
+        order: {
+          id: 's0008:wc_12113',
+          externalOrderId: 'wc_12113',
+          orderNumber: 'US20261207676',
+          orderStatus: 'paid',
+          fulfillmentStatus: 'exception',
+          amount: '564.90',
+          currency: 'USD',
+          updatedAt: t1,
+          customerIdentity: { name: 'Robert Smythe', email: 'robert.smythe@example.com', phone: '+19285551234' },
+          shipments: [{
+            trackingNumber: '386395316157',
+            carrier: 'FedEx',
+            status: 'exception',
+            lastEventText: 'Clearance delay - Import, Description provided is insufficient to classify commodity.',
+            lastEventAt: t1,
+          }],
+        },
+      },
+      nowIso: t1,
+    });
+    assert.equal((r1Dup.logisticsNotifications || []).length, 0);
+
+    // 3) Secondary escalation while already in exception: customs -> Returning package to shipper (+ return tracking number)
+    const r2 = app.crmHub.service.ingestOmsEvent({
+      eventId: 'evt_log_ntf_2',
+      eventType: 'hq.tracking.updated',
+      envelope: {
+        storeId: 's0008',
+        storeDomain: 'lumornea.com',
+        occurredAt: t2,
+        order: {
+          id: 's0008:wc_12113',
+          externalOrderId: 'wc_12113',
+          orderNumber: 'US20261207676',
+          orderStatus: 'paid',
+          fulfillmentStatus: 'exception',
+          amount: '564.90',
+          currency: 'USD',
+          updatedAt: t2,
+          customerIdentity: { name: 'Robert Smythe', email: 'robert.smythe@example.com', phone: '+19285551234' },
+          shipments: [{
+            trackingNumber: '386395316157',
+            carrier: 'FedEx',
+            status: 'exception',
+            lastEventText: 'Returning package to shipper, Return tracking number 547698865706',
+            lastEventAt: t2,
+            events: [{ time: t2, location: 'ANCHORAGE, AK, US', description: 'Returning package to shipper, Return tracking number 547698865706', stage: 'Returning' }],
+          }],
+        },
+      },
+      nowIso: t2,
+    });
+    assert.equal(r2.ok, true);
+    assert.equal(r2.logisticsNotifications.length, 1, 'escalation to Returning must fire a new alert notification');
+    const escNtf = r2.logisticsNotifications[0].notification;
+    assert.equal(escNtf.kind, 'logistics_exception');
+    assert.equal(escNtf.payload.isEscalation, true);
+    assert.equal(escNtf.payload.severityKey, 'returning');
+    assert.equal(escNtf.payload.returnTrackingNumber, '547698865706');
+    assert.match(escNtf.title, /物流异常升级：退回发件人途中 · US20261207676/);
+    assert.match(escNtf.detail, /547698865706/);
+
+    // Repeated Returning push must NOT duplicate
+    const r2Dup = app.crmHub.service.ingestOmsEvent({
+      eventId: 'evt_log_ntf_2_dup',
+      eventType: 'hq.tracking.updated',
+      envelope: {
+        storeId: 's0008',
+        storeDomain: 'lumornea.com',
+        occurredAt: t2,
+        order: {
+          id: 's0008:wc_12113',
+          externalOrderId: 'wc_12113',
+          orderNumber: 'US20261207676',
+          orderStatus: 'paid',
+          fulfillmentStatus: 'exception',
+          amount: '564.90',
+          currency: 'USD',
+          updatedAt: t2,
+          customerIdentity: { name: 'Robert Smythe', email: 'robert.smythe@example.com', phone: '+19285551234' },
+          shipments: [{
+            trackingNumber: '386395316157',
+            carrier: 'FedEx',
+            status: 'exception',
+            lastEventText: 'Returning package to shipper, Return tracking number 547698865706',
+            lastEventAt: t2,
+          }],
+        },
+      },
+      nowIso: t2,
+    });
+    assert.equal((r2Dup.logisticsNotifications || []).length, 0);
+
+    // RBAC check via HTTP: guanghui & admin see both logistics_exception notifications; mango sees 0!
+    const ghNtfs = await (await fetch(`${app.baseUrl}/api/crm/notifications?status=pending`, { headers: { Cookie: ghCookie } })).json();
+    const ghLogNtfs = ghNtfs.items.filter((n) => n.kind === 'logistics_exception');
+    assert.equal(ghLogNtfs.length, 2);
+    const mangoNtfs = await (await fetch(`${app.baseUrl}/api/crm/notifications?status=pending`, { headers: { Cookie: mangoCookie } })).json();
+    assert.equal(mangoNtfs.items.filter((n) => n.kind === 'logistics_exception').length, 0, 'other store agent must not receive s0008 logistics alert');
+    const adminNtfs = await (await fetch(`${app.baseUrl}/api/crm/notifications?status=pending`, { headers: { Cookie: adminCookie } })).json();
+    assert.equal(adminNtfs.items.filter((n) => n.kind === 'logistics_exception').length, 2);
+
+    // Historical backfill must NEVER fire logistics notifications
+    const rHist = app.crmHub.service.ingestOmsEvent({
+      eventId: 'evt_log_ntf_hist',
+      eventType: 'hq.order.upserted',
+      envelope: {
+        storeId: 's0008',
+        storeDomain: 'lumornea.com',
+        isHistoricalBackfill: true,
+        occurredAt: t2,
+        order: {
+          id: 's0008:wc_99999',
+          externalOrderId: 'wc_99999',
+          orderNumber: 'US20261200001',
+          orderStatus: 'paid',
+          fulfillmentStatus: 'exception',
+          amount: '120.00',
+          currency: 'USD',
+          updatedAt: t2,
+          customerIdentity: { name: 'Hist Buyer', email: 'hist.buyer@example.com' },
+          shipments: [{ trackingNumber: '999999999999', carrier: 'FedEx', status: 'exception', lastEventText: 'Returning package to shipper', lastEventAt: t2 }],
+        },
+      },
+      nowIso: t2,
+    });
+    assert.equal((rHist.logisticsNotifications || []).length, 0);
+
+    // 4) Delivered auto-resolves open logistics_exception todo AND pending logistics_exception notifications
+    const r3 = app.crmHub.service.ingestOmsEvent({
+      eventId: 'evt_log_ntf_3',
+      eventType: 'hq.tracking.updated',
+      envelope: {
+        storeId: 's0008',
+        storeDomain: 'lumornea.com',
+        occurredAt: t3,
+        order: {
+          id: 's0008:wc_12113',
+          externalOrderId: 'wc_12113',
+          orderNumber: 'US20261207676',
+          orderStatus: 'paid',
+          fulfillmentStatus: 'delivered',
+          amount: '564.90',
+          currency: 'USD',
+          deliveredAt: t3,
+          updatedAt: t3,
+          customerIdentity: { name: 'Robert Smythe', email: 'robert.smythe@example.com', phone: '+19285551234' },
+          shipments: [{ trackingNumber: '386395316157', carrier: 'FedEx', status: 'delivered', lastEventText: 'Delivered', lastEventAt: t3 }],
+        },
+      },
+      nowIso: t3,
+    });
+    assert.equal(r3.ok, true);
+    assert.equal((r3.logisticsResolvedNotifications || []).length, 2);
+    const ghAfterDeliv = await (await fetch(`${app.baseUrl}/api/crm/notifications?status=pending`, { headers: { Cookie: ghCookie } })).json();
+    assert.equal(ghAfterDeliv.items.filter((n) => n.kind === 'logistics_exception').length, 0);
+  } finally {
+    if (app) await app.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

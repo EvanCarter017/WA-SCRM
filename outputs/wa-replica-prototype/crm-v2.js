@@ -1392,16 +1392,25 @@
             : '<span class="crm2-ntf-scope is-sup" title="未绑定客服的站点事件，仅主管可见">仅主管</span>';
           const isPending = n.status === 'pending';
           const isUpgradeFeed = n.kind === 'tier_auto_upgraded' || n.kind === 'tier_upgrade_suggestion';
+          const isLogisticsEx = n.kind === 'logistics_exception';
+          const isLogisticsExp = n.kind === 'logistics_expired';
+          const isLogisticsFeed = isLogisticsEx || isLogisticsExp;
+          const alertPill = isLogisticsFeed
+            ? `<span class="crm2-ntf-alert ${isLogisticsEx ? 'is-exception' : 'is-expired'}">${esc(p.isEscalation ? (p.severityLabel || '退运升级') : (p.severityLabel || (isLogisticsEx ? '物流异常' : '物流超时')))}</span>`
+            : '';
           const upgradeLine = isUpgradeFeed
             ? `<div class="crm2-ntf-ranks">${rankBadgeHtml(curT, 'xs')}<span class="crm2-ntf-arrow">→</span>${rankBadgeHtml(propT, 'xs')}<strong>${esc(n.customerName || p.customerName || '客户')}</strong>${n.kind === 'tier_auto_upgraded' ? '<span class="crm2-ntf-auto">已自动</span>' : ''}${scopeTag}</div>`
-            : `<div class="crm2-ntf-ranks">${rankBadgeHtml(propT, 'xs')}<strong>${esc(n.customerName || p.customerName || n.title || '客户')}</strong>${scopeTag}</div>`;
+            : `<div class="crm2-ntf-ranks">${rankBadgeHtml(propT, 'xs')}${alertPill}<strong>${esc(n.customerName || p.customerName || n.title || '客户')}</strong>${scopeTag}</div>`;
+          const openTabTarget = n.kind === 'email_inbound' ? 'email' : (isLogisticsFeed ? 'orders' : '');
+          const openBtnLabel = n.kind === 'email_inbound' ? '看邮件' : (isLogisticsFeed ? '查物流' : '档案');
           const opsHtml = isPending
             ? `<div class="crm2-ntf-ops">
                 <button type="button" class="crm2-btn crm2-btn-sm crm2-btn-primary" data-crm2-ntf-act="read" data-id="${esc(n.id)}">知道了</button>
-                ${n.customerId ? `<button type="button" class="crm2-btn crm2-btn-sm crm2-btn-ghost" data-crm2-ntf-open="${esc(n.customerId)}" data-crm2-ntf-tab-target="${n.kind === 'email_inbound' ? 'email' : ''}">${n.kind === 'email_inbound' ? '看邮件' : '档案'}</button>` : ''}
+                ${n.customerId ? `<button type="button" class="crm2-btn crm2-btn-sm crm2-btn-ghost" data-crm2-ntf-open="${esc(n.customerId)}" data-crm2-ntf-tab-target="${openTabTarget}">${openBtnLabel}</button>` : ''}
               </div>`
-            : `<div class="crm2-ntf-done"><span>${esc(statusZh[n.status] || n.status)}${n.resolvedBy ? ` · ${esc(n.resolvedBy)}` : ''}</span>${n.customerId ? `<button type="button" class="crm2-btn crm2-btn-sm crm2-btn-ghost" data-crm2-ntf-open="${esc(n.customerId)}" data-crm2-ntf-tab-target="${n.kind === 'email_inbound' ? 'email' : ''}">${n.kind === 'email_inbound' ? '看邮件' : '档案'}</button>` : ''}</div>`;
-          return `<article class="crm2-ntf-item${isPending ? ' is-pending' : ' is-done'}">
+            : `<div class="crm2-ntf-done"><span>${esc(statusZh[n.status] || n.status)}${n.resolvedBy ? ` · ${esc(n.resolvedBy)}` : ''}</span>${n.customerId ? `<button type="button" class="crm2-btn crm2-btn-sm crm2-btn-ghost" data-crm2-ntf-open="${esc(n.customerId)}" data-crm2-ntf-tab-target="${openTabTarget}">${openBtnLabel}</button>` : ''}</div>`;
+          const itemToneCls = isLogisticsEx ? ' is-logistics-exception' : (isLogisticsExp ? ' is-logistics-expired' : '');
+          return `<article class="crm2-ntf-item${isPending ? ' is-pending' : ' is-done'}${itemToneCls}">
             <div class="crm2-ntf-top">
               ${upgradeLine}
               <time title="${esc(fmtTime(n.updatedAt || n.createdAt))}">${esc(fmtRelShort(n.updatedAt || n.createdAt))}</time>

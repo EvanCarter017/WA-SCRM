@@ -6342,6 +6342,33 @@ dialog.wa-ext-dialog::backdrop { background:rgba(15,23,42,.48); backdrop-filter:
   background: #e0e7ff;
   color: #3730a3;
 }
+.crm2-ntf-item.is-pending.is-logistics-exception {
+  border-color: #fca5a5;
+  background: #fef2f2;
+}
+.crm2-ntf-item.is-pending.is-logistics-expired {
+  border-color: #fcd34d;
+  background: #fffbeb;
+}
+.crm2-ntf-alert {
+  display: inline-flex;
+  align-items: center;
+  padding: var(--fid-px-1) var(--fid-px-6);
+  border-radius: var(--fid-px-999);
+  font-size: var(--fid-px-10p5);
+  font-weight: 700;
+  white-space: nowrap;
+}
+.crm2-ntf-alert.is-exception {
+  background: #fee2e2;
+  color: #b91c1c;
+  border: var(--fid-px-1) solid #fecaca;
+}
+.crm2-ntf-alert.is-expired {
+  background: #fef3c7;
+  color: #b45309;
+  border: var(--fid-px-1) solid #fde68a;
+}
 .crm2-peer-notes { margin-top: var(--fid-px-4); }
 .crm2-peer-list { display: flex; flex-direction: column; gap: var(--fid-px-6); margin-top: var(--fid-px-4); }
 .crm2-peer-item {
