@@ -344,4 +344,40 @@ final class MobileAPITests: XCTestCase {
         // 7. HTML entity unescaping from HQ categories
         XCTAssertEqual(CatalogTextHelper.decodeEntities("Anti-Aging &amp; Longevity"), "Anti-Aging & Longevity")
     }
+
+    func testMobileWorkspaceMetaDecodingAndRemoteImageCache() throws {
+        let json = """
+        {
+          "site": "mango",
+          "docVersion": 12,
+          "tags": [{"id":"t1","name":"已支付","color":"rose","groupName":"我的标签","shared":false}],
+          "chatGroups": [{"id":"g1","name":"特别关注","color":"crimson"}],
+          "tasksByCustomer": {"c1":[{"id":"tk1","customerId":"c1","title":"确认付款","due":"2026-12-25","done":false,"priority":"high","outcome":"","completedAt":""}]},
+          "ordersByCustomer": {},
+          "activitiesByCustomer": {},
+          "personas": [{"id":"p1","name":"顾问","summary":"自然","text":"prompt"}],
+          "defaultPersonaId": "p1",
+          "repNamesByAccount": {"acc1": "Jessica"}
+        }
+        """
+        let meta = try JSONDecoder().decode(MobileAPIClient.MobileWorkspaceMeta.self, from: Data(json.utf8))
+        XCTAssertEqual(meta.site, "mango")
+        XCTAssertEqual(meta.tags.first?.name, "已支付")
+        XCTAssertEqual(meta.chatGroups.first?.name, "特别关注")
+        XCTAssertEqual(meta.tasksByCustomer["c1"]?.first?.priority, "high")
+        XCTAssertEqual(meta.repNamesByAccount["acc1"], "Jessica")
+
+        // Verify remote JPEG byte downsampling + NSCache hit
+        LocalMediaResolver.clearImageCache()
+        let renderer = UIGraphicsImageRenderer(size: CGSize(width: 500, height: 500))
+        let img = renderer.image { ctx in
+            UIColor.systemGreen.setFill()
+            ctx.fill(CGRect(x: 0, y: 0, width: 500, height: 500))
+        }
+        let jpeg = try XCTUnwrap(img.jpegData(compressionQuality: 0.8))
+        let down = try XCTUnwrap(LocalMediaResolver.cacheDownsampledData(jpeg, forKey: "test_remote_k1", maxPixelSize: 150))
+        XCTAssertLessThanOrEqual(max(down.size.width * down.scale, down.size.height * down.scale), 151)
+        XCTAssertTrue(LocalMediaResolver.cachedImage(forKey: "test_remote_k1") === down)
+        LocalMediaResolver.clearImageCache()
+    }
 }

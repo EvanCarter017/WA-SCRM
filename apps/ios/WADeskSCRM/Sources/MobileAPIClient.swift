@@ -466,6 +466,46 @@ public actor MobileAPIClient {
         return (res.customer.notes ?? "", res.customer.engagement ?? "open", res.tasks)
     }
 
+    public struct PatchOrderOp: Encodable, Sendable {
+        public let action: String // add | advance | problem | undo | delete
+        public let orderId: String?
+        public let number: String?
+        public let store: String?
+        public let amount: String?
+        public let currency: String?
+        public let placedAt: String?
+
+        public init(action: String, orderId: String? = nil, number: String? = nil, store: String? = nil, amount: String? = nil, currency: String? = nil, placedAt: String? = nil) {
+            self.action = action
+            self.orderId = orderId
+            self.number = number
+            self.store = store
+            self.amount = amount
+            self.currency = currency
+            self.placedAt = placedAt
+        }
+    }
+
+    public struct PatchCloseEngagement: Encodable, Sendable {
+        public let reason: String
+        public let syncStatus: String?
+        public init(reason: String, syncStatus: String? = nil) {
+            self.reason = reason
+            self.syncStatus = syncStatus
+        }
+    }
+
+    public struct PatchTaskInput: Encodable, Sendable {
+        public let title: String
+        public let due: String
+        public let priority: String
+        public init(title: String, due: String, priority: String = "normal") {
+            self.title = title
+            self.due = due
+            self.priority = priority
+        }
+    }
+
     public func patchCustomer(
         chatId: String,
         name: String? = nil,
@@ -475,14 +515,30 @@ public actor MobileAPIClient {
         groups: [String]? = nil,
         notes: String? = nil,
         star: Bool? = nil,
+        pinned: Bool? = nil,
+        archived: Bool? = nil,
+        blocked: Bool? = nil,
         language: String? = nil,
+        country: String? = nil,
         source: String? = nil,
+        campaign: String? = nil,
+        aiPersona: String? = nil,
         addTaskTitle: String? = nil,
         addTaskDue: String? = nil,
         addTaskPriority: String? = nil,
-        toggleTaskId: String? = nil
+        toggleTaskId: String? = nil,
+        postponeTaskId: String? = nil,
+        postponeDue: String? = nil,
+        completeTaskId: String? = nil,
+        outcome: String? = nil,
+        nextTask: PatchTaskInput? = nil,
+        closeEngagement: PatchCloseEngagement? = nil,
+        reopenEngagement: Bool? = nil,
+        ackRecontact: Bool? = nil,
+        orderOp: PatchOrderOp? = nil,
+        activityText: String? = nil,
+        activityCategory: String? = nil
     ) async throws {
-        struct TaskAdd: Encodable { let title: String; let due: String; let priority: String }
         struct Payload: Encodable {
             let name: String?
             let tier: String?
@@ -491,26 +547,218 @@ public actor MobileAPIClient {
             let groups: [String]?
             let notes: String?
             let star: Bool?
+            let pinned: Bool?
+            let archived: Bool?
+            let blocked: Bool?
             let language: String?
+            let country: String?
             let source: String?
-            let addTask: TaskAdd?
+            let campaign: String?
+            let aiPersona: String?
+            let addTask: PatchTaskInput?
             let toggleTaskId: String?
+            let postponeTaskId: String?
+            let postponeDue: String?
+            let completeTaskId: String?
+            let outcome: String?
+            let nextTask: PatchTaskInput?
+            let closeEngagement: PatchCloseEngagement?
+            let reopenEngagement: Bool?
+            let ackRecontact: Bool?
+            let orderOp: PatchOrderOp?
+            let activityText: String?
+            let activityCategory: String?
         }
         struct AnyResp: Decodable {}
         let encoded = chatId.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? chatId
-        let taskAdd: TaskAdd? = if let t = addTaskTitle, !t.isEmpty {
-            TaskAdd(title: t, due: addTaskDue ?? "", priority: addTaskPriority ?? "normal")
+        let taskAdd: PatchTaskInput? = if let t = addTaskTitle, !t.isEmpty {
+            PatchTaskInput(title: t, due: addTaskDue ?? "", priority: addTaskPriority ?? "normal")
         } else { nil }
         let _: AnyResp = try await request(
             method: "PATCH",
             path: "/api/mobile/customers/\(encoded)",
             body: Payload(
                 name: name, tier: tier, status: status, tags: tags, groups: groups,
-                notes: notes, star: star, language: language, source: source,
-                addTask: taskAdd, toggleTaskId: toggleTaskId
+                notes: notes, star: star, pinned: pinned, archived: archived, blocked: blocked,
+                language: language, country: country, source: source, campaign: campaign, aiPersona: aiPersona,
+                addTask: taskAdd, toggleTaskId: toggleTaskId,
+                postponeTaskId: postponeTaskId, postponeDue: postponeDue,
+                completeTaskId: completeTaskId, outcome: outcome, nextTask: nextTask,
+                closeEngagement: closeEngagement, reopenEngagement: reopenEngagement,
+                ackRecontact: ackRecontact, orderOp: orderOp,
+                activityText: activityText, activityCategory: activityCategory
             ),
             authenticated: true
         )
+    }
+
+    public func createCustomer(
+        phone: String,
+        name: String,
+        account: String,
+        source: String,
+        language: String,
+        country: String,
+        notes: String
+    ) async throws {
+        struct Payload: Encodable {
+            let phone: String
+            let name: String
+            let account: String
+            let source: String
+            let language: String
+            let country: String
+            let notes: String
+        }
+        struct AnyResp: Decodable {}
+        let _: AnyResp = try await request(
+            method: "POST",
+            path: "/api/mobile/customers",
+            body: Payload(phone: phone, name: name, account: account, source: source, language: language, country: country, notes: notes),
+            authenticated: true
+        )
+    }
+
+    public struct MobileWorkspaceMeta: Decodable, Sendable {
+        public let site: String
+        public let docVersion: Int
+        public let tags: [CustomerTagDef]
+        public let chatGroups: [ChatGroupDef]
+        public let tasksByCustomer: [String: [FollowupTask]]
+        public let ordersByCustomer: [String: [CustomerOrder]]
+        public let activitiesByCustomer: [String: [ActivityLogEntry]]
+        public let personas: [AIPersonaItem]
+        public let defaultPersonaId: String
+        public let repNamesByAccount: [String: String]
+    }
+
+    public func fetchWorkspaceMeta() async throws -> MobileWorkspaceMeta {
+        try await request(method: "GET", path: "/api/mobile/workspace", authenticated: true)
+    }
+
+    public func updateWorkspaceMeta(
+        createTagName: String? = nil,
+        createTagColor: String? = nil,
+        deleteTagId: String? = nil,
+        createChatGroupName: String? = nil,
+        createChatGroupColor: String? = nil,
+        deleteChatGroupId: String? = nil,
+        repAccount: String? = nil,
+        repName: String? = nil,
+        defaultPersonaId: String? = nil
+    ) async throws {
+        struct TagCreate: Encodable { let name: String; let color: String }
+        struct GroupCreate: Encodable { let name: String; let color: String }
+        struct RepSet: Encodable { let account: String; let repName: String }
+        struct Payload: Encodable {
+            let createTag: TagCreate?
+            let deleteTagId: String?
+            let createChatGroup: GroupCreate?
+            let deleteChatGroupId: String?
+            let setRepName: RepSet?
+            let defaultPersonaId: String?
+        }
+        struct AnyResp: Decodable {}
+        let tagObj = createTagName.map { TagCreate(name: $0, color: createTagColor ?? "blue") }
+        let grpObj = createChatGroupName.map { GroupCreate(name: $0, color: createChatGroupColor ?? "blue") }
+        let repObj = repAccount.map { RepSet(account: $0, repName: repName ?? "") }
+        let _: AnyResp = try await request(
+            method: "POST",
+            path: "/api/mobile/workspace/meta",
+            body: Payload(
+                createTag: tagObj,
+                deleteTagId: deleteTagId,
+                createChatGroup: grpObj,
+                deleteChatGroupId: deleteChatGroupId,
+                setRepName: repObj,
+                defaultPersonaId: defaultPersonaId
+            ),
+            authenticated: true
+        )
+    }
+
+    public func sendFile(
+        account: String,
+        to chatId: String,
+        fileName: String,
+        mimeType: String,
+        bytes: Data,
+        caption: String,
+        requestId: String = "mobf_\(UUID().uuidString.replacingOccurrences(of: "-", with: "").prefix(16))"
+    ) async throws {
+        struct Meta: Encodable {
+            let account: String
+            let to: String
+            let requestId: String
+            let name: String
+            let type: String
+            let caption: String
+        }
+        var body = try JSONEncoder().encode(Meta(account: account, to: chatId, requestId: requestId, name: fileName, type: mimeType, caption: caption))
+        body.append(0x0A)
+        body.append(bytes)
+        var req = try buildURLRequest(method: "POST", path: "/api/wa/send-file", bodyData: body, authenticated: true, timeout: 45)
+        req.setValue("application/octet-stream", forHTTPHeaderField: "Content-Type")
+        let (data, response) = try await session.data(for: req)
+        guard let http = response as? HTTPURLResponse else { throw MobileAPIError.httpStatus(0, "网络异常") }
+        guard (200 ..< 300).contains(http.statusCode) else {
+            let env = try? JSONDecoder().decode(ErrorEnvelope.self, from: data)
+            throw MobileAPIError.httpStatus(http.statusCode, env?.message ?? env?.error ?? "")
+        }
+    }
+
+    public func sendMaterial(
+        account: String,
+        to chatId: String,
+        materialId: String,
+        caption: String,
+        requestId: String = "mobm_\(UUID().uuidString.replacingOccurrences(of: "-", with: "").prefix(16))"
+    ) async throws {
+        struct Payload: Encodable {
+            let account: String
+            let to: String
+            let requestId: String
+            let materialId: String
+            let caption: String
+        }
+        struct AnyResp: Decodable {}
+        let _: AnyResp = try await request(
+            method: "POST",
+            path: "/api/wa/send-material",
+            body: Payload(account: account, to: chatId, requestId: requestId, materialId: materialId, caption: caption),
+            authenticated: true
+        )
+    }
+
+    public func fetchChatMedia(account: String, chatId: String, messageId: String) async throws -> Data {
+        let req = try buildURLRequest(
+            method: "GET",
+            path: "/api/wa/media",
+            query: [
+                URLQueryItem(name: "account", value: account),
+                URLQueryItem(name: "chat", value: chatId),
+                URLQueryItem(name: "id", value: messageId),
+            ],
+            authenticated: true,
+            accept: "*/*",
+            timeout: 30
+        )
+        let (data, response) = try await session.data(for: req)
+        guard let http = response as? HTTPURLResponse, (200 ..< 300).contains(http.statusCode) else {
+            throw MobileAPIError.httpStatus((response as? HTTPURLResponse)?.statusCode ?? 0, "媒体拉取失败")
+        }
+        return data
+    }
+
+    public func fetchMaterialFile(materialId: String, thumb: Bool = true) async throws -> Data {
+        var q = [URLQueryItem(name: "id", value: materialId)]
+        if thumb { q.append(URLQueryItem(name: "thumb", value: "1")) }
+        let req = try buildURLRequest(method: "GET", path: "/api/site/materials/file", query: q, authenticated: true, accept: "*/*", timeout: 30)
+        let (data, response) = try await session.data(for: req)
+        guard let http = response as? HTTPURLResponse, (200 ..< 300).contains(http.statusCode) else {
+            throw MobileAPIError.httpStatus((response as? HTTPURLResponse)?.statusCode ?? 0, "素材文件拉取失败")
+        }
+        return data
     }
 
     // MARK: - Scripts & Materials Library API (/api/site/scripts/* & /api/site/materials/*)
@@ -637,6 +885,53 @@ public actor MobileAPIClient {
         struct Payload: Encodable { let ids: [String] }
         struct AnyResp: Decodable {}
         let _: AnyResp = try await request(method: "DELETE", path: "/api/site/materials/item", body: Payload(ids: ids), authenticated: true)
+    }
+
+    public func uploadMaterialItem(
+        zone: String,
+        groupId: String,
+        title: String,
+        caption: String,
+        fileName: String,
+        mimeType: String,
+        bytes: Data
+    ) async throws {
+        struct Meta: Encodable {
+            let zone: String
+            let groupId: String
+            let title: String
+            let body: String
+            let fileName: String
+            let fileMime: String
+        }
+        var payload = try JSONEncoder().encode(Meta(zone: zone, groupId: groupId, title: title, body: caption, fileName: fileName, fileMime: mimeType))
+        payload.append(0x0A)
+        payload.append(bytes)
+        var req = try buildURLRequest(method: "POST", path: "/api/site/materials/item", bodyData: payload, authenticated: true, timeout: 45)
+        req.setValue("application/octet-stream", forHTTPHeaderField: "Content-Type")
+        let (data, response) = try await session.data(for: req)
+        guard let http = response as? HTTPURLResponse else { throw MobileAPIError.httpStatus(0, "网络异常") }
+        guard (200 ..< 300).contains(http.statusCode) else {
+            let env = try? JSONDecoder().decode(ErrorEnvelope.self, from: data)
+            throw MobileAPIError.httpStatus(http.statusCode, env?.message ?? env?.error ?? "")
+        }
+    }
+
+    public func updateMaterialItemMeta(id: String, zone: String, groupId: String, title: String, caption: String) async throws {
+        struct Payload: Encodable {
+            let id: String
+            let zone: String
+            let groupId: String
+            let title: String
+            let body: String
+        }
+        struct AnyResp: Decodable {}
+        let _: AnyResp = try await request(
+            method: "POST",
+            path: "/api/site/materials/item",
+            body: Payload(id: id, zone: zone, groupId: groupId, title: title, body: caption),
+            authenticated: true
+        )
     }
 
     // MARK: - Storefront / HQ Read-Only Catalog Snapshot (1:1 fidelity-pricelist.js)

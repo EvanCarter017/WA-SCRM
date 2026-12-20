@@ -109,6 +109,31 @@ enum LocalMediaResolver {
         return UIImage(cgImage: cgImage)
     }
 
+    static func cachedImage(forKey key: String) -> UIImage? {
+        cacheBox.images.object(forKey: key as NSString)
+    }
+
+    static func cacheDownsampledData(_ data: Data, forKey key: String, maxPixelSize: CGFloat) -> UIImage? {
+        let sourceOptions = [kCGImageSourceShouldCache: false] as CFDictionary
+        let pixelLimit = max(32, Int(maxPixelSize.rounded()))
+        let img: UIImage?
+        if let source = CGImageSourceCreateWithData(data as CFData, sourceOptions),
+           let cgImage = CGImageSourceCreateThumbnailAtIndex(source, 0, [
+               kCGImageSourceCreateThumbnailFromImageAlways: true,
+               kCGImageSourceShouldCacheImmediately: true,
+               kCGImageSourceCreateThumbnailWithTransform: true,
+               kCGImageSourceThumbnailMaxPixelSize: pixelLimit,
+           ] as CFDictionary) {
+            img = UIImage(cgImage: cgImage)
+        } else {
+            img = UIImage(data: data)
+        }
+        guard let decoded = img else { return nil }
+        let cost = decoded.cgImage.map { max(1, $0.bytesPerRow * $0.height) } ?? max(1, data.count)
+        cacheBox.images.setObject(decoded, forKey: key as NSString, cost: cost)
+        return decoded
+    }
+
     static func saveTemporaryPhoto(_ image: UIImage) -> String? {
         guard let data = image.jpegData(compressionQuality: 0.82) else { return nil }
         let dir = documentsDir.appendingPathComponent("media", isDirectory: true)

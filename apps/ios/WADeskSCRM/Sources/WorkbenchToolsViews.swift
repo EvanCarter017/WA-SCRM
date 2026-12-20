@@ -164,9 +164,14 @@ struct ScriptsManagerView: View {
                         .padding(.vertical, 4)
                         .swipeActions(edge: .leading) {
                             Button {
-                                appState.mockStore.toggleScriptPin(id: item.id)
+                                let itemId = item.id
+                                let nextPinned = !item.pinned
+                                appState.mockStore.toggleScriptPin(id: itemId)
                                 appState.syncFromMockStore()
-                                appState.showToast(item.pinned ? "已取消置顶" : "已置顶话术")
+                                appState.runOnlineSync("话术置顶", refreshWorkspace: true) {
+                                    try await appState.api.toggleScriptPin(id: itemId, pinned: nextPinned)
+                                }
+                                appState.showToast(nextPinned ? "已置顶话术" : "已取消置顶")
                             } label: {
                                 Label(item.pinned ? "取消置顶" : "置顶", systemImage: item.pinned ? "pin.slash" : "pin")
                             }
@@ -174,8 +179,12 @@ struct ScriptsManagerView: View {
                         }
                         .swipeActions(edge: .trailing) {
                             Button(role: .destructive) {
-                                appState.mockStore.deleteScript(id: item.id)
+                                let itemId = item.id
+                                appState.mockStore.deleteScript(id: itemId)
                                 appState.syncFromMockStore()
+                                appState.runOnlineSync("删除话术", refreshWorkspace: true) {
+                                    try await appState.api.deleteScriptItems(ids: [itemId])
+                                }
                                 appState.showToast("已删除话术")
                             } label: {
                                 Label("删除", systemImage: "trash")
@@ -229,8 +238,12 @@ struct ScriptsManagerView: View {
         }
         .sheet(item: $pickingCustomerForScript) { script in
             CustomerTargetPickerSheet(title: "选择客户填入话术") { target in
-                appState.mockStore.recordScriptUse(id: script.id)
+                let scriptId = script.id
+                appState.mockStore.recordScriptUse(id: scriptId)
                 appState.syncFromMockStore()
+                appState.runOnlineSync("记录话术使用") {
+                    try await appState.api.recordScriptUse(id: scriptId)
+                }
                 pickingCustomerForScript = nil
                 appState.openChatWithPrefilledDraft(target.chatId, text: script.foreignText)
             }
@@ -238,10 +251,15 @@ struct ScriptsManagerView: View {
         .alert("新建话术分组", isPresented: $showCreateGroupAlert) {
             TextField("输入分组名称（如：售后安抚）", text: $newGroupName)
             Button("创建") {
-                if !newGroupName.trimmingCharacters(in: .whitespaces).isEmpty {
-                    let g = appState.mockStore.createScriptGroup(zone: newGroupZone, name: newGroupName)
+                let cleanName = newGroupName.trimmingCharacters(in: .whitespaces)
+                if !cleanName.isEmpty {
+                    let targetZone = newGroupZone
+                    let g = appState.mockStore.createScriptGroup(zone: targetZone, name: cleanName)
                     selectedGroupId = g.id
                     appState.syncFromMockStore()
+                    appState.runOnlineSync("新建话术分组", refreshWorkspace: true) {
+                        try await appState.api.createScriptGroup(zone: targetZone, name: cleanName)
+                    }
                     appState.showToast("已新建分组「\(g.name)」")
                 }
             }
@@ -330,18 +348,38 @@ private struct ScriptEditorSheet: View {
                 ToolbarItem(placement: .cancellationAction) { Button("取消") { dismiss() } }
                 ToolbarItem(placement: .confirmationAction) {
                     Button("保存") {
+                        let editId = editing?.id
+                        let z = zone
+                        let gid = groupId
+                        let t = title
+                        let bodyText = foreignText
+                        let cn = chineseHint
+                        let sc = shortcut
+                        let pin = pinned
                         appState.mockStore.saveScript(
-                            editingId: editing?.id,
-                            zone: zone,
-                            groupId: groupId,
-                            title: title,
-                            foreignText: foreignText,
-                            chineseHint: chineseHint,
-                            shortcut: shortcut,
-                            pinned: pinned
+                            editingId: editId,
+                            zone: z,
+                            groupId: gid,
+                            title: t,
+                            foreignText: bodyText,
+                            chineseHint: cn,
+                            shortcut: sc,
+                            pinned: pin
                         )
                         appState.syncFromMockStore()
-                        appState.showToast(editing == nil ? "已新增话术" : "话术已更新")
+                        appState.runOnlineSync("保存话术", refreshWorkspace: true) {
+                            try await appState.api.saveScriptItem(
+                                id: editId,
+                                zone: z,
+                                groupId: gid,
+                                title: t,
+                                body: bodyText,
+                                cnSummary: cn,
+                                shortcut: sc,
+                                pinned: pin
+                            )
+                        }
+                        appState.showToast(editId == nil ? "已新增话术" : "话术已更新")
                         dismiss()
                     }
                     .fontWeight(.semibold)
@@ -534,8 +572,12 @@ struct MaterialsManagerView: View {
                         .padding(.vertical, 4)
                         .swipeActions(edge: .trailing) {
                             Button(role: .destructive) {
-                                appState.mockStore.deleteMaterial(id: mat.id)
+                                let matId = mat.id
+                                appState.mockStore.deleteMaterial(id: matId)
                                 appState.syncFromMockStore()
+                                appState.runOnlineSync("删除素材", refreshWorkspace: true) {
+                                    try await appState.api.deleteMaterialItems(ids: [matId])
+                                }
                                 appState.showToast("已删除素材")
                             } label: {
                                 Label("删除", systemImage: "trash")
@@ -581,11 +623,22 @@ struct MaterialsManagerView: View {
         }
         .sheet(item: $sendingMaterial) { mat in
             CustomerTargetPickerSheet(title: "选择客户发送素材") { target in
-                let kind = mat.kind == "pdf" ? "document" : mat.kind
-                let filePath = mat.localRelativePath.isEmpty ? mat.fileName : mat.localRelativePath
-                let media = ChatMediaInfo(mime: kind == "image" ? "image/jpeg" : "application/pdf", filename: filePath, kind: kind)
-                _ = appState.mockStore.appendOutgoingMessage(chatId: target.chatId, text: mat.caption, type: kind, media: media)
-                appState.syncFromMockStore()
+                if appState.isDemoMode {
+                    let kind = mat.kind == "pdf" ? "document" : mat.kind
+                    let filePath = mat.localRelativePath.isEmpty ? mat.fileName : mat.localRelativePath
+                    let media = ChatMediaInfo(mime: kind == "image" ? "image/jpeg" : "application/pdf", filename: filePath, kind: kind)
+                    _ = appState.mockStore.appendOutgoingMessage(chatId: target.chatId, text: mat.caption, type: kind, media: media)
+                    appState.syncFromMockStore()
+                } else {
+                    let acc = target.account
+                    let cid = target.chatId
+                    let matId = mat.id
+                    let cap = mat.caption
+                    appState.runOnlineSync("发送素材") {
+                        try await appState.api.sendMaterial(account: acc, to: cid, materialId: matId, caption: cap)
+                        await appState.refreshAllChats()
+                    }
+                }
                 sendingMaterial = nil
                 appState.showToast("已发送「\(mat.title)」给 \(target.name)")
                 appState.openChatFromPush(target.chatId)
@@ -594,10 +647,15 @@ struct MaterialsManagerView: View {
         .alert("新建素材分组", isPresented: $showCreateGroupAlert) {
             TextField("输入分组名称（如：产品实拍）", text: $newGroupName)
             Button("创建") {
-                if !newGroupName.trimmingCharacters(in: .whitespaces).isEmpty {
-                    let g = appState.mockStore.createMaterialGroup(zone: newGroupZone, name: newGroupName)
+                let cleanName = newGroupName.trimmingCharacters(in: .whitespaces)
+                if !cleanName.isEmpty {
+                    let targetZone = newGroupZone
+                    let g = appState.mockStore.createMaterialGroup(zone: targetZone, name: cleanName)
                     selectedGroupId = g.id
                     appState.syncFromMockStore()
+                    appState.runOnlineSync("新建素材分组", refreshWorkspace: true) {
+                        try await appState.api.createMaterialGroup(zone: targetZone, name: cleanName)
+                    }
                     appState.showToast("已新建素材分组「\(g.name)」")
                 }
             }
@@ -615,27 +673,13 @@ struct MaterialsManagerView: View {
 
     @ViewBuilder
     private func materialThumbnail(_ mat: MaterialAssetItem) -> some View {
-        if let img = LocalMediaResolver.loadMediaImage(relativePath: mat.localRelativePath, maxPixelSize: 180) {
-            Button {
-                lightboxImage = LocalMediaResolver.loadMediaImage(relativePath: mat.localRelativePath, maxPixelSize: 1600) ?? img
-                lightboxCaption = mat.title
-            } label: {
-                Image(uiImage: img)
-                    .resizable()
-                    .scaledToFill()
-                    .frame(width: 58, height: 58)
-                    .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-            }
-            .buttonStyle(.plain)
-        } else {
-            ZStack {
-                RoundedRectangle(cornerRadius: 10, style: .continuous)
-                    .fill(iconColor(mat.kind).opacity(0.14))
-                    .frame(width: 58, height: 58)
-                Image(systemName: iconName(mat.kind))
-                    .font(.title2)
-                    .foregroundStyle(iconColor(mat.kind))
-            }
+        RemoteMaterialThumbnailView(
+            material: mat,
+            iconName: iconName(mat.kind),
+            iconColor: iconColor(mat.kind)
+        ) { fullImg in
+            lightboxImage = fullImg
+            lightboxCaption = mat.title
         }
     }
 
@@ -687,6 +731,8 @@ private struct MaterialUploadSheet: View {
     @State private var importedFileName = ""
     @State private var importedFileSize = ""
     @State private var importedKind = "image"
+    @State private var importedFileData: Data?
+    @State private var importedFileMime = "application/octet-stream"
 
     private var groupsInZone: [LibraryGroupItem] {
         appState.mockStore.materialGroups.filter { $0.zone == zone }
@@ -767,22 +813,44 @@ private struct MaterialUploadSheet: View {
                     Button("确认入库") {
                         var relPath = ""
                         var fName = importedFileName
+                        var uploadBytes = importedFileData
+                        var mime = importedFileMime
                         if let img = pickedImage {
                             relPath = LocalMediaResolver.saveTemporaryPhoto(img) ?? ""
                             if fName.isEmpty { fName = "photo_\(Int(Date().timeIntervalSince1970)).jpg" }
+                            if uploadBytes == nil { uploadBytes = img.jpegData(compressionQuality: 0.85) }
+                            mime = "image/jpeg"
                         }
+                        let finalName = fName.isEmpty ? title : fName
+                        let targetZone = zone
+                        let targetGroup = groupId
+                        let targetTitle = title
+                        let targetCaption = caption
                         appState.mockStore.addMaterialItem(
-                            zone: zone,
-                            groupId: groupId,
-                            title: title,
+                            zone: targetZone,
+                            groupId: targetGroup,
+                            title: targetTitle,
                             kind: importedKind,
-                            fileName: fName.isEmpty ? title : fName,
+                            fileName: finalName,
                             sizeLabel: importedFileSize.isEmpty ? "1.2 MB" : importedFileSize,
-                            caption: caption,
+                            caption: targetCaption,
                             localRelativePath: relPath
                         )
                         appState.syncFromMockStore()
-                        appState.showToast("已入库「\(title)」，聊天室即可调用")
+                        if let bytes = uploadBytes, !bytes.isEmpty {
+                            appState.runOnlineSync("上传素材", refreshWorkspace: true) {
+                                try await appState.api.uploadMaterialItem(
+                                    zone: targetZone,
+                                    groupId: targetGroup,
+                                    title: targetTitle,
+                                    caption: targetCaption,
+                                    fileName: finalName,
+                                    mimeType: mime,
+                                    bytes: bytes
+                                )
+                            }
+                        }
+                        appState.showToast("已入库「\(targetTitle)」，聊天室即可调用")
                         dismiss()
                     }
                     .fontWeight(.semibold)
@@ -794,6 +862,8 @@ private struct MaterialUploadSheet: View {
                     if let data = try? await newItem?.loadTransferable(type: Data.self),
                        let uiImg = UIImage(data: data) {
                         pickedImage = uiImg
+                        importedFileData = data
+                        importedFileMime = "image/jpeg"
                         importedKind = "image"
                         importedFileName = "album_\(Int(Date().timeIntervalSince1970)).jpg"
                         importedFileSize = ByteCountFormatter.string(fromByteCount: Int64(data.count), countStyle: .file)
@@ -804,12 +874,15 @@ private struct MaterialUploadSheet: View {
             .fileImporter(isPresented: $showFileImporter, allowedContentTypes: [.pdf, .image, .movie, .data]) { result in
                 if case let .success(url) = result {
                     pickedImage = nil
+                    let scoped = url.startAccessingSecurityScopedResource()
+                    defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+                    importedFileData = try? Data(contentsOf: url)
                     importedFileName = url.lastPathComponent
                     let ext = url.pathExtension.lowercased()
                     importedKind = ["mp4", "mov", "webm"].contains(ext) ? "video" : (ext == "pdf" ? "pdf" : (["jpg", "jpeg", "png", "webp"].contains(ext) ? "image" : "document"))
-                    let attrs = try? FileManager.default.attributesOfItem(atPath: url.path)
-                    let bytes = (attrs?[.size] as? Int64) ?? 256_000
-                    importedFileSize = ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)
+                    importedFileMime = ext == "pdf" ? "application/pdf" : (["mp4", "mov"].contains(ext) ? "video/mp4" : (ext == "png" ? "image/png" : (["jpg", "jpeg"].contains(ext) ? "image/jpeg" : "application/octet-stream")))
+                    let bytes = Int64(importedFileData?.count ?? 0)
+                    importedFileSize = ByteCountFormatter.string(fromByteCount: bytes > 0 ? bytes : 256_000, countStyle: .file)
                     if title.isEmpty { title = url.deletingPathExtension().lastPathComponent }
                 }
             }
@@ -859,8 +932,16 @@ private struct MaterialMetaEditorSheet: View {
                 ToolbarItem(placement: .cancellationAction) { Button("取消") { dismiss() } }
                 ToolbarItem(placement: .confirmationAction) {
                     Button("保存") {
-                        appState.mockStore.updateMaterialMeta(id: material.id, title: title, caption: caption, zone: zone, groupId: groupId)
+                        let matId = material.id
+                        let t = title
+                        let cap = caption
+                        let z = zone
+                        let gid = groupId
+                        appState.mockStore.updateMaterialMeta(id: matId, title: t, caption: cap, zone: z, groupId: gid)
                         appState.syncFromMockStore()
+                        appState.runOnlineSync("修改素材", refreshWorkspace: true) {
+                            try await appState.api.updateMaterialItemMeta(id: matId, zone: z, groupId: gid, title: t, caption: cap)
+                        }
                         appState.showToast("已保存素材修改")
                         dismiss()
                     }
@@ -915,10 +996,21 @@ private struct LibraryGroupsManagerSheet: View {
                         }
                         .swipeActions {
                             Button("删除", role: .destructive) {
+                                let gid = g.id
                                 let ok = isMaterials
-                                    ? appState.mockStore.deleteMaterialGroup(id: g.id)
-                                    : appState.mockStore.deleteScriptGroup(id: g.id)
+                                    ? appState.mockStore.deleteMaterialGroup(id: gid)
+                                    : appState.mockStore.deleteScriptGroup(id: gid)
                                 appState.syncFromMockStore()
+                                if ok {
+                                    let isMat = isMaterials
+                                    appState.runOnlineSync("删除分组", refreshWorkspace: true) {
+                                        if isMat {
+                                            try await appState.api.deleteMaterialGroup(id: gid)
+                                        } else {
+                                            try await appState.api.deleteScriptGroup(id: gid)
+                                        }
+                                    }
+                                }
                                 appState.showToast(ok ? "已删除分组「\(g.name)」" : "请先清空此分组内的内容后再删除")
                             }
                         }
@@ -933,13 +1025,23 @@ private struct LibraryGroupsManagerSheet: View {
                     HStack {
                         TextField("输入分组名称", text: $newName)
                         Button("创建") {
-                            if isMaterials {
-                                _ = appState.mockStore.createMaterialGroup(zone: newZone, name: newName)
+                            let z = newZone
+                            let n = newName.trimmingCharacters(in: .whitespaces)
+                            let isMat = isMaterials
+                            if isMat {
+                                _ = appState.mockStore.createMaterialGroup(zone: z, name: n)
                             } else {
-                                _ = appState.mockStore.createScriptGroup(zone: newZone, name: newName)
+                                _ = appState.mockStore.createScriptGroup(zone: z, name: n)
                             }
                             newName = ""
                             appState.syncFromMockStore()
+                            appState.runOnlineSync("新建分组", refreshWorkspace: true) {
+                                if isMat {
+                                    try await appState.api.createMaterialGroup(zone: z, name: n)
+                                } else {
+                                    try await appState.api.createScriptGroup(zone: z, name: n)
+                                }
+                            }
                         }
                         .disabled(newName.trimmingCharacters(in: .whitespaces).isEmpty)
                     }
@@ -1334,9 +1436,12 @@ struct AccountsAndAISettingsView: View {
             Section("AI 能力与默认人设") {
                 Picker("本子站兜底默认人设", selection: Binding(
                     get: { appState.mockStore.subsiteDefaultPersonaId },
-                    set: {
-                        appState.mockStore.subsiteDefaultPersonaId = $0
+                    set: { newPersonaId in
+                        appState.mockStore.subsiteDefaultPersonaId = newPersonaId
                         appState.syncFromMockStore()
+                        appState.runOnlineSync("默认 AI 人设") {
+                            try await appState.api.updateWorkspaceMeta(defaultPersonaId: newPersonaId)
+                        }
                     }
                 )) {
                     ForEach(appState.mockStore.personas) { p in
@@ -1399,8 +1504,13 @@ struct AccountsAndAISettingsView: View {
             TextField("如：Irene / Marcus / Chloe", text: $repNameDraft)
             Button("保存") {
                 if let acc = editingRepAccount {
-                    appState.mockStore.repNamesByAccount[acc.account] = repNameDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let cleanRep = repNameDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let accId = acc.account
+                    appState.mockStore.repNamesByAccount[accId] = cleanRep
                     appState.syncFromMockStore()
+                    appState.runOnlineSync("保存对外英文名") {
+                        try await appState.api.updateWorkspaceMeta(repAccount: accId, repName: cleanRep)
+                    }
                     appState.showToast("已保存 \(acc.name) 的对外英文名")
                 }
                 editingRepAccount = nil
@@ -1458,6 +1568,67 @@ struct CustomerTargetPickerSheet: View {
             .searchable(text: $query, prompt: "搜索客户姓名、手机号或群名")
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) { Button("取消") { dismiss() } }
+            }
+        }
+    }
+}
+
+/// Renders local material thumbnails immediately and fetches `/api/site/materials/file?thumb=1` when online.
+private struct RemoteMaterialThumbnailView: View {
+    @Environment(AppState.self) private var appState
+    let material: MaterialAssetItem
+    let iconName: String
+    let iconColor: Color
+    let onOpenLightbox: (UIImage) -> Void
+
+    @State private var remoteThumb: UIImage?
+
+    private var localThumb: UIImage? {
+        LocalMediaResolver.loadMediaImage(relativePath: material.localRelativePath, maxPixelSize: 180)
+    }
+
+    var body: some View {
+        let displayImg = localThumb ?? remoteThumb
+        Group {
+            if let img = displayImg {
+                Button {
+                    if let fullLocal = LocalMediaResolver.loadMediaImage(relativePath: material.localRelativePath, maxPixelSize: 1600) {
+                        onOpenLightbox(fullLocal)
+                    } else if !appState.isDemoMode {
+                        Task {
+                            let fullKey = "mat_full_\(material.id)@1600"
+                            let full = await appState.fetchRemoteImage(cacheKey: fullKey, maxPixelSize: 1600) {
+                                try await appState.api.fetchMaterialFile(materialId: material.id, thumb: false)
+                            }
+                            onOpenLightbox(full ?? img)
+                        }
+                    } else {
+                        onOpenLightbox(img)
+                    }
+                } label: {
+                    Image(uiImage: img)
+                        .resizable()
+                        .scaledToFill()
+                        .frame(width: 58, height: 58)
+                        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                }
+                .buttonStyle(.plain)
+            } else {
+                ZStack {
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .fill(iconColor.opacity(0.14))
+                        .frame(width: 58, height: 58)
+                    Image(systemName: iconName)
+                        .font(.title2)
+                        .foregroundStyle(iconColor)
+                }
+            }
+        }
+        .task(id: material.id) {
+            guard localThumb == nil, remoteThumb == nil, !appState.isDemoMode, material.kind == "image" else { return }
+            let cacheKey = "mat_thumb_\(material.id)@180"
+            remoteThumb = await appState.fetchRemoteImage(cacheKey: cacheKey, maxPixelSize: 180) {
+                try await appState.api.fetchMaterialFile(materialId: material.id, thumb: true)
             }
         }
     }

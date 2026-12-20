@@ -782,16 +782,30 @@ struct NewCustomerChatSheet: View {
                 }
                 ToolbarItem(placement: .confirmationAction) {
                     Button("创建并聊天") {
+                        let phone = fullPhone
+                        let name = nameInput
+                        let acc = selectedAccount
+                        let lang = selectedLanguage
+                        let country = selectedCountry
+                        let src = selectedSource
+                        let notes = demandInput
                         let chat = appState.mockStore.startNewCustomerChat(
-                            phone: fullPhone,
-                            name: nameInput,
-                            accountId: selectedAccount,
-                            language: selectedLanguage,
-                            country: selectedCountry,
-                            source: selectedSource,
-                            demand: demandInput
+                            phone: phone,
+                            name: name,
+                            accountId: acc,
+                            language: lang,
+                            country: country,
+                            source: src,
+                            demand: notes
                         )
                         appState.syncFromMockStore()
+                        appState.runOnlineSync("新建客户档案") {
+                            try await appState.api.createCustomer(
+                                phone: phone, name: name.isEmpty ? phone : name,
+                                account: acc, source: src, language: lang, country: country, notes: notes
+                            )
+                            await appState.refreshAllChats()
+                        }
                         onStartChat(chat)
                     }
                     .fontWeight(.semibold)
@@ -882,8 +896,12 @@ struct TagFilterAndManageSheet: View {
                             .swipeActions {
                                 if !tag.shared {
                                     Button("删除", role: .destructive) {
-                                        appState.mockStore.deleteTag(id: tag.id)
+                                        let tid = tag.id
+                                        appState.mockStore.deleteTag(id: tid)
                                         appState.syncFromMockStore()
+                                        appState.runOnlineSync("删除标签", refreshWorkspace: true) {
+                                            try await appState.api.updateWorkspaceMeta(deleteTagId: tid)
+                                        }
                                     }
                                 }
                             }
@@ -895,9 +913,14 @@ struct TagFilterAndManageSheet: View {
                     TextField("输入新标签名称", text: $newName)
                     ColorDotPickerRow(selected: $newColor)
                     Button("新建并立即筛选") {
-                        let created = appState.mockStore.createTag(name: newName, color: newColor)
+                        let name = newName
+                        let color = newColor
+                        let created = appState.mockStore.createTag(name: name, color: color)
                         newName = ""
                         appState.syncFromMockStore()
+                        appState.runOnlineSync("新建标签", refreshWorkspace: true) {
+                            try await appState.api.updateWorkspaceMeta(createTagName: name, createTagColor: color)
+                        }
                         onPickTag(created.id)
                     }
                     .disabled(newName.trimmingCharacters(in: .whitespaces).isEmpty)
@@ -955,10 +978,15 @@ struct AssignCustomerTagsSheet: View {
                     HStack {
                         TextField("新标签名", text: $newTagName)
                         Button("添加") {
-                            let created = appState.mockStore.createTag(name: newTagName, color: newTagColor)
+                            let name = newTagName
+                            let color = newTagColor
+                            let created = appState.mockStore.createTag(name: name, color: color)
                             selectedIds.insert(created.id)
                             newTagName = ""
                             appState.syncFromMockStore()
+                            appState.runOnlineSync("新建标签", refreshWorkspace: true) {
+                                try await appState.api.updateWorkspaceMeta(createTagName: name, createTagColor: color)
+                            }
                         }
                         .disabled(newTagName.trimmingCharacters(in: .whitespaces).isEmpty)
                     }
@@ -971,8 +999,16 @@ struct AssignCustomerTagsSheet: View {
                 ToolbarItem(placement: .cancellationAction) { Button("取消") { dismiss() } }
                 ToolbarItem(placement: .confirmationAction) {
                     Button("保存") {
-                        appState.mockStore.setCustomerTags(chatIds: chatIds, tagIds: Array(selectedIds))
+                        let ids = chatIds
+                        let tags = Array(selectedIds)
+                        appState.mockStore.setCustomerTags(chatIds: ids, tagIds: tags)
                         appState.syncFromMockStore()
+                        appState.runOnlineSync("设置客户标签") {
+                            for cid in ids {
+                                try await appState.api.patchCustomer(chatId: cid, tags: tags)
+                            }
+                            await appState.refreshAllChats()
+                        }
                         onSaved?()
                         dismiss()
                     }
@@ -1029,9 +1065,13 @@ struct AssignCustomerGroupsSheet: View {
                         }
                         .swipeActions {
                             Button("删除", role: .destructive) {
-                                appState.mockStore.deleteChatGroup(id: grp.id)
-                                selectedIds.remove(grp.id)
+                                let gid = grp.id
+                                appState.mockStore.deleteChatGroup(id: gid)
+                                selectedIds.remove(gid)
                                 appState.syncFromMockStore()
+                                appState.runOnlineSync("删除分组", refreshWorkspace: true) {
+                                    try await appState.api.updateWorkspaceMeta(deleteChatGroupId: gid)
+                                }
                             }
                         }
                     }
@@ -1041,10 +1081,15 @@ struct AssignCustomerGroupsSheet: View {
                     HStack {
                         TextField("如：高意向 / 待付款", text: $newGroupName)
                         Button("创建") {
-                            let created = appState.mockStore.createChatGroup(name: newGroupName, color: newGroupColor)
+                            let name = newGroupName
+                            let color = newGroupColor
+                            let created = appState.mockStore.createChatGroup(name: name, color: color)
                             if !isManageOnly { selectedIds.insert(created.id) }
                             newGroupName = ""
                             appState.syncFromMockStore()
+                            appState.runOnlineSync("新建分组", refreshWorkspace: true) {
+                                try await appState.api.updateWorkspaceMeta(createChatGroupName: name, createChatGroupColor: color)
+                            }
                         }
                         .disabled(newGroupName.trimmingCharacters(in: .whitespaces).isEmpty)
                     }
@@ -1058,8 +1103,16 @@ struct AssignCustomerGroupsSheet: View {
                 if !isManageOnly {
                     ToolbarItem(placement: .confirmationAction) {
                         Button("保存") {
-                            appState.mockStore.setCustomerGroups(chatIds: chatIds, groupIds: Array(selectedIds))
+                            let ids = chatIds
+                            let groups = Array(selectedIds)
+                            appState.mockStore.setCustomerGroups(chatIds: ids, groupIds: groups)
                             appState.syncFromMockStore()
+                            appState.runOnlineSync("设置客户分组") {
+                                for cid in ids {
+                                    try await appState.api.patchCustomer(chatId: cid, groups: groups)
+                                }
+                                await appState.refreshAllChats()
+                            }
                             onSaved?()
                             dismiss()
                         }

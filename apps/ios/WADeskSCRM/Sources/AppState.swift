@@ -115,6 +115,7 @@ final class AppState {
             await api.configure(token: session.token, site: session.site)
             await refreshAllChats()
             await refreshWAStatus()
+            await syncOnlineWorkspace()
             await syncCatalog(force: false)
             await requestPushPermissionAndRegister()
             startLiveSSE()
@@ -161,6 +162,7 @@ final class AppState {
             self.session = stored
             await refreshAllChats()
             await refreshWAStatus()
+            await syncOnlineWorkspace()
             await syncCatalog(force: false)
             await requestPushPermissionAndRegister()
             startLiveSSE()
@@ -238,9 +240,15 @@ final class AppState {
             let (dRes, gRes) = try await (direct, groups)
             directChats = dRes.chats
             groupChats = gRes.chats
+            mockStore.directChats = dRes.chats
+            mockStore.groupChats = gRes.chats
             directUnreadCount = dRes.directUnreadCount
             groupUnreadCount = gRes.groupUnreadCount
             lastEventSeq = max(dRes.lastEventSeq, gRes.lastEventSeq)
+            followupItems = mockStore.followupOverviewItems()
+            closedFollowups = mockStore.closedFollowupCustomers()
+            activityLogs = mockStore.allActivityLogs()
+            storeRevision &+= 1
             try? await UNUserNotificationCenter.current().setBadgeCount(dRes.directUnreadCount + dRes.groupUnreadCount)
         } catch let MobileAPIError.httpStatus(code, _) where code == 401 {
             await logout()
@@ -270,6 +278,105 @@ final class AppState {
         activityLogs = mockStore.allActivityLogs()
         waAccounts = mockStore.waAccounts
         storeRevision += 1
+    }
+
+    /// Hydrates full CRM workspace (tags, groups, follow-ups, orders, activities, AI personas, scripts, materials) in online mode.
+    func syncOnlineWorkspace() async {
+        guard !isDemoMode, session != nil else { return }
+        if let s = session {
+            mockStore.snapshotSiteName = s.site
+            mockStore.snapshotDisplayName = s.displayName
+        }
+
+        async let metaTask = try? api.fetchWorkspaceMeta()
+        async let scriptsTask = try? api.fetchScriptsLibrary()
+        async let matsTask = try? api.fetchMaterialsLibrary()
+
+        if let meta = await metaTask {
+            if !meta.tags.isEmpty { mockStore.tagDefs = meta.tags }
+            if !meta.chatGroups.isEmpty { mockStore.chatGroups = meta.chatGroups }
+            mockStore.tasksByCustomer = meta.tasksByCustomer
+            mockStore.ordersByCustomer = meta.ordersByCustomer
+            mockStore.activitiesByCustomer = meta.activitiesByCustomer
+            if !meta.personas.isEmpty { mockStore.personas = meta.personas }
+            if !meta.defaultPersonaId.isEmpty { mockStore.subsiteDefaultPersonaId = meta.defaultPersonaId }
+            mockStore.repNamesByAccount = meta.repNamesByAccount
+        }
+
+        if let sRes = await scriptsTask {
+            mockStore.scriptGroups = sRes.groups
+            let grpNameById = Dictionary(uniqueKeysWithValues: sRes.groups.map { ($0.id, $0.name) })
+            mockStore.quickScripts = sRes.items.map { raw in
+                QuickScriptItem(
+                    id: raw.id,
+                    zone: raw.zone,
+                    groupId: raw.groupId,
+                    category: grpNameById[raw.groupId] ?? (raw.zone == "public" ? "公共话术" : "个人话术"),
+                    title: raw.title,
+                    foreignText: raw.body,
+                    chineseHint: raw.cnSummary ?? "",
+                    shortcut: raw.shortcut ?? "",
+                    pinned: raw.pinned ?? false,
+                    useCount: raw.useCount ?? 0,
+                    shared: raw.zone == "public",
+                    createdByName: raw.createdByName ?? ""
+                )
+            }
+        }
+
+        if let mRes = await matsTask {
+            mockStore.materialGroups = mRes.groups
+            let grpNameById = Dictionary(uniqueKeysWithValues: mRes.groups.map { ($0.id, $0.name) })
+            mockStore.materialAssets = mRes.items.map { raw in
+                let sizeStr = ByteCountFormatter.string(fromByteCount: Int64(raw.fileSize ?? 0), countStyle: .file)
+                return MaterialAssetItem(
+                    id: raw.id,
+                    zone: raw.zone,
+                    groupId: raw.groupId,
+                    group: grpNameById[raw.groupId] ?? (raw.zone == "public" ? "公共素材" : "我的素材"),
+                    title: raw.title,
+                    kind: raw.type,
+                    fileName: raw.fileName ?? raw.title,
+                    sizeLabel: sizeStr,
+                    caption: raw.body ?? "",
+                    localRelativePath: "",
+                    createdByName: raw.createdByName ?? ""
+                )
+            }
+        }
+
+        followupItems = mockStore.followupOverviewItems()
+        closedFollowups = mockStore.closedFollowupCustomers()
+        activityLogs = mockStore.allActivityLogs()
+        storeRevision &+= 1
+    }
+
+    /// Dispatches a server write in online mode after optimistic local state update; shows toast on failure.
+    func runOnlineSync(_ label: String, refreshWorkspace: Bool = false, _ op: @escaping @Sendable () async throws -> Void) {
+        guard !isDemoMode, session != nil else { return }
+        Task {
+            do {
+                try await op()
+                if refreshWorkspace {
+                    await syncOnlineWorkspace()
+                }
+            } catch {
+                showToast("\(label)同步失败：\(error.localizedDescription)")
+                await refreshAllChats()
+                if refreshWorkspace {
+                    await syncOnlineWorkspace()
+                }
+            }
+        }
+    }
+
+    func fetchRemoteImage(cacheKey: String, maxPixelSize: CGFloat, fetcher: @escaping @Sendable () async throws -> Data) async -> UIImage? {
+        if let hit = LocalMediaResolver.cachedImage(forKey: cacheKey) {
+            return hit
+        }
+        guard !isDemoMode, session != nil else { return nil }
+        guard let data = try? await fetcher() else { return nil }
+        return LocalMediaResolver.cacheDownsampledData(data, forKey: cacheKey, maxPixelSize: maxPixelSize)
     }
 
     func startLiveSSE() {

@@ -512,15 +512,20 @@ function createMobileApi({ dir, siteId, site, waLink = null, apnsPush = null, no
   async function patchCustomerCard(user, rawId, patch) {
     const id = String(rawId || '').trim();
     if (!id) throw problem('invalid-request');
+    const VALID_SHIPPING = new Set(['pending', 'shipped', 'delivered', 'problem']);
     const maxRetries = 2;
     for (let attempt = 0; attempt <= maxRetries; attempt++) {
-      const snap = await site.readDocInternal(['customers', 'tasks']);
+      const snap = await site.readDocInternal(['customers', 'tasks', 'activities']);
       const baseVersion = Number(snap?.version || 0);
       const customers = Array.isArray(snap?.data?.customers) ? snap.data.customers : [];
       const tasks = Array.isArray(snap?.data?.tasks) ? [...snap.data.tasks] : [];
+      const activitiesMap = snap?.data?.activities && typeof snap.data.activities === 'object' ? snap.data.activities : {};
       const existing = customers.find(c => c && (String(c.id) === id || String(c.waChat || '') === id));
       if (!existing) throw problem('not-found');
       const updated = { ...existing };
+      const nowIso = new Date(now()).toISOString();
+      const actorName = String(user.name || user.username || siteId);
+
       if (patch.name !== undefined) {
         const cleanName = String(patch.name || '').trim().slice(0, 120);
         if (!cleanName) throw problem('invalid-request');
@@ -536,8 +541,14 @@ function createMobileApi({ dir, siteId, site, waLink = null, apnsPush = null, no
         updated.groups = [...new Set(patch.groups.map(g => String(g || '').trim().slice(0, 40)).filter(Boolean))];
       }
       if (patch.star !== undefined) updated.star = Boolean(patch.star);
+      if (patch.pinned !== undefined) updated.pinned = Boolean(patch.pinned);
+      if (patch.archived !== undefined) updated.archived = Boolean(patch.archived);
+      if (patch.blocked !== undefined) updated.blocked = Boolean(patch.blocked);
       if (patch.language !== undefined) updated.language = String(patch.language || '').trim().slice(0, 60);
+      if (patch.country !== undefined) updated.country = String(patch.country || '').trim().slice(0, 60);
       if (patch.source !== undefined) updated.source = String(patch.source || '').trim().slice(0, 60);
+      if (patch.campaign !== undefined) updated.campaign = String(patch.campaign || '').trim().slice(0, 120);
+      if (patch.aiPersona !== undefined) updated.aiPersona = String(patch.aiPersona || '').trim().slice(0, 80);
       if (patch.tier !== undefined) {
         const tier = String(patch.tier || '').trim().toUpperCase();
         if (!TIERS.has(tier)) throw problem('invalid-request');
@@ -549,10 +560,23 @@ function createMobileApi({ dir, siteId, site, waLink = null, apnsPush = null, no
         updated.status = st;
         updated.customerStatus = st;
       }
-      updated.updatedAt = new Date(now()).toISOString();
-      const setPayload = { [`customers/${updated.id}`]: updated };
+
+      const pendingActivities = [];
+      const pushAct = (category, text) => {
+        const clean = String(text || '').trim().slice(0, 300);
+        if (!clean) return;
+        pendingActivities.push({
+          id: `act_${now().toString(36)}_${crypto.randomBytes(3).toString('hex')}`,
+          category: String(category || 'profile').slice(0, 32),
+          text: clean,
+          by: actorName,
+          createdAt: nowIso,
+        });
+      };
 
       let tasksChanged = false;
+      const isThisCustomerTask = t => t && String(t.customerId || t.customer) === String(updated.id);
+
       if (patch.addTask && typeof patch.addTask === 'object') {
         const title = String(patch.addTask.title || '').trim().slice(0, 200);
         const due = String(patch.addTask.due || '').trim().slice(0, 40);
@@ -565,29 +589,428 @@ function createMobileApi({ dir, siteId, site, waLink = null, apnsPush = null, no
           due: due || new Date(now() + 24 * 3600 * 1000).toISOString().slice(0, 10),
           priority: patch.addTask.priority === 'high' ? 'high' : 'normal',
           done: false,
-          createdAt: new Date(now()).toISOString(),
+          createdAt: nowIso,
         };
         tasks.unshift(newTask);
         updated.followup = newTask.due;
+        if (updated.engagement === 'closed') {
+          updated.engagement = 'open';
+          updated.closedReason = '';
+          updated.closedAt = '';
+        }
         tasksChanged = true;
+        pushAct('followup', `设置跟进计划：${newTask.title}`);
       }
       if (patch.toggleTaskId) {
         const tid = String(patch.toggleTaskId).trim();
-        const found = tasks.find(t => t && String(t.id) === tid && (String(t.customerId || t.customer) === String(updated.id)));
+        const found = tasks.find(t => isThisCustomerTask(t) && String(t.id) === tid);
         if (!found) throw problem('not-found');
         found.done = !found.done;
-        found.completedAt = found.done ? new Date(now()).toISOString() : null;
+        found.completedAt = found.done ? nowIso : null;
         tasksChanged = true;
       }
+      if (patch.postponeTaskId && patch.postponeDue) {
+        const tid = String(patch.postponeTaskId).trim();
+        const due = String(patch.postponeDue).trim().slice(0, 40);
+        const found = tasks.find(t => isThisCustomerTask(t) && String(t.id) === tid);
+        if (!found) throw problem('not-found');
+        found.due = due;
+        updated.followup = due;
+        tasksChanged = true;
+        pushAct('followup', `顺延跟进时间至 ${due}`);
+      }
+      if (patch.completeTaskId) {
+        const tid = String(patch.completeTaskId).trim();
+        const found = tasks.find(t => isThisCustomerTask(t) && String(t.id) === tid);
+        if (!found) throw problem('not-found');
+        found.done = true;
+        found.outcome = String(patch.outcome || '').trim().slice(0, 200);
+        found.completedAt = nowIso;
+        tasksChanged = true;
+        pushAct('followup', `完成跟进：${found.title}${found.outcome ? `（${found.outcome}）` : ''}`);
+        if (patch.nextTask && typeof patch.nextTask === 'object') {
+          const ntTitle = String(patch.nextTask.title || '').trim().slice(0, 200);
+          const ntDue = String(patch.nextTask.due || '').trim().slice(0, 40);
+          if (ntTitle) {
+            const nt = {
+              id: `t_${now().toString(36)}_${crypto.randomBytes(4).toString('hex')}`,
+              customer: updated.id,
+              customerId: updated.id,
+              title: ntTitle,
+              due: ntDue || new Date(now() + 24 * 3600 * 1000).toISOString().slice(0, 10),
+              priority: patch.nextTask.priority === 'high' ? 'high' : 'normal',
+              done: false,
+              createdAt: nowIso,
+            };
+            tasks.unshift(nt);
+            updated.followup = nt.due;
+            pushAct('followup', `衔接下次跟进：${nt.title}`);
+          }
+        }
+      }
+      if (patch.closeEngagement && typeof patch.closeEngagement === 'object') {
+        const reason = String(patch.closeEngagement.reason || '').trim().slice(0, 120) || '结束跟进';
+        updated.engagement = 'closed';
+        updated.closedReason = reason;
+        updated.closedAt = nowIso;
+        updated.followup = null;
+        for (let i = tasks.length - 1; i >= 0; i--) {
+          if (isThisCustomerTask(tasks[i]) && !tasks[i].done) {
+            tasks.splice(i, 1);
+            tasksChanged = true;
+          }
+        }
+        const syncSt = String(patch.closeEngagement.syncStatus || '').trim().toLowerCase();
+        if (syncSt === 'converted' || syncSt === 'abandoned') {
+          updated.status = syncSt;
+          updated.customerStatus = syncSt;
+        }
+        pushAct('followup', `结束跟进（原因：${reason}）`);
+      }
+      if (patch.reopenEngagement === true) {
+        updated.engagement = 'open';
+        updated.closedReason = '';
+        updated.closedAt = '';
+        updated.reactivatedCount = Math.max(0, Math.trunc(Number(updated.reactivatedCount) || 0)) + 1;
+        pushAct('followup', '重新开启客户跟进');
+      }
+      if (patch.ackRecontact === true) {
+        updated.recontactAckAt = now();
+        updated.ackAt = now();
+        pushAct('followup', '标记无需回复 / 已处理复联');
+      }
+
+      if (patch.orderOp && typeof patch.orderOp === 'object') {
+        const op = patch.orderOp;
+        const orders = Array.isArray(updated.orders) ? updated.orders.map(o => ({ ...o, history: Array.isArray(o.history) ? [...o.history] : [] })) : [];
+        if (op.action === 'add') {
+          const num = String(op.number || '').trim().slice(0, 60);
+          if (!num) throw problem('invalid-request');
+          const placed = String(op.placedAt || nowIso).slice(0, 40);
+          const newOrd = {
+            id: `ord_${now().toString(36)}_${crypto.randomBytes(3).toString('hex')}`,
+            number: num,
+            placedAt: placed,
+            shipping: 'pending',
+            history: [{ shipping: 'pending', at: placed }],
+            store: String(op.store || '').trim().slice(0, 80),
+            amount: String(op.amount ?? '').trim().slice(0, 32),
+            currency: String(op.currency || 'USD').trim().slice(0, 12) || 'USD',
+            isAbandoned: false,
+          };
+          orders.unshift(newOrd);
+          updated.orders = orders;
+          pushAct('order', `登记订单 ${num}`);
+        } else if (op.orderId) {
+          const idx = orders.findIndex(o => String(o.id) === String(op.orderId));
+          if (idx < 0) throw problem('not-found');
+          const ord = orders[idx];
+          if (op.action === 'advance') {
+            const next = ord.shipping === 'pending' ? 'shipped' : (ord.shipping === 'shipped' ? 'delivered' : null);
+            if (next) {
+              ord.shipping = next;
+              ord.history.push({ shipping: next, at: nowIso });
+              pushAct('order', `订单 ${ord.number} 推进至 ${next}`);
+            }
+          } else if (op.action === 'problem') {
+            ord.shipping = 'problem';
+            ord.history.push({ shipping: 'problem', at: nowIso });
+            pushAct('order', `订单 ${ord.number} 标记异常`);
+          } else if (op.action === 'undo') {
+            if (ord.history.length > 1) {
+              ord.history.pop();
+              const prev = ord.history[ord.history.length - 1];
+              ord.shipping = VALID_SHIPPING.has(prev?.shipping) ? prev.shipping : 'pending';
+              pushAct('order', `撤回订单 ${ord.number} 上一步状态`);
+            }
+          } else if (op.action === 'delete') {
+            const removed = orders.splice(idx, 1)[0];
+            pushAct('order', `删除订单 ${removed.number}`);
+          } else {
+            throw problem('invalid-request');
+          }
+          updated.orders = orders;
+        } else {
+          throw problem('invalid-request');
+        }
+      }
+
+      if (patch.activityText) {
+        pushAct(patch.activityCategory || 'profile', patch.activityText);
+      }
+
+      updated.updatedAt = nowIso;
+      const setPayload = { [`customers/${updated.id}`]: updated };
       if (tasksChanged) setPayload.tasks = tasks;
+      if (pendingActivities.length) {
+        const existingActs = Array.isArray(activitiesMap[updated.id]) ? activitiesMap[updated.id] : [];
+        setPayload[`activities/${updated.id}`] = [...pendingActivities, ...existingActs].slice(0, 80);
+      }
 
       try {
         const saved = await site.writeDocInternal({ baseVersion, set: setPayload, by: user.username });
-        syncSiteCustomers({ dir, siteId, customers: [updated], actorName: user.name || user.username });
-        const customerTasks = tasks.filter(t => t && String(t.customerId || t.customer) === String(updated.id));
-        return { version: saved.version, customer: updated, tasks: customerTasks };
+        syncSiteCustomers({ dir, siteId, customers: [updated], actorName });
+        const customerTasks = tasks.filter(isThisCustomerTask);
+        return { version: saved.version, customer: updated, tasks: customerTasks, orders: updated.orders || [] };
       } catch (err) {
         if (err?.code === 'version-conflict' && attempt < maxRetries) continue;
+        throw err;
+      }
+    }
+    throw problem('version-conflict');
+  }
+
+  async function createCustomerRecord(user, body) {
+    const rawPhone = String(body.phone || '').trim();
+    const digits = rawPhone.replace(/\D+/g, '');
+    if (digits.length < 7 || digits.length > 16) throw problem('invalid-request');
+    const cleanName = String(body.name || rawPhone).trim().slice(0, 120) || rawPhone;
+    const waChat = String(body.waChat || `${digits}@c.us`).trim();
+    const nowMs = now();
+    const nowIso = new Date(nowMs).toISOString();
+    const actorName = String(user.name || user.username || siteId);
+
+    for (let attempt = 0; attempt <= 2; attempt++) {
+      const snap = await site.readDocInternal(['customers', 'accounts']);
+      const baseVersion = Number(snap?.version || 0);
+      const customers = Array.isArray(snap?.data?.customers) ? snap.data.customers : [];
+      const accounts = Array.isArray(snap?.data?.accounts) ? snap.data.accounts : [];
+      const existing = customers.find(c => c && (String(c.waChat || '') === waChat || String(c.phone || '').replace(/\D+/g, '') === digits));
+      if (existing) {
+        return { version: baseVersion, created: false, customer: existing };
+      }
+      const cid = `cmob_${nowMs.toString(36)}_${crypto.randomBytes(3).toString('hex')}`;
+      const account = String(body.account || accounts[0]?.id || '').trim();
+      const source = String(body.source || '广告投流').trim().slice(0, 60);
+      const language = String(body.language || '').trim().slice(0, 60);
+      const country = String(body.country || '').trim().slice(0, 60);
+      const notes = String(body.notes || '').trim().slice(0, 2000);
+      const rec = {
+        id: cid,
+        name: cleanName,
+        phone: rawPhone.startsWith('+') ? rawPhone : `+${digits}`,
+        waChat,
+        account,
+        tier: 'D',
+        status: 'organic',
+        customerStatus: 'organic',
+        engagement: 'open',
+        source,
+        language,
+        country,
+        notes,
+        tags: [],
+        groups: [],
+        orders: [],
+        unread: 0,
+        pinned: false,
+        star: false,
+        archived: false,
+        blocked: false,
+        lastAt: nowMs,
+        createdAt: nowIso,
+        updatedAt: nowIso,
+      };
+      const act = {
+        id: `act_${nowMs.toString(36)}_${crypto.randomBytes(3).toString('hex')}`,
+        category: 'profile',
+        text: `移动端新建客户档案（来源：${source}）`,
+        by: actorName,
+        createdAt: nowIso,
+      };
+      try {
+        const saved = await site.writeDocInternal({
+          baseVersion,
+          set: { [`customers/${cid}`]: rec, [`activities/${cid}`]: [act] },
+          by: user.username,
+        });
+        syncSiteCustomers({ dir, siteId, customers: [rec], actorName });
+        return { version: saved.version, created: true, customer: rec };
+      } catch (err) {
+        if (err?.code === 'version-conflict' && attempt < 2) continue;
+        throw err;
+      }
+    }
+    throw problem('version-conflict');
+  }
+
+  async function readWorkspaceMeta() {
+    const snap = await site.readDocInternal(['customers', 'tasks', 'tags', 'tagGroups', 'chatGroups', 'ai', 'accounts', 'activities']);
+    const d = snap?.data || {};
+    const tagGroups = Array.isArray(d.tagGroups) ? d.tagGroups : [];
+    const tgNameById = new Map(tagGroups.filter(g => g?.id).map(g => [String(g.id), String(g.name || '我的标签')]));
+    const tags = (Array.isArray(d.tags) ? d.tags : [])
+      .filter(t => t && t.id)
+      .map(t => ({
+        id: String(t.id),
+        name: String(t.name || t.id),
+        color: String(t.color || 'blue'),
+        groupName: tgNameById.get(String(t.group || '')) || String(t.groupName || '我的标签'),
+        shared: Boolean(t.shared || t.scope === 'shared'),
+      }));
+    const chatGroups = (Array.isArray(d.chatGroups) ? d.chatGroups : [])
+      .filter(g => g && g.id && g.name)
+      .map(g => ({ id: String(g.id), name: String(g.name), color: String(g.color || 'blue') }));
+    const customers = Array.isArray(d.customers) ? d.customers : [];
+    const nameByCid = new Map(customers.filter(c => c?.id).map(c => [String(c.id), String(c.name || c.phone || c.id)]));
+
+    const tasksByCustomer = {};
+    for (const t of (Array.isArray(d.tasks) ? d.tasks : [])) {
+      if (!t || typeof t !== 'object') continue;
+      const cid = String(t.customerId || t.customer || '').trim();
+      if (!cid) continue;
+      if (!tasksByCustomer[cid]) tasksByCustomer[cid] = [];
+      tasksByCustomer[cid].push({
+        id: String(t.id || ''),
+        customerId: cid,
+        title: String(t.title || t.note || '客户跟进'),
+        due: String(t.due || t.dueAt || ''),
+        done: Boolean(t.done),
+        priority: t.priority === 'high' ? 'high' : 'normal',
+        outcome: String(t.outcome || ''),
+        completedAt: String(t.completedAt || ''),
+      });
+    }
+
+    const VALID_SHIPPING = new Set(['pending', 'shipped', 'delivered', 'problem']);
+    const ordersByCustomer = {};
+    for (const c of customers) {
+      if (!c?.id || !Array.isArray(c.orders) || !c.orders.length) continue;
+      ordersByCustomer[String(c.id)] = c.orders.map((o, idx) => {
+        const sh = VALID_SHIPPING.has(String(o.shipping || '')) ? String(o.shipping) : 'pending';
+        const placedAt = String(o.placedAt || o.createdAt || '');
+        const hist = Array.isArray(o.history) && o.history.length
+          ? o.history.map(h => ({ shipping: VALID_SHIPPING.has(String(h.shipping || '')) ? String(h.shipping) : sh, at: String(h.at || placedAt) }))
+          : [{ shipping: sh, at: placedAt }];
+        return {
+          id: String(o.id || `ord_${c.id}_${idx}`),
+          number: String(o.number || `#ORD-${idx + 1}`),
+          placedAt,
+          shipping: sh,
+          history: hist,
+          store: String(o.store || ''),
+          amount: String(o.amount ?? ''),
+          currency: String(o.currency || 'USD'),
+          isAbandoned: Boolean(o.isAbandoned || o.kind === 'abandoned'),
+        };
+      });
+    }
+
+    const activitiesByCustomer = {};
+    const actMap = d.activities && typeof d.activities === 'object' ? d.activities : {};
+    for (const [cid, arr] of Object.entries(actMap)) {
+      if (!Array.isArray(arr) || !arr.length) continue;
+      activitiesByCustomer[cid] = arr.slice(0, 30).map((a, idx) => ({
+        id: String(a.id || `act_${cid}_${idx}`),
+        customerId: cid,
+        customerName: nameByCid.get(cid) || cid,
+        category: String(a.category || 'profile'),
+        text: String(a.text || ''),
+        by: String(a.by || siteId),
+        createdAt: String(a.createdAt || ''),
+      }));
+    }
+
+    const ai = d.ai && typeof d.ai === 'object' ? d.ai : {};
+    const accounts = Array.isArray(d.accounts) ? d.accounts : [];
+    const defaultRep = String(ai.repName || '');
+    const repNamesByAccount = {};
+    for (const a of accounts) {
+      if (!a?.id) continue;
+      const mapped = (ai.repNames && ai.repNames[a.id]) || defaultRep;
+      if (mapped) repNamesByAccount[String(a.id)] = String(mapped);
+    }
+    const personas = Array.isArray(ai.personas)
+      ? ai.personas.filter(p => p && p.id && p.name).map(p => ({
+          id: String(p.id),
+          name: String(p.name),
+          summary: String(p.summary || ''),
+          text: String(p.text || p.prompt || ''),
+        }))
+      : [];
+
+    return {
+      site: siteId,
+      docVersion: Number(snap?.version || 0),
+      tags,
+      chatGroups,
+      tasksByCustomer,
+      ordersByCustomer,
+      activitiesByCustomer,
+      personas,
+      defaultPersonaId: String(ai.defaultPersona || ''),
+      repNamesByAccount,
+    };
+  }
+
+  async function updateWorkspaceMeta(user, body) {
+    for (let attempt = 0; attempt <= 2; attempt++) {
+      const snap = await site.readDocInternal(['tags', 'chatGroups', 'ai']);
+      const baseVersion = Number(snap?.version || 0);
+      const d = snap?.data || {};
+      const setPayload = {};
+
+      if (body.createTag && typeof body.createTag === 'object') {
+        const name = String(body.createTag.name || '').trim().slice(0, 40);
+        if (!name) throw problem('invalid-request');
+        const tags = Array.isArray(d.tags) ? [...d.tags] : [];
+        if (!tags.some(t => String(t?.name || '').toLowerCase() === name.toLowerCase())) {
+          tags.push({
+            id: `tag_${now().toString(36)}_${crypto.randomBytes(3).toString('hex')}`,
+            name,
+            color: String(body.createTag.color || 'blue').slice(0, 20),
+            groupName: String(body.createTag.groupName || '我的标签').slice(0, 40),
+            shared: false,
+          });
+        }
+        setPayload.tags = tags;
+      }
+      if (body.deleteTagId) {
+        const tid = String(body.deleteTagId).trim();
+        const tags = (Array.isArray(d.tags) ? d.tags : []).filter(t => String(t?.id) !== tid);
+        setPayload.tags = tags;
+      }
+      if (body.createChatGroup && typeof body.createChatGroup === 'object') {
+        const name = String(body.createChatGroup.name || '').trim().slice(0, 40);
+        if (!name) throw problem('invalid-request');
+        const groups = Array.isArray(d.chatGroups) ? [...d.chatGroups] : [];
+        if (!groups.some(g => String(g?.name || '').toLowerCase() === name.toLowerCase())) {
+          groups.push({
+            id: `cg_${now().toString(36)}_${crypto.randomBytes(3).toString('hex')}`,
+            name,
+            color: String(body.createChatGroup.color || 'blue').slice(0, 20),
+          });
+        }
+        setPayload.chatGroups = groups;
+      }
+      if (body.deleteChatGroupId) {
+        const gid = String(body.deleteChatGroupId).trim();
+        const groups = (Array.isArray(d.chatGroups) ? d.chatGroups : []).filter(g => String(g?.id) !== gid);
+        setPayload.chatGroups = groups;
+      }
+      if (body.setRepName && typeof body.setRepName === 'object') {
+        const acc = String(body.setRepName.account || '').trim();
+        if (!acc) throw problem('invalid-request');
+        const ai = d.ai && typeof d.ai === 'object' ? { ...d.ai } : {};
+        const repNames = ai.repNames && typeof ai.repNames === 'object' ? { ...ai.repNames } : {};
+        const cleanRep = String(body.setRepName.repName || '').trim().slice(0, 60);
+        if (cleanRep) repNames[acc] = cleanRep;
+        else delete repNames[acc];
+        ai.repNames = repNames;
+        setPayload.ai = ai;
+      }
+      if (body.defaultPersonaId !== undefined) {
+        const ai = setPayload.ai || (d.ai && typeof d.ai === 'object' ? { ...d.ai } : {});
+        ai.defaultPersona = String(body.defaultPersonaId || '').trim().slice(0, 80);
+        setPayload.ai = ai;
+      }
+
+      if (!Object.keys(setPayload).length) throw problem('invalid-request');
+      try {
+        const saved = await site.writeDocInternal({ baseVersion, set: setPayload, by: user.username });
+        return { version: saved.version, ok: true };
+      } catch (err) {
+        if (err?.code === 'version-conflict' && attempt < 2) continue;
         throw err;
       }
     }
@@ -772,7 +1195,31 @@ function createMobileApi({ dir, siteId, site, waLink = null, apnsPush = null, no
         });
       }
 
-      // 7. Lightweight customer card & follow-up tasks
+      // 7. Workspace metadata & CRM sync (tags, groups, tasks, orders, activities, AI personas/repNames)
+      if (pathname === '/api/mobile/workspace') {
+        if (req.method !== 'GET') return sendJson(res, 405, { error: 'method-not-allowed' });
+        requireAgent(req);
+        const meta = await readWorkspaceMeta();
+        return sendJson(res, 200, meta);
+      }
+
+      if (pathname === '/api/mobile/workspace/meta') {
+        if (req.method !== 'POST') return sendJson(res, 405, { error: 'method-not-allowed' });
+        const user = requireAgent(req);
+        const body = await readJson(req);
+        const result = await updateWorkspaceMeta(user, body);
+        return sendJson(res, 200, result);
+      }
+
+      if (pathname === '/api/mobile/customers') {
+        if (req.method !== 'POST') return sendJson(res, 405, { error: 'method-not-allowed' });
+        const user = requireAgent(req);
+        const body = await readJson(req);
+        const result = await createCustomerRecord(user, body);
+        return sendJson(res, result.created ? 201 : 200, result);
+      }
+
+      // 8. Lightweight customer card, follow-up closed loop, and order tracking
       const custMatch = pathname.match(/^\/api\/mobile\/customers\/([^/]+)$/);
       if (custMatch) {
         const user = requireAgent(req);

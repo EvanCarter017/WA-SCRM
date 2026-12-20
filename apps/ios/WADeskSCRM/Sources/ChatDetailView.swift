@@ -117,8 +117,12 @@ struct ChatDetailView: View {
                         .font(.caption.weight(.medium))
                     Spacer()
                     Button("取消拉黑") {
-                        appState.mockStore.toggleBlocked(chatId: currentChat.chatId)
+                        let chatId = currentChat.chatId
+                        appState.mockStore.toggleBlocked(chatId: chatId)
                         appState.syncFromMockStore()
+                        appState.runOnlineSync("取消拉黑") {
+                            try await appState.api.patchCustomer(chatId: chatId, blocked: false)
+                        }
                     }
                     .font(.caption.weight(.semibold))
                 }
@@ -436,8 +440,13 @@ struct ChatDetailView: View {
                             Label(currentChat.archived ? "取消归档" : "归档聊天", systemImage: "archivebox")
                         }
                         Button(role: .destructive) {
-                            appState.mockStore.toggleBlocked(chatId: currentChat.chatId)
+                            let chatId = currentChat.chatId
+                            let nextBlocked = !currentChat.blocked
+                            appState.mockStore.toggleBlocked(chatId: chatId)
                             appState.syncFromMockStore()
+                            appState.runOnlineSync("拉黑状态") {
+                                try await appState.api.patchCustomer(chatId: chatId, blocked: nextBlocked)
+                            }
                         } label: {
                             Label(currentChat.blocked ? "取消拉黑" : "拉黑联系人", systemImage: "hand.raised")
                         }
@@ -492,8 +501,12 @@ struct ChatDetailView: View {
         .sheet(isPresented: $showScriptsSheet) {
             // 1:1 Desktop: Scripts ALWAYS fill composer & bump useCount, NEVER auto-send!
             QuickScriptsSheet { script in
-                appState.mockStore.recordScriptUse(id: script.id)
+                let scriptId = script.id
+                appState.mockStore.recordScriptUse(id: scriptId)
                 appState.syncFromMockStore()
+                appState.runOnlineSync("记录话术使用") {
+                    try await appState.api.recordScriptUse(id: scriptId)
+                }
                 draftText = script.foreignText
                 outboundPreview = nil
                 showScriptsSheet = false
@@ -655,8 +668,14 @@ struct ChatDetailView: View {
 
                         Button {
                             let tmr = Calendar.current.date(byAdding: .day, value: 1, to: Date()) ?? Date().addingTimeInterval(86400)
-                            appState.mockStore.snoozeFollowup(chatId: currentChat.chatId, dueIso: DesktopDateHelper.isoString(tmr), title: next.title)
+                            let dueIso = DesktopDateHelper.isoString(tmr)
+                            let chatId = currentChat.chatId
+                            let taskId = next.id
+                            appState.mockStore.snoozeFollowup(chatId: chatId, dueIso: dueIso, title: next.title)
                             appState.syncFromMockStore()
+                            appState.runOnlineSync("顺延跟进", refreshWorkspace: true) {
+                                try await appState.api.patchCustomer(chatId: chatId, postponeTaskId: taskId, postponeDue: dueIso)
+                            }
                             appState.showToast("已顺延至明天")
                         } label: {
                             Text("顺延明天")
@@ -705,8 +724,12 @@ struct ChatDetailView: View {
                     // Desktop `无需回复` button when awaiting reply or recontact
                     if h.awaitingReply || h.recontact {
                         Button {
-                            appState.mockStore.acknowledgeNoReplyNeeded(chatId: currentChat.chatId)
+                            let chatId = currentChat.chatId
+                            appState.mockStore.acknowledgeNoReplyNeeded(chatId: chatId)
                             appState.syncFromMockStore()
+                            appState.runOnlineSync("标记无需回复", refreshWorkspace: true) {
+                                try await appState.api.patchCustomer(chatId: chatId, ackRecontact: true)
+                            }
                             appState.showToast("已标为「无需回复」，客户下次来信自动恢复提醒")
                         } label: {
                             Label("无需回复", systemImage: "checkmark")
@@ -971,9 +994,14 @@ struct ChatDetailView: View {
                     Menu {
                         ForEach(DesktopBusinessCatalog.customerLanguages, id: \.id) { lang in
                             Button {
-                                appState.mockStore.updateChatProfile(chatId: currentChat.chatId, language: lang.id)
+                                let chatId = currentChat.chatId
+                                let langId = lang.id
+                                appState.mockStore.updateChatProfile(chatId: chatId, language: langId)
                                 appState.syncFromMockStore()
                                 outboundPreview = nil
+                                appState.runOnlineSync("客户翻译语种") {
+                                    try await appState.api.patchCustomer(chatId: chatId, language: langId)
+                                }
                             } label: {
                                 Label(lang.label, systemImage: currentChat.language == lang.id ? "checkmark" : "globe")
                             }
@@ -1401,16 +1429,47 @@ struct ChatDetailView: View {
             appState.syncFromMockStore()
             appState.showToast("已发送素材「\(mat.title)」")
         } else {
-            Task { await dispatchOutgoing(text: "\(mat.caption) [\(mat.title)]", chineseBackTranslation: "") }
+            let acc = currentChat.account
+            let cid = currentChat.chatId
+            Task {
+                do {
+                    try await appState.api.sendMaterial(account: acc, to: cid, materialId: mat.id, caption: mat.caption)
+                    appState.showToast("已发送素材「\(mat.title)」")
+                    await loadMessages()
+                    await appState.refreshAllChats()
+                } catch {
+                    appState.showToast("素材发送失败：\(error.localizedDescription)")
+                }
+            }
         }
     }
 
     private func sendPickedPhoto(image: UIImage, caption: String) {
-        let savedRelPath = LocalMediaResolver.saveTemporaryPhoto(image) ?? "photo.jpg"
-        let media = ChatMediaInfo(mime: "image/jpeg", filename: savedRelPath, kind: "image")
-        let sent = appState.mockStore.appendOutgoingMessage(chatId: currentChat.chatId, text: caption, type: "image", media: media)
-        messages.append(sent)
-        appState.syncFromMockStore()
+        if appState.isDemoMode {
+            let savedRelPath = LocalMediaResolver.saveTemporaryPhoto(image) ?? "photo.jpg"
+            let media = ChatMediaInfo(mime: "image/jpeg", filename: savedRelPath, kind: "image")
+            let sent = appState.mockStore.appendOutgoingMessage(chatId: currentChat.chatId, text: caption, type: "image", media: media)
+            messages.append(sent)
+            appState.syncFromMockStore()
+            return
+        }
+        guard let bytes = image.jpegData(compressionQuality: 0.82) else {
+            appState.showToast("图片压缩失败")
+            return
+        }
+        let acc = currentChat.account
+        let cid = currentChat.chatId
+        let fname = "photo_\(Int(Date().timeIntervalSince1970)).jpg"
+        Task {
+            do {
+                try await appState.api.sendFile(account: acc, to: cid, fileName: fname, mimeType: "image/jpeg", bytes: bytes, caption: caption)
+                appState.showToast("已发送图片")
+                await loadMessages()
+                await appState.refreshAllChats()
+            } catch {
+                appState.showToast("图片发送失败：\(error.localizedDescription)")
+            }
+        }
     }
 
     private func react(to msg: ChatMessage, emoji: String) {
@@ -1951,26 +2010,11 @@ private struct MessageBubbleSurface: View {
             }
         } else if mediaKind == "image" || mediaKind == "sticker" {
             VStack(alignment: .leading, spacing: 6) {
-                if let img = LocalMediaResolver.loadMediaImage(relativePath: message.media?.filename, maxPixelSize: 720) {
-                    Button {
-                        let fullImg = LocalMediaResolver.loadMediaImage(relativePath: message.media?.filename, maxPixelSize: 1600) ?? img
-                        onTapImage(fullImg, message.text)
-                    } label: {
-                        Image(uiImage: img)
-                            .resizable()
-                            .scaledToFit()
-                            .frame(maxWidth: mediaKind == "sticker" ? 130 : 230, maxHeight: 240)
-                            .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-                    }
-                    .buttonStyle(.plain)
-                } else {
-                    HStack(spacing: 8) {
-                        Image(systemName: "photo.fill").font(.title3).foregroundStyle(WADeskTheme.waGreen)
-                        Text(message.media?.filename.isEmpty == false ? message.media!.filename : "图片消息").font(.caption)
-                    }
-                    .padding(8)
-                    .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 8))
-                }
+                ChatMediaImageView(
+                    message: message,
+                    isSticker: mediaKind == "sticker",
+                    onTapImage: onTapImage
+                )
                 if !message.text.isEmpty {
                     Text(message.text).font(.body)
                 }
@@ -2199,5 +2243,64 @@ private struct WhatsAppMessageActionOverlay: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+    }
+}
+
+/// Renders local snapshot images immediately and seamlessly fetches online `/api/wa/media` images with downsampled NSCache.
+private struct ChatMediaImageView: View {
+    @Environment(AppState.self) private var appState
+    let message: ChatMessage
+    let isSticker: Bool
+    let onTapImage: (UIImage, String) -> Void
+
+    @State private var remoteImage: UIImage?
+    @State private var loading = false
+
+    private var localImg: UIImage? {
+        LocalMediaResolver.loadMediaImage(relativePath: message.media?.filename, maxPixelSize: 720)
+    }
+
+    var body: some View {
+        let displayImg = localImg ?? remoteImage
+        Group {
+            if let img = displayImg {
+                Button {
+                    if let fullLocal = LocalMediaResolver.loadMediaImage(relativePath: message.media?.filename, maxPixelSize: 1600) {
+                        onTapImage(fullLocal, message.text)
+                    } else {
+                        onTapImage(img, message.text)
+                    }
+                } label: {
+                    Image(uiImage: img)
+                        .resizable()
+                        .scaledToFit()
+                        .frame(maxWidth: isSticker ? 130 : 230, maxHeight: 240)
+                        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                }
+                .buttonStyle(.plain)
+            } else {
+                HStack(spacing: 8) {
+                    if loading {
+                        ProgressView().controlSize(.small)
+                    } else {
+                        Image(systemName: "photo.fill").font(.title3).foregroundStyle(WADeskTheme.waGreen)
+                    }
+                    Text(message.media?.filename.isEmpty == false ? message.media!.filename : "图片消息").font(.caption)
+                }
+                .padding(8)
+                .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 8))
+            }
+        }
+        .task(id: message.id) {
+            guard localImg == nil, remoteImage == nil, !appState.isDemoMode else { return }
+            let msgId = message.waId.isEmpty ? message.id : message.waId
+            guard !message.account.isEmpty, !message.chatId.isEmpty, !msgId.isEmpty else { return }
+            loading = true
+            defer { loading = false }
+            let cacheKey = "wa_media_\(message.account)_\(message.chatId)_\(msgId)@720"
+            remoteImage = await appState.fetchRemoteImage(cacheKey: cacheKey, maxPixelSize: 720) {
+                try await appState.api.fetchChatMedia(account: message.account, chatId: message.chatId, messageId: msgId)
+            }
+        }
     }
 }

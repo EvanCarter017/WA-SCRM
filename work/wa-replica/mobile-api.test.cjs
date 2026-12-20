@@ -315,6 +315,67 @@ test('Mobile API end-to-end: login Bearer auth, chats/groups split, live hook ov
     assert.equal(pcSnap.data.customers[0].notes, 'Updated on iPhone');
     assert.equal(pcSnap.data.tasks.length, 1);
 
+    // 8b. Follow-up complete + next task, close/reopen engagement, recontact ack, order tracking & workspace meta
+    const firstTaskId = patched.json.tasks[0].id;
+    const completed = await httpReq(server, 'PATCH', '/api/mobile/customers/15551112222@c.us', {
+      headers: authHeaders,
+      body: { completeTaskId: firstTaskId, outcome: '客户已确认意向', nextTask: { title: '核对付款截图', due: '2026-12-28' } },
+    });
+    assert.equal(completed.status, 200);
+    assert.equal(completed.json.tasks.length, 2);
+    assert.equal(completed.json.tasks.some(t => t.id === firstTaskId && t.done), true);
+
+    const addedOrder = await httpReq(server, 'PATCH', '/api/mobile/customers/15551112222@c.us', {
+      headers: authHeaders,
+      body: { orderOp: { action: 'add', number: '#US-9001', store: 'dalhoben.com', amount: '380.00' } },
+    });
+    assert.equal(addedOrder.status, 200);
+    assert.equal(addedOrder.json.orders.length, 1);
+    const ordId = addedOrder.json.orders[0].id;
+
+    const shippedOrder = await httpReq(server, 'PATCH', '/api/mobile/customers/15551112222@c.us', {
+      headers: authHeaders,
+      body: { orderOp: { action: 'advance', orderId: ordId } },
+    });
+    assert.equal(shippedOrder.status, 200);
+    assert.equal(shippedOrder.json.orders[0].shipping, 'shipped');
+
+    const closed = await httpReq(server, 'PATCH', '/api/mobile/customers/15551112222@c.us', {
+      headers: authHeaders,
+      body: { closeEngagement: { reason: '已成交下单', syncStatus: 'converted' } },
+    });
+    assert.equal(closed.status, 200);
+    assert.equal(closed.json.customer.engagement, 'closed');
+    assert.equal(closed.json.customer.customerStatus, 'converted');
+
+    const reopened = await httpReq(server, 'PATCH', '/api/mobile/customers/15551112222@c.us', {
+      headers: authHeaders,
+      body: { reopenEngagement: true, ackRecontact: true },
+    });
+    assert.equal(reopened.status, 200);
+    assert.equal(reopened.json.customer.engagement, 'open');
+    assert.equal(reopened.json.customer.reactivatedCount, 1);
+
+    const metaSaved = await httpReq(server, 'POST', '/api/mobile/workspace/meta', {
+      headers: authHeaders,
+      body: { createTag: { name: '高客单', color: 'crimson' }, createChatGroup: { name: '重点大客', color: 'blue' }, setRepName: { account: 'wa1', repName: 'Jessica' } },
+    });
+    assert.equal(metaSaved.status, 200);
+
+    const wsMeta = await httpReq(server, 'GET', '/api/mobile/workspace', { headers: authHeaders });
+    assert.equal(wsMeta.status, 200);
+    assert.equal(wsMeta.json.tags.some(t => t.name === '高客单'), true);
+    assert.equal(wsMeta.json.chatGroups.some(g => g.name === '重点大客'), true);
+    assert.equal(wsMeta.json.repNamesByAccount.wa1, 'Jessica');
+    assert.equal((wsMeta.json.ordersByCustomer.c1 || []).length, 1);
+
+    const createdCust = await httpReq(server, 'POST', '/api/mobile/customers', {
+      headers: authHeaders,
+      body: { phone: '+17875559999', name: 'Luis PR', source: '广告投流', country: '波多黎各' },
+    });
+    assert.equal(createdCust.status, 201);
+    assert.equal(createdCust.json.customer.waChat, '17875559999@c.us');
+
     // 9. Muted chat and fromMe=true webhooks must NOT fire APNs pushes
     await waLink.store.keepChat('wa1', '15551112222@c.us', 1700000100, true, false, false, true, 1);
     const mutedBody = JSON.stringify({

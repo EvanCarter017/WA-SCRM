@@ -96,8 +96,13 @@ struct CustomerCardSheet: View {
             .alert("修改客户备注名", isPresented: $editingName) {
                 TextField("输入新备注名", text: $nameDraft)
                 Button("保存") {
-                    appState.mockStore.updateChatProfile(chatId: currentChat.chatId, name: nameDraft)
+                    let chatId = currentChat.chatId
+                    let newName = nameDraft
+                    appState.mockStore.updateChatProfile(chatId: chatId, name: newName)
                     appState.syncFromMockStore()
+                    appState.runOnlineSync("修改客户备注名") {
+                        try await appState.api.patchCustomer(chatId: chatId, name: newName)
+                    }
                 }
                 Button("取消", role: .cancel) {}
             }
@@ -298,8 +303,13 @@ struct CustomerCardSheet: View {
                 TextEditor(text: $notesDraft)
                     .frame(minHeight: 86)
                 Button {
-                    appState.mockStore.updateChatProfile(chatId: currentChat.chatId, notes: notesDraft)
+                    let chatId = currentChat.chatId
+                    let notes = notesDraft
+                    appState.mockStore.updateChatProfile(chatId: chatId, notes: notes)
                     appState.syncFromMockStore()
+                    appState.runOnlineSync("保存客户备注") {
+                        try await appState.api.patchCustomer(chatId: chatId, notes: notes)
+                    }
                     appState.showToast("已保存客户备注")
                 } label: {
                     Text("保存备注")
@@ -386,8 +396,13 @@ struct CustomerCardSheet: View {
                     Label(currentChat.archived ? "取消归档聊天" : "归档聊天", systemImage: "archivebox")
                 }
                 Button(role: .destructive) {
-                    appState.mockStore.toggleBlocked(chatId: currentChat.chatId)
+                    let chatId = currentChat.chatId
+                    let nextBlocked = !currentChat.blocked
+                    appState.mockStore.toggleBlocked(chatId: chatId)
                     appState.syncFromMockStore()
+                    appState.runOnlineSync("拉黑状态") {
+                        try await appState.api.patchCustomer(chatId: chatId, blocked: nextBlocked)
+                    }
                 } label: {
                     Label(currentChat.blocked ? "取消拉黑联系人" : "拉黑联系人", systemImage: "hand.raised")
                 }
@@ -412,8 +427,12 @@ struct CustomerCardSheet: View {
                     Picker("进线渠道", selection: Binding(
                         get: { currentChat.source },
                         set: { newSrc in
-                            appState.mockStore.updateChatProfile(chatId: currentChat.chatId, source: newSrc)
+                            let chatId = currentChat.chatId
+                            appState.mockStore.updateChatProfile(chatId: chatId, source: newSrc)
                             appState.syncFromMockStore()
+                            appState.runOnlineSync("进线渠道") {
+                                try await appState.api.patchCustomer(chatId: chatId, source: newSrc)
+                            }
                         }
                     )) {
                         ForEach(DesktopBusinessCatalog.sources, id: \.self) { src in
@@ -458,8 +477,13 @@ struct CustomerCardSheet: View {
                                     HStack(spacing: 6) {
                                         if let next = order.shipping.nextStatus, !order.isAbandoned {
                                             Button {
-                                                appState.mockStore.updateOrderShipping(chatId: currentChat.chatId, orderId: order.id, nextStatus: next)
+                                                let chatId = currentChat.chatId
+                                                let orderId = order.id
+                                                appState.mockStore.updateOrderShipping(chatId: chatId, orderId: orderId, nextStatus: next)
                                                 appState.syncFromMockStore()
+                                                appState.runOnlineSync("更新订单状态", refreshWorkspace: true) {
+                                                    try await appState.api.patchCustomer(chatId: chatId, orderOp: .init(action: "advance", orderId: orderId))
+                                                }
                                                 appState.showToast("订单 \(order.number) 已推进至「\(next.label)」")
                                             } label: {
                                                 Image(systemName: next == .shipped ? "paperplane.fill" : "checkmark.circle.fill")
@@ -472,8 +496,13 @@ struct CustomerCardSheet: View {
                                             .accessibilityLabel("标记\(next.label)")
 
                                             Button {
-                                                appState.mockStore.updateOrderShipping(chatId: currentChat.chatId, orderId: order.id, nextStatus: .problem)
+                                                let chatId = currentChat.chatId
+                                                let orderId = order.id
+                                                appState.mockStore.updateOrderShipping(chatId: chatId, orderId: orderId, nextStatus: .problem)
                                                 appState.syncFromMockStore()
+                                                appState.runOnlineSync("标记订单异常", refreshWorkspace: true) {
+                                                    try await appState.api.patchCustomer(chatId: chatId, orderOp: .init(action: "problem", orderId: orderId))
+                                                }
                                                 appState.showToast("订单 \(order.number) 已标记异常")
                                             } label: {
                                                 Image(systemName: "exclamationmark.triangle.fill")
@@ -487,8 +516,13 @@ struct CustomerCardSheet: View {
                                         }
 
                                         Button {
-                                            appState.mockStore.undoOrderStep(chatId: currentChat.chatId, orderId: order.id)
+                                            let chatId = currentChat.chatId
+                                            let orderId = order.id
+                                            appState.mockStore.undoOrderStep(chatId: chatId, orderId: orderId)
                                             appState.syncFromMockStore()
+                                            appState.runOnlineSync("撤销订单状态", refreshWorkspace: true) {
+                                                try await appState.api.patchCustomer(chatId: chatId, orderOp: .init(action: "undo", orderId: orderId))
+                                            }
                                             appState.showToast("已撤销上一步状态")
                                         } label: {
                                             Image(systemName: "arrow.uturn.backward")
@@ -502,8 +536,13 @@ struct CustomerCardSheet: View {
                                         .accessibilityLabel("撤销上一步")
 
                                         Button {
-                                            appState.mockStore.removeOrder(chatId: currentChat.chatId, orderId: order.id)
+                                            let chatId = currentChat.chatId
+                                            let orderId = order.id
+                                            appState.mockStore.removeOrder(chatId: chatId, orderId: orderId)
                                             appState.syncFromMockStore()
+                                            appState.runOnlineSync("删除订单", refreshWorkspace: true) {
+                                                try await appState.api.patchCustomer(chatId: chatId, orderOp: .init(action: "delete", orderId: orderId))
+                                            }
                                         } label: {
                                             Image(systemName: "trash")
                                                 .font(.caption)
@@ -579,13 +618,19 @@ struct CustomerCardSheet: View {
                         .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 8))
 
                     Button("添加订单") {
+                        let chatId = currentChat.chatId
+                        let num = newOrderNumber.trimmingCharacters(in: .whitespacesAndNewlines)
+                        let placedIso = DesktopDateHelper.isoString(newOrderDate)
                         appState.mockStore.addOrder(
-                            chatId: currentChat.chatId,
-                            number: newOrderNumber,
-                            placedAtIso: DesktopDateHelper.isoString(newOrderDate)
+                            chatId: chatId,
+                            number: num,
+                            placedAtIso: placedIso
                         )
                         newOrderNumber = ""
                         appState.syncFromMockStore()
+                        appState.runOnlineSync("登记订单", refreshWorkspace: true) {
+                            try await appState.api.patchCustomer(chatId: chatId, orderOp: .init(action: "add", number: num, placedAt: placedIso))
+                        }
                         appState.showToast("已登记订单（待发货）")
                     }
                     .font(.subheadline.weight(.semibold))
