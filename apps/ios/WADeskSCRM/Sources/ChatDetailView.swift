@@ -48,6 +48,8 @@ struct ChatDetailView: View {
     @State private var showDeleteDialog = false
     @State private var lightboxImage: UIImage?
     @State private var lightboxCaption: String = ""
+    @State private var focusedActionMessage: ChatMessage?
+    @State private var showMoreEmojisInOverlay = false
 
     @Environment(\.colorScheme) private var colorScheme
 
@@ -96,6 +98,7 @@ struct ChatDetailView: View {
     }
 
     var body: some View {
+        ZStack {
         VStack(spacing: 0) {
             if showInChatSearch {
                 inChatSearchBar
@@ -186,30 +189,21 @@ struct ChatDetailView: View {
                                         showTranslation: showTranslationsInStream,
                                         isSearchHit: isHit,
                                         isActiveSearchHit: isActiveHit,
+                                        isMultiSelectMode: isMsgSelectMode,
                                         onTapImage: { img, cap in
                                             lightboxImage = img
                                             lightboxCaption = cap
                                         },
                                         onTranscribeVoice: { transcribe(msg) },
-                                        onQuickReact: { emoji in react(to: msg, emoji: emoji) },
                                         onReply: { quotedMessage = msg },
-                                        onToggleStar: { toggleStarMessages([msg.id]) },
-                                        onForward: {
-                                            forwardMessageIds = [msg.id]
-                                            showForwardSheet = true
-                                        },
-                                        onTranslateSingle: { translateSingle(msg) },
-                                        onEnterMultiSelect: {
-                                            isMsgSelectMode = true
-                                            selectedMsgIds = msg.status == "revoked" ? [] : [msg.id]
-                                        },
-                                        onEdit: {
-                                            editingMessage = msg
-                                            editDraftText = msg.text
-                                        },
-                                        onDelete: {
-                                            pendingDeleteIds = [msg.id]
-                                            showDeleteDialog = true
+                                        onOpenActionOverlay: {
+                                            guard !isMsgSelectMode, msg.status != "revoked" else { return }
+                                            UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
+                                            UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+                                            showMoreEmojisInOverlay = false
+                                            withAnimation(.spring(response: 0.28, dampingFraction: 0.84)) {
+                                                focusedActionMessage = msg
+                                            }
                                         }
                                     )
                                 }
@@ -290,6 +284,75 @@ struct ChatDetailView: View {
             } else {
                 composerStack
             }
+        }
+
+        // 1:1 WhatsApp Business iOS Long-Press Focus Overlay (single-row reaction pill + natural bubble + crisp action card)
+        if let activeMsg = focusedActionMessage {
+            WhatsAppMessageActionOverlay(
+                message: messages.first(where: { $0.id == activeMsg.id }) ?? activeMsg,
+                isGroup: currentChat.isGroup,
+                showTranslation: showTranslationsInStream,
+                showMoreEmojis: $showMoreEmojisInOverlay,
+                onDismiss: {
+                    withAnimation(.spring(response: 0.22, dampingFraction: 0.9)) {
+                        focusedActionMessage = nil
+                        showMoreEmojisInOverlay = false
+                    }
+                },
+                onReact: { emoji in
+                    react(to: activeMsg, emoji: emoji)
+                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                    withAnimation(.spring(response: 0.22, dampingFraction: 0.9)) {
+                        focusedActionMessage = nil
+                        showMoreEmojisInOverlay = false
+                    }
+                },
+                onReply: {
+                    focusedActionMessage = nil
+                    quotedMessage = activeMsg
+                },
+                onForward: {
+                    focusedActionMessage = nil
+                    forwardMessageIds = [activeMsg.id]
+                    showForwardSheet = true
+                },
+                onCopyOriginal: {
+                    UIPasteboard.general.string = activeMsg.text
+                    focusedActionMessage = nil
+                    appState.showToast("已复制原文")
+                },
+                onCopyTranslation: {
+                    UIPasteboard.general.string = activeMsg.translation
+                    focusedActionMessage = nil
+                    appState.showToast("已复制译文")
+                },
+                onTranslateSingle: {
+                    focusedActionMessage = nil
+                    translateSingle(activeMsg)
+                },
+                onToggleStar: {
+                    focusedActionMessage = nil
+                    toggleStarMessages([activeMsg.id])
+                },
+                onEnterMultiSelect: {
+                    focusedActionMessage = nil
+                    isMsgSelectMode = true
+                    selectedMsgIds = [activeMsg.id]
+                },
+                onEdit: {
+                    focusedActionMessage = nil
+                    editingMessage = activeMsg
+                    editDraftText = activeMsg.text
+                },
+                onDelete: {
+                    focusedActionMessage = nil
+                    pendingDeleteIds = [activeMsg.id]
+                    showDeleteDialog = true
+                }
+            )
+            .zIndex(80)
+            .transition(.opacity)
+        }
         }
         .navigationBarTitleDisplayMode(.inline)
         .toolbar(.hidden, for: .tabBar)
@@ -1677,7 +1740,7 @@ private struct AIGhostCandidatesView: View {
     }
 }
 
-// MARK: - Message Bubble Row
+// MARK: - Message Bubble Row (WhatsApp Business iOS Geometry + Swipe-Right to Reply + Long-Press Overlay)
 
 private struct MessageBubbleRow: View {
     let message: ChatMessage
@@ -1685,16 +1748,122 @@ private struct MessageBubbleRow: View {
     let showTranslation: Bool
     let isSearchHit: Bool
     let isActiveSearchHit: Bool
+    let isMultiSelectMode: Bool
     let onTapImage: (UIImage, String) -> Void
     let onTranscribeVoice: () -> Void
-    let onQuickReact: (String) -> Void
     let onReply: () -> Void
-    let onToggleStar: () -> Void
-    let onForward: () -> Void
-    let onTranslateSingle: () -> Void
-    let onEnterMultiSelect: () -> Void
-    let onEdit: () -> Void
-    let onDelete: () -> Void
+    let onOpenActionOverlay: () -> Void
+
+    @Environment(\.colorScheme) private var colorScheme
+    @State private var swipeOffset: CGFloat = 0
+    @State private var didTriggerReplyHaptic = false
+
+    private var isOutgoing: Bool { message.side == "out" }
+    private var isRevoked: Bool { message.status == "revoked" }
+
+    var body: some View {
+        ZStack(alignment: .leading) {
+            // WhatsApp swipe-right reply arrow indicator
+            if swipeOffset > 8 && !isRevoked {
+                let progress = min(1.0, swipeOffset / 44.0)
+                ZStack {
+                    Circle()
+                        .fill(Color(.secondarySystemBackground))
+                        .frame(width: 30, height: 30)
+                        .shadow(color: .black.opacity(0.08), radius: 3, y: 1)
+                    Image(systemName: "arrowshape.turn.up.left.fill")
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(progress >= 1.0 ? WADeskTheme.waGreen : .secondary)
+                }
+                .scaleEffect(0.75 + 0.25 * progress)
+                .opacity(progress)
+                .padding(.leading, 4)
+            }
+
+            HStack(alignment: .bottom, spacing: 0) {
+                if isOutgoing { Spacer(minLength: 56) }
+
+                VStack(alignment: isOutgoing ? .trailing : .leading, spacing: 3) {
+                    MessageBubbleSurface(
+                        message: message,
+                        isGroup: isGroup,
+                        showTranslation: showTranslation,
+                        isSearchHit: isSearchHit,
+                        isActiveSearchHit: isActiveSearchHit,
+                        onTapImage: onTapImage,
+                        onTranscribeVoice: onTranscribeVoice
+                    )
+                    .onLongPressGesture(minimumDuration: 0.26) {
+                        onOpenActionOverlay()
+                    }
+
+                    if !message.reactions.isEmpty && !isRevoked {
+                        Button {
+                            onOpenActionOverlay()
+                        } label: {
+                            HStack(spacing: 3) {
+                                ForEach(message.reactions, id: \.self) { emoji in
+                                    Text(emoji).font(.caption)
+                                }
+                            }
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 3)
+                            .background(.regularMaterial, in: Capsule())
+                            .overlay(Capsule().strokeBorder(.primary.opacity(0.08), lineWidth: 0.5))
+                            .shadow(color: .black.opacity(0.06), radius: 2, y: 1)
+                        }
+                        .buttonStyle(.plain)
+                        .offset(y: -4)
+                    }
+                }
+
+                if !isOutgoing { Spacer(minLength: 56) }
+            }
+            .offset(x: swipeOffset)
+        }
+        .simultaneousGesture(
+            DragGesture(minimumDistance: 18, coordinateSpace: .local)
+                .onChanged { value in
+                    guard !isMultiSelectMode, !isRevoked else { return }
+                    let dx = value.translation.width
+                    let dy = value.translation.height
+                    // Strictly horizontal right-swipe lock so vertical ScrollView never stutters
+                    guard dx > 12, dx > abs(dy) * 1.5 else {
+                        if swipeOffset != 0 { swipeOffset = 0 }
+                        return
+                    }
+                    let damped = min(64, dx * 0.55)
+                    swipeOffset = damped
+                    if damped >= 40 && !didTriggerReplyHaptic {
+                        didTriggerReplyHaptic = true
+                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                    } else if damped < 36 {
+                        didTriggerReplyHaptic = false
+                    }
+                }
+                .onEnded { _ in
+                    let shouldReply = swipeOffset >= 40 && !isMultiSelectMode && !isRevoked
+                    withAnimation(.spring(response: 0.26, dampingFraction: 0.78)) {
+                        swipeOffset = 0
+                    }
+                    didTriggerReplyHaptic = false
+                    if shouldReply {
+                        onReply()
+                    }
+                }
+        )
+    }
+}
+
+/// Reusable hug-content WhatsApp bubble card (used both in chat stream AND floating focus overlay)
+private struct MessageBubbleSurface: View {
+    let message: ChatMessage
+    let isGroup: Bool
+    let showTranslation: Bool
+    let isSearchHit: Bool
+    let isActiveSearchHit: Bool
+    let onTapImage: (UIImage, String) -> Void
+    let onTranscribeVoice: () -> Void
 
     @Environment(\.colorScheme) private var colorScheme
 
@@ -1703,115 +1872,72 @@ private struct MessageBubbleRow: View {
     private var mediaKind: String { message.media?.kind.lowercased() ?? message.type.lowercased() }
 
     var body: some View {
-        HStack(alignment: .bottom, spacing: 0) {
-            if isOutgoing { Spacer(minLength: 48) }
+        VStack(alignment: .trailing, spacing: 4) {
+            VStack(alignment: .leading, spacing: 6) {
+                if isGroup && !isOutgoing && !message.senderName.isEmpty {
+                    Text(message.senderName)
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(WADeskTheme.primaryBlue)
+                }
 
-            VStack(alignment: isOutgoing ? .trailing : .leading, spacing: 3) {
-                VStack(alignment: .leading, spacing: 6) {
-                    if isGroup && !isOutgoing && !message.senderName.isEmpty {
-                        Text(message.senderName)
-                            .font(.caption2.weight(.semibold))
-                            .foregroundStyle(WADeskTheme.primaryBlue)
-                    }
-
-                    if !message.quotedText.isEmpty && !isRevoked {
-                        HStack(spacing: 6) {
-                            RoundedRectangle(cornerRadius: 1.5)
-                                .fill(WADeskTheme.waGreen)
-                                .frame(width: 2.5)
-                            Text(message.quotedText)
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                                .lineLimit(2)
-                        }
-                        .padding(6)
-                        .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 7))
-                    }
-
-                    if isRevoked {
-                        HStack(spacing: 4) {
-                            Image(systemName: "nosign").font(.caption)
-                            Text("已撤回一条消息").font(.subheadline).italic()
-                        }
-                        .foregroundStyle(.secondary)
-                    } else {
-                        bubbleContent
-                    }
-
-                    HStack(spacing: 4) {
-                        Spacer(minLength: 6)
-                        if message.starred && !isRevoked {
-                            Image(systemName: "star.fill")
-                                .font(.system(size: 9))
-                                .foregroundStyle(WADeskTheme.warningAmber)
-                        }
-                        if message.edited && !isRevoked {
-                            Text("已编辑")
-                                .font(.system(size: 10))
-                                .foregroundStyle(.secondary)
-                        }
-                        Text(WADeskTheme.formatBubbleTime(message.timestampMs))
-                            .font(.system(size: 10).monospacedDigit())
+                if !message.quotedText.isEmpty && !isRevoked {
+                    HStack(spacing: 6) {
+                        RoundedRectangle(cornerRadius: 1.5)
+                            .fill(WADeskTheme.waGreen)
+                            .frame(width: 2.5)
+                        Text(message.quotedText)
+                            .font(.caption)
                             .foregroundStyle(.secondary)
-                        if isOutgoing && !isRevoked {
-                            Image(systemName: message.status == "read" ? "checkmark.circle.fill" : "checkmark")
-                                .font(.system(size: 10))
-                                .foregroundStyle(message.status == "read" ? WADeskTheme.primaryBlue : .secondary)
-                        }
+                            .lineLimit(2)
                     }
-                }
-                .padding(.horizontal, 11)
-                .padding(.vertical, 8)
-                .background(bubbleBackground, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-                .overlay(
-                    RoundedRectangle(cornerRadius: 16, style: .continuous)
-                        .strokeBorder(
-                            isActiveSearchHit ? WADeskTheme.warningAmber : (isSearchHit ? WADeskTheme.primaryBlue.opacity(0.55) : Color.primary.opacity(0.06)),
-                            lineWidth: isActiveSearchHit ? 2 : (isSearchHit ? 1.2 : 0.5)
-                        )
-                )
-                .contextMenu {
-                    if !isRevoked {
-                        ControlGroup {
-                            ForEach(["👍", "❤️", "😂", "😮", "😢", "🙏"], id: \.self) { emoji in
-                                Button(emoji) { onQuickReact(emoji) }
-                            }
-                        }
-                        Button { onReply() } label: { Label("引用回复", systemImage: "arrowshape.turn.up.left") }
-                        Button { onToggleStar() } label: { Label(message.starred ? "取消星标" : "添加星标", systemImage: message.starred ? "star.slash" : "star") }
-                        Button { onForward() } label: { Label("转发消息", systemImage: "arrowshape.turn.up.right") }
-                        if !message.text.isEmpty {
-                            Button { UIPasteboard.general.string = message.text } label: { Label("复制原文", systemImage: "doc.on.doc") }
-                        }
-                        if !message.translation.isEmpty {
-                            Button { UIPasteboard.general.string = message.translation } label: { Label("复制译文", systemImage: "doc.on.doc.fill") }
-                        }
-                        if message.translation.isEmpty && !message.text.isEmpty {
-                            Button { onTranslateSingle() } label: { Label("翻译此条", systemImage: "character.bubble") }
-                        }
-                        Button { onEnterMultiSelect() } label: { Label("多选消息", systemImage: "checkmark.circle") }
-                        if isOutgoing {
-                            Button { onEdit() } label: { Label("编辑消息", systemImage: "pencil") }
-                        }
-                        Button(role: .destructive) { onDelete() } label: { Label("删除消息", systemImage: "trash") }
-                    }
+                    .padding(6)
+                    .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 7))
                 }
 
-                if !message.reactions.isEmpty && !isRevoked {
-                    HStack(spacing: 3) {
-                        ForEach(message.reactions, id: \.self) { emoji in
-                            Text(emoji).font(.caption)
-                        }
+                if isRevoked {
+                    HStack(spacing: 4) {
+                        Image(systemName: "nosign").font(.caption)
+                        Text("已撤回一条消息").font(.subheadline).italic()
                     }
-                    .padding(.horizontal, 7)
-                    .padding(.vertical, 2)
-                    .background(.regularMaterial, in: Capsule())
-                    .overlay(Capsule().strokeBorder(.primary.opacity(0.08), lineWidth: 0.5))
+                    .foregroundStyle(.secondary)
+                } else {
+                    bubbleContent
                 }
             }
+            .frame(alignment: .leading)
 
-            if !isOutgoing { Spacer(minLength: 48) }
+            // Compact bottom-right timestamp row (NO greedy Spacer -> short messages hug content naturally like WhatsApp!)
+            HStack(spacing: 4) {
+                if message.starred && !isRevoked {
+                    Image(systemName: "star.fill")
+                        .font(.system(size: 9))
+                        .foregroundStyle(WADeskTheme.warningAmber)
+                }
+                if message.edited && !isRevoked {
+                    Text("已编辑")
+                        .font(.system(size: 10))
+                        .foregroundStyle(.secondary)
+                }
+                Text(WADeskTheme.formatBubbleTime(message.timestampMs))
+                    .font(.system(size: 10).monospacedDigit())
+                    .foregroundStyle(.secondary)
+                if isOutgoing && !isRevoked {
+                    Image(systemName: message.status == "read" ? "checkmark.circle.fill" : "checkmark")
+                        .font(.system(size: 10))
+                        .foregroundStyle(message.status == "read" ? WADeskTheme.primaryBlue : .secondary)
+                }
+            }
         }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
+        .background(bubbleBackground, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .strokeBorder(
+                    isActiveSearchHit ? WADeskTheme.warningAmber : (isSearchHit ? WADeskTheme.primaryBlue.opacity(0.55) : Color.primary.opacity(0.06)),
+                    lineWidth: isActiveSearchHit ? 2 : (isSearchHit ? 1.2 : 0.5)
+                )
+        )
     }
 
     @ViewBuilder
@@ -1824,7 +1950,6 @@ private struct MessageBubbleRow: View {
                         .foregroundStyle(WADeskTheme.waGreen)
                     Text("语音消息")
                         .font(.subheadline.weight(.medium))
-                    Spacer(minLength: 8)
                     Button("转文字") { onTranscribeVoice() }
                         .font(.caption.weight(.semibold))
                         .buttonStyle(.bordered)
@@ -1889,7 +2014,7 @@ private struct MessageBubbleRow: View {
             if !message.text.isEmpty {
                 Text(message.text)
                     .font(.body)
-                    .textSelection(.enabled)
+                    .fixedSize(horizontal: false, vertical: true)
             }
             if showTranslation && !message.translation.isEmpty {
                 translationBlock(message.translation)
@@ -1898,17 +2023,15 @@ private struct MessageBubbleRow: View {
     }
 
     private func translationBlock(_ text: String) -> some View {
-        VStack(alignment: .leading, spacing: 2) {
-            Text(text)
-                .font(.footnote)
-                .foregroundStyle(.secondary)
-                .textSelection(.enabled)
-        }
-        .padding(.leading, 8)
-        .padding(.vertical, 2)
-        .overlay(alignment: .leading) {
-            Rectangle().fill(WADeskTheme.primaryBlue.opacity(0.65)).frame(width: 2.5)
-        }
+        Text(text)
+            .font(.footnote)
+            .foregroundStyle(.secondary)
+            .fixedSize(horizontal: false, vertical: true)
+            .padding(.leading, 8)
+            .padding(.vertical, 2)
+            .overlay(alignment: .leading) {
+                Rectangle().fill(WADeskTheme.primaryBlue.opacity(0.65)).frame(width: 2.5)
+            }
     }
 
     private var bubbleBackground: Color {
@@ -1916,5 +2039,178 @@ private struct MessageBubbleRow: View {
             return colorScheme == .dark ? WADeskTheme.outBubbleDark : WADeskTheme.outBubbleLight
         }
         return colorScheme == .dark ? Color(.secondarySystemBackground) : .white
+    }
+}
+
+// MARK: - 1:1 WhatsApp Business iOS Long-Press Focus Overlay
+
+private struct WhatsAppMessageActionOverlay: View {
+    let message: ChatMessage
+    let isGroup: Bool
+    let showTranslation: Bool
+    @Binding var showMoreEmojis: Bool
+    let onDismiss: () -> Void
+    let onReact: (String) -> Void
+    let onReply: () -> Void
+    let onForward: () -> Void
+    let onCopyOriginal: () -> Void
+    let onCopyTranslation: () -> Void
+    let onTranslateSingle: () -> Void
+    let onToggleStar: () -> Void
+    let onEnterMultiSelect: () -> Void
+    let onEdit: () -> Void
+    let onDelete: () -> Void
+
+    private var isOutgoing: Bool { message.side == "out" }
+    private let quickEmojis = ["👍", "❤️", "😂", "😮", "😢", "🙏"]
+    private let extraEmojis = ["🔥", "🎉", "💯", "🤝", "✅", "👌", "😍", "🤔", "👏", "📦", "✨", "💪"]
+
+    var body: some View {
+        ZStack {
+            // Frosted blur backdrop (exact WhatsApp iOS dim + blur)
+            Rectangle()
+                .fill(.ultraThinMaterial)
+                .overlay(Color.black.opacity(0.18))
+                .ignoresSafeArea()
+                .onTapGesture(perform: onDismiss)
+
+            ScrollView(showsIndicators: false) {
+                VStack(alignment: isOutgoing ? .trailing : .leading, spacing: 10) {
+                    Spacer(minLength: 24)
+
+                    // 1. Single-Row Floating Reaction Pill (👍 ❤️ 😂 😮 😢 🙏 +)
+                    VStack(alignment: isOutgoing ? .trailing : .leading, spacing: 8) {
+                        HStack(spacing: 4) {
+                            ForEach(quickEmojis, id: \.self) { emoji in
+                                let active = message.reactions.contains(emoji)
+                                Button {
+                                    onReact(emoji)
+                                } label: {
+                                    Text(emoji)
+                                        .font(.system(size: 26))
+                                        .frame(width: 40, height: 40)
+                                        .background(active ? Color.primary.opacity(0.12) : Color.clear, in: Circle())
+                                }
+                                .buttonStyle(.plain)
+                            }
+
+                            Button {
+                                withAnimation(.spring(response: 0.25, dampingFraction: 0.85)) {
+                                    showMoreEmojis.toggle()
+                                }
+                            } label: {
+                                Image(systemName: showMoreEmojis ? "xmark" : "plus")
+                                    .font(.system(size: 15, weight: .semibold))
+                                    .foregroundStyle(.secondary)
+                                    .frame(width: 34, height: 34)
+                                    .background(Color.primary.opacity(0.08), in: Circle())
+                            }
+                            .buttonStyle(.plain)
+                            .padding(.leading, 2)
+                        }
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
+                        .background(.regularMaterial, in: Capsule())
+                        .overlay(Capsule().strokeBorder(.primary.opacity(0.08), lineWidth: 0.5))
+                        .shadow(color: .black.opacity(0.16), radius: 14, y: 6)
+
+                        if showMoreEmojis {
+                            LazyVGrid(columns: Array(repeating: GridItem(.fixed(42), spacing: 4), count: 6), spacing: 6) {
+                                ForEach(extraEmojis, id: \.self) { emoji in
+                                    let active = message.reactions.contains(emoji)
+                                    Button {
+                                        onReact(emoji)
+                                    } label: {
+                                        Text(emoji)
+                                            .font(.system(size: 24))
+                                            .frame(width: 38, height: 38)
+                                            .background(active ? Color.primary.opacity(0.12) : Color.clear, in: Circle())
+                                    }
+                                    .buttonStyle(.plain)
+                                }
+                            }
+                            .padding(10)
+                            .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+                            .overlay(RoundedRectangle(cornerRadius: 18, style: .continuous).strokeBorder(.primary.opacity(0.08), lineWidth: 0.5))
+                            .shadow(color: .black.opacity(0.14), radius: 12, y: 5)
+                        }
+                    }
+
+                    // 2. Floating Natural-Width Message Bubble (never stretched!)
+                    HStack(spacing: 0) {
+                        if isOutgoing { Spacer(minLength: 44) }
+                        MessageBubbleSurface(
+                            message: message,
+                            isGroup: isGroup,
+                            showTranslation: showTranslation,
+                            isSearchHit: false,
+                            isActiveSearchHit: false,
+                            onTapImage: { _, _ in },
+                            onTranscribeVoice: {}
+                        )
+                        .shadow(color: .black.opacity(0.18), radius: 16, y: 6)
+                        if !isOutgoing { Spacer(minLength: 44) }
+                    }
+
+                    // 3. Compact WhatsApp Business iOS Vertical Action Menu (left label, right SF Symbol)
+                    VStack(spacing: 0) {
+                        menuRow("回复", icon: "arrowshape.turn.up.left", action: onReply)
+                        Divider().opacity(0.45)
+                        menuRow("转发", icon: "arrowshape.turn.up.right", action: onForward)
+                        if !message.text.isEmpty {
+                            Divider().opacity(0.45)
+                            menuRow("复制原文", icon: "doc.on.doc", action: onCopyOriginal)
+                        }
+                        if !message.translation.isEmpty {
+                            Divider().opacity(0.45)
+                            menuRow("复制译文", icon: "doc.on.doc.fill", action: onCopyTranslation)
+                        } else if !message.text.isEmpty {
+                            Divider().opacity(0.45)
+                            menuRow("翻译此条", icon: "character.bubble", action: onTranslateSingle)
+                        }
+                        Divider().opacity(0.45)
+                        menuRow(message.starred ? "取消星标" : "星标", icon: message.starred ? "star.slash" : "star", action: onToggleStar)
+                        Divider().opacity(0.45)
+                        menuRow("多选", icon: "checkmark.circle", action: onEnterMultiSelect)
+                        if isOutgoing {
+                            Divider().opacity(0.45)
+                            menuRow("编辑", icon: "pencil", action: onEdit)
+                        }
+                        Divider().opacity(0.65)
+                        menuRow("删除", icon: "trash", isDestructive: true, action: onDelete)
+                    }
+                    .frame(width: 232)
+                    .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 15, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 15, style: .continuous)
+                            .strokeBorder(.primary.opacity(0.08), lineWidth: 0.5)
+                    )
+                    .shadow(color: .black.opacity(0.18), radius: 16, y: 8)
+
+                    Spacer(minLength: 24)
+                }
+                .frame(maxWidth: .infinity, alignment: isOutgoing ? .trailing : .leading)
+                .padding(.horizontal, 16)
+                .padding(.vertical, 36)
+            }
+        }
+    }
+
+    private func menuRow(_ title: String, icon: String, isDestructive: Bool = false, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            HStack {
+                Text(title)
+                    .font(.body)
+                    .foregroundStyle(isDestructive ? WADeskTheme.dangerRed : .primary)
+                Spacer()
+                Image(systemName: icon)
+                    .font(.system(size: 16))
+                    .foregroundStyle(isDestructive ? WADeskTheme.dangerRed : .primary)
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 11.5)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
     }
 }
