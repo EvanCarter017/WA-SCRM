@@ -402,6 +402,11 @@ struct ChatDetailView: View {
         .task {
             await loadMessages()
             appState.markChatRead(chatId: currentChat.chatId)
+            if let prefill = appState.pendingComposerDraftByChat.removeValue(forKey: currentChat.chatId), !prefill.isEmpty {
+                draftText = prefill
+                outboundPreview = nil
+                appState.showToast("已带入内容至输入框，确认后发送")
+            }
         }
         .onChange(of: draftText) { _, newVal in
             let trimmed = newVal.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -437,8 +442,10 @@ struct ChatDetailView: View {
             )
         }
         .sheet(isPresented: $showScriptsSheet) {
-            // 1:1 Desktop: Scripts ALWAYS fill composer, NEVER auto-send!
+            // 1:1 Desktop: Scripts ALWAYS fill composer & bump useCount, NEVER auto-send!
             QuickScriptsSheet { script in
+                appState.mockStore.recordScriptUse(id: script.id)
+                appState.syncFromMockStore()
                 draftText = script.foreignText
                 outboundPreview = nil
                 showScriptsSheet = false
@@ -1335,7 +1342,8 @@ struct ChatDetailView: View {
 
     private func sendMaterial(_ mat: MaterialAssetItem) {
         let kind = mat.kind == "pdf" ? "document" : mat.kind
-        let media = ChatMediaInfo(mime: kind == "image" ? "image/jpeg" : "application/pdf", filename: mat.title, kind: kind)
+        let filePath = mat.localRelativePath.isEmpty ? mat.fileName : mat.localRelativePath
+        let media = ChatMediaInfo(mime: kind == "image" ? "image/jpeg" : "application/pdf", filename: filePath, kind: kind)
         if appState.isDemoMode {
             let sent = appState.mockStore.appendOutgoingMessage(chatId: currentChat.chatId, text: mat.caption, type: kind, media: media)
             messages.append(sent)

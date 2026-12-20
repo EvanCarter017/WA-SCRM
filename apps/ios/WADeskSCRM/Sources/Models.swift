@@ -812,33 +812,146 @@ public struct OutboundTranslationPreview: Sendable, Equatable {
     public let originLabel: String
 }
 
+public struct LibraryZone: Identifiable, Codable, Sendable, Hashable {
+    public let id: String // "public" or employee site slug
+    public let name: String
+    public let ownerName: String
+    public let kind: String // "public" | "employee"
+    public let isMine: Bool
+    public let editable: Bool
+}
+
+public struct LibraryGroupItem: Identifiable, Codable, Sendable, Hashable {
+    public let id: String
+    public var zone: String
+    public var name: String
+    public var note: String
+    public var createdByName: String
+
+    public init(id: String, zone: String, name: String, note: String = "", createdByName: String = "") {
+        self.id = id
+        self.zone = zone
+        self.name = name
+        self.note = note
+        self.createdByName = createdByName
+    }
+}
+
 public struct QuickScriptItem: Identifiable, Codable, Sendable, Equatable {
     public let id: String
-    public let category: String
-    public let title: String
-    public let foreignText: String
-    public let chineseHint: String
-    public var pinned: Bool = false
-    public var shared: Bool = false
+    public var zone: String
+    public var groupId: String
+    public var category: String
+    public var title: String
+    public var foreignText: String
+    public var chineseHint: String
+    public var shortcut: String
+    public var pinned: Bool
+    public var useCount: Int
+    public var shared: Bool
+    public var createdByName: String
+
+    public init(
+        id: String,
+        zone: String = "public",
+        groupId: String = "",
+        category: String,
+        title: String,
+        foreignText: String,
+        chineseHint: String = "",
+        shortcut: String = "",
+        pinned: Bool = false,
+        useCount: Int = 0,
+        shared: Bool = true,
+        createdByName: String = "团队"
+    ) {
+        self.id = id
+        self.zone = zone
+        self.groupId = groupId
+        self.category = category
+        self.title = title
+        self.foreignText = foreignText
+        self.chineseHint = chineseHint
+        self.shortcut = shortcut
+        self.pinned = pinned
+        self.useCount = useCount
+        self.shared = shared
+        self.createdByName = createdByName
+    }
 }
 
 public struct QuoteCatalogItem: Identifiable, Codable, Sendable, Equatable {
     public let id: String
     public let sku: String
     public let name: String
+    public let category: String
     public let unitPrice: Double
     public let currency: String
     public let moq: Int
     public let unit: String
+    public let inStock: Bool
+
+    public init(
+        id: String,
+        sku: String,
+        name: String,
+        category: String = "核心产品",
+        unitPrice: Double,
+        currency: String = "$",
+        moq: Int = 1,
+        unit: String = "kit",
+        inStock: Bool = true
+    ) {
+        self.id = id
+        self.sku = sku
+        self.name = name
+        self.category = category
+        self.unitPrice = unitPrice
+        self.currency = currency
+        self.moq = moq
+        self.unit = unit
+        self.inStock = inStock
+    }
 }
 
 public struct MaterialAssetItem: Identifiable, Codable, Sendable, Equatable {
     public let id: String
-    public let group: String
-    public let title: String
-    public let kind: String // "image" | "pdf" | "video"
-    public let sizeLabel: String
-    public let caption: String
+    public var zone: String
+    public var groupId: String
+    public var group: String
+    public var title: String
+    public var kind: String // "image" | "pdf" | "document" | "video" | "audio"
+    public var fileName: String
+    public var sizeLabel: String
+    public var caption: String
+    public var localRelativePath: String
+    public var createdByName: String
+
+    public init(
+        id: String,
+        zone: String = "public",
+        groupId: String = "",
+        group: String,
+        title: String,
+        kind: String,
+        fileName: String = "",
+        sizeLabel: String,
+        caption: String = "",
+        localRelativePath: String = "",
+        createdByName: String = "团队"
+    ) {
+        self.id = id
+        self.zone = zone
+        self.groupId = groupId
+        self.group = group
+        self.title = title
+        self.kind = kind
+        self.fileName = fileName.isEmpty ? title : fileName
+        self.sizeLabel = sizeLabel
+        self.caption = caption
+        self.localRelativePath = localRelativePath
+        self.createdByName = createdByName
+    }
 }
 
 public struct NumberCheckResult: Sendable, Equatable {

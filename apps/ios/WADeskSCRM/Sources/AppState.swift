@@ -53,6 +53,7 @@ final class AppState {
     // Navigation & overlays
     var selectedTab: Int = 0 // 0=会话, 1=群聊, 2=跟进, 3=工作台
     var pendingDeepLinkChatId: String?
+    var pendingComposerDraftByChat: [String: String] = [:]
     var followupFocusCustomerId: String?
     var activeBanner: InAppPushBanner?
     var toastMessage: String?
@@ -393,6 +394,11 @@ final class AppState {
         }
         pendingDeepLinkChatId = chatId
         activeBanner = nil
+    }
+
+    func openChatWithPrefilledDraft(_ chatId: String, text: String) {
+        pendingComposerDraftByChat[chatId] = text
+        openChatFromPush(chatId)
     }
 
     func chatById(_ chatId: String) -> ChatSummary? {

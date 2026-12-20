@@ -96,48 +96,238 @@ final class MockWorkspaceStore {
     var accountDefaultPersonas: [String: String] = [:]
     var subsiteDefaultPersonaId: String = ""
 
+    var scriptGroups: [LibraryGroupItem] = [
+        LibraryGroupItem(id: "sg_quote", zone: "public", name: "报价与优惠", note: "阶梯报价、免邮政策与促单话术", createdByName: "团队"),
+        LibraryGroupItem(id: "sg_ship", zone: "public", name: "物流与售后", note: "单号跟进、签收与安抚", createdByName: "团队"),
+        LibraryGroupItem(id: "sg_trust", zone: "public", name: "破冰与信任背书", note: "首次接待、COA 检测与包装说明", createdByName: "团队"),
+        LibraryGroupItem(id: "sg_mine", zone: "yang", name: "我的高频常用", note: "个人日常高频话术", createdByName: "Yang"),
+    ]
+
+    var materialGroups: [LibraryGroupItem] = [
+        LibraryGroupItem(id: "mg_coa", zone: "public", name: "检测报告", note: "各批次 COA 质检图", createdByName: "团队"),
+        LibraryGroupItem(id: "mg_pack", zone: "public", name: "包装实拍", note: "隐私外箱与冷链实拍图", createdByName: "团队"),
+        LibraryGroupItem(id: "mg_cat", zone: "public", name: "产品目录", note: "PDF 目录与阶梯价文件", createdByName: "团队"),
+        LibraryGroupItem(id: "mg_mine", zone: "yang", name: "我的实拍素材", note: "手机随手拍实拍图", createdByName: "Yang"),
+    ]
+
     var quickScripts: [QuickScriptItem] = [
         QuickScriptItem(
-            id: "qs1", category: "报价", title: "阶梯报价与满额免邮",
-            foreignText: "For 500 pcs, our direct price is $18.50/unit. Orders over $380 qualify for complimentary express shipping with tracking.",
-            chineseHint: "500件单价 $18.50，满 $380 享免邮快递并附单号追踪。", pinned: true, shared: true
+            id: "scr_1", zone: "public", groupId: "sg_quote", category: "报价与优惠", title: "阶梯报价与满额免邮",
+            foreignText: "For 2+ kits, orders over $380 qualify for complimentary express shipping with full tracking included.",
+            chineseHint: "订 2 套以上满 $380 享免费快递并附全程单号追踪。", shortcut: "freeship", pinned: true, useCount: 18, shared: true, createdByName: "团队"
         ),
         QuickScriptItem(
-            id: "qs2", category: "物流", title: "发单号与签收跟进",
+            id: "scr_2", zone: "public", groupId: "sg_ship", category: "物流与售后", title: "发单号与签收跟进",
             foreignText: "Your parcel has been dispatched! I will keep an eye on the tracking updates and notify you as soon as it arrives locally.",
-            chineseHint: "包裹已发出，我会持续盯单并在到达当地后第一时间通知您。", pinned: true, shared: true
+            chineseHint: "包裹已发出，我会持续盯单并在到达当地后第一时间通知您。", shortcut: "track", pinned: true, useCount: 24, shared: true, createdByName: "团队"
         ),
         QuickScriptItem(
-            id: "qs3", category: "破冰", title: "新询盘礼貌开场",
+            id: "scr_3", zone: "public", groupId: "sg_trust", category: "破冰与信任背书", title: "新询盘礼貌开场",
             foreignText: "Hi there! Thanks for reaching out. Let me know which items and quantities you're looking at and I'll put together the best options for you.",
-            chineseHint: "您好，感谢联系！告知需要的款式和数量，我马上为您整理方案。", pinned: false, shared: true
+            chineseHint: "您好，感谢联系！告知需要的款式和数量，我马上为您整理方案。", shortcut: "hi", pinned: false, useCount: 12, shared: true, createdByName: "团队"
         ),
         QuickScriptItem(
-            id: "qs4", category: "信任", title: "品质与检测背书说明",
+            id: "scr_4", zone: "public", groupId: "sg_trust", category: "破冰与信任背书", title: "品质与检测背书说明",
             foreignText: "Every batch comes with third-party purity testing reports and sealed packaging. Happy to share the COA photo before you decide.",
-            chineseHint: "每批次均有第三方纯度检测报告与密封包装，下单前可发检测报告照片核对。", pinned: false, shared: true
+            chineseHint: "每批次均有第三方纯度检测报告与密封包装，下单前可发检测报告照片核对。", shortcut: "coa", pinned: false, useCount: 9, shared: true, createdByName: "团队"
         ),
         QuickScriptItem(
-            id: "qs5", category: "促单", title: "温和跟进确认意向",
+            id: "scr_5", zone: "yang", groupId: "sg_mine", category: "我的高频常用", title: "温和跟进确认意向",
             foreignText: "Just checking in to see if you had a chance to review the options I sent over. No rush at all — let me know if you'd like to adjust quantities.",
-            chineseHint: "顺便问下之前发的方案您看过了吗？不着急，需要调整数量随时告诉我。", pinned: false, shared: false
+            chineseHint: "顺便问下之前发的方案您看过了吗？不着急，需要调整数量随时告诉我。", shortcut: "followup", pinned: false, useCount: 7, shared: false, createdByName: "Yang"
         ),
     ]
 
     let quoteCatalog: [QuoteCatalogItem] = [
-        QuoteCatalogItem(id: "q1", sku: "RET-10MG", name: "Reta 10mg 独立装 (10 vials/kit)", unitPrice: 185.00, currency: "$", moq: 1, unit: "kit"),
-        QuoteCatalogItem(id: "q2", sku: "TIRZ-30MG", name: "Tirz 30mg 标准套装 (10 vials/kit)", unitPrice: 210.00, currency: "$", moq: 1, unit: "kit"),
-        QuoteCatalogItem(id: "q3", sku: "BPC-5MG", name: "BPC-157 5mg 套装 (10 vials/kit)", unitPrice: 78.00, currency: "$", moq: 1, unit: "kit"),
-        QuoteCatalogItem(id: "q4", sku: "GHK-50MG", name: "GHK-Cu 50mg 套装 (10 vials/kit)", unitPrice: 82.00, currency: "$", moq: 1, unit: "kit"),
-        QuoteCatalogItem(id: "q5", sku: "BAC-30ML", name: "BAC Water 30ml 配套溶剂", unitPrice: 12.00, currency: "$", moq: 1, unit: "bottle"),
+        QuoteCatalogItem(id: "q1", sku: "RET-10MG", name: "Reta 10mg 独立装 (10 vials/kit)", category: "热销主款", unitPrice: 185.00, currency: "$", moq: 1, unit: "kit", inStock: true),
+        QuoteCatalogItem(id: "q2", sku: "TIRZ-30MG", name: "Tirz 30mg 标准套装 (10 vials/kit)", category: "热销主款", unitPrice: 210.00, currency: "$", moq: 1, unit: "kit", inStock: true),
+        QuoteCatalogItem(id: "q3", sku: "BPC-5MG", name: "BPC-157 5mg 套装 (10 vials/kit)", category: "修护系列", unitPrice: 78.00, currency: "$", moq: 1, unit: "kit", inStock: true),
+        QuoteCatalogItem(id: "q4", sku: "GHK-50MG", name: "GHK-Cu 50mg 套装 (10 vials/kit)", category: "修护系列", unitPrice: 82.00, currency: "$", moq: 1, unit: "kit", inStock: true),
+        QuoteCatalogItem(id: "q5", sku: "BAC-30ML", name: "BAC Water 30ml 配套溶剂", category: "配件耗材", unitPrice: 12.00, currency: "$", moq: 1, unit: "bottle", inStock: true),
     ]
 
-    let materialAssets: [MaterialAssetItem] = [
-        MaterialAssetItem(id: "mat_1", group: "检测报告", title: "第三方纯度 COA 质检报告高清图", kind: "image", sizeLabel: "1.6 MB", caption: "Here is the third-party lab COA report for the current batch."),
-        MaterialAssetItem(id: "mat_2", group: "包装实拍", title: "冷链缓冲与隐私外箱打包实拍", kind: "image", sizeLabel: "2.1 MB", caption: "Discreet protective packaging photo prior to carrier handoff."),
-        MaterialAssetItem(id: "mat_3", group: "产品目录", title: "2026 完整产品与阶梯价格表.pdf", kind: "pdf", sizeLabel: "4.8 MB", caption: "Attached is our updated 2026 catalog with tiered pricing."),
-        MaterialAssetItem(id: "mat_4", group: "发货流程", title: "仓库扫码核对与出库实拍视频", kind: "video", sizeLabel: "6.5 MB", caption: "Quick clip of our warehouse verification and dispatch process."),
+    var materialAssets: [MaterialAssetItem] = [
+        MaterialAssetItem(id: "mat_1", zone: "public", groupId: "mg_coa", group: "检测报告", title: "第三方纯度 COA 质检报告高清图", kind: "image", fileName: "COA-2026-batch.jpg", sizeLabel: "1.6 MB", caption: "Here is the third-party lab COA report for the current batch.", createdByName: "团队"),
+        MaterialAssetItem(id: "mat_2", zone: "public", groupId: "mg_pack", group: "包装实拍", title: "冷链缓冲与隐私外箱打包实拍", kind: "image", fileName: "discreet-pack.jpg", sizeLabel: "2.1 MB", caption: "Discreet protective packaging photo prior to carrier handoff.", createdByName: "团队"),
+        MaterialAssetItem(id: "mat_3", zone: "public", groupId: "mg_cat", group: "产品目录", title: "2026 完整产品与阶梯价格表.pdf", kind: "pdf", fileName: "Catalog-2026-USD.pdf", sizeLabel: "4.8 MB", caption: "Attached is our updated 2026 catalog with tiered pricing.", createdByName: "团队"),
+        MaterialAssetItem(id: "mat_4", zone: "public", groupId: "mg_pack", group: "包装实拍", title: "仓库扫码核对与出库实拍视频", kind: "video", fileName: "warehouse-dispatch.mp4", sizeLabel: "6.5 MB", caption: "Quick clip of our warehouse verification and dispatch process.", createdByName: "团队"),
     ]
+
+    var myZoneId: String {
+        let s = snapshotSiteName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return (s.isEmpty || s == "public" || s == "demo") ? "yang" : s
+    }
+
+    var libraryZones: [LibraryZone] {
+        [
+            LibraryZone(id: "public", name: "公共区（全员共享）", ownerName: "全员共享", kind: "public", isMine: false, editable: true),
+            LibraryZone(id: myZoneId, name: "我的目录（\(snapshotDisplayName)）", ownerName: snapshotDisplayName, kind: "employee", isMine: true, editable: true),
+        ]
+    }
+
+    // MARK: - Scripts & Materials CRUD (1:1 Desktop scripts-store.cjs & materials-store.cjs)
+
+    @discardableResult
+    func saveScript(
+        editingId: String? = nil,
+        zone: String,
+        groupId: String,
+        title: String,
+        foreignText: String,
+        chineseHint: String,
+        shortcut: String,
+        pinned: Bool
+    ) -> QuickScriptItem {
+        let cleanTitle = String(title.trimmingCharacters(in: .whitespacesAndNewlines).prefix(80))
+        let cleanBody = String(foreignText.trimmingCharacters(in: .whitespacesAndNewlines).prefix(4000))
+        let cleanCn = String(chineseHint.trimmingCharacters(in: .whitespacesAndNewlines).prefix(300))
+        let cleanSc = shortcut.trimmingCharacters(in: .whitespacesAndNewlines).replacingOccurrences(of: "/", with: "").lowercased()
+        let grpName = scriptGroups.first(where: { $0.id == groupId })?.name ?? (zone == "public" ? "公共话术" : "我的话术")
+        if let eid = editingId, let idx = quickScripts.firstIndex(where: { $0.id == eid }) {
+            quickScripts[idx].zone = zone
+            quickScripts[idx].groupId = groupId
+            quickScripts[idx].category = grpName
+            quickScripts[idx].title = cleanTitle
+            quickScripts[idx].foreignText = cleanBody
+            quickScripts[idx].chineseHint = cleanCn
+            quickScripts[idx].shortcut = cleanSc
+            quickScripts[idx].pinned = pinned
+            quickScripts[idx].shared = (zone == "public")
+            return quickScripts[idx]
+        }
+        let created = QuickScriptItem(
+            id: "scr_\(UUID().uuidString.prefix(8))",
+            zone: zone,
+            groupId: groupId,
+            category: grpName,
+            title: cleanTitle,
+            foreignText: cleanBody,
+            chineseHint: cleanCn,
+            shortcut: cleanSc,
+            pinned: pinned,
+            useCount: 0,
+            shared: zone == "public",
+            createdByName: snapshotDisplayName
+        )
+        quickScripts.insert(created, at: 0)
+        return created
+    }
+
+    func toggleScriptPin(id: String) {
+        if let idx = quickScripts.firstIndex(where: { $0.id == id }) {
+            quickScripts[idx].pinned.toggle()
+        }
+    }
+
+    func recordScriptUse(id: String) {
+        if let idx = quickScripts.firstIndex(where: { $0.id == id }) {
+            quickScripts[idx].useCount += 1
+        }
+    }
+
+    func deleteScript(id: String) {
+        quickScripts.removeAll { $0.id == id }
+    }
+
+    func moveScript(id: String, toZone: String, toGroupId: String) {
+        guard let idx = quickScripts.firstIndex(where: { $0.id == id }) else { return }
+        let grpName = scriptGroups.first(where: { $0.id == toGroupId })?.name ?? (toZone == "public" ? "公共话术" : "我的话术")
+        quickScripts[idx].zone = toZone
+        quickScripts[idx].groupId = toGroupId
+        quickScripts[idx].category = grpName
+        quickScripts[idx].shared = (toZone == "public")
+    }
+
+    @discardableResult
+    func createScriptGroup(zone: String, name: String, note: String = "") -> LibraryGroupItem {
+        let clean = String(name.trimmingCharacters(in: .whitespacesAndNewlines).prefix(30))
+        if let dup = scriptGroups.first(where: { $0.zone == zone && $0.name.lowercased() == clean.lowercased() }) {
+            return dup
+        }
+        let g = LibraryGroupItem(id: "sg_\(UUID().uuidString.prefix(8))", zone: zone, name: clean, note: note, createdByName: snapshotDisplayName)
+        scriptGroups.append(g)
+        return g
+    }
+
+    func renameScriptGroup(id: String, name: String) {
+        let clean = String(name.trimmingCharacters(in: .whitespacesAndNewlines).prefix(30))
+        guard !clean.isEmpty, let idx = scriptGroups.firstIndex(where: { $0.id == id }) else { return }
+        scriptGroups[idx].name = clean
+        for i in quickScripts.indices where quickScripts[i].groupId == id {
+            quickScripts[i].category = clean
+        }
+    }
+
+    /// 1:1 Desktop scripts-store.cjs rule: group must be empty before deletion.
+    func deleteScriptGroup(id: String) -> Bool {
+        if quickScripts.contains(where: { $0.groupId == id }) {
+            return false
+        }
+        scriptGroups.removeAll { $0.id == id }
+        return true
+    }
+
+    @discardableResult
+    func addMaterialItem(
+        zone: String,
+        groupId: String,
+        title: String,
+        kind: String,
+        fileName: String,
+        sizeLabel: String,
+        caption: String,
+        localRelativePath: String = ""
+    ) -> MaterialAssetItem {
+        let grpName = materialGroups.first(where: { $0.id == groupId })?.name ?? (zone == "public" ? "公共素材" : "我的素材")
+        let item = MaterialAssetItem(
+            id: "mat_\(UUID().uuidString.prefix(8))",
+            zone: zone,
+            groupId: groupId,
+            group: grpName,
+            title: String(title.trimmingCharacters(in: .whitespacesAndNewlines).prefix(80)),
+            kind: kind,
+            fileName: fileName,
+            sizeLabel: sizeLabel,
+            caption: caption.trimmingCharacters(in: .whitespacesAndNewlines),
+            localRelativePath: localRelativePath,
+            createdByName: snapshotDisplayName
+        )
+        materialAssets.insert(item, at: 0)
+        return item
+    }
+
+    func updateMaterialMeta(id: String, title: String, caption: String, zone: String, groupId: String) {
+        guard let idx = materialAssets.firstIndex(where: { $0.id == id }) else { return }
+        let grpName = materialGroups.first(where: { $0.id == groupId })?.name ?? (zone == "public" ? "公共素材" : "我的素材")
+        materialAssets[idx].title = String(title.trimmingCharacters(in: .whitespacesAndNewlines).prefix(80))
+        materialAssets[idx].caption = caption.trimmingCharacters(in: .whitespacesAndNewlines)
+        materialAssets[idx].zone = zone
+        materialAssets[idx].groupId = groupId
+        materialAssets[idx].group = grpName
+    }
+
+    func deleteMaterial(id: String) {
+        materialAssets.removeAll { $0.id == id }
+    }
+
+    @discardableResult
+    func createMaterialGroup(zone: String, name: String, note: String = "") -> LibraryGroupItem {
+        let clean = String(name.trimmingCharacters(in: .whitespacesAndNewlines).prefix(30))
+        if let dup = materialGroups.first(where: { $0.zone == zone && $0.name.lowercased() == clean.lowercased() }) {
+            return dup
+        }
+        let g = LibraryGroupItem(id: "mg_\(UUID().uuidString.prefix(8))", zone: zone, name: clean, note: note, createdByName: snapshotDisplayName)
+        materialGroups.append(g)
+        return g
+    }
+
+    func deleteMaterialGroup(id: String) -> Bool {
+        if materialAssets.contains(where: { $0.groupId == id }) {
+            return false
+        }
+        materialGroups.removeAll { $0.id == id }
+        return true
+    }
 
     private static let defaultPersonas: [AIPersonaItem] = [
         AIPersonaItem(id: "p_consult", name: "专业顾问型（默认）", summary: "沉稳真诚、答疑清晰、温和推进下单", text: "资深外贸专业顾问，回复自然简短、有分寸、先答疑再温和推进，默认英文名 Marcus。"),

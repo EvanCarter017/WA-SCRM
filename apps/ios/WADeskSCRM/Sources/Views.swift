@@ -315,15 +315,17 @@ struct MainTabView: View {
     }
 }
 
-// MARK: - Tab 4: 工作台（工作概览 3 信号 + 客户列表 + 聊天记录 + 号码英文名 + AI 与推送设置）
+// MARK: - Tab 4: 独立移动端工作台（信号概览 + 销售工具箱 + 客户中心工具宫格）
 
 struct WorkspaceTabView: View {
     @Environment(AppState.self) private var appState
-    @State private var confirmLogout = false
     @State private var showGroupManager = false
     @State private var showTagManager = false
-    @State private var editingRepAccount: WAAccountStatus?
-    @State private var repNameDraft = ""
+
+    private let columns = [
+        GridItem(.flexible(), spacing: 12),
+        GridItem(.flexible(), spacing: 12),
+    ]
 
     private var signals: (awaitingReply: Int, overdue: Int, recontact: Int) {
         let _ = appState.storeRevision
@@ -331,168 +333,253 @@ struct WorkspaceTabView: View {
     }
 
     var body: some View {
-        @Bindable var state = appState
+        let _ = appState.storeRevision
         NavigationStack {
-            List {
-                // 1:1 Desktop Dashboard 3 Engagement Signals (PRODUCT.md #5)
-                Section {
-                    HStack(spacing: 10) {
-                        signalCard(title: "客户待回复", count: signals.awaitingReply, color: WADeskTheme.warningAmber) {
-                            appState.openDirectFilterFromDashboard(.reply)
-                        }
-                        signalCard(title: "跟进已逾期", count: signals.overdue, color: WADeskTheme.dangerRed) {
-                            appState.selectedTab = 2
-                        }
-                        signalCard(title: "复联待处理", count: signals.recontact, color: WADeskTheme.primaryBlue) {
-                            appState.selectedTab = 2
-                        }
-                    }
-                    .listRowInsets(EdgeInsets(top: 6, leading: 12, bottom: 6, trailing: 12))
-                    .listRowBackground(Color.clear)
-                } header: {
-                    Text("跟进闭环信号（仅统计人工跟进客户）")
-                }
-
-                // Customer Center & Sales Tools
-                Section("客户中心与归档") {
-                    NavigationLink {
-                        CustomersDirectoryView()
-                    } label: {
-                        HStack {
-                            Label("客户列表", systemImage: "person.2.fill")
-                                .foregroundStyle(.primary)
-                            Spacer()
-                            Text("\(appState.mockStore.allDirectUnfiltered().count)")
-                                .font(.caption.monospacedDigit())
-                                .foregroundStyle(.secondary)
-                        }
-                    }
-
-                    Button {
-                        showTagManager = true
-                    } label: {
-                        HStack {
-                            Label("标签管理", systemImage: "tag.fill")
-                                .foregroundStyle(.primary)
-                            Spacer()
-                            Text("\(appState.mockStore.tagDefs.count) 个")
-                                .font(.caption.monospacedDigit())
-                                .foregroundStyle(.secondary)
-                        }
-                    }
-
-                    Button {
-                        showGroupManager = true
-                    } label: {
-                        HStack {
-                            Label("客户分组管理", systemImage: "square.stack.3d.up.fill")
-                                .foregroundStyle(.primary)
-                            Spacer()
-                            Text("\(appState.mockStore.chatGroups.count) 组")
-                                .font(.caption.monospacedDigit())
-                                .foregroundStyle(.secondary)
-                        }
-                    }
-
-                    NavigationLink {
-                        ArchivedRecordsListView()
-                    } label: {
-                        HStack {
-                            Label("聊天记录快照", systemImage: "tray.full.fill")
-                                .foregroundStyle(.primary)
-                            Spacer()
-                            Text("\(appState.mockStore.archivedRecords.count) 条")
-                                .font(.caption.monospacedDigit())
-                                .foregroundStyle(.secondary)
-                        }
-                    }
-                }
-
-                // WhatsApp Accounts & Per-Account English Rep Names (1:1 fidelity-ai.js aiRepNameOpen)
-                Section("WhatsApp 号码与对外英文名") {
-                    if appState.waAccounts.isEmpty {
-                        Text("暂无已连接号码").foregroundStyle(.secondary)
-                    } else {
-                        ForEach(appState.waAccounts) { acc in
-                            Button {
-                                editingRepAccount = acc
-                                repNameDraft = appState.mockStore.repNamesByAccount[acc.account] ?? ""
-                            } label: {
-                                HStack(spacing: 10) {
-                                    Circle()
-                                        .fill(acc.state == "online" ? WADeskTheme.waGreen : WADeskTheme.warningAmber)
-                                        .frame(width: 9, height: 9)
-                                    VStack(alignment: .leading, spacing: 2) {
-                                        Text(acc.name)
-                                            .font(.subheadline.weight(.medium))
-                                            .foregroundStyle(.primary)
-                                        if !acc.phone.isEmpty {
-                                            Text(acc.phone)
-                                                .font(.caption.monospacedDigit())
-                                                .foregroundStyle(.secondary)
-                                        }
+            ScrollView {
+                VStack(alignment: .leading, spacing: 20) {
+                    // Compact Identity & Status Header
+                    if let session = appState.session {
+                        NavigationLink {
+                            AccountsAndAISettingsView()
+                        } label: {
+                            HStack(spacing: 12) {
+                                Circle()
+                                    .fill(WADeskTheme.primaryBlue.opacity(0.14))
+                                    .frame(width: 44, height: 44)
+                                    .overlay {
+                                        Text(String(session.displayName.prefix(1)).uppercased())
+                                            .font(.headline.bold())
+                                            .foregroundStyle(WADeskTheme.primaryBlue)
                                     }
-                                    Spacer()
-                                    let rep = appState.mockStore.repNamesByAccount[acc.account] ?? ""
-                                    Text(rep.isEmpty ? "设英文名" : "英文名：\(rep)")
-                                        .font(.caption.weight(.semibold))
-                                        .foregroundStyle(rep.isEmpty ? .secondary : WADeskTheme.primaryBlue)
+                                VStack(alignment: .leading, spacing: 2) {
+                                    HStack(spacing: 6) {
+                                        Text(session.displayName)
+                                            .font(.headline)
+                                            .foregroundStyle(.primary)
+                                        Text(appState.isDemoMode ? (appState.mockStore.isRealSnapshot ? "真实快照" : "演示模式") : "线上实时")
+                                            .font(.caption2.weight(.semibold))
+                                            .foregroundStyle(appState.isDemoMode ? WADeskTheme.primaryBlue : WADeskTheme.waGreen)
+                                            .padding(.horizontal, 6)
+                                            .padding(.vertical, 2)
+                                            .background((appState.isDemoMode ? WADeskTheme.primaryBlue : WADeskTheme.waGreen).opacity(0.12), in: Capsule())
+                                    }
+                                    Text("子站：\(session.site) · 在线号码 \(appState.waAccounts.filter { $0.state == "online" }.count)/\(appState.waAccounts.count) · 发送保护\(appState.sendGuardEnabled ? "开" : "关")")
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
                                 }
+                                Spacer()
+                                Image(systemName: "chevron.right")
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(.tertiary)
+                            }
+                            .padding(14)
+                            .background(Color(.systemBackground), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                    .strokeBorder(Color(.separator).opacity(0.6), lineWidth: 0.5)
+                            )
+                        }
+                        .buttonStyle(.plain)
+                    }
+
+                    // Section 1: 1:1 Desktop 3 Engagement Signals (PRODUCT.md #5)
+                    VStack(alignment: .leading, spacing: 10) {
+                        Text("跟进闭环信号")
+                            .font(.subheadline.weight(.bold))
+                            .foregroundStyle(.secondary)
+                            .padding(.horizontal, 2)
+
+                        HStack(spacing: 10) {
+                            signalCard(title: "客户待回复", count: signals.awaitingReply, color: WADeskTheme.warningAmber) {
+                                appState.openDirectFilterFromDashboard(.reply)
+                            }
+                            signalCard(title: "跟进已逾期", count: signals.overdue, color: WADeskTheme.dangerRed) {
+                                appState.selectedTab = 2
+                            }
+                            signalCard(title: "复联待处理", count: signals.recontact, color: WADeskTheme.primaryBlue) {
+                                appState.selectedTab = 2
                             }
                         }
                     }
-                }
 
-                // AI & Push Preferences
-                Section("AI 翻译与推送偏好") {
-                    Toggle("发送保护（中文先译后发）", isOn: $state.sendGuardEnabled)
-                    Toggle("接收消息默认显示译文", isOn: $state.autoShowTranslations)
-                    Toggle("群聊推送免打扰", isOn: Binding(
-                        get: { appState.muteGroupPush },
-                        set: { newVal in Task { await appState.updateGroupPushMute(newVal) } }
-                    ))
+                    // Section 2: 销售工具箱（手机端可直接管理，与 PC 同库同步）
+                    VStack(alignment: .leading, spacing: 10) {
+                        HStack {
+                            Text("销售工具")
+                                .font(.subheadline.weight(.bold))
+                                .foregroundStyle(.secondary)
+                            Spacer()
+                            Text("与 PC 端实时同库同步")
+                                .font(.caption2)
+                                .foregroundStyle(.tertiary)
+                        }
+                        .padding(.horizontal, 2)
+
+                        LazyVGrid(columns: columns, spacing: 12) {
+                            NavigationLink {
+                                ScriptsManagerView()
+                            } label: {
+                                toolGridCard(
+                                    icon: "text.bubble.fill",
+                                    color: WADeskTheme.primaryBlue,
+                                    title: "话术管理",
+                                    subtitle: "公共区 + 个人目录",
+                                    badge: "\(appState.mockStore.quickScripts.count) 条"
+                                )
+                            }
+                            .buttonStyle(.plain)
+
+                            NavigationLink {
+                                MaterialsManagerView()
+                            } label: {
+                                toolGridCard(
+                                    icon: "photo.stack.fill",
+                                    color: WADeskTheme.waGreen,
+                                    title: "素材管理",
+                                    subtitle: "相册实拍与文件直传",
+                                    badge: "\(appState.mockStore.materialAssets.count) 份"
+                                )
+                            }
+                            .buttonStyle(.plain)
+
+                            NavigationLink {
+                                PriceListToolView()
+                            } label: {
+                                toolGridCard(
+                                    icon: "dollarsign.square.fill",
+                                    color: WADeskTheme.warningAmber,
+                                    title: "价格表",
+                                    subtitle: "SKU 查价与报价试算",
+                                    badge: "\(appState.mockStore.quoteCatalog.count) 款"
+                                )
+                            }
+                            .buttonStyle(.plain)
+
+                            Button {
+                                showTagManager = true
+                            } label: {
+                                toolGridCard(
+                                    icon: "tag.fill",
+                                    color: Color(red: 225 / 255, green: 29 / 255, blue: 72 / 255),
+                                    title: "标签管理",
+                                    subtitle: "团队标准与个人标签",
+                                    badge: "\(appState.mockStore.tagDefs.count) 个"
+                                )
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+
+                    // Section 3: 客户中心与系统工具
+                    VStack(alignment: .leading, spacing: 10) {
+                        Text("客户中心与配置")
+                            .font(.subheadline.weight(.bold))
+                            .foregroundStyle(.secondary)
+                            .padding(.horizontal, 2)
+
+                        LazyVGrid(columns: columns, spacing: 12) {
+                            NavigationLink {
+                                CustomersDirectoryView()
+                            } label: {
+                                toolGridCard(
+                                    icon: "person.2.fill",
+                                    color: WADeskTheme.primaryBlue,
+                                    title: "客户列表",
+                                    subtitle: "等级/状态/360°档案",
+                                    badge: "\(appState.mockStore.allDirectUnfiltered().count) 位"
+                                )
+                            }
+                            .buttonStyle(.plain)
+
+                            Button {
+                                showGroupManager = true
+                            } label: {
+                                toolGridCard(
+                                    icon: "square.stack.3d.up.fill",
+                                    color: Color(red: 234 / 255, green: 88 / 255, blue: 12 / 255),
+                                    title: "客户分组",
+                                    subtitle: "自定义颜色分组筛选",
+                                    badge: "\(appState.mockStore.chatGroups.count) 组"
+                                )
+                            }
+                            .buttonStyle(.plain)
+
+                            NavigationLink {
+                                ArchivedRecordsListView()
+                            } label: {
+                                toolGridCard(
+                                    icon: "tray.full.fill",
+                                    color: .secondary,
+                                    title: "聊天记录",
+                                    subtitle: "已移入复盘会话快照",
+                                    badge: "\(appState.mockStore.archivedRecords.count) 条"
+                                )
+                            }
+                            .buttonStyle(.plain)
+
+                            NavigationLink {
+                                AccountsAndAISettingsView()
+                            } label: {
+                                toolGridCard(
+                                    icon: "cpu.fill",
+                                    color: WADeskTheme.waGreen,
+                                    title: "号码与 AI",
+                                    subtitle: "英文名 / 人设 / 推送",
+                                    badge: "\(appState.waAccounts.count) 号"
+                                )
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+
+                    // Quick Sandbox Simulation Card (only in demo/snapshot mode)
                     if appState.isDemoMode {
                         Button {
                             appState.triggerDemoIncomingPush()
                         } label: {
-                            Label("模拟客户新消息 / 复联回流推送", systemImage: "bell.badge.fill")
-                                .foregroundStyle(WADeskTheme.primaryBlue)
+                            HStack(spacing: 10) {
+                                Image(systemName: "bell.badge.fill")
+                                    .foregroundStyle(WADeskTheme.primaryBlue)
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text("模拟客户新消息 / 复联回流推送")
+                                        .font(.subheadline.weight(.semibold))
+                                        .foregroundStyle(.primary)
+                                    Text("测试 App 内顶部横幅弹出与点击直达客户对话")
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                }
+                                Spacer()
+                                Image(systemName: "play.circle.fill")
+                                    .font(.title3)
+                                    .foregroundStyle(WADeskTheme.primaryBlue)
+                            }
+                            .padding(14)
+                            .background(Color(.systemBackground), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                    .strokeBorder(WADeskTheme.primaryBlue.opacity(0.28), lineWidth: 0.8)
+                            )
                         }
+                        .buttonStyle(.plain)
                     }
                 }
-
-                // Current Account & Logout
-                if let session = appState.session {
-                    Section("当前账号") {
-                        HStack {
-                            Text("子站与角色")
-                            Spacer()
-                            Text("\(session.displayName) · \(session.site)")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                        }
-                        HStack {
-                            Text("运行模式")
-                            Spacer()
-                            Text(appState.isDemoMode ? (appState.mockStore.isRealSnapshot ? "真实只读快照" : "离线演示") : "线上实时同步")
-                                .font(.caption.weight(.semibold))
-                                .foregroundStyle(appState.isDemoMode ? WADeskTheme.primaryBlue : WADeskTheme.waGreen)
-                        }
-                        HStack {
-                            Text("客户端版本")
-                            Spacer()
-                            Text("v\(appState.appVersion) · 桌面同源逻辑 v1b")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                        }
-                        Button("退出登录", role: .destructive) {
-                            confirmLogout = true
-                        }
-                    }
-                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 12)
             }
+            .background(Color(.systemGroupedBackground))
             .navigationTitle("工作台")
             .navigationBarTitleDisplayMode(.large)
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    NavigationLink {
+                        AccountsAndAISettingsView()
+                    } label: {
+                        Image(systemName: "gearshape")
+                            .foregroundStyle(.primary)
+                    }
+                    .accessibilityLabel("号码与 AI 设置")
+                }
+            }
             .sheet(isPresented: $showTagManager) {
                 TagFilterAndManageSheet(selectedTagId: nil) { tid in
                     showTagManager = false
@@ -504,28 +591,45 @@ struct WorkspaceTabView: View {
             .sheet(isPresented: $showGroupManager) {
                 AssignCustomerGroupsSheet(chatIds: [], isManageOnly: true)
             }
-            .alert("设置对外英文名", isPresented: Binding(
-                get: { editingRepAccount != nil },
-                set: { if !$0 { editingRepAccount = nil } }
-            )) {
-                TextField("如：Irene / Marcus / Chloe", text: $repNameDraft)
-                Button("保存") {
-                    if let acc = editingRepAccount {
-                        appState.mockStore.repNamesByAccount[acc.account] = repNameDraft.trimmingCharacters(in: .whitespacesAndNewlines)
-                        appState.syncFromMockStore()
-                        appState.showToast("已保存 \(acc.name) 的对外英文名")
-                    }
-                    editingRepAccount = nil
+        }
+    }
+
+    private func toolGridCard(icon: String, color: Color, title: String, subtitle: String, badge: String) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                ZStack {
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .fill(color.opacity(0.14))
+                        .frame(width: 38, height: 38)
+                    Image(systemName: icon)
+                        .font(.system(size: 17, weight: .semibold))
+                        .foregroundStyle(color)
                 }
-                Button("取消", role: .cancel) { editingRepAccount = nil }
-            } message: {
-                Text("在该 WhatsApp 号码对应会话中使用「AI 助手」时，会自动替换人设里的默认英文名。")
+                Spacer()
+                Text(badge)
+                    .font(.caption2.weight(.semibold).monospacedDigit())
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 3)
+                    .background(Color(.secondarySystemBackground), in: Capsule())
             }
-            .confirmationDialog("确认退出当前工作台？", isPresented: $confirmLogout, titleVisibility: .visible) {
-                Button("退出登录", role: .destructive) { Task { await appState.logout() } }
-                Button("取消", role: .cancel) {}
+            VStack(alignment: .leading, spacing: 2) {
+                Text(title)
+                    .font(.subheadline.weight(.bold))
+                    .foregroundStyle(.primary)
+                Text(subtitle)
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
             }
         }
+        .padding(13)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color(.systemBackground), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .strokeBorder(Color(.separator).opacity(0.55), lineWidth: 0.5)
+        )
     }
 
     private func signalCard(title: String, count: Int, color: Color, action: @escaping () -> Void) -> some View {
@@ -544,7 +648,7 @@ struct WorkspaceTabView: View {
             .background(Color(.systemBackground), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
             .overlay(
                 RoundedRectangle(cornerRadius: 12, style: .continuous)
-                    .strokeBorder(count > 0 ? color.opacity(0.35) : Color(.separator), lineWidth: 0.8)
+                    .strokeBorder(count > 0 ? color.opacity(0.35) : Color(.separator).opacity(0.6), lineWidth: 0.8)
             )
         }
         .buttonStyle(.plain)

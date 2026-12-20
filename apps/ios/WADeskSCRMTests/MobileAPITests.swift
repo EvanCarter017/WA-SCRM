@@ -179,4 +179,44 @@ final class MobileAPITests: XCTestCase {
         let edited = store.applyAIGhostQuickEdit(option: batch.options[0], how: "更短一点")
         XCTAssertTrue(edited.text.count <= batch.options[0].text.count)
     }
+
+    @MainActor
+    func testWorkbenchScriptsAndMaterialsManagersCRUD() {
+        let store = MockWorkspaceStore(allowLocalSeed: false)
+
+        // Create script group + script -> cannot delete non-empty group -> delete script -> delete empty group
+        let grp = store.createScriptGroup(zone: "public", name: "测试分组")
+        let scr = store.saveScript(
+            zone: "public",
+            groupId: grp.id,
+            title: "满额免邮测试",
+            foreignText: "Free shipping over $380!",
+            chineseHint: "满 380 免邮",
+            shortcut: "/ship380",
+            pinned: true
+        )
+        XCTAssertEqual(scr.shortcut, "ship380")
+        XCTAssertFalse(store.deleteScriptGroup(id: grp.id))
+
+        store.recordScriptUse(id: scr.id)
+        XCTAssertEqual(store.quickScripts.first(where: { $0.id == scr.id })?.useCount, 1)
+
+        store.deleteScript(id: scr.id)
+        XCTAssertTrue(store.deleteScriptGroup(id: grp.id))
+
+        // Material group + item + empty-group guard
+        let mGrp = store.createMaterialGroup(zone: store.myZoneId, name: "个人实拍")
+        let mat = store.addMaterialItem(
+            zone: store.myZoneId,
+            groupId: mGrp.id,
+            title: "打包实拍图",
+            kind: "image",
+            fileName: "pack.jpg",
+            sizeLabel: "1.1 MB",
+            caption: "Packed safely."
+        )
+        XCTAssertFalse(store.deleteMaterialGroup(id: mGrp.id))
+        store.deleteMaterial(id: mat.id)
+        XCTAssertTrue(store.deleteMaterialGroup(id: mGrp.id))
+    }
 }

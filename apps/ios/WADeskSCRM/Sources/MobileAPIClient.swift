@@ -513,6 +513,132 @@ public actor MobileAPIClient {
         )
     }
 
+    // MARK: - Scripts & Materials Library API (/api/site/scripts/* & /api/site/materials/*)
+
+    public struct RemoteScriptsPayload: Decodable, Sendable {
+        public struct RawItem: Decodable, Sendable {
+            public let id: String
+            public let zone: String
+            public let groupId: String
+            public let title: String
+            public let body: String
+            public let cnSummary: String?
+            public let shortcut: String?
+            public let pinned: Bool?
+            public let useCount: Int?
+            public let createdByName: String?
+        }
+        public let version: Int
+        public let myZone: String
+        public let zones: [LibraryZone]
+        public let groups: [LibraryGroupItem]
+        public let items: [RawItem]
+    }
+
+    public struct RemoteMaterialsPayload: Decodable, Sendable {
+        public struct RawItem: Decodable, Sendable {
+            public let id: String
+            public let zone: String
+            public let groupId: String
+            public let type: String
+            public let title: String
+            public let body: String?
+            public let fileName: String?
+            public let fileSize: Int?
+            public let createdByName: String?
+        }
+        public let version: Int
+        public let myZone: String
+        public let zones: [LibraryZone]
+        public let groups: [LibraryGroupItem]
+        public let items: [RawItem]
+    }
+
+    public func fetchScriptsLibrary() async throws -> RemoteScriptsPayload {
+        try await request(method: "GET", path: "/api/site/scripts", authenticated: true)
+    }
+
+    public func saveScriptItem(
+        id: String? = nil,
+        zone: String,
+        groupId: String,
+        title: String,
+        body: String,
+        cnSummary: String,
+        shortcut: String,
+        pinned: Bool
+    ) async throws {
+        struct Payload: Encodable {
+            let id: String?
+            let zone: String
+            let groupId: String
+            let title: String
+            let body: String
+            let cnSummary: String
+            let shortcut: String
+            let pinned: Bool
+        }
+        struct AnyResp: Decodable {}
+        let _: AnyResp = try await request(
+            method: "POST",
+            path: "/api/site/scripts/item",
+            body: Payload(id: id, zone: zone, groupId: groupId, title: title, body: body, cnSummary: cnSummary, shortcut: shortcut, pinned: pinned),
+            authenticated: true
+        )
+    }
+
+    public func toggleScriptPin(id: String, pinned: Bool) async throws {
+        struct Payload: Encodable { let id: String; let pinned: Bool }
+        struct AnyResp: Decodable {}
+        let _: AnyResp = try await request(method: "POST", path: "/api/site/scripts/pin", body: Payload(id: id, pinned: pinned), authenticated: true)
+    }
+
+    public func recordScriptUse(id: String) async throws {
+        struct Payload: Encodable { let id: String }
+        struct AnyResp: Decodable {}
+        let _: AnyResp = try await request(method: "POST", path: "/api/site/scripts/use", body: Payload(id: id), authenticated: true)
+    }
+
+    public func deleteScriptItems(ids: [String]) async throws {
+        struct Payload: Encodable { let ids: [String] }
+        struct AnyResp: Decodable {}
+        let _: AnyResp = try await request(method: "DELETE", path: "/api/site/scripts/item", body: Payload(ids: ids), authenticated: true)
+    }
+
+    public func createScriptGroup(zone: String, name: String, note: String = "") async throws {
+        struct Payload: Encodable { let zone: String; let name: String; let note: String }
+        struct AnyResp: Decodable {}
+        let _: AnyResp = try await request(method: "POST", path: "/api/site/scripts/groups", body: Payload(zone: zone, name: name, note: note), authenticated: true)
+    }
+
+    public func deleteScriptGroup(id: String) async throws {
+        struct Payload: Encodable { let id: String }
+        struct AnyResp: Decodable {}
+        let _: AnyResp = try await request(method: "DELETE", path: "/api/site/scripts/groups", body: Payload(id: id), authenticated: true)
+    }
+
+    public func fetchMaterialsLibrary() async throws -> RemoteMaterialsPayload {
+        try await request(method: "GET", path: "/api/site/materials", authenticated: true)
+    }
+
+    public func createMaterialGroup(zone: String, name: String, note: String = "") async throws {
+        struct Payload: Encodable { let zone: String; let name: String; let note: String }
+        struct AnyResp: Decodable {}
+        let _: AnyResp = try await request(method: "POST", path: "/api/site/materials/groups", body: Payload(zone: zone, name: name, note: note), authenticated: true)
+    }
+
+    public func deleteMaterialGroup(id: String) async throws {
+        struct Payload: Encodable { let id: String }
+        struct AnyResp: Decodable {}
+        let _: AnyResp = try await request(method: "DELETE", path: "/api/site/materials/groups", body: Payload(id: id), authenticated: true)
+    }
+
+    public func deleteMaterialItems(ids: [String]) async throws {
+        struct Payload: Encodable { let ids: [String] }
+        struct AnyResp: Decodable {}
+        let _: AnyResp = try await request(method: "DELETE", path: "/api/site/materials/item", body: Payload(ids: ids), authenticated: true)
+    }
+
     // MARK: - Internal HTTP Core
 
     private func buildURLRequest(

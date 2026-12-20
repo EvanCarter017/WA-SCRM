@@ -135,10 +135,15 @@ struct QuickScriptsSheet: View {
         let q = search.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         return appState.mockStore.quickScripts.filter { item in
             let catOk = selectedCategory == "全部" || item.category == selectedCategory
-            let qOk = q.isEmpty || item.title.lowercased().contains(q) || item.foreignText.lowercased().contains(q) || item.chineseHint.lowercased().contains(q)
+            let qOk = q.isEmpty
+                || item.title.lowercased().contains(q)
+                || item.foreignText.lowercased().contains(q)
+                || item.chineseHint.lowercased().contains(q)
+                || item.shortcut.lowercased().contains(q.replacingOccurrences(of: "/", with: ""))
             return catOk && qOk
         }.sorted { a, b in
             if a.pinned != b.pinned { return a.pinned }
+            if a.useCount != b.useCount { return a.useCount > b.useCount }
             return a.id < b.id
         }
     }
@@ -364,19 +369,27 @@ struct MaterialsAndMediaSheet: View {
                     }
                 }
 
-                Section("公司素材库") {
+                Section("公司与个人素材库") {
                     ForEach(appState.mockStore.materialAssets) { mat in
                         Button {
                             onSendMaterial(mat)
                         } label: {
                             HStack(spacing: 12) {
-                                Image(systemName: mat.kind == "image" ? "photo.fill" : (mat.kind == "video" ? "video.fill" : "doc.richtext.fill"))
-                                    .font(.title3)
-                                    .foregroundStyle(WADeskTheme.primaryBlue)
-                                    .frame(width: 30)
+                                if let thumb = LocalMediaResolver.loadMediaImage(relativePath: mat.localRelativePath) {
+                                    Image(uiImage: thumb)
+                                        .resizable()
+                                        .scaledToFill()
+                                        .frame(width: 38, height: 38)
+                                        .clipShape(RoundedRectangle(cornerRadius: 7))
+                                } else {
+                                    Image(systemName: mat.kind == "image" ? "photo.fill" : (mat.kind == "video" ? "video.fill" : "doc.richtext.fill"))
+                                        .font(.title3)
+                                        .foregroundStyle(WADeskTheme.primaryBlue)
+                                        .frame(width: 38)
+                                }
                                 VStack(alignment: .leading, spacing: 2) {
                                     Text(mat.title).font(.subheadline.weight(.semibold)).foregroundStyle(.primary)
-                                    Text("\(mat.group) · \(mat.sizeLabel)").font(.caption).foregroundStyle(.secondary)
+                                    Text("\(mat.zone == "public" ? "公共" : "个人") · \(mat.group) · \(mat.sizeLabel)").font(.caption).foregroundStyle(.secondary)
                                 }
                                 Spacer()
                                 Image(systemName: "paperplane.circle.fill").foregroundStyle(WADeskTheme.waGreen)
