@@ -240,8 +240,7 @@ final class AppState {
             let (dRes, gRes) = try await (direct, groups)
             directChats = dRes.chats
             groupChats = gRes.chats
-            mockStore.directChats = dRes.chats
-            mockStore.groupChats = gRes.chats
+            mockStore.hydrateOnlineChats(direct: dRes.chats, groups: gRes.chats)
             directUnreadCount = dRes.directUnreadCount
             groupUnreadCount = gRes.groupUnreadCount
             lastEventSeq = max(dRes.lastEventSeq, gRes.lastEventSeq)
@@ -284,8 +283,7 @@ final class AppState {
     func syncOnlineWorkspace() async {
         guard !isDemoMode, session != nil else { return }
         if let s = session {
-            mockStore.snapshotSiteName = s.site
-            mockStore.snapshotDisplayName = s.displayName
+            mockStore.hydrateOnlineIdentity(site: s.site, displayName: s.displayName)
         }
 
         async let metaTask = try? api.fetchWorkspaceMeta()
@@ -295,9 +293,11 @@ final class AppState {
         if let meta = await metaTask {
             if !meta.tags.isEmpty { mockStore.tagDefs = meta.tags }
             if !meta.chatGroups.isEmpty { mockStore.chatGroups = meta.chatGroups }
-            mockStore.tasksByCustomer = meta.tasksByCustomer
-            mockStore.ordersByCustomer = meta.ordersByCustomer
-            mockStore.activitiesByCustomer = meta.activitiesByCustomer
+            mockStore.hydrateOnlineCRM(
+                tasksByCustomer: meta.tasksByCustomer,
+                ordersByCustomer: meta.ordersByCustomer,
+                activitiesByCustomer: meta.activitiesByCustomer
+            )
             if !meta.personas.isEmpty { mockStore.personas = meta.personas }
             if !meta.defaultPersonaId.isEmpty { mockStore.subsiteDefaultPersonaId = meta.defaultPersonaId }
             mockStore.repNamesByAccount = meta.repNamesByAccount
@@ -352,7 +352,7 @@ final class AppState {
     }
 
     /// Dispatches a server write in online mode after optimistic local state update; shows toast on failure.
-    func runOnlineSync(_ label: String, refreshWorkspace: Bool = false, _ op: @escaping @Sendable () async throws -> Void) {
+    func runOnlineSync(_ label: String, refreshWorkspace: Bool = false, _ op: @escaping @MainActor () async throws -> Void) {
         guard !isDemoMode, session != nil else { return }
         Task {
             do {
@@ -370,7 +370,7 @@ final class AppState {
         }
     }
 
-    func fetchRemoteImage(cacheKey: String, maxPixelSize: CGFloat, fetcher: @escaping @Sendable () async throws -> Data) async -> UIImage? {
+    func fetchRemoteImage(cacheKey: String, maxPixelSize: CGFloat, fetcher: @escaping @MainActor () async throws -> Data) async -> UIImage? {
         if let hit = LocalMediaResolver.cachedImage(forKey: cacheKey) {
             return hit
         }

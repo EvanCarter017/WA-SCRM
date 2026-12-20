@@ -233,6 +233,26 @@ final class MockWorkspaceStore {
 
     var catalogSnapshot: CatalogSnapshot = .fallbackDefault
 
+    func hydrateOnlineIdentity(site: String, displayName: String) {
+        snapshotSiteName = site
+        snapshotDisplayName = displayName
+    }
+
+    func hydrateOnlineChats(direct: [ChatSummary], groups: [ChatSummary]) {
+        directChats = direct
+        groupChats = groups
+    }
+
+    func hydrateOnlineCRM(
+        tasksByCustomer: [String: [FollowupTask]],
+        ordersByCustomer: [String: [CustomerOrder]],
+        activitiesByCustomer: [String: [ActivityLogEntry]]
+    ) {
+        self.tasksByCustomer = tasksByCustomer
+        self.ordersByCustomer = ordersByCustomer
+        self.activitiesByCustomer = activitiesByCustomer
+    }
+
     var materialAssets: [MaterialAssetItem] = [
         MaterialAssetItem(id: "mat_1", zone: "public", groupId: "mg_coa", group: "检测报告", title: "第三方纯度 COA 质检报告高清图", kind: "image", fileName: "COA-2026-batch.jpg", sizeLabel: "1.6 MB", caption: "Here is the third-party lab COA report for the current batch.", createdByName: "团队"),
         MaterialAssetItem(id: "mat_2", zone: "public", groupId: "mg_pack", group: "包装实拍", title: "冷链缓冲与隐私外箱打包实拍", kind: "image", fileName: "discreet-pack.jpg", sizeLabel: "2.1 MB", caption: "Discreet protective packaging photo prior to carrier handoff.", createdByName: "团队"),
