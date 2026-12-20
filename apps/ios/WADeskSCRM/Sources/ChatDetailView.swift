@@ -72,7 +72,7 @@ struct ChatDetailView: View {
     }
 
     private var showTranslationsInStream: Bool {
-        appState.autoShowTranslations && !appState.hideTranslationsGlobal
+        appState.autoShowTranslations
     }
 
     private var searchMatchIds: [String] {
@@ -152,9 +152,9 @@ struct ChatDetailView: View {
                                 .padding(.top, 48)
                         } else if messages.isEmpty {
                             ContentUnavailableView(
-                                appState.hideTranslationsGlobal ? "No messages yet" : "还没有会话消息",
+                                "还没有会话消息",
                                 systemImage: "bubble.left",
-                                description: Text(appState.hideTranslationsGlobal ? "Type a message to start." : "发送第一条消息开始沟通，发送保护会自动帮你先译后发。")
+                                description: Text("发送第一条消息开始沟通，发送保护会自动帮你先译后发。")
                             )
                             .padding(.top, 40)
                         } else {
@@ -388,16 +388,6 @@ struct ChatDetailView: View {
             }
 
             ToolbarItemGroup(placement: .topBarTrailing) {
-                // 1:1 Desktop: One-tap hide translations for screenshots
-                Button {
-                    appState.hideTranslationsGlobal.toggle()
-                    appState.showToast(appState.hideTranslationsGlobal ? "已隐藏译文（方便截图）" : "已恢复显示译文")
-                } label: {
-                    Image(systemName: appState.hideTranslationsGlobal ? "character.book.closed" : "character.book.closed.fill")
-                        .foregroundStyle(appState.hideTranslationsGlobal ? .secondary : WADeskTheme.primaryBlue)
-                }
-                .accessibilityLabel(appState.hideTranslationsGlobal ? "恢复显示译文" : "一键隐藏译文")
-
                 // 1:1 Desktop: In-chat search
                 Button {
                     withAnimation(.easeInOut(duration: 0.2)) {
@@ -1129,7 +1119,6 @@ struct ChatDetailView: View {
     }
 
     private var composerPlaceholder: String {
-        if appState.hideTranslationsGlobal { return "Type a message" }
         if sendGuardActiveForChat {
             return "输入中文，点发送先译为\(shortLanguageBadge)…"
         }

@@ -43,7 +43,6 @@ final class AppState {
     var selectedAccountFilter: String = "all"
     var directFilter: DirectChatFilter = .all
     var autoShowTranslations: Bool = true
-    var hideTranslationsGlobal: Bool = false // One-tap hide translations for screenshots
     var muteGroupPush: Bool = false
     var sendGuardEnabled: Bool = true
 
