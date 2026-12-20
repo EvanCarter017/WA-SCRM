@@ -1,0 +1,702 @@
+import Foundation
+
+@MainActor
+final class MockWorkspaceStore {
+    private var directChats: [ChatSummary]
+    private var groupChats: [ChatSummary]
+    private var messagesByChat: [String: [ChatMessage]]
+    private var notesByChat: [String: String]
+    private var languageByChat: [String: String]
+    private var countryByChat: [String: String]
+    private var tasksByCustomer: [String: [FollowupTask]]
+
+    let quickScripts: [QuickScriptItem] = [
+        QuickScriptItem(
+            id: "qs1",
+            category: "报价",
+            title: "500件阶梯报价与交期",
+            foreignText: "For 500 pcs, our factory-direct price is $18.50/unit FOB Shenzhen, lead time 5–7 business days with DHL Express door-to-door.",
+            chineseHint: "500件工厂直供价 $18.50/件，5-7个工作日出货，支持DHL直达。"
+        ),
+        QuickScriptItem(
+            id: "qs2",
+            category: "物流",
+            title: "发单号与签收跟进",
+            foreignText: "Your parcel has been picked up by DHL! Tracking #8492017462 — estimated delivery in 4–6 working days. I'll keep an eye on it for you.",
+            chineseHint: "包裹已交DHL揽收，单号8492017462，预计4-6个工作日送达，我会持续盯单。"
+        ),
+        QuickScriptItem(
+            id: "qs3",
+            category: "破冰",
+            title: "新询盘礼貌开场",
+            foreignText: "Hi! Thanks for reaching out. Could you share the quantity and destination country so I can prepare an accurate landed quote for you?",
+            chineseHint: "您好，感谢咨询！麻烦告知大概采购数量和目的国家，我马上给您核算含运费报价。"
+        ),
+        QuickScriptItem(
+            id: "qs4",
+            category: "促单",
+            title: "样品确认后推进首单",
+            foreignText: "Glad to hear the sample quality met your expectations! If we lock the 300-unit trial batch this week, I can reserve priority production slots for you.",
+            chineseHint: "很高兴样品让您满意！本周确认300件试单我可以帮您优先锁产线排期。"
+        ),
+    ]
+
+    init() {
+        let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
+        let min: Int64 = 60_000
+        let hour: Int64 = 3_600_000
+
+        self.directChats = [
+            ChatSummary(
+                chatId: "5215512345678@c.us",
+                customerId: "c_sofia",
+                account: "wa_main",
+                name: "Sofia Martinez · 墨西哥批发",
+                phone: "+52 55 1234 5678",
+                isGroup: false,
+                unread: 2,
+                pinned: true,
+                muted: false,
+                archived: false,
+                tags: ["VIP大客", "询价500件", "墨城"],
+                tier: "S",
+                status: "organic",
+                lastMessageText: "¿Cuál es el mejor precio para 500 unidades con envío a CDMX?",
+                lastMessageSide: "in",
+                lastMessageAt: nowMs - 4 * min,
+                avatarUrl: ""
+            ),
+            ChatSummary(
+                chatId: "13105559821@c.us",
+                customerId: "c_marcus",
+                account: "wa_main",
+                name: "Marcus Vance · US Dropship",
+                phone: "+1 (310) 555-9821",
+                isGroup: false,
+                unread: 1,
+                pinned: true,
+                muted: false,
+                archived: false,
+                tags: ["欧美渠道", "物流追单"],
+                tier: "A",
+                status: "converted",
+                lastMessageText: "Got the photo! Can you double check if DHL picked it up today?",
+                lastMessageSide: "in",
+                lastMessageAt: nowMs - 22 * min,
+                avatarUrl: ""
+            ),
+            ChatSummary(
+                chatId: "5511988776655@c.us",
+                customerId: "c_lucas",
+                account: "wa_main",
+                name: "Lucas Oliveira · 巴西复购",
+                phone: "+55 11 98877-6655",
+                isGroup: false,
+                unread: 0,
+                pinned: false,
+                muted: false,
+                archived: false,
+                tags: ["复购老客", "语音偏好"],
+                tier: "A",
+                status: "converted",
+                lastMessageText: "[语音 0:14] 点击可一键转文字",
+                lastMessageSide: "in",
+                lastMessageAt: nowMs - 2 * hour,
+                avatarUrl: ""
+            ),
+            ChatSummary(
+                chatId: "393471122334@c.us",
+                customerId: "c_elena",
+                account: "wa_main",
+                name: "Elena Rossi · 米兰买手店",
+                phone: "+39 347 112 2334",
+                isGroup: false,
+                unread: 1,
+                pinned: false,
+                muted: false,
+                archived: false,
+                tags: ["样品好评", "待首单"],
+                tier: "B",
+                status: "organic",
+                lastMessageText: "The matte finish looks amazing in person! What is the MOQ for custom logo?",
+                lastMessageSide: "in",
+                lastMessageAt: nowMs - 5 * hour,
+                avatarUrl: ""
+            ),
+            ChatSummary(
+                chatId: "971504455667@c.us",
+                customerId: "c_ahmed",
+                account: "wa_main",
+                name: "Ahmed Al-Mansoor · 迪拜代理",
+                phone: "+971 50 445 5667",
+                isGroup: false,
+                unread: 0,
+                pinned: false,
+                muted: true,
+                archived: false,
+                tags: ["中东经销"],
+                tier: "B",
+                status: "organic",
+                lastMessageText: "Let's review the updated catalog next Monday.",
+                lastMessageSide: "out",
+                lastMessageAt: nowMs - 26 * hour,
+                avatarUrl: ""
+            ),
+            ChatSummary(
+                chatId: "447700900412@c.us",
+                customerId: "c_liam",
+                account: "wa_main",
+                name: "Liam O'Connor · Meta广告线索",
+                phone: "+44 7700 900412",
+                isGroup: false,
+                unread: 0,
+                pinned: false,
+                muted: false,
+                archived: false,
+                tags: ["Meta广告", "新线索"],
+                tier: "C",
+                status: "organic",
+                lastMessageText: "Hi, saw your reel on Instagram. Do you ship to London?",
+                lastMessageSide: "in",
+                lastMessageAt: nowMs - 30 * hour,
+                avatarUrl: ""
+            ),
+        ]
+
+        self.groupChats = [
+            ChatSummary(
+                chatId: "120363044118822@g.us",
+                customerId: "g_factory",
+                account: "wa_main",
+                name: "深圳工厂出货协同群",
+                phone: "",
+                isGroup: true,
+                unread: 2,
+                pinned: true,
+                muted: false,
+                archived: false,
+                tags: ["内部协同"],
+                tier: "",
+                status: "",
+                lastMessageText: "陈厂长：Sofia 这批500件外箱贴标已完成，下午4点装车",
+                lastMessageSide: "in",
+                lastMessageAt: nowMs - 9 * min,
+                avatarUrl: ""
+            ),
+            ChatSummary(
+                chatId: "120363099227744@g.us",
+                customerId: "g_sofia_deal",
+                account: "wa_main",
+                name: "Sofia 500件大单三方群",
+                phone: "",
+                isGroup: true,
+                unread: 1,
+                pinned: false,
+                muted: false,
+                archived: false,
+                tags: ["大单专项"],
+                tier: "",
+                status: "",
+                lastMessageText: "Sofia: Could we add 50 spare gift boxes into the same shipment?",
+                lastMessageSide: "in",
+                lastMessageAt: nowMs - 48 * min,
+                avatarUrl: ""
+            ),
+            ChatSummary(
+                chatId: "120363011884455@g.us",
+                customerId: "g_us_wh",
+                account: "wa_main",
+                name: "美西海外仓补货通知群",
+                phone: "",
+                isGroup: true,
+                unread: 0,
+                pinned: false,
+                muted: true,
+                archived: false,
+                tags: ["仓储"],
+                tier: "",
+                status: "",
+                lastMessageText: "仓储系统：LAX-02 货柜已完成入库上架 1,200 件",
+                lastMessageSide: "in",
+                lastMessageAt: nowMs - 18 * hour,
+                avatarUrl: ""
+            ),
+        ]
+
+        self.notesByChat = [
+            "5215512345678@c.us": "墨西哥城连锁美妆采购负责人，偏好西语沟通，重点关注清关包税与交期稳定性。历史已下过 100 件试单，对包装质感很满意。",
+            "13105559821@c.us": "洛杉矶独立站卖家，每周稳定出 200-300 单，要求打包前发实拍核对。",
+            "5511988776655@c.us": "圣保罗批发商，习惯发葡语语音条，成交干脆。",
+            "393471122334@c.us": "米兰线下精品店，对定制 Logo 起订量敏感。",
+        ]
+
+        self.languageByChat = [
+            "5215512345678@c.us": "西班牙语 (es-MX)",
+            "13105559821@c.us": "英语 (en-US)",
+            "5511988776655@c.us": "葡萄牙语 (pt-BR)",
+            "393471122334@c.us": "英语 (en-EU)",
+            "971504455667@c.us": "英语 (en-AE)",
+            "447700900412@c.us": "英语 (en-GB)",
+        ]
+
+        self.countryByChat = [
+            "5215512345678@c.us": "墨西哥 · UTC-6",
+            "13105559821@c.us": "美国西部 · UTC-8",
+            "5511988776655@c.us": "巴西 · UTC-3",
+            "393471122334@c.us": "意大利 · UTC+1",
+            "971504455667@c.us": "阿联酋 · UTC+4",
+            "447700900412@c.us": "英国 · UTC+0",
+        ]
+
+        self.tasksByCustomer = [
+            "c_sofia": [
+                FollowupTask(id: "t1", customerId: "c_sofia", title: "发 500 件含墨城空派双清阶梯报价 PDF", due: "今天 18:00", done: false),
+                FollowupTask(id: "t2", customerId: "c_sofia", title: "确认定制贴标 AI 设计稿尺寸", due: "明天 11:00", done: false),
+            ],
+            "c_marcus": [
+                FollowupTask(id: "t3", customerId: "c_marcus", title: "发 DHL 揽收单号并同步预计签收日", due: "今天 19:30", done: false),
+            ],
+            "c_elena": [
+                FollowupTask(id: "t4", customerId: "c_elena", title: "发 200 件小批 Logo 定制方案促成首单", due: "明天 15:00", done: false),
+            ],
+        ]
+
+        self.messagesByChat = [
+            "5215512345678@c.us": [
+                ChatMessage(
+                    id: "m_s1", waId: "wa_s1", chatId: "5215512345678@c.us", account: "wa_main",
+                    side: "in", type: "text",
+                    text: "Hola! Ya recibimos las 100 muestras, a nuestros clientes les encantó el empaque.",
+                    translation: "你好！我们已经收到 100 件样品了，我们的客户非常喜欢这个包装质感。",
+                    translatedTo: "zh", senderName: "Sofia Martinez", senderPhone: "5215512345678",
+                    quotedId: "", quotedText: "", status: "read", hasMedia: false, media: nil,
+                    timestampMs: nowMs - 42 * min, at: ""
+                ),
+                ChatMessage(
+                    id: "m_s2", waId: "wa_s2", chatId: "5215512345678@c.us", account: "wa_main",
+                    side: "out", type: "text",
+                    text: "¡Qué alegría escuchar eso, Sofia! Ya tenemos lista la línea de producción si desean avanzar con el lote formal.",
+                    translation: "太开心听到这个反馈了，Sofia！如果准备推进正式大货，我们产线已经随时待命。",
+                    translatedTo: "zh", senderName: "", senderPhone: "",
+                    quotedId: "m_s1", quotedText: "Hola! Ya recibimos las 100 muestras...", status: "read", hasMedia: false, media: nil,
+                    timestampMs: nowMs - 36 * min, at: ""
+                ),
+                ChatMessage(
+                    id: "m_s3", waId: "wa_s3", chatId: "5215512345678@c.us", account: "wa_main",
+                    side: "in", type: "image",
+                    text: "Queremos este mismo tono verde esmeralda con caja rígida.",
+                    translation: "我们要这种一样的祖母绿色配硬质礼盒。",
+                    translatedTo: "zh", senderName: "Sofia Martinez", senderPhone: "5215512345678",
+                    quotedId: "", quotedText: "", status: "read", hasMedia: true,
+                    media: ChatMediaInfo(mime: "image/jpeg", filename: "emerald-box-ref.jpg", kind: "image"),
+                    timestampMs: nowMs - 11 * min, at: ""
+                ),
+                ChatMessage(
+                    id: "m_s4", waId: "wa_s4", chatId: "5215512345678@c.us", account: "wa_main",
+                    side: "in", type: "audio",
+                    text: "",
+                    translation: "",
+                    translatedTo: "", senderName: "Sofia Martinez", senderPhone: "5215512345678",
+                    quotedId: "", quotedText: "", status: "read", hasMedia: true,
+                    media: ChatMediaInfo(mime: "audio/ogg", filename: "voice-0018.ogg", kind: "audio"),
+                    timestampMs: nowMs - 7 * min, at: ""
+                ),
+                ChatMessage(
+                    id: "m_s5", waId: "wa_s5", chatId: "5215512345678@c.us", account: "wa_main",
+                    side: "in", type: "text",
+                    text: "¿Cuál es el mejor precio para 500 unidades con envío a CDMX? Si el precio funciona cerramos hoy mismo.",
+                    translation: "500 件发到墨西哥城的最低含运费报价是多少？价格合适的话我们今天就能敲定。",
+                    translatedTo: "zh", senderName: "Sofia Martinez", senderPhone: "5215512345678",
+                    quotedId: "", quotedText: "", status: "delivered", hasMedia: false, media: nil,
+                    timestampMs: nowMs - 4 * min, at: ""
+                ),
+            ],
+            "13105559821@c.us": [
+                ChatMessage(
+                    id: "m_m1", waId: "wa_m1", chatId: "13105559821@c.us", account: "wa_main",
+                    side: "out", type: "image",
+                    text: "All 240 units packed and labeled for Los Angeles — attaching carton inspection photo.",
+                    translation: "发往洛杉矶的 240 件已全部打包贴标，附上外箱质检实拍。",
+                    translatedTo: "zh", senderName: "", senderPhone: "",
+                    quotedId: "", quotedText: "", status: "read", hasMedia: true,
+                    media: ChatMediaInfo(mime: "image/jpeg", filename: "dhl-cartons-240.jpg", kind: "image"),
+                    timestampMs: nowMs - 40 * min, at: ""
+                ),
+                ChatMessage(
+                    id: "m_m2", waId: "wa_m2", chatId: "13105559821@c.us", account: "wa_main",
+                    side: "in", type: "text",
+                    text: "Got the photo! Can you double check if DHL picked it up today?",
+                    translation: "收到照片了！麻烦帮忙二次确认一下 DHL 今天有没有揽收？",
+                    translatedTo: "zh", senderName: "Marcus Vance", senderPhone: "13105559821",
+                    quotedId: "m_m1", quotedText: "All 240 units packed and labeled...", status: "read", hasMedia: false, media: nil,
+                    timestampMs: nowMs - 22 * min, at: ""
+                ),
+            ],
+            "5511988776655@c.us": [
+                ChatMessage(
+                    id: "m_l1", waId: "wa_l1", chatId: "5511988776655@c.us", account: "wa_main",
+                    side: "in", type: "audio",
+                    text: "",
+                    translation: "",
+                    translatedTo: "", senderName: "Lucas Oliveira", senderPhone: "5511988776655",
+                    quotedId: "", quotedText: "", status: "read", hasMedia: true,
+                    media: ChatMediaInfo(mime: "audio/ogg", filename: "pt-voice-0014.ogg", kind: "audio"),
+                    timestampMs: nowMs - 2 * hour, at: ""
+                ),
+            ],
+            "393471122334@c.us": [
+                ChatMessage(
+                    id: "m_e1", waId: "wa_e1", chatId: "393471122334@c.us", account: "wa_main",
+                    side: "in", type: "text",
+                    text: "The matte finish looks amazing in person! What is the MOQ for custom logo?",
+                    translation: "实物哑光质感太惊艳了！定制我们自己的 Logo 起订量是多少？",
+                    translatedTo: "zh", senderName: "Elena Rossi", senderPhone: "393471122334",
+                    quotedId: "", quotedText: "", status: "read", hasMedia: false, media: nil,
+                    timestampMs: nowMs - 5 * hour, at: ""
+                ),
+            ],
+            "971504455667@c.us": [
+                ChatMessage(
+                    id: "m_a1", waId: "wa_a1", chatId: "971504455667@c.us", account: "wa_main",
+                    side: "out", type: "text",
+                    text: "Let's review the updated catalog next Monday.",
+                    translation: "我们下周一一起过一下新版产品目录。",
+                    translatedTo: "zh", senderName: "", senderPhone: "",
+                    quotedId: "", quotedText: "", status: "delivered", hasMedia: false, media: nil,
+                    timestampMs: nowMs - 26 * hour, at: ""
+                ),
+            ],
+            "447700900412@c.us": [
+                ChatMessage(
+                    id: "m_li1", waId: "wa_li1", chatId: "447700900412@c.us", account: "wa_main",
+                    side: "in", type: "text",
+                    text: "Hi, saw your reel on Instagram. Do you ship to London?",
+                    translation: "你好，在 Instagram 看到你们短视频，支持发伦敦吗？",
+                    translatedTo: "zh", senderName: "Liam O'Connor", senderPhone: "447700900412",
+                    quotedId: "", quotedText: "", status: "read", hasMedia: false, media: nil,
+                    timestampMs: nowMs - 30 * hour, at: ""
+                ),
+            ],
+            "120363044118822@g.us": [
+                ChatMessage(
+                    id: "m_gf1", waId: "wa_gf1", chatId: "120363044118822@g.us", account: "wa_main",
+                    side: "in", type: "text",
+                    text: "今天美西和墨城两票货的报关单已出，仓库核对箱数。",
+                    translation: "", translatedTo: "", senderName: "物流-小王", senderPhone: "",
+                    quotedId: "", quotedText: "", status: "read", hasMedia: false, media: nil,
+                    timestampMs: nowMs - 25 * min, at: ""
+                ),
+                ChatMessage(
+                    id: "m_gf2", waId: "wa_gf2", chatId: "120363044118822@g.us", account: "wa_main",
+                    side: "in", type: "image",
+                    text: "Sofia 这批 500 件外箱贴标已完成，下午 4 点装车发机场。",
+                    translation: "", translatedTo: "", senderName: "陈厂长", senderPhone: "",
+                    quotedId: "", quotedText: "", status: "read", hasMedia: true,
+                    media: ChatMediaInfo(mime: "image/jpeg", filename: "factory-pallet-check.jpg", kind: "image"),
+                    timestampMs: nowMs - 9 * min, at: ""
+                ),
+            ],
+            "120363099227744@g.us": [
+                ChatMessage(
+                    id: "m_gs1", waId: "wa_gs1", chatId: "120363099227744@g.us", account: "wa_main",
+                    side: "in", type: "text",
+                    text: "Could we add 50 spare gift boxes into the same shipment?",
+                    translation: "这一票货里能不能顺便多放 50 个备用礼盒？",
+                    translatedTo: "zh", senderName: "Sofia Martinez", senderPhone: "",
+                    quotedId: "", quotedText: "", status: "read", hasMedia: false, media: nil,
+                    timestampMs: nowMs - 48 * min, at: ""
+                ),
+            ],
+            "120363011884455@g.us": [
+                ChatMessage(
+                    id: "m_gu1", waId: "wa_gu1", chatId: "120363011884455@g.us", account: "wa_main",
+                    side: "in", type: "text",
+                    text: "LAX-02 货柜已完成入库上架 1,200 件，可正常派单。",
+                    translation: "", translatedTo: "", senderName: "仓储系统", senderPhone: "",
+                    quotedId: "", quotedText: "", status: "read", hasMedia: false, media: nil,
+                    timestampMs: nowMs - 18 * hour, at: ""
+                ),
+            ],
+        ]
+    }
+
+    func listDirect(search: String) -> [ChatSummary] {
+        sortAndFilter(directChats, search: search)
+    }
+
+    func listGroups(search: String) -> [ChatSummary] {
+        sortAndFilter(groupChats, search: search)
+    }
+
+    var directUnreadTotal: Int { directChats.reduce(0) { $0 + $1.unread } }
+    var groupUnreadTotal: Int { groupChats.reduce(0) { $0 + $1.unread } }
+
+    func chat(for chatId: String) -> ChatSummary? {
+        directChats.first(where: { $0.chatId == chatId }) ?? groupChats.first(where: { $0.chatId == chatId })
+    }
+
+    func messages(for chatId: String) -> [ChatMessage] {
+        messagesByChat[chatId] ?? []
+    }
+
+    func customerDetail(for chatId: String) -> CustomerDetailProfile? {
+        guard let c = chat(for: chatId) else { return nil }
+        return CustomerDetailProfile(
+            chat: c,
+            notes: notesByChat[chatId] ?? "",
+            engagement: "open",
+            customerLanguage: languageByChat[chatId] ?? "英语 (en-US)",
+            countryLabel: countryByChat[chatId] ?? "海外客户",
+            tasks: tasksByCustomer[c.customerId] ?? []
+        )
+    }
+
+    func markRead(chatId: String) {
+        mutateChat(chatId) { $0.unread = 0 }
+    }
+
+    func toggleUnread(chatId: String) {
+        mutateChat(chatId) { $0.unread = $0.unread > 0 ? 0 : 1 }
+    }
+
+    func togglePinned(chatId: String) {
+        mutateChat(chatId) { $0.pinned.toggle() }
+    }
+
+    func toggleMuted(chatId: String) {
+        mutateChat(chatId) { $0.muted.toggle() }
+    }
+
+    @discardableResult
+    func appendOutgoing(chatId: String, text: String, chinesePreview: String = "", quoted: ChatMessage? = nil) -> ChatMessage {
+        let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
+        let msg = ChatMessage(
+            id: "m_out_\(UUID().uuidString.prefix(8))",
+            waId: "wa_out_\(nowMs)",
+            chatId: chatId,
+            account: "wa_main",
+            side: "out",
+            type: "text",
+            text: text,
+            translation: chinesePreview,
+            translatedTo: chinesePreview.isEmpty ? "" : "zh",
+            senderName: "",
+            senderPhone: "",
+            quotedId: quoted?.id ?? "",
+            quotedText: quoted.map { $0.text.isEmpty ? "[媒体消息]" : String($0.text.prefix(80)) } ?? "",
+            status: "sent",
+            hasMedia: false,
+            media: nil,
+            timestampMs: nowMs,
+            at: ""
+        )
+        messagesByChat[chatId, default: []].append(msg)
+        mutateChat(chatId) {
+            $0.lastMessageText = text
+            $0.lastMessageSide = "out"
+            $0.lastMessageAt = nowMs
+            $0.unread = 0
+        }
+        return msg
+    }
+
+    func markMessageDelivered(chatId: String, messageId: String) {
+        guard var list = messagesByChat[chatId], let idx = list.firstIndex(where: { $0.id == messageId }) else { return }
+        list[idx].status = "read"
+        messagesByChat[chatId] = list
+    }
+
+    func revokeMessage(chatId: String, messageId: String) {
+        guard var list = messagesByChat[chatId], let idx = list.firstIndex(where: { $0.id == messageId }) else { return }
+        list[idx].text = "已撤回一条消息"
+        list[idx].translation = ""
+        list[idx].status = "revoked"
+        messagesByChat[chatId] = list
+    }
+
+    func transcribeVoice(chatId: String, messageId: String) -> ChatMessage? {
+        guard var list = messagesByChat[chatId], let idx = list.firstIndex(where: { $0.id == messageId }) else { return nil }
+        if chatId.hasPrefix("52155") {
+            list[idx].text = "Hola, necesitamos asegurar que las 500 cajas lleguen antes del 15 del próximo mes para nuestra campaña."
+            list[idx].translation = "你好，我们需要确保这 500 套在下个月 15 号之前送达，赶上我们的促销活动。"
+        } else {
+            list[idx].text = "Oi! Pode repetir o mesmo pedido do mês passado, 300 unidades na cor preta por favor."
+            list[idx].translation = "嗨！麻烦照上个月的订单再补一单，300 件黑色款谢谢。"
+        }
+        list[idx].translatedTo = "zh"
+        messagesByChat[chatId] = list
+        return list[idx]
+    }
+
+    func translateDraft(chinese: String, chatId: String) -> OutboundTranslationPreview {
+        let lang = languageByChat[chatId] ?? "英语 (en-US)"
+        let clean = chinese.trimmingCharacters(in: .whitespacesAndNewlines)
+        let isSpanish = lang.contains("西班牙")
+        let isPortuguese = lang.contains("葡萄")
+
+        if isSpanish {
+            return OutboundTranslationPreview(
+                sourceChinese: clean,
+                targetLanguage: lang,
+                foreignText: "¡Hola! Para 500 unidades con envío DDP a CDMX, el mejor precio es de $18.20 USD por unidad (entrega estimada en 6–8 días hábiles). ¿Te envío la factura proforma ahora?",
+                backTranslation: "你好！500 件双清包税送到墨西哥城的最低价是 18.20 美元/件（预计 6–8 个工作日送达）。需要我现在把形式发票发你吗？",
+                originLabel: "AI 译文预览（已按「\(clean.prefix(24))」润色）"
+            )
+        } else if isPortuguese {
+            return OutboundTranslationPreview(
+                sourceChinese: clean,
+                targetLanguage: lang,
+                foreignText: "Perfeito, Lucas! Já reservei as 300 unidades pretas com o mesmo preço especial do último pedido. Podemos despachar em 4 dias úteis.",
+                backTranslation: "没问题 Lucas！已经按上次优惠价帮你预留了 300 件黑色款，4 个工作日内可发出。",
+                originLabel: "AI 译文预览（已按「\(clean.prefix(24))」润色）"
+            )
+        }
+        return OutboundTranslationPreview(
+            sourceChinese: clean,
+            targetLanguage: lang,
+            foreignText: "Hi! Confirmed with our warehouse — your order is scheduled for DHL pickup today and I will share the live tracking number as soon as it scans.",
+            backTranslation: "你好！已和仓库确认，你的包裹安排今天 DHL 揽收，一扫描出单号我马上发你。",
+            originLabel: "AI 译文预览（已按「\(clean.prefix(24))」润色）"
+        )
+    }
+
+    func rewriteOptions(draft: String, chatId: String) -> [AIRewriteOption] {
+        let lang = languageByChat[chatId] ?? "英语 (en-US)"
+        let isSpanish = lang.contains("西班牙")
+        if isSpanish {
+            return [
+                AIRewriteOption(
+                    id: "rw1",
+                    strategy: "专业透明报价",
+                    badge: "推荐",
+                    foreignText: "Hola Sofia, para 500 unidades en verde esmeralda con caja rígida, nuestro mejor precio DDP a CDMX es de $18.20 USD/u. Podemos iniciar producción mañana mismo.",
+                    backTranslation: "你好 Sofia，500 件祖母绿配硬盒双清到墨城最低价 18.20 美元/件，明天即可安排排产。"
+                ),
+                AIRewriteOption(
+                    id: "rw2",
+                    strategy: "温柔体贴跟进",
+                    badge: "亲和力",
+                    foreignText: "¡Gracias por confiar en nosotros, Sofia! Para apoyar tu campaña del próximo mes, te dejo las 500 unidades a $18.20 USD/u con envío asegurado puerta a puerta.",
+                    backTranslation: "感谢信任 Sofia！为了配合你下个月的活动，500 件给你做到 18.20 美元/件含门到门保价配送。"
+                ),
+                AIRewriteOption(
+                    id: "rw3",
+                    strategy: "阶梯加量促单",
+                    badge: "提客单",
+                    foreignText: "Hola Sofia: 500 u. = $18.20/u; si subimos a 800 u. puedo bajarte a $17.40/u e incluir las 50 cajas de repuesto sin costo adicional.",
+                    backTranslation: "你好 Sofia：500 件 18.20 美元/件；如果加到 800 件可以给到 17.40 美元/件，并免费加送 50 个备用礼盒。"
+                ),
+            ]
+        }
+        return [
+            AIRewriteOption(
+                id: "rw1",
+                strategy: "干脆高效回复",
+                badge: "推荐",
+                foreignText: "Hi! Just verified with our shipping team — DHL is picking up your batch at 4:00 PM today, and I'll send the tracking link right after.",
+                backTranslation: "你好！刚跟出货组核实过，DHL 今天下午 4 点来揽收这批货，扫完单我立刻发你追踪链接。"
+            ),
+            AIRewriteOption(
+                id: "rw2",
+                strategy: "热情顾问式",
+                badge: "建立信任",
+                foreignText: "Thanks for checking in! Everything passed our QC check cleanly. DHL pickup is locked for today, and I'll monitor transit all the way to your door.",
+                backTranslation: "感谢询问！质检已全部通过，今天已锁定 DHL 揽收，运输全程我都会帮你盯到签收。"
+            ),
+            AIRewriteOption(
+                id: "rw3",
+                strategy: "顺带推进复购",
+                badge: "促下一单",
+                foreignText: "Confirmed for today's DHL pickup! By the way, if you need next week's restock batch reserved early, just let me know the count.",
+                backTranslation: "确认今天 DHL 揽收！顺便问下，如果下周补货批次需要提前锁库存，随时告诉我数量。"
+            ),
+        ]
+    }
+
+    func updateCustomer(chatId: String, name: String, tier: String, status: String, tags: [String], notes: String) {
+        mutateChat(chatId) {
+            if !name.isEmpty { $0.name = name }
+            $0.tier = tier
+            $0.status = status
+            $0.tags = tags
+        }
+        notesByChat[chatId] = notes
+    }
+
+    func addTask(customerId: String, title: String, due: String) {
+        let task = FollowupTask(
+            id: "t_\(UUID().uuidString.prefix(6))",
+            customerId: customerId,
+            title: title,
+            due: due.isEmpty ? "明天 10:00" : due,
+            done: false
+        )
+        tasksByCustomer[customerId, default: []].insert(task, at: 0)
+    }
+
+    func toggleTask(customerId: String, taskId: String) {
+        guard var list = tasksByCustomer[customerId], let idx = list.firstIndex(where: { $0.id == taskId }) else { return }
+        list[idx].done.toggle()
+        tasksByCustomer[customerId] = list
+    }
+
+    func simulateIncomingMessage() -> InAppPushBanner {
+        let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
+        let chatId = "393471122334@c.us"
+        let msg = ChatMessage(
+            id: "m_sim_\(UUID().uuidString.prefix(8))",
+            waId: "wa_sim_\(nowMs)",
+            chatId: chatId,
+            account: "wa_main",
+            side: "in",
+            type: "text",
+            text: "Hi! If MOQ is 200 pcs with embossed logo, we can place the deposit this afternoon!",
+            translation: "你好！如果压印 Logo 起订量是 200 件的话，我们今天下午就可以付定金！",
+            translatedTo: "zh",
+            senderName: "Elena Rossi",
+            senderPhone: "393471122334",
+            quotedId: "",
+            quotedText: "",
+            status: "delivered",
+            hasMedia: false,
+            media: nil,
+            timestampMs: nowMs,
+            at: ""
+        )
+        messagesByChat[chatId, default: []].append(msg)
+        mutateChat(chatId) {
+            $0.unread += 1
+            $0.lastMessageText = msg.text
+            $0.lastMessageSide = "in"
+            $0.lastMessageAt = nowMs
+        }
+        return InAppPushBanner(
+            chatId: chatId,
+            isGroup: false,
+            title: "Elena Rossi · 米兰买手店",
+            body: "如果压印 Logo 起订量是 200 件，我们今天下午就可以付定金！"
+        )
+    }
+
+    private func mutateChat(_ chatId: String, _ body: (inout ChatSummary) -> Void) {
+        if let idx = directChats.firstIndex(where: { $0.chatId == chatId }) {
+            body(&directChats[idx])
+        } else if let idx = groupChats.firstIndex(where: { $0.chatId == chatId }) {
+            body(&groupChats[idx])
+        }
+    }
+
+    private func sortAndFilter(_ list: [ChatSummary], search: String) -> [ChatSummary] {
+        let q = search.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let filtered = q.isEmpty ? list : list.filter {
+            $0.name.lowercased().contains(q)
+                || $0.phone.lowercased().contains(q)
+                || $0.lastMessageText.lowercased().contains(q)
+                || $0.tags.contains(where: { $0.lowercased().contains(q) })
+        }
+        return filtered.sorted { a, b in
+            if a.pinned != b.pinned { return a.pinned && !b.pinned }
+            return a.lastMessageAt > b.lastMessageAt
+        }
+    }
+}

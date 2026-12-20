@@ -57,4 +57,51 @@ final class MobileAPITests: XCTestCase {
         XCTAssertEqual(decoded.chats.first?.name, "VIP Client")
         XCTAssertEqual(decoded.chats.first?.pinned, true)
     }
+
+    @MainActor
+    func testMockWorkspaceStoreSeparatesDirectAndGroupsAndSupportsInteractiveMutations() {
+        let store = MockWorkspaceStore()
+        let direct = store.listDirect(search: "")
+        let groups = store.listGroups(search: "")
+        XCTAssertEqual(direct.count, 6)
+        XCTAssertEqual(groups.count, 3)
+        XCTAssertTrue(direct.allSatisfy { !$0.isGroup })
+        XCTAssertTrue(groups.allSatisfy { $0.isGroup })
+
+        // Verify outbound translation preview and 3 AI rewrite strategies
+        let sofiaId = "5215512345678@c.us"
+        let preview = store.translateDraft(chinese: "500件包税18.2美元", chatId: sofiaId)
+        XCTAssertFalse(preview.foreignText.isEmpty)
+        XCTAssertFalse(preview.backTranslation.isEmpty)
+
+        let options = store.rewriteOptions(draft: "", chatId: sofiaId)
+        XCTAssertEqual(options.count, 3)
+
+        // Verify sending outgoing message clears unread and appends chronologically
+        let beforeCount = store.messages(for: sofiaId).count
+        let sent = store.appendOutgoing(chatId: sofiaId, text: preview.foreignText, chinesePreview: preview.backTranslation)
+        XCTAssertEqual(store.messages(for: sofiaId).count, beforeCount + 1)
+        XCTAssertEqual(store.chat(for: sofiaId)?.unread, 0)
+        store.revokeMessage(chatId: sofiaId, messageId: sent.id)
+        XCTAssertEqual(store.messages(for: sofiaId).last?.status, "revoked")
+
+        // Verify voice transcription populates both original text and Chinese translation
+        let transcribed = store.transcribeVoice(chatId: sofiaId, messageId: "m_s4")
+        XCTAssertNotNil(transcribed)
+        XCTAssertFalse(transcribed?.text.isEmpty ?? true)
+        XCTAssertFalse(transcribed?.translation.isEmpty ?? true)
+
+        // Verify customer card update & follow-up task creation
+        store.updateCustomer(chatId: sofiaId, name: "Sofia VIP", tier: "S", status: "converted", tags: ["VIP"], notes: "Confirmed 500 pcs")
+        store.addTask(customerId: "c_sofia", title: "发形式发票", due: "今天 20:00")
+        let detail = store.customerDetail(for: sofiaId)
+        XCTAssertEqual(detail?.chat.name, "Sofia VIP")
+        XCTAssertEqual(detail?.chat.status, "converted")
+        XCTAssertTrue(detail?.tasks.contains(where: { $0.title == "发形式发票" }) ?? false)
+
+        // Verify simulated incoming message raises unread count and yields banner
+        let banner = store.simulateIncomingMessage()
+        XCTAssertEqual(banner.chatId, "393471122334@c.us")
+        XCTAssertGreaterThan(store.chat(for: banner.chatId)?.unread ?? 0, 0)
+    }
 }

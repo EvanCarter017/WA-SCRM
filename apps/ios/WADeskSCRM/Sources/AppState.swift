@@ -8,7 +8,9 @@ import UserNotifications
 final class AppState {
     let api: MobileAPIClient
     private let keychain: KeychainStore
+    let mockStore = MockWorkspaceStore()
 
+    var isDemoMode: Bool = false
     var session: StoredSession?
     var directChats: [ChatSummary] = []
     var groupChats: [ChatSummary] = []
@@ -17,7 +19,9 @@ final class AppState {
     var versionInfo: MobileVersionInfo?
     var apnsToken: String?
     var pushRegistered: Bool = false
+    var selectedTab: Int = 0
     var pendingDeepLinkChatId: String?
+    var activeBanner: InAppPushBanner?
     var isBusy: Bool = false
     var errorMessage: String?
 
@@ -35,7 +39,7 @@ final class AppState {
         NotificationCenter.default.addObserver(forName: .waDeskDidOpenChatFromPush, object: nil, queue: .main) { [weak self] note in
             guard let chatId = note.userInfo?["chatId"] as? String else { return }
             Task { @MainActor [weak self] in
-                self?.pendingDeepLinkChatId = chatId
+                self?.openChatFromPush(chatId)
             }
         }
     }
@@ -45,12 +49,33 @@ final class AppState {
     }
 
     func bootstrap() async {
+        if ProcessInfo.processInfo.arguments.contains("--demo-mode") {
+            enterDemoMode()
+            return
+        }
         if let session {
             await api.configure(token: session.token, site: session.site)
             await refreshAllChats()
             await requestPushPermissionAndRegister()
         }
         versionInfo = try? await api.checkVersion(currentVersion: appVersion)
+    }
+
+    func enterDemoMode() {
+        isDemoMode = true
+        errorMessage = nil
+        session = StoredSession(token: "demo_token", site: "demo", username: "yang", displayName: "Yang · 演示客服")
+        versionInfo = MobileVersionInfo(
+            platform: "ios",
+            latestVersion: appVersion,
+            minSupportedVersion: "0.1.0",
+            buildNumber: 1,
+            releaseNotes: "离线交互验收模式（Mock 真实业务场景）",
+            installUrl: "",
+            forceUpdate: false,
+            updateAvailable: false
+        )
+        syncFromMockStore()
     }
 
     func login(username: String, password: String) async {
@@ -61,6 +86,7 @@ final class AppState {
             let res = try await api.login(username: username.trimmingCharacters(in: .whitespacesAndNewlines), password: password)
             let stored = StoredSession(token: res.token, site: res.site, username: res.user.username, displayName: res.user.name)
             try keychain.saveSession(stored)
+            isDemoMode = false
             self.session = stored
             await refreshAllChats()
             await requestPushPermissionAndRegister()
@@ -70,18 +96,27 @@ final class AppState {
     }
 
     func logout() async {
-        await api.logout(deviceToken: apnsToken)
-        keychain.clearSession()
+        if !isDemoMode {
+            await api.logout(deviceToken: apnsToken)
+            keychain.clearSession()
+        }
+        isDemoMode = false
         session = nil
         directChats = []
         groupChats = []
         directUnreadCount = 0
         groupUnreadCount = 0
         pushRegistered = false
+        activeBanner = nil
+        selectedTab = 0
     }
 
     func refreshAllChats(search: String = "") async {
         guard session != nil else { return }
+        if isDemoMode {
+            syncFromMockStore(search: search)
+            return
+        }
         do {
             async let direct = api.fetchChats(tab: "all", query: search)
             async let groups = api.fetchChats(tab: "groups", query: search)
@@ -89,13 +124,79 @@ final class AppState {
             directChats = dRes.chats
             groupChats = gRes.chats
             directUnreadCount = dRes.directUnreadCount
-            groupUnreadCount = dRes.groupUnreadCount
+            groupUnreadCount = gRes.groupUnreadCount
             try? await UNUserNotificationCenter.current().setBadgeCount(dRes.directUnreadCount + dRes.groupUnreadCount)
         } catch let MobileAPIError.httpStatus(code, _) where code == 401 {
             await logout()
         } catch {
             errorMessage = error.localizedDescription
         }
+    }
+
+    func syncFromMockStore(search: String = "") {
+        directChats = mockStore.listDirect(search: search)
+        groupChats = mockStore.listGroups(search: search)
+        directUnreadCount = mockStore.directUnreadTotal
+        groupUnreadCount = mockStore.groupUnreadTotal
+    }
+
+    func togglePin(chatId: String) {
+        if isDemoMode {
+            mockStore.togglePinned(chatId: chatId)
+            syncFromMockStore()
+            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        }
+    }
+
+    func toggleUnread(chatId: String) {
+        if isDemoMode {
+            mockStore.toggleUnread(chatId: chatId)
+            syncFromMockStore()
+            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        }
+    }
+
+    func toggleMute(chatId: String) {
+        if isDemoMode {
+            mockStore.toggleMuted(chatId: chatId)
+            syncFromMockStore()
+            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        }
+    }
+
+    func markChatRead(chatId: String) {
+        if isDemoMode {
+            mockStore.markRead(chatId: chatId)
+            syncFromMockStore()
+        }
+    }
+
+    func triggerDemoIncomingPush() {
+        guard isDemoMode else { return }
+        let banner = mockStore.simulateIncomingMessage()
+        syncFromMockStore()
+        UINotificationFeedbackGenerator().notificationOccurred(.success)
+        activeBanner = banner
+        Task {
+            try? await Task.sleep(for: .seconds(5))
+            if activeBanner?.id == banner.id {
+                activeBanner = nil
+            }
+        }
+    }
+
+    func openChatFromPush(_ chatId: String) {
+        if groupChats.contains(where: { $0.chatId == chatId }) {
+            selectedTab = 1
+        } else {
+            selectedTab = 0
+        }
+        pendingDeepLinkChatId = chatId
+        activeBanner = nil
+    }
+
+    func chatById(_ chatId: String) -> ChatSummary? {
+        directChats.first(where: { $0.chatId == chatId }) ?? groupChats.first(where: { $0.chatId == chatId })
     }
 
     func requestPushPermissionAndRegister() async {
@@ -108,7 +209,7 @@ final class AppState {
 
     private func handleReceivedAPNsToken(_ token: String) async {
         apnsToken = token
-        guard session != nil else { return }
+        guard session != nil, !isDemoMode else { return }
         #if DEBUG
         let env = "sandbox"
         #else

@@ -33,19 +33,19 @@ public struct ChatSummary: Codable, Sendable, Identifiable, Hashable {
     public let chatId: String
     public let customerId: String
     public let account: String
-    public let name: String
+    public var name: String
     public let phone: String
     public let isGroup: Bool
-    public let unread: Int
-    public let pinned: Bool
-    public let muted: Bool
-    public let archived: Bool
-    public let tags: [String]
-    public let tier: String
-    public let status: String
-    public let lastMessageText: String
-    public let lastMessageSide: String
-    public let lastMessageAt: Int64
+    public var unread: Int
+    public var pinned: Bool
+    public var muted: Bool
+    public var archived: Bool
+    public var tags: [String]
+    public var tier: String
+    public var status: String
+    public var lastMessageText: String
+    public var lastMessageSide: String
+    public var lastMessageAt: Int64
     public let avatarUrl: String
 }
 
@@ -73,14 +73,14 @@ public struct ChatMessage: Codable, Sendable, Identifiable, Hashable {
     public let account: String
     public let side: String
     public let type: String
-    public let text: String
-    public let translation: String
-    public let translatedTo: String
+    public var text: String
+    public var translation: String
+    public var translatedTo: String
     public let senderName: String
     public let senderPhone: String
     public let quotedId: String
     public let quotedText: String
-    public let status: String
+    public var status: String
     public let hasMedia: Bool
     public let media: ChatMediaInfo?
     public let timestampMs: Int64
@@ -93,6 +93,55 @@ public struct ChatMessagesResponse: Codable, Sendable {
     public let hasMore: Bool
     public let nextCursor: Int64?
     public let lastEventSeq: Int
+}
+
+public struct FollowupTask: Codable, Sendable, Identifiable, Hashable {
+    public let id: String
+    public let customerId: String
+    public var title: String
+    public var due: String
+    public var done: Bool
+}
+
+public struct CustomerDetailProfile: Sendable, Equatable {
+    public var chat: ChatSummary
+    public var notes: String
+    public var engagement: String
+    public var customerLanguage: String
+    public var countryLabel: String
+    public var tasks: [FollowupTask]
+}
+
+public struct AIRewriteOption: Identifiable, Sendable, Equatable {
+    public let id: String
+    public let strategy: String
+    public let badge: String
+    public let foreignText: String
+    public let backTranslation: String
+}
+
+public struct OutboundTranslationPreview: Sendable, Equatable {
+    public let sourceChinese: String
+    public let targetLanguage: String
+    public let foreignText: String
+    public let backTranslation: String
+    public let originLabel: String
+}
+
+public struct QuickScriptItem: Identifiable, Sendable, Equatable {
+    public let id: String
+    public let category: String
+    public let title: String
+    public let foreignText: String
+    public let chineseHint: String
+}
+
+public struct InAppPushBanner: Identifiable, Sendable, Equatable {
+    public let id = UUID()
+    public let chatId: String
+    public let isGroup: Bool
+    public let title: String
+    public let body: String
 }
 
 public struct StoredSession: Codable, Sendable, Equatable {

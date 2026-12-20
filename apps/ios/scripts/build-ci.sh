@@ -11,7 +11,7 @@ export PATH="$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
 
 cd "$IOS_DIR"
 
-echo "==> [1/3] Generating Xcode project via XcodeGen"
+echo "==> [1/4] Generating Xcode project via XcodeGen"
 xcodegen --version
 xcodegen generate --spec "$IOS_DIR/project.yml"
 
@@ -20,8 +20,26 @@ TEAM_ID="${APPLE_TEAM_ID:-}"
 MARKETING_VER="${IOS_MARKETING_VERSION:-0.1.0}"
 BUILD_NUM="${IOS_BUILD_NUMBER:-${GITHUB_RUN_NUMBER:-1}}"
 
+pick_iphone_sim_id() {
+  python3 - <<'PY'
+import json, subprocess, sys
+try:
+    out = subprocess.check_output(["xcrun", "simctl", "list", "devices", "available", "-j"], text=True)
+    data = json.loads(out)
+    for runtime, devices in sorted(data.get("devices", {}).items(), reverse=True):
+        if "iOS" not in runtime:
+            continue
+        for dev in devices:
+            if dev.get("isAvailable") and "iPhone" in dev.get("name", ""):
+                print(dev["udid"])
+                sys.exit(0)
+except Exception:
+    pass
+PY
+}
+
 if [[ "$MODE" == "verify" ]]; then
-  echo "==> [2/3] Compiling WADeskSCRM for real iOS device SDK (iphoneos, unsigned CI check)"
+  echo "==> [2/4] Compiling WADeskSCRM for real iOS device SDK (iphoneos, unsigned CI check)"
   xcodebuild build \
     -project "$IOS_DIR/WADeskSCRM.xcodeproj" \
     -scheme WADeskSCRM \
@@ -35,7 +53,7 @@ if [[ "$MODE" == "verify" ]]; then
     CODE_SIGN_IDENTITY="" \
     DEVELOPMENT_TEAM=""
 
-  echo "==> [3/3] Compiling WADeskSCRM + WADeskSCRMTests for iOS Simulator SDK (iphonesimulator)"
+  echo "==> [3/4] Compiling WADeskSCRM + WADeskSCRMTests for iOS Simulator SDK (iphonesimulator)"
   xcodebuild build-for-testing \
     -project "$IOS_DIR/WADeskSCRM.xcodeproj" \
     -scheme WADeskSCRM \
@@ -48,6 +66,18 @@ if [[ "$MODE" == "verify" ]]; then
     CODE_SIGNING_REQUIRED=NO \
     CODE_SIGN_IDENTITY="" \
     DEVELOPMENT_TEAM=""
+
+  SIM_ID="$(pick_iphone_sim_id)"
+  if [[ -n "$SIM_ID" ]]; then
+    echo "==> [4/4] Running XCTest unit suite on iOS Simulator ($SIM_ID)"
+    xcodebuild test-without-building \
+      -project "$IOS_DIR/WADeskSCRM.xcodeproj" \
+      -scheme WADeskSCRM \
+      -destination "platform=iOS Simulator,id=$SIM_ID" \
+      -derivedDataPath "$DERIVED_DIR"
+  else
+    echo "==> [4/4] No iOS Simulator runtime installed; skipping simulator test execution"
+  fi
 
   echo "==> CI verify build PASSED!"
   exit 0
