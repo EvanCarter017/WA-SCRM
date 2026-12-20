@@ -526,7 +526,7 @@ public enum DesktopDateHelper {
     }
 }
 
-public enum EngagementPrimaryKey: String, Sendable, Equatable {
+public enum EngagementPrimaryKey: String, Sendable, Equatable, Hashable {
     case recontact // 复联待处理
     case overdue   // 跟进已逾期
     case reply     // 客户待回复
@@ -544,7 +544,7 @@ public enum EngagementPrimaryKey: String, Sendable, Equatable {
     }
 }
 
-public struct EngagementHealth: Sendable, Equatable {
+public struct EngagementHealth: Sendable, Equatable, Hashable {
     public let primary: EngagementPrimaryKey?
     public let nextTask: FollowupTask?
     public let closed: Bool
