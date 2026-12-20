@@ -125,6 +125,7 @@ final class AppState {
     func enterDemoMode() {
         stopLiveSSE()
         isDemoMode = true
+        UIApplication.shared.isIdleTimerDisabled = true
         errorMessage = nil
         session = StoredSession(
             token: "demo_token",
@@ -156,6 +157,7 @@ final class AppState {
             let stored = StoredSession(token: res.token, site: res.site, username: res.user.username, displayName: res.user.name, role: res.user.role)
             try keychain.saveSession(stored)
             isDemoMode = false
+            UIApplication.shared.isIdleTimerDisabled = false
             self.session = stored
             await refreshAllChats()
             await refreshWAStatus()
@@ -173,6 +175,7 @@ final class AppState {
             keychain.clearSession()
         }
         isDemoMode = false
+        UIApplication.shared.isIdleTimerDisabled = false
         session = nil
         directChats = []
         archivedDirectChats = []

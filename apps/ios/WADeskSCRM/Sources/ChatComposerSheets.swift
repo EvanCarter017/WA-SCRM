@@ -375,7 +375,7 @@ struct MaterialsAndMediaSheet: View {
                             onSendMaterial(mat)
                         } label: {
                             HStack(spacing: 12) {
-                                if let thumb = LocalMediaResolver.loadMediaImage(relativePath: mat.localRelativePath) {
+                                if let thumb = LocalMediaResolver.loadMediaImage(relativePath: mat.localRelativePath, maxPixelSize: 140) {
                                     Image(uiImage: thumb)
                                         .resizable()
                                         .scaledToFill()

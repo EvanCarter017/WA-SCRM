@@ -1,3 +1,4 @@
+import UIKit
 import XCTest
 @testable import WADeskSCRM
 
@@ -229,5 +230,33 @@ final class MobileAPITests: XCTestCase {
         XCTAssertEqual(CustomerRankStyle.normalize("s"), "S")
         XCTAssertEqual(CustomerRankStyle.normalize(""), "D")
         XCTAssertTrue(CustomerRankStyle.commercialTitle(for: "S").contains("黑金"))
+    }
+
+    func testLocalMediaResolverDownsamplingAndCache() throws {
+        LocalMediaResolver.clearImageCache()
+
+        // Create a 640x480 test image and persist it into sandbox media directory
+        let renderer = UIGraphicsImageRenderer(size: CGSize(width: 640, height: 480))
+        let raw = renderer.image { ctx in
+            UIColor.systemBlue.setFill()
+            ctx.fill(CGRect(x: 0, y: 0, width: 640, height: 480))
+        }
+        let relPath = try XCTUnwrap(LocalMediaResolver.saveTemporaryPhoto(raw))
+        defer {
+            let fullURL = LocalMediaResolver.documentsDir.appendingPathComponent(relPath)
+            try? FileManager.default.removeItem(at: fullURL)
+            LocalMediaResolver.clearImageCache()
+        }
+
+        let first = try XCTUnwrap(LocalMediaResolver.loadAvatarImage(relativePath: relPath, maxPixelSize: 120))
+        let maxDim = max(first.size.width * first.scale, first.size.height * first.scale)
+        XCTAssertLessThanOrEqual(maxDim, 121)
+
+        // Second call with same bucket must hit NSCache and return identical instance
+        let second = try XCTUnwrap(LocalMediaResolver.loadAvatarImage(relativePath: relPath, maxPixelSize: 120))
+        XCTAssertTrue(first === second)
+
+        // Missing file path returns nil cleanly without throwing
+        XCTAssertNil(LocalMediaResolver.loadAvatarImage(relativePath: "avatars/does-not-exist-999.jpg"))
     }
 }

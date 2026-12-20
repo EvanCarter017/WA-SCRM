@@ -615,9 +615,9 @@ struct MaterialsManagerView: View {
 
     @ViewBuilder
     private func materialThumbnail(_ mat: MaterialAssetItem) -> some View {
-        if let img = LocalMediaResolver.loadMediaImage(relativePath: mat.localRelativePath) {
+        if let img = LocalMediaResolver.loadMediaImage(relativePath: mat.localRelativePath, maxPixelSize: 180) {
             Button {
-                lightboxImage = img
+                lightboxImage = LocalMediaResolver.loadMediaImage(relativePath: mat.localRelativePath, maxPixelSize: 1600) ?? img
                 lightboxCaption = mat.title
             } label: {
                 Image(uiImage: img)

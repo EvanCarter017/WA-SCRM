@@ -1960,9 +1960,10 @@ private struct MessageBubbleSurface: View {
             }
         } else if mediaKind == "image" || mediaKind == "sticker" {
             VStack(alignment: .leading, spacing: 6) {
-                if let img = LocalMediaResolver.loadMediaImage(relativePath: message.media?.filename) {
+                if let img = LocalMediaResolver.loadMediaImage(relativePath: message.media?.filename, maxPixelSize: 720) {
                     Button {
-                        onTapImage(img, message.text)
+                        let fullImg = LocalMediaResolver.loadMediaImage(relativePath: message.media?.filename, maxPixelSize: 1600) ?? img
+                        onTapImage(fullImg, message.text)
                     } label: {
                         Image(uiImage: img)
                             .resizable()

@@ -1,4 +1,5 @@
 import Foundation
+import ImageIO
 import UIKit
 
 struct LocalSeedSnapshot: Codable {
@@ -23,6 +24,19 @@ struct LocalSeedSnapshot: Codable {
 }
 
 enum LocalMediaResolver {
+    private final class ImageCacheBox: @unchecked Sendable {
+        let images = NSCache<NSString, UIImage>()
+        let missing = NSCache<NSString, NSNumber>()
+
+        init() {
+            images.countLimit = 120
+            images.totalCostLimit = 32 * 1024 * 1024 // 32 MB ceiling for decoded thumbnails
+            missing.countLimit = 256
+        }
+    }
+
+    private static let cacheBox = ImageCacheBox()
+
     static var documentsDir: URL {
         FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
     }
@@ -31,16 +45,67 @@ enum LocalMediaResolver {
         documentsDir.appendingPathComponent("seed-snapshot.json")
     }
 
-    static func loadAvatarImage(relativePath: String) -> UIImage? {
-        guard !relativePath.isEmpty, !relativePath.hasPrefix("/api/"), !relativePath.contains("..") else { return nil }
-        let url = documentsDir.appendingPathComponent(relativePath)
-        return UIImage(contentsOfFile: url.path)
+    static func clearImageCache() {
+        cacheBox.images.removeAllObjects()
+        cacheBox.missing.removeAllObjects()
     }
 
-    static func loadMediaImage(relativePath: String?) -> UIImage? {
+    static func loadAvatarImage(relativePath: String, maxPixelSize: CGFloat = 160) -> UIImage? {
+        guard !relativePath.isEmpty, !relativePath.hasPrefix("/api/"), !relativePath.contains("..") else { return nil }
+        return loadCachedImage(relativePath: relativePath, maxPixelSize: maxPixelSize)
+    }
+
+    static func loadMediaImage(relativePath: String?, maxPixelSize: CGFloat = 720) -> UIImage? {
         guard let rel = relativePath, !rel.isEmpty, !rel.contains("..") else { return nil }
-        let url = documentsDir.appendingPathComponent(rel)
-        return UIImage(contentsOfFile: url.path)
+        return loadCachedImage(relativePath: rel, maxPixelSize: maxPixelSize)
+    }
+
+    private static func loadCachedImage(relativePath: String, maxPixelSize: CGFloat) -> UIImage? {
+        let bucket = max(32, Int(maxPixelSize.rounded()))
+        let cacheKey = "\(relativePath)@\(bucket)" as NSString
+        if let cached = cacheBox.images.object(forKey: cacheKey) {
+            return cached
+        }
+        let pathKey = relativePath as NSString
+        if cacheBox.missing.object(forKey: pathKey) != nil {
+            return nil
+        }
+
+        let url = documentsDir.appendingPathComponent(relativePath)
+        guard FileManager.default.fileExists(atPath: url.path) else {
+            cacheBox.missing.setObject(1, forKey: pathKey)
+            return nil
+        }
+
+        guard let img = downsampleImage(at: url, maxPixelSize: CGFloat(bucket)) else {
+            return nil
+        }
+        let estimatedCost: Int
+        if let cg = img.cgImage {
+            estimatedCost = max(1, cg.bytesPerRow * cg.height)
+        } else {
+            estimatedCost = max(1, Int(img.size.width * img.size.height * img.scale * img.scale * 4))
+        }
+        cacheBox.images.setObject(img, forKey: cacheKey, cost: estimatedCost)
+        return img
+    }
+
+    static func downsampleImage(at url: URL, maxPixelSize: CGFloat) -> UIImage? {
+        let sourceOptions = [kCGImageSourceShouldCache: false] as CFDictionary
+        guard let source = CGImageSourceCreateWithURL(url as CFURL, sourceOptions) else {
+            return UIImage(contentsOfFile: url.path)
+        }
+        let pixelLimit = max(32, Int(maxPixelSize.rounded()))
+        let downsampleOptions = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceShouldCacheImmediately: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceThumbnailMaxPixelSize: pixelLimit,
+        ] as CFDictionary
+        guard let cgImage = CGImageSourceCreateThumbnailAtIndex(source, 0, downsampleOptions) else {
+            return UIImage(contentsOfFile: url.path)
+        }
+        return UIImage(cgImage: cgImage)
     }
 
     static func saveTemporaryPhoto(_ image: UIImage) -> String? {
@@ -51,7 +116,9 @@ enum LocalMediaResolver {
         let target = dir.appendingPathComponent(name)
         do {
             try data.write(to: target)
-            return "media/\(name)"
+            let relPath = "media/\(name)"
+            cacheBox.missing.removeObject(forKey: relPath as NSString)
+            return relPath
         } catch {
             return nil
         }
