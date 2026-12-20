@@ -580,7 +580,7 @@ struct WorkspaceTabView: View {
                                     color: WADeskTheme.warningAmber,
                                     title: "价格表",
                                     subtitle: "SKU 查价与报价试算",
-                                    badge: "\(appState.mockStore.quoteCatalog.count) 款"
+                                    badge: "\(appState.mockStore.catalogSnapshot.items.count) 款"
                                 )
                             }
                             .buttonStyle(.plain)

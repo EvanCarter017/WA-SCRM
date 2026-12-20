@@ -502,12 +502,16 @@ struct ChatDetailView: View {
         }
         .sheet(isPresented: $showQuoteSheet) {
             // 1:1 Desktop fidelity-pricelist.js: Confirmed quotes ONLY populate composer (never send).
-            QuoteBuilderSheet(targetLanguage: targetLanguage ?? "英语") { quoteText in
-                draftText = quoteText
-                outboundPreview = nil
-                showQuoteSheet = false
-                appState.showToast("报价已填入输入框，确认后再发送")
-            }
+            CatalogQuoteFlowSheet(
+                customer: currentChat,
+                actionMode: .fillComposer { quoteText in
+                    let trimmedBefore = draftText.trimmingCharacters(in: .whitespacesAndNewlines)
+                    draftText = trimmedBefore.isEmpty ? quoteText : "\(trimmedBefore)\n\(quoteText)"
+                    outboundPreview = nil
+                    showQuoteSheet = false
+                    appState.showToast("报价已放入消息框，确认后再发送")
+                }
+            )
         }
         .sheet(isPresented: $showMaterialsSheet) {
             MaterialsAndMediaSheet(

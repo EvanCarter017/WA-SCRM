@@ -276,4 +276,72 @@ final class MobileAPITests: XCTestCase {
         XCTAssertFalse(WhatsAppSingleTickShape().path(in: rect).isEmpty)
         XCTAssertFalse(WhatsAppDoubleTickShape().path(in: rect).isEmpty)
     }
+
+    func testCatalogQuoteEngineDesktopParity() throws {
+        let snap = CatalogSnapshot.fallbackDefault
+
+        // 1. PR region auto-detection (787/939 area codes & es-pr language) vs US default
+        XCTAssertEqual(CatalogQuoteEngine.detectRegion(phone: "+17875551234"), "PR")
+        XCTAssertEqual(CatalogQuoteEngine.detectRegion(phone: "+19393907277"), "PR")
+        XCTAssertEqual(CatalogQuoteEngine.detectRegion(phone: "+14178397624", language: "西语(波多黎各)"), "PR")
+        XCTAssertEqual(CatalogQuoteEngine.detectRegion(phone: "+14178397624", language: "英语"), "US")
+
+        // 2. Fold search matches TR30 regardless of dash/case & prioritizes SKU prefix
+        let hits = CatalogQuoteEngine.filterProducts(snap.items, query: "tr-30")
+        XCTAssertEqual(hits.first?.sku, "TR30")
+
+        // 3. US shipping tier math ($50 -> $49, $109 -> $39, $250 -> $19, $380 -> $0 FREE)
+        let usStd = try XCTUnwrap(CatalogQuoteEngine.defaultShippingRule(for: "US", in: snap))
+        XCTAssertEqual(CatalogQuoteEngine.matchTierFee(tiers: usStd.tiers, subtotal: 50, fallbackFee: usStd.fee), 49)
+        XCTAssertEqual(CatalogQuoteEngine.matchTierFee(tiers: usStd.tiers, subtotal: 109, fallbackFee: usStd.fee), 39)
+        XCTAssertEqual(CatalogQuoteEngine.matchTierFee(tiers: usStd.tiers, subtotal: 250, fallbackFee: usStd.fee), 19)
+        XCTAssertEqual(CatalogQuoteEngine.matchTierFee(tiers: usStd.tiers, subtotal: 380, fallbackFee: usStd.fee), 0)
+
+        // PR shipping tier math ($285 -> $0 FREE)
+        let prRule = try XCTUnwrap(CatalogQuoteEngine.defaultShippingRule(for: "PR", in: snap))
+        XCTAssertEqual(CatalogQuoteEngine.matchTierFee(tiers: prRule.tiers, subtotal: 200, fallbackFee: prRule.fee), 22)
+        XCTAssertEqual(CatalogQuoteEngine.matchTierFee(tiers: prRule.tiers, subtotal: 285, fallbackFee: prRule.fee), 0)
+
+        // 4. 4-tier Shipping & Customs Protection
+        XCTAssertEqual(CatalogQuoteEngine.protectionFee(subtotal: 120, rule: snap.protectionRule), 9.90, accuracy: 0.001)
+        XCTAssertEqual(CatalogQuoteEngine.protectionFee(subtotal: 250, rule: snap.protectionRule), 14.90, accuracy: 0.001)
+        XCTAssertEqual(CatalogQuoteEngine.protectionFee(subtotal: 400, rule: snap.protectionRule), 19.90, accuracy: 0.001)
+        XCTAssertEqual(CatalogQuoteEngine.protectionFee(subtotal: 650, rule: snap.protectionRule), 24.90, accuracy: 0.001)
+
+        // 5. Gift tier evaluation & gap
+        let gift250 = CatalogQuoteEngine.evaluateGifts(subtotal: 250, region: "US", rules: snap.giftRules)
+        XCTAssertEqual(gift250.unlocked.map(\.giftSku), ["BA10"])
+        XCTAssertEqual(gift250.next?.giftSku, "CU50")
+        XCTAssertEqual(gift250.gap, 130, accuracy: 0.001)
+
+        // 6. Full desktop priceInsert() quote text formatting with FREE shipping, protection, coupon & gift
+        let tr30 = try XCTUnwrap(snap.items.first(where: { $0.sku == "TR30" }))
+        let rt30 = try XCTUnwrap(snap.items.first(where: { $0.sku == "RT30" }))
+        let picked = [QuotePickedItem(product: tr30, qty: 2), QuotePickedItem(product: rt30, qty: 1)] // 218 + 165 = 383
+        let coupons = [
+            QuoteCouponDraft(name: "VIPFIRST10", mode: .amount, valueText: "10"),
+            QuoteCouponDraft(name: "WELCOME5", mode: .percent, valueText: "5"),
+        ]
+        let text = CatalogQuoteEngine.formatQuoteText(
+            items: picked,
+            region: "US",
+            shippingRule: usStd,
+            shippingText: "0",
+            protectionOn: true,
+            includeGifts: true,
+            coupons: coupons,
+            snapshot: snap
+        )
+        XCTAssertTrue(text.contains("Tirzepatide TR30 (30mg*10vials): $109 x 2 = $218"))
+        XCTAssertTrue(text.contains("Subtotal: $383"))
+        XCTAssertTrue(text.contains("FREE ($0)"))
+        XCTAssertTrue(text.contains("Shipping & Customs Protection: $19.90"))
+        XCTAssertTrue(text.contains("Coupon (VIPFIRST10): -$10"))
+        XCTAssertTrue(text.contains("Coupon (WELCOME5, 5% off): -$19.15"))
+        XCTAssertTrue(text.contains("Free Gift Included: BA10 x1, CU50 or BC5 x1"))
+        XCTAssertTrue(text.contains("Total: $373.75"))
+
+        // 7. HTML entity unescaping from HQ categories
+        XCTAssertEqual(CatalogTextHelper.decodeEntities("Anti-Aging &amp; Longevity"), "Anti-Aging & Longevity")
+    }
 }

@@ -639,6 +639,34 @@ public actor MobileAPIClient {
         let _: AnyResp = try await request(method: "DELETE", path: "/api/site/materials/item", body: Payload(ids: ids), authenticated: true)
     }
 
+    // MARK: - Storefront / HQ Read-Only Catalog Snapshot (1:1 fidelity-pricelist.js)
+
+    public func fetchCatalogSnapshot(storeId: String = "") async throws -> CatalogSnapshot {
+        var query: [URLQueryItem] = []
+        if !storeId.isEmpty {
+            query.append(URLQueryItem(name: "storeId", value: storeId))
+        }
+        return try await request(
+            method: "GET",
+            path: "/api/crm/catalog/snapshot",
+            query: query,
+            authenticated: true
+        )
+    }
+
+    public func syncCatalogSnapshot(force: Bool = true, storeId: String = "") async throws -> CatalogSnapshot {
+        struct Payload: Encodable {
+            let force: Bool
+            let storeId: String
+        }
+        return try await request(
+            method: "POST",
+            path: "/api/crm/catalog/sync",
+            body: Payload(force: force, storeId: storeId),
+            authenticated: true
+        )
+    }
+
     // MARK: - Internal HTTP Core
 
     private func buildURLRequest(

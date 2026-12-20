@@ -955,187 +955,334 @@ private struct LibraryGroupsManagerSheet: View {
     }
 }
 
-// MARK: - 3. 独立价格表查价与报价试算工具 (1:1 Desktop fidelity-pricelist.js)
+// MARK: - 3. 独立站只读价格表与报价工作台 (1:1 Desktop fidelity-pricelist.js)
 
 struct PriceListToolView: View {
     @Environment(AppState.self) private var appState
     @State private var search = ""
-    @State private var selectedCategory = "全部"
-    @State private var quantities: [String: Int] = [:]
-    @State private var showCustomerPicker = false
+    @State private var selectedCategory = "all"
+    @State private var picked: [QuotePickedItem] = []
+    @State private var rulesExpanded = false
+    @State private var isSyncing = false
+    @State private var showConfirmQuoteSheet = false
+    @State private var pendingQuoteTextForCustomer: String?
 
-    private var categories: [String] {
-        var set = ["全部"]
-        for item in appState.mockStore.quoteCatalog where !set.contains(item.category) {
-            set.append(item.category)
-        }
-        return set
+    private var snapshot: CatalogSnapshot {
+        let _ = appState.storeRevision
+        return appState.mockStore.catalogSnapshot
     }
 
-    private var filtered: [QuoteCatalogItem] {
-        let q = search.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        return appState.mockStore.quoteCatalog.filter { item in
-            let catOk = selectedCategory == "全部" || item.category == selectedCategory
-            let qOk = q.isEmpty || item.sku.lowercased().contains(q) || item.name.lowercased().contains(q)
-            return catOk && qOk
+    private var categories: [(id: String, title: String, count: Int)] {
+        var order: [String] = []
+        var counts: [String: Int] = [:]
+        for item in snapshot.items where !item.category.isEmpty {
+            if counts[item.category] == nil { order.append(item.category) }
+            counts[item.category, default: 0] += 1
         }
+        return [("all", "全部", snapshot.items.count)] + order.map { ($0, $0, counts[$0] ?? 0) }
     }
 
-    private var pickedCount: Int {
-        quantities.values.filter { $0 > 0 }.count
+    private var filtered: [CatalogProductItem] {
+        CatalogQuoteEngine.filterProducts(snapshot.items, query: search, category: selectedCategory)
     }
 
-    private var subtotal: Double {
-        appState.mockStore.quoteCatalog.reduce(0) { sum, item in
-            sum + Double(quantities[item.id] ?? 0) * item.unitPrice
-        }
+    private var pickedSubtotal: Double {
+        CatalogQuoteEngine.subtotal(for: picked) ?? 0
     }
 
     var body: some View {
         VStack(spacing: 0) {
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 8) {
-                    ForEach(categories, id: \.self) { cat in
-                        Button {
-                            selectedCategory = cat
-                        } label: {
-                            Text(cat)
-                                .font(.caption.weight(selectedCategory == cat ? .semibold : .medium))
-                                .padding(.horizontal, 11)
-                                .padding(.vertical, 6)
-                                .background(selectedCategory == cat ? WADeskTheme.primaryBlue : Color(.secondarySystemBackground), in: Capsule())
-                                .foregroundStyle(selectedCategory == cat ? .white : .primary)
-                        }
-                        .buttonStyle(.plain)
+            // Read-only HQ snapshot status banner
+            HStack(spacing: 8) {
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack(spacing: 6) {
+                        Text("独立站实时报价快照")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(WADeskTheme.primaryBlue)
+                        Text("\(snapshot.items.count) 款 · \(snapshot.currency)")
+                            .font(.caption2.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                    }
+                    if !snapshot.snapshotVersion.isEmpty {
+                        Text("版本 \(snapshot.snapshotVersion)（只读真源）")
+                            .font(.caption2.monospaced())
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
                     }
                 }
-                .padding(.horizontal, 14)
-                .padding(.vertical, 8)
+                Spacer()
+                Button {
+                    Task {
+                        isSyncing = true
+                        await appState.syncCatalog(force: true)
+                        isSyncing = false
+                    }
+                } label: {
+                    if isSyncing {
+                        ProgressView().controlSize(.small)
+                    } else {
+                        Label("同步最新", systemImage: "arrow.clockwise")
+                            .font(.caption.weight(.semibold))
+                    }
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.mini)
             }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 8)
+            .background(Color(.secondarySystemBackground))
+
+            // Collapsible Storefront Rules Quick Reference (Shipping / Protection / Gifts / Coupons)
+            DisclosureGroup(isExpanded: $rulesExpanded) {
+                VStack(alignment: .leading, spacing: 10) {
+                    if !snapshot.shippingRules.isEmpty {
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text("运费阶梯")
+                                .font(.caption.weight(.bold))
+                                .foregroundStyle(.primary)
+                            ForEach(snapshot.shippingRules) { r in
+                                let regPrefix = r.regions.isEmpty ? "" : "[\(r.regions.joined(separator: "/"))] "
+                                let tiersStr = r.tiers.isEmpty
+                                    ? CatalogTextHelper.formatMoney(r.fee, currency: snapshot.currency)
+                                    : r.tiers.map(\.summaryText).joined(separator: " · ")
+                                VStack(alignment: .leading, spacing: 1) {
+                                    Text(regPrefix + r.label)
+                                        .font(.caption2.weight(.semibold))
+                                    Text(tiersStr)
+                                        .font(.caption2.monospacedDigit())
+                                        .foregroundStyle(.secondary)
+                                }
+                            }
+                        }
+                    }
+
+                    if let pr = snapshot.protectionRule, pr.enabled, !pr.tiers.isEmpty {
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text(pr.label)
+                                .font(.caption.weight(.bold))
+                            Text(pr.tiers.map(\.summaryText).joined(separator: " · "))
+                                .font(.caption2.monospacedDigit())
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+
+                    if !snapshot.giftRules.isEmpty {
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text("满赠门槛")
+                                .font(.caption.weight(.bold))
+                            ForEach(snapshot.giftRules) { g in
+                                Text("• \(g.label.isEmpty ? g.quoteGiftFragment : g.label)")
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                    }
+
+                    if !snapshot.couponPresets.isEmpty {
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text("公开优惠码")
+                                .font(.caption.weight(.bold))
+                            ForEach(snapshot.couponPresets) { cp in
+                                Text("• \(cp.chipDescription)")
+                                    .font(.caption2.monospacedDigit())
+                                    .foregroundStyle(WADeskTheme.primaryBlue)
+                            }
+                        }
+                    }
+                }
+                .padding(.top, 6)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            } label: {
+                HStack(spacing: 6) {
+                    Image(systemName: "doc.text.magnifyingglass")
+                        .font(.caption)
+                        .foregroundStyle(WADeskTheme.primaryBlue)
+                    Text("独立站配套规则速查")
+                        .font(.caption.weight(.semibold))
+                    Spacer()
+                    Text("\(snapshot.shippingRules.count)套运费 · \(snapshot.giftRules.count)档满赠 · \(snapshot.couponPresets.count)个券")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 8)
+            .background(Color(.systemBackground))
 
             Divider().opacity(0.45)
 
-            List(filtered) { item in
-                let qty = quantities[item.id] ?? 0
-                HStack(spacing: 10) {
-                    VStack(alignment: .leading, spacing: 3) {
-                        HStack(spacing: 6) {
-                            Text(item.sku)
-                                .font(.caption2.weight(.bold).monospaced())
-                                .foregroundStyle(WADeskTheme.primaryBlue)
-                                .padding(.horizontal, 6)
-                                .padding(.vertical, 2)
-                                .background(WADeskTheme.primaryBlue.opacity(0.1), in: RoundedRectangle(cornerRadius: 4))
-                            Text(item.inStock ? "现货" : "缺货")
-                                .font(.caption2.weight(.semibold))
-                                .foregroundStyle(item.inStock ? WADeskTheme.waGreen : WADeskTheme.dangerRed)
+            // Category horizontal chips
+            if categories.count > 2 {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 7) {
+                        ForEach(categories, id: \.id) { cat in
+                            let active = selectedCategory == cat.id
+                            Button {
+                                selectedCategory = cat.id
+                            } label: {
+                                Text("\(cat.title) (\(cat.count))")
+                                    .font(.caption.weight(active ? .semibold : .medium))
+                                    .padding(.horizontal, 10)
+                                    .padding(.vertical, 5)
+                                    .background(active ? WADeskTheme.primaryBlue : Color(.secondarySystemBackground), in: Capsule())
+                                    .foregroundStyle(active ? .white : .primary)
+                            }
+                            .buttonStyle(.plain)
                         }
-                        Text(item.name)
-                            .font(.subheadline.weight(.semibold))
-                        Text("\(item.currency)\(String(format: "%.2f", item.unitPrice)) / \(item.unit) · 起订 \(item.moq)")
-                            .font(.caption.monospacedDigit())
-                            .foregroundStyle(.secondary)
                     }
-
-                    Spacer()
-
-                    HStack(spacing: 8) {
-                        Button {
-                            quantities[item.id] = max(0, qty - 1)
-                        } label: {
-                            Image(systemName: "minus.circle")
-                                .font(.title3)
-                                .foregroundStyle(qty > 0 ? .primary : .tertiary)
-                        }
-                        .buttonStyle(.plain)
-                        .disabled(qty == 0)
-
-                        Text("\(qty)")
-                            .font(.subheadline.weight(.bold).monospacedDigit())
-                            .frame(minWidth: 24)
-
-                        Button {
-                            quantities[item.id] = qty + 1
-                        } label: {
-                            Image(systemName: "plus.circle.fill")
-                                .font(.title3)
-                                .foregroundStyle(WADeskTheme.primaryBlue)
-                        }
-                        .buttonStyle(.plain)
-                    }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 8)
                 }
-                .padding(.vertical, 3)
+                Divider().opacity(0.45)
+            }
+
+            List(filtered) { item in
+                let isPicked = picked.contains(where: { $0.id == item.id })
+                Button {
+                    if let idx = picked.firstIndex(where: { $0.id == item.id }) {
+                        picked.remove(at: idx)
+                    } else {
+                        picked.append(QuotePickedItem(product: item, qty: 1))
+                    }
+                } label: {
+                    HStack(spacing: 10) {
+                        Image(systemName: isPicked ? "checkmark.circle.fill" : "circle")
+                            .font(.title3)
+                            .foregroundStyle(isPicked ? WADeskTheme.primaryBlue : Color(.tertiaryLabel))
+
+                        VStack(alignment: .leading, spacing: 3) {
+                            HStack(spacing: 6) {
+                                Text(item.sku)
+                                    .font(.caption2.weight(.bold).monospaced())
+                                    .foregroundStyle(WADeskTheme.primaryBlue)
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 2)
+                                    .background(WADeskTheme.primaryBlue.opacity(0.1), in: RoundedRectangle(cornerRadius: 4))
+                                stockBadge(item.stockStatus)
+                                if !item.spu.isEmpty {
+                                    Text("SPU \(item.spu)")
+                                        .font(.caption2.monospacedDigit())
+                                        .foregroundStyle(.tertiary)
+                                }
+                            }
+                            Text(item.productName)
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(.primary)
+                                .lineLimit(1)
+                            if !item.spec.isEmpty {
+                                Text(item.spec)
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+
+                        Spacer(minLength: 6)
+
+                        VStack(alignment: .trailing, spacing: 2) {
+                            Text(CatalogTextHelper.formatMoney(item.unitPrice, currency: snapshot.currency))
+                                .font(.subheadline.weight(.bold).monospacedDigit())
+                                .foregroundStyle(.primary)
+                            if let cmp = item.compareAtPrice, cmp > item.unitPrice {
+                                Text(CatalogTextHelper.formatMoney(cmp, currency: snapshot.currency))
+                                    .font(.caption2.monospacedDigit())
+                                    .strikethrough()
+                                    .foregroundStyle(.tertiary)
+                            }
+                        }
+                    }
+                    .contentShape(Rectangle())
+                    .padding(.vertical, 2)
+                }
+                .buttonStyle(.plain)
             }
             .listStyle(.plain)
 
-            // Sticky Quote Calculation Dock (1:1 Desktop: NEVER auto-sends)
-            if subtotal > 0 {
-                VStack(spacing: 8) {
+            // Sticky bottom bar -> opens shared Step 2 Confirm & Rules Calculator
+            if !picked.isEmpty {
+                VStack(spacing: 0) {
                     Divider()
-                    HStack {
+                    HStack(spacing: 12) {
                         VStack(alignment: .leading, spacing: 2) {
-                            Text("已选 \(pickedCount) 款 · \(subtotal >= 380 ? "已享满 $380 免邮" : "差 $\(String(format: "%.0f", 380 - subtotal)) 满额免邮")")
-                                .font(.caption)
-                                .foregroundStyle(subtotal >= 380 ? WADeskTheme.waGreen : .secondary)
-                            Text("合计 $\(String(format: "%.2f", subtotal)) USD")
-                                .font(.headline.bold().monospacedDigit())
+                            Text("已选 \(picked.count) 款 · 商品小计 \(CatalogTextHelper.formatMoney(pickedSubtotal, currency: snapshot.currency))")
+                                .font(.caption.weight(.semibold).monospacedDigit())
+                            Text("下一步自动套用 US/PR 运费阶梯、保障费、满赠与优惠码")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
                         }
                         Spacer()
-                        Button("清空") { quantities.removeAll() }
+                        Button("清空") { picked.removeAll() }
                             .font(.caption)
                             .foregroundStyle(.secondary)
-                    }
-
-                    HStack(spacing: 10) {
                         Button {
-                            UIPasteboard.general.string = buildQuoteText()
-                            appState.showToast("已复制英文报价单")
+                            showConfirmQuoteSheet = true
                         } label: {
-                            Label("复制报价", systemImage: "doc.on.doc")
+                            Text("核价报价 →")
                                 .font(.subheadline.weight(.semibold))
-                                .frame(maxWidth: .infinity)
-                        }
-                        .buttonStyle(.bordered)
-
-                        Button {
-                            showCustomerPicker = true
-                        } label: {
-                            Label("填入客户聊天框", systemImage: "message.fill")
-                                .font(.subheadline.weight(.semibold))
-                                .frame(maxWidth: .infinity)
                         }
                         .buttonStyle(.borderedProminent)
                         .tint(WADeskTheme.primaryBlue)
                     }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 10)
+                    .background(.bar)
                 }
-                .padding(.horizontal, 14)
-                .padding(.vertical, 10)
-                .background(.bar)
             }
         }
         .navigationTitle("价格表与报价试算")
         .navigationBarTitleDisplayMode(.inline)
-        .searchable(text: $search, prompt: "搜索 SKU 或产品名称")
-        .sheet(isPresented: $showCustomerPicker) {
+        .searchable(text: $search, prompt: "搜索 SKU / SPU / 商品名称 / 规格")
+        .sheet(isPresented: $showConfirmQuoteSheet) {
+            CatalogQuoteFlowSheet(
+                customer: nil,
+                initialPicked: picked,
+                startAtConfirm: true,
+                actionMode: .workbenchActions(
+                    onCopy: { text in
+                        UIPasteboard.general.string = text
+                        showConfirmQuoteSheet = false
+                        picked.removeAll()
+                        appState.showToast("已复制标准英文报价单")
+                    },
+                    onPickCustomer: { text in
+                        showConfirmQuoteSheet = false
+                        pendingQuoteTextForCustomer = text
+                    }
+                )
+            )
+        }
+        .sheet(isPresented: Binding(
+            get: { pendingQuoteTextForCustomer != nil },
+            set: { if !$0 { pendingQuoteTextForCustomer = nil } }
+        )) {
             CustomerTargetPickerSheet(title: "选择客户填入报价单") { target in
-                let text = buildQuoteText()
-                showCustomerPicker = false
-                appState.openChatWithPrefilledDraft(target.chatId, text: text)
+                let text = pendingQuoteTextForCustomer ?? ""
+                pendingQuoteTextForCustomer = nil
+                picked.removeAll()
+                if !text.isEmpty {
+                    appState.openChatWithPrefilledDraft(target.chatId, text: text)
+                }
             }
         }
     }
 
-    private func buildQuoteText() -> String {
-        let lines = appState.mockStore.quoteCatalog.compactMap { item -> String? in
-            let q = quantities[item.id] ?? 0
-            guard q > 0 else { return nil }
-            return "• \(item.sku) (\(item.name)) × \(q) = $\(String(format: "%.2f", Double(q) * item.unitPrice))"
+    @ViewBuilder
+    private func stockBadge(_ status: String) -> some View {
+        switch status.lowercased() {
+        case "out_of_stock":
+            Text("缺货")
+                .font(.caption2.weight(.semibold))
+                .foregroundStyle(WADeskTheme.dangerRed)
+        case "low_stock":
+            Text("低库存")
+                .font(.caption2.weight(.semibold))
+                .foregroundStyle(WADeskTheme.warningAmber)
+        default:
+            Text("现货")
+                .font(.caption2.weight(.semibold))
+                .foregroundStyle(WADeskTheme.waGreen)
         }
-        var footer = "Total: $\(String(format: "%.2f", subtotal)) USD"
-        if subtotal >= 380 {
-            footer += " (Complimentary Express Shipping Included)"
-        }
-        return "Here is your quote summary:\n" + lines.joined(separator: "\n") + "\n" + footer
     }
 }
 

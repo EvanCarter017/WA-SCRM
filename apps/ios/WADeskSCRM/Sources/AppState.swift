@@ -115,6 +115,7 @@ final class AppState {
             await api.configure(token: session.token, site: session.site)
             await refreshAllChats()
             await refreshWAStatus()
+            await syncCatalog(force: false)
             await requestPushPermissionAndRegister()
             startLiveSSE()
         }
@@ -160,10 +161,44 @@ final class AppState {
             self.session = stored
             await refreshAllChats()
             await refreshWAStatus()
+            await syncCatalog(force: false)
             await requestPushPermissionAndRegister()
             startLiveSSE()
         } catch {
             errorMessage = error.localizedDescription
+        }
+    }
+
+    func syncCatalog(force: Bool = false) async {
+        if isDemoMode {
+            if let data = try? Data(contentsOf: LocalMediaResolver.seedSnapshotURL),
+               let seed = try? JSONDecoder().decode(LocalSeedSnapshot.self, from: data),
+               let cat = seed.catalogSnapshot, !cat.items.isEmpty {
+                mockStore.catalogSnapshot = cat
+                storeRevision &+= 1
+            }
+            if force {
+                showToast("已刷新本地独立站报价快照：共 \(mockStore.catalogSnapshot.items.count) 个在售商品")
+            }
+            return
+        }
+        do {
+            let snap = force
+                ? try await api.syncCatalogSnapshot(force: true)
+                : try await api.fetchCatalogSnapshot()
+            if !snap.items.isEmpty {
+                mockStore.catalogSnapshot = snap
+                storeRevision &+= 1
+                if force {
+                    showToast("独立站报价快照已同步：共 \(snap.items.count) 个在售商品")
+                }
+            } else if force {
+                showToast("独立站暂未返回商品目录，已保留本地缓存")
+            }
+        } catch {
+            if force {
+                showToast("同步失败，已保留本地缓存：\(error.localizedDescription)")
+            }
         }
     }
 

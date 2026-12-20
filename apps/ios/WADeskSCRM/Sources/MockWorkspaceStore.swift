@@ -21,6 +21,7 @@ struct LocalSeedSnapshot: Codable {
     let personas: [AIPersonaItem]?
     let repNamesByAccount: [String: String]?
     let quickScripts: [QuickScriptItem]?
+    let catalogSnapshot: CatalogSnapshot?
 }
 
 enum LocalMediaResolver {
@@ -205,13 +206,7 @@ final class MockWorkspaceStore {
         ),
     ]
 
-    let quoteCatalog: [QuoteCatalogItem] = [
-        QuoteCatalogItem(id: "q1", sku: "RET-10MG", name: "Reta 10mg 独立装 (10 vials/kit)", category: "热销主款", unitPrice: 185.00, currency: "$", moq: 1, unit: "kit", inStock: true),
-        QuoteCatalogItem(id: "q2", sku: "TIRZ-30MG", name: "Tirz 30mg 标准套装 (10 vials/kit)", category: "热销主款", unitPrice: 210.00, currency: "$", moq: 1, unit: "kit", inStock: true),
-        QuoteCatalogItem(id: "q3", sku: "BPC-5MG", name: "BPC-157 5mg 套装 (10 vials/kit)", category: "修护系列", unitPrice: 78.00, currency: "$", moq: 1, unit: "kit", inStock: true),
-        QuoteCatalogItem(id: "q4", sku: "GHK-50MG", name: "GHK-Cu 50mg 套装 (10 vials/kit)", category: "修护系列", unitPrice: 82.00, currency: "$", moq: 1, unit: "kit", inStock: true),
-        QuoteCatalogItem(id: "q5", sku: "BAC-30ML", name: "BAC Water 30ml 配套溶剂", category: "配件耗材", unitPrice: 12.00, currency: "$", moq: 1, unit: "bottle", inStock: true),
-    ]
+    var catalogSnapshot: CatalogSnapshot = .fallbackDefault
 
     var materialAssets: [MaterialAssetItem] = [
         MaterialAssetItem(id: "mat_1", zone: "public", groupId: "mg_coa", group: "检测报告", title: "第三方纯度 COA 质检报告高清图", kind: "image", fileName: "COA-2026-batch.jpg", sizeLabel: "1.6 MB", caption: "Here is the third-party lab COA report for the current batch.", createdByName: "团队"),
@@ -440,6 +435,7 @@ final class MockWorkspaceStore {
             }
             if let reps = seed.repNamesByAccount { self.repNamesByAccount = reps }
             if let scs = seed.quickScripts, !scs.isEmpty { self.quickScripts = scs }
+            if let cat = seed.catalogSnapshot, !cat.items.isEmpty { self.catalogSnapshot = cat }
             if let tdefs = seed.tags, !tdefs.isEmpty {
                 self.tagDefs = tdefs
             } else {
