@@ -613,33 +613,7 @@ struct ChatBubbleRow: View {
             .contextMenu {
                 if !isRevoked {
                     Button { onReply() } label: { Label("引用回复", systemImage: "arrowshape.turn.up.left") }
-                    if (message.type == "video" || message.media?.kind == "video") && !isRevoked {
-                    HStack(spacing: 8) {
-                        Image(systemName: "video.fill")
-                            .foregroundStyle(WADeskTheme.brandTeal)
-                        Text(message.media?.filename.isEmpty == false ? message.media!.filename : "视频消息")
-                            .font(.subheadline.weight(.medium))
-                            .lineLimit(1)
-                    }
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 8)
-                    .background(.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 10))
-                }
-
-                if (message.type == "document" || message.media?.kind == "document") && !isRevoked {
-                    HStack(spacing: 8) {
-                        Image(systemName: "doc.fill")
-                            .foregroundStyle(.indigo)
-                        Text(message.media?.filename.isEmpty == false ? message.media!.filename : "文件附件")
-                            .font(.subheadline.weight(.medium))
-                            .lineLimit(1)
-                    }
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 8)
-                    .background(.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 10))
-                }
-
-                if !message.text.isEmpty {
+                    if !message.text.isEmpty {
                         Button { onCopyText(message.text) } label: { Label("复制原文", systemImage: "doc.on.doc") }
                     }
                     if !message.translation.isEmpty {
@@ -820,32 +794,6 @@ struct ImageLightboxView: View {
                                 .onChanged { val in scale = min(max(val.magnification, 1.0), 3.0) }
                                 .onEnded { _ in withAnimation(.spring()) { scale = 1.0 } }
                         )
-                }
-
-                if (message.type == "video" || message.media?.kind == "video") && !isRevoked {
-                    HStack(spacing: 8) {
-                        Image(systemName: "video.fill")
-                            .foregroundStyle(WADeskTheme.brandTeal)
-                        Text(message.media?.filename.isEmpty == false ? message.media!.filename : "视频消息")
-                            .font(.subheadline.weight(.medium))
-                            .lineLimit(1)
-                    }
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 8)
-                    .background(.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 10))
-                }
-
-                if (message.type == "document" || message.media?.kind == "document") && !isRevoked {
-                    HStack(spacing: 8) {
-                        Image(systemName: "doc.fill")
-                            .foregroundStyle(.indigo)
-                        Text(message.media?.filename.isEmpty == false ? message.media!.filename : "文件附件")
-                            .font(.subheadline.weight(.medium))
-                            .lineLimit(1)
-                    }
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 8)
-                    .background(.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 10))
                 }
 
                 if !message.text.isEmpty {
