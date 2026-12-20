@@ -179,10 +179,14 @@ struct ChatListView: View {
 
     private var demoHintRow: some View {
         HStack(spacing: 8) {
-            Image(systemName: "hand.draw.fill")
+            Image(systemName: appState.mockStore.isRealSnapshot ? "cylinder.split.1x2.fill" : "hand.draw.fill")
                 .font(.caption)
                 .foregroundStyle(WADeskTheme.brandTeal)
-            Text("离线演示数据 · 试试左右滑动会话置顶/标未读，或点右上角铃铛模拟来信")
+            Text(
+                appState.mockStore.isRealSnapshot
+                    ? "真实只读快照（\(appState.mockStore.snapshotSiteName) · 本地沙盒，发送不会外发）· 左右滑动置顶/标未读"
+                    : "离线演示数据 · 试试左右滑动会话置顶/标未读，或点右上角铃铛模拟来信"
+            )
                 .font(.caption)
                 .foregroundStyle(.secondary)
         }
@@ -202,20 +206,28 @@ struct ChatRowView: View {
     var body: some View {
         HStack(spacing: 12) {
             ZStack(alignment: .bottomTrailing) {
-                Circle()
-                    .fill(chat.isGroup ? Color.blue.opacity(0.14) : WADeskTheme.brandTeal.opacity(0.15))
-                    .frame(width: 50, height: 50)
-                    .overlay {
-                        if chat.isGroup {
-                            Image(systemName: "person.3.fill")
-                                .font(.system(size: 18, weight: .medium))
-                                .foregroundStyle(.blue)
-                        } else {
-                            Text(initials)
-                                .font(.subheadline.bold())
-                                .foregroundStyle(WADeskTheme.brandTeal)
+                if let avatarImg = LocalMediaResolver.loadAvatarImage(relativePath: chat.avatarUrl) {
+                    Image(uiImage: avatarImg)
+                        .resizable()
+                        .scaledToFill()
+                        .frame(width: 50, height: 50)
+                        .clipShape(Circle())
+                } else {
+                    Circle()
+                        .fill(chat.isGroup ? Color.blue.opacity(0.14) : WADeskTheme.brandTeal.opacity(0.15))
+                        .frame(width: 50, height: 50)
+                        .overlay {
+                            if chat.isGroup {
+                                Image(systemName: "person.3.fill")
+                                    .font(.system(size: 18, weight: .medium))
+                                    .foregroundStyle(.blue)
+                            } else {
+                                Text(initials)
+                                    .font(.subheadline.bold())
+                                    .foregroundStyle(WADeskTheme.brandTeal)
+                            }
                         }
-                    }
+                }
 
                 if !chat.tier.isEmpty {
                     Text(chat.tier)

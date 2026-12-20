@@ -463,41 +463,51 @@ struct ChatBubbleRow: View {
                     .background(.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 8))
                 }
 
-                if message.media?.kind == "image" && !isRevoked {
+                if (message.media?.kind == "image" || message.media?.kind == "sticker" || message.type == "image" || message.type == "sticker") && !isRevoked {
                     Button(action: onTapImage) {
-                        ZStack(alignment: .bottomLeading) {
-                            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                                .fill(
-                                    LinearGradient(
-                                        colors: [WADeskTheme.brandTeal.opacity(0.75), Color.blue.opacity(0.6)],
-                                        startPoint: .topLeading,
-                                        endPoint: .bottomTrailing
+                        if let localImg = LocalMediaResolver.loadMediaImage(relativePath: message.media?.filename) {
+                            Image(uiImage: localImg)
+                                .resizable()
+                                .scaledToFill()
+                                .frame(maxWidth: 230, minHeight: 120, maxHeight: 240)
+                                .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                        } else {
+                            ZStack(alignment: .bottomLeading) {
+                                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                    .fill(
+                                        LinearGradient(
+                                            colors: [WADeskTheme.brandTeal.opacity(0.75), Color.blue.opacity(0.6)],
+                                            startPoint: .topLeading,
+                                            endPoint: .bottomTrailing
+                                        )
                                     )
-                                )
-                                .frame(width: 210, height: 136)
-                                .overlay {
-                                    VStack(spacing: 6) {
-                                        Image(systemName: "photo.fill")
-                                            .font(.system(size: 30))
-                                            .foregroundStyle(.white.opacity(0.9))
-                                        Text(message.media?.filename ?? "实拍图片")
-                                            .font(.caption2.weight(.medium))
-                                            .foregroundStyle(.white.opacity(0.92))
+                                    .frame(width: 210, height: 136)
+                                    .overlay {
+                                        VStack(spacing: 6) {
+                                            Image(systemName: "photo.fill")
+                                                .font(.system(size: 30))
+                                                .foregroundStyle(.white.opacity(0.9))
+                                            Text(message.media?.filename ?? "实拍图片")
+                                                .font(.caption2.weight(.medium))
+                                                .foregroundStyle(.white.opacity(0.92))
+                                                .lineLimit(1)
+                                                .padding(.horizontal, 10)
+                                        }
                                     }
-                                }
-                            Text("点开大图预览")
-                                .font(.caption2.weight(.medium))
-                                .foregroundStyle(.white)
-                                .padding(.horizontal, 8)
-                                .padding(.vertical, 3)
-                                .background(.black.opacity(0.35), in: Capsule())
-                                .padding(8)
+                                Text("点开大图预览")
+                                    .font(.caption2.weight(.medium))
+                                    .foregroundStyle(.white)
+                                    .padding(.horizontal, 8)
+                                    .padding(.vertical, 3)
+                                    .background(.black.opacity(0.35), in: Capsule())
+                                    .padding(8)
+                            }
                         }
                     }
                     .buttonStyle(.plain)
                 }
 
-                if message.media?.kind == "audio" && !isRevoked {
+                if (message.media?.kind == "audio" || message.type == "voice" || message.type == "audio") && !isRevoked {
                     VStack(alignment: .leading, spacing: 6) {
                         HStack(spacing: 10) {
                             Image(systemName: "play.circle.fill")
@@ -533,6 +543,32 @@ struct ChatBubbleRow: View {
                             .tint(WADeskTheme.brandTeal)
                         }
                     }
+                }
+
+                if (message.type == "video" || message.media?.kind == "video") && !isRevoked {
+                    HStack(spacing: 8) {
+                        Image(systemName: "video.fill")
+                            .foregroundStyle(WADeskTheme.brandTeal)
+                        Text(message.media?.filename.isEmpty == false ? message.media!.filename : "视频消息")
+                            .font(.subheadline.weight(.medium))
+                            .lineLimit(1)
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 8)
+                    .background(.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 10))
+                }
+
+                if (message.type == "document" || message.media?.kind == "document") && !isRevoked {
+                    HStack(spacing: 8) {
+                        Image(systemName: "doc.fill")
+                            .foregroundStyle(.indigo)
+                        Text(message.media?.filename.isEmpty == false ? message.media!.filename : "文件附件")
+                            .font(.subheadline.weight(.medium))
+                            .lineLimit(1)
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 8)
+                    .background(.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 10))
                 }
 
                 if !message.text.isEmpty {
@@ -577,7 +613,33 @@ struct ChatBubbleRow: View {
             .contextMenu {
                 if !isRevoked {
                     Button { onReply() } label: { Label("引用回复", systemImage: "arrowshape.turn.up.left") }
-                    if !message.text.isEmpty {
+                    if (message.type == "video" || message.media?.kind == "video") && !isRevoked {
+                    HStack(spacing: 8) {
+                        Image(systemName: "video.fill")
+                            .foregroundStyle(WADeskTheme.brandTeal)
+                        Text(message.media?.filename.isEmpty == false ? message.media!.filename : "视频消息")
+                            .font(.subheadline.weight(.medium))
+                            .lineLimit(1)
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 8)
+                    .background(.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 10))
+                }
+
+                if (message.type == "document" || message.media?.kind == "document") && !isRevoked {
+                    HStack(spacing: 8) {
+                        Image(systemName: "doc.fill")
+                            .foregroundStyle(.indigo)
+                        Text(message.media?.filename.isEmpty == false ? message.media!.filename : "文件附件")
+                            .font(.subheadline.weight(.medium))
+                            .lineLimit(1)
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 8)
+                    .background(.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 10))
+                }
+
+                if !message.text.isEmpty {
                         Button { onCopyText(message.text) } label: { Label("复制原文", systemImage: "doc.on.doc") }
                     }
                     if !message.translation.isEmpty {
@@ -716,34 +778,75 @@ struct ImageLightboxView: View {
             Color.black.ignoresSafeArea()
             VStack(spacing: 14) {
                 Spacer()
-                RoundedRectangle(cornerRadius: 18, style: .continuous)
-                    .fill(
-                        LinearGradient(
-                            colors: [WADeskTheme.brandTeal, Color.blue],
-                            startPoint: .topLeading,
-                            endPoint: .bottomTrailing
+                if let localImg = LocalMediaResolver.loadMediaImage(relativePath: message.media?.filename) {
+                    Image(uiImage: localImg)
+                        .resizable()
+                        .scaledToFit()
+                        .frame(maxWidth: .infinity, maxHeight: 520)
+                        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                        .padding(.horizontal, 12)
+                        .scaleEffect(scale)
+                        .gesture(
+                            MagnifyGesture()
+                                .onChanged { val in scale = min(max(val.magnification, 1.0), 4.0) }
+                                .onEnded { _ in withAnimation(.spring()) { scale = 1.0 } }
                         )
-                    )
-                    .frame(maxWidth: 320, maxHeight: 320)
-                    .overlay {
-                        VStack(spacing: 10) {
-                            Image(systemName: "photo.fill")
-                                .font(.system(size: 56))
-                                .foregroundStyle(.white)
-                            Text(message.media?.filename ?? "图片原图预览")
-                                .font(.headline)
-                                .foregroundStyle(.white)
-                            Text("双指捏合可放大，点右上角关闭")
-                                .font(.caption)
-                                .foregroundStyle(.white.opacity(0.8))
+                } else {
+                    RoundedRectangle(cornerRadius: 18, style: .continuous)
+                        .fill(
+                            LinearGradient(
+                                colors: [WADeskTheme.brandTeal, Color.blue],
+                                startPoint: .topLeading,
+                                endPoint: .bottomTrailing
+                            )
+                        )
+                        .frame(maxWidth: 320, maxHeight: 320)
+                        .overlay {
+                            VStack(spacing: 10) {
+                                Image(systemName: "photo.fill")
+                                    .font(.system(size: 56))
+                                    .foregroundStyle(.white)
+                                Text(message.media?.filename ?? "图片原图预览")
+                                    .font(.headline)
+                                    .foregroundStyle(.white)
+                                Text("双指捏合可放大，点右上角关闭")
+                                    .font(.caption)
+                                    .foregroundStyle(.white.opacity(0.8))
+                            }
                         }
+                        .scaleEffect(scale)
+                        .gesture(
+                            MagnifyGesture()
+                                .onChanged { val in scale = min(max(val.magnification, 1.0), 3.0) }
+                                .onEnded { _ in withAnimation(.spring()) { scale = 1.0 } }
+                        )
+                }
+
+                if (message.type == "video" || message.media?.kind == "video") && !isRevoked {
+                    HStack(spacing: 8) {
+                        Image(systemName: "video.fill")
+                            .foregroundStyle(WADeskTheme.brandTeal)
+                        Text(message.media?.filename.isEmpty == false ? message.media!.filename : "视频消息")
+                            .font(.subheadline.weight(.medium))
+                            .lineLimit(1)
                     }
-                    .scaleEffect(scale)
-                    .gesture(
-                        MagnifyGesture()
-                            .onChanged { val in scale = min(max(val.magnification, 1.0), 3.0) }
-                            .onEnded { _ in withAnimation(.spring()) { scale = 1.0 } }
-                    )
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 8)
+                    .background(.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 10))
+                }
+
+                if (message.type == "document" || message.media?.kind == "document") && !isRevoked {
+                    HStack(spacing: 8) {
+                        Image(systemName: "doc.fill")
+                            .foregroundStyle(.indigo)
+                        Text(message.media?.filename.isEmpty == false ? message.media!.filename : "文件附件")
+                            .font(.subheadline.weight(.medium))
+                            .lineLimit(1)
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 8)
+                    .background(.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 10))
+                }
 
                 if !message.text.isEmpty {
                     Text(message.text)

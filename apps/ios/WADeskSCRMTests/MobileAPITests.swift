@@ -60,7 +60,7 @@ final class MobileAPITests: XCTestCase {
 
     @MainActor
     func testMockWorkspaceStoreSeparatesDirectAndGroupsAndSupportsInteractiveMutations() {
-        let store = MockWorkspaceStore()
+        let store = MockWorkspaceStore(allowLocalSeed: false)
         let direct = store.listDirect(search: "")
         let groups = store.listGroups(search: "")
         XCTAssertEqual(direct.count, 6)

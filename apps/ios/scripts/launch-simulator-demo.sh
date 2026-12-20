@@ -51,7 +51,11 @@ fi
 
 xcrun simctl boot "$SIM_ID" 2>/dev/null || true
 xcrun simctl bootstatus "$SIM_ID" -b
-open -a Simulator --args -CurrentDeviceUDID "$SIM_ID" 2>/dev/null || true
+if [[ -d "/Applications/Xcode.app/Contents/Applications/DeviceHub.app" ]]; then
+  open /Applications/Xcode.app/Contents/Applications/DeviceHub.app 2>/dev/null || true
+else
+  open -a Simulator --args -CurrentDeviceUDID "$SIM_ID" 2>/dev/null || true
+fi
 
 xcrun simctl terminate "$SIM_ID" "$BUNDLE_ID" 2>/dev/null || true
 xcrun simctl install "$SIM_ID" "$APP_PATH"

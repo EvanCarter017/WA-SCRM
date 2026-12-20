@@ -64,13 +64,18 @@ final class AppState {
     func enterDemoMode() {
         isDemoMode = true
         errorMessage = nil
-        session = StoredSession(token: "demo_token", site: "demo", username: "yang", displayName: "Yang · 演示客服")
+        session = StoredSession(
+            token: "demo_token",
+            site: mockStore.snapshotSiteName,
+            username: mockStore.snapshotSiteName,
+            displayName: mockStore.snapshotDisplayName
+        )
         versionInfo = MobileVersionInfo(
             platform: "ios",
             latestVersion: appVersion,
             minSupportedVersion: "0.1.0",
             buildNumber: 1,
-            releaseNotes: "离线交互验收模式（Mock 真实业务场景）",
+            releaseNotes: mockStore.isRealSnapshot ? "真实业务只读快照（\(mockStore.snapshotSiteName)）" : "离线交互验收模式（Mock 真实业务场景）",
             installUrl: "",
             forceUpdate: false,
             updateAvailable: false

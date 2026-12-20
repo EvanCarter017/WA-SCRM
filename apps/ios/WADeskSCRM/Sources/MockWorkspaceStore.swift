@@ -1,7 +1,46 @@
 import Foundation
+import UIKit
+
+struct LocalSeedSnapshot: Codable {
+    let site: String
+    let displayName: String
+    let exportedAt: String
+    let directChats: [ChatSummary]
+    let groupChats: [ChatSummary]
+    let messagesByChat: [String: [ChatMessage]]
+    let notesByChat: [String: String]
+    let languageByChat: [String: String]
+    let countryByChat: [String: String]
+    let tasksByCustomer: [String: [FollowupTask]]
+}
+
+enum LocalMediaResolver {
+    static var documentsDir: URL {
+        FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+    }
+
+    static var seedSnapshotURL: URL {
+        documentsDir.appendingPathComponent("seed-snapshot.json")
+    }
+
+    static func loadAvatarImage(relativePath: String) -> UIImage? {
+        guard !relativePath.isEmpty, !relativePath.hasPrefix("/api/"), !relativePath.contains("..") else { return nil }
+        let url = documentsDir.appendingPathComponent(relativePath)
+        return UIImage(contentsOfFile: url.path)
+    }
+
+    static func loadMediaImage(relativePath: String?) -> UIImage? {
+        guard let rel = relativePath, !rel.isEmpty, !rel.contains("..") else { return nil }
+        let url = documentsDir.appendingPathComponent(rel)
+        return UIImage(contentsOfFile: url.path)
+    }
+}
 
 @MainActor
 final class MockWorkspaceStore {
+    private(set) var isRealSnapshot: Bool = false
+    private(set) var snapshotSiteName: String = "demo"
+    private(set) var snapshotDisplayName: String = "Yang · 演示客服"
     private var directChats: [ChatSummary]
     private var groupChats: [ChatSummary]
     private var messagesByChat: [String: [ChatMessage]]
@@ -41,7 +80,24 @@ final class MockWorkspaceStore {
         ),
     ]
 
-    init() {
+    init(allowLocalSeed: Bool = true) {
+        if allowLocalSeed,
+           let data = try? Data(contentsOf: LocalMediaResolver.seedSnapshotURL),
+           let seed = try? JSONDecoder().decode(LocalSeedSnapshot.self, from: data),
+           (!seed.directChats.isEmpty || !seed.groupChats.isEmpty) {
+            self.isRealSnapshot = true
+            self.snapshotSiteName = seed.site
+            self.snapshotDisplayName = seed.displayName
+            self.directChats = seed.directChats
+            self.groupChats = seed.groupChats
+            self.messagesByChat = seed.messagesByChat
+            self.notesByChat = seed.notesByChat
+            self.languageByChat = seed.languageByChat
+            self.countryByChat = seed.countryByChat
+            self.tasksByCustomer = seed.tasksByCustomer
+            return
+        }
+
         let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
         let min: Int64 = 60_000
         let hour: Int64 = 3_600_000
@@ -531,60 +587,60 @@ final class MockWorkspaceStore {
     func translateDraft(chinese: String, chatId: String) -> OutboundTranslationPreview {
         let lang = languageByChat[chatId] ?? "英语 (en-US)"
         let clean = chinese.trimmingCharacters(in: .whitespacesAndNewlines)
-        let isSpanish = lang.contains("西班牙")
-        let isPortuguese = lang.contains("葡萄")
+        let isSpanish = lang.lowercased().contains("es") || lang.contains("西班牙")
+        let isPortuguese = lang.lowercased().contains("pt") || lang.contains("葡萄")
 
         if isSpanish {
             return OutboundTranslationPreview(
                 sourceChinese: clean,
                 targetLanguage: lang,
-                foreignText: "¡Hola! Para 500 unidades con envío DDP a CDMX, el mejor precio es de $18.20 USD por unidad (entrega estimada en 6–8 días hábiles). ¿Te envío la factura proforma ahora?",
-                backTranslation: "你好！500 件双清包税送到墨西哥城的最低价是 18.20 美元/件（预计 6–8 个工作日送达）。需要我现在把形式发票发你吗？",
+                foreignText: "¡Hola! Con mucho gusto te comparto la cotización actualizada y el tiempo estimado de envío. ¿Te envío los detalles ahora?",
+                backTranslation: "你好！很高兴为你提供最新报价和预计发货时效，需要我现在把明细发你吗？",
                 originLabel: "AI 译文预览（已按「\(clean.prefix(24))」润色）"
             )
         } else if isPortuguese {
             return OutboundTranslationPreview(
                 sourceChinese: clean,
                 targetLanguage: lang,
-                foreignText: "Perfeito, Lucas! Já reservei as 300 unidades pretas com o mesmo preço especial do último pedido. Podemos despachar em 4 dias úteis.",
-                backTranslation: "没问题 Lucas！已经按上次优惠价帮你预留了 300 件黑色款，4 个工作日内可发出。",
+                foreignText: "Perfeito! Já confirmei com a equipe e podemos enviar os detalhes atualizados ainda hoje.",
+                backTranslation: "没问题！已和团队确认，今天就能把更新后的明细发给你。",
                 originLabel: "AI 译文预览（已按「\(clean.prefix(24))」润色）"
             )
         }
         return OutboundTranslationPreview(
             sourceChinese: clean,
             targetLanguage: lang,
-            foreignText: "Hi! Confirmed with our warehouse — your order is scheduled for DHL pickup today and I will share the live tracking number as soon as it scans.",
-            backTranslation: "你好！已和仓库确认，你的包裹安排今天 DHL 揽收，一扫描出单号我马上发你。",
+            foreignText: "Hi! Confirmed with our team — here is the updated quote and shipping schedule. Please let me know if you'd like us to lock production.",
+            backTranslation: "你好！已和团队确认，这是最新报价与发货排期，如果需要锁定生产请告诉我。",
             originLabel: "AI 译文预览（已按「\(clean.prefix(24))」润色）"
         )
     }
 
     func rewriteOptions(draft: String, chatId: String) -> [AIRewriteOption] {
         let lang = languageByChat[chatId] ?? "英语 (en-US)"
-        let isSpanish = lang.contains("西班牙")
+        let isSpanish = lang.lowercased().contains("es") || lang.contains("西班牙")
         if isSpanish {
             return [
                 AIRewriteOption(
                     id: "rw1",
                     strategy: "专业透明报价",
                     badge: "推荐",
-                    foreignText: "Hola Sofia, para 500 unidades en verde esmeralda con caja rígida, nuestro mejor precio DDP a CDMX es de $18.20 USD/u. Podemos iniciar producción mañana mismo.",
-                    backTranslation: "你好 Sofia，500 件祖母绿配硬盒双清到墨城最低价 18.20 美元/件，明天即可安排排产。"
+                    foreignText: "Hola, ya tenemos lista la cotización detallada con envío puerta a puerta y tiempo de entrega estimado. ¿Deseas que te la comparta ahora?",
+                    backTranslation: "你好，我们已经准备好含门到门运费和预计交期的详细报价，需要现在发给你吗？"
                 ),
                 AIRewriteOption(
                     id: "rw2",
                     strategy: "温柔体贴跟进",
                     badge: "亲和力",
-                    foreignText: "¡Gracias por confiar en nosotros, Sofia! Para apoyar tu campaña del próximo mes, te dejo las 500 unidades a $18.20 USD/u con envío asegurado puerta a puerta.",
-                    backTranslation: "感谢信任 Sofia！为了配合你下个月的活动，500 件给你做到 18.20 美元/件含门到门保价配送。"
+                    foreignText: "¡Gracias por escribirnos! Estamos al pendiente de tu pedido y cualquier ajuste que necesites nos avisas con confianza.",
+                    backTranslation: "感谢联系！我们一直在跟进你的需求，有任何需要调整的地方随时告诉我。"
                 ),
                 AIRewriteOption(
                     id: "rw3",
                     strategy: "阶梯加量促单",
                     badge: "提客单",
-                    foreignText: "Hola Sofia: 500 u. = $18.20/u; si subimos a 800 u. puedo bajarte a $17.40/u e incluir las 50 cajas de repuesto sin costo adicional.",
-                    backTranslation: "你好 Sofia：500 件 18.20 美元/件；如果加到 800 件可以给到 17.40 美元/件，并免费加送 50 个备用礼盒。"
+                    foreignText: "Si ampliamos un poco la cantidad de este lote, puedo conseguirte un mejor precio unitario y prioridad en el despacho.",
+                    backTranslation: "如果这一批适当增加一点数量，我可以帮你申请更优单价并优先安排出货。"
                 ),
             ]
         }
@@ -593,22 +649,22 @@ final class MockWorkspaceStore {
                 id: "rw1",
                 strategy: "干脆高效回复",
                 badge: "推荐",
-                foreignText: "Hi! Just verified with our shipping team — DHL is picking up your batch at 4:00 PM today, and I'll send the tracking link right after.",
-                backTranslation: "你好！刚跟出货组核实过，DHL 今天下午 4 点来揽收这批货，扫完单我立刻发你追踪链接。"
+                foreignText: "Hi! Just double-checked with our fulfillment team — everything is on track and I'll share the update as soon as it's dispatched.",
+                backTranslation: "你好！刚跟出货组核实过，一切按计划推进，一发出我立刻把最新进展发你。"
             ),
             AIRewriteOption(
                 id: "rw2",
                 strategy: "热情顾问式",
                 badge: "建立信任",
-                foreignText: "Thanks for checking in! Everything passed our QC check cleanly. DHL pickup is locked for today, and I'll monitor transit all the way to your door.",
-                backTranslation: "感谢询问！质检已全部通过，今天已锁定 DHL 揽收，运输全程我都会帮你盯到签收。"
+                foreignText: "Thanks for checking in! I'm keeping a close eye on your order and will make sure every detail matches your specifications.",
+                backTranslation: "感谢询问！我会全程紧盯你的订单，确保每个细节都符合你的要求。"
             ),
             AIRewriteOption(
                 id: "rw3",
                 strategy: "顺带推进复购",
                 badge: "促下一单",
-                foreignText: "Confirmed for today's DHL pickup! By the way, if you need next week's restock batch reserved early, just let me know the count.",
-                backTranslation: "确认今天 DHL 揽收！顺便问下，如果下周补货批次需要提前锁库存，随时告诉我数量。"
+                foreignText: "All set on our side! By the way, if you'd like to reserve stock for your next restock batch early, just let me know the quantity.",
+                backTranslation: "我们这边都安排妥当了！顺便问下，如果下批补货想提前锁库存，随时告诉我数量。"
             ),
         ]
     }
@@ -642,19 +698,21 @@ final class MockWorkspaceStore {
 
     func simulateIncomingMessage() -> InAppPushBanner {
         let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
-        let chatId = "393471122334@c.us"
+        let target = directChats.dropFirst().first ?? directChats.first
+        let chatId = target?.chatId ?? "393471122334@c.us"
+        let sender = target?.name ?? "新客户"
         let msg = ChatMessage(
             id: "m_sim_\(UUID().uuidString.prefix(8))",
             waId: "wa_sim_\(nowMs)",
             chatId: chatId,
-            account: "wa_main",
+            account: target?.account ?? "wa_main",
             side: "in",
             type: "text",
-            text: "Hi! If MOQ is 200 pcs with embossed logo, we can place the deposit this afternoon!",
-            translation: "你好！如果压印 Logo 起订量是 200 件的话，我们今天下午就可以付定金！",
+            text: "Hi! Could you confirm the latest tracking / quote update when you have a moment?",
+            translation: "你好！方便的话麻烦确认一下最新的报价 / 物流进展？",
             translatedTo: "zh",
-            senderName: "Elena Rossi",
-            senderPhone: "393471122334",
+            senderName: sender,
+            senderPhone: target?.phone ?? "",
             quotedId: "",
             quotedText: "",
             status: "delivered",
@@ -673,8 +731,8 @@ final class MockWorkspaceStore {
         return InAppPushBanner(
             chatId: chatId,
             isGroup: false,
-            title: "Elena Rossi · 米兰买手店",
-            body: "如果压印 Logo 起订量是 200 件，我们今天下午就可以付定金！"
+            title: sender,
+            body: "方便的话麻烦确认一下最新的报价 / 物流进展？"
         )
     }
 
