@@ -2,127 +2,181 @@ import XCTest
 @testable import WADeskSCRM
 
 final class MobileAPITests: XCTestCase {
-    func testAPNsHexTokenConversion() {
-        let raw = Data([0x0A, 0xFF, 0x00, 0x1B])
-        XCTAssertEqual(PushPayloadParser.hexToken(from: raw), "0aff001b")
+    func testHexTokenEncoding() {
+        let bytes = Data([0xde, 0xad, 0xbe, 0xef, 0x01, 0x23])
+        XCTAssertEqual(PushPayloadParser.hexToken(from: bytes), "deadbeef0123")
     }
 
-    func testPushDeepLinkChatIdExtraction() {
+    func testPushDeepLinkChatExtraction() {
         let payload: [AnyHashable: Any] = [
+            "aps": ["alert": ["title": "Alice", "body": "Hi"]],
             "chatId": "15551234567@c.us",
-            "site": "alice",
-            "isGroup": false,
+            "site": "yang",
         ]
         XCTAssertEqual(PushPayloadParser.extractChatId(from: payload), "15551234567@c.us")
-        XCTAssertNil(PushPayloadParser.extractChatId(from: ["site": "alice"]))
+        XCTAssertNil(PushPayloadParser.extractChatId(from: ["aps": [:]]))
     }
 
-    func testDecodeChatListResponse() throws {
+    func testChatListDecodingWithDesktopDefaults() throws {
         let json = """
         {
-          "site": "alice",
+          "site": "yang",
           "tab": "all",
           "total": 1,
-          "directUnreadCount": 2,
+          "directUnreadCount": 3,
           "groupUnreadCount": 1,
           "docVersion": 12,
-          "lastEventSeq": 45,
+          "lastEventSeq": 450,
           "chats": [
             {
-              "chatId": "15551112222@c.us",
+              "chatId": "15551234567@c.us",
               "customerId": "c1",
               "account": "wa1",
-              "name": "VIP Client",
-              "phone": "15551112222",
+              "name": "Alice",
+              "phone": "+15551234567",
               "isGroup": false,
-              "unread": 2,
+              "unread": 3,
               "pinned": true,
+              "star": true,
               "muted": false,
               "archived": false,
               "tags": ["VIP"],
               "tier": "A",
               "status": "organic",
-              "lastMessageText": "Can you quote 500 units?",
+              "engagement": "open",
+              "lastMessageText": "Hello",
               "lastMessageSide": "in",
-              "lastMessageAt": 1700000099000,
-              "avatarUrl": "/api/wa/avatar?account=wa1&chat=15551112222%40c.us"
+              "lastMessageAt": 1734700000000,
+              "avatarUrl": "/api/wa/avatar?account=wa1&chat=15551234567%40c.us"
             }
           ]
         }
         """
         let decoded = try JSONDecoder().decode(ChatListResponse.self, from: Data(json.utf8))
-        XCTAssertEqual(decoded.site, "alice")
-        XCTAssertEqual(decoded.directUnreadCount, 2)
-        XCTAssertEqual(decoded.groupUnreadCount, 1)
-        XCTAssertEqual(decoded.chats.first?.name, "VIP Client")
-        XCTAssertEqual(decoded.chats.first?.pinned, true)
+        XCTAssertEqual(decoded.site, "yang")
+        XCTAssertEqual(decoded.directUnreadCount, 3)
+        XCTAssertEqual(decoded.chats.count, 1)
+        XCTAssertTrue(decoded.chats[0].star)
+        XCTAssertEqual(decoded.chats[0].effectiveTargetLanguage, "英语")
+    }
+
+    func testSendGuardRulesMatchDesktop() {
+        // Neutral text passes straight through
+        XCTAssertTrue(SendGuardRules.isNeutral("ok!"))
+        XCTAssertTrue(SendGuardRules.isNeutral("123456"))
+        XCTAssertTrue(SendGuardRules.isNeutral("https://scrm.lunhuiyan.com"))
+
+        // Chinese intercepted when sendGuard ON & target language set
+        XCTAssertTrue(SendGuardRules.requiresTranslationBeforeSend(
+            text: "现货都有，明天发货",
+            sendGuardEnabled: true,
+            targetLanguage: "英语",
+            existingPreviewSource: nil
+        ))
+
+        // Stage 2: once preview matches exact source draft, allow sending
+        XCTAssertFalse(SendGuardRules.requiresTranslationBeforeSend(
+            text: "现货都有，明天发货",
+            sendGuardEnabled: true,
+            targetLanguage: "英语",
+            existingPreviewSource: "现货都有，明天发货"
+        ))
+
+        // SendGuard OFF -> never intercepts
+        XCTAssertFalse(SendGuardRules.requiresTranslationBeforeSend(
+            text: "现货都有，明天发货",
+            sendGuardEnabled: false,
+            targetLanguage: "英语",
+            existingPreviewSource: nil
+        ))
+
+        // Target language "none" -> never intercepts
+        XCTAssertFalse(SendGuardRules.requiresTranslationBeforeSend(
+            text: "现货都有，明天发货",
+            sendGuardEnabled: true,
+            targetLanguage: nil,
+            existingPreviewSource: nil
+        ))
     }
 
     @MainActor
-    func testMockWorkspaceStoreV1aFullWorkflows() {
+    func testDesktopFollowupClosedLoopAndRecontact() {
         let store = MockWorkspaceStore(allowLocalSeed: false)
-        let direct = store.listDirect(search: "")
-        let groups = store.listGroups(search: "")
-        XCTAssertEqual(direct.count, 6)
-        XCTAssertEqual(groups.count, 3)
-        XCTAssertTrue(direct.allSatisfy { !$0.isGroup })
-        XCTAssertTrue(groups.allSatisfy { $0.isGroup })
+        // 1. Direct & Group chats remain strictly separated
+        XCTAssertFalse(store.listDirect().isEmpty)
+        XCTAssertFalse(store.listGroups().isEmpty)
+        XCTAssertTrue(store.listDirect().allSatisfy { !$0.isGroup && !$0.archived })
+        XCTAssertTrue(store.listGroups().allSatisfy { $0.isGroup })
 
-        let sofiaId = "5215512345678@c.us"
-        let marcusId = "13105559821@c.us"
+        // 2. Closed customer Elena who wrote back MUST show recontact ("复联待处理")
+        let elena = store.chat(by: "14075556611@c.us")!
+        XCTAssertEqual(store.health(for: elena).primary, .recontact)
 
-        // Outbound translation preview + 3 AI rewrite strategies + quote catalog + materials
-        let preview = store.translateDraft(chinese: "500件包税18.2美元", chatId: sofiaId)
-        XCTAssertFalse(preview.foreignText.isEmpty)
-        XCTAssertFalse(preview.backTranslation.isEmpty)
-        XCTAssertEqual(store.rewriteOptions(draft: "", chatId: sofiaId).count, 3)
-        XCTAssertGreaterThanOrEqual(store.quoteCatalog.count, 4)
-        XCTAssertGreaterThanOrEqual(store.materialAssets.count, 3)
+        // 3. Desktop `无需回复` clears recontact until next inbound
+        store.acknowledgeNoReplyNeeded(chatId: elena.chatId)
+        let elenaAcked = store.chat(by: elena.chatId)!
+        XCTAssertEqual(store.health(for: elenaAcked).primary, .closed)
 
-        // Send, react, edit, forward, revoke
-        let beforeCount = store.messages(for: sofiaId).count
-        let sent = store.appendOutgoing(chatId: sofiaId, text: preview.foreignText, chinesePreview: preview.backTranslation)
-        XCTAssertEqual(store.messages(for: sofiaId).count, beforeCount + 1)
+        // 4. Mandatory 2-choice task completion: "next" branch creates a new follow-up
+        let sofia = store.chat(by: "17875551234@c.us")!
+        let sofiaTask = store.customerProfile(for: sofia.chatId)!.tasks.first(where: { !$0.done })!
+        store.completeTaskWithLoop(
+            chatId: sofia.chatId,
+            taskId: sofiaTask.id,
+            outcome: "客户已积极回复推进",
+            outcomeNote: "确认 2 套价格",
+            updatedTags: nil,
+            nextAction: "next",
+            nextTitle: "明天跟进付款链接",
+            nextDueIso: DesktopDateHelper.isoString(Date().addingTimeInterval(24 * 3600))
+        )
+        let updatedSofiaTasks = store.customerProfile(for: sofia.chatId)!.tasks
+        XCTAssertTrue(updatedSofiaTasks.contains(where: { $0.id == sofiaTask.id && $0.done }))
+        XCTAssertTrue(updatedSofiaTasks.contains(where: { !$0.done && $0.title == "明天跟进付款链接" }))
 
-        store.toggleReaction(chatId: sofiaId, messageId: sent.id, emoji: "👍")
-        XCTAssertEqual(store.messages(for: sofiaId).last?.reactions, ["👍"])
+        // 5. Mandatory 2-choice task completion: "close" branch closes engagement & settles pending tasks
+        let marcus = store.chat(by: "13105559821@c.us")!
+        let marcusTask = store.customerProfile(for: marcus.chatId)!.tasks.first(where: { !$0.done })!
+        store.completeTaskWithLoop(
+            chatId: marcus.chatId,
+            taskId: marcusTask.id,
+            outcome: "已确认下单",
+            outcomeNote: "",
+            updatedTags: nil,
+            nextAction: "close",
+            closeReason: "已成交下单"
+        )
+        let closedMarcus = store.chat(by: marcus.chatId)!
+        XCTAssertEqual(closedMarcus.engagement, "closed")
+        XCTAssertTrue(store.customerProfile(for: marcus.chatId)!.tasks.allSatisfy(\.done))
+    }
 
-        store.editMessage(chatId: sofiaId, messageId: sent.id, newText: "Updated quote text")
-        XCTAssertEqual(store.messages(for: sofiaId).last?.text, "Updated quote text")
-        XCTAssertEqual(store.messages(for: sofiaId).last?.edited, true)
+    @MainActor
+    func testDesktopOrderTrackingAndAIGhostWorkflow() {
+        let store = MockWorkspaceStore(allowLocalSeed: false)
+        let sofia = store.chat(by: "17875551234@c.us")!
 
-        let marcusBefore = store.messages(for: marcusId).count
-        store.forwardMessage(store.messages(for: sofiaId).last!, toChatIds: [marcusId])
-        XCTAssertEqual(store.messages(for: marcusId).count, marcusBefore + 1)
+        // Order progression & undo (PRODUCT.md #10)
+        store.addOrder(chatId: sofia.chatId, number: "PR-TEST-01", placedAtIso: DesktopDateHelper.isoString(Date()))
+        let created = store.customerProfile(for: sofia.chatId)!.orders.first(where: { $0.number == "PR-TEST-01" })!
+        XCTAssertEqual(created.shipping, .pending)
+        XCTAssertEqual(created.reachedStepCount, 1)
 
-        store.revokeMessage(chatId: sofiaId, messageId: sent.id)
-        XCTAssertEqual(store.messages(for: sofiaId).last?.status, "revoked")
+        store.updateOrderShipping(chatId: sofia.chatId, orderId: created.id, nextStatus: .shipped)
+        var afterShip = store.customerProfile(for: sofia.chatId)!.orders.first(where: { $0.id == created.id })!
+        XCTAssertEqual(afterShip.shipping, .shipped)
+        XCTAssertEqual(afterShip.reachedStepCount, 2)
 
-        // Voice transcription + Group info + Follow-up overview + New chat check
-        let transcribed = store.transcribeVoice(chatId: sofiaId, messageId: "m_s4")
-        XCTAssertFalse(transcribed?.translation.isEmpty ?? true)
+        store.undoOrderStep(chatId: sofia.chatId, orderId: created.id)
+        afterShip = store.customerProfile(for: sofia.chatId)!.orders.first(where: { $0.id == created.id })!
+        XCTAssertEqual(afterShip.shipping, .pending)
+        XCTAssertEqual(afterShip.history.count, 1)
 
-        let groupDetail = store.groupInfo(for: "120363044118822@g.us")
-        XCTAssertGreaterThanOrEqual(groupDetail.members.count, 2)
-
-        XCTAssertFalse(store.followupOverviewItems().isEmpty)
-
-        let numCheck = store.checkNumber("+1 415 555 0199")
-        XCTAssertTrue(numCheck.registered)
-        let created = store.ensureNewDirectChat(phone: "+1 415 555 0199", name: "Bay Area Lead")
-        XCTAssertEqual(store.chat(for: created.chatId)?.name, "Bay Area Lead")
-
-        // Customer card update & task
-        store.updateCustomer(chatId: sofiaId, name: "Sofia VIP", tier: "S", status: "converted", tags: ["VIP"], notes: "Confirmed 500 pcs")
-        store.addTask(customerId: "c_sofia", title: "发形式发票", due: "今天 20:00")
-        let detail = store.customerDetail(for: sofiaId)
-        XCTAssertEqual(detail?.chat.name, "Sofia VIP")
-        XCTAssertEqual(detail?.chat.status, "converted")
-        XCTAssertTrue(detail?.tasks.contains(where: { $0.title == "发形式发票" }) ?? false)
-
-        // Simulated incoming push banner
-        let banner = store.simulateIncomingMessage()
-        XCTAssertFalse(banner.chatId.isEmpty)
-        XCTAssertGreaterThan(store.chat(for: banner.chatId)?.unread ?? 0, 0)
+        // AI Ghost Candidate generation + quick edit
+        let batch = store.generateAIGhostBatch(chat: sofia, instruction: "跟进这个客户", personaId: "p_consult", repName: "Irene")
+        XCTAssertEqual(batch.options.count, 3)
+        XCTAssertFalse(batch.analysis.isEmpty)
+        let edited = store.applyAIGhostQuickEdit(option: batch.options[0], how: "更短一点")
+        XCTAssertTrue(edited.text.count <= batch.options[0].text.count)
     }
 }

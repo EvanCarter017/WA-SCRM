@@ -158,6 +158,7 @@ function normalizeMessage(m, fallbackChatId = '', fallbackAccount = '') {
     quotedId,
     quotedText: quotedText.slice(0, 160),
     status: revoked ? 'revoked' : String(m.status || ''),
+    starred: Boolean(m.starred),
     hasMedia: Boolean(m.hasMedia || mediaObj || m.file),
     media: mediaObj,
     timestampMs: ts,
@@ -230,14 +231,26 @@ function createMobileApi({ dir, siteId, site, waLink = null, apnsPush = null, no
         phone: String(c.phone || ''),
         isGroup,
         unread: Math.max(0, Math.trunc(Number(c.unread) || 0)),
-        pinned: Boolean(c.pinned || c.star),
+        pinned: Boolean(c.pinned),
+        star: Boolean(c.star),
         muted: Boolean(c.muted || c.waMuted),
         archived: Boolean(c.archived),
+        blocked: Boolean(c.blocked),
         tags: Array.isArray(c.tags) ? c.tags.map(String) : [],
+        groups: Array.isArray(c.groups) ? c.groups.map(String) : [],
         tier: String(c.tier || ''),
         status: String(c.customerStatus || c.status || ''),
         notes: String(c.notes || ''),
         engagement: String(c.engagement || 'open'),
+        closedReason: String(c.closedReason || ''),
+        closedAt: String(c.closedAt || ''),
+        reactivatedCount: Math.max(0, Math.trunc(Number(c.reactivatedCount) || 0)),
+        recontactAckAt: parseStampMs(c.recontactAckAt || c.ackAt),
+        source: String(c.source || '未知来源'),
+        campaign: String(c.campaign || ''),
+        language: String(c.language || ''),
+        aiPersona: String(c.aiPersona || ''),
+        createdAt: String(c.createdAt || ''),
         lastMessageText: lastMsg ? (lastMsg.text || (lastMsg.hasMedia ? '[媒体消息]' : '')) : String(c.preview || c.lastMessage || ''),
         lastMessageSide: lastMsg ? lastMsg.side : '',
         lastMessageAt: lastMsg ? lastMsg.timestampMs : parseStampMs(c.lastAt || c.lastActiveAt || c.updatedAt),
@@ -272,13 +285,25 @@ function createMobileApi({ dir, siteId, site, waLink = null, apnsPush = null, no
               isGroup: group,
               unread: 0,
               pinned: false,
+              star: false,
               muted: false,
               archived: false,
+              blocked: false,
               tags: [],
+              groups: [],
               tier: '',
               status: '',
               notes: '',
               engagement: 'open',
+              closedReason: '',
+              closedAt: '',
+              reactivatedCount: 0,
+              recontactAckAt: 0,
+              source: '未知来源',
+              campaign: '',
+              language: '',
+              aiPersona: '',
+              createdAt: '',
               lastMessageText: '',
               lastMessageSide: '',
               lastMessageAt: 0,
@@ -378,11 +403,24 @@ function createMobileApi({ dir, siteId, site, waLink = null, apnsPush = null, no
       isGroup: entry.isGroup,
       unread: entry.unread,
       pinned: entry.pinned,
+      star: Boolean(entry.star),
       muted: entry.muted,
       archived: entry.archived,
+      blocked: Boolean(entry.blocked),
       tags: entry.tags,
+      groups: Array.isArray(entry.groups) ? entry.groups : [],
       tier: entry.tier,
       status: entry.status,
+      engagement: entry.engagement || 'open',
+      closedReason: entry.closedReason || '',
+      closedAt: entry.closedAt || '',
+      reactivatedCount: Number(entry.reactivatedCount || 0),
+      recontactAckAt: Number(entry.recontactAckAt || 0),
+      source: entry.source || '未知来源',
+      campaign: entry.campaign || '',
+      language: entry.language || '',
+      aiPersona: entry.aiPersona || '',
+      createdAt: entry.createdAt || '',
       lastMessageText: entry.lastMessageText,
       lastMessageSide: entry.lastMessageSide,
       lastMessageAt: entry.lastMessageAt,
@@ -489,6 +527,13 @@ function createMobileApi({ dir, siteId, site, waLink = null, apnsPush = null, no
         if (!Array.isArray(patch.tags) || patch.tags.length > 30) throw problem('invalid-request');
         updated.tags = [...new Set(patch.tags.map(t => String(t || '').trim().slice(0, 40)).filter(Boolean))];
       }
+      if (patch.groups !== undefined) {
+        if (!Array.isArray(patch.groups) || patch.groups.length > 20) throw problem('invalid-request');
+        updated.groups = [...new Set(patch.groups.map(g => String(g || '').trim().slice(0, 40)).filter(Boolean))];
+      }
+      if (patch.star !== undefined) updated.star = Boolean(patch.star);
+      if (patch.language !== undefined) updated.language = String(patch.language || '').trim().slice(0, 60);
+      if (patch.source !== undefined) updated.source = String(patch.source || '').trim().slice(0, 60);
       if (patch.tier !== undefined) {
         const tier = String(patch.tier || '').trim().toUpperCase();
         if (!TIERS.has(tier)) throw problem('invalid-request');
@@ -510,9 +555,11 @@ function createMobileApi({ dir, siteId, site, waLink = null, apnsPush = null, no
         if (!title) throw problem('invalid-request');
         const newTask = {
           id: `t_${now().toString(36)}_${crypto.randomBytes(4).toString('hex')}`,
+          customer: updated.id,
           customerId: updated.id,
           title,
           due: due || new Date(now() + 24 * 3600 * 1000).toISOString().slice(0, 10),
+          priority: patch.addTask.priority === 'high' ? 'high' : 'normal',
           done: false,
           createdAt: new Date(now()).toISOString(),
         };
@@ -522,7 +569,7 @@ function createMobileApi({ dir, siteId, site, waLink = null, apnsPush = null, no
       }
       if (patch.toggleTaskId) {
         const tid = String(patch.toggleTaskId).trim();
-        const found = tasks.find(t => t && String(t.id) === tid && String(t.customerId) === String(updated.id));
+        const found = tasks.find(t => t && String(t.id) === tid && (String(t.customerId || t.customer) === String(updated.id)));
         if (!found) throw problem('not-found');
         found.done = !found.done;
         found.completedAt = found.done ? new Date(now()).toISOString() : null;
@@ -533,7 +580,7 @@ function createMobileApi({ dir, siteId, site, waLink = null, apnsPush = null, no
       try {
         const saved = await site.writeDocInternal({ baseVersion, set: setPayload, by: user.username });
         syncSiteCustomers({ dir, siteId, customers: [updated], actorName: user.name || user.username });
-        const customerTasks = tasks.filter(t => t && String(t.customerId) === String(updated.id));
+        const customerTasks = tasks.filter(t => t && String(t.customerId || t.customer) === String(updated.id));
         return { version: saved.version, customer: updated, tasks: customerTasks };
       } catch (err) {
         if (err?.code === 'version-conflict' && attempt < maxRetries) continue;
@@ -730,7 +777,7 @@ function createMobileApi({ dir, siteId, site, waLink = null, apnsPush = null, no
           const proj = await loadMergedProjection(user);
           const entry = findChatEntry(proj, targetId);
           if (!entry) throw problem('not-found');
-          const customerTasks = proj.tasks.filter(t => t && String(t.customerId) === String(entry.customerId));
+          const customerTasks = proj.tasks.filter(t => t && String(t.customerId || t.customer) === String(entry.customerId));
           return sendJson(res, 200, {
             customer: {
               ...summarizeChat(entry),

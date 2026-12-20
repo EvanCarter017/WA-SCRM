@@ -3,1019 +3,1910 @@ import UIKit
 
 struct ChatDetailView: View {
     @Environment(AppState.self) private var appState
-    @Environment(\.colorScheme) private var colorScheme
     let chat: ChatSummary
 
     @State private var messages: [ChatMessage] = []
-    @State private var draft = ""
+    @State private var isLoading = true
+    @State private var draftText = ""
     @State private var isSending = false
-    @State private var isTranslatingOutbound = false
-    @State private var quotedMessage: ChatMessage?
-    @State private var editingMessage: ChatMessage?
-    @State private var outboundPreview: OutboundTranslationPreview?
+    @State private var isTranslating = false
+    @State private var errorText: String?
 
-    // Sheets & overlays
-    @State private var showRewriteSheet = false
+    // Desktop-aligned states
+    @State private var showCRMStripExpanded = false
+    @State private var showInChatSearch = false
+    @State private var inChatSearchQuery = ""
+    @State private var inChatSearchIndex = 0
+    @State private var isMsgSelectMode = false
+    @State private var selectedMsgIds: Set<String> = []
+
+    // Active sheets & modals
+    @State private var showCustomerSheet = false
+    @State private var showGroupInfoSheet = false
+    @State private var showAssignGroups = false
+    @State private var showAssignTags = false
+    @State private var showAIAssistantSheet = false
     @State private var showScriptsSheet = false
     @State private var showQuoteSheet = false
     @State private var showMaterialsSheet = false
-    @State private var showCustomerSheet = false
-    @State private var showGroupInfoSheet = false
-    @State private var forwardTargetMessage: ChatMessage?
-    @State private var previewImageMessage: ChatMessage?
-    @State private var remoteImageCache: [String: UIImage] = [:]
+    @State private var showStarredSheet = false
+    @State private var showArchiveSnapshotSheet = false
 
-    // Per-message UI state
-    @State private var transcribingIds: Set<String> = []
-    @State private var translatingIds: Set<String> = []
-    @State private var hiddenTranslations: Set<String> = []
-    @State private var revokeTarget: ChatMessage?
-    @State private var toastText: String?
-    @State private var rewriteOptionsLoaded: [AIRewriteOption] = []
+    // Follow-up quick schedule & closed-loop completion from chat strip
+    @State private var snoozePresetDate: Date?
+    @State private var showSnoozeSheet = false
+    @State private var completeLoopTask: FollowupTask?
+
+    // Composer helpers
+    @State private var quotedMessage: ChatMessage?
+    @State private var outboundPreview: OutboundTranslationPreview?
+    @State private var forwardMessageIds: [String] = []
+    @State private var showForwardSheet = false
+    @State private var editingMessage: ChatMessage?
+    @State private var editDraftText = ""
+    @State private var pendingDeleteIds: [String] = []
+    @State private var showDeleteDialog = false
+    @State private var lightboxImage: UIImage?
+    @State private var lightboxCaption: String = ""
+
+    @Environment(\.colorScheme) private var colorScheme
 
     private var currentChat: ChatSummary {
-        appState.chatById(chat.chatId) ?? chat
+        let _ = appState.storeRevision
+        return appState.chatById(chat.chatId) ?? chat
     }
 
-    private var canvasColor: Color {
-        colorScheme == .dark ? WADeskTheme.chatCanvasDark : WADeskTheme.chatCanvasLight
+    private var currentHealth: EngagementHealth {
+        let _ = appState.storeRevision
+        return appState.mockStore.health(for: currentChat)
     }
 
-    private var customerSubtitle: String {
-        if currentChat.isGroup {
-            return "WhatsApp 群聊 · 点击查看成员"
+    private var targetLanguage: String? {
+        currentChat.effectiveTargetLanguage
+    }
+
+    private var sendGuardActiveForChat: Bool {
+        appState.sendGuardEnabled && targetLanguage != nil
+    }
+
+    private var showTranslationsInStream: Bool {
+        appState.autoShowTranslations && !appState.hideTranslationsGlobal
+    }
+
+    private var searchMatchIds: [String] {
+        let q = inChatSearchQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard showInChatSearch, !q.isEmpty else { return [] }
+        return messages
+            .filter { $0.status != "revoked" && ($0.text.lowercased().contains(q) || $0.translation.lowercased().contains(q)) }
+            .map(\.id)
+    }
+
+    private var activeSearchHitId: String? {
+        guard !searchMatchIds.isEmpty else { return nil }
+        let safe = min(max(0, inChatSearchIndex), searchMatchIds.count - 1)
+        return searchMatchIds[safe]
+    }
+
+    private var sendButtonLabel: String {
+        if isTranslating { return "译" }
+        if let p = outboundPreview, p.sourceText == draftText.trimmingCharacters(in: .whitespacesAndNewlines) {
+            return "发译文"
         }
-        let profile = appState.mockStore.customerDetail(for: currentChat.chatId)
-        let parts = [
-            currentChat.tier.isEmpty ? "" : "\(currentChat.tier)级",
-            profile?.countryLabel ?? "",
-            profile?.customerLanguage ?? "",
-        ].filter { !$0.isEmpty }
-        return parts.isEmpty ? (currentChat.phone.isEmpty ? "点击查看客户资料卡" : currentChat.phone) : parts.joined(separator: " · ")
+        return ""
     }
 
     var body: some View {
         VStack(spacing: 0) {
+            if showInChatSearch {
+                inChatSearchBar
+                Divider().opacity(0.45)
+            }
+
+            if !currentChat.isGroup {
+                desktopCRMCollabStrip
+                Divider().opacity(0.4)
+            }
+
+            if currentChat.blocked && !currentChat.isGroup {
+                HStack(spacing: 8) {
+                    Image(systemName: "hand.raised.fill")
+                    Text("已拉黑此联系人，不再接收或发送消息")
+                        .font(.caption.weight(.medium))
+                    Spacer()
+                    Button("取消拉黑") {
+                        appState.mockStore.toggleBlocked(chatId: currentChat.chatId)
+                        appState.syncFromMockStore()
+                    }
+                    .font(.caption.weight(.semibold))
+                }
+                .foregroundStyle(WADeskTheme.dangerRed)
+                .padding(.horizontal, 14)
+                .padding(.vertical, 8)
+                .background(WADeskTheme.dangerRed.opacity(0.1))
+            }
+
+            if let errorText {
+                HStack(spacing: 6) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                    Text(errorText)
+                    Spacer()
+                    Button("关闭") { self.errorText = nil }
+                        .font(.caption2.bold())
+                }
+                .font(.caption)
+                .foregroundStyle(.white)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 7)
+                .background(WADeskTheme.dangerRed)
+            }
+
+            // Messages + Inline Desktop AI Ghost Bubbles
             ScrollViewReader { proxy in
                 ScrollView {
                     LazyVStack(spacing: 10) {
-                        ForEach(Array(messages.enumerated()), id: \.element.id) { index, msg in
-                            if shouldShowDateDivider(at: index) {
-                                Text(WADeskTheme.formatDayDivider(msg.timestampMs))
-                                    .font(.caption2.weight(.medium))
-                                    .foregroundStyle(.secondary)
-                                    .padding(.horizontal, 10)
-                                    .padding(.vertical, 3)
-                                    .background(.ultraThinMaterial, in: Capsule())
-                                    .padding(.vertical, 4)
-                            }
-
-                            ChatBubbleRow(
-                                message: msg,
-                                isGroup: currentChat.isGroup,
-                                showTranslation: appState.autoShowTranslations && !hiddenTranslations.contains(msg.id),
-                                isTranscribing: transcribingIds.contains(msg.id),
-                                isTranslating: translatingIds.contains(msg.id),
-                                remoteImage: remoteImageCache[msg.id],
-                                onTapImage: { previewImageMessage = msg },
-                                onTranscribeVoice: { Task { await transcribeVoice(msg) } },
-                                onTranslateSingle: { Task { await translateSingle(msg) } },
-                                onQuickReact: { emoji in Task { await react(msg, emoji: emoji) } },
-                                onReply: {
-                                    editingMessage = nil
-                                    quotedMessage = msg
-                                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                                },
-                                onForward: {
-                                    forwardTargetMessage = msg
-                                },
-                                onEdit: {
-                                    quotedMessage = nil
-                                    editingMessage = msg
-                                    draft = msg.text
-                                },
-                                onToggleTranslation: {
-                                    if hiddenTranslations.contains(msg.id) {
-                                        hiddenTranslations.remove(msg.id)
-                                    } else {
-                                        hiddenTranslations.insert(msg.id)
-                                    }
-                                },
-                                onCopyText: { text in
-                                    UIPasteboard.general.string = text
-                                    flashToast("已复制到剪贴板")
-                                },
-                                onRequestRevoke: {
-                                    revokeTarget = msg
-                                }
+                        if isLoading && messages.isEmpty {
+                            ProgressView("正在同步消息…")
+                                .padding(.top, 48)
+                        } else if messages.isEmpty {
+                            ContentUnavailableView(
+                                appState.hideTranslationsGlobal ? "No messages yet" : "还没有会话消息",
+                                systemImage: "bubble.left",
+                                description: Text(appState.hideTranslationsGlobal ? "Type a message to start." : "发送第一条消息开始沟通，发送保护会自动帮你先译后发。")
                             )
-                            .id(msg.id)
-                            .task(id: msg.id) {
-                                await loadRemoteMediaIfNeeded(msg)
+                            .padding(.top, 40)
+                        } else {
+                            ForEach(Array(messages.enumerated()), id: \.element.id) { idx, msg in
+                                if shouldShowDayDivider(at: idx) {
+                                    Text(WADeskTheme.formatDayDivider(msg.timestampMs))
+                                        .font(.caption2.weight(.medium))
+                                        .foregroundStyle(.secondary)
+                                        .padding(.horizontal, 10)
+                                        .padding(.vertical, 4)
+                                        .background(.thinMaterial, in: Capsule())
+                                        .padding(.vertical, 4)
+                                }
+
+                                let isHit = searchMatchIds.contains(msg.id)
+                                let isActiveHit = activeSearchHitId == msg.id
+                                HStack(alignment: .center, spacing: 8) {
+                                    if isMsgSelectMode {
+                                        Button {
+                                            toggleMsgSelected(msg)
+                                        } label: {
+                                            Image(systemName: selectedMsgIds.contains(msg.id) ? "checkmark.circle.fill" : "circle")
+                                                .font(.title3)
+                                                .foregroundStyle(msg.status == "revoked" ? Color.gray.opacity(0.35) : (selectedMsgIds.contains(msg.id) ? WADeskTheme.primaryBlue : .secondary))
+                                        }
+                                        .disabled(msg.status == "revoked")
+                                    }
+
+                                    MessageBubbleRow(
+                                        message: msg,
+                                        isGroup: currentChat.isGroup,
+                                        showTranslation: showTranslationsInStream,
+                                        isSearchHit: isHit,
+                                        isActiveSearchHit: isActiveHit,
+                                        onTapImage: { img, cap in
+                                            lightboxImage = img
+                                            lightboxCaption = cap
+                                        },
+                                        onTranscribeVoice: { transcribe(msg) },
+                                        onQuickReact: { emoji in react(to: msg, emoji: emoji) },
+                                        onReply: { quotedMessage = msg },
+                                        onToggleStar: { toggleStarMessages([msg.id]) },
+                                        onForward: {
+                                            forwardMessageIds = [msg.id]
+                                            showForwardSheet = true
+                                        },
+                                        onTranslateSingle: { translateSingle(msg) },
+                                        onEnterMultiSelect: {
+                                            isMsgSelectMode = true
+                                            selectedMsgIds = msg.status == "revoked" ? [] : [msg.id]
+                                        },
+                                        onEdit: {
+                                            editingMessage = msg
+                                            editDraftText = msg.text
+                                        },
+                                        onDelete: {
+                                            pendingDeleteIds = [msg.id]
+                                            showDeleteDialog = true
+                                        }
+                                    )
+                                }
+                                .id(msg.id)
+                                .contentShape(Rectangle())
+                                .onTapGesture {
+                                    if isMsgSelectMode {
+                                        toggleMsgSelected(msg)
+                                    }
+                                }
                             }
                         }
+
+                        // 1:1 Desktop Inline AI Ghost Candidate Bubbles (fidelity-ai.js:1368-1465)
+                        if let batch = appState.ghostBatchesByChat[currentChat.chatId] {
+                            AIGhostCandidatesView(
+                                batch: batch,
+                                personas: appState.mockStore.personas,
+                                onSelectOption: { idx in updateGhostBatch { $0.selectedIndex = idx; $0.editing = false } },
+                                onSwitchPersona: { newPersonaId in regenerateGhost(personaId: newPersonaId) },
+                                onEditInstruction: { showAIAssistantSheet = true },
+                                onRegenerate: { regenerateGhost(personaId: batch.personaId) },
+                                onToggleEdit: { updateGhostBatch { $0.editing.toggle() } },
+                                onUpdateOptionText: { idx, newText in
+                                    updateGhostBatch { b in
+                                        guard idx < b.options.count else { return }
+                                        b.options[idx].text = newText
+                                        if newText != b.options[idx].aiText {
+                                            b.options[idx].zhStale = true
+                                        }
+                                    }
+                                },
+                                onUpdateEditHow: { idx, how in
+                                    updateGhostBatch { b in
+                                        guard idx < b.options.count else { return }
+                                        b.options[idx].editHow = how
+                                    }
+                                },
+                                onAIQuickEdit: { idx in runAIGhostQuickEdit(index: idx) },
+                                onSendSelected: { sendSelectedGhostOption() },
+                                onCancel: { appState.ghostBatchesByChat.removeValue(forKey: currentChat.chatId) }
+                            )
+                            .id("ai_ghost_anchor")
+                            .padding(.top, 6)
+                        }
+
+                        Color.clear.frame(height: 6).id("bottom_anchor")
                     }
                     .padding(.horizontal, 12)
                     .padding(.vertical, 10)
                 }
-                .background(canvasColor)
                 .scrollDismissesKeyboard(.interactively)
-                .onAppear {
-                    if let last = messages.last {
-                        proxy.scrollTo(last.id, anchor: .bottom)
+                .background(colorScheme == .dark ? WADeskTheme.chatCanvasDark : WADeskTheme.chatCanvasLight)
+                .onChange(of: messages.count) { _, _ in
+                    withAnimation(.easeOut(duration: 0.2)) {
+                        proxy.scrollTo("bottom_anchor", anchor: .bottom)
                     }
                 }
-                .onChange(of: messages.count) { _, _ in
-                    if let last = messages.last {
-                        withAnimation(.easeOut(duration: 0.2)) {
-                            proxy.scrollTo(last.id, anchor: .bottom)
+                .onChange(of: appState.ghostBatchesByChat[currentChat.chatId]?.id) { _, newId in
+                    if newId != nil {
+                        withAnimation(.easeOut(duration: 0.25)) {
+                            proxy.scrollTo("ai_ghost_anchor", anchor: .bottom)
+                        }
+                    }
+                }
+                .onChange(of: activeSearchHitId) { _, hitId in
+                    if let hitId {
+                        withAnimation(.easeInOut(duration: 0.2)) {
+                            proxy.scrollTo(hitId, anchor: .center)
                         }
                     }
                 }
             }
 
-            composerArea
-        }
-        .overlay(alignment: .top) {
-            if let toast = toastText {
-                Text(toast)
-                    .font(.caption.weight(.medium))
-                    .foregroundStyle(.white)
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 7)
-                    .background(.black.opacity(0.78), in: Capsule())
-                    .padding(.top, 10)
-                    .transition(.opacity.combined(with: .move(edge: .top)))
+            // Bottom area: either Multi-Select Action Bar OR Desktop-aligned Composer
+            if isMsgSelectMode {
+                multiSelectBottomBar
+            } else {
+                composerStack
             }
         }
         .navigationBarTitleDisplayMode(.inline)
+        .toolbar(.hidden, for: .tabBar)
         .toolbar {
             ToolbarItem(placement: .principal) {
                 Button {
-                    if currentChat.isGroup { showGroupInfoSheet = true }
-                    else { showCustomerSheet = true }
+                    if currentChat.isGroup {
+                        showGroupInfoSheet = true
+                    } else {
+                        showCustomerSheet = true
+                    }
                 } label: {
-                    VStack(spacing: 1) {
-                        Text(currentChat.name)
-                            .font(.subheadline.weight(.semibold))
-                            .foregroundStyle(.primary)
-                            .lineLimit(1)
-                        Text(customerSubtitle)
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
-                            .lineLimit(1)
+                    HStack(spacing: 8) {
+                        ChatAvatarView(chat: currentChat, size: 32)
+                        VStack(alignment: .leading, spacing: 1) {
+                            HStack(spacing: 4) {
+                                Text(currentChat.name)
+                                    .font(.subheadline.weight(.semibold))
+                                    .foregroundStyle(.primary)
+                                    .lineLimit(1)
+                                if !currentChat.tier.isEmpty && !currentChat.isGroup {
+                                    Text(currentChat.tier)
+                                        .font(.system(size: 10, weight: .bold))
+                                        .foregroundStyle(WADeskTheme.tierColor(currentChat.tier))
+                                        .padding(.horizontal, 4)
+                                        .padding(.vertical, 1)
+                                        .background(WADeskTheme.tierColor(currentChat.tier).opacity(0.14), in: RoundedRectangle(cornerRadius: 4))
+                                }
+                            }
+                            Text(currentChat.isGroup ? "WhatsApp 群聊 · 点此查看成员与简介" : subtitleLine)
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                        }
                     }
                 }
                 .buttonStyle(.plain)
             }
 
             ToolbarItemGroup(placement: .topBarTrailing) {
+                // 1:1 Desktop: One-tap hide translations for screenshots
                 Button {
-                    appState.autoShowTranslations.toggle()
-                    flashToast(appState.autoShowTranslations ? "已开启译文显示" : "已隐藏消息译文")
+                    appState.hideTranslationsGlobal.toggle()
+                    appState.showToast(appState.hideTranslationsGlobal ? "已隐藏译文（方便截图）" : "已恢复显示译文")
                 } label: {
-                    Image(systemName: appState.autoShowTranslations ? "character.bubble.fill" : "character.bubble")
-                        .accessibilityLabel("切换译文显示")
+                    Image(systemName: appState.hideTranslationsGlobal ? "character.book.closed" : "character.book.closed.fill")
+                        .foregroundStyle(appState.hideTranslationsGlobal ? .secondary : WADeskTheme.primaryBlue)
+                }
+                .accessibilityLabel(appState.hideTranslationsGlobal ? "恢复显示译文" : "一键隐藏译文")
+
+                // 1:1 Desktop: In-chat search
+                Button {
+                    withAnimation(.easeInOut(duration: 0.2)) {
+                        showInChatSearch.toggle()
+                        if !showInChatSearch {
+                            inChatSearchQuery = ""
+                            inChatSearchIndex = 0
+                        }
+                    }
+                } label: {
+                    Image(systemName: "magnifyingglass")
+                        .foregroundStyle(showInChatSearch ? WADeskTheme.primaryBlue : .primary)
                 }
 
-                Button {
-                    if currentChat.isGroup { showGroupInfoSheet = true }
-                    else { showCustomerSheet = true }
+                // Contact / Group Info + Tools menu
+                Menu {
+                    if currentChat.isGroup {
+                        Button { showGroupInfoSheet = true } label: { Label("群信息与群成员", systemImage: "person.3") }
+                    } else {
+                        Button { showCustomerSheet = true } label: { Label("客户档案 / 信息 / 订单", systemImage: "person.text.rectangle") }
+                        Button { showAssignGroups = true } label: { Label("客户分组", systemImage: "square.stack.3d.up") }
+                        Button { showAssignTags = true } label: { Label("客户标签", systemImage: "tag") }
+                    }
+                    Button { showStarredSheet = true } label: {
+                        let cnt = messages.filter { $0.starred && $0.status != "revoked" }.count
+                        Label(cnt > 0 ? "星标消息 (\(cnt))" : "星标消息", systemImage: "star")
+                    }
+                    Button {
+                        isMsgSelectMode.toggle()
+                        selectedMsgIds.removeAll()
+                    } label: {
+                        Label(isMsgSelectMode ? "退出多选消息" : "多选消息", systemImage: "checkmark.circle")
+                    }
+                    if !currentChat.isGroup {
+                        Divider()
+                        Button { showArchiveSnapshotSheet = true } label: { Label("移入聊天记录", systemImage: "tray.and.arrow.down") }
+                        Button {
+                            appState.toggleStar(chatId: currentChat.chatId)
+                        } label: {
+                            Label(currentChat.star ? "取消特别关注" : "设为特别关注", systemImage: currentChat.star ? "heart.slash" : "heart")
+                        }
+                        Button {
+                            appState.toggleArchived(chatId: currentChat.chatId)
+                            appState.showToast(currentChat.archived ? "已归档聊天" : "已取消归档")
+                        } label: {
+                            Label(currentChat.archived ? "取消归档" : "归档聊天", systemImage: "archivebox")
+                        }
+                        Button(role: .destructive) {
+                            appState.mockStore.toggleBlocked(chatId: currentChat.chatId)
+                            appState.syncFromMockStore()
+                        } label: {
+                            Label(currentChat.blocked ? "取消拉黑" : "拉黑联系人", systemImage: "hand.raised")
+                        }
+                    }
                 } label: {
-                    Image(systemName: currentChat.isGroup ? "person.3.sequence" : "person.text.rectangle")
-                        .accessibilityLabel(currentChat.isGroup ? "群成员信息" : "客户资料卡")
+                    Image(systemName: "ellipsis.circle")
                 }
             }
-        }
-        .sheet(isPresented: $showCustomerSheet) {
-            CustomerCardSheet(chatId: currentChat.chatId)
-                .presentationDetents([.medium, .large])
-                .presentationDragIndicator(.visible)
-        }
-        .sheet(isPresented: $showGroupInfoSheet) {
-            GroupInfoSheet(chat: currentChat)
-                .presentationDetents([.medium, .large])
-                .presentationDragIndicator(.visible)
-        }
-        .sheet(isPresented: $showRewriteSheet) {
-            AIRewriteSheet(
-                chatId: currentChat.chatId,
-                draft: draft,
-                options: rewriteOptionsLoaded.isEmpty
-                    ? appState.mockStore.rewriteOptions(draft: draft, chatId: currentChat.chatId)
-                    : rewriteOptionsLoaded
-            ) { option in
-                outboundPreview = OutboundTranslationPreview(
-                    sourceChinese: draft.isEmpty ? option.strategy : draft,
-                    targetLanguage: appState.mockStore.customerDetail(for: currentChat.chatId)?.customerLanguage ?? "外文",
-                    foreignText: option.foreignText,
-                    backTranslation: option.backTranslation,
-                    originLabel: "AI 改写预览 · \(option.strategy)（核对后再发）"
-                )
-                showRewriteSheet = false
-                UIImpactFeedbackGenerator(style: .medium).impactOccurred()
-            }
-            .presentationDetents([.medium, .large])
-            .presentationDragIndicator(.visible)
-        }
-        .sheet(isPresented: $showScriptsSheet) {
-            QuickScriptsSheet(scripts: appState.mockStore.quickScripts) { item in
-                outboundPreview = OutboundTranslationPreview(
-                    sourceChinese: item.chineseHint,
-                    targetLanguage: "快捷话术",
-                    foreignText: item.foreignText,
-                    backTranslation: item.chineseHint,
-                    originLabel: "快捷话术 · \(item.title)（核对后再发）"
-                )
-                showScriptsSheet = false
-            }
-            .presentationDetents([.medium, .large])
-            .presentationDragIndicator(.visible)
-        }
-        .sheet(isPresented: $showQuoteSheet) {
-            QuoteBuilderSheet(catalog: appState.mockStore.quoteCatalog) { preview in
-                outboundPreview = preview
-            }
-            .presentationDetents([.medium, .large])
-            .presentationDragIndicator(.visible)
-        }
-        .sheet(isPresented: $showMaterialsSheet) {
-            MaterialsAndMediaSheet(
-                materials: appState.mockStore.materialAssets,
-                onSendLocalPhoto: { image, caption in
-                    Task { await sendLocalPhoto(image, caption: caption) }
-                },
-                onSendMaterial: { asset in
-                    Task { await sendMaterialAsset(asset) }
-                }
-            )
-            .presentationDetents([.medium, .large])
-            .presentationDragIndicator(.visible)
-        }
-        .sheet(item: $forwardTargetMessage) { msg in
-            ForwardPickerSheet(
-                message: msg,
-                chats: appState.isDemoMode ? appState.mockStore.listAllChats() : (appState.directChats + appState.groupChats)
-            ) { targetIds in
-                Task { await forward(msg, toChatIds: targetIds) }
-            }
-            .presentationDetents([.medium, .large])
-            .presentationDragIndicator(.visible)
-        }
-        .fullScreenCover(item: $previewImageMessage) { msg in
-            ImageLightboxView(message: msg, remoteImage: remoteImageCache[msg.id])
-        }
-        .confirmationDialog("撤回这条消息？撤回后对方将无法查看原内容。", isPresented: Binding(
-            get: { revokeTarget != nil },
-            set: { if !$0 { revokeTarget = nil } }
-        ), titleVisibility: .visible) {
-            Button("确认撤回", role: .destructive) {
-                if let target = revokeTarget {
-                    Task { await revoke(target) }
-                }
-                revokeTarget = nil
-            }
-            Button("取消", role: .cancel) { revokeTarget = nil }
         }
         .task {
             await loadMessages()
             appState.markChatRead(chatId: currentChat.chatId)
         }
-    }
-
-    private func shouldShowDateDivider(at index: Int) -> Bool {
-        guard index < messages.count else { return false }
-        if index == 0 { return true }
-        let prev = messages[index - 1].timestampMs
-        let curr = messages[index].timestampMs
-        guard prev > 0, curr > 0 else { return false }
-        let cal = Calendar.current
-        return !cal.isDate(
-            Date(timeIntervalSince1970: Double(prev) / 1000.0),
-            inSameDayAs: Date(timeIntervalSince1970: Double(curr) / 1000.0)
-        )
-    }
-
-    private var composerArea: some View {
-        VStack(spacing: 0) {
-            Divider()
-
-            if let editing = editingMessage {
-                HStack(spacing: 8) {
-                    Image(systemName: "pencil.line")
-                        .foregroundStyle(.indigo)
-                    VStack(alignment: .leading, spacing: 1) {
-                        Text("正在编辑已发消息")
-                            .font(.caption2.weight(.semibold))
-                            .foregroundStyle(.indigo)
-                        Text(editing.text)
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                            .lineLimit(1)
+        .onChange(of: draftText) { _, newVal in
+            let trimmed = newVal.trimmingCharacters(in: .whitespacesAndNewlines)
+            if let preview = outboundPreview, preview.sourceText != trimmed {
+                outboundPreview = nil
+            }
+        }
+        .sheet(isPresented: $showCustomerSheet) {
+            CustomerCardSheet(chat: currentChat)
+        }
+        .sheet(isPresented: $showGroupInfoSheet) {
+            GroupInfoSheet(chat: currentChat)
+        }
+        .sheet(isPresented: $showAssignGroups) {
+            AssignCustomerGroupsSheet(chatIds: [currentChat.chatId], isManageOnly: false)
+        }
+        .sheet(isPresented: $showAssignTags) {
+            AssignCustomerTagsSheet(chatIds: [currentChat.chatId])
+        }
+        .sheet(isPresented: $showAIAssistantSheet) {
+            AIAssistantCommandSheet(
+                chat: currentChat,
+                initialDraft: draftText,
+                onGenerate: { instruction, personaId, repName in
+                    showAIAssistantSheet = false
+                    // Mirror desktop: if draft was short (<300 chars) and used as instruction, clear composer!
+                    if draftText.trimmingCharacters(in: .whitespacesAndNewlines).count <= 300 {
+                        draftText = ""
+                        outboundPreview = nil
                     }
-                    Spacer()
-                    Button {
-                        editingMessage = nil
-                        draft = ""
-                    } label: {
-                        Image(systemName: "xmark.circle.fill")
-                            .foregroundStyle(.secondary)
+                    launchAIGhostGeneration(instruction: instruction, personaId: personaId, repName: repName)
+                }
+            )
+        }
+        .sheet(isPresented: $showScriptsSheet) {
+            // 1:1 Desktop: Scripts ALWAYS fill composer, NEVER auto-send!
+            QuickScriptsSheet { script in
+                draftText = script.foreignText
+                outboundPreview = nil
+                showScriptsSheet = false
+                appState.showToast("已填入输入框，请确认后发送")
+            }
+        }
+        .sheet(isPresented: $showQuoteSheet) {
+            // 1:1 Desktop fidelity-pricelist.js: Confirmed quotes ONLY populate composer (never send).
+            QuoteBuilderSheet(targetLanguage: targetLanguage ?? "英语") { quoteText in
+                draftText = quoteText
+                outboundPreview = nil
+                showQuoteSheet = false
+                appState.showToast("报价已填入输入框，确认后再发送")
+            }
+        }
+        .sheet(isPresented: $showMaterialsSheet) {
+            MaterialsAndMediaSheet(
+                onSendMaterial: { mat in
+                    sendMaterial(mat)
+                    showMaterialsSheet = false
+                },
+                onSendPhoto: { image, caption in
+                    sendPickedPhoto(image: image, caption: caption)
+                    showMaterialsSheet = false
+                }
+            )
+        }
+        .sheet(isPresented: $showForwardSheet) {
+            ForwardPickerSheet(excludingChatId: currentChat.chatId) { targetIds in
+                forwardSelectedMessages(ids: forwardMessageIds, to: targetIds)
+                showForwardSheet = false
+                isMsgSelectMode = false
+                selectedMsgIds.removeAll()
+            }
+        }
+        .sheet(isPresented: $showStarredSheet) {
+            StarredMessagesSheet(
+                chatName: currentChat.name,
+                messages: messages.filter { $0.starred && $0.status != "revoked" }
+            )
+        }
+        .sheet(isPresented: $showArchiveSnapshotSheet) {
+            ArchiveChatSnapshotSheet(chat: currentChat, messageCount: messages.count)
+        }
+        .sheet(isPresented: $showSnoozeSheet) {
+            SnoozeFollowupSheet(chat: currentChat, initialDate: snoozePresetDate ?? Date().addingTimeInterval(86400))
+        }
+        .sheet(item: $completeLoopTask) { task in
+            CompleteFollowupLoopSheet(chat: currentChat, task: task)
+        }
+        .sheet(item: $editingMessage) { msg in
+            NavigationStack {
+                Form {
+                    Section("编辑已发送消息") {
+                        TextEditor(text: $editDraftText)
+                            .frame(minHeight: 100)
                     }
                 }
-                .padding(.horizontal, 14)
-                .padding(.vertical, 8)
-                .background(Color.indigo.opacity(0.08))
+                .navigationTitle("编辑消息")
+                .navigationBarTitleDisplayMode(.inline)
+                .toolbar {
+                    ToolbarItem(placement: .cancellationAction) { Button("取消") { editingMessage = nil } }
+                    ToolbarItem(placement: .confirmationAction) {
+                        Button("保存") {
+                            let clean = editDraftText.trimmingCharacters(in: .whitespacesAndNewlines)
+                            if !clean.isEmpty { saveEditedMessage(msg, newText: clean) }
+                            editingMessage = nil
+                        }
+                        .fontWeight(.semibold)
+                    }
+                }
             }
+            .presentationDetents([.medium])
+        }
+        .confirmationDialog(
+            "删除 \(pendingDeleteIds.count) 条消息？",
+            isPresented: $showDeleteDialog,
+            titleVisibility: .visible
+        ) {
+            let canRevokeAll = pendingDeleteIds.allSatisfy { id in
+                messages.first(where: { $0.id == id })?.side == "out"
+            }
+            if canRevokeAll {
+                Button("为所有人删除（撤回）", role: .destructive) {
+                    executeDelete(ids: pendingDeleteIds, everyone: true)
+                }
+            }
+            Button("为我删除", role: .destructive) {
+                executeDelete(ids: pendingDeleteIds, everyone: false)
+            }
+            Button("取消", role: .cancel) { pendingDeleteIds = [] }
+        }
+        .fullScreenCover(isPresented: Binding(
+            get: { lightboxImage != nil },
+            set: { if !$0 { lightboxImage = nil } }
+        )) {
+            if let img = lightboxImage {
+                ImageLightboxView(image: img, caption: lightboxCaption) {
+                    lightboxImage = nil
+                }
+            }
+        }
+    }
+
+    private var subtitleLine: String {
+        let parts = [
+            currentChat.phone,
+            currentChat.source.isEmpty ? nil : currentChat.source,
+            targetLanguage.map { "译为\($0)" } ?? "发原文",
+        ].compactMap { $0 }.filter { !$0.isEmpty }
+        return parts.joined(separator: " · ")
+    }
+
+    // MARK: - 1:1 Desktop CRM Collaboration Strip (Mobile-Adapted)
+
+    private var desktopCRMCollabStrip: some View {
+        let h = currentHealth
+        let isUrgent = h.overdue || h.recontact
+        return VStack(spacing: 0) {
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 7) {
+                    // Primary status pill (only shown when human created follow-up or closed — PRODUCT.md #1)
+                    if let primary = h.primary {
+                        Button {
+                            appState.jumpToFollowupCenter(customerId: currentChat.customerId)
+                        } label: {
+                            HStack(spacing: 4) {
+                                Circle()
+                                    .fill(primaryColor(primary))
+                                    .frame(width: 6, height: 6)
+                                Text(primary.label)
+                                    .font(.caption2.weight(.bold))
+                            }
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 5)
+                            .background(primaryColor(primary).opacity(0.14), in: Capsule())
+                            .foregroundStyle(primaryColor(primary))
+                        }
+                        .buttonStyle(.plain)
+                    }
+
+                    // Snooze / Next Task actions (1:1 fidelity-lifecycle.js:2128-2142)
+                    if let next = h.nextTask {
+                        Button {
+                            appState.jumpToFollowupCenter(customerId: currentChat.customerId)
+                        } label: {
+                            Text("\(h.overdue ? "已逾期：" : "跟进：")\(DesktopDateHelper.shortDueLabel(next.due))")
+                                .font(.caption2.weight(.semibold))
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 5)
+                                .background((h.overdue ? WADeskTheme.dangerRed : WADeskTheme.primaryBlue).opacity(0.12), in: Capsule())
+                                .foregroundStyle(h.overdue ? WADeskTheme.dangerRed : WADeskTheme.primaryBlue)
+                        }
+                        .buttonStyle(.plain)
+
+                        Button {
+                            let tmr = Calendar.current.date(byAdding: .day, value: 1, to: Date()) ?? Date().addingTimeInterval(86400)
+                            appState.mockStore.snoozeFollowup(chatId: currentChat.chatId, dueIso: DesktopDateHelper.isoString(tmr), title: next.title)
+                            appState.syncFromMockStore()
+                            appState.showToast("已顺延至明天")
+                        } label: {
+                            Text("顺延明天")
+                                .font(.caption2.weight(.medium))
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 5)
+                                .background(Color(.secondarySystemBackground), in: Capsule())
+                                .foregroundStyle(.primary)
+                        }
+                        .buttonStyle(.plain)
+
+                        Button {
+                            completeLoopTask = next
+                        } label: {
+                            Text("完成/结案")
+                                .font(.caption2.weight(.semibold))
+                                .padding(.horizontal, 9)
+                                .padding(.vertical, 5)
+                                .background(WADeskTheme.primaryBlue, in: Capsule())
+                                .foregroundStyle(.white)
+                        }
+                        .buttonStyle(.plain)
+                    } else if !h.closed {
+                        Text("跟进:")
+                            .font(.caption2.weight(.medium))
+                            .foregroundStyle(.secondary)
+                        quickSnoozeChip("明天", date: Date().addingTimeInterval(24 * 3600))
+                        quickSnoozeChip("3天后", date: Date().addingTimeInterval(72 * 3600))
+                        quickSnoozeChip("下周一", date: DesktopDateHelper.nextMonday())
+                        quickSnoozeChip("选日期", date: Date().addingTimeInterval(24 * 3600), muted: true)
+                    } else {
+                        Button {
+                            snoozePresetDate = Date().addingTimeInterval(24 * 3600)
+                            showSnoozeSheet = true
+                        } label: {
+                            Label("重新跟进", systemImage: "arrow.counterclockwise")
+                                .font(.caption2.weight(.semibold))
+                                .padding(.horizontal, 9)
+                                .padding(.vertical, 5)
+                                .background(WADeskTheme.primaryBlue, in: Capsule())
+                                .foregroundStyle(.white)
+                        }
+                        .buttonStyle(.plain)
+                    }
+
+                    // Desktop `无需回复` button when awaiting reply or recontact
+                    if h.awaitingReply || h.recontact {
+                        Button {
+                            appState.mockStore.acknowledgeNoReplyNeeded(chatId: currentChat.chatId)
+                            appState.syncFromMockStore()
+                            appState.showToast("已标为「无需回复」，客户下次来信自动恢复提醒")
+                        } label: {
+                            Label("无需回复", systemImage: "checkmark")
+                                .font(.caption2.weight(.semibold))
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 5)
+                                .background(WADeskTheme.warningAmber.opacity(0.16), in: Capsule())
+                                .foregroundStyle(WADeskTheme.warningAmber)
+                        }
+                        .buttonStyle(.plain)
+                    }
+
+                    // Quick Group & Tag pills
+                    Button {
+                        showAssignGroups = true
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: "square.stack.3d.up")
+                                .font(.system(size: 10))
+                            if let firstG = currentChat.groups.first.flatMap({ appState.mockStore.chatGroupDef(for: $0) }) {
+                                Text(firstG.name)
+                            } else {
+                                Text("分组")
+                            }
+                        }
+                        .font(.caption2.weight(.medium))
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 5)
+                        .background(Color(.secondarySystemBackground), in: Capsule())
+                        .foregroundStyle(.primary)
+                    }
+                    .buttonStyle(.plain)
+
+                    Button {
+                        showAssignTags = true
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: "tag")
+                                .font(.system(size: 10))
+                            Text(currentChat.tags.isEmpty ? "标签" : "标签 \(currentChat.tags.count)")
+                        }
+                        .font(.caption2.weight(.medium))
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 5)
+                        .background(Color(.secondarySystemBackground), in: Capsule())
+                        .foregroundStyle(.primary)
+                    }
+                    .buttonStyle(.plain)
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 7)
+            }
+            .background(isUrgent ? WADeskTheme.dangerRed.opacity(0.06) : Color(.systemBackground))
+        }
+    }
+
+    private func quickSnoozeChip(_ label: String, date: Date, muted: Bool = false) -> some View {
+        Button {
+            snoozePresetDate = date
+            showSnoozeSheet = true
+        } label: {
+            Text(label)
+                .font(.caption2.weight(.medium))
+                .padding(.horizontal, 8)
+                .padding(.vertical, 5)
+                .background(muted ? Color(.tertiarySystemFill) : Color(.secondarySystemBackground), in: Capsule())
+                .foregroundStyle(muted ? .secondary : .primary)
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func primaryColor(_ key: EngagementPrimaryKey) -> Color {
+        switch key {
+        case .recontact, .overdue: return WADeskTheme.dangerRed
+        case .reply: return WADeskTheme.warningAmber
+        case .healthy: return WADeskTheme.waGreen
+        case .closed: return .secondary
+        }
+    }
+
+    // MARK: - In-Chat Search Bar
+
+    private var inChatSearchBar: some View {
+        HStack(spacing: 8) {
+            Image(systemName: "magnifyingglass")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            TextField("在当前会话中搜索消息…", text: $inChatSearchQuery)
+                .font(.subheadline)
+                .textInputAutocapitalization(.never)
+                .onChange(of: inChatSearchQuery) { _, _ in inChatSearchIndex = 0 }
+            if !searchMatchIds.isEmpty {
+                Text("\(min(inChatSearchIndex + 1, searchMatchIds.count)) / \(searchMatchIds.count)")
+                    .font(.caption2.monospacedDigit())
+                    .foregroundStyle(.secondary)
+                Button {
+                    inChatSearchIndex = (inChatSearchIndex - 1 + searchMatchIds.count) % searchMatchIds.count
+                } label: { Image(systemName: "chevron.up").font(.caption.bold()) }
+                Button {
+                    inChatSearchIndex = (inChatSearchIndex + 1) % searchMatchIds.count
+                } label: { Image(systemName: "chevron.down").font(.caption.bold()) }
+            }
+            Button {
+                showInChatSearch = false
+                inChatSearchQuery = ""
+            } label: {
+                Image(systemName: "xmark.circle.fill")
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
+        .background(Color(.secondarySystemBackground))
+    }
+
+    // MARK: - Multi-Select Message Bottom Bar (1:1 Desktop openwaMsgSelectBarHTML)
+
+    private var multiSelectBottomBar: some View {
+        HStack(spacing: 12) {
+            Button {
+                isMsgSelectMode = false
+                selectedMsgIds.removeAll()
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.body.weight(.semibold))
+            }
+            Text("已选 \(selectedMsgIds.count) 项")
+                .font(.subheadline.weight(.semibold).monospacedDigit())
+            Spacer()
+            Button {
+                toggleStarMessages(Array(selectedMsgIds))
+                isMsgSelectMode = false
+                selectedMsgIds.removeAll()
+            } label: {
+                Image(systemName: "star")
+            }
+            .disabled(selectedMsgIds.isEmpty)
+
+            Button {
+                let text = messages
+                    .filter { selectedMsgIds.contains($0.id) && !$0.text.isEmpty }
+                    .map(\.text)
+                    .joined(separator: "\n\n")
+                if !text.isEmpty {
+                    UIPasteboard.general.string = text
+                    appState.showToast("已复制 \(selectedMsgIds.count) 条消息")
+                }
+                isMsgSelectMode = false
+                selectedMsgIds.removeAll()
+            } label: {
+                Image(systemName: "doc.on.doc")
+            }
+            .disabled(selectedMsgIds.isEmpty)
+
+            Button(role: .destructive) {
+                pendingDeleteIds = Array(selectedMsgIds)
+                showDeleteDialog = true
+            } label: {
+                Image(systemName: "trash")
+            }
+            .disabled(selectedMsgIds.isEmpty)
+
+            Button {
+                forwardMessageIds = Array(selectedMsgIds)
+                showForwardSheet = true
+            } label: {
+                Label("转发", systemImage: "arrowshape.turn.up.right.fill")
+                    .font(.caption.weight(.semibold))
+            }
+            .buttonStyle(.borderedProminent)
+            .tint(WADeskTheme.primaryBlue)
+            .controlSize(.small)
+            .disabled(selectedMsgIds.isEmpty)
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 10)
+        .background(.bar)
+    }
+
+    // MARK: - Two-Stage Send Guard Composer (1:1 fidelity-ai.js)
+
+    private var composerStack: some View {
+        VStack(spacing: 0) {
+            Divider().opacity(0.5)
 
             if let quoted = quotedMessage {
                 HStack(spacing: 8) {
                     RoundedRectangle(cornerRadius: 2)
-                        .fill(WADeskTheme.brandTeal)
+                        .fill(WADeskTheme.waGreen)
                         .frame(width: 3, height: 28)
                     VStack(alignment: .leading, spacing: 1) {
                         Text("回复 \(quoted.side == "out" ? "我" : (quoted.senderName.isEmpty ? currentChat.name : quoted.senderName))")
                             .font(.caption2.weight(.semibold))
-                            .foregroundStyle(WADeskTheme.brandTeal)
+                            .foregroundStyle(WADeskTheme.waGreen)
                         Text(quoted.text.isEmpty ? "[媒体消息]" : quoted.text)
                             .font(.caption)
                             .foregroundStyle(.secondary)
                             .lineLimit(1)
                     }
                     Spacer()
-                    Button {
-                        quotedMessage = nil
-                    } label: {
+                    Button { quotedMessage = nil } label: {
                         Image(systemName: "xmark.circle.fill")
                             .foregroundStyle(.secondary)
                     }
                 }
-                .padding(.horizontal, 14)
-                .padding(.vertical, 8)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 6)
                 .background(Color(.secondarySystemBackground))
             }
 
+            // 1:1 Desktop Translation Preview Banner (above composer!)
             if let preview = outboundPreview {
                 VStack(alignment: .leading, spacing: 6) {
                     HStack {
-                        Label(preview.originLabel, systemImage: "sparkles")
+                        Label(preview.originLabel, systemImage: "shield.checkered")
                             .font(.caption2.weight(.semibold))
-                            .foregroundStyle(WADeskTheme.brandTeal)
+                            .foregroundStyle(WADeskTheme.primaryBlue)
                         Spacer()
-                        Button {
+                        Button("改发原文") {
+                            let raw = draftText.trimmingCharacters(in: .whitespacesAndNewlines)
                             outboundPreview = nil
-                        } label: {
+                            if !raw.isEmpty {
+                                Task { await dispatchOutgoing(text: raw, chineseBackTranslation: "") }
+                            }
+                        }
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(.secondary)
+
+                        Button { outboundPreview = nil } label: {
                             Image(systemName: "xmark.circle.fill")
                                 .foregroundStyle(.secondary)
                         }
                     }
+
                     Text(preview.foreignText)
                         .font(.subheadline)
                         .foregroundStyle(.primary)
-                    HStack(alignment: .top, spacing: 4) {
-                        Text("中文核对")
-                            .font(.caption2.weight(.semibold))
-                            .foregroundStyle(.secondary)
-                            .padding(.horizontal, 5)
-                            .padding(.vertical, 1)
-                            .background(Color(.tertiarySystemFill), in: RoundedRectangle(cornerRadius: 4))
-                        Text(preview.backTranslation)
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
-                    HStack(spacing: 10) {
-                        Button("填入输入框微调") {
-                            draft = preview.foreignText
-                            outboundPreview = nil
-                        }
-                        .font(.caption.weight(.medium))
-                        .buttonStyle(.bordered)
+                        .frame(maxWidth: .infinity, alignment: .leading)
 
+                    HStack {
+                        Text("原文：\(preview.backTranslation)")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
                         Spacer()
-
-                        Button {
-                            Task { await sendText(preview.foreignText, chinesePreview: preview.backTranslation) }
-                        } label: {
-                            Label("确认发送", systemImage: "paperplane.fill")
-                                .font(.caption.weight(.semibold))
-                        }
-                        .buttonStyle(.borderedProminent)
-                        .tint(WADeskTheme.brandTeal)
+                        Text("再点右侧「发译文」发出")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(WADeskTheme.waGreen)
                     }
                 }
-                .padding(12)
-                .background(WADeskTheme.brandTeal.opacity(0.08))
-                .overlay(alignment: .bottom) { Divider() }
+                .padding(10)
+                .background(WADeskTheme.primaryBlue.opacity(0.08))
+                .overlay(alignment: .leading) {
+                    Rectangle().fill(WADeskTheme.primaryBlue).frame(width: 3)
+                }
             }
 
-            // One-handed sales copilot utility strip
+            // Compact Desktop-Aligned Copilot & Language Strip
             ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 8) {
+                HStack(spacing: 7) {
+                    // Per-customer target language selector
+                    Menu {
+                        ForEach(DesktopBusinessCatalog.customerLanguages, id: \.id) { lang in
+                            Button {
+                                appState.mockStore.updateChatProfile(chatId: currentChat.chatId, language: lang.id)
+                                appState.syncFromMockStore()
+                                outboundPreview = nil
+                            } label: {
+                                Label(lang.label, systemImage: currentChat.language == lang.id ? "checkmark" : "globe")
+                            }
+                        }
+                    } label: {
+                        HStack(spacing: 3) {
+                            Image(systemName: "globe")
+                                .font(.caption2)
+                            Text(shortLanguageBadge)
+                                .font(.caption2.weight(.semibold))
+                            Image(systemName: "chevron.down")
+                                .font(.system(size: 8))
+                        }
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 5)
+                        .background(Color(.tertiarySystemFill), in: Capsule())
+                        .foregroundStyle(.primary)
+                    }
+
+                    // Send Guard toggle pill (1:1 desktop aiGuardHTML)
+                    if targetLanguage != nil {
+                        Button {
+                            appState.sendGuardEnabled.toggle()
+                            outboundPreview = nil
+                            appState.showToast(appState.sendGuardEnabled ? "发送保护已开启：中文将先译后发" : "发送保护已关闭：按原文直接发送")
+                        } label: {
+                            HStack(spacing: 3) {
+                                Image(systemName: appState.sendGuardEnabled ? "checkmark.shield.fill" : "shield.slash")
+                                    .font(.caption2)
+                                Text(appState.sendGuardEnabled ? "保护开" : "保护关")
+                                    .font(.caption2.weight(.semibold))
+                            }
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 5)
+                            .background(appState.sendGuardEnabled ? WADeskTheme.waGreen.opacity(0.15) : Color(.tertiarySystemFill), in: Capsule())
+                            .foregroundStyle(appState.sendGuardEnabled ? WADeskTheme.waGreen : .secondary)
+                        }
+                        .buttonStyle(.plain)
+                    }
+
+                    // AI Assistant (1:1 Desktop aiRewriteButton -> opens command modal -> renders inline ghost bubbles)
                     Button {
-                        Task { await prepareOutboundTranslation() }
+                        showAIAssistantSheet = true
                     } label: {
                         HStack(spacing: 4) {
-                            if isTranslatingOutbound { ProgressView().controlSize(.mini) }
-                            else { Image(systemName: "character.bubble") }
-                            Text("中译外")
+                            Image(systemName: "sparkles")
+                                .font(.caption2.weight(.semibold))
+                            Text("AI 助手")
+                                .font(.caption2.weight(.semibold))
                         }
-                        .font(.caption.weight(.medium))
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 5)
+                        .background(WADeskTheme.primaryBlue.opacity(0.12), in: Capsule())
+                        .foregroundStyle(WADeskTheme.primaryBlue)
                     }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
-                    .tint(WADeskTheme.brandTeal)
-                    .disabled(isTranslatingOutbound)
+                    .buttonStyle(.plain)
 
-                    Button {
-                        Task { await openRewriteSheet() }
-                    } label: {
-                        Label("AI 改写", systemImage: "wand.and.stars")
-                            .font(.caption.weight(.medium))
+                    // Explicit Translate Draft button
+                    if targetLanguage != nil {
+                        Button {
+                            Task { await translateCurrentDraftToPreview() }
+                        } label: {
+                            HStack(spacing: 3) {
+                                if isTranslating {
+                                    ProgressView().controlSize(.mini)
+                                } else {
+                                    Image(systemName: "character.bubble")
+                                        .font(.caption2)
+                                }
+                                Text(isTranslating ? "翻译中" : "翻译")
+                                    .font(.caption2.weight(.semibold))
+                            }
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 5)
+                            .background(Color(.tertiarySystemFill), in: Capsule())
+                            .foregroundStyle(.primary)
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(draftText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || isTranslating)
                     }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
-                    .tint(.indigo)
 
-                    Button {
-                        showScriptsSheet = true
-                    } label: {
-                        Label("话术", systemImage: "bolt.fill")
-                            .font(.caption.weight(.medium))
-                    }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
-                    .tint(.secondary)
-
-                    Button {
-                        showQuoteSheet = true
-                    } label: {
-                        Label("报价", systemImage: "dollarsign.circle")
-                            .font(.caption.weight(.medium))
-                    }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
-                    .tint(.orange)
-
-                    Button {
-                        showMaterialsSheet = true
-                    } label: {
-                        Label("图片/物料", systemImage: "photo.on.rectangle")
-                            .font(.caption.weight(.medium))
-                    }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
-                    .tint(.secondary)
+                    composerToolChip(icon: "text.bubble", title: "话术") { showScriptsSheet = true }
+                    composerToolChip(icon: "doc.plaintext", title: "价格表") { showQuoteSheet = true }
+                    composerToolChip(icon: "photo.on.rectangle", title: "素材") { showMaterialsSheet = true }
                 }
                 .padding(.horizontal, 12)
-                .padding(.top, 8)
-                .padding(.bottom, 4)
+                .padding(.vertical, 6)
             }
-            .background(.bar)
+            .background(Color(.systemBackground))
 
+            // Main input bar
             HStack(alignment: .bottom, spacing: 8) {
                 Button {
                     showMaterialsSheet = true
                 } label: {
                     Image(systemName: "plus.circle.fill")
                         .font(.system(size: 28))
-                        .foregroundStyle(WADeskTheme.brandTeal)
+                        .foregroundStyle(.secondary)
                 }
-                .padding(.bottom, 4)
+                .padding(.bottom, 3)
 
-                TextField(
-                    editingMessage != nil ? "修改消息内容…" : "输入回复（中文可点上方「中译外」核对）…",
-                    text: $draft,
-                    axis: .vertical
-                )
-                .lineLimit(1 ... 5)
-                .padding(.horizontal, 13)
-                .padding(.vertical, 9)
-                .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+                TextField(composerPlaceholder, text: $draftText, axis: .vertical)
+                    .lineLimit(1 ... 5)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 8)
+                    .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+                    .onSubmit {
+                        Task { await handlePrimarySendTap() }
+                    }
 
                 Button {
-                    let clean = draft.trimmingCharacters(in: .whitespacesAndNewlines)
-                    Task {
-                        if let editing = editingMessage {
-                            await commitEdit(editing, newText: clean)
-                        } else {
-                            await sendText(clean, chinesePreview: "")
-                        }
-                    }
+                    Task { await handlePrimarySendTap() }
                 } label: {
-                    Image(systemName: editingMessage != nil ? "checkmark" : "arrow.up")
-                        .font(.system(size: 16, weight: .bold))
-                        .foregroundStyle(.white)
-                        .frame(width: 36, height: 36)
-                        .background(
-                            draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || isSending
-                                ? Color.secondary.opacity(0.35)
-                                : (editingMessage != nil ? Color.indigo : WADeskTheme.brandTeal),
-                            in: Circle()
-                        )
+                    if isSending || isTranslating {
+                        ProgressView()
+                            .tint(.white)
+                            .frame(width: 36, height: 36)
+                            .background(WADeskTheme.waGreen, in: Circle())
+                    } else if !sendButtonLabel.isEmpty {
+                        Text(sendButtonLabel)
+                            .font(.caption.weight(.bold))
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 12)
+                            .frame(height: 36)
+                            .background(WADeskTheme.primaryBlue, in: Capsule())
+                    } else {
+                        Image(systemName: "arrow.up.circle.fill")
+                            .font(.system(size: 34))
+                            .foregroundStyle(canTapSend ? WADeskTheme.waGreen : Color.gray.opacity(0.4))
+                    }
                 }
-                .disabled(isSending || draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                .disabled(!canTapSend || isSending || isTranslating || currentChat.blocked)
+                .padding(.bottom, 1)
             }
-            .padding(.horizontal, 12)
+            .padding(.horizontal, 10)
             .padding(.vertical, 8)
             .background(.bar)
         }
     }
 
-    // MARK: - Actions
+    private var shortLanguageBadge: String {
+        guard let lang = targetLanguage else { return "发原文" }
+        if lang.contains("波多黎各") { return "西语(PR)" }
+        if lang.contains("墨西哥") { return "西语(MX)" }
+        if lang.contains("西") { return "西语" }
+        return lang
+    }
 
-    private func loadMessages() async {
-        if appState.isDemoMode {
-            messages = appState.mockStore.messages(for: currentChat.chatId)
+    private var composerPlaceholder: String {
+        if appState.hideTranslationsGlobal { return "Type a message" }
+        if sendGuardActiveForChat {
+            return "输入中文，点发送先译为\(shortLanguageBadge)…"
+        }
+        return "输入消息…"
+    }
+
+    private var canTapSend: Bool {
+        !draftText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || outboundPreview != nil
+    }
+
+    private func composerToolChip(icon: String, title: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            HStack(spacing: 3) {
+                Image(systemName: icon).font(.caption2)
+                Text(title).font(.caption2.weight(.medium))
+            }
+            .padding(.horizontal, 9)
+            .padding(.vertical, 5)
+            .background(Color(.tertiarySystemFill), in: Capsule())
+            .foregroundStyle(.primary)
+        }
+        .buttonStyle(.plain)
+    }
+
+    // MARK: - Core Two-Stage Send Guard Logic (1:1 fidelity-ai.js:594-603)
+
+    private func handlePrimarySendTap() async {
+        let trimmed = draftText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty || outboundPreview != nil else { return }
+
+        // Stage 2: Preview already exists for current draft -> SEND TRANSLATION NOW!
+        if let preview = outboundPreview, preview.sourceText == trimmed || trimmed.isEmpty {
+            await dispatchOutgoing(text: preview.foreignText, chineseBackTranslation: preview.backTranslation)
             return
         }
-        if let res = try? await appState.api.fetchMessages(chatId: currentChat.chatId) {
-            messages = res.messages
+
+        // Stage 1: Send Guard intercept check -> DO NOT SEND raw Chinese; translate into preview first!
+        if SendGuardRules.requiresTranslationBeforeSend(
+            text: trimmed,
+            sendGuardEnabled: appState.sendGuardEnabled,
+            targetLanguage: targetLanguage,
+            existingPreviewSource: outboundPreview?.sourceText
+        ) {
+            await translateCurrentDraftToPreview()
+            return
         }
+
+        // Neutral or already in target language or sendGuard OFF -> send directly
+        await dispatchOutgoing(text: trimmed, chineseBackTranslation: "")
     }
 
-    private func loadRemoteMediaIfNeeded(_ msg: ChatMessage) async {
-        guard !appState.isDemoMode,
-              msg.hasMedia,
-              (msg.media?.kind == "image" || msg.media?.kind == "sticker" || msg.type == "image"),
-              remoteImageCache[msg.id] == nil,
-              !msg.account.isEmpty,
-              !msg.waId.isEmpty else { return }
-        let acc = msg.account.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? msg.account
-        let ch = msg.chatId.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? msg.chatId
-        let mid = msg.waId.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? msg.waId
-        if let data = await appState.api.fetchBinary(relativePath: "/api/wa/media?account=\(acc)&chat=\(ch)&id=\(mid)"),
-           let img = UIImage(data: data) {
-            remoteImageCache[msg.id] = img
-        }
-    }
+    private func translateCurrentDraftToPreview() async {
+        let trimmed = draftText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, let lang = targetLanguage else { return }
+        isTranslating = true
+        defer { isTranslating = false }
 
-    private func prepareOutboundTranslation() async {
-        let source = draft.trimmingCharacters(in: .whitespacesAndNewlines)
-        let effective = source.isEmpty ? "您好，这是最新报价与发货安排，请查收" : source
-        isTranslatingOutbound = true
-        defer { isTranslatingOutbound = false }
         if appState.isDemoMode {
-            outboundPreview = appState.mockStore.translateDraft(chinese: effective, chatId: currentChat.chatId)
+            try? await Task.sleep(for: .milliseconds(220))
+            outboundPreview = appState.mockStore.translateDraftForPreview(sourceText: trimmed, targetLanguage: lang)
             UIImpactFeedbackGenerator(style: .light).impactOccurred()
-            return
-        }
-        let targetLang = appState.mockStore.customerDetail(for: currentChat.chatId)?.customerLanguage ?? "en"
-        if let res = try? await appState.api.translateOutboundReply(chinese: effective, targetLanguage: targetLang) {
-            outboundPreview = res
-            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+            appState.showToast("已译为\(lang)，确认后再点「发译文」发出")
         } else {
-            flashToast("翻译服务暂不可用，请直接编辑发送")
+            do {
+                let ctx = messages.suffix(6).map { ["from": $0.side == "out" ? "me" : "customer", "text": String($0.text.prefix(300))] }
+                let translated = try await appState.api.translateOutboundReply(trimmed, to: lang, context: ctx)
+                outboundPreview = OutboundTranslationPreview(
+                    sourceText: trimmed,
+                    targetLanguage: lang,
+                    foreignText: translated,
+                    backTranslation: trimmed,
+                    originLabel: "发送保护 · 译为\(lang)"
+                )
+                appState.showToast("已译为\(lang)，确认后再点「发译文」发出")
+            } catch {
+                errorText = "未能取得译文，消息未发送：\(error.localizedDescription)"
+            }
         }
     }
 
-    private func openRewriteSheet() async {
-        if appState.isDemoMode {
-            rewriteOptionsLoaded = appState.mockStore.rewriteOptions(draft: draft, chatId: currentChat.chatId)
-            showRewriteSheet = true
-            return
-        }
-        let targetLang = appState.mockStore.customerDetail(for: currentChat.chatId)?.customerLanguage ?? "en"
-        if let liveOpts = try? await appState.api.rewriteOptions(draft: draft, targetLanguage: targetLang), !liveOpts.isEmpty {
-            rewriteOptionsLoaded = liveOpts
-        } else {
-            rewriteOptionsLoaded = appState.mockStore.rewriteOptions(draft: draft, chatId: currentChat.chatId)
-        }
-        showRewriteSheet = true
-    }
-
-    private func sendText(_ text: String, chinesePreview: String) async {
+    private func dispatchOutgoing(text: String, chineseBackTranslation: String) async {
         let clean = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !clean.isEmpty else { return }
         isSending = true
+        errorText = nil
+        let replyTarget = quotedMessage
+        // Desktop rule: any active send auto-cancels open AI ghost candidates!
+        appState.ghostBatchesByChat.removeValue(forKey: currentChat.chatId)
         defer { isSending = false }
 
         if appState.isDemoMode {
-            let sent = appState.mockStore.appendOutgoing(
+            let sent = appState.mockStore.appendOutgoingMessage(
                 chatId: currentChat.chatId,
                 text: clean,
-                chinesePreview: chinesePreview,
-                quoted: quotedMessage
+                chineseBackTranslation: chineseBackTranslation,
+                quoted: replyTarget
             )
-            messages = appState.mockStore.messages(for: currentChat.chatId)
-            appState.syncFromMockStore()
-            draft = ""
+            messages.append(sent)
+            draftText = ""
             outboundPreview = nil
             quotedMessage = nil
+            appState.syncFromMockStore()
             UIImpactFeedbackGenerator(style: .light).impactOccurred()
-            Task {
-                try? await Task.sleep(for: .milliseconds(900))
-                appState.mockStore.markMessageDelivered(chatId: currentChat.chatId, messageId: sent.id)
-                messages = appState.mockStore.messages(for: currentChat.chatId)
-            }
             return
         }
 
-        guard !currentChat.account.isEmpty else { return }
         do {
             try await appState.api.sendMessage(
                 account: currentChat.account,
                 to: currentChat.chatId,
                 text: clean,
-                quotedMessageId: quotedMessage?.waId
+                quotedMessageId: replyTarget?.waId.isEmpty == false ? replyTarget?.waId : replyTarget?.id
             )
-            draft = ""
+            draftText = ""
             outboundPreview = nil
             quotedMessage = nil
             await loadMessages()
+            await appState.refreshAllChats()
         } catch {
-            flashToast("发送失败，草稿已保留")
+            errorText = error.localizedDescription
         }
     }
 
-    private func sendLocalPhoto(_ image: UIImage, caption: String) async {
-        let relPath = LocalMediaResolver.saveTemporaryPhoto(image) ?? "album-photo.jpg"
-        if appState.isDemoMode {
-            let media = ChatMediaInfo(mime: "image/jpeg", filename: relPath, kind: "image")
-            _ = appState.mockStore.appendOutgoing(chatId: currentChat.chatId, text: caption, media: media, type: "image")
-            messages = appState.mockStore.messages(for: currentChat.chatId)
-            appState.syncFromMockStore()
-            flashToast("图片已发送（沙盒模式）")
-        }
-    }
+    // MARK: - AI Ghost Candidate Actions (1:1 fidelity-ai.js:1304-1500)
 
-    private func sendMaterialAsset(_ asset: MaterialAssetItem) async {
-        if appState.isDemoMode {
-            let kind = asset.kind == "pdf" ? "document" : asset.kind
-            let media = ChatMediaInfo(mime: kind == "image" ? "image/jpeg" : "application/pdf", filename: asset.title, kind: kind)
-            _ = appState.mockStore.appendOutgoing(chatId: currentChat.chatId, text: asset.caption, media: media, type: kind)
-            messages = appState.mockStore.messages(for: currentChat.chatId)
-            appState.syncFromMockStore()
-            flashToast("已发送物料「\(asset.title)」")
-        }
-    }
+    private func launchAIGhostGeneration(instruction: String, personaId: String, repName: String) {
+        let lang = targetLanguage ?? "英语"
+        let pName = personaId == "none" ? "" : (appState.mockStore.personas.first(where: { $0.id == personaId })?.name ?? "")
+        let loadingBatch = AIGhostBatch(
+            id: UUID(),
+            chatId: currentChat.chatId,
+            loading: true,
+            error: "",
+            personaId: personaId,
+            personaName: pName,
+            targetLang: lang,
+            instruction: instruction,
+            analysis: "",
+            options: [],
+            selectedIndex: 0,
+            editing: false,
+            editPending: false,
+            sending: false,
+            hasNewInbound: false
+        )
+        appState.ghostBatchesByChat[currentChat.chatId] = loadingBatch
 
-    private func commitEdit(_ target: ChatMessage, newText: String) async {
-        guard !newText.isEmpty else { return }
-        if appState.isDemoMode {
-            appState.mockStore.editMessage(chatId: currentChat.chatId, messageId: target.id, newText: newText)
-            messages = appState.mockStore.messages(for: currentChat.chatId)
-            appState.syncFromMockStore()
-            editingMessage = nil
-            draft = ""
-            flashToast("消息已编辑")
-            return
-        }
-        try? await appState.api.editMessage(account: currentChat.account, chatId: currentChat.chatId, messageId: target.waId, text: newText)
-        editingMessage = nil
-        draft = ""
-        await loadMessages()
-    }
-
-    private func react(_ target: ChatMessage, emoji: String) async {
-        if appState.isDemoMode {
-            appState.mockStore.toggleReaction(chatId: currentChat.chatId, messageId: target.id, emoji: emoji)
-            messages = appState.mockStore.messages(for: currentChat.chatId)
-            UIImpactFeedbackGenerator(style: .light).impactOccurred()
-            return
-        }
-        try? await appState.api.sendReaction(account: currentChat.account, chatId: currentChat.chatId, messageId: target.waId, emoji: emoji)
-    }
-
-    private func forward(_ target: ChatMessage, toChatIds: [String]) async {
-        if appState.isDemoMode {
-            appState.mockStore.forwardMessage(target, toChatIds: toChatIds)
-            appState.syncFromMockStore()
-            flashToast("已转发至 \(toChatIds.count) 个会话")
-            return
-        }
-        try? await appState.api.forwardMessage(account: currentChat.account, fromChat: currentChat.chatId, toChats: toChatIds, messageId: target.waId)
-        flashToast("已转发至 \(toChatIds.count) 个会话")
-    }
-
-    private func revoke(_ target: ChatMessage) async {
-        if appState.isDemoMode {
-            appState.mockStore.revokeMessage(chatId: currentChat.chatId, messageId: target.id)
-            messages = appState.mockStore.messages(for: currentChat.chatId)
-            flashToast("已撤回消息")
-            return
-        }
-        try? await appState.api.deleteMessage(account: currentChat.account, chatId: currentChat.chatId, messageId: target.waId)
-        await loadMessages()
-    }
-
-    private func translateSingle(_ msg: ChatMessage) async {
-        guard !translatingIds.contains(msg.id) else { return }
-        translatingIds.insert(msg.id)
-        defer { translatingIds.remove(msg.id) }
-        if appState.isDemoMode {
-            try? await Task.sleep(for: .milliseconds(300))
-            _ = appState.mockStore.translateSingleMessage(chatId: currentChat.chatId, messageId: msg.id)
-            messages = appState.mockStore.messages(for: currentChat.chatId)
-            hiddenTranslations.remove(msg.id)
-            return
-        }
-        if let tr = try? await appState.api.translateText(msg.text, to: "zh-CN"), !tr.isEmpty {
-            if let idx = messages.firstIndex(where: { $0.id == msg.id }) {
-                messages[idx].translation = tr
-                hiddenTranslations.remove(msg.id)
+        Task {
+            if appState.isDemoMode {
+                try? await Task.sleep(for: .milliseconds(320))
+                let batch = appState.mockStore.generateAIGhostBatch(
+                    chat: currentChat,
+                    instruction: instruction,
+                    personaId: personaId,
+                    repName: repName
+                )
+                appState.ghostBatchesByChat[currentChat.chatId] = batch
+            } else {
+                do {
+                    let personaText = appState.mockStore.personas.first(where: { $0.id == personaId })?.text ?? ""
+                    let ctx = messages.suffix(20).map { ["from": $0.side == "out" ? "me" : "customer", "text": String($0.text.prefix(500))] }
+                    let res = try await appState.api.generateAICandidates(
+                        text: "",
+                        instruction: instruction,
+                        targetLanguage: lang,
+                        persona: personaText,
+                        context: ctx,
+                        notes: appState.mockStore.customerProfile(for: currentChat.chatId)?.notes ?? ""
+                    )
+                    appState.ghostBatchesByChat[currentChat.chatId] = AIGhostBatch(
+                        id: UUID(),
+                        chatId: currentChat.chatId,
+                        loading: false,
+                        error: res.options.isEmpty ? "未能生成候选回复，请重试。" : "",
+                        personaId: personaId,
+                        personaName: pName,
+                        targetLang: lang,
+                        instruction: instruction,
+                        analysis: res.analysis,
+                        options: res.options,
+                        selectedIndex: 0,
+                        editing: false,
+                        editPending: false,
+                        sending: false,
+                        hasNewInbound: false
+                    )
+                } catch {
+                    updateGhostBatch {
+                        $0.loading = false
+                        $0.error = error.localizedDescription
+                    }
+                }
             }
         }
     }
 
-    private func transcribeVoice(_ msg: ChatMessage) async {
-        guard !transcribingIds.contains(msg.id) else { return }
-        transcribingIds.insert(msg.id)
-        defer { transcribingIds.remove(msg.id) }
+    private func regenerateGhost(personaId: String) {
+        guard let batch = appState.ghostBatchesByChat[currentChat.chatId] else { return }
+        let rep = appState.mockStore.repNamesByAccount[currentChat.account] ?? ""
+        launchAIGhostGeneration(instruction: batch.instruction, personaId: personaId, repName: rep)
+    }
+
+    private func runAIGhostQuickEdit(index: Int) {
+        guard let batch = appState.ghostBatchesByChat[currentChat.chatId], index < batch.options.count else { return }
+        let how = batch.options[index].editHow.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !how.isEmpty else { return }
+        updateGhostBatch { $0.editPending = true }
+        Task {
+            try? await Task.sleep(for: .milliseconds(250))
+            let updated = appState.mockStore.applyAIGhostQuickEdit(option: batch.options[index], how: how)
+            updateGhostBatch { b in
+                b.editPending = false
+                if index < b.options.count { b.options[index] = updated }
+            }
+        }
+    }
+
+    private func sendSelectedGhostOption() {
+        guard let batch = appState.ghostBatchesByChat[currentChat.chatId],
+              batch.selectedIndex < batch.options.count else { return }
+        let chosen = batch.options[batch.selectedIndex]
+        Task {
+            await dispatchOutgoing(
+                text: chosen.text,
+                chineseBackTranslation: chosen.zhStale ? "" : chosen.preview
+            )
+        }
+    }
+
+    private func updateGhostBatch(_ mutate: (inout AIGhostBatch) -> Void) {
+        guard var batch = appState.ghostBatchesByChat[currentChat.chatId] else { return }
+        mutate(&batch)
+        appState.ghostBatchesByChat[currentChat.chatId] = batch
+    }
+
+    // MARK: - Other Message Actions
+
+    private func shouldShowDayDivider(at index: Int) -> Bool {
+        guard index > 0 else { return true }
+        let prev = Date(timeIntervalSince1970: Double(messages[index - 1].timestampMs) / 1000.0)
+        let curr = Date(timeIntervalSince1970: Double(messages[index].timestampMs) / 1000.0)
+        return !Calendar.current.isDate(prev, inSameDayAs: curr)
+    }
+
+    private func toggleMsgSelected(_ msg: ChatMessage) {
+        guard msg.status != "revoked" else { return }
+        if selectedMsgIds.contains(msg.id) {
+            selectedMsgIds.remove(msg.id)
+        } else if selectedMsgIds.count < 30 {
+            selectedMsgIds.insert(msg.id)
+        }
+    }
+
+    private func loadMessages() async {
+        isLoading = true
+        defer { isLoading = false }
         if appState.isDemoMode {
-            try? await Task.sleep(for: .milliseconds(450))
+            messages = appState.mockStore.messages(for: currentChat.chatId)
+            return
+        }
+        do {
+            let res = try await appState.api.fetchMessages(chatId: currentChat.chatId)
+            messages = res.messages
+        } catch {
+            errorText = error.localizedDescription
+        }
+    }
+
+    private func sendMaterial(_ mat: MaterialAssetItem) {
+        let kind = mat.kind == "pdf" ? "document" : mat.kind
+        let media = ChatMediaInfo(mime: kind == "image" ? "image/jpeg" : "application/pdf", filename: mat.title, kind: kind)
+        if appState.isDemoMode {
+            let sent = appState.mockStore.appendOutgoingMessage(chatId: currentChat.chatId, text: mat.caption, type: kind, media: media)
+            messages.append(sent)
+            appState.syncFromMockStore()
+            appState.showToast("已发送素材「\(mat.title)」")
+        } else {
+            Task { await dispatchOutgoing(text: "\(mat.caption) [\(mat.title)]", chineseBackTranslation: "") }
+        }
+    }
+
+    private func sendPickedPhoto(image: UIImage, caption: String) {
+        let savedRelPath = LocalMediaResolver.saveTemporaryPhoto(image) ?? "photo.jpg"
+        let media = ChatMediaInfo(mime: "image/jpeg", filename: savedRelPath, kind: "image")
+        let sent = appState.mockStore.appendOutgoingMessage(chatId: currentChat.chatId, text: caption, type: "image", media: media)
+        messages.append(sent)
+        appState.syncFromMockStore()
+    }
+
+    private func react(to msg: ChatMessage, emoji: String) {
+        if appState.isDemoMode {
+            appState.mockStore.toggleReaction(chatId: currentChat.chatId, messageId: msg.id, emoji: emoji)
+            messages = appState.mockStore.messages(for: currentChat.chatId)
+        } else {
+            Task { try? await appState.api.sendReaction(account: currentChat.account, chatId: currentChat.chatId, messageId: msg.waId.isEmpty ? msg.id : msg.waId, emoji: emoji) }
+        }
+    }
+
+    private func toggleStarMessages(_ ids: [String]) {
+        if appState.isDemoMode {
+            appState.mockStore.toggleMessageStarred(chatId: currentChat.chatId, messageIds: ids)
+            messages = appState.mockStore.messages(for: currentChat.chatId)
+            appState.showToast("已更新星标消息")
+        } else {
+            for id in ids {
+                if let m = messages.first(where: { $0.id == id }) {
+                    Task { try? await appState.api.setMessageStarred(account: currentChat.account, chatId: currentChat.chatId, messageId: m.waId.isEmpty ? m.id : m.waId, starred: !m.starred) }
+                }
+            }
+        }
+    }
+
+    private func transcribe(_ msg: ChatMessage) {
+        if appState.isDemoMode {
             _ = appState.mockStore.transcribeVoice(chatId: currentChat.chatId, messageId: msg.id)
             messages = appState.mockStore.messages(for: currentChat.chatId)
-            UINotificationFeedbackGenerator().notificationOccurred(.success)
-            return
-        }
-        if let text = try? await appState.api.transcribeVoice(account: currentChat.account, chatId: currentChat.chatId, messageId: msg.waId),
-           let idx = messages.firstIndex(where: { $0.id == msg.id }) {
-            messages[idx].text = text
+        } else {
+            Task {
+                if let txt = try? await appState.api.transcribeVoice(account: currentChat.account, chatId: currentChat.chatId, messageId: msg.waId.isEmpty ? msg.id : msg.waId),
+                   let idx = messages.firstIndex(where: { $0.id == msg.id }) {
+                    messages[idx].text = txt
+                }
+            }
         }
     }
 
-    private func flashToast(_ text: String) {
-        UINotificationFeedbackGenerator().notificationOccurred(.success)
-        withAnimation(.easeOut(duration: 0.2)) { toastText = text }
-        Task {
-            try? await Task.sleep(for: .seconds(1.8))
-            if toastText == text {
-                withAnimation(.easeIn(duration: 0.2)) { toastText = nil }
+    private func translateSingle(_ msg: ChatMessage) {
+        if appState.isDemoMode {
+            _ = appState.mockStore.translateSingleMessage(chatId: currentChat.chatId, messageId: msg.id)
+            messages = appState.mockStore.messages(for: currentChat.chatId)
+        } else {
+            Task {
+                if let zh = try? await appState.api.translateText(msg.text),
+                   let idx = messages.firstIndex(where: { $0.id == msg.id }) {
+                    messages[idx].translation = zh
+                }
             }
         }
+    }
+
+    private func forwardSelectedMessages(ids: [String], to targetIds: [String]) {
+        if appState.isDemoMode {
+            appState.mockStore.forwardMessages(fromChatId: currentChat.chatId, messageIds: ids, toChatIds: targetIds)
+            appState.syncFromMockStore()
+            appState.showToast("已转发至 \(targetIds.count) 个会话")
+        } else {
+            for id in ids {
+                if let m = messages.first(where: { $0.id == id }) {
+                    Task { try? await appState.api.forwardMessage(account: currentChat.account, fromChat: currentChat.chatId, toChats: targetIds, messageId: m.waId.isEmpty ? m.id : m.waId) }
+                }
+            }
+        }
+    }
+
+    private func saveEditedMessage(_ msg: ChatMessage, newText: String) {
+        if appState.isDemoMode {
+            appState.mockStore.editMessage(chatId: currentChat.chatId, messageId: msg.id, newText: newText)
+            messages = appState.mockStore.messages(for: currentChat.chatId)
+            appState.syncFromMockStore()
+        } else {
+            Task {
+                try? await appState.api.editMessage(account: currentChat.account, chatId: currentChat.chatId, messageId: msg.waId.isEmpty ? msg.id : msg.waId, text: newText)
+                await loadMessages()
+            }
+        }
+    }
+
+    private func executeDelete(ids: [String], everyone: Bool) {
+        if appState.isDemoMode {
+            appState.mockStore.deleteMessages(chatId: currentChat.chatId, messageIds: ids, everyone: everyone)
+            messages = appState.mockStore.messages(for: currentChat.chatId)
+            appState.syncFromMockStore()
+            appState.showToast(everyone ? "已撤回所选消息" : "已从本地删除所选消息")
+        } else {
+            for id in ids {
+                if let m = messages.first(where: { $0.id == id }) {
+                    Task { try? await appState.api.deleteMessage(account: currentChat.account, chatId: currentChat.chatId, messageId: m.waId.isEmpty ? m.id : m.waId, everyone: everyone) }
+                }
+            }
+        }
+        pendingDeleteIds = []
+        isMsgSelectMode = false
+        selectedMsgIds.removeAll()
     }
 }
 
-struct ChatBubbleRow: View {
-    @Environment(\.colorScheme) private var colorScheme
+// MARK: - 1:1 Desktop Inline AI Ghost Candidate Bubbles (fidelity-ai.js:1368-1465)
+
+private struct AIGhostCandidatesView: View {
+    let batch: AIGhostBatch
+    let personas: [AIPersonaItem]
+    let onSelectOption: (Int) -> Void
+    let onSwitchPersona: (String) -> Void
+    let onEditInstruction: () -> Void
+    let onRegenerate: () -> Void
+    let onToggleEdit: () -> Void
+    let onUpdateOptionText: (Int, String) -> Void
+    let onUpdateEditHow: (Int, String) -> Void
+    let onAIQuickEdit: (Int) -> Void
+    let onSendSelected: () -> Void
+    let onCancel: () -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            // Top bar
+            HStack(spacing: 6) {
+                Label("AI 草稿 · \(batch.targetLang)", systemImage: "sparkles")
+                    .font(.caption.weight(.bold))
+                    .foregroundStyle(WADeskTheme.primaryBlue)
+                Spacer()
+                if !personas.isEmpty && !batch.loading {
+                    Menu {
+                        ForEach(personas) { p in
+                            Button {
+                                onSwitchPersona(p.id)
+                            } label: {
+                                Label(p.name, systemImage: batch.personaId == p.id ? "checkmark" : "person")
+                            }
+                        }
+                        Button {
+                            onSwitchPersona("none")
+                        } label: {
+                            Label("不使用人设", systemImage: batch.personaId == "none" ? "checkmark" : "person.slash")
+                        }
+                    } label: {
+                        HStack(spacing: 2) {
+                            Text(batch.personaName.isEmpty ? "无人设" : batch.personaName)
+                                .lineLimit(1)
+                            Image(systemName: "chevron.down").font(.system(size: 8))
+                        }
+                        .font(.caption2.weight(.medium))
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 3)
+                        .background(Color(.secondarySystemBackground), in: Capsule())
+                    }
+                }
+                Button("改指令", action: onEditInstruction)
+                    .font(.caption2.weight(.semibold))
+                Button("换一批", action: onRegenerate)
+                    .font(.caption2.weight(.semibold))
+                    .disabled(batch.loading)
+            }
+
+            if batch.loading {
+                HStack(spacing: 10) {
+                    ProgressView().controlSize(.small)
+                    Text("正在结合最近聊天与客户档案执行「\(batch.instruction)」…")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                .padding(.vertical, 8)
+            } else if !batch.error.isEmpty || batch.options.isEmpty {
+                Text(batch.error.isEmpty ? "未能生成候选回复，请重试。" : batch.error)
+                    .font(.caption)
+                    .foregroundStyle(WADeskTheme.dangerRed)
+            } else {
+                if batch.hasNewInbound {
+                    HStack(spacing: 6) {
+                        Image(systemName: "exclamationmark.circle.fill")
+                        Text("客户刚发来新消息，可点「换一批」或直接发送当前方案")
+                    }
+                    .font(.caption2.weight(.medium))
+                    .foregroundStyle(WADeskTheme.warningAmber)
+                    .padding(8)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(WADeskTheme.warningAmber.opacity(0.12), in: RoundedRectangle(cornerRadius: 8))
+                }
+
+                if !batch.analysis.isEmpty {
+                    HStack(alignment: .top, spacing: 6) {
+                        Text("💡")
+                        Text(batch.analysis)
+                            .font(.caption)
+                            .foregroundStyle(.primary)
+                    }
+                    .padding(9)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(WADeskTheme.primaryBlue.opacity(0.08), in: RoundedRectangle(cornerRadius: 10))
+                }
+
+                ForEach(Array(batch.options.enumerated()), id: \.element.id) { idx, opt in
+                    let isSelected = idx == batch.selectedIndex
+                    let isEditing = isSelected && batch.editing
+
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack(spacing: 6) {
+                            Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
+                                .foregroundStyle(isSelected ? WADeskTheme.primaryBlue : .secondary)
+                            Text(idx == 0 ? "方案 1 · 推荐" : "方案 \(idx + 1)")
+                                .font(.caption.weight(.bold))
+                            Text(opt.label)
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                            Spacer()
+                            Text(isSelected ? "已选草稿" : "未发送")
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(isSelected ? WADeskTheme.primaryBlue : .secondary)
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2)
+                                .background((isSelected ? WADeskTheme.primaryBlue : Color.gray).opacity(0.12), in: Capsule())
+                        }
+
+                        if isEditing {
+                            TextEditor(text: Binding(
+                                get: { opt.text },
+                                set: { onUpdateOptionText(idx, $0) }
+                            ))
+                            .font(.subheadline)
+                            .frame(minHeight: 74)
+                            .padding(6)
+                            .background(Color(.systemBackground), in: RoundedRectangle(cornerRadius: 8))
+                            .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(WADeskTheme.primaryBlue.opacity(0.4)))
+
+                            HStack(spacing: 6) {
+                                TextField("哪里要改？（如：更短一点、去掉最后一句）", text: Binding(
+                                    get: { opt.editHow },
+                                    set: { onUpdateEditHow(idx, $0) }
+                                ))
+                                .font(.caption)
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 6)
+                                .background(Color(.systemBackground), in: RoundedRectangle(cornerRadius: 8))
+
+                                Button {
+                                    onAIQuickEdit(idx)
+                                } label: {
+                                    Text(batch.editPending ? "改写中" : "AI 改")
+                                        .font(.caption.weight(.semibold))
+                                }
+                                .buttonStyle(.borderedProminent)
+                                .tint(WADeskTheme.primaryBlue)
+                                .controlSize(.small)
+                                .disabled(batch.editPending || opt.editHow.trimmingCharacters(in: .whitespaces).isEmpty)
+                            }
+                        } else {
+                            Text(opt.text)
+                                .font(.subheadline)
+                                .foregroundStyle(.primary)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+
+                            if !opt.preview.isEmpty {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(opt.zhStale ? "改前译文" : "中文译文")
+                                        .font(.caption2.weight(.semibold))
+                                        .foregroundStyle(WADeskTheme.primaryBlue)
+                                    Text(opt.preview)
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                }
+                                .padding(.leading, 8)
+                                .overlay(alignment: .leading) {
+                                    Rectangle().fill(WADeskTheme.primaryBlue.opacity(0.6)).frame(width: 2)
+                                }
+                            }
+                        }
+                    }
+                    .padding(10)
+                    .background(Color(.systemBackground), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 12, style: .continuous)
+                            .strokeBorder(isSelected ? WADeskTheme.primaryBlue : Color(.separator), style: StrokeStyle(lineWidth: isSelected ? 1.5 : 1, dash: isSelected ? [] : [5, 4]))
+                    )
+                    .onTapGesture {
+                        if !isEditing { onSelectOption(idx) }
+                    }
+                }
+
+                // Bottom action row (1:1 desktop: 修改 | 发送方案 N | 取消)
+                HStack(spacing: 8) {
+                    Button {
+                        onToggleEdit()
+                    } label: {
+                        Label(batch.editing ? "完成修改" : "修改", systemImage: batch.editing ? "checkmark" : "pencil")
+                            .font(.caption.weight(.semibold))
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+
+                    Button {
+                        onSendSelected()
+                    } label: {
+                        Label("发送方案 \(batch.selectedIndex + 1)", systemImage: "paperplane.fill")
+                            .font(.caption.weight(.bold))
+                            .frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(WADeskTheme.waGreen)
+                    .controlSize(.small)
+
+                    Button("取消", action: onCancel)
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(.secondary)
+                }
+            }
+        }
+        .padding(12)
+        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .strokeBorder(WADeskTheme.primaryBlue.opacity(0.3), lineWidth: 1)
+        )
+    }
+}
+
+// MARK: - Message Bubble Row
+
+private struct MessageBubbleRow: View {
     let message: ChatMessage
     let isGroup: Bool
     let showTranslation: Bool
-    let isTranscribing: Bool
-    let isTranslating: Bool
-    let remoteImage: UIImage?
-    let onTapImage: () -> Void
+    let isSearchHit: Bool
+    let isActiveSearchHit: Bool
+    let onTapImage: (UIImage, String) -> Void
     let onTranscribeVoice: () -> Void
-    let onTranslateSingle: () -> Void
     let onQuickReact: (String) -> Void
     let onReply: () -> Void
+    let onToggleStar: () -> Void
     let onForward: () -> Void
+    let onTranslateSingle: () -> Void
+    let onEnterMultiSelect: () -> Void
     let onEdit: () -> Void
-    let onToggleTranslation: () -> Void
-    let onCopyText: (String) -> Void
-    let onRequestRevoke: () -> Void
+    let onDelete: () -> Void
+
+    @Environment(\.colorScheme) private var colorScheme
 
     private var isOutgoing: Bool { message.side == "out" }
     private var isRevoked: Bool { message.status == "revoked" }
-
-    private var bubbleBackground: Color {
-        if isRevoked { return Color(.tertiarySystemFill) }
-        if isOutgoing {
-            return colorScheme == .dark ? WADeskTheme.outBubbleDark : WADeskTheme.outBubbleLight
-        }
-        return Color(.systemBackground)
-    }
+    private var mediaKind: String { message.media?.kind.lowercased() ?? message.type.lowercased() }
 
     var body: some View {
-        HStack(alignment: .bottom) {
+        HStack(alignment: .bottom, spacing: 0) {
             if isOutgoing { Spacer(minLength: 48) }
 
-            VStack(alignment: isOutgoing ? .trailing : .leading, spacing: 4) {
+            VStack(alignment: isOutgoing ? .trailing : .leading, spacing: 3) {
                 VStack(alignment: .leading, spacing: 6) {
-                    if !isOutgoing && isGroup && !message.senderName.isEmpty {
+                    if isGroup && !isOutgoing && !message.senderName.isEmpty {
                         Text(message.senderName)
                             .font(.caption2.weight(.semibold))
-                            .foregroundStyle(WADeskTheme.brandTeal)
+                            .foregroundStyle(WADeskTheme.primaryBlue)
                     }
 
                     if !message.quotedText.isEmpty && !isRevoked {
                         HStack(spacing: 6) {
-                            RoundedRectangle(cornerRadius: 2)
-                                .fill(WADeskTheme.brandTeal)
+                            RoundedRectangle(cornerRadius: 1.5)
+                                .fill(WADeskTheme.waGreen)
                                 .frame(width: 2.5)
                             Text(message.quotedText)
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                                 .lineLimit(2)
                         }
-                        .padding(.vertical, 4)
-                        .padding(.horizontal, 8)
-                        .background(.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 8))
+                        .padding(6)
+                        .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 7))
                     }
 
-                    if (message.media?.kind == "image" || message.media?.kind == "sticker" || message.type == "image" || message.type == "sticker") && !isRevoked {
-                        Button(action: onTapImage) {
-                            if let img = LocalMediaResolver.loadMediaImage(relativePath: message.media?.filename) ?? remoteImage {
-                                Image(uiImage: img)
-                                    .resizable()
-                                    .scaledToFill()
-                                    .frame(maxWidth: 230, minHeight: 120, maxHeight: 240)
-                                    .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-                            } else {
-                                ZStack(alignment: .bottomLeading) {
-                                    RoundedRectangle(cornerRadius: 12, style: .continuous)
-                                        .fill(
-                                            LinearGradient(
-                                                colors: [WADeskTheme.brandTeal.opacity(0.75), Color.blue.opacity(0.6)],
-                                                startPoint: .topLeading,
-                                                endPoint: .bottomTrailing
-                                            )
-                                        )
-                                        .frame(width: 210, height: 136)
-                                        .overlay {
-                                            VStack(spacing: 6) {
-                                                Image(systemName: "photo.fill")
-                                                    .font(.system(size: 30))
-                                                    .foregroundStyle(.white.opacity(0.9))
-                                                Text(message.media?.filename ?? "实拍图片")
-                                                    .font(.caption2.weight(.medium))
-                                                    .foregroundStyle(.white.opacity(0.92))
-                                                    .lineLimit(1)
-                                                    .padding(.horizontal, 10)
-                                            }
-                                        }
-                                    Text("点开大图预览")
-                                        .font(.caption2.weight(.medium))
-                                        .foregroundStyle(.white)
-                                        .padding(.horizontal, 8)
-                                        .padding(.vertical, 3)
-                                        .background(.black.opacity(0.35), in: Capsule())
-                                        .padding(8)
-                                }
-                            }
+                    if isRevoked {
+                        HStack(spacing: 4) {
+                            Image(systemName: "nosign").font(.caption)
+                            Text("已撤回一条消息").font(.subheadline).italic()
                         }
-                        .buttonStyle(.plain)
-                    }
-
-                    if (message.media?.kind == "audio" || message.type == "voice" || message.type == "audio") && !isRevoked {
-                        VStack(alignment: .leading, spacing: 6) {
-                            HStack(spacing: 10) {
-                                Image(systemName: "play.circle.fill")
-                                    .font(.title2)
-                                    .foregroundStyle(WADeskTheme.brandTeal)
-                                HStack(spacing: 3) {
-                                    ForEach([8, 16, 12, 22, 14, 20, 10, 18, 13, 9, 15, 11], id: \.self) { h in
-                                        Capsule()
-                                            .fill(WADeskTheme.brandTeal.opacity(0.65))
-                                            .frame(width: 3, height: CGFloat(h))
-                                    }
-                                }
-                                Text("0:14")
-                                    .font(.caption.monospacedDigit())
-                                    .foregroundStyle(.secondary)
-                            }
-
-                            if message.text.isEmpty {
-                                Button(action: onTranscribeVoice) {
-                                    HStack(spacing: 5) {
-                                        if isTranscribing {
-                                            ProgressView().controlSize(.mini)
-                                            Text("正在转文字…")
-                                        } else {
-                                            Image(systemName: "waveform.and.magnifyingglass")
-                                            Text("一键语音转文字 + 翻译")
-                                        }
-                                    }
-                                    .font(.caption.weight(.medium))
-                                }
-                                .buttonStyle(.bordered)
-                                .controlSize(.mini)
-                                .tint(WADeskTheme.brandTeal)
-                            }
-                        }
-                    }
-
-                    if (message.type == "video" || message.media?.kind == "video") && !isRevoked {
-                        HStack(spacing: 8) {
-                            Image(systemName: "video.fill")
-                                .foregroundStyle(WADeskTheme.brandTeal)
-                            Text(message.media?.filename.isEmpty == false ? message.media!.filename : "视频消息")
-                                .font(.subheadline.weight(.medium))
-                                .lineLimit(1)
-                        }
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 8)
-                        .background(.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 10))
-                    }
-
-                    if (message.type == "document" || message.media?.kind == "document") && !isRevoked {
-                        HStack(spacing: 8) {
-                            Image(systemName: "doc.fill")
-                                .foregroundStyle(.indigo)
-                            Text(message.media?.filename.isEmpty == false ? message.media!.filename : "文件附件")
-                                .font(.subheadline.weight(.medium))
-                                .lineLimit(1)
-                        }
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 8)
-                        .background(.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 10))
-                    }
-
-                    if message.type == "call" && !isRevoked {
-                        HStack(spacing: 6) {
-                            Image(systemName: "phone.arrow.down.left")
-                                .foregroundStyle(.secondary)
-                            Text(message.text.isEmpty ? "WhatsApp 语音/视频通话记录" : message.text)
-                                .font(.footnote)
-                                .foregroundStyle(.secondary)
-                        }
-                    } else if !message.text.isEmpty {
-                        Text(message.text)
-                            .font(isRevoked ? .footnote.italic() : .body)
-                            .foregroundStyle(isRevoked ? .secondary : .primary)
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
-
-                    if !message.translation.isEmpty && showTranslation && !isRevoked {
-                        Divider()
-                        HStack(alignment: .top, spacing: 5) {
-                            Text("译")
-                                .font(.system(size: 10, weight: .bold))
-                                .foregroundStyle(WADeskTheme.brandTeal)
-                                .padding(.horizontal, 4)
-                                .padding(.vertical, 1)
-                                .background(WADeskTheme.brandTeal.opacity(0.14), in: RoundedRectangle(cornerRadius: 4))
-                            Text(message.translation)
-                                .font(.subheadline)
-                                .foregroundStyle(.secondary)
-                                .fixedSize(horizontal: false, vertical: true)
-                        }
-                    } else if !isOutgoing && !isRevoked && !message.text.isEmpty && message.translation.isEmpty && isTranslating {
-                        HStack(spacing: 5) {
-                            ProgressView().controlSize(.mini)
-                            Text("正在翻译…")
-                                .font(.caption2)
-                                .foregroundStyle(.secondary)
-                        }
+                        .foregroundStyle(.secondary)
+                    } else {
+                        bubbleContent
                     }
 
                     HStack(spacing: 4) {
-                        Spacer(minLength: 0)
+                        Spacer(minLength: 6)
+                        if message.starred && !isRevoked {
+                            Image(systemName: "star.fill")
+                                .font(.system(size: 9))
+                                .foregroundStyle(WADeskTheme.warningAmber)
+                        }
                         if message.edited && !isRevoked {
                             Text("已编辑")
                                 .font(.system(size: 10))
-                                .foregroundStyle(.tertiary)
+                                .foregroundStyle(.secondary)
                         }
                         Text(WADeskTheme.formatBubbleTime(message.timestampMs))
-                            .font(.system(size: 11))
+                            .font(.system(size: 10).monospacedDigit())
                             .foregroundStyle(.secondary)
                         if isOutgoing && !isRevoked {
-                            Image(systemName: message.status == "read" || message.status == "delivered" ? "checkmark.circle.fill" : "checkmark")
-                                .font(.system(size: 11))
-                                .foregroundStyle(message.status == "read" ? .blue : .secondary)
+                            Image(systemName: message.status == "read" ? "checkmark.circle.fill" : "checkmark")
+                                .font(.system(size: 10))
+                                .foregroundStyle(message.status == "read" ? WADeskTheme.primaryBlue : .secondary)
                         }
                     }
                 }
-                .padding(.horizontal, 12)
-                .padding(.vertical, 9)
+                .padding(.horizontal, 11)
+                .padding(.vertical, 8)
                 .background(bubbleBackground, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-                .shadow(color: .black.opacity(0.04), radius: 2, y: 1)
+                .overlay(
+                    RoundedRectangle(cornerRadius: 16, style: .continuous)
+                        .strokeBorder(
+                            isActiveSearchHit ? WADeskTheme.warningAmber : (isSearchHit ? WADeskTheme.primaryBlue.opacity(0.55) : Color.primary.opacity(0.06)),
+                            lineWidth: isActiveSearchHit ? 2 : (isSearchHit ? 1.2 : 0.5)
+                        )
+                )
                 .contextMenu {
                     if !isRevoked {
-                        Section {
-                            Button { onQuickReact("👍") } label: { Label("点赞 👍", systemImage: "hand.thumbsup") }
-                            Button { onQuickReact("❤️") } label: { Label("比心 ❤️", systemImage: "heart") }
-                            Button { onQuickReact("🙏") } label: { Label("感谢 🙏", systemImage: "hands.sparkles") }
+                        ControlGroup {
+                            ForEach(["👍", "❤️", "😂", "😮", "😢", "🙏"], id: \.self) { emoji in
+                                Button(emoji) { onQuickReact(emoji) }
+                            }
                         }
                         Button { onReply() } label: { Label("引用回复", systemImage: "arrowshape.turn.up.left") }
-                        Button { onForward() } label: { Label("转发给其他会话", systemImage: "arrowshape.turn.up.right") }
+                        Button { onToggleStar() } label: { Label(message.starred ? "取消星标" : "添加星标", systemImage: message.starred ? "star.slash" : "star") }
+                        Button { onForward() } label: { Label("转发消息", systemImage: "arrowshape.turn.up.right") }
                         if !message.text.isEmpty {
-                            Button { onCopyText(message.text) } label: { Label("复制原文", systemImage: "doc.on.doc") }
-                            if message.translation.isEmpty {
-                                Button { onTranslateSingle() } label: { Label("翻译为中文", systemImage: "character.bubble") }
-                            } else {
-                                Button { onCopyText(message.translation) } label: { Label("复制中文译文", systemImage: "doc.on.doc.fill") }
-                                Button { onToggleTranslation() } label: {
-                                    Label(showTranslation ? "收起译文" : "展开译文", systemImage: "character.bubble")
-                                }
-                            }
+                            Button { UIPasteboard.general.string = message.text } label: { Label("复制原文", systemImage: "doc.on.doc") }
                         }
+                        if !message.translation.isEmpty {
+                            Button { UIPasteboard.general.string = message.translation } label: { Label("复制译文", systemImage: "doc.on.doc.fill") }
+                        }
+                        if message.translation.isEmpty && !message.text.isEmpty {
+                            Button { onTranslateSingle() } label: { Label("翻译此条", systemImage: "character.bubble") }
+                        }
+                        Button { onEnterMultiSelect() } label: { Label("多选消息", systemImage: "checkmark.circle") }
                         if isOutgoing {
-                            Divider()
-                            if !message.text.isEmpty && !message.hasMedia {
-                                Button { onEdit() } label: { Label("编辑消息", systemImage: "pencil") }
-                            }
-                            Button(role: .destructive) { onRequestRevoke() } label: { Label("撤回消息", systemImage: "arrow.uturn.backward") }
+                            Button { onEdit() } label: { Label("编辑消息", systemImage: "pencil") }
                         }
+                        Button(role: .destructive) { onDelete() } label: { Label("删除消息", systemImage: "trash") }
                     }
                 }
 
                 if !message.reactions.isEmpty && !isRevoked {
-                    HStack(spacing: 4) {
+                    HStack(spacing: 3) {
                         ForEach(message.reactions, id: \.self) { emoji in
-                            Text(emoji)
-                                .font(.caption)
-                                .padding(.horizontal, 6)
-                                .padding(.vertical, 2)
-                                .background(Color(.systemBackground), in: Capsule())
-                                .shadow(color: .black.opacity(0.08), radius: 2, y: 1)
+                            Text(emoji).font(.caption)
                         }
                     }
-                    .padding(.horizontal, 6)
-                    .offset(y: -4)
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 2)
+                    .background(.regularMaterial, in: Capsule())
+                    .overlay(Capsule().strokeBorder(.primary.opacity(0.08), lineWidth: 0.5))
                 }
             }
 
             if !isOutgoing { Spacer(minLength: 48) }
         }
+    }
+
+    @ViewBuilder
+    private var bubbleContent: some View {
+        if mediaKind == "audio" || mediaKind == "voice" || message.type == "ptt" {
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(spacing: 8) {
+                    Image(systemName: "waveform.circle.fill")
+                        .font(.title2)
+                        .foregroundStyle(WADeskTheme.waGreen)
+                    Text("语音消息")
+                        .font(.subheadline.weight(.medium))
+                    Spacer(minLength: 8)
+                    Button("转文字") { onTranscribeVoice() }
+                        .font(.caption.weight(.semibold))
+                        .buttonStyle(.bordered)
+                        .tint(WADeskTheme.primaryBlue)
+                        .controlSize(.mini)
+                }
+                if !message.text.isEmpty {
+                    Text(message.text).font(.subheadline)
+                }
+                if showTranslation && !message.translation.isEmpty {
+                    translationBlock(message.translation)
+                }
+            }
+        } else if mediaKind == "image" || mediaKind == "sticker" {
+            VStack(alignment: .leading, spacing: 6) {
+                if let img = LocalMediaResolver.loadMediaImage(relativePath: message.media?.filename) {
+                    Button {
+                        onTapImage(img, message.text)
+                    } label: {
+                        Image(uiImage: img)
+                            .resizable()
+                            .scaledToFit()
+                            .frame(maxWidth: mediaKind == "sticker" ? 130 : 230, maxHeight: 240)
+                            .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    }
+                    .buttonStyle(.plain)
+                } else {
+                    HStack(spacing: 8) {
+                        Image(systemName: "photo.fill").font(.title3).foregroundStyle(WADeskTheme.waGreen)
+                        Text(message.media?.filename.isEmpty == false ? message.media!.filename : "图片消息").font(.caption)
+                    }
+                    .padding(8)
+                    .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 8))
+                }
+                if !message.text.isEmpty {
+                    Text(message.text).font(.body)
+                }
+                if showTranslation && !message.translation.isEmpty {
+                    translationBlock(message.translation)
+                }
+            }
+        } else if mediaKind == "video" || mediaKind == "document" {
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(spacing: 8) {
+                    Image(systemName: mediaKind == "video" ? "video.fill" : "doc.fill")
+                        .font(.title3)
+                        .foregroundStyle(WADeskTheme.primaryBlue)
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text(message.media?.filename.isEmpty == false ? message.media!.filename : (mediaKind == "video" ? "视频文件" : "文档附件"))
+                            .font(.subheadline.weight(.medium))
+                            .lineLimit(1)
+                        Text(mediaKind == "video" ? "点击查看视频" : "文件附件")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                .padding(8)
+                .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 8))
+                if !message.text.isEmpty { Text(message.text).font(.body) }
+            }
+        } else {
+            if !message.text.isEmpty {
+                Text(message.text)
+                    .font(.body)
+                    .textSelection(.enabled)
+            }
+            if showTranslation && !message.translation.isEmpty {
+                translationBlock(message.translation)
+            }
+        }
+    }
+
+    private func translationBlock(_ text: String) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text(text)
+                .font(.footnote)
+                .foregroundStyle(.secondary)
+                .textSelection(.enabled)
+        }
+        .padding(.leading, 8)
+        .padding(.vertical, 2)
+        .overlay(alignment: .leading) {
+            Rectangle().fill(WADeskTheme.primaryBlue.opacity(0.65)).frame(width: 2.5)
+        }
+    }
+
+    private var bubbleBackground: Color {
+        if isOutgoing {
+            return colorScheme == .dark ? WADeskTheme.outBubbleDark : WADeskTheme.outBubbleLight
+        }
+        return colorScheme == .dark ? Color(.secondarySystemBackground) : .white
     }
 }

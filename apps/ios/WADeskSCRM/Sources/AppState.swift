@@ -3,6 +3,17 @@ import Observation
 import UIKit
 import UserNotifications
 
+public enum DirectChatFilter: Hashable, Sendable {
+    case all
+    case unread
+    case star
+    case reply
+    case followup
+    case archived
+    case group(String)
+    case tag(String)
+}
+
 @MainActor
 @Observable
 final class AppState {
@@ -13,26 +24,38 @@ final class AppState {
     var isDemoMode: Bool = false
     var session: StoredSession?
     var directChats: [ChatSummary] = []
+    var archivedDirectChats: [ChatSummary] = []
     var groupChats: [ChatSummary] = []
     var directUnreadCount: Int = 0
     var groupUnreadCount: Int = 0
     var followupItems: [FollowupOverviewItem] = []
+    var closedFollowups: [(chat: ChatSummary, health: EngagementHealth)] = []
+    var activityLogs: [ActivityLogEntry] = []
     var waAccounts: [WAAccountStatus] = []
     var versionInfo: MobileVersionInfo?
     var apnsToken: String?
     var pushRegistered: Bool = false
     var sseConnected: Bool = false
     var lastEventSeq: Int = 0
+    var storeRevision: Int = 0
 
-    // User preferences
+    // Desktop-aligned workspace state
+    var selectedAccountFilter: String = "all"
+    var directFilter: DirectChatFilter = .all
     var autoShowTranslations: Bool = true
+    var hideTranslationsGlobal: Bool = false // One-tap hide translations for screenshots
     var muteGroupPush: Bool = false
     var sendGuardEnabled: Bool = true
 
+    // AI Ghost Bubbles per chat (1:1 with fidelity-ai.js aiCandidates Map)
+    var ghostBatchesByChat: [String: AIGhostBatch] = [:]
+
     // Navigation & overlays
-    var selectedTab: Int = 0
+    var selectedTab: Int = 0 // 0=会话, 1=群聊, 2=跟进, 3=工作台
     var pendingDeepLinkChatId: String?
+    var followupFocusCustomerId: String?
     var activeBanner: InAppPushBanner?
+    var toastMessage: String?
     var isBusy: Bool = false
     var errorMessage: String?
 
@@ -61,8 +84,26 @@ final class AppState {
         Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.1.0"
     }
 
-    var pendingFollowupBadge: Int {
-        followupItems.filter { !$0.task.done }.count
+    var canEditCoreGrade: Bool {
+        session?.canEditCoreGrade ?? false
+    }
+
+    /// 1:1 Desktop follow-up menu badge: overdue + dueToday + recontact
+    var followupBadgeCount: Int {
+        let overdue = followupItems.filter { !$0.task.done && $0.isOverdue }.count
+        let today = followupItems.filter { !$0.task.done && $0.isToday }.count
+        let recontact = closedFollowups.filter { $0.health.recontact }.count
+        return overdue + today + recontact
+    }
+
+    func showToast(_ message: String) {
+        toastMessage = message
+        Task {
+            try? await Task.sleep(for: .seconds(2.4))
+            if toastMessage == message {
+                toastMessage = nil
+            }
+        }
     }
 
     func bootstrap() async {
@@ -88,15 +129,16 @@ final class AppState {
             token: "demo_token",
             site: mockStore.snapshotSiteName,
             username: mockStore.snapshotSiteName,
-            displayName: mockStore.snapshotDisplayName
+            displayName: mockStore.snapshotDisplayName,
+            role: "agent"
         )
         waAccounts = mockStore.waAccounts
         versionInfo = MobileVersionInfo(
             platform: "ios",
             latestVersion: appVersion,
             minSupportedVersion: "0.1.0",
-            buildNumber: 1,
-            releaseNotes: mockStore.isRealSnapshot ? "真实业务只读快照（\(mockStore.snapshotSiteName)）" : "离线交互验收模式（Mock 真实业务场景）",
+            buildNumber: 2,
+            releaseNotes: mockStore.isRealSnapshot ? "真实业务只读快照（\(mockStore.snapshotSiteName)）" : "离线交互验收模式",
             installUrl: "",
             forceUpdate: false,
             updateAvailable: false
@@ -110,7 +152,7 @@ final class AppState {
         defer { isBusy = false }
         do {
             let res = try await api.login(username: username.trimmingCharacters(in: .whitespacesAndNewlines), password: password)
-            let stored = StoredSession(token: res.token, site: res.site, username: res.user.username, displayName: res.user.name)
+            let stored = StoredSession(token: res.token, site: res.site, username: res.user.username, displayName: res.user.name, role: res.user.role)
             try keychain.saveSession(stored)
             isDemoMode = false
             self.session = stored
@@ -132,9 +174,13 @@ final class AppState {
         isDemoMode = false
         session = nil
         directChats = []
+        archivedDirectChats = []
         groupChats = []
         followupItems = []
+        closedFollowups = []
+        activityLogs = []
         waAccounts = []
+        ghostBatchesByChat = [:]
         directUnreadCount = 0
         groupUnreadCount = 0
         pushRegistered = false
@@ -176,11 +222,16 @@ final class AppState {
     }
 
     func syncFromMockStore(search: String = "") {
-        directChats = mockStore.listDirect(search: search)
-        groupChats = mockStore.listGroups(search: search)
+        directChats = mockStore.listDirect(search: search, accountFilter: selectedAccountFilter)
+        archivedDirectChats = mockStore.listArchived(search: search, accountFilter: selectedAccountFilter)
+        groupChats = mockStore.listGroups(search: search, accountFilter: selectedAccountFilter)
         directUnreadCount = mockStore.directUnreadTotal
         groupUnreadCount = mockStore.groupUnreadTotal
         followupItems = mockStore.followupOverviewItems()
+        closedFollowups = mockStore.closedFollowupCustomers()
+        activityLogs = mockStore.allActivityLogs()
+        waAccounts = mockStore.waAccounts
+        storeRevision += 1
     }
 
     func startLiveSSE() {
@@ -210,6 +261,23 @@ final class AppState {
         sseTask?.cancel()
         sseTask = nil
         sseConnected = false
+    }
+
+    // MARK: - Chat Flags & Actions
+
+    func toggleStar(chatId: String) {
+        if isDemoMode {
+            mockStore.toggleStar(chatId: chatId)
+            syncFromMockStore()
+            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+            return
+        }
+        if let chat = chatById(chatId) {
+            Task {
+                try? await api.patchCustomer(chatId: chat.chatId, star: !chat.star)
+                await refreshAllChats()
+            }
+        }
     }
 
     func togglePin(chatId: String) {
@@ -257,6 +325,21 @@ final class AppState {
         }
     }
 
+    func toggleArchived(chatId: String) {
+        if isDemoMode {
+            mockStore.toggleArchived(chatId: chatId)
+            syncFromMockStore()
+            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+            return
+        }
+        if let chat = chatById(chatId) {
+            Task {
+                try? await api.setArchived(account: chat.account, chatId: chat.chatId, archived: !chat.archived)
+                await refreshAllChats()
+            }
+        }
+    }
+
     func markChatRead(chatId: String) {
         if isDemoMode {
             mockStore.markRead(chatId: chatId)
@@ -271,35 +354,26 @@ final class AppState {
         }
     }
 
-    func toggleFollowupTask(customerId: String, taskId: String, chatId: String) {
-        if isDemoMode {
-            mockStore.toggleTask(customerId: customerId, taskId: taskId)
-            syncFromMockStore()
-            UIImpactFeedbackGenerator(style: .light).impactOccurred()
-            return
-        }
-        Task {
-            try? await api.patchCustomer(chatId: chatId, name: nil, tier: nil, status: nil, tags: nil, notes: nil, toggleTaskId: taskId)
-            await refreshAllChats()
-        }
+    // MARK: - Follow-up Closed Loop Actions (1:1 Desktop)
+
+    func jumpToFollowupCenter(customerId: String) {
+        followupFocusCustomerId = customerId
+        selectedTab = 2
     }
 
-    func addFollowupTask(customerId: String, chatId: String, title: String, due: String) {
-        if isDemoMode {
-            mockStore.addTask(customerId: customerId, title: title, due: due)
-            syncFromMockStore()
-            UINotificationFeedbackGenerator().notificationOccurred(.success)
-            return
-        }
-        Task {
-            try? await api.patchCustomer(chatId: chatId, name: nil, tier: nil, status: nil, tags: nil, notes: nil, addTaskTitle: title, addTaskDue: due)
-            await refreshAllChats()
-        }
+    func openDirectFilterFromDashboard(_ filter: DirectChatFilter) {
+        directFilter = filter
+        selectedTab = 0
     }
 
     func triggerDemoIncomingPush() {
         guard isDemoMode else { return }
         let banner = mockStore.simulateIncomingMessage()
+        // If AI ghost bubbles are open for that chat, mark stale just like desktop aiMarkCandidatesStale!
+        if var batch = ghostBatchesByChat[banner.chatId] {
+            batch.hasNewInbound = true
+            ghostBatchesByChat[banner.chatId] = batch
+        }
         syncFromMockStore()
         UINotificationFeedbackGenerator().notificationOccurred(.success)
         activeBanner = banner
@@ -322,7 +396,10 @@ final class AppState {
     }
 
     func chatById(_ chatId: String) -> ChatSummary? {
-        directChats.first(where: { $0.chatId == chatId }) ?? groupChats.first(where: { $0.chatId == chatId })
+        directChats.first(where: { $0.chatId == chatId })
+            ?? archivedDirectChats.first(where: { $0.chatId == chatId })
+            ?? groupChats.first(where: { $0.chatId == chatId })
+            ?? mockStore.chat(by: chatId)
     }
 
     func requestPushPermissionAndRegister() async {

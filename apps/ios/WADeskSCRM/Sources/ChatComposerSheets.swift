@@ -2,114 +2,144 @@ import PhotosUI
 import SwiftUI
 import UIKit
 
-// MARK: - AI Rewrite 3-Strategy Sheet
+// MARK: - 1:1 Desktop AI 指令助手 (fidelity-ai.js:1238-1302)
 
-struct AIRewriteSheet: View {
+struct AIAssistantCommandSheet: View {
+    @Environment(AppState.self) private var appState
     @Environment(\.dismiss) private var dismiss
-    let chatId: String
-    let draft: String
-    let options: [AIRewriteOption]
-    let onSelect: (AIRewriteOption) -> Void
+    let chat: ChatSummary
+    let initialDraft: String
+    let onGenerate: (_ instruction: String, _ personaId: String, _ repName: String) -> Void
 
-    @State private var selectedTone = "标准专业"
-    private let toneChips = ["标准专业", "更温柔亲切", "促单催定金", "强调快交期"]
+    @State private var selectedPersonaId = ""
+    @State private var repName = ""
+    @State private var instruction = ""
 
     var body: some View {
         NavigationStack {
-            List {
-                Section {
-                    VStack(alignment: .leading, spacing: 8) {
-                        HStack(spacing: 6) {
-                            Image(systemName: "shield.lefthalf.filled")
-                                .foregroundStyle(WADeskTheme.brandTeal)
-                            Text("点击任意方案只放入「发送预览核对栏」，绝不盲发。")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
+            Form {
+                Section("AI 角色人设") {
+                    Picker("人设", selection: $selectedPersonaId) {
+                        ForEach(appState.mockStore.personas) { p in
+                            Text(p.id == appState.mockStore.subsiteDefaultPersonaId ? "\(p.name)（默认）" : p.name).tag(p.id)
                         }
-                        ScrollView(.horizontal, showsIndicators: false) {
-                            HStack(spacing: 7) {
-                                ForEach(toneChips, id: \.self) { chip in
-                                    let active = selectedTone == chip
-                                    Button(chip) { selectedTone = chip }
-                                        .font(.caption.weight(active ? .semibold : .regular))
-                                        .foregroundStyle(active ? .white : .primary)
-                                        .padding(.horizontal, 10)
-                                        .padding(.vertical, 5)
-                                        .background(active ? .indigo : Color(.secondarySystemBackground), in: Capsule())
-                                        .buttonStyle(.plain)
+                        Text("不使用人设").tag("none")
+                    }
+
+                    if !appState.mockStore.personas.isEmpty {
+                        HStack(spacing: 10) {
+                            if !chat.account.isEmpty {
+                                Button("设为本号默认") {
+                                    appState.mockStore.accountDefaultPersonas[chat.account] = selectedPersonaId
+                                    appState.showToast("已设为当前号码默认人设")
                                 }
+                                .font(.caption.weight(.semibold))
+                                .buttonStyle(.bordered)
+                                .controlSize(.small)
                             }
+                            Button("设为全站默认") {
+                                appState.mockStore.subsiteDefaultPersonaId = selectedPersonaId
+                                appState.showToast("已设为本子站兜底默认人设")
+                            }
+                            .font(.caption.weight(.semibold))
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
                         }
                     }
-                    .padding(.vertical, 2)
+
+                    TextField("对外英文名（如 Irene / Marcus，按号保存）", text: $repName)
+                        .textInputAutocapitalization(.words)
                 }
 
-                Section("AI 改写候选（语气：\(selectedTone)）") {
-                    ForEach(options) { option in
-                        Button {
-                            onSelect(option)
-                        } label: {
-                            VStack(alignment: .leading, spacing: 6) {
-                                HStack {
-                                    Text(option.strategy)
-                                        .font(.subheadline.weight(.semibold))
-                                        .foregroundStyle(.primary)
-                                    Text(option.badge)
-                                        .font(.caption2.weight(.semibold))
-                                        .foregroundStyle(WADeskTheme.brandTeal)
-                                        .padding(.horizontal, 6)
-                                        .padding(.vertical, 2)
-                                        .background(WADeskTheme.brandTeal.opacity(0.14), in: Capsule())
-                                    Spacer()
-                                    Image(systemName: "arrow.up.right.circle.fill")
-                                        .foregroundStyle(WADeskTheme.brandTeal)
+                Section("快捷业务指令") {
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 8) {
+                            ForEach(DesktopBusinessCatalog.aiQuickCommands) { chip in
+                                Button {
+                                    instruction = chip.prompt
+                                } label: {
+                                    Text(chip.label)
+                                        .font(.caption.weight(.semibold))
+                                        .padding(.horizontal, 10)
+                                        .padding(.vertical, 6)
+                                        .background(WADeskTheme.primaryBlue.opacity(0.12), in: Capsule())
+                                        .foregroundStyle(WADeskTheme.primaryBlue)
                                 }
-                                Text(option.foreignText)
-                                    .font(.subheadline)
-                                    .foregroundStyle(.primary)
-                                Text("中文核对：\(option.backTranslation)")
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
+                                .buttonStyle(.plain)
                             }
-                            .padding(.vertical, 4)
                         }
-                        .buttonStyle(.plain)
+                        .padding(.vertical, 2)
                     }
                 }
+
+                Section {
+                    TextEditor(text: $instruction)
+                        .frame(minHeight: 96)
+                } header: {
+                    Text("给 AI 的指令（必填）")
+                } footer: {
+                    Text("提交后弹窗立即关闭，AI 将结合最近 20 条聊天记录与客户档案，在聊天流底部生成「局势分析 + 3 条带中文译文的候选气泡」（不遮挡聊天记录，也不会自动发送）。")
+                }
             }
-            .navigationTitle("AI 改写助手")
+            .navigationTitle("AI 指令助手")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                ToolbarItem(placement: .topBarTrailing) {
-                    Button("关闭") { dismiss() }
+                ToolbarItem(placement: .cancellationAction) { Button("取消") { dismiss() } }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("生成候选回复") {
+                        let cleanCmd = instruction.trimmingCharacters(in: .whitespacesAndNewlines)
+                        let cleanRep = repName.trimmingCharacters(in: .whitespacesAndNewlines)
+                        if !chat.account.isEmpty {
+                            appState.mockStore.repNamesByAccount[chat.account] = cleanRep
+                        }
+                        appState.mockStore.updateChatProfile(chatId: chat.chatId)
+                        onGenerate(cleanCmd, selectedPersonaId, cleanRep)
+                    }
+                    .fontWeight(.semibold)
+                    .disabled(instruction.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                }
+            }
+            .onAppear {
+                selectedPersonaId = appState.mockStore.resolvePersona(for: chat)?.id ?? "none"
+                repName = appState.mockStore.repNamesByAccount[chat.account] ?? ""
+                let cleanDraft = initialDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !cleanDraft.isEmpty && cleanDraft.count <= 300 {
+                    instruction = cleanDraft
+                } else if let prev = appState.ghostBatchesByChat[chat.chatId]?.instruction, !prev.isEmpty {
+                    instruction = prev
                 }
             }
         }
     }
 }
 
-// MARK: - Searchable Quick Scripts Sheet
+// MARK: - Quick Scripts Sheet (1:1 Desktop: ALWAYS fills composer, NEVER auto-sends)
 
 struct QuickScriptsSheet: View {
+    @Environment(AppState.self) private var appState
     @Environment(\.dismiss) private var dismiss
-    let scripts: [QuickScriptItem]
-    let onSelect: (QuickScriptItem) -> Void
-    @State private var query = ""
+    let onSelectScript: (QuickScriptItem) -> Void
+
+    @State private var search = ""
     @State private var selectedCategory = "全部"
 
     private var categories: [String] {
-        ["全部"] + Array(Set(scripts.map(\.category))).sorted()
+        var set = ["全部"]
+        for item in appState.mockStore.quickScripts where !set.contains(item.category) {
+            set.append(item.category)
+        }
+        return set
     }
 
     private var filtered: [QuickScriptItem] {
-        scripts.filter { item in
+        let q = search.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return appState.mockStore.quickScripts.filter { item in
             let catOk = selectedCategory == "全部" || item.category == selectedCategory
-            let q = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
             let qOk = q.isEmpty || item.title.lowercased().contains(q) || item.foreignText.lowercased().contains(q) || item.chineseHint.lowercased().contains(q)
             return catOk && qOk
         }.sorted { a, b in
             if a.pinned != b.pinned { return a.pinned }
-            return a.title < b.title
+            return a.id < b.id
         }
     }
 
@@ -119,48 +149,56 @@ struct QuickScriptsSheet: View {
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 8) {
                         ForEach(categories, id: \.self) { cat in
-                            let active = selectedCategory == cat
-                            Button(cat) { selectedCategory = cat }
-                                .font(.caption.weight(active ? .semibold : .regular))
-                                .foregroundStyle(active ? .white : .primary)
-                                .padding(.horizontal, 12)
-                                .padding(.vertical, 6)
-                                .background(active ? WADeskTheme.brandTeal : Color(.secondarySystemBackground), in: Capsule())
-                                .buttonStyle(.plain)
+                            Button {
+                                selectedCategory = cat
+                            } label: {
+                                Text(cat)
+                                    .font(.caption.weight(selectedCategory == cat ? .semibold : .medium))
+                                    .padding(.horizontal, 12)
+                                    .padding(.vertical, 6)
+                                    .background(selectedCategory == cat ? WADeskTheme.primaryBlue : Color(.secondarySystemBackground), in: Capsule())
+                                    .foregroundStyle(selectedCategory == cat ? .white : .primary)
+                            }
+                            .buttonStyle(.plain)
                         }
                     }
-                    .padding(.horizontal, 14)
+                    .padding(.horizontal, 16)
                     .padding(.vertical, 8)
                 }
-                Divider()
 
                 List(filtered) { item in
                     Button {
-                        onSelect(item)
+                        onSelectScript(item)
                     } label: {
                         VStack(alignment: .leading, spacing: 5) {
-                            HStack {
+                            HStack(spacing: 6) {
                                 if item.pinned {
-                                    Image(systemName: "pin.fill")
-                                        .font(.caption2)
-                                        .foregroundStyle(WADeskTheme.brandTeal)
+                                    Image(systemName: "pin.fill").font(.caption2).foregroundStyle(WADeskTheme.waGreen)
                                 }
-                                Text(item.category)
-                                    .font(.caption2.weight(.semibold))
-                                    .foregroundStyle(.white)
-                                    .padding(.horizontal, 7)
-                                    .padding(.vertical, 2)
-                                    .background(WADeskTheme.brandTeal, in: Capsule())
                                 Text(item.title)
                                     .font(.subheadline.weight(.semibold))
                                     .foregroundStyle(.primary)
+                                if item.shared {
+                                    Text("团队")
+                                        .font(.caption2)
+                                        .foregroundStyle(.secondary)
+                                        .padding(.horizontal, 5)
+                                        .padding(.vertical, 1)
+                                        .background(Color(.tertiarySystemFill), in: Capsule())
+                                }
+                                Spacer()
+                                Text(item.category)
+                                    .font(.caption2)
+                                    .foregroundStyle(WADeskTheme.primaryBlue)
                             }
                             Text(item.foreignText)
                                 .font(.footnote)
                                 .foregroundStyle(.primary)
-                            Text(item.chineseHint)
+                                .lineLimit(3)
+                            Text("中文：\(item.chineseHint)")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
+                                .lineLimit(2)
                         }
                         .padding(.vertical, 4)
                     }
@@ -168,325 +206,269 @@ struct QuickScriptsSheet: View {
                 }
                 .listStyle(.plain)
             }
-            .searchable(text: $query, prompt: "搜索话术标题或内容")
-            .navigationTitle("快捷话术库")
+            .navigationTitle("话术库（点击填入输入框）")
             .navigationBarTitleDisplayMode(.inline)
+            .searchable(text: $search, prompt: "搜索话术标题、英文或中文")
             .toolbar {
-                ToolbarItem(placement: .topBarTrailing) {
-                    Button("关闭") { dismiss() }
-                }
+                ToolbarItem(placement: .cancellationAction) { Button("关闭") { dismiss() } }
             }
         }
     }
 }
 
-// MARK: - Native Quote Builder Sheet (Preview before send)
+// MARK: - Price List / Quote Builder Sheet (1:1 fidelity-pricelist.js: populates composer only, NEVER auto-sends)
 
 struct QuoteBuilderSheet: View {
+    @Environment(AppState.self) private var appState
     @Environment(\.dismiss) private var dismiss
-    let catalog: [QuoteCatalogItem]
-    let onInsertQuote: (OutboundTranslationPreview) -> Void
+    let targetLanguage: String
+    let onFillComposer: (String) -> Void
 
     @State private var quantities: [String: Int] = [:]
-    @State private var searchText = ""
+    @State private var includeFreeShipping = true
+    @State private var extraNote = ""
 
-    private var filteredCatalog: [QuoteCatalogItem] {
-        let q = searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        guard !q.isEmpty else { return catalog }
-        return catalog.filter { $0.name.lowercased().contains(q) || $0.sku.lowercased().contains(q) }
-    }
-
-    private var pickedItems: [(item: QuoteCatalogItem, qty: Int)] {
-        catalog.compactMap { item in
-            let q = quantities[item.id] ?? 0
-            return q > 0 ? (item, q) : nil
+    private var subtotal: Double {
+        appState.mockStore.quoteCatalog.reduce(0) { sum, item in
+            sum + Double(quantities[item.id] ?? 0) * item.unitPrice
         }
-    }
-
-    private var grandTotal: Double {
-        pickedItems.reduce(0) { $0 + ($1.item.unitPrice * Double($1.qty)) }
     }
 
     var body: some View {
         NavigationStack {
-            VStack(spacing: 0) {
-                List(filteredCatalog) { item in
-                    let qty = quantities[item.id] ?? 0
-                    HStack(spacing: 12) {
-                        VStack(alignment: .leading, spacing: 3) {
-                            Text(item.name)
-                                .font(.subheadline.weight(.semibold))
-                            HStack(spacing: 6) {
-                                Text(item.sku)
-                                    .font(.caption2.monospaced())
+            List {
+                Section("勾选产品与数量（确认后填入输入框）") {
+                    ForEach(appState.mockStore.quoteCatalog) { item in
+                        let qty = quantities[item.id] ?? 0
+                        HStack {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(item.name).font(.subheadline.weight(.semibold))
+                                Text("\(item.sku) · \(item.currency)\(String(format: "%.2f", item.unitPrice))/\(item.unit)")
+                                    .font(.caption.monospacedDigit())
                                     .foregroundStyle(.secondary)
-                                Text("\(item.currency)\(String(format: "%.2f", item.unitPrice))/\(item.unit)")
-                                    .font(.caption.weight(.bold))
-                                    .foregroundStyle(WADeskTheme.brandTeal)
-                                Text("起订 \(item.moq)")
-                                    .font(.caption2)
-                                    .foregroundStyle(.tertiary)
                             }
-                        }
-                        Spacer()
-                        if qty == 0 {
-                            Button("加入报价") {
-                                quantities[item.id] = item.moq
-                                UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                            }
-                            .buttonStyle(.bordered)
-                            .controlSize(.small)
-                            .tint(WADeskTheme.brandTeal)
-                        } else {
+                            Spacer()
                             HStack(spacing: 8) {
                                 Button {
-                                    let step = item.moq >= 100 ? 50 : 1
-                                    let next = max(0, qty - step)
-                                    quantities[item.id] = next
+                                    quantities[item.id] = max(0, qty - 1)
                                 } label: {
-                                    Image(systemName: "minus.circle.fill")
-                                        .foregroundStyle(.secondary)
+                                    Image(systemName: "minus.circle").font(.title3)
                                 }
                                 .buttonStyle(.plain)
+                                .disabled(qty == 0)
 
                                 Text("\(qty)")
-                                    .font(.subheadline.bold().monospacedDigit())
-                                    .frame(minWidth: 36)
+                                    .font(.subheadline.weight(.bold).monospacedDigit())
+                                    .frame(minWidth: 26)
 
                                 Button {
-                                    let step = item.moq >= 100 ? 50 : 1
-                                    quantities[item.id] = qty + step
+                                    quantities[item.id] = qty + 1
                                 } label: {
                                     Image(systemName: "plus.circle.fill")
-                                        .foregroundStyle(WADeskTheme.brandTeal)
+                                        .font(.title3)
+                                        .foregroundStyle(WADeskTheme.primaryBlue)
                                 }
                                 .buttonStyle(.plain)
                             }
                         }
+                        .padding(.vertical, 2)
                     }
-                    .padding(.vertical, 4)
                 }
-                .listStyle(.plain)
 
-                if !pickedItems.isEmpty {
-                    Divider()
+                Section("附加说明") {
+                    Toggle("附带满 $380 免邮快递提示", isOn: $includeFreeShipping)
+                    TextField("补充运费 / 赠品 / 优惠备注（选填）", text: $extraNote)
+                }
+
+                Section {
                     HStack {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("已选 \(pickedItems.count) 项报价")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                            Text("Total: $\(String(format: "%.2f", grandTotal))")
-                                .font(.headline.monospacedDigit())
-                                .foregroundStyle(WADeskTheme.brandTeal)
-                        }
+                        Text("报价合计")
+                            .font(.headline)
                         Spacer()
-                        Button {
-                            let lines = pickedItems.map { p in
-                                let sub = p.item.unitPrice * Double(p.qty)
-                                return "\(p.item.name) (\(p.item.sku)): \(p.item.currency)\(String(format: "%.2f", p.item.unitPrice)) x \(p.qty) = \(p.item.currency)\(String(format: "%.2f", sub))"
-                            }
-                            let foreign = (lines + ["Total: $\(String(format: "%.2f", grandTotal))"]).joined(separator: "\n")
-                            let zh = "共 \(pickedItems.count) 项商品报价，合计 $\(String(format: "%.2f", grandTotal))（请核对单价和数量后再发）"
-                            onInsertQuote(OutboundTranslationPreview(
-                                sourceChinese: zh,
-                                targetLanguage: "报价单",
-                                foreignText: foreign,
-                                backTranslation: zh,
-                                originLabel: "阶梯报价预览（核对无误后再发送）"
-                            ))
-                            dismiss()
-                        } label: {
-                            Label("放入预览核对", systemImage: "checkmark.circle.fill")
-                                .font(.subheadline.weight(.semibold))
-                        }
-                        .buttonStyle(.borderedProminent)
-                        .tint(WADeskTheme.brandTeal)
+                        Text("$\(String(format: "%.2f", subtotal)) USD")
+                            .font(.title3.bold().monospacedDigit())
+                            .foregroundStyle(WADeskTheme.waGreen)
                     }
-                    .padding(.horizontal, 16)
-                    .padding(.vertical, 12)
-                    .background(.bar)
                 }
             }
-            .searchable(text: $searchText, prompt: "搜索产品名或 SKU")
-            .navigationTitle("快速报价器")
+            .navigationTitle("价格表报价")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                ToolbarItem(placement: .topBarTrailing) {
-                    Button("关闭") { dismiss() }
+                ToolbarItem(placement: .cancellationAction) { Button("取消") { dismiss() } }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("填入输入框") {
+                        onFillComposer(buildQuoteText())
+                    }
+                    .fontWeight(.semibold)
+                    .disabled(subtotal <= 0)
                 }
             }
         }
     }
+
+    private func buildQuoteText() -> String {
+        let lines = appState.mockStore.quoteCatalog.compactMap { item -> String? in
+            let q = quantities[item.id] ?? 0
+            guard q > 0 else { return nil }
+            let lineTotal = Double(q) * item.unitPrice
+            return "• \(item.sku) (\(item.name)) × \(q) = $\(String(format: "%.2f", lineTotal))"
+        }
+        var footer = "Total: $\(String(format: "%.2f", subtotal)) USD"
+        if includeFreeShipping && subtotal >= 380 {
+            footer += " (Complimentary Express Shipping Included)"
+        }
+        if !extraNote.trimmingCharacters(in: .whitespaces).isEmpty {
+            footer += "\nNote: \(extraNote)"
+        }
+        return "Here is your quote summary:\n" + lines.joined(separator: "\n") + "\n" + footer
+    }
 }
 
-// MARK: - Native Album Photo Picker & Company Materials Library
+// MARK: - Materials & Native Photo Picker
 
 struct MaterialsAndMediaSheet: View {
+    @Environment(AppState.self) private var appState
     @Environment(\.dismiss) private var dismiss
-    let materials: [MaterialAssetItem]
-    let onSendLocalPhoto: (UIImage, String) -> Void
     let onSendMaterial: (MaterialAssetItem) -> Void
+    let onSendPhoto: (UIImage, String) -> Void
 
-    @State private var pickerItem: PhotosPickerItem?
+    @State private var pickedItem: PhotosPickerItem?
     @State private var pickedImage: UIImage?
     @State private var caption = ""
 
     var body: some View {
         NavigationStack {
             List {
-                Section("从手机相册选择实拍发送") {
-                    PhotosPicker(selection: $pickerItem, matching: .images) {
-                        Label("打开 iPhone 相册选图", systemImage: "photo.on.rectangle.angled")
-                            .font(.subheadline.weight(.semibold))
-                            .foregroundStyle(WADeskTheme.brandTeal)
+                Section("从手机相册选图发送") {
+                    PhotosPicker(selection: $pickedItem, matching: .images) {
+                        Label("选择相册图片", systemImage: "photo.on.rectangle.angled")
+                            .foregroundStyle(WADeskTheme.primaryBlue)
                     }
-
                     if let img = pickedImage {
-                        VStack(alignment: .leading, spacing: 10) {
+                        VStack(alignment: .leading, spacing: 8) {
                             Image(uiImage: img)
                                 .resizable()
-                                .scaledToFill()
-                                .frame(height: 160)
-                                .clipShape(RoundedRectangle(cornerRadius: 12))
-                            TextField("给这张图片配一句说明（可选）", text: $caption)
-                                .textFieldStyle(.roundedBorder)
+                                .scaledToFit()
+                                .frame(maxHeight: 170)
+                                .clipShape(RoundedRectangle(cornerRadius: 10))
+                            TextField("添加图片说明（选填）", text: $caption)
                             Button {
-                                onSendLocalPhoto(img, caption)
-                                dismiss()
+                                onSendPhoto(img, caption)
                             } label: {
-                                Label("发送这张图片", systemImage: "paperplane.fill")
+                                Label("立即发送图片", systemImage: "paperplane.fill")
                                     .frame(maxWidth: .infinity)
                             }
                             .buttonStyle(.borderedProminent)
-                            .tint(WADeskTheme.brandTeal)
+                            .tint(WADeskTheme.waGreen)
                         }
-                        .padding(.vertical, 4)
                     }
                 }
 
-                Section("公司共享物料库（一键发送）") {
-                    ForEach(materials) { mat in
+                Section("公司素材库") {
+                    ForEach(appState.mockStore.materialAssets) { mat in
                         Button {
                             onSendMaterial(mat)
-                            dismiss()
                         } label: {
                             HStack(spacing: 12) {
                                 Image(systemName: mat.kind == "image" ? "photo.fill" : (mat.kind == "video" ? "video.fill" : "doc.richtext.fill"))
                                     .font(.title3)
-                                    .foregroundStyle(mat.kind == "pdf" ? .indigo : WADeskTheme.brandTeal)
-                                    .frame(width: 34, height: 34)
-                                    .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 8))
-                                VStack(alignment: .leading, spacing: 3) {
-                                    Text(mat.title)
-                                        .font(.subheadline.weight(.medium))
-                                        .foregroundStyle(.primary)
-                                    Text("\(mat.group) · \(mat.sizeLabel)")
-                                        .font(.caption)
-                                        .foregroundStyle(.secondary)
+                                    .foregroundStyle(WADeskTheme.primaryBlue)
+                                    .frame(width: 30)
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(mat.title).font(.subheadline.weight(.semibold)).foregroundStyle(.primary)
+                                    Text("\(mat.group) · \(mat.sizeLabel)").font(.caption).foregroundStyle(.secondary)
                                 }
                                 Spacer()
-                                Image(systemName: "paperplane.circle.fill")
-                                    .foregroundStyle(WADeskTheme.brandTeal)
+                                Image(systemName: "paperplane.circle.fill").foregroundStyle(WADeskTheme.waGreen)
                             }
                         }
                         .buttonStyle(.plain)
                     }
                 }
             }
-            .onChange(of: pickerItem) { _, newItem in
-                guard let newItem else { return }
-                Task {
-                    if let data = try? await newItem.loadTransferable(type: Data.self),
-                       let img = UIImage(data: data) {
-                        pickedImage = img
-                    }
-                }
-            }
-            .navigationTitle("图片与公司物料")
+            .navigationTitle("图片与素材")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                ToolbarItem(placement: .topBarTrailing) {
-                    Button("关闭") { dismiss() }
+                ToolbarItem(placement: .cancellationAction) { Button("关闭") { dismiss() } }
+            }
+            .onChange(of: pickedItem) { _, newItem in
+                Task {
+                    if let data = try? await newItem?.loadTransferable(type: Data.self),
+                       let uiImg = UIImage(data: data) {
+                        pickedImage = uiImg
+                    }
                 }
             }
         }
     }
 }
 
-// MARK: - Forward Message Multi-Picker Sheet
+// MARK: - Forward Picker, Group Info, Starred Messages, Archive Snapshot, Image Lightbox
 
 struct ForwardPickerSheet: View {
+    @Environment(AppState.self) private var appState
     @Environment(\.dismiss) private var dismiss
-    let message: ChatMessage
-    let chats: [ChatSummary]
-    let onConfirmForward: ([String]) -> Void
+    let excludingChatId: String
+    let onConfirm: ([String]) -> Void
 
     @State private var selectedIds: Set<String> = []
     @State private var query = ""
 
-    private var filtered: [ChatSummary] {
+    private var candidates: [ChatSummary] {
+        let all = (appState.directChats + appState.groupChats).filter { $0.chatId != excludingChatId }
         let q = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        guard !q.isEmpty else { return chats }
-        return chats.filter { $0.name.lowercased().contains(q) || $0.phone.lowercased().contains(q) }
+        guard !q.isEmpty else { return all }
+        return all.filter { $0.name.lowercased().contains(q) || $0.phone.lowercased().contains(q) }
     }
 
     var body: some View {
         NavigationStack {
-            List(filtered) { chat in
-                let checked = selectedIds.contains(chat.chatId)
+            List(candidates) { item in
+                let checked = selectedIds.contains(item.chatId)
                 Button {
-                    if checked { selectedIds.remove(chat.chatId) }
-                    else { selectedIds.insert(chat.chatId) }
+                    if checked { selectedIds.remove(item.chatId) } else { selectedIds.insert(item.chatId) }
                 } label: {
                     HStack(spacing: 12) {
                         Image(systemName: checked ? "checkmark.circle.fill" : "circle")
-                            .foregroundStyle(checked ? WADeskTheme.brandTeal : .secondary)
+                            .foregroundStyle(checked ? WADeskTheme.primaryBlue : .secondary)
+                        ChatAvatarView(chat: item, size: 36)
                         VStack(alignment: .leading, spacing: 2) {
-                            Text(chat.name)
-                                .font(.subheadline.weight(.medium))
-                                .foregroundStyle(.primary)
-                            Text(chat.isGroup ? "WhatsApp 群聊" : (chat.phone.isEmpty ? "客户会话" : chat.phone))
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
+                            Text(item.name).font(.subheadline.weight(.medium)).foregroundStyle(.primary)
+                            Text(item.isGroup ? "群聊" : item.phone).font(.caption2).foregroundStyle(.secondary)
                         }
                     }
                 }
                 .buttonStyle(.plain)
             }
-            .searchable(text: $query, prompt: "搜索转发目标客户或群聊")
-            .navigationTitle("转发消息")
+            .navigationTitle("选择转发对象")
             .navigationBarTitleDisplayMode(.inline)
+            .searchable(text: $query, prompt: "搜索客户或群聊")
             .toolbar {
-                ToolbarItem(placement: .topBarLeading) {
-                    Button("取消") { dismiss() }
-                }
-                ToolbarItem(placement: .topBarTrailing) {
-                    Button("转发 (\(selectedIds.count))") {
-                        onConfirmForward(Array(selectedIds))
-                        dismiss()
-                    }
-                    .fontWeight(.semibold)
-                    .disabled(selectedIds.isEmpty)
+                ToolbarItem(placement: .cancellationAction) { Button("取消") { dismiss() } }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("发送 (\(selectedIds.count))") { onConfirm(Array(selectedIds)) }
+                        .fontWeight(.semibold)
+                        .disabled(selectedIds.isEmpty)
                 }
             }
         }
     }
 }
-
-// MARK: - Read-only Group Info & Members Sheet
 
 struct GroupInfoSheet: View {
     @Environment(AppState.self) private var appState
     @Environment(\.dismiss) private var dismiss
     let chat: ChatSummary
 
-    @State private var detail: GroupInfoDetail?
-    @State private var searchText = ""
-    @State private var refreshing = false
+    @State private var info: GroupInfoDetail?
+    @State private var search = ""
+    @State private var isLoading = true
+    @State private var editingName = false
+    @State private var newName = ""
 
-    private var filteredMembers: [GroupMemberItem] {
-        let list = detail?.members ?? []
-        let q = searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    private var members: [GroupMemberItem] {
+        let list = info?.members ?? []
+        let q = search.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard !q.isEmpty else { return list }
         return list.filter { $0.name.lowercased().contains(q) || $0.phone.lowercased().contains(q) }
     }
@@ -494,161 +476,190 @@ struct GroupInfoSheet: View {
     var body: some View {
         NavigationStack {
             List {
-                if let detail {
-                    Section {
-                        VStack(alignment: .leading, spacing: 6) {
-                            Text(detail.subject)
-                                .font(.headline)
-                            if !detail.description.isEmpty {
-                                Text(detail.description)
-                                    .font(.footnote)
-                                    .foregroundStyle(.secondary)
-                            }
-                            Text("共 \(detail.participantCount) 位成员 · 只读群信息")
-                                .font(.caption)
-                                .foregroundStyle(WADeskTheme.brandTeal)
+                Section {
+                    HStack(spacing: 12) {
+                        ChatAvatarView(chat: chat, size: 52)
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text(info?.subject ?? chat.name).font(.headline)
+                            Text("\(info?.participantCount ?? 0) 位群成员 · 仅查看")
+                                .font(.caption).foregroundStyle(.secondary)
                         }
-                        .padding(.vertical, 4)
+                        Spacer()
+                        Button {
+                            newName = chat.name
+                            editingName = true
+                        } label: {
+                            Image(systemName: "pencil").foregroundStyle(WADeskTheme.primaryBlue)
+                        }
                     }
+                    if let desc = info?.description, !desc.isEmpty {
+                        Text(desc).font(.footnote).foregroundStyle(.secondary)
+                    }
+                }
 
-                    Section("群成员名单") {
-                        ForEach(filteredMembers) { m in
+                Section("群成员 (\(members.count))") {
+                    if isLoading {
+                        ProgressView("正在同步群成员…")
+                    } else {
+                        ForEach(members) { m in
                             HStack {
-                                Circle()
-                                    .fill(Color.blue.opacity(0.14))
-                                    .frame(width: 36, height: 36)
-                                    .overlay {
-                                        Text(String(m.name.prefix(1)).uppercased())
-                                            .font(.caption.bold())
-                                            .foregroundStyle(.blue)
-                                    }
                                 VStack(alignment: .leading, spacing: 2) {
-                                    Text(m.name)
-                                        .font(.subheadline.weight(.medium))
-                                    Text(m.phone)
-                                        .font(.caption2)
-                                        .foregroundStyle(.secondary)
+                                    Text(m.name).font(.subheadline.weight(.medium))
+                                    if !m.phone.isEmpty {
+                                        Text(m.phone).font(.caption2.monospacedDigit()).foregroundStyle(.secondary)
+                                    }
                                 }
                                 Spacer()
                                 if m.role == "superadmin" || m.role == "admin" {
                                     Text(m.role == "superadmin" ? "群主" : "管理员")
                                         .font(.caption2.weight(.semibold))
-                                        .foregroundStyle(WADeskTheme.brandTeal)
+                                        .foregroundStyle(WADeskTheme.primaryBlue)
                                         .padding(.horizontal, 7)
                                         .padding(.vertical, 2)
-                                        .background(WADeskTheme.brandTeal.opacity(0.14), in: Capsule())
+                                        .background(WADeskTheme.primaryBlue.opacity(0.12), in: Capsule())
                                 }
                             }
                         }
                     }
-                } else {
-                    ProgressView("正在加载群成员…")
                 }
             }
-            .searchable(text: $searchText, prompt: "搜索群成员")
             .navigationTitle("群聊信息")
             .navigationBarTitleDisplayMode(.inline)
+            .searchable(text: $search, prompt: "搜索群成员")
             .toolbar {
-                ToolbarItem(placement: .topBarLeading) {
-                    Button("关闭") { dismiss() }
+                ToolbarItem(placement: .cancellationAction) { Button("关闭") { dismiss() } }
+            }
+            .alert("修改群聊备注名", isPresented: $editingName) {
+                TextField("输入群聊备注名", text: $newName)
+                Button("保存") {
+                    appState.mockStore.updateChatProfile(chatId: chat.chatId, name: newName)
+                    appState.syncFromMockStore()
                 }
-                ToolbarItem(placement: .topBarTrailing) {
-                    Button {
-                        Task { await load(refresh: true) }
-                    } label: {
-                        if refreshing { ProgressView().controlSize(.small) }
-                        else { Image(systemName: "arrow.clockwise") }
-                    }
-                    .disabled(refreshing)
+                Button("取消", role: .cancel) {}
+            }
+            .task {
+                isLoading = true
+                defer { isLoading = false }
+                if appState.isDemoMode {
+                    info = appState.mockStore.groupInfo(for: chat.chatId)
+                } else {
+                    info = try? await appState.api.fetchGroupInfo(account: chat.account, chatId: chat.chatId)
                 }
             }
-            .task { await load(refresh: false) }
         }
-    }
-
-    private func load(refresh: Bool) async {
-        refreshing = true
-        defer { refreshing = false }
-        if appState.isDemoMode {
-            detail = appState.mockStore.groupInfo(for: chat.chatId)
-            return
-        }
-        detail = try? await appState.api.fetchGroupInfo(account: chat.account, chatId: chat.chatId, refresh: refresh)
     }
 }
 
-// MARK: - Zoomable Full-Screen Image Lightbox
+struct StarredMessagesSheet: View {
+    @Environment(\.dismiss) private var dismiss
+    let chatName: String
+    let messages: [ChatMessage]
+
+    var body: some View {
+        NavigationStack {
+            Group {
+                if messages.isEmpty {
+                    ContentUnavailableView("暂无星标消息", systemImage: "star", description: Text("长按任意消息气泡并点「添加星标」即可收藏关键沟通记录。"))
+                } else {
+                    List(messages) { m in
+                        VStack(alignment: .leading, spacing: 4) {
+                            HStack {
+                                Text(m.side == "out" ? "我" : chatName)
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(WADeskTheme.primaryBlue)
+                                Spacer()
+                                Text(WADeskTheme.formatRelativeTime(m.timestampMs))
+                                    .font(.caption2.monospacedDigit())
+                                    .foregroundStyle(.secondary)
+                            }
+                            Text(m.text.isEmpty ? "[媒体消息]" : m.text)
+                                .font(.subheadline)
+                            if !m.translation.isEmpty {
+                                Text(m.translation)
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                        .padding(.vertical, 3)
+                    }
+                }
+            }
+            .navigationTitle("已加星标消息")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) { Button("关闭") { dismiss() } }
+            }
+        }
+    }
+}
+
+struct ArchiveChatSnapshotSheet: View {
+    @Environment(AppState.self) private var appState
+    @Environment(\.dismiss) private var dismiss
+    let chat: ChatSummary
+    let messageCount: Int
+
+    @State private var reason = ""
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section {
+                    Text("将「\(chat.name)」当前的 \(messageCount) 条实时消息保存为静态快照到「聊天记录」，用于绩效复盘与审核；实时会话不受影响。")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                }
+                Section("移入原因（必填）") {
+                    TextField("例如：大单成交复盘 / 客诉核查留档", text: $reason)
+                }
+            }
+            .navigationTitle("移入聊天记录")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) { Button("取消") { dismiss() } }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("确认移入") {
+                        appState.mockStore.archiveChatSnapshot(chatId: chat.chatId, reason: reason.trimmingCharacters(in: .whitespacesAndNewlines))
+                        appState.syncFromMockStore()
+                        appState.showToast("已保存快照至聊天记录")
+                        dismiss()
+                    }
+                    .fontWeight(.semibold)
+                    .disabled(reason.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                }
+            }
+        }
+        .presentationDetents([.medium])
+    }
+}
 
 struct ImageLightboxView: View {
-    @Environment(\.dismiss) private var dismiss
-    let message: ChatMessage
-    let remoteImage: UIImage?
+    let image: UIImage
+    let caption: String
+    let onClose: () -> Void
     @State private var scale: CGFloat = 1.0
 
     var body: some View {
         ZStack(alignment: .topTrailing) {
             Color.black.ignoresSafeArea()
-            VStack(spacing: 14) {
+            VStack {
                 Spacer()
-                if let img = LocalMediaResolver.loadMediaImage(relativePath: message.media?.filename) ?? remoteImage {
-                    Image(uiImage: img)
-                        .resizable()
-                        .scaledToFit()
-                        .frame(maxWidth: .infinity, maxHeight: 540)
-                        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-                        .padding(.horizontal, 12)
-                        .scaleEffect(scale)
-                        .onTapGesture(count: 2) {
-                            withAnimation(.spring()) { scale = scale > 1.2 ? 1.0 : 2.2 }
-                        }
-                        .gesture(
-                            MagnifyGesture()
-                                .onChanged { val in scale = min(max(val.magnification, 1.0), 4.0) }
-                                .onEnded { _ in if scale < 1.1 { withAnimation(.spring()) { scale = 1.0 } } }
-                        )
-                } else {
-                    RoundedRectangle(cornerRadius: 18, style: .continuous)
-                        .fill(
-                            LinearGradient(
-                                colors: [WADeskTheme.brandTeal, Color.blue],
-                                startPoint: .topLeading,
-                                endPoint: .bottomTrailing
-                            )
-                        )
-                        .frame(maxWidth: 320, maxHeight: 320)
-                        .overlay {
-                            VStack(spacing: 10) {
-                                Image(systemName: "photo.fill")
-                                    .font(.system(size: 56))
-                                    .foregroundStyle(.white)
-                                Text(message.media?.filename ?? "图片原图预览")
-                                    .font(.headline)
-                                    .foregroundStyle(.white)
-                                Text("双击或双指捏合放大")
-                                    .font(.caption)
-                                    .foregroundStyle(.white.opacity(0.8))
-                            }
-                        }
-                        .scaleEffect(scale)
-                }
-
-                if !message.text.isEmpty {
-                    Text(message.text)
-                        .font(.subheadline)
-                        .foregroundStyle(.white)
-                        .multilineTextAlignment(.center)
-                        .padding(.horizontal, 24)
+                Image(uiImage: image)
+                    .resizable()
+                    .scaledToFit()
+                    .scaleEffect(scale)
+                    .gesture(MagnificationGesture().onChanged { val in scale = min(max(1.0, val), 4.0) })
+                    .onTapGesture(count: 2) { withAnimation { scale = scale > 1.2 ? 1.0 : 2.2 } }
+                if !caption.isEmpty {
+                    Text(caption).font(.footnote).foregroundStyle(.white.opacity(0.9)).padding()
                 }
                 Spacer()
             }
-
-            Button {
-                dismiss()
-            } label: {
+            Button(action: onClose) {
                 Image(systemName: "xmark.circle.fill")
                     .font(.title)
-                    .foregroundStyle(.white.opacity(0.9))
-                    .padding(20)
+                    .foregroundStyle(.white.opacity(0.85))
+                    .padding(18)
             }
         }
     }

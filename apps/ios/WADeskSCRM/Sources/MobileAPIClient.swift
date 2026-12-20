@@ -27,6 +27,11 @@ public struct MobileSSEEvent: Sendable {
     public let data: String
 }
 
+public struct AIRewriteResponse: Sendable, Equatable {
+    public let analysis: String
+    public let options: [AIGhostOption]
+}
+
 public actor MobileAPIClient {
     public let baseURL: URL
     private let session: URLSession
@@ -123,7 +128,7 @@ public actor MobileAPIClient {
 
     // MARK: - Chats, Messages & SSE Stream
 
-    public func fetchChats(tab: String = "all", query: String = "", limit: Int = 60) async throws -> ChatListResponse {
+    public func fetchChats(tab: String = "all", query: String = "", limit: Int = 80) async throws -> ChatListResponse {
         var items = [
             URLQueryItem(name: "tab", value: tab),
             URLQueryItem(name: "limit", value: String(limit)),
@@ -186,17 +191,15 @@ public actor MobileAPIClient {
         }
     }
 
-    // MARK: - WhatsApp Actions (reusing existing /api/wa/* endpoints)
+    // MARK: - WhatsApp Actions (reusing /api/wa/* endpoints)
 
     public func fetchWAStatus() async throws -> [WAAccountStatus] {
-        struct RawStatus: Decodable {
-            let accounts: [WAAccountStatus]?
-        }
+        struct RawStatus: Decodable { let accounts: [WAAccountStatus]? }
         let res: RawStatus = try await request(method: "GET", path: "/api/wa/status", authenticated: true)
         return res.accounts ?? []
     }
 
-    public func sendMessage(account: String, to chatId: String, text: String, quotedMessageId: String? = nil) async throws {
+    public func sendMessage(account: String, to chatId: String, text: String, quotedMessageId: String? = nil, requestId: String? = nil) async throws {
         struct Payload: Encodable {
             let account: String
             let to: String
@@ -212,7 +215,7 @@ public actor MobileAPIClient {
                 account: account,
                 to: chatId,
                 text: text,
-                requestId: "ios_\(UUID().uuidString.lowercased())",
+                requestId: requestId ?? "ios_\(UUID().uuidString.lowercased())",
                 quotedMessageId: quotedMessageId?.isEmpty == false ? quotedMessageId : nil
             ),
             authenticated: true
@@ -237,6 +240,18 @@ public actor MobileAPIClient {
         let _: AnyResp = try await request(method: "POST", path: "/api/wa/mute", body: Payload(account: account, chat: chatId, muted: muted), authenticated: true)
     }
 
+    public func setArchived(account: String, chatId: String, archived: Bool) async throws {
+        struct Payload: Encodable { let account: String; let chat: String; let archive: Bool }
+        struct AnyResp: Decodable {}
+        let _: AnyResp = try await request(method: "POST", path: "/api/wa/archive", body: Payload(account: account, chat: chatId, archive: archived), authenticated: true)
+    }
+
+    public func setMessageStarred(account: String, chatId: String, messageId: String, starred: Bool) async throws {
+        struct Payload: Encodable { let account: String; let chat: String; let id: String; let star: Bool }
+        struct AnyResp: Decodable {}
+        let _: AnyResp = try await request(method: "POST", path: "/api/wa/message/star", body: Payload(account: account, chat: chatId, id: messageId, star: starred), authenticated: true)
+    }
+
     public func sendReaction(account: String, chatId: String, messageId: String, emoji: String) async throws {
         struct Payload: Encodable { let account: String; let chat: String; let id: String; let emoji: String }
         struct AnyResp: Decodable {}
@@ -255,10 +270,10 @@ public actor MobileAPIClient {
         let _: AnyResp = try await request(method: "POST", path: "/api/wa/message/edit", body: Payload(account: account, chat: chatId, id: messageId, text: text), authenticated: true)
     }
 
-    public func deleteMessage(account: String, chatId: String, messageId: String) async throws {
+    public func deleteMessage(account: String, chatId: String, messageId: String, everyone: Bool = true) async throws {
         struct Payload: Encodable { let account: String; let chat: String; let id: String; let everyone: Bool }
         struct AnyResp: Decodable {}
-        let _: AnyResp = try await request(method: "POST", path: "/api/wa/message/delete", body: Payload(account: account, chat: chatId, id: messageId, everyone: true), authenticated: true)
+        let _: AnyResp = try await request(method: "POST", path: "/api/wa/message/delete", body: Payload(account: account, chat: chatId, id: messageId, everyone: everyone), authenticated: true)
     }
 
     public func transcribeVoice(account: String, chatId: String, messageId: String) async throws -> String {
@@ -324,179 +339,247 @@ public actor MobileAPIClient {
         )
     }
 
-    // MARK: - AI Relay (reusing /api/ai/*)
+    // MARK: - AI Relay (1:1 with fidelity-ai.js)
 
-    public func translateText(_ text: String, to targetLanguage: String) async throws -> String {
+    public func translateText(_ text: String, to targetLanguage: String = "中文") async throws -> String {
         struct Payload: Encodable { let text: String; let to: String }
-        struct Resp: Decodable { let translation: String?; let text: String? }
+        struct Resp: Decodable { let text: String }
         let res: Resp = try await request(method: "POST", path: "/api/ai/translate", body: Payload(text: text, to: targetLanguage), authenticated: true)
-        return res.translation ?? res.text ?? ""
+        return res.text
     }
 
-    public func translateOutboundReply(chinese: String, targetLanguage: String) async throws -> OutboundTranslationPreview {
-        struct Payload: Encodable { let text: String; let targetLanguage: String }
-        struct Resp: Decodable { let reply: String?; let translation: String?; let preview: String? }
-        let res: Resp = try await request(method: "POST", path: "/api/ai/reply", body: Payload(text: chinese, targetLanguage: targetLanguage), authenticated: true)
-        let foreign = res.reply ?? res.translation ?? chinese
-        return OutboundTranslationPreview(
-            sourceChinese: chinese,
-            targetLanguage: targetLanguage,
-            foreignText: foreign,
-            backTranslation: res.preview ?? chinese,
-            originLabel: "AI 译文预览（\(targetLanguage)）"
-        )
+    public func translateOutboundReply(_ text: String, to targetLanguage: String, context: [[String: String]] = []) async throws -> String {
+        struct Payload: Encodable {
+            let text: String
+            let to: String
+            let context: [[String: String]]
+        }
+        struct Resp: Decodable { let text: String }
+        let res: Resp = try await request(method: "POST", path: "/api/ai/reply", body: Payload(text: text, to: targetLanguage, context: context), authenticated: true)
+        return res.text
     }
 
-    public func rewriteOptions(draft: String, targetLanguage: String, instruction: String = "") async throws -> [AIRewriteOption] {
-        struct Payload: Encodable { let text: String; let targetLanguage: String; let instruction: String; let count: Int }
-        struct RawOpt: Decodable { let strategy: String?; let label: String?; let message: String?; let preview: String? }
-        struct Resp: Decodable { let options: [RawOpt]?; let message: String?; let preview: String? }
+    public func generateAICandidates(
+        text: String,
+        instruction: String,
+        targetLanguage: String,
+        persona: String,
+        context: [[String: String]],
+        notes: String
+    ) async throws -> AIRewriteResponse {
+        struct Payload: Encodable {
+            let count: Int
+            let text: String
+            let to: String
+            let instruction: String
+            let persona: String
+            let previewLanguage: String
+            let context: [[String: String]]
+            let notes: String
+        }
+        struct RawOption: Decodable {
+            let label: String?
+            let text: String?
+            let preview: String?
+        }
+        struct Resp: Decodable {
+            let analysis: String?
+            let options: [RawOption]?
+            let text: String?
+            let preview: String?
+        }
         let res: Resp = try await request(
             method: "POST",
             path: "/api/ai/rewrite",
-            body: Payload(text: draft, targetLanguage: targetLanguage, instruction: instruction, count: 3),
+            body: Payload(
+                count: 3,
+                text: text,
+                to: targetLanguage,
+                instruction: instruction,
+                persona: persona,
+                previewLanguage: "中文",
+                context: context,
+                notes: notes
+            ),
             authenticated: true
         )
-        if let opts = res.options, !opts.isEmpty {
-            return opts.enumerated().map { idx, o in
-                AIRewriteOption(
-                    id: "rw_live_\(idx)",
-                    strategy: o.strategy ?? o.label ?? "方案 \(idx + 1)",
-                    badge: idx == 0 ? "推荐" : "策略 \(idx + 1)",
-                    foreignText: o.message ?? "",
-                    backTranslation: o.preview ?? ""
-                )
-            }
+        let list = (res.options ?? []).enumerated().compactMap { idx, item -> AIGhostOption? in
+            let body = (item.text ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !body.isEmpty else { return nil }
+            return AIGhostOption(
+                id: "opt_\(idx)",
+                label: (item.label?.isEmpty == false ? item.label! : "方案 \(idx + 1)"),
+                text: body,
+                aiText: body,
+                preview: (item.preview ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            )
         }
-        if let single = res.message, !single.isEmpty {
-            return [AIRewriteOption(id: "rw_live_0", strategy: "AI 改写建议", badge: "推荐", foreignText: single, backTranslation: res.preview ?? "")]
-        }
-        return []
+        let fallback: [AIGhostOption] = list.isEmpty && !(res.text ?? "").isEmpty
+            ? [AIGhostOption(id: "opt_0", label: "推荐方案", text: res.text!, aiText: res.text!, preview: res.preview ?? "")]
+            : list
+        return AIRewriteResponse(analysis: res.analysis ?? "", options: fallback)
     }
 
-    // MARK: - Authenticated Binary Fetch (Avatars / Media)
+    // MARK: - Authenticated Binary Fetch (Avatars & Media)
 
-    public func fetchBinary(relativePath: String) async -> Data? {
-        guard !relativePath.isEmpty else { return nil }
-        guard let url = URL(string: relativePath, relativeTo: baseURL)?.absoluteURL else { return nil }
+    public func fetchBinary(path: String) async throws -> Data {
+        let trimmed = path.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { throw MobileAPIError.invalidURL }
+        let url: URL
+        if trimmed.hasPrefix("http://") || trimmed.hasPrefix("https://"), let abs = URL(string: trimmed) {
+            url = abs
+        } else {
+            guard let resolved = URL(string: trimmed, relativeTo: baseURL) else {
+                throw MobileAPIError.invalidURL
+            }
+            url = resolved
+        }
         var req = URLRequest(url: url)
         req.httpMethod = "GET"
         req.timeoutInterval = 20
-        if let authToken, !authToken.isEmpty {
-            req.setValue("Bearer \(authToken)", forHTTPHeaderField: "Authorization")
+        if let token = authToken {
+            req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
         }
-        if let siteId, !siteId.isEmpty {
-            req.setValue(siteId, forHTTPHeaderField: "X-SCRM-Site")
+        if let site = siteId, !site.isEmpty {
+            req.setValue(site, forHTTPHeaderField: "X-SCRM-Site")
         }
-        guard let (data, resp) = try? await session.data(for: req),
-              let http = resp as? HTTPURLResponse,
-              http.statusCode == 200 else {
-            return nil
+        let (data, response) = try await session.data(for: req)
+        guard let http = response as? HTTPURLResponse, (200 ..< 300).contains(http.statusCode) else {
+            throw MobileAPIError.httpStatus((response as? HTTPURLResponse)?.statusCode ?? 0, "媒体加载失败")
         }
         return data
     }
 
-    // MARK: - Customer Dossier
+    // MARK: - Customer Card & Closed-Loop Follow-ups
 
-    public func patchCustomer(chatId: String, name: String?, tier: String?, status: String?, tags: [String]?, notes: String?, addTaskTitle: String? = nil, addTaskDue: String? = nil, toggleTaskId: String? = nil) async throws {
-        struct AddTask: Encodable { let title: String; let due: String }
+    public func fetchCustomerCard(chatId: String) async throws -> (notes: String, engagement: String, tasks: [FollowupTask]) {
+        struct CustBody: Decodable {
+            let notes: String?
+            let engagement: String?
+        }
+        struct Resp: Decodable {
+            let customer: CustBody
+            let tasks: [FollowupTask]
+        }
+        let encoded = chatId.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? chatId
+        let res: Resp = try await request(method: "GET", path: "/api/mobile/customers/\(encoded)", authenticated: true)
+        return (res.customer.notes ?? "", res.customer.engagement ?? "open", res.tasks)
+    }
+
+    public func patchCustomer(
+        chatId: String,
+        name: String? = nil,
+        tier: String? = nil,
+        status: String? = nil,
+        tags: [String]? = nil,
+        groups: [String]? = nil,
+        notes: String? = nil,
+        star: Bool? = nil,
+        language: String? = nil,
+        source: String? = nil,
+        addTaskTitle: String? = nil,
+        addTaskDue: String? = nil,
+        addTaskPriority: String? = nil,
+        toggleTaskId: String? = nil
+    ) async throws {
+        struct TaskAdd: Encodable { let title: String; let due: String; let priority: String }
         struct Payload: Encodable {
             let name: String?
             let tier: String?
             let status: String?
             let tags: [String]?
+            let groups: [String]?
             let notes: String?
-            let addTask: AddTask?
+            let star: Bool?
+            let language: String?
+            let source: String?
+            let addTask: TaskAdd?
             let toggleTaskId: String?
         }
         struct AnyResp: Decodable {}
         let encoded = chatId.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? chatId
+        let taskAdd: TaskAdd? = if let t = addTaskTitle, !t.isEmpty {
+            TaskAdd(title: t, due: addTaskDue ?? "", priority: addTaskPriority ?? "normal")
+        } else { nil }
         let _: AnyResp = try await request(
             method: "PATCH",
             path: "/api/mobile/customers/\(encoded)",
             body: Payload(
-                name: name,
-                tier: tier,
-                status: status,
-                tags: tags,
-                notes: notes,
-                addTask: addTaskTitle.map { AddTask(title: $0, due: addTaskDue ?? "") },
-                toggleTaskId: toggleTaskId
+                name: name, tier: tier, status: status, tags: tags, groups: groups,
+                notes: notes, star: star, language: language, source: source,
+                addTask: taskAdd, toggleTaskId: toggleTaskId
             ),
             authenticated: true
         )
     }
 
-    // MARK: - Low-Level HTTP
-
-    private func request<T: Decodable>(
-        method: String,
-        path: String,
-        query: [URLQueryItem] = [],
-        authenticated: Bool
-    ) async throws -> T {
-        let req = try buildURLRequest(method: method, path: path, query: query, bodyData: nil, authenticated: authenticated)
-        return try await perform(req)
-    }
-
-    private func request<T: Decodable, B: Encodable>(
-        method: String,
-        path: String,
-        query: [URLQueryItem] = [],
-        body: B,
-        authenticated: Bool
-    ) async throws -> T {
-        let data = try JSONEncoder().encode(body)
-        let req = try buildURLRequest(method: method, path: path, query: query, bodyData: data, authenticated: authenticated)
-        return try await perform(req)
-    }
+    // MARK: - Internal HTTP Core
 
     private func buildURLRequest(
         method: String,
         path: String,
-        query: [URLQueryItem],
-        bodyData: Data?,
-        authenticated: Bool,
+        query: [URLQueryItem] = [],
+        bodyData: Data? = nil,
+        authenticated: Bool = true,
         accept: String = "application/json",
         timeout: TimeInterval = 25
     ) throws -> URLRequest {
-        guard var components = URLComponents(url: baseURL, resolvingAgainstBaseURL: false) else {
-            throw MobileAPIError.invalidURL
-        }
-        components.path = path
+        var components = URLComponents(url: baseURL, resolvingAgainstBaseURL: false)
+        components?.path = path
         if !query.isEmpty {
-            components.queryItems = query
+            components?.queryItems = query
         }
-        guard let url = components.url else {
+        guard let url = components?.url else {
             throw MobileAPIError.invalidURL
         }
         var req = URLRequest(url: url)
         req.httpMethod = method
         req.timeoutInterval = timeout
         req.setValue(accept, forHTTPHeaderField: "Accept")
-        if let bodyData {
-            req.httpBody = bodyData
-            req.setValue("application/json; charset=utf-8", forHTTPHeaderField: "Content-Type")
+        if authenticated, let token = authToken {
+            req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
         }
-        if authenticated {
-            if let authToken, !authToken.isEmpty {
-                req.setValue("Bearer \(authToken)", forHTTPHeaderField: "Authorization")
-            }
-            if let siteId, !siteId.isEmpty {
-                req.setValue(siteId, forHTTPHeaderField: "X-SCRM-Site")
-            }
+        if let site = siteId, !site.isEmpty {
+            req.setValue(site, forHTTPHeaderField: "X-SCRM-Site")
+        }
+        if let bodyData {
+            req.setValue("application/json; charset=utf-8", forHTTPHeaderField: "Content-Type")
+            req.httpBody = bodyData
         }
         return req
     }
 
-    private func perform<T: Decodable>(_ req: URLRequest) async throws -> T {
+    private func request<T: Decodable>(
+        method: String,
+        path: String,
+        query: [URLQueryItem] = [],
+        authenticated: Bool = true
+    ) async throws -> T {
+        let req = try buildURLRequest(method: method, path: path, query: query, bodyData: nil, authenticated: authenticated)
+        return try await execute(req)
+    }
+
+    private func request<B: Encodable, T: Decodable>(
+        method: String,
+        path: String,
+        query: [URLQueryItem] = [],
+        body: B,
+        authenticated: Bool = true
+    ) async throws -> T {
+        let encoded = try JSONEncoder().encode(body)
+        let req = try buildURLRequest(method: method, path: path, query: query, bodyData: encoded, authenticated: authenticated)
+        return try await execute(req)
+    }
+
+    private func execute<T: Decodable>(_ req: URLRequest) async throws -> T {
         let (data, response) = try await session.data(for: req)
         guard let http = response as? HTTPURLResponse else {
-            throw MobileAPIError.httpStatus(0, "网络响应异常")
+            throw MobileAPIError.httpStatus(0, "网络异常")
         }
         guard (200 ..< 300).contains(http.statusCode) else {
             let env = try? JSONDecoder().decode(ErrorEnvelope.self, from: data)
-            throw MobileAPIError.httpStatus(http.statusCode, env?.message ?? env?.error ?? "")
+            let msg = env?.message ?? env?.error ?? ""
+            throw MobileAPIError.httpStatus(http.statusCode, msg)
         }
         do {
             return try JSONDecoder().decode(T.self, from: data)
