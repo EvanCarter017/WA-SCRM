@@ -26,13 +26,21 @@ import json, subprocess, sys
 try:
     out = subprocess.check_output(["xcrun", "simctl", "list", "devices", "available", "-j"], text=True)
     data = json.loads(out)
+    candidates = []
     for runtime, devices in sorted(data.get("devices", {}).items(), reverse=True):
         if "iOS" not in runtime:
             continue
         for dev in devices:
             if dev.get("isAvailable") and "iPhone" in dev.get("name", ""):
-                print(dev["udid"])
-                sys.exit(0)
+                candidates.append(dev)
+    # Prefer a non-booted iPhone (e.g. iPhone Air) so CI XCTest never collides with an interactive DeviceHub simulator.
+    for dev in candidates:
+        if dev.get("state") != "Booted":
+            print(dev["udid"])
+            sys.exit(0)
+    if candidates:
+        print(candidates[0]["udid"])
+        sys.exit(0)
 except Exception:
     pass
 PY
