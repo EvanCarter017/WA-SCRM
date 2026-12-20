@@ -683,12 +683,17 @@ struct CustomersDirectoryView: View {
                         Button {
                             tierFilter = t
                         } label: {
-                            Text(t == "ALL" ? "全部等级" : "\(t) 级")
-                                .font(.caption.weight(tierFilter == t ? .semibold : .medium))
-                                .padding(.horizontal, 10)
-                                .padding(.vertical, 5)
-                                .background(tierFilter == t ? WADeskTheme.primaryBlue : Color(.secondarySystemBackground), in: Capsule())
-                                .foregroundStyle(tierFilter == t ? .white : .primary)
+                            HStack(spacing: 4) {
+                                if t != "ALL" {
+                                    CustomerRankBadgeView(tier: t, size: .xs)
+                                }
+                                Text(t == "ALL" ? "全部等级" : "级")
+                                    .font(.caption.weight(tierFilter == t ? .semibold : .medium))
+                            }
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 4)
+                            .background(tierFilter == t ? WADeskTheme.primaryBlue : Color(.secondarySystemBackground), in: Capsule())
+                            .foregroundStyle(tierFilter == t ? .white : .primary)
                         }
                         .buttonStyle(.plain)
                     }
@@ -724,12 +729,7 @@ struct CustomersDirectoryView: View {
                                 HStack(spacing: 5) {
                                     Text(customer.name).font(.subheadline.weight(.semibold)).foregroundStyle(.primary).lineLimit(1)
                                     let t = customer.tier.isEmpty ? "D" : customer.tier
-                                    Text(t)
-                                        .font(.system(size: 10, weight: .bold))
-                                        .foregroundStyle(WADeskTheme.tierColor(t))
-                                        .padding(.horizontal, 5)
-                                        .padding(.vertical, 1)
-                                        .background(WADeskTheme.tierColor(t).opacity(0.14), in: RoundedRectangle(cornerRadius: 4))
+                                    CustomerRankBadgeView(tier: t, size: .xs)
                                     if let p = h.primary {
                                         Text(p.label)
                                             .font(.system(size: 10, weight: .semibold))

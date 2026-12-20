@@ -163,12 +163,7 @@ struct CustomerCardSheet: View {
                         Text("等级")
                             .font(.caption2)
                             .foregroundStyle(.secondary)
-                        Text(currentChat.tier.isEmpty ? "D 级" : "\(currentChat.tier) 级")
-                            .font(.caption2.weight(.bold))
-                            .foregroundStyle(WADeskTheme.tierColor(currentChat.tier.isEmpty ? "D" : currentChat.tier))
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 2)
-                            .background(WADeskTheme.tierColor(currentChat.tier.isEmpty ? "D" : currentChat.tier).opacity(0.14), in: Capsule())
+                        CustomerRankBadgeView(tier: currentChat.tier.isEmpty ? "D" : currentChat.tier, size: .sm)
 
                         Text("状态")
                             .font(.caption2)

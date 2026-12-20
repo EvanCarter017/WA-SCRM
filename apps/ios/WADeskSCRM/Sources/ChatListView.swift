@@ -537,12 +537,7 @@ struct ChatRowView: View {
                         .lineLimit(1)
 
                     if !chat.tier.isEmpty && !chat.isGroup {
-                        Text(chat.tier)
-                            .font(.system(size: 10, weight: .bold))
-                            .foregroundStyle(WADeskTheme.tierColor(chat.tier))
-                            .padding(.horizontal, 5)
-                            .padding(.vertical, 1)
-                            .background(WADeskTheme.tierColor(chat.tier).opacity(0.14), in: RoundedRectangle(cornerRadius: 4))
+                        CustomerRankBadgeView(tier: chat.tier, size: .xs)
                     }
 
                     Spacer(minLength: 4)

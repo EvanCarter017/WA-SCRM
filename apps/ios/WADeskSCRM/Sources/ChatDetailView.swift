@@ -374,12 +374,7 @@ struct ChatDetailView: View {
                                     .foregroundStyle(.primary)
                                     .lineLimit(1)
                                 if !currentChat.tier.isEmpty && !currentChat.isGroup {
-                                    Text(currentChat.tier)
-                                        .font(.system(size: 10, weight: .bold))
-                                        .foregroundStyle(WADeskTheme.tierColor(currentChat.tier))
-                                        .padding(.horizontal, 4)
-                                        .padding(.vertical, 1)
-                                        .background(WADeskTheme.tierColor(currentChat.tier).opacity(0.14), in: RoundedRectangle(cornerRadius: 4))
+                                    CustomerRankBadgeView(tier: currentChat.tier, size: .xs)
                                 }
                             }
                             Text(currentChat.isGroup ? "WhatsApp 群聊 · 点此查看成员与简介" : subtitleLine)

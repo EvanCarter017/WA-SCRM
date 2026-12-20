@@ -219,4 +219,17 @@ final class MobileAPITests: XCTestCase {
         store.deleteMaterial(id: mat.id)
         XCTAssertTrue(store.deleteMaterialGroup(id: mGrp.id))
     }
+
+    func testCommercialRankBadgeVectorPathsParseCleanly() {
+        for tier in ["S", "A", "B", "C", "D"] {
+            let d = CustomerRankStyle.svgPaths[tier]!
+            let path = CustomerRankStyle.parseSVGPath(d)
+            XCTAssertFalse(path.isEmpty, "Rank \(tier) SVG path must not be empty")
+            let bounds = path.boundingRect
+            XCTAssertGreaterThan(bounds.width, 20)
+            XCTAssertGreaterThan(bounds.height, 25)
+            XCTAssertLessThanOrEqual(bounds.maxX, 48.0)
+            XCTAssertLessThanOrEqual(bounds.maxY, 48.0)
+        }
+    }
 }
