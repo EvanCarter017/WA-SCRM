@@ -1,0 +1,78 @@
+name: iOS Build & TestFlight CI
+
+on:
+  push:
+    paths:
+      - 'apps/ios/**'
+      - '.github/workflows/ios-ci.yml'
+    tags:
+      - 'ios-v*'
+  pull_request:
+    paths:
+      - 'apps/ios/**'
+      - '.github/workflows/ios-ci.yml'
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: 'Build mode: verify (unsigned compile check), testflight (upload to ASC), or ad-hoc (export IPA)'
+        required: true
+        default: 'verify'
+        type: choice
+        options:
+          - verify
+          - testflight
+          - ad-hoc
+      marketing_version:
+        description: 'Marketing version (e.g. 0.1.0)'
+        required: false
+        default: '0.1.0'
+
+concurrency:
+  group: ios-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: [self-hosted, macOS, ARM64, ios-builder]
+    timeout-minutes: 30
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Determine build mode
+        id: mode
+        shell: bash
+        run: |
+          if [[ "${{ github.event_name }}" == "workflow_dispatch" ]]; then
+            echo "mode=${{ inputs.mode }}" >> "$GITHUB_OUTPUT"
+            echo "version=${{ inputs.marketing_version }}" >> "$GITHUB_OUTPUT"
+          elif [[ "${{ github.ref }}" == refs/tags/ios-v* ]]; then
+            TAG_VER="${GITHUB_REF_NAME#ios-v}"
+            echo "mode=testflight" >> "$GITHUB_OUTPUT"
+            echo "version=${TAG_VER}" >> "$GITHUB_OUTPUT"
+          else
+            echo "mode=verify" >> "$GITHUB_OUTPUT"
+            echo "version=0.1.0" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Run iOS build pipeline on mac-m4-ios
+        shell: bash
+        env:
+          IOS_BUNDLE_ID: ${{ vars.IOS_BUNDLE_ID || 'com.lunhuiyan.wadesk' }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+          ASC_KEY_P8_B64: ${{ secrets.ASC_KEY_P8_B64 }}
+          IOS_MARKETING_VERSION: ${{ steps.mode.outputs.version }}
+          IOS_BUILD_NUMBER: ${{ github.run_number }}
+        run: |
+          chmod +x apps/ios/scripts/build-ci.sh
+          bash apps/ios/scripts/build-ci.sh "${{ steps.mode.outputs.mode }}"
+
+      - name: Upload Ad Hoc IPA artifact
+        if: steps.mode.outputs.mode == 'ad-hoc'
+        uses: actions/upload-artifact@v4
+        with:
+          name: WADeskSCRM-adhoc-v${{ steps.mode.outputs.version }}-${{ github.run_number }}
+          path: apps/ios/build/export/*.ipa
+          retention-days: 14

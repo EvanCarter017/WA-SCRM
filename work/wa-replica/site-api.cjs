@@ -937,7 +937,12 @@ function cookieValue(req, name) {
   return '';
 }
 const isTechReq = req => Boolean(req?._techScope);
-const cookieToken = req => cookieValue(req, isTechReq(req) ? TECH_COOKIE : COOKIE);
+function bearerToken(req) {
+  const raw = String(req?.headers?.authorization || '').trim();
+  const m = raw.match(/^Bearer\s+([A-Za-z0-9._~+/=-]{16,256})$/i);
+  return m ? m[1] : '';
+}
+const cookieToken = req => cookieValue(req, isTechReq(req) ? TECH_COOKIE : COOKIE) || (!isTechReq(req) ? bearerToken(req) : '');
 
 // A cookie is marked Secure when the request came in over HTTPS, or when WA_SCRM_COOKIE_SECURE=1.
 function cookieHeader(req, token, maxAgeSeconds, name = COOKIE) {

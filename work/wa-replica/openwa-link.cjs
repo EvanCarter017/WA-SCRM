@@ -620,7 +620,7 @@ function openStore(file, now) {
 // site is what site-api.cjs's create() returned; it says who is signed in.
 // sync says how the link catches up: every (milliseconds between two rounds; 0 for none), pause (between two
 // chats), delay (before a run that something triggered).
-function create({ dir, siteId, site, now = () => Date.now(), sync = { every: SYNC_EVERY_MS, pause: SYNC_PAUSE_MS, delay: 3000 }, deepSync = { limit: DEEP_SYNC_LIMIT, pause: DEEP_SYNC_PAUSE_MS, delay: DEEP_SYNC_DELAY_MS, timeout: DEEP_SYNC_TIMEOUT_MS }, qrIdleMs = QR_IDLE_MS, isolateSlots = process.env.WA_SCRM_OPENWA_ISOLATE_SLOTS === '1' }) {
+function create({ dir, siteId, site, apnsPush = null, now = () => Date.now(), sync = { every: SYNC_EVERY_MS, pause: SYNC_PAUSE_MS, delay: 3000 }, deepSync = { limit: DEEP_SYNC_LIMIT, pause: DEEP_SYNC_PAUSE_MS, delay: DEEP_SYNC_DELAY_MS, timeout: DEEP_SYNC_TIMEOUT_MS }, qrIdleMs = QR_IDLE_MS, isolateSlots = process.env.WA_SCRM_OPENWA_ISOLATE_SLOTS === '1' }) {
   const usePgLiveWa = Boolean(site?.pgBridge?.configured && site?.pgBridge?.liveDocs);
   const store = usePgLiveWa
     ? require('./v3-pg/pg-wa-store.cjs').createPgWaStore({
@@ -1372,6 +1372,35 @@ function create({ dir, siteId, site, now = () => Date.now(), sync = { every: SYN
             isLive: true,
             occurredAt: at,
           });
+        }
+        if (apnsPush && delivery.event === 'message.received' && !data.fromMe && msgChat && CHAT.test(msgChat)) {
+          Promise.resolve().then(async () => {
+            const chatState = await Promise.resolve().then(() => store.chat(row.id, msgChat)).catch(() => null);
+            if (chatState?.muted) return;
+            const isGroup = isGroupChatId(msgChat);
+            const vm = piiGuard.getEffectiveViewerMode(dir, { role: 'agent', site: siteId });
+            const rawPreview = String(data.body || data.text || data.caption || (data.media ? '[媒体消息]' : '发来一条新消息'));
+            const safeBody = vm.bodyMasking ? piiGuard.maskBodyText(rawPreview) : rawPreview;
+            let title = isGroup
+              ? String(data.groupName || data.chatName || '群聊消息')
+              : String(data.pushName || data.notifyName || data.senderName || (vm.isMasked ? '新客户消息' : (data.senderPhone || '新客户消息')));
+            if (vm.isMasked && !isGroup && /\d{6,}/.test(title)) title = piiGuard.maskPhone(title);
+            const subtitle = isGroup ? String(data.pushName || data.notifyName || data.senderName || '') : '';
+            const unreadMap = await Promise.resolve().then(() => store.unreadChats(row.id)).catch(() => ({}));
+            const unreadSum = Object.values(unreadMap || {}).reduce((acc, n) => acc + Math.max(0, Number(n) || 0), 0);
+            const badge = Math.max(1, unreadSum + (unreadMap && unreadMap[msgChat] ? 0 : 1));
+            await apnsPush.notifyIncomingMessage({
+              siteId,
+              account: row.id,
+              chatId: msgChat,
+              messageId: String(data.id || ''),
+              title,
+              subtitle,
+              body: safeBody,
+              badge,
+              isGroup,
+            });
+          }).catch(err => console.error(`apns hook dispatch error site=${siteId} error=${err?.code || err?.message || 'unknown'}`));
         }
       }
       if (delivery.event === 'session.authenticated' || delivery.event === 'session.disconnected' || (delivery.event === 'session.status' && ['ready', 'disconnected', 'failed', 'stopped'].includes(data.status))) clearScanTimer(row.id);
@@ -3144,7 +3173,12 @@ function create({ dir, siteId, site, now = () => Date.now(), sync = { every: SYN
     drainWaiters.clear();
     wake();
   }
-  return { handle, store, sync: syncAccount, deepSync: deepSyncAccount, sweepIdleQr, drain, close: () => { drain(); for (const timer of scanTimers.values()) clearTimeout(timer); scanTimers.clear(); store.close(); } };
+  const subscribeWake = fn => {
+    if (typeof fn !== 'function') return () => {};
+    waiting.add(fn);
+    return () => waiting.delete(fn);
+  };
+  return { handle, store, subscribeWake, sync: syncAccount, deepSync: deepSyncAccount, sweepIdleQr, drain, close: () => { drain(); for (const timer of scanTimers.values()) clearTimeout(timer); scanTimers.clear(); store.close(); } };
 }
 
 module.exports = { create, loadConfig, present, signed, mediaKind, sendForm, EVENTS, STATES };

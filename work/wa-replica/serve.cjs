@@ -33,7 +33,9 @@ const egressProxyPort = Number(process.env.WA_SCRM_EGRESS_PROXY_PORT || 0);
 const isolateOpenwaSlots = process.env.WA_SCRM_OPENWA_ISOLATE_SLOTS === '0'
   ? false
   : (process.env.WA_SCRM_OPENWA_ISOLATE_SLOTS === '1' || Boolean(site && egressProxyPort > 0 && site.siteId !== 'master' && site.siteId !== 'default'));
-const waLink = site ? require('./openwa-link.cjs').create({ dir: process.env.WA_SCRM_DATA_DIR, siteId: site.siteId, site, isolateSlots: isolateOpenwaSlots }) : null;
+const apnsPush = site ? require('./apns-push.cjs').createApnsService({ dir: process.env.WA_SCRM_DATA_DIR }) : null;
+const waLink = site ? require('./openwa-link.cjs').create({ dir: process.env.WA_SCRM_DATA_DIR, siteId: site.siteId, site, apnsPush, isolateSlots: isolateOpenwaSlots }) : null;
+const mobileApi = site ? require('./mobile-api.cjs').createMobileApi({ dir: process.env.WA_SCRM_DATA_DIR, siteId: site.siteId, site, waLink, apnsPush }) : null;
 const egressRelay = site && egressProxyPort > 0 && site.siteId !== 'master' && site.siteId !== 'default'
   ? require('./openwa-proxy.cjs').createMultiSlotEgressRelay({
       dir: process.env.WA_SCRM_DATA_DIR,
@@ -171,7 +173,10 @@ const server = http.createServer(async (req, res) => {
       return sendJson(res, 200, { ok: true, service: 'wa-scrm', site: site ? site.siteId : 'preview', time: new Date().toISOString() });
     }
     if (named && (pathname === named + '/api/data' || pathname.startsWith(named + '/api/wa/'))) pathname = pathname.slice(named.length);
-    if (crmHub && crmHub.isHubRoute(pathname)) {
+    if (named && pathname.startsWith(named + '/api/mobile/')) pathname = pathname.slice(named.length);
+    if (mobileApi && mobileApi.isMobileRoute(pathname)) {
+      await mobileApi.handle(req, res, pathname);
+    } else if (crmHub && crmHub.isHubRoute(pathname)) {
       await crmHub.handle(req, res, pathname);
       if (v3Gov && req.method !== 'GET' && req.method !== 'HEAD' && res.statusCode < 400) {
         v3Gov.notifyCrmChange?.('crm_http_mutation');
@@ -220,6 +225,8 @@ let closed = false;
 function closeResources() {
   if (closed) return;
   closed = true;
+  try { mobileApi?.close?.(); } catch {}
+  try { apnsPush?.close?.(); } catch {}
   try { v3Gov?.close?.(); } catch {}
   try { crmHub?.close?.(); } catch {}
   try { egressRelay?.close?.(); } catch {}
@@ -230,7 +237,8 @@ function closeResources() {
 function shutdown() {
   if (closing) return;
   closing = true;
-  // Release parked /api/wa/events long-poll waiters immediately while letting in-flight sends/saves finish up to 7.5s.
+  // Release parked /api/wa/events long-poll waiters and mobile SSE streams immediately while letting in-flight sends/saves finish up to 7.5s.
+  try { mobileApi?.close?.(); } catch {}
   try { waLink?.drain?.(); } catch {}
   const drain = setTimeout(() => { server.closeAllConnections?.(); }, 7500);
   drain.unref();

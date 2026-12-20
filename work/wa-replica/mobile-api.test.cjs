@@ -1,0 +1,348 @@
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const http = require('node:http');
+const crypto = require('node:crypto');
+
+const siteApi = require('./site-api.cjs');
+const openwaLink = require('./openwa-link.cjs');
+const { createApnsService, signApnsJwt } = require('./apns-push.cjs');
+const { createMobileApi, compareSemver } = require('./mobile-api.cjs');
+
+function makeTempDir(prefix) {
+  return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+}
+
+function makeEcP256Pem() {
+  const { privateKey, publicKey } = crypto.generateKeyPairSync('ec', { namedCurve: 'prime256v1' });
+  return {
+    privateKeyPem: privateKey.export({ type: 'pkcs8', format: 'pem' }).toString(),
+    publicKey,
+  };
+}
+
+function httpReq(server, method, urlPath, { headers = {}, body } = {}) {
+  return new Promise((resolve, reject) => {
+    const addr = server.address();
+    const data = body === undefined ? null : (typeof body === 'string' || Buffer.isBuffer(body) ? body : JSON.stringify(body));
+    const req = http.request({
+      host: '127.0.0.1',
+      port: addr.port,
+      method,
+      path: urlPath,
+      headers: {
+        ...(data && !headers['Content-Type'] ? { 'Content-Type': 'application/json' } : {}),
+        ...(data ? { 'Content-Length': Buffer.byteLength(data) } : {}),
+        ...headers,
+      },
+    }, res => {
+      const chunks = [];
+      res.on('data', c => chunks.push(c));
+      res.on('end', () => {
+        const raw = Buffer.concat(chunks).toString('utf8');
+        let json = null;
+        try { json = JSON.parse(raw); } catch {}
+        resolve({ status: res.statusCode, headers: res.headers, raw, json });
+      });
+    });
+    req.on('error', reject);
+    if (data) req.write(data);
+    req.end();
+  });
+}
+
+test('APNs ES256 JWT signs IEEE-P1363 raw R||S signature verifiable with public key', () => {
+  const { privateKeyPem, publicKey } = makeEcP256Pem();
+  const jwt = signApnsJwt({ keyId: 'KEY1234567', teamId: 'TEAM123456', privateKeyPem, nowMs: 1700000000000 });
+  const parts = jwt.split('.');
+  assert.equal(parts.length, 3);
+  const header = JSON.parse(Buffer.from(parts[0], 'base64url').toString('utf8'));
+  const claims = JSON.parse(Buffer.from(parts[1], 'base64url').toString('utf8'));
+  assert.deepEqual(header, { alg: 'ES256', kid: 'KEY1234567' });
+  assert.deepEqual(claims, { iss: 'TEAM123456', iat: 1700000000 });
+  const sig = Buffer.from(parts[2], 'base64url');
+  assert.equal(sig.length, 64, 'ES256 IEEE-P1363 signature must be 64 bytes');
+  const ok = crypto.verify('sha256', Buffer.from(`${parts[0]}.${parts[1]}`, 'utf8'), { key: publicKey, dsaEncoding: 'ieee-p1363' }, sig);
+  assert.equal(ok, true);
+});
+
+test('APNs registry reassigns shared device token on account switch and prunes 410 tokens', async () => {
+  const dir = makeTempDir('wa-apns-test-');
+  const { privateKeyPem } = makeEcP256Pem();
+  const p8Path = path.join(dir, 'apns-key.p8');
+  fs.writeFileSync(p8Path, privateKeyPem);
+  fs.writeFileSync(path.join(dir, 'apns.env'), [
+    'APNS_KEY_ID=ABC1234567',
+    'APNS_TEAM_ID=DEF9876543',
+    'APNS_BUNDLE_ID=com.lunhuiyan.wadesk',
+    `APNS_KEY_PATH=${p8Path}`,
+    'APNS_ENV=production',
+  ].join('\n'));
+
+  const sentRequests = [];
+  let nextStatus = 200;
+  let nextReason = '';
+  const apns = createApnsService({
+    dir,
+    transport: {
+      async send(req) {
+        sentRequests.push(req);
+        return { status: nextStatus, reason: nextReason };
+      },
+      close() {},
+    },
+  });
+  try {
+    const tokenA = 'a'.repeat(64);
+    apns.registerDevice({ deviceToken: tokenA, userId: 1, username: 'alice', site: 'alice', environment: 'sandbox' });
+    assert.equal(apns.listDevicesForSite('alice').length, 1);
+
+    // Reassigning same phone token to bob must remove it from alice immediately.
+    apns.registerDevice({ deviceToken: tokenA, userId: 2, username: 'bob', site: 'bob', environment: 'production', mutedGroups: true });
+    assert.equal(apns.listDevicesForSite('alice').length, 0);
+    assert.equal(apns.listDevicesForSite('bob').length, 1);
+
+    // Group message skipped when mutedGroups=true
+    const skipped = await apns.notifyIncomingMessage({ siteId: 'bob', chatId: '1203630001@g.us', body: 'group hi', isGroup: true });
+    assert.equal(skipped.sent, 0);
+    assert.equal(sentRequests.length, 0);
+
+    // Direct message sends over production host
+    const okRes = await apns.notifyIncomingMessage({ siteId: 'bob', account: 'wa1', chatId: '15551234567@c.us', messageId: 'm1', title: 'John', body: 'Hello price?', badge: 3 });
+    assert.equal(okRes.sent, 1);
+    assert.equal(sentRequests.length, 1);
+    assert.equal(sentRequests[0].origin, 'https://api.push.apple.com');
+    assert.equal(sentRequests[0].path, `/3/device/${tokenA}`);
+    assert.equal(sentRequests[0].headers['apns-topic'], 'com.lunhuiyan.wadesk');
+    assert.equal(sentRequests[0].body.aps.badge, 3);
+    assert.equal(sentRequests[0].body.chatId, '15551234567@c.us');
+
+    // 410 Unregistered automatically prunes stale token
+    nextStatus = 410;
+    nextReason = 'Unregistered';
+    const staleRes = await apns.notifyIncomingMessage({ siteId: 'bob', chatId: '15551234567@c.us', body: 'again' });
+    assert.equal(staleRes.sent, 0);
+    assert.equal(apns.listDevicesForSite('bob').length, 0);
+  } finally {
+    apns.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('Mobile API end-to-end: login Bearer auth, chats/groups split, live hook overlay + APNs + SSE + customer card + logout', async () => {
+  const dir = makeTempDir('wa-mobile-e2e-');
+  const { privateKeyPem } = makeEcP256Pem();
+  const p8Path = path.join(dir, 'apns-key.p8');
+  const hookSecret = 's'.repeat(40);
+  fs.writeFileSync(p8Path, privateKeyPem);
+  fs.writeFileSync(path.join(dir, 'apns.env'), [
+    'APNS_KEY_ID=K123456789',
+    'APNS_TEAM_ID=T987654321',
+    'APNS_BUNDLE_ID=com.lunhuiyan.wadesk',
+    `APNS_KEY_PATH=${p8Path}`,
+  ].join('\n'));
+  fs.writeFileSync(path.join(dir, 'openwa-alice.env'), [
+    'OPENWA_BASE_URL=http://127.0.0.1:2785',
+    'OPENWA_API_KEY=test-api-key',
+    'OPENWA_HOOK_URL=http://127.0.0.1:8080/api/wa/hook',
+    `OPENWA_HOOK_SECRET=${hookSecret}`,
+  ].join('\n'));
+  fs.writeFileSync(path.join(dir, 'mobile-version.json'), JSON.stringify({
+    ios: { latestVersion: '0.2.0', minSupportedVersion: '0.1.0', buildNumber: 5, releaseNotes: 'Initial iOS beta', installUrl: 'https://testflight.apple.com/join/demo' },
+  }));
+
+  const apnsCalls = [];
+  const apns = createApnsService({
+    dir,
+    transport: {
+      async send(req) {
+        apnsCalls.push(req);
+        return { status: 200, reason: '' };
+      },
+      close() {},
+    },
+  });
+  const site = siteApi.create({ dir, siteId: 'alice' });
+  await site.auth.createUser({ username: 'alice', name: 'Alice', role: 'agent', site: 'alice', password: 'Password123', mustChange: false });
+  await site.auth.createUser({ username: 'techops', name: 'Tech', role: 'tech', password: 'Password123', mustChange: false });
+
+  // Seed persisted PC site doc (1 direct customer + 1 group chat)
+  await site.writeDocInternal({
+    baseVersion: 0,
+    by: 'alice',
+    set: {
+      waCursor: 0,
+      accounts: [{ id: 'wa1', name: 'Main WA', phone: '15550000001' }],
+      'customers/c1': { id: 'c1', waChat: '15551112222@c.us', account: 'wa1', name: 'VIP Client', phone: '15551112222', unread: 1, pinned: true, tags: ['VIP'], tier: 'A', status: 'organic', notes: 'Likes fast shipping' },
+      'customers/g1': { id: 'g1', waChat: '120363999888@g.us', account: 'wa1', name: 'Factory Group', isGroup: true, unread: 2 },
+      'messages/c1': [{ id: 'm0', waId: 'wa_m0', side: 'in', text: 'Hi there', translation: '你好', translatedTo: 'zh', ts: 1700000001000 }],
+      'messages/g1': [{ id: 'gm0', waId: 'wa_gm0', side: 'in', text: 'Batch ready', senderName: 'Boss', ts: 1700000002000 }],
+      tasks: [],
+    },
+  });
+
+  const waLink = openwaLink.create({ dir, siteId: 'alice', site, apnsPush: apns, sync: { every: 0, pause: 0, delay: 0 } });
+  await waLink.store.addAccount('wa1', 'sess_1', 'hook_1', '1');
+  const mobile = createMobileApi({ dir, siteId: 'alice', site, waLink, apnsPush: apns });
+
+  const server = http.createServer(async (req, res) => {
+    const pathname = decodeURIComponent(new URL(req.url, 'http://localhost').pathname);
+    if (mobile.isMobileRoute(pathname)) return mobile.handle(req, res, pathname);
+    if (pathname.startsWith('/api/wa/')) return waLink.handle(req, res, pathname);
+    return site.handle(req, res, pathname);
+  });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+
+  try {
+    // 1. Version endpoint (public, semver checks)
+    const verForce = await httpReq(server, 'GET', '/api/mobile/version?platform=ios&current=0.0.9');
+    assert.equal(verForce.status, 200);
+    assert.equal(verForce.json.forceUpdate, true);
+    assert.equal(verForce.json.updateAvailable, true);
+    assert.equal(compareSemver('0.2.0', '0.1.9') > 0, true);
+
+    // 2. Tech login refused on mobile; agent login succeeds with Bearer token
+    const techLogin = await httpReq(server, 'POST', '/api/mobile/auth/login', { body: { username: 'techops', password: 'Password123' } });
+    assert.equal(techLogin.status, 403);
+
+    const login = await httpReq(server, 'POST', '/api/mobile/auth/login', { body: { username: 'alice', password: 'Password123' } });
+    assert.equal(login.status, 200);
+    assert.equal(login.json.site, 'alice');
+    const authHeaders = { Authorization: `Bearer ${login.json.token}` };
+
+    // Bearer token must NOT work on /tech/api/* routes
+    const techProbe = await httpReq(server, 'GET', '/tech/api/auth/session', { headers: authHeaders });
+    assert.equal(techProbe.status, 200);
+    assert.equal(techProbe.json.user, null);
+
+    // Bearer token DOES work on existing /api/wa/status
+    const waStatus = await httpReq(server, 'GET', '/api/wa/status', { headers: authHeaders });
+    assert.equal(waStatus.status, 200);
+
+    // 3. Register APNs device token
+    const devTok = 'b'.repeat(64);
+    const reg = await httpReq(server, 'POST', '/api/mobile/push/register', { headers: authHeaders, body: { deviceToken: devTok, environment: 'sandbox', deviceName: 'iPhone 16 Pro' } });
+    assert.equal(reg.status, 200);
+    assert.equal(reg.json.apnsConfigured, true);
+
+    // 4. Open SSE stream BEFORE sending live OpenWA hook
+    const sseReceived = [];
+    const sseReady = new Promise((resolve, reject) => {
+      const addr = server.address();
+      const sreq = http.request({ host: '127.0.0.1', port: addr.port, method: 'GET', path: '/api/mobile/stream?after=0', headers: authHeaders }, sres => {
+        if (sres.statusCode !== 200) return reject(new Error(`SSE status ${sres.statusCode}`));
+        sres.setEncoding('utf8');
+        let buf = '';
+        sres.on('data', chunk => {
+          buf += chunk;
+          const frames = buf.split('\n\n');
+          buf = frames.pop();
+          for (const frame of frames) {
+            if (frame.includes('event: ready')) resolve(sreq);
+            if (frame.includes('event: wa')) sseReceived.push(frame);
+          }
+        });
+      });
+      sreq.on('error', reject);
+      sreq.end();
+    });
+    const sseReq = await sseReady;
+
+    // 5. Deliver signed OpenWA webhook message.received while PC Web is completely closed
+    const hookBody = JSON.stringify({
+      event: 'message.received',
+      sessionId: 'sess_1',
+      idempotencyKey: 'evt_live_1',
+      timestamp: new Date(1700000099000).toISOString(),
+      data: {
+        id: 'wa_live_1',
+        chatId: '15551112222@c.us',
+        from: '15551112222@c.us',
+        fromMe: false,
+        pushName: 'VIP Client',
+        type: 'chat',
+        body: 'Can you quote 500 units?',
+      },
+    });
+    const sig = 'sha256=' + crypto.createHmac('sha256', hookSecret).update(hookBody).digest('hex');
+    const hookRes = await httpReq(server, 'POST', '/api/wa/hook', {
+      headers: { 'Content-Type': 'application/json', 'x-openwa-signature': sig },
+      body: hookBody,
+    });
+    assert.equal(hookRes.status, 200);
+
+    // Wait briefly for async APNs push & SSE flush
+    await new Promise(r => setTimeout(r, 120));
+    sseReq.destroy();
+
+    assert.equal(apnsCalls.length, 1, 'live inbound webhook must trigger APNs push');
+    assert.equal(apnsCalls[0].origin, 'https://api.sandbox.push.apple.com');
+    assert.equal(apnsCalls[0].body.chatId, '15551112222@c.us');
+    assert.equal(apnsCalls[0].body.aps.alert.body, 'Can you quote 500 units?');
+    assert.equal(sseReceived.length >= 1, true, 'SSE stream must push live event immediately');
+
+    // 6. Verify /api/mobile/chats separates direct vs group tabs and includes live hook message!
+    const directChats = await httpReq(server, 'GET', '/api/mobile/chats?tab=all', { headers: authHeaders });
+    assert.equal(directChats.status, 200);
+    assert.equal(directChats.json.chats.length, 1);
+    assert.equal(directChats.json.chats[0].chatId, '15551112222@c.us');
+    assert.equal(directChats.json.chats[0].lastMessageText, 'Can you quote 500 units?');
+    assert.equal(directChats.json.groupUnreadCount, 2);
+
+    const groupChats = await httpReq(server, 'GET', '/api/mobile/chats?tab=groups', { headers: authHeaders });
+    assert.equal(groupChats.status, 200);
+    assert.equal(groupChats.json.chats.length, 1);
+    assert.equal(groupChats.json.chats[0].isGroup, true);
+
+    // 7. Verify /api/mobile/chats/:chatId/messages returns both persisted translated msg AND live hook msg
+    const msgs = await httpReq(server, 'GET', '/api/mobile/chats/15551112222@c.us/messages?limit=50', { headers: authHeaders });
+    assert.equal(msgs.status, 200);
+    assert.equal(msgs.json.messages.length, 2);
+    assert.equal(msgs.json.messages[0].translation, '你好');
+    assert.equal(msgs.json.messages[1].text, 'Can you quote 500 units?');
+
+    // 8. Update customer card + add task via PATCH /api/mobile/customers/:id and verify persisted in site doc
+    const patched = await httpReq(server, 'PATCH', '/api/mobile/customers/15551112222@c.us', {
+      headers: authHeaders,
+      body: { notes: 'Updated on iPhone', tier: 'S', tags: ['VIP', 'Urgent'], addTask: { title: 'Send PDF quote', due: '2026-12-25' } },
+    });
+    assert.equal(patched.status, 200);
+    assert.equal(patched.json.customer.tier, 'S');
+    assert.equal(patched.json.tasks.length, 1);
+    const pcSnap = await site.readDocInternal(['customers', 'tasks']);
+    assert.equal(pcSnap.data.customers[0].notes, 'Updated on iPhone');
+    assert.equal(pcSnap.data.tasks.length, 1);
+
+    // 9. Muted chat and fromMe=true webhooks must NOT fire APNs pushes
+    await waLink.store.keepChat('wa1', '15551112222@c.us', 1700000100, true, false, false, true, 1);
+    const mutedBody = JSON.stringify({
+      event: 'message.received',
+      sessionId: 'sess_1',
+      idempotencyKey: 'evt_live_muted',
+      timestamp: new Date(1700000101000).toISOString(),
+      data: { id: 'wa_live_muted', chatId: '15551112222@c.us', from: '15551112222@c.us', fromMe: false, type: 'chat', body: 'Muted msg' },
+    });
+    const mutedSig = 'sha256=' + crypto.createHmac('sha256', hookSecret).update(mutedBody).digest('hex');
+    const mutedRes = await httpReq(server, 'POST', '/api/wa/hook', { headers: { 'Content-Type': 'application/json', 'x-openwa-signature': mutedSig }, body: mutedBody });
+    assert.equal(mutedRes.status, 200);
+    await new Promise(r => setTimeout(r, 80));
+    assert.equal(apnsCalls.length, 1, 'muted chat must not trigger APNs push');
+
+    // 10. Logout revokes Bearer token AND unregisters device token
+    const out = await httpReq(server, 'POST', '/api/mobile/auth/logout', { headers: authHeaders, body: { deviceToken: devTok } });
+    assert.equal(out.status, 200);
+    assert.equal(apns.listDevicesForSite('alice').length, 0);
+    const afterOut = await httpReq(server, 'GET', '/api/mobile/auth/me', { headers: authHeaders });
+    assert.equal(afterOut.status, 401);
+  } finally {
+    mobile.close();
+    server.closeAllConnections?.();
+    await new Promise(resolve => server.close(resolve));
+    waLink.close();
+    site.close();
+    apns.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
