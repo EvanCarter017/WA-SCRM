@@ -755,7 +755,7 @@ public actor MobileAPIClient {
         var body = try JSONEncoder().encode(Meta(account: account, to: chatId, requestId: requestId, name: fileName, type: mimeType, caption: caption))
         body.append(0x0A)
         body.append(bytes)
-        var req = try buildURLRequest(method: "POST", path: "/api/wa/send-file", bodyData: body, authenticated: true, timeout: 45)
+        var req = try buildURLRequest(method: "POST", path: "/api/wa/send-file", bodyData: body, authenticated: true, timeout: 90)
         req.setValue("application/octet-stream", forHTTPHeaderField: "Content-Type")
         let (data, response) = try await session.data(for: req)
         guard let http = response as? HTTPURLResponse else { throw MobileAPIError.httpStatus(0, "网络异常") }
@@ -788,7 +788,17 @@ public actor MobileAPIClient {
         )
     }
 
+    public struct DownloadedMediaPayload: Sendable {
+        public let data: Data
+        public let contentType: String
+        public let suggestedFilename: String
+    }
+
     public func fetchChatMedia(account: String, chatId: String, messageId: String) async throws -> Data {
+        try await fetchChatMediaWithMeta(account: account, chatId: chatId, messageId: messageId).data
+    }
+
+    public func fetchChatMediaWithMeta(account: String, chatId: String, messageId: String) async throws -> DownloadedMediaPayload {
         let req = try buildURLRequest(
             method: "GET",
             path: "/api/wa/media",
@@ -799,24 +809,60 @@ public actor MobileAPIClient {
             ],
             authenticated: true,
             accept: "*/*",
-            timeout: 30
+            timeout: 60
         )
         let (data, response) = try await session.data(for: req)
         guard let http = response as? HTTPURLResponse, (200 ..< 300).contains(http.statusCode) else {
             throw MobileAPIError.httpStatus((response as? HTTPURLResponse)?.statusCode ?? 0, "媒体拉取失败")
         }
-        return data
+        let ct = http.value(forHTTPHeaderField: "Content-Type") ?? ""
+        let disp = http.value(forHTTPHeaderField: "Content-Disposition") ?? ""
+        return DownloadedMediaPayload(
+            data: data,
+            contentType: ct.split(separator: ";").first.map { String($0).trimmingCharacters(in: .whitespacesAndNewlines).lowercased() } ?? "",
+            suggestedFilename: Self.parseContentDispositionFilename(disp)
+        )
     }
 
     public func fetchMaterialFile(materialId: String, thumb: Bool = true) async throws -> Data {
+        try await fetchMaterialFileWithMeta(materialId: materialId, thumb: thumb).data
+    }
+
+    public func fetchMaterialFileWithMeta(materialId: String, thumb: Bool = true) async throws -> DownloadedMediaPayload {
         var q = [URLQueryItem(name: "id", value: materialId)]
         if thumb { q.append(URLQueryItem(name: "thumb", value: "1")) }
-        let req = try buildURLRequest(method: "GET", path: "/api/site/materials/file", query: q, authenticated: true, accept: "*/*", timeout: 30)
+        let req = try buildURLRequest(method: "GET", path: "/api/site/materials/file", query: q, authenticated: true, accept: "*/*", timeout: 60)
         let (data, response) = try await session.data(for: req)
         guard let http = response as? HTTPURLResponse, (200 ..< 300).contains(http.statusCode) else {
             throw MobileAPIError.httpStatus((response as? HTTPURLResponse)?.statusCode ?? 0, "素材文件拉取失败")
         }
-        return data
+        let ct = http.value(forHTTPHeaderField: "Content-Type") ?? ""
+        let disp = http.value(forHTTPHeaderField: "Content-Disposition") ?? ""
+        return DownloadedMediaPayload(
+            data: data,
+            contentType: ct.split(separator: ";").first.map { String($0).trimmingCharacters(in: .whitespacesAndNewlines).lowercased() } ?? "",
+            suggestedFilename: Self.parseContentDispositionFilename(disp)
+        )
+    }
+
+    private static func parseContentDispositionFilename(_ header: String) -> String {
+        guard !header.isEmpty else { return "" }
+        if let range = header.range(of: "filename*=", options: .caseInsensitive) {
+            let tail = String(header[range.upperBound...]).split(separator: ";").first.map(String.init) ?? ""
+            let cleaned = tail.trimmingCharacters(in: CharacterSet(charactersIn: " \"'"))
+            if let utfRange = cleaned.range(of: "''") {
+                let encoded = String(cleaned[utfRange.upperBound...])
+                if let decoded = encoded.removingPercentEncoding, !decoded.isEmpty {
+                    return decoded
+                }
+            }
+        }
+        if let range = header.range(of: "filename=", options: .caseInsensitive) {
+            let tail = String(header[range.upperBound...]).split(separator: ";").first.map(String.init) ?? ""
+            let cleaned = tail.trimmingCharacters(in: CharacterSet(charactersIn: " \"'"))
+            if !cleaned.isEmpty { return cleaned }
+        }
+        return ""
     }
 
     // MARK: - Scripts & Materials Library API (/api/site/scripts/* & /api/site/materials/*)

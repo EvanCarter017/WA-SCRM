@@ -32,6 +32,11 @@ struct CustomerCardSheet: View {
     @State private var showScheduleFollowup = false
     @State private var showCloseEngagement = false
     @State private var completingTask: FollowupTask?
+    @State private var galleryItems: [GalleryMediaItem] = []
+    @State private var galleryInitialIndex = 0
+    @State private var showGallery = false
+    @State private var quickLookURL: URL?
+    @State private var loadingDocId: String?
 
     // Order form (1:1 PRODUCT.md #10: pinned at bottom of Orders tab!)
     @State private var newOrderNumber = ""
@@ -125,6 +130,20 @@ struct CustomerCardSheet: View {
             }
             .sheet(item: $completingTask) { t in
                 CompleteFollowupLoopSheet(chat: currentChat, task: t)
+            }
+            .fullScreenCover(isPresented: $showGallery) {
+                MediaGalleryViewer(
+                    items: galleryItems,
+                    initialIndex: galleryInitialIndex
+                ) {
+                    showGallery = false
+                }
+            }
+            .sheet(isPresented: Binding(get: { quickLookURL != nil }, set: { if !$0 { quickLookURL = nil } })) {
+                if let url = quickLookURL {
+                    NativeQuickLookPreview(fileURL: url) { quickLookURL = nil }
+                        .ignoresSafeArea()
+                }
             }
         }
     }
@@ -349,30 +368,73 @@ struct CustomerCardSheet: View {
                         if mediaBundle.mediaMessages.isEmpty {
                             Text("暂无图片或视频").font(.caption).foregroundStyle(.secondary)
                         } else {
-                            ForEach(mediaBundle.mediaMessages.prefix(10)) { m in
-                                HStack {
-                                    Image(systemName: m.type == "video" ? "video.fill" : "photo.fill")
-                                        .foregroundStyle(WADeskTheme.primaryBlue)
-                                    Text(m.media?.filename ?? "图片/视频").font(.caption).lineLimit(1)
-                                    Spacer()
-                                    Text(WADeskTheme.formatRelativeTime(m.timestampMs)).font(.caption2).foregroundStyle(.secondary)
+                            let items = Array(mediaBundle.mediaMessages.prefix(24))
+                            LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 6), count: 3), spacing: 6) {
+                                ForEach(Array(items.enumerated()), id: \.element.id) { idx, m in
+                                    Button {
+                                        galleryItems = items.map { GalleryMediaItem.fromChatMessage($0, chatName: currentChat.name) }
+                                        galleryInitialIndex = idx
+                                        showGallery = true
+                                    } label: {
+                                        CustomerMediaGridTile(message: m)
+                                    }
+                                    .buttonStyle(.plain)
                                 }
                             }
+                            .padding(.vertical, 4)
                         }
                     case .links:
                         if mediaBundle.links.isEmpty {
                             Text("暂无链接").font(.caption).foregroundStyle(.secondary)
                         } else {
-                            ForEach(mediaBundle.links.prefix(10)) { l in
-                                Text(l.url).font(.caption).foregroundStyle(WADeskTheme.primaryBlue).lineLimit(2)
+                            ForEach(mediaBundle.links.prefix(12)) { l in
+                                if let url = URL(string: l.url) {
+                                    Link(destination: url) {
+                                        HStack(spacing: 6) {
+                                            Image(systemName: "link")
+                                                .font(.caption)
+                                                .foregroundStyle(WADeskTheme.primaryBlue)
+                                            Text(l.url)
+                                                .font(.caption)
+                                                .foregroundStyle(WADeskTheme.primaryBlue)
+                                                .lineLimit(2)
+                                            Spacer()
+                                            Image(systemName: "arrow.up.right.square")
+                                                .font(.caption2)
+                                                .foregroundStyle(.secondary)
+                                        }
+                                    }
+                                } else {
+                                    Text(l.url).font(.caption).foregroundStyle(WADeskTheme.primaryBlue).lineLimit(2)
+                                }
                             }
                         }
                     case .docs:
                         if mediaBundle.docMessages.isEmpty {
                             Text("暂无文档").font(.caption).foregroundStyle(.secondary)
                         } else {
-                            ForEach(mediaBundle.docMessages.prefix(10)) { d in
-                                Label(d.media?.filename ?? "文档", systemImage: "doc.fill").font(.caption)
+                            ForEach(mediaBundle.docMessages.prefix(12)) { d in
+                                Button {
+                                    Task { await openDocumentPreview(d) }
+                                } label: {
+                                    HStack(spacing: 8) {
+                                        Image(systemName: "doc.richtext.fill")
+                                            .foregroundStyle(WADeskTheme.primaryBlue)
+                                        Text(d.media?.filename.isEmpty == false ? d.media!.filename : "文档附件")
+                                            .font(.caption.weight(.medium))
+                                            .foregroundStyle(.primary)
+                                            .lineLimit(1)
+                                        Spacer()
+                                        if loadingDocId == d.id {
+                                            ProgressView().controlSize(.mini)
+                                        } else {
+                                            Text(WADeskTheme.formatRelativeTime(d.timestampMs))
+                                                .font(.caption2)
+                                                .foregroundStyle(.secondary)
+                                        }
+                                    }
+                                }
+                                .buttonStyle(.plain)
                             }
                         }
                     }
@@ -696,6 +758,96 @@ struct CustomerCardSheet: View {
         case "abandoned": return WADeskTheme.warningAmber
         case "organic": return WADeskTheme.primaryBlue
         default: return .secondary
+        }
+    }
+
+    private func openDocumentPreview(_ msg: ChatMessage) async {
+        guard loadingDocId == nil else { return }
+        loadingDocId = msg.id
+        defer { loadingDocId = nil }
+        let waId = msg.waId.isEmpty ? msg.id : msg.waId
+        let diskKey = "wa_media_\(msg.account)_\(msg.chatId)_\(waId)"
+        let name = msg.media?.filename.isEmpty == false ? msg.media!.filename : "document"
+        let api = appState.api
+        do {
+            let cached = try await MediaDiskCache.shared.fetchOrCache(
+                cacheKey: diskKey,
+                fallbackFileName: name,
+                fallbackMime: msg.media?.mime ?? ""
+            ) {
+                try await api.fetchChatMediaWithMeta(account: msg.account, chatId: msg.chatId, messageId: waId)
+            }
+            quickLookURL = await MediaDiskCache.shared.exportShareableCopy(of: cached, displayName: name)
+        } catch {
+            appState.showToast("文档加载失败")
+        }
+    }
+}
+
+private struct CustomerMediaGridTile: View {
+    @Environment(AppState.self) private var appState
+    let message: ChatMessage
+    @State private var thumb: UIImage?
+
+    private var isVideo: Bool {
+        (message.media?.kind.lowercased() ?? message.type.lowercased()) == "video"
+    }
+
+    var body: some View {
+        ZStack {
+            if let thumb {
+                Image(uiImage: thumb)
+                    .resizable()
+                    .scaledToFill()
+                    .frame(height: 92)
+                    .clipped()
+            } else {
+                Rectangle()
+                    .fill(Color(.secondarySystemBackground))
+                    .frame(height: 92)
+                Image(systemName: isVideo ? "video.fill" : "photo.fill")
+                    .font(.title3)
+                    .foregroundStyle(.secondary)
+            }
+
+            if isVideo {
+                Image(systemName: "play.circle.fill")
+                    .font(.title3)
+                    .foregroundStyle(.white)
+                    .shadow(radius: 3)
+            }
+        }
+        .frame(height: 92)
+        .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+        .task(id: message.id) {
+            let waId = message.waId.isEmpty ? message.id : message.waId
+            guard !message.account.isEmpty, !message.chatId.isEmpty, !waId.isEmpty else { return }
+            let diskKey = "wa_media_\(message.account)_\(message.chatId)_\(waId)"
+            let memKey = isVideo ? "\(diskKey)_poster@720" : "\(diskKey)@720"
+            if let hit = LocalMediaResolver.cachedImage(forKey: memKey) {
+                thumb = hit
+                return
+            }
+            if isVideo {
+                if let existing = await MediaDiskCache.shared.existingFile(cacheKey: diskKey) {
+                    let res = await MediaPreviewHelper.extractVideoPosterAndDuration(at: existing.fileURL, maxPixelSize: 320)
+                    thumb = res.poster
+                }
+                return
+            }
+            let api = appState.api
+            if let cached = try? await MediaDiskCache.shared.fetchOrCache(
+                cacheKey: diskKey,
+                fallbackFileName: message.media?.filename ?? "",
+                fallbackMime: message.media?.mime ?? ""
+            ) {
+                try await api.fetchChatMediaWithMeta(account: message.account, chatId: message.chatId, messageId: waId)
+            } {
+                let img = await Task.detached(priority: .utility) {
+                    LocalMediaResolver.downsampleImage(at: cached.fileURL, maxPixelSize: 320)
+                }.value
+                if let img { thumb = img }
+            }
         }
     }
 }

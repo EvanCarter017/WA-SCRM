@@ -1,4 +1,3 @@
-import PhotosUI
 import SwiftUI
 import UIKit
 
@@ -221,96 +220,7 @@ struct QuickScriptsSheet: View {
     }
 }
 
-// MARK: - Price List / Quote Builder Sheet (1:1 fidelity-pricelist.js: populates composer only, NEVER auto-sends)
-
-// MARK: - Materials & Native Photo Picker
-
-struct MaterialsAndMediaSheet: View {
-    @Environment(AppState.self) private var appState
-    @Environment(\.dismiss) private var dismiss
-    let onSendMaterial: (MaterialAssetItem) -> Void
-    let onSendPhoto: (UIImage, String) -> Void
-
-    @State private var pickedItem: PhotosPickerItem?
-    @State private var pickedImage: UIImage?
-    @State private var caption = ""
-
-    var body: some View {
-        NavigationStack {
-            List {
-                Section("从手机相册选图发送") {
-                    PhotosPicker(selection: $pickedItem, matching: .images) {
-                        Label("选择相册图片", systemImage: "photo.on.rectangle.angled")
-                            .foregroundStyle(WADeskTheme.primaryBlue)
-                    }
-                    if let img = pickedImage {
-                        VStack(alignment: .leading, spacing: 8) {
-                            Image(uiImage: img)
-                                .resizable()
-                                .scaledToFit()
-                                .frame(maxHeight: 170)
-                                .clipShape(RoundedRectangle(cornerRadius: 10))
-                            TextField("添加图片说明（选填）", text: $caption)
-                            Button {
-                                onSendPhoto(img, caption)
-                            } label: {
-                                Label("立即发送图片", systemImage: "paperplane.fill")
-                                    .frame(maxWidth: .infinity)
-                            }
-                            .buttonStyle(.borderedProminent)
-                            .tint(WADeskTheme.waGreen)
-                        }
-                    }
-                }
-
-                Section("公司与个人素材库") {
-                    ForEach(appState.mockStore.materialAssets) { mat in
-                        Button {
-                            onSendMaterial(mat)
-                        } label: {
-                            HStack(spacing: 12) {
-                                if let thumb = LocalMediaResolver.loadMediaImage(relativePath: mat.localRelativePath, maxPixelSize: 140) {
-                                    Image(uiImage: thumb)
-                                        .resizable()
-                                        .scaledToFill()
-                                        .frame(width: 38, height: 38)
-                                        .clipShape(RoundedRectangle(cornerRadius: 7))
-                                } else {
-                                    Image(systemName: mat.kind == "image" ? "photo.fill" : (mat.kind == "video" ? "video.fill" : "doc.richtext.fill"))
-                                        .font(.title3)
-                                        .foregroundStyle(WADeskTheme.primaryBlue)
-                                        .frame(width: 38)
-                                }
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text(mat.title).font(.subheadline.weight(.semibold)).foregroundStyle(.primary)
-                                    Text("\(mat.zone == "public" ? "公共" : "个人") · \(mat.group) · \(mat.sizeLabel)").font(.caption).foregroundStyle(.secondary)
-                                }
-                                Spacer()
-                                Image(systemName: "paperplane.circle.fill").foregroundStyle(WADeskTheme.waGreen)
-                            }
-                        }
-                        .buttonStyle(.plain)
-                    }
-                }
-            }
-            .navigationTitle("图片与素材")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) { Button("关闭") { dismiss() } }
-            }
-            .onChange(of: pickedItem) { _, newItem in
-                Task {
-                    if let data = try? await newItem?.loadTransferable(type: Data.self),
-                       let uiImg = UIImage(data: data) {
-                        pickedImage = uiImg
-                    }
-                }
-            }
-        }
-    }
-}
-
-// MARK: - Forward Picker, Group Info, Starred Messages, Archive Snapshot, Image Lightbox
+// MARK: - Forward Picker, Group Info, Starred Messages, Archive Snapshot
 
 struct ForwardPickerSheet: View {
     @Environment(AppState.self) private var appState
@@ -538,37 +448,5 @@ struct ArchiveChatSnapshotSheet: View {
             }
         }
         .presentationDetents([.medium])
-    }
-}
-
-struct ImageLightboxView: View {
-    let image: UIImage
-    let caption: String
-    let onClose: () -> Void
-    @State private var scale: CGFloat = 1.0
-
-    var body: some View {
-        ZStack(alignment: .topTrailing) {
-            Color.black.ignoresSafeArea()
-            VStack {
-                Spacer()
-                Image(uiImage: image)
-                    .resizable()
-                    .scaledToFit()
-                    .scaleEffect(scale)
-                    .gesture(MagnificationGesture().onChanged { val in scale = min(max(1.0, val), 4.0) })
-                    .onTapGesture(count: 2) { withAnimation { scale = scale > 1.2 ? 1.0 : 2.2 } }
-                if !caption.isEmpty {
-                    Text(caption).font(.footnote).foregroundStyle(.white.opacity(0.9)).padding()
-                }
-                Spacer()
-            }
-            Button(action: onClose) {
-                Image(systemName: "xmark.circle.fill")
-                    .font(.title)
-                    .foregroundStyle(.white.opacity(0.85))
-                    .padding(18)
-            }
-        }
     }
 }

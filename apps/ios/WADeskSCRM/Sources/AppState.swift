@@ -178,10 +178,12 @@ final class AppState {
 
     func logout() async {
         stopLiveSSE()
+        VoicePlaybackController.shared.stop()
         await api.logout(deviceToken: apnsToken)
         keychain.clearSession()
         mockStore.resetAll()
         LocalMediaResolver.clearImageCache()
+        await MediaDiskCache.shared.clearAll()
         configuredAccounts = []
         liveStatusAccounts = []
         session = nil

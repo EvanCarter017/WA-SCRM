@@ -1,5 +1,7 @@
+import PhotosUI
 import SwiftUI
 import UIKit
+import UniformTypeIdentifiers
 
 struct ChatDetailView: View {
     @Environment(AppState.self) private var appState
@@ -28,7 +30,15 @@ struct ChatDetailView: View {
     @State private var showAIAssistantSheet = false
     @State private var showScriptsSheet = false
     @State private var showQuoteSheet = false
-    @State private var showMaterialsSheet = false
+    @State private var showAttachmentSheet = false
+    @State private var showMaterialPicker = false
+    @State private var showPhotosPicker = false
+    @State private var pickedPhotoItems: [PhotosPickerItem] = []
+    @State private var showCameraPicker = false
+    @State private var showFileImporter = false
+    @State private var stagedMediaItems: [StagedSendMedia] = []
+    @State private var showMediaSendPreview = false
+    @State private var pendingOutgoingMedia: [PendingOutgoingMediaItem] = []
     @State private var showStarredSheet = false
     @State private var showArchiveSnapshotSheet = false
 
@@ -46,8 +56,12 @@ struct ChatDetailView: View {
     @State private var editDraftText = ""
     @State private var pendingDeleteIds: [String] = []
     @State private var showDeleteDialog = false
-    @State private var lightboxImage: UIImage?
-    @State private var lightboxCaption: String = ""
+    @State private var galleryItems: [GalleryMediaItem] = []
+    @State private var galleryInitialIndex = 0
+    @State private var showMediaGallery = false
+    @State private var activeVideoURL: URL?
+    @State private var activeQuickLookURL: URL?
+    @State private var activeShareURL: URL?
     @State private var focusedActionMessage: ChatMessage?
     @State private var showMoreEmojisInOverlay = false
 
@@ -194,9 +208,14 @@ struct ChatDetailView: View {
                                         isSearchHit: isHit,
                                         isActiveSearchHit: isActiveHit,
                                         isMultiSelectMode: isMsgSelectMode,
-                                        onTapImage: { img, cap in
-                                            lightboxImage = img
-                                            lightboxCaption = cap
+                                        onOpenMediaGallery: {
+                                            openMediaGallery(startingAt: msg)
+                                        },
+                                        onOpenVideo: { url in
+                                            activeVideoURL = url
+                                        },
+                                        onOpenDocument: { url in
+                                            activeQuickLookURL = url
                                         },
                                         onTranscribeVoice: { transcribe(msg) },
                                         onReply: { quotedMessage = msg },
@@ -221,6 +240,16 @@ struct ChatDetailView: View {
                                     }
                                 }
                             }
+                        }
+
+                        // Optimistic Outgoing Media Bubbles (Live Upload Progress + Retry)
+                        ForEach(pendingOutgoingMedia) { pending in
+                            PendingOutgoingMediaBubble(
+                                item: pending,
+                                onRetry: { retryPendingMedia(pending.id) },
+                                onCancel: { pendingOutgoingMedia.removeAll { $0.id == pending.id } }
+                            )
+                            .id("pending_\(pending.id.uuidString)")
                         }
 
                         // 1:1 Desktop Inline AI Ghost Candidate Bubbles (fidelity-ai.js:1368-1465)
@@ -264,6 +293,11 @@ struct ChatDetailView: View {
                 .scrollDismissesKeyboard(.interactively)
                 .background(colorScheme == .dark ? WADeskTheme.chatCanvasDark : WADeskTheme.chatCanvasLight)
                 .onChange(of: messages.count) { _, _ in
+                    withAnimation(.easeOut(duration: 0.2)) {
+                        proxy.scrollTo("bottom_anchor", anchor: .bottom)
+                    }
+                }
+                .onChange(of: pendingOutgoingMedia.count) { _, _ in
                     withAnimation(.easeOut(duration: 0.2)) {
                         proxy.scrollTo("bottom_anchor", anchor: .bottom)
                     }
@@ -353,6 +387,16 @@ struct ChatDetailView: View {
                                 editDraftText = activeMsg.text
                             }
                         },
+                        onSaveMediaToPhotos: {
+                            dismissActionOverlay {
+                                saveMessageMediaToPhotos(activeMsg)
+                            }
+                        },
+                        onShareMedia: {
+                            dismissActionOverlay(delayForModal: true) {
+                                shareMessageMedia(activeMsg)
+                            }
+                        },
                         onDelete: {
                             dismissActionOverlay(delayForModal: true) {
                                 pendingDeleteIds = [activeMsg.id]
@@ -363,6 +407,9 @@ struct ChatDetailView: View {
                     .presentationBackground(.clear)
                 }
         )
+        .onDisappear {
+            VoicePlaybackController.shared.stop()
+        }
         .navigationBarTitleDisplayMode(.inline)
         .toolbar(.hidden, for: .tabBar)
         .toolbar {
@@ -533,15 +580,97 @@ struct ChatDetailView: View {
                 }
             )
         }
-        .sheet(isPresented: $showMaterialsSheet) {
-            MaterialsAndMediaSheet(
-                onSendMaterial: { mat in
-                    sendMaterial(mat)
-                    showMaterialsSheet = false
+        .sheet(isPresented: $showAttachmentSheet) {
+            AttachmentActionSheet(
+                onPickPhotos: { showPhotosPicker = true },
+                onOpenCamera: { showCameraPicker = true },
+                onPickFiles: { showFileImporter = true },
+                onOpenMaterials: { showMaterialPicker = true }
+            )
+        }
+        .sheet(isPresented: $showMaterialPicker) {
+            MaterialLibraryPickerSheet { pickedMaterials in
+                stagedMediaItems = pickedMaterials.map { mat in
+                    StagedSendMedia(source: .material(mat), caption: mat.caption)
+                }
+                if !stagedMediaItems.isEmpty {
+                    showMediaSendPreview = true
+                }
+            }
+        }
+        .photosPicker(
+            isPresented: $showPhotosPicker,
+            selection: $pickedPhotoItems,
+            maxSelectionCount: 9,
+            matching: .any(of: [.images, .videos])
+        )
+        .onChange(of: pickedPhotoItems) { _, newItems in
+            guard !newItems.isEmpty else { return }
+            let snapshot = newItems
+            pickedPhotoItems = []
+            Task {
+                let loaded = await StagedMediaLoader.loadFromPhotosPicker(snapshot)
+                if !loaded.isEmpty {
+                    stagedMediaItems = loaded
+                    showMediaSendPreview = true
+                } else {
+                    appState.showToast("未能读取所选相册媒体")
+                }
+            }
+        }
+        .fullScreenCover(isPresented: $showCameraPicker) {
+            NativeCameraPicker(allowVideo: true) { result in
+                showCameraPicker = false
+                Task { @MainActor in
+                    try? await Task.sleep(for: .milliseconds(220))
+                    switch result {
+                    case let .photo(img):
+                        let sz = img.jpegData(compressionQuality: 0.8)?.count ?? 0
+                        stagedMediaItems = [StagedSendMedia(source: .photo(img, fileName: "camera_\(Int(Date().timeIntervalSince1970)).jpg", byteHint: sz), caption: "")]
+                        showMediaSendPreview = true
+                    case let .video(url):
+                        let meta = await MediaPreviewHelper.extractVideoPosterAndDuration(at: url)
+                        let attrs = try? FileManager.default.attributesOfItem(atPath: url.path)
+                        let sz = (attrs?[.size] as? NSNumber)?.intValue ?? 0
+                        stagedMediaItems = [StagedSendMedia(source: .video(url, poster: meta.poster, duration: meta.duration, fileName: "camera_\(Int(Date().timeIntervalSince1970)).mp4", byteHint: sz), caption: "")]
+                        showMediaSendPreview = true
+                    }
+                }
+            } onCancel: {
+                showCameraPicker = false
+            }
+            .ignoresSafeArea()
+        }
+        .fileImporter(
+            isPresented: $showFileImporter,
+            allowedContentTypes: [.pdf, .image, .movie, .data, .plainText, .commaSeparatedText, .zip],
+            allowsMultipleSelection: true
+        ) { result in
+            if case let .success(urls) = result, !urls.isEmpty {
+                Task {
+                    let loaded = await StagedMediaLoader.loadFromImportedFiles(urls)
+                    if !loaded.isEmpty {
+                        stagedMediaItems = loaded
+                        showMediaSendPreview = true
+                    } else {
+                        appState.showToast("未能读取所选文件")
+                    }
+                }
+            }
+        }
+        .fullScreenCover(isPresented: $showMediaSendPreview) {
+            MediaSendPreviewSheet(
+                recipientName: currentChat.name,
+                targetLanguage: targetLanguage,
+                stagedItems: $stagedMediaItems,
+                onSend: { items in
+                    showMediaSendPreview = false
+                    stagedMediaItems = []
+                    dispatchStagedMedia(items)
                 },
-                onSendPhoto: { image, caption in
-                    sendPickedPhoto(image: image, caption: caption)
-                    showMaterialsSheet = false
+                onCancel: {
+                    showMediaSendPreview = false
+                    stagedMediaItems = []
                 }
             )
         }
@@ -610,14 +739,45 @@ struct ChatDetailView: View {
             }
             Button("取消", role: .cancel) { pendingDeleteIds = [] }
         }
-        .fullScreenCover(isPresented: Binding(
-            get: { lightboxImage != nil },
-            set: { if !$0 { lightboxImage = nil } }
-        )) {
-            if let img = lightboxImage {
-                ImageLightboxView(image: img, caption: lightboxCaption) {
-                    lightboxImage = nil
+        .fullScreenCover(isPresented: $showMediaGallery) {
+            MediaGalleryViewer(
+                items: galleryItems,
+                initialIndex: galleryInitialIndex,
+                onForwardChatMessage: { msg in
+                    forwardMessageIds = [msg.id]
+                    showForwardSheet = true
                 }
+            ) {
+                showMediaGallery = false
+            }
+        }
+        .fullScreenCover(isPresented: Binding(
+            get: { activeVideoURL != nil },
+            set: { if !$0 { activeVideoURL = nil } }
+        )) {
+            if let url = activeVideoURL {
+                NativeVideoPlayerSheet(videoURL: url) {
+                    activeVideoURL = nil
+                }
+            }
+        }
+        .sheet(isPresented: Binding(
+            get: { activeQuickLookURL != nil },
+            set: { if !$0 { activeQuickLookURL = nil } }
+        )) {
+            if let url = activeQuickLookURL {
+                NativeQuickLookPreview(fileURL: url) {
+                    activeQuickLookURL = nil
+                }
+                .ignoresSafeArea()
+            }
+        }
+        .sheet(isPresented: Binding(
+            get: { activeShareURL != nil },
+            set: { if !$0 { activeShareURL = nil } }
+        )) {
+            if let url = activeShareURL {
+                SystemShareSheet(items: [url])
             }
         }
     }
@@ -1110,7 +1270,7 @@ struct ChatDetailView: View {
 
                     composerToolChip(icon: "text.bubble", title: "话术") { showScriptsSheet = true }
                     composerToolChip(icon: "doc.plaintext", title: "价格表") { showQuoteSheet = true }
-                    composerToolChip(icon: "photo.on.rectangle", title: "素材") { showMaterialsSheet = true }
+                    composerToolChip(icon: "photo.on.rectangle", title: "素材") { showMaterialPicker = true }
                 }
                 .padding(.horizontal, 12)
                 .padding(.vertical, 6)
@@ -1120,7 +1280,8 @@ struct ChatDetailView: View {
             // Main input bar
             HStack(alignment: .bottom, spacing: 8) {
                 Button {
-                    showMaterialsSheet = true
+                    UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
+                    showAttachmentSheet = true
                 } label: {
                     Image(systemName: "plus.circle.fill")
                         .font(.system(size: 28))
@@ -1433,37 +1594,171 @@ struct ChatDetailView: View {
         }
     }
 
-    private func sendMaterial(_ mat: MaterialAssetItem) {
+    private func openMediaGallery(startingAt target: ChatMessage) {
+        let visualMsgs = messages.filter { m in
+            guard m.status != "revoked" else { return false }
+            let kind = (m.media?.kind.lowercased() ?? m.type.lowercased())
+            return kind == "image" || kind == "sticker" || kind == "video"
+        }
+        let items = visualMsgs.map { GalleryMediaItem.fromChatMessage($0, chatName: currentChat.name) }
+        guard !items.isEmpty else { return }
+        galleryItems = items
+        galleryInitialIndex = items.firstIndex(where: { $0.id == target.id }) ?? 0
+        showMediaGallery = true
+    }
+
+    private func dispatchStagedMedia(_ items: [StagedSendMedia]) {
+        guard !items.isEmpty else { return }
+        var created: [PendingOutgoingMediaItem] = []
+        for item in items {
+            let cap = item.caption.trimmingCharacters(in: .whitespacesAndNewlines)
+            let payload: PendingOutgoingMediaItem.Payload
+            switch item.source {
+            case let .photo(img, fileName, _):
+                payload = .photo(img, fileName: fileName)
+            case let .video(url, poster, duration, fileName, _):
+                payload = .video(url, poster: poster, duration: duration, fileName: fileName)
+            case let .document(url, fileName, fileSize, mimeType):
+                payload = .document(url, fileName: fileName, fileSize: fileSize, mimeType: mimeType)
+            case let .material(mat):
+                payload = .material(mat)
+            }
+            created.append(PendingOutgoingMediaItem(payload: payload, caption: cap))
+        }
+        pendingOutgoingMedia.append(contentsOf: created)
+        Task {
+            for item in created {
+                await uploadPendingMediaItem(item)
+            }
+            await loadMessages()
+            await appState.refreshAllChats()
+        }
+    }
+
+    private func retryPendingMedia(_ id: UUID) {
+        guard let idx = pendingOutgoingMedia.firstIndex(where: { $0.id == id }) else { return }
+        pendingOutgoingMedia[idx].state = .uploading
+        let target = pendingOutgoingMedia[idx]
+        Task {
+            await uploadPendingMediaItem(target)
+            await loadMessages()
+            await appState.refreshAllChats()
+        }
+    }
+
+    private func uploadPendingMediaItem(_ item: PendingOutgoingMediaItem) async {
         let acc = currentChat.account
         let cid = currentChat.chatId
+        let api = appState.api
+        do {
+            switch item.payload {
+            case let .photo(image, fileName):
+                let prepared = await Task.detached(priority: .userInitiated) {
+                    MediaTranscoder.prepareImage(image, preferredName: fileName)
+                }.value
+                guard let prepared else {
+                    throw MobileAPIError.httpStatus(400, "图片编码失败")
+                }
+                try await api.sendFile(
+                    account: acc,
+                    to: cid,
+                    fileName: prepared.fileName,
+                    mimeType: prepared.mimeType,
+                    bytes: prepared.data,
+                    caption: item.caption
+                )
+
+            case let .video(url, _, _, fileName):
+                let prepared = try await MediaTranscoder.prepareVideo(sourceURL: url, preferredName: fileName)
+                try await api.sendFile(
+                    account: acc,
+                    to: cid,
+                    fileName: prepared.fileName,
+                    mimeType: prepared.mimeType,
+                    bytes: prepared.data,
+                    caption: item.caption
+                )
+
+            case let .document(url, fileName, _, mimeType):
+                let data = try Data(contentsOf: url)
+                guard !data.isEmpty else { throw MobileAPIError.httpStatus(400, "文件为空") }
+                guard data.count <= MediaTranscoder.maxUploadBytes + 1024 * 1024 else {
+                    throw MobileAPIError.httpStatus(413, "文件超过 16 MB 上限")
+                }
+                try await api.sendFile(
+                    account: acc,
+                    to: cid,
+                    fileName: fileName,
+                    mimeType: mimeType,
+                    bytes: data,
+                    caption: item.caption
+                )
+
+            case let .material(mat):
+                try await api.sendMaterial(account: acc, to: cid, materialId: mat.id, caption: item.caption)
+            }
+            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+            pendingOutgoingMedia.removeAll { $0.id == item.id }
+        } catch {
+            if let idx = pendingOutgoingMedia.firstIndex(where: { $0.id == item.id }) {
+                pendingOutgoingMedia[idx].state = .failed(error.localizedDescription)
+            }
+            appState.showToast("媒体发送失败：\(error.localizedDescription)")
+        }
+    }
+
+    private func saveMessageMediaToPhotos(_ msg: ChatMessage) {
+        let kind = (msg.media?.kind.lowercased() ?? msg.type.lowercased())
+        let waId = msg.waId.isEmpty ? msg.id : msg.waId
+        let diskKey = "wa_media_\(msg.account)_\(msg.chatId)_\(waId)"
+        let api = appState.api
         Task {
             do {
-                try await appState.api.sendMaterial(account: acc, to: cid, materialId: mat.id, caption: mat.caption)
-                appState.showToast("已发送素材「\(mat.title)」")
-                await loadMessages()
-                await appState.refreshAllChats()
+                let cached = try await MediaDiskCache.shared.fetchOrCache(
+                    cacheKey: diskKey,
+                    fallbackFileName: msg.media?.filename ?? "",
+                    fallbackMime: msg.media?.mime ?? ""
+                ) {
+                    try await api.fetchChatMediaWithMeta(account: msg.account, chatId: msg.chatId, messageId: waId)
+                }
+                let result: PhotoLibrarySaver.SaveResult
+                if kind == "video" {
+                    result = await PhotoLibrarySaver.saveVideo(fileURL: cached.fileURL)
+                } else {
+                    let fallback = MediaPreviewHelper.loadFullResolutionImage(at: cached.fileURL)
+                    result = await PhotoLibrarySaver.saveImage(fileURL: cached.fileURL, fallbackImage: fallback)
+                }
+                switch result {
+                case .saved:
+                    UINotificationFeedbackGenerator().notificationOccurred(.success)
+                    appState.showToast(kind == "video" ? "视频已保存到相册" : "图片已保存到相册")
+                case .denied:
+                    appState.showToast("请在系统设置中开启相册写入权限")
+                case let .failed(err):
+                    appState.showToast("保存失败：\(err)")
+                }
             } catch {
-                appState.showToast("素材发送失败：\(error.localizedDescription)")
+                appState.showToast("媒体下载失败：\(error.localizedDescription)")
             }
         }
     }
 
-    private func sendPickedPhoto(image: UIImage, caption: String) {
-        guard let bytes = image.jpegData(compressionQuality: 0.82) else {
-            appState.showToast("图片压缩失败")
-            return
-        }
-        let acc = currentChat.account
-        let cid = currentChat.chatId
-        let fname = "photo_\(Int(Date().timeIntervalSince1970)).jpg"
+    private func shareMessageMedia(_ msg: ChatMessage) {
+        let waId = msg.waId.isEmpty ? msg.id : msg.waId
+        let diskKey = "wa_media_\(msg.account)_\(msg.chatId)_\(waId)"
+        let api = appState.api
         Task {
             do {
-                try await appState.api.sendFile(account: acc, to: cid, fileName: fname, mimeType: "image/jpeg", bytes: bytes, caption: caption)
-                appState.showToast("已发送图片")
-                await loadMessages()
-                await appState.refreshAllChats()
+                let cached = try await MediaDiskCache.shared.fetchOrCache(
+                    cacheKey: diskKey,
+                    fallbackFileName: msg.media?.filename ?? "",
+                    fallbackMime: msg.media?.mime ?? ""
+                ) {
+                    try await api.fetchChatMediaWithMeta(account: msg.account, chatId: msg.chatId, messageId: waId)
+                }
+                activeShareURL = await MediaDiskCache.shared.exportShareableCopy(of: cached, displayName: msg.media?.filename ?? cached.fileName)
             } catch {
-                appState.showToast("图片发送失败：\(error.localizedDescription)")
+                appState.showToast("文件准备失败：\(error.localizedDescription)")
             }
         }
     }
@@ -1767,7 +2062,9 @@ private struct MessageBubbleRow: View {
     let isSearchHit: Bool
     let isActiveSearchHit: Bool
     let isMultiSelectMode: Bool
-    let onTapImage: (UIImage, String) -> Void
+    let onOpenMediaGallery: () -> Void
+    let onOpenVideo: (URL) -> Void
+    let onOpenDocument: (URL) -> Void
     let onTranscribeVoice: () -> Void
     let onReply: () -> Void
     let onOpenActionOverlay: () -> Void
@@ -1808,7 +2105,9 @@ private struct MessageBubbleRow: View {
                         showTranslation: showTranslation,
                         isSearchHit: isSearchHit,
                         isActiveSearchHit: isActiveSearchHit,
-                        onTapImage: onTapImage,
+                        onOpenMediaGallery: onOpenMediaGallery,
+                        onOpenVideo: onOpenVideo,
+                        onOpenDocument: onOpenDocument,
                         onTranscribeVoice: onTranscribeVoice
                     )
                     .onLongPressGesture(minimumDuration: 0.26) {
@@ -1873,14 +2172,16 @@ private struct MessageBubbleRow: View {
     }
 }
 
-/// Reusable hug-content WhatsApp bubble card (used both in chat stream AND floating focus overlay)
+/// Reusable WhatsApp Business iOS bubble card (hug-content text + edge-to-edge 262pt media cards)
 private struct MessageBubbleSurface: View {
     let message: ChatMessage
     let isGroup: Bool
     let showTranslation: Bool
     let isSearchHit: Bool
     let isActiveSearchHit: Bool
-    let onTapImage: (UIImage, String) -> Void
+    let onOpenMediaGallery: () -> Void
+    let onOpenVideo: (URL) -> Void
+    let onOpenDocument: (URL) -> Void
     let onTranscribeVoice: () -> Void
 
     @Environment(\.colorScheme) private var colorScheme
@@ -1888,8 +2189,153 @@ private struct MessageBubbleSurface: View {
     private var isOutgoing: Bool { message.side == "out" }
     private var isRevoked: Bool { message.status == "revoked" }
     private var mediaKind: String { message.media?.kind.lowercased() ?? message.type.lowercased() }
+    private var isStickerBubble: Bool { !isRevoked && mediaKind == "sticker" }
+    private var isVisualMediaBubble: Bool { !isRevoked && (mediaKind == "image" || mediaKind == "video") }
+    private var isDocumentBubble: Bool { !isRevoked && mediaKind == "document" }
+    private var hasCaptionBelow: Bool {
+        !message.text.isEmpty || (showTranslation && !message.translation.isEmpty)
+    }
 
     var body: some View {
+        Group {
+            if isStickerBubble {
+                VStack(alignment: isOutgoing ? .trailing : .leading, spacing: 4) {
+                    if isGroup && !isOutgoing && !message.senderName.isEmpty {
+                        Text(message.senderName)
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(WADeskTheme.primaryBlue)
+                            .padding(.horizontal, 6)
+                    }
+                    ChatMediaPhotoCard(
+                        message: message,
+                        isSticker: true,
+                        showOverlayFooter: true,
+                        onTapOpenGallery: onOpenMediaGallery
+                    )
+                }
+            } else if isVisualMediaBubble {
+                visualMediaBubbleBody
+            } else if isDocumentBubble {
+                documentBubbleBody
+            } else {
+                standardBubbleBody
+            }
+        }
+    }
+
+    /// 1:1 WhatsApp edge-to-edge photo/video card: tight 3.5pt bezel, 262pt locked column width, zero empty side voids.
+    private var visualMediaBubbleBody: some View {
+        VStack(alignment: .trailing, spacing: 0) {
+            if (isGroup && !isOutgoing && !message.senderName.isEmpty) || !message.quotedText.isEmpty {
+                VStack(alignment: .leading, spacing: 5) {
+                    if isGroup && !isOutgoing && !message.senderName.isEmpty {
+                        Text(message.senderName)
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(WADeskTheme.primaryBlue)
+                    }
+                    if !message.quotedText.isEmpty {
+                        quotedReplyStrip
+                    }
+                }
+                .frame(width: WhatsAppMediaLayout.cardWidth - 12, alignment: .leading)
+                .padding(.horizontal, 10)
+                .padding(.top, 7)
+                .padding(.bottom, 3)
+            }
+
+            Group {
+                if mediaKind == "video" {
+                    ChatMediaVideoCard(
+                        message: message,
+                        showOverlayFooter: !hasCaptionBelow,
+                        onOpenVideo: onOpenVideo
+                    )
+                } else {
+                    ChatMediaPhotoCard(
+                        message: message,
+                        isSticker: false,
+                        showOverlayFooter: !hasCaptionBelow,
+                        onTapOpenGallery: onOpenMediaGallery
+                    )
+                }
+            }
+            .padding(3.5)
+
+            if hasCaptionBelow {
+                VStack(alignment: .trailing, spacing: 5) {
+                    VStack(alignment: .leading, spacing: 6) {
+                        if !message.text.isEmpty {
+                            Text(message.text)
+                                .font(.body)
+                                .foregroundStyle(.primary)
+                                .fixedSize(horizontal: false, vertical: true)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                        if showTranslation && !message.translation.isEmpty {
+                            translationBlock(message.translation)
+                        }
+                    }
+                    footerTimestampRow
+                }
+                .frame(width: WhatsAppMediaLayout.cardWidth - 12, alignment: .leading)
+                .padding(.horizontal, 10)
+                .padding(.top, 5)
+                .padding(.bottom, 7)
+            }
+        }
+        .frame(width: WhatsAppMediaLayout.cardWidth + 7)
+        .background(bubbleBackground, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .overlay(bubbleStroke)
+    }
+
+    private var documentBubbleBody: some View {
+        VStack(alignment: .trailing, spacing: 5) {
+            if (isGroup && !isOutgoing && !message.senderName.isEmpty) || !message.quotedText.isEmpty {
+                VStack(alignment: .leading, spacing: 5) {
+                    if isGroup && !isOutgoing && !message.senderName.isEmpty {
+                        Text(message.senderName)
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(WADeskTheme.primaryBlue)
+                    }
+                    if !message.quotedText.isEmpty {
+                        quotedReplyStrip
+                    }
+                }
+                .frame(width: WhatsAppMediaLayout.cardWidth - 8, alignment: .leading)
+                .padding(.horizontal, 8)
+                .padding(.top, 6)
+            }
+
+            ChatMediaDocumentCard(message: message, onOpenDocument: onOpenDocument)
+                .padding(.horizontal, 4)
+                .padding(.top, 4)
+
+            if hasCaptionBelow {
+                VStack(alignment: .leading, spacing: 6) {
+                    if !message.text.isEmpty {
+                        Text(message.text)
+                            .font(.body)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                    if showTranslation && !message.translation.isEmpty {
+                        translationBlock(message.translation)
+                    }
+                }
+                .frame(width: WhatsAppMediaLayout.cardWidth - 12, alignment: .leading)
+                .padding(.horizontal, 10)
+            }
+
+            footerTimestampRow
+                .padding(.horizontal, 10)
+                .padding(.bottom, 7)
+        }
+        .frame(width: WhatsAppMediaLayout.cardWidth + 8)
+        .background(bubbleBackground, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .overlay(bubbleStroke)
+    }
+
+    private var standardBubbleBody: some View {
         VStack(alignment: .trailing, spacing: 4) {
             VStack(alignment: .leading, spacing: 6) {
                 if isGroup && !isOutgoing && !message.senderName.isEmpty {
@@ -1899,17 +2345,7 @@ private struct MessageBubbleSurface: View {
                 }
 
                 if !message.quotedText.isEmpty && !isRevoked {
-                    HStack(spacing: 6) {
-                        RoundedRectangle(cornerRadius: 1.5)
-                            .fill(WADeskTheme.waGreen)
-                            .frame(width: 2.5)
-                        Text(message.quotedText)
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                            .lineLimit(2)
-                    }
-                    .padding(6)
-                    .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 7))
+                    quotedReplyStrip
                 }
 
                 if isRevoked {
@@ -1918,110 +2354,80 @@ private struct MessageBubbleSurface: View {
                         Text("已撤回一条消息").font(.subheadline).italic()
                     }
                     .foregroundStyle(.secondary)
+                } else if mediaKind == "audio" || mediaKind == "voice" || message.type == "ptt" {
+                    VStack(alignment: .leading, spacing: 6) {
+                        ChatMediaVoiceCard(message: message, onTranscribeVoice: onTranscribeVoice)
+                        if !message.text.isEmpty {
+                            Text(message.text)
+                                .font(.subheadline)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                        if showTranslation && !message.translation.isEmpty {
+                            translationBlock(message.translation)
+                        }
+                    }
                 } else {
-                    bubbleContent
+                    if !message.text.isEmpty {
+                        Text(message.text)
+                            .font(.body)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    if showTranslation && !message.translation.isEmpty {
+                        translationBlock(message.translation)
+                    }
                 }
             }
             .frame(alignment: .leading)
 
-            // Compact bottom-right timestamp row (NO greedy Spacer -> short messages hug content naturally like WhatsApp!)
-            HStack(spacing: 4) {
-                if message.starred && !isRevoked {
-                    Image(systemName: "star.fill")
-                        .font(.system(size: 9))
-                        .foregroundStyle(WADeskTheme.warningAmber)
-                }
-                if message.edited && !isRevoked {
-                    Text("已编辑")
-                        .font(.system(size: 10))
-                        .foregroundStyle(.secondary)
-                }
-                Text(WADeskTheme.formatBubbleTime(message.timestampMs))
-                    .font(.system(size: 10).monospacedDigit())
-                    .foregroundStyle(.secondary)
-                if isOutgoing && !isRevoked {
-                    WhatsAppReceiptTickView(status: message.status, compact: false)
-                }
-            }
+            footerTimestampRow
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 8)
         .background(bubbleBackground, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: 16, style: .continuous)
-                .strokeBorder(
-                    isActiveSearchHit ? WADeskTheme.warningAmber : (isSearchHit ? WADeskTheme.primaryBlue.opacity(0.55) : Color.primary.opacity(0.06)),
-                    lineWidth: isActiveSearchHit ? 2 : (isSearchHit ? 1.2 : 0.5)
-                )
-        )
+        .overlay(bubbleStroke)
     }
 
-    @ViewBuilder
-    private var bubbleContent: some View {
-        if mediaKind == "audio" || mediaKind == "voice" || message.type == "ptt" {
-            VStack(alignment: .leading, spacing: 6) {
-                HStack(spacing: 8) {
-                    Image(systemName: "waveform.circle.fill")
-                        .font(.title2)
-                        .foregroundStyle(WADeskTheme.waGreen)
-                    Text("语音消息")
-                        .font(.subheadline.weight(.medium))
-                    Button("转文字") { onTranscribeVoice() }
-                        .font(.caption.weight(.semibold))
-                        .buttonStyle(.bordered)
-                        .tint(WADeskTheme.primaryBlue)
-                        .controlSize(.mini)
-                }
-                if !message.text.isEmpty {
-                    Text(message.text).font(.subheadline)
-                }
-                if showTranslation && !message.translation.isEmpty {
-                    translationBlock(message.translation)
-                }
+    private var quotedReplyStrip: some View {
+        HStack(spacing: 6) {
+            RoundedRectangle(cornerRadius: 1.5)
+                .fill(WADeskTheme.waGreen)
+                .frame(width: 2.5)
+            Text(message.quotedText)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .lineLimit(2)
+        }
+        .padding(6)
+        .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 7))
+    }
+
+    private var footerTimestampRow: some View {
+        HStack(spacing: 4) {
+            if message.starred && !isRevoked {
+                Image(systemName: "star.fill")
+                    .font(.system(size: 9))
+                    .foregroundStyle(WADeskTheme.warningAmber)
             }
-        } else if mediaKind == "image" || mediaKind == "sticker" {
-            VStack(alignment: .leading, spacing: 6) {
-                ChatMediaImageView(
-                    message: message,
-                    isSticker: mediaKind == "sticker",
-                    onTapImage: onTapImage
-                )
-                if !message.text.isEmpty {
-                    Text(message.text).font(.body)
-                }
-                if showTranslation && !message.translation.isEmpty {
-                    translationBlock(message.translation)
-                }
+            if message.edited && !isRevoked {
+                Text("已编辑")
+                    .font(.system(size: 10))
+                    .foregroundStyle(.secondary)
             }
-        } else if mediaKind == "video" || mediaKind == "document" {
-            VStack(alignment: .leading, spacing: 6) {
-                HStack(spacing: 8) {
-                    Image(systemName: mediaKind == "video" ? "video.fill" : "doc.fill")
-                        .font(.title3)
-                        .foregroundStyle(WADeskTheme.primaryBlue)
-                    VStack(alignment: .leading, spacing: 1) {
-                        Text(message.media?.filename.isEmpty == false ? message.media!.filename : (mediaKind == "video" ? "视频文件" : "文档附件"))
-                            .font(.subheadline.weight(.medium))
-                            .lineLimit(1)
-                        Text(mediaKind == "video" ? "点击查看视频" : "文件附件")
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
-                    }
-                }
-                .padding(8)
-                .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 8))
-                if !message.text.isEmpty { Text(message.text).font(.body) }
-            }
-        } else {
-            if !message.text.isEmpty {
-                Text(message.text)
-                    .font(.body)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-            if showTranslation && !message.translation.isEmpty {
-                translationBlock(message.translation)
+            Text(WADeskTheme.formatBubbleTime(message.timestampMs))
+                .font(.system(size: 10).monospacedDigit())
+                .foregroundStyle(.secondary)
+            if isOutgoing && !isRevoked {
+                WhatsAppReceiptTickView(status: message.status, compact: false)
             }
         }
+    }
+
+    private var bubbleStroke: some View {
+        RoundedRectangle(cornerRadius: 16, style: .continuous)
+            .strokeBorder(
+                isActiveSearchHit ? WADeskTheme.warningAmber : (isSearchHit ? WADeskTheme.primaryBlue.opacity(0.55) : Color.primary.opacity(0.06)),
+                lineWidth: isActiveSearchHit ? 2 : (isSearchHit ? 1.2 : 0.5)
+            )
     }
 
     private func translationBlock(_ text: String) -> some View {
@@ -2102,20 +2508,27 @@ private struct WhatsAppMessageActionOverlay: View {
     let onToggleStar: () -> Void
     let onEnterMultiSelect: () -> Void
     let onEdit: () -> Void
+    let onSaveMediaToPhotos: () -> Void
+    let onShareMedia: () -> Void
     let onDelete: () -> Void
 
     @Environment(\.colorScheme) private var colorScheme
     @State private var appeared = false
 
     private var isOutgoing: Bool { message.side == "out" }
+    private var mediaKind: String { message.media?.kind.lowercased() ?? message.type.lowercased() }
+    private var canSaveToPhotos: Bool { mediaKind == "image" || mediaKind == "sticker" || mediaKind == "video" }
+    private var canShareMedia: Bool { canSaveToPhotos || mediaKind == "document" }
     private let quickEmojis = ["👍", "❤️", "😂", "😮", "😢", "🙏"]
     private let extraEmojis = ["🔥", "🎉", "💯", "🤝", "✅", "👌", "😍", "🤔", "👏", "📦", "✨", "💪"]
 
     private var visibleMenuRowCount: Int {
         var count = 5 // 回复, 转发, 星标, 多选, 删除
+        if canSaveToPhotos { count += 1 }
+        if canShareMedia { count += 1 }
         if !message.text.isEmpty { count += 1 } // 复制原文
         if !message.translation.isEmpty || !message.text.isEmpty { count += 1 } // 复制译文 or 翻译此条
-        if isOutgoing { count += 1 } // 编辑
+        if isOutgoing && !message.text.isEmpty { count += 1 } // 编辑
         return count
     }
 
@@ -2277,15 +2690,24 @@ private struct WhatsAppMessageActionOverlay: View {
             showTranslation: showTranslation,
             isSearchHit: false,
             isActiveSearchHit: false,
-            onTapImage: { _, _ in },
+            onOpenMediaGallery: {},
+            onOpenVideo: { _ in },
+            onOpenDocument: { _ in },
             onTranscribeVoice: {}
         )
+        .allowsHitTesting(false)
     }
 
     private var actionMenuCard: some View {
         VStack(spacing: 1) {
             menuRow("回复", icon: "arrowshape.turn.up.left", action: onReply)
             menuRow("转发", icon: "arrowshape.turn.up.right", action: onForward)
+            if canSaveToPhotos {
+                menuRow(mediaKind == "video" ? "保存视频到相册" : "保存图片到相册", icon: "square.and.arrow.down", action: onSaveMediaToPhotos)
+            }
+            if canShareMedia {
+                menuRow("分享 / 存到文件", icon: "square.and.arrow.up", action: onShareMedia)
+            }
             if !message.text.isEmpty {
                 menuRow("复制原文", icon: "doc.on.doc", action: onCopyOriginal)
             }
@@ -2296,7 +2718,7 @@ private struct WhatsAppMessageActionOverlay: View {
             }
             menuRow(message.starred ? "取消星标" : "星标", icon: message.starred ? "star.slash" : "star", action: onToggleStar)
             menuRow("多选", icon: "checkmark.circle", action: onEnterMultiSelect)
-            if isOutgoing {
+            if isOutgoing && !message.text.isEmpty {
                 menuRow("编辑", icon: "pencil", action: onEdit)
             }
 
@@ -2309,7 +2731,7 @@ private struct WhatsAppMessageActionOverlay: View {
             menuRow("删除", icon: "trash", isDestructive: true, action: onDelete)
         }
         .padding(.vertical, 8)
-        .frame(width: 224)
+        .frame(width: 232)
         .modifier(LiquidGlassSurface(shape: RoundedRectangle(cornerRadius: 26, style: .continuous), interactive: false))
         .shadow(color: .black.opacity(colorScheme == .dark ? 0.34 : 0.16), radius: 22, y: 10)
     }
@@ -2333,64 +2755,5 @@ private struct WhatsAppMessageActionOverlay: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(GlassMenuRowButtonStyle())
-    }
-}
-
-/// Renders local snapshot images immediately and seamlessly fetches online `/api/wa/media` images with downsampled NSCache.
-private struct ChatMediaImageView: View {
-    @Environment(AppState.self) private var appState
-    let message: ChatMessage
-    let isSticker: Bool
-    let onTapImage: (UIImage, String) -> Void
-
-    @State private var remoteImage: UIImage?
-    @State private var loading = false
-
-    private var localImg: UIImage? {
-        LocalMediaResolver.loadMediaImage(relativePath: message.media?.filename, maxPixelSize: 720)
-    }
-
-    var body: some View {
-        let displayImg = localImg ?? remoteImage
-        Group {
-            if let img = displayImg {
-                Button {
-                    if let fullLocal = LocalMediaResolver.loadMediaImage(relativePath: message.media?.filename, maxPixelSize: 1600) {
-                        onTapImage(fullLocal, message.text)
-                    } else {
-                        onTapImage(img, message.text)
-                    }
-                } label: {
-                    Image(uiImage: img)
-                        .resizable()
-                        .scaledToFit()
-                        .frame(maxWidth: isSticker ? 130 : 230, maxHeight: 240)
-                        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-                }
-                .buttonStyle(.plain)
-            } else {
-                HStack(spacing: 8) {
-                    if loading {
-                        ProgressView().controlSize(.small)
-                    } else {
-                        Image(systemName: "photo.fill").font(.title3).foregroundStyle(WADeskTheme.waGreen)
-                    }
-                    Text(message.media?.filename.isEmpty == false ? message.media!.filename : "图片消息").font(.caption)
-                }
-                .padding(8)
-                .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 8))
-            }
-        }
-        .task(id: message.id) {
-            guard localImg == nil, remoteImage == nil else { return }
-            let msgId = message.waId.isEmpty ? message.id : message.waId
-            guard !message.account.isEmpty, !message.chatId.isEmpty, !msgId.isEmpty else { return }
-            loading = true
-            defer { loading = false }
-            let cacheKey = "wa_media_\(message.account)_\(message.chatId)_\(msgId)@720"
-            remoteImage = await appState.fetchRemoteImage(cacheKey: cacheKey, maxPixelSize: 720) {
-                try await appState.api.fetchChatMedia(account: message.account, chatId: message.chatId, messageId: msgId)
-            }
-        }
     }
 }

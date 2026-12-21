@@ -1,3 +1,4 @@
+import AVFoundation
 import UIKit
 import XCTest
 @testable import WADeskSCRM
@@ -442,5 +443,135 @@ final class MobileAPITests: XCTestCase {
         XCTAssertLessThanOrEqual(max(down.size.width * down.scale, down.size.height * down.scale), 151)
         XCTAssertTrue(LocalMediaResolver.cachedImage(forKey: "test_remote_k1") === down)
         LocalMediaResolver.clearImageCache()
+    }
+
+    func testWhatsAppMediaLayoutClampsLongVerticalImagesCleanly() {
+        // Tall vertical warehouse packing sheet (1080 x 3600) MUST fill full 262pt width (not shrink to skinny strip!)
+        let longSheet = WhatsAppMediaLayout.displaySize(for: CGSize(width: 1080, height: 3600))
+        XCTAssertEqual(longSheet.width, WhatsAppMediaLayout.cardWidth)
+        XCTAssertEqual(longSheet.height, WhatsAppMediaLayout.maxCardHeight)
+        XCTAssertTrue(longSheet.isLongImage)
+
+        // Square photo -> 262 x 262, not long image
+        let square = WhatsAppMediaLayout.displaySize(for: CGSize(width: 1000, height: 1000))
+        XCTAssertEqual(square.width, 262)
+        XCTAssertEqual(square.height, 262)
+        XCTAssertFalse(square.isLongImage)
+
+        // Wide 16:9 photo -> clamped cleanly at min height 148
+        let wide = WhatsAppMediaLayout.displaySize(for: CGSize(width: 1920, height: 1080))
+        XCTAssertEqual(wide.width, 262)
+        XCTAssertGreaterThanOrEqual(wide.height, WhatsAppMediaLayout.minCardHeight)
+        XCTAssertFalse(wide.isLongImage)
+
+        // Unknown / loading placeholder
+        let loading = WhatsAppMediaLayout.displaySize(for: nil)
+        XCTAssertEqual(loading.width, WhatsAppMediaLayout.cardWidth)
+        XCTAssertEqual(loading.height, WhatsAppMediaLayout.defaultPlaceholderHeight)
+    }
+
+    func testMediaTranscoderAndDiskCache() async throws {
+        // 1. Tall vertical screenshot preserves horizontal legibility (short edge <= 1440, long edge <= 4096)
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1.0
+        let renderer = UIGraphicsImageRenderer(size: CGSize(width: 900, height: 2800), format: format)
+        let tallImg = renderer.image { ctx in
+            UIColor.white.setFill()
+            ctx.fill(CGRect(x: 0, y: 0, width: 900, height: 2800))
+        }
+        let prepared = try XCTUnwrap(MediaTranscoder.prepareImage(tallImg, preferredName: "packing_sheet.HEIC"))
+        XCTAssertEqual(prepared.mimeType, "image/jpeg")
+        XCTAssertEqual(prepared.fileName, "packing_sheet.jpg")
+        XCTAssertFalse(prepared.data.isEmpty)
+        let decoded = try XCTUnwrap(UIImage(data: prepared.data))
+        XCTAssertGreaterThanOrEqual(decoded.size.width * decoded.scale, 899)
+
+        // 2. H.264 vs HEVC MP4 detection matches OpenWA's SEND_VIDEO_KINDS / SEND_VIDEO_OTHER
+        var h264Header = Data([0x00, 0x00, 0x00, 0x18, 0x66, 0x74, 0x79, 0x70])
+        h264Header.append(contentsOf: "isom".utf8)
+        h264Header.append(contentsOf: "avc1xxxx".utf8)
+        XCTAssertTrue(MediaTranscoder.isWhatsAppCompatibleH264MP4(h264Header))
+
+        var hevcHeader = Data([0x00, 0x00, 0x00, 0x18, 0x66, 0x74, 0x79, 0x70])
+        hevcHeader.append(contentsOf: "isom".utf8)
+        hevcHeader.append(contentsOf: "hvc1xxxx".utf8)
+        XCTAssertFalse(MediaTranscoder.isWhatsAppCompatibleH264MP4(hevcHeader))
+
+        // 3. Disk cache stores and resolves extension cleanly
+        let key = "unit_test_media_\(UUID().uuidString)"
+        let stored = try await MediaDiskCache.shared.storeLocalData(
+            cacheKey: key,
+            data: prepared.data,
+            contentType: "image/jpeg",
+            fileName: "sheet.jpg"
+        )
+        XCTAssertEqual(stored.fileURL.pathExtension, "jpg")
+        let hit = await MediaDiskCache.shared.existingFile(cacheKey: key)
+        XCTAssertEqual(hit?.fileURL, stored.fileURL)
+        try? FileManager.default.removeItem(at: stored.fileURL)
+    }
+
+    func testOggOpusToCAFRemuxerInitializesNativeAVAudioPlayer() throws {
+        // Synthesize minimal valid Ogg/Opus stream (Page 0: OpusHead, Page 1: OpusTags, Page 2: 3 silent 20ms Opus frames)
+        func makeOggPage(packets: [Data], headerType: UInt8, seq: UInt32) -> Data {
+            var segTable = Data()
+            var body = Data()
+            for pkt in packets {
+                var rem = pkt.count
+                while rem >= 255 {
+                    segTable.append(255)
+                    rem -= 255
+                }
+                segTable.append(UInt8(rem))
+                body.append(pkt)
+            }
+            var page = Data()
+            page.append(contentsOf: [0x4F, 0x67, 0x67, 0x53]) // 'OggS'
+            page.append(0) // version
+            page.append(headerType)
+            page.append(contentsOf: [UInt8](repeating: 0, count: 8)) // granule
+            page.append(contentsOf: [0x01, 0x00, 0x00, 0x00]) // serial
+            var seqLE = seq.littleEndian
+            withUnsafeBytes(of: &seqLE) { page.append(contentsOf: $0) }
+            page.append(contentsOf: [0x00, 0x00, 0x00, 0x00]) // crc placeholder
+            page.append(UInt8(segTable.count))
+            page.append(segTable)
+            page.append(body)
+            return page
+        }
+
+        var opusHead = Data("OpusHead".utf8)
+        opusHead.append(contentsOf: [
+            0x01,       // version
+            0x01,       // mono
+            0x38, 0x01, // pre-skip = 312
+            0x80, 0xBB, 0x00, 0x00, // 48000 Hz
+            0x00, 0x00, // output gain
+            0x00,       // channel mapping family 0
+        ])
+        var opusTags = Data("OpusTags".utf8)
+        opusTags.append(contentsOf: [0x04, 0x00, 0x00, 0x00])
+        opusTags.append(contentsOf: "test".utf8)
+        opusTags.append(contentsOf: [0x00, 0x00, 0x00, 0x00])
+
+        // RFC 6716 valid 20ms SILK-only mono silence packet (TOC 0x08 -> config 1 = 20ms, code 0 = 1 frame)
+        let silentFrame = Data([0x08, 0x0B, 0xE4])
+        var ogg = Data()
+        ogg.append(makeOggPage(packets: [opusHead], headerType: 0x02, seq: 0))
+        ogg.append(makeOggPage(packets: [opusTags], headerType: 0x00, seq: 1))
+        ogg.append(makeOggPage(packets: [silentFrame, silentFrame, silentFrame], headerType: 0x04, seq: 2))
+
+        XCTAssertTrue(OggOpusToCAFRemuxer.isOggContainer(ogg))
+        let parsed = try XCTUnwrap(OggOpusToCAFRemuxer.parseOggOpus(ogg))
+        XCTAssertEqual(parsed.channels, 1)
+        XCTAssertEqual(parsed.preSkip, 312)
+        XCTAssertEqual(parsed.packets.count, 3)
+        XCTAssertEqual(parsed.framesPerPacket, 960)
+
+        let caf = try XCTUnwrap(OggOpusToCAFRemuxer.remux(ogg))
+        XCTAssertEqual(String(data: caf.subdata(in: 0 ..< 4), encoding: .ascii), "caff")
+        // Verify Apple's real CoreAudio AVAudioPlayer accepts the remuxed CAF Opus stream cleanly!
+        let player = try AVAudioPlayer(data: caf, fileTypeHint: AVFileType.caf.rawValue)
+        XCTAssertGreaterThan(player.duration, 0)
     }
 }

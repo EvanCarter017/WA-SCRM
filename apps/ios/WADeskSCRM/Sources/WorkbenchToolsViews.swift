@@ -420,8 +420,15 @@ struct MaterialsManagerView: View {
     @State private var newGroupZone = "public"
     @State private var editingMaterial: MaterialAssetItem?
     @State private var sendingMaterial: MaterialAssetItem?
-    @State private var lightboxImage: UIImage?
-    @State private var lightboxCaption = ""
+    @State private var pendingSendTarget: ChatSummary?
+    @State private var stagedSendItems: [StagedSendMedia] = []
+    @State private var showSendPreview = false
+    @State private var galleryItems: [GalleryMediaItem] = []
+    @State private var galleryInitialIndex = 0
+    @State private var showGallery = false
+    @State private var previewVideoURL: URL?
+    @State private var previewQuickLookURL: URL?
+    @State private var loadingPreviewId: String?
 
     private var visibleGroups: [LibraryGroupItem] {
         let _ = appState.storeRevision
@@ -623,17 +630,47 @@ struct MaterialsManagerView: View {
         }
         .sheet(item: $sendingMaterial) { mat in
             CustomerTargetPickerSheet(title: "选择客户发送素材") { target in
-                let acc = target.account
-                let cid = target.chatId
-                let matId = mat.id
-                let cap = mat.caption
-                appState.runOnlineSync("发送素材") {
-                    try await appState.api.sendMaterial(account: acc, to: cid, materialId: matId, caption: cap)
-                    await appState.refreshAllChats()
-                }
                 sendingMaterial = nil
-                appState.showToast("已发送「\(mat.title)」给 \(target.name)")
-                appState.openChatFromPush(target.chatId)
+                pendingSendTarget = target
+                stagedSendItems = [StagedSendMedia(source: .material(mat), caption: mat.caption)]
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
+                    showSendPreview = true
+                }
+            }
+        }
+        .fullScreenCover(isPresented: $showSendPreview) {
+            if let target = pendingSendTarget {
+                MediaSendPreviewSheet(
+                    recipientName: target.name,
+                    targetLanguage: target.effectiveTargetLanguage,
+                    stagedItems: $stagedSendItems,
+                    onSend: { items in
+                        showSendPreview = false
+                        stagedSendItems = []
+                        let acc = target.account
+                        let cid = target.chatId
+                        let targetName = target.name
+                        appState.runOnlineSync("发送素材") {
+                            for item in items {
+                                if case let .material(mat) = item.source {
+                                    try await appState.api.sendMaterial(
+                                        account: acc,
+                                        to: cid,
+                                        materialId: mat.id,
+                                        caption: item.caption.trimmingCharacters(in: .whitespacesAndNewlines)
+                                    )
+                                }
+                            }
+                            await appState.refreshAllChats()
+                        }
+                        appState.showToast("已发送素材给 \(targetName)")
+                        appState.openChatFromPush(cid)
+                    },
+                    onCancel: {
+                        showSendPreview = false
+                        stagedSendItems = []
+                    }
+                )
             }
         }
         .alert("新建素材分组", isPresented: $showCreateGroupAlert) {
@@ -653,25 +690,71 @@ struct MaterialsManagerView: View {
             }
             Button("取消", role: .cancel) {}
         }
-        .fullScreenCover(isPresented: Binding(
-            get: { lightboxImage != nil },
-            set: { if !$0 { lightboxImage = nil } }
-        )) {
-            if let img = lightboxImage {
-                ImageLightboxView(image: img, caption: lightboxCaption) { lightboxImage = nil }
+        .fullScreenCover(isPresented: $showGallery) {
+            MediaGalleryViewer(items: galleryItems, initialIndex: galleryInitialIndex) {
+                showGallery = false
+            }
+        }
+        .fullScreenCover(isPresented: Binding(get: { previewVideoURL != nil }, set: { if !$0 { previewVideoURL = nil } })) {
+            if let u = previewVideoURL {
+                NativeVideoPlayerSheet(videoURL: u) { previewVideoURL = nil }
+            }
+        }
+        .sheet(isPresented: Binding(get: { previewQuickLookURL != nil }, set: { if !$0 { previewQuickLookURL = nil } })) {
+            if let u = previewQuickLookURL {
+                NativeQuickLookPreview(fileURL: u) { previewQuickLookURL = nil }
+                    .ignoresSafeArea()
             }
         }
     }
 
     @ViewBuilder
     private func materialThumbnail(_ mat: MaterialAssetItem) -> some View {
-        RemoteMaterialThumbnailView(
-            material: mat,
-            iconName: iconName(mat.kind),
-            iconColor: iconColor(mat.kind)
-        ) { fullImg in
-            lightboxImage = fullImg
-            lightboxCaption = mat.title
+        Button {
+            openMaterialPreview(mat)
+        } label: {
+            ZStack {
+                CachedMaterialThumbView(material: mat, size: 58)
+                if loadingPreviewId == mat.id {
+                    RoundedRectangle(cornerRadius: 9, style: .continuous)
+                        .fill(Color.black.opacity(0.42))
+                        .frame(width: 58, height: 58)
+                    ProgressView().controlSize(.small).tint(.white)
+                }
+            }
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func openMaterialPreview(_ mat: MaterialAssetItem) {
+        if mat.kind == "image" {
+            let visual = filteredMaterials.filter { $0.kind == "image" || $0.kind == "video" }
+            galleryItems = visual.map { GalleryMediaItem.fromMaterial($0) }
+            galleryInitialIndex = visual.firstIndex(where: { $0.id == mat.id }) ?? 0
+            showGallery = true
+            return
+        }
+        guard loadingPreviewId == nil else { return }
+        loadingPreviewId = mat.id
+        let api = appState.api
+        Task {
+            defer { loadingPreviewId = nil }
+            do {
+                let cached = try await MediaDiskCache.shared.fetchOrCache(
+                    cacheKey: "mat_full_\(mat.id)",
+                    fallbackFileName: mat.fileName,
+                    fallbackMime: ""
+                ) {
+                    try await api.fetchMaterialFileWithMeta(materialId: mat.id, thumb: false)
+                }
+                if mat.kind == "video" {
+                    previewVideoURL = cached.fileURL
+                } else {
+                    previewQuickLookURL = await MediaDiskCache.shared.exportShareableCopy(of: cached, displayName: mat.fileName)
+                }
+            } catch {
+                appState.showToast("素材加载失败：\(error.localizedDescription)")
+            }
         }
     }
 
@@ -719,28 +802,38 @@ private struct MaterialUploadSheet: View {
     @State private var caption = ""
     @State private var pickedPhotoItem: PhotosPickerItem?
     @State private var pickedImage: UIImage?
+    @State private var showCameraPicker = false
     @State private var showFileImporter = false
     @State private var importedFileName = ""
     @State private var importedFileSize = ""
     @State private var importedKind = "image"
     @State private var importedFileData: Data?
     @State private var importedFileMime = "application/octet-stream"
+    @State private var isPreparingFile = false
+    @State private var prepareError: String?
 
     private var groupsInZone: [LibraryGroupItem] {
         appState.mockStore.materialGroups.filter { $0.zone == zone }
     }
 
     private var hasSelectedFile: Bool {
-        pickedImage != nil || !importedFileName.isEmpty
+        pickedImage != nil || (importedFileData != nil && !importedFileName.isEmpty)
     }
 
     var body: some View {
         NavigationStack {
             Form {
-                Section("选择来源（相册实拍或手机文件）") {
-                    PhotosPicker(selection: $pickedPhotoItem, matching: .images) {
-                        Label("从手机相册选择实拍图片", systemImage: "photo.on.rectangle.angled")
+                Section("选择来源（相册实拍、现场拍摄或手机文件）") {
+                    PhotosPicker(selection: $pickedPhotoItem, matching: .any(of: [.images, .videos])) {
+                        Label("从手机相册选择图片 / 视频", systemImage: "photo.on.rectangle.angled")
                             .foregroundStyle(WADeskTheme.primaryBlue)
+                    }
+
+                    Button {
+                        showCameraPicker = true
+                    } label: {
+                        Label("现场拍照 / 录像入库", systemImage: "camera.fill")
+                            .foregroundStyle(Color(red: 234/255, green: 88/255, blue: 12/255))
                     }
 
                     Button {
@@ -748,6 +841,21 @@ private struct MaterialUploadSheet: View {
                     } label: {
                         Label("从手机「文件」选择 PDF / 视频 / 文档", systemImage: "doc.badge.plus")
                             .foregroundStyle(WADeskTheme.waGreen)
+                    }
+
+                    if isPreparingFile {
+                        HStack(spacing: 10) {
+                            ProgressView().controlSize(.small)
+                            Text("正在优化格式（转 JPEG / H.264 MP4）…")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+
+                    if let prepareError {
+                        Text(prepareError)
+                            .font(.caption)
+                            .foregroundStyle(WADeskTheme.dangerRed)
                     }
 
                     if let img = pickedImage {
@@ -758,9 +866,10 @@ private struct MaterialUploadSheet: View {
                                 .frame(width: 64, height: 64)
                                 .clipShape(RoundedRectangle(cornerRadius: 8))
                             VStack(alignment: .leading, spacing: 3) {
-                                Text("已选相册图片").font(.subheadline.weight(.semibold))
-                                Text(importedFileSize.isEmpty ? "自动压缩并生成缩略图" : importedFileSize)
+                                Text(importedKind == "video" ? "已选视频（H.264 MP4）" : "已选图片（JPEG）").font(.subheadline.weight(.semibold))
+                                Text(importedFileSize.isEmpty ? "自动优化体积与格式" : "\(importedFileName) · \(importedFileSize)")
                                     .font(.caption).foregroundStyle(.secondary)
+                                    .lineLimit(2)
                             }
                         }
                     } else if !importedFileName.isEmpty {
@@ -807,7 +916,7 @@ private struct MaterialUploadSheet: View {
                         var fName = importedFileName
                         var uploadBytes = importedFileData
                         var mime = importedFileMime
-                        if let img = pickedImage {
+                        if let img = pickedImage, importedKind == "image" {
                             relPath = LocalMediaResolver.saveTemporaryPhoto(img) ?? ""
                             if fName.isEmpty { fName = "photo_\(Int(Date().timeIntervalSince1970)).jpg" }
                             if uploadBytes == nil { uploadBytes = img.jpegData(compressionQuality: 0.85) }
@@ -846,42 +955,111 @@ private struct MaterialUploadSheet: View {
                         dismiss()
                     }
                     .fontWeight(.semibold)
-                    .disabled(title.trimmingCharacters(in: .whitespaces).isEmpty || !hasSelectedFile)
+                    .disabled(title.trimmingCharacters(in: .whitespaces).isEmpty || !hasSelectedFile || isPreparingFile)
                 }
             }
             .onChange(of: pickedPhotoItem) { _, newItem in
+                guard let newItem else { return }
                 Task {
-                    if let data = try? await newItem?.loadTransferable(type: Data.self),
-                       let uiImg = UIImage(data: data) {
-                        pickedImage = uiImg
-                        importedFileData = data
-                        importedFileMime = "image/jpeg"
-                        importedKind = "image"
-                        importedFileName = "album_\(Int(Date().timeIntervalSince1970)).jpg"
-                        importedFileSize = ByteCountFormatter.string(fromByteCount: Int64(data.count), countStyle: .file)
-                        if title.isEmpty { title = "手机实拍图 \(WADeskTheme.formatBubbleTime(Int64(Date().timeIntervalSince1970 * 1000)))" }
+                    isPreparingFile = true
+                    prepareError = nil
+                    defer { isPreparingFile = false }
+                    let isMovie = newItem.supportedContentTypes.contains(where: { $0.conforms(to: .movie) || $0.conforms(to: .video) })
+                    if isMovie, let movie = try? await newItem.loadTransferable(type: PickedMovieFile.self) {
+                        await prepareVideoAsset(url: movie.url, defaultTitle: "实拍视频 \(WADeskTheme.formatBubbleTime(Int64(Date().timeIntervalSince1970 * 1000)))")
+                    } else if let data = try? await newItem.loadTransferable(type: Data.self),
+                              let uiImg = UIImage(data: data) {
+                        await prepareImageAsset(uiImg, defaultTitle: "手机实拍图 \(WADeskTheme.formatBubbleTime(Int64(Date().timeIntervalSince1970 * 1000)))")
                     }
                 }
             }
+            .fullScreenCover(isPresented: $showCameraPicker) {
+                NativeCameraPicker(allowVideo: true) { result in
+                    showCameraPicker = false
+                    Task {
+                        isPreparingFile = true
+                        prepareError = nil
+                        defer { isPreparingFile = false }
+                        switch result {
+                        case let .photo(img):
+                            await prepareImageAsset(img, defaultTitle: "现场实拍 \(WADeskTheme.formatBubbleTime(Int64(Date().timeIntervalSince1970 * 1000)))")
+                        case let .video(url):
+                            await prepareVideoAsset(url: url, defaultTitle: "现场视频 \(WADeskTheme.formatBubbleTime(Int64(Date().timeIntervalSince1970 * 1000)))")
+                        }
+                    }
+                } onCancel: {
+                    showCameraPicker = false
+                }
+                .ignoresSafeArea()
+            }
             .fileImporter(isPresented: $showFileImporter, allowedContentTypes: [.pdf, .image, .movie, .data]) { result in
                 if case let .success(url) = result {
-                    pickedImage = nil
-                    let scoped = url.startAccessingSecurityScopedResource()
-                    defer { if scoped { url.stopAccessingSecurityScopedResource() } }
-                    importedFileData = try? Data(contentsOf: url)
-                    importedFileName = url.lastPathComponent
-                    let ext = url.pathExtension.lowercased()
-                    importedKind = ["mp4", "mov", "webm"].contains(ext) ? "video" : (ext == "pdf" ? "pdf" : (["jpg", "jpeg", "png", "webp"].contains(ext) ? "image" : "document"))
-                    importedFileMime = ext == "pdf" ? "application/pdf" : (["mp4", "mov"].contains(ext) ? "video/mp4" : (ext == "png" ? "image/png" : (["jpg", "jpeg"].contains(ext) ? "image/jpeg" : "application/octet-stream")))
-                    let bytes = Int64(importedFileData?.count ?? 0)
-                    importedFileSize = ByteCountFormatter.string(fromByteCount: bytes > 0 ? bytes : 256_000, countStyle: .file)
-                    if title.isEmpty { title = url.deletingPathExtension().lastPathComponent }
+                    Task {
+                        isPreparingFile = true
+                        prepareError = nil
+                        defer { isPreparingFile = false }
+                        let scoped = url.startAccessingSecurityScopedResource()
+                        defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+                        let ext = url.pathExtension.lowercased()
+                        if ["jpg", "jpeg", "png", "webp", "heic"].contains(ext), let img = UIImage(contentsOfFile: url.path) {
+                            await prepareImageAsset(img, defaultTitle: url.deletingPathExtension().lastPathComponent)
+                        } else if ["mp4", "mov", "m4v"].contains(ext) {
+                            let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("imp_mat_\(UUID().uuidString.prefix(8)).\(ext)")
+                            try? FileManager.default.removeItem(at: tmp)
+                            if (try? FileManager.default.copyItem(at: url, to: tmp)) != nil {
+                                await prepareVideoAsset(url: tmp, defaultTitle: url.deletingPathExtension().lastPathComponent)
+                            }
+                        } else {
+                            pickedImage = nil
+                            let data = try? Data(contentsOf: url)
+                            importedFileData = data
+                            importedFileName = url.lastPathComponent
+                            importedKind = ext == "pdf" ? "pdf" : "document"
+                            importedFileMime = MediaDiskCache.mimeType(forExtension: ext)
+                            let bytes = Int64(data?.count ?? 0)
+                            importedFileSize = ByteCountFormatter.string(fromByteCount: max(0, bytes), countStyle: .file)
+                            if title.isEmpty { title = url.deletingPathExtension().lastPathComponent }
+                        }
+                    }
                 }
             }
             .onAppear {
                 zone = defaultZone
                 groupId = defaultGroupId.isEmpty ? (appState.mockStore.materialGroups.first(where: { $0.zone == defaultZone })?.id ?? "") : defaultGroupId
             }
+        }
+    }
+
+    private func prepareImageAsset(_ img: UIImage, defaultTitle: String) async {
+        let prepared = await Task.detached(priority: .userInitiated) {
+            MediaTranscoder.prepareImage(img)
+        }.value
+        guard let prepared else {
+            prepareError = "图片优化失败，请换一张重试"
+            return
+        }
+        pickedImage = img
+        importedFileData = prepared.data
+        importedFileMime = prepared.mimeType
+        importedKind = "image"
+        importedFileName = prepared.fileName
+        importedFileSize = ByteCountFormatter.string(fromByteCount: Int64(prepared.data.count), countStyle: .file)
+        if title.isEmpty { title = defaultTitle }
+    }
+
+    private func prepareVideoAsset(url: URL, defaultTitle: String) async {
+        do {
+            let prepared = try await MediaTranscoder.prepareVideo(sourceURL: url)
+            let meta = await MediaPreviewHelper.extractVideoPosterAndDuration(at: url)
+            pickedImage = meta.poster
+            importedFileData = prepared.data
+            importedFileMime = prepared.mimeType
+            importedKind = "video"
+            importedFileName = prepared.fileName
+            importedFileSize = ByteCountFormatter.string(fromByteCount: Int64(prepared.data.count), countStyle: .file)
+            if title.isEmpty { title = defaultTitle }
+        } catch {
+            prepareError = error.localizedDescription
         }
     }
 }
@@ -1554,65 +1732,6 @@ struct CustomerTargetPickerSheet: View {
             .searchable(text: $query, prompt: "搜索客户姓名、手机号或群名")
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) { Button("取消") { dismiss() } }
-            }
-        }
-    }
-}
-
-/// Renders local material thumbnails immediately and fetches `/api/site/materials/file?thumb=1` when online.
-private struct RemoteMaterialThumbnailView: View {
-    @Environment(AppState.self) private var appState
-    let material: MaterialAssetItem
-    let iconName: String
-    let iconColor: Color
-    let onOpenLightbox: (UIImage) -> Void
-
-    @State private var remoteThumb: UIImage?
-
-    private var localThumb: UIImage? {
-        LocalMediaResolver.loadMediaImage(relativePath: material.localRelativePath, maxPixelSize: 180)
-    }
-
-    var body: some View {
-        let displayImg = localThumb ?? remoteThumb
-        Group {
-            if let img = displayImg {
-                Button {
-                    if let fullLocal = LocalMediaResolver.loadMediaImage(relativePath: material.localRelativePath, maxPixelSize: 1600) {
-                        onOpenLightbox(fullLocal)
-                    } else {
-                        Task {
-                            let fullKey = "mat_full_\(material.id)@1600"
-                            let full = await appState.fetchRemoteImage(cacheKey: fullKey, maxPixelSize: 1600) {
-                                try await appState.api.fetchMaterialFile(materialId: material.id, thumb: false)
-                            }
-                            onOpenLightbox(full ?? img)
-                        }
-                    }
-                } label: {
-                    Image(uiImage: img)
-                        .resizable()
-                        .scaledToFill()
-                        .frame(width: 58, height: 58)
-                        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-                }
-                .buttonStyle(.plain)
-            } else {
-                ZStack {
-                    RoundedRectangle(cornerRadius: 10, style: .continuous)
-                        .fill(iconColor.opacity(0.14))
-                        .frame(width: 58, height: 58)
-                    Image(systemName: iconName)
-                        .font(.title2)
-                        .foregroundStyle(iconColor)
-                }
-            }
-        }
-        .task(id: material.id) {
-            guard localThumb == nil, remoteThumb == nil, material.kind == "image" else { return }
-            let cacheKey = "mat_thumb_\(material.id)@180"
-            remoteThumb = await appState.fetchRemoteImage(cacheKey: cacheKey, maxPixelSize: 180) {
-                try await appState.api.fetchMaterialFile(materialId: material.id, thumb: true)
             }
         }
     }
