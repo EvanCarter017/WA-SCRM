@@ -836,13 +836,14 @@ private struct CustomerMediaGridTile: View {
                 return
             }
             let api = appState.api
-            if let cached = try? await MediaDiskCache.shared.fetchOrCache(
+            let cached = try? await MediaDiskCache.shared.fetchOrCache(
                 cacheKey: diskKey,
                 fallbackFileName: message.media?.filename ?? "",
                 fallbackMime: message.media?.mime ?? ""
             ) {
                 try await api.fetchChatMediaWithMeta(account: message.account, chatId: message.chatId, messageId: waId)
-            } {
+            }
+            if let cached {
                 let img = await Task.detached(priority: .utility) {
                     LocalMediaResolver.downsampleImage(at: cached.fileURL, maxPixelSize: 320)
                 }.value

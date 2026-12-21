@@ -653,13 +653,14 @@ struct MediaSendPreviewSheet: View {
             .task(id: mat.id) {
                 guard mat.kind == "image", materialPreviewImages[mat.id] == nil else { return }
                 let api = appState.api
-                if let cached = try? await MediaDiskCache.shared.fetchOrCache(
+                let cached = try? await MediaDiskCache.shared.fetchOrCache(
                     cacheKey: "mat_full_\(mat.id)",
                     fallbackFileName: mat.fileName,
                     fallbackMime: "image/jpeg"
                 ) {
                     try await api.fetchMaterialFileWithMeta(materialId: mat.id, thumb: false)
-                } {
+                }
+                if let cached {
                     let img = await Task.detached(priority: .userInitiated) {
                         MediaPreviewHelper.loadFullResolutionImage(at: cached.fileURL)
                     }.value

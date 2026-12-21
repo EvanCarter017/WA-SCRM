@@ -940,13 +940,14 @@ struct CachedMaterialThumbView: View {
                 return
             }
             let api = appState.api
-            if let cached = try? await MediaDiskCache.shared.fetchOrCache(
+            let cached = try? await MediaDiskCache.shared.fetchOrCache(
                 cacheKey: "mat_thumb_\(material.id)",
                 fallbackFileName: material.fileName,
                 fallbackMime: "image/jpeg"
             ) {
                 try await api.fetchMaterialFileWithMeta(materialId: material.id, thumb: true)
-            } {
+            }
+            if let cached {
                 let decoded = await Task.detached(priority: .utility) {
                     LocalMediaResolver.downsampleImage(at: cached.fileURL, maxPixelSize: 360)
                 }.value
