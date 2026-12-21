@@ -34,6 +34,21 @@ public struct ChatGroupDef: Codable, Sendable, Identifiable, Hashable {
     public let id: String
     public var name: String
     public var color: String // crimson | rose | peach | jade | blue | purple | indigo | brown
+
+    enum CodingKeys: String, CodingKey { case id, name, color }
+
+    public init(id: String, name: String, color: String = "blue") {
+        self.id = id
+        self.name = name
+        self.color = color
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(String.self, forKey: .id)
+        name = try c.decodeIfPresent(String.self, forKey: .name) ?? id
+        color = try c.decodeIfPresent(String.self, forKey: .color) ?? "blue"
+    }
 }
 
 public struct CustomerTagDef: Codable, Sendable, Identifiable, Hashable {
@@ -43,12 +58,23 @@ public struct CustomerTagDef: Codable, Sendable, Identifiable, Hashable {
     public var groupName: String
     public var shared: Bool
 
+    enum CodingKeys: String, CodingKey { case id, name, color, groupName, shared }
+
     public init(id: String, name: String, color: String = "blue", groupName: String = "我的标签", shared: Bool = false) {
         self.id = id
         self.name = name
         self.color = color
         self.groupName = groupName
         self.shared = shared
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(String.self, forKey: .id)
+        name = try c.decodeIfPresent(String.self, forKey: .name) ?? id
+        color = try c.decodeIfPresent(String.self, forKey: .color) ?? "blue"
+        groupName = try c.decodeIfPresent(String.self, forKey: .groupName) ?? "我的标签"
+        shared = try c.decodeIfPresent(Bool.self, forKey: .shared) ?? false
     }
 }
 
@@ -80,6 +106,20 @@ public struct OrderHistoryEntry: Codable, Sendable, Identifiable, Hashable {
     public var id: String { "\(shipping.rawValue)_\(at)" }
     public let shipping: OrderShippingStatus
     public let at: String
+
+    enum CodingKeys: String, CodingKey { case shipping, at }
+
+    public init(shipping: OrderShippingStatus, at: String) {
+        self.shipping = shipping
+        self.at = at
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let raw = try c.decodeIfPresent(String.self, forKey: .shipping) ?? "pending"
+        shipping = OrderShippingStatus(rawValue: raw) ?? .pending
+        at = try c.decodeIfPresent(String.self, forKey: .at) ?? ""
+    }
 }
 
 public struct CustomerOrder: Codable, Sendable, Identifiable, Hashable {
@@ -92,6 +132,10 @@ public struct CustomerOrder: Codable, Sendable, Identifiable, Hashable {
     public var amount: String
     public var currency: String
     public var isAbandoned: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case id, number, placedAt, shipping, history, store, amount, currency, isAbandoned
+    }
 
     public init(
         id: String,
@@ -115,6 +159,26 @@ public struct CustomerOrder: Codable, Sendable, Identifiable, Hashable {
         self.isAbandoned = isAbandoned
     }
 
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decodeIfPresent(String.self, forKey: .id) ?? UUID().uuidString
+        number = try c.decodeIfPresent(String.self, forKey: .number) ?? ""
+        placedAt = try c.decodeIfPresent(String.self, forKey: .placedAt) ?? ""
+        let rawShip = try c.decodeIfPresent(String.self, forKey: .shipping) ?? "pending"
+        shipping = OrderShippingStatus(rawValue: rawShip) ?? .pending
+        history = try c.decodeIfPresent([OrderHistoryEntry].self, forKey: .history) ?? [OrderHistoryEntry(shipping: shipping, at: placedAt)]
+        store = try c.decodeIfPresent(String.self, forKey: .store) ?? ""
+        if let s = try? c.decodeIfPresent(String.self, forKey: .amount) {
+            amount = s
+        } else if let n = try? c.decodeIfPresent(Double.self, forKey: .amount) {
+            amount = String(format: "%.2f", n)
+        } else {
+            amount = ""
+        }
+        currency = try c.decodeIfPresent(String.self, forKey: .currency) ?? "USD"
+        isAbandoned = try c.decodeIfPresent(Bool.self, forKey: .isAbandoned) ?? false
+    }
+
     public var reachedStepCount: Int {
         let path: [OrderShippingStatus] = [.pending, .shipped, .delivered]
         var maxIdx = 0
@@ -135,6 +199,29 @@ public struct ActivityLogEntry: Codable, Sendable, Identifiable, Hashable {
     public let text: String
     public let by: String
     public let createdAt: String
+
+    enum CodingKeys: String, CodingKey { case id, customerId, customerName, category, text, by, createdAt }
+
+    public init(id: String, customerId: String, customerName: String, category: String, text: String, by: String, createdAt: String) {
+        self.id = id
+        self.customerId = customerId
+        self.customerName = customerName
+        self.category = category
+        self.text = text
+        self.by = by
+        self.createdAt = createdAt
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decodeIfPresent(String.self, forKey: .id) ?? UUID().uuidString
+        customerId = try c.decodeIfPresent(String.self, forKey: .customerId) ?? ""
+        customerName = try c.decodeIfPresent(String.self, forKey: .customerName) ?? ""
+        category = try c.decodeIfPresent(String.self, forKey: .category) ?? "profile"
+        text = try c.decodeIfPresent(String.self, forKey: .text) ?? ""
+        by = try c.decodeIfPresent(String.self, forKey: .by) ?? ""
+        createdAt = try c.decodeIfPresent(String.self, forKey: .createdAt) ?? ""
+    }
 }
 
 public struct ArchivedChatRecord: Codable, Sendable, Identifiable, Hashable {
@@ -308,6 +395,7 @@ public struct ChatListResponse: Codable, Sendable {
     public let groupUnreadCount: Int
     public let docVersion: Int
     public let lastEventSeq: Int
+    public let accounts: [WAAccountStatus]?
     public let chats: [ChatSummary]
 }
 
@@ -733,6 +821,32 @@ public struct AIPersonaItem: Codable, Sendable, Identifiable, Hashable {
     public var name: String
     public var summary: String
     public var text: String
+
+    enum CodingKeys: String, CodingKey { case id, name, summary, text, prompt }
+
+    public init(id: String, name: String, summary: String = "", text: String = "") {
+        self.id = id
+        self.name = name
+        self.summary = summary
+        self.text = text
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(String.self, forKey: .id)
+        name = try c.decodeIfPresent(String.self, forKey: .name) ?? id
+        summary = try c.decodeIfPresent(String.self, forKey: .summary) ?? ""
+        text = try c.decodeIfPresent(String.self, forKey: .text)
+            ?? (try c.decodeIfPresent(String.self, forKey: .prompt) ?? "")
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(id, forKey: .id)
+        try c.encode(name, forKey: .name)
+        try c.encode(summary, forKey: .summary)
+        try c.encode(text, forKey: .text)
+    }
 }
 
 public struct AIGhostOption: Identifiable, Sendable, Equatable {
@@ -806,6 +920,53 @@ public struct WAAccountStatus: Identifiable, Codable, Sendable, Equatable {
     public let phone: String
     public let name: String
     public let restricted: Bool
+
+    enum CodingKeys: String, CodingKey { case account, id, state, phone, number, name, restricted }
+
+    public init(account: String, state: String, phone: String, name: String, restricted: Bool) {
+        self.account = account
+        self.state = state
+        self.phone = phone
+        self.name = name
+        self.restricted = restricted
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let acc = (try c.decodeIfPresent(String.self, forKey: .account))
+            ?? (try c.decodeIfPresent(String.self, forKey: .id))
+            ?? ""
+        account = acc
+        state = try c.decodeIfPresent(String.self, forKey: .state) ?? "offline"
+        phone = (try c.decodeIfPresent(String.self, forKey: .phone))
+            ?? (try c.decodeIfPresent(String.self, forKey: .number))
+            ?? ""
+        let rawName = (try c.decodeIfPresent(String.self, forKey: .name) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        name = rawName.isEmpty ? (phone.isEmpty ? acc : phone) : rawName
+        restricted = try c.decodeIfPresent(Bool.self, forKey: .restricted) ?? false
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(account, forKey: .account)
+        try c.encode(state, forKey: .state)
+        try c.encode(phone, forKey: .phone)
+        try c.encode(name, forKey: .name)
+        try c.encode(restricted, forKey: .restricted)
+    }
+
+    public var displayLabel: String {
+        let cleanName = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        let digits = phone.filter(\.isNumber)
+        let tail = digits.count >= 4 ? String(digits.suffix(4)) : ""
+        if cleanName.isEmpty {
+            return phone.isEmpty ? account : phone
+        }
+        if !tail.isEmpty && !cleanName.contains(tail) {
+            return "\(cleanName) · \(tail)"
+        }
+        return cleanName
+    }
 }
 
 public struct OutboundTranslationPreview: Sendable, Equatable {
@@ -823,6 +984,27 @@ public struct LibraryZone: Identifiable, Codable, Sendable, Hashable {
     public let kind: String // "public" | "employee"
     public let isMine: Bool
     public let editable: Bool
+
+    enum CodingKeys: String, CodingKey { case id, name, ownerName, kind, isMine, editable }
+
+    public init(id: String, name: String, ownerName: String = "", kind: String = "employee", isMine: Bool = false, editable: Bool = false) {
+        self.id = id
+        self.name = name
+        self.ownerName = ownerName
+        self.kind = kind
+        self.isMine = isMine
+        self.editable = editable
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(String.self, forKey: .id)
+        name = try c.decodeIfPresent(String.self, forKey: .name) ?? id
+        ownerName = try c.decodeIfPresent(String.self, forKey: .ownerName) ?? name
+        kind = try c.decodeIfPresent(String.self, forKey: .kind) ?? (id == "public" ? "public" : "employee")
+        isMine = try c.decodeIfPresent(Bool.self, forKey: .isMine) ?? false
+        editable = try c.decodeIfPresent(Bool.self, forKey: .editable) ?? false
+    }
 }
 
 public struct LibraryGroupItem: Identifiable, Codable, Sendable, Hashable {
@@ -832,12 +1014,23 @@ public struct LibraryGroupItem: Identifiable, Codable, Sendable, Hashable {
     public var note: String
     public var createdByName: String
 
+    enum CodingKeys: String, CodingKey { case id, zone, name, note, createdByName }
+
     public init(id: String, zone: String, name: String, note: String = "", createdByName: String = "") {
         self.id = id
         self.zone = zone
         self.name = name
         self.note = note
         self.createdByName = createdByName
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(String.self, forKey: .id)
+        zone = try c.decodeIfPresent(String.self, forKey: .zone) ?? "public"
+        name = try c.decodeIfPresent(String.self, forKey: .name) ?? id
+        note = try c.decodeIfPresent(String.self, forKey: .note) ?? ""
+        createdByName = try c.decodeIfPresent(String.self, forKey: .createdByName) ?? ""
     }
 }
 

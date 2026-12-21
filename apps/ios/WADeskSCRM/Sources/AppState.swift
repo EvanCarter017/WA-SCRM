@@ -21,7 +21,6 @@ final class AppState {
     private let keychain: KeychainStore
     let mockStore = MockWorkspaceStore()
 
-    var isDemoMode: Bool = false
     var session: StoredSession?
     var directChats: [ChatSummary] = []
     var archivedDirectChats: [ChatSummary] = []
@@ -60,6 +59,8 @@ final class AppState {
     var errorMessage: String?
 
     private var sseTask: Task<Void, Never>?
+    private var configuredAccounts: [WAAccountStatus] = []
+    private var liveStatusAccounts: [WAAccountStatus] = []
 
     init(api: MobileAPIClient = MobileAPIClient(), keychain: KeychainStore = KeychainStore()) {
         self.api = api
@@ -107,46 +108,16 @@ final class AppState {
     }
 
     func bootstrap() async {
-        if ProcessInfo.processInfo.arguments.contains("--demo-mode") || (session == nil && mockStore.isRealSnapshot) {
-            enterDemoMode()
-            return
-        }
         if let session {
+            mockStore.resetAll()
+            configuredAccounts = []
+            liveStatusAccounts = []
             await api.configure(token: session.token, site: session.site)
-            await refreshAllChats()
-            await refreshWAStatus()
-            await syncOnlineWorkspace()
-            await syncCatalog(force: false)
+            await hydrateAllOnlineData()
             await requestPushPermissionAndRegister()
             startLiveSSE()
         }
         versionInfo = try? await api.checkVersion(currentVersion: appVersion)
-    }
-
-    func enterDemoMode() {
-        stopLiveSSE()
-        isDemoMode = true
-        UIApplication.shared.isIdleTimerDisabled = true
-        errorMessage = nil
-        session = StoredSession(
-            token: "demo_token",
-            site: mockStore.snapshotSiteName,
-            username: mockStore.snapshotSiteName,
-            displayName: mockStore.snapshotDisplayName,
-            role: "agent"
-        )
-        waAccounts = mockStore.waAccounts
-        versionInfo = MobileVersionInfo(
-            platform: "ios",
-            latestVersion: appVersion,
-            minSupportedVersion: "0.1.0",
-            buildNumber: 2,
-            releaseNotes: mockStore.isRealSnapshot ? "真实业务只读快照（\(mockStore.snapshotSiteName)）" : "离线交互验收模式",
-            installUrl: "",
-            forceUpdate: false,
-            updateAvailable: false
-        )
-        syncFromMockStore()
     }
 
     func login(username: String, password: String) async {
@@ -157,13 +128,13 @@ final class AppState {
             let res = try await api.login(username: username.trimmingCharacters(in: .whitespacesAndNewlines), password: password)
             let stored = StoredSession(token: res.token, site: res.site, username: res.user.username, displayName: res.user.name, role: res.user.role)
             try keychain.saveSession(stored)
-            isDemoMode = false
-            UIApplication.shared.isIdleTimerDisabled = false
+            mockStore.resetAll()
+            configuredAccounts = []
+            liveStatusAccounts = []
+            selectedAccountFilter = "all"
+            directFilter = .all
             self.session = stored
-            await refreshAllChats()
-            await refreshWAStatus()
-            await syncOnlineWorkspace()
-            await syncCatalog(force: false)
+            await hydrateAllOnlineData()
             await requestPushPermissionAndRegister()
             startLiveSSE()
         } catch {
@@ -171,19 +142,20 @@ final class AppState {
         }
     }
 
+    /// Hydrates workspace metadata (tags, groups, accounts, shared personas, scripts, materials) first
+    /// alongside live WA status, catalog snapshot, and complete direct/archived/group chats.
+    private func hydrateAllOnlineData() async {
+        guard session != nil else { return }
+        async let wsTask: Void = syncOnlineWorkspace()
+        async let waTask: Void = refreshWAStatus()
+        async let catTask: Void = syncCatalog(force: false)
+        async let chatsTask: Void = refreshAllChats()
+        _ = await (wsTask, waTask, catTask, chatsTask)
+        syncFromMockStore()
+    }
+
     func syncCatalog(force: Bool = false) async {
-        if isDemoMode {
-            if let data = try? Data(contentsOf: LocalMediaResolver.seedSnapshotURL),
-               let seed = try? JSONDecoder().decode(LocalSeedSnapshot.self, from: data),
-               let cat = seed.catalogSnapshot, !cat.items.isEmpty {
-                mockStore.catalogSnapshot = cat
-                storeRevision &+= 1
-            }
-            if force {
-                showToast("已刷新本地独立站报价快照：共 \(mockStore.catalogSnapshot.items.count) 个在售商品")
-            }
-            return
-        }
+        guard session != nil else { return }
         do {
             let snap = force
                 ? try await api.syncCatalogSnapshot(force: true)
@@ -195,23 +167,23 @@ final class AppState {
                     showToast("独立站报价快照已同步：共 \(snap.items.count) 个在售商品")
                 }
             } else if force {
-                showToast("独立站暂未返回商品目录，已保留本地缓存")
+                showToast("独立站暂未返回商品目录")
             }
         } catch {
             if force {
-                showToast("同步失败，已保留本地缓存：\(error.localizedDescription)")
+                showToast("同步失败：\(error.localizedDescription)")
             }
         }
     }
 
     func logout() async {
         stopLiveSSE()
-        if !isDemoMode {
-            await api.logout(deviceToken: apnsToken)
-            keychain.clearSession()
-        }
-        isDemoMode = false
-        UIApplication.shared.isIdleTimerDisabled = false
+        await api.logout(deviceToken: apnsToken)
+        keychain.clearSession()
+        mockStore.resetAll()
+        LocalMediaResolver.clearImageCache()
+        configuredAccounts = []
+        liveStatusAccounts = []
         session = nil
         directChats = []
         archivedDirectChats = []
@@ -225,30 +197,31 @@ final class AppState {
         groupUnreadCount = 0
         pushRegistered = false
         activeBanner = nil
+        selectedAccountFilter = "all"
+        directFilter = .all
         selectedTab = 0
+        storeRevision &+= 1
     }
 
     func refreshAllChats(search: String = "") async {
         guard session != nil else { return }
-        if isDemoMode {
-            syncFromMockStore(search: search)
-            return
-        }
         do {
-            async let direct = api.fetchChats(tab: "all", query: search)
-            async let groups = api.fetchChats(tab: "groups", query: search)
-            let (dRes, gRes) = try await (direct, groups)
-            directChats = dRes.chats
-            groupChats = gRes.chats
-            mockStore.hydrateOnlineChats(direct: dRes.chats, groups: gRes.chats)
+            async let direct = api.fetchChats(tab: "all", query: search, limit: 500)
+            async let archived = api.fetchChats(tab: "archived", query: search, limit: 200)
+            async let groups = api.fetchChats(tab: "groups", query: search, limit: 200)
+            let (dRes, aRes, gRes) = try await (direct, archived, groups)
+
+            if let chatAccs = dRes.accounts, !chatAccs.isEmpty {
+                configuredAccounts = chatAccs
+                rebuildMergedAccounts()
+            }
+
+            mockStore.hydrateOnlineChats(direct: dRes.chats, archived: aRes.chats, groups: gRes.chats)
             directUnreadCount = dRes.directUnreadCount
             groupUnreadCount = gRes.groupUnreadCount
             lastEventSeq = max(dRes.lastEventSeq, gRes.lastEventSeq)
-            followupItems = mockStore.followupOverviewItems()
-            closedFollowups = mockStore.closedFollowupCustomers()
-            activityLogs = mockStore.allActivityLogs()
-            storeRevision &+= 1
-            try? await UNUserNotificationCenter.current().setBadgeCount(dRes.directUnreadCount + dRes.groupUnreadCount)
+            syncFromMockStore(search: search)
+            try? await UNUserNotificationCenter.current().setBadgeCount(dRes.directUnreadCount + gRes.groupUnreadCount)
         } catch let MobileAPIError.httpStatus(code, _) where code == 401 {
             await logout()
         } catch {
@@ -257,53 +230,145 @@ final class AppState {
     }
 
     func refreshWAStatus() async {
-        if isDemoMode {
-            waAccounts = mockStore.waAccounts
-            return
-        }
+        guard session != nil else { return }
         if let list = try? await api.fetchWAStatus() {
-            waAccounts = list
+            liveStatusAccounts = list
+            rebuildMergedAccounts()
         }
     }
 
+    private func rebuildMergedAccounts() {
+        var order: [String] = []
+        var byId: [String: WAAccountStatus] = [:]
+
+        for acc in configuredAccounts where !acc.account.isEmpty {
+            if byId[acc.account] == nil { order.append(acc.account) }
+            byId[acc.account] = acc
+        }
+        for live in liveStatusAccounts where !live.account.isEmpty {
+            if let existing = byId[live.account] {
+                let bestName = !existing.name.isEmpty && existing.name != existing.account
+                    ? existing.name
+                    : (!live.name.isEmpty ? live.name : existing.name)
+                let rawPhone = !live.phone.isEmpty ? live.phone : existing.phone
+                let normalizedPhone = (!rawPhone.isEmpty && !rawPhone.hasPrefix("+") && rawPhone.allSatisfy(\.isNumber))
+                    ? "+\(rawPhone)"
+                    : rawPhone
+                byId[live.account] = WAAccountStatus(
+                    account: live.account,
+                    state: live.state,
+                    phone: normalizedPhone,
+                    name: bestName,
+                    restricted: live.restricted
+                )
+            } else {
+                order.append(live.account)
+                let normalizedPhone = (!live.phone.isEmpty && !live.phone.hasPrefix("+") && live.phone.allSatisfy(\.isNumber))
+                    ? "+\(live.phone)"
+                    : live.phone
+                byId[live.account] = WAAccountStatus(
+                    account: live.account,
+                    state: live.state,
+                    phone: normalizedPhone,
+                    name: live.name,
+                    restricted: live.restricted
+                )
+            }
+        }
+
+        let merged = order.compactMap { byId[$0] }
+        mockStore.hydrateOnlineAccounts(merged)
+        waAccounts = merged
+        if selectedAccountFilter != "all" && !merged.contains(where: { $0.account == selectedAccountFilter }) {
+            selectedAccountFilter = "all"
+        }
+        storeRevision &+= 1
+    }
+
+    /// Re-projects the in-memory live online workspace cache (after server hydration or optimistic writes).
     func syncFromMockStore(search: String = "") {
         directChats = mockStore.listDirect(search: search, accountFilter: selectedAccountFilter)
         archivedDirectChats = mockStore.listArchived(search: search, accountFilter: selectedAccountFilter)
         groupChats = mockStore.listGroups(search: search, accountFilter: selectedAccountFilter)
-        directUnreadCount = mockStore.directUnreadTotal
-        groupUnreadCount = mockStore.groupUnreadTotal
         followupItems = mockStore.followupOverviewItems()
         closedFollowups = mockStore.closedFollowupCustomers()
         activityLogs = mockStore.allActivityLogs()
         waAccounts = mockStore.waAccounts
-        storeRevision += 1
+        storeRevision &+= 1
     }
 
-    /// Hydrates full CRM workspace (tags, groups, follow-ups, orders, activities, AI personas, scripts, materials) in online mode.
+    /// Hydrates full CRM workspace (accounts, tags, groups, follow-ups, orders, activities, AI personas, scripts, materials) from live APIs.
     func syncOnlineWorkspace() async {
-        guard !isDemoMode, session != nil else { return }
-        if let s = session {
-            mockStore.hydrateOnlineIdentity(site: s.site, displayName: s.displayName)
-        }
+        guard let session else { return }
+        mockStore.hydrateOnlineIdentity(site: session.site, displayName: session.displayName)
 
         async let metaTask = try? api.fetchWorkspaceMeta()
+        async let sharedTask = try? api.fetchSharedAssets()
         async let scriptsTask = try? api.fetchScriptsLibrary()
         async let matsTask = try? api.fetchMaterialsLibrary()
 
-        if let meta = await metaTask {
-            if !meta.tags.isEmpty { mockStore.tagDefs = meta.tags }
-            if !meta.chatGroups.isEmpty { mockStore.chatGroups = meta.chatGroups }
+        let meta = await metaTask
+        let shared = await sharedTask
+
+        if let meta {
+            if !meta.accounts.isEmpty {
+                configuredAccounts = meta.accounts
+                rebuildMergedAccounts()
+            }
+
+            // Merge sub-site private tags with team-shared tags from /api/site/shared
+            var mergedTags = meta.tags
+            var seenTagIds = Set(mergedTags.map(\.id))
+            if let shared {
+                for grp in shared.tagGroups {
+                    for t in grp.tags ?? [] where !seenTagIds.contains(t.id) {
+                        seenTagIds.insert(t.id)
+                        mergedTags.append(CustomerTagDef(
+                            id: t.id,
+                            name: t.name,
+                            color: t.color ?? "blue",
+                            groupName: grp.name,
+                            shared: true
+                        ))
+                    }
+                }
+            }
+
+            // Merge sub-site AI personas with team-shared AI personas from /api/site/shared
+            var mergedPersonas = meta.personas
+            var seenPersonaIds = Set(mergedPersonas.map(\.id))
+            if let shared {
+                for p in shared.personas where !seenPersonaIds.contains(p.id) {
+                    seenPersonaIds.insert(p.id)
+                    mergedPersonas.append(p)
+                }
+            }
+            let effectiveDefaultPersona = !meta.defaultPersonaId.isEmpty
+                ? meta.defaultPersonaId
+                : (shared?.defaultPersona ?? mergedPersonas.first?.id ?? "")
+
             mockStore.hydrateOnlineCRM(
+                tags: mergedTags,
+                chatGroups: meta.chatGroups,
                 tasksByCustomer: meta.tasksByCustomer,
                 ordersByCustomer: meta.ordersByCustomer,
-                activitiesByCustomer: meta.activitiesByCustomer
+                activitiesByCustomer: meta.activitiesByCustomer,
+                personas: mergedPersonas,
+                defaultPersonaId: effectiveDefaultPersona,
+                repNamesByAccount: meta.repNamesByAccount,
+                notesByChat: meta.notesByChat,
+                countryByChat: meta.countryByChat
             )
-            if !meta.personas.isEmpty { mockStore.personas = meta.personas }
-            if !meta.defaultPersonaId.isEmpty { mockStore.subsiteDefaultPersonaId = meta.defaultPersonaId }
-            mockStore.repNamesByAccount = meta.repNamesByAccount
+        } else if let shared {
+            // Even if workspace meta momentarily failed, hydrate shared personas/tags cleanly
+            mockStore.personas = shared.personas
+            if !shared.defaultPersona.isEmpty {
+                mockStore.subsiteDefaultPersonaId = shared.defaultPersona
+            }
         }
 
         if let sRes = await scriptsTask {
+            mockStore.hydrateOnlineLibraryZones(sRes.zones)
             mockStore.scriptGroups = sRes.groups
             let grpNameById = Dictionary(uniqueKeysWithValues: sRes.groups.map { ($0.id, $0.name) })
             mockStore.quickScripts = sRes.items.map { raw in
@@ -325,6 +390,7 @@ final class AppState {
         }
 
         if let mRes = await matsTask {
+            mockStore.hydrateOnlineLibraryZones(mRes.zones)
             mockStore.materialGroups = mRes.groups
             let grpNameById = Dictionary(uniqueKeysWithValues: mRes.groups.map { ($0.id, $0.name) })
             mockStore.materialAssets = mRes.items.map { raw in
@@ -345,27 +411,21 @@ final class AppState {
             }
         }
 
-        followupItems = mockStore.followupOverviewItems()
-        closedFollowups = mockStore.closedFollowupCustomers()
-        activityLogs = mockStore.allActivityLogs()
-        storeRevision &+= 1
+        syncFromMockStore()
     }
 
-    /// Dispatches a server write in online mode after optimistic local state update; shows toast on failure.
+    /// Dispatches a server write after optimistic local cache update; shows toast on failure.
     func runOnlineSync(_ label: String, refreshWorkspace: Bool = false, _ op: @escaping @MainActor () async throws -> Void) {
-        guard !isDemoMode, session != nil else { return }
+        guard session != nil else { return }
         Task {
             do {
                 try await op()
                 if refreshWorkspace {
                     await syncOnlineWorkspace()
+                    await refreshAllChats()
                 }
             } catch {
                 showToast("\(label)同步失败：\(error.localizedDescription)")
-                await refreshAllChats()
-                if refreshWorkspace {
-                    await syncOnlineWorkspace()
-                }
             }
         }
     }
@@ -374,30 +434,34 @@ final class AppState {
         if let hit = LocalMediaResolver.cachedImage(forKey: cacheKey) {
             return hit
         }
-        guard !isDemoMode, session != nil else { return nil }
-        guard let data = try? await fetcher() else { return nil }
+        guard session != nil else { return nil }
+        guard let data = try? await fetcher(), !data.isEmpty else { return nil }
         return LocalMediaResolver.cacheDownsampledData(data, forKey: cacheKey, maxPixelSize: maxPixelSize)
     }
 
     func startLiveSSE() {
-        guard !isDemoMode, session != nil else { return }
-        stopLiveSSE()
-        sseTask = Task { [weak self] in
+        guard session != nil else { return }
+        sseTask?.cancel()
+        sseTask = Task {
             while !Task.isCancelled {
-                guard let self else { return }
-                let cursor = self.lastEventSeq
                 do {
-                    self.sseConnected = true
-                    let stream = await self.api.streamEvents(after: cursor)
-                    for try await ev in stream {
-                        if ev.event == "wa" {
-                            await self.refreshAllChats()
+                    sseConnected = true
+                    let stream = await api.streamEvents(after: lastEventSeq)
+                    for try await event in stream {
+                        if Task.isCancelled { break }
+                        if event.event == "wa",
+                           let data = event.data.data(using: .utf8),
+                           let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                           let seq = obj["seq"] as? Int {
+                            lastEventSeq = max(lastEventSeq, seq)
+                            await refreshAllChats()
                         }
                     }
                 } catch {
-                    self.sseConnected = false
+                    sseConnected = false
                 }
-                try? await Task.sleep(for: .seconds(4))
+                if Task.isCancelled { break }
+                try? await Task.sleep(for: .seconds(3))
             }
         }
     }
@@ -408,94 +472,70 @@ final class AppState {
         sseConnected = false
     }
 
-    // MARK: - Chat Flags & Actions
+    // MARK: - Chat List Mutations (Optimistic + Live Server Sync)
 
-    func toggleStar(chatId: String) {
-        if isDemoMode {
-            mockStore.toggleStar(chatId: chatId)
-            syncFromMockStore()
-            UIImpactFeedbackGenerator(style: .light).impactOccurred()
-            return
-        }
-        if let chat = chatById(chatId) {
-            Task {
-                try? await api.patchCustomer(chatId: chat.chatId, star: !chat.star)
-                await refreshAllChats()
-            }
+    func toggleUnread(chatId: String) {
+        guard let chat = chatById(chatId) else { return }
+        let nextUnread = chat.unread == 0
+        mockStore.toggleUnread(chatId: chatId)
+        syncFromMockStore()
+        Task {
+            try? await api.markRead(account: chat.account, chatId: chat.chatId, unread: nextUnread)
+            await refreshAllChats()
         }
     }
 
     func togglePin(chatId: String) {
-        if isDemoMode {
-            mockStore.togglePinned(chatId: chatId)
-            syncFromMockStore()
-            UIImpactFeedbackGenerator(style: .light).impactOccurred()
-            return
-        }
-        if let chat = chatById(chatId) {
-            Task {
-                try? await api.setPinned(account: chat.account, chatId: chat.chatId, pinned: !chat.pinned)
-                await refreshAllChats()
-            }
+        guard let chat = chatById(chatId) else { return }
+        let nextPinned = !chat.pinned
+        mockStore.togglePin(chatId: chatId)
+        syncFromMockStore()
+        Task {
+            try? await api.setPinned(account: chat.account, chatId: chat.chatId, pinned: nextPinned)
+            await refreshAllChats()
         }
     }
 
-    func toggleUnread(chatId: String) {
-        if isDemoMode {
-            mockStore.toggleUnread(chatId: chatId)
-            syncFromMockStore()
-            UIImpactFeedbackGenerator(style: .light).impactOccurred()
-            return
-        }
-        if let chat = chatById(chatId) {
-            Task {
-                try? await api.markRead(account: chat.account, chatId: chat.chatId, unread: chat.unread == 0)
-                await refreshAllChats()
-            }
+    func toggleStar(chatId: String) {
+        guard let chat = chatById(chatId) else { return }
+        let nextStar = !chat.star
+        mockStore.toggleStar(chatId: chatId)
+        syncFromMockStore()
+        Task {
+            try? await api.patchCustomer(chatId: chat.chatId, star: nextStar)
+            await refreshAllChats()
         }
     }
 
     func toggleMute(chatId: String) {
-        if isDemoMode {
-            mockStore.toggleMuted(chatId: chatId)
-            syncFromMockStore()
-            UIImpactFeedbackGenerator(style: .light).impactOccurred()
-            return
-        }
-        if let chat = chatById(chatId) {
-            Task {
-                try? await api.setMuted(account: chat.account, chatId: chat.chatId, muted: !chat.muted)
-                await refreshAllChats()
-            }
+        guard let chat = chatById(chatId) else { return }
+        let nextMuted = !chat.muted
+        mockStore.toggleMute(chatId: chatId)
+        syncFromMockStore()
+        Task {
+            try? await api.setMuted(account: chat.account, chatId: chat.chatId, muted: nextMuted)
+            await refreshAllChats()
         }
     }
 
     func toggleArchived(chatId: String) {
-        if isDemoMode {
-            mockStore.toggleArchived(chatId: chatId)
-            syncFromMockStore()
-            UIImpactFeedbackGenerator(style: .light).impactOccurred()
-            return
-        }
-        if let chat = chatById(chatId) {
-            Task {
-                try? await api.setArchived(account: chat.account, chatId: chat.chatId, archived: !chat.archived)
-                await refreshAllChats()
-            }
+        guard let chat = chatById(chatId) else { return }
+        let nextArchived = !chat.archived
+        mockStore.toggleArchived(chatId: chatId)
+        syncFromMockStore()
+        Task {
+            try? await api.setArchived(account: chat.account, chatId: chat.chatId, archived: nextArchived)
+            await refreshAllChats()
         }
     }
 
     func markChatRead(chatId: String) {
-        if isDemoMode {
-            mockStore.markRead(chatId: chatId)
-            syncFromMockStore()
-            return
-        }
-        if let chat = chatById(chatId), chat.unread > 0 {
-            Task {
-                try? await api.markRead(account: chat.account, chatId: chat.chatId, unread: false)
-                await refreshAllChats()
-            }
+        guard let chat = chatById(chatId), chat.unread > 0 else { return }
+        mockStore.markRead(chatId: chatId)
+        syncFromMockStore()
+        Task {
+            try? await api.markRead(account: chat.account, chatId: chat.chatId, unread: false)
+            await refreshAllChats()
         }
     }
 
@@ -509,25 +549,6 @@ final class AppState {
     func openDirectFilterFromDashboard(_ filter: DirectChatFilter) {
         directFilter = filter
         selectedTab = 0
-    }
-
-    func triggerDemoIncomingPush() {
-        guard isDemoMode else { return }
-        let banner = mockStore.simulateIncomingMessage()
-        // If AI ghost bubbles are open for that chat, mark stale just like desktop aiMarkCandidatesStale!
-        if var batch = ghostBatchesByChat[banner.chatId] {
-            batch.hasNewInbound = true
-            ghostBatchesByChat[banner.chatId] = batch
-        }
-        syncFromMockStore()
-        UINotificationFeedbackGenerator().notificationOccurred(.success)
-        activeBanner = banner
-        Task {
-            try? await Task.sleep(for: .seconds(5))
-            if activeBanner?.id == banner.id {
-                activeBanner = nil
-            }
-        }
     }
 
     func openChatFromPush(_ chatId: String) {
@@ -562,13 +583,13 @@ final class AppState {
 
     func updateGroupPushMute(_ muted: Bool) async {
         muteGroupPush = muted
-        guard !isDemoMode, let token = apnsToken else { return }
+        guard let token = apnsToken else { return }
         await handleReceivedAPNsToken(token)
     }
 
     private func handleReceivedAPNsToken(_ token: String) async {
         apnsToken = token
-        guard session != nil, !isDemoMode else { return }
+        guard session != nil else { return }
         #if DEBUG
         let env = "sandbox"
         #else

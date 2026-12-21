@@ -368,6 +368,8 @@ test('Mobile API end-to-end: login Bearer auth, chats/groups split, live hook ov
     assert.equal(wsMeta.json.chatGroups.some(g => g.name === '重点大客'), true);
     assert.equal(wsMeta.json.repNamesByAccount.wa1, 'Jessica');
     assert.equal((wsMeta.json.ordersByCustomer.c1 || []).length, 1);
+    assert.equal(wsMeta.json.accounts.some(a => a.account === 'wa1'), true);
+    assert.equal(wsMeta.json.notesByChat['15551112222@c.us'], 'Updated on iPhone');
 
     const createdCust = await httpReq(server, 'POST', '/api/mobile/customers', {
       headers: authHeaders,
@@ -375,6 +377,18 @@ test('Mobile API end-to-end: login Bearer auth, chats/groups split, live hook ov
     });
     assert.equal(createdCust.status, 201);
     assert.equal(createdCust.json.customer.waChat, '17875559999@c.us');
+
+    const wsMeta2 = await httpReq(server, 'GET', '/api/mobile/workspace', { headers: authHeaders });
+    assert.equal(wsMeta2.status, 200);
+    assert.equal(wsMeta2.json.countryByChat['17875559999@c.us'], '波多黎各');
+
+    await httpReq(server, 'PATCH', '/api/mobile/customers/17875559999@c.us', {
+      headers: authHeaders,
+      body: { archived: true },
+    });
+    const archivedList = await httpReq(server, 'GET', '/api/mobile/chats?tab=archived&limit=500', { headers: authHeaders });
+    assert.equal(archivedList.status, 200);
+    assert.equal(archivedList.json.chats.some(c => c.chatId === '17875559999@c.us' && c.archived), true);
 
     // 9. Muted chat and fromMe=true webhooks must NOT fire APNs pushes
     await waLink.store.keepChat('wa1', '15551112222@c.us', 1700000100, true, false, false, true, 1);

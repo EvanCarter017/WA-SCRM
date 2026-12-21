@@ -2,28 +2,6 @@ import Foundation
 import ImageIO
 import UIKit
 
-struct LocalSeedSnapshot: Codable {
-    let site: String
-    let displayName: String
-    let exportedAt: String
-    let directChats: [ChatSummary]
-    let groupChats: [ChatSummary]
-    let messagesByChat: [String: [ChatMessage]]
-    let notesByChat: [String: String]
-    let languageByChat: [String: String]
-    let countryByChat: [String: String]
-    let tasksByCustomer: [String: [FollowupTask]]
-    let tags: [CustomerTagDef]?
-    let chatGroups: [ChatGroupDef]?
-    let ordersByCustomer: [String: [CustomerOrder]]?
-    let activitiesByCustomer: [String: [ActivityLogEntry]]?
-    let waAccounts: [WAAccountStatus]?
-    let personas: [AIPersonaItem]?
-    let repNamesByAccount: [String: String]?
-    let quickScripts: [QuickScriptItem]?
-    let catalogSnapshot: CatalogSnapshot?
-}
-
 enum LocalMediaResolver {
     private final class ImageCacheBox: @unchecked Sendable {
         let images = NSCache<NSString, UIImage>()
@@ -40,10 +18,6 @@ enum LocalMediaResolver {
 
     static var documentsDir: URL {
         FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
-    }
-
-    static var seedSnapshotURL: URL {
-        documentsDir.appendingPathComponent("seed-snapshot.json")
     }
 
     static func clearImageCache() {
@@ -166,110 +140,139 @@ public struct ChatMediaBundle: Sendable {
 
 @MainActor
 final class MockWorkspaceStore {
-    private(set) var isRealSnapshot: Bool = false
-    private(set) var snapshotSiteName: String = "demo"
-    private(set) var snapshotDisplayName: String = "Yang · 演示客服"
+    private(set) var snapshotSiteName: String = ""
+    private(set) var snapshotDisplayName: String = ""
 
-    private var directChats: [ChatSummary]
-    private var groupChats: [ChatSummary]
-    private var messagesByChat: [String: [ChatMessage]]
-    private var notesByChat: [String: String]
-    private var languageByChat: [String: String]
-    private var countryByChat: [String: String]
-    private var tasksByCustomer: [String: [FollowupTask]]
-    private var ordersByCustomer: [String: [CustomerOrder]]
-    private var activitiesByCustomer: [String: [ActivityLogEntry]]
+    private var directChats: [ChatSummary] = []
+    private var groupChats: [ChatSummary] = []
+    private var messagesByChat: [String: [ChatMessage]] = [:]
+    private var notesByChat: [String: String] = [:]
+    private var languageByChat: [String: String] = [:]
+    private var countryByChat: [String: String] = [:]
+    private var tasksByCustomer: [String: [FollowupTask]] = [:]
+    private var ordersByCustomer: [String: [CustomerOrder]] = [:]
+    private var activitiesByCustomer: [String: [ActivityLogEntry]] = [:]
     private(set) var archivedRecords: [ArchivedChatRecord] = []
 
-    var tagDefs: [CustomerTagDef]
-    var chatGroups: [ChatGroupDef]
-    var waAccounts: [WAAccountStatus]
-    var personas: [AIPersonaItem]
-    var repNamesByAccount: [String: String]
+    var tagDefs: [CustomerTagDef] = []
+    var chatGroups: [ChatGroupDef] = []
+    var waAccounts: [WAAccountStatus] = []
+    var personas: [AIPersonaItem] = []
+    var repNamesByAccount: [String: String] = [:]
     var accountDefaultPersonas: [String: String] = [:]
     var subsiteDefaultPersonaId: String = ""
 
-    var scriptGroups: [LibraryGroupItem] = [
-        LibraryGroupItem(id: "sg_quote", zone: "public", name: "报价与优惠", note: "阶梯报价、免邮政策与促单话术", createdByName: "团队"),
-        LibraryGroupItem(id: "sg_ship", zone: "public", name: "物流与售后", note: "单号跟进、签收与安抚", createdByName: "团队"),
-        LibraryGroupItem(id: "sg_trust", zone: "public", name: "破冰与信任背书", note: "首次接待、COA 检测与包装说明", createdByName: "团队"),
-        LibraryGroupItem(id: "sg_mine", zone: "yang", name: "我的高频常用", note: "个人日常高频话术", createdByName: "Yang"),
-    ]
+    var scriptGroups: [LibraryGroupItem] = []
+    var materialGroups: [LibraryGroupItem] = []
+    var quickScripts: [QuickScriptItem] = []
+    var materialAssets: [MaterialAssetItem] = []
+    var syncedLibraryZones: [LibraryZone] = []
+    var catalogSnapshot: CatalogSnapshot = .empty
 
-    var materialGroups: [LibraryGroupItem] = [
-        LibraryGroupItem(id: "mg_coa", zone: "public", name: "检测报告", note: "各批次 COA 质检图", createdByName: "团队"),
-        LibraryGroupItem(id: "mg_pack", zone: "public", name: "包装实拍", note: "隐私外箱与冷链实拍图", createdByName: "团队"),
-        LibraryGroupItem(id: "mg_cat", zone: "public", name: "产品目录", note: "PDF 目录与阶梯价文件", createdByName: "团队"),
-        LibraryGroupItem(id: "mg_mine", zone: "yang", name: "我的实拍素材", note: "手机随手拍实拍图", createdByName: "Yang"),
-    ]
+    init() {}
 
-    var quickScripts: [QuickScriptItem] = [
-        QuickScriptItem(
-            id: "scr_1", zone: "public", groupId: "sg_quote", category: "报价与优惠", title: "阶梯报价与满额免邮",
-            foreignText: "For 2+ kits, orders over $380 qualify for complimentary express shipping with full tracking included.",
-            chineseHint: "订 2 套以上满 $380 享免费快递并附全程单号追踪。", shortcut: "freeship", pinned: true, useCount: 18, shared: true, createdByName: "团队"
-        ),
-        QuickScriptItem(
-            id: "scr_2", zone: "public", groupId: "sg_ship", category: "物流与售后", title: "发单号与签收跟进",
-            foreignText: "Your parcel has been dispatched! I will keep an eye on the tracking updates and notify you as soon as it arrives locally.",
-            chineseHint: "包裹已发出，我会持续盯单并在到达当地后第一时间通知您。", shortcut: "track", pinned: true, useCount: 24, shared: true, createdByName: "团队"
-        ),
-        QuickScriptItem(
-            id: "scr_3", zone: "public", groupId: "sg_trust", category: "破冰与信任背书", title: "新询盘礼貌开场",
-            foreignText: "Hi there! Thanks for reaching out. Let me know which items and quantities you're looking at and I'll put together the best options for you.",
-            chineseHint: "您好，感谢联系！告知需要的款式和数量，我马上为您整理方案。", shortcut: "hi", pinned: false, useCount: 12, shared: true, createdByName: "团队"
-        ),
-        QuickScriptItem(
-            id: "scr_4", zone: "public", groupId: "sg_trust", category: "破冰与信任背书", title: "品质与检测背书说明",
-            foreignText: "Every batch comes with third-party purity testing reports and sealed packaging. Happy to share the COA photo before you decide.",
-            chineseHint: "每批次均有第三方纯度检测报告与密封包装，下单前可发检测报告照片核对。", shortcut: "coa", pinned: false, useCount: 9, shared: true, createdByName: "团队"
-        ),
-        QuickScriptItem(
-            id: "scr_5", zone: "yang", groupId: "sg_mine", category: "我的高频常用", title: "温和跟进确认意向",
-            foreignText: "Just checking in to see if you had a chance to review the options I sent over. No rush at all — let me know if you'd like to adjust quantities.",
-            chineseHint: "顺便问下之前发的方案您看过了吗？不着急，需要调整数量随时告诉我。", shortcut: "followup", pinned: false, useCount: 7, shared: false, createdByName: "Yang"
-        ),
-    ]
-
-    var catalogSnapshot: CatalogSnapshot = .fallbackDefault
+    func resetAll() {
+        snapshotSiteName = ""
+        snapshotDisplayName = ""
+        directChats = []
+        groupChats = []
+        messagesByChat = [:]
+        notesByChat = [:]
+        languageByChat = [:]
+        countryByChat = [:]
+        tasksByCustomer = [:]
+        ordersByCustomer = [:]
+        activitiesByCustomer = [:]
+        archivedRecords = []
+        tagDefs = []
+        chatGroups = []
+        waAccounts = []
+        personas = []
+        repNamesByAccount = [:]
+        accountDefaultPersonas = [:]
+        subsiteDefaultPersonaId = ""
+        scriptGroups = []
+        materialGroups = []
+        quickScripts = []
+        materialAssets = []
+        syncedLibraryZones = []
+        catalogSnapshot = .empty
+    }
 
     func hydrateOnlineIdentity(site: String, displayName: String) {
         snapshotSiteName = site
         snapshotDisplayName = displayName
     }
 
-    func hydrateOnlineChats(direct: [ChatSummary], groups: [ChatSummary]) {
-        directChats = direct
+    func hydrateOnlineAccounts(_ accounts: [WAAccountStatus]) {
+        waAccounts = accounts
+    }
+
+    func hydrateOnlineChats(direct: [ChatSummary], archived: [ChatSummary] = [], groups: [ChatSummary]) {
+        var combinedDirect = direct
+        var seen = Set(direct.map(\.chatId))
+        for item in archived where !seen.contains(item.chatId) {
+            seen.insert(item.chatId)
+            combinedDirect.append(item)
+        }
+        directChats = combinedDirect
         groupChats = groups
+        for c in combinedDirect where !c.language.isEmpty {
+            languageByChat[c.chatId] = c.language
+        }
+    }
+
+    func hydrateOnlineMessages(chatId: String, messages: [ChatMessage]) {
+        messagesByChat[chatId] = messages
     }
 
     func hydrateOnlineCRM(
+        tags: [CustomerTagDef],
+        chatGroups: [ChatGroupDef],
         tasksByCustomer: [String: [FollowupTask]],
         ordersByCustomer: [String: [CustomerOrder]],
-        activitiesByCustomer: [String: [ActivityLogEntry]]
+        activitiesByCustomer: [String: [ActivityLogEntry]],
+        personas: [AIPersonaItem],
+        defaultPersonaId: String,
+        repNamesByAccount: [String: String],
+        notesByChat: [String: String],
+        countryByChat: [String: String]
     ) {
+        self.tagDefs = tags
+        self.chatGroups = chatGroups
         self.tasksByCustomer = tasksByCustomer
         self.ordersByCustomer = ordersByCustomer
         self.activitiesByCustomer = activitiesByCustomer
+        self.personas = personas
+        self.subsiteDefaultPersonaId = defaultPersonaId
+        self.repNamesByAccount = repNamesByAccount
+        self.notesByChat = notesByChat
+        self.countryByChat = countryByChat
     }
 
-    var materialAssets: [MaterialAssetItem] = [
-        MaterialAssetItem(id: "mat_1", zone: "public", groupId: "mg_coa", group: "检测报告", title: "第三方纯度 COA 质检报告高清图", kind: "image", fileName: "COA-2026-batch.jpg", sizeLabel: "1.6 MB", caption: "Here is the third-party lab COA report for the current batch.", createdByName: "团队"),
-        MaterialAssetItem(id: "mat_2", zone: "public", groupId: "mg_pack", group: "包装实拍", title: "冷链缓冲与隐私外箱打包实拍", kind: "image", fileName: "discreet-pack.jpg", sizeLabel: "2.1 MB", caption: "Discreet protective packaging photo prior to carrier handoff.", createdByName: "团队"),
-        MaterialAssetItem(id: "mat_3", zone: "public", groupId: "mg_cat", group: "产品目录", title: "2026 完整产品与阶梯价格表.pdf", kind: "pdf", fileName: "Catalog-2026-USD.pdf", sizeLabel: "4.8 MB", caption: "Attached is our updated 2026 catalog with tiered pricing.", createdByName: "团队"),
-        MaterialAssetItem(id: "mat_4", zone: "public", groupId: "mg_pack", group: "包装实拍", title: "仓库扫码核对与出库实拍视频", kind: "video", fileName: "warehouse-dispatch.mp4", sizeLabel: "6.5 MB", caption: "Quick clip of our warehouse verification and dispatch process.", createdByName: "团队"),
-    ]
+    func hydrateOnlineLibraryZones(_ zones: [LibraryZone]) {
+        if !zones.isEmpty {
+            syncedLibraryZones = zones
+        }
+    }
 
     var myZoneId: String {
         let s = snapshotSiteName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        return (s.isEmpty || s == "public" || s == "demo") ? "yang" : s
+        return (s.isEmpty || s == "public") ? "public" : s
     }
 
     var libraryZones: [LibraryZone] {
-        [
+        if !syncedLibraryZones.isEmpty {
+            return syncedLibraryZones
+        }
+        var out = [
             LibraryZone(id: "public", name: "公共区（全员共享）", ownerName: "全员共享", kind: "public", isMine: false, editable: true),
-            LibraryZone(id: myZoneId, name: "我的目录（\(snapshotDisplayName)）", ownerName: snapshotDisplayName, kind: "employee", isMine: true, editable: true),
         ]
+        if myZoneId != "public" {
+            let label = snapshotDisplayName.isEmpty ? myZoneId : snapshotDisplayName
+            out.append(LibraryZone(id: myZoneId, name: "我的目录（\(label)）", ownerName: label, kind: "employee", isMine: true, editable: true))
+        }
+        return out
     }
 
     // MARK: - Scripts & Materials CRUD (1:1 Desktop scripts-store.cjs & materials-store.cjs)
@@ -434,353 +437,6 @@ final class MockWorkspaceStore {
         }
         materialGroups.removeAll { $0.id == id }
         return true
-    }
-
-    private static let defaultPersonas: [AIPersonaItem] = [
-        AIPersonaItem(id: "p_consult", name: "专业顾问型（默认）", summary: "沉稳真诚、答疑清晰、温和推进下单", text: "资深外贸专业顾问，回复自然简短、有分寸、先答疑再温和推进，默认英文名 Marcus。"),
-        AIPersonaItem(id: "p_warm", name: "亲切老客型", summary: "像熟人朋友沟通、自然关心使用体验", text: "亲切自然的老客维护顾问，口语化不生硬，注重长期复购与口碑，默认英文名 Chloe。"),
-        AIPersonaItem(id: "p_direct", name: "高效报价型", summary: "直奔重点、结构清晰、利于大单决策", text: "高效务实的大客顾问，条理分明地给出价格/运费/时效方案，默认英文名 Ethan。"),
-    ]
-
-    private static let defaultChatGroups: [ChatGroupDef] = [
-        ChatGroupDef(id: "cg_deal", name: "已成交 ❤️", color: "crimson"),
-        ChatGroupDef(id: "cg_old", name: "老客 ❤️", color: "rose"),
-        ChatGroupDef(id: "cg_high", name: "高意向", color: "peach"),
-        ChatGroupDef(id: "cg_new", name: "新顾客", color: "blue"),
-        ChatGroupDef(id: "cg_pay", name: "待付款", color: "purple"),
-        ChatGroupDef(id: "cg_ship", name: "待发货", color: "jade"),
-    ]
-
-    init(allowLocalSeed: Bool = true) {
-        self.personas = Self.defaultPersonas
-        self.repNamesByAccount = [:]
-        self.subsiteDefaultPersonaId = Self.defaultPersonas.first?.id ?? ""
-
-        if allowLocalSeed,
-           let data = try? Data(contentsOf: LocalMediaResolver.seedSnapshotURL),
-           let seed = try? JSONDecoder().decode(LocalSeedSnapshot.self, from: data),
-           (!seed.directChats.isEmpty || !seed.groupChats.isEmpty) {
-            self.isRealSnapshot = true
-            self.snapshotSiteName = seed.site
-            self.snapshotDisplayName = seed.displayName
-            self.directChats = seed.directChats
-            self.groupChats = seed.groupChats
-            self.messagesByChat = seed.messagesByChat
-            self.notesByChat = seed.notesByChat
-            self.languageByChat = seed.languageByChat
-            self.countryByChat = seed.countryByChat
-            self.tasksByCustomer = seed.tasksByCustomer
-            self.ordersByCustomer = seed.ordersByCustomer ?? [:]
-            self.activitiesByCustomer = seed.activitiesByCustomer ?? [:]
-            self.chatGroups = (seed.chatGroups?.isEmpty == false) ? seed.chatGroups! : Self.defaultChatGroups
-            self.waAccounts = (seed.waAccounts?.isEmpty == false) ? seed.waAccounts! : Self.inferAccounts(from: seed.directChats + seed.groupChats)
-            if let sp = seed.personas, !sp.isEmpty {
-                self.personas = sp
-                self.subsiteDefaultPersonaId = sp[0].id
-            }
-            if let reps = seed.repNamesByAccount { self.repNamesByAccount = reps }
-            if let scs = seed.quickScripts, !scs.isEmpty { self.quickScripts = scs }
-            if let cat = seed.catalogSnapshot, !cat.items.isEmpty { self.catalogSnapshot = cat }
-            if let tdefs = seed.tags, !tdefs.isEmpty {
-                self.tagDefs = tdefs
-            } else {
-                var seen = Set<String>()
-                var inferred: [CustomerTagDef] = []
-                let palette = DesktopBusinessCatalog.listColors.map(\.id)
-                for chat in seed.directChats {
-                    for t in chat.tags where !t.isEmpty && !seen.contains(t) {
-                        seen.insert(t)
-                        inferred.append(CustomerTagDef(id: t, name: t, color: palette[inferred.count % palette.count]))
-                    }
-                }
-                self.tagDefs = inferred
-            }
-            // Hydrate per-chat language & lastMessageStatus from snapshot messages when absent on ChatSummary
-            for i in self.directChats.indices {
-                let cid = self.directChats[i].chatId
-                if self.directChats[i].language.isEmpty, let lang = self.languageByChat[cid] {
-                    self.directChats[i].language = Self.normalizeLanguageCode(lang)
-                }
-                if self.directChats[i].lastMessageStatus.isEmpty, let lastSt = self.messagesByChat[cid]?.last?.status {
-                    self.directChats[i].lastMessageStatus = lastSt
-                }
-            }
-            for i in self.groupChats.indices {
-                let gid = self.groupChats[i].chatId
-                if self.groupChats[i].lastMessageStatus.isEmpty, let lastSt = self.messagesByChat[gid]?.last?.status {
-                    self.groupChats[i].lastMessageStatus = lastSt
-                }
-            }
-            return
-        }
-
-        // Offline synthetic mock dataset (strictly obeys desktop engagement rules)
-        let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
-        let min: Int64 = 60_000
-        let hour: Int64 = 3_600_000
-        let isoNow = DesktopDateHelper.isoString(Date())
-        let isoTodayEvening = DesktopDateHelper.isoString(Calendar.current.date(bySettingHour: 18, minute: 0, second: 0, of: Date()) ?? Date().addingTimeInterval(3600))
-        let isoYesterday = DesktopDateHelper.isoString(Date().addingTimeInterval(-30 * 3600))
-        let isoTomorrow = DesktopDateHelper.isoString(Date().addingTimeInterval(26 * 3600))
-        let isoClosed = DesktopDateHelper.isoString(Date().addingTimeInterval(-48 * 3600))
-
-        self.waAccounts = [
-            WAAccountStatus(account: "wa_main", state: "online", phone: "+1 (305) 555-0198", name: "北美主力号 · 1", restricted: false),
-            WAAccountStatus(account: "wa_backup", state: "online", phone: "+1 (787) 555-0142", name: "波多黎各西语号 · 2", restricted: false),
-        ]
-        self.repNamesByAccount = ["wa_main": "Irene", "wa_backup": "Chloe"]
-        self.chatGroups = Self.defaultChatGroups
-        self.tagDefs = [
-            CustomerTagDef(id: "t_vip", name: "复购老客", color: "crimson", groupName: "客户价值", shared: true),
-            CustomerTagDef(id: "t_pr", name: "波多黎各西语", color: "blue", groupName: "区域语言", shared: true),
-            CustomerTagDef(id: "t_abandoned", name: "独立站弃单", color: "peach", groupName: "转化状态", shared: true),
-            CustomerTagDef(id: "t_coa", name: "关注检测报告", color: "jade", groupName: "客户诉求", shared: false),
-            CustomerTagDef(id: "t_cold", name: "待二次唤醒", color: "purple", groupName: "我的标签", shared: false),
-        ]
-
-        self.directChats = [
-            ChatSummary(
-                chatId: "17875551234@c.us", customerId: "c_sofia", account: "wa_backup",
-                name: "Sofia Rivera", phone: "+1 (787) 555-1234", isGroup: false,
-                unread: 2, pinned: true, star: true, muted: false, archived: false, blocked: false,
-                tags: ["t_vip", "t_pr"], groups: ["cg_high"], tier: "S", status: "converted",
-                engagement: "open", source: "老客转介绍", language: "西班牙语 (波多黎各)",
-                createdAt: isoClosed,
-                lastMessageText: "Hola! ¿Si pido 2 kits hoy me incluye envío gratis a San Juan?",
-                lastMessageSide: "in", lastMessageAt: nowMs - 4 * min, avatarUrl: ""
-            ),
-            ChatSummary(
-                chatId: "13105559821@c.us", customerId: "c_marcus", account: "wa_main",
-                name: "Marcus Vance", phone: "+1 (310) 555-9821", isGroup: false,
-                unread: 1, pinned: false, star: true, muted: false, archived: false, blocked: false,
-                tags: ["t_coa"], groups: ["cg_ship"], tier: "A", status: "converted",
-                engagement: "open", source: "独立站", language: "",
-                createdAt: isoClosed,
-                lastMessageText: "Got the photo! Can you check if tracking updated today?",
-                lastMessageSide: "in", lastMessageAt: nowMs - 22 * min, avatarUrl: ""
-            ),
-            ChatSummary(
-                chatId: "14075556611@c.us", customerId: "c_elena", account: "wa_main",
-                name: "Elena Brooks", phone: "+1 (407) 555-6611", isGroup: false,
-                unread: 1, pinned: false, star: false, muted: false, archived: false, blocked: false,
-                tags: ["t_abandoned"], groups: ["cg_pay"], tier: "B", status: "abandoned",
-                engagement: "closed", closedReason: "暂无采购计划", closedAt: isoClosed, reactivatedCount: 0,
-                source: "Facebook 广告", language: "",
-                createdAt: isoClosed,
-                lastMessageText: "Hey, I'm ready to order now! Is the 10mg kit still in stock?",
-                lastMessageSide: "in", lastMessageAt: nowMs - 38 * min, avatarUrl: ""
-            ),
-            ChatSummary(
-                chatId: "12125558833@c.us", customerId: "c_daniel", account: "wa_main",
-                name: "Daniel Carter", phone: "+1 (212) 555-8833", isGroup: false,
-                unread: 0, pinned: false, star: false, muted: false, archived: false, blocked: false,
-                tags: ["t_cold"], groups: ["cg_new"], tier: "C", status: "organic",
-                engagement: "open", source: "Instagram 广告", language: "",
-                createdAt: isoNow,
-                lastMessageText: "Thanks, I'll check the lab report tonight.",
-                lastMessageSide: "in", lastMessageAt: nowMs - 4 * hour, avatarUrl: ""
-            ),
-            ChatSummary(
-                chatId: "13055557790@c.us", customerId: "c_carlos", account: "wa_backup",
-                name: "Carlos Mendez", phone: "+1 (305) 555-7790", isGroup: false,
-                unread: 0, pinned: false, star: false, muted: true, archived: true, blocked: false,
-                tags: [], groups: [], tier: "D", status: "",
-                engagement: "closed", closedReason: "多次未回冷处理", closedAt: isoClosed, reactivatedCount: 0,
-                source: "未知来源", language: "西班牙语 (美国·拉美)",
-                createdAt: isoClosed,
-                lastMessageText: "Okay thank you.",
-                lastMessageSide: "in", lastMessageAt: nowMs - 72 * hour, avatarUrl: ""
-            ),
-        ]
-
-        self.groupChats = [
-            ChatSummary(
-                chatId: "120363044118822@g.us", customerId: "g_ops", account: "wa_main",
-                name: "仓库出货与物流协同群", phone: "", isGroup: true,
-                unread: 2, pinned: true, star: false, muted: false, archived: false, blocked: false,
-                tags: [], groups: [], tier: "", status: "",
-                lastMessageText: "仓库组：今天下午4点前已全部发出，单号表已更新",
-                lastMessageSide: "in", lastMessageAt: nowMs - 9 * min, avatarUrl: ""
-            ),
-            ChatSummary(
-                chatId: "120363099227744@g.us", customerId: "g_vip", account: "wa_backup",
-                name: "波多黎各 VIP 团购答疑群", phone: "", isGroup: true,
-                unread: 1, pinned: false, star: false, muted: false, archived: false, blocked: false,
-                tags: [], groups: [], tier: "", status: "",
-                lastMessageText: "Sofia: Anyone splitting a 3-kit order this week?",
-                lastMessageSide: "in", lastMessageAt: nowMs - 45 * min, avatarUrl: ""
-            ),
-        ]
-
-        self.notesByChat = [
-            "17875551234@c.us": "圣胡安复购老客，习惯波多黎各西语沟通，喜欢凑满 380 刀免邮。",
-            "13105559821@c.us": "加州老客，重视 COA 纯度报告与发货单号追踪。",
-            "14075556611@c.us": "此前独立站弃单曾结束跟进，今天主动复联准备下单。",
-        ]
-        self.languageByChat = [
-            "17875551234@c.us": "西班牙语 (波多黎各)",
-            "13105559821@c.us": "英语",
-            "14075556611@c.us": "英语",
-        ]
-        self.countryByChat = [
-            "17875551234@c.us": "波多黎各 · AST",
-            "13105559821@c.us": "美国西部 · PST",
-            "14075556611@c.us": "美国东部 · EST",
-            "12125558833@c.us": "美国东部 · EST",
-        ]
-
-        self.tasksByCustomer = [
-            "c_sofia": [
-                FollowupTask(id: "t1", customerId: "c_sofia", title: "发 2-kit 阶梯价并提醒满 380 刀免邮", due: isoTodayEvening, done: false, priority: "high"),
-            ],
-            "c_marcus": [
-                FollowupTask(id: "t2", customerId: "c_marcus", title: "同步 USPS 最新在途轨迹并确认预计妥投日", due: isoYesterday, done: false, priority: "high"),
-            ],
-            "c_daniel": [
-                FollowupTask(id: "t3", customerId: "c_daniel", title: "回访是否看完 COA 报告，温和推进首单", due: isoTomorrow, done: false, priority: "normal"),
-            ],
-        ]
-
-        self.ordersByCustomer = [
-            "c_marcus": [
-                CustomerOrder(
-                    id: "ord_1", number: "US-202612-8841", placedAt: isoClosed, shipping: .shipped,
-                    history: [
-                        OrderHistoryEntry(shipping: .pending, at: isoClosed),
-                        OrderHistoryEntry(shipping: .shipped, at: isoYesterday),
-                    ],
-                    store: "vialcove.com", amount: "395.00", currency: "USD"
-                ),
-            ],
-            "c_sofia": [
-                CustomerOrder(
-                    id: "ord_2", number: "PR-202612-7720", placedAt: isoClosed, shipping: .delivered,
-                    history: [
-                        OrderHistoryEntry(shipping: .pending, at: isoClosed),
-                        OrderHistoryEntry(shipping: .shipped, at: isoYesterday),
-                        OrderHistoryEntry(shipping: .delivered, at: isoNow),
-                    ],
-                    store: "vialcove.com", amount: "420.00", currency: "USD"
-                ),
-            ],
-        ]
-
-        self.activitiesByCustomer = [
-            "c_sofia": [
-                ActivityLogEntry(id: "act_1", customerId: "c_sofia", customerName: "Sofia Rivera", category: "followup", text: "安排跟进：发 2-kit 阶梯价并提醒满 380 刀免邮", by: "Yang", createdAt: isoNow),
-            ],
-            "c_elena": [
-                ActivityLogEntry(id: "act_2", customerId: "c_elena", customerName: "Elena Brooks", category: "followup", text: "结束跟进 · 暂无采购计划", by: "Yang", createdAt: isoClosed),
-            ],
-        ]
-
-        self.messagesByChat = [
-            "17875551234@c.us": [
-                ChatMessage(
-                    id: "m_s1", waId: "wa_s1", chatId: "17875551234@c.us", account: "wa_backup",
-                    side: "in", type: "text",
-                    text: "Hola! El pedido anterior llegó súper rápido a San Juan, todo excelente.",
-                    translation: "你好！上一单到圣胡安超快，东西非常好。",
-                    translatedTo: "zh", senderName: "Sofia Rivera", senderPhone: "17875551234",
-                    quotedId: "", quotedText: "", status: "read", hasMedia: false, media: nil,
-                    timestampMs: nowMs - 20 * hour, at: "", reactions: ["❤️"], starred: true
-                ),
-                ChatMessage(
-                    id: "m_s2", waId: "wa_s2", chatId: "17875551234@c.us", account: "wa_backup",
-                    side: "out", type: "text",
-                    text: "¡Qué bueno saberlo, Sofia! Cuando quieras reponer me avisas y te preparo el mejor precio.",
-                    translation: "太开心听到这个消息，Sofia！需要补货随时告诉我，我给你安排最优惠价格。",
-                    translatedTo: "zh", senderName: "", senderPhone: "",
-                    quotedId: "m_s1", quotedText: "Hola! El pedido anterior llegó súper rápido...", status: "read", hasMedia: false, media: nil,
-                    timestampMs: nowMs - 19 * hour, at: ""
-                ),
-                ChatMessage(
-                    id: "m_s3", waId: "wa_s3", chatId: "17875551234@c.us", account: "wa_backup",
-                    side: "in", type: "text",
-                    text: "Hola! ¿Si pido 2 kits hoy me incluye envío gratis a San Juan?",
-                    translation: "你好！如果我今天订 2 套，寄圣胡安包免邮吗？",
-                    translatedTo: "zh", senderName: "Sofia Rivera", senderPhone: "17875551234",
-                    quotedId: "", quotedText: "", status: "read", hasMedia: false, media: nil,
-                    timestampMs: nowMs - 4 * min, at: ""
-                ),
-            ],
-            "13105559821@c.us": [
-                ChatMessage(
-                    id: "m_m1", waId: "wa_m1", chatId: "13105559821@c.us", account: "wa_main",
-                    side: "out", type: "text",
-                    text: "Here is your tracking link for US-202612-8841: https://t.17track.net/en#nums=94001118995628",
-                    translation: "这是您订单 US-202612-8841 的物流追踪链接。",
-                    translatedTo: "zh", senderName: "", senderPhone: "",
-                    quotedId: "", quotedText: "", status: "read", hasMedia: false, media: nil,
-                    timestampMs: nowMs - 2 * hour, at: ""
-                ),
-                ChatMessage(
-                    id: "m_m2", waId: "wa_m2", chatId: "13105559821@c.us", account: "wa_main",
-                    side: "in", type: "text",
-                    text: "Got the photo! Can you check if tracking updated today?",
-                    translation: "收到照片了！能帮我查下今天物流更新了吗？",
-                    translatedTo: "zh", senderName: "Marcus Vance", senderPhone: "13105559821",
-                    quotedId: "", quotedText: "", status: "read", hasMedia: false, media: nil,
-                    timestampMs: nowMs - 22 * min, at: ""
-                ),
-            ],
-            "14075556611@c.us": [
-                ChatMessage(
-                    id: "m_e1", waId: "wa_e1", chatId: "14075556611@c.us", account: "wa_main",
-                    side: "in", type: "text",
-                    text: "Hey, I'm ready to order now! Is the 10mg kit still in stock?",
-                    translation: "嗨，我现在准备下单了！10mg 套装还有现货吗？",
-                    translatedTo: "zh", senderName: "Elena Brooks", senderPhone: "14075556611",
-                    quotedId: "", quotedText: "", status: "read", hasMedia: false, media: nil,
-                    timestampMs: nowMs - 38 * min, at: ""
-                ),
-            ],
-            "12125558833@c.us": [
-                ChatMessage(
-                    id: "m_d1", waId: "wa_d1", chatId: "12125558833@c.us", account: "wa_main",
-                    side: "in", type: "text",
-                    text: "Thanks, I'll check the lab report tonight.",
-                    translation: "谢谢，我今晚看下检测报告。",
-                    translatedTo: "zh", senderName: "Daniel Carter", senderPhone: "12125558833",
-                    quotedId: "", quotedText: "", status: "read", hasMedia: false, media: nil,
-                    timestampMs: nowMs - 4 * hour, at: ""
-                ),
-            ],
-            "120363044118822@g.us": [
-                ChatMessage(
-                    id: "m_g1", waId: "wa_g1", chatId: "120363044118822@g.us", account: "wa_main",
-                    side: "in", type: "text",
-                    text: "今天下午4点前已全部发出，单号表已更新",
-                    translation: "", translatedTo: "", senderName: "仓库组", senderPhone: "",
-                    quotedId: "", quotedText: "", status: "read", hasMedia: false, media: nil,
-                    timestampMs: nowMs - 9 * min, at: ""
-                ),
-            ],
-            "120363099227744@g.us": [
-                ChatMessage(
-                    id: "m_g2", waId: "wa_g2", chatId: "120363099227744@g.us", account: "wa_backup",
-                    side: "in", type: "text",
-                    text: "Anyone splitting a 3-kit order this week?",
-                    translation: "这周有人一起拼 3 套的订单吗？",
-                    translatedTo: "zh", senderName: "Sofia", senderPhone: "17875551234",
-                    quotedId: "", quotedText: "", status: "read", hasMedia: false, media: nil,
-                    timestampMs: nowMs - 45 * min, at: ""
-                ),
-            ],
-        ]
-    }
-
-    private static func inferAccounts(from chats: [ChatSummary]) -> [WAAccountStatus] {
-        var seen = Set<String>()
-        var out: [WAAccountStatus] = []
-        for c in chats where !c.account.isEmpty && !seen.contains(c.account) {
-            seen.insert(c.account)
-            out.append(WAAccountStatus(account: c.account, state: "online", phone: "", name: "业务号 \(out.count + 1) (\(c.account))", restricted: false))
-        }
-        if out.isEmpty {
-            out.append(WAAccountStatus(account: "wa_main", state: "online", phone: "", name: "主业务号", restricted: false))
-        }
-        return out
     }
 
     private static func normalizeLanguageCode(_ raw: String) -> String {
@@ -1498,45 +1154,7 @@ final class MockWorkspaceStore {
         return newChat
     }
 
-    func checkNumber(phone: String) -> NumberCheckResult {
-        let digits = phone.filter(\.isNumber)
-        let ok = digits.count >= 7
-        return NumberCheckResult(
-            phone: phone,
-            registered: ok,
-            chatId: "\(digits)@c.us",
-            displayName: ok ? "WhatsApp 已验证用户" : ""
-        )
-    }
-
-    func groupInfo(for chatId: String) -> GroupInfoDetail {
-        let chat = groupChats.first(where: { $0.chatId == chatId })
-        var seen = Set<String>()
-        var members: [GroupMemberItem] = [
-            GroupMemberItem(id: "me", name: "\(snapshotDisplayName)（我）", phone: "", role: "admin"),
-        ]
-        for msg in messagesByChat[chatId] ?? [] where msg.side == "in" {
-            let key = !msg.senderPhone.isEmpty ? msg.senderPhone : msg.senderName
-            if !key.isEmpty && !seen.contains(key) {
-                seen.insert(key)
-                members.append(GroupMemberItem(
-                    id: "gm_\(seen.count)",
-                    name: msg.senderName.isEmpty ? "+\(msg.senderPhone)" : msg.senderName,
-                    phone: msg.senderPhone.isEmpty ? "" : "+\(msg.senderPhone)",
-                    role: seen.count == 1 ? "superadmin" : "member"
-                ))
-            }
-        }
-        return GroupInfoDetail(
-            chatId: chatId,
-            subject: chat?.name ?? "WhatsApp 群聊",
-            description: "WA Desk 群聊协同通道 · 支持收发与实时翻译",
-            participantCount: max(members.count, 3),
-            members: members
-        )
-    }
-
-    // MARK: - Outbound Translation & AI Ghost Candidates (1:1 fidelity-ai.js)
+    // MARK: - AI Persona Resolution (1:1 fidelity-ai.js)
 
     func resolvePersona(for chat: ChatSummary) -> AIPersonaItem? {
         if chat.aiPersona == "none" { return nil }
@@ -1546,186 +1164,6 @@ final class MockWorkspaceStore {
             if let hit = personas.first(where: { $0.id == accDef }) { return hit }
         }
         return personas.first(where: { $0.id == subsiteDefaultPersonaId }) ?? personas.first
-    }
-
-    func translateDraftForPreview(sourceText: String, targetLanguage: String) -> OutboundTranslationPreview {
-        let clean = sourceText.trimmingCharacters(in: .whitespacesAndNewlines)
-        let isSpanish = targetLanguage.contains("西")
-        let isPortuguese = targetLanguage.contains("葡")
-        let foreign: String
-        if isSpanish {
-            if clean.contains("免邮") || clean.contains("运费") {
-                foreign = "¡Hola! Sí, para pedidos de $380 o más el envío express es totalmente gratis con número de rastreo incluido."
-            } else if clean.contains("现货") || clean.contains("发货") {
-                foreign = "¡Sí, tenemos inventario disponible ahora mismo! Podemos despachar tu pedido mañana con seguimiento en línea."
-            } else {
-                foreign = "Hola, gracias por escribirnos. \(clean) — quedo atento para ayudarte con los detalles."
-            }
-        } else if isPortuguese {
-            foreign = "Olá! Temos estoque pronto para envio imediato. Me avise a quantidade desejada para confirmar o melhor valor."
-        } else {
-            if clean.contains("免邮") || clean.contains("运费") {
-                foreign = "Hi! Yes — orders over $380 qualify for complimentary express shipping with full tracking included."
-            } else if clean.contains("现货") || clean.contains("发货") || clean.contains("单号") {
-                foreign = "Yes, we have fresh stock ready to ship! Once confirmed, we'll dispatch within 24 hours and send your tracking number right away."
-            } else if clean.contains("报价") || clean.contains("价格") {
-                foreign = "Here is our direct pricing for you — let me know which quantity works best and I'll lock in the best rate."
-            } else {
-                foreign = "Hi! Thanks for getting back to me. \(clean) — please let me know if you'd like to move forward."
-            }
-        }
-        return OutboundTranslationPreview(
-            sourceText: clean,
-            targetLanguage: targetLanguage,
-            foreignText: foreign,
-            backTranslation: clean,
-            originLabel: "发送保护 · 译为\(targetLanguage)"
-        )
-    }
-
-    func generateAIGhostBatch(chat: ChatSummary, instruction: String, personaId: String, repName: String) -> AIGhostBatch {
-        let targetLang = chat.effectiveTargetLanguage ?? "英语"
-        let isSpanish = targetLang.contains("西")
-        let persona = personaId == "none" ? nil : personas.first(where: { $0.id == personaId })
-        let sign = repName.trimmingCharacters(in: .whitespacesAndNewlines)
-        let intro = sign.isEmpty ? "" : (isSpanish ? " Soy \(sign)." : " This is \(sign).")
-        let customerFirst = chat.name.split(separator: " ").first.map(String.init) ?? ""
-        let greetEs = customerFirst.isEmpty || customerFirst.first?.isNumber == true ? "¡Hola!" : "¡Hola \(customerFirst)!"
-        let greetEn = customerFirst.isEmpty || customerFirst.first?.isNumber == true ? "Hi there!" : "Hi \(customerFirst)!"
-
-        let analysis = "客户当前处于高意向咨询窗口（\(chat.source)），建议先直接回应核心关切再温和给出下一步确认，避免长篇推销感；按「\(persona?.name ?? "自然沟通")」生成 3 条区分度方案。"
-        let opts: [AIGhostOption]
-        if isSpanish {
-            opts = [
-                AIGhostOption(
-                    id: "opt_0", label: "自然推进（推荐）",
-                    text: "\(greetEs)\(intro) Sí, tenemos stock listo hoy y si llegas a $380 te incluyo el envío express gratis. ¿Te preparo el enlace para 2 kits?",
-                    aiText: "\(greetEs)\(intro) Sí, tenemos stock listo hoy y si llegas a $380 te incluyo el envío express gratis. ¿Te preparo el enlace para 2 kits?",
-                    preview: "你好！今天有现货，满 $380 包免费快递。要帮你准备好 2 套的下单链接吗？"
-                ),
-                AIGhostOption(
-                    id: "opt_1", label: "简短轻触达",
-                    text: "\(greetEs) Con 2 kits ya calificas para envío gratis a tu dirección. ¿Deseas que reservemos tu paquete hoy?",
-                    aiText: "\(greetEs) Con 2 kits ya calificas para envío gratis a tu dirección. ¿Deseas que reservemos tu paquete hoy?",
-                    preview: "你好！订 2 套就满足免邮条件了，需要今天先帮你留货吗？"
-                ),
-                AIGhostOption(
-                    id: "opt_2", label: "品质背书 + 促单",
-                    text: "\(greetEs)\(intro) Este lote viene con reporte COA recién verificado y envío discreto con rastreo. Confírmame la cantidad y salimos hoy mismo.",
-                    aiText: "\(greetEs)\(intro) Este lote viene con reporte COA recién verificado y envío discreto con rastreo. Confírmame la cantidad y salimos hoy mismo.",
-                    preview: "你好！本批次带最新 COA 检测报告并支持隐私追踪发货，确认数量今天就能安排。"
-                ),
-            ]
-        } else {
-            opts = [
-                AIGhostOption(
-                    id: "opt_0", label: "温和推进（推荐）",
-                    text: "\(greetEn)\(intro) Yes, we have fresh stock ready right now — and orders over $380 include complimentary express shipping with tracking. Would you like me to set up your order today?",
-                    aiText: "\(greetEn)\(intro) Yes, we have fresh stock ready right now — and orders over $380 include complimentary express shipping with tracking. Would you like me to set up your order today?",
-                    preview: "嗨！目前都有新鲜现货，满 $380 免费升级带追踪的快递。需要我今天帮您安排订单吗？"
-                ),
-                AIGhostOption(
-                    id: "opt_1", label: "简短防打扰",
-                    text: "\(greetEn) Just a quick update — everything is in stock and ready to ship within 24h. Let me know what quantity you'd like!",
-                    aiText: "\(greetEn) Just a quick update — everything is in stock and ready to ship within 24h. Let me know what quantity you'd like!",
-                    preview: "简单同步一下——都有现货，24 小时内可发，告诉我您需要的数量就行！"
-                ),
-                AIGhostOption(
-                    id: "opt_2", label: "打消顾虑 + 锁单",
-                    text: "\(greetEn)\(intro) Every batch is third-party lab tested (happy to share the COA photo anytime) and shipped discreetly with tracking. Want me to reserve a kit for you?",
-                    aiText: "\(greetEn)\(intro) Every batch is third-party lab tested (happy to share the COA photo anytime) and shipped discreetly with tracking. Want me to reserve a kit for you?",
-                    preview: "嗨！每批都经过第三方检测（随时可发 COA 图）且隐私带单号发出，需要为您先留一套吗？"
-                ),
-            ]
-        }
-
-        return AIGhostBatch(
-            id: UUID(),
-            chatId: chat.chatId,
-            loading: false,
-            error: "",
-            personaId: personaId,
-            personaName: persona?.name ?? "",
-            targetLang: targetLang,
-            instruction: instruction,
-            analysis: analysis,
-            options: opts,
-            selectedIndex: 0,
-            editing: false,
-            editPending: false,
-            sending: false,
-            hasNewInbound: false
-        )
-    }
-
-    func applyAIGhostQuickEdit(option: AIGhostOption, how: String) -> AIGhostOption {
-        let clean = how.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !clean.isEmpty else { return option }
-        var next = option
-        if clean.contains("短") || clean.contains("精简") {
-            let parts = option.text.split(separator: ".").map(String.init)
-            next.text = (parts.first ?? option.text).trimmingCharacters(in: .whitespacesAndNewlines) + "."
-            next.preview = "（已按「\(clean)」精简）\(option.preview)"
-        } else {
-            next.text = "\(option.text) (\(clean))"
-            next.preview = "（已按「\(clean)」微调）\(option.preview)"
-        }
-        next.zhStale = false
-        next.editHow = ""
-        return next
-    }
-
-    func simulateIncomingMessage() -> InAppPushBanner {
-        let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
-        // Prefer a closed customer so user can immediately see "复联待处理" light up!
-        let targetIdx = directChats.firstIndex(where: { $0.engagement == "closed" && !$0.archived })
-            ?? directChats.firstIndex(where: { !$0.archived })
-        guard let idx = targetIdx else {
-            return InAppPushBanner(chatId: "", isGroup: false, title: "新客户消息", body: "Hi! Are you available?")
-        }
-        let target = directChats[idx]
-        let isSpanish = target.effectiveTargetLanguage?.contains("西") == true
-        let body = isSpanish
-            ? "Hola! Ya estoy listo para pagar, ¿me mandas el enlace ahora?"
-            : "Hi! I'm ready to confirm the order now — can you send the payment details?"
-        let zh = isSpanish
-            ? "你好！我准备好付款了，现在把链接发给我吧？"
-            : "你好！我现在准备确认下单了，可以把付款信息发我吗？"
-
-        let msg = ChatMessage(
-            id: "m_push_\(UUID().uuidString.prefix(6))",
-            waId: "wa_push_\(UUID().uuidString.prefix(6))",
-            chatId: target.chatId,
-            account: target.account,
-            side: "in",
-            type: "text",
-            text: body,
-            translation: zh,
-            translatedTo: "zh",
-            senderName: target.name,
-            senderPhone: target.phone,
-            quotedId: "",
-            quotedText: "",
-            status: "read",
-            hasMedia: false,
-            media: nil,
-            timestampMs: nowMs,
-            at: DesktopDateHelper.isoString(Date())
-        )
-        messagesByChat[target.chatId, default: []].append(msg)
-        directChats[idx].unread += 1
-        directChats[idx].lastMessageText = body
-        directChats[idx].lastMessageSide = "in"
-        directChats[idx].lastMessageStatus = ""
-        directChats[idx].lastMessageAt = nowMs
-
-        let suffix = directChats[idx].engagement == "closed" ? "【复联待处理】" : ""
-        return InAppPushBanner(
-            chatId: target.chatId,
-            isGroup: false,
-            title: "\(target.name) \(suffix)",
-            body: "\(body)\n译：\(zh)"
-        )
     }
 
     // MARK: - Internal Helpers

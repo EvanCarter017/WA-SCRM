@@ -63,12 +63,9 @@ struct ChatListView: View {
                 || chat.tags.contains(where: { appState.mockStore.tagName(for: $0).lowercased().contains(q) }) {
                 return true
             }
-            if appState.isDemoMode {
-                return appState.mockStore.messages(for: chat.chatId).contains {
-                    $0.text.lowercased().contains(q) || $0.translation.lowercased().contains(q)
-                }
+            return appState.mockStore.messages(for: chat.chatId).contains {
+                $0.text.lowercased().contains(q) || $0.translation.lowercased().contains(q)
             }
-            return false
         }
     }
 
@@ -231,7 +228,10 @@ struct ChatListView: View {
                                     appState.selectedAccountFilter = acc.account
                                     appState.syncFromMockStore(search: searchText)
                                 } label: {
-                                    Label(acc.name, systemImage: appState.selectedAccountFilter == acc.account ? "checkmark" : "iphone")
+                                    Label(
+                                        "\(acc.displayLabel)\(acc.state == "online" ? "" : "（离线）")",
+                                        systemImage: appState.selectedAccountFilter == acc.account ? "checkmark" : "iphone"
+                                    )
                                 }
                             }
                         } label: {
@@ -281,6 +281,7 @@ struct ChatListView: View {
                             Image(systemName: "ellipsis.circle")
                                 .foregroundStyle(.primary)
                         }
+                        .tint(.primary)
 
                         Button {
                             showNewChat = true
@@ -348,7 +349,7 @@ struct ChatListView: View {
 
     private var selectedAccountLabel: String {
         if appState.selectedAccountFilter == "all" { return "全部号码" }
-        return appState.waAccounts.first(where: { $0.account == appState.selectedAccountFilter })?.name ?? "当前号码"
+        return appState.waAccounts.first(where: { $0.account == appState.selectedAccountFilter })?.displayLabel ?? "当前号码"
     }
 
     private func toggleSelect(_ id: String) {
@@ -516,6 +517,7 @@ struct ChatRowView: View {
     let chat: ChatSummary
 
     var body: some View {
+        let _ = appState.storeRevision
         HStack(alignment: .center, spacing: 12) {
             ChatAvatarView(chat: chat, size: 48)
 
@@ -550,7 +552,7 @@ struct ChatRowView: View {
                 HStack(alignment: .center, spacing: 6) {
                     if chat.lastMessageSide == "out" {
                         let resolvedStatus = chat.lastMessageStatus.isEmpty
-                            ? (appState.isDemoMode ? (appState.mockStore.messages(for: chat.chatId).last?.status ?? "sent") : "sent")
+                            ? (appState.mockStore.messages(for: chat.chatId).last?.status ?? "sent")
                             : chat.lastMessageStatus
                         if resolvedStatus != "revoked" {
                             WhatsAppReceiptTickView(status: resolvedStatus, compact: true)
@@ -655,10 +657,10 @@ struct ChatAvatarView: View {
             }
         }
         .task(id: chat.avatarUrl) {
-            guard localImage == nil, !chat.avatarUrl.isEmpty, chat.avatarUrl.hasPrefix("/api/"), !appState.isDemoMode else { return }
-            if let data = try? await appState.api.fetchBinary(path: chat.avatarUrl),
-               let img = UIImage(data: data) {
-                remoteImage = img
+            guard localImage == nil, !chat.avatarUrl.isEmpty, chat.avatarUrl.hasPrefix("/api/") else { return }
+            let key = "avatar_\(chat.avatarUrl)@160"
+            remoteImage = await appState.fetchRemoteImage(cacheKey: key, maxPixelSize: 160) {
+                try await appState.api.fetchBinary(path: chat.avatarUrl)
             }
         }
     }
@@ -748,7 +750,7 @@ struct NewCustomerChatSheet: View {
                     if !appState.waAccounts.isEmpty {
                         Picker("归属接待号", selection: $selectedAccount) {
                             ForEach(appState.waAccounts) { acc in
-                                Text("\(acc.name)\(acc.state == "online" ? "" : "（未在线）")").tag(acc.account)
+                                Text("\(acc.displayLabel)\(acc.state == "online" ? "" : "（离线）")").tag(acc.account)
                             }
                         }
                     }
@@ -824,13 +826,12 @@ struct NewCustomerChatSheet: View {
         isChecking = true
         defer { isChecking = false }
         let clean = fullPhone
-        if appState.isDemoMode {
-            try? await Task.sleep(for: .milliseconds(250))
-            checkResult = appState.mockStore.checkNumber(phone: clean)
-        } else {
-            let acc = selectedAccount.isEmpty ? (appState.waAccounts.first?.account ?? "wa_main") : selectedAccount
-            checkResult = try? await appState.api.checkNumber(account: acc, number: clean)
+        let acc = selectedAccount.isEmpty ? (appState.waAccounts.first?.account ?? "") : selectedAccount
+        guard !acc.isEmpty else {
+            appState.showToast("暂无可用 WhatsApp 号码")
+            return
         }
+        checkResult = try? await appState.api.checkNumber(account: acc, number: clean)
     }
 }
 

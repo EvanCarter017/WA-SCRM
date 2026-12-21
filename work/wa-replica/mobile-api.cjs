@@ -912,10 +912,28 @@ function createMobileApi({ dir, siteId, site, waLink = null, apnsPush = null, no
     }
 
     const ai = d.ai && typeof d.ai === 'object' ? d.ai : {};
-    const accounts = Array.isArray(d.accounts) ? d.accounts : [];
+    const rawAccounts = Array.isArray(d.accounts) ? d.accounts : [];
+    const accounts = rawAccounts
+      .filter(a => a && a.id)
+      .map(a => ({
+        account: String(a.id),
+        name: String(a.name || a.number || a.phone || a.id),
+        phone: String(a.number || a.phone || ''),
+        state: String(a.linkState || a.state || 'offline'),
+        restricted: Boolean(a.restricted),
+      }));
+    const notesByChat = {};
+    const countryByChat = {};
+    for (const c of customers) {
+      if (!c) continue;
+      const key = String(c.waChat || c.chatId || c.id || '').trim();
+      if (!key) continue;
+      if (typeof c.notes === 'string' && c.notes.trim()) notesByChat[key] = c.notes;
+      if (typeof c.country === 'string' && c.country.trim()) countryByChat[key] = c.country;
+    }
     const defaultRep = String(ai.repName || '');
     const repNamesByAccount = {};
-    for (const a of accounts) {
+    for (const a of rawAccounts) {
       if (!a?.id) continue;
       const mapped = (ai.repNames && ai.repNames[a.id]) || defaultRep;
       if (mapped) repNamesByAccount[String(a.id)] = String(mapped);
@@ -932,11 +950,14 @@ function createMobileApi({ dir, siteId, site, waLink = null, apnsPush = null, no
     return {
       site: siteId,
       docVersion: Number(snap?.version || 0),
+      accounts,
       tags,
       chatGroups,
       tasksByCustomer,
       ordersByCustomer,
       activitiesByCustomer,
+      notesByChat,
+      countryByChat,
       personas,
       defaultPersonaId: String(ai.defaultPersona || ''),
       repNamesByAccount,
@@ -1126,22 +1147,25 @@ function createMobileApi({ dir, siteId, site, waLink = null, apnsPush = null, no
         const user = requireAgent(req);
         const tab = String(url.searchParams.get('tab') || 'all').toLowerCase();
         const q = String(url.searchParams.get('q') || '').trim().toLowerCase();
-        const limit = Math.max(1, Math.min(200, Number(url.searchParams.get('limit') || 50) || 50));
+        const limit = Math.max(1, Math.min(500, Number(url.searchParams.get('limit') || 200) || 200));
         const offset = Math.max(0, Number(url.searchParams.get('offset') || 0) || 0);
         const proj = await loadMergedProjection(user);
 
         let groupUnreadCount = 0;
         let directUnreadCount = 0;
-        const allItems = [...proj.chatByKey.values()].filter(c => !c.archived);
+        const rawAll = [...proj.chatByKey.values()];
+        const allItems = rawAll.filter(c => !c.archived);
         for (const c of allItems) {
           if (c.isGroup) groupUnreadCount += c.unread;
           else directUnreadCount += c.unread;
         }
-        let filtered = allItems.filter(c => {
-          if (tab === 'groups') return c.isGroup;
-          if (tab === 'unread') return !c.isGroup && c.unread > 0;
-          return !c.isGroup;
-        });
+        let filtered = tab === 'archived'
+          ? rawAll.filter(c => c.archived && !c.isGroup)
+          : allItems.filter(c => {
+              if (tab === 'groups') return c.isGroup;
+              if (tab === 'unread') return !c.isGroup && c.unread > 0;
+              return !c.isGroup;
+            });
         if (q) {
           filtered = filtered.filter(c =>
             c.name.toLowerCase().includes(q)
@@ -1164,7 +1188,14 @@ function createMobileApi({ dir, siteId, site, waLink = null, apnsPush = null, no
           groupUnreadCount,
           docVersion: proj.docVersion,
           lastEventSeq: proj.lastEventSeq,
-          accounts: proj.accounts.map(a => ({ id: a.id, name: a.name || a.id, phone: a.phone || '' })),
+          accounts: proj.accounts.map(a => ({
+            account: String(a.id || ''),
+            id: String(a.id || ''),
+            name: String(a.name || a.number || a.phone || a.id || ''),
+            phone: String(a.number || a.phone || ''),
+            state: String(a.linkState || a.state || 'offline'),
+            restricted: Boolean(a.restricted),
+          })),
           chats,
         });
       }

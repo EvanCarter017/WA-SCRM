@@ -623,21 +623,13 @@ struct MaterialsManagerView: View {
         }
         .sheet(item: $sendingMaterial) { mat in
             CustomerTargetPickerSheet(title: "选择客户发送素材") { target in
-                if appState.isDemoMode {
-                    let kind = mat.kind == "pdf" ? "document" : mat.kind
-                    let filePath = mat.localRelativePath.isEmpty ? mat.fileName : mat.localRelativePath
-                    let media = ChatMediaInfo(mime: kind == "image" ? "image/jpeg" : "application/pdf", filename: filePath, kind: kind)
-                    _ = appState.mockStore.appendOutgoingMessage(chatId: target.chatId, text: mat.caption, type: kind, media: media)
-                    appState.syncFromMockStore()
-                } else {
-                    let acc = target.account
-                    let cid = target.chatId
-                    let matId = mat.id
-                    let cap = mat.caption
-                    appState.runOnlineSync("发送素材") {
-                        try await appState.api.sendMaterial(account: acc, to: cid, materialId: matId, caption: cap)
-                        await appState.refreshAllChats()
-                    }
+                let acc = target.account
+                let cid = target.chatId
+                let matId = mat.id
+                let cap = mat.caption
+                appState.runOnlineSync("发送素材") {
+                    try await appState.api.sendMaterial(account: acc, to: cid, materialId: matId, caption: cap)
+                    await appState.refreshAllChats()
                 }
                 sendingMaterial = nil
                 appState.showToast("已发送「\(mat.title)」给 \(target.name)")
@@ -1413,9 +1405,14 @@ struct AccountsAndAISettingsView: View {
                                     .fill(acc.state == "online" ? WADeskTheme.waGreen : WADeskTheme.warningAmber)
                                     .frame(width: 9, height: 9)
                                 VStack(alignment: .leading, spacing: 2) {
-                                    Text(acc.name)
-                                        .font(.subheadline.weight(.medium))
-                                        .foregroundStyle(.primary)
+                                    HStack(spacing: 6) {
+                                        Text(acc.displayLabel)
+                                            .font(.subheadline.weight(.medium))
+                                            .foregroundStyle(.primary)
+                                        Text(acc.state == "online" ? "在线" : "离线")
+                                            .font(.caption2.weight(.semibold))
+                                            .foregroundStyle(acc.state == "online" ? WADeskTheme.waGreen : WADeskTheme.warningAmber)
+                                    }
                                     if !acc.phone.isEmpty {
                                         Text(acc.phone)
                                             .font(.caption.monospacedDigit())
@@ -1457,17 +1454,6 @@ struct AccountsAndAISettingsView: View {
                 ))
             }
 
-            if appState.isDemoMode {
-                Section("沙盒验收工具") {
-                    Button {
-                        appState.triggerDemoIncomingPush()
-                    } label: {
-                        Label("模拟客户新消息 / 复联回流推送", systemImage: "bell.badge.fill")
-                            .foregroundStyle(WADeskTheme.primaryBlue)
-                    }
-                }
-            }
-
             if let session = appState.session {
                 Section("账号与版本") {
                     HStack {
@@ -1479,9 +1465,9 @@ struct AccountsAndAISettingsView: View {
                     HStack {
                         Text("运行模式")
                         Spacer()
-                        Text(appState.isDemoMode ? (appState.mockStore.isRealSnapshot ? "真实只读快照" : "离线演示") : "线上实时同步")
+                        Text("线上实时同步")
                             .font(.caption.weight(.semibold))
-                            .foregroundStyle(appState.isDemoMode ? WADeskTheme.primaryBlue : WADeskTheme.waGreen)
+                            .foregroundStyle(WADeskTheme.waGreen)
                     }
                     HStack {
                         Text("客户端版本")
@@ -1594,7 +1580,7 @@ private struct RemoteMaterialThumbnailView: View {
                 Button {
                     if let fullLocal = LocalMediaResolver.loadMediaImage(relativePath: material.localRelativePath, maxPixelSize: 1600) {
                         onOpenLightbox(fullLocal)
-                    } else if !appState.isDemoMode {
+                    } else {
                         Task {
                             let fullKey = "mat_full_\(material.id)@1600"
                             let full = await appState.fetchRemoteImage(cacheKey: fullKey, maxPixelSize: 1600) {
@@ -1602,8 +1588,6 @@ private struct RemoteMaterialThumbnailView: View {
                             }
                             onOpenLightbox(full ?? img)
                         }
-                    } else {
-                        onOpenLightbox(img)
                     }
                 } label: {
                     Image(uiImage: img)
@@ -1625,7 +1609,7 @@ private struct RemoteMaterialThumbnailView: View {
             }
         }
         .task(id: material.id) {
-            guard localThumb == nil, remoteThumb == nil, !appState.isDemoMode, material.kind == "image" else { return }
+            guard localThumb == nil, remoteThumb == nil, material.kind == "image" else { return }
             let cacheKey = "mat_thumb_\(material.id)@180"
             remoteThumb = await appState.fetchRemoteImage(cacheKey: cacheKey, maxPixelSize: 180) {
                 try await appState.api.fetchMaterialFile(materialId: material.id, thumb: true)

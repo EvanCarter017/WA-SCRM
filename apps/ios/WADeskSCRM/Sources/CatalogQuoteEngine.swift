@@ -497,7 +497,24 @@ public struct CatalogSnapshot: Codable, Sendable, Equatable {
         couponPresets = (try? c.decodeIfPresent([CatalogCouponPreset].self, forKey: .couponPresets)) ?? []
     }
 
-    /// Fallback snapshot aligned with real VialCove HQ rules (used only when no live API or local seed snapshot is present).
+    /// Clean empty catalog snapshot prior to live `/api/crm/catalog/snapshot` hydration (zero demo items).
+    public static let empty = CatalogSnapshot(
+        available: false,
+        snapshotVersion: "",
+        currency: "USD",
+        source: "",
+        syncedAt: "",
+        generatedAt: "",
+        stale: false,
+        lastError: "",
+        items: [],
+        shippingRules: [],
+        protectionRule: nil,
+        giftRules: [],
+        couponPresets: []
+    )
+
+    /// Rule-set fixture used solely by unit tests (never loaded into production app state).
     public static let fallbackDefault = CatalogSnapshot(
         available: true,
         snapshotVersion: "offline_default",

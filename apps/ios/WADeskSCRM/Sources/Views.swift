@@ -380,33 +380,9 @@ struct LoginView: View {
                 .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
                 .disabled(appState.isBusy || username.trimmingCharacters(in: .whitespaces).isEmpty || password.isEmpty)
 
-                HStack {
-                    Rectangle().fill(Color(.separator)).frame(height: 0.5)
-                    Text("沙盒验收模式")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                    Rectangle().fill(Color(.separator)).frame(height: 0.5)
-                }
-                .padding(.top, 4)
-
-                Button {
-                    appState.enterDemoMode()
-                } label: {
-                    HStack(spacing: 8) {
-                        Image(systemName: "sparkles")
-                        Text(appState.mockStore.isRealSnapshot ? "进入真实业务只读快照（\(appState.mockStore.snapshotSiteName)）" : "进入离线演示模式")
-                            .font(.subheadline.weight(.semibold))
-                    }
-                    .frame(maxWidth: .infinity)
-                    .frame(height: 46)
-                }
-                .buttonStyle(.bordered)
-                .tint(WADeskTheme.primaryBlue)
-                .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-
                 Spacer()
 
-                Text("v\(appState.appVersion) · 桌面同源逻辑 v1b")
+                Text("v\(appState.appVersion) · WA Desk SCRM")
                     .font(.caption2)
                     .foregroundStyle(.tertiary)
                     .padding(.bottom, 8)
@@ -486,12 +462,12 @@ struct WorkspaceTabView: View {
                                         Text(session.displayName)
                                             .font(.headline)
                                             .foregroundStyle(.primary)
-                                        Text(appState.isDemoMode ? (appState.mockStore.isRealSnapshot ? "真实快照" : "演示模式") : "线上实时")
+                                        Text("线上实时")
                                             .font(.caption2.weight(.semibold))
-                                            .foregroundStyle(appState.isDemoMode ? WADeskTheme.primaryBlue : WADeskTheme.waGreen)
+                                            .foregroundStyle(WADeskTheme.waGreen)
                                             .padding(.horizontal, 6)
                                             .padding(.vertical, 2)
-                                            .background((appState.isDemoMode ? WADeskTheme.primaryBlue : WADeskTheme.waGreen).opacity(0.12), in: Capsule())
+                                            .background(WADeskTheme.waGreen.opacity(0.12), in: Capsule())
                                     }
                                     Text("子站：\(session.site) · 在线号码 \(appState.waAccounts.filter { $0.state == "online" }.count)/\(appState.waAccounts.count) · 发送保护\(appState.sendGuardEnabled ? "开" : "关")")
                                         .font(.caption)
@@ -660,37 +636,6 @@ struct WorkspaceTabView: View {
                             }
                             .buttonStyle(.plain)
                         }
-                    }
-
-                    // Quick Sandbox Simulation Card (only in demo/snapshot mode)
-                    if appState.isDemoMode {
-                        Button {
-                            appState.triggerDemoIncomingPush()
-                        } label: {
-                            HStack(spacing: 10) {
-                                Image(systemName: "bell.badge.fill")
-                                    .foregroundStyle(WADeskTheme.primaryBlue)
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text("模拟客户新消息 / 复联回流推送")
-                                        .font(.subheadline.weight(.semibold))
-                                        .foregroundStyle(.primary)
-                                    Text("测试 App 内顶部横幅弹出与点击直达客户对话")
-                                        .font(.caption)
-                                        .foregroundStyle(.secondary)
-                                }
-                                Spacer()
-                                Image(systemName: "play.circle.fill")
-                                    .font(.title3)
-                                    .foregroundStyle(WADeskTheme.primaryBlue)
-                            }
-                            .padding(14)
-                            .background(Color(.systemBackground), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-                            .overlay(
-                                RoundedRectangle(cornerRadius: 14, style: .continuous)
-                                    .strokeBorder(WADeskTheme.primaryBlue.opacity(0.28), lineWidth: 0.8)
-                            )
-                        }
-                        .buttonStyle(.plain)
                     }
                 }
                 .padding(.horizontal, 14)

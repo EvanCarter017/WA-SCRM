@@ -1233,26 +1233,20 @@ struct ChatDetailView: View {
         isTranslating = true
         defer { isTranslating = false }
 
-        if appState.isDemoMode {
-            try? await Task.sleep(for: .milliseconds(220))
-            outboundPreview = appState.mockStore.translateDraftForPreview(sourceText: trimmed, targetLanguage: lang)
+        do {
+            let ctx = messages.suffix(6).map { ["from": $0.side == "out" ? "me" : "customer", "text": String($0.text.prefix(300))] }
+            let translated = try await appState.api.translateOutboundReply(trimmed, to: lang, context: ctx)
+            outboundPreview = OutboundTranslationPreview(
+                sourceText: trimmed,
+                targetLanguage: lang,
+                foreignText: translated,
+                backTranslation: trimmed,
+                originLabel: "发送保护 · 译为\(lang)"
+            )
             UIImpactFeedbackGenerator(style: .light).impactOccurred()
             appState.showToast("已译为\(lang)，确认后再点「发译文」发出")
-        } else {
-            do {
-                let ctx = messages.suffix(6).map { ["from": $0.side == "out" ? "me" : "customer", "text": String($0.text.prefix(300))] }
-                let translated = try await appState.api.translateOutboundReply(trimmed, to: lang, context: ctx)
-                outboundPreview = OutboundTranslationPreview(
-                    sourceText: trimmed,
-                    targetLanguage: lang,
-                    foreignText: translated,
-                    backTranslation: trimmed,
-                    originLabel: "发送保护 · 译为\(lang)"
-                )
-                appState.showToast("已译为\(lang)，确认后再点「发译文」发出")
-            } catch {
-                errorText = "未能取得译文，消息未发送：\(error.localizedDescription)"
-            }
+        } catch {
+            errorText = "未能取得译文，消息未发送：\(error.localizedDescription)"
         }
     }
 
@@ -1266,22 +1260,6 @@ struct ChatDetailView: View {
         appState.ghostBatchesByChat.removeValue(forKey: currentChat.chatId)
         defer { isSending = false }
 
-        if appState.isDemoMode {
-            let sent = appState.mockStore.appendOutgoingMessage(
-                chatId: currentChat.chatId,
-                text: clean,
-                chineseBackTranslation: chineseBackTranslation,
-                quoted: replyTarget
-            )
-            messages.append(sent)
-            draftText = ""
-            outboundPreview = nil
-            quotedMessage = nil
-            appState.syncFromMockStore()
-            UIImpactFeedbackGenerator(style: .light).impactOccurred()
-            return
-        }
-
         do {
             try await appState.api.sendMessage(
                 account: currentChat.account,
@@ -1292,6 +1270,7 @@ struct ChatDetailView: View {
             draftText = ""
             outboundPreview = nil
             quotedMessage = nil
+            UIImpactFeedbackGenerator(style: .light).impactOccurred()
             await loadMessages()
             await appState.refreshAllChats()
         } catch {
@@ -1324,49 +1303,39 @@ struct ChatDetailView: View {
         appState.ghostBatchesByChat[currentChat.chatId] = loadingBatch
 
         Task {
-            if appState.isDemoMode {
-                try? await Task.sleep(for: .milliseconds(320))
-                let batch = appState.mockStore.generateAIGhostBatch(
-                    chat: currentChat,
+            do {
+                let rawPersonaText = appState.mockStore.personas.first(where: { $0.id == personaId })?.text ?? ""
+                let personaText = repName.isEmpty ? rawPersonaText : "\(rawPersonaText)\n对外英文名：\(repName)"
+                let ctx = messages.suffix(20).map { ["from": $0.side == "out" ? "me" : "customer", "text": String($0.text.prefix(500))] }
+                let res = try await appState.api.generateAICandidates(
+                    text: "",
                     instruction: instruction,
-                    personaId: personaId,
-                    repName: repName
+                    targetLanguage: lang,
+                    persona: personaText,
+                    context: ctx,
+                    notes: appState.mockStore.customerProfile(for: currentChat.chatId)?.notes ?? ""
                 )
-                appState.ghostBatchesByChat[currentChat.chatId] = batch
-            } else {
-                do {
-                    let personaText = appState.mockStore.personas.first(where: { $0.id == personaId })?.text ?? ""
-                    let ctx = messages.suffix(20).map { ["from": $0.side == "out" ? "me" : "customer", "text": String($0.text.prefix(500))] }
-                    let res = try await appState.api.generateAICandidates(
-                        text: "",
-                        instruction: instruction,
-                        targetLanguage: lang,
-                        persona: personaText,
-                        context: ctx,
-                        notes: appState.mockStore.customerProfile(for: currentChat.chatId)?.notes ?? ""
-                    )
-                    appState.ghostBatchesByChat[currentChat.chatId] = AIGhostBatch(
-                        id: UUID(),
-                        chatId: currentChat.chatId,
-                        loading: false,
-                        error: res.options.isEmpty ? "未能生成候选回复，请重试。" : "",
-                        personaId: personaId,
-                        personaName: pName,
-                        targetLang: lang,
-                        instruction: instruction,
-                        analysis: res.analysis,
-                        options: res.options,
-                        selectedIndex: 0,
-                        editing: false,
-                        editPending: false,
-                        sending: false,
-                        hasNewInbound: false
-                    )
-                } catch {
-                    updateGhostBatch {
-                        $0.loading = false
-                        $0.error = error.localizedDescription
-                    }
+                appState.ghostBatchesByChat[currentChat.chatId] = AIGhostBatch(
+                    id: UUID(),
+                    chatId: currentChat.chatId,
+                    loading: false,
+                    error: res.options.isEmpty ? "未能生成候选回复，请重试。" : "",
+                    personaId: personaId,
+                    personaName: pName,
+                    targetLang: lang,
+                    instruction: instruction,
+                    analysis: res.analysis,
+                    options: res.options,
+                    selectedIndex: 0,
+                    editing: false,
+                    editPending: false,
+                    sending: false,
+                    hasNewInbound: false
+                )
+            } catch {
+                updateGhostBatch {
+                    $0.loading = false
+                    $0.error = error.localizedDescription
                 }
             }
         }
@@ -1380,15 +1349,38 @@ struct ChatDetailView: View {
 
     private func runAIGhostQuickEdit(index: Int) {
         guard let batch = appState.ghostBatchesByChat[currentChat.chatId], index < batch.options.count else { return }
-        let how = batch.options[index].editHow.trimmingCharacters(in: .whitespacesAndNewlines)
+        let currentOpt = batch.options[index]
+        let how = currentOpt.editHow.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !how.isEmpty else { return }
+        let lang = batch.targetLang
+        let personaText = appState.mockStore.personas.first(where: { $0.id == batch.personaId })?.text ?? ""
+        let ctx = messages.suffix(12).map { ["from": $0.side == "out" ? "me" : "customer", "text": String($0.text.prefix(300))] }
+        let notes = appState.mockStore.customerProfile(for: currentChat.chatId)?.notes ?? ""
         updateGhostBatch { $0.editPending = true }
         Task {
-            try? await Task.sleep(for: .milliseconds(250))
-            let updated = appState.mockStore.applyAIGhostQuickEdit(option: batch.options[index], how: how)
-            updateGhostBatch { b in
-                b.editPending = false
-                if index < b.options.count { b.options[index] = updated }
+            do {
+                let res = try await appState.api.generateAICandidates(
+                    text: currentOpt.text,
+                    instruction: how,
+                    targetLanguage: lang,
+                    persona: personaText,
+                    context: ctx,
+                    notes: notes
+                )
+                updateGhostBatch { b in
+                    b.editPending = false
+                    if let first = res.options.first, index < b.options.count {
+                        var next = b.options[index]
+                        next.text = first.text
+                        next.preview = first.preview
+                        next.zhStale = false
+                        next.editHow = ""
+                        b.options[index] = next
+                    }
+                }
+            } catch {
+                updateGhostBatch { $0.editPending = false }
+                appState.showToast("AI 微调失败：\(error.localizedDescription)")
             }
         }
     }
@@ -1432,52 +1424,31 @@ struct ChatDetailView: View {
     private func loadMessages() async {
         isLoading = true
         defer { isLoading = false }
-        if appState.isDemoMode {
-            messages = appState.mockStore.messages(for: currentChat.chatId)
-            return
-        }
         do {
             let res = try await appState.api.fetchMessages(chatId: currentChat.chatId)
             messages = res.messages
+            appState.mockStore.hydrateOnlineMessages(chatId: currentChat.chatId, messages: res.messages)
         } catch {
             errorText = error.localizedDescription
         }
     }
 
     private func sendMaterial(_ mat: MaterialAssetItem) {
-        let kind = mat.kind == "pdf" ? "document" : mat.kind
-        let filePath = mat.localRelativePath.isEmpty ? mat.fileName : mat.localRelativePath
-        let media = ChatMediaInfo(mime: kind == "image" ? "image/jpeg" : "application/pdf", filename: filePath, kind: kind)
-        if appState.isDemoMode {
-            let sent = appState.mockStore.appendOutgoingMessage(chatId: currentChat.chatId, text: mat.caption, type: kind, media: media)
-            messages.append(sent)
-            appState.syncFromMockStore()
-            appState.showToast("已发送素材「\(mat.title)」")
-        } else {
-            let acc = currentChat.account
-            let cid = currentChat.chatId
-            Task {
-                do {
-                    try await appState.api.sendMaterial(account: acc, to: cid, materialId: mat.id, caption: mat.caption)
-                    appState.showToast("已发送素材「\(mat.title)」")
-                    await loadMessages()
-                    await appState.refreshAllChats()
-                } catch {
-                    appState.showToast("素材发送失败：\(error.localizedDescription)")
-                }
+        let acc = currentChat.account
+        let cid = currentChat.chatId
+        Task {
+            do {
+                try await appState.api.sendMaterial(account: acc, to: cid, materialId: mat.id, caption: mat.caption)
+                appState.showToast("已发送素材「\(mat.title)」")
+                await loadMessages()
+                await appState.refreshAllChats()
+            } catch {
+                appState.showToast("素材发送失败：\(error.localizedDescription)")
             }
         }
     }
 
     private func sendPickedPhoto(image: UIImage, caption: String) {
-        if appState.isDemoMode {
-            let savedRelPath = LocalMediaResolver.saveTemporaryPhoto(image) ?? "photo.jpg"
-            let media = ChatMediaInfo(mime: "image/jpeg", filename: savedRelPath, kind: "image")
-            let sent = appState.mockStore.appendOutgoingMessage(chatId: currentChat.chatId, text: caption, type: "image", media: media)
-            messages.append(sent)
-            appState.syncFromMockStore()
-            return
-        }
         guard let bytes = image.jpegData(compressionQuality: 0.82) else {
             appState.showToast("图片压缩失败")
             return
@@ -1498,95 +1469,70 @@ struct ChatDetailView: View {
     }
 
     private func react(to msg: ChatMessage, emoji: String) {
-        if appState.isDemoMode {
-            appState.mockStore.toggleReaction(chatId: currentChat.chatId, messageId: msg.id, emoji: emoji)
-            messages = appState.mockStore.messages(for: currentChat.chatId)
-        } else {
-            Task { try? await appState.api.sendReaction(account: currentChat.account, chatId: currentChat.chatId, messageId: msg.waId.isEmpty ? msg.id : msg.waId, emoji: emoji) }
+        Task {
+            try? await appState.api.sendReaction(account: currentChat.account, chatId: currentChat.chatId, messageId: msg.waId.isEmpty ? msg.id : msg.waId, emoji: emoji)
+            await loadMessages()
         }
     }
 
     private func toggleStarMessages(_ ids: [String]) {
-        if appState.isDemoMode {
-            appState.mockStore.toggleMessageStarred(chatId: currentChat.chatId, messageIds: ids)
-            messages = appState.mockStore.messages(for: currentChat.chatId)
-            appState.showToast("已更新星标消息")
-        } else {
+        Task {
             for id in ids {
                 if let m = messages.first(where: { $0.id == id }) {
-                    Task { try? await appState.api.setMessageStarred(account: currentChat.account, chatId: currentChat.chatId, messageId: m.waId.isEmpty ? m.id : m.waId, starred: !m.starred) }
+                    try? await appState.api.setMessageStarred(account: currentChat.account, chatId: currentChat.chatId, messageId: m.waId.isEmpty ? m.id : m.waId, starred: !m.starred)
                 }
             }
+            appState.showToast("已更新星标消息")
+            await loadMessages()
         }
     }
 
     private func transcribe(_ msg: ChatMessage) {
-        if appState.isDemoMode {
-            _ = appState.mockStore.transcribeVoice(chatId: currentChat.chatId, messageId: msg.id)
-            messages = appState.mockStore.messages(for: currentChat.chatId)
-        } else {
-            Task {
-                if let txt = try? await appState.api.transcribeVoice(account: currentChat.account, chatId: currentChat.chatId, messageId: msg.waId.isEmpty ? msg.id : msg.waId),
-                   let idx = messages.firstIndex(where: { $0.id == msg.id }) {
-                    messages[idx].text = txt
-                }
+        Task {
+            if let txt = try? await appState.api.transcribeVoice(account: currentChat.account, chatId: currentChat.chatId, messageId: msg.waId.isEmpty ? msg.id : msg.waId),
+               let idx = messages.firstIndex(where: { $0.id == msg.id }) {
+                messages[idx].text = txt
             }
         }
     }
 
     private func translateSingle(_ msg: ChatMessage) {
-        if appState.isDemoMode {
-            _ = appState.mockStore.translateSingleMessage(chatId: currentChat.chatId, messageId: msg.id)
-            messages = appState.mockStore.messages(for: currentChat.chatId)
-        } else {
-            Task {
-                if let zh = try? await appState.api.translateText(msg.text),
-                   let idx = messages.firstIndex(where: { $0.id == msg.id }) {
-                    messages[idx].translation = zh
-                }
+        Task {
+            if let zh = try? await appState.api.translateText(msg.text),
+               let idx = messages.firstIndex(where: { $0.id == msg.id }) {
+                messages[idx].translation = zh
             }
         }
     }
 
     private func forwardSelectedMessages(ids: [String], to targetIds: [String]) {
-        if appState.isDemoMode {
-            appState.mockStore.forwardMessages(fromChatId: currentChat.chatId, messageIds: ids, toChatIds: targetIds)
-            appState.syncFromMockStore()
-            appState.showToast("已转发至 \(targetIds.count) 个会话")
-        } else {
+        Task {
             for id in ids {
                 if let m = messages.first(where: { $0.id == id }) {
-                    Task { try? await appState.api.forwardMessage(account: currentChat.account, fromChat: currentChat.chatId, toChats: targetIds, messageId: m.waId.isEmpty ? m.id : m.waId) }
+                    try? await appState.api.forwardMessage(account: currentChat.account, fromChat: currentChat.chatId, toChats: targetIds, messageId: m.waId.isEmpty ? m.id : m.waId)
                 }
             }
+            appState.showToast("已转发至 \(targetIds.count) 个会话")
+            await appState.refreshAllChats()
         }
     }
 
     private func saveEditedMessage(_ msg: ChatMessage, newText: String) {
-        if appState.isDemoMode {
-            appState.mockStore.editMessage(chatId: currentChat.chatId, messageId: msg.id, newText: newText)
-            messages = appState.mockStore.messages(for: currentChat.chatId)
-            appState.syncFromMockStore()
-        } else {
-            Task {
-                try? await appState.api.editMessage(account: currentChat.account, chatId: currentChat.chatId, messageId: msg.waId.isEmpty ? msg.id : msg.waId, text: newText)
-                await loadMessages()
-            }
+        Task {
+            try? await appState.api.editMessage(account: currentChat.account, chatId: currentChat.chatId, messageId: msg.waId.isEmpty ? msg.id : msg.waId, text: newText)
+            await loadMessages()
         }
     }
 
     private func executeDelete(ids: [String], everyone: Bool) {
-        if appState.isDemoMode {
-            appState.mockStore.deleteMessages(chatId: currentChat.chatId, messageIds: ids, everyone: everyone)
-            messages = appState.mockStore.messages(for: currentChat.chatId)
-            appState.syncFromMockStore()
-            appState.showToast(everyone ? "已撤回所选消息" : "已从本地删除所选消息")
-        } else {
-            for id in ids {
-                if let m = messages.first(where: { $0.id == id }) {
-                    Task { try? await appState.api.deleteMessage(account: currentChat.account, chatId: currentChat.chatId, messageId: m.waId.isEmpty ? m.id : m.waId, everyone: everyone) }
-                }
+        let targets = ids.compactMap { id in messages.first(where: { $0.id == id }) }
+        Task {
+            for m in targets {
+                try? await appState.api.deleteMessage(account: currentChat.account, chatId: currentChat.chatId, messageId: m.waId.isEmpty ? m.id : m.waId, everyone: everyone)
             }
+            appState.showToast(everyone ? "已撤回所选消息" : "已删除所选消息")
+            await loadMessages()
+            await appState.refreshAllChats()
         }
         pendingDeleteIds = []
         isMsgSelectMode = false
@@ -2436,7 +2382,7 @@ private struct ChatMediaImageView: View {
             }
         }
         .task(id: message.id) {
-            guard localImg == nil, remoteImage == nil, !appState.isDemoMode else { return }
+            guard localImg == nil, remoteImage == nil else { return }
             let msgId = message.waId.isEmpty ? message.id : message.waId
             guard !message.account.isEmpty, !message.chatId.isEmpty, !msgId.isEmpty else { return }
             loading = true

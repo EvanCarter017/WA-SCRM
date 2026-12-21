@@ -439,19 +439,20 @@ struct GroupInfoSheet: View {
             .alert("修改群聊备注名", isPresented: $editingName) {
                 TextField("输入群聊备注名", text: $newName)
                 Button("保存") {
-                    appState.mockStore.updateChatProfile(chatId: chat.chatId, name: newName)
+                    let cleanName = newName.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let cid = chat.chatId
+                    appState.mockStore.updateChatProfile(chatId: cid, name: cleanName)
                     appState.syncFromMockStore()
+                    appState.runOnlineSync("群聊备注名") {
+                        try await appState.api.patchCustomer(chatId: cid, name: cleanName)
+                    }
                 }
                 Button("取消", role: .cancel) {}
             }
             .task {
                 isLoading = true
                 defer { isLoading = false }
-                if appState.isDemoMode {
-                    info = appState.mockStore.groupInfo(for: chat.chatId)
-                } else {
-                    info = try? await appState.api.fetchGroupInfo(account: chat.account, chatId: chat.chatId)
-                }
+                info = try? await appState.api.fetchGroupInfo(account: chat.account, chatId: chat.chatId)
             }
         }
     }

@@ -128,7 +128,7 @@ public actor MobileAPIClient {
 
     // MARK: - Chats, Messages & SSE Stream
 
-    public func fetchChats(tab: String = "all", query: String = "", limit: Int = 80) async throws -> ChatListResponse {
+    public func fetchChats(tab: String = "all", query: String = "", limit: Int = 500) async throws -> ChatListResponse {
         var items = [
             URLQueryItem(name: "tab", value: tab),
             URLQueryItem(name: "limit", value: String(limit)),
@@ -622,18 +622,76 @@ public actor MobileAPIClient {
     public struct MobileWorkspaceMeta: Decodable, Sendable {
         public let site: String
         public let docVersion: Int
+        public let accounts: [WAAccountStatus]
         public let tags: [CustomerTagDef]
         public let chatGroups: [ChatGroupDef]
         public let tasksByCustomer: [String: [FollowupTask]]
         public let ordersByCustomer: [String: [CustomerOrder]]
         public let activitiesByCustomer: [String: [ActivityLogEntry]]
+        public let notesByChat: [String: String]
+        public let countryByChat: [String: String]
         public let personas: [AIPersonaItem]
         public let defaultPersonaId: String
         public let repNamesByAccount: [String: String]
+
+        enum CodingKeys: String, CodingKey {
+            case site, docVersion, accounts, tags, chatGroups
+            case tasksByCustomer, ordersByCustomer, activitiesByCustomer
+            case notesByChat, countryByChat, personas, defaultPersonaId, repNamesByAccount
+        }
+
+        public init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            site = try c.decodeIfPresent(String.self, forKey: .site) ?? ""
+            docVersion = try c.decodeIfPresent(Int.self, forKey: .docVersion) ?? 0
+            accounts = try c.decodeIfPresent([WAAccountStatus].self, forKey: .accounts) ?? []
+            tags = try c.decodeIfPresent([CustomerTagDef].self, forKey: .tags) ?? []
+            chatGroups = try c.decodeIfPresent([ChatGroupDef].self, forKey: .chatGroups) ?? []
+            tasksByCustomer = try c.decodeIfPresent([String: [FollowupTask]].self, forKey: .tasksByCustomer) ?? [:]
+            ordersByCustomer = try c.decodeIfPresent([String: [CustomerOrder]].self, forKey: .ordersByCustomer) ?? [:]
+            activitiesByCustomer = try c.decodeIfPresent([String: [ActivityLogEntry]].self, forKey: .activitiesByCustomer) ?? [:]
+            notesByChat = try c.decodeIfPresent([String: String].self, forKey: .notesByChat) ?? [:]
+            countryByChat = try c.decodeIfPresent([String: String].self, forKey: .countryByChat) ?? [:]
+            personas = try c.decodeIfPresent([AIPersonaItem].self, forKey: .personas) ?? []
+            defaultPersonaId = try c.decodeIfPresent(String.self, forKey: .defaultPersonaId) ?? ""
+            repNamesByAccount = try c.decodeIfPresent([String: String].self, forKey: .repNamesByAccount) ?? [:]
+        }
+    }
+
+    public struct SharedTagGroupRaw: Decodable, Sendable {
+        public struct TagItem: Decodable, Sendable {
+            public let id: String
+            public let name: String
+            public let color: String?
+        }
+        public let id: String
+        public let name: String
+        public let tags: [TagItem]?
+    }
+
+    public struct SharedWorkspacePayload: Decodable, Sendable {
+        public let version: Int
+        public let personas: [AIPersonaItem]
+        public let defaultPersona: String
+        public let tagGroups: [SharedTagGroupRaw]
+
+        enum CodingKeys: String, CodingKey { case version, personas, defaultPersona, tagGroups }
+
+        public init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            version = try c.decodeIfPresent(Int.self, forKey: .version) ?? 0
+            personas = try c.decodeIfPresent([AIPersonaItem].self, forKey: .personas) ?? []
+            defaultPersona = try c.decodeIfPresent(String.self, forKey: .defaultPersona) ?? ""
+            tagGroups = try c.decodeIfPresent([SharedTagGroupRaw].self, forKey: .tagGroups) ?? []
+        }
     }
 
     public func fetchWorkspaceMeta() async throws -> MobileWorkspaceMeta {
         try await request(method: "GET", path: "/api/mobile/workspace", authenticated: true)
+    }
+
+    public func fetchSharedAssets() async throws -> SharedWorkspacePayload {
+        try await request(method: "GET", path: "/api/site/shared", authenticated: true)
     }
 
     public func updateWorkspaceMeta(
@@ -775,12 +833,41 @@ public actor MobileAPIClient {
             public let pinned: Bool?
             public let useCount: Int?
             public let createdByName: String?
+
+            enum CodingKeys: String, CodingKey {
+                case id, zone, groupId, title, body, cnSummary, shortcut, pinned, useCount, createdByName
+            }
+
+            public init(from decoder: Decoder) throws {
+                let c = try decoder.container(keyedBy: CodingKeys.self)
+                id = try c.decode(String.self, forKey: .id)
+                zone = try c.decodeIfPresent(String.self, forKey: .zone) ?? "public"
+                groupId = try c.decodeIfPresent(String.self, forKey: .groupId) ?? ""
+                title = try c.decodeIfPresent(String.self, forKey: .title) ?? ""
+                body = try c.decodeIfPresent(String.self, forKey: .body) ?? ""
+                cnSummary = try c.decodeIfPresent(String.self, forKey: .cnSummary)
+                shortcut = try c.decodeIfPresent(String.self, forKey: .shortcut)
+                pinned = try c.decodeIfPresent(Bool.self, forKey: .pinned)
+                useCount = try c.decodeIfPresent(Int.self, forKey: .useCount)
+                createdByName = try c.decodeIfPresent(String.self, forKey: .createdByName)
+            }
         }
         public let version: Int
         public let myZone: String
         public let zones: [LibraryZone]
         public let groups: [LibraryGroupItem]
         public let items: [RawItem]
+
+        enum CodingKeys: String, CodingKey { case version, myZone, zones, groups, items }
+
+        public init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            version = try c.decodeIfPresent(Int.self, forKey: .version) ?? 0
+            myZone = try c.decodeIfPresent(String.self, forKey: .myZone) ?? "public"
+            zones = try c.decodeIfPresent([LibraryZone].self, forKey: .zones) ?? []
+            groups = try c.decodeIfPresent([LibraryGroupItem].self, forKey: .groups) ?? []
+            items = try c.decodeIfPresent([RawItem].self, forKey: .items) ?? []
+        }
     }
 
     public struct RemoteMaterialsPayload: Decodable, Sendable {
@@ -794,12 +881,40 @@ public actor MobileAPIClient {
             public let fileName: String?
             public let fileSize: Int?
             public let createdByName: String?
+
+            enum CodingKeys: String, CodingKey {
+                case id, zone, groupId, type, title, body, fileName, fileSize, createdByName
+            }
+
+            public init(from decoder: Decoder) throws {
+                let c = try decoder.container(keyedBy: CodingKeys.self)
+                id = try c.decode(String.self, forKey: .id)
+                zone = try c.decodeIfPresent(String.self, forKey: .zone) ?? "public"
+                groupId = try c.decodeIfPresent(String.self, forKey: .groupId) ?? ""
+                type = try c.decodeIfPresent(String.self, forKey: .type) ?? "image"
+                title = try c.decodeIfPresent(String.self, forKey: .title) ?? ""
+                body = try c.decodeIfPresent(String.self, forKey: .body)
+                fileName = try c.decodeIfPresent(String.self, forKey: .fileName)
+                fileSize = try c.decodeIfPresent(Int.self, forKey: .fileSize)
+                createdByName = try c.decodeIfPresent(String.self, forKey: .createdByName)
+            }
         }
         public let version: Int
         public let myZone: String
         public let zones: [LibraryZone]
         public let groups: [LibraryGroupItem]
         public let items: [RawItem]
+
+        enum CodingKeys: String, CodingKey { case version, myZone, zones, groups, items }
+
+        public init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            version = try c.decodeIfPresent(Int.self, forKey: .version) ?? 0
+            myZone = try c.decodeIfPresent(String.self, forKey: .myZone) ?? "public"
+            zones = try c.decodeIfPresent([LibraryZone].self, forKey: .zones) ?? []
+            groups = try c.decodeIfPresent([LibraryGroupItem].self, forKey: .groups) ?? []
+            items = try c.decodeIfPresent([RawItem].self, forKey: .items) ?? []
+        }
     }
 
     public func fetchScriptsLibrary() async throws -> RemoteScriptsPayload {

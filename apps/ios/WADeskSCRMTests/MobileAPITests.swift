@@ -102,15 +102,58 @@ final class MobileAPITests: XCTestCase {
 
     @MainActor
     func testDesktopFollowupClosedLoopAndRecontact() {
-        let store = MockWorkspaceStore(allowLocalSeed: false)
-        // 1. Direct & Group chats remain strictly separated
-        XCTAssertFalse(store.listDirect().isEmpty)
-        XCTAssertFalse(store.listGroups().isEmpty)
-        XCTAssertTrue(store.listDirect().allSatisfy { !$0.isGroup && !$0.archived })
-        XCTAssertTrue(store.listGroups().allSatisfy { $0.isGroup })
+        let store = MockWorkspaceStore()
+        // Fresh store MUST start 100% empty (zero hardcoded demo accounts, chats, tags, scripts, or materials)
+        XCTAssertTrue(store.waAccounts.isEmpty)
+        XCTAssertTrue(store.tagDefs.isEmpty)
+        XCTAssertTrue(store.chatGroups.isEmpty)
+        XCTAssertTrue(store.quickScripts.isEmpty)
+        XCTAssertTrue(store.materialAssets.isEmpty)
+        XCTAssertTrue(store.listDirect().isEmpty)
+        XCTAssertTrue(store.listGroups().isEmpty)
+
+        let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
+        let isoClosed = DesktopDateHelper.isoString(Date().addingTimeInterval(-48 * 3600))
+        let isoTomorrow = DesktopDateHelper.isoString(Date().addingTimeInterval(24 * 3600))
+        let sofia = ChatSummary(
+            chatId: "17875551234@c.us", customerId: "c_sofia", account: "acc_1",
+            name: "Sofia", phone: "+17875551234", isGroup: false, unread: 1, pinned: true, star: true,
+            muted: false, archived: false, tags: ["tag_1"], tier: "S", status: "converted",
+            engagement: "open", lastMessageText: "Hola", lastMessageSide: "in", lastMessageAt: nowMs, avatarUrl: ""
+        )
+        let elena = ChatSummary(
+            chatId: "14075556611@c.us", customerId: "c_elena", account: "acc_1",
+            name: "Elena", phone: "+14075556611", isGroup: false, unread: 1, pinned: false, star: false,
+            muted: false, archived: false, tags: [], tier: "B", status: "abandoned",
+            engagement: "closed", closedReason: "暂无采购计划", closedAt: isoClosed,
+            lastMessageText: "Ready now", lastMessageSide: "in", lastMessageAt: nowMs - 1000, avatarUrl: ""
+        )
+        let grp = ChatSummary(
+            chatId: "120363044118822@g.us", customerId: "g_1", account: "acc_1",
+            name: "Ops Group", phone: "", isGroup: true, unread: 0, pinned: false, muted: false,
+            archived: false, tags: [], tier: "", status: "",
+            lastMessageText: "Done", lastMessageSide: "in", lastMessageAt: nowMs, avatarUrl: ""
+        )
+        store.hydrateOnlineChats(direct: [sofia, elena], groups: [grp])
+        store.hydrateOnlineCRM(
+            tags: [CustomerTagDef(id: "tag_1", name: "已收货", color: "crimson")],
+            chatGroups: [],
+            tasksByCustomer: ["c_sofia": [FollowupTask(id: "t1", customerId: "c_sofia", title: "跟进报价", due: isoTomorrow, done: false)]],
+            ordersByCustomer: [:],
+            activitiesByCustomer: [:],
+            personas: [],
+            defaultPersonaId: "",
+            repNamesByAccount: [:],
+            notesByChat: [:],
+            countryByChat: [:]
+        )
+
+        // 1. Direct & Group chats remain strictly separated, and tag ID resolves cleanly
+        XCTAssertEqual(store.listDirect().count, 2)
+        XCTAssertEqual(store.listGroups().count, 1)
+        XCTAssertEqual(store.tagName(for: "tag_1"), "已收货")
 
         // 2. Closed customer Elena who wrote back MUST show recontact ("复联待处理")
-        let elena = store.chat(by: "14075556611@c.us")!
         XCTAssertEqual(store.health(for: elena).primary, .recontact)
 
         // 3. Desktop `无需回复` clears recontact until next inbound
@@ -119,43 +162,46 @@ final class MobileAPITests: XCTestCase {
         XCTAssertEqual(store.health(for: elenaAcked).primary, .closed)
 
         // 4. Mandatory 2-choice task completion: "next" branch creates a new follow-up
-        let sofia = store.chat(by: "17875551234@c.us")!
-        let sofiaTask = store.customerProfile(for: sofia.chatId)!.tasks.first(where: { !$0.done })!
         store.completeTaskWithLoop(
             chatId: sofia.chatId,
-            taskId: sofiaTask.id,
+            taskId: "t1",
             outcome: "客户已积极回复推进",
             outcomeNote: "确认 2 套价格",
             updatedTags: nil,
             nextAction: "next",
             nextTitle: "明天跟进付款链接",
-            nextDueIso: DesktopDateHelper.isoString(Date().addingTimeInterval(24 * 3600))
+            nextDueIso: isoTomorrow
         )
         let updatedSofiaTasks = store.customerProfile(for: sofia.chatId)!.tasks
-        XCTAssertTrue(updatedSofiaTasks.contains(where: { $0.id == sofiaTask.id && $0.done }))
+        XCTAssertTrue(updatedSofiaTasks.contains(where: { $0.id == "t1" && $0.done }))
         XCTAssertTrue(updatedSofiaTasks.contains(where: { !$0.done && $0.title == "明天跟进付款链接" }))
 
         // 5. Mandatory 2-choice task completion: "close" branch closes engagement & settles pending tasks
-        let marcus = store.chat(by: "13105559821@c.us")!
-        let marcusTask = store.customerProfile(for: marcus.chatId)!.tasks.first(where: { !$0.done })!
+        let nextTaskId = updatedSofiaTasks.first(where: { !$0.done })!.id
         store.completeTaskWithLoop(
-            chatId: marcus.chatId,
-            taskId: marcusTask.id,
+            chatId: sofia.chatId,
+            taskId: nextTaskId,
             outcome: "已确认下单",
             outcomeNote: "",
             updatedTags: nil,
             nextAction: "close",
             closeReason: "已成交下单"
         )
-        let closedMarcus = store.chat(by: marcus.chatId)!
-        XCTAssertEqual(closedMarcus.engagement, "closed")
-        XCTAssertTrue(store.customerProfile(for: marcus.chatId)!.tasks.allSatisfy(\.done))
+        let closedSofia = store.chat(by: sofia.chatId)!
+        XCTAssertEqual(closedSofia.engagement, "closed")
+        XCTAssertTrue(store.customerProfile(for: sofia.chatId)!.tasks.allSatisfy(\.done))
     }
 
     @MainActor
-    func testDesktopOrderTrackingAndAIGhostWorkflow() {
-        let store = MockWorkspaceStore(allowLocalSeed: false)
-        let sofia = store.chat(by: "17875551234@c.us")!
+    func testDesktopOrderTrackingAndAccountDisplayLabel() {
+        let store = MockWorkspaceStore()
+        let sofia = ChatSummary(
+            chatId: "17875551234@c.us", customerId: "c_sofia", account: "amwu9dkddr850",
+            name: "Sofia", phone: "+17875551234", isGroup: false, unread: 0, pinned: false,
+            muted: false, archived: false, tags: [], tier: "S", status: "converted",
+            lastMessageText: "Hi", lastMessageSide: "in", lastMessageAt: 1000, avatarUrl: ""
+        )
+        store.hydrateOnlineChats(direct: [sofia], groups: [])
 
         // Order progression & undo (PRODUCT.md #10)
         store.addOrder(chatId: sofia.chatId, number: "PR-TEST-01", placedAtIso: DesktopDateHelper.isoString(Date()))
@@ -173,17 +219,17 @@ final class MobileAPITests: XCTestCase {
         XCTAssertEqual(afterShip.shipping, .pending)
         XCTAssertEqual(afterShip.history.count, 1)
 
-        // AI Ghost Candidate generation + quick edit
-        let batch = store.generateAIGhostBatch(chat: sofia, instruction: "跟进这个客户", personaId: "p_consult", repName: "Irene")
-        XCTAssertEqual(batch.options.count, 3)
-        XCTAssertFalse(batch.analysis.isEmpty)
-        let edited = store.applyAIGhostQuickEdit(option: batch.options[0], how: "更短一点")
-        XCTAssertTrue(edited.text.count <= batch.options[0].text.count)
+        // Real account displayLabel distinguishes same-name accounts by phone suffix
+        let acc1 = WAAccountStatus(account: "amwu9dkddr850", state: "offline", phone: "+13032461035", name: "VialCove", restricted: false)
+        let acc2 = WAAccountStatus(account: "amxjdpbhprd9d", state: "online", phone: "+13142247402", name: "vialcove", restricted: false)
+        XCTAssertEqual(acc1.displayLabel, "VialCove · 1035")
+        XCTAssertEqual(acc2.displayLabel, "vialcove · 7402")
     }
 
     @MainActor
     func testWorkbenchScriptsAndMaterialsManagersCRUD() {
-        let store = MockWorkspaceStore(allowLocalSeed: false)
+        let store = MockWorkspaceStore()
+        store.hydrateOnlineIdentity(site: "mango", displayName: "芒果")
 
         // Create script group + script -> cannot delete non-empty group -> delete script -> delete empty group
         let grp = store.createScriptGroup(zone: "public", name: "测试分组")
@@ -350,22 +396,39 @@ final class MobileAPITests: XCTestCase {
         {
           "site": "mango",
           "docVersion": 12,
-          "tags": [{"id":"t1","name":"已支付","color":"rose","groupName":"我的标签","shared":false}],
+          "accounts": [{"account":"amwu9dkddr850","name":"VialCove","phone":"+13032461035","state":"offline","restricted":false}],
+          "tags": [{"id":"tagmx3d111yxz8o","name":"已收货","color":"crimson","groupName":"我的标签","shared":false}],
           "chatGroups": [{"id":"g1","name":"特别关注","color":"crimson"}],
           "tasksByCustomer": {"c1":[{"id":"tk1","customerId":"c1","title":"确认付款","due":"2026-12-25","done":false,"priority":"high","outcome":"","completedAt":""}]},
           "ordersByCustomer": {},
           "activitiesByCustomer": {},
+          "notesByChat": {"17873156274@c.us": "PR repeat buyer"},
+          "countryByChat": {"17873156274@c.us": "PR"},
           "personas": [{"id":"p1","name":"顾问","summary":"自然","text":"prompt"}],
           "defaultPersonaId": "p1",
-          "repNamesByAccount": {"acc1": "Jessica"}
+          "repNamesByAccount": {"amwu9dkddr850": "Jessica"}
         }
         """
         let meta = try JSONDecoder().decode(MobileAPIClient.MobileWorkspaceMeta.self, from: Data(json.utf8))
         XCTAssertEqual(meta.site, "mango")
-        XCTAssertEqual(meta.tags.first?.name, "已支付")
+        XCTAssertEqual(meta.accounts.first?.displayLabel, "VialCove · 1035")
+        XCTAssertEqual(meta.tags.first?.name, "已收货")
         XCTAssertEqual(meta.chatGroups.first?.name, "特别关注")
         XCTAssertEqual(meta.tasksByCustomer["c1"]?.first?.priority, "high")
-        XCTAssertEqual(meta.repNamesByAccount["acc1"], "Jessica")
+        XCTAssertEqual(meta.notesByChat["17873156274@c.us"], "PR repeat buyer")
+        XCTAssertEqual(meta.repNamesByAccount["amwu9dkddr850"], "Jessica")
+
+        let sharedJson = """
+        {
+          "version": 4,
+          "personas": [{"id":"personaplanb11marcus","name":"1.1 商务沉稳绅士（男·35岁）","text":"prompt"}],
+          "defaultPersona": "personaplanb11marcus",
+          "tagGroups": [{"id":"tg1","name":"共享","tags":[{"id":"st1","name":"高客单","color":"crimson"}]}]
+        }
+        """
+        let shared = try JSONDecoder().decode(MobileAPIClient.SharedWorkspacePayload.self, from: Data(sharedJson.utf8))
+        XCTAssertEqual(shared.personas.first?.name, "1.1 商务沉稳绅士（男·35岁）")
+        XCTAssertEqual(shared.tagGroups.first?.tags?.first?.name, "高客单")
 
         // Verify remote JPEG byte downsampling + NSCache hit
         LocalMediaResolver.clearImageCache()
