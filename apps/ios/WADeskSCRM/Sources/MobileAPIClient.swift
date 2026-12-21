@@ -128,7 +128,7 @@ public actor MobileAPIClient {
 
     // MARK: - Chats, Messages & SSE Stream
 
-    public func fetchChats(tab: String = "all", query: String = "", limit: Int = 500) async throws -> ChatListResponse {
+    public func fetchChats(tab: String = "all", query: String = "", limit: Int = 500, timeout: TimeInterval = 25) async throws -> ChatListResponse {
         var items = [
             URLQueryItem(name: "tab", value: tab),
             URLQueryItem(name: "limit", value: String(limit)),
@@ -136,7 +136,7 @@ public actor MobileAPIClient {
         if !query.isEmpty {
             items.append(URLQueryItem(name: "q", value: query))
         }
-        return try await request(method: "GET", path: "/api/mobile/chats", query: items, authenticated: true)
+        return try await request(method: "GET", path: "/api/mobile/chats", query: items, authenticated: true, timeout: timeout)
     }
 
     public func fetchMessages(chatId: String, limit: Int = 60, before: Int64? = nil) async throws -> ChatMessagesResponse {
@@ -1189,9 +1189,10 @@ public actor MobileAPIClient {
         method: String,
         path: String,
         query: [URLQueryItem] = [],
-        authenticated: Bool = true
+        authenticated: Bool = true,
+        timeout: TimeInterval = 25
     ) async throws -> T {
-        let req = try buildURLRequest(method: method, path: path, query: query, bodyData: nil, authenticated: authenticated)
+        let req = try buildURLRequest(method: method, path: path, query: query, bodyData: nil, authenticated: authenticated, timeout: timeout)
         return try await execute(req)
     }
 

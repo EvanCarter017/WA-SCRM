@@ -14,6 +14,19 @@ public enum DirectChatFilter: Hashable, Sendable {
     case tag(String)
 }
 
+private struct FetchedChatsBundle: Sendable {
+    let direct: ChatListResponse
+    let archived: ChatListResponse
+    let groups: ChatListResponse
+}
+
+private enum PullRefreshOutcome: Sendable {
+    case success(FetchedChatsBundle)
+    case unauthorized
+    case failure(String)
+    case cancelled
+}
+
 @MainActor
 @Observable
 final class AppState {
@@ -59,6 +72,7 @@ final class AppState {
     var errorMessage: String?
 
     private var sseTask: Task<Void, Never>?
+    private var activeChatsRefreshTask: Task<Void, Never>?
     private var configuredAccounts: [WAAccountStatus] = []
     private var liveStatusAccounts: [WAAccountStatus] = []
 
@@ -202,33 +216,142 @@ final class AppState {
         selectedAccountFilter = "all"
         directFilter = .all
         selectedTab = 0
-        storeRevision &+= 1
+        if notify {
+            storeRevision &+= 1
+        }
     }
 
-    func refreshAllChats(search: String = "") async {
-        guard session != nil else { return }
-        do {
-            async let direct = api.fetchChats(tab: "all", query: search, limit: 500)
-            async let archived = api.fetchChats(tab: "archived", query: search, limit: 200)
-            async let groups = api.fetchChats(tab: "groups", query: search, limit: 200)
-            let (dRes, aRes, gRes) = try await (direct, archived, groups)
+    private func fetchChatsBundle(search: String, timeout: TimeInterval) async throws -> FetchedChatsBundle {
+        async let direct = api.fetchChats(tab: "all", query: search, limit: 500, timeout: timeout)
+        async let archived = api.fetchChats(tab: "archived", query: search, limit: 200, timeout: timeout)
+        async let groups = api.fetchChats(tab: "groups", query: search, limit: 200, timeout: timeout)
+        let (dRes, aRes, gRes) = try await (direct, archived, groups)
+        return FetchedChatsBundle(direct: dRes, archived: aRes, groups: gRes)
+    }
 
-            if let chatAccs = dRes.accounts, !chatAccs.isEmpty {
-                configuredAccounts = chatAccs
-                rebuildMergedAccounts()
-            }
-
-            mockStore.hydrateOnlineChats(direct: dRes.chats, archived: aRes.chats, groups: gRes.chats)
-            directUnreadCount = dRes.directUnreadCount
-            groupUnreadCount = gRes.groupUnreadCount
-            lastEventSeq = max(dRes.lastEventSeq, gRes.lastEventSeq)
-            syncFromMockStore(search: search)
-            try? await UNUserNotificationCenter.current().setBadgeCount(dRes.directUnreadCount + gRes.groupUnreadCount)
-        } catch let MobileAPIError.httpStatus(code, _) where code == 401 {
-            await logout()
-        } catch {
-            errorMessage = error.localizedDescription
+    private func applyFetchedChatsBundle(_ bundle: FetchedChatsBundle, search: String) {
+        if let chatAccs = bundle.direct.accounts, !chatAccs.isEmpty {
+            configuredAccounts = chatAccs
+            rebuildMergedAccounts(notify: false)
         }
+
+        mockStore.hydrateOnlineChats(
+            direct: bundle.direct.chats,
+            archived: bundle.archived.chats,
+            groups: bundle.groups.chats
+        )
+        directUnreadCount = bundle.direct.directUnreadCount
+        groupUnreadCount = bundle.groups.groupUnreadCount
+        lastEventSeq = max(bundle.direct.lastEventSeq, bundle.groups.lastEventSeq)
+        errorMessage = nil
+        syncFromMockStore(search: search)
+
+        // Update app icon badge asynchronously off the pull-to-refresh critical path
+        // so UIRefreshControl never stays suspended on SpringBoard XPC after List mutates.
+        let totalUnread = bundle.direct.directUnreadCount + bundle.groups.groupUnreadCount
+        Task {
+            try? await UNUserNotificationCenter.current().setBadgeCount(totalUnread)
+        }
+    }
+
+    private static func isCancellationError(_ error: Error) -> Bool {
+        if error is CancellationError { return true }
+        if let urlErr = error as? URLError, urlErr.code == .cancelled { return true }
+        let nsErr = error as NSError
+        return nsErr.domain == NSURLErrorDomain && nsErr.code == NSURLErrorCancelled
+    }
+
+    func refreshAllChats(search: String = "", timeout: TimeInterval = 25) async {
+        guard session != nil else { return }
+
+        if search.isEmpty, let existing = activeChatsRefreshTask {
+            await existing.value
+            return
+        }
+
+        let task = Task<Void, Never> { @MainActor in
+            do {
+                let bundle = try await fetchChatsBundle(search: search, timeout: timeout)
+                applyFetchedChatsBundle(bundle, search: search)
+            } catch let MobileAPIError.httpStatus(code, _) where code == 401 {
+                await logout()
+            } catch {
+                if !Self.isCancellationError(error) {
+                    errorMessage = error.localizedDescription
+                }
+            }
+        }
+
+        if search.isEmpty {
+            activeChatsRefreshTask = task
+            defer {
+                if activeChatsRefreshTask == task {
+                    activeChatsRefreshTask = nil
+                }
+            }
+            await task.value
+        } else {
+            await task.value
+        }
+    }
+
+    /// Dedicated interactive pull-to-refresh handler for SwiftUI `List.refreshable`:
+    /// 1. Detaches the network fetch from SwiftUI `.refreshable` task cancellation so view updates never abort `URLSession`.
+    /// 2. Enforces a short cosmetic floor (default 450ms) BEFORE committing the single atomic state update,
+    ///    preventing UIKit's `UIRefreshControl` from getting stuck halfway when fast (<200ms) responses end mid-bounce.
+    /// 3. Bounds each request to 12s so flaky mobile networks can never freeze the spinner indefinitely.
+    func pullToRefreshChats(minimumDuration: Duration = .milliseconds(450), timeout: TimeInterval = 12) async {
+        guard session != nil else { return }
+        let clock = ContinuousClock()
+        let started = clock.now
+
+        if let existing = activeChatsRefreshTask {
+            await existing.value
+            let elapsed = clock.now - started
+            if elapsed < minimumDuration {
+                try? await Task.sleep(for: minimumDuration - elapsed)
+            }
+            return
+        }
+
+        let fetchTask = Task<PullRefreshOutcome, Never> {
+            do {
+                let bundle = try await self.fetchChatsBundle(search: "", timeout: timeout)
+                return .success(bundle)
+            } catch let MobileAPIError.httpStatus(code, _) where code == 401 {
+                return .unauthorized
+            } catch {
+                if Self.isCancellationError(error) { return .cancelled }
+                return .failure(error.localizedDescription)
+            }
+        }
+
+        let commitTask = Task<Void, Never> { @MainActor in
+            let outcome = await fetchTask.value
+            let elapsed = clock.now - started
+            if elapsed < minimumDuration {
+                try? await Task.sleep(for: minimumDuration - elapsed)
+            }
+            switch outcome {
+            case let .success(bundle):
+                applyFetchedChatsBundle(bundle, search: "")
+            case .unauthorized:
+                await logout()
+            case let .failure(msg):
+                errorMessage = msg
+                showToast("刷新失败：\(msg)")
+            case .cancelled:
+                break
+            }
+        }
+
+        activeChatsRefreshTask = commitTask
+        defer {
+            if activeChatsRefreshTask == commitTask {
+                activeChatsRefreshTask = nil
+            }
+        }
+        await commitTask.value
     }
 
     func refreshWAStatus() async {
@@ -239,7 +362,7 @@ final class AppState {
         }
     }
 
-    private func rebuildMergedAccounts() {
+    private func rebuildMergedAccounts(notify: Bool = true) {
         var order: [String] = []
         var byId: [String: WAAccountStatus] = [:]
 
@@ -284,7 +407,9 @@ final class AppState {
         if selectedAccountFilter != "all" && !merged.contains(where: { $0.account == selectedAccountFilter }) {
             selectedAccountFilter = "all"
         }
-        storeRevision &+= 1
+        if notify {
+            storeRevision &+= 1
+        }
     }
 
     /// Re-projects the in-memory live online workspace cache (after server hydration or optimistic writes).
@@ -296,7 +421,9 @@ final class AppState {
         closedFollowups = mockStore.closedFollowupCustomers()
         activityLogs = mockStore.allActivityLogs()
         waAccounts = mockStore.waAccounts
-        storeRevision &+= 1
+        if notify {
+            storeRevision &+= 1
+        }
     }
 
     /// Hydrates full CRM workspace (accounts, tags, groups, follow-ups, orders, activities, AI personas, scripts, materials) from live APIs.

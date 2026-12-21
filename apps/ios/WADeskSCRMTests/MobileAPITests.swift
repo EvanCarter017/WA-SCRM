@@ -3,6 +3,42 @@ import UIKit
 import XCTest
 @testable import WADeskSCRM
 
+private final class RefreshStubURLProtocol: URLProtocol, @unchecked Sendable {
+    private static let lock = NSLock()
+    private nonisolated(unsafe) static var _requestCount = 0
+
+    static var requestCount: Int {
+        get { lock.withLock { _requestCount } }
+        set { lock.withLock { _requestCount = newValue } }
+    }
+
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+    override func startLoading() {
+        Self.lock.withLock { Self._requestCount += 1 }
+        let tab = URLComponents(url: request.url!, resolvingAgainstBaseURL: false)?
+            .queryItems?.first(where: { $0.name == "tab" })?.value ?? "all"
+        let chatsJSON: String
+        if tab == "all" {
+            chatsJSON = """
+            [{"chatId":"17192106637@c.us","customerId":"c1","account":"acc1","name":"Aarron","phone":"+17192106637","isGroup":false,"unread":1,"pinned":true,"star":false,"muted":false,"archived":false,"tags":[],"groups":[],"tier":"S","status":"converted","source":"Facebook","lastMessageText":"Hello","lastMessageSide":"in","lastMessageAt":1734700005000,"avatarUrl":""}]
+            """
+        } else {
+            chatsJSON = "[]"
+        }
+        let body = """
+        {"site":"mango","tab":"\(tab)","total":\(tab == "all" ? 1 : 0),"directUnreadCount":1,"groupUnreadCount":0,"docVersion":2,"lastEventSeq":10,"accounts":[{"account":"acc1","name":"VialCove","phone":"+13032461035","state":"online","restricted":false}],"chats":\(chatsJSON)}
+        """
+        let resp = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: ["Content-Type": "application/json"])!
+        client?.urlProtocol(self, didReceive: resp, cacheStoragePolicy: .notAllowed)
+        client?.urlProtocol(self, didLoad: Data(body.utf8))
+        client?.urlProtocolDidFinishLoading(self)
+    }
+
+    override func stopLoading() {}
+}
+
 final class MobileAPITests: XCTestCase {
     func testHexTokenEncoding() {
         let bytes = Data([0xde, 0xad, 0xbe, 0xef, 0x01, 0x23])
@@ -658,5 +694,34 @@ final class MobileAPITests: XCTestCase {
         XCTAssertTrue(store.matchesCustomerSearch(migratedChat, query: "UPS Priority"))
         XCTAssertTrue(store.matchesCustomerSearch(migratedChat, query: "202612-888"))
         XCTAssertFalse(store.matchesCustomerSearch(migratedChat, query: "does-not-exist"))
+    }
+
+    @MainActor
+    func testPullToRefreshEnforcesSmoothMinimumFloorAndSingleAtomicRevision() async throws {
+        RefreshStubURLProtocol.requestCount = 0
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.protocolClasses = [RefreshStubURLProtocol.self]
+        let api = MobileAPIClient(baseURL: URL(string: "https://example.test")!, session: URLSession(configuration: cfg))
+        await api.configure(token: "tok", site: "mango")
+
+        let state = AppState(api: api, keychain: KeychainStore(service: "com.lunhuiyan.wadesk.test.refresh"))
+        state.session = StoredSession(token: "tok", site: "mango", username: "mango", displayName: "Mango", role: "agent")
+        let revBefore = state.storeRevision
+
+        let clock = ContinuousClock()
+        let t0 = clock.now
+        // Fire two concurrent pull-to-refresh calls; second should coalesce into first without duplicate 3x network storm
+        async let r1: Void = state.pullToRefreshChats(minimumDuration: .milliseconds(180))
+        async let r2: Void = state.pullToRefreshChats(minimumDuration: .milliseconds(180))
+        _ = await (r1, r2)
+        let elapsed = clock.now - t0
+
+        XCTAssertGreaterThanOrEqual(elapsed, .milliseconds(150))
+        XCTAssertEqual(RefreshStubURLProtocol.requestCount, 3)
+        XCTAssertEqual(state.directChats.count, 1)
+        XCTAssertEqual(state.directChats.first?.name, "Aarron")
+        XCTAssertEqual(state.waAccounts.count, 1)
+        // Atomic commit: storeRevision bumped exactly once (no intermediate rebuildMergedAccounts re-render)
+        XCTAssertEqual(state.storeRevision, revBefore + 1)
     }
 }

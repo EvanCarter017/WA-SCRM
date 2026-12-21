@@ -7,6 +7,7 @@ struct ChatListView: View {
     let isGroupTab: Bool
 
     @State private var searchText = ""
+    @FocusState private var searchFocused: Bool
     @State private var selectedChat: ChatSummary?
     @State private var showNewChat = false
     @State private var showTagFilterSheet = false
@@ -87,133 +88,148 @@ struct ChatListView: View {
 
     var body: some View {
         NavigationStack {
-            VStack(spacing: 0) {
-                if !isGroupTab && appState.directFilter != .archived {
-                    desktopFilterStrip
+            // Keep List as the direct root child of NavigationStack (no outer VStack, no sibling horizontal
+            // ScrollView above List, no .large title + .searchable drawer inset fight) so UIRefreshControl
+            // pulls and snaps back smoothly on iOS 17–26/27 without ever stalling halfway.
+            List {
+                // Row 0: Always-accessible inline search bar + WhatsApp-style filter strip inside List
+                VStack(spacing: 0) {
+                    inlineSearchBar
+                    if !isGroupTab && appState.directFilter != .archived {
+                        desktopFilterStrip
+                    }
                     Divider().opacity(0.45)
                 }
+                .listRowInsets(EdgeInsets())
+                .listRowSeparator(.hidden)
+                .listRowBackground(Color.clear)
 
-                if isSelecting && !isGroupTab {
-                    batchSelectionTopBar
-                    Divider().opacity(0.45)
-                }
-
-                Group {
-                    if visibleChats.isEmpty && (isGroupTab || appState.archivedDirectChats.isEmpty || appState.directFilter == .archived) {
-                        ContentUnavailableView(
-                            searchText.isEmpty ? (isGroupTab ? "暂无群聊" : "当前筛选下没有会话") : "没有找到匹配会话",
-                            systemImage: isGroupTab ? "person.3" : "bubble.left.and.bubble.right",
-                            description: Text(searchText.isEmpty ? "客户或群消息同步后会实时显示在这里。" : "支持按客户名、手机号、标签或聊天正文搜索。")
-                        )
-                    } else {
-                        List {
-                            // 1:1 Desktop Archived Strip (when not searching)
-                            if !isGroupTab && searchText.trimmingCharacters(in: .whitespaces).isEmpty {
-                                if appState.directFilter == .archived {
-                                    Button {
-                                        appState.directFilter = .all
-                                    } label: {
-                                        HStack(spacing: 10) {
-                                            Image(systemName: "arrow.left")
-                                                .foregroundStyle(WADeskTheme.primaryBlue)
-                                            Text("返回全部对话")
-                                                .font(.subheadline.weight(.semibold))
-                                                .foregroundStyle(WADeskTheme.primaryBlue)
-                                            Spacer()
-                                            Text("\(appState.archivedDirectChats.count)")
-                                                .font(.caption.monospacedDigit())
-                                                .foregroundStyle(.secondary)
-                                        }
-                                    }
-                                    .listRowInsets(EdgeInsets(top: 10, leading: 16, bottom: 10, trailing: 16))
-                                } else if !appState.archivedDirectChats.isEmpty {
-                                    Button {
-                                        appState.directFilter = .archived
-                                    } label: {
-                                        HStack(spacing: 10) {
-                                            Image(systemName: "archivebox")
-                                                .foregroundStyle(.secondary)
-                                            Text("已归档")
-                                                .font(.subheadline.weight(.medium))
-                                                .foregroundStyle(.primary)
-                                            Spacer()
-                                            Text("\(appState.archivedDirectChats.count)")
-                                                .font(.caption.weight(.semibold).monospacedDigit())
-                                                .foregroundStyle(WADeskTheme.waGreen)
-                                        }
-                                    }
-                                    .listRowInsets(EdgeInsets(top: 10, leading: 16, bottom: 10, trailing: 16))
-                                }
-                            }
-
-                            ForEach(visibleChats) { chat in
-                                Button {
-                                    if isSelecting && !isGroupTab {
-                                        toggleSelect(chat.chatId)
-                                    } else {
-                                        selectedChat = chat
-                                    }
-                                } label: {
-                                    HStack(spacing: 10) {
-                                        if isSelecting && !isGroupTab {
-                                            Image(systemName: selectedChatIds.contains(chat.chatId) ? "checkmark.circle.fill" : "circle")
-                                                .font(.title3)
-                                                .foregroundStyle(selectedChatIds.contains(chat.chatId) ? WADeskTheme.primaryBlue : .secondary)
-                                        }
-                                        ChatRowView(chat: chat)
-                                    }
-                                }
-                                .buttonStyle(.plain)
-                                .listRowInsets(EdgeInsets(top: 9, leading: 14, bottom: 9, trailing: 14))
-                                .swipeActions(edge: .leading, allowsFullSwipe: true) {
-                                    Button {
-                                        appState.toggleUnread(chatId: chat.chatId)
-                                    } label: {
-                                        Label(chat.unread > 0 ? "标为已读" : "标为未读", systemImage: chat.unread > 0 ? "envelope.open" : "envelope.badge")
-                                    }
-                                    .tint(WADeskTheme.primaryBlue)
-                                }
-                                .swipeActions(edge: .trailing, allowsFullSwipe: false) {
-                                    if !isGroupTab {
-                                        Button {
-                                            appState.toggleArchived(chatId: chat.chatId)
-                                        } label: {
-                                            Label(chat.archived ? "取消归档" : "归档", systemImage: "archivebox")
-                                        }
-                                        .tint(.gray)
-
-                                        Button {
-                                            appState.toggleStar(chatId: chat.chatId)
-                                        } label: {
-                                            Label(chat.star ? "取消关注" : "特别关注", systemImage: chat.star ? "heart.slash" : "heart.fill")
-                                        }
-                                        .tint(.pink)
-                                    }
-                                    Button {
-                                        appState.toggleMute(chatId: chat.chatId)
-                                    } label: {
-                                        Label(chat.muted ? "取消静音" : "静音", systemImage: chat.muted ? "bell" : "bell.slash")
-                                    }
-                                    .tint(.orange)
-                                    Button {
-                                        appState.togglePin(chatId: chat.chatId)
-                                    } label: {
-                                        Label(chat.pinned ? "取消置顶" : "置顶", systemImage: chat.pinned ? "pin.slash" : "pin")
-                                    }
-                                    .tint(WADeskTheme.waGreen)
-                                }
+                // 1:1 Desktop Archived Strip (when not searching)
+                if !isGroupTab && searchText.trimmingCharacters(in: .whitespaces).isEmpty {
+                    if appState.directFilter == .archived {
+                        Button {
+                            appState.directFilter = .all
+                        } label: {
+                            HStack(spacing: 10) {
+                                Image(systemName: "arrow.left")
+                                    .foregroundStyle(WADeskTheme.primaryBlue)
+                                Text("返回全部对话")
+                                    .font(.subheadline.weight(.semibold))
+                                    .foregroundStyle(WADeskTheme.primaryBlue)
+                                Spacer()
+                                Text("\(appState.archivedDirectChats.count)")
+                                    .font(.caption.monospacedDigit())
+                                    .foregroundStyle(.secondary)
                             }
                         }
-                        .listStyle(.plain)
-                        .refreshable {
-                            await appState.refreshAllChats()
+                        .listRowInsets(EdgeInsets(top: 10, leading: 16, bottom: 10, trailing: 16))
+                    } else if !appState.archivedDirectChats.isEmpty {
+                        Button {
+                            appState.directFilter = .archived
+                        } label: {
+                            HStack(spacing: 10) {
+                                Image(systemName: "archivebox")
+                                    .foregroundStyle(.secondary)
+                                Text("已归档")
+                                    .font(.subheadline.weight(.medium))
+                                    .foregroundStyle(.primary)
+                                Spacer()
+                                Text("\(appState.archivedDirectChats.count)")
+                                    .font(.caption.weight(.semibold).monospacedDigit())
+                                    .foregroundStyle(WADeskTheme.waGreen)
+                            }
+                        }
+                        .listRowInsets(EdgeInsets(top: 10, leading: 16, bottom: 10, trailing: 16))
+                    }
+                }
+
+                if visibleChats.isEmpty {
+                    ContentUnavailableView(
+                        searchText.isEmpty ? (isGroupTab ? "暂无群聊" : "当前筛选下没有会话") : "没有找到匹配会话",
+                        systemImage: isGroupTab ? "person.3" : "bubble.left.and.bubble.right",
+                        description: Text(searchText.isEmpty ? "下拉可手动刷新，客户或群消息同步后会实时显示在这里。" : "支持按客户名、手机号、标签、备注、订单号或聊天正文搜索。")
+                    )
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 56)
+                    .listRowInsets(EdgeInsets())
+                    .listRowSeparator(.hidden)
+                    .listRowBackground(Color.clear)
+                } else {
+                    ForEach(visibleChats) { chat in
+                        Button {
+                            if isSelecting && !isGroupTab {
+                                toggleSelect(chat.chatId)
+                            } else {
+                                selectedChat = chat
+                            }
+                        } label: {
+                            HStack(spacing: 10) {
+                                if isSelecting && !isGroupTab {
+                                    Image(systemName: selectedChatIds.contains(chat.chatId) ? "checkmark.circle.fill" : "circle")
+                                        .font(.title3)
+                                        .foregroundStyle(selectedChatIds.contains(chat.chatId) ? WADeskTheme.primaryBlue : .secondary)
+                                }
+                                ChatRowView(chat: chat)
+                            }
+                        }
+                        .buttonStyle(.plain)
+                        .listRowInsets(EdgeInsets(top: 9, leading: 14, bottom: 9, trailing: 14))
+                        .swipeActions(edge: .leading, allowsFullSwipe: true) {
+                            Button {
+                                appState.toggleUnread(chatId: chat.chatId)
+                            } label: {
+                                Label(chat.unread > 0 ? "标为已读" : "标为未读", systemImage: chat.unread > 0 ? "envelope.open" : "envelope.badge")
+                            }
+                            .tint(WADeskTheme.primaryBlue)
+                        }
+                        .swipeActions(edge: .trailing, allowsFullSwipe: false) {
+                            if !isGroupTab {
+                                Button {
+                                    appState.toggleArchived(chatId: chat.chatId)
+                                } label: {
+                                    Label(chat.archived ? "取消归档" : "归档", systemImage: "archivebox")
+                                }
+                                .tint(.gray)
+
+                                Button {
+                                    appState.toggleStar(chatId: chat.chatId)
+                                } label: {
+                                    Label(chat.star ? "取消关注" : "特别关注", systemImage: chat.star ? "heart.slash" : "heart.fill")
+                                }
+                                .tint(.pink)
+                            }
+                            Button {
+                                appState.toggleMute(chatId: chat.chatId)
+                            } label: {
+                                Label(chat.muted ? "取消静音" : "静音", systemImage: chat.muted ? "bell" : "bell.slash")
+                            }
+                            .tint(.orange)
+                            Button {
+                                appState.togglePin(chatId: chat.chatId)
+                            } label: {
+                                Label(chat.pinned ? "取消置顶" : "置顶", systemImage: chat.pinned ? "pin.slash" : "pin")
+                            }
+                            .tint(WADeskTheme.waGreen)
                         }
                     }
                 }
             }
+            .listStyle(.plain)
+            .scrollDismissesKeyboard(.interactively)
+            .refreshable {
+                await appState.pullToRefreshChats()
+            }
+            .safeAreaInset(edge: .bottom, spacing: 0) {
+                if isSelecting && !isGroupTab {
+                    VStack(spacing: 0) {
+                        Divider().opacity(0.45)
+                        batchSelectionTopBar
+                    }
+                    .background(.bar)
+                }
+            }
             .navigationTitle(title)
-            .navigationBarTitleDisplayMode(.large)
-            .searchable(text: $searchText, placement: .navigationBarDrawer(displayMode: .always), prompt: isGroupTab ? "搜索群名称或聊天内容" : "搜索姓名、号码、标签、备注或订单号")
+            .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {
                     if appState.waAccounts.count > 1 {
@@ -242,9 +258,11 @@ struct ChatListView: View {
                                     .frame(width: 7, height: 7)
                                 Text(selectedAccountLabel)
                                     .font(.caption.weight(.semibold))
+                                    .lineLimit(1)
                                 Image(systemName: "chevron.down")
                                     .font(.caption2)
                             }
+                            .frame(maxWidth: 118)
                             .padding(.horizontal, 8)
                             .padding(.vertical, 4)
                             .background(Color(.secondarySystemBackground), in: Capsule())
@@ -361,6 +379,51 @@ struct ChatListView: View {
         }
     }
 
+    private var inlineSearchBar: some View {
+        HStack(spacing: 8) {
+            HStack(spacing: 7) {
+                Image(systemName: "magnifyingglass")
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+                TextField(
+                    isGroupTab ? "搜索群名称或聊天内容" : "搜索姓名、号码、标签、备注或订单号",
+                    text: $searchText
+                )
+                .font(.subheadline)
+                .textInputAutocapitalization(.never)
+                .autocorrectionDisabled()
+                .submitLabel(.search)
+                .focused($searchFocused)
+                if !searchText.isEmpty {
+                    Button {
+                        searchText = ""
+                    } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 8)
+            .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+
+            if searchFocused {
+                Button("取消") {
+                    searchText = ""
+                    searchFocused = false
+                }
+                .font(.subheadline)
+                .foregroundStyle(WADeskTheme.primaryBlue)
+                .buttonStyle(.plain)
+            }
+        }
+        .padding(.horizontal, 14)
+        .padding(.top, 8)
+        .padding(.bottom, (isGroupTab || appState.directFilter == .archived) ? 8 : 2)
+    }
+
     // 1:1 Desktop filter bar: 所有 / 未读 / 特别关注 / 待回复 / 待跟进 + 自定义颜色分组 + 标签筛选
     private var desktopFilterStrip: some View {
         ScrollView(.horizontal, showsIndicators: false) {
@@ -439,7 +502,6 @@ struct ChatListView: View {
             .padding(.horizontal, 14)
             .padding(.vertical, 8)
         }
-        .background(Color(.systemBackground))
     }
 
     private func filterChip(title: String, count: Int, active: Bool, accent: Color = WADeskTheme.primaryBlue, action: @escaping () -> Void) -> some View {
