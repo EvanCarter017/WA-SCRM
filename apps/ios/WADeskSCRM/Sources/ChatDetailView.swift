@@ -205,7 +205,9 @@ struct ChatDetailView: View {
                                             UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
                                             UIImpactFeedbackGenerator(style: .medium).impactOccurred()
                                             showMoreEmojisInOverlay = false
-                                            withAnimation(.spring(response: 0.28, dampingFraction: 0.84)) {
+                                            var tx = Transaction()
+                                            tx.disablesAnimations = true
+                                            withTransaction(tx) {
                                                 focusedActionMessage = msg
                                             }
                                         }
@@ -289,75 +291,78 @@ struct ChatDetailView: View {
                 composerStack
             }
         }
-
-        // 1:1 WhatsApp Business iOS Long-Press Focus Overlay (single-row reaction pill + natural bubble + crisp action card)
-        if let activeMsg = focusedActionMessage {
-            WhatsAppMessageActionOverlay(
-                message: messages.first(where: { $0.id == activeMsg.id }) ?? activeMsg,
-                isGroup: currentChat.isGroup,
-                showTranslation: showTranslationsInStream,
-                showMoreEmojis: $showMoreEmojisInOverlay,
-                onDismiss: {
-                    withAnimation(.spring(response: 0.22, dampingFraction: 0.9)) {
-                        focusedActionMessage = nil
-                        showMoreEmojisInOverlay = false
-                    }
-                },
-                onReact: { emoji in
-                    react(to: activeMsg, emoji: emoji)
-                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                    withAnimation(.spring(response: 0.22, dampingFraction: 0.9)) {
-                        focusedActionMessage = nil
-                        showMoreEmojisInOverlay = false
-                    }
-                },
-                onReply: {
-                    focusedActionMessage = nil
-                    quotedMessage = activeMsg
-                },
-                onForward: {
-                    focusedActionMessage = nil
-                    forwardMessageIds = [activeMsg.id]
-                    showForwardSheet = true
-                },
-                onCopyOriginal: {
-                    UIPasteboard.general.string = activeMsg.text
-                    focusedActionMessage = nil
-                    appState.showToast("已复制原文")
-                },
-                onCopyTranslation: {
-                    UIPasteboard.general.string = activeMsg.translation
-                    focusedActionMessage = nil
-                    appState.showToast("已复制译文")
-                },
-                onTranslateSingle: {
-                    focusedActionMessage = nil
-                    translateSingle(activeMsg)
-                },
-                onToggleStar: {
-                    focusedActionMessage = nil
-                    toggleStarMessages([activeMsg.id])
-                },
-                onEnterMultiSelect: {
-                    focusedActionMessage = nil
-                    isMsgSelectMode = true
-                    selectedMsgIds = [activeMsg.id]
-                },
-                onEdit: {
-                    focusedActionMessage = nil
-                    editingMessage = activeMsg
-                    editDraftText = activeMsg.text
-                },
-                onDelete: {
-                    focusedActionMessage = nil
-                    pendingDeleteIds = [activeMsg.id]
-                    showDeleteDialog = true
+        }
+        .background(
+            Color.clear
+                .fullScreenCover(item: $focusedActionMessage) { activeMsg in
+                    WhatsAppMessageActionOverlay(
+                        message: messages.first(where: { $0.id == activeMsg.id }) ?? activeMsg,
+                        isGroup: currentChat.isGroup,
+                        showTranslation: showTranslationsInStream,
+                        showMoreEmojis: $showMoreEmojisInOverlay,
+                        onDismiss: {
+                            dismissActionOverlay()
+                        },
+                        onReact: { emoji in
+                            react(to: activeMsg, emoji: emoji)
+                            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                            dismissActionOverlay()
+                        },
+                        onReply: {
+                            dismissActionOverlay {
+                                quotedMessage = activeMsg
+                            }
+                        },
+                        onForward: {
+                            dismissActionOverlay(delayForModal: true) {
+                                forwardMessageIds = [activeMsg.id]
+                                showForwardSheet = true
+                            }
+                        },
+                        onCopyOriginal: {
+                            UIPasteboard.general.string = activeMsg.text
+                            dismissActionOverlay {
+                                appState.showToast("已复制原文")
+                            }
+                        },
+                        onCopyTranslation: {
+                            UIPasteboard.general.string = activeMsg.translation
+                            dismissActionOverlay {
+                                appState.showToast("已复制译文")
+                            }
+                        },
+                        onTranslateSingle: {
+                            dismissActionOverlay {
+                                translateSingle(activeMsg)
+                            }
+                        },
+                        onToggleStar: {
+                            dismissActionOverlay {
+                                toggleStarMessages([activeMsg.id])
+                            }
+                        },
+                        onEnterMultiSelect: {
+                            dismissActionOverlay {
+                                isMsgSelectMode = true
+                                selectedMsgIds = [activeMsg.id]
+                            }
+                        },
+                        onEdit: {
+                            dismissActionOverlay(delayForModal: true) {
+                                editingMessage = activeMsg
+                                editDraftText = activeMsg.text
+                            }
+                        },
+                        onDelete: {
+                            dismissActionOverlay(delayForModal: true) {
+                                pendingDeleteIds = [activeMsg.id]
+                                showDeleteDialog = true
+                            }
+                        }
+                    )
+                    .presentationBackground(.clear)
                 }
-            )
-            .zIndex(80)
-            .transition(.opacity)
-        }
-        }
+        )
         .navigationBarTitleDisplayMode(.inline)
         .toolbar(.hidden, for: .tabBar)
         .toolbar {
@@ -453,7 +458,9 @@ struct ChatDetailView: View {
                     }
                 } label: {
                     Image(systemName: "ellipsis.circle")
+                        .foregroundStyle(.primary)
                 }
+                .tint(.primary)
             }
         }
         .task {
@@ -612,6 +619,24 @@ struct ChatDetailView: View {
                     lightboxImage = nil
                 }
             }
+        }
+    }
+
+    private func dismissActionOverlay(delayForModal: Bool = false, then action: (() -> Void)? = nil) {
+        var tx = Transaction()
+        tx.disablesAnimations = true
+        withTransaction(tx) {
+            focusedActionMessage = nil
+            showMoreEmojisInOverlay = false
+        }
+        guard let action else { return }
+        if delayForModal {
+            Task { @MainActor in
+                try? await Task.sleep(for: .milliseconds(70))
+                action()
+            }
+        } else {
+            action()
         }
     }
 
@@ -2061,7 +2086,9 @@ private struct MessageBubbleSurface: View {
             .padding(.leading, 8)
             .padding(.vertical, 2)
             .overlay(alignment: .leading) {
-                Rectangle().fill(WADeskTheme.primaryBlue.opacity(0.65)).frame(width: 2.5)
+                RoundedRectangle(cornerRadius: 1.5)
+                    .fill(isOutgoing && colorScheme == .dark ? Color.white.opacity(0.42) : WADeskTheme.primaryBlue.opacity(0.65))
+                    .frame(width: 2.5)
             }
     }
 
@@ -2073,7 +2100,46 @@ private struct MessageBubbleSurface: View {
     }
 }
 
-// MARK: - 1:1 WhatsApp Business iOS Long-Press Focus Overlay
+// MARK: - Native iOS 26/27 Liquid Glass Surface Helper
+
+private struct LiquidGlassSurface<S: InsettableShape>: ViewModifier {
+    let shape: S
+    let interactive: Bool
+
+    func body(content: Content) -> some View {
+        if #available(iOS 26.0, *) {
+            content
+                .glassEffect(interactive ? .regular.interactive() : .regular, in: shape)
+        } else {
+            content
+                .background(.ultraThinMaterial, in: shape)
+                .overlay(
+                    shape.strokeBorder(
+                        LinearGradient(
+                            colors: [.white.opacity(0.24), .white.opacity(0.06)],
+                            startPoint: .topLeading,
+                            endPoint: .bottomTrailing
+                        ),
+                        lineWidth: 0.6
+                    )
+                )
+        }
+    }
+}
+
+private struct GlassMenuRowButtonStyle: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .background(
+                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                    .fill(configuration.isPressed ? Color.primary.opacity(0.11) : Color.clear)
+                    .padding(.horizontal, 6)
+            )
+            .animation(.easeOut(duration: 0.12), value: configuration.isPressed)
+    }
+}
+
+// MARK: - Full-Screen Liquid Glass Message Long-Press Focus Overlay (Zero NavBar Bleed, Zero Menu Clipping)
 
 private struct WhatsAppMessageActionOverlay: View {
     let message: ChatMessage
@@ -2092,157 +2158,235 @@ private struct WhatsAppMessageActionOverlay: View {
     let onEdit: () -> Void
     let onDelete: () -> Void
 
+    @Environment(\.colorScheme) private var colorScheme
+    @State private var appeared = false
+
     private var isOutgoing: Bool { message.side == "out" }
     private let quickEmojis = ["👍", "❤️", "😂", "😮", "😢", "🙏"]
     private let extraEmojis = ["🔥", "🎉", "💯", "🤝", "✅", "👌", "😍", "🤔", "👏", "📦", "✨", "💪"]
 
+    private var visibleMenuRowCount: Int {
+        var count = 5 // 回复, 转发, 星标, 多选, 删除
+        if !message.text.isEmpty { count += 1 } // 复制原文
+        if !message.translation.isEmpty || !message.text.isEmpty { count += 1 } // 复制译文 or 翻译此条
+        if isOutgoing { count += 1 } // 编辑
+        return count
+    }
+
+    private func animateOutAndRun(_ block: @escaping () -> Void) {
+        withAnimation(.easeOut(duration: 0.14)) {
+            appeared = false
+        }
+        Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(135))
+            block()
+        }
+    }
+
     var body: some View {
         ZStack {
-            // Frosted blur backdrop (exact WhatsApp iOS dim + blur)
+            // Window-level frosted blur + dim backdrop (covers NavigationBar & bottom composer completely)
             Rectangle()
                 .fill(.ultraThinMaterial)
-                .overlay(Color.black.opacity(0.18))
+                .overlay(Color.black.opacity(colorScheme == .dark ? 0.42 : 0.20))
                 .ignoresSafeArea()
-                .onTapGesture(perform: onDismiss)
-
-            ScrollView(showsIndicators: false) {
-                VStack(alignment: isOutgoing ? .trailing : .leading, spacing: 10) {
-                    Spacer(minLength: 24)
-
-                    // 1. Single-Row Floating Reaction Pill (👍 ❤️ 😂 😮 😢 🙏 +)
-                    VStack(alignment: isOutgoing ? .trailing : .leading, spacing: 8) {
-                        HStack(spacing: 4) {
-                            ForEach(quickEmojis, id: \.self) { emoji in
-                                let active = message.reactions.contains(emoji)
-                                Button {
-                                    onReact(emoji)
-                                } label: {
-                                    Text(emoji)
-                                        .font(.system(size: 26))
-                                        .frame(width: 40, height: 40)
-                                        .background(active ? Color.primary.opacity(0.12) : Color.clear, in: Circle())
-                                }
-                                .buttonStyle(.plain)
-                            }
-
-                            Button {
-                                withAnimation(.spring(response: 0.25, dampingFraction: 0.85)) {
-                                    showMoreEmojis.toggle()
-                                }
-                            } label: {
-                                Image(systemName: showMoreEmojis ? "xmark" : "plus")
-                                    .font(.system(size: 15, weight: .semibold))
-                                    .foregroundStyle(.secondary)
-                                    .frame(width: 34, height: 34)
-                                    .background(Color.primary.opacity(0.08), in: Circle())
-                            }
-                            .buttonStyle(.plain)
-                            .padding(.leading, 2)
-                        }
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 6)
-                        .background(.regularMaterial, in: Capsule())
-                        .overlay(Capsule().strokeBorder(.primary.opacity(0.08), lineWidth: 0.5))
-                        .shadow(color: .black.opacity(0.16), radius: 14, y: 6)
-
-                        if showMoreEmojis {
-                            LazyVGrid(columns: Array(repeating: GridItem(.fixed(42), spacing: 4), count: 6), spacing: 6) {
-                                ForEach(extraEmojis, id: \.self) { emoji in
-                                    let active = message.reactions.contains(emoji)
-                                    Button {
-                                        onReact(emoji)
-                                    } label: {
-                                        Text(emoji)
-                                            .font(.system(size: 24))
-                                            .frame(width: 38, height: 38)
-                                            .background(active ? Color.primary.opacity(0.12) : Color.clear, in: Circle())
-                                    }
-                                    .buttonStyle(.plain)
-                                }
-                            }
-                            .padding(10)
-                            .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
-                            .overlay(RoundedRectangle(cornerRadius: 18, style: .continuous).strokeBorder(.primary.opacity(0.08), lineWidth: 0.5))
-                            .shadow(color: .black.opacity(0.14), radius: 12, y: 5)
-                        }
-                    }
-
-                    // 2. Floating Natural-Width Message Bubble (never stretched!)
-                    HStack(spacing: 0) {
-                        if isOutgoing { Spacer(minLength: 44) }
-                        MessageBubbleSurface(
-                            message: message,
-                            isGroup: isGroup,
-                            showTranslation: showTranslation,
-                            isSearchHit: false,
-                            isActiveSearchHit: false,
-                            onTapImage: { _, _ in },
-                            onTranscribeVoice: {}
-                        )
-                        .shadow(color: .black.opacity(0.18), radius: 16, y: 6)
-                        if !isOutgoing { Spacer(minLength: 44) }
-                    }
-
-                    // 3. Compact WhatsApp Business iOS Vertical Action Menu (left label, right SF Symbol)
-                    VStack(spacing: 0) {
-                        menuRow("回复", icon: "arrowshape.turn.up.left", action: onReply)
-                        Divider().opacity(0.45)
-                        menuRow("转发", icon: "arrowshape.turn.up.right", action: onForward)
-                        if !message.text.isEmpty {
-                            Divider().opacity(0.45)
-                            menuRow("复制原文", icon: "doc.on.doc", action: onCopyOriginal)
-                        }
-                        if !message.translation.isEmpty {
-                            Divider().opacity(0.45)
-                            menuRow("复制译文", icon: "doc.on.doc.fill", action: onCopyTranslation)
-                        } else if !message.text.isEmpty {
-                            Divider().opacity(0.45)
-                            menuRow("翻译此条", icon: "character.bubble", action: onTranslateSingle)
-                        }
-                        Divider().opacity(0.45)
-                        menuRow(message.starred ? "取消星标" : "星标", icon: message.starred ? "star.slash" : "star", action: onToggleStar)
-                        Divider().opacity(0.45)
-                        menuRow("多选", icon: "checkmark.circle", action: onEnterMultiSelect)
-                        if isOutgoing {
-                            Divider().opacity(0.45)
-                            menuRow("编辑", icon: "pencil", action: onEdit)
-                        }
-                        Divider().opacity(0.65)
-                        menuRow("删除", icon: "trash", isDestructive: true, action: onDelete)
-                    }
-                    .frame(width: 232)
-                    .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 15, style: .continuous))
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 15, style: .continuous)
-                            .strokeBorder(.primary.opacity(0.08), lineWidth: 0.5)
-                    )
-                    .shadow(color: .black.opacity(0.18), radius: 16, y: 8)
-
-                    Spacer(minLength: 24)
+                .opacity(appeared ? 1 : 0)
+                .onTapGesture {
+                    animateOutAndRun(onDismiss)
                 }
-                .frame(maxWidth: .infinity, alignment: isOutgoing ? .trailing : .leading)
+
+            GeometryReader { geo in
+                let topMargin: CGFloat = 10
+                let bottomMargin: CGFloat = 12
+                let stackSpacing: CGFloat = 10
+                let reactionHeight: CGFloat = showMoreEmojis ? 162 : 52
+                let estimatedMenuHeight: CGFloat = min(
+                    CGFloat(visibleMenuRowCount) * 39 + 24,
+                    max(210, geo.size.height * 0.46)
+                )
+                let maxBubbleHeight = max(
+                    120,
+                    geo.size.height - topMargin - bottomMargin - reactionHeight - estimatedMenuHeight - (stackSpacing * 2)
+                )
+
+                VStack(alignment: isOutgoing ? .trailing : .leading, spacing: stackSpacing) {
+                    Spacer(minLength: 0)
+
+                    // 1. Floating Liquid Glass Reaction Pill (👍 ❤️ 😂 😮 😢 🙏 +)
+                    reactionBar
+                        .scaleEffect(appeared ? 1 : 0.90, anchor: isOutgoing ? .bottomTrailing : .bottomLeading)
+                        .opacity(appeared ? 1 : 0)
+
+                    // 2. Focused Message Bubble (hugs natural height when short; internal smooth scroll when tall — NEVER pushes menu off-screen!)
+                    HStack(spacing: 0) {
+                        if isOutgoing { Spacer(minLength: 40) }
+                        ViewThatFits(in: .vertical) {
+                            focusedBubbleCard
+                                .fixedSize(horizontal: false, vertical: true)
+                            ScrollView(.vertical, showsIndicators: true) {
+                                focusedBubbleCard
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
+                            .frame(maxHeight: maxBubbleHeight)
+                            .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+                        }
+                        .frame(maxHeight: maxBubbleHeight)
+                        .shadow(color: .black.opacity(colorScheme == .dark ? 0.36 : 0.16), radius: 20, y: 8)
+                        if !isOutgoing { Spacer(minLength: 40) }
+                    }
+                    .scaleEffect(appeared ? 1 : 0.95)
+                    .opacity(appeared ? 1 : 0)
+
+                    // 3. Native iOS 26/27 Liquid Glass Action Menu (guaranteed 100% inside bottom safe area)
+                    ViewThatFits(in: .vertical) {
+                        actionMenuCard
+                            .fixedSize(horizontal: false, vertical: true)
+                        ScrollView(.vertical, showsIndicators: false) {
+                            actionMenuCard
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                        .frame(maxHeight: estimatedMenuHeight)
+                        .clipShape(RoundedRectangle(cornerRadius: 26, style: .continuous))
+                    }
+                    .scaleEffect(appeared ? 1 : 0.88, anchor: isOutgoing ? .topTrailing : .topLeading)
+                    .opacity(appeared ? 1 : 0)
+
+                    Spacer(minLength: 0)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: isOutgoing ? .trailing : .leading)
                 .padding(.horizontal, 16)
-                .padding(.vertical, 36)
+                .padding(.top, topMargin)
+                .padding(.bottom, bottomMargin)
+            }
+        }
+        .onAppear {
+            withAnimation(.spring(response: 0.27, dampingFraction: 0.84)) {
+                appeared = true
             }
         }
     }
 
-    private func menuRow(_ title: String, icon: String, isDestructive: Bool = false, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            HStack {
-                Text(title)
-                    .font(.body)
-                    .foregroundStyle(isDestructive ? WADeskTheme.dangerRed : .primary)
-                Spacer()
-                Image(systemName: icon)
-                    .font(.system(size: 16))
-                    .foregroundStyle(isDestructive ? WADeskTheme.dangerRed : .primary)
+    private var reactionBar: some View {
+        VStack(alignment: isOutgoing ? .trailing : .leading, spacing: 8) {
+            HStack(spacing: 3) {
+                ForEach(quickEmojis, id: \.self) { emoji in
+                    let active = message.reactions.contains(emoji)
+                    Button {
+                        animateOutAndRun { onReact(emoji) }
+                    } label: {
+                        Text(emoji)
+                            .font(.system(size: 25))
+                            .frame(width: 40, height: 40)
+                            .background(active ? Color.primary.opacity(0.14) : Color.clear, in: Circle())
+                    }
+                    .buttonStyle(.plain)
+                }
+
+                Button {
+                    withAnimation(.spring(response: 0.26, dampingFraction: 0.84)) {
+                        showMoreEmojis.toggle()
+                    }
+                } label: {
+                    Image(systemName: showMoreEmojis ? "xmark" : "plus")
+                        .font(.system(size: 14, weight: .semibold))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 34, height: 34)
+                        .background(Color.primary.opacity(0.09), in: Circle())
+                }
+                .buttonStyle(.plain)
+                .padding(.leading, 2)
             }
-            .padding(.horizontal, 16)
-            .padding(.vertical, 11.5)
+            .padding(.horizontal, 10)
+            .padding(.vertical, 6)
+            .modifier(LiquidGlassSurface(shape: Capsule(), interactive: true))
+            .shadow(color: .black.opacity(colorScheme == .dark ? 0.30 : 0.14), radius: 16, y: 6)
+
+            if showMoreEmojis {
+                LazyVGrid(columns: Array(repeating: GridItem(.fixed(42), spacing: 4), count: 6), spacing: 6) {
+                    ForEach(extraEmojis, id: \.self) { emoji in
+                        let active = message.reactions.contains(emoji)
+                        Button {
+                            animateOutAndRun { onReact(emoji) }
+                        } label: {
+                            Text(emoji)
+                                .font(.system(size: 23))
+                                .frame(width: 38, height: 38)
+                                .background(active ? Color.primary.opacity(0.14) : Color.clear, in: Circle())
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                .padding(10)
+                .modifier(LiquidGlassSurface(shape: RoundedRectangle(cornerRadius: 22, style: .continuous), interactive: false))
+                .shadow(color: .black.opacity(colorScheme == .dark ? 0.28 : 0.14), radius: 14, y: 5)
+                .transition(.scale(scale: 0.92, anchor: isOutgoing ? .topTrailing : .topLeading).combined(with: .opacity))
+            }
+        }
+    }
+
+    private var focusedBubbleCard: some View {
+        MessageBubbleSurface(
+            message: message,
+            isGroup: isGroup,
+            showTranslation: showTranslation,
+            isSearchHit: false,
+            isActiveSearchHit: false,
+            onTapImage: { _, _ in },
+            onTranscribeVoice: {}
+        )
+    }
+
+    private var actionMenuCard: some View {
+        VStack(spacing: 1) {
+            menuRow("回复", icon: "arrowshape.turn.up.left", action: onReply)
+            menuRow("转发", icon: "arrowshape.turn.up.right", action: onForward)
+            if !message.text.isEmpty {
+                menuRow("复制原文", icon: "doc.on.doc", action: onCopyOriginal)
+            }
+            if !message.translation.isEmpty {
+                menuRow("复制译文", icon: "text.quote", action: onCopyTranslation)
+            } else if !message.text.isEmpty {
+                menuRow("翻译此条", icon: "character.bubble", action: onTranslateSingle)
+            }
+            menuRow(message.starred ? "取消星标" : "星标", icon: message.starred ? "star.slash" : "star", action: onToggleStar)
+            menuRow("多选", icon: "checkmark.circle", action: onEnterMultiSelect)
+            if isOutgoing {
+                menuRow("编辑", icon: "pencil", action: onEdit)
+            }
+
+            Rectangle()
+                .fill(Color.primary.opacity(0.10))
+                .frame(height: 0.5)
+                .padding(.horizontal, 16)
+                .padding(.vertical, 4)
+
+            menuRow("删除", icon: "trash", isDestructive: true, action: onDelete)
+        }
+        .padding(.vertical, 8)
+        .frame(width: 224)
+        .modifier(LiquidGlassSurface(shape: RoundedRectangle(cornerRadius: 26, style: .continuous), interactive: false))
+        .shadow(color: .black.opacity(colorScheme == .dark ? 0.34 : 0.16), radius: 22, y: 10)
+    }
+
+    private func menuRow(_ title: String, icon: String, isDestructive: Bool = false, action: @escaping () -> Void) -> some View {
+        Button {
+            animateOutAndRun(action)
+        } label: {
+            HStack(spacing: 12) {
+                Image(systemName: icon)
+                    .font(.system(size: 16, weight: .regular))
+                    .frame(width: 22, alignment: .center)
+                    .foregroundStyle(isDestructive ? WADeskTheme.dangerRed : .primary)
+                Text(title)
+                    .font(.system(size: 16, weight: .regular))
+                    .foregroundStyle(isDestructive ? WADeskTheme.dangerRed : .primary)
+                Spacer(minLength: 0)
+            }
+            .padding(.horizontal, 18)
+            .padding(.vertical, 9)
             .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
+        .buttonStyle(GlassMenuRowButtonStyle())
     }
 }
 
