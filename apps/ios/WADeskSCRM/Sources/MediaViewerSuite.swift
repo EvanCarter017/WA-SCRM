@@ -22,18 +22,21 @@ struct GalleryMediaItem: Identifiable {
     let caption: String
     let translation: String
     let isVideo: Bool
+    let isLegacy: Bool
 
-    static func fromChatMessage(_ msg: ChatMessage, chatName: String) -> GalleryMediaItem {
+    static func fromChatMessage(_ msg: ChatMessage, chatName: String, activeAccount: String = "") -> GalleryMediaItem {
         let kind = msg.media?.kind.lowercased() ?? msg.type.lowercased()
         let sender = msg.side == "out" ? "我" : (msg.senderName.isEmpty ? chatName : msg.senderName)
+        let legacy = !msg.legacyAccount.isEmpty && (activeAccount.isEmpty || msg.legacyAccount != activeAccount)
         return GalleryMediaItem(
             id: msg.id,
             source: .chatMessage(msg),
-            title: sender,
+            title: legacy ? "\(sender) · 旧号历史" : sender,
             subtitle: WADeskTheme.formatDayDivider(msg.timestampMs) + " " + WADeskTheme.formatBubbleTime(msg.timestampMs),
             caption: msg.text,
             translation: msg.translation,
-            isVideo: kind == "video"
+            isVideo: kind == "video",
+            isLegacy: legacy
         )
     }
 
@@ -45,7 +48,8 @@ struct GalleryMediaItem: Identifiable {
             subtitle: "\(mat.zone == "public" ? "公共素材" : "我的素材") · \(mat.group)",
             caption: mat.caption,
             translation: "",
-            isVideo: mat.kind == "video"
+            isVideo: mat.kind == "video",
+            isLegacy: false
         )
     }
 }
@@ -588,8 +592,8 @@ struct MediaGalleryViewer: View {
                 }
                 .buttonStyle(.plain)
 
-                // Forward to another customer (when opened from chat)
-                if let item = currentItem, case let .chatMessage(msg) = item.source, let onForward = onForwardChatMessage {
+                // Forward to another customer (only for live current-account messages; legacy history is local-only)
+                if let item = currentItem, !item.isLegacy, case let .chatMessage(msg) = item.source, let onForward = onForwardChatMessage {
                     Button {
                         onClose()
                         Task { @MainActor in
@@ -654,11 +658,13 @@ struct MediaGalleryViewer: View {
 
         case let .chatMessage(msg):
             let waId = msg.waId.isEmpty ? msg.id : msg.waId
-            let thumbKey = "wa_media_\(msg.account)_\(msg.chatId)_\(waId)@720"
+            let mediaAcc = msg.effectiveMediaAccount
+            let mediaChat = msg.effectiveMediaChatId
+            let thumbKey = "wa_media_\(mediaAcc)_\(mediaChat)_\(waId)@720"
             if loadedImagesById[item.id] == nil, let cachedThumb = LocalMediaResolver.cachedImage(forKey: thumbKey) {
                 loadedImagesById[item.id] = cachedThumb
             }
-            let diskKey = "wa_media_\(msg.account)_\(msg.chatId)_\(waId)"
+            let diskKey = "wa_media_\(mediaAcc)_\(mediaChat)_\(waId)"
             let api = appState.api
             do {
                 let cached = try await MediaDiskCache.shared.fetchOrCache(
@@ -666,7 +672,7 @@ struct MediaGalleryViewer: View {
                     fallbackFileName: msg.media?.filename ?? "",
                     fallbackMime: msg.media?.mime ?? ""
                 ) {
-                    try await api.fetchChatMediaWithMeta(account: msg.account, chatId: msg.chatId, messageId: waId)
+                    try await api.fetchChatMediaWithMeta(account: mediaAcc, chatId: mediaChat, messageId: waId)
                 }
                 loadedFilesById[item.id] = cached
                 if item.isVideo {

@@ -54,18 +54,22 @@ struct ChatListView: View {
     }
 
     private func filterBySearch(_ list: [ChatSummary]) -> [ChatSummary] {
-        let q = searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let q = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !q.isEmpty else { return list }
-        return list.filter { chat in
-            if chat.name.lowercased().contains(q)
-                || chat.phone.lowercased().contains(q)
-                || chat.lastMessageText.lowercased().contains(q)
-                || chat.tags.contains(where: { appState.mockStore.tagName(for: $0).lowercased().contains(q) }) {
-                return true
+        let searchPool: [ChatSummary]
+        if !isGroupTab && appState.directFilter == .all && !appState.archivedDirectChats.isEmpty {
+            var merged = list
+            var seen = Set(list.map(\.chatId))
+            for item in appState.archivedDirectChats where !seen.contains(item.chatId) {
+                seen.insert(item.chatId)
+                merged.append(item)
             }
-            return appState.mockStore.messages(for: chat.chatId).contains {
-                $0.text.lowercased().contains(q) || $0.translation.lowercased().contains(q)
-            }
+            searchPool = merged
+        } else {
+            searchPool = list
+        }
+        return searchPool.filter { chat in
+            appState.mockStore.matchesCustomerSearch(chat, query: q, includeMessages: true)
         }
     }
 
@@ -202,17 +206,14 @@ struct ChatListView: View {
                         }
                         .listStyle(.plain)
                         .refreshable {
-                            await appState.refreshAllChats(search: searchText)
+                            await appState.refreshAllChats()
                         }
                     }
                 }
             }
             .navigationTitle(title)
             .navigationBarTitleDisplayMode(.large)
-            .searchable(text: $searchText, placement: .navigationBarDrawer(displayMode: .always), prompt: isGroupTab ? "搜索群名称或聊天内容" : "搜索姓名、号码、标签或聊天内容")
-            .onSubmit(of: .search) {
-                Task { await appState.refreshAllChats(search: searchText) }
-            }
+            .searchable(text: $searchText, placement: .navigationBarDrawer(displayMode: .always), prompt: isGroupTab ? "搜索群名称或聊天内容" : "搜索姓名、号码、标签、备注或订单号")
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {
                     if appState.waAccounts.count > 1 {
@@ -683,6 +684,10 @@ struct NewCustomerChatSheet: View {
     @State private var demandInput = ""
     @State private var isChecking = false
     @State private var checkResult: NumberCheckResult?
+    @State private var checkError: String?
+    @State private var duplicateChat: ChatSummary?
+    @State private var lastCheckedKey = ""
+    @State private var debounceTask: Task<Void, Never>?
 
     private let dialOptions = [
         ("+1", "美国/波多黎各 +1"),
@@ -696,16 +701,49 @@ struct NewCustomerChatSheet: View {
 
     private let countryOptions = ["美国", "波多黎各", "加拿大", "墨西哥", "英国", "澳大利亚", "其他地区"]
 
-    private var fullPhone: String {
+    private var e164Digits: String {
         let raw = phoneInput.trimmingCharacters(in: .whitespacesAndNewlines)
-        if raw.hasPrefix("+") { return raw }
-        return "\(dialCode) \(raw)"
+        let rawDigits = raw.filter(\.isNumber)
+        guard !rawDigits.isEmpty else { return "" }
+        if raw.hasPrefix("+") {
+            return rawDigits
+        }
+        let dialDigits = dialCode.filter(\.isNumber)
+        if dialDigits == "1" && rawDigits.count == 11 && rawDigits.hasPrefix("1") {
+            return rawDigits
+        }
+        return dialDigits + rawDigits
+    }
+
+    private var isPhoneReadyForAutoCheck: Bool {
+        let raw = phoneInput.trimmingCharacters(in: .whitespacesAndNewlines)
+        let localDigits = raw.filter(\.isNumber)
+        if raw.hasPrefix("+") {
+            return localDigits.count >= 10
+        }
+        if dialCode == "+1" {
+            return localDigits.count >= 10
+        }
+        return localDigits.count >= 8
+    }
+
+    private var fullPhone: String {
+        let d = e164Digits
+        return d.isEmpty ? "" : "+\(d)"
+    }
+
+    private var canCreateCustomer: Bool {
+        guard duplicateChat == nil, !isChecking else { return false }
+        if let res = checkResult {
+            return res.registered
+        }
+        return false
     }
 
     var body: some View {
         NavigationStack {
             Form {
-                Section("WhatsApp 号码验证（必填）") {
+                Section("WhatsApp 号码自动核验（必填）") {
                     HStack(spacing: 8) {
                         Picker("区号", selection: $dialCode) {
                             ForEach(dialOptions, id: \.0) { code, label in
@@ -715,32 +753,100 @@ struct NewCustomerChatSheet: View {
                         .labelsHidden()
                         .frame(maxWidth: 145)
 
-                        TextField("输入手机号", text: $phoneInput)
+                        TextField("输入手机号（自动检测）", text: $phoneInput)
                             .keyboardType(.phonePad)
                     }
 
-                    Button {
-                        Task { await runCheck() }
-                    } label: {
-                        HStack {
-                            if isChecking { ProgressView().controlSize(.small) }
-                            Text(isChecking ? "正在向 WhatsApp 核验号码…" : "立即查号验证是否已开通 WhatsApp")
-                        }
-                    }
-                    .disabled(phoneInput.filter(\.isNumber).count < 6 || isChecking)
-
-                    if let res = checkResult {
-                        HStack(spacing: 8) {
-                            Image(systemName: res.registered ? "checkmark.seal.fill" : "exclamationmark.triangle.fill")
-                                .foregroundStyle(res.registered ? WADeskTheme.waGreen : WADeskTheme.warningAmber)
+                    // 1:1 PC Web automatic check status card (zero manual check button needed!)
+                    if let dup = duplicateChat {
+                        HStack(spacing: 10) {
+                            Image(systemName: "person.crop.circle.badge.exclamationmark")
+                                .font(.title3)
+                                .foregroundStyle(WADeskTheme.warningAmber)
                             VStack(alignment: .leading, spacing: 2) {
-                                Text(res.registered ? "已开通 WhatsApp" : "未检测到注册记录")
+                                Text("本地已有档案「\(dup.name)」")
                                     .font(.subheadline.weight(.semibold))
-                                Text(res.phone)
-                                    .font(.caption.monospacedDigit())
+                                Text("无需重复创建，可直接打开会话继续跟进。")
+                                    .font(.caption)
                                     .foregroundStyle(.secondary)
                             }
+                            Spacer()
+                            Button("打开会话") {
+                                onStartChat(dup)
+                            }
+                            .font(.caption.weight(.bold))
+                            .buttonStyle(.borderedProminent)
+                            .tint(WADeskTheme.waGreen)
+                            .controlSize(.small)
                         }
+                        .padding(.vertical, 2)
+                    } else if isChecking {
+                        HStack(spacing: 10) {
+                            ProgressView().controlSize(.small)
+                            Text("正在自动检测该手机号是否已注册 WhatsApp…")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    } else if let res = checkResult {
+                        HStack(spacing: 10) {
+                            Image(systemName: res.registered ? "checkmark.seal.fill" : "exclamationmark.triangle.fill")
+                                .font(.title3)
+                                .foregroundStyle(res.registered ? WADeskTheme.waGreen : WADeskTheme.dangerRed)
+                            VStack(alignment: .leading, spacing: 2) {
+                                HStack(spacing: 5) {
+                                    Text(res.registered ? "已注册 WhatsApp" : "未注册 WhatsApp")
+                                        .font(.subheadline.weight(.semibold))
+                                        .foregroundStyle(res.registered ? WADeskTheme.waGreen : WADeskTheme.dangerRed)
+                                    if res.registered && res.isBusiness {
+                                        Text("企业号")
+                                            .font(.system(size: 10, weight: .bold))
+                                            .foregroundStyle(WADeskTheme.primaryBlue)
+                                            .padding(.horizontal, 5)
+                                            .padding(.vertical, 1.5)
+                                            .background(WADeskTheme.primaryBlue.opacity(0.12), in: Capsule())
+                                    }
+                                }
+                                if res.registered {
+                                    Text(res.displayName.isEmpty ? res.phone : "\(res.displayName) · \(res.phone)")
+                                        .font(.caption.monospacedDigit())
+                                        .foregroundStyle(.secondary)
+                                } else {
+                                    Text("该手机号未开通 WhatsApp，无法创建客户档案。")
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                }
+                            }
+                            Spacer()
+                            if res.registered && !res.displayName.isEmpty && nameInput.trimmingCharacters(in: .whitespaces).isEmpty {
+                                Button("填入称呼") {
+                                    nameInput = res.displayName
+                                }
+                                .font(.caption.weight(.semibold))
+                                .buttonStyle(.bordered)
+                                .tint(WADeskTheme.waGreen)
+                                .controlSize(.small)
+                            }
+                        }
+                        .padding(.vertical, 2)
+                    } else if let err = checkError {
+                        HStack(spacing: 10) {
+                            Image(systemName: "wifi.exclamationmark")
+                                .foregroundStyle(WADeskTheme.warningAmber)
+                            Text(err)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                            Spacer()
+                            Button("重试") {
+                                scheduleAutoCheck(immediate: true)
+                            }
+                            .font(.caption.weight(.semibold))
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                        }
+                    } else {
+                        Text(dialCode == "+1" ? "输入 10 位手机号后将自动核验是否已开通 WhatsApp" : "输入完整手机号后将自动核验是否已开通 WhatsApp")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
                     }
                 }
 
@@ -780,20 +886,26 @@ struct NewCustomerChatSheet: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button("取消") { dismiss() }
+                    Button("取消") {
+                        debounceTask?.cancel()
+                        dismiss()
+                    }
                 }
                 ToolbarItem(placement: .confirmationAction) {
                     Button("创建并聊天") {
                         let phone = fullPhone
-                        let name = nameInput
+                        let verifiedName = checkResult?.displayName ?? ""
+                        let cleanName = nameInput.trimmingCharacters(in: .whitespacesAndNewlines)
+                        let finalName = cleanName.isEmpty ? (verifiedName.isEmpty ? phone : verifiedName) : cleanName
                         let acc = selectedAccount
                         let lang = selectedLanguage
                         let country = selectedCountry
                         let src = selectedSource
                         let notes = demandInput
+                        let verifiedJid = checkResult?.chatId
                         let chat = appState.mockStore.startNewCustomerChat(
                             phone: phone,
-                            name: name,
+                            name: finalName,
                             accountId: acc,
                             language: lang,
                             country: country,
@@ -803,15 +915,16 @@ struct NewCustomerChatSheet: View {
                         appState.syncFromMockStore()
                         appState.runOnlineSync("新建客户档案") {
                             try await appState.api.createCustomer(
-                                phone: phone, name: name.isEmpty ? phone : name,
-                                account: acc, source: src, language: lang, country: country, notes: notes
+                                phone: phone, name: finalName,
+                                account: acc, source: src, language: lang, country: country, notes: notes,
+                                waChat: verifiedJid
                             )
                             await appState.refreshAllChats()
                         }
                         onStartChat(chat)
                     }
                     .fontWeight(.semibold)
-                    .disabled(phoneInput.filter(\.isNumber).count < 6)
+                    .disabled(!canCreateCustomer)
                 }
             }
             .onAppear {
@@ -819,19 +932,90 @@ struct NewCustomerChatSheet: View {
                     selectedAccount = appState.waAccounts.first(where: { $0.state == "online" })?.account ?? appState.waAccounts.first?.account ?? ""
                 }
             }
+            .onChange(of: phoneInput) { _, _ in scheduleAutoCheck() }
+            .onChange(of: dialCode) { _, _ in scheduleAutoCheck() }
+            .onChange(of: selectedAccount) { _, _ in scheduleAutoCheck(immediate: true) }
+            .onDisappear { debounceTask?.cancel() }
         }
     }
 
-    private func runCheck() async {
-        isChecking = true
-        defer { isChecking = false }
-        let clean = fullPhone
-        let acc = selectedAccount.isEmpty ? (appState.waAccounts.first?.account ?? "") : selectedAccount
-        guard !acc.isEmpty else {
-            appState.showToast("暂无可用 WhatsApp 号码")
+    private func findLocalDuplicate(digits: String, waChatId: String? = nil) -> ChatSummary? {
+        guard digits.count >= 7 else { return nil }
+        return appState.mockStore.allDirectUnfiltered().first { c in
+            if let jid = waChatId, !jid.isEmpty, c.chatId == jid { return true }
+            let cPhone = c.phone.filter(\.isNumber)
+            let cJidDigits = c.chatId.split(separator: "@").first.map { String($0).filter(\.isNumber) } ?? ""
+            return (!cPhone.isEmpty && cPhone == digits) || (!cJidDigits.isEmpty && cJidDigits == digits)
+        }
+    }
+
+    private func scheduleAutoCheck(immediate: Bool = false) {
+        debounceTask?.cancel()
+        checkResult = nil
+        checkError = nil
+        duplicateChat = nil
+
+        guard isPhoneReadyForAutoCheck else {
+            isChecking = false
+            lastCheckedKey = ""
             return
         }
-        checkResult = try? await appState.api.checkNumber(account: acc, number: clean)
+
+        let digits = e164Digits
+        if let dup = findLocalDuplicate(digits: digits) {
+            duplicateChat = dup
+            isChecking = false
+            return
+        }
+
+        let acc = selectedAccount.isEmpty
+            ? (appState.waAccounts.first(where: { $0.state == "online" })?.account ?? appState.waAccounts.first?.account ?? "")
+            : selectedAccount
+        guard !acc.isEmpty else {
+            checkError = "暂无可用 WhatsApp 接待号"
+            return
+        }
+        if let accObj = appState.waAccounts.first(where: { $0.account == acc }), accObj.state != "online" {
+            checkError = "当前接待号「\(accObj.displayLabel)」离线，请切换在线接待号后再自动核验"
+            return
+        }
+
+        let reqKey = "\(acc):\(digits)"
+        debounceTask = Task {
+            if !immediate {
+                try? await Task.sleep(for: .milliseconds(480))
+            }
+            guard !Task.isCancelled else { return }
+            isChecking = true
+            lastCheckedKey = reqKey
+            defer {
+                if lastCheckedKey == reqKey { isChecking = false }
+            }
+            do {
+                let res = try await appState.api.checkNumber(account: acc, number: digits)
+                guard !Task.isCancelled, lastCheckedKey == reqKey else { return }
+                if res.registered, let dupByJid = findLocalDuplicate(digits: digits, waChatId: res.chatId) {
+                    duplicateChat = dupByJid
+                } else {
+                    checkResult = res
+                    // Auto-detect Puerto Rico region + Spanish hint if 787 / 939 area code
+                    if digits.hasPrefix("1787") || digits.hasPrefix("1939") {
+                        selectedCountry = "波多黎各"
+                    }
+                }
+            } catch let MobileAPIError.httpStatus(code, msg) {
+                guard !Task.isCancelled, lastCheckedKey == reqKey else { return }
+                switch code {
+                case 409: checkError = "当前接待号未在线，请切换在线接待号后再检测"
+                case 404: checkError = "当前接待号尚未绑定 WhatsApp"
+                case 429: checkError = "检测过于频繁，请稍等片刻后重试"
+                default: checkError = msg.isEmpty ? "查号失败 (\(code))，请重试" : msg
+                }
+            } catch {
+                guard !Task.isCancelled, lastCheckedKey == reqKey else { return }
+                checkError = "网络异常，请点击重试"
+            }
+        }
     }
 }
 

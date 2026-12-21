@@ -372,7 +372,7 @@ struct CustomerCardSheet: View {
                             LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 6), count: 3), spacing: 6) {
                                 ForEach(Array(items.enumerated()), id: \.element.id) { idx, m in
                                     Button {
-                                        galleryItems = items.map { GalleryMediaItem.fromChatMessage($0, chatName: currentChat.name) }
+                                        galleryItems = items.map { GalleryMediaItem.fromChatMessage($0, chatName: currentChat.name, activeAccount: currentChat.account) }
                                         galleryInitialIndex = idx
                                         showGallery = true
                                     } label: {
@@ -766,7 +766,9 @@ struct CustomerCardSheet: View {
         loadingDocId = msg.id
         defer { loadingDocId = nil }
         let waId = msg.waId.isEmpty ? msg.id : msg.waId
-        let diskKey = "wa_media_\(msg.account)_\(msg.chatId)_\(waId)"
+        let mediaAcc = msg.effectiveMediaAccount
+        let mediaChat = msg.effectiveMediaChatId
+        let diskKey = "wa_media_\(mediaAcc)_\(mediaChat)_\(waId)"
         let name = msg.media?.filename.isEmpty == false ? msg.media!.filename : "document"
         let api = appState.api
         do {
@@ -775,7 +777,7 @@ struct CustomerCardSheet: View {
                 fallbackFileName: name,
                 fallbackMime: msg.media?.mime ?? ""
             ) {
-                try await api.fetchChatMediaWithMeta(account: msg.account, chatId: msg.chatId, messageId: waId)
+                try await api.fetchChatMediaWithMeta(account: mediaAcc, chatId: mediaChat, messageId: waId)
             }
             quickLookURL = await MediaDiskCache.shared.exportShareableCopy(of: cached, displayName: name)
         } catch {
@@ -821,8 +823,10 @@ private struct CustomerMediaGridTile: View {
         .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
         .task(id: message.id) {
             let waId = message.waId.isEmpty ? message.id : message.waId
-            guard !message.account.isEmpty, !message.chatId.isEmpty, !waId.isEmpty else { return }
-            let diskKey = "wa_media_\(message.account)_\(message.chatId)_\(waId)"
+            let mediaAcc = message.effectiveMediaAccount
+            let mediaChat = message.effectiveMediaChatId
+            guard !mediaAcc.isEmpty, !mediaChat.isEmpty, !waId.isEmpty else { return }
+            let diskKey = "wa_media_\(mediaAcc)_\(mediaChat)_\(waId)"
             let memKey = isVideo ? "\(diskKey)_poster@720" : "\(diskKey)@720"
             if let hit = LocalMediaResolver.cachedImage(forKey: memKey) {
                 thumb = hit
@@ -841,7 +845,7 @@ private struct CustomerMediaGridTile: View {
                 fallbackFileName: message.media?.filename ?? "",
                 fallbackMime: message.media?.mime ?? ""
             ) {
-                try await api.fetchChatMediaWithMeta(account: message.account, chatId: message.chatId, messageId: waId)
+                try await api.fetchChatMediaWithMeta(account: mediaAcc, chatId: mediaChat, messageId: waId)
             }
             if let cached {
                 let img = await Task.detached(priority: .utility) {

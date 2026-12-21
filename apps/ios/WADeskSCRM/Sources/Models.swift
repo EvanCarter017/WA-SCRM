@@ -405,11 +405,73 @@ public struct ChatMediaInfo: Codable, Sendable, Hashable {
     public let kind: String
 }
 
+public struct ChatHandoffInfo: Codable, Sendable, Hashable {
+    public let fromAccountId: String
+    public let fromAccountName: String
+    public let fromAccountNumber: String
+    public let toAccountId: String
+    public let toAccountName: String
+    public let toAccountNumber: String
+    public let at: Int64
+
+    enum CodingKeys: String, CodingKey {
+        case fromAccountId, fromAccountName, fromAccountNumber
+        case toAccountId, toAccountName, toAccountNumber, at
+    }
+
+    public init(
+        fromAccountId: String = "",
+        fromAccountName: String = "",
+        fromAccountNumber: String = "",
+        toAccountId: String = "",
+        toAccountName: String = "",
+        toAccountNumber: String = "",
+        at: Int64 = 0
+    ) {
+        self.fromAccountId = fromAccountId
+        self.fromAccountName = fromAccountName
+        self.fromAccountNumber = fromAccountNumber
+        self.toAccountId = toAccountId
+        self.toAccountName = toAccountName
+        self.toAccountNumber = toAccountNumber
+        self.at = at
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        fromAccountId = try c.decodeIfPresent(String.self, forKey: .fromAccountId) ?? ""
+        fromAccountName = try c.decodeIfPresent(String.self, forKey: .fromAccountName) ?? ""
+        fromAccountNumber = try c.decodeIfPresent(String.self, forKey: .fromAccountNumber) ?? ""
+        toAccountId = try c.decodeIfPresent(String.self, forKey: .toAccountId) ?? ""
+        toAccountName = try c.decodeIfPresent(String.self, forKey: .toAccountName) ?? ""
+        toAccountNumber = try c.decodeIfPresent(String.self, forKey: .toAccountNumber) ?? ""
+        at = try c.decodeIfPresent(Int64.self, forKey: .at) ?? 0
+    }
+
+    public var fromLabel: String {
+        let parts = [fromAccountName, fromAccountNumber].map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+        return parts.isEmpty ? "旧号" : parts.joined(separator: " ")
+    }
+
+    public var toLabel: String {
+        let parts = [toAccountName, toAccountNumber].map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+        return parts.isEmpty ? "新号" : parts.joined(separator: " ")
+    }
+
+    public var routeLabel: String {
+        "\(fromLabel) → \(toLabel)"
+    }
+}
+
 public struct ChatMessage: Codable, Sendable, Identifiable, Hashable {
     public let id: String
     public let waId: String
     public let chatId: String
     public let account: String
+    public let legacyAccount: String
+    public let mediaAccount: String
+    public let mediaChat: String
+    public let handoff: ChatHandoffInfo?
     public let side: String
     public let type: String
     public var text: String
@@ -429,7 +491,8 @@ public struct ChatMessage: Codable, Sendable, Identifiable, Hashable {
     public var starred: Bool = false
 
     enum CodingKeys: String, CodingKey {
-        case id, waId, chatId, account, side, type, text, translation, translatedTo
+        case id, waId, chatId, account, legacyAccount, mediaAccount, mediaChat, handoff
+        case side, type, text, translation, translatedTo
         case senderName, senderPhone, quotedId, quotedText, status, hasMedia, media
         case timestampMs, at, reactions, edited, starred
     }
@@ -438,12 +501,17 @@ public struct ChatMessage: Codable, Sendable, Identifiable, Hashable {
         id: String, waId: String, chatId: String, account: String, side: String, type: String,
         text: String, translation: String, translatedTo: String, senderName: String, senderPhone: String,
         quotedId: String, quotedText: String, status: String, hasMedia: Bool, media: ChatMediaInfo?,
-        timestampMs: Int64, at: String, reactions: [String] = [], edited: Bool = false, starred: Bool = false
+        timestampMs: Int64, at: String, reactions: [String] = [], edited: Bool = false, starred: Bool = false,
+        legacyAccount: String = "", mediaAccount: String = "", mediaChat: String = "", handoff: ChatHandoffInfo? = nil
     ) {
         self.id = id
         self.waId = waId
         self.chatId = chatId
         self.account = account
+        self.legacyAccount = legacyAccount
+        self.mediaAccount = mediaAccount
+        self.mediaChat = mediaChat
+        self.handoff = handoff
         self.side = side
         self.type = type
         self.text = text
@@ -469,6 +537,10 @@ public struct ChatMessage: Codable, Sendable, Identifiable, Hashable {
         waId = try c.decodeIfPresent(String.self, forKey: .waId) ?? ""
         chatId = try c.decodeIfPresent(String.self, forKey: .chatId) ?? ""
         account = try c.decodeIfPresent(String.self, forKey: .account) ?? ""
+        legacyAccount = try c.decodeIfPresent(String.self, forKey: .legacyAccount) ?? ""
+        mediaAccount = try c.decodeIfPresent(String.self, forKey: .mediaAccount) ?? ""
+        mediaChat = try c.decodeIfPresent(String.self, forKey: .mediaChat) ?? ""
+        handoff = try c.decodeIfPresent(ChatHandoffInfo.self, forKey: .handoff)
         side = try c.decodeIfPresent(String.self, forKey: .side) ?? "in"
         type = try c.decodeIfPresent(String.self, forKey: .type) ?? "text"
         text = try c.decodeIfPresent(String.self, forKey: .text) ?? ""
@@ -486,6 +558,28 @@ public struct ChatMessage: Codable, Sendable, Identifiable, Hashable {
         reactions = try c.decodeIfPresent([String].self, forKey: .reactions) ?? []
         edited = try c.decodeIfPresent(Bool.self, forKey: .edited) ?? false
         starred = try c.decodeIfPresent(Bool.self, forKey: .starred) ?? false
+    }
+
+    /// Account-handoff system divider inserted between old-account history and new-account messages.
+    public var isHandoffDivider: Bool {
+        type.lowercased() == "handoff" || side == "sys"
+    }
+
+    /// 1:1 Desktop `openwaIsLegacyMsg(c, m)`: true for pre-handoff history messages from a retired account (local-only ops!).
+    public func isLegacy(in chat: ChatSummary) -> Bool {
+        guard !isHandoffDivider, !legacyAccount.isEmpty else { return false }
+        return chat.account.isEmpty || legacyAccount != chat.account
+    }
+
+    /// Resolves the owning WhatsApp account for fetching media (critical for pre-handoff photos/videos/voice notes).
+    public var effectiveMediaAccount: String {
+        if !mediaAccount.isEmpty { return mediaAccount }
+        if !legacyAccount.isEmpty && legacyAccount != "legacy" { return legacyAccount }
+        return account
+    }
+
+    public var effectiveMediaChatId: String {
+        mediaChat.isEmpty ? chatId : mediaChat
     }
 }
 
@@ -1157,6 +1251,24 @@ public struct NumberCheckResult: Sendable, Equatable {
     public let registered: Bool
     public let chatId: String
     public let displayName: String
+    public let isBusiness: Bool
+    public let avatarUrl: String
+
+    public init(
+        phone: String,
+        registered: Bool,
+        chatId: String,
+        displayName: String,
+        isBusiness: Bool = false,
+        avatarUrl: String = ""
+    ) {
+        self.phone = phone
+        self.registered = registered
+        self.chatId = chatId
+        self.displayName = displayName
+        self.isBusiness = isBusiness
+        self.avatarUrl = avatarUrl
+    }
 }
 
 public struct InAppPushBanner: Identifiable, Sendable, Equatable {

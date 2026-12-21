@@ -93,7 +93,7 @@ struct ChatDetailView: View {
         let q = inChatSearchQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard showInChatSearch, !q.isEmpty else { return [] }
         return messages
-            .filter { $0.status != "revoked" && ($0.text.lowercased().contains(q) || $0.translation.lowercased().contains(q)) }
+            .filter { !$0.isHandoffDivider && $0.status != "revoked" && ($0.text.lowercased().contains(q) || $0.translation.lowercased().contains(q)) }
             .map(\.id)
     }
 
@@ -187,56 +187,69 @@ struct ChatDetailView: View {
                                         .padding(.vertical, 4)
                                 }
 
-                                let isHit = searchMatchIds.contains(msg.id)
-                                let isActiveHit = activeSearchHitId == msg.id
-                                HStack(alignment: .center, spacing: 8) {
-                                    if isMsgSelectMode {
-                                        Button {
-                                            toggleMsgSelected(msg)
-                                        } label: {
-                                            Image(systemName: selectedMsgIds.contains(msg.id) ? "checkmark.circle.fill" : "circle")
-                                                .font(.title3)
-                                                .foregroundStyle(msg.status == "revoked" ? Color.gray.opacity(0.35) : (selectedMsgIds.contains(msg.id) ? WADeskTheme.primaryBlue : .secondary))
-                                        }
-                                        .disabled(msg.status == "revoked")
-                                    }
-
-                                    MessageBubbleRow(
-                                        message: msg,
-                                        isGroup: currentChat.isGroup,
-                                        showTranslation: showTranslationsInStream,
-                                        isSearchHit: isHit,
-                                        isActiveSearchHit: isActiveHit,
-                                        isMultiSelectMode: isMsgSelectMode,
-                                        onOpenMediaGallery: {
-                                            openMediaGallery(startingAt: msg)
-                                        },
-                                        onOpenVideo: { url in
-                                            activeVideoURL = url
-                                        },
-                                        onOpenDocument: { url in
-                                            activeQuickLookURL = url
-                                        },
-                                        onTranscribeVoice: { transcribe(msg) },
-                                        onReply: { quotedMessage = msg },
-                                        onOpenActionOverlay: {
-                                            guard !isMsgSelectMode, msg.status != "revoked" else { return }
-                                            UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
-                                            UIImpactFeedbackGenerator(style: .medium).impactOccurred()
-                                            showMoreEmojisInOverlay = false
-                                            var tx = Transaction()
-                                            tx.disablesAnimations = true
-                                            withTransaction(tx) {
-                                                focusedActionMessage = msg
+                                if msg.isHandoffDivider {
+                                    HandoffDividerView(message: msg)
+                                        .id(msg.id)
+                                } else {
+                                    let isHit = searchMatchIds.contains(msg.id)
+                                    let isActiveHit = activeSearchHitId == msg.id
+                                    let isLegacyMsg = msg.isLegacy(in: currentChat)
+                                    HStack(alignment: .center, spacing: 8) {
+                                        if isMsgSelectMode {
+                                            Button {
+                                                toggleMsgSelected(msg)
+                                            } label: {
+                                                Image(systemName: selectedMsgIds.contains(msg.id) ? "checkmark.circle.fill" : "circle")
+                                                    .font(.title3)
+                                                    .foregroundStyle(msg.status == "revoked" ? Color.gray.opacity(0.35) : (selectedMsgIds.contains(msg.id) ? WADeskTheme.primaryBlue : .secondary))
                                             }
+                                            .disabled(msg.status == "revoked")
                                         }
-                                    )
-                                }
-                                .id(msg.id)
-                                .contentShape(Rectangle())
-                                .onTapGesture {
-                                    if isMsgSelectMode {
-                                        toggleMsgSelected(msg)
+
+                                        MessageBubbleRow(
+                                            message: msg,
+                                            isGroup: currentChat.isGroup,
+                                            isLegacy: isLegacyMsg,
+                                            showTranslation: showTranslationsInStream,
+                                            isSearchHit: isHit,
+                                            isActiveSearchHit: isActiveHit,
+                                            isMultiSelectMode: isMsgSelectMode,
+                                            onOpenMediaGallery: {
+                                                openMediaGallery(startingAt: msg)
+                                            },
+                                            onOpenVideo: { url in
+                                                activeVideoURL = url
+                                            },
+                                            onOpenDocument: { url in
+                                                activeQuickLookURL = url
+                                            },
+                                            onTranscribeVoice: { transcribe(msg) },
+                                            onReply: {
+                                                if isLegacyMsg {
+                                                    appState.showToast("迁移前的旧号历史消息不支持引用回复")
+                                                } else {
+                                                    quotedMessage = msg
+                                                }
+                                            },
+                                            onOpenActionOverlay: {
+                                                guard !isMsgSelectMode, msg.status != "revoked" else { return }
+                                                UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
+                                                UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+                                                showMoreEmojisInOverlay = false
+                                                var tx = Transaction()
+                                                tx.disablesAnimations = true
+                                                withTransaction(tx) {
+                                                    focusedActionMessage = msg
+                                                }
+                                            }
+                                        )
+                                    }
+                                    .id(msg.id)
+                                    .contentShape(Rectangle())
+                                    .onTapGesture {
+                                        if isMsgSelectMode {
+                                            toggleMsgSelected(msg)
+                                        }
                                     }
                                 }
                             }
@@ -329,77 +342,84 @@ struct ChatDetailView: View {
         .background(
             Color.clear
                 .fullScreenCover(item: $focusedActionMessage) { activeMsg in
+                    let resolvedMsg = messages.first(where: { $0.id == activeMsg.id }) ?? activeMsg
                     WhatsAppMessageActionOverlay(
-                        message: messages.first(where: { $0.id == activeMsg.id }) ?? activeMsg,
+                        message: resolvedMsg,
                         isGroup: currentChat.isGroup,
+                        isLegacy: resolvedMsg.isLegacy(in: currentChat),
                         showTranslation: showTranslationsInStream,
                         showMoreEmojis: $showMoreEmojisInOverlay,
                         onDismiss: {
                             dismissActionOverlay()
                         },
                         onReact: { emoji in
-                            react(to: activeMsg, emoji: emoji)
+                            react(to: resolvedMsg, emoji: emoji)
                             UIImpactFeedbackGenerator(style: .light).impactOccurred()
                             dismissActionOverlay()
                         },
                         onReply: {
                             dismissActionOverlay {
-                                quotedMessage = activeMsg
+                                quotedMessage = resolvedMsg
                             }
                         },
                         onForward: {
                             dismissActionOverlay(delayForModal: true) {
-                                forwardMessageIds = [activeMsg.id]
+                                forwardMessageIds = [resolvedMsg.id]
                                 showForwardSheet = true
                             }
                         },
                         onCopyOriginal: {
-                            UIPasteboard.general.string = activeMsg.text
+                            UIPasteboard.general.string = resolvedMsg.text
                             dismissActionOverlay {
                                 appState.showToast("已复制原文")
                             }
                         },
                         onCopyTranslation: {
-                            UIPasteboard.general.string = activeMsg.translation
+                            UIPasteboard.general.string = resolvedMsg.translation
                             dismissActionOverlay {
                                 appState.showToast("已复制译文")
                             }
                         },
+                        onAddToNotes: {
+                            dismissActionOverlay {
+                                addMessageToCustomerNotes(resolvedMsg)
+                            }
+                        },
                         onTranslateSingle: {
                             dismissActionOverlay {
-                                translateSingle(activeMsg)
+                                translateSingle(resolvedMsg)
                             }
                         },
                         onToggleStar: {
                             dismissActionOverlay {
-                                toggleStarMessages([activeMsg.id])
+                                toggleStarMessages([resolvedMsg.id])
                             }
                         },
                         onEnterMultiSelect: {
                             dismissActionOverlay {
                                 isMsgSelectMode = true
-                                selectedMsgIds = [activeMsg.id]
+                                selectedMsgIds = [resolvedMsg.id]
                             }
                         },
                         onEdit: {
                             dismissActionOverlay(delayForModal: true) {
-                                editingMessage = activeMsg
-                                editDraftText = activeMsg.text
+                                editingMessage = resolvedMsg
+                                editDraftText = resolvedMsg.text
                             }
                         },
                         onSaveMediaToPhotos: {
                             dismissActionOverlay {
-                                saveMessageMediaToPhotos(activeMsg)
+                                saveMessageMediaToPhotos(resolvedMsg)
                             }
                         },
                         onShareMedia: {
                             dismissActionOverlay(delayForModal: true) {
-                                shareMessageMedia(activeMsg)
+                                shareMessageMedia(resolvedMsg)
                             }
                         },
                         onDelete: {
                             dismissActionOverlay(delayForModal: true) {
-                                pendingDeleteIds = [activeMsg.id]
+                                pendingDeleteIds = [resolvedMsg.id]
                                 showDeleteDialog = true
                             }
                         }
@@ -722,22 +742,29 @@ struct ChatDetailView: View {
             .presentationDetents([.medium])
         }
         .confirmationDialog(
-            "删除 \(pendingDeleteIds.count) 条消息？",
+            deleteDialogTitle,
             isPresented: $showDeleteDialog,
             titleVisibility: .visible
         ) {
-            let canRevokeAll = pendingDeleteIds.allSatisfy { id in
-                messages.first(where: { $0.id == id })?.side == "out"
+            let targets = pendingDeleteIds.compactMap { id in messages.first(where: { $0.id == id }) }
+            let allLegacy = !targets.isEmpty && targets.allSatisfy { $0.isLegacy(in: currentChat) }
+            let canRevokeAll = !targets.isEmpty && targets.allSatisfy { m in
+                m.side == "out" && !m.isLegacy(in: currentChat) && !m.isHandoffDivider && m.status != "revoked"
             }
             if canRevokeAll {
                 Button("为所有人删除（撤回）", role: .destructive) {
                     executeDelete(ids: pendingDeleteIds, everyone: true)
                 }
             }
-            Button("为我删除", role: .destructive) {
+            Button(allLegacy ? "仅删除本地历史记录" : "为我删除", role: .destructive) {
                 executeDelete(ids: pendingDeleteIds, everyone: false)
             }
             Button("取消", role: .cancel) { pendingDeleteIds = [] }
+        } message: {
+            let targets = pendingDeleteIds.compactMap { id in messages.first(where: { $0.id == id }) }
+            if !targets.isEmpty && targets.allSatisfy({ $0.isLegacy(in: currentChat) }) {
+                Text("旧号历史记录仅支持本地删除，不会影响 WhatsApp 服务器或对方聊天记录。")
+            }
         }
         .fullScreenCover(isPresented: $showMediaGallery) {
             MediaGalleryViewer(
@@ -780,6 +807,14 @@ struct ChatDetailView: View {
                 SystemShareSheet(items: [url])
             }
         }
+    }
+
+    private var deleteDialogTitle: String {
+        let targets = pendingDeleteIds.compactMap { id in messages.first(where: { $0.id == id }) }
+        if !targets.isEmpty && targets.allSatisfy({ $0.isLegacy(in: currentChat) }) {
+            return targets.count == 1 ? "删除旧号本地记录？" : "删除 \(targets.count) 条旧号本地记录？"
+        }
+        return "删除 \(pendingDeleteIds.count) 条消息？"
     }
 
     private func dismissActionOverlay(delayForModal: Bool = false, then action: (() -> Void)? = nil) {
@@ -1395,7 +1430,10 @@ struct ChatDetailView: View {
         defer { isTranslating = false }
 
         do {
-            let ctx = messages.suffix(6).map { ["from": $0.side == "out" ? "me" : "customer", "text": String($0.text.prefix(300))] }
+            let ctx = messages
+                .filter { !$0.isHandoffDivider && $0.status != "revoked" }
+                .suffix(6)
+                .map { ["from": $0.side == "out" ? "me" : "customer", "text": String($0.text.prefix(300))] }
             let translated = try await appState.api.translateOutboundReply(trimmed, to: lang, context: ctx)
             outboundPreview = OutboundTranslationPreview(
                 sourceText: trimmed,
@@ -1467,7 +1505,10 @@ struct ChatDetailView: View {
             do {
                 let rawPersonaText = appState.mockStore.personas.first(where: { $0.id == personaId })?.text ?? ""
                 let personaText = repName.isEmpty ? rawPersonaText : "\(rawPersonaText)\n对外英文名：\(repName)"
-                let ctx = messages.suffix(20).map { ["from": $0.side == "out" ? "me" : "customer", "text": String($0.text.prefix(500))] }
+                let ctx = messages
+                    .filter { !$0.isHandoffDivider && $0.status != "revoked" }
+                    .suffix(20)
+                    .map { ["from": $0.side == "out" ? "me" : "customer", "text": String($0.text.prefix(500))] }
                 let res = try await appState.api.generateAICandidates(
                     text: "",
                     instruction: instruction,
@@ -1515,7 +1556,10 @@ struct ChatDetailView: View {
         guard !how.isEmpty else { return }
         let lang = batch.targetLang
         let personaText = appState.mockStore.personas.first(where: { $0.id == batch.personaId })?.text ?? ""
-        let ctx = messages.suffix(12).map { ["from": $0.side == "out" ? "me" : "customer", "text": String($0.text.prefix(300))] }
+        let ctx = messages
+            .filter { !$0.isHandoffDivider && $0.status != "revoked" }
+            .suffix(12)
+            .map { ["from": $0.side == "out" ? "me" : "customer", "text": String($0.text.prefix(300))] }
         let notes = appState.mockStore.customerProfile(for: currentChat.chatId)?.notes ?? ""
         updateGhostBatch { $0.editPending = true }
         Task {
@@ -1574,7 +1618,7 @@ struct ChatDetailView: View {
     }
 
     private func toggleMsgSelected(_ msg: ChatMessage) {
-        guard msg.status != "revoked" else { return }
+        guard !msg.isHandoffDivider, msg.status != "revoked" else { return }
         if selectedMsgIds.contains(msg.id) {
             selectedMsgIds.remove(msg.id)
         } else if selectedMsgIds.count < 30 {
@@ -1596,11 +1640,11 @@ struct ChatDetailView: View {
 
     private func openMediaGallery(startingAt target: ChatMessage) {
         let visualMsgs = messages.filter { m in
-            guard m.status != "revoked" else { return false }
+            guard !m.isHandoffDivider, m.status != "revoked" else { return false }
             let kind = (m.media?.kind.lowercased() ?? m.type.lowercased())
             return kind == "image" || kind == "sticker" || kind == "video"
         }
-        let items = visualMsgs.map { GalleryMediaItem.fromChatMessage($0, chatName: currentChat.name) }
+        let items = visualMsgs.map { GalleryMediaItem.fromChatMessage($0, chatName: currentChat.name, activeAccount: currentChat.account) }
         guard !items.isEmpty else { return }
         galleryItems = items
         galleryInitialIndex = items.firstIndex(where: { $0.id == target.id }) ?? 0
@@ -1710,7 +1754,9 @@ struct ChatDetailView: View {
     private func saveMessageMediaToPhotos(_ msg: ChatMessage) {
         let kind = (msg.media?.kind.lowercased() ?? msg.type.lowercased())
         let waId = msg.waId.isEmpty ? msg.id : msg.waId
-        let diskKey = "wa_media_\(msg.account)_\(msg.chatId)_\(waId)"
+        let mediaAcc = msg.effectiveMediaAccount
+        let mediaChat = msg.effectiveMediaChatId
+        let diskKey = "wa_media_\(mediaAcc)_\(mediaChat)_\(waId)"
         let api = appState.api
         Task {
             do {
@@ -1719,7 +1765,7 @@ struct ChatDetailView: View {
                     fallbackFileName: msg.media?.filename ?? "",
                     fallbackMime: msg.media?.mime ?? ""
                 ) {
-                    try await api.fetchChatMediaWithMeta(account: msg.account, chatId: msg.chatId, messageId: waId)
+                    try await api.fetchChatMediaWithMeta(account: mediaAcc, chatId: mediaChat, messageId: waId)
                 }
                 let result: PhotoLibrarySaver.SaveResult
                 if kind == "video" {
@@ -1745,7 +1791,9 @@ struct ChatDetailView: View {
 
     private func shareMessageMedia(_ msg: ChatMessage) {
         let waId = msg.waId.isEmpty ? msg.id : msg.waId
-        let diskKey = "wa_media_\(msg.account)_\(msg.chatId)_\(waId)"
+        let mediaAcc = msg.effectiveMediaAccount
+        let mediaChat = msg.effectiveMediaChatId
+        let diskKey = "wa_media_\(mediaAcc)_\(mediaChat)_\(waId)"
         let api = appState.api
         Task {
             do {
@@ -1754,13 +1802,36 @@ struct ChatDetailView: View {
                     fallbackFileName: msg.media?.filename ?? "",
                     fallbackMime: msg.media?.mime ?? ""
                 ) {
-                    try await api.fetchChatMediaWithMeta(account: msg.account, chatId: msg.chatId, messageId: waId)
+                    try await api.fetchChatMediaWithMeta(account: mediaAcc, chatId: mediaChat, messageId: waId)
                 }
                 activeShareURL = await MediaDiskCache.shared.exportShareableCopy(of: cached, displayName: msg.media?.filename ?? cached.fileName)
             } catch {
                 appState.showToast("文件准备失败：\(error.localizedDescription)")
             }
         }
+    }
+
+    private func addMessageToCustomerNotes(_ msg: ChatMessage) {
+        let snippet = msg.text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !snippet.isEmpty else {
+            appState.showToast("这条消息没有可添加到备注的文字内容")
+            return
+        }
+        let cid = currentChat.chatId
+        let prev = appState.mockStore.customerProfile(for: cid)?.notes ?? ""
+        let nextNotes = prev.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? snippet : "\(prev)\n\(snippet)"
+        appState.mockStore.updateChatProfile(chatId: cid, notes: nextNotes)
+        appState.syncFromMockStore()
+        let summary = snippet.count > 40 ? "\(snippet.prefix(40))…" : snippet
+        appState.runOnlineSync("添加到客户备注") {
+            try await appState.api.patchCustomer(
+                chatId: cid,
+                notes: nextNotes,
+                activityText: "将消息加入客户备注：\(summary)",
+                activityCategory: "profile"
+            )
+        }
+        appState.showToast("已将文字添加到客户备注")
     }
 
     private func react(to msg: ChatMessage, emoji: String) {
@@ -1771,11 +1842,14 @@ struct ChatDetailView: View {
     }
 
     private func toggleStarMessages(_ ids: [String]) {
+        let liveTargets = ids.compactMap { id in messages.first(where: { $0.id == id && !$0.isLegacy(in: currentChat) && !$0.isHandoffDivider }) }
+        guard !liveTargets.isEmpty else {
+            appState.showToast("旧号历史记录仅支持本地操作，不支持星标")
+            return
+        }
         Task {
-            for id in ids {
-                if let m = messages.first(where: { $0.id == id }) {
-                    try? await appState.api.setMessageStarred(account: currentChat.account, chatId: currentChat.chatId, messageId: m.waId.isEmpty ? m.id : m.waId, starred: !m.starred)
-                }
+            for m in liveTargets {
+                try? await appState.api.setMessageStarred(account: currentChat.account, chatId: currentChat.chatId, messageId: m.waId.isEmpty ? m.id : m.waId, starred: !m.starred)
             }
             appState.showToast("已更新星标消息")
             await loadMessages()
@@ -1784,7 +1858,9 @@ struct ChatDetailView: View {
 
     private func transcribe(_ msg: ChatMessage) {
         Task {
-            if let txt = try? await appState.api.transcribeVoice(account: currentChat.account, chatId: currentChat.chatId, messageId: msg.waId.isEmpty ? msg.id : msg.waId),
+            let mediaAcc = msg.effectiveMediaAccount
+            let mediaChat = msg.effectiveMediaChatId
+            if let txt = try? await appState.api.transcribeVoice(account: mediaAcc, chatId: mediaChat, messageId: msg.waId.isEmpty ? msg.id : msg.waId),
                let idx = messages.firstIndex(where: { $0.id == msg.id }) {
                 messages[idx].text = txt
             }
@@ -1801,11 +1877,14 @@ struct ChatDetailView: View {
     }
 
     private func forwardSelectedMessages(ids: [String], to targetIds: [String]) {
+        let liveTargets = ids.compactMap { id in messages.first(where: { $0.id == id && !$0.isLegacy(in: currentChat) && !$0.isHandoffDivider }) }
+        guard !liveTargets.isEmpty else {
+            appState.showToast("旧号历史记录仅支持本地操作，不支持转发")
+            return
+        }
         Task {
-            for id in ids {
-                if let m = messages.first(where: { $0.id == id }) {
-                    try? await appState.api.forwardMessage(account: currentChat.account, fromChat: currentChat.chatId, toChats: targetIds, messageId: m.waId.isEmpty ? m.id : m.waId)
-                }
+            for m in liveTargets {
+                try? await appState.api.forwardMessage(account: currentChat.account, fromChat: currentChat.chatId, toChats: targetIds, messageId: m.waId.isEmpty ? m.id : m.waId)
             }
             appState.showToast("已转发至 \(targetIds.count) 个会话")
             await appState.refreshAllChats()
@@ -1813,6 +1892,7 @@ struct ChatDetailView: View {
     }
 
     private func saveEditedMessage(_ msg: ChatMessage, newText: String) {
+        guard !msg.isLegacy(in: currentChat) else { return }
         Task {
             try? await appState.api.editMessage(account: currentChat.account, chatId: currentChat.chatId, messageId: msg.waId.isEmpty ? msg.id : msg.waId, text: newText)
             await loadMessages()
@@ -1820,12 +1900,34 @@ struct ChatDetailView: View {
     }
 
     private func executeDelete(ids: [String], everyone: Bool) {
-        let targets = ids.compactMap { id in messages.first(where: { $0.id == id }) }
+        let targets = ids.compactMap { id in messages.first(where: { $0.id == id && !$0.isHandoffDivider }) }
+        let legacyTargets = targets.filter { $0.isLegacy(in: currentChat) }
+        let liveTargets = targets.filter { !$0.isLegacy(in: currentChat) }
+        let localOnlyIds = Set((everyone ? legacyTargets : targets).map(\.id))
+        let chatId = currentChat.chatId
+
+        // Optimistically remove locally-deleted messages immediately so UI responds cleanly
+        if !localOnlyIds.isEmpty {
+            messages.removeAll { localOnlyIds.contains($0.id) }
+            appState.mockStore.removeLocalMessages(chatId: chatId, ids: localOnlyIds)
+            appState.syncFromMockStore()
+        }
+
         Task {
-            for m in targets {
-                try? await appState.api.deleteMessage(account: currentChat.account, chatId: currentChat.chatId, messageId: m.waId.isEmpty ? m.id : m.waId, everyone: everyone)
+            for m in liveTargets {
+                try? await appState.api.deleteMessage(account: currentChat.account, chatId: chatId, messageId: m.waId.isEmpty ? m.id : m.waId, everyone: everyone)
             }
-            appState.showToast(everyone ? "已撤回所选消息" : "已删除所选消息")
+            let persistDeleteIds = (everyone ? legacyTargets : targets).flatMap { m in
+                m.waId.isEmpty ? [m.id] : [m.id, m.waId]
+            }
+            if !persistDeleteIds.isEmpty {
+                try? await appState.api.patchCustomer(chatId: chatId, deleteMessageIds: persistDeleteIds)
+            }
+            if !legacyTargets.isEmpty && liveTargets.isEmpty {
+                appState.showToast("已删除旧号本地历史记录")
+            } else {
+                appState.showToast(everyone ? "已撤回所选消息" : "已删除所选消息")
+            }
             await loadMessages()
             await appState.refreshAllChats()
         }
@@ -2055,9 +2157,99 @@ private struct AIGhostCandidatesView: View {
 
 // MARK: - Message Bubble Row (WhatsApp Business iOS Geometry + Swipe-Right to Reply + Long-Press Overlay)
 
+// MARK: - Historical Account-Handoff Divider Line (1:1 PC Web .wa-handoff-divider)
+
+private struct HandoffDividerView: View {
+    let message: ChatMessage
+    @Environment(\.colorScheme) private var colorScheme
+
+    private var stampText: String {
+        let ts = (message.handoff?.at ?? 0) > 0 ? message.handoff!.at : message.timestampMs
+        guard ts > 0 else { return "" }
+        let date = Date(timeIntervalSince1970: Double(ts) / 1000.0)
+        let df = DateFormatter()
+        df.dateFormat = "MM-dd HH:mm"
+        return df.string(from: date)
+    }
+
+    var body: some View {
+        HStack(spacing: 8) {
+            Rectangle()
+                .fill(
+                    LinearGradient(
+                        colors: [WADeskTheme.waGreen.opacity(0.06), WADeskTheme.waGreen.opacity(0.45)],
+                        startPoint: .leading,
+                        endPoint: .trailing
+                    )
+                )
+                .frame(height: 1)
+
+            VStack(spacing: 3) {
+                HStack(spacing: 5) {
+                    Image(systemName: "arrow.left.arrow.right")
+                        .font(.system(size: 10.5, weight: .bold))
+                        .foregroundStyle(WADeskTheme.waGreen)
+                    Text("以下由新号继续跟进")
+                        .font(.caption2.weight(.bold))
+                        .foregroundStyle(colorScheme == .dark ? Color(red: 52/255, green: 211/255, blue: 153/255) : Color(red: 4/255, green: 120/255, blue: 87/255))
+                    if !stampText.isEmpty {
+                        Text(stampText)
+                            .font(.system(size: 9.5, weight: .semibold).monospacedDigit())
+                            .foregroundStyle(colorScheme == .dark ? Color(red: 110/255, green: 231/255, blue: 183/255) : Color(red: 4/255, green: 120/255, blue: 87/255))
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 1.5)
+                            .background(WADeskTheme.waGreen.opacity(0.14), in: Capsule())
+                    }
+                }
+
+                if let h = message.handoff, !h.fromAccountId.isEmpty || !h.toAccountId.isEmpty {
+                    Text(h.routeLabel)
+                        .font(.system(size: 10.5, weight: .medium))
+                        .foregroundStyle(.secondary)
+                        .multilineTextAlignment(.center)
+                        .lineLimit(2)
+                } else if !message.text.isEmpty {
+                    Text(message.text)
+                        .font(.system(size: 10.5, weight: .medium))
+                        .foregroundStyle(.secondary)
+                        .multilineTextAlignment(.center)
+                        .lineLimit(2)
+                }
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 7)
+            .background(
+                (colorScheme == .dark ? Color(red: 15/255, green: 36/255, blue: 30/255).opacity(0.92) : Color.white.opacity(0.96)),
+                in: RoundedRectangle(cornerRadius: 14, style: .continuous)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                    .strokeBorder(WADeskTheme.waGreen.opacity(colorScheme == .dark ? 0.42 : 0.35), lineWidth: 1)
+            )
+            .shadow(color: .black.opacity(colorScheme == .dark ? 0.22 : 0.06), radius: 5, y: 1.5)
+            .layoutPriority(1)
+
+            Rectangle()
+                .fill(
+                    LinearGradient(
+                        colors: [WADeskTheme.waGreen.opacity(0.45), WADeskTheme.waGreen.opacity(0.06)],
+                        startPoint: .leading,
+                        endPoint: .trailing
+                    )
+                )
+                .frame(height: 1)
+        }
+        .padding(.vertical, 10)
+        .padding(.horizontal, 2)
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel("账号迁移历史划分线，以下由新号继续跟进")
+    }
+}
+
 private struct MessageBubbleRow: View {
     let message: ChatMessage
     let isGroup: Bool
+    let isLegacy: Bool
     let showTranslation: Bool
     let isSearchHit: Bool
     let isActiveSearchHit: Bool
@@ -2078,8 +2270,8 @@ private struct MessageBubbleRow: View {
 
     var body: some View {
         ZStack(alignment: .leading) {
-            // WhatsApp swipe-right reply arrow indicator
-            if swipeOffset > 8 && !isRevoked {
+            // WhatsApp swipe-right reply arrow indicator (disabled on legacy history messages)
+            if swipeOffset > 8 && !isRevoked && !isLegacy {
                 let progress = min(1.0, swipeOffset / 44.0)
                 ZStack {
                     Circle()
@@ -2102,6 +2294,7 @@ private struct MessageBubbleRow: View {
                     MessageBubbleSurface(
                         message: message,
                         isGroup: isGroup,
+                        isLegacy: isLegacy,
                         showTranslation: showTranslation,
                         isSearchHit: isSearchHit,
                         isActiveSearchHit: isActiveSearchHit,
@@ -2141,7 +2334,7 @@ private struct MessageBubbleRow: View {
         .simultaneousGesture(
             DragGesture(minimumDistance: 18, coordinateSpace: .local)
                 .onChanged { value in
-                    guard !isMultiSelectMode, !isRevoked else { return }
+                    guard !isMultiSelectMode, !isRevoked, !isLegacy else { return }
                     let dx = value.translation.width
                     let dy = value.translation.height
                     // Strictly horizontal right-swipe lock so vertical ScrollView never stutters
@@ -2159,7 +2352,7 @@ private struct MessageBubbleRow: View {
                     }
                 }
                 .onEnded { _ in
-                    let shouldReply = swipeOffset >= 40 && !isMultiSelectMode && !isRevoked
+                    let shouldReply = swipeOffset >= 40 && !isMultiSelectMode && !isRevoked && !isLegacy
                     withAnimation(.spring(response: 0.26, dampingFraction: 0.78)) {
                         swipeOffset = 0
                     }
@@ -2176,6 +2369,7 @@ private struct MessageBubbleRow: View {
 private struct MessageBubbleSurface: View {
     let message: ChatMessage
     let isGroup: Bool
+    let isLegacy: Bool
     let showTranslation: Bool
     let isSearchHit: Bool
     let isActiveSearchHit: Bool
@@ -2209,6 +2403,7 @@ private struct MessageBubbleSurface: View {
                     ChatMediaPhotoCard(
                         message: message,
                         isSticker: true,
+                        isLegacy: isLegacy,
                         showOverlayFooter: true,
                         onTapOpenGallery: onOpenMediaGallery
                     )
@@ -2247,6 +2442,7 @@ private struct MessageBubbleSurface: View {
                 if mediaKind == "video" {
                     ChatMediaVideoCard(
                         message: message,
+                        isLegacy: isLegacy,
                         showOverlayFooter: !hasCaptionBelow,
                         onOpenVideo: onOpenVideo
                     )
@@ -2254,6 +2450,7 @@ private struct MessageBubbleSurface: View {
                     ChatMediaPhotoCard(
                         message: message,
                         isSticker: false,
+                        isLegacy: isLegacy,
                         showOverlayFooter: !hasCaptionBelow,
                         onTapOpenGallery: onOpenMediaGallery
                     )
@@ -2403,6 +2600,14 @@ private struct MessageBubbleSurface: View {
 
     private var footerTimestampRow: some View {
         HStack(spacing: 4) {
+            if isLegacy && !isRevoked {
+                Text("旧号")
+                    .font(.system(size: 9, weight: .semibold))
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal, 4.5)
+                    .padding(.vertical, 1.5)
+                    .background(Color.primary.opacity(0.08), in: RoundedRectangle(cornerRadius: 4, style: .continuous))
+            }
             if message.starred && !isRevoked {
                 Image(systemName: "star.fill")
                     .font(.system(size: 9))
@@ -2496,6 +2701,7 @@ private struct GlassMenuRowButtonStyle: ButtonStyle {
 private struct WhatsAppMessageActionOverlay: View {
     let message: ChatMessage
     let isGroup: Bool
+    let isLegacy: Bool
     let showTranslation: Bool
     @Binding var showMoreEmojis: Bool
     let onDismiss: () -> Void
@@ -2504,6 +2710,7 @@ private struct WhatsAppMessageActionOverlay: View {
     let onForward: () -> Void
     let onCopyOriginal: () -> Void
     let onCopyTranslation: () -> Void
+    let onAddToNotes: () -> Void
     let onTranslateSingle: () -> Void
     let onToggleStar: () -> Void
     let onEnterMultiSelect: () -> Void
@@ -2523,12 +2730,12 @@ private struct WhatsAppMessageActionOverlay: View {
     private let extraEmojis = ["🔥", "🎉", "💯", "🤝", "✅", "👌", "😍", "🤔", "👏", "📦", "✨", "💪"]
 
     private var visibleMenuRowCount: Int {
-        var count = 5 // 回复, 转发, 星标, 多选, 删除
+        var count = isLegacy ? 2 : 5 // Legacy: header note + 删除; Live: 回复, 转发, 星标, 多选, 删除
         if canSaveToPhotos { count += 1 }
         if canShareMedia { count += 1 }
-        if !message.text.isEmpty { count += 1 } // 复制原文
+        if !message.text.isEmpty { count += 2 } // 复制原文 + 添加到客户备注
         if !message.translation.isEmpty || !message.text.isEmpty { count += 1 } // 复制译文 or 翻译此条
-        if isOutgoing && !message.text.isEmpty { count += 1 } // 编辑
+        if !isLegacy && isOutgoing && !message.text.isEmpty { count += 1 } // 编辑
         return count
     }
 
@@ -2558,7 +2765,7 @@ private struct WhatsAppMessageActionOverlay: View {
                 let topMargin: CGFloat = 10
                 let bottomMargin: CGFloat = 12
                 let stackSpacing: CGFloat = 10
-                let reactionHeight: CGFloat = showMoreEmojis ? 162 : 52
+                let reactionHeight: CGFloat = isLegacy ? 0 : (showMoreEmojis ? 162 : 52)
                 let estimatedMenuHeight: CGFloat = min(
                     CGFloat(visibleMenuRowCount) * 39 + 24,
                     max(210, geo.size.height * 0.46)
@@ -2571,10 +2778,12 @@ private struct WhatsAppMessageActionOverlay: View {
                 VStack(alignment: isOutgoing ? .trailing : .leading, spacing: stackSpacing) {
                     Spacer(minLength: 0)
 
-                    // 1. Floating Liquid Glass Reaction Pill (👍 ❤️ 😂 😮 😢 🙏 +)
-                    reactionBar
-                        .scaleEffect(appeared ? 1 : 0.90, anchor: isOutgoing ? .bottomTrailing : .bottomLeading)
-                        .opacity(appeared ? 1 : 0)
+                    // 1. Floating Liquid Glass Reaction Pill (ONLY for live current-account messages; hidden on legacy history!)
+                    if !isLegacy {
+                        reactionBar
+                            .scaleEffect(appeared ? 1 : 0.90, anchor: isOutgoing ? .bottomTrailing : .bottomLeading)
+                            .opacity(appeared ? 1 : 0)
+                    }
 
                     // 2. Focused Message Bubble (hugs natural height when short; internal smooth scroll when tall — NEVER pushes menu off-screen!)
                     HStack(spacing: 0) {
@@ -2687,6 +2896,7 @@ private struct WhatsAppMessageActionOverlay: View {
         MessageBubbleSurface(
             message: message,
             isGroup: isGroup,
+            isLegacy: isLegacy,
             showTranslation: showTranslation,
             isSearchHit: false,
             isActiveSearchHit: false,
@@ -2700,8 +2910,25 @@ private struct WhatsAppMessageActionOverlay: View {
 
     private var actionMenuCard: some View {
         VStack(spacing: 1) {
-            menuRow("回复", icon: "arrowshape.turn.up.left", action: onReply)
-            menuRow("转发", icon: "arrowshape.turn.up.right", action: onForward)
+            if isLegacy {
+                Text("旧号历史记录 · 仅支持本地操作")
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 18)
+                    .padding(.top, 6)
+                    .padding(.bottom, 6)
+
+                Rectangle()
+                    .fill(Color.primary.opacity(0.08))
+                    .frame(height: 0.5)
+                    .padding(.horizontal, 14)
+                    .padding(.bottom, 2)
+            } else {
+                menuRow("回复", icon: "arrowshape.turn.up.left", action: onReply)
+                menuRow("转发", icon: "arrowshape.turn.up.right", action: onForward)
+            }
+
             if canSaveToPhotos {
                 menuRow(mediaKind == "video" ? "保存视频到相册" : "保存图片到相册", icon: "square.and.arrow.down", action: onSaveMediaToPhotos)
             }
@@ -2709,17 +2936,23 @@ private struct WhatsAppMessageActionOverlay: View {
                 menuRow("分享 / 存到文件", icon: "square.and.arrow.up", action: onShareMedia)
             }
             if !message.text.isEmpty {
-                menuRow("复制原文", icon: "doc.on.doc", action: onCopyOriginal)
+                menuRow(isLegacy ? "复制" : "复制原文", icon: "doc.on.doc", action: onCopyOriginal)
             }
             if !message.translation.isEmpty {
                 menuRow("复制译文", icon: "text.quote", action: onCopyTranslation)
             } else if !message.text.isEmpty {
                 menuRow("翻译此条", icon: "character.bubble", action: onTranslateSingle)
             }
-            menuRow(message.starred ? "取消星标" : "星标", icon: message.starred ? "star.slash" : "star", action: onToggleStar)
-            menuRow("多选", icon: "checkmark.circle", action: onEnterMultiSelect)
-            if isOutgoing && !message.text.isEmpty {
-                menuRow("编辑", icon: "pencil", action: onEdit)
+            if !message.text.isEmpty {
+                menuRow("将文字添加到客户备注", icon: "note.text.badge.plus", action: onAddToNotes)
+            }
+
+            if !isLegacy {
+                menuRow(message.starred ? "取消星标" : "星标", icon: message.starred ? "star.slash" : "star", action: onToggleStar)
+                menuRow("多选", icon: "checkmark.circle", action: onEnterMultiSelect)
+                if isOutgoing && !message.text.isEmpty {
+                    menuRow("编辑", icon: "pencil", action: onEdit)
+                }
             }
 
             Rectangle()
@@ -2731,7 +2964,7 @@ private struct WhatsAppMessageActionOverlay: View {
             menuRow("删除", icon: "trash", isDestructive: true, action: onDelete)
         }
         .padding(.vertical, 8)
-        .frame(width: 232)
+        .frame(width: isLegacy ? 252 : 238)
         .modifier(LiquidGlassSurface(shape: RoundedRectangle(cornerRadius: 26, style: .continuous), interactive: false))
         .shadow(color: .black.opacity(colorScheme == .dark ? 0.34 : 0.16), radius: 22, y: 10)
     }

@@ -574,4 +574,89 @@ final class MobileAPITests: XCTestCase {
         let player = try AVAudioPlayer(data: caf, fileTypeHint: AVFileType.caf.rawValue)
         XCTAssertGreaterThan(player.duration, 0)
     }
+
+    @MainActor
+    func testHandoffDividerLegacyGuardsAndSmartCustomerSearch() throws {
+        // 1. Decode handoff divider + legacy message with mediaAccount from mobile-api.cjs JSON
+        let dividerJSON = """
+        {
+          "id": "handoff_accOld_accNew",
+          "waId": "",
+          "chatId": "17192106637@c.us",
+          "account": "accNew",
+          "side": "sys",
+          "type": "handoff",
+          "text": "已切换至新号码继续沟通 · 以上为旧号历史记录",
+          "timestampMs": 1734700003000,
+          "handoff": {
+            "fromAccountId": "accOld",
+            "fromAccountName": "VialCove",
+            "fromAccountNumber": "+13032461035",
+            "toAccountId": "accNew",
+            "toAccountName": "vialcove",
+            "toAccountNumber": "+13142247402",
+            "at": 1734700003000
+          }
+        }
+        """
+        let divider = try JSONDecoder().decode(ChatMessage.self, from: Data(dividerJSON.utf8))
+        XCTAssertTrue(divider.isHandoffDivider)
+        XCTAssertEqual(divider.handoff?.routeLabel, "VialCove +13032461035 → vialcove +13142247402")
+
+        let legacyJSON = """
+        {
+          "id": "m_leg_1",
+          "waId": "wa_leg_1",
+          "chatId": "17192106637@c.us",
+          "account": "accNew",
+          "legacyAccount": "accOld",
+          "mediaAccount": "accOld",
+          "side": "in",
+          "type": "image",
+          "text": "Old packing photo",
+          "hasMedia": true,
+          "timestampMs": 1734700001000
+        }
+        """
+        let legacyMsg = try JSONDecoder().decode(ChatMessage.self, from: Data(legacyJSON.utf8))
+        let migratedChat = ChatSummary(
+            chatId: "17192106637@c.us", customerId: "c_aarron", account: "accNew",
+            name: "Aarron", phone: "+1 (719) 210-6637", isGroup: false, unread: 0, pinned: true, star: false,
+            muted: false, archived: false, tags: ["tag_recv"], tier: "S", status: "converted",
+            source: "Facebook", lastMessageText: "Order packed", lastMessageSide: "out", lastMessageAt: 1734700005000, avatarUrl: ""
+        )
+        XCTAssertFalse(legacyMsg.isHandoffDivider)
+        XCTAssertTrue(legacyMsg.isLegacy(in: migratedChat))
+        XCTAssertEqual(legacyMsg.effectiveMediaAccount, "accOld")
+
+        // Live message on current account is NOT legacy
+        let liveMsg = ChatMessage(
+            id: "m_live", waId: "wa_live", chatId: migratedChat.chatId, account: "accNew",
+            side: "in", type: "text", text: "Thanks", translation: "", translatedTo: "",
+            senderName: "", senderPhone: "", quotedId: "", quotedText: "", status: "",
+            hasMedia: false, media: nil, timestampMs: 1734700006000, at: ""
+        )
+        XCTAssertFalse(liveMsg.isLegacy(in: migratedChat))
+
+        // 2. Smart customer search matches digit-only phone, tag name, notes, and order number
+        let store = MockWorkspaceStore()
+        store.hydrateOnlineChats(direct: [migratedChat], groups: [])
+        store.hydrateOnlineCRM(
+            tags: [CustomerTagDef(id: "tag_recv", name: "已收货", color: "crimson")],
+            chatGroups: [],
+            tasksByCustomer: [:],
+            ordersByCustomer: ["c_aarron": [CustomerOrder(id: "o1", number: "US-202612-888", placedAt: "2026-12-20")]],
+            activitiesByCustomer: [:],
+            personas: [],
+            defaultPersonaId: "",
+            repNamesByAccount: [:],
+            notesByChat: [migratedChat.chatId: "Prefers UPS Priority"],
+            countryByChat: [migratedChat.chatId: "美国"]
+        )
+        XCTAssertTrue(store.matchesCustomerSearch(migratedChat, query: "719210"))
+        XCTAssertTrue(store.matchesCustomerSearch(migratedChat, query: "已收货"))
+        XCTAssertTrue(store.matchesCustomerSearch(migratedChat, query: "UPS Priority"))
+        XCTAssertTrue(store.matchesCustomerSearch(migratedChat, query: "202612-888"))
+        XCTAssertFalse(store.matchesCustomerSearch(migratedChat, query: "does-not-exist"))
+    }
 }

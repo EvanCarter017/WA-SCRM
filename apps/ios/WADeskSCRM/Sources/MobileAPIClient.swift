@@ -285,13 +285,30 @@ public actor MobileAPIClient {
 
     public func checkNumber(account: String, number: String) async throws -> NumberCheckResult {
         struct Payload: Encodable { let account: String; let number: String }
-        struct Resp: Decodable { let registered: Bool?; let chatId: String?; let phone: String?; let name: String? }
-        let res: Resp = try await request(method: "POST", path: "/api/wa/check-number", body: Payload(account: account, number: number), authenticated: true)
+        struct Resp: Decodable {
+            let exists: Bool?
+            let registered: Bool?
+            let whatsappId: String?
+            let chatId: String?
+            let phone: String?
+            let name: String?
+            let isBusiness: Bool?
+            let avatarUrl: String?
+        }
+        let digits = number.filter(\.isNumber)
+        let e164 = digits.isEmpty ? number : digits
+        let res: Resp = try await request(method: "POST", path: "/api/wa/check-number", body: Payload(account: account, number: e164), authenticated: true)
+        let isReg = res.exists ?? res.registered ?? false
+        let jid = (res.whatsappId?.isEmpty == false ? res.whatsappId! : nil)
+            ?? (res.chatId?.isEmpty == false ? res.chatId! : nil)
+            ?? "\(e164)@c.us"
         return NumberCheckResult(
-            phone: res.phone ?? number,
-            registered: res.registered ?? false,
-            chatId: res.chatId ?? "\(number.filter(\.isNumber))@c.us",
-            displayName: res.name ?? number
+            phone: res.phone?.isEmpty == false ? res.phone! : (number.hasPrefix("+") ? number : "+\(e164)"),
+            registered: isReg,
+            chatId: jid,
+            displayName: (res.name ?? "").trimmingCharacters(in: .whitespacesAndNewlines),
+            isBusiness: res.isBusiness ?? false,
+            avatarUrl: res.avatarUrl ?? ""
         )
     }
 
@@ -537,7 +554,8 @@ public actor MobileAPIClient {
         ackRecontact: Bool? = nil,
         orderOp: PatchOrderOp? = nil,
         activityText: String? = nil,
-        activityCategory: String? = nil
+        activityCategory: String? = nil,
+        deleteMessageIds: [String]? = nil
     ) async throws {
         struct Payload: Encodable {
             let name: String?
@@ -568,6 +586,7 @@ public actor MobileAPIClient {
             let orderOp: PatchOrderOp?
             let activityText: String?
             let activityCategory: String?
+            let deleteMessageIds: [String]?
         }
         struct AnyResp: Decodable {}
         let encoded = chatId.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? chatId
@@ -586,7 +605,8 @@ public actor MobileAPIClient {
                 completeTaskId: completeTaskId, outcome: outcome, nextTask: nextTask,
                 closeEngagement: closeEngagement, reopenEngagement: reopenEngagement,
                 ackRecontact: ackRecontact, orderOp: orderOp,
-                activityText: activityText, activityCategory: activityCategory
+                activityText: activityText, activityCategory: activityCategory,
+                deleteMessageIds: deleteMessageIds
             ),
             authenticated: true
         )
@@ -599,7 +619,8 @@ public actor MobileAPIClient {
         source: String,
         language: String,
         country: String,
-        notes: String
+        notes: String,
+        waChat: String? = nil
     ) async throws {
         struct Payload: Encodable {
             let phone: String
@@ -609,12 +630,17 @@ public actor MobileAPIClient {
             let language: String
             let country: String
             let notes: String
+            let waChat: String?
         }
         struct AnyResp: Decodable {}
         let _: AnyResp = try await request(
             method: "POST",
             path: "/api/mobile/customers",
-            body: Payload(phone: phone, name: name, account: account, source: source, language: language, country: country, notes: notes),
+            body: Payload(
+                phone: phone, name: name, account: account, source: source,
+                language: language, country: country, notes: notes,
+                waChat: waChat?.isEmpty == false ? waChat : nil
+            ),
             authenticated: true
         )
     }

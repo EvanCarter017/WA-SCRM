@@ -540,7 +540,7 @@ final class MockWorkspaceStore {
     }
 
     func extractChatMediaBundle(chatId: String) -> ChatMediaBundle {
-        let msgs = (messagesByChat[chatId] ?? []).filter { $0.status != "revoked" }
+        let msgs = (messagesByChat[chatId] ?? []).filter { $0.status != "revoked" && !$0.isHandoffDivider }
         var media: [ChatMessage] = []
         var docs: [ChatMessage] = []
         var links: [ChatMediaBundle.LinkItem] = []
@@ -563,6 +563,64 @@ final class MockWorkspaceStore {
             }
         }
         return ChatMediaBundle(mediaMessages: media, docMessages: docs, links: links)
+    }
+
+    func removeLocalMessages(chatId: String, ids: Set<String>) {
+        guard !ids.isEmpty else { return }
+        if var list = messagesByChat[chatId] {
+            list.removeAll { !$0.isHandoffDivider && (ids.contains($0.id) || (!$0.waId.isEmpty && ids.contains($0.waId))) }
+            messagesByChat[chatId] = list
+            if let lastReal = list.last(where: { !$0.isHandoffDivider }) {
+                if let idx = directChats.firstIndex(where: { $0.chatId == chatId }) {
+                    directChats[idx].lastMessageText = lastReal.text.isEmpty && lastReal.hasMedia ? "[媒体消息]" : lastReal.text
+                    directChats[idx].lastMessageSide = lastReal.side
+                    directChats[idx].lastMessageAt = lastReal.timestampMs
+                }
+            }
+        }
+    }
+
+    /// Unified smart customer/chat search matcher: name, phone (with/without symbols), tags, groups, source, notes, order numbers, and loaded messages.
+    func matchesCustomerSearch(_ chat: ChatSummary, query rawQuery: String, includeMessages: Bool = false) -> Bool {
+        let q = rawQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !q.isEmpty else { return true }
+        if chat.name.lowercased().contains(q)
+            || chat.phone.lowercased().contains(q)
+            || chat.source.lowercased().contains(q)
+            || chat.campaign.lowercased().contains(q)
+            || chat.lastMessageText.lowercased().contains(q) {
+            return true
+        }
+        let qDigits = q.filter(\.isNumber)
+        if qDigits.count >= 3 {
+            let phoneDigits = chat.phone.filter(\.isNumber)
+            let chatDigits = chat.chatId.split(separator: "@").first.map { String($0).filter(\.isNumber) } ?? ""
+            if phoneDigits.contains(qDigits) || chatDigits.contains(qDigits) {
+                return true
+            }
+        }
+        if chat.tags.contains(where: { tagName(for: $0).lowercased().contains(q) || $0.lowercased().contains(q) }) {
+            return true
+        }
+        if chat.groups.contains(where: { (chatGroupDef(for: $0)?.name.lowercased().contains(q) ?? false) }) {
+            return true
+        }
+        if let notes = notesByChat[chat.chatId], notes.lowercased().contains(q) {
+            return true
+        }
+        if let country = countryByChat[chat.chatId], country.lowercased().contains(q) {
+            return true
+        }
+        if let orders = ordersByCustomer[chat.customerId],
+           orders.contains(where: { $0.number.lowercased().contains(q) || $0.store.lowercased().contains(q) }) {
+            return true
+        }
+        if includeMessages {
+            return (messagesByChat[chat.chatId] ?? []).contains { m in
+                !m.isHandoffDivider && (m.text.lowercased().contains(q) || m.translation.lowercased().contains(q))
+            }
+        }
+        return false
     }
 
     func customerProfile(for chatId: String) -> CustomerDetailProfile? {

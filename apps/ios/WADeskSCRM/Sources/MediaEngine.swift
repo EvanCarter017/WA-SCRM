@@ -781,14 +781,16 @@ final class VoicePlaybackController: NSObject, AVAudioPlayerDelegate {
         defer { if loadingMessageId == msgKey { loadingMessageId = nil } }
 
         let waMsgId = message.waId.isEmpty ? message.id : message.waId
-        let cacheKey = "wa_media_\(message.account)_\(message.chatId)_\(waMsgId)"
+        let mediaAcc = message.effectiveMediaAccount
+        let mediaChat = message.effectiveMediaChatId
+        let cacheKey = "wa_media_\(mediaAcc)_\(mediaChat)_\(waMsgId)"
         do {
             let cached = try await MediaDiskCache.shared.fetchOrCache(
                 cacheKey: cacheKey,
                 fallbackFileName: message.media?.filename ?? "voice.ogg",
                 fallbackMime: message.media?.mime ?? "audio/ogg"
             ) {
-                try await api.fetchChatMediaWithMeta(account: message.account, chatId: message.chatId, messageId: waMsgId)
+                try await api.fetchChatMediaWithMeta(account: mediaAcc, chatId: mediaChat, messageId: waMsgId)
             }
             try startPlayback(from: cached.fileURL, messageId: msgKey)
         } catch {

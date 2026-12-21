@@ -738,20 +738,60 @@ struct CustomersDirectoryView: View {
     @State private var tierFilter = "ALL"
     @State private var statusFilter = "ALL"
     @State private var selectedProfileChat: ChatSummary?
+    @FocusState private var searchFocused: Bool
 
     private var filtered: [ChatSummary] {
         let _ = appState.storeRevision
-        let q = search.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         return appState.mockStore.allDirectUnfiltered().filter { c in
             let tierOk = tierFilter == "ALL" || (c.tier.isEmpty ? "D" : c.tier) == tierFilter
             let statusOk = statusFilter == "ALL" || c.status == statusFilter
-            let qOk = q.isEmpty || c.name.lowercased().contains(q) || c.phone.lowercased().contains(q) || c.source.lowercased().contains(q)
+            let qOk = appState.mockStore.matchesCustomerSearch(c, query: search, includeMessages: false)
             return tierOk && statusOk && qOk
         }
     }
 
     var body: some View {
         VStack(spacing: 0) {
+            // Always-visible instant search bar (never collapses or hides under .inline nav bar on iOS 26/27)
+            HStack(spacing: 8) {
+                HStack(spacing: 7) {
+                    Image(systemName: "magnifyingglass")
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                    TextField("搜索客户姓名、手机号、标签、备注或订单号", text: $search)
+                        .font(.subheadline)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                        .submitLabel(.search)
+                        .focused($searchFocused)
+                    if !search.isEmpty {
+                        Button {
+                            search = ""
+                        } label: {
+                            Image(systemName: "xmark.circle.fill")
+                                .font(.subheadline)
+                                .foregroundStyle(.secondary)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 8)
+                .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+
+                if searchFocused {
+                    Button("取消") {
+                        search = ""
+                        searchFocused = false
+                    }
+                    .font(.subheadline)
+                    .foregroundStyle(WADeskTheme.primaryBlue)
+                }
+            }
+            .padding(.horizontal, 14)
+            .padding(.top, 8)
+            .padding(.bottom, 4)
+
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 7) {
                     ForEach(["ALL", "S", "A", "B", "C", "D"], id: \.self) { t in
@@ -792,53 +832,72 @@ struct CustomersDirectoryView: View {
             }
             Divider().opacity(0.45)
 
-            List(filtered) { customer in
-                let h = appState.mockStore.health(for: customer)
-                HStack(spacing: 10) {
-                    Button {
-                        selectedProfileChat = customer
-                    } label: {
-                        HStack(spacing: 10) {
-                            ChatAvatarView(chat: customer, size: 42)
-                            VStack(alignment: .leading, spacing: 3) {
-                                HStack(spacing: 5) {
-                                    Text(customer.name).font(.subheadline.weight(.semibold)).foregroundStyle(.primary).lineLimit(1)
-                                    let t = customer.tier.isEmpty ? "D" : customer.tier
-                                    CustomerRankBadgeView(tier: t, size: .xs)
-                                    if let p = h.primary {
-                                        Text(p.label)
-                                            .font(.system(size: 10, weight: .semibold))
-                                            .foregroundStyle(WADeskTheme.primaryBlue)
+            if filtered.isEmpty {
+                ContentUnavailableView {
+                    Label(search.isEmpty ? "当前筛选下暂无客户" : "未找到匹配客户", systemImage: "person.crop.circle.badge.questionmark")
+                } description: {
+                    Text(search.isEmpty ? "调整等级或状态筛选后再试。" : "支持按姓名、手机号（含尾号）、标签、分组、备注或订单号搜索。")
+                } actions: {
+                    if !search.isEmpty || tierFilter != "ALL" || statusFilter != "ALL" {
+                        Button("清空搜索与筛选") {
+                            search = ""
+                            tierFilter = "ALL"
+                            statusFilter = "ALL"
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .tint(WADeskTheme.primaryBlue)
+                    }
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                List(filtered) { customer in
+                    let h = appState.mockStore.health(for: customer)
+                    HStack(spacing: 10) {
+                        Button {
+                            selectedProfileChat = customer
+                        } label: {
+                            HStack(spacing: 10) {
+                                ChatAvatarView(chat: customer, size: 42)
+                                VStack(alignment: .leading, spacing: 3) {
+                                    HStack(spacing: 5) {
+                                        Text(customer.name).font(.subheadline.weight(.semibold)).foregroundStyle(.primary).lineLimit(1)
+                                        let t = customer.tier.isEmpty ? "D" : customer.tier
+                                        CustomerRankBadgeView(tier: t, size: .xs)
+                                        if let p = h.primary {
+                                            Text(p.label)
+                                                .font(.system(size: 10, weight: .semibold))
+                                                .foregroundStyle(WADeskTheme.primaryBlue)
+                                        }
                                     }
+                                    Text("\(customer.phone) · \(customer.source)")
+                                        .font(.caption.monospacedDigit())
+                                        .foregroundStyle(.secondary)
+                                        .lineLimit(1)
                                 }
-                                Text("\(customer.phone) · \(customer.source)")
-                                    .font(.caption.monospacedDigit())
-                                    .foregroundStyle(.secondary)
-                                    .lineLimit(1)
                             }
                         }
-                    }
-                    .buttonStyle(.plain)
+                        .buttonStyle(.plain)
 
-                    Spacer()
+                        Spacer()
 
-                    Button {
-                        appState.openChatFromPush(customer.chatId)
-                    } label: {
-                        Image(systemName: "message.fill")
-                            .font(.subheadline)
-                            .foregroundStyle(WADeskTheme.waGreen)
-                            .padding(8)
-                            .background(WADeskTheme.waGreen.opacity(0.12), in: Circle())
+                        Button {
+                            appState.openChatFromPush(customer.chatId)
+                        } label: {
+                            Image(systemName: "message.fill")
+                                .font(.subheadline)
+                                .foregroundStyle(WADeskTheme.waGreen)
+                                .padding(8)
+                                .background(WADeskTheme.waGreen.opacity(0.12), in: Circle())
+                        }
+                        .buttonStyle(.plain)
                     }
-                    .buttonStyle(.plain)
                 }
+                .listStyle(.plain)
+                .scrollDismissesKeyboard(.interactively)
             }
-            .listStyle(.plain)
         }
         .navigationTitle("客户列表 (\(filtered.count))")
         .navigationBarTitleDisplayMode(.inline)
-        .searchable(text: $search, prompt: "搜索客户姓名、手机号或来源")
         .sheet(item: $selectedProfileChat) { chat in
             CustomerCardSheet(chat: chat)
         }

@@ -124,7 +124,7 @@ function readVersionManifest(dir, platform = 'ios') {
   return { platform: cleanPlatform, latestVersion, minSupportedVersion, buildNumber, releaseNotes, installUrl, updatedAt };
 }
 
-function normalizeMessage(m, fallbackChatId = '', fallbackAccount = '') {
+function normalizeMessage(m, fallbackChatId = '', fallbackAccount = '', accountMap = null) {
   if (!m || typeof m !== 'object') return null;
   const side = m.side === 'out' || m.fromMe ? 'out' : (m.side === 'sys' || m.type === 'handoff' ? 'sys' : 'in');
   const ts = parseStampMs(m.ts || m.at || m.timestamp || m.time);
@@ -135,6 +135,7 @@ function normalizeMessage(m, fallbackChatId = '', fallbackAccount = '') {
   const quotedId = String(m.quotedId || m.quotedMessageId || (typeof m.quoted === 'object' && m.quoted ? m.quoted.id || '' : ''));
   const quotedText = String(m.quotedText || (typeof m.quoted === 'string' ? m.quoted : (m.quoted?.text || m.quoted?.body || '')));
   const rawType = String(m.type || (m.media ? (m.media.kind || 'media') : 'text')).toLowerCase();
+  const isHandoff = rawType === 'handoff';
   const inferredKind = rawType === 'voice' ? 'audio' : (['image', 'sticker', 'video', 'document', 'audio'].includes(rawType) ? rawType : '');
   const mediaObj = m.media && typeof m.media === 'object'
     ? {
@@ -143,14 +144,37 @@ function normalizeMessage(m, fallbackChatId = '', fallbackAccount = '') {
         kind: String(m.media.kind || inferredKind),
       }
     : (inferredKind ? { mime: '', filename: String(m.file?.name || m.file || ''), kind: inferredKind } : null);
+
+  let handoffObj = null;
+  if (isHandoff) {
+    const h = m.handoff && typeof m.handoff === 'object' ? m.handoff : {};
+    const fromAccountId = String(h.fromAccountId || m.fromAccount || '').trim();
+    const toAccountId = String(h.toAccountId || m.toAccount || fallbackAccount || '').trim();
+    const fromAcc = fromAccountId && accountMap ? accountMap.get(fromAccountId) : null;
+    const toAcc = toAccountId && accountMap ? accountMap.get(toAccountId) : null;
+    handoffObj = {
+      fromAccountId,
+      fromAccountName: String(h.fromAccountName || fromAcc?.name || ''),
+      fromAccountNumber: String(h.fromAccountNumber || fromAcc?.phone || ''),
+      toAccountId,
+      toAccountName: String(h.toAccountName || toAcc?.name || ''),
+      toAccountNumber: String(h.toAccountNumber || toAcc?.phone || ''),
+      at: parseStampMs(h.at || ts),
+    };
+  }
+
   return {
     id: id || `m_${ts}_${crypto.createHash('sha1').update(`${side}|${rawText}`).digest('hex').slice(0, 8)}`,
     waId,
     chatId: String(m.chatId || m.chat || fallbackChatId || ''),
     account: String(m.account || fallbackAccount || ''),
+    legacyAccount: String(m.legacyAccount || ''),
+    mediaAccount: String(m.mediaAccount || ''),
+    mediaChat: String(m.mediaChat || ''),
+    handoff: handoffObj,
     side,
     type: rawType,
-    text: revoked ? '已撤回一条消息' : rawText,
+    text: revoked ? '已撤回一条消息' : (isHandoff && !rawText ? '已切换至新号码继续沟通 · 以上为旧号历史记录' : rawText),
     translation: revoked ? '' : String(m.translated || m.translation || ''),
     translatedTo: String(m.translatedTo || ''),
     senderName: String(m.senderName || m.authorName || ''),
@@ -158,6 +182,7 @@ function normalizeMessage(m, fallbackChatId = '', fallbackAccount = '') {
     quotedId,
     quotedText: quotedText.slice(0, 160),
     status: revoked ? 'revoked' : String(m.status || ''),
+    edited: Boolean(m.edited),
     starred: Boolean(m.starred),
     hasMedia: Boolean(m.hasMedia || mediaObj || m.file),
     media: mediaObj,
@@ -203,6 +228,15 @@ function createMobileApi({ dir, siteId, site, waLink = null, apnsPush = null, no
 
     const chatByKey = new Map();
     const keyByWaChat = new Map();
+    const accountMap = new Map();
+    for (const a of accounts) {
+      if (!a || !a.id) continue;
+      accountMap.set(String(a.id), {
+        id: String(a.id),
+        name: String(a.name || a.number || a.phone || a.id),
+        phone: String(a.number || a.phone || ''),
+      });
+    }
 
     for (const c of customers) {
       if (!c || typeof c !== 'object') continue;
@@ -215,14 +249,34 @@ function createMobileApi({ dir, siteId, site, waLink = null, apnsPush = null, no
       const msgList = [];
       const seenIds = new Set();
       for (const rm of rawMsgs) {
-        const nm = normalizeMessage(rm, waChat || cid, c.account || '');
+        const nm = normalizeMessage(rm, waChat || cid, c.account || '', accountMap);
         if (!nm) continue;
-        const dedupKey = nm.waId || nm.id;
+        const rawKey = nm.waId || nm.id;
+        const dedupKey = rawKey ? `${nm.legacyAccount || ''}|${rawKey}` : '';
         if (dedupKey && seenIds.has(dedupKey)) continue;
         if (dedupKey) seenIds.add(dedupKey);
         msgList.push(nm);
       }
-      const lastMsg = msgList.length ? msgList[msgList.length - 1] : null;
+      // Guarantee every message chronologically placed before a handoff divider carries legacyAccount
+      let lastHandoffIdx = -1;
+      for (let i = msgList.length - 1; i >= 0; i--) {
+        if (msgList[i].type === 'handoff') { lastHandoffIdx = i; break; }
+      }
+      if (lastHandoffIdx > 0) {
+        const divFrom = msgList[lastHandoffIdx]?.handoff?.fromAccountId || String(c.migratedFromAccount || '') || 'legacy';
+        for (let i = 0; i < lastHandoffIdx; i++) {
+          const item = msgList[i];
+          if (item.type === 'handoff' || item.side === 'sys') continue;
+          if (!item.legacyAccount) item.legacyAccount = divFrom;
+          if (item.hasMedia && !item.mediaAccount && divFrom && divFrom !== 'legacy') {
+            item.mediaAccount = divFrom;
+          }
+        }
+      }
+      let lastMsg = null;
+      for (let i = msgList.length - 1; i >= 0; i--) {
+        if (msgList[i].type !== 'handoff' && msgList[i].side !== 'sys') { lastMsg = msgList[i]; break; }
+      }
       const entry = {
         chatId: waChat || cid,
         customerId: cid,
@@ -335,7 +389,8 @@ function createMobileApi({ dir, siteId, site, waLink = null, apnsPush = null, no
             at: ev.at,
           }, ev.chat, ev.account);
           if (nm) {
-            const dk = nm.waId || nm.id;
+            const rawDk = nm.waId || nm.id;
+            const dk = rawDk ? `|${rawDk}` : '';
             if (!dk || !entry.seenIds.has(dk)) {
               if (dk) entry.seenIds.add(dk);
               entry.messages.push(nm);
@@ -343,7 +398,7 @@ function createMobileApi({ dir, siteId, site, waLink = null, apnsPush = null, no
                 entry.unread += 1;
               }
             }
-            if (nm.timestampMs >= entry.lastMessageAt) {
+            if (nm.type !== 'handoff' && nm.side !== 'sys' && nm.timestampMs >= entry.lastMessageAt) {
               entry.lastMessageAt = nm.timestampMs;
               entry.lastMessageText = nm.text || (nm.hasMedia ? '[媒体消息]' : '');
               entry.lastMessageSide = nm.side;
@@ -376,6 +431,7 @@ function createMobileApi({ dir, siteId, site, waLink = null, apnsPush = null, no
           entry.lastMessageText = piiGuard.maskBodyText(entry.lastMessageText);
           entry.notes = piiGuard.maskBodyText(entry.notes);
           for (const m of entry.messages) {
+            if (m.type === 'handoff' || m.side === 'sys') continue;
             m.text = piiGuard.maskBodyText(m.text);
             if (m.translation) m.translation = piiGuard.maskBodyText(m.translation);
             if (m.quotedText) m.quotedText = piiGuard.maskBodyText(m.quotedText);
@@ -514,10 +570,16 @@ function createMobileApi({ dir, siteId, site, waLink = null, apnsPush = null, no
     if (!id) throw problem('invalid-request');
     const VALID_SHIPPING = new Set(['pending', 'shipped', 'delivered', 'problem']);
     const maxRetries = 2;
+    const wantDeleteMsgs = Array.isArray(patch.deleteMessageIds) && patch.deleteMessageIds.length > 0;
+    const deleteIdSet = wantDeleteMsgs
+      ? new Set(patch.deleteMessageIds.slice(0, 50).map(x => String(x || '').trim()).filter(Boolean))
+      : null;
     for (let attempt = 0; attempt <= maxRetries; attempt++) {
-      const snap = await site.readDocInternal(['customers', 'tasks', 'activities']);
+      const readKeys = wantDeleteMsgs ? ['customers', 'messages', 'tasks', 'activities'] : ['customers', 'tasks', 'activities'];
+      const snap = await site.readDocInternal(readKeys);
       const baseVersion = Number(snap?.version || 0);
       const customers = Array.isArray(snap?.data?.customers) ? snap.data.customers : [];
+      const messagesMap = snap?.data?.messages && typeof snap.data.messages === 'object' ? snap.data.messages : {};
       const tasks = Array.isArray(snap?.data?.tasks) ? [...snap.data.tasks] : [];
       const activitiesMap = snap?.data?.activities && typeof snap.data.activities === 'object' ? snap.data.activities : {};
       const existing = customers.find(c => c && (String(c.id) === id || String(c.waChat || '') === id));
@@ -741,6 +803,31 @@ function createMobileApi({ dir, siteId, site, waLink = null, apnsPush = null, no
 
       updated.updatedAt = nowIso;
       const setPayload = { [`customers/${updated.id}`]: updated };
+      if (deleteIdSet && deleteIdSet.size > 0) {
+        const curMsgs = Array.isArray(messagesMap[updated.id]) ? messagesMap[updated.id] : [];
+        const nextMsgs = curMsgs.filter(m => {
+          if (!m || typeof m !== 'object') return false;
+          if (m.type === 'handoff' || m.side === 'sys') return true;
+          const mid = String(m.id || '');
+          const mwa = String(m.wa || m.waId || '');
+          return !(deleteIdSet.has(mid) || (mwa && deleteIdSet.has(mwa)));
+        });
+        if (nextMsgs.length !== curMsgs.length) {
+          setPayload[`messages/${updated.id}`] = nextMsgs;
+          let lastReal = null;
+          for (let i = nextMsgs.length - 1; i >= 0; i--) {
+            const x = nextMsgs[i];
+            if (x && x.type !== 'handoff' && x.side !== 'sys') { lastReal = x; break; }
+          }
+          if (lastReal) {
+            updated.preview = String(lastReal.text ?? lastReal.body ?? lastReal.caption ?? '').slice(0, 120) || (lastReal.media || lastReal.file ? '[媒体消息]' : '');
+            updated.lastAt = parseStampMs(lastReal.at || lastReal.ts || lastReal.timestamp) || updated.lastAt || 0;
+          } else {
+            updated.preview = '';
+          }
+          setPayload[`customers/${updated.id}`] = updated;
+        }
+      }
       if (tasksChanged) setPayload.tasks = tasks;
       if (pendingActivities.length) {
         const existingActs = Array.isArray(activitiesMap[updated.id]) ? activitiesMap[updated.id] : [];

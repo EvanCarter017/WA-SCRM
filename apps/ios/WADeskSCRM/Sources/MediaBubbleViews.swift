@@ -37,6 +37,7 @@ struct ChatMediaPhotoCard: View {
     @Environment(AppState.self) private var appState
     let message: ChatMessage
     let isSticker: Bool
+    var isLegacy: Bool = false
     let showOverlayFooter: Bool
     let onTapOpenGallery: () -> Void
 
@@ -124,7 +125,7 @@ struct ChatMediaPhotoCard: View {
         }
         .overlay(alignment: .bottomTrailing) {
             if showOverlayFooter && !isRevoked {
-                MediaOverlayTimestampPill(message: message, isOutgoing: isOutgoing)
+                MediaOverlayTimestampPill(message: message, isOutgoing: isOutgoing, isLegacy: isLegacy)
                     .padding(7)
             }
         }
@@ -140,12 +141,14 @@ struct ChatMediaPhotoCard: View {
             return
         }
         let waMsgId = message.waId.isEmpty ? message.id : message.waId
-        guard !message.account.isEmpty, !message.chatId.isEmpty, !waMsgId.isEmpty else {
+        let mediaAcc = message.effectiveMediaAccount
+        let mediaChat = message.effectiveMediaChatId
+        guard !mediaAcc.isEmpty, !mediaChat.isEmpty, !waMsgId.isEmpty else {
             loadFailed = true
             return
         }
-        let thumbKey = "wa_media_\(message.account)_\(message.chatId)_\(waMsgId)@720"
-        let diskKey = "wa_media_\(message.account)_\(message.chatId)_\(waMsgId)"
+        let thumbKey = "wa_media_\(mediaAcc)_\(mediaChat)_\(waMsgId)@720"
+        let diskKey = "wa_media_\(mediaAcc)_\(mediaChat)_\(waMsgId)"
 
         // 1. Instant memory hit
         if let mem = LocalMediaResolver.cachedImage(forKey: thumbKey) {
@@ -167,7 +170,7 @@ struct ChatMediaPhotoCard: View {
                 fallbackFileName: message.media?.filename ?? "",
                 fallbackMime: message.media?.mime ?? ""
             ) {
-                try await api.fetchChatMediaWithMeta(account: message.account, chatId: message.chatId, messageId: waMsgId)
+                try await api.fetchChatMediaWithMeta(account: mediaAcc, chatId: mediaChat, messageId: waMsgId)
             }
             let decoded: (UIImage?, CGSize?) = await Task.detached(priority: .userInitiated) {
                 let sz = MediaPreviewHelper.imagePixelSize(at: cached.fileURL)
@@ -195,6 +198,7 @@ struct ChatMediaPhotoCard: View {
 struct ChatMediaVideoCard: View {
     @Environment(AppState.self) private var appState
     let message: ChatMessage
+    var isLegacy: Bool = false
     let showOverlayFooter: Bool
     let onOpenVideo: (URL) -> Void
 
@@ -280,7 +284,7 @@ struct ChatMediaVideoCard: View {
             }
             .overlay(alignment: .bottomTrailing) {
                 if showOverlayFooter && message.status != "revoked" {
-                    MediaOverlayTimestampPill(message: message, isOutgoing: isOutgoing)
+                    MediaOverlayTimestampPill(message: message, isOutgoing: isOutgoing, isLegacy: isLegacy)
                         .padding(7)
                 }
             }
@@ -293,8 +297,10 @@ struct ChatMediaVideoCard: View {
 
     private func hydrateIfCachedOrFetchPoster() async {
         let waId = message.waId.isEmpty ? message.id : message.waId
-        guard !message.account.isEmpty, !message.chatId.isEmpty, !waId.isEmpty else { return }
-        let diskKey = "wa_media_\(message.account)_\(message.chatId)_\(waId)"
+        let mediaAcc = message.effectiveMediaAccount
+        let mediaChat = message.effectiveMediaChatId
+        guard !mediaAcc.isEmpty, !mediaChat.isEmpty, !waId.isEmpty else { return }
+        let diskKey = "wa_media_\(mediaAcc)_\(mediaChat)_\(waId)"
         let posterKey = "\(diskKey)_poster@720"
         if let cachedPoster = LocalMediaResolver.cachedImage(forKey: posterKey) {
             posterImage = cachedPoster
@@ -329,7 +335,9 @@ struct ChatMediaVideoCard: View {
         defer { isDownloading = false }
 
         let waId = message.waId.isEmpty ? message.id : message.waId
-        let diskKey = "wa_media_\(message.account)_\(message.chatId)_\(waId)"
+        let mediaAcc = message.effectiveMediaAccount
+        let mediaChat = message.effectiveMediaChatId
+        let diskKey = "wa_media_\(mediaAcc)_\(mediaChat)_\(waId)"
         let posterKey = "\(diskKey)_poster@720"
         let api = appState.api
         do {
@@ -338,7 +346,7 @@ struct ChatMediaVideoCard: View {
                 fallbackFileName: message.media?.filename ?? "video.mp4",
                 fallbackMime: message.media?.mime ?? "video/mp4"
             ) {
-                try await api.fetchChatMediaWithMeta(account: message.account, chatId: message.chatId, messageId: waId)
+                try await api.fetchChatMediaWithMeta(account: mediaAcc, chatId: mediaChat, messageId: waId)
             }
             cachedFile = cached
             let extracted = await MediaPreviewHelper.extractVideoPosterAndDuration(at: cached.fileURL)
@@ -473,8 +481,10 @@ struct ChatMediaDocumentCard: View {
 
     private func hydrateCachedPreview() async {
         let waId = message.waId.isEmpty ? message.id : message.waId
-        guard !message.account.isEmpty, !message.chatId.isEmpty, !waId.isEmpty else { return }
-        let diskKey = "wa_media_\(message.account)_\(message.chatId)_\(waId)"
+        let mediaAcc = message.effectiveMediaAccount
+        let mediaChat = message.effectiveMediaChatId
+        guard !mediaAcc.isEmpty, !mediaChat.isEmpty, !waId.isEmpty else { return }
+        let diskKey = "wa_media_\(mediaAcc)_\(mediaChat)_\(waId)"
         if let existing = await MediaDiskCache.shared.existingFile(
             cacheKey: diskKey,
             preferredFileName: displayFilename,
@@ -503,7 +513,9 @@ struct ChatMediaDocumentCard: View {
         defer { isLoading = false }
 
         let waId = message.waId.isEmpty ? message.id : message.waId
-        let diskKey = "wa_media_\(message.account)_\(message.chatId)_\(waId)"
+        let mediaAcc = message.effectiveMediaAccount
+        let mediaChat = message.effectiveMediaChatId
+        let diskKey = "wa_media_\(mediaAcc)_\(mediaChat)_\(waId)"
         let api = appState.api
         do {
             let cached = try await MediaDiskCache.shared.fetchOrCache(
@@ -511,7 +523,7 @@ struct ChatMediaDocumentCard: View {
                 fallbackFileName: displayFilename,
                 fallbackMime: message.media?.mime ?? ""
             ) {
-                try await api.fetchChatMediaWithMeta(account: message.account, chatId: message.chatId, messageId: waId)
+                try await api.fetchChatMediaWithMeta(account: mediaAcc, chatId: mediaChat, messageId: waId)
             }
             cachedFile = cached
             if cached.fileURL.pathExtension.lowercased() == "pdf" {
@@ -669,9 +681,18 @@ struct ChatMediaVoiceCard: View {
 struct MediaOverlayTimestampPill: View {
     let message: ChatMessage
     let isOutgoing: Bool
+    var isLegacy: Bool = false
 
     var body: some View {
         HStack(spacing: 4) {
+            if isLegacy {
+                Text("旧号")
+                    .font(.system(size: 9, weight: .bold))
+                    .foregroundStyle(.white.opacity(0.92))
+                    .padding(.horizontal, 4)
+                    .padding(.vertical, 1)
+                    .background(Color.white.opacity(0.22), in: RoundedRectangle(cornerRadius: 3))
+            }
             if message.starred {
                 Image(systemName: "star.fill")
                     .font(.system(size: 9))

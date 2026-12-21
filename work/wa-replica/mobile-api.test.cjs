@@ -390,6 +390,60 @@ test('Mobile API end-to-end: login Bearer auth, chats/groups split, live hook ov
     assert.equal(archivedList.status, 200);
     assert.equal(archivedList.json.chats.some(c => c.chatId === '17875559999@c.us' && c.archived), true);
 
+    // 8b. Migrated (account-handoff) customer preserves handoff divider, legacyAccount, mediaAccount, and supports local-only delete
+    const snapBeforeHandoff = await site.readDocInternal(['accounts']);
+    await site.writeDocInternal({
+      baseVersion: snapBeforeHandoff.version,
+      by: 'alice',
+      set: {
+        accounts: [
+          { id: 'wa_old', name: 'Old Main', number: '+13032461035' },
+          { id: 'wa1', name: 'Main WA', phone: '+15550000001' },
+        ],
+        'customers/c_mig': {
+          id: 'c_mig',
+          waChat: '17192106637@c.us',
+          account: 'wa1',
+          migratedFromAccount: 'wa_old',
+          name: 'Aarron',
+          phone: '+17192106637',
+          tier: 'S',
+          status: 'converted',
+        },
+        'messages/c_mig': [
+          { id: 'm_leg_1', wa: 'wa_leg_1', side: 'in', text: 'Old inquiry', legacyAccount: 'wa_old', ts: 1700000001000 },
+          { id: 'm_leg_2', wa: 'wa_leg_2', side: 'out', type: 'image', text: 'Old packing photo', media: { kind: 'image', filename: 'pack.jpg' }, ts: 1700000002000 },
+          { id: 'handoff_wa_old_wa1', side: 'sys', type: 'handoff', fromAccount: 'wa_old', toAccount: 'wa1', text: '已切换至新号码继续沟通 · 以上为旧号历史记录', ts: 1700000003000 },
+        ],
+      },
+    });
+
+    const migChatList = await httpReq(server, 'GET', '/api/mobile/chats?tab=all&limit=500', { headers: authHeaders });
+    const migSummary = migChatList.json.chats.find(c => c.chatId === '17192106637@c.us');
+    assert.ok(migSummary, 'migrated customer should appear in chat list');
+    assert.equal(migSummary.lastMessageText, 'Old packing photo', 'lastMessageText must skip trailing handoff divider');
+
+    const migMsgsRes = await httpReq(server, 'GET', '/api/mobile/chats/17192106637%40c.us/messages?limit=50', { headers: authHeaders });
+    assert.equal(migMsgsRes.status, 200);
+    assert.equal(migMsgsRes.json.messages.length, 3);
+    assert.equal(migMsgsRes.json.messages[0].legacyAccount, 'wa_old');
+    assert.equal(migMsgsRes.json.messages[1].legacyAccount, 'wa_old', 'pre-divider message inherits legacyAccount automatically');
+    assert.equal(migMsgsRes.json.messages[1].mediaAccount, 'wa_old', 'pre-divider media inherits old mediaAccount');
+    assert.equal(migMsgsRes.json.messages[2].type, 'handoff');
+    assert.equal(migMsgsRes.json.messages[2].handoff.fromAccountName, 'Old Main');
+    assert.equal(migMsgsRes.json.messages[2].handoff.toAccountName, 'Main WA');
+
+    // Local-only delete removes legacy message from site doc without touching handoff divider
+    const delLocalRes = await httpReq(server, 'PATCH', '/api/mobile/customers/17192106637@c.us', {
+      headers: authHeaders,
+      body: { deleteMessageIds: ['m_leg_1'] },
+    });
+    assert.equal(delLocalRes.status, 200);
+    const migAfterDel = await httpReq(server, 'GET', '/api/mobile/chats/17192106637%40c.us/messages?limit=50', { headers: authHeaders });
+    assert.equal(migAfterDel.json.messages.length, 2);
+    assert.equal(migAfterDel.json.messages[0].id, 'm_leg_2');
+    assert.equal(migAfterDel.json.messages[1].type, 'handoff');
+
     // 9. Muted chat and fromMe=true webhooks must NOT fire APNs pushes
     await waLink.store.keepChat('wa1', '15551112222@c.us', 1700000100, true, false, false, true, 1);
     const mutedBody = JSON.stringify({
