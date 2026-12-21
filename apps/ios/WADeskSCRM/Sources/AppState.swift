@@ -215,10 +215,10 @@ final class AppState {
         activeBanner = nil
         selectedAccountFilter = "all"
         directFilter = .all
+        activeChatsRefreshTask?.cancel()
+        activeChatsRefreshTask = nil
         selectedTab = 0
-        if notify {
-            storeRevision &+= 1
-        }
+        storeRevision &+= 1
     }
 
     private func fetchChatsBundle(search: String, timeout: TimeInterval) async throws -> FetchedChatsBundle {
@@ -421,9 +421,7 @@ final class AppState {
         closedFollowups = mockStore.closedFollowupCustomers()
         activityLogs = mockStore.allActivityLogs()
         waAccounts = mockStore.waAccounts
-        if notify {
-            storeRevision &+= 1
-        }
+        storeRevision &+= 1
     }
 
     /// Hydrates full CRM workspace (accounts, tags, groups, follow-ups, orders, activities, AI personas, scripts, materials) from live APIs.
