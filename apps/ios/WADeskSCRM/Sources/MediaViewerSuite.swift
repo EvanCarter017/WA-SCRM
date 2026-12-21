@@ -8,8 +8,8 @@ import UniformTypeIdentifiers
 
 // MARK: - Gallery Media Item Model (Chat Images/Videos + Materials + Local Images)
 
-struct GalleryMediaItem: Identifiable, Hashable {
-    enum Source: Hashable {
+struct GalleryMediaItem: Identifiable {
+    enum Source {
         case chatMessage(ChatMessage)
         case material(MaterialAssetItem)
         case localFile(URL, isVideo: Bool)
@@ -227,7 +227,7 @@ final class ZoomableImageContainerView: UIView, UIScrollViewDelegate, UIGestureR
         scrollView.zoom(to: zoomRect, animated: true)
     }
 
-    func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
+    override func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
         guard gestureRecognizer === dragPanGesture else { return true }
         guard scrollView.zoomScale <= 1.02 else { return false }
         let velocity = dragPanGesture.velocity(in: self)
