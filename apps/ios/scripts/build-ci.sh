@@ -92,7 +92,7 @@ if [[ "$MODE" == "verify" ]]; then
 fi
 
 if [[ "$MODE" == "testflight" || "$MODE" == "ad-hoc" ]]; then
-  for req_var in APPLE_TEAM_ID ASC_KEY_ID ASC_ISSUER_ID ASC_KEY_P8_B64; do
+  for req_var in APPLE_TEAM_ID ASC_KEY_ID ASC_ISSUER_ID ASC_KEY_P8_B64 IOS_DIST_P12_B64 IOS_DIST_P12_PASSWORD; do
     if [[ -z "${!req_var:-}" ]]; then
       echo "ERROR: Missing required secret env var: $req_var" >&2
       exit 1
@@ -100,26 +100,138 @@ if [[ "$MODE" == "testflight" || "$MODE" == "ad-hoc" ]]; then
   done
 
   TMP_SECRETS="$(mktemp -d "${RUNNER_TEMP:-/tmp}/wadesk-asc.XXXXXX")"
-  trap 'rm -rf "$TMP_SECRETS"' EXIT
   chmod 700 "$TMP_SECRETS"
 
+  ORIG_KEYCHAINS=()
+  while IFS= read -r kc; do
+    kc="${kc#"${kc%%[![:space:]]*}"}"
+    kc="${kc%\"}"
+    kc="${kc#\"}"
+    [[ -n "$kc" ]] && ORIG_KEYCHAINS+=("$kc")
+  done < <(security list-keychains -d user)
+
+  ORIG_DEFAULT_KC="$(security default-keychain -d user | tr -d ' "')"
+  CI_KEYCHAIN="$TMP_SECRETS/ci-signing.keychain-db"
+  cleanup_secrets() {
+    if [[ "${#ORIG_KEYCHAINS[@]}" -gt 0 ]]; then
+      security list-keychains -d user -s "${ORIG_KEYCHAINS[@]}" 2>/dev/null || true
+    fi
+    if [[ -n "$ORIG_DEFAULT_KC" ]]; then
+      security default-keychain -d user -s "$ORIG_DEFAULT_KC" 2>/dev/null || true
+    fi
+    security delete-keychain "$CI_KEYCHAIN" 2>/dev/null || true
+    rm -rf "$TMP_SECRETS"
+  }
+  trap cleanup_secrets EXIT
+
   KEY_PATH="$TMP_SECRETS/AuthKey_${ASC_KEY_ID}.p8"
-  printf '%s' "$ASC_KEY_P8_B64" | base64 --decode > "$KEY_PATH"
+  printf '%s' "$ASC_KEY_P8_B64" | base64 -d > "$KEY_PATH"
   chmod 600 "$KEY_PATH"
+
+  P12_PATH="$TMP_SECRETS/dist.p12"
+  printf '%s' "$IOS_DIST_P12_B64" | base64 -d > "$P12_PATH"
+  chmod 600 "$P12_PATH"
+
+  echo "==> [2/4] Setting up ephemeral CI signing keychain & Apple WWDR G3 chain"
+  CI_KC_PASS="$(openssl rand -hex 24)"
+  security create-keychain -p "$CI_KC_PASS" "$CI_KEYCHAIN"
+  security set-keychain-settings -lut 3600 "$CI_KEYCHAIN"
+  security unlock-keychain -p "$CI_KC_PASS" "$CI_KEYCHAIN"
+  security list-keychains -d user -s "$CI_KEYCHAIN" "${ORIG_KEYCHAINS[@]}"
+  security default-keychain -d user -s "$CI_KEYCHAIN"
+  curl -fsSL -o "$TMP_SECRETS/AppleWWDRCAG3.cer" "https://www.apple.com/certificateauthority/AppleWWDRCAG3.cer"
+  security import "$TMP_SECRETS/AppleWWDRCAG3.cer" -k "$CI_KEYCHAIN" -A >/dev/null
+  security import "$P12_PATH" -k "$CI_KEYCHAIN" -P "$IOS_DIST_P12_PASSWORD" -T /usr/bin/codesign -T /usr/bin/security -A >/dev/null
+  security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$CI_KC_PASS" "$CI_KEYCHAIN" >/dev/null
+  security find-identity -v -p codesigning "$CI_KEYCHAIN"
+
+  if [[ "$MODE" == "testflight" ]]; then
+    EXPORT_METHOD="app-store-connect"
+    EXPORT_DEST="upload"
+    PROFILE_TYPE="IOS_APP_STORE"
+  else
+    EXPORT_METHOD="ad-hoc"
+    EXPORT_DEST="export"
+    PROFILE_TYPE="IOS_APP_ADHOC"
+  fi
+
+  echo "==> [2.5/4] Downloading active ${PROFILE_TYPE} provisioning profile for ${BUNDLE_ID} via ASC API"
+  PROFILE_META="$(python3 - "$KEY_PATH" "$ASC_KEY_ID" "$ASC_ISSUER_ID" "$BUNDLE_ID" "$PROFILE_TYPE" <<'PY'
+import base64, json, os, subprocess, sys, time, urllib.request
+
+key_path, key_id, issuer_id, bundle_id, profile_type = sys.argv[1:6]
+
+def b64u(b: bytes) -> str:
+    return base64.urlsafe_b64encode(b).rstrip(b"=").decode("ascii")
+
+def der_to_p1363(der: bytes) -> bytes:
+    if der[0] != 0x30:
+        raise ValueError("Invalid DER sequence")
+    idx = 2 if der[1] < 0x80 else 2 + (der[1] & 0x7F)
+    assert der[idx] == 0x02
+    r_len = der[idx + 1]
+    r = der[idx + 2 : idx + 2 + r_len]
+    idx = idx + 2 + r_len
+    assert der[idx] == 0x02
+    s_len = der[idx + 1]
+    s = der[idx + 2 : idx + 2 + s_len]
+    r = r.lstrip(b"\x00").rjust(32, b"\x00")
+    s = s.lstrip(b"\x00").rjust(32, b"\x00")
+    return r + s
+
+iat = int(time.time())
+header = b64u(json.dumps({"alg": "ES256", "kid": key_id, "typ": "JWT"}, separators=(",", ":")).encode())
+payload = b64u(json.dumps({"iss": issuer_id, "iat": iat, "exp": iat + 600, "aud": "appstoreconnect-v1"}, separators=(",", ":")).encode())
+signing_input = f"{header}.{payload}".encode("ascii")
+der_sig = subprocess.check_output(["openssl", "dgst", "-sha256", "-sign", key_path], input=signing_input)
+jwt = f"{header}.{payload}.{b64u(der_to_p1363(der_sig))}"
+
+url = f"https://api.appstoreconnect.apple.com/v1/profiles?filter[profileType]={profile_type}&filter[profileState]=ACTIVE&include=bundleId&limit=50"
+req = urllib.request.Request(url, headers={"Authorization": f"Bearer {jwt}"})
+with urllib.request.urlopen(req, timeout=30) as resp:
+    data = json.loads(resp.read().decode("utf-8"))
+
+bundle_map = {}
+for inc in data.get("included", []):
+    if inc.get("type") == "bundleIds":
+        bundle_map[inc["id"]] = inc.get("attributes", {}).get("identifier", "")
+
+chosen = None
+for prof in data.get("data", []):
+    rel_id = prof.get("relationships", {}).get("bundleId", {}).get("data", {}).get("id", "")
+    if bundle_map.get(rel_id) == bundle_id:
+        chosen = prof
+        break
+
+if not chosen:
+    sys.stderr.write(f"ERROR: No ACTIVE {profile_type} provisioning profile found for {bundle_id}\n")
+    sys.exit(1)
+
+attrs = chosen["attributes"]
+uuid = attrs["uuid"]
+name = attrs["name"]
+raw = base64.b64decode(attrs["profileContent"])
+
+for target_dir in [
+    os.path.expanduser("~/Library/MobileDevice/Provisioning Profiles"),
+    os.path.expanduser("~/Library/Developer/Xcode/UserData/Provisioning Profiles"),
+]:
+    os.makedirs(target_dir, exist_ok=True)
+    with open(os.path.join(target_dir, f"{uuid}.mobileprovision"), "wb") as f:
+        f.write(raw)
+
+print(f"{uuid}\t{name}")
+PY
+)"
+  PROFILE_UUID="$(printf '%s' "$PROFILE_META" | cut -f1)"
+  PROFILE_NAME="$(printf '%s' "$PROFILE_META" | cut -f2)"
+  echo "==> Installed provisioning profile: ${PROFILE_NAME} (${PROFILE_UUID})"
 
   ARCHIVE_PATH="$BUILD_DIR/WADeskSCRM.xcarchive"
   EXPORT_PATH="$BUILD_DIR/export"
   EXPORT_PLIST="$TMP_SECRETS/ExportOptions.plist"
   rm -rf "$ARCHIVE_PATH" "$EXPORT_PATH"
   mkdir -p "$BUILD_DIR"
-
-  if [[ "$MODE" == "testflight" ]]; then
-    EXPORT_METHOD="app-store-connect"
-    EXPORT_DEST="upload"
-  else
-    EXPORT_METHOD="ad-hoc"
-    EXPORT_DEST="export"
-  fi
 
   cat > "$EXPORT_PLIST" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
@@ -130,8 +242,15 @@ if [[ "$MODE" == "testflight" || "$MODE" == "ad-hoc" ]]; then
   <string>${EXPORT_DEST}</string>
   <key>method</key>
   <string>${EXPORT_METHOD}</string>
+  <key>signingCertificate</key>
+  <string>Apple Distribution</string>
   <key>signingStyle</key>
-  <string>automatic</string>
+  <string>manual</string>
+  <key>provisioningProfiles</key>
+  <dict>
+    <key>${BUNDLE_ID}</key>
+    <string>${PROFILE_NAME}</string>
+  </dict>
   <key>teamID</key>
   <string>${TEAM_ID}</string>
   <key>uploadSymbols</key>
@@ -140,7 +259,7 @@ if [[ "$MODE" == "testflight" || "$MODE" == "ad-hoc" ]]; then
 </plist>
 EOF
 
-  echo "==> [2/3] Archiving signed Release build (v${MARKETING_VER} build ${BUILD_NUM}, bundle=${BUNDLE_ID})"
+  echo "==> [3/4] Archiving signed Release build (v${MARKETING_VER} build ${BUILD_NUM}, bundle=${BUNDLE_ID})"
   xcodebuild archive \
     -project "$IOS_DIR/WADeskSCRM.xcodeproj" \
     -scheme WADeskSCRM \
@@ -149,21 +268,21 @@ EOF
     -destination "generic/platform=iOS" \
     -archivePath "$ARCHIVE_PATH" \
     -derivedDataPath "$DERIVED_DIR" \
-    -allowProvisioningUpdates \
-    -authenticationKeyPath "$KEY_PATH" \
-    -authenticationKeyID "$ASC_KEY_ID" \
-    -authenticationKeyIssuerID "$ASC_ISSUER_ID" \
     IOS_BUNDLE_ID="$BUNDLE_ID" \
     APPLE_TEAM_ID="$TEAM_ID" \
     MARKETING_VERSION="$MARKETING_VER" \
-    CURRENT_PROJECT_VERSION="$BUILD_NUM"
+    CURRENT_PROJECT_VERSION="$BUILD_NUM" \
+    CODE_SIGN_STYLE=Manual \
+    CODE_SIGN_IDENTITY="Apple Distribution" \
+    PROVISIONING_PROFILE_SPECIFIER="$PROFILE_UUID" \
+    DEVELOPMENT_TEAM="$TEAM_ID" \
+    OTHER_CODE_SIGN_FLAGS="--keychain $CI_KEYCHAIN"
 
-  echo "==> [3/3] Exporting / uploading via App Store Connect API (mode=${MODE})"
+  echo "==> [4/4] Exporting / uploading via App Store Connect API (mode=${MODE})"
   xcodebuild -exportArchive \
     -archivePath "$ARCHIVE_PATH" \
     -exportPath "$EXPORT_PATH" \
     -exportOptionsPlist "$EXPORT_PLIST" \
-    -allowProvisioningUpdates \
     -authenticationKeyPath "$KEY_PATH" \
     -authenticationKeyID "$ASC_KEY_ID" \
     -authenticationKeyIssuerID "$ASC_ISSUER_ID"

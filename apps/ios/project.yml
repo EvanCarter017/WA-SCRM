@@ -28,6 +28,7 @@ targets:
         excludes:
           - Info.plist
           - WADeskSCRM.entitlements
+          - WADeskSCRM-Release.entitlements
     settings:
       base:
         PRODUCT_NAME: WADeskSCRM
@@ -39,6 +40,9 @@ targets:
         ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME: AccentColor
         CODE_SIGN_STYLE: Automatic
         GENERATE_INFOPLIST_FILE: NO
+      configs:
+        Release:
+          CODE_SIGN_ENTITLEMENTS: WADeskSCRM/Resources/WADeskSCRM-Release.entitlements
 
   WADeskSCRMTests:
     type: bundle.unit-test
