@@ -488,7 +488,7 @@ final class AppState {
     func togglePin(chatId: String) {
         guard let chat = chatById(chatId) else { return }
         let nextPinned = !chat.pinned
-        mockStore.togglePin(chatId: chatId)
+        mockStore.togglePinned(chatId: chatId)
         syncFromMockStore()
         Task {
             try? await api.setPinned(account: chat.account, chatId: chat.chatId, pinned: nextPinned)
@@ -510,7 +510,7 @@ final class AppState {
     func toggleMute(chatId: String) {
         guard let chat = chatById(chatId) else { return }
         let nextMuted = !chat.muted
-        mockStore.toggleMute(chatId: chatId)
+        mockStore.toggleMuted(chatId: chatId)
         syncFromMockStore()
         Task {
             try? await api.setMuted(account: chat.account, chatId: chat.chatId, muted: nextMuted)

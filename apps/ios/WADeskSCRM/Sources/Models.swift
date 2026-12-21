@@ -836,8 +836,9 @@ public struct AIPersonaItem: Codable, Sendable, Identifiable, Hashable {
         id = try c.decode(String.self, forKey: .id)
         name = try c.decodeIfPresent(String.self, forKey: .name) ?? id
         summary = try c.decodeIfPresent(String.self, forKey: .summary) ?? ""
-        text = try c.decodeIfPresent(String.self, forKey: .text)
-            ?? (try c.decodeIfPresent(String.self, forKey: .prompt) ?? "")
+        let textVal = try c.decodeIfPresent(String.self, forKey: .text)
+        let promptVal = try c.decodeIfPresent(String.self, forKey: .prompt)
+        text = textVal ?? promptVal ?? ""
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -933,14 +934,14 @@ public struct WAAccountStatus: Identifiable, Codable, Sendable, Equatable {
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
-        let acc = (try c.decodeIfPresent(String.self, forKey: .account))
-            ?? (try c.decodeIfPresent(String.self, forKey: .id))
-            ?? ""
+        let accVal = try c.decodeIfPresent(String.self, forKey: .account)
+        let idVal = try c.decodeIfPresent(String.self, forKey: .id)
+        let acc = accVal ?? idVal ?? ""
         account = acc
         state = try c.decodeIfPresent(String.self, forKey: .state) ?? "offline"
-        phone = (try c.decodeIfPresent(String.self, forKey: .phone))
-            ?? (try c.decodeIfPresent(String.self, forKey: .number))
-            ?? ""
+        let phoneVal = try c.decodeIfPresent(String.self, forKey: .phone)
+        let numberVal = try c.decodeIfPresent(String.self, forKey: .number)
+        phone = phoneVal ?? numberVal ?? ""
         let rawName = (try c.decodeIfPresent(String.self, forKey: .name) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         name = rawName.isEmpty ? (phone.isEmpty ? acc : phone) : rawName
         restricted = try c.decodeIfPresent(Bool.self, forKey: .restricted) ?? false
