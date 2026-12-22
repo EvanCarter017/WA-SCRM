@@ -31,6 +31,37 @@ struct PendingOutgoingMediaItem: Identifiable {
     }
 }
 
+// MARK: - Tap vs Long-Press Arbitration for Media Cards inside ScrollView
+
+/// Arbitrates single-tap vs long-press on media bubbles without a child `Button` swallowing parent long-press gestures:
+/// - Quick tap (<0.26s) triggers `onTap` immediately with zero delay.
+/// - Holding >=0.26s (<=14pt drift) triggers `onLongPress` immediately and suppresses stray taps on finger lift.
+/// - Dragging >14pt cancels cleanly so `ScrollView` scrolling and swipe-right reply never stutter.
+private struct MediaTapAndLongPressModifier: ViewModifier {
+    let onTap: (() -> Void)?
+    let onLongPress: (() -> Void)?
+
+    @State private var lastLongPressUptime: TimeInterval = 0
+
+    func body(content: Content) -> some View {
+        content
+            .onTapGesture {
+                guard let onTap else { return }
+                let now = ProcessInfo.processInfo.systemUptime
+                guard now - lastLongPressUptime > 0.45 else { return }
+                onTap()
+            }
+            .simultaneousGesture(
+                LongPressGesture(minimumDuration: 0.26, maximumDistance: 14)
+                    .onEnded { _ in
+                        lastLongPressUptime = ProcessInfo.processInfo.systemUptime
+                        onLongPress?()
+                    },
+                including: onLongPress != nil ? .all : .none
+            )
+    }
+}
+
 // MARK: - WhatsApp-Aligned Photo / Sticker Media View (Full Card Width + Aspect Clamping + Disk Cache)
 
 struct ChatMediaPhotoCard: View {
@@ -40,6 +71,7 @@ struct ChatMediaPhotoCard: View {
     var isLegacy: Bool = false
     let showOverlayFooter: Bool
     let onTapOpenGallery: () -> Void
+    var onLongPress: (() -> Void)? = nil
 
     @State private var displayImage: UIImage?
     @State private var pixelSize: CGSize?
@@ -61,51 +93,42 @@ struct ChatMediaPhotoCard: View {
         let size = layoutSize
         ZStack {
             if let img = displayImage {
-                Button(action: onTapOpenGallery) {
-                    ZStack(alignment: .topTrailing) {
-                        if isSticker {
-                            Image(uiImage: img)
-                                .resizable()
-                                .scaledToFit()
-                                .frame(maxWidth: 148, maxHeight: 148)
-                        } else {
-                            Image(uiImage: img)
-                                .resizable()
-                                .scaledToFill()
-                                .frame(width: size.width, height: size.height)
-                                .clipped()
-                        }
+                ZStack(alignment: .topTrailing) {
+                    if isSticker {
+                        Image(uiImage: img)
+                            .resizable()
+                            .scaledToFit()
+                            .frame(maxWidth: 148, maxHeight: 148)
+                    } else {
+                        Image(uiImage: img)
+                            .resizable()
+                            .scaledToFill()
+                            .frame(width: size.width, height: size.height)
+                            .clipped()
+                    }
 
-                        if !isSticker && size.isLongImage {
-                            Text("长图")
-                                .font(.system(size: 10, weight: .bold))
-                                .foregroundStyle(.white)
-                                .padding(.horizontal, 7)
-                                .padding(.vertical, 3)
-                                .background(Color.black.opacity(0.56), in: Capsule())
-                                .padding(8)
-                        }
+                    if !isSticker && size.isLongImage {
+                        Text("长图")
+                            .font(.system(size: 10, weight: .bold))
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 3)
+                            .background(Color.black.opacity(0.56), in: Capsule())
+                            .padding(8)
                     }
-                    .clipShape(RoundedRectangle(cornerRadius: isSticker ? 8 : 13, style: .continuous))
                 }
-                .buttonStyle(.plain)
+                .clipShape(RoundedRectangle(cornerRadius: isSticker ? 8 : 13, style: .continuous))
             } else if loadFailed {
-                Button {
-                    loadFailed = false
-                    retryNonce &+= 1
-                } label: {
-                    VStack(spacing: 8) {
-                        Image(systemName: "arrow.clockwise.circle.fill")
-                            .font(.system(size: 28))
-                            .foregroundStyle(.secondary)
-                        Text("图片加载失败，轻点重试")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
-                    .frame(width: isSticker ? 136 : WhatsAppMediaLayout.cardWidth, height: isSticker ? 120 : 176)
-                    .background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 13, style: .continuous))
+                VStack(spacing: 8) {
+                    Image(systemName: "arrow.clockwise.circle.fill")
+                        .font(.system(size: 28))
+                        .foregroundStyle(.secondary)
+                    Text("图片加载失败，轻点重试")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
                 }
-                .buttonStyle(.plain)
+                .frame(width: isSticker ? 136 : WhatsAppMediaLayout.cardWidth, height: isSticker ? 120 : 176)
+                .background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 13, style: .continuous))
             } else {
                 ZStack {
                     RoundedRectangle(cornerRadius: 13, style: .continuous)
@@ -123,10 +146,23 @@ struct ChatMediaPhotoCard: View {
                 .frame(width: isSticker ? 136 : WhatsAppMediaLayout.cardWidth, height: isSticker ? 136 : WhatsAppMediaLayout.defaultPlaceholderHeight)
             }
         }
+        .contentShape(RoundedRectangle(cornerRadius: isSticker ? 8 : 13, style: .continuous))
+        .modifier(MediaTapAndLongPressModifier(
+            onTap: {
+                if displayImage != nil {
+                    onTapOpenGallery()
+                } else if loadFailed {
+                    loadFailed = false
+                    retryNonce &+= 1
+                }
+            },
+            onLongPress: onLongPress
+        ))
         .overlay(alignment: .bottomTrailing) {
             if showOverlayFooter && !isRevoked {
                 MediaOverlayTimestampPill(message: message, isOutgoing: isOutgoing, isLegacy: isLegacy)
                     .padding(7)
+                    .allowsHitTesting(false)
             }
         }
         .task(id: "\(message.id)_\(retryNonce)") {
@@ -201,6 +237,7 @@ struct ChatMediaVideoCard: View {
     var isLegacy: Bool = false
     let showOverlayFooter: Bool
     let onOpenVideo: (URL) -> Void
+    var onLongPress: (() -> Void)? = nil
 
     @State private var posterImage: UIImage?
     @State private var durationSec: Double = 0
@@ -216,80 +253,84 @@ struct ChatMediaVideoCard: View {
 
     var body: some View {
         let size = layoutSize
-        Button {
-            Task { await handleTapPlay() }
-        } label: {
-            ZStack {
-                if let poster = posterImage {
-                    Image(uiImage: poster)
-                        .resizable()
-                        .scaledToFill()
-                        .frame(width: size.width, height: size.height)
-                        .clipped()
-                } else {
-                    LinearGradient(
-                        colors: [Color(red: 22/255, green: 28/255, blue: 36/255), Color(red: 36/255, green: 45/255, blue: 58/255)],
-                        startPoint: .topLeading,
-                        endPoint: .bottomTrailing
-                    )
-                    .frame(width: size.width, height: 190)
-                }
+        ZStack {
+            if let poster = posterImage {
+                Image(uiImage: poster)
+                    .resizable()
+                    .scaledToFill()
+                    .frame(width: size.width, height: size.height)
+                    .clipped()
+            } else {
+                LinearGradient(
+                    colors: [Color(red: 22/255, green: 28/255, blue: 36/255), Color(red: 36/255, green: 45/255, blue: 58/255)],
+                    startPoint: .topLeading,
+                    endPoint: .bottomTrailing
+                )
+                .frame(width: size.width, height: 190)
+            }
 
-                // Subtle dark vignette for crisp icon contrast
-                Color.black.opacity(posterImage == nil ? 0.12 : 0.20)
+            // Subtle dark vignette for crisp icon contrast
+            Color.black.opacity(posterImage == nil ? 0.12 : 0.20)
 
-                // Center Play / Download ring
-                VStack(spacing: 6) {
-                    ZStack {
-                        Circle()
-                            .fill(.ultraThinMaterial)
-                            .frame(width: 54, height: 54)
-                            .overlay(Circle().strokeBorder(.white.opacity(0.35), lineWidth: 1))
-                        if isDownloading {
-                            ProgressView()
-                                .tint(.white)
-                        } else {
-                            Image(systemName: loadError != nil ? "arrow.clockwise" : "play.fill")
-                                .font(.system(size: 22, weight: .semibold))
-                                .foregroundStyle(.white)
-                                .offset(x: loadError != nil ? 0 : 2)
-                        }
-                    }
-                    .shadow(color: .black.opacity(0.28), radius: 8, y: 2)
-
-                    if let loadError {
-                        Text(loadError)
-                            .font(.caption2.weight(.medium))
+            // Center Play / Download ring
+            VStack(spacing: 6) {
+                ZStack {
+                    Circle()
+                        .fill(.ultraThinMaterial)
+                        .frame(width: 54, height: 54)
+                        .overlay(Circle().strokeBorder(.white.opacity(0.35), lineWidth: 1))
+                    if isDownloading {
+                        ProgressView()
+                            .tint(.white)
+                    } else {
+                        Image(systemName: loadError != nil ? "arrow.clockwise" : "play.fill")
+                            .font(.system(size: 22, weight: .semibold))
                             .foregroundStyle(.white)
-                            .padding(.horizontal, 8)
-                            .padding(.vertical, 3)
-                            .background(Color.black.opacity(0.55), in: Capsule())
+                            .offset(x: loadError != nil ? 0 : 2)
                     }
                 }
-            }
-            .frame(width: size.width, height: posterImage == nil ? 190 : size.height)
-            .clipShape(RoundedRectangle(cornerRadius: 13, style: .continuous))
-            .overlay(alignment: .bottomLeading) {
-                HStack(spacing: 4) {
-                    Image(systemName: "video.fill")
-                        .font(.system(size: 9, weight: .semibold))
-                    Text(durationSec > 0 ? WhatsAppMediaLayout.formatDuration(durationSec) : (cachedFile != nil ? WhatsAppMediaLayout.formatFileSize(cachedFile!.fileSize) : "视频"))
-                        .font(.system(size: 10, weight: .semibold).monospacedDigit())
-                }
-                .foregroundStyle(.white)
-                .padding(.horizontal, 7)
-                .padding(.vertical, 3)
-                .background(Color.black.opacity(0.52), in: Capsule())
-                .padding(7)
-            }
-            .overlay(alignment: .bottomTrailing) {
-                if showOverlayFooter && message.status != "revoked" {
-                    MediaOverlayTimestampPill(message: message, isOutgoing: isOutgoing, isLegacy: isLegacy)
-                        .padding(7)
+                .shadow(color: .black.opacity(0.28), radius: 8, y: 2)
+
+                if let loadError {
+                    Text(loadError)
+                        .font(.caption2.weight(.medium))
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background(Color.black.opacity(0.55), in: Capsule())
                 }
             }
         }
-        .buttonStyle(.plain)
+        .frame(width: size.width, height: posterImage == nil ? 190 : size.height)
+        .clipShape(RoundedRectangle(cornerRadius: 13, style: .continuous))
+        .overlay(alignment: .bottomLeading) {
+            HStack(spacing: 4) {
+                Image(systemName: "video.fill")
+                    .font(.system(size: 9, weight: .semibold))
+                Text(durationSec > 0 ? WhatsAppMediaLayout.formatDuration(durationSec) : (cachedFile != nil ? WhatsAppMediaLayout.formatFileSize(cachedFile!.fileSize) : "视频"))
+                    .font(.system(size: 10, weight: .semibold).monospacedDigit())
+            }
+            .foregroundStyle(.white)
+            .padding(.horizontal, 7)
+            .padding(.vertical, 3)
+            .background(Color.black.opacity(0.52), in: Capsule())
+            .padding(7)
+            .allowsHitTesting(false)
+        }
+        .overlay(alignment: .bottomTrailing) {
+            if showOverlayFooter && message.status != "revoked" {
+                MediaOverlayTimestampPill(message: message, isOutgoing: isOutgoing, isLegacy: isLegacy)
+                    .padding(7)
+                    .allowsHitTesting(false)
+            }
+        }
+        .contentShape(RoundedRectangle(cornerRadius: 13, style: .continuous))
+        .modifier(MediaTapAndLongPressModifier(
+            onTap: {
+                Task { await handleTapPlay() }
+            },
+            onLongPress: onLongPress
+        ))
         .task(id: message.id) {
             await hydrateIfCachedOrFetchPoster()
         }
@@ -370,6 +411,7 @@ struct ChatMediaDocumentCard: View {
     @Environment(AppState.self) private var appState
     let message: ChatMessage
     let onOpenDocument: (URL) -> Void
+    var onLongPress: (() -> Void)? = nil
 
     @State private var cachedFile: CachedMediaFile?
     @State private var pdfPreview: UIImage?
@@ -403,77 +445,79 @@ struct ChatMediaDocumentCard: View {
     }
 
     var body: some View {
-        Button {
-            Task { await handleOpen() }
-        } label: {
-            VStack(spacing: 0) {
-                if let pdfPreview {
-                    Image(uiImage: pdfPreview)
-                        .resizable()
-                        .scaledToFill()
-                        .frame(width: WhatsAppMediaLayout.cardWidth, height: 104, alignment: .top)
-                        .clipped()
-                    Divider().opacity(0.4)
-                }
-
-                HStack(spacing: 10) {
-                    ZStack {
-                        RoundedRectangle(cornerRadius: 8, style: .continuous)
-                            .fill(badgeColor.opacity(0.14))
-                            .frame(width: 40, height: 44)
-                        VStack(spacing: 2) {
-                            Image(systemName: fileExt == "PDF" ? "doc.richtext.fill" : "doc.fill")
-                                .font(.system(size: 15, weight: .semibold))
-                                .foregroundStyle(badgeColor)
-                            Text(fileExt)
-                                .font(.system(size: 8.5, weight: .bold).monospaced())
-                                .foregroundStyle(badgeColor)
-                        }
-                    }
-
-                    VStack(alignment: .leading, spacing: 3) {
-                        Text(displayFilename)
-                            .font(.subheadline.weight(.medium))
-                            .foregroundStyle(.primary)
-                            .lineLimit(2)
-                            .multilineTextAlignment(.leading)
-
-                        HStack(spacing: 5) {
-                            Text(fileExt)
-                            if pdfPages > 0 {
-                                Text("· \(pdfPages) 页")
-                            }
-                            if let sz = cachedFile?.fileSize, sz > 0 {
-                                Text("· \(WhatsAppMediaLayout.formatFileSize(sz))")
-                            } else if failed {
-                                Text("· 下载失败，轻点重试").foregroundStyle(WADeskTheme.dangerRed)
-                            } else {
-                                Text("· 轻点预览 / 保存")
-                            }
-                        }
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                    }
-
-                    Spacer(minLength: 4)
-
-                    if isLoading {
-                        ProgressView().controlSize(.small)
-                    } else {
-                        Image(systemName: cachedFile != nil ? "eye.circle.fill" : "arrow.down.circle.fill")
-                            .font(.title3)
-                            .foregroundStyle(WADeskTheme.primaryBlue)
-                    }
-                }
-                .padding(.horizontal, 10)
-                .padding(.vertical, 9)
+        VStack(spacing: 0) {
+            if let pdfPreview {
+                Image(uiImage: pdfPreview)
+                    .resizable()
+                    .scaledToFill()
+                    .frame(width: WhatsAppMediaLayout.cardWidth, height: 104, alignment: .top)
+                    .clipped()
+                Divider().opacity(0.4)
             }
-            .frame(width: WhatsAppMediaLayout.cardWidth, alignment: .leading)
-            .background(Color.primary.opacity(0.055), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-            .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+
+            HStack(spacing: 10) {
+                ZStack {
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .fill(badgeColor.opacity(0.14))
+                        .frame(width: 40, height: 44)
+                    VStack(spacing: 2) {
+                        Image(systemName: fileExt == "PDF" ? "doc.richtext.fill" : "doc.fill")
+                            .font(.system(size: 15, weight: .semibold))
+                            .foregroundStyle(badgeColor)
+                        Text(fileExt)
+                            .font(.system(size: 8.5, weight: .bold).monospaced())
+                            .foregroundStyle(badgeColor)
+                    }
+                }
+
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(displayFilename)
+                        .font(.subheadline.weight(.medium))
+                        .foregroundStyle(.primary)
+                        .lineLimit(2)
+                        .multilineTextAlignment(.leading)
+
+                    HStack(spacing: 5) {
+                        Text(fileExt)
+                        if pdfPages > 0 {
+                            Text("· \(pdfPages) 页")
+                        }
+                        if let sz = cachedFile?.fileSize, sz > 0 {
+                            Text("· \(WhatsAppMediaLayout.formatFileSize(sz))")
+                        } else if failed {
+                            Text("· 下载失败，轻点重试").foregroundStyle(WADeskTheme.dangerRed)
+                        } else {
+                            Text("· 轻点预览 / 保存")
+                        }
+                    }
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                }
+
+                Spacer(minLength: 4)
+
+                if isLoading {
+                    ProgressView().controlSize(.small)
+                } else {
+                    Image(systemName: cachedFile != nil ? "eye.circle.fill" : "arrow.down.circle.fill")
+                        .font(.title3)
+                        .foregroundStyle(WADeskTheme.primaryBlue)
+                }
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 9)
         }
-        .buttonStyle(.plain)
+        .frame(width: WhatsAppMediaLayout.cardWidth, alignment: .leading)
+        .background(Color.primary.opacity(0.055), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .contentShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .modifier(MediaTapAndLongPressModifier(
+            onTap: {
+                Task { await handleOpen() }
+            },
+            onLongPress: onLongPress
+        ))
         .task(id: message.id) {
             await hydrateCachedPreview()
         }
@@ -547,6 +591,9 @@ struct ChatMediaVoiceCard: View {
     @Environment(AppState.self) private var appState
     let message: ChatMessage
     let onTranscribeVoice: () -> Void
+    var onLongPress: (() -> Void)? = nil
+
+    @State private var lastLongPressUptime: TimeInterval = 0
 
     private var voicePlayer: VoicePlaybackController { VoicePlaybackController.shared }
     private var isOutgoing: Bool { message.side == "out" }
@@ -583,6 +630,7 @@ struct ChatMediaVoiceCard: View {
         VStack(alignment: .leading, spacing: 7) {
             HStack(spacing: 10) {
                 Button {
+                    guard ProcessInfo.processInfo.systemUptime - lastLongPressUptime > 0.45 else { return }
                     Task {
                         await voicePlayer.togglePlay(message: message, api: appState.api)
                     }
@@ -621,11 +669,12 @@ struct ChatMediaVoiceCard: View {
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
                         .contentShape(Rectangle())
                         .gesture(
-                            DragGesture(minimumDistance: 0)
+                            DragGesture(minimumDistance: 6)
                                 .onChanged { val in
                                     guard isThisActive, geo.size.width > 1 else { return }
                                     voicePlayer.seek(to: Double(val.location.x / geo.size.width), for: message.id)
-                                }
+                                },
+                            including: isThisActive ? .all : .none
                         )
                     }
                     .frame(height: 24)
@@ -652,6 +701,7 @@ struct ChatMediaVoiceCard: View {
                         Spacer()
 
                         Button {
+                            guard ProcessInfo.processInfo.systemUptime - lastLongPressUptime > 0.45 else { return }
                             onTranscribeVoice()
                         } label: {
                             Label(message.text.isEmpty ? "转文字" : "重转", systemImage: "text.bubble")
@@ -673,6 +723,15 @@ struct ChatMediaVoiceCard: View {
                     .foregroundStyle(WADeskTheme.dangerRed)
             }
         }
+        .contentShape(Rectangle())
+        .simultaneousGesture(
+            LongPressGesture(minimumDuration: 0.26, maximumDistance: 14)
+                .onEnded { _ in
+                    lastLongPressUptime = ProcessInfo.processInfo.systemUptime
+                    onLongPress?()
+                },
+            including: onLongPress != nil ? .all : .none
+        )
     }
 }
 

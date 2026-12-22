@@ -230,7 +230,7 @@ struct ChatDetailView: View {
                                                 }
                                             },
                                             onOpenActionOverlay: {
-                                                guard !isMsgSelectMode, msg.status != "revoked" else { return }
+                                                guard !isMsgSelectMode, msg.status != "revoked", focusedActionMessage == nil else { return }
                                                 UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
                                                 UIImpactFeedbackGenerator(style: .medium).impactOccurred()
                                                 showMoreEmojisInOverlay = false
@@ -2250,6 +2250,7 @@ private struct MessageBubbleRow: View {
     let onOpenVideo: (URL) -> Void
     let onOpenDocument: (URL) -> Void
     let onTranscribeVoice: () -> Void
+    var onLongPress: (() -> Void)? = nil
     let onReply: () -> Void
     let onOpenActionOverlay: () -> Void
 
@@ -2293,9 +2294,11 @@ private struct MessageBubbleRow: View {
                         onOpenMediaGallery: onOpenMediaGallery,
                         onOpenVideo: onOpenVideo,
                         onOpenDocument: onOpenDocument,
-                        onTranscribeVoice: onTranscribeVoice
+                        onTranscribeVoice: onTranscribeVoice,
+                        onLongPress: isMultiSelectMode || isRevoked ? nil : onOpenActionOverlay
                     )
-                    .onLongPressGesture(minimumDuration: 0.26) {
+                    .allowsHitTesting(!isMultiSelectMode)
+                    .onLongPressGesture(minimumDuration: 0.26, maximumDistance: 14) {
                         onOpenActionOverlay()
                     }
 
@@ -2369,6 +2372,7 @@ private struct MessageBubbleSurface: View {
     let onOpenVideo: (URL) -> Void
     let onOpenDocument: (URL) -> Void
     let onTranscribeVoice: () -> Void
+    var onLongPress: (() -> Void)? = nil
 
     @Environment(\.colorScheme) private var colorScheme
 
@@ -2397,7 +2401,8 @@ private struct MessageBubbleSurface: View {
                         isSticker: true,
                         isLegacy: isLegacy,
                         showOverlayFooter: true,
-                        onTapOpenGallery: onOpenMediaGallery
+                        onTapOpenGallery: onOpenMediaGallery,
+                        onLongPress: onLongPress
                     )
                 }
             } else if isVisualMediaBubble {
@@ -2436,7 +2441,8 @@ private struct MessageBubbleSurface: View {
                         message: message,
                         isLegacy: isLegacy,
                         showOverlayFooter: !hasCaptionBelow,
-                        onOpenVideo: onOpenVideo
+                        onOpenVideo: onOpenVideo,
+                        onLongPress: onLongPress
                     )
                 } else {
                     ChatMediaPhotoCard(
@@ -2444,7 +2450,8 @@ private struct MessageBubbleSurface: View {
                         isSticker: false,
                         isLegacy: isLegacy,
                         showOverlayFooter: !hasCaptionBelow,
-                        onTapOpenGallery: onOpenMediaGallery
+                        onTapOpenGallery: onOpenMediaGallery,
+                        onLongPress: onLongPress
                     )
                 }
             }
@@ -2495,7 +2502,7 @@ private struct MessageBubbleSurface: View {
                 .padding(.top, 6)
             }
 
-            ChatMediaDocumentCard(message: message, onOpenDocument: onOpenDocument)
+            ChatMediaDocumentCard(message: message, onOpenDocument: onOpenDocument, onLongPress: onLongPress)
                 .padding(.horizontal, 4)
                 .padding(.top, 4)
 
@@ -2545,7 +2552,7 @@ private struct MessageBubbleSurface: View {
                     .foregroundStyle(.secondary)
                 } else if mediaKind == "audio" || mediaKind == "voice" || message.type == "ptt" {
                     VStack(alignment: .leading, spacing: 6) {
-                        ChatMediaVoiceCard(message: message, onTranscribeVoice: onTranscribeVoice)
+                        ChatMediaVoiceCard(message: message, onTranscribeVoice: onTranscribeVoice, onLongPress: onLongPress)
                         if !message.text.isEmpty {
                             Text(message.text)
                                 .font(.subheadline)
@@ -2717,7 +2724,7 @@ private struct WhatsAppMessageActionOverlay: View {
     private var isOutgoing: Bool { message.side == "out" }
     private var mediaKind: String { message.media?.kind.lowercased() ?? message.type.lowercased() }
     private var canSaveToPhotos: Bool { mediaKind == "image" || mediaKind == "sticker" || mediaKind == "video" }
-    private var canShareMedia: Bool { canSaveToPhotos || mediaKind == "document" }
+    private var canShareMedia: Bool { canSaveToPhotos || mediaKind == "document" || mediaKind == "audio" || mediaKind == "voice" || message.type == "ptt" }
     private let quickEmojis = ["👍", "❤️", "😂", "😮", "😢", "🙏"]
     private let extraEmojis = ["🔥", "🎉", "💯", "🤝", "✅", "👌", "😍", "🤔", "👏", "📦", "✨", "💪"]
 
