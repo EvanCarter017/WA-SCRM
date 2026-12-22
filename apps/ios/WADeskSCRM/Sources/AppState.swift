@@ -539,7 +539,7 @@ final class AppState {
 
     /// Computes live local cache footprint across workspace snapshots, chat/email message caches, and media/avatar SSD files.
     func computeLocalCacheUsage() async -> LocalCacheUsageSummary {
-        let dataStats = snapshotCache?.storageStats() ?? (0, 0, 0, 0)
+        let dataStats = snapshotCache?.storageStats() ?? (snapshotBytes: Int64(0), messageCacheBytes: Int64(0), cachedChatCount: 0, cachedEmailCount: 0)
         let mediaStats = await MediaDiskCache.shared.storageStats()
         return LocalCacheUsageSummary(
             snapshotBytes: dataStats.snapshotBytes,
