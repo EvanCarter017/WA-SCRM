@@ -32,6 +32,7 @@ private enum PullRefreshOutcome: Sendable {
 final class AppState {
     let api: MobileAPIClient
     private let keychain: KeychainStore
+    private let snapshotCache: WorkspaceSnapshotCache?
     let mockStore = MockWorkspaceStore()
 
     var session: StoredSession?
@@ -88,6 +89,8 @@ final class AppState {
     var activeBanner: InAppPushBanner?
     var toastMessage: String?
     var isBusy: Bool = false
+    var isBootstrappingChats: Bool = false
+    var hydratedFromDiskCache: Bool = false
     var errorMessage: String?
 
     /// True whenever the user cold-launched or tapped an APNs notification (chat, email, or system alert).
@@ -99,13 +102,22 @@ final class AppState {
 
     private var sseTask: Task<Void, Never>?
     private var activeChatsRefreshTask: Task<Void, Never>?
+    private var deferredWarmupTask: Task<Void, Never>?
     private var configuredAccounts: [WAAccountStatus] = []
     private var liveStatusAccounts: [WAAccountStatus] = []
 
-    init(api: MobileAPIClient = MobileAPIClient(), keychain: KeychainStore = KeychainStore()) {
+    init(
+        api: MobileAPIClient = MobileAPIClient(),
+        keychain: KeychainStore = KeychainStore(),
+        snapshotCache: WorkspaceSnapshotCache? = .shared
+    ) {
         self.api = api
         self.keychain = keychain
+        self.snapshotCache = snapshotCache
         self.session = keychain.loadSession()
+        if let session {
+            restoreColdStartSnapshot(for: session)
+        }
 
         NotificationCenter.default.addObserver(forName: .waDeskDidReceiveAPNsToken, object: nil, queue: .main) { [weak self] note in
             guard let token = note.userInfo?["token"] as? String else { return }
@@ -166,13 +178,33 @@ final class AppState {
 
     func bootstrap() async {
         if let session {
-            mockStore.resetAll()
-            configuredAccounts = []
-            liveStatusAccounts = []
             await api.configure(token: session.token, site: session.site)
-            await hydrateAllOnlineData()
-            await requestPushPermissionAndRegister()
+            mockStore.hydrateOnlineIdentity(site: session.site, displayName: session.displayName)
+
+            // Pre-warm cached avatars from SSD into RAM immediately during the 1.75s splash animation
+            if !directChats.isEmpty {
+                let topAvatarPaths = Array(directChats.prefix(16).map(\.avatarUrl))
+                Task { @MainActor [weak self] in
+                    await self?.prewarmAvatarImages(paths: topAvatarPaths)
+                }
+            }
+
+            // Two-stage preload during splash:
+            // Stage 1 (critical path): gets 100% of initial HTTP/2 bandwidth so direct chats + groups + WA status
+            // land WELL BEFORE the 1.75s splash finishes!
+            await hydrateStageOneCriticalChats()
             startLiveSSE()
+
+            // Stage 2 (non-blocking background warmup): archived chats, full CRM metadata, scripts/materials,
+            // storefront catalog, notifications, emails, and version check.
+            deferredWarmupTask?.cancel()
+            deferredWarmupTask = Task { @MainActor [weak self] in
+                guard let self else { return }
+                await self.hydrateStageTwoDeferredWorkspace()
+                await self.requestPushPermissionAndRegister()
+                self.versionInfo = try? await self.api.checkVersion(currentVersion: self.appVersion)
+            }
+            return
         }
         versionInfo = try? await api.checkVersion(currentVersion: appVersion)
     }
@@ -185,32 +217,181 @@ final class AppState {
             let res = try await api.login(username: username.trimmingCharacters(in: .whitespacesAndNewlines), password: password)
             let stored = StoredSession(token: res.token, site: res.site, username: res.user.username, displayName: res.user.name, role: res.user.role)
             try keychain.saveSession(stored)
+            deferredWarmupTask?.cancel()
+            snapshotCache?.clearAll()
             mockStore.resetAll()
+            hydratedFromDiskCache = false
             configuredAccounts = []
             liveStatusAccounts = []
             selectedAccountFilter = "all"
             directFilter = .all
             self.session = stored
-            await hydrateAllOnlineData()
-            await requestPushPermissionAndRegister()
+            mockStore.hydrateOnlineIdentity(site: stored.site, displayName: stored.displayName)
+            await hydrateStageOneCriticalChats()
             startLiveSSE()
+            deferredWarmupTask = Task { @MainActor [weak self] in
+                guard let self else { return }
+                await self.hydrateStageTwoDeferredWorkspace()
+                await self.requestPushPermissionAndRegister()
+            }
         } catch {
             errorMessage = error.localizedDescription
         }
     }
 
-    /// Hydrates workspace metadata (tags, groups, accounts, shared personas, scripts, materials) first
-    /// alongside live WA status, catalog snapshot, complete chats, notifications, and email inbox.
-    private func hydrateAllOnlineData() async {
+    private func fetchChatsResult(tab: String, limit: Int, timeout: TimeInterval) async -> Result<ChatListResponse, Error> {
+        do {
+            return .success(try await api.fetchChats(tab: tab, query: "", limit: limit, timeout: timeout))
+        } catch {
+            return .failure(error)
+        }
+    }
+
+    /// Stage 1 critical preload: prioritizes `tab=all` (which embeds accounts + tags), `tab=groups`, and WA status
+    /// so the inbox is completely live by the time the 1.75s splash animation dissolves.
+    private func hydrateStageOneCriticalChats() async {
         guard session != nil else { return }
+        isBootstrappingChats = true
+        defer { isBootstrappingChats = false }
+
+        async let directReq = fetchChatsResult(tab: "all", limit: 500, timeout: 15)
+        async let groupsReq = fetchChatsResult(tab: "groups", limit: 200, timeout: 15)
+        async let waStatusReq: [WAAccountStatus]? = try? await api.fetchWAStatus()
+
+        // Apply direct chats immediately as soon as the primary request completes — never wait for groups/archived/catalog!
+        switch await directReq {
+        case let .success(dRes):
+            if let chatAccs = dRes.accounts, !chatAccs.isEmpty {
+                configuredAccounts = chatAccs
+                rebuildMergedAccounts(notify: false)
+            }
+            if let chatTags = dRes.tags, !chatTags.isEmpty {
+                mockStore.mergeOnlineTags(chatTags)
+            }
+            mockStore.hydrateOnlineDirectChatsPreservingArchived(dRes.chats)
+            directUnreadCount = dRes.directUnreadCount
+            lastEventSeq = max(lastEventSeq, dRes.lastEventSeq)
+            errorMessage = nil
+            syncFromMockStore()
+            persistColdStartSnapshot()
+
+            let topAvatarPaths = Array(dRes.chats.prefix(16).map(\.avatarUrl))
+            Task { @MainActor [weak self] in
+                await self?.prewarmAvatarImages(paths: topAvatarPaths)
+            }
+        case let .failure(error):
+            if case let MobileAPIError.httpStatus(code, _) = error, code == 401 {
+                await logout()
+                return
+            }
+            if !Self.isCancellationError(error) && directChats.isEmpty {
+                errorMessage = error.localizedDescription
+            }
+        }
+
+        var needsCommit = false
+        if case let .success(gRes) = await groupsReq {
+            mockStore.hydrateOnlineGroupChats(gRes.chats)
+            groupUnreadCount = gRes.groupUnreadCount
+            lastEventSeq = max(lastEventSeq, gRes.lastEventSeq)
+            needsCommit = true
+        }
+        if let liveList = await waStatusReq {
+            liveStatusAccounts = liveList
+            rebuildMergedAccounts(notify: false)
+            needsCommit = true
+        }
+        if needsCommit {
+            syncFromMockStore()
+            persistColdStartSnapshot()
+        }
+
+        let totalUnread = directUnreadCount + groupUnreadCount
+        Task {
+            try? await UNUserNotificationCenter.current().setBadgeCount(totalUnread)
+        }
+    }
+
+    /// Stage 2 background warmup: archived chats, CRM workspace metadata, scripts/materials, catalog, notifications, and emails.
+    private func hydrateStageTwoDeferredWorkspace() async {
+        guard session != nil else { return }
+        async let archivedTask: ChatListResponse? = try? await api.fetchChats(tab: "archived", query: "", limit: 200, timeout: 20)
         async let wsTask: Void = syncOnlineWorkspace()
-        async let waTask: Void = refreshWAStatus()
         async let catTask: Void = syncCatalog(force: false)
-        async let chatsTask: Void = refreshAllChats()
         async let notifTask: Void = refreshNotifications(status: "pending", silent: true)
         async let emailTask: Void = refreshEmailThreads(silent: true)
-        _ = await (wsTask, waTask, catTask, chatsTask, notifTask, emailTask)
+
+        if let aRes = await archivedTask {
+            mockStore.hydrateOnlineArchivedChats(aRes.chats)
+            syncFromMockStore()
+        }
+        _ = await (wsTask, catTask, notifTask, emailTask)
         syncFromMockStore()
+        persistColdStartSnapshot()
+    }
+
+    private func restoreColdStartSnapshot(for session: StoredSession) {
+        guard let snap = snapshotCache?.load(site: session.site, username: session.username) else { return }
+        mockStore.hydrateOnlineIdentity(site: session.site, displayName: session.displayName)
+        if !snap.waAccounts.isEmpty {
+            configuredAccounts = snap.waAccounts
+            mockStore.hydrateOnlineAccounts(snap.waAccounts)
+        }
+        if !snap.tags.isEmpty {
+            mockStore.mergeOnlineTags(snap.tags)
+        }
+        if !snap.chatGroups.isEmpty {
+            mockStore.chatGroups = snap.chatGroups
+        }
+        mockStore.hydrateOnlineChats(
+            direct: snap.directChats,
+            archived: snap.archivedDirectChats,
+            groups: snap.groupChats
+        )
+        directUnreadCount = snap.directUnreadCount
+        groupUnreadCount = snap.groupUnreadCount
+        crmNotifPendingCount = snap.crmNotifPendingCount
+        emailCounts = snap.emailCounts
+        lastEventSeq = snap.lastEventSeq
+        hydratedFromDiskCache = true
+        syncFromMockStore()
+    }
+
+    func persistColdStartSnapshot() {
+        guard let session, let snapshotCache else { return }
+        guard !directChats.isEmpty || !groupChats.isEmpty || !archivedDirectChats.isEmpty else { return }
+        let snap = WorkspaceColdStartSnapshot(
+            site: session.site,
+            username: session.username,
+            directChats: Array(directChats.prefix(250)),
+            archivedDirectChats: Array(archivedDirectChats.prefix(100)),
+            groupChats: Array(groupChats.prefix(120)),
+            waAccounts: waAccounts,
+            tags: mockStore.tagDefs,
+            chatGroups: mockStore.chatGroups,
+            directUnreadCount: directUnreadCount,
+            groupUnreadCount: groupUnreadCount,
+            crmNotifPendingCount: crmNotifPendingCount,
+            emailCounts: emailCounts,
+            lastEventSeq: lastEventSeq
+        )
+        snapshotCache.saveAsync(snap)
+    }
+
+    private func prewarmAvatarImages(paths: [String]) async {
+        let unique = Array(NSOrderedSet(array: paths.filter { !$0.isEmpty && $0.hasPrefix("/api/") }).compactMap { $0 as? String })
+        guard !unique.isEmpty else { return }
+        await withTaskGroup(of: Void.self) { group in
+            for path in unique {
+                group.addTask { [weak self] in
+                    guard let self else { return }
+                    let key = "avatar_\(path)@160"
+                    _ = await self.fetchRemoteImage(cacheKey: key, maxPixelSize: 160) {
+                        try await self.api.fetchBinary(path: path)
+                    }
+                }
+            }
+        }
     }
 
     func syncCatalog(force: Bool = false) async {
@@ -237,10 +418,15 @@ final class AppState {
 
     func logout() async {
         stopLiveSSE()
+        deferredWarmupTask?.cancel()
+        deferredWarmupTask = nil
         VoicePlaybackController.shared.stop()
         await api.logout(deviceToken: apnsToken)
         keychain.clearSession()
+        snapshotCache?.clearAll()
         mockStore.resetAll()
+        hydratedFromDiskCache = false
+        isBootstrappingChats = false
         LocalMediaResolver.clearImageCache()
         await MediaDiskCache.shared.clearAll()
         configuredAccounts = []
@@ -308,6 +494,9 @@ final class AppState {
         lastEventSeq = max(bundle.direct.lastEventSeq, bundle.groups.lastEventSeq)
         errorMessage = nil
         syncFromMockStore(search: search)
+        if search.isEmpty {
+            persistColdStartSnapshot()
+        }
 
         // Update app icon badge asynchronously off the pull-to-refresh critical path
         // so UIRefreshControl never stays suspended on SpringBoard XPC after List mutates.
@@ -635,9 +824,28 @@ final class AppState {
         if let hit = LocalMediaResolver.cachedImage(forKey: cacheKey) {
             return hit
         }
+        // Check persistent SSD cache first so cold-launched avatars render without crossing the network
+        if let diskFile = await MediaDiskCache.shared.existingFile(cacheKey: cacheKey) {
+            let url = diskFile.fileURL
+            let decoded: UIImage? = await Task.detached(priority: .userInitiated) {
+                guard let data = try? Data(contentsOf: url), !data.isEmpty else { return nil }
+                return LocalMediaResolver.cacheDownsampledData(data, forKey: cacheKey, maxPixelSize: maxPixelSize)
+            }.value
+            if let decoded {
+                return decoded
+            }
+        }
         guard session != nil else { return nil }
         guard let data = try? await fetcher(), !data.isEmpty else { return nil }
-        return LocalMediaResolver.cacheDownsampledData(data, forKey: cacheKey, maxPixelSize: maxPixelSize)
+        _ = try? await MediaDiskCache.shared.storeLocalData(
+            cacheKey: cacheKey,
+            data: data,
+            contentType: "image/jpeg",
+            fileName: "thumb.jpg"
+        )
+        return await Task.detached(priority: .userInitiated) {
+            LocalMediaResolver.cacheDownsampledData(data, forKey: cacheKey, maxPixelSize: maxPixelSize)
+        }.value
     }
 
     func startLiveSSE() {

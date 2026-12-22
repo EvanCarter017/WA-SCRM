@@ -222,6 +222,41 @@ final class MockWorkspaceStore {
         }
     }
 
+    /// Updates active direct chats without discarding already-cached archived chats or groups (used by Stage-1 cold preload).
+    func hydrateOnlineDirectChatsPreservingArchived(_ direct: [ChatSummary]) {
+        let existingArchived = directChats.filter(\.archived)
+        var combined = direct
+        var seen = Set(direct.map(\.chatId))
+        for item in existingArchived where !seen.contains(item.chatId) {
+            seen.insert(item.chatId)
+            combined.append(item)
+        }
+        directChats = combined
+        for c in combined where !c.language.isEmpty {
+            languageByChat[c.chatId] = c.language
+        }
+    }
+
+    /// Updates archived direct chats without discarding already-loaded active direct chats (used by Stage-2 background preload).
+    func hydrateOnlineArchivedChats(_ archived: [ChatSummary]) {
+        let activeDirect = directChats.filter { !$0.archived }
+        var combined = activeDirect
+        var seen = Set(activeDirect.map(\.chatId))
+        for item in archived where !seen.contains(item.chatId) {
+            seen.insert(item.chatId)
+            combined.append(item)
+        }
+        directChats = combined
+        for c in combined where !c.language.isEmpty {
+            languageByChat[c.chatId] = c.language
+        }
+    }
+
+    /// Updates group chats independently without touching direct chats.
+    func hydrateOnlineGroupChats(_ groups: [ChatSummary]) {
+        groupChats = groups
+    }
+
     func hydrateOnlineMessages(chatId: String, messages: [ChatMessage]) {
         messagesByChat[chatId] = messages
     }

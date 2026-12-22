@@ -961,4 +961,93 @@ final class MobileAPITests: XCTestCase {
         XCTAssertEqual(blueRect.minY, 75.5, accuracy: 0.5)
         XCTAssertEqual(blueRect.maxY, 116.0, accuracy: 0.5)
     }
+
+    @MainActor
+    func testColdStartDiskSnapshotHydrationIsolationAndAvatarDiskHit() async throws {
+        let tmpDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("WADeskSnapTest_\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        let cache = WorkspaceSnapshotCache(directory: tmpDir)
+        let chat = ChatSummary(
+            chatId: "17873156274@c.us", customerId: "c_gianna", account: "wa1",
+            name: "Gianna", phone: "+17873156274", isGroup: false, unread: 2, pinned: true, star: true,
+            muted: false, archived: false, tags: ["tag_recv"], tier: "S", status: "converted",
+            source: "Facebook", lastMessageText: "Got it!", lastMessageSide: "in", lastMessageAt: 1734700009000, avatarUrl: ""
+        )
+        let grp = ChatSummary(
+            chatId: "120363999@g.us", customerId: "g_vip", account: "wa1",
+            name: "VIP 群", phone: "", isGroup: true, unread: 1, pinned: false, star: false,
+            muted: false, archived: false, tags: [], tier: "B", status: "organic",
+            source: "", lastMessageText: "Batch shipped", lastMessageSide: "in", lastMessageAt: 1734700008000, avatarUrl: ""
+        )
+        let snap = WorkspaceColdStartSnapshot(
+            site: "mango",
+            username: "mango",
+            directChats: [chat],
+            archivedDirectChats: [],
+            groupChats: [grp],
+            waAccounts: [WAAccountStatus(account: "wa1", state: "online", phone: "+13032461035", name: "VialCove", restricted: false)],
+            tags: [CustomerTagDef(id: "tag_recv", name: "已收货", color: "crimson")],
+            chatGroups: [ChatGroupDef(id: "g1", name: "特别关注", color: "crimson")],
+            directUnreadCount: 2,
+            groupUnreadCount: 1,
+            crmNotifPendingCount: 3,
+            emailCounts: EmailCounts(all: 8, awaiting: 2, unread: 1, unreadMessages: 1, sent: 6, suppressed: 0, blocked: 0),
+            lastEventSeq: 6880
+        )
+        cache.saveSync(snap)
+
+        // 1. Cross-account isolation: another user/site gets nil
+        XCTAssertNil(cache.load(site: "yang", username: "yang"))
+
+        // 2. TTL guard: snapshots older than 7 days auto-evict
+        let eightDaysLater = snap.savedAtMs + (8 * 24 * 60 * 60 * 1000)
+        XCTAssertNil(cache.load(site: "mango", username: "mango", nowMs: eightDaysLater))
+
+        // Re-save fresh snapshot and verify synchronous AppState.init() cold hydration (0ms network!)
+        cache.saveSync(snap)
+        let kc = KeychainStore(service: "com.lunhuiyan.wadesk.test.coldsnap.\(UUID().uuidString)")
+        try kc.saveSession(StoredSession(token: "tok_mango", site: "mango", username: "mango", displayName: "Mango", role: "agent"))
+        defer { kc.clearSession() }
+
+        let state = AppState(api: MobileAPIClient(), keychain: kc, snapshotCache: cache)
+        XCTAssertTrue(state.hydratedFromDiskCache)
+        XCTAssertEqual(state.directChats.count, 1)
+        XCTAssertEqual(state.directChats.first?.name, "Gianna")
+        XCTAssertEqual(state.groupChats.count, 1)
+        XCTAssertEqual(state.directUnreadCount, 2)
+        XCTAssertEqual(state.crmNotifPendingCount, 3)
+        XCTAssertEqual(state.emailCounts.awaiting, 2)
+        XCTAssertEqual(state.mockStore.tagDef(for: "tag_recv")?.name, "已收货")
+
+        // 3. Disk-backed avatar fetch skips network after RAM cache eviction (simulating cold restart)
+        let avKey = "avatar_test_cold_\(UUID().uuidString)@160"
+        let renderer = UIGraphicsImageRenderer(size: CGSize(width: 80, height: 80))
+        let pngBytes = try XCTUnwrap(renderer.image { ctx in
+            UIColor.systemTeal.setFill()
+            ctx.fill(CGRect(x: 0, y: 0, width: 80, height: 80))
+        }.jpegData(compressionQuality: 0.8))
+
+        var fetchCount = 0
+        let firstImg = await state.fetchRemoteImage(cacheKey: avKey, maxPixelSize: 160) {
+            fetchCount += 1
+            return pngBytes
+        }
+        XCTAssertNotNil(firstImg)
+        XCTAssertEqual(fetchCount, 1)
+
+        // Wipe RAM cache (cold restart) -> MUST hit SSD MediaDiskCache with 0 extra network calls!
+        LocalMediaResolver.clearImageCache()
+        XCTAssertNil(LocalMediaResolver.cachedImage(forKey: avKey))
+        let secondImg = await state.fetchRemoteImage(cacheKey: avKey, maxPixelSize: 160) {
+            fetchCount += 1
+            return pngBytes
+        }
+        XCTAssertNotNil(secondImg)
+        XCTAssertEqual(fetchCount, 1, "Cold-start avatar must load from SSD disk cache without re-downloading")
+        if let file = await MediaDiskCache.shared.existingFile(cacheKey: avKey) {
+            try? FileManager.default.removeItem(at: file.fileURL)
+        }
+    }
 }

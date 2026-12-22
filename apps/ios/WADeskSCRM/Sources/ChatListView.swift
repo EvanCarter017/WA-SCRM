@@ -144,16 +144,31 @@ struct ChatListView: View {
                 }
 
                 if visibleChats.isEmpty {
-                    ContentUnavailableView(
-                        searchText.isEmpty ? (isGroupTab ? "暂无群聊" : "当前筛选下没有会话") : "没有找到匹配会话",
-                        systemImage: isGroupTab ? "person.3" : "bubble.left.and.bubble.right",
-                        description: Text(searchText.isEmpty ? "下拉可手动刷新，客户或群消息同步后会实时显示在这里。" : "支持按客户名、手机号、标签、备注、订单号或聊天正文搜索。")
-                    )
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, 56)
-                    .listRowInsets(EdgeInsets())
-                    .listRowSeparator(.hidden)
-                    .listRowBackground(Color.clear)
+                    if appState.isBootstrappingChats && searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        VStack(spacing: 12) {
+                            ProgressView()
+                                .controlSize(.regular)
+                            Text("正在同步最新会话…")
+                                .font(.subheadline)
+                                .foregroundStyle(.secondary)
+                        }
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 64)
+                        .listRowInsets(EdgeInsets())
+                        .listRowSeparator(.hidden)
+                        .listRowBackground(Color.clear)
+                    } else {
+                        ContentUnavailableView(
+                            searchText.isEmpty ? (isGroupTab ? "暂无群聊" : "当前筛选下没有会话") : "没有找到匹配会话",
+                            systemImage: isGroupTab ? "person.3" : "bubble.left.and.bubble.right",
+                            description: Text(searchText.isEmpty ? "下拉可手动刷新，客户或群消息同步后会实时显示在这里。" : "支持按客户名、手机号、标签、备注、订单号或聊天正文搜索。")
+                        )
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 56)
+                        .listRowInsets(EdgeInsets())
+                        .listRowSeparator(.hidden)
+                        .listRowBackground(Color.clear)
+                    }
                 } else {
                     ForEach(visibleChats) { chat in
                         Button {
@@ -723,9 +738,18 @@ struct ChatAvatarView: View {
         LocalMediaResolver.loadAvatarImage(relativePath: chat.avatarUrl)
     }
 
+    private var avatarCacheKey: String {
+        "avatar_\(chat.avatarUrl)@160"
+    }
+
+    private var cachedMemoryAvatar: UIImage? {
+        guard !chat.avatarUrl.isEmpty, chat.avatarUrl.hasPrefix("/api/") else { return nil }
+        return LocalMediaResolver.cachedImage(forKey: avatarCacheKey)
+    }
+
     var body: some View {
         ZStack {
-            if let img = localImage ?? remoteImage {
+            if let img = localImage ?? cachedMemoryAvatar ?? remoteImage {
                 Image(uiImage: img)
                     .resizable()
                     .scaledToFill()
@@ -747,9 +771,8 @@ struct ChatAvatarView: View {
             }
         }
         .task(id: chat.avatarUrl) {
-            guard localImage == nil, !chat.avatarUrl.isEmpty, chat.avatarUrl.hasPrefix("/api/") else { return }
-            let key = "avatar_\(chat.avatarUrl)@160"
-            remoteImage = await appState.fetchRemoteImage(cacheKey: key, maxPixelSize: 160) {
+            guard localImage == nil, cachedMemoryAvatar == nil, !chat.avatarUrl.isEmpty, chat.avatarUrl.hasPrefix("/api/") else { return }
+            remoteImage = await appState.fetchRemoteImage(cacheKey: avatarCacheKey, maxPixelSize: 160) {
                 try await appState.api.fetchBinary(path: chat.avatarUrl)
             }
         }
