@@ -418,16 +418,18 @@ struct MaterialsManagerView: View {
     @State private var showCreateGroupAlert = false
     @State private var newGroupName = ""
     @State private var newGroupZone = "public"
+    private struct MaterialSendPresentation: Identifiable {
+        let id = UUID()
+        let target: ChatSummary
+    }
+
     @State private var editingMaterial: MaterialAssetItem?
     @State private var sendingMaterial: MaterialAssetItem?
-    @State private var pendingSendTarget: ChatSummary?
+    @State private var sendPreviewPresentation: MaterialSendPresentation?
     @State private var stagedSendItems: [StagedSendMedia] = []
-    @State private var showSendPreview = false
-    @State private var galleryItems: [GalleryMediaItem] = []
-    @State private var galleryInitialIndex = 0
-    @State private var showGallery = false
-    @State private var previewVideoURL: URL?
-    @State private var previewQuickLookURL: URL?
+    @State private var galleryPresentation: MediaGalleryPresentation?
+    @State private var previewVideoPresentation: MediaFilePresentation?
+    @State private var previewQuickLookPresentation: MediaFilePresentation?
     @State private var loadingPreviewId: String?
 
     private var visibleGroups: [LibraryGroupItem] {
@@ -631,47 +633,45 @@ struct MaterialsManagerView: View {
         .sheet(item: $sendingMaterial) { mat in
             CustomerTargetPickerSheet(title: "选择客户发送素材") { target in
                 sendingMaterial = nil
-                pendingSendTarget = target
                 stagedSendItems = [StagedSendMedia(source: .material(mat), caption: mat.caption)]
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
-                    showSendPreview = true
+                    sendPreviewPresentation = MaterialSendPresentation(target: target)
                 }
             }
         }
-        .fullScreenCover(isPresented: $showSendPreview) {
-            if let target = pendingSendTarget {
-                MediaSendPreviewSheet(
-                    recipientName: target.name,
-                    targetLanguage: target.effectiveTargetLanguage,
-                    stagedItems: $stagedSendItems,
-                    onSend: { items in
-                        showSendPreview = false
-                        stagedSendItems = []
-                        let acc = target.account
-                        let cid = target.chatId
-                        let targetName = target.name
-                        appState.runOnlineSync("发送素材") {
-                            for item in items {
-                                if case let .material(mat) = item.source {
-                                    try await appState.api.sendMaterial(
-                                        account: acc,
-                                        to: cid,
-                                        materialId: mat.id,
-                                        caption: item.caption.trimmingCharacters(in: .whitespacesAndNewlines)
-                                    )
-                                }
+        .fullScreenCover(item: $sendPreviewPresentation) { pres in
+            let target = pres.target
+            MediaSendPreviewSheet(
+                recipientName: target.name,
+                targetLanguage: target.effectiveTargetLanguage,
+                stagedItems: $stagedSendItems,
+                onSend: { items in
+                    sendPreviewPresentation = nil
+                    stagedSendItems = []
+                    let acc = target.account
+                    let cid = target.chatId
+                    let targetName = target.name
+                    appState.runOnlineSync("发送素材") {
+                        for item in items {
+                            if case let .material(mat) = item.source {
+                                try await appState.api.sendMaterial(
+                                    account: acc,
+                                    to: cid,
+                                    materialId: mat.id,
+                                    caption: item.caption.trimmingCharacters(in: .whitespacesAndNewlines)
+                                )
                             }
-                            await appState.refreshAllChats()
                         }
-                        appState.showToast("已发送素材给 \(targetName)")
-                        appState.openChatFromPush(cid)
-                    },
-                    onCancel: {
-                        showSendPreview = false
-                        stagedSendItems = []
+                        await appState.refreshAllChats()
                     }
-                )
-            }
+                    appState.showToast("已发送素材给 \(targetName)")
+                    appState.openChatFromPush(cid)
+                },
+                onCancel: {
+                    sendPreviewPresentation = nil
+                    stagedSendItems = []
+                }
+            )
         }
         .alert("新建素材分组", isPresented: $showCreateGroupAlert) {
             TextField("输入分组名称（如：产品实拍）", text: $newGroupName)
@@ -690,21 +690,17 @@ struct MaterialsManagerView: View {
             }
             Button("取消", role: .cancel) {}
         }
-        .fullScreenCover(isPresented: $showGallery) {
-            MediaGalleryViewer(items: galleryItems, initialIndex: galleryInitialIndex) {
-                showGallery = false
+        .fullScreenCover(item: $galleryPresentation) { pres in
+            MediaGalleryViewer(items: pres.items, initialIndex: pres.initialIndex) {
+                galleryPresentation = nil
             }
         }
-        .fullScreenCover(isPresented: Binding(get: { previewVideoURL != nil }, set: { if !$0 { previewVideoURL = nil } })) {
-            if let u = previewVideoURL {
-                NativeVideoPlayerSheet(videoURL: u) { previewVideoURL = nil }
-            }
+        .fullScreenCover(item: $previewVideoPresentation) { pres in
+            NativeVideoPlayerSheet(videoURL: pres.url) { previewVideoPresentation = nil }
         }
-        .sheet(isPresented: Binding(get: { previewQuickLookURL != nil }, set: { if !$0 { previewQuickLookURL = nil } })) {
-            if let u = previewQuickLookURL {
-                NativeQuickLookPreview(fileURL: u) { previewQuickLookURL = nil }
-                    .ignoresSafeArea()
-            }
+        .sheet(item: $previewQuickLookPresentation) { pres in
+            NativeQuickLookPreview(fileURL: pres.url) { previewQuickLookPresentation = nil }
+                .ignoresSafeArea()
         }
     }
 
@@ -729,9 +725,9 @@ struct MaterialsManagerView: View {
     private func openMaterialPreview(_ mat: MaterialAssetItem) {
         if mat.kind == "image" {
             let visual = filteredMaterials.filter { $0.kind == "image" || $0.kind == "video" }
-            galleryItems = visual.map { GalleryMediaItem.fromMaterial($0) }
-            galleryInitialIndex = visual.firstIndex(where: { $0.id == mat.id }) ?? 0
-            showGallery = true
+            let gItems = visual.map { GalleryMediaItem.fromMaterial($0) }
+            let startIdx = visual.firstIndex(where: { $0.id == mat.id }) ?? 0
+            galleryPresentation = MediaGalleryPresentation(items: gItems, initialIndex: startIdx)
             return
         }
         guard loadingPreviewId == nil else { return }
@@ -748,9 +744,10 @@ struct MaterialsManagerView: View {
                     try await api.fetchMaterialFileWithMeta(materialId: mat.id, thumb: false)
                 }
                 if mat.kind == "video" {
-                    previewVideoURL = cached.fileURL
+                    previewVideoPresentation = MediaFilePresentation(url: cached.fileURL)
                 } else {
-                    previewQuickLookURL = await MediaDiskCache.shared.exportShareableCopy(of: cached, displayName: mat.fileName)
+                    let exported = await MediaDiskCache.shared.exportShareableCopy(of: cached, displayName: mat.fileName)
+                    previewQuickLookPresentation = MediaFilePresentation(url: exported)
                 }
             } catch {
                 appState.showToast("素材加载失败：\(error.localizedDescription)")

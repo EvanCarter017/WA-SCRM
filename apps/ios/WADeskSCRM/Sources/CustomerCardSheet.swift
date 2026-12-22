@@ -32,10 +32,8 @@ struct CustomerCardSheet: View {
     @State private var showScheduleFollowup = false
     @State private var showCloseEngagement = false
     @State private var completingTask: FollowupTask?
-    @State private var galleryItems: [GalleryMediaItem] = []
-    @State private var galleryInitialIndex = 0
-    @State private var showGallery = false
-    @State private var quickLookURL: URL?
+    @State private var galleryPresentation: MediaGalleryPresentation?
+    @State private var quickLookPresentation: MediaFilePresentation?
     @State private var loadingDocId: String?
 
     // Order form (1:1 PRODUCT.md #10: pinned at bottom of Orders tab!)
@@ -131,19 +129,17 @@ struct CustomerCardSheet: View {
             .sheet(item: $completingTask) { t in
                 CompleteFollowupLoopSheet(chat: currentChat, task: t)
             }
-            .fullScreenCover(isPresented: $showGallery) {
+            .fullScreenCover(item: $galleryPresentation) { pres in
                 MediaGalleryViewer(
-                    items: galleryItems,
-                    initialIndex: galleryInitialIndex
+                    items: pres.items,
+                    initialIndex: pres.initialIndex
                 ) {
-                    showGallery = false
+                    galleryPresentation = nil
                 }
             }
-            .sheet(isPresented: Binding(get: { quickLookURL != nil }, set: { if !$0 { quickLookURL = nil } })) {
-                if let url = quickLookURL {
-                    NativeQuickLookPreview(fileURL: url) { quickLookURL = nil }
-                        .ignoresSafeArea()
-                }
+            .sheet(item: $quickLookPresentation) { pres in
+                NativeQuickLookPreview(fileURL: pres.url) { quickLookPresentation = nil }
+                    .ignoresSafeArea()
             }
         }
     }
@@ -291,10 +287,16 @@ struct CustomerCardSheet: View {
                         if currentChat.tags.isEmpty {
                             Text("点击添加").font(.caption).foregroundStyle(.secondary)
                         } else {
-                            Text(currentChat.tags.map { appState.mockStore.tagName(for: $0) }.joined(separator: "、"))
-                                .font(.caption)
-                                .foregroundStyle(WADeskTheme.primaryBlue)
-                                .lineLimit(1)
+                            HStack(spacing: 4) {
+                                ForEach(currentChat.tags.prefix(3), id: \.self) { tid in
+                                    CustomerTagPillView(tagId: tid, compact: true)
+                                }
+                                if currentChat.tags.count > 3 {
+                                    Text("+\(currentChat.tags.count - 3)")
+                                        .font(.caption2.weight(.semibold).monospacedDigit())
+                                        .foregroundStyle(.secondary)
+                                }
+                            }
                         }
                         Image(systemName: "chevron.right").font(.caption2).foregroundStyle(.tertiary)
                     }
@@ -372,9 +374,8 @@ struct CustomerCardSheet: View {
                             LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 6), count: 3), spacing: 6) {
                                 ForEach(Array(items.enumerated()), id: \.element.id) { idx, m in
                                     Button {
-                                        galleryItems = items.map { GalleryMediaItem.fromChatMessage($0, chatName: currentChat.name, activeAccount: currentChat.account) }
-                                        galleryInitialIndex = idx
-                                        showGallery = true
+                                        let gItems = items.map { GalleryMediaItem.fromChatMessage($0, chatName: currentChat.name, activeAccount: currentChat.account) }
+                                        galleryPresentation = MediaGalleryPresentation(items: gItems, initialIndex: idx)
                                     } label: {
                                         CustomerMediaGridTile(message: m)
                                     }
@@ -779,7 +780,8 @@ struct CustomerCardSheet: View {
             ) {
                 try await api.fetchChatMediaWithMeta(account: mediaAcc, chatId: mediaChat, messageId: waId)
             }
-            quickLookURL = await MediaDiskCache.shared.exportShareableCopy(of: cached, displayName: name)
+            let exported = await MediaDiskCache.shared.exportShareableCopy(of: cached, displayName: name)
+            quickLookPresentation = MediaFilePresentation(url: exported)
         } catch {
             appState.showToast("文档加载失败")
         }

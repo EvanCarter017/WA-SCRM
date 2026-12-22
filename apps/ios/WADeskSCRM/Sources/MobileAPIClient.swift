@@ -668,19 +668,19 @@ public actor MobileAPIClient {
 
         public init(from decoder: Decoder) throws {
             let c = try decoder.container(keyedBy: CodingKeys.self)
-            site = try c.decodeIfPresent(String.self, forKey: .site) ?? ""
-            docVersion = try c.decodeIfPresent(Int.self, forKey: .docVersion) ?? 0
-            accounts = try c.decodeIfPresent([WAAccountStatus].self, forKey: .accounts) ?? []
-            tags = try c.decodeIfPresent([CustomerTagDef].self, forKey: .tags) ?? []
-            chatGroups = try c.decodeIfPresent([ChatGroupDef].self, forKey: .chatGroups) ?? []
-            tasksByCustomer = try c.decodeIfPresent([String: [FollowupTask]].self, forKey: .tasksByCustomer) ?? [:]
-            ordersByCustomer = try c.decodeIfPresent([String: [CustomerOrder]].self, forKey: .ordersByCustomer) ?? [:]
-            activitiesByCustomer = try c.decodeIfPresent([String: [ActivityLogEntry]].self, forKey: .activitiesByCustomer) ?? [:]
-            notesByChat = try c.decodeIfPresent([String: String].self, forKey: .notesByChat) ?? [:]
-            countryByChat = try c.decodeIfPresent([String: String].self, forKey: .countryByChat) ?? [:]
-            personas = try c.decodeIfPresent([AIPersonaItem].self, forKey: .personas) ?? []
-            defaultPersonaId = try c.decodeIfPresent(String.self, forKey: .defaultPersonaId) ?? ""
-            repNamesByAccount = try c.decodeIfPresent([String: String].self, forKey: .repNamesByAccount) ?? [:]
+            site = (try? c.decodeIfPresent(String.self, forKey: .site)) ?? ""
+            docVersion = (try? c.decodeIfPresent(Int.self, forKey: .docVersion)) ?? 0
+            accounts = (try? c.decodeIfPresent([WAAccountStatus].self, forKey: .accounts)) ?? []
+            tags = (try? c.decodeIfPresent([CustomerTagDef].self, forKey: .tags)) ?? []
+            chatGroups = (try? c.decodeIfPresent([ChatGroupDef].self, forKey: .chatGroups)) ?? []
+            tasksByCustomer = (try? c.decodeIfPresent([String: [FollowupTask]].self, forKey: .tasksByCustomer)) ?? [:]
+            ordersByCustomer = (try? c.decodeIfPresent([String: [CustomerOrder]].self, forKey: .ordersByCustomer)) ?? [:]
+            activitiesByCustomer = (try? c.decodeIfPresent([String: [ActivityLogEntry]].self, forKey: .activitiesByCustomer)) ?? [:]
+            notesByChat = (try? c.decodeIfPresent([String: String].self, forKey: .notesByChat)) ?? [:]
+            countryByChat = (try? c.decodeIfPresent([String: String].self, forKey: .countryByChat)) ?? [:]
+            personas = (try? c.decodeIfPresent([AIPersonaItem].self, forKey: .personas)) ?? []
+            defaultPersonaId = (try? c.decodeIfPresent(String.self, forKey: .defaultPersonaId)) ?? ""
+            repNamesByAccount = (try? c.decodeIfPresent([String: String].self, forKey: .repNamesByAccount)) ?? [:]
         }
     }
 
@@ -705,10 +705,10 @@ public actor MobileAPIClient {
 
         public init(from decoder: Decoder) throws {
             let c = try decoder.container(keyedBy: CodingKeys.self)
-            version = try c.decodeIfPresent(Int.self, forKey: .version) ?? 0
-            personas = try c.decodeIfPresent([AIPersonaItem].self, forKey: .personas) ?? []
-            defaultPersona = try c.decodeIfPresent(String.self, forKey: .defaultPersona) ?? ""
-            tagGroups = try c.decodeIfPresent([SharedTagGroupRaw].self, forKey: .tagGroups) ?? []
+            version = (try? c.decodeIfPresent(Int.self, forKey: .version)) ?? 0
+            personas = (try? c.decodeIfPresent([AIPersonaItem].self, forKey: .personas)) ?? []
+            defaultPersona = (try? c.decodeIfPresent(String.self, forKey: .defaultPersona)) ?? ""
+            tagGroups = (try? c.decodeIfPresent([SharedTagGroupRaw].self, forKey: .tagGroups)) ?? []
         }
     }
 
@@ -721,9 +721,11 @@ public actor MobileAPIClient {
     }
 
     public func updateWorkspaceMeta(
+        createTagId: String? = nil,
         createTagName: String? = nil,
         createTagColor: String? = nil,
         deleteTagId: String? = nil,
+        createChatGroupId: String? = nil,
         createChatGroupName: String? = nil,
         createChatGroupColor: String? = nil,
         deleteChatGroupId: String? = nil,
@@ -731,8 +733,8 @@ public actor MobileAPIClient {
         repName: String? = nil,
         defaultPersonaId: String? = nil
     ) async throws {
-        struct TagCreate: Encodable { let name: String; let color: String }
-        struct GroupCreate: Encodable { let name: String; let color: String }
+        struct TagCreate: Encodable { let id: String?; let name: String; let color: String }
+        struct GroupCreate: Encodable { let id: String?; let name: String; let color: String }
         struct RepSet: Encodable { let account: String; let repName: String }
         struct Payload: Encodable {
             let createTag: TagCreate?
@@ -743,8 +745,8 @@ public actor MobileAPIClient {
             let defaultPersonaId: String?
         }
         struct AnyResp: Decodable {}
-        let tagObj = createTagName.map { TagCreate(name: $0, color: createTagColor ?? "blue") }
-        let grpObj = createChatGroupName.map { GroupCreate(name: $0, color: createChatGroupColor ?? "blue") }
+        let tagObj = createTagName.map { TagCreate(id: createTagId, name: $0, color: createTagColor ?? "blue") }
+        let grpObj = createChatGroupName.map { GroupCreate(id: createChatGroupId, name: $0, color: createChatGroupColor ?? "blue") }
         let repObj = repAccount.map { RepSet(account: $0, repName: repName ?? "") }
         let _: AnyResp = try await request(
             method: "POST",
@@ -1146,6 +1148,251 @@ public actor MobileAPIClient {
             path: "/api/crm/catalog/sync",
             body: Payload(force: force, storeId: storeId),
             authenticated: true
+        )
+    }
+
+    // MARK: - System Notifications Center (/api/crm/notifications)
+
+    public func fetchNotifications(status: String = "pending", limit: Int = 60, timeout: TimeInterval = 20) async throws -> CRMNotificationsResponse {
+        try await request(
+            method: "GET",
+            path: "/api/crm/notifications",
+            query: [
+                URLQueryItem(name: "status", value: status),
+                URLQueryItem(name: "limit", value: String(limit)),
+            ],
+            authenticated: true,
+            timeout: timeout
+        )
+    }
+
+    public func actOnNotification(id: String, action: String) async throws -> CRMNotificationActionResponse {
+        struct Payload: Encodable { let action: String }
+        let encoded = id.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? id
+        return try await request(
+            method: "POST",
+            path: "/api/crm/notifications/\(encoded)/action",
+            body: Payload(action: action),
+            authenticated: true
+        )
+    }
+
+    // MARK: - Email Management Workbench (/api/crm/emails/*)
+
+    public func fetchEmailThreads(
+        filter: String = "all",
+        storeId: String = "",
+        query: String = "",
+        limit: Int = 60,
+        offset: Int = 0,
+        timeout: TimeInterval = 20
+    ) async throws -> EmailThreadsResponse {
+        var items = [
+            URLQueryItem(name: "filter", value: filter),
+            URLQueryItem(name: "limit", value: String(limit)),
+            URLQueryItem(name: "offset", value: String(offset)),
+        ]
+        if !storeId.isEmpty && storeId != "all" {
+            items.append(URLQueryItem(name: "storeId", value: storeId))
+        }
+        let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !q.isEmpty {
+            items.append(URLQueryItem(name: "q", value: q))
+        }
+        return try await request(
+            method: "GET",
+            path: "/api/crm/emails/threads",
+            query: items,
+            authenticated: true,
+            timeout: timeout
+        )
+    }
+
+    public func fetchEmailThreadDetail(threadId: String, markRead: Bool = true) async throws -> EmailThreadDetailResponse {
+        let encoded = threadId.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? threadId
+        return try await request(
+            method: "GET",
+            path: "/api/crm/emails/threads/\(encoded)",
+            query: [URLQueryItem(name: "markRead", value: markRead ? "1" : "0")],
+            authenticated: true
+        )
+    }
+
+    public func sendCustomerEmail(
+        customerId: String,
+        storeId: String,
+        toEmail: String,
+        subject: String,
+        text: String,
+        threadId: String? = nil,
+        resolveByEmail: Bool = false,
+        agentEnglishName: String? = nil,
+        senderPrefix: String? = nil,
+        attachments: [EmailOutboundAttachment] = []
+    ) async throws -> EmailSendResponse {
+        struct Payload: Encodable {
+            let storeId: String
+            let toEmail: String
+            let subject: String
+            let text: String
+            let threadId: String?
+            let resolveByEmail: Bool?
+            let agentEnglishName: String?
+            let senderPrefix: String?
+            let attachments: [EmailOutboundAttachment]?
+        }
+        let targetCustomer = customerId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "__resolve__" : customerId
+        let encoded = targetCustomer.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? targetCustomer
+        let payload = Payload(
+            storeId: storeId,
+            toEmail: toEmail,
+            subject: subject,
+            text: text,
+            threadId: threadId?.isEmpty == false ? threadId : nil,
+            resolveByEmail: resolveByEmail ? true : nil,
+            agentEnglishName: agentEnglishName?.isEmpty == false ? agentEnglishName : nil,
+            senderPrefix: senderPrefix?.isEmpty == false ? senderPrefix : nil,
+            attachments: attachments.isEmpty ? nil : attachments
+        )
+        let bodyData = try JSONEncoder().encode(payload)
+        let req = try buildURLRequest(
+            method: "POST",
+            path: "/api/crm/customers/\(encoded)/emails/send",
+            bodyData: bodyData,
+            authenticated: true,
+            timeout: 60
+        )
+        return try await execute(req)
+    }
+
+    public func translateEmailMessage(messageId: String, to targetLang: String = "中文", force: Bool = false) async throws -> EmailTranslateResponse {
+        struct Payload: Encodable { let to: String; let force: Bool }
+        let encoded = messageId.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? messageId
+        return try await request(
+            method: "POST",
+            path: "/api/crm/emails/messages/\(encoded)/translate",
+            body: Payload(to: targetLang, force: force),
+            authenticated: true
+        )
+    }
+
+    public func markEmailThreadRead(threadId: String, unread: Bool) async throws {
+        struct Payload: Encodable { let unread: Bool }
+        struct AnyResp: Decodable {}
+        let encoded = threadId.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? threadId
+        let _: AnyResp = try await request(
+            method: "POST",
+            path: "/api/crm/emails/threads/\(encoded)/read",
+            body: Payload(unread: unread),
+            authenticated: true
+        )
+    }
+
+    public func markEmailThreadAwaiting(threadId: String, awaiting: Bool) async throws {
+        struct Payload: Encodable { let awaiting: Bool }
+        struct AnyResp: Decodable {}
+        let encoded = threadId.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? threadId
+        let _: AnyResp = try await request(
+            method: "POST",
+            path: "/api/crm/emails/threads/\(encoded)/awaiting",
+            body: Payload(awaiting: awaiting),
+            authenticated: true
+        )
+    }
+
+    public func markEmailThreadAsSpam(threadId: String, blockDomain: Bool, reason: String) async throws {
+        struct Payload: Encodable { let blockDomain: Bool; let reason: String }
+        struct AnyResp: Decodable {}
+        let encoded = threadId.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? threadId
+        let _: AnyResp = try await request(
+            method: "POST",
+            path: "/api/crm/emails/threads/\(encoded)/mark-spam",
+            body: Payload(blockDomain: blockDomain, reason: reason),
+            authenticated: true
+        )
+    }
+
+    public func deleteEmailThread(threadId: String) async throws {
+        struct AnyResp: Decodable {}
+        let encoded = threadId.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? threadId
+        let _: AnyResp = try await request(
+            method: "DELETE",
+            path: "/api/crm/emails/threads/\(encoded)",
+            authenticated: true
+        )
+    }
+
+    public func setEmailSuppression(
+        email: String,
+        customerId: String,
+        threadId: String,
+        storeId: String,
+        suppressed: Bool,
+        reason: String
+    ) async throws {
+        struct Payload: Encodable {
+            let email: String
+            let customerId: String
+            let threadId: String
+            let storeId: String
+            let suppressed: Bool
+            let reason: String
+        }
+        struct AnyResp: Decodable {}
+        let _: AnyResp = try await request(
+            method: "POST",
+            path: "/api/crm/emails/suppression",
+            body: Payload(
+                email: email,
+                customerId: customerId,
+                threadId: threadId,
+                storeId: storeId,
+                suppressed: suppressed,
+                reason: reason
+            ),
+            authenticated: true
+        )
+    }
+
+    public func fetchBlockedEmails(limit: Int = 80) async throws -> EmailBlockedResponse {
+        try await request(
+            method: "GET",
+            path: "/api/crm/emails/blocked",
+            query: [URLQueryItem(name: "limit", value: String(limit))],
+            authenticated: true
+        )
+    }
+
+    public func removeEmailBlocklistEntry(id: String) async throws {
+        struct AnyResp: Decodable {}
+        let encoded = id.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? id
+        let _: AnyResp = try await request(
+            method: "DELETE",
+            path: "/api/crm/emails/blocklist/\(encoded)",
+            authenticated: true
+        )
+    }
+
+    public func fetchEmailAttachmentWithMeta(attachmentId: String, inline: Bool = false) async throws -> DownloadedMediaPayload {
+        let encoded = attachmentId.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? attachmentId
+        let req = try buildURLRequest(
+            method: "GET",
+            path: "/api/crm/emails/attachments/\(encoded)",
+            query: inline ? [URLQueryItem(name: "inline", value: "1")] : [],
+            authenticated: true,
+            accept: "*/*",
+            timeout: 60
+        )
+        let (data, response) = try await session.data(for: req)
+        guard let http = response as? HTTPURLResponse, (200 ..< 300).contains(http.statusCode) else {
+            throw MobileAPIError.httpStatus((response as? HTTPURLResponse)?.statusCode ?? 0, "附件下载失败")
+        }
+        let ct = http.value(forHTTPHeaderField: "Content-Type") ?? ""
+        let disp = http.value(forHTTPHeaderField: "Content-Disposition") ?? ""
+        return DownloadedMediaPayload(
+            data: data,
+            contentType: ct.split(separator: ";").first.map { String($0).trimmingCharacters(in: .whitespacesAndNewlines).lowercased() } ?? "",
+            suggestedFilename: Self.parseContentDispositionFilename(disp)
         )
     }
 

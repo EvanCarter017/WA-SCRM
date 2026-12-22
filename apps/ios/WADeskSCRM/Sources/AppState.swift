@@ -61,8 +61,26 @@ final class AppState {
     // AI Ghost Bubbles per chat (1:1 with fidelity-ai.js aiCandidates Map)
     var ghostBatchesByChat: [String: AIGhostBatch] = [:]
 
+    // System Notifications Center (placed inside 工作台)
+    var crmNotificationsPending: [CRMNotificationItem] = []
+    var crmNotificationsAll: [CRMNotificationItem] = []
+    var crmNotifPendingCount: Int = 0
+    var crmNotifLoading: Bool = false
+    var crmNotifError: String?
+
+    // Email Management Workbench (dedicated 邮件 Tab)
+    var emailThreads: [EmailThreadSummary] = []
+    var emailCounts: EmailCounts = .empty
+    var emailChannels: [EmailChannelInfo] = []
+    var emailGlobalPolicy: EmailGlobalPolicy = .default
+    var emailFilter: String = "all" // all | awaiting | unread | sent | suppressed
+    var emailStoreFilter: String = "all"
+    var emailLoading: Bool = false
+    var emailError: String?
+    var pendingDeepLinkEmailThreadId: String?
+
     // Navigation & overlays
-    var selectedTab: Int = 0 // 0=会话, 1=群聊, 2=跟进, 3=工作台
+    var selectedTab: Int = 0 // 0=会话, 1=群聊, 2=邮件, 3=跟进, 4=工作台
     var pendingDeepLinkChatId: String?
     var pendingComposerDraftByChat: [String: String] = [:]
     var followupFocusCustomerId: String?
@@ -157,14 +175,16 @@ final class AppState {
     }
 
     /// Hydrates workspace metadata (tags, groups, accounts, shared personas, scripts, materials) first
-    /// alongside live WA status, catalog snapshot, and complete direct/archived/group chats.
+    /// alongside live WA status, catalog snapshot, complete chats, notifications, and email inbox.
     private func hydrateAllOnlineData() async {
         guard session != nil else { return }
         async let wsTask: Void = syncOnlineWorkspace()
         async let waTask: Void = refreshWAStatus()
         async let catTask: Void = syncCatalog(force: false)
         async let chatsTask: Void = refreshAllChats()
-        _ = await (wsTask, waTask, catTask, chatsTask)
+        async let notifTask: Void = refreshNotifications(status: "pending", silent: true)
+        async let emailTask: Void = refreshEmailThreads(silent: true)
+        _ = await (wsTask, waTask, catTask, chatsTask, notifTask, emailTask)
         syncFromMockStore()
     }
 
@@ -209,6 +229,20 @@ final class AppState {
         activityLogs = []
         waAccounts = []
         ghostBatchesByChat = [:]
+        crmNotificationsPending = []
+        crmNotificationsAll = []
+        crmNotifPendingCount = 0
+        crmNotifLoading = false
+        crmNotifError = nil
+        emailThreads = []
+        emailCounts = .empty
+        emailChannels = []
+        emailGlobalPolicy = .default
+        emailFilter = "all"
+        emailStoreFilter = "all"
+        emailLoading = false
+        emailError = nil
+        pendingDeepLinkEmailThreadId = nil
         directUnreadCount = 0
         groupUnreadCount = 0
         pushRegistered = false
@@ -233,6 +267,9 @@ final class AppState {
         if let chatAccs = bundle.direct.accounts, !chatAccs.isEmpty {
             configuredAccounts = chatAccs
             rebuildMergedAccounts(notify: false)
+        }
+        if let chatTags = bundle.direct.tags, !chatTags.isEmpty {
+            mockStore.mergeOnlineTags(chatTags)
         }
 
         mockStore.hydrateOnlineChats(
@@ -300,7 +337,11 @@ final class AppState {
     /// 2. Enforces a short cosmetic floor (default 450ms) BEFORE committing the single atomic state update,
     ///    preventing UIKit's `UIRefreshControl` from getting stuck halfway when fast (<200ms) responses end mid-bounce.
     /// 3. Bounds each request to 12s so flaky mobile networks can never freeze the spinner indefinitely.
-    func pullToRefreshChats(minimumDuration: Duration = .milliseconds(450), timeout: TimeInterval = 12) async {
+    func pullToRefreshChats(
+        minimumDuration: Duration = .milliseconds(450),
+        timeout: TimeInterval = 12,
+        refreshWorkspaceMeta: Bool = false
+    ) async {
         guard session != nil else { return }
         let clock = ContinuousClock()
         let started = clock.now
@@ -335,6 +376,13 @@ final class AppState {
             switch outcome {
             case let .success(bundle):
                 applyFetchedChatsBundle(bundle, search: "")
+                if refreshWorkspaceMeta {
+                    Task { @MainActor [weak self] in
+                        guard let self else { return }
+                        await self.syncOnlineWorkspace()
+                        await self.refreshNotifications(status: "pending", silent: true)
+                    }
+                }
             case .unauthorized:
                 await logout()
             case let .failure(msg):
@@ -666,11 +714,175 @@ final class AppState {
         }
     }
 
+    // MARK: - System Notifications & Email Workbench Sync
+
+    func refreshNotifications(status: String = "pending", silent: Bool = false) async {
+        guard session != nil else { return }
+        if !silent {
+            crmNotifLoading = true
+            crmNotifError = nil
+        }
+        defer {
+            if !silent { crmNotifLoading = false }
+        }
+        do {
+            let res = try await api.fetchNotifications(status: status, limit: 80)
+            crmNotifPendingCount = res.pendingCount
+            if status == "all" {
+                crmNotificationsAll = res.items
+                crmNotificationsPending = res.items.filter(\.isPending)
+            } else {
+                crmNotificationsPending = res.items
+            }
+            crmNotifError = nil
+        } catch let MobileAPIError.httpStatus(code, _) where code == 401 {
+            await logout()
+        } catch {
+            if !silent && !Self.isCancellationError(error) {
+                crmNotifError = error.localizedDescription
+            }
+        }
+    }
+
+    func actOnNotification(id: String, action: String) async {
+        guard session != nil else { return }
+        do {
+            let res = try await api.actOnNotification(id: id, action: action)
+            crmNotificationsPending.removeAll { $0.id == id }
+            crmNotifPendingCount = max(0, crmNotifPendingCount - 1)
+            if action == "approve", let up = res.upgraded, let to = up.toTier, !to.isEmpty {
+                showToast("已审批升级至 \(to) 级")
+            } else if action == "dismiss" {
+                showToast("已忽略该通知")
+            } else {
+                showToast("已标为已读")
+            }
+            await refreshNotifications(status: "all", silent: true)
+            if action == "approve" {
+                await refreshAllChats()
+            }
+        } catch {
+            showToast("操作失败：\(error.localizedDescription)")
+        }
+    }
+
+    func refreshEmailThreads(
+        filter: String? = nil,
+        storeId: String? = nil,
+        query: String = "",
+        silent: Bool = false,
+        timeout: TimeInterval = 20
+    ) async {
+        guard session != nil else { return }
+        let targetFilter = filter ?? emailFilter
+        let targetStore = storeId ?? emailStoreFilter
+        if !silent {
+            emailLoading = true
+            emailError = nil
+        }
+        defer {
+            if !silent { emailLoading = false }
+        }
+        do {
+            let res = try await api.fetchEmailThreads(
+                filter: targetFilter,
+                storeId: targetStore == "all" ? "" : targetStore,
+                query: query,
+                limit: 80,
+                offset: 0,
+                timeout: timeout
+            )
+            emailThreads = res.items
+            emailCounts = res.counts
+            if !res.availableChannels.isEmpty {
+                emailChannels = res.availableChannels
+            }
+            emailGlobalPolicy = res.globalPolicy
+            emailError = nil
+        } catch let MobileAPIError.httpStatus(code, _) where code == 401 {
+            await logout()
+        } catch {
+            if !silent && !Self.isCancellationError(error) {
+                emailError = error.localizedDescription
+            }
+        }
+    }
+
+    func pullToRefreshEmails(query: String = "", minimumDuration: Duration = .milliseconds(420)) async {
+        guard session != nil else { return }
+        let clock = ContinuousClock()
+        let started = clock.now
+        let targetFilter = emailFilter
+        let targetStore = emailStoreFilter
+        let fetchTask = Task<Result<EmailThreadsResponse, Error>, Never> {
+            do {
+                let res = try await self.api.fetchEmailThreads(
+                    filter: targetFilter,
+                    storeId: targetStore == "all" ? "" : targetStore,
+                    query: query,
+                    limit: 80,
+                    offset: 0,
+                    timeout: 12
+                )
+                return .success(res)
+            } catch {
+                return .failure(error)
+            }
+        }
+        let result = await fetchTask.value
+        let elapsed = clock.now - started
+        if elapsed < minimumDuration {
+            try? await Task.sleep(for: minimumDuration - elapsed)
+        }
+        switch result {
+        case let .success(res):
+            emailThreads = res.items
+            emailCounts = res.counts
+            if !res.availableChannels.isEmpty {
+                emailChannels = res.availableChannels
+            }
+            emailGlobalPolicy = res.globalPolicy
+            emailError = nil
+        case let .failure(error):
+            if case let MobileAPIError.httpStatus(code, _) = error, code == 401 {
+                await logout()
+            } else if !Self.isCancellationError(error) {
+                emailError = error.localizedDescription
+                showToast("邮件刷新失败：\(error.localizedDescription)")
+            }
+        }
+    }
+
+    func openEmailThreadFromNotification(_ threadId: String) {
+        let trimmed = threadId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        pendingDeepLinkEmailThreadId = trimmed
+        selectedTab = 2
+    }
+
+    /// Finds matching local WhatsApp chat by customerId, chatId, or normalized phone digits and navigates to it.
+    func openChatForCRMCustomer(customerId: String, phone: String) -> Bool {
+        if !customerId.isEmpty, let byCid = mockStore.chat(byCustomerId: customerId) {
+            openChatFromPush(byCid.chatId)
+            return true
+        }
+        let digits = phone.filter(\.isNumber)
+        if digits.count >= 7 {
+            if let hit = mockStore.allDirectUnfiltered().first(where: {
+                $0.phone.filter(\.isNumber) == digits || $0.chatId.hasPrefix(digits)
+            }) {
+                openChatFromPush(hit.chatId)
+                return true
+            }
+        }
+        return false
+    }
+
     // MARK: - Follow-up Closed Loop Actions (1:1 Desktop)
 
     func jumpToFollowupCenter(customerId: String) {
         followupFocusCustomerId = customerId
-        selectedTab = 2
+        selectedTab = 3
     }
 
     func openDirectFilterFromDashboard(_ filter: DirectChatFilter) {

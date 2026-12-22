@@ -213,16 +213,31 @@ function createMobileApi({ dir, siteId, site, waLink = null, apnsPush = null, no
     return user;
   }
 
+  function normalizeWorkspaceTags(d) {
+    const tagGroups = Array.isArray(d?.tagGroups) ? d.tagGroups : [];
+    const tgNameById = new Map(tagGroups.filter(g => g?.id).map(g => [String(g.id), String(g.name || '我的标签')]));
+    return (Array.isArray(d?.tags) ? d.tags : [])
+      .filter(t => t && t.id)
+      .map(t => ({
+        id: String(t.id),
+        name: String(t.name || t.id),
+        color: String(t.color || 'blue'),
+        groupName: tgNameById.get(String(t.group || '')) || String(t.groupName || '我的标签'),
+        shared: Boolean(t.shared || t.scope === 'shared'),
+      }));
+  }
+
   // Merge site doc (customers/messages/tasks) with any newer OpenWA events after waCursor so mobile stays
   // completely real-time even when the employee's PC browser is closed.
   async function loadMergedProjection(user) {
     const vm = piiGuard.getEffectiveViewerMode(dir, user);
-    const docSnap = await site.readDocInternal(['customers', 'messages', 'tasks', 'waCursor', 'accounts']);
+    const docSnap = await site.readDocInternal(['customers', 'messages', 'tasks', 'waCursor', 'accounts', 'tags', 'tagGroups']);
     const d = docSnap?.data || {};
     const customers = Array.isArray(d.customers) ? d.customers : [];
     const messagesMap = d.messages && typeof d.messages === 'object' ? d.messages : {};
     const tasks = Array.isArray(d.tasks) ? d.tasks : [];
     const accounts = Array.isArray(d.accounts) ? d.accounts : [];
+    const tags = normalizeWorkspaceTags(d);
     const rawCursor = Number(d.waCursor || 0);
     let lastEventSeq = rawCursor;
 
@@ -440,7 +455,7 @@ function createMobileApi({ dir, siteId, site, waLink = null, apnsPush = null, no
       }
     }
 
-    return { chatByKey, keyByWaChat, tasks, accounts, docVersion: Number(docSnap?.version || 0), lastEventSeq, vm };
+    return { chatByKey, keyByWaChat, tasks, accounts, tags, docVersion: Number(docSnap?.version || 0), lastEventSeq, vm };
   }
 
   function findChatEntry(proj, rawId) {
@@ -924,17 +939,7 @@ function createMobileApi({ dir, siteId, site, waLink = null, apnsPush = null, no
   async function readWorkspaceMeta() {
     const snap = await site.readDocInternal(['customers', 'tasks', 'tags', 'tagGroups', 'chatGroups', 'ai', 'accounts', 'activities']);
     const d = snap?.data || {};
-    const tagGroups = Array.isArray(d.tagGroups) ? d.tagGroups : [];
-    const tgNameById = new Map(tagGroups.filter(g => g?.id).map(g => [String(g.id), String(g.name || '我的标签')]));
-    const tags = (Array.isArray(d.tags) ? d.tags : [])
-      .filter(t => t && t.id)
-      .map(t => ({
-        id: String(t.id),
-        name: String(t.name || t.id),
-        color: String(t.color || 'blue'),
-        groupName: tgNameById.get(String(t.group || '')) || String(t.groupName || '我的标签'),
-        shared: Boolean(t.shared || t.scope === 'shared'),
-      }));
+    const tags = normalizeWorkspaceTags(d);
     const chatGroups = (Array.isArray(d.chatGroups) ? d.chatGroups : [])
       .filter(g => g && g.id && g.name)
       .map(g => ({ id: String(g.id), name: String(g.name), color: String(g.color || 'blue') }));
@@ -1053,23 +1058,48 @@ function createMobileApi({ dir, siteId, site, waLink = null, apnsPush = null, no
 
   async function updateWorkspaceMeta(user, body) {
     for (let attempt = 0; attempt <= 2; attempt++) {
-      const snap = await site.readDocInternal(['tags', 'chatGroups', 'ai']);
+      const snap = await site.readDocInternal(['tags', 'tagGroups', 'chatGroups', 'ai']);
       const baseVersion = Number(snap?.version || 0);
       const d = snap?.data || {};
       const setPayload = {};
+      let createdTag = null;
+      let createdChatGroup = null;
 
       if (body.createTag && typeof body.createTag === 'object') {
         const name = String(body.createTag.name || '').trim().slice(0, 40);
         if (!name) throw problem('invalid-request');
         const tags = Array.isArray(d.tags) ? [...d.tags] : [];
-        if (!tags.some(t => String(t?.name || '').toLowerCase() === name.toLowerCase())) {
-          tags.push({
-            id: `tag_${now().toString(36)}_${crypto.randomBytes(3).toString('hex')}`,
+        const existing = tags.find(t => String(t?.name || '').toLowerCase() === name.toLowerCase());
+        if (existing) {
+          createdTag = existing;
+        } else {
+          // Align with PC Web (fidelity-ui.js) which groups private tags by `tag.group === group.id`
+          const tagGroups = Array.isArray(d.tagGroups) ? [...d.tagGroups] : [];
+          const preferredGroupName = String(body.createTag.groupName || '我的标签').trim().slice(0, 40) || '我的标签';
+          let privGroup = tagGroups.find(g => g && g.id && (g.scope === 'private' || !g.shared));
+          if (!privGroup) {
+            privGroup = {
+              id: `g_${now().toString(36)}_${crypto.randomBytes(2).toString('hex')}`,
+              name: preferredGroupName,
+              owner: siteId,
+              scope: 'private',
+            };
+            tagGroups.push(privGroup);
+            setPayload.tagGroups = tagGroups;
+          }
+          const rawClientId = String(body.createTag.id || '').trim();
+          const tagId = /^tag[a-z0-9_-]{3,40}$/i.test(rawClientId) && !tags.some(t => String(t?.id) === rawClientId)
+            ? rawClientId
+            : `tag_${now().toString(36)}_${crypto.randomBytes(3).toString('hex')}`;
+          createdTag = {
+            id: tagId,
             name,
             color: String(body.createTag.color || 'blue').slice(0, 20),
-            groupName: String(body.createTag.groupName || '我的标签').slice(0, 40),
+            group: String(privGroup.id),
+            groupName: String(privGroup.name || preferredGroupName),
             shared: false,
-          });
+          };
+          tags.push(createdTag);
         }
         setPayload.tags = tags;
       }
@@ -1082,12 +1112,20 @@ function createMobileApi({ dir, siteId, site, waLink = null, apnsPush = null, no
         const name = String(body.createChatGroup.name || '').trim().slice(0, 40);
         if (!name) throw problem('invalid-request');
         const groups = Array.isArray(d.chatGroups) ? [...d.chatGroups] : [];
-        if (!groups.some(g => String(g?.name || '').toLowerCase() === name.toLowerCase())) {
-          groups.push({
-            id: `cg_${now().toString(36)}_${crypto.randomBytes(3).toString('hex')}`,
+        const existingGrp = groups.find(g => String(g?.name || '').toLowerCase() === name.toLowerCase());
+        if (existingGrp) {
+          createdChatGroup = existingGrp;
+        } else {
+          const rawGrpId = String(body.createChatGroup.id || '').trim();
+          const grpId = /^cg_[a-z0-9_-]{3,40}$/i.test(rawGrpId) && !groups.some(g => String(g?.id) === rawGrpId)
+            ? rawGrpId
+            : `cg_${now().toString(36)}_${crypto.randomBytes(3).toString('hex')}`;
+          createdChatGroup = {
+            id: grpId,
             name,
             color: String(body.createChatGroup.color || 'blue').slice(0, 20),
-          });
+          };
+          groups.push(createdChatGroup);
         }
         setPayload.chatGroups = groups;
       }
@@ -1116,7 +1154,7 @@ function createMobileApi({ dir, siteId, site, waLink = null, apnsPush = null, no
       if (!Object.keys(setPayload).length) throw problem('invalid-request');
       try {
         const saved = await site.writeDocInternal({ baseVersion, set: setPayload, by: user.username });
-        return { version: saved.version, ok: true };
+        return { version: saved.version, ok: true, createdTag, createdChatGroup };
       } catch (err) {
         if (err?.code === 'version-conflict' && attempt < 2) continue;
         throw err;
@@ -1283,6 +1321,7 @@ function createMobileApi({ dir, siteId, site, waLink = null, apnsPush = null, no
             state: String(a.linkState || a.state || 'offline'),
             restricted: Boolean(a.restricted),
           })),
+          tags: proj.tags,
           chats,
         });
       }

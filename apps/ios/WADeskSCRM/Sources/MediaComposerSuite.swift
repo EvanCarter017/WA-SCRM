@@ -368,8 +368,8 @@ struct MediaSendPreviewSheet: View {
     @State private var currentIndex: Int = 0
     @State private var materialPreviewImages: [String: UIImage] = [:]
     @State private var isTranslatingCaption = false
-    @State private var previewVideoURL: URL?
-    @State private var previewQuickLookURL: URL?
+    @State private var previewVideoPresentation: MediaFilePresentation?
+    @State private var previewQuickLookPresentation: MediaFilePresentation?
 
     private var safeIndex: Int {
         guard !stagedItems.isEmpty else { return 0 }
@@ -543,16 +543,12 @@ struct MediaSendPreviewSheet: View {
                 .background(Color.black.opacity(0.75))
             }
         }
-        .fullScreenCover(isPresented: Binding(get: { previewVideoURL != nil }, set: { if !$0 { previewVideoURL = nil } })) {
-            if let u = previewVideoURL {
-                NativeVideoPlayerSheet(videoURL: u) { previewVideoURL = nil }
-            }
+        .fullScreenCover(item: $previewVideoPresentation) { pres in
+            NativeVideoPlayerSheet(videoURL: pres.url) { previewVideoPresentation = nil }
         }
-        .sheet(isPresented: Binding(get: { previewQuickLookURL != nil }, set: { if !$0 { previewQuickLookURL = nil } })) {
-            if let u = previewQuickLookURL {
-                NativeQuickLookPreview(fileURL: u) { previewQuickLookURL = nil }
-                    .ignoresSafeArea()
-            }
+        .sheet(item: $previewQuickLookPresentation) { pres in
+            NativeQuickLookPreview(fileURL: pres.url) { previewQuickLookPresentation = nil }
+                .ignoresSafeArea()
         }
     }
 
@@ -575,7 +571,7 @@ struct MediaSendPreviewSheet: View {
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
                 }
                 Button {
-                    previewVideoURL = url
+                    previewVideoPresentation = MediaFilePresentation(url: url)
                 } label: {
                     VStack(spacing: 10) {
                         ZStack {
@@ -619,7 +615,7 @@ struct MediaSendPreviewSheet: View {
                         .foregroundStyle(.white.opacity(0.7))
                 }
                 Button {
-                    previewQuickLookURL = url
+                    previewQuickLookPresentation = MediaFilePresentation(url: url)
                 } label: {
                     Label("点此预览文件内容", systemImage: "eye.fill")
                         .font(.subheadline.weight(.semibold))

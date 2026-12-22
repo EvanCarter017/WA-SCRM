@@ -358,14 +358,32 @@ test('Mobile API end-to-end: login Bearer auth, chats/groups split, live hook ov
 
     const metaSaved = await httpReq(server, 'POST', '/api/mobile/workspace/meta', {
       headers: authHeaders,
-      body: { createTag: { name: '高客单', color: 'crimson' }, createChatGroup: { name: '重点大客', color: 'blue' }, setRepName: { account: 'wa1', repName: 'Jessica' } },
+      body: { createTag: { id: 'tag_ios_vip1', name: '高客单', color: 'crimson' }, createChatGroup: { id: 'cg_ios_vip1', name: '重点大客', color: 'blue' }, setRepName: { account: 'wa1', repName: 'Jessica' } },
     });
     assert.equal(metaSaved.status, 200);
+    assert.equal(metaSaved.json.createdTag.id, 'tag_ios_vip1');
+    assert.ok(metaSaved.json.createdTag.group, 'iOS-created tag must bind to a private tagGroup id for PC Web parity');
+    assert.equal(metaSaved.json.createdChatGroup.id, 'cg_ios_vip1');
+
+    const docAfterTag = await site.readDocInternal(['tags', 'tagGroups']);
+    assert.equal(
+      docAfterTag.data.tagGroups.some(g => g.id === metaSaved.json.createdTag.group && g.scope === 'private'),
+      true,
+      'private tagGroup must exist in site doc so PC Web renders mobile-created tags'
+    );
+
+    const chatsWithTags = await httpReq(server, 'GET', '/api/mobile/chats?tab=all', { headers: authHeaders });
+    assert.equal(chatsWithTags.status, 200);
+    assert.equal(
+      Array.isArray(chatsWithTags.json.tags) && chatsWithTags.json.tags.some(t => t.id === 'tag_ios_vip1' && t.name === '高客单' && t.color === 'crimson'),
+      true,
+      '/api/mobile/chats must include normalized tag definitions for atomic iOS hydration'
+    );
 
     const wsMeta = await httpReq(server, 'GET', '/api/mobile/workspace', { headers: authHeaders });
     assert.equal(wsMeta.status, 200);
-    assert.equal(wsMeta.json.tags.some(t => t.name === '高客单'), true);
-    assert.equal(wsMeta.json.chatGroups.some(g => g.name === '重点大客'), true);
+    assert.equal(wsMeta.json.tags.some(t => t.id === 'tag_ios_vip1' && t.name === '高客单'), true);
+    assert.equal(wsMeta.json.chatGroups.some(g => g.id === 'cg_ios_vip1' && g.name === '重点大客'), true);
     assert.equal(wsMeta.json.repNamesByAccount.wa1, 'Jessica');
     assert.equal((wsMeta.json.ordersByCustomer.c1 || []).length, 1);
     assert.equal(wsMeta.json.accounts.some(a => a.account === 'wa1'), true);

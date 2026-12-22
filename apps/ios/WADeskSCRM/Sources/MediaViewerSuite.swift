@@ -6,12 +6,40 @@ import SwiftUI
 import UIKit
 import UniformTypeIdentifiers
 
-// MARK: - Gallery Media Item Model (Chat Images/Videos + Materials + Local Images)
+// MARK: - Identifiable Modal Presentation Payloads (Prevents SwiftUI First-Open Stale-Capture Black Screen)
+
+public struct MediaFilePresentation: Identifiable, Sendable, Equatable {
+    public let id = UUID()
+    public let url: URL
+
+    public init(url: URL) {
+        self.url = url
+    }
+}
+
+struct MediaGalleryPresentation: Identifiable {
+    let id = UUID()
+    let items: [GalleryMediaItem]
+    let initialIndex: Int
+
+    init(items: [GalleryMediaItem], initialIndex: Int) {
+        self.items = items
+        self.initialIndex = Self.clampedIndex(initialIndex, count: items.count)
+    }
+
+    static func clampedIndex(_ index: Int, count: Int) -> Int {
+        guard count > 0 else { return 0 }
+        return min(max(0, index), count - 1)
+    }
+}
+
+// MARK: - Gallery Media Item Model (Chat Images/Videos + Materials + Email Attachments + Local Images)
 
 struct GalleryMediaItem: Identifiable {
     enum Source {
         case chatMessage(ChatMessage)
         case material(MaterialAssetItem)
+        case emailAttachment(EmailAttachmentItem)
         case localFile(URL, isVideo: Bool)
     }
 
@@ -49,6 +77,19 @@ struct GalleryMediaItem: Identifiable {
             caption: mat.caption,
             translation: "",
             isVideo: mat.kind == "video",
+            isLegacy: false
+        )
+    }
+
+    static func fromEmailAttachment(_ att: EmailAttachmentItem, senderTitle: String) -> GalleryMediaItem {
+        GalleryMediaItem(
+            id: "ematt_\(att.id)",
+            source: .emailAttachment(att),
+            title: att.filename,
+            subtitle: "\(senderTitle) · \(att.formattedSize)",
+            caption: "",
+            translation: "",
+            isVideo: false,
             isLegacy: false
         )
     }
@@ -111,6 +152,7 @@ final class ZoomableImageContainerView: UIView, UIScrollViewDelegate, UIGestureR
 
     private var currentImage: UIImage?
     private var lastLayoutSize: CGSize = .zero
+    private var needsImageLayout: Bool = false
     private var dragPanGesture: UIPanGestureRecognizer!
 
     override init(frame: CGRect) {
@@ -156,6 +198,11 @@ final class ZoomableImageContainerView: UIView, UIScrollViewDelegate, UIGestureR
         let hadImage = currentImage != nil
         currentImage = image
         imageView.image = image
+        if bounds.width <= 0 || bounds.height <= 0 {
+            needsImageLayout = true
+            setNeedsLayout()
+            return
+        }
         if !hadImage || scrollView.zoomScale <= 1.01 {
             resetLayout(animated: false)
         } else {
@@ -167,8 +214,9 @@ final class ZoomableImageContainerView: UIView, UIScrollViewDelegate, UIGestureR
     override func layoutSubviews() {
         super.layoutSubviews()
         scrollView.frame = bounds
-        if bounds.size != lastLayoutSize && bounds.width > 0 && bounds.height > 0 {
+        if bounds.width > 0 && bounds.height > 0 && (bounds.size != lastLayoutSize || needsImageLayout) {
             lastLayoutSize = bounds.size
+            needsImageLayout = false
             resetLayout(animated: false)
         }
     }
@@ -301,17 +349,30 @@ struct MediaGalleryViewer: View {
     var onForwardChatMessage: ((ChatMessage) -> Void)? = nil
     let onClose: () -> Void
 
-    @State private var currentIndex: Int = 0
+    @State private var currentIndex: Int
     @State private var showChrome = true
     @State private var dismissProgress: CGFloat = 0
     @State private var loadedFilesById: [String: CachedMediaFile] = [:]
     @State private var loadedImagesById: [String: UIImage] = [:]
     @State private var loadingIds: Set<String> = []
     @State private var failedIds: Set<String> = []
-    @State private var shareURL: URL?
-    @State private var activeVideoURL: URL?
+    @State private var sharePresentation: MediaFilePresentation?
+    @State private var videoPresentation: MediaFilePresentation?
     @State private var localBanner: String?
     @State private var isSaving = false
+
+    init(
+        items: [GalleryMediaItem],
+        initialIndex: Int,
+        onForwardChatMessage: ((ChatMessage) -> Void)? = nil,
+        onClose: @escaping () -> Void
+    ) {
+        self.items = items
+        self.initialIndex = MediaGalleryPresentation.clampedIndex(initialIndex, count: items.count)
+        self.onForwardChatMessage = onForwardChatMessage
+        self.onClose = onClose
+        _currentIndex = State(initialValue: MediaGalleryPresentation.clampedIndex(initialIndex, count: items.count))
+    }
 
     private var currentItem: GalleryMediaItem? {
         guard !items.isEmpty else { return nil }
@@ -363,28 +424,17 @@ struct MediaGalleryViewer: View {
         }
         .statusBarHidden(!showChrome)
         .onAppear {
-            currentIndex = min(max(0, initialIndex), max(0, items.count - 1))
             prefetchAround(index: currentIndex)
         }
         .onChange(of: currentIndex) { _, newIdx in
             prefetchAround(index: newIdx)
         }
-        .sheet(isPresented: Binding(
-            get: { shareURL != nil },
-            set: { if !$0 { shareURL = nil } }
-        )) {
-            if let url = shareURL {
-                SystemShareSheet(items: [url])
-            }
+        .sheet(item: $sharePresentation) { pres in
+            SystemShareSheet(items: [pres.url])
         }
-        .fullScreenCover(isPresented: Binding(
-            get: { activeVideoURL != nil },
-            set: { if !$0 { activeVideoURL = nil } }
-        )) {
-            if let url = activeVideoURL {
-                NativeVideoPlayerSheet(videoURL: url) {
-                    activeVideoURL = nil
-                }
+        .fullScreenCover(item: $videoPresentation) { pres in
+            NativeVideoPlayerSheet(videoURL: pres.url) {
+                videoPresentation = nil
             }
         }
     }
@@ -463,12 +513,12 @@ struct MediaGalleryViewer: View {
             }
             Button {
                 if let cached = loadedFilesById[item.id] {
-                    activeVideoURL = cached.fileURL
+                    videoPresentation = MediaFilePresentation(url: cached.fileURL)
                 } else {
                     Task {
                         await loadItem(item)
                         if let cached = loadedFilesById[item.id] {
-                            activeVideoURL = cached.fileURL
+                            videoPresentation = MediaFilePresentation(url: cached.fileURL)
                         }
                     }
                 }
@@ -694,6 +744,32 @@ struct MediaGalleryViewer: View {
                 }
             }
 
+        case let .emailAttachment(att):
+            let diskKey = "em_att_\(att.id)"
+            let api = appState.api
+            do {
+                let cached = try await MediaDiskCache.shared.fetchOrCache(
+                    cacheKey: diskKey,
+                    fallbackFileName: att.filename,
+                    fallbackMime: att.contentType
+                ) {
+                    try await api.fetchEmailAttachmentWithMeta(attachmentId: att.id, inline: true)
+                }
+                loadedFilesById[item.id] = cached
+                let fullImg = await Task.detached(priority: .userInitiated) {
+                    MediaPreviewHelper.loadFullResolutionImage(at: cached.fileURL)
+                }.value
+                if let fullImg {
+                    loadedImagesById[item.id] = fullImg
+                } else if loadedImagesById[item.id] == nil {
+                    failedIds.insert(item.id)
+                }
+            } catch {
+                if loadedImagesById[item.id] == nil {
+                    failedIds.insert(item.id)
+                }
+            }
+
         case let .material(mat):
             if loadedImagesById[item.id] == nil,
                let thumb = LocalMediaResolver.cachedImage(forKey: "mat_thumb_\(mat.id)@360") {
@@ -769,7 +845,7 @@ struct MediaGalleryViewer: View {
         }
         if let cached = loadedFilesById[item.id] {
             let export = await MediaDiskCache.shared.exportShareableCopy(of: cached, displayName: cached.fileName)
-            shareURL = export
+            sharePresentation = MediaFilePresentation(url: export)
         } else {
             showBanner("文件尚未加载完成")
         }
@@ -797,7 +873,7 @@ struct NativeVideoPlayerSheet: View {
     var title: String = "视频播放"
     let onClose: () -> Void
 
-    @State private var shareURL: URL?
+    @State private var sharePresentation: MediaFilePresentation?
     @State private var banner: String?
 
     var body: some View {
@@ -841,7 +917,7 @@ struct NativeVideoPlayerSheet: View {
                     .buttonStyle(.plain)
 
                     Button {
-                        shareURL = videoURL
+                        sharePresentation = MediaFilePresentation(url: videoURL)
                     } label: {
                         Image(systemName: "square.and.arrow.up")
                             .font(.system(size: 15, weight: .semibold))
@@ -865,8 +941,8 @@ struct NativeVideoPlayerSheet: View {
                     .padding(.top, 56)
             }
         }
-        .sheet(isPresented: Binding(get: { shareURL != nil }, set: { if !$0 { shareURL = nil } })) {
-            if let u = shareURL { SystemShareSheet(items: [u]) }
+        .sheet(item: $sharePresentation) { pres in
+            SystemShareSheet(items: [pres.url])
         }
     }
 

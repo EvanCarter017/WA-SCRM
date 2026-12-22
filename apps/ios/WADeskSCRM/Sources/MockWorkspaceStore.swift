@@ -250,6 +250,18 @@ final class MockWorkspaceStore {
         self.countryByChat = countryByChat
     }
 
+    /// Merges sub-site tag definitions received from `/api/mobile/chats` without dropping already-loaded shared team tags.
+    func mergeOnlineTags(_ incoming: [CustomerTagDef]) {
+        guard !incoming.isEmpty else { return }
+        var merged = incoming
+        var seen = Set(incoming.map(\.id))
+        for existing in tagDefs where existing.shared && !seen.contains(existing.id) {
+            seen.insert(existing.id)
+            merged.append(existing)
+        }
+        self.tagDefs = merged
+    }
+
     func hydrateOnlineLibraryZones(_ zones: [LibraryZone]) {
         if !zones.isEmpty {
             syncedLibraryZones = zones
@@ -896,7 +908,8 @@ final class MockWorkspaceStore {
         if let existing = chatGroups.first(where: { $0.name.lowercased() == clean.lowercased() }) {
             return existing
         }
-        let g = ChatGroupDef(id: "cg_\(UUID().uuidString.prefix(6))", name: clean, color: color)
+        let hex = UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased().prefix(8)
+        let g = ChatGroupDef(id: "cg_\(hex)", name: clean, color: color)
         chatGroups.append(g)
         return g
     }
@@ -921,7 +934,8 @@ final class MockWorkspaceStore {
         if let existing = tagDefs.first(where: { $0.name.lowercased() == clean.lowercased() }) {
             return existing
         }
-        let t = CustomerTagDef(id: "tag_\(UUID().uuidString.prefix(6))", name: clean, color: color, groupName: groupName, shared: false)
+        let hex = UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased().prefix(8)
+        let t = CustomerTagDef(id: "tag_\(hex)", name: clean, color: color, groupName: groupName, shared: false)
         tagDefs.append(t)
         return t
     }

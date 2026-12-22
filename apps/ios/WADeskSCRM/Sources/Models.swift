@@ -396,6 +396,7 @@ public struct ChatListResponse: Codable, Sendable {
     public let docVersion: Int
     public let lastEventSeq: Int
     public let accounts: [WAAccountStatus]?
+    public let tags: [CustomerTagDef]?
     public let chats: [ChatSummary]
 }
 
@@ -1309,5 +1310,677 @@ public enum PushPayloadParser {
             return raw
         }
         return nil
+    }
+}
+
+// MARK: - System Notifications Center (/api/crm/notifications)
+
+public struct CRMNotificationPayload: Codable, Sendable, Hashable {
+    public let fromTier: String
+    public let toTier: String
+    public let currentTier: String
+    public let proposedTier: String
+    public let reason: String
+    public let storeDomain: String
+    public let threadId: String
+    public let eventKind: String
+    public let severityLabel: String
+    public let isEscalation: Bool
+    public let occurredAt: String
+    public let subject: String
+
+    enum CodingKeys: String, CodingKey {
+        case fromTier, toTier, currentTier, proposedTier, reason, storeDomain
+        case threadId, eventKind, severityLabel, isEscalation, occurredAt, subject
+    }
+
+    public init(
+        fromTier: String = "",
+        toTier: String = "",
+        currentTier: String = "",
+        proposedTier: String = "",
+        reason: String = "",
+        storeDomain: String = "",
+        threadId: String = "",
+        eventKind: String = "",
+        severityLabel: String = "",
+        isEscalation: Bool = false,
+        occurredAt: String = "",
+        subject: String = ""
+    ) {
+        self.fromTier = fromTier
+        self.toTier = toTier
+        self.currentTier = currentTier
+        self.proposedTier = proposedTier
+        self.reason = reason
+        self.storeDomain = storeDomain
+        self.threadId = threadId
+        self.eventKind = eventKind
+        self.severityLabel = severityLabel
+        self.isEscalation = isEscalation
+        self.occurredAt = occurredAt
+        self.subject = subject
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        fromTier = (try? c.decodeIfPresent(String.self, forKey: .fromTier)) ?? ""
+        toTier = (try? c.decodeIfPresent(String.self, forKey: .toTier)) ?? ""
+        currentTier = (try? c.decodeIfPresent(String.self, forKey: .currentTier)) ?? ""
+        proposedTier = (try? c.decodeIfPresent(String.self, forKey: .proposedTier)) ?? ""
+        reason = (try? c.decodeIfPresent(String.self, forKey: .reason)) ?? ""
+        storeDomain = (try? c.decodeIfPresent(String.self, forKey: .storeDomain)) ?? ""
+        threadId = (try? c.decodeIfPresent(String.self, forKey: .threadId)) ?? ""
+        eventKind = (try? c.decodeIfPresent(String.self, forKey: .eventKind)) ?? ""
+        severityLabel = (try? c.decodeIfPresent(String.self, forKey: .severityLabel)) ?? ""
+        isEscalation = (try? c.decodeIfPresent(Bool.self, forKey: .isEscalation)) ?? false
+        occurredAt = (try? c.decodeIfPresent(String.self, forKey: .occurredAt)) ?? ""
+        subject = (try? c.decodeIfPresent(String.self, forKey: .subject)) ?? ""
+    }
+}
+
+public struct CRMNotificationItem: Codable, Sendable, Identifiable, Hashable {
+    public let id: String
+    public let kind: String
+    public let customerId: String
+    public let customerName: String
+    public let customerPhone: String
+    public let customerEmail: String
+    public let storeId: String
+    public let targetOwner: String
+    public let isBroadcast: Bool
+    public let status: String // pending | read | approved | dismissed
+    public let title: String
+    public let detail: String
+    public let payload: CRMNotificationPayload
+    public let refKey: String
+    public let resolvedBy: String
+    public let resolvedAt: String
+    public let createdAt: String
+    public let updatedAt: String
+
+    enum CodingKeys: String, CodingKey {
+        case id, kind, customerId, customerName, customerPhone, customerEmail
+        case storeId, targetOwner, isBroadcast, status, title, detail, payload
+        case refKey, resolvedBy, resolvedAt, createdAt, updatedAt
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = (try? c.decode(String.self, forKey: .id)) ?? UUID().uuidString
+        kind = (try? c.decodeIfPresent(String.self, forKey: .kind)) ?? "customer_activity"
+        customerId = (try? c.decodeIfPresent(String.self, forKey: .customerId)) ?? ""
+        customerName = (try? c.decodeIfPresent(String.self, forKey: .customerName)) ?? ""
+        customerPhone = (try? c.decodeIfPresent(String.self, forKey: .customerPhone)) ?? ""
+        customerEmail = (try? c.decodeIfPresent(String.self, forKey: .customerEmail)) ?? ""
+        storeId = (try? c.decodeIfPresent(String.self, forKey: .storeId)) ?? ""
+        targetOwner = (try? c.decodeIfPresent(String.self, forKey: .targetOwner)) ?? ""
+        isBroadcast = (try? c.decodeIfPresent(Bool.self, forKey: .isBroadcast)) ?? false
+        status = (try? c.decodeIfPresent(String.self, forKey: .status)) ?? "pending"
+        title = (try? c.decodeIfPresent(String.self, forKey: .title)) ?? ""
+        detail = (try? c.decodeIfPresent(String.self, forKey: .detail)) ?? ""
+        payload = (try? c.decodeIfPresent(CRMNotificationPayload.self, forKey: .payload)) ?? CRMNotificationPayload()
+        refKey = (try? c.decodeIfPresent(String.self, forKey: .refKey)) ?? ""
+        resolvedBy = (try? c.decodeIfPresent(String.self, forKey: .resolvedBy)) ?? ""
+        resolvedAt = (try? c.decodeIfPresent(String.self, forKey: .resolvedAt)) ?? ""
+        createdAt = (try? c.decodeIfPresent(String.self, forKey: .createdAt)) ?? ""
+        updatedAt = (try? c.decodeIfPresent(String.self, forKey: .updatedAt)) ?? ""
+    }
+
+    public var isPending: Bool {
+        status == "pending"
+    }
+
+    public var kindDisplayLabel: String {
+        switch kind {
+        case "email_inbound": return "邮件来信"
+        case "tier_auto_upgraded": return "自动升级"
+        case "tier_upgrade_suggestion": return "升级审批"
+        case "logistics_exception": return "物流异常"
+        case "logistics_expired": return "物流超时"
+        case "customer_activity": return payload.isEscalation ? "高优活跃" : "客户活跃"
+        default: return "系统通知"
+        }
+    }
+
+    public var resolvedPhoneDigits: String {
+        customerPhone.filter(\.isNumber)
+    }
+}
+
+public struct CRMNotificationsResponse: Decodable, Sendable {
+    public let ok: Bool
+    public let pendingCount: Int
+    public let items: [CRMNotificationItem]
+
+    enum CodingKeys: String, CodingKey { case ok, pendingCount, items }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        ok = (try? c.decodeIfPresent(Bool.self, forKey: .ok)) ?? true
+        pendingCount = (try? c.decodeIfPresent(Int.self, forKey: .pendingCount)) ?? 0
+        items = (try? c.decodeIfPresent([CRMNotificationItem].self, forKey: .items)) ?? []
+    }
+}
+
+public struct CRMNotificationActionResponse: Decodable, Sendable {
+    public struct UpgradedTier: Decodable, Sendable {
+        public let fromTier: String?
+        public let toTier: String?
+    }
+    public let ok: Bool
+    public let alreadyResolved: Bool?
+    public let upgraded: UpgradedTier?
+
+    enum CodingKeys: String, CodingKey { case ok, alreadyResolved, upgraded }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        ok = (try? c.decodeIfPresent(Bool.self, forKey: .ok)) ?? true
+        alreadyResolved = try? c.decodeIfPresent(Bool.self, forKey: .alreadyResolved)
+        upgraded = try? c.decodeIfPresent(UpgradedTier.self, forKey: .upgraded)
+    }
+}
+
+// MARK: - Email Management Workbench (/api/crm/emails/*)
+
+public struct EmailSuppressionInfo: Codable, Sendable, Hashable {
+    public let email: String
+    public let storeId: String
+    public let reason: String
+    public let source: String
+    public let actor: String
+    public let createdAt: String
+
+    enum CodingKeys: String, CodingKey { case email, storeId, reason, source, actor, createdAt }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        email = (try? c.decodeIfPresent(String.self, forKey: .email)) ?? ""
+        storeId = (try? c.decodeIfPresent(String.self, forKey: .storeId)) ?? ""
+        reason = (try? c.decodeIfPresent(String.self, forKey: .reason)) ?? ""
+        source = (try? c.decodeIfPresent(String.self, forKey: .source)) ?? ""
+        actor = (try? c.decodeIfPresent(String.self, forKey: .actor)) ?? ""
+        createdAt = (try? c.decodeIfPresent(String.self, forKey: .createdAt)) ?? ""
+    }
+}
+
+public struct EmailThreadSummary: Codable, Sendable, Identifiable, Hashable {
+    public let id: String
+    public let customerId: String
+    public let customerName: String
+    public let customerEmail: String
+    public let customerPhone: String
+    public let waAvatarChat: String
+    public let customerTier: String
+    public let storeId: String
+    public let storeDomain: String
+    public let subject: String
+    public let lastSnippet: String
+    public let lastDirection: String // inbound | outbound
+    public let lastFromEmail: String
+    public let lastToEmail: String
+    public let lastMessageAt: String
+    public let messageCount: Int
+    public var unreadCount: Int
+    public var awaitingReply: Bool
+    public let status: String
+    public var suppressed: Bool
+    public let suppression: EmailSuppressionInfo?
+    public let updatedAt: String
+    public let createdAt: String
+
+    enum CodingKeys: String, CodingKey {
+        case id, customerId, customerName, customerEmail, customerPhone, waAvatarChat, customerTier
+        case storeId, storeDomain, subject, lastSnippet, lastDirection, lastFromEmail, lastToEmail
+        case lastMessageAt, messageCount, unreadCount, awaitingReply, status, suppressed, suppression
+        case updatedAt, createdAt
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = (try? c.decode(String.self, forKey: .id)) ?? UUID().uuidString
+        customerId = (try? c.decodeIfPresent(String.self, forKey: .customerId)) ?? ""
+        customerName = (try? c.decodeIfPresent(String.self, forKey: .customerName)) ?? ""
+        customerEmail = (try? c.decodeIfPresent(String.self, forKey: .customerEmail)) ?? ""
+        customerPhone = (try? c.decodeIfPresent(String.self, forKey: .customerPhone)) ?? ""
+        waAvatarChat = (try? c.decodeIfPresent(String.self, forKey: .waAvatarChat)) ?? ""
+        customerTier = (try? c.decodeIfPresent(String.self, forKey: .customerTier)) ?? "D"
+        storeId = (try? c.decodeIfPresent(String.self, forKey: .storeId)) ?? ""
+        storeDomain = (try? c.decodeIfPresent(String.self, forKey: .storeDomain)) ?? ""
+        subject = (try? c.decodeIfPresent(String.self, forKey: .subject)) ?? "(无主题)"
+        lastSnippet = (try? c.decodeIfPresent(String.self, forKey: .lastSnippet)) ?? ""
+        lastDirection = (try? c.decodeIfPresent(String.self, forKey: .lastDirection)) ?? "inbound"
+        lastFromEmail = (try? c.decodeIfPresent(String.self, forKey: .lastFromEmail)) ?? ""
+        lastToEmail = (try? c.decodeIfPresent(String.self, forKey: .lastToEmail)) ?? ""
+        lastMessageAt = (try? c.decodeIfPresent(String.self, forKey: .lastMessageAt)) ?? ""
+        messageCount = (try? c.decodeIfPresent(Int.self, forKey: .messageCount)) ?? 0
+        unreadCount = (try? c.decodeIfPresent(Int.self, forKey: .unreadCount)) ?? 0
+        awaitingReply = (try? c.decodeIfPresent(Bool.self, forKey: .awaitingReply)) ?? false
+        status = (try? c.decodeIfPresent(String.self, forKey: .status)) ?? "open"
+        suppressed = (try? c.decodeIfPresent(Bool.self, forKey: .suppressed)) ?? false
+        suppression = try? c.decodeIfPresent(EmailSuppressionInfo.self, forKey: .suppression)
+        updatedAt = (try? c.decodeIfPresent(String.self, forKey: .updatedAt)) ?? ""
+        createdAt = (try? c.decodeIfPresent(String.self, forKey: .createdAt)) ?? ""
+    }
+
+    public var displayTitle: String {
+        let name = customerName.trimmingCharacters(in: .whitespacesAndNewlines)
+        return name.isEmpty ? (customerEmail.isEmpty ? "未知客户" : customerEmail) : name
+    }
+
+    public var lastMessageMs: Int64 {
+        guard let d = DesktopDateHelper.parseDate(lastMessageAt) else { return 0 }
+        return Int64(d.timeIntervalSince1970 * 1000)
+    }
+}
+
+public struct EmailCounts: Codable, Sendable, Equatable {
+    public let all: Int
+    public let awaiting: Int
+    public let unread: Int
+    public let unreadMessages: Int
+    public let sent: Int
+    public let suppressed: Int
+    public let blocked: Int
+
+    public static let empty = EmailCounts(all: 0, awaiting: 0, unread: 0, unreadMessages: 0, sent: 0, suppressed: 0, blocked: 0)
+
+    enum CodingKeys: String, CodingKey {
+        case all, awaiting, unread, unreadMessages, sent, suppressed, blocked
+    }
+
+    public init(all: Int, awaiting: Int, unread: Int, unreadMessages: Int, sent: Int, suppressed: Int, blocked: Int) {
+        self.all = all
+        self.awaiting = awaiting
+        self.unread = unread
+        self.unreadMessages = unreadMessages
+        self.sent = sent
+        self.suppressed = suppressed
+        self.blocked = blocked
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        all = (try? c.decodeIfPresent(Int.self, forKey: .all)) ?? 0
+        awaiting = (try? c.decodeIfPresent(Int.self, forKey: .awaiting)) ?? 0
+        unread = (try? c.decodeIfPresent(Int.self, forKey: .unread)) ?? 0
+        unreadMessages = (try? c.decodeIfPresent(Int.self, forKey: .unreadMessages)) ?? 0
+        sent = (try? c.decodeIfPresent(Int.self, forKey: .sent)) ?? 0
+        suppressed = (try? c.decodeIfPresent(Int.self, forKey: .suppressed)) ?? 0
+        blocked = (try? c.decodeIfPresent(Int.self, forKey: .blocked)) ?? 0
+    }
+}
+
+public struct EmailChannelInfo: Codable, Sendable, Identifiable, Hashable {
+    public var id: String { storeId }
+    public let storeId: String
+    public let storeDomain: String
+    public let emailDomain: String
+    public let enabled: Bool
+    public let configured: Bool
+    public let fromPrefix: String
+    public let defaultFromEmail: String
+    public let fromName: String
+    public let replyTo: String
+    public let useAgentEnglishName: Bool
+    public let effectiveUseEnglish: Bool
+    public let mediaBuyerLabel: String
+    public let inheritedFrom: String?
+
+    enum CodingKeys: String, CodingKey {
+        case storeId, storeDomain, emailDomain, enabled, configured, fromPrefix
+        case defaultFromEmail, fromName, replyTo, useAgentEnglishName
+        case effectiveUseEnglish, mediaBuyerLabel, inheritedFrom
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        storeId = (try? c.decodeIfPresent(String.self, forKey: .storeId)) ?? ""
+        storeDomain = (try? c.decodeIfPresent(String.self, forKey: .storeDomain)) ?? ""
+        emailDomain = (try? c.decodeIfPresent(String.self, forKey: .emailDomain)) ?? ""
+        enabled = (try? c.decodeIfPresent(Bool.self, forKey: .enabled)) ?? false
+        configured = (try? c.decodeIfPresent(Bool.self, forKey: .configured)) ?? false
+        fromPrefix = (try? c.decodeIfPresent(String.self, forKey: .fromPrefix)) ?? ""
+        defaultFromEmail = (try? c.decodeIfPresent(String.self, forKey: .defaultFromEmail)) ?? ""
+        fromName = (try? c.decodeIfPresent(String.self, forKey: .fromName)) ?? ""
+        replyTo = (try? c.decodeIfPresent(String.self, forKey: .replyTo)) ?? ""
+        useAgentEnglishName = (try? c.decodeIfPresent(Bool.self, forKey: .useAgentEnglishName)) ?? false
+        effectiveUseEnglish = (try? c.decodeIfPresent(Bool.self, forKey: .effectiveUseEnglish)) ?? false
+        mediaBuyerLabel = (try? c.decodeIfPresent(String.self, forKey: .mediaBuyerLabel)) ?? ""
+        inheritedFrom = try? c.decodeIfPresent(String.self, forKey: .inheritedFrom)
+    }
+
+    public var displayLabel: String {
+        let dom = storeDomain.isEmpty ? (emailDomain.isEmpty ? storeId : emailDomain) : storeDomain
+        return defaultFromEmail.isEmpty ? dom : "\(dom) (\(defaultFromEmail))"
+    }
+}
+
+public struct EmailGlobalPolicy: Codable, Sendable, Equatable {
+    public let defaultPrefix: String
+    public let useAgentEnglishName: Bool
+    public let allowAgentPrefixOverride: Bool
+    public let maxAttachmentBytes: Int
+    public let maxAttachments: Int
+
+    public static let `default` = EmailGlobalPolicy(
+        defaultPrefix: "support",
+        useAgentEnglishName: false,
+        allowAgentPrefixOverride: true,
+        maxAttachmentBytes: 10 * 1024 * 1024,
+        maxAttachments: 5
+    )
+
+    enum CodingKeys: String, CodingKey {
+        case defaultPrefix, useAgentEnglishName, allowAgentPrefixOverride, maxAttachmentBytes, maxAttachments
+    }
+
+    public init(defaultPrefix: String, useAgentEnglishName: Bool, allowAgentPrefixOverride: Bool, maxAttachmentBytes: Int, maxAttachments: Int) {
+        self.defaultPrefix = defaultPrefix
+        self.useAgentEnglishName = useAgentEnglishName
+        self.allowAgentPrefixOverride = allowAgentPrefixOverride
+        self.maxAttachmentBytes = maxAttachmentBytes
+        self.maxAttachments = maxAttachments
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        defaultPrefix = (try? c.decodeIfPresent(String.self, forKey: .defaultPrefix)) ?? "support"
+        useAgentEnglishName = (try? c.decodeIfPresent(Bool.self, forKey: .useAgentEnglishName)) ?? false
+        allowAgentPrefixOverride = (try? c.decodeIfPresent(Bool.self, forKey: .allowAgentPrefixOverride)) ?? true
+        maxAttachmentBytes = (try? c.decodeIfPresent(Int.self, forKey: .maxAttachmentBytes)) ?? (10 * 1024 * 1024)
+        maxAttachments = (try? c.decodeIfPresent(Int.self, forKey: .maxAttachments)) ?? 5
+    }
+}
+
+public struct EmailThreadsResponse: Decodable, Sendable {
+    public let ok: Bool
+    public let items: [EmailThreadSummary]
+    public let total: Int
+    public let counts: EmailCounts
+    public let availableChannels: [EmailChannelInfo]
+    public let globalPolicy: EmailGlobalPolicy
+
+    enum CodingKeys: String, CodingKey {
+        case ok, items, total, counts, availableChannels, globalPolicy
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        ok = (try? c.decodeIfPresent(Bool.self, forKey: .ok)) ?? true
+        items = (try? c.decodeIfPresent([EmailThreadSummary].self, forKey: .items)) ?? []
+        total = (try? c.decodeIfPresent(Int.self, forKey: .total)) ?? items.count
+        counts = (try? c.decodeIfPresent(EmailCounts.self, forKey: .counts)) ?? .empty
+        availableChannels = (try? c.decodeIfPresent([EmailChannelInfo].self, forKey: .availableChannels)) ?? []
+        globalPolicy = (try? c.decodeIfPresent(EmailGlobalPolicy.self, forKey: .globalPolicy)) ?? .default
+    }
+}
+
+public struct EmailAttachmentItem: Codable, Sendable, Identifiable, Hashable {
+    public let id: String
+    public let messageId: String
+    public let filename: String
+    public let contentType: String
+    public let sizeBytes: Int
+    public let blocked: Bool
+    public let skippedReason: String
+    public let hasFile: Bool
+    public let isImage: Bool
+    public let url: String
+
+    enum CodingKeys: String, CodingKey {
+        case id, messageId, filename, contentType, sizeBytes, blocked, skippedReason, hasFile, isImage, url
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = (try? c.decode(String.self, forKey: .id)) ?? UUID().uuidString
+        messageId = (try? c.decodeIfPresent(String.self, forKey: .messageId)) ?? ""
+        filename = (try? c.decodeIfPresent(String.self, forKey: .filename)) ?? "attachment"
+        contentType = (try? c.decodeIfPresent(String.self, forKey: .contentType)) ?? "application/octet-stream"
+        sizeBytes = (try? c.decodeIfPresent(Int.self, forKey: .sizeBytes)) ?? 0
+        blocked = (try? c.decodeIfPresent(Bool.self, forKey: .blocked)) ?? false
+        skippedReason = (try? c.decodeIfPresent(String.self, forKey: .skippedReason)) ?? ""
+        hasFile = (try? c.decodeIfPresent(Bool.self, forKey: .hasFile)) ?? false
+        isImage = (try? c.decodeIfPresent(Bool.self, forKey: .isImage)) ?? false
+        url = (try? c.decodeIfPresent(String.self, forKey: .url)) ?? ""
+    }
+
+    public var formattedSize: String {
+        ByteCountFormatter.string(fromByteCount: Int64(max(0, sizeBytes)), countStyle: .file)
+    }
+}
+
+public struct EmailMessageItem: Codable, Sendable, Identifiable, Hashable {
+    public let id: String
+    public let threadId: String
+    public let customerId: String
+    public let storeId: String
+    public let direction: String // inbound | outbound
+    public let status: String
+    public let fromEmail: String
+    public let fromName: String
+    public let toEmail: String
+    public let replyTo: String
+    public let subject: String
+    public let textBody: String
+    public let htmlBody: String
+    public let snippet: String
+    public var translatedText: String
+    public var translatedLang: String
+    public let errorText: String
+    public let senderUser: String
+    public let senderPrefix: String
+    public let attachments: [EmailAttachmentItem]
+    public let occurredAt: String
+    public let createdAt: String
+
+    enum CodingKeys: String, CodingKey {
+        case id, threadId, customerId, storeId, direction, status, fromEmail, fromName, toEmail, replyTo
+        case subject, textBody, htmlBody, snippet, translatedText, translatedLang, errorText
+        case senderUser, senderPrefix, attachments, occurredAt, createdAt
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = (try? c.decode(String.self, forKey: .id)) ?? UUID().uuidString
+        threadId = (try? c.decodeIfPresent(String.self, forKey: .threadId)) ?? ""
+        customerId = (try? c.decodeIfPresent(String.self, forKey: .customerId)) ?? ""
+        storeId = (try? c.decodeIfPresent(String.self, forKey: .storeId)) ?? ""
+        direction = (try? c.decodeIfPresent(String.self, forKey: .direction)) ?? "inbound"
+        status = (try? c.decodeIfPresent(String.self, forKey: .status)) ?? "received"
+        fromEmail = (try? c.decodeIfPresent(String.self, forKey: .fromEmail)) ?? ""
+        fromName = (try? c.decodeIfPresent(String.self, forKey: .fromName)) ?? ""
+        toEmail = (try? c.decodeIfPresent(String.self, forKey: .toEmail)) ?? ""
+        replyTo = (try? c.decodeIfPresent(String.self, forKey: .replyTo)) ?? ""
+        subject = (try? c.decodeIfPresent(String.self, forKey: .subject)) ?? ""
+        textBody = (try? c.decodeIfPresent(String.self, forKey: .textBody)) ?? ""
+        htmlBody = (try? c.decodeIfPresent(String.self, forKey: .htmlBody)) ?? ""
+        snippet = (try? c.decodeIfPresent(String.self, forKey: .snippet)) ?? ""
+        translatedText = (try? c.decodeIfPresent(String.self, forKey: .translatedText)) ?? ""
+        translatedLang = (try? c.decodeIfPresent(String.self, forKey: .translatedLang)) ?? ""
+        errorText = (try? c.decodeIfPresent(String.self, forKey: .errorText)) ?? ""
+        senderUser = (try? c.decodeIfPresent(String.self, forKey: .senderUser)) ?? ""
+        senderPrefix = (try? c.decodeIfPresent(String.self, forKey: .senderPrefix)) ?? ""
+        attachments = (try? c.decodeIfPresent([EmailAttachmentItem].self, forKey: .attachments)) ?? []
+        occurredAt = (try? c.decodeIfPresent(String.self, forKey: .occurredAt)) ?? ""
+        createdAt = (try? c.decodeIfPresent(String.self, forKey: .createdAt)) ?? ""
+    }
+
+    public var isOutbound: Bool {
+        direction == "outbound"
+    }
+
+    public var displayPlainBody: String {
+        let trimmed = textBody.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmed.isEmpty { return trimmed }
+        if !htmlBody.isEmpty {
+            let stripped = htmlBody
+                .replacingOccurrences(of: #"(?is)<(script|style)[^>]*>.*?</\1>"#, with: " ", options: .regularExpression)
+                .replacingOccurrences(of: #"(?i)<br\s*/?>"#, with: "\n", options: .regularExpression)
+                .replacingOccurrences(of: #"(?i)</(p|div|li|tr|h[1-6])>"#, with: "\n", options: .regularExpression)
+                .replacingOccurrences(of: #"<[^>]+>"#, with: "", options: .regularExpression)
+            let decoded = CatalogTextHelper.decodeEntities(stripped)
+                .replacingOccurrences(of: #"\n{3,}"#, with: "\n\n", options: .regularExpression)
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            if !decoded.isEmpty { return decoded }
+        }
+        return snippet
+    }
+}
+
+public struct EmailThreadDetailResponse: Decodable, Sendable {
+    public let ok: Bool
+    public let thread: EmailThreadSummary
+    public let messages: [EmailMessageItem]
+    public let suppressions: [EmailSuppressionInfo]
+    public let availableChannels: [EmailChannelInfo]
+    public let defaultStoreId: String
+    public let globalPolicy: EmailGlobalPolicy
+
+    enum CodingKeys: String, CodingKey {
+        case ok, thread, messages, suppressions, availableChannels, defaultStoreId, globalPolicy
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        ok = (try? c.decodeIfPresent(Bool.self, forKey: .ok)) ?? true
+        thread = try c.decode(EmailThreadSummary.self, forKey: .thread)
+        messages = (try? c.decodeIfPresent([EmailMessageItem].self, forKey: .messages)) ?? []
+        suppressions = (try? c.decodeIfPresent([EmailSuppressionInfo].self, forKey: .suppressions)) ?? []
+        availableChannels = (try? c.decodeIfPresent([EmailChannelInfo].self, forKey: .availableChannels)) ?? []
+        defaultStoreId = (try? c.decodeIfPresent(String.self, forKey: .defaultStoreId)) ?? ""
+        globalPolicy = (try? c.decodeIfPresent(EmailGlobalPolicy.self, forKey: .globalPolicy)) ?? .default
+    }
+}
+
+public struct EmailTranslateResponse: Decodable, Sendable {
+    public let ok: Bool
+    public let messageId: String
+    public let translatedLang: String
+    public let translatedText: String
+    public let cached: Bool
+
+    enum CodingKeys: String, CodingKey { case ok, messageId, translatedLang, translatedText, cached }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        ok = (try? c.decodeIfPresent(Bool.self, forKey: .ok)) ?? true
+        messageId = (try? c.decodeIfPresent(String.self, forKey: .messageId)) ?? ""
+        translatedLang = (try? c.decodeIfPresent(String.self, forKey: .translatedLang)) ?? "中文"
+        translatedText = (try? c.decodeIfPresent(String.self, forKey: .translatedText)) ?? ""
+        cached = (try? c.decodeIfPresent(Bool.self, forKey: .cached)) ?? false
+    }
+}
+
+public struct EmailSendResponse: Decodable, Sendable {
+    public let ok: Bool
+    public let thread: EmailThreadSummary?
+    public let message: EmailMessageItem?
+
+    enum CodingKeys: String, CodingKey { case ok, thread, message }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        ok = (try? c.decodeIfPresent(Bool.self, forKey: .ok)) ?? true
+        thread = try? c.decodeIfPresent(EmailThreadSummary.self, forKey: .thread)
+        message = try? c.decodeIfPresent(EmailMessageItem.self, forKey: .message)
+    }
+}
+
+public struct EmailOutboundAttachment: Encodable, Sendable, Identifiable {
+    public let id = UUID()
+    public let filename: String
+    public let contentType: String
+    public let contentBase64: String
+    public let sizeBytes: Int
+
+    enum CodingKeys: String, CodingKey { case filename, contentType, contentBase64 }
+
+    public init(filename: String, contentType: String, data: Data) {
+        self.filename = filename
+        self.contentType = contentType
+        self.contentBase64 = data.base64EncodedString()
+        self.sizeBytes = data.count
+    }
+}
+
+public struct EmailBlockedLogItem: Decodable, Sendable, Identifiable, Hashable {
+    public let id: String
+    public let storeId: String
+    public let storeDomain: String
+    public let fromEmail: String
+    public let fromName: String
+    public let toEmail: String
+    public let subject: String
+    public let snippet: String
+    public let category: String
+    public let reason: String
+    public let ruleCode: String
+    public let occurredAt: String
+
+    enum CodingKeys: String, CodingKey {
+        case id, storeId, storeDomain, fromEmail, fromName, toEmail, subject, snippet, category, reason, ruleCode, occurredAt
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = (try? c.decode(String.self, forKey: .id)) ?? UUID().uuidString
+        storeId = (try? c.decodeIfPresent(String.self, forKey: .storeId)) ?? ""
+        storeDomain = (try? c.decodeIfPresent(String.self, forKey: .storeDomain)) ?? ""
+        fromEmail = (try? c.decodeIfPresent(String.self, forKey: .fromEmail)) ?? ""
+        fromName = (try? c.decodeIfPresent(String.self, forKey: .fromName)) ?? ""
+        toEmail = (try? c.decodeIfPresent(String.self, forKey: .toEmail)) ?? ""
+        subject = (try? c.decodeIfPresent(String.self, forKey: .subject)) ?? "(无主题)"
+        snippet = (try? c.decodeIfPresent(String.self, forKey: .snippet)) ?? ""
+        category = (try? c.decodeIfPresent(String.self, forKey: .category)) ?? "spam"
+        reason = (try? c.decodeIfPresent(String.self, forKey: .reason)) ?? ""
+        ruleCode = (try? c.decodeIfPresent(String.self, forKey: .ruleCode)) ?? ""
+        occurredAt = (try? c.decodeIfPresent(String.self, forKey: .occurredAt)) ?? ""
+    }
+}
+
+public struct EmailBlocklistItem: Decodable, Sendable, Identifiable, Hashable {
+    public let id: String
+    public let matchType: String // email | domain
+    public let matchValue: String
+    public let category: String
+    public let reason: String
+    public let source: String
+    public let actor: String
+    public let createdAt: String
+
+    enum CodingKeys: String, CodingKey {
+        case id, matchType, matchValue, category, reason, source, actor, createdAt
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = (try? c.decode(String.self, forKey: .id)) ?? UUID().uuidString
+        matchType = (try? c.decodeIfPresent(String.self, forKey: .matchType)) ?? "email"
+        matchValue = (try? c.decodeIfPresent(String.self, forKey: .matchValue)) ?? ""
+        category = (try? c.decodeIfPresent(String.self, forKey: .category)) ?? "phishing"
+        reason = (try? c.decodeIfPresent(String.self, forKey: .reason)) ?? ""
+        source = (try? c.decodeIfPresent(String.self, forKey: .source)) ?? "manual"
+        actor = (try? c.decodeIfPresent(String.self, forKey: .actor)) ?? ""
+        createdAt = (try? c.decodeIfPresent(String.self, forKey: .createdAt)) ?? ""
+    }
+}
+
+public struct EmailBlockedResponse: Decodable, Sendable {
+    public let ok: Bool
+    public let totalBlocked: Int
+    public let logs: [EmailBlockedLogItem]
+    public let blocklist: [EmailBlocklistItem]
+
+    enum CodingKeys: String, CodingKey { case ok, totalBlocked, logs, blocklist }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        ok = (try? c.decodeIfPresent(Bool.self, forKey: .ok)) ?? true
+        totalBlocked = (try? c.decodeIfPresent(Int.self, forKey: .totalBlocked)) ?? 0
+        logs = (try? c.decodeIfPresent([EmailBlockedLogItem].self, forKey: .logs)) ?? []
+        blocklist = (try? c.decodeIfPresent([EmailBlocklistItem].self, forKey: .blocklist)) ?? []
     }
 }

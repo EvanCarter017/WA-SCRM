@@ -724,4 +724,161 @@ final class MobileAPITests: XCTestCase {
         // Atomic commit: storeRevision bumped exactly once (no intermediate rebuildMergedAccounts re-render)
         XCTAssertEqual(state.storeRevision, revBefore + 1)
     }
+
+    @MainActor
+    func testFaultTolerantWorkspaceMetaEmbeddedChatTagsAndMerge() throws {
+        // Even if ordersByCustomer contains an unexpected shape, tags MUST still decode cleanly (never wiped!)
+        let malformedMetaJSON = """
+        {
+          "site": "mango",
+          "docVersion": 18,
+          "tags": [{"id":"tagmx3d111yxz8o","name":"已收货","color":"crimson","groupName":"我的标签","shared":false}],
+          "ordersByCustomer": "corrupted-non-dictionary",
+          "activitiesByCustomer": 42
+        }
+        """
+        let meta = try JSONDecoder().decode(MobileAPIClient.MobileWorkspaceMeta.self, from: Data(malformedMetaJSON.utf8))
+        XCTAssertEqual(meta.tags.count, 1)
+        XCTAssertEqual(meta.tags[0].id, "tagmx3d111yxz8o")
+        XCTAssertEqual(meta.tags[0].name, "已收货")
+        XCTAssertEqual(meta.tags[0].color, "crimson")
+        XCTAssertTrue(meta.ordersByCustomer.isEmpty)
+
+        // ChatListResponse embedded tags decode cleanly and mergeOnlineTags preserves shared team tags
+        let chatWithTagsJSON = """
+        {
+          "site": "mango",
+          "tab": "all",
+          "total": 1,
+          "directUnreadCount": 0,
+          "groupUnreadCount": 0,
+          "docVersion": 19,
+          "lastEventSeq": 50,
+          "tags": [{"id":"tagmx3d111yxz8o","name":"已收货","color":"crimson","groupName":"我的标签","shared":false}],
+          "chats": []
+        }
+        """
+        let decodedChats = try JSONDecoder().decode(ChatListResponse.self, from: Data(chatWithTagsJSON.utf8))
+        XCTAssertEqual(decodedChats.tags?.first?.name, "已收货")
+
+        let store = MockWorkspaceStore()
+        store.tagDefs = [CustomerTagDef(id: "pub_vip", name: "团队VIP", color: "jade", groupName: "共享标签", shared: true)]
+        store.mergeOnlineTags(decodedChats.tags ?? [])
+        XCTAssertEqual(store.tagDef(for: "tagmx3d111yxz8o")?.name, "已收货")
+        XCTAssertEqual(store.tagDef(for: "pub_vip")?.name, "团队VIP")
+    }
+
+    func testMediaGalleryPresentationClampingAndUniqueIdentities() {
+        let dummy = GalleryMediaItem(
+            id: "m1",
+            source: .localFile(URL(fileURLWithPath: "/tmp/a.jpg"), isVideo: false),
+            title: "Photo",
+            subtitle: "",
+            caption: "",
+            translation: "",
+            isVideo: false,
+            isLegacy: false
+        )
+        let p1 = MediaGalleryPresentation(items: [dummy], initialIndex: 99)
+        let p2 = MediaGalleryPresentation(items: [dummy], initialIndex: -5)
+        XCTAssertEqual(p1.initialIndex, 0)
+        XCTAssertEqual(p2.initialIndex, 0)
+        XCTAssertNotEqual(p1.id, p2.id)
+        XCTAssertEqual(MediaGalleryPresentation.clampedIndex(3, count: 0), 0)
+        XCTAssertEqual(MediaGalleryPresentation.clampedIndex(2, count: 5), 2)
+    }
+
+    @MainActor
+    func testCRMNotificationsAndEmailWorkbenchDecodingAndTabRouting() throws {
+        let notifJSON = """
+        {
+          "ok": true,
+          "pendingCount": 2,
+          "items": [
+            {
+              "id": "notif_em_1",
+              "kind": "email_inbound",
+              "customerId": "cust_1",
+              "customerName": "Gianna",
+              "customerPhone": "+17873156274",
+              "customerEmail": "gianna@example.com",
+              "storeId": "s0001",
+              "status": "pending",
+              "title": "收到客户邮件 · Gianna",
+              "detail": "Order question — Where is my package?",
+              "payload": { "threadId": "emth_001", "storeDomain": "dalhoben.com" },
+              "createdAt": "2026-12-22T01:10:00.000Z"
+            },
+            {
+              "id": "notif_up_2",
+              "kind": "tier_upgrade_suggestion",
+              "customerId": "cust_2",
+              "customerName": "Aarron",
+              "status": "pending",
+              "title": "客户升级审批建议",
+              "detail": "满足 S 级消费门槛",
+              "payload": { "currentTier": "A", "proposedTier": "S" },
+              "createdAt": "2026-12-22T01:05:00.000Z"
+            }
+          ]
+        }
+        """
+        let notifs = try JSONDecoder().decode(CRMNotificationsResponse.self, from: Data(notifJSON.utf8))
+        XCTAssertEqual(notifs.pendingCount, 2)
+        XCTAssertEqual(notifs.items[0].kindDisplayLabel, "邮件来信")
+        XCTAssertEqual(notifs.items[0].payload.threadId, "emth_001")
+        XCTAssertEqual(notifs.items[1].kindDisplayLabel, "升级审批")
+        XCTAssertEqual(notifs.items[1].payload.proposedTier, "S")
+
+        let emailThreadsJSON = """
+        {
+          "ok": true,
+          "total": 1,
+          "counts": { "all": 12, "awaiting": 3, "unread": 2, "unreadMessages": 4, "sent": 9, "suppressed": 1, "blocked": 5 },
+          "availableChannels": [
+            { "storeId": "s0001", "storeDomain": "dalhoben.com", "emailDomain": "dalhoben.com", "enabled": true, "configured": true, "defaultFromEmail": "support@dalhoben.com" }
+          ],
+          "globalPolicy": { "defaultPrefix": "support", "maxAttachmentBytes": 10485760, "maxAttachments": 5 },
+          "items": [
+            {
+              "id": "emth_001",
+              "customerId": "cust_1",
+              "customerName": "Gianna",
+              "customerEmail": "gianna@example.com",
+              "customerPhone": "+17873156274",
+              "customerTier": "S",
+              "storeId": "s0001",
+              "storeDomain": "dalhoben.com",
+              "subject": "Re: Tracking number",
+              "lastSnippet": "Thank you so much!",
+              "lastDirection": "inbound",
+              "messageCount": 3,
+              "unreadCount": 1,
+              "awaitingReply": true,
+              "suppressed": false,
+              "lastMessageAt": "2026-12-22T01:12:00.000Z"
+            }
+          ]
+        }
+        """
+        let threadsRes = try JSONDecoder().decode(EmailThreadsResponse.self, from: Data(emailThreadsJSON.utf8))
+        XCTAssertEqual(threadsRes.counts.awaiting, 3)
+        XCTAssertEqual(threadsRes.counts.blocked, 5)
+        XCTAssertEqual(threadsRes.items.first?.displayTitle, "Gianna")
+        XCTAssertEqual(threadsRes.availableChannels.first?.defaultFromEmail, "support@dalhoben.com")
+
+        // Quoted reply splitter separates main text from quoted history cleanly
+        let rawEmail = "Hi team, got the parcel today!\n\nOn Mon, Dec 21, 2026 at 5:00 PM Support wrote:\n> Your parcel has shipped."
+        let split = EmailQuoteSplitter.split(rawEmail)
+        XCTAssertEqual(split.main, "Hi team, got the parcel today!")
+        XCTAssertTrue(split.quoted.contains("Your parcel has shipped."))
+
+        // 5-Tab routing indices (0=会话, 1=群聊, 2=邮件, 3=跟进, 4=工作台)
+        let state = AppState(api: MobileAPIClient(), keychain: KeychainStore(service: "com.lunhuiyan.wadesk.test.tabs"))
+        state.jumpToFollowupCenter(customerId: "cust_1")
+        XCTAssertEqual(state.selectedTab, 3)
+        state.openEmailThreadFromNotification("emth_001")
+        XCTAssertEqual(state.selectedTab, 2)
+        XCTAssertEqual(state.pendingDeepLinkEmailThreadId, "emth_001")
+    }
 }

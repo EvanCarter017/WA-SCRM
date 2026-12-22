@@ -217,7 +217,7 @@ struct ChatListView: View {
             .listStyle(.plain)
             .scrollDismissesKeyboard(.interactively)
             .refreshable {
-                await appState.pullToRefreshChats()
+                await appState.pullToRefreshChats(refreshWorkspaceMeta: true)
             }
             .safeAreaInset(edge: .bottom, spacing: 0) {
                 if isSelecting && !isGroupTab {
@@ -662,14 +662,7 @@ struct ChatRowView: View {
                             }
                         }
                         ForEach(chat.tags.prefix(3), id: \.self) { tid in
-                            let def = appState.mockStore.tagDef(for: tid)
-                            let color = WADeskTheme.listColor(def?.color ?? "blue")
-                            Text(def?.name ?? tid)
-                                .font(.system(size: 10, weight: .medium))
-                                .foregroundStyle(color)
-                                .padding(.horizontal, 6)
-                                .padding(.vertical, 2)
-                                .background(color.opacity(0.12), in: Capsule())
+                            CustomerTagPillView(tagId: tid, compact: true)
                         }
                         if chat.tags.count > 3 {
                             Text("+\(chat.tags.count - 3)")
@@ -682,6 +675,40 @@ struct ChatRowView: View {
             }
         }
         .contentShape(Rectangle())
+    }
+}
+
+/// PC-matched crisp solid colored customer tag pill (never leaks raw `tagmx...` internal IDs).
+struct CustomerTagPillView: View {
+    @Environment(AppState.self) private var appState
+    let tagId: String
+    var compact: Bool = false
+
+    private var resolved: (name: String, color: Color)? {
+        let _ = appState.storeRevision
+        if let def = appState.mockStore.tagDef(for: tagId) {
+            return (def.name, WADeskTheme.listColor(def.color))
+        }
+        // Hide raw unresolved internal IDs (e.g. "tagmx3d111yxz8o") while workspace metadata hydrates.
+        let lower = tagId.lowercased()
+        if lower.hasPrefix("tag") && lower.count >= 10 && lower.allSatisfy({ $0.isLetter || $0.isNumber || $0 == "_" || $0 == "-" }) {
+            return nil
+        }
+        let clean = tagId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !clean.isEmpty else { return nil }
+        return (clean, WADeskTheme.primaryBlue)
+    }
+
+    var body: some View {
+        if let tag = resolved {
+            Text(tag.name)
+                .font(.system(size: compact ? 10 : 11, weight: .semibold))
+                .foregroundStyle(.white)
+                .lineLimit(1)
+                .padding(.horizontal, compact ? 6.5 : 8)
+                .padding(.vertical, compact ? 2 : 3)
+                .background(tag.color, in: Capsule())
+        }
     }
 }
 
@@ -1166,7 +1193,7 @@ struct TagFilterAndManageSheet: View {
                         newName = ""
                         appState.syncFromMockStore()
                         appState.runOnlineSync("新建标签", refreshWorkspace: true) {
-                            try await appState.api.updateWorkspaceMeta(createTagName: name, createTagColor: color)
+                            try await appState.api.updateWorkspaceMeta(createTagId: created.id, createTagName: name, createTagColor: color)
                         }
                         onPickTag(created.id)
                     }
@@ -1232,7 +1259,7 @@ struct AssignCustomerTagsSheet: View {
                             newTagName = ""
                             appState.syncFromMockStore()
                             appState.runOnlineSync("新建标签", refreshWorkspace: true) {
-                                try await appState.api.updateWorkspaceMeta(createTagName: name, createTagColor: color)
+                                try await appState.api.updateWorkspaceMeta(createTagId: created.id, createTagName: name, createTagColor: color)
                             }
                         }
                         .disabled(newTagName.trimmingCharacters(in: .whitespaces).isEmpty)
@@ -1335,7 +1362,7 @@ struct AssignCustomerGroupsSheet: View {
                             newGroupName = ""
                             appState.syncFromMockStore()
                             appState.runOnlineSync("新建分组", refreshWorkspace: true) {
-                                try await appState.api.updateWorkspaceMeta(createChatGroupName: name, createChatGroupColor: color)
+                                try await appState.api.updateWorkspaceMeta(createChatGroupId: created.id, createChatGroupName: name, createChatGroupColor: color)
                             }
                         }
                         .disabled(newGroupName.trimmingCharacters(in: .whitespaces).isEmpty)

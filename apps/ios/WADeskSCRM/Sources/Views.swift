@@ -395,6 +395,10 @@ struct LoginView: View {
 struct MainTabView: View {
     @Environment(AppState.self) private var appState
 
+    private var emailBadgeCount: Int {
+        appState.emailCounts.awaiting > 0 ? appState.emailCounts.awaiting : appState.emailCounts.unread
+    }
+
     var body: some View {
         @Bindable var state = appState
         TabView(selection: $state.selectedTab) {
@@ -408,14 +412,20 @@ struct MainTabView: View {
                 .badge(appState.groupUnreadCount)
                 .tag(1)
 
+            EmailsTabView()
+                .tabItem { Label("邮件", systemImage: "envelope.fill") }
+                .badge(emailBadgeCount)
+                .tag(2)
+
             FollowupsTabView()
                 .tabItem { Label("跟进", systemImage: "checklist") }
                 .badge(appState.followupBadgeCount)
-                .tag(2)
+                .tag(3)
 
             WorkspaceTabView()
                 .tabItem { Label("工作台", systemImage: "square.grid.2x2.fill") }
-                .tag(3)
+                .badge(appState.crmNotifPendingCount)
+                .tag(4)
         }
         .tint(WADeskTheme.primaryBlue)
     }
@@ -500,13 +510,64 @@ struct WorkspaceTabView: View {
                                 appState.openDirectFilterFromDashboard(.reply)
                             }
                             signalCard(title: "跟进已逾期", count: signals.overdue, color: WADeskTheme.dangerRed) {
-                                appState.selectedTab = 2
+                                appState.selectedTab = 3
                             }
                             signalCard(title: "复联待处理", count: signals.recontact, color: WADeskTheme.primaryBlue) {
-                                appState.selectedTab = 2
+                                appState.selectedTab = 3
                             }
                         }
                     }
+
+                    // Section 1.5: System Notifications Center Banner (Logistics / Emails / Tier Upgrades / Activity)
+                    NavigationLink {
+                        SystemNotificationsView()
+                    } label: {
+                        HStack(spacing: 12) {
+                            ZStack(alignment: .topTrailing) {
+                                RoundedRectangle(cornerRadius: 11, style: .continuous)
+                                    .fill((appState.crmNotifPendingCount > 0 ? WADeskTheme.dangerRed : WADeskTheme.primaryBlue).opacity(0.14))
+                                    .frame(width: 42, height: 42)
+                                    .overlay {
+                                        Image(systemName: appState.crmNotifPendingCount > 0 ? "bell.badge.fill" : "bell.fill")
+                                            .font(.system(size: 18, weight: .semibold))
+                                            .foregroundStyle(appState.crmNotifPendingCount > 0 ? WADeskTheme.dangerRed : WADeskTheme.primaryBlue)
+                                    }
+                            }
+                            VStack(alignment: .leading, spacing: 3) {
+                                HStack(spacing: 6) {
+                                    Text("系统通知")
+                                        .font(.subheadline.weight(.bold))
+                                        .foregroundStyle(.primary)
+                                    if appState.crmNotifPendingCount > 0 {
+                                        Text("\(appState.crmNotifPendingCount) 条未读")
+                                            .font(.caption2.weight(.bold).monospacedDigit())
+                                            .foregroundStyle(.white)
+                                            .padding(.horizontal, 7)
+                                            .padding(.vertical, 2)
+                                            .background(WADeskTheme.dangerRed, in: Capsule())
+                                    }
+                                }
+                                Text(appState.crmNotificationsPending.first?.title ?? "物流异常、邮件来信、客户等级升级与活跃提醒")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                            }
+                            Spacer()
+                            Image(systemName: "chevron.right")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(.tertiary)
+                        }
+                        .padding(13)
+                        .background(Color(.systemBackground), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                .strokeBorder(
+                                    appState.crmNotifPendingCount > 0 ? WADeskTheme.dangerRed.opacity(0.35) : Color(.separator).opacity(0.6),
+                                    lineWidth: appState.crmNotifPendingCount > 0 ? 1 : 0.5
+                                )
+                        )
+                    }
+                    .buttonStyle(.plain)
 
                     // Section 2: 销售工具箱（手机端可直接管理，与 PC 同库同步）
                     VStack(alignment: .leading, spacing: 10) {
@@ -665,6 +726,9 @@ struct WorkspaceTabView: View {
             }
             .sheet(isPresented: $showGroupManager) {
                 AssignCustomerGroupsSheet(chatIds: [], isManageOnly: true)
+            }
+            .task {
+                await appState.refreshNotifications(status: "pending", silent: true)
             }
         }
     }
@@ -873,6 +937,18 @@ struct CustomersDirectoryView: View {
                                         .font(.caption.monospacedDigit())
                                         .foregroundStyle(.secondary)
                                         .lineLimit(1)
+                                    if !customer.tags.isEmpty {
+                                        HStack(spacing: 4) {
+                                            ForEach(customer.tags.prefix(3), id: \.self) { tid in
+                                                CustomerTagPillView(tagId: tid, compact: true)
+                                            }
+                                            if customer.tags.count > 3 {
+                                                Text("+\(customer.tags.count - 3)")
+                                                    .font(.system(size: 10, weight: .semibold).monospacedDigit())
+                                                    .foregroundStyle(.secondary)
+                                            }
+                                        }
+                                    }
                                 }
                             }
                         }

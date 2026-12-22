@@ -56,12 +56,10 @@ struct ChatDetailView: View {
     @State private var editDraftText = ""
     @State private var pendingDeleteIds: [String] = []
     @State private var showDeleteDialog = false
-    @State private var galleryItems: [GalleryMediaItem] = []
-    @State private var galleryInitialIndex = 0
-    @State private var showMediaGallery = false
-    @State private var activeVideoURL: URL?
-    @State private var activeQuickLookURL: URL?
-    @State private var activeShareURL: URL?
+    @State private var galleryPresentation: MediaGalleryPresentation?
+    @State private var videoPresentation: MediaFilePresentation?
+    @State private var quickLookPresentation: MediaFilePresentation?
+    @State private var sharePresentation: MediaFilePresentation?
     @State private var focusedActionMessage: ChatMessage?
     @State private var showMoreEmojisInOverlay = false
 
@@ -218,10 +216,10 @@ struct ChatDetailView: View {
                                                 openMediaGallery(startingAt: msg)
                                             },
                                             onOpenVideo: { url in
-                                                activeVideoURL = url
+                                                videoPresentation = MediaFilePresentation(url: url)
                                             },
                                             onOpenDocument: { url in
-                                                activeQuickLookURL = url
+                                                quickLookPresentation = MediaFilePresentation(url: url)
                                             },
                                             onTranscribeVoice: { transcribe(msg) },
                                             onReply: {
@@ -766,46 +764,31 @@ struct ChatDetailView: View {
                 Text("旧号历史记录仅支持本地删除，不会影响 WhatsApp 服务器或对方聊天记录。")
             }
         }
-        .fullScreenCover(isPresented: $showMediaGallery) {
+        .fullScreenCover(item: $galleryPresentation) { pres in
             MediaGalleryViewer(
-                items: galleryItems,
-                initialIndex: galleryInitialIndex,
+                items: pres.items,
+                initialIndex: pres.initialIndex,
                 onForwardChatMessage: { msg in
                     forwardMessageIds = [msg.id]
                     showForwardSheet = true
                 }
             ) {
-                showMediaGallery = false
+                galleryPresentation = nil
             }
         }
-        .fullScreenCover(isPresented: Binding(
-            get: { activeVideoURL != nil },
-            set: { if !$0 { activeVideoURL = nil } }
-        )) {
-            if let url = activeVideoURL {
-                NativeVideoPlayerSheet(videoURL: url) {
-                    activeVideoURL = nil
-                }
+        .fullScreenCover(item: $videoPresentation) { pres in
+            NativeVideoPlayerSheet(videoURL: pres.url) {
+                videoPresentation = nil
             }
         }
-        .sheet(isPresented: Binding(
-            get: { activeQuickLookURL != nil },
-            set: { if !$0 { activeQuickLookURL = nil } }
-        )) {
-            if let url = activeQuickLookURL {
-                NativeQuickLookPreview(fileURL: url) {
-                    activeQuickLookURL = nil
-                }
-                .ignoresSafeArea()
+        .sheet(item: $quickLookPresentation) { pres in
+            NativeQuickLookPreview(fileURL: pres.url) {
+                quickLookPresentation = nil
             }
+            .ignoresSafeArea()
         }
-        .sheet(isPresented: Binding(
-            get: { activeShareURL != nil },
-            set: { if !$0 { activeShareURL = nil } }
-        )) {
-            if let url = activeShareURL {
-                SystemShareSheet(items: [url])
-            }
+        .sheet(item: $sharePresentation) { pres in
+            SystemShareSheet(items: [pres.url])
         }
     }
 
@@ -983,13 +966,22 @@ struct ChatDetailView: View {
                     }
                     .buttonStyle(.plain)
 
+                    ForEach(currentChat.tags.prefix(3), id: \.self) { tid in
+                        Button {
+                            showAssignTags = true
+                        } label: {
+                            CustomerTagPillView(tagId: tid, compact: true)
+                        }
+                        .buttonStyle(.plain)
+                    }
+
                     Button {
                         showAssignTags = true
                     } label: {
                         HStack(spacing: 4) {
                             Image(systemName: "tag")
                                 .font(.system(size: 10))
-                            Text(currentChat.tags.isEmpty ? "标签" : "标签 \(currentChat.tags.count)")
+                            Text(currentChat.tags.isEmpty ? "标签" : (currentChat.tags.count > 3 ? "+\(currentChat.tags.count - 3)" : "改标签"))
                         }
                         .font(.caption2.weight(.medium))
                         .padding(.horizontal, 8)
@@ -1646,9 +1638,8 @@ struct ChatDetailView: View {
         }
         let items = visualMsgs.map { GalleryMediaItem.fromChatMessage($0, chatName: currentChat.name, activeAccount: currentChat.account) }
         guard !items.isEmpty else { return }
-        galleryItems = items
-        galleryInitialIndex = items.firstIndex(where: { $0.id == target.id }) ?? 0
-        showMediaGallery = true
+        let startIdx = items.firstIndex(where: { $0.id == target.id }) ?? 0
+        galleryPresentation = MediaGalleryPresentation(items: items, initialIndex: startIdx)
     }
 
     private func dispatchStagedMedia(_ items: [StagedSendMedia]) {
@@ -1804,7 +1795,8 @@ struct ChatDetailView: View {
                 ) {
                     try await api.fetchChatMediaWithMeta(account: mediaAcc, chatId: mediaChat, messageId: waId)
                 }
-                activeShareURL = await MediaDiskCache.shared.exportShareableCopy(of: cached, displayName: msg.media?.filename ?? cached.fileName)
+                let shareable = await MediaDiskCache.shared.exportShareableCopy(of: cached, displayName: msg.media?.filename ?? cached.fileName)
+                sharePresentation = MediaFilePresentation(url: shareable)
             } catch {
                 appState.showToast("文件准备失败：\(error.localizedDescription)")
             }
