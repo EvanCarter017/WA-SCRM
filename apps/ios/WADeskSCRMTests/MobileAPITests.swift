@@ -1049,4 +1049,83 @@ final class MobileAPITests: XCTestCase {
             try? FileManager.default.removeItem(at: file.fileURL)
         }
     }
+
+    @MainActor
+    func testMessageCacheSWRFreshnessLazyMergeAndCacheStats() throws {
+        let tmpDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("WADeskMsgCacheTest_\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        let cache = WorkspaceSnapshotCache(directory: tmpDir)
+        let makeMsg: (String, Int64, String, String) -> ChatMessage = { id, ts, text, status in
+            ChatMessage(
+                id: id, waId: "wa_\(id)", chatId: "17873156274@c.us", account: "wa1",
+                side: "out", type: "text", text: text, translation: "", translatedTo: "",
+                senderName: "", senderPhone: "", quotedId: "", quotedText: "", status: status,
+                hasMedia: false, media: nil, timestampMs: ts, at: ""
+            )
+        }
+
+        let m1 = makeMsg("m1", 1_734_700_001_000, "Older 1", "read")
+        let m2 = makeMsg("m2", 1_734_700_002_000, "Older 2", "read")
+        let m3 = makeMsg("m3", 1_734_700_003_000, "Latest 3", "delivered")
+        let m3Read = makeMsg("m3", 1_734_700_003_000, "Latest 3", "read")
+        let m4 = makeMsg("m4", 1_734_700_004_000, "Brand new 4", "sent")
+
+        // 1. Lazy older page prepend preserves deduplication & chronological order
+        let expanded = WorkspaceSnapshotCache.mergeOlderMessages(existing: [m3], olderPage: [m1, m2, m3])
+        XCTAssertEqual(expanded.map(\.id), ["m1", "m2", "m3"])
+
+        // 2. Fresh latest SWR merge preserves older lazy-loaded history AND updates ticks + new tail messages
+        let refreshed = WorkspaceSnapshotCache.mergeLatestMessages(cached: expanded, freshLatest: [m3Read, m4])
+        XCTAssertEqual(refreshed.map(\.id), ["m1", "m2", "m3", "m4"])
+        XCTAssertEqual(refreshed[2].status, "read")
+
+        // 3. Persist per-chat L2 SSD cache, verify cross-account isolation & stats
+        let nowMs: Int64 = 1_734_700_010_000
+        let entry = CachedChatMessages(
+            site: "mango",
+            username: "mango",
+            chatId: "17873156274@c.us",
+            messages: refreshed,
+            hasMore: true,
+            nextCursor: m1.timestampMs,
+            syncedEventSeq: 6900,
+            lastKnownMessageAt: m4.timestampMs,
+            savedAtMs: nowMs
+        )
+        cache.saveChatMessagesSync(entry)
+
+        let loaded = try XCTUnwrap(cache.loadChatMessages(site: "mango", username: "mango", chatId: "17873156274@c.us", nowMs: nowMs + 5_000))
+        XCTAssertEqual(loaded.messages.count, 4)
+        XCTAssertTrue(loaded.hasMore)
+        XCTAssertEqual(loaded.nextCursor, m1.timestampMs)
+        XCTAssertNil(cache.loadChatMessages(site: "yang", username: "yang", chatId: "17873156274@c.us", nowMs: nowMs + 5_000))
+
+        // 4. SWR freshness policy: skips network when unchanged & fresh; triggers on unread / newer ts / newer seq / >60s
+        XCTAssertFalse(WorkspaceSnapshotCache.shouldRevalidateChat(
+            cached: loaded, summaryLastMessageAt: m4.timestampMs, summaryUnread: 0, currentEventSeq: 6900, nowMs: nowMs + 10_000
+        ))
+        XCTAssertTrue(WorkspaceSnapshotCache.shouldRevalidateChat(
+            cached: loaded, summaryLastMessageAt: m4.timestampMs, summaryUnread: 1, currentEventSeq: 6900, nowMs: nowMs + 10_000
+        ))
+        XCTAssertTrue(WorkspaceSnapshotCache.shouldRevalidateChat(
+            cached: loaded, summaryLastMessageAt: m4.timestampMs + 1_000, summaryUnread: 0, currentEventSeq: 6900, nowMs: nowMs + 10_000
+        ))
+        XCTAssertTrue(WorkspaceSnapshotCache.shouldRevalidateChat(
+            cached: loaded, summaryLastMessageAt: m4.timestampMs, summaryUnread: 0, currentEventSeq: 6901, nowMs: nowMs + 10_000
+        ))
+        XCTAssertTrue(WorkspaceSnapshotCache.shouldRevalidateChat(
+            cached: loaded, summaryLastMessageAt: m4.timestampMs, summaryUnread: 0, currentEventSeq: 6900, nowMs: nowMs + 65_000
+        ))
+
+        // 5. Storage stats & clearAll wipe disk cleanly
+        let statsBefore = cache.storageStats()
+        XCTAssertEqual(statsBefore.cachedChatCount, 1)
+        XCTAssertGreaterThan(statsBefore.messageCacheBytes, 0)
+        cache.clearAll()
+        let statsAfter = cache.storageStats()
+        XCTAssertEqual(statsAfter.cachedChatCount, 0)
+        XCTAssertEqual(statsAfter.messageCacheBytes, 0)
+    }
 }

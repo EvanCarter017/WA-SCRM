@@ -8,7 +8,13 @@ struct ChatDetailView: View {
     let chat: ChatSummary
 
     @State private var messages: [ChatMessage] = []
-    @State private var isLoading = true
+    @State private var isLoading = false
+    @State private var isLoadingOlder = false
+    @State private var hasMoreHistory = false
+    @State private var olderCursor: Int64?
+    @State private var didInitialScroll = false
+    @State private var lastTailMessageId: String?
+    @State private var pendingScrollRestoreId: String?
     @State private var draftText = ""
     @State private var isSending = false
     @State private var isTranslating = false
@@ -174,6 +180,35 @@ struct ChatDetailView: View {
                             )
                             .padding(.top, 40)
                         } else {
+                            if hasMoreHistory {
+                                HStack(spacing: 8) {
+                                    if isLoadingOlder {
+                                        ProgressView()
+                                            .controlSize(.small)
+                                        Text("正在懒加载更早记录…")
+                                            .font(.caption)
+                                            .foregroundStyle(.secondary)
+                                    } else {
+                                        Button {
+                                            Task { await loadOlderMessages() }
+                                        } label: {
+                                            Label("上滑或点击加载更早消息", systemImage: "arrow.up.circle")
+                                                .font(.caption.weight(.medium))
+                                                .foregroundStyle(.secondary)
+                                        }
+                                        .buttonStyle(.plain)
+                                    }
+                                }
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 8)
+                                .id("load_older_trigger")
+                                .onAppear {
+                                    if didInitialScroll && !isLoadingOlder {
+                                        Task { await loadOlderMessages() }
+                                    }
+                                }
+                            }
+
                             ForEach(Array(messages.enumerated()), id: \.element.id) { idx, msg in
                                 if shouldShowDayDivider(at: idx) {
                                     Text(WADeskTheme.formatDayDivider(msg.timestampMs))
@@ -304,8 +339,34 @@ struct ChatDetailView: View {
                 .scrollDismissesKeyboard(.interactively)
                 .background(colorScheme == .dark ? WADeskTheme.chatCanvasDark : WADeskTheme.chatCanvasLight)
                 .onChange(of: messages.count) { _, _ in
-                    withAnimation(.easeOut(duration: 0.2)) {
+                    if let anchorId = pendingScrollRestoreId {
+                        pendingScrollRestoreId = nil
+                        proxy.scrollTo(anchorId, anchor: .top)
+                        return
+                    }
+                    let newTailId = messages.last?.id
+                    if !didInitialScroll && !messages.isEmpty {
+                        didInitialScroll = true
+                        lastTailMessageId = newTailId
                         proxy.scrollTo("bottom_anchor", anchor: .bottom)
+                    } else if let newTailId, newTailId != lastTailMessageId {
+                        lastTailMessageId = newTailId
+                        withAnimation(.easeOut(duration: 0.2)) {
+                            proxy.scrollTo("bottom_anchor", anchor: .bottom)
+                        }
+                    }
+                }
+                .onAppear {
+                    if messages.isEmpty, let cached = appState.cachedMessagesState(for: currentChat.chatId), !cached.messages.isEmpty {
+                        messages = cached.messages
+                        hasMoreHistory = cached.hasMore
+                        olderCursor = cached.nextCursor ?? cached.messages.first?.timestampMs
+                        isLoading = false
+                        didInitialScroll = true
+                        lastTailMessageId = cached.messages.last?.id
+                        DispatchQueue.main.async {
+                            proxy.scrollTo("bottom_anchor", anchor: .bottom)
+                        }
                     }
                 }
                 .onChange(of: pendingOutgoingMedia.count) { _, _ in
@@ -529,13 +590,16 @@ struct ChatDetailView: View {
             }
         }
         .task {
-            await loadMessages()
+            await loadMessages(force: false)
             appState.markChatRead(chatId: currentChat.chatId)
             if let prefill = appState.pendingComposerDraftByChat.removeValue(forKey: currentChat.chatId), !prefill.isEmpty {
                 draftText = prefill
                 outboundPreview = nil
                 appState.showToast("已带入内容至输入框，确认后发送")
             }
+        }
+        .onChange(of: appState.lastEventSeq) { _, _ in
+            Task { await loadMessages(force: true) }
         }
         .onChange(of: draftText) { _, newVal in
             let trimmed = newVal.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1618,15 +1682,92 @@ struct ChatDetailView: View {
         }
     }
 
-    private func loadMessages() async {
-        isLoading = true
+    private func loadMessages(force: Bool = true) async {
+        let chatId = currentChat.chatId
+        let cached = appState.cachedMessagesState(for: chatId)
+
+        // 1. Instant 0ms L1/L2 cache display (never blank out or show spinner if cached messages exist!)
+        if messages.isEmpty, let cached, !cached.messages.isEmpty {
+            messages = cached.messages
+            hasMoreHistory = cached.hasMore
+            olderCursor = cached.nextCursor ?? cached.messages.first?.timestampMs
+            isLoading = false
+        }
+
+        // 2. Freshness guard: skip network completely when cache is already synced with latest seq & timestamp
+        if !force && !appState.shouldRevalidateChat(currentChat, cached: cached) {
+            isLoading = false
+            return
+        }
+
+        // 3. Only display loading spinner on true cold cache miss (empty screen)
+        if messages.isEmpty {
+            isLoading = true
+        }
         defer { isLoading = false }
         do {
-            let res = try await appState.api.fetchMessages(chatId: currentChat.chatId)
-            messages = res.messages
-            appState.mockStore.hydrateOnlineMessages(chatId: currentChat.chatId, messages: res.messages)
+            let res = try await appState.api.fetchMessages(chatId: chatId, limit: 60)
+            let merged = WorkspaceSnapshotCache.mergeLatestMessages(
+                cached: messages.isEmpty ? (cached?.messages ?? []) : messages,
+                freshLatest: res.messages
+            )
+            let mergedHasMore = hasMoreHistory || (cached?.hasMore ?? false) || res.hasMore
+            let earliestTs = merged.first(where: { $0.timestampMs > 0 })?.timestampMs
+            let nextCur = mergedHasMore ? (earliestTs ?? res.nextCursor) : nil
+
+            messages = merged
+            hasMoreHistory = mergedHasMore
+            olderCursor = nextCur
+            errorText = nil
+
+            appState.storeChatMessages(
+                chatId: chatId,
+                messages: merged,
+                hasMore: mergedHasMore,
+                nextCursor: nextCur,
+                syncedEventSeq: max(appState.lastEventSeq, res.lastEventSeq),
+                lastKnownMessageAt: max(currentChat.lastMessageAt, res.chat.lastMessageAt)
+            )
         } catch {
-            errorText = error.localizedDescription
+            if messages.isEmpty {
+                errorText = error.localizedDescription
+            }
+        }
+    }
+
+    private func loadOlderMessages() async {
+        guard hasMoreHistory, !isLoadingOlder else { return }
+        let cursor = olderCursor ?? messages.first(where: { $0.timestampMs > 0 })?.timestampMs
+        guard let beforeTs = cursor, beforeTs > 0 else {
+            hasMoreHistory = false
+            return
+        }
+        isLoadingOlder = true
+        defer { isLoadingOlder = false }
+        let anchorId = messages.first?.id
+        do {
+            let res = try await appState.api.fetchMessages(chatId: currentChat.chatId, limit: 60, before: beforeTs)
+            guard !res.messages.isEmpty else {
+                hasMoreHistory = false
+                olderCursor = nil
+                return
+            }
+            let merged = WorkspaceSnapshotCache.mergeOlderMessages(existing: messages, olderPage: res.messages)
+            pendingScrollRestoreId = anchorId
+            messages = merged
+            hasMoreHistory = res.hasMore
+            olderCursor = res.hasMore ? (res.nextCursor ?? res.messages.first(where: { $0.timestampMs > 0 })?.timestampMs) : nil
+
+            appState.storeChatMessages(
+                chatId: currentChat.chatId,
+                messages: merged,
+                hasMore: hasMoreHistory,
+                nextCursor: olderCursor,
+                syncedEventSeq: max(appState.lastEventSeq, res.lastEventSeq),
+                lastKnownMessageAt: currentChat.lastMessageAt
+            )
+        } catch {
+            appState.showToast("加载更早消息失败：\(error.localizedDescription)")
         }
     }
 

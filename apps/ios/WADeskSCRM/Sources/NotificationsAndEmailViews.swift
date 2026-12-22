@@ -1627,7 +1627,20 @@ struct EmailThreadDetailView: View {
     }
 
     private func loadDetail() async {
-        isLoading = true
+        // 1. Instant 0ms L1/L2 cache hydration so re-opening email threads never flashes a blank loader
+        if let cached = appState.cachedEmailDetail(for: threadId) {
+            let detail = cached.detail
+            thread = detail.thread
+            messages = detail.messages
+            channels = detail.availableChannels.isEmpty ? appState.emailChannels : detail.availableChannels
+            globalPolicy = detail.globalPolicy
+            if selectedStoreId.isEmpty {
+                selectedStoreId = detail.defaultStoreId.isEmpty ? (detail.thread.storeId.isEmpty ? (channels.first(where: \.enabled)?.storeId ?? "") : detail.thread.storeId) : detail.defaultStoreId
+            }
+            isLoading = false
+        } else {
+            isLoading = true
+        }
         loadError = nil
         defer { isLoading = false }
         do {
@@ -1639,9 +1652,12 @@ struct EmailThreadDetailView: View {
             if selectedStoreId.isEmpty {
                 selectedStoreId = detail.defaultStoreId.isEmpty ? (detail.thread.storeId.isEmpty ? (channels.first(where: \.enabled)?.storeId ?? "") : detail.thread.storeId) : detail.defaultStoreId
             }
+            appState.storeEmailDetail(detail)
             await appState.refreshEmailThreads(silent: true)
         } catch {
-            loadError = error.localizedDescription
+            if messages.isEmpty {
+                loadError = error.localizedDescription
+            }
         }
     }
 

@@ -1854,7 +1854,7 @@ public struct EmailMessageItem: Codable, Sendable, Identifiable, Hashable {
     }
 }
 
-public struct EmailThreadDetailResponse: Decodable, Sendable {
+public struct EmailThreadDetailResponse: Codable, Sendable {
     public let ok: Bool
     public let thread: EmailThreadSummary
     public let messages: [EmailMessageItem]

@@ -1562,6 +1562,10 @@ struct AccountsAndAISettingsView: View {
     @State private var editingRepAccount: WAAccountStatus?
     @State private var repNameDraft = ""
     @State private var confirmLogout = false
+    @State private var cacheUsage: LocalCacheUsageSummary = .empty
+    @State private var loadingCacheUsage = true
+    @State private var clearingCache = false
+    @State private var confirmClearCache = false
 
     var body: some View {
         @Bindable var state = appState
@@ -1629,6 +1633,52 @@ struct AccountsAndAISettingsView: View {
                 ))
             }
 
+            Section {
+                HStack {
+                    Text("会话与消息缓存")
+                    Spacer()
+                    if loadingCacheUsage {
+                        ProgressView().controlSize(.small)
+                    } else {
+                        Text("\(cacheUsage.cachedChatCount) 会话 / \(cacheUsage.cachedEmailCount) 邮件 · \(LocalCacheUsageSummary.formatBytes(cacheUsage.dataBytes))")
+                            .font(.caption.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                HStack {
+                    Text("图片、视频与头像缓存")
+                    Spacer()
+                    Text(loadingCacheUsage ? "计算中…" : "\(cacheUsage.mediaFileCount) 文件 · \(LocalCacheUsageSummary.formatBytes(cacheUsage.mediaBytes))")
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                }
+                HStack {
+                    Text("缓存同步策略")
+                    Spacer()
+                    Text("本地优先 · 上滑懒加载")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(WADeskTheme.waGreen)
+                }
+                Button(role: .destructive) {
+                    confirmClearCache = true
+                } label: {
+                    HStack {
+                        Text(clearingCache ? "正在清理缓存…" : "清理本地缓存（保留登录态）")
+                        Spacer()
+                        if !loadingCacheUsage && cacheUsage.totalBytes > 0 {
+                            Text(LocalCacheUsageSummary.formatBytes(cacheUsage.totalBytes))
+                                .font(.caption.monospacedDigit())
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                }
+                .disabled(clearingCache || (!loadingCacheUsage && cacheUsage.totalBytes == 0))
+            } header: {
+                Text("本地缓存管理")
+            } footer: {
+                Text("会话列表、聊天记录、邮件详情与客户头像均自动缓存在本机沙盒中（7 天 LRU 自动淘汰），进入会话优先秒开并在后台增量校对，向上滑动自动懒加载更早历史。")
+            }
+
             if let session = appState.session {
                 Section("账号与版本") {
                     HStack {
@@ -1683,6 +1733,24 @@ struct AccountsAndAISettingsView: View {
         .confirmationDialog("确认退出当前工作台？", isPresented: $confirmLogout, titleVisibility: .visible) {
             Button("退出登录", role: .destructive) { Task { await appState.logout() } }
             Button("取消", role: .cancel) {}
+        }
+        .confirmationDialog("清理全部本地缓存？", isPresented: $confirmClearCache, titleVisibility: .visible) {
+            Button("确认清理", role: .destructive) {
+                Task {
+                    clearingCache = true
+                    await appState.clearLocalCachesPreservingSession()
+                    cacheUsage = await appState.computeLocalCacheUsage()
+                    clearingCache = false
+                }
+            }
+            Button("取消", role: .cancel) {}
+        } message: {
+            Text("将清空本机缓存的会话快照、聊天记录、邮件缓存及图片/视频文件（不影响线上数据与登录态），下次打开会重新按需同步。")
+        }
+        .task {
+            loadingCacheUsage = true
+            cacheUsage = await appState.computeLocalCacheUsage()
+            loadingCacheUsage = false
         }
     }
 }

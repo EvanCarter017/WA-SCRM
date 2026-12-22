@@ -103,8 +103,11 @@ final class AppState {
     private var sseTask: Task<Void, Never>?
     private var activeChatsRefreshTask: Task<Void, Never>?
     private var deferredWarmupTask: Task<Void, Never>?
+    private var prewarmMessagesTask: Task<Void, Never>?
     private var configuredAccounts: [WAAccountStatus] = []
     private var liveStatusAccounts: [WAAccountStatus] = []
+    private var cachedChatMetaById: [String: CachedChatMessages] = [:]
+    private var cachedEmailDetailById: [String: CachedEmailThread] = [:]
 
     init(
         api: MobileAPIClient = MobileAPIClient(),
@@ -219,6 +222,10 @@ final class AppState {
             let stored = StoredSession(token: res.token, site: res.site, username: res.user.username, displayName: res.user.name, role: res.user.role)
             try keychain.saveSession(stored)
             deferredWarmupTask?.cancel()
+            prewarmMessagesTask?.cancel()
+            prewarmMessagesTask = nil
+            cachedChatMetaById.removeAll()
+            cachedEmailDetailById.removeAll()
             snapshotCache?.clearAll()
             mockStore.resetAll()
             hydratedFromDiskCache = false
@@ -277,8 +284,13 @@ final class AppState {
             persistColdStartSnapshot()
 
             let topAvatarPaths = Array(dRes.chats.prefix(16).map(\.avatarUrl))
+            let topChatsToWarm = Array(dRes.chats.prefix(8))
             Task { @MainActor [weak self] in
                 await self?.prewarmAvatarImages(paths: topAvatarPaths)
+            }
+            prewarmMessagesTask?.cancel()
+            prewarmMessagesTask = Task { @MainActor [weak self] in
+                await self?.prewarmTopChatMessages(chats: topChatsToWarm)
             }
         case let .failure(error):
             if case let MobileAPIError.httpStatus(code, _) = error, code == 401 {
@@ -353,6 +365,12 @@ final class AppState {
         groupUnreadCount = snap.groupUnreadCount
         crmNotifPendingCount = snap.crmNotifPendingCount
         emailCounts = snap.emailCounts
+        if !snap.emailThreads.isEmpty {
+            emailThreads = snap.emailThreads
+        }
+        if !snap.crmNotificationsPending.isEmpty {
+            crmNotificationsPending = snap.crmNotificationsPending
+        }
         lastEventSeq = snap.lastEventSeq
         hydratedFromDiskCache = true
         syncFromMockStore()
@@ -360,7 +378,7 @@ final class AppState {
 
     func persistColdStartSnapshot() {
         guard let session, let snapshotCache else { return }
-        guard !directChats.isEmpty || !groupChats.isEmpty || !archivedDirectChats.isEmpty else { return }
+        guard !directChats.isEmpty || !groupChats.isEmpty || !archivedDirectChats.isEmpty || !emailThreads.isEmpty else { return }
         let snap = WorkspaceColdStartSnapshot(
             site: session.site,
             username: session.username,
@@ -374,9 +392,181 @@ final class AppState {
             groupUnreadCount: groupUnreadCount,
             crmNotifPendingCount: crmNotifPendingCount,
             emailCounts: emailCounts,
-            lastEventSeq: lastEventSeq
+            lastEventSeq: lastEventSeq,
+            emailThreads: Array(emailThreads.prefix(80)),
+            crmNotificationsPending: Array(crmNotificationsPending.prefix(50))
         )
         snapshotCache.saveAsync(snap)
+    }
+
+    // MARK: - L1 RAM + L2 SSD Per-Chat & Email Message Cache Management
+
+    /// Synchronously retrieves cached messages from L1 RAM or L2 SSD (~1-3ms) so opening any chat displays immediately at 0ms.
+    func cachedMessagesState(for chatId: String) -> CachedChatMessages? {
+        if let hit = cachedChatMetaById[chatId], !hit.messages.isEmpty {
+            return hit
+        }
+        if let session, let disk = snapshotCache?.loadChatMessages(site: session.site, username: session.username, chatId: chatId), !disk.messages.isEmpty {
+            cachedChatMetaById[chatId] = disk
+            mockStore.hydrateOnlineMessages(chatId: chatId, messages: disk.messages)
+            return disk
+        }
+        let ramMsgs = mockStore.messages(for: chatId)
+        if !ramMsgs.isEmpty, let session {
+            let maxTs = ramMsgs.map(\.timestampMs).max() ?? 0
+            return CachedChatMessages(
+                site: session.site,
+                username: session.username,
+                chatId: chatId,
+                messages: ramMsgs,
+                hasMore: false,
+                nextCursor: nil,
+                syncedEventSeq: 0,
+                lastKnownMessageAt: maxTs,
+                savedAtMs: 0
+            )
+        }
+        return nil
+    }
+
+    /// Saves messages into L1 RAM (`mockStore` + metadata map) and L2 SSD LRU cache asynchronously.
+    func storeChatMessages(
+        chatId: String,
+        messages: [ChatMessage],
+        hasMore: Bool,
+        nextCursor: Int64?,
+        syncedEventSeq: Int? = nil,
+        lastKnownMessageAt: Int64? = nil
+    ) {
+        mockStore.hydrateOnlineMessages(chatId: chatId, messages: messages)
+        guard let session else { return }
+        let msgMaxTs = messages.filter { !$0.isHandoffDivider && $0.side != "sys" }.map(\.timestampMs).max() ?? 0
+        let effectiveLastAt = max(lastKnownMessageAt ?? 0, msgMaxTs)
+        let entry = CachedChatMessages(
+            site: session.site,
+            username: session.username,
+            chatId: chatId,
+            messages: messages,
+            hasMore: hasMore,
+            nextCursor: nextCursor,
+            syncedEventSeq: max(syncedEventSeq ?? lastEventSeq, 0),
+            lastKnownMessageAt: effectiveLastAt
+        )
+        cachedChatMetaById[chatId] = entry
+        snapshotCache?.saveChatMessagesAsync(entry)
+    }
+
+    /// Returns true if entering `chat` should hit the server in background; false skips redundant fetches completely!
+    func shouldRevalidateChat(_ chat: ChatSummary, cached: CachedChatMessages?) -> Bool {
+        WorkspaceSnapshotCache.shouldRevalidateChat(
+            cached: cached,
+            summaryLastMessageAt: chat.lastMessageAt,
+            summaryUnread: chat.unread,
+            currentEventSeq: lastEventSeq
+        )
+    }
+
+    /// Synchronously retrieves a cached email thread detail from L1 RAM or L2 SSD.
+    func cachedEmailDetail(for threadId: String) -> CachedEmailThread? {
+        if let hit = cachedEmailDetailById[threadId] {
+            return hit
+        }
+        guard let session,
+              let disk = snapshotCache?.loadEmailThread(site: session.site, username: session.username, threadId: threadId) else {
+            return nil
+        }
+        cachedEmailDetailById[threadId] = disk
+        return disk
+    }
+
+    /// Persists an email thread detail into L1 RAM and L2 SSD LRU cache.
+    func storeEmailDetail(_ detail: EmailThreadDetailResponse) {
+        guard let session else { return }
+        let entry = CachedEmailThread(
+            site: session.site,
+            username: session.username,
+            threadId: detail.thread.id,
+            detail: detail
+        )
+        cachedEmailDetailById[detail.thread.id] = entry
+        snapshotCache?.saveEmailThreadAsync(entry)
+    }
+
+    /// Silently pre-warms messages for the top active chats after Stage-1 bootstrap (skipping chats already fresh on SSD,
+    /// capped at 2 concurrent fetches so user taps always win).
+    private func prewarmTopChatMessages(chats: [ChatSummary]) async {
+        guard session != nil, !chats.isEmpty else { return }
+        let staleTargets = chats.filter { chat in
+            let cached = cachedMessagesState(for: chat.chatId)
+            return shouldRevalidateChat(chat, cached: cached)
+        }
+        guard !staleTargets.isEmpty else { return }
+
+        var idx = 0
+        while idx < staleTargets.count, !Task.isCancelled {
+            let batch = Array(staleTargets[idx ..< min(idx + 2, staleTargets.count)])
+            idx += 2
+            await withTaskGroup(of: Void.self) { group in
+                for chat in batch {
+                    group.addTask { [weak self] in
+                        guard let self, !Task.isCancelled else { return }
+                        if let res = try? await self.api.fetchMessages(chatId: chat.chatId, limit: 60) {
+                            await MainActor.run {
+                                let existing = self.cachedMessagesState(for: chat.chatId)
+                                let merged = WorkspaceSnapshotCache.mergeLatestMessages(
+                                    cached: existing?.messages ?? [],
+                                    freshLatest: res.messages
+                                )
+                                let mergedHasMore = (existing?.hasMore ?? false) || res.hasMore
+                                let mergedCursor = existing?.messages.isEmpty == false
+                                    ? (merged.first?.timestampMs ?? res.nextCursor)
+                                    : res.nextCursor
+                                self.storeChatMessages(
+                                    chatId: chat.chatId,
+                                    messages: merged,
+                                    hasMore: mergedHasMore,
+                                    nextCursor: mergedCursor,
+                                    syncedEventSeq: max(self.lastEventSeq, res.lastEventSeq),
+                                    lastKnownMessageAt: max(chat.lastMessageAt, res.chat.lastMessageAt)
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Computes live local cache footprint across workspace snapshots, chat/email message caches, and media/avatar SSD files.
+    func computeLocalCacheUsage() async -> LocalCacheUsageSummary {
+        let dataStats = snapshotCache?.storageStats() ?? (0, 0, 0, 0)
+        let mediaStats = await MediaDiskCache.shared.storageStats()
+        return LocalCacheUsageSummary(
+            snapshotBytes: dataStats.snapshotBytes,
+            messageCacheBytes: dataStats.messageCacheBytes,
+            cachedChatCount: dataStats.cachedChatCount,
+            cachedEmailCount: dataStats.cachedEmailCount,
+            mediaBytes: mediaStats.totalBytes,
+            mediaFileCount: mediaStats.fileCount
+        )
+    }
+
+    /// Clears all local disk & memory caches while preserving the current login session, then silently refreshes live state.
+    func clearLocalCachesPreservingSession() async {
+        prewarmMessagesTask?.cancel()
+        prewarmMessagesTask = nil
+        cachedChatMetaById.removeAll()
+        cachedEmailDetailById.removeAll()
+        snapshotCache?.clearAll()
+        LocalMediaResolver.clearImageCache()
+        await MediaDiskCache.shared.clearAll()
+        hydratedFromDiskCache = false
+        showToast("本地缓存已清空，正在后台同步最新数据")
+        if session != nil {
+            Task { @MainActor [weak self] in
+                await self?.hydrateStageOneCriticalChats()
+            }
+        }
     }
 
     private func prewarmAvatarImages(paths: [String]) async {
@@ -421,6 +611,10 @@ final class AppState {
         stopLiveSSE()
         deferredWarmupTask?.cancel()
         deferredWarmupTask = nil
+        prewarmMessagesTask?.cancel()
+        prewarmMessagesTask = nil
+        cachedChatMetaById.removeAll()
+        cachedEmailDetailById.removeAll()
         VoicePlaybackController.shared.stop()
         await api.logout(deviceToken: apnsToken)
         keychain.clearSession()

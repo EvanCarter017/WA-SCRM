@@ -90,6 +90,23 @@ actor MediaDiskCache {
         }
     }
 
+    func storageStats() -> (fileCount: Int, totalBytes: Int64) {
+        let dir = cacheDirectory
+        guard let urls = try? fm.contentsOfDirectory(
+            at: dir,
+            includingPropertiesForKeys: [.fileSizeKey],
+            options: [.skipsHiddenFiles]
+        ) else {
+            return (0, 0)
+        }
+        var total: Int64 = 0
+        for u in urls {
+            let sz = Int64((try? u.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0)
+            total += sz
+        }
+        return (urls.count, total)
+    }
+
     func existingFile(cacheKey: String, preferredFileName: String = "", preferredMime: String = "") -> CachedMediaFile? {
         let digest = sha256Hex(cacheKey)
         let dir = cacheDirectory
