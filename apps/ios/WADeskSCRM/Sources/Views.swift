@@ -204,6 +204,8 @@ struct WhatsAppReceiptTickView: View {
 
 struct RootView: View {
     @Environment(AppState.self) private var appState
+    @State private var showSplash = true
+    @State private var contentSettled = false
 
     var body: some View {
         ZStack(alignment: .top) {
@@ -214,6 +216,8 @@ struct RootView: View {
                     LoginView()
                 }
             }
+            .scaleEffect(showSplash && !contentSettled ? 0.972 : 1.0)
+            .animation(.easeOut(duration: 0.28), value: contentSettled)
 
             if let banner = appState.activeBanner {
                 InAppPushBannerView(banner: banner) {
@@ -244,6 +248,33 @@ struct RootView: View {
                 .allowsHitTesting(false)
                 .transition(.opacity.combined(with: .scale(scale: 0.96)))
                 .zIndex(55)
+            }
+
+            if showSplash {
+                SplashLaunchView(
+                    onBeginDismiss: {
+                        contentSettled = true
+                    },
+                    onFinish: {
+                        showSplash = false
+                    }
+                )
+                .transition(.opacity)
+                .zIndex(100)
+            }
+        }
+        .onAppear {
+            if SplashLaunchPolicy.shouldSkipImmediately(hasPendingPushDeepLink: appState.hasPendingPushDeepLink) {
+                contentSettled = true
+                showSplash = false
+            }
+        }
+        .onChange(of: appState.hasPendingPushDeepLink) { _, hasDeepLink in
+            if showSplash && SplashLaunchPolicy.shouldSkipImmediately(hasPendingPushDeepLink: hasDeepLink) {
+                contentSettled = true
+                withAnimation(.easeOut(duration: 0.14)) {
+                    showSplash = false
+                }
             }
         }
         .animation(.spring(duration: 0.28), value: appState.activeBanner?.id)

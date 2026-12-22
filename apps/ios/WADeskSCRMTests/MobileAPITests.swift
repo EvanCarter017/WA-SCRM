@@ -928,4 +928,37 @@ final class MobileAPITests: XCTestCase {
         XCTAssertEqual(state.selectedTab, 4)
         XCTAssertTrue(state.pendingOpenNotificationsCenter)
     }
+
+    @MainActor
+    func testSplashLaunchPolicyAndVectorShapesGeometry() {
+        // 1. Policy: normal launch plays 1.15s splash; APNs push deep-link skips immediately
+        XCTAssertEqual(SplashLaunchPolicy.totalDuration, 1.15, accuracy: 0.001)
+        XCTAssertFalse(SplashLaunchPolicy.shouldSkipImmediately(hasPendingPushDeepLink: false))
+        XCTAssertTrue(SplashLaunchPolicy.shouldSkipImmediately(hasPendingPushDeepLink: true))
+
+        let state = AppState(api: MobileAPIClient(), keychain: KeychainStore(service: "com.lunhuiyan.wadesk.test.splash"))
+        XCTAssertFalse(state.hasPendingPushDeepLink)
+        state.openChatFromPush("17873156274@c.us")
+        XCTAssertTrue(state.hasPendingPushDeepLink)
+
+        // 2. Vector shape bounding rects match the 200x200 AppIcon-1024.png design grid
+        let canvas = CGRect(x: 0, y: 0, width: 200, height: 200)
+        let bubbleRect = WADeskSplashBubbleShape().path(in: canvas).boundingRect
+        XCTAssertLessThanOrEqual(bubbleRect.minX, 41.0)
+        XCTAssertGreaterThanOrEqual(bubbleRect.maxX, 158.0)
+        XCTAssertLessThanOrEqual(bubbleRect.minY, 38.0)
+        XCTAssertGreaterThanOrEqual(bubbleRect.maxY, 157.5)
+
+        let greenRect = WADeskSplashGreenTickShape().path(in: canvas).boundingRect
+        XCTAssertEqual(greenRect.minX, 65.0, accuracy: 0.5)
+        XCTAssertEqual(greenRect.maxX, 116.5, accuracy: 0.5)
+        XCTAssertEqual(greenRect.minY, 75.5, accuracy: 0.5)
+        XCTAssertEqual(greenRect.maxY, 115.5, accuracy: 0.5)
+
+        let blueRect = WADeskSplashBlueTickShape().path(in: canvas).boundingRect
+        XCTAssertEqual(blueRect.minX, 96.0, accuracy: 0.5)
+        XCTAssertEqual(blueRect.maxX, 139.0, accuracy: 0.5)
+        XCTAssertEqual(blueRect.minY, 75.5, accuracy: 0.5)
+        XCTAssertEqual(blueRect.maxY, 116.0, accuracy: 0.5)
+    }
 }

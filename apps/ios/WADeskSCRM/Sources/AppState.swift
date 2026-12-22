@@ -90,6 +90,13 @@ final class AppState {
     var isBusy: Bool = false
     var errorMessage: String?
 
+    /// True whenever the user cold-launched or tapped an APNs notification (chat, email, or system alert).
+    var hasPendingPushDeepLink: Bool {
+        pendingDeepLinkChatId != nil
+            || pendingDeepLinkEmailThreadId != nil
+            || pendingOpenNotificationsCenter
+    }
+
     private var sseTask: Task<Void, Never>?
     private var activeChatsRefreshTask: Task<Void, Never>?
     private var configuredAccounts: [WAAccountStatus] = []
