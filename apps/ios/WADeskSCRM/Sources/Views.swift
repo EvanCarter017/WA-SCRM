@@ -437,6 +437,7 @@ struct WorkspaceTabView: View {
     @Environment(AppState.self) private var appState
     @State private var showGroupManager = false
     @State private var showTagManager = false
+    @State private var showNotificationsCenter = false
 
     private let columns = [
         GridItem(.flexible(), spacing: 12),
@@ -726,6 +727,21 @@ struct WorkspaceTabView: View {
             }
             .sheet(isPresented: $showGroupManager) {
                 AssignCustomerGroupsSheet(chatIds: [], isManageOnly: true)
+            }
+            .navigationDestination(isPresented: $showNotificationsCenter) {
+                SystemNotificationsView()
+            }
+            .onAppear {
+                if appState.pendingOpenNotificationsCenter {
+                    appState.pendingOpenNotificationsCenter = false
+                    showNotificationsCenter = true
+                }
+            }
+            .onChange(of: appState.pendingOpenNotificationsCenter) { _, pending in
+                if pending {
+                    appState.pendingOpenNotificationsCenter = false
+                    showNotificationsCenter = true
+                }
             }
             .task {
                 await appState.refreshNotifications(status: "pending", silent: true)

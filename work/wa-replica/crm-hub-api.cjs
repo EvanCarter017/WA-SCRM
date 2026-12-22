@@ -65,7 +65,7 @@ function sameOriginOk(req) {
   }
 }
 
-function createCrmHubApi({ dir, site, options = {} }) {
+function createCrmHubApi({ dir, site, apnsPush = null, options = {} }) {
   const dbPath = path.join(dir, 'crm.db');
   const backupDir = path.join(dir, 'backups');
   const db = openCrmDb(dbPath);
@@ -91,6 +91,17 @@ function createCrmHubApi({ dir, site, options = {} }) {
     },
     onNotify: (target, payload) => {
       wsHub?.broadcastNotification(target, payload);
+      if (
+        apnsPush &&
+        typeof apnsPush.notifyCrmDevices === 'function' &&
+        apnsPush.isConfigured?.() &&
+        (payload?.type === 'notification:created' || payload?.type === 'notification:new') &&
+        payload?.notification
+      ) {
+        dispatchCrmApnsPush(target, payload).catch((err) => {
+          console.error(`apns crm dispatch error error=${err?.code || err?.message || 'unknown'}`);
+        });
+      }
     },
     resolveAgentName: (rawKey) => {
       const k = String(rawKey || '').trim().toLowerCase();
@@ -123,6 +134,105 @@ function createCrmHubApi({ dir, site, options = {} }) {
     canUserAccessCustomer: (user, customerId) => service.canUserAccessCustomer(user, customerId),
     sanitizePayloadForUser: (user, payload) => service.sanitizeWsPayloadForUser(user, payload),
   });
+
+  function crmPushFallbackTitle(kind) {
+    switch (String(kind || '')) {
+      case 'email_inbound': return '收到客户邮件';
+      case 'tier_auto_upgraded': return '客户等级自动升级';
+      case 'tier_upgrade_suggestion': return '客户升级审批提醒';
+      case 'logistics_exception': return '物流异常预警';
+      case 'logistics_expired': return '物流超时预警';
+      case 'customer_activity': return '客户新动态';
+      default: return '系统通知';
+    }
+  }
+
+  async function dispatchCrmApnsPush(target, payload) {
+    const devices = typeof apnsPush.listAllIosDevices === 'function' ? apnsPush.listAllIosDevices() : [];
+    if (!devices.length) return { attempted: 0, sent: 0 };
+
+    const rawTargets = Array.isArray(target?.targetOwners)
+      ? target.targetOwners
+      : (target?.targetOwner ? [target.targetOwner] : []);
+    const targetSet = new Set(rawTargets.map((x) => String(x || '').trim().toLowerCase()).filter(Boolean));
+    const customerId = String(target?.customerId || payload?.customerId || payload?.notification?.customerId || '').trim();
+
+    let usersById = new Map();
+    let usersByName = new Map();
+    try {
+      for (const u of site?.auth?.listUsers?.() || []) {
+        if (u?.id) usersById.set(Number(u.id), u);
+        if (u?.username) usersByName.set(String(u.username).trim().toLowerCase(), u);
+      }
+    } catch {}
+
+    const badgeByUserKey = new Map();
+    const deliveries = [];
+    for (const d of devices) {
+      const uname = String(d.username || '').trim().toLowerCase();
+      const usite = String(d.site || '').trim().toLowerCase();
+      const authUser = usersById.get(Number(d.user_id)) || usersByName.get(uname) || {
+        id: Number(d.user_id) || 0,
+        username: uname,
+        site: usite,
+        role: usite === 'master' ? 'admin' : 'agent',
+        disabled: false,
+      };
+      if (!authUser || authUser.disabled || authUser.role === 'tech') continue;
+      const isSup = authUser.role === 'admin' || authUser.role === 'supervisor';
+      if (!isSup && customerId && !service.canUserAccessCustomer(authUser, customerId)) continue;
+      const effName = String(authUser.username || uname).trim().toLowerCase();
+      const effSite = String(authUser.site || usite).trim().toLowerCase();
+      const allowed =
+        isSup ||
+        (targetSet.size > 0 && (targetSet.has(effName) || (effSite && targetSet.has(effSite))));
+      if (!allowed) continue;
+
+      const sanitized = service.sanitizeWsPayloadForUser(authUser, payload);
+      const n = sanitized?.notification || payload.notification;
+      if (!n) continue;
+
+      const kind = String(n.kind || '');
+      const storeDomain = String(n.payload?.storeDomain || '').trim();
+      const threadId = String(n.payload?.threadId || '').trim();
+      const title = String(n.title || '').trim() || crmPushFallbackTitle(kind);
+      const detail = String(n.detail || '').trim();
+      const subtitle = storeDomain || (n.customerName && !title.includes(n.customerName) ? String(n.customerName) : '');
+      const body = detail || title;
+
+      const badgeKey = `${authUser.role}:${effName}:${effSite}`;
+      let badge = badgeByUserKey.get(badgeKey);
+      if (badge === undefined) {
+        try {
+          badge = Math.max(1, Number(service.listNotifications(authUser, { status: 'pending', limit: 1 })?.pendingCount || 1));
+        } catch {
+          badge = 1;
+        }
+        badgeByUserKey.set(badgeKey, badge);
+      }
+
+      deliveries.push({
+        device: d,
+        title,
+        subtitle,
+        body,
+        badge,
+        collapseId: String(n.id || ''),
+        threadId: kind === 'email_inbound' && threadId ? `email_${threadId}` : `crm_${kind || 'notif'}`,
+        customData: {
+          pushType: kind === 'email_inbound' ? 'email_inbound' : 'crm_notification',
+          notificationId: String(n.id || ''),
+          kind,
+          customerId: String(n.customerId || customerId),
+          threadId,
+          storeId: String(n.storeId || ''),
+        },
+      });
+    }
+
+    if (!deliveries.length) return { attempted: 0, sent: 0 };
+    return await apnsPush.notifyCrmDevices(deliveries);
+  }
 
   // Background schedulers (cooldown promotion + 10m OMS catch-up + resilient daily hot backup)
   const timers = [];

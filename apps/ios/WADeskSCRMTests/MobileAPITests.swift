@@ -881,4 +881,51 @@ final class MobileAPITests: XCTestCase {
         XCTAssertEqual(state.selectedTab, 2)
         XCTAssertEqual(state.pendingDeepLinkEmailThreadId, "emth_001")
     }
+
+    @MainActor
+    func testPushPayloadParserDeepLinksForChatEmailAndCrmNotifications() {
+        // 1. WhatsApp chat push
+        let waPayload: [AnyHashable: Any] = [
+            "chatId": "17873156274@c.us",
+            "site": "mango",
+            "isGroup": false,
+        ]
+        XCTAssertEqual(PushPayloadParser.parseDeepLink(from: waPayload), .chat("17873156274@c.us"))
+        XCTAssertEqual(PushPayloadParser.extractChatId(from: waPayload), "17873156274@c.us")
+
+        // 2. Email inbound CRM push -> routes straight to Email thread
+        let emailPayload: [AnyHashable: Any] = [
+            "pushType": "email_inbound",
+            "kind": "email_inbound",
+            "threadId": "emth_abc123",
+            "notificationId": "notif_em_1",
+            "customerId": "cust_1",
+        ]
+        XCTAssertEqual(PushPayloadParser.parseDeepLink(from: emailPayload), .emailThread("emth_abc123"))
+
+        // 3. System CRM push (e.g. S-tier auto-upgrade / logistics exception / activity) -> System Notifications Center
+        let tierPayload: [AnyHashable: Any] = [
+            "pushType": "crm_notification",
+            "kind": "tier_auto_upgraded",
+            "notificationId": "notif_tier_9",
+            "customerId": "cust_s_vip",
+        ]
+        XCTAssertEqual(PushPayloadParser.parseDeepLink(from: tierPayload), .systemNotifications)
+
+        // 4. Fallback: kind-only CRM push (even without pushType)
+        let logisticsPayload: [AnyHashable: Any] = [
+            "kind": "logistics_exception",
+            "notificationId": "notif_log_1",
+        ]
+        XCTAssertEqual(PushPayloadParser.parseDeepLink(from: logisticsPayload), .systemNotifications)
+
+        // 5. Empty/unrelated payload -> nil
+        XCTAssertNil(PushPayloadParser.parseDeepLink(from: ["aps": ["badge": 1]]))
+
+        // 6. AppState push router jumps to Workspace Tab (4) and sets pendingOpenNotificationsCenter
+        let state = AppState(api: MobileAPIClient(), keychain: KeychainStore(service: "com.lunhuiyan.wadesk.test.pushroute"))
+        state.openSystemNotificationsFromPush()
+        XCTAssertEqual(state.selectedTab, 4)
+        XCTAssertTrue(state.pendingOpenNotificationsCenter)
+    }
 }

@@ -158,6 +158,10 @@ function openDeviceRegistry(file, { now = () => Date.now() } = {}) {
     return db.prepare('SELECT * FROM push_devices WHERE site = ? ORDER BY updated_at DESC').all(String(site || '').trim().toLowerCase());
   }
 
+  function listAllIos() {
+    return db.prepare("SELECT * FROM push_devices WHERE platform = 'ios' ORDER BY updated_at DESC").all();
+  }
+
   function listForUser(userId) {
     return db.prepare('SELECT platform, environment, device_name AS deviceName, app_version AS appVersion, muted_groups AS mutedGroups, updated_at AS updatedAt FROM push_devices WHERE user_id = ? ORDER BY updated_at DESC').all(Number(userId));
   }
@@ -167,6 +171,7 @@ function openDeviceRegistry(file, { now = () => Date.now() } = {}) {
     unregister,
     removeStale,
     listForSite,
+    listAllIos,
     listForUser,
     close: () => { clearInterval(walTimer); try { db.exec('PRAGMA wal_checkpoint(TRUNCATE)'); } catch {} db.close(); },
   };
@@ -334,14 +339,56 @@ function createApnsService({ dir, envFile = '', now = () => Date.now(), transpor
     return { attempted: devices.length, sent, results };
   }
 
+  /**
+   * Dispatches system CRM notifications (tier upgrades, paid/abandoned activity, inbound emails,
+   * logistics exceptions, etc.) to per-device sanitized deliveries over HTTP/2 APNs.
+   */
+  async function notifyCrmDevices(deliveries = []) {
+    const cfg = getConfig();
+    if (!cfg.configured) return { attempted: 0, sent: 0, skipped: 'not-configured' };
+    const list = Array.isArray(deliveries) ? deliveries.filter(x => x && x.device && x.device.platform === 'ios') : [];
+    if (!list.length) return { attempted: 0, sent: 0, skipped: 'no-devices' };
+    const results = await Promise.all(list.map(item => {
+      const { device, title = '', subtitle = '', body = '', badge = 1, collapseId = '', threadId = '', customData = {} } = item;
+      const safeTitle = cleanText(title || '系统通知', 80);
+      const safeSubtitle = cleanText(subtitle, 60);
+      const safeBody = cleanText(body || safeTitle, 180);
+      const safeBadge = Math.max(1, Math.min(9999, Math.trunc(Number(badge) || 1)));
+      const alert = safeSubtitle ? { title: safeTitle, subtitle: safeSubtitle, body: safeBody } : { title: safeTitle, body: safeBody };
+      const payload = {
+        aps: {
+          alert,
+          sound: 'default',
+          badge: safeBadge,
+          'mutable-content': 1,
+          'thread-id': String(threadId || customData.kind || 'crm_notifications').slice(0, 80),
+        },
+        pushType: String(customData.pushType || 'crm_notification'),
+        notificationId: String(customData.notificationId || ''),
+        kind: String(customData.kind || ''),
+        customerId: String(customData.customerId || ''),
+        threadId: String(customData.threadId || ''),
+        storeId: String(customData.storeId || ''),
+        site: String(device.site || ''),
+      };
+      return sendToDevice(device, payload, { collapseId: collapseId || customData.notificationId || '' });
+    }));
+    const sent = results.filter(r => r.sent).length;
+    const sampleKind = String(list[0]?.customData?.kind || 'crm');
+    if (sent > 0) console.log(`apns crm push ok kind=${sampleKind} devices=${list.length} sent=${sent}`);
+    return { attempted: list.length, sent, results };
+  }
+
   return {
     getConfig,
     isConfigured: () => Boolean(getConfig().configured),
     registerDevice: args => registry.register(args),
     unregisterDevice: args => registry.unregister(args),
     listDevicesForSite: siteId => registry.listForSite(siteId),
+    listAllIosDevices: () => registry.listAllIos(),
     listDevicesForUser: userId => registry.listForUser(userId),
     notifyIncomingMessage,
+    notifyCrmDevices,
     close: () => {
       try { h2.close?.(); } catch {}
       try { registry.close(); } catch {}

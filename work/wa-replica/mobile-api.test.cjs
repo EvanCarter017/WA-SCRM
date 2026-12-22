@@ -10,6 +10,8 @@ const siteApi = require('./site-api.cjs');
 const openwaLink = require('./openwa-link.cjs');
 const { createApnsService, signApnsJwt } = require('./apns-push.cjs');
 const { createMobileApi, compareSemver } = require('./mobile-api.cjs');
+const { createCrmHubApi } = require('./crm-hub-api.cjs');
+const { signPostHeaders } = require('./crm-hub-shared.cjs');
 
 function makeTempDir(prefix) {
   return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
@@ -488,6 +490,172 @@ test('Mobile API end-to-end: login Bearer auth, chats/groups split, live hook ov
     server.closeAllConnections?.();
     await new Promise(resolve => server.close(resolve));
     waLink.close();
+    site.close();
+    apns.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('CRM Hub dispatches APNs push notifications for ALL CRM notification types with strict owner isolation', async () => {
+  const dir = makeTempDir('wa-crm-apns-test-');
+  const { privateKeyPem } = makeEcP256Pem();
+  const keyPath = path.join(dir, 'apns-key.p8');
+  fs.writeFileSync(keyPath, privateKeyPem, 'utf8');
+  fs.writeFileSync(
+    path.join(dir, 'apns.env'),
+    `APNS_KEY_ID=736C3UPY2W\nAPNS_TEAM_ID=T65FY93YZW\nAPNS_BUNDLE_ID=com.lunhuiyan.wadesk\nAPNS_KEY_PATH=${keyPath}\nAPNS_ENV=production\n`,
+    'utf8'
+  );
+
+  const apnsCalls = [];
+  const fakeTransport = {
+    async send(req) {
+      apnsCalls.push(req);
+      return { status: 200, reason: '', body: null };
+    },
+    close() {},
+  };
+
+  const site = siteApi.create({ dir, siteId: 'master' });
+  const apns = createApnsService({ dir, transport: fakeTransport });
+  const crmHub = createCrmHubApi({
+    dir,
+    site,
+    apnsPush: apns,
+    options: {
+      enableTimers: false,
+      omsSecret: 'test-oms-apns-secret',
+      storefrontSecret: 'test-sf-apns-secret',
+    },
+  });
+
+  const server = http.createServer((req, res) => {
+    const pathname = decodeURIComponent(new URL(req.url, 'http://localhost').pathname);
+    if (crmHub.isHubRoute(pathname)) return crmHub.handle(req, res, pathname);
+    if (pathname.startsWith('/api/site/') || pathname.startsWith('/api/auth/') || pathname.startsWith('/tech/api/')) {
+      return site.handle(req, res, pathname);
+    }
+    res.writeHead(404);
+    res.end();
+  });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+
+  try {
+    await site.auth.createUser({ username: 'admin', password: 'AdminPass123!', name: '主管', role: 'admin', mustChange: false });
+    await site.auth.createUser({ username: 'tech', password: 'TechPass123!', name: '运维', role: 'tech', mustChange: false });
+    await site.auth.createUser({ username: 'mango', password: 'MangoPass123!', name: '芒果', role: 'agent', site: 'mango', mustChange: false });
+    await site.auth.createUser({ username: 'yang', password: 'YangPass123!', name: '杨', role: 'agent', site: 'yang', mustChange: false });
+    const usersByName = new Map(site.auth.listUsers().map(u => [u.username, u]));
+    const adminUser = usersByName.get('admin');
+    const techUser = usersByName.get('tech');
+    const mangoUser = usersByName.get('mango');
+    const yangUser = usersByName.get('yang');
+
+    crmHub.service.setUserBoundStoreIds('mango', ['s0010']);
+    crmHub.service.setUserBoundStoreIds('yang', ['s0006']);
+
+    const mangoTok = '1'.repeat(64);
+    const yangTok = '2'.repeat(64);
+    const adminTok = '3'.repeat(64);
+    const techTok = '4'.repeat(64);
+
+    apns.registerDevice({ deviceToken: mangoTok, userId: mangoUser.id, username: 'mango', site: 'mango', platform: 'ios', environment: 'production', bundleId: 'com.lunhuiyan.wadesk' });
+    apns.registerDevice({ deviceToken: yangTok, userId: yangUser.id, username: 'yang', site: 'yang', platform: 'ios', environment: 'production', bundleId: 'com.lunhuiyan.wadesk' });
+    apns.registerDevice({ deviceToken: adminTok, userId: adminUser.id, username: 'admin', site: 'master', platform: 'ios', environment: 'production', bundleId: 'com.lunhuiyan.wadesk' });
+    apns.registerDevice({ deviceToken: techTok, userId: techUser.id, username: 'tech', site: 'master', platform: 'ios', environment: 'production', bundleId: 'com.lunhuiyan.wadesk' });
+
+    // 1. OMS paid order >= $1,000 triggers S-tier auto-upgrade notification -> MUST push APNs to mango & admin (NOT yang / tech)
+    const omsEnvelope = JSON.stringify({
+      eventType: 'hq.order.upserted',
+      id: 'oms_s_vip_1',
+      recordKind: 'order',
+      storeId: 's0010',
+      storeDomain: 'dalhoben.com',
+      orderNumber: '#DH-VIP-9001',
+      orderStatus: 'paid',
+      fulfillmentStatus: 'unfulfilled',
+      amount: '1250.00',
+      customerIdentity: { phone: '(787) 674-4579', email: 'vip.gianna@example.com', name: 'Gianna VIP' },
+      updatedAt: new Date().toISOString(),
+    });
+    const omsRes = await httpReq(server, 'POST', '/api/oms-sync/events', {
+      headers: { 'Content-Type': 'application/json', ...signPostHeaders('test-oms-apns-secret', omsEnvelope, 'evt_oms_svip_1') },
+      body: omsEnvelope,
+    });
+    assert.equal(omsRes.status, 200);
+    await new Promise(r => setTimeout(r, 80));
+
+    const tierCalls = apnsCalls.filter(c => c.body?.kind === 'tier_auto_upgraded');
+    assert.equal(tierCalls.length, 2, 'S-tier auto-upgrade must push to mango and admin only');
+    const tierTargets = tierCalls.map(c => c.path).sort();
+    assert.deepEqual(tierTargets, [`/3/device/${mangoTok}`, `/3/device/${adminTok}`]);
+    assert.equal(tierCalls.some(c => c.path.includes(yangTok) || c.path.includes(techTok)), false);
+    for (const c of tierCalls) {
+      assert.equal(c.body.pushType, 'crm_notification');
+      assert.equal(c.body.aps.sound, 'default');
+      assert.ok(c.body.aps.badge >= 1);
+      assert.ok(c.body.aps.alert.title.length > 0);
+      assert.ok(c.body.customerId.length > 0);
+    }
+
+    // 2. Inbound customer email on s0010 triggers email_inbound notification -> MUST push APNs with pushType='email_inbound' & threadId
+    const techLogin = await httpReq(server, 'POST', '/tech/api/auth/login', { body: { username: 'tech', password: 'TechPass123!' } });
+    assert.equal(techLogin.status, 200);
+    const techCookie = String(techLogin.headers['set-cookie']?.[0] || '').split(';')[0];
+
+    const rotRes = await httpReq(server, 'POST', '/tech/api/site/tech/email/secret', { headers: { Cookie: techCookie }, body: {} });
+    assert.equal(rotRes.status, 200);
+    const inboundSecret = rotRes.json.secret;
+
+    const putCh = await httpReq(server, 'PUT', '/tech/api/site/tech/email', {
+      headers: { Cookie: techCookie },
+      body: {
+        storeId: 's0010',
+        cfAccountLabel: 'Mango CF',
+        accountId: 'abcdef0123456789abcdef0123118c08',
+        apiToken: 'cf_live_mock_token_abcdefghijklmnopqrstuvwxyz',
+        fromPrefix: 'support',
+        fromName: 'Dalhoben',
+        useAgentEnglishName: 'on',
+        enabled: true,
+      },
+    });
+    assert.equal(putCh.status, 200);
+
+    const rawInb = JSON.stringify({
+      fromEmail: 'vip.gianna@example.com',
+      fromName: 'Gianna VIP',
+      toEmail: 'support@dalhoben.com',
+      subject: 'Urgent tracking update',
+      messageId: '<gianna-apns-001@example.com>',
+      text: 'Hi team, could you send me the tracking link?',
+    });
+    const ts = Math.floor(Date.now() / 1000);
+    const sig = crypto.createHmac('sha256', inboundSecret).update(`${ts}.${rawInb}`, 'utf8').digest('hex');
+    const inbRes = await httpReq(server, 'POST', '/api/email/inbound', {
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Hub-Timestamp': String(ts),
+        'X-Hub-Event-Id': 'evt_inb_apns_001',
+        'X-Hub-Signature': `sha256=${sig}`,
+      },
+      body: rawInb,
+    });
+    assert.equal(inbRes.status, 200);
+    await new Promise(r => setTimeout(r, 80));
+
+    const emailCalls = apnsCalls.filter(c => c.body?.kind === 'email_inbound');
+    assert.equal(emailCalls.length, 2, 'Inbound email must push to mango and admin only');
+    assert.deepEqual(emailCalls.map(c => c.path).sort(), [`/3/device/${mangoTok}`, `/3/device/${adminTok}`]);
+    for (const c of emailCalls) {
+      assert.equal(c.body.pushType, 'email_inbound');
+      assert.ok(c.body.threadId.length > 0, 'email push must carry threadId for iOS deep-link');
+      assert.equal(c.body.aps.sound, 'default');
+    }
+  } finally {
+    crmHub.close();
+    server.closeAllConnections?.();
+    await new Promise(resolve => server.close(resolve));
     site.close();
     apns.close();
     fs.rmSync(dir, { recursive: true, force: true });

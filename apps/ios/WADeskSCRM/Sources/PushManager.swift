@@ -4,6 +4,9 @@ import UserNotifications
 extension Notification.Name {
     static let waDeskDidReceiveAPNsToken = Notification.Name("WADeskDidReceiveAPNsToken")
     static let waDeskDidOpenChatFromPush = Notification.Name("WADeskDidOpenChatFromPush")
+    static let waDeskDidOpenEmailFromPush = Notification.Name("WADeskDidOpenEmailFromPush")
+    static let waDeskDidOpenNotificationsFromPush = Notification.Name("WADeskDidOpenNotificationsFromPush")
+    static let waDeskDidReceiveForegroundCrmPush = Notification.Name("WADeskDidReceiveForegroundCrmPush")
 }
 
 @MainActor
@@ -31,7 +34,18 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
         _ center: UNUserNotificationCenter,
         willPresent notification: UNNotification
     ) async -> UNNotificationPresentationOptions {
-        [.banner, .sound, .badge]
+        let userInfo = notification.request.content.userInfo
+        if let link = PushPayloadParser.parseDeepLink(from: userInfo) {
+            switch link {
+            case .emailThread, .systemNotifications:
+                await MainActor.run {
+                    NotificationCenter.default.post(name: .waDeskDidReceiveForegroundCrmPush, object: nil)
+                }
+            case .chat:
+                break
+            }
+        }
+        return [.banner, .sound, .badge]
     }
 
     nonisolated func userNotificationCenter(
@@ -39,9 +53,15 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
         didReceive response: UNNotificationResponse
     ) async {
         let userInfo = response.notification.request.content.userInfo
-        if let chatId = PushPayloadParser.extractChatId(from: userInfo) {
-            await MainActor.run {
+        guard let link = PushPayloadParser.parseDeepLink(from: userInfo) else { return }
+        await MainActor.run {
+            switch link {
+            case let .chat(chatId):
                 NotificationCenter.default.post(name: .waDeskDidOpenChatFromPush, object: nil, userInfo: ["chatId": chatId])
+            case let .emailThread(threadId):
+                NotificationCenter.default.post(name: .waDeskDidOpenEmailFromPush, object: nil, userInfo: ["threadId": threadId])
+            case let .systemNotifications(notificationId):
+                NotificationCenter.default.post(name: .waDeskDidOpenNotificationsFromPush, object: nil, userInfo: ["notificationId": notificationId])
             }
         }
     }

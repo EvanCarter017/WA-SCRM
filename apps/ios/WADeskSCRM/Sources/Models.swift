@@ -1300,6 +1300,12 @@ public struct StoredSession: Codable, Sendable, Equatable {
     }
 }
 
+public enum PushDeepLink: Equatable, Sendable {
+    case chat(String)
+    case emailThread(String)
+    case systemNotifications(notificationId: String)
+}
+
 public enum PushPayloadParser {
     public static func hexToken(from data: Data) -> String {
         data.map { String(format: "%02x", $0) }.joined()
@@ -1308,6 +1314,24 @@ public enum PushPayloadParser {
     public static func extractChatId(from userInfo: [AnyHashable: Any]) -> String? {
         if let raw = userInfo["chatId"] as? String, !raw.isEmpty {
             return raw
+        }
+        return nil
+    }
+
+    public static func parseDeepLink(from userInfo: [AnyHashable: Any]) -> PushDeepLink? {
+        if let chatId = extractChatId(from: userInfo) {
+            return .chat(chatId)
+        }
+        let pushType = (userInfo["pushType"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let kind = (userInfo["kind"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let threadId = (userInfo["threadId"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let notificationId = (userInfo["notificationId"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+
+        if (pushType == "email_inbound" || kind == "email_inbound"), !threadId.isEmpty {
+            return .emailThread(threadId)
+        }
+        if pushType == "crm_notification" || !kind.isEmpty || !notificationId.isEmpty {
+            return .systemNotifications(notificationId: notificationId)
         }
         return nil
     }

@@ -48,7 +48,7 @@ if (egressRelay) {
   egressRelay.ready.catch(err => console.error(`egress proxy failed site=${site.siteId} error=${err?.code || err?.message}`));
 }
 const crmHub = site && (site.siteId === 'master' || site.siteId === 'default')
-  ? require('./crm-hub-api.cjs').createCrmHubApi({ dir: process.env.WA_SCRM_DATA_DIR, site })
+  ? require('./crm-hub-api.cjs').createCrmHubApi({ dir: process.env.WA_SCRM_DATA_DIR, site, apnsPush })
   : null;
 const v3Gov = site && (site.siteId === 'master' || site.siteId === 'default')
   ? require('./v3-pg/v3-governance-api.cjs').createV3GovernanceApi({ dir: process.env.WA_SCRM_DATA_DIR, site })

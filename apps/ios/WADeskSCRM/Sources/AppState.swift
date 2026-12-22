@@ -78,6 +78,7 @@ final class AppState {
     var emailLoading: Bool = false
     var emailError: String?
     var pendingDeepLinkEmailThreadId: String?
+    var pendingOpenNotificationsCenter: Bool = false
 
     // Navigation & overlays
     var selectedTab: Int = 0 // 0=会话, 1=群聊, 2=邮件, 3=跟进, 4=工作台
@@ -109,6 +110,23 @@ final class AppState {
             guard let chatId = note.userInfo?["chatId"] as? String else { return }
             Task { @MainActor [weak self] in
                 self?.openChatFromPush(chatId)
+            }
+        }
+        NotificationCenter.default.addObserver(forName: .waDeskDidOpenEmailFromPush, object: nil, queue: .main) { [weak self] note in
+            guard let threadId = note.userInfo?["threadId"] as? String else { return }
+            Task { @MainActor [weak self] in
+                self?.openEmailThreadFromNotification(threadId)
+            }
+        }
+        NotificationCenter.default.addObserver(forName: .waDeskDidOpenNotificationsFromPush, object: nil, queue: .main) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.openSystemNotificationsFromPush()
+            }
+        }
+        NotificationCenter.default.addObserver(forName: .waDeskDidReceiveForegroundCrmPush, object: nil, queue: .main) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                await self?.refreshNotifications(status: "pending", silent: true)
+                await self?.refreshEmailThreads(silent: true)
             }
         }
     }
@@ -243,6 +261,7 @@ final class AppState {
         emailLoading = false
         emailError = nil
         pendingDeepLinkEmailThreadId = nil
+        pendingOpenNotificationsCenter = false
         directUnreadCount = 0
         groupUnreadCount = 0
         pushRegistered = false
@@ -858,6 +877,14 @@ final class AppState {
         guard !trimmed.isEmpty else { return }
         pendingDeepLinkEmailThreadId = trimmed
         selectedTab = 2
+    }
+
+    func openSystemNotificationsFromPush() {
+        pendingOpenNotificationsCenter = true
+        selectedTab = 4
+        Task {
+            await refreshNotifications(status: "pending", silent: true)
+        }
     }
 
     /// Finds matching local WhatsApp chat by customerId, chatId, or normalized phone digits and navigates to it.
