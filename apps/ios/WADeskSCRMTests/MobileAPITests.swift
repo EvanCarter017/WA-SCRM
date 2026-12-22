@@ -910,14 +910,14 @@ final class MobileAPITests: XCTestCase {
             "notificationId": "notif_tier_9",
             "customerId": "cust_s_vip",
         ]
-        XCTAssertEqual(PushPayloadParser.parseDeepLink(from: tierPayload), .systemNotifications)
+        XCTAssertEqual(PushPayloadParser.parseDeepLink(from: tierPayload), .systemNotifications(notificationId: "notif_tier_9"))
 
         // 4. Fallback: kind-only CRM push (even without pushType)
         let logisticsPayload: [AnyHashable: Any] = [
             "kind": "logistics_exception",
             "notificationId": "notif_log_1",
         ]
-        XCTAssertEqual(PushPayloadParser.parseDeepLink(from: logisticsPayload), .systemNotifications)
+        XCTAssertEqual(PushPayloadParser.parseDeepLink(from: logisticsPayload), .systemNotifications(notificationId: "notif_log_1"))
 
         // 5. Empty/unrelated payload -> nil
         XCTAssertNil(PushPayloadParser.parseDeepLink(from: ["aps": ["badge": 1]]))
