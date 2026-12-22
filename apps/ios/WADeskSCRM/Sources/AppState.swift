@@ -109,12 +109,13 @@ final class AppState {
     init(
         api: MobileAPIClient = MobileAPIClient(),
         keychain: KeychainStore = KeychainStore(),
-        snapshotCache: WorkspaceSnapshotCache? = .shared
+        snapshotCache: WorkspaceSnapshotCache? = .shared,
+        initialSession: StoredSession? = nil
     ) {
         self.api = api
         self.keychain = keychain
         self.snapshotCache = snapshotCache
-        self.session = keychain.loadSession()
+        self.session = initialSession ?? keychain.loadSession()
         if let session {
             restoreColdStartSnapshot(for: session)
         }

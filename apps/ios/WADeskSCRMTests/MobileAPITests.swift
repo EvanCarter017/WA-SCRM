@@ -1008,10 +1008,9 @@ final class MobileAPITests: XCTestCase {
         // Re-save fresh snapshot and verify synchronous AppState.init() cold hydration (0ms network!)
         cache.saveSync(snap)
         let kc = KeychainStore(service: "com.lunhuiyan.wadesk.test.coldsnap.\(UUID().uuidString)")
-        try kc.saveSession(StoredSession(token: "tok_mango", site: "mango", username: "mango", displayName: "Mango", role: "agent"))
-        defer { kc.clearSession() }
+        let mangoSession = StoredSession(token: "tok_mango", site: "mango", username: "mango", displayName: "Mango", role: "agent")
 
-        let state = AppState(api: MobileAPIClient(), keychain: kc, snapshotCache: cache)
+        let state = AppState(api: MobileAPIClient(), keychain: kc, snapshotCache: cache, initialSession: mangoSession)
         XCTAssertTrue(state.hydratedFromDiskCache)
         XCTAssertEqual(state.directChats.count, 1)
         XCTAssertEqual(state.directChats.first?.name, "Gianna")
