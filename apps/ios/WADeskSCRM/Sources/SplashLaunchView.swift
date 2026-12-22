@@ -4,7 +4,7 @@ import SwiftUI
 
 public enum SplashLaunchPolicy {
     /// Total active duration of Proposal A ("双勾笔迹光效 · 商务精致"), in seconds.
-    public static let totalDuration: TimeInterval = 1.75
+    public static let totalDuration: TimeInterval = 2.0
     /// Shortened fade duration when iOS Reduce Motion accessibility setting is enabled.
     public static let reducedMotionDuration: TimeInterval = 0.45
 
@@ -361,84 +361,84 @@ struct SplashLaunchView: View {
         }
 
         // 0ms: Tile springs in & ambient glow expands
-        withAnimation(.spring(response: 0.38, dampingFraction: 0.74)) {
+        withAnimation(.spring(response: 0.42, dampingFraction: 0.74)) {
             tileScale = 1.0
             tileOffsetY = 0
         }
-        withAnimation(.easeOut(duration: 0.24)) {
+        withAnimation(.easeOut(duration: 0.26)) {
             tileOpacity = 1.0
         }
-        withAnimation(.easeOut(duration: 0.85)) {
+        withAnimation(.easeOut(duration: 0.95)) {
             glowScale = 1.06
             glowOpacity = 1.0
         }
 
-        // 90ms: White speech bubble pops into place
-        try? await Task.sleep(for: .milliseconds(90))
+        // 100ms: White speech bubble pops into place
+        try? await Task.sleep(for: .milliseconds(100))
         guard !Task.isCancelled else { return }
-        withAnimation(.spring(response: 0.34, dampingFraction: 0.74)) {
+        withAnimation(.spring(response: 0.36, dampingFraction: 0.74)) {
             bubbleScale = 1.0
             bubbleOpacity = 1.0
         }
 
-        // 260ms (+170ms): Left emerald checkmark draws smoothly
-        try? await Task.sleep(for: .milliseconds(170))
+        // 290ms (+190ms): Left emerald checkmark draws smoothly
+        try? await Task.sleep(for: .milliseconds(190))
         guard !Task.isCancelled else { return }
-        withAnimation(.easeOut(duration: 0.42)) {
+        withAnimation(.easeOut(duration: 0.46)) {
             greenTrim = 1.0
         }
 
-        // 460ms (+200ms): Right royal-blue checkmark follows smoothly
-        try? await Task.sleep(for: .milliseconds(200))
+        // 510ms (+220ms): Right royal-blue checkmark follows smoothly
+        try? await Task.sleep(for: .milliseconds(220))
         guard !Task.isCancelled else { return }
-        withAnimation(.easeOut(duration: 0.42)) {
+        withAnimation(.easeOut(duration: 0.46)) {
             blueTrim = 1.0
         }
 
-        // 660ms (+200ms): Brand wordmark glides up
-        try? await Task.sleep(for: .milliseconds(200))
+        // 730ms (+220ms): Brand wordmark glides up
+        try? await Task.sleep(for: .milliseconds(220))
         guard !Task.isCancelled else { return }
-        withAnimation(.easeOut(duration: 0.40)) {
+        withAnimation(.easeOut(duration: 0.44)) {
             wordmarkOpacity = 1.0
             wordmarkOffsetY = 0
         }
 
-        // 780ms (+120ms): Golden S-tier dot pops with spring overshoot + golden halo pulse + specular sheen pass
-        try? await Task.sleep(for: .milliseconds(120))
+        // 870ms (+140ms): Golden S-tier dot pops with spring overshoot + golden halo pulse + specular sheen pass
+        try? await Task.sleep(for: .milliseconds(140))
         guard !Task.isCancelled else { return }
-        withAnimation(.spring(response: 0.34, dampingFraction: 0.52)) {
+        withAnimation(.spring(response: 0.36, dampingFraction: 0.52)) {
             goldScale = 1.0
             goldOpacity = 1.0
         }
         goldRingOpacity = 0.72
-        withAnimation(.easeOut(duration: 0.52)) {
+        withAnimation(.easeOut(duration: 0.56)) {
             goldRingScale = 2.7
             goldRingOpacity = 0.0
         }
         sheenOpacity = 0.75
-        withAnimation(.easeInOut(duration: 0.48)) {
+        withAnimation(.easeInOut(duration: 0.52)) {
             sheenProgress = 1.15
         }
 
-        // 920ms (+140ms): Subtle bottom live-sync cue fades in
-        try? await Task.sleep(for: .milliseconds(140))
+        // 1030ms (+160ms): Subtle bottom live-sync cue fades in
+        try? await Task.sleep(for: .milliseconds(160))
         guard !Task.isCancelled else { return }
-        withAnimation(.easeOut(duration: 0.32)) {
+        withAnimation(.easeOut(duration: 0.34)) {
             cueOpacity = 1.0
         }
 
-        // 1420ms (+500ms hold): Brief dignified pause after sheen finishes, then seamless dissolve into Chat Inbox
-        try? await Task.sleep(for: .milliseconds(500))
+        // 1640ms (+610ms hold): Dignified pause after sheen completes, then seamless dissolve into Chat Inbox
+        try? await Task.sleep(for: .milliseconds(610))
         guard !Task.isCancelled else { return }
         sheenOpacity = 0
         onBeginDismiss()
-        withAnimation(.easeInOut(duration: 0.33)) {
+        withAnimation(.easeInOut(duration: 0.36)) {
             exitScale = 1.06
             exitOpacity = 0.0
         }
 
-        // 1750ms (+340ms): Remove splash overlay completely from hierarchy (0 residual cost)
-        try? await Task.sleep(for: .milliseconds(340))
+        // 2000ms (+360ms): Remove splash overlay completely from hierarchy (0 residual cost)
+        try? await Task.sleep(for: .milliseconds(360))
         guard !Task.isCancelled else { return }
         onFinish()
     }

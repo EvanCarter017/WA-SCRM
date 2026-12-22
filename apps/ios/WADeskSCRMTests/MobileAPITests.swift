@@ -931,8 +931,8 @@ final class MobileAPITests: XCTestCase {
 
     @MainActor
     func testSplashLaunchPolicyAndVectorShapesGeometry() {
-        // 1. Policy: normal launch plays 1.75s splash; APNs push deep-link skips immediately
-        XCTAssertEqual(SplashLaunchPolicy.totalDuration, 1.75, accuracy: 0.001)
+        // 1. Policy: normal launch plays 2.0s splash; APNs push deep-link skips immediately
+        XCTAssertEqual(SplashLaunchPolicy.totalDuration, 2.0, accuracy: 0.001)
         XCTAssertFalse(SplashLaunchPolicy.shouldSkipImmediately(hasPendingPushDeepLink: false))
         XCTAssertTrue(SplashLaunchPolicy.shouldSkipImmediately(hasPendingPushDeepLink: true))
 
