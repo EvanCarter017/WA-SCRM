@@ -1538,4 +1538,38 @@ final class MobileAPITests: XCTestCase {
         XCTAssertEqual(state.directUnreadCount, 0)
         XCTAssertEqual(state.appIconBadgeCount, 6)
     }
+
+    func testChatScrollAnchorPolicyBlocksPrematureOlderHistoryLoad() {
+        // Must NOT trigger older history auto-load before bottom settle finishes (prevents landing in middle)
+        XCTAssertFalse(ChatScrollAnchorPolicy.shouldAutoLoadOlder(
+            hasMoreHistory: true,
+            didInitialScroll: true,
+            allowAutoLoadOlder: false,
+            isLoadingOlder: false,
+            hasPendingRestore: false
+        ))
+        // Must NOT trigger while a scroll restore or active older fetch is in flight
+        XCTAssertFalse(ChatScrollAnchorPolicy.shouldAutoLoadOlder(
+            hasMoreHistory: true,
+            didInitialScroll: true,
+            allowAutoLoadOlder: true,
+            isLoadingOlder: true,
+            hasPendingRestore: false
+        ))
+        XCTAssertFalse(ChatScrollAnchorPolicy.shouldAutoLoadOlder(
+            hasMoreHistory: true,
+            didInitialScroll: true,
+            allowAutoLoadOlder: true,
+            isLoadingOlder: false,
+            hasPendingRestore: true
+        ))
+        // Once settled at bottom and user scrolls up to top, allow lazy older pagination
+        XCTAssertTrue(ChatScrollAnchorPolicy.shouldAutoLoadOlder(
+            hasMoreHistory: true,
+            didInitialScroll: true,
+            allowAutoLoadOlder: true,
+            isLoadingOlder: false,
+            hasPendingRestore: false
+        ))
+    }
 }

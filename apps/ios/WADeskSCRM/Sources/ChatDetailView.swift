@@ -3,6 +3,21 @@ import SwiftUI
 import UIKit
 import UniformTypeIdentifiers
 
+public enum ChatScrollAnchorPolicy {
+    /// Prevents top-edge older-history auto-pagination from firing while the chat view is still
+    /// performing its initial bottom landing, which otherwise prepends 60 older messages and yanks
+    /// the scroll viewport into the middle of the conversation.
+    public static func shouldAutoLoadOlder(
+        hasMoreHistory: Bool,
+        didInitialScroll: Bool,
+        allowAutoLoadOlder: Bool,
+        isLoadingOlder: Bool,
+        hasPendingRestore: Bool
+    ) -> Bool {
+        hasMoreHistory && didInitialScroll && allowAutoLoadOlder && !isLoadingOlder && !hasPendingRestore
+    }
+}
+
 struct ChatDetailView: View {
     @Environment(AppState.self) private var appState
     let chat: ChatSummary
@@ -13,6 +28,8 @@ struct ChatDetailView: View {
     @State private var hasMoreHistory = false
     @State private var olderCursor: Int64?
     @State private var didInitialScroll = false
+    @State private var allowAutoLoadOlder = false
+    @State private var userDidScrollAway = false
     @State private var lastTailMessageId: String?
     @State private var pendingScrollRestoreId: String?
     @State private var draftText = ""
@@ -203,7 +220,13 @@ struct ChatDetailView: View {
                                 .padding(.vertical, 8)
                                 .id("load_older_trigger")
                                 .onAppear {
-                                    if didInitialScroll && !isLoadingOlder {
+                                    if ChatScrollAnchorPolicy.shouldAutoLoadOlder(
+                                        hasMoreHistory: hasMoreHistory,
+                                        didInitialScroll: didInitialScroll,
+                                        allowAutoLoadOlder: allowAutoLoadOlder,
+                                        isLoadingOlder: isLoadingOlder,
+                                        hasPendingRestore: pendingScrollRestoreId != nil
+                                    ) {
                                         Task { await loadOlderMessages() }
                                     }
                                 }
@@ -331,24 +354,39 @@ struct ChatDetailView: View {
                             .padding(.top, 6)
                         }
 
-                        Color.clear.frame(height: 6).id("bottom_anchor")
+                        Color.clear
+                            .frame(height: 6)
+                            .id("bottom_anchor")
+                            .onAppear {
+                                userDidScrollAway = false
+                            }
+                            .onDisappear {
+                                if didInitialScroll {
+                                    userDidScrollAway = true
+                                }
+                            }
                     }
                     .padding(.horizontal, 12)
                     .padding(.vertical, 10)
                 }
+                .defaultScrollAnchor(.bottom)
                 .scrollDismissesKeyboard(.interactively)
                 .background(colorScheme == .dark ? WADeskTheme.chatCanvasDark : WADeskTheme.chatCanvasLight)
-                .onChange(of: messages.count) { _, _ in
+                .onChange(of: "\(messages.count)|\(messages.last?.id ?? "")") { _, _ in
                     if let anchorId = pendingScrollRestoreId {
                         pendingScrollRestoreId = nil
-                        proxy.scrollTo(anchorId, anchor: .top)
+                        var tx = Transaction()
+                        tx.disablesAnimations = true
+                        withTransaction(tx) {
+                            proxy.scrollTo(anchorId, anchor: .top)
+                        }
                         return
                     }
                     let newTailId = messages.last?.id
                     if !didInitialScroll && !messages.isEmpty {
                         didInitialScroll = true
                         lastTailMessageId = newTailId
-                        proxy.scrollTo("bottom_anchor", anchor: .bottom)
+                        pinToBottomAfterInitialLoad(proxy: proxy)
                     } else if let newTailId, newTailId != lastTailMessageId {
                         lastTailMessageId = newTailId
                         withAnimation(.easeOut(duration: 0.2)) {
@@ -358,15 +396,15 @@ struct ChatDetailView: View {
                 }
                 .onAppear {
                     if messages.isEmpty, let cached = appState.cachedMessagesState(for: currentChat.chatId), !cached.messages.isEmpty {
+                        allowAutoLoadOlder = false
+                        userDidScrollAway = false
                         messages = cached.messages
                         hasMoreHistory = cached.hasMore
                         olderCursor = cached.nextCursor ?? cached.messages.first?.timestampMs
                         isLoading = false
                         didInitialScroll = true
                         lastTailMessageId = cached.messages.last?.id
-                        DispatchQueue.main.async {
-                            proxy.scrollTo("bottom_anchor", anchor: .bottom)
-                        }
+                        pinToBottomAfterInitialLoad(proxy: proxy)
                     }
                 }
                 .onChange(of: pendingOutgoingMedia.count) { _, _ in
@@ -1679,6 +1717,32 @@ struct ChatDetailView: View {
             selectedMsgIds.remove(msg.id)
         } else if selectedMsgIds.count < 30 {
             selectedMsgIds.insert(msg.id)
+        }
+    }
+
+    private func pinToBottomAfterInitialLoad(proxy: ScrollViewProxy) {
+        allowAutoLoadOlder = false
+        let jumpInstant: @MainActor () -> Void = {
+            var tx = Transaction()
+            tx.disablesAnimations = true
+            withTransaction(tx) {
+                proxy.scrollTo("bottom_anchor", anchor: .bottom)
+            }
+        }
+        jumpInstant()
+        Task { @MainActor in
+            // Re-anchor once after LazyVStack finishes measuring bottom bubbles/thumbnails
+            try? await Task.sleep(for: .milliseconds(80))
+            if !userDidScrollAway && pendingScrollRestoreId == nil {
+                jumpInstant()
+            }
+            try? await Task.sleep(for: .milliseconds(220))
+            if !userDidScrollAway && pendingScrollRestoreId == nil {
+                jumpInstant()
+            }
+            // Arm top-edge older history auto-loader ONLY after bottom position has fully settled
+            try? await Task.sleep(for: .milliseconds(350))
+            allowAutoLoadOlder = true
         }
     }
 

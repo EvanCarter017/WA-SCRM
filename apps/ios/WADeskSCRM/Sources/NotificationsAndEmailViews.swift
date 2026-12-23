@@ -1081,17 +1081,17 @@ struct EmailThreadDetailView: View {
                                 emailMessageCard(msg, thread: th)
                                     .id(msg.id)
                             }
+                            Color.clear.frame(height: 6).id("email_bottom_anchor")
                         }
                         .padding(.horizontal, 12)
                         .padding(.vertical, 12)
                     }
+                    .defaultScrollAnchor(.bottom)
                     .background(Color(.systemGroupedBackground))
                     .scrollDismissesKeyboard(.interactively)
-                    .onChange(of: messages.count) { _, _ in
-                        if let lastId = messages.last?.id {
-                            withAnimation(.easeOut(duration: 0.2)) {
-                                proxy.scrollTo(lastId, anchor: .bottom)
-                            }
+                    .onChange(of: "\(messages.count)|\(messages.last?.id ?? "")") { _, _ in
+                        withAnimation(.easeOut(duration: 0.2)) {
+                            proxy.scrollTo("email_bottom_anchor", anchor: .bottom)
                         }
                     }
                 }
