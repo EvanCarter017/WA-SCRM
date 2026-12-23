@@ -92,7 +92,7 @@ struct CustomerCardSheet: View {
     private var mediaBundle: ChatMediaBundle {
         let _ = appState.storeRevision
         guard let chat = linkedChat else {
-            return ChatMediaBundle(mediaMessages: [], links: [], docMessages: [])
+            return ChatMediaBundle(mediaMessages: [], docMessages: [], links: [])
         }
         return appState.mockStore.extractChatMediaBundle(chatId: chat.chatId)
     }
