@@ -489,15 +489,87 @@ function normalizeShipmentEventsList(list) {
   return out;
 }
 
-function mergeOneShipment(prev, inc) {
+const FULFILLMENT_PROGRESS_RANK = Object.freeze({
+  unfulfilled: 0,
+  label_created: 1,
+  in_transit: 2,
+  out_for_delivery: 3,
+  exception: 4,
+  expired: 4,
+  delivered: 5,
+  archived: 6,
+});
+
+function getFulfillmentProgressRank(status) {
+  const s = String(status || '').trim().toLowerCase();
+  return Object.prototype.hasOwnProperty.call(FULFILLMENT_PROGRESS_RANK, s)
+    ? FULFILLMENT_PROGRESS_RANK[s]
+    : 0;
+}
+
+function getStoreSpecificity(storeId) {
+  const s = String(storeId || '').trim().toLowerCase();
+  if (!s || s === 'v2' || s === 'hq') return 0;
+  if (s === 's0001') return 1;
+  return 2;
+}
+
+function isCanonicalOrderNumberKey(ordNumKey) {
+  const k = String(ordNumKey || '').trim().toUpperCase();
+  if (k.length < 6) return false;
+  if (!/[A-Z]/.test(k) || !/\d/.test(k)) return false;
+  if (/^(?:CHK|WC|VC2|CHAT|MANUAL|OMS)/.test(k)) return false;
+  return true;
+}
+
+function isVirtualShadowOrderKey(extId, omsId) {
+  const s = String(extId || omsId || '').toLowerCase();
+  return /(?:^|:)(?:wc_9002\d+|wc_200\d+|chat_sale_row_\d+)$/.test(s);
+}
+
+function extractOrderNumericTail(extId, omsId) {
+  const s = String(extId || omsId || '').toLowerCase();
+  const mVc2 = s.match(/(?:^|:)vc2_(\d+)$/);
+  if (mVc2) return mVc2[1];
+  const mWc9 = s.match(/(?:^|:)wc_9002(\d{4,})$/);
+  if (mWc9) return mWc9[1];
+  const mWc2 = s.match(/(?:^|:)wc_200(\d{4,})\d$/);
+  if (mWc2) return mWc2[1];
+  const mWc = s.match(/(?:^|:)wc_(\d+)$/);
+  if (mWc) return mWc[1];
+  return '';
+}
+
+function scoreItemsRichness(items) {
+  if (!Array.isArray(items) || items.length === 0) return 0;
+  let score = items.length * 10;
+  for (const it of items) {
+    if (!it || typeof it !== 'object') continue;
+    if (it.imageUrl) score += 20;
+    if (it.spu) score += 10;
+    if (it.isGift || it.giftLabel) score += 5;
+    if (Number(it.unitPrice || it.lineTotal || 0) > 0) score += 15;
+  }
+  return score;
+}
+
+function mergeOneShipment(prev, inc, options = {}) {
   const prevObj = prev && typeof prev === 'object' ? prev : null;
   const incObj = inc && typeof inc === 'object' ? inc : {};
   const trackingNumber = String(incObj.trackingNumber ?? incObj.tracking_number ?? incObj.number ?? prevObj?.trackingNumber ?? '').trim();
   const carrier = String(incObj.carrier ?? incObj.carrierName ?? incObj.carrier_name ?? '').trim() || String(prevObj?.carrier ?? '').trim();
   const carrierCode = String(incObj.carrierCode ?? incObj.carrier_code ?? '').trim() || String(prevObj?.carrierCode ?? '').trim();
   const prevStatus = prevObj?.status ? normalizeShipmentStatus(prevObj.status) : '';
-  const status = normalizeShipmentStatus(incObj.status, prevStatus || 'label_created');
-  const subStatus = String(incObj.subStatus ?? incObj.sub_status ?? '').trim() || String(prevObj?.subStatus ?? prevObj?.sub_status ?? '').trim();
+  const rawStatus = normalizeShipmentStatus(incObj.status, prevStatus || 'label_created');
+  const regressed = Boolean(
+    options.preventStatusRegression &&
+    prevStatus &&
+    getFulfillmentProgressRank(prevStatus) > getFulfillmentProgressRank(rawStatus)
+  );
+  const status = regressed ? prevStatus : rawStatus;
+  const prevSubStatus = String(prevObj?.subStatus ?? prevObj?.sub_status ?? '').trim();
+  const incSubStatus = String(incObj.subStatus ?? incObj.sub_status ?? '').trim();
+  const subStatus = regressed ? (prevSubStatus || incSubStatus) : (incSubStatus || prevSubStatus);
   const estimatedDelivery = String(incObj.estimatedDelivery ?? incObj.estimated_delivery ?? incObj.eta ?? '').trim()
     || String(prevObj?.estimatedDelivery ?? prevObj?.estimated_delivery ?? prevObj?.eta ?? '').trim()
     || null;
@@ -506,7 +578,7 @@ function mergeOneShipment(prev, inc) {
   const prevEvs = normalizeShipmentEventsList(prevObj?.events);
   const incEvs = normalizeShipmentEventsList(incObj.events);
   let events = incEvs.length > 0 ? incEvs : prevEvs;
-  if (incEvs.length === 1 && prevEvs.length > 1) {
+  if (prevEvs.length > 0 && (regressed || (incEvs.length === 1 && prevEvs.length > 1))) {
     const combined = normalizeShipmentEventsList([...incEvs, ...prevEvs]);
     combined.sort((a, b) => (parseIsoMs(b.time) || 0) - (parseIsoMs(a.time) || 0));
     events = combined;
@@ -529,7 +601,10 @@ function mergeOneShipment(prev, inc) {
 
   let lastEventText = incText;
   let lastEventAt = incAt || prevAt || null;
-  if (!incText && prevText) {
+  if (regressed && prevText && (prevAtMs >= incAtMs || !incAtMs)) {
+    lastEventText = prevText;
+    lastEventAt = prevAt || incAt || null;
+  } else if (!incText && prevText) {
     lastEventText = prevText;
     lastEventAt = prevAt || incAt || null;
   } else if (incIsBare && prevIsRich && (!prevStatus || status === prevStatus) && (incAtMs === 0 || prevAtMs === 0 || incAtMs <= prevAtMs + 60_000)) {
@@ -593,12 +668,12 @@ function mergeShipmentsPreservingHistory(existingRaw, incomingRaw, options = {})
     if (k) {
       if (seenKeys.has(k)) {
         const idx = merged.findIndex((x) => normalizeShipmentKey(x) === k);
-        if (idx >= 0) merged[idx] = mergeOneShipment(merged[idx], inc);
+        if (idx >= 0) merged[idx] = mergeOneShipment(merged[idx], inc, options);
         continue;
       }
       seenKeys.add(k);
     }
-    merged.push(mergeOneShipment(prev, inc));
+    merged.push(mergeOneShipment(prev, inc, options));
   }
 
   if (options.keepUnmentioned) {
@@ -3134,9 +3209,93 @@ function createCrmHubService(db, opts = {}) {
 
       // Inspect existing order BEFORE resolving/creating a customer so outdated events and repeat updates on
       // anonymous external PayPal payment-link orders never spawn duplicate cust_xxxx ghost customers!
-      const existing = db.prepare(`SELECT * FROM scrm_orders_mirror WHERE oms_order_id = ?`).get(order.id);
-      if (existing && !isNewerOrEqual(incomingUpdatedAt, existing.updated_at)) {
-        return { ok: true, duplicate: false, ignoredOutdated: true, customerId: existing.customer_id, omsOrderId: order.id };
+      let existing = db.prepare(`SELECT * FROM scrm_orders_mirror WHERE oms_order_id = ?`).get(order.id);
+      let matchedByOrderNumber = false;
+      if (
+        !existing &&
+        recordKind === 'order' &&
+        (order.orderRelationType || 'normal') !== 'reship' &&
+        isCanonicalOrderNumberKey(ordNumKey)
+      ) {
+        const canonRows = db.prepare(`
+          SELECT * FROM scrm_orders_mirror
+          WHERE record_kind = 'order'
+            AND COALESCE(order_relation_type, 'normal') <> 'reship'
+            AND order_number_key = ?
+            AND oms_order_id NOT LIKE 'manual_%'
+        `).all(ordNumKey);
+        if (canonRows.length > 0) {
+          const matchedCids = new Set();
+          if (incomingPhone) {
+            for (const r of db.prepare(`SELECT customer_id FROM crm_customer_identities WHERE kind = 'phone' AND normalized_value = ?`).all(incomingPhone)) {
+              matchedCids.add(resolveCluster(r.customer_id).rootId);
+            }
+          }
+          if (incomingEmail) {
+            for (const r of findEmailIdentityMatches(db, incomingEmail)) {
+              matchedCids.add(resolveCluster(r.customer_id).rootId);
+            }
+          }
+          const incTail = extractOrderNumericTail(order.externalOrderId, order.id);
+          const incPlacedMs = parseIsoMs(order.placedAt || order.paidAt || incomingUpdatedAt) || 0;
+          const incAmt = Number(order.amount || 0);
+          const eligible = canonRows.filter((cand) => {
+            if (!hasIdentity) return true;
+            const candRoot = resolveCluster(cand.customer_id).rootId;
+            if (matchedCids.has(candRoot)) return true;
+            const candCust = db.prepare(`SELECT id, name, primary_phone, primary_email FROM crm_customers WHERE id = ?`).get(cand.customer_id);
+            if (candCust && ((!candCust.primary_phone && !candCust.primary_email) || isAnonymousPlaceholderName(candCust.name, candCust.id))) {
+              return true;
+            }
+            const candTail = extractOrderNumericTail(cand.external_order_id, cand.oms_order_id);
+            if (incTail && candTail && incTail === candTail) return true;
+            const candPlacedMs = parseIsoMs(cand.placed_at || cand.paid_at || cand.synced_at) || 0;
+            const within72h = Boolean(incPlacedMs && candPlacedMs && Math.abs(incPlacedMs - candPlacedMs) <= 72 * 3600 * 1000);
+            if (within72h && incAmt > 0 && Math.abs(Number(cand.amount || 0) - incAmt) < 0.01) return true;
+            return false;
+          });
+          if (eligible.length > 0) {
+            const scoreRow = (r) => (
+              (isRealPaidOrderRow(r) ? 10000 : 0) +
+              (String(r.order_status || '').toLowerCase() !== 'cancelled' ? 2000 : 0) +
+              (getStoreSpecificity(r.store_id) * 500) +
+              (isVirtualShadowOrderKey(r.external_order_id, r.oms_order_id) ? 0 : 300) +
+              (Number(r.amount || 0) > 0 ? 200 : 0) +
+              (r.pricing_json && r.pricing_json.length > 2 ? 100 : 0) +
+              (getFulfillmentProgressRank(r.fulfillment_status) * 20) +
+              (r.items_json && r.items_json.length > 2 ? 10 : 0)
+            );
+            eligible.sort((a, b) => scoreRow(b) - scoreRow(a) || (parseIsoMs(a.synced_at) || 0) - (parseIsoMs(b.synced_at) || 0));
+            existing = eligible[0];
+            matchedByOrderNumber = true;
+            order.id = existing.oms_order_id;
+          }
+        }
+      }
+
+      const incomingFulfillRaw = order.fulfillmentStatus || 'unfulfilled';
+      const existingFulfillRank = existing ? getFulfillmentProgressRank(existing.fulfillment_status) : -1;
+      const incomingFulfillRank = getFulfillmentProgressRank(incomingFulfillRaw);
+      const existingStoreSpec = existing ? getStoreSpecificity(existing.store_id) : -1;
+      const incomingStoreSpec = getStoreSpecificity(store.storeId);
+      const existingIsPaidReal = Boolean(existing && isRealPaidOrderRow(existing));
+      const crossKeyPromotesRealInfo = Boolean(
+        matchedByOrderNumber && existing && (
+          (!existingIsPaidReal && isPaidReal) ||
+          (incomingStoreSpec > existingStoreSpec && isPaidReal) ||
+          (incomingFulfillRank > existingFulfillRank && String(order.orderStatus || '').toLowerCase() !== 'cancelled') ||
+          (Number(existing.amount || 0) <= 0 && Number(order.amount || 0) > 0)
+        )
+      );
+      if (existing && !isNewerOrEqual(incomingUpdatedAt, existing.updated_at) && !crossKeyPromotesRealInfo) {
+        return {
+          ok: true,
+          duplicate: false,
+          ignoredOutdated: true,
+          ...(matchedByOrderNumber ? { mergedByOrderNumber: true } : {}),
+          customerId: existing.customer_id,
+          omsOrderId: existing.oms_order_id,
+        };
       }
 
       // Guard against unpaid/cancelled $0 anonymous external PayPal payment-link stubs (no phone/email/storeCid).
@@ -3152,6 +3311,41 @@ function createCrmHubService(db, opts = {}) {
         }
       }
 
+      // On cross-key canonical order-number merge, protect real store ownership from generic fallback mirrors (v2 / s0001)
+      // and protect real paid status, amount, rich items, and fulfillment progress from stale/virtual shadow rows.
+      const keepExistingStore = Boolean(
+        matchedByOrderNumber && existing && existingIsPaidReal && (
+          existingStoreSpec > incomingStoreSpec ||
+          (existingStoreSpec === incomingStoreSpec && isVirtualShadowOrderKey(order.externalOrderId, derivedId) && !isVirtualShadowOrderKey(existing.external_order_id, existing.oms_order_id))
+        )
+      );
+      const effectiveStore = keepExistingStore
+        ? resolveStore(existing.store_id, existing.store_domain)
+        : store;
+      const effectiveMediaBuyer = keepExistingStore
+        ? (existing.media_buyer || effectiveStore.mediaBuyer || '')
+        : (normalizeMediaBuyer(order.mediaBuyer) || effectiveStore.mediaBuyer || existing?.media_buyer || '');
+      const effectiveOrderStatus = (
+        matchedByOrderNumber &&
+        existingIsPaidReal &&
+        String(order.orderStatus || '').toLowerCase() === 'cancelled' &&
+        (incomingStoreSpec < existingStoreSpec || isVirtualShadowOrderKey(order.externalOrderId, derivedId))
+      )
+        ? existing.order_status
+        : (order.orderStatus || 'pending_payment');
+      const effectiveAmount = (
+        matchedByOrderNumber &&
+        Number(existing?.amount || 0) > 0 &&
+        Number(order.amount || 0) <= 0
+      )
+        ? String(existing.amount)
+        : String(order.amount || '0.00');
+      const effectiveUpdatedAt = (
+        existing && !isNewerOrEqual(incomingUpdatedAt, existing.updated_at)
+      )
+        ? existing.updated_at
+        : incomingUpdatedAt;
+
       let cid = '';
       if (!hasIdentity && existing?.customer_id) {
         // Keep anonymous external payment-link order pinned to its existing record on tracking/status updates
@@ -3163,25 +3357,25 @@ function createCrmHubService(db, opts = {}) {
             db.prepare(`UPDATE crm_customers SET name = ?, updated_at = ? WHERE id = ?`).run(incomingName, nowIso, cid);
           }
         }
-        if (store.storeDomain) {
+        if (effectiveStore.storeDomain) {
           db.prepare(`
             INSERT INTO crm_store_touchpoints(customer_id, store_id, store_domain, media_buyer, store_customer_id, first_seen_at, last_seen_at)
             VALUES (?, ?, ?, ?, NULL, ?, ?)
             ON CONFLICT(customer_id, store_id) DO UPDATE SET
               media_buyer = CASE WHEN excluded.media_buyer != '' THEN excluded.media_buyer ELSE crm_store_touchpoints.media_buyer END,
               last_seen_at = excluded.last_seen_at
-          `).run(cid, store.storeId, store.storeDomain, normalizeMediaBuyer(order.mediaBuyer) || store.mediaBuyer || '', nowIso, nowIso);
+          `).run(cid, effectiveStore.storeId, effectiveStore.storeDomain, effectiveMediaBuyer, nowIso, nowIso);
         }
       } else {
         const resolved = resolveOrUpsertCustomer({
           phone: custIdInfo.phone || order.shippingAddress?.phone,
           email: custIdInfo.email,
-          storeId: store.storeId,
-          storeDomain: store.storeDomain,
+          storeId: effectiveStore.storeId,
+          storeDomain: effectiveStore.storeDomain,
           storeCustomerId: cleanStoreCid,
           name: incomingName || (!hasIdentity && isPaidReal ? `${ANON_PAID_NAME_PREFIX}${ordNum}` : ''),
           address: order.shippingAddress || null,
-          mediaBuyer: normalizeMediaBuyer(order.mediaBuyer) || store.mediaBuyer,
+          mediaBuyer: effectiveMediaBuyer,
           preferIncomingEmail: Boolean(isPaidReal),
           nowIso,
         });
@@ -3189,11 +3383,37 @@ function createCrmHubService(db, opts = {}) {
       }
 
       const prevFulfillment = existing ? existing.fulfillment_status : null;
-      const nextFulfillment = order.fulfillmentStatus || existing?.fulfillment_status || 'unfulfilled';
+      const rawNextFulfillment = order.fulfillmentStatus || existing?.fulfillment_status || 'unfulfilled';
+      const nextFulfillment = (
+        matchedByOrderNumber &&
+        existing &&
+        effectiveOrderStatus !== 'cancelled' &&
+        getFulfillmentProgressRank(existing.fulfillment_status) > getFulfillmentProgressRank(rawNextFulfillment)
+      )
+        ? existing.fulfillment_status
+        : rawNextFulfillment;
       const existingShipments = existing ? safeJsonParse(existing.shipments_json, []) : [];
       const mergedShipments = mergeShipmentsPreservingHistory(existingShipments, order.shipments, {
-        keepExistingWhenEmpty: order.orderStatus !== 'cancelled',
+        keepExistingWhenEmpty: effectiveOrderStatus !== 'cancelled',
+        preventStatusRegression: matchedByOrderNumber && effectiveOrderStatus !== 'cancelled',
       });
+      const existingItems = existing ? safeJsonParse(existing.items_json, []) : [];
+      const incomingItems = Array.isArray(order.items) ? order.items : [];
+      const effectiveItems = (
+        matchedByOrderNumber &&
+        existingItems.length > 0 &&
+        scoreItemsRichness(existingItems) >= scoreItemsRichness(incomingItems)
+      )
+        ? existingItems
+        : (incomingItems.length > 0 ? incomingItems : existingItems);
+      const effectiveRelationType = (
+        matchedByOrderNumber &&
+        existing &&
+        String(existing.order_relation_type || 'normal') === 'normal' &&
+        String(order.orderRelationType || 'normal') === 'chat_sale'
+      )
+        ? 'normal'
+        : (order.orderRelationType || existing?.order_relation_type || 'normal');
       const snapCluster = resolveCluster(cid);
       const prevRootId = existing?.customer_id ? resolveCluster(existing.customer_id).rootId : '';
       const reassignedCluster = Boolean(prevRootId && snapCluster.rootId && prevRootId !== snapCluster.rootId);
@@ -3363,34 +3583,34 @@ function createCrmHubService(db, opts = {}) {
         order.id,
         cid,
         recordKind,
-        store.storeId,
-        store.storeDomain,
-        order.externalOrderId || null,
+        effectiveStore.storeId,
+        effectiveStore.storeDomain,
+        keepExistingStore ? (existing.external_order_id || order.externalOrderId || null) : (order.externalOrderId || existing?.external_order_id || null),
         order.checkoutId || null,
         order.checkoutUrl || null,
         ordNum,
         ordNumKey,
-        order.orderRelationType || 'normal',
+        effectiveRelationType,
         order.parentOrderNumber || null,
         order.parentOrderId || null,
         normConvertedId,
-        order.orderStatus || 'pending_payment',
+        effectiveOrderStatus,
         nextFulfillment,
-        String(order.amount || '0.00'),
-        String(order.refundedAmount || '0.00'),
-        String(order.currency || 'USD'),
-        String(order.paymentMethod || ''),
-        normalizeMediaBuyer(order.mediaBuyer) || store.mediaBuyer || '',
+        effectiveAmount,
+        String(order.refundedAmount || existing?.refunded_amount || '0.00'),
+        String(order.currency || existing?.currency || 'USD'),
+        String(order.paymentMethod || existing?.payment_method || ''),
+        effectiveMediaBuyer,
         order.placedAt || null,
         order.paidAt || null,
         order.shippedAt || null,
         order.deliveredAt || null,
-        JSON.stringify(Array.isArray(order.items) ? order.items : []),
+        JSON.stringify(effectiveItems),
         nextPricingJson,
         JSON.stringify(mergedShipments),
         JSON.stringify(Array.isArray(order.relatedChildOrders) ? order.relatedChildOrders : []),
         order.shippingAddress ? JSON.stringify(order.shippingAddress) : null,
-        String(order.note || ''),
+        String(order.note || existing?.note || ''),
         tierSnapshot,
         nextRecoveryMeta?.status || '',
         nextRecoveryMeta?.stage || 0,
@@ -3399,7 +3619,7 @@ function createCrmHubService(db, opts = {}) {
         JSON.stringify(nextRecoveryMeta || {}),
         isHistoricalBackfill ? 1 : 0,
         changeSeq,
-        incomingUpdatedAt,
+        effectiveUpdatedAt,
         nowIso
       );
 
@@ -3417,14 +3637,14 @@ function createCrmHubService(db, opts = {}) {
       // -----------------------------------------------------------------------
       // PRD SCRM-006: Automated Todo Engine (Single-Point Store Owner Assignment)
       // -----------------------------------------------------------------------
-      const assignedSite = store.assignedSite || store.mediaBuyer || '';
+      const assignedSite = effectiveStore.assignedSite || effectiveStore.mediaBuyer || '';
       const occurredMs = parseIsoMs(order.placedAt || incomingUpdatedAt) || nowMs;
       const olderThan14d = nowMs - occurredMs > FOURTEEN_DAYS_MS;
       const todosChanged = [];
 
       // Bidirectional recovery Case A: any real paid order backfills converted_order_id on matching
       // abandoned mirror rows for the same customer cluster + store (even on historical/delayed sync).
-      if (isRealPaidOrderRow({ ...order, recordKind }) && snapCluster.memberIds.length) {
+      if (isRealPaidOrderRow({ ...order, orderStatus: effectiveOrderStatus, amount: effectiveAmount, recordKind }) && snapCluster.memberIds.length) {
         const phR = snapCluster.memberIds.map(() => '?').join(', ');
         const paidMsR = parseIsoMs(order.paidAt || order.placedAt || incomingUpdatedAt) || nowMs;
         const openMirrorAb = db.prepare(`
@@ -3432,7 +3652,7 @@ function createCrmHubService(db, opts = {}) {
           FROM scrm_orders_mirror
           WHERE customer_id IN (${phR}) AND store_id = ? AND record_kind = 'abandoned'
             AND (converted_order_id IS NULL OR converted_order_id = '')
-        `).all(...snapCluster.memberIds, store.storeId);
+        `).all(...snapCluster.memberIds, effectiveStore.storeId);
         for (const ab of openMirrorAb) {
           const exactChk = Boolean(order.checkoutId && ab.checkout_id && ab.checkout_id === order.checkoutId);
           const abMsR = parseIsoMs(ab.placed_at || ab.synced_at);
@@ -3525,7 +3745,7 @@ function createCrmHubService(db, opts = {}) {
         // IRON RULE: $0 reship (orderRelationType === 'reship') MUST NEVER clear abandoned checkout todos!
         // TIME GUARD: fallback (customer_id, store_id) matching only clears abandoned todos placed on or before
         // the paid order (+5m clock skew tolerance), so historical/delayed catch-up orders never clear newer carts.
-        if (order.orderStatus === 'paid' && (order.orderRelationType || 'normal') !== 'reship') {
+        if (effectiveOrderStatus === 'paid' && effectiveRelationType !== 'reship') {
           const { memberIds } = resolveCluster(cid);
           const ph = memberIds.map(() => '?').join(', ');
           const paidMs = parseIsoMs(order.paidAt || order.placedAt || incomingUpdatedAt) || nowMs;
@@ -3537,14 +3757,14 @@ function createCrmHubService(db, opts = {}) {
                 LEFT JOIN scrm_orders_mirror o ON o.oms_order_id = t.ref_order_id
                 WHERE t.kind = 'abandoned_checkout' AND t.status IN ('pending_cooldown', 'active')
                   AND (t.ref_checkout_id = ? OR (t.customer_id IN (${ph}) AND t.store_id = ?))
-              `).all(order.checkoutId, ...memberIds, store.storeId)
+              `).all(order.checkoutId, ...memberIds, effectiveStore.storeId)
             : db.prepare(`
                 SELECT t.id, t.ref_checkout_id, t.created_at, o.placed_at AS ab_placed_at
                 FROM crm_todos t
                 LEFT JOIN scrm_orders_mirror o ON o.oms_order_id = t.ref_order_id
                 WHERE t.kind = 'abandoned_checkout' AND t.status IN ('pending_cooldown', 'active')
                   AND t.customer_id IN (${ph}) AND t.store_id = ?
-              `).all(...memberIds, store.storeId);
+              `).all(...memberIds, effectiveStore.storeId);
 
           const toClear = candidates.filter((t) => {
             if (order.checkoutId && t.ref_checkout_id && t.ref_checkout_id === order.checkoutId) return true;
@@ -3572,7 +3792,7 @@ function createCrmHubService(db, opts = {}) {
       if (!isHistoricalBackfill) {
         const logRes = applyLogisticsRules({
           cid,
-          store,
+          store: effectiveStore,
           assignedSite,
           orderId: order.id,
           ordNum,
@@ -3593,10 +3813,10 @@ function createCrmHubService(db, opts = {}) {
       if ((!existing || reassignedCluster) && !isHistoricalBackfill) {
         addTimeline({
           customerId: cid,
-          storeId: store.storeId,
+          storeId: effectiveStore.storeId,
           category: recordKind === 'abandoned' ? 'abandoned' : 'order',
-          title: recordKind === 'abandoned' ? `新弃单 · ${ordNum}` : `新订单 · ${ordNum} (${order.orderStatus})`,
-          detail: `${store.storeDomain} · $${order.amount || '0.00'} ${order.currency || 'USD'}`,
+          title: recordKind === 'abandoned' ? `新弃单 · ${ordNum}` : `新订单 · ${ordNum} (${effectiveOrderStatus})`,
+          detail: `${effectiveStore.storeDomain} · $${effectiveAmount} ${order.currency || 'USD'}`,
           actor: 'oms',
           occurredAt: order.placedAt || incomingUpdatedAt,
         });
@@ -3604,15 +3824,22 @@ function createCrmHubService(db, opts = {}) {
 
       let upgradeProposal = null;
       if (!isHistoricalBackfill && !olderThan14d) {
-        const ordAmtNum = Number(order.amount || 0);
+        const ordAmtNum = Number(effectiveAmount || 0);
         const wasRealPaid = Boolean(existing && isRealPaidOrderRow(existing));
-        const isNewlyPaid = !existing || !wasRealPaid || reassignedCluster || reclaimedShell;
+        const promotedFromFallbackStore = Boolean(
+          matchedByOrderNumber &&
+          existing &&
+          wasRealPaid &&
+          existingStoreSpec < incomingStoreSpec &&
+          effectiveStore.storeId !== existing.store_id
+        );
+        const isNewlyPaid = !existing || !wasRealPaid || reassignedCluster || reclaimedShell || promotedFromFallbackStore;
         const isNewAbandoned = !existing || existing.record_kind !== 'abandoned' || reassignedCluster;
         if (
           recordKind === 'order' &&
           isNewlyPaid &&
-          (order.orderStatus === 'paid' || order.orderStatus === 'partially_refunded') &&
-          (order.orderRelationType || 'normal') !== 'reship' &&
+          (effectiveOrderStatus === 'paid' || effectiveOrderStatus === 'partially_refunded') &&
+          effectiveRelationType !== 'reship' &&
           Number.isFinite(ordAmtNum) &&
           ordAmtNum > 0
         ) {
@@ -3620,10 +3847,10 @@ function createCrmHubService(db, opts = {}) {
             customerId: cid,
             proposedTier: 'S',
             proposedStatus: 'converted',
-            reason: `新成交订单 ${ordNum} ($${order.amount || '0.00'})`,
-            storeId: store.storeId,
-            storeDomain: store.storeDomain,
-            refKey: `oms:${order.id}:S`,
+            reason: `新成交订单 ${ordNum} ($${effectiveAmount})`,
+            storeId: effectiveStore.storeId,
+            storeDomain: effectiveStore.storeDomain,
+            refKey: promotedFromFallbackStore ? `oms:${order.id}:${effectiveStore.storeId}:S` : `oms:${order.id}:S`,
             eventKind: 'paid',
             forceNotify: true,
             occurredAt: order.paidAt || order.placedAt || incomingUpdatedAt,
@@ -3633,9 +3860,9 @@ function createCrmHubService(db, opts = {}) {
             customerId: cid,
             proposedTier: 'A',
             proposedStatus: 'abandoned',
-            reason: `新弃单 ${ordNum} ($${order.amount || '0.00'})`,
-            storeId: store.storeId,
-            storeDomain: store.storeDomain,
+            reason: `新弃单 ${ordNum} ($${effectiveAmount})`,
+            storeId: effectiveStore.storeId,
+            storeDomain: effectiveStore.storeDomain,
             refKey: `oms:${order.id}:A`,
             eventKind: 'abandoned',
             forceNotify: true,
@@ -3647,6 +3874,7 @@ function createCrmHubService(db, opts = {}) {
       return {
         ok: true,
         duplicate: false,
+        ...(matchedByOrderNumber ? { mergedByOrderNumber: true } : {}),
         customerId: cid,
         omsOrderId: order.id,
         changeSeq,

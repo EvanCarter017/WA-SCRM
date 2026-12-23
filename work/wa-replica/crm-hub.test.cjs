@@ -4680,3 +4680,193 @@ test('36. first_visited_at MIN alignment, outdated backfill, epoch-0 guard, last
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('37. Cross-key canonical order_number dedup prevents V2/WC shadow duplicates, amount wipe, status regression & repeat S notifications', async () => {
+  const dir = makeTempDir('scrm-ord-dedup-');
+  let app = null;
+  try {
+    app = await startTestScrmServer(dir);
+    app.crmHub.service.setUserBoundStoreIds('mango', ['s0010']);
+    app.crmHub.service.setUserBoundStoreIds('guanghui', ['s0007']);
+    const mangoCookie = await app.login('mango');
+    const yangCookie = await app.login('guanghui');
+    const t0 = new Date(Date.now() - 48 * 3600 * 1000).toISOString();
+    const t1 = new Date(Date.now() - 30 * 60 * 1000).toISOString();
+    const t2 = new Date(Date.now() - 5 * 60 * 1000).toISOString();
+
+    // 1) Original Flagship V2 order arrives under real store s0010:vc2_10030
+    const r1 = app.crmHub.service.ingestOmsEvent({
+      eventId: 'evt_dedup_1',
+      eventType: 'hq.order.upserted',
+      envelope: {
+        storeId: 's0010',
+        storeDomain: 'dalhoben.com',
+        occurredAt: t0,
+        order: {
+          id: 's0010:vc2_10030',
+          externalOrderId: 'vc2_10030',
+          orderNumber: 'US20261222509',
+          orderStatus: 'paid',
+          fulfillmentStatus: 'label_created',
+          amount: '403.90',
+          currency: 'USD',
+          mediaBuyer: 'mangguo',
+          placedAt: t0,
+          paidAt: t0,
+          updatedAt: t0,
+          customerIdentity: { name: 'Victoria Rhegness', phone: '+12055220849', email: 'vrhegness23@gmail.com' },
+          items: [{ spu: '11225', sku: 'AU100', title: 'AHK-Cu 100mg', imageUrl: 'https://www.dalhoben.com/img.png', qty: 1, unitPrice: '403.90', lineTotal: '403.90' }],
+          pricing: { subtotal: '403.90', shippingFee: '0.00' },
+          shipments: [{ trackingNumber: '1ZA6D4570407127966', carrier: 'UPS', status: 'label_created', lastEventText: 'Label Created', lastEventAt: t0 }],
+        },
+      },
+      nowIso: t0,
+    });
+    assert.equal(r1.ok, true);
+    const cid = r1.customerId;
+    const ntfBefore = app.crmHub.db.prepare(`SELECT COUNT(*) AS n FROM crm_notifications WHERE customer_id = ?`).get(cid).n;
+    assert.equal(ntfBefore, 1, 'initial paid order creates 1 S notification');
+
+    // 2) Same order arrives 2 days later under v2:vc2_10030 (generic v2 mirror) carrying newer in_transit tracking
+    const r2 = app.crmHub.service.ingestOmsEvent({
+      eventId: 'evt_dedup_2',
+      eventType: 'hq.order.upserted',
+      envelope: {
+        storeId: 'v2',
+        storeDomain: 'v2.vialcovepeptides.com',
+        occurredAt: t1,
+        order: {
+          id: 'v2:vc2_10030',
+          externalOrderId: 'vc2_10030',
+          orderNumber: 'US20261222509',
+          orderStatus: 'paid',
+          fulfillmentStatus: 'in_transit',
+          amount: '403.90',
+          currency: 'USD',
+          mediaBuyer: 'digua',
+          placedAt: t0,
+          paidAt: t0,
+          updatedAt: t1,
+          customerIdentity: { name: 'Victoria Rhegness', phone: '+12055220849', email: 'vrhegness23@gmail.com' },
+          shipments: [{ trackingNumber: '1ZA6D4570407127966', carrier: 'UPS', status: 'in_transit', lastEventText: 'Departed Hong Kong facility', lastEventAt: t1 }],
+        },
+      },
+      nowIso: t1,
+    });
+    assert.equal(r2.ok, true);
+    assert.equal(r2.mergedByOrderNumber, true);
+    assert.equal(r2.omsOrderId, 's0010:vc2_10030');
+
+    // 3) Same order arrives under virtual WC shadow s0010:wc_900210030 with $0.00, empty pricing, stripped items & STALE label_created + NEWER updatedAt!
+    const r3 = app.crmHub.service.ingestOmsEvent({
+      eventId: 'evt_dedup_3',
+      eventType: 'hq.order.upserted',
+      envelope: {
+        storeId: 's0010',
+        storeDomain: 'dalhoben.com',
+        occurredAt: t2,
+        order: {
+          id: 's0010:wc_900210030',
+          externalOrderId: 'wc_900210030',
+          orderNumber: 'US20261222509',
+          orderStatus: 'paid',
+          fulfillmentStatus: 'label_created',
+          amount: '0.00',
+          currency: 'USD',
+          mediaBuyer: 'mangguo',
+          placedAt: t0,
+          paidAt: t0,
+          updatedAt: t2,
+          customerIdentity: { name: 'Victoria Rhegness', phone: '+12055220849', email: 'vrhegness23@gmail.com' },
+          items: [{ sku: 'AU100', title: 'AHK-Cu 100mg', qty: 1 }],
+          shipments: [{ trackingNumber: '1ZA6D4570407127966', carrier: 'UPS', status: 'label_created', lastEventText: 'Label Created', lastEventAt: t0 }],
+        },
+      },
+      nowIso: t2,
+    });
+    assert.equal(r3.ok, true);
+    assert.equal(r3.mergedByOrderNumber, true);
+    assert.equal(r3.omsOrderId, 's0010:vc2_10030');
+
+    // Assert: ONLY 1 row in scrm_orders_mirror, s0010 ownership preserved, $403.90 preserved, in_transit preserved, rich items/pricing preserved, 0 extra S notifications or timeline spam!
+    const rows = app.crmHub.db.prepare(`SELECT * FROM scrm_orders_mirror WHERE order_number_key = 'US20261222509'`).all();
+    assert.equal(rows.length, 1, 'must collapse all 3 keys into 1 authoritative order row');
+    assert.equal(rows[0].store_id, 's0010');
+    assert.equal(rows[0].media_buyer, 'mangguo');
+    assert.equal(rows[0].amount, '403.90');
+    assert.equal(rows[0].fulfillment_status, 'in_transit', 'stale shadow label_created must not regress in_transit');
+    assert.equal(JSON.parse(rows[0].shipments_json)[0].status, 'in_transit');
+    assert.equal(JSON.parse(rows[0].items_json)[0].spu, '11225', 'rich SPU/image items must not be overwritten by stripped shadow');
+    assert.equal(JSON.parse(rows[0].pricing_json).subtotal, '403.90');
+    const ntfAfter = app.crmHub.db.prepare(`SELECT COUNT(*) AS n FROM crm_notifications WHERE customer_id = ?`).get(cid).n;
+    assert.equal(ntfAfter, 1, 'cross-key shadow updates must NOT re-emit S notifications');
+    const orderTls = app.crmHub.db.prepare(`SELECT COUNT(*) AS n FROM crm_timeline_events WHERE customer_id = ? AND category = 'order'`).get(cid).n;
+    assert.equal(orderTls, 1, 'cross-key shadow updates must NOT emit duplicate 新订单 timeline rows');
+    const v2Tp = app.crmHub.db.prepare(`SELECT COUNT(*) AS n FROM crm_store_touchpoints WHERE customer_id = ? AND store_id = 'v2'`).get(cid).n;
+    assert.equal(v2Tp, 0, 'generic v2 shadow must not pollute customer store touchpoints');
+
+    // 4) Cancelled s0001 shell followed by real paid s0007 order for US20261217516 -> promotes cleanly to s0007 (yang)
+    app.crmHub.service.ingestOmsEvent({
+      eventId: 'evt_dedup_4a',
+      eventType: 'hq.order.upserted',
+      envelope: {
+        storeId: 's0001',
+        storeDomain: 'vialcovepeptides.com',
+        occurredAt: t0,
+        order: {
+          id: 's0001:wc_12153',
+          externalOrderId: 'wc_12153',
+          orderNumber: 'US20261217516',
+          orderStatus: 'cancelled',
+          fulfillmentStatus: 'unfulfilled',
+          amount: '0.00',
+          placedAt: t0,
+          updatedAt: t0,
+          customerIdentity: { name: 'Yang Buyer', email: 'yangbuyer@example.com' },
+        },
+      },
+      nowIso: t0,
+    });
+    const r4b = app.crmHub.service.ingestOmsEvent({
+      eventId: 'evt_dedup_4b',
+      eventType: 'hq.order.upserted',
+      envelope: {
+        storeId: 's0007',
+        storeDomain: 'rovkazar.com',
+        occurredAt: t1,
+        order: {
+          id: 's0007:wc_12176',
+          externalOrderId: 'wc_12176',
+          orderNumber: 'US20261217516',
+          orderStatus: 'paid',
+          fulfillmentStatus: 'delivered',
+          amount: '414.40',
+          mediaBuyer: 'yang',
+          placedAt: t0,
+          paidAt: t0,
+          updatedAt: t1,
+          customerIdentity: { name: 'Yang Buyer', email: 'yangbuyer@example.com' },
+        },
+      },
+      nowIso: t1,
+    });
+    assert.equal(r4b.mergedByOrderNumber, true);
+    const yRows = app.crmHub.db.prepare(`SELECT * FROM scrm_orders_mirror WHERE order_number_key = 'US20261217516'`).all();
+    assert.equal(yRows.length, 1);
+    assert.equal(yRows[0].store_id, 's0007');
+    assert.equal(yRows[0].order_status, 'paid');
+    assert.equal(yRows[0].fulfillment_status, 'delivered');
+    assert.equal(yRows[0].amount, '414.40');
+    const yangList = await (await fetch(`${app.baseUrl}/api/crm/customers`, { headers: { Cookie: yangCookie } })).json();
+    const yCust = yangList.items.find((x) => x.id === r4b.customerId);
+    assert.ok(yCust && yCust.paidCount === 1 && yCust.totalSpent === '414.40');
+
+    // 5) Mango customer list shows exact $403.90 (1 order, NOT 3x)
+    const mangoList = await (await fetch(`${app.baseUrl}/api/crm/customers`, { headers: { Cookie: mangoCookie } })).json();
+    const vCust = mangoList.items.find((x) => x.id === cid);
+    assert.ok(vCust && vCust.paidCount === 1 && vCust.totalSpent === '403.90');
+  } finally {
+    if (app) await app.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
