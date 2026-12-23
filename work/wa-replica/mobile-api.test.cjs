@@ -910,3 +910,159 @@ test('Manual mark-unread preserves OpenWA unreadCount=-1 sentinel, overlays chat
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('All-day 24/7 force update publish broadcasts APNs app_update push (without clobbering badge) and deduplicates same-build republish', async () => {
+  const dir = makeTempDir('wa-mobile-allday-force-');
+  const publishSecret = 'test-allday-secret-' + 'b'.repeat(32);
+  fs.writeFileSync(path.join(dir, 'mobile-publish.secret'), publishSecret + '\n', { mode: 0o600 });
+
+  const { privateKeyPem } = makeEcP256Pem();
+  const p8Path = path.join(dir, 'apns-key.p8');
+  fs.writeFileSync(p8Path, privateKeyPem);
+  fs.writeFileSync(path.join(dir, 'apns.env'), [
+    'APNS_KEY_ID=K123456789',
+    'APNS_TEAM_ID=T987654321',
+    'APNS_BUNDLE_ID=com.lunhuiyan.wadesk',
+    `APNS_KEY_PATH=${p8Path}`,
+  ].join('\n'));
+
+  const apnsCalls = [];
+  const apns = createApnsService({
+    dir,
+    transport: {
+      async send(req) {
+        apnsCalls.push(req);
+        return { status: 200, reason: '' };
+      },
+      close() {},
+    },
+  });
+  const dev1 = '1'.repeat(64);
+  const dev2 = '2'.repeat(64);
+  apns.registerDevice({ deviceToken: dev1, userId: 1, username: 'mango', site: 'mango', platform: 'ios', environment: 'production' });
+  apns.registerDevice({ deviceToken: dev2, userId: 2, username: 'admin', site: 'master', platform: 'ios', environment: 'production' });
+
+  // 22:30 Beijing time (14:30 UTC) — outside the old 11:00-13:00 window
+  let currentNowMs = Date.parse('2026-12-23T14:30:00.000Z');
+  const mobile = createMobileApi({ dir, siteId: 'master', apnsPush: apns, now: () => currentNowMs });
+  const server = http.createServer((req, res) => {
+    const pathname = decodeURIComponent(new URL(req.url, 'http://localhost').pathname);
+    if (mobile.isMobileRoute(pathname)) return mobile.handle(req, res, pathname);
+    res.writeHead(404);
+    res.end();
+  });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+
+  try {
+    // 1. Seed older windowed Build 19 first (notifyDevices: false)
+    const seed = await httpReq(server, 'POST', '/api/mobile/version/publish', {
+      headers: { Authorization: `Bearer ${publishSecret}` },
+      body: {
+        platform: 'ios',
+        latestVersion: '0.1.0',
+        minSupportedVersion: '0.1.0',
+        buildNumber: 19,
+        minSupportedBuild: 19,
+        forceWindowStart: '11:00',
+        forceWindowEnd: '13:00',
+        notifyDevices: false,
+        installUrl: 'itms-beta://beta.itunes.apple.com/v1/app/6850141632',
+        releaseNotes: 'Build 19',
+      },
+    });
+    assert.equal(seed.status, 200);
+    assert.equal(apnsCalls.length, 0);
+
+    // 2. Publish Build 20 with forceAllDay: true -> MUST clear window & broadcast APNs to ALL iOS devices
+    const pub20 = await httpReq(server, 'POST', '/api/mobile/version/publish', {
+      headers: { Authorization: `Bearer ${publishSecret}` },
+      body: {
+        platform: 'ios',
+        latestVersion: '0.1.0',
+        minSupportedVersion: '0.1.0',
+        buildNumber: 20,
+        minSupportedBuild: 20,
+        forceAllDay: true,
+        forceWindowStart: '',
+        forceWindowEnd: '',
+        notifyDevices: true,
+        installUrl: 'itms-beta://beta.itunes.apple.com/v1/app/6850141632',
+        releaseNotes: '全天强制更新与发版即时推送上线',
+      },
+    });
+    assert.equal(pub20.status, 200);
+    assert.equal(pub20.json.ok, true);
+    assert.equal(pub20.json.manifest.buildNumber, 20);
+    assert.equal(pub20.json.manifest.forceWindowStart, '');
+    assert.equal(pub20.json.manifest.forceWindowEnd, '');
+    assert.equal(pub20.json.push.attempted, 2);
+    assert.equal(pub20.json.push.sent, 2);
+    assert.equal(apnsCalls.length, 2);
+    assert.deepEqual(apnsCalls.map(c => c.path).sort(), [`/3/device/${dev1}`, `/3/device/${dev2}`]);
+    for (const call of apnsCalls) {
+      assert.equal(call.headers['apns-collapse-id'], 'app_update_build_20');
+      assert.equal(call.body.pushType, 'app_update');
+      assert.equal(call.body.buildNumber, 20);
+      assert.equal(call.body.forceUpdate, true);
+      assert.equal(call.body.installUrl, 'itms-beta://beta.itunes.apple.com/v1/app/6850141632');
+      assert.equal(call.body.aps['thread-id'], 'app_update');
+      assert.equal(call.body.aps.badge, undefined, 'app_update push MUST NOT clobber existing unread badge');
+    }
+
+    // 3. At 22:30 AND 03:15 Beijing time (any hour): Build 19 MUST receive forceUpdate=true, forceWindowLabel=''
+    for (const iso of ['2026-12-23T14:30:00.000Z', '2026-12-23T19:15:00.000Z', '2026-12-23T01:00:00.000Z']) {
+      currentNowMs = Date.parse(iso);
+      const check19 = await httpReq(server, 'GET', '/api/mobile/version?platform=ios&current=0.1.0&build=19');
+      assert.equal(check19.status, 200);
+      assert.equal(check19.json.updateAvailable, true);
+      assert.equal(check19.json.forceUpdate, true);
+      assert.equal(check19.json.forceUpdatePending, false);
+      assert.equal(check19.json.inForceWindow, true);
+      assert.equal(check19.json.forceWindowLabel, '');
+    }
+
+    // Build 20 (already updated) sees forceUpdate=false
+    const check20 = await httpReq(server, 'GET', '/api/mobile/version?platform=ios&current=0.1.0&build=20');
+    assert.equal(check20.json.updateAvailable, false);
+    assert.equal(check20.json.forceUpdate, false);
+
+    // 4. Re-publishing same Build 20 without forceNotify MUST NOT spam duplicate APNs
+    const repub = await httpReq(server, 'POST', '/api/mobile/version/publish', {
+      headers: { Authorization: `Bearer ${publishSecret}` },
+      body: {
+        platform: 'ios',
+        latestVersion: '0.1.0',
+        buildNumber: 20,
+        minSupportedBuild: 20,
+        forceAllDay: true,
+        notifyDevices: true,
+      },
+    });
+    assert.equal(repub.status, 200);
+    assert.equal(repub.json.push.attempted, 0);
+    assert.equal(repub.json.push.skipped, 'not-triggered');
+    assert.equal(apnsCalls.length, 2);
+
+    // 5. Explicit forceNotify: true re-sends on demand
+    const forced = await httpReq(server, 'POST', '/api/mobile/version/publish', {
+      headers: { Authorization: `Bearer ${publishSecret}` },
+      body: {
+        platform: 'ios',
+        latestVersion: '0.1.0',
+        buildNumber: 20,
+        minSupportedBuild: 20,
+        forceAllDay: true,
+        forceNotify: true,
+      },
+    });
+    assert.equal(forced.status, 200);
+    assert.equal(forced.json.push.sent, 2);
+    assert.equal(apnsCalls.length, 4);
+  } finally {
+    mobile.close();
+    apns.close();
+    server.closeAllConnections?.();
+    await new Promise(resolve => server.close(resolve));
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

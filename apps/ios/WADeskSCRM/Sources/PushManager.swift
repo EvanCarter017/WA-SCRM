@@ -7,6 +7,7 @@ extension Notification.Name {
     static let waDeskDidOpenEmailFromPush = Notification.Name("WADeskDidOpenEmailFromPush")
     static let waDeskDidOpenNotificationsFromPush = Notification.Name("WADeskDidOpenNotificationsFromPush")
     static let waDeskDidReceiveForegroundCrmPush = Notification.Name("WADeskDidReceiveForegroundCrmPush")
+    static let waDeskDidReceiveAppUpdatePush = Notification.Name("WADeskDidReceiveAppUpdatePush")
 }
 
 @MainActor
@@ -41,6 +42,14 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
                 await MainActor.run {
                     NotificationCenter.default.post(name: .waDeskDidReceiveForegroundCrmPush, object: nil)
                 }
+            case let .appUpdate(installUrl):
+                await MainActor.run {
+                    NotificationCenter.default.post(
+                        name: .waDeskDidReceiveAppUpdatePush,
+                        object: nil,
+                        userInfo: ["installUrl": installUrl, "openInstaller": false]
+                    )
+                }
             case .chat:
                 break
             }
@@ -62,6 +71,12 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
                 NotificationCenter.default.post(name: .waDeskDidOpenEmailFromPush, object: nil, userInfo: ["threadId": threadId])
             case let .systemNotifications(notificationId):
                 NotificationCenter.default.post(name: .waDeskDidOpenNotificationsFromPush, object: nil, userInfo: ["notificationId": notificationId])
+            case let .appUpdate(installUrl):
+                NotificationCenter.default.post(
+                    name: .waDeskDidReceiveAppUpdatePush,
+                    object: nil,
+                    userInfo: ["installUrl": installUrl, "openInstaller": true]
+                )
             }
         }
     }

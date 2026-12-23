@@ -363,9 +363,11 @@ body = json.dumps({
     "minSupportedVersion": marketing_ver,
     "buildNumber": int(build_num),
     "minSupportedBuild": int(build_num),
-    "forceWindowStart": "11:00",
-    "forceWindowEnd": "13:00",
+    "forceAllDay": True,
+    "forceWindowStart": "",
+    "forceWindowEnd": "",
     "forceWindowTzOffsetMinutes": 480,
+    "notifyDevices": True,
     "installUrl": install_url,
     "releaseNotes": release_notes or f"WA Desk v{marketing_ver} (Build {build_num}) 已发布至 TestFlight。",
 }).encode("utf-8")

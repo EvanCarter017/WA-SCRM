@@ -166,6 +166,13 @@ final class AppState {
                 await self?.refreshCRMTodos(status: "active", silent: true)
             }
         }
+        NotificationCenter.default.addObserver(forName: .waDeskDidReceiveAppUpdatePush, object: nil, queue: .main) { [weak self] note in
+            let installUrl = note.userInfo?["installUrl"] as? String ?? ""
+            let openInstaller = note.userInfo?["openInstaller"] as? Bool ?? false
+            Task { @MainActor [weak self] in
+                await self?.handleAppUpdatePush(installUrl: installUrl, openInstaller: openInstaller)
+            }
+        }
     }
 
     var appVersion: String {
@@ -195,13 +202,24 @@ final class AppState {
         dismissedOptionalUpdateBuild = max(dismissedOptionalUpdateBuild, v.buildNumber)
     }
 
-    func openAppUpdateDestination() {
-        guard let url = versionInfo?.effectiveInstallURL ?? URL(string: "itms-beta://") else { return }
+    func openAppUpdateDestination(overrideURL: String = "") {
+        let trimmed = overrideURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        let targetURL = (!trimmed.isEmpty ? URL(string: trimmed) : nil)
+            ?? versionInfo?.effectiveInstallURL
+            ?? URL(string: "itms-beta://")
+        guard let url = targetURL else { return }
         Task { @MainActor in
             let ok = await UIApplication.shared.open(url)
             if !ok, let fallback = URL(string: "itms-beta://"), url != fallback {
                 _ = await UIApplication.shared.open(fallback)
             }
+        }
+    }
+
+    func handleAppUpdatePush(installUrl: String = "", openInstaller: Bool = false) async {
+        await refreshVersionStatus(force: true)
+        if openInstaller && (versionInfo?.updateAvailable == true || versionInfo?.forceUpdate == true) {
+            openAppUpdateDestination(overrideURL: installUrl)
         }
     }
 

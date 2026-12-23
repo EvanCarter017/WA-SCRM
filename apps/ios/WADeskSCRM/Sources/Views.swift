@@ -427,10 +427,15 @@ struct ForceUpdateOverlayView: View {
                 }
 
                 VStack(alignment: .leading, spacing: 8) {
-                    let windowLabel = info.forceWindowLabel.isEmpty ? "11:00–13:00" : info.forceWindowLabel
-                    Label("每日维护强更时段：\(windowLabel)（北京时间）", systemImage: "clock.badge.checkmark")
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(WADeskTheme.warningAmber)
+                    if !info.forceWindowLabel.isEmpty {
+                        Label("每日维护强更时段：\(info.forceWindowLabel)（北京时间）", systemImage: "clock.badge.checkmark")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(WADeskTheme.warningAmber)
+                    } else {
+                        Label("新版本已在 TestFlight 就绪，请更新后继续使用", systemImage: "sparkles")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(WADeskTheme.primaryBlue)
+                    }
 
                     if !info.releaseNotes.isEmpty {
                         Text(info.releaseNotes)
@@ -467,7 +472,7 @@ struct ForceUpdateOverlayView: View {
                             if isChecking {
                                 ProgressView().controlSize(.small)
                             }
-                            Text(isChecking ? "正在检测版本…" : "已更新或错过时段？重新检测")
+                            Text(isChecking ? "正在检测版本…" : "已完成更新？重新检测")
                                 .font(.subheadline.weight(.medium))
                         }
                     }

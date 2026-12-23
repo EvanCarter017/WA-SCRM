@@ -1382,6 +1382,7 @@ public enum PushDeepLink: Equatable, Sendable {
     case chat(String)
     case emailThread(String)
     case systemNotifications(notificationId: String)
+    case appUpdate(installUrl: String)
 }
 
 public enum PushPayloadParser {
@@ -1401,6 +1402,10 @@ public enum PushPayloadParser {
             return .chat(chatId)
         }
         let pushType = (userInfo["pushType"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        if pushType == "app_update" {
+            let installUrl = (userInfo["installUrl"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            return .appUpdate(installUrl: installUrl)
+        }
         let kind = (userInfo["kind"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         let threadId = (userInfo["threadId"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         let notificationId = (userInfo["notificationId"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)

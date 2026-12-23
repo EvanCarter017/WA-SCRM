@@ -379,6 +379,41 @@ function createApnsService({ dir, envFile = '', now = () => Date.now(), transpor
     return { attempted: list.length, sent, results };
   }
 
+  /**
+   * Broadcasts an App update notification to all registered iOS devices once TestFlight build is VALID.
+   * Deliberately omits `aps.badge` so it never overwrites each agent's unread message count.
+   */
+  async function notifyAppUpdate({ latestVersion = '0.1.0', buildNumber = 1, releaseNotes = '', installUrl = 'itms-beta://', forceUpdate = true } = {}) {
+    const cfg = getConfig();
+    if (!cfg.configured) return { attempted: 0, sent: 0, skipped: 'not-configured' };
+    const devices = registry.listAllIos();
+    if (!devices.length) return { attempted: 0, sent: 0, skipped: 'no-devices' };
+    const ver = cleanText(latestVersion || '0.1.0', 32);
+    const build = Math.max(1, Math.trunc(Number(buildNumber) || 1));
+    const safeTitle = cleanText(`发现新版本 v${ver} (Build ${build})`, 80);
+    const safeSubtitle = cleanText('TestFlight 已就绪，请立即更新', 60);
+    const safeBody = cleanText(releaseNotes || '点击前往 TestFlight 安装最新版本，保障消息与客户同步正常', 180);
+    const cleanUrl = cleanText(installUrl || 'itms-beta://', 512);
+    const payload = {
+      aps: {
+        alert: { title: safeTitle, subtitle: safeSubtitle, body: safeBody },
+        sound: 'default',
+        'mutable-content': 1,
+        'thread-id': 'app_update',
+      },
+      pushType: 'app_update',
+      latestVersion: ver,
+      buildNumber: build,
+      installUrl: cleanUrl,
+      forceUpdate: Boolean(forceUpdate),
+    };
+    const collapseId = `app_update_build_${build}`;
+    const results = await Promise.all(devices.map(d => sendToDevice(d, payload, { collapseId })));
+    const sent = results.filter(r => r.sent).length;
+    console.log(`apns app-update push done build=${build} devices=${devices.length} sent=${sent}`);
+    return { attempted: devices.length, sent, results };
+  }
+
   return {
     getConfig,
     isConfigured: () => Boolean(getConfig().configured),
@@ -389,6 +424,7 @@ function createApnsService({ dir, envFile = '', now = () => Date.now(), transpor
     listDevicesForUser: userId => registry.listForUser(userId),
     notifyIncomingMessage,
     notifyCrmDevices,
+    notifyAppUpdate,
     close: () => {
       try { h2.close?.(); } catch {}
       try { registry.close(); } catch {}

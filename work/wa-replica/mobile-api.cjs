@@ -200,8 +200,8 @@ function writeVersionManifest(dir, platform, patch, nowMs = Date.now()) {
   const minSupportedVersion = String(patch.minSupportedVersion || prev.minSupportedVersion || latestVersion).trim().slice(0, 32);
   const buildNumber = Math.max(1, Number.parseInt(String(patch.buildNumber ?? prev.buildNumber ?? 1), 10) || 1);
   const minSupportedBuild = Math.max(0, Number.parseInt(String(patch.minSupportedBuild ?? buildNumber), 10) || 0);
-  const forceWindowStart = String(patch.forceWindowStart ?? prev.forceWindowStart ?? '11:00').trim();
-  const forceWindowEnd = String(patch.forceWindowEnd ?? prev.forceWindowEnd ?? '13:00').trim();
+  const forceWindowStart = String(patch.forceWindowStart !== undefined ? patch.forceWindowStart : (prev.forceWindowStart ?? '')).trim();
+  const forceWindowEnd = String(patch.forceWindowEnd !== undefined ? patch.forceWindowEnd : (prev.forceWindowEnd ?? '')).trim();
   const forceWindowTzOffsetMinutes = Number.isFinite(Number(patch.forceWindowTzOffsetMinutes ?? prev.forceWindowTzOffsetMinutes))
     ? Number(patch.forceWindowTzOffsetMinutes ?? prev.forceWindowTzOffsetMinutes)
     : 480;
@@ -1354,8 +1354,14 @@ function createMobileApi({ dir, siteId, site, waLink = null, apnsPush = null, no
         if (!Number.isInteger(buildNumber) || buildNumber < 1) {
           throw problem('invalid-request');
         }
-        const startStr = body.forceWindowStart !== undefined ? String(body.forceWindowStart).trim() : '11:00';
-        const endStr = body.forceWindowEnd !== undefined ? String(body.forceWindowEnd).trim() : '13:00';
+        const hasExistingManifest = fs.existsSync(path.join(dir, 'mobile-version.json'));
+        const prevManifest = readVersionManifest(dir, platform);
+        const startStr = body.forceAllDay === true
+          ? ''
+          : (body.forceWindowStart !== undefined ? String(body.forceWindowStart).trim() : '');
+        const endStr = body.forceAllDay === true
+          ? ''
+          : (body.forceWindowEnd !== undefined ? String(body.forceWindowEnd).trim() : '');
         if ((startStr || endStr) && (parseWindowMinutes(startStr) === null || parseWindowMinutes(endStr) === null)) {
           throw problem('invalid-request');
         }
@@ -1370,8 +1376,28 @@ function createMobileApi({ dir, siteId, site, waLink = null, apnsPush = null, no
           releaseNotes: body.releaseNotes,
           installUrl: body.installUrl,
         }, now());
-        console.log(`mobile version published platform=${manifest.platform} ver=${manifest.latestVersion} build=${manifest.buildNumber} minBuild=${manifest.minSupportedBuild} window=${manifest.forceWindowStart}-${manifest.forceWindowEnd}`);
-        return sendJson(res, 200, { ok: true, manifest });
+        const windowDesc = manifest.forceWindowStart && manifest.forceWindowEnd
+          ? `${manifest.forceWindowStart}-${manifest.forceWindowEnd}`
+          : 'all-day';
+        let push = { attempted: 0, sent: 0, skipped: 'not-triggered' };
+        const shouldNotify = platform === 'ios'
+          && body.notifyDevices !== false
+          && (!hasExistingManifest || buildNumber > prevManifest.buildNumber || body.forceNotify === true);
+        if (shouldNotify && apnsPush && typeof apnsPush.notifyAppUpdate === 'function') {
+          try {
+            push = await apnsPush.notifyAppUpdate({
+              latestVersion: manifest.latestVersion,
+              buildNumber: manifest.buildNumber,
+              releaseNotes: manifest.releaseNotes,
+              installUrl: manifest.installUrl,
+              forceUpdate: !manifest.forceWindowStart && !manifest.forceWindowEnd,
+            });
+          } catch (err) {
+            push = { attempted: 0, sent: 0, error: err?.code || err?.message || 'push-failed' };
+          }
+        }
+        console.log(`mobile version published platform=${manifest.platform} ver=${manifest.latestVersion} build=${manifest.buildNumber} minBuild=${manifest.minSupportedBuild} window=${windowDesc} pushSent=${push.sent || 0}/${push.attempted || 0}`);
+        return sendJson(res, 200, { ok: true, manifest, push: { attempted: push.attempted || 0, sent: push.sent || 0, ...(push.skipped ? { skipped: push.skipped } : {}) } });
       }
 
       // 2. Native mobile Bearer Token authentication

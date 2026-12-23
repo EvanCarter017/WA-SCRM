@@ -1572,4 +1572,59 @@ final class MobileAPITests: XCTestCase {
             hasPendingRestore: false
         ))
     }
+
+    @MainActor
+    func testAllDayForceUpdateAndAppUpdatePushDeepLinkParsing() throws {
+        // 1. APNs app_update push payload parses cleanly into .appUpdate(installUrl:)
+        let pushUserInfo: [AnyHashable: Any] = [
+            "pushType": "app_update",
+            "latestVersion": "0.1.0",
+            "buildNumber": 20,
+            "installUrl": "itms-beta://beta.itunes.apple.com/v1/app/6850141632",
+            "forceUpdate": true,
+        ]
+        let parsedLink = PushPayloadParser.parseDeepLink(from: pushUserInfo)
+        XCTAssertEqual(parsedLink, .appUpdate(installUrl: "itms-beta://beta.itunes.apple.com/v1/app/6850141632"))
+
+        // Empty installUrl still parses as .appUpdate("")
+        XCTAssertEqual(
+            PushPayloadParser.parseDeepLink(from: ["pushType": "app_update"]),
+            .appUpdate(installUrl: "")
+        )
+
+        // 2. All-day force update JSON (empty forceWindowStart/End/Label) triggers ForceUpdateOverlayView immediately
+        let allDayJSON = """
+        {
+          "platform": "ios",
+          "latestVersion": "0.1.0",
+          "minSupportedVersion": "0.1.0",
+          "buildNumber": 20,
+          "minSupportedBuild": 20,
+          "releaseNotes": "全天强制更新与发版即时推送上线",
+          "installUrl": "itms-beta://beta.itunes.apple.com/v1/app/6850141632",
+          "forceUpdate": true,
+          "forceUpdatePending": false,
+          "updateAvailable": true,
+          "inForceWindow": true,
+          "forceWindowStart": "",
+          "forceWindowEnd": "",
+          "forceWindowLabel": ""
+        }
+        """
+        let info = try JSONDecoder().decode(MobileVersionInfo.self, from: Data(allDayJSON.utf8))
+        XCTAssertTrue(info.forceUpdate)
+        XCTAssertTrue(info.inForceWindow)
+        XCTAssertFalse(info.forceUpdatePending)
+        XCTAssertEqual(info.forceWindowLabel, "")
+        XCTAssertEqual(info.effectiveInstallURL?.absoluteString, "itms-beta://beta.itunes.apple.com/v1/app/6850141632")
+
+        let state = AppState(
+            api: MobileAPIClient(),
+            keychain: KeychainStore(service: "com.lunhuiyan.wadesk.test.allday.\(UUID().uuidString)"),
+            snapshotCache: nil
+        )
+        state.versionInfo = info
+        XCTAssertTrue(state.shouldShowForceUpdateOverlay)
+        XCTAssertFalse(state.shouldShowOptionalUpdateBanner)
+    }
 }
