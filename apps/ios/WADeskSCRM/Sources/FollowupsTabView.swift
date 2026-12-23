@@ -1,12 +1,27 @@
 import SwiftUI
+import UIKit
+
+private struct FollowupDossierTarget: Identifiable {
+    let id: String
+}
 
 struct FollowupsTabView: View {
     @Environment(AppState.self) private var appState
 
     enum SubTab: String, CaseIterable {
-        case todo = "跟进待办"
-        case closed = "已结束跟进"
-        case history = "操作日志"
+        case crmTodos = "自动待办"
+        case manual = "手动排期"
+        case closed = "已结束"
+        case history = "日志"
+    }
+
+    enum CrmTodoFilter: String, CaseIterable {
+        case all = "全部"
+        case logistics = "物流异常"
+        case abandoned = "弃单追单"
+        case emailReply = "邮件待回"
+        case deliveredCare = "签收关怀"
+        case resolved = "已完成"
     }
 
     enum TaskQueueFilter: String, CaseIterable {
@@ -16,7 +31,8 @@ struct FollowupsTabView: View {
         case done = "已完成"
     }
 
-    @State private var subTab: SubTab = .todo
+    @State private var subTab: SubTab = .crmTodos
+    @State private var crmFilter: CrmTodoFilter = .all
     @State private var queueFilter: TaskQueueFilter = .pending
     @State private var selectedTagFilterId: String?
     @State private var logSearch = ""
@@ -24,11 +40,30 @@ struct FollowupsTabView: View {
     @State private var showNewFollowupSheet = false
     @State private var completingItem: FollowupOverviewItem?
     @State private var reopenTargetChat: ChatSummary?
+    @State private var dossierTarget: FollowupDossierTarget?
+    @State private var resolvingTodoId: String?
 
     private var tagFilterSet: Set<String> {
         if let tid = selectedTagFilterId { return [tid] }
         return []
     }
+
+    private var filteredCrmTodos: [CRMTodoItem] {
+        let base = crmFilter == .resolved ? appState.crmTodosResolved : appState.crmTodosActive
+        switch crmFilter {
+        case .all, .resolved: return base
+        case .logistics: return base.filter(\.isLogistics)
+        case .abandoned: return base.filter(\.isAbandoned)
+        case .emailReply: return base.filter(\.isEmailReply)
+        case .deliveredCare: return base.filter(\.isDeliveredCare)
+        }
+    }
+
+    private var crmActiveCount: Int { appState.crmTodosActive.count }
+    private var crmLogisticsCount: Int { appState.crmTodosActive.filter(\.isLogistics).count }
+    private var crmAbandonedCount: Int { appState.crmTodosActive.filter(\.isAbandoned).count }
+    private var crmEmailReplyCount: Int { appState.crmTodosActive.filter(\.isEmailReply).count }
+    private var crmDeliveredCount: Int { appState.crmTodosActive.filter(\.isDeliveredCare).count }
 
     private var allItems: [FollowupOverviewItem] {
         let _ = appState.storeRevision
@@ -62,24 +97,26 @@ struct FollowupsTabView: View {
     var body: some View {
         NavigationStack {
             VStack(spacing: 0) {
-                // Top 3-View Switcher (1:1 Desktop: 跟进待办队列 / 已结束跟进 / 跟进与操作日志)
                 Picker("视图", selection: $subTab) {
-                    Text("待办队列 (\(pendingCount))").tag(SubTab.todo)
-                    Text("已结束 (\(closedList.count))").tag(SubTab.closed)
-                    Text("操作日志").tag(SubTab.history)
+                    Text("自动待办(\(crmActiveCount))").tag(SubTab.crmTodos)
+                    Text("排期(\(pendingCount))").tag(SubTab.manual)
+                    Text("已结束(\(closedList.count))").tag(SubTab.closed)
+                    Text("日志").tag(SubTab.history)
                 }
                 .pickerStyle(.segmented)
                 .padding(.horizontal, 14)
                 .padding(.vertical, 8)
 
-                if subTab != .history {
+                if subTab == .manual || subTab == .closed {
                     tagFilterStrip
                 }
 
                 Divider().opacity(0.45)
 
                 switch subTab {
-                case .todo:
+                case .crmTodos:
+                    crmTodosQueueView
+                case .manual:
                     todoQueueView
                 case .closed:
                     closedCustomersView
@@ -90,7 +127,22 @@ struct FollowupsTabView: View {
             .navigationTitle("跟进闭环")
             .navigationBarTitleDisplayMode(.large)
             .toolbar {
-                ToolbarItem(placement: .topBarTrailing) {
+                ToolbarItemGroup(placement: .topBarTrailing) {
+                    if subTab == .crmTodos {
+                        Button {
+                            Task {
+                                await appState.refreshCRMTodos(status: crmFilter == .resolved ? "resolved" : "active", silent: false)
+                            }
+                        } label: {
+                            if appState.crmTodosLoading {
+                                ProgressView().controlSize(.small)
+                            } else {
+                                Image(systemName: "arrow.clockwise")
+                                    .font(.subheadline)
+                            }
+                        }
+                        .accessibilityLabel("刷新待办")
+                    }
                     Button {
                         showNewFollowupSheet = true
                     } label: {
@@ -99,6 +151,18 @@ struct FollowupsTabView: View {
                             .foregroundStyle(WADeskTheme.primaryBlue)
                     }
                     .accessibilityLabel("新建跟进任务")
+                }
+            }
+            .task {
+                if appState.crmTodosActive.isEmpty {
+                    await appState.refreshCRMTodos(status: "active", silent: false)
+                } else {
+                    await appState.refreshCRMTodos(status: "active", silent: true)
+                }
+            }
+            .onChange(of: crmFilter) { _, next in
+                if next == .resolved && appState.crmTodosResolved.isEmpty {
+                    Task { await appState.refreshCRMTodos(status: "resolved", silent: false) }
                 }
             }
             .sheet(isPresented: $showNewFollowupSheet) {
@@ -110,6 +174,9 @@ struct FollowupsTabView: View {
             .sheet(item: $reopenTargetChat) { target in
                 ScheduleFollowupSheet(initialChat: target)
             }
+            .sheet(item: $dossierTarget) { target in
+                CustomerCardSheet(crmCustomerId: target.id)
+            }
             .sheet(isPresented: $showTagPicker) {
                 TagFilterAndManageSheet(selectedTagId: selectedTagFilterId) { tid in
                     selectedTagFilterId = tid
@@ -118,14 +185,296 @@ struct FollowupsTabView: View {
             }
             .onChange(of: appState.followupFocusCustomerId) { _, focusCid in
                 guard let focusCid, !focusCid.isEmpty else { return }
-                if closedList.contains(where: { $0.chat.customerId == focusCid }) {
+                if appState.crmTodosActive.contains(where: { $0.customerId == focusCid }) {
+                    subTab = .crmTodos
+                    crmFilter = .all
+                } else if closedList.contains(where: { $0.chat.customerId == focusCid }) {
                     subTab = .closed
                 } else {
-                    subTab = .todo
+                    subTab = .manual
                     queueFilter = .pending
                 }
             }
         }
+    }
+
+    // MARK: - SubTab 0: V2 CRM Hub Automated Todos Queue (/api/crm/todos)
+
+    private var crmTodosQueueView: some View {
+        List {
+            Section {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 8) {
+                        crmFilterPill(.all, count: crmActiveCount, color: WADeskTheme.primaryBlue)
+                        crmFilterPill(.logistics, count: crmLogisticsCount, color: WADeskTheme.dangerRed)
+                        crmFilterPill(.abandoned, count: crmAbandonedCount, color: WADeskTheme.warningAmber)
+                        crmFilterPill(.emailReply, count: crmEmailReplyCount, color: .indigo)
+                        crmFilterPill(.deliveredCare, count: crmDeliveredCount, color: WADeskTheme.waGreen)
+                        crmFilterPill(.resolved, count: appState.crmTodosResolved.count, color: .secondary)
+                    }
+                }
+                .listRowInsets(EdgeInsets(top: 6, leading: 14, bottom: 6, trailing: 14))
+                .listRowBackground(Color.clear)
+            }
+
+            if let err = appState.crmTodosError, filteredCrmTodos.isEmpty {
+                Section {
+                    HStack {
+                        Label("加载失败：\(err)", systemImage: "wifi.exclamationmark")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                        Button("重试") {
+                            Task { await appState.refreshCRMTodos(status: crmFilter == .resolved ? "resolved" : "active", silent: false) }
+                        }
+                        .font(.caption.weight(.semibold))
+                    }
+                }
+            } else if appState.crmTodosLoading && filteredCrmTodos.isEmpty {
+                Section {
+                    HStack(spacing: 10) {
+                        ProgressView()
+                        Text("正在同步 V2 自动化跟进队列…")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    .padding(.vertical, 8)
+                }
+            } else if filteredCrmTodos.isEmpty {
+                ContentUnavailableView(
+                    crmFilter == .resolved ? "暂无已处理记录" : "当前分类下暂无待处理事项",
+                    systemImage: "checkmark.seal",
+                    description: Text("物流异常、弃单挽回、待回邮件与签收关怀会自动汇入此队列，与 PC 端保持完全一致。")
+                )
+                .listRowBackground(Color.clear)
+            } else {
+                Section("\(crmFilter.rawValue) (\(filteredCrmTodos.count))") {
+                    ForEach(filteredCrmTodos) { todo in
+                        crmTodoRow(todo)
+                    }
+                }
+            }
+        }
+        .listStyle(.insetGrouped)
+        .refreshable {
+            await appState.refreshCRMTodos(status: crmFilter == .resolved ? "resolved" : "active", silent: false)
+        }
+    }
+
+    private func crmTodoRow(_ todo: CRMTodoItem) -> some View {
+        let isFocused = appState.followupFocusCustomerId == todo.customerId
+        let badgeColor = crmTodoColor(todo)
+        let linkedChat = appState.findChatForCRMCustomer(customerId: todo.customerId, phone: todo.customerPhone)
+        let tracking = !todo.detail.trackingNumber.isEmpty ? todo.detail.trackingNumber : todo.refTrackingNumber
+        let returnTracking = todo.detail.returnTrackingNumber
+
+        return VStack(alignment: .leading, spacing: 8) {
+            // Top badges & time
+            HStack(spacing: 6) {
+                Text(todo.displayBadge)
+                    .font(.system(size: 10, weight: .bold))
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 2)
+                    .background(badgeColor, in: Capsule())
+
+                if todo.priority == "urgent" {
+                    Text("紧急")
+                        .font(.system(size: 10, weight: .bold))
+                        .foregroundStyle(WADeskTheme.dangerRed)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(WADeskTheme.dangerRed.opacity(0.14), in: Capsule())
+                }
+
+                if !todo.detail.severityLabel.isEmpty {
+                    Text(todo.detail.severityLabel)
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(WADeskTheme.dangerRed)
+                        .lineLimit(1)
+                }
+
+                Spacer()
+
+                if !todo.createdAt.isEmpty {
+                    Text(String(todo.createdAt.prefix(10)))
+                        .font(.caption2.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                }
+            }
+
+            // Customer name + contact info + store domain
+            HStack(spacing: 6) {
+                Text(todo.displayCustomerTitle)
+                    .font(.subheadline.weight(.bold))
+                    .foregroundStyle(.primary)
+                    .lineLimit(1)
+                if !todo.detail.storeDomain.isEmpty {
+                    Text("· \(todo.detail.storeDomain)")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+                Spacer()
+                if !todo.detail.amount.isEmpty {
+                    Text("$\(todo.detail.amount)")
+                        .font(.caption.weight(.bold).monospacedDigit())
+                        .foregroundStyle(WADeskTheme.warningAmber)
+                }
+            }
+
+            if !todo.customerPhone.isEmpty || !todo.customerEmail.isEmpty {
+                Text([todo.customerPhone, todo.customerEmail].filter { !$0.isEmpty }.joined(separator: " · "))
+                    .font(.caption2.monospacedDigit())
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
+
+            // Main action title
+            Text(todo.title)
+                .font(.subheadline)
+                .foregroundStyle(todo.status == "active" ? .primary : .secondary)
+
+            // Logistics event detail or recovery mail status
+            if !todo.detail.lastEventText.isEmpty {
+                Text(todo.detail.lastEventText)
+                    .font(.caption)
+                    .foregroundStyle(todo.isLogistics ? WADeskTheme.dangerRed : .secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            if !tracking.isEmpty || !returnTracking.isEmpty {
+                HStack(spacing: 8) {
+                    if !tracking.isEmpty {
+                        Button {
+                            UIPasteboard.general.string = tracking
+                            appState.showToast("已复制运单号 \(tracking)")
+                        } label: {
+                            Label(tracking, systemImage: "shippingbox")
+                                .font(.caption2.monospaced())
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.mini)
+                    }
+                    if !returnTracking.isEmpty {
+                        Button {
+                            UIPasteboard.general.string = returnTracking
+                            appState.showToast("已复制退回单号 \(returnTracking)")
+                        } label: {
+                            Label("退回 \(returnTracking)", systemImage: "arrow.uturn.left")
+                                .font(.caption2.monospaced())
+                        }
+                        .buttonStyle(.bordered)
+                        .tint(WADeskTheme.dangerRed)
+                        .controlSize(.mini)
+                    }
+                }
+            }
+
+            if let mail = todo.recoveryMail, !mail.displayLabel.isEmpty {
+                Label(mail.displayLabel, systemImage: "envelope.badge")
+                    .font(.caption2.weight(.medium))
+                    .foregroundStyle(WADeskTheme.primaryBlue)
+            }
+
+            // Action Buttons Row
+            HStack(spacing: 8) {
+                Button {
+                    dossierTarget = FollowupDossierTarget(id: todo.customerId)
+                } label: {
+                    Label("360 档案", systemImage: "person.text.rectangle")
+                        .font(.caption.weight(.semibold))
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+
+                if let chat = linkedChat {
+                    Button {
+                        if todo.isAbandoned && !todo.detail.checkoutUrl.isEmpty {
+                            appState.openChatWithPrefilledDraft(chat.chatId, text: todo.detail.checkoutUrl)
+                        } else {
+                            appState.openChatFromPush(chat.chatId)
+                        }
+                    } label: {
+                        Label(todo.isAbandoned && !todo.detail.checkoutUrl.isEmpty ? "带链接聊" : "去聊天", systemImage: "message.fill")
+                            .font(.caption.weight(.semibold))
+                    }
+                    .buttonStyle(.bordered)
+                    .tint(WADeskTheme.waGreen)
+                    .controlSize(.small)
+                } else if !todo.customerEmail.isEmpty || !todo.detail.threadId.isEmpty {
+                    Button {
+                        _ = appState.openEmailForCRMCustomer(
+                            customerId: todo.customerId,
+                            email: todo.customerEmail,
+                            threadId: todo.detail.threadId
+                        )
+                    } label: {
+                        Label("去发邮件", systemImage: "envelope.fill")
+                            .font(.caption.weight(.semibold))
+                    }
+                    .buttonStyle(.bordered)
+                    .tint(WADeskTheme.primaryBlue)
+                    .controlSize(.small)
+                }
+
+                Spacer()
+
+                if todo.status == "active" {
+                    Button {
+                        Task {
+                            guard resolvingTodoId == nil else { return }
+                            resolvingTodoId = todo.id
+                            defer { resolvingTodoId = nil }
+                            _ = await appState.resolveCRMTodo(todo, status: "resolved", reason: "移动端跟进中心标记已处理")
+                        }
+                    } label: {
+                        if resolvingTodoId == todo.id {
+                            ProgressView().controlSize(.mini)
+                        } else {
+                            Label("已处理", systemImage: "checkmark.circle.fill")
+                                .font(.caption.weight(.semibold))
+                        }
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(WADeskTheme.primaryBlue)
+                    .controlSize(.small)
+                    .disabled(resolvingTodoId == todo.id)
+                }
+            }
+        }
+        .padding(.vertical, 4)
+        .listRowBackground(isFocused ? WADeskTheme.primaryBlue.opacity(0.08) : nil)
+    }
+
+    private func crmFilterPill(_ filter: CrmTodoFilter, count: Int, color: Color) -> some View {
+        let active = crmFilter == filter
+        return Button {
+            crmFilter = filter
+        } label: {
+            HStack(spacing: 5) {
+                Text(filter.rawValue)
+                    .font(.caption.weight(active ? .semibold : .medium))
+                if filter != .resolved || count > 0 {
+                    Text("\(count)")
+                        .font(.caption2.weight(.bold).monospacedDigit())
+                        .foregroundStyle(active ? .white.opacity(0.92) : color)
+                }
+            }
+            .padding(.horizontal, 11)
+            .padding(.vertical, 6)
+            .background(active ? color : Color(.secondarySystemBackground), in: Capsule())
+            .foregroundStyle(active ? .white : .primary)
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func crmTodoColor(_ todo: CRMTodoItem) -> Color {
+        if todo.isLogistics { return WADeskTheme.dangerRed }
+        if todo.isAbandoned { return WADeskTheme.warningAmber }
+        if todo.isEmailReply { return .indigo }
+        if todo.isDeliveredCare { return WADeskTheme.waGreen }
+        return WADeskTheme.primaryBlue
     }
 
     private var tagFilterStrip: some View {
@@ -159,7 +508,7 @@ struct FollowupsTabView: View {
 
             Spacer()
 
-            if recontactCount > 0 && subTab == .todo {
+            if recontactCount > 0 && subTab == .manual {
                 Button {
                     subTab = .closed
                 } label: {

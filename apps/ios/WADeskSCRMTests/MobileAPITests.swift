@@ -1184,4 +1184,308 @@ final class MobileAPITests: XCTestCase {
         XCTAssertFalse(state.shouldShowOptionalUpdateBanner)
         XCTAssertEqual(inside.effectiveInstallURL?.absoluteString, "itms-beta://")
     }
+
+    @MainActor
+    func testV2CRM360RealProductionFixturesDecodingAndDiskCache() throws {
+        // 1. Exact V2 /api/crm/customers/lookup production shape (Aarron: paid order + gift + UPS shipment + abandoned + fingerprint + object collisionBanner + timeline)
+        let aarron360JSON = """
+        {
+          "ok": true,
+          "customer": {
+            "id": "cust_aarron_real",
+            "name": "Aarron",
+            "displayName": "Aarron",
+            "primaryPhone": "+17192106637",
+            "primaryEmail": "aarron.buyer@example.com",
+            "birthday": "",
+            "language": "en",
+            "regionHint": "US",
+            "mediaBuyer": "mango",
+            "tier": "S",
+            "customerStatus": "converted",
+            "tags": ["VIP复购"],
+            "systemTags": ["高客单"],
+            "notes": "Prefers UPS air express",
+            "collisionBanner": {
+              "active": true,
+              "text": "跨站老客（涉及：s0001 mango / s0002 vialcove）｜最近人工跟进：[mango] 通过 [WhatsApp] 联系"
+            },
+            "sourceChannel": "Facebook",
+            "attributionSummary": "FB Ad Campaign #12",
+            "initiation": {
+              "initiatedBy": "customer",
+              "channel": "WhatsApp",
+              "label": "客户主动咨询 (WA)",
+              "shortLabel": "客主WA",
+              "tone": "green"
+            },
+            "orderSummary": {
+              "paidCount": 2,
+              "totalSpent": "1641.90",
+              "activeAbandonedCount": 1,
+              "inTransitOrExceptionCount": 1,
+              "cartAmount": 0,
+              "abandonedAmount": "320.00",
+              "potentialAmount": "320.00"
+            },
+            "orders": [
+              {
+                "omsOrderId": "oms_1001",
+                "recordKind": "order",
+                "storeId": "s0001",
+                "storeDomain": "vialmaylin.com",
+                "orderNumber": "#VM-8841",
+                "orderRelationType": "normal",
+                "orderStatus": "paid",
+                "fulfillmentStatus": "in_transit",
+                "amount": "980.00",
+                "currency": "USD",
+                "paymentMethod": "Zelle",
+                "placedAt": "2026-12-20T14:22:00.000Z",
+                "items": [
+                  { "sku": "RT30", "title": "Retatrutide 30mg", "qty": 3, "unitPrice": "165.00", "lineTotal": "495.00", "isGift": false },
+                  { "sku": "BA10", "title": "BAC Water 10ml", "qty": 1, "unitPrice": "0.00", "lineTotal": "0.00", "isGift": true, "giftLabel": "满额赠品" }
+                ],
+                "pricing": { "subtotal": "980.00", "shippingFee": 0, "protectionFee": "19.90", "discount": "19.90", "shippingMethod": "Expedited Air" },
+                "shipments": [
+                  {
+                    "trackingNumber": "1Z999AA10123456784",
+                    "carrier": "UPS",
+                    "status": "in_transit",
+                    "subStatus": "InTransit_PickedUp",
+                    "lastEventText": "Departed from Facility - Ontario, CA",
+                    "lastEventAt": "2026-12-22T08:15:00.000Z",
+                    "events": [
+                      { "time": "2026-12-22T08:15:00.000Z", "location": "Ontario, CA", "description": "Departed from Facility", "stage": "in_transit" }
+                    ]
+                  }
+                ]
+              },
+              {
+                "omsOrderId": "ab_2001",
+                "recordKind": "abandoned",
+                "storeId": "s0001",
+                "storeDomain": "vialmaylin.com",
+                "orderNumber": "AB-2001",
+                "checkoutUrl": "https://vialmaylin.com/checkout/?recover=abc",
+                "orderStatus": "abandoned",
+                "fulfillmentStatus": "unfulfilled",
+                "amount": 320.0,
+                "currency": "USD",
+                "placedAt": "2026-12-21T09:00:00.000Z",
+                "items": [{ "sku": "TR30", "name": "Tirzepatide 30mg", "quantity": 2, "price": 160.0 }],
+                "recoveryMail": { "status": "clicked", "stage": 2, "sentCount": 2, "lastSentAt": "2026-12-21T12:00:00.000Z", "clickedAt": "2026-12-21T12:30:00.000Z" }
+              },
+              {
+                "omsOrderId": "manual_abcdef123456",
+                "recordKind": "order",
+                "storeId": "chat_sale",
+                "storeDomain": "WhatsApp 聊单",
+                "orderNumber": "WA-20261215-A1B2",
+                "orderRelationType": "chat_sale",
+                "orderStatus": "paid",
+                "fulfillmentStatus": "delivered",
+                "amount": "661.90",
+                "currency": "USD",
+                "placedAt": "2026-12-15T12:00:00.000Z",
+                "items": [{ "title": "TR30 x6", "qty": 1, "price": "661.90" }]
+              }
+            ],
+            "fingerprints": [
+              {
+                "storeId": "s0001",
+                "storeDomain": "vialmaylin.com",
+                "storeCustomerId": "wp_998",
+                "mediaBuyer": "mango",
+                "dwellSeconds": 1695,
+                "lastVisitedAt": "2026-12-22T01:00:00.000Z",
+                "viewedProducts": [{ "sku": "RT30", "name": "Retatrutide 30mg", "qty": 1, "price": 165.0 }],
+                "cartItems": [{ "sku": "TR30", "title": "Tirzepatide 30mg", "quantity": 2, "unitPrice": "109.00" }],
+                "purchasedProducts": [{ "sku": "RT30", "title": "Retatrutide 30mg", "qty": 3 }]
+              }
+            ],
+            "todos": [
+              {
+                "id": "todo_ab_1",
+                "storeId": "s0001",
+                "kind": "abandoned_checkout",
+                "status": "active",
+                "priority": "high",
+                "badge": "弃单追单",
+                "title": "客户弃单 $320 待跟进",
+                "detail": { "storeDomain": "vialmaylin.com", "amount": 320.0, "checkoutUrl": "https://vialmaylin.com/checkout/?recover=abc" },
+                "createdAt": "2026-12-21T09:10:00.000Z"
+              }
+            ],
+            "timeline": [
+              { "id": "tl_1", "category": "order", "title": "订单 #VM-8841 已付款", "detail": "$980.00", "actor": "system", "occurredAt": "2026-12-20T14:22:00.000Z" }
+            ],
+            "waTouchpoints": [
+              { "siteId": "mango", "waChatId": "17192106637@c.us", "legacyCustomerId": "c_aarron", "lastMessageAt": "2026-12-22T02:00:00.000Z" }
+            ]
+          }
+        }
+        """
+        let decoded360 = try JSONDecoder().decode(CRMCustomer360Response.self, from: Data(aarron360JSON.utf8))
+        let aarron = try XCTUnwrap(decoded360.customer)
+        XCTAssertEqual(aarron.id, "cust_aarron_real")
+        XCTAssertEqual(aarron.tier, "S")
+        XCTAssertEqual(aarron.orderSummary.paidCount, 2)
+        XCTAssertEqual(aarron.orderSummary.totalSpent, "1641.90")
+        XCTAssertEqual(aarron.orders.count, 3)
+        XCTAssertFalse(aarron.orders[0].isManualOrder)
+        XCTAssertEqual(aarron.orders[0].shipments.first?.trackingNumber, "1Z999AA10123456784")
+        XCTAssertTrue(aarron.orders[0].items[1].isGift)
+        XCTAssertTrue(aarron.orders[1].isAbandoned)
+        XCTAssertEqual(aarron.orders[1].items.first?.displayName, "Tirzepatide 30mg")
+        XCTAssertEqual(aarron.orders[1].items.first?.qty, 2)
+        XCTAssertEqual(aarron.orders[1].recoveryMail?.status, "clicked")
+        XCTAssertTrue(aarron.orders[2].isManualOrder, "manual_ prefix MUST be recognized as manual order")
+        XCTAssertEqual(aarron.fingerprints.first?.dwellLabel, "28分15秒")
+        XCTAssertEqual(aarron.fingerprints.first?.cartItems.first?.qty, 2)
+        XCTAssertTrue(aarron.collisionBanner.contains("跨站老客"))
+        XCTAssertEqual(aarron.activeTodos.count, 1)
+        XCTAssertEqual(aarron.timeline.count, 1)
+
+        // 2. Exact V2 /api/crm/todos production shape (Neal Dwiggins logistics_exception with return tracking)
+        let todosJSON = """
+        {
+          "ok": true,
+          "items": [
+            {
+              "id": "todo_log_neal",
+              "customerId": "cust_neal",
+              "customerName": "Neal Dwiggins",
+              "customerPhone": "+15551112222",
+              "customerEmail": "neal@example.com",
+              "storeId": "s0001",
+              "assignedSite": "mango",
+              "kind": "logistics_exception",
+              "status": "active",
+              "priority": "urgent",
+              "badge": "物流异常",
+              "refOrderId": "oms_neal_1",
+              "refTrackingNumber": "US20261207677",
+              "title": "包裹退回预警 · Neal Dwiggins",
+              "detail": {
+                "orderNumber": "#VM-7701",
+                "trackingNumber": "US20261207677",
+                "returnTrackingNumber": "RT99887766",
+                "severityKey": "returned",
+                "severityLabel": "退件风险",
+                "lastEventText": "Insufficient Address - Returned to Sender",
+                "storeDomain": "vialmaylin.com"
+              },
+              "createdAt": "2026-12-22T06:00:00.000Z"
+            }
+          ]
+        }
+        """
+        let todosRes = try JSONDecoder().decode(CRMTodosResponse.self, from: Data(todosJSON.utf8))
+        XCTAssertEqual(todosRes.items.count, 1)
+        let nealTodo = todosRes.items[0]
+        XCTAssertTrue(nealTodo.isUrgent)
+        XCTAssertTrue(nealTodo.isLogistics)
+        XCTAssertEqual(nealTodo.detail.trackingNumber, "US20261207677")
+        XCTAssertEqual(nealTodo.detail.returnTrackingNumber, "RT99887766")
+
+        // 3. Exact V2 /api/crm/customers list item (Jason Theriot + pure-email customer)
+        let listJSON = """
+        {
+          "ok": true,
+          "total": 2,
+          "items": [
+            {
+              "id": "cust_jason",
+              "name": "Jason Theriot",
+              "primaryPhone": "+13375559999",
+              "primaryEmail": "jason@example.com",
+              "tier": "S",
+              "customerStatus": "converted",
+              "hasWhatsApp": true,
+              "isEmailOnly": false,
+              "ordersCount": 2,
+              "paidCount": 2,
+              "totalSpent": "720.00",
+              "latestOrderNumber": "#VM-8802",
+              "latestFulfillmentStatus": "exception",
+              "activeTodoCount": 1,
+              "badges": [{ "kind": "exception", "text": "清关延误" }],
+              "tags": ["老客"]
+            },
+            {
+              "id": "cust_email_only",
+              "name": "Storefront Lead",
+              "primaryPhone": "",
+              "primaryEmail": "lead@store.com",
+              "tier": "C",
+              "customerStatus": "abandoned",
+              "hasWhatsApp": false,
+              "isEmailOnly": true,
+              "ordersCount": 1,
+              "paidCount": 0,
+              "totalSpent": "0.00",
+              "activeAbandonedCount": 1,
+              "activeTodoCount": 1
+            }
+          ]
+        }
+        """
+        let listRes = try JSONDecoder().decode(CRMCustomerListResponse.self, from: Data(listJSON.utf8))
+        XCTAssertEqual(listRes.total, 2)
+        XCTAssertTrue(listRes.items[0].hasLogisticsException)
+        XCTAssertTrue(listRes.items[1].isEmailOnly)
+        XCTAssertFalse(listRes.items[1].hasWhatsApp)
+
+        // 4. L2 SSD Persistence Round-Trip: Schema v3 Cold Snapshot (crmCustomers + crmTodosActive) + CachedCRMCustomer360
+        let tmpDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("WADeskV2CacheTest_\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+        let cache = WorkspaceSnapshotCache(directory: tmpDir)
+
+        let snap = WorkspaceColdStartSnapshot(
+            site: "mango",
+            username: "mango",
+            directChats: [],
+            archivedDirectChats: [],
+            groupChats: [],
+            waAccounts: [],
+            tags: [],
+            chatGroups: [],
+            directUnreadCount: 0,
+            groupUnreadCount: 0,
+            crmNotifPendingCount: 0,
+            emailCounts: .empty,
+            lastEventSeq: 7000,
+            crmCustomers: listRes.items,
+            crmTodosActive: todosRes.items
+        )
+        cache.saveSync(snap)
+        let loadedSnap = try XCTUnwrap(cache.load(site: "mango", username: "mango"))
+        XCTAssertEqual(loadedSnap.crmCustomers.count, 2)
+        XCTAssertEqual(loadedSnap.crmTodosActive.count, 1)
+
+        // AppState cold-start restores V2 roster & active todos and reflects them in followupBadgeCount
+        let kc = KeychainStore(service: "com.lunhuiyan.wadesk.test.v2cold.\(UUID().uuidString)")
+        let mangoSession = StoredSession(token: "tok", site: "mango", username: "mango", displayName: "Mango", role: "agent")
+        let state = AppState(api: MobileAPIClient(), keychain: kc, snapshotCache: cache, initialSession: mangoSession)
+        XCTAssertEqual(state.crmCustomers.count, 2)
+        XCTAssertEqual(state.crmTodosActive.count, 1)
+        XCTAssertGreaterThanOrEqual(state.followupBadgeCount, 1)
+
+        // Per-customer L2 360 cache isolation & stats & clearAll
+        cache.saveCustomer360Sync(CachedCRMCustomer360(
+            site: "mango",
+            username: "mango",
+            cacheKey: "chat:17192106637@c.us",
+            customer: aarron
+        ))
+        let hit360 = try XCTUnwrap(cache.loadCustomer360(site: "mango", username: "mango", cacheKey: "chat:17192106637@c.us"))
+        XCTAssertEqual(hit360.customer.orders.count, 3)
+        XCTAssertEqual(hit360.customer.orderSummary.totalSpent, "1641.90")
+        XCTAssertNil(cache.loadCustomer360(site: "yang", username: "yang", cacheKey: "chat:17192106637@c.us"))
+        XCTAssertGreaterThan(cache.storageStats().messageCacheBytes, 0)
+        cache.clearAll()
+        XCTAssertEqual(cache.storageStats().messageCacheBytes, 0)
+    }
 }

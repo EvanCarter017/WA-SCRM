@@ -7,7 +7,7 @@ import Foundation
 /// Enables 0ms cold-launch hydration before the splash animation finishes, while live Stage-1/Stage-2
 /// API calls refresh silently in the background.
 public struct WorkspaceColdStartSnapshot: Codable, Sendable, Equatable {
-    public static let currentSchemaVersion = 2
+    public static let currentSchemaVersion = 3
 
     public let schemaVersion: Int
     public let site: String
@@ -26,12 +26,14 @@ public struct WorkspaceColdStartSnapshot: Codable, Sendable, Equatable {
     public let lastEventSeq: Int
     public let emailThreads: [EmailThreadSummary]
     public let crmNotificationsPending: [CRMNotificationItem]
+    public let crmCustomers: [CRMCustomerListItem]
+    public let crmTodosActive: [CRMTodoItem]
 
     enum CodingKeys: String, CodingKey {
         case schemaVersion, site, username, savedAtMs
         case directChats, archivedDirectChats, groupChats, waAccounts, tags, chatGroups
         case directUnreadCount, groupUnreadCount, crmNotifPendingCount, emailCounts, lastEventSeq
-        case emailThreads, crmNotificationsPending
+        case emailThreads, crmNotificationsPending, crmCustomers, crmTodosActive
     }
 
     public init(
@@ -51,7 +53,9 @@ public struct WorkspaceColdStartSnapshot: Codable, Sendable, Equatable {
         emailCounts: EmailCounts,
         lastEventSeq: Int,
         emailThreads: [EmailThreadSummary] = [],
-        crmNotificationsPending: [CRMNotificationItem] = []
+        crmNotificationsPending: [CRMNotificationItem] = [],
+        crmCustomers: [CRMCustomerListItem] = [],
+        crmTodosActive: [CRMTodoItem] = []
     ) {
         self.schemaVersion = schemaVersion
         self.site = site
@@ -70,6 +74,8 @@ public struct WorkspaceColdStartSnapshot: Codable, Sendable, Equatable {
         self.lastEventSeq = lastEventSeq
         self.emailThreads = emailThreads
         self.crmNotificationsPending = crmNotificationsPending
+        self.crmCustomers = crmCustomers
+        self.crmTodosActive = crmTodosActive
     }
 
     public init(from decoder: Decoder) throws {
@@ -91,6 +97,8 @@ public struct WorkspaceColdStartSnapshot: Codable, Sendable, Equatable {
         lastEventSeq = (try? c.decodeIfPresent(Int.self, forKey: .lastEventSeq)) ?? 0
         emailThreads = (try? c.decodeIfPresent([EmailThreadSummary].self, forKey: .emailThreads)) ?? []
         crmNotificationsPending = (try? c.decodeIfPresent([CRMNotificationItem].self, forKey: .crmNotificationsPending)) ?? []
+        crmCustomers = (try? c.decodeIfPresent([CRMCustomerListItem].self, forKey: .crmCustomers)) ?? []
+        crmTodosActive = (try? c.decodeIfPresent([CRMTodoItem].self, forKey: .crmTodosActive)) ?? []
     }
 }
 
@@ -162,6 +170,33 @@ public struct CachedEmailThread: Codable, Sendable {
     }
 }
 
+public struct CachedCRMCustomer360: Codable, Sendable, Equatable {
+    public static let currentSchemaVersion = 1
+
+    public let schemaVersion: Int
+    public let site: String
+    public let username: String
+    public let cacheKey: String
+    public let customer: CRMCustomer360
+    public let savedAtMs: Int64
+
+    public init(
+        schemaVersion: Int = CachedCRMCustomer360.currentSchemaVersion,
+        site: String,
+        username: String,
+        cacheKey: String,
+        customer: CRMCustomer360,
+        savedAtMs: Int64 = Int64(Date().timeIntervalSince1970 * 1000)
+    ) {
+        self.schemaVersion = schemaVersion
+        self.site = site
+        self.username = username
+        self.cacheKey = cacheKey
+        self.customer = customer
+        self.savedAtMs = savedAtMs
+    }
+}
+
 public struct LocalCacheUsageSummary: Sendable, Equatable {
     public let snapshotBytes: Int64
     public let messageCacheBytes: Int64
@@ -195,11 +230,13 @@ public final class WorkspaceSnapshotCache: Sendable {
     private static let maxAgeMs: Int64 = 7 * 24 * 60 * 60 * 1000
     private static let maxChatFiles = 200
     private static let maxEmailFiles = 100
+    private static let maxCustomer360Files = 150
     public static let defaultChatRevalidateIntervalMs: Int64 = 60 * 1000
 
     private let directory: URL
     private let messagesDirectory: URL
     private let emailsDirectory: URL
+    private let customers360Directory: URL
     private let writeQueue = DispatchQueue(label: "com.lunhuiyan.wadesk.snapshot-cache", qos: .utility)
 
     public init(directory: URL? = nil) {
@@ -212,6 +249,7 @@ public final class WorkspaceSnapshotCache: Sendable {
         }
         self.messagesDirectory = self.directory.appendingPathComponent("chats", isDirectory: true)
         self.emailsDirectory = self.directory.appendingPathComponent("emails", isDirectory: true)
+        self.customers360Directory = self.directory.appendingPathComponent("customers360", isDirectory: true)
     }
 
     // MARK: - Pure Stale-While-Revalidate & Lazy Pagination Merge Helpers (Testable)
@@ -412,6 +450,48 @@ public final class WorkspaceSnapshotCache: Sendable {
         Self.pruneDirectoryIfNeeded(emailsDirectory, maxFiles: Self.maxEmailFiles)
     }
 
+    // MARK: - Per-Customer V2 360 Dossier Cache (L2 SSD, LRU-bounded)
+
+    public func loadCustomer360(
+        site: String,
+        username: String,
+        cacheKey: String,
+        nowMs: Int64 = Int64(Date().timeIntervalSince1970 * 1000)
+    ) -> CachedCRMCustomer360? {
+        let url = customer360FileURL(site: site, username: username, cacheKey: cacheKey)
+        guard let data = try? Data(contentsOf: url), !data.isEmpty else { return nil }
+        guard let entry = try? JSONDecoder().decode(CachedCRMCustomer360.self, from: data) else {
+            try? FileManager.default.removeItem(at: url)
+            return nil
+        }
+        guard entry.schemaVersion == CachedCRMCustomer360.currentSchemaVersion,
+              entry.site.lowercased() == site.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+              entry.username.lowercased() == username.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+              entry.cacheKey == cacheKey else {
+            return nil
+        }
+        if entry.savedAtMs > 0 && nowMs > entry.savedAtMs && (nowMs - entry.savedAtMs) > Self.maxAgeMs {
+            try? FileManager.default.removeItem(at: url)
+            return nil
+        }
+        return entry
+    }
+
+    public func saveCustomer360Async(_ entry: CachedCRMCustomer360) {
+        let url = customer360FileURL(site: entry.site, username: entry.username, cacheKey: entry.cacheKey)
+        let dir = customers360Directory
+        writeQueue.async {
+            Self.writeEncodable(entry, to: url, directory: dir)
+            Self.pruneDirectoryIfNeeded(dir, maxFiles: Self.maxCustomer360Files)
+        }
+    }
+
+    public func saveCustomer360Sync(_ entry: CachedCRMCustomer360) {
+        let url = customer360FileURL(site: entry.site, username: entry.username, cacheKey: entry.cacheKey)
+        Self.writeEncodable(entry, to: url, directory: customers360Directory)
+        Self.pruneDirectoryIfNeeded(customers360Directory, maxFiles: Self.maxCustomer360Files)
+    }
+
     // MARK: - Stats & Cache Clearing
 
     public func storageStats() -> (snapshotBytes: Int64, messageCacheBytes: Int64, cachedChatCount: Int, cachedEmailCount: Int) {
@@ -419,18 +499,19 @@ public final class WorkspaceSnapshotCache: Sendable {
             let snapStats = Self.directorySize(directory, includeSubdirectories: false)
             let chatStats = Self.directorySize(messagesDirectory, includeSubdirectories: false)
             let emailStats = Self.directorySize(emailsDirectory, includeSubdirectories: false)
+            let c360Stats = Self.directorySize(customers360Directory, includeSubdirectories: false)
             return (
                 snapshotBytes: snapStats.bytes,
-                messageCacheBytes: chatStats.bytes + emailStats.bytes,
+                messageCacheBytes: chatStats.bytes + emailStats.bytes + c360Stats.bytes,
                 cachedChatCount: chatStats.count,
                 cachedEmailCount: emailStats.count
             )
         }
     }
 
-    /// Removes all cached workspace snapshots, chat messages, and email thread details immediately.
+    /// Removes all cached workspace snapshots, chat messages, email threads, and V2 360 dossiers immediately.
     public func clearAll() {
-        let dirs = [directory, messagesDirectory, emailsDirectory]
+        let dirs = [directory, messagesDirectory, emailsDirectory, customers360Directory]
         writeQueue.sync {
             for dir in dirs {
                 if let items = try? FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil) {
@@ -460,6 +541,11 @@ public final class WorkspaceSnapshotCache: Sendable {
     private func emailFileURL(site: String, username: String, threadId: String) -> URL {
         let key = "\(site.trimmingCharacters(in: .whitespacesAndNewlines).lowercased())|\(username.trimmingCharacters(in: .whitespacesAndNewlines).lowercased())|\(threadId)"
         return emailsDirectory.appendingPathComponent("email_\(Self.sha256Prefix(key)).json")
+    }
+
+    private func customer360FileURL(site: String, username: String, cacheKey: String) -> URL {
+        let key = "\(site.trimmingCharacters(in: .whitespacesAndNewlines).lowercased())|\(username.trimmingCharacters(in: .whitespacesAndNewlines).lowercased())|\(cacheKey)"
+        return customers360Directory.appendingPathComponent("c360_\(Self.sha256Prefix(key)).json")
     }
 
     private static func sha256Prefix(_ raw: String) -> String {

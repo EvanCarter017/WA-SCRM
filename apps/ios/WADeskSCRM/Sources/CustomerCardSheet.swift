@@ -1,9 +1,25 @@
 import SwiftUI
+import UIKit
 
 struct CustomerCardSheet: View {
     @Environment(AppState.self) private var appState
     @Environment(\.dismiss) private var dismiss
-    let chat: ChatSummary
+
+    private let initialChat: ChatSummary?
+    private let initialCrmCustomerId: String?
+    private let initialListItem: CRMCustomerListItem?
+
+    init(chat: ChatSummary) {
+        self.initialChat = chat
+        self.initialCrmCustomerId = nil
+        self.initialListItem = nil
+    }
+
+    init(crmCustomerId: String, initialListItem: CRMCustomerListItem? = nil) {
+        self.initialChat = nil
+        self.initialCrmCustomerId = crmCustomerId
+        self.initialListItem = initialListItem
+    }
 
     enum DossierTab: String, CaseIterable {
         case info = "信息与跟进"
@@ -21,9 +37,20 @@ struct CustomerCardSheet: View {
     @State private var mediaSubTab: MediaSubTab = .media
     @State private var mediaExpanded = false
     @State private var expandedOrderIds: Set<String> = []
+    @State private var expandedShipmentIds: Set<String> = []
+    @State private var timelineVisibleLimit = 30
+
+    // V2 360 Single Source of Truth State
+    @State private var crm360: CRMCustomer360?
+    @State private var loading360 = false
+    @State private var error360: String?
+    @State private var refreshingOrderId: String?
+    @State private var resolvingTodoId: String?
+    @State private var deletingOrderId: String?
 
     // Editable fields
     @State private var notesDraft = ""
+    @State private var hasEditedNotes = false
     @State private var editingName = false
     @State private var nameDraft = ""
     @State private var showGradeHint = false
@@ -36,34 +63,101 @@ struct CustomerCardSheet: View {
     @State private var quickLookPresentation: MediaFilePresentation?
     @State private var loadingDocId: String?
 
-    // Order form (1:1 PRODUCT.md #10: pinned at bottom of Orders tab!)
-    @State private var newOrderNumber = ""
-    @State private var newOrderDate = Date()
+    // V2 Manual Order Pinned Form (POST /api/crm/customers/:id/manual-orders)
+    @State private var showManualOrderForm = false
+    @State private var manualOrderType = "chat_sale" // chat_sale | legacy_backfill
+    @State private var manualOrderAmount = ""
+    @State private var manualOrderDate = Date()
+    @State private var manualOrderNumber = ""
+    @State private var manualOrderItemSummary = ""
+    @State private var submittingManualOrder = false
+
+    private var linkedChat: ChatSummary? {
+        let _ = appState.storeRevision
+        if let initialChat {
+            return appState.mockStore.customerProfile(for: initialChat.chatId)?.chat ?? initialChat
+        }
+        let cid = crm360?.id ?? initialCrmCustomerId ?? initialListItem?.id ?? ""
+        let waChat = crm360?.waTouchpoints.first?.waChatId ?? initialListItem?.waAvatarChat ?? ""
+        let phone = crm360?.primaryPhone ?? initialListItem?.primaryPhone ?? ""
+        return appState.findChatForCRMCustomer(customerId: cid, waChat: waChat, phone: phone)
+    }
 
     private var profile: CustomerDetailProfile? {
         let _ = appState.storeRevision
+        guard let chat = linkedChat else { return nil }
         return appState.mockStore.customerProfile(for: chat.chatId)
-    }
-
-    private var currentChat: ChatSummary {
-        profile?.chat ?? chat
     }
 
     private var mediaBundle: ChatMediaBundle {
         let _ = appState.storeRevision
+        guard let chat = linkedChat else {
+            return ChatMediaBundle(mediaMessages: [], links: [], docMessages: [])
+        }
         return appState.mockStore.extractChatMediaBundle(chatId: chat.chatId)
+    }
+
+    private var effectiveCrmId: String {
+        if let id = crm360?.id, !id.isEmpty { return id }
+        if let id = initialCrmCustomerId, !id.isEmpty { return id }
+        if let id = initialListItem?.id, !id.isEmpty { return id }
+        return ""
+    }
+
+    private var cacheLookupKey: String {
+        if let chat = initialChat { return appState.customer360CacheKey(chat: chat) }
+        if !effectiveCrmId.isEmpty { return "cid:\(effectiveCrmId)" }
+        return ""
+    }
+
+    private var displayName: String {
+        if let n = crm360?.displayName, !n.isEmpty { return n }
+        if let n = linkedChat?.name, !n.isEmpty { return n }
+        if let n = initialListItem?.displayName, !n.isEmpty { return n }
+        return "客户档案"
+    }
+
+    private var displayPhone: String {
+        if let p = crm360?.primaryPhone, !p.isEmpty { return p }
+        if let p = linkedChat?.phone, !p.isEmpty { return p }
+        return initialListItem?.primaryPhone ?? ""
+    }
+
+    private var displayEmail: String {
+        if let e = crm360?.primaryEmail, !e.isEmpty { return e }
+        return initialListItem?.primaryEmail ?? ""
+    }
+
+    private var effectiveTier: String {
+        if let t = crm360?.tier, !t.isEmpty { return t }
+        if let t = linkedChat?.tier, !t.isEmpty { return t }
+        if let t = initialListItem?.tier, !t.isEmpty { return t }
+        return "D"
+    }
+
+    private var effectiveStatus: String {
+        if let s = crm360?.customerStatus, !s.isEmpty { return s }
+        if let s = linkedChat?.status, !s.isEmpty { return s }
+        return initialListItem?.customerStatus ?? "organic"
+    }
+
+    private var v2Orders: [CRMOrderRecord] {
+        crm360?.orders ?? []
+    }
+
+    private var v2Timeline: [CRMTimelineEntry] {
+        crm360?.timeline ?? []
     }
 
     var body: some View {
         NavigationStack {
             VStack(spacing: 0) {
-                // Header Identity + Read-Only Team SSOT Grade Strip (DESIGN.md §4)
                 dossierHeader
 
                 Picker("档案分栏", selection: $activeTab) {
                     Text("信息与跟进").tag(DossierTab.info)
-                    Text("订单追踪 (\(profile?.orders.count ?? 0))").tag(DossierTab.orders)
-                    Text("互动轨迹 (\(profile?.activities.count ?? 0))").tag(DossierTab.timeline)
+                    Text("订单追踪 (\(v2Orders.count))").tag(DossierTab.orders)
+                    Text("互动轨迹 (\(v2Timeline.count))").tag(DossierTab.timeline)
                 }
                 .pickerStyle(.segmented)
                 .padding(.horizontal, 14)
@@ -80,54 +174,99 @@ struct CustomerCardSheet: View {
                     timelineBody
                 }
             }
-            .navigationTitle("客户档案")
+            .navigationTitle("客户 360° 档案")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) { Button("关闭") { dismiss() } }
-                ToolbarItem(placement: .topBarTrailing) {
-                    Button {
-                        appState.toggleStar(chatId: currentChat.chatId)
-                    } label: {
-                        Image(systemName: currentChat.star ? "heart.fill" : "heart")
-                            .foregroundStyle(currentChat.star ? .pink : .secondary)
+                ToolbarItemGroup(placement: .topBarTrailing) {
+                    if loading360 {
+                        ProgressView().controlSize(.small)
+                    } else {
+                        Button {
+                            Task { await loadV2Dossier(force: true) }
+                        } label: {
+                            Image(systemName: "arrow.clockwise")
+                                .font(.subheadline)
+                        }
+                        .accessibilityLabel("刷新档案")
+                    }
+                    if let chat = linkedChat {
+                        Button {
+                            appState.toggleStar(chatId: chat.chatId)
+                        } label: {
+                            Image(systemName: chat.star ? "heart.fill" : "heart")
+                                .foregroundStyle(chat.star ? .pink : .secondary)
+                        }
                     }
                 }
             }
             .onAppear {
-                notesDraft = profile?.notes ?? ""
+                if crm360 == nil, let hit = appState.cachedCustomer360(key: cacheLookupKey) {
+                    crm360 = hit
+                    seedExpandedOrders(from: hit)
+                }
+                if !hasEditedNotes {
+                    let initialNotes = crm360?.notes ?? profile?.notes ?? initialListItem?.notes ?? ""
+                    notesDraft = initialNotes
+                }
+            }
+            .task(id: cacheLookupKey) {
+                await loadV2Dossier(force: false)
             }
             .alert("修改客户备注名", isPresented: $editingName) {
                 TextField("输入新备注名", text: $nameDraft)
                 Button("保存") {
-                    let chatId = currentChat.chatId
-                    let newName = nameDraft
-                    appState.mockStore.updateChatProfile(chatId: chatId, name: newName)
-                    appState.syncFromMockStore()
-                    appState.runOnlineSync("修改客户备注名") {
-                        try await appState.api.patchCustomer(chatId: chatId, name: newName)
+                    let newName = nameDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard !newName.isEmpty else { return }
+                    if let chat = linkedChat {
+                        let chatId = chat.chatId
+                        appState.mockStore.updateChatProfile(chatId: chatId, name: newName)
+                        appState.syncFromMockStore()
+                        appState.runOnlineSync("修改客户备注名") {
+                            try await appState.api.patchCustomer(chatId: chatId, name: newName)
+                        }
                     }
+                    if !effectiveCrmId.isEmpty {
+                        let cid = effectiveCrmId
+                        Task {
+                            if let res = try? await appState.api.updateCRMCustomerProfile(customerId: cid, name: newName),
+                               let updated = res.customer {
+                                applyFreshCrm360(updated)
+                                await appState.refreshCRMCustomers(silent: true)
+                            }
+                        }
+                    }
+                    appState.showToast("已更新客户备注名")
                 }
                 Button("取消", role: .cancel) {}
             }
             .alert("团队共享真源状态（只读）", isPresented: $showGradeHint) {
                 Button("知道了", role: .cancel) {}
             } message: {
-                Text("客户等级（S/A/B/C/D）与客户状态随独立站与订单事件流自动更新，团队全员共享统一真源，仅主管/管理员可手动调整。")
+                Text("客户等级（S/A/B/C/D）与客户状态由 V2 统一事件流自动更新，团队全员共享同一真源，仅主管/管理员可手动调整。")
             }
             .sheet(isPresented: $showAssignTags) {
-                AssignCustomerTagsSheet(chatIds: [currentChat.chatId])
+                if let chat = linkedChat {
+                    AssignCustomerTagsSheet(chatIds: [chat.chatId])
+                }
             }
             .sheet(isPresented: $showAssignGroups) {
-                AssignCustomerGroupsSheet(chatIds: [currentChat.chatId], isManageOnly: false)
+                if let chat = linkedChat {
+                    AssignCustomerGroupsSheet(chatIds: [chat.chatId], isManageOnly: false)
+                }
             }
             .sheet(isPresented: $showScheduleFollowup) {
-                ScheduleFollowupSheet(initialChat: currentChat)
+                ScheduleFollowupSheet(initialChat: linkedChat)
             }
             .sheet(isPresented: $showCloseEngagement) {
-                CloseEngagementSheet(chat: currentChat)
+                if let chat = linkedChat {
+                    CloseEngagementSheet(chat: chat)
+                }
             }
             .sheet(item: $completingTask) { t in
-                CompleteFollowupLoopSheet(chat: currentChat, task: t)
+                if let chat = linkedChat {
+                    CompleteFollowupLoopSheet(chat: chat, task: t)
+                }
             }
             .fullScreenCover(item: $galleryPresentation) { pres in
                 MediaGalleryViewer(
@@ -144,68 +283,222 @@ struct CustomerCardSheet: View {
         }
     }
 
+    // MARK: - V2 Hydration Helpers
+
+    private func loadV2Dossier(force: Bool) async {
+        if loading360 && !force { return }
+        loading360 = true
+        error360 = nil
+        defer { loading360 = false }
+
+        do {
+            let fetched: CRMCustomer360?
+            if let chat = initialChat {
+                fetched = try await appState.loadCRMCustomer360(chat: chat)
+            } else if !effectiveCrmId.isEmpty {
+                fetched = try await appState.loadCRMCustomer360(customerId: effectiveCrmId)
+            } else {
+                fetched = nil
+            }
+            if let fetched {
+                applyFreshCrm360(fetched)
+            }
+        } catch {
+            if crm360 == nil {
+                error360 = error.localizedDescription
+            }
+        }
+    }
+
+    private func applyFreshCrm360(_ updated: CRMCustomer360) {
+        crm360 = updated
+        appState.storeCustomer360(updated, extraKeys: [cacheLookupKey])
+        seedExpandedOrders(from: updated)
+        if !hasEditedNotes && !updated.notes.isEmpty {
+            notesDraft = updated.notes
+        }
+    }
+
+    private func seedExpandedOrders(from c360: CRMCustomer360) {
+        if expandedOrderIds.isEmpty, let first = c360.orders.first {
+            expandedOrderIds.insert(first.id)
+        }
+    }
+
     // MARK: - Header
 
     private var dossierHeader: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            HStack(spacing: 12) {
-                ChatAvatarView(chat: currentChat, size: 52)
+        VStack(alignment: .leading, spacing: 9) {
+            HStack(alignment: .top, spacing: 12) {
+                if let chat = linkedChat {
+                    ChatAvatarView(chat: chat, size: 52)
+                } else {
+                    Circle()
+                        .fill(WADeskTheme.primaryBlue.opacity(0.15))
+                        .frame(width: 52, height: 52)
+                        .overlay {
+                            Text(String(displayName.prefix(1)).uppercased())
+                                .font(.title3.bold())
+                                .foregroundStyle(WADeskTheme.primaryBlue)
+                        }
+                }
+
                 VStack(alignment: .leading, spacing: 3) {
                     HStack(spacing: 6) {
-                        Text(currentChat.name)
+                        Text(displayName)
                             .font(.headline)
                             .lineLimit(1)
                         Button {
-                            nameDraft = currentChat.name
+                            nameDraft = displayName
                             editingName = true
                         } label: {
                             Image(systemName: "pencil")
                                 .font(.caption)
                                 .foregroundStyle(WADeskTheme.primaryBlue)
                         }
+                        if let initInfo = crm360?.initiation ?? initialListItem?.initiation, !initInfo.shortLabel.isEmpty {
+                            Text(initInfo.shortLabel)
+                                .font(.system(size: 10, weight: .semibold))
+                                .foregroundStyle(WADeskTheme.primaryBlue)
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2)
+                                .background(WADeskTheme.primaryBlue.opacity(0.12), in: Capsule())
+                        }
                     }
-                    Text("\(currentChat.phone.isEmpty ? "未留号码" : currentChat.phone) · \(profile?.countryLabel ?? "美国")")
-                        .font(.caption.monospacedDigit())
-                        .foregroundStyle(.secondary)
-                    Text("沟通语言：\(currentChat.effectiveTargetLanguage ?? "不翻译（发原文）") · 来源：\(currentChat.source)")
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
+
+                    HStack(spacing: 6) {
+                        if !displayPhone.isEmpty {
+                            Button {
+                                UIPasteboard.general.string = displayPhone
+                                appState.showToast("已复制手机号")
+                            } label: {
+                                Label(displayPhone, systemImage: "phone.fill")
+                                    .font(.caption.monospacedDigit())
+                                    .foregroundStyle(.secondary)
+                            }
+                            .buttonStyle(.plain)
+                        }
+                        if let region = crm360?.regionHint, !region.isEmpty {
+                            Text("· \(region)")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                        } else if let country = profile?.countryLabel, !country.isEmpty {
+                            Text("· \(country)")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+
+                    if !displayEmail.isEmpty {
+                        Button {
+                            UIPasteboard.general.string = displayEmail
+                            appState.showToast("已复制邮箱")
+                        } label: {
+                            Label(displayEmail, systemImage: "envelope.fill")
+                                .font(.caption)
+                                .foregroundStyle(WADeskTheme.primaryBlue)
+                                .lineLimit(1)
+                        }
+                        .buttonStyle(.plain)
+                    }
+
+                    let metaParts: [String] = [
+                        (crm360?.mediaBuyer.isEmpty == false ? "归属：\(crm360!.mediaBuyer)" : (initialListItem?.mediaBuyerLabel.isEmpty == false ? "归属：\(initialListItem!.mediaBuyerLabel)" : "")),
+                        (crm360?.sourceChannel.isEmpty == false ? "渠道：\(crm360!.sourceChannel)" : (linkedChat?.source.isEmpty == false ? "来源：\(linkedChat!.source)" : "")),
+                        (linkedChat != nil ? "语言：\(linkedChat?.effectiveTargetLanguage ?? "原文")" : ""),
+                    ].filter { !$0.isEmpty }
+                    if !metaParts.isEmpty {
+                        Text(metaParts.joined(separator: " · "))
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
                 }
-                Spacer()
+                Spacer(minLength: 0)
             }
 
-            // Read-Only Semantic Field (DESIGN.md §4 & fidelity-lifecycle.js:58-72)
-            HStack(spacing: 8) {
-                Button {
-                    showGradeHint = true
-                } label: {
-                    HStack(spacing: 6) {
-                        Text("等级")
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
-                        CustomerRankBadgeView(tier: currentChat.tier.isEmpty ? "D" : currentChat.tier, size: .sm)
-
-                        Text("状态")
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
-                        Text(statusLabel(currentChat.status))
-                            .font(.caption2.weight(.semibold))
-                            .foregroundStyle(statusColor(currentChat.status))
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 2)
-                            .background(statusColor(currentChat.status).opacity(0.14), in: Capsule())
-
-                        Spacer(minLength: 4)
-
-                        Label("团队自动识别", systemImage: "lock.fill")
-                            .font(.system(size: 10, weight: .medium))
-                            .foregroundStyle(.secondary)
-                    }
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 6)
-                    .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 8))
+            if let banner = crm360?.collisionBanner, !banner.isEmpty {
+                HStack(alignment: .top, spacing: 6) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .font(.caption)
+                        .foregroundStyle(WADeskTheme.warningAmber)
+                    Text(banner)
+                        .font(.caption2.weight(.medium))
+                        .foregroundStyle(.primary)
                 }
-                .buttonStyle(.plain)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 6)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(WADeskTheme.warningAmber.opacity(0.14), in: RoundedRectangle(cornerRadius: 8))
+            }
+
+            // Read-Only Team SSOT Grade & Summary Strip
+            Button {
+                showGradeHint = true
+            } label: {
+                HStack(spacing: 6) {
+                    CustomerRankBadgeView(tier: effectiveTier, size: .sm)
+
+                    Text(statusLabel(effectiveStatus))
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(statusColor(effectiveStatus))
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(statusColor(effectiveStatus).opacity(0.14), in: Capsule())
+
+                    if let summary = crm360?.orderSummary, summary.paidCount > 0 {
+                        Text("成交 \(summary.paidCount) 单 · $\(summary.totalSpent)")
+                            .font(.caption2.weight(.semibold).monospacedDigit())
+                            .foregroundStyle(WADeskTheme.waGreen)
+                            .lineLimit(1)
+                    } else if let listItem = initialListItem, listItem.paidCount > 0 {
+                        Text("成交 \(listItem.paidCount) 单 · $\(listItem.totalSpent)")
+                            .font(.caption2.weight(.semibold).monospacedDigit())
+                            .foregroundStyle(WADeskTheme.waGreen)
+                            .lineLimit(1)
+                    }
+
+                    Spacer(minLength: 4)
+
+                    Label("V2 真源", systemImage: "lock.fill")
+                        .font(.system(size: 10, weight: .medium))
+                        .foregroundStyle(.secondary)
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 6)
+                .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 8))
+            }
+            .buttonStyle(.plain)
+
+            // Quick Contact Strip (when opened from Directory or Todos)
+            if initialChat == nil && (linkedChat != nil || !displayEmail.isEmpty) {
+                HStack(spacing: 8) {
+                    if let chat = linkedChat {
+                        Button {
+                            dismiss()
+                            appState.openChatFromPush(chat.chatId)
+                        } label: {
+                            Label("进入 WhatsApp 聊天", systemImage: "message.fill")
+                                .font(.caption.weight(.semibold))
+                                .frame(maxWidth: .infinity)
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .tint(WADeskTheme.waGreen)
+                        .controlSize(.small)
+                    }
+                    if !displayEmail.isEmpty {
+                        Button {
+                            dismiss()
+                            _ = appState.openEmailForCRMCustomer(customerId: effectiveCrmId, email: displayEmail)
+                        } label: {
+                            Label("查看往来邮件", systemImage: "envelope.fill")
+                                .font(.caption.weight(.semibold))
+                                .frame(maxWidth: .infinity)
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                    }
+                }
             }
         }
         .padding(.horizontal, 14)
@@ -215,123 +508,291 @@ struct CustomerCardSheet: View {
     // MARK: - Tab 1: 信息与跟进
 
     private var infoAndFollowupBody: some View {
-        let h = profile?.health ?? EngagementHealth.evaluate(chat: currentChat, tasks: [], lastInboundAtMs: nil)
-        return List {
-            // Engagement Loop Status Block
-            Section("客户跟进闭环") {
-                if let next = h.nextTask {
-                    VStack(alignment: .leading, spacing: 8) {
-                        HStack {
-                            Label(h.overdue ? "跟进已逾期" : "当前待办跟进", systemImage: h.overdue ? "exclamationmark.circle.fill" : "calendar.badge.clock")
-                                .font(.caption.weight(.bold))
-                                .foregroundStyle(h.overdue ? WADeskTheme.dangerRed : WADeskTheme.primaryBlue)
-                            Spacer()
-                            Text(DesktopDateHelper.shortDueLabel(next.due))
-                                .font(.caption.weight(.semibold).monospacedDigit())
-                                .foregroundStyle(h.overdue ? WADeskTheme.dangerRed : .secondary)
-                        }
-                        Text(next.title).font(.subheadline)
-                        HStack(spacing: 8) {
-                            Button("完成并闭环") { completingTask = next }
-                                .buttonStyle(.borderedProminent)
-                                .tint(WADeskTheme.primaryBlue)
-                                .controlSize(.small)
-                            Button("结束跟进") { showCloseEngagement = true }
-                                .buttonStyle(.bordered)
-                                .controlSize(.small)
-                        }
-                    }
-                    .padding(.vertical, 2)
-                } else if h.closed {
-                    VStack(alignment: .leading, spacing: 6) {
-                        HStack {
-                            Text(h.recontact ? "复联待处理" : "已结束跟进")
-                                .font(.caption.weight(.bold))
-                                .foregroundStyle(h.recontact ? WADeskTheme.dangerRed : .secondary)
-                            Spacer()
-                            Text("重开 \(currentChat.reactivatedCount) 次")
-                                .font(.caption2)
-                                .foregroundStyle(.secondary)
-                        }
-                        Text("结束原因：\(currentChat.closedReason.isEmpty ? "未记录" : currentChat.closedReason)")
-                            .font(.footnote)
-                            .foregroundStyle(.secondary)
-                        Button("重新跟进") { showScheduleFollowup = true }
-                            .buttonStyle(.borderedProminent)
-                            .tint(WADeskTheme.primaryBlue)
-                            .controlSize(.small)
-                    }
-                } else {
-                    HStack {
-                        Text("尚未安排跟进（系统不自动建待办）")
-                            .font(.footnote)
+        List {
+            if let error360, crm360 == nil {
+                Section {
+                    HStack(spacing: 8) {
+                        Image(systemName: "wifi.exclamationmark")
+                            .foregroundStyle(WADeskTheme.warningAmber)
+                        Text("V2 档案加载失败：\(error360)")
+                            .font(.caption)
                             .foregroundStyle(.secondary)
                         Spacer()
-                        Button("安排跟进") { showScheduleFollowup = true }
-                            .buttonStyle(.borderedProminent)
-                            .tint(WADeskTheme.primaryBlue)
-                            .controlSize(.small)
+                        Button("重试") { Task { await loadV2Dossier(force: true) } }
+                            .font(.caption.weight(.semibold))
                     }
                 }
             }
 
-            // Tags & Custom Groups
-            Section("客户标签与分组") {
-                Button {
-                    showAssignTags = true
-                } label: {
-                    HStack {
-                        Text("客户标签")
-                            .foregroundStyle(.primary)
-                        Spacer()
-                        if currentChat.tags.isEmpty {
-                            Text("点击添加").font(.caption).foregroundStyle(.secondary)
-                        } else {
-                            HStack(spacing: 4) {
-                                ForEach(currentChat.tags.prefix(3), id: \.self) { tid in
-                                    CustomerTagPillView(tagId: tid, compact: true)
+            // V2 Active Automated Todos for this customer
+            if let activeTodos = crm360?.activeTodos, !activeTodos.isEmpty {
+                Section("待处理系统跟进 (\(activeTodos.count))") {
+                    ForEach(activeTodos) { todo in
+                        VStack(alignment: .leading, spacing: 6) {
+                            HStack(spacing: 6) {
+                                Text(todo.displayBadge)
+                                    .font(.caption2.weight(.bold))
+                                    .foregroundStyle(.white)
+                                    .padding(.horizontal, 7)
+                                    .padding(.vertical, 2)
+                                    .background(todoBadgeColor(todo), in: Capsule())
+                                if !todo.detail.severityLabel.isEmpty {
+                                    Text(todo.detail.severityLabel)
+                                        .font(.caption2.weight(.semibold))
+                                        .foregroundStyle(WADeskTheme.dangerRed)
                                 }
-                                if currentChat.tags.count > 3 {
-                                    Text("+\(currentChat.tags.count - 3)")
-                                        .font(.caption2.weight(.semibold).monospacedDigit())
+                                Spacer()
+                                if !todo.createdAt.isEmpty {
+                                    Text(String(todo.createdAt.prefix(10)))
+                                        .font(.caption2.monospacedDigit())
                                         .foregroundStyle(.secondary)
                                 }
                             }
+                            Text(todo.title)
+                                .font(.subheadline.weight(.medium))
+                            if !todo.detail.lastEventText.isEmpty {
+                                Text(todo.detail.lastEventText)
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                            HStack(spacing: 8) {
+                                let tn = !todo.detail.trackingNumber.isEmpty ? todo.detail.trackingNumber : todo.refTrackingNumber
+                                if !tn.isEmpty {
+                                    Button {
+                                        UIPasteboard.general.string = tn
+                                        appState.showToast("已复制单号 \(tn)")
+                                    } label: {
+                                        Label(tn, systemImage: "doc.on.doc")
+                                            .font(.caption2.monospaced())
+                                    }
+                                    .buttonStyle(.bordered)
+                                    .controlSize(.mini)
+                                }
+                                Spacer()
+                                Button {
+                                    Task { await resolveTodoInline(todo) }
+                                } label: {
+                                    if resolvingTodoId == todo.id {
+                                        ProgressView().controlSize(.mini)
+                                    } else {
+                                        Label("标为已处理", systemImage: "checkmark.circle")
+                                            .font(.caption.weight(.semibold))
+                                    }
+                                }
+                                .buttonStyle(.borderedProminent)
+                                .tint(WADeskTheme.primaryBlue)
+                                .controlSize(.mini)
+                                .disabled(resolvingTodoId == todo.id)
+                            }
                         }
-                        Image(systemName: "chevron.right").font(.caption2).foregroundStyle(.tertiary)
-                    }
-                }
-
-                Button {
-                    showAssignGroups = true
-                } label: {
-                    HStack {
-                        Text("客户分组")
-                            .foregroundStyle(.primary)
-                        Spacer()
-                        let names = currentChat.groups.compactMap { appState.mockStore.chatGroupDef(for: $0)?.name }
-                        Text(names.isEmpty ? "未分组" : names.joined(separator: "、"))
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                            .lineLimit(1)
-                        Image(systemName: "chevron.right").font(.caption2).foregroundStyle(.tertiary)
+                        .padding(.vertical, 2)
                     }
                 }
             }
 
-            // Notes
+            // V2 Storefront Behavioral Fingerprints
+            if let fps = crm360?.fingerprints, !fps.isEmpty {
+                Section("独立站行为指纹 (\(fps.count))") {
+                    ForEach(fps) { fp in
+                        VStack(alignment: .leading, spacing: 6) {
+                            HStack {
+                                Label(fp.storeDomain.isEmpty ? fp.storeId : fp.storeDomain, systemImage: "globe")
+                                    .font(.caption.weight(.bold))
+                                    .foregroundStyle(WADeskTheme.primaryBlue)
+                                Spacer()
+                                if !fp.dwellLabel.isEmpty {
+                                    Label("停留 \(fp.dwellLabel)", systemImage: "timer")
+                                        .font(.caption2.monospacedDigit())
+                                        .foregroundStyle(.secondary)
+                                }
+                            }
+                            if !fp.lastVisitedAt.isEmpty {
+                                Text("最近访问：\(shortIsoDateTime(fp.lastVisitedAt))")
+                                    .font(.caption2.monospacedDigit())
+                                    .foregroundStyle(.secondary)
+                            }
+                            if !fp.cartItems.isEmpty {
+                                VStack(alignment: .leading, spacing: 3) {
+                                    Text("加购商品 (\(fp.cartItems.count))")
+                                        .font(.caption2.weight(.bold))
+                                        .foregroundStyle(WADeskTheme.warningAmber)
+                                    ForEach(fp.cartItems.prefix(5)) { item in
+                                        HStack {
+                                            Text("• \(item.displayLabel)")
+                                                .font(.caption)
+                                                .lineLimit(1)
+                                            Spacer()
+                                            if !item.unitPrice.isEmpty {
+                                                Text("$\(item.unitPrice)")
+                                                    .font(.caption2.monospacedDigit())
+                                                    .foregroundStyle(.secondary)
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            if !fp.viewedProducts.isEmpty {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text("浏览过 (\(fp.viewedProducts.count))")
+                                        .font(.caption2.weight(.semibold))
+                                        .foregroundStyle(.secondary)
+                                    Text(fp.viewedProducts.prefix(6).map(\.displayLabel).joined(separator: " · "))
+                                        .font(.caption2)
+                                        .foregroundStyle(.primary)
+                                        .lineLimit(3)
+                                }
+                            }
+                            if !fp.purchasedProducts.isEmpty {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text("已购商品 (\(fp.purchasedProducts.count))")
+                                        .font(.caption2.weight(.semibold))
+                                        .foregroundStyle(WADeskTheme.waGreen)
+                                    Text(fp.purchasedProducts.prefix(6).map(\.displayLabel).joined(separator: " · "))
+                                        .font(.caption2)
+                                        .foregroundStyle(.primary)
+                                        .lineLimit(3)
+                                }
+                            }
+                        }
+                        .padding(.vertical, 3)
+                    }
+                }
+            }
+
+            // V2 CRM System & Custom Tags
+            if let c360 = crm360, (!c360.tags.isEmpty || !c360.systemTags.isEmpty) {
+                Section("V2 客户中心标签") {
+                    let combined = Array(NSOrderedSet(array: c360.tags + c360.systemTags).compactMap { $0 as? String })
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 6) {
+                            ForEach(combined, id: \.self) { tag in
+                                Text(tag)
+                                    .font(.caption2.weight(.semibold))
+                                    .foregroundStyle(WADeskTheme.primaryBlue)
+                                    .padding(.horizontal, 8)
+                                    .padding(.vertical, 4)
+                                    .background(WADeskTheme.primaryBlue.opacity(0.12), in: Capsule())
+                            }
+                        }
+                        .padding(.vertical, 2)
+                    }
+                }
+            }
+
+            // Manual WA Engagement Loop Block (when linked to WhatsApp chat)
+            if let chat = linkedChat {
+                let h = profile?.health ?? EngagementHealth.evaluate(chat: chat, tasks: [], lastInboundAtMs: nil)
+                Section("WhatsApp 手动跟进排期") {
+                    if let next = h.nextTask {
+                        VStack(alignment: .leading, spacing: 8) {
+                            HStack {
+                                Label(h.overdue ? "跟进已逾期" : "当前排期跟进", systemImage: h.overdue ? "exclamationmark.circle.fill" : "calendar.badge.clock")
+                                    .font(.caption.weight(.bold))
+                                    .foregroundStyle(h.overdue ? WADeskTheme.dangerRed : WADeskTheme.primaryBlue)
+                                Spacer()
+                                Text(DesktopDateHelper.shortDueLabel(next.due))
+                                    .font(.caption.weight(.semibold).monospacedDigit())
+                                    .foregroundStyle(h.overdue ? WADeskTheme.dangerRed : .secondary)
+                            }
+                            Text(next.title).font(.subheadline)
+                            HStack(spacing: 8) {
+                                Button("完成并闭环") { completingTask = next }
+                                    .buttonStyle(.borderedProminent)
+                                    .tint(WADeskTheme.primaryBlue)
+                                    .controlSize(.small)
+                                Button("结束跟进") { showCloseEngagement = true }
+                                    .buttonStyle(.bordered)
+                                    .controlSize(.small)
+                            }
+                        }
+                        .padding(.vertical, 2)
+                    } else if h.closed {
+                        VStack(alignment: .leading, spacing: 6) {
+                            HStack {
+                                Text(h.recontact ? "复联待处理" : "已结束跟进")
+                                    .font(.caption.weight(.bold))
+                                    .foregroundStyle(h.recontact ? WADeskTheme.dangerRed : .secondary)
+                                Spacer()
+                                Text("重开 \(chat.reactivatedCount) 次")
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                            }
+                            Text("结束原因：\(chat.closedReason.isEmpty ? "未记录" : chat.closedReason)")
+                                .font(.footnote)
+                                .foregroundStyle(.secondary)
+                            Button("重新跟进") { showScheduleFollowup = true }
+                                .buttonStyle(.borderedProminent)
+                                .tint(WADeskTheme.primaryBlue)
+                                .controlSize(.small)
+                        }
+                    } else {
+                        HStack {
+                            Text("尚未设置手动提醒")
+                                .font(.footnote)
+                                .foregroundStyle(.secondary)
+                            Spacer()
+                            Button("安排跟进") { showScheduleFollowup = true }
+                                .buttonStyle(.borderedProminent)
+                                .tint(WADeskTheme.primaryBlue)
+                                .controlSize(.small)
+                        }
+                    }
+                }
+
+                // WA Private Tags & Custom Groups
+                Section("WhatsApp 会话标签与分组") {
+                    Button {
+                        showAssignTags = true
+                    } label: {
+                        HStack {
+                            Text("会话标签")
+                                .foregroundStyle(.primary)
+                            Spacer()
+                            if chat.tags.isEmpty {
+                                Text("点击添加").font(.caption).foregroundStyle(.secondary)
+                            } else {
+                                HStack(spacing: 4) {
+                                    ForEach(chat.tags.prefix(3), id: \.self) { tid in
+                                        CustomerTagPillView(tagId: tid, compact: true)
+                                    }
+                                    if chat.tags.count > 3 {
+                                        Text("+\(chat.tags.count - 3)")
+                                            .font(.caption2.weight(.semibold).monospacedDigit())
+                                            .foregroundStyle(.secondary)
+                                    }
+                                }
+                            }
+                            Image(systemName: "chevron.right").font(.caption2).foregroundStyle(.tertiary)
+                        }
+                    }
+
+                    Button {
+                        showAssignGroups = true
+                    } label: {
+                        HStack {
+                            Text("会话分组")
+                                .foregroundStyle(.primary)
+                            Spacer()
+                            let names = chat.groups.compactMap { appState.mockStore.chatGroupDef(for: $0)?.name }
+                            Text(names.isEmpty ? "未分组" : names.joined(separator: "、"))
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                            Image(systemName: "chevron.right").font(.caption2).foregroundStyle(.tertiary)
+                        }
+                    }
+                }
+            }
+
+            // Notes (dual-writes V2 CRM Hub + WA sub-site when linked)
             Section("客户沟通备忘") {
                 TextEditor(text: $notesDraft)
-                    .frame(minHeight: 86)
-                Button {
-                    let chatId = currentChat.chatId
-                    let notes = notesDraft
-                    appState.mockStore.updateChatProfile(chatId: chatId, notes: notes)
-                    appState.syncFromMockStore()
-                    appState.runOnlineSync("保存客户备注") {
-                        try await appState.api.patchCustomer(chatId: chatId, notes: notes)
+                    .frame(minHeight: 82)
+                    .onChange(of: notesDraft) { _, _ in
+                        hasEditedNotes = true
                     }
-                    appState.showToast("已保存客户备注")
+                Button {
+                    saveCustomerNotes()
                 } label: {
                     Text("保存备注")
                         .font(.subheadline.weight(.semibold))
@@ -339,409 +800,815 @@ struct CustomerCardSheet: View {
                 }
             }
 
-            // 1:1 Desktop: 影音内容、链接和文档 (waExtractChatMedia)
-            Section("影音内容、链接和文档 (\(mediaBundle.total))") {
-                Button {
-                    withAnimation { mediaExpanded.toggle() }
-                } label: {
-                    HStack {
-                        Label("展开查看媒体与链接", systemImage: "photo.on.rectangle.angled")
-                            .foregroundStyle(.primary)
-                        Spacer()
-                        Text("\(mediaBundle.total)")
-                            .font(.caption.monospacedDigit())
-                            .foregroundStyle(.secondary)
-                        Image(systemName: mediaExpanded ? "chevron.down" : "chevron.right")
-                            .font(.caption2)
-                            .foregroundStyle(.tertiary)
+            // Media & Session Controls (only for WA-linked customers)
+            if let chat = linkedChat {
+                Section("影音内容、链接和文档 (\(mediaBundle.total))") {
+                    Button {
+                        withAnimation { mediaExpanded.toggle() }
+                    } label: {
+                        HStack {
+                            Label("展开查看媒体与链接", systemImage: "photo.on.rectangle.angled")
+                                .foregroundStyle(.primary)
+                            Spacer()
+                            Text("\(mediaBundle.total)")
+                                .font(.caption.monospacedDigit())
+                                .foregroundStyle(.secondary)
+                            Image(systemName: mediaExpanded ? "chevron.down" : "chevron.right")
+                                .font(.caption2)
+                                .foregroundStyle(.tertiary)
+                        }
                     }
-                }
 
-                if mediaExpanded {
-                    Picker("媒体分类", selection: $mediaSubTab) {
-                        Text("影音 (\(mediaBundle.mediaMessages.count))").tag(MediaSubTab.media)
-                        Text("链接 (\(mediaBundle.links.count))").tag(MediaSubTab.links)
-                        Text("文档 (\(mediaBundle.docMessages.count))").tag(MediaSubTab.docs)
-                    }
-                    .pickerStyle(.segmented)
+                    if mediaExpanded {
+                        Picker("媒体分类", selection: $mediaSubTab) {
+                            Text("影音 (\(mediaBundle.mediaMessages.count))").tag(MediaSubTab.media)
+                            Text("链接 (\(mediaBundle.links.count))").tag(MediaSubTab.links)
+                            Text("文档 (\(mediaBundle.docMessages.count))").tag(MediaSubTab.docs)
+                        }
+                        .pickerStyle(.segmented)
 
-                    switch mediaSubTab {
-                    case .media:
-                        if mediaBundle.mediaMessages.isEmpty {
-                            Text("暂无图片或视频").font(.caption).foregroundStyle(.secondary)
-                        } else {
-                            let items = Array(mediaBundle.mediaMessages.prefix(24))
-                            LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 6), count: 3), spacing: 6) {
-                                ForEach(Array(items.enumerated()), id: \.element.id) { idx, m in
+                        switch mediaSubTab {
+                        case .media:
+                            if mediaBundle.mediaMessages.isEmpty {
+                                Text("暂无图片或视频").font(.caption).foregroundStyle(.secondary)
+                            } else {
+                                let items = Array(mediaBundle.mediaMessages.prefix(24))
+                                LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 6), count: 3), spacing: 6) {
+                                    ForEach(Array(items.enumerated()), id: \.element.id) { idx, m in
+                                        Button {
+                                            let gItems = items.map { GalleryMediaItem.fromChatMessage($0, chatName: chat.name, activeAccount: chat.account) }
+                                            galleryPresentation = MediaGalleryPresentation(items: gItems, initialIndex: idx)
+                                        } label: {
+                                            CustomerMediaGridTile(message: m)
+                                        }
+                                        .buttonStyle(.plain)
+                                    }
+                                }
+                                .padding(.vertical, 4)
+                            }
+                        case .links:
+                            if mediaBundle.links.isEmpty {
+                                Text("暂无链接").font(.caption).foregroundStyle(.secondary)
+                            } else {
+                                ForEach(mediaBundle.links.prefix(12)) { l in
+                                    if let url = URL(string: l.url) {
+                                        Link(destination: url) {
+                                            HStack(spacing: 6) {
+                                                Image(systemName: "link")
+                                                    .font(.caption)
+                                                    .foregroundStyle(WADeskTheme.primaryBlue)
+                                                Text(l.url)
+                                                    .font(.caption)
+                                                    .foregroundStyle(WADeskTheme.primaryBlue)
+                                                    .lineLimit(2)
+                                                Spacer()
+                                                Image(systemName: "arrow.up.right.square")
+                                                    .font(.caption2)
+                                                    .foregroundStyle(.secondary)
+                                            }
+                                        }
+                                    } else {
+                                        Text(l.url).font(.caption).foregroundStyle(WADeskTheme.primaryBlue).lineLimit(2)
+                                    }
+                                }
+                            }
+                        case .docs:
+                            if mediaBundle.docMessages.isEmpty {
+                                Text("暂无文档").font(.caption).foregroundStyle(.secondary)
+                            } else {
+                                ForEach(mediaBundle.docMessages.prefix(12)) { d in
                                     Button {
-                                        let gItems = items.map { GalleryMediaItem.fromChatMessage($0, chatName: currentChat.name, activeAccount: currentChat.account) }
-                                        galleryPresentation = MediaGalleryPresentation(items: gItems, initialIndex: idx)
+                                        Task { await openDocumentPreview(d) }
                                     } label: {
-                                        CustomerMediaGridTile(message: m)
+                                        HStack(spacing: 8) {
+                                            Image(systemName: "doc.richtext.fill")
+                                                .foregroundStyle(WADeskTheme.primaryBlue)
+                                            Text(d.media?.filename.isEmpty == false ? d.media!.filename : "文档附件")
+                                                .font(.caption.weight(.medium))
+                                                .foregroundStyle(.primary)
+                                                .lineLimit(1)
+                                            Spacer()
+                                            if loadingDocId == d.id {
+                                                ProgressView().controlSize(.mini)
+                                            } else {
+                                                Text(WADeskTheme.formatRelativeTime(d.timestampMs))
+                                                    .font(.caption2)
+                                                    .foregroundStyle(.secondary)
+                                            }
+                                        }
                                     }
                                     .buttonStyle(.plain)
                                 }
                             }
-                            .padding(.vertical, 4)
-                        }
-                    case .links:
-                        if mediaBundle.links.isEmpty {
-                            Text("暂无链接").font(.caption).foregroundStyle(.secondary)
-                        } else {
-                            ForEach(mediaBundle.links.prefix(12)) { l in
-                                if let url = URL(string: l.url) {
-                                    Link(destination: url) {
-                                        HStack(spacing: 6) {
-                                            Image(systemName: "link")
-                                                .font(.caption)
-                                                .foregroundStyle(WADeskTheme.primaryBlue)
-                                            Text(l.url)
-                                                .font(.caption)
-                                                .foregroundStyle(WADeskTheme.primaryBlue)
-                                                .lineLimit(2)
-                                            Spacer()
-                                            Image(systemName: "arrow.up.right.square")
-                                                .font(.caption2)
-                                                .foregroundStyle(.secondary)
-                                        }
-                                    }
-                                } else {
-                                    Text(l.url).font(.caption).foregroundStyle(WADeskTheme.primaryBlue).lineLimit(2)
-                                }
-                            }
-                        }
-                    case .docs:
-                        if mediaBundle.docMessages.isEmpty {
-                            Text("暂无文档").font(.caption).foregroundStyle(.secondary)
-                        } else {
-                            ForEach(mediaBundle.docMessages.prefix(12)) { d in
-                                Button {
-                                    Task { await openDocumentPreview(d) }
-                                } label: {
-                                    HStack(spacing: 8) {
-                                        Image(systemName: "doc.richtext.fill")
-                                            .foregroundStyle(WADeskTheme.primaryBlue)
-                                        Text(d.media?.filename.isEmpty == false ? d.media!.filename : "文档附件")
-                                            .font(.caption.weight(.medium))
-                                            .foregroundStyle(.primary)
-                                            .lineLimit(1)
-                                        Spacer()
-                                        if loadingDocId == d.id {
-                                            ProgressView().controlSize(.mini)
-                                        } else {
-                                            Text(WADeskTheme.formatRelativeTime(d.timestampMs))
-                                                .font(.caption2)
-                                                .foregroundStyle(.secondary)
-                                        }
-                                    }
-                                }
-                                .buttonStyle(.plain)
-                            }
                         }
                     }
                 }
-            }
 
-            // Communication Controls
-            Section("会话操作") {
-                Toggle("免打扰通知", isOn: Binding(
-                    get: { currentChat.muted },
-                    set: { _ in appState.toggleMute(chatId: currentChat.chatId) }
-                ))
-                Toggle("特别关注", isOn: Binding(
-                    get: { currentChat.star },
-                    set: { _ in appState.toggleStar(chatId: currentChat.chatId) }
-                ))
-                Button {
-                    appState.toggleArchived(chatId: currentChat.chatId)
-                    appState.showToast(currentChat.archived ? "已归档聊天" : "已取消归档")
-                } label: {
-                    Label(currentChat.archived ? "取消归档聊天" : "归档聊天", systemImage: "archivebox")
-                }
-                Button(role: .destructive) {
-                    let chatId = currentChat.chatId
-                    let nextBlocked = !currentChat.blocked
-                    appState.mockStore.toggleBlocked(chatId: chatId)
-                    appState.syncFromMockStore()
-                    appState.runOnlineSync("拉黑状态") {
-                        try await appState.api.patchCustomer(chatId: chatId, blocked: nextBlocked)
+                Section("会话操作") {
+                    Toggle("免打扰通知", isOn: Binding(
+                        get: { chat.muted },
+                        set: { _ in appState.toggleMute(chatId: chat.chatId) }
+                    ))
+                    Toggle("特别关注", isOn: Binding(
+                        get: { chat.star },
+                        set: { _ in appState.toggleStar(chatId: chat.chatId) }
+                    ))
+                    Button {
+                        appState.toggleArchived(chatId: chat.chatId)
+                        appState.showToast(chat.archived ? "已归档聊天" : "已取消归档")
+                    } label: {
+                        Label(chat.archived ? "取消归档聊天" : "归档聊天", systemImage: "archivebox")
                     }
-                } label: {
-                    Label(currentChat.blocked ? "取消拉黑联系人" : "拉黑联系人", systemImage: "hand.raised")
+                    Button(role: .destructive) {
+                        let chatId = chat.chatId
+                        let nextBlocked = !chat.blocked
+                        appState.mockStore.toggleBlocked(chatId: chatId)
+                        appState.syncFromMockStore()
+                        appState.runOnlineSync("拉黑状态") {
+                            try await appState.api.patchCustomer(chatId: chatId, blocked: nextBlocked)
+                        }
+                    } label: {
+                        Label(chat.blocked ? "取消拉黑联系人" : "拉黑联系人", systemImage: "hand.raised")
+                    }
                 }
             }
         }
         .listStyle(.insetGrouped)
     }
 
-    // MARK: - Tab 2: 订单追踪 (100% 1:1 PRODUCT.md #10 — pinned bottom form + collapsible 3-stage bar + undo!)
+    // MARK: - Tab 2: V2 订单追踪 (100% /api/crm/* Single Source of Truth)
 
     private var ordersBodyWithPinnedForm: some View {
-        let orders = profile?.orders ?? []
+        let summary = crm360?.orderSummary ?? .empty
         return VStack(spacing: 0) {
             List {
-                Section("首次联系与来源") {
-                    HStack {
-                        Text("首次联系时间").foregroundStyle(.secondary)
-                        Spacer()
-                        Text(currentChat.createdAt.isEmpty ? "—" : String(currentChat.createdAt.prefix(10)))
-                            .font(.subheadline.monospacedDigit())
+                // V2 Order Summary KPI Strip
+                Section {
+                    HStack(spacing: 8) {
+                        orderKpiCell(title: "已成交", value: "\(summary.paidCount) 单", color: WADeskTheme.waGreen)
+                        orderKpiCell(title: "累计消费", value: "$\(summary.totalSpent)", color: WADeskTheme.primaryBlue)
+                        orderKpiCell(
+                            title: "在途/异常",
+                            value: "\(summary.inTransitOrExceptionCount)",
+                            color: summary.inTransitOrExceptionCount > 0 ? WADeskTheme.warningAmber : .secondary
+                        )
+                        orderKpiCell(
+                            title: "待挽回弃单",
+                            value: "\(summary.activeAbandonedCount)",
+                            color: summary.activeAbandonedCount > 0 ? WADeskTheme.dangerRed : .secondary
+                        )
                     }
-                    Picker("进线渠道", selection: Binding(
-                        get: { currentChat.source },
-                        set: { newSrc in
-                            let chatId = currentChat.chatId
-                            appState.mockStore.updateChatProfile(chatId: chatId, source: newSrc)
-                            appState.syncFromMockStore()
-                            appState.runOnlineSync("进线渠道") {
-                                try await appState.api.patchCustomer(chatId: chatId, source: newSrc)
-                            }
-                        }
-                    )) {
-                        ForEach(DesktopBusinessCatalog.sources, id: \.self) { src in
-                            Text(src).tag(src)
-                        }
-                    }
+                    .listRowInsets(EdgeInsets(top: 8, leading: 12, bottom: 8, trailing: 12))
                 }
 
-                Section("订单与物流记录 (\(orders.count))") {
-                    if orders.isEmpty {
-                        Text("暂无订单。客户下单后，直接在底部登记订单号与下单时间。")
+                Section("V2 订单、弃单与物流记录 (\(v2Orders.count))") {
+                    if loading360 && crm360 == nil {
+                        HStack(spacing: 10) {
+                            ProgressView()
+                            Text("正在同步 V2 订单与物流记录…")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                        .padding(.vertical, 8)
+                    } else if v2Orders.isEmpty {
+                        Text("该客户在 V2 统一订单库中暂无订单或弃单记录。线下成交或老站历史单可直接通过下方表单补录。")
                             .font(.caption)
                             .foregroundStyle(.secondary)
-                    } else {
-                        ForEach(orders) { order in
-                            let isOpen = expandedOrderIds.contains(order.id)
-                            VStack(alignment: .leading, spacing: 8) {
-                                // Single collapsible header row + 3-segment progress bar + fixed-position action icons
-                                HStack(spacing: 8) {
-                                    Button {
-                                        if isOpen { expandedOrderIds.remove(order.id) } else { expandedOrderIds.insert(order.id) }
-                                    } label: {
-                                        HStack(spacing: 5) {
-                                            Image(systemName: isOpen ? "chevron.down" : "chevron.right")
-                                                .font(.caption2.bold())
-                                                .foregroundStyle(.secondary)
-                                            VStack(alignment: .leading, spacing: 2) {
-                                                Text(order.number)
-                                                    .font(.subheadline.weight(.bold).monospaced())
-                                                    .foregroundStyle(.primary)
-                                                Text("下单 \(String(order.placedAt.prefix(10)))\(order.amount.isEmpty ? "" : " · $\(order.amount)")")
-                                                    .font(.caption2.monospacedDigit())
-                                                    .foregroundStyle(.secondary)
-                                            }
-                                        }
-                                    }
-                                    .buttonStyle(.plain)
-
-                                    Spacer(minLength: 4)
-
-                                    // 4 fixed-position desktop icon buttons (work even when collapsed!)
-                                    HStack(spacing: 6) {
-                                        if let next = order.shipping.nextStatus, !order.isAbandoned {
-                                            Button {
-                                                let chatId = currentChat.chatId
-                                                let orderId = order.id
-                                                appState.mockStore.updateOrderShipping(chatId: chatId, orderId: orderId, nextStatus: next)
-                                                appState.syncFromMockStore()
-                                                appState.runOnlineSync("更新订单状态", refreshWorkspace: true) {
-                                                    try await appState.api.patchCustomer(chatId: chatId, orderOp: .init(action: "advance", orderId: orderId))
-                                                }
-                                                appState.showToast("订单 \(order.number) 已推进至「\(next.label)」")
-                                            } label: {
-                                                Image(systemName: next == .shipped ? "paperplane.fill" : "checkmark.circle.fill")
-                                                    .font(.caption)
-                                                    .foregroundStyle(WADeskTheme.primaryBlue)
-                                                    .frame(width: 26, height: 26)
-                                                    .background(WADeskTheme.primaryBlue.opacity(0.12), in: Circle())
-                                            }
-                                            .buttonStyle(.plain)
-                                            .accessibilityLabel("标记\(next.label)")
-
-                                            Button {
-                                                let chatId = currentChat.chatId
-                                                let orderId = order.id
-                                                appState.mockStore.updateOrderShipping(chatId: chatId, orderId: orderId, nextStatus: .problem)
-                                                appState.syncFromMockStore()
-                                                appState.runOnlineSync("标记订单异常", refreshWorkspace: true) {
-                                                    try await appState.api.patchCustomer(chatId: chatId, orderOp: .init(action: "problem", orderId: orderId))
-                                                }
-                                                appState.showToast("订单 \(order.number) 已标记异常")
-                                            } label: {
-                                                Image(systemName: "exclamationmark.triangle.fill")
-                                                    .font(.caption)
-                                                    .foregroundStyle(WADeskTheme.dangerRed)
-                                                    .frame(width: 26, height: 26)
-                                                    .background(WADeskTheme.dangerRed.opacity(0.12), in: Circle())
-                                            }
-                                            .buttonStyle(.plain)
-                                            .accessibilityLabel("标记异常")
-                                        }
-
-                                        Button {
-                                            let chatId = currentChat.chatId
-                                            let orderId = order.id
-                                            appState.mockStore.undoOrderStep(chatId: chatId, orderId: orderId)
-                                            appState.syncFromMockStore()
-                                            appState.runOnlineSync("撤销订单状态", refreshWorkspace: true) {
-                                                try await appState.api.patchCustomer(chatId: chatId, orderOp: .init(action: "undo", orderId: orderId))
-                                            }
-                                            appState.showToast("已撤销上一步状态")
-                                        } label: {
-                                            Image(systemName: "arrow.uturn.backward")
-                                                .font(.caption)
-                                                .foregroundStyle(order.history.count > 1 ? .primary : Color.gray.opacity(0.35))
-                                                .frame(width: 26, height: 26)
-                                                .background(Color(.secondarySystemBackground), in: Circle())
-                                        }
-                                        .buttonStyle(.plain)
-                                        .disabled(order.history.count <= 1)
-                                        .accessibilityLabel("撤销上一步")
-
-                                        Button {
-                                            let chatId = currentChat.chatId
-                                            let orderId = order.id
-                                            appState.mockStore.removeOrder(chatId: chatId, orderId: orderId)
-                                            appState.syncFromMockStore()
-                                            appState.runOnlineSync("删除订单", refreshWorkspace: true) {
-                                                try await appState.api.patchCustomer(chatId: chatId, orderOp: .init(action: "delete", orderId: orderId))
-                                            }
-                                        } label: {
-                                            Image(systemName: "trash")
-                                                .font(.caption)
-                                                .foregroundStyle(.secondary)
-                                                .frame(width: 26, height: 26)
-                                                .background(Color(.secondarySystemBackground), in: Circle())
-                                        }
-                                        .buttonStyle(.plain)
-                                        .accessibilityLabel("删除订单")
-                                    }
-                                }
-
-                                // 3-Segment Logistics Progress Bar (PRODUCT.md #10: amber/blue/green/red)
-                                HStack(spacing: 4) {
-                                    let barColor = orderStatusColor(order.shipping)
-                                    ForEach(0..<3, id: \.self) { seg in
-                                        RoundedRectangle(cornerRadius: 2)
-                                            .fill(seg < order.reachedStepCount ? barColor : Color(.tertiarySystemFill))
-                                            .frame(height: 5)
-                                    }
-                                    Text(order.shipping.label)
-                                        .font(.caption2.weight(.semibold))
-                                        .foregroundStyle(barColor)
-                                        .padding(.leading, 4)
-                                }
-
-                                if isOpen {
-                                    VStack(alignment: .leading, spacing: 5) {
-                                        ForEach(order.history) { entry in
-                                            HStack(spacing: 8) {
-                                                Circle()
-                                                    .fill(orderStatusColor(entry.shipping))
-                                                    .frame(width: 7, height: 7)
-                                                Text(entry.shipping.label)
-                                                    .font(.caption.weight(.semibold))
-                                                    .foregroundStyle(orderStatusColor(entry.shipping))
-                                                Spacer()
-                                                Text(DesktopDateHelper.shortDueLabel(entry.at))
-                                                    .font(.caption2.monospacedDigit())
-                                                    .foregroundStyle(.secondary)
-                                            }
-                                        }
-                                    }
-                                    .padding(.top, 4)
-                                    .padding(.leading, 10)
-                                }
-                            }
                             .padding(.vertical, 4)
+                    } else {
+                        ForEach(v2Orders) { order in
+                            v2OrderCard(order)
                         }
                     }
                 }
             }
             .listStyle(.insetGrouped)
 
-            // Bottom-Pinned Order Registration Form (1:1 PRODUCT.md #10: never scrolls with order list!)
-            VStack(spacing: 8) {
-                Divider()
-                HStack {
-                    Label("登记订单", systemImage: "shippingbox.fill")
-                        .font(.caption.weight(.bold))
-                        .foregroundStyle(.primary)
-                    Spacer()
-                    DatePicker("", selection: $newOrderDate, displayedComponents: [.date, .hourAndMinute])
-                        .labelsHidden()
-                        .scaleEffect(0.88, anchor: .trailing)
-                }
-                HStack(spacing: 8) {
-                    TextField("输入订单号（如 US-202612-105）", text: $newOrderNumber)
-                        .font(.subheadline)
-                        .textInputAutocapitalization(.characters)
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 8)
-                        .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 8))
-
-                    Button("添加订单") {
-                        let chatId = currentChat.chatId
-                        let num = newOrderNumber.trimmingCharacters(in: .whitespacesAndNewlines)
-                        let placedIso = DesktopDateHelper.isoString(newOrderDate)
-                        appState.mockStore.addOrder(
-                            chatId: chatId,
-                            number: num,
-                            placedAtIso: placedIso
-                        )
-                        newOrderNumber = ""
-                        appState.syncFromMockStore()
-                        appState.runOnlineSync("登记订单", refreshWorkspace: true) {
-                            try await appState.api.patchCustomer(chatId: chatId, orderOp: .init(action: "add", number: num, placedAt: placedIso))
-                        }
-                        appState.showToast("已登记订单（待发货）")
-                    }
-                    .font(.subheadline.weight(.semibold))
-                    .buttonStyle(.borderedProminent)
-                    .tint(WADeskTheme.primaryBlue)
-                    .disabled(newOrderNumber.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                }
+            // Bottom-Pinned V2 Manual Order Bar (POST /api/crm/customers/:id/manual-orders)
+            if !effectiveCrmId.isEmpty {
+                v2ManualOrderPinnedFooter
             }
-            .padding(.horizontal, 14)
-            .padding(.vertical, 10)
-            .background(.bar)
         }
     }
 
-    // MARK: - Tab 3: 互动轨迹
+    private func orderKpiCell(title: String, value: String, color: Color) -> some View {
+        VStack(alignment: .leading, spacing: 3) {
+            Text(title)
+                .font(.system(size: 10, weight: .medium))
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+            Text(value)
+                .font(.caption.weight(.bold).monospacedDigit())
+                .foregroundStyle(color)
+                .lineLimit(1)
+                .minimumScaleFactor(0.8)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.horizontal, 8)
+        .padding(.vertical, 7)
+        .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 8))
+    }
+
+    private func v2OrderCard(_ order: CRMOrderRecord) -> some View {
+        let isOpen = expandedOrderIds.contains(order.id)
+        let badgeColor = v2OrderStatusColor(order)
+        return VStack(alignment: .leading, spacing: 8) {
+            // Top Header Row
+            Button {
+                withAnimation(.easeInOut(duration: 0.18)) {
+                    if isOpen { expandedOrderIds.remove(order.id) } else { expandedOrderIds.insert(order.id) }
+                }
+            } label: {
+                HStack(alignment: .top, spacing: 8) {
+                    Image(systemName: isOpen ? "chevron.down" : "chevron.right")
+                        .font(.caption2.bold())
+                        .foregroundStyle(.secondary)
+                        .padding(.top, 4)
+
+                    VStack(alignment: .leading, spacing: 3) {
+                        HStack(spacing: 5) {
+                            Text(order.orderNumber)
+                                .font(.subheadline.weight(.bold).monospaced())
+                                .foregroundStyle(.primary)
+                                .lineLimit(1)
+                            if order.isReship {
+                                Text("补发")
+                                    .font(.system(size: 10, weight: .bold))
+                                    .foregroundStyle(.purple)
+                                    .padding(.horizontal, 5)
+                                    .padding(.vertical, 1)
+                                    .background(Color.purple.opacity(0.14), in: Capsule())
+                            } else if order.isManualOrder {
+                                Text("补录")
+                                    .font(.system(size: 10, weight: .bold))
+                                    .foregroundStyle(WADeskTheme.primaryBlue)
+                                    .padding(.horizontal, 5)
+                                    .padding(.vertical, 1)
+                                    .background(WADeskTheme.primaryBlue.opacity(0.14), in: Capsule())
+                            }
+                        }
+                        HStack(spacing: 5) {
+                            if !order.storeDomain.isEmpty {
+                                Text(order.storeDomain)
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                            }
+                            if !order.placedAt.isEmpty {
+                                Text("· \(String(order.placedAt.prefix(10)))")
+                                    .font(.caption2.monospacedDigit())
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                    }
+
+                    Spacer(minLength: 6)
+
+                    VStack(alignment: .trailing, spacing: 4) {
+                        Text(order.displayAmount)
+                            .font(.subheadline.weight(.bold).monospacedDigit())
+                            .foregroundStyle(order.isAbandoned ? WADeskTheme.warningAmber : .primary)
+                        Text(order.statusBadgeLabel)
+                            .font(.system(size: 10, weight: .bold))
+                            .foregroundStyle(badgeColor)
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 2)
+                            .background(badgeColor.opacity(0.14), in: Capsule())
+                    }
+                }
+            }
+            .buttonStyle(.plain)
+
+            // Always-visible Shipments strip (so tracking numbers & exception reasons are visible immediately!)
+            if !order.shipments.isEmpty {
+                VStack(alignment: .leading, spacing: 6) {
+                    ForEach(order.shipments) { sh in
+                        let shKey = "\(order.id)|\(sh.id)"
+                        let shOpen = expandedShipmentIds.contains(shKey)
+                        VStack(alignment: .leading, spacing: 4) {
+                            HStack(spacing: 6) {
+                                Image(systemName: sh.isException ? "exclamationmark.triangle.fill" : "shippingbox.fill")
+                                    .font(.caption)
+                                    .foregroundStyle(sh.isException ? WADeskTheme.dangerRed : WADeskTheme.primaryBlue)
+                                if !sh.carrier.isEmpty {
+                                    Text(sh.carrier)
+                                        .font(.caption2.weight(.bold))
+                                        .foregroundStyle(.secondary)
+                                }
+                                if !sh.trackingNumber.isEmpty {
+                                    Button {
+                                        UIPasteboard.general.string = sh.trackingNumber
+                                        appState.showToast("已复制运单号 \(sh.trackingNumber)")
+                                    } label: {
+                                        HStack(spacing: 3) {
+                                            Text(sh.trackingNumber)
+                                                .font(.caption.weight(.semibold).monospaced())
+                                                .foregroundStyle(WADeskTheme.primaryBlue)
+                                            Image(systemName: "doc.on.doc")
+                                                .font(.system(size: 10))
+                                                .foregroundStyle(.secondary)
+                                        }
+                                    }
+                                    .buttonStyle(.plain)
+                                }
+                                Spacer()
+                                if !sh.events.isEmpty {
+                                    Button(shOpen ? "收起轨迹" : "轨迹(\(sh.events.count))") {
+                                        if shOpen { expandedShipmentIds.remove(shKey) } else { expandedShipmentIds.insert(shKey) }
+                                    }
+                                    .font(.caption2.weight(.semibold))
+                                    .foregroundStyle(WADeskTheme.primaryBlue)
+                                    .buttonStyle(.plain)
+                                }
+                            }
+                            if !sh.lastEventText.isEmpty {
+                                Text(sh.lastEventText)
+                                    .font(.caption2)
+                                    .foregroundStyle(sh.isException ? WADeskTheme.dangerRed : .secondary)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
+                            if shOpen && !sh.events.isEmpty {
+                                VStack(alignment: .leading, spacing: 4) {
+                                    ForEach(sh.events.prefix(10)) { ev in
+                                        VStack(alignment: .leading, spacing: 1) {
+                                            Text(ev.description)
+                                                .font(.caption2)
+                                                .foregroundStyle(.primary)
+                                            HStack(spacing: 4) {
+                                                if !ev.location.isEmpty { Text(ev.location) }
+                                                if !ev.time.isEmpty { Text(shortIsoDateTime(ev.time)) }
+                                            }
+                                            .font(.system(size: 10).monospacedDigit())
+                                            .foregroundStyle(.secondary)
+                                        }
+                                        .padding(.leading, 8)
+                                    }
+                                }
+                                .padding(.top, 2)
+                            }
+                        }
+                        .padding(8)
+                        .background(
+                            (sh.isException ? WADeskTheme.dangerRed : WADeskTheme.primaryBlue).opacity(0.07),
+                            in: RoundedRectangle(cornerRadius: 8)
+                        )
+                    }
+
+                    if !order.isManualOrder && order.hasTracking {
+                        HStack {
+                            Button {
+                                Task { await refreshTracking(for: order) }
+                            } label: {
+                                if refreshingOrderId == order.id {
+                                    ProgressView().controlSize(.mini)
+                                } else {
+                                    Label("即时刷新物流轨迹", systemImage: "arrow.triangle.2.circlepath")
+                                        .font(.caption2.weight(.semibold))
+                                }
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.mini)
+                            .disabled(refreshingOrderId == order.id)
+                            Spacer()
+                        }
+                    }
+                }
+            }
+
+            // Abandoned Checkout Recovery Mail + Quick Copy/Prefill Checkout URL
+            if order.isAbandoned {
+                VStack(alignment: .leading, spacing: 5) {
+                    if let mail = order.recoveryMail, !mail.displayLabel.isEmpty {
+                        Label(mail.displayLabel, systemImage: "envelope.badge")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(WADeskTheme.primaryBlue)
+                    }
+                    if !order.checkoutUrl.isEmpty {
+                        HStack(spacing: 8) {
+                            Button {
+                                UIPasteboard.general.string = order.checkoutUrl
+                                appState.showToast("已复制结账链接")
+                            } label: {
+                                Label("复制结账链接", systemImage: "link")
+                                    .font(.caption2.weight(.semibold))
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.mini)
+
+                            if let chat = linkedChat {
+                                Button {
+                                    dismiss()
+                                    appState.openChatWithPrefilledDraft(chat.chatId, text: order.checkoutUrl)
+                                } label: {
+                                    Label("带链接去聊", systemImage: "paperplane.fill")
+                                        .font(.caption2.weight(.semibold))
+                                }
+                                .buttonStyle(.borderedProminent)
+                                .tint(WADeskTheme.waGreen)
+                                .controlSize(.mini)
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Collapsible Order Items + Pricing + Note
+            if isOpen {
+                if !order.items.isEmpty {
+                    VStack(alignment: .leading, spacing: 5) {
+                        Text("商品明细 (\(order.items.count))")
+                            .font(.caption2.weight(.bold))
+                            .foregroundStyle(.secondary)
+                        ForEach(order.items) { item in
+                            HStack(alignment: .top, spacing: 6) {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    HStack(spacing: 5) {
+                                        Text(item.displayName)
+                                            .font(.caption.weight(.medium))
+                                            .foregroundStyle(.primary)
+                                        if item.isGift {
+                                            Text(item.giftLabel.isEmpty ? "赠品" : item.giftLabel)
+                                                .font(.system(size: 9, weight: .bold))
+                                                .foregroundStyle(WADeskTheme.waGreen)
+                                                .padding(.horizontal, 5)
+                                                .padding(.vertical, 1)
+                                                .background(WADeskTheme.waGreen.opacity(0.14), in: Capsule())
+                                        }
+                                    }
+                                    if !item.sku.isEmpty {
+                                        Text("SKU: \(item.sku)\(item.spec.isEmpty ? "" : " · \(item.spec)")")
+                                            .font(.system(size: 10).monospaced())
+                                            .foregroundStyle(.secondary)
+                                    }
+                                }
+                                Spacer()
+                                Text("×\(item.qty)\(item.lineTotal.isEmpty ? (item.unitPrice.isEmpty ? "" : " · $\(item.unitPrice)") : " · $\(item.lineTotal)")")
+                                    .font(.caption2.monospacedDigit())
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                    }
+                    .padding(.top, 2)
+                }
+
+                if let pricing = order.pricing, (!pricing.subtotal.isEmpty || !pricing.shippingFee.isEmpty || !pricing.discount.isEmpty) {
+                    let parts = [
+                        pricing.subtotal.isEmpty ? "" : "小计 $\(pricing.subtotal)",
+                        pricing.shippingFee.isEmpty ? "" : "运费 $\(pricing.shippingFee)",
+                        pricing.protectionFee.isEmpty ? "" : "保障 $\(pricing.protectionFee)",
+                        pricing.discount.isEmpty ? "" : "优惠 -$\(pricing.discount)",
+                    ].filter { !$0.isEmpty }
+                    if !parts.isEmpty {
+                        Text(parts.joined(separator: " · "))
+                            .font(.caption2.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                    }
+                }
+
+                if !order.paymentMethod.isEmpty {
+                    Text("支付方式：\(order.paymentMethod)")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
+
+                if !order.note.isEmpty {
+                    Text("备注：\(order.note)")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
+
+                if order.isManualOrder && appState.canEditCoreGrade {
+                    HStack {
+                        Spacer()
+                        Button(role: .destructive) {
+                            Task { await deleteManualOrder(order) }
+                        } label: {
+                            if deletingOrderId == order.id {
+                                ProgressView().controlSize(.mini)
+                            } else {
+                                Label("删除补录订单", systemImage: "trash")
+                                    .font(.caption2.weight(.semibold))
+                            }
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.mini)
+                        .disabled(deletingOrderId == order.id)
+                    }
+                }
+            }
+        }
+        .padding(.vertical, 4)
+    }
+
+    private var v2ManualOrderPinnedFooter: some View {
+        VStack(spacing: 8) {
+            Divider()
+            Button {
+                withAnimation(.easeInOut(duration: 0.2)) {
+                    showManualOrderForm.toggle()
+                }
+            } label: {
+                HStack {
+                    Label("登记 WA 聊单 / 老站历史单", systemImage: "plus.circle.fill")
+                        .font(.caption.weight(.bold))
+                        .foregroundStyle(WADeskTheme.primaryBlue)
+                    Spacer()
+                    Image(systemName: showManualOrderForm ? "chevron.down" : "chevron.up")
+                        .font(.caption2.weight(.bold))
+                        .foregroundStyle(.secondary)
+                }
+            }
+            .buttonStyle(.plain)
+
+            if showManualOrderForm {
+                Picker("订单类型", selection: $manualOrderType) {
+                    Text("WA 聊单").tag("chat_sale")
+                    Text("老站历史单").tag("legacy_backfill")
+                }
+                .pickerStyle(.segmented)
+
+                HStack(spacing: 8) {
+                    TextField("成交金额 (USD，必填)", text: $manualOrderAmount)
+                        .keyboardType(.decimalPad)
+                        .font(.subheadline)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 7)
+                        .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 8))
+
+                    DatePicker("", selection: $manualOrderDate, displayedComponents: [.date])
+                        .labelsHidden()
+                }
+
+                HStack(spacing: 8) {
+                    TextField("商品摘要/规格（选填）", text: $manualOrderItemSummary)
+                        .font(.caption)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 7)
+                        .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 8))
+
+                    TextField("自定义单号（选填）", text: $manualOrderNumber)
+                        .font(.caption)
+                        .textInputAutocapitalization(.characters)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 7)
+                        .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 8))
+                }
+
+                Button {
+                    Task { await submitV2ManualOrder() }
+                } label: {
+                    HStack {
+                        if submittingManualOrder {
+                            ProgressView().controlSize(.small).tint(.white)
+                        }
+                        Text(submittingManualOrder ? "提交中…" : "确认写入 V2 订单库")
+                            .font(.subheadline.weight(.semibold))
+                    }
+                    .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(WADeskTheme.primaryBlue)
+                .disabled(submittingManualOrder || (Double(manualOrderAmount.trimmingCharacters(in: .whitespacesAndNewlines)) ?? 0) <= 0)
+            }
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 10)
+        .background(.bar)
+    }
+
+    // MARK: - Tab 3: V2 互动轨迹
 
     private var timelineBody: some View {
-        let acts = profile?.activities ?? []
+        let entries = v2Timeline
+        let visible = Array(entries.prefix(timelineVisibleLimit))
         return List {
-            if acts.isEmpty {
-                ContentUnavailableView("暂无互动轨迹", systemImage: "clock")
+            if loading360 && crm360 == nil {
+                HStack(spacing: 10) {
+                    ProgressView()
+                    Text("正在同步 V2 互动轨迹…").font(.caption).foregroundStyle(.secondary)
+                }
+            } else if entries.isEmpty {
+                ContentUnavailableView("暂无 V2 互动轨迹", systemImage: "clock")
                     .listRowBackground(Color.clear)
             } else {
-                ForEach(acts) { entry in
-                    VStack(alignment: .leading, spacing: 3) {
-                        HStack {
-                            Text(entry.by).font(.caption.weight(.semibold)).foregroundStyle(WADeskTheme.primaryBlue)
+                ForEach(visible) { entry in
+                    VStack(alignment: .leading, spacing: 4) {
+                        HStack(spacing: 6) {
+                            Text(timelineCategoryLabel(entry.category))
+                                .font(.system(size: 10, weight: .bold))
+                                .foregroundStyle(timelineCategoryColor(entry.category))
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2)
+                                .background(timelineCategoryColor(entry.category).opacity(0.14), in: Capsule())
+                            if !entry.actor.isEmpty {
+                                Text(entry.actor)
+                                    .font(.caption2.weight(.semibold))
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                            }
                             Spacer()
-                            Text(DesktopDateHelper.shortDueLabel(entry.createdAt))
+                            Text(shortIsoDateTime(entry.occurredAt))
                                 .font(.caption2.monospacedDigit())
                                 .foregroundStyle(.secondary)
                         }
-                        Text(entry.text).font(.subheadline)
+                        Text(entry.title)
+                            .font(.subheadline.weight(.medium))
+                            .foregroundStyle(.primary)
+                        if !entry.detail.isEmpty {
+                            Text(entry.detail)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
                     }
                     .padding(.vertical, 2)
+                }
+
+                if entries.count > visible.count {
+                    Button {
+                        timelineVisibleLimit += 40
+                    } label: {
+                        Text("加载更多轨迹（剩余 \(entries.count - visible.count) 条）")
+                            .font(.caption.weight(.semibold))
+                            .frame(maxWidth: .infinity)
+                    }
                 }
             }
         }
         .listStyle(.insetGrouped)
     }
 
-    private func orderStatusColor(_ status: OrderShippingStatus) -> Color {
-        switch status {
-        case .pending: return WADeskTheme.warningAmber
-        case .shipped: return WADeskTheme.primaryBlue
-        case .delivered: return WADeskTheme.waGreen
-        case .problem: return WADeskTheme.dangerRed
+    // MARK: - Actions
+
+    private func saveCustomerNotes() {
+        let notes = notesDraft
+        if let chat = linkedChat {
+            let chatId = chat.chatId
+            appState.mockStore.updateChatProfile(chatId: chatId, notes: notes)
+            appState.syncFromMockStore()
+            appState.runOnlineSync("保存客户备注") {
+                try await appState.api.patchCustomer(chatId: chatId, notes: notes)
+            }
         }
+        if !effectiveCrmId.isEmpty {
+            let cid = effectiveCrmId
+            Task {
+                if let res = try? await appState.api.updateCRMCustomerProfile(customerId: cid, notes: notes),
+                   let updated = res.customer {
+                    applyFreshCrm360(updated)
+                }
+            }
+        }
+        appState.showToast("已保存客户备注")
+    }
+
+    private func resolveTodoInline(_ todo: CRMTodoItem) async {
+        guard resolvingTodoId == nil else { return }
+        resolvingTodoId = todo.id
+        defer { resolvingTodoId = nil }
+        let ok = await appState.resolveCRMTodo(todo, status: "resolved", reason: "移动端档案页处理")
+        if ok {
+            await loadV2Dossier(force: true)
+        }
+    }
+
+    private func refreshTracking(for order: CRMOrderRecord) async {
+        guard refreshingOrderId == nil else { return }
+        refreshingOrderId = order.id
+        defer { refreshingOrderId = nil }
+        do {
+            let res = try await appState.api.refreshCRMOrderTracking(omsOrderId: order.omsOrderId)
+            if let updated = res.customer {
+                applyFreshCrm360(updated)
+            }
+            if res.ok {
+                appState.showToast("已刷新 \(res.refreshed.count) 个运单轨迹")
+            } else {
+                appState.showToast(res.message.isEmpty ? "暂无新物流更新" : res.message)
+            }
+        } catch {
+            appState.showToast("刷新失败：\(error.localizedDescription)")
+        }
+    }
+
+    private func submitV2ManualOrder() async {
+        guard !effectiveCrmId.isEmpty, !submittingManualOrder else { return }
+        let rawAmount = manualOrderAmount.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let amountVal = Double(rawAmount), amountVal > 0 else {
+            appState.showToast("请输入大于 0 的有效金额")
+            return
+        }
+        submittingManualOrder = true
+        defer { submittingManualOrder = false }
+
+        let df = DateFormatter()
+        df.calendar = Calendar(identifier: .gregorian)
+        df.locale = Locale(identifier: "en_US_POSIX")
+        df.dateFormat = "yyyy-MM-dd"
+        let placedDate = df.string(from: manualOrderDate)
+
+        do {
+            let res = try await appState.api.createCRMManualOrder(
+                customerId: effectiveCrmId,
+                orderType: manualOrderType,
+                amount: amountVal,
+                placedDate: placedDate,
+                orderNumber: manualOrderNumber.trimmingCharacters(in: .whitespacesAndNewlines),
+                itemSummary: manualOrderItemSummary.trimmingCharacters(in: .whitespacesAndNewlines)
+            )
+            if let updated = res.customer {
+                applyFreshCrm360(updated)
+            } else {
+                await loadV2Dossier(force: true)
+            }
+            manualOrderAmount = ""
+            manualOrderNumber = ""
+            manualOrderItemSummary = ""
+            showManualOrderForm = false
+            appState.showToast("已登记 V2 订单 \(res.orderNumber)")
+            Task { @MainActor in
+                await appState.refreshCRMCustomers(silent: true)
+            }
+        } catch {
+            appState.showToast("补录失败：\(error.localizedDescription)")
+        }
+    }
+
+    private func deleteManualOrder(_ order: CRMOrderRecord) async {
+        guard deletingOrderId == nil else { return }
+        deletingOrderId = order.id
+        defer { deletingOrderId = nil }
+        do {
+            let res = try await appState.api.deleteCRMManualOrder(omsOrderId: order.omsOrderId)
+            if let updated = res.customer {
+                applyFreshCrm360(updated)
+            } else {
+                await loadV2Dossier(force: true)
+            }
+            appState.showToast("已删除补录订单 \(order.orderNumber)")
+            Task { @MainActor in
+                await appState.refreshCRMCustomers(silent: true)
+            }
+        } catch {
+            appState.showToast("删除失败：\(error.localizedDescription)")
+        }
+    }
+
+    // MARK: - Formatting & Semantic Colors
+
+    private func v2OrderStatusColor(_ order: CRMOrderRecord) -> Color {
+        if order.isAbandoned { return WADeskTheme.warningAmber }
+        if order.orderStatus == "refunded" || order.orderStatus == "cancelled" || order.hasLogisticsException {
+            return WADeskTheme.dangerRed
+        }
+        switch order.fulfillmentStatus.lowercased() {
+        case "delivered", "archived": return WADeskTheme.waGreen
+        case "in_transit", "out_for_delivery", "label_created": return WADeskTheme.primaryBlue
+        default: return WADeskTheme.warningAmber
+        }
+    }
+
+    private func todoBadgeColor(_ todo: CRMTodoItem) -> Color {
+        if todo.isLogistics { return WADeskTheme.dangerRed }
+        if todo.isAbandoned { return WADeskTheme.warningAmber }
+        if todo.isEmailReply { return WADeskTheme.primaryBlue }
+        if todo.isDeliveredCare { return WADeskTheme.waGreen }
+        return .secondary
+    }
+
+    private func timelineCategoryLabel(_ cat: String) -> String {
+        switch cat.lowercased() {
+        case "order": return "订单"
+        case "logistics": return "物流"
+        case "abandoned": return "弃单"
+        case "email_inbound": return "收信"
+        case "email_outbound": return "发信"
+        case "tier": return "评级"
+        case "fingerprint": return "访问"
+        case "profile": return "档案"
+        case "todo": return "待办"
+        case "wa": return "WhatsApp"
+        default: return "动态"
+        }
+    }
+
+    private func timelineCategoryColor(_ cat: String) -> Color {
+        switch cat.lowercased() {
+        case "order": return WADeskTheme.waGreen
+        case "logistics": return WADeskTheme.dangerRed
+        case "abandoned": return WADeskTheme.warningAmber
+        case "email_inbound", "email_outbound": return WADeskTheme.primaryBlue
+        case "tier": return .purple
+        default: return .secondary
+        }
+    }
+
+    private func shortIsoDateTime(_ iso: String) -> String {
+        let s = iso.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard s.count >= 16 else { return s }
+        let datePart = String(s.prefix(10))
+        let timeStart = s.index(s.startIndex, offsetBy: 11)
+        let timeEnd = s.index(timeStart, offsetBy: 5)
+        return "\(datePart) \(s[timeStart..<timeEnd])"
     }
 
     private func statusLabel(_ st: String) -> String {

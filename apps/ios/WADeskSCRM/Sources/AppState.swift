@@ -71,6 +71,15 @@ final class AppState {
     var crmNotifLoading: Bool = false
     var crmNotifError: String?
 
+    // V2 Unified CRM Hub Truth Source (Customers Directory + Automated Todos + 360 Cache)
+    var crmCustomers: [CRMCustomerListItem] = []
+    var crmCustomersLoading: Bool = false
+    var crmCustomersError: String?
+    var crmTodosActive: [CRMTodoItem] = []
+    var crmTodosResolved: [CRMTodoItem] = []
+    var crmTodosLoading: Bool = false
+    var crmTodosError: String?
+
     // Email Management Workbench (dedicated 邮件 Tab)
     var emailThreads: [EmailThreadSummary] = []
     var emailCounts: EmailCounts = .empty
@@ -111,6 +120,7 @@ final class AppState {
     private var liveStatusAccounts: [WAAccountStatus] = []
     private var cachedChatMetaById: [String: CachedChatMessages] = [:]
     private var cachedEmailDetailById: [String: CachedEmailThread] = [:]
+    private var cachedCustomer360ByKey: [String: CachedCRMCustomer360] = [:]
 
     init(
         api: MobileAPIClient = MobileAPIClient(),
@@ -153,6 +163,7 @@ final class AppState {
             Task { @MainActor [weak self] in
                 await self?.refreshNotifications(status: "pending", silent: true)
                 await self?.refreshEmailThreads(silent: true)
+                await self?.refreshCRMTodos(status: "active", silent: true)
             }
         }
     }
@@ -211,12 +222,12 @@ final class AppState {
         session?.canEditCoreGrade ?? false
     }
 
-    /// 1:1 Desktop follow-up menu badge: overdue + dueToday + recontact
+    /// 1:1 Desktop follow-up menu badge: V2 active CRM todos + manual overdue + dueToday + recontact
     var followupBadgeCount: Int {
         let overdue = followupItems.filter { !$0.task.done && $0.isOverdue }.count
         let today = followupItems.filter { !$0.task.done && $0.isToday }.count
         let recontact = closedFollowups.filter { $0.health.recontact }.count
-        return overdue + today + recontact
+        return crmTodosActive.count + overdue + today + recontact
     }
 
     func showToast(_ message: String) {
@@ -279,6 +290,10 @@ final class AppState {
             prewarmMessagesTask = nil
             cachedChatMetaById.removeAll()
             cachedEmailDetailById.removeAll()
+            cachedCustomer360ByKey.removeAll()
+            crmCustomers = []
+            crmTodosActive = []
+            crmTodosResolved = []
             snapshotCache?.clearAll()
             mockStore.resetAll()
             hydratedFromDiskCache = false
@@ -378,7 +393,7 @@ final class AppState {
         }
     }
 
-    /// Stage 2 background warmup: archived chats, CRM workspace metadata, scripts/materials, catalog, notifications, and emails.
+    /// Stage 2 background warmup: archived chats, CRM workspace metadata, scripts/materials, catalog, notifications, emails, V2 todos & customers.
     private func hydrateStageTwoDeferredWorkspace() async {
         guard session != nil else { return }
         async let archivedTask: ChatListResponse? = try? await api.fetchChats(tab: "archived", query: "", limit: 200, timeout: 20)
@@ -386,12 +401,14 @@ final class AppState {
         async let catTask: Void = syncCatalog(force: false)
         async let notifTask: Void = refreshNotifications(status: "pending", silent: true)
         async let emailTask: Void = refreshEmailThreads(silent: true)
+        async let todosTask: Void = refreshCRMTodos(status: "active", silent: true)
+        async let custsTask: Void = refreshCRMCustomers(silent: true)
 
         if let aRes = await archivedTask {
             mockStore.hydrateOnlineArchivedChats(aRes.chats)
             syncFromMockStore()
         }
-        _ = await (wsTask, catTask, notifTask, emailTask)
+        _ = await (wsTask, catTask, notifTask, emailTask, todosTask, custsTask)
         syncFromMockStore()
         persistColdStartSnapshot()
     }
@@ -424,6 +441,12 @@ final class AppState {
         if !snap.crmNotificationsPending.isEmpty {
             crmNotificationsPending = snap.crmNotificationsPending
         }
+        if !snap.crmCustomers.isEmpty {
+            crmCustomers = snap.crmCustomers
+        }
+        if !snap.crmTodosActive.isEmpty {
+            crmTodosActive = snap.crmTodosActive
+        }
         lastEventSeq = snap.lastEventSeq
         hydratedFromDiskCache = true
         syncFromMockStore()
@@ -431,7 +454,7 @@ final class AppState {
 
     func persistColdStartSnapshot() {
         guard let session, let snapshotCache else { return }
-        guard !directChats.isEmpty || !groupChats.isEmpty || !archivedDirectChats.isEmpty || !emailThreads.isEmpty else { return }
+        guard !directChats.isEmpty || !groupChats.isEmpty || !archivedDirectChats.isEmpty || !emailThreads.isEmpty || !crmCustomers.isEmpty else { return }
         let snap = WorkspaceColdStartSnapshot(
             site: session.site,
             username: session.username,
@@ -447,7 +470,9 @@ final class AppState {
             emailCounts: emailCounts,
             lastEventSeq: lastEventSeq,
             emailThreads: Array(emailThreads.prefix(80)),
-            crmNotificationsPending: Array(crmNotificationsPending.prefix(50))
+            crmNotificationsPending: Array(crmNotificationsPending.prefix(50)),
+            crmCustomers: Array(crmCustomers.prefix(500)),
+            crmTodosActive: Array(crmTodosActive.prefix(120))
         )
         snapshotCache.saveAsync(snap)
     }
@@ -610,6 +635,7 @@ final class AppState {
         prewarmMessagesTask = nil
         cachedChatMetaById.removeAll()
         cachedEmailDetailById.removeAll()
+        cachedCustomer360ByKey.removeAll()
         snapshotCache?.clearAll()
         LocalMediaResolver.clearImageCache()
         await MediaDiskCache.shared.clearAll()
@@ -668,6 +694,7 @@ final class AppState {
         prewarmMessagesTask = nil
         cachedChatMetaById.removeAll()
         cachedEmailDetailById.removeAll()
+        cachedCustomer360ByKey.removeAll()
         VoicePlaybackController.shared.stop()
         await api.logout(deviceToken: apnsToken)
         keychain.clearSession()
@@ -693,6 +720,13 @@ final class AppState {
         crmNotifPendingCount = 0
         crmNotifLoading = false
         crmNotifError = nil
+        crmCustomers = []
+        crmCustomersLoading = false
+        crmCustomersError = nil
+        crmTodosActive = []
+        crmTodosResolved = []
+        crmTodosLoading = false
+        crmTodosError = nil
         emailThreads = []
         emailCounts = .empty
         emailChannels = []
@@ -844,6 +878,8 @@ final class AppState {
                         guard let self else { return }
                         await self.syncOnlineWorkspace()
                         await self.refreshNotifications(status: "pending", silent: true)
+                        await self.refreshCRMTodos(status: "active", silent: true)
+                        await self.refreshCRMCustomers(silent: true)
                     }
                 }
             case .unauthorized:
@@ -1194,6 +1230,172 @@ final class AppState {
             try? await api.markRead(account: chat.account, chatId: chat.chatId, unread: false)
             await refreshAllChats()
         }
+    }
+
+    // MARK: - V2 Unified CRM Hub Sync & L1/L2 360 Dossier Cache
+
+    func refreshCRMCustomers(silent: Bool = false) async {
+        guard session != nil else { return }
+        if !silent {
+            crmCustomersLoading = true
+            crmCustomersError = nil
+        }
+        defer {
+            if !silent { crmCustomersLoading = false }
+        }
+        do {
+            let res = try await api.fetchCRMCustomers()
+            crmCustomers = res.items
+            crmCustomersError = nil
+            persistColdStartSnapshot()
+        } catch let MobileAPIError.httpStatus(code, _) where code == 401 {
+            await logout()
+        } catch {
+            if !silent && !Self.isCancellationError(error) {
+                crmCustomersError = error.localizedDescription
+            }
+        }
+    }
+
+    func refreshCRMTodos(status: String = "active", silent: Bool = false) async {
+        guard session != nil else { return }
+        if !silent {
+            crmTodosLoading = true
+            crmTodosError = nil
+        }
+        defer {
+            if !silent { crmTodosLoading = false }
+        }
+        do {
+            let res = try await api.fetchCRMTodos(status: status)
+            if status == "resolved" {
+                crmTodosResolved = res.items
+            } else {
+                crmTodosActive = res.items
+                persistColdStartSnapshot()
+            }
+            crmTodosError = nil
+        } catch let MobileAPIError.httpStatus(code, _) where code == 401 {
+            await logout()
+        } catch {
+            if !silent && !Self.isCancellationError(error) {
+                crmTodosError = error.localizedDescription
+            }
+        }
+    }
+
+    func resolveCRMTodo(_ todo: CRMTodoItem, status: String = "resolved", reason: String = "") async -> Bool {
+        guard session != nil else { return false }
+        do {
+            let _ = try await api.resolveCRMTodo(id: todo.id, status: status, reason: reason)
+            crmTodosActive.removeAll { $0.id == todo.id }
+            persistColdStartSnapshot()
+            showToast(status == "dismissed" ? "已忽略该条待办" : "已标为已处理")
+            Task { @MainActor [weak self] in
+                await self?.refreshCRMTodos(status: "active", silent: true)
+                await self?.refreshCRMTodos(status: "resolved", silent: true)
+            }
+            return true
+        } catch {
+            showToast("处理失败：\(error.localizedDescription)")
+            return false
+        }
+    }
+
+    func customer360CacheKey(chat: ChatSummary) -> String {
+        if !chat.chatId.isEmpty { return "chat:\(chat.chatId)" }
+        if !chat.customerId.isEmpty { return "cid:\(chat.customerId)" }
+        return "phone:\(chat.phone.filter(\.isNumber))"
+    }
+
+    func cachedCustomer360(key: String) -> CRMCustomer360? {
+        guard !key.isEmpty else { return nil }
+        if let hit = cachedCustomer360ByKey[key] {
+            return hit.customer
+        }
+        guard let session,
+              let disk = snapshotCache?.loadCustomer360(site: session.site, username: session.username, cacheKey: key) else {
+            return nil
+        }
+        cachedCustomer360ByKey[key] = disk
+        return disk.customer
+    }
+
+    func storeCustomer360(_ customer: CRMCustomer360, extraKeys: [String] = []) {
+        guard let session else { return }
+        var keys = Set(extraKeys.filter { !$0.isEmpty })
+        if !customer.id.isEmpty { keys.insert("cid:\(customer.id)") }
+        for key in keys {
+            let entry = CachedCRMCustomer360(
+                site: session.site,
+                username: session.username,
+                cacheKey: key,
+                customer: customer
+            )
+            cachedCustomer360ByKey[key] = entry
+            snapshotCache?.saveCustomer360Async(entry)
+        }
+    }
+
+    func loadCRMCustomer360(chat: ChatSummary) async throws -> CRMCustomer360? {
+        let key = customer360CacheKey(chat: chat)
+        let fetched = try await api.lookupCRMCustomer(
+            waChat: chat.chatId,
+            phone: chat.phone,
+            legacyId: chat.customerId
+        )
+        if let fetched {
+            storeCustomer360(fetched, extraKeys: [key])
+        }
+        return fetched
+    }
+
+    func loadCRMCustomer360(customerId: String) async throws -> CRMCustomer360? {
+        let fetched = try await api.fetchCRMCustomer360(customerId: customerId)
+        if let fetched {
+            storeCustomer360(fetched, extraKeys: ["cid:\(customerId)"])
+        }
+        return fetched
+    }
+
+    /// Finds matching local WhatsApp chat by customerId, chatId, or normalized phone digits (without switching tab).
+    func findChatForCRMCustomer(customerId: String = "", waChat: String = "", phone: String = "") -> ChatSummary? {
+        if !waChat.isEmpty, let byChat = chatById(waChat) {
+            return byChat
+        }
+        if !customerId.isEmpty, let byCid = mockStore.chat(byCustomerId: customerId) {
+            return byCid
+        }
+        let digits = phone.filter(\.isNumber)
+        if digits.count >= 7 {
+            if let hit = mockStore.allDirectUnfiltered().first(where: {
+                $0.phone.filter(\.isNumber) == digits || $0.chatId.hasPrefix(digits)
+            }) {
+                return hit
+            }
+        }
+        return nil
+    }
+
+    /// Opens an existing email thread matching customerId or email, or switches to Email tab.
+    func openEmailForCRMCustomer(customerId: String = "", email: String = "", threadId: String = "") -> Bool {
+        if !threadId.isEmpty {
+            openEmailThreadFromNotification(threadId)
+            return true
+        }
+        let lowerEmail = email.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if let hit = emailThreads.first(where: {
+            (!customerId.isEmpty && $0.customerId == customerId)
+                || (!lowerEmail.isEmpty && $0.customerEmail.lowercased() == lowerEmail)
+        }) {
+            openEmailThreadFromNotification(hit.id)
+            return true
+        }
+        if !lowerEmail.isEmpty {
+            selectedTab = 2
+            return true
+        }
+        return false
     }
 
     // MARK: - System Notifications & Email Workbench Sync

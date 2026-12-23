@@ -1401,6 +1401,175 @@ public actor MobileAPIClient {
         )
     }
 
+    // MARK: - V2 Unified CRM Hub APIs (/api/crm/* — Single Source of Truth)
+
+    public func fetchCRMCustomers(
+        filter: String = "all",
+        tier: String = "all",
+        customerStatus: String = "all",
+        query: String = "",
+        timeout: TimeInterval = 20
+    ) async throws -> CRMCustomerListResponse {
+        var q: [URLQueryItem] = []
+        if !filter.isEmpty && filter != "all" { q.append(URLQueryItem(name: "filter", value: filter)) }
+        if !tier.isEmpty && tier != "all" { q.append(URLQueryItem(name: "tier", value: tier)) }
+        if !customerStatus.isEmpty && customerStatus != "all" { q.append(URLQueryItem(name: "customerStatus", value: customerStatus)) }
+        if !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            q.append(URLQueryItem(name: "q", value: query.trimmingCharacters(in: .whitespacesAndNewlines)))
+        }
+        return try await request(
+            method: "GET",
+            path: "/api/crm/customers",
+            query: q,
+            authenticated: true,
+            timeout: timeout
+        )
+    }
+
+    public func lookupCRMCustomer(
+        customerId: String = "",
+        waChat: String = "",
+        phone: String = "",
+        email: String = "",
+        legacyId: String = "",
+        timeout: TimeInterval = 18
+    ) async throws -> CRMCustomer360? {
+        var q: [URLQueryItem] = []
+        if !customerId.isEmpty { q.append(URLQueryItem(name: "customerId", value: customerId)) }
+        if !waChat.isEmpty { q.append(URLQueryItem(name: "waChat", value: waChat)) }
+        if !phone.isEmpty { q.append(URLQueryItem(name: "phone", value: phone)) }
+        if !email.isEmpty { q.append(URLQueryItem(name: "email", value: email)) }
+        if !legacyId.isEmpty { q.append(URLQueryItem(name: "legacyId", value: legacyId)) }
+        let res: CRMCustomer360Response = try await request(
+            method: "GET",
+            path: "/api/crm/customers/lookup",
+            query: q,
+            authenticated: true,
+            timeout: timeout
+        )
+        return res.customer
+    }
+
+    public func fetchCRMCustomer360(customerId: String, timeout: TimeInterval = 18) async throws -> CRMCustomer360? {
+        let encoded = customerId.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? customerId
+        let res: CRMCustomer360Response = try await request(
+            method: "GET",
+            path: "/api/crm/customers/\(encoded)",
+            authenticated: true,
+            timeout: timeout
+        )
+        return res.customer
+    }
+
+    public func createCRMManualOrder(
+        customerId: String,
+        orderType: String,
+        amount: Double,
+        placedDate: String,
+        currency: String = "USD",
+        fulfillmentStatus: String? = nil,
+        orderNumber: String = "",
+        storeDomain: String = "",
+        paymentMethod: String = "",
+        itemSummary: String = "",
+        note: String = ""
+    ) async throws -> CRMManualOrderResponse {
+        struct Payload: Encodable {
+            let orderType: String
+            let amount: Double
+            let currency: String
+            let placedDate: String
+            let fulfillmentStatus: String?
+            let orderNumber: String?
+            let storeDomain: String?
+            let paymentMethod: String?
+            let itemSummary: String?
+            let note: String?
+        }
+        let encoded = customerId.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? customerId
+        return try await request(
+            method: "POST",
+            path: "/api/crm/customers/\(encoded)/manual-orders",
+            body: Payload(
+                orderType: orderType,
+                amount: amount,
+                currency: currency,
+                placedDate: placedDate,
+                fulfillmentStatus: fulfillmentStatus,
+                orderNumber: orderNumber.isEmpty ? nil : orderNumber,
+                storeDomain: storeDomain.isEmpty ? nil : storeDomain,
+                paymentMethod: paymentMethod.isEmpty ? nil : paymentMethod,
+                itemSummary: itemSummary.isEmpty ? nil : itemSummary,
+                note: note.isEmpty ? nil : note
+            ),
+            authenticated: true
+        )
+    }
+
+    public func deleteCRMManualOrder(omsOrderId: String) async throws -> CRMCustomer360Response {
+        let encoded = omsOrderId.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? omsOrderId
+        return try await request(
+            method: "DELETE",
+            path: "/api/crm/manual-orders/\(encoded)",
+            authenticated: true
+        )
+    }
+
+    public func refreshCRMOrderTracking(omsOrderId: String) async throws -> CRMRefreshTrackingResponse {
+        let encoded = omsOrderId.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? omsOrderId
+        struct EmptyBody: Encodable {}
+        return try await request(
+            method: "POST",
+            path: "/api/crm/orders/\(encoded)/refresh-tracking",
+            body: EmptyBody(),
+            authenticated: true
+        )
+    }
+
+    public func fetchCRMTodos(status: String = "active", timeout: TimeInterval = 18) async throws -> CRMTodosResponse {
+        try await request(
+            method: "GET",
+            path: "/api/crm/todos",
+            query: [URLQueryItem(name: "status", value: status)],
+            authenticated: true,
+            timeout: timeout
+        )
+    }
+
+    public func resolveCRMTodo(id: String, status: String = "resolved", reason: String = "") async throws -> CRMResolveTodoResponse {
+        struct Payload: Encodable {
+            let status: String
+            let reason: String
+        }
+        let encoded = id.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? id
+        return try await request(
+            method: "POST",
+            path: "/api/crm/todos/\(encoded)/resolve",
+            body: Payload(status: status, reason: reason),
+            authenticated: true
+        )
+    }
+
+    public func updateCRMCustomerProfile(
+        customerId: String,
+        name: String? = nil,
+        notes: String? = nil,
+        birthday: String? = nil
+    ) async throws -> CRMCustomer360Response {
+        struct Payload: Encodable {
+            let name: String?
+            let notes: String?
+            let birthday: String?
+        }
+        let encoded = customerId.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? customerId
+        return try await request(
+            method: "PATCH",
+            path: "/api/crm/customers/\(encoded)",
+            body: Payload(name: name, notes: notes, birthday: birthday),
+            authenticated: true
+        )
+    }
+
     // MARK: - Internal HTTP Core
 
     private func buildURLRequest(

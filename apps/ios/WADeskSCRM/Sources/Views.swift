@@ -748,7 +748,7 @@ struct WorkspaceTabView: View {
                             signalCard(title: "客户待回复", count: signals.awaitingReply, color: WADeskTheme.warningAmber) {
                                 appState.openDirectFilterFromDashboard(.reply)
                             }
-                            signalCard(title: "跟进已逾期", count: signals.overdue, color: WADeskTheme.dangerRed) {
+                            signalCard(title: "V2 自动待办", count: appState.crmTodosActive.count, color: WADeskTheme.dangerRed) {
                                 appState.selectedTab = 3
                             }
                             signalCard(title: "复联待处理", count: signals.recontact, color: WADeskTheme.primaryBlue) {
@@ -887,12 +887,15 @@ struct WorkspaceTabView: View {
                             NavigationLink {
                                 CustomersDirectoryView()
                             } label: {
+                                let totalRoster = appState.crmCustomers.isEmpty
+                                    ? appState.mockStore.allDirectUnfiltered().count
+                                    : appState.crmCustomers.count
                                 toolGridCard(
                                     icon: "person.2.fill",
                                     color: WADeskTheme.primaryBlue,
                                     title: "客户列表",
-                                    subtitle: "等级/状态/360°档案",
-                                    badge: "\(appState.mockStore.allDirectUnfiltered().count) 位"
+                                    subtitle: "全渠道客户 / 360° 档案",
+                                    badge: "\(totalRoster) 位"
                                 )
                             }
                             .buttonStyle(.plain)
@@ -983,6 +986,12 @@ struct WorkspaceTabView: View {
             }
             .task {
                 await appState.refreshNotifications(status: "pending", silent: true)
+                if appState.crmCustomers.isEmpty {
+                    await appState.refreshCRMCustomers(silent: true)
+                }
+                if appState.crmTodosActive.isEmpty {
+                    await appState.refreshCRMTodos(status: "active", silent: true)
+                }
             }
         }
     }
@@ -1048,35 +1057,55 @@ struct WorkspaceTabView: View {
     }
 }
 
-// MARK: - Customer Directory View (1:1 Desktop 客户列表)
+// MARK: - Customer Directory View (1:1 V2 CRM Hub /api/crm/customers — Full Roster incl. Email-Only Leads)
 
 struct CustomersDirectoryView: View {
     @Environment(AppState.self) private var appState
     @State private var search = ""
     @State private var tierFilter = "ALL"
-    @State private var statusFilter = "ALL"
-    @State private var selectedProfileChat: ChatSummary?
+    @State private var statusFilter = "ALL" // ALL | converted | abandoned | exception | email_only | todos
+    @State private var selectedCustomer: CRMCustomerListItem?
     @FocusState private var searchFocused: Bool
 
-    private var filtered: [ChatSummary] {
-        let _ = appState.storeRevision
-        return appState.mockStore.allDirectUnfiltered().filter { c in
-            let tierOk = tierFilter == "ALL" || (c.tier.isEmpty ? "D" : c.tier) == tierFilter
-            let statusOk = statusFilter == "ALL" || c.status == statusFilter
-            let qOk = appState.mockStore.matchesCustomerSearch(c, query: search, includeMessages: false)
-            return tierOk && statusOk && qOk
+    private var filtered: [CRMCustomerListItem] {
+        let q = search.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let qDigits = q.filter(\.isNumber)
+        return appState.crmCustomers.filter { c in
+            let tierVal = c.tier.isEmpty ? "D" : c.tier.uppercased()
+            let tierOk = tierFilter == "ALL" || tierVal == tierFilter
+            let statusOk: Bool
+            switch statusFilter {
+            case "converted": statusOk = c.paidCount > 0 || c.customerStatus == "converted"
+            case "abandoned": statusOk = c.activeAbandonedCount > 0 || c.customerStatus == "abandoned"
+            case "exception": statusOk = c.hasLogisticsException
+            case "email_only": statusOk = c.isEmailOnly || !c.hasWhatsApp
+            case "todos": statusOk = c.activeTodoCount > 0
+            default: statusOk = true
+            }
+            if !tierOk || !statusOk { return false }
+            guard !q.isEmpty else { return true }
+            if c.displayName.lowercased().contains(q) { return true }
+            if c.primaryPhone.lowercased().contains(q) { return true }
+            if qDigits.count >= 4 && c.primaryPhone.filter(\.isNumber).contains(qDigits) { return true }
+            if c.primaryEmail.lowercased().contains(q) { return true }
+            if c.latestOrderNumber.lowercased().contains(q) { return true }
+            if c.notes.lowercased().contains(q) { return true }
+            if c.mediaBuyerLabel.lowercased().contains(q) { return true }
+            if c.tags.contains(where: { $0.lowercased().contains(q) }) { return true }
+            if c.storeDomains.contains(where: { $0.lowercased().contains(q) }) { return true }
+            return false
         }
     }
 
     var body: some View {
         VStack(spacing: 0) {
-            // Always-visible instant search bar (never collapses or hides under .inline nav bar on iOS 26/27)
+            // Always-visible instant search bar
             HStack(spacing: 8) {
                 HStack(spacing: 7) {
                     Image(systemName: "magnifyingglass")
                         .font(.subheadline)
                         .foregroundStyle(.secondary)
-                    TextField("搜索客户姓名、手机号、标签、备注或订单号", text: $search)
+                    TextField("搜索客户姓名、手机号、邮箱、订单号或标签", text: $search)
                         .font(.subheadline)
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
@@ -1131,7 +1160,14 @@ struct CustomersDirectoryView: View {
                         .buttonStyle(.plain)
                     }
                     Divider().frame(height: 18)
-                    ForEach([("ALL", "全部状态"), ("converted", "已成交"), ("abandoned", "弃单"), ("organic", "自然线索")], id: \.0) { code, label in
+                    ForEach([
+                        ("ALL", "全部客户"),
+                        ("converted", "已成交"),
+                        ("abandoned", "弃单"),
+                        ("exception", "物流异常"),
+                        ("email_only", "纯邮件线索"),
+                        ("todos", "有待办"),
+                    ], id: \.0) { code, label in
                         Button {
                             statusFilter = code
                         } label: {
@@ -1150,11 +1186,19 @@ struct CustomersDirectoryView: View {
             }
             Divider().opacity(0.45)
 
-            if filtered.isEmpty {
+            if appState.crmCustomersLoading && appState.crmCustomers.isEmpty {
+                VStack(spacing: 12) {
+                    ProgressView()
+                    Text("正在同步 V2 全渠道客户列表…")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else if filtered.isEmpty {
                 ContentUnavailableView {
                     Label(search.isEmpty ? "当前筛选下暂无客户" : "未找到匹配客户", systemImage: "person.crop.circle.badge.questionmark")
                 } description: {
-                    Text(search.isEmpty ? "调整等级或状态筛选后再试。" : "支持按姓名、手机号（含尾号）、标签、分组、备注或订单号搜索。")
+                    Text(search.isEmpty ? "调整等级或状态筛选后再试，或下拉刷新全量客户库。" : "支持按姓名、手机号（含尾号）、邮箱、订单号、标签或站点搜索。")
                 } actions: {
                     if !search.isEmpty || tierFilter != "ALL" || statusFilter != "ALL" {
                         Button("清空搜索与筛选") {
@@ -1164,73 +1208,193 @@ struct CustomersDirectoryView: View {
                         }
                         .buttonStyle(.borderedProminent)
                         .tint(WADeskTheme.primaryBlue)
+                    } else {
+                        Button("重新加载") {
+                            Task { await appState.refreshCRMCustomers(silent: false) }
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .tint(WADeskTheme.primaryBlue)
                     }
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
                 List(filtered) { customer in
-                    let h = appState.mockStore.health(for: customer)
-                    HStack(spacing: 10) {
-                        Button {
-                            selectedProfileChat = customer
-                        } label: {
-                            HStack(spacing: 10) {
-                                ChatAvatarView(chat: customer, size: 42)
-                                VStack(alignment: .leading, spacing: 3) {
-                                    HStack(spacing: 5) {
-                                        Text(customer.name).font(.subheadline.weight(.semibold)).foregroundStyle(.primary).lineLimit(1)
-                                        let t = customer.tier.isEmpty ? "D" : customer.tier
-                                        CustomerRankBadgeView(tier: t, size: .xs)
-                                        if let p = h.primary {
-                                            Text(p.label)
-                                                .font(.system(size: 10, weight: .semibold))
-                                                .foregroundStyle(WADeskTheme.primaryBlue)
-                                        }
-                                    }
-                                    Text("\(customer.phone) · \(customer.source)")
-                                        .font(.caption.monospacedDigit())
-                                        .foregroundStyle(.secondary)
-                                        .lineLimit(1)
-                                    if !customer.tags.isEmpty {
-                                        HStack(spacing: 4) {
-                                            ForEach(customer.tags.prefix(3), id: \.self) { tid in
-                                                CustomerTagPillView(tagId: tid, compact: true)
-                                            }
-                                            if customer.tags.count > 3 {
-                                                Text("+\(customer.tags.count - 3)")
-                                                    .font(.system(size: 10, weight: .semibold).monospacedDigit())
-                                                    .foregroundStyle(.secondary)
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                        .buttonStyle(.plain)
-
-                        Spacer()
-
-                        Button {
-                            appState.openChatFromPush(customer.chatId)
-                        } label: {
-                            Image(systemName: "message.fill")
-                                .font(.subheadline)
-                                .foregroundStyle(WADeskTheme.waGreen)
-                                .padding(8)
-                                .background(WADeskTheme.waGreen.opacity(0.12), in: Circle())
-                        }
-                        .buttonStyle(.plain)
-                    }
+                    directoryCustomerRow(customer)
                 }
                 .listStyle(.plain)
                 .scrollDismissesKeyboard(.interactively)
+                .refreshable {
+                    await appState.refreshCRMCustomers(silent: false)
+                }
             }
         }
-        .navigationTitle("客户列表 (\(filtered.count))")
+        .navigationTitle("客户列表 (\(filtered.count)/\(appState.crmCustomers.count))")
         .navigationBarTitleDisplayMode(.inline)
-        .sheet(item: $selectedProfileChat) { chat in
-            CustomerCardSheet(chat: chat)
+        .toolbar {
+            ToolbarItem(placement: .topBarTrailing) {
+                Button {
+                    Task { await appState.refreshCRMCustomers(silent: false) }
+                } label: {
+                    if appState.crmCustomersLoading {
+                        ProgressView().controlSize(.small)
+                    } else {
+                        Image(systemName: "arrow.clockwise")
+                            .font(.subheadline)
+                    }
+                }
+            }
         }
+        .task {
+            if appState.crmCustomers.isEmpty {
+                await appState.refreshCRMCustomers(silent: false)
+            } else {
+                await appState.refreshCRMCustomers(silent: true)
+            }
+        }
+        .sheet(item: $selectedCustomer) { item in
+            CustomerCardSheet(crmCustomerId: item.id, initialListItem: item)
+        }
+    }
+
+    private func directoryCustomerRow(_ customer: CRMCustomerListItem) -> some View {
+        let linkedChat = appState.findChatForCRMCustomer(
+            customerId: customer.id,
+            waChat: customer.waAvatarChat,
+            phone: customer.primaryPhone
+        )
+        return HStack(spacing: 10) {
+            Button {
+                selectedCustomer = customer
+            } label: {
+                HStack(alignment: .top, spacing: 10) {
+                    if let chat = linkedChat {
+                        ChatAvatarView(chat: chat, size: 42)
+                    } else {
+                        Circle()
+                            .fill((customer.isEmailOnly ? WADeskTheme.primaryBlue : WADeskTheme.waGreen).opacity(0.14))
+                            .frame(width: 42, height: 42)
+                            .overlay {
+                                Text(String(customer.displayName.prefix(1)).uppercased())
+                                    .font(.subheadline.bold())
+                                    .foregroundStyle(customer.isEmailOnly ? WADeskTheme.primaryBlue : WADeskTheme.waGreen)
+                            }
+                    }
+
+                    VStack(alignment: .leading, spacing: 3) {
+                        // Line 1: Name + Tier + Channel/Todo pills
+                        HStack(spacing: 5) {
+                            Text(customer.displayName)
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(.primary)
+                                .lineLimit(1)
+                            CustomerRankBadgeView(tier: customer.tier.isEmpty ? "D" : customer.tier, size: .xs)
+                            if customer.isEmailOnly || !customer.hasWhatsApp {
+                                Text("纯邮件")
+                                    .font(.system(size: 9, weight: .bold))
+                                    .foregroundStyle(WADeskTheme.primaryBlue)
+                                    .padding(.horizontal, 5)
+                                    .padding(.vertical, 1)
+                                    .background(WADeskTheme.primaryBlue.opacity(0.12), in: Capsule())
+                            }
+                            if customer.activeTodoCount > 0 {
+                                Text("待办 \(customer.activeTodoCount)")
+                                    .font(.system(size: 9, weight: .bold).monospacedDigit())
+                                    .foregroundStyle(.white)
+                                    .padding(.horizontal, 5)
+                                    .padding(.vertical, 1)
+                                    .background(WADeskTheme.dangerRed, in: Capsule())
+                            }
+                        }
+
+                        // Line 2: Orders / Spend / Latest order number / Exception badge
+                        if customer.paidCount > 0 || !customer.latestOrderNumber.isEmpty || !customer.badges.isEmpty {
+                            HStack(spacing: 5) {
+                                if customer.paidCount > 0 {
+                                    Text("成交 \(customer.paidCount) 单 · $\(customer.totalSpent)")
+                                        .font(.caption2.weight(.semibold).monospacedDigit())
+                                        .foregroundStyle(WADeskTheme.waGreen)
+                                }
+                                if !customer.latestOrderNumber.isEmpty {
+                                    Text(customer.latestOrderNumber)
+                                        .font(.caption2.monospaced())
+                                        .foregroundStyle(.secondary)
+                                        .lineLimit(1)
+                                }
+                                ForEach(customer.badges.prefix(2), id: \.self) { b in
+                                    Text(b.text)
+                                        .font(.system(size: 9, weight: .bold))
+                                        .foregroundStyle(b.kind == "exception" ? WADeskTheme.dangerRed : WADeskTheme.warningAmber)
+                                        .padding(.horizontal, 5)
+                                        .padding(.vertical, 1)
+                                        .background((b.kind == "exception" ? WADeskTheme.dangerRed : WADeskTheme.warningAmber).opacity(0.14), in: Capsule())
+                                }
+                            }
+                        }
+
+                        // Line 3: Contact + Media Buyer + Initiation
+                        let subParts = [
+                            customer.primaryPhone,
+                            customer.primaryEmail,
+                            customer.mediaBuyerLabel,
+                            customer.initiation?.shortLabel ?? "",
+                        ].filter { !$0.isEmpty }
+                        if !subParts.isEmpty {
+                            Text(subParts.joined(separator: " · "))
+                                .font(.caption2.monospacedDigit())
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                        }
+
+                        // Line 4: Tags (up to 3)
+                        if !customer.tags.isEmpty {
+                            HStack(spacing: 4) {
+                                ForEach(customer.tags.prefix(3), id: \.self) { tag in
+                                    Text(tag)
+                                        .font(.system(size: 10, weight: .medium))
+                                        .foregroundStyle(WADeskTheme.primaryBlue)
+                                        .padding(.horizontal, 6)
+                                        .padding(.vertical, 1)
+                                        .background(WADeskTheme.primaryBlue.opacity(0.1), in: Capsule())
+                                }
+                                if customer.tags.count > 3 {
+                                    Text("+\(customer.tags.count - 3)")
+                                        .font(.system(size: 10, weight: .semibold).monospacedDigit())
+                                        .foregroundStyle(.secondary)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            .buttonStyle(.plain)
+
+            Spacer(minLength: 4)
+
+            if let chat = linkedChat {
+                Button {
+                    appState.openChatFromPush(chat.chatId)
+                } label: {
+                    Image(systemName: "message.fill")
+                        .font(.subheadline)
+                        .foregroundStyle(WADeskTheme.waGreen)
+                        .padding(8)
+                        .background(WADeskTheme.waGreen.opacity(0.12), in: Circle())
+                }
+                .buttonStyle(.plain)
+            } else if !customer.primaryEmail.isEmpty {
+                Button {
+                    _ = appState.openEmailForCRMCustomer(customerId: customer.id, email: customer.primaryEmail)
+                } label: {
+                    Image(systemName: "envelope.fill")
+                        .font(.subheadline)
+                        .foregroundStyle(WADeskTheme.primaryBlue)
+                        .padding(8)
+                        .background(WADeskTheme.primaryBlue.opacity(0.12), in: Circle())
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .padding(.vertical, 2)
     }
 }
 

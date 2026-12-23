@@ -5,6 +5,10 @@ import UniformTypeIdentifiers
 
 // MARK: - Helpers for ISO Time & Quoted Email Splitting
 
+private struct NotifDossierTarget: Identifiable {
+    let id: String
+}
+
 private enum CRMTimeFormatter {
     static func shortLabel(_ iso: String) -> String {
         guard let d = DesktopDateHelper.parseDate(iso) else {
@@ -94,6 +98,7 @@ struct SystemNotificationsView: View {
     @State private var pendingApproveItem: CRMNotificationItem?
     @State private var showMarkAllReadConfirm = false
     @State private var isMarkingAll = false
+    @State private var dossierTarget: NotifDossierTarget?
 
     private var sourceItems: [CRMNotificationItem] {
         scope == .pending ? appState.crmNotificationsPending : appState.crmNotificationsAll
@@ -228,6 +233,9 @@ struct SystemNotificationsView: View {
         }
         .task(id: scope) {
             await appState.refreshNotifications(status: scope.rawValue)
+        }
+        .sheet(item: $dossierTarget) { target in
+            CustomerCardSheet(crmCustomerId: target.id)
         }
         .alert("确认审批客户升级？", isPresented: Binding(
             get: { pendingApproveItem != nil },
@@ -379,6 +387,17 @@ struct SystemNotificationsView: View {
                     }
                     .buttonStyle(.bordered)
                     .tint(WADeskTheme.waGreen)
+                    .controlSize(.small)
+                }
+
+                if !item.customerId.isEmpty {
+                    Button {
+                        dossierTarget = NotifDossierTarget(id: item.customerId)
+                    } label: {
+                        Label("档案", systemImage: "person.text.rectangle")
+                            .font(.caption.weight(.semibold))
+                    }
+                    .buttonStyle(.bordered)
                     .controlSize(.small)
                 }
 
@@ -1009,6 +1028,7 @@ struct EmailThreadDetailView: View {
     // Media preview presentations (Identifiable -> zero first-open black screen!)
     @State private var galleryPresentation: MediaGalleryPresentation?
     @State private var quickLookPresentation: MediaFilePresentation?
+    @State private var dossierTarget: NotifDossierTarget?
 
     // Reply composer state
     @State private var replyBody = ""
@@ -1183,6 +1203,9 @@ struct EmailThreadDetailView: View {
                      : "开启后系统将硬性拦截所有发往 \(th.customerEmail) 的外发邮件，防止误扰已退订客户。")
             }
         }
+        .sheet(item: $dossierTarget) { target in
+            CustomerCardSheet(crmCustomerId: target.id)
+        }
     }
 
     @ViewBuilder
@@ -1209,6 +1232,17 @@ struct EmailThreadDetailView: View {
                 }
 
                 Spacer()
+
+                if !th.customerId.isEmpty {
+                    Button {
+                        dossierTarget = NotifDossierTarget(id: th.customerId)
+                    } label: {
+                        Label("360 档案", systemImage: "person.text.rectangle")
+                            .font(.caption2.weight(.semibold))
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.mini)
+                }
 
                 if !th.waAvatarChat.isEmpty || !th.customerPhone.isEmpty {
                     Button {
