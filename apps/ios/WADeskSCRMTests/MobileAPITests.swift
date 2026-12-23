@@ -1488,4 +1488,54 @@ final class MobileAPITests: XCTestCase {
         cache.clearAll()
         XCTAssertEqual(cache.storageStats().messageCacheBytes, 0)
     }
+
+    @MainActor
+    func testOptimisticUnreadRecomputationAndUnifiedAppIconBadgeCount() {
+        let kc = KeychainStore(service: "com.lunhuiyan.wadesk.test.badge.\(UUID().uuidString)")
+        let session = StoredSession(token: "tok", site: "mango", username: "mango", displayName: "Mango", role: "agent")
+        let state = AppState(api: MobileAPIClient(), keychain: kc, snapshotCache: nil, initialSession: session)
+
+        let direct1 = ChatSummary(
+            chatId: "165052120330375@lid", customerId: "c1", account: "wa1",
+            name: "Buyer A", phone: "+13373227700", isGroup: false, unread: 0, pinned: false,
+            muted: false, archived: false, tags: [], tier: "S", status: "converted",
+            lastMessageText: "Hi", lastMessageSide: "in", lastMessageAt: 1000, avatarUrl: ""
+        )
+        let archivedUnread = ChatSummary(
+            chatId: "999999@lid", customerId: "c2", account: "wa1",
+            name: "Archived", phone: "+15550001111", isGroup: false, unread: 4, pinned: false,
+            muted: false, archived: true, tags: [], tier: "D", status: "organic",
+            lastMessageText: "Old", lastMessageSide: "in", lastMessageAt: 900, avatarUrl: ""
+        )
+        let grp1 = ChatSummary(
+            chatId: "120363999@g.us", customerId: "g1", account: "wa1",
+            name: "VIP Group", phone: "", isGroup: true, unread: 2, pinned: false,
+            muted: false, archived: false, tags: [], tier: "", status: "",
+            lastMessageText: "Shipped", lastMessageSide: "in", lastMessageAt: 1000, avatarUrl: ""
+        )
+        state.mockStore.hydrateOnlineChats(direct: [direct1], archived: [archivedUnread], groups: [grp1])
+        state.syncFromMockStore()
+        state.emailCounts = EmailCounts(all: 10, awaiting: 1, unread: 3, unreadMessages: 3, sent: 7, suppressed: 0, blocked: 0)
+        state.crmNotifPendingCount = 1
+        state.recomputeLocalUnreadCounts()
+
+        // Archived chats MUST NOT inflate directUnreadCount; badge sums direct + group + unread emails + pending notifs
+        XCTAssertEqual(state.directUnreadCount, 0)
+        XCTAssertEqual(state.groupUnreadCount, 2)
+        XCTAssertEqual(state.appIconBadgeCount, 6)
+
+        // Marking direct1 unread immediately bumps directUnreadCount=1 and appIconBadgeCount=7
+        state.mockStore.toggleUnread(chatId: direct1.chatId)
+        state.syncFromMockStore()
+        state.recomputeLocalUnreadCounts()
+        XCTAssertEqual(state.directUnreadCount, 1)
+        XCTAssertEqual(state.appIconBadgeCount, 7)
+
+        // Marking direct1 read immediately restores directUnreadCount=0 and appIconBadgeCount=6
+        state.mockStore.markRead(chatId: direct1.chatId)
+        state.syncFromMockStore()
+        state.recomputeLocalUnreadCounts()
+        XCTAssertEqual(state.directUnreadCount, 0)
+        XCTAssertEqual(state.appIconBadgeCount, 6)
+    }
 }

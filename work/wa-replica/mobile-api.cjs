@@ -431,6 +431,7 @@ function createMobileApi({ dir, siteId, site, waLink = null, apnsPush = null, no
         lastMessageAt: lastMsg ? lastMsg.timestampMs : parseStampMs(c.lastAt || c.lastActiveAt || c.updatedAt),
         messages: msgList,
         seenIds,
+        liveInboundSeqs: [],
       };
       chatByKey.set(chatKey, entry);
       if (cid) keyByWaChat.set(cid, chatKey);
@@ -485,6 +486,7 @@ function createMobileApi({ dir, siteId, site, waLink = null, apnsPush = null, no
               lastMessageAt: 0,
               messages: [],
               seenIds: new Set(),
+              liveInboundSeqs: [],
             };
             chatByKey.set(chatKey, entry);
             keyByWaChat.set(ev.chat, chatKey);
@@ -516,6 +518,7 @@ function createMobileApi({ dir, siteId, site, waLink = null, apnsPush = null, no
               entry.messages.push(nm);
               if (nm.side === 'in' && row.name === 'message.received') {
                 entry.unread += 1;
+                entry.liveInboundSeqs.push(Number(row.seq || 0));
               }
             }
             if (nm.type !== 'handoff' && nm.side !== 'sys' && nm.timestampMs >= entry.lastMessageAt) {
@@ -526,7 +529,7 @@ function createMobileApi({ dir, siteId, site, waLink = null, apnsPush = null, no
             }
           }
         }
-        // Overlay authoritative muted/pinned/archived flags from wa-<site>.db chat table when present.
+        // Overlay authoritative muted/pinned/archived/unread flags from wa store chat table when present.
         for (const entry of chatByKey.values()) {
           if (!entry.account || !entry.chatId) continue;
           const chatRow = await waLink.store.chat(entry.account, entry.chatId);
@@ -534,6 +537,17 @@ function createMobileApi({ dir, siteId, site, waLink = null, apnsPush = null, no
             if (chatRow.muted !== null && chatRow.muted !== undefined) entry.muted = Boolean(chatRow.muted);
             if (chatRow.archived !== null && chatRow.archived !== undefined) entry.archived = Boolean(chatRow.archived);
             if (chatRow.pinned !== null && chatRow.pinned !== undefined && !entry.pinned) entry.pinned = Boolean(chatRow.pinned);
+            if (chatRow.unread !== null && chatRow.unread !== undefined) {
+              const rawU = Math.trunc(Number(chatRow.unread) || 0);
+              const baseUnread = rawU < 0 ? 1 : rawU;
+              const ov = typeof waLink.getReadOverride === 'function'
+                ? waLink.getReadOverride(entry.account, entry.chatId)
+                : null;
+              const newerInbound = ov
+                ? entry.liveInboundSeqs.filter(s => s > ov.seq).length
+                : entry.liveInboundSeqs.length;
+              entry.unread = baseUnread + newerInbound;
+            }
           }
         }
       } catch (err) {
@@ -726,6 +740,13 @@ function createMobileApi({ dir, siteId, site, waLink = null, apnsPush = null, no
       if (patch.pinned !== undefined) updated.pinned = Boolean(patch.pinned);
       if (patch.archived !== undefined) updated.archived = Boolean(patch.archived);
       if (patch.blocked !== undefined) updated.blocked = Boolean(patch.blocked);
+      let patchedUnreadValue = null;
+      if (patch.unread !== undefined) {
+        patchedUnreadValue = typeof patch.unread === 'boolean'
+          ? (patch.unread ? 1 : 0)
+          : Math.max(0, Math.trunc(Number(patch.unread) || 0));
+        updated.unread = patchedUnreadValue;
+      }
       if (patch.language !== undefined) updated.language = String(patch.language || '').trim().slice(0, 60);
       if (patch.country !== undefined) updated.country = String(patch.country || '').trim().slice(0, 60);
       if (patch.source !== undefined) updated.source = String(patch.source || '').trim().slice(0, 60);
@@ -956,6 +977,14 @@ function createMobileApi({ dir, siteId, site, waLink = null, apnsPush = null, no
 
       try {
         const saved = await site.writeDocInternal({ baseVersion, set: setPayload, by: user.username });
+        if (patchedUnreadValue !== null && waLink?.store && typeof waLink.store.setChatUnread === 'function' && updated.account && updated.waChat) {
+          try {
+            await waLink.store.setChatUnread(updated.account, updated.waChat, patchedUnreadValue);
+            if (typeof waLink.recordReadOverride === 'function') {
+              waLink.recordReadOverride(updated.account, updated.waChat, patchedUnreadValue, await waLink.store.lastEvent());
+            }
+          } catch {}
+        }
         syncSiteCustomers({ dir, siteId, customers: [updated], actorName });
         const customerTasks = tasks.filter(isThisCustomerTask);
         return { version: saved.version, customer: updated, tasks: customerTasks, orders: updated.orders || [] };

@@ -230,6 +230,27 @@ final class AppState {
         return crmTodosActive.count + overdue + today + recontact
     }
 
+    /// Unified iOS Home Screen App Icon badge: unread WA chats (direct + group) + unread emails + pending CRM system notifications.
+    var appIconBadgeCount: Int {
+        max(0, directUnreadCount + groupUnreadCount + emailCounts.unread + crmNotifPendingCount)
+    }
+
+    func recomputeLocalUnreadCounts() {
+        directUnreadCount = mockStore.allDirectUnfiltered()
+            .filter { !$0.archived }
+            .reduce(0) { $0 + max(0, $1.unread) }
+        groupUnreadCount = mockStore.listGroups()
+            .filter { !$0.archived }
+            .reduce(0) { $0 + max(0, $1.unread) }
+    }
+
+    func syncAppIconBadge() {
+        let target = session == nil ? 0 : appIconBadgeCount
+        Task {
+            try? await UNUserNotificationCenter.current().setBadgeCount(target)
+        }
+    }
+
     func showToast(_ message: String) {
         toastMessage = message
         Task {
@@ -387,10 +408,7 @@ final class AppState {
             persistColdStartSnapshot()
         }
 
-        let totalUnread = directUnreadCount + groupUnreadCount
-        Task {
-            try? await UNUserNotificationCenter.current().setBadgeCount(totalUnread)
-        }
+        syncAppIconBadge()
     }
 
     /// Stage 2 background warmup: archived chats, CRM workspace metadata, scripts/materials, catalog, notifications, emails, V2 todos & customers.
@@ -411,6 +429,7 @@ final class AppState {
         _ = await (wsTask, catTask, notifTask, emailTask, todosTask, custsTask)
         syncFromMockStore()
         persistColdStartSnapshot()
+        syncAppIconBadge()
     }
 
     private func restoreColdStartSnapshot(for session: StoredSession) {
@@ -747,6 +766,7 @@ final class AppState {
         activeChatsRefreshTask = nil
         selectedTab = 0
         storeRevision &+= 1
+        syncAppIconBadge()
     }
 
     private func fetchChatsBundle(search: String, timeout: TimeInterval) async throws -> FetchedChatsBundle {
@@ -782,10 +802,7 @@ final class AppState {
 
         // Update app icon badge asynchronously off the pull-to-refresh critical path
         // so UIRefreshControl never stays suspended on SpringBoard XPC after List mutates.
-        let totalUnread = bundle.direct.directUnreadCount + bundle.groups.groupUnreadCount
-        Task {
-            try? await UNUserNotificationCenter.current().setBadgeCount(totalUnread)
-        }
+        syncAppIconBadge()
     }
 
     private static func isCancellationError(_ error: Error) -> Bool {
@@ -1170,11 +1187,34 @@ final class AppState {
     func toggleUnread(chatId: String) {
         guard let chat = chatById(chatId) else { return }
         let nextUnread = chat.unread == 0
+        let unreadNum = nextUnread ? 1 : 0
         mockStore.toggleUnread(chatId: chatId)
         syncFromMockStore()
+        recomputeLocalUnreadCounts()
+        syncAppIconBadge()
+        persistColdStartSnapshot()
         Task {
-            try? await api.markRead(account: chat.account, chatId: chat.chatId, unread: nextUnread)
+            var waSynced = false
+            do {
+                try await api.markRead(account: chat.account, chatId: chat.chatId, unread: nextUnread)
+                waSynced = true
+            } catch {
+                waSynced = false
+            }
+            var docSynced = false
+            do {
+                try await api.patchCustomer(chatId: chat.chatId, unread: unreadNum)
+                docSynced = true
+            } catch {
+                docSynced = false
+            }
+            if !waSynced && !docSynced {
+                showToast(nextUnread ? "设为未读同步失败" : "标为已读同步失败")
+            } else if !waSynced && docSynced {
+                showToast(nextUnread ? "已标为未读（仅 SCRM 本地）" : "已标为已读（仅 SCRM 本地）")
+            }
             await refreshAllChats()
+            syncAppIconBadge()
         }
     }
 
@@ -1226,9 +1266,14 @@ final class AppState {
         guard let chat = chatById(chatId), chat.unread > 0 else { return }
         mockStore.markRead(chatId: chatId)
         syncFromMockStore()
+        recomputeLocalUnreadCounts()
+        syncAppIconBadge()
+        persistColdStartSnapshot()
         Task {
-            try? await api.markRead(account: chat.account, chatId: chat.chatId, unread: false)
+            _ = try? await api.markRead(account: chat.account, chatId: chat.chatId, unread: false)
+            _ = try? await api.patchCustomer(chatId: chat.chatId, unread: 0)
             await refreshAllChats()
+            syncAppIconBadge()
         }
     }
 
@@ -1419,6 +1464,7 @@ final class AppState {
                 crmNotificationsPending = res.items
             }
             crmNotifError = nil
+            syncAppIconBadge()
         } catch let MobileAPIError.httpStatus(code, _) where code == 401 {
             await logout()
         } catch {
@@ -1434,6 +1480,7 @@ final class AppState {
             let res = try await api.actOnNotification(id: id, action: action)
             crmNotificationsPending.removeAll { $0.id == id }
             crmNotifPendingCount = max(0, crmNotifPendingCount - 1)
+            syncAppIconBadge()
             if action == "approve", let up = res.upgraded, let to = up.toTier, !to.isEmpty {
                 showToast("已审批升级至 \(to) 级")
             } else if action == "dismiss" {
@@ -1483,6 +1530,7 @@ final class AppState {
             }
             emailGlobalPolicy = res.globalPolicy
             emailError = nil
+            syncAppIconBadge()
         } catch let MobileAPIError.httpStatus(code, _) where code == 401 {
             await logout()
         } catch {
@@ -1527,6 +1575,7 @@ final class AppState {
             }
             emailGlobalPolicy = res.globalPolicy
             emailError = nil
+            syncAppIconBadge()
         case let .failure(error):
             if case let MobileAPIError.httpStatus(code, _) = error, code == 401 {
                 await logout()
@@ -1609,6 +1658,7 @@ final class AppState {
         let granted = (try? await center.requestAuthorization(options: [.alert, .badge, .sound])) ?? false
         if granted {
             UIApplication.shared.registerForRemoteNotifications()
+            syncAppIconBadge()
         }
     }
 

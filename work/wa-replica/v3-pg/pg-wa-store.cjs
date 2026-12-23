@@ -322,7 +322,9 @@ function createPgWaStore({
     async setChatUnread(account, chat, unread) {
       return withWsTx(async (c, uid) => {
         await c.query(
-          `UPDATE v3_wa_chats SET unread = $4 WHERE workspace_uid = $1 AND account_id = $2 AND chat_id = $3`,
+          `INSERT INTO v3_wa_chats (workspace_uid, account_id, chat_id, stamp, imported, unread)
+           VALUES ($1, $2, $3, 0, TRUE, $4)
+           ON CONFLICT (workspace_uid, account_id, chat_id) DO UPDATE SET unread = EXCLUDED.unread`,
           [uid, cleanPgText(account), cleanPgText(chat), Math.max(0, Math.trunc(Number(unread) || 0))]
         );
       });

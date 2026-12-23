@@ -310,6 +310,12 @@ function normalizeAdReferral(raw) {
   return Object.keys(out).length ? out : null;
 }
 
+function normalizeOpenWaUnread(raw) {
+  const n = Math.trunc(Number(raw) || 0);
+  if (n < 0) return 1; // WhatsApp Web / OpenWA uses -1 sentinel for manually marked unread
+  return n;
+}
+
 // One stored delivery in this project's own form, or null when the page has no use for it.
 function present({ seq, account, name, at, body }) {
   const d = JSON.parse(body);
@@ -318,7 +324,7 @@ function present({ seq, account, name, at, body }) {
     const chat = String(d.chatId || '');
     const isGroup = Boolean(d.isGroup) || isGroupChatId(chat);
     const ts = Number(d.timestamp) || 0;
-    const unread = Number(d.unread) || 0;
+    const unread = normalizeOpenWaUnread(d.unread);
     // Empty 1:1 chat shells (timestamp=0, unread=0, e.g. materialized in WhatsApp Web by check-number/contact lookups)
     // must never be delivered to browsers (including older unrefreshed tabs).
     if (!isGroup && ts <= 0 && unread === 0) return null;
@@ -525,7 +531,10 @@ function openStore(file, now) {
     setChatPinned: (account, chat, pinned) => db.prepare('UPDATE chat SET pinned = ? WHERE account = ? AND chat = ?').run(pinned ? 1 : 0, account, chat),
     setChatArchived: (account, chat, archived) => db.prepare('UPDATE chat SET archived = ? WHERE account = ? AND chat = ?').run(archived ? 1 : 0, account, chat),
     setChatMuted: (account, chat, muted) => db.prepare('UPDATE chat SET muted = ? WHERE account = ? AND chat = ?').run(muted ? 1 : 0, account, chat),
-    setChatUnread: (account, chat, unread) => db.prepare('UPDATE chat SET unread = ? WHERE account = ? AND chat = ?').run(Math.max(0, Math.trunc(Number(unread) || 0)), account, chat),
+    setChatUnread: (account, chat, unread) => db.prepare(
+      'INSERT INTO chat (account, chat, stamp, imported, unread) VALUES (?, ?, 0, 1, ?) '
+      + 'ON CONFLICT(account, chat) DO UPDATE SET unread = excluded.unread'
+    ).run(account, chat, Math.max(0, Math.trunc(Number(unread) || 0))),
     deleteChatRow: (account, chat) => db.prepare('DELETE FROM chat WHERE account = ? AND chat = ?').run(account, chat),
     pinnedChats: account => db.prepare('SELECT chat FROM chat WHERE account = ? AND pinned = 1').all(account).map(r => r.chat),
     archivedChats: account => db.prepare('SELECT chat FROM chat WHERE account = ? AND archived = 1').all(account).map(r => r.chat),
@@ -633,6 +642,15 @@ function create({ dir, siteId, site, apnsPush = null, now = () => Date.now(), sy
     : openStore(path.join(dir, `wa-${siteId}.db`), now);
   const waiting = new Set();
   const wake = () => { for (const release of [...waiting]) release(); };
+  const readOverrides = new Map();
+  const recordReadOverride = (account, chat, unread, seq) => {
+    if (!account || !chat) return;
+    readOverrides.set(`${account}|${chat}`, {
+      unread: Math.max(0, Math.trunc(Number(unread) || 0)),
+      seq: Math.max(0, Number(seq) || 0),
+    });
+  };
+  const getReadOverride = (account, chat) => (account && chat ? (readOverrides.get(`${account}|${chat}`) || null) : null);
   const scanTimers = new Map();
   const clearScanTimer = account => {
     const timer = scanTimers.get(account);
@@ -1386,9 +1404,15 @@ function create({ dir, siteId, site, apnsPush = null, now = () => Date.now(), sy
               : String(data.pushName || data.notifyName || data.senderName || (vm.isMasked ? '新客户消息' : (data.senderPhone || '新客户消息')));
             if (vm.isMasked && !isGroup && /\d{6,}/.test(title)) title = piiGuard.maskPhone(title);
             const subtitle = isGroup ? String(data.pushName || data.notifyName || data.senderName || '') : '';
-            const unreadMap = await Promise.resolve().then(() => store.unreadChats(row.id)).catch(() => ({}));
-            const unreadSum = Object.values(unreadMap || {}).reduce((acc, n) => acc + Math.max(0, Number(n) || 0), 0);
-            const badge = Math.max(1, unreadSum + (unreadMap && unreadMap[msgChat] ? 0 : 1));
+            const allAccs = await Promise.resolve().then(() => store.accounts()).catch(() => [row]);
+            let unreadSum = 0;
+            for (const acc of (Array.isArray(allAccs) && allAccs.length ? allAccs : [row])) {
+              const map = await Promise.resolve().then(() => store.unreadChats(acc.id)).catch(() => ({}));
+              for (const cnt of Object.values(map || {})) {
+                unreadSum += Math.max(0, Number(cnt) || 0);
+              }
+            }
+            const badge = Math.max(1, unreadSum + 1);
             await apnsPush.notifyIncomingMessage({
               siteId,
               account: row.id,
@@ -2331,7 +2355,10 @@ function create({ dir, siteId, site, apnsPush = null, now = () => Date.now(), sy
       const answer = await ask(config, 'POST', `/api/sessions/${row.session}/chats/${endpoint}`, { chatId: chat });
       if (answer.status === 200 || answer.status === 201) {
         const synced = answer.body?.success !== false;
-        if (synced) await store.setChatUnread(row.id, chat, unread ? 1 : 0);
+        if (synced) {
+          await store.setChatUnread(row.id, chat, unread ? 1 : 0);
+          recordReadOverride(row.id, chat, unread ? 1 : 0, await store.lastEvent());
+        }
         console.log(`wa read ok account=${row.id} unread=${unread ? 1 : 0} synced=${synced ? 1 : 0}`);
         return { ok: true, unread, synced };
       }
@@ -2440,7 +2467,7 @@ function create({ dir, siteId, site, apnsPush = null, now = () => Date.now(), sy
                 const exp = Number(chat.muteExpiration) || 0;
                 if (exp > 0) liveMuteExp[id] = exp;
               }
-              const u = Math.max(0, Math.trunc(Number(chat.unreadCount) || 0));
+              const u = normalizeOpenWaUnread(chat.unreadCount);
               if (u > 0) liveUnread[id] = u;
             }
             await store.reconcileAccountStates(row.id, { pinnedIds: livePinned, archivedIds: liveArchived, mutedIds: liveMuted, unreadMap: liveUnread });
@@ -2994,7 +3021,7 @@ function create({ dir, siteId, site, apnsPush = null, now = () => Date.now(), sy
         const pinned = chat.pinned ? 1 : 0;
         const archived = chat.archived ? 1 : 0;
         const muted = chat.muted ? 1 : 0;
-        const unread = Math.max(0, Math.trunc(Number(chat.unreadCount) || 0));
+        const unread = normalizeOpenWaUnread(chat.unreadCount);
         // Skip brand-new 1:1 empty chat shells before querying history/contacts (WhatsApp Web's Store.Chat
         // materializes timestamp=0, unread=0 shells after read-only check-number/profile lookups).
         if (!isGroup && !known?.imported && stamp <= 0 && unread === 0 && !chat.lastMessage) continue;
@@ -3178,7 +3205,7 @@ function create({ dir, siteId, site, apnsPush = null, now = () => Date.now(), sy
     waiting.add(fn);
     return () => waiting.delete(fn);
   };
-  return { handle, store, subscribeWake, sync: syncAccount, deepSync: deepSyncAccount, sweepIdleQr, drain, close: () => { drain(); for (const timer of scanTimers.values()) clearTimeout(timer); scanTimers.clear(); store.close(); } };
+  return { handle, store, subscribeWake, recordReadOverride, getReadOverride, sync: syncAccount, deepSync: deepSyncAccount, sweepIdleQr, drain, close: () => { drain(); for (const timer of scanTimers.values()) clearTimeout(timer); scanTimers.clear(); store.close(); } };
 }
 
 module.exports = { create, loadConfig, present, signed, mediaKind, sendForm, EVENTS, STATES };

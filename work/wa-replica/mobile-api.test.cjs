@@ -751,3 +751,162 @@ test('Mobile version API enforces 11:00-13:00 Asia/Shanghai force-update window 
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('Manual mark-unread preserves OpenWA unreadCount=-1 sentinel, overlays chatRow.unread, and syncs PATCH unread + APNs badge', async () => {
+  const dir = makeTempDir('wa-unread-parity-');
+  const { privateKeyPem } = makeEcP256Pem();
+  const p8Path = path.join(dir, 'apns-key.p8');
+  const hookSecret = 'u'.repeat(40);
+  fs.writeFileSync(p8Path, privateKeyPem);
+  fs.writeFileSync(path.join(dir, 'apns.env'), [
+    'APNS_KEY_ID=K123456789',
+    'APNS_TEAM_ID=T987654321',
+    'APNS_BUNDLE_ID=com.lunhuiyan.wadesk',
+    `APNS_KEY_PATH=${p8Path}`,
+  ].join('\n'));
+
+  // Fake OpenWA server that mirrors real WhatsApp Web behavior: /chats/unread sets unreadCount = -1!
+  let fakeUnreadCount = 0;
+  const fakeOpenWa = http.createServer((req, res) => {
+    const chunks = [];
+    req.on('data', c => chunks.push(c));
+    req.on('end', () => {
+      const urlPath = new URL(req.url, 'http://localhost').pathname;
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      if (urlPath.endsWith('/chats/unread')) {
+        fakeUnreadCount = -1;
+        return res.end(JSON.stringify({ success: true }));
+      }
+      if (urlPath.endsWith('/chats/read')) {
+        fakeUnreadCount = 0;
+        return res.end(JSON.stringify({ success: true }));
+      }
+      if (urlPath.endsWith('/chats')) {
+        return res.end(JSON.stringify([
+          { id: '165052120330375@lid', name: 'Buyer A', unreadCount: fakeUnreadCount, pinned: false, archived: false, muted: false, timestamp: 1797989103 },
+        ]));
+      }
+      return res.end(JSON.stringify([]));
+    });
+  });
+  await new Promise(r => fakeOpenWa.listen(0, '127.0.0.1', r));
+  const openwaPort = fakeOpenWa.address().port;
+
+  fs.writeFileSync(path.join(dir, 'openwa-mango.env'), [
+    `OPENWA_BASE_URL=http://127.0.0.1:${openwaPort}`,
+    'OPENWA_API_KEY=test-api-key',
+    'OPENWA_HOOK_URL=http://127.0.0.1:8080/api/wa/hook',
+    `OPENWA_HOOK_SECRET=${hookSecret}`,
+  ].join('\n'));
+
+  const apnsCalls = [];
+  const apns = createApnsService({
+    dir,
+    transport: {
+      async send(req) {
+        apnsCalls.push(req);
+        return { status: 200, reason: '' };
+      },
+      close() {},
+    },
+  });
+  const site = siteApi.create({ dir, siteId: 'mango' });
+  await site.auth.createUser({ username: 'mango', name: 'Mango', role: 'agent', site: 'mango', password: 'Password123', mustChange: false });
+  await site.writeDocInternal({
+    baseVersion: 0,
+    by: 'mango',
+    set: {
+      waCursor: 0,
+      accounts: [{ id: 'wa1', name: 'Main WA', phone: '13142247402' }],
+      'customers/c1': { id: 'c1', waChat: '165052120330375@lid', account: 'wa1', name: 'Buyer A', phone: '+13373227700', unread: 0 },
+      'messages/c1': [{ id: 'm0', waId: 'wa_m0', side: 'in', text: 'Hi', ts: 1700000001000 }],
+      tasks: [],
+    },
+  });
+
+  const waLink = openwaLink.create({ dir, siteId: 'mango', site, apnsPush: apns, sync: { every: 0, pause: 0, delay: 0 } });
+  await waLink.store.addAccount('wa1', 'sess_1', 'hook_1', '1');
+  await waLink.store.keepChat('wa1', '165052120330375@lid', 1797989103, true, false, false, false, 0);
+  const mobile = createMobileApi({ dir, siteId: 'mango', site, waLink, apnsPush: apns });
+
+  const server = http.createServer(async (req, res) => {
+    const pathname = decodeURIComponent(new URL(req.url, 'http://localhost').pathname);
+    if (mobile.isMobileRoute(pathname)) return mobile.handle(req, res, pathname);
+    if (pathname.startsWith('/api/wa/')) return waLink.handle(req, res, pathname);
+    return site.handle(req, res, pathname);
+  });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+
+  try {
+    const login = await httpReq(server, 'POST', '/api/mobile/auth/login', { body: { username: 'mango', password: 'Password123' } });
+    const authHeaders = { Authorization: `Bearer ${login.json.token}` };
+    await httpReq(server, 'POST', '/api/mobile/push/register', { headers: authHeaders, body: { deviceToken: 'd'.repeat(64), environment: 'production' } });
+
+    // 1. Mark unread via POST /api/wa/read -> OpenWA sets unreadCount=-1, chat row becomes 1, mobile chats returns unread=1 & directUnreadCount=1
+    const markU = await httpReq(server, 'POST', '/api/wa/read', {
+      headers: authHeaders,
+      body: { account: 'wa1', chat: '165052120330375@lid', unread: true },
+    });
+    assert.equal(markU.status, 200);
+    assert.equal(markU.json.unread, true);
+
+    const afterMark = await httpReq(server, 'GET', '/api/mobile/chats?tab=all', { headers: authHeaders });
+    assert.equal(afterMark.json.directUnreadCount, 1);
+    assert.equal(afterMark.json.chats[0].unread, 1);
+
+    // 2. Live reconcile GET /api/wa/pins?live=1 sees OpenWA unreadCount=-1 -> MUST keep unread=1 (NOT wipe to 0!)
+    const statesRes = await httpReq(server, 'GET', '/api/wa/pins?live=1', { headers: authHeaders });
+    assert.equal(statesRes.status, 200);
+    assert.equal(statesRes.json.states.wa1.unread['165052120330375@lid'], 1);
+
+    const afterLiveSync = await httpReq(server, 'GET', '/api/mobile/chats?tab=all', { headers: authHeaders });
+    assert.equal(afterLiveSync.json.directUnreadCount, 1);
+    assert.equal(afterLiveSync.json.chats[0].unread, 1);
+
+    // 3. Incoming live message webhook increments chat.unread (1 -> 2) and sends APNs with badge=2
+    const hookBody = JSON.stringify({
+      event: 'message.received',
+      sessionId: 'sess_1',
+      idempotencyKey: 'evt_badge_2',
+      timestamp: new Date(1797989200000).toISOString(),
+      data: { id: 'wa_msg_2', chatId: '165052120330375@lid', from: '165052120330375@lid', fromMe: false, pushName: 'Buyer A', type: 'chat', body: 'Hello again' },
+    });
+    const sig = 'sha256=' + crypto.createHmac('sha256', hookSecret).update(hookBody).digest('hex');
+    const hookRes = await httpReq(server, 'POST', '/api/wa/hook', { headers: { 'Content-Type': 'application/json', 'x-openwa-signature': sig }, body: hookBody });
+    assert.equal(hookRes.status, 200);
+    await new Promise(r => setTimeout(r, 100));
+    assert.equal(apnsCalls.length, 1);
+    assert.equal(apnsCalls[0].body.aps.badge, 2, 'APNs badge must reflect incremented total unread count');
+
+    // 4. Mark read via POST /api/wa/read -> clears unread back to 0 even before PC Web advances waCursor
+    const markR = await httpReq(server, 'POST', '/api/wa/read', {
+      headers: authHeaders,
+      body: { account: 'wa1', chat: '165052120330375@lid', unread: false },
+    });
+    assert.equal(markR.status, 200);
+    const afterRead = await httpReq(server, 'GET', '/api/mobile/chats?tab=all', { headers: authHeaders });
+    assert.equal(afterRead.json.directUnreadCount, 0);
+    assert.equal(afterRead.json.chats[0].unread, 0);
+
+    // 5. Offline/local fallback: PATCH /api/mobile/customers/:id { unread: 1 } updates BOTH site doc and wa store chat row
+    const patchU = await httpReq(server, 'PATCH', '/api/mobile/customers/165052120330375%40lid', {
+      headers: authHeaders,
+      body: { unread: 1 },
+    });
+    assert.equal(patchU.status, 200);
+    assert.equal(patchU.json.customer.unread, 1);
+    const afterPatch = await httpReq(server, 'GET', '/api/mobile/chats?tab=all', { headers: authHeaders });
+    assert.equal(afterPatch.json.directUnreadCount, 1);
+    assert.equal(afterPatch.json.chats[0].unread, 1);
+  } finally {
+    mobile.close();
+    waLink.close();
+    site.close();
+    apns.close();
+    server.closeAllConnections?.();
+    fakeOpenWa.closeAllConnections?.();
+    await new Promise(r => server.close(r));
+    await new Promise(r => fakeOpenWa.close(r));
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

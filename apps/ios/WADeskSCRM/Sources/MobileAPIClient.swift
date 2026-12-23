@@ -540,6 +540,7 @@ public actor MobileAPIClient {
         pinned: Bool? = nil,
         archived: Bool? = nil,
         blocked: Bool? = nil,
+        unread: Int? = nil,
         language: String? = nil,
         country: String? = nil,
         source: String? = nil,
@@ -573,6 +574,7 @@ public actor MobileAPIClient {
             let pinned: Bool?
             let archived: Bool?
             let blocked: Bool?
+            let unread: Int?
             let language: String?
             let country: String?
             let source: String?
@@ -603,7 +605,7 @@ public actor MobileAPIClient {
             path: "/api/mobile/customers/\(encoded)",
             body: Payload(
                 name: name, tier: tier, status: status, tags: tags, groups: groups,
-                notes: notes, star: star, pinned: pinned, archived: archived, blocked: blocked,
+                notes: notes, star: star, pinned: pinned, archived: archived, blocked: blocked, unread: unread,
                 language: language, country: country, source: source, campaign: campaign, aiPersona: aiPersona,
                 addTask: taskAdd, toggleTaskId: toggleTaskId,
                 postponeTaskId: postponeTaskId, postponeDue: postponeDue,

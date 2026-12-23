@@ -14,6 +14,7 @@ struct WADeskSCRMApp: App {
                     await appState.bootstrap()
                 }
                 .onChange(of: scenePhase) { _, phase in
+                    appState.syncAppIconBadge()
                     if phase == .active {
                         Task {
                             await appState.refreshVersionStatus()
