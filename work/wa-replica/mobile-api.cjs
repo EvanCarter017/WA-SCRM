@@ -105,6 +105,47 @@ function compareSemver(a, b) {
   return 0;
 }
 
+function parseWindowMinutes(hhmm) {
+  const m = String(hhmm || '').trim().match(/^(\d{1,2}):(\d{2})$/);
+  if (!m) return null;
+  const h = Number.parseInt(m[1], 10);
+  const min = Number.parseInt(m[2], 10);
+  if (!Number.isInteger(h) || !Number.isInteger(min) || h < 0 || h > 23 || min < 0 || min > 59) return null;
+  return h * 60 + min;
+}
+
+function isWithinForceUpdateWindow({ nowMs = Date.now(), startHHMM = '', endHHMM = '', tzOffsetMinutes = 480 } = {}) {
+  const startMin = parseWindowMinutes(startHHMM);
+  const endMin = parseWindowMinutes(endHHMM);
+  if (startMin === null || endMin === null || startMin === endMin) return true;
+  const offset = Number.isFinite(Number(tzOffsetMinutes)) ? Number(tzOffsetMinutes) : 480;
+  const shifted = new Date(Number(nowMs) + offset * 60 * 1000);
+  const minuteOfDay = shifted.getUTCHours() * 60 + shifted.getUTCMinutes();
+  if (startMin < endMin) {
+    return minuteOfDay >= startMin && minuteOfDay < endMin;
+  }
+  return minuteOfDay >= startMin || minuteOfDay < endMin;
+}
+
+function readPublishSecret(dir) {
+  const fromEnv = String(process.env.WA_SCRM_MOBILE_PUBLISH_SECRET || '').trim();
+  if (fromEnv) return fromEnv;
+  const secretFile = path.join(dir, 'mobile-publish.secret');
+  if (fs.existsSync(secretFile)) {
+    try {
+      return fs.readFileSync(secretFile, 'utf8').trim();
+    } catch {}
+  }
+  return '';
+}
+
+function constantTimeTokenMatch(provided, expected) {
+  const a = Buffer.from(String(provided || ''), 'utf8');
+  const b = Buffer.from(String(expected || ''), 'utf8');
+  if (!a.length || a.length !== b.length) return false;
+  return crypto.timingSafeEqual(a, b);
+}
+
 function readVersionManifest(dir, platform = 'ios') {
   const cleanPlatform = platform === 'android' ? 'android' : 'ios';
   const manifestPath = path.join(dir, 'mobile-version.json');
@@ -118,10 +159,74 @@ function readVersionManifest(dir, platform = 'ios') {
   const latestVersion = String(process.env.WA_SCRM_MOBILE_LATEST_VERSION || fileData?.latestVersion || '0.1.0').trim();
   const minSupportedVersion = String(process.env.WA_SCRM_MOBILE_MIN_VERSION || fileData?.minSupportedVersion || '0.1.0').trim();
   const buildNumber = Number(process.env.WA_SCRM_MOBILE_BUILD_NUMBER || fileData?.buildNumber || 1) || 1;
+  const rawMinBuild = process.env.WA_SCRM_MOBILE_MIN_BUILD ?? fileData?.minSupportedBuild ?? 0;
+  const minSupportedBuild = Math.max(0, Number.parseInt(String(rawMinBuild || 0), 10) || 0);
+  const forceWindowStart = String(process.env.WA_SCRM_MOBILE_FORCE_WINDOW_START ?? fileData?.forceWindowStart ?? '').trim();
+  const forceWindowEnd = String(process.env.WA_SCRM_MOBILE_FORCE_WINDOW_END ?? fileData?.forceWindowEnd ?? '').trim();
+  const rawTzOffset = process.env.WA_SCRM_MOBILE_FORCE_WINDOW_TZ_OFFSET ?? fileData?.forceWindowTzOffsetMinutes ?? 480;
+  const forceWindowTzOffsetMinutes = Number.isFinite(Number(rawTzOffset)) ? Number(rawTzOffset) : 480;
   const releaseNotes = String(process.env.WA_SCRM_MOBILE_RELEASE_NOTES || fileData?.releaseNotes || '').trim();
   const installUrl = String(process.env.WA_SCRM_MOBILE_INSTALL_URL || fileData?.installUrl || '').trim();
   const updatedAt = String(fileData?.updatedAt || '');
-  return { platform: cleanPlatform, latestVersion, minSupportedVersion, buildNumber, releaseNotes, installUrl, updatedAt };
+  return {
+    platform: cleanPlatform,
+    latestVersion,
+    minSupportedVersion,
+    buildNumber,
+    minSupportedBuild,
+    forceWindowStart,
+    forceWindowEnd,
+    forceWindowTzOffsetMinutes,
+    releaseNotes,
+    installUrl,
+    updatedAt,
+  };
+}
+
+function writeVersionManifest(dir, platform, patch, nowMs = Date.now()) {
+  const cleanPlatform = platform === 'android' ? 'android' : 'ios';
+  const manifestPath = path.join(dir, 'mobile-version.json');
+  let root = {};
+  if (fs.existsSync(manifestPath)) {
+    try {
+      const parsed = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        root = parsed.ios || parsed.android ? { ...parsed } : { ios: parsed };
+      }
+    } catch {}
+  }
+  const prev = (root[cleanPlatform] && typeof root[cleanPlatform] === 'object') ? root[cleanPlatform] : {};
+  const latestVersion = String(patch.latestVersion || prev.latestVersion || '0.1.0').trim().slice(0, 32);
+  const minSupportedVersion = String(patch.minSupportedVersion || prev.minSupportedVersion || latestVersion).trim().slice(0, 32);
+  const buildNumber = Math.max(1, Number.parseInt(String(patch.buildNumber ?? prev.buildNumber ?? 1), 10) || 1);
+  const minSupportedBuild = Math.max(0, Number.parseInt(String(patch.minSupportedBuild ?? buildNumber), 10) || 0);
+  const forceWindowStart = String(patch.forceWindowStart ?? prev.forceWindowStart ?? '11:00').trim();
+  const forceWindowEnd = String(patch.forceWindowEnd ?? prev.forceWindowEnd ?? '13:00').trim();
+  const forceWindowTzOffsetMinutes = Number.isFinite(Number(patch.forceWindowTzOffsetMinutes ?? prev.forceWindowTzOffsetMinutes))
+    ? Number(patch.forceWindowTzOffsetMinutes ?? prev.forceWindowTzOffsetMinutes)
+    : 480;
+  const releaseNotes = String(patch.releaseNotes ?? prev.releaseNotes ?? '').trim().slice(0, 1000);
+  const installUrl = String(patch.installUrl ?? prev.installUrl ?? 'itms-beta://').trim().slice(0, 512);
+  const updatedAt = new Date(Number(nowMs)).toISOString();
+
+  const nextEntry = {
+    latestVersion,
+    minSupportedVersion,
+    buildNumber,
+    minSupportedBuild,
+    forceWindowStart,
+    forceWindowEnd,
+    forceWindowTzOffsetMinutes,
+    releaseNotes,
+    installUrl,
+    updatedAt,
+  };
+  root[cleanPlatform] = nextEntry;
+  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const tmp = `${manifestPath}.${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp`;
+  fs.writeFileSync(tmp, JSON.stringify(root, null, 2) + '\n', { encoding: 'utf8', mode: 0o600 });
+  fs.renameSync(tmp, manifestPath);
+  return { platform: cleanPlatform, ...nextEntry };
 }
 
 function normalizeMessage(m, fallbackChatId = '', fallbackAccount = '', accountMap = null) {
@@ -1167,15 +1272,77 @@ function createMobileApi({ dir, siteId, site, waLink = null, apnsPush = null, no
     try {
       const url = new URL(req.url, 'http://localhost');
 
-      // 1. Public mobile app version & forced-upgrade check
+      // 1. Public mobile app version & 11:00-13:00 windowed forced-upgrade check
       if (pathname === '/api/mobile/version') {
         if (req.method !== 'GET') return sendJson(res, 405, { error: 'method-not-allowed' });
         const platform = url.searchParams.get('platform') || 'ios';
         const current = url.searchParams.get('current') || '';
+        const currentBuild = Number.parseInt(url.searchParams.get('build') || '0', 10) || 0;
         const info = readVersionManifest(dir, platform);
-        const forceUpdate = Boolean(current && compareSemver(current, info.minSupportedVersion) < 0);
-        const updateAvailable = Boolean(current && compareSemver(current, info.latestVersion) < 0);
-        return sendJson(res, 200, { ...info, forceUpdate, updateAvailable });
+        const nowMs = now();
+        const isBehindVersion = Boolean(current && compareSemver(current, info.latestVersion) < 0);
+        const isBehindBuild = Boolean(currentBuild > 0 && info.buildNumber > 0 && currentBuild < info.buildNumber);
+        const updateAvailable = isBehindVersion || isBehindBuild;
+        const needsForceVersion = Boolean(current && compareSemver(current, info.minSupportedVersion) < 0);
+        const needsForceBuild = Boolean(currentBuild > 0 && info.minSupportedBuild > 0 && currentBuild < info.minSupportedBuild);
+        const forceEligible = needsForceVersion || needsForceBuild;
+        const hasWindow = Boolean(parseWindowMinutes(info.forceWindowStart) !== null && parseWindowMinutes(info.forceWindowEnd) !== null);
+        const inForceWindow = hasWindow
+          ? isWithinForceUpdateWindow({
+              nowMs,
+              startHHMM: info.forceWindowStart,
+              endHHMM: info.forceWindowEnd,
+              tzOffsetMinutes: info.forceWindowTzOffsetMinutes,
+            })
+          : true;
+        const forceUpdate = Boolean(forceEligible && inForceWindow);
+        const forceUpdatePending = Boolean(forceEligible && !inForceWindow);
+        const forceWindowLabel = hasWindow ? `${info.forceWindowStart}–${info.forceWindowEnd}` : '';
+        return sendJson(res, 200, {
+          ...info,
+          forceUpdate,
+          forceUpdatePending,
+          updateAvailable,
+          inForceWindow,
+          forceWindowLabel,
+          serverTimeMs: nowMs,
+        });
+      }
+
+      // 1b. Authenticated CI/CD version publish endpoint (invoked only after ASC confirms build is VALID)
+      if (pathname === '/api/mobile/version/publish') {
+        if (req.method !== 'POST') return sendJson(res, 405, { error: 'method-not-allowed' });
+        const expectedSecret = readPublishSecret(dir);
+        if (!expectedSecret) return sendJson(res, 503, { error: 'publish-not-configured' });
+        const authHeader = String(req.headers.authorization || '').trim();
+        const provided = authHeader.toLowerCase().startsWith('bearer ') ? authHeader.slice(7).trim() : '';
+        if (!constantTimeTokenMatch(provided, expectedSecret)) {
+          return sendJson(res, 401, { error: 'unauthorized' });
+        }
+        const body = await readJson(req, 32 * 1024);
+        const platform = body.platform === 'android' ? 'android' : 'ios';
+        const buildNumber = Number.parseInt(String(body.buildNumber || 0), 10);
+        if (!Number.isInteger(buildNumber) || buildNumber < 1) {
+          throw problem('invalid-request');
+        }
+        const startStr = body.forceWindowStart !== undefined ? String(body.forceWindowStart).trim() : '11:00';
+        const endStr = body.forceWindowEnd !== undefined ? String(body.forceWindowEnd).trim() : '13:00';
+        if ((startStr || endStr) && (parseWindowMinutes(startStr) === null || parseWindowMinutes(endStr) === null)) {
+          throw problem('invalid-request');
+        }
+        const manifest = writeVersionManifest(dir, platform, {
+          latestVersion: body.latestVersion || '0.1.0',
+          minSupportedVersion: body.minSupportedVersion || body.latestVersion || '0.1.0',
+          buildNumber,
+          minSupportedBuild: body.minSupportedBuild !== undefined ? body.minSupportedBuild : buildNumber,
+          forceWindowStart: startStr,
+          forceWindowEnd: endStr,
+          forceWindowTzOffsetMinutes: body.forceWindowTzOffsetMinutes !== undefined ? body.forceWindowTzOffsetMinutes : 480,
+          releaseNotes: body.releaseNotes,
+          installUrl: body.installUrl,
+        }, now());
+        console.log(`mobile version published platform=${manifest.platform} ver=${manifest.latestVersion} build=${manifest.buildNumber} minBuild=${manifest.minSupportedBuild} window=${manifest.forceWindowStart}-${manifest.forceWindowEnd}`);
+        return sendJson(res, 200, { ok: true, manifest });
       }
 
       // 2. Native mobile Bearer Token authentication
@@ -1426,4 +1593,4 @@ function createMobileApi({ dir, siteId, site, waLink = null, apnsPush = null, no
   };
 }
 
-module.exports = { createMobileApi, compareSemver, readVersionManifest };
+module.exports = { createMobileApi, compareSemver, readVersionManifest, writeVersionManifest, isWithinForceUpdateWindow };

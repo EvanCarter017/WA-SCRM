@@ -9,7 +9,7 @@ const crypto = require('node:crypto');
 const siteApi = require('./site-api.cjs');
 const openwaLink = require('./openwa-link.cjs');
 const { createApnsService, signApnsJwt } = require('./apns-push.cjs');
-const { createMobileApi, compareSemver } = require('./mobile-api.cjs');
+const { createMobileApi, compareSemver, isWithinForceUpdateWindow } = require('./mobile-api.cjs');
 const { createCrmHubApi } = require('./crm-hub-api.cjs');
 const { signPostHeaders } = require('./crm-hub-shared.cjs');
 
@@ -658,6 +658,96 @@ test('CRM Hub dispatches APNs push notifications for ALL CRM notification types 
     await new Promise(resolve => server.close(resolve));
     site.close();
     apns.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('Mobile version API enforces 11:00-13:00 Asia/Shanghai force-update window and authenticated CI publish', async () => {
+  const dir = makeTempDir('wa-mobile-ver-window-');
+  const publishSecret = 'test-publish-secret-' + 'a'.repeat(32);
+  fs.writeFileSync(path.join(dir, 'mobile-publish.secret'), publishSecret + '\n', { mode: 0o600 });
+
+  // Controllable clock in UTC (Beijing UTC+8 = UTC + 8h)
+  let currentNowMs = Date.parse('2026-12-23T02:59:00.000Z'); // 10:59 Beijing time
+  const mobile = createMobileApi({ dir, siteId: 'master', now: () => currentNowMs });
+  const server = http.createServer((req, res) => {
+    const pathname = decodeURIComponent(new URL(req.url, 'http://localhost').pathname);
+    if (mobile.isMobileRoute(pathname)) return mobile.handle(req, res, pathname);
+    res.writeHead(404);
+    res.end();
+  });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+
+  try {
+    // 1. Pure window boundary helper checks
+    assert.equal(isWithinForceUpdateWindow({ nowMs: Date.parse('2026-12-23T02:59:00Z'), startHHMM: '11:00', endHHMM: '13:00', tzOffsetMinutes: 480 }), false); // 10:59 CST
+    assert.equal(isWithinForceUpdateWindow({ nowMs: Date.parse('2026-12-23T03:00:00Z'), startHHMM: '11:00', endHHMM: '13:00', tzOffsetMinutes: 480 }), true);  // 11:00 CST
+    assert.equal(isWithinForceUpdateWindow({ nowMs: Date.parse('2026-12-23T04:59:00Z'), startHHMM: '11:00', endHHMM: '13:00', tzOffsetMinutes: 480 }), true);  // 12:59 CST
+    assert.equal(isWithinForceUpdateWindow({ nowMs: Date.parse('2026-12-23T05:00:00Z'), startHHMM: '11:00', endHHMM: '13:00', tzOffsetMinutes: 480 }), false); // 13:00 CST
+
+    // 2. Unauthenticated publish MUST fail 401
+    const unauth = await httpReq(server, 'POST', '/api/mobile/version/publish', {
+      body: { platform: 'ios', latestVersion: '0.1.0', buildNumber: 16 },
+    });
+    assert.equal(unauth.status, 401);
+
+    // 3. Authenticated CI publish succeeds and writes 11:00-13:00 manifest
+    const pub = await httpReq(server, 'POST', '/api/mobile/version/publish', {
+      headers: { Authorization: `Bearer ${publishSecret}` },
+      body: {
+        platform: 'ios',
+        latestVersion: '0.1.0',
+        minSupportedVersion: '0.1.0',
+        buildNumber: 16,
+        minSupportedBuild: 16,
+        forceWindowStart: '11:00',
+        forceWindowEnd: '13:00',
+        forceWindowTzOffsetMinutes: 480,
+        installUrl: 'itms-beta://beta.itunes.apple.com/v1/app/1234567890',
+        releaseNotes: '定时强更与缓存优化',
+      },
+    });
+    assert.equal(pub.status, 200);
+    assert.equal(pub.json.ok, true);
+    assert.equal(pub.json.manifest.buildNumber, 16);
+    assert.equal(pub.json.manifest.forceWindowStart, '11:00');
+    assert.equal(pub.json.manifest.forceWindowEnd, '13:00');
+
+    // 4. At 10:59 Beijing time (outside window): build=15 sees updateAvailable + forceUpdatePending, NOT forceUpdate!
+    currentNowMs = Date.parse('2026-12-23T02:59:00.000Z');
+    const r1059 = await httpReq(server, 'GET', '/api/mobile/version?platform=ios&current=0.1.0&build=15');
+    assert.equal(r1059.status, 200);
+    assert.equal(r1059.json.updateAvailable, true);
+    assert.equal(r1059.json.forceUpdate, false);
+    assert.equal(r1059.json.forceUpdatePending, true);
+    assert.equal(r1059.json.inForceWindow, false);
+    assert.equal(r1059.json.forceWindowLabel, '11:00–13:00');
+
+    // 5. At 11:00 Beijing time (inside window): build=15 MUST get forceUpdate=true!
+    currentNowMs = Date.parse('2026-12-23T03:00:00.000Z');
+    const r1100 = await httpReq(server, 'GET', '/api/mobile/version?platform=ios&current=0.1.0&build=15');
+    assert.equal(r1100.json.forceUpdate, true);
+    assert.equal(r1100.json.forceUpdatePending, false);
+    assert.equal(r1100.json.inForceWindow, true);
+
+    // 6. At 11:30 Beijing time: build=16 (already updated) sees NO update and NO force!
+    currentNowMs = Date.parse('2026-12-23T03:30:00.000Z');
+    const rUpToDate = await httpReq(server, 'GET', '/api/mobile/version?platform=ios&current=0.1.0&build=16');
+    assert.equal(rUpToDate.json.updateAvailable, false);
+    assert.equal(rUpToDate.json.forceUpdate, false);
+    assert.equal(rUpToDate.json.forceUpdatePending, false);
+
+    // 7. At 13:00 Beijing time (window ended): build=15 drops back to non-blocking forceUpdate=false!
+    currentNowMs = Date.parse('2026-12-23T05:00:00.000Z');
+    const r1300 = await httpReq(server, 'GET', '/api/mobile/version?platform=ios&current=0.1.0&build=15');
+    assert.equal(r1300.json.updateAvailable, true);
+    assert.equal(r1300.json.forceUpdate, false);
+    assert.equal(r1300.json.forceUpdatePending, true);
+    assert.equal(r1300.json.inForceWindow, false);
+  } finally {
+    mobile.close();
+    server.closeAllConnections?.();
+    await new Promise(resolve => server.close(resolve));
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });

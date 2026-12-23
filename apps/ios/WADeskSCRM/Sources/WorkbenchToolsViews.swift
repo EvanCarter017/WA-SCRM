@@ -1697,8 +1697,54 @@ struct AccountsAndAISettingsView: View {
                     HStack {
                         Text("客户端版本")
                         Spacer()
-                        Text("v\(appState.appVersion) · 桌面同源工作台")
-                            .font(.caption).foregroundStyle(.secondary)
+                        Text("v\(appState.appVersion) (Build \(appState.appBuildNumber))")
+                            .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                    }
+                    if let vInfo = appState.versionInfo, vInfo.updateAvailable {
+                        Button {
+                            appState.openAppUpdateDestination()
+                        } label: {
+                            HStack {
+                                Label("发现新版本 Build \(vInfo.buildNumber)", systemImage: "arrow.down.circle.fill")
+                                    .foregroundStyle(WADeskTheme.primaryBlue)
+                                Spacer()
+                                Text("去 TestFlight 更新")
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(WADeskTheme.primaryBlue)
+                            }
+                        }
+                    } else {
+                        Button {
+                            Task {
+                                await appState.refreshVersionStatus(force: true)
+                                if appState.versionInfo?.updateAvailable == true {
+                                    appState.showToast("发现新版本 Build \(appState.versionInfo?.buildNumber ?? 0)")
+                                } else {
+                                    appState.showToast("当前已是最新版本")
+                                }
+                            }
+                        } label: {
+                            HStack {
+                                Text("检查新版本")
+                                    .foregroundStyle(.primary)
+                                Spacer()
+                                Text(appState.isCheckingVersion ? "检测中…" : "强更时段 11:00–13:00")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                    }
+                    Button {
+                        appState.openAppUpdateDestination()
+                    } label: {
+                        HStack {
+                            Text("TestFlight 夜间自动更新")
+                                .foregroundStyle(.primary)
+                            Spacer()
+                            Text("前往开启")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
                     }
                     Button("退出登录", role: .destructive) {
                         confirmLogout = true

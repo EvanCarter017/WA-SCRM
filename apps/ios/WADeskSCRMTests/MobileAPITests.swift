@@ -1128,4 +1128,60 @@ final class MobileAPITests: XCTestCase {
         XCTAssertEqual(statsAfter.cachedChatCount, 0)
         XCTAssertEqual(statsAfter.messageCacheBytes, 0)
     }
+
+    @MainActor
+    func testMobileVersionInfoWindowedForceUpdateDecodingAndBannerPolicy() throws {
+        // 1. Outside 11:00-13:00 window: forceUpdate=false, forceUpdatePending=true -> shows dismissible banner ONLY
+        let outsideJSON = """
+        {
+          "platform": "ios",
+          "latestVersion": "0.1.0",
+          "minSupportedVersion": "0.1.0",
+          "buildNumber": 16,
+          "minSupportedBuild": 16,
+          "releaseNotes": "11:00-13:00 定时强更",
+          "installUrl": "itms-beta://beta.itunes.apple.com/v1/app/6740000000",
+          "forceUpdate": false,
+          "forceUpdatePending": true,
+          "updateAvailable": true,
+          "inForceWindow": false,
+          "forceWindowStart": "11:00",
+          "forceWindowEnd": "13:00",
+          "forceWindowLabel": "11:00–13:00"
+        }
+        """
+        let outside = try JSONDecoder().decode(MobileVersionInfo.self, from: Data(outsideJSON.utf8))
+        XCTAssertFalse(outside.forceUpdate)
+        XCTAssertTrue(outside.forceUpdatePending)
+        XCTAssertTrue(outside.updateAvailable)
+        XCTAssertEqual(outside.forceWindowLabel, "11:00–13:00")
+        XCTAssertEqual(outside.effectiveInstallURL?.absoluteString, "itms-beta://beta.itunes.apple.com/v1/app/6740000000")
+
+        let state = AppState(api: MobileAPIClient(), keychain: KeychainStore(service: "com.lunhuiyan.wadesk.test.ver"), snapshotCache: nil)
+        state.versionInfo = outside
+        XCTAssertFalse(state.shouldShowForceUpdateOverlay)
+        XCTAssertTrue(state.shouldShowOptionalUpdateBanner)
+
+        // Dismissing optional banner suppresses it for build 16
+        state.dismissOptionalUpdateBanner()
+        XCTAssertFalse(state.shouldShowOptionalUpdateBanner)
+
+        // 2. Inside 11:00-13:00 window: forceUpdate=true -> non-dismissible full-screen overlay activates
+        let inside = MobileVersionInfo(
+            latestVersion: "0.1.0",
+            minSupportedVersion: "0.1.0",
+            buildNumber: 16,
+            minSupportedBuild: 16,
+            releaseNotes: "必须更新",
+            installUrl: "",
+            forceUpdate: true,
+            forceUpdatePending: false,
+            updateAvailable: true,
+            inForceWindow: true
+        )
+        state.versionInfo = inside
+        XCTAssertTrue(state.shouldShowForceUpdateOverlay)
+        XCTAssertFalse(state.shouldShowOptionalUpdateBanner)
+        XCTAssertEqual(inside.effectiveInstallURL?.absoluteString, "itms-beta://")
+    }
 }

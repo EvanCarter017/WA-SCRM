@@ -46,6 +46,8 @@ final class AppState {
     var activityLogs: [ActivityLogEntry] = []
     var waAccounts: [WAAccountStatus] = []
     var versionInfo: MobileVersionInfo?
+    var dismissedOptionalUpdateBuild: Int = 0
+    var isCheckingVersion: Bool = false
     var apnsToken: String?
     var pushRegistered: Bool = false
     var sseConnected: Bool = false
@@ -104,6 +106,7 @@ final class AppState {
     private var activeChatsRefreshTask: Task<Void, Never>?
     private var deferredWarmupTask: Task<Void, Never>?
     private var prewarmMessagesTask: Task<Void, Never>?
+    private var lastVersionCheckAt: Date?
     private var configuredAccounts: [WAAccountStatus] = []
     private var liveStatusAccounts: [WAAccountStatus] = []
     private var cachedChatMetaById: [String: CachedChatMessages] = [:]
@@ -158,6 +161,52 @@ final class AppState {
         Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.1.0"
     }
 
+    var appBuildNumber: Int {
+        if let raw = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String,
+           let parsed = Int(raw.trimmingCharacters(in: .whitespacesAndNewlines)),
+           parsed > 0 {
+            return parsed
+        }
+        return 1
+    }
+
+    var shouldShowForceUpdateOverlay: Bool {
+        versionInfo?.forceUpdate == true
+    }
+
+    var shouldShowOptionalUpdateBanner: Bool {
+        guard let v = versionInfo else { return false }
+        return v.updateAvailable && !v.forceUpdate && dismissedOptionalUpdateBuild < v.buildNumber
+    }
+
+    func dismissOptionalUpdateBanner() {
+        guard let v = versionInfo else { return }
+        dismissedOptionalUpdateBuild = max(dismissedOptionalUpdateBuild, v.buildNumber)
+    }
+
+    func openAppUpdateDestination() {
+        guard let url = versionInfo?.effectiveInstallURL ?? URL(string: "itms-beta://") else { return }
+        Task { @MainActor in
+            let ok = await UIApplication.shared.open(url)
+            if !ok, let fallback = URL(string: "itms-beta://"), url != fallback {
+                _ = await UIApplication.shared.open(fallback)
+            }
+        }
+    }
+
+    func refreshVersionStatus(force: Bool = false) async {
+        let now = Date()
+        if !force, versionInfo?.forceUpdate != true, let last = lastVersionCheckAt, now.timeIntervalSince(last) < 20 {
+            return
+        }
+        lastVersionCheckAt = now
+        isCheckingVersion = true
+        defer { isCheckingVersion = false }
+        if let latest = try? await api.checkVersion(currentVersion: appVersion, currentBuild: appBuildNumber) {
+            versionInfo = latest
+        }
+    }
+
     var canEditCoreGrade: Bool {
         session?.canEditCoreGrade ?? false
     }
@@ -193,24 +242,28 @@ final class AppState {
                 }
             }
 
+            // Check app version / 11:00-13:00 force-update window concurrently during the 2.0s splash
+            Task { @MainActor [weak self] in
+                await self?.refreshVersionStatus(force: true)
+            }
+
             // Two-stage preload during splash:
             // Stage 1 (critical path): gets 100% of initial HTTP/2 bandwidth so direct chats + groups + WA status
-            // land WELL BEFORE the 1.75s splash finishes!
+            // land WELL BEFORE the splash finishes!
             await hydrateStageOneCriticalChats()
             startLiveSSE()
 
             // Stage 2 (non-blocking background warmup): archived chats, full CRM metadata, scripts/materials,
-            // storefront catalog, notifications, emails, and version check.
+            // storefront catalog, notifications, and emails.
             deferredWarmupTask?.cancel()
             deferredWarmupTask = Task { @MainActor [weak self] in
                 guard let self else { return }
                 await self.hydrateStageTwoDeferredWorkspace()
                 await self.requestPushPermissionAndRegister()
-                self.versionInfo = try? await self.api.checkVersion(currentVersion: self.appVersion)
             }
             return
         }
-        versionInfo = try? await api.checkVersion(currentVersion: appVersion)
+        await refreshVersionStatus(force: true)
     }
 
     func login(username: String, password: String) async {

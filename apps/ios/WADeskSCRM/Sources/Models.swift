@@ -5,10 +5,88 @@ public struct MobileVersionInfo: Codable, Sendable, Equatable {
     public let latestVersion: String
     public let minSupportedVersion: String
     public let buildNumber: Int
+    public let minSupportedBuild: Int
     public let releaseNotes: String
     public let installUrl: String
     public let forceUpdate: Bool
+    public let forceUpdatePending: Bool
     public let updateAvailable: Bool
+    public let inForceWindow: Bool
+    public let forceWindowStart: String
+    public let forceWindowEnd: String
+    public let forceWindowLabel: String
+
+    enum CodingKeys: String, CodingKey {
+        case platform, latestVersion, minSupportedVersion, buildNumber, minSupportedBuild
+        case releaseNotes, installUrl, forceUpdate, forceUpdatePending, updateAvailable
+        case inForceWindow, forceWindowStart, forceWindowEnd, forceWindowLabel
+    }
+
+    public init(
+        platform: String = "ios",
+        latestVersion: String,
+        minSupportedVersion: String,
+        buildNumber: Int,
+        minSupportedBuild: Int = 0,
+        releaseNotes: String = "",
+        installUrl: String = "",
+        forceUpdate: Bool = false,
+        forceUpdatePending: Bool = false,
+        updateAvailable: Bool = false,
+        inForceWindow: Bool = false,
+        forceWindowStart: String = "11:00",
+        forceWindowEnd: String = "13:00",
+        forceWindowLabel: String = "11:00–13:00"
+    ) {
+        self.platform = platform
+        self.latestVersion = latestVersion
+        self.minSupportedVersion = minSupportedVersion
+        self.buildNumber = buildNumber
+        self.minSupportedBuild = minSupportedBuild
+        self.releaseNotes = releaseNotes
+        self.installUrl = installUrl
+        self.forceUpdate = forceUpdate
+        self.forceUpdatePending = forceUpdatePending
+        self.updateAvailable = updateAvailable
+        self.inForceWindow = inForceWindow
+        self.forceWindowStart = forceWindowStart
+        self.forceWindowEnd = forceWindowEnd
+        self.forceWindowLabel = forceWindowLabel
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        platform = (try? c.decodeIfPresent(String.self, forKey: .platform)) ?? "ios"
+        latestVersion = (try? c.decodeIfPresent(String.self, forKey: .latestVersion)) ?? "0.1.0"
+        minSupportedVersion = (try? c.decodeIfPresent(String.self, forKey: .minSupportedVersion)) ?? "0.1.0"
+        buildNumber = (try? c.decodeIfPresent(Int.self, forKey: .buildNumber)) ?? 1
+        minSupportedBuild = (try? c.decodeIfPresent(Int.self, forKey: .minSupportedBuild)) ?? 0
+        releaseNotes = (try? c.decodeIfPresent(String.self, forKey: .releaseNotes)) ?? ""
+        installUrl = (try? c.decodeIfPresent(String.self, forKey: .installUrl)) ?? ""
+        forceUpdate = (try? c.decodeIfPresent(Bool.self, forKey: .forceUpdate)) ?? false
+        forceUpdatePending = (try? c.decodeIfPresent(Bool.self, forKey: .forceUpdatePending)) ?? false
+        updateAvailable = (try? c.decodeIfPresent(Bool.self, forKey: .updateAvailable)) ?? false
+        inForceWindow = (try? c.decodeIfPresent(Bool.self, forKey: .inForceWindow)) ?? false
+        forceWindowStart = (try? c.decodeIfPresent(String.self, forKey: .forceWindowStart)) ?? ""
+        forceWindowEnd = (try? c.decodeIfPresent(String.self, forKey: .forceWindowEnd)) ?? ""
+        let explicitLabel = (try? c.decodeIfPresent(String.self, forKey: .forceWindowLabel)) ?? ""
+        if !explicitLabel.isEmpty {
+            forceWindowLabel = explicitLabel
+        } else if !forceWindowStart.isEmpty && !forceWindowEnd.isEmpty {
+            forceWindowLabel = "\(forceWindowStart)–\(forceWindowEnd)"
+        } else {
+            forceWindowLabel = ""
+        }
+    }
+
+    /// Deep-link URL to open TestFlight directly to Quick SCRM (falls back cleanly to `itms-beta://`).
+    public var effectiveInstallURL: URL? {
+        let trimmed = installUrl.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmed.isEmpty, let url = URL(string: trimmed) {
+            return url
+        }
+        return URL(string: "itms-beta://")
+    }
 }
 
 public struct MobileUser: Codable, Sendable, Equatable {

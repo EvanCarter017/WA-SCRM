@@ -58,15 +58,20 @@ public actor MobileAPIClient {
 
     // MARK: - Auth & Version
 
-    public func checkVersion(currentVersion: String) async throws -> MobileVersionInfo {
-        try await request(
+    public func checkVersion(currentVersion: String, currentBuild: Int = 0) async throws -> MobileVersionInfo {
+        var query = [
+            URLQueryItem(name: "platform", value: "ios"),
+            URLQueryItem(name: "current", value: currentVersion),
+        ]
+        if currentBuild > 0 {
+            query.append(URLQueryItem(name: "build", value: String(currentBuild)))
+        }
+        return try await request(
             method: "GET",
             path: "/api/mobile/version",
-            query: [
-                URLQueryItem(name: "platform", value: "ios"),
-                URLQueryItem(name: "current", value: currentVersion),
-            ],
-            authenticated: false
+            query: query,
+            authenticated: false,
+            timeout: 12
         )
     }
 

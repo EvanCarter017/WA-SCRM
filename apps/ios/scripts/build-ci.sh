@@ -287,6 +287,107 @@ EOF
     -authenticationKeyID "$ASC_KEY_ID" \
     -authenticationKeyIssuerID "$ASC_ISSUER_ID"
 
+  if [[ "$MODE" == "testflight" && -n "${SCRM_MOBILE_PUBLISH_SECRET:-}" ]]; then
+    PUBLISH_URL="${SCRM_MOBILE_PUBLISH_URL:-https://scrm.lunhuiyan.com/api/mobile/version/publish}"
+    echo "==> [5/5] Waiting for App Store Connect to mark Build ${BUILD_NUM} VALID before publishing 11:00-13:00 update manifest"
+    python3 - "$KEY_PATH" "$ASC_KEY_ID" "$ASC_ISSUER_ID" "$BUNDLE_ID" "$MARKETING_VER" "$BUILD_NUM" "$PUBLISH_URL" "$SCRM_MOBILE_PUBLISH_SECRET" "${IOS_RELEASE_NOTES:-}" <<'PY'
+import base64, json, subprocess, sys, time, urllib.error, urllib.request
+
+key_path, key_id, issuer_id, bundle_id, marketing_ver, build_num, publish_url, publish_secret, release_notes = sys.argv[1:10]
+
+def b64u(b: bytes) -> str:
+    return base64.urlsafe_b64encode(b).rstrip(b"=").decode("ascii")
+
+def der_to_p1363(der: bytes) -> bytes:
+    if der[0] != 0x30:
+        raise ValueError("Invalid DER sequence")
+    idx = 2 if der[1] < 0x80 else 2 + (der[1] & 0x7F)
+    assert der[idx] == 0x02
+    r_len = der[idx + 1]
+    r = der[idx + 2 : idx + 2 + r_len]
+    idx = idx + 2 + r_len
+    assert der[idx] == 0x02
+    s_len = der[idx + 1]
+    s = der[idx + 2 : idx + 2 + s_len]
+    return r.lstrip(b"\x00").rjust(32, b"\x00") + s.lstrip(b"\x00").rjust(32, b"\x00")
+
+def make_jwt() -> str:
+    iat = int(time.time())
+    header = b64u(json.dumps({"alg": "ES256", "kid": key_id, "typ": "JWT"}, separators=(",", ":")).encode())
+    payload = b64u(json.dumps({"iss": issuer_id, "iat": iat, "exp": iat + 600, "aud": "appstoreconnect-v1"}, separators=(",", ":")).encode())
+    signing_input = f"{header}.{payload}".encode("ascii")
+    der_sig = subprocess.check_output(["openssl", "dgst", "-sha256", "-sign", key_path], input=signing_input)
+    return f"{header}.{payload}.{b64u(der_to_p1363(der_sig))}"
+
+def asc_get(url: str) -> dict:
+    req = urllib.request.Request(url, headers={"Authorization": f"Bearer {make_jwt()}"})
+    with urllib.request.urlopen(req, timeout=30) as resp:
+        return json.loads(resp.read().decode("utf-8"))
+
+apps = asc_get(f"https://api.appstoreconnect.apple.com/v1/apps?filter[bundleId]={bundle_id}&limit=5").get("data", [])
+if not apps:
+    print(f"WARN: App {bundle_id} not found in ASC; skipping version manifest publish")
+    sys.exit(0)
+app_id = apps[0]["id"]
+install_url = f"itms-beta://beta.itunes.apple.com/v1/app/{app_id}"
+print(f"ASC appId={app_id} polling build={build_num} until VALID...")
+
+deadline = time.time() + 15 * 60
+build_valid = False
+last_state = "NOT_YET_LISTED"
+while time.time() < deadline:
+    try:
+        res = asc_get(f"https://api.appstoreconnect.apple.com/v1/builds?filter[app]={app_id}&filter[version]={build_num}&limit=5")
+        items = res.get("data", [])
+        if items:
+            state = items[0].get("attributes", {}).get("processingState", "")
+            last_state = state
+            print(f"ASC build {build_num} state={state}", flush=True)
+            if state == "VALID":
+                build_valid = True
+                break
+            if state in ("FAILED", "INVALID"):
+                print(f"ERROR: ASC build {build_num} entered terminal state={state}; aborting manifest publish", file=sys.stderr)
+                sys.exit(1)
+    except Exception as exc:
+        print(f"ASC poll transient error: {exc}", flush=True)
+    time.sleep(15)
+
+if not build_valid:
+    print(f"WARN: ASC build {build_num} did not reach VALID within 15m (last={last_state}); skipping auto-publish to avoid locking out users")
+    sys.exit(0)
+
+body = json.dumps({
+    "platform": "ios",
+    "latestVersion": marketing_ver,
+    "minSupportedVersion": marketing_ver,
+    "buildNumber": int(build_num),
+    "minSupportedBuild": int(build_num),
+    "forceWindowStart": "11:00",
+    "forceWindowEnd": "13:00",
+    "forceWindowTzOffsetMinutes": 480,
+    "installUrl": install_url,
+    "releaseNotes": release_notes or f"WA Desk v{marketing_ver} (Build {build_num}) 已发布至 TestFlight。",
+}).encode("utf-8")
+
+pub_req = urllib.request.Request(
+    publish_url,
+    data=body,
+    method="POST",
+    headers={
+        "Content-Type": "application/json",
+        "Authorization": f"Bearer {publish_secret}",
+    },
+)
+try:
+    with urllib.request.urlopen(pub_req, timeout=20) as resp:
+        print(f"Version manifest published ({resp.status}): {resp.read().decode('utf-8')}")
+except urllib.error.HTTPError as err:
+    print(f"ERROR: Failed to publish version manifest: HTTP {err.code} {err.read().decode('utf-8', 'ignore')}", file=sys.stderr)
+    sys.exit(1)
+PY
+  fi
+
   echo "==> Release pipeline (${MODE}) PASSED!"
   exit 0
 fi

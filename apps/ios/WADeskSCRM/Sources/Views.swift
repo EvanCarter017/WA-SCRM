@@ -250,6 +250,24 @@ struct RootView: View {
                 .zIndex(55)
             }
 
+            if !showSplash && appState.activeBanner == nil && appState.shouldShowOptionalUpdateBanner,
+               let vInfo = appState.versionInfo {
+                OptionalUpdateBannerView(
+                    info: vInfo,
+                    currentBuild: appState.appBuildNumber,
+                    onUpdate: { appState.openAppUpdateDestination() },
+                    onDismiss: {
+                        withAnimation(.easeOut(duration: 0.2)) {
+                            appState.dismissOptionalUpdateBanner()
+                        }
+                    }
+                )
+                .padding(.horizontal, 12)
+                .padding(.top, 8)
+                .transition(.move(edge: .top).combined(with: .opacity))
+                .zIndex(58)
+            }
+
             if showSplash {
                 SplashLaunchView(
                     onBeginDismiss: {
@@ -261,6 +279,19 @@ struct RootView: View {
                 )
                 .transition(.opacity)
                 .zIndex(100)
+            }
+
+            if appState.shouldShowForceUpdateOverlay, let vInfo = appState.versionInfo {
+                ForceUpdateOverlayView(
+                    info: vInfo,
+                    currentVersion: appState.appVersion,
+                    currentBuild: appState.appBuildNumber,
+                    isChecking: appState.isCheckingVersion,
+                    onUpdateNow: { appState.openAppUpdateDestination() },
+                    onRecheck: { Task { await appState.refreshVersionStatus(force: true) } }
+                )
+                .transition(.opacity)
+                .zIndex(200)
             }
         }
         .onAppear {
@@ -279,6 +310,182 @@ struct RootView: View {
         }
         .animation(.spring(duration: 0.28), value: appState.activeBanner?.id)
         .animation(.easeInOut(duration: 0.2), value: appState.toastMessage)
+        .animation(.easeInOut(duration: 0.22), value: appState.shouldShowForceUpdateOverlay)
+    }
+}
+
+struct OptionalUpdateBannerView: View {
+    let info: MobileVersionInfo
+    let currentBuild: Int
+    let onUpdate: () -> Void
+    let onDismiss: () -> Void
+
+    var body: some View {
+        HStack(spacing: 10) {
+            ZStack {
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .fill(WADeskTheme.primaryBlue.opacity(0.14))
+                    .frame(width: 34, height: 34)
+                Image(systemName: "arrow.down.circle.fill")
+                    .font(.system(size: 18, weight: .semibold))
+                    .foregroundStyle(WADeskTheme.primaryBlue)
+            }
+            VStack(alignment: .leading, spacing: 2) {
+                Text("发现新版本 v\(info.latestVersion) (Build \(info.buildNumber))")
+                    .font(.caption.weight(.bold))
+                    .foregroundStyle(.primary)
+                let windowHint = info.forceWindowLabel.isEmpty ? "11:00–13:00" : info.forceWindowLabel
+                Text(info.forceUpdatePending
+                     ? "当前为 Build \(currentBuild) · 夜间闲时自动更新，或 \(windowHint) 强制更新"
+                     : "当前为 Build \(currentBuild) · 点击立即前往 TestFlight 更新")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(2)
+            }
+            Spacer(minLength: 4)
+            Button("更新", action: onUpdate)
+                .font(.caption.weight(.bold))
+                .foregroundStyle(.white)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 6)
+                .background(WADeskTheme.primaryBlue, in: Capsule())
+            Button(action: onDismiss) {
+                Image(systemName: "xmark")
+                    .font(.caption2.weight(.bold))
+                    .foregroundStyle(.secondary)
+                    .padding(6)
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("稍后提醒")
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 10)
+        .background(.ultraThickMaterial, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .strokeBorder(.primary.opacity(0.08), lineWidth: 0.5)
+        )
+        .shadow(color: .black.opacity(0.12), radius: 12, y: 4)
+    }
+}
+
+struct ForceUpdateOverlayView: View {
+    let info: MobileVersionInfo
+    let currentVersion: String
+    let currentBuild: Int
+    let isChecking: Bool
+    let onUpdateNow: () -> Void
+    let onRecheck: () -> Void
+
+    @Environment(\.colorScheme) private var colorScheme
+
+    var body: some View {
+        ZStack {
+            (colorScheme == .dark ? Color(red: 9 / 255, green: 13 / 255, blue: 20 / 255) : Color(red: 248 / 255, green: 250 / 255, blue: 252 / 255))
+                .ignoresSafeArea()
+
+            VStack(spacing: 22) {
+                Spacer()
+
+                ZStack {
+                    RoundedRectangle(cornerRadius: 24, style: .continuous)
+                        .fill(
+                            LinearGradient(
+                                colors: [WADeskTheme.waGreen, WADeskTheme.primaryBlue],
+                                startPoint: .topLeading,
+                                endPoint: .bottomTrailing
+                            )
+                        )
+                        .frame(width: 82, height: 82)
+                        .shadow(color: WADeskTheme.primaryBlue.opacity(0.28), radius: 16, y: 8)
+                    Image(systemName: "arrow.triangle.2.circlepath.circle.fill")
+                        .font(.system(size: 38, weight: .semibold))
+                        .foregroundStyle(.white)
+                }
+
+                VStack(spacing: 8) {
+                    Text("请更新至最新版本")
+                        .font(.title2.bold())
+                    Text("WA Desk v\(info.latestVersion) (Build \(info.buildNumber))")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(WADeskTheme.primaryBlue)
+
+                    HStack(spacing: 8) {
+                        Text("当前 v\(currentVersion) · Build \(currentBuild)")
+                            .font(.caption.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                        Image(systemName: "arrow.right")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                        Text("最新 Build \(info.buildNumber)")
+                            .font(.caption.weight(.semibold).monospacedDigit())
+                            .foregroundStyle(WADeskTheme.waGreen)
+                    }
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 6)
+                    .background(Color(.secondarySystemBackground), in: Capsule())
+                }
+
+                VStack(alignment: .leading, spacing: 8) {
+                    let windowLabel = info.forceWindowLabel.isEmpty ? "11:00–13:00" : info.forceWindowLabel
+                    Label("每日维护强更时段：\(windowLabel)（北京时间）", systemImage: "clock.badge.checkmark")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(WADeskTheme.warningAmber)
+
+                    if !info.releaseNotes.isEmpty {
+                        Text(info.releaseNotes)
+                            .font(.footnote)
+                            .foregroundStyle(.primary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    } else {
+                        Text("本次构建包含稳定性、同步与体验优化。为保证业务数据与消息收发正常，请前往 TestFlight 完成升级后继续使用。")
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(14)
+                .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+
+                VStack(spacing: 12) {
+                    Button(action: onUpdateNow) {
+                        HStack(spacing: 8) {
+                            Image(systemName: "arrow.down.app.fill")
+                            Text("立即前往 TestFlight 更新")
+                                .font(.headline)
+                        }
+                        .frame(maxWidth: .infinity)
+                        .frame(height: 50)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(WADeskTheme.primaryBlue)
+                    .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+
+                    Button(action: onRecheck) {
+                        HStack(spacing: 6) {
+                            if isChecking {
+                                ProgressView().controlSize(.small)
+                            }
+                            Text(isChecking ? "正在检测版本…" : "已更新或错过时段？重新检测")
+                                .font(.subheadline.weight(.medium))
+                        }
+                    }
+                    .foregroundStyle(.secondary)
+                    .disabled(isChecking)
+                }
+
+                Spacer()
+
+                Label("提示：在 TestFlight 内打开「自动更新」，即可在夜间闲时自动完成静默升级", systemImage: "moon.stars.fill")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.center)
+                    .padding(.bottom, 12)
+            }
+            .padding(.horizontal, 26)
+        }
+        .interactiveDismissDisabled(true)
     }
 }
 

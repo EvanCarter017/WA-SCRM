@@ -18,6 +18,10 @@ on:
         description: 'Marketing version (e.g. 0.1.0)'
         required: false
         default: '0.1.0'
+      release_notes:
+        description: 'Optional Chinese release notes shown in update dialog'
+        required: false
+        default: ''
 
 concurrency:
   group: ios-release-${{ github.ref }}
@@ -56,6 +60,9 @@ jobs:
           IOS_DIST_P12_PASSWORD: ${{ secrets.IOS_DIST_P12_PASSWORD }}
           IOS_MARKETING_VERSION: ${{ steps.meta.outputs.version }}
           IOS_BUILD_NUMBER: ${{ github.run_number }}
+          IOS_RELEASE_NOTES: ${{ inputs.release_notes || '' }}
+          SCRM_MOBILE_PUBLISH_SECRET: ${{ secrets.SCRM_MOBILE_PUBLISH_SECRET }}
+          SCRM_MOBILE_PUBLISH_URL: ${{ vars.SCRM_MOBILE_PUBLISH_URL || 'https://scrm.lunhuiyan.com/api/mobile/version/publish' }}
         run: |
           chmod +x apps/ios/scripts/build-ci.sh
           bash apps/ios/scripts/build-ci.sh "${{ steps.meta.outputs.mode }}"
