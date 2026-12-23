@@ -87,6 +87,32 @@ function parseOptionalIso(val) {
   return toIsoUtc(s, null);
 }
 
+const MIN_VALID_VISIT_MS = Date.UTC(2020, 0, 1);
+
+function sanitizeVisitIso(val) {
+  const iso = parseOptionalIso(val);
+  if (!iso) return null;
+  const ms = parseIsoMs(iso);
+  if (!ms || ms < MIN_VALID_VISIT_MS) return null;
+  return iso;
+}
+
+function pickEarlierVisitIso(prevVal, incomingVal) {
+  const prevIso = sanitizeVisitIso(prevVal);
+  const incIso = sanitizeVisitIso(incomingVal);
+  if (!prevIso) return incIso;
+  if (!incIso) return prevIso;
+  return parseIsoMs(incIso) < parseIsoMs(prevIso) ? incIso : prevIso;
+}
+
+function pickLaterVisitIso(prevVal, incomingVal) {
+  const prevIso = sanitizeVisitIso(prevVal);
+  const incIso = sanitizeVisitIso(incomingVal);
+  if (!prevIso) return incIso;
+  if (!incIso) return prevIso;
+  return parseIsoMs(incIso) > parseIsoMs(prevIso) ? incIso : prevIso;
+}
+
 // Privacy boundary (dec_gv2nws37jd): STRICT allowlist of status-only storefront auto-email tracking fields.
 // Subject, body, HTML, and template text are NEVER stored or forwarded into SCRM.
 function sanitizeRecoveryMailMeta(raw, fallback = null) {
@@ -2822,8 +2848,17 @@ function createCrmHubService(db, opts = {}) {
       });
 
       const cid = resolved.customerId;
-      const existingFp = db.prepare(`SELECT updated_at, dwell_seconds, followed_products_json, viewed_products_json, cart_items_json, purchased_products_json, tags_json, auto_email_funnel_json FROM crm_customer_fingerprints WHERE customer_id = ? AND store_domain = ?`).get(cid, store.storeDomain);
+      const existingFp = db.prepare(`SELECT updated_at, first_visited_at, last_visited_at, dwell_seconds, followed_products_json, viewed_products_json, cart_items_json, purchased_products_json, tags_json, auto_email_funnel_json FROM crm_customer_fingerprints WHERE customer_id = ? AND store_domain = ?`).get(cid, store.storeDomain);
+      const incomingFirstVisitedAt = sanitizeVisitIso(snap.firstVisitedAt);
+      const incomingLastVisitedAt = sanitizeVisitIso(snap.lastVisitedAt);
       if (existingFp && !isNewerOrEqual(incomingUpdatedAt, existingFp.updated_at)) {
+        const prevFirstIso = sanitizeVisitIso(existingFp.first_visited_at);
+        const earlierFirstIso = pickEarlierVisitIso(prevFirstIso, incomingFirstVisitedAt);
+        if (earlierFirstIso && earlierFirstIso !== prevFirstIso) {
+          db.prepare(`UPDATE crm_customer_fingerprints SET first_visited_at = ?, synced_at = ? WHERE customer_id = ? AND store_domain = ?`)
+            .run(earlierFirstIso, nowIso, cid, store.storeDomain);
+          return { ok: true, duplicate: false, ignoredOutdated: true, backfilledFirstVisitedAt: true, customerId: cid };
+        }
         return { ok: true, duplicate: false, ignoredOutdated: true, customerId: cid };
       }
 
@@ -2849,6 +2884,8 @@ function createCrmHubService(db, opts = {}) {
       const prevFunnel = existingFp ? safeJsonParse(existingFp.auto_email_funnel_json, null) : null;
       const incomingFunnel = snap.autoEmailFunnel || snap.autoEmailStatus || snap.auto_email_funnel || null;
       const nextFunnel = sanitizeAutoEmailFunnel(incomingFunnel, prevFunnel);
+      const nextFirstVisitedAt = pickEarlierVisitIso(existingFp?.first_visited_at, incomingFirstVisitedAt);
+      const nextLastVisitedAt = pickLaterVisitIso(existingFp?.last_visited_at, incomingLastVisitedAt);
 
       db.prepare(`
         INSERT INTO crm_customer_fingerprints(
@@ -2862,8 +2899,8 @@ function createCrmHubService(db, opts = {}) {
           store_customer_id = COALESCE(excluded.store_customer_id, crm_customer_fingerprints.store_customer_id),
           media_buyer = CASE WHEN excluded.media_buyer != '' THEN excluded.media_buyer ELSE crm_customer_fingerprints.media_buyer END,
           attribution_json = COALESCE(excluded.attribution_json, crm_customer_fingerprints.attribution_json),
-          first_visited_at = COALESCE(crm_customer_fingerprints.first_visited_at, excluded.first_visited_at),
-          last_visited_at = COALESCE(excluded.last_visited_at, crm_customer_fingerprints.last_visited_at),
+          first_visited_at = excluded.first_visited_at,
+          last_visited_at = excluded.last_visited_at,
           dwell_seconds = MAX(crm_customer_fingerprints.dwell_seconds, excluded.dwell_seconds),
           followed_products_json = excluded.followed_products_json,
           viewed_products_json = excluded.viewed_products_json,
@@ -2880,8 +2917,8 @@ function createCrmHubService(db, opts = {}) {
         cleanStoreCid,
         normalizeMediaBuyer(snap.mediaBuyer) || store.mediaBuyer || '',
         snap.attribution ? JSON.stringify(snap.attribution) : null,
-        toIsoUtc(snap.firstVisitedAt, null),
-        toIsoUtc(snap.lastVisitedAt, null),
+        nextFirstVisitedAt,
+        nextLastVisitedAt,
         nextDwell,
         JSON.stringify(followed),
         JSON.stringify(viewed),
@@ -2894,8 +2931,11 @@ function createCrmHubService(db, opts = {}) {
       );
 
       // 5-minute server-side defensive revisit throttle (SCRM-004 rule 2)
+      const isHistSf = Boolean(envelope?.isHistoricalBackfill || snap?.isHistoricalBackfill);
       let throttledNotify = false;
-      if (eventType === 'customer.revisited') {
+      if (isHistSf) {
+        throttledNotify = true;
+      } else if (eventType === 'customer.revisited') {
         const th = db.prepare(`SELECT last_notified_at FROM crm_revisit_throttle WHERE customer_id = ? AND store_domain = ?`).get(cid, store.storeDomain);
         if (th && nowMs - parseIsoMs(th.last_notified_at) < REVISIT_DEDUP_MS) {
           throttledNotify = true;
@@ -2939,7 +2979,6 @@ function createCrmHubService(db, opts = {}) {
 
       // Event-stream reactive tier/status auto-upgrade + direct store-routed notification
       let upgradeProposal = null;
-      const isHistSf = Boolean(envelope?.isHistoricalBackfill || snap?.isHistoricalBackfill);
       if (!isHistSf) {
         const matchedLeadTag = fpTags.find((t) => /^(?:v\d+_)?(?:lead_|coupon_)/i.test(String(t || '').trim())) || '';
         if (cart.length > 0 || matchedLeadTag) {

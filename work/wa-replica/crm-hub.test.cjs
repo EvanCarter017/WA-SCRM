@@ -4544,3 +4544,139 @@ test('35. Logistics exception/expired instant bell + desktop notifications, seco
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('36. first_visited_at MIN alignment, outdated backfill, epoch-0 guard, last_visited_at MAX & silent historical backfill', async () => {
+  const dir = makeTempDir('scrm-visit-min-');
+  let app = null;
+  try {
+    app = await startTestScrmServer(dir);
+    const adminCookie = await app.login('admin');
+
+    const tAnon = '2026-12-02T05:41:06.000Z';
+    const tLead = '2026-12-02T05:45:23.000Z';
+    const tLater = '2026-12-10T10:00:00.000Z';
+    const tRevisit = '2026-12-23T15:37:40.000Z';
+
+    // 1) Initial identified push records identified capture timestamp (4m17s after anonymous click)
+    const r1 = app.crmHub.service.ingestStorefrontEvent({
+      eventId: 'evt_visit_min_1',
+      eventType: 'customer.identified',
+      envelope: {
+        storeId: 's0010',
+        storeDomain: 'dalhoben.com',
+        occurredAt: tRevisit,
+        customer: {
+          storeId: 's0010',
+          storeDomain: 'dalhoben.com',
+          email: 'joshua.visit@example.com',
+          phone: '+14325554408',
+          name: 'Joshua Visit',
+          mediaBuyer: 'mangguo',
+          firstVisitedAt: tLead,
+          lastVisitedAt: tRevisit,
+          cartItems: [{ title: 'RT5', qty: 1, unitPrice: '120.00' }],
+          updatedAt: tRevisit,
+        },
+      },
+      nowIso: tRevisit,
+    });
+    assert.equal(r1.ok, true);
+    const cid = r1.customerId;
+    const fp1 = app.crmHub.db.prepare(`SELECT first_visited_at, last_visited_at FROM crm_customer_fingerprints WHERE customer_id = ? AND store_domain = 'dalhoben.com'`).get(cid);
+    assert.equal(fp1.first_visited_at, tLead);
+    assert.equal(fp1.last_visited_at, tRevisit);
+    const tlCount1 = app.crmHub.db.prepare(`SELECT COUNT(*) AS n FROM crm_timeline_events WHERE customer_id = ? AND category = 'profile'`).get(cid).n;
+    assert.equal(tlCount1, 1);
+
+    // 2) Later revisit carrying a LATER firstVisitedAt or bogus epoch-0 must NOT move first_visited_at forward or poison with 1970
+    const tRevisit2 = '2026-12-23T16:00:00.000Z';
+    const r2 = app.crmHub.service.ingestStorefrontEvent({
+      eventId: 'evt_visit_min_2',
+      eventType: 'customer.revisited',
+      envelope: {
+        storeId: 's0010',
+        storeDomain: 'dalhoben.com',
+        occurredAt: tRevisit2,
+        customer: {
+          storeId: 's0010',
+          storeDomain: 'dalhoben.com',
+          email: 'joshua.visit@example.com',
+          firstVisitedAt: '1970-01-01T00:00:00.000Z',
+          lastVisitedAt: tLater, // older than tRevisit -> must not regress last_visited_at!
+          updatedAt: tRevisit2,
+        },
+      },
+      nowIso: tRevisit2,
+    });
+    assert.equal(r2.ok, true);
+    const fp2 = app.crmHub.db.prepare(`SELECT first_visited_at, last_visited_at FROM crm_customer_fingerprints WHERE customer_id = ? AND store_domain = 'dalhoben.com'`).get(cid);
+    assert.equal(fp2.first_visited_at, tLead, 'epoch-0 must be rejected');
+    assert.equal(fp2.last_visited_at, tRevisit, 'older lastVisitedAt must not regress newer last_visited_at');
+
+    // 3) Outdated historical backfill (updatedAt < existing) carrying earlier anonymous touchpoint STILL backfills first_visited_at silently
+    const r3 = app.crmHub.service.ingestStorefrontEvent({
+      eventId: 'evt_visit_min_3',
+      eventType: 'customer.identified',
+      envelope: {
+        storeId: 's0010',
+        storeDomain: 'dalhoben.com',
+        occurredAt: tLead,
+        isHistoricalBackfill: true,
+        customer: {
+          storeId: 's0010',
+          storeDomain: 'dalhoben.com',
+          email: 'joshua.visit@example.com',
+          firstVisitedAt: tAnon,
+          lastVisitedAt: tLead,
+          cartItems: [], // must NOT overwrite existing cart
+          updatedAt: tLead,
+        },
+      },
+      nowIso: '2026-12-24T01:00:00.000Z',
+    });
+    assert.equal(r3.ok, true);
+    assert.equal(r3.ignoredOutdated, true);
+    assert.equal(r3.backfilledFirstVisitedAt, true);
+    const fp3 = app.crmHub.db.prepare(`SELECT first_visited_at, last_visited_at, cart_items_json FROM crm_customer_fingerprints WHERE customer_id = ? AND store_domain = 'dalhoben.com'`).get(cid);
+    assert.equal(fp3.first_visited_at, tAnon, 'earlier anonymous landing time must backfill first_visited_at');
+    assert.equal(fp3.last_visited_at, tRevisit, 'last_visited_at must remain preserved');
+    assert.equal(JSON.parse(fp3.cart_items_json).length, 1, 'existing cart must remain untouched on outdated backfill');
+
+    // 4) Fresh-updatedAt historical backfill (isHistoricalBackfill: true) updates MIN first_visited_at with 0 timeline spam
+    const tEvenEarlier = '2026-12-01T22:00:00.000Z';
+    const tNowBackfill = '2026-12-24T02:00:00.000Z';
+    const tlBefore4 = app.crmHub.db.prepare(`SELECT COUNT(*) AS n FROM crm_timeline_events WHERE customer_id = ?`).get(cid).n;
+    const r4 = app.crmHub.service.ingestStorefrontEvent({
+      eventId: 'evt_visit_min_4',
+      eventType: 'customer.identified',
+      envelope: {
+        storeId: 's0010',
+        storeDomain: 'dalhoben.com',
+        occurredAt: tNowBackfill,
+        isHistoricalBackfill: true,
+        customer: {
+          storeId: 's0010',
+          storeDomain: 'dalhoben.com',
+          email: 'joshua.visit@example.com',
+          firstVisitedAt: tEvenEarlier,
+          lastVisitedAt: tLead,
+          updatedAt: tNowBackfill,
+        },
+      },
+      nowIso: tNowBackfill,
+    });
+    assert.equal(r4.ok, true);
+    assert.equal(r4.throttledNotify, true);
+    const tlAfter4 = app.crmHub.db.prepare(`SELECT COUNT(*) AS n FROM crm_timeline_events WHERE customer_id = ?`).get(cid).n;
+    assert.equal(tlAfter4, tlBefore4, 'isHistoricalBackfill=true must not write noisy timeline rows');
+
+    const listRes = await (await fetch(`${app.baseUrl}/api/crm/customers`, { headers: { Cookie: adminCookie } })).json();
+    const item = listRes.items.find((x) => x.id === cid);
+    assert.ok(item);
+    assert.equal(item.firstVisitedAt, tEvenEarlier);
+    assert.equal(item.lastVisitedAt, tRevisit);
+  } finally {
+    if (app) await app.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

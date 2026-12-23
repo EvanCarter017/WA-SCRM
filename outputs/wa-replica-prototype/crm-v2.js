@@ -2804,8 +2804,15 @@
       : '';
     const postalCode = c.address?.postalCode || c.address?.postal_code || c.address?.zip || '';
     const buyersLabel = Array.from(new Set((c.stores || []).map((s) => s.mediaBuyerLabel || s.mediaBuyer).filter(Boolean))).join(' / ') || '未归属';
-    const firstVisitIso = (c.fingerprints || []).map((f) => f.firstVisitedAt).filter(Boolean).sort()[0] || c.createdAt || null;
-    const lastVisitIso = (c.fingerprints || []).map((f) => f.lastVisitedAt).filter(Boolean).sort().reverse()[0] || null;
+    const fpsSortedFirst = (c.fingerprints || [])
+      .filter((f) => f && f.firstVisitedAt && parseMs(f.firstVisitedAt) > 0)
+      .sort((a, b) => parseMs(a.firstVisitedAt) - parseMs(b.firstVisitedAt));
+    const earliestFp = fpsSortedFirst[0] || null;
+    const firstVisitIso = earliestFp?.firstVisitedAt || c.createdAt || null;
+    const lastVisitIso = (c.fingerprints || [])
+      .map((f) => f?.lastVisitedAt)
+      .filter((x) => x && parseMs(x) > 0)
+      .sort((a, b) => parseMs(b) - parseMs(a))[0] || null;
     const lcAt = c.lastContactAt || c.collisionBanner?.lastContactAt || null;
     const lcBy = c.lastContactBy || c.collisionBanner?.lastContactBy || '—';
     const lcCh = c.lastContactChannel || c.collisionBanner?.lastContactChannel || 'WhatsApp';
@@ -2852,7 +2859,39 @@
       return ost !== 'cancelled' && ost !== 'refunded' && String(o.fulfillmentStatus || '').toLowerCase() === 'archived';
     }).length;
     const ordTabBadge = formalOrders.length + abandonedList.length;
-    const tlList = Array.isArray(c.timeline) ? c.timeline : [];
+    const rawTlList = Array.isArray(c.timeline) ? c.timeline : [];
+    const tlList = rawTlList.slice();
+    const hasFirstVisitAnchor = rawTlList.some((e) => e && (e.isMilestone || String(e.title || '').startsWith('首次进站')));
+    if (firstVisitIso && !hasFirstVisitAnchor) {
+      const isFpAnchor = Boolean(earliestFp?.firstVisitedAt);
+      const attrNorm = earliestFp?.attributionNorm || earliestFp?.attribution?._norm || null;
+      const attrParts = [];
+      if (attrNorm?.channelLabel || attrNorm?.source) {
+        attrParts.push([attrNorm.channelLabel || attrNorm.source, attrNorm.medium].filter(Boolean).join(' / '));
+      }
+      if (attrNorm?.campaign) attrParts.push(attrNorm.campaign);
+      const anchorTitle = isFpAnchor
+        ? `首次进站${earliestFp.storeDomain ? ` (${earliestFp.storeDomain})` : ''}`
+        : '首次建档';
+      const anchorDetail = isFpAnchor
+        ? (attrParts.length ? `${attrParts.join(' · ')} · 客户最早进站锚点` : '独立站最早进站记录（只读锚点）')
+        : '客户首次进入 SCRM 建档时间（只读锚点）';
+      tlList.push({
+        id: `milestone_first_visit_${c.id}`,
+        storeId: earliestFp?.storeId || null,
+        category: 'profile',
+        title: anchorTitle,
+        detail: anchorDetail,
+        actor: isFpAnchor ? 'storefront' : 'system',
+        occurredAt: firstVisitIso,
+        isMilestone: true,
+      });
+      tlList.sort((a, b) => {
+        const diff = parseMs(b.occurredAt) - parseMs(a.occurredAt);
+        if (diff !== 0) return diff;
+        return (a.isMilestone ? 1 : 0) - (b.isMilestone ? 1 : 0);
+      });
+    }
     const tlBucketOf = (cat) => {
       const k = String(cat || '').toLowerCase();
       if (k === 'order' || k === 'abandoned') return 'order';
@@ -3209,7 +3248,7 @@
               </div>`
             : ''}
           <div class="crm2-timeline" id="crm2-tl-list">
-            ${tlList.length ? tlList.map((e) => `<div class="crm2-tl-row" data-crm2-tl-cat="${tlBucketOf(e.category)}"><span class="crm2-muted">${esc(fmtTime(e.occurredAt))}</span> <strong>${esc(e.title)}</strong> ${esc(e.detail)}</div>`).join('') : '<div class="crm2-muted">暂无时间线记录</div>'}
+            ${tlList.length ? tlList.map((e) => `<div class="crm2-tl-row${e.isMilestone ? ' is-milestone' : ''}" data-crm2-tl-cat="${tlBucketOf(e.category)}"${e.isMilestone ? ' data-crm2-tl-milestone="1"' : ''}><span class="crm2-muted">${esc(fmtTime(e.occurredAt))}</span>${e.isMilestone ? ' <span class="crm2-tl-anchor-badge">里程碑</span>' : ''} <strong>${esc(e.title)}</strong> ${esc(e.detail)}</div>`).join('') : '<div class="crm2-muted">暂无时间线记录</div>'}
           </div>
           <div class="crm2-muted crm2-subfilter-empty" id="crm2-tl-filter-empty" hidden>该分类暂无时间线记录</div>
         </div>
@@ -4602,7 +4641,7 @@
         `<th scope="col" class="crm2-col-country">国家</th>`,
         `<th scope="col" class="crm2-grade-head crm2-col-grade">${sortThHtml('等级', 'tier_asc', 'tier_desc')}</th>`,
         `<th scope="col" class="crm2-col-contact">联系方式</th>`,
-        `<th scope="col" class="crm2-col-time">${sortThHtml('进站时间', 'first_visit_asc', 'last_visit_desc')}</th>`,
+        `<th scope="col" class="crm2-col-time crm2-col-visit">${sortThHtml('进站 / 复访', 'first_visit_asc', state.sort === 'first_visit_desc' ? 'first_visit_desc' : 'last_visit_desc')}</th>`,
         `<th scope="col" class="crm2-col-value">${sortThHtml('订单 / 购物车价值', 'spent_asc', 'spent_desc')}</th>`,
         `<th scope="col" class="crm2-col-time">最近下单时间</th>`,
         `<th scope="col" class="crm2-sticky-right">操作</th>`,
@@ -4780,6 +4819,37 @@
                 valueHtml = '<span class="crm2-cell-empty">—</span>';
               }
               const firstVisitTxt = fmtShortTime(c.firstVisitedAt);
+              const lastVisitTxt = fmtShortTime(c.lastVisitedAt);
+              const hasFirstVisit = firstVisitTxt !== '—';
+              const hasLastVisit = lastVisitTxt !== '—';
+              const isRevisitSort = state.sort === 'last_visit_desc';
+              const visitTip = `首次进站：${hasFirstVisit ? firstVisitTxt : '暂无'} · 最近复访：${hasLastVisit ? lastVisitTxt : '暂无'}`;
+              let visitCellHtml = '<span class="crm2-cell-empty">—</span>';
+              if (hasFirstVisit || hasLastVisit) {
+                if (isRevisitSort) {
+                  if (hasLastVisit) {
+                    visitCellHtml = `<div class="crm2-visit-stack" data-crm2-visit-cell="1" title="${esc(visitTip)}">
+                      <div class="crm2-visit-line is-primary is-revisit"><span class="crm2-visit-k is-revisit">复</span><span>${esc(lastVisitTxt)}</span></div>
+                      ${hasFirstVisit ? `<div class="crm2-visit-line is-sub"><span class="crm2-visit-k">首</span><span>${esc(firstVisitTxt)}</span></div>` : ''}
+                    </div>`;
+                  } else {
+                    visitCellHtml = `<div class="crm2-visit-stack" data-crm2-visit-cell="1" title="${esc(visitTip)}">
+                      <div class="crm2-visit-line is-primary"><span class="crm2-visit-k">首</span><span>${esc(firstVisitTxt)}</span></div>
+                      <div class="crm2-visit-line is-sub"><span class="crm2-visit-none">暂无复访</span></div>
+                    </div>`;
+                  }
+                } else {
+                  const showRevisitSub = hasLastVisit && (!hasFirstVisit || lastVisitTxt !== firstVisitTxt);
+                  visitCellHtml = `<div class="crm2-visit-stack" data-crm2-visit-cell="1" title="${esc(visitTip)}">
+                    ${hasFirstVisit
+                      ? `<div class="crm2-visit-line is-primary"><span class="crm2-visit-k">首</span><span>${esc(firstVisitTxt)}</span></div>`
+                      : ''}
+                    ${showRevisitSub
+                      ? `<div class="crm2-visit-line ${hasFirstVisit ? 'is-sub' : 'is-primary'}"><span class="crm2-visit-k is-revisit">复</span><span>${esc(lastVisitTxt)}</span></div>`
+                      : ''}
+                  </div>`;
+                }
+              }
               const latestOrderTxt = fmtShortTime(c.latestOrderAt);
               return `<tr class="${rowCls}" data-crm2-table-row="${esc(c.id)}">
                 ${chkTd}
@@ -4787,7 +4857,7 @@
                 <td class="crm2-col-country">${countryHtml}</td>
                 ${gradeTd}
                 ${contactTd}
-                <td class="crm2-time-cell crm2-col-time">${firstVisitTxt === '—' ? '<span class="crm2-cell-empty">—</span>' : esc(firstVisitTxt)}</td>
+                <td class="crm2-time-cell crm2-col-time crm2-col-visit">${visitCellHtml}</td>
                 <td class="crm2-nowrap crm2-order-col crm2-col-value">${valueHtml}</td>
                 <td class="crm2-time-cell crm2-col-time">${latestOrderTxt === '—' ? '<span class="crm2-cell-empty">—</span>' : esc(latestOrderTxt)}</td>
                 ${opsTd}
@@ -4882,6 +4952,7 @@
               <span class="crm2-store-tag">${esc(c.mediaBuyerLabel || '未归属')}</span>
             </div>
             <div class="crm2-muted">手机：${esc(c.primaryPhone || '—')} · 邮箱：${esc(c.primaryEmail || '—')}</div>
+            <div class="crm2-muted">首访：${esc(fmtShortTime(c.firstVisitedAt))}${c.lastVisitedAt ? ` · 复访：${esc(fmtShortTime(c.lastVisitedAt))}` : ''}</div>
             <div class="crm2-muted">地址：${esc(c.addressLine || '—')} · 邮编：${esc(c.postalCode || '—')} · 生日：${esc(c.birthday || '未填')}</div>
             <div class="crm2-muted">关注 ${c.followedCount || 0} · 加购 ${c.cartCount || 0} · 浏览 ${c.viewedCount || 0} · 已购 ${c.purchasedCount || 0} · ${Number(c.totalSpent || 0) > 0 ? `<strong>$${esc(c.totalSpent)}</strong>` : (Number(c.potentialAmount || 0) > 0 ? `<strong style="color:${normTier(c.tier) === 'A' ? '#c2410c' : '#6d28d9'}">${normTier(c.tier) === 'A' ? '弃单' : '购物车'} $${fmtUsdMoney(c.potentialAmount)}</strong>` : '<strong>$0.00</strong>')}</div>
             <div class="crm2-btn-row" style="margin-top:4px">
