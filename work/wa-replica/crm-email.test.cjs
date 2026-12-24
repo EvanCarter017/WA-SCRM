@@ -345,12 +345,14 @@ test('end-to-end Phase 3 HTTP flow: HMAC inbound, threading, English-name outbou
     })).json();
     assert.equal(tr1.cached, false);
     assert.match(tr1.translatedText, /^\[中文\] Hi Jessica/);
+    assert.match(tr1.translatedSubject, /^\[中文\] Question about my order #9981/);
     const tr2 = await (await fetch(`${srv.base}/api/crm/emails/messages/${encodeURIComponent(firstMsg.id)}/translate`, {
       method: 'POST',
       headers: { Cookie: mangoCookie, 'Content-Type': 'application/json' },
       body: JSON.stringify({ to: '中文' }),
     })).json();
     assert.equal(tr2.cached, true);
+    assert.equal(tr2.translatedSubject, tr1.translatedSubject);
 
     // 5. Reply via English name prefix (jessica@dalhoben.com) with attachment + threading headers + auto-resolve email_reply todo
     const sendRes = await fetch(`${srv.base}/api/crm/customers/${encodeURIComponent(inbData.customerId)}/emails/send`, {
@@ -1255,6 +1257,122 @@ test('Email +tag canonical dedup (checkout blur + reverse batch) and inbound rep
     });
     assert.equal(badStrangerReply.status, 400);
     assert.equal((await badStrangerReply.json()).code, 'RECIPIENT_MISMATCH_IN_THREAD');
+  } finally {
+    await srv?.close();
+    cleanupDir(dir);
+  }
+});
+
+test('email subject AI translation: thread translate-subject, message cache reuse, force refresh, search, RBAC & PII masking', async () => {
+  const dir = makeTempDir();
+  let srv;
+  const translateCalls = [];
+  let seq = 0;
+  try {
+    srv = await startTestServer(dir, {
+      hubOptions: {
+        emailTranslateFn: async ({ text, to }) => {
+          seq += 1;
+          translateCalls.push({ text, to });
+          return `"主题：译文${seq} · ${text}"`;
+        },
+      },
+    });
+    await srv.site.auth.createUser({ username: 'admin', password: 'AdminPass123!', name: '主管', role: 'admin', mustChange: false });
+    await srv.site.auth.createUser({ username: 'tech', password: 'TechPass123!', name: '运维', role: 'tech', mustChange: false });
+    await srv.site.auth.createUser({ username: 'mango', password: 'MangoPass123!', name: '芒果', role: 'agent', site: 'mango', mustChange: false });
+    await srv.site.auth.createUser({ username: 'lijun', password: 'LijunPass123!', name: '李军', role: 'agent', site: 'lijun', mustChange: false });
+    srv.hub.service.setUserBoundStoreIds('mango', ['s0010']);
+    srv.hub.service.setUserBoundStoreIds('lijun', ['s0007']);
+
+    const adminCookie = await loginCookie(srv.base, 'admin', 'AdminPass123!');
+    const techCookie = await loginCookie(srv.base, 'tech', 'TechPass123!');
+    const mangoCookie = await loginCookie(srv.base, 'mango', 'MangoPass123!');
+    const lijunCookie = await loginCookie(srv.base, 'lijun', 'LijunPass123!');
+
+    const inb = srv.hub.service.ingestInboundEmail({
+      fromEmail: 'carlos.pr@example.com',
+      fromName: 'Carlos Rivera',
+      toEmail: 'jessica@dalhoben.com',
+      subject: 'Urgent order #PR9988 update - call +17875551234',
+      messageId: '<carlos-subj-001@example.com>',
+      text: 'Hola Jessica, please check my FedEx package.',
+    }, { eventId: 'evt_subj_tr_001' });
+    assert.equal(inb.ok, true);
+
+    // 1. RBAC: tech (403) and unbound cross-agent lijun (403) cannot translate thread subject
+    const techRes = await fetch(`${srv.base}/api/crm/emails/threads/${encodeURIComponent(inb.threadId)}/translate-subject`, {
+      method: 'POST',
+      headers: { Cookie: techCookie, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ to: '中文' }),
+    });
+    assert.equal(techRes.status, 403);
+    const lijunRes = await fetch(`${srv.base}/api/crm/emails/threads/${encodeURIComponent(inb.threadId)}/translate-subject`, {
+      method: 'POST',
+      headers: { Cookie: lijunCookie, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ to: '中文' }),
+    });
+    assert.equal(lijunRes.status, 403);
+
+    // 2. Agent translates thread subject -> strips surrounding quotes & "主题：" label, masks phone PII for agent, caches in SQLite
+    const t1 = await (await fetch(`${srv.base}/api/crm/emails/threads/${encodeURIComponent(inb.threadId)}/translate-subject`, {
+      method: 'POST',
+      headers: { Cookie: mangoCookie, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ to: '中文' }),
+    })).json();
+    assert.equal(t1.ok, true);
+    assert.equal(t1.cached, false);
+    assert.equal(translateCalls.length, 1);
+    assert.ok(!t1.translatedSubject.includes('17875551234'), 'agent translatedSubject must mask phone PII');
+    assert.ok(t1.translatedSubject.startsWith('译文1 · Urgent order #PR9988'), `unexpected sanitized subject: ${t1.translatedSubject}`);
+
+    // 3. Second call hits DB cache (0 extra translate calls)
+    const t2 = await (await fetch(`${srv.base}/api/crm/emails/threads/${encodeURIComponent(inb.threadId)}/translate-subject`, {
+      method: 'POST',
+      headers: { Cookie: mangoCookie, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ to: '中文' }),
+    })).json();
+    assert.equal(t2.cached, true);
+    assert.equal(translateCalls.length, 1);
+    assert.equal(t2.translatedSubject, t1.translatedSubject);
+
+    // 4. Thread list, search by Chinese translated subject, thread detail, and admin unmasked view all expose translatedSubject
+    const searchRes = await (await fetch(`${srv.base}/api/crm/emails/threads?q=${encodeURIComponent('译文1')}`, {
+      headers: { Cookie: mangoCookie },
+    })).json();
+    assert.equal(searchRes.items.length, 1);
+    assert.equal(searchRes.items[0].translatedSubject, t1.translatedSubject);
+
+    const adminDetail = await (await fetch(`${srv.base}/api/crm/emails/threads/${encodeURIComponent(inb.threadId)}?markRead=0`, {
+      headers: { Cookie: adminCookie },
+    })).json();
+    assert.ok(adminDetail.thread.translatedSubject.includes('+17875551234'), 'admin should receive unmasked translatedSubject');
+
+    // 5. Message translate reuses thread cached translatedSubject (only 1 LLM call for body, not 2!)
+    const msgTr = await (await fetch(`${srv.base}/api/crm/emails/messages/${encodeURIComponent(inb.messageId)}/translate`, {
+      method: 'POST',
+      headers: { Cookie: mangoCookie, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ to: '中文' }),
+    })).json();
+    assert.equal(msgTr.ok, true);
+    assert.equal(msgTr.cached, false);
+    assert.equal(translateCalls.length, 2, 'should only translate body because thread subject translation is already cached');
+    assert.equal(msgTr.translatedSubject, t1.translatedSubject);
+
+    // 6. Force re-translate thread subject updates both thread & already-translated message
+    const tForce = await (await fetch(`${srv.base}/api/crm/emails/threads/${encodeURIComponent(inb.threadId)}/translate-subject`, {
+      method: 'POST',
+      headers: { Cookie: mangoCookie, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ to: '中文', force: true }),
+    })).json();
+    assert.equal(tForce.cached, false);
+    assert.equal(translateCalls.length, 3);
+    assert.ok(tForce.translatedSubject.startsWith('译文3 · Urgent order #PR9988'));
+    const afterForce = await (await fetch(`${srv.base}/api/crm/emails/threads/${encodeURIComponent(inb.threadId)}?markRead=0`, {
+      headers: { Cookie: mangoCookie },
+    })).json();
+    assert.equal(afterForce.thread.translatedSubject, tForce.translatedSubject);
+    assert.equal(afterForce.messages[0].translatedSubject, tForce.translatedSubject);
   } finally {
     await srv?.close();
     cleanupDir(dir);

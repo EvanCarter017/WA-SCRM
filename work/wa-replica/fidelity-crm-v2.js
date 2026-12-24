@@ -207,6 +207,7 @@
     emailAiInstruction: '',
     emailAiResult: null,
     emailAiUndoDraft: '',
+    emailAiUndoSubject: '',
     emailNewComposerOpen: false,
     emailNewTarget: null,
     emailCtxOpen: true,
@@ -6207,6 +6208,7 @@
       state.emailThreadDetail = null;
       state.emailAiResult = null;
       state.emailAiUndoDraft = '';
+      state.emailAiUndoSubject = '';
       renderMainEmailInbox();
       return;
     }
@@ -6215,6 +6217,7 @@
     if (switched) {
       state.emailAiResult = null;
       state.emailAiUndoDraft = '';
+      state.emailAiUndoSubject = '';
     }
     if (!silent) {
       state.emailThreadLoading = true;
@@ -6265,6 +6268,7 @@
     }
     state.emailAiResult = null;
     state.emailAiUndoDraft = '';
+    state.emailAiUndoSubject = '';
     renderProfileEmailPanel();
     try {
       const res = await api(`/api/crm/customers/${encodeURIComponent(customerId)}/emails`);
@@ -6876,16 +6880,17 @@
           return `<a class="crm2-em-att" href="${esc(attUrl)}" target="_blank" rel="noopener noreferrer" download="${esc(a.filename)}">${thumb}<span>${esc(a.filename)}</span><small>${esc(emailFormatBytes(a.sizeBytes))}</small></a>`;
         }).join('')}</div>`
       : '';
-    const transHtml = m.translatedText && !transHidden
+    const transHtml = (m.translatedText || m.translatedSubject) && !transHidden
       ? `<div class="crm2-em-trans">
           <div class="crm2-em-trans-hd">
             <span>中文译文（${esc(m.translatedLang || '中文')}）</span>
             <div class="crm2-em-trans-acts">
-              <button type="button" class="crm2-btn crm2-btn-xs crm2-btn-ghost" data-crm2-copy="${esc(m.translatedText)}">复制译文</button>
+              <button type="button" class="crm2-btn crm2-btn-xs crm2-btn-ghost" data-crm2-copy="${esc(m.translatedSubject ? `${m.translatedSubject}\n\n${m.translatedText || ''}`.trim() : (m.translatedText || ''))}">复制译文</button>
               <button type="button" class="crm2-btn crm2-btn-xs crm2-btn-ghost" data-em-toggle-trans="${esc(m.id)}">收起</button>
             </div>
           </div>
-          <div class="crm2-em-trans-body">${esc(m.translatedText)}</div>
+          ${m.translatedSubject ? `<div class="crm2-em-trans-subj"><span class="crm2-em-trans-subj-lbl">标题</span><span>${esc(m.translatedSubject)}</span></div>` : ''}
+          ${m.translatedText ? `<div class="crm2-em-trans-body">${esc(m.translatedText)}</div>` : ''}
         </div>`
       : '';
     const splitBody = splitEmailQuotedBody(m.textBody || '');
@@ -6981,6 +6986,11 @@
       ? `<div class="crm2-em-pending-files">${state.emailPendingFiles.map((f, i) => `<span class="crm2-em-pfile">📎 ${esc(f.filename)} <small>${esc(emailFormatBytes(f.sizeBytes))}</small><button type="button" data-em-rm-file="${i}" aria-label="移除附件">×</button></span>`).join('')}</div>`
       : '';
 
+    const clipSvg = '<svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m21.44 11.05-9.19 9.19a6 6 0 0 1-8.49-8.49l8.57-8.57A4 4 0 1 1 18 8.84l-8.59 8.57a2 2 0 0 1-2.83-2.83l8.49-8.48"/></svg>';
+    const scriptSvg = '<svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/><path d="M8 9h8"/><path d="M8 13h5"/></svg>';
+    const sparkSvg = '<svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9.937 15.5A2 2 0 0 0 8.5 14.063l-6.135-1.582a.5.5 0 0 1 0-.962L8.5 9.936A2 2 0 0 0 9.937 8.5l1.582-6.135a.5.5 0 0 1 .963 0L14.063 8.5A2 2 0 0 0 15.5 9.937l6.135 1.581a.5.5 0 0 1 0 .964L15.5 14.063a2 2 0 0 0-1.437 1.437l-1.582 6.135a.5.5 0 0 1-.963 0z"/></svg>';
+    const langSvg = '<svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m5 8 6 6"/><path d="m4 14 6-6 2-3"/><path d="M2 5h12"/><path d="M7 2h1"/><path d="m22 22-5-10-5 10"/><path d="M14 18h6"/></svg>';
+
     const lockToMasked = Boolean(isPiiMasked() && (replyThread || customerId) && defaultTo);
     const lockReplyTo = Boolean((replyThread && toEmails.length <= 1) || lockToMasked);
     const identitySettingsHtml = `
@@ -7013,16 +7023,18 @@
           <input type="hidden" name="agentEnglishName" value="${esc(firstRep)}">
         </div>
       </div>
-      <label class="crm2-em-field">
-        <span>邮件主题</span>
-        <input name="subject" type="text" class="crm2-input" value="${esc(replySubj)}" maxlength="240" placeholder="${replyThread ? '回复主题' : '例如：Quick update on your order / inquiry'}" required>
-      </label>
+      <div class="crm2-em-field">
+        <div class="crm2-em-lbl-row">
+          <span>邮件主题</span>
+          <div class="crm2-em-subj-acts">
+            <button type="button" class="crm2-btn crm2-btn-xs crm2-em-ai-btn" data-em-ai-subj ${state.emailAiBusy ? 'disabled' : ''} title="按下方所选目标语言翻译邮件主题（单行自然表达，不自动发送）">${langSvg}<span>AI 翻译标题</span></button>
+            <button type="button" class="crm2-btn crm2-btn-xs crm2-btn-ghost" data-em-subj-undo hidden>撤销</button>
+          </div>
+        </div>
+        <input name="subject" type="text" class="crm2-input" value="${esc(replySubj)}" maxlength="240" placeholder="${replyThread ? '回复主题' : '例如：Quick update on your order / 支持输入中文后点右侧 AI 翻译标题'}" required>
+        <div class="crm2-em-subj-orig" data-em-subj-orig hidden></div>
+      </div>
     `;
-
-    const clipSvg = '<svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m21.44 11.05-9.19 9.19a6 6 0 0 1-8.49-8.49l8.57-8.57A4 4 0 1 1 18 8.84l-8.59 8.57a2 2 0 0 1-2.83-2.83l8.49-8.48"/></svg>';
-    const scriptSvg = '<svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/><path d="M8 9h8"/><path d="M8 13h5"/></svg>';
-    const sparkSvg = '<svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9.937 15.5A2 2 0 0 0 8.5 14.063l-6.135-1.582a.5.5 0 0 1 0-.962L8.5 9.936A2 2 0 0 0 9.937 8.5l1.582-6.135a.5.5 0 0 1 .963 0L14.063 8.5A2 2 0 0 0 15.5 9.937l6.135 1.581a.5.5 0 0 1 0 .964L15.5 14.063a2 2 0 0 0-1.437 1.437l-1.582 6.135a.5.5 0 0 1-.963 0z"/></svg>';
-    const langSvg = '<svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m5 8 6 6"/><path d="m4 14 6-6 2-3"/><path d="M2 5h12"/><path d="M7 2h1"/><path d="m22 22-5-10-5 10"/><path d="M14 18h6"/></svg>';
 
     const aiLangs = (typeof window.WA_AI_BRIDGE?.getLanguages === 'function' ? window.WA_AI_BRIDGE.getLanguages() : null) || ['英语', '西班牙语 (波多黎各)', '西班牙语 (美国·拉美)', '葡萄牙语', '法语', '德语', '意大利语', '日语', '中文'];
     const baseLangOpts = aiLangs.slice(0, 12);
@@ -7181,11 +7193,50 @@
           });
           if (res?.ok) {
             state.emailHiddenTransIds.delete(mid);
-            showMsg(res.cached ? '已加载缓存译文' : '已翻译为中文');
+            showMsg(res.cached ? '已加载缓存译文' : '已翻译标题与正文为中文');
             onReload({ force: true });
           }
         } catch (err) {
           showMsg(err?.message || '翻译失败');
+          btn.disabled = false;
+          btn.textContent = oldTxt;
+        }
+      });
+    });
+    root.querySelectorAll('[data-em-translate-subj]').forEach((btn) => {
+      btn.addEventListener('click', async (ev) => {
+        ev.stopPropagation();
+        const tid = btn.dataset.emTranslateSubj;
+        const force = btn.dataset.emSubjForce === '1';
+        const oldTxt = btn.textContent;
+        btn.disabled = true;
+        btn.textContent = '译中…';
+        try {
+          const res = await api(`/api/crm/emails/threads/${encodeURIComponent(tid)}/translate-subject`, {
+            method: 'POST',
+            body: { to: '中文', force },
+          });
+          if (res?.ok) {
+            const trSubj = String(res.translatedSubject || '').trim();
+            if (state.emailThreadDetail?.thread?.id === tid) {
+              state.emailThreadDetail.thread.translatedSubject = trSubj;
+              state.emailThreadDetail.thread.translatedSubjectLang = res.translatedLang || '中文';
+            }
+            const hit = state.emailThreads.find((x) => x.id === tid);
+            if (hit) {
+              hit.translatedSubject = trSubj;
+              hit.translatedSubjectLang = res.translatedLang || '中文';
+            }
+            const profHit = state.profileEmailData?.threads?.find?.((x) => x.id === tid);
+            if (profHit) {
+              profHit.translatedSubject = trSubj;
+              profHit.translatedSubjectLang = res.translatedLang || '中文';
+            }
+            showMsg(res.cached ? '已加载缓存标题译文' : '邮件标题已译为中文');
+            onReload({ force: true });
+          }
+        } catch (err) {
+          showMsg(err?.message || '标题翻译失败');
           btn.disabled = false;
           btn.textContent = oldTxt;
         }
@@ -7377,6 +7428,35 @@
     const aiPreviewHost = form.querySelector('[data-em-ai-preview-host]');
     const aiUndoBtn = form.querySelector('[data-em-ai-undo]');
     const aiToggleBtn = form.querySelector('[data-em-ai-panel-toggle]');
+    const subjectIn = form.querySelector('input[name="subject"]');
+    const aiSubjBtn = form.querySelector('[data-em-ai-subj]');
+    const aiSubjUndoBtn = form.querySelector('[data-em-subj-undo]');
+    const aiSubjOrigEl = form.querySelector('[data-em-subj-orig]');
+
+    const cleanOutboundSubject = (raw) => String(raw || '')
+      .replace(/[\r\n\t]+/g, ' ')
+      .replace(/\s{2,}/g, ' ')
+      .trim()
+      .replace(/^["'“”「」『』]+|["'“”「」『』]+$/g, '')
+      .trim()
+      .replace(/^(?:subject|主题|标题)\s*[:：]\s*/i, '')
+      .trim()
+      .replace(/^["'“”「」『』]+|["'“”「」『』]+$/g, '')
+      .trim()
+      .slice(0, 240);
+
+    const applyAiSubject = (newSubj, origSubj = '', toastLabel = '') => {
+      if (!subjectIn || !newSubj) return;
+      const prev = origSubj || subjectIn.value;
+      state.emailAiUndoSubject = prev;
+      subjectIn.value = newSubj;
+      if (aiSubjUndoBtn) aiSubjUndoBtn.hidden = false;
+      if (aiSubjOrigEl) {
+        aiSubjOrigEl.textContent = prev ? `原主题：${prev}` : '';
+        aiSubjOrigEl.hidden = !prev;
+      }
+      if (toastLabel) showMsg(toastLabel);
+    };
 
     const applyAiTextToBody = (newText, toastLabel = '已填入邮件正文，可随时点「撤销还原」') => {
       if (!taBody || !newText) return;
@@ -7384,8 +7464,18 @@
       taBody.value = newText;
       if (aiUndoBtn) aiUndoBtn.hidden = false;
       taBody.focus();
-      showMsg(toastLabel);
+      if (toastLabel) showMsg(toastLabel);
     };
+
+    aiSubjUndoBtn?.addEventListener('click', () => {
+      if (!subjectIn) return;
+      subjectIn.value = state.emailAiUndoSubject || '';
+      state.emailAiUndoSubject = '';
+      aiSubjUndoBtn.hidden = true;
+      if (aiSubjOrigEl) { aiSubjOrigEl.textContent = ''; aiSubjOrigEl.hidden = true; }
+      subjectIn.focus();
+      showMsg('已还原原邮件主题');
+    });
 
     aiUndoBtn?.addEventListener('click', () => {
       if (!taBody) return;
@@ -7420,25 +7510,40 @@
         return;
       }
       if (res.kind === 'translate' && aiPreviewHost) {
+        const hasSubj = Boolean(res.subjectText);
         aiPreviewHost.hidden = false;
         aiPreviewHost.innerHTML = `
           <div class="crm2-em-ai-trans-card">
             <div class="crm2-em-ai-trans-hd">
-              <span>AI 译文预览（目标语：<strong>${esc(res.targetLang)}</strong> · 已结合上下文与团队语气）</span>
+              <span>AI 译文预览（目标语：<strong>${esc(res.targetLang)}</strong> · 已结合上下文与区域习惯）</span>
               <div class="crm2-btn-row">
-                <button type="button" class="crm2-btn crm2-btn-xs crm2-btn-primary" data-em-ai-apply-trans>一键替换正文</button>
+                ${hasSubj
+                  ? `<button type="button" class="crm2-btn crm2-btn-xs crm2-btn-primary" data-em-ai-apply-both>一键替换标题与正文</button>
+                     <button type="button" class="crm2-btn crm2-btn-xs" data-em-ai-apply-trans>仅替换正文</button>
+                     <button type="button" class="crm2-btn crm2-btn-xs" data-em-ai-apply-subj>仅替换标题</button>`
+                  : '<button type="button" class="crm2-btn crm2-btn-xs crm2-btn-primary" data-em-ai-apply-trans>一键替换正文</button>'}
                 <button type="button" class="crm2-btn crm2-btn-xs" data-em-ai-copy-trans>复制</button>
                 <button type="button" class="crm2-btn crm2-btn-xs crm2-btn-ghost" data-em-ai-dismiss>收起</button>
               </div>
             </div>
+            ${hasSubj ? `<div class="crm2-em-ai-trans-subj"><span class="crm2-em-trans-subj-lbl">标题译文</span><strong>${esc(res.subjectText)}</strong></div>` : ''}
             <div class="crm2-em-ai-trans-text">${esc(res.text)}</div>
           </div>`;
+        aiPreviewHost.querySelector('[data-em-ai-apply-both]')?.addEventListener('click', () => {
+          applyAiSubject(res.subjectText, res.origSubject || '');
+          applyAiTextToBody(res.text, `已同步替换 ${res.targetLang} 标题与正文，核对后发送`);
+          state.emailAiResult = null;
+          renderEmailAiResult();
+        });
+        aiPreviewHost.querySelector('[data-em-ai-apply-subj]')?.addEventListener('click', () => {
+          applyAiSubject(res.subjectText, res.origSubject || '', `已替换为 ${res.targetLang} 邮件主题`);
+        });
         aiPreviewHost.querySelector('[data-em-ai-apply-trans]')?.addEventListener('click', () => {
           applyAiTextToBody(res.text, `已替换为 ${res.targetLang} 译文，核对后发送`);
           state.emailAiResult = null;
           renderEmailAiResult();
         });
-        aiPreviewHost.querySelector('[data-em-ai-copy-trans]')?.addEventListener('click', () => copyText(res.text));
+        aiPreviewHost.querySelector('[data-em-ai-copy-trans]')?.addEventListener('click', () => copyText(hasSubj ? `${res.subjectText}\n\n${res.text}` : res.text));
         aiPreviewHost.querySelector('[data-em-ai-dismiss]')?.addEventListener('click', () => {
           state.emailAiResult = null;
           renderEmailAiResult();
@@ -7601,30 +7706,69 @@
       }
     });
 
+    const translateEmailOutboundChunk = async (text, targetLang, channel, { context, customerId }) => {
+      if (typeof window.WA_AI_BRIDGE?.runReply === 'function') {
+        if (!window.WA_AI_BRIDGE.isConfigured()) throw new Error('AI 服务尚未配置，请联系运维在 /tech/ai 配置');
+        if (!window.WA_AI_BRIDGE.isCapEnabled('translate.outbound')) throw new Error('「发送前翻译」已在运维中心停用');
+        const r = await window.WA_AI_BRIDGE.runReply({ text, to: targetLang, context, customerId, channel });
+        if (!r?.ok) throw new Error('未能获取译文，请稍后重试');
+        return String(r.text || '').trim();
+      }
+      const r = await api('/api/ai/reply', { method: 'POST', body: { text, to: targetLang, context, channel } });
+      return String(r?.text || '').trim();
+    };
+
+    aiSubjBtn?.addEventListener('click', async () => {
+      const rawSubj = String(subjectIn?.value || '').trim();
+      if (!rawSubj) { showMsg('请先输入邮件主题'); subjectIn?.focus(); return; }
+      const targetLang = aiLangSel?.value || state.emailAiLang || '英语';
+      const { context, customerId } = getEmailAiRuntimeContext();
+      const oldHtml = aiSubjBtn.innerHTML;
+      state.emailAiBusy = true;
+      aiSubjBtn.disabled = true;
+      aiSubjBtn.textContent = '翻译中…';
+      try {
+        const nextSubj = cleanOutboundSubject(await translateEmailOutboundChunk(rawSubj, targetLang, 'email-subject', { context, customerId }));
+        if (nextSubj) {
+          applyAiSubject(nextSubj, rawSubj, `邮件主题已译为 ${targetLang}，核对后发送（可点撤销还原）`);
+        }
+      } catch (err) {
+        showMsg(err?.message || '邮件主题 AI 翻译暂不可用');
+      } finally {
+        state.emailAiBusy = false;
+        aiSubjBtn.disabled = false;
+        aiSubjBtn.innerHTML = oldHtml;
+      }
+    });
+
     form.querySelectorAll('[data-em-ai="translate"]').forEach((btn) => {
       btn.addEventListener('click', async () => {
         const raw = String(taBody?.value || '').trim();
         if (!raw) { showMsg('请先输入邮件正文草稿'); return; }
         const targetLang = aiLangSel?.value || state.emailAiLang || '英语';
+        const rawSubj = String(subjectIn?.value || '').trim();
+        const shouldCoTranslateSubj = Boolean(rawSubj && /[\u4e00-\u9fff]/.test(rawSubj) && !/中文|chinese/i.test(targetLang));
         const { context, customerId } = getEmailAiRuntimeContext();
         const oldHtml = btn.innerHTML;
         state.emailAiBusy = true;
         btn.disabled = true;
-        btn.textContent = '翻译中…';
+        btn.textContent = shouldCoTranslateSubj ? '翻译标题与正文…' : '翻译中…';
         try {
-          let nextTxt = '';
-          if (typeof window.WA_AI_BRIDGE?.runReply === 'function') {
-            if (!window.WA_AI_BRIDGE.isConfigured()) throw new Error('AI 服务尚未配置，请联系运维在 /tech/ai 配置');
-            if (!window.WA_AI_BRIDGE.isCapEnabled('translate.outbound')) throw new Error('「发送前翻译」已在运维中心停用');
-            const r = await window.WA_AI_BRIDGE.runReply({ text: raw, to: targetLang, context, customerId, channel: 'email' });
-            if (!r?.ok) throw new Error('未能获取译文，请稍后重试');
-            nextTxt = String(r.text || '').trim();
-          } else {
-            const r = await api('/api/ai/reply', { method: 'POST', body: { text: raw, to: targetLang, context, channel: 'email' } });
-            nextTxt = String(r?.text || '').trim();
-          }
+          const [nextTxt, rawNextSubj] = await Promise.all([
+            translateEmailOutboundChunk(raw, targetLang, 'email', { context, customerId }),
+            shouldCoTranslateSubj
+              ? translateEmailOutboundChunk(rawSubj, targetLang, 'email-subject', { context, customerId }).catch(() => '')
+              : Promise.resolve(''),
+          ]);
+          const nextSubj = rawNextSubj ? cleanOutboundSubject(rawNextSubj) : '';
           if (nextTxt) {
-            state.emailAiResult = { kind: 'translate', text: nextTxt, targetLang };
+            state.emailAiResult = {
+              kind: 'translate',
+              text: nextTxt,
+              subjectText: nextSubj && nextSubj !== rawSubj ? nextSubj : '',
+              origSubject: rawSubj,
+              targetLang,
+            };
             renderEmailAiResult();
           }
         } catch (err) {
@@ -7719,7 +7863,7 @@
 
     const threadTabsHtml = threads.length
       ? `<div class="crm2-em-thread-bar">
-          ${threads.map((t) => `<button type="button" class="crm2-em-tchip${activeThread?.id === t.id ? ' active' : ''}" data-em-pick-thread="${esc(t.id)}">
+          ${threads.map((t) => `<button type="button" class="crm2-em-tchip${activeThread?.id === t.id ? ' active' : ''}" data-em-pick-thread="${esc(t.id)}" title="${esc(t.translatedSubject ? `${t.subject}\n译：${t.translatedSubject}` : (t.subject || ''))}">
             <span>${esc(t.subject || '(无主题)')}</span>
             <small>${t.messageCount}</small>
             ${t.awaitingReply ? '<i class="crm2-em-dot" title="待回复"></i>' : ''}
@@ -7729,10 +7873,15 @@
         </div>`
       : `<div class="crm2-em-thread-bar"><span class="crm2-muted">暂无历史邮件往来，可直接在下方发起第一封 1v1 邮件。</span><button type="button" class="crm2-btn crm2-btn-xs crm2-btn-ghost" data-em-prof-reload>刷新</button></div>`;
 
+    const activeCanTrSubj = Boolean(activeThread?.subject && !/^\((?:no subject|无主题)\)$/i.test(String(activeThread.subject).trim()));
     const msgsHtml = activeThread
       ? `<div class="crm2-em-thread-head" style="padding:0 0 10px;margin-bottom:12px">
-          <div>
-            <h4>${esc(activeThread.subject)}</h4>
+          <div class="crm2-em-thread-head-main">
+            <div class="crm2-em-subj-line">
+              <h4>${esc(activeThread.subject)}</h4>
+              ${activeCanTrSubj ? `<button type="button" class="crm2-btn crm2-btn-xs crm2-em-subj-tr-btn" data-em-translate-subj="${esc(activeThread.id)}" data-em-subj-force="${activeThread.translatedSubject ? '1' : '0'}" title="使用 AI 将该邮件主题译为中文（自动缓存）">${activeThread.translatedSubject ? '重译标题' : '译标题'}</button>` : ''}
+            </div>
+            ${activeThread.translatedSubject ? `<div class="crm2-em-subj-trans" data-em-subj-trans-line><span class="crm2-em-subj-trans-tag">译</span><span>${esc(activeThread.translatedSubject)}</span></div>` : ''}
             <div class="crm2-em-route-strip">
               <span class="crm2-store-tag">${esc(activeThread.storeId)} · ${esc(activeThread.storeDomain)}</span>
               <span>往来邮箱：<code>${esc(activeThread.customerEmail)}</code></span>
@@ -7771,6 +7920,7 @@
         state.emailPendingFiles = [];
         state.emailAiResult = null;
         state.emailAiUndoDraft = '';
+        state.emailAiUndoSubject = '';
         renderProfileEmailPanel();
       });
     });
@@ -8293,6 +8443,7 @@
                   </button>
                 </div>
                 <div class="crm2-em-row-subj">${esc(t.subject || '(无主题)')}</div>
+                ${t.translatedSubject && t.translatedSubject !== t.subject ? `<div class="crm2-em-row-subj-trans" title="${esc(t.translatedSubject)}">${esc(t.translatedSubject)}</div>` : ''}
                 <div class="crm2-em-row-snip">${esc(t.lastSnippet || t.customerEmail)}</div>
                 <div class="crm2-em-row-tags">
                   ${emailStoreTagHtml(t.storeId)}
@@ -8364,8 +8515,12 @@
         : curThread
           ? `<div class="crm2-em-detail-pane">
               <div class="crm2-em-thread-head">
-                <div style="min-width:0;flex:1">
-                  <h3>${esc(curThread.subject || '(无主题)')}</h3>
+                <div class="crm2-em-thread-head-main">
+                  <div class="crm2-em-subj-line">
+                    <h3>${esc(curThread.subject || '(无主题)')}</h3>
+                    ${curThread.subject && !/^\((?:no subject|无主题)\)$/i.test(String(curThread.subject).trim()) ? `<button type="button" class="crm2-btn crm2-btn-xs crm2-em-subj-tr-btn" data-em-translate-subj="${esc(curThread.id)}" data-em-subj-force="${curThread.translatedSubject ? '1' : '0'}" title="使用 AI 将该邮件主题译为中文（自动缓存）">${curThread.translatedSubject ? '重译标题' : '译标题'}</button>` : ''}
+                  </div>
+                  ${curThread.translatedSubject ? `<div class="crm2-em-subj-trans" data-em-subj-trans-line><span class="crm2-em-subj-trans-tag">译</span><span>${esc(curThread.translatedSubject)}</span></div>` : ''}
                   <div class="crm2-em-route-strip">
                     <strong>${esc(curThread.customerName || curThread.customerEmail)}</strong>
                     ${namePartsHtml(detail.customerSummary || { name: curThread.customerName || '' }, 'email-head')}
@@ -8375,12 +8530,12 @@
                     ${curThread.suppressed ? '<span class="crm2-pill is-unsubscribed">已退订</span>' : ''}
                   </div>
                 </div>
-                <div class="crm2-btn-row">
-                  ${readOnlySup ? '' : `<button type="button" class="crm2-btn crm2-btn-sm${curThread.awaitingReply ? ' crm2-btn-await-clear' : ''}" data-em-inbox-awaiting="${esc(curThread.id)}" data-em-awaiting="${curThread.awaitingReply ? '0' : '1'}" title="${curThread.awaitingReply ? '标记为无需回复，清除待回复状态与邮件待办' : '重新标记为待回复'}">${curThread.awaitingReply ? '取消待回复' : '标为待回复'}</button>`}
-                  <button type="button" class="crm2-btn crm2-btn-sm" data-em-inbox-read="${esc(curThread.id)}" data-em-unread="${curThread.unreadCount > 0 ? '0' : '1'}">${curThread.unreadCount > 0 ? '标为已读' : '标为未读'}</button>
-                  <button type="button" class="crm2-btn crm2-btn-sm crm2-btn-danger-soft" data-em-inbox-spam="${esc(curThread.id)}" title="拉黑发件人与 Reply-To，删除该垃圾会话，并自动清理无订单空壳假客户">标为钓鱼/拉黑</button>
-                  <button type="button" class="crm2-btn crm2-btn-sm" data-em-toggle-ctx>${state.emailCtxOpen ? '隐藏客户侧栏' : '客户侧栏'}</button>
-                  <button type="button" class="crm2-btn crm2-btn-sm crm2-btn-primary" data-em-open-profile="${esc(curThread.customerId)}">客户档案</button>
+                <div class="crm2-btn-row crm2-em-thread-head-acts">
+                  ${readOnlySup ? '' : `<button type="button" class="crm2-btn crm2-btn-xs${curThread.awaitingReply ? ' crm2-btn-await-clear' : ''}" data-em-inbox-awaiting="${esc(curThread.id)}" data-em-awaiting="${curThread.awaitingReply ? '0' : '1'}" title="${curThread.awaitingReply ? '标记为无需回复，清除待回复状态与邮件待办' : '重新标记为待回复'}">${curThread.awaitingReply ? '取消待回复' : '标为待回复'}</button>`}
+                  <button type="button" class="crm2-btn crm2-btn-xs" data-em-inbox-read="${esc(curThread.id)}" data-em-unread="${curThread.unreadCount > 0 ? '0' : '1'}">${curThread.unreadCount > 0 ? '标为已读' : '标为未读'}</button>
+                  <button type="button" class="crm2-btn crm2-btn-xs crm2-btn-danger-soft" data-em-inbox-spam="${esc(curThread.id)}" title="拉黑发件人与 Reply-To，删除该垃圾会话，并自动清理无订单空壳假客户">标为钓鱼/拉黑</button>
+                  <button type="button" class="crm2-btn crm2-btn-xs" data-em-toggle-ctx>${state.emailCtxOpen ? '隐藏客户侧栏' : '客户侧栏'}</button>
+                  <button type="button" class="crm2-btn crm2-btn-xs crm2-btn-primary" data-em-open-profile="${esc(curThread.customerId)}">客户档案</button>
                 </div>
               </div>
               <div class="crm2-em-scroll" data-em-scroll-tid="${esc(curThread.id)}">
@@ -8455,6 +8610,7 @@
         state.emailPendingFiles = [];
         state.emailAiResult = null;
         state.emailAiUndoDraft = '';
+        state.emailAiUndoSubject = '';
         renderMainEmailInbox();
       });
     });
@@ -8463,6 +8619,7 @@
       state.emailPendingFiles = [];
       state.emailAiResult = null;
       state.emailAiUndoDraft = '';
+      state.emailAiUndoSubject = '';
       renderMainEmailInbox();
     });
     host.querySelector('[data-em-toggle-ctx]')?.addEventListener('click', () => {

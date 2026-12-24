@@ -842,22 +842,33 @@ function createCrmHubApi({ dir, site, apnsPush = null, options = {} }) {
         return sendJson(res, 200, { ok: true, ...service.listCustomerEmails(user, cid) });
       }
 
+      const makeEmailTranslateFn = () => options.emailTranslateFn || (async ({ text, to }) => {
+        const cfg = aiRelay.loadConfig();
+        const fb = aiRelay.loadFallbackConfig();
+        if (!cfg.configured) throw Object.assign(new Error('AI 翻译服务尚未配置'), { status: 503, code: 'AI_NOT_CONFIGURED' });
+        const cleanText = String(text || '').trim().slice(0, 3900);
+        if (!cleanText) return '';
+        const r = await aiRelay.translate({ text: cleanText, to }, cfg, fb?.configured ? fb : null);
+        return r?.text || '';
+      });
+
+      const emailThreadTranslateSubjMatch = pathname.match(/^\/api\/crm\/emails\/threads\/([^/]+)\/translate-subject$/);
+      if (method === 'POST' && emailThreadTranslateSubjMatch) {
+        const tid = decodeURIComponent(emailThreadTranslateSubjMatch[1]);
+        const body = JSON.parse((await readRawBody(req)) || '{}');
+        const targetLang = body?.to || body?.targetLang || '中文';
+        const force = Boolean(body?.force);
+        const out = await service.translateEmailThreadSubject(user, tid, { targetLang, force, translateFn: makeEmailTranslateFn() });
+        return sendJson(res, 200, out);
+      }
+
       const emailTranslateMatch = pathname.match(/^\/api\/crm\/emails\/messages\/([^/]+)\/translate$/);
       if (method === 'POST' && emailTranslateMatch) {
         const mid = decodeURIComponent(emailTranslateMatch[1]);
         const body = JSON.parse((await readRawBody(req)) || '{}');
         const targetLang = body?.to || body?.targetLang || '中文';
         const force = Boolean(body?.force);
-        const translateFn = options.emailTranslateFn || (async ({ text, to }) => {
-          const cfg = aiRelay.loadConfig();
-          const fb = aiRelay.loadFallbackConfig();
-          if (!cfg.configured) throw Object.assign(new Error('AI 翻译服务尚未配置'), { status: 503, code: 'AI_NOT_CONFIGURED' });
-          const cleanText = String(text || '').trim().slice(0, 3900);
-          if (!cleanText) return '';
-          const r = await aiRelay.translate({ text: cleanText, to }, cfg, fb?.configured ? fb : null);
-          return r?.text || '';
-        });
-        const out = await service.translateEmailMessage(user, mid, { targetLang, force, translateFn });
+        const out = await service.translateEmailMessage(user, mid, { targetLang, force, translateFn: makeEmailTranslateFn() });
         return sendJson(res, 200, out);
       }
 

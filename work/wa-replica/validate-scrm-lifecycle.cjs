@@ -899,6 +899,11 @@ assert(
   crmEmailSvcSource.includes('EMAIL_UNSUBSCRIBED') &&
   crmEmailSvcSource.includes('resolveByEmail') &&
   crmEmailSvcSource.includes('customerSummary') &&
+  crmEmailSvcSource.includes('translateEmailThreadSubject') &&
+  crmApiSource.includes('/translate-subject') &&
+  relaySource.includes("'email-subject'") &&
+  crmV2Source.includes('data-em-translate-subj=') &&
+  crmV2Source.includes('data-em-ai-subj') &&
   crmServiceSource.includes('sanitizeRecoveryMailMeta') &&
   crmServiceSource.includes('sanitizeAutoEmailFunnel') &&
   crmApiSource.includes("pathname === '/api/email/inbound'") &&

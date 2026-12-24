@@ -7975,6 +7975,7 @@ function createCrmHubService(db, opts = {}) {
     removeEmailBlocklistEntry: emailService.removeEmailBlocklistEntry,
     sendCustomerEmail: emailService.sendCustomerEmail,
     translateEmailMessage: emailService.translateEmailMessage,
+    translateEmailThreadSubject: emailService.translateEmailThreadSubject,
     getEmailAttachment: emailService.getEmailAttachment,
     setEmailSuppression: emailService.setEmailSuppression,
     applySignedUnsubscribe: emailService.applySignedUnsubscribe,

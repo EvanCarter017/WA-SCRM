@@ -342,6 +342,8 @@ function openCrmDb(dbPath) {
       store_domain TEXT NOT NULL DEFAULT '',
       subject TEXT NOT NULL DEFAULT '',
       subject_norm TEXT NOT NULL DEFAULT '',
+      translated_subject TEXT NOT NULL DEFAULT '',
+      translated_subject_lang TEXT NOT NULL DEFAULT '',
       last_snippet TEXT NOT NULL DEFAULT '',
       last_direction TEXT NOT NULL DEFAULT 'inbound' CHECK (last_direction IN ('inbound', 'outbound')),
       last_from_email TEXT NOT NULL DEFAULT '',
@@ -378,6 +380,7 @@ function openCrmDb(dbPath) {
       html_body TEXT NOT NULL DEFAULT '',
       snippet TEXT NOT NULL DEFAULT '',
       translated_text TEXT NOT NULL DEFAULT '',
+      translated_subject TEXT NOT NULL DEFAULT '',
       translated_lang TEXT NOT NULL DEFAULT '',
       provider_message_id TEXT NOT NULL DEFAULT '',
       error_text TEXT NOT NULL DEFAULT '',
@@ -524,6 +527,13 @@ function openCrmDb(dbPath) {
   const fpCols = new Set(db.prepare(`PRAGMA table_info(crm_customer_fingerprints)`).all().map((c) => c.name));
   if (!fpCols.has('dwell_seconds')) db.exec(`ALTER TABLE crm_customer_fingerprints ADD COLUMN dwell_seconds INTEGER NOT NULL DEFAULT 0;`);
   if (!fpCols.has('auto_email_funnel_json')) db.exec(`ALTER TABLE crm_customer_fingerprints ADD COLUMN auto_email_funnel_json TEXT NOT NULL DEFAULT '{}';`);
+
+  const emThreadCols = new Set(db.prepare(`PRAGMA table_info(crm_email_threads)`).all().map((c) => c.name));
+  if (!emThreadCols.has('translated_subject')) db.exec(`ALTER TABLE crm_email_threads ADD COLUMN translated_subject TEXT NOT NULL DEFAULT '';`);
+  if (!emThreadCols.has('translated_subject_lang')) db.exec(`ALTER TABLE crm_email_threads ADD COLUMN translated_subject_lang TEXT NOT NULL DEFAULT '';`);
+
+  const emMsgCols = new Set(db.prepare(`PRAGMA table_info(crm_email_messages)`).all().map((c) => c.name));
+  if (!emMsgCols.has('translated_subject')) db.exec(`ALTER TABLE crm_email_messages ADD COLUMN translated_subject TEXT NOT NULL DEFAULT '';`);
 
   seedPresetStores(db);
   return db;

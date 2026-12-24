@@ -50,6 +50,7 @@ function createCrmEmailService({ db, dataDir = '', helpers = {}, defaultFetchImp
       htmlBody: vm.bodyMasking ? piiGuard.maskHtmlBody(msg.htmlBody) : msg.htmlBody,
       snippet: vm.bodyMasking ? piiGuard.maskBodyText(msg.snippet) : msg.snippet,
       translatedText: vm.bodyMasking ? piiGuard.maskBodyText(msg.translatedText) : msg.translatedText,
+      translatedSubject: vm.bodyMasking ? piiGuard.maskBodyText(msg.translatedSubject) : msg.translatedSubject,
       errorText: vm.bodyMasking ? piiGuard.maskBodyText(msg.errorText) : msg.errorText,
     };
   }
@@ -64,6 +65,7 @@ function createCrmEmailService({ db, dataDir = '', helpers = {}, defaultFetchImp
       customerPhone: th.customerPhone ? piiGuard.maskPhone(th.customerPhone) : null,
       waAvatarChat: th.waAvatarChat ? piiGuard.tokenizeChatId(db, th.waAvatarChat) : '',
       subject: vm.bodyMasking ? piiGuard.maskBodyText(th.subject) : th.subject,
+      translatedSubject: vm.bodyMasking ? piiGuard.maskBodyText(th.translatedSubject) : th.translatedSubject,
       lastSnippet: vm.bodyMasking ? piiGuard.maskBodyText(th.lastSnippet) : th.lastSnippet,
       lastFromEmail: isIn ? piiGuard.maskEmail(th.lastFromEmail) : th.lastFromEmail,
       lastToEmail: isIn ? th.lastToEmail : piiGuard.maskEmail(th.lastToEmail),
@@ -149,6 +151,7 @@ function createCrmEmailService({ db, dataDir = '', helpers = {}, defaultFetchImp
       htmlBody: r.html_body || '',
       snippet: r.snippet || '',
       translatedText: r.translated_text || '',
+      translatedSubject: r.translated_subject || '',
       translatedLang: r.translated_lang || '',
       providerMessageId: r.provider_message_id || '',
       errorText: r.error_text || '',
@@ -175,6 +178,8 @@ function createCrmEmailService({ db, dataDir = '', helpers = {}, defaultFetchImp
       storeId: r.store_id,
       storeDomain: r.store_domain,
       subject: r.subject || '(No Subject)',
+      translatedSubject: r.translated_subject || '',
+      translatedSubjectLang: r.translated_subject_lang || '',
       lastSnippet: r.last_snippet || '',
       lastDirection: r.last_direction || 'inbound',
       lastFromEmail: r.last_from_email || '',
@@ -964,8 +969,8 @@ function createCrmEmailService({ db, dataDir = '', helpers = {}, defaultFetchImp
         if (searchCls.blocked) continue;
         const phoneTail = vm.isMasked ? piiGuard.extractDigits(r.c_phone).slice(-4) : '';
         const hay = vm.isMasked
-          ? `${item.customerName} ${item.subject} ${item.lastSnippet} ${item.storeDomain} ${phoneTail}`.toLowerCase()
-          : `${item.customerName} ${item.customerEmail} ${item.subject} ${item.lastSnippet} ${item.storeDomain} ${item.lastFromEmail} ${item.lastToEmail}`.toLowerCase();
+          ? `${item.customerName} ${item.subject} ${item.translatedSubject} ${item.lastSnippet} ${item.storeDomain} ${phoneTail}`.toLowerCase()
+          : `${item.customerName} ${item.customerEmail} ${item.subject} ${item.translatedSubject} ${item.lastSnippet} ${item.storeDomain} ${item.lastFromEmail} ${item.lastToEmail}`.toLowerCase();
         if (!hay.includes(cleanQ)) continue;
       }
       matched.push(item);
@@ -1780,39 +1785,161 @@ function createCrmEmailService({ db, dataDir = '', helpers = {}, defaultFetchImp
     };
   }
 
+  function isTranslatableEmailSubject(raw) {
+    const clean = crmEmail.stripHeaderCtl(raw || '', 240);
+    if (!clean) return false;
+    return !/^\((?:no subject|无主题)\)$/i.test(clean);
+  }
+
+  function cleanTranslatedEmailSubject(raw) {
+    const cleaned = String(raw || '')
+      .replace(/[\r\n\t]+/g, ' ')
+      .replace(/\s{2,}/g, ' ')
+      .trim()
+      .replace(/^["'“”「」『』]+|["'“”「」『』]+$/g, '')
+      .trim()
+      .replace(/^(?:subject|主题|标题)\s*[:：]\s*/i, '')
+      .trim()
+      .replace(/^["'“”「」『』]+|["'“”「」『』]+$/g, '')
+      .trim();
+    return crmEmail.stripHeaderCtl(cleaned, 240);
+  }
+
   async function translateEmailMessage(user, messageId, { targetLang = '中文', force = false, translateFn } = {}) {
     if (!user || user.role === 'tech') throw Object.assign(new Error('Forbidden'), { status: 403 });
     const row = db.prepare(`SELECT * FROM crm_email_messages WHERE id = ?`).get(String(messageId || ''));
     if (!row) throw Object.assign(new Error('邮件不存在'), { status: 404, code: 'NOT_FOUND' });
     if (!canUserAccessCustomer(user, row.customer_id)) throw Object.assign(new Error('Forbidden'), { status: 403 });
     const vm = getViewerMode(user);
+    const boundStores = getUserBoundStoreIds(user);
+    if (vm.isCrossIsolated && Array.isArray(boundStores) && !boundStores.includes(row.store_id)) {
+      throw Object.assign(new Error('Forbidden'), { status: 403 });
+    }
 
     const toLang = crmEmail.stripHeaderCtl(targetLang || '中文', 32) || '中文';
-    if (!force && row.translated_text && row.translated_lang === toLang) {
+    const rawSubj = crmEmail.stripHeaderCtl(row.subject || '', 240);
+    const wantsSubj = isTranslatableEmailSubject(rawSubj);
+    const bodyCached = !force && Boolean(row.translated_text) && row.translated_lang === toLang;
+    const subjCached = !force && (!wantsSubj || (Boolean(row.translated_subject) && row.translated_lang === toLang));
+    if (bodyCached && subjCached) {
       return {
         ok: true,
         messageId: row.id,
+        threadId: row.thread_id,
         translatedLang: toLang,
         translatedText: vm.bodyMasking ? piiGuard.maskBodyText(row.translated_text) : row.translated_text,
+        translatedSubject: vm.bodyMasking ? piiGuard.maskBodyText(row.translated_subject || '') : (row.translated_subject || ''),
         cached: true,
       };
     }
-    const sourceText = String(row.text_body || crmEmail.htmlToPlainText(row.html_body) || row.subject || '').trim().slice(0, 3800);
-    if (!sourceText) {
-      return { ok: true, messageId: row.id, translatedLang: toLang, translatedText: '', cached: false };
+
+    const bodyText = String(row.text_body || crmEmail.htmlToPlainText(row.html_body) || '').trim().slice(0, 3800);
+    const sourceText = bodyText || rawSubj;
+    if (!sourceText && !wantsSubj) {
+      return { ok: true, messageId: row.id, threadId: row.thread_id, translatedLang: toLang, translatedText: '', translatedSubject: '', cached: false };
     }
     if (typeof translateFn !== 'function') {
       throw Object.assign(new Error('AI 翻译服务未配置'), { status: 503, code: 'AI_NOT_CONFIGURED' });
     }
-    const translated = String(await translateFn({ text: sourceText, to: toLang }) || '').trim();
-    if (translated) {
-      db.prepare(`UPDATE crm_email_messages SET translated_text = ?, translated_lang = ? WHERE id = ?`).run(translated, toLang, row.id);
+
+    let translated = bodyCached ? row.translated_text : '';
+    let translatedSubject = subjCached ? (row.translated_subject || '') : '';
+    const thRow = row.thread_id
+      ? db.prepare(`SELECT id, subject_norm, translated_subject, translated_subject_lang FROM crm_email_threads WHERE id = ?`).get(row.thread_id)
+      : null;
+    if (!force && !translatedSubject && wantsSubj && thRow && thRow.translated_subject && thRow.translated_subject_lang === toLang) {
+      if (!thRow.subject_norm || crmEmail.normalizeSubject(rawSubj) === thRow.subject_norm) {
+        translatedSubject = thRow.translated_subject;
+      }
+    }
+    const needBody = !bodyCached && Boolean(sourceText);
+    const needSubj = !translatedSubject && wantsSubj;
+
+    if (needBody && needSubj && sourceText === rawSubj) {
+      const both = String(await translateFn({ text: rawSubj, to: toLang }) || '').trim();
+      translated = both;
+      translatedSubject = cleanTranslatedEmailSubject(both);
+    } else {
+      const [bodyRes, subjRes] = await Promise.all([
+        needBody ? translateFn({ text: sourceText, to: toLang }) : Promise.resolve(translated),
+        needSubj ? translateFn({ text: rawSubj, to: toLang }) : Promise.resolve(translatedSubject),
+      ]);
+      if (needBody) translated = String(bodyRes || '').trim();
+      if (needSubj) translatedSubject = cleanTranslatedEmailSubject(subjRes);
+    }
+
+    if (translated || translatedSubject) {
+      db.prepare(`
+        UPDATE crm_email_messages
+        SET translated_text = ?, translated_subject = ?, translated_lang = ?
+        WHERE id = ?
+      `).run(translated, translatedSubject, toLang, row.id);
+    }
+    if (translatedSubject && thRow && (force || !thRow.translated_subject || thRow.translated_subject_lang !== toLang)) {
+      db.prepare(`UPDATE crm_email_threads SET translated_subject = ?, translated_subject_lang = ? WHERE id = ?`).run(translatedSubject, toLang, thRow.id);
     }
     return {
       ok: true,
       messageId: row.id,
+      threadId: row.thread_id,
       translatedLang: toLang,
       translatedText: vm.bodyMasking ? piiGuard.maskBodyText(translated) : translated,
+      translatedSubject: vm.bodyMasking ? piiGuard.maskBodyText(translatedSubject) : translatedSubject,
+      cached: false,
+    };
+  }
+
+  async function translateEmailThreadSubject(user, threadId, { targetLang = '中文', force = false, translateFn } = {}) {
+    if (!user || user.role === 'tech') throw Object.assign(new Error('Forbidden'), { status: 403 });
+    const row = db.prepare(`SELECT * FROM crm_email_threads WHERE id = ?`).get(String(threadId || ''));
+    if (!row) throw Object.assign(new Error('邮件会话不存在'), { status: 404, code: 'NOT_FOUND' });
+    if (!canUserAccessCustomer(user, row.customer_id)) throw Object.assign(new Error('Forbidden'), { status: 403 });
+    const vm = getViewerMode(user);
+    const boundStores = getUserBoundStoreIds(user);
+    if (vm.isCrossIsolated && Array.isArray(boundStores) && !boundStores.includes(row.store_id)) {
+      throw Object.assign(new Error('Forbidden'), { status: 403 });
+    }
+
+    const toLang = crmEmail.stripHeaderCtl(targetLang || '中文', 32) || '中文';
+    if (!force && row.translated_subject && row.translated_subject_lang === toLang) {
+      return {
+        ok: true,
+        threadId: row.id,
+        translatedLang: toLang,
+        translatedSubject: vm.bodyMasking ? piiGuard.maskBodyText(row.translated_subject) : row.translated_subject,
+        cached: true,
+      };
+    }
+
+    const rawSubj = crmEmail.stripHeaderCtl(row.subject || '', 240);
+    if (!isTranslatableEmailSubject(rawSubj)) {
+      return { ok: true, threadId: row.id, translatedLang: toLang, translatedSubject: '', cached: false };
+    }
+    if (typeof translateFn !== 'function') {
+      throw Object.assign(new Error('AI 翻译服务未配置'), { status: 503, code: 'AI_NOT_CONFIGURED' });
+    }
+
+    const translatedSubject = cleanTranslatedEmailSubject(await translateFn({ text: rawSubj, to: toLang }));
+    if (translatedSubject) {
+      withTransaction(db, () => {
+        db.prepare(`UPDATE crm_email_threads SET translated_subject = ?, translated_subject_lang = ? WHERE id = ?`).run(translatedSubject, toLang, row.id);
+        const msgRows = db.prepare(`SELECT id, subject, translated_text, translated_subject, translated_lang FROM crm_email_messages WHERE thread_id = ?`).all(row.id);
+        const updMsg = db.prepare(`UPDATE crm_email_messages SET translated_subject = ? WHERE id = ?`);
+        for (const m of msgRows) {
+          if (!m.translated_text) continue;
+          const sameNorm = !row.subject_norm || crmEmail.normalizeSubject(m.subject) === row.subject_norm;
+          if (!sameNorm) continue;
+          if (force || !m.translated_subject || m.translated_lang === toLang) {
+            updMsg.run(translatedSubject, m.id);
+          }
+        }
+      });
+    }
+    return {
+      ok: true,
+      threadId: row.id,
+      translatedLang: toLang,
+      translatedSubject: vm.bodyMasking ? piiGuard.maskBodyText(translatedSubject) : translatedSubject,
       cached: false,
     };
   }
@@ -1967,6 +2094,7 @@ function createCrmEmailService({ db, dataDir = '', helpers = {}, defaultFetchImp
     removeEmailBlocklistEntry,
     sendCustomerEmail,
     translateEmailMessage,
+    translateEmailThreadSubject,
     getEmailAttachment,
     setEmailSuppression,
     applySignedUnsubscribe,

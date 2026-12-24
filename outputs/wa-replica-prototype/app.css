@@ -7130,6 +7130,17 @@ dialog.wa-ext-dialog::backdrop { background:rgba(15,23,42,.48); backdrop-filter:
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+.crm2-em-row-subj-trans {
+  font-size: var(--fid-px-11p5);
+  font-weight: 500;
+  color: #1d4ed8;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  padding-left: var(--fid-px-6);
+  border-left: var(--fid-px-2) solid #93c5fd;
+  line-height: 1.35;
+}
 .crm2-em-row-snip {
   font-size: var(--fid-px-12);
   color: #64748b;
@@ -7172,19 +7183,71 @@ dialog.wa-ext-dialog::backdrop { background:rgba(15,23,42,.48); backdrop-filter:
   display: flex;
   justify-content: space-between;
   align-items: flex-start;
-  gap: var(--fid-px-12);
-  padding: var(--fid-px-13) var(--fid-px-16);
+  gap: var(--fid-px-8) var(--fid-px-12);
+  padding: var(--fid-px-10) var(--fid-px-14);
   border-bottom: var(--fid-px-1) solid #e2e8f0;
   background: #ffffff;
   flex-wrap: wrap;
   flex: none;
 }
+.crm2-em-thread-head-main {
+  flex: 1 1 var(--fid-px-280);
+  min-width: min(100%, var(--fid-px-280));
+}
+.crm2-em-thread-head-acts {
+  gap: var(--fid-px-5);
+}
 .crm2-em-thread-head h3,
 .crm2-em-thread-head h4 {
-  margin: 0 0 var(--fid-px-4);
+  margin: 0;
   font-size: var(--fid-px-15);
   font-weight: 700;
   color: #0f172a;
+  word-break: break-word;
+}
+.crm2-em-subj-line {
+  display: flex;
+  align-items: center;
+  gap: var(--fid-px-8);
+  flex-wrap: wrap;
+  margin-bottom: var(--fid-px-4);
+}
+.crm2-em-subj-tr-btn {
+  flex: none;
+  color: #1d4ed8 !important;
+  border-color: #bfdbfe !important;
+  background: #eff6ff !important;
+}
+.crm2-em-subj-tr-btn:hover:not(:disabled) {
+  background: #dbeafe !important;
+  border-color: #93c5fd !important;
+}
+.crm2-em-subj-trans {
+  display: flex;
+  align-items: baseline;
+  gap: var(--fid-px-6);
+  font-size: var(--fid-px-12p5);
+  line-height: 1.45;
+  color: #1e40af;
+  background: #eff6ff;
+  border: var(--fid-px-1) solid #dbeafe;
+  border-radius: var(--fid-px-7);
+  padding: var(--fid-px-4) var(--fid-px-9);
+  margin: 0 0 var(--fid-px-6);
+  word-break: break-word;
+}
+.crm2-em-subj-trans-tag {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: var(--fid-px-10p5);
+  font-weight: 700;
+  color: #ffffff;
+  background: #2563eb;
+  border-radius: var(--fid-px-4);
+  padding: 0 var(--fid-px-5);
+  line-height: 1.5;
 }
 .crm2-em-route-strip {
   display: flex;
@@ -7561,6 +7624,27 @@ dialog.wa-ext-dialog::backdrop { background:rgba(15,23,42,.48); backdrop-filter:
   display: flex;
   align-items: center;
   gap: var(--fid-px-4);
+}
+.crm2-em-trans-subj {
+  display: flex;
+  align-items: baseline;
+  gap: var(--fid-px-6);
+  font-size: var(--fid-px-12p5);
+  font-weight: 600;
+  color: #0f172a;
+  padding-bottom: var(--fid-px-6);
+  margin-bottom: var(--fid-px-6);
+  border-bottom: var(--fid-px-1) dashed #cbd5e1;
+  word-break: break-word;
+}
+.crm2-em-trans-subj-lbl {
+  flex: none;
+  font-size: var(--fid-px-10p5);
+  font-weight: 700;
+  color: #1d4ed8;
+  background: #dbeafe;
+  border-radius: var(--fid-px-4);
+  padding: var(--fid-px-1) var(--fid-px-6);
 }
 .crm2-em-trans-body {
   white-space: pre-wrap;
@@ -8003,7 +8087,35 @@ dialog.wa-ext-dialog::backdrop { background:rgba(15,23,42,.48); backdrop-filter:
   background: #f0f9ff; padding: var(--fid-px-9) var(--fid-px-12); display: flex; flex-direction: column; gap: var(--fid-px-6);
 }
 .crm2-em-ai-trans-hd { display: flex; align-items: center; justify-content: space-between; gap: var(--fid-px-8); flex-wrap: wrap; font-size: var(--fid-px-11p5); color: #0369a1; }
+.crm2-em-ai-trans-subj {
+  display: flex;
+  align-items: baseline;
+  gap: var(--fid-px-7);
+  font-size: var(--fid-px-12p5);
+  color: #0f172a;
+  background: #ffffff;
+  border: var(--fid-px-1) solid #bae6fd;
+  border-radius: var(--fid-px-7);
+  padding: var(--fid-px-5) var(--fid-px-9);
+  word-break: break-word;
+}
 .crm2-em-ai-trans-text { font-size: var(--fid-px-13); line-height: 1.6; color: #0f172a; white-space: pre-wrap; word-break: break-word; max-height: var(--fid-px-150); overflow-y: auto; }
+.crm2-em-subj-acts {
+  display: flex;
+  align-items: center;
+  gap: var(--fid-px-5);
+}
+.crm2-em-subj-orig {
+  font-size: var(--fid-px-11p5);
+  color: #64748b;
+  padding-left: var(--fid-px-8);
+  border-left: var(--fid-px-2) solid #cbd5e1;
+  line-height: 1.4;
+  word-break: break-word;
+}
+.crm2-em-subj-orig[hidden] {
+  display: none !important;
+}
 .crm2-em-comp-foot .crm2-btn-sm:hover:not(:disabled) {
   background: #f1f5f9;
   border-color: #94a3b8;

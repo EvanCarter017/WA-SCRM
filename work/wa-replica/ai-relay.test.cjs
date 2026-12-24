@@ -1050,4 +1050,27 @@ test('regional locale profiles: es-PR, es-US/legacy Spanish, es-MX, en-US, pt-BR
   } finally {
     upstream.answer = null;
   }
+
+  // 6. Outbound email subject translation channel ('email-subject'): injects regional email locale guidance,
+  // enforces single-line subject prompt, and strips accidental "Subject:" / quotes / line breaks cleanly.
+  upstream.calls.length = 0;
+  upstream.answer = 'Subject: "Actualización sobre tu orden #PR2026122401\ncon tracking"\n';
+  try {
+    const rSubj = await call('/api/ai/reply', {
+      body: {
+        text: '关于你的订单 #PR2026122401 物流单号更新',
+        to: '西班牙语 (波多黎各)',
+        channel: 'email-subject',
+      },
+    });
+    assert.equal(rSubj.status, 200);
+    assert.equal(rSubj.json.text, 'Actualización sobre tu orden #PR2026122401 con tracking');
+    const [sysSubj, userSubj] = upstream.calls[0].body.messages;
+    assert(sysSubj.content.includes('email subject lines'));
+    assert(sysSubj.content.includes('SINGLE plain line only'));
+    assert(sysSubj.content.includes('Puerto Rican Spanish, es-PR'));
+    assert(userSubj.content.startsWith("Seller's email subject:\n"));
+  } finally {
+    upstream.answer = null;
+  }
 });

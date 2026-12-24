@@ -6689,6 +6689,17 @@ dialog.wa-ext-dialog::backdrop { background:rgba(15,23,42,.48); backdrop-filter:
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+.crm2-em-row-subj-trans {
+  font-size: 11.5px;
+  font-weight: 500;
+  color: #1d4ed8;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  padding-left: 6px;
+  border-left: 2px solid #93c5fd;
+  line-height: 1.35;
+}
 .crm2-em-row-snip {
   font-size: 12px;
   color: #64748b;
@@ -6731,19 +6742,71 @@ dialog.wa-ext-dialog::backdrop { background:rgba(15,23,42,.48); backdrop-filter:
   display: flex;
   justify-content: space-between;
   align-items: flex-start;
-  gap: 12px;
-  padding: 13px 16px;
+  gap: 8px 12px;
+  padding: 10px 14px;
   border-bottom: 1px solid #e2e8f0;
   background: #ffffff;
   flex-wrap: wrap;
   flex: none;
 }
+.crm2-em-thread-head-main {
+  flex: 1 1 280px;
+  min-width: min(100%, 280px);
+}
+.crm2-em-thread-head-acts {
+  gap: 5px;
+}
 .crm2-em-thread-head h3,
 .crm2-em-thread-head h4 {
-  margin: 0 0 4px;
+  margin: 0;
   font-size: 15px;
   font-weight: 700;
   color: #0f172a;
+  word-break: break-word;
+}
+.crm2-em-subj-line {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-bottom: 4px;
+}
+.crm2-em-subj-tr-btn {
+  flex: none;
+  color: #1d4ed8 !important;
+  border-color: #bfdbfe !important;
+  background: #eff6ff !important;
+}
+.crm2-em-subj-tr-btn:hover:not(:disabled) {
+  background: #dbeafe !important;
+  border-color: #93c5fd !important;
+}
+.crm2-em-subj-trans {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  font-size: 12.5px;
+  line-height: 1.45;
+  color: #1e40af;
+  background: #eff6ff;
+  border: 1px solid #dbeafe;
+  border-radius: 7px;
+  padding: 4px 9px;
+  margin: 0 0 6px;
+  word-break: break-word;
+}
+.crm2-em-subj-trans-tag {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 10.5px;
+  font-weight: 700;
+  color: #ffffff;
+  background: #2563eb;
+  border-radius: 4px;
+  padding: 0 5px;
+  line-height: 1.5;
 }
 .crm2-em-route-strip {
   display: flex;
@@ -7120,6 +7183,27 @@ dialog.wa-ext-dialog::backdrop { background:rgba(15,23,42,.48); backdrop-filter:
   display: flex;
   align-items: center;
   gap: 4px;
+}
+.crm2-em-trans-subj {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: #0f172a;
+  padding-bottom: 6px;
+  margin-bottom: 6px;
+  border-bottom: 1px dashed #cbd5e1;
+  word-break: break-word;
+}
+.crm2-em-trans-subj-lbl {
+  flex: none;
+  font-size: 10.5px;
+  font-weight: 700;
+  color: #1d4ed8;
+  background: #dbeafe;
+  border-radius: 4px;
+  padding: 1px 6px;
 }
 .crm2-em-trans-body {
   white-space: pre-wrap;
@@ -7562,7 +7646,35 @@ dialog.wa-ext-dialog::backdrop { background:rgba(15,23,42,.48); backdrop-filter:
   background: #f0f9ff; padding: 9px 12px; display: flex; flex-direction: column; gap: 6px;
 }
 .crm2-em-ai-trans-hd { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; font-size: 11.5px; color: #0369a1; }
+.crm2-em-ai-trans-subj {
+  display: flex;
+  align-items: baseline;
+  gap: 7px;
+  font-size: 12.5px;
+  color: #0f172a;
+  background: #ffffff;
+  border: 1px solid #bae6fd;
+  border-radius: 7px;
+  padding: 5px 9px;
+  word-break: break-word;
+}
 .crm2-em-ai-trans-text { font-size: 13px; line-height: 1.6; color: #0f172a; white-space: pre-wrap; word-break: break-word; max-height: 150px; overflow-y: auto; }
+.crm2-em-subj-acts {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+}
+.crm2-em-subj-orig {
+  font-size: 11.5px;
+  color: #64748b;
+  padding-left: 8px;
+  border-left: 2px solid #cbd5e1;
+  line-height: 1.4;
+  word-break: break-word;
+}
+.crm2-em-subj-orig[hidden] {
+  display: none !important;
+}
 .crm2-em-comp-foot .crm2-btn-sm:hover:not(:disabled) {
   background: #f1f5f9;
   border-color: #94a3b8;
