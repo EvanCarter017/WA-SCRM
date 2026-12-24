@@ -17,6 +17,17 @@ const RETIRED_MEDIA_BUYER_MAP = Object.freeze({
   '老毛': 'guanghui',
 });
 
+// Public standard SEO storefronts (non-media-buyer; `digua` is a demo workspace, not a sales media-buyer).
+// Orders, fingerprints, and logistics on these stores automatically follow whichever real agent already has
+// access to the customer, while notifications and active todos route to real WA follow-up agent(s) (never
+// flooding agents with uncontacted standard-site visitors).
+const PUBLIC_STANDARD_STORE_IDS = Object.freeze(new Set(['s0001', 'v2']));
+const DEMO_SITE_IDS = Object.freeze(new Set(['digua']));
+
+function isPublicStandardStoreId(storeId) {
+  return PUBLIC_STANDARD_STORE_IDS.has(String(storeId || '').trim().toLowerCase());
+}
+
 // Internal staff numbers not bound in site accounts + official platform/OTP accounts (e.g. Meta/Facebook Business).
 // Dynamic team WA accounts from all site-*.db docs (`accounts` / `accounts/*`) are merged automatically at runtime.
 const DEFAULT_EXCLUDED_PHONES = Object.freeze([
@@ -533,6 +544,9 @@ function pickPrimaryAttribution(fingerprints = []) {
 module.exports = {
   PRESET_STORES,
   RETIRED_MEDIA_BUYER_MAP,
+  PUBLIC_STANDARD_STORE_IDS,
+  DEMO_SITE_IDS,
+  isPublicStandardStoreId,
   DEFAULT_EXCLUDED_PHONES,
   loadExcludedPhoneSet,
   isExcludedPhone,

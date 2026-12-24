@@ -5185,3 +5185,292 @@ test('38. Per-parcel first-delivery directed notifications across all stores: sp
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('39. Public standard SEO stores (s0001/v2) auto-follow active agents: zero stranger flood, true S-tier & orders/poster/tracking for WA & touched agents (Option A), WA-routed notifications/todos & private store 1A isolation preserved', async () => {
+  const dir = makeTempDir('scrm-pub-std-');
+  let app = null;
+  let mockHq = null;
+  try {
+    const mockHttp = require('node:http');
+    mockHq = mockHttp.createServer((req, res) => {
+      if (req.url.startsWith('/wp-json/scrm-bridge/v1/orders/poster')) {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({
+          ok: true,
+          orderNo: 'US20261224698',
+          storeId: 's0001',
+          storeDomain: 'vialcovepeptides.com',
+          lang: 'en',
+          mimeType: 'image/jpeg',
+          filename: 'VialCove_US20261224698_EN.jpg',
+          imageUrl: `http://127.0.0.1:${mockHq.address().port}/wp-json/scrm-bridge/v1/orders/poster/file?token=tok_pub`,
+          expiresAt: new Date(Date.now() + 15 * 60 * 1000).toISOString(),
+        }));
+        return;
+      }
+      res.writeHead(404);
+      res.end('not found');
+    });
+    await new Promise((r) => mockHq.listen(0, '127.0.0.1', r));
+    const hqUrl = `http://127.0.0.1:${mockHq.address().port}`;
+
+    app = await startTestScrmServer(dir, { omsBaseUrl: hqUrl, omsSecret: 'pub-std-secret' });
+    await app.site.auth.createUser({ username: 'yang', name: '阳', role: 'agent', site: 'yang', password: 'Password123!', mustChange: false });
+    app.crmHub.service.setUserBoundStoreIds('yang', ['s0007']);
+    app.crmHub.service.setUserBoundStoreIds('mango', ['s0010']);
+
+    const yangCookie = await app.login('yang');
+    const mangoCookie = await app.login('mango');
+    const adminCookie = await app.login('admin');
+
+    const t0 = new Date(Date.now() - 4 * 3600 * 1000).toISOString();
+    const t1 = new Date(Date.now() - 2 * 3600 * 1000).toISOString();
+    const t2 = new Date(Date.now() - 1 * 3600 * 1000).toISOString();
+
+    // 1) Uncontacted s0001 SEO stranger (0 WA, 0 other stores) -> must NOT flood yang or mango!
+    const rStranger = app.crmHub.service.ingestOmsEvent({
+      eventId: 'evt_pub_stranger_1',
+      eventType: 'hq.order.upserted',
+      envelope: {
+        storeId: 's0001',
+        storeDomain: 'vialcovepeptides.com',
+        occurredAt: t0,
+        order: {
+          id: 's0001:wc_90001',
+          orderNumber: 'US20261224901',
+          orderStatus: 'paid',
+          fulfillmentStatus: 'in_transit',
+          amount: '199.00',
+          currency: 'USD',
+          placedAt: t0,
+          paidAt: t0,
+          updatedAt: t0,
+          customerIdentity: { name: 'Seo Stranger', email: 'seo.stranger@example.com', phone: '+12155550001' },
+        },
+      },
+      nowIso: t0,
+    });
+    assert.equal(rStranger.ok, true);
+    assert.equal((await fetch(`${app.baseUrl}/api/crm/customers/${encodeURIComponent(rStranger.customerId)}`, { headers: { Cookie: yangCookie } })).status, 403);
+    assert.equal((await fetch(`${app.baseUrl}/api/crm/customers/${encodeURIComponent(rStranger.customerId)}`, { headers: { Cookie: mangoCookie } })).status, 403);
+
+    // 2) Todd-like customer: WA follow-up on yang + storefront visit on mango's s0010 + 2 paid orders & 1 abandoned checkout on public s0001
+    const todd = app.crmHub.service.resolveOrUpsertCustomer({
+      name: 'Todd Lokey',
+      phone: '+12153030797',
+      email: 'lokeytodd@gmail.com',
+      storeId: 's0010',
+      storeDomain: 'dalhoben.com',
+      siteIdForWa: 'yang',
+      waChatId: '12153030797@c.us',
+      nowIso: t0,
+    });
+    app.crmHub.service.ingestStorefrontEvent({
+      eventId: 'evt_pub_todd_fp_s1',
+      eventType: 'customer.revisited',
+      envelope: {
+        storeId: 's0001',
+        storeDomain: 'vialcovepeptides.com',
+        occurredAt: t0,
+        customer: {
+          storeId: 's0001',
+          storeDomain: 'vialcovepeptides.com',
+          name: 'Todd Lokey',
+          phone: '+12153030797',
+          email: 'lokeytodd@gmail.com',
+          firstVisitedAt: t0,
+          lastVisitedAt: t0,
+          cartItems: [{ title: 'GLP-1 Vial', qty: 1, price: '145.00' }],
+          viewedProducts: [{ title: 'GLP-1 Vial' }],
+        },
+      },
+      nowIso: t0,
+    });
+    // Paid order #1 on s0001 (in_transit -> later delivered)
+    const rOrd1 = app.crmHub.service.ingestOmsEvent({
+      eventId: 'evt_pub_todd_ord1',
+      eventType: 'hq.order.upserted',
+      envelope: {
+        storeId: 's0001',
+        storeDomain: 'vialcovepeptides.com',
+        occurredAt: t1,
+        order: {
+          id: 's0001:wc_12152',
+          orderNumber: 'US20261217514',
+          orderStatus: 'paid',
+          fulfillmentStatus: 'in_transit',
+          amount: '124.00',
+          currency: 'USD',
+          placedAt: t1,
+          paidAt: t1,
+          updatedAt: t1,
+          customerIdentity: { name: 'Todd Lokey', phone: '+12153030797', email: 'lokeytodd@gmail.com' },
+          shipments: [{ trackingNumber: 'PUB-FX-001', carrier: 'FedEx', status: 'in_transit', lastEventAt: t1 }],
+        },
+      },
+      nowIso: t1,
+    });
+    assert.equal(rOrd1.ok, true);
+    // Paid order #2 on s0001 + abandoned checkout on s0001 (exception todo test on order #1)
+    const rOrd2 = app.crmHub.service.ingestOmsEvent({
+      eventId: 'evt_pub_todd_ord2',
+      eventType: 'hq.order.upserted',
+      envelope: {
+        storeId: 's0001',
+        storeDomain: 'vialcovepeptides.com',
+        occurredAt: t2,
+        order: {
+          id: 's0001:wc_12174',
+          orderNumber: 'US20261224698',
+          orderStatus: 'paid',
+          fulfillmentStatus: 'unfulfilled',
+          amount: '145.00',
+          currency: 'USD',
+          placedAt: t2,
+          paidAt: t2,
+          updatedAt: t2,
+          customerIdentity: { name: 'Todd Lokey', phone: '+12153030797', email: 'lokeytodd@gmail.com' },
+        },
+      },
+      nowIso: t2,
+    });
+    assert.equal(rOrd2.ok, true);
+    // Order #1 hits logistics exception -> todo + notification routed to yang ONLY (NOT mango, NOT digua)
+    const rEx = app.crmHub.service.ingestOmsEvent({
+      eventId: 'evt_pub_todd_ex',
+      eventType: 'hq.tracking.updated',
+      envelope: {
+        storeId: 's0001',
+        storeDomain: 'vialcovepeptides.com',
+        occurredAt: t2,
+        order: {
+          id: 's0001:wc_12152',
+          orderNumber: 'US20261217514',
+          orderStatus: 'paid',
+          fulfillmentStatus: 'exception',
+          amount: '124.00',
+          currency: 'USD',
+          updatedAt: t2,
+          customerIdentity: { name: 'Todd Lokey', phone: '+12153030797', email: 'lokeytodd@gmail.com' },
+          shipments: [{ trackingNumber: 'PUB-FX-001', carrier: 'FedEx', status: 'exception', lastEventText: 'Incorrect address', lastEventAt: t2 }],
+        },
+      },
+      nowIso: t2,
+    });
+    assert.equal(rEx.ok, true);
+    assert.equal(rEx.logisticsNotifications.length, 1);
+    assert.equal(rEx.logisticsNotifications[0].notification.targetOwner, 'yang');
+
+    // Also add a private s0010 order for Todd -> must stay hidden from yang (private media-buyer 1A isolation preserved!)
+    app.crmHub.service.ingestOmsEvent({
+      eventId: 'evt_pub_todd_s10_priv',
+      eventType: 'hq.order.upserted',
+      envelope: {
+        storeId: 's0010',
+        storeDomain: 'dalhoben.com',
+        occurredAt: t2,
+        order: {
+          id: 's0010:wc_77777',
+          orderNumber: 'US20261224777',
+          orderStatus: 'paid',
+          fulfillmentStatus: 'unfulfilled',
+          amount: '99.00',
+          currency: 'USD',
+          placedAt: t2,
+          paidAt: t2,
+          updatedAt: t2,
+          customerIdentity: { name: 'Todd Lokey', phone: '+12153030797', email: 'lokeytodd@gmail.com' },
+        },
+      },
+      nowIso: t2,
+    });
+
+    // 3) Verify yang's customer list, 360 drawer, WA lookup, poster proxy, todos, and notifications
+    const yangList = await (await fetch(`${app.baseUrl}/api/crm/customers`, { headers: { Cookie: yangCookie } })).json();
+    assert.equal(yangList.items.length, 1, 'yang sees ONLY Todd (NOT uncontacted s0001 stranger)');
+    assert.equal(yangList.items[0].tier, 'S', 'yang sees true S-tier from s0001 paid orders');
+    assert.equal(yangList.items[0].paidCount, 2, 'yang sees both s0001 paid orders, NOT mango private s0010 order');
+    assert.equal(yangList.items[0].totalSpent, '269.00');
+
+    const yang360 = await (await fetch(`${app.baseUrl}/api/crm/customers/${encodeURIComponent(todd.customerId)}`, { headers: { Cookie: yangCookie } })).json();
+    assert.equal(yang360.customer.tier, 'S');
+    assert.equal(yang360.customer.orders.length, 2);
+    assert.ok(yang360.customer.orders.every((o) => o.storeId === 's0001'), 's0010 private order remains strictly hidden from yang');
+    assert.equal(yang360.customer.todos.length, 1, 'yang sees s0001 logistics exception todo for their WA customer');
+
+    // yang can fetch fulfillment poster for s0001 order
+    const yangPoster = await fetch(`${app.baseUrl}/api/crm/orders/poster?omsOrderId=${encodeURIComponent('s0001:wc_12174')}`, { headers: { Cookie: yangCookie } });
+    assert.equal(yangPoster.status, 200);
+
+    // yang receives s0001 notifications (S-tier + logistics exception) and todo in Follow-up Center
+    const yangTodos = await (await fetch(`${app.baseUrl}/api/crm/todos?status=active`, { headers: { Cookie: yangCookie } })).json();
+    assert.equal(yangTodos.items.filter((t) => t.storeId === 's0001').length, 1);
+    const yangNtfs = await (await fetch(`${app.baseUrl}/api/crm/notifications?status=pending`, { headers: { Cookie: yangCookie } })).json();
+    assert.ok(yangNtfs.items.some((n) => n.storeId === 's0001' && n.kind === 'logistics_exception'));
+
+    // 4) Verify mango (Option A): sees true S-tier & s0001 + own s0010 orders (prevents mistaking buyer for D-tier),
+    //    but receives ZERO s0001 notifications and ZERO s0001 active todos (since yang is the WA follow-up agent)!
+    const mangoList = await (await fetch(`${app.baseUrl}/api/crm/customers`, { headers: { Cookie: mangoCookie } })).json();
+    assert.equal(mangoList.items.length, 1, 'mango sees ONLY Todd (NOT uncontacted s0001 stranger)');
+    assert.equal(mangoList.items[0].tier, 'S');
+    assert.equal(mangoList.items[0].paidCount, 3, 'mango sees s0001 public orders + own s0010 order');
+    const mangoTodos = await (await fetch(`${app.baseUrl}/api/crm/todos?status=active`, { headers: { Cookie: mangoCookie } })).json();
+    assert.equal(mangoTodos.items.filter((t) => t.storeId === 's0001').length, 0, 'mango must NOT receive s0001 todo owned by WA agent yang');
+    const mangoNtfs = await (await fetch(`${app.baseUrl}/api/crm/notifications?status=pending`, { headers: { Cookie: mangoCookie } })).json();
+    assert.equal(mangoNtfs.items.filter((n) => n.storeId === 's0001').length, 0, 'mango must NOT receive s0001 notifications routed to WA agent yang');
+
+    // 5) WA Inbox grade overlay parity: yang sees Todd as S/converted from s0001, while a WA contact with ONLY private s0010 paid stays D
+    const privOnly = app.crmHub.service.resolveOrUpsertCustomer({
+      name: 'Private Only',
+      phone: '+12155550099',
+      email: 'priv.only@example.com',
+      storeId: 's0010',
+      storeDomain: 'dalhoben.com',
+      siteIdForWa: 'yang',
+      waChatId: '12155550099@c.us',
+      nowIso: t2,
+    });
+    app.crmHub.service.ingestOmsEvent({
+      eventId: 'evt_pub_priv_only_s10',
+      eventType: 'hq.order.upserted',
+      envelope: {
+        storeId: 's0010',
+        storeDomain: 'dalhoben.com',
+        occurredAt: t2,
+        order: {
+          id: 's0010:wc_77799',
+          orderNumber: 'US20261224799',
+          orderStatus: 'paid',
+          fulfillmentStatus: 'unfulfilled',
+          amount: '150.00',
+          currency: 'USD',
+          placedAt: t2,
+          paidAt: t2,
+          updatedAt: t2,
+          customerIdentity: { name: 'Private Only', phone: '+12155550099', email: 'priv.only@example.com' },
+        },
+      },
+      nowIso: t2,
+    });
+    const { loadCrmGradeOverlay, applyCrmGradeOverlay } = require('./crm-hub-sync-bridge.cjs');
+    const overlay = loadCrmGradeOverlay(dir);
+    assert.ok(overlay);
+    const waChats = [
+      { id: 'c_todd', phone: '+12153030797', tier: 'D', customerStatus: '' },
+      { id: 'c_priv', phone: '+12155550099', tier: 'D', customerStatus: '' },
+    ];
+    applyCrmGradeOverlay(waChats, overlay, 'yang', { isolateCrossAgent: true });
+    assert.equal(waChats[0].tier, 'S', 'WA Inbox overlay must show S-tier for yang via public s0001 paid orders');
+    assert.equal(waChats[0].customerStatus, 'converted');
+    assert.equal(waChats[1].tier, 'D', 'WA Inbox overlay must keep private s0010-only buyer isolated as D for yang');
+    assert.ok(privOnly.customerId);
+
+    // 6) Admin sees all 3 customers (Todd, Private Only, and uncontacted s0001 stranger)
+    const adminList = await (await fetch(`${app.baseUrl}/api/crm/customers`, { headers: { Cookie: adminCookie } })).json();
+    assert.equal(adminList.items.length, 3);
+  } finally {
+    if (mockHq) await new Promise((r) => mockHq.close(r));
+    if (app) await app.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

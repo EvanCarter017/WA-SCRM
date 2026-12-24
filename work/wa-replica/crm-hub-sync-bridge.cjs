@@ -26,6 +26,7 @@ const {
   normalizeMediaBuyer,
   loadExcludedPhoneSet,
   isExcludedPhone,
+  isPublicStandardStoreId,
   safeJsonParse,
 } = require('./crm-hub-shared.cjs');
 const {
@@ -945,7 +946,7 @@ function loadCrmGradeOverlay(dir) {
     }
 
     function isOrderInAgentScope(o, boundSet, agentCanon) {
-      if (o.storeId && boundSet.has(o.storeId)) return true;
+      if (o.storeId && (boundSet.has(o.storeId) || isPublicStandardStoreId(o.storeId))) return true;
       const sid = String(o.storeId || '').trim().toLowerCase();
       const isManualOrLegacy = sid === 'chat_sale' || sid === 'legacy_site' || sid.startsWith('legacy_') || String(o.omsOrderId || '').startsWith('manual_');
       if (isManualOrLegacy) {
@@ -960,7 +961,7 @@ function loadCrmGradeOverlay(dir) {
       const allOrds = ordersByRoot.get(g.customerId) || [];
       const allFps = fpsByRoot.get(g.customerId) || [];
       const scopedOrds = allOrds.filter((o) => isOrderInAgentScope(o, boundSet, agentCanon));
-      const scopedFps = allFps.filter((f) => boundSet.has(f.storeId));
+      const scopedFps = allFps.filter((f) => boundSet.has(f.storeId) || isPublicStandardStoreId(f.storeId));
       const hasOtherStoreActivity = allOrds.length > scopedOrds.length || allFps.length > scopedFps.length;
       if (!hasOtherStoreActivity) return g;
       if (scopedOrds.some((o) => o.isPaid)) return { ...g, tier: 'S', customerStatus: 'converted' };

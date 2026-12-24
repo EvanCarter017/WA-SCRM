@@ -9,6 +9,9 @@ const piiGuard = require('./pii-guard.cjs');
 const avatarVault = require('./crm-avatar-vault.cjs');
 const { formatInitiationOutput } = require('./crm-initiation.cjs');
 const {
+  PUBLIC_STANDARD_STORE_IDS,
+  DEMO_SITE_IDS,
+  isPublicStandardStoreId,
   normalizeMediaBuyer,
   loadExcludedPhoneSet,
   isExcludedPhone,
@@ -923,13 +926,35 @@ function createCrmHubService(db, opts = {}) {
     return { id, fromTier: fromClean, toTier: toClean, isUpgrade: Boolean(isUpgrade) };
   }
 
+  function resolveActiveWaFollowupSites(customerId) {
+    if (!customerId) return [];
+    const { memberIds } = resolveCluster(customerId);
+    if (!memberIds.length) return [];
+    const ph = memberIds.map(() => '?').join(', ');
+    const waRows = db.prepare(`
+      SELECT site_id FROM crm_wa_touchpoints
+      WHERE customer_id IN (${ph}) AND COALESCE(site_id, '') != ''
+      ORDER BY COALESCE(last_message_at, first_message_at) DESC
+    `).all(...memberIds);
+    const sites = [];
+    const seen = new Set();
+    for (const r of waRows) {
+      const k = canonicalizeAgent(r.site_id);
+      if (!k || DEMO_SITE_IDS.has(k) || seen.has(k)) continue;
+      seen.add(k);
+      sites.push(k);
+    }
+    return sites;
+  }
+
   /**
    * Direct store-routed notification targets (zero global broadcast!).
-   * - If store has explicit user bindings (`crm_user_store_bindings`), route to those bound agents.
-   * - Otherwise route to `crm_stores.assigned_site || media_buyer`.
-   * - If store is unbound/unknown, return `[]` (visible to supervisors/admins ONLY).
+   * - For public standard SEO stores (`s0001` / `v2`), route to explicit non-demo store bindings if any,
+   *   otherwise directly to active real WA follow-up agent(s) on this customer cluster (excluding demo `digua`);
+   *   if uncontacted, return `[]` (supervisor/admin-only).
+   * - For private media-buyer stores (`s0006`..`s0010`), route strictly to explicit store bindings or `assigned_site || media_buyer`.
    */
-  function resolveStoreNotificationTargets(storeId = '', storeDomain = '') {
+  function resolveStoreNotificationTargets(storeId = '', storeDomain = '', customerId = '') {
     const targets = new Set();
     const st = resolveStore(storeId, storeDomain);
     const sid = st.storeId && st.storeId !== 'unknown' ? st.storeId : String(storeId || '').trim();
@@ -938,8 +963,12 @@ function createCrmHubService(db, opts = {}) {
       if (bound.length > 0) {
         for (const b of bound) {
           const u = canonicalizeAgent(b.username);
-          if (u) targets.add(u);
+          if (u && (!isPublicStandardStoreId(sid) || !DEMO_SITE_IDS.has(u))) targets.add(u);
         }
+        if (targets.size > 0 || !isPublicStandardStoreId(sid)) return [...targets];
+      }
+      if (isPublicStandardStoreId(sid)) {
+        for (const waSite of resolveActiveWaFollowupSites(customerId)) targets.add(waSite);
         return [...targets];
       }
       const owner = canonicalizeAgent(st.assignedSite || st.mediaBuyer);
@@ -1009,7 +1038,7 @@ function createCrmHubService(db, opts = {}) {
     if (!shouldUpgradeTier && !shouldUpgradeStatus && !forceNotify) return null;
 
     const nowIso = new Date().toISOString();
-    const targets = resolveStoreNotificationTargets(storeId, storeDomain);
+    const targets = resolveStoreNotificationTargets(storeId, storeDomain, rootId);
     const eventActor = targets[0] || 'system';
     const finalTier = shouldUpgradeTier ? nextT : currentTier;
     const finalStatus = shouldUpgradeStatus ? nextSt : currentStatus;
@@ -2020,6 +2049,13 @@ function createCrmHubService(db, opts = {}) {
     return new Set((getUserBoundStoreIds(user) || []).filter(Boolean));
   }
 
+  function isStoreVisibleInAgentScope(storeId, boundSet) {
+    if (!boundSet) return true;
+    const sid = String(storeId || '').trim();
+    if (!sid) return false;
+    return boundSet.has(sid) || isPublicStandardStoreId(sid);
+  }
+
   function extractBestShippingName(orderRows = []) {
     for (const o of orderRows || []) {
       const addr = typeof o.shipping_address_json === 'string'
@@ -2182,7 +2218,7 @@ function createCrmHubService(db, opts = {}) {
             ORDER BY COALESCE(paid_at, placed_at, synced_at) DESC
             LIMIT 20
           `).all(since30d, amtNum)) {
-            if (boundSet && !boundSet.has(r.store_id)) continue;
+            if (boundSet && !isStoreVisibleInAgentScope(r.store_id, boundSet)) continue;
             matchedIds.add(resolveCluster(r.customer_id).rootId);
           }
         }
@@ -2247,7 +2283,7 @@ function createCrmHubService(db, opts = {}) {
       `).all(...memberIds);
       const allFps = db.prepare(`SELECT store_id, cart_items_json, viewed_products_json, dwell_seconds, tags_json FROM crm_customer_fingerprints WHERE customer_id IN (${ph})`).all(...memberIds);
       const recentOrders = boundSet ? allRecentOrders.filter((o) => isOrderVisibleInAgentScope(o, boundSet, user)) : allRecentOrders;
-      const scopedFps = boundSet ? allFps.filter((f) => boundSet.has(f.store_id)) : allFps;
+      const scopedFps = boundSet ? allFps.filter((f) => isStoreVisibleInAgentScope(f.store_id, boundSet)) : allFps;
       const { phones, emails } = collectClusterIdentities(memberIds, members);
       const shipName = extractBestShippingName(recentOrders);
       const myProf = user?.role === 'agent'
@@ -2613,7 +2649,7 @@ function createCrmHubService(db, opts = {}) {
       for (const on of ords) {
         const oHit = db.prepare(`SELECT customer_id, store_id, order_number FROM scrm_orders_mirror WHERE UPPER(order_number) IN (?, ?) LIMIT 1`).get(on, `#${on.replace(/^#/, '')}`);
         if (oHit?.customer_id) {
-          if (boundSet && oHit.store_id && !boundSet.has(oHit.store_id)) continue;
+          if (boundSet && oHit.store_id && !isStoreVisibleInAgentScope(oHit.store_id, boundSet)) continue;
           const cr = resolveCluster(oHit.customer_id).rootId;
           offer(cr, 98, `聊天提及订单 ${oHit.order_number} 命中该档案`, 'timeline_order');
         }
@@ -2735,11 +2771,11 @@ function createCrmHubService(db, opts = {}) {
       const allOrds = db.prepare(`SELECT record_kind, store_id, order_status, order_relation_type, amount, converted_order_id, shipping_address_json FROM scrm_orders_mirror WHERE customer_id IN (${cPh})`).all(...cMem);
       const scopedOrds = boundSet ? allOrds.filter((o) => isOrderVisibleInAgentScope(o, boundSet, user)) : allOrds;
       const allFps = db.prepare(`SELECT store_id, cart_items_json, viewed_products_json, dwell_seconds, tags_json FROM crm_customer_fingerprints WHERE customer_id IN (${cPh})`).all(...cMem);
-      const scopedFps = boundSet ? allFps.filter((f) => boundSet.has(f.store_id)) : allFps;
+      const scopedFps = boundSet ? allFps.filter((f) => isStoreVisibleInAgentScope(f.store_id, boundSet)) : allFps;
       const paidCount = scopedOrds.filter(isRealPaidOrderRow).length;
       const abandonedCount = scopedOrds.filter((o) => o.record_kind === 'abandoned' && !o.converted_order_id).length;
       const allTps = db.prepare(`SELECT DISTINCT store_id, store_domain FROM crm_store_touchpoints WHERE customer_id IN (${cPh})`).all(...cMem);
-      const scopedTps = boundSet ? allTps.filter((t) => boundSet.has(t.store_id)) : allTps;
+      const scopedTps = boundSet ? allTps.filter((t) => isStoreVisibleInAgentScope(t.store_id, boundSet)) : allTps;
       const stores = scopedTps.map((t) => storeMap.get(t.store_id)?.storeDomain || t.store_domain || t.store_id);
       const scopedState = computeScopedTierAndStatus({
         root: cRoot,
@@ -3637,7 +3673,8 @@ function createCrmHubService(db, opts = {}) {
       // -----------------------------------------------------------------------
       // PRD SCRM-006: Automated Todo Engine (Single-Point Store Owner Assignment)
       // -----------------------------------------------------------------------
-      const assignedSite = effectiveStore.assignedSite || effectiveStore.mediaBuyer || '';
+      const waFollowSitesForStore = isPublicStandardStoreId(effectiveStore.storeId) ? resolveActiveWaFollowupSites(cid) : [];
+      const assignedSite = waFollowSitesForStore[0] || effectiveStore.assignedSite || effectiveStore.mediaBuyer || '';
       const occurredMs = parseIsoMs(order.placedAt || incomingUpdatedAt) || nowMs;
       const olderThan14d = nowMs - occurredMs > FOURTEEN_DAYS_MS;
       const todosChanged = [];
@@ -3992,7 +4029,7 @@ function createCrmHubService(db, opts = {}) {
 
     const currentTier = getClusterTier(root, members);
     const custName = root.name || root.primary_phone || root.primary_email || rootId;
-    const targets = resolveStoreNotificationTargets(store.storeId, store.storeDomain);
+    const targets = resolveStoreNotificationTargets(store.storeId, store.storeDomain, rootId);
     const recipients = targets.length > 0 ? targets : [''];
 
     const tn = String(parcel?.trackingNumber || '').trim();
@@ -4557,7 +4594,8 @@ function createCrmHubService(db, opts = {}) {
     }
 
     const store = resolveStore(ord.store_id, ord.store_domain);
-    const assignedSite = store.assignedSite || store.mediaBuyer || '';
+    const waFollowSitesForStore = isPublicStandardStoreId(store.storeId) ? resolveActiveWaFollowupSites(ord.customer_id) : [];
+    const assignedSite = waFollowSitesForStore[0] || store.assignedSite || store.mediaBuyer || '';
     const logRes = withTransaction(db, () => {
       db.prepare(`
         UPDATE scrm_orders_mirror
@@ -4693,6 +4731,7 @@ function createCrmHubService(db, opts = {}) {
       if (isSupRole(user)) return true;
       const cleanSid = String(sid || '').trim();
       if (!cleanSid) return false;
+      if (isPublicStandardStoreId(cleanSid)) return true;
       const bound = getUserBoundStoreIds(user);
       if (bound === null) return true;
       return Array.isArray(bound) && bound.includes(cleanSid);
@@ -5259,7 +5298,7 @@ function createCrmHubService(db, opts = {}) {
 
   function isOrderVisibleInAgentScope(o, boundSet, user) {
     if (!boundSet) return true;
-    if (o.store_id && boundSet.has(o.store_id)) return true;
+    if (o.store_id && (boundSet.has(o.store_id) || isPublicStandardStoreId(o.store_id))) return true;
     const isManualOrLegacy = o.store_id === 'chat_sale' || isLegacyStoreId(o.store_id) || String(o.oms_order_id || '').startsWith('manual_');
     if (isManualOrLegacy) {
       return isSameAgentActor(o.media_buyer, user) || (!o.media_buyer && boundSet.size > 0);
@@ -5361,25 +5400,32 @@ function createCrmHubService(db, opts = {}) {
       LIMIT 100
     `).all(...memberIds);
 
-    // Option 1A: strict single-agent store isolation for agents
-    const touchpoints = boundSet ? allTouchpoints.filter((tp) => boundSet.has(tp.store_id)) : allTouchpoints;
+    // Option 1A: strict single-agent store isolation for private media-buyer stores;
+    // public standard SEO stores (s0001 / v2) automatically follow any agent who already has access to the customer,
+    // while standard-site active todos follow agents actively chatting with the customer on WhatsApp.
+    const touchpoints = boundSet ? allTouchpoints.filter((tp) => isStoreVisibleInAgentScope(tp.store_id, boundSet)) : allTouchpoints;
     const waTouchpoints = vm.isCrossIsolated
       ? allWaTouchpoints.filter((w) => allowedSiteSet.has(String(w.site_id || '').trim().toLowerCase()))
       : allWaTouchpoints;
-    const fingerprints = boundSet ? allFingerprints.filter((f) => boundSet.has(f.store_id)) : allFingerprints;
+    const hasMyWaFollowup = waTouchpoints.length > 0;
+    const fingerprints = boundSet ? allFingerprints.filter((f) => isStoreVisibleInAgentScope(f.store_id, boundSet)) : allFingerprints;
     const orders = boundSet ? allOrders.filter((o) => isOrderVisibleInAgentScope(o, boundSet, user)) : allOrders;
     const legacyManualOrders = vm.isCrossIsolated
       ? allLegacyManualOrders.filter((l) => allowedSiteSet.has(String(l.source_site || '').trim().toLowerCase()))
       : allLegacyManualOrders;
     const todos = vm.isCrossIsolated
-      ? allTodos.filter((t) => (boundSet && boundSet.has(t.store_id)) || allowedSiteSet.has(String(t.assigned_site || '').trim().toLowerCase()))
+      ? allTodos.filter((t) =>
+          (boundSet && boundSet.has(t.store_id)) ||
+          allowedSiteSet.has(String(t.assigned_site || '').trim().toLowerCase()) ||
+          (hasMyWaFollowup && isPublicStandardStoreId(t.store_id))
+        )
       : allTodos;
     const timeline = vm.isCrossIsolated
       ? allTimeline.filter((e) => {
           const isManualStore = isLegacyStoreId(e.store_id) || e.store_id === 'chat_sale';
-          if (e.store_id && !isManualStore && boundSet && !boundSet.has(e.store_id)) return false;
+          if (e.store_id && !isManualStore && boundSet && !isStoreVisibleInAgentScope(e.store_id, boundSet)) return false;
           const act = String(e.actor || '').trim().toLowerCase();
-          if (act && !['system', 'oms', 'storefront', 'email'].includes(act) && !isSameAgentActor(act, user)) return false;
+          if (act && !['system', 'oms', 'storefront', 'email', '17track'].includes(act) && !isSameAgentActor(act, user)) return false;
           return true;
         })
       : allTimeline;
@@ -5745,13 +5791,18 @@ function createCrmHubService(db, opts = {}) {
       const allActiveTodos = db.prepare(`SELECT * FROM crm_todos WHERE customer_id IN (${ph}) AND status = 'active'`).all(...memberIds);
       const allOrderRows = db.prepare(`SELECT oms_order_id, store_id, media_buyer, order_number, order_status, order_relation_type, fulfillment_status, record_kind, converted_order_id, amount, refunded_amount, items_json, shipments_json, shipping_address_json, placed_at FROM scrm_orders_mirror WHERE customer_id IN (${ph}) ORDER BY COALESCE(placed_at, synced_at) DESC`).all(...memberIds);
 
-      const touchpoints = boundSet ? allTouchpoints.filter((t) => boundSet.has(t.store_id)) : allTouchpoints;
-      const fingerprints = boundSet ? allFingerprints.filter((f) => boundSet.has(f.store_id)) : allFingerprints;
+      const touchpoints = boundSet ? allTouchpoints.filter((t) => isStoreVisibleInAgentScope(t.store_id, boundSet)) : allTouchpoints;
+      const fingerprints = boundSet ? allFingerprints.filter((f) => isStoreVisibleInAgentScope(f.store_id, boundSet)) : allFingerprints;
       const waTps = vm.isCrossIsolated
         ? allWaTps.filter((w) => allowedSiteSet.has(String(w.site_id || '').trim().toLowerCase()))
         : allWaTps;
+      const hasMyWaFollowup = waTps.length > 0;
       const activeTodos = vm.isCrossIsolated
-        ? allActiveTodos.filter((t) => (boundSet && boundSet.has(t.store_id)) || allowedSiteSet.has(String(t.assigned_site || '').trim().toLowerCase()))
+        ? allActiveTodos.filter((t) =>
+            (boundSet && boundSet.has(t.store_id)) ||
+            allowedSiteSet.has(String(t.assigned_site || '').trim().toLowerCase()) ||
+            (hasMyWaFollowup && isPublicStandardStoreId(t.store_id))
+          )
         : allActiveTodos;
       const orderRows = boundSet ? allOrderRows.filter((o) => isOrderVisibleInAgentScope(o, boundSet, user)) : allOrderRows;
 
@@ -6778,18 +6829,45 @@ function createCrmHubService(db, opts = {}) {
       `).all(status);
     } else {
       const allowedSites = getUserAllowedSites(user);
+      const allowedSiteSet = new Set(allowedSites);
+      const publicStoreArr = Array.from(PUBLIC_STANDARD_STORE_IDS);
       const storeConds = boundStores.length > 0 ? `t.store_id IN (${boundStores.map(() => '?').join(', ')})` : '0';
       const siteConds = allowedSites.length > 0 ? `lower(t.assigned_site) IN (${allowedSites.map(() => '?').join(', ')})` : '0';
-      rows = db.prepare(`
+      const pubConds = allowedSites.length > 0 && publicStoreArr.length > 0
+        ? `t.store_id IN (${publicStoreArr.map(() => '?').join(', ')})`
+        : '0';
+      const rawRows = db.prepare(`
         SELECT t.*, c.name AS customer_name, c.primary_phone, c.primary_email,
                o.recovery_mail_status, o.recovery_mail_stage, o.recovery_mail_sent_at, o.recovery_mail_clicked_at, o.recovery_mail_meta_json
         FROM crm_todos t
         JOIN crm_customers c ON c.id = t.customer_id
         LEFT JOIN scrm_orders_mirror o ON o.oms_order_id = t.ref_order_id
-        WHERE t.status = ? AND (${storeConds} OR ${siteConds})
+        WHERE t.status = ? AND (${storeConds} OR ${siteConds} OR ${pubConds})
         ORDER BY CASE t.priority WHEN 'urgent' THEN 0 WHEN 'high' THEN 1 ELSE 2 END, t.created_at DESC
-        LIMIT 200
-      `).all(status, ...boundStores, ...allowedSites);
+        LIMIT 400
+      `).all(status, ...boundStores, ...allowedSites, ...(allowedSites.length > 0 ? publicStoreArr : []));
+      const boundSetLocal = new Set(boundStores);
+      const clusterWaCache = new Map();
+      const clusterHasMyWa = (cid) => {
+        const rootId = resolveCluster(cid).rootId;
+        if (clusterWaCache.has(rootId)) return clusterWaCache.get(rootId);
+        const { memberIds } = resolveCluster(rootId);
+        if (!memberIds.length) { clusterWaCache.set(rootId, false); return false; }
+        const ph = memberIds.map(() => '?').join(', ');
+        const hit = db.prepare(`
+          SELECT 1 FROM crm_wa_touchpoints
+          WHERE customer_id IN (${ph}) AND lower(site_id) IN (${allowedSites.map(() => '?').join(', ')})
+          LIMIT 1
+        `).get(...memberIds, ...allowedSites);
+        const ok = Boolean(hit);
+        clusterWaCache.set(rootId, ok);
+        return ok;
+      };
+      rows = rawRows.filter((r) => {
+        if (boundSetLocal.has(r.store_id)) return true;
+        if (allowedSiteSet.has(String(r.assigned_site || '').trim().toLowerCase())) return true;
+        return isPublicStandardStoreId(r.store_id) && clusterHasMyWa(r.customer_id);
+      }).slice(0, 200);
     }
     const vm = getViewerMode(user);
     return rows.map((r) => ({

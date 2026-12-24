@@ -327,7 +327,7 @@ function createCrmEmailService({ db, dataDir = '', helpers = {}, defaultFetchImp
 
   function emitEmailNotifications({ rootId, storeId, storeDomain, threadId, custName, subject, snippet, refKey, nowIso }) {
     const targets = typeof resolveStoreNotificationTargets === 'function'
-      ? resolveStoreNotificationTargets(storeId, storeDomain)
+      ? resolveStoreNotificationTargets(storeId, storeDomain, rootId)
       : [];
     const recipients = targets.length > 0 ? targets : [''];
     const title = `收到客户邮件 · ${custName || '客户'}`;

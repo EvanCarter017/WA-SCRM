@@ -937,6 +937,10 @@ assert(
   siteSources['site-api.cjs'].includes('repairSiteMaskedData') &&
   crmServiceSource.includes('collectClusterIdentities') &&
   crmServiceSource.includes('reconcileAllClusterTiers') &&
+  crmServiceSource.includes('isStoreVisibleInAgentScope') &&
+  crmServiceSource.includes('resolveActiveWaFollowupSites') &&
+  crmSharedSource.includes('PUBLIC_STANDARD_STORE_IDS') &&
+  read(path.join(__dirname, 'crm-hub-sync-bridge.cjs')).includes('isPublicStandardStoreId') &&
   crmV2Source.includes('hydrateChatGrade') &&
   crmV2Source.includes('openLinkModalForChat') &&
   read(path.join(__dirname, 'fidelity-boot.js')).includes('reloadFullData') &&
