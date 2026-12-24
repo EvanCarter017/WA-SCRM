@@ -3796,6 +3796,8 @@ function createCrmHubService(db, opts = {}) {
           assignedSite,
           orderId: order.id,
           ordNum,
+          recordKind,
+          orderStatus: effectiveOrderStatus,
           prevFulfillment,
           nextFulfillment,
           deliveredAt: order.deliveredAt || null,
@@ -3979,6 +3981,7 @@ function createCrmHubService(db, opts = {}) {
     occurredAt,
     nowIso,
     refKey,
+    extraPayload = null,
   }) {
     const { rootId, memberIds } = resolveCluster(cid);
     if (!rootId || memberIds.length === 0) return [];
@@ -3994,11 +3997,16 @@ function createCrmHubService(db, opts = {}) {
 
     const tn = String(parcel?.trackingNumber || '').trim();
     const carrier = String(parcel?.carrier || '').trim();
-    const evText = String(parcel?.lastEventText || '').trim().slice(0, 140);
+    const rawEvText = String(parcel?.lastEventText || '').trim().slice(0, 140);
+    const evText = (kind === 'logistics_delivered' && /^(?:delivered|已妥投|已签收)$/i.test(rawEvText)) ? '' : rawEvText;
     const retSuffix = signal.returnTrackingNumber ? ` · 退回单号 ${signal.returnTrackingNumber}` : '';
     const title = isEscalation
       ? `物流异常升级：${signal.labelZh} · ${ordNum}`
-      : (signal.labelZh && signal.labelZh !== badge ? `${badge}：${signal.labelZh} · ${ordNum}` : `${badge} · ${ordNum}`);
+      : (kind === 'logistics_delivered'
+        ? (signal.labelZh && signal.labelZh !== badge && signal.labelZh !== '已妥投签收'
+          ? `${badge}（${signal.labelZh}）· ${ordNum}`
+          : `${badge} · ${ordNum}`)
+        : (signal.labelZh && signal.labelZh !== badge ? `${badge}：${signal.labelZh} · ${ordNum}` : `${badge} · ${ordNum}`));
     const parcelDesc = `${carrier ? `${carrier} ` : ''}${tn || '无单号'}${retSuffix}`;
     const reason = `${ordNum} (${parcelDesc}) · ${signal.labelZh}${evText ? `：${evText}` : ''}`;
     const detail = `${custName} · ${reason}${store.storeDomain ? ` (${store.storeDomain})` : ''}`;
@@ -4021,6 +4029,7 @@ function createCrmHubService(db, opts = {}) {
       storeId: store.storeId || '',
       storeDomain: store.storeDomain || '',
       occurredAt,
+      ...(extraPayload && typeof extraPayload === 'object' ? extraPayload : {}),
     };
 
     const cleanRef = String(refKey || '').trim();
@@ -4057,6 +4066,8 @@ function createCrmHubService(db, opts = {}) {
     assignedSite,
     orderId,
     ordNum,
+    recordKind = 'order',
+    orderStatus = '',
     prevFulfillment,
     nextFulfillment,
     deliveredAt,
@@ -4286,6 +4297,111 @@ function createCrmHubService(db, opts = {}) {
       }
     }
 
+    // Rule 3B: Per-parcel first-delivery directed notification across all stores (bell + desktop notification, no extra todo).
+    // Fires strictly once per canonical (orderNumber, trackingNumber) when a parcel first enters 'delivered' within the 14-day window.
+    const cleanOrdStatus = String(orderStatus || '').trim().toLowerCase();
+    const eligibleForDelivNtf = recordKind !== 'abandoned' && cleanOrdStatus !== 'cancelled' && cleanOrdStatus !== 'refunded' && nextFulfillment !== 'archived';
+    if (eligibleForDelivNtf) {
+      const canonicalOrderRef = normalizeOrderNumberKey(ordNum) || String(orderId || '').trim();
+      const prevByTn = new Map();
+      let prevHadUntrackedDelivered = false;
+      for (const ps of prevList) {
+        const ptn = String(ps?.trackingNumber || '').trim().toUpperCase();
+        if (ptn) {
+          const prevSt = normalizeShipmentStatus(ps?.status || '', '');
+          const curBest = prevByTn.get(ptn);
+          if (!curBest || prevSt === 'delivered') prevByTn.set(ptn, prevSt);
+        } else if (normalizeShipmentStatus(ps?.status || '', '') === 'delivered') {
+          prevHadUntrackedDelivered = true;
+        }
+      }
+      // If an existing order was ALREADY 'delivered' with 0 shipments and shipments are only being backfilled now, do not re-alert.
+      const orderAlreadyDeliveredWithoutShipments = prevFulfillment === 'delivered' && prevList.length === 0;
+      const totalParcels = list.length;
+      const deliveredCount = list.filter((s) => normalizeShipmentStatus(s?.status || '', '') === 'delivered').length;
+      const seenNotifiedTn = new Set();
+
+      if (totalParcels > 0 && !orderAlreadyDeliveredWithoutShipments) {
+        for (const sh of list) {
+          if (normalizeShipmentStatus(sh?.status || '', '') !== 'delivered') continue;
+          const tn = String(sh?.trackingNumber || '').trim();
+          const tnKey = tn.toUpperCase();
+          if (tnKey) {
+            if (seenNotifiedTn.has(tnKey)) continue;
+            seenNotifiedTn.add(tnKey);
+            if (prevByTn.get(tnKey) === 'delivered') continue;
+          } else {
+            if (prevHadUntrackedDelivered || prevFulfillment === 'delivered') continue;
+            if (seenNotifiedTn.has('__untracked__')) continue;
+            seenNotifiedTn.add('__untracked__');
+          }
+          const evIso = sh.lastEventAt || sh.events?.[0]?.time || deliveredAt || occurredAt;
+          const evMs = parseIsoMs(evIso) || parseIsoMs(occurredAt) || nowMs;
+          if (nowMs - evMs > FOURTEEN_DAYS_MS) continue;
+          const labelZh = totalParcels > 1
+            ? (deliveredCount >= totalParcels ? `全部妥投 (${deliveredCount}/${totalParcels})` : `部分妥投 (${deliveredCount}/${totalParcels})`)
+            : '已妥投签收';
+          const ntfList = emitLogisticsNotification({
+            cid,
+            store,
+            orderId,
+            ordNum,
+            kind: 'logistics_delivered',
+            badge: '包裹已妥投',
+            signal: { severityKey: 'delivered', labelZh, returnTrackingNumber: '' },
+            parcel: sh,
+            isEscalation: false,
+            occurredAt: evIso || occurredAt,
+            nowIso,
+            refKey: `logistics:${canonicalOrderRef}:delivered:${tnKey || 'parcel'}`,
+            extraPayload: {
+              deliveredCount,
+              totalParcels,
+              deliveredAt: evIso || occurredAt,
+            },
+          });
+          if (ntfList.length > 0 && totalParcels > 1 && nextFulfillment !== 'delivered') {
+            addTimeline({
+              customerId: cid,
+              storeId: store.storeId,
+              category: 'delivered',
+              title: `部分包裹已妥投 (${deliveredCount}/${totalParcels}) · ${ordNum}`,
+              detail: `${sh.carrier ? `${sh.carrier} ` : ''}${tn || '无单号'} 已签收，其余包裹仍在途`,
+              actor: '17track',
+              meta: { orderNumber: ordNum, trackingNumber: tn || null, deliveredCount, totalParcels, deliveredAt: evIso || occurredAt },
+              occurredAt: evIso || occurredAt,
+            });
+          }
+          for (const n of ntfList) notifications.push(n);
+        }
+      } else if (totalParcels === 0 && nextFulfillment === 'delivered' && prevFulfillment !== 'delivered') {
+        const evIso = deliveredAt || occurredAt;
+        const evMs = parseIsoMs(evIso) || parseIsoMs(occurredAt) || nowMs;
+        if (nowMs - evMs <= FOURTEEN_DAYS_MS) {
+          const ntfList = emitLogisticsNotification({
+            cid,
+            store,
+            orderId,
+            ordNum,
+            kind: 'logistics_delivered',
+            badge: '包裹已妥投',
+            signal: { severityKey: 'delivered', labelZh: '已妥投签收', returnTrackingNumber: '' },
+            parcel: {},
+            isEscalation: false,
+            occurredAt: evIso || occurredAt,
+            nowIso,
+            refKey: `logistics:${canonicalOrderRef}:delivered:order`,
+            extraPayload: {
+              deliveredCount: 1,
+              totalParcels: 1,
+              deliveredAt: evIso || occurredAt,
+            },
+          });
+          for (const n of ntfList) notifications.push(n);
+        }
+      }
+    }
+
     return { changes, notifications, resolvedNotifications };
   }
 
@@ -4467,6 +4583,8 @@ function createCrmHubService(db, opts = {}) {
         assignedSite,
         orderId: id,
         ordNum: ord.order_number || id,
+        recordKind: ord.record_kind || 'order',
+        orderStatus: ord.order_status || '',
         prevFulfillment: ord.fulfillment_status,
         nextFulfillment,
         deliveredAt: nextDeliveredAt,

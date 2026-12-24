@@ -4537,8 +4537,12 @@ test('35. Logistics exception/expired instant bell + desktop notifications, seco
     });
     assert.equal(r3.ok, true);
     assert.equal((r3.logisticsResolvedNotifications || []).length, 2);
+    assert.equal((r3.logisticsNotifications || []).length, 1);
+    assert.equal(r3.logisticsNotifications[0].notification.kind, 'logistics_delivered');
+    assert.equal(r3.logisticsNotifications[0].notification.targetOwner, 'guanghui');
     const ghAfterDeliv = await (await fetch(`${app.baseUrl}/api/crm/notifications?status=pending`, { headers: { Cookie: ghCookie } })).json();
     assert.equal(ghAfterDeliv.items.filter((n) => n.kind === 'logistics_exception').length, 0);
+    assert.equal(ghAfterDeliv.items.filter((n) => n.kind === 'logistics_delivered').length, 1);
   } finally {
     if (app) await app.close();
     fs.rmSync(dir, { recursive: true, force: true });
@@ -4866,6 +4870,317 @@ test('37. Cross-key canonical order_number dedup prevents V2/WC shadow duplicate
     const vCust = mangoList.items.find((x) => x.id === cid);
     assert.ok(vCust && vCust.paidCount === 1 && vCust.totalSpent === '403.90');
   } finally {
+    if (app) await app.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('38. Per-parcel first-delivery directed notifications across all stores: split parcels (1/2 -> 2/2), cross-key dedup, backfill/stale silence, live refresh, RBAC & PII masking', async () => {
+  const dir = makeTempDir('scrm-deliv-ntf-');
+  let app = null;
+  let mockTrackingServer = null;
+  try {
+    // Local mock HQ tracking server for refreshOrderTracking live-delivery test
+    const mockHttp = require('node:http');
+    let trackingStatus = 'delivered';
+    mockTrackingServer = mockHttp.createServer((req, res) => {
+      if (req.url.startsWith('/wp-json/scrm-bridge/v1/tracking')) {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({
+          ok: true,
+          shipment: {
+            trackingNumber: 'LIVE99887766',
+            carrier: 'USPS',
+            status: trackingStatus,
+            lastEventText: 'Delivered, In/At Mailbox, SAN JUAN PR',
+            lastEventAt: new Date().toISOString(),
+            events: [{ time: new Date().toISOString(), location: 'SAN JUAN, PR', description: 'Delivered, In/At Mailbox' }],
+          },
+        }));
+        return;
+      }
+      res.writeHead(404);
+      res.end('not found');
+    });
+    await new Promise((r) => mockTrackingServer.listen(0, '127.0.0.1', r));
+    const hqUrl = `http://127.0.0.1:${mockTrackingServer.address().port}`;
+
+    app = await startTestScrmServer(dir, { omsBaseUrl: hqUrl, omsSecret: 'test-deliv-secret' });
+    app.crmHub.service.setUserBoundStoreIds('guanghui', ['s0008']);
+    app.crmHub.service.setUserBoundStoreIds('mango', ['s0010']);
+
+    const ghCookie = await app.login('guanghui');
+    const mangoCookie = await app.login('mango');
+    const adminCookie = await app.login('admin');
+    const techCookie = await app.login('techops');
+
+    const t0 = new Date(Date.now() - 3 * 3600 * 1000).toISOString();
+    const t1 = new Date(Date.now() - 2 * 3600 * 1000).toISOString();
+    const t2 = new Date(Date.now() - 1 * 3600 * 1000).toISOString();
+    const stale20d = new Date(Date.now() - 20 * 24 * 3600 * 1000).toISOString();
+
+    // 1) Multi-parcel order (2 parcels) starts in_transit -> 0 delivery notifications
+    const r0 = app.crmHub.service.ingestOmsEvent({
+      eventId: 'evt_deliv_0',
+      eventType: 'hq.order.upserted',
+      envelope: {
+        storeId: 's0008',
+        storeDomain: 'lumornea.com',
+        occurredAt: t0,
+        order: {
+          id: 's0008:wc_30101',
+          orderNumber: 'US20261224101',
+          orderStatus: 'paid',
+          fulfillmentStatus: 'in_transit',
+          amount: '320.00',
+          currency: 'USD',
+          placedAt: t0,
+          paidAt: t0,
+          updatedAt: t0,
+          customerIdentity: { name: 'Elena Morales', email: 'elena.morales@example.com', phone: '+17875558899' },
+          shipments: [
+            { trackingNumber: 'FX-AAA-001', carrier: 'FedEx', status: 'in_transit', lastEventText: 'In transit', lastEventAt: t0 },
+            { trackingNumber: 'FX-BBB-002', carrier: 'FedEx', status: 'in_transit', lastEventText: 'In transit', lastEventAt: t0 },
+          ],
+        },
+      },
+      nowIso: t0,
+    });
+    assert.equal(r0.ok, true);
+    assert.equal((r0.logisticsNotifications || []).length, 0);
+
+    // 2) Parcel 1 delivers while Parcel 2 is still in_transit -> fires ONE partial delivery notification (1/2) to guanghui, ZERO todos added
+    const todosBefore = app.crmHub.db.prepare(`SELECT COUNT(*) AS n FROM crm_todos WHERE customer_id = ?`).get(r0.customerId).n;
+    const r1 = app.crmHub.service.ingestOmsEvent({
+      eventId: 'evt_deliv_1',
+      eventType: 'hq.tracking.updated',
+      envelope: {
+        storeId: 's0008',
+        storeDomain: 'lumornea.com',
+        occurredAt: t1,
+        order: {
+          id: 's0008:wc_30101',
+          orderNumber: 'US20261224101',
+          orderStatus: 'paid',
+          fulfillmentStatus: 'in_transit',
+          amount: '320.00',
+          currency: 'USD',
+          updatedAt: t1,
+          customerIdentity: { name: 'Elena Morales', email: 'elena.morales@example.com', phone: '+17875558899' },
+          shipments: [
+            { trackingNumber: 'FX-AAA-001', carrier: 'FedEx', status: 'delivered', lastEventText: 'Left at front door (call +17875558899)', lastEventAt: t1 },
+            { trackingNumber: 'FX-BBB-002', carrier: 'FedEx', status: 'in_transit', lastEventText: 'In transit', lastEventAt: t1 },
+          ],
+        },
+      },
+      nowIso: t1,
+    });
+    assert.equal(r1.ok, true);
+    assert.equal((r1.logisticsNotifications || []).length, 1);
+    const n1 = r1.logisticsNotifications[0].notification;
+    assert.equal(n1.kind, 'logistics_delivered');
+    assert.equal(n1.targetOwner, 'guanghui');
+    assert.match(n1.title, /包裹已妥投（部分妥投 \(1\/2\)）· US20261224101/);
+    assert.equal(n1.payload.trackingNumber, 'FX-AAA-001');
+    assert.equal(n1.payload.deliveredCount, 1);
+    assert.equal(n1.payload.totalParcels, 2);
+    const todosAfter = app.crmHub.db.prepare(`SELECT COUNT(*) AS n FROM crm_todos WHERE customer_id = ?`).get(r0.customerId).n;
+    assert.equal(todosAfter, todosBefore, 'delivery notification must NOT create extra crm_todos');
+
+    // Duplicate push of Parcel 1 delivered -> 0 duplicate notifications
+    const r1Dup = app.crmHub.service.ingestOmsEvent({
+      eventId: 'evt_deliv_1_dup',
+      eventType: 'hq.tracking.updated',
+      envelope: {
+        storeId: 's0008',
+        storeDomain: 'lumornea.com',
+        occurredAt: t1,
+        order: {
+          id: 's0008:wc_30101',
+          orderNumber: 'US20261224101',
+          orderStatus: 'paid',
+          fulfillmentStatus: 'in_transit',
+          amount: '320.00',
+          currency: 'USD',
+          updatedAt: t1,
+          customerIdentity: { name: 'Elena Morales', email: 'elena.morales@example.com', phone: '+17875558899' },
+          shipments: [
+            { trackingNumber: 'FX-AAA-001', carrier: 'FedEx', status: 'delivered', lastEventText: 'Left at front door', lastEventAt: t1 },
+            { trackingNumber: 'FX-BBB-002', carrier: 'FedEx', status: 'in_transit', lastEventText: 'In transit', lastEventAt: t1 },
+          ],
+        },
+      },
+      nowIso: t1,
+    });
+    assert.equal((r1Dup.logisticsNotifications || []).length, 0);
+
+    // 3) Parcel 2 delivers -> fires ONLY 1 notification for Parcel 2 (2/2), does NOT re-notify Parcel 1
+    const r2 = app.crmHub.service.ingestOmsEvent({
+      eventId: 'evt_deliv_2',
+      eventType: 'hq.tracking.updated',
+      envelope: {
+        storeId: 's0008',
+        storeDomain: 'lumornea.com',
+        occurredAt: t2,
+        order: {
+          id: 's0008:wc_30101',
+          orderNumber: 'US20261224101',
+          orderStatus: 'paid',
+          fulfillmentStatus: 'delivered',
+          amount: '320.00',
+          currency: 'USD',
+          deliveredAt: t2,
+          updatedAt: t2,
+          customerIdentity: { name: 'Elena Morales', email: 'elena.morales@example.com', phone: '+17875558899' },
+          shipments: [
+            { trackingNumber: 'FX-AAA-001', carrier: 'FedEx', status: 'delivered', lastEventText: 'Left at front door', lastEventAt: t1 },
+            { trackingNumber: 'FX-BBB-002', carrier: 'FedEx', status: 'delivered', lastEventText: 'Delivered', lastEventAt: t2 },
+          ],
+        },
+      },
+      nowIso: t2,
+    });
+    assert.equal(r2.ok, true);
+    assert.equal((r2.logisticsNotifications || []).length, 1);
+    const n2 = r2.logisticsNotifications[0].notification;
+    assert.equal(n2.kind, 'logistics_delivered');
+    assert.match(n2.title, /包裹已妥投（全部妥投 \(2\/2\)）· US20261224101/);
+    assert.equal(n2.payload.trackingNumber, 'FX-BBB-002');
+    assert.equal(n2.payload.deliveredCount, 2);
+    assert.equal(n2.payload.totalParcels, 2);
+    // Bare 'Delivered' text is omitted rather than duplicating label
+    assert.ok(!n2.detail.includes('：Delivered'), 'bare Delivered should not repeat redundantly');
+
+    // Cross-key V2 replay of the SAME canonical order_number with both parcels delivered -> 0 duplicate notifications
+    const rCrossDup = app.crmHub.service.ingestOmsEvent({
+      eventId: 'evt_deliv_cross_dup',
+      eventType: 'hq.order.upserted',
+      envelope: {
+        storeId: 's0008',
+        storeDomain: 'lumornea.com',
+        occurredAt: t2,
+        order: {
+          id: 's0008:v2_30101',
+          orderNumber: '#US20261224101',
+          orderStatus: 'paid',
+          fulfillmentStatus: 'delivered',
+          amount: '320.00',
+          currency: 'USD',
+          deliveredAt: t2,
+          updatedAt: t2,
+          customerIdentity: { name: 'Elena Morales', email: 'elena.morales@example.com', phone: '+17875558899' },
+          shipments: [
+            { trackingNumber: 'FX-AAA-001', carrier: 'FedEx', status: 'delivered', lastEventAt: t1 },
+            { trackingNumber: 'FX-BBB-002', carrier: 'FedEx', status: 'delivered', lastEventAt: t2 },
+          ],
+        },
+      },
+      nowIso: t2,
+    });
+    assert.equal((rCrossDup.logisticsNotifications || []).length, 0);
+
+    // 4) Historical backfill & >14d stale deliveries stay silent (0 notifications)
+    const rHist = app.crmHub.service.ingestOmsEvent({
+      eventId: 'evt_deliv_hist',
+      eventType: 'hq.order.upserted',
+      envelope: {
+        storeId: 's0008',
+        storeDomain: 'lumornea.com',
+        isHistoricalBackfill: true,
+        occurredAt: t2,
+        order: {
+          id: 's0008:wc_30102',
+          orderNumber: 'US20261200102',
+          orderStatus: 'paid',
+          fulfillmentStatus: 'delivered',
+          amount: '150.00',
+          deliveredAt: t2,
+          updatedAt: t2,
+          customerIdentity: { name: 'Hist Deliv', email: 'hist.deliv@example.com' },
+          shipments: [{ trackingNumber: 'HIST-001', carrier: 'USPS', status: 'delivered', lastEventAt: t2 }],
+        },
+      },
+      nowIso: t2,
+    });
+    assert.equal((rHist.logisticsNotifications || []).length, 0);
+
+    const rStale = app.crmHub.service.ingestOmsEvent({
+      eventId: 'evt_deliv_stale',
+      eventType: 'hq.order.upserted',
+      envelope: {
+        storeId: 's0008',
+        storeDomain: 'lumornea.com',
+        occurredAt: stale20d,
+        order: {
+          id: 's0008:wc_30103',
+          orderNumber: 'US20261200103',
+          orderStatus: 'paid',
+          fulfillmentStatus: 'delivered',
+          amount: '180.00',
+          deliveredAt: stale20d,
+          updatedAt: stale20d,
+          customerIdentity: { name: 'Stale Deliv', email: 'stale.deliv@example.com' },
+          shipments: [{ trackingNumber: 'STALE-001', carrier: 'USPS', status: 'delivered', lastEventAt: stale20d }],
+        },
+      },
+      nowIso: t2,
+    });
+    assert.equal((rStale.logisticsNotifications || []).length, 0);
+
+    // 5) Storefront s0010 (mango) live refreshOrderTracking transitions in_transit -> delivered -> fires directed notification to mango ONLY
+    const rMangoOrd = app.crmHub.service.ingestOmsEvent({
+      eventId: 'evt_deliv_mango_0',
+      eventType: 'hq.order.upserted',
+      envelope: {
+        storeId: 's0010',
+        storeDomain: 'dalhoben.com',
+        occurredAt: t0,
+        order: {
+          id: 's0010:wc_40201',
+          orderNumber: 'PR20261224201',
+          orderStatus: 'paid',
+          fulfillmentStatus: 'in_transit',
+          amount: '210.00',
+          currency: 'USD',
+          placedAt: t0,
+          paidAt: t0,
+          updatedAt: t0,
+          customerIdentity: { name: 'Carlos Vega', email: 'carlos.vega@example.com', phone: '+17875559900' },
+          shipments: [{ trackingNumber: 'LIVE99887766', carrier: 'USPS', status: 'in_transit', lastEventText: 'Out for delivery', lastEventAt: t0 }],
+        },
+      },
+      nowIso: t0,
+    });
+    assert.equal(rMangoOrd.ok, true);
+    const refRes = await fetch(`${app.baseUrl}/api/crm/orders/${encodeURIComponent('s0010:wc_40201')}/refresh-tracking`, {
+      method: 'POST',
+      headers: { Cookie: mangoCookie },
+    });
+    assert.equal(refRes.status, 200);
+    const refJson = await refRes.json();
+    assert.equal(refJson.fulfillmentStatus, 'delivered');
+
+    // 6) RBAC & PII masking verification across all roles
+    assert.equal((await fetch(`${app.baseUrl}/api/crm/notifications?status=pending`, { headers: { Cookie: techCookie } })).status, 403);
+
+    const ghNtfs = await (await fetch(`${app.baseUrl}/api/crm/notifications?status=pending`, { headers: { Cookie: ghCookie } })).json();
+    const ghDeliv = ghNtfs.items.filter((n) => n.kind === 'logistics_delivered');
+    assert.equal(ghDeliv.length, 2, 'guanghui sees both split parcels of s0008 and ZERO from s0010');
+    assert.ok(ghDeliv.every((n) => n.storeId === 's0008'));
+    assert.ok(!JSON.stringify(ghDeliv).includes('17875558899'), 'agent delivery notification must mask phone PII');
+
+    const mangoNtfs = await (await fetch(`${app.baseUrl}/api/crm/notifications?status=pending`, { headers: { Cookie: mangoCookie } })).json();
+    const mangoDeliv = mangoNtfs.items.filter((n) => n.kind === 'logistics_delivered');
+    assert.equal(mangoDeliv.length, 1, 'mango sees ONLY s0010 live-refreshed delivery and ZERO from s0008');
+    assert.equal(mangoDeliv[0].payload.orderNumber, 'PR20261224201');
+    assert.match(mangoDeliv[0].title, /包裹已妥投 · PR20261224201/);
+
+    const adminNtfs = await (await fetch(`${app.baseUrl}/api/crm/notifications?status=pending`, { headers: { Cookie: adminCookie } })).json();
+    const adminDeliv = adminNtfs.items.filter((n) => n.kind === 'logistics_delivered');
+    assert.equal(adminDeliv.length, 3, 'admin/supervisor sees all 3 delivery notifications across both stores');
+    assert.ok(JSON.stringify(adminDeliv).includes('+17875558899'), 'admin sees unmasked PII');
+  } finally {
+    if (mockTrackingServer) await new Promise((r) => mockTrackingServer.close(r));
     if (app) await app.close();
     fs.rmSync(dir, { recursive: true, force: true });
   }

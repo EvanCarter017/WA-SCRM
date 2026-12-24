@@ -1299,7 +1299,7 @@
       appBadge.hidden = total <= 0;
       const appBell = appBadge.closest('.fid-notify');
       if (appBell) {
-        appBell.title = pendingN > 0 ? `通知中心：${pendingN} 条待审批升级建议 · ${base} 条跟进待办` : '通知中心 / 跟进待办';
+        appBell.title = pendingN > 0 ? `通知中心：${pendingN} 条未读动态通知 · ${base} 条跟进待办` : '通知中心 / 跟进待办';
         appBell.setAttribute('aria-label', appBell.title);
       }
     }
@@ -1370,6 +1370,15 @@
     }
   }
 
+  function repositionBellPopover() {
+    const pop = document.getElementById('crm2-bell-popover');
+    if (!state.notifOpen || !pop || pop.hidden || !state.notifAnchor || !state.notifAnchor.isConnected) return;
+    const w = Math.min(392, window.innerWidth - 20);
+    pop.style.width = `${w}px`;
+    positionPopover(pop, state.notifAnchor, w, 420);
+  }
+  window.addEventListener('resize', repositionBellPopover, { passive: true });
+
   function renderBellPopover() {
     let pop = document.getElementById('crm2-bell-popover');
     if (!pop) {
@@ -1395,9 +1404,10 @@
           const isUpgradeFeed = n.kind === 'tier_auto_upgraded' || n.kind === 'tier_upgrade_suggestion';
           const isLogisticsEx = n.kind === 'logistics_exception';
           const isLogisticsExp = n.kind === 'logistics_expired';
-          const isLogisticsFeed = isLogisticsEx || isLogisticsExp;
+          const isLogisticsDeliv = n.kind === 'logistics_delivered';
+          const isLogisticsFeed = isLogisticsEx || isLogisticsExp || isLogisticsDeliv;
           const alertPill = isLogisticsFeed
-            ? `<span class="crm2-ntf-alert ${isLogisticsEx ? 'is-exception' : 'is-expired'}">${esc(p.isEscalation ? (p.severityLabel || '退运升级') : (p.severityLabel || (isLogisticsEx ? '物流异常' : '物流超时')))}</span>`
+            ? `<span class="crm2-ntf-alert ${isLogisticsEx ? 'is-exception' : (isLogisticsExp ? 'is-expired' : 'is-delivered')}">${esc(isLogisticsDeliv ? (p.severityLabel || '已妥投') : (p.isEscalation ? (p.severityLabel || '退运升级') : (p.severityLabel || (isLogisticsEx ? '物流异常' : '物流超时'))))}</span>`
             : '';
           const upgradeLine = isUpgradeFeed
             ? `<div class="crm2-ntf-ranks">${rankBadgeHtml(curT, 'xs')}<span class="crm2-ntf-arrow">→</span>${rankBadgeHtml(propT, 'xs')}<strong>${esc(n.customerName || p.customerName || '客户')}</strong>${n.kind === 'tier_auto_upgraded' ? '<span class="crm2-ntf-auto">已自动</span>' : ''}${scopeTag}</div>`
@@ -1410,7 +1420,7 @@
                 ${n.customerId ? `<button type="button" class="crm2-btn crm2-btn-sm crm2-btn-ghost" data-crm2-ntf-open="${esc(n.customerId)}" data-crm2-ntf-tab-target="${openTabTarget}">${openBtnLabel}</button>` : ''}
               </div>`
             : `<div class="crm2-ntf-done"><span>${esc(statusZh[n.status] || n.status)}${n.resolvedBy ? ` · ${esc(n.resolvedBy)}` : ''}</span>${n.customerId ? `<button type="button" class="crm2-btn crm2-btn-sm crm2-btn-ghost" data-crm2-ntf-open="${esc(n.customerId)}" data-crm2-ntf-tab-target="${openTabTarget}">${openBtnLabel}</button>` : ''}</div>`;
-          const itemToneCls = isLogisticsEx ? ' is-logistics-exception' : (isLogisticsExp ? ' is-logistics-expired' : '');
+          const itemToneCls = isLogisticsEx ? ' is-logistics-exception' : (isLogisticsExp ? ' is-logistics-expired' : (isLogisticsDeliv ? ' is-logistics-delivered' : ''));
           return `<article class="crm2-ntf-item${isPending ? ' is-pending' : ' is-done'}${itemToneCls}">
             <div class="crm2-ntf-top">
               ${upgradeLine}

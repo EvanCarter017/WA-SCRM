@@ -6370,6 +6370,10 @@ dialog.wa-ext-dialog::backdrop { background:rgba(15,23,42,.48); backdrop-filter:
   border-color: #fcd34d;
   background: #fffbeb;
 }
+.crm2-ntf-item.is-pending.is-logistics-delivered {
+  border-color: #86efac;
+  background: #f0fdf4;
+}
 .crm2-ntf-alert {
   display: inline-flex;
   align-items: center;
@@ -6388,6 +6392,11 @@ dialog.wa-ext-dialog::backdrop { background:rgba(15,23,42,.48); backdrop-filter:
   background: #fef3c7;
   color: #b45309;
   border: var(--fid-px-1) solid #fde68a;
+}
+.crm2-ntf-alert.is-delivered {
+  background: #dcfce7;
+  color: #15803d;
+  border: var(--fid-px-1) solid #bbf7d0;
 }
 .crm2-peer-notes { margin-top: var(--fid-px-4); }
 .crm2-peer-list { display: flex; flex-direction: column; gap: var(--fid-px-6); margin-top: var(--fid-px-4); }
