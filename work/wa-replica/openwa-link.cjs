@@ -1656,8 +1656,12 @@ function create({ dir, siteId, site, apnsPush = null, now = () => Date.now(), sy
       const rows = await store.accounts();
       const accounts = rows.map(row => {
         const sessions = probed.sessionsBySlot.get(row.slot) || null;
+        const v = view(row.id, sessions?.find(s => s.id === row.session), sessions ? 'missing' : 'unknown');
         return {
-          ...view(row.id, sessions?.find(s => s.id === row.session), sessions ? 'missing' : 'unknown'),
+          ...v,
+          id: row.id,
+          account: row.id,
+          name: v.name || row.id,
           slot: row.slot,
         };
       });

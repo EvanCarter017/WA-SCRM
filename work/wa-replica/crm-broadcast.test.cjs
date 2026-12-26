@@ -78,7 +78,7 @@ async function startBroadcastTestEnv(dir, opts = {}) {
     if (siteId === 'mango') {
       return [
         { id: 'a1', name: '芒果主力号', state: 'connected' },
-        { id: 'a2', name: '芒果备用号', state: 'disconnected' },
+        { account: 'a2', name: '芒果备用号', state: 'disconnected' },
       ];
     }
     if (siteId === 'yang') {
@@ -455,7 +455,9 @@ test('broadcast WA rolling 10/hr quota, non-parallel mutex, stoppable pending pr
     // Dashboard WA quota must report 10/10 used, 0 remaining
     const dash1 = await apiJson(env.base, mangoCookie, '/api/crm/broadcasts/dashboard');
     const accA1 = dash1.json.waResources.find((r) => r.accountId === 'a1');
+    const accA2 = dash1.json.waResources.find((r) => r.accountId === 'a2');
     assert.ok(accA1);
+    assert.ok(accA2, 'account field fallback must populate non-empty accountId');
     assert.equal(accA1.used, 10);
     assert.equal(accA1.remaining, 0);
 

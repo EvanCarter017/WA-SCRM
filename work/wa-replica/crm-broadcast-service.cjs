@@ -1275,7 +1275,9 @@ function createCrmBroadcastService({
           let chosenAccount = String(it.wa_account_override || campRow.wa_account_id || 'auto').trim();
           if (!chosenAccount || chosenAccount === 'auto') {
             if (!cachedAccounts) cachedAccounts = await fetchLiveWaAccountsForSite(ownerSite);
-            const onlineAccs = (cachedAccounts || []).filter((a) => a.state === 'online' || a.state === 'connected');
+            const onlineAccs = (cachedAccounts || [])
+              .map((a) => ({ ...a, id: String(a.id || a.account || '').trim() }))
+              .filter((a) => a.id && (a.state === 'online' || a.state === 'connected'));
             // Pick first online account that still has remaining hourly quota!
             let picked = null;
             for (const acc of onlineAccs) {
@@ -1289,7 +1291,7 @@ function createCrmBroadcastService({
                 waHitRateLimitAt = slots[0] || new Date(nowMs + 60_000).toISOString();
                 break;
               }
-              chosenAccount = cachedAccounts?.[0]?.id || 'a1';
+              chosenAccount = String(cachedAccounts?.[0]?.id || cachedAccounts?.[0]?.account || 'a1').trim();
             } else {
               chosenAccount = picked;
             }
@@ -1389,7 +1391,9 @@ function createCrmBroadcastService({
               if (q.remaining <= 0) waHitRateLimitAt = q.nextSlotAt || new Date(checkNowMs + 60_000).toISOString();
             } else {
               if (!cachedAccounts) cachedAccounts = await fetchLiveWaAccountsForSite(ownerSite);
-              const onlineAccs = (cachedAccounts || []).filter((a) => a.state === 'online' || a.state === 'connected');
+              const onlineAccs = (cachedAccounts || [])
+                .map((a) => ({ ...a, id: String(a.id || a.account || '').trim() }))
+                .filter((a) => a.id && (a.state === 'online' || a.state === 'connected'));
               if (onlineAccs.length > 0 && onlineAccs.every((a) => getWaAccountQuota(ownerSite, a.id, checkNowMs).remaining <= 0)) {
                 const slots = onlineAccs.map((a) => getWaAccountQuota(ownerSite, a.id, checkNowMs).nextSlotAt).filter(Boolean).sort();
                 waHitRateLimitAt = slots[0] || new Date(checkNowMs + 60_000).toISOString();
@@ -1476,12 +1480,14 @@ function createCrmBroadcastService({
       const liveAccs = await fetchLiveWaAccountsForSite(st);
       const seenAcc = new Set();
       for (const a of liveAccs) {
-        seenAcc.add(a.id);
-        const q = getWaAccountQuota(st, a.id, nowMs);
+        const accId = String(a.id || a.account || '').trim();
+        if (!accId || seenAcc.has(accId)) continue;
+        seenAcc.add(accId);
+        const q = getWaAccountQuota(st, accId, nowMs);
         waResources.push({
           siteId: st,
-          accountId: a.id,
-          accountName: a.name || a.id,
+          accountId: accId,
+          accountName: a.name || accId,
           state: a.state || 'unknown',
           ...q,
         });
