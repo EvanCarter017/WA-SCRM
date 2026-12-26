@@ -292,11 +292,12 @@
   // Navigation & Sidebar Integration
   // ============================================================================
   const lcCustomerMenu = ['customers', 'followups', 'tags', 'tag-stats'];
-  const lcChannelMenu = ['inbox', 'emails', 'chat-records', 'numbers'];
+  const lcChannelMenu = ['inbox', 'emails', 'broadcasts', 'chat-records', 'numbers'];
   viewIcon = id => ({
     dashboard: 'LayoutDashboard',
     inbox: 'MessageCircle',
     emails: 'Mail',
+    broadcasts: 'Send',
     numbers: 'Smartphone',
     customers: 'ContactRound',
     followups: 'ClipboardList',
@@ -322,13 +323,16 @@
     }).length;
     const renderItem = (id, label) => {
       const emailAwait = id === 'emails' && !mobile ? Number(window.WA_CRM_V2?.state?.emailCounts?.awaiting || 0) : 0;
+      const bcActive = id === 'broadcasts' && !mobile ? Number(window.WA_CRM_V2?.state?.broadcastSummary?.activeCount || 0) : 0;
       const badge = id === 'followups' && followCount && !mobile
         ? `<span class="nav-count" title="今日到期 ${dueToday} · 已逾期 ${late} · 复联待处理 ${recontact}">${followCount}</span>`
         : id === 'inbox' && !mobile
           ? `<span class="nav-count is-wa" data-wa-inbox-badge${waUnread ? '' : ' hidden'} title="未读 WhatsApp 会话">${waUnread > 99 ? '99+' : (waUnread || '')}</span>`
           : id === 'emails' && !mobile
             ? `<span class="nav-count is-email" data-crm2-email-badge${emailAwait ? '' : ' hidden'} title="待回复客户邮件">${emailAwait > 99 ? '99+' : (emailAwait || '')}</span>`
-            : '';
+            : id === 'broadcasts' && !mobile
+              ? `<span class="nav-count is-bc" data-crm2-bc-badge${bcActive ? '' : ' hidden'} title="进行中的群发任务包">${bcActive || ''}</span>`
+              : '';
       return `<a class="nav-item ${ui.view === id ? 'active' : ''}" href="/${id}" data-nav="${id}" aria-label="${esc(label)}" title="${esc(label)}" ${ui.view === id ? 'aria-current="page"' : ''}>${icon(viewIcon(id))}<span class="nav-label">${esc(label)}</span>${badge}</a>`;
     };
     const navGroup = (title, glyph, action, opened, ids) =>
@@ -340,6 +344,7 @@
       '<div class="nav-caption">客户建联</div>' +
       renderItem('inbox', views.inbox) +
       renderItem('emails', views.emails) +
+      renderItem('broadcasts', views.broadcasts) +
       renderItem('chat-records', views['chat-records']) +
       renderItem('numbers', views.numbers) +
       (operationsMenu.length ? navGroup('运营管理', 'Images', 'fidNavOperations', fid.operationsOpen, operationsMenu) : '') +
@@ -354,6 +359,11 @@
   function renderEmailInboxHost() {
     setTimeout(() => { try { window.WA_CRM_V2?.mountEmails?.(); } catch {} }, 0);
     return '<section class="fid-page crm2-em-host-page"><div class="crm2-em-page-wrap" data-crm2-main-emails><div class="crm2-em-loading">正在加载邮件管理…</div></div></section>';
+  }
+
+  function renderBroadcastHost() {
+    setTimeout(() => { try { window.WA_CRM_V2?.mountBroadcasts?.(); } catch {} }, 0);
+    return '<section class="fid-page crm2-bc-host-page"><div class="crm2-bc-page-wrap" data-crm2-main-broadcasts><div class="crm2-em-loading">正在加载群发管理…</div></div></section>';
   }
 
   // ============================================================================
@@ -1658,6 +1668,7 @@
       + (isGroup ? '' : `<button type="button" class="chat-menu-item" role="menuitem" data-star-chat="${esc(c.id)}">${icon('Heart')}${c.star ? '移出“特别关注”' : '添加到“特别关注”'}</button>`)
       + (isGroup ? '' : `<button type="button" class="chat-menu-item" role="menuitem" data-group-chat="${esc(c.id)}">${icon('Layers')}${isCanvas ? '添加到列表' : '更改列表'}</button>`)
       + (isGroup ? '' : `<button type="button" class="chat-menu-item" role="menuitem" data-tag-chat="${esc(c.id)}">${icon('Tag')}设置标签</button>`)
+      + (isGroup ? '' : `<button type="button" class="chat-menu-item" role="menuitem" data-broadcast-chat="${esc(c.id)}">${icon('Send')}挂入群发队列</button>`)
       + (isCanvas ? `<button type="button" class="chat-menu-item" role="menuitem" data-starred-msgs-chat="${esc(c.id)}">${icon('Star')}已加星标消息${starCount ? ` (${starCount})` : ''}</button>` : '')
       + `<button type="button" class="chat-menu-item" role="menuitem" data-archive-chat="${esc(c.id)}">${icon('Archive')}${c.archived ? '取消归档' : '归档聊天'}</button>`
       + (!isCanvas && !isGroup ? `<button type="button" class="chat-menu-item" role="menuitem" data-select-chat="${esc(c.id)}">${icon('CheckCircle2')}多选会话</button>` : '')
@@ -2083,6 +2094,18 @@
     if (groupItem) { const id = groupItem.dataset.groupChat; lcChatMenuClose(); fidActions.waAssignGroups?.(id); return; }
     const tagItem = event.target.closest?.('[data-tag-chat]');
     if (tagItem) { const id = tagItem.dataset.tagChat; lcChatMenuClose(); openTagAssign([id]); return; }
+    const bcItem = event.target.closest?.('[data-broadcast-chat]');
+    if (bcItem) {
+      const id = bcItem.dataset.broadcastChat;
+      lcChatMenuClose();
+      const c = customer(id);
+      if (c && typeof window.WA_CRM_V2?.enqueueFromChat === 'function') {
+        window.WA_CRM_V2.enqueueFromChat(c);
+      } else {
+        toast('群发服务尚未就绪，请稍后重试。');
+      }
+      return;
+    }
     const selectItem = event.target.closest?.('[data-select-chat]');
     if (selectItem) { const id = selectItem.dataset.selectChat; lcChatMenuClose(); fid.waSelectMode = true; fid.waChecked.add(id); render(); return; }
     const item = event.target.closest?.('[data-pin-chat]');

@@ -2455,6 +2455,7 @@
         ${navBtn('shared', '团队公共资产', 'Tags')}
         ${navBtn('scripts', '话术库', 'MessageSquareText')}
         ${navBtn('materials', '素材管理', 'Images')}
+        ${navBtn('broadcasts', '群发管理', 'Send')}
         <div class="ms-nav-sec">组织与系统</div>
         ${navBtn('admin', '账号与权限管理', 'ShieldCheck')}
         ${state.user?.role === 'admin' && typeof window.WA_TECH === 'function' ? `<button type="button" class="ms-nav-item" data-master="openTech" title="切换至 Tech 运维中心">${icon('Settings')}<span class="ms-nav-label">Tech 运维中心</span></button>` : ''}
@@ -2475,6 +2476,7 @@
       shared: ['团队公共资产', '维护全站通用价格表、AI 人设与统一标准标签组，所有员工子站实时只读同步。'],
       scripts: ['话术库', '统一维护全员公共高频话术区与各员工话术文件夹；客服在 WhatsApp 与邮件回复中均可一键调用。'],
       materials: ['素材管理', '统一管理公共素材区与各员工文件夹（图片、PDF、音视频）；所有成员均可全局查看、预览并在聊天中一键发送。'],
+      broadcasts: ['群发管理', '统一维护全局通用群发模板，总览全团队群发任务包、WhatsApp 账号配额资源与只读归档记录。'],
       admin: ['账号与权限管理', '管理员工独立工作区生命周期、主管、运维与管理员账号权限。'],
     };
     const activeTab = state.open ? (state.open.returnTab || 'overview') : state.tab;
@@ -2493,6 +2495,8 @@
       mainBody = `<div class="fid-master-bar"><div><h1>${esc(curTitle)}</h1><p>${esc(curDesc)}</p></div><div class="ms-bar-ops"><button type="button" class="fid-btn" data-master="reload">${icon('RefreshCw')}刷新</button></div></div>${masterScriptsHTML()}`;
     } else if (state.tab === 'materials') {
       mainBody = `<div class="fid-master-bar"><div><h1>${esc(curTitle)}</h1><p>${esc(curDesc)}</p></div><div class="ms-bar-ops"><button type="button" class="fid-btn" data-master="reload">${icon('RefreshCw')}刷新</button></div></div>${masterMaterialsHTML()}`;
+    } else if (state.tab === 'broadcasts') {
+      mainBody = `<div class="crm2-bc-page-wrap" data-crm2-main-broadcasts><div class="crm2-em-loading">正在加载群发管理…</div></div>`;
     } else if (state.tab === 'admin') {
       mainBody = `<div class="fid-master-bar"><div><h1>${esc(curTitle)}</h1><p>${esc(curDesc)}</p></div><div class="ms-bar-ops">${state.provisioned || state.user?.role === 'admin' ? `<button type="button" class="fid-btn blue" data-master="create">${icon('UserRoundPlus')}新建账号</button>` : ''}<button type="button" class="fid-btn" data-master="reload">${icon('RefreshCw')}刷新</button></div></div><div class="ms-admin-stack"><div class="crm2-ms-pii-host" data-crm2-master-pii></div>${adminSitesHTML()}${managersHTML()}</div>`;
     } else {
@@ -2533,6 +2537,7 @@
     paintIcons(root);
     window.WA_CRM_V2?.mountMasterRadar?.();
     window.WA_CRM_V2?.mountMasterPii?.();
+    window.WA_CRM_V2?.mountBroadcasts?.();
     window.WA_TZ?.mount(root.querySelector('[data-wa-tz-host]'));
     window.WA_NOTIFY?.mount(root.querySelector('[data-wa-notify-host]'));
     const alertTotal = sum.alertSites + sum.over4h;
@@ -2598,7 +2603,7 @@
     tab: id => {
       state.open = null;
       state.navMobileOpen = false;
-      state.tab = ['overview', 'inspect', 'directory', 'shared', 'scripts', 'materials', 'admin'].includes(id) ? id : 'overview';
+      state.tab = ['overview', 'inspect', 'directory', 'shared', 'scripts', 'materials', 'broadcasts', 'admin'].includes(id) ? id : 'overview';
       window.WA_ROUTER?.push(window.WA_ROUTER.build('master.tab', { tab: state.tab }), { silent: true });
       render();
       if (state.tab === 'materials') reloadMaterials();
@@ -3032,7 +3037,7 @@
     }
     state.open = null;
     state.navMobileOpen = false;
-    state.tab = ['overview', 'inspect', 'directory', 'shared', 'scripts', 'materials', 'admin'].includes(route.params.tab) ? route.params.tab : 'overview';
+    state.tab = ['overview', 'inspect', 'directory', 'shared', 'scripts', 'materials', 'broadcasts', 'admin'].includes(route.params.tab) ? route.params.tab : 'overview';
     render();
     if (state.tab === 'materials') reloadMaterials();
     if (state.tab === 'scripts') reloadScripts();
@@ -3049,7 +3054,7 @@
     if (initRoute?.scope === 'master') {
       if (initRoute.name === 'master.tab') {
         state.open = null;
-        state.tab = ['overview', 'inspect', 'directory', 'shared', 'scripts', 'materials', 'admin'].includes(initRoute.params.tab) ? initRoute.params.tab : 'overview';
+        state.tab = ['overview', 'inspect', 'directory', 'shared', 'scripts', 'materials', 'broadcasts', 'admin'].includes(initRoute.params.tab) ? initRoute.params.tab : 'overview';
       }
       if (initRoute.canonical) window.WA_ROUTER?.replace(initRoute.canonical, { silent: true });
     } else {

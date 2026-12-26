@@ -54,6 +54,11 @@ const openwaSlots = require('./openwa-slots.cjs');
 const piiGuard = require('./pii-guard.cjs');
 const avatarVault = require('./crm-avatar-vault.cjs');
 const waHandoff = require('./wa-handoff.cjs');
+const {
+  ensureBroadcastInternalSecret,
+  verifyInternalBroadcastHeaders,
+  broadcastFilesDirOf,
+} = require('./crm-broadcast-service.cjs');
 
 const MAX_BODY = 16 * 1024;
 const MAX_HOOK_BODY = 4 * 1024 * 1024;
@@ -1640,6 +1645,137 @@ function create({ dir, siteId, site, apnsPush = null, now = () => Date.now(), sy
       }
       console.log(`wa unlink ok account=${row.id} slot=${row.slot}`);
       return { ok: true };
+    },
+    'GET /api/wa/internal/accounts': async req => {
+      const secret = ensureBroadcastInternalSecret(dir);
+      if (!verifyInternalBroadcastHeaders(secret, 'GET', '/api/wa/internal/accounts', '', req.headers)) {
+        throw problem('forbidden');
+      }
+      const probed = await probeAllConfiguredSlots();
+      if (!probed.configured) return { ok: true, configured: false, accounts: [] };
+      const rows = await store.accounts();
+      const accounts = rows.map(row => {
+        const sessions = probed.sessionsBySlot.get(row.slot) || null;
+        return {
+          ...view(row.id, sessions?.find(s => s.id === row.session), sessions ? 'missing' : 'unknown'),
+          slot: row.slot,
+        };
+      });
+      return { ok: true, configured: true, accounts };
+    },
+    'POST /api/wa/internal/broadcast-send': async req => {
+      const secret = ensureBroadcastInternalSecret(dir);
+      const rawBuf = await readRaw(req, MAX_BODY * 4);
+      const rawStr = rawBuf.toString('utf8');
+      if (!verifyInternalBroadcastHeaders(secret, 'POST', '/api/wa/internal/broadcast-send', rawStr, req.headers)) {
+        throw problem('forbidden');
+      }
+      let payload = {};
+      try { payload = JSON.parse(rawStr || '{}'); } catch { throw problem('invalid-request'); }
+      ensureAnyConfigured();
+      const to = resolveIncomingChat(String(payload.to || '').trim());
+      const text = String(payload.text || '').trim();
+      const requestId = String(payload.requestId || '').trim();
+      const actorName = String(payload.actorName || siteId || 'broadcast').trim();
+      const attachments = Array.isArray(payload.attachments) ? payload.attachments : [];
+      if (!CHAT.test(to) || !CLIENT.test(requestId) || (!text && !attachments.length)) {
+        throw problem('invalid-request');
+      }
+      const allAccs = await store.accounts();
+      let row = payload.accountId && payload.accountId !== 'auto'
+        ? allAccs.find(r => r.id === String(payload.accountId).trim())
+        : null;
+      if (!row) {
+        const probed = await probeAllConfiguredSlots();
+        for (const cand of allAccs) {
+          const sess = (probed.sessionsBySlot?.get(cand.slot) || []).find(s => s.id === cand.session);
+          if (sess && view(cand.id, sess).state === 'online') { row = cand; break; }
+        }
+        if (!row) row = allAccs[0] || null;
+      }
+      if (!row) throw problem('unknown-account');
+      const config = settingsForRow(row);
+      const filesDir = broadcastFilesDirOf(dir);
+      let firstMessageId = '';
+      let lastTimestamp = now();
+
+      if (attachments.length > 0) {
+        const longTextFirst = text && text.length > SEND_CAPTION_MAX;
+        if (longTextFirst) {
+          const tAns = await ask(config, 'POST', `/api/sessions/${row.session}/messages/send-text`,
+            { chatId: to, text: text.slice(0, MAX_TEXT) },
+            { 'Idempotency-Key': `${siteId}-${requestId}-t` });
+          if (!((tAns.status === 201 || tAns.status === 200) && tAns.body?.messageId)) {
+            throw problem(tAns.status === 404 ? 'not-connected' : 'send-refused');
+          }
+          firstMessageId = String(tAns.body.messageId);
+          lastTimestamp = Number(tAns.body.timestamp) > 0 ? Number(tAns.body.timestamp) * 1000 : now();
+        }
+        for (let i = 0; i < attachments.length; i += 1) {
+          const att = attachments[i];
+          const safeKey = path.basename(String(att?.storageKey || '').trim());
+          if (!safeKey) continue;
+          const fp = path.join(filesDir, safeKey);
+          if (!fs.existsSync(fp)) throw problem('invalid-request');
+          const bytes = fs.readFileSync(fp);
+          if (!bytes.length || bytes.length > SEND_FILE_MAX) throw problem('too-long');
+          const { type, mime } = sendForm(bytes, mediaType(String(att?.contentType || '')));
+          const fname = String(att?.filename || 'file').replace(/[\u0000-\u001f\\/]/g, ' ').trim().slice(0, SEND_NAME_MAX) || 'file';
+          const cap = (!longTextFirst && i === 0 && text) ? text.slice(0, SEND_CAPTION_MAX) : '';
+          const answer = await ask(
+            config,
+            'POST',
+            `/api/sessions/${row.session}/messages/send-${type}`,
+            {
+              chatId: to,
+              base64: bytes.toString('base64'),
+              mimetype: mime,
+              ...(type === 'document' ? { filename: fname } : {}),
+              ...(cap ? { caption: cap } : {}),
+            },
+            { 'Idempotency-Key': `${siteId}-${requestId}-f${i}` },
+            SEND_FILE_TIMEOUT_MS
+          );
+          if (!((answer.status === 201 || answer.status === 200) && answer.body?.messageId)) {
+            const code = answer.status === 404 ? 'not-connected' : (answer.status === 400 || answer.status === 413 ? 'send-refused' : 'outcome-unknown');
+            throw problem(code);
+          }
+          const mid = String(answer.body.messageId);
+          const ts = Number(answer.body.timestamp) > 0 ? Number(answer.body.timestamp) * 1000 : now();
+          if (!firstMessageId) firstMessageId = mid;
+          lastTimestamp = ts;
+          mediaKeep(mediaKey(row.id, to, mid), { mime, name: fname, bytes });
+        }
+      } else {
+        const answer = await ask(
+          config,
+          'POST',
+          `/api/sessions/${row.session}/messages/send-text`,
+          { chatId: to, text: text.slice(0, MAX_TEXT) },
+          { 'Idempotency-Key': `${siteId}-${requestId}` }
+        );
+        if (!((answer.status === 201 || answer.status === 200) && answer.body?.messageId)) {
+          const code = answer.status === 404 ? 'not-connected' : (answer.status === 400 ? 'send-refused' : 'outcome-unknown');
+          throw problem(code);
+        }
+        firstMessageId = String(answer.body.messageId);
+        lastTimestamp = Number(answer.body.timestamp) > 0 ? Number(answer.body.timestamp) * 1000 : now();
+      }
+
+      syncWaActivity({
+        dir,
+        siteId,
+        chatId: to,
+        side: 'out',
+        preview: text || `[群发附件 ×${attachments.length}]`,
+        fullText: text,
+        actorName,
+        messageId: firstMessageId,
+        isLive: true,
+        occurredAt: new Date(lastTimestamp).toISOString(),
+      });
+      console.log(`wa broadcast send ok site=${siteId} account=${row.id} chars=${text.length} files=${attachments.length}`);
+      return { ok: true, accountId: row.id, messageId: firstMessageId, timestamp: lastTimestamp };
     },
     // requestId names one press of the send button. Repeating a request never sends twice: an answer that was
     // already "sent" is given again, and OpenWA gets the same idempotency key until it has answered.

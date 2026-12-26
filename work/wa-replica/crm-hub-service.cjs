@@ -5,6 +5,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { withTransaction } = require('./crm-hub-db.cjs');
 const { createCrmEmailService } = require('./crm-email-service.cjs');
+const { createCrmBroadcastService } = require('./crm-broadcast-service.cjs');
 const piiGuard = require('./pii-guard.cjs');
 const avatarVault = require('./crm-avatar-vault.cjs');
 const { formatInitiationOutput } = require('./crm-initiation.cjs');
@@ -7608,6 +7609,28 @@ function createCrmHubService(db, opts = {}) {
     },
   });
 
+  const broadcastService = createCrmBroadcastService({
+    db,
+    dataDir: opts.dataDir || '',
+    emailService,
+    waDispatcher: opts.broadcastWaDispatcher || null,
+    waAccountsProvider: opts.broadcastWaAccountsProvider || null,
+    waHourlyLimit: opts.broadcastWaHourlyLimit,
+    waWindowMs: opts.broadcastWaWindowMs,
+    nowFn: opts.broadcastNowFn,
+    autoKick: opts.broadcastAutoKick !== false,
+    helpers: {
+      resolveCluster,
+      canUserAccessCustomer,
+      getUserBoundStoreIds,
+      getViewerMode,
+      addTimeline,
+      listStores,
+      onBroadcast,
+      onNotify,
+    },
+  });
+
   if (opts.autoBackfillTier !== false) {
     try { runOneTimeTierBackfill(); } catch {}
     try { runZeroPaidTierCleanup(); } catch {}
@@ -8184,6 +8207,26 @@ function createCrmHubService(db, opts = {}) {
     getEmailAttachment: emailService.getEmailAttachment,
     setEmailSuppression: emailService.setEmailSuppression,
     applySignedUnsubscribe: emailService.applySignedUnsubscribe,
+    getBroadcastDashboard: broadcastService.getDashboard,
+    getBroadcastCampaignDetail: broadcastService.getCampaignDetail,
+    getBroadcastCustomerMarks: broadcastService.getCustomerBroadcastMarks,
+    listBroadcastTemplates: broadcastService.listTemplates,
+    saveBroadcastTemplate: broadcastService.saveTemplate,
+    deleteBroadcastTemplate: broadcastService.deleteTemplate,
+    uploadBroadcastAttachment: broadcastService.uploadAttachment,
+    getBroadcastAttachment: broadcastService.getAttachment,
+    createBroadcastCampaign: broadcastService.createCampaign,
+    updateBroadcastCampaign: broadcastService.updateCampaign,
+    deleteBroadcastCampaign: broadcastService.deleteDraftCampaign,
+    archiveBroadcastCampaign: broadcastService.archiveCampaign,
+    enqueueBroadcastCustomers: broadcastService.enqueueCustomers,
+    updateBroadcastItem: broadcastService.updateCampaignItemById,
+    removeBroadcastItem: broadcastService.removeCampaignItemById,
+    startBroadcastCampaign: broadcastService.startCampaign,
+    stopBroadcastCampaign: broadcastService.stopCampaign,
+    tickBroadcastQueue: broadcastService.tickBroadcastQueue,
+    getBroadcastWaQuota: broadcastService.getWaAccountQuota,
+    closeBroadcast: broadcastService.close,
   };
 }
 

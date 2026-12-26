@@ -554,7 +554,7 @@ for (const required of ['function priceQuoteButton() {', 'function renderPriceLi
   assert(pricePage.includes(required), `fidelity-pricelist.js is missing ${required}`);
 }
 assert(!pricePage.includes('id="price-file"'), 'manual Excel upload input must be retired from #prices in favor of read-only Storefront snapshot');
-for (const required of ["+aiGuardHTML(c)+'<span class=\"composer-tools-sep\" aria-hidden=\"true\"></span>'+priceQuoteButton()+aiRewriteButton()", "ai:'AI 能力',prices:'价格表',scripts:'话术库'}", 'ai:renderAiPage,prices:renderPriceList,scripts:renderScripts,emails:renderEmailInboxHost}', "renderItem('prices', views.prices)"]) {
+for (const required of ["+aiGuardHTML(c)+'<span class=\"composer-tools-sep\" aria-hidden=\"true\"></span>'+priceQuoteButton()+aiRewriteButton()", "ai:'AI 能力',prices:'价格表',scripts:'话术库'}", 'ai:renderAiPage,prices:renderPriceList,scripts:renderScripts,emails:renderEmailInboxHost,broadcasts:renderBroadcastHost}', "renderItem('prices', views.prices)"]) {
   assert(appJs.includes(required), `app.js is missing ${required}`);
 }
 // In the rows of the list of conversations the dot of the number is drawn only when the number is not connected.
@@ -716,7 +716,7 @@ assert(!appJs.includes('setTimeout(() => openwaPoll(pair), 2000)'), 'the QR dial
 // and as an address —; the chat page has no switch and no row of page tabs; the number and the source sit in the
 // line under the customer's name; the time of a message is inside its bubble; the message box is a toolbar above
 // one bar.
-assert(appJs.includes("inbox:'WhatsApp 会话',emails:'邮件管理',numbers:'号码管理',") && !appJs.includes("accounts:'账号列表'"), '号码管理、WhatsApp 会话、邮件管理 must be properly titled among the pages');
+assert(appJs.includes("inbox:'WhatsApp 会话',emails:'邮件管理',broadcasts:'群发管理',numbers:'号码管理',") && !appJs.includes("accounts:'账号列表'"), '号码管理、WhatsApp 会话、邮件管理、群发管理 must be properly titled among the pages');
 assert(appJs.includes('numbers:renderOpenwaNumbers,') && appJs.includes("renderItem('numbers', views.numbers)") && appJs.includes("'dashboard','inbox','numbers'"), '号码管理 must be a page of its own, in the menu and among the tabs');
 assert(!appJs.includes('fid-wa-tabs') && !appJs.includes("if (fid.waTab === 'numbers') return renderOpenwaNumbers();"), 'the chat page must have no switch between numbers and chat');
 assert(appJs.includes("fidWaTab:id=>navigate(id==='numbers'?'numbers':'inbox'),"), 'a button that asks for 号码管理 must open its page');
@@ -1323,6 +1323,42 @@ assert(
     openwaSource.includes('wa-init-pill') &&
     openwaSource.includes('_crmInitiation'),
     'INITIATION ENGINE GATE: crm-initiation.cjs, backfill-initiation.cjs, live OpenWA adReferral/isLive bridge, cluster locking, listCustomers filters, and all UI entry badges must stay wired'
+  );
+}
+// 24) Broadcast Queue & Transactional Campaign Management Gate (4 enqueue entries, WA 10/hr rolling quota, unlimited email, non-parallel mutex, stoppable pending, read-only archive, gateway internal isolation)
+{
+  const crmDbSrc = read(path.join(__dirname, 'crm-hub-db.cjs'));
+  const bcSvcSrc = read(path.join(__dirname, 'crm-broadcast-service.cjs'));
+  const openwaLinkSrc = read(path.join(__dirname, 'openwa-link.cjs'));
+  const masterSrc = read(path.join(__dirname, 'fidelity-master.js'));
+  const routerSrc = read(path.join(__dirname, 'fidelity-router.js'));
+  const gwSrc = deploy('gateway.conf');
+  assert(
+    fs.existsSync(path.join(__dirname, 'crm-broadcast-service.cjs')) &&
+    crmDbSrc.includes('crm_broadcast_templates') &&
+    crmDbSrc.includes('crm_broadcast_campaigns') &&
+    crmDbSrc.includes('crm_broadcast_items') &&
+    crmDbSrc.includes('crm_broadcast_wa_quota') &&
+    crmDbSrc.includes('crm_broadcast_attachments') &&
+    bcSvcSrc.includes('PARALLEL_CAMPAIGN_BLOCKED') &&
+    bcSvcSrc.includes('WA_HOURLY_CUSTOMER_LIMIT = 10') &&
+    bcSvcSrc.includes('ARCHIVE_IMMUTABLE') &&
+    bcSvcSrc.includes('ITEM_ALREADY_EXECUTED') &&
+    openwaLinkSrc.includes("'GET /api/wa/internal/accounts'") &&
+    openwaLinkSrc.includes("'POST /api/wa/internal/broadcast-send'") &&
+    gwSrc.includes('location ~ ^/api/wa/internal(?:/|$) { return 404; }') &&
+    gwSrc.includes('location ~ ^/site/[a-z0-9][a-z0-9-]*/api/wa/internal(?:/|$) { return 404; }') &&
+    routerSrc.includes("'broadcasts'") &&
+    moduleSource.includes('data-broadcast-chat') &&
+    moduleSource.includes('data-crm2-main-broadcasts') &&
+    masterSrc.includes('data-crm2-main-broadcasts') &&
+    crmV2Source.includes('data-crm2-bc-cid') &&
+    crmV2Source.includes('crm2-btn-enqueue-bc') &&
+    crmV2Source.includes('data-em-enqueue-bc') &&
+    crmV2Source.includes('data-crm2-batch-bc') &&
+    crmV2Source.includes('mountMainBroadcasts') &&
+    crmV2Source.includes('enqueueFromChat'),
+    'BROADCAST MANAGEMENT GATE: broadcast tables, WA 10/hr rolling quota, non-parallel mutex, internal WA bridge + Nginx 404 isolation, all 4 enqueue entry points, and agent/master Broadcast Manager UI must stay wired'
   );
 }
 const summary = {

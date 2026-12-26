@@ -489,6 +489,106 @@ function openCrmDb(dbPath) {
     CREATE INDEX IF NOT EXISTS idx_crm_email_svc_msgs_svc ON crm_email_service_messages(service_key, occurred_at DESC);
     CREATE INDEX IF NOT EXISTS idx_crm_email_svc_msgs_rfc ON crm_email_service_messages(rfc_message_id);
 
+    -- Broadcast Management (Templates, Transactional Task Packages, Queued Customer Items, WA 10/hr Quota Ledger, Attachments)
+    CREATE TABLE IF NOT EXISTS crm_broadcast_templates (
+      id TEXT PRIMARY KEY,
+      scope TEXT NOT NULL DEFAULT 'personal' CHECK (scope IN ('global', 'personal')),
+      owner_username TEXT NOT NULL DEFAULT '',
+      owner_site TEXT NOT NULL DEFAULT '',
+      name TEXT NOT NULL,
+      category TEXT NOT NULL DEFAULT '',
+      wa_text TEXT NOT NULL DEFAULT '',
+      email_subject TEXT NOT NULL DEFAULT '',
+      email_body TEXT NOT NULL DEFAULT '',
+      attachments_json TEXT NOT NULL DEFAULT '[]',
+      created_by TEXT NOT NULL DEFAULT '',
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_crm_bc_tpl_scope ON crm_broadcast_templates(scope, owner_site, updated_at DESC);
+
+    CREATE TABLE IF NOT EXISTS crm_broadcast_campaigns (
+      id TEXT PRIMARY KEY,
+      owner_username TEXT NOT NULL DEFAULT '',
+      owner_site TEXT NOT NULL DEFAULT '',
+      name TEXT NOT NULL,
+      status TEXT NOT NULL DEFAULT 'draft' CHECK (status IN ('draft', 'running', 'pending', 'stopped', 'archived')),
+      channel_mode TEXT NOT NULL DEFAULT 'wa' CHECK (channel_mode IN ('wa', 'email', 'both')),
+      wa_account_id TEXT NOT NULL DEFAULT 'auto',
+      email_store_id TEXT NOT NULL DEFAULT '',
+      email_sender_prefix TEXT NOT NULL DEFAULT '',
+      email_agent_en_name TEXT NOT NULL DEFAULT '',
+      template_id TEXT NOT NULL DEFAULT '',
+      wa_text TEXT NOT NULL DEFAULT '',
+      email_subject TEXT NOT NULL DEFAULT '',
+      email_body TEXT NOT NULL DEFAULT '',
+      attachments_json TEXT NOT NULL DEFAULT '[]',
+      next_dispatch_at TEXT,
+      last_error TEXT NOT NULL DEFAULT '',
+      started_at TEXT,
+      stopped_at TEXT,
+      completed_at TEXT,
+      archived_at TEXT,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_crm_bc_camp_owner ON crm_broadcast_campaigns(owner_site, status, updated_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_crm_bc_camp_status ON crm_broadcast_campaigns(status, started_at);
+
+    CREATE TABLE IF NOT EXISTS crm_broadcast_items (
+      id TEXT PRIMARY KEY,
+      campaign_id TEXT NOT NULL REFERENCES crm_broadcast_campaigns(id) ON DELETE CASCADE,
+      customer_id TEXT NOT NULL REFERENCES crm_customers(id) ON DELETE CASCADE,
+      source_entry TEXT NOT NULL DEFAULT '',
+      wa_account_override TEXT NOT NULL DEFAULT '',
+      custom_wa_text TEXT NOT NULL DEFAULT '',
+      custom_email_subject TEXT NOT NULL DEFAULT '',
+      custom_email_body TEXT NOT NULL DEFAULT '',
+      custom_attachments_json TEXT NOT NULL DEFAULT '[]',
+      status TEXT NOT NULL DEFAULT 'queued' CHECK (status IN ('queued', 'processing', 'executed', 'partial', 'failed', 'skipped')),
+      wa_status TEXT NOT NULL DEFAULT 'pending' CHECK (wa_status IN ('na', 'pending', 'sent', 'failed', 'skipped')),
+      wa_account_used TEXT NOT NULL DEFAULT '',
+      wa_message_id TEXT NOT NULL DEFAULT '',
+      wa_error TEXT NOT NULL DEFAULT '',
+      wa_sent_at TEXT,
+      email_status TEXT NOT NULL DEFAULT 'na' CHECK (email_status IN ('na', 'pending', 'sent', 'failed', 'skipped')),
+      email_message_id TEXT NOT NULL DEFAULT '',
+      email_thread_id TEXT NOT NULL DEFAULT '',
+      email_error TEXT NOT NULL DEFAULT '',
+      email_sent_at TEXT,
+      executed_at TEXT,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL,
+      UNIQUE(campaign_id, customer_id)
+    );
+    CREATE INDEX IF NOT EXISTS idx_crm_bc_items_camp ON crm_broadcast_items(campaign_id, status, created_at);
+    CREATE INDEX IF NOT EXISTS idx_crm_bc_items_cust ON crm_broadcast_items(customer_id, executed_at DESC);
+
+    CREATE TABLE IF NOT EXISTS crm_broadcast_wa_quota (
+      id TEXT PRIMARY KEY,
+      site_id TEXT NOT NULL,
+      account_id TEXT NOT NULL,
+      customer_id TEXT NOT NULL,
+      campaign_id TEXT NOT NULL,
+      item_id TEXT NOT NULL,
+      sent_at TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_crm_bc_quota_win ON crm_broadcast_wa_quota(site_id, account_id, sent_at DESC);
+
+    CREATE TABLE IF NOT EXISTS crm_broadcast_attachments (
+      id TEXT PRIMARY KEY,
+      owner_username TEXT NOT NULL DEFAULT '',
+      owner_site TEXT NOT NULL DEFAULT '',
+      filename TEXT NOT NULL,
+      content_type TEXT NOT NULL DEFAULT 'application/octet-stream',
+      size_bytes INTEGER NOT NULL DEFAULT 0,
+      storage_key TEXT NOT NULL,
+      sha256 TEXT NOT NULL DEFAULT '',
+      is_image INTEGER NOT NULL DEFAULT 0,
+      created_at TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_crm_bc_att_owner ON crm_broadcast_attachments(owner_site, created_at DESC);
+
     -- Opaque deterministic WhatsApp chat handle map (wac_<24hex> <-> real chatId) for server-side PII isolation
     CREATE TABLE IF NOT EXISTS crm_wa_chat_aliases (
       token TEXT PRIMARY KEY,

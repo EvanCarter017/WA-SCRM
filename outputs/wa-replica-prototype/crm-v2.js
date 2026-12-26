@@ -226,6 +226,19 @@
     emailCtxOpen: true,
     emailIdentityOpen: false,
     emailScrollPendingBottom: false,
+    // Broadcast Queue & Transactional Campaign Management
+    bcMarks: {},
+    bcEditableCampaigns: [],
+    bcDashboard: null,
+    bcTemplates: [],
+    bcSelectedCampaignId: '',
+    bcCampaignDetail: null,
+    bcLoading: false,
+    bcDetailLoading: false,
+    bcFilter: 'all', // 'all' | 'active' | 'editable' | 'archived'
+    bcItemFilter: 'all', // 'all' | 'pending' | 'executed' | 'failed'
+    bcPollTimer: 0,
+    bcWorkingAttachments: null,
     // Follow-up merged queue
     todos: [],
     followupSource: 'all', // 'all' | 'system' | 'manual'
@@ -2973,6 +2986,7 @@
                 <h3>${esc(c.name || '未命名客户')}</h3>
                 ${statusPillBtnHtml(c)}
                 ${initiationPillHtml(c.initiation, true)}
+                ${broadcastMarkBadgeHtml(c.id)}
               </div>
               ${namePartsHtml(c, 'hero')}
               <div class="crm2-hero-sub">
@@ -2992,6 +3006,7 @@
             ${localMatch?.id && state.user?.role === 'agent' ? '<button type="button" class="crm2-btn" id="crm2-btn-schedule-followup">安排跟进</button>' : ''}
             <button type="button" class="crm2-btn" id="crm2-btn-record-contact">登记已联系</button>
             <button type="button" class="crm2-btn" id="crm2-btn-link-open">关联身份</button>
+            ${state.user?.role !== 'supervisor' ? '<button type="button" class="crm2-btn crm2-btn-bc" id="crm2-btn-enqueue-bc" title="将该客户挂入群发队列">挂入群发</button>' : ''}
           </div>
         </div>
         <div class="crm2-hero-stats" data-crm2-hero-stats>
@@ -3367,6 +3382,13 @@
     });
 
     box.querySelector('#crm2-btn-open-wa')?.addEventListener('click', () => openWhatsAppForCustomer(c));
+    box.querySelector('#crm2-btn-enqueue-bc')?.addEventListener('click', () => {
+      enqueueCustomersToBroadcast({
+        customerIds: [c.id],
+        label: c.name || c.primaryPhone || c.primaryEmail || '该客户',
+        sourceEntry: 'profile',
+      });
+    });
     box.querySelector('#crm2-btn-open-email')?.addEventListener('click', () => {
       switchProfileTab('email', { scrollToBar: true });
       setTimeout(() => box.querySelector('#crm2-profile-email-host textarea[name="text"]')?.focus(), 120);
@@ -4324,6 +4346,7 @@
            </span>`
         : ''}
       <span class="crm2-batch-sep"></span>
+      ${state.user?.role !== 'supervisor' ? '<button type="button" class="crm2-btn crm2-btn-bc" data-crm2-batch-bc disabled>批量挂入群发</button>' : ''}
       <button type="button" class="crm2-btn crm2-btn-primary" data-crm2-batch-tag disabled>${isSupervisorOrAdmin() ? '批量打标签' : '批量打我的标签'}</button>
       <button type="button" class="crm2-btn" data-crm2-batch-clear disabled>${isSupervisorOrAdmin() ? '清空标签' : '清空我的标签'}</button>
       ${isSupervisorOrAdmin() ? '<button type="button" class="crm2-btn crm2-btn-danger" data-crm2-batch-delete disabled data-crm2-tip="批量物理移除" data-crm2-tip-sub="主管 / 管理员：从统一客户库永久移除所选测试号">批量物理移除</button>' : ''}
@@ -4331,6 +4354,15 @@
     `;
     document.body.appendChild(dock);
     dock.querySelector('[data-crm2-batch-tag]').addEventListener('click', openBatchTagModal);
+    dock.querySelector('[data-crm2-batch-bc]')?.addEventListener('click', async () => {
+      const ids = Array.from(state.selectedIds);
+      if (!ids.length) return;
+      await enqueueCustomersToBroadcast({
+        customerIds: ids,
+        label: `已选 ${ids.length} 位客户`,
+        sourceEntry: 'customer_list_batch',
+      });
+    });
     dock.querySelector('[data-crm2-batch-clear]').addEventListener('click', runBatchClearTags);
     dock.querySelector('[data-crm2-batch-delete]')?.addEventListener('click', async () => {
       const ids = Array.from(state.selectedIds);
@@ -4450,7 +4482,7 @@
       document.querySelector('#app-shell:not([hidden]) [data-crm2-main-customers], #master:not([hidden]) [data-crm2-master-directory]')
     );
     dock.hidden = n === 0 || !isListVisible;
-    dock.querySelectorAll('[data-crm2-batch-tag], [data-crm2-batch-clear], [data-crm2-batch-delete]').forEach((b) => { b.disabled = n === 0; });
+    dock.querySelectorAll('[data-crm2-batch-bc], [data-crm2-batch-tag], [data-crm2-batch-clear], [data-crm2-batch-delete]').forEach((b) => { b.disabled = n === 0; });
     const note = dock.querySelector('[data-crm2-sel-note]');
     if (note) note.textContent = `已选 ${n} 位客户`;
   }
@@ -4742,6 +4774,7 @@
           }
           const badgeHtml = [
             initiationPillHtml(c.initiation, true),
+            broadcastMarkBadgeHtml(c.id, true),
             !crossIso && c.isCrossStore ? '<span class="crm2-pill is-cross">跨站</span>' : '',
             c.isEmailOnly ? '<span class="crm2-pill is-email-sm">仅邮箱</span>' : '',
             ...badges.map((b) => `<span class="crm2-pill is-${esc(b.kind)}">${esc(b.text)}</span>`),
@@ -4784,7 +4817,10 @@
           const emailBtn = c.primaryEmail
             ? `<button type="button" class="crm2-btn crm2-btn-sm${!c.primaryPhone ? ' crm2-btn-indigo-soft' : ''}" data-crm2-email-cid="${esc(c.id)}" title="打开邮件往来 / 发邮件">${emAwait ? `邮件(${emAwait})` : '邮件'}</button>`
             : '';
-          const opsTd = `<td class="crm2-sticky-right crm2-nowrap"><div class="crm2-row-ops">${waBtn}${emailBtn}${inspectBtn}<button type="button" class="crm2-btn crm2-btn-sm" data-crm2-open-cid="${esc(c.id)}">档案</button></div></td>`;
+          const bcBtn = state.user?.role !== 'supervisor'
+            ? `<button type="button" class="crm2-btn crm2-btn-sm crm2-btn-bc" data-crm2-bc-cid="${esc(c.id)}" title="挂入群发队列">挂入群发</button>`
+            : '';
+          const opsTd = `<td class="crm2-sticky-right crm2-nowrap"><div class="crm2-row-ops">${waBtn}${emailBtn}${bcBtn}${inspectBtn}<button type="button" class="crm2-btn crm2-btn-sm" data-crm2-open-cid="${esc(c.id)}">档案</button></div></td>`;
           const chkTd = `<td class="crm2-sticky-chk"><input type="checkbox" data-crm2-select-row="${esc(c.id)}" ${isSel ? 'checked' : ''} aria-label="选择 ${esc(c.name)}"></td>`;
           const nameTd = (showInlineTags) => `<td class="crm2-sticky-col">
             <div class="crm2-cust-cell">
@@ -5266,6 +5302,18 @@
         btn.addEventListener('click', (e) => {
           e.stopPropagation();
           openProfile(btn.dataset.crm2EmailCid, { tab: 'email' });
+        });
+      });
+      el.querySelectorAll('[data-crm2-bc-cid]').forEach((btn) => {
+        btn.addEventListener('click', (e) => {
+          e.stopPropagation();
+          const cid = btn.dataset.crm2BcCid;
+          const target = state.allCustomers.find((x) => x.id === cid);
+          enqueueCustomersToBroadcast({
+            customerIds: [cid],
+            label: target?.name || target?.primaryPhone || target?.primaryEmail || '该客户',
+            sourceEntry: 'customer_list',
+          });
         });
       });
       el.querySelectorAll('tbody tr[data-crm2-table-row]').forEach((tr) => {
@@ -8164,6 +8212,7 @@
             </div>
           </div>
           <div class="crm2-btn-row">
+            ${!(isSupervisorOrAdmin() && state.user?.role === 'supervisor') ? `<button type="button" class="crm2-btn crm2-btn-xs crm2-btn-bc" data-em-prof-bc="${esc(cid)}" title="将该客户挂入群发队列">挂入群发</button>` : ''}
             ${!(isSupervisorOrAdmin() && state.user?.role === 'supervisor') ? `<button type="button" class="crm2-btn crm2-btn-xs${activeThread.awaitingReply ? ' crm2-btn-await-clear' : ''}" data-em-toggle-awaiting="${esc(activeThread.id)}" data-em-awaiting="${activeThread.awaitingReply ? '0' : '1'}">${activeThread.awaitingReply ? '取消待回复' : '标为待回复'}</button>` : ''}
             <button type="button" class="crm2-btn crm2-btn-xs" data-em-toggle-read="${esc(activeThread.id)}" data-em-unread="${activeThread.unreadCount > 0 ? '0' : '1'}">${activeThread.unreadCount > 0 ? '标为已读' : '标为未读'}</button>
           </div>
@@ -8197,6 +8246,13 @@
         state.emailAiUndoDraft = '';
         state.emailAiUndoSubject = '';
         renderProfileEmailPanel();
+      });
+    });
+    host.querySelector('[data-em-prof-bc]')?.addEventListener('click', () => {
+      enqueueCustomersToBroadcast({
+        customerIds: [cid],
+        label: state.detail?.name || activeThread?.customerEmail || '该客户',
+        sourceEntry: 'email_thread',
       });
     });
     host.querySelector('[data-em-toggle-awaiting]')?.addEventListener('click', async (ev) => {
@@ -8386,6 +8442,10 @@
         ${ico('<path d="M19 21v-2a4 4 0 0 0-4-4H9a4 4 0 0 0-4 4v2"/><circle cx="12" cy="7" r="4"/>')}
         <span>打开客户档案</span>
       </button>
+      ${!readOnlySup && thread.customerId ? `<button type="button" class="crm2-em-ctx-item" role="menuitem" data-em-ctx-act="enqueue-broadcast">
+        ${ico('<path d="m22 2-7 20-4-9-9-4Z"/><path d="M22 2 11 13"/>')}
+        <span>挂入群发队列</span>
+      </button>` : ''}
       <button type="button" class="crm2-em-ctx-item" role="menuitem" data-em-ctx-act="toggle-read">
         ${ico(hasUnread ? '<path d="M22 13V6a2 2 0 0 0-2-2H4a2 2 0 0 0-2 2v12c0 1.1.9 2 2 2h8"/><path d="m22 7-8.97 5.7a1.94 1.94 0 0 1-2.06 0L2 7"/><path d="m16 19 2 2 4-4"/>' : '<rect width="20" height="16" x="2" y="4" rx="2"/><path d="m22 7-8.97 5.7a1.94 1.94 0 0 1-2.06 0L2 7"/>')}
         <span>${hasUnread ? '标记为已读' : '标记为未读'}</span>
@@ -8437,6 +8497,14 @@
       try {
         if (act === 'profile') {
           if (thread.customerId) openProfile(thread.customerId, { tab: 'email' });
+        } else if (act === 'enqueue-broadcast') {
+          if (thread.customerId) {
+            await enqueueCustomersToBroadcast({
+              customerIds: [thread.customerId],
+              label: thread.customerName || thread.customerEmail || '该客户',
+              sourceEntry: 'email_thread',
+            });
+          }
         } else if (act === 'toggle-read') {
           await api(`/api/crm/emails/threads/${encodeURIComponent(thread.id)}/read`, {
             method: 'POST',
@@ -9006,6 +9074,7 @@
                   </div>
                 </div>
                 <div class="crm2-btn-row crm2-em-thread-head-acts">
+                  ${!readOnlySup && curThread.customerId ? `<button type="button" class="crm2-btn crm2-btn-xs crm2-btn-bc" data-em-enqueue-bc="${esc(curThread.customerId)}" data-em-bc-name="${esc(curThread.customerName || curThread.customerEmail || '')}" title="将该客户挂入群发队列">挂入群发</button>` : ''}
                   ${readOnlySup ? '' : `<button type="button" class="crm2-btn crm2-btn-xs${curThread.awaitingReply ? ' crm2-btn-await-clear' : ''}" data-em-inbox-awaiting="${esc(curThread.id)}" data-em-awaiting="${curThread.awaitingReply ? '0' : '1'}" title="${curThread.awaitingReply ? '标记为无需回复，清除待回复状态与邮件待办' : '重新标记为待回复'}">${curThread.awaitingReply ? '取消待回复' : '标为待回复'}</button>`}
                   <button type="button" class="crm2-btn crm2-btn-xs" data-em-inbox-read="${esc(curThread.id)}" data-em-unread="${curThread.unreadCount > 0 ? '0' : '1'}">${curThread.unreadCount > 0 ? '标为已读' : '标为未读'}</button>
                   <button type="button" class="crm2-btn crm2-btn-xs crm2-btn-danger-soft" data-em-inbox-spam="${esc(curThread.id)}" title="拉黑发件人与 Reply-To，删除该垃圾会话，并自动清理无订单空壳假客户">标为钓鱼/拉黑</button>
@@ -9189,6 +9258,18 @@
         openProfile(e.currentTarget.dataset.emOpenProfile, { tab: 'email' });
       });
     });
+    host.querySelectorAll('[data-em-enqueue-bc]').forEach((b) => {
+      b.addEventListener('click', (e) => {
+        const targetCid = e.currentTarget.dataset.emEnqueueBc || '';
+        const targetNm = e.currentTarget.dataset.emBcName || '该客户';
+        if (!targetCid) return;
+        enqueueCustomersToBroadcast({
+          customerIds: [targetCid],
+          label: targetNm,
+          sourceEntry: 'email_thread',
+        });
+      });
+    });
     host.querySelectorAll('[data-em-open-poster]').forEach((b) => {
       b.addEventListener('click', (e) => {
         const targetCid = e.currentTarget.dataset.emOpenPoster || '';
@@ -9314,6 +9395,1518 @@
     loadEmailThreads();
   }
 
+  // ---- Broadcast Queue & Management Page (群发管理) ----
+  const BC_STATUS_META = {
+    draft: { label: '草稿·可编辑', cls: 'is-draft' },
+    running: { label: '执行中', cls: 'is-running' },
+    pending: { label: '排队等配额', cls: 'is-pending' },
+    stopped: { label: '已终止·可编辑', cls: 'is-stopped' },
+    archived: { label: '已归档·只读', cls: 'is-archived' },
+  };
+  const BC_CHANNEL_LABELS = {
+    wa: 'WhatsApp',
+    email: '邮件（不限速）',
+    both: 'WA + 邮件双渠道',
+  };
+  const BC_SOURCE_LABELS = {
+    wa_chat: 'WA 会话',
+    customer_list: '客户列表',
+    customer_list_batch: '列表批量',
+    profile: '客户档案',
+    email_thread: '邮件往来',
+    manual: '手动添加',
+  };
+  const BC_VARS = [
+    ['{{firstName}}', '客户名'],
+    ['{{lastName}}', '客户姓'],
+    ['{{name}}', '全名'],
+    ['{{storeDomain}}', '店铺域名'],
+  ];
+
+  function broadcastMarkBadgeHtml(customerId, compact = false) {
+    const m = customerId ? state.bcMarks?.[customerId] : null;
+    if (!m) return '';
+    const parts = [];
+    if (m.executedCount > 0) {
+      parts.push(`<span class="crm2-bc-mark is-exec" title="已在群发任务中执行 ${m.executedCount} 次${m.lastExecutedAt ? `（最近：${fmtShortTime(m.lastExecutedAt)}）` : ''}">✓ ${compact ? '已群发' : `已群发 ${m.executedCount} 次`}</span>`);
+    }
+    if (m.queuedCount > 0) {
+      const campTip = (m.activeCampaigns || []).map((x) => x.name).join(' / ');
+      parts.push(`<span class="crm2-bc-mark is-queued" title="当前在待发群发队列中${campTip ? `：${campTip}` : ''}">${compact ? '待群发' : `待群发 (${m.queuedCount})`}</span>`);
+    }
+    return parts.join('');
+  }
+
+  function bcFmtSize(bytes) {
+    const n = Number(bytes) || 0;
+    if (n < 1024) return `${n} B`;
+    if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
+    return `${(n / (1024 * 1024)).toFixed(2)} MB`;
+  }
+
+  function bcFileToBase64(file) {
+    return new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => {
+        const res = String(reader.result || '');
+        const idx = res.indexOf(',');
+        resolve(idx >= 0 ? res.slice(idx + 1) : res);
+      };
+      reader.onerror = () => reject(new Error('读取文件失败'));
+      reader.readAsDataURL(file);
+    });
+  }
+
+  async function uploadBroadcastFile(file) {
+    if (!file) throw new Error('未选择文件');
+    if (file.size > 10 * 1024 * 1024) throw new Error('单个附件不能超过 10 MB');
+    const contentBase64 = await bcFileToBase64(file);
+    const res = await api('/api/crm/broadcasts/attachments', {
+      method: 'POST',
+      body: {
+        filename: file.name || 'attachment.bin',
+        contentType: file.type || 'application/octet-stream',
+        contentBase64,
+      },
+    });
+    return res.attachment;
+  }
+
+  function bcAttachmentsHtml(atts, { removable = false, removeAttr = 'data-bc-att-rm' } = {}) {
+    const list = Array.isArray(atts) ? atts : [];
+    if (!list.length) return '';
+    return `<div class="crm2-bc-att-list">${list.map((a) => {
+      const attUrl = `/api/crm/broadcasts/attachments/${encodeURIComponent(a.id)}`;
+      const thumb = a.isImage
+        ? `<a href="${attUrl}?inline=1" target="_blank" rel="noopener" class="crm2-bc-att-thumb-link" title="点击查看大图"><img src="${attUrl}?inline=1" alt="${esc(a.filename)}" class="crm2-bc-att-thumb"></a>`
+        : `<a href="${attUrl}" target="_blank" rel="noopener" class="crm2-bc-att-file-ico" title="点击下载附件">📎</a>`;
+      return `<div class="crm2-bc-att-chip">
+        ${thumb}
+        <div class="crm2-bc-att-meta">
+          <a href="${attUrl}" target="_blank" rel="noopener" class="crm2-bc-att-name" title="${esc(a.filename)}">${esc(a.filename)}</a>
+          <small>${esc(bcFmtSize(a.sizeBytes))}</small>
+        </div>
+        ${removable ? `<button type="button" class="crm2-bc-att-rm" ${removeAttr}="${esc(a.id)}" aria-label="移除附件">×</button>` : ''}
+      </div>`;
+    }).join('')}</div>`;
+  }
+
+  function syncBroadcastSidebarBadge() {
+    const sum = state.bcDashboard?.summary;
+    const queuedSum = sum
+      ? (Number(sum.activeCount || 0) > 0 ? Number(sum.totalPending || 0) : Number(sum.totalPending || 0))
+      : Object.values(state.bcMarks || {}).reduce((acc, m) => acc + (m?.queuedCount > 0 ? 1 : 0), 0);
+    document.querySelectorAll('[data-crm2-bc-badge]').forEach((el) => {
+      el.textContent = queuedSum > 99 ? '99+' : String(queuedSum);
+      el.hidden = queuedSum <= 0;
+    });
+  }
+
+  async function loadBroadcastMarks({ silent = true } = {}) {
+    if (!state.ready || state.user?.role === 'tech') return null;
+    try {
+      const res = await api('/api/crm/broadcasts/marks');
+      if (res?.ok) {
+        state.bcMarks = res.marks || {};
+        state.bcEditableCampaigns = Array.isArray(res.editableCampaigns) ? res.editableCampaigns : [];
+        syncBroadcastSidebarBadge();
+        if (!silent) {
+          renderUnifiedCustomerTables();
+          if (state.drawerOpen && state.detail) renderProfile();
+        }
+      }
+      return res;
+    } catch {
+      return null;
+    }
+  }
+
+  async function loadBroadcastTemplates() {
+    const res = await api('/api/crm/broadcasts/templates');
+    if (res?.ok) state.bcTemplates = Array.isArray(res.items) ? res.items : [];
+    return state.bcTemplates;
+  }
+
+  function navigateToBroadcastManager(campaignId = '') {
+    if (campaignId) state.bcSelectedCampaignId = campaignId;
+    if (state.drawerOpen) closeProfile();
+    if (isSupervisorOrAdmin() && document.getElementById('master') && !document.getElementById('master').hidden) {
+      const tabBtn = document.querySelector('#master [data-master="tab"][data-id="broadcasts"]');
+      if (tabBtn) tabBtn.click();
+      else window.WA_ROUTER?.push?.(window.WA_ROUTER.build('master.tab', { tab: 'broadcasts' }));
+    } else if (window.WA_ROUTER?.push) {
+      const url = campaignId
+        ? window.WA_ROUTER.build('agent.broadcast', { campaignId })
+        : window.WA_ROUTER.build('agent.broadcasts');
+      window.WA_ROUTER.push(url);
+    } else {
+      document.querySelector('[data-nav="broadcasts"]')?.click();
+    }
+    setTimeout(() => {
+      mountMainBroadcasts(true);
+    }, 80);
+  }
+
+  function showBroadcastEnqueueToast(res, label = '') {
+    document.getElementById('crm2-bc-toast')?.remove();
+    const added = Number(res?.added || 0);
+    const dup = Number(res?.alreadyQueued || 0);
+    const cname = res?.campaignName || '默认待发群发队列';
+    let msg = '';
+    if (added > 0 && dup > 0) msg = `已将 ${added} 位客户挂入「${cname}」（${dup} 位已在队列中）`;
+    else if (added > 0) msg = `已将${label ? `「${label}」` : ` ${added} 位客户`}挂入「${cname}」`;
+    else msg = `${label ? `「${label}」` : '所选客户'}已在「${cname}」队列中`;
+
+    const bar = document.createElement('div');
+    bar.id = 'crm2-bc-toast';
+    bar.className = 'crm2-bc-toast';
+    bar.setAttribute('role', 'status');
+    bar.innerHTML = `
+      <span class="crm2-bc-toast-dot" aria-hidden="true"></span>
+      <span class="crm2-bc-toast-txt">${esc(msg)}</span>
+      <button type="button" class="crm2-btn crm2-btn-xs crm2-btn-primary" data-bc-toast-go>前往群发管理 →</button>
+      <button type="button" class="crm2-bc-toast-x" data-bc-toast-close aria-label="关闭提示">×</button>
+    `;
+    document.body.appendChild(bar);
+    const dismiss = () => bar.remove();
+    bar.querySelector('[data-bc-toast-close]')?.addEventListener('click', dismiss);
+    bar.querySelector('[data-bc-toast-go]')?.addEventListener('click', () => {
+      dismiss();
+      navigateToBroadcastManager(res?.campaignId || '');
+    });
+    setTimeout(() => {
+      if (bar.isConnected) bar.remove();
+    }, 6500);
+  }
+
+  async function doEnqueueToBroadcast({ campaignId = '', customerIds = [], customerRef = null, label = '', sourceEntry = 'manual' }) {
+    const res = await api('/api/crm/broadcasts/enqueue', {
+      method: 'POST',
+      body: { campaignId, customerIds, customerRef, sourceEntry },
+    });
+    await loadBroadcastMarks({ silent: false });
+    if (document.querySelector('[data-crm2-main-broadcasts]')) {
+      loadBroadcastDashboard({ silent: true, selectId: res.campaignId });
+    }
+    showBroadcastEnqueueToast(res, label);
+    return res;
+  }
+
+  function openBroadcastEnqueuePickerModal({ customerIds = [], customerRef = null, label = '', sourceEntry = 'manual' }) {
+    document.querySelectorAll('.crm2-bc-picker-modal').forEach((el) => el.remove());
+    const editable = state.bcEditableCampaigns || [];
+    const wrap = document.createElement('div');
+    wrap.className = 'crm2-modal-backdrop crm2-bc-picker-modal';
+    wrap.innerHTML = `
+      <div class="crm2-modal crm2-bc-modal-sm" role="dialog" aria-modal="true" aria-label="选择目标群发任务包">
+        <div class="crm2-modal-head">
+          <div>
+            <h3>挂入群发队列</h3>
+            <p class="crm2-muted" style="margin:2px 0 0;font-size:12px">将 ${esc(label || '所选客户')} 挂入一个可编辑的群发任务包（或一键新建）</p>
+          </div>
+          <button type="button" class="crm2-bc-close" data-bc-pk-close aria-label="关闭">×</button>
+        </div>
+        <div class="crm2-bc-pk-body">
+          <div class="crm2-bc-pk-list">
+            ${editable.map((c) => {
+              const st = BC_STATUS_META[c.status] || BC_STATUS_META.draft;
+              return `<button type="button" class="crm2-bc-pk-item" data-bc-pk-pick="${esc(c.id)}">
+                <div class="crm2-bc-pk-item-l">
+                  <strong>${esc(c.name)}</strong>
+                  <span class="crm2-bc-pill ${st.cls}">${esc(st.label)}</span>
+                </div>
+                <span class="crm2-bc-pk-cnt">${Number(c.itemCount || 0)} 位客户 →</span>
+              </button>`;
+            }).join('')}
+          </div>
+          <form class="crm2-bc-pk-new" data-bc-pk-form>
+            <input type="text" class="crm2-input" name="name" maxlength="80" placeholder="输入新任务包名称（例如：12月老客复购）">
+            <button type="submit" class="crm2-btn crm2-btn-primary">新建并挂入</button>
+          </form>
+        </div>
+      </div>
+    `;
+    document.body.appendChild(wrap);
+    const closeModal = () => {
+      wrap.remove();
+      document.removeEventListener('keydown', onKey);
+    };
+    const onKey = (ev) => { if (ev.key === 'Escape') closeModal(); };
+    document.addEventListener('keydown', onKey);
+    wrap.addEventListener('click', (ev) => { if (ev.target === wrap) closeModal(); });
+    wrap.querySelector('[data-bc-pk-close]')?.addEventListener('click', closeModal);
+
+    wrap.querySelectorAll('[data-bc-pk-pick]').forEach((btn) => {
+      btn.addEventListener('click', async () => {
+        const cid = btn.dataset.bcPkPick;
+        btn.disabled = true;
+        try {
+          closeModal();
+          await doEnqueueToBroadcast({ campaignId: cid, customerIds, customerRef, label, sourceEntry });
+        } catch (err) {
+          showMsg(err?.message || '挂入群发失败');
+        }
+      });
+    });
+
+    wrap.querySelector('[data-bc-pk-form]')?.addEventListener('submit', async (ev) => {
+      ev.preventDefault();
+      const nameInput = ev.currentTarget.querySelector('input[name="name"]');
+      const name = String(nameInput?.value || '').trim();
+      const subBtn = ev.currentTarget.querySelector('button[type="submit"]');
+      if (subBtn) subBtn.disabled = true;
+      try {
+        const created = await api('/api/crm/broadcasts/campaigns', { method: 'POST', body: { name: name || undefined } });
+        closeModal();
+        await doEnqueueToBroadcast({ campaignId: created.campaign.id, customerIds, customerRef, label, sourceEntry });
+      } catch (err) {
+        showMsg(err?.message || '新建任务包失败');
+        if (subBtn) subBtn.disabled = false;
+      }
+    });
+  }
+
+  async function enqueueCustomersToBroadcast({ customerIds = [], customerRef = null, label = '', sourceEntry = 'manual' } = {}) {
+    if (!state.ready || state.user?.role === 'tech') {
+      showMsg('当前账号不可操作群发队列');
+      return null;
+    }
+    if (state.user?.role === 'supervisor') {
+      showMsg('主管视图为只读监管权限，不能直接挂入坐席群发队列');
+      return null;
+    }
+    await loadBroadcastMarks({ silent: true });
+    if ((state.bcEditableCampaigns || []).length >= 2) {
+      openBroadcastEnqueuePickerModal({ customerIds, customerRef, label, sourceEntry });
+      return null;
+    }
+    try {
+      return await doEnqueueToBroadcast({ customerIds, customerRef, label, sourceEntry });
+    } catch (err) {
+      showMsg(err?.message || '挂入群发队列失败');
+      return null;
+    }
+  }
+
+  async function enqueueFromChat(chatObj) {
+    if (!chatObj) return null;
+    if (chatObj.isGroup || String(chatObj.waChat || '').endsWith('@g.us')) {
+      showMsg('群聊不支持挂入个人客户群发队列');
+      return null;
+    }
+    const ref = {
+      customerId: chatObj._crmId || '',
+      phone: chatObj.phone || '',
+      email: chatObj.email || '',
+      waChat: chatObj.waChat || '',
+      legacyId: chatObj.id || '',
+    };
+    return enqueueCustomersToBroadcast({
+      customerRef: ref,
+      label: chatObj.name || chatObj.phone || '该客户',
+      sourceEntry: 'wa_chat',
+    });
+  }
+
+  function syncBroadcastLivePolling() {
+    if (state.bcPollTimer) {
+      clearInterval(state.bcPollTimer);
+      state.bcPollTimer = 0;
+    }
+    const hasHost = Boolean(document.querySelector('#app-shell:not([hidden]) [data-crm2-main-broadcasts], #master:not([hidden]) [data-crm2-main-broadcasts]'));
+    const hasActive = Boolean(state.bcDashboard?.summary?.activeCount > 0);
+    if (hasHost && hasActive) {
+      state.bcPollTimer = setInterval(() => {
+        const stillVisible = Boolean(document.querySelector('#app-shell:not([hidden]) [data-crm2-main-broadcasts], #master:not([hidden]) [data-crm2-main-broadcasts]'));
+        if (!stillVisible) {
+          clearInterval(state.bcPollTimer);
+          state.bcPollTimer = 0;
+          return;
+        }
+        loadBroadcastDashboard({ silent: true });
+      }, 6000);
+    }
+  }
+
+  async function loadBroadcastCampaignDetail(campaignId, { silent = false } = {}) {
+    const cid = String(campaignId || '').trim();
+    if (!cid) {
+      state.bcCampaignDetail = null;
+      state.bcWorkingAttachments = null;
+      renderBroadcastManager();
+      return null;
+    }
+    state.bcSelectedCampaignId = cid;
+    if (!silent) {
+      state.bcDetailLoading = true;
+      renderBroadcastManager();
+    }
+    try {
+      const res = await api(`/api/crm/broadcasts/campaigns/${encodeURIComponent(cid)}`);
+      if (res?.ok) {
+        const changedCamp = state.bcCampaignDetail?.campaign?.id !== res.campaign?.id;
+        state.bcCampaignDetail = { campaign: res.campaign, items: res.items || [] };
+        if (changedCamp || !state.bcWorkingAttachments || !res.campaign?.canEdit) {
+          state.bcWorkingAttachments = Array.isArray(res.campaign?.attachments) ? res.campaign.attachments.slice() : [];
+        }
+      }
+      return res;
+    } catch (err) {
+      if (!silent) showMsg(err?.message || '加载任务包详情失败');
+      return null;
+    } finally {
+      state.bcDetailLoading = false;
+      renderBroadcastManager();
+    }
+  }
+
+  async function loadBroadcastDashboard({ silent = false, selectId = '' } = {}) {
+    if (!state.ready || state.user?.role === 'tech') return null;
+    if (!silent) {
+      state.bcLoading = true;
+      renderBroadcastManager();
+    }
+    try {
+      const res = await api('/api/crm/broadcasts/dashboard');
+      if (res?.ok) {
+        state.bcDashboard = res;
+        state.bcTemplates = Array.isArray(res.templates) ? res.templates : [];
+        syncBroadcastSidebarBadge();
+        const camps = Array.isArray(res.campaigns) ? res.campaigns : [];
+        let targetId = selectId || state.bcSelectedCampaignId;
+        if (!targetId || !camps.some((c) => c.id === targetId)) {
+          targetId = res.activeCampaign?.id || camps[0]?.id || '';
+        }
+        state.bcSelectedCampaignId = targetId;
+        if (targetId) {
+          await loadBroadcastCampaignDetail(targetId, { silent: true });
+        } else {
+          state.bcCampaignDetail = null;
+          state.bcWorkingAttachments = null;
+        }
+        syncBroadcastLivePolling();
+      }
+      return res;
+    } catch (err) {
+      if (!silent) showMsg(err?.message || '加载群发管理失败');
+      return null;
+    } finally {
+      state.bcLoading = false;
+      renderBroadcastManager();
+    }
+  }
+
+  async function openBroadcastTemplateModal({ onApply = null, initialDraft = null } = {}) {
+    document.querySelectorAll('.crm2-bc-tpl-modal').forEach((el) => el.remove());
+    const canManageGlobal = state.user?.role === 'admin' || state.user?.role === 'supervisor';
+    const isSup = state.user?.role === 'supervisor';
+    const wrap = document.createElement('div');
+    wrap.className = 'crm2-modal-backdrop crm2-bc-tpl-modal';
+    wrap.innerHTML = `
+      <div class="crm2-modal crm2-bc-modal-lg" role="dialog" aria-modal="true" aria-label="群发模板库">
+        <div class="crm2-modal-head">
+          <div>
+            <h3>群发模板库（全局通用 & 个人模板）</h3>
+            <p class="crm2-muted" style="margin:2px 0 0;font-size:12px">支持动态变量 <code>{{firstName}}</code> / <code>{{lastName}}</code> / <code>{{name}}</code> / <code>{{storeDomain}}</code> 与图片/附件（WA 与邮件双渠道通用）</p>
+          </div>
+          <button type="button" class="crm2-bc-close" data-bc-tpl-close aria-label="关闭">×</button>
+        </div>
+        <div class="crm2-bc-tpl-grid">
+          <div class="crm2-bc-tpl-list-pane" data-bc-tpl-list>
+            <div class="crm2-muted" style="padding:20px;text-align:center">正在加载模板…</div>
+          </div>
+          <form class="crm2-bc-tpl-editor" data-bc-tpl-form>
+            <input type="hidden" name="id" value="">
+            <div class="crm2-bc-tpl-ed-head">
+              <strong data-bc-tpl-ed-title>${initialDraft ? '存为群发模板' : '新建模板'}</strong>
+              <button type="button" class="crm2-btn crm2-btn-xs" data-bc-tpl-reset>清空新建</button>
+            </div>
+            <div class="crm2-bc-field-row">
+              <label class="crm2-bc-field">
+                <span>模板名称</span>
+                <input type="text" class="crm2-input" name="name" maxlength="80" placeholder="例如：节假日老客回访 / 弃单挽回" value="${esc(initialDraft?.name || '')}">
+              </label>
+              <label class="crm2-bc-field" style="max-width:165px">
+                <span>模板作用域</span>
+                <select class="crm2-select" name="scope">
+                  ${canManageGlobal ? '<option value="global">全局通用模板（全站可用）</option>' : ''}
+                  ${!isSup ? '<option value="personal">我的个人模板</option>' : ''}
+                </select>
+              </label>
+              <label class="crm2-bc-field" style="max-width:140px">
+                <span>分类（可选）</span>
+                <input type="text" class="crm2-input" name="category" maxlength="40" placeholder="促销 / 回访">
+              </label>
+            </div>
+            <div class="crm2-bc-var-bar">
+              <span>插入变量：</span>
+              ${BC_VARS.map(([tok, lbl]) => `<button type="button" class="crm2-bc-var-chip" data-bc-tpl-var="${esc(tok)}">${esc(tok)} <em>${esc(lbl)}</em></button>`).join('')}
+            </div>
+            <label class="crm2-bc-field">
+              <span>WhatsApp 群发正文</span>
+              <textarea class="crm2-textarea" name="waText" rows="3" placeholder="Hi {{firstName}}! ...">${esc(initialDraft?.waText || '')}</textarea>
+            </label>
+            <label class="crm2-bc-field">
+              <span>邮件主题（使用邮件渠道时）</span>
+              <input type="text" class="crm2-input" name="emailSubject" maxlength="200" placeholder="Hi {{firstName}}, exclusive update from {{storeDomain}}" value="${esc(initialDraft?.emailSubject || '')}">
+            </label>
+            <label class="crm2-bc-field">
+              <span>邮件正文</span>
+              <textarea class="crm2-textarea" name="emailBody" rows="4" placeholder="Hi {{firstName}},\n\n...">${esc(initialDraft?.emailBody || '')}</textarea>
+            </label>
+            <div class="crm2-bc-att-box">
+              <div class="crm2-bc-att-bar">
+                <span>模板图片 / 附件（最多 3 个，单文件 ≤10 MB，WA 与邮件通用）</span>
+                <label class="crm2-btn crm2-btn-xs">
+                  + 上传图片/附件
+                  <input type="file" hidden multiple data-bc-tpl-file>
+                </label>
+              </div>
+              <div data-bc-tpl-atts></div>
+            </div>
+            <div class="crm2-bc-ed-foot">
+              <button type="submit" class="crm2-btn crm2-btn-primary">保存模板</button>
+            </div>
+          </form>
+        </div>
+      </div>
+    `;
+    document.body.appendChild(wrap);
+
+    let tplAtts = Array.isArray(initialDraft?.attachments) ? initialDraft.attachments.slice() : [];
+    let lastFocusedTa = wrap.querySelector('textarea[name="waText"]');
+    const form = wrap.querySelector('[data-bc-tpl-form]');
+    form.querySelectorAll('textarea, input[name="emailSubject"]').forEach((inp) => {
+      inp.addEventListener('focus', () => { lastFocusedTa = inp; });
+    });
+
+    const closeModal = () => {
+      wrap.remove();
+      document.removeEventListener('keydown', onKey);
+    };
+    const onKey = (ev) => { if (ev.key === 'Escape') closeModal(); };
+    document.addEventListener('keydown', onKey);
+    wrap.addEventListener('click', (ev) => { if (ev.target === wrap) closeModal(); });
+    wrap.querySelector('[data-bc-tpl-close]')?.addEventListener('click', closeModal);
+
+    const renderTplAtts = () => {
+      const box = wrap.querySelector('[data-bc-tpl-atts]');
+      if (!box) return;
+      box.innerHTML = tplAtts.length
+        ? bcAttachmentsHtml(tplAtts, { removable: true, removeAttr: 'data-bc-tpl-att-rm' })
+        : '<div class="crm2-muted" style="font-size:12px">暂无附件（可选上传产品海报、价目表 PDF 等）</div>';
+      box.querySelectorAll('[data-bc-tpl-att-rm]').forEach((b) => {
+        b.addEventListener('click', () => {
+          tplAtts = tplAtts.filter((x) => x.id !== b.dataset.bcTplAttRm);
+          renderTplAtts();
+        });
+      });
+    };
+
+    const loadIntoEditor = (t) => {
+      form.querySelector('input[name="id"]').value = t ? t.id : '';
+      form.querySelector('input[name="name"]').value = t ? (t.name || '') : '';
+      const scSel = form.querySelector('select[name="scope"]');
+      if (scSel && t) {
+        const hasOpt = [...scSel.options].some((o) => o.value === t.scope);
+        if (hasOpt) scSel.value = t.scope;
+      }
+      form.querySelector('input[name="category"]').value = t ? (t.category || '') : '';
+      form.querySelector('textarea[name="waText"]').value = t ? (t.waText || '') : '';
+      form.querySelector('input[name="emailSubject"]').value = t ? (t.emailSubject || '') : '';
+      form.querySelector('textarea[name="emailBody"]').value = t ? (t.emailBody || '') : '';
+      tplAtts = t && Array.isArray(t.attachments) ? t.attachments.slice() : [];
+      const titleEl = wrap.querySelector('[data-bc-tpl-ed-title]');
+      if (titleEl) titleEl.textContent = t ? `编辑模板：${t.name}` : '新建模板';
+      renderTplAtts();
+    };
+
+    const renderTplList = () => {
+      const listEl = wrap.querySelector('[data-bc-tpl-list]');
+      if (!listEl) return;
+      const items = state.bcTemplates || [];
+      if (!items.length) {
+        listEl.innerHTML = '<div class="crm2-muted" style="padding:24px 12px;text-align:center">暂无模板，可在右侧创建全局通用或个人群发模板。</div>';
+        return;
+      }
+      const globals = items.filter((t) => t.scope === 'global');
+      const personals = items.filter((t) => t.scope !== 'global');
+      const cardHtml = (t) => {
+        const canEdit = t.scope === 'global' ? canManageGlobal : (!isSup || state.user?.role === 'admin');
+        const snippet = (t.waText || t.emailSubject || t.emailBody || '（仅附件模板）').slice(0, 72);
+        return `<div class="crm2-bc-tpl-card">
+          <div class="crm2-bc-tpl-card-top">
+            <strong>${esc(t.name)}</strong>
+            <span class="crm2-bc-scope-pill ${t.scope === 'global' ? 'is-global' : 'is-personal'}">${t.scope === 'global' ? '全局通用' : '个人'}</span>
+            ${t.category ? `<span class="crm2-tag-chip">${esc(t.category)}</span>` : ''}
+          </div>
+          <div class="crm2-bc-tpl-snip">${esc(snippet)}</div>
+          <div class="crm2-bc-tpl-card-foot">
+            <span class="crm2-muted" style="font-size:11.5px">${t.attachments?.length ? `📎 ${t.attachments.length} 个附件` : '纯文本'}</span>
+            <div class="crm2-btn-row">
+              ${typeof onApply === 'function' ? `<button type="button" class="crm2-btn crm2-btn-xs crm2-btn-primary" data-bc-tpl-apply="${esc(t.id)}">套用</button>` : ''}
+              ${canEdit ? `<button type="button" class="crm2-btn crm2-btn-xs" data-bc-tpl-edit="${esc(t.id)}">编辑</button>` : ''}
+              ${canEdit ? `<button type="button" class="crm2-btn crm2-btn-xs crm2-btn-danger-soft" data-bc-tpl-del="${esc(t.id)}">删除</button>` : ''}
+            </div>
+          </div>
+        </div>`;
+      };
+      listEl.innerHTML = `
+        ${globals.length ? `<div class="crm2-bc-tpl-sec-lbl">全局通用模板 (${globals.length})</div>${globals.map(cardHtml).join('')}` : ''}
+        ${personals.length ? `<div class="crm2-bc-tpl-sec-lbl">我的个人模板 (${personals.length})</div>${personals.map(cardHtml).join('')}` : ''}
+      `;
+      listEl.querySelectorAll('[data-bc-tpl-apply]').forEach((b) => {
+        b.addEventListener('click', () => {
+          const hit = items.find((x) => x.id === b.dataset.bcTplApply);
+          if (hit && typeof onApply === 'function') {
+            onApply(hit);
+            closeModal();
+          }
+        });
+      });
+      listEl.querySelectorAll('[data-bc-tpl-edit]').forEach((b) => {
+        b.addEventListener('click', () => {
+          const hit = items.find((x) => x.id === b.dataset.bcTplEdit);
+          if (hit) loadIntoEditor(hit);
+        });
+      });
+      listEl.querySelectorAll('[data-bc-tpl-del]').forEach((b) => {
+        b.addEventListener('click', async () => {
+          const tid = b.dataset.bcTplDel;
+          if (!window.confirm('确定删除该群发模板吗？不影响已创建的任务包。')) return;
+          try {
+            await api(`/api/crm/broadcasts/templates/${encodeURIComponent(tid)}`, { method: 'DELETE' });
+            showMsg('模板已删除');
+            await loadBroadcastTemplates();
+            renderTplList();
+            if (document.querySelector('[data-crm2-main-broadcasts]')) loadBroadcastDashboard({ silent: true });
+          } catch (err) {
+            showMsg(err?.message || '删除模板失败');
+          }
+        });
+      });
+    };
+
+    wrap.querySelectorAll('[data-bc-tpl-var]').forEach((b) => {
+      b.addEventListener('click', () => {
+        const tok = b.dataset.bcTplVar;
+        const target = lastFocusedTa || form.querySelector('textarea[name="waText"]');
+        if (!target) return;
+        const s = target.selectionStart ?? target.value.length;
+        const e = target.selectionEnd ?? target.value.length;
+        target.value = target.value.slice(0, s) + tok + target.value.slice(e);
+        target.focus();
+        target.selectionStart = target.selectionEnd = s + tok.length;
+      });
+    });
+
+    wrap.querySelector('[data-bc-tpl-reset]')?.addEventListener('click', () => loadIntoEditor(null));
+    wrap.querySelector('[data-bc-tpl-file]')?.addEventListener('change', async (ev) => {
+      const files = [...(ev.target.files || [])];
+      ev.target.value = '';
+      for (const f of files) {
+        if (tplAtts.length >= 3) { showMsg('最多上传 3 个附件'); break; }
+        try {
+          const att = await uploadBroadcastFile(f);
+          tplAtts.push(att);
+          renderTplAtts();
+        } catch (err) {
+          showMsg(err?.message || `上传 ${f.name} 失败`);
+        }
+      }
+    });
+
+    form.addEventListener('submit', async (ev) => {
+      ev.preventDefault();
+      const fd = new FormData(form);
+      const name = String(fd.get('name') || '').trim();
+      if (!name) { showMsg('请填写模板名称'); return; }
+      const btn = form.querySelector('button[type="submit"]');
+      if (btn) btn.disabled = true;
+      try {
+        await api('/api/crm/broadcasts/templates', {
+          method: 'POST',
+          body: {
+            id: String(fd.get('id') || '').trim() || undefined,
+            scope: String(fd.get('scope') || (canManageGlobal ? 'global' : 'personal')),
+            name,
+            category: String(fd.get('category') || '').trim(),
+            waText: String(fd.get('waText') || ''),
+            emailSubject: String(fd.get('emailSubject') || ''),
+            emailBody: String(fd.get('emailBody') || ''),
+            attachments: tplAtts.map((a) => a.id),
+          },
+        });
+        showMsg('群发模板已保存');
+        await loadBroadcastTemplates();
+        loadIntoEditor(null);
+        renderTplList();
+        if (document.querySelector('[data-crm2-main-broadcasts]')) loadBroadcastDashboard({ silent: true });
+      } catch (err) {
+        showMsg(err?.message || '保存模板失败');
+      } finally {
+        if (btn) btn.disabled = false;
+      }
+    });
+
+    renderTplAtts();
+    try {
+      await loadBroadcastTemplates();
+    } catch {}
+    renderTplList();
+  }
+
+  function openBroadcastCustomItemModal(item, campaign, waResources = []) {
+    if (!item || !campaign) return;
+    document.querySelectorAll('.crm2-bc-item-modal').forEach((el) => el.remove());
+    const canEdit = Boolean(campaign.canEdit && !item.executed && state.user?.role !== 'supervisor');
+    const wrap = document.createElement('div');
+    wrap.className = 'crm2-modal-backdrop crm2-bc-item-modal';
+    wrap.innerHTML = `
+      <div class="crm2-modal crm2-bc-modal-md" role="dialog" aria-modal="true" aria-label="单客群发内容定制与预览">
+        <div class="crm2-modal-head">
+          <div>
+            <h3>单客内容定制与变量预览 · ${esc(item.customerName)}</h3>
+            <p class="crm2-muted" style="margin:2px 0 0;font-size:12px">
+              ${esc(item.primaryPhone || '无手机号')} · ${esc(item.primaryEmail || '无邮箱')} · 留空则自动继承任务包通用模板与附件
+            </p>
+          </div>
+          <button type="button" class="crm2-bc-close" data-bc-it-close aria-label="关闭">×</button>
+        </div>
+        <form class="crm2-bc-it-form" data-bc-it-form>
+          ${item.executed ? '<div class="crm2-bc-banner is-archived">该客户已执行发送，永久保留执行标记，当前为只读预览。</div>' : ''}
+          <div class="crm2-bc-preview-box">
+            <div class="crm2-bc-preview-lbl">当前生效预览（已自动替换 <code>{{firstName}}</code> 等变量）</div>
+            ${(campaign.channelMode === 'wa' || campaign.channelMode === 'both') ? `<div class="crm2-bc-preview-seg"><strong>WhatsApp：</strong><span>${esc(item.previewWaText || '（未配置文案）')}</span></div>` : ''}
+            ${(campaign.channelMode === 'email' || campaign.channelMode === 'both') ? `<div class="crm2-bc-preview-seg"><strong>邮件主题：</strong><span>${esc(item.previewEmailSubject || '（未配置主题）')}</span></div><div class="crm2-bc-preview-seg"><strong>邮件正文：</strong><span>${esc(item.previewEmailBody || '（未配置正文）')}</span></div>` : ''}
+          </div>
+          ${(campaign.channelMode === 'wa' || campaign.channelMode === 'both') ? `
+            <label class="crm2-bc-field">
+              <span>指定 WhatsApp 发送账号（可选覆盖）</span>
+              <select class="crm2-select" name="waAccountOverride" ${canEdit ? '' : 'disabled'}>
+                <option value="">跟随任务包配置</option>
+                ${(waResources || []).map((r) => `<option value="${esc(r.accountId)}" ${item.waAccountOverride === r.accountId ? 'selected' : ''}>${esc(r.accountName)}（近1h已发 ${r.used}/${r.limit}）</option>`).join('')}
+              </select>
+            </label>
+            <label class="crm2-bc-field">
+              <span>针对该客户的 WhatsApp 定制文案（留空则沿用任务包模板）</span>
+              <textarea class="crm2-textarea" name="customWaText" rows="3" placeholder="留空继承任务包文案；支持 {{firstName}}" ${canEdit ? '' : 'disabled'}>${esc(item.customWaText || '')}</textarea>
+            </label>
+          ` : ''}
+          ${(campaign.channelMode === 'email' || campaign.channelMode === 'both') ? `
+            <label class="crm2-bc-field">
+              <span>针对该客户的邮件定制主题（留空继承）</span>
+              <input type="text" class="crm2-input" name="customEmailSubject" maxlength="200" value="${esc(item.customEmailSubject || '')}" ${canEdit ? '' : 'disabled'}>
+            </label>
+            <label class="crm2-bc-field">
+              <span>针对该客户的邮件定制正文（留空继承）</span>
+              <textarea class="crm2-textarea" name="customEmailBody" rows="4" ${canEdit ? '' : 'disabled'}>${esc(item.customEmailBody || '')}</textarea>
+            </label>
+          ` : ''}
+          <div class="crm2-bc-att-box">
+            <div class="crm2-bc-att-bar">
+              <span>该客户专属图片 / 附件（留空则自动使用任务包附件）</span>
+              ${canEdit ? `<label class="crm2-btn crm2-btn-xs">+ 上传专属附件<input type="file" hidden multiple data-bc-it-file></label>` : ''}
+            </div>
+            <div data-bc-it-atts></div>
+          </div>
+          <div class="crm2-bc-ed-foot">
+            ${canEdit ? '<button type="button" class="crm2-btn crm2-btn-ghost" data-bc-it-clear>清空定制（恢复继承模板）</button>' : ''}
+            <div style="flex:1"></div>
+            <button type="button" class="crm2-btn" data-bc-it-cancel>关闭</button>
+            ${canEdit ? '<button type="submit" class="crm2-btn crm2-btn-primary">保存单客定制</button>' : ''}
+          </div>
+        </form>
+      </div>
+    `;
+    document.body.appendChild(wrap);
+
+    let customAtts = Array.isArray(item.customAttachments) ? item.customAttachments.slice() : [];
+    const form = wrap.querySelector('[data-bc-it-form]');
+    const closeModal = () => {
+      wrap.remove();
+      document.removeEventListener('keydown', onKey);
+    };
+    const onKey = (ev) => { if (ev.key === 'Escape') closeModal(); };
+    document.addEventListener('keydown', onKey);
+    wrap.addEventListener('click', (ev) => { if (ev.target === wrap) closeModal(); });
+    wrap.querySelector('[data-bc-it-close]')?.addEventListener('click', closeModal);
+    wrap.querySelector('[data-bc-it-cancel]')?.addEventListener('click', closeModal);
+
+    const renderItAtts = () => {
+      const box = wrap.querySelector('[data-bc-it-atts]');
+      if (!box) return;
+      box.innerHTML = customAtts.length
+        ? bcAttachmentsHtml(customAtts, { removable: canEdit, removeAttr: 'data-bc-it-att-rm' })
+        : '<div class="crm2-muted" style="font-size:12px">未设置专属附件（将沿用任务包附件）</div>';
+      box.querySelectorAll('[data-bc-it-att-rm]').forEach((b) => {
+        b.addEventListener('click', () => {
+          customAtts = customAtts.filter((x) => x.id !== b.dataset.bcItAttRm);
+          renderItAtts();
+        });
+      });
+    };
+    renderItAtts();
+
+    wrap.querySelector('[data-bc-it-file]')?.addEventListener('change', async (ev) => {
+      const files = [...(ev.target.files || [])];
+      ev.target.value = '';
+      for (const f of files) {
+        if (customAtts.length >= 3) { showMsg('单客最多上传 3 个附件'); break; }
+        try {
+          const att = await uploadBroadcastFile(f);
+          customAtts.push(att);
+          renderItAtts();
+        } catch (err) {
+          showMsg(err?.message || `上传 ${f.name} 失败`);
+        }
+      }
+    });
+
+    wrap.querySelector('[data-bc-it-clear]')?.addEventListener('click', () => {
+      const waTa = form.querySelector('textarea[name="customWaText"]'); if (waTa) waTa.value = '';
+      const esIn = form.querySelector('input[name="customEmailSubject"]'); if (esIn) esIn.value = '';
+      const ebTa = form.querySelector('textarea[name="customEmailBody"]'); if (ebTa) ebTa.value = '';
+      const accSel = form.querySelector('select[name="waAccountOverride"]'); if (accSel) accSel.value = '';
+      customAtts = [];
+      renderItAtts();
+    });
+
+    form.addEventListener('submit', async (ev) => {
+      ev.preventDefault();
+      if (!canEdit) return;
+      const fd = new FormData(form);
+      const subBtn = form.querySelector('button[type="submit"]');
+      if (subBtn) subBtn.disabled = true;
+      try {
+        await api(`/api/crm/broadcasts/items/${encodeURIComponent(item.id)}`, {
+          method: 'PATCH',
+          body: {
+            customWaText: fd.has('customWaText') ? String(fd.get('customWaText') || '') : undefined,
+            customEmailSubject: fd.has('customEmailSubject') ? String(fd.get('customEmailSubject') || '') : undefined,
+            customEmailBody: fd.has('customEmailBody') ? String(fd.get('customEmailBody') || '') : undefined,
+            waAccountOverride: fd.has('waAccountOverride') ? String(fd.get('waAccountOverride') || '') : undefined,
+            customAttachments: customAtts.map((a) => a.id),
+          },
+        });
+        showMsg('已保存该客户的定制群发内容');
+        closeModal();
+        await loadBroadcastCampaignDetail(campaign.id, { silent: true });
+      } catch (err) {
+        showMsg(err?.message || '保存单客定制失败');
+        if (subBtn) subBtn.disabled = false;
+      }
+    });
+  }
+
+  function renderBroadcastManager() {
+    const hosts = [...document.querySelectorAll('[data-crm2-main-broadcasts]')];
+    if (!hosts.length) return;
+    const isSupReadOnly = state.user?.role === 'supervisor';
+    const isMasterView = isSupervisorOrAdmin();
+    const dash = state.bcDashboard;
+    const sum = dash?.summary || {
+      totalCampaigns: 0, activeCount: 0, editableCount: 0, archivedCount: 0,
+      totalQueued: 0, totalExecuted: 0, totalPending: 0, totalFailed: 0,
+      totalWaSent: 0, totalEmailSent: 0, waHourlyLimit: 10,
+    };
+    const camps = Array.isArray(dash?.campaigns) ? dash.campaigns : [];
+    const waResources = Array.isArray(dash?.waResources) ? dash.waResources : [];
+    const emailChannels = Array.isArray(dash?.emailChannels) ? dash.emailChannels : [];
+    const templates = Array.isArray(state.bcTemplates) && state.bcTemplates.length
+      ? state.bcTemplates
+      : (Array.isArray(dash?.templates) ? dash.templates : []);
+
+    const filteredCamps = camps.filter((c) => {
+      if (state.bcFilter === 'active') return c.status === 'running' || c.status === 'pending';
+      if (state.bcFilter === 'editable') return c.status === 'draft' || c.status === 'stopped';
+      if (state.bcFilter === 'archived') return c.status === 'archived';
+      return true;
+    });
+
+    const curDetail = state.bcCampaignDetail;
+    const camp = curDetail?.campaign || null;
+    const allItems = Array.isArray(curDetail?.items) ? curDetail.items : [];
+    const filteredItems = allItems.filter((it) => {
+      if (state.bcItemFilter === 'pending') return !it.executed && it.status !== 'failed' && it.status !== 'skipped';
+      if (state.bcItemFilter === 'executed') return Boolean(it.executed);
+      if (state.bcItemFilter === 'failed') return it.status === 'failed' || it.waStatus === 'failed' || it.emailStatus === 'failed';
+      return true;
+    });
+
+    const roleTag = state.user?.role === 'admin'
+      ? '管理员全局控制台'
+      : (isSupReadOnly ? '主管全局监控 · 只读' : '坐席独立队列');
+
+    const waAccNameMap = new Map();
+    for (const r of waResources) {
+      if (r?.accountId) {
+        waAccNameMap.set(`${r.siteId || ''}:${r.accountId}`, r.accountName || r.accountId);
+        if (!waAccNameMap.has(r.accountId)) waAccNameMap.set(r.accountId, r.accountName || r.accountId);
+      }
+    }
+    const resolveWaAccLabel = (accId, siteId = '') => {
+      if (!accId) return '';
+      return waAccNameMap.get(`${siteId}:${accId}`) || waAccNameMap.get(accId) || accId;
+    };
+
+    const waResHtml = waResources.length
+      ? waResources.map((r) => {
+          const pct = Math.min(100, Math.round((Number(r.used || 0) / Math.max(1, Number(r.limit || 10))) * 100));
+          const toneCls = r.remaining <= 0 ? 'is-full' : (r.remaining <= 3 ? 'is-warn' : 'is-ok');
+          const online = r.state === 'online' || r.state === 'connected';
+          const nextTxt = r.remaining <= 0 && r.nextSlotAt
+            ? `已满 · 预计 ${fmtShortTime(r.nextSlotAt)} 释放`
+            : `剩余 ${r.remaining} 位可用`;
+          return `<div class="crm2-bc-wa-card ${toneCls}">
+            <div class="crm2-bc-wa-top">
+              <span class="crm2-bc-wa-dot ${online ? 'is-on' : 'is-off'}" title="${online ? '在线' : '未连接'}"></span>
+              <strong>${esc(r.accountName || r.accountId)}</strong>
+              ${isMasterView && r.siteId ? `<span class="crm2-store-tag">${esc(r.siteId)}</span>` : ''}
+              <span class="crm2-bc-wa-ratio">${r.used} / ${r.limit} 人·时</span>
+            </div>
+            <div class="crm2-bc-wa-bar"><span style="width:${pct}%"></span></div>
+            <div class="crm2-bc-wa-sub">${esc(nextTxt)}</div>
+          </div>`;
+        }).join('')
+      : '<div class="crm2-bc-wa-empty">暂未检测到在线 WhatsApp 账号（不影响邮件群发，邮件无每小时限额）</div>';
+
+    const campItemStatusBadge = (label, st, err) => {
+      if (st === 'na') return '';
+      const map = {
+        pending: ['待发', 'is-wait'],
+        sent: ['已发', 'is-ok'],
+        failed: ['失败', 'is-err'],
+        skipped: ['跳过', 'is-skip'],
+      };
+      const [txt, cls] = map[st] || [st, 'is-wait'];
+      return `<span class="crm2-bc-ch-pill ${cls}" ${err ? `title="${esc(err)}"` : ''}>${esc(label)}: ${esc(txt)}</span>`;
+    };
+
+    const renderStageHtml = () => {
+      if (state.bcLoading && !dash) {
+        return '<div class="crm2-bc-empty-stage">正在加载群发任务数据与账号配额…</div>';
+      }
+      if (!camp) {
+        return `<div class="crm2-bc-empty-stage">
+          <h4>还没有选中的群发任务包</h4>
+          <p class="crm2-muted">你可以在「WhatsApp 会话右键菜单」「客户列表」「客户档案」或「邮件管理」中直接点击 <strong>挂入群发</strong>，系统会自动创建待发任务包；也可以点击右上角「+ 新建任务包」。</p>
+          ${!isSupReadOnly ? '<button type="button" class="crm2-btn crm2-btn-primary" data-bc-new-camp>+ 新建群发任务包</button>' : ''}
+        </div>`;
+      }
+
+      const stMeta = BC_STATUS_META[camp.status] || BC_STATUS_META.draft;
+      const canEdit = Boolean(camp.canEdit && !isSupReadOnly);
+      const canStop = Boolean(camp.canStop && !isSupReadOnly);
+      const workingAtts = Array.isArray(state.bcWorkingAttachments) ? state.bcWorkingAttachments : (camp.attachments || []);
+      const campPct = camp.stats.total > 0 ? Math.round((camp.stats.executed / camp.stats.total) * 100) : 0;
+      const showWa = camp.channelMode === 'wa' || camp.channelMode === 'both';
+      const showEm = camp.channelMode === 'email' || camp.channelMode === 'both';
+
+      const globalTpls = templates.filter((t) => t.scope === 'global');
+      const personalTpls = templates.filter((t) => t.scope !== 'global');
+
+      let stateBanner = '';
+      if (camp.status === 'archived') {
+        stateBanner = `<div class="crm2-bc-banner is-archived">✓ 该任务包已于 ${esc(fmtShortTime(camp.archivedAt || camp.completedAt || camp.updatedAt))} 自动归档为只读历史记录（已执行 ${camp.stats.executed}/${camp.stats.total} 位客户），永久保留记录，不可修改或删除。</div>`;
+      } else if (camp.status === 'pending') {
+        stateBanner = `<div class="crm2-bc-banner is-pending">⏳ 当前 WhatsApp 账号已达每小时 ${sum.waHourlyLimit || 10} 位客户限额，任务包自动排队等待配额释放${camp.nextDispatchAt ? `（预计 ${esc(fmtShortTime(camp.nextDispatchAt))} 继续发送）` : ''}。你可随时点击「终止任务」回到可编辑态，已执行客户标记永久保留，不会重复发送。</div>`;
+      } else if (camp.status === 'running') {
+        stateBanner = `<div class="crm2-bc-banner is-running">🚀 事务任务包正在后台按规则自动执行中（同一坐席严禁并行其他任务包）。如需修改剩余未发客户，可点击「终止任务」。</div>`;
+      } else if (camp.status === 'stopped') {
+        stateBanner = `<div class="crm2-bc-banner is-stopped">⏸ 任务包已终止并重新开放编辑：已执行的 ${camp.stats.executed} 位客户永久保留标记（再次启动不会重复发送），可继续调整文案、增删未发客户，或重新点击「开始执行」。</div>`;
+      }
+
+      return `
+        <div class="crm2-bc-stage-head">
+          <div class="crm2-bc-stage-title-row">
+            ${canEdit
+              ? `<input type="text" class="crm2-input crm2-bc-title-in" data-bc-camp-name value="${esc(camp.name)}" maxlength="100" aria-label="任务包名称">`
+              : `<h3>${esc(camp.name)}</h3>`}
+            <span class="crm2-bc-pill ${stMeta.cls}">${esc(stMeta.label)}</span>
+            ${isMasterView && camp.ownerSite ? `<span class="crm2-store-tag">坐席：${esc(camp.ownerSite)}</span>` : ''}
+          </div>
+          <div class="crm2-btn-row">
+            ${canEdit ? '<button type="button" class="crm2-btn" data-bc-save-camp>保存配置</button>' : ''}
+            ${canEdit ? '<button type="button" class="crm2-btn crm2-btn-green" data-bc-start-camp>开始执行</button>' : ''}
+            ${canStop ? '<button type="button" class="crm2-btn crm2-btn-danger" data-bc-stop-camp>终止任务</button>' : ''}
+            ${canEdit && camp.stats.executed > 0 ? '<button type="button" class="crm2-btn" data-bc-archive-camp title="立即归档为只读记录，不再继续发送剩余客户">手动归档</button>' : ''}
+            ${canEdit && camp.stats.executed === 0 ? '<button type="button" class="crm2-btn crm2-btn-danger-soft" data-bc-delete-camp>删除草稿</button>' : ''}
+          </div>
+        </div>
+        ${stateBanner}
+        <div class="crm2-bc-progress-strip">
+          <div class="crm2-bc-progress-meta">
+            <span>执行进度：<strong>${camp.stats.executed} / ${camp.stats.total}</strong> 位客户（${campPct}%）</span>
+            <span>WA 已发 <b>${camp.stats.waSent}</b>${camp.stats.waPending ? ` / 待发 ${camp.stats.waPending}` : ''} · 邮件已发 <b>${camp.stats.emailSent}</b>${camp.stats.emailPending ? ` / 待发 ${camp.stats.emailPending}` : ''}${camp.stats.failed ? ` · <em class="crm2-bc-err-txt">失败 ${camp.stats.failed}</em>` : ''}</span>
+          </div>
+          <div class="crm2-bc-progress-bar"><span style="width:${campPct}%"></span></div>
+        </div>
+
+        <details class="crm2-bc-config-card" ${canEdit ? 'open' : ''}>
+          <summary class="crm2-bc-config-sum">
+            <span class="crm2-bc-config-sum-l">群发渠道、模板与图文附件配置</span>
+            <span class="crm2-bc-config-sum-r">
+              <small class="crm2-muted">${esc(BC_CHANNEL_LABELS[camp.channelMode] || camp.channelMode)}${workingAtts.length ? ` · 📎 ${workingAtts.length} 个附件` : ''}</small>
+              <span class="crm2-bc-chevron" aria-hidden="true">▾</span>
+            </span>
+          </summary>
+          <div class="crm2-bc-config-body" data-bc-config-form>
+            <div class="crm2-bc-field-row">
+              <label class="crm2-bc-field" style="max-width:210px">
+                <span>发送渠道</span>
+                <select class="crm2-select" name="channelMode" ${canEdit ? '' : 'disabled'}>
+                  <option value="wa" ${camp.channelMode === 'wa' ? 'selected' : ''}>仅 WhatsApp（≤10人/号/时）</option>
+                  <option value="email" ${camp.channelMode === 'email' ? 'selected' : ''}>仅邮件（不限速）</option>
+                  <option value="both" ${camp.channelMode === 'both' ? 'selected' : ''}>WhatsApp + 邮件双渠道</option>
+                </select>
+              </label>
+              <label class="crm2-bc-field" style="max-width:240px" ${showWa ? '' : 'hidden'} data-bc-wa-only>
+                <span>WhatsApp 发送账号</span>
+                <select class="crm2-select" name="waAccountId" ${canEdit ? '' : 'disabled'}>
+                  <option value="auto" ${!camp.waAccountId || camp.waAccountId === 'auto' ? 'selected' : ''}>自动分配（优先可用配额在线号）</option>
+                  ${waResources.filter((r) => !camp.ownerSite || r.siteId === camp.ownerSite).map((r) => `<option value="${esc(r.accountId)}" ${camp.waAccountId === r.accountId ? 'selected' : ''}>${esc(r.accountName)}（${r.used}/${r.limit}）</option>`).join('')}
+                </select>
+              </label>
+              <label class="crm2-bc-field" style="max-width:240px" ${showEm ? '' : 'hidden'} data-bc-em-only>
+                <span>邮件发件店铺域</span>
+                <select class="crm2-select" name="emailStoreId" ${canEdit ? '' : 'disabled'}>
+                  <option value="">请选择店铺域名…</option>
+                  ${emailChannels.map((ch) => `<option value="${esc(ch.storeId)}" ${camp.emailStoreId === ch.storeId ? 'selected' : ''}>${esc(ch.storeId)} · ${esc(ch.storeDomain || ch.domain || '')}</option>`).join('')}
+                </select>
+              </label>
+              <div class="crm2-bc-field">
+                <span>快速套用群发模板</span>
+                <div class="crm2-bc-inline-ctl">
+                  <select class="crm2-select" data-bc-tpl-pick ${canEdit ? '' : 'disabled'}>
+                    <option value="">选择全局通用 / 个人模板…</option>
+                    ${globalTpls.length ? `<optgroup label="全局通用模板">${globalTpls.map((t) => `<option value="${esc(t.id)}" ${camp.templateId === t.id ? 'selected' : ''}>[全局] ${esc(t.name)}</option>`).join('')}</optgroup>` : ''}
+                    ${personalTpls.length ? `<optgroup label="我的个人模板">${personalTpls.map((t) => `<option value="${esc(t.id)}" ${camp.templateId === t.id ? 'selected' : ''}>[个人] ${esc(t.name)}</option>`).join('')}</optgroup>` : ''}
+                  </select>
+                  ${canEdit ? '<button type="button" class="crm2-btn crm2-btn-sm" data-bc-tpl-apply-now>套用</button>' : ''}
+                  ${canEdit ? '<button type="button" class="crm2-btn crm2-btn-sm" data-bc-save-as-tpl>存为模板</button>' : ''}
+                </div>
+              </div>
+            </div>
+
+            ${canEdit ? `<div class="crm2-bc-var-bar">
+              <span>动态变量（点击插入当前输入框）：</span>
+              ${BC_VARS.map(([tok, lbl]) => `<button type="button" class="crm2-bc-var-chip" data-bc-camp-var="${esc(tok)}">${esc(tok)} <em>${esc(lbl)}</em></button>`).join('')}
+            </div>` : ''}
+
+            <label class="crm2-bc-field" ${showWa ? '' : 'hidden'} data-bc-wa-only>
+              <span>WhatsApp 通用群发文案</span>
+              <textarea class="crm2-textarea" name="waText" rows="3" placeholder="Hi {{firstName}}! ..." ${canEdit ? '' : 'disabled'}>${esc(camp.waText || '')}</textarea>
+            </label>
+
+            <div class="crm2-bc-field-row" ${showEm ? '' : 'hidden'} data-bc-em-only>
+              <label class="crm2-bc-field">
+                <span>邮件通用主题</span>
+                <input type="text" class="crm2-input" name="emailSubject" maxlength="200" placeholder="Hi {{firstName}}, ..." value="${esc(camp.emailSubject || '')}" ${canEdit ? '' : 'disabled'}>
+              </label>
+              <label class="crm2-bc-field" style="max-width:170px">
+                <span>发件英文名（可选）</span>
+                <input type="text" class="crm2-input" name="emailAgentEnName" maxlength="60" placeholder="例如 Jessica" value="${esc(camp.emailAgentEnName || '')}" ${canEdit ? '' : 'disabled'}>
+              </label>
+            </div>
+
+            <label class="crm2-bc-field" ${showEm ? '' : 'hidden'} data-bc-em-only>
+              <span>邮件通用正文</span>
+              <textarea class="crm2-textarea" name="emailBody" rows="4" placeholder="Hi {{firstName}},\n\n..." ${canEdit ? '' : 'disabled'}>${esc(camp.emailBody || '')}</textarea>
+            </label>
+
+            <div class="crm2-bc-att-box">
+              <div class="crm2-bc-att-bar">
+                <span>图片与附件（最多 3 个，单文件 ≤10 MB，WhatsApp 与邮件双渠道发送）</span>
+                ${canEdit ? `<label class="crm2-btn crm2-btn-xs">+ 上传图片 / 附件<input type="file" hidden multiple data-bc-camp-file></label>` : ''}
+              </div>
+              ${workingAtts.length
+                ? bcAttachmentsHtml(workingAtts, { removable: canEdit, removeAttr: 'data-bc-camp-att-rm' })
+                : '<div class="crm2-muted" style="font-size:12px">未上传附件（支持 PNG/JPG/WebP 图片、PDF 价目表、文档等）</div>'}
+            </div>
+          </div>
+        </details>
+
+        <div class="crm2-bc-items-card">
+          <div class="crm2-bc-items-head">
+            <div class="crm2-bc-items-title">
+              <h4>队列客户明细 (${allItems.length})</h4>
+              <div class="crm2-bc-subtabs">
+                ${[
+                  ['all', `全部 ${allItems.length}`],
+                  ['pending', `待执行 ${allItems.filter((x) => !x.executed && x.status !== 'failed' && x.status !== 'skipped').length}`],
+                  ['executed', `已执行 ${allItems.filter((x) => x.executed).length}`],
+                  ['failed', `失败 ${allItems.filter((x) => x.status === 'failed' || x.waStatus === 'failed' || x.emailStatus === 'failed').length}`],
+                ].map(([k, l]) => `<button type="button" class="crm2-chip${state.bcItemFilter === k ? ' active' : ''}" data-bc-it-filter="${k}">${esc(l)}</button>`).join('')}
+              </div>
+            </div>
+          </div>
+          ${filteredItems.length
+            ? `<div class="crm2-bc-table-wrap">
+                <table class="crm2-bc-table">
+                  <thead>
+                    <tr>
+                      <th>客户与联系方式</th>
+                      <th>群发内容预览</th>
+                      <th>执行状态与标记</th>
+                      <th style="text-align:right">操作</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    ${filteredItems.map((it) => {
+                      const previewStr = showWa
+                        ? (it.previewWaText || '（未填 WA 文案）')
+                        : (it.previewEmailSubject || it.previewEmailBody || '（未填邮件内容）');
+                      const errTip = [it.waError, it.emailError].filter(Boolean).join(' | ');
+                      return `<tr class="${it.executed ? 'is-executed' : ''}">
+                        <td>
+                          <div class="crm2-bc-cust-main">
+                            ${rankBadgeHtml(normTier(it.customerTier), 'sm')}
+                            <button type="button" class="crm2-name-link" data-bc-open-profile="${esc(it.customerId)}">${esc(it.customerName)}</button>
+                            ${it.sourceEntry ? `<span class="crm2-bc-src-tag">${esc(BC_SOURCE_LABELS[it.sourceEntry] || it.sourceEntry)}</span>` : ''}
+                          </div>
+                          <div class="crm2-bc-cust-sub">
+                            <span>${esc(it.primaryPhone || '无手机号')}</span>
+                            ${it.primaryEmail ? `<span>${esc(it.primaryEmail)}</span>` : ''}
+                          </div>
+                        </td>
+                        <td>
+                          <div class="crm2-bc-content-cell">
+                            ${it.hasCustomContent ? '<span class="crm2-bc-custom-pill">定制内容</span>' : '<span class="crm2-bc-inherit-pill">通用模板</span>'}
+                            ${it.effectiveAttachmentCount ? `<span class="crm2-bc-att-cnt-pill">📎 ${it.effectiveAttachmentCount}</span>` : ''}
+                            <div class="crm2-bc-preview-snip" title="${esc(previewStr)}">${esc(previewStr.slice(0, 90))}${previewStr.length > 90 ? '…' : ''}</div>
+                          </div>
+                        </td>
+                        <td>
+                          <div class="crm2-bc-st-cell">
+                            ${it.executed ? `<span class="crm2-bc-exec-badge" title="执行时间：${esc(fmtShortTime(it.executedAt))}">✓ 已执行</span>` : ''}
+                            ${campItemStatusBadge('WA', it.waStatus, it.waError)}
+                            ${campItemStatusBadge('邮件', it.emailStatus, it.emailError)}
+                            ${it.waAccountUsed ? `<small class="crm2-bc-acc-tag" title="发送账号：${esc(resolveWaAccLabel(it.waAccountUsed, camp.ownerSite))}">${esc(resolveWaAccLabel(it.waAccountUsed, camp.ownerSite))}</small>` : ''}
+                          </div>
+                          ${errTip ? `<div class="crm2-bc-err-line" title="${esc(errTip)}">${esc(errTip.slice(0, 80))}</div>` : ''}
+                        </td>
+                        <td class="crm2-nowrap" style="text-align:right">
+                          <div class="crm2-row-ops" style="justify-content:flex-end">
+                            <button type="button" class="crm2-btn crm2-btn-xs" data-bc-it-edit="${esc(it.id)}">${canEdit && !it.executed ? '定制/预览' : '查看预览'}</button>
+                            ${canEdit && !it.executed ? `<button type="button" class="crm2-btn crm2-btn-xs crm2-btn-danger-soft" data-bc-it-rm="${esc(it.id)}">移除</button>` : ''}
+                          </div>
+                        </td>
+                      </tr>`;
+                    }).join('')}
+                  </tbody>
+                </table>
+              </div>`
+            : `<div class="crm2-muted" style="padding:26px 14px;text-align:center">${allItems.length ? '当前筛选条件下暂无匹配客户。' : '该任务包暂无挂入客户，可从 WhatsApp 会话右键、客户列表、客户档案或邮件管理一键挂入。'}</div>`}
+        </div>
+      `;
+    };
+
+    const fullHtml = `
+      <div class="crm2-bc-page">
+        <div class="crm2-bc-topbar">
+          <div class="crm2-bc-topbar-l">
+            <h2>群发管理</h2>
+            <span class="crm2-bc-role-pill">${esc(roleTag)}</span>
+            <span class="crm2-bc-rule-pill" title="防封控确定性规则">WA 单号 ≤ ${sum.waHourlyLimit || 10}人/小时 · 邮件不限速 · 串行事务执行 · 完成自动归档</span>
+          </div>
+          <div class="crm2-btn-row">
+            <button type="button" class="crm2-btn" data-bc-open-tpls>模板库 (${templates.length})</button>
+            ${!isSupReadOnly ? '<button type="button" class="crm2-btn crm2-btn-primary" data-bc-new-camp>+ 新建任务包</button>' : ''}
+            <button type="button" class="crm2-btn" data-bc-refresh>刷新</button>
+          </div>
+        </div>
+
+        <div class="crm2-bc-dash">
+          <div class="crm2-bc-kpis">
+            <div class="crm2-bc-kpi ${sum.activeCount > 0 ? 'is-live' : ''}">
+              <small>进行中 / 排队任务包</small>
+              <strong>${sum.activeCount}</strong>
+              <span>${dash?.activeCampaign ? `当前：${esc(dash.activeCampaign.name.slice(0, 18))}` : (isSupReadOnly ? '当前全部坐席空闲' : '空闲 · 可发起新任务包')}</span>
+            </div>
+            <div class="crm2-bc-kpi">
+              <small>队列客户总数</small>
+              <strong>${sum.totalQueued}</strong>
+              <span>待执行 ${sum.totalPending} · 失败 ${sum.totalFailed}</span>
+            </div>
+            <div class="crm2-bc-kpi is-ok">
+              <small>累计已执行客户</small>
+              <strong>${sum.totalExecuted}</strong>
+              <span>WA ${sum.totalWaSent} · 邮件 ${sum.totalEmailSent}</span>
+            </div>
+            <div class="crm2-bc-kpi">
+              <small>已归档只读任务包</small>
+              <strong>${sum.archivedCount}</strong>
+              <span>全部 ${sum.totalCampaigns} 个（可编辑 ${sum.editableCount}）</span>
+            </div>
+          </div>
+          <div class="crm2-bc-resources">
+            <div class="crm2-bc-res-head">
+              <strong>群发资源配额监控（近 60 分钟滚动窗口）</strong>
+              <span class="crm2-bc-em-res-chip"><svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect width="20" height="16" x="2" y="4" rx="2"/><path d="m22 7-8.97 5.7a1.94 1.94 0 0 1-2.06 0L2 7"/></svg><span>邮件渠道：已就绪 ${emailChannels.length} 个发件域 · 无每小时发送限额</span></span>
+            </div>
+            <div class="crm2-bc-wa-grid">${waResHtml}</div>
+          </div>
+        </div>
+
+        <div class="crm2-bc-workspace">
+          <aside class="crm2-bc-rail">
+            <div class="crm2-bc-rail-tabs">
+              ${[
+                ['all', `全部 ${camps.length}`],
+                ['active', `进行中 ${sum.activeCount}`],
+                ['editable', `可编辑 ${sum.editableCount}`],
+                ['archived', `归档 ${sum.archivedCount}`],
+              ].map(([k, l]) => `<button type="button" class="crm2-bc-rtab${state.bcFilter === k ? ' active' : ''}" data-bc-camp-filter="${k}">${esc(l)}</button>`).join('')}
+            </div>
+            <div class="crm2-bc-rail-list">
+              ${filteredCamps.length
+                ? filteredCamps.map((c) => {
+                    const sm = BC_STATUS_META[c.status] || BC_STATUS_META.draft;
+                    const active = camp && camp.id === c.id;
+                    const pct = c.stats.total > 0 ? Math.round((c.stats.executed / c.stats.total) * 100) : 0;
+                    return `<button type="button" class="crm2-bc-camp-card${active ? ' active' : ''}" data-bc-pick-camp="${esc(c.id)}">
+                      <div class="crm2-bc-cc-top">
+                        <strong>${esc(c.name)}</strong>
+                        <span class="crm2-bc-pill ${sm.cls}">${esc(sm.label)}</span>
+                      </div>
+                      <div class="crm2-bc-cc-meta">
+                        <span>${esc(BC_CHANNEL_LABELS[c.channelMode] || c.channelMode)}</span>
+                        ${isMasterView && c.ownerSite ? `<span>· ${esc(c.ownerSite)}</span>` : ''}
+                        <span>· ${c.stats.executed}/${c.stats.total} 人</span>
+                      </div>
+                      <div class="crm2-bc-cc-bar"><span style="width:${pct}%"></span></div>
+                    </button>`;
+                  }).join('')
+                : '<div class="crm2-muted" style="padding:20px 12px;text-align:center;font-size:12.5px">当前分类下暂无任务包</div>'}
+            </div>
+          </aside>
+          <section class="crm2-bc-stage">${renderStageHtml()}</section>
+        </div>
+      </div>
+    `;
+
+    for (const host of hosts) {
+      host.innerHTML = fullHtml;
+
+      const collectCampaignPayload = () => {
+        const box = host.querySelector('[data-bc-config-form]');
+        const nameEl = host.querySelector('[data-bc-camp-name]');
+        if (!box || !camp) return null;
+        return {
+          name: nameEl ? nameEl.value.trim() : camp.name,
+          channelMode: box.querySelector('select[name="channelMode"]')?.value || camp.channelMode,
+          waAccountId: box.querySelector('select[name="waAccountId"]')?.value || 'auto',
+          emailStoreId: box.querySelector('select[name="emailStoreId"]')?.value || '',
+          emailAgentEnName: box.querySelector('input[name="emailAgentEnName"]')?.value || '',
+          templateId: box.querySelector('[data-bc-tpl-pick]')?.value || '',
+          waText: box.querySelector('textarea[name="waText"]')?.value || '',
+          emailSubject: box.querySelector('input[name="emailSubject"]')?.value || '',
+          emailBody: box.querySelector('textarea[name="emailBody"]')?.value || '',
+          attachments: (Array.isArray(state.bcWorkingAttachments) ? state.bcWorkingAttachments : (camp.attachments || [])).map((a) => a.id),
+        };
+      };
+
+      const saveCurrentCampaign = async ({ silent = false } = {}) => {
+        if (!camp || !camp.canEdit || isSupReadOnly) return null;
+        const payload = collectCampaignPayload();
+        if (!payload) return null;
+        const res = await api(`/api/crm/broadcasts/campaigns/${encodeURIComponent(camp.id)}`, {
+          method: 'PATCH',
+          body: payload,
+        });
+        if (!silent) showMsg('任务包配置已保存');
+        return res;
+      };
+
+      let lastCampFocus = host.querySelector('[data-bc-config-form] textarea[name="waText"]') || host.querySelector('[data-bc-config-form] textarea[name="emailBody"]');
+      host.querySelectorAll('[data-bc-config-form] textarea, [data-bc-config-form] input[name="emailSubject"]').forEach((inp) => {
+        inp.addEventListener('focus', () => { lastCampFocus = inp; });
+      });
+
+      host.querySelector('[data-bc-config-form] select[name="channelMode"]')?.addEventListener('change', (ev) => {
+        const mode = ev.target.value;
+        const sWa = mode === 'wa' || mode === 'both';
+        const sEm = mode === 'email' || mode === 'both';
+        host.querySelectorAll('[data-bc-wa-only]').forEach((el) => { el.hidden = !sWa; });
+        host.querySelectorAll('[data-bc-em-only]').forEach((el) => { el.hidden = !sEm; });
+      });
+
+      host.querySelectorAll('[data-bc-camp-var]').forEach((b) => {
+        b.addEventListener('click', () => {
+          const tok = b.dataset.bcCampVar;
+          const target = lastCampFocus || host.querySelector('[data-bc-config-form] textarea[name="waText"]');
+          if (!target) return;
+          const s = target.selectionStart ?? target.value.length;
+          const e = target.selectionEnd ?? target.value.length;
+          target.value = target.value.slice(0, s) + tok + target.value.slice(e);
+          target.focus();
+          target.selectionStart = target.selectionEnd = s + tok.length;
+        });
+      });
+
+      host.querySelector('[data-bc-refresh]')?.addEventListener('click', () => loadBroadcastDashboard());
+      host.querySelector('[data-bc-open-tpls]')?.addEventListener('click', () => {
+        openBroadcastTemplateModal({
+          onApply: (camp && camp.canEdit && !isSupReadOnly)
+            ? async (tpl) => {
+                state.bcWorkingAttachments = Array.isArray(tpl.attachments) ? tpl.attachments.slice() : [];
+                const canEmail = emailChannels.length > 0;
+                const mode = (tpl.waText && tpl.emailBody && canEmail)
+                  ? 'both'
+                  : (tpl.emailBody && !tpl.waText && canEmail ? 'email' : (camp.channelMode || 'wa'));
+                try {
+                  await api(`/api/crm/broadcasts/campaigns/${encodeURIComponent(camp.id)}`, {
+                    method: 'PATCH',
+                    body: {
+                      templateId: tpl.id,
+                      channelMode: mode,
+                      emailStoreId: (mode === 'email' || mode === 'both') ? (camp.emailStoreId || emailChannels[0]?.storeId || '') : camp.emailStoreId,
+                      waText: tpl.waText || '',
+                      emailSubject: tpl.emailSubject || '',
+                      emailBody: tpl.emailBody || '',
+                      attachments: state.bcWorkingAttachments.map((a) => a.id),
+                    },
+                  });
+                  showMsg(`已套用模板「${tpl.name}」`);
+                  await loadBroadcastDashboard({ silent: true, selectId: camp.id });
+                } catch (err) {
+                  showMsg(err?.message || '套用模板失败');
+                }
+              }
+            : null,
+        });
+      });
+
+      host.querySelector('[data-bc-tpl-apply-now]')?.addEventListener('click', async () => {
+        if (!camp || !camp.canEdit) return;
+        const tid = host.querySelector('[data-bc-tpl-pick]')?.value || '';
+        const tpl = templates.find((t) => t.id === tid);
+        if (!tpl) { showMsg('请先选择一个模板'); return; }
+        state.bcWorkingAttachments = Array.isArray(tpl.attachments) ? tpl.attachments.slice() : [];
+        try {
+          await api(`/api/crm/broadcasts/campaigns/${encodeURIComponent(camp.id)}`, {
+            method: 'PATCH',
+            body: {
+              templateId: tpl.id,
+              waText: tpl.waText || '',
+              emailSubject: tpl.emailSubject || '',
+              emailBody: tpl.emailBody || '',
+              attachments: state.bcWorkingAttachments.map((a) => a.id),
+            },
+          });
+          showMsg(`已套用模板「${tpl.name}」`);
+          await loadBroadcastDashboard({ silent: true, selectId: camp.id });
+        } catch (err) {
+          showMsg(err?.message || '套用模板失败');
+        }
+      });
+
+      host.querySelector('[data-bc-save-as-tpl]')?.addEventListener('click', () => {
+        const p = collectCampaignPayload();
+        openBroadcastTemplateModal({
+          initialDraft: {
+            name: p?.name || '',
+            waText: p?.waText || '',
+            emailSubject: p?.emailSubject || '',
+            emailBody: p?.emailBody || '',
+            attachments: Array.isArray(state.bcWorkingAttachments) ? state.bcWorkingAttachments : [],
+          },
+        });
+      });
+
+      host.querySelectorAll('[data-bc-new-camp]').forEach((b) => {
+        b.addEventListener('click', async () => {
+          const name = window.prompt('请输入新群发任务包名称（留空自动命名）：', '');
+          if (name === null) return;
+          try {
+            const res = await api('/api/crm/broadcasts/campaigns', { method: 'POST', body: { name: name.trim() || undefined } });
+            showMsg(`已创建任务包「${res.campaign.name}」`);
+            await loadBroadcastMarks({ silent: true });
+            await loadBroadcastDashboard({ silent: true, selectId: res.campaign.id });
+          } catch (err) {
+            showMsg(err?.message || '新建任务包失败');
+          }
+        });
+      });
+
+      host.querySelectorAll('[data-bc-camp-filter]').forEach((b) => {
+        b.addEventListener('click', () => {
+          state.bcFilter = b.dataset.bcCampFilter;
+          renderBroadcastManager();
+        });
+      });
+
+      host.querySelectorAll('[data-bc-pick-camp]').forEach((b) => {
+        b.addEventListener('click', () => {
+          const cid = b.dataset.bcPickCamp;
+          if (!cid) return;
+          if (!isMasterView && window.WA_ROUTER?.push) {
+            window.WA_ROUTER.push(window.WA_ROUTER.build('agent.broadcast', { campaignId: cid }), { silent: true });
+          }
+          loadBroadcastCampaignDetail(cid);
+        });
+      });
+
+      host.querySelector('[data-bc-camp-file]')?.addEventListener('change', async (ev) => {
+        if (!camp || !camp.canEdit) return;
+        const files = [...(ev.target.files || [])];
+        ev.target.value = '';
+        const list = Array.isArray(state.bcWorkingAttachments) ? state.bcWorkingAttachments.slice() : (camp.attachments || []).slice();
+        for (const f of files) {
+          if (list.length >= 3) { showMsg('每个任务包最多上传 3 个附件'); break; }
+          try {
+            const att = await uploadBroadcastFile(f);
+            list.push(att);
+          } catch (err) {
+            showMsg(err?.message || `上传 ${f.name} 失败`);
+          }
+        }
+        state.bcWorkingAttachments = list;
+        try {
+          await saveCurrentCampaign({ silent: true });
+          await loadBroadcastCampaignDetail(camp.id, { silent: true });
+          showMsg('附件已上传并保存到任务包');
+        } catch (err) {
+          showMsg(err?.message || '保存附件失败');
+          renderBroadcastManager();
+        }
+      });
+
+      host.querySelectorAll('[data-bc-camp-att-rm]').forEach((b) => {
+        b.addEventListener('click', async () => {
+          if (!camp || !camp.canEdit) return;
+          const aid = b.dataset.bcCampAttRm;
+          state.bcWorkingAttachments = (state.bcWorkingAttachments || camp.attachments || []).filter((a) => a.id !== aid);
+          try {
+            await saveCurrentCampaign({ silent: true });
+            await loadBroadcastCampaignDetail(camp.id, { silent: true });
+          } catch (err) {
+            showMsg(err?.message || '移除附件失败');
+          }
+        });
+      });
+
+      host.querySelector('[data-bc-save-camp]')?.addEventListener('click', async () => {
+        try {
+          await saveCurrentCampaign({ silent: false });
+          await loadBroadcastDashboard({ silent: true, selectId: camp.id });
+        } catch (err) {
+          showMsg(err?.message || '保存配置失败');
+        }
+      });
+
+      host.querySelector('[data-bc-start-camp]')?.addEventListener('click', async (ev) => {
+        if (!camp) return;
+        const btn = ev.currentTarget;
+        btn.disabled = true;
+        try {
+          await saveCurrentCampaign({ silent: true });
+          await api(`/api/crm/broadcasts/campaigns/${encodeURIComponent(camp.id)}/start`, { method: 'POST', body: {} });
+          showMsg('群发事务任务包已启动，系统将按限频规则后台自动执行');
+          await loadBroadcastMarks({ silent: true });
+          await loadBroadcastDashboard({ silent: true, selectId: camp.id });
+        } catch (err) {
+          showMsg(err?.message || '启动群发任务失败');
+          btn.disabled = false;
+        }
+      });
+
+      host.querySelector('[data-bc-stop-camp]')?.addEventListener('click', async (ev) => {
+        if (!camp) return;
+        if (!window.confirm('确定终止该任务包吗？终止后已执行的客户标记会永久保留，剩余未执行客户与模板将重新开放编辑。')) return;
+        const btn = ev.currentTarget;
+        btn.disabled = true;
+        try {
+          await api(`/api/crm/broadcasts/campaigns/${encodeURIComponent(camp.id)}/stop`, { method: 'POST', body: {} });
+          showMsg('已终止任务包，现可重新编辑未执行客户');
+          await loadBroadcastMarks({ silent: true });
+          await loadBroadcastDashboard({ silent: true, selectId: camp.id });
+        } catch (err) {
+          showMsg(err?.message || '终止任务包失败');
+          btn.disabled = false;
+        }
+      });
+
+      host.querySelector('[data-bc-archive-camp]')?.addEventListener('click', async () => {
+        if (!camp) return;
+        if (!window.confirm('确定手动归档该任务包为只读记录吗？归档后不可再修改、删除或重启。')) return;
+        try {
+          await api(`/api/crm/broadcasts/campaigns/${encodeURIComponent(camp.id)}/archive`, { method: 'POST', body: {} });
+          showMsg('任务包已归档为只读记录');
+          await loadBroadcastMarks({ silent: true });
+          await loadBroadcastDashboard({ silent: true, selectId: camp.id });
+        } catch (err) {
+          showMsg(err?.message || '归档失败');
+        }
+      });
+
+      host.querySelector('[data-bc-delete-camp]')?.addEventListener('click', async () => {
+        if (!camp) return;
+        if (!window.confirm(`确定删除草稿任务包「${camp.name}」吗？（仅无执行记录的草稿可删除）`)) return;
+        try {
+          await api(`/api/crm/broadcasts/campaigns/${encodeURIComponent(camp.id)}`, { method: 'DELETE' });
+          state.bcSelectedCampaignId = '';
+          state.bcCampaignDetail = null;
+          showMsg('草稿任务包已删除');
+          await loadBroadcastMarks({ silent: true });
+          await loadBroadcastDashboard({ silent: true });
+        } catch (err) {
+          showMsg(err?.message || '删除草稿失败');
+        }
+      });
+
+      host.querySelectorAll('[data-bc-it-filter]').forEach((b) => {
+        b.addEventListener('click', () => {
+          state.bcItemFilter = b.dataset.bcItFilter;
+          renderBroadcastManager();
+        });
+      });
+
+      host.querySelectorAll('[data-bc-open-profile]').forEach((b) => {
+        b.addEventListener('click', () => openProfile(b.dataset.bcOpenProfile));
+      });
+
+      host.querySelectorAll('[data-bc-it-edit]').forEach((b) => {
+        b.addEventListener('click', () => {
+          const hit = allItems.find((x) => x.id === b.dataset.bcItEdit);
+          if (hit && camp) openBroadcastCustomItemModal(hit, camp, waResources);
+        });
+      });
+
+      host.querySelectorAll('[data-bc-it-rm]').forEach((b) => {
+        b.addEventListener('click', async () => {
+          const iid = b.dataset.bcItRm;
+          try {
+            await api(`/api/crm/broadcasts/items/${encodeURIComponent(iid)}`, { method: 'DELETE' });
+            showMsg('已从队列移除该客户');
+            await loadBroadcastMarks({ silent: true });
+            await loadBroadcastDashboard({ silent: true, selectId: camp?.id || '' });
+          } catch (err) {
+            showMsg(err?.message || '移除失败');
+          }
+        });
+      });
+    }
+  }
+
+  function mountMainBroadcasts(force = false) {
+    if (!state.ready) return;
+    const hosts = [...document.querySelectorAll('[data-crm2-main-broadcasts]')];
+    if (!hosts.length) {
+      syncBroadcastLivePolling();
+      return;
+    }
+    const needMount = force || hosts.some((h) => h.dataset.crm2BcMounted !== '1');
+    if (!needMount) return;
+    hosts.forEach((h) => { h.dataset.crm2BcMounted = '1'; });
+    const curRoute = window.WA_ROUTER?.current?.();
+    if (curRoute?.name === 'agent.broadcast' && curRoute.params?.campaignId) {
+      state.bcSelectedCampaignId = curRoute.params.campaignId;
+    }
+    loadBroadcastDashboard();
+  }
+
   // ---- Realtime WebSocket ----
   function connectWs() {
     if (!state.ready || state.ws) return;
@@ -9354,6 +10947,13 @@
           if (isSupervisorOrAdmin() && document.querySelector('[data-crm2-master-dashboard]')) {
             loadMasterAnalytics(state.analyticsRange, false);
           }
+        }
+        return;
+      }
+      if (msg.type === 'broadcast:updated') {
+        loadBroadcastMarks({ silent: false });
+        if (document.querySelector('[data-crm2-main-broadcasts]')) {
+          loadBroadcastDashboard({ silent: true, selectId: state.bcSelectedCampaignId || msg.campaignId || '' });
         }
         return;
       }
@@ -9421,9 +11021,11 @@
       ensureTopbarTodoPill();
       updateBellBadges();
       syncEmailSidebarBadges();
+      syncBroadcastSidebarBadge();
       mountMainCustomerList();
       mountMainFollowups();
       mountMainEmails();
+      mountMainBroadcasts();
       mountMasterDirectory();
       mountMasterRadarOwners();
       mountMasterDashboard();
@@ -9465,7 +11067,7 @@
       state.piiStatus = cfg.piiStatus || { masked: false, crossIsolated: false, bodyMasking: false, tempUnlockUntil: null, exempt: false };
       ensureTopbarTodoPill();
       observeMainViews();
-      await Promise.all([loadTodos(), loadNotifications('pending'), loadCustomers(false), loadEmailThreads({ silent: true })]);
+      await Promise.all([loadTodos(), loadNotifications('pending'), loadCustomers(false), loadEmailThreads({ silent: true }), loadBroadcastMarks({ silent: true })]);
       scheduleMainMounts();
       connectWs();
       setInterval(scheduleMainMounts, 2500);
@@ -10148,6 +11750,9 @@
     mountMasterRadar: mountMasterRadarOwners,
     mountMasterPii,
     mountEmails: mountMainEmails,
+    mountBroadcasts: mountMainBroadcasts,
+    enqueueFromChat,
+    enqueueCustomersToBroadcast,
     isPiiMasked,
     isCrossIsolated,
     toggleBellPopover,

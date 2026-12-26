@@ -86,6 +86,12 @@ function createCrmHubApi({ dir, site, apnsPush = null, options = {} }) {
     emailFetchImpl: options.emailFetchImpl,
     posterFetchImpl: options.posterFetchImpl,
     catalogFetchImpl: options.catalogFetchImpl,
+    broadcastWaDispatcher: options.broadcastWaDispatcher,
+    broadcastWaAccountsProvider: options.broadcastWaAccountsProvider,
+    broadcastWaHourlyLimit: options.broadcastWaHourlyLimit,
+    broadcastWaWindowMs: options.broadcastWaWindowMs,
+    broadcastNowFn: options.broadcastNowFn,
+    broadcastAutoKick: options.broadcastAutoKick !== undefined ? options.broadcastAutoKick : options.enableTimers !== false,
     onBroadcast: (customerId, payload) => {
       wsHub?.broadcastForCustomer(customerId, payload);
     },
@@ -239,6 +245,12 @@ function createCrmHubApi({ dir, site, apnsPush = null, options = {} }) {
   if (options.enableTimers !== false) {
     const todoTickMs = options.todoPollMs ?? 5000;
     timers.push(setInterval(() => { try { service.processDueCooldownTodos(); } catch {} }, todoTickMs));
+    const broadcastTickMs = options.broadcastPollMs ?? 15_000;
+    timers.push(setInterval(() => {
+      service.tickBroadcastQueue().catch((err) => {
+        console.error(`[crm-hub] scheduled broadcast tick failed: ${err?.message || String(err)}`);
+      });
+    }, broadcastTickMs));
     if (omsBaseUrl) {
       const runScheduledCatchUp = () => {
         service.catchUpFromOms().catch((err) => {
@@ -945,6 +957,84 @@ function createCrmHubApi({ dir, site, apnsPush = null, options = {} }) {
         return sendJson(res, 200, out);
       }
 
+      // Broadcast Management APIs (templates, transactional task packages, WA 10/hr quota, unlimited email, archive)
+      if (method === 'GET' && pathname === '/api/crm/broadcasts/dashboard') {
+        const out = await service.getBroadcastDashboard(user);
+        return sendJson(res, 200, { ok: true, ...out });
+      }
+      if (method === 'GET' && pathname === '/api/crm/broadcasts/marks') {
+        return sendJson(res, 200, { ok: true, ...service.getBroadcastCustomerMarks(user) });
+      }
+      if (method === 'GET' && pathname === '/api/crm/broadcasts/templates') {
+        return sendJson(res, 200, { ok: true, ...service.listBroadcastTemplates(user) });
+      }
+      if (method === 'POST' && pathname === '/api/crm/broadcasts/templates') {
+        const body = JSON.parse((await readRawBody(req)) || '{}');
+        return sendJson(res, 200, service.saveBroadcastTemplate(user, body));
+      }
+      const bcTplDelMatch = pathname.match(/^\/api\/crm\/broadcasts\/templates\/([^/]+)$/);
+      if (method === 'DELETE' && bcTplDelMatch) {
+        return sendJson(res, 200, service.deleteBroadcastTemplate(user, decodeURIComponent(bcTplDelMatch[1])));
+      }
+      if (method === 'POST' && pathname === '/api/crm/broadcasts/attachments') {
+        const body = JSON.parse((await readRawBody(req, 16 * 1024 * 1024)) || '{}');
+        return sendJson(res, 200, service.uploadBroadcastAttachment(user, body));
+      }
+      const bcAttMatch = pathname.match(/^\/api\/crm\/broadcasts\/attachments\/([^/]+)$/);
+      if (method === 'GET' && bcAttMatch) {
+        const att = service.getBroadcastAttachment(user, decodeURIComponent(bcAttMatch[1]));
+        const inline = urlObj.searchParams.get('inline') === '1' && att.isInlineSafeImage;
+        const asciiName = att.filename.replace(/[^\x20-\x7e]/g, '_').replace(/["\\]/g, '_');
+        res.writeHead(200, {
+          'Content-Type': att.contentType,
+          'Content-Length': att.sizeBytes,
+          'Content-Disposition': `${inline ? 'inline' : 'attachment'}; filename="${asciiName}"; filename*=UTF-8''${encodeURIComponent(att.filename)}`,
+          'Cache-Control': 'private, max-age=300',
+          ...SEC_HEADERS,
+        });
+        res.end(att.buffer);
+        return;
+      }
+      if (method === 'POST' && pathname === '/api/crm/broadcasts/campaigns') {
+        const body = JSON.parse((await readRawBody(req)) || '{}');
+        return sendJson(res, 200, service.createBroadcastCampaign(user, body));
+      }
+      if (method === 'POST' && pathname === '/api/crm/broadcasts/enqueue') {
+        const body = JSON.parse((await readRawBody(req)) || '{}');
+        return sendJson(res, 200, service.enqueueBroadcastCustomers(user, body));
+      }
+      const bcCampStartMatch = pathname.match(/^\/api\/crm\/broadcasts\/campaigns\/([^/]+)\/start$/);
+      if (method === 'POST' && bcCampStartMatch) {
+        return sendJson(res, 200, service.startBroadcastCampaign(user, decodeURIComponent(bcCampStartMatch[1])));
+      }
+      const bcCampStopMatch = pathname.match(/^\/api\/crm\/broadcasts\/campaigns\/([^/]+)\/stop$/);
+      if (method === 'POST' && bcCampStopMatch) {
+        return sendJson(res, 200, service.stopBroadcastCampaign(user, decodeURIComponent(bcCampStopMatch[1])));
+      }
+      const bcCampArchiveMatch = pathname.match(/^\/api\/crm\/broadcasts\/campaigns\/([^/]+)\/archive$/);
+      if (method === 'POST' && bcCampArchiveMatch) {
+        return sendJson(res, 200, service.archiveBroadcastCampaign(user, decodeURIComponent(bcCampArchiveMatch[1])));
+      }
+      const bcCampMatch = pathname.match(/^\/api\/crm\/broadcasts\/campaigns\/([^/]+)$/);
+      if (method === 'GET' && bcCampMatch) {
+        return sendJson(res, 200, { ok: true, ...service.getBroadcastCampaignDetail(user, decodeURIComponent(bcCampMatch[1])) });
+      }
+      if (method === 'PATCH' && bcCampMatch) {
+        const body = JSON.parse((await readRawBody(req)) || '{}');
+        return sendJson(res, 200, service.updateBroadcastCampaign(user, decodeURIComponent(bcCampMatch[1]), body));
+      }
+      if (method === 'DELETE' && bcCampMatch) {
+        return sendJson(res, 200, service.deleteBroadcastCampaign(user, decodeURIComponent(bcCampMatch[1])));
+      }
+      const bcItemMatch = pathname.match(/^\/api\/crm\/broadcasts\/items\/([^/]+)$/);
+      if (method === 'PATCH' && bcItemMatch) {
+        const body = JSON.parse((await readRawBody(req)) || '{}');
+        return sendJson(res, 200, service.updateBroadcastItem(user, decodeURIComponent(bcItemMatch[1]), body));
+      }
+      if (method === 'DELETE' && bcItemMatch) {
+        return sendJson(res, 200, service.removeBroadcastItem(user, decodeURIComponent(bcItemMatch[1])));
+      }
+
       const bindMatch = pathname.match(/^\/api\/crm\/users\/([^/]+)\/stores$/);
       if (method === 'POST' && bindMatch) {
         if (user.role !== 'admin') return sendJson(res, 403, { ok: false, error: 'forbidden' });
@@ -965,6 +1055,7 @@ function createCrmHubApi({ dir, site, apnsPush = null, options = {} }) {
   function close() {
     for (const t of timers) clearInterval(t);
     timers.length = 0;
+    try { service.closeBroadcast?.(); } catch {}
     try { wsHub?.close?.(); } catch {}
     try { db.close(); } catch {}
   }

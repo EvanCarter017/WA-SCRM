@@ -90,9 +90,10 @@ const SPA_ROUTE_PATTERNS = [
   /^\/(?:dashboard|numbers|chat-records|tags|tag-stats|materials|scripts|prices|ai|team|members)$/,
   /^\/inbox(?:\/[^/]+)?$/,
   /^\/emails(?:\/[^/]+)?$/,
+  /^\/broadcasts(?:\/[^/]+)?$/,
   /^\/customers(?:\/[^/]+)?$/,
   /^\/followups(?:\/(?:todo|closed|history))?$/,
-  /^\/master(?:\/(?:overview|inspect|directory|shared|materials|scripts|admin))?$/,
+  /^\/master(?:\/(?:overview|inspect|directory|shared|materials|scripts|broadcasts|admin))?$/,
   /^\/master\/sites\/[a-z0-9][a-z0-9-]*(?:\/chat\/[^/]+)?$/,
   /^\/tech(?:\/(?:ai|usage|ops|proxies|email|jumps|sso|system))?$/,
 ];
