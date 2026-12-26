@@ -817,6 +817,49 @@ function createCrmHubApi({ dir, site, apnsPush = null, options = {} }) {
         return sendJson(res, 200, service.removeEmailBlocklistEntry(user, bid));
       }
 
+      if (method === 'GET' && pathname === '/api/crm/emails/service') {
+        const serviceKey = urlObj.searchParams.get('serviceKey') || 'all';
+        const storeId = urlObj.searchParams.get('storeId') || '';
+        const unreadOnly = urlObj.searchParams.get('unreadOnly') === '1';
+        const q = urlObj.searchParams.get('q') || '';
+        const limit = Number(urlObj.searchParams.get('limit') || 80);
+        const offset = Number(urlObj.searchParams.get('offset') || 0);
+        return sendJson(res, 200, { ok: true, ...service.listServiceEmails(user, { serviceKey, storeId, unreadOnly, q, limit, offset }) });
+      }
+
+      const emailSvcReadMatch = pathname.match(/^\/api\/crm\/emails\/service\/([^/]+)\/read$/);
+      if (method === 'POST' && emailSvcReadMatch) {
+        const sid = decodeURIComponent(emailSvcReadMatch[1]);
+        const body = JSON.parse((await readRawBody(req)) || '{}');
+        return sendJson(res, 200, service.markServiceEmailRead(user, sid, { unread: Boolean(body?.unread) }));
+      }
+
+      const emailSvcItemMatch = pathname.match(/^\/api\/crm\/emails\/service\/([^/]+)$/);
+      if (method === 'GET' && emailSvcItemMatch) {
+        const sid = decodeURIComponent(emailSvcItemMatch[1]);
+        const markRead = urlObj.searchParams.get('markRead') !== '0';
+        return sendJson(res, 200, { ok: true, ...service.getServiceEmail(user, sid, { markRead }) });
+      }
+      if (method === 'DELETE' && emailSvcItemMatch) {
+        const sid = decodeURIComponent(emailSvcItemMatch[1]);
+        return sendJson(res, 200, service.deleteServiceEmail(user, sid));
+      }
+
+      if (method === 'POST' && pathname === '/api/crm/emails/service-rules') {
+        const body = JSON.parse((await readRawBody(req)) || '{}');
+        return sendJson(res, 200, service.addServiceMailRule(user, {
+          domain: typeof body?.domain === 'string' ? body.domain : '',
+          serviceLabel: typeof body?.serviceLabel === 'string' ? body.serviceLabel : '',
+          migrateExisting: body?.migrateExisting !== false,
+        }));
+      }
+
+      const emailSvcRuleDelMatch = pathname.match(/^\/api\/crm\/emails\/service-rules\/([^/]+)$/);
+      if (method === 'DELETE' && emailSvcRuleDelMatch) {
+        const rid = decodeURIComponent(emailSvcRuleDelMatch[1]);
+        return sendJson(res, 200, service.removeServiceMailRule(user, rid));
+      }
+
       const emailThreadMatch = pathname.match(/^\/api\/crm\/emails\/threads\/([^/]+)$/);
       if (method === 'GET' && emailThreadMatch) {
         const tid = decodeURIComponent(emailThreadMatch[1]);

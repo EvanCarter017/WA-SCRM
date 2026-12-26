@@ -82,6 +82,116 @@ function createCrmEmailService({ db, dataDir = '', helpers = {}, defaultFetchImp
     return [];
   }
 
+  const SERVICE_RULES_SEEDED_KEY = 'service_mail_rules_seeded_v1';
+  const SERVICE_MIGRATED_KEY = 'service_mail_migrated_v1';
+
+  function ensureDefaultServiceMailRules() {
+    try {
+      const seeded = db.prepare(`SELECT value FROM crm_sync_state WHERE key = ?`).get(SERVICE_RULES_SEEDED_KEY);
+      if (seeded) return;
+      const nowIso = new Date().toISOString();
+      withTransaction(db, () => {
+        const ins = db.prepare(`
+          INSERT OR IGNORE INTO crm_email_service_rules(id, domain, service_key, service_label, is_builtin, actor, created_at)
+          VALUES (?, ?, ?, ?, 1, 'system', ?)
+        `);
+        for (const r of crmEmail.DEFAULT_SERVICE_MAIL_RULES) {
+          ins.run(`svcr_${r.serviceKey}_${r.domain.replace(/[^a-z0-9]+/g, '_')}`, r.domain, r.serviceKey, r.serviceLabel, nowIso);
+        }
+        db.prepare(`
+          INSERT OR REPLACE INTO crm_sync_state(key, value, updated_at)
+          VALUES (?, '1', ?)
+        `).run(SERVICE_RULES_SEEDED_KEY, nowIso);
+      });
+    } catch {
+      // Read-only DB handles fall back gracefully to in-memory defaults
+    }
+  }
+
+  function listActiveServiceMailRules() {
+    ensureDefaultServiceMailRules();
+    try {
+      const rows = db.prepare(`
+        SELECT id, domain, service_key, service_label, is_builtin, actor, created_at
+        FROM crm_email_service_rules
+        ORDER BY is_builtin DESC, service_label ASC, domain ASC
+      `).all();
+      if (rows.length > 0) {
+        return rows.map((r) => ({
+          id: r.id,
+          domain: r.domain,
+          serviceKey: r.service_key,
+          serviceLabel: r.service_label,
+          isBuiltin: Boolean(r.is_builtin),
+          actor: r.actor || 'system',
+          createdAt: r.created_at,
+        }));
+      }
+      const seeded = db.prepare(`SELECT value FROM crm_sync_state WHERE key = ?`).get(SERVICE_RULES_SEEDED_KEY);
+      if (seeded) return [];
+    } catch {}
+    return crmEmail.DEFAULT_SERVICE_MAIL_RULES.map((r) => ({
+      id: `svcr_${r.serviceKey}_${r.domain.replace(/[^a-z0-9]+/g, '_')}`,
+      domain: r.domain,
+      serviceKey: r.serviceKey,
+      serviceLabel: r.serviceLabel,
+      isBuiltin: true,
+      actor: 'system',
+      createdAt: '',
+    }));
+  }
+
+  function formatServiceEmailRow(r, { includeBodies = false } = {}) {
+    if (!r) return null;
+    const base = {
+      id: r.id,
+      storeId: r.store_id || '',
+      storeDomain: r.store_domain || '',
+      serviceKey: r.service_key || 'custom',
+      serviceLabel: r.service_label || r.service_key || '工具邮件',
+      fromEmail: r.from_email || '',
+      replyTo: r.reply_to || '',
+      fromName: r.from_name || '',
+      toEmail: r.to_email || '',
+      subject: r.subject || '(No Subject)',
+      snippet: r.snippet || '',
+      unread: Boolean(r.unread),
+      hasHtml: Boolean(r.html_body && String(r.html_body).trim()),
+      occurredAt: r.occurred_at,
+      createdAt: r.created_at,
+    };
+    if (includeBodies) {
+      base.textBody = r.text_body || '';
+      base.htmlBody = r.html_body || '';
+      base.rfcMessageId = r.rfc_message_id || '';
+    }
+    return base;
+  }
+
+  function getScopedServiceCounts(boundStores) {
+    try {
+      if (Array.isArray(boundStores)) {
+        if (!boundStores.length) return { total: 0, unread: 0 };
+        const ph = boundStores.map(() => '?').join(', ');
+        const row = db.prepare(`
+          SELECT COUNT(*) AS total,
+                 SUM(CASE WHEN unread = 1 THEN 1 ELSE 0 END) AS unread
+          FROM crm_email_service_messages
+          WHERE store_id IN (${ph})
+        `).get(...boundStores);
+        return { total: Number(row?.total || 0), unread: Number(row?.unread || 0) };
+      }
+      const row = db.prepare(`
+        SELECT COUNT(*) AS total,
+               SUM(CASE WHEN unread = 1 THEN 1 ELSE 0 END) AS unread
+        FROM crm_email_service_messages
+      `).get();
+      return { total: Number(row?.total || 0), unread: Number(row?.unread || 0) };
+    } catch {
+      return { total: 0, unread: 0 };
+    }
+  }
+
   function isEmailSuppressed(emailRaw, storeId = '') {
     const email = normalizeEmail(emailRaw);
     if (!email) return null;
@@ -525,6 +635,11 @@ function createCrmEmailService({ db, dataDir = '', helpers = {}, defaultFetchImp
             db.prepare(`INSERT OR IGNORE INTO crm_processed_events(event_id, source, event_type, received_at) VALUES (?, 'email_worker', 'email.inbound', ?)`).run(eventId, nowIso);
             return { ok: true, duplicate: true, eventId, messageId: dupMsg.id, threadId: dupMsg.thread_id, customerId: dupMsg.customer_id };
           }
+          const dupSvc = db.prepare(`SELECT id, service_key, store_id FROM crm_email_service_messages WHERE LOWER(rfc_message_id) = LOWER(?) LIMIT 1`).get(rfcMessageId);
+          if (dupSvc) {
+            db.prepare(`INSERT OR IGNORE INTO crm_processed_events(event_id, source, event_type, received_at) VALUES (?, 'email_worker', 'email.inbound.service', ?)`).run(eventId, nowIso);
+            return { ok: true, duplicate: true, serviceRouted: true, eventId, serviceMessageId: dupSvc.id, serviceKey: dupSvc.service_key, storeId: dupSvc.store_id };
+          }
         }
 
         // 2. Match existing thread by In-Reply-To / References BEFORE anti-spam (replies to our threads are always whitelisted)
@@ -539,6 +654,55 @@ function createCrmEmailService({ db, dataDir = '', helpers = {}, defaultFetchImp
           `).get(...refLow);
           if (hitMsg?.thread_id) {
             existingThread = db.prepare(`SELECT * FROM crm_email_threads WHERE id = ?`).get(hitMsg.thread_id) || null;
+          }
+        }
+
+        // 2.2 Non-customer third-party SaaS / tool service mail router (Outscraper, Apollo, MillionVerifier, custom rules).
+        // Physically isolated from crm_customers, crm_email_threads, crm_todos, and customer bell notifications.
+        if (!isHardBounce && !existingThread) {
+          const svcSenderEmails = [rawFromEmail, rawReplyTo, fromEmail].filter(Boolean);
+          const svcRules = listActiveServiceMailRules();
+          const svcHit = crmEmail.matchServiceMailRule(svcSenderEmails, svcRules);
+          if (svcHit && !isVerifiedExistingCustomer(svcSenderEmails)) {
+            const svcMsgId = `esvc_${crypto.randomBytes(12).toString('hex')}`;
+            db.prepare(`INSERT INTO crm_processed_events(event_id, source, event_type, received_at) VALUES (?, 'email_worker', 'email.inbound.service', ?)`).run(eventId, nowIso);
+            db.prepare(`
+              INSERT INTO crm_email_service_messages(
+                id, event_id, store_id, store_domain, service_key, service_label,
+                from_email, reply_to, from_name, to_email, subject, rfc_message_id,
+                text_body, html_body, snippet, unread, occurred_at, created_at
+              ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
+            `).run(
+              svcMsgId,
+              eventId,
+              matchedStore.storeId || '',
+              matchedStore.storeDomain || '',
+              svcHit.serviceKey,
+              svcHit.serviceLabel,
+              rawFromEmail || fromEmail || '',
+              rawReplyTo || '',
+              fromName || '',
+              toEmail || '',
+              subject,
+              rfcMessageId || '',
+              textBody,
+              htmlBody,
+              snippet,
+              occurredAt,
+              nowIso
+            );
+            return {
+              ok: true,
+              duplicate: false,
+              serviceRouted: true,
+              serviceMessageId: svcMsgId,
+              serviceKey: svcHit.serviceKey,
+              serviceLabel: svcHit.serviceLabel,
+              storeId: matchedStore.storeId || '',
+              storeDomain: matchedStore.storeDomain || '',
+              subject,
+              eventId,
+            };
           }
         }
 
@@ -878,6 +1042,27 @@ function createCrmEmailService({ db, dataDir = '', helpers = {}, defaultFetchImp
       console.log(`email inbound blocked category=${outcome.category || 'phishing'} rule=${outcome.ruleCode || 'unknown'} store=${matchedStore.storeId || '-'}`);
       return outcome;
     }
+    if (outcome && outcome.serviceRouted) {
+      if (!outcome.duplicate) {
+        const targetOwners = typeof resolveStoreNotificationTargets === 'function'
+          ? resolveStoreNotificationTargets(outcome.storeId, outcome.storeDomain, '')
+          : [];
+        onNotify(
+          { targetOwners },
+          {
+            type: 'email:service_received',
+            id: outcome.serviceMessageId,
+            storeId: outcome.storeId,
+            storeDomain: outcome.storeDomain,
+            serviceKey: outcome.serviceKey,
+            serviceLabel: outcome.serviceLabel,
+            subject: outcome.subject,
+          }
+        );
+        console.log(`email inbound service_routed service=${outcome.serviceKey || 'custom'} store=${outcome.storeId || '-'}`);
+      }
+      return outcome;
+    }
     if (outcome && !outcome.duplicate && outcome.customerId) {
       onBroadcast(outcome.customerId, {
         type: 'email:inbound',
@@ -926,7 +1111,18 @@ function createCrmEmailService({ db, dataDir = '', helpers = {}, defaultFetchImp
       return suppList.find((s) => s.email === e && (s.storeId === sid || s.storeId === '')) || null;
     };
 
-    const counts = { all: 0, awaiting: 0, unread: 0, unreadMessages: 0, sent: 0, suppressed: 0, blocked: 0 };
+    const svcCounts = getScopedServiceCounts(Array.isArray(boundStores) ? boundStores : null);
+    const counts = {
+      all: 0,
+      awaiting: 0,
+      unread: 0,
+      unreadMessages: 0,
+      sent: 0,
+      suppressed: 0,
+      blocked: 0,
+      serviceTotal: svcCounts.total,
+      serviceUnread: svcCounts.unread,
+    };
     if (boundSet) {
       const bArr = Array.from(boundSet);
       if (bArr.length) {
@@ -1412,6 +1608,339 @@ function createCrmEmailService({ db, dataDir = '', helpers = {}, defaultFetchImp
     if (!cleanId) throw Object.assign(new Error('缺少黑名单 ID'), { status: 400 });
     const ch = db.prepare(`DELETE FROM crm_email_blocklist WHERE id = ?`).run(cleanId).changes;
     return { ok: true, id: cleanId, removed: ch > 0 };
+  }
+
+  function migrateExistingServiceEmails({ domains = null } = {}) {
+    const allRules = listActiveServiceMailRules();
+    const activeRules = Array.isArray(domains) && domains.length
+      ? allRules.filter((r) => domains.includes(r.domain))
+      : allRules;
+    if (!activeRules.length) {
+      return { ok: true, migratedMessages: 0, removedThreads: 0, purgedCustomers: 0, customerIds: [] };
+    }
+
+    const threadRows = db.prepare(`SELECT * FROM crm_email_threads ORDER BY last_message_at DESC`).all();
+    const matchedThreads = [];
+    for (const th of threadRows) {
+      const msgs = db.prepare(`SELECT * FROM crm_email_messages WHERE thread_id = ? ORDER BY occurred_at ASC`).all(th.id);
+      if (msgs.some((m) => m.direction === 'outbound')) continue;
+      const addrSet = new Set();
+      if (normalizeEmail(th.customer_email)) addrSet.add(normalizeEmail(th.customer_email));
+      for (const m of msgs) {
+        if (normalizeEmail(m.from_email)) addrSet.add(normalizeEmail(m.from_email));
+        if (normalizeEmail(m.reply_to)) addrSet.add(normalizeEmail(m.reply_to));
+      }
+      const hit = crmEmail.matchServiceMailRule(Array.from(addrSet), activeRules);
+      if (!hit) continue;
+      matchedThreads.push({ th, msgs, hit });
+    }
+    if (!matchedThreads.length) {
+      return { ok: true, migratedMessages: 0, removedThreads: 0, purgedCustomers: 0, customerIds: [] };
+    }
+
+    const nowIso = new Date().toISOString();
+    const allStorageKeys = [];
+    const purgedCustomerIds = [];
+    const affectedStoreIds = new Set();
+    let migratedMessages = 0;
+    let removedThreads = 0;
+
+    withTransaction(db, () => {
+      const candidateRoots = new Set();
+      for (const { th, msgs, hit } of matchedThreads) {
+        const { rootId, memberIds } = resolveCluster(th.customer_id);
+        const ph = memberIds.map(() => '?').join(', ');
+        // Strict guard: never sweep emails belonging to a real customer with orders, WA, footprints, phone, or non-D tier
+        const hasNonD = Boolean(db.prepare(`SELECT 1 FROM crm_customers WHERE id IN (${ph}) AND tier <> 'D' LIMIT 1`).get(...memberIds));
+        const orderCnt = Number(db.prepare(`SELECT COUNT(*) AS n FROM scrm_orders_mirror WHERE customer_id IN (${ph})`).get(...memberIds)?.n || 0);
+        const legacyOrdCnt = Number(db.prepare(`SELECT COUNT(*) AS n FROM legacy_manual_orders WHERE customer_id IN (${ph})`).get(...memberIds)?.n || 0);
+        const fpCnt = Number(db.prepare(`SELECT COUNT(*) AS n FROM crm_customer_fingerprints WHERE customer_id IN (${ph})`).get(...memberIds)?.n || 0);
+        const waCnt = Number(db.prepare(`SELECT COUNT(*) AS n FROM crm_wa_touchpoints WHERE customer_id IN (${ph})`).get(...memberIds)?.n || 0);
+        const phoneCnt = Number(db.prepare(`SELECT COUNT(*) AS n FROM crm_customer_identities WHERE customer_id IN (${ph}) AND kind = 'phone'`).get(...memberIds)?.n || 0);
+        const outCnt = Number(db.prepare(`SELECT COUNT(*) AS n FROM crm_email_messages WHERE customer_id IN (${ph}) AND direction = 'outbound'`).get(...memberIds)?.n || 0);
+        if (hasNonD || orderCnt > 0 || legacyOrdCnt > 0 || fpCnt > 0 || waCnt > 0 || phoneCnt > 0 || outCnt > 0) {
+          continue;
+        }
+
+        for (const m of msgs) {
+          const rfc = String(m.rfc_message_id || '').trim();
+          const evKey = `migrated_emsg_${m.id}`;
+          const dup = rfc
+            ? db.prepare(`SELECT id FROM crm_email_service_messages WHERE LOWER(rfc_message_id) = LOWER(?) OR event_id = ? LIMIT 1`).get(rfc, evKey)
+            : db.prepare(`SELECT id FROM crm_email_service_messages WHERE event_id = ? LIMIT 1`).get(evKey);
+          if (!dup) {
+            const svcMsgId = `esvc_${crypto.randomBytes(12).toString('hex')}`;
+            db.prepare(`
+              INSERT INTO crm_email_service_messages(
+                id, event_id, store_id, store_domain, service_key, service_label,
+                from_email, reply_to, from_name, to_email, subject, rfc_message_id,
+                text_body, html_body, snippet, unread, occurred_at, created_at
+              ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            `).run(
+              svcMsgId,
+              evKey,
+              th.store_id || m.store_id || '',
+              th.store_domain || '',
+              hit.serviceKey,
+              hit.serviceLabel,
+              m.from_email || th.customer_email || '',
+              m.reply_to || '',
+              m.from_name || '',
+              m.to_email || th.last_to_email || '',
+              m.subject || th.subject || '(No Subject)',
+              rfc,
+              m.text_body || '',
+              m.html_body || '',
+              m.snippet || th.last_snippet || '',
+              th.unread_count > 0 ? 1 : 0,
+              m.occurred_at || th.last_message_at || nowIso,
+              m.created_at || nowIso
+            );
+            migratedMessages += 1;
+            if (th.store_id) affectedStoreIds.add(th.store_id);
+          }
+        }
+
+        const likePattern = `%"threadId":"${th.id}"%`;
+        const skRows = db.prepare(`SELECT storage_key FROM crm_email_attachments WHERE thread_id = ? AND storage_key <> ''`).all(th.id);
+        for (const r of skRows) allStorageKeys.push(r.storage_key);
+        db.prepare(`DELETE FROM crm_email_attachments WHERE thread_id = ?`).run(th.id);
+        db.prepare(`DELETE FROM crm_email_messages WHERE thread_id = ?`).run(th.id);
+        db.prepare(`DELETE FROM crm_email_threads WHERE id = ?`).run(th.id);
+        db.prepare(`DELETE FROM crm_timeline_events WHERE category IN ('email_inbound', 'email_outbound') AND customer_id IN (${ph}) AND meta_json LIKE ?`).run(...memberIds, likePattern);
+        db.prepare(`DELETE FROM crm_todos WHERE kind = 'email_reply' AND ref_checkout_id = ?`).run(th.id);
+        db.prepare(`DELETE FROM crm_notifications WHERE kind = 'email_inbound' AND payload_json LIKE ?`).run(likePattern);
+        removedThreads += 1;
+        candidateRoots.add(rootId);
+      }
+
+      for (const rootId of candidateRoots) {
+        const { memberIds } = resolveCluster(rootId);
+        if (!memberIds.length) continue;
+        const ph = memberIds.map(() => '?').join(', ');
+        const remThreads = Number(db.prepare(`SELECT COUNT(*) AS n FROM crm_email_threads WHERE customer_id IN (${ph})`).get(...memberIds)?.n || 0);
+        if (remThreads > 0) continue;
+        db.prepare(`DELETE FROM crm_notifications WHERE customer_id IN (${ph})`).run(...memberIds);
+        db.prepare(`DELETE FROM crm_tier_events WHERE customer_id IN (${ph})`).run(...memberIds);
+        db.prepare(`DELETE FROM crm_customer_agent_profiles WHERE customer_id IN (${ph})`).run(...memberIds);
+        db.prepare(`DELETE FROM crm_customer_collaborators WHERE customer_id IN (${ph})`).run(...memberIds);
+        db.prepare(`DELETE FROM crm_revisit_throttle WHERE customer_id IN (${ph})`).run(...memberIds);
+        db.prepare(`DELETE FROM crm_identity_links WHERE primary_customer_id IN (${ph}) OR linked_customer_id IN (${ph})`).run(...memberIds, ...memberIds);
+        db.prepare(`DELETE FROM crm_todos WHERE customer_id IN (${ph})`).run(...memberIds);
+        db.prepare(`DELETE FROM crm_timeline_events WHERE customer_id IN (${ph})`).run(...memberIds);
+        db.prepare(`DELETE FROM crm_store_touchpoints WHERE customer_id IN (${ph})`).run(...memberIds);
+        db.prepare(`DELETE FROM crm_customer_identities WHERE customer_id IN (${ph})`).run(...memberIds);
+        db.prepare(`DELETE FROM crm_customers WHERE id IN (${ph})`).run(...memberIds);
+        purgedCustomerIds.push(rootId);
+      }
+    });
+
+    if (dataDir && allStorageKeys.length) {
+      for (const sk of allStorageKeys) {
+        try { crmEmail.deleteAttachmentBuffer(dataDir, sk); } catch {}
+      }
+    }
+    for (const cid of purgedCustomerIds) {
+      onBroadcast(cid, { type: 'customer:deleted', customerId: cid });
+    }
+    if (migratedMessages > 0) {
+      const targetOwners = [];
+      for (const sid of affectedStoreIds) {
+        if (typeof resolveStoreNotificationTargets === 'function') {
+          for (const t of resolveStoreNotificationTargets(sid, '', '')) targetOwners.push(t);
+        }
+      }
+      onNotify({ targetOwners: Array.from(new Set(targetOwners)) }, { type: 'email:service_received', migratedMessages });
+    }
+    return {
+      ok: true,
+      migratedMessages,
+      removedThreads,
+      purgedCustomers: purgedCustomerIds.length,
+      customerIds: purgedCustomerIds,
+    };
+  }
+
+  function runServiceMailAutoMigration() {
+    ensureDefaultServiceMailRules();
+    const done = db.prepare(`SELECT value FROM crm_sync_state WHERE key = ?`).get(SERVICE_MIGRATED_KEY);
+    if (done) return { skipped: true };
+    const res = migrateExistingServiceEmails();
+    const nowIso = new Date().toISOString();
+    db.prepare(`
+      INSERT OR REPLACE INTO crm_sync_state(key, value, updated_at)
+      VALUES (?, ?, ?)
+    `).run(SERVICE_MIGRATED_KEY, JSON.stringify({ migratedMessages: res.migratedMessages, purgedCustomers: res.purgedCustomers, at: nowIso }), nowIso);
+    return res;
+  }
+
+  function assertServiceEmailAccess(user, row) {
+    if (!user || user.role === 'tech') throw Object.assign(new Error('Forbidden'), { status: 403 });
+    const boundStores = getUserBoundStoreIds(user);
+    if (Array.isArray(boundStores) && !boundStores.includes(row.store_id)) {
+      throw Object.assign(new Error('Forbidden'), { status: 403 });
+    }
+  }
+
+  function listServiceEmails(user, { serviceKey = 'all', storeId = '', unreadOnly = false, q = '', limit = 80, offset = 0 } = {}) {
+    if (!user || user.role === 'tech') throw Object.assign(new Error('Forbidden'), { status: 403 });
+    const rules = listActiveServiceMailRules();
+    const boundStores = getUserBoundStoreIds(user);
+    const cleanSvc = String(serviceKey || 'all').trim().toLowerCase();
+    const cleanStore = String(storeId || '').trim().toLowerCase();
+    const cleanQ = String(q || '').trim().toLowerCase();
+    const cap = Math.max(1, Math.min(200, Number(limit) || 80));
+    const skip = Math.max(0, Number(offset) || 0);
+
+    let rows = [];
+    if (Array.isArray(boundStores)) {
+      if (boundStores.length) {
+        const ph = boundStores.map(() => '?').join(', ');
+        rows = db.prepare(`
+          SELECT * FROM crm_email_service_messages
+          WHERE store_id IN (${ph})
+          ORDER BY occurred_at DESC, created_at DESC
+          LIMIT 500
+        `).all(...boundStores);
+      }
+    } else {
+      rows = db.prepare(`
+        SELECT * FROM crm_email_service_messages
+        ORDER BY occurred_at DESC, created_at DESC
+        LIMIT 500
+      `).all();
+    }
+
+    const bySvcMap = new Map();
+    for (const r of rules) {
+      if (!bySvcMap.has(r.serviceKey)) {
+        bySvcMap.set(r.serviceKey, { key: r.serviceKey, label: r.serviceLabel, total: 0, unread: 0 });
+      }
+    }
+    const counts = { all: 0, unread: 0, byService: [] };
+    const matched = [];
+    for (const r of rows) {
+      if (cleanStore && cleanStore !== 'all' && String(r.store_id || '').toLowerCase() !== cleanStore) continue;
+      const sk = String(r.service_key || 'custom').toLowerCase();
+      const sl = r.service_label || sk;
+      if (!bySvcMap.has(sk)) bySvcMap.set(sk, { key: sk, label: sl, total: 0, unread: 0 });
+      const bucket = bySvcMap.get(sk);
+      bucket.total += 1;
+      counts.all += 1;
+      if (r.unread) {
+        bucket.unread += 1;
+        counts.unread += 1;
+      }
+      if (cleanSvc && cleanSvc !== 'all' && sk !== cleanSvc) continue;
+      if (unreadOnly && !r.unread) continue;
+      if (cleanQ) {
+        const hay = `${r.service_label} ${r.from_name} ${r.from_email} ${r.to_email} ${r.subject} ${r.snippet} ${r.store_domain}`.toLowerCase();
+        if (!hay.includes(cleanQ)) continue;
+      }
+      matched.push(formatServiceEmailRow(r, { includeBodies: false }));
+    }
+    counts.byService = Array.from(bySvcMap.values());
+    const storeMeta = buildAvailableChannelsForUser(user, []);
+    return {
+      items: matched.slice(skip, skip + cap),
+      total: matched.length,
+      counts,
+      rules,
+      availableChannels: storeMeta.channels,
+    };
+  }
+
+  function getServiceEmail(user, id, { markRead = true } = {}) {
+    if (!user || user.role === 'tech') throw Object.assign(new Error('Forbidden'), { status: 403 });
+    const cleanId = String(id || '').trim();
+    const row = db.prepare(`SELECT * FROM crm_email_service_messages WHERE id = ?`).get(cleanId);
+    if (!row) throw Object.assign(new Error('工具邮件不存在'), { status: 404, code: 'NOT_FOUND' });
+    assertServiceEmailAccess(user, row);
+    let effective = row;
+    if (markRead && row.unread) {
+      try {
+        db.prepare(`UPDATE crm_email_service_messages SET unread = 0 WHERE id = ?`).run(cleanId);
+        effective = { ...row, unread: 0 };
+      } catch {}
+    }
+    return { item: formatServiceEmailRow(effective, { includeBodies: true }) };
+  }
+
+  function markServiceEmailRead(user, id, { unread = false } = {}) {
+    if (!user || user.role === 'tech') throw Object.assign(new Error('Forbidden'), { status: 403 });
+    const cleanId = String(id || '').trim();
+    const row = db.prepare(`SELECT * FROM crm_email_service_messages WHERE id = ?`).get(cleanId);
+    if (!row) throw Object.assign(new Error('工具邮件不存在'), { status: 404, code: 'NOT_FOUND' });
+    assertServiceEmailAccess(user, row);
+    const nextVal = unread ? 1 : 0;
+    db.prepare(`UPDATE crm_email_service_messages SET unread = ? WHERE id = ?`).run(nextVal, cleanId);
+    return { ok: true, id: cleanId, unread: Boolean(nextVal) };
+  }
+
+  function deleteServiceEmail(user, id) {
+    if (!user || user.role === 'tech' || user.role === 'supervisor') {
+      throw Object.assign(new Error('当前角色无权删除工具邮件'), { status: 403, code: 'FORBIDDEN' });
+    }
+    const cleanId = String(id || '').trim();
+    const row = db.prepare(`SELECT * FROM crm_email_service_messages WHERE id = ?`).get(cleanId);
+    if (!row) throw Object.assign(new Error('工具邮件不存在'), { status: 404, code: 'NOT_FOUND' });
+    assertServiceEmailAccess(user, row);
+    db.prepare(`DELETE FROM crm_email_service_messages WHERE id = ?`).run(cleanId);
+    return { ok: true, deleted: true, id: cleanId };
+  }
+
+  function addServiceMailRule(user, { domain = '', serviceLabel = '', migrateExisting = true } = {}) {
+    if (!user || user.role === 'tech' || user.role === 'supervisor') {
+      throw Object.assign(new Error('当前角色无权修改工具分流域名'), { status: 403, code: 'FORBIDDEN' });
+    }
+    const normDom = crmEmail.normalizeServiceDomain(domain);
+    if (!normDom) {
+      throw Object.assign(new Error('请输入有效的发件域名（例如 stripe.com 或 mail.apollo.io）'), { status: 400, code: 'INVALID_DOMAIN' });
+    }
+    if (crmEmail.PUBLIC_EMAIL_DOMAINS.has(normDom)) {
+      throw Object.assign(new Error(`公共个人邮箱域名（${normDom}）不可设为工具服务分流域，以免误分流真实客户`), { status: 400, code: 'PUBLIC_DOMAIN_FORBIDDEN' });
+    }
+    ensureDefaultServiceMailRules();
+    const meta = crmEmail.deriveServiceMetaFromDomain(normDom, serviceLabel);
+    const nowIso = new Date().toISOString();
+    const actor = String(user.username || user.name || 'agent');
+    const ruleId = `svcr_${crypto.randomBytes(8).toString('hex')}`;
+    db.prepare(`
+      INSERT INTO crm_email_service_rules(id, domain, service_key, service_label, is_builtin, actor, created_at)
+      VALUES (?, ?, ?, ?, 0, ?, ?)
+      ON CONFLICT(domain) DO UPDATE SET
+        service_key = excluded.service_key,
+        service_label = excluded.service_label,
+        actor = excluded.actor
+    `).run(ruleId, normDom, meta.serviceKey, meta.serviceLabel, actor, nowIso);
+    const saved = db.prepare(`SELECT * FROM crm_email_service_rules WHERE domain = ?`).get(normDom);
+    const mig = migrateExisting !== false ? migrateExistingServiceEmails({ domains: [normDom] }) : { migratedMessages: 0, purgedCustomers: 0 };
+    return {
+      ok: true,
+      rule: {
+        id: saved.id,
+        domain: saved.domain,
+        serviceKey: saved.service_key,
+        serviceLabel: saved.service_label,
+        isBuiltin: Boolean(saved.is_builtin),
+        actor: saved.actor,
+        createdAt: saved.created_at,
+      },
+      rules: listActiveServiceMailRules(),
+      migratedMessages: mig.migratedMessages || 0,
+      purgedCustomers: mig.purgedCustomers || 0,
+    };
+  }
+
+  function removeServiceMailRule(user, id) {
+    if (!user || user.role === 'tech' || user.role === 'supervisor') {
+      throw Object.assign(new Error('当前角色无权删除工具分流域名'), { status: 403, code: 'FORBIDDEN' });
+    }
+    const cleanId = String(id || '').trim();
+    if (!cleanId) throw Object.assign(new Error('缺少分流规则 ID'), { status: 400 });
+    ensureDefaultServiceMailRules();
+    const ch = db.prepare(`DELETE FROM crm_email_service_rules WHERE id = ?`).run(cleanId).changes;
+    return { ok: true, id: cleanId, removed: ch > 0, rules: listActiveServiceMailRules() };
   }
 
   async function sendCustomerEmail(user, customerId, input = {}, { fetchImpl = defaultFetchImpl } = {}) {
@@ -2092,6 +2621,14 @@ function createCrmEmailService({ db, dataDir = '', helpers = {}, defaultFetchImp
     markEmailThreadAsSpam,
     listBlockedEmails,
     removeEmailBlocklistEntry,
+    listServiceEmails,
+    getServiceEmail,
+    markServiceEmailRead,
+    deleteServiceEmail,
+    addServiceMailRule,
+    removeServiceMailRule,
+    migrateExistingServiceEmails,
+    runServiceMailAutoMigration,
     sendCustomerEmail,
     translateEmailMessage,
     translateEmailThreadSubject,

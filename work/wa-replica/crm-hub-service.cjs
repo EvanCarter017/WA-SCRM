@@ -7614,6 +7614,7 @@ function createCrmHubService(db, opts = {}) {
     try { runMergeLaomaoToGuanghui(); } catch {}
     try { runTeamAssetMigration(); } catch {}
     try { runAbandonedRecoveryBackfill(); } catch {}
+    try { emailService.runServiceMailAutoMigration(); } catch {}
   }
 
   function getViewerPiiStatus(user) {
@@ -8169,6 +8170,14 @@ function createCrmHubService(db, opts = {}) {
     markEmailThreadAsSpam: emailService.markEmailThreadAsSpam,
     listBlockedEmails: emailService.listBlockedEmails,
     removeEmailBlocklistEntry: emailService.removeEmailBlocklistEntry,
+    listServiceEmails: emailService.listServiceEmails,
+    getServiceEmail: emailService.getServiceEmail,
+    markServiceEmailRead: emailService.markServiceEmailRead,
+    deleteServiceEmail: emailService.deleteServiceEmail,
+    addServiceMailRule: emailService.addServiceMailRule,
+    removeServiceMailRule: emailService.removeServiceMailRule,
+    migrateExistingServiceEmails: emailService.migrateExistingServiceEmails,
+    runServiceMailAutoMigration: emailService.runServiceMailAutoMigration,
     sendCustomerEmail: emailService.sendCustomerEmail,
     translateEmailMessage: emailService.translateEmailMessage,
     translateEmailThreadSubject: emailService.translateEmailThreadSubject,

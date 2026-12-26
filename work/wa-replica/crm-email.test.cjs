@@ -1378,3 +1378,145 @@ test('email subject AI translation: thread translate-subject, message cache reus
     cleanupDir(dir);
   }
 });
+
+test('service mail isolation: Outscraper/Apollo/MillionVerifier bypass crm_customers/todos/bell, support store-scoped reading/OTP/custom rules & lossless legacy migration', async () => {
+  const dir = makeTempDir();
+  let srv;
+  try {
+    srv = await startTestServer(dir);
+    await srv.site.auth.createUser({ username: 'admin', password: 'AdminPass123!', name: '主管', role: 'admin', mustChange: false });
+    await srv.site.auth.createUser({ username: 'tech', password: 'TechPass123!', name: '运维', role: 'tech', mustChange: false });
+    await srv.site.auth.createUser({ username: 'mango', password: 'MangoPass123!', name: '芒果', role: 'agent', site: 'mango', mustChange: false });
+    await srv.site.auth.createUser({ username: 'lijun', password: 'LijunPass123!', name: '李军', role: 'agent', site: 'lijun', mustChange: false });
+    srv.hub.service.setUserBoundStoreIds('mango', ['s0010']);
+    srv.hub.service.setUserBoundStoreIds('lijun', ['s0006']);
+
+    const adminCookie = await loginCookie(srv.base, 'admin', 'AdminPass123!');
+    const techCookie = await loginCookie(srv.base, 'tech', 'TechPass123!');
+    const mangoCookie = await loginCookie(srv.base, 'mango', 'MangoPass123!');
+    const lijunCookie = await loginCookie(srv.base, 'lijun', 'LijunPass123!');
+
+    // 1. Inbound emails from Outscraper (.ai & .com including typo no-replay-*), Apollo (root & subdomain), and MillionVerifier
+    const svcSamples = [
+      { fromEmail: 'no-reply@outscraper.ai', fromName: 'Outscraper Team', subject: 'Verify your Outscraper email', text: 'Confirm: https://scraper.systems/verify/abc', html: '<p>Verify</p>', expectKey: 'outscraper' },
+      { fromEmail: 'no-replay-8@outscraper.com', fromName: 'Outscraper Team', subject: 'Your task created', text: 'Task 123 started', html: '', expectKey: 'outscraper' },
+      { fromEmail: 'support@apollo.io', fromName: 'Apollo', subject: 'Activate Your Apollo Account', text: 'Activate link https://app.apollo.io/activate', html: '<b>Activate</b>', expectKey: 'apollo' },
+      { fromEmail: 'hello@mail.apollo.io', fromName: 'Apollo', subject: 'Strong start', text: 'Welcome to Apollo', html: '', expectKey: 'apollo' },
+      { fromEmail: 'support@millionverifier.com', fromName: '', subject: 'Verify your login from a new location', text: 'Enter the code below to approve the login.\n805109\nThis code expires in 15 minutes.', html: '<div>805109</div>', expectKey: 'millionverifier' },
+    ];
+    for (let i = 0; i < svcSamples.length; i += 1) {
+      const s = svcSamples[i];
+      const r = srv.hub.service.ingestInboundEmail({
+        fromEmail: s.fromEmail,
+        fromName: s.fromName,
+        toEmail: 'jessica@dalhoben.com',
+        subject: s.subject,
+        text: s.text,
+        html: s.html,
+        messageId: `<svc-test-${i}@test.local>`,
+      });
+      assert.equal(r.ok, true);
+      assert.equal(r.serviceRouted, true);
+      assert.equal(r.serviceKey, s.expectKey);
+      assert.equal(r.storeId, 's0010');
+    }
+
+    // Zero pollution in crm_customers, crm_email_threads, crm_todos, crm_notifications!
+    assert.equal(srv.hub.db.prepare(`SELECT COUNT(*) AS n FROM crm_customers`).get().n, 0, 'service emails must NOT create crm_customers');
+    assert.equal(srv.hub.db.prepare(`SELECT COUNT(*) AS n FROM crm_email_threads`).get().n, 0, 'service emails must NOT create crm_email_threads');
+    assert.equal(srv.hub.db.prepare(`SELECT COUNT(*) AS n FROM crm_todos`).get().n, 0, 'service emails must NOT create crm_todos');
+    assert.equal(srv.hub.db.prepare(`SELECT COUNT(*) AS n FROM crm_notifications`).get().n, 0, 'service emails must NOT create crm_notifications');
+
+    // 2. Store-scoped RBAC & unmasked OTP reading: mango (s0010) sees all 5, lijun (s0006) sees 0 & gets 403 on detail, tech gets 403
+    assert.equal((await fetch(`${srv.base}/api/crm/emails/service`, { headers: { Cookie: techCookie } })).status, 403);
+    const mangoThreads = await (await fetch(`${srv.base}/api/crm/emails/threads`, { headers: { Cookie: mangoCookie } })).json();
+    assert.equal(mangoThreads.items.length, 0);
+    assert.equal(mangoThreads.counts.serviceTotal, 5);
+    assert.equal(mangoThreads.counts.serviceUnread, 5);
+
+    const mangoSvc = await (await fetch(`${srv.base}/api/crm/emails/service`, { headers: { Cookie: mangoCookie } })).json();
+    assert.equal(mangoSvc.ok, true);
+    assert.equal(mangoSvc.items.length, 5);
+    assert.equal(mangoSvc.counts.all, 5);
+    assert.equal(mangoSvc.counts.unread, 5);
+    const mvItem = mangoSvc.items.find((x) => x.serviceKey === 'millionverifier');
+    assert.ok(mvItem);
+
+    const mvDetail = await (await fetch(`${srv.base}/api/crm/emails/service/${encodeURIComponent(mvItem.id)}`, { headers: { Cookie: mangoCookie } })).json();
+    assert.equal(mvDetail.ok, true);
+    assert.equal(mvDetail.item.fromEmail, 'support@millionverifier.com', 'service sender must stay unmasked');
+    assert.ok(mvDetail.item.textBody.includes('805109'), 'OTP code must stay unmasked');
+    assert.equal(mvDetail.item.unread, false, 'opening detail marks read');
+
+    // Toggle unread back on and verify
+    const markUnread = await (await fetch(`${srv.base}/api/crm/emails/service/${encodeURIComponent(mvItem.id)}/read`, {
+      method: 'POST',
+      headers: { Cookie: mangoCookie, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ unread: true }),
+    })).json();
+    assert.equal(markUnread.unread, true);
+
+    // Cross-store agent lijun sees 0 s0010 service emails and gets 403 on direct ID access
+    const lijunSvc = await (await fetch(`${srv.base}/api/crm/emails/service`, { headers: { Cookie: lijunCookie } })).json();
+    assert.equal(lijunSvc.items.length, 0);
+    assert.equal((await fetch(`${srv.base}/api/crm/emails/service/${encodeURIComponent(mvItem.id)}`, { headers: { Cookie: lijunCookie } })).status, 403);
+
+    // Admin sees all 5 across stores
+    const adminSvc = await (await fetch(`${srv.base}/api/crm/emails/service?serviceKey=apollo`, { headers: { Cookie: adminCookie } })).json();
+    assert.equal(adminSvc.items.length, 2);
+
+    // 3. Public personal domains are rejected; adding custom domain (stripe.com) migrates pre-existing empty-shell customer losslessly
+    const badDom = await fetch(`${srv.base}/api/crm/emails/service-rules`, {
+      method: 'POST',
+      headers: { Cookie: mangoCookie, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ domain: 'gmail.com', serviceLabel: 'Gmail' }),
+    });
+    assert.equal(badDom.status, 400);
+
+    // Inject a pre-existing stripe.com empty-shell inbound email + customer BEFORE adding rule
+    const stripeInb = srv.hub.service.ingestInboundEmail({
+      fromEmail: 'receipts@stripe.com',
+      fromName: 'Stripe Billing',
+      toEmail: 'jessica@dalhoben.com',
+      subject: 'Your Stripe receipt #9901',
+      text: 'Amount paid: $29.00',
+      html: '<p>Amount paid: $29.00</p>',
+      messageId: '<stripe-9901@stripe.com>',
+    });
+    assert.equal(stripeInb.ok, true);
+    assert.ok(stripeInb.customerId, 'before adding stripe rule, email creates a customer shell');
+    assert.equal(srv.hub.db.prepare(`SELECT COUNT(*) AS n FROM crm_customers WHERE id = ?`).get(stripeInb.customerId).n, 1);
+
+    // Add stripe.com rule -> automatically migrates email to service box & purges empty-shell customer/thread/todo/notif!
+    const addRule = await (await fetch(`${srv.base}/api/crm/emails/service-rules`, {
+      method: 'POST',
+      headers: { Cookie: mangoCookie, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ domain: 'stripe.com', serviceLabel: 'Stripe' }),
+    })).json();
+    assert.equal(addRule.ok, true);
+    assert.equal(addRule.migratedMessages, 1);
+    assert.equal(addRule.purgedCustomers, 1);
+    assert.equal(srv.hub.db.prepare(`SELECT COUNT(*) AS n FROM crm_customers WHERE id = ?`).get(stripeInb.customerId).n, 0, 'empty-shell customer purged');
+    assert.equal(srv.hub.db.prepare(`SELECT COUNT(*) AS n FROM crm_email_threads WHERE id = ?`).get(stripeInb.threadId).n, 0, 'legacy thread removed');
+    assert.equal(srv.hub.db.prepare(`SELECT COUNT(*) AS n FROM crm_todos WHERE customer_id = ?`).get(stripeInb.customerId).n, 0, 'legacy todos removed');
+
+    const stripeList = await (await fetch(`${srv.base}/api/crm/emails/service?serviceKey=stripe`, { headers: { Cookie: mangoCookie } })).json();
+    assert.equal(stripeList.items.length, 1);
+    assert.equal(stripeList.items[0].subject, 'Your Stripe receipt #9901');
+
+    // Delete single service email + delete custom rule
+    const delMsg = await (await fetch(`${srv.base}/api/crm/emails/service/${encodeURIComponent(stripeList.items[0].id)}`, {
+      method: 'DELETE',
+      headers: { Cookie: mangoCookie },
+    })).json();
+    assert.equal(delMsg.deleted, true);
+    const delRule = await (await fetch(`${srv.base}/api/crm/emails/service-rules/${encodeURIComponent(addRule.rule.id)}`, {
+      method: 'DELETE',
+      headers: { Cookie: mangoCookie },
+    })).json();
+    assert.equal(delRule.removed, true);
+  } finally {
+    await srv?.close();
+    cleanupDir(dir);
+  }
+});

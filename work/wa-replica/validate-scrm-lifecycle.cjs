@@ -896,14 +896,22 @@ assert(
   crmEmailSource.includes('resolveSenderIdentity') &&
   crmEmailSource.includes('verifyInboundHmac') &&
   crmEmailSource.includes('verifyUnsubToken') &&
+  crmEmailSource.includes('DEFAULT_SERVICE_MAIL_RULES') &&
+  crmEmailSource.includes('millionverifier.com') &&
   crmEmailSvcSource.includes('EMAIL_UNSUBSCRIBED') &&
+  crmEmailSvcSource.includes('listServiceEmails') &&
+  crmEmailSvcSource.includes('runServiceMailAutoMigration') &&
   crmEmailSvcSource.includes('resolveByEmail') &&
   crmEmailSvcSource.includes('customerSummary') &&
   crmEmailSvcSource.includes('translateEmailThreadSubject') &&
   crmApiSource.includes('/translate-subject') &&
+  crmApiSource.includes('/api/crm/emails/service') &&
+  crmApiSource.includes('/api/crm/emails/service-rules') &&
   relaySource.includes("'email-subject'") &&
   crmV2Source.includes('data-em-translate-subj=') &&
   crmV2Source.includes('data-em-ai-subj') &&
+  crmV2Source.includes('data-crm2-service-inbox') &&
+  crmV2Source.includes('openEmailServiceRulesModal') &&
   crmServiceSource.includes('sanitizeRecoveryMailMeta') &&
   crmServiceSource.includes('sanitizeAutoEmailFunnel') &&
   crmApiSource.includes("pathname === '/api/email/inbound'") &&

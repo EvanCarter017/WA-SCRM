@@ -962,6 +962,65 @@ const PUBLIC_EMAIL_DOMAINS = new Set([
   'qq.com', '163.com', '126.com', 'sina.com', 'foxmail.com',
 ]);
 
+const DEFAULT_SERVICE_MAIL_RULES = Object.freeze([
+  { domain: 'outscraper.com', serviceKey: 'outscraper', serviceLabel: 'Outscraper' },
+  { domain: 'outscraper.ai', serviceKey: 'outscraper', serviceLabel: 'Outscraper' },
+  { domain: 'apollo.io', serviceKey: 'apollo', serviceLabel: 'Apollo' },
+  { domain: 'millionverifier.com', serviceKey: 'millionverifier', serviceLabel: 'MillionVerifier' },
+]);
+
+function normalizeServiceDomain(raw) {
+  let s = String(raw || '').trim().toLowerCase();
+  if (!s) return '';
+  if (s.includes('@')) s = s.slice(s.lastIndexOf('@') + 1);
+  s = s.replace(/^https?:\/\//, '').split(/[/?#:\s]/)[0].replace(/^\.+|\.+$/g, '');
+  if (!s || !s.includes('.') || !/^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)+$/.test(s)) {
+    return '';
+  }
+  return s;
+}
+
+function deriveServiceMetaFromDomain(domain, customLabel = '') {
+  const dom = normalizeServiceDomain(domain);
+  const builtin = DEFAULT_SERVICE_MAIL_RULES.find((r) => dom === r.domain || dom.endsWith(`.${r.domain}`));
+  const labelRaw = stripHeaderCtl(customLabel || '', 48);
+  if (builtin && !labelRaw) {
+    return { serviceKey: builtin.serviceKey, serviceLabel: builtin.serviceLabel };
+  }
+  if (labelRaw) {
+    const slug = labelRaw.toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_+|_+$/g, '').slice(0, 32) || dom.split('.')[0].slice(0, 32);
+    return { serviceKey: slug || 'custom', serviceLabel: labelRaw };
+  }
+  const parts = dom.split('.');
+  const base = parts.length >= 2 ? parts[parts.length - 2] : (parts[0] || 'service');
+  const cleanKey = base.replace(/[^a-z0-9]+/g, '_').slice(0, 32) || 'custom';
+  const pretty = base ? base.charAt(0).toUpperCase() + base.slice(1) : dom;
+  return { serviceKey: cleanKey, serviceLabel: pretty };
+}
+
+function matchServiceMailRule(emails = [], rules = []) {
+  const list = Array.isArray(rules) && rules.length ? rules : DEFAULT_SERVICE_MAIL_RULES;
+  const clean = Array.from(new Set((Array.isArray(emails) ? emails : [emails]).map(normalizeEmail).filter(Boolean)));
+  for (const addr of clean) {
+    const dom = emailDomainOf(addr);
+    if (!dom || PUBLIC_EMAIL_DOMAINS.has(dom)) continue;
+    for (const r of list) {
+      const ruleDom = normalizeServiceDomain(r.domain);
+      if (!ruleDom) continue;
+      if (dom === ruleDom || dom.endsWith(`.${ruleDom}`)) {
+        return {
+          domain: ruleDom,
+          serviceKey: r.serviceKey || r.service_key || deriveServiceMetaFromDomain(ruleDom).serviceKey,
+          serviceLabel: r.serviceLabel || r.service_label || deriveServiceMetaFromDomain(ruleDom).serviceLabel,
+          matchedEmail: addr,
+          matchedDomain: dom,
+        };
+      }
+    }
+  }
+  return null;
+}
+
 const OFFICIAL_PLATFORM_DOMAINS = [
   {
     brand: 'Meta / Facebook',
@@ -1368,6 +1427,10 @@ module.exports = {
   autoDetectHardBounce,
   autoDetectUnsubscribeIntent,
   PUBLIC_EMAIL_DOMAINS,
+  DEFAULT_SERVICE_MAIL_RULES,
+  normalizeServiceDomain,
+  deriveServiceMetaFromDomain,
+  matchServiceMailRule,
   emailDomainOf,
   detectInboundSpamOrPhishing,
   verifyCloudflareToken,

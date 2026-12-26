@@ -451,6 +451,44 @@ function openCrmDb(dbPath) {
     );
     CREATE INDEX IF NOT EXISTS idx_crm_email_blocked_log_time ON crm_email_blocked_log(occurred_at DESC);
 
+    -- Non-customer third-party SaaS / tool service emails (Outscraper, Apollo, MillionVerifier, custom rules)
+    -- Physically decoupled from crm_customers / crm_email_threads / crm_todos / crm_notifications.
+    CREATE TABLE IF NOT EXISTS crm_email_service_rules (
+      id TEXT PRIMARY KEY,
+      domain TEXT NOT NULL UNIQUE,
+      service_key TEXT NOT NULL DEFAULT 'custom',
+      service_label TEXT NOT NULL DEFAULT '',
+      is_builtin INTEGER NOT NULL DEFAULT 0,
+      actor TEXT NOT NULL DEFAULT 'system',
+      created_at TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_crm_email_svc_rules_key ON crm_email_service_rules(service_key);
+
+    CREATE TABLE IF NOT EXISTS crm_email_service_messages (
+      id TEXT PRIMARY KEY,
+      event_id TEXT NOT NULL DEFAULT '',
+      store_id TEXT NOT NULL DEFAULT '',
+      store_domain TEXT NOT NULL DEFAULT '',
+      service_key TEXT NOT NULL DEFAULT 'custom',
+      service_label TEXT NOT NULL DEFAULT '',
+      from_email TEXT NOT NULL DEFAULT '',
+      reply_to TEXT NOT NULL DEFAULT '',
+      from_name TEXT NOT NULL DEFAULT '',
+      to_email TEXT NOT NULL DEFAULT '',
+      subject TEXT NOT NULL DEFAULT '',
+      rfc_message_id TEXT NOT NULL DEFAULT '',
+      text_body TEXT NOT NULL DEFAULT '',
+      html_body TEXT NOT NULL DEFAULT '',
+      snippet TEXT NOT NULL DEFAULT '',
+      unread INTEGER NOT NULL DEFAULT 1,
+      occurred_at TEXT NOT NULL,
+      created_at TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_crm_email_svc_msgs_time ON crm_email_service_messages(occurred_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_crm_email_svc_msgs_store ON crm_email_service_messages(store_id, occurred_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_crm_email_svc_msgs_svc ON crm_email_service_messages(service_key, occurred_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_crm_email_svc_msgs_rfc ON crm_email_service_messages(rfc_message_id);
+
     -- Opaque deterministic WhatsApp chat handle map (wac_<24hex> <-> real chatId) for server-side PII isolation
     CREATE TABLE IF NOT EXISTS crm_wa_chat_aliases (
       token TEXT PRIMARY KEY,
