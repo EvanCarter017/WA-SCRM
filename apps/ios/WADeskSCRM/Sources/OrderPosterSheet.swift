@@ -578,7 +578,7 @@ struct OrderPosterSheet: View {
             appState.showToast("无法生成临时分享文件")
             return
         }
-        sharePresentation = MediaFilePresentation(url: url, title: effectiveFilename)
+        sharePresentation = MediaFilePresentation(url: url)
     }
 }
 
