@@ -1632,18 +1632,18 @@ final class MobileAPITests: XCTestCase {
     func testSSEFrameParserHandlesBlankLineBoundariesCRLFUTF8AndAppStateLiveSync() {
         // 1. Byte-level SSE parsing MUST emit on \n\n and \r\n\r\n (unlike Swift AsyncBytes.lines which skips empty lines!)
         var parser = SSEFrameParser()
-        let rawStream = """
-        event: ready
-        data: {"site":"mango","cursor":7376}
-
-        : ping 1798411200000
-
-        event: wa
-        data: {"seq":7377,"event":"message.received","chat":"43658392936660@lid","text":"你好🎉"}
-
-        """
+        let rawStream =
+            "event: ready\n"
+            + "data: {\"site\":\"mango\",\"cursor\":7376}\n"
+            + "\n"
+            + ": ping 1798411200000\n"
+            + "\n"
+            + "event: wa\n"
+            + "data: {\"seq\":7377,\"event\":\"message.received\",\"chat\":\"43658392936660@lid\",\"text\":\"你好🎉\"}\n"
+            + "\n"
         let events = parser.feed(Data(rawStream.utf8))
         XCTAssertEqual(events.count, 2)
+        guard events.count == 2 else { return }
         XCTAssertEqual(events[0], MobileSSEEvent(event: "ready", data: #"{"site":"mango","cursor":7376}"#))
         XCTAssertEqual(events[1], MobileSSEEvent(event: "wa", data: #"{"seq":7377,"event":"message.received","chat":"43658392936660@lid","text":"你好🎉"}"#))
 
