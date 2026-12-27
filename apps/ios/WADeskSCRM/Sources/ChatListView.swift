@@ -361,23 +361,24 @@ struct ChatListView: View {
                     selectedChatIds.removeAll()
                 }
             }
-            .onChange(of: appState.pendingDeepLinkChatId) { _, newValue in
-                guard let targetId = newValue, !targetId.isEmpty else { return }
-                let matchInThisTab = (isGroupTab ? appState.groupChats : (appState.directChats + appState.archivedDirectChats)).first(where: { $0.chatId == targetId })
-                if let chat = matchInThisTab {
-                    selectedChat = chat
-                    appState.pendingDeepLinkChatId = nil
-                }
+            .onChange(of: appState.pendingDeepLinkChatId) { _, _ in
+                consumePendingDeepLinkIfReady()
+            }
+            .onChange(of: appState.storeRevision) { _, _ in
+                consumePendingDeepLinkIfReady()
             }
             .onAppear {
-                if let targetId = appState.pendingDeepLinkChatId, !targetId.isEmpty {
-                    let matchInThisTab = (isGroupTab ? appState.groupChats : (appState.directChats + appState.archivedDirectChats)).first(where: { $0.chatId == targetId })
-                    if let chat = matchInThisTab {
-                        selectedChat = chat
-                        appState.pendingDeepLinkChatId = nil
-                    }
-                }
+                consumePendingDeepLinkIfReady()
             }
+        }
+    }
+
+    private func consumePendingDeepLinkIfReady() {
+        guard let targetId = appState.pendingDeepLinkChatId, !targetId.isEmpty else { return }
+        let pool = isGroupTab ? appState.groupChats : (appState.directChats + appState.archivedDirectChats)
+        if let chat = pool.first(where: { $0.chatId == targetId }) {
+            selectedChat = chat
+            appState.pendingDeepLinkChatId = nil
         }
     }
 

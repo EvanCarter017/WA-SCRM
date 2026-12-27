@@ -17,8 +17,10 @@ struct WADeskSCRMApp: App {
                     appState.syncAppIconBadge()
                     if phase == .active {
                         Task {
-                            await appState.refreshVersionStatus()
+                            await appState.handleAppDidBecomeActive()
                         }
+                    } else if phase == .background {
+                        appState.handleAppDidEnterBackground()
                     }
                 }
         }

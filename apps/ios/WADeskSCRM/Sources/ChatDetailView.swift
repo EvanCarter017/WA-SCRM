@@ -636,8 +636,29 @@ struct ChatDetailView: View {
                 appState.showToast("已带入内容至输入框，确认后发送")
             }
         }
-        .onChange(of: appState.lastEventSeq) { _, _ in
-            Task { await loadMessages(force: true) }
+        .onChange(of: appState.chatSyncSignal(for: currentChat.chatId)) { _, _ in
+            Task {
+                await loadMessages(force: true)
+                if currentChat.unread > 0 {
+                    appState.markChatRead(chatId: currentChat.chatId)
+                }
+            }
+        }
+        .onChange(of: appState.foregroundResumeNonce) { _, _ in
+            Task {
+                await loadMessages(force: true)
+                if currentChat.unread > 0 {
+                    appState.markChatRead(chatId: currentChat.chatId)
+                }
+            }
+        }
+        .onChange(of: "\(currentChat.lastMessageAt)|\(currentChat.lastMessageStatus)") { _, _ in
+            Task {
+                await loadMessages(force: true)
+                if currentChat.unread > 0 {
+                    appState.markChatRead(chatId: currentChat.chatId)
+                }
+            }
         }
         .onChange(of: draftText) { _, newVal in
             let trimmed = newVal.trimmingCharacters(in: .whitespacesAndNewlines)

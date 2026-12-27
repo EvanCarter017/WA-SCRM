@@ -53,6 +53,8 @@ final class AppState {
     var sseConnected: Bool = false
     var lastEventSeq: Int = 0
     var storeRevision: Int = 0
+    var foregroundResumeNonce: Int = 0
+    var chatSyncSignalByChat: [String: Int] = [:]
 
     // Desktop-aligned workspace state
     var selectedAccountFilter: String = "all"
@@ -112,10 +114,13 @@ final class AppState {
     }
 
     private var sseTask: Task<Void, Never>?
+    private var sseRefreshTask: Task<Void, Never>?
     private var activeChatsRefreshTask: Task<Void, Never>?
     private var deferredWarmupTask: Task<Void, Never>?
     private var prewarmMessagesTask: Task<Void, Never>?
     private var lastVersionCheckAt: Date?
+    private var didEnterBackground: Bool = false
+    private var lastForegroundSyncAt: Date?
     private var configuredAccounts: [WAAccountStatus] = []
     private var liveStatusAccounts: [WAAccountStatus] = []
     private var cachedChatMetaById: [String: CachedChatMessages] = [:]
@@ -164,6 +169,12 @@ final class AppState {
                 await self?.refreshNotifications(status: "pending", silent: true)
                 await self?.refreshEmailThreads(silent: true)
                 await self?.refreshCRMTodos(status: "active", silent: true)
+            }
+        }
+        NotificationCenter.default.addObserver(forName: .waDeskDidReceiveForegroundChatPush, object: nil, queue: .main) { [weak self] note in
+            let chatId = note.userInfo?["chatId"] as? String ?? ""
+            Task { @MainActor [weak self] in
+                await self?.handleForegroundChatPush(chatId: chatId)
             }
         }
         NotificationCenter.default.addObserver(forName: .waDeskDidReceiveAppUpdatePush, object: nil, queue: .main) { [weak self] note in
@@ -783,6 +794,9 @@ final class AppState {
         activeChatsRefreshTask?.cancel()
         activeChatsRefreshTask = nil
         selectedTab = 0
+        didEnterBackground = false
+        lastForegroundSyncAt = nil
+        chatSyncSignalByChat = [:]
         storeRevision &+= 1
         syncAppIconBadge()
     }
@@ -1167,6 +1181,74 @@ final class AppState {
         }.value
     }
 
+    func chatSyncSignal(for chatId: String) -> Int {
+        chatSyncSignalByChat[chatId] ?? 0
+    }
+
+    func bumpChatSyncSignal(chatId: String) {
+        let trimmed = chatId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        chatSyncSignalByChat[trimmed, default: 0] &+= 1
+    }
+
+    /// Gracefully pauses the live SSE socket before iOS suspends the process so resuming foreground
+    /// never stalls on a half-open dead socket.
+    func handleAppDidEnterBackground() {
+        didEnterBackground = true
+        stopLiveSSE()
+        persistColdStartSnapshot()
+        syncAppIconBadge()
+    }
+
+    /// Runs whenever the app returns to `.active` (unlocking phone, switching back from another app,
+    /// or tapping an APNs banner): immediately checks version, reconnects SSE, and syncs live chats/CRM.
+    func handleAppDidBecomeActive() async {
+        await refreshVersionStatus()
+        guard session != nil else { return }
+
+        let wasBackgrounded = didEnterBackground
+        didEnterBackground = false
+
+        // Skip duplicating initial cold-launch bootstrap when Stage-1 & SSE are already starting.
+        if !wasBackgrounded && (isBootstrappingChats || sseTask != nil) {
+            return
+        }
+
+        let now = Date()
+        if !wasBackgrounded, let last = lastForegroundSyncAt, now.timeIntervalSince(last) < 1.5 {
+            if sseTask == nil {
+                startLiveSSE()
+            }
+            return
+        }
+        lastForegroundSyncAt = now
+
+        // Restart clean SSE stream and nudge any open ChatDetailView to fetch fresh messages immediately.
+        startLiveSSE()
+        foregroundResumeNonce &+= 1
+
+        async let chatsTask: Void = refreshAllChats(timeout: 15)
+        async let notifsTask: Void = refreshNotifications(status: "pending", silent: true)
+        async let emailsTask: Void = refreshEmailThreads(silent: true, timeout: 15)
+        async let todosTask: Void = refreshCRMTodos(status: "active", silent: true)
+        _ = await (chatsTask, notifsTask, emailsTask, todosTask)
+        syncAppIconBadge()
+    }
+
+    func handleForegroundChatPush(chatId: String) async {
+        guard session != nil else { return }
+        if !chatId.isEmpty {
+            bumpChatSyncSignal(chatId: chatId)
+        } else {
+            foregroundResumeNonce &+= 1
+        }
+        if sseTask == nil {
+            startLiveSSE()
+        }
+        await refreshAllChats(timeout: 15)
+        syncAppIconBadge()
+    }
+
     func startLiveSSE() {
         guard session != nil else { return }
         sseTask?.cancel()
@@ -1177,26 +1259,58 @@ final class AppState {
                     let stream = await api.streamEvents(after: lastEventSeq)
                     for try await event in stream {
                         if Task.isCancelled { break }
-                        if event.event == "wa",
-                           let data = event.data.data(using: .utf8),
-                           let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-                           let seq = obj["seq"] as? Int {
-                            lastEventSeq = max(lastEventSeq, seq)
-                            await refreshAllChats()
-                        }
+                        handleIncomingSSEEvent(event)
                     }
                 } catch {
                     sseConnected = false
                 }
                 if Task.isCancelled { break }
-                try? await Task.sleep(for: .seconds(3))
+                try? await Task.sleep(for: .seconds(2))
             }
+        }
+    }
+
+    /// Processes a single parsed SSE frame without blocking the byte stream reader, coalescing bursts
+    /// of ack/sent events into a single fast chat refresh while signaling open chat details immediately.
+    func handleIncomingSSEEvent(_ event: MobileSSEEvent) {
+        guard let data = event.data.data(using: .utf8),
+              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            return
+        }
+        if event.event == "ready" {
+            if let cursor = obj["cursor"] as? Int, cursor > lastEventSeq {
+                lastEventSeq = cursor
+            }
+            return
+        }
+        guard event.event == "wa" else { return }
+        if let seq = obj["seq"] as? Int {
+            lastEventSeq = max(lastEventSeq, seq)
+        }
+        let chatId = (obj["chat"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        if !chatId.isEmpty {
+            bumpChatSyncSignal(chatId: chatId)
+        } else {
+            foregroundResumeNonce &+= 1
+        }
+        scheduleCoalescedSSERefresh()
+    }
+
+    private func scheduleCoalescedSSERefresh() {
+        sseRefreshTask?.cancel()
+        sseRefreshTask = Task { @MainActor [weak self] in
+            // 120ms micro-coalesce absorbs rapid message.sent + multiple message.ack bursts cleanly
+            try? await Task.sleep(for: .milliseconds(120))
+            guard let self, !Task.isCancelled, self.session != nil else { return }
+            await self.refreshAllChats(timeout: 15)
         }
     }
 
     func stopLiveSSE() {
         sseTask?.cancel()
         sseTask = nil
+        sseRefreshTask?.cancel()
+        sseRefreshTask = nil
         sseConnected = false
     }
 
@@ -1650,13 +1764,19 @@ final class AppState {
     }
 
     func openChatFromPush(_ chatId: String) {
-        if groupChats.contains(where: { $0.chatId == chatId }) {
+        if chatId.hasSuffix("@g.us") || groupChats.contains(where: { $0.chatId == chatId }) {
             selectedTab = 1
         } else {
             selectedTab = 0
         }
         pendingDeepLinkChatId = chatId
         activeBanner = nil
+        bumpChatSyncSignal(chatId: chatId)
+        if session != nil {
+            Task { @MainActor [weak self] in
+                await self?.refreshAllChats(timeout: 15)
+            }
+        }
     }
 
     func openChatWithPrefilledDraft(_ chatId: String, text: String) {

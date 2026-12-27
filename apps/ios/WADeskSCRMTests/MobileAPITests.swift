@@ -1627,4 +1627,57 @@ final class MobileAPITests: XCTestCase {
         XCTAssertTrue(state.shouldShowForceUpdateOverlay)
         XCTAssertFalse(state.shouldShowOptionalUpdateBanner)
     }
+
+    @MainActor
+    func testSSEFrameParserHandlesBlankLineBoundariesCRLFUTF8AndAppStateLiveSync() {
+        // 1. Byte-level SSE parsing MUST emit on \n\n and \r\n\r\n (unlike Swift AsyncBytes.lines which skips empty lines!)
+        var parser = SSEFrameParser()
+        let rawStream = """
+        event: ready
+        data: {"site":"mango","cursor":7376}
+
+        : ping 1798411200000
+
+        event: wa
+        data: {"seq":7377,"event":"message.received","chat":"43658392936660@lid","text":"你好🎉"}
+
+        """
+        let events = parser.feed(Data(rawStream.utf8))
+        XCTAssertEqual(events.count, 2)
+        XCTAssertEqual(events[0], MobileSSEEvent(event: "ready", data: #"{"site":"mango","cursor":7376}"#))
+        XCTAssertEqual(events[1], MobileSSEEvent(event: "wa", data: #"{"seq":7377,"event":"message.received","chat":"43658392936660@lid","text":"你好🎉"}"#))
+
+        // 2. CRLF (\r\n\r\n) + multi-line data framing
+        let crlfPayload = "event: wa\r\ndata: {\"seq\":7378,\r\ndata: \"chat\":\"17192106637@c.us\"}\r\n\r\n"
+        let crlfEvents = parser.feed(Data(crlfPayload.utf8))
+        XCTAssertEqual(crlfEvents.count, 1)
+        XCTAssertEqual(crlfEvents[0].event, "wa")
+        XCTAssertEqual(crlfEvents[0].data, "{\"seq\":7378,\n\"chat\":\"17192106637@c.us\"}")
+
+        // 3. AppState processes SSE ready/wa events, advances lastEventSeq, and targets chatSyncSignal cleanly
+        let state = AppState(
+            api: MobileAPIClient(),
+            keychain: KeychainStore(service: "com.lunhuiyan.wadesk.test.sse.\(UUID().uuidString)"),
+            snapshotCache: nil
+        )
+        state.handleIncomingSSEEvent(events[0])
+        XCTAssertEqual(state.lastEventSeq, 7376)
+        XCTAssertEqual(state.chatSyncSignal(for: "43658392936660@lid"), 0)
+
+        state.handleIncomingSSEEvent(events[1])
+        XCTAssertEqual(state.lastEventSeq, 7377)
+        XCTAssertEqual(state.chatSyncSignal(for: "43658392936660@lid"), 1)
+        XCTAssertEqual(state.chatSyncSignal(for: "other@lid"), 0)
+
+        // 4. Push deep-link routes brand-new @g.us groups to Tab 1 even before groupChats loads, and bumps sync signal
+        state.openChatFromPush("120363888888@g.us")
+        XCTAssertEqual(state.selectedTab, 1)
+        XCTAssertEqual(state.pendingDeepLinkChatId, "120363888888@g.us")
+        XCTAssertEqual(state.chatSyncSignal(for: "120363888888@g.us"), 1)
+
+        state.openChatFromPush("43658392936660@lid")
+        XCTAssertEqual(state.selectedTab, 0)
+        XCTAssertEqual(state.pendingDeepLinkChatId, "43658392936660@lid")
+        XCTAssertEqual(state.chatSyncSignal(for: "43658392936660@lid"), 2)
+    }
 }

@@ -7,6 +7,7 @@ extension Notification.Name {
     static let waDeskDidOpenEmailFromPush = Notification.Name("WADeskDidOpenEmailFromPush")
     static let waDeskDidOpenNotificationsFromPush = Notification.Name("WADeskDidOpenNotificationsFromPush")
     static let waDeskDidReceiveForegroundCrmPush = Notification.Name("WADeskDidReceiveForegroundCrmPush")
+    static let waDeskDidReceiveForegroundChatPush = Notification.Name("WADeskDidReceiveForegroundChatPush")
     static let waDeskDidReceiveAppUpdatePush = Notification.Name("WADeskDidReceiveAppUpdatePush")
 }
 
@@ -50,8 +51,14 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
                         userInfo: ["installUrl": installUrl, "openInstaller": false]
                     )
                 }
-            case .chat:
-                break
+            case let .chat(chatId):
+                await MainActor.run {
+                    NotificationCenter.default.post(
+                        name: .waDeskDidReceiveForegroundChatPush,
+                        object: nil,
+                        userInfo: ["chatId": chatId]
+                    )
+                }
             }
         }
         return [.banner, .sound, .badge]

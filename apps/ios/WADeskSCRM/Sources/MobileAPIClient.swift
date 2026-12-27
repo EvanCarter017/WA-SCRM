@@ -22,9 +22,76 @@ private struct ErrorEnvelope: Decodable {
     let message: String?
 }
 
-public struct MobileSSEEvent: Sendable {
+public struct MobileSSEEvent: Sendable, Equatable {
     public let event: String
     public let data: String
+
+    public init(event: String, data: String) {
+        self.event = event
+        self.data = data
+    }
+}
+
+/// Spec-compliant byte-level SSE frame parser.
+/// Unlike Foundation's `AsyncLineSequence` (`bytes.lines`) which silently drops empty lines (`\n\n`)
+/// and breaks SSE framing on iOS, this parser processes raw UTF-8 bytes and emits an event on every
+/// blank-line boundary (`\n\n` or `\r\n\r\n`).
+public struct SSEFrameParser: Sendable {
+    private var lineBuffer: [UInt8] = []
+    private var currentEvent: String = "message"
+    private var dataLines: [String] = []
+
+    public init() {}
+
+    public mutating func feed(_ byte: UInt8) -> MobileSSEEvent? {
+        if byte == 0x0A { // '\n'
+            if lineBuffer.last == 0x0D { // strip trailing '\r' from CRLF
+                lineBuffer.removeLast()
+            }
+            let event = processLineBytes(lineBuffer)
+            lineBuffer.removeAll(keepingCapacity: true)
+            return event
+        }
+        lineBuffer.append(byte)
+        return nil
+    }
+
+    public mutating func feed(_ data: Data) -> [MobileSSEEvent] {
+        var emitted: [MobileSSEEvent] = []
+        for b in data {
+            if let ev = feed(b) {
+                emitted.append(ev)
+            }
+        }
+        return emitted
+    }
+
+    private mutating func processLineBytes(_ bytes: [UInt8]) -> MobileSSEEvent? {
+        if bytes.isEmpty {
+            guard !dataLines.isEmpty else {
+                currentEvent = "message"
+                return nil
+            }
+            let ev = MobileSSEEvent(event: currentEvent, data: dataLines.joined(separator: "\n"))
+            currentEvent = "message"
+            dataLines.removeAll(keepingCapacity: true)
+            return ev
+        }
+        let line = String(decoding: bytes, as: UTF8.self)
+        if line.hasPrefix(":") {
+            return nil
+        }
+        if line.hasPrefix("event:") {
+            currentEvent = line.dropFirst(6).trimmingCharacters(in: .whitespaces)
+        } else if line.hasPrefix("data:") {
+            var val = line.dropFirst(5)
+            if val.first == " " {
+                val = val.dropFirst()
+            }
+            dataLines.append(String(val))
+        }
+        return nil
+    }
 }
 
 public struct AIRewriteResponse: Sendable, Equatable {
@@ -164,27 +231,17 @@ public actor MobileAPIClient {
                         bodyData: nil,
                         authenticated: true,
                         accept: "text/event-stream",
-                        timeout: 3600
+                        timeout: 55
                     )
                     let (bytes, response) = try await session.bytes(for: req)
                     guard let http = response as? HTTPURLResponse, (200 ..< 300).contains(http.statusCode) else {
                         throw MobileAPIError.httpStatus((response as? HTTPURLResponse)?.statusCode ?? 0, "实时连接失败")
                     }
-                    var currentEvent = "message"
-                    var dataLines: [String] = []
-                    for try await line in bytes.lines {
+                    var parser = SSEFrameParser()
+                    for try await byte in bytes {
                         if Task.isCancelled { break }
-                        if line.hasPrefix(":") { continue }
-                        if line.isEmpty {
-                            if !dataLines.isEmpty {
-                                continuation.yield(MobileSSEEvent(event: currentEvent, data: dataLines.joined(separator: "\n")))
-                                currentEvent = "message"
-                                dataLines = []
-                            }
-                        } else if line.hasPrefix("event:") {
-                            currentEvent = line.dropFirst(6).trimmingCharacters(in: .whitespaces)
-                        } else if line.hasPrefix("data:") {
-                            dataLines.append(line.dropFirst(5).trimmingCharacters(in: .whitespaces))
+                        if let ev = parser.feed(byte) {
+                            continuation.yield(ev)
                         }
                     }
                     continuation.finish()
