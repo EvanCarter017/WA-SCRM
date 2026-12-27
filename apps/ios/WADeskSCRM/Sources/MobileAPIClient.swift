@@ -1585,6 +1585,71 @@ public actor MobileAPIClient {
         )
     }
 
+    public func fetchOrderPoster(
+        omsOrderId: String = "",
+        orderNo: String = "",
+        customerId: String = "",
+        storeId: String = "",
+        phone: String = "",
+        email: String = "",
+        lang: String = "auto",
+        maskPrivacy: Bool = false,
+        fresh: Bool = false,
+        showPartners: Bool = true
+    ) async throws -> OrderPosterMeta {
+        var q: [URLQueryItem] = []
+        if !omsOrderId.isEmpty { q.append(URLQueryItem(name: "omsOrderId", value: omsOrderId)) }
+        if !orderNo.isEmpty { q.append(URLQueryItem(name: "orderNo", value: orderNo)) }
+        if !customerId.isEmpty { q.append(URLQueryItem(name: "customerId", value: customerId)) }
+        if !storeId.isEmpty { q.append(URLQueryItem(name: "storeId", value: storeId)) }
+        if omsOrderId.isEmpty && orderNo.isEmpty && customerId.isEmpty {
+            if !phone.isEmpty { q.append(URLQueryItem(name: "phone", value: phone)) }
+            if !email.isEmpty { q.append(URLQueryItem(name: "email", value: email)) }
+        }
+        q.append(URLQueryItem(name: "lang", value: lang.isEmpty ? "auto" : lang))
+        q.append(URLQueryItem(name: "maskPrivacy", value: maskPrivacy ? "1" : "0"))
+        if fresh { q.append(URLQueryItem(name: "fresh", value: "1")) }
+        q.append(URLQueryItem(name: "showPartners", value: showPartners ? "1" : "0"))
+        return try await request(
+            method: "GET",
+            path: "/api/crm/orders/poster",
+            query: q,
+            authenticated: true,
+            timeout: 30
+        )
+    }
+
+    public func fetchOrderPosterImage(posterToken: String, download: Bool = false) async throws -> DownloadedMediaPayload {
+        var q = [URLQueryItem(name: "token", value: posterToken)]
+        if download { q.append(URLQueryItem(name: "download", value: "1")) }
+        let req = try buildURLRequest(
+            method: "GET",
+            path: "/api/crm/orders/poster/image",
+            query: q,
+            authenticated: true,
+            accept: "image/*,*/*",
+            timeout: 25
+        )
+        let (data, response) = try await session.data(for: req)
+        guard let http = response as? HTTPURLResponse else {
+            throw MobileAPIError.httpStatus(0, "履约图片读取失败")
+        }
+        guard (200 ..< 300).contains(http.statusCode) else {
+            if let env = try? JSONDecoder().decode(ErrorEnvelope.self, from: data) {
+                let msg = env.error ?? env.message ?? "履约图片读取失败"
+                throw MobileAPIError.httpStatus(http.statusCode, msg)
+            }
+            throw MobileAPIError.httpStatus(http.statusCode, "履约图片读取失败 (\(http.statusCode))")
+        }
+        let ct = http.value(forHTTPHeaderField: "Content-Type") ?? "image/jpeg"
+        let disp = http.value(forHTTPHeaderField: "Content-Disposition") ?? ""
+        return DownloadedMediaPayload(
+            data: data,
+            contentType: ct.split(separator: ";").first.map { String($0).trimmingCharacters(in: .whitespacesAndNewlines).lowercased() } ?? "image/jpeg",
+            suggestedFilename: Self.parseContentDispositionFilename(disp)
+        )
+    }
+
     public func fetchCRMTodos(status: String = "active", timeout: TimeInterval = 18) async throws -> CRMTodosResponse {
         try await request(
             method: "GET",

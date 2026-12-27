@@ -1029,6 +1029,7 @@ struct EmailThreadDetailView: View {
     @State private var galleryPresentation: MediaGalleryPresentation?
     @State private var quickLookPresentation: MediaFilePresentation?
     @State private var dossierTarget: NotifDossierTarget?
+    @State private var posterRequest: OrderPosterRequest?
 
     // Reply composer state
     @State private var replyBody = ""
@@ -1145,6 +1146,10 @@ struct EmailThreadDetailView: View {
         }
         .task(id: threadId) {
             await loadDetail()
+            consumePendingPosterAttachmentIfNeeded()
+        }
+        .onChange(of: appState.pendingPosterEmailAttachmentByThread[threadId]?.id) { _, _ in
+            consumePendingPosterAttachmentIfNeeded()
         }
         .fullScreenCover(item: $galleryPresentation) { pres in
             MediaGalleryViewer(items: pres.items, initialIndex: pres.initialIndex) {
@@ -1205,6 +1210,14 @@ struct EmailThreadDetailView: View {
         }
         .sheet(item: $dossierTarget) { target in
             CustomerCardSheet(crmCustomerId: target.id)
+        }
+        .sheet(item: $posterRequest) { req in
+            OrderPosterSheet(
+                request: req,
+                onAttachToEmail: { data, filename, mimeType in
+                    attachPosterToEmailDraft(data: data, filename: filename, mimeType: mimeType)
+                }
+            )
         }
     }
 
@@ -1551,6 +1564,33 @@ struct EmailThreadDetailView: View {
 
                     Spacer()
 
+                    if !th.customerId.isEmpty || !th.customerEmail.isEmpty {
+                        Button {
+                            posterRequest = OrderPosterRequest(
+                                customerId: th.customerId,
+                                storeId: th.storeId,
+                                phone: th.customerPhone,
+                                email: th.customerEmail,
+                                customerName: th.displayTitle,
+                                preferredChatId: th.waAvatarChat,
+                                preferredEmailThreadId: th.id
+                            )
+                        } label: {
+                            HStack(spacing: 3) {
+                                Image(systemName: "doc.richtext")
+                                    .font(.caption2)
+                                Text("履约图")
+                                    .font(.caption2.weight(.semibold))
+                            }
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 5)
+                            .background(Color(.secondarySystemBackground), in: Capsule())
+                            .foregroundStyle(.primary)
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(stagedAttachments.count >= globalPolicy.maxAttachments)
+                    }
+
                     PhotosPicker(
                         selection: $selectedPhotoItems,
                         maxSelectionCount: max(1, globalPolicy.maxAttachments - stagedAttachments.count),
@@ -1752,6 +1792,42 @@ struct EmailThreadDetailView: View {
         } catch {
             appState.showToast("附件下载失败：\(error.localizedDescription)")
         }
+    }
+
+    private func consumePendingPosterAttachmentIfNeeded() {
+        guard let pending = appState.pendingPosterEmailAttachmentByThread.removeValue(forKey: threadId) else { return }
+        if stagedAttachments.contains(where: { $0.filename == pending.filename }) {
+            stagedAttachments.removeAll { $0.filename == pending.filename }
+        }
+        if stagedAttachments.count >= globalPolicy.maxAttachments {
+            appState.showToast("待发邮件附件已达上限（最多 \(globalPolicy.maxAttachments) 个），请先移除旧附件")
+            return
+        }
+        if pending.sizeBytes > globalPolicy.maxAttachmentBytes {
+            appState.showToast("履约图超过单个邮件附件大小限制")
+            return
+        }
+        stagedAttachments.append(pending)
+        appState.showToast("已将履约图加入邮件待发附件")
+    }
+
+    private func attachPosterToEmailDraft(data: Data, filename: String, mimeType: String) {
+        stagedAttachments.removeAll { $0.filename == filename }
+        if stagedAttachments.count >= globalPolicy.maxAttachments {
+            appState.showToast("待发邮件附件已达上限（最多 \(globalPolicy.maxAttachments) 个），请先移除旧附件")
+            return
+        }
+        if data.count > globalPolicy.maxAttachmentBytes {
+            appState.showToast("履约图超过单个邮件附件大小限制")
+            return
+        }
+        stagedAttachments.append(EmailOutboundAttachment(
+            filename: filename,
+            contentType: mimeType.isEmpty ? "image/jpeg" : mimeType,
+            contentBase64: data.base64EncodedString(),
+            sizeBytes: data.count
+        ))
+        appState.showToast("已将履约图加入邮件待发附件")
     }
 
     private func attachPhotoItems(_ items: [PhotosPickerItem]) async {

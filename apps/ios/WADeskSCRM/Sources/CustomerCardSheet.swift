@@ -62,6 +62,7 @@ struct CustomerCardSheet: View {
     @State private var galleryPresentation: MediaGalleryPresentation?
     @State private var quickLookPresentation: MediaFilePresentation?
     @State private var loadingDocId: String?
+    @State private var posterRequest: OrderPosterRequest?
 
     // V2 Manual Order Pinned Form (POST /api/crm/customers/:id/manual-orders)
     @State private var showManualOrderForm = false
@@ -279,6 +280,46 @@ struct CustomerCardSheet: View {
             .sheet(item: $quickLookPresentation) { pres in
                 NativeQuickLookPreview(fileURL: pres.url) { quickLookPresentation = nil }
                     .ignoresSafeArea()
+            }
+            .sheet(item: $posterRequest) { req in
+                OrderPosterSheet(
+                    request: req,
+                    onAttachToWhatsApp: { data, filename, mimeType in
+                        let targetChatId = req.preferredChatId.isEmpty ? (linkedChat?.chatId ?? "") : req.preferredChatId
+                        guard !targetChatId.isEmpty else {
+                            appState.showToast("未找到该客户的 WhatsApp 会话")
+                            return
+                        }
+                        dismiss()
+                        Task { @MainActor in
+                            try? await Task.sleep(for: .milliseconds(160))
+                            appState.stageOrderPosterForWhatsApp(
+                                chatId: targetChatId,
+                                data: data,
+                                filename: filename,
+                                mimeType: mimeType,
+                                navigate: true
+                            )
+                        }
+                    },
+                    onAttachToEmail: { data, filename, mimeType in
+                        dismiss()
+                        Task { @MainActor in
+                            try? await Task.sleep(for: .milliseconds(160))
+                            let ok = appState.stageOrderPosterForEmail(
+                                threadId: req.preferredEmailThreadId,
+                                customerId: req.customerId,
+                                email: req.email,
+                                data: data,
+                                filename: filename,
+                                mimeType: mimeType
+                            )
+                            if !ok {
+                                appState.showToast("未找到该客户的邮件会话，可先保存到相册")
+                            }
+                        }
+                    }
+                )
             }
         }
     }
@@ -959,6 +1000,25 @@ struct CustomerCardSheet: View {
                         )
                     }
                     .listRowInsets(EdgeInsets(top: 8, leading: 12, bottom: 8, trailing: 12))
+
+                    if summary.paidCount > 0 || v2Orders.contains(where: \.supportsFulfillmentPoster) {
+                        let latestPosterOrd = v2Orders.first(where: \.supportsFulfillmentPoster)
+                        Button {
+                            openOrderPoster(for: latestPosterOrd)
+                        } label: {
+                            HStack(spacing: 8) {
+                                Image(systemName: "doc.richtext.fill")
+                                    .foregroundStyle(WADeskTheme.primaryBlue)
+                                Text(latestPosterOrd != nil ? "生成最新订单履约图（\(latestPosterOrd!.orderNumber)）" : "生成订单履约图")
+                                    .font(.subheadline.weight(.semibold))
+                                    .foregroundStyle(WADeskTheme.primaryBlue)
+                                Spacer()
+                                Image(systemName: "chevron.right")
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                    }
                 }
 
                 Section("V2 订单、弃单与物流记录 (\(v2Orders.count))") {
@@ -1154,24 +1214,50 @@ struct CustomerCardSheet: View {
                         )
                     }
 
-                    if !order.isManualOrder && order.hasTracking {
-                        HStack {
-                            Button {
-                                Task { await refreshTracking(for: order) }
-                            } label: {
-                                if refreshingOrderId == order.id {
-                                    ProgressView().controlSize(.mini)
-                                } else {
-                                    Label("即时刷新物流轨迹", systemImage: "arrow.triangle.2.circlepath")
+                    if (!order.isManualOrder && order.hasTracking) || order.supportsFulfillmentPoster {
+                        HStack(spacing: 8) {
+                            if order.supportsFulfillmentPoster {
+                                Button {
+                                    openOrderPoster(for: order)
+                                } label: {
+                                    Label("履约图", systemImage: "doc.richtext.fill")
                                         .font(.caption2.weight(.semibold))
                                 }
+                                .buttonStyle(.borderedProminent)
+                                .tint(WADeskTheme.primaryBlue)
+                                .controlSize(.mini)
                             }
-                            .buttonStyle(.bordered)
-                            .controlSize(.mini)
-                            .disabled(refreshingOrderId == order.id)
+                            if !order.isManualOrder && order.hasTracking {
+                                Button {
+                                    Task { await refreshTracking(for: order) }
+                                } label: {
+                                    if refreshingOrderId == order.id {
+                                        ProgressView().controlSize(.mini)
+                                    } else {
+                                        Label("即时刷新物流轨迹", systemImage: "arrow.triangle.2.circlepath")
+                                            .font(.caption2.weight(.semibold))
+                                    }
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.mini)
+                                .disabled(refreshingOrderId == order.id)
+                            }
                             Spacer()
                         }
                     }
+                }
+            } else if order.supportsFulfillmentPoster {
+                HStack(spacing: 8) {
+                    Button {
+                        openOrderPoster(for: order)
+                    } label: {
+                        Label("生成履约图", systemImage: "doc.richtext.fill")
+                            .font(.caption2.weight(.semibold))
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(WADeskTheme.primaryBlue)
+                    .controlSize(.mini)
+                    Spacer()
                 }
             }
 
@@ -1469,6 +1555,19 @@ struct CustomerCardSheet: View {
         if ok {
             await loadV2Dossier(force: true)
         }
+    }
+
+    private func openOrderPoster(for order: CRMOrderRecord?) {
+        posterRequest = OrderPosterRequest(
+            omsOrderId: order?.omsOrderId ?? "",
+            orderNo: order?.orderNumber ?? "",
+            customerId: effectiveCrmId,
+            storeId: order?.storeId ?? "",
+            phone: displayPhone,
+            email: displayEmail,
+            customerName: displayName,
+            preferredChatId: linkedChat?.chatId ?? ""
+        )
     }
 
     private func refreshTracking(for order: CRMOrderRecord) async {

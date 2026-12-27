@@ -1680,4 +1680,94 @@ final class MobileAPITests: XCTestCase {
         XCTAssertEqual(state.pendingDeepLinkChatId, "43658392936660@lid")
         XCTAssertEqual(state.chatSyncSignal(for: "43658392936660@lid"), 2)
     }
+
+    @MainActor
+    func testOrderFulfillmentPosterMetaDecodingEligibilityAndCrossTabStaging() throws {
+        // 1. Decode exact /api/crm/orders/poster backend JSON payload
+        let posterJSON = """
+        {
+          "ok": true,
+          "posterToken": "pt_live_abc123",
+          "imageProxyUrl": "/api/crm/orders/poster/image?token=pt_live_abc123",
+          "downloadUrl": "/api/crm/orders/poster/image?token=pt_live_abc123&download=1",
+          "cacheHit": false,
+          "renderMs": 1420,
+          "orderNo": "US20261224691",
+          "storeId": "s0008",
+          "storeDomain": "lumornea.com",
+          "lang": "en",
+          "langSource": "store",
+          "maskPrivacy": true,
+          "maskPrivacyLocked": true,
+          "width": 1200,
+          "height": 2680,
+          "sizeBytes": 462848,
+          "mimeType": "image/jpeg",
+          "filename": "VialCove_US20261224691_EN.jpg",
+          "expiresAt": "2026-12-28T00:00:00.000Z",
+          "trackingNumber": "1Z999AA10123456784",
+          "trackingState": "in_transit",
+          "photoCounts": { "supplier": 2, "forwarder": 1 },
+          "recentOrders": [
+            { "orderNo": "US20261224691", "storeId": "s0008", "status": "paid", "isPaid": true, "total": "424.65 USD", "createdAt": "2026-12-24T02:54:23.000Z" },
+            { "orderNo": "US20261215102", "storeId": "s0008", "status": "paid", "isPaid": true, "total": "198.00 USD", "createdAt": "2026-12-15T10:12:00.000Z" }
+          ]
+        }
+        """
+        let meta = try JSONDecoder().decode(OrderPosterMeta.self, from: Data(posterJSON.utf8))
+        XCTAssertTrue(meta.ok)
+        XCTAssertEqual(meta.posterToken, "pt_live_abc123")
+        XCTAssertEqual(meta.orderNo, "US20261224691")
+        XCTAssertEqual(meta.storeDomain, "lumornea.com")
+        XCTAssertTrue(meta.maskPrivacyLocked)
+        XCTAssertEqual(meta.trackingStateLabel, "运输中")
+        XCTAssertEqual(meta.photoCounts.supplier, 2)
+        XCTAssertEqual(meta.photoCounts.forwarder, 1)
+        XCTAssertEqual(meta.dimensionsAndSizeLabel, "1200×2680 · 452 KB")
+        XCTAssertEqual(meta.recentOrders.count, 2)
+        XCTAssertEqual(meta.recentOrders[0].pickerLabel, "US20261224691 · 424.65 USD · 12-24")
+
+        // 2. Verify supportsFulfillmentPoster eligibility rules match Desktop crm-v2.js 1:1
+        let formalPaid = try JSONDecoder().decode(CRMOrderRecord.self, from: Data("""
+        {"omsOrderId":"s0008:vc2_10044","recordKind":"order","storeId":"s0008","orderNumber":"US20261224691","orderStatus":"paid","fulfillmentStatus":"in_transit","amount":"424.65"}
+        """.utf8))
+        let manualOrd = try JSONDecoder().decode(CRMOrderRecord.self, from: Data("""
+        {"omsOrderId":"manual_001","recordKind":"order","storeId":"chat_sale","orderNumber":"CHAT-1","orderStatus":"paid","amount":"180.00"}
+        """.utf8))
+        let abandonedOrd = try JSONDecoder().decode(CRMOrderRecord.self, from: Data("""
+        {"omsOrderId":"s0008:chk_1","recordKind":"abandoned","storeId":"s0008","orderNumber":"#CHK-1","orderStatus":"abandoned","amount":"120.00"}
+        """.utf8))
+        let refundedOrd = try JSONDecoder().decode(CRMOrderRecord.self, from: Data("""
+        {"omsOrderId":"s0008:vc2_99","recordKind":"order","storeId":"s0008","orderNumber":"US20261201001","orderStatus":"refunded","amount":"150.00"}
+        """.utf8))
+        XCTAssertTrue(formalPaid.supportsFulfillmentPoster)
+        XCTAssertFalse(manualOrd.supportsFulfillmentPoster)
+        XCTAssertFalse(abandonedOrd.supportsFulfillmentPoster)
+        XCTAssertFalse(refundedOrd.supportsFulfillmentPoster)
+
+        // 3. Cross-tab staging into WhatsApp chat & Email thread composer
+        let state = AppState(
+            api: MobileAPIClient(),
+            keychain: KeychainStore(service: "com.lunhuiyan.wadesk.test.poster.\(UUID().uuidString)"),
+            snapshotCache: nil
+        )
+        let sampleJpeg = Data([0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10])
+        state.stageOrderPosterForWhatsApp(chatId: "17192106637@c.us", data: sampleJpeg, filename: meta.filename, navigate: true)
+        XCTAssertEqual(state.selectedTab, 0)
+        XCTAssertEqual(state.pendingDeepLinkChatId, "17192106637@c.us")
+        XCTAssertEqual(state.pendingPosterPhotoByChat["17192106637@c.us"]?.filename, "VialCove_US20261224691_EN.jpg")
+
+        let emailStaged = state.stageOrderPosterForEmail(
+            threadId: "th_poster_1",
+            customerId: "cust_1",
+            email: "buyer@example.com",
+            data: sampleJpeg,
+            filename: meta.filename
+        )
+        XCTAssertTrue(emailStaged)
+        XCTAssertEqual(state.selectedTab, 2)
+        XCTAssertEqual(state.pendingDeepLinkEmailThreadId, "th_poster_1")
+        XCTAssertEqual(state.pendingPosterEmailAttachmentByThread["th_poster_1"]?.filename, "VialCove_US20261224691_EN.jpg")
+        XCTAssertEqual(state.pendingPosterEmailAttachmentByThread["th_poster_1"]?.sizeBytes, sampleJpeg.count)
+    }
 }

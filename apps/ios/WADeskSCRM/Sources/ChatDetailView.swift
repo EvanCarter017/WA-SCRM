@@ -53,6 +53,7 @@ struct ChatDetailView: View {
     @State private var showAIAssistantSheet = false
     @State private var showScriptsSheet = false
     @State private var showQuoteSheet = false
+    @State private var posterRequest: OrderPosterRequest?
     @State private var showAttachmentSheet = false
     @State private var showMaterialPicker = false
     @State private var showPhotosPicker = false
@@ -635,6 +636,10 @@ struct ChatDetailView: View {
                 outboundPreview = nil
                 appState.showToast("已带入内容至输入框，确认后发送")
             }
+            consumePendingPosterMediaIfNeeded()
+        }
+        .onChange(of: appState.pendingPosterPhotoByChat[currentChat.chatId]?.id) { _, _ in
+            consumePendingPosterMediaIfNeeded()
         }
         .onChange(of: appState.chatSyncSignal(for: currentChat.chatId)) { _, _ in
             Task {
@@ -718,6 +723,14 @@ struct ChatDetailView: View {
                     outboundPreview = nil
                     showQuoteSheet = false
                     appState.showToast("报价已放入消息框，确认后再发送")
+                }
+            )
+        }
+        .sheet(item: $posterRequest) { req in
+            OrderPosterSheet(
+                request: req,
+                onAttachToWhatsApp: { data, filename, _ in
+                    stagePosterPhotoIntoPreview(data: data, filename: filename)
                 }
             )
         }
@@ -1421,6 +1434,11 @@ struct ChatDetailView: View {
                     composerToolChip(icon: "text.bubble", title: "话术") { showScriptsSheet = true }
                     composerToolChip(icon: "doc.plaintext", title: "价格表") { showQuoteSheet = true }
                     composerToolChip(icon: "photo.on.rectangle", title: "素材") { showMaterialPicker = true }
+                    if !currentChat.isGroup {
+                        composerToolChip(icon: "doc.richtext", title: "履约图") {
+                            openOrderPosterFromChat()
+                        }
+                    }
                 }
                 .padding(.horizontal, 12)
                 .padding(.vertical, 6)
@@ -1866,6 +1884,36 @@ struct ChatDetailView: View {
         guard !items.isEmpty else { return }
         let startIdx = items.firstIndex(where: { $0.id == target.id }) ?? 0
         galleryPresentation = MediaGalleryPresentation(items: items, initialIndex: startIdx)
+    }
+
+    private func openOrderPosterFromChat() {
+        let key = appState.customer360CacheKey(chat: currentChat)
+        let cached360 = appState.cachedCustomer360(key: key)
+        let latestOrd = cached360?.orders.first(where: \.supportsFulfillmentPoster)
+        posterRequest = OrderPosterRequest(
+            omsOrderId: latestOrd?.omsOrderId ?? "",
+            orderNo: latestOrd?.orderNumber ?? "",
+            customerId: cached360?.id ?? "",
+            storeId: latestOrd?.storeId ?? "",
+            phone: cached360?.primaryPhone ?? currentChat.phone,
+            email: cached360?.primaryEmail ?? "",
+            customerName: currentChat.name,
+            preferredChatId: currentChat.chatId
+        )
+    }
+
+    private func consumePendingPosterMediaIfNeeded() {
+        guard let pending = appState.pendingPosterPhotoByChat.removeValue(forKey: currentChat.chatId) else { return }
+        stagePosterPhotoIntoPreview(data: pending.data, filename: pending.filename)
+    }
+
+    private func stagePosterPhotoIntoPreview(data: Data, filename: String) {
+        guard let img = UIImage(data: data) else {
+            appState.showToast("履约图解码失败")
+            return
+        }
+        stagedMediaItems = [StagedSendMedia(source: .photo(img, fileName: filename, byteHint: data.count), caption: "")]
+        showMediaSendPreview = true
     }
 
     private func dispatchStagedMedia(_ items: [StagedSendMedia]) {

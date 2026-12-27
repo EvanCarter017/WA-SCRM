@@ -98,6 +98,8 @@ final class AppState {
     var selectedTab: Int = 0 // 0=会话, 1=群聊, 2=邮件, 3=跟进, 4=工作台
     var pendingDeepLinkChatId: String?
     var pendingComposerDraftByChat: [String: String] = [:]
+    var pendingPosterPhotoByChat: [String: PendingPosterMedia] = [:]
+    var pendingPosterEmailAttachmentByThread: [String: EmailOutboundAttachment] = [:]
     var followupFocusCustomerId: String?
     var activeBanner: InAppPushBanner?
     var toastMessage: String?
@@ -785,6 +787,8 @@ final class AppState {
         emailError = nil
         pendingDeepLinkEmailThreadId = nil
         pendingOpenNotificationsCenter = false
+        pendingPosterPhotoByChat = [:]
+        pendingPosterEmailAttachmentByThread = [:]
         directUnreadCount = 0
         groupUnreadCount = 0
         pushRegistered = false
@@ -1782,6 +1786,54 @@ final class AppState {
     func openChatWithPrefilledDraft(_ chatId: String, text: String) {
         pendingComposerDraftByChat[chatId] = text
         openChatFromPush(chatId)
+    }
+
+    func stageOrderPosterForWhatsApp(chatId: String, data: Data, filename: String, mimeType: String = "image/jpeg", navigate: Bool = true) {
+        let trimmed = chatId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, !data.isEmpty else { return }
+        pendingPosterPhotoByChat[trimmed] = PendingPosterMedia(
+            data: data,
+            filename: filename.isEmpty ? "VialCove_Order_Poster.jpg" : filename,
+            mimeType: mimeType
+        )
+        if navigate {
+            openChatFromPush(trimmed)
+        }
+    }
+
+    @discardableResult
+    func stageOrderPosterForEmail(
+        threadId: String = "",
+        customerId: String = "",
+        email: String = "",
+        data: Data,
+        filename: String,
+        mimeType: String = "image/jpeg"
+    ) -> Bool {
+        guard !data.isEmpty else { return false }
+        let resolvedThreadId: String
+        if !threadId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            resolvedThreadId = threadId.trimmingCharacters(in: .whitespacesAndNewlines)
+        } else {
+            let lowerEmail = email.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if let hit = emailThreads.first(where: {
+                (!customerId.isEmpty && $0.customerId == customerId)
+                    || (!lowerEmail.isEmpty && $0.customerEmail.lowercased() == lowerEmail)
+            }) {
+                resolvedThreadId = hit.id
+            } else {
+                return false
+            }
+        }
+        let att = EmailOutboundAttachment(
+            filename: filename.isEmpty ? "VialCove_Order_Poster.jpg" : filename,
+            contentType: mimeType.isEmpty ? "image/jpeg" : mimeType,
+            contentBase64: data.base64EncodedString(),
+            sizeBytes: data.count
+        )
+        pendingPosterEmailAttachmentByThread[resolvedThreadId] = att
+        openEmailThreadFromNotification(resolvedThreadId)
+        return true
     }
 
     func chatById(_ chatId: String) -> ChatSummary? {

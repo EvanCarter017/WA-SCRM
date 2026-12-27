@@ -251,6 +251,10 @@ public struct CRMOrderRecord: Codable, Sendable, Identifiable, Hashable {
             || storeId == "legacy_site"
     }
     public var hasTracking: Bool { shipments.contains(where: { !$0.trackingNumber.isEmpty }) }
+    public var supportsFulfillmentPoster: Bool {
+        let st = orderStatus.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return !isManualOrder && !isAbandoned && st != "cancelled" && st != "refunded"
+    }
     public var hasLogisticsException: Bool {
         fulfillmentStatus == "exception" || fulfillmentStatus == "expired" || shipments.contains(where: \.isException)
     }
@@ -894,5 +898,212 @@ public struct CRMResolveTodoResponse: Decodable, Sendable {
         ok = (try? c.decodeIfPresent(Bool.self, forKey: .ok)) ?? true
         id = (try? c.decodeIfPresent(String.self, forKey: .id)) ?? ""
         status = (try? c.decodeIfPresent(String.self, forKey: .status)) ?? "resolved"
+    }
+}
+
+// MARK: - Order Fulfillment Poster (/api/crm/orders/poster & /api/crm/orders/poster/image)
+
+public struct OrderPosterPhotoCounts: Decodable, Sendable, Equatable {
+    public let supplier: Int
+    public let forwarder: Int
+
+    enum CodingKeys: String, CodingKey { case supplier, forwarder }
+
+    public init(supplier: Int = 0, forwarder: Int = 0) {
+        self.supplier = supplier
+        self.forwarder = forwarder
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        supplier = (try? c.decodeIfPresent(Int.self, forKey: .supplier)) ?? 0
+        forwarder = (try? c.decodeIfPresent(Int.self, forKey: .forwarder)) ?? 0
+    }
+}
+
+public struct OrderPosterRecentOrder: Identifiable, Decodable, Sendable, Equatable {
+    public var id: String { "\(storeId)|\(orderNo)" }
+    public let orderNo: String
+    public let storeId: String
+    public let status: String
+    public let isPaid: Bool
+    public let total: String
+    public let createdAt: String
+
+    enum CodingKeys: String, CodingKey { case orderNo, storeId, status, isPaid, total, createdAt }
+
+    public init(
+        orderNo: String,
+        storeId: String = "",
+        status: String = "paid",
+        isPaid: Bool = true,
+        total: String = "",
+        createdAt: String = ""
+    ) {
+        self.orderNo = orderNo
+        self.storeId = storeId
+        self.status = status
+        self.isPaid = isPaid
+        self.total = total
+        self.createdAt = createdAt
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        orderNo = (try? c.decodeIfPresent(String.self, forKey: .orderNo)) ?? ""
+        storeId = (try? c.decodeIfPresent(String.self, forKey: .storeId)) ?? ""
+        status = (try? c.decodeIfPresent(String.self, forKey: .status)) ?? ""
+        isPaid = (try? c.decodeIfPresent(Bool.self, forKey: .isPaid)) ?? true
+        total = (try? c.decodeIfPresent(String.self, forKey: .total)) ?? ""
+        createdAt = (try? c.decodeIfPresent(String.self, forKey: .createdAt)) ?? ""
+    }
+
+    public var pickerLabel: String {
+        var parts = [orderNo]
+        if !total.isEmpty { parts.append(total) }
+        if createdAt.count >= 10 {
+            let mmdd = String(createdAt.dropFirst(5).prefix(5))
+            parts.append(mmdd)
+        }
+        return parts.joined(separator: " · ")
+    }
+}
+
+public struct OrderPosterMeta: Decodable, Sendable, Equatable {
+    public let ok: Bool
+    public let posterToken: String
+    public let imageProxyUrl: String
+    public let downloadUrl: String
+    public let cacheHit: Bool
+    public let renderMs: Int
+    public let orderNo: String
+    public let storeId: String
+    public let storeDomain: String
+    public let lang: String
+    public let langSource: String
+    public let maskPrivacy: Bool
+    public let maskPrivacyLocked: Bool
+    public let width: Int
+    public let height: Int
+    public let sizeBytes: Int
+    public let mimeType: String
+    public let filename: String
+    public let expiresAt: String
+    public let trackingNumber: String
+    public let trackingState: String
+    public let photoCounts: OrderPosterPhotoCounts
+    public let recentOrders: [OrderPosterRecentOrder]
+
+    enum CodingKeys: String, CodingKey {
+        case ok, posterToken, imageProxyUrl, downloadUrl, cacheHit, renderMs
+        case orderNo, storeId, storeDomain, lang, langSource
+        case maskPrivacy, maskPrivacyLocked, width, height, sizeBytes
+        case mimeType, filename, expiresAt, trackingNumber, trackingState
+        case photoCounts, recentOrders
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        ok = (try? c.decodeIfPresent(Bool.self, forKey: .ok)) ?? true
+        posterToken = (try? c.decodeIfPresent(String.self, forKey: .posterToken)) ?? ""
+        imageProxyUrl = (try? c.decodeIfPresent(String.self, forKey: .imageProxyUrl)) ?? ""
+        downloadUrl = (try? c.decodeIfPresent(String.self, forKey: .downloadUrl)) ?? ""
+        cacheHit = (try? c.decodeIfPresent(Bool.self, forKey: .cacheHit)) ?? false
+        renderMs = (try? c.decodeIfPresent(Int.self, forKey: .renderMs)) ?? 0
+        orderNo = (try? c.decodeIfPresent(String.self, forKey: .orderNo)) ?? ""
+        storeId = (try? c.decodeIfPresent(String.self, forKey: .storeId)) ?? ""
+        storeDomain = (try? c.decodeIfPresent(String.self, forKey: .storeDomain)) ?? ""
+        lang = (try? c.decodeIfPresent(String.self, forKey: .lang)) ?? "auto"
+        langSource = (try? c.decodeIfPresent(String.self, forKey: .langSource)) ?? ""
+        maskPrivacy = (try? c.decodeIfPresent(Bool.self, forKey: .maskPrivacy)) ?? false
+        maskPrivacyLocked = (try? c.decodeIfPresent(Bool.self, forKey: .maskPrivacyLocked)) ?? false
+        width = (try? c.decodeIfPresent(Int.self, forKey: .width)) ?? 0
+        height = (try? c.decodeIfPresent(Int.self, forKey: .height)) ?? 0
+        sizeBytes = (try? c.decodeIfPresent(Int.self, forKey: .sizeBytes)) ?? 0
+        mimeType = (try? c.decodeIfPresent(String.self, forKey: .mimeType)) ?? "image/jpeg"
+        filename = (try? c.decodeIfPresent(String.self, forKey: .filename)) ?? "VialCove_Order_Poster.jpg"
+        expiresAt = (try? c.decodeIfPresent(String.self, forKey: .expiresAt)) ?? ""
+        trackingNumber = (try? c.decodeIfPresent(String.self, forKey: .trackingNumber)) ?? ""
+        trackingState = (try? c.decodeIfPresent(String.self, forKey: .trackingState)) ?? ""
+        photoCounts = (try? c.decodeIfPresent(OrderPosterPhotoCounts.self, forKey: .photoCounts)) ?? OrderPosterPhotoCounts()
+        recentOrders = (try? c.decodeIfPresent([OrderPosterRecentOrder].self, forKey: .recentOrders)) ?? []
+    }
+
+    public var trackingStateLabel: String {
+        switch trackingState.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "delivered": return "已签收"
+        case "out_for_delivery": return "派送中"
+        case "in_transit": return "运输中"
+        case "label_created", "info_received", "pending": return "已出单号"
+        case "exception", "delivery_failure", "undelivered": return "物流异常"
+        case "expired": return "物流超时"
+        case "unfulfilled": return "待发货"
+        default: return trackingState
+        }
+    }
+
+    public var formattedSize: String {
+        guard sizeBytes > 0 else { return "" }
+        if sizeBytes < 1024 { return "\(sizeBytes) B" }
+        if sizeBytes < 1024 * 1024 { return "\(sizeBytes / 1024) KB" }
+        return String(format: "%.1f MB", Double(sizeBytes) / 1_048_576.0)
+    }
+
+    public var dimensionsAndSizeLabel: String {
+        if width > 0 && height > 0 {
+            return formattedSize.isEmpty ? "\(width)×\(height)" : "\(width)×\(height) · \(formattedSize)"
+        }
+        return formattedSize
+    }
+}
+
+public struct OrderPosterRequest: Identifiable, Sendable, Equatable {
+    public let id: UUID
+    public let omsOrderId: String
+    public let orderNo: String
+    public let customerId: String
+    public let storeId: String
+    public let phone: String
+    public let email: String
+    public let customerName: String
+    public let preferredChatId: String
+    public let preferredEmailThreadId: String
+
+    public init(
+        id: UUID = UUID(),
+        omsOrderId: String = "",
+        orderNo: String = "",
+        customerId: String = "",
+        storeId: String = "",
+        phone: String = "",
+        email: String = "",
+        customerName: String = "",
+        preferredChatId: String = "",
+        preferredEmailThreadId: String = ""
+    ) {
+        self.id = id
+        self.omsOrderId = omsOrderId
+        self.orderNo = orderNo
+        self.customerId = customerId
+        self.storeId = storeId
+        self.phone = phone
+        self.email = email
+        self.customerName = customerName
+        self.preferredChatId = preferredChatId
+        self.preferredEmailThreadId = preferredEmailThreadId
+    }
+}
+
+public struct PendingPosterMedia: Identifiable, Sendable {
+    public let id: UUID
+    public let data: Data
+    public let filename: String
+    public let mimeType: String
+
+    public init(id: UUID = UUID(), data: Data, filename: String, mimeType: String = "image/jpeg") {
+        self.id = id
+        self.data = data
+        self.filename = filename
+        self.mimeType = mimeType
     }
 }
