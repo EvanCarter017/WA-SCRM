@@ -1824,8 +1824,7 @@ struct EmailThreadDetailView: View {
         stagedAttachments.append(EmailOutboundAttachment(
             filename: filename,
             contentType: mimeType.isEmpty ? "image/jpeg" : mimeType,
-            contentBase64: data.base64EncodedString(),
-            sizeBytes: data.count
+            data: data
         ))
         appState.showToast("已将履约图加入邮件待发附件")
     }

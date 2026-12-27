@@ -1828,8 +1828,7 @@ final class AppState {
         let att = EmailOutboundAttachment(
             filename: filename.isEmpty ? "VialCove_Order_Poster.jpg" : filename,
             contentType: mimeType.isEmpty ? "image/jpeg" : mimeType,
-            contentBase64: data.base64EncodedString(),
-            sizeBytes: data.count
+            data: data
         )
         pendingPosterEmailAttachmentByThread[resolvedThreadId] = att
         openEmailThreadFromNotification(resolvedThreadId)
