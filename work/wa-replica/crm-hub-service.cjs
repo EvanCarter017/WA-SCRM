@@ -4785,6 +4785,18 @@ function createCrmHubService(db, opts = {}) {
         resolvedStoreId = rawStoreId;
         mirrorOrders = listCustomerMirrorOrdersForPoster(resolvedCustomerId);
         hqParams.orderNo = rawOrderNo;
+      } else if (!forceMaskPrivacy && (rawPhone || rawEmail)) {
+        const looked = lookupCustomerForAgent({ phone: rawPhone, email: rawEmail }, user);
+        if (!looked?.id || !canUserAccessCustomer(user, looked.id)) {
+          throw Object.assign(new Error('无权查看该客户订单履约图'), { status: 403, code: 'FORBIDDEN' });
+        }
+        if (rawStoreId && !canAgentAccessStore(rawStoreId)) {
+          throw Object.assign(new Error('无权访问该店铺订单履约图'), { status: 403, code: 'FORBIDDEN' });
+        }
+        resolvedCustomerId = resolveCluster(looked.id).rootId;
+        resolvedStoreId = rawStoreId;
+        mirrorOrders = listCustomerMirrorOrdersForPoster(resolvedCustomerId);
+        hqParams.orderNo = rawOrderNo;
       } else if (isSupRole(user)) {
         hqParams.orderNo = rawOrderNo;
       } else {
@@ -4959,6 +4971,7 @@ function createCrmHubService(db, opts = {}) {
     const encToken = encodeURIComponent(posterToken);
     return {
       ok: true,
+      customerId: resolvedCustomerId,
       posterToken,
       imageProxyUrl: `/api/crm/orders/poster/image?token=${encToken}`,
       downloadUrl: `/api/crm/orders/poster/image?token=${encToken}&download=1`,

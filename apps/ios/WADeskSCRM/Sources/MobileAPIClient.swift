@@ -1602,7 +1602,7 @@ public actor MobileAPIClient {
         if !orderNo.isEmpty { q.append(URLQueryItem(name: "orderNo", value: orderNo)) }
         if !customerId.isEmpty { q.append(URLQueryItem(name: "customerId", value: customerId)) }
         if !storeId.isEmpty { q.append(URLQueryItem(name: "storeId", value: storeId)) }
-        if omsOrderId.isEmpty && orderNo.isEmpty && customerId.isEmpty {
+        if omsOrderId.isEmpty && customerId.isEmpty {
             if !phone.isEmpty { q.append(URLQueryItem(name: "phone", value: phone)) }
             if !email.isEmpty { q.append(URLQueryItem(name: "email", value: email)) }
         }

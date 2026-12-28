@@ -15,6 +15,7 @@ struct OrderPosterSheet: View {
     @State private var activeOmsOrderId: String
     @State private var activeOrderNo: String
     @State private var activeStoreId: String
+    @State private var activeCustomerId: String
     @State private var selectedLang: String = "auto"
     @State private var maskPrivacy: Bool = false
 
@@ -23,8 +24,10 @@ struct OrderPosterSheet: View {
     @State private var posterData: Data?
     @State private var posterMimeType: String = "image/jpeg"
     @State private var isLoading: Bool = true
+    @State private var loadingLabel: String = "正在重新生成履约图…"
     @State private var isFreshRefresh: Bool = false
     @State private var errorMessage: String?
+    @State private var inlineBannerError: String?
     @State private var requestSeq: Int = 0
 
     @State private var isSavingPhoto: Bool = false
@@ -42,6 +45,7 @@ struct OrderPosterSheet: View {
         _activeOmsOrderId = State(initialValue: request.omsOrderId)
         _activeOrderNo = State(initialValue: request.orderNo)
         _activeStoreId = State(initialValue: request.storeId)
+        _activeCustomerId = State(initialValue: request.customerId)
     }
 
     private var lockedMask: Bool {
@@ -90,6 +94,29 @@ struct OrderPosterSheet: View {
                 if let meta {
                     metaInfoStrip(meta)
                 }
+                if let bannerErr = inlineBannerError {
+                    HStack(spacing: 8) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .font(.caption)
+                            .foregroundStyle(WADeskTheme.dangerRed)
+                        Text(bannerErr)
+                            .font(.caption2.weight(.medium))
+                            .foregroundStyle(WADeskTheme.dangerRed)
+                            .fixedSize(horizontal: false, vertical: true)
+                        Spacer(minLength: 4)
+                        Button {
+                            inlineBannerError = nil
+                        } label: {
+                            Image(systemName: "xmark.circle.fill")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 8)
+                    .background(WADeskTheme.dangerRed.opacity(0.10))
+                }
                 Divider().opacity(0.5)
                 posterCanvas
                 Divider().opacity(0.5)
@@ -114,7 +141,15 @@ struct OrderPosterSheet: View {
                 }
             }
             .task {
-                await loadPoster(fresh: false)
+                await loadPoster(
+                    targetOmsOrderId: activeOmsOrderId,
+                    targetOrderNo: activeOrderNo,
+                    targetStoreId: activeStoreId,
+                    targetLang: selectedLang,
+                    targetMask: maskPrivacy,
+                    fresh: false,
+                    statusLabel: "正在生成高清履约图…"
+                )
             }
             .fullScreenCover(isPresented: $showFullScreenZoom) {
                 if let img = posterImage {
@@ -144,10 +179,17 @@ struct OrderPosterSheet: View {
                         ForEach(recent) { ro in
                             Button {
                                 guard ro.orderNo.caseInsensitiveCompare(activeOrderNo) != .orderedSame else { return }
-                                activeOmsOrderId = ""
-                                activeOrderNo = ro.orderNo
-                                activeStoreId = ro.storeId
-                                Task { await loadPoster(fresh: false) }
+                                Task {
+                                    await loadPoster(
+                                        targetOmsOrderId: "",
+                                        targetOrderNo: ro.orderNo,
+                                        targetStoreId: ro.storeId,
+                                        targetLang: selectedLang,
+                                        targetMask: maskPrivacy,
+                                        fresh: false,
+                                        statusLabel: "正在切换订单 #\(ro.orderNo)…"
+                                    )
+                                }
                             } label: {
                                 Label(
                                     ro.pickerLabel,
@@ -198,7 +240,23 @@ struct OrderPosterSheet: View {
 
             // Language picker + Privacy mask + Fresh re-render
             HStack(spacing: 8) {
-                Picker("出图语言", selection: $selectedLang) {
+                Picker("出图语言", selection: Binding(
+                    get: { selectedLang },
+                    set: { nextLang in
+                        guard nextLang != selectedLang, !isLoading else { return }
+                        Task {
+                            await loadPoster(
+                                targetOmsOrderId: activeOmsOrderId,
+                                targetOrderNo: activeOrderNo,
+                                targetStoreId: activeStoreId,
+                                targetLang: nextLang,
+                                targetMask: maskPrivacy,
+                                fresh: false,
+                                statusLabel: "正在切换出图语言…"
+                            )
+                        }
+                    }
+                )) {
                     Text(selectedLang == "auto" && !(meta?.lang.isEmpty ?? true) && meta?.lang.lowercased() != "auto"
                          ? "自动(\(meta!.lang.uppercased()))"
                          : "自动").tag("auto")
@@ -208,21 +266,28 @@ struct OrderPosterSheet: View {
                 }
                 .pickerStyle(.segmented)
                 .disabled(isLoading)
-                .onChange(of: selectedLang) { _, _ in
-                    Task { await loadPoster(fresh: false) }
-                }
             }
 
             HStack(spacing: 8) {
                 Button {
                     guard !lockedMask, !isLoading else { return }
-                    maskPrivacy.toggle()
-                    Task { await loadPoster(fresh: false) }
+                    let nextMask = !maskPrivacy
+                    Task {
+                        await loadPoster(
+                            targetOmsOrderId: activeOmsOrderId,
+                            targetOrderNo: activeOrderNo,
+                            targetStoreId: activeStoreId,
+                            targetLang: selectedLang,
+                            targetMask: nextMask,
+                            fresh: false,
+                            statusLabel: nextMask ? "正在生成隐私打码版…" : "正在切换为原图版…"
+                        )
+                    }
                 } label: {
                     HStack(spacing: 4) {
                         Image(systemName: (lockedMask || maskPrivacy) ? "lock.shield.fill" : "shield")
                             .font(.caption2)
-                        Text(lockedMask ? "隐私打码（已强锁）" : (maskPrivacy ? "隐私打码：开" : "隐私打码：关"))
+                        Text(lockedMask ? "隐私打码（已强锁）" : (maskPrivacy ? "隐私打码：已开启" : "隐私打码：关"))
                             .font(.caption2.weight(.semibold))
                     }
                     .foregroundStyle((lockedMask || maskPrivacy) ? WADeskTheme.warningAmber : .secondary)
@@ -239,7 +304,17 @@ struct OrderPosterSheet: View {
                 Spacer()
 
                 Button {
-                    Task { await loadPoster(fresh: true) }
+                    Task {
+                        await loadPoster(
+                            targetOmsOrderId: activeOmsOrderId,
+                            targetOrderNo: activeOrderNo,
+                            targetStoreId: activeStoreId,
+                            targetLang: selectedLang,
+                            targetMask: maskPrivacy,
+                            fresh: true,
+                            statusLabel: "正在同步最新轨迹并重渲染…"
+                        )
+                    }
                 } label: {
                     HStack(spacing: 4) {
                         if isLoading && isFreshRefresh {
@@ -308,7 +383,17 @@ struct OrderPosterSheet: View {
                     Text(err)
                 } actions: {
                     Button("重新生成") {
-                        Task { await loadPoster(fresh: false) }
+                        Task {
+                            await loadPoster(
+                                targetOmsOrderId: activeOmsOrderId,
+                                targetOrderNo: activeOrderNo,
+                                targetStoreId: activeStoreId,
+                                targetLang: selectedLang,
+                                targetMask: maskPrivacy,
+                                fresh: false,
+                                statusLabel: "正在重新生成履约图…"
+                            )
+                        }
                     }
                     .buttonStyle(.borderedProminent)
                 }
@@ -339,7 +424,7 @@ struct OrderPosterSheet: View {
                                 ProgressView()
                                     .controlSize(.regular)
                                     .tint(.white)
-                                Text(isFreshRefresh ? "正在同步最新轨迹并重渲染…" : "正在重新生成履约图…")
+                                Text(loadingLabel)
                                     .font(.caption.weight(.semibold))
                                     .foregroundStyle(.white)
                             }
@@ -439,37 +524,68 @@ struct OrderPosterSheet: View {
 
     // MARK: - Network & Delivery Actions
 
-    private func loadPoster(fresh: Bool) async {
+    private func loadPoster(
+        targetOmsOrderId: String,
+        targetOrderNo: String,
+        targetStoreId: String,
+        targetLang: String,
+        targetMask: Bool,
+        fresh: Bool,
+        statusLabel: String
+    ) async {
         requestSeq += 1
         let seq = requestSeq
         isLoading = true
         isFreshRefresh = fresh
+        loadingLabel = statusLabel
         errorMessage = nil
+        inlineBannerError = nil
 
         do {
+            // Ensure canonical customerId is resolved when opened directly from a chat before 360° dossier loaded
+            var cid = activeCustomerId
+            if cid.isEmpty && (!request.preferredChatId.isEmpty || !request.phone.isEmpty || !request.email.isEmpty) {
+                if let looked = try? await appState.api.lookupCRMCustomer(
+                    waChat: request.preferredChatId,
+                    phone: request.phone,
+                    email: request.email
+                ), !looked.id.isEmpty {
+                    cid = looked.id
+                    if seq == requestSeq {
+                        activeCustomerId = cid
+                    }
+                }
+            }
+            guard seq == requestSeq else { return }
+
+            let effectiveMaskReq = lockedMask ? true : targetMask
             let fetchedMeta = try await appState.api.fetchOrderPoster(
-                omsOrderId: activeOmsOrderId,
-                orderNo: activeOrderNo,
-                customerId: request.customerId,
-                storeId: activeStoreId,
+                omsOrderId: targetOmsOrderId,
+                orderNo: targetOrderNo,
+                customerId: cid,
+                storeId: targetStoreId,
                 phone: request.phone,
                 email: request.email,
-                lang: selectedLang,
-                maskPrivacy: lockedMask ? true : maskPrivacy,
+                lang: targetLang,
+                maskPrivacy: effectiveMaskReq,
                 fresh: fresh,
                 showPartners: true
             )
             guard seq == requestSeq else { return }
-            meta = fetchedMeta
-            if !fetchedMeta.orderNo.isEmpty { activeOrderNo = fetchedMeta.orderNo }
-            if !fetchedMeta.storeId.isEmpty { activeStoreId = fetchedMeta.storeId }
-            if fetchedMeta.maskPrivacyLocked { maskPrivacy = true }
-
             let payload = try await appState.api.fetchOrderPosterImage(posterToken: fetchedMeta.posterToken)
             guard seq == requestSeq else { return }
             guard let uiImage = UIImage(data: payload.data) else {
                 throw MobileAPIError.decodingFailed
             }
+
+            // Commit ALL displayed control states atomically ONLY AFTER the new poster image succeeds!
+            meta = fetchedMeta
+            if !fetchedMeta.customerId.isEmpty { activeCustomerId = fetchedMeta.customerId }
+            activeOmsOrderId = targetOmsOrderId
+            activeOrderNo = fetchedMeta.orderNo.isEmpty ? targetOrderNo : fetchedMeta.orderNo
+            activeStoreId = fetchedMeta.storeId.isEmpty ? targetStoreId : fetchedMeta.storeId
+            selectedLang = targetLang
+            maskPrivacy = fetchedMeta.maskPrivacyLocked ? true : fetchedMeta.maskPrivacy
             posterData = payload.data
             posterMimeType = payload.contentType.isEmpty ? fetchedMeta.mimeType : payload.contentType
             posterImage = uiImage
@@ -479,9 +595,14 @@ struct OrderPosterSheet: View {
             guard seq == requestSeq else { return }
             isLoading = false
             isFreshRefresh = false
-            errorMessage = error.localizedDescription
             if posterImage != nil {
-                appState.showToast("履约图更新失败：\(error.localizedDescription)")
+                // Keep controls synced to the actually displayed poster (never fake-toggle on failure!)
+                if let currentMeta = meta {
+                    maskPrivacy = currentMeta.maskPrivacyLocked ? true : currentMeta.maskPrivacy
+                }
+                inlineBannerError = "重出图失败：\(error.localizedDescription)"
+            } else {
+                errorMessage = error.localizedDescription
             }
         }
     }

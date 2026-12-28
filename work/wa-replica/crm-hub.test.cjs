@@ -3524,6 +3524,7 @@ test('Order fulfillment poster same-origin proxy: HMAC GET signing, RAM caching,
     assert.equal(p1.status, 200);
     const j1 = await p1.json();
     assert.equal(j1.ok, true);
+    assert.equal(j1.customerId, ordRes.customerId);
     assert.equal(j1.orderNo, 'PR20261212948');
     assert.equal(j1.lang, 'es');
     assert.equal(j1.maskPrivacy, false);
@@ -3532,6 +3533,25 @@ test('Order fulfillment poster same-origin proxy: HMAC GET signing, RAM caching,
     assert.ok(j1.imageProxyUrl.startsWith('/api/crm/orders/poster/image?token='));
     assert.equal(j1.photoCounts.supplier, 2);
     assert.equal(j1.recentOrders.length, 2);
+
+    // 1b) Brand-new unmirrored HQ order queried with orderNo + phone succeeds for owning agent (e.g. toggling maskPrivacy=1)
+    //     while bare orderNo without customerId or phone remains 403 for non-supervisors!
+    const pUnmirroredBare = await fetch(`${app.baseUrl}/api/crm/orders/poster?orderNo=${encodeURIComponent('PR20261228999')}&storeId=s0010&maskPrivacy=1`, {
+      headers: { Cookie: mangoCookie },
+    });
+    assert.equal(pUnmirroredBare.status, 403);
+    const pUnmirroredPhone = await fetch(`${app.baseUrl}/api/crm/orders/poster?orderNo=${encodeURIComponent('PR20261228999')}&storeId=s0010&phone=${encodeURIComponent('+19392878467')}&maskPrivacy=1`, {
+      headers: { Cookie: mangoCookie },
+    });
+    assert.equal(pUnmirroredPhone.status, 200);
+    const jUnmirroredPhone = await pUnmirroredPhone.json();
+    assert.equal(jUnmirroredPhone.customerId, ordRes.customerId);
+    assert.equal(jUnmirroredPhone.maskPrivacy, true);
+    assert.equal(hqRequests.at(-1).maskPrivacy, true);
+    const pUnmirroredCross = await fetch(`${app.baseUrl}/api/crm/orders/poster?orderNo=${encodeURIComponent('PR20261228999')}&storeId=s0010&phone=${encodeURIComponent('+19392878467')}&maskPrivacy=1`, {
+      headers: { Cookie: lijunCookie },
+    });
+    assert.equal(pUnmirroredCross.status, 403);
 
     // 2) Streaming image proxy hits HQ once and serves 2nd request from RAM cache
     const img1 = await fetch(`${app.baseUrl}${j1.imageProxyUrl}`, { headers: { Cookie: mangoCookie } });

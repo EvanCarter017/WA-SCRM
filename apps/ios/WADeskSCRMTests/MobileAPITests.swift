@@ -1687,6 +1687,7 @@ final class MobileAPITests: XCTestCase {
         let posterJSON = """
         {
           "ok": true,
+          "customerId": "cust_2f850669bcc9479a9ab3ae9f2b0dbc24",
           "posterToken": "pt_live_abc123",
           "imageProxyUrl": "/api/crm/orders/poster/image?token=pt_live_abc123",
           "downloadUrl": "/api/crm/orders/poster/image?token=pt_live_abc123&download=1",
@@ -1716,6 +1717,7 @@ final class MobileAPITests: XCTestCase {
         """
         let meta = try JSONDecoder().decode(OrderPosterMeta.self, from: Data(posterJSON.utf8))
         XCTAssertTrue(meta.ok)
+        XCTAssertEqual(meta.customerId, "cust_2f850669bcc9479a9ab3ae9f2b0dbc24")
         XCTAssertEqual(meta.posterToken, "pt_live_abc123")
         XCTAssertEqual(meta.orderNo, "US20261224691")
         XCTAssertEqual(meta.storeDomain, "lumornea.com")
@@ -1769,5 +1771,19 @@ final class MobileAPITests: XCTestCase {
         XCTAssertEqual(state.pendingDeepLinkEmailThreadId, "th_poster_1")
         XCTAssertEqual(state.pendingPosterEmailAttachmentByThread["th_poster_1"]?.filename, "VialCove_US20261224691_EN.jpg")
         XCTAssertEqual(state.pendingPosterEmailAttachmentByThread["th_poster_1"]?.sizeBytes, sampleJpeg.count)
+
+        // 4. AppState.findCRMCustomerId resolves canonical V2 customerId from crmCustomers even when 360 cache is cold
+        let rosterJSON = """
+        {"ok":true,"total":1,"items":[{"id":"cust_2f850669bcc9479a9ab3ae9f2b0dbc24","name":"Maria","primaryPhone":"+17875556684","waAvatarChat":"43658392936660@lid"}]}
+        """
+        let roster = try JSONDecoder().decode(CRMCustomerListResponse.self, from: Data(rosterJSON.utf8))
+        state.crmCustomers = roster.items
+        let coldChat = ChatSummary(
+            chatId: "43658392936660@lid", customerId: "cmxjdsyrj2edo", account: "amxjdpbhprd9d",
+            name: "Maria", phone: "+1 (787) 555-6684", isGroup: false, unread: 0, pinned: false,
+            muted: false, archived: false, tags: [], tier: "S", status: "converted",
+            lastMessageText: "", lastMessageSide: "in", lastMessageAt: 1000, avatarUrl: ""
+        )
+        XCTAssertEqual(state.findCRMCustomerId(forChat: coldChat), "cust_2f850669bcc9479a9ab3ae9f2b0dbc24")
     }
 }

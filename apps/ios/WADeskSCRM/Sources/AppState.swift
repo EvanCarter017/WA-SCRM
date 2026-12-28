@@ -1539,6 +1539,23 @@ final class AppState {
         return fetched
     }
 
+    /// Resolves the canonical V2 CRM customerId for a WhatsApp chat from L1/L2 360 cache or hydrated V2 roster.
+    func findCRMCustomerId(forChat chat: ChatSummary) -> String {
+        let key = customer360CacheKey(chat: chat)
+        if let cached = cachedCustomer360(key: key), !cached.id.isEmpty {
+            return cached.id
+        }
+        if let byChat = crmCustomers.first(where: { !$0.waAvatarChat.isEmpty && $0.waAvatarChat == chat.chatId }) {
+            return byChat.id
+        }
+        let digits = chat.phone.filter(\.isNumber)
+        if digits.count >= 7,
+           let byPhone = crmCustomers.first(where: { $0.primaryPhone.filter(\.isNumber) == digits }) {
+            return byPhone.id
+        }
+        return ""
+    }
+
     /// Finds matching local WhatsApp chat by customerId, chatId, or normalized phone digits (without switching tab).
     func findChatForCRMCustomer(customerId: String = "", waChat: String = "", phone: String = "") -> ChatSummary? {
         if !waChat.isEmpty, let byChat = chatById(waChat) {

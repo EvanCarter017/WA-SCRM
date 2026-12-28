@@ -971,6 +971,7 @@ public struct OrderPosterRecentOrder: Identifiable, Decodable, Sendable, Equatab
 
 public struct OrderPosterMeta: Decodable, Sendable, Equatable {
     public let ok: Bool
+    public let customerId: String
     public let posterToken: String
     public let imageProxyUrl: String
     public let downloadUrl: String
@@ -995,7 +996,7 @@ public struct OrderPosterMeta: Decodable, Sendable, Equatable {
     public let recentOrders: [OrderPosterRecentOrder]
 
     enum CodingKeys: String, CodingKey {
-        case ok, posterToken, imageProxyUrl, downloadUrl, cacheHit, renderMs
+        case ok, customerId, posterToken, imageProxyUrl, downloadUrl, cacheHit, renderMs
         case orderNo, storeId, storeDomain, lang, langSource
         case maskPrivacy, maskPrivacyLocked, width, height, sizeBytes
         case mimeType, filename, expiresAt, trackingNumber, trackingState
@@ -1005,6 +1006,7 @@ public struct OrderPosterMeta: Decodable, Sendable, Equatable {
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         ok = (try? c.decodeIfPresent(Bool.self, forKey: .ok)) ?? true
+        customerId = (try? c.decodeIfPresent(String.self, forKey: .customerId)) ?? ""
         posterToken = (try? c.decodeIfPresent(String.self, forKey: .posterToken)) ?? ""
         imageProxyUrl = (try? c.decodeIfPresent(String.self, forKey: .imageProxyUrl)) ?? ""
         downloadUrl = (try? c.decodeIfPresent(String.self, forKey: .downloadUrl)) ?? ""

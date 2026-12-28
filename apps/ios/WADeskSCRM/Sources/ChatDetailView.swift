@@ -1890,10 +1890,11 @@ struct ChatDetailView: View {
         let key = appState.customer360CacheKey(chat: currentChat)
         let cached360 = appState.cachedCustomer360(key: key)
         let latestOrd = cached360?.orders.first(where: \.supportsFulfillmentPoster)
+        let resolvedCid = appState.findCRMCustomerId(forChat: currentChat)
         posterRequest = OrderPosterRequest(
             omsOrderId: latestOrd?.omsOrderId ?? "",
             orderNo: latestOrd?.orderNumber ?? "",
-            customerId: cached360?.id ?? "",
+            customerId: resolvedCid,
             storeId: latestOrd?.storeId ?? "",
             phone: cached360?.primaryPhone ?? currentChat.phone,
             email: cached360?.primaryEmail ?? "",
