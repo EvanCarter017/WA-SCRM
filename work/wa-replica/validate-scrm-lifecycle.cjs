@@ -1361,6 +1361,27 @@ assert(
     'BROADCAST MANAGEMENT GATE: broadcast tables, WA 10/hr rolling quota, non-parallel mutex, internal WA bridge + Nginx 404 isolation, all 4 enqueue entry points, and agent/master Broadcast Manager UI must stay wired'
   );
 }
+// 25) Service Mail Box Isolated Reply Gate (RFC 5322 reply + vendor follow-up grouping + zero customer/todo/notification pollution)
+{
+  const crmDbSrc = read(path.join(__dirname, 'crm-hub-db.cjs'));
+  const emailSvcSrc = read(path.join(__dirname, 'crm-email-service.cjs'));
+  const crmHubSvcSrc = read(path.join(__dirname, 'crm-hub-service.cjs'));
+  const crmApiSrc = read(path.join(__dirname, 'crm-hub-api.cjs'));
+  assert(
+    crmDbSrc.includes('idx_crm_email_svc_msgs_parent') &&
+    crmDbSrc.includes('attachments_json') &&
+    crmDbSrc.includes('send_status') &&
+    emailSvcSrc.includes('async function replyServiceEmail(') &&
+    emailSvcSrc.includes('matchedSvcParent') &&
+    crmHubSvcSrc.includes('replyServiceEmail: emailService.replyServiceEmail') &&
+    crmApiSrc.includes('/^\\/api\\/crm\\/emails\\/service\\/([^/]+)\\/reply$/') &&
+    crmV2Source.includes('data-em-svc-reply-form') &&
+    crmV2Source.includes('crm2-em-svc-out-card') &&
+    crmV2Source.includes('crm2-em-svc-noreply-warn') &&
+    builtCss.includes('.crm2-em-svc-out-card'),
+    'SERVICE MAIL REPLY GATE: isolated service mail reply schema, backend replyServiceEmail + vendor follow-up grouping, API route, and UI composer/thread cards must stay wired'
+  );
+}
 const summary = {
   version: req.version,
   status: 'passed',

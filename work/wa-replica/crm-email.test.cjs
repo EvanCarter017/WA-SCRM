@@ -1520,3 +1520,190 @@ test('service mail isolation: Outscraper/Apollo/MillionVerifier bypass crm_custo
     cleanupDir(dir);
   }
 });
+
+test('service mail isolated reply: Cloudflare send, RFC 5322 threading, vendor follow-up grouping, RBAC, cascade delete & zero customer pollution', async () => {
+  const dir = makeTempDir();
+  let srv;
+  try {
+    srv = await startTestServer(dir);
+    await srv.site.auth.createUser({ username: 'admin', password: 'AdminPass123!', name: '主管', role: 'admin', mustChange: false });
+    await srv.site.auth.createUser({ username: 'sup', password: 'SupPass123!', name: '监管', role: 'supervisor', mustChange: false });
+    await srv.site.auth.createUser({ username: 'tech', password: 'TechPass123!', name: '运维', role: 'tech', mustChange: false });
+    await srv.site.auth.createUser({ username: 'mango', password: 'MangoPass123!', name: '芒果', role: 'agent', site: 'mango', mustChange: false });
+    await srv.site.auth.createUser({ username: 'lijun', password: 'LijunPass123!', name: '李军', role: 'agent', site: 'lijun', mustChange: false });
+    srv.hub.service.setUserBoundStoreIds('mango', ['s0010']);
+    srv.hub.service.setUserBoundStoreIds('lijun', ['s0006']);
+
+    crmEmail.updateChannelConfig(dir, 's0010', {
+      cfAccountLabel: '芒果',
+      accountId: '0123456789abcdef0123456789118c08',
+      apiToken: 'cf_tok_svc_reply_secret_12345678',
+      fromPrefix: 'support',
+      fromName: 'Dalhoben',
+      enabled: true,
+    }, { by: 'tech' });
+
+    const supCookie = await loginCookie(srv.base, 'sup', 'SupPass123!');
+    const techCookie = await loginCookie(srv.base, 'tech', 'TechPass123!');
+    const mangoCookie = await loginCookie(srv.base, 'mango', 'MangoPass123!');
+    const lijunCookie = await loginCookie(srv.base, 'lijun', 'LijunPass123!');
+
+    // 1. Ingest inbound MillionVerifier support email with explicit Reply-To
+    const t0 = new Date(Date.now() - 120_000).toISOString();
+    const inb = srv.hub.service.ingestInboundEmail({
+      fromEmail: 'support@millionverifier.com',
+      replyTo: 'billing-help@millionverifier.com',
+      fromName: 'MillionVerifier Support',
+      toEmail: 'jessica@dalhoben.com',
+      subject: 'Invoice #MV-4421 Question',
+      text: 'Hello, please confirm your company billing address for Invoice #MV-4421.',
+      html: '<p>Hello, please confirm your company billing address for Invoice #MV-4421.</p>',
+      messageId: '<mv-root-4421@millionverifier.com>',
+      occurredAt: t0,
+    });
+    assert.equal(inb.ok, true);
+    assert.equal(inb.serviceRouted, true);
+    assert.equal(inb.storeId, 's0010');
+    const rootId = inb.serviceMessageId;
+
+    // List returns root with globalPolicy + availableChannels
+    const list0 = await (await fetch(`${srv.base}/api/crm/emails/service`, { headers: { Cookie: mangoCookie } })).json();
+    assert.equal(list0.items.length, 1);
+    assert.equal(list0.items[0].id, rootId);
+    assert.equal(list0.items[0].replyCount, 0);
+    assert.equal(list0.items[0].hasOutboundReply, false);
+    assert.ok(list0.globalPolicy && list0.globalPolicy.defaultPrefix === 'support', 'globalPolicy must be populated');
+
+    // 2. RBAC checks: supervisor (read-only), cross-store agent (lijun), tech -> all 403; unbound store -> 403; empty body -> 400
+    assert.equal((await fetch(`${srv.base}/api/crm/emails/service/${encodeURIComponent(rootId)}/reply`, {
+      method: 'POST',
+      headers: { Cookie: supCookie, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ text: 'Supervisor trying to reply' }),
+    })).status, 403);
+    assert.equal((await fetch(`${srv.base}/api/crm/emails/service/${encodeURIComponent(rootId)}/reply`, {
+      method: 'POST',
+      headers: { Cookie: lijunCookie, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ text: 'Cross-store agent trying to reply' }),
+    })).status, 403);
+    assert.equal((await fetch(`${srv.base}/api/crm/emails/service/${encodeURIComponent(rootId)}/reply`, {
+      method: 'POST',
+      headers: { Cookie: techCookie, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ text: 'Tech trying to reply' }),
+    })).status, 403);
+    assert.equal((await fetch(`${srv.base}/api/crm/emails/service/${encodeURIComponent(rootId)}/reply`, {
+      method: 'POST',
+      headers: { Cookie: mangoCookie, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ storeId: 's0006', text: 'Unauthorized store' }),
+    })).status, 403);
+    assert.equal((await fetch(`${srv.base}/api/crm/emails/service/${encodeURIComponent(rootId)}/reply`, {
+      method: 'POST',
+      headers: { Cookie: mangoCookie, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ text: '   ' }),
+    })).status, 400);
+
+    // 3. Authorized agent mango replies with English-name sender + attachment
+    const replyRes = await fetch(`${srv.base}/api/crm/emails/service/${encodeURIComponent(rootId)}/reply`, {
+      method: 'POST',
+      headers: { Cookie: mangoCookie, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        agentEnglishName: 'Jessica',
+        text: 'Hi MillionVerifier team, please update our billing address to Suite 200.',
+        attachments: [{
+          filename: 'billing-info.txt',
+          contentType: 'text/plain',
+          contentBase64: Buffer.from('Company Billing Suite 200', 'utf8').toString('base64'),
+        }],
+      }),
+    });
+    assert.equal(replyRes.status, 200);
+    const replyJson = await replyRes.json();
+    assert.equal(replyJson.ok, true);
+    assert.equal(replyJson.reply.direction, 'outbound');
+    assert.equal(replyJson.reply.parentId, rootId);
+    assert.equal(replyJson.reply.sendStatus, 'sent');
+    assert.equal(replyJson.reply.fromEmail, 'jessica@dalhoben.com');
+    assert.equal(replyJson.reply.toEmail, 'billing-help@millionverifier.com', 'must default to replyTo over fromEmail');
+    assert.equal(replyJson.reply.subject, 'Re: Invoice #MV-4421 Question');
+    assert.equal(replyJson.reply.attachments.length, 1);
+    assert.equal(replyJson.reply.attachments[0].filename, 'billing-info.txt');
+    assert.ok(replyJson.reply.rfcMessageId);
+
+    // Verify Cloudflare request headers (RFC 5322 threading, NO List-Unsubscribe)
+    assert.equal(srv.cfRequests.length, 1);
+    const cfBody = srv.cfRequests[0].body;
+    assert.deepEqual(cfBody.to, ['billing-help@millionverifier.com']);
+    assert.equal(cfBody.subject, 'Re: Invoice #MV-4421 Question');
+    assert.equal(cfBody.headers['In-Reply-To'], '<mv-root-4421@millionverifier.com>');
+    assert.equal(cfBody.headers.References, '<mv-root-4421@millionverifier.com>');
+    assert.equal(cfBody.headers['List-Unsubscribe'], undefined, 'service replies must not attach marketing List-Unsubscribe');
+    assert.equal(cfBody.attachments.length, 1);
+
+    // STRICT ZERO-POLLUTION INVARIANT after outbound reply
+    assert.equal(srv.hub.db.prepare(`SELECT COUNT(*) AS n FROM crm_customers`).get().n, 0, 'service reply must NOT create crm_customers');
+    assert.equal(srv.hub.db.prepare(`SELECT COUNT(*) AS n FROM crm_email_threads`).get().n, 0, 'service reply must NOT create crm_email_threads');
+    assert.equal(srv.hub.db.prepare(`SELECT COUNT(*) AS n FROM crm_email_messages`).get().n, 0, 'service reply must NOT create crm_email_messages');
+    assert.equal(srv.hub.db.prepare(`SELECT COUNT(*) AS n FROM crm_todos`).get().n, 0, 'service reply must NOT create crm_todos');
+    assert.equal(srv.hub.db.prepare(`SELECT COUNT(*) AS n FROM crm_notifications`).get().n, 0, 'service reply must NOT emit bell notifications');
+
+    // List aggregates reply onto root without duplicating rows
+    const list1 = await (await fetch(`${srv.base}/api/crm/emails/service`, { headers: { Cookie: mangoCookie } })).json();
+    assert.equal(list1.items.length, 1);
+    assert.equal(list1.items[0].replyCount, 1);
+    assert.equal(list1.items[0].hasOutboundReply, true);
+    assert.equal(list1.items[0].unread, false);
+
+    // 4. Vendor follow-up from an arbitrary helpdesk relay domain matching our outbound rfcMessageId via In-Reply-To
+    const t2 = new Date(Date.now() + 2000).toISOString();
+    const followUp = srv.hub.service.ingestInboundEmail({
+      fromEmail: 'sam@zendesk-relay.example.net',
+      fromName: 'Sam (MV Billing)',
+      toEmail: 'jessica@dalhoben.com',
+      subject: 'Re: Invoice #MV-4421 Question',
+      text: 'Updated! Your revised invoice is now ready.',
+      inReplyTo: replyJson.reply.rfcMessageId,
+      references: ['<mv-root-4421@millionverifier.com>', replyJson.reply.rfcMessageId],
+      messageId: '<mv-followup-4421@zendesk-relay.example.net>',
+      occurredAt: t2,
+    });
+    assert.equal(followUp.ok, true);
+    assert.equal(followUp.serviceRouted, true, 'vendor follow-up referencing service reply must route back to service box');
+    assert.equal(followUp.parentId, rootId);
+
+    // STRICT ZERO-POLLUTION INVARIANT after vendor follow-up
+    assert.equal(srv.hub.db.prepare(`SELECT COUNT(*) AS n FROM crm_customers`).get().n, 0);
+    assert.equal(srv.hub.db.prepare(`SELECT COUNT(*) AS n FROM crm_email_threads`).get().n, 0);
+    assert.equal(srv.hub.db.prepare(`SELECT COUNT(*) AS n FROM crm_todos`).get().n, 0);
+    assert.equal(srv.hub.db.prepare(`SELECT COUNT(*) AS n FROM crm_notifications`).get().n, 0);
+
+    // Root becomes unread again and aggregates both replies
+    const list2 = await (await fetch(`${srv.base}/api/crm/emails/service`, { headers: { Cookie: mangoCookie } })).json();
+    assert.equal(list2.items.length, 1);
+    assert.equal(list2.items[0].replyCount, 2);
+    assert.equal(list2.items[0].unread, true);
+    assert.equal(list2.counts.unread, 1);
+
+    // Opening detail returns chronological replies [outbound, inbound] and marks root + children read
+    const detail = await (await fetch(`${srv.base}/api/crm/emails/service/${encodeURIComponent(rootId)}`, { headers: { Cookie: mangoCookie } })).json();
+    assert.equal(detail.item.id, rootId);
+    assert.equal(detail.item.unread, false);
+    assert.equal(detail.replies.length, 2);
+    assert.equal(detail.replies[0].direction, 'outbound');
+    assert.equal(detail.replies[1].direction, 'inbound');
+    assert.equal(detail.replies[1].fromEmail, 'sam@zendesk-relay.example.net');
+    assert.ok(detail.globalPolicy && detail.globalPolicy.defaultPrefix === 'support');
+
+    const list3 = await (await fetch(`${srv.base}/api/crm/emails/service`, { headers: { Cookie: mangoCookie } })).json();
+    assert.equal(list3.counts.unread, 0);
+
+    // 5. Deleting root cascades and deletes root + all child replies
+    const delRes = await (await fetch(`${srv.base}/api/crm/emails/service/${encodeURIComponent(rootId)}`, {
+      method: 'DELETE',
+      headers: { Cookie: mangoCookie },
+    })).json();
+    assert.equal(delRes.deleted, true);
+    assert.equal(srv.hub.db.prepare(`SELECT COUNT(*) AS n FROM crm_email_service_messages`).get().n, 0, 'cascade delete must remove root + replies');
+  } finally {
+    await srv?.close();
+    cleanupDir(dir);
+  }
+});

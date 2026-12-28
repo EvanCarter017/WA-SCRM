@@ -846,6 +846,14 @@ function createCrmHubApi({ dir, site, apnsPush = null, options = {} }) {
         return sendJson(res, 200, service.markServiceEmailRead(user, sid, { unread: Boolean(body?.unread) }));
       }
 
+      const emailSvcReplyMatch = pathname.match(/^\/api\/crm\/emails\/service\/([^/]+)\/reply$/);
+      if (method === 'POST' && emailSvcReplyMatch) {
+        const sid = decodeURIComponent(emailSvcReplyMatch[1]);
+        const body = JSON.parse((await readRawBody(req, MAX_EMAIL_BODY_BYTES)) || '{}');
+        const out = await service.replyServiceEmail(user, sid, body);
+        return sendJson(res, 200, out);
+      }
+
       const emailSvcItemMatch = pathname.match(/^\/api\/crm\/emails\/service\/([^/]+)$/);
       if (method === 'GET' && emailSvcItemMatch) {
         const sid = decodeURIComponent(emailSvcItemMatch[1]);

@@ -471,6 +471,10 @@ function openCrmDb(dbPath) {
       store_domain TEXT NOT NULL DEFAULT '',
       service_key TEXT NOT NULL DEFAULT 'custom',
       service_label TEXT NOT NULL DEFAULT '',
+      direction TEXT NOT NULL DEFAULT 'inbound' CHECK (direction IN ('inbound', 'outbound')),
+      parent_id TEXT NOT NULL DEFAULT '',
+      in_reply_to TEXT NOT NULL DEFAULT '',
+      actor TEXT NOT NULL DEFAULT '',
       from_email TEXT NOT NULL DEFAULT '',
       reply_to TEXT NOT NULL DEFAULT '',
       from_name TEXT NOT NULL DEFAULT '',
@@ -480,6 +484,9 @@ function openCrmDb(dbPath) {
       text_body TEXT NOT NULL DEFAULT '',
       html_body TEXT NOT NULL DEFAULT '',
       snippet TEXT NOT NULL DEFAULT '',
+      attachments_json TEXT NOT NULL DEFAULT '[]',
+      send_status TEXT NOT NULL DEFAULT 'received',
+      send_error TEXT NOT NULL DEFAULT '',
       unread INTEGER NOT NULL DEFAULT 1,
       occurred_at TEXT NOT NULL,
       created_at TEXT NOT NULL
@@ -672,6 +679,16 @@ function openCrmDb(dbPath) {
 
   const emMsgCols = new Set(db.prepare(`PRAGMA table_info(crm_email_messages)`).all().map((c) => c.name));
   if (!emMsgCols.has('translated_subject')) db.exec(`ALTER TABLE crm_email_messages ADD COLUMN translated_subject TEXT NOT NULL DEFAULT '';`);
+
+  const svcMsgCols = new Set(db.prepare(`PRAGMA table_info(crm_email_service_messages)`).all().map((c) => c.name));
+  if (!svcMsgCols.has('direction')) db.exec(`ALTER TABLE crm_email_service_messages ADD COLUMN direction TEXT NOT NULL DEFAULT 'inbound';`);
+  if (!svcMsgCols.has('parent_id')) db.exec(`ALTER TABLE crm_email_service_messages ADD COLUMN parent_id TEXT NOT NULL DEFAULT '';`);
+  if (!svcMsgCols.has('in_reply_to')) db.exec(`ALTER TABLE crm_email_service_messages ADD COLUMN in_reply_to TEXT NOT NULL DEFAULT '';`);
+  if (!svcMsgCols.has('actor')) db.exec(`ALTER TABLE crm_email_service_messages ADD COLUMN actor TEXT NOT NULL DEFAULT '';`);
+  if (!svcMsgCols.has('attachments_json')) db.exec(`ALTER TABLE crm_email_service_messages ADD COLUMN attachments_json TEXT NOT NULL DEFAULT '[]';`);
+  if (!svcMsgCols.has('send_status')) db.exec(`ALTER TABLE crm_email_service_messages ADD COLUMN send_status TEXT NOT NULL DEFAULT 'received';`);
+  if (!svcMsgCols.has('send_error')) db.exec(`ALTER TABLE crm_email_service_messages ADD COLUMN send_error TEXT NOT NULL DEFAULT '';`);
+  db.exec(`CREATE INDEX IF NOT EXISTS idx_crm_email_svc_msgs_parent ON crm_email_service_messages(parent_id, occurred_at ASC);`);
 
   seedPresetStores(db);
   return db;

@@ -8210,6 +8210,7 @@ function createCrmHubService(db, opts = {}) {
     getServiceEmail: emailService.getServiceEmail,
     markServiceEmailRead: emailService.markServiceEmailRead,
     deleteServiceEmail: emailService.deleteServiceEmail,
+    replyServiceEmail: emailService.replyServiceEmail,
     addServiceMailRule: emailService.addServiceMailRule,
     removeServiceMailRule: emailService.removeServiceMailRule,
     migrateExistingServiceEmails: emailService.migrateExistingServiceEmails,

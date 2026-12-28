@@ -200,8 +200,14 @@
     emailServiceQuery: '',
     emailServiceSelectedId: '',
     emailServiceDetail: null,
+    emailServiceReplies: [],
     emailServiceDetailLoading: false,
     emailServiceHtmlOpenIds: new Set(),
+    emailServicePendingFiles: [],
+    emailServiceSending: false,
+    emailServiceIdentityOpen: false,
+    emailServiceGlobalPolicy: null,
+    emailServiceScrollPendingBottom: false,
     emailAvailableChannels: [],
     emailGlobalPolicy: null,
     profileEmailData: null,
@@ -6338,6 +6344,9 @@
         if (Array.isArray(res.availableChannels) && res.availableChannels.length) {
           state.emailAvailableChannels = res.availableChannels;
         }
+        if (res.globalPolicy) {
+          state.emailServiceGlobalPolicy = res.globalPolicy;
+        }
         if (!state.emailServiceStoreFilter || state.emailServiceStoreFilter === 'all') {
           state.emailCounts = {
             ...state.emailCounts,
@@ -6358,10 +6367,17 @@
     if (!id) {
       state.emailServiceSelectedId = '';
       state.emailServiceDetail = null;
+      state.emailServiceReplies = [];
+      state.emailServicePendingFiles = [];
       renderMainEmailInbox();
       return;
     }
+    const switched = state.emailServiceSelectedId !== id;
     state.emailServiceSelectedId = id;
+    if (switched) {
+      state.emailServicePendingFiles = [];
+      state.emailServiceIdentityOpen = false;
+    }
     if (!silent) {
       state.emailServiceDetailLoading = true;
       renderMainEmailInbox();
@@ -6370,6 +6386,13 @@
       const res = await api(`/api/crm/emails/service/${encodeURIComponent(id)}?markRead=${markRead ? '1' : '0'}`);
       if (res?.ok && state.emailServiceSelectedId === id) {
         state.emailServiceDetail = res.item || null;
+        state.emailServiceReplies = Array.isArray(res.replies) ? res.replies : [];
+        if (Array.isArray(res.availableChannels) && res.availableChannels.length) {
+          state.emailAvailableChannels = res.availableChannels;
+        }
+        if (res.globalPolicy) {
+          state.emailServiceGlobalPolicy = res.globalPolicy;
+        }
         if (markRead) {
           const hit = state.emailServiceItems.find((x) => x.id === id);
           if (hit && hit.unread) {
@@ -6414,6 +6437,8 @@
         if (state.emailServiceSelectedId === id) {
           state.emailServiceSelectedId = '';
           state.emailServiceDetail = null;
+          state.emailServiceReplies = [];
+          state.emailServicePendingFiles = [];
         }
         state.emailServiceHtmlOpenIds.delete(id);
         showMsg('已删除工具邮件');
@@ -8791,14 +8816,16 @@
                 <div class="crm2-em-row-body">
                   <div class="crm2-em-row-top">
                     <span class="crm2-em-row-name">${esc(m.fromName || m.serviceLabel || m.fromEmail)}</span>
-                    <span class="crm2-em-row-time">${esc(fmtRelShort(m.occurredAt))}</span>
+                    <span class="crm2-em-row-time">${esc(fmtRelShort(m.lastOccurredAt || m.occurredAt))}</span>
                   </div>
                   <div class="crm2-em-row-subj">${esc(m.subject || '(无主题)')}</div>
-                  <div class="crm2-em-row-snip">${esc(m.snippet || m.fromEmail)}</div>
+                  <div class="crm2-em-row-snip">${esc(m.lastSnippet || m.snippet || m.fromEmail)}</div>
                   <div class="crm2-em-row-tags">
                     <span class="crm2-em-svc-pill ${serviceBadgeClass(m.serviceKey)}">${esc(m.serviceLabel || m.serviceKey)}</span>
                     ${m.storeId ? emailStoreTagHtml(m.storeId) : ''}
+                    ${m.hasOutboundReply ? '<span class="crm2-em-svc-replied-pill">已回复</span>' : ''}
                     ${m.unread ? '<span class="crm2-em-unread-pill">未读</span>' : ''}
+                    ${m.replyCount > 0 ? `<span class="crm2-muted" style="margin-left:auto;font-variant-numeric:tabular-nums">${m.replyCount + 1} 封</span>` : ''}
                   </div>
                 </div>
               </div>
@@ -8809,14 +8836,145 @@
             </div>`;
 
       let svcDetailHtml = '';
+      const svcPolicy = state.emailServiceGlobalPolicy || state.emailGlobalPolicy || {};
+      const svcMaxAtt = Number(svcPolicy.maxAttachments || 3);
+      const svcMaxBytes = Number(svcPolicy.maxAttachmentBytes || 5 * 1024 * 1024);
       if (state.emailServiceDetailLoading) {
         svcDetailHtml = '<div class="crm2-em-loading">正在加载邮件正文…</div>';
       } else if (curSvc) {
+        const svcReplies = Array.isArray(state.emailServiceReplies) ? state.emailServiceReplies : [];
+        const allSvcMsgs = [curSvc, ...svcReplies];
         const htmlOpen = state.emailServiceHtmlOpenIds.has(curSvc.id);
         const otpCode = extractServiceOtpCode(curSvc.subject, curSvc.textBody);
-        const bodyHtml = (htmlOpen && curSvc.htmlBody)
-          ? `<iframe class="crm2-em-html-frame crm2-em-svc-html-frame" sandbox="" referrerpolicy="no-referrer" title="工具邮件 HTML 原文" srcdoc="${esc(curSvc.htmlBody)}"></iframe>`
-          : `<div class="crm2-em-text">${curSvc.textBody ? renderFormattedEmailTextHtml(curSvc.textBody) : '<span class="crm2-muted">(无纯文本正文，可切换上方「HTML 视图」查看)</span>'}</div>`;
+
+        const renderSvcMsgCard = (m, idx) => {
+          const isOut = m.direction === 'outbound';
+          const mHtmlOpen = idx === 0 ? htmlOpen : state.emailServiceHtmlOpenIds.has(m.id);
+          const bodyHtml = (!isOut && mHtmlOpen && m.htmlBody)
+            ? `<iframe class="crm2-em-html-frame crm2-em-svc-html-frame" sandbox="" referrerpolicy="no-referrer" title="工具邮件 HTML 原文" srcdoc="${esc(m.htmlBody)}"></iframe>`
+            : `<div class="crm2-em-text">${m.textBody ? renderFormattedEmailTextHtml(m.textBody) : '<span class="crm2-muted">(无纯文本正文，可切换上方「HTML 视图」查看)</span>'}</div>`;
+          const atts = Array.isArray(m.attachments) ? m.attachments : [];
+          const attHtml = atts.length
+            ? `<div class="crm2-em-svc-att-row">${atts.map((a) => `<span class="crm2-em-svc-att-tag">📎 ${esc(a.filename || 'attachment')}${a.sizeBytes ? ` <small>${esc(emailFormatBytes(a.sizeBytes))}</small>` : ''}</span>`).join('')}</div>`
+            : '';
+          const showHead = allSvcMsgs.length > 1 || isOut;
+          return `<article class="crm2-em-msg ${isOut ? 'is-out crm2-em-svc-out-card' : 'is-in crm2-em-svc-card'}">
+            ${showHead ? `<div class="crm2-em-svc-msg-hd">
+              <span class="crm2-em-svc-dir-pill ${isOut ? 'is-out' : 'is-in'}">${isOut ? `我方回复${m.actor ? ` · ${esc(m.actor)}` : ''}` : esc(m.fromName || m.serviceLabel || '对方来信')}</span>
+              <code class="crm2-em-svc-addr">${esc(m.fromEmail || '—')}</code>
+              <span class="crm2-muted">→ ${esc(m.toEmail || '—')}</span>
+              ${isOut ? '<span class="crm2-em-svc-sent-pill">已发送</span>' : ''}
+              <span class="crm2-muted" style="margin-left:auto">${esc(fmtTime(m.occurredAt))}</span>
+            </div>` : ''}
+            <div class="crm2-em-body-wrap">${bodyHtml}</div>
+            ${attHtml}
+          </article>`;
+        };
+
+        const defaultTo = curSvc.replyTo || curSvc.fromEmail || '';
+        const isNoReplyAddr = /^(?:no[-_.]?reply|donotreply|do[-_.]?not[-_.]?reply|mailer-daemon)@/i.test(defaultTo);
+        const chosenStore = chList.find((c) => c.storeId === curSvc.storeId && c.enabled)
+          || chList.find((c) => c.storeId === curSvc.storeId)
+          || chList.find((c) => c.enabled)
+          || chList[0]
+          || null;
+        const emailDom = chosenStore?.emailDomain || curSvc.storeDomain || 'store.com';
+        const basePrefix = emailSanitizeLocal(chosenStore?.fromPrefix || svcPolicy.defaultPrefix || 'support') || 'support';
+        const repNames = emailAgentRepNames();
+        const firstRep = repNames[0] || '';
+        const repPrefix = emailSanitizeLocal(firstRep);
+        const useEn = chosenStore?.useAgentEnglishName === 'on'
+          || (chosenStore?.useAgentEnglishName !== 'off' && svcPolicy.useAgentEnglishName !== false);
+        const initPrefix = (useEn && repPrefix) ? repPrefix : basePrefix;
+        const allowOverride = svcPolicy.allowAgentPrefixOverride !== false;
+        const replySubj = /^re:/i.test(curSvc.subject || '') ? curSvc.subject : `Re: ${curSvc.subject || '(No Subject)'}`;
+        const noChanWarn = (!chosenStore || !chosenStore.enabled)
+          ? '<div class="crm2-em-warn-bar">当前店铺尚未配置并启用 Cloudflare 发信通道，请先在运维后台 <code>/tech/email</code> 启用后再回复。</div>'
+          : '';
+        const noReplyWarn = isNoReplyAddr
+          ? `<div class="crm2-em-svc-noreply-warn">提示：原发件地址 <code>${esc(defaultTo)}</code> 为自动通知邮箱（no-reply），对方可能不收信；如需回复人工客服，请点右侧「切换身份 / 收件人」修改收件邮箱。</div>`
+          : '';
+        const prefixChips = [
+          ...(repPrefix ? [[repPrefix, `${firstRep}（我的英文名）`]] : []),
+          [basePrefix, `${basePrefix}@（通用）`],
+          ...(basePrefix !== 'support' ? [['support', 'support@']] : []),
+        ].filter((v, idx, arr) => arr.findIndex((x) => x[0] === v[0]) === idx)
+          .map(([val, lbl]) => `<button type="button" class="crm2-chip${val === initPrefix ? ' active' : ''}" data-em-svc-pick-prefix="${esc(val)}">${esc(lbl)}</button>`)
+          .join('');
+        const pendingFilesHtml = state.emailServicePendingFiles.length
+          ? `<div class="crm2-em-pending-files" data-em-svc-pfiles>${state.emailServicePendingFiles.map((f, i) => `<span class="crm2-em-pfile">📎 ${esc(f.filename)} <small>${esc(emailFormatBytes(f.sizeBytes))}</small><button type="button" data-em-svc-rm-file="${i}" aria-label="移除附件">×</button></span>`).join('')}</div>`
+          : '';
+        const clipSvg = '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m21.44 11.05-9.19 9.19a6 6 0 0 1-8.49-8.49l8.57-8.57A4 4 0 1 1 18 8.84l-8.59 8.57a2 2 0 0 1-2.83-2.83l8.49-8.48"/></svg>';
+        const langSvg = '<svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m5 8 6 6"/><path d="m4 14 6-6 2-3"/><path d="M2 5h12"/><path d="M7 2h1"/><path d="m22 22-5-10-5 10"/><path d="M14 18h6"/></svg>';
+
+        const svcReplyDockHtml = readOnlySup
+          ? '<div class="crm2-em-reply-dock"><div class="crm2-em-readonly">主管只读监管视角：可查阅工具服务箱往来记录，不可直接发送回复。</div></div>'
+          : `<div class="crm2-em-reply-dock">
+              <form class="crm2-em-composer crm2-em-svc-reply-form" data-em-svc-reply-form="${esc(curSvc.id)}" data-channel-ready="${chosenStore && chosenStore.enabled ? '1' : '0'}">
+                ${noChanWarn}
+                ${noReplyWarn}
+                <div class="crm2-em-identity-bar">
+                  <div class="crm2-em-identity-summary">
+                    <span class="crm2-muted">发件</span>
+                    <code data-em-svc-id-addr>${esc(initPrefix)}@${esc(emailDom)}</code>
+                    <span class="crm2-muted">→</span>
+                    <code data-em-svc-to-preview>${esc(defaultTo || '请填写收件邮箱')}</code>
+                  </div>
+                  <div class="crm2-btn-row">
+                    <button type="button" class="crm2-btn crm2-btn-xs" data-em-svc-toggle-id>${state.emailServiceIdentityOpen ? '收起身份 / 收件人' : '切换身份 / 收件人 / 主题'}</button>
+                  </div>
+                </div>
+                <div class="crm2-em-identity-panel" data-em-svc-id-panel${state.emailServiceIdentityOpen ? '' : ' hidden'}>
+                  <div class="crm2-em-comp-grid">
+                    <label class="crm2-em-field">
+                      <span>收件人邮箱</span>
+                      <input name="toEmail" type="email" class="crm2-input" value="${esc(defaultTo)}" placeholder="support@vendor.com" required>
+                    </label>
+                    <label class="crm2-em-field">
+                      <span>发件店铺域名</span>
+                      <select name="storeId" class="crm2-select" data-em-svc-store-pick>
+                        ${chList.length
+                          ? chList.map((ch) => `<option value="${esc(ch.storeId)}" data-domain="${esc(ch.emailDomain)}" data-base-prefix="${esc(ch.fromPrefix)}"${ch.storeId === chosenStore?.storeId ? ' selected' : ''}>${esc(ch.storeId)} · ${esc(ch.emailDomain)}${ch.enabled ? '' : '（未配置）'}</option>`).join('')
+                          : '<option value="">暂无可用店铺</option>'}
+                      </select>
+                    </label>
+                  </div>
+                  <div class="crm2-em-sender-row">
+                    <div class="crm2-em-prefix-box">
+                      <span class="crm2-em-lbl"><span>发件前缀</span><em class="crm2-field-hint">不污染客户池 · 仅归档至工具服务箱</em></span>
+                      <div class="crm2-em-prefix-line">
+                        <div class="crm2-em-prefix-group">
+                          <input name="senderPrefix" type="text" class="crm2-em-prefix-in" value="${esc(initPrefix)}" maxlength="40" placeholder="support / 英文名"${allowOverride ? '' : ' readonly'}>
+                          <span class="crm2-em-at-dom">@<b data-em-svc-dom-preview>${esc(emailDom)}</b></span>
+                        </div>
+                        <div class="crm2-em-pchips">${prefixChips}</div>
+                      </div>
+                      <input type="hidden" name="agentEnglishName" value="${esc(firstRep)}">
+                    </div>
+                  </div>
+                  <label class="crm2-em-field">
+                    <span>邮件主题</span>
+                    <input name="subject" type="text" class="crm2-input" value="${esc(replySubj)}" maxlength="240" required>
+                  </label>
+                </div>
+                <div class="crm2-em-editor-shell">
+                  <textarea name="text" class="crm2-textarea crm2-em-textarea" rows="3" placeholder="输入回复正文（Ctrl/Cmd + Enter 发送），仅留在工具服务箱，绝不入客户池…" required></textarea>
+                  ${pendingFilesHtml}
+                  <div class="crm2-em-comp-foot">
+                    <div class="crm2-em-comp-tools">
+                      <label class="crm2-btn crm2-btn-sm crm2-em-file-btn" title="最多 ${svcMaxAtt} 个附件，单个 ≤${Math.round(svcMaxBytes / (1024 * 1024))}MB">
+                        ${clipSvg}<span>附件</span>
+                        <input type="file" data-em-svc-file-input multiple accept=".png,.jpg,.jpeg,.gif,.webp,.pdf,.txt,.csv,.doc,.docx,.xls,.xlsx,.zip" hidden>
+                      </label>
+                      <button type="button" class="crm2-btn crm2-btn-sm crm2-em-ai-btn" data-em-svc-ai-tr title="将中文草稿快速翻译为地道英文（不自动发送）">${langSvg}<span>AI 译英文</span></button>
+                      <button type="button" class="crm2-btn crm2-btn-xs crm2-btn-ghost" data-em-svc-ai-undo hidden>撤销译文</button>
+                    </div>
+                    <button type="submit" class="crm2-btn crm2-btn-primary" data-em-svc-submit disabled>${state.emailServiceSending ? '发送中…' : '发送回复'}</button>
+                  </div>
+                </div>
+              </form>
+            </div>`;
+
         svcDetailHtml = `
           <div class="crm2-em-detail-pane">
             <div class="crm2-em-thread-head">
@@ -8831,6 +8989,7 @@
                   <span class="crm2-muted">→ ${esc(curSvc.toEmail || '—')}</span>
                   ${curSvc.storeId ? emailStoreTagHtml(curSvc.storeId, `${curSvc.storeId} · ${curSvc.storeDomain}`) : ''}
                   <span class="crm2-muted">${esc(fmtTime(curSvc.occurredAt))}</span>
+                  ${svcReplies.length > 0 ? `<span class="crm2-em-svc-replied-pill">${svcReplies.length} 条回复</span>` : ''}
                 </div>
               </div>
               <div class="crm2-btn-row crm2-em-thread-head-acts">
@@ -8841,11 +9000,10 @@
               </div>
             </div>
             ${otpCode ? `<div class="crm2-em-svc-otp-bar"><span>检测到登录 / 校验验证码：</span><strong class="crm2-em-svc-otp-code">${esc(otpCode)}</strong><button type="button" class="crm2-btn crm2-btn-xs crm2-btn-primary" data-crm2-copy="${esc(otpCode)}" data-crm2-copy-msg="已复制验证码 ${esc(otpCode)}">一键复制验证码</button></div>` : ''}
-            <div class="crm2-em-scroll crm2-em-svc-scroll">
-              <article class="crm2-em-msg is-in crm2-em-svc-card">
-                <div class="crm2-em-body-wrap">${bodyHtml}</div>
-              </article>
+            <div class="crm2-em-scroll crm2-em-svc-scroll" data-em-svc-scroll-id="${esc(curSvc.id)}">
+              <div class="crm2-em-msgs">${allSvcMsgs.map(renderSvcMsgCard).join('')}</div>
             </div>
+            ${svcReplyDockHtml}
           </div>
         `;
       } else {
@@ -8875,7 +9033,7 @@
           <aside class="crm2-em-sidebar" aria-label="工具服务邮件列表">
             <div class="crm2-em-sidebar-hd">
               <div class="crm2-em-sidebar-search">
-                <input type="search" class="crm2-input" data-em-svc-search value="${esc(state.emailServiceQuery)}" placeholder="搜索工具、发件人、主题或验证码…">
+                <input type="search" class="crm2-input" data-em-svc-search value="${esc(state.emailServiceQuery)}" placeholder="搜索工具、发件人或主题">
                 <select class="crm2-select" data-em-svc-store-sel aria-label="按店铺筛选">
                   <option value="all">全部店铺</option>
                   ${chList.map((c) => `<option value="${esc(c.storeId)}"${state.emailServiceStoreFilter === c.storeId ? ' selected' : ''}>${esc(c.storeId)}</option>`).join('')}
@@ -8954,6 +9112,234 @@
           copyText(b.dataset.crm2Copy, b.dataset.crm2CopyMsg || `已复制：${b.dataset.crm2Copy}`);
         });
       });
+
+      const svcForm = host.querySelector('[data-em-svc-reply-form]');
+      if (svcForm) {
+        const svcId = svcForm.dataset.emSvcReplyForm;
+        const idPanel = svcForm.querySelector('[data-em-svc-id-panel]');
+        const idAddr = svcForm.querySelector('[data-em-svc-id-addr]');
+        const toPrev = svcForm.querySelector('[data-em-svc-to-preview]');
+        const domPrev = svcForm.querySelector('[data-em-svc-dom-preview]');
+        const storeSel = svcForm.querySelector('[data-em-svc-store-pick]');
+        const prefixIn = svcForm.querySelector('input[name="senderPrefix"]');
+        const toIn = svcForm.querySelector('input[name="toEmail"]');
+        const taBody = svcForm.querySelector('textarea[name="text"]');
+        const fileIn = svcForm.querySelector('[data-em-svc-file-input]');
+        const aiBtn = svcForm.querySelector('[data-em-svc-ai-tr]');
+        const aiUndoBtn = svcForm.querySelector('[data-em-svc-ai-undo]');
+        const submitBtn = svcForm.querySelector('[data-em-svc-submit]');
+        const channelReady = svcForm.dataset.channelReady === '1';
+        let svcAiPrevDraft = '';
+
+        const syncSvcSubmitState = () => {
+          if (!submitBtn) return;
+          const hasText = Boolean(String(taBody?.value || '').trim());
+          submitBtn.disabled = Boolean(state.emailServiceSending || !channelReady || !hasText);
+        };
+        syncSvcSubmitState();
+
+        const syncSvcIdentity = () => {
+          const opt = storeSel?.selectedOptions?.[0];
+          const dom = opt?.dataset?.domain || domPrev?.textContent || '';
+          const pref = emailSanitizeLocal(prefixIn?.value || '') || opt?.dataset?.basePrefix || 'support';
+          if (domPrev && dom) domPrev.textContent = dom;
+          if (idAddr && dom) idAddr.textContent = `${pref}@${dom}`;
+          if (toPrev && toIn) toPrev.textContent = toIn.value.trim() || '请填写收件邮箱';
+        };
+
+        svcForm.querySelector('[data-em-svc-toggle-id]')?.addEventListener('click', (ev) => {
+          state.emailServiceIdentityOpen = !state.emailServiceIdentityOpen;
+          if (idPanel) idPanel.hidden = !state.emailServiceIdentityOpen;
+          ev.currentTarget.textContent = state.emailServiceIdentityOpen ? '收起身份 / 收件人' : '切换身份 / 收件人 / 主题';
+        });
+        storeSel?.addEventListener('change', syncSvcIdentity);
+        prefixIn?.addEventListener('input', () => {
+          const cur = emailSanitizeLocal(prefixIn.value);
+          svcForm.querySelectorAll('[data-em-svc-pick-prefix]').forEach((c) => c.classList.toggle('active', c.dataset.emSvcPickPrefix === cur));
+          syncSvcIdentity();
+        });
+        toIn?.addEventListener('input', syncSvcIdentity);
+        svcForm.querySelectorAll('[data-em-svc-pick-prefix]').forEach((chip) => {
+          chip.addEventListener('click', () => {
+            if (!prefixIn || prefixIn.readOnly) return;
+            prefixIn.value = chip.dataset.emSvcPickPrefix;
+            svcForm.querySelectorAll('[data-em-svc-pick-prefix]').forEach((c) => c.classList.toggle('active', c === chip));
+            syncSvcIdentity();
+          });
+        });
+
+        taBody?.addEventListener('input', syncSvcSubmitState);
+        taBody?.addEventListener('keydown', (ev) => {
+          if ((ev.ctrlKey || ev.metaKey) && ev.key === 'Enter') {
+            ev.preventDefault();
+            if (!submitBtn?.disabled) svcForm.requestSubmit();
+          }
+        });
+
+        const wireSvcRmBtns = () => {
+          svcForm.querySelectorAll('[data-em-svc-rm-file]').forEach((rb) => {
+            rb.onclick = () => {
+              state.emailServicePendingFiles.splice(Number(rb.dataset.emSvcRmFile), 1);
+              rb.closest('.crm2-em-pfile')?.remove();
+              const pbox = svcForm.querySelector('[data-em-svc-pfiles]');
+              if (pbox && !state.emailServicePendingFiles.length) pbox.remove();
+            };
+          });
+        };
+        wireSvcRmBtns();
+
+        fileIn?.addEventListener('change', async () => {
+          const files = Array.from(fileIn.files || []);
+          fileIn.value = '';
+          for (const f of files) {
+            if (state.emailServicePendingFiles.length >= svcMaxAtt) {
+              showMsg(`单封邮件最多添加 ${svcMaxAtt} 个附件`);
+              break;
+            }
+            if (f.size > svcMaxBytes) {
+              showMsg(`附件「${f.name}」超过 ${Math.round(svcMaxBytes / (1024 * 1024))}MB 限制`);
+              continue;
+            }
+            const b64 = await new Promise((resolve, reject) => {
+              const r = new FileReader();
+              r.onload = () => resolve(String(r.result || '').split(',')[1] || '');
+              r.onerror = () => reject(new Error('读取文件失败'));
+              r.readAsDataURL(f);
+            }).catch(() => '');
+            if (!b64) continue;
+            state.emailServicePendingFiles.push({
+              filename: f.name,
+              contentType: f.type || 'application/octet-stream',
+              sizeBytes: f.size,
+              contentBase64: b64,
+            });
+          }
+          const chipsHtml = state.emailServicePendingFiles.map((f, i) => `<span class="crm2-em-pfile">📎 ${esc(f.filename)} <small>${esc(emailFormatBytes(f.sizeBytes))}</small><button type="button" data-em-svc-rm-file="${i}" aria-label="移除附件">×</button></span>`).join('');
+          let pbox = svcForm.querySelector('[data-em-svc-pfiles]');
+          if (pbox) {
+            pbox.innerHTML = chipsHtml;
+            if (!state.emailServicePendingFiles.length) pbox.remove();
+          } else if (state.emailServicePendingFiles.length) {
+            pbox = document.createElement('div');
+            pbox.className = 'crm2-em-pending-files';
+            pbox.setAttribute('data-em-svc-pfiles', '');
+            pbox.innerHTML = chipsHtml;
+            svcForm.querySelector('.crm2-em-comp-foot')?.before(pbox);
+          }
+          wireSvcRmBtns();
+        });
+
+        aiBtn?.addEventListener('click', async () => {
+          const raw = String(taBody?.value || '').trim();
+          if (!raw) { showMsg('请先输入回复正文草稿'); taBody?.focus(); return; }
+          const oldHtml = aiBtn.innerHTML;
+          aiBtn.disabled = true;
+          aiBtn.textContent = '翻译中…';
+          try {
+            let translated = '';
+            if (typeof window.WA_AI_BRIDGE?.runReply === 'function') {
+              if (!window.WA_AI_BRIDGE.isConfigured()) throw new Error('AI 服务尚未配置');
+              const r = await window.WA_AI_BRIDGE.runReply({ text: raw, to: '英语', channel: 'email', context: [] });
+              translated = String(r?.text || '').trim();
+            } else {
+              const r = await api('/api/ai/reply', { method: 'POST', body: { text: raw, to: '英语', channel: 'email', context: [] } });
+              translated = String(r?.text || '').trim();
+            }
+            if (translated) {
+              svcAiPrevDraft = raw;
+              taBody.value = translated;
+              syncSvcSubmitState();
+              if (aiUndoBtn) aiUndoBtn.hidden = false;
+              taBody.focus();
+              showMsg('已译为英文，核对后发送（可点撤销还原）');
+            }
+          } catch (err) {
+            showMsg(err?.message || 'AI 翻译暂不可用');
+          } finally {
+            aiBtn.disabled = false;
+            aiBtn.innerHTML = oldHtml;
+          }
+        });
+        aiUndoBtn?.addEventListener('click', () => {
+          if (!taBody || !svcAiPrevDraft) return;
+          taBody.value = svcAiPrevDraft;
+          svcAiPrevDraft = '';
+          syncSvcSubmitState();
+          aiUndoBtn.hidden = true;
+          taBody.focus();
+        });
+
+        svcForm.addEventListener('submit', async (ev) => {
+          ev.preventDefault();
+          if (state.emailServiceSending) return;
+          const fd = new FormData(svcForm);
+          const toEmail = String(fd.get('toEmail') || '').trim();
+          const storeId = String(fd.get('storeId') || '').trim();
+          const senderPrefix = emailSanitizeLocal(fd.get('senderPrefix') || '');
+          const agentEnglishName = String(fd.get('agentEnglishName') || '').trim();
+          const subject = String(fd.get('subject') || '').trim();
+          const text = String(fd.get('text') || '').trim();
+          if (!toEmail || !subject || !text) {
+            showMsg('请完整填写收件人、主题与回复正文');
+            return;
+          }
+          if (!storeId) {
+            showMsg('请选择发件店铺域名');
+            return;
+          }
+          state.emailServiceSending = true;
+          const subBtn = svcForm.querySelector('[data-em-svc-submit]') || svcForm.querySelector('button[type="submit"]');
+          if (subBtn) { subBtn.disabled = true; subBtn.textContent = '发送中…'; }
+          let sentOk = false;
+          try {
+            const res = await api(`/api/crm/emails/service/${encodeURIComponent(svcId)}/reply`, {
+              method: 'POST',
+              body: {
+                toEmail,
+                storeId,
+                senderPrefix: senderPrefix || undefined,
+                agentEnglishName: agentEnglishName || undefined,
+                subject,
+                text,
+                attachments: state.emailServicePendingFiles,
+              },
+            });
+            if (res?.ok) {
+              sentOk = true;
+              state.emailServiceSending = false;
+              state.emailServicePendingFiles = [];
+              state.emailServiceIdentityOpen = false;
+              showMsg(`工具邮件回复已发出（${res.sender?.address || storeId}）`);
+              await loadServiceEmailDetail(svcId, { markRead: false, silent: true });
+              state.emailServiceScrollPendingBottom = true;
+              renderMainEmailInbox();
+              await loadServiceEmails({ silent: true });
+              state.emailServiceScrollPendingBottom = true;
+              renderMainEmailInbox();
+            }
+          } catch (err) {
+            showMsg(err?.message || '回复发送失败');
+          } finally {
+            state.emailServiceSending = false;
+            if (!sentOk && subBtn && subBtn.isConnected) {
+              subBtn.textContent = '发送回复';
+              syncSvcSubmitState();
+            }
+          }
+        });
+      }
+
+      if (state.emailServiceScrollPendingBottom) {
+        const svcScroll = host.querySelector('.crm2-em-svc-scroll');
+        if (svcScroll) {
+          svcScroll.scrollTop = svcScroll.scrollHeight;
+          requestAnimationFrame(() => {
+            const cur = document.querySelector('[data-crm2-main-emails] .crm2-em-svc-scroll');
+            if (cur) cur.scrollTop = cur.scrollHeight;
+          });
+        }
+        state.emailServiceScrollPendingBottom = false;
+      }
       return;
     }
 
@@ -10960,6 +11346,11 @@
       if (msg.type === 'email:service_received') {
         if (state.emailMode === 'service') {
           loadServiceEmails({ silent: true });
+          const targetSvcId = msg.rootId || msg.serviceMessageId || '';
+          if (targetSvcId && state.emailServiceSelectedId === targetSvcId) {
+            state.emailServiceScrollPendingBottom = true;
+            loadServiceEmailDetail(state.emailServiceSelectedId, { markRead: false, silent: true });
+          }
         } else {
           loadEmailThreads({ silent: true });
         }
