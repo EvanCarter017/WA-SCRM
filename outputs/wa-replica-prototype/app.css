@@ -5507,6 +5507,57 @@ dialog.crm2-picker-dialog::backdrop { background:rgba(15,23,42,.46); backdrop-fi
 }
 .fidelity .fid-wa .conversation:hover { background:#f5f6f6; }
 .fidelity .fid-wa .conversation.selected { background:#f0f2f5; }
+.fidelity .fid-wa .conversation.is-pinned {
+  position:relative;
+  background:#f2faf6;
+}
+.fidelity .fid-wa .conversation.is-pinned::before {
+  content:'';
+  position:absolute;
+  left:0;
+  top:var(--fid-px-10);
+  bottom:var(--fid-px-10);
+  width:var(--fid-px-3);
+  border-radius:0 var(--fid-px-3) var(--fid-px-3) 0;
+  background:#00a884;
+  pointer-events:none;
+}
+.fidelity .fid-wa .conversation.is-pinned:hover { background:#e7f5ee; }
+.fidelity .fid-wa .conversation.is-pinned.selected { background:#ddf1e7; }
+.fidelity .fid-wa .conversation.is-pinned.selected::before { background:#008069; }
+.fidelity .fid-wa .conversation.is-pinned-last {
+  margin-bottom:var(--fid-px-10);
+}
+.fidelity .fid-wa .conversation.is-pinned-last::after {
+  content:'';
+  position:absolute;
+  left:var(--fid-px-12);
+  right:var(--fid-px-12);
+  bottom:var(--fid-px-neg-5);
+  height:var(--fid-px-1);
+  background:#e2e8f0;
+  pointer-events:none;
+}
+.fidelity .fid-wa .conversation.is-pinned .conversation-pin {
+  display:inline-flex;
+  align-items:center;
+  gap:var(--fid-px-3);
+  padding:var(--fid-px-1) var(--fid-px-7) var(--fid-px-1) var(--fid-px-6);
+  border-radius:var(--fid-px-999);
+  background:#d8f3e5;
+  color:#007a63;
+  font-size:var(--fid-px-10p5);
+  font-weight:600;
+  line-height:var(--fid-px-16);
+  flex:none;
+}
+.fidelity .fid-wa .conversation.is-pinned .conversation-pin .icon {
+  width:var(--fid-px-11);
+  height:var(--fid-px-11);
+}
+.fidelity .fid-wa .conversation.is-pinned .conversation-pin::after {
+  content:'置顶';
+}
 .fidelity .fid-wa .conversation .avatar { width:var(--fid-px-46); height:var(--fid-px-46); min-width:var(--fid-px-46); font-size:var(--fid-px-16); border-radius:50%; }
 .fidelity .fid-wa .conversation-main { gap:var(--fid-px-3); min-width:0; }
 .fidelity .fid-wa .conversation-line { align-items:center; gap:var(--fid-px-6); }

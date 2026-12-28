@@ -443,6 +443,20 @@ function isRealPaidOrderRow(o) {
   );
 }
 
+function hasDeliveredOrderInScope(scopedOrders = [], scopedLegacyOrders = []) {
+  const hitOrder = (scopedOrders || []).some((o) => {
+    if ((o.record_kind ?? o.recordKind ?? 'order') !== 'order') return false;
+    const ost = String(o.order_status ?? o.orderStatus ?? '').toLowerCase();
+    if (ost === 'cancelled' || ost === 'refunded') return false;
+    return String(o.fulfillment_status ?? o.fulfillmentStatus ?? '').toLowerCase() === 'delivered';
+  });
+  if (hitOrder) return true;
+  return (scopedLegacyOrders || []).some((l) => {
+    const st = String(l.fulfillment_status ?? l.shipping ?? l.status ?? '').toLowerCase();
+    return st === 'delivered';
+  });
+}
+
 function normalizeShipmentKey(sh) {
   if (!sh || typeof sh !== 'object') return '';
   return String(sh.trackingNumber ?? sh.tracking_number ?? sh.number ?? '').trim().toUpperCase();
@@ -5445,15 +5459,18 @@ function createCrmHubService(db, opts = {}) {
       : allTimeline;
 
     const { phones, emails } = collectClusterIdentities(memberIds, members);
-    const systemTags = Array.from(new Set(members.flatMap((m) => safeJsonParse(m.tags_json, []))));
+    const allowRepurchaseTag = !vm.isCrossIsolated || hasDeliveredOrderInScope(orders, legacyManualOrders);
+    const rawSystemTags = Array.from(new Set(members.flatMap((m) => safeJsonParse(m.tags_json, []))));
+    const systemTags = allowRepurchaseTag ? rawSystemTags : rawSystemTags.filter((t) => t !== REPURCHASE_TAG);
     const allAgentProfiles = loadAgentProfiles(memberIds);
     const myProfile = myAgentKey
       ? (allAgentProfiles.find((p) => p.agentSite === myAgentKey) || { agentSite: myAgentKey, agentName: user.name || myAgentKey, aliasName: '', notes: '', tags: [], updatedAt: '' })
       : null;
     const agentProfiles = vm.isCrossIsolated ? (myProfile ? [myProfile] : []) : allAgentProfiles;
-    const allTags = vm.isCrossIsolated
+    const rawAllTags = vm.isCrossIsolated
       ? Array.from(new Set([...systemTags, ...(myProfile?.tags || [])]))
       : Array.from(new Set([...systemTags, ...allAgentProfiles.flatMap((p) => p.tags || [])]));
+    const allTags = allowRepurchaseTag ? rawAllTags : rawAllTags.filter((t) => t !== REPURCHASE_TAG);
     const coAgents = vm.isCrossIsolated ? [] : buildCoAgents(touchpoints, waTouchpoints);
     const rawAddress = members.map((m) => safeJsonParse(m.address_json, null)).find(Boolean) || null;
     const address = vm.isMasked ? piiGuard.maskShippingAddress(rawAddress) : rawAddress;
@@ -5826,9 +5843,11 @@ function createCrmHubService(db, opts = {}) {
       const allAgentProfiles = loadAgentProfiles(memberIds);
       const myProf = viewerAgentKey ? allAgentProfiles.find((p) => p.agentSite === viewerAgentKey) : null;
       const agentProfiles = vm.isCrossIsolated ? (myProf ? [myProf] : []) : allAgentProfiles;
-      const tags = vm.isCrossIsolated
+      const allowRepurchaseTag = !vm.isCrossIsolated || hasDeliveredOrderInScope(orderRows);
+      const rawTags = vm.isCrossIsolated
         ? Array.from(new Set([...members.flatMap((m) => safeJsonParse(m.tags_json, [])), ...(myProf?.tags || [])]))
         : Array.from(new Set([...members.flatMap((m) => safeJsonParse(m.tags_json, [])), ...allAgentProfiles.flatMap((p) => p.tags || [])]));
+      const tags = allowRepurchaseTag ? rawTags : rawTags.filter((t) => t !== REPURCHASE_TAG);
       const coAgents = vm.isCrossIsolated ? [] : buildCoAgents(touchpoints, waTps);
       const storeIds = Array.from(new Set(touchpoints.map((t) => t.store_id)));
       const stores = storeIds.map((sid) => {
@@ -5917,7 +5936,7 @@ function createCrmHubService(db, opts = {}) {
       const emailSummary = emailService.getCustomerEmailSummary(memberIds, emails, boundSet ? [...boundSet] : null);
       const isEmailOnly = phones.length === 0 && emails.length > 0;
       const hasWhatsApp = phones.length > 0 && (members.some((m) => m.wa_status === 'registered') || waTps.length > 0);
-      const hasRepurchase = tags.includes(REPURCHASE_TAG);
+      const hasRepurchase = allowRepurchaseTag && tags.includes(REPURCHASE_TAG);
       const hasCart = cartItems.length > 0;
       const isCrossStore = vm.isCrossIsolated ? false : storeIds.length >= 2;
       const paidOrders = paidOrdersPre;

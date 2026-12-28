@@ -5494,3 +5494,125 @@ test('39. Public standard SEO stores (s0001/v2) auto-follow active agents: zero 
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('40. 1A cross-store isolation gates REPURCHASE_TAG (已签收·待复购关怀) strictly on agent-scoped delivered orders', async () => {
+  const dir = makeTempDir('crm-1a-repurchase-');
+  const app = await startTestScrmServer(dir);
+  try {
+    const mango = { username: 'mango', site: 'mango', name: '芒果', role: 'agent' };
+    const yang = { username: 'yang', site: 'yang', name: '杨', role: 'agent' };
+    const admin = { username: 'admin', site: 'master', name: '主管', role: 'admin' };
+    app.crmHub.service.setUserBoundStoreIds('yang', ['s0007']);
+    const t0 = new Date(Date.now() - 86400 * 1000).toISOString();
+    const t1 = new Date().toISOString();
+
+    // 1) Chad Brown: paid + delivered on yang's s0007 (auto-tags global REPURCHASE_TAG), only abandoned on mango's s0010
+    const rChad = app.crmHub.service.ingestOmsEvent({
+      eventId: 'evt_40_chad_s7_deliv',
+      eventType: 'hq.order.upserted',
+      envelope: {
+        storeId: 's0007',
+        storeDomain: 'rovkazar.com',
+        mediaBuyer: 'yang',
+        occurredAt: t0,
+        order: {
+          id: 's0007:wc_401',
+          recordKind: 'order',
+          orderNumber: 'US20261228401',
+          orderStatus: 'paid',
+          fulfillmentStatus: 'delivered',
+          amount: '256.90',
+          placedAt: t0,
+          paidAt: t0,
+          deliveredAt: t1,
+          updatedAt: t1,
+          customerIdentity: { phone: '+15099051006', email: 'chadbrown643@gmail.com', name: 'Chad Brown' },
+        },
+      },
+      nowIso: t1,
+    });
+    app.crmHub.service.ingestOmsEvent({
+      eventId: 'evt_40_chad_s10_ab',
+      eventType: 'checkout.abandoned',
+      envelope: {
+        storeId: 's0010',
+        storeDomain: 'dalhoben.com',
+        mediaBuyer: 'mangguo',
+        occurredAt: t1,
+        order: {
+          checkoutId: 'chk_40_chad_10',
+          orderNumber: '#CHK-S0010-401',
+          totalAmount: '284.00',
+          updatedAt: t1,
+          customerIdentity: { phone: '+15099051006', email: 'chadbrown643@gmail.com', name: 'Chad Brown' },
+        },
+      },
+      nowIso: t1,
+    });
+
+    // 2) Own Delivered Buyer: paid + delivered directly on mango's s0010
+    const rOwn = app.crmHub.service.ingestOmsEvent({
+      eventId: 'evt_40_own_s10_deliv',
+      eventType: 'hq.order.upserted',
+      envelope: {
+        storeId: 's0010',
+        storeDomain: 'dalhoben.com',
+        mediaBuyer: 'mangguo',
+        occurredAt: t0,
+        order: {
+          id: 's0010:wc_402',
+          recordKind: 'order',
+          orderNumber: 'US20261228402',
+          orderStatus: 'paid',
+          fulfillmentStatus: 'delivered',
+          amount: '199.00',
+          placedAt: t0,
+          paidAt: t0,
+          deliveredAt: t1,
+          updatedAt: t1,
+          customerIdentity: { phone: '+13105550402', email: 'own.buyer@gmail.com', name: 'Own Delivered Buyer' },
+        },
+      },
+      nowIso: t1,
+    });
+
+    const REPURCHASE_TAG = app.crmHub.service.REPURCHASE_TAG;
+    assert.equal(REPURCHASE_TAG, '已签收·待复购关怀');
+
+    // Mango (1A isolated): Chad Brown is A-tier with ZERO repurchase tag/badge; Own Buyer is S-tier WITH repurchase tag/badge
+    const mgAll = app.crmHub.service.listCustomers({ limit: 50 }, mango);
+    const chadMg = mgAll.items.find((x) => x.id === rChad.customerId);
+    const ownMg = mgAll.items.find((x) => x.id === rOwn.customerId);
+    assert.ok(chadMg && ownMg);
+    assert.equal(chadMg.tier, 'A');
+    assert.equal(chadMg.tags.includes(REPURCHASE_TAG), false, 'A-tier cross-store customer must NOT leak REPURCHASE_TAG');
+    assert.equal((chadMg.badges || []).some((b) => b.kind === 'repurchase'), false, 'A-tier cross-store customer must NOT show repurchase badge');
+    assert.equal(ownMg.tier, 'S');
+    assert.equal(ownMg.tags.includes(REPURCHASE_TAG), true, 'Own delivered customer must keep REPURCHASE_TAG');
+    assert.equal((ownMg.badges || []).some((b) => b.kind === 'repurchase'), true);
+
+    const mgRep = app.crmHub.service.listCustomers({ filter: 'delivered_repurchase', limit: 50 }, mango);
+    assert.equal(mgRep.items.length, 1, 'delivered_repurchase filter must ONLY return own delivered customers');
+    assert.equal(mgRep.items[0].id, rOwn.customerId);
+
+    const chadMg360 = app.crmHub.service.getCustomer360(rChad.customerId, mango);
+    assert.equal(chadMg360.tier, 'A');
+    assert.equal(chadMg360.tags.includes(REPURCHASE_TAG), false, '360 drawer must NOT leak REPURCHASE_TAG under 1A isolation');
+    assert.equal((chadMg360.systemTags || []).includes(REPURCHASE_TAG), false);
+
+    // Yang (s0007 owner) & Admin (global non-isolated): Chad Brown IS S-tier WITH REPURCHASE_TAG
+    const yangList = app.crmHub.service.listCustomers({ limit: 50 }, yang);
+    const chadYang = yangList.items.find((x) => x.id === rChad.customerId);
+    assert.equal(chadYang?.tier, 'S');
+    assert.equal(chadYang?.tags.includes(REPURCHASE_TAG), true);
+    assert.equal((chadYang?.badges || []).some((b) => b.kind === 'repurchase'), true);
+
+    const adminList = app.crmHub.service.listCustomers({ limit: 50 }, admin);
+    const chadAdmin = adminList.items.find((x) => x.id === rChad.customerId);
+    assert.equal(chadAdmin?.tier, 'S');
+    assert.equal(chadAdmin?.tags.includes(REPURCHASE_TAG), true);
+  } finally {
+    await app.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

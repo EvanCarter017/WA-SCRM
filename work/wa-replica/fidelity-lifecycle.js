@@ -716,6 +716,7 @@
         unread: 0,
         star: false,
         last: '刚刚',
+        lastAt: Date.now(),
         preview: '新建客户会话',
         translation: '',
         followup: null,
@@ -741,7 +742,8 @@
     ui.mobileChat = true;
     navigate('inbox');
     render();
-    requestAnimationFrame(() => document.querySelector('.conversation.selected')?.scrollIntoView({ block: 'nearest' }));
+    if (typeof window.openwaScrollListToTop === 'function') window.openwaScrollListToTop(existing.id);
+    else requestAnimationFrame(() => document.querySelector('.conversation.selected')?.scrollIntoView({ block: 'nearest' }));
     return true;
   };
 
@@ -1490,7 +1492,12 @@
     const qRaw = String(ui.query || '').trim();
     const tokens = qRaw ? lcSearchTokens(qRaw) : [];
     const list = filteredConversations();
-    const renderRow = c => {
+    const hasPinned = list.some(x => x.pinned);
+    const hasUnpinned = list.some(x => !x.pinned);
+    const lastPinnedIdx = (!qRaw && hasPinned && hasUnpinned)
+      ? list.reduce((acc, x, idx) => (x.pinned ? idx : acc), -1)
+      : -1;
+    const renderRow = (c, rowIdx = -1) => {
       const a = account(c.account);
       const selected = !selecting && fid.chatOpen && c.id === ui.customer ? 'selected' : '';
       const checked = selecting && fid.waChecked.has(c.id);
@@ -1527,7 +1534,9 @@
         ? ` data-jump-msg="${esc(hit.latestMsg.id || '')}" data-jump-wa="${esc(hit.latestMsg.wa || '')}" data-search-q="${esc(qRaw)}"`
         : '';
       const titleHtml = tokens.length ? lcHighlightText(c.name, tokens) : esc(c.name);
-      return `<button type="button" class="conversation ${selected}${hasUnread ? ' has-unread' : ''}${c.muted ? ' is-muted' : ''}${selecting ? ' is-select-mode' : ''}${checked ? ' is-checked' : ''}${isGroup ? ' is-group-chat' : ''}${hasMsgHit && hit.tier === 2 ? ' is-msg-hit' : ''}" aria-label="${selecting ? (checked ? '取消选择' : '选择') : '打开'}${esc(c.name)}的${isGroup ? '群聊' : '会话'}${c.pinned ? '（已置顶）' : ''}" ${selecting ? `aria-pressed="${checked}"` : ''} data-action="${action}" data-id="${esc(c.id)}"${jumpAttrs}>
+      const isPinned = Boolean(c.pinned);
+      const isPinnedLast = isPinned && rowIdx === lastPinnedIdx;
+      return `<button type="button" class="conversation ${selected}${isPinned ? ' is-pinned' : ''}${isPinnedLast ? ' is-pinned-last' : ''}${hasUnread ? ' has-unread' : ''}${c.muted ? ' is-muted' : ''}${selecting ? ' is-select-mode' : ''}${checked ? ' is-checked' : ''}${isGroup ? ' is-group-chat' : ''}${hasMsgHit && hit.tier === 2 ? ' is-msg-hit' : ''}" aria-label="${selecting ? (checked ? '取消选择' : '选择') : '打开'}${esc(c.name)}的${isGroup ? '群聊' : '会话'}${c.pinned ? '（已置顶）' : ''}" ${selecting ? `aria-pressed="${checked}"` : ''} data-action="${action}" data-id="${esc(c.id)}"${jumpAttrs}>
         ${checkEl}
         ${avatar(c)}
         <span class="conversation-main">
@@ -1550,13 +1559,13 @@
         else contactHits.push(c);
       }
       if (msgHits.length) {
-        if (contactHits.length) html += `<div class="wa-search-sec">联系人与备注 <span>${contactHits.length}</span></div>` + contactHits.map(renderRow).join('');
-        html += `<div class="wa-search-sec">聊天内容 <span>${msgHits.length}</span></div>` + msgHits.map(renderRow).join('');
+        if (contactHits.length) html += `<div class="wa-search-sec">联系人与备注 <span>${contactHits.length}</span></div>` + contactHits.map(c => renderRow(c, -1)).join('');
+        html += `<div class="wa-search-sec">聊天内容 <span>${msgHits.length}</span></div>` + msgHits.map(c => renderRow(c, -1)).join('');
       } else {
-        html = list.map(renderRow).join('');
+        html = list.map((c, idx) => renderRow(c, idx)).join('');
       }
     } else {
-      html = list.map(renderRow).join('');
+      html = list.map((c, idx) => renderRow(c, idx)).join('');
     }
     let groupHint = '';
     if (qRaw && ui.conversationFilter !== 'groups' && ui.conversationFilter !== 'archived') {
@@ -1710,6 +1719,7 @@
     const pinned = Boolean(c.pinned);
     if (!pinned) delete c.waPinned;
     persist();
+    if (pinned && typeof window.openwaScrollListToTop === 'function') window.openwaScrollListToTop(c.id);
     render();
     if (c.waChat && account(c.account)?.state === 'online' && typeof openwaPinChat === 'function') {
       openwaPinChat(c, pinned);
@@ -2883,7 +2893,8 @@
       if (wasUnread && typeof openwaSetReadState === 'function') openwaSetReadState(c, false, { silent: true });
       if (ui.view !== 'inbox') navigate('inbox');
       else render();
-      requestAnimationFrame(() => document.querySelector('.conversation.selected')?.scrollIntoView({ block: 'nearest' }));
+      if (typeof window.openwaScrollListToTop === 'function') window.openwaScrollListToTop(c.id);
+      else requestAnimationFrame(() => document.querySelector('.conversation.selected')?.scrollIntoView({ block: 'nearest' }));
     },
   });
 
@@ -3079,6 +3090,7 @@
         // The row's preview line reads 新建客户档案 until the first message (plan 077): the 初步需求 is the employee's
         // note, kept in the profile and the notes; as the preview it looked like the customer's last message.
         unread: 0, star: false, last: '刚刚', preview: '新建客户档案', translation: '',
+        lastAt: Date.now(),
         followup: null, notes: v('demand'), contactRefs: [{ account: a?.id, owner: a?.owner || ui.persona }],
         createdAt: nowIso, updatedAt: nowIso, clientType: pfMeta ? '独立站跳转建档' : '新增线索-补录',
         reactivatedCount: 0,
@@ -3156,8 +3168,10 @@
         });
       }
       close();
+      if (ui.view === 'inbox' && typeof window.openwaScrollListToTop === 'function') window.openwaScrollListToTop(c.id);
       render();
-      requestAnimationFrame(() => document.querySelector('.conversation.selected')?.scrollIntoView({ block: 'nearest' }));
+      if (ui.view === 'inbox' && typeof window.openwaScrollListToTop === 'function') window.openwaScrollListToTop(c.id);
+      else requestAnimationFrame(() => document.querySelector('.conversation.selected')?.scrollIntoView({ block: 'nearest' }));
       toast(`客户 ${c.name} 已创建。`);
     },
   });
@@ -3629,8 +3643,10 @@
     ui.mobileChat = true;
     if ($('#dialog')?.open) close();
     if (window.WA_ROUTER) window.WA_ROUTER.replace(window.WA_ROUTER.build('agent.chat', { customerId: dup.id }), { silent: true });
+    if (typeof window.openwaScrollListToTop === 'function') window.openwaScrollListToTop(dup.id);
     render();
-    requestAnimationFrame(() => document.querySelector('.conversation.selected')?.scrollIntoView({ block: 'nearest' }));
+    if (typeof window.openwaScrollListToTop === 'function') window.openwaScrollListToTop(dup.id);
+    else requestAnimationFrame(() => document.querySelector('.conversation.selected')?.scrollIntoView({ block: 'nearest' }));
     toast(`该号码已是客户「${dup.name}」，已直接打开聊天会话。`);
     const alreadyLogged = form && form.dataset.lcJumpExistingLogged === dup.id;
     if (!alreadyLogged) {

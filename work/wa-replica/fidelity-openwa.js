@@ -180,8 +180,10 @@
   const openwaTimeLabel = m => m.at ? openwaClock(m.at) : String(m.time || '').replace('昨天 ', '');
   const openwaLastLabel = c => !c.lastAt ? c.last
     : openwaDayOf(c.lastAt) === openwaDayOf(Date.now()) ? openwaClock(c.lastAt) : openwaDayOf(c.lastAt) === lcPrevDateStr(Date.now()) ? '昨天' : openwaDayOf(c.lastAt).slice(5);
-  // The conversation with the latest message comes first; conversations without a real message keep their order after them.
-  const openwaOrder = list => list.map((c, i) => [c, i]).sort((x, y) => (y[0].lastAt || 0) - (x[0].lastAt || 0) || x[1] - y[1]).map(x => x[0]);
+  // The conversation with the latest message comes first; newly created manual/CRM empty chats sort by creation time
+  // instead of falling to the very bottom behind historical conversations.
+  const openwaSortAt = c => Number(c.lastAt) || ((c.preview === '新建客户档案' || c.preview === '新建客户会话') ? (Date.parse(c.updatedAt || c.createdAt || '') || 0) : 0);
+  const openwaOrder = list => list.map((c, i) => [c, i]).sort((x, y) => openwaSortAt(y[0]) - openwaSortAt(x[0]) || x[1] - y[1]).map(x => x[0]);
 
   // ---- the media of a message ----
   // How a kind of message shows its media: a picture, a player, or a link to the file.
@@ -722,6 +724,34 @@
     if (openwaListPlace.key !== openwaListKey()) Object.assign(openwaListPlace, { key: openwaListKey(), top: 0 });
     else if (openwaListPlace.top) list.scrollTop = openwaListPlace.top;
   };
+  // Reset conversation list scroll back to the top (or cleanly reveal a newly added / replied / pinned chat near top)
+  // so stale bottom scroll offsets never strand the sidebar at the bottom after actions that reorder a chat to the top.
+  function openwaScrollListToTop(targetId = '') {
+    Object.assign(openwaListPlace, { key: openwaListKey(), top: 0 });
+    const list = $('#conversation-list');
+    if (list) {
+      window.__waIgnoreMenuScrollUntil = Date.now() + 180;
+      list.scrollTop = 0;
+    }
+    requestAnimationFrame(() => {
+      const cur = $('#conversation-list');
+      if (!cur) return;
+      window.__waIgnoreMenuScrollUntil = Date.now() + 180;
+      if (targetId) {
+        const row = [...cur.querySelectorAll('.conversation[data-id]')].find(r => r.dataset.id === targetId);
+        if (row) {
+          const rowTop = row.offsetTop;
+          const rowBottom = rowTop + row.offsetHeight;
+          cur.scrollTop = rowBottom <= cur.clientHeight ? 0 : Math.max(0, rowTop - 8);
+          Object.assign(openwaListPlace, { key: openwaListKey(), top: cur.scrollTop });
+          return;
+        }
+      }
+      cur.scrollTop = 0;
+      Object.assign(openwaListPlace, { key: openwaListKey(), top: 0 });
+    });
+  }
+  window.openwaScrollListToTop = openwaScrollListToTop;
   // Deterministic bottom-pin & message-row anchor controller for #messages:
   // - Synchronous scroll positioning inside render() eliminates microtask/background-tab rAF races (scrollTop=0 trap).
   // - Layout shifts (lazy images, async CRM banners, translation patches, composer/sidebar resize, font load)
@@ -2538,6 +2568,7 @@
     if (c.lastReaction?.unread) c.lastReaction = { ...c.lastReaction, unread: false };
     if (sourceText && draft(c).text.trim() === sourceText) ui.drafts[c.id] = { text: '', translated: '', source: '' };
     persist();
+    openwaScrollListToTop(c.id);
     if (!message.translated && !message.translatedTo) aiTranslateInbound(c, message);
     return { ok: true, message };
   }
@@ -5936,6 +5967,7 @@
     if (draft(c).text.trim() === text) ui.drafts[c.id] = { text: '', translated: '', source: '' };
     openwaDetach(c.id, item);
     persist();
+    openwaScrollListToTop(c.id);
     openwaRefresh();
     // What was just sent is in view, wherever the conversation stood.
     if (ui.view === 'inbox' && selectedCustomer() === c) requestAnimationFrame(openwaShowEnd);
@@ -5983,6 +6015,7 @@
     if (list.at(-1) === message) Object.assign(c, { preview: shown, last: message.time, lastAt: message.at });
     c.unread = 0;
     persist();
+    openwaScrollListToTop(c.id);
     openwaRefresh();
     if (ui.view === 'inbox' && selectedCustomer() === c) requestAnimationFrame(openwaShowEnd);
     return { ok: true, message };
@@ -6028,6 +6061,7 @@
     if (list.at(-1) === message) Object.assign(c, { preview: shown, last: message.time, lastAt: message.at });
     c.unread = 0;
     persist();
+    openwaScrollListToTop(c.id);
     openwaRefresh();
     if (ui.view === 'inbox' && selectedCustomer() === c) requestAnimationFrame(openwaShowEnd);
     return { ok: true, message };
@@ -6084,6 +6118,7 @@
     Object.assign(c, { preview: outgoing, last: message.time, lastAt: message.at, unread: 0 });
     ui.drafts[c.id] = { text: '', translated: '', source: '' };
     persist();
+    openwaScrollListToTop(c.id);
     render();
     // What was just sent is in view, also when the line above the message box had pushed the end out of it.
     requestAnimationFrame(openwaShowEnd);
@@ -6099,7 +6134,7 @@
     const c = { id: nextId('c'), name, initials: initial(name), color: isGroup ? 'jade' : 'blue', phone: isGroup ? '' : fmtPhone, waChat: e.chat,
       ...(isGroup ? { isGroup: true, ...(e.name ? { waName: e.name } : {}) } : {}),
       country: a.country || '', city: '', timezone: '', language: '', owner: ui.persona, account: a.id, tags: [], engagement: 'open',
-      source: isGroup ? 'WhatsApp 群聊' : '未知来源', campaign: '', ad: '', unread: 0, star: false, last: '', preview: '', translation: '', followup: null, notes: '',
+      source: isGroup ? 'WhatsApp 群聊' : '未知来源', campaign: '', ad: '', unread: 0, star: false, last: '', lastAt: Number(e?.at) || Date.now(), preview: '', translation: '', followup: null, notes: '',
       contactRefs: [{ account: a.id, owner: ui.persona }], createdAt: nowIso, updatedAt: nowIso, clientType: isGroup ? '群聊' : '新增线索-实时', reactivatedCount: 0 };
     // The engagement module notes the first message in the customer's history on the next render. Not for what
     // was fetched while catching up: those conversations are not new. Groups stay outside 1:1 CRM follow-ups.

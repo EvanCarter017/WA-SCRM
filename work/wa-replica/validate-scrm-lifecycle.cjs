@@ -1382,6 +1382,25 @@ assert(
     'SERVICE MAIL REPLY GATE: isolated service mail reply schema, backend replyServiceEmail + vendor follow-up grouping, API route, and UI composer/thread cards must stay wired'
   );
 }
+// 26) 1A Repurchase Tag Isolation + WA List Top-Scroll + Pinned Visual Cue Gate
+{
+  const crmHubSvcSrc = read(path.join(__dirname, 'crm-hub-service.cjs'));
+  assert(
+    crmHubSvcSrc.includes('function hasDeliveredOrderInScope(') &&
+    crmHubSvcSrc.includes('const allowRepurchaseTag = !vm.isCrossIsolated || hasDeliveredOrderInScope(') &&
+    openwaSource.includes('const openwaSortAt =') &&
+    openwaSource.includes('function openwaScrollListToTop(') &&
+    openwaSource.includes('window.openwaScrollListToTop = openwaScrollListToTop;') &&
+    moduleSource.includes('is-pinned-last') &&
+    moduleSource.includes('lastAt: Date.now()') &&
+    appJs.includes('openwaScrollListToTop') &&
+    appJs.includes('is-pinned-last') &&
+    builtCss.includes('.fidelity .fid-wa .conversation.is-pinned') &&
+    builtCss.includes('.fidelity .fid-wa .conversation.is-pinned-last::after') &&
+    builtCss.includes(".fidelity .fid-wa .conversation.is-pinned .conversation-pin::after"),
+    '1A REPURCHASE & WA LIST PIN/SCROLL GATE: scoped repurchase tag guard, WA new/reply/pin top-scroll reset, and pinned visual styling must stay wired'
+  );
+}
 const summary = {
   version: req.version,
   status: 'passed',

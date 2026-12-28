@@ -4144,8 +4144,10 @@ function lcParseDeepLinkPhone(rawPhone, { countryHint = '', hadRawPlus = false }
   const openwaTimeLabel = m => m.at ? openwaClock(m.at) : String(m.time || '').replace('昨天 ', '');
   const openwaLastLabel = c => !c.lastAt ? c.last
     : openwaDayOf(c.lastAt) === openwaDayOf(Date.now()) ? openwaClock(c.lastAt) : openwaDayOf(c.lastAt) === lcPrevDateStr(Date.now()) ? '昨天' : openwaDayOf(c.lastAt).slice(5);
-  // The conversation with the latest message comes first; conversations without a real message keep their order after them.
-  const openwaOrder = list => list.map((c, i) => [c, i]).sort((x, y) => (y[0].lastAt || 0) - (x[0].lastAt || 0) || x[1] - y[1]).map(x => x[0]);
+  // The conversation with the latest message comes first; newly created manual/CRM empty chats sort by creation time
+  // instead of falling to the very bottom behind historical conversations.
+  const openwaSortAt = c => Number(c.lastAt) || ((c.preview === '新建客户档案' || c.preview === '新建客户会话') ? (Date.parse(c.updatedAt || c.createdAt || '') || 0) : 0);
+  const openwaOrder = list => list.map((c, i) => [c, i]).sort((x, y) => openwaSortAt(y[0]) - openwaSortAt(x[0]) || x[1] - y[1]).map(x => x[0]);
 
   // ---- the media of a message ----
   // How a kind of message shows its media: a picture, a player, or a link to the file.
@@ -4686,6 +4688,34 @@ function lcParseDeepLinkPhone(rawPhone, { countryHint = '', hadRawPlus = false }
     if (openwaListPlace.key !== openwaListKey()) Object.assign(openwaListPlace, { key: openwaListKey(), top: 0 });
     else if (openwaListPlace.top) list.scrollTop = openwaListPlace.top;
   };
+  // Reset conversation list scroll back to the top (or cleanly reveal a newly added / replied / pinned chat near top)
+  // so stale bottom scroll offsets never strand the sidebar at the bottom after actions that reorder a chat to the top.
+  function openwaScrollListToTop(targetId = '') {
+    Object.assign(openwaListPlace, { key: openwaListKey(), top: 0 });
+    const list = $('#conversation-list');
+    if (list) {
+      window.__waIgnoreMenuScrollUntil = Date.now() + 180;
+      list.scrollTop = 0;
+    }
+    requestAnimationFrame(() => {
+      const cur = $('#conversation-list');
+      if (!cur) return;
+      window.__waIgnoreMenuScrollUntil = Date.now() + 180;
+      if (targetId) {
+        const row = [...cur.querySelectorAll('.conversation[data-id]')].find(r => r.dataset.id === targetId);
+        if (row) {
+          const rowTop = row.offsetTop;
+          const rowBottom = rowTop + row.offsetHeight;
+          cur.scrollTop = rowBottom <= cur.clientHeight ? 0 : Math.max(0, rowTop - 8);
+          Object.assign(openwaListPlace, { key: openwaListKey(), top: cur.scrollTop });
+          return;
+        }
+      }
+      cur.scrollTop = 0;
+      Object.assign(openwaListPlace, { key: openwaListKey(), top: 0 });
+    });
+  }
+  window.openwaScrollListToTop = openwaScrollListToTop;
   // Deterministic bottom-pin & message-row anchor controller for #messages:
   // - Synchronous scroll positioning inside render() eliminates microtask/background-tab rAF races (scrollTop=0 trap).
   // - Layout shifts (lazy images, async CRM banners, translation patches, composer/sidebar resize, font load)
@@ -6502,6 +6532,7 @@ function lcParseDeepLinkPhone(rawPhone, { countryHint = '', hadRawPlus = false }
     if (c.lastReaction?.unread) c.lastReaction = { ...c.lastReaction, unread: false };
     if (sourceText && draft(c).text.trim() === sourceText) ui.drafts[c.id] = { text: '', translated: '', source: '' };
     persist();
+    openwaScrollListToTop(c.id);
     if (!message.translated && !message.translatedTo) aiTranslateInbound(c, message);
     return { ok: true, message };
   }
@@ -9900,6 +9931,7 @@ function lcParseDeepLinkPhone(rawPhone, { countryHint = '', hadRawPlus = false }
     if (draft(c).text.trim() === text) ui.drafts[c.id] = { text: '', translated: '', source: '' };
     openwaDetach(c.id, item);
     persist();
+    openwaScrollListToTop(c.id);
     openwaRefresh();
     // What was just sent is in view, wherever the conversation stood.
     if (ui.view === 'inbox' && selectedCustomer() === c) requestAnimationFrame(openwaShowEnd);
@@ -9947,6 +9979,7 @@ function lcParseDeepLinkPhone(rawPhone, { countryHint = '', hadRawPlus = false }
     if (list.at(-1) === message) Object.assign(c, { preview: shown, last: message.time, lastAt: message.at });
     c.unread = 0;
     persist();
+    openwaScrollListToTop(c.id);
     openwaRefresh();
     if (ui.view === 'inbox' && selectedCustomer() === c) requestAnimationFrame(openwaShowEnd);
     return { ok: true, message };
@@ -9992,6 +10025,7 @@ function lcParseDeepLinkPhone(rawPhone, { countryHint = '', hadRawPlus = false }
     if (list.at(-1) === message) Object.assign(c, { preview: shown, last: message.time, lastAt: message.at });
     c.unread = 0;
     persist();
+    openwaScrollListToTop(c.id);
     openwaRefresh();
     if (ui.view === 'inbox' && selectedCustomer() === c) requestAnimationFrame(openwaShowEnd);
     return { ok: true, message };
@@ -10048,6 +10082,7 @@ function lcParseDeepLinkPhone(rawPhone, { countryHint = '', hadRawPlus = false }
     Object.assign(c, { preview: outgoing, last: message.time, lastAt: message.at, unread: 0 });
     ui.drafts[c.id] = { text: '', translated: '', source: '' };
     persist();
+    openwaScrollListToTop(c.id);
     render();
     // What was just sent is in view, also when the line above the message box had pushed the end out of it.
     requestAnimationFrame(openwaShowEnd);
@@ -10063,7 +10098,7 @@ function lcParseDeepLinkPhone(rawPhone, { countryHint = '', hadRawPlus = false }
     const c = { id: nextId('c'), name, initials: initial(name), color: isGroup ? 'jade' : 'blue', phone: isGroup ? '' : fmtPhone, waChat: e.chat,
       ...(isGroup ? { isGroup: true, ...(e.name ? { waName: e.name } : {}) } : {}),
       country: a.country || '', city: '', timezone: '', language: '', owner: ui.persona, account: a.id, tags: [], engagement: 'open',
-      source: isGroup ? 'WhatsApp 群聊' : '未知来源', campaign: '', ad: '', unread: 0, star: false, last: '', preview: '', translation: '', followup: null, notes: '',
+      source: isGroup ? 'WhatsApp 群聊' : '未知来源', campaign: '', ad: '', unread: 0, star: false, last: '', lastAt: Number(e?.at) || Date.now(), preview: '', translation: '', followup: null, notes: '',
       contactRefs: [{ account: a.id, owner: ui.persona }], createdAt: nowIso, updatedAt: nowIso, clientType: isGroup ? '群聊' : '新增线索-实时', reactivatedCount: 0 };
     // The engagement module notes the first message in the customer's history on the next render. Not for what
     // was fetched while catching up: those conversations are not new. Groups stay outside 1:1 CRM follow-ups.
@@ -12880,6 +12915,7 @@ function lcParseDeepLinkPhone(rawPhone, { countryHint = '', hadRawPlus = false }
         unread: 0,
         star: false,
         last: '刚刚',
+        lastAt: Date.now(),
         preview: '新建客户会话',
         translation: '',
         followup: null,
@@ -12905,7 +12941,8 @@ function lcParseDeepLinkPhone(rawPhone, { countryHint = '', hadRawPlus = false }
     ui.mobileChat = true;
     navigate('inbox');
     render();
-    requestAnimationFrame(() => document.querySelector('.conversation.selected')?.scrollIntoView({ block: 'nearest' }));
+    if (typeof window.openwaScrollListToTop === 'function') window.openwaScrollListToTop(existing.id);
+    else requestAnimationFrame(() => document.querySelector('.conversation.selected')?.scrollIntoView({ block: 'nearest' }));
     return true;
   };
 
@@ -13654,7 +13691,12 @@ function lcParseDeepLinkPhone(rawPhone, { countryHint = '', hadRawPlus = false }
     const qRaw = String(ui.query || '').trim();
     const tokens = qRaw ? lcSearchTokens(qRaw) : [];
     const list = filteredConversations();
-    const renderRow = c => {
+    const hasPinned = list.some(x => x.pinned);
+    const hasUnpinned = list.some(x => !x.pinned);
+    const lastPinnedIdx = (!qRaw && hasPinned && hasUnpinned)
+      ? list.reduce((acc, x, idx) => (x.pinned ? idx : acc), -1)
+      : -1;
+    const renderRow = (c, rowIdx = -1) => {
       const a = account(c.account);
       const selected = !selecting && fid.chatOpen && c.id === ui.customer ? 'selected' : '';
       const checked = selecting && fid.waChecked.has(c.id);
@@ -13691,7 +13733,9 @@ function lcParseDeepLinkPhone(rawPhone, { countryHint = '', hadRawPlus = false }
         ? ` data-jump-msg="${esc(hit.latestMsg.id || '')}" data-jump-wa="${esc(hit.latestMsg.wa || '')}" data-search-q="${esc(qRaw)}"`
         : '';
       const titleHtml = tokens.length ? lcHighlightText(c.name, tokens) : esc(c.name);
-      return `<button type="button" class="conversation ${selected}${hasUnread ? ' has-unread' : ''}${c.muted ? ' is-muted' : ''}${selecting ? ' is-select-mode' : ''}${checked ? ' is-checked' : ''}${isGroup ? ' is-group-chat' : ''}${hasMsgHit && hit.tier === 2 ? ' is-msg-hit' : ''}" aria-label="${selecting ? (checked ? '取消选择' : '选择') : '打开'}${esc(c.name)}的${isGroup ? '群聊' : '会话'}${c.pinned ? '（已置顶）' : ''}" ${selecting ? `aria-pressed="${checked}"` : ''} data-action="${action}" data-id="${esc(c.id)}"${jumpAttrs}>
+      const isPinned = Boolean(c.pinned);
+      const isPinnedLast = isPinned && rowIdx === lastPinnedIdx;
+      return `<button type="button" class="conversation ${selected}${isPinned ? ' is-pinned' : ''}${isPinnedLast ? ' is-pinned-last' : ''}${hasUnread ? ' has-unread' : ''}${c.muted ? ' is-muted' : ''}${selecting ? ' is-select-mode' : ''}${checked ? ' is-checked' : ''}${isGroup ? ' is-group-chat' : ''}${hasMsgHit && hit.tier === 2 ? ' is-msg-hit' : ''}" aria-label="${selecting ? (checked ? '取消选择' : '选择') : '打开'}${esc(c.name)}的${isGroup ? '群聊' : '会话'}${c.pinned ? '（已置顶）' : ''}" ${selecting ? `aria-pressed="${checked}"` : ''} data-action="${action}" data-id="${esc(c.id)}"${jumpAttrs}>
         ${checkEl}
         ${avatar(c)}
         <span class="conversation-main">
@@ -13714,13 +13758,13 @@ function lcParseDeepLinkPhone(rawPhone, { countryHint = '', hadRawPlus = false }
         else contactHits.push(c);
       }
       if (msgHits.length) {
-        if (contactHits.length) html += `<div class="wa-search-sec">联系人与备注 <span>${contactHits.length}</span></div>` + contactHits.map(renderRow).join('');
-        html += `<div class="wa-search-sec">聊天内容 <span>${msgHits.length}</span></div>` + msgHits.map(renderRow).join('');
+        if (contactHits.length) html += `<div class="wa-search-sec">联系人与备注 <span>${contactHits.length}</span></div>` + contactHits.map(c => renderRow(c, -1)).join('');
+        html += `<div class="wa-search-sec">聊天内容 <span>${msgHits.length}</span></div>` + msgHits.map(c => renderRow(c, -1)).join('');
       } else {
-        html = list.map(renderRow).join('');
+        html = list.map((c, idx) => renderRow(c, idx)).join('');
       }
     } else {
-      html = list.map(renderRow).join('');
+      html = list.map((c, idx) => renderRow(c, idx)).join('');
     }
     let groupHint = '';
     if (qRaw && ui.conversationFilter !== 'groups' && ui.conversationFilter !== 'archived') {
@@ -13874,6 +13918,7 @@ function lcParseDeepLinkPhone(rawPhone, { countryHint = '', hadRawPlus = false }
     const pinned = Boolean(c.pinned);
     if (!pinned) delete c.waPinned;
     persist();
+    if (pinned && typeof window.openwaScrollListToTop === 'function') window.openwaScrollListToTop(c.id);
     render();
     if (c.waChat && account(c.account)?.state === 'online' && typeof openwaPinChat === 'function') {
       openwaPinChat(c, pinned);
@@ -15047,7 +15092,8 @@ function lcParseDeepLinkPhone(rawPhone, { countryHint = '', hadRawPlus = false }
       if (wasUnread && typeof openwaSetReadState === 'function') openwaSetReadState(c, false, { silent: true });
       if (ui.view !== 'inbox') navigate('inbox');
       else render();
-      requestAnimationFrame(() => document.querySelector('.conversation.selected')?.scrollIntoView({ block: 'nearest' }));
+      if (typeof window.openwaScrollListToTop === 'function') window.openwaScrollListToTop(c.id);
+      else requestAnimationFrame(() => document.querySelector('.conversation.selected')?.scrollIntoView({ block: 'nearest' }));
     },
   });
 
@@ -15243,6 +15289,7 @@ function lcParseDeepLinkPhone(rawPhone, { countryHint = '', hadRawPlus = false }
         // The row's preview line reads 新建客户档案 until the first message (plan 077): the 初步需求 is the employee's
         // note, kept in the profile and the notes; as the preview it looked like the customer's last message.
         unread: 0, star: false, last: '刚刚', preview: '新建客户档案', translation: '',
+        lastAt: Date.now(),
         followup: null, notes: v('demand'), contactRefs: [{ account: a?.id, owner: a?.owner || ui.persona }],
         createdAt: nowIso, updatedAt: nowIso, clientType: pfMeta ? '独立站跳转建档' : '新增线索-补录',
         reactivatedCount: 0,
@@ -15320,8 +15367,10 @@ function lcParseDeepLinkPhone(rawPhone, { countryHint = '', hadRawPlus = false }
         });
       }
       close();
+      if (ui.view === 'inbox' && typeof window.openwaScrollListToTop === 'function') window.openwaScrollListToTop(c.id);
       render();
-      requestAnimationFrame(() => document.querySelector('.conversation.selected')?.scrollIntoView({ block: 'nearest' }));
+      if (ui.view === 'inbox' && typeof window.openwaScrollListToTop === 'function') window.openwaScrollListToTop(c.id);
+      else requestAnimationFrame(() => document.querySelector('.conversation.selected')?.scrollIntoView({ block: 'nearest' }));
       toast(`客户 ${c.name} 已创建。`);
     },
   });
@@ -15793,8 +15842,10 @@ function lcParseDeepLinkPhone(rawPhone, { countryHint = '', hadRawPlus = false }
     ui.mobileChat = true;
     if ($('#dialog')?.open) close();
     if (window.WA_ROUTER) window.WA_ROUTER.replace(window.WA_ROUTER.build('agent.chat', { customerId: dup.id }), { silent: true });
+    if (typeof window.openwaScrollListToTop === 'function') window.openwaScrollListToTop(dup.id);
     render();
-    requestAnimationFrame(() => document.querySelector('.conversation.selected')?.scrollIntoView({ block: 'nearest' }));
+    if (typeof window.openwaScrollListToTop === 'function') window.openwaScrollListToTop(dup.id);
+    else requestAnimationFrame(() => document.querySelector('.conversation.selected')?.scrollIntoView({ block: 'nearest' }));
     toast(`该号码已是客户「${dup.name}」，已直接打开聊天会话。`);
     const alreadyLogged = form && form.dataset.lcJumpExistingLogged === dup.id;
     if (!alreadyLogged) {
