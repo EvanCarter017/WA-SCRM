@@ -1,7 +1,7 @@
 import Foundation
-import Intents
+@preconcurrency import Intents
 import UIKit
-import UserNotifications
+@preconcurrency import UserNotifications
 
 /// Enriches incoming WA Desk APNs pushes with customer avatars and native iOS Communication Notifications
 /// (circular customer avatar + WA Desk App Logo badge in the bottom-right corner when the Communication
@@ -42,7 +42,7 @@ final class NotificationService: UNNotificationServiceExtension, @unchecked Send
         let avatarUrlStr = (userInfo["avatarUrl"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
 
         guard let avatarURL = validatedAvatarURL(avatarUrlStr) else {
-            let fallbackPng = renderMonogramAvatarPNG(name: senderName)
+            let fallbackPng = Self.renderMonogramAvatarPNG(name: senderName)
             let upgraded = applyAvatar(fallbackPng, to: mutable, senderName: senderName, conversationId: convId, isGroup: isGroup, isRealPhoto: false)
             deliver(upgraded)
             return
